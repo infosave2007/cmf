@@ -610,12 +610,64 @@ reads a prompt in fewer rows a call (more room for experts). A spill past three 
 (`MemAvailable`, or a container's limit) is declined and the host runs the sequence, as is any spill under
 `CMF_HYB_HOST_EXPERTS=0`.
 
+## Several cards
+
+A stack that does not fit one card is cut by layers over the cards the process is given. A card holds its
+layers' weights, their K/V rows and recurrent state; the token's state passes from card to card.
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=all cortiq serve edge0-145b.cmf            # a 110 GB file over four 32 GB cards
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,3 cortiq run model.cmf --prompt "..."   # these cards, in this order
+CMF_GPU=cuda cortiq run model.cmf --gpus 2 --prompt "..."                  # a cut over two cards whatever the size
+```
+
+- `CMF_CUDA_DEVICES` lists the cards by ordinal, `all` takes every card the driver shows; without it the
+  backend uses one card. `CUDA_DEVICE_ORDER=PCI_BUS_ID` makes the ordinals those of `nvidia-smi`.
+- The Fast Code stack (Qwen3.8-Flash-Next, Edge0) lies over every listed card. The other stacks take as many
+  of the listed cards as their weights need (the file's bytes times 1.2 against a card's memory less 3 GiB);
+  `CMF_CUDA_SPREAD=all|N` or `--gpus N` say the number outright.
+- The cut is in even runs of layers; `CMF_CUDA_SPLIT=12,24,36` names the first layer of the second, third and
+  fourth card.
+- The Fast Code stack hands its state over by a peer copy (NVLink where the cards have it, PCIe peer-to-peer
+  otherwise) and reads a prompt as a pipeline: the prompt goes in parts, every card works on a part of its own,
+  and the host makes the next part's rows meanwhile. The other stacks pass a token's rows through the host.
+- Cards of compute capability 7.0 and 7.5 (Tesla V100, T4, RTX 20) run the dense arm and the Fast Code stack;
+  the hybrid arm needs 8.0 or later, and a hybrid file runs on the host under `CMF_GPU=cuda` there.
+- `CMF_QWEN_HOST_FALLBACK=0` stops the process when the cards refuse the Fast Code stack instead of running
+  it on the host: for a file meant for the cards alone.
+
+### Edge0-145B on four Tesla V100
+
+4x Tesla V100-SXM2 32 GB (compute capability 7.0, PCIe 3.0 x8 behind a switch, NVLink between the cards), Xeon
+E5-2690 v4, 184 GB, driver 580.178, CUDA 12.4 libraries. The file is 110 GB: 48 layers, twelve a card, each of
+its 24 576 experts on a card (17.8-19.7 GiB a card), the 51.8 GB n-gram table pinned in host memory. `cortiq
+serve`, greedy, no thinking, a fresh code context in every request:
+
+| prompt, tokens | prompt, tok/s | decode, tok/s |
+|---:|---:|---:|
+| 1 737 | 1213 | 64 |
+| 6 282 | 1991 | 61 |
+| 24 047 | 2188 | 57 |
+| 51 198 | 2572 | 50 |
+| 102 163 | 2474 | 49 |
+
+A program task of 2 151 prompt tokens and 4 012 answer tokens decodes at 74 tok/s; the draft head's three
+drafts stand 86 % of the time there, and about half the time on prose after a long context, where a round
+drafts fewer (`CMF_QWEN_DRAFT_KEEP`).
+
 ## Options
 
 | variable | meaning |
 |---|---|
 | `CMF_GPU=cuda` | select the backend (a build with `--features cuda`) |
 | `CMF_CUDA_DEVICE=N` | the card's ordinal, 0 by default |
+| `CMF_CUDA_DEVICES=0,1,..\|all` | the cards a stack may lie over, the first the primary one |
+| `CMF_CUDA_SPREAD=all\|N` | how many of them a model takes, instead of as many as its weights need |
+| `CMF_CUDA_SPLIT=a,b,..` | the first layer of the second, third, .. card, instead of even runs |
+| `CMF_QWEN_PIPE=0` | the cards read a Fast Code prompt one after another, not as a pipeline (`CMF_QWEN_PIPE_ROWS=N`: tokens a part) |
+| `CMF_QWEN_QSA_SPARSE=N` | the Fast Code attention scores a query's visible keys alone from N tokens of context on; 0: every key under a mask. Default 12 288 on compute capability 7.x, 0 on later cards (not measured there) |
+| `CMF_QWEN_DRAFT_KEEP=P` | a Fast Code round drafts the positions likely to stand with at least this chance; 0: always the head's depth. Default 0.6 on compute capability 7.x, 0 on later cards (not measured there) |
+| `CMF_QWEN_HOST_FALLBACK=0` | a Fast Code stack the cards refuse stops the process instead of running on the host |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | the prompt's precision, see above |
 | `CMF_CUDA_BATCH=N` | prompt rows per chunk, 1024 by default |
 | `CMF_GPU_VRAM_MB=N` | the weight budget instead of the card's memory less 2 GB |

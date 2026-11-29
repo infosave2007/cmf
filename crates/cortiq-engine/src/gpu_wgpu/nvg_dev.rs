@@ -333,8 +333,8 @@ impl<'a> V<'a> {
 }
 
 fn dummy(c: &Ctx) -> &'static wgpu::Buffer {
-    static D: std::sync::OnceLock<wgpu::Buffer> = std::sync::OnceLock::new();
-    D.get_or_init(|| {
+    static D: crate::gpu_wgpu::PerDev<wgpu::Buffer> = crate::gpu_wgpu::PerDev::new();
+    D.get(c, || {
         c.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nvg_dummy"),
             size: 256,
@@ -2181,8 +2181,8 @@ struct EigPipes {
 }
 
 fn eig_pipes(c: &Ctx) -> Option<&'static EigPipes> {
-    static P: std::sync::OnceLock<Option<EigPipes>> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
+    static P: crate::gpu_wgpu::PerDev<Option<EigPipes>> = crate::gpu_wgpu::PerDev::new();
+    P.get(c, || {
         let mut entries = vec![wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::COMPUTE,

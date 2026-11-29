@@ -915,10 +915,10 @@ struct Pipes {
     pick: wgpu::ComputePipeline,
 }
 
-static PIPES: std::sync::OnceLock<Option<Pipes>> = std::sync::OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
-    PIPES.get_or_init(|| build_pipes(c)).as_ref()
+    PIPES.get(c, || build_pipes(c)).as_ref()
 }
 
 fn build_pipes(c: &Ctx) -> Option<Pipes> {

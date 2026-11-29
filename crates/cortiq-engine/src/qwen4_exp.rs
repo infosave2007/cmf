@@ -280,6 +280,8 @@ pub struct State {
     cuda: Option<crate::gpu_cuda::qwen4::Dev>,
     /// The CUDA path refused (setup or mid-sequence); stay off it.
     cuda_off: bool,
+    /// How deep the MTP head drafts on the CUDA path, from what its drafts have been worth (`DraftDepth`).
+    cuda_draft: DraftDepth,
     /// Check mode (`CMF_QWEN_CUDA_CHECK=1`): the host path's own state over
     /// the same tokens, to compare every stage against.
     #[cfg(feature = "cuda")]
@@ -295,6 +297,24 @@ pub struct State {
     window_rows: Option<WindowRows>,
     /// When the last speculative round ended (the host time between rounds, under the profiler).
     round_end: Option<std::time::Instant>,
+    /// The wgpu cards this stack is cut over (`set_cards`; fewer than two: one card, this state's).
+    #[cfg(feature = "gpu")]
+    split_cards: Vec<usize>,
+    /// The runs before this state's own, each on its card with a device state of its own (`forward_tokens_device`).
+    #[cfg(feature = "gpu")]
+    split: Vec<SplitSeg>,
+    /// The layers of the model this state's device holds, when the stack is cut.
+    #[cfg(feature = "gpu")]
+    span: Option<(usize, usize)>,
+    /// A run of a cut stack: where the hidden rows of the run before come from (a forward then starts from them
+    /// instead of the embeddings, taking them when its first chain is submitted), whether this run hands its rows
+    /// on instead of running the head, and the rows it left.
+    #[cfg(feature = "gpu")]
+    hyper_feed: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
+    #[cfg(feature = "gpu")]
+    hyper_out: bool,
+    #[cfg(feature = "gpu")]
+    hyper_got: Option<Vec<f32>>,
     #[cfg(feature = "gpu")]
     mtp: Option<MtpHead>,
     mtp_tried: bool,
@@ -608,6 +628,11 @@ fn active_layer_floor(capacity: usize, active_layers: usize) -> usize {
     capacity / active_layers.max(1)
 }
 
+/// The positions the sequence has taken (the next token's position).
+pub(crate) fn position(state: &State) -> usize {
+    state.pos
+}
+
 impl State {
     pub fn new(n_layers: usize) -> Self {
         Self {
@@ -624,6 +649,7 @@ impl State {
             #[cfg(feature = "cuda")]
             cuda: None,
             cuda_off: false,
+            cuda_draft: DraftDepth::default(),
             #[cfg(feature = "cuda")]
             cuda_ref: None,
             #[cfg(feature = "cuda")]
@@ -633,6 +659,18 @@ impl State {
             verify_window: false,
             window_rows: None,
             round_end: None,
+            #[cfg(feature = "gpu")]
+            split_cards: Vec::new(),
+            #[cfg(feature = "gpu")]
+            split: Vec::new(),
+            #[cfg(feature = "gpu")]
+            span: None,
+            #[cfg(feature = "gpu")]
+            hyper_feed: None,
+            #[cfg(feature = "gpu")]
+            hyper_out: false,
+            #[cfg(feature = "gpu")]
+            hyper_got: None,
             #[cfg(feature = "gpu")]
             mtp: None,
             mtp_tried: false,
@@ -4401,6 +4439,68 @@ fn cuda_copy_cfg() -> Option<SuffixCfg> {
     })
 }
 
+/// How many drafts a verify window is worth. A window's cost grows with its rows (four V100: about 13 ms and
+/// 9 ms a row), so a draft pays only while it is likely to stand: on code the head's three drafts hold 86 % of
+/// the time and all three go in; on prose after a long context each holds about 69 % given the one before, the
+/// second and third stand 48 % and 33 % of the time, and one draft a round writes 9 % faster than three. Kept
+/// here: for each draft position, how often it stood when the ones before it did (a moving mean). A round
+/// drafts the positions whose chance to stand is at least `CMF_QWEN_DRAFT_KEEP` (0.6 on compute capability 7.x,
+/// 0 = always the head's depth elsewhere: `draft_keep`), every eighth round the whole depth so the deeper
+/// positions are seen again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DraftDepth {
+    held: [f32; 8],
+    rounds: u32,
+}
+
+impl Default for DraftDepth {
+    fn default() -> Self {
+        Self { held: [0.9; 8], rounds: 0 }
+    }
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl DraftDepth {
+    fn k(&self, kmax: usize, keep: f32) -> usize {
+        if keep <= 0.0 || self.rounds.is_multiple_of(8) {
+            return kmax;
+        }
+        let (mut p, mut k) = (1.0f32, 0usize);
+        for &c in self.held.iter().take(kmax) {
+            p *= c;
+            if p < keep {
+                break;
+            }
+            k += 1;
+        }
+        k.clamp(1, kmax.max(1))
+    }
+
+    /// A round of `k` drafts of which the first `a` stood.
+    fn note(&mut self, k: usize, a: usize) {
+        self.rounds = self.rounds.wrapping_add(1);
+        for (i, c) in self.held.iter_mut().enumerate().take(k) {
+            if a >= i {
+                *c += (f32::from(u8::from(a > i)) - *c) / 16.0;
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn draft_keep() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        // measured on compute capability 7.x only, where a window's rows are dear: 0.6 there, elsewhere the
+        // head's full depth until measured
+        #[cfg(feature = "cuda")]
+        let auto = if crate::gpu_cuda::cc_major() == 7 { 0.6 } else { 0.0 };
+        #[cfg(not(feature = "cuda"))]
+        let auto = 0.0;
+        std::env::var("CMF_QWEN_DRAFT_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(auto)
+    })
+}
+
 /// One speculation round on the CUDA card: the copy cursor drafts, the card
 /// verifies the window (or a frame of up to 255 drafts with
 /// `CMF_QWEN_COPY_FRAME`) in one pass and keeps the rows that stand.
@@ -4451,6 +4551,7 @@ fn cuda_spec_round(
     }
     // no copy to follow: the MTP head drafts
     let copied = !drafts.is_empty();
+    let depth = state.cuda_draft;
     let t_draft0 = std::time::Instant::now();
     if drafts.is_empty() && budget > 0 {
         if let (Some(head), Some(dev)) = (state.mtp.as_ref(), state.cuda.as_mut()) {
@@ -4461,6 +4562,7 @@ fn cuda_spec_round(
                     }
                 };
                 let kmax = head.k.min(budget).min(tape.saturating_sub(1)).min(7);
+                let kmax = depth.k(kmax, draft_keep());
                 let mut out: Vec<u32> = Vec::new();
                 match dev.draft(&head.layer, &embed, all_ids[next_pos], next_pos, kmax, &all_ids[all_ids.len().saturating_sub(256)..], &mut out) {
                     Ok(true) => drafts = out,
@@ -4558,9 +4660,13 @@ fn cuda_spec_round(
             state.token_history.extend_from_slice(&ids[..a + 1]);
             state.pos = next_pos + a + 1;
             state.cuda = Some(dev);
+            if !copied {
+                state.cuda_draft.note(k, a);
+            }
             Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k })
         }
         Err(e) => {
+            host_fallback_or_exit(&e);
             eprintln!("qwen4 cuda: {e}; the sequence continues on the host path");
             drop(dev);
             state.cuda_off = true;
@@ -4717,6 +4823,18 @@ pub fn prefill_chunk() -> usize {
     1
 }
 
+/// Tokens of a prompt one `forward_tokens` call takes: a chunk (`prefill_chunk`); with the stack over several
+/// CUDA cards, sixteen chunks, which the cards run as a pipeline, every card on a part of its own (`cuda_run`;
+/// the pipeline fills once a call: three parts' time).
+/// The caller looks at its cancel flag between calls.
+pub fn prefill_call() -> usize {
+    #[cfg(feature = "cuda")]
+    if crate::gpu_cuda::selected() && crate::gpu_cuda::qwen4::pipe_on() && crate::gpu_cuda::spread_ords().0.len() > 1 {
+        return prefill_chunk().saturating_mul(16);
+    }
+    prefill_chunk()
+}
+
 /// Several consecutive tokens (`ids` at `pos0..`), logits of the last one
 /// when `want_logits`. The device path runs them in one frame per layer;
 /// otherwise each token takes the host path.
@@ -4741,6 +4859,10 @@ fn cuda_check_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_QWEN_CUDA_CHECK").as_deref() == Ok("1"))
 }
+
+/// The smallest part of a prompt a card takes in the pipeline over several cards (`cuda_run`).
+#[cfg(feature = "cuda")]
+const PIPE_MIN: usize = 256;
 
 /// `ids` at `pos0..` through the CUDA device, in chunks of its capacity;
 /// `history` are the tokens before them (the n-gram tables hash it).
@@ -4767,6 +4889,52 @@ fn cuda_run(
     }
     // the history of a later chunk also holds the chunks before it
     let mut grown: Vec<u32> = Vec::new();
+    // several chunks over several cards: a pipeline, every card on a chunk of its own (`Dev::forward_parts`),
+    // this thread making a chunk's host rows while the cards run the ones before
+    if dev.cards() > 1 && !dev.want_trace && crate::gpu_cuda::qwen4::pipe_on() && ids.len() >= 2 * PIPE_MIN {
+        // The part a card takes at a time. A part costs a card about 90 ms whatever its rows (every expert of
+        // its layers is read once a part, 17 GB a card) and 0.185 ms a token on a V100, and with four cards a
+        // prompt of N tokens in parts of p takes (N / p + 3) parts: the least at p = sqrt(N * 90 / (3 * 0.185)),
+        // about sqrt(160 N): 576 tokens for a prompt of 2 000, 1 024 for 6 000, 2 000 for 24 000. No fewer
+        // than 256 tokens and no more than the device's chunk; `CMF_QWEN_PIPE_ROWS` names the size.
+        let chunk = std::env::var("CMF_QWEN_PIPE_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| (((160 * ids.len()) as f64).sqrt() as usize).next_multiple_of(64))
+            .clamp(PIPE_MIN, chunk.max(PIPE_MIN))
+            .min(chunk);
+        let n_chunks = ids.len().div_ceil(chunk);
+        let mut prep = |j: usize| -> Result<crate::gpu_cuda::qwen4::Part, String> {
+            let (off, end) = (j * chunk, ((j + 1) * chunk).min(ids.len()));
+            let part = &ids[off..end];
+            let t0 = std::time::Instant::now();
+            let mut emb = vec![0.0f32; part.len() * h];
+            for (row, &id) in emb.chunks_mut(h).zip(part) {
+                if (id as usize) < globals.embed.rows() {
+                    globals.embed.row_f32(id as usize, row);
+                }
+            }
+            let ple = if no_ple {
+                Vec::new()
+            } else if off == 0 {
+                ple_frame_rows(layers, cfg, history, part, pool)
+            } else {
+                if grown.is_empty() {
+                    grown.extend_from_slice(history);
+                }
+                grown.extend_from_slice(&ids[grown.len() - history.len()..off]);
+                ple_frame_rows(layers, cfg, &grown, part, pool)
+            };
+            if prof {
+                eprintln!("qwen4 cuda: host rows of {} tokens {:.1} ms", part.len(), t0.elapsed().as_secs_f64() * 1e3);
+            }
+            Ok(crate::gpu_cuda::qwen4::Part { emb, ple })
+        };
+        if n_chunks > 1 {
+            return dev.forward_parts(layers, n_chunks, &mut prep, pos0, logits);
+        }
+    }
     let mut off = 0usize;
     while off < ids.len() {
         let end = (off + chunk).min(ids.len());
@@ -4833,7 +5001,7 @@ fn cuda_prompt_done(layers: &[Layer], state: &mut State) {
             None => state
                 .cuda
                 .as_ref()
-                .and_then(|d| p.decide(d.route_hist(), ne))
+                .and_then(|d| p.decide(&d.route_hist(), ne))
                 .map(|(i, _)| vec![(i, 1.0)])
                 .unwrap_or_default(),
         },
@@ -4867,6 +5035,17 @@ fn cuda_prompt_done(layers: &[Layer], state: &mut State) {
     }
 }
 
+/// `CMF_QWEN_HOST_FALLBACK=0`: a stack the cards refused does not continue on the host: the process ends with
+/// the reason (exit code 3). For a file meant for the cards alone: on a host without the fast expert kernel the
+/// host path of a 110 GB file is not a way to serve it, and the fall to it is a single line in the log.
+#[cfg(any(feature = "gpu", feature = "cuda"))]
+fn host_fallback_or_exit(why: &str) {
+    if std::env::var("CMF_QWEN_HOST_FALLBACK").is_ok_and(|v| v.trim() == "0") {
+        eprintln!("qwen4: {why}; CMF_QWEN_HOST_FALLBACK=0: the host path is not taken, stopping");
+        std::process::exit(3);
+    }
+}
+
 /// The whole stack of `ids` at `position..` on the CUDA card
 /// (`gpu_cuda::qwen4`). Returns `false` when that path is not available or
 /// has refused: the caller then runs the tokens on the host path, which
@@ -4894,6 +5073,7 @@ fn cuda_forward(
         return false;
     }
     if !crate::gpu_cuda::enabled() {
+        host_fallback_or_exit("the CUDA backend is not available");
         state.cuda_off = true;
         return false;
     }
@@ -4971,6 +5151,7 @@ fn cuda_forward(
                             t0.elapsed().as_secs_f64()
                         ),
                         Err(e) => {
+                            host_fallback_or_exit(&e);
                             eprintln!("qwen4 cuda: {e}; staying on the host path");
                             state.cuda_off = true;
                             return false;
@@ -4997,6 +5178,7 @@ fn cuda_forward(
                 state.cuda = Some(d)
             }
             Err(e) => {
+                host_fallback_or_exit(&e);
                 eprintln!("qwen4 cuda: {e}; staying on the host path");
                 state.cuda_off = true;
                 return false;
@@ -5056,6 +5238,7 @@ fn cuda_forward(
             false
         }
         Err(e) => {
+            host_fallback_or_exit(&e);
             eprintln!("qwen4 cuda: {e}; the sequence continues on the host path");
             drop(dev);
             state.cuda_off = true;
@@ -5286,6 +5469,42 @@ fn forward_tokens_split(
     #[cfg(feature = "gpu")]
     {
         use crate::gpu_wgpu::qwen4 as q4;
+        // a cut stack's first prompt: one small frame builds the runs on their cards, the rest follows below
+        if state.split_cards.len() > 1 && !state.resident_all && !state.device_off && ids.len() > q4::TMAX + q4::TROWS {
+            let mut lg = Vec::new();
+            forward_tokens_split(globals, layers, cfg, state, &ids[..q4::TMAX], pos0, inv_freq, pool, &mut lg, false);
+            forward_tokens_split(globals, layers, cfg, state, &ids[q4::TMAX..], pos0 + q4::TMAX, inv_freq, pool, logits, want_logits);
+            return;
+        }
+        // a stack cut over several cards, built and resident: the prompt's frames go through the cards as a
+        // pipeline (`forward_cards`)
+        if state.split_cards.len() > 1
+            && !state.split.is_empty()
+            && state.resident_all
+            && !state.device_off
+            && !state.verify_window
+            && ids.len() > q4::TROWS
+        {
+            let mut chunks = Vec::new();
+            let mut at = 0usize;
+            while at < ids.len() {
+                let rem = ids.len() - at;
+                let n = if want_logits && rem > q4::TMAX {
+                    (rem - q4::TMAX).min(q4::TROWS)
+                } else {
+                    rem.min(if want_logits { q4::TMAX } else { q4::TROWS })
+                };
+                chunks.push((at, n));
+                at += n;
+            }
+            if forward_cards(globals, layers, cfg, state, ids, &chunks, pos0, inv_freq, pool, logits, want_logits) {
+                return;
+            }
+        }
+    }
+    #[cfg(feature = "gpu")]
+    {
+        use crate::gpu_wgpu::qwen4 as q4;
         let big = state.resident_all && !state.device_off;
         let cap = if big { q4::TROWS } else { q4::TMAX };
         if ids.len() > q4::TMAX && (ids.len() > cap || want_logits) {
@@ -5419,6 +5638,90 @@ pub fn expert_dirs(layers: &[Layer], li: usize) -> Option<(Vec<(usize, usize, us
     Some((l.expert_ids.clone(), l.shared_ids))
 }
 
+/// A run of layers of a stack cut over several wgpu cards: its card, the layers, and a state of its own (the
+/// device buffers, K/V and recurrent state of these layers live on that card).
+#[cfg(feature = "gpu")]
+struct SplitSeg {
+    card: usize,
+    lo: usize,
+    hi: usize,
+    state: Box<State>,
+}
+
+/// Cut the stack over the wgpu cards `cards` (`--gpus N`): even runs of layers in order, each on its card; the
+/// token's hidden rows pass from card to card through the host. Fewer than two cards: one card. A sequence
+/// starts over. Latent experts (Edge0) only: the cut of a full-width stack has not been run.
+#[cfg(feature = "gpu")]
+pub(crate) fn set_cards(layers: &[Layer], state: &mut State, cards: &[usize]) -> Result<(), String> {
+    if cards.len() > 1 {
+        if !layers.iter().all(|l| l.latent.is_some()) {
+            return Err("the Fast Code stack is cut over several wgpu cards for latent-expert files (Edge0) only; use CMF_GPU=cuda".into());
+        }
+        if cards.len() > layers.len() {
+            return Err(format!("{} cards for {} layers", cards.len(), layers.len()));
+        }
+    }
+    let want: &[usize] = if cards.len() > 1 { cards } else { &[] };
+    if state.split_cards != want {
+        state.reset();
+        state.split_cards = want.to_vec();
+        state.split.clear();
+        state.span = None;
+        state.dev = None;
+        state.gpu_pool = None;
+        state.mtp = None;
+        state.mtp_tried = false;
+        state.resident_all = false;
+        state.device_off = false;
+    }
+    Ok(())
+}
+
+/// The runs of a cut stack, made at its first forward: the ones before the last get states of their own, the
+/// last stays in `state` (with the head and the draft head).
+#[cfg(feature = "gpu")]
+fn make_split(state: &mut State, n_layers: usize) {
+    let n = state.split_cards.len().min(n_layers);
+    let cut: Vec<usize> = (0..=n).map(|i| i * n_layers / n).collect();
+    state.split = (0..n - 1)
+        .map(|i| {
+            let mut s = State::new(cut[i + 1] - cut[i]);
+            // the draft head belongs to the last run
+            s.mtp_tried = true;
+            s.span = Some((cut[i], cut[i + 1]));
+            s.hyper_out = true;
+            SplitSeg { card: state.split_cards[i], lo: cut[i], hi: cut[i + 1], state: Box::new(s) }
+        })
+        .collect();
+    state.span = Some((cut[n - 1], n_layers));
+    eprintln!(
+        "qwen4-device: {} layers over {} cards {:?}, cut at {:?}; the hidden rows pass through the host",
+        n_layers,
+        n,
+        &state.split_cards[..n],
+        &cut[1..n]
+    );
+}
+
+/// The skeleton tensors a run of a cut stack keeps on its card: its layers' own, and the model-wide ones on
+/// the last card.
+#[cfg(feature = "gpu")]
+fn span_skeleton(model: &cortiq_core::CmfModel, idxs: &[usize], span: (usize, usize), last: bool) -> Vec<usize> {
+    let layer_of = |name: &str| -> Option<usize> {
+        let at = name.find("layers.")?;
+        name[at + 7..].split('.').next()?.parse().ok()
+    };
+    idxs.iter()
+        .copied()
+        .filter(|&i| {
+            model.tensors.get(i).is_some_and(|t| match layer_of(&t.name) {
+                Some(l) => (span.0..span.1).contains(&l),
+                None => last,
+            })
+        })
+        .collect()
+}
+
 #[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 fn forward_token_device(
@@ -5447,9 +5750,121 @@ fn forward_token_device(
     )
 }
 
+/// The device forward of `ids`: on one card, or run by run over the cards of a cut stack (`forward_cards`).
 #[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 fn forward_tokens_device(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    ids: &[u32],
+    pos0: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    logits: &mut Vec<f32>,
+    want_logits: bool,
+) -> bool {
+    if state.split_cards.len() < 2 {
+        return forward_tokens_card(globals, layers, cfg, state, ids, pos0, inv_freq, pool, logits, want_logits);
+    }
+    forward_cards(globals, layers, cfg, state, ids, &[(0, ids.len())], pos0, inv_freq, pool, logits, want_logits)
+}
+
+/// One run's borrows handed to its card's thread for a call of `forward_cards`.
+#[cfg(feature = "gpu")]
+struct RunRefs<'a> {
+    globals: &'a Globals,
+    layers: &'a [Layer],
+    state: &'a mut State,
+}
+// SAFETY: a run's thread has its own `State` and its own layers (the slices are disjoint) for the length of the
+// call, and the calling thread joins it before the borrows end; of `Globals` the runs before the last read only
+// plain index lists, the embedding table the first alone, the head the last alone.
+#[cfg(feature = "gpu")]
+unsafe impl Send for RunRefs<'_> {}
+
+/// The chunks `(offset, rows)` of `ids` through the cards of a cut stack, in order: every run before the last on
+/// a thread of its own, the last on this one. A run hands a chunk's hidden rows to the next and goes on with the
+/// next chunk, so the cards of a long prompt work at once, each on a chunk of its own; within one chunk (a
+/// decode step, a verify window) a run's commands are encoded while the card before computes. Only the last
+/// chunk of the last run gives `logits`.
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn forward_cards(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    ids: &[u32],
+    chunks: &[(usize, usize)],
+    pos0: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    logits: &mut Vec<f32>,
+    want_logits: bool,
+) -> bool {
+    if state.device_off {
+        return false;
+    }
+    if state.split.is_empty() {
+        make_split(state, layers.len());
+    }
+    let mut segs = std::mem::take(&mut state.split);
+    let (last_lo, last_card) = (segs.last().map_or(0, |s| s.hi), state.split_cards[segs.len()]);
+    let verify = state.verify_window;
+    let ok = std::thread::scope(|sc| {
+        let mut feed: Option<std::sync::mpsc::Receiver<Vec<f32>>> = None;
+        let mut hs = Vec::with_capacity(segs.len());
+        for seg in segs.iter_mut() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(1);
+            let from = feed.replace(rx);
+            let (card, lo, hi) = (seg.card, seg.lo, seg.hi);
+            let run = RunRefs { globals, layers: &layers[lo..hi], state: &mut seg.state };
+            hs.push(sc.spawn(move || {
+                let run = run;
+                let RunRefs { globals, layers, state: s } = run;
+                s.verify_window = verify;
+                s.hyper_feed = from;
+                s.hyper_got = None;
+                let ok = crate::gpu::with_device(card, || {
+                    chunks.iter().all(|&(at, len)| {
+                        let mut none = Vec::new();
+                        forward_tokens_card(globals, layers, cfg, s, &ids[at..at + len], pos0 + at, inv_freq, None, &mut none, false)
+                            && s.hyper_got.take().is_some_and(|rows| tx.send(rows).is_ok())
+                    })
+                });
+                // a run that stops lets its neighbours stop too: its channels close
+                s.hyper_feed = None;
+                ok
+            }));
+        }
+        state.hyper_feed = feed;
+        let mut ok = crate::gpu::with_device(last_card, || {
+            chunks.iter().enumerate().all(|(j, &(at, len))| {
+                let head = want_logits && j + 1 == chunks.len();
+                forward_tokens_card(globals, &layers[last_lo..], cfg, state, &ids[at..at + len], pos0 + at, inv_freq, pool, logits, head)
+            })
+        });
+        state.hyper_feed = None;
+        for h in hs {
+            ok &= h.join().unwrap_or(false);
+        }
+        ok
+    });
+    state.split = segs;
+    if !ok {
+        // the runs have moved on unevenly: the sequence cannot continue on the cards
+        host_fallback_or_exit("a run of the cut stack refused a frame");
+        state.device_off = true;
+        state.split.clear();
+    }
+    ok
+}
+
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn forward_tokens_card(
     globals: &Globals,
     layers: &[Layer],
     cfg: &Cfg,
@@ -5482,6 +5897,7 @@ fn forward_tokens_device(
     }
     fn off(state: &mut State, why: &str) -> bool {
         if !state.device_off {
+            host_fallback_or_exit(why);
             tracing::warn!("qwen4 device path off: {why}");
             if std::env::var_os("CMF_QWEN_PROF").is_some() {
                 eprintln!("qwen4-device: off ({why})");
@@ -5536,13 +5952,17 @@ fn forward_tokens_device(
         let Some(mut dev) = q4::Dev::new(model.uid(), &g, &kinds) else {
             return off(state, "device state allocation refused");
         };
+        let skel_idxs = match state.span {
+            Some(span) => span_skeleton(&model, &globals.skeleton_idxs, span, !state.hyper_out),
+            None => globals.skeleton_idxs.clone(),
+        };
         if latent {
             let t0 = std::time::Instant::now();
             // The card takes the layers' expert banks its budget has room for beside the skeleton, the draft head
             // and the working memory; the banks of the other layers stay in host-visible system memory and the
             // kernels read them over the bus (`CMF_QWEN_LAT_VRAM_LAYERS=<n>` fixes how many go to the card).
             let bank = layers.iter().find_map(|l| q4::lat::LatDev::bank_bytes(l.latent.as_ref()?, &l.moe)).unwrap_or(0);
-            let skel: u64 = globals.skeleton_idxs.iter().filter_map(|&i| model.tensors.get(i)).map(|t| t.nbytes).sum();
+            let skel: u64 = skel_idxs.iter().filter_map(|&i| model.tensors.get(i)).map(|t| t.nbytes).sum();
             let room = crate::gpu_wgpu::device_vram_budget().saturating_sub(skel + (3u64 << 30));
             let on_card = std::env::var("CMF_QWEN_LAT_VRAM_LAYERS")
                 .ok()
@@ -5634,12 +6054,12 @@ fn forward_tokens_device(
             return off(state, "a shared expert with more than one tube");
         }
         let t0 = std::time::Instant::now();
-        let Some(bytes) = q4::prewarm(&model, &globals.skeleton_idxs) else {
+        let Some(bytes) = q4::prewarm(&model, &skel_idxs) else {
             return off(state, "skeleton does not fit the VRAM budget");
         };
         tracing::info!(
             "qwen4 device: {} skeleton tensors resident ({} MB) in {:.2}s",
-            globals.skeleton_idxs.len(),
+            skel_idxs.len(),
             bytes >> 20,
             t0.elapsed().as_secs_f64()
         );
@@ -5997,8 +6417,11 @@ fn forward_tokens_device(
     // A prompt chunk nobody reads anything back from (resident mode: no cold
     // winner to complete; no logits, no window, no profile) is left running
     // while the next one is encoded. Anything else first drains it.
+    // a run of a cut stack hands its rows on: they are read back at once
+    let export = state.hyper_out;
     let defer_readback = resident_all
         && !want_logits
+        && !export
         && ntok > 1
         && !state.verify_window
         && state.profile.is_none()
@@ -6099,7 +6522,8 @@ fn forward_tokens_device(
         frame_bytes,
         logit_rows,
         q4::head_stride(&model, lm_head_idx).unwrap_or(0),
-    );
+    )
+    .max(if export { dev.hyper_bytes(ntok) + 16 } else { 0 });
     if !dev.ensure_stage(stage_need) {
         failed = Some("readback stage allocation");
     }
@@ -6107,12 +6531,17 @@ fn forward_tokens_device(
     if frame_verify && !dev.checkpoint(&g) {
         failed = Some("copy frame checkpoint");
     }
-    for (t, &id) in ids.iter().enumerate() {
-        let mut emb = vec![0.0f32; cfg.hidden];
-        if (id as usize) < globals.embed.rows() {
-            globals.embed.row_f32(id as usize, &mut emb);
+    // a later run of a cut stack starts from the rows the run before leaves: taken when the first chain is
+    // submitted, so this run's commands are encoded while that card computes
+    let mut feed_due = state.hyper_feed.is_some();
+    if !feed_due {
+        for (t, &id) in ids.iter().enumerate() {
+            let mut emb = vec![0.0f32; cfg.hidden];
+            if (id as usize) < globals.embed.rows() {
+                globals.embed.row_f32(id as usize, &mut emb);
+            }
+            dev.seed(t, &emb, cfg.hc);
         }
-        dev.seed(t, &emb, cfg.hc);
     }
     // the PLE rows of every token of the chunk, against its own history
     let tp = std::time::Instant::now();
@@ -6122,7 +6551,7 @@ fn forward_tokens_device(
     // out in one submission; its layers are gated on the card so that a
     // cold expert in one of them leaves every later frame unexecuted, and
     // the chain resumes after the miss once the arena admitted it.
-    let frames_total = if want_logits { n + 1 } else { n };
+    let frames_total = if want_logits || export { n + 1 } else { n };
     // nothing can miss when every expert is resident: plain dispatches
     dev.gated = chain_len > 1 && !resident_all;
     let mut fi = 0usize;
@@ -6144,7 +6573,10 @@ fn forward_tokens_device(
     // the row stride of the head's logits in the stage (bytes)
     let mut lstride_out = 0usize;
     while fi < frames_total && failed.is_none() {
-        let hi = (fi + chain_len).min(frames_total);
+        // the frame that hands a cut stack's rows on starts a chain: the last layer's injection is then the
+        // chain head's pending one
+        let end_of = |from: usize| (from + chain_len).min(if export && from < n { n } else { frames_total });
+        let hi = end_of(fi);
         let t0 = std::time::Instant::now();
         let encode_chain = |lo: usize,
                             hi: usize,
@@ -6173,6 +6605,17 @@ fn forward_tokens_device(
             let mut lstride = 0usize;
             for f in lo..hi {
                 let inject_prev = f > lo;
+                if f == n && export {
+                    for i in 2..8 {
+                        q4::ts_mark(&mut enc, i);
+                    }
+                    if !dev.export_rows(&mut enc, stage_off, ntok) {
+                        return Err("the hidden rows overrun the readback stage");
+                    }
+                    logits_off = Some(stage_off as usize);
+                    stage_off += dev.hyper_bytes(ntok).div_ceil(16) * 16;
+                    continue;
+                }
                 if f == n {
                     for i in 2..8 {
                         q4::ts_mark(&mut enc, i);
@@ -6307,6 +6750,13 @@ fn forward_tokens_device(
         // copied out): it is left running and the next chain follows it into the queue as soon as it is encoded; only
         // the chain with the head is waited on. A fence per chain cost the card an idle gap per chain — the next
         // chain's queue submission ran after it (`CMF_QWEN_FREE_RUN=0`: the fence per chain).
+        if std::mem::take(&mut feed_due) {
+            let rows = state.hyper_feed.as_ref().and_then(|rx| rx.recv().ok());
+            if !rows.is_some_and(|r| dev.seed_rows(&r, ntok)) {
+                failed = Some("the rows of the run before");
+                break;
+            }
+        }
         if free_run && hi < frames_total && stage_off == 0 && arena.tier.is_none() {
             let uploads = arena.take_uploads();
             if q4::submit_indexed(uploads, cb).is_none() {
@@ -6355,7 +6805,7 @@ fn forward_tokens_device(
             let te = std::time::Instant::now();
             match encode_chain(
                 hi,
-                (hi + chain_len).min(frames_total),
+                end_of(hi),
                 dev,
                 arena,
                 &state.picks_prev,
@@ -6618,7 +7068,12 @@ fn forward_tokens_device(
                             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                             .collect()
                     };
-                    if snapshot {
+                    if export {
+                        let len = ntok * cfg.hc * cfg.hidden * 4;
+                        state.hyper_got = bytes.get(lo..lo + len).map(|b| {
+                            b.chunks_exact(4).map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
+                        });
+                    } else if snapshot {
                         // the rows stay as the card wrote them: the round reads their argmax in place and turns
                         // only the row it samples from into floats
                         state.window_rows =
@@ -6854,6 +7309,7 @@ fn forward_stream_device(
     let ntok = ids.len();
     if ntok <= q4::TMAX
         || state.device_off
+        || state.split_cards.len() > 1
         || state.resident_all
         || state.verify_window
         || state.pos != pos0
@@ -7894,11 +8350,52 @@ pub fn spec_round(
     inv_freq: &[f32],
     pool: Option<&Pool>,
 ) -> Option<SpecRound> {
-    use crate::gpu_wgpu::qwen4 as q4;
     #[cfg(feature = "cuda")]
     if crate::gpu_cuda::selected() {
         return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool);
     }
+    // a cut stack drafts and accepts on the last run's card (the draft head lives there)
+    if let Some(&card) = state.split_cards.get(state.split.len()).filter(|_| !state.split.is_empty()) {
+        return crate::gpu::with_device(card, || spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool));
+    }
+    spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool)
+}
+
+/// The recurrent state of the runs before the last, back to the window's row `a` as the last run's is.
+#[cfg(feature = "gpu")]
+fn split_rollback(state: &mut State, g: &crate::gpu_wgpu::qwen4::Geom, a: usize, k: usize, next_pos: usize) -> bool {
+    for seg in &mut state.split {
+        let s = &mut *seg.state;
+        let restored = crate::gpu::with_device(seg.card, || {
+            s.dev.as_mut().is_some_and(|d| {
+                let ok = d.restore(g, a + 1);
+                d.pos = next_pos + a + 1;
+                ok
+            })
+        });
+        if !restored || s.token_history.len() < k - a {
+            return false;
+        }
+        let keep = s.token_history.len() - (k - a);
+        s.token_history.truncate(keep);
+        s.pos = next_pos + a + 1;
+    }
+    true
+}
+
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn spec_round_card(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    next_pos: usize,
+    all_ids: &[u32],
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+) -> Option<SpecRound> {
+    use crate::gpu_wgpu::qwen4 as q4;
     if state.device_off || state.dev.is_none() || next_pos == 0 || all_ids.len() != next_pos + 1 {
         return None;
     }
@@ -7927,7 +8424,9 @@ pub fn spec_round(
     // A copy that has held goes on as a frame (`CMF_QWEN_COPY_FRAME`).
     let frame_k = copy_frame_cfg()
         .filter(|_| {
-            (state.resident_all || state.masked) && state.dev.as_ref().is_some_and(|d| d.o1.is_none())
+            (state.resident_all || state.masked)
+                && state.split.is_empty()
+                && state.dev.as_ref().is_some_and(|d| d.o1.is_none())
         })
         .and_then(|(most, factor)| copy_frame_drafts(most, factor, state.copy_run, state.draft_budget));
     let copy = sfx.filter(|s| s.strong > 0 && state.mtp.is_some()).and_then(|s| {
@@ -8305,6 +8804,9 @@ pub fn spec_round(
             if let Some(mut enc) = q4::new_encoder("qwen4-keep-r") {
                 dev.keep_r(&mut enc, a);
                 q4::submit_only(enc);
+            }
+            if !split_rollback(state, &g, a, k, next_pos) {
+                return None;
             }
         }
         (a, logits, t_accept)

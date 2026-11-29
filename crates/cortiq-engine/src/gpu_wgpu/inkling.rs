@@ -993,7 +993,7 @@ struct Pipes {
     layout: wgpu::BindGroupLayout,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 /// A prompt chunk's routed experts on the matrix units: an expert's grouped
 /// entries (up to 64 a workgroup) against 64 rows of its matrix, k 32 a step —
@@ -1145,8 +1145,8 @@ fn ink_moe_coop(@builtin(workgroup_id) wid: vec3<u32>,
 /// The grouped-expert coop pipeline, where the device's cooperative-matrix
 /// GEMM came up (`CMF_INKLING_COOP=0` off).
 fn coop_pipe(c: &Ctx) -> Option<&'static wgpu::ComputePipeline> {
-    static P: OnceLock<Option<wgpu::ComputePipeline>> = OnceLock::new();
-    P.get_or_init(|| {
+    static P: crate::gpu_wgpu::PerDev<Option<wgpu::ComputePipeline>> = crate::gpu_wgpu::PerDev::new();
+    P.get(c, || {
         if !coop_mode().1 || c.q4tp_mm_coop.is_none() {
             return None;
         }
@@ -1174,7 +1174,7 @@ const WRITABLE: [u32; 5] = [7, 8, 9, 10, 13];
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
             // one layout for every entry point: a dispatch binds all seventeen
             // (a dummy where a kernel reads nothing)

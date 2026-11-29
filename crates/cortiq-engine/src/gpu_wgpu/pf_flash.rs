@@ -390,8 +390,8 @@ pub(crate) type Pipe = (wgpu::ComputePipeline, wgpu::BindGroupLayout);
 /// The pipeline, once per context; None without the matrix units or f16,
 /// on rejection, or under `CMF_PF_FLASH=0`.
 pub(crate) fn pipe(c: &Ctx) -> Option<&'static Pipe> {
-    static P: std::sync::OnceLock<Option<Pipe>> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
+    static P: crate::gpu_wgpu::PerDev<Option<Pipe>> = crate::gpu_wgpu::PerDev::new();
+    P.get(c, || {
         if std::env::var("CMF_PF_FLASH").as_deref() == Ok("0") {
             return None;
         }

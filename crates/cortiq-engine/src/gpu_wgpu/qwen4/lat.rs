@@ -703,11 +703,11 @@ pub(crate) struct LatPipes {
     dn_r: wgpu::ComputePipeline,
 }
 
-static LAT_PIPES: std::sync::OnceLock<Option<LatPipes>> = std::sync::OnceLock::new();
+static LAT_PIPES: crate::gpu_wgpu::PerDev<Option<LatPipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn lat_pipes(c: &Ctx) -> Option<&'static LatPipes> {
     LAT_PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = qwen_module(c, "qwen4-latent", QWEN4_LAT_WGSL);
             if let Some(e) = pollster::block_on(scope.pop()) {

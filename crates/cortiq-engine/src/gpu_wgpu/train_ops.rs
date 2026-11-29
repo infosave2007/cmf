@@ -657,10 +657,10 @@ pub(super) struct Mod {
     pub(super) p: HashMap<&'static str, wgpu::ComputePipeline>,
 }
 
-static MODS: OnceLock<Mutex<HashMap<&'static str, Option<&'static Mod>>>> = OnceLock::new();
+static MODS: crate::gpu_wgpu::PerDev<Mutex<HashMap<&'static str, Option<&'static Mod>>>> = crate::gpu_wgpu::PerDev::new();
 
 pub(super) fn module(c: &Ctx, name: &'static str, src: &'static str, entries: &[&'static str]) -> Option<&'static Mod> {
-    let map = MODS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = MODS.get(c, || Mutex::new(HashMap::new()));
     let mut g = map.lock().unwrap();
     if let Some(m) = g.get(name) {
         return *m;

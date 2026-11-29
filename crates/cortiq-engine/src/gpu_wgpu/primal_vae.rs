@@ -154,11 +154,11 @@ struct Pipes {
     layout: wgpu::BindGroupLayout,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let ro = |b: u32| wgpu::BindGroupLayoutEntry {
                 binding: b,
                 visibility: wgpu::ShaderStages::COMPUTE,

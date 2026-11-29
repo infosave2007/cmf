@@ -46,11 +46,11 @@ struct Pipes {
     kv: Pipe,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             if c.device.limits().max_compute_workgroup_storage_size < 26 * 1024 {
                 tracing::warn!("Kimi-Linear kernels: workgroup storage under 26 KiB");
                 return None;

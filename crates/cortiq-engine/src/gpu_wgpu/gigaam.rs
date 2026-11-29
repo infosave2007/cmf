@@ -622,9 +622,9 @@ struct VadPipes {
     axpb: wgpu::ComputePipeline,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
-static FRONT_PIPES: OnceLock<Option<FrontPipes>> = OnceLock::new();
-static VAD_PIPES: OnceLock<Option<VadPipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
+static FRONT_PIPES: crate::gpu_wgpu::PerDev<Option<FrontPipes>> = crate::gpu_wgpu::PerDev::new();
+static VAD_PIPES: crate::gpu_wgpu::PerDev<Option<VadPipes>> = crate::gpu_wgpu::PerDev::new();
 
 /// The pipelines `make` creates with `mk(source, entry)`; None where the
 /// device rejects one.
@@ -654,7 +654,7 @@ fn compiled<T>(c: &Ctx, make: impl FnOnce(&dyn Fn(&str, &str) -> wgpu::ComputePi
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             compiled(c, |mk| Pipes {
                 act: mk(ACT_SRC, "ga_bias_act"),
                 add3: mk(ADD3_SRC, "ga_add3"),
@@ -674,12 +674,12 @@ fn pipes(c: &Ctx) -> Option<&'static Pipes> {
 }
 
 fn front_pipes(c: &Ctx) -> Option<&'static FrontPipes> {
-    FRONT_PIPES.get_or_init(|| compiled(c, |mk| FrontPipes { conv2d: mk(CONV2D_SRC, "ga_conv2d") })).as_ref()
+    FRONT_PIPES.get(c, || compiled(c, |mk| FrontPipes { conv2d: mk(CONV2D_SRC, "ga_conv2d") })).as_ref()
 }
 
 fn vad_pipes(c: &Ctx) -> Option<&'static VadPipes> {
     VAD_PIPES
-        .get_or_init(|| {
+        .get(c, || {
             compiled(c, |mk| VadPipes {
                 patch: mk(PATCH_SRC, "ga_patch1d"),
                 ln: mk(LN_SRC, "ga_ln"),

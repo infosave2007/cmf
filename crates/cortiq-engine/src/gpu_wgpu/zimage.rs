@@ -735,7 +735,7 @@ struct ZPipes {
     pipes: Mutex<HashMap<String, Arc<wgpu::ComputePipeline>>>,
 }
 
-static ZP: OnceLock<ZPipes> = OnceLock::new();
+static ZP: crate::gpu_wgpu::PerDev<ZPipes> = crate::gpu_wgpu::PerDev::new();
 
 /// The device context, but only where the fast path can run at all:
 /// cooperative matrices with the 16×16×16 f16→f32 shape (the parent's
@@ -820,7 +820,7 @@ pub(super) fn zctx() -> Option<&'static Ctx> {
 /// the tile + one flash block, N and K to the tile). `CMF_ZI_CHECKED=1`
 /// builds them checked, for debugging an out-of-range suspicion.
 pub(super) fn pipeline(c: &Ctx, key: &str, src: &str, entry: &str) -> Option<Arc<wgpu::ComputePipeline>> {
-    let zp = ZP.get_or_init(|| ZPipes {
+    let zp = ZP.get(c, || ZPipes {
         pipes: Mutex::new(HashMap::new()),
     });
     if let Some(p) = zp.pipes.lock().ok()?.get(key) {
@@ -1758,8 +1758,8 @@ fn mm_loop_2stage(
 pub(super) fn mm_pipe(c: &Ctx, g: MmCfg) -> Option<Arc<wgpu::ComputePipeline>> {
     // Per-config memo: the trainer asks for a pipeline per GEMM (thousands a
     // step); the key and the WGSL text are built only on the first ask.
-    static MEMO: std::sync::OnceLock<Mutex<HashMap<MmCfg, Arc<wgpu::ComputePipeline>>>> = std::sync::OnceLock::new();
-    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    static MEMO: crate::gpu_wgpu::PerDev<Mutex<HashMap<MmCfg, Arc<wgpu::ComputePipeline>>>> = crate::gpu_wgpu::PerDev::new();
+    let memo = MEMO.get(c, || Mutex::new(HashMap::new()));
     if let Some(p) = memo.lock().ok()?.get(&g) {
         return Some(p.clone());
     }

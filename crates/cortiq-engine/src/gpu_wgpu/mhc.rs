@@ -364,12 +364,12 @@ pub(crate) struct Pipes4 {
     pub merge: wgpu::ComputePipeline,
 }
 
-static PIPES4: OnceLock<Option<Pipes4>> = OnceLock::new();
+static PIPES4: crate::gpu_wgpu::PerDev<Option<Pipes4>> = crate::gpu_wgpu::PerDev::new();
 
 /// The four-stream kernels, compiled on first use.
 pub(crate) fn pipes4(c: &Ctx) -> Option<&'static Pipes4> {
     PIPES4
-        .get_or_init(|| {
+        .get(c, || {
             let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let m = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("mhc4"),
@@ -540,11 +540,11 @@ pub(crate) struct Pipes {
     pub merge_layout: wgpu::BindGroupLayout,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 pub(crate) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mk = |label: &str, src: &str, entry: &str| {
                 let m = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -781,7 +781,7 @@ fn engram4(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: 
 }
 "#;
 
-static ENGRAM: OnceLock<Option<wgpu::ComputePipeline>> = OnceLock::new();
+static ENGRAM: crate::gpu_wgpu::PerDev<Option<wgpu::ComputePipeline>> = crate::gpu_wgpu::PerDev::new();
 
 /// Hy4-flash's Engram step over the four streams of `rows` rows (`bufs4`):
 /// `v` the value projection `[rows][d]`, `k` the four key projections
@@ -800,7 +800,7 @@ pub(crate) fn encode_engram4(
     c2: &wgpu::Buffer,
 ) -> Option<()> {
     let pipe = ENGRAM
-        .get_or_init(|| {
+        .get(c, || {
             let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let m = c.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("engram4"), source: wgpu::ShaderSource::Wgsl(ENGRAM_SRC.into()) });
             let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

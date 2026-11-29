@@ -941,6 +941,10 @@ struct Ctx {
     /// Scratch a sliding layer's window passes through on its way to the
     /// front of its mirror.
     move_tmp: Mutex<Option<Buf>>,
+    /// The card's ordinal (`CMF_CUDA_DEVICE` / `CMF_CUDA_DEVICES`).
+    ordinal: i32,
+    /// The cards whose memory this one's copies and kernels reach directly (peer access on).
+    peers: Mutex<Vec<i32>>,
 }
 
 // SAFETY: the raw handles are used only under `st`'s lock, with the context
@@ -1177,7 +1181,33 @@ pub(crate) fn kt_stop_as(label: &str) {
     }
 }
 
-fn init() -> Res<Ctx> {
+/// The cards this process may use, in the order a model's layers take them: `CMF_CUDA_DEVICES=0,1,2,3`
+/// (ordinals, or `all`), else the one card of `CMF_CUDA_DEVICE` (default 0). The first is the primary card:
+/// every path that knows one card runs there.
+pub(crate) fn device_list() -> Vec<i32> {
+    static V: OnceLock<Vec<i32>> = OnceLock::new();
+    V.get_or_init(|| {
+        let one = || vec![std::env::var("CMF_CUDA_DEVICE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)];
+        let Ok(v) = std::env::var("CMF_CUDA_DEVICES") else { return one() };
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("all") {
+            let mut n: i32 = 0;
+            // SAFETY: plain driver calls; a failure leaves one card.
+            let ok = unsafe { cs::is_culib_present() } && cu::init().is_ok() && unsafe { cs::cuDeviceGetCount(&mut n) }.result().is_ok();
+            return if ok && n > 0 { (0..n).collect() } else { one() };
+        }
+        let mut list: Vec<i32> = Vec::new();
+        for x in v.split(',').filter_map(|x| x.trim().parse::<i32>().ok()) {
+            if x >= 0 && !list.contains(&x) {
+                list.push(x);
+            }
+        }
+        if list.is_empty() { one() } else { list }
+    })
+    .clone()
+}
+
+fn init_at(ordinal: i32) -> Res<Ctx> {
     unsafe {
         if !cs::is_culib_present() {
             return Err("the NVIDIA driver library (libcuda) was not found".into());
@@ -1190,8 +1220,6 @@ fn init() -> Res<Ctx> {
         }
     }
     cu::init().map_err(derr)?;
-    let ordinal: i32 =
-        std::env::var("CMF_CUDA_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let dev = cu::device::get(ordinal).map_err(derr)?;
     let cuctx = unsafe { cu::primary_ctx::retain(dev) }.map_err(derr)?;
     unsafe { cu::ctx::set_current(cuctx) }.map_err(derr)?;
@@ -1203,6 +1231,7 @@ fn init() -> Res<Ctx> {
     CC_MAJOR.store(major as u32, Ordering::SeqCst);
     SM_COUNT.store(attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) as u32, Ordering::SeqCst);
     let arch = match (major, minor) {
+        (7, 0) => Some("compute_70"),
         (7, 5) => Some("compute_75"),
         (8, 0) => Some("compute_80"),
         (8, 6) => Some("compute_86"),
@@ -1289,14 +1318,35 @@ fn init() -> Res<Ctx> {
         resident: AtomicU64::new(0),
         kv_bytes: AtomicU64::new(0),
         move_tmp: Mutex::new(None),
+        ordinal,
+        peers: Mutex::new(Vec::new()),
     })
+}
+
+/// The context of card `ordinal`: the primary card's, or one made on first use and kept for the process.
+/// It is left current on the calling thread.
+fn ctx_at(ordinal: i32) -> Res<&'static Ctx> {
+    let first = primary().ok_or_else(|| "no CUDA device".to_string())?;
+    if first.ordinal == ordinal {
+        first.current()?;
+        return Ok(first);
+    }
+    static MORE: Mutex<Vec<&'static Ctx>> = Mutex::new(Vec::new());
+    let mut more = MORE.lock().unwrap();
+    if let Some(c) = more.iter().find(|c| c.ordinal == ordinal) {
+        c.current()?;
+        return Ok(c);
+    }
+    let c: &'static Ctx = Box::leak(Box::new(init_at(ordinal)?));
+    more.push(c);
+    Ok(c)
 }
 
 fn ctx_or_reason() -> &'static Result<Ctx, String> {
     static CTX: OnceLock<Result<Ctx, String>> = OnceLock::new();
     CTX.get_or_init(|| {
         CTX_BUILT.store(true, Ordering::Relaxed);
-        init().inspect_err(|e| {
+        init_at(device_list()[0]).inspect_err(|e| {
             tracing::warn!("cuda backend unavailable — CPU fallback: {e}");
             if debug() {
                 eprintln!("cuda backend unavailable: {e}");
@@ -1305,8 +1355,264 @@ fn ctx_or_reason() -> &'static Result<Ctx, String> {
     })
 }
 
-fn ctx() -> Option<&'static Ctx> {
+/// The primary card's context.
+fn primary() -> Option<&'static Ctx> {
     ctx_or_reason().as_ref().ok()
+}
+
+thread_local! {
+    /// The card this thread's entry points use while a span of a stack that lies over several cards runs
+    /// (`on_card`); unset, the primary card.
+    static SEL: std::cell::Cell<Option<&'static Ctx>> = const { std::cell::Cell::new(None) };
+}
+
+fn ctx() -> Option<&'static Ctx> {
+    if let Some(c) = SEL.with(|s| s.get()) {
+        return Some(c);
+    }
+    // a thread the engine pinned to a card (`--gpus N`: a layer span or a server slot a card): that card
+    if let Some(d) = crate::gpu::pinned_device() {
+        return ctx_at(pinned_ordinal(d)).ok();
+    }
+    primary()
+}
+
+/// The CUDA ordinal of the engine's device index `d`: the `d`-th card of `CMF_CUDA_DEVICES` when it lists
+/// that many, else the ordinal `d` itself.
+fn pinned_ordinal(d: usize) -> i32 {
+    let list = device_list();
+    if list.len() > 1 { list.get(d).copied().unwrap_or(d as i32) } else { d as i32 }
+}
+
+/// How many NVIDIA cards the driver shows (0 without the driver).
+pub fn device_count() -> usize {
+    let mut n: i32 = 0;
+    // SAFETY: plain driver calls.
+    let ok = unsafe { cs::is_culib_present() } && cu::init().is_ok() && unsafe { cs::cuDeviceGetCount(&mut n) }.result().is_ok();
+    if ok { n.max(0) as usize } else { 0 }
+}
+
+/// `on_card` as a scope: the thread's card is `c` until the guard is dropped.
+struct CardGuard(Option<&'static Ctx>);
+
+impl CardGuard {
+    fn enter(c: &'static Ctx) -> Self {
+        let was = SEL.with(|s| s.replace(Some(c)));
+        let _ = c.current();
+        Self(was)
+    }
+}
+
+impl Drop for CardGuard {
+    fn drop(&mut self) {
+        SEL.with(|s| s.set(self.0));
+        if let Some(p) = self.0.or_else(primary) {
+            let _ = p.current();
+        }
+    }
+}
+
+/// Run `f` with `c` as this thread's card: every entry point inside it takes `c`. The card that was the
+/// thread's before is current again afterwards.
+fn on_card<T>(c: &'static Ctx, f: impl FnOnce() -> T) -> T {
+    let was = SEL.with(|s| s.replace(Some(c)));
+    let _ = c.current();
+    let r = f();
+    SEL.with(|s| s.set(was));
+    if let Some(p) = was.or_else(primary) {
+        let _ = p.current();
+    }
+    r
+}
+
+/// Where `nl` layers are cut for `n` cards: `CMF_CUDA_SPLIT=a,b,..` names the first layer of the second,
+/// third, .. card; without it the runs are even. Returns `n + 1` bounds from 0 to `nl`.
+pub(crate) fn layer_cut(nl: usize, n: usize) -> Vec<usize> {
+    let n = n.clamp(1, nl.max(1));
+    if let Ok(v) = std::env::var("CMF_CUDA_SPLIT") {
+        let at: Vec<usize> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let rising = at.windows(2).all(|w| w[0] < w[1]);
+        if at.len() + 1 == n && rising && at.first().is_some_and(|&a| a > 0) && at.last().is_some_and(|&a| a < nl) {
+            return std::iter::once(0).chain(at).chain(std::iter::once(nl)).collect();
+        }
+        eprintln!("cuda: CMF_CUDA_SPLIT={v} does not cut {nl} layers for {n} cards; even runs instead");
+    }
+    (0..=n).map(|i| i * nl / n).collect()
+}
+
+#[cfg(test)]
+mod layer_cut_tests {
+    use super::layer_cut;
+
+    /// Even runs without `CMF_CUDA_SPLIT` (the test sets no environment): every layer on exactly one card, the
+    /// bounds rising from 0 to the layer count, and never more runs than layers.
+    #[test]
+    fn layers_are_cut_in_even_runs() {
+        assert_eq!(layer_cut(48, 4), vec![0, 12, 24, 36, 48]);
+        assert_eq!(layer_cut(42, 4), vec![0, 10, 21, 31, 42]);
+        assert_eq!(layer_cut(48, 1), vec![0, 48]);
+        assert_eq!(layer_cut(3, 8), vec![0, 1, 2, 3]);
+        for (nl, n) in [(7usize, 2usize), (61, 3), (100, 7)] {
+            let cut = layer_cut(nl, n);
+            assert_eq!((cut[0], *cut.last().unwrap(), cut.len()), (0, nl, n + 1));
+            assert!(cut.windows(2).all(|w| w[0] < w[1]), "{cut:?}");
+        }
+    }
+}
+
+/// A stack that lies over several cards: card `i` holds the layers `cut[i]..cut[i + 1]` of the model (absolute
+/// indices; a layer past the last bound is the last card's). A graph call runs its layers card after card, the
+/// hidden rows coming back to the host between two of them and going up to the next.
+struct Spread {
+    cards: Vec<&'static Ctx>,
+    cut: Vec<usize>,
+}
+
+impl Spread {
+    fn card_of(&self, layer: usize) -> &'static Ctx {
+        let i = (1..self.cards.len()).rev().find(|&i| layer >= self.cut[i]).unwrap_or(0);
+        self.cards[i]
+    }
+
+    /// The pieces of the layers `base..base + n` by card: the card and the piece's bounds inside the span.
+    fn spans(&self, base: usize, n: usize) -> Vec<(&'static Ctx, usize, usize)> {
+        let last = self.cards.len() - 1;
+        let mut out = Vec::new();
+        for (i, &c) in self.cards.iter().enumerate() {
+            let lo = self.cut[i].max(base);
+            let hi = if i == last { base + n } else { self.cut[i + 1].min(base + n) };
+            if lo < hi {
+                out.push((c, lo - base, hi - base));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct Spreads {
+    /// By model (its mapping's address): `None` = it stays on one card.
+    by_model: HashMap<usize, Option<Arc<Spread>>>,
+    /// By sequence, for the entry points that are given no model.
+    by_kv: HashMap<u64, Arc<Spread>>,
+}
+
+static SPREADS: Mutex<Option<Spreads>> = Mutex::new(None);
+
+/// `--gpus N`: every stack of this process lies over the first `n` cards (0: as the environment says).
+static SPREAD_FORCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `run --gpus N` / `serve --gpus N` on this backend: the stacks loaded from now on are cut over the first `n`
+/// cards of `CMF_CUDA_DEVICES` (the cards 0..n when it lists fewer). The backend cuts a stack itself: its K/V
+/// mirrors and recurrent states live on the cards, so a layer's card is the same for a prompt and for a token.
+pub fn force_spread(n: usize) {
+    SPREAD_FORCE.store(if n >= 2 { n } else { 0 }, Ordering::SeqCst);
+    if let Some(t) = SPREADS.lock().unwrap().as_mut() {
+        t.by_model.clear();
+        t.by_kv.clear();
+    }
+}
+
+/// The cards a stack may lie over, the first the primary one, and whether their number is an order
+/// (`--gpus N`) and not a ceiling.
+pub(crate) fn spread_ords() -> (Vec<i32>, bool) {
+    let list = device_list();
+    match SPREAD_FORCE.load(Ordering::SeqCst) {
+        0 => (list, false),
+        n if list.len() >= n => (list[..n].to_vec(), true),
+        n => {
+            // the primary card first, then the others by ordinal
+            let first = list[0];
+            let mut v = vec![first];
+            v.extend((0..device_count() as i32).filter(|&o| o != first).take(n - 1));
+            (v, true)
+        }
+    }
+}
+
+/// How many cards a model takes: `CMF_CUDA_SPREAD=all` every card of `CMF_CUDA_DEVICES`, `=<n>` that many,
+/// otherwise as many as its weights need (one, when they fit the first card).
+fn spread_cards(model: &CmfModel, first: &Ctx, listed: usize) -> usize {
+    let bytes: u64 = model.tensors.iter().map(|e| e.nbytes).sum();
+    let budget = first.total_mem.saturating_sub(3 << 30).max(1);
+    let want = match std::env::var("CMF_CUDA_SPREAD").ok().as_deref().map(str::trim) {
+        Some("all") => listed,
+        Some(v) if v.parse::<usize>().is_ok() => v.parse::<usize>().unwrap_or(1),
+        _ => ((bytes as f64 * 1.2) / budget as f64).ceil() as usize,
+    };
+    want.clamp(1, listed)
+}
+
+/// The spread of `model` (decided at its first graph call), noted for the sequence `kv_id`; `None`: the model
+/// is on one card, or this thread is already inside a card's span.
+fn spread_of(model: &Arc<CmfModel>, kv_id: u64) -> Option<Arc<Spread>> {
+    // inside a card's span already, or on a card the engine pinned this thread to
+    if SEL.with(|s| s.get()).is_some() || crate::gpu::pinned_device().is_some() {
+        return None;
+    }
+    let (ords, forced) = spread_ords();
+    if ords.len() < 2 {
+        return None;
+    }
+    let first = primary()?;
+    let key = Arc::as_ptr(model) as usize;
+    let mut t = SPREADS.lock().unwrap();
+    let t = t.get_or_insert_with(Spreads::default);
+    let sp = t
+        .by_model
+        .entry(key)
+        .or_insert_with(|| {
+            let nl = model.arch().num_layers;
+            let n = if forced { ords.len() } else { spread_cards(model, first, ords.len()) }.min(nl.max(1));
+            if n < 2 {
+                return None;
+            }
+            let mut cards = Vec::with_capacity(n);
+            for &o in &ords[..n] {
+                match ctx_at(o) {
+                    Ok(c) => cards.push(c),
+                    Err(e) => {
+                        tracing::warn!("cuda: card {o} is not available ({e}); the model stays on card {}", first.ordinal);
+                        let _ = first.current();
+                        return None;
+                    }
+                }
+            }
+            let _ = first.current();
+            let cut = layer_cut(nl, n);
+            tracing::info!("cuda: {nl} layers over {n} cards {:?}, cut at {:?}; the rows pass through the host", &ords[..n], &cut[1..cut.len() - 1]);
+            Some(Arc::new(Spread { cards, cut }))
+        })
+        .clone();
+    if let Some(sp) = &sp {
+        t.by_kv.insert(kv_id, sp.clone());
+    }
+    sp
+}
+
+/// The spread the sequence `kv_id` runs on, if a graph call has set one.
+fn spread_known(kv_id: u64) -> Option<Arc<Spread>> {
+    if SEL.with(|s| s.get()).is_some() || crate::gpu::pinned_device().is_some() {
+        return None;
+    }
+    SPREADS.lock().unwrap().as_ref().and_then(|t| t.by_kv.get(&kv_id).cloned())
+}
+
+/// The card of a sequence's layer: the thread's card inside a span, the spread's card of that layer, else
+/// the primary card.
+fn ctx_layer(kv_id: u64, layer: usize) -> Option<&'static Ctx> {
+    match spread_known(kv_id) {
+        Some(sp) => Some(sp.card_of(layer)),
+        None => ctx(),
+    }
+}
+
+/// Every card a sequence has state on.
+fn cards_of(kv_id: u64) -> Vec<&'static Ctx> {
+    match spread_known(kv_id) {
+        Some(sp) => sp.cards.clone(),
+        None => ctx().into_iter().collect(),
+    }
 }
 
 /// What `cortiq gpu` says about this backend: the card, or why there is none.
@@ -1353,6 +1659,43 @@ static BATCH_NS: AtomicU64 = AtomicU64::new(0);
 impl Ctx {
     fn current(&self) -> Res<()> {
         unsafe { cu::ctx::set_current(self.cuctx) }.map_err(derr)
+    }
+
+    /// Open this card's memory to `other` and the other's to this one, so a copy between them goes card to
+    /// card (NVLink where they have it, PCIe peer-to-peer otherwise) and not through the host. `false`: the
+    /// cards cannot reach each other and their copies go through the host. Leaves this context current.
+    fn peer_with(&self, other: &Ctx) -> bool {
+        if self.ordinal == other.ordinal || self.peers.lock().unwrap().contains(&other.ordinal) {
+            return true;
+        }
+        let open = |a: &Ctx, b: &Ctx| -> bool {
+            let (Ok(da), Ok(db)) = (cu::device::get(a.ordinal), cu::device::get(b.ordinal)) else { return false };
+            let mut can: i32 = 0;
+            // SAFETY: plain driver calls on live contexts.
+            unsafe {
+                if cs::cuDeviceCanAccessPeer(&mut can, da, db).result().is_err() || can == 0 || a.current().is_err() {
+                    return false;
+                }
+                match cs::cuCtxEnablePeerAccess(b.cuctx, 0).result() {
+                    Ok(()) => true,
+                    Err(e) => e.0 == cs::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED,
+                }
+            }
+        };
+        let ok = open(other, self) && open(self, other);
+        let _ = self.current();
+        if ok {
+            self.peers.lock().unwrap().push(other.ordinal);
+            other.peers.lock().unwrap().push(self.ordinal);
+        }
+        ok
+    }
+
+    /// Queue on this card's stream a copy of `bytes` from `src` on the card `from` to `dst` here. What
+    /// `src` holds must be final: wait for `from`'s stream first. This context is current.
+    fn copy_from(&self, dst: cs::CUdeviceptr, from: &Ctx, src: cs::CUdeviceptr, bytes: usize) -> Res<()> {
+        // SAFETY: both ranges are live allocations of their contexts, `bytes` long.
+        unsafe { cs::cuMemcpyPeerAsync(dst, self.cuctx, src, from.cuctx, bytes, self.stream) }.result().map_err(derr)
     }
 
     fn sync(&self) -> Res<()> {
@@ -2595,6 +2938,75 @@ pub fn forward_token_graph(
     layer_base: usize,
     hidden_too: bool,
 ) -> TokenGraphOutcome {
+    // a stack over several cards: its layers card after card, the hidden row through the host between them
+    // (a looped stack, a multi-step burst and a sealed far field stay on one card)
+    let plain = steps == 1 && loop_norm_at.is_empty() && !o1.iter().any(Option::is_some);
+    if plain && let Some(sp) = spread_of(model, kv_id) {
+        let n = layers.len();
+        let mut ran_all = 0usize;
+        for (si, (c, lo, hi)) in sp.spans(layer_base, n).into_iter().enumerate() {
+            let last = hi == n;
+            let mut ran = hi - lo;
+            let r = on_card(c, || {
+                forward_token_graph_one(
+                    model, kv_id, &layers[lo..hi], if o1.is_empty() { o1 } else { &o1[lo..hi] }, o1_epoch, invf, &mut *h, nh, nkv, hd, attn_scale, rd,
+                    hidden, position, cap, gemma, eps, if last { lm_head } else { None }, final_norm, &mut *logits, loop_norm_at, steps,
+                    Some(&mut ran), layer_base + lo, last && hidden_too,
+                )
+            });
+            match r {
+                TokenGraphOutcome::Completed => {}
+                TokenGraphOutcome::Declined if si == 0 => return TokenGraphOutcome::Declined,
+                _ => {
+                    tracing::error!("cuda: card {} did not take its layers {}..{} of a stack over several cards", c.ordinal, layer_base + lo, layer_base + hi);
+                    return TokenGraphOutcome::Failed;
+                }
+            }
+            ran_all += ran;
+            if ran < hi - lo {
+                break;
+            }
+        }
+        if let Some(lr) = layers_run {
+            *lr = ran_all;
+        }
+        return TokenGraphOutcome::Completed;
+    }
+    forward_token_graph_one(
+        model, kv_id, layers, o1, o1_epoch, invf, h, nh, nkv, hd, attn_scale, rd, hidden, position, cap, gemma, eps, lm_head, final_norm, logits,
+        loop_norm_at, steps, layers_run, layer_base, hidden_too,
+    )
+}
+
+/// [`forward_token_graph`] on this thread's card.
+#[allow(clippy::too_many_arguments)]
+fn forward_token_graph_one(
+    model: &Arc<CmfModel>,
+    kv_id: u64,
+    layers: &[GraphLayer],
+    o1: &[Option<Vec<crate::nystrom::O1DeviceView<'_>>>],
+    o1_epoch: u64,
+    invf: &[f32],
+    h: &mut [f32],
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    attn_scale: f32,
+    rd: usize,
+    hidden: usize,
+    position: usize,
+    cap: usize,
+    gemma: bool,
+    eps: f32,
+    lm_head: Option<(&GraphW, usize)>,
+    final_norm: &[f32],
+    logits: &mut Vec<f32>,
+    loop_norm_at: &[usize],
+    steps: usize,
+    layers_run: Option<&mut usize>,
+    layer_base: usize,
+    hidden_too: bool,
+) -> TokenGraphOutcome {
     let Some(c) = ctx() else { return TokenGraphOutcome::Declined };
     let mut layers_run = layers_run;
     // the hybrid arm takes the stacks only it has kernels for (GDN, gated or
@@ -2919,12 +3331,91 @@ pub fn set_batch_kv_hint(rows: usize) {
     if let Some(c) = ctx() {
         c.st.lock().unwrap().kv_hint = rows;
     }
+    // and the other cards of a stack that lies over several
+    if SEL.with(|s| s.get()).is_none()
+        && let Some(t) = SPREADS.lock().unwrap().as_ref()
+    {
+        for sp in t.by_model.values().flatten() {
+            for c in &sp.cards {
+                c.st.lock().unwrap().kv_hint = rows;
+            }
+        }
+    }
 }
 
 /// Batched prompt graph: `k` contiguous positions through every layer, the
 /// projections and FFNs as GEMMs over weights expanded once per chunk.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_batch_graph_at(
+    model: &Arc<CmfModel>,
+    kv_id: u64,
+    layer_base: usize,
+    layers: &[GraphLayer],
+    invf: &[f32],
+    h: &mut [f32],
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    rd: usize,
+    hidden: usize,
+    positions: &[usize],
+    cap: usize,
+    gemma: bool,
+    eps: f32,
+    attn_scale: f32,
+    k: usize,
+    o1: &[Option<Vec<crate::nystrom::O1DeviceView<'_>>>],
+    o1_epoch: u64,
+    spec: Option<crate::gpu::SpecTail<'_>>,
+    layers_run: Option<&mut usize>,
+) -> BatchGraphOutcome {
+    // a stack over several cards: the chunk's rows card after card (a looped stack and a sealed far field
+    // stay on one card)
+    let plain = crate::gpu::batch_loop_norm().is_none() && !o1.iter().any(Option::is_some);
+    if plain && let Some(sp) = spread_of(model, kv_id) {
+        let n = layers.len();
+        let mut spec = spec;
+        let mut ran_all = 0usize;
+        let defer = BATCH_DEFER.with(|d| d.get());
+        for (si, (c, lo, hi)) in sp.spans(layer_base, n).into_iter().enumerate() {
+            let last = hi == n;
+            let tail = if last { spec.take() } else { None };
+            let mut ran = hi - lo;
+            // the rows of a card that is not the last one are the next card's input: they come back
+            BATCH_DEFER.with(|d| d.set(defer && last));
+            let r = on_card(c, || {
+                forward_batch_graph_one(
+                    model, kv_id, layer_base + lo, &layers[lo..hi], invf, &mut *h, nh, nkv, hd, rd, hidden, positions, cap, gemma, eps, attn_scale, k,
+                    if o1.is_empty() { o1 } else { &o1[lo..hi] }, o1_epoch, tail, Some(&mut ran),
+                )
+            });
+            BATCH_DEFER.with(|d| d.set(defer));
+            match r {
+                BatchGraphOutcome::Completed => {}
+                BatchGraphOutcome::Declined if si == 0 => return BatchGraphOutcome::Declined,
+                _ => {
+                    tracing::error!("cuda: card {} did not take its layers {}..{} of a prompt chunk over several cards", c.ordinal, layer_base + lo, layer_base + hi);
+                    return BatchGraphOutcome::Failed;
+                }
+            }
+            ran_all += ran;
+            if ran < hi - lo {
+                break;
+            }
+        }
+        if let Some(lr) = layers_run {
+            *lr = ran_all;
+        }
+        return BatchGraphOutcome::Completed;
+    }
+    forward_batch_graph_one(
+        model, kv_id, layer_base, layers, invf, h, nh, nkv, hd, rd, hidden, positions, cap, gemma, eps, attn_scale, k, o1, o1_epoch, spec, layers_run,
+    )
+}
+
+/// [`forward_batch_graph_at`] on this thread's card.
+#[allow(clippy::too_many_arguments)]
+fn forward_batch_graph_one(
     model: &Arc<CmfModel>,
     kv_id: u64,
     layer_base: usize,
@@ -3280,6 +3771,13 @@ pub fn forward_batch_graph_at(
 
 /// Drop a sequence's K/V mirrors.
 pub fn kv_reset(kv_id: u64) {
+    let cards = cards_of(kv_id);
+    if cards.len() > 1 {
+        for c in cards {
+            on_card(c, || kv_reset(kv_id));
+        }
+        return;
+    }
     let Some(c) = ctx() else { return };
     let mut st = c.st.lock().unwrap();
     if c.current().is_err() || c.sync().is_err() {
@@ -3597,46 +4095,86 @@ pub fn mtp_chain(
     embed: &GraphW,
     layer_base: usize,
 ) -> Result<Vec<u32>, bool> {
-    let Some(c) = ctx() else { return Err(false) };
-    hyb::mtp_chain(
-        c, model, kv_id, layer, invf, h0, e0, t0, k, nh, nkv, hd, attn_scale, rd, hidden, position, cap, gemma, eps, lm_head,
-        final_norm, eh, enorm, hnorm, embed, layer_base,
-    )
+    let Some(c) = ctx_layer(kv_id, layer_base) else { return Err(false) };
+    on_card(c, || {
+        hyb::mtp_chain(
+            c, model, kv_id, layer, invf, h0, e0, t0, k, nh, nkv, hd, attn_scale, rd, hidden, position, cap, gemma, eps, lm_head,
+            final_norm, eh, enorm, hnorm, embed, layer_base,
+        )
+    })
 }
 
 /// After a partial speculative acceptance: the sequence's GDN states back to
 /// the verify window's start, the accepted rows `..= slot` replayed.
 pub fn gdn_spec_restore(kv_id: u64, slot: usize, base_pos: usize, expected_layers: usize) -> bool {
+    let cards = cards_of(kv_id);
+    if cards.len() > 1 {
+        // every card restores the layers it holds; together they are the expected ones
+        let mut done = 0usize;
+        for c in cards {
+            match on_card(c, || hyb::spec_restore_n(kv_id, slot, base_pos)) {
+                Some(n) => done += n,
+                None => return false,
+            }
+        }
+        return done == expected_layers;
+    }
     hyb::spec_restore(kv_id, slot, base_pos, expected_layers)
 }
 
 /// Snapshot every GDN state of the sequence at prompt position `pos`.
 pub fn gdn_snapshot(kv_id: u64, pos: usize) -> bool {
+    let cards = cards_of(kv_id);
+    if cards.len() > 1 {
+        // a card without a GDN layer of the sequence has nothing to keep
+        let mut any = false;
+        for c in cards {
+            if on_card(c, || hyb::gdn_count(kv_id)) == 0 {
+                continue;
+            }
+            if !on_card(c, || hyb::gdn_snapshot(kv_id, pos)) {
+                return false;
+            }
+            any = true;
+        }
+        return any;
+    }
     hyb::gdn_snapshot(kv_id, pos)
 }
 
 /// Every GDN state of the sequence back to its snapshot at `pos`.
 pub fn gdn_snapshot_restore(kv_id: u64, pos: usize) -> bool {
+    let cards = cards_of(kv_id);
+    if cards.len() > 1 {
+        let held: Vec<&'static Ctx> = cards.into_iter().filter(|&c| on_card(c, || hyb::gdn_count(kv_id)) > 0).collect();
+        // all or nothing: every card must hold the snapshot before one of them goes back
+        if held.is_empty() || !held.iter().all(|&c| on_card(c, || hyb::gdn_snapshot_at(kv_id, pos))) {
+            return false;
+        }
+        return held.into_iter().all(|c| on_card(c, || hyb::gdn_snapshot_restore(kv_id, pos)));
+    }
     hyb::gdn_snapshot_restore(kv_id, pos)
 }
 
 /// A recurrent state of this sequence's layer lives on the card.
 pub fn state_resident(kv_id: u64, layer: usize) -> bool {
-    let Some(c) = ctx() else { return false };
+    let Some(c) = ctx_layer(kv_id, layer) else { return false };
     let st = c.st.lock().unwrap();
     hyb::state_resident(&st, kv_id, layer)
 }
 
 /// A GDN layer's state back to the host (`[ring | S]`).
 pub fn gdn_state_read(kv_id: u64, layer: usize) -> Option<Vec<f32>> {
-    let c = ctx()?;
-    let st = c.st.lock().unwrap();
-    c.current().ok()?;
-    hyb::gdn_state_read(c, &st, kv_id, layer)
+    let c = ctx_layer(kv_id, layer)?;
+    on_card(c, || {
+        let st = c.st.lock().unwrap();
+        c.current().ok()?;
+        hyb::gdn_state_read(c, &st, kv_id, layer)
+    })
 }
 
 pub fn kv_stored(kv_id: u64, layer: usize) -> Option<usize> {
-    let c = ctx()?;
+    let c = ctx_layer(kv_id, layer)?;
     c.st.lock().unwrap().kv.get(&(kv_id, layer)).map(|m| m.stored)
 }
 
@@ -3663,7 +4201,7 @@ pub(crate) fn streams_take() -> Vec<f32> {
 }
 
 pub fn kv_set_stored(kv_id: u64, layer: usize, stored: usize) -> bool {
-    let Some(c) = ctx() else { return false };
+    let Some(c) = ctx_layer(kv_id, layer) else { return false };
     let mut st = c.st.lock().unwrap();
     // a block-routed layer's index keys step back with its mirror
     hyb::route_set_stored(&mut st, kv_id, layer, stored);
@@ -3689,7 +4227,8 @@ pub fn kv_pull_host(
     nkv: usize,
     hd: usize,
 ) -> Option<(Vec<f32>, Vec<f32>, usize)> {
-    let c = ctx()?;
+    let c = ctx_layer(kv_id, layer)?;
+    let _on = CardGuard::enter(c);
     let st = c.st.lock().unwrap();
     c.current().ok()?;
     let m = st.kv.get(&(kv_id, layer))?;

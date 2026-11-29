@@ -980,14 +980,17 @@ impl ChatCompletionsRequest {
         self.reasoning_format.as_deref() == Some("none")
     }
 
-    /// Effective enable_thinking: top-level field, else chat_template_kwargs.
+    /// Effective enable_thinking: top-level field, else chat_template_kwargs, else OpenAI's
+    /// `reasoning_effort: "none"` (a client that asks for no reasoning that way gets none).
     fn thinking(&self) -> Option<bool> {
-        self.enable_thinking.or_else(|| {
-            self.chat_template_kwargs
-                .as_ref()
-                .and_then(|k| k.get("enable_thinking"))
-                .and_then(|v| v.as_bool())
-        })
+        self.enable_thinking
+            .or_else(|| {
+                self.chat_template_kwargs
+                    .as_ref()
+                    .and_then(|k| k.get("enable_thinking"))
+                    .and_then(|v| v.as_bool())
+            })
+            .or_else(|| (self.reasoning_effort.as_ref().and_then(|v| v.as_str()) == Some("none")).then_some(false))
     }
 }
 

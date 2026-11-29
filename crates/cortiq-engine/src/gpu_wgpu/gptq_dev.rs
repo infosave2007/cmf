@@ -502,11 +502,11 @@ struct Pipes {
     p: HashMap<&'static str, wgpu::ComputePipeline>,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let lim = c.device.limits();
             if lim.max_compute_workgroup_storage_size < 32768 {
                 return None;
