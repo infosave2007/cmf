@@ -924,7 +924,7 @@ struct Pipes {
     sg: bool,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn build(c: &Ctx, pl: &wgpu::PipelineLayout, label: &str, src: &str, entries: &[&'static str], p: &mut std::collections::HashMap<&'static str, wgpu::ComputePipeline>) -> bool {
     let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -954,7 +954,7 @@ fn build(c: &Ctx, pl: &wgpu::PipelineLayout, label: &str, src: &str, entries: &[
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let lim = c.device.limits();
             if lim.max_storage_buffers_per_shader_stage < NBIND - 1 || lim.max_compute_workgroup_storage_size < 17408 {
                 return None;

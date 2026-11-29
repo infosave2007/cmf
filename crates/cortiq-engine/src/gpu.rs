@@ -1443,6 +1443,12 @@ pub fn current_device() -> usize {
     CUR_DEV.with(|c| c.get()).unwrap_or_else(default_device)
 }
 
+/// The device this thread was pinned to (`set_current_device`, `with_device`), `None` while it runs on
+/// the default one: a backend that spreads a model over its cards on its own does so only then.
+pub fn pinned_device() -> Option<usize> {
+    CUR_DEV.with(|c| c.get())
+}
+
 /// Pin this thread to a device. Server slots call it once per request;
 /// the worker pool propagates it into its threads, so a dispatch begun
 /// on card 1 does not finish on card 0.
@@ -1458,15 +1464,128 @@ pub fn with_device<R>(dev: usize, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// A stack cut over several cards by the pipeline (`--gpus N` on wgpu): `(card, first layer, last layer)`
+/// by the sequence's mirror id. A wgpu context holds its own K/V mirrors and recurrent states, keyed by
+/// (id, layer); with the cut written here every call that names a layer goes to the card holding it, and
+/// the prompt's batched graph is cut at the same boundaries as the token graph, so a layer's rows are
+/// written and read on one card. (The CUDA backend cuts a stack itself: `gpu_cuda::Spread`.)
+type CardPlan = Arc<Vec<(usize, usize, usize)>>;
+static CARD_PLANS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, CardPlan>>> =
+    std::sync::OnceLock::new();
+
+/// Write (`Some`) or forget the cut of one sequence.
+pub fn card_plan_set(kv_id: u64, plan: Option<CardPlan>) {
+    let mut g = CARD_PLANS.get_or_init(Default::default).lock().unwrap();
+    match plan {
+        Some(p) if p.len() > 1 => {
+            g.insert(kv_id, p);
+        }
+        _ => {
+            g.remove(&kv_id);
+        }
+    }
+}
+
+fn card_plan(kv_id: u64) -> Option<CardPlan> {
+    // `CMF_CARD_CUT=0` (a diagnostic): the facade ignores the cut, as before it knew of one. The prompt's
+    // graph then runs whole on the thread's card and a span's token graph on another card misses its rows.
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("CMF_CARD_CUT").as_deref() == Ok("0")) {
+        return None;
+    }
+    CARD_PLANS.get()?.lock().unwrap().get(&kv_id).cloned()
+}
+
+/// Whether the sequence's stack is cut over several cards here.
+pub fn card_plan_active(kv_id: u64) -> bool {
+    card_plan(kv_id).is_some()
+}
+
+/// `f` on the card that holds `layer` of the sequence (this thread's card when the stack is not cut).
+#[allow(dead_code)]
+fn on_layer_card<R>(kv_id: u64, layer: usize, f: impl FnOnce() -> R) -> R {
+    match card_plan(kv_id).and_then(|p| p.iter().find(|&&(_, a, b)| (a..=b).contains(&layer)).map(|s| s.0)) {
+        Some(dev) => with_device(dev, f),
+        None => f(),
+    }
+}
+
+/// `f` once on every card of the sequence (once on this thread's card when the stack is not cut).
+#[allow(dead_code)]
+fn on_each_card(kv_id: u64, mut f: impl FnMut()) {
+    match card_plan(kv_id) {
+        Some(p) => {
+            for &(dev, _, _) in p.iter() {
+                with_device(dev, &mut f);
+            }
+        }
+        None => f(),
+    }
+}
+
+/// The parts of layers `[base, base + n)` by card: `(card, first, end)`. None when the stack is not cut.
+#[allow(dead_code)]
+fn card_spans(kv_id: u64, base: usize, n: usize) -> Option<Vec<(usize, usize, usize)>> {
+    let p = card_plan(kv_id)?;
+    Some(
+        p.iter()
+            .filter_map(|&(dev, a, b)| {
+                let (lo, hi) = (a.max(base), (b + 1).min(base + n));
+                (lo < hi).then_some((dev, lo, hi))
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod card_plan_tests {
+    use super::*;
+
+    #[test]
+    fn a_span_is_cut_at_the_cards_boundaries() {
+        let id = 0xC0FFEE_0001u64;
+        assert_eq!(card_spans(id, 0, 42), None);
+        card_plan_set(id, Some(Arc::new(vec![(0, 0, 20), (1, 21, 41)])));
+        assert!(card_plan_active(id));
+        // the whole stack, a span inside one card, a span over the boundary, one layer
+        assert_eq!(card_spans(id, 0, 42), Some(vec![(0, 0, 21), (1, 21, 42)]));
+        assert_eq!(card_spans(id, 21, 21), Some(vec![(1, 21, 42)]));
+        assert_eq!(card_spans(id, 18, 6), Some(vec![(0, 18, 21), (1, 21, 24)]));
+        assert_eq!(card_spans(id, 20, 1), Some(vec![(0, 20, 21)]));
+        // a layer's calls go to its card and come back
+        let before = pinned_device();
+        assert_eq!(on_layer_card(id, 30, current_device), 1);
+        assert_eq!(on_layer_card(id, 3, current_device), 0);
+        assert_eq!(pinned_device(), before);
+        let mut seen = Vec::new();
+        on_each_card(id, || seen.push(current_device()));
+        assert_eq!(seen, vec![0, 1]);
+        // one card is no cut
+        card_plan_set(id, Some(Arc::new(vec![(0, 0, 41)])));
+        assert!(!card_plan_active(id));
+        card_plan_set(id, None);
+        assert_eq!(card_spans(id, 0, 42), None);
+    }
+}
+
 /// How many GPUs this process can address (wgpu adapter count; 1 on
 /// Metal, 0 without a backend).
 pub fn device_count() -> usize {
+    #[cfg(feature = "cuda")]
+    if crate::gpu_cuda::selected() {
+        return crate::gpu_cuda::device_count();
+    }
     #[cfg(all(feature = "gpu", not(target_os = "macos")))]
     {
         return crate::gpu_wgpu::adapter_count();
     }
     #[cfg(not(all(feature = "gpu", not(target_os = "macos"))))]
     {
+        // macOS on the wgpu backend (`CMF_GPU=wgpu`): its adapters, and the test aid's virtual cards
+        #[cfg(feature = "gpu")]
+        if backend() == Backend::Wgpu {
+            return crate::gpu_wgpu::adapter_count().max(1);
+        }
         usize::from(backend_available())
     }
 }
@@ -2776,36 +2895,51 @@ pub fn forward_token_graph(
 ) -> TokenGraphOutcome {
     match backend() {
         #[cfg(feature = "gpu")]
-        Backend::Wgpu => crate::gpu_wgpu::forward_token_graph(
-            model,
-            kv_id,
-            layers,
-            o1,
-            o1_epoch,
-            invf,
-            h,
-            nh,
-            nkv,
-            hd,
-            attn_scale,
-            rd,
-            hidden,
-            inter,
-            position,
-            cap,
-            gemma,
-            eps,
-            lm_head,
-            final_norm,
-            logits,
-            loop_norm_at,
-            steps,
-            embed,
-            ids_out,
-            layers_run,
-            layer_base,
-            hidden_too,
-        ),
+        Backend::Wgpu => {
+            // A stack cut over several cards: one submit runs on one card, so a span that crosses a boundary
+            // is not this graph's (the pipeline asks a card's own span at a time); a span inside one card
+            // runs there whichever card the thread was on.
+            let spans = card_spans(kv_id, layer_base, layers.len()).unwrap_or_default();
+            if spans.len() > 1 {
+                return TokenGraphOutcome::Declined;
+            }
+            let run = || {
+                crate::gpu_wgpu::forward_token_graph(
+                    model,
+                    kv_id,
+                    layers,
+                    o1,
+                    o1_epoch,
+                    invf,
+                    h,
+                    nh,
+                    nkv,
+                    hd,
+                    attn_scale,
+                    rd,
+                    hidden,
+                    inter,
+                    position,
+                    cap,
+                    gemma,
+                    eps,
+                    lm_head,
+                    final_norm,
+                    logits,
+                    loop_norm_at,
+                    steps,
+                    embed,
+                    ids_out,
+                    layers_run,
+                    layer_base,
+                    hidden_too,
+                )
+            };
+            match spans.first() {
+                Some(&(dev, _, _)) => with_device(dev, run),
+                None => run(),
+            }
+        }
         #[cfg(feature = "cuda")]
         Backend::Cuda => crate::gpu_cuda::forward_token_graph(
             model,
@@ -3271,10 +3405,65 @@ pub fn forward_batch_graph_at(
 ) -> BatchGraphOutcome {
     match backend() {
         #[cfg(feature = "gpu")]
-        Backend::Wgpu => crate::gpu_wgpu::forward_batch_graph_at(
-            model, kv_id, layer_base, layers, invf, h, nh, nkv, hd, rd, hidden, inter, positions,
-            cap, gemma, eps, attn_scale, k, o1, o1_epoch, spec, layers_run,
-        ),
+        Backend::Wgpu => {
+            let spans = card_spans(kv_id, layer_base, layers.len()).unwrap_or_default();
+            if spans.len() <= 1 {
+                let run = || {
+                    crate::gpu_wgpu::forward_batch_graph_at(
+                        model, kv_id, layer_base, layers, invf, h, nh, nkv, hd, rd, hidden, inter, positions,
+                        cap, gemma, eps, attn_scale, k, o1, o1_epoch, spec, layers_run,
+                    )
+                };
+                return match spans.first() {
+                    Some(&(dev, _, _)) => with_device(dev, run),
+                    None => run(),
+                };
+            }
+            // A stack cut over several cards: each card runs its layers over the same rows, the boundary rows
+            // come back to the host between them (one read a card a chunk), the head's tail rides the last.
+            // What one call's arms cannot follow across cards declines: kept layer outputs, a looped stack's
+            // inner norms, sealed O(1) layers. A device prefix (`layers_run`) may end on any card: the caller
+            // runs the layers after it on the host, as on one card.
+            if batch_loop_norm().is_some() || crate::gpu_wgpu::layer_taps_armed() || o1.iter().any(Option::is_some) {
+                return BatchGraphOutcome::Declined;
+            }
+            let _hold = crate::gpu_wgpu::batch_defer_hold();
+            let prefix = layers_run.is_some() && spec.is_none();
+            let mut spec = spec;
+            let last = spans.len() - 1;
+            let mut done = layers.len();
+            for (i, &(dev, lo, hi)) in spans.iter().enumerate() {
+                let part = &layers[lo - layer_base..hi - layer_base];
+                let tail = if i == last { spec.take() } else { None };
+                let mut ran = part.len();
+                let out = with_device(dev, || {
+                    crate::gpu_wgpu::forward_batch_graph_at(
+                        model, kv_id, lo, part, invf, h, nh, nkv, hd, rd, hidden, inter, positions, cap,
+                        gemma, eps, attn_scale, k, &[], o1_epoch, tail, prefix.then_some(&mut ran),
+                    )
+                });
+                match out {
+                    BatchGraphOutcome::Completed => {}
+                    // nothing was written yet: the caller's own path reads the chunk
+                    BatchGraphOutcome::Declined if i == 0 => return BatchGraphOutcome::Declined,
+                    // the cards before this one already hold the chunk's rows; with a prefix asked for, the
+                    // caller's host path takes the layers from here, otherwise the sequence starts over
+                    BatchGraphOutcome::Declined if prefix => {
+                        done = lo - layer_base;
+                        break;
+                    }
+                    _ => return BatchGraphOutcome::Failed,
+                }
+                if ran < part.len() {
+                    done = lo - layer_base + ran;
+                    break;
+                }
+            }
+            if let Some(n) = layers_run {
+                *n = done;
+            }
+            BatchGraphOutcome::Completed
+        }
         #[cfg(feature = "cuda")]
         Backend::Cuda => crate::gpu_cuda::forward_batch_graph_at(
             model, kv_id, layer_base, layers, invf, h, nh, nkv, hd, rd, hidden, positions, cap,
@@ -3362,7 +3551,7 @@ pub fn graph_kv_set_stored(kv_id: u64, layer: usize, stored: usize) -> bool {
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::kv_mirror_set_stored(kv_id, layer, stored);
+        return on_layer_card(kv_id, layer, || crate::gpu_wgpu::kv_mirror_set_stored(kv_id, layer, stored));
     }
     #[cfg(target_os = "macos")]
     if backend() == Backend::Metal {
@@ -3382,7 +3571,7 @@ pub fn graph_kv_stored(_kv_id: u64, _layer: usize) -> Option<usize> {
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::kv_mirror_stored(_kv_id, _layer);
+        return on_layer_card(_kv_id, _layer, || crate::gpu_wgpu::kv_mirror_stored(_kv_id, _layer));
     }
     None
 }
@@ -3396,7 +3585,7 @@ pub fn graph_state_resident(_kv_id: u64, _layer: usize) -> bool {
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::graph_state_resident(_kv_id, _layer);
+        return on_layer_card(_kv_id, _layer, || crate::gpu_wgpu::graph_state_resident(_kv_id, _layer));
     }
     false
 }
@@ -3625,7 +3814,7 @@ pub fn graph_gdn_state_read(_kv_id: u64, _layer: usize) -> Option<Vec<f32>> {
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::graph_gdn_state_read(_kv_id, _layer);
+        return on_layer_card(_kv_id, _layer, || crate::gpu_wgpu::graph_gdn_state_read(_kv_id, _layer));
     }
     None
 }
@@ -3645,6 +3834,16 @@ pub fn graph_kv_read_rows(
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
+        if card_plan_active(_kv_id) {
+            // a cut stack: each layer's rows from its own card
+            return _reqs
+                .iter()
+                .map(|r| {
+                    on_layer_card(_kv_id, r.0, || crate::gpu_wgpu::kv_mirror_read_rows(_kv_id, std::slice::from_ref(r), _nkv, _hd))
+                        .and_then(|mut v| v.pop())
+                })
+                .collect();
+        }
         return crate::gpu_wgpu::kv_mirror_read_rows(_kv_id, _reqs, _nkv, _hd);
     }
     None
@@ -3669,7 +3868,7 @@ pub fn graph_kv_pull_host(
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::kv_mirror_pull_host(_kv_id, _layer, _from, _to, _nkv, _hd);
+        return on_layer_card(_kv_id, _layer, || crate::gpu_wgpu::kv_mirror_pull_host(_kv_id, _layer, _from, _to, _nkv, _hd));
     }
     None
 }
@@ -3736,7 +3935,7 @@ pub fn graph_kv_reset(_kv_id: u64) {
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        crate::gpu_wgpu::kv_mirror_reset(_kv_id);
+        on_each_card(_kv_id, || crate::gpu_wgpu::kv_mirror_reset(_kv_id));
         crate::gpu_wgpu::embryo_graph_reset(_kv_id);
     }
 }

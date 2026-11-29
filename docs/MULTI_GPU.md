@@ -39,6 +39,10 @@ away. The two sides verify they hold the same weights by `dir_hash`
 before a token moves. `--net-dtype f16` halves the bytes on the wire;
 `f32` (the default) is bit-exact.
 
+**The native CUDA backend** (`CMF_GPU=cuda`) cuts a stack over its cards itself: `CMF_CUDA_DEVICES` lists
+them, a model takes as many as its weights need, and `--gpus N` asks for a number. A 110 GB file runs over four
+32 GB cards that way. See [Several cards](CUDA.md#several-cards).
+
 ## Measured, 2×RTX 5090
 
 Single-stream decode, one card against the split, 96 tokens:
@@ -60,6 +64,59 @@ requests, aggregate:
 | model | 1 GPU | replicas, 2 GPU |
 |---|---|---|
 | Qwen3.6 35B-A3B W2 | 115.3 tok/s | **218.5 tok/s** (1.9×) |
+
+## Measured, 4×Tesla V100
+
+4x Tesla V100-SXM2 32 GB, Xeon E5-2690 v4, PCIe 3.0 x8 a card behind a switch, driver 580.178. MiniCPM5-2B
+q4tp.
+
+Layer split over wgpu (Vulkan), `cortiq bench --ctx 2048 --tokens 100 --ignore-eos`, one stream; the text is
+the same on one, two and four cards:
+
+| cards | prompt, tok/s | decode, tok/s |
+|---:|---:|---:|
+| 1 | 1089 | 96 |
+| 2 | 1035 | 96 |
+| 4 | 561 | 57 |
+
+Four cards take turns on a small model, so each is busy a fraction of the time and clocks down (720–1290 MHz
+against 1530 MHz on one card during decode). The split is for models that need the room.
+
+Replicas, `cortiq serve --gpus 4`, eight requests, four at once, aggregate; the answers are the same as with one
+card:
+
+| backend | 1 card | 4 cards |
+|---|---:|---:|
+| Vulkan (wgpu) | 85 tok/s | 364 tok/s |
+| CUDA | 77 tok/s | 559 tok/s |
+
+The layer split keeps the whole-token graph on every card: the prompt's batched pass is cut at the same layer
+boundaries, and a layer's K/V rows and recurrent state stay on its card. `CMF_SPLIT_GRAPH=0` keeps the
+per-layer path (much slower). `CMF_GPU_VIRTUAL_CARDS=N` runs a cut over N contexts of one card, to test it.
+
+## Edge0 over wgpu (Vulkan)
+
+A latent-expert Fast Code file (Edge0) lies over several cards on wgpu too: each card holds a run of layers with
+their experts, the token's hidden rows pass from card to card through the host, and the cards work as a pipeline
+(a prompt's frames overlap; in decode the next card's commands are encoded while the card before computes).
+
+```bash
+cortiq serve edge0-145b.cmf --gpus 4        # the file does not fit one card, so it is cut across them
+cortiq run edge0-145b.cmf --gpus 4 --prompt "..."
+```
+
+Edge0-145B on 4×Tesla V100 32 GB (no cooperative matrix on this card), `cortiq serve --gpus 4`, greedy,
+thinking off, a new code context in every request:
+
+| prompt, tokens | prompt, tok/s | decode, tok/s |
+|---:|---:|---:|
+| 1 737 | 374 | 40 |
+| 6 281 | 453 | 42 |
+| 24 049 | 471 | 31 |
+
+The text is the same as on one card, where the experts that do not fit stay in system memory and decode runs at
+5.4 tok/s. Full-width Fast Code files are cut over several cards on CUDA only. `CMF_QWEN_HOST_FALLBACK=0` stops
+the process instead of running such a stack on the host when a card refuses it.
 
 ## Video
 

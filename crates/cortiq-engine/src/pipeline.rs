@@ -693,6 +693,10 @@ impl Drop for Pipeline {
         // the async replay writes into `kv_cache` Vecs about to be freed
         let _ = crate::gpu_metal::wait_replay();
         crate::gpu::kv_mirror_drop(self.graph_kv_id);
+        if self.gpu_plan.is_some() {
+            crate::gpu::graph_kv_reset(self.graph_kv_id);
+            crate::gpu::card_plan_set(self.graph_kv_id, None);
+        }
     }
 }
 
@@ -703,6 +707,7 @@ impl Drop for Pipeline {
         // this pipeline's sequence id.  Release that sequence image when a
         // pooled pipeline is dropped; model weights stay cached for reuse.
         crate::gpu::graph_kv_reset(self.graph_kv_id);
+        crate::gpu::card_plan_set(self.graph_kv_id, None);
     }
 }
 
@@ -2727,6 +2732,12 @@ impl Pipeline {
     /// prefill runs through the token graph keeps its device state as the
     /// authority and is left untouched.
     fn prepare_kv_reuse(&mut self, reuse_from: usize) -> bool {
+        // The Fast Code stack holds its sequence itself (host caches or the device's): it continues exactly where
+        // it stands, and nowhere else. The per-layer walk below is not its cache (`kv_cache` has no layers for
+        // it: the second turn of a chat on Vulkan panicked there).
+        if let Some(b) = &self.qwen4_exp {
+            return crate::qwen4_exp::position(&b.3) == reuse_from;
+        }
         if self.dory.is_some() || self.graph_prefill_preferred() {
             return true;
         }
@@ -7523,7 +7534,7 @@ impl Pipeline {
         {
             // The device path takes several prompt tokens per layer frame;
             // the host path runs them one by one inside the same call.
-            let end = (pos + crate::qwen4_exp::prefill_chunk()).min(input_ids.len());
+            let end = (pos + crate::qwen4_exp::prefill_call()).min(input_ids.len());
             let want_logits = end == input_ids.len();
             let mut lg = Vec::new();
             if let Some(b) = &mut self.qwen4_exp {
@@ -12997,7 +13008,7 @@ impl Pipeline {
         // generation's own prefill took 6.4 s.
         if task_mask.is_none() && pos == 0 && self.qwen4_exp.is_some() {
             while pos < ids.len() && !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let end = (pos + crate::qwen4_exp::prefill_chunk()).min(ids.len());
+                let end = (pos + crate::qwen4_exp::prefill_call()).min(ids.len());
                 let want = end == ids.len();
                 let mut lg = Vec::new();
                 if let Some(b) = &mut self.qwen4_exp {
@@ -13631,7 +13642,7 @@ impl Pipeline {
         b.3.reset();
         let mut pos = 0usize;
         while pos < ids.len() {
-            let end = (pos + crate::qwen4_exp::prefill_chunk()).min(ids.len());
+            let end = (pos + crate::qwen4_exp::prefill_call()).min(ids.len());
             let mut lg = Vec::new();
             crate::qwen4_exp::forward_tokens(&b.0, &b.1, &b.2, &mut b.3, &ids[pos..end], pos, &self.inv_freq, self.pool.as_deref(), &mut lg, false);
             pos = end;
@@ -18051,6 +18062,12 @@ impl Pipeline {
         upto_excl: usize,
         layers_run: &mut usize,
     ) -> Option<Result<Vec<f32>, ()>> {
+        // A stack this pipeline cuts over several cards (`--gpus N` on wgpu): the prompt's batched graph is cut
+        // at the same boundaries (`gpu::forward_batch_graph_at`), so a span's whole-token graph finds its
+        // layers' K/V rows on its own card. `CMF_SPLIT_GRAPH=0` keeps the layer path (rows on the host).
+        if self.gpu_plan.is_some() && std::env::var("CMF_SPLIT_GRAPH").as_deref() == Ok("0") {
+            return None;
+        }
         self.try_token_graph_wgpu_steps(
             hidden,
             position,
@@ -22121,6 +22138,38 @@ impl Pipeline {
         devices: Option<&[usize]>,
         at: Option<usize>,
     ) -> Result<(), String> {
+        // rows a card holds for the old cut are not the new cut's
+        if self.gpu_plan.is_some() {
+            crate::gpu::graph_kv_reset(self.graph_kv_id);
+        }
+        let r = self.set_gpu_plan_cut(devices, at);
+        // The wgpu facade sends a layer's mirror calls to its card and cuts the prompt's batched graph at the
+        // same boundaries by this record (`gpu::card_plan_set`).
+        crate::gpu::card_plan_set(self.graph_kv_id, self.gpu_plan.clone());
+        r
+    }
+
+    fn set_gpu_plan_cut(
+        &mut self,
+        devices: Option<&[usize]>,
+        at: Option<usize>,
+    ) -> Result<(), String> {
+        // The CUDA backend cuts a stack by card itself (a layer's K/V mirror and recurrent state live on its
+        // card, for the prompt and for every token alike): the plan here stays empty, and it is told how many.
+        #[cfg(feature = "cuda")]
+        if crate::gpu_cuda::selected() {
+            crate::gpu_cuda::force_spread(devices.map_or(0, <[usize]>::len));
+            self.gpu_plan = None;
+            return Ok(());
+        }
+        // The Fast Code stack on wgpu cuts itself run by run (`qwen4_exp::set_cards`): its device state is not
+        // the per-layer one the plan below routes.
+        #[cfg(feature = "gpu")]
+        if let Some(b) = self.qwen4_exp.as_mut() {
+            crate::qwen4_exp::set_cards(&b.1, &mut b.3, devices.unwrap_or(&[]))?;
+            self.gpu_plan = None;
+            return Ok(());
+        }
         let Some(devs) = devices.filter(|d| d.len() > 1) else {
             self.gpu_plan = None;
             return Ok(());

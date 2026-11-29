@@ -785,8 +785,8 @@ const PART_WORDS: usize = 256 * 32768;
 
 /// The column reductions' partial sums (one buffer: every op is ordered).
 fn part_buf(c: &Ctx) -> &'static wgpu::Buffer {
-    static PART: std::sync::OnceLock<wgpu::Buffer> = std::sync::OnceLock::new();
-    PART.get_or_init(|| train_ops::zeros(c, PART_WORDS))
+    static PART: crate::gpu_wgpu::PerDev<wgpu::Buffer> = crate::gpu_wgpu::PerDev::new();
+    PART.get(c, || train_ops::zeros(c, PART_WORDS))
 }
 
 /// Term of a column reduction.

@@ -332,7 +332,7 @@ pub(crate) struct Pipes {
     pub(crate) gdn: Pipe,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn build_module(c: &Ctx, label: &str, src: String, entries: &[&str]) -> Option<Vec<Pipe>> {
     let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -364,7 +364,7 @@ fn build_module(c: &Ctx, label: &str, src: String, entries: &[&str]) -> Option<V
 
 pub(crate) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let mut d = build_module(c, "cmf-moe-q4ts", decode_src(), &["q4ts_repack", "q4ts_gu", "q4ts_dn"])?.into_iter();
             let mut g = build_module(c, "cmf-moe-q4ts-g", grouped_src(), &["q4ts_ggu", "q4ts_gdn"])?.into_iter();
             Some(Pipes {

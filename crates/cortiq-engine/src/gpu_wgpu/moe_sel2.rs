@@ -283,12 +283,12 @@ pub(crate) struct Pipes {
     pub batch_l: wgpu::BindGroupLayout,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 /// The two kernels, compiled on first use (None: the device refused them).
 pub(crate) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mk = |src: &str, entry: &str| {
                 let m = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {

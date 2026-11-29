@@ -504,12 +504,60 @@ CMF_GPU=cuda cortiq nvg-train m.cmf --teacher teacher.cmf --calib text.txt --tok
 
 0.8B 训练后的留出 KL：CUDA 为 1.4440，wgpu 为 1.4490；在 CUDA 上重复转换得到相同的字节。
 
+## 多张显卡
+
+一张显卡放不下的层栈，会按层切分到交给进程的几张显卡上。每张卡保存自己那些层的权重、K/V 行和循环状态；
+token 的状态从一张卡传到下一张卡。
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=all cortiq serve edge0-145b.cmf            # 110 GB 的文件放在四张 32 GB 的卡上
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,3 cortiq run model.cmf --prompt "..."   # 只用这几张卡，按这个顺序
+CMF_GPU=cuda cortiq run model.cmf --gpus 2 --prompt "..."                  # 不论大小都切到两张卡上
+```
+
+- `CMF_CUDA_DEVICES` 按序号列出显卡，`all` 表示驱动能看到的全部显卡；不设置时后端只用一张卡。
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID` 让序号与 `nvidia-smi` 一致。
+- Fast Code 栈（Qwen3.8-Flash-Next、Edge0）铺满列出的所有显卡。其他栈按权重所需取用列表中的显卡
+  （文件字节数乘以 1.2，对比单卡显存减去 3 GiB）；`CMF_CUDA_SPREAD=all|N` 或 `--gpus N` 直接指定张数。
+- 切分按层数均分；`CMF_CUDA_SPLIT=12,24,36` 指定第二、第三、第四张卡的起始层。
+- Fast Code 栈用卡间拷贝传递状态（有 NVLink 就走 NVLink，否则走 PCIe 点对点），并以流水线方式读取提示：
+  提示分成若干段，每张卡各处理一段，主机同时准备下一段的行。其他栈经由主机传递 token 的行。
+- compute capability 为 7.0 和 7.5 的显卡（Tesla V100、T4、RTX 20）可运行稠密分支和 Fast Code 栈；
+  混合分支需要 8.0 及以上，在这些卡上设置 `CMF_GPU=cuda` 时混合文件由主机计算。
+- `CMF_QWEN_HOST_FALLBACK=0`：显卡拒绝 Fast Code 栈时进程直接停止，而不是改在主机上运行；
+  适用于只打算在显卡上运行的文件。
+
+### 四张 Tesla V100 上的 Edge0-145B
+
+4 张 Tesla V100-SXM2 32 GB（compute capability 7.0，交换芯片后的 PCIe 3.0 x8，卡间 NVLink），Xeon
+E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，每张卡 12 层，全部 24 576 个专家都在
+显卡上（每张卡 17.8-19.7 GiB），51.8 GB 的 n-gram 表锁定在主机内存中。`cortiq serve`，贪心解码，不思考，
+每个请求使用新的代码上下文：
+
+| 提示，token | 提示，tok/s | 解码，tok/s |
+|---:|---:|---:|
+| 1 737 | 1213 | 64 |
+| 6 282 | 1991 | 61 |
+| 24 047 | 2188 | 57 |
+| 51 198 | 2572 | 50 |
+| 102 163 | 2474 | 49 |
+
+提示 2 151 token、回答 4 012 token 的编程任务以 74 tok/s 解码；草稿头的三个草稿在这里有 86 % 被接受，
+而在长上下文之后的散文中约为一半，此时每轮起草更少（`CMF_QWEN_DRAFT_KEEP`）。
+
 ## 选项
 
 | 变量 | 含义 |
 |---|---|
 | `CMF_GPU=cuda` | 选择该后端（需以 `--features cuda` 构建） |
 | `CMF_CUDA_DEVICE=N` | 显卡序号，默认 0 |
+| `CMF_CUDA_DEVICES=0,1,..\|all` | 层栈可以铺开的显卡，第一张为主卡 |
+| `CMF_CUDA_SPREAD=all\|N` | 模型取用其中几张，而不是按权重大小决定 |
+| `CMF_CUDA_SPLIT=a,b,..` | 第二、第三……张卡的起始层，而不是均分 |
+| `CMF_QWEN_PIPE=0` | 显卡依次读取 Fast Code 提示，不走流水线（`CMF_QWEN_PIPE_ROWS=N`：每段的 token 数） |
+| `CMF_QWEN_QSA_SPARSE=N` | 上下文达到 N 个 token 后，Fast Code 注意力只对查询可见的键打分；0：对掩码下的全部键打分。compute capability 7.x 上默认 12 288，更新的显卡上默认 0（尚未实测） |
+| `CMF_QWEN_DRAFT_KEEP=P` | Fast Code 的一轮只起草成立概率不低于该值的位置；0：始终用草稿头的深度。compute capability 7.x 上默认 0.6，更新的显卡上默认 0（尚未实测） |
+| `CMF_QWEN_HOST_FALLBACK=0` | 显卡拒绝 Fast Code 栈时停止进程，而不是改在主机上运行 |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | 提示的精度，见上 |
 | `CMF_CUDA_BATCH=N` | 每块的提示行数，默认 1024 |
 | `CMF_GPU_VRAM_MB=N` | 权重预算，代替显卡内存减 2 GB |

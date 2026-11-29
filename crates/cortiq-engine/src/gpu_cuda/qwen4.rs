@@ -82,7 +82,7 @@ macro_rules! qfuncs {
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, hist, gdn_conv, gdn_prep, gdn_gb, gdn_scan, gdn_scan_c, gdn_out, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, ple_gate, ple_conv, route, expand_exp, expand_q8, to_wt, zero, gather, act,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, expand_exp, expand_q8, to_wt, zero, gather, act,
     scatter, shared_add, argmax, mtp_fuse, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red,
 );
 unsafe impl Send for QFuncs {}
@@ -237,20 +237,25 @@ impl Tune {
     }
 }
 
-static QF: OnceLock<Result<QFuncs, String>> = OnceLock::new();
-
-fn qf(c: &Ctx) -> Res<&'static QFuncs> {
-    QF.get_or_init(|| {
+/// The module of `qwen4.cu` on the card of `c`: compiled once a card (a kernel handle belongs to its context).
+fn qf(c: &'static Ctx) -> Res<&'static QFuncs> {
+    static QF: Mutex<Vec<(usize, Result<&'static QFuncs, String>)>> = Mutex::new(Vec::new());
+    let key = c as *const Ctx as usize;
+    let mut all = QF.lock().unwrap();
+    if let Some((_, q)) = all.iter().find(|(k, _)| *k == key) {
+        return q.clone();
+    }
+    let made = (|| -> Res<&'static QFuncs> {
         c.current()?;
         let q = QFuncs::load(c)?;
         // a round of eight rows stages 64 KB of latent inputs in `q4_lat_gu3`
         for f in [q.lat_gu3, q.lat_dn3] {
             let _ = unsafe { cu::function::set_function_attribute(f, cs::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 96 << 10) };
         }
-        Ok(q)
-    })
-    .as_ref()
-    .map_err(Clone::clone)
+        Ok(Box::leak(Box::new(q)))
+    })();
+    all.push((key, made.clone()));
+    made
 }
 
 /// Launch a kernel of `qwen4.cu`: grid, block size, then its arguments in the
@@ -742,10 +747,40 @@ fn def_value(name: &str) -> Option<usize> {
     defs.split_whitespace().find_map(|d| d.strip_prefix(&key)?.parse().ok())
 }
 
-/// Rows of an expert matrix a block of `q4_lat_gu` / `q4_lat_dn` takes (`CMF_QWEN_LAT_RB`, default 8).
+/// Rows of an expert matrix a block of `q4_lat_gu` / `q4_lat_dn` takes (`CMF_QWEN_LAT_RB`): 8, and 16 on Volta
+/// and Turing (Edge0 on four V100, a round of three drafts: 73.8 tok/s at 8, 75.2 at 16, 24 and 32, 69.5 at 4).
 fn lat_rb() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("CMF_QWEN_LAT_RB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).max(1))
+    *V.get_or_init(|| {
+        let auto = if super::cc_major() == 7 { 16 } else { 8 };
+        std::env::var("CMF_QWEN_LAT_RB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(auto).max(1)
+    })
+}
+
+/// From this many tokens of context on, the attention layers score a query's visible keys alone (its kept
+/// blocks and its unfinished one, `q4_qsa_sp_*`) instead of every key under a mask: `CMF_QWEN_QSA_SPARSE`; 0
+/// keeps the dense pass at any length. By default 12288 on compute capability 7.x, where it was measured and
+/// checked against the dense pass, and 0 on later cards until it is.
+fn qsa_sparse_from() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        let auto = if super::cc_major() == 7 { 12288 } else { 0 };
+        std::env::var("CMF_QWEN_QSA_SPARSE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(auto)
+    })
+}
+
+/// `CMF_QWEN_LAT_T=1`: the parts of a decode window's latent expert stage, timed with a wait after each.
+fn lat_t() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_LAT_T").is_ok_and(|v| v.trim() == "1"))
+}
+static LAT_T: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// `CMF_QWEN_QSA_AB=1`: a decode window's attention by both passes, the visible keys and every key, with how
+/// far their outputs are apart on the log.
+fn qsa_ab() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_QSA_AB").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A prompt chunk's latent experts as grouped GEMMs straight from the NVFP4 slots (`q4_lat_ggu` /
@@ -753,7 +788,13 @@ fn lat_rb() -> usize {
 /// planes and cuBLAS' batched GEMMs.
 fn lat_fused() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| !std::env::var("CMF_QWEN_LAT_FUSED").is_ok_and(|v| v.trim() == "0"))
+    // the fused kernels have two builds: the m16n8k16 tensor-core shape of Ampere (sm_80) and later, and Volta's
+    // and Turing's m8n8k4 (sm_70, sm_75); a card before Volta takes the expanded planes
+    *V.get_or_init(|| match std::env::var("CMF_QWEN_LAT_FUSED").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => super::cc_major() >= 7,
+    })
 }
 
 /// The latent D / U matvecs of a decode step or a verify round in the small path's form (`q4_lat_mv2`);
@@ -1261,13 +1302,15 @@ pub(crate) fn pin_host_for_good(name: &'static str, spans: Vec<(usize, usize)>) 
         }
         let t0 = Instant::now();
         let (mut pinned, mut failed) = (0usize, 0usize);
+        let portable: u32 = u32::from(super::spread_ords().0.len() > 1);
         for (a, len) in spans {
             let mut at = a;
             let end = a + len;
             while at < end {
                 let n = (end - at).min(1 << 30);
-                // flag 8: the pages are read-only to the card
-                let rc = unsafe { cs::cuMemHostRegister_v2(at as *mut c_void, n, 8) };
+                // flag 8: the pages are read-only to the card; flag 1 (portable): pinned for every card's context,
+                // when the layers that read them lie on several
+                let rc = unsafe { cs::cuMemHostRegister_v2(at as *mut c_void, n, 8 | portable) };
                 if rc == cs::cudaError_enum::CUDA_SUCCESS {
                     pinned += n;
                 } else {
@@ -2739,12 +2782,14 @@ struct Core {
     mid: bool,
 }
 
-/// The device state of one sequence.
-pub(crate) struct Dev {
+/// The device state of one sequence on one card: a run of the model's layers (all of them on a single
+/// card), and on the last card the head.
+struct Seg {
     k: Core,
     layers: Vec<LayerW>,
-    head: Hc,
-    lm: DevMat,
+    /// The head's hyper-connection and the LM head: the segment that holds the last layer has them.
+    head: Option<Hc>,
+    lm: Option<DevMat>,
     arena: Arena,
     /// Indexer masks `[rows][mwords]`, grown on demand.
     maskb: Buf,
@@ -2754,21 +2799,21 @@ pub(crate) struct Dev {
     /// The tubes' matrices and descriptors.
     _tubes: (Vec<DevMat>, Option<Buf>),
     /// Tokens the device state holds.
-    pub(crate) pos: usize,
+    pos: usize,
     /// The window (position, rows) a `spec` pass left to settle.
     pending: Option<(usize, usize)>,
     /// Host time (ms) the last pass took to queue its layers, before it waited for the card.
-    pub(crate) launch_ms: f64,
+    launch_ms: f64,
     /// The MTP draft head (`CMF_QWEN_MTP=0` leaves it out).
     mtp: Option<MtpW>,
     /// Keep the stage rows of each chunk's last token (check mode).
-    pub(crate) want_trace: bool,
-    pub(crate) trace: Vec<(&'static str, usize, Vec<f32>)>,
+    want_trace: bool,
+    trace: Vec<(&'static str, usize, Vec<f32>)>,
     /// The latent experts' bank (Edge0).
     lat: Option<LatBank>,
 }
 
-impl Drop for Dev {
+impl Drop for Seg {
     fn drop(&mut self) {
         // the stagers read the mapped model and write the arena: they stop before either goes
         self.arena.stagers = None;
@@ -2778,10 +2823,11 @@ impl Drop for Dev {
     }
 }
 
-impl Dev {
-    /// Place the model on the card. An `Err` leaves the model on the host path.
-    pub(crate) fn new(globals: &Globals, layers: &[Layer], cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>) -> Res<Self> {
-        let c = ctx().ok_or_else(|| "qwen4 cuda: no CUDA device".to_string())?;
+impl Seg {
+    /// Place `layers` (a run of the model's layers) on the card of `c`; with `last`, the head and the MTP
+    /// head too. An `Err` leaves the model on the host path.
+    #[allow(clippy::too_many_arguments)]
+    fn new(c: &'static Ctx, globals: &Globals, layers: &[Layer], cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>, last: bool) -> Res<Self> {
         // one user of the card at a time: the generic entry points take the same lock
         let _st = c.st.lock().unwrap();
         c.current()?;
@@ -2917,11 +2963,15 @@ impl Dev {
             lws.push(LayerW { attn, mlp, mix, ple, moe, lat });
         }
         let h0 = b.held;
-        let head = b.hc(&globals.head_hc, &d, false)?;
+        let head = if last { Some(b.hc(&globals.head_hc, &d, false)?) } else { None };
         mem[0] += b.held - h0;
-        r_max = r_max.max(head.r);
-        lr_max = lr_max.max(head.lr);
-        let lm = {
+        if let Some(head) = &head {
+            r_max = r_max.max(head.r);
+            lr_max = lr_max.max(head.lr);
+        }
+        let lm = if !last {
+            None
+        } else {
             let t = &globals.lm_head;
             let kind = if t.mapped_q8_2f().is_some() {
                 7u8
@@ -2934,7 +2984,7 @@ impl Dev {
             let m = dev_mat(kind, bytes, t.rows(), t.cols())?;
             b.held += m.held;
             mem[5] += m.held;
-            m
+            Some(m)
         };
         let invf = b.f32buf(inv_freq)?;
         let h0 = b.held;
@@ -3786,6 +3836,7 @@ impl Dev {
         let Self { k, arena, maskb, held, lm, mtp, pos: dpos, .. } = self;
         let k = &*k;
         let Some(m) = mtp.as_mut() else { return Ok(false) };
+        let Some(lm) = lm.as_ref() else { return Ok(false) };
         if pos == 0 || *dpos != pos || m.r_pos != Some(pos) {
             return Ok(false);
         }
@@ -4037,8 +4088,434 @@ impl Dev {
     }
 }
 
+/// The device state of one sequence: the model's layers on one card, or cut in runs over several
+/// (`CMF_CUDA_DEVICES=0,1,..`), each run a [`Seg`] on its card. A pass goes through the runs in order; between
+/// two of them the hyper state (`[tokens][w]` f32) is copied card to card (NVLink where the cards have it),
+/// after the card before has finished with it. Recurrent state, attention caches, n-gram inputs and experts
+/// stay on the card of their layer; the head and the MTP head are on the last card.
+pub(crate) struct Dev {
+    segs: Vec<Seg>,
+    /// `cut[i]..cut[i + 1]`: the layers of run `i`.
+    cut: Vec<usize>,
+    /// Tokens the device state holds.
+    pub(crate) pos: usize,
+    /// Host time (ms) the last pass took to queue its layers, before it waited for the cards.
+    pub(crate) launch_ms: f64,
+    /// Keep the stage rows of each chunk's last token (check mode).
+    pub(crate) want_trace: bool,
+    pub(crate) trace: Vec<(&'static str, usize, Vec<f32>)>,
+}
+
+impl Dev {
+    /// Place the model on the card, or on the cards of `CMF_CUDA_DEVICES`. An `Err` leaves the model on
+    /// the host path.
+    pub(crate) fn new(globals: &Globals, layers: &[Layer], cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>) -> Res<Self> {
+        let (mut ords, _) = super::spread_ords();
+        ords.truncate(layers.len().max(1));
+        let cut = super::layer_cut(layers.len(), ords.len());
+        let mut segs: Vec<Seg> = Vec::with_capacity(ords.len());
+        for (i, &o) in ords.iter().enumerate() {
+            let c = super::ctx_at(o).map_err(|e| format!("qwen4 cuda: card {o}: {e}"))?;
+            let last = i + 1 == ords.len();
+            // Every call into a card's run goes through `on_card`: a helper that asks for "the thread's card"
+            // (`vram_budget`, a dense matrix's upload) then gets this one. Without it a thread the engine had
+            // pinned (a server slot) was switched to its own card in the middle of another card's build, and the
+            // rest of that build's buffers went there: three runs' scratch on card 0, out of memory at 30 GB.
+            segs.push(super::on_card(c, || Seg::new(c, globals, &layers[cut[i]..cut[i + 1]], cfg, inv_freq, n_cap, if last { mtp } else { None }, last))?);
+        }
+        if segs.len() > 1 {
+            let mut direct = true;
+            for i in 1..segs.len() {
+                direct &= segs[i].k.c.peer_with(segs[i - 1].k.c);
+            }
+            eprintln!(
+                "qwen4 cuda: {} layers over {} cards {:?}, cut at {:?}; the state passes {}",
+                layers.len(),
+                segs.len(),
+                ords,
+                &cut[1..cut.len() - 1],
+                if direct { "card to card" } else { "through the host (the cards cannot reach each other)" }
+            );
+        }
+        Ok(Self { segs, cut, pos: 0, launch_ms: 0.0, want_trace: false, trace: Vec::new() })
+    }
+
+    fn last(&self) -> &Seg {
+        self.segs.last().expect("a device has a segment")
+    }
+
+    fn last_mut(&mut self) -> &mut Seg {
+        self.segs.last_mut().expect("a device has a segment")
+    }
+
+    /// Largest chunk a call takes.
+    pub(crate) fn chunk(&self) -> usize {
+        self.segs.iter().map(Seg::chunk).min().unwrap_or(1)
+    }
+
+    /// Fill the latent banks: every card its own layers' experts (see [`Seg::lat_fill`]); `ranked` is
+    /// `(layer, expert)` over the whole model. Returns the experts placed.
+    pub(crate) fn lat_fill(&mut self, layers: &[Layer], ranked: &[(usize, usize)]) -> Res<usize> {
+        let mut placed = 0;
+        for (i, seg) in self.segs.iter_mut().enumerate() {
+            let (lo, hi) = (self.cut[i], self.cut[i + 1]);
+            let own: Vec<(usize, usize)> = ranked.iter().filter(|&&(l, _)| l >= lo && l < hi).map(|&(l, e)| (l - lo, e)).collect();
+            placed += super::on_card(seg.k.c, || seg.lat_fill(&layers[lo..hi], &own))?;
+        }
+        Ok(placed)
+    }
+
+    /// Rows a window can take back in part (the tape).
+    pub(crate) fn tape(&self) -> usize {
+        self.segs.iter().map(Seg::tape).min().unwrap_or(0)
+    }
+
+    /// How often each (layer, expert) was picked since the sequence began (`[layer][expert]`): the arenas'
+    /// counts, the cards' layers in order.
+    pub(crate) fn route_hist(&self) -> std::borrow::Cow<'_, [u32]> {
+        match self.segs.as_slice() {
+            [one] => std::borrow::Cow::Borrowed(one.route_hist()),
+            segs => std::borrow::Cow::Owned(segs.iter().flat_map(|s| s.route_hist().iter().copied()).collect()),
+        }
+    }
+
+    /// Whether the lean path is on for the round that has just run.
+    pub(crate) fn lean_was(&self) -> bool {
+        self.last().lean_was()
+    }
+
+    /// `CMF_QWEN_NCU=<round>`: the profiler's range around one speculation round.
+    pub(crate) fn profiler_range(&self, on: bool) {
+        for seg in &self.segs[..self.segs.len() - 1] {
+            let _ = seg.k.c.current().and_then(|_| seg.k.c.sync());
+        }
+        super::on_card(self.last().k.c, || self.last().profiler_range(on));
+    }
+
+    /// The MTP head is on the card.
+    pub(crate) fn has_mtp(&self) -> bool {
+        self.last().has_mtp()
+    }
+
+    /// The prompt has run: refill every card's arena with what this request needs of its layers (see
+    /// [`Seg::retarget`]; `pack` is `[layer][expert]` over the whole model, `max_swap` shared by the cards'
+    /// layer counts). Returns (out, in).
+    pub(crate) fn retarget(&mut self, layers: &[Layer], pack: Option<&[f32]>, mix: f32, max_swap: usize) -> Res<(u64, u64)> {
+        let nl = layers.len().max(1);
+        let ne = pack.map_or(0, |p| p.len() / nl);
+        let mut moved = (0u64, 0u64);
+        for (i, seg) in self.segs.iter_mut().enumerate() {
+            let (lo, hi) = (self.cut[i], self.cut[i + 1]);
+            let own = pack.map(|p| &p[lo * ne..hi * ne]);
+            let (out, inn) = super::on_card(seg.k.c, || seg.retarget(&layers[lo..hi], own, mix, (max_swap * (hi - lo)).div_ceil(nl)))?;
+            moved = (moved.0 + out, moved.1 + inn);
+        }
+        Ok(moved)
+    }
+
+    /// The host's expert workers over two NUMA nodes (a model on one card; see [`Seg::host_nodes`]).
+    pub(crate) fn host_nodes(&self, layers: &[Layer], ranked: &[(usize, usize)], main: Option<&crate::pool::Pool>) {
+        if self.segs.len() == 1 {
+            super::on_card(self.segs[0].k.c, || self.segs[0].host_nodes(layers, ranked, main));
+        }
+    }
+
+    pub(crate) fn cpu_bench(&self, layers: &[Layer]) {
+        if self.segs.len() == 1 {
+            super::on_card(self.segs[0].k.c, || self.segs[0].cpu_bench(layers));
+        }
+    }
+
+    /// Put the MTP head's experts on its card. Returns how many.
+    pub(crate) fn warm_mtp(&mut self, head: &Layer) -> Res<usize> {
+        let seg = self.last_mut();
+        super::on_card(seg.k.c, || seg.warm_mtp(head))
+    }
+
+    pub(crate) fn mtp_off(&mut self) {
+        let seg = self.last_mut();
+        super::on_card(seg.k.c, || seg.mtp_off())
+    }
+
+    /// Draft up to `kmax` tokens after `tok0` with the MTP head (see [`Seg::draft`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft(&mut self, head: &Layer, embed: &dyn Fn(u32, &mut [f32]), tok0: u32, pos: usize, kmax: usize, recent: &[u32], out: &mut Vec<u32>) -> Res<bool> {
+        let seg = self.last_mut();
+        super::on_card(seg.k.c, || seg.draft(head, embed, tok0, pos, kmax, recent, out))
+    }
+
+    /// Fill every card's arena with the experts of its layers a profile ranks hottest (`ranked`:
+    /// `(layer, expert)` over the whole model). Returns how many went in.
+    pub(crate) fn prefill(&mut self, layers: &[Layer], ranked: &[(usize, usize)]) -> Res<usize> {
+        let mut placed = 0;
+        for (i, seg) in self.segs.iter_mut().enumerate() {
+            let (lo, hi) = (self.cut[i], self.cut[i + 1]);
+            let own: Vec<(usize, usize)> = ranked.iter().filter(|&&(l, _)| l >= lo && l < hi).map(|&(l, e)| (l - lo, e)).collect();
+            placed += super::on_card(seg.k.c, || seg.prefill(&layers[lo..hi], &own))?;
+        }
+        Ok(placed)
+    }
+
+    /// Forget the sequence: position 0, the recurrent state and the histories cleared.
+    pub(crate) fn reset(&mut self) -> Res<()> {
+        for seg in &mut self.segs {
+            super::on_card(seg.k.c, || seg.reset())?;
+        }
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// One pass through the runs in order: the first takes the embedding rows, each next one the hyper
+    /// state the one before left (its stream waited for), the last gives `out`.
+    fn pass(&mut self, layers: &[Layer], emb: &[f32], ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out) -> Res<()> {
+        let ns = self.segs.len();
+        if layers.len() != self.cut[ns] {
+            return Err(format!("qwen4 cuda: {} layers for a device of {}", layers.len(), self.cut[ns]));
+        }
+        let Self { segs, cut, pos, launch_ms, want_trace, trace } = self;
+        trace.clear();
+        *launch_ms = 0.0;
+        let mut prev: Option<(&'static Ctx, u64, usize)> = None;
+        let mut out = Some(out);
+        for (i, seg) in segs.iter_mut().enumerate() {
+            let (lo, hi) = (cut[i], cut[i + 1]);
+            seg.want_trace = *want_trace;
+            let input = match prev {
+                None => In::Emb(emb),
+                Some((from, ptr, n)) => In::Peer { from, ptr, n },
+            };
+            let own = |li: usize| ple(li + lo);
+            let o = if i + 1 == ns { out.take().unwrap_or(Out::None) } else { Out::None };
+            super::on_card(seg.k.c, || seg.run(&layers[lo..hi], input, &own, pos0, hold, o, None))?;
+            *launch_ms += seg.launch_ms;
+            trace.extend(seg.trace.drain(..).map(|(what, li, v)| (what, li + lo, v)));
+            prev = Some((seg.k.c, seg.k.s.hyper.ptr, emb.len() / seg.k.d.h));
+        }
+        *pos = segs[ns - 1].pos;
+        Ok(())
+    }
+
+    /// How many cards the stack lies over.
+    pub(crate) fn cards(&self) -> usize {
+        self.segs.len()
+    }
+
+    /// A prompt of several chunks through the cards as a pipeline. One after another, each card waits three
+    /// quarters of the time for the others; here every card has a thread of its own: it takes a chunk from
+    /// the card before (a peer copy, after which that card goes on with its next chunk), runs its layers and
+    /// hands the chunk on, so from the fourth chunk on all four cards work at once. A card sees the chunks in
+    /// order: its recurrent state and histories move as in one pass after another. `next(j)` makes chunk
+    /// `j`'s host rows on the calling thread while the cards run the chunks before it; the last card's last
+    /// chunk gives `logits`. Whole chunks only: a chunk's cost is mostly the read of its experts' weights,
+    /// the same for 400 rows as for 4000, so a chunk cut into parts is no faster than the cards in turn.
+    pub(crate) fn forward_parts(&mut self, layers: &[Layer], n_parts: usize, next: &mut dyn FnMut(usize) -> Res<Part>, pos0: usize, logits: Option<&mut Vec<f32>>) -> Res<()> {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        let Self { segs, cut, pos, launch_ms, trace, .. } = self;
+        let ns = segs.len();
+        if layers.len() != cut[ns] {
+            return Err(format!("qwen4 cuda: {} layers for a device of {}", layers.len(), cut[ns]));
+        }
+        let h = segs[0].k.d.h;
+        let cut = &*cut;
+        // where each card's finished chunk lies: the card after it copies from there
+        let ups: Vec<(&'static Ctx, u64)> = segs.iter().map(|sg| (sg.k.c, sg.k.s.hyper.ptr)).collect();
+        trace.clear();
+        let mut out = Some(match logits {
+            Some(l) => Out::Last(l),
+            None => Out::None,
+        });
+        let (done_tx, done_rx) = channel::<()>();
+        let (mut fed, mut prep_err): (usize, Option<String>) = (0, None);
+        let done: Vec<Res<f64>> = std::thread::scope(|sc| {
+            let mut hs = Vec::with_capacity(ns);
+            let mut inbox: Vec<Sender<(usize, std::sync::Arc<Part>)>> = Vec::with_capacity(ns);
+            // from the card before: "a chunk is final"; to the card before: "it is copied"
+            let mut from_up: Option<(Receiver<()>, Sender<()>)> = None;
+            for (i, seg) in segs.iter_mut().enumerate() {
+                let (lo, hi) = (cut[i], cut[i + 1]);
+                let last = i + 1 == ns;
+                let (tx_ready, rx_ready) = channel::<()>();
+                let (tx_taken, rx_taken) = channel::<()>();
+                let (tx_work, rx_work) = channel::<(usize, std::sync::Arc<Part>)>();
+                inbox.push(tx_work);
+                let up = from_up.take();
+                from_up = Some((rx_ready, tx_taken));
+                let src = if i == 0 { None } else { Some(ups[i - 1]) };
+                let mut o = if last { out.take() } else { None };
+                let done_tx = last.then(|| done_tx.clone());
+                let c = seg.k.c;
+                let seg = SendMut(seg);
+                let own_layers = SendLayers(&layers[lo..hi]);
+                hs.push(sc.spawn(move || -> Res<f64> {
+                    let (seg, own_layers) = (seg, own_layers);
+                    let seg: &mut Seg = seg.0;
+                    let own_layers: &[Layer] = own_layers.0;
+                    super::on_card(c, || {
+                        let mut ms = 0.0f64;
+                        for j in 0..n_parts {
+                            let (at, part) = rx_work.recv().map_err(|_| "qwen4 cuda: the prompt's rows stopped".to_string())?;
+                            let n = part.emb.len() / h;
+                            let input = match (src, &up) {
+                                (Some((from, ptr)), Some((ready, _))) => {
+                                    ready.recv().map_err(|_| "qwen4 cuda: the card before stopped".to_string())?;
+                                    In::Peer { from, ptr, n }
+                                }
+                                _ => In::Emb(&part.emb),
+                            };
+                            let own = |li: usize| part.ple.get(li + lo).cloned().unwrap_or_default();
+                            let oj = if last && j + 1 == n_parts { o.take().unwrap_or(Out::None) } else { Out::None };
+                            let taken = || {
+                                if let Some((_, t)) = &up {
+                                    let _ = t.send(());
+                                }
+                            };
+                            seg.run(own_layers, input, &own, at, false, oj, Some(&taken))?;
+                            ms += seg.launch_ms;
+                            if last {
+                                if let Some(d) = &done_tx {
+                                    let _ = d.send(());
+                                }
+                            } else {
+                                tx_ready.send(()).map_err(|_| "qwen4 cuda: the card after stopped".to_string())?;
+                                rx_taken.recv().map_err(|_| "qwen4 cuda: the card after stopped".to_string())?;
+                            }
+                        }
+                        Ok(ms)
+                    })
+                }));
+            }
+            drop(from_up);
+            drop(done_tx);
+            // the calling thread: a chunk's host rows while the cards run the ones before; no more than the
+            // pipeline's depth and two ahead of the last card
+            let (mut at, mut finished) = (pos0, 0usize);
+            for j in 0..n_parts {
+                while j - finished > ns + 1 {
+                    if done_rx.recv().is_err() {
+                        break;
+                    }
+                    finished += 1;
+                }
+                match next(j) {
+                    Ok(part) => {
+                        let n = part.emb.len() / h;
+                        if n == 0 || part.emb.len() != n * h {
+                            prep_err = Some(format!("qwen4 cuda: a chunk of {} floats for rows of {h}", part.emb.len()));
+                            break;
+                        }
+                        let part = std::sync::Arc::new(part);
+                        if inbox.iter().any(|tx| tx.send((at, part.clone())).is_err()) {
+                            break;
+                        }
+                        at += n;
+                        fed += 1;
+                    }
+                    Err(e) => {
+                        prep_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            drop(inbox);
+            hs.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("qwen4 cuda: a card's thread panicked".into()))).collect()
+        });
+        // a card's own error names the cause; "stopped" lines are its echoes
+        let mut total = 0.0;
+        let mut err = prep_err;
+        for r in done {
+            match r {
+                Ok(ms) => total += ms,
+                Err(e) => {
+                    if err.as_ref().is_none_or(|old| old.contains("stopped") && !e.contains("stopped")) {
+                        err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if fed != n_parts {
+            return Err(format!("qwen4 cuda: {fed} of {n_parts} chunks went through the cards"));
+        }
+        *launch_ms = total;
+        *pos = segs[ns - 1].pos;
+        Ok(())
+    }
+
+    /// Run `n` tokens (their embedding rows `[n][h]`) at positions `pos0..`.
+    /// `ple[layer][token]` are the layer's n-gram table rows (empty = the
+    /// layer's side input is skipped). With `logits`, the last token's logits
+    /// come back. After an `Err` the state is undefined: drop the device.
+    pub(crate) fn forward(&mut self, layers: &[Layer], emb: &[f32], ple: &[Vec<Vec<f32>>], pos0: usize, logits: Option<&mut Vec<f32>>) -> Res<()> {
+        let eager = |li: usize| ple.get(li).cloned().unwrap_or_default();
+        self.pass(layers, emb, &eager, pos0, false, match logits {
+            Some(l) => Out::Last(l),
+            None => Out::None,
+        })
+    }
+
+    /// `forward` with the n-gram rows of a layer asked for when the pass reaches it: the host
+    /// gathers them (page faults in the table) while the card works on the layers before.
+    pub(crate) fn forward_lazy(&mut self, layers: &[Layer], emb: &[f32], ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, logits: Option<&mut Vec<f32>>) -> Res<()> {
+        self.pass(layers, emb, ple, pos0, false, match logits {
+            Some(l) => Out::Last(l),
+            None => Out::None,
+        })
+    }
+
+    /// A verify window: the chunk (at most `tape` rows) runs with the state
+    /// left as it was; `ids` get every row's most likely token. `settle`
+    /// then keeps the rows that stand.
+    pub(crate) fn spec(&mut self, layers: &[Layer], emb: &[f32], ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, ids: &mut Vec<u32>) -> Res<()> {
+        self.pass(layers, emb, ple, pos0, true, Out::Rows(ids))
+    }
+
+    /// Keep the first `m` rows of the window `spec` ran: the recurrent state
+    /// and the histories move on by `m` tokens, and the logits of row `m - 1`
+    /// come back. `Ok(false)`: the window is too long for a partial settle
+    /// (nothing changed; run the `m` tokens again with `forward`).
+    pub(crate) fn settle(&mut self, m: usize, logits: &mut Vec<f32>) -> Res<bool> {
+        let ns = self.segs.len();
+        let mut kept = true;
+        for (i, seg) in self.segs.iter_mut().enumerate() {
+            let c = seg.k.c;
+            kept &= if i + 1 == ns { super::on_card(c, || seg.settle(m, Some(&mut *logits)))? } else { super::on_card(c, || seg.settle(m, None))? };
+        }
+        self.pos = self.segs[ns - 1].pos;
+        Ok(kept)
+    }
+}
+
 /// What the driver's context takes of a card before the first buffer.
 const CTX_BYTES: u64 = 512 << 20;
+
+/// A prompt chunk's host rows for `Dev::forward_parts`: the tokens' embedding rows `[n][h]` and each
+/// layer's n-gram table rows (`[layer][token]`, an empty layer skipped).
+pub(crate) struct Part {
+    pub emb: Vec<f32>,
+    pub ple: Vec<Vec<Vec<f32>>>,
+}
+
+/// A prompt of several chunks goes through the cards as a pipeline (`Dev::forward_parts`);
+/// `CMF_QWEN_PIPE=0` runs the cards one after another.
+pub(crate) fn pipe_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_PIPE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A card's run handed to that card's thread for one prompt (`Dev::forward_parts`): nothing else touches it until
+/// the threads are joined, and its device handles are the driver's, usable from any thread.
+struct SendMut<'a>(&'a mut Seg);
+// SAFETY: see above: one thread at a time, joined before the borrow ends.
+unsafe impl Send for SendMut<'_> {}
+
+/// That card's own layers for the same pass. A layer keeps scratch behind `RefCell`s, so the slice is not
+/// `Sync`; the cards' slices are disjoint and the calling thread waits for the pass, so each layer still has
+/// one thread.
+struct SendLayers<'a>(&'a [Layer]);
+// SAFETY: see above: disjoint slices, one thread each, joined before the borrow ends.
+unsafe impl Send for SendLayers<'_> {}
 
 /// A card whose budget leaves little beyond the weights: below 26 GiB.
 pub(crate) fn lean_card() -> bool {
@@ -4483,15 +4960,24 @@ impl Core {
         // budget keeps (every pass before the score passes: both use `sbuf`)
         let t_act0 = ((d.keep + 1) * d.cr - 1).saturating_sub(pos0);
         let (mut mask_p0, mut mwords) = (0usize, 0usize);
+        // the sparse pass (`q4_qsa_sp_*`): a query's visible keys, at most `lmax`, instead of every key
+        let sp_from = qsa_sparse_from();
+        let lmax = d.keep * d.cr + d.cr;
+        let sparse = sp_from > 0 && d.groups <= 32 && d.hd <= 256 && self.sbuf >= 4 * d.groups * lmax;
+        let (mut sp_rows, mut sp_off) = (0usize, 0usize);
         if t_act0 < n {
             let nb = (pos0 + n) / d.cr;
             mwords = nb.div_ceil(32);
             mask_p0 = pos0 + t_act0;
             let per = nb.div_ceil(256).next_multiple_of(32);
             let nact = n - t_act0;
-            if nact * mwords * 4 > maskb.bytes {
+            // past `qsa_sparse_from()` tokens of context the visible keys' lists follow the mask rows
+            sp_rows = if sparse && pos0 + n > sp_from { nact } else { 0 };
+            sp_off = (nact * mwords * 4).next_multiple_of(64);
+            let need = if sp_rows > 0 { sp_off + sp_rows * (lmax + 1) * 4 } else { nact * mwords * 4 };
+            if need > maskb.bytes {
                 c.sync()?;
-                let nbuf = Buf::new(nact * mwords * 4 * 3 / 2)?;
+                let nbuf = Buf::new(need * 3 / 2)?;
                 grown += nbuf.bytes.saturating_sub(maskb.bytes) as u64;
                 *maskb = nbuf;
             }
@@ -4511,6 +4997,11 @@ impl Core {
                 row += r;
             }
         }
+        let (sp_list, sp_cnt) = (maskb.ptr + sp_off as u64, maskb.ptr + (sp_off + sp_rows * lmax * 4) as u64);
+        if sp_rows > 0 {
+            go!(c, q.qsa_vis, (sp_rows as u32, 1), 256;
+                maskb.ptr, sp_list, sp_cnt, sp_rows as i32, mask_p0 as i32, mwords as i32, d.cr as i32, lmax as i32);
+        }
         // scores, softmax and values per key head and run of tokens
         let budget = self.sbuf / (4 * d.groups);
         let scale = 1.0 / (d.hd as f32).sqrt();
@@ -4518,6 +5009,72 @@ impl Core {
             let mut t0 = 0usize;
             while t0 < n {
                 let p = pos0 + t0;
+                if sp_rows > 0 && p >= mask_p0 && p >= sp_from {
+                    // every query of the run looks through the indexer: its visible keys alone
+                    let r = (n - t0).min(self.sbuf / (4 * d.groups * lmax)).max(1);
+                    let row0 = (p - mask_p0) as u64;
+                    let (lst, cn) = (sp_list + row0 * (lmax * 4) as u64, sp_cnt + row0 * 4);
+                    let qoff = ((kh * n + t0) * d.groups * d.hd * 4) as u64;
+                    let koff = (kh * d.hd) as i32;
+                    // few queries (a decode window): slices of 256 keys and of four heads, so the card has blocks
+                    // to run side by side; a prompt chunk: a block a query
+                    let (kper, gper) = if r <= 16 { (256usize, 4usize) } else { (lmax, d.groups) };
+                    // `CMF_QWEN_QSA_AB=1`: the dense pass over the same rows first, and how far the two are apart
+                    let ab = r <= 8 && qsa_ab();
+                    let dense = if ab {
+                        let l = p + r;
+                        unsafe {
+                            c.gemm(true, false, l, r * d.groups, d.hd, scale, a.keys.ptr + (kh * d.hd * 4) as u64, kv, s.qq.ptr + qoff, d.hd, 0.0, s.sbuf.ptr, l, self.ga)
+                        }?;
+                        go!(c, q.qsa_softmax, ((r * d.groups) as u32, 1), 256;
+                            s.sbuf.ptr, maskb.ptr, l as i32, d.groups as i32, p as i32, mask_p0 as i32, mwords as i32,
+                            d.keep as i32, d.cr as i32);
+                        unsafe {
+                            c.gemm(false, false, d.hd, r * d.groups, l, 1.0, a.vals.ptr + (kh * d.hd * 4) as u64, kv, s.sbuf.ptr, l, 0.0, s.qo.ptr + qoff, d.hd, self.ga)
+                        }?;
+                        Some(self.grab(s.qo.ptr + qoff, r * d.groups * d.hd)?)
+                    } else {
+                        None
+                    };
+                    unsafe {
+                        c.launch(q.qsa_sp_score, (r as u32, lmax.div_ceil(kper) as u32), 256, d.groups * d.hd * 4,
+                            kargs!(s.qq.ptr + qoff, a.keys.ptr, lst, cn, s.sbuf.ptr, d.groups as i32, d.hd as i32, kv as i32, koff, lmax as i32, scale, kper as i32))
+                    }?;
+                    go!(c, q.qsa_sp_soft, ((r * d.groups) as u32, 1), 256; s.sbuf.ptr, cn, d.groups as i32, lmax as i32);
+                    // the slices' partial sums of a decode window lie in `sbuf` past the scores
+                    let (gs, ks) = (d.groups.div_ceil(gper), lmax.div_ceil(kper));
+                    let p_off = (r * d.groups * lmax * 4).next_multiple_of(64);
+                    if r <= 16 && gper <= 8 && p_off + r * ks * d.groups * d.hd * 4 <= self.sbuf {
+                        let part = s.sbuf.ptr + p_off as u64;
+                        unsafe {
+                            c.launch(q.qsa_sp_valp, (r as u32, (gs * ks) as u32), 256, gper * kper * 4,
+                                kargs!(s.sbuf.ptr, a.vals.ptr, lst, cn, part, d.groups as i32, d.hd as i32, kv as i32, koff, lmax as i32,
+                                       gper as i32, kper as i32, gs as i32, ks as i32))
+                        }?;
+                        go!(c, q.qsa_sp_vsum, (blocks(r * d.groups * d.hd), 1), 256;
+                            part, s.qo.ptr + qoff, r as i32, d.groups as i32, d.hd as i32, ks as i32);
+                    } else {
+                        unsafe {
+                            c.launch(q.qsa_sp_vals, (r as u32, gs as u32), 256, gper * 64 * 4,
+                                kargs!(s.sbuf.ptr, a.vals.ptr, lst, cn, s.qo.ptr + qoff, d.groups as i32, d.hd as i32, kv as i32, koff, lmax as i32, gper as i32))
+                        }?;
+                    }
+                    if let Some(dn) = dense {
+                        let sp = self.grab(s.qo.ptr + qoff, r * d.groups * d.hd)?;
+                        let (mut num, mut den, mut worst) = (0f64, 0f64, 0f32);
+                        for (x, y) in sp.iter().zip(&dn) {
+                            num += ((x - y) as f64).powi(2);
+                            den += (*y as f64).powi(2);
+                            worst = worst.max((x - y).abs());
+                        }
+                        eprintln!(
+                            "qwen4 cuda: attention at {p} (+{r} rows, key head {kh}): the visible keys against every key, rel {:.2e}, largest difference {worst:.2e}",
+                            (num / den.max(1e-30)).sqrt()
+                        );
+                    }
+                    t0 += r;
+                    continue;
+                }
                 let mut r = (n - t0).min(2048);
                 while r > 1 && r * (p + r) > budget {
                     r -= r.div_ceil(8);
@@ -5075,15 +5632,41 @@ impl Core {
         if small {
             // D for the groups picked, the picks' gate/up and down straight from their slots, the groups'
             // sums, U over the groups picked (each matrix read once for every row of the round)
+            // `CMF_QWEN_LAT_T=1`: where a window's expert stage goes (a wait after each part; the sums at exit)
+            let lt = lat_t();
+            let mut t0 = Instant::now();
+            let mut tick = |i: usize| -> Res<()> {
+                if lt {
+                    c.sync()?;
+                    LAT_T[i].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    t0 = Instant::now();
+                }
+                Ok(())
+            };
+            tick(5)?;
             go!(c, q.lat_gmask, (1u32, 1), 32; s.picks.ptr, lw.labels.ptr, s.lmask.ptr, n as i32, topk as i32);
             self.lat_mv(&lw.dmat, s.folded.ptr, d.h, s.lxl.ptr, gl, n, l, 0, 1280)?;
+            tick(0)?;
             if lw.all {
                 self.lat_picks(lw, n)?;
             } else {
                 self.lat_picks_host(lw, layer, bank, n)?;
             }
+            tick(1)?;
             self.lat_mv(&lw.umat, s.lacc.ptr, gl, s.lpart.ptr, d.h, n, l, 1, l / 2)?;
+            tick(2)?;
             go!(c, q.lat_red, (blocks(n * d.h), 1), 256; s.lpart.ptr, s.lmask.ptr, s.blk.ptr, d.h as i32, d.h as i32, n as i32, g as i32);
+            tick(3)?;
+            if lt {
+                let k = LAT_T[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if k.is_multiple_of(4800) {
+                    let v: Vec<f64> = LAT_T.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / k as f64).collect();
+                    eprintln!(
+                        "qwen4 cuda: a layer's latent experts in a window of {n} rows, µs: D {:.0}, picks {:.0}, U {:.0}, sum {:.0} (the router and the shared gate/up before them {:.0}); l {l}, groups {g}, ff {ff}, top {topk}, D {}x{}, U {}x{}",
+                        v[0], v[1], v[2], v[3], v[5], gl, d.h, d.h, gl
+                    );
+                }
+            }
             self.lap(7)?;
             // the shared expert at full width (its gate and up came with the router)
             go!(c, q.act, (blocks(n * ff), 1), 256; s.g.ptr, s.u.ptr, s.ah.ptr, (n * ff) as u64, 0i32, 0i32, 1.0f32);
@@ -5567,60 +6150,46 @@ impl Core {
 
 /// What a pass brings back.
 enum Out<'a> {
+    /// Nothing: the hyper state stays in the segment's scratch, final (the next segment takes it).
     None,
     /// The last row's logits.
     Last(&'a mut Vec<f32>),
-    /// Every row's most likely token; the pass is a window: its state changes
-    /// wait for `Dev::settle`.
+    /// Every row's most likely token.
     Rows(&'a mut Vec<u32>),
 }
 
-impl Dev {
-    /// Run `n` tokens (their embedding rows `[n][h]`) at positions `pos0..`.
-    /// `ple[layer][token]` are the layer's n-gram table rows (empty = the
-    /// layer's side input is skipped). With `logits`, the last token's logits
-    /// come back. After an `Err` the state is undefined: drop the device.
-    pub(crate) fn forward(
-        &mut self,
-        layers: &[Layer],
-        emb: &[f32],
-        ple: &[Vec<Vec<f32>>],
-        pos0: usize,
-        logits: Option<&mut Vec<f32>>,
-    ) -> Res<()> {
-        let eager = |li: usize| ple.get(li).cloned().unwrap_or_default();
-        self.run(layers, emb, &eager, pos0, match logits {
-            Some(l) => Out::Last(l),
-            None => Out::None,
-        })
-    }
+/// What a segment's pass starts from.
+enum In<'a> {
+    /// The tokens' embedding rows `[n][h]`: the first segment.
+    Emb(&'a [f32]),
+    /// The hyper state `[n][w]` (f32) the segment before left at `ptr` on the card of `from`.
+    Peer { from: &'static Ctx, ptr: u64, n: usize },
+}
 
-    /// `forward` with the n-gram rows of a layer asked for when the pass reaches it: the host
-    /// gathers them (page faults in the table) while the card works on the layers before.
-    pub(crate) fn forward_lazy(&mut self, layers: &[Layer], emb: &[f32], ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, logits: Option<&mut Vec<f32>>) -> Res<()> {
-        self.run(layers, emb, ple, pos0, match logits {
-            Some(l) => Out::Last(l),
-            None => Out::None,
-        })
-    }
-
-    /// A verify window: the chunk (at most `tape` rows) runs with the state
-    /// left as it was; `ids` get every row's most likely token. `settle`
-    /// then keeps the rows that stand.
-    pub(crate) fn spec(&mut self, layers: &[Layer], emb: &[f32], ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, ids: &mut Vec<u32>) -> Res<()> {
-        self.run(layers, emb, ple, pos0, Out::Rows(ids))
-    }
-
-    fn run(&mut self, layers: &[Layer], emb: &[f32], ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, out: Out) -> Res<()> {
+impl Seg {
+    /// Run `n` tokens at positions `pos0..` through this segment's layers. `ple(layer)[token]` are a
+    /// layer's n-gram table rows (empty = the layer's side input is skipped). With `hold` the pass is a
+    /// window: at most `tape` rows, the state left as it was until `settle` keeps the rows that stand.
+    /// After an `Err` the state is undefined: drop the device.
+    /// `taken`: called once the input is on this card (a peer copy that has finished): the card before may
+    /// then go on with its next part.
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>) -> Res<()> {
         let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, launch_ms, lat, .. } = self;
         let t_run = Instant::now();
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
-        let n = emb.len() / d.h;
-        if n == 0 || n > k.n_cap || emb.len() != n * d.h || layers.len() != lws.len() || pos0 != *pos {
+        let n = match &input {
+            In::Emb(emb) => emb.len() / d.h,
+            In::Peer { n, .. } => *n,
+        };
+        let whole = match &input {
+            In::Emb(emb) => emb.len() == n * d.h,
+            In::Peer { .. } => true,
+        };
+        if n == 0 || n > k.n_cap || !whole || layers.len() != lws.len() || pos0 != *pos {
             return Err(format!("qwen4 cuda: a chunk of {n} tokens at {pos0} (state at {})", *pos));
         }
-        let hold = matches!(out, Out::Rows(_));
         if hold && n > k.tape {
             return Err(format!("qwen4 cuda: a window of {n} rows, the tape holds {}", k.tape));
         }
@@ -5651,10 +6220,24 @@ impl Dev {
         let tr = *want_trace;
         // a stage's row of the chunk's last token
         let last = |ptr: u64, width: usize| k.grab(ptr + ((n - 1) * width * 4) as u64, width);
-        k.put(s.emb.ptr, emb)?;
-        go!(c, q.tile, (blocks(n * d.h), 1), 256; s.emb.ptr, s.hyper.ptr, n as i32, d.h as i32, d.hc as i32);
-        if tr {
-            trace.push(("embedding", 0, last(s.emb.ptr, d.h)?));
+        match input {
+            In::Emb(emb) => {
+                k.put(s.emb.ptr, emb)?;
+                go!(c, q.tile, (blocks(n * d.h), 1), 256; s.emb.ptr, s.hyper.ptr, n as i32, d.h as i32, d.hc as i32);
+                if tr {
+                    trace.push(("embedding", 0, last(s.emb.ptr, d.h)?));
+                }
+            }
+            // the state the card before finished with (its stream was waited for), card to card
+            In::Peer { from, ptr, .. } => {
+                c.copy_from(s.hyper.ptr, from, ptr, n * d.w * 4)?;
+                if taken.is_some() {
+                    c.sync()?;
+                }
+            }
+        }
+        if let Some(f) = taken {
+            f();
         }
         k.lap(0)?;
         // the inject that closes a block is folded into the norm launch that opens the next one
@@ -5748,15 +6331,20 @@ impl Dev {
             k.inject(n)?;
         }
         *launch_ms = t_run.elapsed().as_secs_f64() * 1e3;
+        let tail = || head.as_ref().zip(lm.as_ref()).ok_or_else(|| "qwen4 cuda: this card does not hold the model's head".to_string());
         match out {
             Out::Last(lg) => {
+                let (head, lm) = tail()?;
                 k.head(head, lm, n, lg)?;
                 if tr {
                     trace.push(("head_in", layers.len(), k.grab(s.folded.ptr, d.h)?));
                     trace.push(("logits", layers.len(), lg.clone()));
                 }
             }
-            Out::Rows(ids) => k.head_rows(head, lm, n, ids)?,
+            Out::Rows(ids) => {
+                let (head, lm) = tail()?;
+                k.head_rows(head, lm, n, ids)?
+            }
             Out::None => c.sync()?,
         }
         k.lap(9)?;
@@ -5798,12 +6386,12 @@ impl Dev {
     }
 }
 
-impl Dev {
+impl Seg {
     /// Keep the first `m` rows of the window `spec` ran: the recurrent state
     /// and the histories move on by `m` tokens, and the logits of row `m - 1`
     /// come back. `Ok(false)`: the window is too long for a partial settle
     /// (nothing changed; run the `m` tokens again with `forward`).
-    pub(crate) fn settle(&mut self, m: usize, logits: &mut Vec<f32>) -> Res<bool> {
+    fn settle(&mut self, m: usize, logits: Option<&mut Vec<f32>>) -> Res<bool> {
         let Self { k, layers: lws, head, lm, pending, pos, mtp, .. } = self;
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
@@ -5851,14 +6439,19 @@ impl Dev {
                 p.dirty = false;
             }
         }
-        // the logits of row m - 1
-        if n <= SMALL_ROWS {
-            logits.clear();
-            logits.resize(d.vocab, 0.0);
-            unsafe { cu::memcpy_dtoh_async(logits.as_mut_slice(), s.out.ptr + ((m - 1) * d.vocab * 4) as u64, c.stream) }.map_err(derr)?;
-            c.sync()?;
-        } else {
-            k.head(head, lm, m, logits)?;
+        // the logits of row m - 1 (the segment with the head)
+        match logits {
+            Some(logits) if n <= SMALL_ROWS => {
+                logits.clear();
+                logits.resize(d.vocab, 0.0);
+                unsafe { cu::memcpy_dtoh_async(logits.as_mut_slice(), s.out.ptr + ((m - 1) * d.vocab * 4) as u64, c.stream) }.map_err(derr)?;
+                c.sync()?;
+            }
+            Some(logits) => {
+                let (head, lm) = head.as_ref().zip(lm.as_ref()).ok_or_else(|| "qwen4 cuda: this card does not hold the model's head".to_string())?;
+                k.head(head, lm, m, logits)?;
+            }
+            None => c.sync()?,
         }
         *pos = pos0 + m;
         if let Some(h) = mtp.as_mut() {

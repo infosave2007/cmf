@@ -284,7 +284,7 @@ pub(crate) struct Scratch {
     pub(crate) spec_s: wgpu::Buffer,
 }
 
-static PIPES: std::sync::OnceLock<Option<Pipes>> = std::sync::OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 /// The stages for `hpg` query heads per KV head. A second geometry in one process keeps
 /// `o1_attend`, as does `CMF_O1_STAGES=0`.
@@ -293,7 +293,7 @@ pub(crate) fn pipes(c: &Ctx, hpg: usize) -> Option<&'static Pipes> {
         return None;
     }
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             if !(1..=MAX_HPG).contains(&hpg) {
                 return None;
             }

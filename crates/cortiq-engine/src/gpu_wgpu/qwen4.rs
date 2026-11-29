@@ -7602,6 +7602,28 @@ impl Dev {
         );
     }
 
+    /// Bytes of `nt` token slots' hyper rows.
+    pub(crate) fn hyper_bytes(&self, nt: usize) -> u64 {
+        (nt * self.hh * 4) as u64
+    }
+
+    /// The hyper rows another run left, `nt` token slots of `hh` floats, into this run's slots (a stack cut
+    /// over several cards). False when they do not match this geometry.
+    pub(crate) fn seed_rows(&self, rows: &[f32], nt: usize) -> bool {
+        let Some(c) = ctx() else { return false };
+        if rows.len() != nt * self.hh || self.hyper_bytes(nt) > self.hyper.size() {
+            return false;
+        }
+        c.queue.write_buffer(&self.hyper, 0, bytemuck::cast_slice(rows));
+        true
+    }
+
+    /// Copy `nt` token slots' hyper rows into the readback stage at `off` (the last layer's injection must be
+    /// encoded before: it is the pending one of a chain that starts here).
+    pub(crate) fn export_rows(&self, enc: &mut wgpu::CommandEncoder, off: u64, nt: usize) -> bool {
+        copy_to_stage(enc, self, &self.hyper, 0, off, self.hyper_bytes(nt))
+    }
+
     /// Drop the deferred injection (a token nobody reads the logits of).
     pub(crate) fn clear_pending(&mut self) {
         self.pending_inject = false;

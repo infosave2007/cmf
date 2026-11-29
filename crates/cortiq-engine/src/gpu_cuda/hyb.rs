@@ -4312,7 +4312,9 @@ fn previewing(layers: &[GraphLayer]) -> bool {
 /// stacks included); `CMF_CUDA_HYB_ALL=0` keeps those on the dense arm.
 pub(super) fn all_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CMF_CUDA_HYB_ALL").as_deref() != Ok("0"))
+    // the arm's kernels are built on bf16 and the m16n8k16 tensor-core shape (Ampere, sm_80, and later): on Volta
+    // and Turing a plain stack goes straight to the dense arm instead of failing the arm's build first
+    *ON.get_or_init(|| super::cc_major() >= 8 && std::env::var("CMF_CUDA_HYB_ALL").as_deref() != Ok("0"))
 }
 
 pub(super) fn wants(layers: &[GraphLayer], nh: usize, nkv: usize, hd: usize) -> bool {
@@ -10243,10 +10245,28 @@ unsafe fn big(
 /// After a verify window accepted rows `..= slot`: every GDN layer of the
 /// sequence back to the window's start, the accepted rows replayed.
 pub(super) fn spec_restore(kv_id: u64, slot: usize, base_pos: usize, expected: usize) -> bool {
+    spec_restore_n(kv_id, slot, base_pos) == Some(expected)
+}
+
+/// GDN layers of the sequence on this thread's card.
+pub(super) fn gdn_count(kv_id: u64) -> usize {
+    super::ctx().map_or(0, |c| c.st.lock().unwrap().hyb.gdn.keys().filter(|k| k.0 == kv_id).count())
+}
+
+/// Every GDN layer of the sequence on this thread's card holds a snapshot at `pos`.
+pub(super) fn gdn_snapshot_at(kv_id: u64, pos: usize) -> bool {
     let Some(c) = super::ctx() else { return false };
+    let st = c.st.lock().unwrap();
+    let mut keys = st.hyb.gdn.keys().filter(|k| k.0 == kv_id).peekable();
+    keys.peek().is_some() && keys.all(|k| st.hyb.gdn[k].snap.as_ref().is_some_and(|s| s.0 == pos))
+}
+
+/// [`spec_restore`] on this thread's card: how many layers went back (`None`: the restore failed).
+pub(super) fn spec_restore_n(kv_id: u64, slot: usize, base_pos: usize) -> Option<usize> {
+    let c = super::ctx()?;
     let mut st = c.st.lock().unwrap();
     if c.current().is_err() {
-        return false;
+        return None;
     }
     let st = &mut *st;
     let mut keys: Vec<(u64, usize)> = st.hyb.gdn.keys().filter(|k| k.0 == kv_id).copied().collect();
@@ -10303,10 +10323,10 @@ pub(super) fn spec_restore(kv_id: u64, slot: usize, base_pos: usize, expected: u
         Ok(live.len())
     };
     match run(st) {
-        Ok(done) => done == expected,
+        Ok(done) => Some(done),
         Err(e) => {
             tracing::error!("cuda GDN restore failed: {e}");
-            false
+            None
         }
     }
 }

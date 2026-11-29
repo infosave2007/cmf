@@ -310,11 +310,11 @@ struct Pipes {
     attn: wgpu::ComputePipeline,
 }
 
-static PIPES: std::sync::OnceLock<Option<Pipes>> = std::sync::OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("cmf-nemotron-audio"),

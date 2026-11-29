@@ -300,11 +300,11 @@ struct Pipes {
     p: std::collections::HashMap<&'static str, wgpu::ComputePipeline>,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             // Apple's SIMD groups are 32 wide; wgpu reports Metal's range as 4..64
             let sg32 = (c.adapter_info.subgroup_min_size == 32 && c.adapter_info.subgroup_max_size == 32) || c.adapter_info.backend == wgpu::Backend::Metal;
             if !tm::matrix_units()

@@ -87,7 +87,7 @@ fn gram_upper(@builtin(workgroup_id) wg: vec3<u32>,
 }
 "#;
 
-static PIPE: OnceLock<Option<wgpu::ComputePipeline>> = OnceLock::new();
+static PIPE: crate::gpu_wgpu::PerDev<Option<wgpu::ComputePipeline>> = crate::gpu_wgpu::PerDev::new();
 
 /// Entries of a packed upper triangle (`n(n+1)/2`).
 fn packed_len(n: usize) -> u64 {
@@ -106,7 +106,7 @@ pub fn bytes(cols: usize) -> u64 {
 }
 
 fn pipe(c: &Ctx) -> Option<&'static wgpu::ComputePipeline> {
-    PIPE.get_or_init(|| {
+    PIPE.get(c, || {
         let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let m = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gram"),

@@ -324,11 +324,11 @@ pub(crate) struct Pipes {
     out: wgpu::ComputePipeline,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 pub(crate) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             if c.device.limits().max_storage_buffers_per_shader_stage < 18 || c.device.limits().max_compute_workgroup_storage_size < 14_000 {
                 return None;
             }

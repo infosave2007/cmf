@@ -244,8 +244,8 @@ fn compile(c: &Ctx, label: &str, src: &str, entry: &str) -> Option<wgpu::Compute
 /// The token graph's f16 twins; None (f16 mirrors are then never made)
 /// when the device rejects one.
 pub(crate) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
-    static P: std::sync::OnceLock<Option<Pipes>> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
+    static P: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
+    P.get(c, || {
         Some(Pipes {
             kv_append: compile(c, "cmf-kv16-append", &kv_append_src(), "kv_append")?,
             attend_dec: compile(c, "cmf-kv16-dec", &attend_dec_src(), "gqa_attend_dec")?,

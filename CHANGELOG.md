@@ -5,6 +5,53 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- CUDA, several cards. A stack that does not fit one card is cut by layers over the cards of `CMF_CUDA_DEVICES`
+  (`all`: every card the driver shows): a card holds its layers' weights, their K/V rows and recurrent state.
+  The Fast Code stack (Qwen3.8-Flash-Next, Edge0) lies over every listed card and hands its state over by a peer
+  copy (NVLink or PCIe peer-to-peer); the other stacks take as many cards as their weights need
+  (`CMF_CUDA_SPREAD=all|N`, `--gpus N`) and pass a token's rows through the host. `CMF_CUDA_SPLIT=a,b,..` names
+  the cut. Edge0-145B (a 110 GB file) on four Tesla V100 32 GB: every expert on a card, a prompt read at
+  1213 / 1991 / 2188 / 2572 / 2474 tok/s at 1.7 / 6.3 / 24 / 51 / 102 thousand tokens, 49 to 64 tok/s decoded after those prompts (74 on a program task).
+- CUDA on Volta and Turing (compute capability 7.0 and 7.5): the dense arm and the Fast Code stack run there,
+  the latent experts of a prompt on the m8n8k4 tensor-core shape; a hybrid file runs on the host on such a card.
+- Fast Code on several CUDA cards, a prompt as a pipeline: it goes in parts, every card works on a part of its
+  own, the host makes the next part's rows meanwhile (`CMF_QWEN_PIPE=0` runs the cards in turn,
+  `CMF_QWEN_PIPE_ROWS` names the part).
+- Fast Code on CUDA, long contexts: past 12 288 tokens the attention layers score the keys a query sees (its
+  512 kept blocks and its own) instead of every key under a mask (`CMF_QWEN_QSA_SPARSE`); on four V100 a
+  102 000-token prompt went from 1212 to 2207 tok/s with it (2474 with the pipeline's part sized by the prompt)
+  and decode after it from 38 to about 50 tok/s. Against the dense pass the outputs agree to 1e-4
+  (`CMF_QWEN_QSA_AB=1`). On by default on compute capability 7.x, where it was measured.
+- Fast Code on CUDA: a round drafts as deep as its drafts have been standing (`CMF_QWEN_DRAFT_KEEP`, 0.6 by
+  default on compute capability 7.x; the head's full depth elsewhere, as before): on prose after a long context
+  52.4 against 48.1 tok/s on a V100, on code the full depth as before.
+- `CMF_QWEN_HOST_FALLBACK=0`: a Fast Code stack the cards refuse stops the process instead of running on the host
+  (CUDA and wgpu).
+- wgpu (Vulkan): a latent-expert Fast Code file (Edge0) is cut over several cards (`--gpus N`), a run of layers on
+  each, the hidden rows through the host, the cards working as a pipeline. Edge0-145B on four Tesla V100: a prompt
+  read at 374 / 453 / 471 tok/s at 1.7 / 6.3 / 24 thousand tokens, 31 to 42 tok/s decoded, the same text as on one
+  card (5.4 tok/s there, with part of the experts in system memory).
+- wgpu, a stack cut over several cards (`--gpus N`): a layer's mirror calls go to its card and the prompt's
+  batched graph is cut at the same boundaries, so a span's whole-token graph runs on its own card.
+  `CMF_GPU_VIRTUAL_CARDS=N` exercises a cut on a machine with one card.
+  On four Tesla V100 (MiniCPM5-2B q4tp) the text is the same on one, two and four cards, and two cards decode at
+  95.8 tok/s where the layer path gave 10.
+- Server: `reasoning_effort: "none"` in a request turns reasoning off, as `enable_thinking: false` does.
+
+### Fixed
+- wgpu, the Fast Code stack: the second turn of a chat panicked in `cortiq serve` (the reuse of what was already
+  read walked per-layer caches this stack does not have). A turn now continues where the stack stands, and reads
+  from the start otherwise.
+- wgpu, several cards in one process: pipelines cached once for the whole process were handed to another card's
+  context (a `--gpus N` run panicked with "Cannot get non-existent resource"); they are per card now. `cortiq
+  serve --gpus 4` on four Tesla V100: 364 tok/s over eight requests against 85 with one card, the same answers.
+- CUDA, the Fast Code stack over several cards in `cortiq serve`: a server slot's thread is pinned to a device,
+  and a helper asked half-way through another card's build switched the thread back to that device, so the rest
+  of the build's buffers went to the first card until it was out of memory, and the model ran on the host.
+
 ## [0.9.21] — 2026-11-27
 
 ### Added

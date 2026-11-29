@@ -21700,7 +21700,8 @@ struct GdnCursor {
 /// in a pass are ordered with memory visibility, so a layer's writes follow
 /// the last reads of the one before. Grown, never shrunk.
 fn moeg_bufs(c: &Ctx, n_off: usize, n_ent: usize, n_y: usize) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
-    static BUFS: Mutex<Option<[(usize, wgpu::Buffer); 3]>> = Mutex::new(None);
+    // a set a card: the buffers belong to the device that made them
+    static BUFS: PerDev<Mutex<Option<[(usize, wgpu::Buffer); 3]>>> = PerDev::new();
     let mk = |n: usize, label: &str| {
         let n = n.max(4).next_power_of_two();
         (
@@ -21713,7 +21714,7 @@ fn moeg_bufs(c: &Ctx, n_off: usize, n_ent: usize, n_y: usize) -> (wgpu::Buffer, 
             }),
         )
     };
-    let mut g = BUFS.lock().unwrap();
+    let mut g = BUFS.get(c, || Mutex::new(None)).lock().unwrap();
     let b = g.get_or_insert_with(|| [mk(n_off, "moeg-off"), mk(n_ent, "moeg-ent"), mk(n_y, "moeg-y")]);
     for (slot, (n, label)) in [(n_off, "moeg-off"), (n_ent, "moeg-ent"), (n_y, "moeg-y")].into_iter().enumerate() {
         if b[slot].0 < n {
@@ -22329,6 +22330,34 @@ mod graph_bg_cache_key_tests {
     }
 }
 
+/// A lazily built value per card. Pipelines, shader modules and buffers belong to the device that made them
+/// (each card's context has its own wgpu instance), so a process that drives several cards (`--gpus N`) needs
+/// one of each for every card: a process-wide `OnceLock` handed the second card the first card's objects
+/// ("Cannot get non-existent resource BindGroupLayoutId").
+pub(crate) struct PerDev<T: 'static>(std::sync::Mutex<Vec<(usize, &'static T)>>);
+
+impl<T: 'static> PerDev<T> {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// The value of `c`'s card: made by `make` on first use, kept for the process.
+    pub(crate) fn get(&self, c: &Ctx, make: impl FnOnce() -> T) -> &'static T {
+        let key = c as *const Ctx as usize;
+        if let Some(&(_, v)) = self.0.lock().unwrap().iter().find(|(k, _)| *k == key) {
+            return v;
+        }
+        // built outside the lock: `make` may ask for another card value
+        let v: &'static T = Box::leak(Box::new(make()));
+        let mut all = self.0.lock().unwrap();
+        if let Some(&(_, first)) = all.iter().find(|(k, _)| *k == key) {
+            return first;
+        }
+        all.push((key, v));
+        v
+    }
+}
+
 /// One context PER GPU, built on first touch of that device. A Ctx owns
 /// its weight buffers, KV mirrors and scratch, so keying contexts by
 /// device is what keys those caches by device — the alternative (one
@@ -22777,11 +22806,20 @@ pub fn adapter_count() -> usize {
             backend_options: Default::default(),
             display: None,
         });
-        pollster::block_on(instance.enumerate_adapters(backends_from_env()))
+        let real = pollster::block_on(instance.enumerate_adapters(backends_from_env()))
             .iter()
             .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
-            .count()
+            .count();
+        if real == 0 { 0 } else { real.max(virtual_cards()) }
     })
+}
+
+/// `CMF_GPU_VIRTUAL_CARDS=N`: a test aid. Device indices past the real adapters wrap around onto them, each
+/// with a context (a wgpu device, its weights and mirrors) of its own, so a stack can be cut over "N cards"
+/// on a machine with one: a buffer of one context given to another fails the same way as between two cards.
+fn virtual_cards() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("CMF_GPU_VIRTUAL_CARDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// Backend mask from the standard WGPU_BACKEND env (shared by init and
@@ -23012,7 +23050,8 @@ fn init(dev: usize) -> Result<Ctx, String> {
     let by_index = (dev != 0 || want_env.is_none()).then_some(dev);
     let adapter = if by_index.is_some() || want_env.is_some() {
         let mut all = ranked_adapters(&instance, backends);
-        let pick = by_index.filter(|&i| i < all.len()).or_else(|| {
+        let wrap = |i: usize| if virtual_cards() > all.len() && i < virtual_cards() && !all.is_empty() { i % all.len() } else { i };
+        let pick = by_index.map(wrap).filter(|&i| i < all.len()).or_else(|| {
             let want = want_env.as_deref().unwrap_or_default();
             want.parse::<usize>()
                 .ok()
@@ -37049,6 +37088,23 @@ fn batch_defer_depth() -> usize {
     *N.get_or_init(|| {
         std::env::var("CMF_BATCH_DEFER_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, 4)
     })
+}
+
+/// Deferred prompt chunks off on this thread until the guard drops: a stack cut over several cards reads
+/// each card's boundary rows back, and a chunk in flight on one card cannot be waited for on another.
+pub(crate) fn batch_defer_hold() -> impl Drop {
+    struct Hold(bool);
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            BATCH_DEFER.with(|f| f.set(self.0));
+        }
+    }
+    Hold(BATCH_DEFER.with(|f| f.replace(false)))
+}
+
+/// Layer outputs are asked of this thread's next graph (`layer_taps_arm`).
+pub(crate) fn layer_taps_armed() -> bool {
+    LAYER_TAPS_WANT.with(|w| !w.borrow().is_empty())
 }
 
 /// Opt this thread's batch graph prompt chunks into the q8_2f GEMM.

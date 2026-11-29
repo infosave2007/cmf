@@ -743,11 +743,11 @@ struct FarPipes {
     ogate: Pipe,
 }
 
-static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
+static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
-        .get_or_init(|| {
+        .get(c, || {
             if c.device.limits().max_compute_workgroup_storage_size < WG_BYTES {
                 return None;
             }

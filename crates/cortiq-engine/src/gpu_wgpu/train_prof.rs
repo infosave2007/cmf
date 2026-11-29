@@ -159,8 +159,8 @@ fn state() -> &'static Mutex<State> {
 }
 
 fn ts(c: &Ctx) -> Option<&'static Ts> {
-    static T: OnceLock<Option<Ts>> = OnceLock::new();
-    T.get_or_init(|| {
+    static T: crate::gpu_wgpu::PerDev<Option<Ts>> = crate::gpu_wgpu::PerDev::new();
+    T.get(c, || {
         let need = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         if mode() != 1 || !c.device.features().contains(need) {
             if mode() == 1 {
