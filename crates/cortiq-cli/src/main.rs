@@ -24,6 +24,7 @@ mod gguf;
 mod gguf_iq;
 mod gguf_qwen4;
 mod gptq;
+mod genesis_cmd;
 #[cfg(feature = "gpu")]
 mod nvgtrain;
 #[cfg(feature = "gpu")]
@@ -1509,6 +1510,14 @@ enum Commands {
         #[arg(long)]
         alloc: Option<String>,
     },
+    /// Metric genesis of a q4tp / q2tp file (the Rust port of
+    /// `tools/quant/metric_refit.py`): trains only the f16 fields the file
+    /// already stores — every tiled row's `lo` (and with step training its
+    /// `step`) and the RMSNorm gains — under KL to a float teacher's top-K
+    /// tokens plus a tail bucket, codes frozen; writes the same file with
+    /// new fields (same size, same kernels). Dense full-attention models
+    /// (llama family); CPU path, the whole f32 replica in RAM.
+    Genesis(genesis_cmd::GenesisCli),
     /// 1-bit PTQ via error-feedback transfer (GPTQ). Calibrates each
     /// linear's input Hessian on a corpus, then quantizes it to `q1s`:
     /// binarize with the rounding error folded into the kept weights
@@ -5731,6 +5740,7 @@ async fn main() -> anyhow::Result<()> {
                 jobs,
             })
         }
+        Commands::Genesis(args) => genesis_cmd::run(args),
         Commands::QuantizeGptq {
             input,
             calib,

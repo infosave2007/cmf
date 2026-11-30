@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cortiq genesis`: metric genesis in Rust (the port of `tools/quant/metric_refit.py`). It trains the f16 fields a
+  q4tp / q2tp file stores — every row's `lo` and `step` and the RMSNorm gains — under KL to a float teacher's
+  top-64 tokens, codes frozen; the file keeps its size and format. Dense full-attention llama-family models, CPU.
+  MiniCPM5-2B q2tp, 32 steps on a MacBook: perplexity 28.431 → 23.955; on the channel-scale recipe 26.426 → 23.214.
+  See [docs/GENESIS.md](docs/GENESIS.md).
+
 ## [0.9.22] — 2026-11-30
 
 ### Added

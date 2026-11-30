@@ -590,7 +590,8 @@ CLI 还提供 `info`、`bench`、`ppl`、`serve`、`skill`、`moe-mask`、`moe-d
 
 实验性低比特路径见 [Q1T/PTQ](docs/Q1T_PTQ.md)，编码支持矩阵见
 [量化覆盖表](docs/QUANT_COVERAGE.zh.md)。带通道缩放和码值精修的 2 比特配方见
-[q2tp：通道缩放与码值精修](docs/Q2TP_SCALE_REFINE.zh.md)。
+[q2tp：通道缩放与码值精修](docs/Q2TP_SCALE_REFINE.zh.md)；量化之后训练 q4tp / q2tp
+文件的 f16 字段见 [metric genesis](docs/GENESIS.zh.md)。
 
 ## 运行时能力
 
