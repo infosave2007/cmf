@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MiniCPM5-2B q2tp, 32 steps on a MacBook: perplexity 28.431 → 23.955; on the channel-scale recipe 26.426 → 23.214.
   See [docs/GENESIS.md](docs/GENESIS.md).
 
+### Fixed
+- `cortiq` runs its command on a thread with a 64 MB stack; the main thread only starts it and waits. An
+  unoptimized build's command dispatch took about 8 MB of stack, the whole main-thread limit: on macOS one more
+  command overflowed it and every call of the debug binary aborted. Exit codes, error text and panic messages are
+  unchanged.
+
 ## [0.9.22] — 2026-11-30
 
 ### Added

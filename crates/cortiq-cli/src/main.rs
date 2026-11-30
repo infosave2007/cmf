@@ -4646,8 +4646,31 @@ enum SkillCmd {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Stack of the thread that runs the command. `cortiq_main` is one match
+/// over every command, and an unoptimized build gives each arm's locals their
+/// own slots: its frame was ~8 MB, the whole main-thread stack (macOS CI
+/// overflowed when one more command was added). The main thread only starts
+/// this thread and waits for it.
+const COMMAND_STACK: usize = 64 << 20;
+
+fn main() -> anyhow::Result<()> {
+    let command = std::thread::Builder::new()
+        // Same name as before, so panics still read "thread 'main' panicked".
+        .name("main".into())
+        .stack_size(COMMAND_STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(cortiq_main())
+        })?;
+    match command.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+async fn cortiq_main() -> anyhow::Result<()> {
     // A usage error never echoes an argument that looks like a key.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
