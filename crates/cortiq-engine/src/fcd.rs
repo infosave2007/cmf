@@ -1050,7 +1050,7 @@ impl FcdModel {
         (0..self.nl).filter(|&i| self.o1_flags[i]).collect()
     }
 
-    fn head_weight(&self) -> &[f32] {
+    pub(crate) fn head_weight(&self) -> &[f32] {
         self.lm_head.as_deref().unwrap_or(&self.embed)
     }
 }
@@ -1749,7 +1749,7 @@ impl FcdModel {
     /// f32; GDN layers run the frozen BPTT-capable operator. Returns
     /// (h_out, intra-layer activations when `want_acts`).
     #[allow(clippy::too_many_arguments)]
-    fn layer_forward(
+    pub(crate) fn layer_forward(
         &self,
         li: usize,
         h_in: &[f32],
@@ -2583,7 +2583,7 @@ impl FcdModel {
         let mats = self.mats(li).expect("layer mats");
         let dn1 = match &l.attn {
             FcdAttn::Full { .. } => {
-                self.full_attn_bwd(&l.attn, &mats, &acts.attn, &dh1, b, t, nystrom)
+                self.full_attn_bwd(&l.attn, &mats, &acts.attn, &dh1, b, t, nystrom, None)
             }
             FcdAttn::Gdn { .. } => self.gdn_attn_bwd(&l.attn, &acts.attn, &dh1, b, t),
         };
@@ -2610,10 +2610,51 @@ impl FcdModel {
         match &l.attn {
             FcdAttn::Full { .. } => {
                 let mats = self.mats(li).expect("layer mats");
-                self.full_attn_bwd(&l.attn, &mats, &acts.attn, dattn, b, t, false)
+                self.full_attn_bwd(&l.attn, &mats, &acts.attn, dattn, b, t, false, None)
             }
             FcdAttn::Gdn { .. } => self.gdn_attn_bwd(&l.attn, &acts.attn, dattn, b, t),
         }
+    }
+
+    /// Metric genesis: a plain full-attention layer's through-backward
+    /// that also returns the gradient at the fused q|k|v projection
+    /// outputs (`[n, qrows + 2·kvdim]`, the row order of `LayerMats::wqkv`).
+    pub(crate) fn attn_bwd_with_dqkv(&self, li: usize, acts: &LayerActs, dattn: &[f32], b: usize, t: usize) -> (Vec<f32>, Vec<f32>) {
+        let l = &self.layers[li];
+        let mats = self.mats(li).expect("layer mats");
+        let mut dqkv = Vec::new();
+        let dn1 = self.full_attn_bwd(&l.attn, &mats, &acts.attn, dattn, b, t, false, Some(&mut dqkv));
+        (dn1, dqkv)
+    }
+
+    /// Metric genesis: `Some(qrows)` for a full-attention layer whose o_proj
+    /// input is the plain head output (no output gate, no projected head
+    /// gate), else None.
+    pub(crate) fn attn_plain_qrows(&self, li: usize) -> Option<usize> {
+        match &self.layers[li].attn {
+            FcdAttn::Full { qrows, output_gate, head_gate, .. } if !*output_gate && head_gate.is_none() => Some(*qrows),
+            _ => None,
+        }
+    }
+
+    /// How many layers the matrix cache keeps (0 = all, never evicted).
+    pub(crate) fn mats_window(&self) -> usize {
+        self.mats_window
+    }
+
+    /// Mutate a layer's cached matrices in place (metric genesis rescales
+    /// rows every step). Needs the whole replica resident (`mats_window` 0:
+    /// an evicted layer would come back from the file without the change)
+    /// and no forward holding the layer.
+    pub(crate) fn mats_mut<R>(&self, li: usize, f: impl FnOnce(&mut LayerMats) -> R) -> Result<R, String> {
+        if self.mats_window != 0 {
+            return Err("mats_mut needs every layer resident (CMF_BAKE_MATS_LAYERS=0)".into());
+        }
+        drop(self.mats(li)?);
+        let mut slot = self.mats_cache[li].lock().unwrap();
+        let arc = slot.as_mut().ok_or("layer mats evicted")?;
+        let m = std::sync::Arc::get_mut(arc).ok_or("layer mats still shared by a pass")?;
+        Ok(f(m))
     }
 
     /// Full-attention through-backward: o_proj → output gate →
@@ -2628,6 +2669,7 @@ impl FcdModel {
         b: usize,
         t: usize,
         nystrom: bool,
+        dqkv_out: Option<&mut Vec<f32>>,
     ) -> Vec<f32> {
         let (wqkv, wo) = (&mats.wqkv[..], &mats.wo[..]);
         let FcdAttn::Full {
@@ -2857,6 +2899,9 @@ impl FcdModel {
         }
         let mut dn1 = vec![0f32; n * hsz];
         ops::gemm_dx(&dqkv, wqkv, &mut dn1, n, hsz, fused, pool);
+        if let Some(out) = dqkv_out {
+            *out = dqkv;
+        }
         dn1
     }
 

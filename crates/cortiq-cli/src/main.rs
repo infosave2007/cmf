@@ -24,6 +24,7 @@ mod gguf;
 mod gguf_iq;
 mod gguf_qwen4;
 mod gptq;
+mod genesis_cmd;
 #[cfg(feature = "gpu")]
 mod nvgtrain;
 #[cfg(feature = "gpu")]
@@ -1519,6 +1520,67 @@ enum Commands {
     /// `--codec q4tp|q2tp` writes the converter's q4tp / q2tp profile instead,
     /// every linear GPTQ-rounded in its own codec (2 bits need ≥ 32k
     /// calibration tokens: on 2048 GPTQ-q2tp is worse than rounding).
+    /// Metric genesis of a q4tp / q2tp file (the Rust port of
+    /// `tools/quant/metric_refit.py`): trains only the f16 fields the file
+    /// already stores — every tiled row's `lo` (and with step training its
+    /// `step`) and the RMSNorm gains — under KL to a float teacher's top-K
+    /// tokens plus a tail bucket, codes frozen; writes the same file with
+    /// new fields (same size, same kernels). Dense full-attention models
+    /// (llama family); CPU path, the whole f32 replica in RAM.
+    Genesis {
+        /// The quantized student (.cmf, q4tp / q2tp linears)
+        model: String,
+        /// Float reference of the same model (f16 / bf16 / f32 .cmf)
+        #[arg(long)]
+        teacher: String,
+        /// Training token ids (space-separated, e.g. from CMF_PPL_IDS_OUT)
+        #[arg(long)]
+        train_ids: String,
+        /// Held-out token ids (best-checkpoint selection)
+        #[arg(long)]
+        held_ids: String,
+        #[arg(long, default_value_t = 256)]
+        train_windows: usize,
+        #[arg(long, default_value_t = 24)]
+        held_windows: usize,
+        #[arg(long, default_value_t = 512)]
+        window: usize,
+        /// Passes over the training windows (ignored with --steps)
+        #[arg(long, default_value_t = 1.0)]
+        epochs: f64,
+        #[arg(long, default_value_t = 0)]
+        steps: usize,
+        /// Windows per optimizer step
+        #[arg(long, default_value_t = 8)]
+        bs: usize,
+        /// Windows per micro-batch
+        #[arg(long, default_value_t = 4)]
+        mb: usize,
+        #[arg(long, default_value_t = 1e-3)]
+        lr: f64,
+        #[arg(long, default_value_t = 16.0)]
+        step_lr_div: f64,
+        #[arg(long, default_value_t = 8)]
+        warmup: usize,
+        #[arg(long, default_value_t = 16)]
+        eval_every: usize,
+        #[arg(long, default_value_t = 64)]
+        topk: usize,
+        /// Train `lo` only (no step tilt)
+        #[arg(long, default_value_t = false)]
+        no_step: bool,
+        /// Freeze the RMSNorm gains
+        #[arg(long, default_value_t = false)]
+        no_norm: bool,
+        /// Directory for the teacher's cached top-K (reused across students)
+        #[arg(long)]
+        teacher_cache: Option<String>,
+        #[arg(long)]
+        output: String,
+        /// Training history as JSON
+        #[arg(long)]
+        report: Option<String>,
+    },
     QuantizeGptq {
         /// Input .cmf (f16 or q8 — higher precision ⇒ a better fold)
         input: String,
@@ -5731,6 +5793,55 @@ async fn main() -> anyhow::Result<()> {
                 jobs,
             })
         }
+        Commands::Genesis {
+            model,
+            teacher,
+            train_ids,
+            held_ids,
+            train_windows,
+            held_windows,
+            window,
+            epochs,
+            steps,
+            bs,
+            mb,
+            lr,
+            step_lr_div,
+            warmup,
+            eval_every,
+            topk,
+            no_step,
+            no_norm,
+            teacher_cache,
+            output,
+            report,
+        } => genesis_cmd::cmd_genesis(genesis_cmd::GenesisArgs {
+            model,
+            teacher,
+            train_ids,
+            held_ids,
+            train_windows,
+            held_windows,
+            window,
+            epochs,
+            steps,
+            hy: cortiq_engine::genesis::GenesisHyper {
+                steps,
+                bs,
+                mb,
+                lr,
+                step_lr_div,
+                warmup,
+                eval_every,
+                train_step: !no_step,
+                train_norms: !no_norm,
+                seed: 0,
+            },
+            topk,
+            teacher_cache,
+            output,
+            report,
+        }),
         Commands::QuantizeGptq {
             input,
             calib,

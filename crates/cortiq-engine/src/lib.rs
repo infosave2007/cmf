@@ -22,6 +22,7 @@ pub mod egemma2_vision;
 pub(crate) mod expert_store;
 pub mod fcd;
 pub mod fcd_ops;
+pub mod genesis;
 #[cfg(feature = "gpu")]
 pub mod nvg_train;
 #[cfg(feature = "gpu")]
