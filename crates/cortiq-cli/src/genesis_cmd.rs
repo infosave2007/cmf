@@ -10,6 +10,95 @@ use cortiq_engine::genesis::{GenesisHyper, Student, TopK, run_genesis, teacher_t
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// `cortiq genesis` arguments. A struct of its own (not fields of the
+/// `Commands` variant) so `main`'s dispatch frame stays small.
+#[derive(clap::Args, Debug)]
+pub struct GenesisCli {
+    /// The quantized student (.cmf, q4tp / q2tp linears)
+    pub model: String,
+    /// Float reference of the same model (f16 / bf16 / f32 .cmf)
+    #[arg(long)]
+    pub teacher: String,
+    /// Training token ids (space-separated, e.g. from CMF_PPL_IDS_OUT)
+    #[arg(long)]
+    pub train_ids: String,
+    /// Held-out token ids (best-checkpoint selection)
+    #[arg(long)]
+    pub held_ids: String,
+    #[arg(long, default_value_t = 256)]
+    pub train_windows: usize,
+    #[arg(long, default_value_t = 24)]
+    pub held_windows: usize,
+    #[arg(long, default_value_t = 512)]
+    pub window: usize,
+    /// Passes over the training windows (ignored with --steps)
+    #[arg(long, default_value_t = 1.0)]
+    pub epochs: f64,
+    #[arg(long, default_value_t = 0)]
+    pub steps: usize,
+    /// Windows per optimizer step
+    #[arg(long, default_value_t = 8)]
+    pub bs: usize,
+    /// Windows per micro-batch
+    #[arg(long, default_value_t = 4)]
+    pub mb: usize,
+    #[arg(long, default_value_t = 1e-3)]
+    pub lr: f64,
+    #[arg(long, default_value_t = 16.0)]
+    pub step_lr_div: f64,
+    #[arg(long, default_value_t = 8)]
+    pub warmup: usize,
+    #[arg(long, default_value_t = 16)]
+    pub eval_every: usize,
+    #[arg(long, default_value_t = 64)]
+    pub topk: usize,
+    /// Train `lo` only (no step tilt)
+    #[arg(long, default_value_t = false)]
+    pub no_step: bool,
+    /// Freeze the RMSNorm gains
+    #[arg(long, default_value_t = false)]
+    pub no_norm: bool,
+    /// Directory for the teacher's cached top-K (reused across students)
+    #[arg(long)]
+    pub teacher_cache: Option<String>,
+    #[arg(long)]
+    pub output: String,
+    /// Training history as JSON
+    #[arg(long)]
+    pub report: Option<String>,
+}
+
+#[inline(never)]
+pub fn run(c: GenesisCli) -> anyhow::Result<()> {
+    cmd_genesis(GenesisArgs {
+        model: c.model,
+        teacher: c.teacher,
+        train_ids: c.train_ids,
+        held_ids: c.held_ids,
+        train_windows: c.train_windows,
+        held_windows: c.held_windows,
+        window: c.window,
+        epochs: c.epochs,
+        steps: c.steps,
+        hy: GenesisHyper {
+            steps: c.steps,
+            bs: c.bs,
+            mb: c.mb,
+            lr: c.lr,
+            step_lr_div: c.step_lr_div,
+            warmup: c.warmup,
+            eval_every: c.eval_every,
+            train_step: !c.no_step,
+            train_norms: !c.no_norm,
+            seed: 0,
+        },
+        topk: c.topk,
+        teacher_cache: c.teacher_cache,
+        output: c.output,
+        report: c.report,
+    })
+}
+
 pub struct GenesisArgs {
     pub model: String,
     pub teacher: String,
