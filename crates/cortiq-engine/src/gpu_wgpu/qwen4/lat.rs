@@ -13,7 +13,7 @@ use super::*;
 /// WGSL of the latent stage.
 pub(crate) const QWEN4_LAT_WGSL: &str = r#"
 // ── router: y[t][r] = Σ_i W[r][i]·x[t][i], W f32 [rows][cols] (the router rows, then the shared gate) ──
-struct LrP { rows: u32, cols: u32, xs: u32, ys: u32 };
+struct LrP { rows: u32, cols: u32, xs: u32, ys: u32, nt: u32, _a: u32, _b: u32, _c: u32 };
 @group(0) @binding(0) var<storage, read>       lr_w : array<f32>;
 @group(0) @binding(1) var<storage, read>       lr_x : array<f32>;
 @group(0) @binding(2) var<storage, read_write> lr_y : array<f32>;
@@ -687,12 +687,420 @@ fn lat_shadd(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Subgroup decode kernels for latent MoE (built only when 32-lane subgroups are supported; no `enable subgroups;` directive).
+const QWEN4_LAT_SG_WGSL: &str = r#"
+fn lat_dot16_4(
+    g0lo: u32, g0hi: u32, sg0: f32,
+    u0lo: u32, u0hi: u32, su0: f32,
+    g1lo: u32, g1hi: u32, sg1: f32,
+    u1lo: u32, u1hi: u32, su1: f32,
+    xo: u32
+) -> vec4<f32> {
+    var acc = vec4<f32>(0.0);
+    for (var q = 0u; q < 4u; q = q + 1u) {
+        let sh = 8u * q;
+        let xa = lg_xs[xo + 2u * q];
+        let xb = lg_xs[xo + 2u * q + 1u];
+        let bg0 = (g0lo >> sh) & 0xFFu;
+        let bu0 = (u0lo >> sh) & 0xFFu;
+        let bg1 = (g1lo >> sh) & 0xFFu;
+        let bu1 = (u1lo >> sh) & 0xFFu;
+        acc.x = acc.x + lat_e2m1(bg0 & 15u) * xa + lat_e2m1(bg0 >> 4u) * xb;
+        acc.y = acc.y + lat_e2m1(bu0 & 15u) * xa + lat_e2m1(bu0 >> 4u) * xb;
+        acc.z = acc.z + lat_e2m1(bg1 & 15u) * xa + lat_e2m1(bg1 >> 4u) * xb;
+        acc.w = acc.w + lat_e2m1(bu1 & 15u) * xa + lat_e2m1(bu1 >> 4u) * xb;
+    }
+    for (var q = 0u; q < 4u; q = q + 1u) {
+        let sh = 8u * q;
+        let xa = lg_xs[xo + 8u + 2u * q];
+        let xb = lg_xs[xo + 8u + 2u * q + 1u];
+        let bg0 = (g0hi >> sh) & 0xFFu;
+        let bu0 = (u0hi >> sh) & 0xFFu;
+        let bg1 = (g1hi >> sh) & 0xFFu;
+        let bu1 = (u1hi >> sh) & 0xFFu;
+        acc.x = acc.x + lat_e2m1(bg0 & 15u) * xa + lat_e2m1(bg0 >> 4u) * xb;
+        acc.y = acc.y + lat_e2m1(bu0 & 15u) * xa + lat_e2m1(bu0 >> 4u) * xb;
+        acc.z = acc.z + lat_e2m1(bg1 & 15u) * xa + lat_e2m1(bg1 >> 4u) * xb;
+        acc.w = acc.w + lat_e2m1(bu1 & 15u) * xa + lat_e2m1(bu1 >> 4u) * xb;
+    }
+    return acc * vec4<f32>(sg0, su0, sg1, su1);
+}
+
+fn ldn_dot16_2(w0lo: u32, w0hi: u32, s0: f32, w1lo: u32, w1hi: u32, s1: f32, xo: u32) -> vec2<f32> {
+    var acc = vec2<f32>(0.0);
+    for (var q = 0u; q < 4u; q = q + 1u) {
+        let sh = 8u * q;
+        let xa = ld_xs[xo + 2u * q];
+        let xb = ld_xs[xo + 2u * q + 1u];
+        let b0 = (w0lo >> sh) & 0xFFu;
+        let b1 = (w1lo >> sh) & 0xFFu;
+        acc.x = acc.x + lat_e2m1(b0 & 15u) * xa + lat_e2m1(b0 >> 4u) * xb;
+        acc.y = acc.y + lat_e2m1(b1 & 15u) * xa + lat_e2m1(b1 >> 4u) * xb;
+    }
+    for (var q = 0u; q < 4u; q = q + 1u) {
+        let sh = 8u * q;
+        let xa = ld_xs[xo + 8u + 2u * q];
+        let xb = ld_xs[xo + 8u + 2u * q + 1u];
+        let b0 = (w0hi >> sh) & 0xFFu;
+        let b1 = (w1hi >> sh) & 0xFFu;
+        acc.x = acc.x + lat_e2m1(b0 & 15u) * xa + lat_e2m1(b0 >> 4u) * xb;
+        acc.y = acc.y + lat_e2m1(b1 & 15u) * xa + lat_e2m1(b1 >> 4u) * xb;
+    }
+    return acc * vec2<f32>(s0, s1);
+}
+
+@compute @workgroup_size(256)
+fn lat_gu_sg(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let r = wid.y;
+    let e = lg_pk[r];
+    let valid = e >= 0;
+    let ue = select(0u, u32(e), valid);
+    let x0 = (r / lg_p.k) * lg_p.xs + lg_lab[ue] * lg_p.l;
+    var i = lid;
+    loop { if (i >= lg_p.l) { break; } lg_xs[i] = lg_x[x0 + i]; i = i + 256u; }
+    workgroupBarrier();
+    let hr = lid >> 4u;
+    let l16 = lid & 15u;
+    let row0 = wid.x * 32u + hr;
+    let row1 = row0 + 16u;
+    let gb = ue * lg_p.slot;
+    let ub = gb + lg_p.pw;
+    let cw = lg_p.ff * lg_p.l / 8u;
+    let sb = lg_p.ff * lg_p.l / 16u;
+    let sg = bitcast<f32>(lg_bank[gb + cw + sb / 4u]);
+    let su = bitcast<f32>(lg_bank[ub + cw + sb / 4u]);
+    let gpr = lg_p.l / 16u;
+    var ag0 = 0.0;
+    var ag1 = 0.0;
+    var au0 = 0.0;
+    var au1 = 0.0;
+    if (valid) {
+        let live0 = row0 < lg_p.ff;
+        let live1 = row1 < lg_p.ff;
+        var kk = l16;
+        if (live0 && live1) {
+            loop {
+                if (kk >= gpr) { break; }
+                let o0 = row0 * gpr + kk;
+                let o1 = row1 * gpr + kk;
+                let d = lat_dot16_4(
+                    lg_bank[gb + 2u * o0], lg_bank[gb + 2u * o0 + 1u], lat_ue4m3(lat_byte(gb + cw, o0)),
+                    lg_bank[ub + 2u * o0], lg_bank[ub + 2u * o0 + 1u], lat_ue4m3(lat_byte(ub + cw, o0)),
+                    lg_bank[gb + 2u * o1], lg_bank[gb + 2u * o1 + 1u], lat_ue4m3(lat_byte(gb + cw, o1)),
+                    lg_bank[ub + 2u * o1], lg_bank[ub + 2u * o1 + 1u], lat_ue4m3(lat_byte(ub + cw, o1)),
+                    kk * 16u
+                );
+                ag0 = ag0 + d.x;
+                au0 = au0 + d.y;
+                ag1 = ag1 + d.z;
+                au1 = au1 + d.w;
+                kk = kk + 16u;
+            }
+        } else {
+            loop {
+                if (kk >= gpr) { break; }
+                if (live0) {
+                    let o = row0 * gpr + kk;
+                    ag0 = ag0 + lat_dot16(lg_bank[gb + 2u * o], lg_bank[gb + 2u * o + 1u], lat_ue4m3(lat_byte(gb + cw, o)), kk * 16u);
+                    au0 = au0 + lat_dot16(lg_bank[ub + 2u * o], lg_bank[ub + 2u * o + 1u], lat_ue4m3(lat_byte(ub + cw, o)), kk * 16u);
+                }
+                if (live1) {
+                    let o = row1 * gpr + kk;
+                    ag1 = ag1 + lat_dot16(lg_bank[gb + 2u * o], lg_bank[gb + 2u * o + 1u], lat_ue4m3(lat_byte(gb + cw, o)), kk * 16u);
+                    au1 = au1 + lat_dot16(lg_bank[ub + 2u * o], lg_bank[ub + 2u * o + 1u], lat_ue4m3(lat_byte(ub + cw, o)), kk * 16u);
+                }
+                kk = kk + 16u;
+            }
+        }
+    }
+    ag0 = ag0 + subgroupShuffleXor(ag0, 8u);
+    ag0 = ag0 + subgroupShuffleXor(ag0, 4u);
+    ag0 = ag0 + subgroupShuffleXor(ag0, 2u);
+    ag0 = ag0 + subgroupShuffleXor(ag0, 1u);
+    au0 = au0 + subgroupShuffleXor(au0, 8u);
+    au0 = au0 + subgroupShuffleXor(au0, 4u);
+    au0 = au0 + subgroupShuffleXor(au0, 2u);
+    au0 = au0 + subgroupShuffleXor(au0, 1u);
+    ag1 = ag1 + subgroupShuffleXor(ag1, 8u);
+    ag1 = ag1 + subgroupShuffleXor(ag1, 4u);
+    ag1 = ag1 + subgroupShuffleXor(ag1, 2u);
+    ag1 = ag1 + subgroupShuffleXor(ag1, 1u);
+    au1 = au1 + subgroupShuffleXor(au1, 8u);
+    au1 = au1 + subgroupShuffleXor(au1, 4u);
+    au1 = au1 + subgroupShuffleXor(au1, 2u);
+    au1 = au1 + subgroupShuffleXor(au1, 1u);
+    if (l16 == 0u) {
+        if (row0 < lg_p.ff) {
+            let gg0 = sg * ag0;
+            lg_a[r * lg_p.as_ + row0] = select(0.0, gg0 / (1.0 + exp(-gg0)) * (su * au0), valid);
+        }
+        if (row1 < lg_p.ff) {
+            let gg1 = sg * ag1;
+            lg_a[r * lg_p.as_ + row1] = select(0.0, gg1 / (1.0 + exp(-gg1)) * (su * au1), valid);
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn lat_dn_sg(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let r = wid.y;
+    let e = ld_pk[r];
+    let valid = e >= 0;
+    let ue = select(0u, u32(e), valid);
+    var i = lid;
+    loop { if (i >= ld_p.ff) { break; } ld_xs[i] = ld_a[r * ld_p.as_ + i]; i = i + 256u; }
+    workgroupBarrier();
+    let hr = lid >> 3u;
+    let l8 = lid & 7u;
+    let row0 = wid.x * 64u + hr;
+    let row1 = row0 + 32u;
+    let db = ue * ld_p.slot + 2u * ld_p.pw;
+    let cw = ld_p.ff * ld_p.l / 8u;
+    let sb = ld_p.ff * ld_p.l / 16u;
+    let sd = bitcast<f32>(ld_bank[db + cw + sb / 4u]);
+    let gpr = ld_p.ff / 16u;
+    var a0 = 0.0;
+    var a1 = 0.0;
+    if (valid) {
+        let live0 = row0 < ld_p.l;
+        let live1 = row1 < ld_p.l;
+        var kk = l8;
+        if (live0 && live1) {
+            loop {
+                if (kk >= gpr) { break; }
+                let o0 = row0 * gpr + kk;
+                let o1 = row1 * gpr + kk;
+                let d = ldn_dot16_2(
+                    ld_bank[db + 2u * o0], ld_bank[db + 2u * o0 + 1u], lat_ue4m3(ldn_byte(db + cw, o0)),
+                    ld_bank[db + 2u * o1], ld_bank[db + 2u * o1 + 1u], lat_ue4m3(ldn_byte(db + cw, o1)),
+                    kk * 16u
+                );
+                a0 = a0 + d.x;
+                a1 = a1 + d.y;
+                kk = kk + 8u;
+            }
+        } else {
+            loop {
+                if (kk >= gpr) { break; }
+                if (live0) {
+                    let o = row0 * gpr + kk;
+                    a0 = a0 + ldn_dot16(ld_bank[db + 2u * o], ld_bank[db + 2u * o + 1u], lat_ue4m3(ldn_byte(db + cw, o)), kk * 16u);
+                }
+                if (live1) {
+                    let o = row1 * gpr + kk;
+                    a1 = a1 + ldn_dot16(ld_bank[db + 2u * o], ld_bank[db + 2u * o + 1u], lat_ue4m3(ldn_byte(db + cw, o)), kk * 16u);
+                }
+                kk = kk + 8u;
+            }
+        }
+    }
+    a0 = a0 + subgroupShuffleXor(a0, 4u);
+    a0 = a0 + subgroupShuffleXor(a0, 2u);
+    a0 = a0 + subgroupShuffleXor(a0, 1u);
+    a1 = a1 + subgroupShuffleXor(a1, 4u);
+    a1 = a1 + subgroupShuffleXor(a1, 2u);
+    a1 = a1 + subgroupShuffleXor(a1, 1u);
+    if (l8 == 0u) {
+        if (row0 < ld_p.l) { ld_y[r * ld_p.ys + row0] = select(0.0, sd * a0, valid); }
+        if (row1 < ld_p.l) { ld_y[r * ld_p.ys + row1] = select(0.0, sd * a1, valid); }
+    }
+}
+
+var<workgroup> lrs_lo: array<vec4<f32>, 128>;
+var<workgroup> lrs_hi: array<vec4<f32>, 128>;
+@compute @workgroup_size(256)
+fn lat_router_sg(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let sub = lid >> 6u;
+    let l = lid & 63u;
+    let row = wid.x * 4u + sub;
+    let nt = lr_p.nt;
+    let hi_on = nt > 4u;
+    let xs = lr_p.xs;
+    var lo = vec4<f32>(0.0);
+    var hi = vec4<f32>(0.0);
+    if (row < lr_p.rows) {
+        let rb = row * lr_p.cols;
+        var c = l * 4u;
+        loop {
+            if (c >= lr_p.cols) { break; }
+            let w = vec4<f32>(lr_w[rb + c], lr_w[rb + c + 1u], lr_w[rb + c + 2u], lr_w[rb + c + 3u]);
+            lo.x = lo.x + dot(w, vec4<f32>(lr_x[c], lr_x[c + 1u], lr_x[c + 2u], lr_x[c + 3u]));
+            if (nt > 1u) {
+                let b1 = xs + c;
+                lo.y = lo.y + dot(w, vec4<f32>(lr_x[b1], lr_x[b1 + 1u], lr_x[b1 + 2u], lr_x[b1 + 3u]));
+            }
+            if (nt > 2u) {
+                let b2 = 2u * xs + c;
+                lo.z = lo.z + dot(w, vec4<f32>(lr_x[b2], lr_x[b2 + 1u], lr_x[b2 + 2u], lr_x[b2 + 3u]));
+            }
+            if (nt > 3u) {
+                let b3 = 3u * xs + c;
+                lo.w = lo.w + dot(w, vec4<f32>(lr_x[b3], lr_x[b3 + 1u], lr_x[b3 + 2u], lr_x[b3 + 3u]));
+            }
+            if (hi_on) {
+                let b4 = 4u * xs + c;
+                hi.x = hi.x + dot(w, vec4<f32>(lr_x[b4], lr_x[b4 + 1u], lr_x[b4 + 2u], lr_x[b4 + 3u]));
+                if (nt > 5u) {
+                    let b5 = 5u * xs + c;
+                    hi.y = hi.y + dot(w, vec4<f32>(lr_x[b5], lr_x[b5 + 1u], lr_x[b5 + 2u], lr_x[b5 + 3u]));
+                }
+                if (nt > 6u) {
+                    let b6 = 6u * xs + c;
+                    hi.z = hi.z + dot(w, vec4<f32>(lr_x[b6], lr_x[b6 + 1u], lr_x[b6 + 2u], lr_x[b6 + 3u]));
+                }
+                if (nt > 7u) {
+                    let b7 = 7u * xs + c;
+                    hi.w = hi.w + dot(w, vec4<f32>(lr_x[b7], lr_x[b7 + 1u], lr_x[b7 + 2u], lr_x[b7 + 3u]));
+                }
+            }
+            c = c + 256u;
+        }
+    }
+    if (l >= 32u) {
+        lrs_lo[sub * 32u + l - 32u] = lo;
+        if (hi_on) { lrs_hi[sub * 32u + l - 32u] = hi; }
+    }
+    workgroupBarrier();
+    if (l < 32u) {
+        var r0 = lo + lrs_lo[sub * 32u + l];
+        r0 = r0 + subgroupShuffleXor(r0, 16u);
+        r0 = r0 + subgroupShuffleXor(r0, 8u);
+        r0 = r0 + subgroupShuffleXor(r0, 4u);
+        r0 = r0 + subgroupShuffleXor(r0, 2u);
+        r0 = r0 + subgroupShuffleXor(r0, 1u);
+        var r1 = vec4<f32>(0.0);
+        if (hi_on) {
+            r1 = hi + lrs_hi[sub * 32u + l];
+            r1 = r1 + subgroupShuffleXor(r1, 16u);
+            r1 = r1 + subgroupShuffleXor(r1, 8u);
+            r1 = r1 + subgroupShuffleXor(r1, 4u);
+            r1 = r1 + subgroupShuffleXor(r1, 2u);
+            r1 = r1 + subgroupShuffleXor(r1, 1u);
+        }
+        if (l == 0u && row < lr_p.rows) {
+            lr_y[row] = r0.x;
+            if (nt > 1u) { lr_y[lr_p.ys + row] = r0.y; }
+            if (nt > 2u) { lr_y[2u * lr_p.ys + row] = r0.z; }
+            if (nt > 3u) { lr_y[3u * lr_p.ys + row] = r0.w; }
+            if (hi_on) {
+                lr_y[4u * lr_p.ys + row] = r1.x;
+                if (nt > 5u) { lr_y[5u * lr_p.ys + row] = r1.y; }
+                if (nt > 6u) { lr_y[6u * lr_p.ys + row] = r1.z; }
+                if (nt > 7u) { lr_y[7u * lr_p.ys + row] = r1.w; }
+            }
+        }
+    }
+}
+
+var<workgroup> lts_wval: array<f32, 8>;
+var<workgroup> lts_widx: array<u32, 8>;
+var<workgroup> lts_win: u32;
+@compute @workgroup_size(256)
+fn lat_route_sg(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let t = wid.x;
+    let ne = lt_p.ne;
+    let base = t * lt_p.ls;
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let i0 = lid;
+    let i1 = lid + 256u;
+    let ok0 = i0 < ne;
+    let ok1 = i1 < ne;
+    var l0 = -3.0e38;
+    var l1 = -3.0e38;
+    if (ok0) { l0 = lt_l[base + i0]; }
+    if (ok1) { l1 = lt_l[base + i1]; }
+    var mx = max(l0, l1);
+    mx = max(mx, subgroupShuffleXor(mx, 16u));
+    mx = max(mx, subgroupShuffleXor(mx, 8u));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+    if (lane == 0u) { lts_wval[warp] = mx; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        var gm = lts_wval[0];
+        for (var w = 1u; w < 8u; w = w + 1u) { gm = max(gm, lts_wval[w]); }
+        lts_wval[0] = gm;
+    }
+    workgroupBarrier();
+    mx = lts_wval[0];
+    workgroupBarrier();
+    var v0 = 0.0;
+    var v1 = 0.0;
+    if (ok0) { v0 = exp(l0 - mx); }
+    if (ok1) { v1 = exp(l1 - mx); }
+    var ls = v0 + v1;
+    ls = ls + subgroupShuffleXor(ls, 16u);
+    ls = ls + subgroupShuffleXor(ls, 8u);
+    ls = ls + subgroupShuffleXor(ls, 4u);
+    ls = ls + subgroupShuffleXor(ls, 2u);
+    ls = ls + subgroupShuffleXor(ls, 1u);
+    if (lane == 0u) { lts_wval[warp] = ls; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        var gs = 0.0;
+        for (var w = 0u; w < 8u; w = w + 1u) { gs = gs + lts_wval[w]; }
+        lts_wval[0] = gs;
+    }
+    workgroupBarrier();
+    let tot = lts_wval[0];
+    workgroupBarrier();
+    v0 = select(-1.0, v0 / tot, ok0);
+    v1 = select(-1.0, v1 / tot, ok1);
+    for (var r = 0u; r < lt_p.k; r = r + 1u) {
+        var bv = v0;
+        var bi = select(0x7fffffffu, i0, ok0);
+        if (v1 > bv) { bv = v1; bi = i1; }
+        var o = 16u;
+        loop {
+            if (o == 0u) { break; }
+            let ov = subgroupShuffleXor(bv, o);
+            let oi = subgroupShuffleXor(bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            o = o >> 1u;
+        }
+        if (lane == 0u) { lts_wval[warp] = bv; lts_widx[warp] = bi; }
+        workgroupBarrier();
+        if (lid == 0u) {
+            var best = lts_wval[0];
+            var besti = lts_widx[0];
+            for (var w = 1u; w < 8u; w = w + 1u) {
+                if (lts_wval[w] > best || (lts_wval[w] == best && lts_widx[w] < besti)) {
+                    best = lts_wval[w];
+                    besti = lts_widx[w];
+                }
+            }
+            lt_sp[r] = i32(besti);
+            lt_sw[r] = best;
+            lts_win = besti;
+        }
+        workgroupBarrier();
+        let w = lts_win;
+        if (i0 == w) { v0 = -1.0; }
+        if (i1 == w) { v1 = -1.0; }
+    }
+    if (lid == 0u) {
+        var ws = 0.0;
+        for (var r = 0u; r < lt_p.k; r = r + 1u) { ws = ws + lt_sw[r]; }
+        for (var r = 0u; r < lt_p.k; r = r + 1u) {
+            lt_pk[t * lt_p.k + r] = lt_sp[r];
+            lt_w[t * lt_p.k + r] = lt_sw[r] / ws;
+        }
+    }
+}
+"#;
+
 /// Pipelines of the latent stage.
 pub(crate) struct LatPipes {
     router: wgpu::ComputePipeline,
     route: wgpu::ComputePipeline,
+    router_sg: Option<wgpu::ComputePipeline>,
+    route_sg: Option<wgpu::ComputePipeline>,
     gu: wgpu::ComputePipeline,
     dn: wgpu::ComputePipeline,
+    gu_sg: Option<wgpu::ComputePipeline>,
+    dn_sg: Option<wgpu::ComputePipeline>,
     sum: wgpu::ComputePipeline,
     silu: wgpu::ComputePipeline,
     shadd: wgpu::ComputePipeline,
@@ -727,11 +1135,50 @@ fn lat_pipes(c: &Ctx) -> Option<&'static LatPipes> {
                     cache: c.pipeline_cache.as_ref(),
                 })
             };
+            // measured on the V100 alone: `CMF_QWEN_LAT_SG=1` tries them on another 32-lane card
+            let sg_ok = c.device.features().contains(wgpu::Features::SUBGROUP)
+                && c.adapter_info.subgroup_min_size == 32
+                && c.adapter_info.subgroup_max_size == 32
+                && super::volta_default(c, "CMF_QWEN_LAT_SG");
+            let (gu_sg, dn_sg, router_sg, route_sg) = if sg_ok {
+                let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
+                let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let src = format!("{QWEN4_LAT_WGSL}{QWEN4_LAT_SG_WGSL}");
+                let sgm = qwen_module(c, "qwen4-latent-sg", &src);
+                let ev = pollster::block_on(sv.pop());
+                let ei = pollster::block_on(si.pop());
+                if let Some(e) = ev.or(ei) {
+                    tracing::warn!("qwen4 latent subgroup module rejected: {e}");
+                    let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+                    (None, None, None, None)
+                } else {
+                    let sg_pipe = |ep: &str| {
+                        c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some(ep),
+                            layout: None,
+                            module: &sgm,
+                            entry_point: Some(ep),
+                            compilation_options: wgpu::PipelineCompilationOptions {
+                                constants: &[],
+                                zero_initialize_workgroup_memory: qwen_checked(),
+                            },
+                            cache: c.pipeline_cache.as_ref(),
+                        })
+                    };
+                    (Some(sg_pipe("lat_gu_sg")), Some(sg_pipe("lat_dn_sg")), Some(sg_pipe("lat_router_sg")), Some(sg_pipe("lat_route_sg")))
+                }
+            } else {
+                (None, None, None, None)
+            };
             Some(LatPipes {
                 router: pipe("lat_router"),
                 route: pipe("lat_route"),
+                router_sg,
+                route_sg,
                 gu: pipe("lat_gu"),
                 dn: pipe("lat_dn"),
+                gu_sg,
+                dn_sg,
                 sum: pipe("lat_sum"),
                 silu: pipe("lat_silu"),
                 shadd: pipe("lat_shadd"),
@@ -982,21 +1429,29 @@ pub(super) fn encode(
     // the router and the shared expert's gate
     let (rt, lg) = (lat.router.clone(), logits.clone());
     if !skip("lat_r") {
+    let (r_pipe, r_grid) = match lp.router_sg.as_ref() {
+        Some(sp) if nt <= 8 && hidden.is_multiple_of(4) => (sp, (rows.div_ceil(4), 1, 1)),
+        _ => (&lp.router, (rows, nt as u32, 1)),
+    };
     dispatch(
         c,
         pass,
-        &lp.router,
+        r_pipe,
         bc,
         700,
         "qwen4-lat-router",
-        || vec![rt, x2.clone(), lg, uniform_u32x4(c, [rows, hidden as u32, hs, rows])],
-        (rows, nt as u32, 1),
+        || vec![rt, x2.clone(), lg, uniform_u32x8(c, [rows, hidden as u32, hs, rows, nt as u32, 0, 0, 0])],
+        r_grid,
     );
     let (lg, pk, wt) = (logits.clone(), picks.clone(), wts.clone());
+    let rt_pipe = match lp.route_sg.as_ref() {
+        Some(sp) if ne <= 512 && k <= 64 => sp,
+        _ => &lp.route,
+    };
     dispatch(
         c,
         pass,
-        &lp.route,
+        rt_pipe,
         bc,
         701,
         "qwen4-lat-route",
@@ -1048,13 +1503,14 @@ pub(super) fn encode(
             ((l as u32).div_ceil(if rows_mode { 256 } else { 32 }), ne as u32, 1),
         );
     } else {
-    // the picks' gate/up and down, the groups' sums
-    let rb = 8u32;
+    // the picks' gate/up and down, the groups' sums (subgroup path on 32-lane devices)
+    let rb_gu = if lp.gu_sg.is_some() { 32u32 } else { 8u32 };
+    let gu_pipe = lp.gu_sg.as_ref().unwrap_or(&lp.gu);
     let (bk, lb, pk, xx, aa) = (lat.bank.clone(), lat.labels.clone(), picks.clone(), xl.clone(), act.clone());
     dispatch(
         c,
         pass,
-        &lp.gu,
+        gu_pipe,
         bc,
         703,
         "qwen4-lat-gu",
@@ -1065,21 +1521,23 @@ pub(super) fn encode(
                 pk,
                 xx,
                 aa,
-                uniform_u32x16(c, [ff as u32, l as u32, g as u32, k as u32, lat.slot_w, lat.pw_w, xls, ff as u32, rb, 0, 0, 0, 0, 0, 0, 0]),
+                uniform_u32x16(c, [ff as u32, l as u32, g as u32, k as u32, lat.slot_w, lat.pw_w, xls, ff as u32, rb_gu, 0, 0, 0, 0, 0, 0, 0]),
             ]
         },
-        ((ff as u32).div_ceil(rb), (nt * k) as u32, 1),
+        ((ff as u32).div_ceil(rb_gu), (nt * k) as u32, 1),
     );
+    let rb_dn = if lp.dn_sg.is_some() { 64u32 } else { 8u32 };
+    let dn_pipe = lp.dn_sg.as_ref().unwrap_or(&lp.dn);
     let (bk, pk, aa, yy) = (lat.bank.clone(), picks.clone(), act.clone(), y.clone());
     dispatch(
         c,
         pass,
-        &lp.dn,
+        dn_pipe,
         bc,
         704,
         "qwen4-lat-dn",
-        || vec![bk, pk, aa, yy, uniform_u32x8(c, [ff as u32, l as u32, lat.slot_w, lat.pw_w, ff as u32, l as u32, rb, 0])],
-        ((l as u32).div_ceil(rb), (nt * k) as u32, 1),
+        || vec![bk, pk, aa, yy, uniform_u32x8(c, [ff as u32, l as u32, lat.slot_w, lat.pw_w, ff as u32, l as u32, rb_dn, 0])],
+        ((l as u32).div_ceil(rb_dn), (nt * k) as u32, 1),
     );
     }
     }
@@ -1145,6 +1603,14 @@ mod tests {
             .expect("latent WGSL validates");
         for ep in ["lat_router", "lat_route", "lat_gu", "lat_dn", "lat_sum", "lat_silu", "lat_shadd", "lat_sort", "lat_gu_g", "lat_dn_g", "lat_gu_r", "lat_dn_r"] {
             assert!(module.entry_points.iter().any(|e| e.name == ep), "{ep} missing");
+        }
+        let sg_src = format!("{}{}", super::QWEN4_LAT_WGSL, super::QWEN4_LAT_SG_WGSL);
+        let sg_mod = wgpu::naga::front::wgsl::parse_str(&sg_src).expect("latent sg WGSL parses");
+        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
+            .validate(&sg_mod)
+            .expect("latent sg WGSL validates");
+        for ep in ["lat_gu_sg", "lat_dn_sg", "lat_router_sg", "lat_route_sg"] {
+            assert!(sg_mod.entry_points.iter().any(|e| e.name == ep), "{ep} missing");
         }
     }
 }

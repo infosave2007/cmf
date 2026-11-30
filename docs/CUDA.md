@@ -640,20 +640,23 @@ CMF_GPU=cuda cortiq run model.cmf --gpus 2 --prompt "..."                  # a c
 
 4x Tesla V100-SXM2 32 GB (compute capability 7.0, PCIe 3.0 x8 behind a switch, NVLink between the cards), Xeon
 E5-2690 v4, 184 GB, driver 580.178, CUDA 12.4 libraries. The file is 110 GB: 48 layers, twelve a card, each of
-its 24 576 experts on a card (17.8-19.7 GiB a card), the 51.8 GB n-gram table pinned in host memory. `cortiq
+its 24 576 experts on a card (19.1-22.3 GiB a card with the longest prompt below), the 51.8 GB n-gram table pinned in host memory. `cortiq
 serve`, greedy, no thinking, a fresh code context in every request:
 
 | prompt, tokens | prompt, tok/s | decode, tok/s |
 |---:|---:|---:|
-| 1 737 | 1213 | 64 |
-| 6 282 | 1991 | 61 |
-| 24 047 | 2188 | 57 |
-| 51 198 | 2572 | 50 |
-| 102 163 | 2474 | 49 |
+| 1 737 | 1247 | 78 |
+| 6 282 | 2026 | 76 |
+| 24 047 | 2613 | 71 |
+| 51 198 | 2950 | 65 |
+| 102 163 | 2833 | 62 |
 
-A program task of 2 151 prompt tokens and 4 012 answer tokens decodes at 74 tok/s; the draft head's three
-drafts stand 86 % of the time there, and about half the time on prose after a long context, where a round
-drafts fewer (`CMF_QWEN_DRAFT_KEEP`).
+A program task of 2 151 prompt tokens and 5 067 answer tokens decodes at 80 tok/s. The draft head drafts three
+tokens a round there; where its drafts stand less often, as in prose after a long context, a round drafts fewer
+(`CMF_QWEN_DRAFT_KEEP`).
+
+On compute capability 7.0 (V100) the backend builds its own form of several Fast Code kernels, pipelines the cards
+by events and runs the draft chain on the card; other cards keep the general kernels and the host draft chain.
 
 ## Options
 
@@ -665,8 +668,10 @@ drafts fewer (`CMF_QWEN_DRAFT_KEEP`).
 | `CMF_CUDA_SPREAD=all\|N` | how many of them a model takes, instead of as many as its weights need |
 | `CMF_CUDA_SPLIT=a,b,..` | the first layer of the second, third, .. card, instead of even runs |
 | `CMF_QWEN_PIPE=0` | the cards read a Fast Code prompt one after another, not as a pipeline (`CMF_QWEN_PIPE_ROWS=N`: tokens a part) |
-| `CMF_QWEN_QSA_SPARSE=N` | the Fast Code attention scores a query's visible keys alone from N tokens of context on; 0: every key under a mask. Default 12 288 on compute capability 7.x, 0 on later cards (not measured there) |
-| `CMF_QWEN_DRAFT_KEEP=P` | a Fast Code round drafts the positions likely to stand with at least this chance; 0: always the head's depth. Default 0.6 on compute capability 7.x, 0 on later cards (not measured there) |
+| `CMF_QWEN_QSA_SPARSE=N` | the Fast Code attention scores a query's visible keys alone from N tokens of context on; 0: every key under a mask. Default 8 192 on a V100, 0 on other cards (not measured there) |
+| `CMF_QWEN_DRAFT_KEEP=P` | a Fast Code round drafts the positions likely to stand with at least this chance; 0: always the head's depth. Default 0.4 on a V100, 0 on other cards (not measured there) |
+| `CMF_QWEN_MTP_DEVICE_DRAFT=0` | a V100 drafts on the host; by default its draft chain runs on the card, which then holds the embedding table |
+| `CMF_QWEN_LAT_MV2_I8=1`, `CMF_QWEN_MV_INT8=1` | int8 forms of the small matvecs (the first on a V100, the second on any card), off by default: up to 3 % more decode speed each on a V100, logits further from the f32 reference |
 | `CMF_QWEN_HOST_FALLBACK=0` | a Fast Code stack the cards refuse stops the process instead of running on the host |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | the prompt's precision, see above |
 | `CMF_CUDA_BATCH=N` | prompt rows per chunk, 1024 by default |

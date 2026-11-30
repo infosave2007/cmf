@@ -531,19 +531,22 @@ CMF_GPU=cuda cortiq run model.cmf --gpus 2 --prompt "..."                  # 不
 
 4 张 Tesla V100-SXM2 32 GB（compute capability 7.0，交换芯片后的 PCIe 3.0 x8，卡间 NVLink），Xeon
 E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，每张卡 12 层，全部 24 576 个专家都在
-显卡上（每张卡 17.8-19.7 GiB），51.8 GB 的 n-gram 表锁定在主机内存中。`cortiq serve`，贪心解码，不思考，
+显卡上（表中最长提示时每张卡 19.1-22.3 GiB），51.8 GB 的 n-gram 表锁定在主机内存中。`cortiq serve`，贪心解码，不思考，
 每个请求使用新的代码上下文：
 
 | 提示，token | 提示，tok/s | 解码，tok/s |
 |---:|---:|---:|
-| 1 737 | 1213 | 64 |
-| 6 282 | 1991 | 61 |
-| 24 047 | 2188 | 57 |
-| 51 198 | 2572 | 50 |
-| 102 163 | 2474 | 49 |
+| 1 737 | 1247 | 78 |
+| 6 282 | 2026 | 76 |
+| 24 047 | 2613 | 71 |
+| 51 198 | 2950 | 65 |
+| 102 163 | 2833 | 62 |
 
-提示 2 151 token、回答 4 012 token 的编程任务以 74 tok/s 解码；草稿头的三个草稿在这里有 86 % 被接受，
-而在长上下文之后的散文中约为一半，此时每轮起草更少（`CMF_QWEN_DRAFT_KEEP`）。
+提示 2 151 token、回答 5 067 token 的编程任务以 80 tok/s 解码。草稿头在这里每轮起草三个 token；草稿成立
+较少时（例如长上下文之后的散文），每轮起草更少（`CMF_QWEN_DRAFT_KEEP`）。
+
+在 compute capability 7.0（V100）上，后端为若干 Fast Code 内核构建专用版本，用事件把各张卡串成流水线，并在
+显卡上运行草稿链；其他显卡使用通用内核，草稿链在主机上运行。
 
 ## 选项
 
@@ -555,8 +558,10 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_CUDA_SPREAD=all\|N` | 模型取用其中几张，而不是按权重大小决定 |
 | `CMF_CUDA_SPLIT=a,b,..` | 第二、第三……张卡的起始层，而不是均分 |
 | `CMF_QWEN_PIPE=0` | 显卡依次读取 Fast Code 提示，不走流水线（`CMF_QWEN_PIPE_ROWS=N`：每段的 token 数） |
-| `CMF_QWEN_QSA_SPARSE=N` | 上下文达到 N 个 token 后，Fast Code 注意力只对查询可见的键打分；0：对掩码下的全部键打分。compute capability 7.x 上默认 12 288，更新的显卡上默认 0（尚未实测） |
-| `CMF_QWEN_DRAFT_KEEP=P` | Fast Code 的一轮只起草成立概率不低于该值的位置；0：始终用草稿头的深度。compute capability 7.x 上默认 0.6，更新的显卡上默认 0（尚未实测） |
+| `CMF_QWEN_QSA_SPARSE=N` | 上下文达到 N 个 token 后，Fast Code 注意力只对查询可见的键打分；0：对掩码下的全部键打分。V100 上默认 8 192，其他显卡上默认 0（尚未实测） |
+| `CMF_QWEN_DRAFT_KEEP=P` | Fast Code 的一轮只起草成立概率不低于该值的位置；0：始终用草稿头的深度。V100 上默认 0.4，其他显卡上默认 0（尚未实测） |
+| `CMF_QWEN_MTP_DEVICE_DRAFT=0` | V100 在主机上起草；默认草稿链在显卡上运行，嵌入表也放在显卡上 |
+| `CMF_QWEN_LAT_MV2_I8=1`、`CMF_QWEN_MV_INT8=1` | 小矩阵向量乘的 int8 版本（前者用于 V100，后者任何显卡），默认关闭：在 V100 上各使解码最多快 3 %，logits 偏离 f32 参考更远 |
 | `CMF_QWEN_HOST_FALLBACK=0` | 显卡拒绝 Fast Code 栈时停止进程，而不是改在主机上运行 |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | 提示的精度，见上 |
 | `CMF_CUDA_BATCH=N` | 每块的提示行数，默认 1024 |

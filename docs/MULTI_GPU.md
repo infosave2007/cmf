@@ -110,9 +110,14 @@ thinking off, a new code context in every request:
 
 | prompt, tokens | prompt, tok/s | decode, tok/s |
 |---:|---:|---:|
-| 1 737 | 374 | 40 |
-| 6 281 | 453 | 42 |
-| 24 049 | 471 | 31 |
+| 1 737 | 377 | 48 |
+| 6 282 | 443 | 46 |
+| 24 048 | 472 | 45 |
+
+On a V100 the backend uses subgroup kernels of its own for a decode step, runs the draft chain on the card and
+drafts over the first 65 536 token ids while the recent text stays inside them (`CMF_QWEN_LAT_SG`,
+`CMF_QWEN_Q82T_SG`, `CMF_QWEN_MTP_DEVICE_DRAFT`, `CMF_QWEN_DRAFT_VOCAB`; `0` turns each off). Other cards keep the
+general kernels.
 
 The text is the same as on one card, where the experts that do not fit stay in system memory and decode runs at
 5.4 tok/s. Full-width Fast Code files are cut over several cards on CUDA only. `CMF_QWEN_HOST_FALLBACK=0` stops

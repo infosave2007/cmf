@@ -1104,6 +1104,12 @@ pub(crate) fn cc_major() -> u32 {
     CC_MAJOR.load(Ordering::SeqCst)
 }
 
+/// Compute capability 7.0 (Tesla V100). The kernels and defaults measured on that card alone apply only there.
+static VOLTA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn volta() -> bool {
+    VOLTA.load(Ordering::SeqCst)
+}
+
 /// The device's multiprocessors; 0 before the context.
 static SM_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub(crate) fn sm_count() -> u32 {
@@ -1229,6 +1235,7 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
     let major = attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
     let minor = attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
     CC_MAJOR.store(major as u32, Ordering::SeqCst);
+    VOLTA.store((major, minor) == (7, 0), Ordering::SeqCst);
     SM_COUNT.store(attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) as u32, Ordering::SeqCst);
     let arch = match (major, minor) {
         (7, 0) => Some("compute_70"),
@@ -1657,6 +1664,11 @@ static BATCH_ROWS: AtomicU64 = AtomicU64::new(0);
 static BATCH_NS: AtomicU64 = AtomicU64::new(0);
 
 impl Ctx {
+    /// Is this card compute capability 7.0 (see `volta`)? Per card: its kernels are built for its own arch.
+    fn is_volta(&self) -> bool {
+        self.arch == Some("compute_70")
+    }
+
     fn current(&self) -> Res<()> {
         unsafe { cu::ctx::set_current(self.cuctx) }.map_err(derr)
     }
@@ -1696,6 +1708,15 @@ impl Ctx {
     fn copy_from(&self, dst: cs::CUdeviceptr, from: &Ctx, src: cs::CUdeviceptr, bytes: usize) -> Res<()> {
         // SAFETY: both ranges are live allocations of their contexts, `bytes` long.
         unsafe { cs::cuMemcpyPeerAsync(dst, self.cuctx, src, from.cuctx, bytes, self.stream) }.result().map_err(derr)
+    }
+
+    /// Wait on this card's stream for an event recorded on another card's stream.
+    fn wait_event(&self, ev: cs::CUevent) -> Res<()> {
+        unsafe { cs::cuStreamWaitEvent(self.stream, ev, 0) }.result().map_err(derr)
+    }
+
+    fn record_event(&self, ev: cs::CUevent) -> Res<()> {
+        unsafe { cu::event::record(ev, self.stream) }.map_err(derr)
     }
 
     fn sync(&self) -> Res<()> {

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.22] — 2026-11-30
+
 ### Added
 - CUDA, several cards. A stack that does not fit one card is cut by layers over the cards of `CMF_CUDA_DEVICES`
   (`all`: every card the driver shows): a card holds its layers' weights, their K/V rows and recurrent state.
@@ -14,26 +16,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copy (NVLink or PCIe peer-to-peer); the other stacks take as many cards as their weights need
   (`CMF_CUDA_SPREAD=all|N`, `--gpus N`) and pass a token's rows through the host. `CMF_CUDA_SPLIT=a,b,..` names
   the cut. Edge0-145B (a 110 GB file) on four Tesla V100 32 GB: every expert on a card, a prompt read at
-  1213 / 1991 / 2188 / 2572 / 2474 tok/s at 1.7 / 6.3 / 24 / 51 / 102 thousand tokens, 49 to 64 tok/s decoded after those prompts (74 on a program task).
+  1247 / 2026 / 2613 / 2950 / 2833 tok/s at 1.7 / 6.3 / 24 / 51 / 102 thousand tokens, 62 to 78 tok/s decoded after those prompts (80 on a program task).
 - CUDA on Volta and Turing (compute capability 7.0 and 7.5): the dense arm and the Fast Code stack run there,
   the latent experts of a prompt on the m8n8k4 tensor-core shape; a hybrid file runs on the host on such a card.
 - Fast Code on several CUDA cards, a prompt as a pipeline: it goes in parts, every card works on a part of its
   own, the host makes the next part's rows meanwhile (`CMF_QWEN_PIPE=0` runs the cards in turn,
   `CMF_QWEN_PIPE_ROWS` names the part).
-- Fast Code on CUDA, long contexts: past 12 288 tokens the attention layers score the keys a query sees (its
-  512 kept blocks and its own) instead of every key under a mask (`CMF_QWEN_QSA_SPARSE`); on four V100 a
-  102 000-token prompt went from 1212 to 2207 tok/s with it (2474 with the pipeline's part sized by the prompt)
-  and decode after it from 38 to about 50 tok/s. Against the dense pass the outputs agree to 1e-4
-  (`CMF_QWEN_QSA_AB=1`). On by default on compute capability 7.x, where it was measured.
-- Fast Code on CUDA: a round drafts as deep as its drafts have been standing (`CMF_QWEN_DRAFT_KEEP`, 0.6 by
-  default on compute capability 7.x; the head's full depth elsewhere, as before): on prose after a long context
-  52.4 against 48.1 tok/s on a V100, on code the full depth as before.
+- Fast Code on CUDA, long contexts: past a threshold the attention layers score the keys a query sees (its
+  512 kept blocks and its own) instead of every key under a mask (`CMF_QWEN_QSA_SPARSE`). Against the dense pass
+  the outputs agree to 1e-4 (`CMF_QWEN_QSA_AB=1`). On by default from 8 192 tokens on a V100 (compute capability
+  7.0), where it was measured.
+- Fast Code on CUDA: a round drafts as deep as its drafts have been standing (`CMF_QWEN_DRAFT_KEEP`, 0.4 by
+  default on a V100; the head's full depth elsewhere, as before).
+- Fast Code on a V100, a faster decode: its own build of the CUDA kernels (a fused preparation of the gated
+  delta layers, sixteen-row latent expert kernels, shorter routing and indexer kernels), the cards pipelined by
+  events instead of a host wait between them, and the draft chain on the card (the embedding table lies there;
+  `CMF_QWEN_MTP_DEVICE_DRAFT=0` keeps the host chain). Every other card compiles the kernels it had and keeps the
+  host chain. On four V100 the server decodes Edge0 at 78 / 76 / 71 / 65 / 62 tok/s after prompts of 1.7 / 6.3 /
+  24 / 51 / 102 thousand tokens against 66 / 61 / 55 / 51 / 46 with the kernels before, and over Vulkan at 48 / 46 /
+  45 against 36 / 36 / 32. Teacher-forced against an f32 reference the logits are 0.0002-0.0004 nats a step away (KL, the earlier
+  kernels 0.0001-0.0003). Two int8 forms of the small matvecs are there and off: `CMF_QWEN_LAT_MV2_I8=1`,
+  `CMF_QWEN_MV_INT8=1` (up to 3 % more decode speed each, two to three times that distance).
 - `CMF_QWEN_HOST_FALLBACK=0`: a Fast Code stack the cards refuse stops the process instead of running on the host
   (CUDA and wgpu).
 - wgpu (Vulkan): a latent-expert Fast Code file (Edge0) is cut over several cards (`--gpus N`), a run of layers on
   each, the hidden rows through the host, the cards working as a pipeline. Edge0-145B on four Tesla V100: a prompt
-  read at 374 / 453 / 471 tok/s at 1.7 / 6.3 / 24 thousand tokens, 31 to 42 tok/s decoded, the same text as on one
-  card (5.4 tok/s there, with part of the experts in system memory).
+  read at 377 / 443 / 472 tok/s at 1.7 / 6.3 / 24 thousand tokens, 45 to 48 tok/s decoded; the same text on one
+  card, which holds part of the experts in system memory and decodes at 5.4 tok/s.
+- wgpu on a V100: subgroup kernels for a decode step's latent experts and shared projections
+  (`CMF_QWEN_LAT_SG`, `CMF_QWEN_Q82T_SG`: `1` tries them on another 32-lane card), the draft chain on the card and
+  a draft vocabulary of the first 65 536 ids while the recent text stays inside it (`CMF_QWEN_DRAFT_VOCAB`). Other
+  cards run as before.
 - wgpu, a stack cut over several cards (`--gpus N`): a layer's mirror calls go to its card and the prompt's
   batched graph is cut at the same boundaries, so a span's whole-token graph runs on its own card.
   `CMF_GPU_VIRTUAL_CARDS=N` exercises a cut on a machine with one card.
@@ -45,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - wgpu, the Fast Code stack: the second turn of a chat panicked in `cortiq serve` (the reuse of what was already
   read walked per-layer caches this stack does not have). A turn now continues where the stack stands, and reads
   from the start otherwise.
+- Fast Code: a drafted stop token is no longer fed to the model by a verify window, so the turn after a stopped
+  answer reuses what was already read instead of reading it from the start (wgpu).
 - wgpu, several cards in one process: pipelines cached once for the whole process were handed to another card's
   context (a `--gpus N` run panicked with "Cannot get non-existent resource"); they are per card now. `cortiq
   serve --gpus 4` on four Tesla V100: 364 tok/s over eight requests against 85 with one card, the same answers.
