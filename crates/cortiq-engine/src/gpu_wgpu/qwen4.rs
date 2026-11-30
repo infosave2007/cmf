@@ -4359,6 +4359,204 @@ fn q4_q82_sg1(@builtin(workgroup_id) wid: vec3<u32>,
         row = row + nwg.x;
     }
 }
+
+// Multi-token q8_2f matvec (nt = 2..8): 2 rows per 64-lane sub-block (8 rows/WG),
+// reusing x * col_scale in registers across both rows with 1 workgroup barrier.
+var<workgroup> tq_sg_lo: array<vec4<f32>, 256>;
+var<workgroup> tq_sg_hi: array<vec4<f32>, 256>;
+@compute @workgroup_size(256)
+fn q4t_q82_matvec_sg(@builtin(workgroup_id) wid: vec3<u32>,
+                     @builtin(num_workgroups) nwg: vec3<u32>,
+                     @builtin(local_invocation_index) lid: u32) {
+    let rows = tq_p.rows;
+    let ngrp = tq_p.ngrp;
+    let nt = tq_p.nt;
+    let xs4 = tq_p.xs4;
+    let hi_on = nt > 4u;
+    let qbytes = rows * tq_p.cols;
+    let rs0 = qbytes >> 2u;
+    let cs0h = (qbytes >> 1u) + rows;
+    let sub = lid >> 6u;
+    let l = lid & 63u;
+    let blocks = (rows + 7u) / 8u;
+    var wb = wid.x;
+    loop {
+        if (wb >= blocks) { break; }
+        let row0 = wb * 8u + sub;
+        let row1 = row0 + 4u;
+        let live0 = row0 < rows;
+        let live1 = row1 < rows;
+        let rw0 = row0 * ngrp;
+        let rw1 = row1 * ngrp;
+        var lo0 = vec4<f32>(0.0);
+        var lo1 = vec4<f32>(0.0);
+        var hi0 = vec4<f32>(0.0);
+        var hi1 = vec4<f32>(0.0);
+        var i = l;
+        loop {
+            if (i + 64u >= ngrp) { break; }
+            let s0 = tq_f16x4(cs0h + i * 4u);
+            let s1 = tq_f16x4(cs0h + (i + 64u) * 4u);
+            let x0a = tq_x[i] * s0;
+            let x0b = tq_x[i + 64u] * s1;
+            let x1a = tq_x[xs4 + i] * s0;
+            let x1b = tq_x[xs4 + i + 64u] * s1;
+            let x2a = tq_x[2u * xs4 + i] * s0;
+            let x2b = tq_x[2u * xs4 + i + 64u] * s1;
+            let x3a = tq_x[3u * xs4 + i] * s0;
+            let x3b = tq_x[3u * xs4 + i + 64u] * s1;
+            if (live0) {
+                let qa = tq_i8x4(tq_w[rw0 + i]);
+                let qb = tq_i8x4(tq_w[rw0 + i + 64u]);
+                lo0.x = lo0.x + dot(qa, x0a) + dot(qb, x0b);
+                lo0.y = lo0.y + dot(qa, x1a) + dot(qb, x1b);
+                lo0.z = lo0.z + dot(qa, x2a) + dot(qb, x2b);
+                lo0.w = lo0.w + dot(qa, x3a) + dot(qb, x3b);
+            }
+            if (live1) {
+                let qa = tq_i8x4(tq_w[rw1 + i]);
+                let qb = tq_i8x4(tq_w[rw1 + i + 64u]);
+                lo1.x = lo1.x + dot(qa, x0a) + dot(qb, x0b);
+                lo1.y = lo1.y + dot(qa, x1a) + dot(qb, x1b);
+                lo1.z = lo1.z + dot(qa, x2a) + dot(qb, x2b);
+                lo1.w = lo1.w + dot(qa, x3a) + dot(qb, x3b);
+            }
+            if (hi_on) {
+                let x4a = tq_x[4u * xs4 + i] * s0;
+                let x4b = tq_x[4u * xs4 + i + 64u] * s1;
+                let x5a = tq_x[5u * xs4 + i] * s0;
+                let x5b = tq_x[5u * xs4 + i + 64u] * s1;
+                let x6a = tq_x[6u * xs4 + i] * s0;
+                let x6b = tq_x[6u * xs4 + i + 64u] * s1;
+                let x7a = tq_x[7u * xs4 + i] * s0;
+                let x7b = tq_x[7u * xs4 + i + 64u] * s1;
+                if (live0) {
+                    let qa = tq_i8x4(tq_w[rw0 + i]);
+                    let qb = tq_i8x4(tq_w[rw0 + i + 64u]);
+                    hi0.x = hi0.x + dot(qa, x4a) + dot(qb, x4b);
+                    hi0.y = hi0.y + dot(qa, x5a) + dot(qb, x5b);
+                    hi0.z = hi0.z + dot(qa, x6a) + dot(qb, x6b);
+                    hi0.w = hi0.w + dot(qa, x7a) + dot(qb, x7b);
+                }
+                if (live1) {
+                    let qa = tq_i8x4(tq_w[rw1 + i]);
+                    let qb = tq_i8x4(tq_w[rw1 + i + 64u]);
+                    hi1.x = hi1.x + dot(qa, x4a) + dot(qb, x4b);
+                    hi1.y = hi1.y + dot(qa, x5a) + dot(qb, x5b);
+                    hi1.z = hi1.z + dot(qa, x6a) + dot(qb, x6b);
+                    hi1.w = hi1.w + dot(qa, x7a) + dot(qb, x7b);
+                }
+            }
+            i = i + 128u;
+        }
+        loop {
+            if (i >= ngrp) { break; }
+            let cs = tq_f16x4(cs0h + i * 4u);
+            let x0 = tq_x[i] * cs;
+            let x1 = tq_x[xs4 + i] * cs;
+            let x2 = tq_x[2u * xs4 + i] * cs;
+            let x3 = tq_x[3u * xs4 + i] * cs;
+            if (live0) {
+                let wq = tq_i8x4(tq_w[rw0 + i]);
+                lo0.x = lo0.x + dot(wq, x0);
+                lo0.y = lo0.y + dot(wq, x1);
+                lo0.z = lo0.z + dot(wq, x2);
+                lo0.w = lo0.w + dot(wq, x3);
+            }
+            if (live1) {
+                let wq = tq_i8x4(tq_w[rw1 + i]);
+                lo1.x = lo1.x + dot(wq, x0);
+                lo1.y = lo1.y + dot(wq, x1);
+                lo1.z = lo1.z + dot(wq, x2);
+                lo1.w = lo1.w + dot(wq, x3);
+            }
+            if (hi_on) {
+                let x4 = tq_x[4u * xs4 + i] * cs;
+                let x5 = tq_x[5u * xs4 + i] * cs;
+                let x6 = tq_x[6u * xs4 + i] * cs;
+                let x7 = tq_x[7u * xs4 + i] * cs;
+                if (live0) {
+                    let wq = tq_i8x4(tq_w[rw0 + i]);
+                    hi0.x = hi0.x + dot(wq, x4);
+                    hi0.y = hi0.y + dot(wq, x5);
+                    hi0.z = hi0.z + dot(wq, x6);
+                    hi0.w = hi0.w + dot(wq, x7);
+                }
+                if (live1) {
+                    let wq = tq_i8x4(tq_w[rw1 + i]);
+                    hi1.x = hi1.x + dot(wq, x4);
+                    hi1.y = hi1.y + dot(wq, x5);
+                    hi1.z = hi1.z + dot(wq, x6);
+                    hi1.w = hi1.w + dot(wq, x7);
+                }
+            }
+            i = i + 64u;
+        }
+        if (l >= 32u) {
+            tq_sg_lo[sub * 64u + l - 32u] = lo0;
+            tq_sg_lo[sub * 64u + 32u + l - 32u] = lo1;
+            if (hi_on) {
+                tq_sg_hi[sub * 64u + l - 32u] = hi0;
+                tq_sg_hi[sub * 64u + 32u + l - 32u] = hi1;
+            }
+        }
+        workgroupBarrier();
+        if (l < 32u) {
+            var r0a = lo0 + tq_sg_lo[sub * 64u + l];
+            var r0b = lo1 + tq_sg_lo[sub * 64u + 32u + l];
+            r0a = r0a + subgroupShuffleXor(r0a, 16u);
+            r0b = r0b + subgroupShuffleXor(r0b, 16u);
+            r0a = r0a + subgroupShuffleXor(r0a, 8u);
+            r0b = r0b + subgroupShuffleXor(r0b, 8u);
+            r0a = r0a + subgroupShuffleXor(r0a, 4u);
+            r0b = r0b + subgroupShuffleXor(r0b, 4u);
+            r0a = r0a + subgroupShuffleXor(r0a, 2u);
+            r0b = r0b + subgroupShuffleXor(r0b, 2u);
+            r0a = r0a + subgroupShuffleXor(r0a, 1u);
+            r0b = r0b + subgroupShuffleXor(r0b, 1u);
+            var r1a = vec4<f32>(0.0);
+            var r1b = vec4<f32>(0.0);
+            if (hi_on) {
+                r1a = hi0 + tq_sg_hi[sub * 64u + l];
+                r1b = hi1 + tq_sg_hi[sub * 64u + 32u + l];
+                r1a = r1a + subgroupShuffleXor(r1a, 16u);
+                r1b = r1b + subgroupShuffleXor(r1b, 16u);
+                r1a = r1a + subgroupShuffleXor(r1a, 8u);
+                r1b = r1b + subgroupShuffleXor(r1b, 8u);
+                r1a = r1a + subgroupShuffleXor(r1a, 4u);
+                r1b = r1b + subgroupShuffleXor(r1b, 4u);
+                r1a = r1a + subgroupShuffleXor(r1a, 2u);
+                r1b = r1b + subgroupShuffleXor(r1b, 2u);
+                r1a = r1a + subgroupShuffleXor(r1a, 1u);
+                r1b = r1b + subgroupShuffleXor(r1b, 1u);
+            }
+            if (l == 0u) {
+                if (live0) {
+                    let rw = unpack2x16float(tq_w[rs0 + (row0 >> 1u)]);
+                    var sc = rw.x;
+                    if ((row0 & 1u) == 1u) { sc = rw.y; }
+                    for (var t = 0u; t < nt; t = t + 1u) {
+                        var v = r0a[t & 3u];
+                        if (t >= 4u) { v = r1a[t & 3u]; }
+                        tq_y[t * tq_p.ys + row0] = v * sc;
+                    }
+                }
+                if (live1) {
+                    let rw = unpack2x16float(tq_w[rs0 + (row1 >> 1u)]);
+                    var sc = rw.x;
+                    if ((row1 & 1u) == 1u) { sc = rw.y; }
+                    for (var t = 0u; t < nt; t = t + 1u) {
+                        var v = r0b[t & 3u];
+                        if (t >= 4u) { v = r1b[t & 3u]; }
+                        tq_y[t * tq_p.ys + row1] = v * sc;
+                    }
+                }
+            }
+        }
+        workgroupBarrier();
+        wb = wb + nwg.x;
+    }
+}
 "#;
 
 /// HC v3: one hyper-connection mix in two subgroup kernels (`hc3_down`:
@@ -5625,6 +5823,7 @@ pub(crate) struct Pipes {
     t_f16_pair: wgpu::ComputePipeline,
     t_hc_upfold: wgpu::ComputePipeline,
     t_q82_matvec: wgpu::ComputePipeline,
+    t_q82_matvec_sg: Option<wgpu::ComputePipeline>,
     t_inject: wgpu::ComputePipeline,
     t_gdn_norm: wgpu::ComputePipeline,
     t_route: wgpu::ComputePipeline,
@@ -6267,6 +6466,7 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         t_f16_pair: pipe("q4t_f16_pair"),
         t_hc_upfold: pipe("q4t_hc_upfold"),
         t_q82_matvec: pipe("q4t_q82_matvec"),
+        t_q82_matvec_sg: if volta_default(c, "CMF_QWEN_Q82T_SG") { build_sg_auto(c, &sgm, "q4t_q82_matvec_sg", "CMF_QWEN_Q82T_SG", opts()) } else { None },
         t_inject: pipe("q4t_inject"),
         t_gdn_norm: pipe("q4t_gdn_norm"),
         t_route: pipe("q4t_route"),
@@ -6352,6 +6552,27 @@ fn sg_module<'a>(c: &Ctx, m: &'a SgModule) -> Option<&'a wgpu::ShaderModule> {
         Some(module)
     })
     .as_ref()
+}
+
+/// A GV100 adapter (Tesla V100: PCI 10de:1d80..1dff), the card the kernels and defaults behind `volta_default`
+/// were measured on.
+fn volta_adapter(c: &Ctx) -> bool {
+    c.adapter_info.vendor == 0x10de && (0x1d80..=0x1dff).contains(&c.adapter_info.device)
+}
+
+/// A kernel or default measured on the V100 alone: `env` = "1" turns it on anywhere, "0" off, unset follows the
+/// card.
+fn volta_default(c: &Ctx, env: &str) -> bool {
+    match std::env::var(env).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => volta_adapter(c),
+    }
+}
+
+/// Is the current device a V100 (see `volta_adapter`)?
+pub(crate) fn volta() -> bool {
+    super::ctx().is_some_and(volta_adapter)
 }
 
 /// One entry point of the subgroup module on an automatic layout; None when
@@ -8986,10 +9207,15 @@ fn q82_t_lim(
         );
         return Some(w.rows);
     }
+    let q82_wg = if p.t_q82_matvec_sg.is_some() {
+        (w.rows as u32).div_ceil(8).min(MAX_WG)
+    } else {
+        (w.rows as u32).div_ceil(4).min(MAX_WG)
+    };
     dispatch(
         c,
         pass,
-        &p.t_q82_matvec,
+        p.t_q82_matvec_sg.as_ref().unwrap_or(&p.t_q82_matvec),
         bc,
         step,
         "qwen4t-q82",
@@ -9013,7 +9239,7 @@ fn q82_t_lim(
                 ),
             ]
         },
-        ((w.rows as u32).div_ceil(4).min(MAX_WG), 1, 1),
+        (q82_wg, 1, 1),
     );
     Some(w.rows)
 }
@@ -13993,7 +14219,7 @@ mod shader_tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("qwen4 subgroup WGSL must validate: {}", e.emit_to_string(&src)));
-        for ep in ["q4_dn_q4tp4s", "q4_dn_q4tp4sv", "q4_dn_q4tp4sv128", "q4_q82_sg", "q4_q82_sg1", "q4t_route2"] {
+        for ep in ["q4_dn_q4tp4s", "q4_dn_q4tp4sv", "q4_dn_q4tp4sv128", "q4_q82_sg", "q4_q82_sg1", "q4t_q82_matvec_sg", "q4t_route2"] {
             assert!(module.entry_points.iter().any(|e| e.name == ep), "entry point {ep}");
         }
     }

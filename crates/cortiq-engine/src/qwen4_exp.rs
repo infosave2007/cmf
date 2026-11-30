@@ -282,6 +282,8 @@ pub struct State {
     cuda_off: bool,
     /// How deep the MTP head drafts on the CUDA path, from what its drafts have been worth (`DraftDepth`).
     cuda_draft: DraftDepth,
+    /// How deep the MTP head drafts on the Vulkan/wgpu path (`DraftDepth`).
+    vk_draft: DraftDepth,
     /// Check mode (`CMF_QWEN_CUDA_CHECK=1`): the host path's own state over
     /// the same tokens, to compare every stage against.
     #[cfg(feature = "cuda")]
@@ -650,6 +652,7 @@ impl State {
             cuda: None,
             cuda_off: false,
             cuda_draft: DraftDepth::default(),
+            vk_draft: DraftDepth::default(),
             #[cfg(feature = "cuda")]
             cuda_ref: None,
             #[cfg(feature = "cuda")]
@@ -3001,7 +3004,7 @@ fn ple_row_ids(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32) -> Vec<i6
 /// keeps the table (the decode steps' random reads) instead of the pages the load happened to read last. From a
 /// background thread; returns at once.
 #[cfg(feature = "cuda")]
-fn cache_trim(layers: &[Layer]) {
+fn cache_trim(layers: &[Layer], embed: &QTensor) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if std::env::var("CMF_QWEN_CACHE_TRIM").is_ok_and(|v| v.trim() == "0") {
@@ -3011,6 +3014,9 @@ fn cache_trim(layers: &[Layer]) {
         // SAFETY: plain sysconf query.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
         let mut keep: Vec<(usize, usize)> = Vec::new();
+        if let Some(b) = embed.mapped_bytes() {
+            keep.push((b.as_ptr() as usize, b.len()));
+        }
         for l in layers {
             let Some(pw) = l.ple.as_ref() else { continue };
             for sh in &pw.shards {
@@ -3069,7 +3075,7 @@ fn cache_trim(layers: &[Layer]) {
         });
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = layers;
+    let _ = (layers, embed);
 }
 
 /// The n-gram table in RAM for good (`CMF_QWEN_PLE_LOCK`, on by default on the CUDA path; 0 = off): a decode
@@ -4110,16 +4116,24 @@ fn note_route_weights(pairs: &[u32]) {
 }
 
 /// Vocabulary rows the device draft chain's head projects
-/// (`CMF_QWEN_DRAFT_VOCAB`, 0 = the whole vocabulary).
+/// (`CMF_QWEN_DRAFT_VOCAB`, 0 = the whole vocabulary): by default 65 536 on a V100, where it was measured, and the
+/// whole vocabulary on other cards.
 #[cfg(feature = "gpu")]
 fn draft_vocab_rows() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("CMF_QWEN_DRAFT_VOCAB")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
-    })
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_VOCAB").ok().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or_else(|| if crate::gpu_wgpu::qwen4::volta() { 65536 } else { 0 })
+}
+
+/// The draft chain on the card, with the embedding table there (`CMF_QWEN_MTP_DEVICE_DRAFT`): by default on a
+/// V100, where it was measured; elsewhere the table would take expert slots, so it is on only when asked for.
+#[cfg(feature = "gpu")]
+fn device_draft() -> bool {
+    match std::env::var("CMF_QWEN_MTP_DEVICE_DRAFT").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => crate::gpu_wgpu::qwen4::volta(),
+    }
 }
 
 /// The draft gate (`CMF_QWEN_DRAFT_MINP`, 0 = off): a draft joins the verify
@@ -4459,7 +4473,7 @@ impl Default for DraftDepth {
     }
 }
 
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
 impl DraftDepth {
     fn k(&self, kmax: usize, keep: f32) -> usize {
         if keep <= 0.0 || self.rounds.is_multiple_of(8) {
@@ -4487,17 +4501,25 @@ impl DraftDepth {
     }
 }
 
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
 fn draft_keep() -> f32 {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        // measured on compute capability 7.x only, where a window's rows are dear: 0.6 there, elsewhere the
+        // measured on compute capability 7.0 (V100) only, where a window's rows are dear: 0.4 there, elsewhere the
         // head's full depth until measured
         #[cfg(feature = "cuda")]
-        let auto = if crate::gpu_cuda::cc_major() == 7 { 0.6 } else { 0.0 };
+        let auto = if crate::gpu_cuda::volta() { 0.40 } else { 0.0 };
         #[cfg(not(feature = "cuda"))]
         let auto = 0.0;
         std::env::var("CMF_QWEN_DRAFT_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(auto)
+    })
+}
+
+#[cfg(feature = "gpu")]
+fn vk_draft_keep() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_QWEN_DRAFT_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
     })
 }
 
@@ -4515,6 +4537,7 @@ fn cuda_spec_round(
     next_pos: usize,
     all_ids: &[u32],
     pool: Option<&Pool>,
+    is_stop: &dyn Fn(u32) -> bool,
 ) -> Option<SpecRound> {
     if state.cuda_off || next_pos == 0 || all_ids.len() != next_pos + 1 || state.pos != next_pos || state.token_history.len() != next_pos {
         return None;
@@ -4619,7 +4642,7 @@ fn cuda_spec_round(
             return Err("qwen4 cuda: a window came back short".into());
         }
         let mut a = 0;
-        while a < k && row_ids[a] == drafts[a] {
+        while a < k && row_ids[a] == drafts[a] && !is_stop(drafts[a]) {
             a += 1;
         }
         let mut logits: Vec<f32> = Vec::new();
@@ -5174,7 +5197,7 @@ fn cuda_forward(
                     }
                     d.cpu_bench(layers);
                 }
-                cache_trim(layers);
+                cache_trim(layers, &globals.embed);
                 state.cuda = Some(d)
             }
             Err(e) => {
@@ -6086,8 +6109,12 @@ fn forward_tokens_card(
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
             state.mtp = MtpHead::load(&model, model.arch());
+            let prewarm_embed = device_draft()
+                .then_some(globals.embed_idx)
+                .flatten()
+                .map(|idx| (&model, idx));
             if let Some(head) = state.mtp.as_mut()
-                && let Err(why) = head.setup(&device_geom(cfg, &head.layer.moe, gu_q2), gu_q2)
+                && let Err(why) = head.setup(&device_geom(cfg, &head.layer.moe, gu_q2), gu_q2, prewarm_embed)
             {
                 tracing::warn!("qwen4 MTP off: {why}");
                 state.mtp = None;
@@ -6413,6 +6440,8 @@ fn forward_tokens_card(
     let resident_all = state.resident_all || (state.masked && (ntok <= q4::TMAX || frame_mode));
     // the frame verifies drafts: every row's argmax comes back with the last row
     let frame_verify = frame_mode && want_logits && state.frame_check;
+    let snapshot = state.verify_window;
+    let row_argmax = want_logits && state.frame_check && (frame_mode || snapshot);
     let frame_dbg = frame_verify && copy_frame_debug();
     // A prompt chunk nobody reads anything back from (resident mode: no cold
     // winner to complete; no logits, no window, no profile) is left running
@@ -6497,7 +6526,6 @@ fn forward_tokens_card(
         && std::env::var_os("CMF_QWEN_DUMP_HYPER").is_none()
         && std::env::var("CMF_QWEN_LEAN").as_deref() != Ok("0");
     let frame_bytes = if lean { 0 } else { cold_part + (ntok * hidden_bytes).div_ceil(16) * 16 };
-    let snapshot = state.verify_window;
     if snapshot {
         dev.ensure_snaps(&g, ntok);
     }
@@ -6515,7 +6543,7 @@ fn forward_tokens_card(
         // (a copy frame's ids ride behind its one row)
         (true, false) if frame_dbg => ntok + 1,
         (true, false) => 1 + usize::from(frame_verify),
-        (true, true) => ntok,
+        (true, true) => ntok + usize::from(row_argmax),
     };
     let stage_need = q4::chain_stage_bytes(
         chain_len.min(n),
@@ -6646,7 +6674,7 @@ fn forward_tokens_card(
                     *vocab_out = vocab;
                     lstride = ls;
                     stage_off += bytes.div_ceil(16) * 16;
-                    if frame_verify {
+                    if row_argmax {
                         // every row's argmax, behind the last row
                         let idb = q4::encode_argmax_rows(&mut enc, dev, &lb, vocab, ls, ntok)
                             .ok_or("copy frame argmax")?;
@@ -7074,6 +7102,12 @@ fn forward_tokens_card(
                             b.chunks_exact(4).map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
                         });
                     } else if snapshot {
+                        if row_argmax {
+                            let io = lo + (ntok * stride).div_ceil(16) * 16;
+                            state.frame_ids = bytes.get(io..io + ntok * 4).map(|b| {
+                                b.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
+                            });
+                        }
                         // the rows stay as the card wrote them: the round reads their argmax in place and turns
                         // only the row it samples from into floats
                         state.window_rows =
@@ -8063,7 +8097,11 @@ impl WindowRows {
     }
 
     fn floats(&self, t: usize) -> Vec<f32> {
-        self.row(t).chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+        let src = self.row(t);
+        let mut v = vec![0.0f32; self.vocab];
+        // SAFETY: `src.len() == self.vocab * 4` and `v` is exclusively owned with `self.vocab` f32 elements.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), v.as_mut_ptr() as *mut u8, self.vocab * 4) };
+        v
     }
 }
 
@@ -8297,13 +8335,21 @@ impl MtpHead {
     }
 
     /// Resident skeleton, all 512 experts in their own arena bank.
-    fn setup(&mut self, g: &crate::gpu_wgpu::qwen4::Geom, gu_q2: bool) -> Result<(), &'static str> {
+    fn setup(
+        &mut self,
+        g: &crate::gpu_wgpu::qwen4::Geom,
+        gu_q2: bool,
+        prewarm_embed: Option<(&Arc<CmfModel>, usize)>,
+    ) -> Result<(), &'static str> {
         use crate::gpu_wgpu::qwen4 as q4;
         if self.dev.is_some() && self.arena.is_some() {
             return Ok(());
         }
         let dev = q4::Dev::new(self.side.uid(), g, &[(false, false)]).ok_or("MTP device state")?;
         q4::prewarm(&self.side, &self.skeleton).ok_or("MTP skeleton does not fit")?;
+        if let Some((m, idx)) = prewarm_embed {
+            let _ = q4::prewarm(m, &[idx]);
+        }
         let n_exp = self.layer.moe.experts.len();
         // whole segments of 8: the shared expert needs one slot beyond the 512
         let mut arena =
@@ -8349,16 +8395,17 @@ pub fn spec_round(
     all_ids: &[u32],
     inv_freq: &[f32],
     pool: Option<&Pool>,
+    is_stop: &dyn Fn(u32) -> bool,
 ) -> Option<SpecRound> {
     #[cfg(feature = "cuda")]
     if crate::gpu_cuda::selected() {
-        return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool);
+        return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop);
     }
     // a cut stack drafts and accepts on the last run's card (the draft head lives there)
     if let Some(&card) = state.split_cards.get(state.split.len()).filter(|_| !state.split.is_empty()) {
-        return crate::gpu::with_device(card, || spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool));
+        return crate::gpu::with_device(card, || spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool, is_stop));
     }
-    spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool)
+    spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool, is_stop)
 }
 
 /// The recurrent state of the runs before the last, back to the window's row `a` as the last run's is.
@@ -8394,6 +8441,7 @@ fn spec_round_card(
     all_ids: &[u32],
     inv_freq: &[f32],
     pool: Option<&Pool>,
+    is_stop: &dyn Fn(u32) -> bool,
 ) -> Option<SpecRound> {
     use crate::gpu_wgpu::qwen4 as q4;
     if state.device_off || state.dev.is_none() || next_pos == 0 || all_ids.len() != next_pos + 1 {
@@ -8446,12 +8494,19 @@ fn spec_round_card(
         // K experts a layer (`moe-defrag --keep`) keeps the head's full 512,
         // so its frames take the head's geometry, not the backbone's.
         let g = device_geom(cfg, &head.layer.moe, gu_q2);
-        if let Err(why) = head.setup(&g, gu_q2) {
+        let prewarm_embed = device_draft()
+            .then(|| globals.embed_idx.map(|idx| (e0.gate_proj.model_arc(), idx)))
+            .flatten();
+        let prewarm_ref = prewarm_embed.as_ref().and_then(|(m, idx)| m.as_ref().map(|m| (m, *idx)));
+        if let Err(why) = head.setup(&g, gu_q2, prewarm_ref) {
             tracing::warn!("qwen4 MTP off: {why}");
             state.mtp = None;
             return None;
         }
-        let k = head.k;
+        let k = head.k.min(state.vk_draft.k(head.k, vk_draft_keep())).min(state.draft_budget);
+        if k == 0 {
+            return None;
+        }
         let mdev = head.dev.as_mut()?;
         let arena = head.arena.as_mut()?;
         let (remap, shared_slot) = arena.remap_snapshot(0);
@@ -8476,18 +8531,19 @@ fn spec_round_card(
         let tok_in = all_ids[next_pos];
         // ── the whole chain in one submit: each cell's argmax is re-embedded
         // on the card for the next; the host reads k ids, not k×vocab logits ──
-        // opt-in: it pins the 0.6 GB embedding table, which costs the arena
-        // more than the host round trips cost the round
-        let device_chain = std::env::var("CMF_QWEN_MTP_DEVICE_DRAFT").as_deref() == Ok("1");
+        let device_chain = device_draft();
         // The chain's head reads a vocabulary prefix (`CMF_QWEN_DRAFT_VOCAB`
         // rows, 0 = all): a draft outside it is a draft the window rejects,
-        // never a wrong token. Text whose ids sit above the prefix (Cyrillic
-        // and CJK live past 131072) takes the full head while it lasts.
+        // never a wrong token. Text whose ids sit above the prefix (CJK,
+        // Cyrillic) takes the full head while it lasts: at most one of the
+        // last tokens in ten may lie past it (the chat template's special
+        // tokens at the top of the vocabulary do not count).
         let draft_rows = {
             let cut = draft_vocab_rows();
-            let guard = cut.max(131072) as u32;
-            let tail = &all_ids[all_ids.len().saturating_sub(16)..];
-            if cut > 0 && tail.iter().all(|&t| t < guard) { cut } else { 0 }
+            let top = globals.embed.rows().saturating_sub(1024);
+            let tail = &all_ids[all_ids.len().saturating_sub(64)..];
+            let out = tail.iter().filter(|&&t| (cut..top).contains(&(t as usize))).count();
+            if cut > 0 && tail.len() >= 16 && out * 10 <= tail.len() { cut } else { 0 }
         };
         let mut chained = false;
         let (minp, report) = draft_gate();
@@ -8721,7 +8777,7 @@ fn spec_round_card(
         let t_accept = std::time::Instant::now();
         let rows = state.frame_ids.take().filter(|r| ok && r.len() == k + 1)?;
         let mut a = 0usize;
-        while a < k && rows[a] == drafts[a] {
+        while a < k && rows[a] == drafts[a] && !is_stop(drafts[a]) {
             a += 1;
         }
         let t_accept = t_accept.elapsed();
@@ -8759,6 +8815,8 @@ fn spec_round_card(
         (a, last_logits, t_accept)
     } else {
         state.verify_window = true;
+        state.frame_check = true;
+        state.frame_ids = None;
         let ok = forward_tokens_device(
             globals,
             layers,
@@ -8771,13 +8829,18 @@ fn spec_round_card(
             &mut last_logits,
             true,
         );
+        state.frame_check = false;
         state.verify_window = false;
         let t_accept = std::time::Instant::now();
+        let rows = state.frame_ids.take().filter(|r| ok && r.len() == k + 1);
         let Some(win) = state.window_rows.take().filter(|w| ok && w.rows == k + 1) else {
             return None;
         };
         let mut a = 0usize;
-        while a < k && argmax_le(win.row(a)) == drafts[a] as usize {
+        while a < k
+            && rows.as_ref().map_or_else(|| argmax_le(win.row(a)) as u32, |r| r[a]) == drafts[a]
+            && !is_stop(drafts[a])
+        {
             a += 1;
         }
         let logits = win.floats(a);
@@ -8813,6 +8876,9 @@ fn spec_round_card(
     };
     // how long the copy has held: the next frame's size
     state.copy_run = if copied && a == k { state.copy_run + k + 1 } else { 0 };
+    if !copied {
+        state.vk_draft.note(k, a);
+    }
     if let Some(d) = state.dev.as_mut() {
         if d.o1_seal_at().is_some_and(|at| state.pos >= at) {
             d.seal(&g, state.pos);

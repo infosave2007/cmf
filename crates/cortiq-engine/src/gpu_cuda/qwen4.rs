@@ -81,9 +81,9 @@ macro_rules! qfuncs {
     };
 }
 qfuncs!(
-    tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, hist, gdn_conv, gdn_prep, gdn_gb, gdn_scan, gdn_scan_c, gdn_out, norm_rope, idx_reduce,
+    tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_out, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, expand_exp, expand_q8, to_wt, zero, gather, act,
-    scatter, shared_add, argmax, mtp_fuse, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red,
+    scatter, shared_add, argmax, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red,
 );
 unsafe impl Send for QFuncs {}
 unsafe impl Sync for QFuncs {}
@@ -268,8 +268,9 @@ macro_rules! go {
 
 /// `CMF_QWEN_MV_INT8=1`: the small path's q8_2f matvecs on int8-quantized inputs (`q4_mvq*`, fast precision
 /// only; the vocabulary head keeps the f32 dot). Off by default: unlike the expert kernels these matvecs are not
-/// bound by their arithmetic, and the window measured the same (12.9 vs 12.9 ms) with 3.13 instead of 3.18
-/// tokens a round.
+/// bound by their arithmetic. A PRO 6000 window measured the same (12.9 vs 12.9 ms) with 3.13 instead of 3.18
+/// tokens a round; on a V100 it adds 1-3 % to a decode step and about doubles the logits' distance from the f32
+/// reference.
 fn mv_int8() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_MV_INT8").is_ok_and(|v| v.trim() == "1"))
@@ -748,23 +749,23 @@ fn def_value(name: &str) -> Option<usize> {
 }
 
 /// Rows of an expert matrix a block of `q4_lat_gu` / `q4_lat_dn` takes (`CMF_QWEN_LAT_RB`): 8, and 16 on Volta
-/// and Turing (Edge0 on four V100, a round of three drafts: 73.8 tok/s at 8, 75.2 at 16, 24 and 32, 69.5 at 4).
+/// (Edge0 on four V100, a round of three drafts: 73.8 tok/s at 8, 75.2 at 16, 24 and 32, 69.5 at 4).
 fn lat_rb() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
-        let auto = if super::cc_major() == 7 { 16 } else { 8 };
+        let auto = if super::volta() { 16 } else { 8 };
         std::env::var("CMF_QWEN_LAT_RB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(auto).max(1)
     })
 }
 
 /// From this many tokens of context on, the attention layers score a query's visible keys alone (its kept
 /// blocks and its unfinished one, `q4_qsa_sp_*`) instead of every key under a mask: `CMF_QWEN_QSA_SPARSE`; 0
-/// keeps the dense pass at any length. By default 12288 on compute capability 7.x, where it was measured and
-/// checked against the dense pass, and 0 on later cards until it is.
+/// keeps the dense pass at any length. By default 8192 on compute capability 7.0 (V100), where it was measured
+/// and checked against the dense pass, and 0 on other cards until it is.
 fn qsa_sparse_from() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
-        let auto = if super::cc_major() == 7 { 12288 } else { 0 };
+        let auto = if super::volta() { 8192 } else { 0 };
         std::env::var("CMF_QWEN_QSA_SPARSE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(auto)
     })
 }
@@ -804,6 +805,16 @@ fn lat_mv2() -> bool {
     *V.get_or_init(|| !std::env::var("CMF_QWEN_LAT_MV").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `CMF_QWEN_LAT_MV2_I8=1`: the V100's int8 form of `q4_lat_mv2` (`q4_lat_mv2i`: the inputs quantized per 16
+/// columns, `__dp4a`), in the fast precision only. Off by default: on four V100 it added about 3 % to a decode
+/// after a short prompt and nothing after 6 or 24 thousand tokens, and about doubled the logits' distance from
+/// the f32 reference.
+fn lat_mv2_i8(c: &Ctx) -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    let on = *V.get_or_init(|| std::env::var("CMF_QWEN_LAT_MV2_I8").is_ok_and(|v| v.trim() == "1"));
+    on && c.is_volta() && prec().0 == Gemm::Half
+}
+
 /// `CMF_QWEN_LAT_UNITS=1`: a round's latent picks grouped by expert on the card (`q4_lat_units`, `q4_lat_gu3` /
 /// `q4_lat_dn3`), an expert two rows picked read once. Off by default: the four-row rounds of Edge0-145B pick
 /// few experts twice, and gate/up took 68.6 us a layer against 54.3 per pick (PRO 6000).
@@ -825,7 +836,7 @@ impl Core {
     fn lat_gu_dn(&self, picks: u64, labels: u64, tbl: u64, xl: u64, act: u64, y: u64, ff: usize, l: usize, g: usize, topk: usize, routes: usize) -> Res<()> {
         let c = self.c;
         let q = self.q;
-        if lat_units() && routes <= 256 && l.is_multiple_of(32) && ff.is_multiple_of(32) {
+        if lat_units() && !c.is_volta() && routes <= 256 && l.is_multiple_of(32) && ff.is_multiple_of(32) {
             // the round's picks by expert, each expert read once for all its rows
             let s = &self.s;
             let nun = s.lmask.ptr + 4;
@@ -837,6 +848,19 @@ impl Core {
                 c.launch(q.lat_gu3, (ff.div_ceil(rb) as u32, routes as u32), 256, sgu, kargs!(s.lunits.ptr, nun, labels, tbl, xl, act, ff as i32, l as i32, g as i32, topk as i32))
             }?;
             unsafe { c.launch(q.lat_dn3, (l.div_ceil(rb) as u32, routes as u32), 256, sdn, kargs!(s.lunits.ptr, nun, tbl, act, y, ff as i32, l as i32)) }?;
+            return Ok(());
+        }
+        // the V100 form of the same: sixteen rows a block, the inputs whole in shared memory
+        let rows = routes / topk.max(1);
+        if lat_units() && c.is_volta() && (2..=4).contains(&rows) && routes <= 64 && l.is_multiple_of(256) && ff.is_multiple_of(128) && ff <= 1024 {
+            let s = &self.s;
+            let nun = s.lmask.ptr + 4;
+            go!(c, q.lat_units, (1u32, 1), 256; picks, routes as i32, s.lunits.ptr, nun);
+            let (sgu, sdn) = (rows * l * 4, rows * ff * 4);
+            unsafe {
+                c.launch(q.lat_gu3, (ff.div_ceil(16) as u32, routes as u32), 256, sgu, kargs!(s.lunits.ptr, nun, labels, tbl, xl, act, ff as i32, l as i32, g as i32, topk as i32))
+            }?;
+            unsafe { c.launch(q.lat_dn3, (l.div_ceil(16) as u32, routes as u32), 256, sdn, kargs!(s.lunits.ptr, nun, tbl, act, y, ff as i32, l as i32)) }?;
             return Ok(());
         }
         let (fgu, fdn, rb, ss) = if lat_v2() {
@@ -2374,7 +2398,7 @@ impl Build {
         })
     }
 
-    fn mtp(&mut self, p: &MtpParts, d: &Dims, li: usize, _globals: &Globals) -> Res<MtpW> {
+    fn mtp(&mut self, p: &MtpParts, d: &Dims, li: usize, globals: &Globals) -> Res<MtpW> {
         let Mixer::Qsa(qw) = &p.layer.mixer else {
             return Err("the MTP layer is not QSA".into());
         };
@@ -2397,12 +2421,30 @@ impl Build {
             Ok(m)
         };
         let (fc_e, fc_h) = (mat(p.fc_e)?, mat(p.fc_h)?);
+        // the draft chain on the card (the V100): it holds the embedding table there, so it is on only where that
+        // was measured; `CMF_QWEN_MTP_DEVICE_DRAFT=0` keeps the host chain
+        let embed = if self.c.is_volta()
+            && std::env::var("CMF_QWEN_MTP_DEVICE_DRAFT").as_deref() != Ok("0")
+            && globals.embed.mapped_q8_2f().is_some()
+            && let Some(bytes) = globals.embed.mapped_bytes()
+        {
+            match dev_mat(7, bytes, globals.embed.rows(), globals.embed.cols()) {
+                Ok(em) => {
+                    self.held += em.held;
+                    Some(em)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         Ok(MtpW {
             lw: LayerW { attn, mlp, mix, ple: None, moe, lat: None },
             li,
             mixer,
             fc_e,
             fc_h,
+            embed,
             enorm: self.f32buf(p.enorm)?,
             hnorm: self.f32buf(p.hnorm)?,
             r_last: self.zeroed(d.w)?,
@@ -2729,6 +2771,7 @@ struct MtpW {
     mixer: Hc,
     fc_e: DevMat,
     fc_h: DevMat,
+    embed: Option<DevMat>,
     enorm: Buf,
     hnorm: Buf,
     /// The main model's final hyper state of the last position `[hc][hidden]`, the token count it was taken at.
@@ -2811,7 +2854,13 @@ struct Seg {
     trace: Vec<(&'static str, usize, Vec<f32>)>,
     /// The latent experts' bank (Edge0).
     lat: Option<LatBank>,
+    /// Signalled on this segment's stream at the end of a piped `pass` so the next card waits without a host sync.
+    done_ev: cs::CUevent,
+    /// Pinned host bounce buffer for small-window logits D2H on the last card.
+    logits_pin: Option<Pinned>,
 }
+
+unsafe impl Send for Seg {}
 
 impl Drop for Seg {
     fn drop(&mut self) {
@@ -2819,6 +2868,7 @@ impl Drop for Seg {
         self.arena.stagers = None;
         let _ = self.k.c.current();
         let _ = self.k.c.sync();
+        let _ = unsafe { cu::event::destroy(self.done_ev) };
         self.k.c.resident.fetch_sub(self.held, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -3254,6 +3304,8 @@ impl Seg {
         };
         // the pinned expert pages (`Dev::prefill`) need the mapped model to outlive them
         let keep = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc());
+        let done_ev = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
+        let logits_pin = if last { Pinned::new(d.vocab * 4) } else { None };
         c.sync()?;
         c.resident.fetch_add(b.held, std::sync::atomic::Ordering::Relaxed);
         if super::debug() || std::env::var_os("CMF_QWEN_PROF").is_some() {
@@ -3355,6 +3407,8 @@ impl Seg {
             want_trace: false,
             trace: Vec::new(),
             lat: lat_bank,
+            done_ev,
+            logits_pin,
         })
     }
 
@@ -3845,33 +3899,76 @@ impl Seg {
         c.current()?;
         arena.pass += 1;
         out.clear();
-        let (mut tok, mut emb) = (tok0, vec![0.0f32; d.h]);
-        for j in 0..kmax {
-            let cell = pos - 1 + j;
-            emb.iter_mut().for_each(|v| *v = 0.0);
-            embed(tok, &mut emb);
-            k.put(s.emb.ptr, &emb)?;
-            let src = if j == 0 { m.r_last.ptr } else { s.hyper.ptr };
-            // e = fc_e(rms(embed) (1 + w_e)); h = fc_h per stream of rms(R) (1 + w_h); R' = h + e
-            go!(c, q.grms, (1u32, 1), 256; s.emb.ptr, m.enorm.ptr, m.en.ptr, 0u64, d.h as i32, 1i32, d.eps, 0i32);
-            k.mvb(&[SOp::q8(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
-            go!(c, q.grms, (1u32, 1), 256; src, m.hnorm.ptr, m.rn.ptr, 0u64, d.w as i32, 1i32, d.eps, 0i32);
-            k.mvb(&[SOp::q8(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
-            go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32);
-            // the layer, one row at the cell's position
-            k.hc_mix(&m.lw.attn, s.hyper.ptr, 1)?;
-            if let Mix::Qsa(a) = &mut m.lw.mix {
-                let grown = k.qsa(a, maskb, cell, 1)?;
-                *held += grown;
-                c.resident.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
+        let saved_prof = k.prof.as_ref().map(|p| {
+            let p = p.lock().unwrap();
+            (p.acc, p.steps)
+        });
+        if let Some(emb_m) = m.embed.as_ref()
+            && lm.kind == 7
+            && k.small
+            && (kmax + 1) * 4 <= s.ids.bytes
+        {
+            let first = [tok0 as i32];
+            unsafe { cu::memcpy_htod_async(s.ids.ptr, &first, c.stream) }.map_err(derr)?;
+            for j in 0..kmax {
+                let cell = pos - 1 + j;
+                go!(c, q.embed_q8, (1u32, 1), 256;
+                    emb_m.w.ptr, emb_m.aux0(), emb_m.aux1(), s.ids.ptr, j as i32, s.emb.ptr, emb_m.rows as i32, emb_m.cols as i32);
+                let src = if j == 0 { m.r_last.ptr } else { s.hyper.ptr };
+                go!(c, q.grms, (1u32, 1), 256; s.emb.ptr, m.enorm.ptr, m.en.ptr, 0u64, d.h as i32, 1i32, d.eps, 0i32);
+                k.mvb(&[SOp::q8(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
+                go!(c, q.grms, (1u32, 1), 256; src, m.hnorm.ptr, m.rn.ptr, 0u64, d.w as i32, 1i32, d.eps, 0i32);
+                k.mvb(&[SOp::q8(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
+                go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32);
+                k.hc_mix(&m.lw.attn, s.hyper.ptr, 1)?;
+                if let Mix::Qsa(a) = &mut m.lw.mix {
+                    let grown = k.qsa(a, maskb, cell, 1)?;
+                    *held += grown;
+                    c.resident.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
+                }
+                k.hc_mix_inj(&m.lw.mlp, s.hyper.ptr, 1, true)?;
+                k.moe(&m.lw.moe, head, m.li, arena, 1, false)?;
+                k.inject(1)?;
+                k.head_rows_dev(&m.mixer, lm, s.ids.ptr + ((j + 1) * 4) as u64, draft_vocab(recent, d.vocab), true)?;
             }
-            k.hc_mix_inj(&m.lw.mlp, s.hyper.ptr, 1, true)?;
-            k.moe(&m.lw.moe, head, m.li, arena, 1, false)?;
-            k.inject(1)?;
-            let mut ids: Vec<u32> = Vec::new();
-            k.head_rows_v(&m.mixer, lm, 1, &mut ids, draft_vocab(recent, d.vocab), true)?;
-            tok = ids.first().copied().unwrap_or(0);
-            out.push(tok);
+            let mut got = vec![0i32; kmax];
+            unsafe { cu::memcpy_dtoh_async(got.as_mut_slice(), s.ids.ptr + 4, c.stream) }.map_err(derr)?;
+            c.sync()?;
+            out.extend(got.iter().map(|&i| i.max(0) as u32));
+        } else {
+            let (mut tok, mut emb) = (tok0, vec![0.0f32; d.h]);
+            for j in 0..kmax {
+                let cell = pos - 1 + j;
+                emb.iter_mut().for_each(|v| *v = 0.0);
+                embed(tok, &mut emb);
+                k.put(s.emb.ptr, &emb)?;
+                let src = if j == 0 { m.r_last.ptr } else { s.hyper.ptr };
+                // e = fc_e(rms(embed) (1 + w_e)); h = fc_h per stream of rms(R) (1 + w_h); R' = h + e
+                go!(c, q.grms, (1u32, 1), 256; s.emb.ptr, m.enorm.ptr, m.en.ptr, 0u64, d.h as i32, 1i32, d.eps, 0i32);
+                k.mvb(&[SOp::q8(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
+                go!(c, q.grms, (1u32, 1), 256; src, m.hnorm.ptr, m.rn.ptr, 0u64, d.w as i32, 1i32, d.eps, 0i32);
+                k.mvb(&[SOp::q8(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
+                go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32);
+                // the layer, one row at the cell's position
+                k.hc_mix(&m.lw.attn, s.hyper.ptr, 1)?;
+                if let Mix::Qsa(a) = &mut m.lw.mix {
+                    let grown = k.qsa(a, maskb, cell, 1)?;
+                    *held += grown;
+                    c.resident.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
+                }
+                k.hc_mix_inj(&m.lw.mlp, s.hyper.ptr, 1, true)?;
+                k.moe(&m.lw.moe, head, m.li, arena, 1, false)?;
+                k.inject(1)?;
+                let mut ids: Vec<u32> = Vec::new();
+                k.head_rows_v(&m.mixer, lm, 1, &mut ids, draft_vocab(recent, d.vocab), true)?;
+                tok = ids.first().copied().unwrap_or(0);
+                out.push(tok);
+            }
+        }
+        if let (Some(p), Some((acc, steps))) = (&k.prof, saved_prof) {
+            let mut p = p.lock().unwrap();
+            p.acc = acc;
+            p.steps = steps;
         }
         Ok(true)
     }
@@ -4106,6 +4203,18 @@ pub(crate) struct Dev {
     pub(crate) trace: Vec<(&'static str, usize, Vec<f32>)>,
 }
 
+impl Drop for Dev {
+    /// A pass over several cards that stopped half-way may have left a later card's copy of an earlier card's
+    /// rows in flight: every card finishes before any card's buffers go.
+    fn drop(&mut self) {
+        for seg in &self.segs {
+            let c = seg.k.c;
+            let _ = c.current();
+            let _ = c.sync();
+        }
+    }
+}
+
 impl Dev {
     /// Place the model on the card, or on the cards of `CMF_CUDA_DEVICES`. An `Err` leaves the model on
     /// the host path.
@@ -4275,21 +4384,21 @@ impl Dev {
         let Self { segs, cut, pos, launch_ms, want_trace, trace } = self;
         trace.clear();
         *launch_ms = 0.0;
-        let mut prev: Option<(&'static Ctx, u64, usize)> = None;
+        let mut prev: Option<(&'static Ctx, u64, cs::CUevent, usize)> = None;
         let mut out = Some(out);
         for (i, seg) in segs.iter_mut().enumerate() {
             let (lo, hi) = (cut[i], cut[i + 1]);
             seg.want_trace = *want_trace;
             let input = match prev {
                 None => In::Emb(emb),
-                Some((from, ptr, n)) => In::Peer { from, ptr, n },
+                Some((from, ptr, ev, n)) => In::Peer { from, ptr, ev: Some(ev), n },
             };
             let own = |li: usize| ple(li + lo);
-            let o = if i + 1 == ns { out.take().unwrap_or(Out::None) } else { Out::None };
+            let o = if i + 1 == ns { out.take().unwrap_or(Out::None) } else { Out::Pipe };
             super::on_card(seg.k.c, || seg.run(&layers[lo..hi], input, &own, pos0, hold, o, None))?;
             *launch_ms += seg.launch_ms;
             trace.extend(seg.trace.drain(..).map(|(what, li, v)| (what, li + lo, v)));
-            prev = Some((seg.k.c, seg.k.s.hyper.ptr, emb.len() / seg.k.d.h));
+            prev = Some((seg.k.c, seg.k.s.hyper.ptr, seg.done_ev, emb.len() / seg.k.d.h));
         }
         *pos = segs[ns - 1].pos;
         Ok(())
@@ -4358,7 +4467,7 @@ impl Dev {
                             let input = match (src, &up) {
                                 (Some((from, ptr)), Some((ready, _))) => {
                                     ready.recv().map_err(|_| "qwen4 cuda: the card before stopped".to_string())?;
-                                    In::Peer { from, ptr, n }
+                                    In::Peer { from, ptr, ev: None, n }
                                 }
                                 _ => In::Emb(&part.emb),
                             };
@@ -4480,7 +4589,11 @@ impl Dev {
         let mut kept = true;
         for (i, seg) in self.segs.iter_mut().enumerate() {
             let c = seg.k.c;
-            kept &= if i + 1 == ns { super::on_card(c, || seg.settle(m, Some(&mut *logits)))? } else { super::on_card(c, || seg.settle(m, None))? };
+            kept &= if i + 1 == ns {
+                super::on_card(c, || seg.settle(m, Some(&mut *logits), true))?
+            } else {
+                super::on_card(c, || seg.settle(m, None, false))?
+            };
         }
         self.pos = self.segs[ns - 1].pos;
         Ok(kept)
@@ -4635,8 +4748,15 @@ impl Core {
     /// `mvb`; with `exact` (the vocabulary head) the f32 dot even in the fast precision.
     fn mvb_x(&self, ops: &[SOp], x: u64, xstride: usize, cols: usize, n: usize, exact: bool) -> Res<()> {
         let sm = &self.q.sm;
-        let (fam, fam512) = if !exact && mv_int8() { (&sm.mvq, &sm.mvq512) } else { (&sm.mvb, &sm.mv512) };
-        let per = mv_row_bytes(cols);
+        let use_q = !exact && mv_int8();
+        let (fam, fam512) = if use_q { (&sm.mvq, &sm.mvq512) } else { (&sm.mvb, &sm.mv512) };
+        let all_q8 = ops.iter().all(|o| o.kind == 7);
+        let per = if self.c.is_volta() && use_q && cols.is_multiple_of(16) {
+            let qbytes = (cols >> 4) * 8 * 4;
+            if all_q8 { qbytes } else { qbytes.max(cols * 4) }
+        } else {
+            mv_row_bytes(cols)
+        };
         let cap = (sm.mvb_max / per).min(SMALL_ROWS);
         if cap == 0 || ops.is_empty() || ops.len() > 5 {
             return Err(format!("qwen4 cuda: a small matvec of {} jobs over {cols} columns", ops.len()));
@@ -4847,16 +4967,22 @@ impl Core {
             self.gemm_w(w, vd, d.h, s.folded_h.ptr, n, s.z.ptr, self.gw)?;
             self.gemm_w(g.ab.ptr, 2 * d.nv, d.h, s.folded.ptr, n, s.ab.ptr, Gemm::F32)?;
         }
-        go!(c, q.gdn_conv, (blocks(n * d.c_dim), 1), 256;
-            s1, g.ring.ptr, g.conv.ptr, mix, n as i32, d.c_dim as i32, d.kk as i32);
-        if d.kk > 1 {
-            let cap = d.kk - 1;
-            go!(c, q.hist, (blocks(cap * d.c_dim), 1), 256;
-                g.ring.ptr, s1, g.ring2.ptr, cap as i32, d.c_dim as i32, n as i32);
+        if c.is_volta() && prec().0 == Gemm::Half && def_value("F64OPS") != Some(1) && n <= 8 && d.c_dim.is_multiple_of(128) && d.dk == 128 && d.nv <= 128 {
+            go!(c, q.gdn_pre, ((n * (d.c_dim / 128)) as u32, 1), 128;
+                s1, g.ring.ptr, g.conv.ptr, mix, g.ring2.ptr, s.ab.ptr, g.a_log.ptr, g.dt_bias.ptr, gb,
+                n as i32, d.c_dim as i32, d.kk as i32, d.nk as i32, d.dk as i32, d.nv as i32);
+        } else {
+            go!(c, q.gdn_conv, (blocks(n * d.c_dim), 1), 256;
+                s1, g.ring.ptr, g.conv.ptr, mix, n as i32, d.c_dim as i32, d.kk as i32);
+            if d.kk > 1 {
+                let cap = d.kk - 1;
+                go!(c, q.hist, (blocks(cap * d.c_dim), 1), 256;
+                    g.ring.ptr, s1, g.ring2.ptr, cap as i32, d.c_dim as i32, n as i32);
+            }
+            go!(c, q.gdn_prep, ((n * 2 * d.nk) as u32, 1), 128; mix, d.c_dim as i32, d.nk as i32, d.dk as i32);
+            go!(c, q.gdn_gb, (blocks(n * d.nv), 1), 256;
+                s.ab.ptr, g.a_log.ptr, g.dt_bias.ptr, gb, n as i32, d.nv as i32);
         }
-        go!(c, q.gdn_prep, ((n * 2 * d.nk) as u32, 1), 128; mix, d.c_dim as i32, d.nk as i32, d.dk as i32);
-        go!(c, q.gdn_gb, (blocks(n * d.nv), 1), 256;
-            s.ab.ptr, g.a_log.ptr, g.dt_bias.ptr, gb, n as i32, d.nv as i32);
         scan(c, q, d, mix, gb, g.s.ptr, g.s2.ptr, s.qo.ptr, n)?;
         if hold {
             g.dirty = true;
@@ -5850,6 +5976,37 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     fn lat_mv(&self, w: &DevMat, x: u64, xs: usize, y: u64, ys: usize, n: usize, glen: usize, mode: i32, ch: usize) -> Res<()> {
         let (c, q, s) = (self.c, self.q, &self.s);
+        if lat_mv2() && (1..=8).contains(&n) && lat_mv2_i8(c) {
+            // the V100 int8 form: the whole span in one chunk where its staging fits 48 KB, else the widest
+            // divisor that does
+            let span = if mode == 1 { glen } else { w.cols };
+            let one_chunk = n * 2 * span <= 48 << 10 && span.is_multiple_of(16);
+            let (ch2, rb) = if one_chunk {
+                let rb = [64usize, 32, 16].into_iter().find(|&b| mode != 0 || glen.is_multiple_of(b)).unwrap_or(16);
+                (span, rb)
+            } else {
+                let cw = (1..=span / 16)
+                    .map(|k| span / k)
+                    .find(|&cw| span.is_multiple_of(cw) && cw.is_multiple_of(16) && n * 2 * cw <= 48 << 10)
+                    .unwrap_or(16);
+                (cw, 8 * def_value("LAT_MV2_RPW").unwrap_or(2))
+            };
+            if (mode == 0 && !glen.is_multiple_of(rb)) || !w.cols.is_multiple_of(16) {
+                return Err(format!("qwen4 cuda: latent matvec shape {}x{} group {glen}", w.rows, w.cols));
+            }
+            let gy = if mode == 1 { (w.cols / glen) as u32 } else { 1 };
+            unsafe {
+                c.launch(
+                    q.lat_mv2i,
+                    (w.rows.div_ceil(rb) as u32, gy),
+                    256,
+                    n * (ch2 / 16) * 8 * 4,
+                    kargs!(w.w.ptr, w.aux0(), w.aux1(), x, xs as i32, y, ys as i32, w.rows as i32, w.cols as i32, n as i32, glen as i32, s.lmask.ptr, mode, ch2 as i32, rb as i32),
+                )
+            }?;
+            let _ = ch;
+            return Ok(());
+        }
         if lat_mv2() && (1..=8).contains(&n) {
             // the chunk: the widest divisor of the columns (of a group in mode 1) whose staging fits 48 KB
             let span = if mode == 1 { glen } else { w.cols };
@@ -6146,12 +6303,29 @@ impl Core {
         ids.extend(got.iter().map(|&i| i.max(0) as u32));
         Ok(())
     }
+
+    /// Single-row `head_rows_v` writing the winning id straight to `dst_id_ptr` on the device stream.
+    fn head_rows_dev(&self, head: &Hc, lm: &DevMat, dst_id_ptr: u64, vp: usize, draft: bool) -> Res<()> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        if lm.kind != 7 || !self.small {
+            return Err("head_rows_dev requires q8_2f lm_head and small path".into());
+        }
+        let vp = if vp > 0 && vp < d.vocab { vp } else { d.vocab };
+        self.hc_mix(head, s.hyper.ptr, 1)?;
+        let mut op = SOp::q8(lm, s.out.ptr);
+        op.rows = vp;
+        self.mvb_x(&[op], s.folded.ptr, d.h, d.h, 1, !draft)?;
+        go!(c, q.argmax, (1u32, 1), 1024; s.out.ptr, dst_id_ptr, vp as i32);
+        Ok(())
+    }
 }
 
 /// What a pass brings back.
 enum Out<'a> {
     /// Nothing: the hyper state stays in the segment's scratch, final (the next segment takes it).
     None,
+    /// Like `None`, but records `done_ev` on the stream without blocking the host on `c.sync()`.
+    Pipe,
     /// The last row's logits.
     Last(&'a mut Vec<f32>),
     /// Every row's most likely token.
@@ -6163,7 +6337,7 @@ enum In<'a> {
     /// The tokens' embedding rows `[n][h]`: the first segment.
     Emb(&'a [f32]),
     /// The hyper state `[n][w]` (f32) the segment before left at `ptr` on the card of `from`.
-    Peer { from: &'static Ctx, ptr: u64, n: usize },
+    Peer { from: &'static Ctx, ptr: u64, ev: Option<cs::CUevent>, n: usize },
 }
 
 impl Seg {
@@ -6175,7 +6349,7 @@ impl Seg {
     /// then go on with its next part.
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>) -> Res<()> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, launch_ms, lat, .. } = self;
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, launch_ms, lat, done_ev, .. } = self;
         let t_run = Instant::now();
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
@@ -6229,7 +6403,10 @@ impl Seg {
                 }
             }
             // the state the card before finished with (its stream was waited for), card to card
-            In::Peer { from, ptr, .. } => {
+            In::Peer { from, ptr, ev, .. } => {
+                if let Some(ev) = ev {
+                    c.wait_event(ev)?;
+                }
                 c.copy_from(s.hyper.ptr, from, ptr, n * d.w * 4)?;
                 if taken.is_some() {
                     c.sync()?;
@@ -6346,6 +6523,7 @@ impl Seg {
                 k.head_rows(head, lm, n, ids)?
             }
             Out::None => c.sync()?,
+            Out::Pipe => c.record_event(*done_ev)?,
         }
         k.lap(9)?;
         if hold {
@@ -6391,8 +6569,8 @@ impl Seg {
     /// and the histories move on by `m` tokens, and the logits of row `m - 1`
     /// come back. `Ok(false)`: the window is too long for a partial settle
     /// (nothing changed; run the `m` tokens again with `forward`).
-    fn settle(&mut self, m: usize, logits: Option<&mut Vec<f32>>) -> Res<bool> {
-        let Self { k, layers: lws, head, lm, pending, pos, mtp, .. } = self;
+    fn settle(&mut self, m: usize, logits: Option<&mut Vec<f32>>, sync: bool) -> Res<bool> {
+        let Self { k, layers: lws, head, lm, pending, pos, mtp, logits_pin, .. } = self;
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
         let Some((pos0, n)) = pending.take() else {
@@ -6401,12 +6579,18 @@ impl Seg {
         if m == 0 || m > n || pos0 != *pos {
             return Err(format!("qwen4 cuda: settle {m} of {n} rows at {pos0} (state at {})", *pos));
         }
-        let _st = c.st.lock().unwrap();
-        c.current()?;
         let part = m < n;
         if part && n > k.tape {
             return Ok(false);
         }
+        let fast_accept = !part && logits.is_none() && mtp.is_none() && !sync;
+        let _st = if fast_accept {
+            None
+        } else {
+            let st = c.st.lock().unwrap();
+            c.current()?;
+            Some(st)
+        };
         for lw in lws.iter_mut() {
             if let Mix::Gdn(g) = &mut lw.mix
                 && g.dirty
@@ -6442,16 +6626,29 @@ impl Seg {
         // the logits of row m - 1 (the segment with the head)
         match logits {
             Some(logits) if n <= SMALL_ROWS => {
-                logits.clear();
-                logits.resize(d.vocab, 0.0);
-                unsafe { cu::memcpy_dtoh_async(logits.as_mut_slice(), s.out.ptr + ((m - 1) * d.vocab * 4) as u64, c.stream) }.map_err(derr)?;
-                c.sync()?;
+                let src = s.out.ptr + ((m - 1) * d.vocab * 4) as u64;
+                if let Some(pin) = logits_pin.as_ref().filter(|p| p.len >= d.vocab * 4) {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(pin.ptr as *mut f32, d.vocab) };
+                    unsafe { cu::memcpy_dtoh_async(dst, src, c.stream) }.map_err(derr)?;
+                    c.sync()?;
+                    logits.clear();
+                    logits.extend_from_slice(dst);
+                } else {
+                    logits.clear();
+                    logits.resize(d.vocab, 0.0);
+                    unsafe { cu::memcpy_dtoh_async(logits.as_mut_slice(), src, c.stream) }.map_err(derr)?;
+                    c.sync()?;
+                }
             }
             Some(logits) => {
                 let (head, lm) = head.as_ref().zip(lm.as_ref()).ok_or_else(|| "qwen4 cuda: this card does not hold the model's head".to_string())?;
                 k.head(head, lm, m, logits)?;
             }
-            None => c.sync()?,
+            None => {
+                if sync {
+                    c.sync()?;
+                }
+            }
         }
         *pos = pos0 + m;
         if let Some(h) = mtp.as_mut() {

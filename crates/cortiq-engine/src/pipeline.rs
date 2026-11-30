@@ -9045,10 +9045,15 @@ impl Pipeline {
                 && next_pos > 0
                 && std::env::var("CMF_QWEN_MTP").as_deref() != Ok("0")
             {
+                let ignore_eos = self.ignore_eos;
+                let tok = &self.tokenizer;
+                let pool = self.pool.as_deref();
+                let inv_freq = &self.inv_freq;
                 let r = match &mut self.qwen4_exp {
                     Some(b) => {
                         // a copy frame drafts no further than the request goes
                         b.3.set_draft_budget(max_tokens - generated - 1);
+                        let is_stop = |id: u32| !ignore_eos && tok.is_eos(id);
                         crate::qwen4_exp::spec_round(
                             &b.0,
                             &b.1,
@@ -9056,8 +9061,9 @@ impl Pipeline {
                             &mut b.3,
                             next_pos,
                             &all_ids,
-                            &self.inv_freq,
-                            self.pool.as_deref(),
+                            inv_freq,
+                            pool,
+                            &is_stop,
                         )
                     }
                     None => None,
@@ -9645,7 +9651,11 @@ impl Pipeline {
         let consumed = std::mem::take(&mut all_ids);
         if dyn_switched {
             self.clear_sequence_state();
-        } else if cancelled || mimo_spec || prompt_rows.is_some() {
+        } else if cancelled
+            || mimo_spec
+            || prompt_rows.is_some()
+            || self.qwen4_exp.as_ref().is_some_and(|b| crate::qwen4_exp::position(&b.3) != forwarded)
+        {
             self.clear_history();
         } else {
             self.record_consumed_prefix(&consumed[..forwarded.min(consumed.len())], reuse_from);
