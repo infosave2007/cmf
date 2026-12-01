@@ -436,6 +436,8 @@ cortiq run minicpm-ocr-1.0-q8_2f.cmf --image page.png --prompt "Text Recognition
 механизмы обучения моделей.
 
 Как она собрана и что измеряет каждая проверка: [docs/EMBRYO_CHAT.ru.md](docs/EMBRYO_CHAT.ru.md).
+Обучение генома Embryo на 12-гигабайтной GeForce с динамикой большего батча:
+[docs/EMBRYO_TRAINER_12GB.ru.md](docs/EMBRYO_TRAINER_12GB.ru.md).
 
 ## Clover-35B-A3B-Preview декодирует каузально (0.8.52)
 

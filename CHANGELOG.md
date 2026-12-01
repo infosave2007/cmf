@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Embryo trainer on a 12 GB card: `cortiq-embryo birth --accum K` runs each step as K micro-batches of
+  `batch / K` rows and one AdamW step, with the batch's dynamics (the gradient summed in place and weighted by
+  valid targets, a carry set per micro-batch, router descriptors and subspace covariances pooled over the step).
+  `CMF_CUDA_LANES=N` puts the routed experts' GEMMs on N side CUDA streams; `CMF_CUDA_BAND_SPLIT=1` splits the
+  anchor's banded GEMMs over each KV group's band; `CMF_CUDA_DYN_TAIL=0` skips clearing expert rows past their
+  count (all three keep the bits). RTX 3060 12 GB: the 340M at B8 × T1024 did not fit, B1 ran 4 950 tok/s;
+  B1 × 8 accumulated with bf16 GEMMs and 4 lanes runs 7 940 tok/s. The 56M: 25 500 → 36 400 tok/s.
+  See [docs/EMBRYO_TRAINER_12GB.md](docs/EMBRYO_TRAINER_12GB.md).
+
+### Fixed
+- Embryo trainer (CUDA and Vulkan): `moe_center` read an expert's row count from the wrong buffer, so the
+  subspace refresh every 200 steps took up to 63 stale rows an expert into its covariance. Metal was right.
+
 ## [0.9.23] — 2026-12-01
 
 ### Added

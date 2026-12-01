@@ -1116,6 +1116,12 @@ enum Sub {
         /// extra held-out shards reported at every eval, `name=path` (repeatable)
         #[arg(long)]
         val_extra: Vec<String>,
+        /// gradient accumulation: every step of --batch rows runs as K
+        /// micro-batches of batch/K rows (one optimizer step over their summed
+        /// gradient, each carried stream keeps its own state), so a card that
+        /// cannot hold --batch rows trains with the same batch
+        #[arg(long, default_value_t = 1)]
+        accum: usize,
     },
 }
 
@@ -2753,6 +2759,7 @@ fn main() {
             schedule_from,
             dropless,
             val_extra,
+            accum,
         } => {
             #[cfg(any(target_os = "macos", feature = "vulkan"))]
             cortiq_embryo::cli::birth(cortiq_embryo::cli::BirthArgs {
@@ -2816,6 +2823,7 @@ fn main() {
                 schedule_from,
                 dropless,
                 val_extra,
+                accum,
             });
             #[cfg(not(any(target_os = "macos", feature = "vulkan")))]
             {
@@ -2873,6 +2881,7 @@ fn main() {
                     schedule_from,
                     dropless,
                     val_extra,
+                    accum,
                     seed,
                 );
                 eprintln!("needs Metal (macOS)");

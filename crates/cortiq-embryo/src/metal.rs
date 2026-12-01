@@ -308,6 +308,11 @@ unsafe impl Send for GBuf {}
 unsafe impl Sync for GBuf {}
 
 impl GBuf {
+    /// A second handle on the same device memory (no copy).
+    pub fn share(&self) -> GBuf {
+        GBuf { buf: self.buf.clone(), len: self.len }
+    }
+
     pub fn zeros(c: &Ctx, len: usize) -> GBuf {
         let bytes = (len.max(1) * 4) as u64;
         let buf = c
@@ -393,6 +398,9 @@ impl<'a> Cmd<'a> {
     pub fn set_hk_carry(&self, on: bool) {
         self.hk_carry.set(on);
     }
+    /// The CUDA backend's concurrent GEMM lanes (`vulkan::Cmd::set_lane`);
+    /// one queue here.
+    pub fn set_lane(&self, _lane: u8) {}
     pub fn new(c: &'a Ctx) -> Cmd<'a> {
         let cb = c.queue.new_command_buffer().to_owned();
         let enc = cb.new_compute_command_encoder().to_owned();
@@ -3012,6 +3020,30 @@ impl<'a> Cmd<'a> {
         blocks: usize,
     ) {
         self.softmax_bwd_blocks_ld(p, p_off, dp, dp_off, t, t, blocks)
+    }
+
+    /// The anchor's softmax backward told the forward's band (the CUDA
+    /// trainer reads only the band there); here the full-row form.
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_bwd_band(
+        &self,
+        p: &GBuf,
+        p_off: usize,
+        dp: &GBuf,
+        dp_off: usize,
+        t: usize,
+        ld: usize,
+        blocks: usize,
+        _sink: usize,
+        _sink_pad: usize,
+        _carry_pad: usize,
+        _window: usize,
+        _wide_window: usize,
+        _wide_mask: u32,
+        _group: usize,
+        _bps: usize,
+    ) {
+        self.softmax_bwd_blocks_ld(p, p_off, dp, dp_off, t, ld, blocks)
     }
 
     /// `softmax_bwd_blocks` over `[t, ld]` blocks (row stride `ld`): the

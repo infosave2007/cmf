@@ -28,6 +28,9 @@ struct OpRec {
     /// (`gemm64`, a separate pipeline of the same module), 2/3 = the GDN
     /// mixer scan entries (`gdn_fwd` / `gdn_bwd`, 128-lane workgroups).
     entry: u32,
+    /// The concurrent lane of a cuBLAS GEMM (`Cmd::set_lane`; 0 = in order).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    lane: u8,
 }
 
 #[derive(Clone)]
@@ -509,6 +512,11 @@ impl GBuf {
         self.len
     }
 
+    /// A second handle on the same device memory (no copy).
+    pub fn share(&self) -> GBuf {
+        GBuf { buf: self.buf.clone(), len: self.len }
+    }
+
     pub fn zeros(c: &Ctx, len: usize) -> GBuf {
         let inner = new_buf(&c.inner, len, None);
         GBuf {
@@ -627,6 +635,8 @@ pub struct Cmd<'a> {
     hk_carry: std::cell::Cell<bool>,
     /// The split-K partial buffer this stream borrowed from the pool.
     splitk: RefCell<Option<(RawBuf, usize)>>,
+    /// The lane of the operations recorded now (`set_lane`).
+    lane: std::cell::Cell<u8>,
 }
 
 impl<'a> Cmd<'a> {
@@ -636,11 +646,22 @@ impl<'a> Cmd<'a> {
             ops: RefCell::new(Vec::new()),
             hk_carry: std::cell::Cell::new(false),
             splitk: RefCell::new(None),
+            lane: std::cell::Cell::new(0),
         }
     }
     /// Same contract as the Metal `Cmd::set_hk_carry`.
     pub fn set_hk_carry(&self, on: bool) {
         self.hk_carry.set(on);
+    }
+    /// The operations recorded from here on are independent of every other
+    /// lane's since the last lane-0 operation (e.g. one routed expert's GEMMs
+    /// each): on CUDA with `CMF_CUDA_LANES=N` a plain cuBLAS GEMM of lane
+    /// `l > 0` runs on side stream `(l − 1) % N` (forked from and joined back
+    /// into the stream at the next lane-0 operation), the same GEMM on the
+    /// same data, so the same bits; everything else runs in order. 0 = in
+    /// order (the default; set it back after a group).
+    pub fn set_lane(&self, lane: u8) {
+        self.lane.set(lane);
     }
 
     fn rec(&self, op: u32, slots: &[(&GBuf, usize)], mut p: Vec<u32>, n: usize) {
@@ -661,6 +682,7 @@ impl<'a> Cmd<'a> {
             params: p,
             groups,
             entry,
+            lane: self.lane.get(),
         });
     }
 
@@ -1638,6 +1660,54 @@ impl<'a> Cmd<'a> {
         p[4] = dpoff as u32;
         p[5] = ld as u32;
         // one 256-lane workgroup per row (entry 10)
+        p[PARAM_WORDS - 2] = 10;
+        self.rec(OP_SOFTMAX_BWD, &[(pb, 0), (dp, 1)], p, blocks * t * 256)
+    }
+    /// The anchor's softmax backward (`softmax_bwd_blocks_ld` over `[t, ld]`
+    /// rows) told the band of the forward (`banded_softmax_groups`'s
+    /// parameters, the carried block taken whole): with
+    /// `CMF_CUDA_BAND_SPLIT=1` a row reads P and dP only on the band, where
+    /// P can be non-zero (the split banded GEMMs leave dP unwritten off it),
+    /// in each lane's order of the full-row form, and writes dS = 0 off it.
+    /// Otherwise the full-row form.
+    #[allow(clippy::too_many_arguments)]
+    pub fn softmax_bwd_band(
+        &self,
+        pb: &GBuf,
+        poff: usize,
+        dp: &GBuf,
+        dpoff: usize,
+        t: usize,
+        ld: usize,
+        blocks: usize,
+        sink: usize,
+        sink_pad: usize,
+        carry_pad: usize,
+        window: usize,
+        wide_window: usize,
+        wide_mask: u32,
+        group: usize,
+        bps: usize,
+    ) {
+        if !band_split_on() {
+            return self.softmax_bwd_blocks_ld(pb, poff, dp, dpoff, t, ld, blocks);
+        }
+        assert!(ld == sink_pad + carry_pad + t && sink <= sink_pad);
+        let mut p = vec![0; PARAM_WORDS];
+        p[1] = t as u32;
+        p[2] = blocks as u32;
+        p[3] = poff as u32;
+        p[4] = dpoff as u32;
+        p[5] = ld as u32;
+        p[6] = 2;
+        p[7] = sink as u32;
+        p[8] = sink_pad as u32;
+        p[9] = carry_pad as u32;
+        p[10] = window as u32;
+        p[11] = bps.max(1) as u32;
+        p[12] = wide_window as u32;
+        p[13] = wide_mask;
+        p[14] = group.max(1) as u32;
         p[PARAM_WORDS - 2] = 10;
         self.rec(OP_SOFTMAX_BWD, &[(pb, 0), (dp, 1)], p, blocks * t * 256)
     }
@@ -2938,6 +3008,12 @@ impl<'a> Cmd<'a> {
         p[6] = ioff as u32;
         self.rec(OP_MOE_INDIRECT, &[(count, 0), (indir, 1)], p, e);
     }
+    /// Each expert's gathered rows minus its μ into `out` ([E, cap, H]); the
+    /// slots past min(count, cap) are zero, so a GEMM over the rounded-up
+    /// count sums the routed rows only. (Until 1.12 the WGSL read the count
+    /// from μ's words instead of `count`: every slot was centred and the
+    /// descriptor covariance took up to 63 stale rows an expert; Metal's
+    /// kernel was right.)
     pub fn moe_center(
         &self,
         r: &RouteDims,
@@ -3801,6 +3877,14 @@ use wgpu::util::DeviceExt;
 pub enum Op {
     N,
     T,
+}
+
+/// `CMF_CUDA_BAND_SPLIT=1` (read once): the CUDA trainer splits the anchor's
+/// banded GEMMs into row blocks over the band, so the softmax backward reads
+/// dP only where P is non-zero.
+pub(crate) fn band_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_CUDA_BAND_SPLIT").as_deref() == Ok("1"))
 }
 
 /// Band hint of the bounded anchor (same contract as the Metal
@@ -4767,15 +4851,24 @@ fn band_softmax_rows(@builtin(local_invocation_id) lidv: vec3<u32>, @builtin(wor
  var w=U(7u);if(((U(11u)>>((block%bps)/max(U(12u),1u)))&1u)!=0u){w=U(10u);}
  let base=U(3u)+block*t*ld+row*ld;let cb=sp+cp;let jmax=cb+row+1u;var lo=cb;if(w>0u && row+1u>w){lo=cb+row+1u-w;}
  var clo=cb;var cvalid=0u;if(cp>0u){cvalid=BU(block/bps);}if(cvalid!=0u){var back=cp;if(w>0u){back=w-1u;}if(back>row){let span=back-row;if(span>=cp){clo=sp;}else{clo=cb-span;}}clo=max(clo,cb-min(cvalid,cp));}
+ // the band's three ranges in ascending order, each lane on its own columns
+ // q ≡ lid (mod 256): the order of a loop over the whole row that skips the rest
  var mx=-3.4e38;
- for(var q=lid;q<ld;q=q+256u){ if((q<sk)||(q>=clo && q<cb)||(q>=lo && q<jmax)){mx=max(mx,AF(base+q));} }
+ for(var rr=0u;rr<3u;rr=rr+1u){
+   var ra=0u;var re=sk;if(rr==1u){ra=clo;re=cb;}if(rr==2u){ra=lo;re=jmax;}
+   for(var q=ra+(lid+256u-ra%256u)%256u;q<re;q=q+256u){mx=max(mx,AF(base+q));}
+ }
  smx[lid]=mx; let gmx=smx_max(lid);
  var den=0.0;
- for(var q=lid;q<ld;q=q+256u){ if((q<sk)||(q>=clo && q<cb)||(q>=lo && q<jmax)){den=den+safe_exp(AF(base+q)-gmx);} }
+ for(var rr=0u;rr<3u;rr=rr+1u){
+   var ra=0u;var re=sk;if(rr==1u){ra=clo;re=cb;}if(rr==2u){ra=lo;re=jmax;}
+   for(var q=ra+(lid+256u-ra%256u)%256u;q<re;q=q+256u){den=den+safe_exp(AF(base+q)-gmx);}
+ }
  smx[lid]=den; let gden=smx_sum(lid);
  for(var q=lid;q<ld;q=q+256u){
-   let ok=(q<sk)||(q>=clo && q<cb)||(q>=lo && q<jmax);
-   a[base+q]=WF(select(0.0,safe_exp(AF(base+q)-gmx)/gden,ok));
+   var o=0.0;
+   if((q<sk)||(q>=clo && q<cb)||(q>=lo && q<jmax)){o=safe_exp(AF(base+q)-gmx)/gden;}
+   a[base+q]=WF(o);
  }
 }
 @compute @workgroup_size(256)
@@ -4784,6 +4877,25 @@ fn softmax_bwd_rows(@builtin(local_invocation_id) lidv: vec3<u32>, @builtin(work
  if(zrow>=U(1u)*U(2u)){return;}
  let t=U(1u);let ld=U(5u);let block=zrow/t;let row=zrow%t;let pb=U(3u)+block*t*ld+row*ld;let db=U(4u)+block*t*ld+row*ld;
  var dot=0.0;
+ if(U(6u)==2u){
+   // the band of `band_softmax_rows` (the carried block whole): P = 0 off it
+   let sk=U(7u);let sp=U(8u);let cp=U(9u);let bps=U(11u);
+   var w=U(10u);if(((U(13u)>>((block%bps)/U(14u)))&1u)!=0u){w=U(12u);}
+   let cb=sp+cp;let jmax=cb+row+1u;var lo=cb;if(w>0u && row+1u>w){lo=cb+row+1u-w;}
+   var clo=cb;if(cp>0u){var back=cp;if(w>0u){back=w-1u;}if(back>row){let span=back-row;if(span>=cp){clo=sp;}else{clo=cb-span;}}}
+   // the three ranges in ascending order, each lane on its own columns q ≡ lid (mod 256)
+   for(var rr=0u;rr<3u;rr=rr+1u){
+     var a=0u;var e=sk;if(rr==1u){a=clo;e=cb;}if(rr==2u){a=lo;e=jmax;}
+     for(var q=a+(lid+256u-a%256u)%256u;q<e;q=q+256u){dot=dot+AF(pb+q)*BF(db+q);}
+   }
+   smx[lid]=dot; let gdot=smx_sum(lid);
+   for(var q=lid;q<ld;q=q+256u){
+     var o=0.0;
+     if((q<sk)||(q>=clo && q<cb)||(q>=lo && q<jmax)){o=AF(pb+q)*(BF(db+q)-gdot);}
+     b[db+q]=WF(o);
+   }
+   return;
+ }
  for(var q=lid;q<ld;q=q+256u){dot=dot+AF(pb+q)*BF(db+q);}
  smx[lid]=dot; let gdot=smx_sum(lid);
  for(var q=lid;q<ld;q=q+256u){b[db+q]=WF(AF(pb+q)*(BF(db+q)-gdot));}
@@ -5116,7 +5228,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
  // the count, emitted mt=0 for every expert, and silently skipped all routed
  // expert GEMMs on Vulkan.
  if(op==46u){if(z>=U(1u)){return;}let who=z;let ee=U(1u);let cap=U(2u);let n1=U(3u);let n2=U(4u);let co=U(5u);let io=U(6u);let cnt=min(AU(co+who),cap);let mt=(cnt+63u)/64u;b[(io+who*3u)+0u]=n1/64u;b[(io+who*3u)+1u]=mt;b[(io+who*3u)+2u]=1u;b[(io+ee*3u+who*3u)+0u]=n2/64u;b[(io+ee*3u+who*3u)+1u]=mt;b[(io+ee*3u+who*3u)+2u]=1u;return;}
- if(op==47u){if(z>=U(1u)*U(2u)*U(3u)){return;}let es=z/(U(2u)*U(3u));let rem=z%(U(2u)*U(3u));let slot=rem/U(2u);let col=rem%U(2u);let n=min(BU(U(5u)+es),U(3u));let src=(es*U(3u)+slot)*U(2u)+col;if(slot<n){d[src]=WF(AF(src)-BF(U(4u)+es*U(2u)+col));}else{d[src]=0u;}return;}
+ if(op==47u){if(z>=U(1u)*U(2u)*U(3u)){return;}let es=z/(U(2u)*U(3u));let rem=z%(U(2u)*U(3u));let slot=rem/U(2u);let col=rem%U(2u);let n=min(CU(U(5u)+es),U(3u));let src=(es*U(3u)+slot)*U(2u)+col;if(slot<n){d[src]=WF(AF(src)-BF(U(4u)+es*U(2u)+col));}else{d[src]=0u;}return;}
 }
 "#;
 
