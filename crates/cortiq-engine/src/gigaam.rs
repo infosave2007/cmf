@@ -688,11 +688,12 @@ fn attention_host(qh: &[f32], kh: &[f32], vh: &[f32], heads: usize, t: usize, sc
     let op = ops::Shared(out.as_mut_ptr());
     // A task is a head's block of queries: its scores (`QB` × the segment) stay in the
     // second-level cache between the two products, and short heads still fill the pool.
-    const QB: usize = 96;
-    let blocks = t.div_ceil(QB);
+    // On macOS Accelerate takes a whole head in one call, as it always did.
+    let qb = if cfg!(target_os = "macos") { t.max(1) } else { 96 };
+    let blocks = t.div_ceil(qb);
     let one = |task: usize, scores: &mut Vec<f32>, ctx: &mut Vec<f32>| {
-        let (h, qb) = (task / blocks, task % blocks);
-        let (i0, i1) = (qb * QB, ((qb + 1) * QB).min(t));
+        let h = task / blocks;
+        let (i0, i1) = (task % blocks * qb, ((task % blocks + 1) * qb).min(t));
         let m = i1 - i0;
         let plane = h * t * QDIM..(h + 1) * t * QDIM;
         scores.resize(m * t, 0.0);
