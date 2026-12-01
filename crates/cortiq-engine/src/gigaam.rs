@@ -21,6 +21,7 @@
 //! float GEMM.
 
 mod decode;
+mod int8;
 mod ops;
 pub mod vad;
 
@@ -92,6 +93,8 @@ pub(crate) struct Lin {
     bias: Vec<f32>,
     /// the tensor as the device paths take it (built on first use)
     dev: OnceLock<Option<QTensor>>,
+    /// an eight-bit weight repacked for the int8 product (x86 with AVX-512 VNNI; built on first use)
+    int8: OnceLock<int8::Packed>,
 }
 
 impl Lin {
@@ -139,7 +142,7 @@ impl Lin {
         if !bias.is_empty() && bias.len() != rows {
             return Err(format!("{weight}: bias of {} for {rows} rows", bias.len()));
         }
-        let mut lin = Self { model: m.clone(), idx, rows, cols, host, bias, dev: OnceLock::new() };
+        let mut lin = Self { model: m.clone(), idx, rows, cols, host, bias, dev: OnceLock::new(), int8: OnceLock::new() };
         if matches!(lin.host, HostW::Rows) && lin.qtensor().is_none() {
             return Err(format!("{weight}: codec {:?} is not supported here", e.dtype));
         }
@@ -185,15 +188,27 @@ impl Lin {
             && n * self.rows * self.cols >= ex.gpu_min_macs
             && self.qtensor().is_some_and(|q| q.device_matmat(x, n, &mut y));
         if !on_device {
-            let w = match &self.host {
-                HostW::Dense(d) => ops::Weight::Dense(d),
-                HostW::Q8 { row_scale, col_field } => {
-                    let e = &self.model.tensors[self.idx];
-                    ops::Weight::Q8 { codes: &self.model.entry_bytes(e)[..self.rows * self.cols], row_scale, col_field }
+            match &self.host {
+                // x86 with AVX-512 VNNI: int8 × int8, the input rows quantized on the fly
+                HostW::Q8 { row_scale, col_field } if int8::available() => {
+                    let packed = self.int8.get_or_init(|| {
+                        let e = &self.model.tensors[self.idx];
+                        int8::pack(&self.model.entry_bytes(e)[..self.rows * self.cols], row_scale, self.rows, self.cols, ex.pool)
+                    });
+                    int8::matmul(packed, col_field, x, n, &mut y, ex.pool);
                 }
-                HostW::Rows => ops::Weight::Rows(self.qtensor().expect("checked at load")),
-            };
-            ops::matmul(&w, self.rows, self.cols, x, n, &mut y, ex.pool);
+                host => {
+                    let w = match host {
+                        HostW::Dense(d) => ops::Weight::Dense(d),
+                        HostW::Q8 { row_scale, col_field } => {
+                            let e = &self.model.tensors[self.idx];
+                            ops::Weight::Q8 { codes: &self.model.entry_bytes(e)[..self.rows * self.cols], row_scale, col_field }
+                        }
+                        HostW::Rows => ops::Weight::Rows(self.qtensor().expect("checked at load")),
+                    };
+                    ops::matmul(&w, self.rows, self.cols, x, n, &mut y, ex.pool);
+                }
+            }
         }
         if let Some(t0) = t0 {
             ex.add(if on_device { Slot::GemmDev } else { Slot::GemmHost }, t0);

@@ -16,6 +16,11 @@ pub(super) struct Shared<T>(pub *mut T);
 unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
 impl<T> Shared<T> {
+    /// The pointer (a method, so a closure captures the `Sync` wrapper, not the raw field).
+    pub(super) fn ptr(&self) -> *mut T {
+        self.0
+    }
+
     /// # Safety
     /// The caller guarantees `[at, at + len)` is in bounds and that no other
     /// thread touches it for the life of the slice.
