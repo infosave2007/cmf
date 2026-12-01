@@ -686,24 +686,32 @@ fn rotate(x: &[f32], cos: &[f32], sin: &[f32], dst: &mut [f32]) {
 fn attention_host(qh: &[f32], kh: &[f32], vh: &[f32], heads: usize, t: usize, scale: f32, out: &mut [f32], pool: Option<&Pool>) {
     let hw = heads * QDIM;
     let op = ops::Shared(out.as_mut_ptr());
-    let one = |h: usize, scores: &mut Vec<f32>, ctx: &mut Vec<f32>| {
+    // A task is a head's block of queries: its scores (`QB` × the segment) stay in the
+    // second-level cache between the two products, and short heads still fill the pool.
+    const QB: usize = 96;
+    let blocks = t.div_ceil(QB);
+    let one = |task: usize, scores: &mut Vec<f32>, ctx: &mut Vec<f32>| {
+        let (h, qb) = (task / blocks, task % blocks);
+        let (i0, i1) = (qb * QB, ((qb + 1) * QB).min(t));
+        let m = i1 - i0;
         let plane = h * t * QDIM..(h + 1) * t * QDIM;
-        scores.resize(t * t, 0.0);
-        ctx.resize(t * QDIM, 0.0);
-        ops::gemm_nt(&qh[plane.clone()], &kh[plane.clone()], scores, t, t, QDIM, None);
-        for row in scores.chunks_exact_mut(t) {
+        scores.resize(m * t, 0.0);
+        ctx.resize(m * QDIM, 0.0);
+        let q = &qh[h * t * QDIM + i0 * QDIM..h * t * QDIM + i1 * QDIM];
+        ops::gemm_nt(q, &kh[plane.clone()], &mut scores[..m * t], m, t, QDIM, None);
+        for row in scores[..m * t].chunks_exact_mut(t) {
             ops::softmax_scaled(row, scale);
         }
-        ops::gemm_nn(scores, &vh[plane], ctx, t, QDIM, t, None);
-        for i in 0..t {
-            // SAFETY: the head's columns of every row belong to this head alone.
-            unsafe { op.slice(i * hw + h * QDIM, QDIM) }.copy_from_slice(&ctx[i * QDIM..(i + 1) * QDIM]);
+        ops::gemm_nn(&scores[..m * t], &vh[plane], &mut ctx[..m * QDIM], m, QDIM, t, None);
+        for i in 0..m {
+            // SAFETY: the head's columns of rows i0..i1 belong to this task alone.
+            unsafe { op.slice((i0 + i) * hw + h * QDIM, QDIM) }.copy_from_slice(&ctx[i * QDIM..(i + 1) * QDIM]);
         }
     };
-    ops::par(pool, heads, 2, &|a, b| {
+    ops::par(pool, heads * blocks, 2, &|a, b| {
         let (mut scores, mut ctx) = (Vec::new(), Vec::new());
-        for h in a..b {
-            one(h, &mut scores, &mut ctx);
+        for task in a..b {
+            one(task, &mut scores, &mut ctx);
         }
     });
 }
@@ -1502,7 +1510,12 @@ mod tests {
 
     #[test]
     fn host_attention_is_softmax_weighted_values() {
-        let (heads, t) = (2usize, 5usize);
+        for (heads, t) in [(2usize, 5usize), (3, 211)] {
+            host_attention_case(heads, t);
+        }
+    }
+
+    fn host_attention_case(heads: usize, t: usize) {
         let fill = |seed: usize| -> Vec<f32> { (0..heads * t * QDIM).map(|i| (((i * 7 + seed * 13) % 23) as f32 - 11.0) * 0.05).collect() };
         let (q, k, v) = (fill(1), fill(2), fill(3));
         let scale = (QDIM as f32).powf(-0.5);
