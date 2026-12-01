@@ -686,33 +686,24 @@ fn rotate(x: &[f32], cos: &[f32], sin: &[f32], dst: &mut [f32]) {
 fn attention_host(qh: &[f32], kh: &[f32], vh: &[f32], heads: usize, t: usize, scale: f32, out: &mut [f32], pool: Option<&Pool>) {
     let hw = heads * QDIM;
     let op = ops::Shared(out.as_mut_ptr());
-    // A task is a head's block of queries: its scores (`QB` × the segment) stay in the
-    // second-level cache between the two products, and short heads still fill the pool.
-    // On macOS Accelerate takes a whole head in one call, as it always did.
-    let qb = if cfg!(target_os = "macos") { t.max(1) } else { 96 };
-    let blocks = t.div_ceil(qb);
-    let one = |task: usize, scores: &mut Vec<f32>, ctx: &mut Vec<f32>| {
-        let h = task / blocks;
-        let (i0, i1) = (task % blocks * qb, ((task % blocks + 1) * qb).min(t));
-        let m = i1 - i0;
+    let one = |h: usize, scores: &mut Vec<f32>, ctx: &mut Vec<f32>| {
         let plane = h * t * QDIM..(h + 1) * t * QDIM;
-        scores.resize(m * t, 0.0);
-        ctx.resize(m * QDIM, 0.0);
-        let q = &qh[h * t * QDIM + i0 * QDIM..h * t * QDIM + i1 * QDIM];
-        ops::gemm_nt(q, &kh[plane.clone()], &mut scores[..m * t], m, t, QDIM, None);
-        for row in scores[..m * t].chunks_exact_mut(t) {
+        scores.resize(t * t, 0.0);
+        ctx.resize(t * QDIM, 0.0);
+        ops::gemm_nt(&qh[plane.clone()], &kh[plane.clone()], scores, t, t, QDIM, None);
+        for row in scores.chunks_exact_mut(t) {
             ops::softmax_scaled(row, scale);
         }
-        ops::gemm_nn(&scores[..m * t], &vh[plane], &mut ctx[..m * QDIM], m, QDIM, t, None);
-        for i in 0..m {
-            // SAFETY: the head's columns of rows i0..i1 belong to this task alone.
-            unsafe { op.slice((i0 + i) * hw + h * QDIM, QDIM) }.copy_from_slice(&ctx[i * QDIM..(i + 1) * QDIM]);
+        ops::gemm_nn(scores, &vh[plane], ctx, t, QDIM, t, None);
+        for i in 0..t {
+            // SAFETY: the head's columns of every row belong to this head alone.
+            unsafe { op.slice(i * hw + h * QDIM, QDIM) }.copy_from_slice(&ctx[i * QDIM..(i + 1) * QDIM]);
         }
     };
-    ops::par(pool, heads * blocks, 2, &|a, b| {
+    ops::par(pool, heads, 2, &|a, b| {
         let (mut scores, mut ctx) = (Vec::new(), Vec::new());
-        for task in a..b {
-            one(task, &mut scores, &mut ctx);
+        for h in a..b {
+            one(h, &mut scores, &mut ctx);
         }
     });
 }
