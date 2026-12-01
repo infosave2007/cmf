@@ -14,6 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MiniCPM5-2B q2tp, 32 steps on a MacBook: perplexity 28.431 → 23.955; on the channel-scale recipe 26.426 → 23.214.
   See [docs/GENESIS.md](docs/GENESIS.md).
 
+### Changed
+- GigaAM on an x86 CPU with AVX-512 VNNI ([#206](https://github.com/infosave2007/cmf/issues/206)): the encoder's
+  eight-bit products run as int8 × int8 (`vpdpbusd`). The weights keep their codes, repacked once into blocks of 16
+  rows; every frame is quantized on the fly to unsigned 8 bits with its own scale and zero point, the column field
+  folded in first. Xeon (Cascade Lake, 12 threads), RNN-T q8_2f: products of a 4 s clip 189 → 39 ms, of 300 s
+  7.7 → 1.7 s; the whole request 0.24 → 0.10 s and 12.2 → 5.6 s. Word error rate against the float path, same
+  clips (Golos Farfield 1 916, Russian LibriSpeech 1 352): RNN-T 4.93 → 4.89 and 4.29 → 4.30, CTC 5.29 → 5.18 and
+  4.64 → 4.76. `CMF_GIGAAM_INT8=0` keeps the float path; other CPUs are unchanged.
+- GigaAM host attention: the softmax's maximum and sum run in eight lanes, so a row's exponentials vectorize (they
+  were scalar). 300 s on the same Xeon: attention 1.77 → 1.12 s.
+
 ### Fixed
 - `cortiq` runs its command on a thread with a 64 MB stack; the main thread only starts it and waits. An
   unoptimized build's command dispatch took about 8 MB of stack, the whole main-thread limit: on macOS one more
