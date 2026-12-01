@@ -285,7 +285,7 @@ def emit(lang):
             "vulkan": ("### Vulkan · NVIDIA L4", "Stand: the same NVIDIA L4 (24 GB), over Vulkan (the default backend off macOS).", "The files on Vulkan"),
             "metal": ("### Metal · MacBook Air M4", "Stand: MacBook Air M4 (24 GB), fanless, Metal (the default backend on macOS). The encoder runs on the GPU; memory is the process's (the Mac's memory is shared with the GPU).", "The files on Metal"),
             "cpu_m4": ("### CPU · MacBook Air M4", "Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`): Accelerate's matrix units do the products.", "The files on the M4's CPU"),
-            "cpu": ("### CPU · Xeon, 12 vCPU", "Stand: the L4 instance's host, Intel Xeon 2.2 GHz, 12 vCPU, no GPU (`CMF_GPU=0`).", "The files on a server CPU"),
+            "cpu": ("### CPU · Xeon, 12 vCPU", "Stand: the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`). With AVX-512 VNNI the eight-bit products run as int8 × int8, every frame quantized to 8 bits on the fly.", "The files on a server CPU"),
         }
         for stand in STANDS:
             tbl = speed_table(lang, stand, T)
@@ -325,6 +325,7 @@ def emit(lang):
         P("| `CMF_CUDA_PREC=exact` | plain float32 products on CUDA instead of TF32: the CPU's transcript, character for character, at about half the encoder speed |")
         P("| `CMF_GIGAAM_GEMM=f32` | the same on Vulkan |")
         P("| `CMF_GIGAAM_DENSE=1` | CPU: keep float copies of the weights (about 0.95 GB) — a short clip then pays no unpacking |")
+        P("| `CMF_GIGAAM_INT8=0` | x86 with AVX-512 VNNI: the float products instead of int8 × int8 (word error rate within 0.12 points either way) |")
         P("| `CMF_THREADS=N` | CPU threads |")
         P("")
         P("## Accuracy\n")
@@ -396,7 +397,7 @@ def emit(lang):
             "vulkan": ("**Vulkan · NVIDIA L4**", "Стенд: та же NVIDIA L4 (24 ГБ), Vulkan (бэкенд по умолчанию вне macOS)."),
             "metal": ("**Metal · MacBook Air M4**", "Стенд: MacBook Air M4 (24 ГБ), без вентилятора, Metal (бэкенд по умолчанию на macOS). Энкодер считается на GPU; память — всего процесса (память Mac общая с GPU)."),
             "cpu_m4": ("**CPU · MacBook Air M4**", "Стенд: MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`): произведения считают матричные блоки Accelerate."),
-            "cpu": ("**CPU · Xeon, 12 vCPU**", "Стенд: хост инстанса с L4, Intel Xeon 2,2 ГГц, 12 vCPU, без GPU (`CMF_GPU=0`)."),
+            "cpu": ("**CPU · Xeon, 12 vCPU**", "Стенд: хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`). С AVX-512 VNNI 8-битные произведения идут как int8 × int8, каждый кадр квантуется в 8 бит на лету."),
         }
         for stand in STANDS:
             tbl = speed_table(lang, stand, T)
@@ -430,7 +431,7 @@ def emit(lang):
         P("Настройки: `CMF_GPU=cuda` / `1` / `0` — бэкенд CUDA / GPU по умолчанию (Vulkan, Metal) / CPU;")
         P("`CMF_CUDA_PREC=exact` (на Vulkan `CMF_GIGAAM_GEMM=f32`) — обычные float32-произведения вместо TF32: транскрипт")
         P("CPU символ в символ при примерно вдвое меньшей скорости энкодера; `CMF_GIGAAM_DENSE=1` — на CPU держать")
-        P("веса во float (около 0,95 ГБ), короткий клип тогда не платит за распаковку; `CMF_THREADS=N` — потоки CPU.\n")
+        P("веса во float (около 0,95 ГБ), короткий клип тогда не платит за распаковку; `CMF_GIGAAM_INT8=0` — на x86 с AVX-512 VNNI float-произведения вместо int8 × int8; `CMF_THREADS=N` — потоки CPU.\n")
         P("### Точность\n")
         P("Доля ошибок по словам, %, у каждого файла и у эталонной реализации на тех же клипах с той же нормализацией")
         P("текста (нижний регистр, ё → е, без пунктуации; числа, которые модель пишет цифрами, считаются ошибкой против")
@@ -488,7 +489,7 @@ def emit(lang):
             "vulkan": ("**Vulkan · NVIDIA L4**", "测试平台：同一张 NVIDIA L4（24 GB），走 Vulkan（macOS 之外的默认后端）。"),
             "metal": ("**Metal · MacBook Air M4**", "测试平台：MacBook Air M4（24 GB），无风扇，Metal（macOS 上的默认后端）。编码器在 GPU 上运行；内存为整个进程的占用（Mac 的内存与 GPU 共享）。"),
             "cpu_m4": ("**CPU · MacBook Air M4**", "测试平台：MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`）：乘法由 Accelerate 的矩阵单元完成。"),
-            "cpu": ("**CPU · Xeon，12 vCPU**", "测试平台：L4 实例的主机，Intel Xeon 2.2 GHz，12 vCPU，不使用 GPU（`CMF_GPU=0`）。"),
+            "cpu": ("**CPU · Xeon，12 vCPU**", "测试平台：L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`）。有 AVX-512 VNNI 时，8 位乘法以 int8 × int8 进行，每帧在运行时量化为 8 位。"),
         }
         for stand in STANDS:
             tbl = speed_table(lang, stand, T)
@@ -520,7 +521,7 @@ def emit(lang):
         P('`http(s)` URL 或 `{"data": <base64>}`。`head=raw` 请求纯词转写。\n')
         P("设置：`CMF_GPU=cuda` / `1` / `0` —— CUDA 后端 / 默认 GPU 后端（Vulkan、Metal）/ CPU；`CMF_CUDA_PREC=exact`（Vulkan 上为")
         P("`CMF_GIGAAM_GEMM=f32`）—— 用普通 float32 乘法代替 TF32：得到与 CPU 逐字符相同的转写，编码器速度约减半；")
-        P("`CMF_GIGAAM_DENSE=1` —— 在 CPU 上保留浮点权重副本（约 0.95 GB），短片段不再为解包付出时间；`CMF_THREADS=N` —— CPU 线程数。\n")
+        P("`CMF_GIGAAM_DENSE=1` —— 在 CPU 上保留浮点权重副本（约 0.95 GB），短片段不再为解包付出时间；`CMF_GIGAAM_INT8=0` —— 在支持 AVX-512 VNNI 的 x86 上用浮点乘法代替 int8 × int8；`CMF_THREADS=N` —— CPU 线程数。\n")
         P("### 准确率\n")
         P("各文件与参考实现在相同片段上、使用相同文本规范化（小写、ё → е、去掉标点；模型写成数字的数，相对于用文字标注的")
         P("参考文本计为错误，对每一行都一样）得到的词错误率（%）。最后一列是规范化后的转写与参考实现完全一致的片段数。")

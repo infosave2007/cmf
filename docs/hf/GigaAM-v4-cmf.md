@@ -49,7 +49,7 @@ hf download infosave/GigaAM-v4-cmf GigaAM-v4-rnnt-q8_2f.cmf --local-dir .
 cortiq transcribe GigaAM-v4-rnnt-q8_2f.cmf speech.wav
 ```
 
-Use cortiq 0.9.21 or later.
+Use cortiq 0.9.23 or later.
 
 Prebuilt binaries for Linux, macOS and Windows are on the [releases page](https://github.com/infosave2007/cmf/releases).
 Add `--features cuda` to the install for the CUDA backend (`CMF_GPU=cuda`). WAV is read directly; mp3, flac, ogg,
@@ -140,17 +140,17 @@ Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`): Accelerate's mat
 
 ### CPU · Xeon, 12 vCPU
 
-Stand: the L4 instance's host, Intel Xeon 2.2 GHz, 12 vCPU, no GPU (`CMF_GPU=0`).
+Stand: the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`). With AVX-512 VNNI the eight-bit products run as int8 × int8, every frame quantized to 8 bits on the fly.
 
 ![The files on a server CPU](https://huggingface.co/infosave/GigaAM-v4-cmf/resolve/main/assets/speed_cpu_en.png)
 
 | recording | time, s (RNN-T `q8_2f`) | time, s (CTC `q8_2f`) | × real time (RNN-T `q8_2f`) | × real time (CTC `q8_2f`) | peak process memory, GB |
 |---:|---:|---:|---:|---:|---:|
-| 10 s | 0.517 | 0.572 | 19 | 18 | 0.3 |
-| 30 s | 1.58 | 1.50 | 19 | 20 | 0.3 |
-| 1 min | 2.68 | 2.64 | 22 | 23 | 0.4 |
-| 5 min | 13.0 | 13.1 | 23 | 23 | 0.5 |
-| 30 min | 78.6 | 78.3 | 23 | 23 | 0.6 |
+| 10 s | 0.264 | 0.183 | 38 | 55 | 0.5 |
+| 30 s | 0.748 | 0.532 | 40 | 56 | 0.6 |
+| 1 min | 1.04 | 1.10 | 58 | 54 | 0.6 |
+| 5 min | 5.86 | 6.05 | 51 | 50 | 0.8 |
+| 30 min | 34.9 | 34.9 | 52 | 52 | 0.9 |
 
 ## Usage
 
@@ -190,6 +190,7 @@ curl http://localhost:8080/v1/audio/transcriptions -F file=@talk.mp3 -F response
 | `CMF_CUDA_PREC=exact` | plain float32 products on CUDA instead of TF32: the CPU's transcript, character for character, at about half the encoder speed |
 | `CMF_GIGAAM_GEMM=f32` | the same on Vulkan |
 | `CMF_GIGAAM_DENSE=1` | CPU: keep float copies of the weights (about 0.95 GB) — a short clip then pays no unpacking |
+| `CMF_GIGAAM_INT8=0` | x86 with AVX-512 VNNI: the float products instead of int8 × int8 (word error rate within 0.12 points either way) |
 | `CMF_THREADS=N` | CPU threads |
 
 ## Accuracy
@@ -352,17 +353,17 @@ WAV читается напрямую; mp3, flac, ogg, m4a и прочее — �
 
 **CPU · Xeon, 12 vCPU**
 
-Стенд: хост инстанса с L4, Intel Xeon 2,2 ГГц, 12 vCPU, без GPU (`CMF_GPU=0`).
+Стенд: хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`). С AVX-512 VNNI 8-битные произведения идут как int8 × int8, каждый кадр квантуется в 8 бит на лету.
 
 ![CPU · Xeon, 12 vCPU](https://huggingface.co/infosave/GigaAM-v4-cmf/resolve/main/assets/speed_cpu_ru.png)
 
 | запись | время, с (RNN-T `q8_2f`) | время, с (CTC `q8_2f`) | × реального времени (RNN-T `q8_2f`) | × реального времени (CTC `q8_2f`) | пик памяти процесса, ГБ |
 |---:|---:|---:|---:|---:|---:|
-| 10 с | 0,517 | 0,572 | 19 | 18 | 0,3 |
-| 30 с | 1,58 | 1,50 | 19 | 20 | 0,3 |
-| 1 мин | 2,68 | 2,64 | 22 | 23 | 0,4 |
-| 5 мин | 13,0 | 13,1 | 23 | 23 | 0,5 |
-| 30 мин | 78,6 | 78,3 | 23 | 23 | 0,6 |
+| 10 с | 0,264 | 0,183 | 38 | 55 | 0,5 |
+| 30 с | 0,748 | 0,532 | 40 | 56 | 0,6 |
+| 1 мин | 1,04 | 1,10 | 58 | 54 | 0,6 |
+| 5 мин | 5,86 | 6,05 | 51 | 50 | 0,8 |
+| 30 мин | 34,9 | 34,9 | 52 | 52 | 0,9 |
 
 ### Использование
 
@@ -395,7 +396,7 @@ URL `data:` / `http(s)` либо `{"data": <base64>}`. `head=raw` запраши
 Настройки: `CMF_GPU=cuda` / `1` / `0` — бэкенд CUDA / GPU по умолчанию (Vulkan, Metal) / CPU;
 `CMF_CUDA_PREC=exact` (на Vulkan `CMF_GIGAAM_GEMM=f32`) — обычные float32-произведения вместо TF32: транскрипт
 CPU символ в символ при примерно вдвое меньшей скорости энкодера; `CMF_GIGAAM_DENSE=1` — на CPU держать
-веса во float (около 0,95 ГБ), короткий клип тогда не платит за распаковку; `CMF_THREADS=N` — потоки CPU.
+веса во float (около 0,95 ГБ), короткий клип тогда не платит за распаковку; `CMF_GIGAAM_INT8=0` — на x86 с AVX-512 VNNI float-произведения вместо int8 × int8; `CMF_THREADS=N` — потоки CPU.
 
 ### Точность
 
@@ -544,17 +545,17 @@ WAV 直接读取；mp3、flac、ogg、m4a 等在 PATH 中有 `ffmpeg` 时通过�
 
 **CPU · Xeon，12 vCPU**
 
-测试平台：L4 实例的主机，Intel Xeon 2.2 GHz，12 vCPU，不使用 GPU（`CMF_GPU=0`）。
+测试平台：L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`）。有 AVX-512 VNNI 时，8 位乘法以 int8 × int8 进行，每帧在运行时量化为 8 位。
 
 ![CPU · Xeon，12 vCPU](https://huggingface.co/infosave/GigaAM-v4-cmf/resolve/main/assets/speed_cpu_zh.png)
 
 | 录音 | 耗时，秒 (RNN-T `q8_2f`) | 耗时，秒 (CTC `q8_2f`) | 倍实时 (RNN-T `q8_2f`) | 倍实时 (CTC `q8_2f`) | 进程内存峰值，GB |
 |---:|---:|---:|---:|---:|---:|
-| 10 秒 | 0.517 | 0.572 | 19 | 18 | 0.3 |
-| 30 秒 | 1.58 | 1.50 | 19 | 20 | 0.3 |
-| 1 分钟 | 2.68 | 2.64 | 22 | 23 | 0.4 |
-| 5 分钟 | 13.0 | 13.1 | 23 | 23 | 0.5 |
-| 30 分钟 | 78.6 | 78.3 | 23 | 23 | 0.6 |
+| 10 秒 | 0.264 | 0.183 | 38 | 55 | 0.5 |
+| 30 秒 | 0.748 | 0.532 | 40 | 56 | 0.6 |
+| 1 分钟 | 1.04 | 1.10 | 58 | 54 | 0.6 |
+| 5 分钟 | 5.86 | 6.05 | 51 | 50 | 0.8 |
+| 30 分钟 | 34.9 | 34.9 | 52 | 52 | 0.9 |
 
 ### 使用
 
@@ -585,7 +586,7 @@ curl http://localhost:8080/v1/audio/transcriptions -F file=@talk.mp3 \
 
 设置：`CMF_GPU=cuda` / `1` / `0` —— CUDA 后端 / 默认 GPU 后端（Vulkan、Metal）/ CPU；`CMF_CUDA_PREC=exact`（Vulkan 上为
 `CMF_GIGAAM_GEMM=f32`）—— 用普通 float32 乘法代替 TF32：得到与 CPU 逐字符相同的转写，编码器速度约减半；
-`CMF_GIGAAM_DENSE=1` —— 在 CPU 上保留浮点权重副本（约 0.95 GB），短片段不再为解包付出时间；`CMF_THREADS=N` —— CPU 线程数。
+`CMF_GIGAAM_DENSE=1` —— 在 CPU 上保留浮点权重副本（约 0.95 GB），短片段不再为解包付出时间；`CMF_GIGAAM_INT8=0` —— 在支持 AVX-512 VNNI 的 x86 上用浮点乘法代替 int8 × int8；`CMF_THREADS=N` —— CPU 线程数。
 
 ### 准确率
 
