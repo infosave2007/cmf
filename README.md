@@ -437,6 +437,8 @@ technologies of Oleg Kirichenko. Larger models for different tasks and the
 mechanisms for training models will follow.
 
 How it is assembled and what each gate measures: [docs/EMBRYO_CHAT.md](docs/EMBRYO_CHAT.md).
+Training an Embryo genome on a 12 GB GeForce at a larger batch's dynamics:
+[docs/EMBRYO_TRAINER_12GB.md](docs/EMBRYO_TRAINER_12GB.md).
 
 ## Clover-35B-A3B-Preview decodes causally (0.8.52)
 

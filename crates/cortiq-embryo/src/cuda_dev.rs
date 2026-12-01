@@ -1126,6 +1126,13 @@ struct CtxInner {
     blas_min: u64,
     /// cuBLAS also for the dynamic-K / dynamic-row GEMMs (`CMF_CUDA_CUBLAS_DYN=0` = off).
     blas_dyn: bool,
+    /// A dynamic-row cuBLAS GEMM clears its rows past the count (the kernels'
+    /// C = beta·C contract; `CMF_CUDA_DYN_TAIL=0` = leave them as they were:
+    /// every reader of the expert buffers, the SwiGLU rows and the dynamic
+    /// GEMMs, stops at the same 64-row bound of the count, so a training step
+    /// leaves the same bits; on the 56M at B6 3/4 of each expert's rows, 4 ms
+    /// of a 240 ms step).
+    dyn_tail: bool,
     /// The cuBLAS handle is in the TF32 tensor-core mode (`CMF_CUDA_TF32=0` = never).
     tf32: bool,
     /// cuBLAS GEMMs in the bf16 tensor-core mode (`CMF_CUDA_GEMM_BF16=1`: f32
@@ -1137,6 +1144,12 @@ struct CtxInner {
     anchor_tc: bool,
     /// With `anchor_tc`, the small batched GEMMs too (`CMF_CUDA_TC_SMALL=1`).
     tc_small: bool,
+    /// With `anchor_tc`, a banded GEMM runs as row blocks over its band only
+    /// (`CMF_CUDA_BAND_SPLIT=1`), see [`band_blocks`].
+    band_split: bool,
+    /// Concurrent GEMM lanes (`CMF_CUDA_LANES=N`, `Cmd::set_lane`): side
+    /// streams with a cuBLAS handle each, in the main handle's math mode.
+    lanes: Vec<(cs::CUstream, bl::cublasHandle_t)>,
     /// Device pointer arrays of the batched cuBLAS calls (address, words).
     blas_ptrs: Mutex<(u64, usize)>,
     /// Live [`ExactF32`] guards: while any lives, cuBLAS runs full f32.
@@ -1362,6 +1375,19 @@ fn init() -> Result<Ctx, String> {
         None
     };
     let tf32 = tf32 && blas.is_some();
+    let n_lanes = std::env::var("CMF_CUDA_LANES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let mut lanes = Vec::new();
+    if blas.is_some() {
+        for _ in 0..n_lanes.min(8) {
+            let ls = cu::stream::create(cu::stream::StreamKind::Default).map_err(derr)?;
+            let mut lh: bl::cublasHandle_t = std::ptr::null_mut();
+            let ok = unsafe { bl::cublasCreate_v2(&mut lh) } as u32 == 0
+                && unsafe { bl::cublasSetStream_v2(lh, ls.cast()) } as u32 == 0
+                && (!tf32 || unsafe { bl::cublasSetMathMode(lh, bl::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH) } as u32 == 0);
+            assert!(ok, "cuBLAS handle of a GEMM lane");
+            lanes.push((ls, lh));
+        }
+    }
     let blas_min: u64 = match blas_env.as_str() {
         "all" | "1" => 0,
         _ => std::env::var("CMF_CUDA_CUBLAS_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 26),
@@ -1384,10 +1410,13 @@ fn init() -> Result<Ctx, String> {
             blas,
             blas_min,
             blas_dyn: std::env::var("CMF_CUDA_CUBLAS_DYN").as_deref() != Ok("0"),
+            dyn_tail: std::env::var("CMF_CUDA_DYN_TAIL").as_deref() != Ok("0"),
             tf32,
             bf16: tf32 && std::env::var("CMF_CUDA_GEMM_BF16").as_deref() == Ok("1"),
             anchor_tc: blas.is_some() && std::env::var("CMF_CUDA_ANCHOR_TC").as_deref() == Ok("1"),
             tc_small: std::env::var("CMF_CUDA_TC_SMALL").as_deref() == Ok("1"),
+            band_split: std::env::var("CMF_CUDA_BAND_SPLIT").as_deref() == Ok("1"),
+            lanes,
             blas_ptrs: Mutex::new((0, 0)),
             exact_depth: Mutex::new(0),
             dummy,
@@ -1432,11 +1461,41 @@ impl DeviceBuf {
     }
 }
 
+/// `CMF_CUDA_ALLOC_LOG=MIN`: every buffer of at least MIN bytes on stderr with
+/// the running total of all buffers and the calling frames of this crate (where
+/// the memory goes; a diagnostic, off by default).
+fn alloc_log(bytes: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static TOTAL: AtomicUsize = AtomicUsize::new(0);
+    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let total = TOTAL.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    let Some(min) = *MIN.get_or_init(|| std::env::var("CMF_CUDA_ALLOC_LOG").ok().and_then(|v| v.parse().ok())) else {
+        return;
+    };
+    if bytes < min {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let at: Vec<&str> = bt
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            (l.contains("cortiq_embryo::") || l.contains("cortiq-embryo/src/"))
+                && !l.contains("cuda_dev")
+                && !l.contains("GBuf")
+                && !l.contains("new_buf")
+        })
+        .take(4)
+        .collect();
+    eprintln!("cuda alloc {:9.1} MB total {:8.1} MB {}", bytes as f64 / 1e6, total as f64 / 1e6, at.join(" < "));
+}
+
 fn new_buf(ctx: &Arc<CtxInner>, len: usize, init: Option<&[u32]>) -> Arc<BufInner> {
     let n = len.max(1);
     ctx.current();
     // a little past the end: a kernel's guarded tail may still form the address
     let bytes = n * 4 + 256;
+    alloc_log(bytes);
     let ptr = unsafe { cu::malloc_sync(bytes) }.unwrap_or_else(|e| panic!("CUDA allocation of {bytes} bytes: {e:?}"));
     let mut host = vec![0u32; n];
     unsafe { cu::memset_d8_sync(ptr, 0, bytes) }.expect("CUDA clear");
@@ -1500,8 +1559,10 @@ impl Ctx {
             _ => return,
         };
         inner.current();
-        let st = unsafe { bl::cublasSetMathMode(h, mode) } as u32;
-        assert_eq!(st, 0, "cublasSetMathMode({mode:?}) failed: {st}");
+        for h in std::iter::once(h).chain(inner.lanes.iter().map(|l| l.1)) {
+            let st = unsafe { bl::cublasSetMathMode(h, mode) } as u32;
+            assert_eq!(st, 0, "cublasSetMathMode({mode:?}) failed: {st}");
+        }
     }
 }
 
@@ -1568,6 +1629,14 @@ impl Cmd<'_> {
         }
         let mut q = p.to_vec();
         q[PARAM_WORDS - 2] = ENTRY_CUBLAS;
+        if let Some(bd) = band.filter(|b| b.mode != 0 && tc && self.c.inner.band_split) {
+            q[38] = bd.mode as u32;
+            q[39] = bd.lo as u32;
+            q[40] = bd.hi as u32;
+            q[41] = bd.lo_w as u32;
+            q[42] = bd.hi_w as u32;
+            q[43] = bd.wide_mask;
+        }
         let mut slots = vec![(a, 0), (b, 1), (c, 2)];
         if let Some((kb, koff)) = dynamic.kcount {
             q[28] = 1;
@@ -1671,7 +1740,22 @@ impl Cmd<'_> {
         let mut dyn_seen: HashMap<u64, (u32, Vec<u32>)> = HashMap::new();
         // host time spent waiting for the card before a dynamic GEMM's count
         let (mut syncs, mut sync_s) = (0usize, 0.0f64);
+        // the open fork of the GEMM lanes: its event on the stream and the
+        // side streams started from it (per-op timestamps keep every op in order)
+        let lanes_on = !inner.lanes.is_empty() && !inner.op_ts;
+        let mut fork: Option<(cs::CUevent, Vec<bool>)> = None;
         for (i, op) in ops.iter().enumerate() {
+            // a plain cuBLAS GEMM of a lane > 0 (no pointer arrays, no band)
+            // runs on a side stream; anything else first joins the lanes
+            let p = &op.params;
+            let lane = if lanes_on && op.entry == ENTRY_CUBLAS && op.lane > 0 && p[15] * p[16] <= 1 && p[38] == 0 {
+                1 + (op.lane as usize - 1) % inner.lanes.len()
+            } else {
+                0
+            };
+            if lane == 0 {
+                unsafe { lanes_join(inner, &mut fork) };
+            }
             if op.entry != ENTRY_CUBLAS && !dyn_bufs.is_empty() {
                 for (si, s) in op.slots.iter().enumerate() {
                     if dyn_bufs.contains(&s.0.ptr) && !reads_only(op, si) {
@@ -1702,7 +1786,21 @@ impl Cmd<'_> {
                         first
                     })
                 });
-                unsafe { blas_gemm(inner, op, dynv) };
+                if lane > 0 {
+                    let (ls, lh) = inner.lanes[lane - 1];
+                    let f = fork.get_or_insert_with(|| {
+                        let e = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).expect("CUDA event");
+                        unsafe { cu::event::record(e, inner.stream) }.expect("CUDA fork");
+                        (e, vec![false; inner.lanes.len()])
+                    });
+                    if !f.1[lane - 1] {
+                        unsafe { cu::stream::wait_event(ls, f.0, cs::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT) }.expect("CUDA fork wait");
+                        f.1[lane - 1] = true;
+                    }
+                    unsafe { blas_gemm(inner, op, dynv, lh, ls) };
+                } else {
+                    unsafe { blas_gemm(inner, op, dynv, inner.blas.expect("recorded only with a handle"), inner.stream) };
+                }
                 if inner.op_ts {
                     let e = ev();
                     unsafe { cu::event::record(e, inner.stream) }.expect("CUDA event");
@@ -1858,6 +1956,7 @@ impl Cmd<'_> {
                 sync_s * 1000.0
             );
         }
+        unsafe { lanes_join(inner, &mut fork) };
         unsafe { cu::stream::synchronize(inner.stream) }.expect("CUDA commit");
         if inner.op_ts && events.len() == ops.len() + 1 {
             let mut totals = HashMap::<u32, (f64, usize)>::new();
@@ -1920,11 +2019,167 @@ fn reads_only(op: &OpRec, si: usize) -> bool {
         }
 }
 
+/// Rows per block of a split banded GEMM.
+const BAND_RB: i64 = 128;
+
+/// The row blocks of a banded GEMM C[m×n] = op(A)[m×k]·op(B)[k×n] over its
+/// band only (the op-1 band hint, as the 128-tile kernel reads it): rows
+/// [r0, r1) and, for mode 1 (C = scores: C[i, j] lives for j − i ∈ [lo, hi]),
+/// the columns [x0, x1) they need; for mode 2 (C = P·V: P[i, j] lives for
+/// j − i ∈ [lo, hi]) and mode 3 (C = Pᵀ·dO: P[j, i], j over k) the reduction
+/// range [x0, x1). Ranges are widened to 16-element bounds; an empty one is
+/// (0, 0).
+fn band_blocks(mode: u32, lo: i64, hi: i64, m: i64, n: i64, k: i64) -> Vec<(i64, i64, i64, i64)> {
+    let lim = if mode == 1 { n } else { k };
+    let mut out = Vec::new();
+    let mut r0 = 0;
+    while r0 < m {
+        let r1 = (r0 + BAND_RB).min(m);
+        let (a, z) = if mode == 3 { (r0 - hi, r1 - 1 - lo) } else { (r0 + lo, r1 - 1 + hi) };
+        let x0 = (a.max(0) / 16 * 16).min(lim);
+        let x1 = ((z + 1).min(lim).max(0) + 15) / 16 * 16;
+        let x1 = x1.min(lim);
+        out.push(if x1 > x0 { (r0, r1, x0, x1) } else { (r0, r1, 0, 0) });
+        r0 = r1;
+    }
+    out
+}
+
+/// A banded cuBLAS GEMM (`CMF_CUDA_BAND_SPLIT=1`, recorded with its band in
+/// p[38..44]) as row blocks over the band of each KV group (the wide groups
+/// their own band): for the bounded anchor the narrow groups' blocks are a
+/// few percent of the dense GEMM, the wide ones' about half. The entries of
+/// a mode-1 output outside the blocks are not written (the band softmax and
+/// its backward read only the band, as for the dense cuBLAS form's finite
+/// off-band products); a mode-2/3 block sums only its band range (the dense
+/// form adds the zeros of P off the band there), and a row block with no
+/// range is left as is for beta 1 and cleared for beta 0. Sub-GEMMs of one
+/// shape go in one pointer-array call.
+unsafe fn blas_gemm_banded(inner: &CtxInner, op: &OpRec, h: bl::cublasHandle_t, m: i32, n: i32, k: i32) {
+    let p = &op.params;
+    let (ta, tb) = (p[5] == 1, p[6] == 1);
+    let (lda, ldb, ldc) = (p[7] as i64, p[8] as i64, p[9] as i64);
+    let (al, be) = (f32::from_bits(p[13]), f32::from_bits(p[14]));
+    let (nb, nh, nc) = (p[15] as u64, p[16] as u64, p[17] as u64);
+    let mode = p[38];
+    let (lo, hi, lo_w, hi_w, wide) = (p[39] as i32 as i64, p[40] as i32 as i64, p[41] as i32 as i64, p[42] as i32 as i64, p[43]);
+    let base = |slot: usize, off: u32| op.slots[slot].0.ptr + 4 * off as u64;
+    let (a0, b0, c0) = (base(0, p[10]), base(1, p[11]), base(2, p[12]));
+    let (m, n, k) = (m as i64, n as i64, k as i64);
+    let blocks = [band_blocks(mode, lo, hi, m, n, k), band_blocks(mode, lo_w, hi_w, m, n, k)];
+    // (m', n', k') -> [(b, a, c)]
+    let mut groups: Vec<((i64, i64, i64), Vec<[u64; 3]>)> = Vec::new();
+    let mut clear: Vec<(u64, i64)> = Vec::new();
+    for cb in 0..nb {
+        for ch in 0..nh {
+            let bl_ = &blocks[((wide >> ch) & 1) as usize];
+            for cc in 0..nc {
+                let a = a0 + 4 * (cb * p[18] as u64 + ch * p[19] as u64 + cc * p[20] as u64);
+                let b = b0 + 4 * (cb * p[21] as u64 + ch * p[22] as u64 + cc * p[23] as u64);
+                let c = c0 + 4 * (cb * p[24] as u64 + ch * p[25] as u64 + cc * p[26] as u64);
+                for &(r0, r1, x0, x1) in bl_ {
+                    let rows = r1 - r0;
+                    let at = |i: i64| 4 * i as u64;
+                    let sub = if x1 <= x0 {
+                        if mode != 1 && be == 0.0 {
+                            clear.push((c + at(r0 * ldc), rows));
+                        }
+                        continue;
+                    } else if mode == 1 {
+                        let pa = if ta { a + at(r0) } else { a + at(r0 * lda) };
+                        let pb = if tb { b + at(x0 * ldb) } else { b + at(x0) };
+                        ((rows, x1 - x0, k), [pb, pa, c + at(r0 * ldc + x0)])
+                    } else {
+                        let pa = if ta { a + at(x0 * lda + r0) } else { a + at(r0 * lda + x0) };
+                        let pb = if tb { b + at(x0) } else { b + at(x0 * ldb) };
+                        ((rows, n, x1 - x0), [pb, pa, c + at(r0 * ldc)])
+                    };
+                    match groups.iter_mut().find(|g| g.0 == sub.0) {
+                        Some(g) => g.1.push(sub.1),
+                        None => groups.push((sub.0, vec![sub.1])),
+                    }
+                }
+            }
+        }
+    }
+    for (row, rows) in clear {
+        for r in 0..rows as u64 {
+            unsafe { cu::memset_d8_async(row + 4 * r * ldc as u64, 0, 4 * n as usize, inner.stream) }
+                .expect("CUDA clear of an empty band block");
+        }
+    }
+    let total: usize = groups.iter().map(|g| g.1.len()).sum();
+    if total == 0 {
+        return;
+    }
+    // every group's arrays in one upload: [B ptrs | A ptrs | C ptrs] per group, back to back
+    let mut ptrs = vec![0u64; 3 * total];
+    let mut at = 0;
+    for (_, list) in &groups {
+        let z = list.len();
+        for (i, t) in list.iter().enumerate() {
+            ptrs[at + i] = t[0];
+            ptrs[at + z + i] = t[1];
+            ptrs[at + 2 * z + i] = t[2];
+        }
+        at += 3 * z;
+    }
+    let mut dev = inner.blas_ptrs.lock().unwrap();
+    if dev.1 < ptrs.len() {
+        if dev.0 != 0 {
+            unsafe {
+                cu::stream::synchronize(inner.stream).expect("CUDA sync before a pointer-array resize");
+                let _ = cu::free_sync(dev.0);
+            }
+        }
+        let words = ptrs.len().next_power_of_two().max(1024);
+        *dev = (unsafe { cu::malloc_sync(words * 8) }.expect("CUDA pointer arrays"), words);
+    }
+    unsafe { cu::memcpy_htod_async(dev.0, &ptrs, inner.stream) }.expect("CUDA pointer-array upload");
+    let bf16 = inner.bf16 && *inner.exact_depth.lock().unwrap() == 0;
+    let ct = if bf16 { bl::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_16BF } else { bl::cublasComputeType_t::CUBLAS_COMPUTE_32F };
+    let f32t = bl::cudaDataType::CUDA_R_32F;
+    let opr = |t| if t { bl::cublasOperation_t::CUBLAS_OP_T } else { bl::cublasOperation_t::CUBLAS_OP_N };
+    let mut at = 0u64;
+    for ((sm, sn, sk), list) in &groups {
+        let z = list.len() as u64;
+        let (pb, pa, pc) = (dev.0 + 8 * at, dev.0 + 8 * (at + z), dev.0 + 8 * (at + 2 * z));
+        let s = unsafe {
+            bl::cublasGemmBatchedEx(
+                h, opr(tb), opr(ta), *sn as i32, *sm as i32, *sk as i32, (&al as *const f32).cast(), pb as *const *const c_void,
+                f32t, ldb as i32, pa as *const *const c_void, f32t, lda as i32, (&be as *const f32).cast(),
+                pc as *const *mut c_void, f32t, ldc as i32, z as i32, ct, bl::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        };
+        assert_eq!(s as u32, 0, "cuBLAS banded GEMM m={sm} n={sn} k={sk} x{z}: {s:?}");
+        at += 3 * z;
+    }
+}
+
 /// The op-1 GEMM of `op` (row-major, three batch levels with their strides)
 /// as cuBLAS calls: row-major C = op(A)·op(B) is column-major
 /// Cᵀ = op(B)ᵀ·op(A)ᵀ over the same storage, so B goes first; the innermost
 /// batch level is one strided call, the outer two a loop.
-unsafe fn blas_gemm(inner: &CtxInner, op: &OpRec, dynv: Option<[u32; 2]>) {
+/// Join the open fork of the GEMM lanes: the stream waits for every side
+/// stream the fork started (events are released once their waits complete).
+unsafe fn lanes_join(inner: &CtxInner, fork: &mut Option<(cs::CUevent, Vec<bool>)>) {
+    let Some((fe, used)) = fork.take() else { return };
+    for (l, _) in used.iter().enumerate().filter(|(_, u)| **u) {
+        let e = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).expect("CUDA event");
+        unsafe {
+            cu::event::record(e, inner.lanes[l].0).expect("CUDA join");
+            cu::stream::wait_event(inner.stream, e, cs::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT).expect("CUDA join wait");
+            let _ = cu::event::destroy(e);
+        }
+    }
+    unsafe {
+        let _ = cu::event::destroy(fe);
+    }
+}
+
+/// A recorded cuBLAS GEMM on `stream` with its handle `h` (the context's, or
+/// a GEMM lane's).
+unsafe fn blas_gemm(inner: &CtxInner, op: &OpRec, dynv: Option<[u32; 2]>, h: bl::cublasHandle_t, stream: cs::CUstream) {
     let p = &op.params;
     let (m0, n, k0) = (p[2] as i32, p[3] as i32, p[4] as i32);
     // The op-1 dynamic contract of the kernels: K = min(round64(count), K);
@@ -1938,10 +2193,10 @@ unsafe fn blas_gemm(inner: &CtxInner, op: &OpRec, dynv: Option<[u32; 2]>) {
             m = m0.min((w1.saturating_mul(64)).min(m0 as u32) as i32);
         }
     }
-    if m < m0 && f32::from_bits(p[14]) == 0.0 {
+    if m < m0 && f32::from_bits(p[14]) == 0.0 && inner.dyn_tail {
         // dense C (ldc == n, checked when recorded): the skipped rows are zero
         let tail = op.slots[2].0.ptr + 4 * (p[12] as u64 + m as u64 * p[9] as u64);
-        unsafe { cu::memset_d8_async(tail, 0, 4 * (m0 - m) as usize * n as usize, inner.stream) }
+        unsafe { cu::memset_d8_async(tail, 0, 4 * (m0 - m) as usize * n as usize, stream) }
             .expect("CUDA clear of the skipped rows");
     }
     if m == 0 {
@@ -1953,7 +2208,7 @@ unsafe fn blas_gemm(inner: &CtxInner, op: &OpRec, dynv: Option<[u32; 2]>) {
         if beta == 0.0 {
             for r in 0..m as u64 {
                 let row = op.slots[2].0.ptr + 4 * (p[12] as u64 + r * p[9] as u64);
-                unsafe { cu::memset_d8_async(row, 0, 4 * n as usize, inner.stream) }.expect("CUDA clear of C");
+                unsafe { cu::memset_d8_async(row, 0, 4 * n as usize, stream) }.expect("CUDA clear of C");
             }
             return;
         }
@@ -1966,8 +2221,7 @@ unsafe fn blas_gemm(inner: &CtxInner, op: &OpRec, dynv: Option<[u32; 2]>) {
     let (al, be) = (f32::from_bits(p[13]), f32::from_bits(p[14]));
     let (nb, nh, nc) = (p[15] as u64, p[16] as u64, p[17] as u64);
     let opr = |t| if t { bl::cublasOperation_t::CUBLAS_OP_T } else { bl::cublasOperation_t::CUBLAS_OP_N };
-    let h = inner.blas.expect("recorded only with a handle");
-    let base = |slot: usize, off: u32| op.slots[slot].0.ptr + 4 * off as u64;
+        let base = |slot: usize, off: u32| op.slots[slot].0.ptr + 4 * off as u64;
     let bf16 = inner.bf16 && *inner.exact_depth.lock().unwrap() == 0;
     let (f32t, ct, algo) = (
         bl::cudaDataType::CUDA_R_32F,
@@ -1975,6 +2229,10 @@ unsafe fn blas_gemm(inner: &CtxInner, op: &OpRec, dynv: Option<[u32; 2]>) {
         bl::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
     );
     let (a0, b0, c0) = (base(0, p[10]), base(1, p[11]), base(2, p[12]));
+    if p[38] != 0 {
+        unsafe { blas_gemm_banded(inner, op, h, m, n, k) };
+        return;
+    }
     if nb * nh > 1 {
         // One pointer-array call over every (b, h, c) matrix: the strided form
         // takes nb·nh calls (the anchor's 8 sequences × 2 KV groups).
@@ -1995,7 +2253,7 @@ unsafe fn blas_gemm(inner: &CtxInner, op: &OpRec, dynv: Option<[u32; 2]>) {
         if dev.1 < ptrs.len() {
             if dev.0 != 0 {
                 unsafe {
-                    cu::stream::synchronize(inner.stream).expect("CUDA sync before a pointer-array resize");
+                    cu::stream::synchronize(stream).expect("CUDA sync before a pointer-array resize");
                     let _ = cu::free_sync(dev.0);
                 }
             }
@@ -2003,7 +2261,7 @@ unsafe fn blas_gemm(inner: &CtxInner, op: &OpRec, dynv: Option<[u32; 2]>) {
             *dev = (unsafe { cu::malloc_sync(words * 8) }.expect("CUDA pointer arrays"), words);
         }
         // stream-ordered: the next call's upload lands after this call has read the arrays
-        unsafe { cu::memcpy_htod_async(dev.0, &ptrs, inner.stream) }.expect("CUDA pointer-array upload");
+        unsafe { cu::memcpy_htod_async(dev.0, &ptrs, stream) }.expect("CUDA pointer-array upload");
         let (pb, pa, pc) = (dev.0, dev.0 + 8 * total as u64, dev.0 + 16 * total as u64);
         let ct = if bf16 { ct } else { bl::cublasComputeType_t::CUBLAS_COMPUTE_32F };
         let s = unsafe {

@@ -1622,6 +1622,21 @@ mod gpu {
     /// previous window (rotated at positions 0..cp, the window at cp..cp+T,
     /// so every relative angle is exact). Everything is detached: no
     /// gradient crosses a window boundary.
+    /// Routing-descriptor statistics pooled over the micro-batches of one
+    /// accumulated step (`EmbryoGpu::desc_pool`).
+    #[derive(Default)]
+    pub struct DescPool {
+        /// [L, E, H] Σ of each expert's routed inputs
+        sums: Vec<f64>,
+        /// [L, E] the slots those sums cover: Σ min(count, cap)
+        slots: Vec<u64>,
+        /// [L, E] rows routed
+        count: Vec<u64>,
+        /// [L] Σ over rows of the chosen expert's resonance
+        rs: Vec<f64>,
+        rows: usize,
+    }
+
     pub struct CarryState {
         /// carried-anchor columns (widest anchor window rounded up to 64;
         /// 0 = none)
@@ -1735,6 +1750,17 @@ mod gpu {
         /// backwards encoded in between read the carried inputs and write the
         /// next window's tails.
         pub carry_active: std::cell::Cell<bool>,
+        /// Gradient accumulation (`birth --accum K`): the valid targets of
+        /// the last micro-batch that had any (the micro-batches' gradients sum
+        /// in `g` itself, in that micro-batch's normalisation); None until
+        /// `accum_enable`.
+        pub accum_n: std::cell::Cell<Option<usize>>,
+        /// Gradient accumulation: the routing descriptors' statistics of the
+        /// step's micro-batches; while Some, a training forward leaves μ and
+        /// the balancing bias as they are (every micro-batch of the step routes
+        /// by the same descriptors, as the rows of one batch do) and
+        /// `accum_apply` makes the one update of the whole batch.
+        pub desc_pool: std::cell::RefCell<Option<DescPool>>,
         /// GDN mixer (Vulkan and Metal): the chunked WY/UT form (`gdn_wy.rs`) replaces
         /// the token scan (`CMF_GDN_WY=0` selects the scan for A/B): the
         /// shared backward scratch plus one kept-intermediates arena per
@@ -2266,6 +2292,8 @@ mod gpu {
             Some(EmbryoGpu {
                 carry: carry_state,
                 carry_active: std::cell::Cell::new(false),
+                accum_n: std::cell::Cell::new(None),
+                desc_pool: std::cell::RefCell::new(None),
                 p: GBuf::from_slice(c, params),
                 g: z(lay.total),
                 m: z(lay.total),
@@ -2532,7 +2560,9 @@ mod gpu {
                                 // count[e] on the GPU (indirect dispatch), no host readback
             let ind_off = l * 2 * ne * 3;
             cmd.moe_indirect_args(&d.count, e_off, &d.indir, ind_off, ne, cap, i, h);
+            // one routed expert's GEMMs each (concurrent on CUDA lanes)
             for e in 0..ne {
+                cmd.set_lane(e as u8 + 1);
                 let ind_i = GemmDyn {
                     indirect: Some((&d.indir, (ind_off + e * 3) * 4)),
                     kcount: None,
@@ -2582,6 +2612,7 @@ mod gpu {
                     &ind_i,
                 );
             }
+            cmd.set_lane(0);
             if self.cfg.router_top2_enabled() {
                 // Runner-up stream: same expert weights, separate bounded
                 // activation/dispatch buffers. Its fixed 0.5 row weight is
@@ -2697,6 +2728,7 @@ mod gpu {
                 }
             }
             for e in 0..ne {
+                cmd.set_lane(e as u8 + 1);
                 let ind_h = GemmDyn {
                     indirect: Some((&d.indir, (ind_off + (ne + e) * 3) * 4)),
                     kcount: None,
@@ -2725,6 +2757,7 @@ mod gpu {
                     &ind_h,
                 );
             }
+            cmd.set_lane(0);
             if self.cfg.router_top2_enabled() {
                 cmd.moe_scatter_add_weighted(
                     &r,
@@ -2750,6 +2783,8 @@ mod gpu {
             if train && self.desc_updates.get() {
                 // descriptor statistics → μ EMA + balancing bias
                 cmd.moe_stats(&r, &mo.hg, &d.count, e_off, &d.sums, mu_off);
+            }
+            if train && self.desc_updates.get() && self.desc_pool.borrow().is_none() {
                 cmd.moe_update(
                     &r,
                     &d.mu,
@@ -2955,6 +2990,7 @@ mod gpu {
                     cmd.axpby(0.0, &s.moe_dffn, 0.0, &s.moe_dffn, ne * cap * i);
                 }
                 for e in 0..ne {
+                    cmd.set_lane(e as u8 + 1);
                     let ind_i = GemmDyn {
                         indirect: Some((&d.indir, (ind_off + e * 3) * 4)),
                         kcount: None,
@@ -3009,6 +3045,7 @@ mod gpu {
                         &kdyn,
                     );
                 }
+                cmd.set_lane(0);
                 if let (Some(mi), Some(sk)) = (expert_mask, self.skill.as_ref()) {
                     // pre-mask activations recomputed; dm from the gradient
                     // at the masked activations, which then passes the mask
@@ -3035,6 +3072,7 @@ mod gpu {
                     cmd.swiglu_bwd(&mo.gte, &mo.up, &s.moe_dffn, &s.moe_dgte, &s.moe_dup, ne * cap * i);
                 }
                 for e in 0..ne {
+                    cmd.set_lane(e as u8 + 1);
                     let ind_h = GemmDyn {
                         indirect: Some((&d.indir, (ind_off + (ne + e) * 3) * 4)),
                         kcount: None,
@@ -3132,6 +3170,7 @@ mod gpu {
                         &kdyn,
                     );
                 }
+                cmd.set_lane(0);
                 // dx2 += scatter(dhg)
                 cmd.moe_scatter_add(&r, &s.dx2, &mo.assign, &mo.slot, &s.moe_dhg);
 
@@ -4554,7 +4593,10 @@ mod gpu {
                     band(0, 3).as_ref(),
                 );
                 // dS = P⊙(dP − rowsum) over the whole [T, LD] row (P = 0 off band)
-                cmd.softmax_bwd_blocks_ld(p, p_off, &s.dp, p_off, t, ld, nb * qh);
+                cmd.softmax_bwd_band(
+                    p, p_off, &s.dp, p_off, t, ld, nb * qh, sk, sp, cp, self.anchor_window_t.get(),
+                    cfg.anchor_wide_window, cfg.anchor_wide_mask(), group, qh,
+                );
                 // dQ_i = dS_win·K_g·scale (+ dS_carried·K_tail_rot·scale)
                 cmd.gemm_band(
                     Op::N,
@@ -6927,10 +6969,19 @@ mod gpu {
         /// in `scratch.xft`, and the head's dxf gains the MSE term
         /// (2w/M)·(xf − xft) — two axpby dispatches, no new kernels.
         pub fn encode_fwd_bwd_d(&self, cmd: &Cmd, distill: Option<f32>) -> usize {
+            cmd.axpby(0.0, &self.g, 0.0, &self.g, self.lay.total);
+            self.encode_fwd_bwd_grads(cmd, distill);
+            cmd.sumsq(&self.g, self.lay.total, &self.scratch.partial)
+        }
+
+        /// `encode_fwd_bwd_d` without zeroing `g` first and without the
+        /// grad-norm partials: every gradient write of the pass adds into `g`
+        /// (the GEMMs with β = 1, the norm / conv / GDN / sink / embedding
+        /// reductions as sums), which is what gradient accumulation relies on.
+        fn encode_fwd_bwd_grads(&self, cmd: &Cmd, distill: Option<f32>) {
             let cfg = &self.cfg;
             let (h, m) = (cfg.hidden, self.b * self.t);
             let s = &self.scratch;
-            cmd.axpby(0.0, &self.g, 0.0, &self.g, self.lay.total);
             self.begin_train_pass();
             // embed
             cmd.embed_gather_at(&self.p, self.lay.embed, &self.tok, self.x_in(0), m, h);
@@ -6978,7 +7029,6 @@ mod gpu {
             }
             // embedding backward (tied: adds to the same rows the head wrote)
             cmd.embed_scatter_add(&self.g, self.lay.embed, &self.tok, &s.dx, m, h);
-            cmd.sumsq(&self.g, self.lay.total, &s.partial)
         }
 
         /// Forward/backward for the lane-only final-hidden residual objective.
@@ -7058,6 +7108,33 @@ mod gpu {
             );
         }
 
+        /// The loss of one batch and its gradient for EVERY parameter, left
+        /// in `g` (the full forward + backward of `train_step`); nothing is
+        /// updated. The accumulation tests compare `accum_micro` against it.
+        pub fn grad_step(&mut self, tokens: &[u32], targets: &[u32]) -> f32 {
+            let m = self.b * self.t;
+            assert!(tokens.len() == m && targets.len() == m);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tokens.as_ptr(),
+                    self.tok.buf.contents() as *mut u32,
+                    m,
+                );
+                std::ptr::copy_nonoverlapping(
+                    targets.as_ptr(),
+                    self.tgt.buf.contents() as *mut u32,
+                    m,
+                );
+            }
+            self.prepare_head(targets);
+            let cmd = Cmd::new(self.ctx());
+            self.encode_fwd_bwd(&cmd);
+            cmd.commit();
+            let loss = self.read_loss();
+            assert!(loss.is_finite(), "non-finite loss: {loss:?}");
+            loss
+        }
+
         /// Full step: upload batch, fwd+bwd, clip, AdamW. Returns
         /// (mean loss, grad norm, gpu ms).
         pub fn train_step(
@@ -7132,6 +7209,174 @@ mod gpu {
             self.encode_adamw(&cmd, lr, wd, clip, gnorm, self.step);
             let ms2 = cmd.commit();
             (loss, gnorm, ms1 + ms2)
+        }
+
+        /// Gradient accumulation (`birth --accum K`): the micro-batches'
+        /// gradients sum in `g`, the routing-descriptor update waits for the
+        /// step's end (`accum_apply`).
+        pub fn accum_enable(&mut self) {
+            self.accum_n.set(Some(0));
+            *self.desc_pool.borrow_mut() = Some(DescPool::default());
+        }
+
+        /// Add the routing-descriptor statistics of the micro-batch just run
+        /// (`moe_stats`' sums, the routed counts, the chosen experts'
+        /// resonance) to the step's pool.
+        fn desc_pool_add(&self) {
+            let (nl, ne, h) = (self.cfg.layers, self.cfg.experts, self.cfg.hidden);
+            if ne == 0 || !self.desc_updates.get() {
+                return;
+            }
+            let mut pool = self.desc_pool.borrow_mut();
+            let Some(p) = pool.as_mut() else { return };
+            if p.sums.is_empty() {
+                *p = DescPool { sums: vec![0.0; nl * ne * h], slots: vec![0; nl * ne], count: vec![0; nl * ne], rs: vec![0.0; nl], rows: 0 };
+            }
+            for (acc, x) in p.sums.iter_mut().zip(self.desc.sums.to_vec()) {
+                *acc += x as f64;
+            }
+            for (i, n) in self.routing_counts().into_iter().flatten().enumerate() {
+                p.count[i] += n as u64;
+                p.slots[i] += n.min(self.moe_cap as u32) as u64;
+            }
+            for l in 0..nl {
+                p.rs[l] += self.moe[l].res.to_vec().iter().map(|&x| x as f64).sum::<f64>();
+            }
+            p.rows += self.b * self.t;
+        }
+
+        /// The one descriptor update of an accumulated step from its pool:
+        /// `moe_update` over all of the step's rows (μ EMA toward the mean of
+        /// each expert's routed inputs, balancing bias by the step's routed
+        /// fractions and mean resonance; frozen experts as the kernel skips them).
+        fn desc_pool_apply(&self) {
+            let (nl, ne, h) = (self.cfg.layers, self.cfg.experts, self.cfg.hidden);
+            let mut pool = self.desc_pool.borrow_mut();
+            let Some(p) = pool.as_mut() else { return };
+            if ne == 0 || p.rows == 0 || p.sums.is_empty() {
+                return;
+            }
+            let mut mu = self.desc.mu.to_vec();
+            let mut bias = self.desc.bias.to_vec();
+            let (frozen, bias_from) = (self.desc_frozen_below.get(), self.bias_frozen_from.get());
+            let rows = p.rows as f32;
+            for l in 0..nl {
+                let scale = (p.rs[l] / p.rows as f64) as f32;
+                for e in frozen.min(ne)..ne {
+                    let i = l * ne + e;
+                    if p.slots[i] > 0 {
+                        for c in 0..h {
+                            let mean = (p.sums[i * h + c] / p.slots[i] as f64) as f32;
+                            mu[i * h + c] = (1.0 - MOE_ALPHA) * mu[i * h + c] + MOE_ALPHA * mean;
+                        }
+                    }
+                    if e < bias_from {
+                        let frac = p.count[i] as f32 / rows;
+                        bias[i] += MOE_ETA * scale * (1.0 / ne as f32 - frac);
+                    }
+                }
+            }
+            self.desc.mu.write_from(&mu);
+            self.desc.bias.write_from(&bias);
+            *p = DescPool::default();
+        }
+
+        /// One micro-batch of an accumulated step: the forward + backward of
+        /// `train_step` on `tokens`/`targets` (this instance's B·T), its
+        /// gradient (the mean over its valid targets) added into `g`; `first`
+        /// zeroes `g` before. The sum is kept in the normalisation of the last
+        /// micro-batch with valid targets: when this one has another count n,
+        /// the sum so far is scaled by n_last / n first, so every micro-batch's
+        /// gradient ends up weighted by its valid targets (`accum_apply`
+        /// turns the sum into the mean over all of them). Returns (mean loss,
+        /// valid targets); nothing is updated.
+        pub fn accum_micro(&self, tokens: &[u32], targets: &[u32], first: bool) -> (f32, usize) {
+            let m = self.b * self.t;
+            assert!(tokens.len() == m && targets.len() == m);
+            assert!(self.accum_n.get().is_some(), "accum_micro before accum_enable");
+            unsafe {
+                std::ptr::copy_nonoverlapping(tokens.as_ptr(), self.tok.buf.contents() as *mut u32, m);
+                std::ptr::copy_nonoverlapping(targets.as_ptr(), self.tgt.buf.contents() as *mut u32, m);
+            }
+            self.prepare_head(targets);
+            let n = self.head_valid.get();
+            let cmd = Cmd::new(self.ctx());
+            if first {
+                cmd.axpby(0.0, &self.g, 0.0, &self.g, self.lay.total);
+                self.accum_n.set(Some(0));
+            }
+            let last = self.accum_n.get().unwrap_or(0);
+            if n > 0 {
+                if last > 0 && last != n {
+                    cmd.axpby(0.0, &self.g, last as f32 / n as f32, &self.g, self.lay.total);
+                }
+                self.accum_n.set(Some(n));
+            }
+            self.encode_fwd_bwd_grads(&cmd, None);
+            cmd.commit();
+            let loss = self.read_loss();
+            assert!(loss.is_finite(), "non-finite loss of a micro-batch: {loss:?}");
+            self.desc_pool_add();
+            (loss, n)
+        }
+
+        /// The optimizer step of an accumulated batch: AdamW on the mean
+        /// gradient over the step's `n_valid` valid targets (the sum of the
+        /// micro-batches' counts) from the sum in `g`, clipped by its global
+        /// norm as `train_step` clips. Returns that pre-clip norm.
+        pub fn accum_apply(&mut self, lr: f32, wd: f32, clip: f32, n_valid: usize) -> f32 {
+            assert!(self.freeze.is_empty(), "gradient accumulation with frozen tensors");
+            let last = self.accum_n.get().expect("accum_apply before accum_enable");
+            let cmd = Cmd::new(self.ctx());
+            let groups = cmd.sumsq(&self.g, self.lay.total, &self.scratch.partial);
+            cmd.commit();
+            // g = Σ (n_i / n_last)·g_i: the mean gradient is g · n_last / N
+            let inv = last as f64 / n_valid.max(1) as f64;
+            let gnorm = (unsafe { host_slice(&self.scratch.partial) }[..groups]
+                .iter()
+                .map(|x| *x as f64)
+                .sum::<f64>()
+                .sqrt()
+                * inv) as f32;
+            assert!(gnorm.is_finite(), "non-finite gradient norm before AdamW: {gnorm:?}");
+            // the forwards of the step left the descriptors as they were
+            self.desc_pool_apply();
+            if n_valid == 0 {
+                return gnorm;
+            }
+            self.step += 1;
+            let gscale = inv as f32 * if gnorm > clip { clip / gnorm } else { 1.0 };
+            let cmd = Cmd::new(self.ctx());
+            cmd.adamw(&self.p, &self.g, &self.m, &self.v, self.lay.total, lr, 0.9, 0.95, 1e-8, wd, self.step, gscale);
+            cmd.commit();
+            gnorm
+        }
+
+        /// Another carried store of this instance's shapes, every stream fresh
+        /// (gradient accumulation: one per micro-batch of rows, swapped into
+        /// `carry` around that micro-batch's window): its own carried S_0, conv
+        /// history, anchor tails and masks; the buffers a pass writes and its
+        /// `carry_commit` consumes (next tails and conv history, rotated keys)
+        /// and the zero buffers are shared with `carry`'s.
+        pub fn carry_store_like(&self) -> CarryState {
+            let cs = self.carry.as_ref().expect("carry_store_like on a model built without carry");
+            let c = self.ctx();
+            let z = |x: &GBuf| GBuf::zeros(c, x.len);
+            CarryState {
+                cp: cs.cp,
+                mask: GBuf::from_u32(c, &vec![0u32; self.b]),
+                mask_host: vec![false; self.b],
+                valid: vec![0; self.b],
+                mask_zero: cs.mask_zero.share(),
+                conv: cs.conv.iter().map(|x| x.as_ref().map(|(cur, next, k, w)| (z(cur), next.share(), *k, *w))).collect(),
+                tails: cs
+                    .tails
+                    .iter()
+                    .map(|x| x.as_ref().map(|(kc, vc, kn, vn, kr)| (z(kc), z(vc), kn.share(), vn.share(), kr.share())))
+                    .collect(),
+                s0: cs.s0.iter().map(|x| x.as_ref().map(|(st, ps)| (z(st), *ps))).collect(),
+                zeros: cs.zeros.share(),
+            }
         }
 
         /// `train_step` with feature distillation from a teacher hidden:
@@ -8053,13 +8298,22 @@ impl EmbryoGpu {
     /// expert's row count), EMA'd on the host, top-K eigenvectors by block
     /// power iteration → `desc.u` (orthonormal rows). Call every N steps.
     pub fn update_subspaces(&mut self, cov_ema: &mut Vec<f32>, ema: f32) {
+        let mut pool = (Vec::new(), Vec::new());
+        self.subspace_cov_add(&mut pool);
+        self.subspaces_from(&pool.0, &pool.1, cov_ema, ema);
+    }
+
+    /// The covariance half of `update_subspaces`: per (layer, expert) the sum
+    /// over the last forward's routed rows of the centred outer products, and
+    /// the rows it covers (min(count, cap)), added into `pool` — gradient
+    /// accumulation pools the micro-batches of a step as one batch's.
+    pub fn subspace_cov_add(&self, pool: &mut (Vec<f32>, Vec<u32>)) {
         use crate::metal::{Cmd, GemmBatch, GemmDyn, Op};
         let cfg = &self.cfg;
         let (ne, h, l_n) = (cfg.experts, cfg.hidden, cfg.layers);
         if ne == 0 {
             return;
         }
-        let k = MOE_K;
         let cap = self.moe_cap;
         let r = self.route_dims();
         let c = self.ctx();
@@ -8113,8 +8367,27 @@ impl EmbryoGpu {
         let cov_h = cov.to_vec();
         let counts: Vec<u32> = unsafe {
             std::slice::from_raw_parts(self.desc.count.buf.contents() as *const u32, l_n * ne)
-                .to_vec()
+                .iter()
+                .map(|&n| n.min(cap as u32))
+                .collect()
         };
+        if pool.0.is_empty() {
+            *pool = (cov_h, counts);
+        } else {
+            pool.0.iter_mut().zip(&cov_h).for_each(|(a, x)| *a += x);
+            pool.1.iter_mut().zip(&counts).for_each(|(a, x)| *a += x);
+        }
+    }
+
+    /// The EMA and eigenvector half of `update_subspaces` from a pooled
+    /// covariance (`subspace_cov_add`).
+    pub fn subspaces_from(&mut self, cov_h: &[f32], counts: &[u32], cov_ema: &mut Vec<f32>, ema: f32) {
+        let cfg = &self.cfg;
+        let (ne, h, l_n) = (cfg.experts, cfg.hidden, cfg.layers);
+        if ne == 0 || cov_h.is_empty() {
+            return;
+        }
+        let k = MOE_K;
         if cov_ema.len() != cov_h.len() {
             *cov_ema = vec![0.0; cov_h.len()];
         }
@@ -8129,12 +8402,11 @@ impl EmbryoGpu {
         std::thread::scope(|sc| {
             let chunks = cov_ema.chunks_mut(per * h * h).zip(u_all.chunks_mut(per * k * h));
             for (ti, (ema_chunk, u_chunk)) in chunks.enumerate() {
-                let (cov_h, counts) = (&cov_h, &counts);
                 sc.spawn(move || {
                     let pairs = ema_chunk.chunks_mut(h * h).zip(u_chunk.chunks_mut(k * h));
                     for (j, (ema_blk, u_blk)) in pairs.enumerate() {
                         let le = ti * per + j;
-                        let n = counts[le].min(cap as u32) as f32;
+                        let n = counts[le] as f32;
                         let blk = &cov_h[le * h * h..(le + 1) * h * h];
                         if n >= 2.0 {
                             for i in 0..h * h {

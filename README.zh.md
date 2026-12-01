@@ -415,6 +415,7 @@ cortiq run minicpm-ocr-1.0-q8_2f.cmf --image page.png --prompt "Text Recognition
 这是第一个实验版本的模型，完全基于 Oleg Kirichenko 的技术。之后将发布面向不同任务的更大模型以及模型训练机制。
 
 组装方式和各项检查的含义见 [docs/EMBRYO_CHAT.zh.md](docs/EMBRYO_CHAT.zh.md)。
+在 12 GB GeForce 上以更大批次的动态训练 Embryo 基因组：[docs/EMBRYO_TRAINER_12GB.zh.md](docs/EMBRYO_TRAINER_12GB.zh.md)。
 
 ## Clover-35B-A3B-Preview 默认因果解码（0.8.52）
 

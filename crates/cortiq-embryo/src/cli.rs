@@ -540,6 +540,8 @@ pub struct BirthArgs {
     pub dropless: bool,
     /// extra held-out shards reported at every eval: `name=path`
     pub val_extra: Vec<String>,
+    /// gradient accumulation: K micro-batches of batch/K rows per step
+    pub accum: usize,
 }
 
 pub fn birth(a: BirthArgs) {
@@ -857,15 +859,33 @@ pub fn birth(a: BirthArgs) {
         a.seq,
         a.steps
     );
+    // gradient accumulation: the GPU instance holds one micro-batch of rows
+    let k = a.accum.max(1);
+    assert!(a.batch % k == 0, "--accum must divide --batch");
+    let bm = a.batch / k;
     let mut gpu = if a.carry {
-        EmbryoGpu::new_carry(cfg.clone(), a.batch, a.seq, &params, a.dropless).expect(NO_DEVICE)
+        EmbryoGpu::new_carry(cfg.clone(), bm, a.seq, &params, a.dropless).expect(NO_DEVICE)
     } else if a.dropless {
-        EmbryoGpu::new_eval_dropless(cfg.clone(), a.batch, a.seq, &params).expect(NO_DEVICE)
+        EmbryoGpu::new_eval_dropless(cfg.clone(), bm, a.seq, &params).expect(NO_DEVICE)
     } else {
-        EmbryoGpu::new(cfg.clone(), a.batch, a.seq, &params).expect(NO_DEVICE)
+        EmbryoGpu::new(cfg.clone(), bm, a.seq, &params).expect(NO_DEVICE)
     };
     if a.dropless {
         println!("dropless routing: capacity = every row");
+    }
+    // K > 1: every carried stream (batch row) keeps its own store; micro-batch
+    // j's rows run with store j swapped into the instance (j = 0: its own)
+    let mut carry_sets: Vec<Option<crate::model::CarryState>> = Vec::new();
+    if k > 1 {
+        assert!(
+            teacher.is_none() && kd_teacher.is_none() && a.train_only.is_empty() && a.freeze_donor == 0,
+            "--accum supports plain training only (no distillation, --train-only or --freeze-donor)"
+        );
+        gpu.accum_enable();
+        if a.carry {
+            carry_sets = (1..k).map(|_| Some(gpu.carry_store_like())).collect();
+        }
+        println!("gradient accumulation: {k} micro-batches of {bm} rows a step (one optimizer step over {} rows)", a.batch);
     }
     if let Some(t) = kd_teacher.as_ref() {
         gpu.enable_kd(a.kd_w, t);
@@ -967,11 +987,16 @@ pub fn birth(a: BirthArgs) {
     let phase_telemetry =
         cfg.phase_delta_active() && std::env::var_os("EMBRYO_PHASE_TELEMETRY").is_some();
     let val_batches = (val.tokens.len() / (m + 1)).clamp(1, 8);
+    // the mean loss of a --batch window set, in micro-batches of the instance's rows
+    let eval_rows = |gpu: &EmbryoGpu, tokens: &[u32], targets: &[u32]| -> f32 {
+        let rows = bm * a.seq;
+        tokens.chunks_exact(rows).zip(targets.chunks_exact(rows)).map(|(x, y)| gpu.eval_loss(x, y)).sum::<f32>() / k as f32
+    };
     let eval = |gpu: &EmbryoGpu, tokens: &mut Vec<u32>, targets: &mut Vec<u32>| -> f32 {
         let mut s = 0.0f32;
         for i in 0..val_batches {
             Sampler::fixed_batch(&val, a.batch, a.seq, i, tokens, targets);
-            s += gpu.eval_loss(tokens, targets);
+            s += eval_rows(gpu, tokens, targets);
         }
         s / val_batches as f32
     };
@@ -991,7 +1016,7 @@ pub fn birth(a: BirthArgs) {
             let mut s = 0.0f32;
             for i in 0..nb {
                 Sampler::fixed_batch(sh, a.batch, a.seq, i, tokens, targets);
-                s += gpu.eval_loss(tokens, targets);
+                s += eval_rows(gpu, tokens, targets);
             }
             out.push_str(&format!("  {name} {:.4} (ppl {:.2}, {nb} batches)", s / nb as f32, (s / nb as f32).exp()));
         }
@@ -1015,11 +1040,22 @@ pub fn birth(a: BirthArgs) {
     for step in step0 as usize..a.steps {
         if let Some(st) = stream.as_mut() {
             let reset = st.batch_mix(&train, &mut tokens, &mut targets);
-            gpu.carry_begin(&reset);
+            if k == 1 {
+                gpu.carry_begin(&reset);
+            }
             last_reset = reset;
         } else {
             sampler.batch_mix(&train, &mut tokens, &mut targets);
         }
+        let logged = step % log_every == 0;
+        // K > 1: the per-position losses and carried-state statistics of the
+        // micro-batches, in row order (the carried windows commit inside)
+        let mut micro_per: Vec<f32> = Vec::new();
+        let mut micro_stats: Vec<Vec<Option<(f32, f32, Vec<f32>)>>> = Vec::new();
+        // a step that refreshes the descriptor subspaces: with K > 1 their
+        // covariances pool over the micro-batches (one batch's rows)
+        let pca_now = a.pca_every > 0 && !a.freeze_desc && a.train_only.is_empty() && (step + 1) % a.pca_every == 0;
+        let mut cov_pool: (Vec<f32>, Vec<u32>) = (Vec::new(), Vec::new());
         if !cfg.anchor_train_windows.is_empty()
             && step >= served_from
             && !gpu.anchor_fixed_window.get()
@@ -1062,7 +1098,38 @@ pub fn birth(a: BirthArgs) {
                 if let Some(t) = kd_teacher.as_ref() {
                     kd_loss = gpu.kd_gather(t, &tokens, &targets, a.kd_skip);
                 }
-                let (l, g, ms) = gpu.train_step(&tokens, &targets, lr, wd, a.clip);
+                let (l, g, ms) = if k > 1 {
+                    let rows = bm * a.seq;
+                    let (mut lsum, mut nsum) = (0.0f64, 0usize);
+                    for j in 0..k {
+                        if a.carry {
+                            if j > 0 {
+                                std::mem::swap(&mut gpu.carry, &mut carry_sets[j - 1]);
+                            }
+                            gpu.carry_begin(&last_reset[j * bm..(j + 1) * bm]);
+                        }
+                        let (l, n) = gpu.accum_micro(&tokens[j * rows..(j + 1) * rows], &targets[j * rows..(j + 1) * rows], j == 0);
+                        lsum += l as f64 * n as f64;
+                        nsum += n;
+                        if pca_now {
+                            gpu.subspace_cov_add(&mut cov_pool);
+                        }
+                        if a.carry {
+                            micro_per.extend(gpu.per_position_loss());
+                            gpu.carry_commit();
+                            if logged {
+                                micro_stats.push(gpu.carry_state_stats());
+                            }
+                            if j > 0 {
+                                std::mem::swap(&mut gpu.carry, &mut carry_sets[j - 1]);
+                            }
+                        }
+                    }
+                    let g = gpu.accum_apply(lr, wd, a.clip, nsum);
+                    ((lsum / nsum.max(1) as f64) as f32, g, 0.0)
+                } else {
+                    gpu.train_step(&tokens, &targets, lr, wd, a.clip)
+                };
                 if !a.train_only.is_empty() {
                     // AdamW momentum and decay must not move the frozen part either
                     #[allow(unused_unsafe)]
@@ -1076,13 +1143,17 @@ pub fn birth(a: BirthArgs) {
         };
         let ms = t.elapsed().as_secs_f64() * 1e3;
         if let (Some(st), Some(acc)) = (stream.as_ref(), carry_acc.as_mut()) {
-            let per = gpu.per_position_loss();
-            gpu.carry_commit();
-            // The carried-state statistics read every state back and sum it on
-            // the host (25 MB at 340M B8, the card idle meanwhile): only on the
-            // steps that print them; the depth table samples those steps.
-            let logged = step % log_every == 0;
-            let stats = if logged { gpu.carry_state_stats() } else { Vec::new() };
+            let (per, stats) = if k > 1 {
+                (std::mem::take(&mut micro_per), merge_carry_stats(&micro_stats))
+            } else {
+                let per = gpu.per_position_loss();
+                gpu.carry_commit();
+                // The carried-state statistics read every state back and sum it on
+                // the host (25 MB at 340M B8, the card idle meanwhile): only on the
+                // steps that print them; the depth table samples those steps.
+                let stats = if logged { gpu.carry_state_stats() } else { Vec::new() };
+                (per, stats)
+            };
             let line = acc.push(gpu.step, &per, a.seq, &last_reset, &st.depths(), &stats);
             if logged {
                 println!("{line}");
@@ -1094,8 +1165,12 @@ pub fn birth(a: BirthArgs) {
             0.98 * ema + 0.02 * loss
         };
         // Frozen routing means frozen subspaces too: a refreshed desc.u reroutes every expert.
-        if a.pca_every > 0 && !a.freeze_desc && a.train_only.is_empty() && (step + 1) % a.pca_every == 0 {
-            gpu.update_subspaces(&mut cov_ema, 0.9);
+        if pca_now {
+            if k > 1 {
+                gpu.subspaces_from(&cov_pool.0, &cov_pool.1, &mut cov_ema, 0.9);
+            } else {
+                gpu.update_subspaces(&mut cov_ema, 0.9);
+            }
         }
         if step % log_every == 0 || step + 1 == a.steps {
             let dtag = if teacher.is_some() {
@@ -1192,6 +1267,23 @@ pub fn birth(a: BirthArgs) {
     if let Some(acc) = carry_acc.as_ref() {
         print!("{}", acc.report());
     }
+}
+
+/// The carried-state statistics of K micro-batches' stores as one batch's
+/// (`EmbryoGpu::carry_state_stats` per layer: rms over every (row, head) —
+/// the stores are the same size —, max |s|, per-row rms in row order).
+fn merge_carry_stats(parts: &[Vec<Option<(f32, f32, Vec<f32>)>>]) -> Vec<Option<(f32, f32, Vec<f32>)>> {
+    let Some(first) = parts.first() else { return Vec::new() };
+    (0..first.len())
+        .map(|l| {
+            let layer: Vec<&(f32, f32, Vec<f32>)> = parts.iter().filter_map(|p| p[l].as_ref()).collect();
+            (!layer.is_empty()).then(|| {
+                let ms = layer.iter().map(|x| (x.0 as f64).powi(2)).sum::<f64>() / layer.len() as f64;
+                let mx = layer.iter().fold(0.0f32, |m, x| m.max(x.1));
+                (ms.sqrt() as f32, mx, layer.iter().flat_map(|x| x.2.iter().copied()).collect())
+            })
+        })
+        .collect()
 }
 
 /// Depth profile of a checkpoint (no-grad): one carried stream of
