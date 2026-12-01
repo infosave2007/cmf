@@ -16,6 +16,11 @@ pub(super) struct Shared<T>(pub *mut T);
 unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
 impl<T> Shared<T> {
+    /// The pointer (a method, so a closure captures the `Sync` wrapper, not the raw field).
+    pub(super) fn ptr(&self) -> *mut T {
+        self.0
+    }
+
     /// # Safety
     /// The caller guarantees `[at, at + len)` is in bounds and that no other
     /// thread touches it for the life of the slice.
@@ -119,15 +124,34 @@ simd_fn!(
 
 #[inline(always)]
 fn softmax_scaled_body(x: &mut [f32], scale: f32) {
+    // The two reductions run in eight lanes, so every loop here vectorizes: with one running
+    // maximum and one running sum the compiler kept the whole row — the exponentials too — scalar.
+    let mut lanes = [f32::NEG_INFINITY; 8];
+    let chunks = x.chunks_exact(8);
+    let tail = chunks.remainder();
+    for c in chunks {
+        for (m, &v) in lanes.iter_mut().zip(c) {
+            *m = m.max(v);
+        }
+    }
     let mut max = f32::NEG_INFINITY;
-    for &v in x.iter() {
-        max = max.max(v);
+    for m in lanes.into_iter().chain(tail.iter().copied()) {
+        max = max.max(m);
+    }
+    for v in x.iter_mut() {
+        *v = exp_f((*v - max) * scale);
+    }
+    let mut sums = [0.0f32; 8];
+    let chunks = x.chunks_exact(8);
+    let tail = chunks.remainder();
+    for c in chunks {
+        for (s, &v) in sums.iter_mut().zip(c) {
+            *s += v;
+        }
     }
     let mut sum = 0.0f32;
-    for v in x.iter_mut() {
-        let e = exp_f((*v - max) * scale);
-        *v = e;
-        sum += e;
+    for s in sums.into_iter().chain(tail.iter().copied()) {
+        sum += s;
     }
     let inv = 1.0 / sum;
     for v in x.iter_mut() {
