@@ -307,6 +307,7 @@ impl Conv2d {
     fn winograd(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
         let (ic, oc) = (self.ic, self.oc);
         let (th, tw) = (h.div_ceil(4), w.div_ceil(4));
+        let tp = std::time::Instant::now();
         // U[f][o][c]: the transformed kernels, f the position in the 6×6 tile
         let mut u = vec![0f32; 36 * oc * ic];
         {
@@ -334,10 +335,12 @@ impl Conv2d {
         let band = ((32 << 20) / (36 * ic.max(oc) * 4 * tw)).clamp(1, th);
         let mut v = vec![0f32; 36 * band * tw * ic];
         let mut m = vec![0f32; 36 * band * tw * oc];
+        prof_add(0, tp);
         let mut t0 = 0;
         while t0 < th {
             let rows = band.min(th - t0);
             let nt = rows * tw;
+            let tp = std::time::Instant::now();
             // the input transform, a tile row a task: the vertical pass over
             // whole rows, then the horizontal one over six lanes at a time
             {
@@ -380,9 +383,13 @@ impl Conv2d {
                     }
                 }));
             }
+            prof_add(1, tp);
+            let tp = std::time::Instant::now();
             for f in 0..36 {
                 gemm(&v[f * nt * ic..(f + 1) * nt * ic], &u[f * oc * ic..(f + 1) * oc * ic], &mut m[f * nt * oc..(f + 1) * nt * oc], nt, ic, oc);
             }
+            prof_add(2, tp);
+            let tp = std::time::Instant::now();
             // the output transform into the picture's rows: the horizontal pass
             // over six lanes, then the vertical one
             {
@@ -415,6 +422,7 @@ impl Conv2d {
                     }
                 }));
             }
+            prof_add(3, tp);
             t0 += rows;
         }
         out
@@ -514,6 +522,13 @@ fn wino_out(m: [f32; 6]) -> [f32; 4] {
     [m[0] + a + c, b + 2.0 * d, a + 4.0 * c, b + 8.0 * d + m[5]]
 }
 
+/// `CMF_VAE_PROF=1`: nanoseconds of the host chain's parts (allocation and
+/// kernels, input transform, products, output transform, norms with SiLU).
+static PROF: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+fn prof_add(i: usize, t: std::time::Instant) {
+    PROF[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A buffer several tasks write disjoint parts of.
 struct SharedPtr(*mut f32);
 unsafe impl Send for SharedPtr {}
@@ -561,6 +576,7 @@ impl GroupNorm {
     }
 
     pub fn apply(&self, x: &mut [f32], h: usize, w: usize) {
+        let tp = std::time::Instant::now();
         let c = self.w.len();
         let per = c / self.g;
         let hw = h * w;
@@ -597,10 +613,12 @@ impl GroupNorm {
                 }
             }
         }));
+        prof_add(4, tp);
     }
 }
 
 fn silu(x: &mut [f32]) {
+    let tp = std::time::Instant::now();
     let nt = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -612,6 +630,7 @@ fn silu(x: &mut [f32]) {
             });
         }
     });
+    prof_add(5, tp);
 }
 
 /// Nearest-neighbour ×2 upsample, NCHW.
@@ -1102,7 +1121,9 @@ impl VaeDecoder {
         }
         self.norm_out.apply(&mut x, h, w);
         silu(&mut x);
-        stage!("conv_out", self.conv_out.apply(&x, h, w))
+        let y = stage!("conv_out", self.conv_out.apply(&x, h, w));
+        prof_report("decoder");
+        y
     }
 }
 
@@ -1199,7 +1220,18 @@ impl VaeEncoder {
         x = self.mid_res2.apply(&x, h, w);
         self.norm_out.apply(&mut x, h, w);
         silu(&mut x);
-        self.conv_out.apply(&x, h, w)
+        let y = self.conv_out.apply(&x, h, w);
+        prof_report("encoder");
+        y
+    }
+}
+
+/// Prints and clears the parts' times.
+fn prof_report(name: &str) {
+    if std::env::var("CMF_VAE_PROF").is_ok() {
+        let names = ["kernels", "input", "products", "output", "norm", "silu"];
+        let s: Vec<String> = names.iter().zip(&PROF).map(|(n, p)| format!("{n} {:.2}", p.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)).collect();
+        eprintln!("vae {name} host, s: {}", s.join(" · "));
     }
 }
 
