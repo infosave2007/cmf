@@ -715,7 +715,10 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input a.png 
 cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # сжатая модель или официальный релиз
 ```
 
-@@RU@@
+Картинка любого размера проходит плитками, память от размера не растёт. На NVIDIA L4 512 → 2048 px занимает 13,6 с через CUDA
+(код авторов на PyTorch в bfloat16 на той же карте — 15,3 с) и 15,7 с через Vulkan, 6,2–6,5 ГБ карты; 2048 → 8192 px — 179 с
+(PyTorch 203 с). Плитка результата на MacBook Air M4 через Metal — 14 с. Картинки 8-битного файла в 46,1 дБ PSNR от эталона
+float32, собственный режим релиза bfloat16 — в 35,7 дБ (16 сцен, ×4).
 
 ### GigaAM-v4 (0.9.21)
 
