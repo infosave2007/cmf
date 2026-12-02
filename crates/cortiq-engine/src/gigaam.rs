@@ -21,7 +21,7 @@
 //! float GEMM.
 
 mod decode;
-mod int8;
+pub(crate) mod int8;
 mod ops;
 pub mod vad;
 

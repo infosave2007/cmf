@@ -23,6 +23,7 @@
 //!    picture's edges. No noise anywhere: a run is deterministic.
 
 use crate::dit::cmf_f32;
+use crate::gigaam::int8;
 use crate::pool::Pool;
 use crate::attention::softmax_row;
 use crate::s2v::{Lin, Rows, freqs, gelu, layer_norm_row, pool_rows, rms_row, silu};
@@ -78,6 +79,58 @@ struct Block {
     table: Vec<f32>,
 }
 
+/// A block's eight-bit projections repacked for the int8 product, in the
+/// order q, k, v, attention output, w1, w2.
+struct Int8Block(Vec<(int8::Packed, Vec<f32>)>);
+
+impl Int8Block {
+    /// `None` where the CPU has no VNNI, under `CMF_KSR_INT8=0`, or when a
+    /// projection is not a q8_2f tensor.
+    fn of(model: &CmfModel, b: &Block, pool: Option<&Pool>) -> Option<Int8Block> {
+        if !int8::available() || std::env::var("CMF_KSR_INT8").as_deref() == Ok("0") {
+            return None;
+        }
+        let mut out = Vec::with_capacity(6);
+        for l in [&b.q, &b.k, &b.v, &b.o, &b.w1, &b.w2] {
+            let e = model.tensors.get(l.w.graph_w()?.1.idx)?;
+            if e.dtype != cortiq_core::TensorDtype::Q8_2f {
+                return None;
+            }
+            let (rows, cols) = (e.shape[0], e.shape[1]);
+            let bytes = model.entry_bytes(e);
+            let half = |at: usize, n: usize| -> Vec<f32> {
+                bytes[at..at + 2 * n].chunks_exact(2).map(|p| cortiq_core::quant::f16_to_f32(u16::from_le_bytes([p[0], p[1]]))).collect()
+            };
+            let body = rows * cols;
+            let (rs, field) = (half(body, rows), half(body + 2 * rows, cols));
+            out.push((int8::pack(&bytes[..body], &rs, rows, cols, pool), field));
+        }
+        Some(Int8Block(out))
+    }
+}
+
+/// `l` over `x` `[n][cols]` (with its bias): the int8 product, or the float one.
+fn project(l: &Lin, packed: Option<&(int8::Packed, Vec<f32>)>, x: &[f32], n: usize, pool: Option<&Pool>, bias: bool) -> Vec<f32> {
+    let rows = l.rows();
+    let mut y = vec![0f32; n * rows];
+    match packed {
+        Some((p, field)) => int8::matmul(p, field, x, n, &mut y, pool),
+        None => crate::s2v::host_lin(&l.w, x, n, &mut y, pool),
+    }
+    if let Some(b) = l.b.as_ref().filter(|_| bias) {
+        let sr = Rows(y.as_mut_ptr());
+        pool_rows(pool, n, &|lo, hi| {
+            for r in lo..hi {
+                // SAFETY: disjoint rows.
+                for (d, &v) in unsafe { sr.at(r * rows, rows) }.iter_mut().zip(b) {
+                    *d += v;
+                }
+            }
+        });
+    }
+    y
+}
+
 pub struct KsrDit {
     pub model: Arc<CmfModel>,
     pool: Option<Arc<Pool>>,
@@ -92,6 +145,8 @@ pub struct KsrDit {
     out_shift: Vec<f32>,
     out_scale: Vec<f32>,
     blocks: Vec<Block>,
+    /// The int8 products' weights, repacked at the first host forward.
+    packed: std::sync::OnceLock<Vec<Option<Int8Block>>>,
 }
 
 /// The modulation of one timestep.
@@ -172,6 +227,7 @@ impl KsrDit {
             out_shift,
             out_scale,
             blocks,
+            packed: std::sync::OnceLock::new(),
         })
     }
 
@@ -293,13 +349,15 @@ impl KsrDit {
             });
         };
         let zeros = vec![0f32; d];
+        let packed = self.packed.get_or_init(|| self.blocks.iter().map(|b| Int8Block::of(&self.model, b, pool)).collect());
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
         for (b, blk) in self.blocks.iter().enumerate() {
             let m = |k: usize| &mods.blocks[(b * MODS + k) * d..(b * MODS + k + 1) * d];
+            let p8 = |i: usize| packed[b].as_ref().map(|p| &p.0[i]);
             let h = norm(&x, m(0), m(1));
-            let mut q = blk.q.apply(&h, n, pool);
-            let mut k = blk.k.apply(&h, n, pool);
-            let v = blk.v.apply(&h, n, pool);
+            let mut q = project(&blk.q, p8(0), &h, n, pool, true);
+            let mut k = project(&blk.k, p8(1), &h, n, pool, true);
+            let v = project(&blk.v, p8(2), &h, n, pool, true);
             for (buf, w) in [(&mut q, &blk.qn), (&mut k, &blk.kn)] {
                 let sr = Rows(buf.as_mut_ptr());
                 pool_rows(pool, n, &|lo, hi| {
@@ -345,11 +403,10 @@ impl KsrDit {
                 }
             }
             // the output bias is part of the constant
-            let mut y = vec![0f32; n * d];
-            crate::s2v::host_lin(&blk.o.w, &att, n, &mut y, pool);
+            let y = project(&blk.o, p8(3), &att, n, pool, false);
             add(&mut x, &y, m(2), m(3));
             let h = norm(&x, m(4), m(5));
-            let mut mid = blk.w1.apply(&h, n, pool);
+            let mut mid = project(&blk.w1, p8(4), &h, n, pool, true);
             let sr = Rows(mid.as_mut_ptr());
             pool_rows(pool, n, &|lo, hi| {
                 for r in lo..hi {
@@ -359,7 +416,7 @@ impl KsrDit {
                     }
                 }
             });
-            let y = blk.w2.apply(&mid, n, pool);
+            let y = project(&blk.w2, p8(5), &mid, n, pool, true);
             add(&mut x, &y, m(6), &zeros);
         }
         let h = norm(&x, &mods.fin[..d], &mods.fin[d..]);

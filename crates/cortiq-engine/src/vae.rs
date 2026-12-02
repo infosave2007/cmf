@@ -242,6 +242,9 @@ impl Conv2d {
                 return out;
             }
         }
+        if !down && self.k == 3 && h >= 16 && w >= 16 && self.ic >= 16 && self.oc >= 16 && std::env::var("CMF_VAE_WINO").as_deref() != Ok("0") {
+            return self.winograd(x, h, w);
+        }
         let pad = self.k / 2;
         let ick2 = self.ic * self.k * self.k;
         let mut out = vec![0f32; self.oc * h * w];
@@ -297,6 +300,193 @@ impl Conv2d {
         }
         out
     }
+
+    /// The same-size 3×3 convolution as Winograd's F(4×4, 3×3): a quarter of
+    /// the multiplications and no im2col matrix. Tiles of 4×4 outputs, the
+    /// 36 transformed positions as 36 products over bands of tile rows.
+    fn winograd(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let (ic, oc) = (self.ic, self.oc);
+        let (th, tw) = (h.div_ceil(4), w.div_ceil(4));
+        // U[f][o][c]: the transformed kernels, f the position in the 6×6 tile
+        let mut u = vec![0f32; 36 * oc * ic];
+        {
+            let up = SharedPtr(u.as_mut_ptr());
+            par_for(oc, |o| {
+                for c in 0..ic {
+                    let k = &self.w[(o * ic + c) * 9..(o * ic + c + 1) * 9];
+                    let mut t = [[0f32; 3]; 6];
+                    for (r, g) in WINO_G.iter().enumerate() {
+                        for j in 0..3 {
+                            t[r][j] = g[0] * k[j] + g[1] * k[3 + j] + g[2] * k[6 + j];
+                        }
+                    }
+                    for a in 0..6 {
+                        for (b, g) in WINO_G.iter().enumerate() {
+                            let v = t[a][0] * g[0] + t[a][1] * g[1] + t[a][2] * g[2];
+                            // SAFETY: row `o` belongs to this task alone.
+                            unsafe { *up.at((a * 6 + b) * oc * ic + o * ic + c) = v };
+                        }
+                    }
+                }
+            });
+        }
+        let mut out = vec![0f32; oc * h * w];
+        let band = ((32 << 20) / (36 * ic.max(oc) * 4 * tw)).clamp(1, th);
+        let mut v = vec![0f32; 36 * band * tw * ic];
+        let mut m = vec![0f32; 36 * band * tw * oc];
+        let mut t0 = 0;
+        while t0 < th {
+            let rows = band.min(th - t0);
+            let nt = rows * tw;
+            // the input transform, a tile row a task
+            {
+                let vp = SharedPtr(v.as_mut_ptr());
+                par_for(rows, |tr| {
+                    let ty = t0 + tr;
+                    for tx in 0..tw {
+                        let t = tr * tw + tx;
+                        for c in 0..ic {
+                            let plane = &x[c * h * w..(c + 1) * h * w];
+                            let mut d = [[0f32; 6]; 6];
+                            for (i, dr) in d.iter_mut().enumerate() {
+                                let sy = (ty * 4 + i) as isize - 1;
+                                if sy < 0 || sy >= h as isize {
+                                    continue;
+                                }
+                                let row = &plane[sy as usize * w..(sy as usize + 1) * w];
+                                let sx = (tx * 4) as isize - 1;
+                                if sx >= 0 && sx as usize + 6 <= w {
+                                    dr.copy_from_slice(&row[sx as usize..sx as usize + 6]);
+                                } else {
+                                    for (j, q) in dr.iter_mut().enumerate() {
+                                        let xx = sx + j as isize;
+                                        if xx >= 0 && xx < w as isize {
+                                            *q = row[xx as usize];
+                                        }
+                                    }
+                                }
+                            }
+                            // rows, then columns
+                            let mut e = [[0f32; 6]; 6];
+                            for j in 0..6 {
+                                let col = wino_in([d[0][j], d[1][j], d[2][j], d[3][j], d[4][j], d[5][j]]);
+                                for i in 0..6 {
+                                    e[i][j] = col[i];
+                                }
+                            }
+                            for (i, er) in e.iter().enumerate() {
+                                for (j, val) in wino_in(*er).into_iter().enumerate() {
+                                    // SAFETY: tile `t` belongs to this task alone.
+                                    unsafe { *vp.at((i * 6 + j) * nt * ic + t * ic + c) = val };
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            for f in 0..36 {
+                gemm(&v[f * nt * ic..(f + 1) * nt * ic], &u[f * oc * ic..(f + 1) * oc * ic], &mut m[f * nt * oc..(f + 1) * nt * oc], nt, ic, oc);
+            }
+            // the output transform into the picture's rows
+            {
+                let op = SharedPtr(out.as_mut_ptr());
+                let mp = &m;
+                par_for(rows, |tr| {
+                    let ty = t0 + tr;
+                    for tx in 0..tw {
+                        let t = tr * tw + tx;
+                        for o in 0..oc {
+                            let mut e = [[0f32; 6]; 6];
+                            for (i, er) in e.iter_mut().enumerate() {
+                                for (j, q) in er.iter_mut().enumerate() {
+                                    *q = mp[(i * 6 + j) * nt * oc + t * oc + o];
+                                }
+                            }
+                            let mut a = [[0f32; 6]; 4];
+                            for j in 0..6 {
+                                let col = wino_out([e[0][j], e[1][j], e[2][j], e[3][j], e[4][j], e[5][j]]);
+                                for i in 0..4 {
+                                    a[i][j] = col[i];
+                                }
+                            }
+                            for (i, ar) in a.iter().enumerate() {
+                                let oy = ty * 4 + i;
+                                if oy >= h {
+                                    break;
+                                }
+                                for (j, val) in wino_out(*ar).into_iter().enumerate() {
+                                    let ox = tx * 4 + j;
+                                    if ox < w {
+                                        // SAFETY: tile rows write disjoint picture rows.
+                                        unsafe { *op.at(o * h * w + oy * w + ox) = val + self.b[o] };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            t0 += rows;
+        }
+        out
+    }
+}
+
+const WINO_G: [[f32; 3]; 6] = [
+    [0.25, 0.0, 0.0],
+    [-1.0 / 6.0, -1.0 / 6.0, -1.0 / 6.0],
+    [-1.0 / 6.0, 1.0 / 6.0, -1.0 / 6.0],
+    [1.0 / 24.0, 1.0 / 12.0, 1.0 / 6.0],
+    [1.0 / 24.0, -1.0 / 12.0, 1.0 / 6.0],
+    [0.0, 0.0, 1.0],
+];
+
+#[inline(always)]
+fn wino_in(d: [f32; 6]) -> [f32; 6] {
+    [
+        4.0 * d[0] - 5.0 * d[2] + d[4],
+        -4.0 * d[1] - 4.0 * d[2] + d[3] + d[4],
+        4.0 * d[1] - 4.0 * d[2] - d[3] + d[4],
+        -2.0 * d[1] - d[2] + 2.0 * d[3] + d[4],
+        2.0 * d[1] - d[2] - 2.0 * d[3] + d[4],
+        4.0 * d[1] - 5.0 * d[3] + d[5],
+    ]
+}
+
+#[inline(always)]
+fn wino_out(m: [f32; 6]) -> [f32; 4] {
+    let (a, b, c, d) = (m[1] + m[2], m[1] - m[2], m[3] + m[4], m[3] - m[4]);
+    [m[0] + a + c, b + 2.0 * d, a + 4.0 * c, b + 8.0 * d + m[5]]
+}
+
+/// A buffer several tasks write disjoint parts of.
+struct SharedPtr(*mut f32);
+unsafe impl Send for SharedPtr {}
+unsafe impl Sync for SharedPtr {}
+impl SharedPtr {
+    /// SAFETY: no other task writes or reads element `i` at the same time.
+    unsafe fn at(&self, i: usize) -> *mut f32 {
+        unsafe { self.0.add(i) }
+    }
+}
+
+/// `f(i)` for `i < n`, the tasks pulled by the cores one at a time.
+fn par_for(n: usize, f: impl Fn(usize) + Sync) {
+    let nt = std::thread::available_parallelism().map_or(4, |t| t.get()).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..nt {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    f(i);
+                }
+            });
+        }
+    });
 }
 
 /// GroupNorm over channel groups (eps 1e-6, affine), NCHW in place.
@@ -1216,6 +1406,36 @@ mod tests {
         let e: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
         let n: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
         assert!((e / n).sqrt() < 5e-3, "{name}: the device chain is {:.2e} from the host", (e / n).sqrt());
+    }
+
+    /// Winograd's products against the im2col ones, over sides that are not a
+    /// multiple of the tile and a channel count that is not a round one.
+    #[test]
+    fn winograd_matches_im2col() {
+        let mut s = 21u64;
+        let c = rconv(&mut s, 20, 24, 3);
+        let (h, w) = (37, 50);
+        let x = rnd(&mut s, 20 * h * w, 1.0);
+        let a = c.winograd(&x, h, w);
+        let mut plain = vec![0f32; 24 * h * w];
+        for o in 0..24 {
+            for y in 0..h as isize {
+                for xx in 0..w as isize {
+                    let mut v = c.b[o];
+                    for i in 0..20 {
+                        for (k, wt) in c.w[(o * 20 + i) * 9..(o * 20 + i + 1) * 9].iter().enumerate() {
+                            let (sy, sx) = (y + k as isize / 3 - 1, xx + k as isize % 3 - 1);
+                            if sy >= 0 && sx >= 0 && sy < h as isize && sx < w as isize {
+                                v += wt * x[i * h * w + sy as usize * w + sx as usize];
+                            }
+                        }
+                    }
+                    plain[o * h * w + y as usize * w + xx as usize] = v;
+                }
+            }
+        }
+        let d = a.iter().zip(&plain).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        assert!(d < 2e-4, "max |Δ| {d}");
     }
 
     /// A small decoder and encoder, 128 and 256 channels wide, through the
