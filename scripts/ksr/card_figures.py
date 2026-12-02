@@ -3,7 +3,7 @@
 
     card_figures.py DATA.json OUT_DIR   (rsvg-convert on PATH)
 
-DATA.json: {stand: {series: [rows]}}, a row {"side": the output's side in pixels, "time": seconds, "mem_gb": peak}.
+DATA.json (card_data.py): {"speed": {stand: {series: [rows]}}}, a row {"side": the output's side in pixels, "time": seconds, "mem_gb": peak}.
 One figure a stand, speed_<stand>_<lang>.png: the time, the time a megapixel of the output and the peak memory against
 the output's size. Each line is named at its end.
 """
@@ -116,7 +116,7 @@ def fig(lang, stand, d):
 
 
 if __name__ == "__main__":
-    data = json.load(open(sys.argv[1]))
+    data = json.load(open(sys.argv[1]))["speed"]
     cf.out = sys.argv[2]
     os.makedirs(cf.out, exist_ok=True)
     for lang in T:
