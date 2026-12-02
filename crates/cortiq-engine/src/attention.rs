@@ -279,6 +279,24 @@ pub(crate) unsafe fn vexpq_f32(x: core::arch::aarch64::float32x4_t) -> core::arc
     }
 }
 
+/// Numerically stable in-place softmax of one score row, the plain loop of
+/// the targets without a vector form below (32-bit ARM, RISC-V, wasm).
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(crate) fn softmax_row(row: &mut [f32]) {
+    let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0f32;
+    for v in row.iter_mut() {
+        *v = (*v - mx).exp();
+        sum += *v;
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for v in row.iter_mut() {
+            *v *= inv;
+        }
+    }
+}
+
 /// Numerically stable in-place softmax of one score row — vectorized
 /// max / exp / sum on aarch64 (scalar exp only on the tail).
 #[cfg(target_arch = "aarch64")]

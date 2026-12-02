@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A panic in a pool worker reaches the caller as a panic once the rest of the job has ended, and the pool takes the
   next job (on a server: an error answer). Before, the dead worker never finished its share and the caller waited
   forever.
+- The engine builds again on targets that are neither x86-64 nor aarch64 (32-bit Android): the Kandinsky ImageSR host attention
+  called a vectorized softmax that only those two have. 0.9.25 has no armv7 Android library for that reason.
 
 ## [0.9.25] — 2026-12-02
 
