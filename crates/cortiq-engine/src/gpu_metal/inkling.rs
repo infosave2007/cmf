@@ -811,7 +811,7 @@ impl Dev {
         if let Some(dr) = self.draft.as_mut() {
             let need = need + dr.block;
             for l in dr.layers.iter_mut().filter(|l| !l.ring && l.cap < need) {
-                let cap = need.max(l.cap * 2).next_power_of_two();
+                let cap = (need + 1024).next_multiple_of(4096);
                 let (k, v) = (shared(c, cap * kvs * 2), shared(c, cap * kvs * 2));
                 let old = l.cap * kvs * 2;
                 unsafe {
@@ -822,7 +822,7 @@ impl Dev {
             }
         }
         for s in self.slots.iter_mut().filter(|s| s.ring == 0 && s.cap < need) {
-            let cap = need.max(s.cap * 2).next_power_of_two();
+            let cap = (need + 1024).next_multiple_of(4096);
             let (k, v) = (shared(c, cap * kvs * 2), shared(c, cap * kvs * 2));
             let old = s.cap * kvs * 2;
             unsafe {
@@ -950,6 +950,76 @@ pub(crate) fn forward(id: u64, g: &Globals, layers: &[Layer], cfg: &Cfg, ids: &[
                 *logits = v.to_vec();
             }
         }
+        at += n;
+    }
+    true
+}
+
+impl Dev {
+    /// The buffers' byte spans of [`save`] at `pos`, in order.
+    fn spans<'a>(&'a self, cfg: &Cfg, from: usize, pos: usize, full: bool) -> Vec<(&'a Buffer, usize, usize)> {
+        let row = cfg.nkv * cfg.hd * 2;
+        let mut v: Vec<(&'a Buffer, usize, usize)> = Vec::new();
+        let rows = |b: &'a Buffer, ring: usize, from: usize| crate::inkling::row_spans(ring, from, pos, row).into_iter().map(move |(o, n)| (b, o, n));
+        for s in &self.slots {
+            if full == (s.ring == 0) {
+                let from = if full { from } else { pos.saturating_sub(cfg.window) };
+                v.extend(rows(&s.k, s.ring, from));
+                v.extend(rows(&s.v, s.ring, from));
+            }
+            if !full {
+                v.extend(s.rings.iter().zip(&self.rw).map(|(r, w)| (r, 0, (KC - 1) * w * 4)));
+            }
+        }
+        if let Some(dr) = &self.draft {
+            for l in &dr.layers {
+                if full != l.ring {
+                    let (ring, from) = if full { (0, from) } else { (l.cap, pos.saturating_sub(dr.window)) };
+                    v.extend(rows(&l.ck, ring, from));
+                    v.extend(rows(&l.cv, ring, from));
+                }
+            }
+            if !full {
+                v.push((&dr.fr, 0, FR * cfg.dim * 4));
+            }
+        }
+        v
+    }
+}
+
+/// Is this sequence the one on the device?
+pub(crate) fn holds(id: u64) -> bool {
+    DEVICES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&id))
+}
+
+/// `gpu::inkling_save` (shared memory: copied on the host).
+pub(crate) fn save(id: u64, cfg: &Cfg, from: usize, pos: usize, full: bool) -> Option<Vec<u8>> {
+    let guard = DEVICES.lock().unwrap();
+    let d = guard.as_ref().and_then(|m| m.get(&id))?;
+    let spans = d.spans(cfg, from, pos, full);
+    let mut out = Vec::with_capacity(spans.iter().map(|s| s.2).sum());
+    for (b, o, n) in spans {
+        if (o + n) as u64 > b.length() {
+            return None;
+        }
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts((b.contents() as *const u8).add(o), n) });
+    }
+    Some(out)
+}
+
+/// `gpu::inkling_load`.
+pub(crate) fn load(id: u64, cfg: &Cfg, from: usize, pos: usize, full: bool, bytes: &[u8]) -> bool {
+    let Some(c) = ctx() else { return false };
+    let mut guard = DEVICES.lock().unwrap();
+    let Some(d) = guard.as_mut().and_then(|m| m.get_mut(&id)) else { return false };
+    d.ensure(c, pos, cfg.nkv * cfg.hd);
+    let spans = d.spans(cfg, from, pos, full);
+    if spans.iter().map(|s| s.2).sum::<usize>() != bytes.len() || spans.iter().any(|&(b, o, n)| (o + n) as u64 > b.length()) {
+        return false;
+    }
+    let mut at = 0usize;
+    for (b, o, n) in spans {
+        unsafe { std::ptr::copy_nonoverlapping(bytes[at..].as_ptr(), (b.contents() as *mut u8).add(o), n) };
         at += n;
     }
     true

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.24] — 2026-12-02
+
 ### Added
 - Embryo trainer on a 12 GB card: `cortiq-embryo birth --accum K` runs each step as K micro-batches of
   `batch / K` rows and one AdamW step, with the batch's dynamics (the gradient summed in place and weighted by
@@ -17,7 +19,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   B1 × 8 accumulated with bf16 GEMMs and 4 lanes runs 7 940 tok/s. The 56M: 25 500 → 36 400 tok/s.
   See [docs/EMBRYO_TRAINER_12GB.md](docs/EMBRYO_TRAINER_12GB.md).
 
+### Changed
+- Inkling-2-Mini and TML-d24-varloop in a conversation (`cortiq serve`, `cortiq run`), on CUDA, Vulkan, Metal and the
+  CPU: a prompt that repeats an earlier one reads only what is new. Before, every turn read the whole prompt again:
+  Inkling's windows and convolution rings could not go back over an answer the client sends back reworded or without
+  its reasoning. The sequence now keeps marks (the end of a long tool list, of the system prompt, of the last prompt
+  and of the one before the last user turn), each the window rows and rings as they stood there in host memory (at
+  most 164 MB; 328 MB over Vulkan), and continues from the last one the new prompt shares. A short unrelated request
+  in between (a chat's title) sets the conversation aside instead of ending it. The step after a tool call, an agent's
+  prompt of 18 690 tokens: MacBook Air M4 172 s → 1.35 s, NVIDIA L4 over CUDA 9.28 s → 0.33 s; 4 578 tokens on the L4
+  over Vulkan: 34.0 s → 1.18 s. A new chat with the same tools and system prompt starts in 0.75 s on the M4. Text
+  after going back, or after being set aside, is byte for byte the first run's (greedy; CUDA with and without drafts).
+  `CMF_KV_REUSE=0` reads every turn from the start.
+
 ### Fixed
+- Inkling's tool calls in a streamed answer (`stream: true`) lost their arguments (`"arguments": "{}"`, which Hermes
+  reports as `expected string, got NoneType`): the stream carries the model's own `args` key, which the parser did not
+  read. Whole answers were right.
 - Embryo trainer (CUDA and Vulkan): `moe_center` read an expert's row count from the wrong buffer, so the
   subspace refresh every 200 steps took up to 63 stale rows an expert into its covariance. Metal was right.
 

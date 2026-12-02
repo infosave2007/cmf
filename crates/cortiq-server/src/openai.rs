@@ -5,7 +5,7 @@
 use crate::AppState;
 use crate::streaming::{self, ChatStream};
 use crate::tool_calls::{
-    MiniMaxM3Stream, ToolHoldback, extract_minimax_m3_response, extract_tool_calls,
+    MiniMaxM3Stream, ToolHoldback, call_arguments, extract_minimax_m3_response, extract_tool_calls,
 };
 use axum::{
     Router,
@@ -2345,7 +2345,7 @@ fn bare_call_fallback(text: &str, allowed: &[String]) -> Option<serde_json::Valu
     if !allowed.iter().any(|a| a == name) {
         return None;
     }
-    let args = v.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+    let args = call_arguments(&v);
     if !args.is_object() {
         return None;
     }

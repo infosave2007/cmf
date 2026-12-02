@@ -1562,7 +1562,7 @@ impl Dev {
         let mut grew = false;
         let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inkling-grow") });
         for s in self.slots.iter_mut().filter(|s| s.ring == 0 && s.cap < need) {
-            let cap = need.max(s.cap * 2).next_power_of_two();
+            let cap = (need + 1024).next_multiple_of(4096);
             let (k, v) = (buf(c, "kc", cap * kvs * 4), buf(c, "vc", cap * kvs * 4));
             let old = (s.cap * kvs * 4) as u64;
             enc.copy_buffer_to_buffer(&s.k, 0, &k, 0, old);
@@ -1587,6 +1587,113 @@ impl Dev {
         }
         c.queue.submit(Some(enc.finish()));
     }
+}
+
+impl Dev {
+    /// The buffers' byte spans of [`save`] at `pos`, in order.
+    fn spans<'a>(&'a self, cfg: &Cfg, from: usize, pos: usize, full: bool) -> Vec<(&'a wgpu::Buffer, usize, usize)> {
+        let (kvs, hidden) = (cfg.nkv * cfg.hd, cfg.dim);
+        let mut v: Vec<(&'a wgpu::Buffer, usize, usize)> = Vec::new();
+        let rows = |b: &'a wgpu::Buffer, ring: usize, from: usize| crate::inkling::row_spans(ring, from, pos, kvs * 4).into_iter().map(move |(o, n)| (b, o, n));
+        for s in &self.slots {
+            if full == (s.ring == 0) {
+                let from = if full { from } else { pos.saturating_sub(cfg.window) };
+                v.extend(rows(&s.k, s.ring, from));
+                v.extend(rows(&s.v, s.ring, from));
+            }
+            if !full {
+                v.extend(s.rings.iter().zip([kvs, kvs, hidden, hidden]).map(|(r, w)| (r, 0, 3 * w * 4)));
+            }
+        }
+        v
+    }
+}
+
+/// Is this sequence the one on the device?
+pub(crate) fn holds(id: u64) -> bool {
+    DEVICES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&id))
+}
+
+/// `gpu::inkling_save`: the spans in host memory, a staging buffer at a time.
+pub(crate) fn save(id: u64, cfg: &Cfg, from: usize, pos: usize, full: bool) -> Option<Vec<u8>> {
+    const STAGE: usize = 64 << 20;
+    let c = ctx()?;
+    let guard = DEVICES.lock().unwrap();
+    let d = guard.as_ref().and_then(|m| m.get(&id))?;
+    let spans = d.spans(cfg, from, pos, full);
+    if spans.iter().any(|&(b, o, n)| (o + n) as u64 > b.size()) {
+        return None;
+    }
+    let total: usize = spans.iter().map(|s| s.2).sum();
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    if total == 0 {
+        return Some(out);
+    }
+    let stage = c.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("inkling-save"),
+        size: total.min(STAGE) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // the spans cut into the stage's fills
+    let mut cuts: Vec<(&wgpu::Buffer, usize, usize)> = Vec::new();
+    let mut fill = 0usize;
+    let mut it = spans.into_iter().peekable();
+    let mut cur = it.next();
+    while let Some((b, o, n)) = cur {
+        let take = n.min(STAGE - fill);
+        cuts.push((b, o, take));
+        fill += take;
+        cur = if take < n { Some((b, o + take, n - take)) } else { it.next() };
+        if fill == STAGE || cur.is_none() {
+            let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inkling-save") });
+            let mut at = 0u64;
+            for &(b, o, n) in &cuts {
+                enc.copy_buffer_to_buffer(b, o as u64, &stage, at, n as u64);
+                at += n as u64;
+            }
+            c.queue.submit(Some(enc.finish()));
+            let slice = stage.slice(..at);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r.is_ok());
+            });
+            let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+            if !rx.recv().unwrap_or(false) {
+                return None;
+            }
+            out.extend_from_slice(&slice.get_mapped_range().ok()?);
+            stage.unmap();
+            cuts.clear();
+            fill = 0;
+        }
+    }
+    Some(out)
+}
+
+/// `gpu::inkling_load`.
+pub(crate) fn load(id: u64, cfg: &Cfg, from: usize, pos: usize, full: bool, bytes: &[u8]) -> bool {
+    let Some(c) = ctx() else { return false };
+    let mut guard = DEVICES.lock().unwrap();
+    let Some(d) = guard.as_mut().and_then(|m| m.get_mut(&id)) else { return false };
+    d.ensure(c, pos, cfg.nkv * cfg.hd);
+    let spans = d.spans(cfg, from, pos, full);
+    if spans.iter().map(|s| s.2).sum::<usize>() != bytes.len() || spans.iter().any(|&(b, o, n)| (o + n) as u64 > b.size()) {
+        return false;
+    }
+    let mut at = 0usize;
+    for (b, o, n) in spans {
+        // pieces: a write holds its bytes in staging memory until the submit
+        let mut done = 0usize;
+        while done < n {
+            let m = (n - done).min(16 << 20);
+            c.queue.write_buffer(b, (o + done) as u64, &bytes[at + done..at + done + m]);
+            done += m;
+        }
+        at += n;
+        c.queue.submit(std::iter::empty());
+    }
+    true
 }
 
 /// `true` when this call ran on the device. `ids` from position `pos0`; the
