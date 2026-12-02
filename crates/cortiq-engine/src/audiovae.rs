@@ -1163,7 +1163,9 @@ mod tests {
             let b = c.apply_gemm(&x, n, None);
             assert_eq!(a.len(), b.len());
             let d = a.iter().zip(&b).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
-            assert!(d < 1e-5, "stride {s}: max |Δ| {d}");
+            // a device's products are TF32-class
+            let tol = if matches!(crate::gpu::backend_name().as_str(), "cuda" | "wgpu") { 2e-3 } else { 1e-5 };
+            assert!(d < tol, "stride {s}: max |Δ| {d}");
         }
     }
 

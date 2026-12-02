@@ -19,6 +19,7 @@ use wgpu::util::DeviceExt;
 
 // Z-Image-Turbo device path (plan WP2) — child module, `gpu_wgpu/zimage.rs`.
 #[doc(hidden)]
+pub mod ksr;
 pub mod s2v;
 pub mod s2v_vae;
 pub mod zimage;

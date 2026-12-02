@@ -2,7 +2,7 @@
 // have. Compiled after both (`gpu_metal/s2v.rs`).
 
 // ───────────── row op ─────────────
-// mode 1: x += g·(y + b)   (2: g from the buffer, else 1)
+// mode 1: x += g·(y + b)   (2: g from the buffer, else 1; 64: x += g·y + b)
 // mode 8: o = half((LN(x)·(1 + sc) + sh)·oscale)
 // mode 16: o = half((LN(x)·sc + sh)·oscale)   (a learned LayerNorm)
 // mode 32: o = half(x·oscale)
@@ -40,7 +40,7 @@ kernel void s2v_row(
         for (uint k = 0; k < cnt; ++k) {
             const uint i = tid + 256u * k;
             const float gv = (p.mode & 2u) != 0u ? g[i] : 1.0f;
-            const float xv = xr[i] + gv * (yr[i] + b[i]);
+            const float xv = xr[i] + ((p.mode & 64u) != 0u ? gv * yr[i] + b[i] : gv * (yr[i] + b[i]));
             xr[i] = xv;
             v[k] = xv;
         }
@@ -155,12 +155,12 @@ kernel void s2v_addv(
     x[(ulong)t * p.H + c] += a[c] + b[c];
 }
 
-// ───────────── head: LN(x)·(1 + sc) + sh → Linear(H → 320) + b ─────────────
+// ───────────── head: LN(x)·(1 + sc) + sh → Linear(H → outs) + b ─────────────
 struct SHead {
     uint H;
     uint row0;
     float eps;
-    uint pad0;
+    uint outs;   // a multiple of 64
 };
 
 kernel void s2v_head(
@@ -192,13 +192,13 @@ kernel void s2v_head(
         yr[i] = (v[k] - mean) * inv * (1.0f + sc[i]) + sh[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint round = 0; round < 5u; ++round) {
+    for (uint round = 0; round < p.outs / 64u; ++round) {
         for (uint o = round * 64u + sg * 8u; o < round * 64u + sg * 8u + 8u; ++o) {
             device const float* wr = W + (ulong)o * H;
             float acc = 0.0f;
             for (uint i = lane; i < H; i += 32u) acc += yr[i] * wr[i];
             acc = simd_sum(acc);
-            if (lane == 0) out[(ulong)tgi * 320u + o] = acc + bi[o];
+            if (lane == 0) out[(ulong)tgi * p.outs + o] = acc + bi[o];
         }
     }
 }

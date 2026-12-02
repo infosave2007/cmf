@@ -97,6 +97,45 @@ pub fn read_safetensors(
     Ok(out)
 }
 
+/// `y[n][m] = x[n][k] · w[m][k]ᵀ`: the device arms of `fcd_ops::gemm_nt` where
+/// a device is on, else the host kernel over this module's thread pool.
+fn gemm(x: &[f32], w: &[f32], y: &mut [f32], n: usize, k: usize, m: usize) {
+    if crate::gpu::enabled_here() {
+        return crate::fcd_ops::gemm_nt(x, w, y, n, k, m, None);
+    }
+    // one dispatcher at a time: several threads may decode at once
+    static POOL: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::Arc<crate::pool::Pool>>>> = std::sync::OnceLock::new();
+    let guard = POOL
+        .get_or_init(|| crate::pool::Pool::from_env().map(std::sync::Mutex::new))
+        .as_ref()
+        .map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
+    let pool = guard.as_deref().map(|p| p.as_ref());
+    // with AVX-512 the engine's kernel is the faster one at a convolution's
+    // shapes (16384 x 1152 x 128 on a Cascade Lake: 270 against 216 GFLOPS)
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        return crate::fcd_ops::gemm_nt_host(x, w, y, n, k, m, pool);
+    }
+    crate::zimage::host_gemm::gemm_nt(x, w, y, n, k, m, pool);
+}
+
+/// `f(chunk index, chunk)` over chunks of `len` values, across the cores.
+fn par_chunks(v: &mut [f32], len: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    let nt = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let n = v.len().div_ceil(len.max(1));
+    let per = n.div_ceil(nt).max(1) * len;
+    std::thread::scope(|s| {
+        for (t, part) in v.chunks_mut(per.max(1)).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (i, c) in part.chunks_mut(len).enumerate() {
+                    f(t * (per / len) + i, c);
+                }
+            });
+        }
+    });
+}
+
 // ── NCHW ops ─────────────────────────────────────────────────────────
 
 /// 2-D convolution, stride 1, square kernel, symmetric padding
@@ -152,11 +191,21 @@ impl Conv2d {
     /// at any image size.
     pub fn apply(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
         debug_assert_eq!(x.len(), self.ic * h * w);
+        self.apply_at(x, h, w, h, w, false)
+    }
+
+    /// Stride 2 over `x` `[ic, h, w]` with one zero row and column on the far
+    /// side (diffusers' `Downsample2D`, padding 0) → `[oc, h/2, w/2]`.
+    pub fn apply_down(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        self.apply_at(x, h, w, h / 2, w / 2, true)
+    }
+
+    fn apply_at(&self, x: &[f32], sh: usize, sw: usize, h: usize, w: usize, down: bool) -> Vec<f32> {
         // The im2col matrix the CPU path materializes is h·w·ic·k²·4
         // bytes — at 512×512 that is ≥2 GB per conv and IS the VAE
         // wall. Threshold: only ship to the GPU when the implicit
         // GEMM has real work (small early convs stay on the CPU).
-        if h * w * self.ic * self.oc >= 1 << 26 && crate::gpu::enabled_here() {
+        if !down && h * w * self.ic * self.oc >= 1 << 26 && crate::gpu::enabled_here() {
             let mut out = vec![0f32; self.oc * h * w];
             // MEASURED AND REJECTED, so opt-in (`CMF_VAE_CONV_COOP=1`):
             // im2col on the card plus an NT GEMM per pixel tile loses to
@@ -193,6 +242,9 @@ impl Conv2d {
                 return out;
             }
         }
+        if !down && self.k == 3 && h >= 16 && w >= 16 && self.ic >= 16 && self.oc >= 16 && std::env::var("CMF_VAE_WINO").as_deref() != Ok("0") {
+            return self.winograd(x, h, w);
+        }
         let pad = self.k / 2;
         let ick2 = self.ic * self.k * self.k;
         let mut out = vec![0f32; self.oc * h * w];
@@ -205,50 +257,306 @@ impl Conv2d {
             let rows = band.min(h - y0);
             let hw_band = rows * w;
             // im2col: row p of `cols` = the receptive field of output
-            // position p (zero-padded at the borders).
-            for (dy, colrow) in cols[..hw_band * ick2].chunks_mut(w * ick2).enumerate() {
-                let y = y0 + dy;
-                for (xx, patch) in colrow.chunks_mut(ick2).enumerate() {
-                    let mut i = 0;
-                    for c in 0..self.ic {
-                        let img = &x[c * h * w..(c + 1) * h * w];
-                        for ky in 0..self.k {
-                            let sy = y as isize + ky as isize - pad as isize;
-                            for kx in 0..self.k {
-                                let sx = xx as isize + kx as isize - pad as isize;
-                                patch[i] =
-                                    if sy >= 0 && sy < h as isize && sx >= 0 && sx < w as isize {
-                                        img[sy as usize * w + sx as usize]
-                                    } else {
-                                        0.0
-                                    };
-                                i += 1;
+            // position p (zero-padded at the borders), across the cores.
+            let nt = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let per = rows.div_ceil(nt).max(1);
+            let (ic, k) = (self.ic, self.k);
+            std::thread::scope(|s| {
+                for (t, part) in cols[..hw_band * ick2].chunks_mut(per * w * ick2).enumerate() {
+                    s.spawn(move || {
+                        for (dy, colrow) in part.chunks_mut(w * ick2).enumerate() {
+                            let y = y0 + t * per + dy;
+                            for (xx, patch) in colrow.chunks_mut(ick2).enumerate() {
+                                let mut i = 0;
+                                for c in 0..ic {
+                                    let img = &x[c * sh * sw..(c + 1) * sh * sw];
+                                    for ky in 0..k {
+                                        let sy = if down { (2 * y + ky) as isize } else { y as isize + ky as isize - pad as isize };
+                                        for kx in 0..k {
+                                            let sx = if down { (2 * xx + kx) as isize } else { xx as isize + kx as isize - pad as isize };
+                                            patch[i] = if sy >= 0 && sy < sh as isize && sx >= 0 && sx < sw as isize {
+                                                img[sy as usize * sw + sx as usize]
+                                            } else {
+                                                0.0
+                                            };
+                                            i += 1;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
+                    });
                 }
-            }
-            crate::fcd_ops::gemm_nt(
-                &cols[..hw_band * ick2],
-                &self.w,
-                &mut yt[..hw_band * self.oc],
-                hw_band,
-                ick2,
-                self.oc,
-                None,
-            );
-            // [hw, oc] → NCHW [oc, hw] + bias.
-            for o in 0..self.oc {
-                let b = self.b[o];
-                let dst = &mut out[o * h * w + y0 * w..][..hw_band];
-                for (p, d) in dst.iter_mut().enumerate() {
-                    *d = yt[p * self.oc + o] + b;
+            });
+            gemm(&cols[..hw_band * ick2], &self.w, &mut yt[..hw_band * self.oc], hw_band, ick2, self.oc);
+            // [hw, oc] → NCHW [oc, hw] + bias, a channel a task.
+            let (oc, yt, bias) = (self.oc, &yt, &self.b);
+            par_chunks(&mut out, h * w, |o, plane| {
+                for (p, d) in plane[y0 * w..][..hw_band].iter_mut().enumerate() {
+                    *d = yt[p * oc + o] + bias[o];
                 }
-            }
+            });
             y0 += rows;
         }
         out
     }
+
+    /// The same-size 3×3 convolution as Winograd's F(4×4, 3×3): a quarter of
+    /// the multiplications and no im2col matrix. Tiles of 4×4 outputs, the
+    /// 36 transformed positions as 36 products over bands of tile rows.
+    fn winograd(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let (ic, oc) = (self.ic, self.oc);
+        let (th, tw) = (h.div_ceil(4), w.div_ceil(4));
+        let tp = std::time::Instant::now();
+        // U[f][o][c]: the transformed kernels, f the position in the 6×6 tile
+        let mut u = vec![0f32; 36 * oc * ic];
+        {
+            let up = SharedPtr(u.as_mut_ptr());
+            par_for(oc, |o| {
+                for c in 0..ic {
+                    let k = &self.w[(o * ic + c) * 9..(o * ic + c + 1) * 9];
+                    let mut t = [[0f32; 3]; 6];
+                    for (r, g) in WINO_G.iter().enumerate() {
+                        for j in 0..3 {
+                            t[r][j] = g[0] * k[j] + g[1] * k[3 + j] + g[2] * k[6 + j];
+                        }
+                    }
+                    for a in 0..6 {
+                        for (b, g) in WINO_G.iter().enumerate() {
+                            let v = t[a][0] * g[0] + t[a][1] * g[1] + t[a][2] * g[2];
+                            // SAFETY: row `o` belongs to this task alone.
+                            unsafe { *up.at((a * 6 + b) * oc * ic + o * ic + c) = v };
+                        }
+                    }
+                }
+            });
+        }
+        let mut out = vec![0f32; oc * h * w];
+        let band = ((32 << 20) / (36 * ic.max(oc) * 4 * tw)).clamp(1, th);
+        let mut v = vec![0f32; 36 * band * tw * ic];
+        let mut m = vec![0f32; 36 * band * tw * oc];
+        prof_add(0, tp);
+        let mut t0 = 0;
+        while t0 < th {
+            let rows = band.min(th - t0);
+            let nt = rows * tw;
+            let tp = std::time::Instant::now();
+            // the input transform, a tile row a task: the vertical pass over
+            // whole rows, then the horizontal one over six lanes at a time
+            {
+                let vp = SharedPtr(v.as_mut_ptr());
+                par_for(rows, |tr| wide(|| {
+                    let ty = t0 + tr;
+                    // the padded rows of a channel and their vertical transform
+                    let pw = tw * 4 + 2;
+                    let mut pad = vec![0f32; 6 * pw];
+                    let mut e = vec![0f32; 6 * pw];
+                    for c in 0..ic {
+                        let plane = &x[c * h * w..(c + 1) * h * w];
+                        for (i, dst) in pad.chunks_mut(pw).enumerate() {
+                            let sy = (ty * 4 + i) as isize - 1;
+                            dst.fill(0.0);
+                            if sy >= 0 && sy < h as isize {
+                                let row = &plane[sy as usize * w..(sy as usize + 1) * w];
+                                let n = w.min(pw - 1);
+                                dst[1..1 + n].copy_from_slice(&row[..n]);
+                            }
+                        }
+                        wino_in_rows(&pad, &mut e, pw);
+                        for tx in 0..tw {
+                            let t = tr * tw + tx;
+                            let o = tx * 4;
+                            // the horizontal transform of the six rows side by side
+                            let mut d = [[0f32; 6]; 6];
+                            for (j, dj) in d.iter_mut().enumerate() {
+                                for (i, v) in dj.iter_mut().enumerate() {
+                                    *v = e[i * pw + o + j];
+                                }
+                            }
+                            for (j, col) in wino_lanes_in(&d).iter().enumerate() {
+                                for (i, val) in col.iter().enumerate() {
+                                    // SAFETY: tile `t` belongs to this task alone.
+                                    unsafe { *vp.at((i * 6 + j) * nt * ic + t * ic + c) = *val };
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            prof_add(1, tp);
+            let tp = std::time::Instant::now();
+            for f in 0..36 {
+                gemm(&v[f * nt * ic..(f + 1) * nt * ic], &u[f * oc * ic..(f + 1) * oc * ic], &mut m[f * nt * oc..(f + 1) * nt * oc], nt, ic, oc);
+            }
+            prof_add(2, tp);
+            let tp = std::time::Instant::now();
+            // the output transform into the picture's rows: the horizontal pass
+            // over six lanes, then the vertical one
+            {
+                let op = SharedPtr(out.as_mut_ptr());
+                let mp = &m;
+                par_for(rows, |tr| wide(|| {
+                    let ty = t0 + tr;
+                    for tx in 0..tw {
+                        let t = tr * tw + tx;
+                        let (ow, ohh) = (w - tx * 4, h - ty * 4);
+                        for o in 0..oc {
+                            // d[j][i]: the six columns j, each the rows i side by side
+                            let mut d = [[0f32; 6]; 6];
+                            for (j, dj) in d.iter_mut().enumerate() {
+                                for (i, v) in dj.iter_mut().enumerate() {
+                                    *v = mp[(i * 6 + j) * nt * oc + t * oc + o];
+                                }
+                            }
+                            let a = wino_lanes_out(&d);
+                            let bias = self.b[o];
+                            // a[j][i]: output column j, row i of the six; the vertical pass
+                            for (j, aj) in a.iter().enumerate().take(ow.min(4)) {
+                                let v = wino_out(*aj);
+                                for (i, val) in v.iter().enumerate().take(ohh.min(4)) {
+                                    // SAFETY: tile rows write disjoint picture rows.
+                                    unsafe { *op.at(o * h * w + (ty * 4 + i) * w + tx * 4 + j) = val + bias };
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            prof_add(3, tp);
+            t0 += rows;
+        }
+        out
+    }
+}
+
+const WINO_G: [[f32; 3]; 6] = [
+    [0.25, 0.0, 0.0],
+    [-1.0 / 6.0, -1.0 / 6.0, -1.0 / 6.0],
+    [-1.0 / 6.0, 1.0 / 6.0, -1.0 / 6.0],
+    [1.0 / 24.0, 1.0 / 12.0, 1.0 / 6.0],
+    [1.0 / 24.0, -1.0 / 12.0, 1.0 / 6.0],
+    [0.0, 0.0, 1.0],
+];
+
+/// `f` compiled for AVX2 and FMA where the CPU has them (x86's baseline is
+/// four lanes wide).
+#[inline(always)]
+fn wide<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn go<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: the features were just detected.
+            return unsafe { go(f) };
+        }
+    }
+    f()
+}
+
+/// The vertical input transform over six rows of `pw` values each.
+#[inline(always)]
+fn wino_in_rows(p: &[f32], e: &mut [f32], pw: usize) {
+    let (r0, rest) = p.split_at(pw);
+    let (r1, rest) = rest.split_at(pw);
+    let (r2, rest) = rest.split_at(pw);
+    let (r3, rest) = rest.split_at(pw);
+    let (r4, r5) = rest.split_at(pw);
+    let mut it = e.chunks_exact_mut(pw);
+    let mut rows: [&mut [f32]; 6] = std::array::from_fn(|_| it.next().unwrap());
+    let [o0, o1, o2, o3, o4, o5] = &mut rows;
+    for x in 0..pw {
+        let (d0, d1, d2, d3, d4, d5) = (r0[x], r1[x], r2[x], r3[x], r4[x], r5[x]);
+        o0[x] = 4.0 * d0 - 5.0 * d2 + d4;
+        o1[x] = -4.0 * d1 - 4.0 * d2 + d3 + d4;
+        o2[x] = 4.0 * d1 - 4.0 * d2 - d3 + d4;
+        o3[x] = -2.0 * d1 - d2 + 2.0 * d3 + d4;
+        o4[x] = 2.0 * d1 - d2 - 2.0 * d3 + d4;
+        o5[x] = 4.0 * d1 - 5.0 * d3 + d5;
+    }
+}
+
+/// `wino_in` over the first index with six lanes in the second.
+#[inline(always)]
+fn wino_lanes_in(d: &[[f32; 6]; 6]) -> [[f32; 6]; 6] {
+    let mut o = [[0f32; 6]; 6];
+    for i in 0..6 {
+        let r = wino_in([d[0][i], d[1][i], d[2][i], d[3][i], d[4][i], d[5][i]]);
+        for (j, v) in r.into_iter().enumerate() {
+            o[j][i] = v;
+        }
+    }
+    o
+}
+
+/// The output transform over the first index, six lanes in the second.
+#[inline(always)]
+fn wino_lanes_out(d: &[[f32; 6]; 6]) -> [[f32; 6]; 4] {
+    let mut o = [[0f32; 6]; 4];
+    for i in 0..6 {
+        let r = wino_out([d[0][i], d[1][i], d[2][i], d[3][i], d[4][i], d[5][i]]);
+        for (j, v) in r.into_iter().enumerate() {
+            o[j][i] = v;
+        }
+    }
+    o
+}
+
+#[inline(always)]
+fn wino_in(d: [f32; 6]) -> [f32; 6] {
+    [
+        4.0 * d[0] - 5.0 * d[2] + d[4],
+        -4.0 * d[1] - 4.0 * d[2] + d[3] + d[4],
+        4.0 * d[1] - 4.0 * d[2] - d[3] + d[4],
+        -2.0 * d[1] - d[2] + 2.0 * d[3] + d[4],
+        2.0 * d[1] - d[2] - 2.0 * d[3] + d[4],
+        4.0 * d[1] - 5.0 * d[3] + d[5],
+    ]
+}
+
+#[inline(always)]
+fn wino_out(m: [f32; 6]) -> [f32; 4] {
+    let (a, b, c, d) = (m[1] + m[2], m[1] - m[2], m[3] + m[4], m[3] - m[4]);
+    [m[0] + a + c, b + 2.0 * d, a + 4.0 * c, b + 8.0 * d + m[5]]
+}
+
+/// `CMF_VAE_PROF=1`: nanoseconds of the host chain's parts (allocation and
+/// kernels, input transform, products, output transform, norms with SiLU).
+static PROF: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+fn prof_add(i: usize, t: std::time::Instant) {
+    PROF[i].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A buffer several tasks write disjoint parts of.
+struct SharedPtr(*mut f32);
+unsafe impl Send for SharedPtr {}
+unsafe impl Sync for SharedPtr {}
+impl SharedPtr {
+    /// SAFETY: no other task writes or reads element `i` at the same time.
+    unsafe fn at(&self, i: usize) -> *mut f32 {
+        unsafe { self.0.add(i) }
+    }
+}
+
+/// `f(i)` for `i < n`, the tasks pulled by the cores one at a time.
+fn par_for(n: usize, f: impl Fn(usize) + Sync) {
+    let nt = std::thread::available_parallelism().map_or(4, |t| t.get()).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..nt {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    f(i);
+                }
+            });
+        }
+    });
 }
 
 /// GroupNorm over channel groups (eps 1e-6, affine), NCHW in place.
@@ -267,34 +575,81 @@ impl GroupNorm {
         }
     }
 
+    /// The norm of `x` into a new buffer, with SiLU under `act`: the cores
+    /// touch the new pages themselves.
+    fn apply_from(&self, x: &[f32], h: usize, w: usize, act: bool) -> Vec<f32> {
+        let tp = std::time::Instant::now();
+        let mut y = vec![0f32; x.len()];
+        let per = self.w.len() / self.g;
+        let hw = h * w;
+        par_chunks(&mut y, per * hw, |gi, span| wide(|| {
+            let src = &x[gi * per * hw..(gi + 1) * per * hw];
+            let (m, inv) = self.stats(src);
+            for (ci, (ch, sc)) in span.chunks_mut(hw).zip(src.chunks(hw)).enumerate() {
+                let cc = gi * per + ci;
+                let (sw, sb) = (self.w[cc] * inv, self.b[cc]);
+                for (v, q) in ch.iter_mut().zip(sc) {
+                    *v = (*q - m) * sw + sb;
+                }
+                if act {
+                    crate::gigaam::ops::silu(ch);
+                }
+            }
+        }));
+        prof_add(4, tp);
+        y
+    }
+
+    /// The mean and the inverse deviation of one group's span.
+    #[inline(always)]
+    fn stats(&self, span: &[f32]) -> (f32, f32) {
+        let (mut sum, mut sq) = (0f64, 0f64);
+        for c in span.chunks(1024) {
+            let (mut s, mut q) = ([0f32; 8], [0f32; 8]);
+            let it = c.chunks_exact(8);
+            let tail = it.remainder();
+            for v in it {
+                for k in 0..8 {
+                    s[k] += v[k];
+                    q[k] += v[k] * v[k];
+                }
+            }
+            sum += s.iter().map(|v| *v as f64).sum::<f64>();
+            sq += q.iter().map(|v| *v as f64).sum::<f64>();
+            for v in tail {
+                sum += *v as f64;
+                sq += (*v as f64) * (*v as f64);
+            }
+        }
+        let n = span.len() as f64;
+        let mean = sum / n;
+        let var = (sq / n - mean * mean).max(0.0);
+        (mean as f32, (1.0 / (var + 1e-6).sqrt()) as f32)
+    }
+
     pub fn apply(&self, x: &mut [f32], h: usize, w: usize) {
+        let tp = std::time::Instant::now();
         let c = self.w.len();
         let per = c / self.g;
         let hw = h * w;
-        // One thread per group (32 groups saturate the cores; the pass
-        // is memory-bound, f64 accumulation kept for parity).
-        std::thread::scope(|s| {
-            for (gi, span) in x.chunks_mut(per * hw).enumerate() {
-                let (wref, bref) = (&self.w, &self.b);
-                s.spawn(move || {
-                    let n = span.len() as f64;
-                    let mean = span.iter().map(|&v| v as f64).sum::<f64>() / n;
-                    let var = span.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
-                    let inv = 1.0 / (var + 1e-6).sqrt();
-                    for (ci, ch) in span.chunks_mut(hw).enumerate() {
-                        let cc = gi * per + ci;
-                        let (sw, sb) = (wref[cc], bref[cc]);
-                        for v in ch.iter_mut() {
-                            *v = ((*v as f64 - mean) * inv) as f32 * sw + sb;
-                        }
-                    }
-                });
+        // A task per channel group's span; the sums run in f32 blocks of
+        // 1024 added up in f64, so the loops vectorize.
+        par_chunks(x, per * hw, |gi, span| wide(|| {
+            let (m, inv) = self.stats(span);
+            for (ci, ch) in span.chunks_mut(hw).enumerate() {
+                let cc = gi * per + ci;
+                let (sw, sb) = (self.w[cc] * inv, self.b[cc]);
+                for v in ch.iter_mut() {
+                    *v = (*v - m) * sw + sb;
+                }
             }
-        });
+        }));
+        prof_add(4, tp);
     }
 }
 
 fn silu(x: &mut [f32]) {
+    let tp = std::time::Instant::now();
     let nt = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -302,26 +657,25 @@ fn silu(x: &mut [f32]) {
     std::thread::scope(|s| {
         for part in x.chunks_mut(chunk) {
             s.spawn(move || {
-                for v in part.iter_mut() {
-                    *v /= 1.0 + (-*v).exp();
-                }
+                crate::gigaam::ops::silu(part);
             });
         }
     });
+    prof_add(5, tp);
 }
 
 /// Nearest-neighbour ×2 upsample, NCHW.
 fn upsample2x(x: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     let mut out = vec![0f32; c * 4 * h * w];
-    for ci in 0..c {
+    par_chunks(&mut out, 4 * h * w, |ci, dst| {
         let src = &x[ci * h * w..(ci + 1) * h * w];
-        let dst = &mut out[ci * 4 * h * w..(ci + 1) * 4 * h * w];
-        for y in 0..2 * h {
-            for xx in 0..2 * w {
-                dst[y * 2 * w + xx] = src[(y / 2) * w + xx / 2];
+        for (y, row) in dst.chunks_mut(2 * w).enumerate() {
+            let sr = &src[(y / 2) * w..(y / 2 + 1) * w];
+            for (xx, d) in row.iter_mut().enumerate() {
+                *d = sr[xx / 2];
             }
         }
-    }
+    });
     out
 }
 
@@ -373,18 +727,24 @@ impl ResnetBlock {
                 return out;
             }
         }
-        let mut t = x.to_vec();
-        self.norm1.apply(&mut t, h, w);
-        silu(&mut t);
-        let mut t = self.conv1.apply(&t, h, w);
-        self.norm2.apply(&mut t, h, w);
-        silu(&mut t);
-        let t = self.conv2.apply(&t, h, w);
-        let skip = match &self.shortcut {
-            Some(sc) => sc.apply(x, h, w),
-            None => x.to_vec(),
+        let t = self.norm1.apply_from(x, h, w, true);
+        let t = self.conv1.apply(&t, h, w);
+        let t = self.norm2.apply_from(&t, h, w, true);
+        let mut y = self.conv2.apply(&t, h, w);
+        let sc;
+        let skip: &[f32] = match &self.shortcut {
+            Some(s) => {
+                sc = s.apply(x, h, w);
+                &sc
+            }
+            None => x,
         };
-        skip.iter().zip(&t).map(|(a, b)| a + b).collect()
+        par_chunks(&mut y, h * w, |c, plane| {
+            for (a, b) in plane.iter_mut().zip(&skip[c * h * w..]) {
+                *a += b;
+            }
+        });
+        y
     }
 }
 
@@ -403,7 +763,7 @@ impl AttnBlock {
     /// `gemm_nt` (weight rows are output channels), bias fused after.
     fn proj(w: &[f32], b: &[f32], x: &[f32], hw: usize, c: usize) -> Vec<f32> {
         let mut y = vec![0f32; hw * c];
-        crate::fcd_ops::gemm_nt(x, w, &mut y, hw, c, c, None);
+        gemm(x, w, &mut y, hw, c, c);
         for row in y.chunks_mut(c) {
             for (v, bb) in row.iter_mut().zip(b) {
                 *v += bb;
@@ -446,19 +806,15 @@ impl AttnBlock {
         }
         // scores[i, j] = q_i · k_j; row softmax; out = attn · v.
         let mut scores = vec![0f32; hw * hw];
-        crate::fcd_ops::gemm_nt(&q, &k, &mut scores, hw, c, hw, None);
-        for row in scores.chunks_mut(hw) {
-            let mx = row.iter().cloned().fold(f32::MIN, f32::max);
-            let mut den = 0f32;
-            for r in row.iter_mut() {
-                *r = (*r - mx).exp();
-                den += *r;
+        gemm(&q, &k, &mut scores, hw, c, hw);
+        // a weight below 1e-30 is zero: the products after it would run on
+        // denormals, at hundreds of cycles each on x86
+        par_chunks(&mut scores, hw, |_, row| wide(|| {
+            crate::attention::softmax_row(row);
+            for v in row.iter_mut() {
+                *v = if *v < 1e-30 { 0.0 } else { *v };
             }
-            let inv = 1.0 / den;
-            for r in row.iter_mut() {
-                *r *= inv;
-            }
-        }
+        }));
         // gemm_nt wants the right operand transposed: v as [c, hw].
         let mut vt = vec![0f32; c * hw];
         for p in 0..hw {
@@ -467,7 +823,7 @@ impl AttnBlock {
             }
         }
         let mut ot = vec![0f32; hw * c];
-        crate::fcd_ops::gemm_nt(&scores, &vt, &mut ot, hw, hw, c, None);
+        gemm(&scores, &vt, &mut ot, hw, hw, c);
         Self::finish(self, x, &ot, h, w)
     }
 
@@ -505,6 +861,8 @@ pub struct VaeDecoder {
     pub latent_channels: usize,
     pub scaling_factor: f32,
     pub shift_factor: f32,
+    /// `VaeChainArgs::keep`
+    pub keep: bool,
     /// Process-unique id of this loaded decoder (`VaeChainArgs::key`).
     uid: u64,
 }
@@ -561,23 +919,30 @@ pub struct VaeUpRef<'a> {
     pub upsample: Option<VaeConvRef<'a>>,
 }
 
-/// The whole decoder as borrowed slices, in execution order:
-/// `conv_in → mid_res1 → mid_attn → mid_res2 → ups[0..] → norm_out+SiLU →
+/// The whole decoder (or encoder) as borrowed slices, in execution order:
+/// `conv_in → downs[0..] → mid_res1 → mid_attn → mid_res2 → ups[0..] → norm_out+SiLU →
 /// conv_out`. Consumed by `gpu::vae_decode_chain`; `key` is stable for the
 /// life of the `VaeDecoder`, so a backend caches its uploaded weights by it
 /// instead of fingerprinting every conv on every call.
 pub struct VaeChainArgs<'a> {
     pub key: u64,
     pub conv_in: VaeConvRef<'a>,
+    /// The encoder's blocks, run before the mid block (empty in a decoder):
+    /// the resnets, then the stride-2 convolution of `apply_down`.
+    pub downs: Vec<VaeUpRef<'a>>,
     pub mid_res1: VaeResnetRef<'a>,
     pub mid_attn: VaeAttnRef<'a>,
     pub mid_res2: VaeResnetRef<'a>,
     pub ups: Vec<VaeUpRef<'a>>,
     pub norm_out: VaeNormRef<'a>,
     pub conv_out: VaeConvRef<'a>,
+    /// Channels the chain reads: a decoder's latent, an encoder's picture.
     pub latent_channels: usize,
     pub scaling_factor: f32,
     pub shift_factor: f32,
+    /// The chain runs again and again (a tiled upscale): a backend keeps its
+    /// buffers and its recorded program between the calls.
+    pub keep: bool,
 }
 
 impl Conv2d {
@@ -614,38 +979,47 @@ impl ResnetBlock {
     }
 }
 
+impl AttnBlock {
+    fn chain_ref(&self) -> VaeAttnRef<'_> {
+        VaeAttnRef {
+            norm: self.norm.chain_ref(),
+            q: (&self.q.0, &self.q.1),
+            k: (&self.k.0, &self.k.1),
+            v: (&self.v.0, &self.v.1),
+            out: (&self.out.0, &self.out.1),
+            c: self.c,
+        }
+    }
+}
+
+impl UpBlock {
+    fn chain_ref(&self) -> VaeUpRef<'_> {
+        VaeUpRef {
+            resnets: self.resnets.iter().map(ResnetBlock::chain_ref).collect(),
+            upsample: self.upsample.as_ref().map(Conv2d::chain_ref),
+        }
+    }
+}
+
 static VAE_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl VaeDecoder {
     /// The borrowed device-chain view (see `VaeChainArgs`).
     pub fn chain_args(&self) -> VaeChainArgs<'_> {
-        let a = &self.mid_attn;
         VaeChainArgs {
             key: self.uid,
             conv_in: self.conv_in.chain_ref(),
+            downs: Vec::new(),
             mid_res1: self.mid_res1.chain_ref(),
-            mid_attn: VaeAttnRef {
-                norm: a.norm.chain_ref(),
-                q: (&a.q.0, &a.q.1),
-                k: (&a.k.0, &a.k.1),
-                v: (&a.v.0, &a.v.1),
-                out: (&a.out.0, &a.out.1),
-                c: a.c,
-            },
+            mid_attn: self.mid_attn.chain_ref(),
             mid_res2: self.mid_res2.chain_ref(),
-            ups: self
-                .ups
-                .iter()
-                .map(|u| VaeUpRef {
-                    resnets: u.resnets.iter().map(ResnetBlock::chain_ref).collect(),
-                    upsample: u.upsample.as_ref().map(Conv2d::chain_ref),
-                })
-                .collect(),
+            ups: self.ups.iter().map(UpBlock::chain_ref).collect(),
             norm_out: self.norm_out.chain_ref(),
             conv_out: self.conv_out.chain_ref(),
             latent_channels: self.latent_channels,
             scaling_factor: self.scaling_factor,
             shift_factor: self.shift_factor,
+            keep: self.keep,
         }
     }
 
@@ -683,27 +1057,7 @@ impl VaeDecoder {
     /// Load from a packaged imagegen .cmf (`vae.*` tensors, stored
     /// f16/f32, + `vae.config_json`).
     pub fn from_cmf(model: &cortiq_core::CmfModel) -> Result<Self, String> {
-        let cfg: serde_json::Value = serde_json::from_slice(
-            model
-                .tensor_bytes("vae.config_json")
-                .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("vae.config_json: {e}"))?;
-        let mut t = std::collections::HashMap::new();
-        for entry in model
-            .tensors
-            .iter()
-            .filter(|e| e.name.starts_with("vae.") && e.name != "vae.config_json")
-        {
-            let data = crate::dit::cmf_f32(model, &entry.name)?;
-            t.insert(
-                entry.name["vae.".len()..].to_string(),
-                StTensor {
-                    shape: entry.shape.clone(),
-                    data,
-                },
-            );
-        }
+        let (t, cfg) = cmf_vae_tensors(model, "vae.decoder.")?;
         Self::from_tensors(t, &cfg)
     }
 
@@ -711,85 +1065,29 @@ impl VaeDecoder {
         t: std::collections::HashMap<String, StTensor>,
         cfg: &serde_json::Value,
     ) -> Result<Self, String> {
-        let groups = cfg["norm_num_groups"].as_u64().unwrap_or(32) as usize;
-        let get = |n: &str| -> Result<&StTensor, String> {
-            t.get(n).ok_or_else(|| format!("missing tensor {n}"))
-        };
-        let conv = |n: &str| -> Result<Conv2d, String> {
-            Ok(Conv2d::from(
-                get(&format!("{n}.weight"))?,
-                get(&format!("{n}.bias"))?,
-            ))
-        };
-        let gnorm = |n: &str| -> Result<GroupNorm, String> {
-            Ok(GroupNorm::from(
-                get(&format!("{n}.weight"))?,
-                get(&format!("{n}.bias"))?,
-                groups,
-            ))
-        };
-        let resnet = |n: &str| -> Result<ResnetBlock, String> {
-            Ok(ResnetBlock {
-                norm1: gnorm(&format!("{n}.norm1"))?,
-                conv1: conv(&format!("{n}.conv1"))?,
-                norm2: gnorm(&format!("{n}.norm2"))?,
-                conv2: conv(&format!("{n}.conv2"))?,
-                shortcut: if t.contains_key(&format!("{n}.conv_shortcut.weight")) {
-                    Some(conv(&format!("{n}.conv_shortcut"))?)
-                } else {
-                    None
-                },
-            })
-        };
-        // Attention projections are [c, c] linears (diffusers stores
-        // to_q/... as Linear weights).
-        let lin = |n: &str| -> Result<(Vec<f32>, Vec<f32>), String> {
-            Ok((
-                get(&format!("{n}.weight"))?.data.clone(),
-                get(&format!("{n}.bias"))?.data.clone(),
-            ))
-        };
-        let attn_c = get("decoder.mid_block.attentions.0.to_q.weight")?.shape[0];
-        let mid_attn = AttnBlock {
-            norm: gnorm("decoder.mid_block.attentions.0.group_norm")?,
-            q: lin("decoder.mid_block.attentions.0.to_q")?,
-            k: lin("decoder.mid_block.attentions.0.to_k")?,
-            v: lin("decoder.mid_block.attentions.0.to_v")?,
-            out: lin("decoder.mid_block.attentions.0.to_out.0")?,
-            c: attn_c,
-        };
+        let r = TensorReader { t: &t, groups: cfg["norm_num_groups"].as_u64().unwrap_or(32) as usize };
         let mut ups = Vec::new();
         for b in 0.. {
             if !t.contains_key(&format!("decoder.up_blocks.{b}.resnets.0.conv1.weight")) {
                 break;
             }
-            let mut resnets = Vec::new();
-            for r in 0.. {
-                let n = format!("decoder.up_blocks.{b}.resnets.{r}");
-                if !t.contains_key(&format!("{n}.conv1.weight")) {
-                    break;
-                }
-                resnets.push(resnet(&n)?);
-            }
-            let upsample =
-                if t.contains_key(&format!("decoder.up_blocks.{b}.upsamplers.0.conv.weight")) {
-                    Some(conv(&format!("decoder.up_blocks.{b}.upsamplers.0.conv"))?)
-                } else {
-                    None
-                };
-            ups.push(UpBlock { resnets, upsample });
+            ups.push(UpBlock {
+                resnets: r.resnets(&format!("decoder.up_blocks.{b}"))?,
+                upsample: r.opt_conv(&format!("decoder.up_blocks.{b}.upsamplers.0.conv"))?,
+            });
         }
         Ok(Self {
-            conv_in: conv("decoder.conv_in")?,
-            mid_res1: resnet("decoder.mid_block.resnets.0")?,
-            mid_attn,
-            mid_res2: resnet("decoder.mid_block.resnets.1")?,
+            conv_in: r.conv("decoder.conv_in")?,
+            mid_res1: r.resnet("decoder.mid_block.resnets.0")?,
+            mid_attn: r.attn("decoder.mid_block.attentions.0")?,
+            mid_res2: r.resnet("decoder.mid_block.resnets.1")?,
             ups,
-            norm_out: gnorm("decoder.conv_norm_out")?,
-            conv_out: conv("decoder.conv_out")?,
+            norm_out: r.gnorm("decoder.conv_norm_out")?,
+            conv_out: r.conv("decoder.conv_out")?,
             latent_channels: cfg["latent_channels"].as_u64().unwrap_or(16) as usize,
             scaling_factor: cfg["scaling_factor"].as_f64().unwrap_or(1.0) as f32,
             shift_factor: cfg["shift_factor"].as_f64().unwrap_or(0.0) as f32,
+            keep: false,
             uid: VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
@@ -850,7 +1148,194 @@ impl VaeDecoder {
         }
         self.norm_out.apply(&mut x, h, w);
         silu(&mut x);
-        stage!("conv_out", self.conv_out.apply(&x, h, w))
+        let y = stage!("conv_out", self.conv_out.apply(&x, h, w));
+        prof_report("decoder");
+        y
+    }
+}
+
+/// The encoder of the same autoencoder: `conv_in → down-blocks → mid(res,
+/// attn, res) → GroupNorm + SiLU → conv_out`, RGB `[3, H, W]` in [-1, 1] →
+/// the posterior's mean `[latent_channels, H/8, W/8]`, not scaled.
+pub struct VaeEncoder {
+    conv_in: Conv2d,
+    downs: Vec<UpBlock>,
+    mid_res1: ResnetBlock,
+    mid_attn: AttnBlock,
+    mid_res2: ResnetBlock,
+    norm_out: GroupNorm,
+    conv_out: Conv2d,
+    pub latent_channels: usize,
+    uid: u64,
+}
+
+impl VaeEncoder {
+    /// Load from a packaged .cmf holding `vae.encoder.*` + `vae.config_json`.
+    pub fn from_cmf(model: &cortiq_core::CmfModel) -> Result<Self, String> {
+        let (t, cfg) = cmf_vae_tensors(model, "vae.encoder.")?;
+        let r = TensorReader { t: &t, groups: cfg["norm_num_groups"].as_u64().unwrap_or(32) as usize };
+        let mut downs = Vec::new();
+        for b in 0.. {
+            if !t.contains_key(&format!("encoder.down_blocks.{b}.resnets.0.conv1.weight")) {
+                break;
+            }
+            downs.push(UpBlock {
+                resnets: r.resnets(&format!("encoder.down_blocks.{b}"))?,
+                upsample: r.opt_conv(&format!("encoder.down_blocks.{b}.downsamplers.0.conv"))?,
+            });
+        }
+        Ok(Self {
+            conv_in: r.conv("encoder.conv_in")?,
+            downs,
+            mid_res1: r.resnet("encoder.mid_block.resnets.0")?,
+            mid_attn: r.attn("encoder.mid_block.attentions.0")?,
+            mid_res2: r.resnet("encoder.mid_block.resnets.1")?,
+            norm_out: r.gnorm("encoder.conv_norm_out")?,
+            conv_out: r.conv("encoder.conv_out")?,
+            latent_channels: cfg["latent_channels"].as_u64().unwrap_or(16) as usize,
+            uid: VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+
+    /// The borrowed device-chain view (see `VaeChainArgs`).
+    pub fn chain_args(&self) -> VaeChainArgs<'_> {
+        VaeChainArgs {
+            key: self.uid,
+            conv_in: self.conv_in.chain_ref(),
+            downs: self.downs.iter().map(UpBlock::chain_ref).collect(),
+            mid_res1: self.mid_res1.chain_ref(),
+            mid_attn: self.mid_attn.chain_ref(),
+            mid_res2: self.mid_res2.chain_ref(),
+            ups: Vec::new(),
+            norm_out: self.norm_out.chain_ref(),
+            conv_out: self.conv_out.chain_ref(),
+            latent_channels: self.conv_in.ic,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            keep: true,
+        }
+    }
+
+    /// The posterior's mean of `x` `[3, H, W]` (H, W multiples of 8): the
+    /// device chain, or the host pass when the backend declines.
+    pub fn encode_fast(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let n = self.latent_channels * (h / 8) * (w / 8);
+        let mut out = vec![0f32; self.conv_out.oc * (h / 8) * (w / 8)];
+        if !(crate::gpu::enabled_here() && crate::gpu::vae_decode_chain(&self.chain_args(), x, h, w, &mut out)) {
+            out = self.encode(x, h, w);
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// The host pass: mean and log-variance `[2·latent_channels, H/8, W/8]`.
+    pub fn encode(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let prof = std::env::var("CMF_VAE_PROF").is_ok();
+        let mut tl = std::time::Instant::now();
+        let mut lap = |name: &str| {
+            if prof {
+                eprintln!("vae encoder {name}: {:.2}s", tl.elapsed().as_secs_f64());
+                tl = std::time::Instant::now();
+            }
+        };
+        let (mut h, mut w) = (h, w);
+        let mut x = self.conv_in.apply(x, h, w);
+        lap("conv_in");
+        for d in &self.downs {
+            for r in &d.resnets {
+                x = r.apply(&x, h, w);
+                lap("resnet");
+            }
+            if let Some(c) = &d.upsample {
+                x = c.apply_down(&x, h, w);
+                h /= 2;
+                w /= 2;
+                lap("down");
+            }
+        }
+        x = self.mid_res1.apply(&x, h, w);
+        x = self.mid_attn.apply(&x, h, w);
+        lap("mid");
+        x = self.mid_res2.apply(&x, h, w);
+        self.norm_out.apply(&mut x, h, w);
+        silu(&mut x);
+        let y = self.conv_out.apply(&x, h, w);
+        prof_report("encoder");
+        y
+    }
+}
+
+/// Prints and clears the parts' times.
+fn prof_report(name: &str) {
+    if std::env::var("CMF_VAE_PROF").is_ok() {
+        let names = ["kernels", "input", "products", "output", "norm", "silu"];
+        let s: Vec<String> = names.iter().zip(&PROF).map(|(n, p)| format!("{n} {:.2}", p.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)).collect();
+        eprintln!("vae {name} host, s: {}", s.join(" · "));
+    }
+}
+
+/// The `vae.*` tensors whose name starts with `prefix`, keyed without
+/// `vae.`, and the configuration.
+fn cmf_vae_tensors(model: &cortiq_core::CmfModel, prefix: &str) -> Result<(std::collections::HashMap<String, StTensor>, serde_json::Value), String> {
+    let cfg = serde_json::from_slice(model.tensor_bytes("vae.config_json").map_err(|e| e.to_string())?)
+        .map_err(|e| format!("vae.config_json: {e}"))?;
+    let mut t = std::collections::HashMap::new();
+    for e in model.tensors.iter().filter(|e| e.name.starts_with(prefix) && e.name != "vae.config_json") {
+        let data = crate::dit::cmf_f32(model, &e.name)?;
+        t.insert(e.name["vae.".len()..].to_string(), StTensor { shape: e.shape.clone(), data });
+    }
+    Ok((t, cfg))
+}
+
+/// Reads the autoencoder's modules out of a tensor map.
+struct TensorReader<'a> {
+    t: &'a std::collections::HashMap<String, StTensor>,
+    groups: usize,
+}
+
+impl TensorReader<'_> {
+    fn get(&self, n: &str) -> Result<&StTensor, String> {
+        self.t.get(n).ok_or_else(|| format!("missing tensor {n}"))
+    }
+    fn conv(&self, n: &str) -> Result<Conv2d, String> {
+        Ok(Conv2d::from(self.get(&format!("{n}.weight"))?, self.get(&format!("{n}.bias"))?))
+    }
+    fn opt_conv(&self, n: &str) -> Result<Option<Conv2d>, String> {
+        if self.t.contains_key(&format!("{n}.weight")) { self.conv(n).map(Some) } else { Ok(None) }
+    }
+    fn gnorm(&self, n: &str) -> Result<GroupNorm, String> {
+        Ok(GroupNorm::from(self.get(&format!("{n}.weight"))?, self.get(&format!("{n}.bias"))?, self.groups))
+    }
+    fn resnet(&self, n: &str) -> Result<ResnetBlock, String> {
+        Ok(ResnetBlock {
+            norm1: self.gnorm(&format!("{n}.norm1"))?,
+            conv1: self.conv(&format!("{n}.conv1"))?,
+            norm2: self.gnorm(&format!("{n}.norm2"))?,
+            conv2: self.conv(&format!("{n}.conv2"))?,
+            shortcut: self.opt_conv(&format!("{n}.conv_shortcut"))?,
+        })
+    }
+    fn resnets(&self, n: &str) -> Result<Vec<ResnetBlock>, String> {
+        let mut v = Vec::new();
+        while self.t.contains_key(&format!("{n}.resnets.{}.conv1.weight", v.len())) {
+            v.push(self.resnet(&format!("{n}.resnets.{}", v.len()))?);
+        }
+        Ok(v)
+    }
+    /// Attention projections are [c, c] linears (diffusers stores to_q/...
+    /// as Linear weights).
+    fn attn(&self, n: &str) -> Result<AttnBlock, String> {
+        let lin = |m: &str| -> Result<(Vec<f32>, Vec<f32>), String> {
+            Ok((self.get(&format!("{n}.{m}.weight"))?.data.clone(), self.get(&format!("{n}.{m}.bias"))?.data.clone()))
+        };
+        Ok(AttnBlock {
+            norm: self.gnorm(&format!("{n}.group_norm"))?,
+            q: lin("to_q")?,
+            k: lin("to_k")?,
+            v: lin("to_v")?,
+            out: lin("to_out.0")?,
+            c: self.get(&format!("{n}.to_q.weight"))?.shape[0],
+        })
     }
 }
 
@@ -1010,6 +1495,156 @@ mod tests {
         assert!((x[0] as f64 - (-3.0 / s * 2.0)).abs() < 1e-5);
         // ch1: constant → normalized 0 → bias 3.
         assert!((x[4] - 3.0).abs() < 1e-4);
+    }
+
+    /// Stride 2 with one zero row and column on the far side.
+    #[test]
+    fn conv2d_down_matches_hand_reference() {
+        let c = Conv2d { w: vec![1.0; 9], b: vec![0.0], oc: 1, ic: 1, k: 3 };
+        let x: Vec<f32> = (1..=16).map(|v| v as f32).collect();
+        // (0,0): rows 0..3, columns 0..3; (0,1): columns 2, 3; (1,1): the 2x2 corner
+        assert_eq!(c.apply_down(&x, 4, 4), vec![54.0, 3. + 4. + 7. + 8. + 11. + 12., 9. + 10. + 11. + 13. + 14. + 15., 11. + 12. + 15. + 16.]);
+    }
+
+    fn rnd(seed: &mut u64, n: usize, scale: f32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((*seed >> 40) as f32) / (1u64 << 23) as f32 - 1.0) * scale
+            })
+            .collect()
+    }
+    fn rconv(s: &mut u64, ic: usize, oc: usize, k: usize) -> Conv2d {
+        Conv2d { w: rnd(s, oc * ic * k * k, 1.7 / ((ic * k * k) as f32).sqrt()), b: rnd(s, oc, 0.2), oc, ic, k }
+    }
+    fn rnorm(s: &mut u64, c: usize) -> GroupNorm {
+        GroupNorm { g: 32, w: rnd(s, c, 0.2).iter().map(|v| 1.0 + v).collect(), b: rnd(s, c, 0.2) }
+    }
+    fn rres(s: &mut u64, ic: usize, oc: usize) -> ResnetBlock {
+        ResnetBlock {
+            norm1: rnorm(s, ic),
+            conv1: rconv(s, ic, oc, 3),
+            norm2: rnorm(s, oc),
+            conv2: rconv(s, oc, oc, 3),
+            shortcut: (ic != oc).then(|| rconv(s, ic, oc, 1)),
+        }
+    }
+    fn rattn(s: &mut u64, c: usize) -> AttnBlock {
+        let mut lin = || (rnd(s, c * c, 1.7 / (c as f32).sqrt()), rnd(s, c, 0.2));
+        let (q, k, v, out) = (lin(), lin(), lin(), lin());
+        AttnBlock { norm: rnorm(s, c), q, k, v, out, c }
+    }
+    fn near(name: &str, a: &[f32], b: &[f32]) {
+        let e: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        let n: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+        assert!((e / n).sqrt() < 5e-3, "{name}: the device chain is {:.2e} from the host", (e / n).sqrt());
+    }
+
+    /// Winograd's products against the im2col ones, over sides that are not a
+    /// multiple of the tile and a channel count that is not a round one.
+    #[test]
+    fn winograd_matches_im2col() {
+        let mut s = 21u64;
+        let c = rconv(&mut s, 20, 24, 3);
+        let (h, w) = (37, 50);
+        let x = rnd(&mut s, 20 * h * w, 1.0);
+        let a = c.winograd(&x, h, w);
+        let mut plain = vec![0f32; 24 * h * w];
+        for o in 0..24 {
+            for y in 0..h as isize {
+                for xx in 0..w as isize {
+                    let mut v = c.b[o];
+                    for i in 0..20 {
+                        for (k, wt) in c.w[(o * 20 + i) * 9..(o * 20 + i + 1) * 9].iter().enumerate() {
+                            let (sy, sx) = (y + k as isize / 3 - 1, xx + k as isize % 3 - 1);
+                            if sy >= 0 && sx >= 0 && sy < h as isize && sx < w as isize {
+                                v += wt * x[i * h * w + sy as usize * w + sx as usize];
+                            }
+                        }
+                    }
+                    plain[o * h * w + y as usize * w + xx as usize] = v;
+                }
+            }
+        }
+        let d = a.iter().zip(&plain).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        assert!(d < 2e-4, "max |Δ| {d}");
+    }
+
+    /// A small decoder and encoder, 128 and 256 channels wide, through the
+    /// device chain (where a backend takes it) against the host pass.
+    #[test]
+    fn the_device_chain_matches_the_host() {
+        let mut s = 11u64;
+        let uid = || VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dec = VaeDecoder {
+            conv_in: rconv(&mut s, 16, 256, 3),
+            mid_res1: rres(&mut s, 256, 256),
+            mid_attn: rattn(&mut s, 256),
+            mid_res2: rres(&mut s, 256, 256),
+            ups: vec![
+                UpBlock { resnets: vec![rres(&mut s, 256, 256)], upsample: Some(rconv(&mut s, 256, 256, 3)) },
+                UpBlock { resnets: vec![rres(&mut s, 256, 128)], upsample: Some(rconv(&mut s, 128, 128, 3)) },
+                UpBlock { resnets: vec![rres(&mut s, 128, 128)], upsample: Some(rconv(&mut s, 128, 128, 3)) },
+            ],
+            norm_out: rnorm(&mut s, 128),
+            conv_out: rconv(&mut s, 128, 3, 3),
+            latent_channels: 16,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            keep: true,
+            uid: uid(),
+        };
+        let z = rnd(&mut s, 16 * 16 * 16, 1.0);
+        let mut out = vec![0f32; 3 * 128 * 128];
+        if crate::gpu::vae_decode_chain(&dec.chain_args(), &z, 16, 16, &mut out) {
+            near("decoder", &out, &crate::gpu::cpu_scope(|| dec.decode(&z, 16, 16)));
+        }
+        let enc = VaeEncoder {
+            conv_in: rconv(&mut s, 3, 128, 3),
+            downs: vec![
+                UpBlock { resnets: vec![rres(&mut s, 128, 128)], upsample: Some(rconv(&mut s, 128, 128, 3)) },
+                UpBlock { resnets: vec![rres(&mut s, 128, 256)], upsample: Some(rconv(&mut s, 256, 256, 3)) },
+            ],
+            mid_res1: rres(&mut s, 256, 256),
+            mid_attn: rattn(&mut s, 256),
+            mid_res2: rres(&mut s, 256, 256),
+            norm_out: rnorm(&mut s, 256),
+            conv_out: rconv(&mut s, 256, 32, 3),
+            latent_channels: 16,
+            uid: uid(),
+        };
+        let x = rnd(&mut s, 3 * 64 * 64, 1.0);
+        let mut out = vec![0f32; 32 * 16 * 16];
+        if crate::gpu::vae_decode_chain(&enc.chain_args(), &x, 64, 64, &mut out) {
+            near("encoder", &out, &crate::gpu::cpu_scope(|| enc.encode(&x, 64, 64)));
+        }
+    }
+
+    /// The Flux2 decoder's 192 and 96 channels (CUDA's norms and products of
+    /// a width 256 is not a multiple of) the same way.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn the_device_chain_takes_192_and_96_channels() {
+        let mut s = 5u64;
+        let dec = VaeDecoder {
+            conv_in: rconv(&mut s, 16, 192, 3),
+            mid_res1: rres(&mut s, 192, 192),
+            mid_attn: rattn(&mut s, 192),
+            mid_res2: rres(&mut s, 192, 192),
+            ups: vec![UpBlock { resnets: vec![rres(&mut s, 192, 96)], upsample: Some(rconv(&mut s, 96, 96, 3)) }],
+            norm_out: rnorm(&mut s, 96),
+            conv_out: rconv(&mut s, 96, 3, 3),
+            latent_channels: 16,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            keep: false,
+            uid: VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        let z = rnd(&mut s, 16 * 16 * 16, 1.0);
+        let mut out = vec![0f32; 3 * 32 * 32];
+        if crate::gpu_cuda::flux_vae_chain(&dec.chain_args(), &z, 16, 16, &mut out) {
+            near("decoder", &out, &crate::gpu::cpu_scope(|| dec.decode(&z, 16, 16)));
+        }
     }
 
     /// Upsample doubles both dimensions with nearest fill.

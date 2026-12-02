@@ -1,4 +1,5 @@
-//! GigaAM's eight-bit products as int8 × int8 on x86 with AVX-512 VNNI.
+//! The eight-bit products (GigaAM, Kandinsky ImageSR) as int8 × int8 on x86 with
+//! AVX-512 VNNI.
 //!
 //! The weights stay the file's int8 codes, repacked once into blocks of 16
 //! rows × 4 columns (`[block][group][16][4]` bytes), so that one `vpdpbusd`
@@ -28,7 +29,7 @@ const PANEL: usize = 96;
 const ROWS_TASK: usize = 64;
 
 /// Is the int8 path on here (an x86 CPU with AVX-512 VNNI, not switched off)?
-pub(super) fn available() -> bool {
+pub(crate) fn available() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -49,7 +50,7 @@ pub(super) fn available() -> bool {
 }
 
 /// A weight repacked for the int8 product.
-pub(super) struct Packed {
+pub(crate) struct Packed {
     rows: usize,
     cols: usize,
     /// column groups of four (the columns padded with zero weights)
@@ -69,7 +70,7 @@ impl Packed {
 }
 
 /// Repack `codes` (`[rows, cols]` int8, row-major) with their row scales.
-pub(super) fn pack(codes: &[u8], row_scale: &[f32], rows: usize, cols: usize, pool: Option<&Pool>) -> Packed {
+pub(crate) fn pack(codes: &[u8], row_scale: &[f32], rows: usize, cols: usize, pool: Option<&Pool>) -> Packed {
     assert!(codes.len() >= rows * cols && row_scale.len() >= rows);
     let groups = cols.div_ceil(4);
     let blocks = rows.div_ceil(BLOCK);
@@ -131,7 +132,7 @@ pub(super) fn code(v: f32, inv: f32, z: i32) -> u8 {
 
 /// `y[n, rows] = x[n, cols] · Wᵀ` with `w[r][c] = code·row_scale[r]·col_field[c]`
 /// (an empty field is 1), `y` overwritten. Only where [`available`].
-pub(super) fn matmul(p: &Packed, col_field: &[f32], x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) {
+pub(crate) fn matmul(p: &Packed, col_field: &[f32], x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) {
     debug_assert_eq!(x.len(), n * p.cols);
     debug_assert_eq!(y.len(), n * p.rows);
     if n == 0 || p.rows == 0 {

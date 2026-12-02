@@ -95,6 +95,7 @@ struct VUp {
 struct VaeDev {
     key: u64,
     conv_in: VConv,
+    downs: Vec<VUp>,
     mid1: VRes,
     attn: VAttn,
     mid2: VRes,
@@ -102,12 +103,21 @@ struct VaeDev {
     norm_out: VNorm,
     conv_out: VConv,
     latent_c: usize,
+    out_c: usize,
 }
 
-struct VState(Option<VaeDev>);
+/// The last two autoencoder halves used (a tiled upscale alternates its
+/// encoder and its decoder), the latest last.
+struct VState(Vec<VaeDev>);
 unsafe impl Send for VState {}
 
-static VSTATE: Mutex<VState> = Mutex::new(VState(None));
+static VSTATE: Mutex<VState> = Mutex::new(VState(Vec::new()));
+
+/// How a convolution reads its image: at the output's size, at half of it
+/// (nearest ×2 first), at twice (stride 2).
+const SAME: u32 = 0;
+const UP: u32 = 1;
+const DOWN: u32 = 2;
 
 fn half_buf(c: &Ctx, v: &[f32]) -> Buffer {
     let h: Vec<u16> = v
@@ -228,6 +238,7 @@ fn build(c: &Ctx, a: &VaeChainArgs) -> Result<VaeDev, String> {
     Ok(VaeDev {
         key: a.key,
         conv_in: conv_of(c, &a.conv_in, 1.0)?,
+        downs: a.downs.iter().map(|u| side_of(c, u)).collect::<Result<Vec<_>, String>>()?,
         mid1: res_of(c, &a.mid_res1)?,
         attn: VAttn {
             norm: norm_of(c, &at.norm),
@@ -238,35 +249,39 @@ fn build(c: &Ctx, a: &VaeChainArgs) -> Result<VaeDev, String> {
             c: ch,
         },
         mid2: res_of(c, &a.mid_res2)?,
-        ups: a
-            .ups
-            .iter()
-            .map(|u| {
-                Ok(VUp {
-                    res: u
-                        .resnets
-                        .iter()
-                        .map(|r| res_of(c, r))
-                        .collect::<Result<Vec<_>, String>>()?,
-                    up: match &u.upsample {
-                        Some(s) => Some(conv_of(c, s, 1.0)?),
-                        None => None,
-                    },
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?,
+        ups: a.ups.iter().map(|u| side_of(c, u)).collect::<Result<Vec<_>, String>>()?,
         norm_out: norm_of(c, &a.norm_out),
         conv_out: conv_of(c, &a.conv_out, 1.0)?,
         latent_c: a.latent_channels,
+        out_c: a.conv_out.oc,
+    })
+}
+
+/// The resnets and the resampling convolution of one down or up block.
+fn side_of(c: &Ctx, u: &crate::vae::VaeUpRef) -> Result<VUp, String> {
+    Ok(VUp {
+        res: u.resnets.iter().map(|r| res_of(c, r)).collect::<Result<Vec<_>, String>>()?,
+        up: match &u.upsample {
+            Some(s) => Some(conv_of(c, s, 1.0)?),
+            None => None,
+        },
     })
 }
 
 fn ensure<'s>(st: &'s mut VState, c: &Ctx, a: &VaeChainArgs) -> Result<&'s VaeDev, String> {
-    if st.0.as_ref().is_none_or(|d| d.key != a.key) {
-        st.0 = None;
-        st.0 = Some(build(c, a)?);
+    match st.0.iter().position(|d| d.key == a.key) {
+        Some(i) => {
+            let d = st.0.remove(i);
+            st.0.push(d);
+        }
+        None => {
+            if st.0.len() > 1 {
+                st.0.remove(0);
+            }
+            st.0.push(build(c, a)?);
+        }
     }
-    Ok(st.0.as_ref().unwrap())
+    Ok(st.0.last().unwrap())
 }
 
 pub(crate) fn prewarm(a: &VaeChainArgs) -> bool {
@@ -285,7 +300,7 @@ pub(crate) fn prewarm(a: &VaeChainArgs) -> bool {
 
 pub(crate) fn release() {
     if let Ok(mut st) = VSTATE.lock() {
-        st.0 = None;
+        st.0.clear();
     }
 }
 
@@ -326,8 +341,8 @@ impl VRec<'_> {
         ok
     }
 
-    /// Y = conv(X) (+bias) (+R). `hw` = output (H, W); `up` = the source is
-    /// (H/2, W/2). Plain mode (taps 0): X [n][ldx], `n` rows.
+    /// Y = conv(X) (+bias) (+R). `hw` = output (H, W); `up` = how the source
+    /// is read (SAME, UP, DOWN). Plain mode (taps 0): X [n][ldx], `n` rows.
     #[allow(clippy::too_many_arguments)]
     fn conv(
         &mut self,
@@ -337,7 +352,7 @@ impl VRec<'_> {
         res: Option<(&Buffer, u64)>,
         n: usize,
         hw: (usize, usize),
-        up: bool,
+        up: u32,
         epi: u32,
         ldy: usize,
         ldx: usize,
@@ -361,7 +376,7 @@ impl VRec<'_> {
             h: hw.0 as u32,
             w: hw.1 as u32,
             taps: cv.taps as u32,
-            up: up as u32,
+            up,
             epi,
             ldy: ldy as u32,
             has_bias: 1,
@@ -517,7 +532,7 @@ fn resnet(r: &mut VRec, b: &Bufs, rs: &VRes, n: usize, hw: (usize, usize)) {
         None,
         n,
         hw,
-        false,
+        SAME,
         0,
         rs.cout,
         0,
@@ -532,7 +547,7 @@ fn resnet(r: &mut VRec, b: &Bufs, rs: &VRes, n: usize, hw: (usize, usize)) {
             None,
             n,
             hw,
-            false,
+            SAME,
             0,
             rs.cout,
             0,
@@ -547,7 +562,7 @@ fn resnet(r: &mut VRec, b: &Bufs, rs: &VRes, n: usize, hw: (usize, usize)) {
         Some((&b.xa, 0)),
         n,
         hw,
-        false,
+        SAME,
         0,
         rs.cout,
         0,
@@ -629,17 +644,31 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
         Err(e) => return super::decline(&e),
     };
     let lc = d.latent_c;
-    let n0 = h * w;
-    if z.len() != lc * n0 || out.len() != 3 * 64 * n0 || d.attn.c % 64 != 0 || n0 % 4 != 0 {
+    let halvings = d.downs.iter().filter(|u| u.up.is_some()).count();
+    if h % (1 << halvings) != 0 || w % (1 << halvings) != 0 || z.len() != lc * h * w {
         return false;
     }
+    // the mid block's sides, the picture's and the largest n·C of any stage
+    let (mh, mw) = (h >> halvings, w >> halvings);
+    let nin = h * w;
+    let n0 = mh * mw;
     // attention keys padded to the GEMM tile (zero keys, masked in the softmax)
     let n0p = n0.div_ceil(64) * 64;
-    // largest n·C of any stage
-    let mut cmax = 0usize;
+    let mut cmax = nin * d.conv_in.icp.max(d.conv_in.ocp);
+    let nout;
     {
-        let (mut hh, mut ww, mut ch) = (h, w, d.mid1.cout);
-        cmax = cmax.max(hh * ww * ch.max(d.conv_in.icp));
+        let (mut hh, mut ww) = (h, w);
+        for u in &d.downs {
+            for r in &u.res {
+                cmax = cmax.max(hh * ww * r.cin.max(r.cout));
+            }
+            if u.up.is_some() {
+                hh /= 2;
+                ww /= 2;
+            }
+        }
+        let mut ch = d.mid1.cout;
+        cmax = cmax.max(hh * ww * ch);
         for u in &d.ups {
             for r in &u.res {
                 cmax = cmax.max(hh * ww * r.cin.max(r.cout));
@@ -652,6 +681,10 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
             }
         }
         cmax = cmax.max(hh * ww * 64);
+        nout = hh * ww;
+    }
+    if out.len() != d.out_c * nout || d.attn.c % 64 != 0 || n0 % 4 != 0 || d.out_c > 64 {
+        return false;
     }
     // Metal returns nil past maxBufferLength (13.6 GB on a 24 GB M4) and the
     // uploads below would write through a null pointer: decline instead.
@@ -669,10 +702,10 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
     // latent → NHWC half, channels padded to the conv's icp
     {
         let icp = d.conv_in.icp;
-        let mut zh = vec![0u16; n0 * icp];
+        let mut zh = vec![0u16; nin * icp];
         for ch in 0..lc {
-            for px in 0..n0 {
-                zh[px * icp + ch] = cortiq_core::quant::f32_to_f16(z[ch * n0 + px]);
+            for px in 0..nin {
+                zh[px * icp + ch] = cortiq_core::quant::f32_to_f16(z[ch * nin + px]);
             }
         }
         unsafe {
@@ -705,15 +738,34 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
         (&b.hh, 0),
         (&b.xa, 0),
         None,
-        n0,
+        nin,
         (h, w),
-        false,
+        SAME,
         0,
         d.conv_in.ocp,
         0,
         0,
     );
-    resnet(&mut r, b, &d.mid1, n0, (h, w));
+    let (mut xa, mut tt) = (b.xa.clone(), b.t.clone());
+    let (mut hh, mut ww) = (h, w);
+    for u in &d.downs {
+        for rs in &u.res {
+            let bb = Bufs { xa: xa.clone(), t: tt.clone(), hh: b.hh.clone() };
+            resnet(&mut r, &bb, rs, hh * ww, (hh, ww));
+            r.cut();
+        }
+        if let Some(dn) = &u.up {
+            r.cvt(&xa, &b.hh, hh * ww * dn.icp);
+            hh /= 2;
+            ww /= 2;
+            r.conv(dn, (&b.hh, 0), (&tt, 0), None, hh * ww, (hh, ww), DOWN, 0, dn.ocp, 0, 0);
+            std::mem::swap(&mut xa, &mut tt);
+            r.cut();
+        }
+    }
+    let bufs = Bufs { xa: xa.clone(), t: tt.clone(), hh: b.hh.clone() };
+    let b = &bufs;
+    resnet(&mut r, b, &d.mid1, n0, (mh, mw));
     r.cut();
     // mid attention
     {
@@ -726,7 +778,7 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
             None,
             n0,
             (0, 0),
-            false,
+            SAME,
             1,
             ac,
             ac,
@@ -739,7 +791,7 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
             None,
             n0,
             (0, 0),
-            false,
+            SAME,
             1,
             ac,
             ac,
@@ -752,7 +804,7 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
             None,
             n0,
             (0, 0),
-            false,
+            SAME,
             2,
             n0p,
             ac,
@@ -803,19 +855,16 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
             Some((&b.xa, 0)),
             n0,
             (0, 0),
-            false,
+            SAME,
             0,
             ac,
             ac,
             ac,
         );
     }
-    resnet(&mut r, b, &d.mid2, n0, (h, w));
+    resnet(&mut r, b, &d.mid2, n0, (mh, mw));
     r.cut();
-    let (mut hh, mut ww) = (h, w);
     let mut ch = d.mid2.cout;
-    let mut bufs_swapped = false;
-    let (mut xa, mut tt) = (b.xa.clone(), b.t.clone());
     for u in &d.ups {
         for rs in &u.res {
             let bb = Bufs {
@@ -838,14 +887,13 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
                 None,
                 hh * ww,
                 (hh, ww),
-                true,
+                UP,
                 0,
                 upc.ocp,
                 0,
                 0,
             );
             std::mem::swap(&mut xa, &mut tt);
-            bufs_swapped = !bufs_swapped;
             r.cut();
         }
     }
@@ -858,27 +906,27 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
         None,
         n,
         (hh, ww),
-        false,
+        SAME,
         0,
         64,
         0,
         0,
     );
-    let rgb = buf_zeroed(c, 3 * n * 4);
+    let rgb = buf_zeroed(c, d.out_c * n * 4);
     {
         let pp = r.p;
-        let nu = n as u32;
+        let (nu, oc) = (n as u32, d.out_c as u32);
         let enc = r.enc();
         enc.set_compute_pipeline_state(&pp.vrgb);
         enc.set_buffer(0, Some(&tt), 0);
         enc.set_buffer(1, Some(&rgb), 0);
         set_p(enc, 2, &nu);
+        set_p(enc, 3, &oc);
         enc.dispatch_thread_groups(
             MTLSize::new((n as u64).div_ceil(256), 1, 1),
             MTLSize::new(256, 1, 1),
         );
     }
-    let _ = bufs_swapped;
     if !r.finish() {
         return super::decline("a Metal command buffer failed (VAE)");
     }
@@ -892,7 +940,7 @@ pub(crate) fn decode(a: &VaeChainArgs, z: &[f32], h: usize, w: usize, out: &mut 
             ww
         );
     }
-    let v = unsafe { std::slice::from_raw_parts(rgb.contents() as *const f32, 3 * n) };
+    let v = unsafe { std::slice::from_raw_parts(rgb.contents() as *const f32, d.out_c * n) };
     if v.iter().any(|x| !x.is_finite()) {
         return super::decline("the VAE output is not finite");
     }
@@ -1048,7 +1096,7 @@ mod tests {
             part: buf_zeroed(c, 64 * 256 * 4),
             stat: buf_zeroed(c, 64 * 2 * 4),
         };
-        rec.conv(&cv, (&xb, 0), (&yb, 0), None, n, (1, n), false, 0, oc, 0, 0);
+        rec.conv(&cv, (&xb, 0), (&yb, 0), None, n, (1, n), SAME, 0, oc, 0, 0);
         assert!(rec.finish(), "Metal 96-channel conv command failed");
         let got = unsafe { std::slice::from_raw_parts(yb.contents() as *const f32, n * oc) };
         let h = |v: f32| cortiq_core::quant::f16_to_f32(cortiq_core::quant::f32_to_f16(v));

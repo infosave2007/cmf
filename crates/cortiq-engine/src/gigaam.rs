@@ -21,8 +21,8 @@
 //! float GEMM.
 
 mod decode;
-mod int8;
-mod ops;
+pub(crate) mod int8;
+pub(crate) mod ops;
 pub mod vad;
 
 use crate::pool::Pool;

@@ -132,6 +132,7 @@ pub fn zimage_release() {
     {
         let _ = c.sync();
         st.h3.zi.clear();
+        super::flux_vae::release_weights(&mut st);
     }
 }
 

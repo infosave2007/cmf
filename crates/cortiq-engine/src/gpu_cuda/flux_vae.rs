@@ -1,25 +1,38 @@
-//! The FLUX-class VAE decoder (diffusers `AutoencoderKL`: Lumina-Image 2.0,
-//! Z-Image, MOSS-Image's Flux2 decoder) on CUDA as one resident chain: the
-//! latent goes up once and the picture comes back once. Between them every
-//! convolution is the LTX chain's im2col (nearest ×2 upsampling folded into
-//! the gather) with an f16 cuBLAS product, GroupNorm three passes of its own
-//! (`flux_vae.cu`), the mid-block's single wide head TF32 products around an
-//! f32 softmax; residuals land as the second product's accumulator. The
-//! weights come from the host slices on every call (a decoder runs once a
-//! picture). `CMF_FLUX_VAE_CUDA=0` keeps the per-operation path.
+//! The FLUX-class VAE (diffusers `AutoencoderKL`: Lumina-Image 2.0, Z-Image,
+//! MOSS-Image's Flux2 decoder, Kandinsky ImageSR's encoder and decoder) on
+//! CUDA as one resident chain: the latent (or the picture) goes up once and
+//! the result comes back once. Tensors are channels-last. A convolution is
+//! one kernel (`fv_conv`): a tile of pixels by channels gathers its taps into
+//! shared memory and multiplies on the tensor cores in f16 with f32 sums,
+//! its bias and residual in the epilogue, nearest ×2 upsampling and the
+//! encoder's stride 2 folded into the gather. GroupNorm is three passes, the
+//! mid-block's single wide head TF32 products around an f32 softmax. The
+//! convolutions' weights stay on the card in f16 (the two last autoencoder
+//! halves used: a tiled upscale runs its encoder and its decoder many times).
+//! `CMF_FLUX_VAE_CUDA=0` keeps the per-operation path,
+//! `CMF_FLUX_VAE_PROF=1` times the parts.
 
 use super::*;
 use crate::vae::{VaeChainArgs, VaeConvRef, VaeNormRef, VaeResnetRef};
 
 const FV_SRC: &str = include_str!("flux_vae.cu");
 const GN_EPS: f32 = 1e-6;
-/// Values of a group's span one block of the first GroupNorm pass sums.
-const GN_CHUNK: usize = 1 << 16;
+/// Channels of one tile of the convolution kernel.
+const FV_TN: usize = 128;
+/// Pixels one block of the first GroupNorm pass sums.
+const GN_ROWS: usize = 1024;
 /// The bytes of one im2col panel or one chunk of attention scores.
 const PANEL: usize = 256 << 20;
 
 #[derive(Clone, Copy)]
 pub(super) struct FvFuncs {
+    /// The tensor-core convolution (cards from compute capability 8.0)
+    conv: Option<(cs::CUfunction, usize)>,
+    cols: cs::CUfunction,
+    weights: cs::CUfunction,
+    input: cs::CUfunction,
+    output: cs::CUfunction,
+    cast: cs::CUfunction,
     part: cs::CUfunction,
     fin: cs::CUfunction,
     apply: cs::CUfunction,
@@ -32,11 +45,19 @@ fn funcs(st: &mut State, c: &Ctx) -> Res<FvFuncs> {
     if let Some(f) = st.h3.flux_vae {
         return Ok(f);
     }
-    let module = compile(FV_SRC, Vec::new(), c.arch)?;
+    let mma = !matches!(c.arch, None | Some("compute_70") | Some("compute_75")) && std::env::var("CMF_FLUX_VAE_CONV").as_deref() != Ok("gemm");
+    let wide = std::env::var("CMF_FLUX_VAE_TN").ok().and_then(|v| v.parse().ok()).unwrap_or(FV_TN);
+    let module = compile(FV_SRC, if mma { vec!["-DMMA".into(), format!("-DTN={wide}")] } else { Vec::new() }, c.arch)?;
     let f = FvFuncs {
-        part: func(module, "fv_gn_part")?,
+        conv: if mma { Some((func(module, "fv_conv")?, wide)) } else { None },
+        cols: func(module, "fv_cols")?,
+        weights: func(module, "fv_weights")?,
+        input: func(module, "fv_in")?,
+        output: func(module, "fv_out")?,
+        cast: func(module, "fv_cast")?,
+        part: func(module, "fv_gn_part_l")?,
         fin: func(module, "fv_gn_fin")?,
-        apply: func(module, "fv_gn_apply")?,
+        apply: func(module, "fv_gn_apply_l")?,
         bias_rows: func(module, "fv_bias_rows")?,
         rms_ch: func(module, "fv_rms_ch")?,
         dupup: func(module, "fv_dupup_add")?,
@@ -45,8 +66,23 @@ fn funcs(st: &mut State, c: &Ctx) -> Res<FvFuncs> {
     Ok(f)
 }
 
+/// The convolutions of the chains kept on the card: f16 weights with the f32
+/// bias after them, by (autoencoder, the host slice's address).
+#[derive(Default)]
+pub(super) struct FvWeights {
+    /// the autoencoders held, the last used last
+    keys: Vec<u64>,
+    convs: HashMap<(u64, usize), Buf>,
+}
+
+/// Drop the kept convolutions (`zimage_release`, `ksr_release`).
+pub(super) fn release_weights(st: &mut State) {
+    st.h3.fv_weights.keys.clear();
+    st.h3.fv_weights.convs.clear();
+}
+
 /// The decoder over the de-normalised latent `z` `[latent_channels][h][w]`
-/// into `out` `[3][H][W]`. `false`: nothing was written.
+/// into `out` `[3][H][W]`, or the encoder (`a.downs`) over a picture. `false`: nothing was written.
 pub fn flux_vae_chain(a: &VaeChainArgs<'_>, z: &[f32], h: usize, w: usize, out: &mut [f32]) -> bool {
     let Some(c) = ctx() else { return false };
     if c.current().is_err() || std::env::var("CMF_FLUX_VAE_CUDA").as_deref() == Ok("0") {
@@ -61,6 +97,70 @@ pub fn flux_vae_chain(a: &VaeChainArgs<'_>, z: &[f32], h: usize, w: usize, out: 
             false
         }
     }
+}
+
+/// How a convolution reads its input: as it is, upsampled ×2 (nearest)
+/// first, or at stride 2 (`Conv2d::apply_down`).
+const SAME: i32 = 0;
+const UP: i32 = 1;
+const DOWN: i32 = 2;
+
+/// `y` [oh·ow][co] (= or +=, `acc`) of a convolution of the chain of
+/// autoencoder `key` over `src` f16 [h·w][cip], read by `mode`, with its bias.
+/// The weights stay on the card: f16 [co, padded][taps][cip], then the bias.
+#[allow(clippy::too_many_arguments)]
+unsafe fn conv_kept(c: &Ctx, st: &mut State, f: &FvFuncs, key: u64, cv: &VaeConvRef<'_>, src: u64, h: usize, w: usize, mode: i32, y: u64, acc: bool) -> Res<()> {
+    let (wt, bias, ci, co, k) = (cv.w, cv.b, cv.ic, cv.oc, cv.k);
+    let (oh, ow) = match mode {
+        UP => (2 * h, 2 * w),
+        DOWN => (h / 2, w / 2),
+        _ => (h, w),
+    };
+    let taps = k * k;
+    if !(k == 1 && mode == SAME || k == 3) || wt.len() != co * ci * taps || bias.len() != co {
+        return Err("a convolution of an unexpected shape".into());
+    }
+    let (cip, cop) = (ci.next_multiple_of(16), co.next_multiple_of(128));
+    let nw = cop * taps * cip;
+    let id = (key, wt.as_ptr() as usize);
+    let (tapsi, cii, coi) = (taps as i32, cip as i32, co as i32);
+    let wh = match st.h3.fv_weights.convs.get(&id) {
+        Some(b) => b.ptr,
+        None => {
+            let b = Buf::direct(nw * 2 + co * 4 + 64)?;
+            let ptr = b.ptr;
+            let wf = st.h3.buf(c, "fv wf", wt.len() * 4)?;
+            let (ci0, total) = (ci as i32, nw as u32);
+            unsafe {
+                cu::memcpy_htod_async(wf, wt, c.stream).map_err(derr)?;
+                c.launch(f.weights, (total.div_ceil(256), 1), 256, 0, kargs!(wf, ptr, coi, ci0, cii, tapsi, total))?;
+                cu::memcpy_htod_async(ptr + (nw * 2) as u64, bias, c.stream).map_err(derr)?;
+            }
+            st.h3.fv_weights.convs.insert(id, b);
+            ptr
+        }
+    };
+    let bb = wh + (nw * 2) as u64;
+    let (ohi, owi, hi, wi, acci) = (oh as i32, ow as i32, h as i32, w as i32, acc as i32);
+    if let Some((conv, tn)) = f.conv {
+        let grid = ((oh * ow).div_ceil(64) as u32, co.div_ceil(tn) as u32);
+        return unsafe { c.launch(conv, grid, 128, 0, kargs!(src, wh, bb, y, ohi, owi, hi, wi, cii, coi, tapsi, mode, acci)) };
+    }
+    let (p, kk) = (oh * ow, taps * cip);
+    let chunk = ((16 << 20) / (kk * 2)).clamp(64, p.max(64));
+    let cols = st.h3.buf(c, "fv cols", chunk * kk * 2)?;
+    let mut p0 = 0usize;
+    while p0 < p {
+        let np = chunk.min(p - p0);
+        let (p0u, total) = (p0 as u32, (np * kk) as u32);
+        unsafe {
+            c.launch(f.cols, (total.div_ceil(256), 1), 256, 0, kargs!(src, cols, ohi, owi, hi, wi, cii, tapsi, mode, p0u, total))?;
+            c.gemm(true, false, co, np, kk, 1.0, wh, kk, cols, kk, if acc { 1.0 } else { 0.0 }, y + (p0 * co * 4) as u64, co, Gemm::Half)?;
+        }
+        p0 += np;
+    }
+    let total = (p * co) as u64;
+    unsafe { c.launch(f.bias_rows, (total.div_ceil(256) as u32, 1), 256, 0, kargs!(y, bb, coi, total)) }
 }
 
 /// `y` [co][oh·ow] (= or +=, `acc`) of a k×k same-padding convolution
@@ -113,13 +213,37 @@ unsafe fn conv2d(
     }
 }
 
-/// The largest tensor of the pass, in values, and the picture's size.
-fn plan(a: &VaeChainArgs<'_>, h: usize, w: usize) -> (usize, usize, usize) {
+/// The largest tensor of the pass and the largest resnet's middle in values,
+/// the mid block's sides, and the output's.
+struct Plan {
+    most: usize,
+    mid_most: usize,
+    mh: usize,
+    mw: usize,
+    oh: usize,
+    ow: usize,
+}
+
+fn plan(a: &VaeChainArgs<'_>, h: usize, w: usize) -> Plan {
     let (mut hh, mut ww) = (h, w);
     let mut most = a.latent_channels.max(a.conv_in.oc) * h * w;
-    let res = |r: &VaeResnetRef<'_>, hw: usize, most: &mut usize| *most = (*most).max(r.conv1.ic.max(r.conv1.oc).max(r.conv2.oc) * hw);
-    res(&a.mid_res1, h * w, &mut most);
-    res(&a.mid_res2, h * w, &mut most);
+    let mut mid = 0;
+    let mut res = |r: &VaeResnetRef<'_>, hw: usize, most: &mut usize| {
+        *most = (*most).max(r.conv1.ic.max(r.conv2.oc) * hw);
+        mid = mid.max(r.conv1.oc * hw);
+    };
+    for d in &a.downs {
+        for r in &d.resnets {
+            res(r, hh * ww, &mut most);
+        }
+        if d.upsample.is_some() {
+            hh /= 2;
+            ww /= 2;
+        }
+    }
+    let (mh, mw) = (hh, ww);
+    res(&a.mid_res1, hh * ww, &mut most);
+    res(&a.mid_res2, hh * ww, &mut most);
     for up in &a.ups {
         for r in &up.resnets {
             res(r, hh * ww, &mut most);
@@ -130,77 +254,138 @@ fn plan(a: &VaeChainArgs<'_>, h: usize, w: usize) -> (usize, usize, usize) {
             most = most.max(u.ic.max(u.oc) * hh * ww);
         }
     }
-    most = most.max(a.conv_out.ic.max(a.conv_out.oc) * hh * ww);
-    (most, hh, ww)
+    most = most.max(a.conv_out.ic * hh * ww);
+    let mid_most = mid.max(a.conv_out.oc * hh * ww).max(a.mid_attn.c * mh * mw);
+    Plan { most, mid_most, mh, mw, oh: hh, ow: ww }
 }
 
 unsafe fn run(c: &Ctx, st: &mut State, a: &VaeChainArgs<'_>, z: &[f32], h: usize, w: usize, out: &mut [f32]) -> Res<()> {
-    let (most, oh, ow) = plan(a, h, w);
+    let Plan { most, mid_most, mh, mw, oh, ow } = plan(a, h, w);
     if z.len() != a.latent_channels * h * w || a.conv_in.ic != a.latent_channels || out.len() != a.conv_out.oc * oh * ow {
         return Err("a latent or picture of the wrong size".into());
     }
+    let halvings = a.downs.iter().filter(|d| d.upsample.is_some()).count();
+    if mh << halvings != h || mw << halvings != w {
+        return Err("a picture whose sides the down blocks do not halve".into());
+    }
+    let keys = &mut st.h3.fv_weights.keys;
+    if keys.last() != Some(&a.key) {
+        keys.retain(|k| *k != a.key);
+        keys.push(a.key);
+        if keys.len() > 2 {
+            let old = keys.remove(0);
+            c.sync()?;
+            st.h3.fv_weights.convs.retain(|k, _| k.0 != old);
+        }
+    }
     let f = funcs(st, c)?;
     let lx = super::ltx::funcs(st, c)?;
-    let to_half = st.h3.funcs(c)?.to_half;
-    let bufs = [st.h3.buf(c, "fv x", most * 4)?, st.h3.buf(c, "fv t", most * 4)?, st.h3.buf(c, "fv u", most * 4)?, st.h3.buf(c, "fv s", most * 4)?];
-    let (mut x, mut t, u, s) = (bufs[0], bufs[1], bufs[2], bufs[3]);
-    let nul = 0u64;
-    unsafe { cu::memcpy_htod_async(x, z, c.stream).map_err(derr)? };
+    // x and s trade places (a shortcut's or a resampling's result); t holds a
+    // convolution's input in f16, u a resnet's middle in f32
+    let mut x = st.h3.buf(c, "fv x", most * 4)?;
+    let mut s = st.h3.buf(c, "fv s", most * 4)?;
+    let t = st.h3.buf(c, "fv t", most.max(a.conv_in.ic.next_multiple_of(16) * h * w) * 2)?;
+    let u = st.h3.buf(c, "fv u", mid_most * 4)?;
+    if most > u32::MAX as usize {
+        return Err("a tensor past the kernels' 32-bit index".into());
+    }
+    let prof = std::env::var("CMF_FLUX_VAE_PROF").as_deref() == Ok("1");
+    let mut times = [0f64; 4];
+    let mut tt = std::time::Instant::now();
+    let mut lap = |i: usize| {
+        if prof {
+            let _ = c.sync();
+            times[i] += tt.elapsed().as_secs_f64();
+            tt = std::time::Instant::now();
+        }
+    };
 
     // ── the parts ──
-    let conv = |st: &mut State, cv: &VaeConvRef<'_>, src: u64, h: usize, w: usize, up: bool, y: u64, acc: bool| -> Res<()> {
-        unsafe { conv2d(c, st, &lx, to_half, (cv.w, cv.b, cv.ic, cv.oc, cv.k), src, h, w, up, y, acc) }
+    let conv = |st: &mut State, cv: &VaeConvRef<'_>, src: u64, h: usize, w: usize, mode: i32, y: u64, acc: bool| -> Res<()> {
+        unsafe { conv_kept(c, st, &f, a.key, cv, src, h, w, mode, y, acc) }
     };
-    // GroupNorm of `src` [ch][hw] into `dst` (may be `src`), SiLU under `silu`
-    let gn = |st: &mut State, nr: &VaeNormRef<'_>, src: u64, dst: u64, ch: usize, hw: usize, silu: bool| -> Res<()> {
+    let cast = |src: u64, dst: u64, n: usize| -> Res<()> {
+        let total = n as u32;
+        unsafe { c.launch(f.cast, (total.div_ceil(256), 1), 256, 0, kargs!(src, dst, total)) }
+    };
+    // GroupNorm of `src` [hw][ch] into `dst` (f16 under `half`), SiLU under `silu`
+    let gn = |st: &mut State, nr: &VaeNormRef<'_>, src: u64, dst: u64, ch: usize, hw: usize, silu: bool, half: bool| -> Res<()> {
         let g = nr.groups;
-        if g == 0 || !ch.is_multiple_of(g) || nr.w.len() != ch || nr.b.len() != ch {
+        if g == 0 || g > 256 || !ch.is_multiple_of(g) || ch > 512 || nr.w.len() != ch || nr.b.len() != ch {
             return Err("a GroupNorm of an unexpected shape".into());
         }
-        let span = ch / g * hw;
-        let nchunk = span.div_ceil(GN_CHUNK);
+        let nchunk = hw.div_ceil(GN_ROWS);
         let part = st.h3.buf(c, "fv part", g * nchunk * 16)?;
         let stats = st.h3.buf(c, "fv stats", g * 8 + 64)?;
         let nw = st.h3.buf(c, "fv nw", 2 * ch * 4)?;
-        let (spanu, chunku, nci) = (span as u64, GN_CHUNK as u64, nchunk as i32);
-        let (count, peri, silui, hwu, total) = (span as f64, (ch / g) as i32, silu as i32, hw as u64, (ch * hw) as u64);
+        let (chi, gi, hwu, rows, nci) = (ch as i32, g as i32, hw as u32, GN_ROWS as i32, nchunk as i32);
+        let (count, peri, silui, hf, total) = ((ch / g * hw) as f64, (ch / g) as i32, silu as i32, half as i32, (ch * hw) as u32);
         unsafe {
             cu::memcpy_htod_async(nw, nr.w, c.stream).map_err(derr)?;
             cu::memcpy_htod_async(nw + (ch * 4) as u64, nr.b, c.stream).map_err(derr)?;
-            c.launch(f.part, (nchunk as u32, g as u32), 256, 0, kargs!(src, part, spanu, chunku, nci))?;
+            c.launch(f.part, (nchunk as u32, 1), 256, 0, kargs!(src, part, chi, gi, hwu, rows, nci))?;
             c.launch(f.fin, (g as u32, 1), 32, 0, kargs!(part, stats, nci, count, GN_EPS))?;
             let (wo, bo) = (nw, nw + (ch * 4) as u64);
-            c.launch(f.apply, (total.div_ceil(256) as u32, 1), 256, 0, kargs!(src, dst, stats, wo, bo, hwu, peri, silui, total))
+            c.launch(f.apply, (total.div_ceil(256), 1), 256, 0, kargs!(src, dst, stats, wo, bo, chi, peri, silui, hf, total))
         }
     };
-    // a resnet over `x` [ic][hw]: the result lands in `x` (or, through a
+    // a resnet over `x` [hw][ic]: the result lands in `x` (or, through a
     // shortcut, in `s`, which then swaps with `x`)
-    let resnet = |st: &mut State, r: &VaeResnetRef<'_>, x: &mut u64, s: &mut u64, t: u64, h: usize, w: usize| -> Res<()> {
+    let mut resnet = |st: &mut State, r: &VaeResnetRef<'_>, x: &mut u64, s: &mut u64, h: usize, w: usize, lap: &mut dyn FnMut(usize)| -> Res<()> {
         let hw = h * w;
-        gn(st, &r.norm1, *x, t, r.conv1.ic, hw, true)?;
-        conv(st, &r.conv1, t, h, w, false, u, false)?;
-        gn(st, &r.norm2, u, u, r.conv1.oc, hw, true)?;
-        match &r.shortcut {
+        let into = match &r.shortcut {
             Some(sc) => {
-                conv(st, sc, *x, h, w, false, *s, false)?;
-                conv(st, &r.conv2, u, h, w, false, *s, true)?;
-                std::mem::swap(x, s);
+                cast(*x, t, sc.ic * hw)?;
+                conv(st, sc, t, h, w, SAME, *s, false)?;
+                lap(1);
+                *s
             }
-            None => conv(st, &r.conv2, u, h, w, false, *x, true)?,
+            None => *x,
+        };
+        gn(st, &r.norm1, *x, t, r.conv1.ic, hw, true, true)?;
+        lap(0);
+        conv(st, &r.conv1, t, h, w, SAME, u, false)?;
+        lap(1);
+        gn(st, &r.norm2, u, t, r.conv1.oc, hw, true, true)?;
+        lap(0);
+        conv(st, &r.conv2, t, h, w, SAME, into, true)?;
+        lap(1);
+        if r.shortcut.is_some() {
+            std::mem::swap(x, s);
         }
         Ok(())
     };
 
     // ── the pass ──
-    let mut sx = s;
-    conv(st, &a.conv_in, x, h, w, false, t, false)?;
-    std::mem::swap(&mut x, &mut t);
-    resnet(st, &a.mid_res1, &mut x, &mut sx, t, h, w)?;
+    unsafe {
+        cu::memcpy_htod_async(s, z, c.stream).map_err(derr)?;
+        let (ci, cip, n) = (a.conv_in.ic as i32, a.conv_in.ic.next_multiple_of(16) as i32, (h * w) as u32);
+        let total = n * cip as u32;
+        c.launch(f.input, (total.div_ceil(256), 1), 256, 0, kargs!(s, t, ci, cip, n, total))?;
+    }
+    conv(st, &a.conv_in, t, h, w, SAME, x, false)?;
+    lap(1);
+    let (mut hh, mut ww) = (h, w);
+    for d in &a.downs {
+        for r in &d.resnets {
+            resnet(st, r, &mut x, &mut s, hh, ww, &mut lap)?;
+        }
+        if let Some(cv) = &d.upsample {
+            cast(x, t, cv.ic * hh * ww)?;
+            conv(st, cv, t, hh, ww, DOWN, s, false)?;
+            lap(1);
+            std::mem::swap(&mut x, &mut s);
+            hh /= 2;
+            ww /= 2;
+        }
+    }
+    let (h, w) = (hh, ww);
+    resnet(st, &a.mid_res1, &mut x, &mut s, h, w, &mut lap)?;
     // the mid-block's attention: one head as wide as the channels
     {
         let at = &a.mid_attn;
         let (ch, n) = (at.c, h * w);
-        gn(st, &at.norm, x, t, ch, n, false)?;
+        gn(st, &at.norm, x, u, ch, n, false, false)?;
         let wq = st.h3.buf(c, "fv aw", 4 * ch * ch * 4)?;
         let ab = st.h3.buf(c, "fv ab", 4 * ch * 4)?;
         let qkv = st.h3.buf(c, "fv qkv", 4 * n * ch * 4)?;
@@ -219,9 +404,8 @@ unsafe fn run(c: &Ctx, st: &mut State, a: &VaeChainArgs<'_>, z: &[f32], h: usize
                 cu::memcpy_htod_async(wm(i), m, c.stream).map_err(derr)?;
                 cu::memcpy_htod_async(bm(i), b, c.stream).map_err(derr)?;
             }
-            // q, k, v token-major [n][ch] from the channel-major normed panel
             for (i, dst) in [q, k, v].into_iter().enumerate() {
-                c.gemm(true, true, ch, n, ch, 1.0, wm(i), ch, t, n, 0.0, dst, ch, Gemm::Tf32)?;
+                c.gemm(true, false, ch, n, ch, 1.0, wm(i), ch, u, ch, 0.0, dst, ch, Gemm::Tf32)?;
                 c.launch(f.bias_rows, (total.div_ceil(256) as u32, 1), 256, 0, kargs!(dst, bm(i), ci, total))?;
             }
             let scale = 1.0 / (ch as f32).sqrt();
@@ -233,29 +417,44 @@ unsafe fn run(c: &Ctx, st: &mut State, a: &VaeChainArgs<'_>, z: &[f32], h: usize
                 c.gemm(false, false, ch, rows, n, 1.0, v, ch, sb, n, 0.0, o + (q0 * ch * 4) as u64, ch, Gemm::Tf32)?;
                 q0 += rows;
             }
-            // the output product straight onto the channel-major residual
-            c.gemm(true, false, n, ch, ch, 1.0, o, ch, wm(3), ch, 1.0, x, n, Gemm::Tf32)?;
-            let nu = n as u64;
-            c.launch(lx.bias, (total.div_ceil(256) as u32, 1), 256, 0, kargs!(x, bm(3), nul, nu, total))?;
+            c.gemm(true, false, ch, n, ch, 1.0, wm(3), ch, o, ch, 1.0, x, ch, Gemm::Tf32)?;
+            c.launch(f.bias_rows, (total.div_ceil(256) as u32, 1), 256, 0, kargs!(x, bm(3), ci, total))?;
         }
+        lap(2);
     }
-    resnet(st, &a.mid_res2, &mut x, &mut sx, t, h, w)?;
-    let (mut hh, mut ww) = (h, w);
+    resnet(st, &a.mid_res2, &mut x, &mut s, h, w, &mut lap)?;
     for up in &a.ups {
         for r in &up.resnets {
-            resnet(st, r, &mut x, &mut sx, t, hh, ww)?;
+            resnet(st, r, &mut x, &mut s, hh, ww, &mut lap)?;
         }
         if let Some(cv) = &up.upsample {
-            conv(st, cv, x, hh, ww, true, t, false)?;
-            std::mem::swap(&mut x, &mut t);
+            cast(x, t, cv.ic * hh * ww)?;
+            conv(st, cv, t, hh, ww, UP, s, false)?;
+            lap(1);
+            std::mem::swap(&mut x, &mut s);
             hh *= 2;
             ww *= 2;
         }
     }
-    gn(st, &a.norm_out, x, t, a.norm_out.w.len(), hh * ww, true)?;
-    conv(st, &a.conv_out, t, hh, ww, false, u, false)?;
-    unsafe { cu::memcpy_dtoh_async(out, u, c.stream).map_err(derr)? };
+    gn(st, &a.norm_out, x, t, a.norm_out.w.len(), hh * ww, true, true)?;
+    conv(st, &a.conv_out, t, hh, ww, SAME, u, false)?;
+    unsafe {
+        let (oc, n) = (a.conv_out.oc as i32, (hh * ww) as u32);
+        let total = oc as u32 * n;
+        c.launch(f.output, (total.div_ceil(256), 1), 256, 0, kargs!(u, s, oc, n, total))?;
+        cu::memcpy_dtoh_async(out, s, c.stream).map_err(derr)?;
+    }
     c.sync()?;
+    lap(3);
+    if prof {
+        eprintln!(
+            "flux vae chain, ms: norms {:.0} · convolutions {:.0} · attention {:.0} · ends {:.0}",
+            times[0] * 1e3,
+            times[1] * 1e3,
+            times[2] * 1e3,
+            times[3] * 1e3
+        );
+    }
     if out.iter().any(|v| !v.is_finite()) {
         return Err("the picture came back with a value that is not finite".into());
     }

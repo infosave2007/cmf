@@ -124,7 +124,7 @@ fn s2v_row(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
 }
 "#;
 
-const NORM_SRC: &str = r#"
+pub(super) const NORM_SRC: &str = r#"
 struct NP { ld: u32, col: u32, flags: u32, w: u32, b: u32, eps: f32, bscale: f32, nrows: u32 };
 @group(0) @binding(0) var<storage, read_write> qkv: array<u32>;
 @group(0) @binding(1) var<storage, read> aux: array<f32>;
@@ -307,14 +307,14 @@ fn s2v_dq8(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 "#;
 
 /// A dispatch that isn't a GEMM. Bind groups are prebuilt.
-struct Disp {
-    name: &'static str,
-    pipe: Arc<wgpu::ComputePipeline>,
-    bg: wgpu::BindGroup,
-    grid: (u32, u32, u32),
+pub(super) struct Disp {
+    pub(super) name: &'static str,
+    pub(super) pipe: Arc<wgpu::ComputePipeline>,
+    pub(super) bg: wgpu::BindGroup,
+    pub(super) grid: (u32, u32, u32),
 }
 
-enum Op {
+pub(super) enum Op {
     D(Disp),
     M(MmCall),
     F(super::zimage::Call),
@@ -322,7 +322,7 @@ enum Op {
 
 impl Op {
     /// A name for the per-class profile.
-    fn class(&self) -> String {
+    pub(super) fn class(&self) -> String {
         match self {
             Op::D(d) => d.name.to_string(),
             Op::M(m) => {
@@ -433,12 +433,12 @@ fn guards() -> Guards {
 }
 
 /// One tensor's bytes in a block's raw buffer and where its plane goes.
-struct RawT {
-    idx: usize,
-    rows: usize,
-    cols: usize,
-    plane: usize,
-    row0: usize,
+pub(super) struct RawT {
+    pub(super) idx: usize,
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+    pub(super) plane: usize,
+    pub(super) row0: usize,
 }
 
 fn p2(e: i32) -> f32 {
@@ -600,7 +600,7 @@ impl Builder<'_> {
     }
 }
 
-fn args(m: usize, n: usize, k: usize, ldo: usize, oscale: f32) -> MmArgs {
+pub(super) fn args(m: usize, n: usize, k: usize, ldo: usize, oscale: f32) -> MmArgs {
     MmArgs { m: m as u32, n: n as u32, k: k as u32, ldo: ldo as u32, ocol: 0, arow: 0, oscale, conv: [0; 3] }
 }
 
@@ -655,7 +655,7 @@ struct ModOffs {
 
 unsafe impl Send for S2vDev {}
 
-fn encode_ops(c: &Ctx, ops: &[&[Op]]) -> wgpu::CommandBuffer {
+pub(super) fn encode_ops(c: &Ctx, ops: &[&[Op]]) -> wgpu::CommandBuffer {
     let mut enc = c.device.create_command_encoder(&Default::default());
     {
         let mut pass = enc.begin_compute_pass(&Default::default());
@@ -673,7 +673,7 @@ fn bytes_of(model: &CmfModel, idx: usize) -> &[u8] {
 }
 
 /// Upload a block's raw tensor bytes as one buffer and build the expand ops.
-fn raw_block(c: &Ctx, model: &Arc<CmfModel>, items: &[RawT], planes: &[&wgpu::Buffer]) -> Option<(wgpu::Buffer, Vec<Op>)> {
+pub(super) fn raw_block(c: &Ctx, model: &Arc<CmfModel>, items: &[RawT], planes: &[&wgpu::Buffer]) -> Option<(wgpu::Buffer, Vec<Op>)> {
     let mut offs = Vec::with_capacity(items.len());
     let mut total = 0usize;
     for it in items {
