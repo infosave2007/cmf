@@ -393,7 +393,12 @@ impl KsrDit {
                 pool_rows(pool, n, &|lo, hi| {
                     for r in lo..hi {
                         // SAFETY: disjoint rows.
-                        softmax_row(unsafe { sp.at(r * n, n) });
+                        let row = unsafe { sp.at(r * n, n) };
+                        softmax_row(row);
+                        // a weight below 1e-30 is zero: denormals are slow on x86
+                        for v in row.iter_mut() {
+                            *v = if *v < 1e-30 { 0.0 } else { *v };
+                        }
                     }
                 });
                 host_gemm::gemm_nt(&sc, &vt, &mut oh, n, n, HEAD_DIM, pool);

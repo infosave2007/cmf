@@ -807,7 +807,14 @@ impl AttnBlock {
         // scores[i, j] = q_i · k_j; row softmax; out = attn · v.
         let mut scores = vec![0f32; hw * hw];
         gemm(&q, &k, &mut scores, hw, c, hw);
-        par_chunks(&mut scores, hw, |_, row| crate::attention::softmax_row(row));
+        // a weight below 1e-30 is zero: the products after it would run on
+        // denormals, at hundreds of cycles each on x86
+        par_chunks(&mut scores, hw, |_, row| wide(|| {
+            crate::attention::softmax_row(row);
+            for v in row.iter_mut() {
+                *v = if *v < 1e-30 { 0.0 } else { *v };
+            }
+        }));
         // gemm_nt wants the right operand transposed: v as [c, hw].
         let mut vt = vec![0f32; c * hw];
         for p in 0..hw {

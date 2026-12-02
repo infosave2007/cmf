@@ -177,14 +177,14 @@ GPUs through CUDA or Vulkan, Apple silicon through Metal, and the CPU. Measured:
 ## Quick start
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
+cargo install --locked cortiq-cli
 hf download {REPO} {Q8} --local-dir .
 cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` is 1 (enhance), 2 or 4; `--creativity 0..8` sets how much the model redraws (4 by default); several `--input` pictures
-run with one load. Add `--features cuda` to the install for the CUDA backend (`CMF_GPU=cuda`). The branch holds `cortiq upscale`
-until the release after 0.9.24.
+run with one load. Use cortiq 0.9.25 or later. Add `--features cuda` to the install for the CUDA backend (`CMF_GPU=cuda`). Prebuilt
+binaries for Linux, macOS and Windows are on the [releases page](https://github.com/infosave2007/cmf/releases).
 
 ## Files
 
@@ -238,14 +238,14 @@ kandinskylab, сжатая и долеченная lvladikov: увеличива
 ### Быстрый старт
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
+cargo install --locked cortiq-cli
 hf download {REPO} {Q8} --local-dir .
 cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` — 1 (улучшить), 2 или 4; `--creativity 0..8` — сколько модель дорисовывает (по умолчанию 4); несколько картинок в
-`--input` идут с одной загрузкой. Для бэкенда CUDA (`CMF_GPU=cuda`) добавьте к установке `--features cuda`. Команда
-`cortiq upscale` живёт в этой ветке до релиза после 0.9.24.
+`--input` идут с одной загрузкой. Нужна версия cortiq 0.9.25 или новее. Для бэкенда CUDA (`CMF_GPU=cuda`) добавьте к установке
+`--features cuda`. Готовые сборки для Linux, macOS и Windows — на [странице релизов](https://github.com/infosave2007/cmf/releases).
 
 ### Файлы
 
@@ -289,13 +289,13 @@ FLUX.1 的自编码器一起打包成单个 [CMF](https://github.com/infosave200
 ### 快速开始
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
+cargo install --locked cortiq-cli
 hf download {REPO} {Q8} --local-dir .
 cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` 为 1（增强）、2 或 4；`--creativity 0..8` 控制重绘程度（默认 4）；`--input` 可传多张图片，只加载一次。CUDA 后端（`CMF_GPU=cuda`）安装时加
-`--features cuda`。`cortiq upscale` 目前位于该分支，将随 0.9.24 之后的版本发布。
+`--features cuda`。请使用 cortiq 0.9.25 或更新版本；Linux、macOS 与 Windows 的预编译程序见[发布页](https://github.com/infosave2007/cmf/releases)。
 
 ### 文件
 
