@@ -8490,11 +8490,12 @@ impl Pipeline {
             && task_mask.is_none()
             && mtp.is_none()
             && !dyn_prefill
-            && pos == 0
-            && input_ids.len() > 1
+            // a reused prefix: the device holds the sequence up to `pos`, the new tokens are chunks too
+            && (pos == 0 || crate::gpu::cuda_active())
+            && input_ids.len() > pos + 1
             && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
         {
-            if let Some(lg) = self.embryo_prefill_chunked(input_ids, 0) {
+            if let Some(lg) = self.embryo_prefill_chunked(input_ids, pos) {
                 self.graph_logits = Some(lg);
                 hidden = vec![0.0; self.hidden_size];
                 pos = input_ids.len();
@@ -22326,7 +22327,7 @@ impl Pipeline {
             || self.attn_scale != 1.0 / (self.head_dim as f32).sqrt()
             || self.hidden_size == 0
             || self.hidden_size > 1024
-            || self.intermediate_size > 1024
+            || self.intermediate_size > crate::gpu::embryo_inter_max()
             || self.num_heads == 0
             || self.num_kv_heads == 0
             || self.num_heads % self.num_kv_heads != 0
@@ -22727,7 +22728,7 @@ impl Pipeline {
         let geometry = hidden % step == 0
             && hidden <= 1024
             && inter % step == 0
-            && inter <= 1024
+            && inter <= crate::gpu::embryo_inter_max()
             && self.vocab_size % 4 == 0
             && self.head_clusters.as_ref().is_some_and(|c| {
                 let nc = c.len() / hidden.max(1);

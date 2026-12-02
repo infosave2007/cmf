@@ -986,7 +986,7 @@ pub fn hy4_capture_take() -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
 mod embryo;
 pub use embryo::{
     embryo_device_next_position, embryo_device_state_bytes, embryo_graph_reset, embryo_wide_ready, forward_embryo_graph,
-    forward_embryo_graph_chunk,
+    forward_embryo_graph_chunk, INTER_MAX as EMBRYO_INTER_MAX,
 };
 
 /// The skill bake's GDN layers (conv, delta rule and its BPTT) and its dX

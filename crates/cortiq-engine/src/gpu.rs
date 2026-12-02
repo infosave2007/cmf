@@ -3247,6 +3247,16 @@ pub fn dory_kv_bytes(id: u64) -> Option<u64> {
     None
 }
 
+/// The widest FFN intermediate the resident Embryo graph of this backend holds:
+/// 2048 on CUDA (its FFN planes lie past the wgpu image), 1024 on wgpu.
+pub fn embryo_inter_max() -> usize {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::EMBRYO_INTER_MAX;
+    }
+    1024
+}
+
 /// Is the f16 token path of the resident graph there on this device?
 pub fn embryo_wide_ready(q8: bool) -> bool {
     #[cfg(feature = "cuda")]
