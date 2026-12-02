@@ -127,9 +127,9 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input a.png 
 cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # 剪枝模型或官方发布版
 ```
 
-任意尺寸的图片都按图块处理，内存不随尺寸增长。在 NVIDIA L4 上，512 → 2048 px 走 CUDA 用时 13.6 秒（作者的 PyTorch 代码 bfloat16 同卡 15.3 秒），
-走 Vulkan 15.7 秒，显存 6.2–6.5 GB；2048 → 8192 px 用时 179 秒（PyTorch 203 秒）。MacBook Air M4 上走 Metal 每个输出图块 14 秒。8 位文件的图片与
-float32 参考相差 46.1 dB PSNR，发布模式 bfloat16 为 35.7 dB（16 个场景，×4）。
+任意尺寸的图片都按图块处理，内存不随尺寸增长。在 NVIDIA L4 上，512 → 2048 px 走 CUDA 用时 11.5 秒，走 Vulkan 12.8 秒（作者的 PyTorch 代码 bfloat16 同卡
+15.4 秒），显存 6.2–6.6 GB（PyTorch 7.4 GB）；2048 → 8192 px 走 CUDA 用时 163 秒（PyTorch 203 秒）。MacBook Air M4 上走 Metal 每个输出图块 15 秒，
+其 CPU 43 秒，带 AVX-512 VNNI 的 12 vCPU Xeon 144 秒。8 位文件的图片与 float32 参考相差 46.1 dB PSNR，发布模式 bfloat16 为 35.7 dB（16 个场景，×4）。
 
 ## GigaAM-v4：俄语和英语语音识别（0.9.21）
 

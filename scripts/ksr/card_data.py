@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DATA.json of the card from the measurements: card_data.py DIR METRICS.json q8.cmf q4.cmf > DATA.json
+"""DATA.json of the card from the measurements: card_data.py DIR METRICS.json Q8 Q4 > DATA.json (a file, or its size in bytes)
 
 DIR holds speed_{cuda,vulkan,ref,metal,cpu_m4,cpu}.jsonl (bench.sh, ref_bench.py)."""
 import json, os, sys
@@ -27,4 +27,4 @@ if rows("ref") and "cuda" in speed:
     speed["cuda"]["ref"] = rows("ref")
 q = json.load(open(metrics))
 json.dump({"speed": speed, "quality": {k: {"n": v["n"], "mean": v["mean"]} for k, v in q.items()},
-           "files": {"q8": os.path.getsize(q8), "q4": os.path.getsize(q4)}, "publish_q4": True}, sys.stdout, indent=1)
+           "files": {k: os.path.getsize(v) if os.path.exists(v) else int(v) for k, v in (("q8", q8), ("q4", q4))}, "publish_q4": True}, sys.stdout, indent=1)

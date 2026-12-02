@@ -728,10 +728,11 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input a.png 
 cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # the pruned model or the official release
 ```
 
-A picture of any size goes through tiles, so memory does not grow with it. On an NVIDIA L4 512 → 2048 px takes 13.6 s through
-CUDA (the authors' PyTorch code in bfloat16 on the same card: 15.3 s) and 15.7 s through Vulkan, in 6.2–6.5 GB of the card;
-2048 → 8192 px takes 179 s (PyTorch 203 s). A tile of the output takes 14 s on a MacBook Air M4 through Metal. The 8-bit file's
-pictures are 46.1 dB PSNR from the float32 reference, the release's own bfloat16 mode 35.7 dB (16 scenes, ×4).
+A picture of any size goes through tiles, so memory does not grow with it. On an NVIDIA L4 512 → 2048 px takes 11.5 s through
+CUDA and 12.8 s through Vulkan (the authors' PyTorch code in bfloat16 on the same card: 15.4 s), in 6.2–6.6 GB of the card
+(PyTorch 7.4 GB); 2048 → 8192 px takes 163 s on CUDA (PyTorch 203 s). A tile of the output takes 15 s on a MacBook Air M4
+through Metal, 43 s on its CPU and 144 s on a 12-vCPU Xeon with AVX-512 VNNI. The 8-bit file's pictures are 46.1 dB PSNR from
+the float32 reference, the release's own bfloat16 mode 35.7 dB (16 scenes, ×4).
 
 ### GigaAM-v4 (0.9.21)
 

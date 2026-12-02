@@ -52,14 +52,14 @@ STANDS = {
         "zh": "MacBook Air M4（24 GB），无风扇，Metal（macOS 的默认后端）。内存为进程内存（Mac 的内存与 GPU 共享）。",
     },
     "cpu_m4": {
-        "en": "MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass.",
-        "ru": "MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход.",
-        "zh": "MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍。",
+        "en": "MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass, one tile.",
+        "ru": "MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход, одна плитка.",
+        "zh": "MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍，单图块。",
     },
     "cpu": {
-        "en": "the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`), one pass, one tile.",
-        "ru": "хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`), один проход, одна плитка.",
-        "zh": "L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`），单遍，单图块。",
+        "en": "the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`), one pass. With AVX-512 VNNI the transformer's eight-bit products run as int8 × int8 (43.8–46.0 dB PSNR from the CUDA picture; `CMF_KSR_INT8=0` keeps the float products).",
+        "ru": "хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`), один проход. При AVX-512 VNNI восьмибитные произведения трансформера идут как int8 × int8 (43,8–46,0 дБ PSNR к картинке CUDA; `CMF_KSR_INT8=0` оставляет float).",
+        "zh": "L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`），单遍。在支持 AVX-512 VNNI 时，Transformer 的 8 位乘积以 int8 × int8 运行（与 CUDA 图片相差 43.8–46.0 dB PSNR；`CMF_KSR_INT8=0` 保留浮点乘积）。",
     },
 }
 W = {
@@ -133,6 +133,22 @@ def files(lang):
     return out
 
 
+EX = [("portrait_freckles", "fox_grass"), ("spiderweb_dew", "storefront_sign"), ("watercolor_castle", "kingfisher")]
+
+
+def examples(lang):
+    cap = {
+        "en": "512 px inputs of the model repository's test scenes, ×4 with the 8-bit file on CUDA, 1:1 crops of the 2048 px result. In each pair: the input enlarged bicubically on the left, `cortiq upscale` on the right.",
+        "ru": "Входы 512 px из тестовых сцен репозитория модели, ×4 8-битным файлом на CUDA, фрагменты результата 2048 px в масштабе 1:1. В каждой паре слева — бикубическое увеличение входа, справа — `cortiq upscale`.",
+        "zh": "模型仓库测试场景的 512 px 输入，使用 8 位文件在 CUDA 上放大 4 倍，2048 px 结果的 1:1 裁切。每一对：左为输入的双三次放大，右为 `cortiq upscale`。",
+    }[lang]
+    out = cap + "\n\n"
+    for row in EX:
+        for n_ in row:
+            out += f"![{n_.replace('_', ' ')}]({URL}/example_{n_}.jpg)\n\n"
+    return out
+
+
 C = {k: row("cuda", "q8", k) for k in (1024, 2048, 4096, 8192)}
 R = {k: row("cuda", "ref", k) for k in (1024, 2048, 4096, 8192)}
 V, M = row("vulkan", "q8", 2048), row("metal", "q8", 2048)
@@ -186,7 +202,9 @@ cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 run with one load. Use cortiq 0.9.25 or later. Add `--features cuda` to the install for the CUDA backend (`CMF_GPU=cuda`). Prebuilt
 binaries for Linux, macOS and Windows are on the [releases page](https://github.com/infosave2007/cmf/releases).
 
-## Files
+## Examples
+
+{examples('en')}## Files
 
 {files('en')}
 One file, nothing else to download: the transformer, FLUX.1's encoder and decoder (Apache-2.0, at the source's 16 bits) and the
@@ -247,7 +265,9 @@ cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 `--input` идут с одной загрузкой. Нужна версия cortiq 0.9.25 или новее. Для бэкенда CUDA (`CMF_GPU=cuda`) добавьте к установке
 `--features cuda`. Готовые сборки для Linux, macOS и Windows — на [странице релизов](https://github.com/infosave2007/cmf/releases).
 
-### Файлы
+### Примеры
+
+{examples('ru')}### Файлы
 
 {files('ru')}
 Один файл, больше ничего скачивать не нужно: трансформер, кодировщик и декодер FLUX.1 (Apache-2.0, исходные 16 бит) и
@@ -297,7 +317,9 @@ cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 `--scale` 为 1（增强）、2 或 4；`--creativity 0..8` 控制重绘程度（默认 4）；`--input` 可传多张图片，只加载一次。CUDA 后端（`CMF_GPU=cuda`）安装时加
 `--features cuda`。请使用 cortiq 0.9.25 或更新版本；Linux、macOS 与 Windows 的预编译程序见[发布页](https://github.com/infosave2007/cmf/releases)。
 
-### 文件
+### 示例
+
+{examples('zh')}### 文件
 
 {files('zh')}
 单个文件，无需其他下载：Transformer、FLUX.1 的编码器与解码器（Apache-2.0，保留源文件的 16 位精度）及配置。50 个块的 300 个投影被量化；嵌入、归一化、

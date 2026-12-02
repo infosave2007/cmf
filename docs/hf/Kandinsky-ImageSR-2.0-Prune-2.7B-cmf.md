@@ -26,24 +26,40 @@ transformer pass a tile, with no prompt, no noise and no seed. Here it is packag
 [CMF](https://github.com/infosave2007/cmf) file for `cortiq`, a Rust inference engine with no Python and no ML framework: NVIDIA
 GPUs through CUDA or Vulkan, Apple silicon through Metal, and the CPU. Measured:
 
-- **NVIDIA L4 (24 GB), CUDA:** 512 → 2048 px (9 tiles) in 13.6 s and 2048 → 8192 px (121 tiles) in 179 s; the authors' PyTorch code in bfloat16 on the same card takes 15.3 s and 203 s.
+- **NVIDIA L4 (24 GB), CUDA:** 512 → 2048 px (9 tiles) in 11.5 s and 2048 → 8192 px (121 tiles) in 163 s; the authors' PyTorch code in bfloat16 on the same card takes 15.4 s and 203 s.
 - **Memory:** 6.2 GB of the card at any output size, against 7.4 GB for PyTorch; the file is 2.34 GB, autoencoder included, against 4.26 GB for the transformer alone.
 - **Closer to float32 than the release's own mode:** the 8-bit file's pictures are 46.1 dB PSNR from the float32 reference, the bfloat16 reference's 35.7 dB (16 test scenes, ×4).
-- **The same card over Vulkan:** 512 → 2048 px in 15.7 s. **MacBook Air M4, Metal:** 149 s.
+- **The same card over Vulkan:** 512 → 2048 px in 12.8 s. **MacBook Air M4, Metal:** 152 s.
 
 [English](#quick-start) · [Русский](#документация-на-русском) · [中文](#中文文档)
 
 ## Quick start
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
+cargo install --locked cortiq-cli
 hf download infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --local-dir .
 cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` is 1 (enhance), 2 or 4; `--creativity 0..8` sets how much the model redraws (4 by default); several `--input` pictures
-run with one load. Add `--features cuda` to the install for the CUDA backend (`CMF_GPU=cuda`). The branch holds `cortiq upscale`
-until the release after 0.9.24.
+run with one load. Use cortiq 0.9.25 or later. Add `--features cuda` to the install for the CUDA backend (`CMF_GPU=cuda`). Prebuilt
+binaries for Linux, macOS and Windows are on the [releases page](https://github.com/infosave2007/cmf/releases).
+
+## Examples
+
+512 px inputs of the model repository's test scenes, ×4 with the 8-bit file on CUDA, 1:1 crops of the 2048 px result. In each pair: the input enlarged bicubically on the left, `cortiq upscale` on the right.
+
+![portrait freckles](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_portrait_freckles.jpg)
+
+![fox grass](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_fox_grass.jpg)
+
+![spiderweb dew](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_spiderweb_dew.jpg)
+
+![storefront sign](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_storefront_sign.jpg)
+
+![watercolor castle](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_watercolor_castle.jpg)
+
+![kingfisher](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_kingfisher.jpg)
 
 ## Files
 
@@ -83,10 +99,10 @@ Stand: NVIDIA L4 (24 GB), Google Colab (12 vCPU), the CUDA backend (`CMF_GPU=cud
 
 | output (x4) | tiles | time, s | PyTorch bf16, s | peak card memory, GB | PyTorch, GB |
 |---:|---:|---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 1.49 | 1.67 | 6.2 | 7.4 |
-| 2048 × 2048 | 9 | 13.6 | 15.3 | 6.2 | 7.4 |
-| 4096 × 4096 | 25 | 36.8 | 42.0 | 6.2 | 7.4 |
-| 8192 × 8192 | 121 | 179 | 203 | 6.2 | 7.4 |
+| 1024 × 1024 | 1 | 1.24 | 1.67 | 6.2 | 7.4 |
+| 2048 × 2048 | 9 | 11.5 | 15.4 | 6.2 | 7.4 |
+| 4096 × 4096 | 25 | 33.5 | 42.1 | 6.2 | 7.4 |
+| 8192 × 8192 | 121 | 163 | 203 | 6.2 | 7.4 |
 
 ### Vulkan · NVIDIA L4
 
@@ -96,10 +112,10 @@ Stand: the same NVIDIA L4 (24 GB), over Vulkan (the default backend off macOS).
 
 | output (x4) | tiles | time, s | peak card memory, GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 1.73 | 6.5 |
-| 2048 × 2048 | 9 | 15.7 | 6.5 |
-| 4096 × 4096 | 25 | 43.5 | 6.5 |
-| 8192 × 8192 | 121 | 210 | 6.5 |
+| 1024 × 1024 | 1 | 1.41 | 6.6 |
+| 2048 × 2048 | 9 | 12.8 | 6.6 |
+| 4096 × 4096 | 25 | 36.2 | 6.6 |
+| 8192 × 8192 | 121 | 174 | 6.6 |
 
 ### Metal · MacBook Air M4
 
@@ -109,30 +125,30 @@ Stand: MacBook Air M4 (24 GB), fanless, Metal (the default backend on macOS). Me
 
 | output (x4) | tiles | time, s | peak process memory, GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 14.0 | 4.1 |
-| 2048 × 2048 | 9 | 149 | 4.2 |
-| 4096 × 4096 | 25 | 477 | 4.3 |
+| 1024 × 1024 | 1 | 15.0 | 4.1 |
+| 2048 × 2048 | 9 | 152 | 4.2 |
+| 4096 × 4096 | 25 | 434 | 4.3 |
 
 ### CPU · MacBook Air M4
 
-Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass.
+Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass, one tile.
 
 ![Speed and memory · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_en.png)
 
 | output (x4) | tiles | time, s | peak process memory, GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 58.1 | 5.9 |
-| 2048 × 2048 | 9 | 542 | 8.4 |
+| 1024 × 1024 | 1 | 42.5 | 4.8 |
 
 ### CPU · Xeon, 12 vCPU
 
-Stand: the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`), one pass, one tile.
+Stand: the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`), one pass. With AVX-512 VNNI the transformer's eight-bit products run as int8 × int8 (43.8–46.0 dB PSNR from the CUDA picture; `CMF_KSR_INT8=0` keeps the float products).
 
 ![Speed and memory · CPU · Xeon, 12 vCPU](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_en.png)
 
 | output (x4) | tiles | time, s | peak process memory, GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 281 | 6.5 |
+| 1024 × 1024 | 1 | 144 | 8.9 |
+| 1536 × 1536 | 4 | 557 | 8.9 |
 
 ## Verify
 
@@ -158,22 +174,38 @@ kandinskylab, сжатая и долеченная lvladikov: увеличива
 трансформера на плитку, без текста, шума и сида. Здесь она упакована вместе с автокодировщиком FLUX.1 в один файл
 [CMF](https://github.com/infosave2007/cmf) для `cortiq` — движка на Rust без Python и ML-фреймворков. Измерено:
 
-- **NVIDIA L4 (24 ГБ), CUDA:** 512 → 2048 px (9 плиток) за 13,6 с и 2048 → 8192 px (121 плитка) за 179 с; код авторов на PyTorch в bfloat16 на той же карте — 15,3 с и 203 с.
+- **NVIDIA L4 (24 ГБ), CUDA:** 512 → 2048 px (9 плиток) за 11,5 с и 2048 → 8192 px (121 плитка) за 163 с; код авторов на PyTorch в bfloat16 на той же карте — 15,4 с и 203 с.
 - **Память:** 6,2 ГБ карты при любом размере результата против 7,4 ГБ у PyTorch; файл — 2,34 ГБ вместе с автокодировщиком против 4,26 ГБ одного трансформера.
 - **Ближе к float32, чем собственный режим релиза:** картинки 8-битного файла в 46,1 дБ PSNR от эталона float32, эталона bfloat16 — в 35,7 дБ (16 тестовых сцен, ×4).
-- **Та же карта через Vulkan:** 512 → 2048 px за 15,7 с. **MacBook Air M4, Metal:** 149 с.
+- **Та же карта через Vulkan:** 512 → 2048 px за 12,8 с. **MacBook Air M4, Metal:** 152 с.
 
 ### Быстрый старт
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
+cargo install --locked cortiq-cli
 hf download infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --local-dir .
 cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` — 1 (улучшить), 2 или 4; `--creativity 0..8` — сколько модель дорисовывает (по умолчанию 4); несколько картинок в
-`--input` идут с одной загрузкой. Для бэкенда CUDA (`CMF_GPU=cuda`) добавьте к установке `--features cuda`. Команда
-`cortiq upscale` живёт в этой ветке до релиза после 0.9.24.
+`--input` идут с одной загрузкой. Нужна версия cortiq 0.9.25 или новее. Для бэкенда CUDA (`CMF_GPU=cuda`) добавьте к установке
+`--features cuda`. Готовые сборки для Linux, macOS и Windows — на [странице релизов](https://github.com/infosave2007/cmf/releases).
+
+### Примеры
+
+Входы 512 px из тестовых сцен репозитория модели, ×4 8-битным файлом на CUDA, фрагменты результата 2048 px в масштабе 1:1. В каждой паре слева — бикубическое увеличение входа, справа — `cortiq upscale`.
+
+![portrait freckles](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_portrait_freckles.jpg)
+
+![fox grass](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_fox_grass.jpg)
+
+![spiderweb dew](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_spiderweb_dew.jpg)
+
+![storefront sign](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_storefront_sign.jpg)
+
+![watercolor castle](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_watercolor_castle.jpg)
+
+![kingfisher](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_kingfisher.jpg)
 
 ### Файлы
 
@@ -212,10 +244,10 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 | результат (x4) | плиток | время, с | PyTorch bf16, с | пик памяти карты, ГБ | PyTorch, ГБ |
 |---:|---:|---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 1,49 | 1,67 | 6,2 | 7,4 |
-| 2048 × 2048 | 9 | 13,6 | 15,3 | 6,2 | 7,4 |
-| 4096 × 4096 | 25 | 36,8 | 42,0 | 6,2 | 7,4 |
-| 8192 × 8192 | 121 | 179 | 203 | 6,2 | 7,4 |
+| 1024 × 1024 | 1 | 1,24 | 1,67 | 6,2 | 7,4 |
+| 2048 × 2048 | 9 | 11,5 | 15,4 | 6,2 | 7,4 |
+| 4096 × 4096 | 25 | 33,5 | 42,1 | 6,2 | 7,4 |
+| 8192 × 8192 | 121 | 163 | 203 | 6,2 | 7,4 |
 
 ### Vulkan · NVIDIA L4
 
@@ -225,10 +257,10 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 | результат (x4) | плиток | время, с | пик памяти карты, ГБ |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 1,73 | 6,5 |
-| 2048 × 2048 | 9 | 15,7 | 6,5 |
-| 4096 × 4096 | 25 | 43,5 | 6,5 |
-| 8192 × 8192 | 121 | 210 | 6,5 |
+| 1024 × 1024 | 1 | 1,41 | 6,6 |
+| 2048 × 2048 | 9 | 12,8 | 6,6 |
+| 4096 × 4096 | 25 | 36,2 | 6,6 |
+| 8192 × 8192 | 121 | 174 | 6,6 |
 
 ### Metal · MacBook Air M4
 
@@ -238,30 +270,30 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 | результат (x4) | плиток | время, с | пик памяти процесса, ГБ |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 14,0 | 4,1 |
-| 2048 × 2048 | 9 | 149 | 4,2 |
-| 4096 × 4096 | 25 | 477 | 4,3 |
+| 1024 × 1024 | 1 | 15,0 | 4,1 |
+| 2048 × 2048 | 9 | 152 | 4,2 |
+| 4096 × 4096 | 25 | 434 | 4,3 |
 
 ### CPU · MacBook Air M4
 
-Стенд: MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход.
+Стенд: MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход, одна плитка.
 
 ![Скорость и память · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_ru.png)
 
 | результат (x4) | плиток | время, с | пик памяти процесса, ГБ |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 58,1 | 5,9 |
-| 2048 × 2048 | 9 | 542 | 8,4 |
+| 1024 × 1024 | 1 | 42,5 | 4,8 |
 
 ### CPU · Xeon, 12 vCPU
 
-Стенд: хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`), один проход, одна плитка.
+Стенд: хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`), один проход. При AVX-512 VNNI восьмибитные произведения трансформера идут как int8 × int8 (43,8–46,0 дБ PSNR к картинке CUDA; `CMF_KSR_INT8=0` оставляет float).
 
 ![Скорость и память · CPU · Xeon, 12 vCPU](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_ru.png)
 
 | результат (x4) | плиток | время, с | пик памяти процесса, ГБ |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 281 | 6,5 |
+| 1024 × 1024 | 1 | 144 | 8,9 |
+| 1536 × 1536 | 4 | 557 | 8,9 |
 
 ### Проверка
 
@@ -278,21 +310,37 @@ cortiq verify Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf
 lvladikov 剪枝并修复：放大 2 倍或 4 倍，或在原尺寸增强（×1），每个图块只需一次 Transformer 前向，无需提示词、噪声与随机种子。这里将它与
 FLUX.1 的自编码器一起打包成单个 [CMF](https://github.com/infosave2007/cmf) 文件，供 `cortiq`（纯 Rust 推理引擎，无 Python、无机器学习框架）运行。实测：
 
-- **NVIDIA L4（24 GB），CUDA：** 512 → 2048 px（9 个图块）13.6 秒，2048 → 8192 px（121 个图块）179 秒；作者的 PyTorch 代码（bfloat16）在同一张卡上分别为 15.3 秒和 203 秒。
+- **NVIDIA L4（24 GB），CUDA：** 512 → 2048 px（9 个图块）11.5 秒，2048 → 8192 px（121 个图块）163 秒；作者的 PyTorch 代码（bfloat16）在同一张卡上分别为 15.4 秒和 203 秒。
 - **显存：** 任意输出尺寸均为 6.2 GB，PyTorch 为 7.4 GB；文件含自编码器共 2.34 GB，而仅 Transformer 原始权重即 4.26 GB。
 - **比发布模式更接近 float32：** 8 位文件的图片与 float32 参考相差 46.1 dB PSNR，bfloat16 参考为 35.7 dB（16 个测试场景，×4）。
-- **同一张卡使用 Vulkan：** 512 → 2048 px 用时 15.7 秒。**MacBook Air M4，Metal：** 149 秒。
+- **同一张卡使用 Vulkan：** 512 → 2048 px 用时 12.8 秒。**MacBook Air M4，Metal：** 152 秒。
 
 ### 快速开始
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
+cargo install --locked cortiq-cli
 hf download infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --local-dir .
 cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` 为 1（增强）、2 或 4；`--creativity 0..8` 控制重绘程度（默认 4）；`--input` 可传多张图片，只加载一次。CUDA 后端（`CMF_GPU=cuda`）安装时加
-`--features cuda`。`cortiq upscale` 目前位于该分支，将随 0.9.24 之后的版本发布。
+`--features cuda`。请使用 cortiq 0.9.25 或更新版本；Linux、macOS 与 Windows 的预编译程序见[发布页](https://github.com/infosave2007/cmf/releases)。
+
+### 示例
+
+模型仓库测试场景的 512 px 输入，使用 8 位文件在 CUDA 上放大 4 倍，2048 px 结果的 1:1 裁切。每一对：左为输入的双三次放大，右为 `cortiq upscale`。
+
+![portrait freckles](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_portrait_freckles.jpg)
+
+![fox grass](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_fox_grass.jpg)
+
+![spiderweb dew](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_spiderweb_dew.jpg)
+
+![storefront sign](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_storefront_sign.jpg)
+
+![watercolor castle](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_watercolor_castle.jpg)
+
+![kingfisher](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/example_kingfisher.jpg)
 
 ### 文件
 
@@ -328,10 +376,10 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 | 输出（x4） | 图块 | 时间，秒 | PyTorch bf16，秒 | 显存峰值，GB | PyTorch，GB |
 |---:|---:|---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 1.49 | 1.67 | 6.2 | 7.4 |
-| 2048 × 2048 | 9 | 13.6 | 15.3 | 6.2 | 7.4 |
-| 4096 × 4096 | 25 | 36.8 | 42.0 | 6.2 | 7.4 |
-| 8192 × 8192 | 121 | 179 | 203 | 6.2 | 7.4 |
+| 1024 × 1024 | 1 | 1.24 | 1.67 | 6.2 | 7.4 |
+| 2048 × 2048 | 9 | 11.5 | 15.4 | 6.2 | 7.4 |
+| 4096 × 4096 | 25 | 33.5 | 42.1 | 6.2 | 7.4 |
+| 8192 × 8192 | 121 | 163 | 203 | 6.2 | 7.4 |
 
 ### Vulkan · NVIDIA L4
 
@@ -341,10 +389,10 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 | 输出（x4） | 图块 | 时间，秒 | 显存峰值，GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 1.73 | 6.5 |
-| 2048 × 2048 | 9 | 15.7 | 6.5 |
-| 4096 × 4096 | 25 | 43.5 | 6.5 |
-| 8192 × 8192 | 121 | 210 | 6.5 |
+| 1024 × 1024 | 1 | 1.41 | 6.6 |
+| 2048 × 2048 | 9 | 12.8 | 6.6 |
+| 4096 × 4096 | 25 | 36.2 | 6.6 |
+| 8192 × 8192 | 121 | 174 | 6.6 |
 
 ### Metal · MacBook Air M4
 
@@ -354,30 +402,30 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 | 输出（x4） | 图块 | 时间，秒 | 进程内存峰值，GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 14.0 | 4.1 |
-| 2048 × 2048 | 9 | 149 | 4.2 |
-| 4096 × 4096 | 25 | 477 | 4.3 |
+| 1024 × 1024 | 1 | 15.0 | 4.1 |
+| 2048 × 2048 | 9 | 152 | 4.2 |
+| 4096 × 4096 | 25 | 434 | 4.3 |
 
 ### CPU · MacBook Air M4
 
-测试平台: MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍。
+测试平台: MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍，单图块。
 
 ![速度与内存 · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_zh.png)
 
 | 输出（x4） | 图块 | 时间，秒 | 进程内存峰值，GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 58.1 | 5.9 |
-| 2048 × 2048 | 9 | 542 | 8.4 |
+| 1024 × 1024 | 1 | 42.5 | 4.8 |
 
 ### CPU · Xeon，12 vCPU
 
-测试平台: L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`），单遍，单图块。
+测试平台: L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`），单遍。在支持 AVX-512 VNNI 时，Transformer 的 8 位乘积以 int8 × int8 运行（与 CUDA 图片相差 43.8–46.0 dB PSNR；`CMF_KSR_INT8=0` 保留浮点乘积）。
 
 ![速度与内存 · CPU · Xeon，12 vCPU](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_zh.png)
 
 | 输出（x4） | 图块 | 时间，秒 | 进程内存峰值，GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 281 | 6.5 |
+| 1024 × 1024 | 1 | 144 | 8.9 |
+| 1536 × 1536 | 4 | 557 | 8.9 |
 
 ### 校验
 
