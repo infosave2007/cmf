@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.26] — 2026-12-02
+
 ### Fixed
 - `cortiq serve` of a GigaAM-v4 file: a client that hung up before the answer released the one-at-a-time gate while
   its transcription was still running, and the next request started a second one on the same worker pool: workers
