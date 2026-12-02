@@ -425,6 +425,24 @@ pub(crate) mod host_gemm {
 
     #[cfg(test)]
     mod tests {
+        /// The kernel's rate at a block's products (`--ignored --nocapture`).
+        #[test]
+        #[ignore]
+        fn rate() {
+            let pool = crate::pool::Pool::from_env();
+            for (n, k, m) in [(4096usize, 2560usize, 768usize), (4096, 5120, 768), (4096, 128, 4096), (16384, 1152, 128)] {
+                let x = vec![0.5f32; n * k];
+                let w = vec![0.25f32; m * k];
+                let mut y = vec![0f32; n * m];
+                for _ in 0..2 {
+                    let t = std::time::Instant::now();
+                    super::gemm_nt(&x, &w, &mut y, n, k, m, pool.as_deref());
+                    let s = t.elapsed().as_secs_f64();
+                    println!("{n} x {k} x {m}: {:.0} GFLOPS, {} workers", 2e-9 * (n * k * m) as f64 / s, pool.as_ref().map_or(1, |p| p.n_workers() + 1));
+                }
+            }
+        }
+
         /// Sizes with every remainder of the micro-tiles against plain loops.
         #[test]
         fn matches_plain_loops() {

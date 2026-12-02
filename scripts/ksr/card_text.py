@@ -177,14 +177,14 @@ GPUs through CUDA or Vulkan, Apple silicon through Metal, and the CPU. Measured:
 ## Quick start
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf cortiq-cli
+cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
 hf download {REPO} {Q8} --local-dir .
 cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` is 1 (enhance), 2 or 4; `--creativity 0..8` sets how much the model redraws (4 by default); several `--input` pictures
-run with one load. Add `--features cuda` to the install for the CUDA backend (`CMF_GPU=cuda`). `cortiq upscale` is in the
-repository's `master`; the first release after 0.9.24 will carry it.
+run with one load. Add `--features cuda` to the install for the CUDA backend (`CMF_GPU=cuda`). The branch holds `cortiq upscale`
+until the release after 0.9.24.
 
 ## Files
 
@@ -238,14 +238,14 @@ kandinskylab, сжатая и долеченная lvladikov: увеличива
 ### Быстрый старт
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf cortiq-cli
+cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
 hf download {REPO} {Q8} --local-dir .
 cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` — 1 (улучшить), 2 или 4; `--creativity 0..8` — сколько модель дорисовывает (по умолчанию 4); несколько картинок в
 `--input` идут с одной загрузкой. Для бэкенда CUDA (`CMF_GPU=cuda`) добавьте к установке `--features cuda`. Команда
-`cortiq upscale` есть в `master`; войдёт в первый релиз после 0.9.24.
+`cortiq upscale` живёт в этой ветке до релиза после 0.9.24.
 
 ### Файлы
 
@@ -289,13 +289,13 @@ FLUX.1 的自编码器一起打包成单个 [CMF](https://github.com/infosave200
 ### 快速开始
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf cortiq-cli
+cargo install --git https://github.com/infosave2007/cmf --branch kandinsky-imagesr cortiq-cli
 hf download {REPO} {Q8} --local-dir .
 cortiq upscale --model {Q8} --input photo.png --output photo_x4.png --scale 4
 ```
 
 `--scale` 为 1（增强）、2 或 4；`--creativity 0..8` 控制重绘程度（默认 4）；`--input` 可传多张图片，只加载一次。CUDA 后端（`CMF_GPU=cuda`）安装时加
-`--features cuda`。`cortiq upscale` 已在 `master` 中，0.9.24 之后的首个版本将包含它。
+`--features cuda`。`cortiq upscale` 目前位于该分支，将随 0.9.24 之后的版本发布。
 
 ### 文件
 
