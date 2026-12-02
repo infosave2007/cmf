@@ -1096,7 +1096,7 @@ mod tests {
             part: buf_zeroed(c, 64 * 256 * 4),
             stat: buf_zeroed(c, 64 * 2 * 4),
         };
-        rec.conv(&cv, (&xb, 0), (&yb, 0), None, n, (1, n), false, 0, oc, 0, 0);
+        rec.conv(&cv, (&xb, 0), (&yb, 0), None, n, (1, n), SAME, 0, oc, 0, 0);
         assert!(rec.finish(), "Metal 96-channel conv command failed");
         let got = unsafe { std::slice::from_raw_parts(yb.contents() as *const f32, n * oc) };
         let h = |v: f32| cortiq_core::quant::f16_to_f32(cortiq_core::quant::f32_to_f16(v));

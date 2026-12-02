@@ -1129,6 +1129,124 @@ mod tests {
         assert!((x[4] - 3.0).abs() < 1e-4);
     }
 
+    /// Stride 2 with one zero row and column on the far side.
+    #[test]
+    fn conv2d_down_matches_hand_reference() {
+        let c = Conv2d { w: vec![1.0; 9], b: vec![0.0], oc: 1, ic: 1, k: 3 };
+        let x: Vec<f32> = (1..=16).map(|v| v as f32).collect();
+        // (0,0): rows 0..3, columns 0..3; (0,1): columns 2, 3; (1,1): the 2x2 corner
+        assert_eq!(c.apply_down(&x, 4, 4), vec![54.0, 3. + 4. + 7. + 8. + 11. + 12., 9. + 10. + 11. + 13. + 14. + 15., 11. + 12. + 15. + 16.]);
+    }
+
+    fn rnd(seed: &mut u64, n: usize, scale: f32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((*seed >> 40) as f32) / (1u64 << 23) as f32 - 1.0) * scale
+            })
+            .collect()
+    }
+    fn rconv(s: &mut u64, ic: usize, oc: usize, k: usize) -> Conv2d {
+        Conv2d { w: rnd(s, oc * ic * k * k, 1.7 / ((ic * k * k) as f32).sqrt()), b: rnd(s, oc, 0.2), oc, ic, k }
+    }
+    fn rnorm(s: &mut u64, c: usize) -> GroupNorm {
+        GroupNorm { g: 32, w: rnd(s, c, 0.2).iter().map(|v| 1.0 + v).collect(), b: rnd(s, c, 0.2) }
+    }
+    fn rres(s: &mut u64, ic: usize, oc: usize) -> ResnetBlock {
+        ResnetBlock {
+            norm1: rnorm(s, ic),
+            conv1: rconv(s, ic, oc, 3),
+            norm2: rnorm(s, oc),
+            conv2: rconv(s, oc, oc, 3),
+            shortcut: (ic != oc).then(|| rconv(s, ic, oc, 1)),
+        }
+    }
+    fn rattn(s: &mut u64, c: usize) -> AttnBlock {
+        let mut lin = || (rnd(s, c * c, 1.7 / (c as f32).sqrt()), rnd(s, c, 0.2));
+        let (q, k, v, out) = (lin(), lin(), lin(), lin());
+        AttnBlock { norm: rnorm(s, c), q, k, v, out, c }
+    }
+    fn near(name: &str, a: &[f32], b: &[f32]) {
+        let e: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        let n: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+        assert!((e / n).sqrt() < 5e-3, "{name}: the device chain is {:.2e} from the host", (e / n).sqrt());
+    }
+
+    /// A small decoder and encoder, 128 and 256 channels wide, through the
+    /// device chain (where a backend takes it) against the host pass.
+    #[test]
+    fn the_device_chain_matches_the_host() {
+        let mut s = 11u64;
+        let uid = || VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dec = VaeDecoder {
+            conv_in: rconv(&mut s, 16, 256, 3),
+            mid_res1: rres(&mut s, 256, 256),
+            mid_attn: rattn(&mut s, 256),
+            mid_res2: rres(&mut s, 256, 256),
+            ups: vec![
+                UpBlock { resnets: vec![rres(&mut s, 256, 256)], upsample: Some(rconv(&mut s, 256, 256, 3)) },
+                UpBlock { resnets: vec![rres(&mut s, 256, 128)], upsample: Some(rconv(&mut s, 128, 128, 3)) },
+                UpBlock { resnets: vec![rres(&mut s, 128, 128)], upsample: Some(rconv(&mut s, 128, 128, 3)) },
+            ],
+            norm_out: rnorm(&mut s, 128),
+            conv_out: rconv(&mut s, 128, 3, 3),
+            latent_channels: 16,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            uid: uid(),
+        };
+        let z = rnd(&mut s, 16 * 16 * 16, 1.0);
+        let mut out = vec![0f32; 3 * 128 * 128];
+        if crate::gpu::vae_decode_chain(&dec.chain_args(), &z, 16, 16, &mut out) {
+            near("decoder", &out, &crate::gpu::cpu_scope(|| dec.decode(&z, 16, 16)));
+        }
+        let enc = VaeEncoder {
+            conv_in: rconv(&mut s, 3, 128, 3),
+            downs: vec![
+                UpBlock { resnets: vec![rres(&mut s, 128, 128)], upsample: Some(rconv(&mut s, 128, 128, 3)) },
+                UpBlock { resnets: vec![rres(&mut s, 128, 256)], upsample: Some(rconv(&mut s, 256, 256, 3)) },
+            ],
+            mid_res1: rres(&mut s, 256, 256),
+            mid_attn: rattn(&mut s, 256),
+            mid_res2: rres(&mut s, 256, 256),
+            norm_out: rnorm(&mut s, 256),
+            conv_out: rconv(&mut s, 256, 32, 3),
+            latent_channels: 16,
+            uid: uid(),
+        };
+        let x = rnd(&mut s, 3 * 64 * 64, 1.0);
+        let mut out = vec![0f32; 32 * 16 * 16];
+        if crate::gpu::vae_decode_chain(&enc.chain_args(), &x, 64, 64, &mut out) {
+            near("encoder", &out, &crate::gpu::cpu_scope(|| enc.encode(&x, 64, 64)));
+        }
+    }
+
+    /// The Flux2 decoder's 192 and 96 channels (CUDA's norms and products of
+    /// a width 256 is not a multiple of) the same way.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn the_device_chain_takes_192_and_96_channels() {
+        let mut s = 5u64;
+        let dec = VaeDecoder {
+            conv_in: rconv(&mut s, 16, 192, 3),
+            mid_res1: rres(&mut s, 192, 192),
+            mid_attn: rattn(&mut s, 192),
+            mid_res2: rres(&mut s, 192, 192),
+            ups: vec![UpBlock { resnets: vec![rres(&mut s, 192, 96)], upsample: Some(rconv(&mut s, 96, 96, 3)) }],
+            norm_out: rnorm(&mut s, 96),
+            conv_out: rconv(&mut s, 96, 3, 3),
+            latent_channels: 16,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            uid: VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        let z = rnd(&mut s, 16 * 16 * 16, 1.0);
+        let mut out = vec![0f32; 3 * 32 * 32];
+        if crate::gpu_cuda::flux_vae_chain(&dec.chain_args(), &z, 16, 16, &mut out) {
+            near("decoder", &out, &crate::gpu::cpu_scope(|| dec.decode(&z, 16, 16)));
+        }
+    }
+
     /// Upsample doubles both dimensions with nearest fill.
     #[test]
     fn upsample_nearest() {
