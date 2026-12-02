@@ -223,6 +223,12 @@ pub(crate) fn check(model: &str, dir: &str) -> anyhow::Result<()> {
             -10.0 * (e / a.len() as f64).max(1e-30).log10()
         );
     };
+    let keep = |n: &str, v: &[f32]| {
+        if let Ok(d) = std::env::var("CMF_KSR_DUMP") {
+            let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let _ = std::fs::write(Path::new(&d).join(n), b);
+        }
+    };
     let (px_in, z_ref, v_ref, zc_ref, px_ref) = (read("up.f32")?, read("z.f32")?, read("v.f32")?, read("zc.f32")?, read("px.f32")?);
     for pass in 0..2 {
         if pass == 1 {
@@ -230,9 +236,11 @@ pub(crate) fn check(model: &str, dir: &str) -> anyhow::Result<()> {
         }
         let t0 = std::time::Instant::now();
         let z = up.encode(&px_in);
+        keep("z.f32", &z);
         report("encode", &z, &z_ref, t0.elapsed().as_secs_f64());
         let t0 = std::time::Instant::now();
         let v = up.velocity(&z_ref, t).map_err(anyhow::Error::msg)?;
+        keep("v.f32", &v);
         report("velocity", &v, &v_ref, t0.elapsed().as_secs_f64());
         let t0 = std::time::Instant::now();
         let px = up.decode(&zc_ref);

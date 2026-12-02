@@ -34,31 +34,31 @@ const MSL: &str = concat!(
     include_str!("s2v_msl.metal")
 );
 
-struct Pipes {
-    mm_q4tp: ComputePipelineState,
-    mm_q8: ComputePipelineState,
-    flash: ComputePipelineState,
-    flash_self: ComputePipelineState,
-    row: ComputePipelineState,
-    norm: ComputePipelineState,
-    gelu: ComputePipelineState,
-    embed: ComputePipelineState,
-    addv: ComputePipelineState,
-    head: ComputePipelineState,
-    vconv: ComputePipelineState,
-    gnpart: ComputePipelineState,
-    gnfin: ComputePipelineState,
-    gnapply: ComputePipelineState,
-    cvt: ComputePipelineState,
-    softmax: ComputePipelineState,
-    rgb: ComputePipelineState,
+pub(super) struct Pipes {
+    pub(super) mm_q4tp: ComputePipelineState,
+    pub(super) mm_q8: ComputePipelineState,
+    pub(super) flash: ComputePipelineState,
+    pub(super) flash_self: ComputePipelineState,
+    pub(super) row: ComputePipelineState,
+    pub(super) norm: ComputePipelineState,
+    pub(super) gelu: ComputePipelineState,
+    pub(super) embed: ComputePipelineState,
+    pub(super) addv: ComputePipelineState,
+    pub(super) head: ComputePipelineState,
+    pub(super) vconv: ComputePipelineState,
+    pub(super) gnpart: ComputePipelineState,
+    pub(super) gnfin: ComputePipelineState,
+    pub(super) gnapply: ComputePipelineState,
+    pub(super) cvt: ComputePipelineState,
+    pub(super) softmax: ComputePipelineState,
+    pub(super) rgb: ComputePipelineState,
 }
 unsafe impl Send for Pipes {}
 unsafe impl Sync for Pipes {}
 
 static PIPES: OnceLock<Result<Pipes, String>> = OnceLock::new();
 
-fn pipes(c: &Ctx) -> Option<&'static Pipes> {
+pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     let r = PIPES.get_or_init(|| {
         let opts = metal::CompileOptions::new();
         opts.set_language_version(metal::MTLLanguageVersion::V3_0);
@@ -108,7 +108,7 @@ fn prof_on() -> bool {
 // ───────────────────────── weights and parameters ─────────────────────────
 
 #[derive(Clone, Copy, Default)]
-struct Tens {
+pub(super) struct Tens {
     abs: usize,
     rows: usize,
     cols: usize,
@@ -128,9 +128,9 @@ fn f16s(b: &[u8]) -> impl Iterator<Item = f32> + '_ {
 
 /// Grows the float `aux` buffer, aligned for the kernels' float4 reads.
 #[derive(Default)]
-struct Aux(Vec<f32>);
+pub(super) struct Aux(pub(super) Vec<f32>);
 impl Aux {
-    fn push(&mut self, v: &[f32]) -> usize {
+    pub(super) fn push(&mut self, v: &[f32]) -> usize {
         while self.0.len() % 4 != 0 {
             self.0.push(0.0);
         }
@@ -140,7 +140,7 @@ impl Aux {
     }
 }
 
-fn tens(model: &CmfModel, name: &str, rows: usize, cols: usize, aux: &mut Aux) -> Result<Tens, String> {
+pub(super) fn tens(model: &CmfModel, name: &str, rows: usize, cols: usize, aux: &mut Aux) -> Result<Tens, String> {
     let e = model.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
     if e.shape != [rows, cols] {
         return Err(format!("{name}: shape {:?}", e.shape));
@@ -199,7 +199,7 @@ impl At {
 }
 
 /// The byte range of the mapping that holds `ts`.
-fn span_of(ts: impl IntoIterator<Item = Tens>) -> (usize, usize) {
+pub(super) fn span_of(ts: impl IntoIterator<Item = Tens>) -> (usize, usize) {
     ts.into_iter().fold((usize::MAX, 0), |(a, b), t| (a.min(t.abs), b.max(t.end)))
 }
 
@@ -248,15 +248,15 @@ impl ShortB {
     }
 }
 
-struct Seq {
-    x: Buffer,
-    xn: Buffer,
-    panel: Buffer,
-    att: Buffer,
-    y: Buffer,
-    hid: Buffer,
-    cs: Buffer,
-    sn: Buffer,
+pub(super) struct Seq {
+    pub(super) x: Buffer,
+    pub(super) xn: Buffer,
+    pub(super) panel: Buffer,
+    pub(super) att: Buffer,
+    pub(super) y: Buffer,
+    pub(super) hid: Buffer,
+    pub(super) cs: Buffer,
+    pub(super) sn: Buffer,
 }
 
 impl Seq {
@@ -342,20 +342,23 @@ const BAND_ROWS: usize = 4096;
 /// Heads of one flash dispatch.
 const FLASH_HEADS: usize = 8;
 
-struct E<'r, 'a> {
-    rec: &'r mut Rec<'a>,
-    p: &'static Pipes,
-    arena: &'r WeightArena,
-    aux: &'r Buffer,
-    h: usize,
-    nh: usize,
+pub(super) struct E<'r, 'a> {
+    pub(super) rec: &'r mut Rec<'a>,
+    pub(super) p: &'static Pipes,
+    pub(super) arena: &'r WeightArena,
+    pub(super) aux: &'r Buffer,
+    pub(super) h: usize,
+    /// heads · 128: the width of q, k and v
+    pub(super) inner: usize,
+    pub(super) nh: usize,
+    pub(super) rms_eps: f32,
 }
 
 impl E<'_, '_> {
     /// `Y = X·Wᵀ`. `ts` share a shape and a codec; several of them run as one
     /// z-batched dispatch. Cut into bands on the host's side by offsets.
     #[allow(clippy::too_many_arguments)]
-    fn gemm(&mut self, ts: &[Tens], x: &Buffer, ldx: usize, y: &Buffer, y_off: &[usize], ldy: usize, n: usize, half_out: bool, mul: f32) {
+    pub(super) fn gemm(&mut self, ts: &[Tens], x: &Buffer, ldx: usize, y: &Buffer, y_off: &[usize], ldy: usize, n: usize, half_out: bool, mul: f32) {
         let t0 = ts[0];
         let mut start = 0usize;
         while start < n {
@@ -400,7 +403,7 @@ impl E<'_, '_> {
 
     /// One row op over `n` rows; buffers `(mods-or-aux, word offset)`.
     #[allow(clippy::too_many_arguments)]
-    fn row(&mut self, s: &Seq, row0: usize, orow0: usize, n: usize, mode: u32, g: (&Buffer, usize), sh: (&Buffer, usize), sc: (&Buffer, usize), b: usize, oscale: f32) {
+    pub(super) fn row(&mut self, s: &Seq, row0: usize, orow0: usize, n: usize, mode: u32, g: (&Buffer, usize), sh: (&Buffer, usize), sc: (&Buffer, usize), b: usize, oscale: f32) {
         let pr = PRow { h: self.h as u32, row0: row0 as u32, orow0: orow0 as u32, mode, eps: 1e-5, oscale, ..Default::default() };
         let (p, aux) = (self.p, self.aux);
         let enc = self.rec.enc("row");
@@ -417,13 +420,13 @@ impl E<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn norm(&mut self, panel: &Buffer, cs: &Buffer, sn: &Buffer, n: usize, ld: usize, col: usize, flags: u32, w: usize, b: usize, qmul: f32) {
+    pub(super) fn norm(&mut self, panel: &Buffer, cs: &Buffer, sn: &Buffer, n: usize, ld: usize, col: usize, flags: u32, w: usize, b: usize, qmul: f32) {
         let pn = PNorm {
             ld: ld as u32,
             col: col as u32,
             nh: self.nh as u32,
             flags,
-            eps: 1e-5,
+            eps: self.rms_eps,
             bscale: 1.0,
             qmul,
             row0: 0,
@@ -445,9 +448,9 @@ impl E<'_, '_> {
 
     /// Flash attention over `n` query rows of `panel`, a few heads a buffer.
     #[allow(clippy::too_many_arguments)]
-    fn flash(&mut self, panel: &Buffer, ldp: usize, att: &Buffer, q_row0: usize, n: usize, keys: Option<(&Buffer, usize, usize)>) {
+    pub(super) fn flash(&mut self, panel: &Buffer, ldp: usize, att: &Buffer, q_row0: usize, n: usize, keys: Option<(&Buffer, usize, usize)>) {
         let p = self.p;
-        let (h, nh) = (self.h, self.nh);
+        let (h, nh) = (self.inner, self.nh);
         let mut head0 = 0;
         while head0 < nh {
             let nheads = FLASH_HEADS.min(nh - head0);
@@ -484,13 +487,13 @@ impl E<'_, '_> {
 
     /// Self-attention over all `n` rows of `panel`: `s2v_flash`, which needs a row
     /// count that is a multiple of 32; `qi_flash` otherwise.
-    fn flash_self(&mut self, panel: &Buffer, ldp: usize, att: &Buffer, n: usize) {
+    pub(super) fn flash_self(&mut self, panel: &Buffer, ldp: usize, att: &Buffer, n: usize) {
         if n % 32 != 0 {
             self.flash(panel, ldp, att, 0, n, None);
             return;
         }
         let p = self.p;
-        let (h, nh) = (self.h, self.nh);
+        let (h, nh) = (self.inner, self.nh);
         let mut head0 = 0;
         while head0 < nh {
             let nheads = FLASH_HEADS.min(nh - head0);
@@ -515,7 +518,7 @@ impl E<'_, '_> {
         }
     }
 
-    fn gelu(&mut self, hid: &Buffer, n4: usize) {
+    pub(super) fn gelu(&mut self, hid: &Buffer, n4: usize) {
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct G {
@@ -773,7 +776,7 @@ pub fn prepare(dit: &S2vDit, g: &S2vGeom, cond: &S2vCond, ts: &[f32], sf: [f32; 
 
 impl S2vDev {
     fn e<'r, 'a>(&'r self, rec: &'r mut Rec<'a>, weights: &'r WeightArena) -> E<'r, 'a> {
-        E { rec, p: self.p, arena: weights, aux: &self.aux, h: self.h, nh: self.nh }
+        E { rec, p: self.p, arena: weights, aux: &self.aux, h: self.h, inner: self.h, nh: self.nh, rms_eps: 1e-5 }
     }
 
     /// A view of one block's weights; the command buffers keep it alive.
@@ -1009,9 +1012,9 @@ impl S2vDev {
                 h: u32,
                 row0: u32,
                 eps: f32,
-                p: u32,
+                outs: u32,
             }
-            let ph = Hd { h: h as u32, row0: cl as u32, eps: 1e-5, p: 0 };
+            let ph = Hd { h: h as u32, row0: cl as u32, eps: 1e-5, outs: 320 };
             let p = self.p;
             let enc = rec.enc("head");
             enc.set_compute_pipeline_state(&p.head);

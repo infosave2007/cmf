@@ -588,12 +588,8 @@ pub(crate) fn vae_prewarm(a: &crate::vae::VaeChainArgs) -> bool {
     let t0 = std::time::Instant::now();
     {
         let Ok(mut g) = ZVAE.lock() else { return false };
-        if !g.as_ref().is_some_and(|v| v.key == a.key) {
-            *g = None;
-            match VaeDev::build(c, a) {
-                Some(v) => *g = Some(v),
-                None => return false,
-            }
+        if vae_dev(&mut g, c, a).is_none() {
+            return false;
         }
     }
     let kernels: [(&str, &str, &str); 7] = [
@@ -634,7 +630,7 @@ pub(crate) fn release() {
         *g = None;
     }
     if let Ok(mut g) = ZVAE.lock() {
-        *g = None;
+        g.clear();
     }
 }
 
@@ -930,7 +926,8 @@ pub struct MmCfg {
     /// row and column on every side; 5 = 3×3 stride 2 with one reflected
     /// row and column on the far side (the image at twice the output size);
     /// 6 = 3×3×3 with zero padding in space and replicated frames in time
-    /// (the LTX-2.5 video decoder).
+    /// (the LTX-2.5 video decoder); 7 = 3×3 stride 2 with one zero row and
+    /// column on the far side (the image at twice the output size).
     pub conv: u32,
     /// f16 accumulation flushed into f32 (vk2): 0 = f32 accumulators;
     /// F > 0 = the MMAs of F consecutive K slices accumulate in f16
@@ -1256,6 +1253,24 @@ fn qcode(cb0: u32, g: u32) -> u32 {{ let bit = g * 5u; let cb = cb0 + (bit >> 3u
   if (sy < 0 || sx < 0 || sy >= i32(p.ch) || sx >= i32(p.cw)) {{ return vec4<f16>(0.0h); }}
   let src = (u32(sf) * p.ch + u32(sy)) * p.cw + u32(sx);
   return act[(src * p.cin + ci) / 4u];
+}}",
+            bk = g.bk
+        );
+    } else if g.conv == 7 {
+        // 3×3 at stride 2 with one zero row and column on the far side: the
+        // image is at twice the output size (the VAE encoder's downsampler).
+        let _ = writeln!(
+            s,
+            "fn ldc(y: i32, x: i32, kt: u32, vc: u32) -> vec4<f16> {{
+  let k0 = kt * {bk}u;
+  let tap = k0 / p.cin;
+  let ci = k0 - tap * p.cin + vc * 4u;
+  let sy = 2 * y + i32(tap / 3u);
+  let sx = 2 * x + i32(tap % 3u);
+  let iw = 2 * i32(p.cw);
+  if (sy >= 2 * i32(p.ch) || sx >= iw) {{ return vec4<f16>(0.0h); }}
+  let px = u32(sy) * u32(iw) + u32(sx);
+  return act[(px * p.cin + ci) / 4u];
 }}",
             bk = g.bk
         );
@@ -4386,17 +4401,17 @@ fn vae_softmax(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
 "#;
 
 const VAE_OUT_SRC: &str = r#"
-struct OP { m: u32, ld: u32, _a: u32, _b: u32 };
+struct OP { m: u32, ld: u32, nch: u32, _b: u32 };
 @group(0) @binding(0) var<storage, read> y: array<f32>;
 @group(0) @binding(1) var<storage, read> b: array<f32>;
 @group(0) @binding(2) var<storage, read_write> outp: array<f32>;
 @group(0) @binding(3) var<uniform> p: OP;
-// NHWC [m][ld] (first 3 channels) + bias → NCHW [3][m].
+// NHWC [m][ld] (first nch channels) + bias → NCHW [nch][m].
 @compute @workgroup_size(256)
 fn vae_out(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let i = gid.y * (nwg.x * 256u) + gid.x;
   if (i >= p.m) { return; }
-  for (var ch = 0u; ch < 3u; ch = ch + 1u) {
+  for (var ch = 0u; ch < p.nch; ch = ch + 1u) {
     outp[ch * p.m + i] = y[i * p.ld + ch] + b[ch];
   }
 }
@@ -4441,6 +4456,7 @@ struct VAttn {
 struct VaeDev {
     key: u64,
     conv_in: VConv,
+    downs: Vec<(Vec<VRes>, Option<VConv>)>,
     mid1: VRes,
     attn: VAttn,
     mid2: VRes,
@@ -4449,7 +4465,26 @@ struct VaeDev {
     conv_out: VConv,
 }
 
-static ZVAE: Mutex<Option<VaeDev>> = Mutex::new(None);
+/// The last two autoencoder halves used (a tiled upscale alternates its
+/// encoder and its decoder), the latest last.
+static ZVAE: Mutex<Vec<VaeDev>> = Mutex::new(Vec::new());
+
+/// The device half of `a`, built when it is not held.
+fn vae_dev<'g>(g: &'g mut Vec<VaeDev>, c: &Ctx, a: &crate::vae::VaeChainArgs) -> Option<&'g VaeDev> {
+    match g.iter().position(|v| v.key == a.key) {
+        Some(i) => {
+            let v = g.remove(i);
+            g.push(v);
+        }
+        None => {
+            if g.len() > 1 {
+                g.remove(0);
+            }
+            g.push(VaeDev::build(c, a)?);
+        }
+    }
+    g.last()
+}
 
 fn vconv(c: &Ctx, r: &crate::vae::VaeConvRef) -> Option<VConv> {
     let (ic, oc, k) = (r.ic, r.oc, r.k);
@@ -4523,9 +4558,19 @@ fn vres(c: &Ctx, r: &crate::vae::VaeResnetRef) -> Option<VRes> {
 impl VaeDev {
     fn build(c: &Ctx, a: &crate::vae::VaeChainArgs) -> Option<VaeDev> {
         let at = &a.mid_attn;
+        let side = |u: &crate::vae::VaeUpRef| -> Option<(Vec<VRes>, Option<VConv>)> {
+            Some((
+                u.resnets.iter().map(|r| vres(c, r)).collect::<Option<Vec<_>>>()?,
+                match &u.upsample {
+                    Some(s) => Some(vconv(c, s)?),
+                    None => None,
+                },
+            ))
+        };
         Some(VaeDev {
             key: a.key,
             conv_in: vconv(c, &a.conv_in)?,
+            downs: a.downs.iter().map(side).collect::<Option<Vec<_>>>()?,
             mid1: vres(c, &a.mid_res1)?,
             attn: VAttn {
                 norm: vnorm(c, &at.norm),
@@ -4536,19 +4581,7 @@ impl VaeDev {
                 c: at.c,
             },
             mid2: vres(c, &a.mid_res2)?,
-            ups: a
-                .ups
-                .iter()
-                .map(|u| -> Option<(Vec<VRes>, Option<VConv>)> {
-                    Some((
-                        u.resnets.iter().map(|r| vres(c, r)).collect::<Option<Vec<_>>>()?,
-                        match &u.upsample {
-                            Some(s) => Some(vconv(c, s)?),
-                            None => None,
-                        },
-                    ))
-                })
-                .collect::<Option<Vec<_>>>()?,
+            ups: a.ups.iter().map(side).collect::<Option<Vec<_>>>()?,
             norm_out: vnorm(c, &a.norm_out),
             conv_out: vconv(c, &a.conv_out)?,
         })
@@ -4572,6 +4605,11 @@ struct VRec<'a> {
 }
 
 const GN_ROWS: usize = 1024;
+/// How a VAE convolution reads its image: at the output's size, at half of it
+/// (nearest ×2 first), at twice (stride 2).
+const VSAME: u32 = 0;
+const VUP: u32 = 1;
+const VDOWN: u32 = 2;
 
 impl VRec<'_> {
     fn k(&mut self, key: &str, src: &str, entry: &str, bufs: &[&wgpu::Buffer], grid: (u32, u32, u32)) -> Option<()> {
@@ -4611,15 +4649,16 @@ impl VRec<'_> {
         self.k("zv_gn_apply", VAE_GN_APPLY_SRC, "vae_gn_apply", &[x, bb, &stat, &n.w, &n.b, out, &u], grid1(mp * ch / 4))
     }
 
-    /// conv of the f16 NHWC image `act` [(h·w or h/2·w/2)][cin_p] → raw
-    /// (bias-free) f32 [mp][cout_p]. `up` = the input is at half size.
+    /// conv of the f16 NHWC image `act` (at `h` × `w`, at half of it under
+    /// `VUP`, at twice under `VDOWN`) → raw (bias-free) f32 [mp][cout_p].
     #[allow(clippy::too_many_arguments)]
-    fn conv(&mut self, cv: &VConv, act: &wgpu::Buffer, h: usize, w: usize, up: bool, out: &wgpu::Buffer) -> Option<()> {
+    fn conv(&mut self, cv: &VConv, act: &wgpu::Buffer, h: usize, w: usize, mode: u32, out: &wgpu::Buffer) -> Option<()> {
         let m = h * w;
-        let conv = match (cv.k, up) {
-            (3, false) => 1,
-            (3, true) => 2,
-            (1, false) => 0,
+        let conv = match (cv.k, mode) {
+            (3, VSAME) => 1,
+            (3, VUP) => 2,
+            (3, VDOWN) => 7,
+            (1, VSAME) => 0,
             _ => return None,
         };
         let g = MmCfg { conv, ..vae_tile(cv.cout_p) };
@@ -4673,16 +4712,16 @@ fn vae_resnet(r: &mut VRec, b: &VBufs, rs: &VRes, h: usize, w: usize, ic: usize)
         return None;
     }
     r.gn(&b.x, None, &rs.n1, m, mp, ic, true, &b.xn)?;
-    r.conv(&rs.c1, &b.xn, h, w, false, &b.h)?;
+    r.conv(&rs.c1, &b.xn, h, w, VSAME, &b.h)?;
     r.gn(&b.h, Some(&rs.c1.bias), &rs.n2, m, mp, oc, true, &b.xn)?;
-    r.conv(&rs.c2, &b.xn, h, w, false, &b.h)?;
+    r.conv(&rs.c2, &b.xn, h, w, VSAME, &b.h)?;
     match &rs.sc {
         Some(sc) => {
             if sc.cin_p != ic || sc.cout_p != oc {
                 return None;
             }
             r.cast(&b.x, None, m, mp, ic, &b.xn)?;
-            r.conv(sc, &b.xn, h, w, false, &b.s)?;
+            r.conv(sc, &b.xn, h, w, VSAME, &b.s)?;
             r.combine(&b.x, &b.h, &rs.c2.bias, Some((&b.s, &sc.bias)), 1, mp * oc, oc)?;
         }
         None => {
@@ -4703,21 +4742,28 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
     let t0 = std::time::Instant::now();
     let lc = a.latent_channels;
     vae_at("the latent or picture size");
-    if z.len() < lc * h0 * w0 || out.len() < 3 * 64 * h0 * w0 || lc > 32 {
+    let halvings = a.downs.iter().filter(|d| d.upsample.is_some()).count();
+    if z.len() < lc * h0 * w0 || lc > 32 || h0 % (1 << halvings) != 0 || w0 % (1 << halvings) != 0 {
         return None;
     }
     vae_at("the weights");
     let mut g = ZVAE.lock().ok()?;
-    if !g.as_ref().is_some_and(|v| v.key == a.key) {
-        *g = None;
-        *g = Some(VaeDev::build(c, a)?);
-        prof("vae weights", t0);
-    }
+    let v = vae_dev(&mut g, c, a)?;
     let t0 = std::time::Instant::now();
-    let v = g.as_ref().unwrap();
     // Walk the shapes once: the largest NHWC tensor sizes every buffer.
-    let mut elems = mp_of(h0 * w0) * 512;
     let (mut hh, mut ww) = (h0, w0);
+    let mut elems = mp_of(h0 * w0) * v.conv_in.cout_p;
+    for (res, dn) in &v.downs {
+        for r in res {
+            elems = elems.max(mp_of(hh * ww) * r.c1.cin_p.max(r.c1.cout_p));
+        }
+        if dn.is_some() {
+            hh /= 2;
+            ww /= 2;
+        }
+    }
+    let (mh, mw) = (hh, ww);
+    elems = elems.max(mp_of(mh * mw) * 512);
     for (res, upc) in &v.ups {
         for r in res {
             elems = elems.max(mp_of(hh * ww) * r.c1.cin_p.max(r.c1.cout_p));
@@ -4729,6 +4775,10 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
         }
     }
     elems = elems.max(mp_of(hh * ww) * v.conv_out.cout_p);
+    let oc = v.conv_out.cout;
+    if out.len() < oc * hh * ww {
+        return None;
+    }
     vae_at("the buffer sizes");
     let lim = c.device.limits();
     let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
@@ -4762,11 +4812,30 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
     }
     let zbuf = sbuf_init(c, bytemuck::cast_slice(&zin), "zv_z");
     vae_at("conv_in");
-    r.conv(&v.conv_in, &zbuf, h0, w0, false, &bufs.h)?;
+    r.conv(&v.conv_in, &zbuf, h0, w0, VSAME, &bufs.h)?;
     let mut ch = v.conv_in.cout_p;
     r.combine(&bufs.x, &bufs.h, &v.conv_in.bias, None, 2, mp0 * ch, ch)?;
+    let (mut hh, mut ww) = (h0, w0);
+    for (res, dn) in &v.downs {
+        vae_at("a down-block resnet");
+        for rs in res {
+            ch = vae_resnet(&mut r, &bufs, rs, hh, ww, ch)?;
+        }
+        vae_at("a down-block convolution");
+        if let Some(d) = dn {
+            if d.cin_p != ch {
+                return None;
+            }
+            r.cast(&bufs.x, None, hh * ww, mp_of(hh * ww), ch, &bufs.xn)?;
+            hh /= 2;
+            ww /= 2;
+            r.conv(d, &bufs.xn, hh, ww, VDOWN, &bufs.h)?;
+            ch = d.cout_p;
+            r.combine(&bufs.x, &bufs.h, &d.bias, None, 2, mp_of(hh * ww) * ch, ch)?;
+        }
+    }
     vae_at("the first mid resnet");
-    ch = vae_resnet(&mut r, &bufs, &v.mid1, h0, w0, ch)?;
+    ch = vae_resnet(&mut r, &bufs, &v.mid1, mh, mw, ch)?;
     vae_at("the mid attention");
     // ── mid attention (single head over the h0·w0 grid)
     {
@@ -4775,15 +4844,15 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
         if cc != ch || cc % 128 != 0 {
             return None;
         }
-        let (m, mp) = (m0, mp0);
+        let (m, mp) = (mh * mw, mp_of(mh * mw));
         r.gn(&bufs.x, None, &at.norm, m, mp, cc, false, &bufs.xn)?;
         let q16 = sbuf(c, (mp * cc * 2) as u64, "zv_q");
         let k16 = sbuf(c, (mp * cc * 2) as u64, "zv_k");
         let vt16 = sbuf(c, (cc * mp * 2) as u64, "zv_vt");
         let o32 = sbuf(c, (mp * cc * 4) as u64, "zv_o");
-        r.conv(&at.q, &bufs.xn, m, 1, false, &bufs.h)?;
+        r.conv(&at.q, &bufs.xn, m, 1, VSAME, &bufs.h)?;
         r.cast(&bufs.h, Some(&at.q.bias), m, mp, cc, &q16)?;
-        r.conv(&at.k, &bufs.xn, m, 1, false, &bufs.h)?;
+        r.conv(&at.k, &bufs.xn, m, 1, VSAME, &bufs.h)?;
         r.cast(&bufs.h, Some(&at.k.bias), m, mp, cc, &k16)?;
         // Vᵀ [c][mp] = Wv · xnᵀ (the bias is added after P·V: rows of P
         // sum to one).
@@ -4828,12 +4897,11 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
             q0 += rq;
         }
         r.cast(&o32, Some(&at.v.bias), m, mp, cc, &bufs.xn)?;
-        r.conv(&at.o, &bufs.xn, m, 1, false, &bufs.h)?;
+        r.conv(&at.o, &bufs.xn, m, 1, VSAME, &bufs.h)?;
         r.combine(&bufs.x, &bufs.h, &at.o.bias, None, 0, mp * cc, cc)?;
     }
     vae_at("the second mid resnet");
-    ch = vae_resnet(&mut r, &bufs, &v.mid2, h0, w0, ch)?;
-    let (mut hh, mut ww) = (h0, w0);
+    ch = vae_resnet(&mut r, &bufs, &v.mid2, mh, mw, ch)?;
     for (res, upc) in &v.ups {
         vae_at("an up-block resnet");
         for rs in res {
@@ -4847,27 +4915,27 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
             r.cast(&bufs.x, None, hh * ww, mp_of(hh * ww), ch, &bufs.xn)?;
             hh *= 2;
             ww *= 2;
-            r.conv(u, &bufs.xn, hh, ww, true, &bufs.h)?;
+            r.conv(u, &bufs.xn, hh, ww, VUP, &bufs.h)?;
             ch = u.cout_p;
             r.combine(&bufs.x, &bufs.h, &u.bias, None, 2, mp_of(hh * ww) * ch, ch)?;
         }
     }
     vae_at("the output norm and conv");
     let (m, mp) = (hh * ww, mp_of(hh * ww));
-    if v.conv_out.cin_p != ch || v.conv_out.cout != 3 {
+    if v.conv_out.cin_p != ch {
         return None;
     }
     r.gn(&bufs.x, None, &v.norm_out, m, mp, ch, true, &bufs.xn)?;
-    r.conv(&v.conv_out, &bufs.xn, hh, ww, false, &bufs.h)?;
-    let ob = sbuf(c, (3 * m * 4) as u64, "zv_out");
-    let u = ubuf(c, &[m as u32, v.conv_out.cout_p as u32, 0, 0]);
+    r.conv(&v.conv_out, &bufs.xn, hh, ww, VSAME, &bufs.h)?;
+    let ob = sbuf(c, (oc * m * 4) as u64, "zv_out");
+    let u = ubuf(c, &[m as u32, v.conv_out.cout_p as u32, oc as u32, 0]);
     r.k("zv_out", VAE_OUT_SRC, "vae_out", &[&bufs.h, &v.conv_out.bias, &ob, &u], grid1(m))?;
     prof(&format!("vae record ({} dispatches)", r.calls.len()), t0);
     vae_at("running the recorded dispatches");
     r.calls.run()?;
     vae_at("the readback");
-    let raw = read_bytes(c, &ob, (3 * m * 4) as u64)?;
-    out[..3 * m].copy_from_slice(bytemuck::cast_slice(&raw));
+    let raw = read_bytes(c, &ob, (oc * m * 4) as u64)?;
+    out[..oc * m].copy_from_slice(bytemuck::cast_slice(&raw));
     prof("vae decode", t0);
     Some(())
 }
