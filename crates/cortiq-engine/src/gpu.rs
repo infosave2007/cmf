@@ -8199,6 +8199,63 @@ pub fn s2v_vae_encode(enc: &crate::s2v_vae::S2vVaeEncoder, img: &crate::ltxvae::
     }
 }
 
+// ── Kandinsky ImageSR device contract ──────────────────────────────────
+
+/// One block's weights (tensor indices of q, k, v, the attention's output
+/// and the two feed-forward layers), the q, k, v biases and the q and k norms.
+pub struct KsrBlockRef<'a> {
+    pub w: [usize; 6],
+    pub b: [&'a [f32]; 3],
+    pub qn: &'a [f32],
+    pub kn: &'a [f32],
+}
+
+/// A tile's forward at one timestep: `n` tokens, `dim` wide.
+pub struct KsrPrepareArgs<'a> {
+    pub model: &'a Arc<CmfModel>,
+    pub n: usize,
+    pub dim: usize,
+    /// heads · 128
+    pub inner: usize,
+    pub ff: usize,
+    pub blocks: Vec<KsrBlockRef<'a>>,
+    /// `[blocks][ksr::MODS·dim]` (`KsrMods::blocks`)
+    pub mods: &'a [f32],
+    /// `[2·dim]`: 1 + scale, shift of the output layer
+    pub fin: &'a [f32],
+    /// cos, sin `[n][64]`
+    pub rope: (&'a [f32], &'a [f32]),
+    /// weight `[dim][64]`, bias
+    pub embed: (&'a [f32], &'a [f32]),
+    /// weight `[64][dim]`, bias
+    pub out: (&'a [f32], &'a [f32]),
+}
+
+/// A prepared device program: patch tokens `[n][64]` in, `[n][64]` out.
+pub trait KsrStepper {
+    fn step(&mut self, tok: &[f32]) -> Result<Vec<f32>, String>;
+}
+
+/// The device program, or `None` to run the host forward.
+#[allow(unused_variables)]
+pub fn ksr_prepare(a: &KsrPrepareArgs) -> Option<Box<dyn KsrStepper>> {
+    match backend() {
+        #[cfg(feature = "gpu")]
+        Backend::Wgpu => crate::gpu_wgpu::ksr::prepare(a).map(|d| Box::new(d) as Box<dyn KsrStepper>),
+        #[cfg(target_os = "macos")]
+        Backend::Metal => crate::gpu_metal::ksr::prepare(a).map(|d| Box::new(d) as Box<dyn KsrStepper>),
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::ksr_prepare(a).map(|d| Box::new(d) as Box<dyn KsrStepper>),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+/// Frees what an upscale kept on the device (the autoencoder's chains).
+pub fn ksr_release() {
+    zimage_release();
+}
+
 /// One forward on the device for the parity gate.
 #[allow(unused_variables)]
 pub fn s2v_check_forward(dit: &crate::s2v::S2vDit, i: &crate::s2v::S2vInput<'_>) -> Option<Vec<f32>> {

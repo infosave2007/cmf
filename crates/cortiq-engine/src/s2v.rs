@@ -142,7 +142,7 @@ impl S2vGeom {
 }
 
 /// `torch.exp(-log(max_period)·arange(d)/d)` in f32, in the same order.
-fn freqs(d: usize) -> Vec<f32> {
+pub(crate) fn freqs(d: usize) -> Vec<f32> {
     let ln = (10000f64).ln() as f32;
     (0..d).map(|j| (-ln * j as f32 / d as f32).exp()).collect()
 }
@@ -276,7 +276,7 @@ pub(crate) fn layer_norm_row(x: &[f32], eps: f64, dst: &mut [f32]) {
     }
 }
 
-fn rms_row(v: &mut [f32], w: &[f32], eps: f64) {
+pub(crate) fn rms_row(v: &mut [f32], w: &[f32], eps: f64) {
     let ss = v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / v.len() as f64;
     let inv = 1.0 / (ss + eps).sqrt();
     for (x, &g) in v.iter_mut().zip(w) {

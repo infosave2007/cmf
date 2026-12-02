@@ -668,7 +668,8 @@ struct ZVc {
     uint H;        // output height
     uint W;        // output width
     uint taps;     // 9 = 3×3 pad 1, 1 = 1×1, 0 = plain rows (X [n][ldx])
-    uint up;       // 1: the source image is (H/2, W/2), nearest-upsampled
+    uint up;       // 1: the source image is (H/2, W/2), nearest-upsampled;
+                   // 2: (2H, 2W), stride 2 with a zero row and column after
     uint epi;      // 0 f32 [n][ldy], 1 half [n][ldy], 2 half transposed [o][ldy]
     uint ldy;
     uint has_bias;
@@ -683,6 +684,11 @@ static inline uint4 zv_gather(device const half* X, constant ZVc& p, uint pix, u
     if (pix >= p.n) return uint4(0);
     if (p.taps == 0u) return *(device const uint4*)(X + (ulong)pix * p.ldx + k);
     const uint tap = k / p.ic, c = k - tap * p.ic;
+    if (p.up == 2u) {
+        const uint y2 = 2u * (pix / p.W) + tap / 3u, x2 = 2u * (pix % p.W) + tap % 3u;
+        if (y2 >= 2u * p.H || x2 >= 2u * p.W) return uint4(0);
+        return *(device const uint4*)(X + ((ulong)y2 * 2u * p.W + x2) * p.ic + c);
+    }
     int dy = 0, dx = 0;
     if (p.taps == 9u) { dy = (int)(tap / 3u) - 1; dx = (int)(tap % 3u) - 1; }
     const int y = (int)(pix / p.W) + dy, x = (int)(pix % p.W) + dx;
@@ -939,10 +945,11 @@ kernel void zv_rgb(
     device const float* y [[buffer(0)]],
     device float* out [[buffer(1)]],
     constant uint& n [[buffer(2)]],
+    constant uint& nch [[buffer(3)]],
     uint i [[thread_position_in_grid]])
 {
     if (i >= n) return;
-    for (uint c = 0; c < 3u; ++c) out[(ulong)c * n + i] = y[(ulong)i * 64u + c];
+    for (uint c = 0; c < nch; ++c) out[(ulong)c * n + i] = y[(ulong)i * 64u + c];
 }
 
 // ───────────── debug: max|x| of a half range into slot (float bits) ─────────────

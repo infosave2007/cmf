@@ -38,6 +38,7 @@ mod nemotron_gptq;
 mod growth;
 mod http_range;
 mod imagepack;
+mod ksrpack;
 mod primalvaepack;
 mod vaecmd;
 mod knowledge;
@@ -3897,6 +3898,50 @@ enum Commands {
         vvae_heads: usize,
     },
     /// MiniMax-H3 text → video with synchronized stereo audio, from a
+    /// Pack Kandinsky ImageSR 2.0 (the pruned 2.7B or the official release)
+    /// with FLUX.1's autoencoder into one .cmf for `cortiq upscale`
+    UpscalePack {
+        /// The model directory (config.json + one weight file, or the release
+        /// with transformer/ and vae/)
+        root: String,
+        /// A diffusers FLUX.1 `vae` directory (default: root/vae)
+        #[arg(long)]
+        vae: Option<String>,
+        /// Codec of the block projections: q8 (= q8_2f, default), q4tp, f16, bf16
+        #[arg(long, default_value = "q8")]
+        quant: String,
+        /// Output .cmf path
+        #[arg(long)]
+        out: String,
+    },
+    /// Enlarge (x2, x4) or enhance (x1) a picture with an image
+    /// super-resolution .cmf (Kandinsky ImageSR 2.0). Deterministic: no seed
+    Upscale {
+        /// The .cmf packed by `upscale-pack`
+        #[arg(long)]
+        model: String,
+        /// The picture (PNG, JPEG, WebP); several run with one load
+        #[arg(long, num_args = 1..)]
+        input: Vec<String>,
+        /// The result, .png or .jpg; a directory when there are several pictures
+        #[arg(long, default_value = "upscaled.png")]
+        output: String,
+        /// 1 (enhance at the same size), 2 or 4
+        #[arg(long, default_value_t = 2)]
+        scale: usize,
+        /// 0..8: how much the model redraws
+        #[arg(long, default_value_t = 4)]
+        creativity: usize,
+        /// What neighbouring tiles share
+        #[arg(long, default_value_t = 0.25)]
+        overlap: f32,
+        /// Print the stages' seconds as JSON
+        #[arg(long, default_value_t = false)]
+        timings: bool,
+        /// Dev: compare one tile's stages with reference dumps (scripts/ksr/ref_run.py)
+        #[arg(long)]
+        check: Option<String>,
+    },
     /// Pack a diffusers Kandinsky S2V directory into one .cmf
     S2vPack {
         /// Diffusers root directory
@@ -6963,6 +7008,13 @@ async fn cortiq_main() -> anyhow::Result<()> {
             vae_quant: &vae_quant,
             min_q4tp,
         }),
+        Commands::UpscalePack { root, vae, quant, out } => {
+            ksrpack::pack(std::path::Path::new(&root), vae.as_deref().map(std::path::Path::new), &quant, &out)
+        }
+        Commands::Upscale { model, input, output, scale, creativity, overlap, timings, check } => match check {
+            Some(dir) => ksrpack::check(&model, &dir),
+            None => ksrpack::upscale(ksrpack::UpscaleArgs { model, input, output, scale, creativity, overlap, timings }),
+        },
         Commands::S2vPack {
             root,
             quant,

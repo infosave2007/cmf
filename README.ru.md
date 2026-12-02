@@ -702,6 +702,25 @@ cortiq transcribe nemotron-3.5-transcribe-30b-a4b-q4tp.cmf a.wav b.wav --stats
 `cortiq convert --model <каталог чекпоинта>` упаковывает чекпоинт NeMo
 (`--quant q8_2f | q4tp | q2tp`).
 
+### Kandinsky ImageSR 2.0
+
+`cortiq upscale` исполняет [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B) —
+увеличение картинок за один шаг (×1 — улучшение, ×2, ×4; без текста, шума и сида) — целиком на Rust: кодировщик FLUX.1,
+трансформер и декодер по плиткам 1024 px. Готовый файл — на
+[Hugging Face](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf):
+
+```sh
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.png --output photo_x4.png --scale 4
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input a.png b.jpg --output out/ --scale 2
+cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # сжатая модель или официальный релиз
+```
+
+Картинка любого размера проходит плитками, память от размера не растёт. На NVIDIA L4 512 → 2048 px занимает 11,5 с через CUDA и
+12,8 с через Vulkan (код авторов на PyTorch в bfloat16 на той же карте — 15,4 с), 6,2–6,6 ГБ карты (PyTorch 7,4 ГБ);
+2048 → 8192 px — 163 с на CUDA (PyTorch 203 с). Плитка результата на MacBook Air M4 через Metal — 15 с, на его CPU — 43 с, на
+Xeon с 12 vCPU и AVX-512 VNNI — 144 с. Картинки 8-битного файла в 46,1 дБ PSNR от эталона float32, собственный режим релиза
+bfloat16 — в 35,7 дБ (16 сцен, ×4).
+
 ### GigaAM-v4 (0.9.21)
 
 `cortiq` целиком на Rust исполняет [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) — модель распознавания

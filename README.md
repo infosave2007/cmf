@@ -715,6 +715,25 @@ expert keeps the most used ones and computes the rest on the CPU
 (`CMF_NEMO_EXPERT_GB` sets the budget). `cortiq convert --model <checkpoint dir>`
 packs the NeMo checkpoint (`--quant q8_2f | q4tp | q2tp`).
 
+### Kandinsky ImageSR 2.0
+
+`cortiq upscale` runs [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B), a
+one-step image upscaler (×1 enhancement, ×2, ×4; no prompt, no noise, no seed), end to end in Rust: FLUX.1's encoder, the
+transformer and the decoder over 1024 px tiles. The ready file is on
+[Hugging Face](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf):
+
+```sh
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.png --output photo_x4.png --scale 4
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input a.png b.jpg --output out/ --scale 2
+cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # the pruned model or the official release
+```
+
+A picture of any size goes through tiles, so memory does not grow with it. On an NVIDIA L4 512 → 2048 px takes 11.5 s through
+CUDA and 12.8 s through Vulkan (the authors' PyTorch code in bfloat16 on the same card: 15.4 s), in 6.2–6.6 GB of the card
+(PyTorch 7.4 GB); 2048 → 8192 px takes 163 s on CUDA (PyTorch 203 s). A tile of the output takes 15 s on a MacBook Air M4
+through Metal, 43 s on its CPU and 144 s on a 12-vCPU Xeon with AVX-512 VNNI. The 8-bit file's pictures are 46.1 dB PSNR from
+the float32 reference, the release's own bfloat16 mode 35.7 dB (16 scenes, ×4).
+
 ### GigaAM-v4 (0.9.21)
 
 `cortiq` runs [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4), a speech recognition model for Russian and
