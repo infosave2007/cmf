@@ -46,7 +46,7 @@ __device__ __forceinline__ int swz(int c) { return c ^ ((c >> 3) & 7); }
 // over X f16 [h · w][ci] (ci a multiple of 16), plus the bias. W f16
 // [co, padded to TN][taps][ci]. `mode`: 0 same size (zero padding), 1 over the
 // nearest x2 enlargement, 2 stride 2 with one zero row and column on the far
-// side. A block of four warps: TM pixels by TN channels, each warp 32 by 32;
+// side. A block of four warps: TM pixels by TN channels, each warp 32 by TN / 2;
 // a stage of KB values of a row of X's taps and of W in shared memory.
 extern "C" __global__ void __launch_bounds__(128) fv_conv(const u16* __restrict__ X, const u16* __restrict__ W,
                                                           const float* __restrict__ bias, float* __restrict__ Y, int oh,

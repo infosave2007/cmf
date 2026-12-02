@@ -18,7 +18,7 @@ use crate::vae::{VaeChainArgs, VaeConvRef, VaeNormRef, VaeResnetRef};
 const FV_SRC: &str = include_str!("flux_vae.cu");
 const GN_EPS: f32 = 1e-6;
 /// Channels of one tile of the convolution kernel.
-const FV_TN: usize = 64;
+const FV_TN: usize = 128;
 /// Pixels one block of the first GroupNorm pass sums.
 const GN_ROWS: usize = 1024;
 /// The bytes of one im2col panel or one chunk of attention scores.
