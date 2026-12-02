@@ -115,7 +115,7 @@ Stand: MacBook Air M4 (24 GB), fanless, Metal (the default backend on macOS). Me
 
 ### CPU · MacBook Air M4
 
-Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`).
+Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass.
 
 ![Speed and memory · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_en.png)
 
@@ -123,6 +123,16 @@ Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`).
 |---:|---:|---:|---:|
 | 1024 × 1024 | 1 | 58.1 | 5.9 |
 | 2048 × 2048 | 9 | 542 | 8.4 |
+
+### CPU · Xeon, 12 vCPU
+
+Stand: the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`), one pass, one tile.
+
+![Speed and memory · CPU · Xeon, 12 vCPU](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_en.png)
+
+| output (x4) | tiles | time, s | peak process memory, GB |
+|---:|---:|---:|---:|
+| 1024 × 1024 | 1 | 281 | 6.5 |
 
 ## Verify
 
@@ -234,7 +244,7 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 ### CPU · MacBook Air M4
 
-Стенд: MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`).
+Стенд: MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход.
 
 ![Скорость и память · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_ru.png)
 
@@ -242,6 +252,16 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 |---:|---:|---:|---:|
 | 1024 × 1024 | 1 | 58,1 | 5,9 |
 | 2048 × 2048 | 9 | 542 | 8,4 |
+
+### CPU · Xeon, 12 vCPU
+
+Стенд: хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`), один проход, одна плитка.
+
+![Скорость и память · CPU · Xeon, 12 vCPU](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_ru.png)
+
+| результат (x4) | плиток | время, с | пик памяти процесса, ГБ |
+|---:|---:|---:|---:|
+| 1024 × 1024 | 1 | 281 | 6,5 |
 
 ### Проверка
 
@@ -340,7 +360,7 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 ### CPU · MacBook Air M4
 
-测试平台: MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`）。
+测试平台: MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍。
 
 ![速度与内存 · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_zh.png)
 
@@ -348,6 +368,16 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 |---:|---:|---:|---:|
 | 1024 × 1024 | 1 | 58.1 | 5.9 |
 | 2048 × 2048 | 9 | 542 | 8.4 |
+
+### CPU · Xeon，12 vCPU
+
+测试平台: L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`），单遍，单图块。
+
+![速度与内存 · CPU · Xeon，12 vCPU](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_zh.png)
+
+| 输出（x4） | 图块 | 时间，秒 | 进程内存峰值，GB |
+|---:|---:|---:|---:|
+| 1024 × 1024 | 1 | 281 | 6.5 |
 
 ### 校验
 

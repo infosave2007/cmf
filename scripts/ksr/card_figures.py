@@ -27,12 +27,15 @@ SERIES = [("ref", "PyTorch bf16", ORANGE, 3), ("q8", "cortiq q8_2f", BLUE, 5)]
 T = {
     "en": {"title": "Upscaling x4: speed and memory against the output's size",
            "sub": "Kandinsky-ImageSR-2.0-Prune-2.7B q8_2f, cortiq upscale --scale 4, tiles of 1024 px with 25 % overlap, second pass in one process.",
+           "sub1": "Kandinsky-ImageSR-2.0-Prune-2.7B q8_2f, cortiq upscale --scale 4, tiles of 1024 px with 25 % overlap, one pass.",
            "time": "Time, s", "mp": "Seconds a megapixel", "mem": "Peak card memory, GB", "rss": "Peak process memory, GB", "axis": "output side, px", "stand": "Stand"},
     "ru": {"title": "Увеличение в 4 раза: скорость и память по размеру результата",
            "sub": "Kandinsky-ImageSR-2.0-Prune-2.7B q8_2f, cortiq upscale --scale 4, плитки 1024 px с перекрытием 25 %, второй проход в одном процессе.",
+           "sub1": "Kandinsky-ImageSR-2.0-Prune-2.7B q8_2f, cortiq upscale --scale 4, плитки 1024 px с перекрытием 25 %, один проход.",
            "time": "Время, с", "mp": "Секунд на мегапиксель", "mem": "Пик памяти карты, ГБ", "rss": "Пик памяти процесса, ГБ", "axis": "сторона результата, px", "stand": "Стенд"},
     "zh": {"title": "4 倍放大：速度与显存随输出尺寸的变化",
            "sub": "Kandinsky-ImageSR-2.0-Prune-2.7B q8_2f，cortiq upscale --scale 4，1024 px 图块，重叠 25 %，同一进程内的第二遍。",
+           "sub1": "Kandinsky-ImageSR-2.0-Prune-2.7B q8_2f，cortiq upscale --scale 4，1024 px 图块，重叠 25 %，单遍。",
            "time": "时间，秒", "mp": "每百万像素秒数", "mem": "显存峰值，GB", "rss": "进程内存峰值，GB", "axis": "输出边长，px", "stand": "测试平台"},
 }
 
@@ -60,7 +63,7 @@ def fig(lang, stand, d):
     mem = "rss" if stand.startswith("cpu") or stand == "metal" else "mem"
     panels = [("time", "time", True), ("mp", "mp", False), (mem, "mem_gb", False)]
     s = Svg(1600, 700)
-    head(s, t, t["title"], t["sub"])
+    head(s, t, t["title"], t["sub1"] if stand.startswith("cpu") else t["sub"])
     w = pill(s, 50, 158, BACKEND[stand])
     s.text(50 + w + 16, 156, f"{t['stand']}: {STAND[stand][lang]}", 22, INK, "700")
     sides = sorted({r["side"] for rows, *_ in series for r in rows})

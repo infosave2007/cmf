@@ -52,14 +52,14 @@ STANDS = {
         "zh": "MacBook Air M4（24 GB），无风扇，Metal（macOS 的默认后端）。内存为进程内存（Mac 的内存与 GPU 共享）。",
     },
     "cpu_m4": {
-        "en": "MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`).",
-        "ru": "MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`).",
-        "zh": "MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`）。",
+        "en": "MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass.",
+        "ru": "MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход.",
+        "zh": "MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍。",
     },
     "cpu": {
-        "en": "the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`).",
-        "ru": "хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`).",
-        "zh": "L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`）。",
+        "en": "the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`), one pass, one tile.",
+        "ru": "хост инстанса с L4, Intel Xeon 2,2 ГГц (Cascade Lake), 12 vCPU, без GPU (`CMF_GPU=0`), один проход, одна плитка.",
+        "zh": "L4 实例的主机，Intel Xeon 2.2 GHz（Cascade Lake），12 vCPU，不使用 GPU（`CMF_GPU=0`），单遍，单图块。",
     },
 }
 W = {
