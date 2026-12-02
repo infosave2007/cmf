@@ -115,6 +115,20 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 思考型模型的推理放在 `reasoning_content` 中，回答放在 `content` 中；`"reasoning_format": "none"` 让推理以
 `<think>…</think>` 的形式留在 `content` 中。
 
+## Kandinsky ImageSR 2.0：图像放大
+
+`cortiq upscale` 完全用 Rust 运行 [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B)——
+单步图像超分模型（×1 增强、×2、×4；无需提示词、噪声与随机种子）：FLUX.1 编码器、Transformer 与解码器按 1024 px 图块运行。
+现成文件在 [Hugging Face](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf)：
+
+```sh
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.png --output photo_x4.png --scale 4
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input a.png b.jpg --output out/ --scale 2
+cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # 剪枝模型或官方发布版
+```
+
+@@ZH@@
+
 ## GigaAM-v4：俄语和英语语音识别（0.9.21）
 
 `cortiq` 完全用 Rust 运行 [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4)——面向俄语和英语的语音识别模型

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Kandinsky ImageSR 2.0, one-step image super-resolution (×1, ×2, ×4), on CUDA, Vulkan, Metal and the CPU: `cortiq upscale`
+  and `cortiq upscale-pack` (the pruned Kandinsky-ImageSR-2.0-Prune-2.7B and the official release with baked modulation). The
+  transformer, FLUX.1's encoder and decoder and the configurations are one file; a picture of any size goes through 1024 px
+  tiles blended with Hanning windows, several pictures run with one load. Files:
+  [infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf).
+- FLUX.1's VAE encoder (`vae::VaeEncoder`) on the same device chains as the decoder: CUDA, Vulkan, Metal, and the host.
+
+### Changed
+- The FLUX-class VAE on CUDA (Z-Image, Lumina-Image 2.0, MOSS-Image's decoder too) runs channels-last with a tensor-core
+  convolution kernel that gathers its taps itself, instead of im2col and cuBLAS products; its weights stay on the card and its
+  convolution inputs are f16. Cards without tensor cores of compute capability 8.0 keep a product path.
+- The host FLUX VAE uses the thread pool off macOS (its products were on one thread), and the host GEMM of the image models
+  has AVX-512 micro-tiles.
+
 ## [0.9.24] — 2026-12-02
 
 ### Added

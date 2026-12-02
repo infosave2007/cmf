@@ -702,6 +702,21 @@ cortiq transcribe nemotron-3.5-transcribe-30b-a4b-q4tp.cmf a.wav b.wav --stats
 `cortiq convert --model <каталог чекпоинта>` упаковывает чекпоинт NeMo
 (`--quant q8_2f | q4tp | q2tp`).
 
+### Kandinsky ImageSR 2.0
+
+`cortiq upscale` исполняет [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B) —
+увеличение картинок за один шаг (×1 — улучшение, ×2, ×4; без текста, шума и сида) — целиком на Rust: кодировщик FLUX.1,
+трансформер и декодер по плиткам 1024 px. Готовый файл — на
+[Hugging Face](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf):
+
+```sh
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.png --output photo_x4.png --scale 4
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input a.png b.jpg --output out/ --scale 2
+cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # сжатая модель или официальный релиз
+```
+
+@@RU@@
+
 ### GigaAM-v4 (0.9.21)
 
 `cortiq` целиком на Rust исполняет [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) — модель распознавания

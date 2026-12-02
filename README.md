@@ -715,6 +715,21 @@ expert keeps the most used ones and computes the rest on the CPU
 (`CMF_NEMO_EXPERT_GB` sets the budget). `cortiq convert --model <checkpoint dir>`
 packs the NeMo checkpoint (`--quant q8_2f | q4tp | q2tp`).
 
+### Kandinsky ImageSR 2.0
+
+`cortiq upscale` runs [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B), a
+one-step image upscaler (×1 enhancement, ×2, ×4; no prompt, no noise, no seed), end to end in Rust: FLUX.1's encoder, the
+transformer and the decoder over 1024 px tiles. The ready file is on
+[Hugging Face](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf):
+
+```sh
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.png --output photo_x4.png --scale 4
+cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input a.png b.jpg --output out/ --scale 2
+cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # the pruned model or the official release
+```
+
+@@EN@@
+
 ### GigaAM-v4 (0.9.21)
 
 `cortiq` runs [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4), a speech recognition model for Russian and

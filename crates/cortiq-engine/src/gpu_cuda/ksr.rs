@@ -199,9 +199,12 @@ impl KsrCuda {
             let tot = (n * d) as u64;
             c.launch(f.bias, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(x, self.at(self.o_emb_b), di, tot))?;
             lap(0);
-            for b in &self.blocks {
+            let fin = self.at(self.o_fin);
+            for (i, b) in self.blocks.iter().enumerate() {
                 let m = |i: usize| self.at(b.o_mods + i * d);
-                c.launch(f.row, rows, 256, 0, kargs!(x, nul, xn, nul, nul, m(0), m(1), di, LN_EPS))?;
+                if i == 0 {
+                    c.launch(f.row, rows, 256, 0, kargs!(x, nul, xn, nul, nul, m(0), m(1), di, LN_EPS))?;
+                }
                 lap(1);
                 for (i, &ix) in b.w[..3].iter().enumerate() {
                     expand(c, st, &self.model, ix, w + (i * inner * d * 2) as u64, b.keep, true)?;
@@ -230,11 +233,14 @@ impl KsrCuda {
                 lap(2);
                 c.gemm(true, false, d, n, ff, 1.0 / MID_INV, w, ff, act, ff, 0.0, y, d, Gemm::Half)?;
                 lap(6);
-                c.launch(f.row, rows, 256, 0, kargs!(x, y, nul, m(6), nul, nul, nul, di, LN_EPS))?;
+                // the residual with the next LayerNorm: the next block's, or the output layer's
+                let (sc, sh) = match self.blocks.get(i + 1) {
+                    Some(n) => (self.at(n.o_mods), self.at(n.o_mods + d)),
+                    None => (fin, fin + (d * 4) as u64),
+                };
+                c.launch(f.row, rows, 256, 0, kargs!(x, y, xn, m(6), nul, sc, sh, di, LN_EPS))?;
                 lap(1);
             }
-            let fin = self.at(self.o_fin);
-            c.launch(f.row, rows, 256, 0, kargs!(x, nul, xn, nul, nul, fin, fin + (d * 4) as u64, di, LN_EPS))?;
             c.gemm(true, false, 64, n, d, 1.0, self.out_w.ptr, d, xn, d, 0.0, ob, 64, Gemm::Half)?;
             let tot = (n * 64) as u64;
             c.launch(f.bias, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(ob, self.at(self.o_out_b), 64i32, tot))?;
