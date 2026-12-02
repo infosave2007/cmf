@@ -20,6 +20,9 @@ import ksr_torch as K
 from diffusers import AutoencoderKL
 
 dev = "cuda"
+if a.prec == "float32":          # plain f32 convolutions: cuDNN rounds to TF32 otherwise
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
 dt = K.DTYPES[a.prec]
 os.makedirs(a.out, exist_ok=True)
 t0 = time.time()

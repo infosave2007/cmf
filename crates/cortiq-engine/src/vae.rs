@@ -97,6 +97,17 @@ pub fn read_safetensors(
     Ok(out)
 }
 
+/// `y[n][m] = x[n][k] · w[m][k]ᵀ`: the device arms of `fcd_ops::gemm_nt` where
+/// a device is on, else the host kernel over this module's thread pool.
+fn gemm(x: &[f32], w: &[f32], y: &mut [f32], n: usize, k: usize, m: usize) {
+    if crate::gpu::enabled_here() {
+        return crate::fcd_ops::gemm_nt(x, w, y, n, k, m, None);
+    }
+    static POOL: std::sync::OnceLock<Option<std::sync::Arc<crate::pool::Pool>>> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(crate::pool::Pool::from_env).as_deref();
+    crate::zimage::host_gemm::gemm_nt(x, w, y, n, k, m, pool);
+}
+
 // ── NCHW ops ─────────────────────────────────────────────────────────
 
 /// 2-D convolution, stride 1, square kernel, symmetric padding
@@ -246,15 +257,7 @@ impl Conv2d {
                     });
                 }
             });
-            crate::fcd_ops::gemm_nt(
-                &cols[..hw_band * ick2],
-                &self.w,
-                &mut yt[..hw_band * self.oc],
-                hw_band,
-                ick2,
-                self.oc,
-                None,
-            );
+            gemm(&cols[..hw_band * ick2], &self.w, &mut yt[..hw_band * self.oc], hw_band, ick2, self.oc);
             // [hw, oc] → NCHW [oc, hw] + bias.
             for o in 0..self.oc {
                 let b = self.b[o];
@@ -421,7 +424,7 @@ impl AttnBlock {
     /// `gemm_nt` (weight rows are output channels), bias fused after.
     fn proj(w: &[f32], b: &[f32], x: &[f32], hw: usize, c: usize) -> Vec<f32> {
         let mut y = vec![0f32; hw * c];
-        crate::fcd_ops::gemm_nt(x, w, &mut y, hw, c, c, None);
+        gemm(x, w, &mut y, hw, c, c);
         for row in y.chunks_mut(c) {
             for (v, bb) in row.iter_mut().zip(b) {
                 *v += bb;
@@ -464,7 +467,7 @@ impl AttnBlock {
         }
         // scores[i, j] = q_i · k_j; row softmax; out = attn · v.
         let mut scores = vec![0f32; hw * hw];
-        crate::fcd_ops::gemm_nt(&q, &k, &mut scores, hw, c, hw, None);
+        gemm(&q, &k, &mut scores, hw, c, hw);
         for row in scores.chunks_mut(hw) {
             let mx = row.iter().cloned().fold(f32::MIN, f32::max);
             let mut den = 0f32;
@@ -485,7 +488,7 @@ impl AttnBlock {
             }
         }
         let mut ot = vec![0f32; hw * c];
-        crate::fcd_ops::gemm_nt(&scores, &vt, &mut ot, hw, hw, c, None);
+        gemm(&scores, &vt, &mut ot, hw, hw, c);
         Self::finish(self, x, &ot, h, w)
     }
 
