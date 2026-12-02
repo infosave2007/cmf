@@ -4849,6 +4849,23 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
         prof(&format!("vae declined: {} MB tensor over the {} MB binding limit", elems * 4 >> 20, maxb >> 20), t0);
         return None;
     }
+    // the shared buffers are about to grow: every program recorded against
+    // the old ones goes first, or its bind groups keep them alive beside the
+    // new ones
+    if a.keep && ZVBUF.lock().ok()?.as_ref().is_none_or(|b| b.0 < elems) {
+        for d in g.iter_mut() {
+            d.prog = None;
+        }
+        if let Ok(mut b) = ZVBUF.lock()
+            && let Some(old) = b.as_mut()
+        {
+            // the generation stays, so that the next one is new
+            old.2 = vbufs(c, 16);
+            old.0 = 0;
+        }
+        wait(c);
+    }
+    let v = g.last_mut()?;
     let (generation, bufs) = match a.keep {
         true => shared_bufs(c, elems)?,
         false => (0, vbufs(c, elems)),
