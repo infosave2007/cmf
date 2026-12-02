@@ -575,6 +575,58 @@ impl GroupNorm {
         }
     }
 
+    /// The norm of `x` into a new buffer, with SiLU under `act`: the cores
+    /// touch the new pages themselves.
+    fn apply_from(&self, x: &[f32], h: usize, w: usize, act: bool) -> Vec<f32> {
+        let tp = std::time::Instant::now();
+        let mut y = vec![0f32; x.len()];
+        let per = self.w.len() / self.g;
+        let hw = h * w;
+        par_chunks(&mut y, per * hw, |gi, span| wide(|| {
+            let src = &x[gi * per * hw..(gi + 1) * per * hw];
+            let (m, inv) = self.stats(src);
+            for (ci, (ch, sc)) in span.chunks_mut(hw).zip(src.chunks(hw)).enumerate() {
+                let cc = gi * per + ci;
+                let (sw, sb) = (self.w[cc] * inv, self.b[cc]);
+                for (v, q) in ch.iter_mut().zip(sc) {
+                    *v = (*q - m) * sw + sb;
+                }
+                if act {
+                    crate::gigaam::ops::silu(ch);
+                }
+            }
+        }));
+        prof_add(4, tp);
+        y
+    }
+
+    /// The mean and the inverse deviation of one group's span.
+    #[inline(always)]
+    fn stats(&self, span: &[f32]) -> (f32, f32) {
+        let (mut sum, mut sq) = (0f64, 0f64);
+        for c in span.chunks(1024) {
+            let (mut s, mut q) = ([0f32; 8], [0f32; 8]);
+            let it = c.chunks_exact(8);
+            let tail = it.remainder();
+            for v in it {
+                for k in 0..8 {
+                    s[k] += v[k];
+                    q[k] += v[k] * v[k];
+                }
+            }
+            sum += s.iter().map(|v| *v as f64).sum::<f64>();
+            sq += q.iter().map(|v| *v as f64).sum::<f64>();
+            for v in tail {
+                sum += *v as f64;
+                sq += (*v as f64) * (*v as f64);
+            }
+        }
+        let n = span.len() as f64;
+        let mean = sum / n;
+        let var = (sq / n - mean * mean).max(0.0);
+        (mean as f32, (1.0 / (var + 1e-6).sqrt()) as f32)
+    }
+
     pub fn apply(&self, x: &mut [f32], h: usize, w: usize) {
         let tp = std::time::Instant::now();
         let c = self.w.len();
@@ -583,28 +635,7 @@ impl GroupNorm {
         // A task per channel group's span; the sums run in f32 blocks of
         // 1024 added up in f64, so the loops vectorize.
         par_chunks(x, per * hw, |gi, span| wide(|| {
-            let (mut sum, mut sq) = (0f64, 0f64);
-            for c in span.chunks(1024) {
-                let (mut s, mut q) = ([0f32; 8], [0f32; 8]);
-                let it = c.chunks_exact(8);
-                let tail = it.remainder();
-                for v in it {
-                    for k in 0..8 {
-                        s[k] += v[k];
-                        q[k] += v[k] * v[k];
-                    }
-                }
-                sum += s.iter().map(|v| *v as f64).sum::<f64>();
-                sq += q.iter().map(|v| *v as f64).sum::<f64>();
-                for v in tail {
-                    sum += *v as f64;
-                    sq += (*v as f64) * (*v as f64);
-                }
-            }
-            let n = span.len() as f64;
-            let mean = sum / n;
-            let var = (sq / n - mean * mean).max(0.0);
-            let (m, inv) = (mean as f32, (1.0 / (var + 1e-6).sqrt()) as f32);
+            let (m, inv) = self.stats(span);
             for (ci, ch) in span.chunks_mut(hw).enumerate() {
                 let cc = gi * per + ci;
                 let (sw, sb) = (self.w[cc] * inv, self.b[cc]);
@@ -696,20 +727,20 @@ impl ResnetBlock {
                 return out;
             }
         }
-        let mut t = x.to_vec();
-        self.norm1.apply(&mut t, h, w);
-        silu(&mut t);
-        let mut t = self.conv1.apply(&t, h, w);
-        self.norm2.apply(&mut t, h, w);
-        silu(&mut t);
-        let t = self.conv2.apply(&t, h, w);
-        let skip = match &self.shortcut {
-            Some(sc) => sc.apply(x, h, w),
-            None => x.to_vec(),
+        let t = self.norm1.apply_from(x, h, w, true);
+        let t = self.conv1.apply(&t, h, w);
+        let t = self.norm2.apply_from(&t, h, w, true);
+        let mut y = self.conv2.apply(&t, h, w);
+        let sc;
+        let skip: &[f32] = match &self.shortcut {
+            Some(s) => {
+                sc = s.apply(x, h, w);
+                &sc
+            }
+            None => x,
         };
-        let mut y = skip;
         par_chunks(&mut y, h * w, |c, plane| {
-            for (a, b) in plane.iter_mut().zip(&t[c * h * w..]) {
+            for (a, b) in plane.iter_mut().zip(&skip[c * h * w..]) {
                 *a += b;
             }
         });
@@ -776,18 +807,7 @@ impl AttnBlock {
         // scores[i, j] = q_i · k_j; row softmax; out = attn · v.
         let mut scores = vec![0f32; hw * hw];
         gemm(&q, &k, &mut scores, hw, c, hw);
-        for row in scores.chunks_mut(hw) {
-            let mx = row.iter().cloned().fold(f32::MIN, f32::max);
-            let mut den = 0f32;
-            for r in row.iter_mut() {
-                *r = (*r - mx).exp();
-                den += *r;
-            }
-            let inv = 1.0 / den;
-            for r in row.iter_mut() {
-                *r *= inv;
-            }
-        }
+        par_chunks(&mut scores, hw, |_, row| crate::attention::softmax_row(row));
         // gemm_nt wants the right operand transposed: v as [c, hw].
         let mut vt = vec![0f32; c * hw];
         for p in 0..hw {
@@ -1203,20 +1223,32 @@ impl VaeEncoder {
 
     /// The host pass: mean and log-variance `[2·latent_channels, H/8, W/8]`.
     pub fn encode(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let prof = std::env::var("CMF_VAE_PROF").is_ok();
+        let mut tl = std::time::Instant::now();
+        let mut lap = |name: &str| {
+            if prof {
+                eprintln!("vae encoder {name}: {:.2}s", tl.elapsed().as_secs_f64());
+                tl = std::time::Instant::now();
+            }
+        };
         let (mut h, mut w) = (h, w);
         let mut x = self.conv_in.apply(x, h, w);
+        lap("conv_in");
         for d in &self.downs {
             for r in &d.resnets {
                 x = r.apply(&x, h, w);
+                lap("resnet");
             }
             if let Some(c) = &d.upsample {
                 x = c.apply_down(&x, h, w);
                 h /= 2;
                 w /= 2;
+                lap("down");
             }
         }
         x = self.mid_res1.apply(&x, h, w);
         x = self.mid_attn.apply(&x, h, w);
+        lap("mid");
         x = self.mid_res2.apply(&x, h, w);
         self.norm_out.apply(&mut x, h, w);
         silu(&mut x);
