@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.26] — 2026-12-02
+
 ### Fixed
+- `cortiq serve` of a GigaAM-v4 file: a client that hung up before the answer released the one-at-a-time gate while
+  its transcription was still running, and the next request started a second one on the same worker pool: workers
+  panicked or crashed, and a server that survived never answered again. The running job now holds the gate until it
+  ends, and the next request waits for it (issue #212).
+- A panic in a pool worker reaches the caller as a panic once the rest of the job has ended, and the pool takes the
+  next job (on a server: an error answer). Before, the dead worker never finished its share and the caller waited
+  forever.
 - The engine builds again on targets that are neither x86-64 nor aarch64 (32-bit Android): the Kandinsky ImageSR host attention
   called a vectorized softmax that only those two have. 0.9.25 has no armv7 Android library for that reason.
 
