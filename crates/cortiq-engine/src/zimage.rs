@@ -384,7 +384,8 @@ fn softmax_inplace(row: &mut [f32]) {
 /// The host GEMM of the reference path: y[n, m] = x[n, k] · w[m, k]ᵀ.
 ///
 /// On x86-64 with AVX2+FMA a register-blocked kernel (3×3 micro-tiles of
-/// 8-wide FMAs, K blocked by 256, tiles pool-parallel); the engine's
+/// 8-wide FMAs, K blocked by 256, tiles pool-parallel; 5×5 of 16-wide ones
+/// with AVX-512); the engine's
 /// `fcd_ops::gemm_nt` only blocks under AVX-512, and on an AVX2 EPYC its
 /// per-output dot ran the 6B DiT at ~0.17 TFLOP/s on 14 threads. Elsewhere
 /// (aarch64: Accelerate/NEON) it defers to `fcd_ops::gemm_nt`. f32
@@ -394,8 +395,15 @@ pub(crate) mod host_gemm {
     use crate::pool::Pool;
 
     const KC: usize = 256;
-    const MB: usize = 48;
-    const NB: usize = 48;
+
+    /// AVX-512 tiles (`CMF_ZIMAGE_HOST_GEMM=avx2` keeps the narrower ones).
+    #[cfg(target_arch = "x86_64")]
+    fn wide() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("CMF_ZIMAGE_HOST_GEMM").as_deref() != Ok("avx2") && std::arch::is_x86_feature_detected!("avx512f")
+        })
+    }
 
     fn native() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -413,6 +421,26 @@ pub(crate) mod host_gemm {
                 false
             }
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// Sizes with every remainder of the micro-tiles against plain loops.
+        #[test]
+        fn matches_plain_loops() {
+            let (n, k, m) = (53, 264, 107);
+            let v = |i: usize, p: usize| ((i * p) % 101) as f32 / 50.0 - 1.0;
+            let x: Vec<f32> = (0..n * k).map(|i| v(i, 37)).collect();
+            let w: Vec<f32> = (0..m * k).map(|i| v(i, 53)).collect();
+            let mut y = vec![7f32; n * m];
+            super::gemm_nt(&x, &w, &mut y, n, k, m, None);
+            for i in 0..n {
+                for j in 0..m {
+                    let want: f32 = (0..k).map(|c| x[i * k + c] * w[j * k + c]).sum();
+                    assert!((y[i * m + j] - want).abs() < 1e-3, "{i} {j}: {} against {want}", y[i * m + j]);
+                }
+            }
+        }
     }
 
     struct YPtr(*mut f32);
@@ -438,16 +466,25 @@ pub(crate) mod host_gemm {
             for i in 0..n {
                 y[i * ldy..i * ldy + m].fill(0.0);
             }
-            let (ti, tj) = (n.div_ceil(MB), m.div_ceil(NB));
+            let wide = wide();
+            // whole micro-tiles a tile
+            let mb = if wide { 50 } else { 48 };
+            let (ti, tj) = (n.div_ceil(mb), m.div_ceil(mb));
             let yp = YPtr(y.as_mut_ptr());
             let work = |lo: usize, hi: usize| {
                 let yp = &yp;
                 for t in lo..hi {
                     let (bi, bj) = (t / tj, t % tj);
-                    let (i0, i1) = (bi * MB, ((bi + 1) * MB).min(n));
-                    let (j0, j1) = (bj * NB, ((bj + 1) * NB).min(m));
+                    let (i0, i1) = (bi * mb, ((bi + 1) * mb).min(n));
+                    let (j0, j1) = (bj * mb, ((bj + 1) * mb).min(m));
                     // SAFETY: ISA checked; tiles write disjoint y blocks.
-                    unsafe { tile(x, w, yp.0, ldy, k, i0, i1, j0, j1) };
+                    unsafe {
+                        if wide {
+                            tile512(x, w, yp.0, ldy, k, i0, i1, j0, j1)
+                        } else {
+                            tile(x, w, yp.0, ldy, k, i0, i1, j0, j1)
+                        }
+                    };
                 }
             };
             match pool {
@@ -477,6 +514,78 @@ pub(crate) mod host_gemm {
         pool: Option<&Pool>,
     ) {
         gemm_nt_ld(x, w, y, m, n, k, m, pool)
+    }
+
+    /// [`tile`] with 16-wide FMAs in 5×5 micro-tiles; a K tail of 8 goes
+    /// through a masked load.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tile512(
+        x: &[f32],
+        w: &[f32],
+        y: *mut f32,
+        ldy: usize,
+        k: usize,
+        i0: usize,
+        i1: usize,
+        j0: usize,
+        j1: usize,
+    ) {
+        /// `R` rows of x by `C` rows of w over `kl` values, added to y.
+        #[target_feature(enable = "avx512f")]
+        unsafe fn micro<const R: usize, const C: usize>(x: *const f32, w: *const f32, k: usize, kl: usize, y: *mut f32, ldy: usize) {
+            use std::arch::x86_64::*;
+            // SAFETY: the caller's rows and columns lie inside x, w and y.
+            unsafe {
+                let mut a = [[_mm512_setzero_ps(); C]; R];
+                let mut kk = 0;
+                while kk < kl {
+                    let mask: __mmask16 = if kl - kk >= 16 { 0xffff } else { (1u16 << (kl - kk)) - 1 };
+                    let mut b = [_mm512_setzero_ps(); C];
+                    for c in 0..C {
+                        b[c] = _mm512_maskz_loadu_ps(mask, w.add(c * k + kk));
+                    }
+                    for r in 0..R {
+                        let v = _mm512_maskz_loadu_ps(mask, x.add(r * k + kk));
+                        for c in 0..C {
+                            a[r][c] = _mm512_fmadd_ps(v, b[c], a[r][c]);
+                        }
+                    }
+                    kk += 16;
+                }
+                for r in 0..R {
+                    for c in 0..C {
+                        *y.add(r * ldy + c) += _mm512_reduce_add_ps(a[r][c]);
+                    }
+                }
+            }
+        }
+        unsafe {
+            let (xp, wp) = (x.as_ptr(), w.as_ptr());
+            let mut kb = 0;
+            while kb < k {
+                let kl = (k - kb).min(KC);
+                let mut i = i0;
+                while i < i1 {
+                    let ih = if i1 - i >= 5 { 5 } else { 1 };
+                    let mut j = j0;
+                    while j < j1 {
+                        let jh = if j1 - j >= 5 { 5 } else { 1 };
+                        let (xa, wa, ya) = (xp.add(i * k + kb), wp.add(j * k + kb), y.add(i * ldy + j));
+                        match (ih, jh) {
+                            (5, 5) => micro::<5, 5>(xa, wa, k, kl, ya, ldy),
+                            (5, _) => micro::<5, 1>(xa, wa, k, kl, ya, ldy),
+                            (_, 5) => micro::<1, 5>(xa, wa, k, kl, ya, ldy),
+                            _ => micro::<1, 1>(xa, wa, k, kl, ya, ldy),
+                        }
+                        j += jh;
+                    }
+                    i += ih;
+                }
+                kb += kl;
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
