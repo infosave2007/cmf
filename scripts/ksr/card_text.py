@@ -47,14 +47,14 @@ STANDS = {
         "zh": "同一张 NVIDIA L4（24 GB），使用 Vulkan（macOS 以外的默认后端）。",
     },
     "metal": {
-        "en": "MacBook Air M4 (24 GB), fanless, Metal (the default backend on macOS). Memory is the process's (the Mac's memory is shared with the GPU).",
-        "ru": "MacBook Air M4 (24 ГБ), без вентилятора, Metal (бэкенд по умолчанию на macOS). Память — процесса (у мака она общая с GPU).",
-        "zh": "MacBook Air M4（24 GB），无风扇，Metal（macOS 的默认后端）。内存为进程内存（Mac 的内存与 GPU 共享）。",
+        "en": "MacBook Air M4 (24 GB), fanless, Metal (the default backend on macOS); a tile takes 14–18 s as the chassis warms up. Memory is the process's (the Mac's memory is shared with the GPU).",
+        "ru": "MacBook Air M4 (24 ГБ), без вентилятора, Metal (бэкенд по умолчанию на macOS); плитка занимает 14–18 с по мере нагрева корпуса. Память — процесса (у мака она общая с GPU).",
+        "zh": "MacBook Air M4（24 GB），无风扇，Metal（macOS 的默认后端）；随机身升温每个图块 14–18 秒。内存为进程内存（Mac 的内存与 GPU 共享）。",
     },
     "cpu_m4": {
-        "en": "MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass, one tile.",
-        "ru": "MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход, одна плитка.",
-        "zh": "MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍，单图块。",
+        "en": "MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass.",
+        "ru": "MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход.",
+        "zh": "MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍。",
     },
     "cpu": {
         "en": "the L4 instance's host, Intel Xeon 2.2 GHz (Cascade Lake), 12 vCPU, no GPU (`CMF_GPU=0`), one pass. With AVX-512 VNNI the transformer's eight-bit products run as int8 × int8 (43.8–46.0 dB PSNR from the CUDA picture; `CMF_KSR_INT8=0` keeps the float products).",

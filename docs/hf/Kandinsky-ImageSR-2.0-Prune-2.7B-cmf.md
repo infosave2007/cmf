@@ -119,7 +119,7 @@ Stand: the same NVIDIA L4 (24 GB), over Vulkan (the default backend off macOS).
 
 ### Metal · MacBook Air M4
 
-Stand: MacBook Air M4 (24 GB), fanless, Metal (the default backend on macOS). Memory is the process's (the Mac's memory is shared with the GPU).
+Stand: MacBook Air M4 (24 GB), fanless, Metal (the default backend on macOS); a tile takes 14–18 s as the chassis warms up. Memory is the process's (the Mac's memory is shared with the GPU).
 
 ![Speed and memory · Metal · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_metal_en.png)
 
@@ -131,13 +131,15 @@ Stand: MacBook Air M4 (24 GB), fanless, Metal (the default backend on macOS). Me
 
 ### CPU · MacBook Air M4
 
-Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass, one tile.
+Stand: MacBook Air M4 (24 GB), fanless, CPU only (`CMF_GPU=0`), one pass.
 
 ![Speed and memory · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_en.png)
 
 | output (x4) | tiles | time, s | peak process memory, GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 42.5 | 4.8 |
+| 1024 × 1024 | 1 | 42.8 | 7.1 |
+| 1536 × 1536 | 4 | 174 | 7.5 |
+| 2048 × 2048 | 9 | 414 | 7.7 |
 
 ### CPU · Xeon, 12 vCPU
 
@@ -264,7 +266,7 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 ### Metal · MacBook Air M4
 
-Стенд: MacBook Air M4 (24 ГБ), без вентилятора, Metal (бэкенд по умолчанию на macOS). Память — процесса (у мака она общая с GPU).
+Стенд: MacBook Air M4 (24 ГБ), без вентилятора, Metal (бэкенд по умолчанию на macOS); плитка занимает 14–18 с по мере нагрева корпуса. Память — процесса (у мака она общая с GPU).
 
 ![Скорость и память · Metal · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_metal_ru.png)
 
@@ -276,13 +278,15 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 ### CPU · MacBook Air M4
 
-Стенд: MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход, одна плитка.
+Стенд: MacBook Air M4 (24 ГБ), без вентилятора, только CPU (`CMF_GPU=0`), один проход.
 
 ![Скорость и память · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_ru.png)
 
 | результат (x4) | плиток | время, с | пик памяти процесса, ГБ |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 42,5 | 4,8 |
+| 1024 × 1024 | 1 | 42,8 | 7,1 |
+| 1536 × 1536 | 4 | 174 | 7,5 |
+| 2048 × 2048 | 9 | 414 | 7,7 |
 
 ### CPU · Xeon, 12 vCPU
 
@@ -396,7 +400,7 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 ### Metal · MacBook Air M4
 
-测试平台: MacBook Air M4（24 GB），无风扇，Metal（macOS 的默认后端）。内存为进程内存（Mac 的内存与 GPU 共享）。
+测试平台: MacBook Air M4（24 GB），无风扇，Metal（macOS 的默认后端）；随机身升温每个图块 14–18 秒。内存为进程内存（Mac 的内存与 GPU 共享）。
 
 ![速度与内存 · Metal · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_metal_zh.png)
 
@@ -408,13 +412,15 @@ cortiq upscale --model Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf --input photo.
 
 ### CPU · MacBook Air M4
 
-测试平台: MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍，单图块。
+测试平台: MacBook Air M4（24 GB），无风扇，仅 CPU（`CMF_GPU=0`），单遍。
 
 ![速度与内存 · CPU · MacBook Air M4](https://huggingface.co/infosave/Kandinsky-ImageSR-2.0-Prune-2.7B-cmf/resolve/main/assets/speed_cpu_m4_zh.png)
 
 | 输出（x4） | 图块 | 时间，秒 | 进程内存峰值，GB |
 |---:|---:|---:|---:|
-| 1024 × 1024 | 1 | 42.5 | 4.8 |
+| 1024 × 1024 | 1 | 42.8 | 7.1 |
+| 1536 × 1536 | 4 | 174 | 7.5 |
+| 2048 × 2048 | 9 | 414 | 7.7 |
 
 ### CPU · Xeon，12 vCPU
 
