@@ -103,8 +103,13 @@ fn gemm(x: &[f32], w: &[f32], y: &mut [f32], n: usize, k: usize, m: usize) {
     if crate::gpu::enabled_here() {
         return crate::fcd_ops::gemm_nt(x, w, y, n, k, m, None);
     }
-    static POOL: std::sync::OnceLock<Option<std::sync::Arc<crate::pool::Pool>>> = std::sync::OnceLock::new();
-    let pool = POOL.get_or_init(crate::pool::Pool::from_env).as_deref();
+    // one dispatcher at a time: several threads may decode at once
+    static POOL: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::Arc<crate::pool::Pool>>>> = std::sync::OnceLock::new();
+    let guard = POOL
+        .get_or_init(|| crate::pool::Pool::from_env().map(std::sync::Mutex::new))
+        .as_ref()
+        .map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
+    let pool = guard.as_deref().map(|p| p.as_ref());
     crate::zimage::host_gemm::gemm_nt(x, w, y, n, k, m, pool);
 }
 
