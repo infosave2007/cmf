@@ -1794,6 +1794,88 @@ pub(crate) fn ring_back(id: u64, r: usize) -> bool {
     unsafe { c.launch(d.fx.ring_back, (maxw.div_ceil(256), d.nrings as u32), 256, 0, kargs!(d.rings_tab.ptr, r_i)).is_ok() && c.sync().is_ok() }
 }
 
+impl Dev {
+    /// The device spans of [`save`] at `pos`, in order: address and bytes.
+    fn spans(&self, cfg: &Cfg, from: usize, pos: usize, full: bool) -> Vec<(u64, usize)> {
+        let row = cfg.nkv * cfg.hd * 2;
+        let mut v: Vec<(u64, usize)> = Vec::new();
+        let rows = |b: &Buf, ring: usize, from: usize| {
+            let ptr = b.ptr;
+            crate::inkling::row_spans(ring, from, pos, row).into_iter().map(move |(o, n)| (ptr + o as u64, n))
+        };
+        for s in &self.slots {
+            if full == (s.ring == 0) {
+                let from = if full { from } else { pos.saturating_sub(cfg.window) };
+                v.extend(rows(&s.k, s.ring, from));
+                v.extend(rows(&s.v, s.ring, from));
+            }
+            if !full {
+                v.extend(s.rings.iter().map(|r| (r.ptr, r.bytes)));
+            }
+        }
+        if let Some(dr) = &self.draft {
+            for l in &dr.layers {
+                if full != l.ring {
+                    let (ring, from) = if full { (0, from) } else { (l.cap, pos.saturating_sub(dr.window)) };
+                    v.extend(rows(&l.ck, ring, from));
+                    v.extend(rows(&l.cv, ring, from));
+                }
+            }
+            if !full {
+                v.push((dr.fr.ptr, dr.fr.bytes));
+            }
+        }
+        v
+    }
+}
+
+/// Is this sequence the one on the device?
+pub(crate) fn holds(id: u64) -> bool {
+    DEVICES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&id))
+}
+
+/// `gpu::inkling_save`: the spans in host memory.
+pub(crate) fn save(id: u64, cfg: &Cfg, from: usize, pos: usize, full: bool) -> Option<Vec<u8>> {
+    let c = super::super::ctx()?;
+    c.current().ok()?;
+    let guard = DEVICES.lock().unwrap();
+    let d = guard.as_ref().and_then(|m| m.get(&id))?;
+    if pos > d.cap {
+        return None;
+    }
+    c.sync().ok()?;
+    let spans = d.spans(cfg, from, pos, full);
+    let mut out = vec![0u8; spans.iter().map(|s| s.1).sum()];
+    let mut at = 0usize;
+    for (ptr, n) in spans {
+        unsafe { cu::memcpy_dtoh_sync(&mut out[at..at + n], ptr).ok()? };
+        at += n;
+    }
+    Some(out)
+}
+
+/// `gpu::inkling_load`.
+pub(crate) fn load(id: u64, cfg: &Cfg, from: usize, pos: usize, full: bool, bytes: &[u8]) -> bool {
+    let Some(c) = super::super::ctx() else { return false };
+    if c.current().is_err() {
+        return false;
+    }
+    let guard = DEVICES.lock().unwrap();
+    let Some(d) = guard.as_ref().and_then(|m| m.get(&id)) else { return false };
+    let spans = d.spans(cfg, from, pos, full);
+    if pos > d.cap || spans.iter().map(|s| s.1).sum::<usize>() != bytes.len() || c.sync().is_err() {
+        return false;
+    }
+    let mut at = 0usize;
+    for (ptr, n) in spans {
+        if unsafe { cu::memcpy_htod_sync(ptr, &bytes[at..at + n]) }.is_err() {
+            return false;
+        }
+        at += n;
+    }
+    true
+}
+
 /// The head over rows `r0 .. r0 + m` of the final mixture (`m` ≤ `NMAX`):
 /// the norm, the logits into `logits`, the softcap.
 unsafe fn head_rows(c: &Ctx, d: &Dev, cfg: &Cfg, r0: usize, m: usize, vocab: usize) -> Res<()> {

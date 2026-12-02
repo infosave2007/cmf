@@ -2738,6 +2738,10 @@ impl Pipeline {
         if let Some(b) = &self.qwen4_exp {
             return crate::qwen4_exp::position(&b.3) == reuse_from;
         }
+        // Inkling's stack too, and it stands where its own reuse put it.
+        if let Some(b) = &self.inkling {
+            return b.3.pos == reuse_from;
+        }
         if self.dory.is_some() || self.graph_prefill_preferred() {
             return true;
         }
@@ -5331,6 +5335,9 @@ impl Pipeline {
     /// tensors; the next build packs the live ones under a fresh id) and
     /// reset its device sequence.
     pub(crate) fn invalidate_for_weight_change(&mut self) {
+        if let Some(b) = &mut self.inkling {
+            b.3.forget(b.2.slots());
+        }
         self.clear_sequence_state();
         self.embryo_graph = None;
     }
@@ -6797,6 +6804,8 @@ impl Pipeline {
         // the fresh-sequence path. CMF_KV_REUSE=0 disables.
         let mut reuse_from = if self.dory.is_some() {
             self.dory_cached_prefix(input_ids)
+        } else if self.inkling.is_some() {
+            self.inkling_cached_prefix(input_ids, prompt_rows.is_none() && task_mask.is_none())
         } else {
             let on = !std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0");
             if on
@@ -6860,6 +6869,10 @@ impl Pipeline {
                 let kv_row = b.0.cfg.nk * b.0.cfg.hd;
                 b.1.rollback(reuse_from, kv_row);
             }
+            self.kv_history.truncate(reuse_from);
+            self.graph_logits = None;
+        }
+        if reuse_from > 0 && self.inkling.is_some() {
             self.kv_history.truncate(reuse_from);
             self.graph_logits = None;
         }
@@ -14431,6 +14444,29 @@ impl Pipeline {
             let _ = writeln!(r, "  greedy {name}: {:?}", s);
         }
         Ok(r)
+    }
+
+    /// The positions of the prompt Inkling's stack continues from (it keeps its
+    /// own sequence: `inkling::resume` extends it or goes back to a mark), and
+    /// the marks this prompt leaves. Its record of the sequence is the tokens
+    /// its caches hold, so a stopped answer is continued like a finished one.
+    /// `plain`: token prompts without a task mask; `CMF_KV_REUSE=0` turns it off.
+    fn inkling_cached_prefix(&mut self, input_ids: &[u32], plain: bool) -> usize {
+        let on = plain && !std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0");
+        let (system, user) = (self.tokenizer.token_to_id("<|message_system|>"), self.tokenizer.token_to_id("<|message_user|>"));
+        let Some(b) = &mut self.inkling else { return 0 };
+        b.3.mark_at.clear();
+        if !on {
+            return 0;
+        }
+        let t0 = std::time::Instant::now();
+        let (n, shared) = crate::inkling::resume(&b.2, &crate::inkling::sliding_slots(&b.2, &b.1), &mut b.3, input_ids);
+        let have = if n > 0 { crate::inkling::kinds(&b.3) } else { Vec::new() };
+        (b.3.mark_at, b.3.turn_at) = crate::inkling::mark_points(input_ids, system, user, n, shared, &have);
+        if n > 0 {
+            tracing::info!("inkling2_loop: {n} of {} prompt rows already held ({:.0} ms)", input_ids.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
+        n
     }
 
     /// The positions of `input_ids` a Dory sequence already holds: the common

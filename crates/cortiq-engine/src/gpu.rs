@@ -3062,6 +3062,62 @@ pub fn inkling_reset(id: u64) {
     let _ = id;
 }
 
+/// Does the device still hold this Inkling sequence?
+pub fn inkling_holds(id: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::inkling::holds(id);
+    }
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::inkling_holds(id);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::inkling::holds(id);
+    }
+    let _ = id;
+    false
+}
+
+/// What an Inkling sequence at `pos` needs besides the rows its full slots keep
+/// by position, as bytes: the local slots' windows, the convolution rings (the
+/// drafter's own windows with them); `full`: those rows, `from..pos`, instead.
+pub fn inkling_save(id: u64, cfg: &crate::inkling::Cfg, from: usize, pos: usize, full: bool) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::inkling::save(id, cfg, from, pos, full);
+    }
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::inkling_save(id, cfg, from, pos, full);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::inkling::save(id, cfg, from, pos, full);
+    }
+    let _ = (id, cfg, from, pos, full);
+    None
+}
+
+/// [`inkling_save`]'s bytes put back.
+pub fn inkling_load(id: u64, cfg: &crate::inkling::Cfg, from: usize, pos: usize, full: bool, bytes: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::inkling::load(id, cfg, from, pos, full, bytes);
+    }
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::inkling_load(id, cfg, from, pos, full, bytes);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::inkling::load(id, cfg, from, pos, full, bytes);
+    }
+    let _ = (id, cfg, from, pos, full, bytes);
+    false
+}
+
 /// Inkling's DSpark drafter on the card: up to `k` drafts from `anchor`, the
 /// token sampled for `pos`, and (Metal) each draft's probability under the
 /// drafter (CUDA: none) — `None` elsewhere: plain decoding.

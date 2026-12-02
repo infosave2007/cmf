@@ -718,6 +718,12 @@ fn content_region(text: &str) -> (usize, usize) {
     (0, text.len())
 }
 
+/// A call body's arguments: `arguments`, or Inkling's `args` (the streamed
+/// spelling of its tool part is the model's own JSON), `{}` without either.
+pub(crate) fn call_arguments(call: &Value) -> Value {
+    call.get("arguments").or_else(|| call.get("args")).cloned().unwrap_or_else(|| serde_json::json!({}))
+}
+
 fn openai_call(name: &str, args: &Value) -> Value {
     serde_json::json!({
         "id": format!("call_{}", uuid::Uuid::new_v4().simple()),
@@ -758,8 +764,7 @@ fn extract_hermes(text: &str, tools: &[Value], open: &str, close: &str) -> (Stri
         match parsed {
             Some(v) if v.get("name").map(|n| n.is_string()) == Some(true) => {
                 plain.push_str(&rest[..i]);
-                let args = v.get("arguments").cloned().unwrap_or(serde_json::json!({}));
-                calls.push(openai_call(v["name"].as_str().unwrap(), &args));
+                calls.push(openai_call(v["name"].as_str().unwrap(), &call_arguments(&v)));
             }
             _ => plain.push_str(&rest[..block_end]),
         }
@@ -1437,6 +1442,25 @@ mod tests {
         let (plain, calls) = extract_tool_calls("<|tool_call|>not json<|/tool_call|>", None);
         assert!(calls.is_empty());
         assert!(plain.contains("not json"));
+    }
+
+    /// An Inkling tool part as the stream spells it: the model's own JSON
+    /// (`args`) between the Hermes tags, a piece a token.
+    #[test]
+    fn a_streamed_inkling_call_keeps_its_arguments() {
+        let mut h = ToolHoldback::new();
+        let mut out = String::new();
+        for t in ["<tool_call>", "{\"name\":\"terminal\"", ",\"args\":{\"command\":", "\"df -h\"}}", "</tool_call>"] {
+            out.push_str(&h.push(t));
+        }
+        let (plain, calls) = h.finish(None);
+        assert_eq!((out.as_str(), plain.as_str()), ("", ""));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "terminal");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"command\":\"df -h\"}");
+        // the engine's whole-turn spelling reads the same
+        let (_, calls) = extract_tool_calls("<tool_call>{\"name\":\"terminal\",\"arguments\":{\"command\":\"df -h\"}}</tool_call>", None);
+        assert_eq!(calls[0]["function"]["arguments"], "{\"command\":\"df -h\"}");
     }
 
     #[test]

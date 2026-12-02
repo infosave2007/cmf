@@ -471,11 +471,73 @@ pub struct State {
     /// The DSpark depth (kept across sequences: a device's prices and a
     /// drafter's holds outlive a request).
     pub spec: SpecPolicy,
+    /// Positions the sequence can go back to, ascending ([`resume`]).
+    marks: Vec<Mark>,
+    /// Where the next prompt leaves marks ([`mark_points`]), and where its last
+    /// user turn starts.
+    pub mark_at: Vec<(usize, MarkKind)>,
+    pub turn_at: usize,
+    /// A sequence set aside for a shorter one that shares nothing with it.
+    parked: Option<Parked>,
 }
+
+/// Why a mark is there: the end of the tool list, of the system prompt (of what
+/// other prompts share of it), a prompt's end, and the end of the prompt before
+/// the last user turn. A new mark takes the place of the one of its kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MarkKind {
+    Tools,
+    System,
+    Turn,
+    End,
+}
+
+/// What a sequence needs to continue from `pos` besides the rows it keeps by
+/// position: the local slots' windows and every convolution ring as they stood
+/// there (a local slot's ring has long been overwritten by later rows).
+struct Mark {
+    pos: usize,
+    kind: MarkKind,
+    tip: Tip,
+}
+
+enum Tip {
+    /// The card's bytes (`gpu::inkling_save`).
+    Card(Vec<u8>),
+    /// The host's slots, a full one's keys and values left out.
+    Host(Vec<SlotState>),
+}
+
+/// A sequence set aside: its tokens up to the last mark, its marks, and the rows
+/// its full slots keep by position that the live one may overwrite.
+struct Parked {
+    tokens: Vec<u32>,
+    marks: Vec<Mark>,
+    rows: Rows,
+}
+
+enum Rows {
+    /// Rows of the card's full slots in pieces `(from, to, gpu::inkling_save)`,
+    /// `0..` on; those past the last piece stay where they are until the live
+    /// sequence reaches them ([`guard`]).
+    Card(Vec<(usize, usize, Vec<u8>)>),
+    Host(Vec<SlotState>),
+}
+
+/// Positions worth setting aside when another prompt takes the device (and a
+/// tool list worth a mark), the system prompt worth one (a mark inside a prompt
+/// splits a call in two), and the prefix a prompt must share to go back for.
+const PARK_FROM: usize = 1024;
+const MARK_FROM: usize = 512;
+const RESUME_FROM: usize = 64;
 
 static NEXT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl State {
+    fn empty() -> Self {
+        Self { pos: 0, tokens: Vec::new(), slots: Vec::new(), sequence_id: 0, card: None, spec: SpecPolicy::default(), marks: Vec::new(), mark_at: Vec::new(), turn_at: 0, parked: None }
+    }
+
     pub fn reset(&mut self, n_slots: usize) {
         if self.card == Some(true) {
             crate::gpu::inkling_reset(self.sequence_id);
@@ -484,9 +546,255 @@ impl State {
         self.sequence_id = (3u64 << 60) | NEXT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pos = 0;
         self.tokens.clear();
+        self.marks.clear();
         self.slots = (0..n_slots).map(|_| SlotState::default()).collect();
         self.spec.forget_step();
     }
+
+    /// Nothing cached may be continued (the weights changed).
+    pub fn forget(&mut self, n_slots: usize) {
+        self.parked = None;
+        self.reset(n_slots);
+    }
+}
+
+/// The rows `from..to` of a cache of `row` bytes a row as byte spans `(offset,
+/// length)`: a ring's of `ring` rows (two where they wrap), by position at 0.
+pub(crate) fn row_spans(ring: usize, from: usize, to: usize, row: usize) -> Vec<(usize, usize)> {
+    if to <= from {
+        return Vec::new();
+    }
+    if ring == 0 {
+        return vec![(from * row, (to - from) * row)];
+    }
+    let n = (to - from).min(ring);
+    let a = (to - n) % ring;
+    let head = n.min(ring - a);
+    let mut v = vec![(a * row, head * row)];
+    if n > head {
+        v.push((0, (n - head) * row));
+    }
+    v
+}
+
+fn common(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// The positions a prompt leaves marks at, ascending, past `from` (what it
+/// reuses, with the marks `have` on it): the end of a long tool list; the first
+/// user turn, or what the last sequences shared of the system prompt before it
+/// (`shared`: it carries a clock or a session's name); the prompt's end. With
+/// them, where its last user turn starts.
+pub fn mark_points(ids: &[u32], system: Option<u32>, user: Option<u32>, from: usize, shared: usize, have: &[MarkKind]) -> (Vec<(usize, MarkKind)>, usize) {
+    let at = |t: Option<u32>, i: usize| t.is_some_and(|t| ids[i] == t);
+    let first_user = (0..ids.len()).find(|&i| at(user, i));
+    let last_user = (0..ids.len()).rev().find(|&i| at(user, i)).unwrap_or(0);
+    let tools = (1..ids.len()).find(|&i| at(system, i) || at(user, i)).filter(|&i| i >= PARK_FROM);
+    let start = match first_user {
+        Some(u) if shared < u && shared >= PARK_FROM && shared > from + 256 => Some(shared),
+        u => u,
+    };
+    let mut v: Vec<(usize, MarkKind)> = Vec::new();
+    for (p, k) in [(start.filter(|&p| p >= MARK_FROM), MarkKind::System), (tools, MarkKind::Tools)] {
+        if let Some(p) = p.filter(|&p| p > from && !have.contains(&k) && v.iter().all(|&(q, _)| q != p)) {
+            v.push((p, k));
+        }
+    }
+    if ids.len() > from && ids.len() >= RESUME_FROM && v.iter().all(|&(q, _)| q != ids.len()) {
+        v.push((ids.len(), MarkKind::End));
+    }
+    v.sort_by_key(|&(p, _)| p);
+    (v, last_user)
+}
+
+/// A mark at the sequence's tip.
+fn take_mark(cfg: &Cfg, sliding: &[bool], state: &mut State, kind: MarkKind) {
+    if state.tokens.len() != state.pos || state.marks.iter().any(|m| m.pos == state.pos) {
+        return;
+    }
+    let tip = if state.card == Some(true) {
+        match crate::gpu::inkling_save(state.sequence_id, cfg, 0, state.pos, false) {
+            Some(b) => Tip::Card(b),
+            None => return,
+        }
+    } else {
+        Tip::Host(
+            state
+                .slots
+                .iter()
+                .zip(sliding)
+                .map(|(s, &sl)| SlotState { k: if sl { s.k.clone() } else { Vec::new() }, v: if sl { s.v.clone() } else { Vec::new() }, base: s.base, rings: s.rings.clone() })
+                .collect(),
+        )
+    };
+    // the last prompt's end, when a user turn came after it, is where a client
+    // that rewrites that turn goes back to
+    if kind == MarkKind::End && state.marks.iter().any(|m| m.kind == MarkKind::End && m.pos <= state.turn_at) {
+        state.marks.retain(|m| m.kind != MarkKind::Turn);
+        state.marks.iter_mut().filter(|m| m.kind == MarkKind::End).for_each(|m| m.kind = MarkKind::Turn);
+    }
+    state.marks.retain(|m| m.kind != kind);
+    state.marks.push(Mark { pos: state.pos, kind, tip });
+    state.marks.sort_by_key(|m| m.pos);
+}
+
+/// Which slots keep a window of rows (a local layer's).
+pub fn sliding_slots(cfg: &Cfg, layers: &[Layer]) -> Vec<bool> {
+    let mut v = vec![false; cfg.slots()];
+    for (li, pass) in cfg.plan() {
+        v[cfg.slot(li, pass)] = layers[li].sliding;
+    }
+    v
+}
+
+/// The sequence put back to its mark at `pos`; `false` (nothing to continue
+/// from) when there is none or the device refuses.
+fn go_back(cfg: &Cfg, sliding: &[bool], state: &mut State, pos: usize) -> bool {
+    let Some(m) = state.marks.iter().find(|m| m.pos == pos) else { return false };
+    let ok = match &m.tip {
+        Tip::Card(b) => state.card == Some(true) && crate::gpu::inkling_load(state.sequence_id, cfg, 0, pos, false, b),
+        Tip::Host(slots) if state.card == Some(false) && slots.len() == state.slots.len() => {
+            let row = cfg.nkv * cfg.hd;
+            for ((s, m), &sl) in state.slots.iter_mut().zip(slots).zip(sliding) {
+                if sl {
+                    s.k.clone_from(&m.k);
+                    s.v.clone_from(&m.v);
+                } else {
+                    s.k.truncate((pos - m.base) * row);
+                    s.v.truncate((pos - m.base) * row);
+                }
+                s.base = m.base;
+                s.rings.clone_from(&m.rings);
+            }
+            true
+        }
+        _ => false,
+    };
+    if ok {
+        state.tokens.truncate(pos);
+        state.pos = pos;
+        state.marks.retain(|m| m.pos <= pos);
+        state.spec.forget_step();
+    }
+    ok
+}
+
+/// The live sequence set aside up to its last mark, in the place of one parked
+/// before, for a prompt of `need` positions: on the card only the rows that
+/// prompt and a short answer overwrite are copied.
+fn park(cfg: &Cfg, state: &mut State, need: usize) {
+    let Some(last) = state.marks.last().map(|m| m.pos) else { return };
+    let rows = if state.card == Some(true) {
+        let kept = (need + PARK_FROM).min(last);
+        match crate::gpu::inkling_save(state.sequence_id, cfg, 0, kept, true) {
+            Some(b) => Rows::Card(vec![(0, kept, b)]),
+            None => return,
+        }
+    } else {
+        Rows::Host(std::mem::take(&mut state.slots))
+    };
+    let mut tokens = std::mem::take(&mut state.tokens);
+    tokens.truncate(last);
+    tracing::info!("inkling2_loop: a sequence of {last} positions set aside for another prompt");
+    state.parked = Some(Parked { tokens, marks: std::mem::take(&mut state.marks), rows });
+}
+
+/// Before the card writes positions up to `end`: the parked sequence's rows
+/// there are copied off first (it is dropped when they cannot be).
+fn guard(cfg: &Cfg, state: &mut State, end: usize) {
+    let Some(p) = &mut state.parked else { return };
+    let last = p.tokens.len();
+    let Rows::Card(pieces) = &mut p.rows else { return };
+    let kept = pieces.last().map_or(0, |x| x.1);
+    if end <= kept || kept >= last {
+        return;
+    }
+    let to = (end + PARK_FROM).min(last);
+    match crate::gpu::inkling_save(state.sequence_id, cfg, kept, to, true) {
+        Some(b) => pieces.push((kept, to, b)),
+        None => state.parked = None,
+    }
+}
+
+/// The parked sequence put on the device in the live one's place.
+fn unpark(cfg: &Cfg, state: &mut State, p: Parked) -> bool {
+    let last = p.tokens.len();
+    let ok = match p.rows {
+        Rows::Card(pieces) => state.card == Some(true) && pieces.iter().all(|(from, to, b)| crate::gpu::inkling_load(state.sequence_id, cfg, *from, *to, true, b)),
+        Rows::Host(slots) if state.card == Some(false) => {
+            state.slots = slots;
+            true
+        }
+        Rows::Host(_) => false,
+    };
+    if ok {
+        state.tokens = p.tokens;
+        state.pos = last;
+        state.marks = p.marks;
+    }
+    ok
+}
+
+/// The kinds of the marks on the live sequence.
+pub fn kinds(state: &State) -> Vec<MarkKind> {
+    state.marks.iter().map(|m| m.kind).collect()
+}
+
+/// What a sequence (its tokens, the marks on it, whether its tip is there) can
+/// give `ids`: the positions to continue from and the prefix they share. The
+/// last token is always read, for its logits.
+fn reach(tokens: &[u32], marks: &[Mark], tip: bool, ids: &[u32]) -> (usize, usize) {
+    let shared = common(tokens, ids).min(ids.len().saturating_sub(1));
+    if tip && shared == tokens.len() {
+        return (shared, shared);
+    }
+    (marks.iter().rev().map(|m| m.pos).find(|&p| p <= shared).unwrap_or(0), shared)
+}
+
+/// The positions of `ids` the caches hold, after bringing the sequence to
+/// them: the live sequence extended, gone back to a mark, or the parked one in
+/// its place; 0 is a new sequence (the live one set aside when it is long).
+/// The second number is the prefix shared with either, for [`mark_points`].
+/// Exact: a mark is the state the same rows left there.
+pub fn resume(cfg: &Cfg, sliding: &[bool], state: &mut State, ids: &[u32]) -> (usize, usize) {
+    // the device may have gone to another pipeline's sequence since
+    if state.card == Some(true) && !crate::gpu::inkling_holds(state.sequence_id) {
+        state.tokens.clear();
+        state.marks.clear();
+        state.parked = None;
+        return (0, 0);
+    }
+    let (live, live_shared) = if state.tokens.len() == state.pos { reach(&state.tokens, &state.marks, true, ids) } else { (0, 0) };
+    let (aside, aside_shared) = state.parked.as_ref().map_or((0, 0), |p| reach(&p.tokens, &p.marks, false, ids));
+    let shared = live_shared.max(aside_shared);
+    let long = state.pos >= PARK_FROM && state.tokens.len() == state.pos;
+    if aside > live && aside >= RESUME_FROM {
+        let p = state.parked.take().expect("parked");
+        if long {
+            park(cfg, state, p.tokens.len().max(ids.len()));
+        }
+        if unpark(cfg, state, p) && go_back(cfg, sliding, state, aside) {
+            return (aside, shared);
+        }
+        state.tokens.clear();
+        state.marks.clear();
+        return (0, shared);
+    }
+    if live < RESUME_FROM || (long && live < 256) {
+        // a short live sequence with no mark may still be extended whole
+        if live > 0 && live == state.pos {
+            return (live, shared);
+        }
+        if long {
+            park(cfg, state, ids.len());
+        }
+        return (0, shared);
+    }
+    if live == state.pos || go_back(cfg, sliding, state, live) {
+        return (live, shared);
+    }
+    (0, shared)
 }
 
 impl Drop for State {
@@ -638,7 +946,7 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
             gates,
         });
     }
-    let mut state = State { pos: 0, tokens: Vec::new(), slots: Vec::new(), sequence_id: 0, card: None, spec: SpecPolicy::default() };
+    let mut state = State::empty();
     state.reset(cfg.slots());
     Ok((globals, layers, cfg, state))
 }
@@ -1071,6 +1379,7 @@ fn on_card(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, id
         }
         return false;
     }
+    guard(cfg, state, pos + ids.len());
     if crate::gpu::inkling_forward(state.sequence_id, globals, layers, cfg, ids, pos, want, all, logits) {
         if state.card.is_none() {
             tracing::info!("inkling2_loop: the sequence runs on the card");
@@ -1095,6 +1404,8 @@ fn card_dropped(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut Stat
     tracing::warn!("inkling2_loop: the card dropped the sequence at {pos}; the host replays its {} rows", state.tokens.len());
     host_replay(globals, layers, cfg, state, pool);
     state.card = Some(false);
+    state.marks.clear();
+    state.parked = None;
 }
 
 /// Positions the host's caches hold: those of the first application's slot
@@ -1144,22 +1455,34 @@ pub fn forward_prompt(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mu
         return 0;
     }
     let t0 = std::time::Instant::now();
-    if on_card(globals, layers, cfg, state, ids, start, true, false, logits, pool) {
-        tracing::info!("inkling2_loop: {} prompt rows on the card in {:.2} s", ids.len(), t0.elapsed().as_secs_f64());
-        return ids.len();
+    // the prompt in parts, a mark after each that ends at a mark's position
+    let marks = std::mem::take(&mut state.mark_at);
+    let end = start + ids.len();
+    let mut at = start;
+    while at < end {
+        let stop = marks.iter().copied().find(|&(p, _)| p > at && p <= end);
+        let to = stop.map_or(end, |(p, _)| p);
+        let part = &ids[at - start..to - start];
+        if !on_card(globals, layers, cfg, state, part, at, to == end, false, logits, pool) {
+            host_catch_up(globals, layers, cfg, state, at, pool);
+            let mut last = Vec::new();
+            for (ci, rows) in part.chunks(chunk_rows()).enumerate() {
+                let p0 = at + ci * chunk_rows();
+                let x = host_rows(globals, layers, cfg, state, rows, p0, pool);
+                state.tokens.extend_from_slice(rows);
+                state.pos = p0 + rows.len();
+                last = x[(rows.len() - 1) * cfg.dim..].to_vec();
+            }
+            if to == end {
+                *logits = head_rows(globals, cfg, &last, 1, pool);
+            }
+        }
+        if let Some((_, kind)) = stop {
+            take_mark(cfg, &sliding_slots(cfg, layers), state, kind);
+        }
+        at = to;
     }
-    host_catch_up(globals, layers, cfg, state, start, pool);
-    let mut last = Vec::new();
-    for (ci, part) in ids.chunks(chunk_rows()).enumerate() {
-        let p0 = start + ci * chunk_rows();
-        last = host_rows(globals, layers, cfg, state, part, p0, pool);
-        state.tokens.extend_from_slice(part);
-        state.pos = p0 + part.len();
-        let n = part.len();
-        last = last[(n - 1) * cfg.dim..].to_vec();
-    }
-    *logits = head_rows(globals, cfg, &last, 1, pool);
-    tracing::info!("inkling2_loop: {} prompt rows on the host in {:.1} s", ids.len(), t0.elapsed().as_secs_f64());
+    tracing::info!("inkling2_loop: {} prompt rows on the {} in {:.2} s", ids.len(), if state.card == Some(true) { "card" } else { "host" }, t0.elapsed().as_secs_f64());
     ids.len()
 }
 
@@ -1538,6 +1861,7 @@ pub fn spec_round(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut St
     let mut ids = Vec::with_capacity(drafts.len() + 1);
     ids.push(anchor);
     ids.extend_from_slice(&drafts);
+    guard(cfg, state, pos + ids.len());
     // each row's greedy pick on the card; only the kept row's logits come over
     let mut picks = Vec::with_capacity(ids.len());
     if !crate::gpu::inkling_verify(state.sequence_id, globals, layers, cfg, &ids, pos, &mut picks) || picks.len() != ids.len() {
@@ -1701,7 +2025,9 @@ mod tests {
         // row 3 073 of a one-row cache at inkling.rs:791 and panicked)
         let c = cfg();
         let row = c.nkv * c.hd;
-        let mut st = State { pos: 3073, tokens: vec![7; 3073], slots: (0..c.slots()).map(|_| SlotState::default()).collect(), sequence_id: 0, card: Some(false), spec: SpecPolicy::default() };
+        let mut st = State::empty();
+        (st.pos, st.tokens, st.card) = (3073, vec![7; 3073], Some(false));
+        st.slots = (0..c.slots()).map(|_| SlotState::default()).collect();
         assert_eq!(host_holds(&st, &c), 0);
         assert!(host_behind(&st, &c, 3073));
         // a host that ran the sequence: a sliding slot keeps its last window,
@@ -1716,8 +2042,136 @@ mod tests {
         st.slots = (0..c.slots()).map(|_| SlotState::default()).collect();
         assert!(!host_behind(&st, &c, 3073));
         // a sequence's start: nothing to hold
-        let fresh = State { pos: 0, tokens: Vec::new(), slots: Vec::new(), sequence_id: 0, card: None, spec: SpecPolicy::default() };
+        let fresh = State::empty();
         assert!(!host_behind(&fresh, &c, 0));
+    }
+
+    #[test]
+    fn a_ring_s_rows_wrap_in_two_spans() {
+        // by position
+        assert_eq!(row_spans(0, 3, 5, 10), vec![(30, 20)]);
+        // a ring of 8: rows 2..6 in one piece, 6..12 wrap
+        assert_eq!(row_spans(8, 2, 6, 10), vec![(20, 40)]);
+        assert_eq!(row_spans(8, 6, 12, 10), vec![(60, 20), (0, 40)]);
+        // no more than the ring holds
+        assert_eq!(row_spans(8, 0, 20, 1), vec![(4, 4), (0, 4)]);
+        assert!(row_spans(8, 5, 5, 10).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_leaves_its_marks_at_the_turns() {
+        const S: u32 = 900;
+        const U: u32 = 901;
+        let turn = |ids: &mut Vec<u32>, t: u32, n: usize| {
+            ids.push(t);
+            ids.extend(std::iter::repeat_n(1, n));
+        };
+        let mut ids = Vec::new();
+        turn(&mut ids, S, 1999); // the tool list
+        turn(&mut ids, S, 499); // the system prompt
+        turn(&mut ids, U, 99);
+        turn(&mut ids, U, 299);
+        let n = ids.len();
+        use MarkKind::*;
+        let at = |from, shared, have: &[MarkKind]| mark_points(&ids, Some(S), Some(U), from, shared, have);
+        assert_eq!(at(0, 0, &[]), (vec![(2000, Tools), (2500, System), (n, End)], 2600));
+        // a system prompt another prompt shares up to 2300 (a clock there)
+        assert_eq!(at(0, 2300, &[]).0, vec![(2000, Tools), (2300, System), (n, End)]);
+        assert_eq!(at(2000, 2300, &[Tools]).0, vec![(2300, System), (n, End)]);
+        // the mark stays where it is when the prompt goes on past it
+        assert_eq!(at(2300, 2301, &[Tools, System]).0, vec![(n, End)]);
+        // a conversation's prefix is past the system prompt
+        assert_eq!(at(0, 2550, &[]).0, vec![(2000, Tools), (2500, System), (n, End)]);
+        // a short prompt is read whole
+        assert_eq!(mark_points(&ids[1900..2100], Some(S), Some(U), 0, 0, &[]), (vec![(200, End)], 0));
+        assert!(mark_points(&ids[..20], Some(S), Some(U), 0, 0, &[]).0.is_empty());
+    }
+
+    /// Every sixth layer full, as the model's.
+    fn toy_sliding(c: &Cfg) -> Vec<bool> {
+        let mut v = vec![false; c.slots()];
+        for (li, pass) in c.plan() {
+            v[c.slot(li, pass)] = li % 6 != 5;
+        }
+        v
+    }
+
+    /// A host sequence of `tokens` whose cache rows say their position, marked
+    /// at `at`.
+    fn marked(c: &Cfg, tokens: &[u32], at: &[(usize, MarkKind)]) -> State {
+        let row = c.nkv * c.hd;
+        let mut st = State::empty();
+        st.card = Some(false);
+        st.slots = (0..c.slots()).map(|_| SlotState::default()).collect();
+        let sl = toy_sliding(c);
+        for (i, &t) in tokens.iter().enumerate() {
+            for (s, &sliding) in st.slots.iter_mut().zip(&sl) {
+                s.k.extend(std::iter::repeat_n(i as f32, row));
+                s.v.extend(std::iter::repeat_n(-(i as f32), row));
+                s.rings = std::array::from_fn(|_| vec![i as f32]);
+                if sliding && s.k.len() > c.window * row {
+                    s.k.drain(..row);
+                    s.v.drain(..row);
+                    s.base += 1;
+                }
+            }
+            st.tokens.push(t);
+            st.pos = i + 1;
+            st.turn_at = 1350;
+            if let Some(&(_, k)) = at.iter().find(|&&(p, _)| p == i + 1) {
+                take_mark(c, &sl, &mut st, k);
+            }
+        }
+        st
+    }
+
+    fn at_tip(c: &Cfg, st: &State, pos: usize) {
+        let row = c.nkv * c.hd;
+        assert_eq!((st.pos, st.tokens.len()), (pos, pos));
+        for (s, sliding) in st.slots.iter().zip(toy_sliding(c)) {
+            let first = if sliding { pos.saturating_sub(c.window) } else { 0 };
+            assert_eq!((s.base, s.k.len()), (first, (pos - first) * row));
+            let want: Vec<f32> = (first..pos).flat_map(|i| std::iter::repeat_n(i as f32, row)).collect();
+            assert_eq!(s.k, want);
+            assert!(s.v.iter().zip(&want).all(|(v, k)| *v == -k));
+            assert_eq!(s.rings[0], vec![(pos - 1) as f32]);
+        }
+    }
+
+    #[test]
+    fn a_sequence_goes_back_to_its_marks_and_waits_aside() {
+        let c = cfg();
+        let sl = toy_sliding(&c);
+        let main: Vec<u32> = (0..1500).collect();
+        let marks = [(1100, MarkKind::System), (1300, MarkKind::End), (1400, MarkKind::End)];
+        let mut st = marked(&c, &main, &marks);
+        // the answer (1400..1500) came back reworded: the prompt's end stands
+        let mut next = main[..1400].to_vec();
+        next.extend(5000..5050);
+        assert_eq!(resume(&c, &sl, &mut st, &next), (1400, 1400));
+        at_tip(&c, &st, 1400);
+        // an exact continuation needs no mark
+        let mut st = marked(&c, &main, &marks);
+        let longer: Vec<u32> = (0..1600).collect();
+        assert_eq!(resume(&c, &sl, &mut st, &longer), (1500, 1500));
+        at_tip(&c, &st, 1500);
+        // the same prompt again still reads its last token
+        let mut st = marked(&c, &main, &marks);
+        assert_eq!(resume(&c, &sl, &mut st, &main[..1400]), (1300, 1399));
+        at_tip(&c, &st, 1300);
+        // a prompt that shares nothing: the sequence waits, and comes back
+        let mut st = marked(&c, &main, &marks);
+        let other: Vec<u32> = (9000..9200).collect();
+        assert_eq!(resume(&c, &sl, &mut st, &other), (0, 0));
+        let keep = st.parked.take();
+        st = marked(&c, &other, &[(200, MarkKind::End)]);
+        st.parked = keep;
+        assert_eq!(resume(&c, &sl, &mut st, &next), (1400, 1400));
+        at_tip(&c, &st, 1400);
+        assert!(st.parked.is_none());
+        // new weights: nothing is continued
+        st.forget(c.slots());
+        assert_eq!(resume(&c, &sl, &mut st, &next).0, 0);
     }
 
     #[test]

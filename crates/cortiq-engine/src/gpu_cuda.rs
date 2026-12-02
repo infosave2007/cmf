@@ -4070,6 +4070,21 @@ pub fn inkling_ring_back(id: u64, r: usize) -> bool {
     selected() && hyb::inkling::ring_back(id, r)
 }
 
+/// Is this Inkling sequence the one on the card?
+pub fn inkling_holds(id: u64) -> bool {
+    selected() && hyb::inkling::holds(id)
+}
+
+/// `gpu::inkling_save` on the card.
+pub fn inkling_save(id: u64, cfg: &crate::inkling::Cfg, from: usize, pos: usize, full: bool) -> Option<Vec<u8>> {
+    if selected() { hyb::inkling::save(id, cfg, from, pos, full) } else { None }
+}
+
+/// `gpu::inkling_load` on the card.
+pub fn inkling_load(id: u64, cfg: &crate::inkling::Cfg, from: usize, pos: usize, full: bool, bytes: &[u8]) -> bool {
+    selected() && hyb::inkling::load(id, cfg, from, pos, full, bytes)
+}
+
 /// Has this Dory sequence gone over to the far field on the card?
 pub fn dory_sealed(id: u64) -> bool {
     hyb::dory::sealed(id)
