@@ -35,9 +35,12 @@ __device__ __forceinline__ void cp16(void* s, const void* g) {
 __device__ __forceinline__ int swz(int c) { return c ^ ((c >> 3) & 7); }
 
 #define TM 64
+#ifndef TN
 #define TN 64
+#endif
 #define KB 32
 #define RC 4
+#define FN (TN / 16)
 
 // Y [oh · ow][co] (= or +=, `acc`) of a k x k convolution (taps = k²: 9 or 1)
 // over X f16 [h · w][ci] (ci a multiple of 16), plus the bias. W f16
@@ -91,18 +94,21 @@ extern "C" __global__ void __launch_bounds__(128) fv_conv(const u16* __restrict_
             }                                                                                                           \
             if (src) cp16(&sA[st][swz(ch)], src);                                                                       \
             else sA[st][swz(ch)] = zero;                                                                                \
+        }                                                                                                               \
+        for (int q = 0; q < TN * RC / 128; q++) {                                                                       \
+            const int ch = tid + 128 * q, j = ch & (RC - 1), kc = (kb)*KB + 8 * j;                                      \
             if (kc < K) cp16(&sB[st][swz(ch)], W + (size_t)(n0 + ch / RC) * K + kc);                                    \
             else sB[st][swz(ch)] = zero;                                                                                \
         }                                                                                                               \
         asm volatile("cp.async.commit_group;");
-    float a[2][4][4];
+    float a[2][FN][4];
 #pragma unroll
     for (int i = 0; i < 2; i++)
 #pragma unroll
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < FN; j++)
 #pragma unroll
             for (int e = 0; e < 4; e++) a[i][j][e] = 0.0f;
-    const int mr = (warp >> 1) * 32, nc = (warp & 1) * 32;
+    const int mr = (warp >> 1) * 32, nc = (warp & 1) * (TN / 2);
     FILL(0, 0)
     for (int kb = 0; kb < nst; kb++) {
         asm volatile("cp.async.wait_group 0;");
@@ -115,7 +121,7 @@ extern "C" __global__ void __launch_bounds__(128) fv_conv(const u16* __restrict_
         const u32* B = (const u32*)sB[cur];
 #pragma unroll
         for (int kk = 0; kk < KB / 16; kk++) {
-            u32 ar[2][4], br[4][2];
+            u32 ar[2][4], br[FN][2];
 #pragma unroll
             for (int i = 0; i < 2; i++) {
                 const int r = mr + 16 * i + gid;
@@ -125,7 +131,7 @@ extern "C" __global__ void __launch_bounds__(128) fv_conv(const u16* __restrict_
                 ar[i][3] = A[4 * swz((r + 8) * RC + 2 * kk + 1) + tig];
             }
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
+            for (int j = 0; j < FN; j++) {
                 const int r = nc + 8 * j + gid;
                 br[j][0] = B[4 * swz(r * RC + 2 * kk) + tig];
                 br[j][1] = B[4 * swz(r * RC + 2 * kk + 1) + tig];
@@ -133,13 +139,13 @@ extern "C" __global__ void __launch_bounds__(128) fv_conv(const u16* __restrict_
 #pragma unroll
             for (int i = 0; i < 2; i++)
 #pragma unroll
-                for (int j = 0; j < 4; j++) mma_f16(a[i][j], ar[i][0], ar[i][1], ar[i][2], ar[i][3], br[j][0], br[j][1]);
+                for (int j = 0; j < FN; j++) mma_f16(a[i][j], ar[i][0], ar[i][1], ar[i][2], ar[i][3], br[j][0], br[j][1]);
         }
     }
 #pragma unroll
     for (int i = 0; i < 2; i++)
 #pragma unroll
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < FN; j++)
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 const int p = p0 + mr + 16 * i + gid + 8 * (e >> 1), n = n0 + nc + 8 * j + 2 * tig + (e & 1);

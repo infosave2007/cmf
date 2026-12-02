@@ -572,6 +572,7 @@ impl Upscaler {
         let mut dec = VaeDecoder::from_cmf(model)?;
         dec.scaling_factor = VAE_SCALE;
         dec.shift_factor = 0.0;
+        dec.keep = true;
         let rope = dit.rope(LATENT / 2, LATENT / 2);
         Ok(Upscaler { dit, enc, dec, rope, dev: None })
     }

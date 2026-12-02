@@ -815,6 +815,8 @@ pub struct VaeDecoder {
     pub latent_channels: usize,
     pub scaling_factor: f32,
     pub shift_factor: f32,
+    /// `VaeChainArgs::keep`
+    pub keep: bool,
     /// Process-unique id of this loaded decoder (`VaeChainArgs::key`).
     uid: u64,
 }
@@ -892,6 +894,9 @@ pub struct VaeChainArgs<'a> {
     pub latent_channels: usize,
     pub scaling_factor: f32,
     pub shift_factor: f32,
+    /// The chain runs again and again (a tiled upscale): a backend keeps its
+    /// buffers and its recorded program between the calls.
+    pub keep: bool,
 }
 
 impl Conv2d {
@@ -968,6 +973,7 @@ impl VaeDecoder {
             latent_channels: self.latent_channels,
             scaling_factor: self.scaling_factor,
             shift_factor: self.shift_factor,
+            keep: self.keep,
         }
     }
 
@@ -1035,6 +1041,7 @@ impl VaeDecoder {
             latent_channels: cfg["latent_channels"].as_u64().unwrap_or(16) as usize,
             scaling_factor: cfg["scaling_factor"].as_f64().unwrap_or(1.0) as f32,
             shift_factor: cfg["shift_factor"].as_f64().unwrap_or(0.0) as f32,
+            keep: false,
             uid: VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
@@ -1157,6 +1164,7 @@ impl VaeEncoder {
             latent_channels: self.conv_in.ic,
             scaling_factor: 1.0,
             shift_factor: 0.0,
+            keep: true,
         }
     }
 
@@ -1512,6 +1520,7 @@ mod tests {
             latent_channels: 16,
             scaling_factor: 1.0,
             shift_factor: 0.0,
+            keep: true,
             uid: uid(),
         };
         let z = rnd(&mut s, 16 * 16 * 16, 1.0);
@@ -1557,6 +1566,7 @@ mod tests {
             latent_channels: 16,
             scaling_factor: 1.0,
             shift_factor: 0.0,
+            keep: false,
             uid: VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         let z = rnd(&mut s, 16 * 16 * 16, 1.0);

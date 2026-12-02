@@ -632,6 +632,9 @@ pub(crate) fn release() {
     if let Ok(mut g) = ZVAE.lock() {
         g.clear();
     }
+    if let Ok(mut g) = ZVBUF.lock() {
+        *g = None;
+    }
 }
 
 /// Unmodulated context refiner on the device (s = 0, gate = 1).
@@ -4400,6 +4403,28 @@ fn vae_softmax(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
 }
 "#;
 
+const VAE_IN_SRC: &str = r#"
+struct IP { m: u32, mp: u32, c: u32, nch: u32 };
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
+@group(0) @binding(2) var<uniform> p: IP;
+// NCHW [nch][m] f32 → NHWC [mp][c] f16, zeros past nch and m.
+@compute @workgroup_size(256)
+fn vae_in(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let c2 = p.c / 2u;
+  let idx = gid.y * (nwg.x * 256u) + gid.x;
+  if (idx >= p.mp * c2) { return; }
+  let row = idx / c2;
+  let ch = (idx % c2) * 2u;
+  var v = vec2<f32>(0.0);
+  if (row < p.m) {
+    if (ch < p.nch) { v.x = x[ch * p.m + row]; }
+    if (ch + 1u < p.nch) { v.y = x[(ch + 1u) * p.m + row]; }
+  }
+  outp[idx] = pack2x16float(v);
+}
+"#;
+
 const VAE_OUT_SRC: &str = r#"
 struct OP { m: u32, ld: u32, nch: u32, _b: u32 };
 @group(0) @binding(0) var<storage, read> y: array<f32>;
@@ -4463,6 +4488,42 @@ struct VaeDev {
     ups: Vec<(Vec<VRes>, Option<VConv>)>,
     norm_out: VNorm,
     conv_out: VConv,
+    /// The recorded program of `VaeChainArgs::keep`, for the generation of
+    /// the shared buffers it was recorded against.
+    prog: Option<(u64, usize, usize, VProg)>,
+}
+
+/// A recorded run: the input planes' buffer, the dispatches and the output.
+struct VProg {
+    zbuf: wgpu::Buffer,
+    calls: ZCalls,
+    ob: wgpu::Buffer,
+    out_len: usize,
+}
+
+/// The largest tensors of a kept chain, shared by its encoder and decoder;
+/// the count of values and the generation (a program of an older one is
+/// recorded anew).
+static ZVBUF: Mutex<Option<(usize, u64, VBufs)>> = Mutex::new(None);
+
+/// The shared buffers of `elems` values, grown when they are smaller.
+fn shared_bufs(c: &Ctx, elems: usize) -> Option<(u64, VBufs)> {
+    let mut g = ZVBUF.lock().ok()?;
+    if g.as_ref().is_none_or(|b| b.0 < elems) {
+        let generation = g.as_ref().map_or(1, |b| b.1 + 1);
+        *g = None;
+        *g = Some((elems, generation, vbufs(c, elems)));
+    }
+    g.as_ref().map(|b| (b.1, b.2.clone()))
+}
+
+fn vbufs(c: &Ctx, elems: usize) -> VBufs {
+    VBufs {
+        x: sbuf(c, (elems * 4) as u64, "zv_x"),
+        h: sbuf(c, (elems * 4) as u64, "zv_h"),
+        s: sbuf(c, (elems * 4) as u64, "zv_s"),
+        xn: sbuf(c, (elems * 2) as u64, "zv_xn"),
+    }
 }
 
 /// The last two autoencoder halves used (a tiled upscale alternates its
@@ -4470,7 +4531,7 @@ struct VaeDev {
 static ZVAE: Mutex<Vec<VaeDev>> = Mutex::new(Vec::new());
 
 /// The device half of `a`, built when it is not held.
-fn vae_dev<'g>(g: &'g mut Vec<VaeDev>, c: &Ctx, a: &crate::vae::VaeChainArgs) -> Option<&'g VaeDev> {
+fn vae_dev<'g>(g: &'g mut Vec<VaeDev>, c: &Ctx, a: &crate::vae::VaeChainArgs) -> Option<&'g mut VaeDev> {
     match g.iter().position(|v| v.key == a.key) {
         Some(i) => {
             let v = g.remove(i);
@@ -4483,7 +4544,7 @@ fn vae_dev<'g>(g: &'g mut Vec<VaeDev>, c: &Ctx, a: &crate::vae::VaeChainArgs) ->
             g.push(VaeDev::build(c, a)?);
         }
     }
-    g.last()
+    g.last_mut()
 }
 
 fn vconv(c: &Ctx, r: &crate::vae::VaeConvRef) -> Option<VConv> {
@@ -4584,6 +4645,7 @@ impl VaeDev {
             ups: a.ups.iter().map(side).collect::<Option<Vec<_>>>()?,
             norm_out: vnorm(c, &a.norm_out),
             conv_out: vconv(c, &a.conv_out)?,
+            prog: None,
         })
     }
 }
@@ -4693,6 +4755,7 @@ impl VRec<'_> {
 }
 
 /// Activation buffers of one decode (NHWC, rows padded to 128).
+#[derive(Clone)]
 struct VBufs {
     x: wgpu::Buffer,
     h: wgpu::Buffer,
@@ -4752,7 +4815,7 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
     let t0 = std::time::Instant::now();
     // Walk the shapes once: the largest NHWC tensor sizes every buffer.
     let (mut hh, mut ww) = (h0, w0);
-    let mut elems = mp_of(h0 * w0) * v.conv_in.cout_p;
+    let mut elems = mp_of(h0 * w0) * v.conv_in.cout_p.max(v.conv_in.cin_p);
     for (res, dn) in &v.downs {
         for r in res {
             elems = elems.max(mp_of(hh * ww) * r.c1.cin_p.max(r.c1.cout_p));
@@ -4786,12 +4849,22 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
         prof(&format!("vae declined: {} MB tensor over the {} MB binding limit", elems * 4 >> 20, maxb >> 20), t0);
         return None;
     }
-    let bufs = VBufs {
-        x: sbuf(c, (elems * 4) as u64, "zv_x"),
-        h: sbuf(c, (elems * 4) as u64, "zv_h"),
-        s: sbuf(c, (elems * 4) as u64, "zv_s"),
-        xn: sbuf(c, (elems * 2) as u64, "zv_xn"),
+    let (generation, bufs) = match a.keep {
+        true => shared_bufs(c, elems)?,
+        false => (0, vbufs(c, elems)),
     };
+    if a.keep
+        && let Some((pg, ph, pw, p)) = &v.prog
+        && *pg == generation
+        && (*ph, *pw) == (h0, w0)
+    {
+        c.queue.write_buffer(&p.zbuf, 0, bytemuck::cast_slice(&z[..lc * h0 * w0]));
+        p.calls.run()?;
+        let raw = read_bytes(c, &p.ob, (p.out_len * 4) as u64)?;
+        out[..p.out_len].copy_from_slice(bytemuck::cast_slice(&raw));
+        prof("vae kept program", t0);
+        return Some(());
+    }
     let nchunk_max = (elems / 128).div_ceil(GN_ROWS) + 1;
     let mut r = VRec {
         c,
@@ -4801,18 +4874,14 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
         part: sbuf(c, (512 * nchunk_max * 4) as u64, "zv_part"),
         nchunk_max,
     };
-    // conv_in input: NHWC f16 with the channels padded to cin_p.
+    // conv_in input: the planes, as NHWC f16 with the channels padded to cin_p.
     let cin0 = v.conv_in.cin_p;
     let (m0, mp0) = (h0 * w0, mp_of(h0 * w0));
-    let mut zin = vec![0u16; mp0 * cin0];
-    for ch in 0..lc {
-        for p in 0..m0 {
-            zin[p * cin0 + ch] = cortiq_core::quant::f32_to_f16(z[ch * m0 + p]);
-        }
-    }
-    let zbuf = sbuf_init(c, bytemuck::cast_slice(&zin), "zv_z");
+    let zbuf = sbuf_init(c, bytemuck::cast_slice(&z[..lc * m0]), "zv_z");
+    let u = ubuf(c, &[m0 as u32, mp0 as u32, cin0 as u32, lc as u32]);
+    r.k("zv_in", VAE_IN_SRC, "vae_in", &[&zbuf, &bufs.xn, &u], grid1(mp0 * cin0 / 2))?;
     vae_at("conv_in");
-    r.conv(&v.conv_in, &zbuf, h0, w0, VSAME, &bufs.h)?;
+    r.conv(&v.conv_in, &bufs.xn, h0, w0, VSAME, &bufs.h)?;
     let mut ch = v.conv_in.cout_p;
     r.combine(&bufs.x, &bufs.h, &v.conv_in.bias, None, 2, mp0 * ch, ch)?;
     let (mut hh, mut ww) = (h0, w0);
@@ -4936,6 +5005,11 @@ fn vae_decode_dev(a: &crate::vae::VaeChainArgs, z: &[f32], h0: usize, w0: usize,
     vae_at("the readback");
     let raw = read_bytes(c, &ob, (oc * m * 4) as u64)?;
     out[..oc * m].copy_from_slice(bytemuck::cast_slice(&raw));
+    if a.keep {
+        let calls = std::mem::take(&mut r.calls);
+        drop(r);
+        v.prog = Some((generation, h0, w0, VProg { zbuf, calls, ob, out_len: oc * m }));
+    }
     prof("vae decode", t0);
     Some(())
 }

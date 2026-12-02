@@ -17,6 +17,8 @@ use crate::vae::{VaeChainArgs, VaeConvRef, VaeNormRef, VaeResnetRef};
 
 const FV_SRC: &str = include_str!("flux_vae.cu");
 const GN_EPS: f32 = 1e-6;
+/// Channels of one tile of the convolution kernel.
+const FV_TN: usize = 64;
 /// Pixels one block of the first GroupNorm pass sums.
 const GN_ROWS: usize = 1024;
 /// The bytes of one im2col panel or one chunk of attention scores.
@@ -25,7 +27,7 @@ const PANEL: usize = 256 << 20;
 #[derive(Clone, Copy)]
 pub(super) struct FvFuncs {
     /// The tensor-core convolution (cards from compute capability 8.0)
-    conv: Option<cs::CUfunction>,
+    conv: Option<(cs::CUfunction, usize)>,
     cols: cs::CUfunction,
     weights: cs::CUfunction,
     input: cs::CUfunction,
@@ -44,9 +46,10 @@ fn funcs(st: &mut State, c: &Ctx) -> Res<FvFuncs> {
         return Ok(f);
     }
     let mma = !matches!(c.arch, None | Some("compute_70") | Some("compute_75")) && std::env::var("CMF_FLUX_VAE_CONV").as_deref() != Ok("gemm");
-    let module = compile(FV_SRC, if mma { vec!["-DMMA".into()] } else { Vec::new() }, c.arch)?;
+    let wide = std::env::var("CMF_FLUX_VAE_TN").ok().and_then(|v| v.parse().ok()).unwrap_or(FV_TN);
+    let module = compile(FV_SRC, if mma { vec!["-DMMA".into(), format!("-DTN={wide}")] } else { Vec::new() }, c.arch)?;
     let f = FvFuncs {
-        conv: if mma { Some(func(module, "fv_conv")?) } else { None },
+        conv: if mma { Some((func(module, "fv_conv")?, wide)) } else { None },
         cols: func(module, "fv_cols")?,
         weights: func(module, "fv_weights")?,
         input: func(module, "fv_in")?,
@@ -117,7 +120,7 @@ unsafe fn conv_kept(c: &Ctx, st: &mut State, f: &FvFuncs, key: u64, cv: &VaeConv
     if !(k == 1 && mode == SAME || k == 3) || wt.len() != co * ci * taps || bias.len() != co {
         return Err("a convolution of an unexpected shape".into());
     }
-    let (cip, cop) = (ci.next_multiple_of(16), co.next_multiple_of(64));
+    let (cip, cop) = (ci.next_multiple_of(16), co.next_multiple_of(128));
     let nw = cop * taps * cip;
     let id = (key, wt.as_ptr() as usize);
     let (tapsi, cii, coi) = (taps as i32, cip as i32, co as i32);
@@ -139,8 +142,8 @@ unsafe fn conv_kept(c: &Ctx, st: &mut State, f: &FvFuncs, key: u64, cv: &VaeConv
     };
     let bb = wh + (nw * 2) as u64;
     let (ohi, owi, hi, wi, acci) = (oh as i32, ow as i32, h as i32, w as i32, acc as i32);
-    if let Some(conv) = f.conv {
-        let grid = ((oh * ow).div_ceil(64) as u32, (cop / 64) as u32);
+    if let Some((conv, tn)) = f.conv {
+        let grid = ((oh * ow).div_ceil(64) as u32, co.div_ceil(tn) as u32);
         return unsafe { c.launch(conv, grid, 128, 0, kargs!(src, wh, bb, y, ohi, owi, hi, wi, cii, coi, tapsi, mode, acci)) };
     }
     let (p, kk) = (oh * ow, taps * cip);
