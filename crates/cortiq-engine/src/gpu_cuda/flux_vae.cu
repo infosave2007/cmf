@@ -29,6 +29,7 @@ __device__ __forceinline__ void cp16(void* s, const void* g) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(sa), "l"(g));
 }
 
+#ifdef MMA
 // A chunk of a stage lies at chunk ^ (chunk >> 3) & 7: the eight lanes of a
 // quarter-warp load (rows 4 chunks apart) hit eight bank groups.
 __device__ __forceinline__ int swz(int c) { return c ^ ((c >> 3) & 7); }
@@ -147,6 +148,38 @@ extern "C" __global__ void __launch_bounds__(128) fv_conv(const u16* __restrict_
                     *o = (acc ? *o : 0.0f) + a[i][j][e] + bias[n];
                 }
             }
+}
+
+#endif
+
+// The taps of pixels p0.. of the same convolution as rows cols f16 [np][taps · ci]
+// (cards without the kernel above multiply them with cuBLAS). A thread a value.
+extern "C" __global__ void fv_cols(const u16* __restrict__ X, u16* __restrict__ cols, int oh, int ow, int h, int w, int ci,
+                                   int taps, int mode, u32 p0, u32 total)
+{
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const u32 K = (u32)taps * ci, r = i / K, k = i - r * K, p = p0 + r;
+    const int tap = k / ci, c = k - tap * ci, oy = p / ow, ox = p - (u32)oy * ow;
+    int sy = oy, sx = ox;
+    bool in = true;
+    if (taps == 9) {
+        const int ky = tap / 3, kx = tap - 3 * ky;
+        if (mode == 2) {
+            sy = 2 * oy + ky;
+            sx = 2 * ox + kx;
+            in = sy < h && sx < w;
+        } else {
+            sy += ky - 1;
+            sx += kx - 1;
+            in = sy >= 0 && sx >= 0 && sy < oh && sx < ow;
+            if (mode == 1) {
+                sy >>= 1;
+                sx >>= 1;
+            }
+        }
+    }
+    cols[i] = in ? X[((size_t)sy * w + sx) * ci + c] : (u16)0;
 }
 
 // W f16 [co, padded][taps][cip] of weights [co][ci][taps], zero past co and ci.

@@ -24,7 +24,9 @@ const PANEL: usize = 256 << 20;
 
 #[derive(Clone, Copy)]
 pub(super) struct FvFuncs {
-    conv: cs::CUfunction,
+    /// The tensor-core convolution (cards from compute capability 8.0)
+    conv: Option<cs::CUfunction>,
+    cols: cs::CUfunction,
     weights: cs::CUfunction,
     input: cs::CUfunction,
     output: cs::CUfunction,
@@ -41,9 +43,11 @@ fn funcs(st: &mut State, c: &Ctx) -> Res<FvFuncs> {
     if let Some(f) = st.h3.flux_vae {
         return Ok(f);
     }
-    let module = compile(FV_SRC, Vec::new(), c.arch)?;
+    let mma = !matches!(c.arch, None | Some("compute_70") | Some("compute_75")) && std::env::var("CMF_FLUX_VAE_CONV").as_deref() != Ok("gemm");
+    let module = compile(FV_SRC, if mma { vec!["-DMMA".into()] } else { Vec::new() }, c.arch)?;
     let f = FvFuncs {
-        conv: func(module, "fv_conv")?,
+        conv: if mma { Some(func(module, "fv_conv")?) } else { None },
+        cols: func(module, "fv_cols")?,
         weights: func(module, "fv_weights")?,
         input: func(module, "fv_in")?,
         output: func(module, "fv_out")?,
@@ -135,8 +139,25 @@ unsafe fn conv_kept(c: &Ctx, st: &mut State, f: &FvFuncs, key: u64, cv: &VaeConv
     };
     let bb = wh + (nw * 2) as u64;
     let (ohi, owi, hi, wi, acci) = (oh as i32, ow as i32, h as i32, w as i32, acc as i32);
-    let grid = ((oh * ow).div_ceil(64) as u32, (cop / 64) as u32);
-    unsafe { c.launch(f.conv, grid, 128, 0, kargs!(src, wh, bb, y, ohi, owi, hi, wi, cii, coi, tapsi, mode, acci)) }
+    if let Some(conv) = f.conv {
+        let grid = ((oh * ow).div_ceil(64) as u32, (cop / 64) as u32);
+        return unsafe { c.launch(conv, grid, 128, 0, kargs!(src, wh, bb, y, ohi, owi, hi, wi, cii, coi, tapsi, mode, acci)) };
+    }
+    let (p, kk) = (oh * ow, taps * cip);
+    let chunk = ((16 << 20) / (kk * 2)).clamp(64, p.max(64));
+    let cols = st.h3.buf(c, "fv cols", chunk * kk * 2)?;
+    let mut p0 = 0usize;
+    while p0 < p {
+        let np = chunk.min(p - p0);
+        let (p0u, total) = (p0 as u32, (np * kk) as u32);
+        unsafe {
+            c.launch(f.cols, (total.div_ceil(256), 1), 256, 0, kargs!(src, cols, ohi, owi, hi, wi, cii, tapsi, mode, p0u, total))?;
+            c.gemm(true, false, co, np, kk, 1.0, wh, kk, cols, kk, if acc { 1.0 } else { 0.0 }, y + (p0 * co * 4) as u64, co, Gemm::Half)?;
+        }
+        p0 += np;
+    }
+    let total = (p * co) as u64;
+    unsafe { c.launch(f.bias_rows, (total.div_ceil(256) as u32, 1), 256, 0, kargs!(y, bb, coi, total)) }
 }
 
 /// `y` [co][oh·ow] (= or +=, `acc`) of a k×k same-padding convolution

@@ -3920,10 +3920,10 @@ enum Commands {
         /// The .cmf packed by `upscale-pack`
         #[arg(long)]
         model: String,
-        /// The picture (PNG, JPEG, WebP)
-        #[arg(long, default_value = "")]
-        input: String,
-        /// The result: .png or .jpg
+        /// The picture (PNG, JPEG, WebP); several run with one load
+        #[arg(long, num_args = 1..)]
+        input: Vec<String>,
+        /// The result, .png or .jpg; a directory when there are several pictures
         #[arg(long, default_value = "upscaled.png")]
         output: String,
         /// 1 (enhance at the same size), 2 or 4

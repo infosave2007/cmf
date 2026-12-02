@@ -158,7 +158,7 @@ pub(crate) fn pack(src: &Path, vae: Option<&Path>, quant: &str, out: &str) -> an
 /// `cortiq upscale`.
 pub(crate) struct UpscaleArgs {
     pub model: String,
-    pub input: String,
+    pub input: Vec<String>,
     pub output: String,
     pub scale: usize,
     pub creativity: usize,
@@ -169,28 +169,41 @@ pub(crate) struct UpscaleArgs {
 pub(crate) fn upscale(a: UpscaleArgs) -> anyhow::Result<()> {
     let model = std::sync::Arc::new(cortiq_core::CmfModel::open(&a.model).map_err(|e| anyhow!("{}: {e}", a.model))?);
     ensure!(cortiq_engine::ksr::is_ksr(&model), "{}: not an image upscaler (pack one with `cortiq upscale-pack`)", a.model);
+    ensure!(!a.input.is_empty(), "pass --input PICTURE (or several)");
     let t0 = std::time::Instant::now();
-    let img = cortiq_engine::media::read_rgb(Path::new(&a.input)).map_err(anyhow::Error::msg)?;
     let mut up = cortiq_engine::ksr::Upscaler::from_cmf(&model, cortiq_engine::pool::Pool::from_env()).map_err(anyhow::Error::msg)?;
     let load = t0.elapsed().as_secs_f64();
     let p = cortiq_engine::ksr::UpscaleParams { scale: a.scale, creativity: a.creativity, overlap: a.overlap };
-    let (out, tm) = up
-        .run(&img.data, img.height, img.width, &p, &mut |d, n| eprint!("\rupscale: tile {d}/{n}"))
-        .map_err(anyhow::Error::msg)?;
-    eprintln!();
-    let (h, w) = (img.height * a.scale, img.width * a.scale);
-    let t0 = std::time::Instant::now();
-    let frame = cortiq_engine::media::RgbFrame::new(w, h, out).map_err(anyhow::Error::msg)?;
-    let path = Path::new(&a.output);
-    cortiq_engine::media::save_png(path, &frame).map_err(anyhow::Error::msg)?;
     let device = if cortiq_engine::gpu::enabled_here() { cortiq_engine::gpu::backend_name() } else { "cpu".into() };
-    println!("{}: {}x{} -> {w}x{h}, {} tiles in {:.2} s ({device})", a.output, img.width, img.height, tm.tiles, tm.total);
-    if a.timings {
-        println!(
-            "{}",
-            serde_json::json!({"device": device, "tiles": tm.tiles, "load_s": load, "resize_s": tm.resize, "encode_s": tm.encode,
-                "step_s": tm.step, "decode_s": tm.decode, "blend_s": tm.blend, "total_s": tm.total, "save_s": t0.elapsed().as_secs_f64()})
-        );
+    if a.input.len() > 1 {
+        std::fs::create_dir_all(&a.output).with_context(|| a.output.clone())?;
+    }
+    for (i, input) in a.input.iter().enumerate() {
+        let out_path = match a.input.len() {
+            1 => PathBuf::from(&a.output),
+            _ => {
+                let stem = Path::new(input).file_stem().and_then(|s| s.to_str()).unwrap_or("picture");
+                Path::new(&a.output).join(format!("{stem}_x{}.png", a.scale))
+            }
+        };
+        let img = cortiq_engine::media::read_rgb(Path::new(input)).map_err(anyhow::Error::msg)?;
+        let (out, tm) = up
+            .run(&img.data, img.height, img.width, &p, &mut |d, n| eprint!("\rupscale: tile {d}/{n}"))
+            .map_err(anyhow::Error::msg)?;
+        eprintln!();
+        let (h, w) = (img.height * a.scale, img.width * a.scale);
+        let t0 = std::time::Instant::now();
+        let frame = cortiq_engine::media::RgbFrame::new(w, h, out).map_err(anyhow::Error::msg)?;
+        cortiq_engine::media::save_png(&out_path, &frame).map_err(anyhow::Error::msg)?;
+        println!("{}: {}x{} -> {w}x{h}, {} tiles in {:.2} s ({device})", out_path.display(), img.width, img.height, tm.tiles, tm.total);
+        if a.timings {
+            println!(
+                "{}",
+                serde_json::json!({"device": device, "pass": i, "tiles": tm.tiles, "load_s": load, "resize_s": tm.resize,
+                    "encode_s": tm.encode, "step_s": tm.step, "decode_s": tm.decode, "blend_s": tm.blend, "total_s": tm.total,
+                    "save_s": t0.elapsed().as_secs_f64()})
+            );
+        }
     }
     Ok(())
 }
