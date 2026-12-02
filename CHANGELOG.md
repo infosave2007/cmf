@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The engine builds again on targets that are neither x86-64 nor aarch64 (32-bit Android): the Kandinsky ImageSR host attention
+  called a vectorized softmax that only those two have. 0.9.25 has no armv7 Android library for that reason.
+
 ## [0.9.25] — 2026-12-02
 
 ### Added
