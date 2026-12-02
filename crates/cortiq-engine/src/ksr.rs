@@ -24,7 +24,8 @@
 
 use crate::dit::cmf_f32;
 use crate::pool::Pool;
-use crate::s2v::{Lin, Rows, freqs, gelu, layer_norm_row, pool_rows, rms_row, silu, softmax};
+use crate::attention::softmax_row;
+use crate::s2v::{Lin, Rows, freqs, gelu, layer_norm_row, pool_rows, rms_row, silu};
 use crate::vae::{VaeDecoder, VaeEncoder};
 use crate::zimage::host_gemm;
 use cortiq_core::CmfModel;
@@ -334,7 +335,7 @@ impl KsrDit {
                 pool_rows(pool, n, &|lo, hi| {
                     for r in lo..hi {
                         // SAFETY: disjoint rows.
-                        softmax(unsafe { sp.at(r * n, n) });
+                        softmax_row(unsafe { sp.at(r * n, n) });
                     }
                 });
                 host_gemm::gemm_nt(&sc, &vt, &mut oh, n, n, HEAD_DIM, pool);

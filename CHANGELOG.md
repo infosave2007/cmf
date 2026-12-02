@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The FLUX-class VAE on CUDA (Z-Image, Lumina-Image 2.0, MOSS-Image's decoder too) runs channels-last with a tensor-core
   convolution kernel that gathers its taps itself, instead of im2col and cuBLAS products; its weights stay on the card and its
   convolution inputs are f16. Cards without tensor cores of compute capability 8.0 keep a product path.
-- The host FLUX VAE uses the thread pool off macOS (its products were on one thread), and the host GEMM of the image models
-  has AVX-512 micro-tiles.
+- The host FLUX VAE uses the thread pool off macOS (its products were on one thread); its norms, residuals and layout changes run
+  across the cores.
 
 ## [0.9.24] — 2026-12-02
 

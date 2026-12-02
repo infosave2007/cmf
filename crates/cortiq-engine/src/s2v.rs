@@ -284,7 +284,7 @@ pub(crate) fn rms_row(v: &mut [f32], w: &[f32], eps: f64) {
     }
 }
 
-pub(crate) fn softmax(row: &mut [f32]) {
+fn softmax(row: &mut [f32]) {
     let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut den = 0f64;
     for r in row.iter_mut() {
