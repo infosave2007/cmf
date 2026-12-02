@@ -338,93 +338,82 @@ impl Conv2d {
         while t0 < th {
             let rows = band.min(th - t0);
             let nt = rows * tw;
-            // the input transform, a tile row a task
+            // the input transform, a tile row a task: the vertical pass over
+            // whole rows, then the horizontal one over six lanes at a time
             {
                 let vp = SharedPtr(v.as_mut_ptr());
-                par_for(rows, |tr| {
+                par_for(rows, |tr| wide(|| {
                     let ty = t0 + tr;
-                    for tx in 0..tw {
-                        let t = tr * tw + tx;
-                        for c in 0..ic {
-                            let plane = &x[c * h * w..(c + 1) * h * w];
-                            let mut d = [[0f32; 6]; 6];
-                            for (i, dr) in d.iter_mut().enumerate() {
-                                let sy = (ty * 4 + i) as isize - 1;
-                                if sy < 0 || sy >= h as isize {
-                                    continue;
-                                }
+                    // the padded rows of a channel and their vertical transform
+                    let pw = tw * 4 + 2;
+                    let mut pad = vec![0f32; 6 * pw];
+                    let mut e = vec![0f32; 6 * pw];
+                    for c in 0..ic {
+                        let plane = &x[c * h * w..(c + 1) * h * w];
+                        for (i, dst) in pad.chunks_mut(pw).enumerate() {
+                            let sy = (ty * 4 + i) as isize - 1;
+                            dst.fill(0.0);
+                            if sy >= 0 && sy < h as isize {
                                 let row = &plane[sy as usize * w..(sy as usize + 1) * w];
-                                let sx = (tx * 4) as isize - 1;
-                                if sx >= 0 && sx as usize + 6 <= w {
-                                    dr.copy_from_slice(&row[sx as usize..sx as usize + 6]);
-                                } else {
-                                    for (j, q) in dr.iter_mut().enumerate() {
-                                        let xx = sx + j as isize;
-                                        if xx >= 0 && xx < w as isize {
-                                            *q = row[xx as usize];
-                                        }
-                                    }
+                                let n = w.min(pw - 1);
+                                dst[1..1 + n].copy_from_slice(&row[..n]);
+                            }
+                        }
+                        wino_in_rows(&pad, &mut e, pw);
+                        for tx in 0..tw {
+                            let t = tr * tw + tx;
+                            let o = tx * 4;
+                            // the horizontal transform of the six rows side by side
+                            let mut d = [[0f32; 6]; 6];
+                            for (j, dj) in d.iter_mut().enumerate() {
+                                for (i, v) in dj.iter_mut().enumerate() {
+                                    *v = e[i * pw + o + j];
                                 }
                             }
-                            // rows, then columns
-                            let mut e = [[0f32; 6]; 6];
-                            for j in 0..6 {
-                                let col = wino_in([d[0][j], d[1][j], d[2][j], d[3][j], d[4][j], d[5][j]]);
-                                for i in 0..6 {
-                                    e[i][j] = col[i];
-                                }
-                            }
-                            for (i, er) in e.iter().enumerate() {
-                                for (j, val) in wino_in(*er).into_iter().enumerate() {
+                            for (j, col) in wino_lanes_in(&d).iter().enumerate() {
+                                for (i, val) in col.iter().enumerate() {
                                     // SAFETY: tile `t` belongs to this task alone.
-                                    unsafe { *vp.at((i * 6 + j) * nt * ic + t * ic + c) = val };
+                                    unsafe { *vp.at((i * 6 + j) * nt * ic + t * ic + c) = *val };
                                 }
                             }
                         }
                     }
-                });
+                }));
             }
             for f in 0..36 {
                 gemm(&v[f * nt * ic..(f + 1) * nt * ic], &u[f * oc * ic..(f + 1) * oc * ic], &mut m[f * nt * oc..(f + 1) * nt * oc], nt, ic, oc);
             }
-            // the output transform into the picture's rows
+            // the output transform into the picture's rows: the horizontal pass
+            // over six lanes, then the vertical one
             {
                 let op = SharedPtr(out.as_mut_ptr());
                 let mp = &m;
-                par_for(rows, |tr| {
+                par_for(rows, |tr| wide(|| {
                     let ty = t0 + tr;
                     for tx in 0..tw {
                         let t = tr * tw + tx;
+                        let (ow, ohh) = (w - tx * 4, h - ty * 4);
                         for o in 0..oc {
-                            let mut e = [[0f32; 6]; 6];
-                            for (i, er) in e.iter_mut().enumerate() {
-                                for (j, q) in er.iter_mut().enumerate() {
-                                    *q = mp[(i * 6 + j) * nt * oc + t * oc + o];
+                            // d[j][i]: the six columns j, each the rows i side by side
+                            let mut d = [[0f32; 6]; 6];
+                            for (j, dj) in d.iter_mut().enumerate() {
+                                for (i, v) in dj.iter_mut().enumerate() {
+                                    *v = mp[(i * 6 + j) * nt * oc + t * oc + o];
                                 }
                             }
-                            let mut a = [[0f32; 6]; 4];
-                            for j in 0..6 {
-                                let col = wino_out([e[0][j], e[1][j], e[2][j], e[3][j], e[4][j], e[5][j]]);
-                                for i in 0..4 {
-                                    a[i][j] = col[i];
-                                }
-                            }
-                            for (i, ar) in a.iter().enumerate() {
-                                let oy = ty * 4 + i;
-                                if oy >= h {
-                                    break;
-                                }
-                                for (j, val) in wino_out(*ar).into_iter().enumerate() {
-                                    let ox = tx * 4 + j;
-                                    if ox < w {
-                                        // SAFETY: tile rows write disjoint picture rows.
-                                        unsafe { *op.at(o * h * w + oy * w + ox) = val + self.b[o] };
-                                    }
+                            let a = wino_lanes_out(&d);
+                            let bias = self.b[o];
+                            // a[j][i]: output column j, row i of the six; the vertical pass
+                            for (j, aj) in a.iter().enumerate().take(ow.min(4)) {
+                                let v = wino_out(*aj);
+                                for (i, val) in v.iter().enumerate().take(ohh.min(4)) {
+                                    // SAFETY: tile rows write disjoint picture rows.
+                                    unsafe { *op.at(o * h * w + (ty * 4 + i) * w + tx * 4 + j) = val + bias };
                                 }
                             }
                         }
                     }
-                });
+                }));
             }
             t0 += rows;
         }
@@ -440,6 +429,72 @@ const WINO_G: [[f32; 3]; 6] = [
     [1.0 / 24.0, -1.0 / 12.0, 1.0 / 6.0],
     [0.0, 0.0, 1.0],
 ];
+
+/// `f` compiled for AVX2 and FMA where the CPU has them (x86's baseline is
+/// four lanes wide).
+#[inline(always)]
+fn wide<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn go<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: the features were just detected.
+            return unsafe { go(f) };
+        }
+    }
+    f()
+}
+
+/// The vertical input transform over six rows of `pw` values each.
+#[inline(always)]
+fn wino_in_rows(p: &[f32], e: &mut [f32], pw: usize) {
+    let (r0, rest) = p.split_at(pw);
+    let (r1, rest) = rest.split_at(pw);
+    let (r2, rest) = rest.split_at(pw);
+    let (r3, rest) = rest.split_at(pw);
+    let (r4, r5) = rest.split_at(pw);
+    let mut it = e.chunks_exact_mut(pw);
+    let mut rows: [&mut [f32]; 6] = std::array::from_fn(|_| it.next().unwrap());
+    let [o0, o1, o2, o3, o4, o5] = &mut rows;
+    for x in 0..pw {
+        let (d0, d1, d2, d3, d4, d5) = (r0[x], r1[x], r2[x], r3[x], r4[x], r5[x]);
+        o0[x] = 4.0 * d0 - 5.0 * d2 + d4;
+        o1[x] = -4.0 * d1 - 4.0 * d2 + d3 + d4;
+        o2[x] = 4.0 * d1 - 4.0 * d2 - d3 + d4;
+        o3[x] = -2.0 * d1 - d2 + 2.0 * d3 + d4;
+        o4[x] = 2.0 * d1 - d2 - 2.0 * d3 + d4;
+        o5[x] = 4.0 * d1 - 5.0 * d3 + d5;
+    }
+}
+
+/// `wino_in` over the first index with six lanes in the second.
+#[inline(always)]
+fn wino_lanes_in(d: &[[f32; 6]; 6]) -> [[f32; 6]; 6] {
+    let mut o = [[0f32; 6]; 6];
+    for i in 0..6 {
+        let r = wino_in([d[0][i], d[1][i], d[2][i], d[3][i], d[4][i], d[5][i]]);
+        for (j, v) in r.into_iter().enumerate() {
+            o[j][i] = v;
+        }
+    }
+    o
+}
+
+/// The output transform over the first index, six lanes in the second.
+#[inline(always)]
+fn wino_lanes_out(d: &[[f32; 6]; 6]) -> [[f32; 6]; 4] {
+    let mut o = [[0f32; 6]; 4];
+    for i in 0..6 {
+        let r = wino_out([d[0][i], d[1][i], d[2][i], d[3][i], d[4][i], d[5][i]]);
+        for (j, v) in r.into_iter().enumerate() {
+            o[j][i] = v;
+        }
+    }
+    o
+}
 
 #[inline(always)]
 fn wino_in(d: [f32; 6]) -> [f32; 6] {
@@ -511,7 +566,7 @@ impl GroupNorm {
         let hw = h * w;
         // A task per channel group's span; the sums run in f32 blocks of
         // 1024 added up in f64, so the loops vectorize.
-        par_chunks(x, per * hw, |gi, span| {
+        par_chunks(x, per * hw, |gi, span| wide(|| {
             let (mut sum, mut sq) = (0f64, 0f64);
             for c in span.chunks(1024) {
                 let (mut s, mut q) = ([0f32; 8], [0f32; 8]);
@@ -541,7 +596,7 @@ impl GroupNorm {
                     *v = (*v - m) * sw + sb;
                 }
             }
-        });
+        }));
     }
 }
 
@@ -553,9 +608,7 @@ fn silu(x: &mut [f32]) {
     std::thread::scope(|s| {
         for part in x.chunks_mut(chunk) {
             s.spawn(move || {
-                for v in part.iter_mut() {
-                    *v /= 1.0 + (-*v).exp();
-                }
+                crate::gigaam::ops::silu(part);
             });
         }
     });
@@ -564,15 +617,15 @@ fn silu(x: &mut [f32]) {
 /// Nearest-neighbour ×2 upsample, NCHW.
 fn upsample2x(x: &[f32], c: usize, h: usize, w: usize) -> Vec<f32> {
     let mut out = vec![0f32; c * 4 * h * w];
-    for ci in 0..c {
+    par_chunks(&mut out, 4 * h * w, |ci, dst| {
         let src = &x[ci * h * w..(ci + 1) * h * w];
-        let dst = &mut out[ci * 4 * h * w..(ci + 1) * 4 * h * w];
-        for y in 0..2 * h {
-            for xx in 0..2 * w {
-                dst[y * 2 * w + xx] = src[(y / 2) * w + xx / 2];
+        for (y, row) in dst.chunks_mut(2 * w).enumerate() {
+            let sr = &src[(y / 2) * w..(y / 2 + 1) * w];
+            for (xx, d) in row.iter_mut().enumerate() {
+                *d = sr[xx / 2];
             }
         }
-    }
+    });
     out
 }
 

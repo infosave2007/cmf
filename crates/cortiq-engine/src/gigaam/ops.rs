@@ -71,7 +71,7 @@ fn sigmoid_f(x: f32) -> f32 {
 macro_rules! simd_fn {
     ($(#[$doc:meta])* $name:ident, $body:ident, ($($arg:ident : $ty:ty),*)) => {
         $(#[$doc])*
-        pub(super) fn $name($($arg: $ty),*) {
+        pub(crate) fn $name($($arg: $ty),*) {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx2,fma")]

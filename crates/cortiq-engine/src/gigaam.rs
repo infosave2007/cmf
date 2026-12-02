@@ -22,7 +22,7 @@
 
 mod decode;
 pub(crate) mod int8;
-mod ops;
+pub(crate) mod ops;
 pub mod vad;
 
 use crate::pool::Pool;
