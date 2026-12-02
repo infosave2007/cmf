@@ -50,6 +50,9 @@ pub use flux_vae::{flux_vae_chain, qi21_vae_decode};
 #[path = "s2v.rs"]
 mod s2v;
 pub use s2v::s2v_prepare;
+#[path = "ksr.rs"]
+mod ksr;
+pub use ksr::ksr_prepare;
 #[path = "s2v_vae.rs"]
 mod s2v_vae;
 pub use s2v_vae::{s2v_vae_decode, s2v_vae_encode, s2v_vae_release};
@@ -172,6 +175,8 @@ pub(super) struct H3State {
     moss: Option<moss::MoFuncs>,
     /// The kernels of the FLUX-class VAE decoder chain (`flux_vae.rs`), once compiled.
     flux_vae: Option<flux_vae::FvFuncs>,
+    /// Its convolutions' weights on the card.
+    fv_weights: flux_vae::FvWeights,
     /// The kernels of the Qwen-Image-2.1 denoiser (`qi21.rs`), once compiled.
     q21_funcs: Option<qi21::Q21Funcs>,
     /// Its programs (a prompt's prefix cache), the most recently used last.
@@ -185,6 +190,8 @@ pub(super) struct H3State {
     pv: Option<primal::PvDev>,
     /// The kernels of the Kandinsky S2V denoiser (`s2v.rs`), once compiled.
     s2v_funcs: Option<s2v::S2Funcs>,
+    /// The kernels of the Kandinsky ImageSR chain (`ksr.rs`), once compiled.
+    ksr_funcs: Option<ksr::KsFuncs>,
     /// The kernels of the HunyuanVideo VAE decoder (`s2v_vae.rs`) and its weights.
     hv_funcs: Option<s2v_vae::HvFuncs>,
     hv: Option<s2v_vae::HvDev>,

@@ -152,11 +152,21 @@ impl Conv2d {
     /// at any image size.
     pub fn apply(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
         debug_assert_eq!(x.len(), self.ic * h * w);
+        self.apply_at(x, h, w, h, w, false)
+    }
+
+    /// Stride 2 over `x` `[ic, h, w]` with one zero row and column on the far
+    /// side (diffusers' `Downsample2D`, padding 0) → `[oc, h/2, w/2]`.
+    pub fn apply_down(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        self.apply_at(x, h, w, h / 2, w / 2, true)
+    }
+
+    fn apply_at(&self, x: &[f32], sh: usize, sw: usize, h: usize, w: usize, down: bool) -> Vec<f32> {
         // The im2col matrix the CPU path materializes is h·w·ic·k²·4
         // bytes — at 512×512 that is ≥2 GB per conv and IS the VAE
         // wall. Threshold: only ship to the GPU when the implicit
         // GEMM has real work (small early convs stay on the CPU).
-        if h * w * self.ic * self.oc >= 1 << 26 && crate::gpu::enabled_here() {
+        if !down && h * w * self.ic * self.oc >= 1 << 26 && crate::gpu::enabled_here() {
             let mut out = vec![0f32; self.oc * h * w];
             // MEASURED AND REJECTED, so opt-in (`CMF_VAE_CONV_COOP=1`):
             // im2col on the card plus an NT GEMM per pixel tile loses to
@@ -205,29 +215,37 @@ impl Conv2d {
             let rows = band.min(h - y0);
             let hw_band = rows * w;
             // im2col: row p of `cols` = the receptive field of output
-            // position p (zero-padded at the borders).
-            for (dy, colrow) in cols[..hw_band * ick2].chunks_mut(w * ick2).enumerate() {
-                let y = y0 + dy;
-                for (xx, patch) in colrow.chunks_mut(ick2).enumerate() {
-                    let mut i = 0;
-                    for c in 0..self.ic {
-                        let img = &x[c * h * w..(c + 1) * h * w];
-                        for ky in 0..self.k {
-                            let sy = y as isize + ky as isize - pad as isize;
-                            for kx in 0..self.k {
-                                let sx = xx as isize + kx as isize - pad as isize;
-                                patch[i] =
-                                    if sy >= 0 && sy < h as isize && sx >= 0 && sx < w as isize {
-                                        img[sy as usize * w + sx as usize]
-                                    } else {
-                                        0.0
-                                    };
-                                i += 1;
+            // position p (zero-padded at the borders), across the cores.
+            let nt = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let per = rows.div_ceil(nt).max(1);
+            let (ic, k) = (self.ic, self.k);
+            std::thread::scope(|s| {
+                for (t, part) in cols[..hw_band * ick2].chunks_mut(per * w * ick2).enumerate() {
+                    s.spawn(move || {
+                        for (dy, colrow) in part.chunks_mut(w * ick2).enumerate() {
+                            let y = y0 + t * per + dy;
+                            for (xx, patch) in colrow.chunks_mut(ick2).enumerate() {
+                                let mut i = 0;
+                                for c in 0..ic {
+                                    let img = &x[c * sh * sw..(c + 1) * sh * sw];
+                                    for ky in 0..k {
+                                        let sy = if down { (2 * y + ky) as isize } else { y as isize + ky as isize - pad as isize };
+                                        for kx in 0..k {
+                                            let sx = if down { (2 * xx + kx) as isize } else { xx as isize + kx as isize - pad as isize };
+                                            patch[i] = if sy >= 0 && sy < sh as isize && sx >= 0 && sx < sw as isize {
+                                                img[sy as usize * sw + sx as usize]
+                                            } else {
+                                                0.0
+                                            };
+                                            i += 1;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
+                    });
                 }
-            }
+            });
             crate::fcd_ops::gemm_nt(
                 &cols[..hw_band * ick2],
                 &self.w,
@@ -561,20 +579,24 @@ pub struct VaeUpRef<'a> {
     pub upsample: Option<VaeConvRef<'a>>,
 }
 
-/// The whole decoder as borrowed slices, in execution order:
-/// `conv_in → mid_res1 → mid_attn → mid_res2 → ups[0..] → norm_out+SiLU →
+/// The whole decoder (or encoder) as borrowed slices, in execution order:
+/// `conv_in → downs[0..] → mid_res1 → mid_attn → mid_res2 → ups[0..] → norm_out+SiLU →
 /// conv_out`. Consumed by `gpu::vae_decode_chain`; `key` is stable for the
 /// life of the `VaeDecoder`, so a backend caches its uploaded weights by it
 /// instead of fingerprinting every conv on every call.
 pub struct VaeChainArgs<'a> {
     pub key: u64,
     pub conv_in: VaeConvRef<'a>,
+    /// The encoder's blocks, run before the mid block (empty in a decoder):
+    /// the resnets, then the stride-2 convolution of `apply_down`.
+    pub downs: Vec<VaeUpRef<'a>>,
     pub mid_res1: VaeResnetRef<'a>,
     pub mid_attn: VaeAttnRef<'a>,
     pub mid_res2: VaeResnetRef<'a>,
     pub ups: Vec<VaeUpRef<'a>>,
     pub norm_out: VaeNormRef<'a>,
     pub conv_out: VaeConvRef<'a>,
+    /// Channels the chain reads: a decoder's latent, an encoder's picture.
     pub latent_channels: usize,
     pub scaling_factor: f32,
     pub shift_factor: f32,
@@ -614,33 +636,41 @@ impl ResnetBlock {
     }
 }
 
+impl AttnBlock {
+    fn chain_ref(&self) -> VaeAttnRef<'_> {
+        VaeAttnRef {
+            norm: self.norm.chain_ref(),
+            q: (&self.q.0, &self.q.1),
+            k: (&self.k.0, &self.k.1),
+            v: (&self.v.0, &self.v.1),
+            out: (&self.out.0, &self.out.1),
+            c: self.c,
+        }
+    }
+}
+
+impl UpBlock {
+    fn chain_ref(&self) -> VaeUpRef<'_> {
+        VaeUpRef {
+            resnets: self.resnets.iter().map(ResnetBlock::chain_ref).collect(),
+            upsample: self.upsample.as_ref().map(Conv2d::chain_ref),
+        }
+    }
+}
+
 static VAE_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl VaeDecoder {
     /// The borrowed device-chain view (see `VaeChainArgs`).
     pub fn chain_args(&self) -> VaeChainArgs<'_> {
-        let a = &self.mid_attn;
         VaeChainArgs {
             key: self.uid,
             conv_in: self.conv_in.chain_ref(),
+            downs: Vec::new(),
             mid_res1: self.mid_res1.chain_ref(),
-            mid_attn: VaeAttnRef {
-                norm: a.norm.chain_ref(),
-                q: (&a.q.0, &a.q.1),
-                k: (&a.k.0, &a.k.1),
-                v: (&a.v.0, &a.v.1),
-                out: (&a.out.0, &a.out.1),
-                c: a.c,
-            },
+            mid_attn: self.mid_attn.chain_ref(),
             mid_res2: self.mid_res2.chain_ref(),
-            ups: self
-                .ups
-                .iter()
-                .map(|u| VaeUpRef {
-                    resnets: u.resnets.iter().map(ResnetBlock::chain_ref).collect(),
-                    upsample: u.upsample.as_ref().map(Conv2d::chain_ref),
-                })
-                .collect(),
+            ups: self.ups.iter().map(UpBlock::chain_ref).collect(),
             norm_out: self.norm_out.chain_ref(),
             conv_out: self.conv_out.chain_ref(),
             latent_channels: self.latent_channels,
@@ -683,27 +713,7 @@ impl VaeDecoder {
     /// Load from a packaged imagegen .cmf (`vae.*` tensors, stored
     /// f16/f32, + `vae.config_json`).
     pub fn from_cmf(model: &cortiq_core::CmfModel) -> Result<Self, String> {
-        let cfg: serde_json::Value = serde_json::from_slice(
-            model
-                .tensor_bytes("vae.config_json")
-                .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("vae.config_json: {e}"))?;
-        let mut t = std::collections::HashMap::new();
-        for entry in model
-            .tensors
-            .iter()
-            .filter(|e| e.name.starts_with("vae.") && e.name != "vae.config_json")
-        {
-            let data = crate::dit::cmf_f32(model, &entry.name)?;
-            t.insert(
-                entry.name["vae.".len()..].to_string(),
-                StTensor {
-                    shape: entry.shape.clone(),
-                    data,
-                },
-            );
-        }
+        let (t, cfg) = cmf_vae_tensors(model, "vae.decoder.")?;
         Self::from_tensors(t, &cfg)
     }
 
@@ -711,82 +721,25 @@ impl VaeDecoder {
         t: std::collections::HashMap<String, StTensor>,
         cfg: &serde_json::Value,
     ) -> Result<Self, String> {
-        let groups = cfg["norm_num_groups"].as_u64().unwrap_or(32) as usize;
-        let get = |n: &str| -> Result<&StTensor, String> {
-            t.get(n).ok_or_else(|| format!("missing tensor {n}"))
-        };
-        let conv = |n: &str| -> Result<Conv2d, String> {
-            Ok(Conv2d::from(
-                get(&format!("{n}.weight"))?,
-                get(&format!("{n}.bias"))?,
-            ))
-        };
-        let gnorm = |n: &str| -> Result<GroupNorm, String> {
-            Ok(GroupNorm::from(
-                get(&format!("{n}.weight"))?,
-                get(&format!("{n}.bias"))?,
-                groups,
-            ))
-        };
-        let resnet = |n: &str| -> Result<ResnetBlock, String> {
-            Ok(ResnetBlock {
-                norm1: gnorm(&format!("{n}.norm1"))?,
-                conv1: conv(&format!("{n}.conv1"))?,
-                norm2: gnorm(&format!("{n}.norm2"))?,
-                conv2: conv(&format!("{n}.conv2"))?,
-                shortcut: if t.contains_key(&format!("{n}.conv_shortcut.weight")) {
-                    Some(conv(&format!("{n}.conv_shortcut"))?)
-                } else {
-                    None
-                },
-            })
-        };
-        // Attention projections are [c, c] linears (diffusers stores
-        // to_q/... as Linear weights).
-        let lin = |n: &str| -> Result<(Vec<f32>, Vec<f32>), String> {
-            Ok((
-                get(&format!("{n}.weight"))?.data.clone(),
-                get(&format!("{n}.bias"))?.data.clone(),
-            ))
-        };
-        let attn_c = get("decoder.mid_block.attentions.0.to_q.weight")?.shape[0];
-        let mid_attn = AttnBlock {
-            norm: gnorm("decoder.mid_block.attentions.0.group_norm")?,
-            q: lin("decoder.mid_block.attentions.0.to_q")?,
-            k: lin("decoder.mid_block.attentions.0.to_k")?,
-            v: lin("decoder.mid_block.attentions.0.to_v")?,
-            out: lin("decoder.mid_block.attentions.0.to_out.0")?,
-            c: attn_c,
-        };
+        let r = TensorReader { t: &t, groups: cfg["norm_num_groups"].as_u64().unwrap_or(32) as usize };
         let mut ups = Vec::new();
         for b in 0.. {
             if !t.contains_key(&format!("decoder.up_blocks.{b}.resnets.0.conv1.weight")) {
                 break;
             }
-            let mut resnets = Vec::new();
-            for r in 0.. {
-                let n = format!("decoder.up_blocks.{b}.resnets.{r}");
-                if !t.contains_key(&format!("{n}.conv1.weight")) {
-                    break;
-                }
-                resnets.push(resnet(&n)?);
-            }
-            let upsample =
-                if t.contains_key(&format!("decoder.up_blocks.{b}.upsamplers.0.conv.weight")) {
-                    Some(conv(&format!("decoder.up_blocks.{b}.upsamplers.0.conv"))?)
-                } else {
-                    None
-                };
-            ups.push(UpBlock { resnets, upsample });
+            ups.push(UpBlock {
+                resnets: r.resnets(&format!("decoder.up_blocks.{b}"))?,
+                upsample: r.opt_conv(&format!("decoder.up_blocks.{b}.upsamplers.0.conv"))?,
+            });
         }
         Ok(Self {
-            conv_in: conv("decoder.conv_in")?,
-            mid_res1: resnet("decoder.mid_block.resnets.0")?,
-            mid_attn,
-            mid_res2: resnet("decoder.mid_block.resnets.1")?,
+            conv_in: r.conv("decoder.conv_in")?,
+            mid_res1: r.resnet("decoder.mid_block.resnets.0")?,
+            mid_attn: r.attn("decoder.mid_block.attentions.0")?,
+            mid_res2: r.resnet("decoder.mid_block.resnets.1")?,
             ups,
-            norm_out: gnorm("decoder.conv_norm_out")?,
-            conv_out: conv("decoder.conv_out")?,
+            norm_out: r.gnorm("decoder.conv_norm_out")?,
+            conv_out: r.conv("decoder.conv_out")?,
             latent_channels: cfg["latent_channels"].as_u64().unwrap_or(16) as usize,
             scaling_factor: cfg["scaling_factor"].as_f64().unwrap_or(1.0) as f32,
             shift_factor: cfg["shift_factor"].as_f64().unwrap_or(0.0) as f32,
@@ -851,6 +804,167 @@ impl VaeDecoder {
         self.norm_out.apply(&mut x, h, w);
         silu(&mut x);
         stage!("conv_out", self.conv_out.apply(&x, h, w))
+    }
+}
+
+/// The encoder of the same autoencoder: `conv_in → down-blocks → mid(res,
+/// attn, res) → GroupNorm + SiLU → conv_out`, RGB `[3, H, W]` in [-1, 1] →
+/// the posterior's mean `[latent_channels, H/8, W/8]`, not scaled.
+pub struct VaeEncoder {
+    conv_in: Conv2d,
+    downs: Vec<UpBlock>,
+    mid_res1: ResnetBlock,
+    mid_attn: AttnBlock,
+    mid_res2: ResnetBlock,
+    norm_out: GroupNorm,
+    conv_out: Conv2d,
+    pub latent_channels: usize,
+    uid: u64,
+}
+
+impl VaeEncoder {
+    /// Load from a packaged .cmf holding `vae.encoder.*` + `vae.config_json`.
+    pub fn from_cmf(model: &cortiq_core::CmfModel) -> Result<Self, String> {
+        let (t, cfg) = cmf_vae_tensors(model, "vae.encoder.")?;
+        let r = TensorReader { t: &t, groups: cfg["norm_num_groups"].as_u64().unwrap_or(32) as usize };
+        let mut downs = Vec::new();
+        for b in 0.. {
+            if !t.contains_key(&format!("encoder.down_blocks.{b}.resnets.0.conv1.weight")) {
+                break;
+            }
+            downs.push(UpBlock {
+                resnets: r.resnets(&format!("encoder.down_blocks.{b}"))?,
+                upsample: r.opt_conv(&format!("encoder.down_blocks.{b}.downsamplers.0.conv"))?,
+            });
+        }
+        Ok(Self {
+            conv_in: r.conv("encoder.conv_in")?,
+            downs,
+            mid_res1: r.resnet("encoder.mid_block.resnets.0")?,
+            mid_attn: r.attn("encoder.mid_block.attentions.0")?,
+            mid_res2: r.resnet("encoder.mid_block.resnets.1")?,
+            norm_out: r.gnorm("encoder.conv_norm_out")?,
+            conv_out: r.conv("encoder.conv_out")?,
+            latent_channels: cfg["latent_channels"].as_u64().unwrap_or(16) as usize,
+            uid: VAE_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+
+    /// The borrowed device-chain view (see `VaeChainArgs`).
+    pub fn chain_args(&self) -> VaeChainArgs<'_> {
+        VaeChainArgs {
+            key: self.uid,
+            conv_in: self.conv_in.chain_ref(),
+            downs: self.downs.iter().map(UpBlock::chain_ref).collect(),
+            mid_res1: self.mid_res1.chain_ref(),
+            mid_attn: self.mid_attn.chain_ref(),
+            mid_res2: self.mid_res2.chain_ref(),
+            ups: Vec::new(),
+            norm_out: self.norm_out.chain_ref(),
+            conv_out: self.conv_out.chain_ref(),
+            latent_channels: self.conv_in.ic,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+        }
+    }
+
+    /// The posterior's mean of `x` `[3, H, W]` (H, W multiples of 8): the
+    /// device chain, or the host pass when the backend declines.
+    pub fn encode_fast(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let n = self.latent_channels * (h / 8) * (w / 8);
+        let mut out = vec![0f32; self.conv_out.oc * (h / 8) * (w / 8)];
+        if !(crate::gpu::enabled_here() && crate::gpu::vae_decode_chain(&self.chain_args(), x, h, w, &mut out)) {
+            out = self.encode(x, h, w);
+        }
+        out.truncate(n);
+        out
+    }
+
+    /// The host pass: mean and log-variance `[2·latent_channels, H/8, W/8]`.
+    pub fn encode(&self, x: &[f32], h: usize, w: usize) -> Vec<f32> {
+        let (mut h, mut w) = (h, w);
+        let mut x = self.conv_in.apply(x, h, w);
+        for d in &self.downs {
+            for r in &d.resnets {
+                x = r.apply(&x, h, w);
+            }
+            if let Some(c) = &d.upsample {
+                x = c.apply_down(&x, h, w);
+                h /= 2;
+                w /= 2;
+            }
+        }
+        x = self.mid_res1.apply(&x, h, w);
+        x = self.mid_attn.apply(&x, h, w);
+        x = self.mid_res2.apply(&x, h, w);
+        self.norm_out.apply(&mut x, h, w);
+        silu(&mut x);
+        self.conv_out.apply(&x, h, w)
+    }
+}
+
+/// The `vae.*` tensors whose name starts with `prefix`, keyed without
+/// `vae.`, and the configuration.
+fn cmf_vae_tensors(model: &cortiq_core::CmfModel, prefix: &str) -> Result<(std::collections::HashMap<String, StTensor>, serde_json::Value), String> {
+    let cfg = serde_json::from_slice(model.tensor_bytes("vae.config_json").map_err(|e| e.to_string())?)
+        .map_err(|e| format!("vae.config_json: {e}"))?;
+    let mut t = std::collections::HashMap::new();
+    for e in model.tensors.iter().filter(|e| e.name.starts_with(prefix) && e.name != "vae.config_json") {
+        let data = crate::dit::cmf_f32(model, &e.name)?;
+        t.insert(e.name["vae.".len()..].to_string(), StTensor { shape: e.shape.clone(), data });
+    }
+    Ok((t, cfg))
+}
+
+/// Reads the autoencoder's modules out of a tensor map.
+struct TensorReader<'a> {
+    t: &'a std::collections::HashMap<String, StTensor>,
+    groups: usize,
+}
+
+impl TensorReader<'_> {
+    fn get(&self, n: &str) -> Result<&StTensor, String> {
+        self.t.get(n).ok_or_else(|| format!("missing tensor {n}"))
+    }
+    fn conv(&self, n: &str) -> Result<Conv2d, String> {
+        Ok(Conv2d::from(self.get(&format!("{n}.weight"))?, self.get(&format!("{n}.bias"))?))
+    }
+    fn opt_conv(&self, n: &str) -> Result<Option<Conv2d>, String> {
+        if self.t.contains_key(&format!("{n}.weight")) { self.conv(n).map(Some) } else { Ok(None) }
+    }
+    fn gnorm(&self, n: &str) -> Result<GroupNorm, String> {
+        Ok(GroupNorm::from(self.get(&format!("{n}.weight"))?, self.get(&format!("{n}.bias"))?, self.groups))
+    }
+    fn resnet(&self, n: &str) -> Result<ResnetBlock, String> {
+        Ok(ResnetBlock {
+            norm1: self.gnorm(&format!("{n}.norm1"))?,
+            conv1: self.conv(&format!("{n}.conv1"))?,
+            norm2: self.gnorm(&format!("{n}.norm2"))?,
+            conv2: self.conv(&format!("{n}.conv2"))?,
+            shortcut: self.opt_conv(&format!("{n}.conv_shortcut"))?,
+        })
+    }
+    fn resnets(&self, n: &str) -> Result<Vec<ResnetBlock>, String> {
+        let mut v = Vec::new();
+        while self.t.contains_key(&format!("{n}.resnets.{}.conv1.weight", v.len())) {
+            v.push(self.resnet(&format!("{n}.resnets.{}", v.len()))?);
+        }
+        Ok(v)
+    }
+    /// Attention projections are [c, c] linears (diffusers stores to_q/...
+    /// as Linear weights).
+    fn attn(&self, n: &str) -> Result<AttnBlock, String> {
+        let lin = |m: &str| -> Result<(Vec<f32>, Vec<f32>), String> {
+            Ok((self.get(&format!("{n}.{m}.weight"))?.data.clone(), self.get(&format!("{n}.{m}.bias"))?.data.clone()))
+        };
+        Ok(AttnBlock {
+            norm: self.gnorm(&format!("{n}.group_norm"))?,
+            q: lin("to_q")?,
+            k: lin("to_k")?,
+            v: lin("to_v")?,
+            out: lin("to_out.0")?,
+            c: self.get(&format!("{n}.to_q.weight"))?.shape[0],
+        })
     }
 }
 

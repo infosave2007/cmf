@@ -287,7 +287,8 @@ extern "C" __global__ void vx_d2s(const float* __restrict__ y, float* __restrict
 
 // im2col of output positions p0.. of a k x k convolution with zero padding
 // k / 2 over x [c][h][w] (channel-major), on the nearest 2x upsample of x when
-// `up`: cols f16 [positions][c * k * k] in the weight's (channel, ky, kx)
+// `up` == 1, or of stride 2 with one zero row and column on the far side
+// under `up` == 2: cols f16 [positions][c * k * k] in the weight's (channel, ky, kx)
 // order. A thread a (position, channel).
 extern "C" __global__ void vx_im2col2d(const float* __restrict__ x, u16* __restrict__ cols, int c, int h, int w,
                                        int ow, int oh, int k, int up, u64 p0, u64 total)
@@ -301,11 +302,15 @@ extern "C" __global__ void vx_im2col2d(const float* __restrict__ x, u16* __restr
     u16* dst = cols + i * (size_t)c * k * k + (size_t)ch * k * k;
     const float* xc = x + (size_t)ch * h * w;
     for (int ky = 0; ky < k; ky++) {
-        const int sy = oy + ky - pad;
+        const int sy = up == 2 ? 2 * oy + ky : oy + ky - pad;
         for (int kx = 0; kx < k; kx++) {
-            const int sx = ox + kx - pad;
+            const int sx = up == 2 ? 2 * ox + kx : ox + kx - pad;
             float v = 0.0f;
-            if (sy >= 0 && sx >= 0 && sy < oh && sx < ow) v = xc[(size_t)(up ? sy >> 1 : sy) * w + (up ? sx >> 1 : sx)];
+            if (up == 2) {
+                if (sy < h && sx < w) v = xc[(size_t)sy * w + sx];
+            } else if (sy >= 0 && sx >= 0 && sy < oh && sx < ow) {
+                v = xc[(size_t)(up ? sy >> 1 : sy) * w + (up ? sx >> 1 : sx)];
+            }
             dst[ky * k + kx] = f2h_sat(v);
         }
     }
