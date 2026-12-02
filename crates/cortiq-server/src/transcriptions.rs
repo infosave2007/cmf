@@ -40,6 +40,7 @@ use cortiq_engine::gigaam::{self, Heads, Transcriber, Transcript};
 use cortiq_engine::pool::Pool;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 use tower_http::cors::CorsLayer;
 
 /// The largest upload taken (a multi-hour recording in a compressed container).
@@ -51,13 +52,14 @@ pub struct AsrState {
     /// local paths are accepted as the `file` of a JSON request
     pub local_media: bool,
     pool: Option<Arc<Pool>>,
-    /// one recording at a time: a transcription already uses every core or the whole card
-    gate: tokio::sync::Mutex<()>,
+    /// one recording at a time: a transcription already uses every core or the whole card, and
+    /// the pool and the device chains take one job in flight
+    gate: Arc<Mutex<()>>,
 }
 
 impl AsrState {
     pub fn new(tr: Transcriber, model_id: String, local_media: bool, pool: Option<Arc<Pool>>) -> Self {
-        Self { tr: Arc::new(tr), model_id, local_media, pool, gate: tokio::sync::Mutex::new(()) }
+        Self { tr: Arc::new(tr), model_id, local_media, pool, gate: Arc::new(Mutex::new(())) }
     }
 }
 
@@ -270,11 +272,23 @@ fn render(t: &Transcript, duration: f64, format: Format, words: bool) -> Respons
     }
 }
 
+/// Run `f` on a blocking thread as the gate's only job.
+///
+/// The turn belongs to the job, not to the handler that waits for it: a client that hangs up
+/// drops the handler, but the job runs on, and the next one may start only when it has ended.
+async fn run_alone<T: Send + 'static>(gate: &Arc<Mutex<()>>, f: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
+    let turn = gate.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        f()
+    })
+    .await
+}
+
 async fn transcriptions(State(st): State<Arc<AsrState>>, headers: HeaderMap, body: Bytes) -> Response {
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let _turn = st.gate.lock().await;
     let (tr, pool, local) = (st.tr.clone(), st.pool.clone(), st.local_media);
-    let work = tokio::task::spawn_blocking(move || -> Result<Response, (StatusCode, ApiError)> {
+    let work = run_alone(&st.gate, move || -> Result<Response, (StatusCode, ApiError)> {
         let req = parse_request(&content_type, &body, local).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         drop(body);
         let samples = gigaam::decode_audio(&req.audio).map_err(|e| (StatusCode::BAD_REQUEST, bad(format!("cannot decode the audio: {e}"), Some("file"))))?;
@@ -414,5 +428,39 @@ mod tests {
         };
         assert_eq!(subtitles(&t, false), "1\n00:00:00,200 --> 00:00:01,450\nПривет.\n\n2\n01:01:01,000 --> 01:01:02,500\nКак дела?\n\n");
         assert!(subtitles(&t, true).starts_with("WEBVTT\n\n00:00:00.200 --> 00:00:01.450\nПривет.\n\n"));
+    }
+
+    /// A client that hangs up drops the handler while its job runs on: the turn stays taken until the job ends.
+    #[tokio::test]
+    async fn an_abandoned_request_keeps_its_turn_until_its_job_ends() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate = Arc::new(Mutex::new(()));
+        let ended = Arc::new(AtomicBool::new(false));
+        let (started, is_started) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let handler = tokio::spawn({
+            let (gate, ended) = (gate.clone(), ended.clone());
+            async move {
+                run_alone(&gate, move || {
+                    started.send(()).unwrap();
+                    released.recv().unwrap();
+                    ended.store(true, Ordering::SeqCst);
+                })
+                .await
+            }
+        });
+        is_started.await.unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        assert!(gate.try_lock().is_err(), "the job still runs");
+        let next = tokio::spawn({
+            let (gate, ended) = (gate.clone(), ended.clone());
+            async move { run_alone(&gate, move || ended.load(Ordering::SeqCst)).await }
+        });
+        release.send(()).unwrap();
+        assert!(next.await.unwrap().unwrap(), "the next job started before the abandoned one ended");
+        // a job that panics gives its turn back
+        assert!(run_alone(&gate, || panic!("expected by this test")).await.unwrap_err().is_panic());
+        assert!(gate.try_lock().is_ok());
     }
 }

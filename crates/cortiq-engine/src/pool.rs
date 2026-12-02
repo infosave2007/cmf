@@ -116,6 +116,9 @@ struct Inner {
     /// One mailbox per worker, same order as `Pool::threads`.
     slots: Box<[Slot]>,
     shutdown: AtomicBool,
+    /// A ticket holder's share of the current job panicked (the caller
+    /// raises it again once the job has drained).
+    panicked: AtomicBool,
     /// Spin iterations before a worker parks (0 = park immediately).
     spin_budget: AtomicUsize,
     /// More threads (workers + caller) than CPUs this process may run
@@ -211,6 +214,7 @@ impl Pool {
                 })
                 .collect(),
             shutdown: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
             spin_budget: AtomicUsize::new(spin_budget),
             oversubscribed: n_workers + 1 > cpus,
             two_node: AtomicBool::new(false),
@@ -728,6 +732,11 @@ impl Pool {
     /// flight (this drains `remaining` before it returns), so the caller
     /// is the single writer of the descriptor, `remaining` and every
     /// `ticket`; workers without a ticket never touch any of them.
+    ///
+    /// A share that panics still ends the job: the caller drains
+    /// `remaining` first (the workers borrow its closure) and panics then,
+    /// and the pool takes the next job. Without that a dead worker left
+    /// `remaining` above 0 and every later caller waited forever.
     fn dispatch(&self, f: &(dyn Fn(usize, usize) + Sync), nw: usize) {
         let _tot = crate::cpuprof::time(crate::cpuprof::Slot::DispTotal);
         let mut _setup = crate::cpuprof::time(crate::cpuprof::Slot::DispSetup);
@@ -772,7 +781,7 @@ impl Pool {
         // The caller's share — the barrier costs nothing while there is
         // real work to do.
         let _work = crate::cpuprof::time(crate::cpuprof::Slot::DispWork);
-        f(nw, n);
+        let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(nw, n)));
         drop(_work);
 
         // Wait for the stragglers (bounded by one worker's chunk). When the
@@ -791,6 +800,14 @@ impl Pool {
         }
         drop(_wait);
         drop(_tot);
+        let worker_panicked = inner.panicked.load(Ordering::Relaxed);
+        if worker_panicked {
+            inner.panicked.store(false, Ordering::Relaxed);
+        }
+        if let Err(p) = own {
+            std::panic::resume_unwind(p);
+        }
+        assert!(!worker_panicked, "a pool worker panicked");
     }
 
     /// Run `f(row_start, row_end)` over `0..rows`, self-balancing.
@@ -1509,7 +1526,9 @@ fn worker_loop(inner: &Inner, idx: usize) {
         crate::gpu::set_current_device(dev);
         let _float_activations =
             float_activations.then(crate::qtensor::enter_float_activations_scope);
-        f(idx, n);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(idx, n))).is_err() {
+            inner.panicked.store(true, Ordering::Relaxed);
+        }
         inner.remaining.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -2010,6 +2029,34 @@ mod tests {
         }
         // 3 workers + the participating caller = 4 executions per run.
         assert_eq!(counter.load(Ordering::Relaxed), 400);
+    }
+
+    /// A share that panics, a worker's or the caller's own, reaches the caller as a panic
+    /// after every other share has ended, and the pool takes the next job.
+    #[test]
+    fn a_panicking_share_reaches_the_caller_and_leaves_the_pool_usable() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let pool = Pool::with_spin(3, 100);
+        for bad in [1usize, 3, 0] {
+            let ended = AtomicUsize::new(0);
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                pool.run(&|w, n| {
+                    assert_eq!(n, 4);
+                    if w == bad {
+                        panic!("expected by this test");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    ended.fetch_add(1, Ordering::SeqCst);
+                });
+            }));
+            assert!(r.is_err(), "share {bad}");
+            assert_eq!(ended.load(Ordering::SeqCst), 3, "share {bad}: the others ended first");
+            let sum = AtomicUsize::new(0);
+            pool.run_rows(1000, &|a, b| {
+                sum.fetch_add((a..b).sum::<usize>(), Ordering::Relaxed);
+            });
+            assert_eq!(sum.load(Ordering::Relaxed), 499_500, "after share {bad}");
+        }
     }
 
     #[test]

@@ -10,13 +10,18 @@
 //! * a recording over 30 s is cut by the file's voice-activity model and
 //!   the segments tile it in order; `--timestamps` gives word times inside
 //!   the recording;
-//! * the `ssl` revision (no recognition head) is refused.
+//! * the `ssl` revision (no recognition head) is refused;
+//! * `cortiq serve`: a request whose client hangs up mid-way runs to its end
+//!   before the next one starts, which answers as usual.
 //!
 //! CPU (`CMF_GPU=0`).
 
 use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn cortiq(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cortiq")).args(args).env("CMF_GPU", "0").env("RUST_LOG", "warn").output().expect("spawn cortiq")
@@ -365,4 +370,87 @@ fn ctc_and_rnnt_convert_and_transcribe() {
     let out = cortiq(&["convert", "--model", s(&ssl), "--output", s(&tmp.path().join("ssl.cmf")), "--quant", "q8_2f"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("no recognition head"));
+}
+
+/// `cortiq serve` of a model on a free loopback port, stopped when dropped.
+struct Server {
+    child: Child,
+    port: u16,
+}
+
+impl Server {
+    fn start(model: &Path) -> Self {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let child = Command::new(env!("CARGO_BIN_EXE_cortiq"))
+            .args(["serve", model.to_str().unwrap(), "--host", "127.0.0.1", "--port", &port.to_string()])
+            .envs([("CMF_GPU", "0"), ("CMF_THREADS", "4"), ("RUST_LOG", "warn")])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn cortiq serve");
+        let mut srv = Self { child, port };
+        let t0 = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if let Some(status) = srv.child.try_wait().unwrap() {
+                panic!("cortiq serve exited early ({status})");
+            }
+            assert!(t0.elapsed() < Duration::from_secs(120), "cortiq serve did not listen");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        srv
+    }
+
+    /// Send a recording for transcription; the open connection.
+    fn post(&self, wav: &[u8]) -> TcpStream {
+        let mut body = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n".to_vec();
+        body.extend_from_slice(wav);
+        body.extend_from_slice(b"\r\n--B--\r\n");
+        let mut c = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        write!(
+            c,
+            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        c.write_all(&body).unwrap();
+        c
+    }
+
+    /// The transcript of a recording.
+    fn transcript(&self, wav: &[u8]) -> Value {
+        let mut answer = String::new();
+        self.post(wav).read_to_string(&mut answer).expect("the server answers");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A client that hangs up leaves its transcription running; the next request waits for it to end, so
+/// the two never share the worker pool (issue 212: panics, a crash or a server that never answers).
+#[test]
+fn the_next_request_waits_for_an_abandoned_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, model, clip) = (tmp.path().join("src"), tmp.path().join("ctc.cmf"), tmp.path().join("a.wav"));
+    write_ctc(&src);
+    ok(&cortiq(&["convert", "--model", s(&src), "--output", s(&model), "--quant", "q8_2f"]));
+    write_wav(&clip, 20.0, 1);
+    let wav = std::fs::read(&clip).unwrap();
+    let srv = Server::start(&model);
+    srv.transcript(&wav);
+    let t0 = Instant::now();
+    let want = srv.transcript(&wav);
+    let took = t0.elapsed();
+    for part in [2, 3, 4, 6, 8] {
+        let abandoned = srv.post(&wav);
+        std::thread::sleep(took / part);
+        drop(abandoned);
+        assert_eq!(srv.transcript(&wav), want, "after a hang-up at 1/{part} of a request");
+    }
 }
