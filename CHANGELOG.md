@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.27] — 2026-12-03
+
 ### Added
 - The resident Embryo graph on CUDA takes an FFN intermediate of up to 2048 (1024 before, and on wgpu): the 340M
   (hidden 768, FFN 1536, f16) runs on the card. `CMF_EMBRYO_PROFILE=2` prints the time of each kernel.
@@ -43,6 +45,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt at 979 tok/s instead of 246 (`q4tp`: 878), and 16 384 tokens at 826 instead of 239; the card holds
   0.9 GB more at 16 384. Against a PyTorch forward on the file's own weights, top-1 stays 32/32 and the mean KL
   0.008. `CMF_MOEG_Q2=0` keeps the per-row loop and 32 positions.
+- Embryo (`cortiq_embryo`): faster CUDA kernels (decode graph replay, tensor-core prompt chunks;
+  `CMF_EMBRYO_CUDA_GRAPH=0` and `CMF_EMBRYO_CUDA_TC=0` turn them off) and Vulkan kernels; a native Metal resident graph,
+  now the default on Apple silicon instead of wgpu (`CMF_EMBRYO_METAL_SG=0` keeps the plain prompt kernel); f16
+  weights kept memory-mapped on the CPU with AVX-512 / AVX2+F16C and NEON kernels (`CMF_F16_MMAP=0` turns it off);
+  `CMF_EMBRYO_CUDA_F16=1` packs f32 overlaid skills as f16 for the device. Embryo-340M on an RTX 3060: decode 295 →
+  607 tok/s on CUDA, 44 → 385 on Vulkan; on an M4 the Metal graph reads a prompt 8.1× as fast as wgpu.
 - The resident Embryo graph on CUDA reads a prompt in chunks of up to 32 positions in one launch a kernel (the norms,
   projections, routing, FFN, and the anchors until their ring wraps; the recurrent kernels walk the positions inside the
   launch), also when the prompt continues a cached conversation. Logits are bit-identical to the per-position walk
