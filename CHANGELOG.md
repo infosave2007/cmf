@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (hidden 768, FFN 1536, f16) runs on the card. `CMF_EMBRYO_PROFILE=2` prints the time of each kernel.
 
 ### Changed
+- `cortiq loglik` on the device scorer (CUDA, wgpu): consecutive requests with one context and one-token
+  continuations — the answer letters of a multiple-choice question — share one forward, every letter read off the
+  same logits row (`Pipeline::score_ids_device_alts`). The scores are the ones a forward per request gives (1 140
+  MMLU requests: largest logprob difference 0, the same greedy flags); Aion-1.0-Instruct q8_2f on an L4 scored them
+  in 19.8 s instead of 113.5 s. `CMF_LOGLIK_GROUP=0` forwards each request.
 - The resident Embryo graph on CUDA reads a prompt in chunks of up to 32 positions in one launch a kernel (the norms,
   projections, routing, FFN, and the anchors until their ring wraps; the recurrent kernels walk the positions inside the
   launch), also when the prompt continues a cached conversation. Logits are bit-identical to the per-position walk

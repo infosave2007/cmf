@@ -26,7 +26,11 @@
 //! CUDA or wgpu batch graph (`Pipeline::score_ids_device`): the context as
 //! prompt chunks, the continuation rows in short verify windows whose final
 //! norm and lm_head run on the card; the host reads back only those rows'
-//! logits. `--scorer shared`: consecutive requests with the same context
+//! logits. Consecutive requests with one context and one-token
+//! continuations (the answer letters of a multiple-choice question) share
+//! one forward there: every letter is read off the same row, the scores a
+//! forward per request gives (`CMF_LOGLIK_GROUP=0` forwards each request).
+//! `--scorer shared`: consecutive requests with the same context
 //! tokens form a group; the context is forwarded once, the continuations
 //! are laid out as a token trie and walked depth-first with the host KV
 //! state rolled back between siblings — the walk of `probe-choice`,
@@ -288,6 +292,41 @@ pub fn score_device(p: &mut Pipeline, ctx: &[u32], cont: &[u32]) -> anyhow::Resu
     }))
 }
 
+/// A run of requests with one context whose continuations are one token
+/// each (the answer letters of a multiple-choice question) on one forward of
+/// the context: the scores of [`score_device`] request by request, read off
+/// the same row. `Ok(None)`: the device route does not take the pipeline.
+pub fn score_device_letters(p: &mut Pipeline, ctx: &[u32], conts: &[Vec<u32>]) -> anyhow::Result<Option<Vec<Scored>>> {
+    anyhow::ensure!(!conts.is_empty() && conts.iter().all(|c| c.len() == 1), "one-token continuations only");
+    let mut all = Vec::with_capacity(ctx.len() + 1);
+    all.extend_from_slice(ctx);
+    all.push(conts[0][0]);
+    let alts: Vec<u32> = conts[1..].iter().map(|c| c[0]).collect();
+    let Some((first, rest)) = p
+        .score_ids_device_alts(&all, ctx.len() - 1, &alts)
+        .map_err(|e| anyhow::anyhow!(e))?
+    else {
+        return Ok(None);
+    };
+    anyhow::ensure!(first.len() == 1, "the device scorer scored {} positions for a one-token continuation", first.len());
+    Ok(Some(
+        first
+            .iter()
+            .chain(&rest)
+            .map(|r| Scored {
+                logprob: r.logprob,
+                is_greedy: Some(r.greedy),
+            })
+            .collect(),
+    ))
+}
+
+/// One forward per context for one-token continuations on the device
+/// scorer; `CMF_LOGLIK_GROUP=0` scores every request on its own forward.
+fn group_letters() -> bool {
+    std::env::var("CMF_LOGLIK_GROUP").as_deref() != Ok("0")
+}
+
 /// Runs of consecutive equal contexts: `(start, end)` index ranges.
 pub fn context_groups(ctxs: &[Vec<u32>]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -391,7 +430,18 @@ pub fn cmd_loglik(a: LoglikArgs<'_>) -> anyhow::Result<()> {
     let mut last_report = 0usize;
     for &(s, e) in &groups {
         let mut scored: Vec<Scored> = Vec::with_capacity(e - s);
-        if scorer == "device" {
+        let letters = scorer == "device" && e - s > 1 && group_letters() && (s..e).all(|i| conts[i].len() == 1);
+        if letters {
+            match score_device_letters(&mut p, &ctxs[s], &conts[s..e])? {
+                Some(sc) => scored = sc,
+                None if s == 0 && a.scorer.trim().eq_ignore_ascii_case("auto") => {
+                    eprintln!("loglik: the batch graph declined this model; host trie walk");
+                    scorer = "shared".into();
+                    p.mark_graph_refused();
+                }
+                None => anyhow::bail!("request {s}: the device batch graph declined"),
+            }
+        } else if scorer == "device" {
             for i in s..e {
                 match score_device(&mut p, &ctxs[i], &conts[i])? {
                     Some(sc) => scored.push(sc),

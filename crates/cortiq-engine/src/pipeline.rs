@@ -1346,6 +1346,10 @@ pub struct TokenScore {
     pub greedy: bool,
 }
 
+/// The scored rows of [`Pipeline::score_ids_device_alts`] and its first
+/// row's scores against the alternative tokens.
+pub type ScoresWithAlts = (Vec<TokenScore>, Vec<TokenScore>);
+
 /// Rows a verify window of the device scorer carries: the CUDA hybrid
 /// arm's small path (`NMAX`), the widest window it runs with a head.
 pub const DEVICE_SCORE_ROWS: usize = 16;
@@ -14893,6 +14897,23 @@ impl Pipeline {
     /// scorer). Once a chunk has completed, the device owns the sequence:
     /// a later decline is an error, never a silent host fallback.
     pub fn score_ids_device(&mut self, ids: &[u32], start: usize) -> Result<Option<Vec<TokenScore>>, String> {
+        Ok(self.score_ids_device_alts(ids, start, &[])?.map(|(rows, _)| rows))
+    }
+
+    /// [`Self::score_ids_device`], with the first scored row (position
+    /// `start`, whose target is `ids[start + 1]`) also scored against each
+    /// token of `alts`: requests that share a context and differ in a
+    /// one-token continuation (the answer letter of a multiple-choice
+    /// question) read their scores off one forward of the context instead
+    /// of one each. The alternatives' scores are those a separate call with
+    /// that token as `ids[start + 1]` returns: the row depends on
+    /// `ids[..=start]` alone.
+    pub fn score_ids_device_alts(
+        &mut self,
+        ids: &[u32],
+        start: usize,
+        alts: &[u32],
+    ) -> Result<Option<ScoresWithAlts>, String> {
         let n = ids.len();
         if start + 1 >= n {
             return Err(format!("device scorer: start {start} leaves no target among {n} ids"));
@@ -14908,14 +14929,14 @@ impl Pipeline {
         }
         let lm_rows = self.weights.lm_head.rows();
         let vocab = self.vocab_size.min(lm_rows);
-        if let Some(&bad) = ids[start + 1..].iter().find(|&&t| t as usize >= vocab) {
+        if let Some(&bad) = ids[start + 1..].iter().chain(alts).find(|&&t| t as usize >= vocab) {
             return Err(format!("device scorer: target {bad} outside the head's {vocab} rows"));
         }
         self.nll_begin()?;
         let hs = self.hidden_size;
         let mut ran = false;
         // what a decline means: nothing on the device yet, or a broken sequence
-        let declined = |p: &mut Self, ran: bool, at: usize| -> Result<Option<Vec<TokenScore>>, String> {
+        let declined = |p: &mut Self, ran: bool, at: usize| -> Result<Option<ScoresWithAlts>, String> {
             p.nll_end();
             if ran {
                 Err(format!("device scorer: the batch graph declined at position {at} after earlier chunks ran"))
@@ -14952,6 +14973,7 @@ impl Pipeline {
             pos = end;
         }
         let mut out = Vec::with_capacity(n - 1 - start);
+        let mut alt_out = vec![TokenScore { logprob: 0.0, greedy: false }; alts.len()];
         let mut logits = Vec::new();
         while pos < n - 1 {
             let end = (pos + DEVICE_SCORE_ROWS).min(n - 1);
@@ -15004,9 +15026,13 @@ impl Pipeline {
             let (mu, cap) = (self.logit_multiplier, self.final_softcap);
             let mut rows: Vec<&mut [f32]> = logits.chunks_mut(lm_rows).take(w).map(|r| &mut r[..vocab]).collect();
             let mut scored = vec![TokenScore { logprob: 0.0, greedy: false }; w];
+            // the alternatives ride the row of position `start`, the first
+            // row of the first window
+            let mut alt_slot = (pos == start && !alts.is_empty()).then_some(&mut alt_out);
             std::thread::scope(|s| {
                 for (r, (lg, sc)) in rows.iter_mut().zip(scored.iter_mut()).enumerate() {
                     let target = ids[pos + r + 1] as usize;
+                    let alt_dst = if r == 0 { alt_slot.take() } else { None };
                     s.spawn(move || {
                         if let Some(mu) = mu {
                             lg.iter_mut().for_each(|v| *v *= mu);
@@ -15022,6 +15048,11 @@ impl Pipeline {
                         }
                         let lse = lg.iter().map(|&v| ((v - max) as f64).exp()).sum::<f64>().ln() + max as f64;
                         *sc = TokenScore { logprob: lg[target] as f64 - lse, greedy: top == target };
+                        if let Some(dst) = alt_dst {
+                            for (d, &a) in dst.iter_mut().zip(alts) {
+                                *d = TokenScore { logprob: lg[a as usize] as f64 - lse, greedy: top == a as usize };
+                            }
+                        }
                     });
                 }
             });
@@ -15029,7 +15060,7 @@ impl Pipeline {
             pos = end;
         }
         self.nll_end();
-        Ok(Some(out))
+        Ok(Some((out, alt_out)))
     }
 
     /// `CMF_STATE_TRACE`: per-layer magnitude of the recurrent record at
