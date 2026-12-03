@@ -1399,6 +1399,45 @@ fn route_mirror_bytes(layers: &[GraphLayer], rows: usize) -> usize {
         .sum()
 }
 
+/// Whether the sliding layers of a model's plan keep only their window of K/V
+/// rows on the card (`AttnL::win_mirror`): measured for Aion's 21 window
+/// layers, and for Flint's 35 (window 513), whose whole history took 71 % of
+/// the K/V for rows no query reads.
+fn win_mirror_arch(model: &CmfModel) -> bool {
+    matches!(model.header.arch.arch_name.as_str(), "aion_instruct" | "flint")
+}
+
+/// The K/V mirrors of a plain stack (full attention layers without a block
+/// route, beside fixed-state mixers): (bytes a position with a full layer's
+/// growth slack of an eighth, bytes of the sliding layers whose mirror keeps
+/// its window and a prompt chunk). f16 keys and values. None for a stack with
+/// MLA or block-routed layers, whose mirrors the plan counts by themselves.
+fn plain_mirror_bytes(layers: &[GraphLayer], nkv: usize, hd: usize, win: bool) -> Option<(usize, usize)> {
+    let (mut per, mut fixed) = (0usize, 0usize);
+    for l in layers {
+        match &l.attn {
+            GraphAttn::Full { geom, .. } => {
+                if geom.as_ref().is_some_and(|g| g.route.is_some()) {
+                    return None;
+                }
+                let (lnkv, lhd) = geom.as_ref().map_or((nkv, hd), |g| (g.nkv, g.hd));
+                let row = 2 * lnkv * lhd * 2;
+                match geom.as_ref().and_then(|g| g.window).filter(|&w| win && w > 0) {
+                    Some(w) => fixed += (w + 512) * row,
+                    None => per += row + row / 8,
+                }
+            }
+            GraphAttn::Mla { .. } => return None,
+            _ => {}
+        }
+    }
+    Some((per, fixed))
+}
+
+/// Positions the card must hold beside every weight before a plain stack's
+/// plan keeps them all there instead of spilling routed experts to the host.
+const WEIGHTS_FIRST_ROWS: usize = 8192;
+
 fn card_reserve() -> usize {
     if let Some(mb) = std::env::var("CMF_HYB_RESERVE_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         return mb << 20;
@@ -5139,6 +5178,38 @@ fn build(
                 }
             }
         }
+        // A plain stack whose weights would spill past the flat reserve: the
+        // weights come first when the card still holds the calls (a GiB), the
+        // K/V mirrors and a prompt chunk's scores (512 rows x heads x 4 B a
+        // position) of the context `CMF_MAX_SEQ` names, or with none named of
+        // `WEIGHTS_FIRST_ROWS` positions, beside them. Flint 1.1 q4tp on an
+        // L4: 0.8 GB of routed experts read over the bus decoded at 38 tok/s,
+        // every weight on the card at 93 (Vulkan 61), with room for about 10
+        // thousand positions — the spilled plan's reserve held about as many
+        // while the sliding layers kept their whole history. A longer
+        // `CMF_MAX_SEQ` keeps the reserve (the experts spill), as does
+        // `CMF_HYB_WEIGHTS_FIRST=0`.
+        if need > free.saturating_sub(reserve)
+            && std::env::var("CMF_HYB_RESERVE_MB").is_err()
+            && std::env::var("CMF_HYB_WEIGHTS_FIRST").as_deref() != Ok("0")
+            && dsa_mirror_bytes(layers) == 0
+            && !layers.iter().any(|l| l.engram.is_some())
+        {
+            if let Some((per, fixed)) = plain_mirror_bytes(layers, nkv, hd, win_mirror_arch(model)) {
+                let want = if std::env::var("CMF_MAX_SEQ").is_ok() { crate::gpu::context_cap(model) } else { WEIGHTS_FIRST_ROWS };
+                // what the plan added to the flat reserve (a later head's room)
+                let kept = reserve.saturating_sub(card_reserve()) + crate::gpu::plan_extra(uid) as usize;
+                let room = free.saturating_sub(need + kept + (1 << 30) + fixed);
+                let rows = room / (per + 512 * nh * 4).max(1);
+                if rows >= want {
+                    reserve = free - need;
+                    tracing::info!(
+                        "cuda hybrid: every weight on the card, room for about {rows} positions beside them \
+                         ({want} wanted); a longer CMF_MAX_SEQ spills routed experts to the host"
+                    );
+                }
+            }
+        }
         let dev_cap = need.min(free.saturating_sub(reserve));
         let spill = dev_cap < need && std::env::var("CMF_HYB_HOST_EXPERTS").as_deref() != Ok("0");
         let host_cap = need - dev_cap + (64 << 20);
@@ -5663,7 +5734,7 @@ fn build(
                     }
                     None => None,
                 };
-                Mix::Attn(AttnL { q: qm, k: km, v: vm, o: om, qn, kn, gated: *output_gate, late: *late_qk_norm, v_norm: geom.as_ref().is_some_and(|g| g.v_norm), bias, hg, window, sink, local, half: lhalf, nkv, hd, fx: lfx, ms_in, ms_out, dash, route, mla: None, vres, vd, nh, ogate: false, win_mirror: model.header.arch.arch_name == "aion_instruct" })
+                Mix::Attn(AttnL { q: qm, k: km, v: vm, o: om, qn, kn, gated: *output_gate, late: *late_qk_norm, v_norm: geom.as_ref().is_some_and(|g| g.v_norm), bias, hg, window, sink, local, half: lhalf, nkv, hd, fx: lfx, ms_in, ms_out, dash, route, mla: None, vres, vd, nh, ogate: false, win_mirror: win_mirror_arch(model) })
             }
             GraphAttn::Kda { q: qw, k: kw, v: vw, conv_q, conv_k, conv_v, f_a, f_b, dt_bias, a_log, b: bw, g_a, g_b, o_norm, out: ow, nh: knh, dk, dv, kk, lower_bound, .. } => {
                 let (knh, dk, dv, kk) = (*knh, *dk, *dv, *kk);

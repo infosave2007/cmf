@@ -10,8 +10,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - The resident Embryo graph on CUDA takes an FFN intermediate of up to 2048 (1024 before, and on wgpu): the 340M
   (hidden 768, FFN 1536, f16) runs on the card. `CMF_EMBRYO_PROFILE=2` prints the time of each kernel.
+- Recursive Flint 1.1 (`RecursiveSI/flint-v1.1`), a new post-training of the same base with the same architecture
+  and tensor catalogue: `cortiq convert --model RecursiveSI/flint-v1.1` reads the reviewed commit (db1fdc0f) instead
+  of the moving `main`, as `RecursiveSI/flint` now reads 2a247be0, and records the release (`source_model`,
+  `source_revision`) and the upstream sampling settings in the file.
+
+### Fixed
+- `cortiq repair-flint` and `cortiq flint-hybrid` knew only the first Flint release and would have stamped a Flint 1.1
+  file as `RecursiveSI/flint` at revision 2a247be0. They now keep the release the file records; a file written by a
+  Flint-aware converter that records neither a known repo id nor a known revision is refused instead of labelled.
+- `cortiq convert --quant q2tp` of a Flint repo put the shared expert's `gate_proj`/`up_proj` on q2tp (the converter's
+  q2tp rule for MoE gate/up has covered shared experts since August), unlike the released Flint q2tp profile, which
+  keeps the shared expert on q4tp: `repair-flint` refused such a file. A Flint shared expert now stays on q4tp.
+- CUDA: Flint's 35 sliding-window layers kept every K/V row of the history on the card, though no query reads past
+  their 513 positions (71 % of the K/V). They now keep their window, as Aion's do. On an L4, `flint-v1.1-q2tp`
+  after a 32 768-token prompt decodes at 58.5 tok/s instead of 38.7 (17.1 GB of the card instead of 19.6), and a
+  65 536-token prompt, which ran out of card memory and sent the whole run to the CPU, runs on the card (prefill
+  652 tok/s, decode 41.7). Logits are bit-identical.
 
 ### Changed
+- CUDA: a mixture-of-experts plan whose weights spill a little past the card's reserve (an eighth of the card, up to
+  3 GiB) keeps every weight on the card when the context `CMF_MAX_SEQ` names, or 8192 positions with none named,
+  still fits beside them (the calls' GiB, the K/V mirrors, a prompt chunk's scores); before, the routed experts past
+  the reserve were read over the bus on every token. `flint-v1.1-q4tp` on an L4 (0.8 GB had spilled) decodes at
+  90–93 tok/s instead of 38 (Vulkan: 60–63), 85.0 after a 4096-token prompt instead of 36, 80.9 after 8192
+  instead of 37. A longer `CMF_MAX_SEQ` keeps the reserve and spills the experts (after 16 384 tokens: 65.7 instead
+  of 35); `CMF_HYB_WEIGHTS_FIRST=0` turns the rule off. Logits are bit-identical.
 - The resident Embryo graph on CUDA reads a prompt in chunks of up to 32 positions in one launch a kernel (the norms,
   projections, routing, FFN, and the anchors until their ring wraps; the recurrent kernels walk the positions inside the
   launch), also when the prompt continues a cached conversation. Logits are bit-identical to the per-position walk

@@ -7,6 +7,11 @@
 //! unnecessary: this module validates the exact released tensor catalogue and
 //! atomically appends a corrected header.  The directory and every payload
 //! byte remain untouched.
+//!
+//! Flint 1.1 (RecursiveSI/flint-v1.1) is a new post-training of the same base:
+//! the architecture, catalogue and execution contract are identical and only
+//! the weights differ.  A file's release therefore lives in its provenance,
+//! and every rewrite here keeps it instead of stamping the first release.
 
 use anyhow::{Context, bail, ensure};
 use cortiq_core::{CmfHeader, CmfModel, LayerType, TensorDtype};
@@ -14,7 +19,26 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 
-const FLINT_SOURCE_REVISION: &str = "2a247be0c0aec895ccb0ac7ca92229ec6df37288";
+/// A reviewed Recursive Flint source release: the Hugging Face repo and the
+/// immutable commit a streamed `cortiq convert` reads it at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlintRelease {
+    pub(crate) repo: &'static str,
+    pub(crate) revision: &'static str,
+}
+
+/// Every release shares one catalogue; the first entry is the original one,
+/// the only release that existed when exports without Flint metadata were made.
+const FLINT_RELEASES: [FlintRelease; 2] = [
+    FlintRelease {
+        repo: "RecursiveSI/flint",
+        revision: "2a247be0c0aec895ccb0ac7ca92229ec6df37288",
+    },
+    FlintRelease {
+        repo: "RecursiveSI/flint-v1.1",
+        revision: "db1fdc0fbffecf3b1df4fa2b0d44b75e5237e469",
+    },
+];
 pub(crate) const FLINT_LAYERS: usize = 49;
 const FLINT_TENSORS: usize = 36_734;
 pub(crate) const FLINT_HIDDEN: usize = 2_048;
@@ -32,7 +56,7 @@ const FLINT_NO_ROPE: [usize; 14] = [0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 
 /// Recursive's release settings.  These belong in the artifact rather than
 /// only in its model card: `run` and `serve` consume `provenance.sampling`,
 /// while callers can still explicitly override any field per request.
-fn flint_sampling() -> Value {
+pub(crate) fn flint_sampling() -> Value {
     json!({
         "temperature": 1.0,
         "top_p": 0.95,
@@ -63,6 +87,7 @@ impl QuantProfile {
 #[derive(Clone, Debug)]
 struct RepairPlan {
     profile: QuantProfile,
+    release: FlintRelease,
     provenance: Value,
     already_current: bool,
 }
@@ -141,6 +166,78 @@ fn validate_flint_header(header: &CmfHeader) -> anyhow::Result<()> {
         "Flint must normalize its selected sigmoid routing scores"
     );
     Ok(())
+}
+
+/// The reviewed release whose Hugging Face repo id is `repo` (ids compare
+/// case-insensitively, as the Hub resolves them).
+pub(crate) fn release_for_repo(repo: &str) -> Option<FlintRelease> {
+    FLINT_RELEASES
+        .iter()
+        .copied()
+        .find(|release| release.repo.eq_ignore_ascii_case(repo))
+}
+
+fn release_names() -> String {
+    FLINT_RELEASES
+        .iter()
+        .map(|release| release.repo)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether the header already declares Flint's execution semantics, i.e. it
+/// was written by a converter that knows Flint (0.8.29 and later).
+fn has_flint_semantics(header: &CmfHeader) -> bool {
+    let arch = &header.arch;
+    arch.sliding_window.is_some()
+        || arch.no_rope_layers.is_some()
+        || arch.attention_sink
+        || arch.moe.as_ref().is_some_and(|moe| moe.router_sigmoid)
+}
+
+/// Which Flint release a CMF holds, from its provenance.  A recorded repo id
+/// or revision decides; a file with neither is accepted only as an export
+/// that predates Flint metadata, which can only be the original release.  A
+/// file written by a Flint-aware converter without either is refused rather
+/// than labelled with a guessed release.
+fn release_of(header: &CmfHeader) -> anyhow::Result<FlintRelease> {
+    let provenance = header.provenance.as_ref().and_then(Value::as_object);
+    let field = |key: &str| {
+        provenance
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_str)
+    };
+    let revision = field("source_revision");
+    if let Some(release) = field("source_model").and_then(release_for_repo) {
+        if let Some(revision) = revision {
+            ensure!(
+                revision == release.revision,
+                "CMF records {} at revision {revision}, not the reviewed revision {}",
+                release.repo,
+                release.revision
+            );
+        }
+        return Ok(release);
+    }
+    if let Some(revision) = revision {
+        return FLINT_RELEASES
+            .iter()
+            .copied()
+            .find(|release| release.revision == revision)
+            .with_context(|| {
+                format!(
+                    "Flint source revision {revision} is not a reviewed release of {}",
+                    release_names()
+                )
+            });
+    }
+    ensure!(
+        !has_flint_semantics(header),
+        "cannot tell which Flint release this CMF holds: its provenance names neither {} \
+         nor a reviewed revision; convert from the Hugging Face repo id",
+        release_names()
+    );
+    Ok(FLINT_RELEASES[0])
 }
 
 pub(crate) fn expert_name(li: usize, expert: usize, leaf: &str) -> String {
@@ -357,13 +454,17 @@ fn profile_from_layer_dtypes(layer_dtypes: &[TensorDtype]) -> anyhow::Result<Qua
     }
 }
 
-fn repaired_provenance(old: Option<&Value>, profile: QuantProfile) -> anyhow::Result<Value> {
+fn repaired_provenance(
+    old: Option<&Value>,
+    profile: QuantProfile,
+    release: FlintRelease,
+) -> anyhow::Result<Value> {
     let mut provenance = old.cloned().unwrap_or_else(|| json!({}));
     let object = provenance
         .as_object_mut()
         .context("Flint provenance must be a JSON object when present")?;
-    object.insert("source_model".into(), json!("RecursiveSI/flint"));
-    object.insert("source_revision".into(), json!(FLINT_SOURCE_REVISION));
+    object.insert("source_model".into(), json!(release.repo));
+    object.insert("source_revision".into(), json!(release.revision));
     object.insert("weight_quant".into(), json!(profile.name()));
     object.insert("sampling".into(), flint_sampling());
     object.insert(
@@ -371,7 +472,7 @@ fn repaired_provenance(old: Option<&Value>, profile: QuantProfile) -> anyhow::Re
         json!({
             "kind": "header-only",
             "reason": "restore sliding-window, no-RoPE, learned-sink, and sigmoid-router metadata",
-            "source_revision": FLINT_SOURCE_REVISION,
+            "source_revision": release.revision,
             "tensor_payloads": "unchanged",
         }),
     );
@@ -383,13 +484,16 @@ fn has_current_metadata(header: &CmfHeader, profile: QuantProfile) -> bool {
     let Some(moe) = arch.moe.as_ref() else {
         return false;
     };
+    let Ok(release) = release_of(header) else {
+        return false;
+    };
     let provenance_ok = header
         .provenance
         .as_ref()
         .and_then(Value::as_object)
         .is_some_and(|p| {
-            p.get("source_model").and_then(Value::as_str) == Some("RecursiveSI/flint")
-                && p.get("source_revision").and_then(Value::as_str) == Some(FLINT_SOURCE_REVISION)
+            p.get("source_model").and_then(Value::as_str) == Some(release.repo)
+                && p.get("source_revision").and_then(Value::as_str) == Some(release.revision)
                 && p.get("weight_quant").and_then(Value::as_str) == Some(profile.name())
                 && p.get("sampling") == Some(&flint_sampling())
         });
@@ -418,9 +522,11 @@ fn apply_repair(header: &mut CmfHeader, provenance: &Value) {
 
 fn make_plan(model: &CmfModel) -> anyhow::Result<RepairPlan> {
     let profile = inspect_quant_profile(model)?;
+    let release = release_of(&model.header)?;
     Ok(RepairPlan {
         profile,
-        provenance: repaired_provenance(model.header.provenance.as_ref(), profile)?,
+        release,
+        provenance: repaired_provenance(model.header.provenance.as_ref(), profile, release)?,
         already_current: has_current_metadata(&model.header, profile),
     })
 }
@@ -451,7 +557,8 @@ pub(crate) fn repaired_flint_header(
     profile: QuantProfile,
 ) -> anyhow::Result<CmfHeader> {
     validate_flint_header(source)?;
-    let provenance = repaired_provenance(source.provenance.as_ref(), profile)?;
+    let release = release_of(source)?;
+    let provenance = repaired_provenance(source.provenance.as_ref(), profile, release)?;
     let mut header = source.clone();
     apply_repair(&mut header, &provenance);
     Ok(header)
@@ -482,15 +589,17 @@ pub fn cmd_repair_flint(model_path: &str, dry_run: bool) -> anyhow::Result<()> {
     let plan = make_plan(&model)?;
     if plan.already_current {
         println!(
-            "{}: Flint metadata is already current ({}) — no changes",
+            "{}: Flint metadata is already current ({}, {}) — no changes",
             path.display(),
+            plan.release.repo,
             plan.profile.name()
         );
         return Ok(());
     }
     println!(
-        "{}: verified Recursive Flint catalogue; profile {}; restoring window={}, 14 no-RoPE layers, 49 learned sinks, and sigmoid top-6 routing",
+        "{}: verified Recursive Flint catalogue ({}); profile {}; restoring window={}, 14 no-RoPE layers, 49 learned sinks, and sigmoid top-6 routing",
         path.display(),
+        plan.release.repo,
         plan.profile.name(),
         FLINT_WINDOW
     );
@@ -650,8 +759,10 @@ mod tests {
     fn repair_sets_the_four_execution_semantics_and_corrects_provenance() {
         let mut header = old_header();
         validate_flint_header(&header).unwrap();
+        let release = release_of(&header).unwrap();
+        assert_eq!(release, FLINT_RELEASES[0], "a pre-metadata export is the first release");
         let provenance =
-            repaired_provenance(header.provenance.as_ref(), QuantProfile::Q2tp).unwrap();
+            repaired_provenance(header.provenance.as_ref(), QuantProfile::Q2tp, release).unwrap();
         apply_repair(&mut header, &provenance);
         assert_eq!(header.arch.sliding_window, Some(FLINT_WINDOW));
         assert_eq!(header.arch.no_rope_layers, Some(expected_no_rope()));
@@ -663,11 +774,80 @@ mod tests {
         );
         assert_eq!(
             header.provenance.as_ref().unwrap()["source_revision"],
-            json!(FLINT_SOURCE_REVISION)
+            json!("2a247be0c0aec895ccb0ac7ca92229ec6df37288")
         );
         assert_eq!(
             header.provenance.as_ref().unwrap()["sampling"],
             flint_sampling()
         );
+        assert!(has_current_metadata(&header, QuantProfile::Q2tp));
+    }
+
+    /// A header as the Flint-aware converter writes it for `release`.
+    fn converted_header(provenance: Value) -> CmfHeader {
+        let mut header = old_header();
+        let release = FLINT_RELEASES[0];
+        let repaired = repaired_provenance(None, QuantProfile::Q4tp, release).unwrap();
+        apply_repair(&mut header, &repaired);
+        header.provenance = Some(provenance);
+        header
+    }
+
+    #[test]
+    fn a_flint_1_1_file_keeps_its_release_through_repair() {
+        let v11 = FLINT_RELEASES[1];
+        assert_eq!(release_for_repo("recursivesi/FLINT-V1.1"), Some(v11));
+        assert_eq!(release_for_repo("RecursiveSI/flint-v1.2"), None);
+        let header = converted_header(json!({
+            "tool": "cortiq convert",
+            "source_model": "RecursiveSI/flint-v1.1",
+            "source_revision": v11.revision,
+            "weight_quant": "q4tp",
+            "sampling": flint_sampling(),
+        }));
+        assert_eq!(release_of(&header).unwrap(), v11);
+        assert!(
+            has_current_metadata(&header, QuantProfile::Q4tp),
+            "a converted Flint 1.1 file needs no repair"
+        );
+        // A rewrite (flint-hybrid) re-derives the header: still Flint 1.1.
+        let rewritten = repaired_flint_header(&header, QuantProfile::Hybrid).unwrap();
+        let p = rewritten.provenance.as_ref().unwrap();
+        assert_eq!(p["source_model"], json!(v11.repo));
+        assert_eq!(p["source_revision"], json!(v11.revision));
+        assert_eq!(p["flint_repair"]["source_revision"], json!(v11.revision));
+        assert_eq!(p["weight_quant"], json!("q2tp-q4tp-layer-hybrid"));
+    }
+
+    #[test]
+    fn a_revision_alone_names_the_release() {
+        let v11 = FLINT_RELEASES[1];
+        let header = converted_header(json!({
+            "source_model": "/content/flint-v1.1",
+            "source_revision": v11.revision,
+        }));
+        assert_eq!(release_of(&header).unwrap(), v11);
+    }
+
+    #[test]
+    fn an_unattributed_or_mismatched_flint_file_is_refused() {
+        // Written by a Flint-aware converter from a local directory: the
+        // release cannot be told, so it must not be stamped as the first one.
+        let local = converted_header(json!({"source_model": "/content/flint", "weight_quant": "q4tp"}));
+        let err = release_of(&local).unwrap_err().to_string();
+        assert!(err.contains("cannot tell which Flint release"), "{err}");
+        assert!(!has_current_metadata(&local, QuantProfile::Q4tp));
+        assert!(repaired_flint_header(&local, QuantProfile::Q4tp).is_err());
+
+        let crossed = converted_header(json!({
+            "source_model": "RecursiveSI/flint-v1.1",
+            "source_revision": FLINT_RELEASES[0].revision,
+        }));
+        let err = release_of(&crossed).unwrap_err().to_string();
+        assert!(err.contains("not the reviewed revision"), "{err}");
+
+        let unknown = converted_header(json!({"source_revision": "0".repeat(40)}));
+        let err = release_of(&unknown).unwrap_err().to_string();
+        assert!(err.contains("is not a reviewed release"), "{err}");
     }
 }
