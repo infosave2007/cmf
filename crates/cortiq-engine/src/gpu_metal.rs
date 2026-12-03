@@ -68,6 +68,10 @@ pub mod lfm_set;
 #[doc(hidden)]
 pub mod clover;
 
+// Resident Embryo graph on Apple Metal (`gpu_metal/embryo.rs` + `embryo_msl.metal`).
+#[doc(hidden)]
+pub mod embryo;
+
 // Native Metal scratch buffers are process-wide (the command queue and
 // `Ctx::io_bufs` are shared by all pipelines).  A buffer is safe to reuse
 // only after the owning pipeline's command buffer has completed; two server

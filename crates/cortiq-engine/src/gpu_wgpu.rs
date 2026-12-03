@@ -21567,7 +21567,9 @@ struct EmbryoChunkPipelines {
 /// the chunk window laid out as the `CP_*` constants of the shader.
 fn embryo_scratch_words() -> usize {
     let c = crate::gpu::EMBRYO_CHUNK_MAX;
-    40_960 + c * 1024 * 10 + c * 2048 * 2 + c * 16_512 + c * 1032 + c * 8 + c + 8 * c + 8
+    let base = 40_960 + c * 1024 * 10 + c * 2048 * 2 + c * 16_512 + c * 1032 + c * 8 + c + 8 * c + 8;
+    // Wide FFN planes (`S_UP = 1_048_576`, `S_G = 1_050_624`, up to 2048 each).
+    base.max(1_054_720)
 }
 
 /// The matrix stages of the token path on f16 weights (`gpu_wgpu/embryo_wide.wgsl`).
@@ -43814,6 +43816,7 @@ fn embryo_wide_forward(
     let flags = if model.norm_gemma { 1u32 } else { 0 };
     let hidden = model.hidden;
     let groups32 = |threads: usize| (threads.div_ceil(32) as u32).max(1);
+    let groups4 = |rows: usize| (rows.div_ceil(4) as u32).max(1);
     let parts = |cols: usize| cols.div_ceil(128);
     // Log probability of a head cluster below which its rows are not read
     static GATE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -43860,19 +43863,19 @@ fn embryo_wide_forward(
             if kind == 4 {
                 let (nv, dv, cdim) = (model.gdn_heads, model.gdn_dv, model.gdn_c_dim());
                 let threads = cdim + nv * dv + nv;
-                embryo_core_pass(&mut enc, &wp.gdn_project, b, groups32(threads), "embryo-wide-gdn-project");
+                embryo_core_pass(&mut enc, &wp.gdn_project, b, groups4(threads), "embryo-wide-gdn-project");
                 embryo_core_pass(&mut enc, &wp.gdn_step, b, nv as u32, "embryo-wide-gdn-step");
-                embryo_core_pass(&mut enc, &wp.gdn_out, b, groups32(hidden * parts(nv * dv)), "embryo-wide-gdn-out");
+                embryo_core_pass(&mut enc, &wp.gdn_out, b, groups4(hidden), "embryo-wide-gdn-out");
             } else {
                 let (qrows, krows) = (model.anchor_q_heads * hd, model.anchor_kv_heads * hd);
                 let threads = qrows + 2 * krows;
                 let keys = model.anchor_sink + (pos + 1).min(model.anchor_window);
-                embryo_core_pass(&mut enc, &wp.anchor_project, b, groups32(threads), "embryo-wide-anchor-project");
+                embryo_core_pass(&mut enc, &wp.anchor_project, b, groups4(threads), "embryo-wide-anchor-project");
                 embryo_core_pass(&mut enc, &wp.attend_score, b, groups32(model.anchor_q_heads * keys.div_ceil(4)), "embryo-wide-attend-score");
                 embryo_core_pass(&mut enc, &wp.attend_weights, b, model.anchor_q_heads as u32, "embryo-wide-attend-weights");
                 embryo_core_pass(&mut enc, &wp.attend_part, b, groups32(model.anchor_q_heads * keys.div_ceil(32) * (hd / 4).div_ceil(8)), "embryo-wide-attend-part");
                 embryo_core_pass(&mut enc, &wp.attend_sum, b, groups32(qrows / 4), "embryo-wide-attend-sum");
-                embryo_core_pass(&mut enc, &wp.anchor_out, b, groups32(hidden * parts(model.anchor_q_heads * hd)), "embryo-wide-anchor-out");
+                embryo_core_pass(&mut enc, &wp.anchor_out, b, groups4(hidden), "embryo-wide-anchor-out");
             }
             embryo_core_pass(&mut enc, &wp.post_norm, b, 1, "embryo-core-post-norm");
             let moe = model.meta[r + 15] == 1;
@@ -43882,8 +43885,8 @@ fn embryo_wide_forward(
                 embryo_core_pass(&mut enc, &wp.route_final, b, 1, "embryo-wide-route-final");
             }
             let up = model.intermediate * if moe { 2 } else { 1 };
-            embryo_core_pass(&mut enc, &wp.ffn_up, b, groups32(up), "embryo-wide-ffn-up");
-            embryo_core_pass(&mut enc, &wp.ffn_down, b, groups32(hidden * parts(model.intermediate)), "embryo-wide-ffn-down");
+            embryo_core_pass(&mut enc, &wp.ffn_up, b, groups4(up), "embryo-wide-ffn-up");
+            embryo_core_pass(&mut enc, &wp.ffn_down, b, groups4(hidden), "embryo-wide-ffn-down");
         }
         if t + 1 < n {
             submit(c, finish_enc(enc));
@@ -43994,7 +43997,7 @@ fn forward_embryo_graph_rows(
         || model.hidden == 0
         || model.hidden > 1024
         || model.intermediate == 0
-        || model.intermediate > 1024
+        || model.intermediate > 2048
         || model.layers == 0
         || phase_bad
         || gdn_bad
@@ -44308,7 +44311,7 @@ fn forward_embryo_graph_rows(
         seq.layer_params = layer_params;
         seq.layer_binds = layer_binds;
     }
-    if use_parallel {
+    if use_parallel && !model.wide {
         let layer_flags = if model.norm_gemma { 1u32 } else { 0 };
         debug_assert_eq!(seq.layer_params.len(), model.layers);
         debug_assert_eq!(seq.layer_binds.len(), model.layers);

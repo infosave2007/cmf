@@ -3126,12 +3126,8 @@ impl Pipeline {
     #[cfg(target_os = "macos")]
     fn graph_prefill_preferred(&self) -> bool {
         // The resident Embryo graph owns the phase state and the anchor KV on
-        // the device: the prompt must seed them there (wgpu over Metal).
-        if crate::gpu::enabled_here()
-            && crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Decode)
-            && matches!(std::env::var("CMF_EMBRYO_RESIDENT").as_deref(), Ok("1") | Ok("parallel"))
-            && self.embryo_resident_eligible()
-        {
+        // the device: the prompt must seed them there (Metal native or wgpu).
+        if self.embryo_resident_wanted() {
             return true;
         }
         let graph_force = crate::gpu::q1_force() || crate::gpu::q2tp_gpu_opt_in();
@@ -22280,7 +22276,9 @@ impl Pipeline {
 
     fn embryo_resident_eligible(&self) -> bool {
         fn served(t: &QTensor) -> bool {
-            t.as_f32().is_some() || t.q8_2f_codes().is_some()
+            t.as_f32().is_some()
+                || t.mapped_dtype() == Some(cortiq_core::TensorDtype::F16)
+                || t.q8_2f_codes().is_some()
         }
         // One mixer family per file: vmf_phase (kind 0/1) or
         // gated_delta_net (kind 4); the anchors are full (2) or bounded (3).
@@ -22625,10 +22623,9 @@ impl Pipeline {
     /// The resident Embryo graph is the owner of this pipeline's forward:
     /// the same gate `forward_layers_span` applies before handing a token
     /// to `forward_embryo_graph` (both graph phases on, the explicit
-    /// opt-in, a wgpu device, no earlier refusal, an eligible stack).
+    /// opt-in, a GPU device, no earlier refusal, an eligible stack).
     fn embryo_resident_wanted(&self) -> bool {
-        crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Decode)
-            && crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Prefill)
+        crate::gpu::embryo_graph_phases_on()
             && matches!(
                 std::env::var("CMF_EMBRYO_RESIDENT").as_deref(),
                 Ok("1") | Ok("parallel")
@@ -22814,9 +22811,18 @@ impl Pipeline {
                     }
                     self.mats.resize(self.mats.len().next_multiple_of(16), 0);
                     let off = self.mats.len() / 2;
+                    if t.mapped_dtype() == Some(cortiq_core::TensorDtype::F16) {
+                        let nb = t.rows() * t.cols() * 2;
+                        self.mats.extend_from_slice(&t.mapped_raw_bytes()[..nb]);
+                        return off as u32;
+                    }
+                    let f16_cast = std::env::var("CMF_EMBRYO_CUDA_F16").as_deref() == Ok("1")
+                        || std::env::var("CMF_EMBRYO_GPU_F16").as_deref() == Ok("1");
                     for v in Pipeline::embryo_qtensor_f32(t) {
                         let h = cortiq_core::quant::f32_to_f16(v);
-                        self.refused |= cortiq_core::quant::f16_to_f32(h).to_bits() != v.to_bits();
+                        if !f16_cast {
+                            self.refused |= cortiq_core::quant::f16_to_f32(h).to_bits() != v.to_bits();
+                        }
                         self.mats.extend_from_slice(&h.to_le_bytes());
                     }
                     off as u32
@@ -23087,10 +23093,19 @@ impl Pipeline {
                 }
                 meta.extend_from_slice(&pack.table);
             } else if wide {
-                for v in Self::embryo_qtensor_f32(&self.weights.lm_head) {
-                    let h = cortiq_core::quant::f32_to_f16(v);
-                    pack.refused |= cortiq_core::quant::f16_to_f32(h).to_bits() != v.to_bits();
-                    lm_head_packed.extend_from_slice(&h.to_le_bytes());
+                if self.weights.lm_head.mapped_dtype() == Some(cortiq_core::TensorDtype::F16) {
+                    let nb = self.weights.lm_head.rows() * self.weights.lm_head.cols() * 2;
+                    lm_head_packed.extend_from_slice(&self.weights.lm_head.mapped_raw_bytes()[..nb]);
+                } else {
+                    let f16_cast = std::env::var("CMF_EMBRYO_CUDA_F16").as_deref() == Ok("1")
+                        || std::env::var("CMF_EMBRYO_GPU_F16").as_deref() == Ok("1");
+                    for v in Self::embryo_qtensor_f32(&self.weights.lm_head) {
+                        let h = cortiq_core::quant::f32_to_f16(v);
+                        if !f16_cast {
+                            pack.refused |= cortiq_core::quant::f16_to_f32(h).to_bits() != v.to_bits();
+                        }
+                        lm_head_packed.extend_from_slice(&h.to_le_bytes());
+                    }
                 }
             } else {
                 lm_head = Self::embryo_qtensor_f32(&self.weights.lm_head);
@@ -23360,8 +23375,7 @@ impl Pipeline {
             // Embryo's recurrent/KV state has no host import path.  Do not
             // seed it for a prefill-only graph and then silently decode from
             // an empty CPU cache; both phases must select the resident owner.
-            && crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Decode)
-            && crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Prefill)
+            && crate::gpu::embryo_graph_phases_on()
             // This whole-token Embryo path remains explicitly opt-in.
             // `CMF_GPU_WGPU_GRAPH=1` still enables the mature generic graph,
             // but must not silently select this model-specific resident path.

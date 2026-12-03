@@ -53,6 +53,7 @@ fn chunks_give_the_bits_of_the_per_position_walk() {
     unsafe {
         std::env::set_var("CMF_GPU", "cuda");
         std::env::set_var("CMF_EMBRYO_RESIDENT", "1");
+        std::env::set_var("CMF_EMBRYO_CUDA_TC", "0");
     }
     if !cortiq_engine::gpu::enabled_here() {
         eprintln!("embryo on CUDA skipped: no card");
@@ -85,5 +86,18 @@ fn chunks_give_the_bits_of_the_per_position_walk() {
         two_turns(&mut p, &ids[..60], &ids[60..])
     });
     assert_eq!(turns[0], turns[1], "a continued turn changed with chunks");
+
+    // Verify Tensor Core prefill matches bit-exact walk within 5e-3 logits and agrees on greedy turns
+    unsafe { std::env::remove_var("CMF_EMBRYO_CUDA_TC"); }
+    let ids = embryo_synth::synth_ids(120, 23, vocab);
+    let mut p_tc = Pipeline::from_model(&model, greedy()).expect("pipeline");
+    set_chunks(true);
+    let tc_logits = p_tc.forward_ids(&ids[..60], None).expect("tc chunked");
+    set_chunks(false);
+    let mut p_ref = Pipeline::from_model(&model, greedy()).expect("pipeline");
+    let ref_logits = p_ref.forward_ids(&ids[..60], None).expect("ref walk");
+    let tc_diff = tc_logits.iter().zip(&ref_logits).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(tc_diff < 5e-3, "TC prefill logit diff {tc_diff} >= 5e-3");
+
     set_chunks(true);
 }

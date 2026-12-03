@@ -10533,14 +10533,15 @@ fn read_prompt_ids(path: &std::path::Path) -> anyhow::Result<Vec<u32>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// An Embryo file runs on its resident GPU graph (recurrent state and anchor
-/// KV on the device), wgpu over Metal on a Mac, unless the caller chose a backend.
+/// An Embryo file runs on its resident GPU graph (native Metal on macOS,
+/// CUDA/wgpu elsewhere), unless the caller chose a backend.
 fn prefer_resident_gpu(model_path: &str) {
     if std::env::var_os("CMF_GPU").is_some() || std::env::var_os("CMF_EMBRYO_RESIDENT").is_some() {
         return;
     }
     if CmfModel::open_sharded(model_path).is_ok_and(|m| m.header.arch.arch_name == "cortiq_embryo") {
         unsafe {
+            #[cfg(not(target_os = "macos"))]
             std::env::set_var("CMF_GPU", "wgpu");
             std::env::set_var("CMF_EMBRYO_RESIDENT", "1");
         }

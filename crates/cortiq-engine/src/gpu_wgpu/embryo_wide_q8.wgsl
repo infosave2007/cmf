@@ -75,3 +75,44 @@ fn mv_head(row: u32) -> f32 {
     }
     return hsum(a) * sm(md[e + 1u] + row);
 }
+
+fn mv_scale(e: u32, row: u32) -> f32 { return sm(md[e + 1u] + row); }
+fn mv_head_scale(row: u32) -> f32 { return sm(md[md[30u] + 1u] + row); }
+
+fn mv_lane(e: u32, row: u32, cols: u32, x: u32, lane: u32) -> f32 {
+    let n = cols >> 4u;
+    let o = (md[e] + row * cols) >> 4u;
+    let xb = x >> 2u;
+    var a = vec4<f32>(0.0);
+    for (var j = lane; j < n; j += 32u) {
+        a += q16(mats[o + j], xb + 4u * j);
+    }
+    return hsum(a);
+}
+
+fn mv2r_lane(ea: u32, ra: u32, eb: u32, rb_: u32, cols: u32, xa: u32, xb: u32, lane: u32) -> vec2<f32> {
+    let n = cols >> 4u;
+    let oa = (md[ea] + ra * cols) >> 4u;
+    let ob = (md[eb] + rb_ * cols) >> 4u;
+    let va = xa >> 2u;
+    let vb = xb >> 2u;
+    var a = vec4<f32>(0.0);
+    var b = vec4<f32>(0.0);
+    for (var j = lane; j < n; j += 32u) {
+        a += q16(mats[oa + j], va + 4u * j);
+        b += q16(mats[ob + j], vb + 4u * j);
+    }
+    return vec2<f32>(hsum(a), hsum(b));
+}
+
+fn mv_head_lane(row: u32, lane: u32) -> f32 {
+    let hidden = md[0u];
+    let n = hidden >> 4u;
+    let o = (row * hidden) >> 4u;
+    let xb = x_in(0u) >> 2u;
+    var a = vec4<f32>(0.0);
+    for (var j = lane; j < n; j += 32u) {
+        a += q16(head_mat[o + j], xb + 4u * j);
+    }
+    return hsum(a);
+}
