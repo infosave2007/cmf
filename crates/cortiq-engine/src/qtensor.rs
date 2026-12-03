@@ -413,9 +413,13 @@ impl QTensor {
                 )?)))
             }
             // Native f16 weights stay memory-mapped on disk/pagecache (half RAM & bandwidth)
-            // and stream through fused AVX-512F / AVX2+F16C SIMD kernels.
+            // and stream through fused AVX-512F / AVX2+F16C SIMD kernels. Only for the
+            // Embryo stack, whose CPU kernels and GPU packers read them mapped: elsewhere
+            // an f16 matrix has no graph kind as a mapped tensor, and Flint 1.1's f16
+            // router alone sent its CUDA decode from 92 tok/s to 2.6 (graph refused).
             TensorDtype::F16
                 if cols % 16 == 0
+                    && model.header.arch.arch_name == "cortiq_embryo"
                     && rows
                         .checked_mul(cols)
                         .and_then(|n| n.checked_mul(2))
