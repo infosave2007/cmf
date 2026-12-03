@@ -7,11 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.27] — 2026-12-03
+
 ### Added
 - The resident Embryo graph on CUDA takes an FFN intermediate of up to 2048 (1024 before, and on wgpu): the 340M
   (hidden 768, FFN 1536, f16) runs on the card. `CMF_EMBRYO_PROFILE=2` prints the time of each kernel.
+- Recursive Flint 1.1 (`RecursiveSI/flint-v1.1`), a new post-training of the same base with the same architecture
+  and tensor catalogue: `cortiq convert --model RecursiveSI/flint-v1.1` reads the reviewed commit (db1fdc0f) instead
+  of the moving `main`, as `RecursiveSI/flint` now reads 2a247be0, and records the release (`source_model`,
+  `source_revision`) and the upstream sampling settings in the file.
+
+### Fixed
+- `cortiq repair-flint` and `cortiq flint-hybrid` knew only the first Flint release and would have stamped a Flint 1.1
+  file as `RecursiveSI/flint` at revision 2a247be0. They now keep the release the file records; a file written by a
+  Flint-aware converter that records neither a known repo id nor a known revision is refused instead of labelled.
+- `cortiq convert --quant q2tp` of a Flint repo put the shared expert's `gate_proj`/`up_proj` on q2tp (the converter's
+  q2tp rule for MoE gate/up has covered shared experts since August), unlike the released Flint q2tp profile, which
+  keeps the shared expert on q4tp: `repair-flint` refused such a file. A Flint shared expert now stays on q4tp.
+- CUDA: Flint's 35 sliding-window layers kept every K/V row of the history on the card, though no query reads past
+  their 513 positions (71 % of the K/V). They now keep their window, as Aion's do. On an L4, `flint-v1.1-q2tp`
+  after a 32 768-token prompt decodes at 58.5 tok/s instead of 38.7 (17.1 GB of the card instead of 19.6), and a
+  65 536-token prompt, which ran out of card memory and sent the whole run to the CPU, runs on the card (prefill
+  652 tok/s, decode 41.7). Logits are bit-identical.
 
 ### Changed
+- CUDA: a mixture-of-experts plan whose weights spill a little past the card's reserve (an eighth of the card, up to
+  3 GiB) keeps every weight on the card when the context `CMF_MAX_SEQ` names, or 8192 positions with none named,
+  still fits beside them (the calls' GiB, the K/V mirrors, a prompt chunk's scores); before, the routed experts past
+  the reserve were read over the bus on every token. `flint-v1.1-q4tp` on an L4 (0.8 GB had spilled) decodes at
+  90–93 tok/s instead of 38 (Vulkan: 60–63), 85.0 after a 4096-token prompt instead of 36, 80.9 after 8192
+  instead of 37. A longer `CMF_MAX_SEQ` keeps the reserve and spills the experts (after 16 384 tokens: 65.7 instead
+  of 35); `CMF_HYB_WEIGHTS_FIRST=0` turns the rule off. Logits are bit-identical.
+- Vulkan: a mixture of experts on the mixed q2tp profile (q2tp gate/up, q4tp down) read a prompt 32 positions a chunk,
+  and the expert-grouped prefill re-read every routed expert each chunk; q4tp experts take 256. The mixed profile now
+  takes 512, and its grouped gate/up builds each 2-bit weight from a float's bits instead of converting an integer
+  (on an L4 5.12 → 4.22 ms a layer, outputs bit for bit the same). `flint-v1.1-q2tp` on an L4 reads a 4 096-token
+  prompt at 979 tok/s instead of 246 (`q4tp`: 878), and 16 384 tokens at 826 instead of 239; the card holds
+  0.9 GB more at 16 384. Against a PyTorch forward on the file's own weights, top-1 stays 32/32 and the mean KL
+  0.008. `CMF_MOEG_Q2=0` keeps the per-row loop and 32 positions.
+- Embryo (`cortiq_embryo`): faster CUDA kernels (decode graph replay, tensor-core prompt chunks;
+  `CMF_EMBRYO_CUDA_GRAPH=0` and `CMF_EMBRYO_CUDA_TC=0` turn them off) and Vulkan kernels; a native Metal resident graph,
+  now the default on Apple silicon instead of wgpu (`CMF_EMBRYO_METAL_SG=0` keeps the plain prompt kernel); f16
+  weights kept memory-mapped on the CPU with AVX-512 / AVX2+F16C and NEON kernels (`CMF_F16_MMAP=0` turns it off);
+  `CMF_EMBRYO_CUDA_F16=1` packs f32 overlaid skills as f16 for the device. Embryo-340M on an RTX 3060: decode 295 →
+  607 tok/s on CUDA, 44 → 385 on Vulkan; on an M4 the Metal graph reads a prompt 8.1× as fast as wgpu.
 - The resident Embryo graph on CUDA reads a prompt in chunks of up to 32 positions in one launch a kernel (the norms,
   projections, routing, FFN, and the anchors until their ring wraps; the recurrent kernels walk the positions inside the
   launch), also when the prompt continues a cached conversation. Logits are bit-identical to the per-position walk

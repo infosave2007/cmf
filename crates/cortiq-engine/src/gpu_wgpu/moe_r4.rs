@@ -522,23 +522,18 @@ fn moeg_gu(@builtin(workgroup_id) wid: vec3<u32>,
 // ── q2tp gate+up+SiLU (the mixed profile's 2-bit gate/up, down q4tp):
 // moeg_gu over the q2tp layout — a group is two u32 words of sixteen 2-bit
 // weights, the weight plane half q4tp's, rung 0 the format's exact zero ──
+// A field v becomes v − 1.5 through the float 1 + v/4 (its bits put under
+// 1.0's exponent), 4·f − 5.5 exact: integer ops and one fma, where f32(u32)
+// is a conversion at quarter rate. Same products in the same order; on an
+// L4 (Flint's shapes, 512 rows) 5.12 → 4.22 ms a layer, outputs bit-identical.
+fn q2v(w: u32, sh: u32) -> f32 {
+    return fma(4.0, bitcast<f32>((((w >> sh) & 3u) << 21u) | 0x3F800000u), -5.5);
+}
 fn q2_d16(w: u32, a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>) -> f32 {
-    return (f32(w & 3u) - 1.5) * a.x
-         + (f32((w >> 2u) & 3u) - 1.5) * a.y
-         + (f32((w >> 4u) & 3u) - 1.5) * a.z
-         + (f32((w >> 6u) & 3u) - 1.5) * a.w
-         + (f32((w >> 8u) & 3u) - 1.5) * b.x
-         + (f32((w >> 10u) & 3u) - 1.5) * b.y
-         + (f32((w >> 12u) & 3u) - 1.5) * b.z
-         + (f32((w >> 14u) & 3u) - 1.5) * b.w
-         + (f32((w >> 16u) & 3u) - 1.5) * c.x
-         + (f32((w >> 18u) & 3u) - 1.5) * c.y
-         + (f32((w >> 20u) & 3u) - 1.5) * c.z
-         + (f32((w >> 22u) & 3u) - 1.5) * c.w
-         + (f32((w >> 24u) & 3u) - 1.5) * d.x
-         + (f32((w >> 26u) & 3u) - 1.5) * d.y
-         + (f32((w >> 28u) & 3u) - 1.5) * d.z
-         + (f32((w >> 30u) & 3u) - 1.5) * d.w;
+    return q2v(w, 0u) * a.x + q2v(w, 2u) * a.y + q2v(w, 4u) * a.z + q2v(w, 6u) * a.w
+         + q2v(w, 8u) * b.x + q2v(w, 10u) * b.y + q2v(w, 12u) * b.z + q2v(w, 14u) * b.w
+         + q2v(w, 16u) * c.x + q2v(w, 18u) * c.y + q2v(w, 20u) * c.z + q2v(w, 22u) * c.w
+         + q2v(w, 24u) * d.x + q2v(w, 26u) * d.y + q2v(w, 28u) * d.z + q2v(w, 30u) * d.w;
 }
 @compute @workgroup_size(64)
 fn moeg_gu_q2(@builtin(workgroup_id) wid: vec3<u32>,
@@ -1683,6 +1678,161 @@ mod tests {
         .validate(&module)
         .expect("expert-grouped prefill WGSL must validate");
     }
+
+    /// The expert-grouped prefill's gate/up kernels at Flint's shapes (hidden
+    /// 2048, expert width 512, 256 experts, top 6) on random payloads: the
+    /// q4tp `moeg_gu` against the mixed profile's q2tp `moeg_gu_q2`, and the
+    /// q4tp `moeg_dn` beside them, and `moeg_gu_q2` with the former f32(u32)
+    /// field conversion, its outputs compared bit for bit. `MOEG_BENCH_K`
+    /// prompt rows (512), best of `MOEG_BENCH_TRIES` (8) submits of 10
+    /// dispatches. `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_moeg_gate_up_q2_vs_q4() {
+        use cortiq_core::quant::{expected_nbytes, f32_to_f16};
+        use cortiq_core::TensorDtype;
+        let _gpu_env = crate::gpu::test_gpu_env("wgpu");
+        let Some(c) = super::super::ctx() else {
+            eprintln!("no wgpu adapter — skipping");
+            return;
+        };
+        let _op = c.op_gate.enter();
+        let Some(pg) = prefill(c) else {
+            eprintln!("no grouped prefill pipelines — skipping");
+            return;
+        };
+        let env_n = |k: &str, d: usize| -> usize { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) };
+        let (hidden, inter, n_exp, slots) = (2048usize, 512usize, 256usize, 6usize);
+        let k = env_n("MOEG_BENCH_K", 512);
+        let tries = env_n("MOEG_BENCH_TRIES", 8);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        // one expert's blob: random weight plane and codes, finite row params
+        let mut blob = |dt: TensorDtype, rows: usize, cols: usize| -> Vec<u8> {
+            let n = expected_nbytes(dt, &[rows, cols]).unwrap();
+            let gpr = cols / 32;
+            let plane = rows * gpr * if dt == TensorDtype::Q2TiledP { 8 } else { 16 };
+            let mut b: Vec<u8> = (0..n).map(|_| rnd() as u8).collect();
+            for r in 0..rows {
+                let o = plane + r * 4;
+                b[o..o + 2].copy_from_slice(&f32_to_f16(-7.0).to_le_bytes());
+                b[o + 2..o + 4].copy_from_slice(&f32_to_f16(0.1).to_le_bytes());
+            }
+            b
+        };
+        let stack = |blob: &mut dyn FnMut(TensorDtype, usize, usize) -> Vec<u8>, dt, rows, cols| -> (wgpu::Buffer, u32) {
+            let one = blob(dt, rows, cols);
+            let mut all = Vec::with_capacity(one.len() * n_exp);
+            for _ in 0..n_exp {
+                all.extend_from_slice(&blob(dt, rows, cols));
+            }
+            (storage_bytes(c, &all), (one.len() / 2) as u32)
+        };
+        let (g4, gu4_m16) = stack(&mut blob, TensorDtype::Q4TiledP, inter, hidden);
+        let (u4, _) = stack(&mut blob, TensorDtype::Q4TiledP, inter, hidden);
+        let (g2, gu2_m16) = stack(&mut blob, TensorDtype::Q2TiledP, inter, hidden);
+        let (u2, _) = stack(&mut blob, TensorDtype::Q2TiledP, inter, hidden);
+        let (d4, dn_m16) = stack(&mut blob, TensorDtype::Q4TiledP, hidden, inter);
+        // k rows, six distinct experts each, bucketed by expert on the host
+        let mut sel = vec![0u32; k * slots];
+        for t in 0..k {
+            let mut s = 0;
+            while s < slots {
+                let e = rnd() % n_exp as u32;
+                if !sel[t * slots..t * slots + s].contains(&e) {
+                    sel[t * slots + s] = e;
+                    s += 1;
+                }
+            }
+        }
+        let mut off = vec![0u32; n_exp + 1];
+        for &e in &sel {
+            off[e as usize + 1] += 1;
+        }
+        for e in 0..n_exp {
+            off[e + 1] += off[e];
+        }
+        let mut ent: Vec<u32> = (0..(k * slots) as u32).collect();
+        ent.sort_by_key(|&i| sel[i as usize]);
+        let x: Vec<f32> = (0..k * hidden).map(|_| (rnd() % 2000) as f32 / 1000.0 - 1.0).collect();
+        let (xb, offb, entb) = (
+            storage_bytes(c, bytemuck::cast_slice(&x)),
+            storage_bytes(c, bytemuck::cast_slice(&off)),
+            storage_bytes(c, bytemuck::cast_slice(&ent)),
+        );
+        let act = rw_f32(c, k * slots * inter, false);
+        let ypart = rw_f32(c, k * slots * hidden, false);
+        let u = |m16: u32, rows: usize, cols: usize| uniform_u32x8(c, [(cols / 32) as u32, rows as u32, slots as u32, m16, 0, 0, 0, 0]);
+        let bg4 = bind_pairs(c, &pg.gu_l, &[(0, &g4), (1, &u4), (2, &g4), (3, &u4), (4, &xb), (5, &offb), (6, &entb), (7, &act), (8, &u(gu4_m16, inter, hidden))]);
+        let bg2 = bind_pairs(c, &pg.gu_q2_l, &[(0, &g2), (1, &u2), (4, &xb), (5, &offb), (6, &entb), (7, &act), (8, &u(gu2_m16, inter, hidden))]);
+        let bgd = bind_pairs(c, &pg.dn_l, &[(0, &d4), (1, &d4), (2, &act), (3, &offb), (4, &entb), (5, &ypart), (6, &u(dn_m16, hidden, inter))]);
+        let tz = k.div_ceil(MOEG_TOKENS) as u32;
+        let time = |p: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, rows: usize| -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..tries {
+                let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("moeg-bench") });
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                    pass.set_pipeline(p);
+                    pass.set_bind_group(0, bg, &[]);
+                    for _ in 0..10 {
+                        pass.dispatch_workgroups((rows as u32).div_ceil(64), n_exp as u32, tz);
+                    }
+                }
+                let t = std::time::Instant::now();
+                c.queue.submit(Some(enc.finish()));
+                let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+                best = best.min(t.elapsed().as_secs_f64() / 10.0);
+            }
+            best * 1e3
+        };
+        let w4 = 2.0 * (gu4_m16 as f64 * 2.0) * n_exp as f64;
+        let w2 = 2.0 * (gu2_m16 as f64 * 2.0) * n_exp as f64;
+        let t4 = time(&pg.gu, &bg4, inter);
+        let t2 = time(&pg.gu_q2, &bg2, inter);
+        let td = time(&pg.dn, &bgd, hidden);
+        // the former form: `moeg_gu_q2` with each field converted by f32(u32)
+        // (`MOEG_Q2X`: another q2_d16 body to try), outputs compared bit for bit
+        let read = |b: &wgpu::Buffer, n: usize| -> Vec<f32> {
+            let st = c.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (n * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            enc.copy_buffer_to_buffer(b, 0, &st, 0, (n * 4) as u64);
+            c.queue.submit(Some(enc.finish()));
+            st.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+            let v = bytemuck::cast_slice::<u8, f32>(&st.slice(..).get_mapped_range().unwrap()).to_vec();
+            v
+        };
+        let src = moeg_wgsl();
+        let a = src.find("fn moeg_gu_q2(").unwrap();
+        let body = &src[a..a + src[a..].find("\n}\n").unwrap() + 3];
+        let q2x = std::env::var("MOEG_Q2X").unwrap_or_else(|_| Q2_D16_CONV.to_string());
+        let cand = format!("{src}\n{q2x}\n@compute @workgroup_size(64)\n{}", body.replace("fn moeg_gu_q2(", "fn moeg_gu_q2x(").replace("q2_d16(", "q2_d16x("));
+        let m = c.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("moeg-q2x"), source: wgpu::ShaderSource::Wgsl(cand.into()) });
+        let px = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("moeg_gu_q2x"), layout: None, module: &m, entry_point: Some("moeg_gu_q2x"), compilation_options: crate::gpu_wgpu::pco(), cache: None });
+        let actx = c.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (k * slots * inter * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let bgx = bind_pairs(c, &px.get_bind_group_layout(0), &[(0, &g2), (1, &u2), (4, &xb), (5, &offb), (6, &entb), (7, &actx), (8, &u(gu2_m16, inter, hidden))]);
+        let tx = time(&px, &bgx, inter);
+        let bg2c = bind_pairs(c, &pg.gu_q2_l, &[(0, &g2), (1, &u2), (4, &xb), (5, &offb), (6, &entb), (7, &actx), (8, &u(gu2_m16, inter, hidden))]);
+        let _ = time(&pg.gu_q2, &bg2c, inter);
+        let ref_act = read(&actx, k * slots * inter);
+        let _ = time(&px, &bgx, inter);
+        let got = read(&actx, k * slots * inter);
+        let same = ref_act.iter().zip(&got).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+        let maxd = ref_act.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("moeg bench: k={k} rows, {n_exp} experts, top {slots}, hidden {hidden}, expert width {inter}");
+        eprintln!("  gate/up q4tp (moeg_gu)    {t4:8.3} ms  ({:.0} GB/s of weights)", w4 / t4 / 1e6);
+        eprintln!("  gate/up q2tp (moeg_gu_q2) {t2:8.3} ms  ({:.0} GB/s of weights)", w2 / t2 / 1e6);
+        eprintln!("  gate/up q2tp, f32(u32)    {tx:8.3} ms  ({:.0} GB/s of weights); {same}/{} outputs bit-identical, max |diff| {maxd:e}", w2 / tx / 1e6, ref_act.len());
+        eprintln!("  down    q4tp (moeg_dn)    {td:8.3} ms");
+    }
+
+    /// The bench's other `q2_d16x` body: `q2_d16` before the float-bits form,
+    /// each field converted by f32(u32), the products in the same order.
+    const Q2_D16_CONV: &str = "fn q2_d16x(w: u32, a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>) -> f32 {\n    return (f32(w & 3u) - 1.5) * a.x + (f32((w >> 2u) & 3u) - 1.5) * a.y + (f32((w >> 4u) & 3u) - 1.5) * a.z + (f32((w >> 6u) & 3u) - 1.5) * a.w\n         + (f32((w >> 8u) & 3u) - 1.5) * b.x + (f32((w >> 10u) & 3u) - 1.5) * b.y + (f32((w >> 12u) & 3u) - 1.5) * b.z + (f32((w >> 14u) & 3u) - 1.5) * b.w\n         + (f32((w >> 16u) & 3u) - 1.5) * c.x + (f32((w >> 18u) & 3u) - 1.5) * c.y + (f32((w >> 20u) & 3u) - 1.5) * c.z + (f32((w >> 22u) & 3u) - 1.5) * c.w\n         + (f32((w >> 24u) & 3u) - 1.5) * d.x + (f32((w >> 26u) & 3u) - 1.5) * d.y + (f32((w >> 28u) & 3u) - 1.5) * d.z + (f32((w >> 30u) & 3u) - 1.5) * d.w;\n}";
 
     #[test]
     fn exact_subgroup_tail_wgsl_validates() {
