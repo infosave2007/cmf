@@ -31,8 +31,9 @@ Measured on an NVIDIA L4 (24 GB):
 
 - **CUDA:** `q2tp` decodes at 92–95 tok/s and `q4tp` at 89–93; a 4 096-token prompt is read in 2.4 s. With `q2tp`
   a 65 536-token prompt stays on the card (17.9 GB) and decodes at 41.7 tok/s after it.
-- **Vulkan, the same card:** `q2tp` decodes at 68–70 tok/s and `q4tp` at 60–63; a 4 096-token prompt is read in 4.2 s.
-  `q2tp` reads 16 384 tokens in 19.8 s within 16.5 GB; on a 24 GB card `q4tp` runs up to 8 192 tokens.
+- **Vulkan, the same card:** `q2tp` decodes at 60–70 tok/s and `q4tp` at 50–63 (the rate varied between runs); a
+  4 096-token prompt is read in 4.3 s. `q2tp` reads 16 384 tokens in 20.2 s within 16.5 GB; on a 24 GB card `q4tp`
+  runs up to 8 192 tokens.
 - **Accuracy:** against an independent PyTorch f32 forward on each file's own weights, mean KL 0.005–0.020 on both
   backends.
 
@@ -178,17 +179,17 @@ routed experts is read from host memory. For long prompts on such a card, use `q
 
 ### Vulkan · NVIDIA L4
 
-Stand: the same L4, `CMF_GPU=1` (wgpu over Vulkan) on the same build. Without a prompt: 68–70 tok/s for
-`q2tp`, 60–63 for `q4tp`.
+Stand: the same L4, `CMF_GPU=1` (wgpu over Vulkan). Without a prompt: 60–70 tok/s for `q2tp`, 50–63 for `q4tp`; the
+same build varied by up to 15 % between runs on this card, and the table is one series of runs.
 
 ![Both files on Vulkan](https://huggingface.co/infosave/flint-v1.1-cmf/resolve/main/assets/files_vulkan_en.png)
 
 | prompt, tokens | first token, s (`q2tp`) | first token, s (`q4tp`) | decode, tok/s (`q2tp`) | decode, tok/s (`q4tp`) | peak card memory, GB (`q2tp`) | peak card memory, GB (`q4tp`) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 024 | 1.03 | 1.19 | 68.1 | 53.7 | 15.6 | 21.2 |
-| 4 096 | 4.18 | 4.66 | 61.4 | 51.7 | 15.9 | 21.4 |
-| 8 192 | 8.89 | 9.71 | 54.3 | 47.6 | 16.1 | 21.7 |
-| 16 384 | 19.8 | — | 43.6 | — | 16.5 | — |
+| 1 024 | 1.06 | 1.19 | 60.2 | 53.7 | 15.6 | 21.2 |
+| 4 096 | 4.26 | 4.66 | 55.7 | 51.7 | 15.9 | 21.4 |
+| 8 192 | 9.04 | 9.71 | 50.0 | 47.6 | 16.1 | 21.7 |
+| 16 384 | 20.2 | — | 40.6 | — | 16.5 | — |
 
 On Vulkan `q4tp`'s weights take the card's whole weight budget: on a 24 GB card a 16 384-token prompt runs out of
 card memory and the run stops with an error. For long prompts there, use `q2tp`.
@@ -225,8 +226,9 @@ this package derives from `RecursiveSI/flint-v1.1` revision `db1fdc0fbffecf3b1df
 
 - **CUDA:** `q2tp` генерирует 92–95 ток/с, `q4tp` — 89–93; промпт из 4 096 токенов читается за 2,4 с. С `q2tp`
   промпт из 65 536 токенов остаётся на карте (17,9 ГБ), генерация после него — 41,7 ток/с.
-- **Vulkan на той же карте:** `q2tp` генерирует 68–70 ток/с, `q4tp` — 60–63; промпт из 4 096 токенов читается
-  за 4,2 с. `q2tp` читает 16 384 токена за 19,8 с в 16,5 ГБ; на карте 24 ГБ `q4tp` работает до 8 192 токенов.
+- **Vulkan на той же карте:** `q2tp` генерирует 60–70 ток/с, `q4tp` — 50–63 (скорость менялась от запуска к
+  запуску); промпт из 4 096 токенов читается за 4,3 с. `q2tp` читает 16 384 токена за 20,2 с в 16,5 ГБ; на карте
+  24 ГБ `q4tp` работает до 8 192 токенов.
 - **Точность:** против независимого прямого прохода PyTorch в f32 на собственных весах каждого файла средний KL
   0,005–0,020 на обоих бэкендах.
 
@@ -346,17 +348,17 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 #### Vulkan · NVIDIA L4
 
-Стенд: та же L4, `CMF_GPU=1` (wgpu поверх Vulkan) в той же сборке. Без промпта: 68–70 ток/с у `q2tp`, 60–63 у
-`q4tp`.
+Стенд: та же L4, `CMF_GPU=1` (wgpu поверх Vulkan). Без промпта: 60–70 ток/с у `q2tp`, 50–63 у `q4tp`; одна и та же
+сборка на этой карте давала разницу до 15 % между запусками, таблица — одна серия запусков.
 
 ![Оба файла на Vulkan](https://huggingface.co/infosave/flint-v1.1-cmf/resolve/main/assets/files_vulkan_ru.png)
 
 | промпт, токенов | первый токен, с (`q2tp`) | первый токен, с (`q4tp`) | генерация, ток/с (`q2tp`) | генерация, ток/с (`q4tp`) | пик памяти карты, ГБ (`q2tp`) | пик памяти карты, ГБ (`q4tp`) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 024 | 1,03 | 1,19 | 68,1 | 53,7 | 15,6 | 21,2 |
-| 4 096 | 4,18 | 4,66 | 61,4 | 51,7 | 15,9 | 21,4 |
-| 8 192 | 8,89 | 9,71 | 54,3 | 47,6 | 16,1 | 21,7 |
-| 16 384 | 19,8 | — | 43,6 | — | 16,5 | — |
+| 1 024 | 1,06 | 1,19 | 60,2 | 53,7 | 15,6 | 21,2 |
+| 4 096 | 4,26 | 4,66 | 55,7 | 51,7 | 15,9 | 21,4 |
+| 8 192 | 9,04 | 9,71 | 50,0 | 47,6 | 16,1 | 21,7 |
+| 16 384 | 20,2 | — | 40,6 | — | 16,5 | — |
 
 На Vulkan веса `q4tp` занимают весь бюджет весов карты: на карте 24 ГБ промпту из 16 384 токенов не хватает памяти,
 и запуск завершается ошибкой. Для длинных промптов там берите `q2tp`.
@@ -388,8 +390,8 @@ Metal для этого выпуска не измерялся.
 
 - **CUDA：** `q2tp` 生成 92–95 tok/s，`q4tp` 为 89–93；4 096 个 token 的提示词 2.4 秒读完。使用 `q2tp` 时，
   65 536 个 token 的提示词仍完全放在显卡上（17.9 GB），之后生成 41.7 tok/s。
-- **同一张卡上的 Vulkan：** `q2tp` 生成 68–70 tok/s，`q4tp` 为 60–63；4 096 个 token 的提示词 4.2 秒读完。
-  `q2tp` 在 16.5 GB 内 19.8 秒读完 16 384 个 token；在 24 GB 显卡上 `q4tp` 最多支持 8 192 个 token。
+- **同一张卡上的 Vulkan：** `q2tp` 生成 60–70 tok/s，`q4tp` 为 50–63（不同运行之间有波动）；4 096 个 token 的提示词 4.3 秒读完。
+  `q2tp` 在 16.5 GB 内 20.2 秒读完 16 384 个 token；在 24 GB 显卡上 `q4tp` 最多支持 8 192 个 token。
 - **准确性：** 与在每个文件自身权重上运行的独立 PyTorch f32 前向相比，两个后端的平均 KL 为 0.005–0.020。
 
 ### 快速开始
@@ -502,16 +504,16 @@ q2tp 的量化方案与第一版 Flint 的 q2tp 逐张量一致。
 
 #### Vulkan · NVIDIA L4
 
-测试平台：同一张 L4，同一构建下 `CMF_GPU=1`（wgpu 经 Vulkan）。无提示词时：`q2tp` 68–70 tok/s，`q4tp` 60–63。
+测试平台：同一张 L4，`CMF_GPU=1`（wgpu 经 Vulkan）。无提示词时：`q2tp` 60–70 tok/s，`q4tp` 50–63；同一构建在这张卡上不同运行之间相差最多 15%，表格为同一批运行。
 
 ![两个文件在 Vulkan 上](https://huggingface.co/infosave/flint-v1.1-cmf/resolve/main/assets/files_vulkan_zh.png)
 
 | 提示词，token | 首个 token，秒（`q2tp`） | 首个 token，秒（`q4tp`） | 生成，tok/s（`q2tp`） | 生成，tok/s（`q4tp`） | 显存峰值，GB（`q2tp`） | 显存峰值，GB（`q4tp`） |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 024 | 1.03 | 1.19 | 68.1 | 53.7 | 15.6 | 21.2 |
-| 4 096 | 4.18 | 4.66 | 61.4 | 51.7 | 15.9 | 21.4 |
-| 8 192 | 8.89 | 9.71 | 54.3 | 47.6 | 16.1 | 21.7 |
-| 16 384 | 19.8 | — | 43.6 | — | 16.5 | — |
+| 1 024 | 1.06 | 1.19 | 60.2 | 53.7 | 15.6 | 21.2 |
+| 4 096 | 4.26 | 4.66 | 55.7 | 51.7 | 15.9 | 21.4 |
+| 8 192 | 9.04 | 9.71 | 50.0 | 47.6 | 16.1 | 21.7 |
+| 16 384 | 20.2 | — | 40.6 | — | 16.5 | — |
 
 在 Vulkan 上 `q4tp` 的权重占满显卡的全部权重预算：在 24 GB 显卡上，16 384 个 token 的提示词会耗尽显存，运行以错误结束。
 在这类显卡上处理长提示词请使用 `q2tp`。
