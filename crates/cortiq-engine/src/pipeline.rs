@@ -5620,6 +5620,20 @@ impl Pipeline {
                 matches!(&lw.ffn, FfnKind::Moe(m)
                     if m.experts.first().is_some_and(|e| e.gate_proj.mapped_q4tp().is_some()))
             });
+            // The mixed profile (q2tp gate/up, q4tp down) rides the same
+            // grouped prefill (`moeg_gu_q2`), widest at 512 rows: Flint 1.1
+            // q2tp on an L4 over Vulkan, prompt tok/s at 1 024 / 4 096 /
+            // 16 384 tokens: - / 252 / - at 32 rows, 867 / 878 / 752 at
+            // 256, 975 / 983 / 820 at 512 (peak +0.9 GB at 16 384).
+            // `CMF_MOEG(_Q2)=0` (the per-row loop) keeps 32.
+            let q2tp_mixed_moe = std::env::var("CMF_MOEG").as_deref() != Ok("0")
+                && std::env::var("CMF_MOEG_Q2").as_deref() != Ok("0")
+                && self.weights.layers.iter().any(|lw| {
+                    matches!(&lw.ffn, FfnKind::Moe(m)
+                        if m.experts.first().is_some_and(|e| {
+                            e.gate_proj.mapped_q2tp().is_some() && e.down_proj.mapped_q4tp().is_some()
+                        }))
+                });
             // q4_tiled experts on wgpu take the split layout (`moe_q4ts`),
             // whose grouped prefill reads each expert once a chunk as q4tp's
             // does: Kimi-Linear-48B on an RTX A5000, 4096-token prompt, 302
@@ -5646,6 +5660,8 @@ impl Pipeline {
             }
             return if q82 {
                 128
+            } else if q2tp_mixed_moe {
+                512
             } else if q4tp_moe || q4ts_moe || self.onevision2_prefill() {
                 256
             } else if moe {

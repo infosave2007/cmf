@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   90–93 tok/s instead of 38 (Vulkan: 60–63), 85.0 after a 4096-token prompt instead of 36, 80.9 after 8192
   instead of 37. A longer `CMF_MAX_SEQ` keeps the reserve and spills the experts (after 16 384 tokens: 65.7 instead
   of 35); `CMF_HYB_WEIGHTS_FIRST=0` turns the rule off. Logits are bit-identical.
+- Vulkan: a mixture of experts on the mixed q2tp profile (q2tp gate/up, q4tp down) read a prompt 32 positions a chunk,
+  and the expert-grouped prefill re-read every routed expert each chunk; q4tp experts take 256. The mixed profile now
+  takes 512, and its grouped gate/up builds each 2-bit weight from a float's bits instead of converting an integer
+  (on an L4 5.12 → 4.22 ms a layer, outputs bit for bit the same). `flint-v1.1-q2tp` on an L4 reads a 4 096-token
+  prompt at 979 tok/s instead of 246 (`q4tp`: 878), and 16 384 tokens at 826 instead of 239; the card holds
+  0.9 GB more at 16 384. Against a PyTorch forward on the file's own weights, top-1 stays 32/32 and the mean KL
+  0.008. `CMF_MOEG_Q2=0` keeps the per-row loop and 32 positions.
 - The resident Embryo graph on CUDA reads a prompt in chunks of up to 32 positions in one launch a kernel (the norms,
   projections, routing, FFN, and the anchors until their ring wraps; the recurrent kernels walk the positions inside the
   launch), also when the prompt continues a cached conversation. Logits are bit-identical to the per-position walk
