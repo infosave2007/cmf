@@ -1,8 +1,7 @@
-// The resident Embryo token on CUDA: `gpu_wgpu/embryo_wide.wgsl`'s stages over
-// the same layout (the meta records, the scratch image's planes), the matrices
-// in the file's q8_2f (`Q8` 1) or f16 form. A WGSL workgroup is a block, its
-// invocation index the thread; a 32-wide stage's global id is
-// blockIdx.x * 32 + threadIdx.x.
+// The resident Embryo kernels on CUDA (`f16` or `q8_2f` matrices):
+// per-kernel minimal shared memory (100% SM occupancy), 8-warp coalesced projections,
+// parallel multi-block router, online-softmax fused attention, GPU RoPE,
+// dynamic-position CUDA Graph decode, and Tensor Core prefill pack/scatter helpers.
 
 typedef unsigned int u32;
 typedef unsigned short u16;
@@ -15,19 +14,20 @@ struct Params {
     float eps;
     float phase_mass;
     u32 layer;
-    u32 chunk;   // the first position of this launch within the chunk (z base)
-    u32 count;   // positions of the chunk (the recurrent kernels walk them)
-    u32 stride;  // scratch words between two positions' images, 0 for one token
+    u32 chunk;
+    u32 count;
+    u32 stride;
 };
 
-// A launch's z is a position of the chunk: its own scratch image, its own row of
-// the hidden state, its own absolute position (a recurrent kernel walks them).
-#define EW_Z                                                          \
-    {                                                                 \
-        const u32 z_ = blockIdx.z + p.chunk;                          \
-        s1 += (size_t)z_ * p.stride;                                  \
-        hb1 += (size_t)z_ * md[0u];                                   \
-        p.position += z_;                                             \
+#define EW_Z                                                                       \
+    {                                                                              \
+        const u32 z_ = blockIdx.z + p.chunk;                                       \
+        const u32 base_pos_ = (p.position == UMAX)                                 \
+            ? ((const u32*)l1)[p.vocab + 2u * md[11u]]                             \
+            : p.position;                                                          \
+        s1 += (size_t)z_ * p.stride;                                               \
+        hb1 += (size_t)z_ * md[0u];                                                \
+        p.position = base_pos_ + z_;                                               \
     }
 
 #define CONV_MAX 16u
@@ -38,32 +38,22 @@ struct Params {
 #define S_GDN_A 5120u
 #define S_GDN_B 5632u
 #define S_GDN_O 6144u
-// The FFN planes (gate/up activations, then the down parts) lie past the wgpu
-// image: an intermediate of up to 2048, `S_FFN` is its end (set by embryo.rs).
 #define S_UP (S_FFN)
 #define S_G (S_FFN + 2048u)
-#define S_PARTS_FFN (S_FFN + 4096u)
 #define S_GDN_QKV 9216u
 #define S_GDN_CQ 11264u
 #define S_SEL 13312u
 #define S_PARTS 45056u
-#define PART_STRIDE 1024u
 #define CHUNK 128u
 #define S_ROPE 53248u
 #define CP_Q 106496u
 #define CP_ATT 368640u
-#define S_SC 303104u
-#define S_PART 434176u
 #define S_ROUTE_REDUCED 32768u
 #define S_FOLD 40960u
 #define UMAX 0xffffffffu
-#define KEY_BLOCK 32u
-#define COL_BLOCK 8u
-#define WEIGHT_FLOOR (-16.0f)
 #define DROPPED (-1e30f)
 #define FMAX 3.402823e+38f
 
-// Every stage's buffers, as the WGSL bindings.
 #define EW_ARGS                                                                                                     \
     const float* __restrict__ small1, const u32* __restrict__ md, const uint4* __restrict__ head_mat,                \
         float* __restrict__ state1, float* __restrict__ l1, Params p, float* __restrict__ s1,                        \
@@ -81,30 +71,39 @@ struct Params {
 __device__ __forceinline__ u32 rb(const Params& p) { return HEADER + p.layer * REC; }
 __device__ __forceinline__ float hsum(float4 v) { return v.x + v.y + v.z + v.w; }
 __device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
-__device__ __forceinline__ u32 chunks(u32 cols) { return (cols + CHUNK - 1u) / CHUNK; }
 __device__ __forceinline__ float4 f4(float a) { return make_float4(a, a, a, a); }
 __device__ __forceinline__ float4 add4(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
 __device__ __forceinline__ float4 sub4(float4 a, float4 b) { return make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
 __device__ __forceinline__ float4 mul4(float4 a, float4 b) { return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w); }
 __device__ __forceinline__ float4 scl4(float4 a, float s) { return make_float4(a.x * s, a.y * s, a.z * s, a.w * s); }
 __device__ __forceinline__ float dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
-__device__ __forceinline__ float4 max4(float4 a, float4 b) { return make_float4(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z), fmaxf(a.w, b.w)); }
-__device__ __forceinline__ float comp(float4 v, u32 i) { return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w)); }
 
-__shared__ float wred[256];
-__shared__ float winv;
-__shared__ float4 wx[256];
-__shared__ float4 wo[128];
-__shared__ float4 wp[128];
-__shared__ float wnq;
-__shared__ float wnk;
-__shared__ u32 wsel;
+__device__ __forceinline__ float warp_reduce(float v) {
+    v += __shfl_down_sync(0xffffffffu, v, 16);
+    v += __shfl_down_sync(0xffffffffu, v, 8);
+    v += __shfl_down_sync(0xffffffffu, v, 4);
+    v += __shfl_down_sync(0xffffffffu, v, 2);
+    v += __shfl_down_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+__device__ __forceinline__ float warp_all_sum(float v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+
+__device__ __forceinline__ void load_sx(float4* dst, const float4* src, u32 n4, u32 lid, u32 bthreads) {
+    for (u32 i = lid; i < n4; i += bthreads) dst[i] = src[i];
+}
 
 // ------------------------------------------------------------ the matrices
 #if Q8
-// q8_2f: w[o, i] = q[o, i] row[o] col[i]; the stage that makes a matrix's input
-// multiplies in the column field once (`fold_*`), so a row reads only its codes.
 __device__ __forceinline__ u32 x_in(u32 i) { return S_FOLD + i * 1024u; }
+__device__ __forceinline__ u32 x_slot_word(u32 i) { return x_in(i) >> 2u; }
 __device__ __forceinline__ float4 fold4(const float* small1, const u32* md, u32 e, u32 cell, float4 v) {
     return mul4(v, small4[(md[e + 2u] >> 2u) + cell]);
 }
@@ -118,50 +117,48 @@ __device__ __forceinline__ float4 u4(u32 v) {
     return make_float4((float)(signed char)(v & 0xFFu), (float)(signed char)((v >> 8) & 0xFFu),
                        (float)(signed char)((v >> 16) & 0xFFu), (float)(signed char)(v >> 24));
 }
-__device__ __forceinline__ float4 q16(uint4 w, const float* s1, u32 xb) {
-    return add4(add4(mul4(u4(w.x), s4[xb]), mul4(u4(w.y), s4[xb + 1u])), add4(mul4(u4(w.z), s4[xb + 2u]), mul4(u4(w.w), s4[xb + 3u])));
+__device__ __forceinline__ float4 q16(uint4 w, const float4* xv, u32 xb4) {
+    return add4(add4(mul4(u4(w.x), xv[xb4]), mul4(u4(w.y), xv[xb4 + 1u])),
+                add4(mul4(u4(w.z), xv[xb4 + 2u]), mul4(u4(w.w), xv[xb4 + 3u])));
 }
-__device__ float mv_part(const float* small1, const u32* md, const uint4* mats, const float* s1, u32 e, u32 row, u32 ch, u32 cols, u32 x) {
-    const u32 first = ch * CHUNK;
-    const u32 n = min(CHUNK, cols - first) >> 4u;
-    const u32 o = (md[e] + row * cols + first) >> 4u;
-    const u32 xb = (x + first) >> 2u;
-    float4 a = f4(0.0f);
-    for (u32 j = 0; j < n; j++) a = add4(a, q16(mats[o + j], s1, xb + 4u * j));
-    return hsum(a) * small1[md[e + 1u] + row];
-}
-__device__ float mv(const float* small1, const u32* md, const uint4* mats, const float* s1, u32 e, u32 row, u32 cols, u32 x) {
+__device__ __forceinline__ float mv_warp_sx(const float* small1, const u32* md, const uint4* mats, const float4* xbuf, u32 e, u32 row, u32 cols, u32 lane) {
     const u32 n = cols >> 4u;
     const u32 o = (md[e] + row * cols) >> 4u;
-    const u32 xb = x >> 2u;
     float4 a = f4(0.0f);
-    for (u32 j = 0; j < n; j++) a = add4(a, q16(mats[o + j], s1, xb + 4u * j));
-    return hsum(a) * small1[md[e + 1u] + row];
+    for (u32 j = lane; j < n; j += 32u) a = add4(a, q16(__ldg(&mats[o + j]), xbuf, 4u * j));
+    return warp_reduce(hsum(a)) * small1[md[e + 1u] + row];
 }
-__device__ float2 mv2r(const float* small1, const u32* md, const uint4* mats, const float* s1, u32 ea, u32 ra, u32 eb, u32 rbb, u32 cols, u32 xa, u32 xbb) {
+__device__ __forceinline__ float2 mv2_warp_sx2(const float* small1, const u32* md, const uint4* mats, const float4* xbuf_a, const float4* xbuf_b, u32 ea, u32 eb, u32 row, u32 cols, u32 lane) {
     const u32 n = cols >> 4u;
-    const u32 oa = (md[ea] + ra * cols) >> 4u, ob = (md[eb] + rbb * cols) >> 4u;
-    const u32 va = xa >> 2u, vb = xbb >> 2u;
+    const u32 oa = (md[ea] + row * cols) >> 4u, ob = (md[eb] + row * cols) >> 4u;
     float4 a = f4(0.0f), b = f4(0.0f);
-    for (u32 j = 0; j < n; j++) {
-        a = add4(a, q16(mats[oa + j], s1, va + 4u * j));
-        b = add4(b, q16(mats[ob + j], s1, vb + 4u * j));
+    for (u32 j = lane; j < n; j += 32u) {
+        a = add4(a, q16(__ldg(&mats[oa + j]), xbuf_a, 4u * j));
+        b = add4(b, q16(__ldg(&mats[ob + j]), xbuf_b, 4u * j));
     }
-    return make_float2(hsum(a) * small1[md[ea + 1u] + ra], hsum(b) * small1[md[eb + 1u] + rbb]);
+    return make_float2(warp_reduce(hsum(a)) * small1[md[ea + 1u] + row],
+                       warp_reduce(hsum(b)) * small1[md[eb + 1u] + row]);
 }
-__device__ float mv_head(const float* small1, const u32* md, const uint4* head_mat, const float* s1, u32 row) {
-    const u32 e = md[30u], hidden = md[0u];
-    const u32 n = hidden >> 4u;
-    const u32 o = (row * hidden) >> 4u;
-    const u32 xb = x_in(0u) >> 2u;
+__device__ __forceinline__ float2 mv2r_warp_sx(const float* small1, const u32* md, const uint4* mats, const float4* xbuf, u32 e, u32 ra, u32 rbb, u32 cols, u32 lane) {
+    const u32 n = cols >> 4u;
+    const u32 oa = (md[e] + ra * cols) >> 4u, ob = (md[e] + rbb * cols) >> 4u;
+    float4 a = f4(0.0f), b = f4(0.0f);
+    for (u32 j = lane; j < n; j += 32u) {
+        a = add4(a, q16(__ldg(&mats[oa + j]), xbuf, 4u * j));
+        b = add4(b, q16(__ldg(&mats[ob + j]), xbuf, 4u * j));
+    }
+    return make_float2(warp_reduce(hsum(a)) * small1[md[e + 1u] + ra],
+                       warp_reduce(hsum(b)) * small1[md[e + 1u] + rbb]);
+}
+__device__ __forceinline__ float mv_head_warp_sx(const float* small1, const u32* md, const uint4* head_mat, const float4* xbuf, u32 row, u32 lane) {
+    const u32 e = md[30u], hidden = md[0u], n = hidden >> 4u, o = (row * hidden) >> 4u;
     float4 a = f4(0.0f);
-    for (u32 j = 0; j < n; j++) a = add4(a, q16(head_mat[o + j], s1, xb + 4u * j));
-    return hsum(a) * small1[md[e + 1u] + row];
+    for (u32 j = lane; j < n; j += 32u) a = add4(a, q16(__ldg(&head_mat[o + j]), xbuf, 4u * j));
+    return warp_reduce(hsum(a)) * small1[md[e + 1u] + row];
 }
 #else
-// f16: a matrix word is its offset in values (a multiple of 8); the vector as
-// its stage left it.
 __device__ __forceinline__ u32 x_in(u32) { return S_NORM; }
+__device__ __forceinline__ u32 x_slot_word(u32) { return S_NORM >> 2u; }
 __device__ __forceinline__ float4 fold4(const float*, const u32*, u32, u32, float4 v) { return v; }
 __device__ __forceinline__ float fold1(const float*, const u32*, u32, u32, float v) { return v; }
 __device__ __forceinline__ void fold_lane(const float*, const u32*, float*, u32, u32, u32, float4) {}
@@ -175,66 +172,61 @@ __device__ __forceinline__ float4 d8(uint4 q, float4 v0, float4 v1) {
     return add4(mul4(make_float4(h16(q.x, 0), h16(q.x, 1), h16(q.y, 0), h16(q.y, 1)), v0),
                 mul4(make_float4(h16(q.z, 0), h16(q.z, 1), h16(q.w, 0), h16(q.w, 1)), v1));
 }
-__device__ float mv_part(const float*, const u32* md, const uint4* mats, const float* s1, u32 e, u32 row, u32 ch, u32 cols, u32 x) {
-    const u32 first = ch * CHUNK;
-    const u32 n = min(CHUNK, cols - first) >> 3u;
-    const u32 o = (e + row * cols + first) >> 3u;
-    const u32 xb = (x + first) >> 2u;
-    float4 a = f4(0.0f);
-    for (u32 j = 0; j < n; j++) a = add4(a, d8(mats[o + j], s4[xb + 2u * j], s4[xb + 2u * j + 1u]));
-    return hsum(a);
-}
-__device__ float mv(const float*, const u32* md, const uint4* mats, const float* s1, u32 e, u32 row, u32 cols, u32 x) {
+__device__ __forceinline__ float mv_warp_sx(const float*, const u32*, const uint4* mats, const float4* xbuf, u32 e, u32 row, u32 cols, u32 lane) {
     const u32 n = cols >> 3u;
     const u32 o = (e + row * cols) >> 3u;
-    const u32 xb = x >> 2u;
     float4 a = f4(0.0f);
-    for (u32 j = 0; j < n; j++) a = add4(a, d8(mats[o + j], s4[xb + 2u * j], s4[xb + 2u * j + 1u]));
-    return hsum(a);
+    for (u32 j = lane; j < n; j += 32u) a = add4(a, d8(__ldg(&mats[o + j]), xbuf[2u * j], xbuf[2u * j + 1u]));
+    return warp_reduce(hsum(a));
 }
-__device__ float2 mv2r(const float*, const u32* md, const uint4* mats, const float* s1, u32 ea, u32 ra, u32 eb, u32 rbb, u32 cols, u32 xa, u32 xbb) {
+__device__ __forceinline__ float2 mv2_warp_sx2(const float*, const u32*, const uint4* mats, const float4* xbuf_a, const float4* xbuf_b, u32 ea, u32 eb, u32 row, u32 cols, u32 lane) {
     const u32 n = cols >> 3u;
-    const u32 oa = (ea + ra * cols) >> 3u, ob = (eb + rbb * cols) >> 3u;
-    const u32 va = xa >> 2u, vb = xbb >> 2u;
+    const u32 oa = (ea + row * cols) >> 3u, ob = (eb + row * cols) >> 3u;
     float4 a = f4(0.0f), b = f4(0.0f);
-    for (u32 j = 0; j < n; j++) {
-        a = add4(a, d8(mats[oa + j], s4[va + 2u * j], s4[va + 2u * j + 1u]));
-        b = add4(b, d8(mats[ob + j], s4[vb + 2u * j], s4[vb + 2u * j + 1u]));
+    for (u32 j = lane; j < n; j += 32u) {
+        a = add4(a, d8(__ldg(&mats[oa + j]), xbuf_a[2u * j], xbuf_a[2u * j + 1u]));
+        b = add4(b, d8(__ldg(&mats[ob + j]), xbuf_b[2u * j], xbuf_b[2u * j + 1u]));
     }
-    return make_float2(hsum(a), hsum(b));
+    return make_float2(warp_reduce(hsum(a)), warp_reduce(hsum(b)));
 }
-__device__ float mv_head(const float*, const u32* md, const uint4* head_mat, const float* s1, u32 row) {
-    const u32 hidden = md[0u];
-    const u32 n = hidden >> 3u;
-    const u32 o = (row * hidden) >> 3u;
-    const u32 xb = x_in(0u) >> 2u;
+__device__ __forceinline__ float2 mv2r_warp_sx(const float*, const u32*, const uint4* mats, const float4* xbuf, u32 e, u32 ra, u32 rbb, u32 cols, u32 lane) {
+    const u32 n = cols >> 3u;
+    const u32 oa = (e + ra * cols) >> 3u, ob = (e + rbb * cols) >> 3u;
+    float4 a = f4(0.0f), b = f4(0.0f);
+    for (u32 j = lane; j < n; j += 32u) {
+        const float4 v0 = xbuf[2u * j], v1 = xbuf[2u * j + 1u];
+        a = add4(a, d8(__ldg(&mats[oa + j]), v0, v1));
+        b = add4(b, d8(__ldg(&mats[ob + j]), v0, v1));
+    }
+    return make_float2(warp_reduce(hsum(a)), warp_reduce(hsum(b)));
+}
+__device__ __forceinline__ float mv_head_warp_sx(const float*, const u32* md, const uint4* head_mat, const float4* xbuf, u32 row, u32 lane) {
+    const u32 hidden = md[0u], n = hidden >> 3u, o = (row * hidden) >> 3u;
     float4 a = f4(0.0f);
-    for (u32 j = 0; j < n; j++) a = add4(a, d8(head_mat[o + j], s4[xb + 2u * j], s4[xb + 2u * j + 1u]));
-    return hsum(a);
+    for (u32 j = lane; j < n; j += 32u) a = add4(a, d8(__ldg(&head_mat[o + j]), xbuf[2u * j], xbuf[2u * j + 1u]));
+    return warp_reduce(hsum(a));
 }
 #endif
-#define MV(e, row, cols, x) mv(small1, md, mats, s1, e, row, cols, x)
-#define MV2(ea, eb, row, cols, xa, xb) mv2r(small1, md, mats, s1, ea, row, eb, row, cols, xa, xb)
-#define MV2R(ea, ra, eb, rbb, cols, xa, xb) mv2r(small1, md, mats, s1, ea, ra, eb, rbb, cols, xa, xb)
-#define MV_PART(e, row, ch, cols, x) mv_part(small1, md, mats, s1, e, row, ch, cols, x)
 #define FOLD_LANE(i, e, lid, v) fold_lane(small1, md, s1, i, e, lid, v)
 
 // --------------------------------------------------------------- the norms
-// RMSNorm into the scratch plane: a lane per four values.
-__device__ float4 norm_lanes(EW_ARGS, u32 lid, bool from_final, u32 wbase, u32 pbase, u32 parts) {
+__device__ float4 norm_lanes(EW_ARGS, u32 lid, bool from_final, u32 wbase, u32 parts, float* wred, float& winv) {
     const u32 hidden = md[0u];
     const u32 n = hidden >> 2u;
     float4 v = f4(0.0f);
+    float sq = 0.0f;
     if (lid < n) {
         v = hb4[lid];
-        for (u32 c = 0; c < parts; c++) v = add4(v, s4[((pbase + c * PART_STRIDE) >> 2u) + lid]);
+        if (parts > 0u) v = add4(v, s4[(S_PARTS >> 2u) + lid]);
         hb4[lid] = v;
-        wred[lid] = dot4(v, v);
+        sq = dot4(v, v);
     }
+    sq = warp_reduce(sq);
+    if ((lid & 31u) == 0u) wred[lid >> 5u] = sq;
     __syncthreads();
-    if (lid == 0) {
+    if (lid == 0u) {
         float t = 0.0f;
-        for (u32 j = 0; j < n; j++) t += wred[j];
+        for (u32 w = 0u; w < 8u; w++) t += wred[w];
         winv = rsqrtf(t / (float)hidden + p.eps);
     }
     __syncthreads();
@@ -250,9 +242,18 @@ __device__ float4 norm_lanes(EW_ARGS, u32 lid, bool from_final, u32 wbase, u32 p
 
 extern "C" __global__ void __launch_bounds__(256) ew_norm(EW_ARGS) {
     EW_Z;
+    __shared__ float wred[8];
+    __shared__ float winv;
     const u32 lid = threadIdx.x, r = rb(p);
-    // the first layer starts from the token embedding, the others from an FFN
-    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 1u], S_PARTS_FFN, p.layer == 0u ? 0u : chunks(md[1u]));
+    if (p.layer == 0u && md[23u] != UMAX) {
+        const u32 half = md[16u] >> 1u;
+        if (lid < half) {
+            const double ang = (double)p.position * (double)small1[md[23u] + lid];
+            s1[S_ROPE + lid] = (float)cos(ang);
+            s1[S_ROPE + half + lid] = (float)sin(ang);
+        }
+    }
+    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 1u], p.layer == 0u ? 0u : 1u, wred, winv);
     if (lid >= (md[0u] >> 2u)) return;
     if (md[r] == 4u) {
         FOLD_LANE(0u, md[r + 56u], lid, v);
@@ -268,19 +269,22 @@ extern "C" __global__ void __launch_bounds__(256) ew_norm(EW_ARGS) {
 
 extern "C" __global__ void __launch_bounds__(256) ew_post_norm(EW_ARGS) {
     EW_Z;
+    __shared__ float wred[8];
+    __shared__ float winv;
     const u32 lid = threadIdx.x, r = rb(p);
-    const u32 cols = md[r] == 4u ? md[24u] * md[27u] : md[7u] * md[9u];
-    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 2u], S_PARTS, chunks(cols));
+    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 2u], 1u, wred, winv);
     if (lid >= (md[0u] >> 2u)) return;
     FOLD_LANE(0u, md[r + 21u], lid, v);
     FOLD_LANE(1u, md[r + 22u], lid, v);
 }
 
-// The final norm and the cluster scores, as log probabilities, for the head's gate.
 extern "C" __global__ void __launch_bounds__(256) ew_final_norm(EW_ARGS) {
     EW_Z;
+    __shared__ float wred[256];
+    __shared__ float winv;
+    __shared__ float4 wx[256];
     const u32 lid = threadIdx.x;
-    const float4 v = norm_lanes(NORM_ARGS, lid, true, 0u, S_PARTS_FFN, chunks(md[1u]));
+    const float4 v = norm_lanes(NORM_ARGS, lid, true, 0u, 1u, wred, winv);
     const u32 n = md[0u] >> 2u;
     if (lid < n) {
         wx[lid] = v;
@@ -294,7 +298,7 @@ extern "C" __global__ void __launch_bounds__(256) ew_final_norm(EW_ARGS) {
         wred[lid] = hsum(z);
     }
     __syncthreads();
-    if (lid == 0) {
+    if (lid == 0u) {
         float mx = -FMAX;
         for (u32 j = 0; j < nc; j++) mx = fmaxf(mx, wred[j]);
         float se = 0.0f;
@@ -305,51 +309,125 @@ extern "C" __global__ void __launch_bounds__(256) ew_final_norm(EW_ARGS) {
     if (lid < nc) l1[p.vocab + lid] = wred[lid] - winv;
 }
 
-// ------------------------------------------------------------------- GDN
-// The projections of the normed token; q/k/v through the depthwise causal conv
-// and the ring shift in the same thread.
-extern "C" __global__ void __launch_bounds__(32) ew_gdn_project(EW_ARGS) {
+// ------------------------------------------------------------------- GDN (8 warps/block = 256)
+extern "C" __global__ void __launch_bounds__(256) ew_gdn_project(EW_ARGS) {
     EW_Z;
+    __shared__ float4 sx[256];
+#if Q8
+    __shared__ float4 sy[256];
+#endif
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
     const u32 r = rb(p), hidden = md[0u], nv = md[24u], vd = nv * md[27u], cdim = md[29u];
-    u32 id = blockIdx.x * 32u + threadIdx.x;
+    const u32 row0 = blockIdx.x * 8u, id = row0 + warp;
+#if Q8
+    if (row0 < cdim) {
+        load_sx(sx, s4 + x_slot_word(0u), hidden >> 2u, lid, 256u);
+    } else if (row0 < cdim + vd) {
+        load_sx(sx, s4 + x_slot_word(1u), hidden >> 2u, lid, 256u);
+    } else {
+        load_sx(sx, s4 + x_slot_word(2u), hidden >> 2u, lid, 256u);
+        load_sx(sy, s4 + x_slot_word(3u), hidden >> 2u, lid, 256u);
+    }
+#else
+    load_sx(sx, s4 + (S_NORM >> 2u), hidden >> 2u, lid, 256u);
+#endif
+    __syncthreads();
     if (id < cdim) {
-        const float x = MV(md[r + 56u], id, hidden, x_in(0u));
-        const u32 kk = md[28u], ring = md[r + 25u], taps = md[r + 60u] + id * kk;
-        float acc = x * small1[taps + kk - 1u];
-        for (u32 j = 0; j + 1u < kk; j++) acc += state1[ring + j * cdim + id] * small1[taps + j];
-        s1[S_GDN_CQ + id] = acc / (1.0f + expf(-acc));
-        for (u32 j = 0; j + 2u < kk; j++) state1[ring + j * cdim + id] = state1[ring + (j + 1u) * cdim + id];
-        if (kk > 1u) state1[ring + (kk - 2u) * cdim + id] = x;
+        const float x = mv_warp_sx(small1, md, mats, sx, md[r + 56u], id, hidden, lane);
+        if (lane == 0u) {
+            const u32 kk = md[28u], ring = md[r + 25u], taps = md[r + 60u] + id * kk;
+            float acc = x * small1[taps + kk - 1u];
+            for (u32 j = 0; j + 1u < kk; j++) acc += state1[ring + j * cdim + id] * small1[taps + j];
+            s1[S_GDN_CQ + id] = acc / (1.0f + expf(-acc));
+            for (u32 j = 0; j + 2u < kk; j++) state1[ring + j * cdim + id] = state1[ring + (j + 1u) * cdim + id];
+            if (kk > 1u) state1[ring + (kk - 2u) * cdim + id] = x;
+        }
         return;
     }
-    id -= cdim;
-    if (id < vd) {
-        s1[S_GDN_Z + id] = MV(md[r + 57u], id, hidden, x_in(1u));
+    const u32 iz = id - cdim;
+    if (iz < vd) {
+        const float z = mv_warp_sx(small1, md, mats, sx, md[r + 57u], iz, hidden, lane);
+        if (lane == 0u) s1[S_GDN_Z + iz] = z;
         return;
     }
-    id -= vd;
-    if (id < nv) {
-        const float2 ab = MV2(md[r + 58u], md[r + 59u], id, hidden, x_in(2u), x_in(3u));
-        s1[S_GDN_A + id] = ab.x;
-        s1[S_GDN_B + id] = ab.y;
+    const u32 iab = iz - vd;
+    if (iab < nv) {
+#if Q8
+        const float2 ab = mv2_warp_sx2(small1, md, mats, sx, sy, md[r + 58u], md[r + 59u], iab, hidden, lane);
+#else
+        const float2 ab = mv2_warp_sx2(small1, md, mats, sx, sx, md[r + 58u], md[r + 59u], iab, hidden, lane);
+#endif
+        if (lane == 0u) {
+            s1[S_GDN_A + iab] = ab.x;
+            s1[S_GDN_B + iab] = ab.y;
+        }
     }
 }
 
-extern "C" __global__ void __launch_bounds__(32) ew_gdn_out(EW_ARGS) {
+extern "C" __global__ void __launch_bounds__(256) ew_gdn_proj_b(EW_ARGS) {
     EW_Z;
-    const u32 g = blockIdx.x * 32u + threadIdx.x;
-    const u32 vd = md[24u] * md[27u];
-    const u32 k = chunks(vd), id = g / k, ch = g % k;
-    if (id >= md[0u]) return;
-    s1[S_PARTS + ch * PART_STRIDE + id] = MV_PART(md[rb(p) + 29u], id, ch, vd, S_GDN_O);
+    __shared__ float4 sx[256];
+#if Q8
+    __shared__ float4 sy[256];
+#endif
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 r = rb(p), hidden = md[0u], nv = md[24u], vd = nv * md[27u], cdim = md[29u];
+    const u32 row0 = blockIdx.x * 8u, id = row0 + warp;
+#if Q8
+    if (row0 < cdim) {
+        load_sx(sx, s4 + x_slot_word(0u), hidden >> 2u, lid, 256u);
+    } else if (row0 < cdim + vd) {
+        load_sx(sx, s4 + x_slot_word(1u), hidden >> 2u, lid, 256u);
+    } else {
+        load_sx(sx, s4 + x_slot_word(2u), hidden >> 2u, lid, 256u);
+        load_sx(sy, s4 + x_slot_word(3u), hidden >> 2u, lid, 256u);
+    }
+#else
+    load_sx(sx, s4 + (S_NORM >> 2u), hidden >> 2u, lid, 256u);
+#endif
+    __syncthreads();
+    if (id < cdim) {
+        const float x = mv_warp_sx(small1, md, mats, sx, md[r + 56u], id, hidden, lane);
+        if (lane == 0u) s1[S_GDN_QKV + id] = x;
+        return;
+    }
+    const u32 iz = id - cdim;
+    if (iz < vd) {
+        const float z = mv_warp_sx(small1, md, mats, sx, md[r + 57u], iz, hidden, lane);
+        if (lane == 0u) s1[S_GDN_Z + iz] = z;
+        return;
+    }
+    const u32 iab = iz - vd;
+    if (iab < nv) {
+#if Q8
+        const float2 ab = mv2_warp_sx2(small1, md, mats, sx, sy, md[r + 58u], md[r + 59u], iab, hidden, lane);
+#else
+        const float2 ab = mv2_warp_sx2(small1, md, mats, sx, sx, md[r + 58u], md[r + 59u], iab, hidden, lane);
+#endif
+        if (lane == 0u) {
+            s1[S_GDN_A + iab] = ab.x;
+            s1[S_GDN_B + iab] = ab.y;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ew_gdn_out(EW_ARGS) {
+    EW_Z;
+    __shared__ float4 sx[256];
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 vd = md[24u] * md[27u], hidden = md[0u];
+    const u32 id = blockIdx.x * 8u + warp;
+    load_sx(sx, s4 + (S_GDN_O >> 2u), vd >> 2u, lid, 256u);
+    __syncthreads();
+    if (id >= hidden) return;
+    const float y = mv_warp_sx(small1, md, mats, sx, md[rb(p) + 29u], id, vd, lane);
+    if (lane == 0u) s1[S_PARTS + id] = y;
 }
 
 __device__ __forceinline__ float gdn_softplus(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
 
-// The delta-rule state step and the gated RMSNorm of one head (a block of 128).
-__device__ void gdn_step_one(EW_ARGS, u32 lid, u32 h) {
-    const u32 nv = md[24u];
-    const u32 nk = md[25u], dk = md[26u], dv = md[27u], kk = md[28u], cdim = md[29u];
+__device__ void gdn_step_one(EW_ARGS, u32 lid, u32 h, float4* wo, float4* wp, float* wred, float& wnq, float& wnk, float& winv) {
+    const u32 nv = md[24u], nk = md[25u], dk = md[26u], dv = md[27u], kk = md[28u], cdim = md[29u];
     const u32 dv4 = dv >> 2u, dk4 = dk >> 2u, r = rb(p);
     const u32 ko = h / (nv / nk), kd = nk * dk;
     const u32 qb = (S_GDN_CQ + ko * dk) >> 2u, kb = (S_GDN_CQ + kd + ko * dk) >> 2u;
@@ -360,7 +438,7 @@ __device__ void gdn_step_one(EW_ARGS, u32 lid, u32 h) {
     }
     wo[lid] = make_float4(a.x, a.y, 0.0f, 0.0f);
     __syncthreads();
-    if (lid == 0) {
+    if (lid == 0u) {
         float tx = 0.0f, ty = 0.0f;
         for (u32 j = 0; j < dk4; j++) {
             tx += wo[j].x;
@@ -418,7 +496,7 @@ __device__ void gdn_step_one(EW_ARGS, u32 lid, u32 h) {
         wred[lid] = dot4(o, o);
     }
     __syncthreads();
-    if (lid == 0) {
+    if (lid == 0u) {
         float t = 0.0f;
         for (u32 j = 0; j < dv4; j++) t += wred[j];
         winv = 1.0f / sqrtf(t / (float)dv + p.eps);
@@ -433,47 +511,30 @@ __device__ void gdn_step_one(EW_ARGS, u32 lid, u32 h) {
 }
 
 extern "C" __global__ void __launch_bounds__(128) ew_gdn_step(EW_ARGS) {
+    EW_Z;
+    __shared__ float4 wo[128];
+    __shared__ float4 wp[128];
+    __shared__ float wred[64];
+    __shared__ float wnq, wnk, winv;
     const u32 h = blockIdx.x;
     if (h >= md[24u]) return;
-    gdn_step_one(NORM_ARGS, threadIdx.x, h);
+    gdn_step_one(NORM_ARGS, threadIdx.x, h, wo, wp, wred, wnq, wnk, winv);
 }
 
-// The same step over every position of a chunk, in order, one head a block.
 extern "C" __global__ void __launch_bounds__(128) ew_gdn_step_n(EW_ARGS) {
+    __shared__ float4 wo[128];
+    __shared__ float4 wp[128];
+    __shared__ float wred[64];
+    __shared__ float wnq, wnk, winv;
     const u32 h = blockIdx.x;
     if (h >= md[24u]) return;
     float* const base = s1;
     for (u32 t = 0; t < p.count; t++) {
         s1 = base + (size_t)t * p.stride;
-        gdn_step_one(NORM_ARGS, threadIdx.x, h);
+        gdn_step_one(NORM_ARGS, threadIdx.x, h, wo, wp, wred, wnq, wnk, winv);
     }
 }
 
-// The projections of a chunk's normed tokens, a position a z: q/k/v into their own
-// plane, the gate's z and the decay's a, b. The conv over the positions is `ew_gdn_conv`.
-extern "C" __global__ void __launch_bounds__(32) ew_gdn_proj_b(EW_ARGS) {
-    EW_Z;
-    const u32 r = rb(p), hidden = md[0u], nv = md[24u], vd = nv * md[27u], cdim = md[29u];
-    u32 id = blockIdx.x * 32u + threadIdx.x;
-    if (id < cdim) {
-        s1[S_GDN_QKV + id] = MV(md[r + 56u], id, hidden, x_in(0u));
-        return;
-    }
-    id -= cdim;
-    if (id < vd) {
-        s1[S_GDN_Z + id] = MV(md[r + 57u], id, hidden, x_in(1u));
-        return;
-    }
-    id -= vd;
-    if (id < nv) {
-        const float2 ab = MV2(md[r + 58u], md[r + 59u], id, hidden, x_in(2u), x_in(3u));
-        s1[S_GDN_A + id] = ab.x;
-        s1[S_GDN_B + id] = ab.y;
-    }
-}
-
-// The depthwise causal conv of a chunk: a channel a thread, its positions in order,
-// the ring of the last kk - 1 inputs read once and written back once.
 extern "C" __global__ void __launch_bounds__(32) ew_gdn_conv(EW_ARGS) {
     const u32 r = rb(p), cdim = md[29u], kk = md[28u], ring = md[r + 25u];
     const u32 id = blockIdx.x * 32u + threadIdx.x;
@@ -493,256 +554,245 @@ extern "C" __global__ void __launch_bounds__(32) ew_gdn_conv(EW_ARGS) {
     for (u32 j = 0; j + 1u < kk; j++) state1[ring + j * cdim + id] = h[j];
 }
 
-// ------------------------------------------------------------ the anchor
+// ------------------------------------------------------------ Fused Bounded Anchor
 __device__ __forceinline__ u32 group_window(const float* small1, const u32* md, u32 kh) {
     if (md[22u] != UMAX) return (u32)small1[md[22u] + kh];
     return md[18u];
 }
-__device__ __forceinline__ u32 score_stride(const u32* md) { return (md[18u] + md[20u] + 3u) & ~3u; }
 __device__ __forceinline__ u32 ring_slot(u32 pm, u32 d, u32 w) { return pm >= d ? pm - d : pm + w - d; }
 
-// The rotation goes on the absolute position (the host writes its angles per
-// token), so the ring holds rotated keys and a score is a plain dot product.
-extern "C" __global__ void __launch_bounds__(32) ew_anchor_project(EW_ARGS) {
+extern "C" __global__ void __launch_bounds__(256) ew_anchor_project(EW_ARGS) {
     EW_Z;
+    __shared__ float4 sx[256];
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
     const u32 r = rb(p), hidden = md[0u], hd = md[9u];
     const u32 qrows = md[7u] * hd, krows = md[8u] * hd, half = md[16u] >> 1u;
-    u32 id = blockIdx.x * 32u + threadIdx.x;
+    const u32 row0 = blockIdx.x * 8u, id = row0 + warp;
+#if Q8
+    if (row0 < qrows) {
+        load_sx(sx, s4 + x_slot_word(0u), hidden >> 2u, lid, 256u);
+    } else if (row0 < qrows + krows) {
+        load_sx(sx, s4 + x_slot_word(1u), hidden >> 2u, lid, 256u);
+    } else {
+        load_sx(sx, s4 + x_slot_word(2u), hidden >> 2u, lid, 256u);
+    }
+#else
+    load_sx(sx, s4 + (S_NORM >> 2u), hidden >> 2u, lid, 256u);
+#endif
+    __syncthreads();
     if (id < qrows) {
         const u32 rel = id % hd;
         if (rel < half) {
-            const float2 q = MV2R(md[r + 11u], id, md[r + 11u], id + half, hidden, x_in(0u), x_in(0u));
-            const float c = s1[S_ROPE + rel], sn = s1[S_ROPE + half + rel];
-            s1[CP_Q + id] = q.x * c - q.y * sn;
-            s1[CP_Q + id + half] = q.x * sn + q.y * c;
+            const float2 q = mv2r_warp_sx(small1, md, mats, sx, md[r + 11u], id, id + half, hidden, lane);
+            if (lane == 0u) {
+                const float c = s1[S_ROPE + rel], sn = s1[S_ROPE + half + rel];
+                s1[CP_Q + id] = q.x * c - q.y * sn;
+                s1[CP_Q + id + half] = q.x * sn + q.y * c;
+            }
         } else if (rel >= 2u * half) {
-            s1[CP_Q + id] = MV(md[r + 11u], id, hidden, x_in(0u));
+            const float q = mv_warp_sx(small1, md, mats, sx, md[r + 11u], id, hidden, lane);
+            if (lane == 0u) s1[CP_Q + id] = q;
         }
         return;
     }
-    id -= qrows;
-    const u32 w = md[18u];
-    if (id < krows) {
-        const u32 rel = id % hd;
-        const u32 o = md[r + 26u] + ((id / hd) * w + p.position % w) * hd + rel;
+    const u32 ik = id - qrows, w = md[18u];
+    if (ik < krows) {
+        const u32 rel = ik % hd;
+        const u32 o = md[r + 26u] + ((ik / hd) * w + p.position % w) * hd + rel;
         if (rel < half) {
-            const float2 k = MV2R(md[r + 12u], id, md[r + 12u], id + half, hidden, x_in(1u), x_in(1u));
-            const float c = s1[S_ROPE + rel], sn = s1[S_ROPE + half + rel];
-            kv1[o] = k.x * c - k.y * sn;
-            kv1[o + half] = k.x * sn + k.y * c;
+            const float2 k = mv2r_warp_sx(small1, md, mats, sx, md[r + 12u], ik, ik + half, hidden, lane);
+            if (lane == 0u) {
+                const float c = s1[S_ROPE + rel], sn = s1[S_ROPE + half + rel];
+                kv1[o] = k.x * c - k.y * sn;
+                kv1[o + half] = k.x * sn + k.y * c;
+            }
         } else if (rel >= 2u * half) {
-            kv1[o] = MV(md[r + 12u], id, hidden, x_in(1u));
+            const float k = mv_warp_sx(small1, md, mats, sx, md[r + 12u], ik, hidden, lane);
+            if (lane == 0u) kv1[o] = k;
         }
         return;
     }
-    id -= krows;
-    if (id >= krows) return;
-    const u32 o = md[r + 26u] + ((id / hd) * w + p.position % w) * hd + id % hd;
-    kv1[o + md[8u] * w * hd] = MV(md[r + 13u], id, hidden, x_in(2u));
-}
-
-__device__ float attend_score_one(EW_ARGS, u32 hq, u32 kh, u32 u) {
-    const u32 hd = md[9u], w = md[18u], sink = md[20u], r = rb(p), n = hd >> 2u;
-    const u32 qb = (CP_Q + hq * hd) >> 2u;
-    float4 dv = f4(0.0f);
-    if (u < sink) {
-        // a sink key has no position: the query goes back to its plain form
-        const u32 k = (md[r + 27u] + (kh * sink + u) * hd) >> 2u;
-        const u32 half = md[16u] >> 1u, h4 = half >> 2u, co = S_ROPE >> 2u;
-        for (u32 i = 0; i < h4; i++) {
-            const float4 q0 = s4[qb + i], q1 = s4[qb + h4 + i], c = s4[co + i], sn = s4[co + h4 + i];
-            dv = add4(dv, add4(mul4(add4(mul4(q0, c), mul4(q1, sn)), small4[k + i]), mul4(sub4(mul4(q1, c), mul4(q0, sn)), small4[k + h4 + i])));
-        }
-        for (u32 j = 2u * h4; j < n; j++) dv = add4(dv, mul4(s4[qb + j], small4[k + j]));
-    } else {
-        const u32 ko = (md[r + 26u] + (kh * w + ring_slot(p.position % w, u - sink, w)) * hd) >> 2u;
-        for (u32 j = 0; j < n; j++) dv = add4(dv, mul4(s4[qb + j], kv4[ko + j]));
+    const u32 iv = ik - krows;
+    if (iv >= krows) return;
+    const float v = mv_warp_sx(small1, md, mats, sx, md[r + 13u], iv, hidden, lane);
+    if (lane == 0u) {
+        const u32 o = md[r + 26u] + ((iv / hd) * w + p.position % w) * hd + iv % hd;
+        kv1[o + md[8u] * w * hd] = v;
     }
-    return hsum(dv) * rsqrtf((float)hd);
 }
 
-extern "C" __global__ void __launch_bounds__(32) ew_attend_score(EW_ARGS) {
+// Single-pass 8-warp Flash-style bounded attention (`<<<(qh, 1, z), 256>>>`):
+// grid is 100% independent of position -> single static CUDA Graph per DevSeq!
+extern "C" __global__ void __launch_bounds__(256) ew_attend_fused(EW_ARGS) {
     EW_Z;
-    const u32 g = blockIdx.x * 32u + threadIdx.x;
-    const u32 qheads = md[7u], sink = md[20u], w = md[18u];
-    const u32 per = (sink + min(p.position + 1u, w) + 3u) >> 2u;
-    const u32 hq = g / per, u4i = g % per;
+    __shared__ float4 sq[32];
+    __shared__ float4 sq_unrot[32];
+    __shared__ float4 s_rope[32];
+    __shared__ float w_m[8];
+    __shared__ float w_l[8];
+    __shared__ float4 w_acc[256];
+    __shared__ float m_glob;
+    __shared__ float l_glob;
+
+    const u32 hq = blockIdx.x, lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 qheads = md[7u];
     if (hq >= qheads) return;
+    const u32 hd = md[9u], n = hd >> 2u, w = md[18u], sink = md[20u], r = rb(p);
     const u32 kh = hq / (qheads / md[8u]);
     const u32 total = sink + min(p.position + 1u, group_window(small1, md, kh));
-    if (u4i * 4u >= total) return;
-    const u32 cell = ((S_SC + 256u + hq * score_stride(md)) >> 2u) + u4i;
-    const u32 first = u4i * 4u;
-    // a cell past the head's last key stays below every score
-    if (first < sink || first + 4u > total) {
-        float out[4] = {-FMAX, -FMAX, -FMAX, -FMAX};
-        for (u32 c = 0; c < 4u; c++) {
-            const u32 u = first + c;
-            if (u < total) out[c] = attend_score_one(NORM_ARGS, hq, kh, u);
-        }
-        s4[cell] = make_float4(out[0], out[1], out[2], out[3]);
-        return;
-    }
-    // four ring rows against one read of the query
-    const u32 hd = md[9u], n = hd >> 2u, qb = (CP_Q + hq * hd) >> 2u;
-    const u32 ring = md[rb(p) + 26u] + kh * w * hd, pm = p.position % w, d = first - sink;
-    const u32 k0 = (ring + ring_slot(pm, d, w) * hd) >> 2u, k1 = (ring + ring_slot(pm, d + 1u, w) * hd) >> 2u;
-    const u32 k2 = (ring + ring_slot(pm, d + 2u, w) * hd) >> 2u, k3 = (ring + ring_slot(pm, d + 3u, w) * hd) >> 2u;
-    float4 z0 = f4(0.0f), z1 = f4(0.0f), z2 = f4(0.0f), z3 = f4(0.0f);
-    for (u32 j = 0; j < n; j++) {
-        const float4 q = s4[qb + j];
-        z0 = add4(z0, mul4(q, kv4[k0 + j]));
-        z1 = add4(z1, mul4(q, kv4[k1 + j]));
-        z2 = add4(z2, mul4(q, kv4[k2 + j]));
-        z3 = add4(z3, mul4(q, kv4[k3 + j]));
-    }
-    s4[cell] = scl4(make_float4(hsum(z0), hsum(z1), hsum(z2), hsum(z3)), rsqrtf((float)hd));
-}
+    const u32 half = md[16u] >> 1u, h4 = half >> 2u;
 
-// The softmax of one head; a key below e^-16 of the largest leaves the list.
-extern "C" __global__ void ew_attend_weights(EW_ARGS) {
-    EW_Z;
-    const u32 hq = blockIdx.x;
-    const u32 qheads = md[7u];
-    if (hq >= qheads || threadIdx.x != 0) return;
-    const u32 kh = hq / (qheads / md[8u]);
-    const u32 total = md[20u] + min(p.position + 1u, group_window(small1, md, kh));
-    const u32 stride = score_stride(md);
-    const u32 b4 = (S_SC + 256u + hq * stride) >> 2u;
-    const u32 woo = S_SC + 256u + (qheads + hq) * stride, uo = S_SC + 256u + (2u * qheads + hq) * stride;
-    const u32 n4 = (total + 3u) >> 2u;
-    float4 mx4 = f4(-FMAX);
-    for (u32 u = 0; u < n4; u++) mx4 = max4(mx4, s4[b4 + u]);
-    const float mx = fmaxf(fmaxf(mx4.x, mx4.y), fmaxf(mx4.z, mx4.w));
-    float l = 0.0f;
-    u32 count = 0;
-    for (u32 u = 0; u < n4; u++) {
-        const float4 d = sub4(s4[b4 + u], f4(mx));
-        for (u32 c = 0; c < 4u; c++) {
-            const float dc = comp(d, c);
-            if (dc >= WEIGHT_FLOOR) {
-                const float v = expf(dc);
-                l += v;
-                s1[woo + count] = v;
-                s1[uo + count] = (float)(u * 4u + c);
-                count++;
+    if (lid < n) sq[lid] = s4[((CP_Q + hq * hd) >> 2u) + lid];
+    if (lid < (md[16u] >> 2u)) s_rope[lid] = s4[(S_ROPE >> 2u) + lid];
+    __syncthreads();
+    if (lid < n) {
+        if (lid < h4) {
+            const float4 q0 = sq[lid], q1 = sq[lid + h4], c = s_rope[lid], sn = s_rope[lid + h4];
+            sq_unrot[lid] = add4(mul4(q0, c), mul4(q1, sn));
+        } else if (lid < 2u * h4) {
+            const u32 i = lid - h4;
+            const float4 q0 = sq[i], q1 = sq[i + h4], c = s_rope[i], sn = s_rope[i + h4];
+            sq_unrot[lid] = sub4(mul4(q1, c), mul4(q0, sn));
+        } else {
+            sq_unrot[lid] = sq[lid];
+        }
+    }
+    __syncthreads();
+
+    const u32 pm = p.position % w;
+    const u32 kb = md[r + 26u] + kh * w * hd;
+    const u32 vb = md[r + 26u] + md[8u] * w * hd + kh * w * hd;
+    const float inv_hd = rsqrtf((float)hd);
+
+    float mw = -FMAX;
+    float lw = 0.0f;
+    float4 ow = f4(0.0f);
+
+    for (u32 u = warp; u < total; u += 8u) {
+        float d = 0.0f;
+        float4 v4 = f4(0.0f);
+        if (u < sink) {
+            if (lane < n) {
+                const u32 ko = ((md[r + 27u] + (kh * sink + u) * hd) >> 2u) + lane;
+                const u32 vo = ((md[r + 28u] + (kh * sink + u) * hd) >> 2u) + lane;
+                d = dot4(sq_unrot[lane], small4[ko]);
+                v4 = small4[vo];
+            }
+        } else {
+            const u32 slot = ring_slot(pm, u - sink, w);
+            if (lane < n) {
+                const u32 ko = ((kb + slot * hd) >> 2u) + lane;
+                const u32 vo = ((vb + slot * hd) >> 2u) + lane;
+                d = dot4(sq[lane], kv4[ko]);
+                v4 = kv4[vo];
             }
         }
+        const float score = warp_all_sum(d) * inv_hd;
+        const float m_new = fmaxf(mw, score);
+        const float e_old = (lw > 0.0f) ? expf(mw - m_new) : 0.0f;
+        const float e_cur = expf(score - m_new);
+        lw = lw * e_old + e_cur;
+        mw = m_new;
+        if (lane < n) ow = add4(scl4(ow, e_old), scl4(v4, e_cur));
     }
-    s4[(S_SC >> 2u) + hq] = make_float4(1.0f / fmaxf(l, 1e-20f), (float)count, 0.0f, 0.0f);
-}
 
-__device__ __forceinline__ u32 part_at(const u32* md, u32 hq, u32 b) {
-    return (S_PART + (hq * ((md[18u] + md[20u] + KEY_BLOCK - 1u) / KEY_BLOCK) + b) * md[9u]) >> 2u;
-}
+    if (lane == 0u) {
+        w_m[warp] = mw;
+        w_l[warp] = lw;
+    }
+    if (lane < n) w_acc[warp * 32u + lane] = ow;
+    __syncthreads();
 
-// The value sum by blocks: 32 keys of the list over 8 cells of a row a thread.
-extern "C" __global__ void __launch_bounds__(32) ew_attend_part(EW_ARGS) {
-    EW_Z;
-    const u32 g = blockIdx.x * 32u + threadIdx.x;
-    const u32 qheads = md[7u], hd = md[9u], w = md[18u], sink = md[20u], n = hd >> 2u;
-    const u32 cols = (n + COL_BLOCK - 1u) / COL_BLOCK;
-    const u32 blocks = (sink + min(p.position + 1u, w) + KEY_BLOCK - 1u) / KEY_BLOCK;
-    const u32 hq = g / (blocks * cols);
-    if (hq >= qheads) return;
-    const u32 rest = g % (blocks * cols), b = rest / cols, c = rest % cols;
-    const float4 info = s4[(S_SC >> 2u) + hq];
-    const u32 count = (u32)info.y, first = b * KEY_BLOCK;
-    if (first >= count) return;
-    const u32 r = rb(p), kh = hq / (qheads / md[8u]), stride = score_stride(md);
-    const u32 woo = S_SC + 256u + (qheads + hq) * stride, uo = S_SC + 256u + (2u * qheads + hq) * stride;
-    const u32 vb = md[r + 26u] + md[8u] * w * hd + kh * w * hd, pm = p.position % w;
-    const u32 c0 = c * COL_BLOCK, m = min(COL_BLOCK, n - c0);
-    float4 acc[8];
-    for (u32 j = 0; j < 8u; j++) acc[j] = f4(0.0f);
-    for (u32 i = first; i < min(first + KEY_BLOCK, count); i++) {
-        const float t = s1[woo + i];
-        const u32 u = (u32)s1[uo + i];
-        if (u < sink) {
-            const u32 row = ((md[r + 28u] + (kh * sink + u) * hd) >> 2u) + c0;
-            for (u32 j = 0; j < m; j++) acc[j] = add4(acc[j], scl4(small4[row + j], t));
-        } else {
-            const u32 row = ((vb + ring_slot(pm, u - sink, w) * hd) >> 2u) + c0;
-            for (u32 j = 0; j < m; j++) acc[j] = add4(acc[j], scl4(kv4[row + j], t));
+    if (lid == 0u) {
+        float mg = -FMAX;
+        for (u32 w0 = 0u; w0 < 8u; w0++) {
+            if (w_l[w0] > 0.0f) mg = fmaxf(mg, w_m[w0]);
         }
+        float lg = 0.0f;
+        for (u32 w0 = 0u; w0 < 8u; w0++) {
+            if (w_l[w0] > 0.0f) lg += w_l[w0] * expf(w_m[w0] - mg);
+        }
+        m_glob = mg;
+        l_glob = 1.0f / fmaxf(lg, 1e-20f);
     }
-    const u32 o = part_at(md, hq, b) + c0;
-    for (u32 j = 0; j < m; j++) s4[o + j] = acc[j];
+    __syncthreads();
+
+    if (lid < n) {
+        float4 acc = f4(0.0f);
+        for (u32 w0 = 0u; w0 < 8u; w0++) {
+            if (w_l[w0] > 0.0f) acc = add4(acc, scl4(w_acc[w0 * 32u + lid], expf(w_m[w0] - m_glob)));
+        }
+        s4[((CP_ATT + hq * hd) >> 2u) + lid] =
+            fold4(small1, md, md[r + 14u], ((hq * hd) >> 2u) + lid, scl4(acc, l_glob));
+    }
 }
 
-extern "C" __global__ void __launch_bounds__(32) ew_attend_sum(EW_ARGS) {
+extern "C" __global__ void __launch_bounds__(256) ew_anchor_out(EW_ARGS) {
     EW_Z;
-    const u32 g = blockIdx.x * 32u + threadIdx.x;
-    const u32 qheads = md[7u], hd = md[9u], n = hd >> 2u, hq = g / n, d4 = g % n;
-    if (hq >= qheads) return;
-    const float4 info = s4[(S_SC >> 2u) + hq];
-    const u32 blocks = ((u32)info.y + KEY_BLOCK - 1u) / KEY_BLOCK;
-    float4 acc = f4(0.0f);
-    for (u32 b = 0; b < blocks; b++) acc = add4(acc, s4[part_at(md, hq, b) + d4]);
-    s4[((CP_ATT + hq * hd) >> 2u) + d4] = fold4(small1, md, md[rb(p) + 14u], ((hq * hd) >> 2u) + d4, scl4(acc, info.x));
+    __shared__ float4 sx[256];
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 cols = md[7u] * md[9u], hidden = md[0u];
+    const u32 id = blockIdx.x * 8u + warp;
+    load_sx(sx, s4 + (CP_ATT >> 2u), cols >> 2u, lid, 256u);
+    __syncthreads();
+    if (id >= hidden) return;
+    const float y = mv_warp_sx(small1, md, mats, sx, md[rb(p) + 14u], id, cols, lane);
+    if (lane == 0u) s1[S_PARTS + id] = y;
 }
 
-extern "C" __global__ void __launch_bounds__(32) ew_anchor_out(EW_ARGS) {
+// --------------------------------------------------------- Parallel Router + FFN
+extern "C" __global__ void __launch_bounds__(256) ew_route_experts(EW_ARGS) {
     EW_Z;
-    const u32 g = blockIdx.x * 32u + threadIdx.x;
-    const u32 cols = md[7u] * md[9u], k = chunks(cols), id = g / k, ch = g % k;
-    if (id >= md[0u]) return;
-    s1[S_PARTS + ch * PART_STRIDE + id] = MV_PART(md[rb(p) + 14u], id, ch, cols, CP_ATT);
-}
-
-// --------------------------------------------------------- the router, FFN
-// The resonance router's reconstruction error, a thread per (expert, row, chunk).
-extern "C" __global__ void __launch_bounds__(32) ew_route_rows(EW_ARGS) {
-    EW_Z;
-    const u32 g = blockIdx.x * 32u + threadIdx.x;
-    const u32 r = rb(p), hidden = md[0u], rank = md[r + 20u], comps = rank + 1u, k = chunks(hidden);
-    const u32 ec = g / k, ch = g % k;
-    if (ec >= md[r + 16u] * comps) return;
-    const u32 expert = ec / comps, component = ec % comps;
-    const u32 first = ch * (CHUNK >> 2u), end = min(first + (CHUNK >> 2u), hidden >> 2u);
+    __shared__ float4 sx[256];
+    __shared__ float comps_val[256];
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 expert = blockIdx.x, r = rb(p), hidden = md[0u], n4 = hidden >> 2u;
+    const u32 ne = md[r + 16u], rank = md[r + 20u], comps = rank + 1u;
+    if (expert >= ne) return;
+    load_sx(sx, s4, n4, lid, 256u);
+    __syncthreads();
     const u32 mu = (md[r + 17u] + expert * hidden) >> 2u;
-    float4 z = f4(0.0f);
-    if (component == 0u) {
-        for (u32 j = first; j < end; j++) {
-            const float4 d = sub4(s4[j], small4[mu + j]);
-            z = add4(z, mul4(d, d));
+    for (u32 c = warp; c < comps; c += 8u) {
+        float4 z = f4(0.0f);
+        if (c == 0u) {
+            for (u32 j = lane; j < n4; j += 32u) {
+                const float4 d = sub4(sx[j], small4[mu + j]);
+                z = add4(z, mul4(d, d));
+            }
+        } else {
+            const u32 u = (md[r + 18u] + (expert * rank + c - 1u) * hidden) >> 2u;
+            for (u32 j = lane; j < n4; j += 32u) z = add4(z, mul4(sub4(sx[j], small4[mu + j]), small4[u + j]));
         }
-    } else {
-        const u32 u = (md[r + 18u] + (expert * rank + component - 1u) * hidden) >> 2u;
-        for (u32 j = first; j < end; j++) z = add4(z, mul4(sub4(s4[j], small4[mu + j]), small4[u + j]));
+        const float sum = warp_reduce(hsum(z));
+        if (lane == 0u) comps_val[c] = sum;
     }
-    s1[S_ROUTE_REDUCED + g] = hsum(z);
-}
-
-// Score and pick in one block (the lower id wins an exact tie), a growth
-// shell's mask, then the chosen expert's gate and up inputs.
-extern "C" __global__ void __launch_bounds__(256) ew_route_final(EW_ARGS) {
-    EW_Z;
-    const u32 lid = threadIdx.x, r = rb(p), ne = md[r + 16u], rank = md[r + 20u];
-    if (lid < ne) {
-        const u32 k = chunks(md[0u]);
-        const u32 base = S_ROUTE_REDUCED + lid * (rank + 1u) * k;
-        float d2 = 0.0f;
-        for (u32 ch = 0; ch < k; ch++) d2 += s1[base + ch];
+    __syncthreads();
+    if (lid == 0u) {
+        const float d2 = comps_val[0];
         float pn = 0.0f;
-        for (u32 c = 1; c <= rank; c++) {
-            float v = 0.0f;
-            for (u32 ch = 0; ch < k; ch++) v += s1[base + c * k + ch];
+        for (u32 c = 1u; c <= rank; c++) {
+            const float v = comps_val[c];
             pn += v * v;
         }
         const float err = d2 - pn;
-        float score = small1[md[r + 19u] + lid] - err;
+        float score = small1[md[r + 19u] + expert] - err;
         const u32 so = md[r + 30u];
-        if (so != UMAX && err > small1[so + lid]) score = small1[so + ne];
-        wred[lid] = score;
+        if (so != UMAX && err > small1[so + expert]) score = small1[so + ne];
+        s1[S_ROUTE_REDUCED + expert] = score;
     }
-    __syncthreads();
-    if (lid == 0) {
-        u32 best = 0;
-        float top = wred[0];
-        for (u32 e = 1; e < ne; e++) {
-            if (wred[e] > top) {
-                top = wred[e];
+}
+
+extern "C" __global__ void __launch_bounds__(256) ew_route_pick(EW_ARGS) {
+    EW_Z;
+    __shared__ u32 wsel;
+    const u32 lid = threadIdx.x, r = rb(p), ne = md[r + 16u], n4 = md[0u] >> 2u;
+    if (lid == 0u) {
+        u32 best = 0u;
+        float top = s1[S_ROUTE_REDUCED];
+        for (u32 e = 1u; e < ne; e++) {
+            const float sc = s1[S_ROUTE_REDUCED + e];
+            if (sc > top) {
+                top = sc;
                 best = e;
             }
         }
@@ -750,7 +800,7 @@ extern "C" __global__ void __launch_bounds__(256) ew_route_final(EW_ARGS) {
         s1[S_SEL] = (float)best;
     }
     __syncthreads();
-    if (lid < (md[0u] >> 2u)) {
+    if (lid < n4) {
         const u32 sel = wsel;
         const float4 v = s4[lid];
         FOLD_LANE(2u, md[r + 32u + sel * 3u], lid, v);
@@ -758,61 +808,203 @@ extern "C" __global__ void __launch_bounds__(256) ew_route_final(EW_ARGS) {
     }
 }
 
-// Gate and up of the selected expert and of the shared FFN, with the activation.
-extern "C" __global__ void __launch_bounds__(32) ew_ffn_up(EW_ARGS) {
+extern "C" __global__ void __launch_bounds__(256) ew_ffn_up(EW_ARGS) {
     EW_Z;
+    __shared__ float4 sx[256];
+#if Q8
+    __shared__ float4 sy[256];
+#endif
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
     const u32 r = rb(p), hidden = md[0u], inter = md[1u];
-    u32 id = blockIdx.x * 32u + threadIdx.x;
-    if (md[r + 15u] == 1u) {
-        if (id < inter) {
-            const u32 sel = (u32)s1[S_SEL];
-            const float2 gu = MV2(md[r + 32u + sel * 3u], md[r + 33u + sel * 3u], id, hidden, x_in(2u), x_in(3u));
-            s1[S_G + id] = fold1(small1, md, md[r + 34u + sel * 3u], id, silu(gu.x) * gu.y);
-            return;
-        }
-        id -= inter;
+    const u32 moe = md[r + 15u] == 1u ? 1u : 0u;
+    const u32 row0 = blockIdx.x * 8u, id = row0 + warp;
+    const bool is_exp = (moe != 0u) && (row0 < inter);
+#if Q8
+    if (is_exp) {
+        load_sx(sx, s4 + x_slot_word(2u), hidden >> 2u, lid, 256u);
+        load_sx(sy, s4 + x_slot_word(3u), hidden >> 2u, lid, 256u);
+    } else {
+        load_sx(sx, s4 + x_slot_word(0u), hidden >> 2u, lid, 256u);
+        load_sx(sy, s4 + x_slot_word(1u), hidden >> 2u, lid, 256u);
     }
-    if (id < inter) {
-        const float2 gu = MV2(md[r + 21u], md[r + 22u], id, hidden, x_in(0u), x_in(1u));
-        s1[S_UP + id] = fold1(small1, md, md[r + 23u], id, silu(gu.x) * gu.y);
-    }
-}
-
-// Down of both.
-extern "C" __global__ void __launch_bounds__(32) ew_ffn_down(EW_ARGS) {
-    EW_Z;
-    const u32 g = blockIdx.x * 32u + threadIdx.x;
-    const u32 inter = md[1u], k = chunks(inter), id = g / k, ch = g % k;
-    if (id >= md[0u]) return;
-    const u32 r = rb(p);
-    float y = MV_PART(md[r + 23u], id, ch, inter, S_UP);
-    if (md[r + 15u] == 1u) {
+#else
+    load_sx(sx, s4 + (S_NORM >> 2u), hidden >> 2u, lid, 256u);
+#endif
+    __syncthreads();
+    if (is_exp) {
+        if (id >= inter) return;
         const u32 sel = (u32)s1[S_SEL];
-        y += MV_PART(md[r + 34u + sel * 3u], id, ch, inter, S_G);
+#if Q8
+        const float2 gu = mv2_warp_sx2(small1, md, mats, sx, sy, md[r + 32u + sel * 3u], md[r + 33u + sel * 3u], id, hidden, lane);
+#else
+        const float2 gu = mv2_warp_sx2(small1, md, mats, sx, sx, md[r + 32u + sel * 3u], md[r + 33u + sel * 3u], id, hidden, lane);
+#endif
+        if (lane == 0u) s1[S_G + id] = fold1(small1, md, md[r + 34u + sel * 3u], id, silu(gu.x) * gu.y);
+    } else {
+        const u32 sid = moe ? (id - inter) : id;
+        if (sid >= inter) return;
+#if Q8
+        const float2 gu = mv2_warp_sx2(small1, md, mats, sx, sy, md[r + 21u], md[r + 22u], sid, hidden, lane);
+#else
+        const float2 gu = mv2_warp_sx2(small1, md, mats, sx, sx, md[r + 21u], md[r + 22u], sid, hidden, lane);
+#endif
+        if (lane == 0u) s1[S_UP + sid] = fold1(small1, md, md[r + 23u], sid, silu(gu.x) * gu.y);
     }
-    s1[S_PARTS_FFN + ch * PART_STRIDE + id] = y;
 }
 
-// The hierarchical head: a block a cluster; a cluster below the gate reads no rows.
+extern "C" __global__ void __launch_bounds__(256) ew_ffn_down(EW_ARGS) {
+    EW_Z;
+    __shared__ float4 sx[512];
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 r = rb(p), hidden = md[0u], inter = md[1u];
+    const u32 id = blockIdx.x * 8u + warp;
+    load_sx(sx, s4 + (S_UP >> 2u), inter >> 2u, lid, 256u);
+    __syncthreads();
+    float y = (id < hidden) ? mv_warp_sx(small1, md, mats, sx, md[r + 23u], id, inter, lane) : 0.0f;
+    if (md[r + 15u] == 1u) {
+        __syncthreads();
+        load_sx(sx, s4 + (S_G >> 2u), inter >> 2u, lid, 256u);
+        __syncthreads();
+        if (id < hidden) {
+            const u32 sel = (u32)s1[S_SEL];
+            y += mv_warp_sx(small1, md, mats, sx, md[r + 34u + sel * 3u], id, inter, lane);
+        }
+    }
+    if (id < hidden && lane == 0u) s1[S_PARTS + id] = y;
+}
+
+// Routed-expert-only FFN kernels used alongside Tensor Core shared FFN in run_chunk
+extern "C" __global__ void __launch_bounds__(256) ew_ffn_up_exp(EW_ARGS) {
+    EW_Z;
+    __shared__ float4 sx[256];
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 r = rb(p), hidden = md[0u], inter = md[1u];
+    const u32 id = blockIdx.x * 8u + warp;
+    load_sx(sx, s4 + (S_NORM >> 2u), hidden >> 2u, lid, 256u);
+    __syncthreads();
+    if (id >= inter) return;
+    const u32 sel = (u32)s1[S_SEL];
+    const float2 gu = mv2_warp_sx2(small1, md, mats, sx, sx, md[r + 32u + sel * 3u], md[r + 33u + sel * 3u], id, hidden, lane);
+    if (lane == 0u) s1[S_G + id] = silu(gu.x) * gu.y;
+}
+
+extern "C" __global__ void __launch_bounds__(256) ew_ffn_down_exp_add(EW_ARGS) {
+    EW_Z;
+    __shared__ float4 sx[512];
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 r = rb(p), hidden = md[0u], inter = md[1u];
+    const u32 id = blockIdx.x * 8u + warp;
+    load_sx(sx, s4 + (S_G >> 2u), inter >> 2u, lid, 256u);
+    __syncthreads();
+    if (id >= hidden) return;
+    const u32 sel = (u32)s1[S_SEL];
+    const float y = mv_warp_sx(small1, md, mats, sx, md[r + 34u + sel * 3u], id, inter, lane);
+    if (lane == 0u) s1[S_PARTS + id] += y;
+}
+
 extern "C" __global__ void __launch_bounds__(256) ew_head(EW_ARGS) {
     EW_Z;
-    const u32 lid = threadIdx.x, cl = blockIdx.x, cs = md[12u];
+    __shared__ float4 sx[256];
+    __shared__ float wred[256];
+    __shared__ float winv;
+    const u32 lid = threadIdx.x, warp = lid >> 5u, lane = lid & 31u;
+    const u32 cl = blockIdx.x, cs = md[12u];
     if (cl >= md[11u]) return;
     const u32 start = cl * cs;
     const float g = l1[p.vocab + cl];
     if (g < p.phase_mass) {
-        if (lid < cs) l1[start + lid] = DROPPED;
+        for (u32 j = lid; j < cs; j += 256u) l1[start + j] = DROPPED;
         return;
     }
-    if (lid < cs) wred[lid] = mv_head(small1, md, head_mat, s1, start + lid);
+    load_sx(sx, s4 + (x_slot_word(0u)), md[0u] >> 2u, lid, 256u);
     __syncthreads();
-    if (lid == 0) {
+    for (u32 j = warp; j < cs; j += 8u) {
+        const float dot = mv_head_warp_sx(small1, md, head_mat, sx, start + j, lane);
+        if (lane == 0u) wred[j] = dot;
+    }
+    __syncthreads();
+    if (lid == 0u) {
         float m = -FMAX;
-        for (u32 j = 0; j < cs; j++) m = fmaxf(m, wred[j]);
+        for (u32 j = 0u; j < cs; j++) m = fmaxf(m, wred[j]);
         float se = 0.0f;
-        for (u32 j = 0; j < cs; j++) se += expf(wred[j] - m);
+        for (u32 j = 0u; j < cs; j++) se += expf(wred[j] - m);
         winv = g - (m + logf(se));
     }
     __syncthreads();
-    if (lid < cs) l1[start + lid] = wred[lid] + winv;
+    for (u32 j = lid; j < cs; j += 256u) l1[start + j] = wred[j] + winv;
+}
+
+// ------------------------------------------------ Tensor Core prefill helpers
+__device__ __forceinline__ u16 f32_to_u16(float f) {
+    u16 h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+
+extern "C" __global__ void __launch_bounds__(256) ew_pack_plane_f16(
+    const float* __restrict__ s_base, u16* __restrict__ out_f16, u32 plane, u32 cols, u32 stride
+) {
+    const u32 t = blockIdx.z;
+    const float* src = s_base + (size_t)t * stride + plane;
+    u16* dst = out_f16 + (size_t)t * cols;
+    for (u32 i = blockIdx.x * 256u + threadIdx.x; i < cols; i += gridDim.x * 256u) {
+        dst[i] = f32_to_u16(src[i]);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ew_scatter_plane(
+    const float* __restrict__ y_f32, float* __restrict__ s_base, u32 plane, u32 cols, u32 stride, u32 add_mode
+) {
+    const u32 t = blockIdx.z;
+    const float* src = y_f32 + (size_t)t * cols;
+    float* dst = s_base + (size_t)t * stride + plane;
+    for (u32 i = blockIdx.x * 256u + threadIdx.x; i < cols; i += gridDim.x * 256u) {
+        if (add_mode) dst[i] += src[i];
+        else dst[i] = src[i];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ew_silu_mul_pack_f16(
+    const float* __restrict__ g_f32, const float* __restrict__ u_f32, u16* __restrict__ out_f16, u32 total
+) {
+    for (u32 i = blockIdx.x * 256u + threadIdx.x; i < total; i += gridDim.x * 256u) {
+        out_f16[i] = f32_to_u16(silu(g_f32[i]) * u_f32[i]);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) ew_scatter_anchor_qkv(
+    const float* __restrict__ yq, const float* __restrict__ yk, const float* __restrict__ yv,
+    float* __restrict__ s_base, float* __restrict__ kv1,
+    u32 stride, u32 position, u32 w, u32 qrows, u32 krows, u32 hd, u32 half, u32 kv_ring_off, u32 kvh
+) {
+    const u32 t = blockIdx.z;
+    float* s = s_base + (size_t)t * stride;
+    const u32 pos = position + t;
+    const float* q_src = yq + (size_t)t * qrows;
+    const float* k_src = yk + (size_t)t * krows;
+    const float* v_src = yv + (size_t)t * krows;
+    for (u32 id = blockIdx.x * 256u + threadIdx.x; id < qrows; id += gridDim.x * 256u) {
+        const u32 rel = id % hd;
+        if (rel < half) {
+            const float c = s[S_ROPE + rel], sn = s[S_ROPE + half + rel];
+            const float x0 = q_src[id], x1 = q_src[id + half];
+            s[CP_Q + id] = x0 * c - x1 * sn;
+            s[CP_Q + id + half] = x0 * sn + x1 * c;
+        } else if (rel >= 2u * half) {
+            s[CP_Q + id] = q_src[id];
+        }
+    }
+    for (u32 id = blockIdx.x * 256u + threadIdx.x; id < krows; id += gridDim.x * 256u) {
+        const u32 rel = id % hd;
+        const u32 o = kv_ring_off + ((id / hd) * w + pos % w) * hd + rel;
+        if (rel < half) {
+            const float c = s[S_ROPE + rel], sn = s[S_ROPE + half + rel];
+            const float x0 = k_src[id], x1 = k_src[id + half];
+            kv1[o] = x0 * c - x1 * sn;
+            kv1[o + half] = x0 * sn + x1 * c;
+        } else if (rel >= 2u * half) {
+            kv1[o] = k_src[id];
+        }
+        kv1[o + kvh * w * hd] = v_src[id];
+    }
 }

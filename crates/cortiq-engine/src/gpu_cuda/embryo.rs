@@ -1,12 +1,6 @@
 //! The resident Embryo graph on CUDA (`gpu::forward_embryo_graph` and its
-//! chunk, state and reset entries): the wide token path of
-//! `gpu_wgpu/embryo_wide.wgsl` in `embryo.cu`, over the same packed model
-//! (matrices in the file's q8_2f or f16, the small tensors in f32, the meta
-//! records) and the same scratch image. Recurrent state and the anchors'
-//! rings stay on the card for the whole sequence; a position is one hidden
-//! row up, the layers' launches, and for the last position of a call the
-//! head and the vocabulary's logits down. A file the wide path does not
-//! take (`gpu::EmbryoGraphModel::wide` false) declines: the host runs it.
+//! chunk, state and reset entries): 8-warp coalesced kernels, fused attention,
+//! parallel router, single-graph CUDA Graph decode, and Tensor Core prefill.
 
 use super::*;
 use std::collections::HashMap;
@@ -26,19 +20,21 @@ struct EwFuncs {
     gdn_conv: cs::CUfunction,
     gdn_step_n: cs::CUfunction,
     anchor_project: cs::CUfunction,
-    attend_score: cs::CUfunction,
-    attend_weights: cs::CUfunction,
-    attend_part: cs::CUfunction,
-    attend_sum: cs::CUfunction,
+    attend_fused: cs::CUfunction,
     anchor_out: cs::CUfunction,
-    route_rows: cs::CUfunction,
-    route_final: cs::CUfunction,
+    route_experts: cs::CUfunction,
+    route_pick: cs::CUfunction,
     ffn_up: cs::CUfunction,
     ffn_down: cs::CUfunction,
+    ffn_up_exp: cs::CUfunction,
+    ffn_down_exp_add: cs::CUfunction,
     head: cs::CUfunction,
+    pack_plane_f16: cs::CUfunction,
+    scatter_plane: cs::CUfunction,
+    silu_mul_pack_f16: cs::CUfunction,
+    scatter_anchor_qkv: cs::CUfunction,
 }
 
-/// `Params` of the kernels, passed by value.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Params {
@@ -49,11 +45,8 @@ struct Params {
     eps: f32,
     phase_mass: f32,
     layer: u32,
-    /// First position of the launch within the chunk (the kernels' z base).
     chunk: u32,
-    /// Positions of the chunk (the recurrent kernels walk them).
     count: u32,
-    /// Scratch words between two positions' images (0 for a single token).
     stride: u32,
 }
 
@@ -66,6 +59,20 @@ struct DevModel {
     mats: Buf,
 }
 
+struct CapturedGraph {
+    exec: cs::CUgraphExec,
+}
+
+impl Drop for CapturedGraph {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            unsafe {
+                let _ = cs::cuGraphExecDestroy(self.exec);
+            }
+        }
+    }
+}
+
 struct DevSeq {
     state: Buf,
     kv: Buf,
@@ -74,68 +81,58 @@ struct DevSeq {
     logits: Buf,
     initialized: bool,
     next_position: usize,
+    graph: Option<CapturedGraph>,
 }
 
-/// The chunk path's shared buffers: `CHUNK_POS` images of a position and the hidden
-/// rows of the chunk. One sequence runs at a time (the state lock), so they are one set.
 struct ChunkBufs {
     scratch: Buf,
     hidden: Buf,
+    x_f16: Buf,
+    y_f32: Buf,
+    y2_f32: Buf,
+    y3_f32: Buf,
 }
 
 #[derive(Default)]
 struct EwState {
-    /// f16, q8_2f: the module's functions, or why it did not build.
     f: [Option<Result<EwFuncs, String>>; 2],
     models: HashMap<u64, DevModel>,
     seqs: HashMap<(u64, u64), DevSeq>,
     chunk: Option<ChunkBufs>,
 }
 
-// SAFETY: the functions and allocations are used under the context's state lock.
 unsafe impl Send for EwState {}
 
 static STATE: Mutex<Option<EwState>> = Mutex::new(None);
 
-/// `S_ROPE` of the kernels: the angles of the current position, in f32 words.
-const S_ROPE: usize = 53_248;
-
-/// The FFN planes of the kernels, past every other plane of the token path: gate
-/// and up (an intermediate of up to 2048 each) and the down parts (16 strides).
-const FFN_WORDS: usize = 2 * 2048 + 16 * 1024;
-/// The widest FFN intermediate those planes hold.
 pub const INTER_MAX: usize = 2048;
-/// Where the FFN planes start, in f32 words (`S_FFN` of the kernels). `S_PART`,
-/// the last plane before it, is checked against it (`fits`).
+const FFN_WORDS: usize = 2 * 2048 + 16 * 1024;
 const S_FFN: usize = 1 << 20;
-/// `S_PART` of the kernels: the anchors' weighted-value parts.
 const S_PART: usize = 434_176;
+const S_NORM_PLANE: u32 = 0;
+const S_GDN_Z_PLANE: u32 = 2048;
+const S_GDN_O_PLANE: u32 = 6144;
+const S_GDN_QKV_PLANE: u32 = 9216;
+const S_PARTS_PLANE: u32 = 45056;
+const CP_ATT_PLANE: u32 = 368640;
 
-/// Where the last plane below the FFN's ends, in f32 words.
 fn parts_end(model: &crate::gpu::EmbryoGraphModel) -> usize {
     S_PART + model.anchor_q_heads * (model.anchor_window + model.anchor_sink).div_ceil(32).max(1) * model.anchor_head_dim
 }
 
-/// Positions of one launch of the chunk kernels.
-const CHUNK_POS: usize = 32;
-/// The longest conv the chunk kernels carry (`CONV_MAX`).
+const CHUNK_POS: usize = 64;
 const CONV_MAX: usize = 16;
 
-/// Does the chunk path take this model (the token path takes the rest)?
 fn chunk_fits(model: &crate::gpu::EmbryoGraphModel) -> bool {
     parts_end(model) <= S_FFN && model.gdn_kk <= CONV_MAX
 }
 
-/// Words of one position's image of the chunk path: every plane below the FFN's
-/// and the FFN's own.
 const STRIDE: usize = S_FFN + FFN_WORDS;
 
-/// Where the FFN planes start.
 fn ffn_base() -> usize {
     S_FFN
 }
 
-/// Scratch words of one sequence.
 fn scratch_words() -> usize {
     STRIDE
 }
@@ -156,16 +153,19 @@ fn funcs(c: &Ctx, s: &mut EwState, q8: bool) -> Res<EwFuncs> {
                 gdn_conv: func(m, "ew_gdn_conv")?,
                 gdn_step_n: func(m, "ew_gdn_step_n")?,
                 anchor_project: func(m, "ew_anchor_project")?,
-                attend_score: func(m, "ew_attend_score")?,
-                attend_weights: func(m, "ew_attend_weights")?,
-                attend_part: func(m, "ew_attend_part")?,
-                attend_sum: func(m, "ew_attend_sum")?,
+                attend_fused: func(m, "ew_attend_fused")?,
                 anchor_out: func(m, "ew_anchor_out")?,
-                route_rows: func(m, "ew_route_rows")?,
-                route_final: func(m, "ew_route_final")?,
+                route_experts: func(m, "ew_route_experts")?,
+                route_pick: func(m, "ew_route_pick")?,
                 ffn_up: func(m, "ew_ffn_up")?,
                 ffn_down: func(m, "ew_ffn_down")?,
+                ffn_up_exp: func(m, "ew_ffn_up_exp")?,
+                ffn_down_exp_add: func(m, "ew_ffn_down_exp_add")?,
                 head: func(m, "ew_head")?,
+                pack_plane_f16: func(m, "ew_pack_plane_f16")?,
+                scatter_plane: func(m, "ew_scatter_plane")?,
+                silu_mul_pack_f16: func(m, "ew_silu_mul_pack_f16")?,
+                scatter_anchor_qkv: func(m, "ew_scatter_anchor_qkv")?,
             })
         })();
         *slot = Some(made);
@@ -173,7 +173,6 @@ fn funcs(c: &Ctx, s: &mut EwState, q8: bool) -> Res<EwFuncs> {
     slot.as_ref().expect("set above").clone()
 }
 
-/// Is the wide token path there on this card?
 pub fn embryo_wide_ready(q8: bool) -> bool {
     let Some(c) = ctx() else { return false };
     if c.current().is_err() {
@@ -191,7 +190,6 @@ pub fn embryo_wide_ready(q8: bool) -> bool {
     }
 }
 
-/// The geometry the kernels hold (the wgpu entry's checks for the wide path).
 fn fits(m: &crate::gpu::EmbryoGraphModel, hidden_len: usize, n: usize) -> bool {
     let gdn_ok = m.gdn_layers == 0
         || (m.gdn_heads > 0
@@ -286,7 +284,6 @@ fn forward_rows(
         }
     };
     let key = (model.id, kv_id);
-    // the device image continues only the sequence it holds
     if position != 0 && s.seqs.get(&key).is_none_or(|q| !q.initialized || q.next_position != position) {
         if dbg {
             eprintln!("embryo-dbg: cuda: detached position {position}");
@@ -298,7 +295,6 @@ fn forward_rows(
         return false;
     }
     let t0 = std::time::Instant::now();
-    // CMF_EMBRYO_PROFILE=2: the time of each kernel of this call (one launch is one event pair)
     let kt = std::env::var("CMF_EMBRYO_PROFILE").as_deref() == Ok("2");
     if kt {
         super::kt_start();
@@ -339,6 +335,89 @@ fn forward_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
+unsafe fn launch_single_token(
+    c: &Ctx,
+    f: EwFuncs,
+    dm: &DevModel,
+    q: &DevSeq,
+    model: &crate::gpu::EmbryoGraphModel,
+    pos_param: u32,
+    eps: f32,
+    flags: u32,
+    gate: f32,
+) -> Res<()> {
+    let hidden = model.hidden;
+    let hd = model.anchor_head_dim;
+    let gw8 = |rows: usize| (rows.div_ceil(8).max(1) as u32, 1u32);
+    for li in 0..model.layers {
+        let r = crate::gpu::EMBRYO_META_HEADER + li * 64;
+        let kind = model.meta[r];
+        let p = Params {
+            position: pos_param,
+            max_seq: model.max_seq as u32,
+            vocab: model.vocab as u32,
+            flags,
+            eps,
+            phase_mass: gate,
+            layer: li as u32,
+            chunk: 0,
+            count: 1,
+            stride: 0,
+        };
+        let go = |func: cs::CUfunction, grid: (u32, u32), block: u32| -> Res<()> {
+            unsafe {
+                c.launch(
+                    func,
+                    grid,
+                    block,
+                    0,
+                    kargs!(
+                        dm.weights.ptr,
+                        dm.meta.ptr,
+                        dm.head.ptr,
+                        q.state.ptr,
+                        q.logits.ptr,
+                        p,
+                        q.scratch.ptr,
+                        dm.mats.ptr,
+                        dm.clusters.ptr,
+                        dm.final_norm.ptr,
+                        q.hidden.ptr,
+                        q.kv.ptr
+                    ),
+                )
+            }
+        };
+        go(f.norm, (1, 1), 256)?;
+        if kind == 4 {
+            let (nv, dv, cdim) = (model.gdn_heads, model.gdn_dv, model.gdn_c_dim());
+            go(f.gdn_project, gw8(cdim + nv * dv + nv), 256)?;
+            go(f.gdn_step, (nv as u32, 1), 128)?;
+            go(f.gdn_out, gw8(hidden), 256)?;
+        } else {
+            let (qh, qrows, krows) = (model.anchor_q_heads, model.anchor_q_heads * hd, model.anchor_kv_heads * hd);
+            go(f.anchor_project, gw8(qrows + 2 * krows), 256)?;
+            go(f.attend_fused, (qh as u32, 1), 256)?;
+            go(f.anchor_out, gw8(hidden), 256)?;
+        }
+        go(f.post_norm, (1, 1), 256)?;
+        let moe = model.meta[r + 15] == 1;
+        if moe {
+            let ne = model.meta[r + 16] as u32;
+            go(f.route_experts, (ne, 1), 256)?;
+            go(f.route_pick, (1, 1), 256)?;
+        }
+        go(f.ffn_up, gw8(model.intermediate * if moe { 2 } else { 1 }), 256)?;
+        go(f.ffn_down, gw8(hidden), 256)?;
+        if li + 1 == model.layers {
+            go(f.final_norm, (1, 1), 256)?;
+            go(f.head, (model.cluster_count as u32, 1), 256)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn run(
     c: &Ctx,
     s: &mut EwState,
@@ -351,9 +430,20 @@ unsafe fn run(
     logits: &mut Vec<f32>,
 ) -> Res<()> {
     if !s.models.contains_key(&model.id) {
+        let mut weights_host = model.weights.clone();
+        let mut meta_host = model.meta.clone();
+        if meta_host.len() > 23 {
+            meta_host[23] = if model.rope_freq.is_empty() {
+                u32::MAX
+            } else {
+                let off = weights_host.len() as u32;
+                weights_host.extend_from_slice(&model.rope_freq);
+                off
+            };
+        }
         let dm = DevModel {
-            weights: Buf::from_slice(&model.weights)?,
-            meta: Buf::from_slice(&model.meta)?,
+            weights: Buf::from_slice(&weights_host)?,
+            meta: Buf::from_slice(&meta_host)?,
             head: Buf::from_slice(&model.lm_head_packed)?,
             clusters: Buf::from_slice(&model.clusters)?,
             final_norm: Buf::from_slice(&model.final_norm)?,
@@ -366,7 +456,7 @@ unsafe fn run(
     if !s.seqs.contains_key(&key) {
         let state_bytes = (model.state_layers * model.state_stride).max(1) * 4;
         let kv_bytes = (model.kv_layers * model.kv_stride).max(1) * 4;
-        let logits_words = model.vocab + 2 * model.cluster_count;
+        let logits_words = model.vocab + 2 * model.cluster_count + 16;
         let q = DevSeq {
             state: Buf::direct(state_bytes)?,
             kv: Buf::direct(kv_bytes)?,
@@ -375,8 +465,8 @@ unsafe fn run(
             logits: Buf::direct(logits_words * 4 + 64)?,
             initialized: false,
             next_position: 0,
+            graph: None,
         };
-        // a never-written plane reads as zeros, as the wgpu buffers do
         unsafe { cu::memset_d8_async(q.scratch.ptr, 0, q.scratch.bytes, c.stream).map_err(derr)? };
         s.seqs.insert(key, q);
     }
@@ -392,17 +482,14 @@ unsafe fn run(
         std::env::var("CMF_EMBRYO_HEAD_GATE").ok().and_then(|v| v.parse().ok()).unwrap_or(-9.21)
     });
     let hidden = model.hidden;
-    let g32 = |threads: usize| (threads.div_ceil(32).max(1) as u32, 1u32);
-    let parts = |cols: usize| cols.div_ceil(128);
     let eps = f32::from_bits(model.meta.get(19).copied().unwrap_or(0));
     let flags = model.norm_gemma as u32;
-    let hd = model.anchor_head_dim;
     if n > 1 && chunk_fits(model) {
         let mut done = 0;
         while done < n {
             let k = (n - done).min(CHUNK_POS);
             unsafe {
-                run_chunk(c, &f, dm, q, &mut s.chunk, model, &rows[done * hidden..(done + k) * hidden], k, position + done, eps, flags, gate, done + k == n)?;
+                run_chunk(c, &f, dm, q, &mut s.chunk, model, &rows[done * hidden..(done + k) * hidden], k, position + done, eps, flags, gate)?;
             }
             done += k;
         }
@@ -410,99 +497,62 @@ unsafe fn run(
         unsafe { cu::memcpy_dtoh_async(&mut logits[..], q.logits.ptr, c.stream).map_err(derr)? };
         return c.sync();
     }
-    let mut rope = vec![0f32; 2 * model.rope_freq.len()];
+
+    let use_graph = n == 1
+        && std::env::var("CMF_EMBRYO_PROFILE").as_deref() != Ok("2")
+        && std::env::var("CMF_EMBRYO_CUDA_GRAPH").as_deref() != Ok("0");
+    if use_graph {
+        let pos_dev = q.logits.ptr + ((model.vocab + 2 * model.cluster_count) * 4) as u64;
+        let pos_u32 = [position as u32];
+        unsafe {
+            cu::memcpy_htod_async(q.hidden.ptr, &rows[..hidden], c.stream).map_err(derr)?;
+            cu::memcpy_htod_async(pos_dev, &pos_u32, c.stream).map_err(derr)?;
+        }
+        if q.graph.is_none() {
+            let mut graph: cs::CUgraph = std::ptr::null_mut();
+            let r_cap = unsafe {
+                cs::cuStreamBeginCapture_v2(
+                    c.stream,
+                    cs::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                )
+            };
+            if r_cap == cs::cudaError_enum::CUDA_SUCCESS {
+                let res_launch = unsafe { launch_single_token(c, f, dm, q, model, u32::MAX, eps, flags, gate) };
+                let r_end = unsafe { cs::cuStreamEndCapture(c.stream, &mut graph) };
+                if res_launch.is_ok() && r_end == cs::cudaError_enum::CUDA_SUCCESS && !graph.is_null() {
+                    let mut exec: cs::CUgraphExec = std::ptr::null_mut();
+                    let r_inst = unsafe { cs::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
+                    unsafe {
+                        let _ = cs::cuGraphDestroy(graph);
+                    }
+                    if r_inst == cs::cudaError_enum::CUDA_SUCCESS && !exec.is_null() {
+                        q.graph = Some(CapturedGraph { exec });
+                    }
+                }
+            }
+        }
+        if let Some(cg) = q.graph.as_ref() {
+            unsafe {
+                cs::cuGraphLaunch(cg.exec, c.stream).result().map_err(derr)?;
+            }
+        } else {
+            unsafe { launch_single_token(c, f, dm, q, model, position as u32, eps, flags, gate)? };
+        }
+        logits.resize(model.vocab, 0.0);
+        unsafe { cu::memcpy_dtoh_async(&mut logits[..], q.logits.ptr, c.stream).map_err(derr)? };
+        return c.sync();
+    }
+
     for t in 0..n {
         let pos = position + t;
         unsafe { cu::memcpy_htod_async(q.hidden.ptr, &rows[t * hidden..(t + 1) * hidden], c.stream).map_err(derr)? };
-        if !model.rope_freq.is_empty() {
-            let half = model.rope_freq.len();
-            for (i, &fr) in model.rope_freq.iter().enumerate() {
-                let (sn, cs) = (pos as f64 * fr as f64).sin_cos();
-                rope[i] = cs as f32;
-                rope[half + i] = sn as f32;
-            }
-            unsafe { cu::memcpy_htod_async(q.scratch.ptr + (S_ROPE * 4) as u64, &rope, c.stream).map_err(derr)? };
-        }
-        for li in 0..model.layers {
-            let r = crate::gpu::EMBRYO_META_HEADER + li * 64;
-            let kind = model.meta[r];
-            let p = Params {
-                position: pos as u32,
-                max_seq: model.max_seq as u32,
-                vocab: model.vocab as u32,
-                flags,
-                eps,
-                phase_mass: gate,
-                layer: li as u32,
-                chunk: 0,
-                count: 1,
-                stride: 0,
-            };
-            let go = |func: cs::CUfunction, grid: (u32, u32), block: u32| -> Res<()> {
-                unsafe {
-                    c.launch(
-                        func,
-                        grid,
-                        block,
-                        0,
-                        kargs!(
-                            dm.weights.ptr,
-                            dm.meta.ptr,
-                            dm.head.ptr,
-                            q.state.ptr,
-                            q.logits.ptr,
-                            p,
-                            q.scratch.ptr,
-                            dm.mats.ptr,
-                            dm.clusters.ptr,
-                            dm.final_norm.ptr,
-                            q.hidden.ptr,
-                            q.kv.ptr
-                        ),
-                    )
-                }
-            };
-            go(f.norm, (1, 1), 256)?;
-            if kind == 4 {
-                let (nv, dv, cdim) = (model.gdn_heads, model.gdn_dv, model.gdn_c_dim());
-                go(f.gdn_project, g32(cdim + nv * dv + nv), 32)?;
-                go(f.gdn_step, (nv as u32, 1), 128)?;
-                go(f.gdn_out, g32(hidden * parts(nv * dv)), 32)?;
-            } else {
-                let (qh, qrows, krows) = (model.anchor_q_heads, model.anchor_q_heads * hd, model.anchor_kv_heads * hd);
-                let keys = model.anchor_sink + (pos + 1).min(model.anchor_window);
-                go(f.anchor_project, g32(qrows + 2 * krows), 32)?;
-                go(f.attend_score, g32(qh * keys.div_ceil(4)), 32)?;
-                go(f.attend_weights, (qh as u32, 1), 1)?;
-                go(f.attend_part, g32(qh * keys.div_ceil(32) * (hd / 4).div_ceil(8)), 32)?;
-                go(f.attend_sum, g32(qrows / 4), 32)?;
-                go(f.anchor_out, g32(hidden * parts(qrows)), 32)?;
-            }
-            go(f.post_norm, (1, 1), 256)?;
-            let moe = model.meta[r + 15] == 1;
-            if moe {
-                let (ne, rank) = (model.meta[r + 16] as usize, model.meta[r + 20] as usize);
-                go(f.route_rows, g32(ne * (rank + 1) * parts(hidden)), 32)?;
-                go(f.route_final, (1, 1), 256)?;
-            }
-            go(f.ffn_up, g32(model.intermediate * if moe { 2 } else { 1 }), 32)?;
-            go(f.ffn_down, g32(hidden * parts(model.intermediate)), 32)?;
-            if t + 1 == n && li + 1 == model.layers {
-                go(f.final_norm, (1, 1), 256)?;
-                go(f.head, (model.cluster_count as u32, 1), 256)?;
-            }
-        }
+        unsafe { launch_single_token(c, f, dm, q, model, pos as u32, eps, flags, gate)? };
     }
     logits.resize(model.vocab, 0.0);
     unsafe { cu::memcpy_dtoh_async(&mut logits[..], q.logits.ptr, c.stream).map_err(derr)? };
     c.sync()
 }
 
-/// `k` positions from `position` (a chunk of the prefill) at once: the norms, projections,
-/// routing and FFN are one launch over all positions (a position a z of the launch, with its own
-/// scratch image and hidden row), the recurrent kernels walk the positions inside their launch, the
-/// anchors run position by position (their ring is written and read in order). The last position's
-/// logits when `last`; the state and the rings advance as the token path's.
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_chunk(
     c: &Ctx,
@@ -517,11 +567,16 @@ unsafe fn run_chunk(
     eps: f32,
     flags: u32,
     gate: f32,
-    last: bool,
 ) -> Res<()> {
     if bufs.is_none() {
-        let b = ChunkBufs { scratch: Buf::direct(CHUNK_POS * STRIDE * 4)?, hidden: Buf::direct(CHUNK_POS * model.hidden * 4 + 64)? };
-        // a never-written plane reads as zeros, as the token path's image
+        let b = ChunkBufs {
+            scratch: Buf::direct(CHUNK_POS * STRIDE * 4)?,
+            hidden: Buf::direct(CHUNK_POS * model.hidden * 4 + 64)?,
+            x_f16: Buf::direct(CHUNK_POS * 2048 * 2)?,
+            y_f32: Buf::direct(CHUNK_POS * 2048 * 4)?,
+            y2_f32: Buf::direct(CHUNK_POS * 2048 * 4)?,
+            y3_f32: Buf::direct(CHUNK_POS * 2048 * 4)?,
+        };
         unsafe { cu::memset_d8_async(b.scratch.ptr, 0, b.scratch.bytes, c.stream).map_err(derr)? };
         *bufs = Some(b);
     }
@@ -530,22 +585,16 @@ unsafe fn run_chunk(
         return Err(format!("embryo chunk: the hidden buffer holds {} bytes, {} needed", b.hidden.bytes, k * model.hidden * 4));
     }
     let hidden = model.hidden;
-    let parts = |cols: usize| cols.div_ceil(128);
     let g32 = |threads: usize| threads.div_ceil(32).max(1) as u32;
+    let gw8 = |rows_n: usize| rows_n.div_ceil(8).max(1) as u32;
+    let g256 = |elems: usize| elems.div_ceil(256).max(1) as u32;
     let hd = model.anchor_head_dim;
+    let use_tc = !model.wide_q8
+        && k >= 8
+        && std::env::var("CMF_EMBRYO_CUDA_TC").as_deref() != Ok("0");
+    let mat_ptr = |off_vals: u32| -> u64 { dm.mats.ptr + (off_vals as u64) * 2 };
+
     unsafe { cu::memcpy_htod_async(b.hidden.ptr, &rows[..k * hidden], c.stream).map_err(derr)? };
-    if !model.rope_freq.is_empty() {
-        let half = model.rope_freq.len();
-        let mut rope = vec![0f32; 2 * half];
-        for t in 0..k {
-            for (i, &fr) in model.rope_freq.iter().enumerate() {
-                let (sn, cs) = ((position + t) as f64 * fr as f64).sin_cos();
-                rope[i] = cs as f32;
-                rope[half + i] = sn as f32;
-            }
-            unsafe { cu::memcpy_htod_async(b.scratch.ptr + ((t * STRIDE + S_ROPE) * 4) as u64, &rope, c.stream).map_err(derr)? };
-        }
-    }
     for li in 0..model.layers {
         let r = crate::gpu::EMBRYO_META_HEADER + li * 64;
         let kind = model.meta[r];
@@ -585,43 +634,142 @@ unsafe fn run_chunk(
                 )
             }
         };
+        let pack_f16 = |plane: u32, cols: usize, zs: u32| -> Res<()> {
+            unsafe {
+                c.launch_3d(
+                    f.pack_plane_f16,
+                    (g256(cols), 1, zs),
+                    256,
+                    0,
+                    kargs!(b.scratch.ptr, b.x_f16.ptr, plane, cols as u32, STRIDE as u32),
+                )
+            }
+        };
+        let scatter = |y_ptr: u64, plane: u32, cols: usize, zs: u32, add_mode: u32| -> Res<()> {
+            unsafe {
+                c.launch_3d(
+                    f.scatter_plane,
+                    (g256(cols), 1, zs),
+                    256,
+                    0,
+                    kargs!(y_ptr, b.scratch.ptr, plane, cols as u32, STRIDE as u32, add_mode),
+                )
+            }
+        };
         let z = k as u32;
         go(f.norm, (1, 1, z), 256, params(0))?;
         if kind == 4 {
             let (nv, dv, cdim) = (model.gdn_heads, model.gdn_dv, model.gdn_c_dim());
-            go(f.gdn_proj_b, (g32(cdim + nv * dv + nv), 1, z), 32, params(0))?;
-            go(f.gdn_conv, (g32(cdim), 1, 1), 32, params(0))?;
-            go(f.gdn_step_n, (nv as u32, 1, 1), 128, params(0))?;
-            go(f.gdn_out, (g32(hidden * parts(nv * dv)), 1, z), 32, params(0))?;
+            if use_tc {
+                pack_f16(S_NORM_PLANE, hidden, z)?;
+                unsafe {
+                    c.gemm(true, false, cdim, k, hidden, 1.0, mat_ptr(model.meta[r + 56]), hidden, b.x_f16.ptr, hidden, 0.0, b.y_f32.ptr, cdim, Gemm::Half)?;
+                    c.gemm(true, false, dv * nv, k, hidden, 1.0, mat_ptr(model.meta[r + 57]), hidden, b.x_f16.ptr, hidden, 0.0, b.y2_f32.ptr, dv * nv, Gemm::Half)?;
+                }
+                let vd = nv * dv;
+                scatter(b.y_f32.ptr, S_GDN_QKV_PLANE, cdim, z, 0)?;
+                scatter(b.y2_f32.ptr, S_GDN_Z_PLANE, vd, z, 0)?;
+                unsafe {
+                    c.gemm(true, false, nv, k, hidden, 1.0, mat_ptr(model.meta[r + 58]), hidden, b.x_f16.ptr, hidden, 0.0, b.y_f32.ptr, nv, Gemm::Half)?;
+                    c.gemm(true, false, nv, k, hidden, 1.0, mat_ptr(model.meta[r + 59]), hidden, b.x_f16.ptr, hidden, 0.0, b.y2_f32.ptr, nv, Gemm::Half)?;
+                }
+                scatter(b.y_f32.ptr, 5120, nv, z, 0)?; // S_GDN_A
+                scatter(b.y2_f32.ptr, 5632, nv, z, 0)?; // S_GDN_B
+                go(f.gdn_conv, (g32(cdim), 1, 1), 32, params(0))?;
+                go(f.gdn_step_n, (nv as u32, 1, 1), 128, params(0))?;
+                pack_f16(S_GDN_O_PLANE, vd, z)?;
+                unsafe {
+                    c.gemm(true, false, hidden, k, vd, 1.0, mat_ptr(model.meta[r + 29]), vd, b.x_f16.ptr, vd, 0.0, b.y_f32.ptr, hidden, Gemm::Half)?;
+                }
+                scatter(b.y_f32.ptr, S_PARTS_PLANE, hidden, z, 0)?;
+            } else {
+                go(f.gdn_proj_b, (gw8(cdim + nv * dv + nv), 1, z), 256, params(0))?;
+                go(f.gdn_conv, (g32(cdim), 1, 1), 32, params(0))?;
+                go(f.gdn_step_n, (nv as u32, 1, 1), 128, params(0))?;
+                go(f.gdn_out, (gw8(hidden), 1, z), 256, params(0))?;
+            }
         } else {
             let (qh, qrows, krows) = (model.anchor_q_heads, model.anchor_q_heads * hd, model.anchor_kv_heads * hd);
-            // While no slot of the ring wraps, the keys a position reads are its own chunk's earlier ones and
-            // the sequence's: every position's projections are written before any of them is read, so the
-            // anchors of the chunk are one launch a kernel, like the rest of the layer. Past the ring's length
-            // a later position overwrites a key an earlier one still needs: there they go in order.
             let whole = position + k <= model.anchor_window;
-            let runs: Vec<(usize, usize, u32)> =
-                if whole { vec![(0, k, z)] } else { (0..k).map(|t| (t, t + 1, 1)).collect() };
-            for (first, end, zs) in runs {
-                let keys = model.anchor_sink + (position + end).min(model.anchor_window);
-                go(f.anchor_project, (g32(qrows + 2 * krows), 1, zs), 32, params(first))?;
-                go(f.attend_score, (g32(qh * keys.div_ceil(4)), 1, zs), 32, params(first))?;
-                go(f.attend_weights, (qh as u32, 1, zs), 1, params(first))?;
-                go(f.attend_part, (g32(qh * keys.div_ceil(32) * (hd / 4).div_ceil(8)), 1, zs), 32, params(first))?;
-                go(f.attend_sum, (g32(qrows / 4), 1, zs), 32, params(first))?;
-                go(f.anchor_out, (g32(hidden * parts(qrows)), 1, zs), 32, params(first))?;
+            if use_tc && whole {
+                pack_f16(S_NORM_PLANE, hidden, z)?;
+                unsafe {
+                    c.gemm(true, false, qrows, k, hidden, 1.0, mat_ptr(model.meta[r + 11]), hidden, b.x_f16.ptr, hidden, 0.0, b.y_f32.ptr, qrows, Gemm::Half)?;
+                    c.gemm(true, false, krows, k, hidden, 1.0, mat_ptr(model.meta[r + 12]), hidden, b.x_f16.ptr, hidden, 0.0, b.y2_f32.ptr, krows, Gemm::Half)?;
+                    c.gemm(true, false, krows, k, hidden, 1.0, mat_ptr(model.meta[r + 13]), hidden, b.x_f16.ptr, hidden, 0.0, b.y3_f32.ptr, krows, Gemm::Half)?;
+                    let half = (model.rotary_dim / 2) as u32;
+                    let kv_ring_off = model.meta[r + 26];
+                    c.launch_3d(
+                        f.scatter_anchor_qkv,
+                        (g256(qrows.max(krows)), 1, z),
+                        256,
+                        0,
+                        kargs!(
+                            b.y_f32.ptr,
+                            b.y2_f32.ptr,
+                            b.y3_f32.ptr,
+                            b.scratch.ptr,
+                            q.kv.ptr,
+                            STRIDE as u32,
+                            position as u32,
+                            model.anchor_window as u32,
+                            qrows as u32,
+                            krows as u32,
+                            hd as u32,
+                            half,
+                            kv_ring_off,
+                            model.anchor_kv_heads as u32
+                        ),
+                    )?;
+                }
+                go(f.attend_fused, (qh as u32, 1, z), 256, params(0))?;
+                pack_f16(CP_ATT_PLANE, qrows, z)?;
+                unsafe {
+                    c.gemm(true, false, hidden, k, qrows, 1.0, mat_ptr(model.meta[r + 14]), qrows, b.x_f16.ptr, qrows, 0.0, b.y_f32.ptr, hidden, Gemm::Half)?;
+                }
+                scatter(b.y_f32.ptr, S_PARTS_PLANE, hidden, z, 0)?;
+            } else {
+                let runs: Vec<(usize, usize, u32)> =
+                    if whole { vec![(0, k, z)] } else { (0..k).map(|t| (t, t + 1, 1)).collect() };
+                for (first, _end, zs) in runs {
+                    go(f.anchor_project, (gw8(qrows + 2 * krows), 1, zs), 256, params(first))?;
+                    go(f.attend_fused, (qh as u32, 1, zs), 256, params(first))?;
+                    go(f.anchor_out, (gw8(hidden), 1, zs), 256, params(first))?;
+                }
             }
         }
         go(f.post_norm, (1, 1, z), 256, params(0))?;
         let moe = model.meta[r + 15] == 1;
         if moe {
-            let (ne, rank) = (model.meta[r + 16] as usize, model.meta[r + 20] as usize);
-            go(f.route_rows, (g32(ne * (rank + 1) * parts(hidden)), 1, z), 32, params(0))?;
-            go(f.route_final, (1, 1, z), 256, params(0))?;
+            let ne = model.meta[r + 16] as u32;
+            go(f.route_experts, (ne, 1, z), 256, params(0))?;
+            go(f.route_pick, (1, 1, z), 256, params(0))?;
         }
-        go(f.ffn_up, (g32(model.intermediate * if moe { 2 } else { 1 }), 1, z), 32, params(0))?;
-        go(f.ffn_down, (g32(hidden * parts(model.intermediate)), 1, z), 32, params(0))?;
-        if last && li + 1 == model.layers {
+        let inter = model.intermediate;
+        if use_tc {
+            pack_f16(S_NORM_PLANE, hidden, z)?;
+            unsafe {
+                c.gemm(true, false, inter, k, hidden, 1.0, mat_ptr(model.meta[r + 21]), hidden, b.x_f16.ptr, hidden, 0.0, b.y_f32.ptr, inter, Gemm::Half)?;
+                c.gemm(true, false, inter, k, hidden, 1.0, mat_ptr(model.meta[r + 22]), hidden, b.x_f16.ptr, hidden, 0.0, b.y2_f32.ptr, inter, Gemm::Half)?;
+                c.launch_3d(
+                    f.silu_mul_pack_f16,
+                    (g256(k * inter), 1, 1),
+                    256,
+                    0,
+                    kargs!(b.y_f32.ptr, b.y2_f32.ptr, b.x_f16.ptr, (k * inter) as u32),
+                )?;
+                c.gemm(true, false, hidden, k, inter, 1.0, mat_ptr(model.meta[r + 23]), inter, b.x_f16.ptr, inter, 0.0, b.y_f32.ptr, hidden, Gemm::Half)?;
+            }
+            scatter(b.y_f32.ptr, S_PARTS_PLANE, hidden, z, 0)?;
+            if moe {
+                go(f.ffn_up_exp, (gw8(inter), 1, z), 256, params(0))?;
+                go(f.ffn_down_exp_add, (gw8(hidden), 1, z), 256, params(0))?;
+            }
+        } else {
+            go(f.ffn_up, (gw8(inter * if moe { 2 } else { 1 }), 1, z), 256, params(0))?;
+            go(f.ffn_down, (gw8(hidden), 1, z), 256, params(0))?;
+        }
+        if li + 1 == model.layers {
             go(f.final_norm, (1, 1, 1), 256, params(k - 1))?;
             go(f.head, (model.cluster_count as u32, 1, 1), 256, params(k - 1))?;
         }
@@ -629,14 +777,12 @@ unsafe fn run_chunk(
     Ok(())
 }
 
-/// `(state bytes, ring bytes)` the card holds for `kv_id`.
 pub fn embryo_device_state_bytes(kv_id: u64) -> Option<(u64, u64)> {
     let g = STATE.lock().ok()?;
     let s = g.as_ref()?;
     s.seqs.iter().find(|((_, id), _)| *id == kv_id).map(|(_, q)| (q.state.bytes as u64, q.kv.bytes as u64))
 }
 
-/// Next position of the card's sequence `kv_id` (`None` = the host owns it).
 pub fn embryo_device_next_position(kv_id: u64) -> Option<usize> {
     let g = STATE.lock().ok()?;
     let s = g.as_ref()?;
@@ -646,7 +792,6 @@ pub fn embryo_device_next_position(kv_id: u64) -> Option<usize> {
         .and_then(|(_, q)| q.initialized.then_some(q.next_position))
 }
 
-/// Drop the card's image of a sequence; the model stays up.
 pub fn embryo_graph_reset(kv_id: u64) {
     let Some(c) = ctx() else { return };
     if c.current().is_err() {

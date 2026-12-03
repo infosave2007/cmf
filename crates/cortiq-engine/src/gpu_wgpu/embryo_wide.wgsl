@@ -40,8 +40,8 @@ const S_GDN_Z: u32 = 2048u;
 const S_GDN_A: u32 = 5120u;
 const S_GDN_B: u32 = 5632u;
 const S_GDN_O: u32 = 6144u;
-const S_G: u32 = 5120u;
-const S_UP: u32 = 8192u;
+const S_UP: u32 = 1048576u;
+const S_G: u32 = 1050624u;
 const S_GDN_QKV: u32 = 9216u;
 const S_GDN_CQ: u32 = 11264u;
 const S_SEL: u32 = 13312u;
@@ -65,6 +65,39 @@ fn chunks(cols: u32) -> u32 { return (cols + CHUNK - 1u) / CHUNK; }
 @group(0) @binding(6) var<storage, read_write> hb4: array<vec4<f32>>;
 
 var<workgroup> wred: array<f32, 256>;
+var<workgroup> wlogits: array<f32, 256>;
+
+fn warp_sum1(lid: u32, lane: u32, v: f32) -> f32 {
+    wred[lid] = v;
+    workgroupBarrier();
+    if (lane < 16u) { wred[lid] += wred[lid + 16u]; }
+    workgroupBarrier();
+    if (lane < 8u) { wred[lid] += wred[lid + 8u]; }
+    workgroupBarrier();
+    if (lane < 4u) { wred[lid] += wred[lid + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { wred[lid] += wred[lid + 2u]; }
+    workgroupBarrier();
+    if (lane == 0u) { wred[lid] += wred[lid + 1u]; }
+    workgroupBarrier();
+    return wred[lid];
+}
+
+fn warp_sum2(lid: u32, lane: u32, v: vec2<f32>) -> vec2<f32> {
+    wo[lid] = vec4<f32>(v, 0.0, 0.0);
+    workgroupBarrier();
+    if (lane < 16u) { wo[lid] += wo[lid + 16u]; }
+    workgroupBarrier();
+    if (lane < 8u) { wo[lid] += wo[lid + 8u]; }
+    workgroupBarrier();
+    if (lane < 4u) { wo[lid] += wo[lid + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { wo[lid] += wo[lid + 2u]; }
+    workgroupBarrier();
+    if (lane == 0u) { wo[lid] += wo[lid + 1u]; }
+    workgroupBarrier();
+    return wo[lid].xy;
+}
 var<workgroup> winv: f32;
 // The normed token for the lanes that read it in the same workgroup: a barrier here
 // orders workgroup memory, not a store to the scratch image.
@@ -106,7 +139,7 @@ fn norm_lanes(lid: u32, from_final: bool, wbase: u32, parts: u32) -> vec4<f32> {
 fn w_norm(@builtin(local_invocation_index) lid: u32) {
     let r = rb();
     // The first layer starts from the token embedding, the others from an FFN.
-    let v = norm_lanes(lid, false, md[r + 1u], select(chunks(md[1u]), 0u, p.layer == 0u));
+    let v = norm_lanes(lid, false, md[r + 1u], select(1u, 0u, p.layer == 0u));
     if (lid >= (md[0u] >> 2u)) { return; }
     if (md[r] == 4u) {
         fold_lane(0u, md[r + 56u], lid, v);
@@ -123,8 +156,7 @@ fn w_norm(@builtin(local_invocation_index) lid: u32) {
 @compute @workgroup_size(256)
 fn w_post_norm(@builtin(local_invocation_index) lid: u32) {
     let r = rb();
-    let cols = select(md[7u] * md[9u], md[24u] * md[27u], md[r] == 4u);
-    let v = norm_lanes(lid, false, md[r + 2u], chunks(cols));
+    let v = norm_lanes(lid, false, md[r + 2u], 1u);
     if (lid >= (md[0u] >> 2u)) { return; }
     fold_lane(0u, md[r + 21u], lid, v);
     fold_lane(1u, md[r + 22u], lid, v);
@@ -133,7 +165,7 @@ fn w_post_norm(@builtin(local_invocation_index) lid: u32) {
 // The final norm and the cluster scores, as log probabilities, for the gate of the head.
 @compute @workgroup_size(256)
 fn w_final_norm(@builtin(local_invocation_index) lid: u32) {
-    let v = norm_lanes(lid, true, 0u, chunks(md[1u]));
+    let v = norm_lanes(lid, true, 0u, 1u);
     let n = md[0u] >> 2u;
     if (lid < n) {
         wx[lid] = v;
@@ -158,109 +190,145 @@ fn w_final_norm(@builtin(local_invocation_index) lid: u32) {
     if (lid < nc) { l1[p.vocab + lid] = wred[lid] - winv; }
 }
 
-// GDN projections of the normed token. q/k/v go through the depthwise causal
-// conv and the ring shift in the same thread: a channel depends on nothing else.
-@compute @workgroup_size(32)
-fn w_gdn_project(@builtin(global_invocation_id) g: vec3<u32>) {
+// GDN projections of the normed token (4 warps per workgroup, 32-lane coalesced loads).
+@compute @workgroup_size(128)
+fn w_gdn_project(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: vec3<u32>) {
     let r = rb();
     let hidden = md[0u];
     let nv = md[24u];
     let vd = nv * md[27u];
     let cdim = md[29u];
-    var id = g.x;
-    if (id < cdim) {
-        let x = mv(md[r + 56u], id, hidden, x_in(0u));
-        let kk = md[28u];
-        let ring = md[r + 25u];
-        let taps = md[r + 60u] + id * kk;
-        var acc = x * sm(taps + kk - 1u);
-        for (var j = 0u; j + 1u < kk; j += 1u) {
-            acc += state1[ring + j * cdim + id] * sm(taps + j);
-        }
-        s1[S_GDN_CQ + id] = acc / (1.0 + exp(-acc));
-        for (var j = 0u; j + 2u < kk; j += 1u) {
-            state1[ring + j * cdim + id] = state1[ring + (j + 1u) * cdim + id];
-        }
-        if (kk > 1u) { state1[ring + (kk - 2u) * cdim + id] = x; }
-        return;
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let gid = wid.x * 4u + warp;
+    var p2 = vec2<f32>(0.0);
+    if (gid < cdim) {
+        p2.x = mv_lane(md[r + 56u], gid, hidden, x_in(0u), lane);
+    } else if (gid < cdim + vd) {
+        p2.x = mv_lane(md[r + 57u], gid - cdim, hidden, x_in(1u), lane);
+    } else if (gid < cdim + vd + nv) {
+        let id = gid - cdim - vd;
+        p2 = mv2r_lane(md[r + 58u], id, md[r + 59u], id, hidden, x_in(2u), x_in(3u), lane);
     }
-    id -= cdim;
-    if (id < vd) {
-        s1[S_GDN_Z + id] = mv(md[r + 57u], id, hidden, x_in(1u));
-        return;
-    }
-    id -= vd;
-    if (id < nv) {
-        let ab = mv2(md[r + 58u], md[r + 59u], id, hidden, x_in(2u), x_in(3u));
-        s1[S_GDN_A + id] = ab.x;
-        s1[S_GDN_B + id] = ab.y;
+    let s2 = warp_sum2(lid, lane, p2);
+    if (lane == 0u) {
+        if (gid < cdim) {
+            let x = s2.x * mv_scale(md[r + 56u], gid);
+            let kk = md[28u];
+            let ring = md[r + 25u];
+            let taps = md[r + 60u] + gid * kk;
+            var acc = x * sm(taps + kk - 1u);
+            for (var j = 0u; j + 1u < kk; j += 1u) {
+                acc += state1[ring + j * cdim + gid] * sm(taps + j);
+            }
+            s1[S_GDN_CQ + gid] = acc / (1.0 + exp(-acc));
+            for (var j = 0u; j + 2u < kk; j += 1u) {
+                state1[ring + j * cdim + gid] = state1[ring + (j + 1u) * cdim + gid];
+            }
+            if (kk > 1u) { state1[ring + (kk - 2u) * cdim + gid] = x; }
+        } else if (gid < cdim + vd) {
+            let id = gid - cdim;
+            s1[S_GDN_Z + id] = s2.x * mv_scale(md[r + 57u], id);
+        } else if (gid < cdim + vd + nv) {
+            let id = gid - cdim - vd;
+            s1[S_GDN_A + id] = s2.x * mv_scale(md[r + 58u], id);
+            s1[S_GDN_B + id] = s2.y * mv_scale(md[r + 59u], id);
+        }
     }
 }
 
-@compute @workgroup_size(32)
-fn w_gdn_out(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(128)
+fn w_gdn_out(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: vec3<u32>) {
     let vd = md[24u] * md[27u];
-    let k = chunks(vd);
-    let id = gid.x / k;
-    let ch = gid.x % k;
-    if (id >= md[0u]) { return; }
-    s1[S_PARTS + ch * PART_STRIDE + id] = mv_part(md[rb() + 29u], id, ch, vd, S_GDN_O);
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let id = wid.x * 4u + warp;
+    let e = md[rb() + 29u];
+    var acc = 0.0;
+    if (id < md[0u]) { acc = mv_lane(e, id, vd, S_GDN_O, lane); }
+    let s = warp_sum1(lid, lane, acc);
+    if (lane == 0u && id < md[0u]) { s1[S_PARTS + id] = s * mv_scale(e, id); }
 }
 
-@compute @workgroup_size(32)
-fn w_anchor_out(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(128)
+fn w_anchor_out(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: vec3<u32>) {
     let cols = md[7u] * md[9u];
-    let k = chunks(cols);
-    let id = gid.x / k;
-    let ch = gid.x % k;
-    if (id >= md[0u]) { return; }
-    s1[S_PARTS + ch * PART_STRIDE + id] = mv_part(md[rb() + 14u], id, ch, cols, CP_ATT);
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let id = wid.x * 4u + warp;
+    let e = md[rb() + 14u];
+    var acc = 0.0;
+    if (id < md[0u]) { acc = mv_lane(e, id, cols, CP_ATT, lane); }
+    let s = warp_sum1(lid, lane, acc);
+    if (lane == 0u && id < md[0u]) { s1[S_PARTS + id] = s * mv_scale(e, id); }
 }
 
 // Gate and up of the selected expert and of the shared FFN, with the activation.
-@compute @workgroup_size(32)
-fn w_ffn_up(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(128)
+fn w_ffn_up(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: vec3<u32>) {
     let r = rb();
     let hidden = md[0u];
     let inter = md[1u];
-    var id = gid.x;
-    if (md[r + 15u] == 1u) {
-        if (id < inter) {
-            let sel = u32(s4[S_SEL >> 2u].x);
-            let gu = mv2(md[r + 32u + sel * 3u], md[r + 33u + sel * 3u], id, hidden, x_in(2u), x_in(3u));
-            s1[S_G + id] = fold1(md[r + 34u + sel * 3u], id, silu(gu.x) * gu.y);
-            return;
-        }
-        id -= inter;
-    }
-    if (id < inter) {
-        let gu = mv2(md[r + 21u], md[r + 22u], id, hidden, x_in(0u), x_in(1u));
-        s1[S_UP + id] = fold1(md[r + 23u], id, silu(gu.x) * gu.y);
-    }
-}
-
-// Down of both.
-@compute @workgroup_size(32)
-fn w_ffn_down(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let inter = md[1u];
-    let k = chunks(inter);
-    let id = gid.x / k;
-    let ch = gid.x % k;
-    if (id >= md[0u]) { return; }
-    let r = rb();
-    var y = mv_part(md[r + 23u], id, ch, inter, S_UP);
-    if (md[r + 15u] == 1u) {
+    let moe = md[r + 15u] == 1u;
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let gid = wid.x * 4u + warp;
+    let is_exp = moe && gid < inter;
+    let id = select(gid, gid - inter, moe && gid >= inter);
+    var ea = md[r + 21u];
+    var eb = md[r + 22u];
+    var ed = md[r + 23u];
+    var xa = x_in(0u);
+    var xb = x_in(1u);
+    if (is_exp) {
         let sel = u32(s4[S_SEL >> 2u].x);
-        y += mv_part(md[r + 34u + sel * 3u], id, ch, inter, S_G);
+        ea = md[r + 32u + sel * 3u];
+        eb = md[r + 33u + sel * 3u];
+        ed = md[r + 34u + sel * 3u];
+        xa = x_in(2u);
+        xb = x_in(3u);
     }
-    s1[S_PARTS + ch * PART_STRIDE + id] = y;
+    var p2 = vec2<f32>(0.0);
+    if (id < inter) { p2 = mv2r_lane(ea, id, eb, id, hidden, xa, xb, lane); }
+    let s2 = warp_sum2(lid, lane, p2);
+    if (lane == 0u && id < inter) {
+        let g = s2.x * mv_scale(ea, id);
+        let u = s2.y * mv_scale(eb, id);
+        let out_v = fold1(ed, id, silu(g) * u);
+        if (is_exp) {
+            s1[S_G + id] = out_v;
+        } else {
+            s1[S_UP + id] = out_v;
+        }
+    }
 }
 
-// The head is hierarchical: 128 clusters, then the rows inside one. A workgroup is one
-// cluster. The cluster scores come first, and a cluster below the gate (`p.phase_mass`,
-// a log probability) reads no rows: nothing it holds can reach the top_p mass, and its
-// rows stay off the bus, marked `DROPPED`. A gate of −∞ computes every row. An open
-// cluster gets the log-sum-exp of its rows and both corrections.
+// Down of both in one pass.
+@compute @workgroup_size(128)
+fn w_ffn_down(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: vec3<u32>) {
+    let r = rb();
+    let inter = md[1u];
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let id = wid.x * 4u + warp;
+    let moe = md[r + 15u] == 1u;
+    let valid = id < md[0u];
+    var p2 = vec2<f32>(0.0);
+    if (valid) { p2.x = mv_lane(md[r + 23u], id, inter, S_UP, lane); }
+    var exp_e = 0u;
+    if (moe && valid) {
+        let sel = u32(s4[S_SEL >> 2u].x);
+        exp_e = md[r + 34u + sel * 3u];
+        p2.y = mv_lane(exp_e, id, inter, S_G, lane);
+    }
+    let s2 = warp_sum2(lid, lane, p2);
+    if (lane == 0u && valid) {
+        var y = s2.x * mv_scale(md[r + 23u], id);
+        if (moe) { y += s2.y * mv_scale(exp_e, id); }
+        s1[S_PARTS + id] = y;
+    }
+}
+
 const DROPPED: f32 = -1e30;
 
 @compute @workgroup_size(256)
@@ -274,17 +342,28 @@ fn w_head(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid:
         if (lid < cs) { l1[start + lid] = DROPPED; }
         return;
     }
-    if (lid < cs) { wred[lid] = mv_head(start + lid); }
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let n_it = (cs + 7u) >> 3u;
+    for (var it = 0u; it < n_it; it += 1u) {
+        let row_i = it * 8u + warp;
+        var acc = 0.0;
+        if (row_i < cs) { acc = mv_head_lane(start + row_i, lane); }
+        let s = warp_sum1(lid, lane, acc);
+        if (lane == 0u && row_i < cs) {
+            wlogits[row_i] = s * mv_head_scale(start + row_i);
+        }
+    }
     workgroupBarrier();
     if (lid == 0u) {
         var m = -3.402823e+38;
-        for (var j = 0u; j < cs; j += 1u) { m = max(m, wred[j]); }
+        for (var j = 0u; j < cs; j += 1u) { m = max(m, wlogits[j]); }
         var se = 0.0;
-        for (var j = 0u; j < cs; j += 1u) { se += exp(wred[j] - m); }
+        for (var j = 0u; j < cs; j += 1u) { se += exp(wlogits[j] - m); }
         winv = g - (m + log(se));
     }
     workgroupBarrier();
-    if (lid < cs) { l1[start + lid] = wred[lid] + winv; }
+    if (lid < cs) { l1[start + lid] = wlogits[lid] + winv; }
 }
 
 // Bounded anchor on the ring alone: the token's key and value go straight into
@@ -308,48 +387,72 @@ fn ring_slot(pm: u32, d: u32, w: u32) -> u32 { return select(pm + w - d, pm - d,
 // The rotation of a key and of a query goes on the absolute position, which the host
 // writes per token: (R(t)q)·(R(j)k) = (R(t−j)q)·k, so the ring holds rotated keys and
 // a score is a plain dot product. A thread makes both rows of a rotated pair.
-@compute @workgroup_size(32)
-fn w_anchor_project(@builtin(global_invocation_id) gid: vec3<u32>) {
+@compute @workgroup_size(128)
+fn w_anchor_project(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: vec3<u32>) {
     let r = rb();
     let hidden = md[0u];
     let hd = md[9u];
     let qrows = md[7u] * hd;
     let krows = md[8u] * hd;
     let half = md[16u] >> 1u;
-    var id = gid.x;
-    if (id < qrows) {
-        let rel = id % hd;
-        if (rel < half) {
-            let q = mv2r(md[r + 11u], id, md[r + 11u], id + half, hidden, x_in(0u), x_in(0u));
-            let c = s1[S_ROPE + rel];
-            let sn = s1[S_ROPE + half + rel];
-            s1[CP_Q + id] = q.x * c - q.y * sn;
-            s1[CP_Q + id + half] = q.x * sn + q.y * c;
-        } else if (rel >= 2u * half) {
-            s1[CP_Q + id] = mv(md[r + 11u], id, hidden, x_in(0u));
-        }
-        return;
-    }
-    id -= qrows;
     let w = md[18u];
-    if (id < krows) {
-        let rel = id % hd;
-        let o = md[r + 26u] + ((id / hd) * w + p.position % w) * hd + rel;
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let gid = wid.x * 4u + warp;
+    var p2 = vec2<f32>(0.0);
+    if (gid < qrows) {
+        let rel = gid % hd;
         if (rel < half) {
-            let k = mv2r(md[r + 12u], id, md[r + 12u], id + half, hidden, x_in(1u), x_in(1u));
-            let c = s1[S_ROPE + rel];
-            let sn = s1[S_ROPE + half + rel];
-            kv1[o] = k.x * c - k.y * sn;
-            kv1[o + half] = k.x * sn + k.y * c;
+            p2 = mv2r_lane(md[r + 11u], gid, md[r + 11u], gid + half, hidden, x_in(0u), x_in(0u), lane);
         } else if (rel >= 2u * half) {
-            kv1[o] = mv(md[r + 12u], id, hidden, x_in(1u));
+            p2.x = mv_lane(md[r + 11u], gid, hidden, x_in(0u), lane);
         }
-        return;
+    } else if (gid < qrows + krows) {
+        let id = gid - qrows;
+        let rel = id % hd;
+        if (rel < half) {
+            p2 = mv2r_lane(md[r + 12u], id, md[r + 12u], id + half, hidden, x_in(1u), x_in(1u), lane);
+        } else if (rel >= 2u * half) {
+            p2.x = mv_lane(md[r + 12u], id, hidden, x_in(1u), lane);
+        }
+    } else if (gid < qrows + 2u * krows) {
+        let id = gid - qrows - krows;
+        p2.x = mv_lane(md[r + 13u], id, hidden, x_in(2u), lane);
     }
-    id -= krows;
-    if (id >= krows) { return; }
-    let o = md[r + 26u] + ((id / hd) * w + p.position % w) * hd + id % hd;
-    kv1[o + md[8u] * w * hd] = mv(md[r + 13u], id, hidden, x_in(2u));
+    let s2 = warp_sum2(lid, lane, p2);
+    if (lane == 0u) {
+        if (gid < qrows) {
+            let rel = gid % hd;
+            if (rel < half) {
+                let c = s1[S_ROPE + rel];
+                let sn = s1[S_ROPE + half + rel];
+                let q0 = s2.x * mv_scale(md[r + 11u], gid);
+                let q1 = s2.y * mv_scale(md[r + 11u], gid + half);
+                s1[CP_Q + gid] = q0 * c - q1 * sn;
+                s1[CP_Q + gid + half] = q0 * sn + q1 * c;
+            } else if (rel >= 2u * half) {
+                s1[CP_Q + gid] = s2.x * mv_scale(md[r + 11u], gid);
+            }
+        } else if (gid < qrows + krows) {
+            let id = gid - qrows;
+            let rel = id % hd;
+            let o = md[r + 26u] + ((id / hd) * w + p.position % w) * hd + rel;
+            if (rel < half) {
+                let c = s1[S_ROPE + rel];
+                let sn = s1[S_ROPE + half + rel];
+                let k0 = s2.x * mv_scale(md[r + 12u], id);
+                let k1 = s2.y * mv_scale(md[r + 12u], id + half);
+                kv1[o] = k0 * c - k1 * sn;
+                kv1[o + half] = k0 * sn + k1 * c;
+            } else if (rel >= 2u * half) {
+                kv1[o] = s2.x * mv_scale(md[r + 12u], id);
+            }
+        } else if (gid < qrows + 2u * krows) {
+            let id = gid - qrows - krows;
+            let o = md[r + 26u] + ((id / hd) * w + p.position % w) * hd + id % hd;
+            kv1[o + md[8u] * w * hd] = s2.x * mv_scale(md[r + 13u], id);
+        }
+    }
 }
 
 fn attend_score_one(hq: u32, kh: u32, u: u32) -> f32 {
