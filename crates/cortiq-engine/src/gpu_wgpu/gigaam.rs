@@ -2258,7 +2258,16 @@ mod tests {
     /// one that crosses the tiles and takes the whole-K product.
     #[test]
     fn front_end_matches_host() {
-        let Some(c) = ctx() else { return };
+        // `encode_feats` asks for the context again on every call, and the
+        // context follows `CMF_GPU`: without the shared hold a parallel test
+        // that set `CMF_GPU=wgpu` and restored it between the two segments
+        // turned the device path off under this one (macOS CI: "the device
+        // declined 37 frames" after 521 had passed)
+        let _gpu_env = crate::gpu::test_gpu_env("wgpu");
+        let Some(c) = ctx() else {
+            eprintln!("no wgpu adapter — skipping");
+            return;
+        };
         let (n_mel, c0, c1, c2, wide, w) = (16usize, 4usize, 8usize, 8usize, 16usize, 32usize);
         let (f2, f3) = front_bins(n_mel);
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
