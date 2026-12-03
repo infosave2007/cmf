@@ -14,9 +14,9 @@ ROWS = [
     ("MMLU", 55.15, "mmlu", "acc,none", "0-shot, loglikelihood", "mmlu0"),
     ("MMLU-Pro", 33.35, "leaderboard_mmlu_pro", "acc,none", "5-shot, loglikelihood (Open LLM Leaderboard task)", "mmlupro"),
     ("MMMLU", 45.51, "mmmlu", "acc,none", "0-shot, loglikelihood, 14 languages", "mmmlu"),
-    ("GSM8K", 74.91, "gsm8k", "exact_match,flexible-extract", "5-shot, chat turns, loose (flexible) match", "gsm8k5c"),
-    ("GSMPlus", 49.56, "gsm_plus_mini", "exact_match,flexible-extract", "testmini, chat turns, loose match", "gsmplusmini"),
-    ("MATH-500", 48.00, "minerva_math500", "math_verify,none", "4-shot Minerva prompt, chat turns, math-verify", "math500m"),
+    ("GSM8K", 74.91, "gsm8k", "exact_match,flexible-extract", "5-shot, chat turns, answers up to 1024 tokens, loose (flexible) match", "gsm8k5cL"),
+    ("GSMPlus", 49.56, "gsm_plus_mini", "exact_match,flexible-extract", "testmini (2 400), chat turns, answers up to 1024 tokens, loose match", "gsmplusminiL"),
+    ("MATH-500", 48.00, "minerva_math500", "math_verify,none", "4-shot Minerva prompt, chat turns, answers up to 1024 tokens", "math500mL"),
     ("IFEval", 83.90, "ifeval", lambda r: (r["prompt_level_strict_acc,none"] + r["inst_level_strict_acc,none"]) / 2,
      "0-shot, chat; mean of prompt- and instruction-level strict", "ifeval"),
 ]
