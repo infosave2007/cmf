@@ -118,6 +118,10 @@ pub fn forward_embryo_graph_chunk(
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::forward_embryo_graph_chunk(model, kv_id, rows, position, n, logits);
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::forward_embryo_graph_chunk(model, kv_id, rows, position, n, logits);
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
         return crate::gpu_wgpu::forward_embryo_graph_chunk(model, kv_id, rows, position, n, logits);
@@ -135,6 +139,10 @@ pub fn embryo_device_state_bytes(kv_id: u64) -> Option<(u64, u64)> {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::embryo_device_state_bytes(kv_id);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::embryo_device_state_bytes(kv_id);
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
@@ -176,6 +184,10 @@ pub fn embryo_device_next_position(kv_id: u64) -> Option<usize> {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::embryo_device_next_position(kv_id);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::embryo_device_next_position(kv_id);
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
@@ -3254,7 +3266,24 @@ pub fn embryo_inter_max() -> usize {
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::EMBRYO_INTER_MAX;
     }
-    1024
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::INTER_MAX;
+    }
+    2048
+}
+
+/// Are both phases required by the resident Embryo graph active on the
+/// selected GPU backend? (`CMF_GPU_WGPU_GRAPH=0` still disables it.)
+pub fn embryo_graph_phases_on() -> bool {
+    if wgpu_graph_on(GraphPhase::Decode) && wgpu_graph_on(GraphPhase::Prefill) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return std::env::var("CMF_GPU_WGPU_GRAPH").ok().as_deref() != Some("0");
+    }
+    false
 }
 
 /// Is the f16 token path of the resident graph there on this device?
@@ -3262,6 +3291,10 @@ pub fn embryo_wide_ready(q8: bool) -> bool {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::embryo_wide_ready(q8);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::embryo_wide_ready(q8);
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
@@ -3285,6 +3318,10 @@ pub fn forward_embryo_graph(
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::forward_embryo_graph(model, kv_id, hidden, position, logits);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::forward_embryo_graph(model, kv_id, hidden, position, logits);
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
@@ -3998,6 +4035,10 @@ pub fn graph_kv_reset(_kv_id: u64) {
     if backend() == Backend::Cuda {
         crate::gpu_cuda::kv_reset(_kv_id);
         crate::gpu_cuda::embryo_graph_reset(_kv_id);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        crate::gpu_metal::embryo::embryo_graph_reset(_kv_id);
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
