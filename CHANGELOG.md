@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The resident Embryo graph on CUDA takes an FFN intermediate of up to 2048 (1024 before, and on wgpu): the 340M
+  (hidden 768, FFN 1536, f16) runs on the card. `CMF_EMBRYO_PROFILE=2` prints the time of each kernel.
+
+### Changed
+- The resident Embryo graph on CUDA reads a prompt in chunks of up to 32 positions in one launch a kernel (the norms,
+  projections, routing, FFN, and the anchors until their ring wraps; the recurrent kernels walk the positions inside the
+  launch), also when the prompt continues a cached conversation. Logits are bit-identical to the per-position walk
+  (`CMF_EMBRYO_CHUNK=0`). On an L4, prompts of 2325 tokens: Embryo-56M (q8_2f) 1366 -> 5578 tok/s (continuation 1482 ->
+  7490), the greedy texts those of the previous build, decode 992 tok/s both ways; the 340M 1320 tok/s, decode 247
+  (the previous build refuses its FFN and ran op by op at 21 and 18).
+
 ## [0.9.26] — 2026-12-02
 
 ### Fixed

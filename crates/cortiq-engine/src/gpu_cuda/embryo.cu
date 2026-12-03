@@ -15,9 +15,22 @@ struct Params {
     float eps;
     float phase_mass;
     u32 layer;
-    u32 chunk;
+    u32 chunk;   // the first position of this launch within the chunk (z base)
+    u32 count;   // positions of the chunk (the recurrent kernels walk them)
+    u32 stride;  // scratch words between two positions' images, 0 for one token
 };
 
+// A launch's z is a position of the chunk: its own scratch image, its own row of
+// the hidden state, its own absolute position (a recurrent kernel walks them).
+#define EW_Z                                                          \
+    {                                                                 \
+        const u32 z_ = blockIdx.z + p.chunk;                          \
+        s1 += (size_t)z_ * p.stride;                                  \
+        hb1 += (size_t)z_ * md[0u];                                   \
+        p.position += z_;                                             \
+    }
+
+#define CONV_MAX 16u
 #define HEADER 32u
 #define REC 64u
 #define S_NORM 0u
@@ -25,8 +38,11 @@ struct Params {
 #define S_GDN_A 5120u
 #define S_GDN_B 5632u
 #define S_GDN_O 6144u
-#define S_G 5120u
-#define S_UP 8192u
+// The FFN planes (gate/up activations, then the down parts) lie past the wgpu
+// image: an intermediate of up to 2048, `S_FFN` is its end (set by embryo.rs).
+#define S_UP (S_FFN)
+#define S_G (S_FFN + 2048u)
+#define S_PARTS_FFN (S_FFN + 4096u)
 #define S_GDN_QKV 9216u
 #define S_GDN_CQ 11264u
 #define S_SEL 13312u
@@ -205,13 +221,13 @@ __device__ float mv_head(const float*, const u32* md, const uint4* head_mat, con
 
 // --------------------------------------------------------------- the norms
 // RMSNorm into the scratch plane: a lane per four values.
-__device__ float4 norm_lanes(EW_ARGS, u32 lid, bool from_final, u32 wbase, u32 parts) {
+__device__ float4 norm_lanes(EW_ARGS, u32 lid, bool from_final, u32 wbase, u32 pbase, u32 parts) {
     const u32 hidden = md[0u];
     const u32 n = hidden >> 2u;
     float4 v = f4(0.0f);
     if (lid < n) {
         v = hb4[lid];
-        for (u32 c = 0; c < parts; c++) v = add4(v, s4[((S_PARTS + c * PART_STRIDE) >> 2u) + lid]);
+        for (u32 c = 0; c < parts; c++) v = add4(v, s4[((pbase + c * PART_STRIDE) >> 2u) + lid]);
         hb4[lid] = v;
         wred[lid] = dot4(v, v);
     }
@@ -233,9 +249,10 @@ __device__ float4 norm_lanes(EW_ARGS, u32 lid, bool from_final, u32 wbase, u32 p
 #define NORM_ARGS small1, md, head_mat, state1, l1, p, s1, mats, clusters1, final1, hb1, kv1
 
 extern "C" __global__ void __launch_bounds__(256) ew_norm(EW_ARGS) {
+    EW_Z;
     const u32 lid = threadIdx.x, r = rb(p);
     // the first layer starts from the token embedding, the others from an FFN
-    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 1u], p.layer == 0u ? 0u : chunks(md[1u]));
+    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 1u], S_PARTS_FFN, p.layer == 0u ? 0u : chunks(md[1u]));
     if (lid >= (md[0u] >> 2u)) return;
     if (md[r] == 4u) {
         FOLD_LANE(0u, md[r + 56u], lid, v);
@@ -250,9 +267,10 @@ extern "C" __global__ void __launch_bounds__(256) ew_norm(EW_ARGS) {
 }
 
 extern "C" __global__ void __launch_bounds__(256) ew_post_norm(EW_ARGS) {
+    EW_Z;
     const u32 lid = threadIdx.x, r = rb(p);
     const u32 cols = md[r] == 4u ? md[24u] * md[27u] : md[7u] * md[9u];
-    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 2u], chunks(cols));
+    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 2u], S_PARTS, chunks(cols));
     if (lid >= (md[0u] >> 2u)) return;
     FOLD_LANE(0u, md[r + 21u], lid, v);
     FOLD_LANE(1u, md[r + 22u], lid, v);
@@ -260,8 +278,9 @@ extern "C" __global__ void __launch_bounds__(256) ew_post_norm(EW_ARGS) {
 
 // The final norm and the cluster scores, as log probabilities, for the head's gate.
 extern "C" __global__ void __launch_bounds__(256) ew_final_norm(EW_ARGS) {
+    EW_Z;
     const u32 lid = threadIdx.x;
-    const float4 v = norm_lanes(NORM_ARGS, lid, true, 0u, chunks(md[1u]));
+    const float4 v = norm_lanes(NORM_ARGS, lid, true, 0u, S_PARTS_FFN, chunks(md[1u]));
     const u32 n = md[0u] >> 2u;
     if (lid < n) {
         wx[lid] = v;
@@ -290,6 +309,7 @@ extern "C" __global__ void __launch_bounds__(256) ew_final_norm(EW_ARGS) {
 // The projections of the normed token; q/k/v through the depthwise causal conv
 // and the ring shift in the same thread.
 extern "C" __global__ void __launch_bounds__(32) ew_gdn_project(EW_ARGS) {
+    EW_Z;
     const u32 r = rb(p), hidden = md[0u], nv = md[24u], vd = nv * md[27u], cdim = md[29u];
     u32 id = blockIdx.x * 32u + threadIdx.x;
     if (id < cdim) {
@@ -316,6 +336,7 @@ extern "C" __global__ void __launch_bounds__(32) ew_gdn_project(EW_ARGS) {
 }
 
 extern "C" __global__ void __launch_bounds__(32) ew_gdn_out(EW_ARGS) {
+    EW_Z;
     const u32 g = blockIdx.x * 32u + threadIdx.x;
     const u32 vd = md[24u] * md[27u];
     const u32 k = chunks(vd), id = g / k, ch = g % k;
@@ -326,10 +347,8 @@ extern "C" __global__ void __launch_bounds__(32) ew_gdn_out(EW_ARGS) {
 __device__ __forceinline__ float gdn_softplus(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
 
 // The delta-rule state step and the gated RMSNorm of one head (a block of 128).
-extern "C" __global__ void __launch_bounds__(128) ew_gdn_step(EW_ARGS) {
-    const u32 lid = threadIdx.x, h = blockIdx.x;
+__device__ void gdn_step_one(EW_ARGS, u32 lid, u32 h) {
     const u32 nv = md[24u];
-    if (h >= nv) return;
     const u32 nk = md[25u], dk = md[26u], dv = md[27u], kk = md[28u], cdim = md[29u];
     const u32 dv4 = dv >> 2u, dk4 = dk >> 2u, r = rb(p);
     const u32 ko = h / (nv / nk), kd = nk * dk;
@@ -413,6 +432,67 @@ extern "C" __global__ void __launch_bounds__(128) ew_gdn_step(EW_ARGS) {
     }
 }
 
+extern "C" __global__ void __launch_bounds__(128) ew_gdn_step(EW_ARGS) {
+    const u32 h = blockIdx.x;
+    if (h >= md[24u]) return;
+    gdn_step_one(NORM_ARGS, threadIdx.x, h);
+}
+
+// The same step over every position of a chunk, in order, one head a block.
+extern "C" __global__ void __launch_bounds__(128) ew_gdn_step_n(EW_ARGS) {
+    const u32 h = blockIdx.x;
+    if (h >= md[24u]) return;
+    float* const base = s1;
+    for (u32 t = 0; t < p.count; t++) {
+        s1 = base + (size_t)t * p.stride;
+        gdn_step_one(NORM_ARGS, threadIdx.x, h);
+    }
+}
+
+// The projections of a chunk's normed tokens, a position a z: q/k/v into their own
+// plane, the gate's z and the decay's a, b. The conv over the positions is `ew_gdn_conv`.
+extern "C" __global__ void __launch_bounds__(32) ew_gdn_proj_b(EW_ARGS) {
+    EW_Z;
+    const u32 r = rb(p), hidden = md[0u], nv = md[24u], vd = nv * md[27u], cdim = md[29u];
+    u32 id = blockIdx.x * 32u + threadIdx.x;
+    if (id < cdim) {
+        s1[S_GDN_QKV + id] = MV(md[r + 56u], id, hidden, x_in(0u));
+        return;
+    }
+    id -= cdim;
+    if (id < vd) {
+        s1[S_GDN_Z + id] = MV(md[r + 57u], id, hidden, x_in(1u));
+        return;
+    }
+    id -= vd;
+    if (id < nv) {
+        const float2 ab = MV2(md[r + 58u], md[r + 59u], id, hidden, x_in(2u), x_in(3u));
+        s1[S_GDN_A + id] = ab.x;
+        s1[S_GDN_B + id] = ab.y;
+    }
+}
+
+// The depthwise causal conv of a chunk: a channel a thread, its positions in order,
+// the ring of the last kk - 1 inputs read once and written back once.
+extern "C" __global__ void __launch_bounds__(32) ew_gdn_conv(EW_ARGS) {
+    const u32 r = rb(p), cdim = md[29u], kk = md[28u], ring = md[r + 25u];
+    const u32 id = blockIdx.x * 32u + threadIdx.x;
+    if (id >= cdim) return;
+    const u32 taps = md[r + 60u] + id * kk;
+    float h[CONV_MAX];
+    for (u32 j = 0; j + 1u < kk; j++) h[j] = state1[ring + j * cdim + id];
+    for (u32 t = 0; t < p.count; t++) {
+        float* const s = s1 + (size_t)t * p.stride;
+        const float x = s[S_GDN_QKV + id];
+        float acc = x * small1[taps + kk - 1u];
+        for (u32 j = 0; j + 1u < kk; j++) acc += h[j] * small1[taps + j];
+        s[S_GDN_CQ + id] = acc / (1.0f + expf(-acc));
+        for (u32 j = 0; j + 2u < kk; j++) h[j] = h[j + 1u];
+        if (kk > 1u) h[kk - 2u] = x;
+    }
+    for (u32 j = 0; j + 1u < kk; j++) state1[ring + j * cdim + id] = h[j];
+}
+
 // ------------------------------------------------------------ the anchor
 __device__ __forceinline__ u32 group_window(const float* small1, const u32* md, u32 kh) {
     if (md[22u] != UMAX) return (u32)small1[md[22u] + kh];
@@ -424,6 +504,7 @@ __device__ __forceinline__ u32 ring_slot(u32 pm, u32 d, u32 w) { return pm >= d 
 // The rotation goes on the absolute position (the host writes its angles per
 // token), so the ring holds rotated keys and a score is a plain dot product.
 extern "C" __global__ void __launch_bounds__(32) ew_anchor_project(EW_ARGS) {
+    EW_Z;
     const u32 r = rb(p), hidden = md[0u], hd = md[9u];
     const u32 qrows = md[7u] * hd, krows = md[8u] * hd, half = md[16u] >> 1u;
     u32 id = blockIdx.x * 32u + threadIdx.x;
@@ -481,6 +562,7 @@ __device__ float attend_score_one(EW_ARGS, u32 hq, u32 kh, u32 u) {
 }
 
 extern "C" __global__ void __launch_bounds__(32) ew_attend_score(EW_ARGS) {
+    EW_Z;
     const u32 g = blockIdx.x * 32u + threadIdx.x;
     const u32 qheads = md[7u], sink = md[20u], w = md[18u];
     const u32 per = (sink + min(p.position + 1u, w) + 3u) >> 2u;
@@ -519,6 +601,7 @@ extern "C" __global__ void __launch_bounds__(32) ew_attend_score(EW_ARGS) {
 
 // The softmax of one head; a key below e^-16 of the largest leaves the list.
 extern "C" __global__ void ew_attend_weights(EW_ARGS) {
+    EW_Z;
     const u32 hq = blockIdx.x;
     const u32 qheads = md[7u];
     if (hq >= qheads || threadIdx.x != 0) return;
@@ -555,6 +638,7 @@ __device__ __forceinline__ u32 part_at(const u32* md, u32 hq, u32 b) {
 
 // The value sum by blocks: 32 keys of the list over 8 cells of a row a thread.
 extern "C" __global__ void __launch_bounds__(32) ew_attend_part(EW_ARGS) {
+    EW_Z;
     const u32 g = blockIdx.x * 32u + threadIdx.x;
     const u32 qheads = md[7u], hd = md[9u], w = md[18u], sink = md[20u], n = hd >> 2u;
     const u32 cols = (n + COL_BLOCK - 1u) / COL_BLOCK;
@@ -587,6 +671,7 @@ extern "C" __global__ void __launch_bounds__(32) ew_attend_part(EW_ARGS) {
 }
 
 extern "C" __global__ void __launch_bounds__(32) ew_attend_sum(EW_ARGS) {
+    EW_Z;
     const u32 g = blockIdx.x * 32u + threadIdx.x;
     const u32 qheads = md[7u], hd = md[9u], n = hd >> 2u, hq = g / n, d4 = g % n;
     if (hq >= qheads) return;
@@ -598,6 +683,7 @@ extern "C" __global__ void __launch_bounds__(32) ew_attend_sum(EW_ARGS) {
 }
 
 extern "C" __global__ void __launch_bounds__(32) ew_anchor_out(EW_ARGS) {
+    EW_Z;
     const u32 g = blockIdx.x * 32u + threadIdx.x;
     const u32 cols = md[7u] * md[9u], k = chunks(cols), id = g / k, ch = g % k;
     if (id >= md[0u]) return;
@@ -607,6 +693,7 @@ extern "C" __global__ void __launch_bounds__(32) ew_anchor_out(EW_ARGS) {
 // --------------------------------------------------------- the router, FFN
 // The resonance router's reconstruction error, a thread per (expert, row, chunk).
 extern "C" __global__ void __launch_bounds__(32) ew_route_rows(EW_ARGS) {
+    EW_Z;
     const u32 g = blockIdx.x * 32u + threadIdx.x;
     const u32 r = rb(p), hidden = md[0u], rank = md[r + 20u], comps = rank + 1u, k = chunks(hidden);
     const u32 ec = g / k, ch = g % k;
@@ -630,6 +717,7 @@ extern "C" __global__ void __launch_bounds__(32) ew_route_rows(EW_ARGS) {
 // Score and pick in one block (the lower id wins an exact tie), a growth
 // shell's mask, then the chosen expert's gate and up inputs.
 extern "C" __global__ void __launch_bounds__(256) ew_route_final(EW_ARGS) {
+    EW_Z;
     const u32 lid = threadIdx.x, r = rb(p), ne = md[r + 16u], rank = md[r + 20u];
     if (lid < ne) {
         const u32 k = chunks(md[0u]);
@@ -672,6 +760,7 @@ extern "C" __global__ void __launch_bounds__(256) ew_route_final(EW_ARGS) {
 
 // Gate and up of the selected expert and of the shared FFN, with the activation.
 extern "C" __global__ void __launch_bounds__(32) ew_ffn_up(EW_ARGS) {
+    EW_Z;
     const u32 r = rb(p), hidden = md[0u], inter = md[1u];
     u32 id = blockIdx.x * 32u + threadIdx.x;
     if (md[r + 15u] == 1u) {
@@ -691,6 +780,7 @@ extern "C" __global__ void __launch_bounds__(32) ew_ffn_up(EW_ARGS) {
 
 // Down of both.
 extern "C" __global__ void __launch_bounds__(32) ew_ffn_down(EW_ARGS) {
+    EW_Z;
     const u32 g = blockIdx.x * 32u + threadIdx.x;
     const u32 inter = md[1u], k = chunks(inter), id = g / k, ch = g % k;
     if (id >= md[0u]) return;
@@ -700,11 +790,12 @@ extern "C" __global__ void __launch_bounds__(32) ew_ffn_down(EW_ARGS) {
         const u32 sel = (u32)s1[S_SEL];
         y += MV_PART(md[r + 34u + sel * 3u], id, ch, inter, S_G);
     }
-    s1[S_PARTS + ch * PART_STRIDE + id] = y;
+    s1[S_PARTS_FFN + ch * PART_STRIDE + id] = y;
 }
 
 // The hierarchical head: a block a cluster; a cluster below the gate reads no rows.
 extern "C" __global__ void __launch_bounds__(256) ew_head(EW_ARGS) {
+    EW_Z;
     const u32 lid = threadIdx.x, cl = blockIdx.x, cs = md[12u];
     if (cl >= md[11u]) return;
     const u32 start = cl * cs;

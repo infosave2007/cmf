@@ -366,6 +366,12 @@ pub fn write_synth_genome_with(
     g: &SynthGeom,
     genome: Option<cortiq_core::GenomeInfo>,
 ) {
+    write_synth(path, g, genome, false);
+}
+
+/// [`write_synth_genome_with`], the matrices rounded to f16 values when `f16`
+/// (the wide token path takes a matrix of exact f16 values only).
+fn write_synth(path: &std::path::Path, g: &SynthGeom, genome: Option<cortiq_core::GenomeInfo>, f16: bool) {
     let h = g.hidden;
     let s0 = g.seed.wrapping_mul(1_000_003);
     let mut t: Vec<TensorSpec> = Vec::new();
@@ -375,6 +381,11 @@ pub fn write_synth_genome_with(
             data.len(),
             "{name}: shape/len"
         );
+        let data: Vec<f32> = if f16 && shape.len() >= 2 && !name.contains(".desc.") {
+            data.iter().map(|&v| cortiq_core::quant::f16_to_f32(cortiq_core::quant::f32_to_f16(v))).collect()
+        } else {
+            data
+        };
         t.push(TensorSpec {
             name: name.to_string(),
             dtype: TensorDtype::F32,
@@ -681,6 +692,17 @@ pub fn synth_genome_path(g: &SynthGeom) -> std::path::PathBuf {
     if !path.exists() {
         let tmp = path.with_extension("cmf.part");
         write_synth_genome(&tmp, g);
+        std::fs::rename(&tmp, &path).expect("rename synthetic genome");
+    }
+    path
+}
+
+/// [`synth_genome_path`] with f16-exact matrices.
+pub fn synth_genome_path_f16(g: &SynthGeom) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("cortiq-synth-bounded-f16-{}.cmf", g.tag()));
+    if !path.exists() {
+        let tmp = path.with_extension("cmf.part");
+        write_synth(&tmp, g, None, true);
         std::fs::rename(&tmp, &path).expect("rename synthetic genome");
     }
     path
