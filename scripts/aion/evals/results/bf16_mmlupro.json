@@ -1,0 +1,127 @@
+{
+ "results": {
+  "leaderboard_mmlu_pro": {
+   "name": "leaderboard_mmlu_pro",
+   "alias": "leaderboard_mmlu_pro",
+   "sample_len": 12032,
+   "acc,none": 0.32272273936170215,
+   "acc_stderr,none": 0.004262330949158534
+  }
+ },
+ "group_subtasks": {},
+ "configs": {
+  "leaderboard_mmlu_pro": {
+   "task": "leaderboard_mmlu_pro",
+   "dataset_path": "TIGER-Lab/MMLU-Pro",
+   "test_split": "test",
+   "fewshot_split": "validation",
+   "doc_to_text": "def doc_to_text(doc):\n    doc_to_text = f\"{doc['question']}\\n\"\n\n    for i in range(len(doc[\"options\"])):\n        doc_to_text += f\"{string.ascii_uppercase[i]}. {doc['options'][i]}\\n\"\n\n    doc_to_text += \"Answer:\"\n    return doc_to_text\n",
+   "doc_to_target": "answer",
+   "unsafe_code": false,
+   "doc_to_choice": "def doc_to_choice(doc):\n    return [string.ascii_uppercase[i] for i in range(len(doc[\"options\"]))]\n",
+   "description": "",
+   "target_delimiter": " ",
+   "fewshot_delimiter": "\n\n",
+   "fewshot_config": {
+    "sampler": "first_n",
+    "split": "validation",
+    "process_docs": null,
+    "fewshot_indices": null,
+    "samples": null,
+    "doc_to_text": "<function doc_to_text at 0x7f5c8ca1a5c0>",
+    "doc_to_choice": "<function doc_to_choice at 0x7f5c8ca1bd80>",
+    "doc_to_target": "answer",
+    "gen_prefix": null,
+    "fewshot_delimiter": "\n\n",
+    "target_delimiter": " "
+   },
+   "num_fewshot": 5,
+   "metric_list": [
+    {
+     "metric": "acc",
+     "aggregation": "mean",
+     "higher_is_better": true
+    }
+   ],
+   "output_type": "multiple_choice",
+   "repeats": 1,
+   "should_decontaminate": false,
+   "metadata": {
+    "version": 0.1,
+    "config_source": "/usr/local/lib/python3.13/dist-packages/lm_eval/tasks/leaderboard/mmlu_pro/mmlu_pro.yaml"
+   }
+  }
+ },
+ "versions": {
+  "leaderboard_mmlu_pro": 0.1
+ },
+ "n-shot": {
+  "leaderboard_mmlu_pro": 5
+ },
+ "higher_is_better": {
+  "leaderboard_mmlu_pro": {
+   "acc": true
+  }
+ },
+ "n-samples": {
+  "leaderboard_mmlu_pro": {
+   "original": 12032,
+   "effective": 12032
+  }
+ },
+ "config": {
+  "model": "microsoft/Aion-1.0-Instruct-2.3B",
+  "model_args": null,
+  "model_num_parameters": 2288831488,
+  "model_dtype": "torch.bfloat16",
+  "model_revision": "main",
+  "model_sha": "c29e95f3e7ad3df7f539aba7c362d3f654091563",
+  "batch_size": null,
+  "batch_sizes": [],
+  "device": null,
+  "use_cache": null,
+  "limit": null,
+  "bootstrap_iters": 100000,
+  "gen_kwargs": null,
+  "random_seed": 0,
+  "numpy_seed": 1234,
+  "torch_seed": 1234,
+  "fewshot_seed": 1234
+ },
+ "git_hash": null,
+ "date": 1796364546.4333618,
+ "pretty_env_info": "PyTorch version: 2.14.1+cu130\nIs debug build: False\nCUDA used to build PyTorch: 13.0\nROCM used to build PyTorch: N/A\n\nOS: Ubuntu 24.04.4 LTS (x86_64)\nGCC version: (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\nClang version: 18.1.3 (1ubuntu1)\nCMake version: version 3.31.10\nLibc version: glibc-2.39\n\nPython version: 3.13.16 (main, Oct  1 2026, 15:40:24) [GCC 13.3.0] (64-bit runtime)\nPython platform: Linux-6.6.159+-x86_64-with-glibc2.39\nIs CUDA available: True\nCUDA runtime version: 13.0.88\nCUDA_MODULE_LOADING set to: \nGPU models and configuration: GPU 0: NVIDIA L4\nNvidia driver version: 580.82.07\ncuDNN version: Probably one of the following:\n/usr/lib/x86_64-linux-gnu/libcudnn.so.9.14.0\n/usr/lib/x86_64-linux-gnu/libcudnn_adv.so.9.14.0\n/usr/lib/x86_64-linux-gnu/libcudnn_cnn.so.9.14.0\n/usr/lib/x86_64-linux-gnu/libcudnn_engines_precompiled.so.9.14.0\n/usr/lib/x86_64-linux-gnu/libcudnn_engines_runtime_compiled.so.9.14.0\n/usr/lib/x86_64-linux-gnu/libcudnn_graph.so.9.14.0\n/usr/lib/x86_64-linux-gnu/libcudnn_heuristic.so.9.14.0\n/usr/lib/x86_64-linux-gnu/libcudnn_ops.so.9.14.0\nIs XPU available: False\nHIP runtime version: N/A\nMIOpen runtime version: N/A\nIs XNNPACK available: False\nCaching allocator config: N/A\n\nCPU:\nArchitecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  12\nOn-line CPU(s) list:                     0-11\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) CPU @ 2.20GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      6\nSocket(s):                               1\nStepping:                                7\nBogoMIPS:                                4400.41\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp ibrs_enhanced fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves arat avx512_vnni md_clear arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full\nL1d cache:                               192 KiB (6 instances)\nL1i cache:                               192 KiB (6 instances)\nL2 cache:                                6 MiB (6 instances)\nL3 cache:                                38.5 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-11\nVulnerability Gather data sampling:      Not affected\nVulnerability Indirect target selection: Vulnerable\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Vulnerable\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Vulnerable\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Vulnerable\nVulnerability Spectre v1:                Vulnerable: __user pointer sanitization and usercopy barriers only; no swapgs barriers\nVulnerability Spectre v2:                Vulnerable; IBPB: disabled; STIBP: disabled; PBRSB-eIBRS: Vulnerable; BHI: Vulnerable\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Vulnerable\nVulnerability Vmscape:                   Not affected\n\nVersions of relevant libraries:\n[pip3] intel-cmplr-lib-ur==2025.3.3\n[pip3] intel-openmp==2025.3.3\n[pip3] mkl==2025.3.1\n[pip3] numpy==2.4.6\n[pip3] nvidia-cublas==13.1.1.3\n[pip3] nvidia-cublas-cu12==12.9.3.13\n[pip3] nvidia-cuda-cupti==13.0.85\n[pip3] nvidia-cuda-cupti-cu12==12.9.79\n[pip3] nvidia-cuda-nvrtc==13.0.88\n[pip3] nvidia-cuda-nvrtc-cu12==12.9.86\n[pip3] nvidia-cuda-runtime==13.0.96\n[pip3] nvidia-cuda-runtime-cu12==12.9.79\n[pip3] nvidia-cudnn-cu12==9.28.1.4\n[pip3] nvidia-cudnn-cu13==9.24.0.43\n[pip3] nvidia-cufft==12.0.0.61\n[pip3] nvidia-cufft-cu12==11.4.1.4\n[pip3] nvidia-curand==10.4.0.35\n[pip3] nvidia-curand-cu12==10.3.10.19\n[pip3] nvidia-cusolver==12.0.4.66\n[pip3] nvidia-cusolver-cu12==11.7.5.82\n[pip3] nvidia-cusparse==12.6.3.3\n[pip3] nvidia-cusparse-cu12==12.5.10.65\n[pip3] nvidia-cusparselt-cu13==0.8.1\n[pip3] nvidia-nccl-cu12==2.32.7\n[pip3] nvidia-nccl-cu13==2.30.7\n[pip3] nvidia-nvjitlink==13.5.37\n[pip3] nvidia-nvjitlink-cu12==12.9.86\n[pip3] nvidia-nvtx==13.0.85\n[pip3] nvtx==0.2.17\n[pip3] onemkl-license==2025.3.1\n[pip3] optree==0.20.0\n[pip3] tbb==2022.3.1\n[pip3] tcmlib==1.6.0\n[pip3] torch==2.14.1+cu130\n[pip3] torchao==0.10.0\n[pip3] torchaudio==2.11.0+cu130\n[pip3] torchcodec==0.17.0+cu130\n[pip3] torchdata==0.11.0\n[pip3] torchsummary==1.5.1\n[pip3] torchtune==0.6.1\n[pip3] torchvision==0.29.1+cu130\n[pip3] triton==3.8.0\n[pip3] umf==1.0.3\n[conda] Could not collect",
+ "transformers_version": "5.22.1",
+ "lm_eval_version": "0.4.13",
+ "upper_git_hash": null,
+ "tokenizer_pad_token": [
+  "<|endoftext|>",
+  "199999"
+ ],
+ "tokenizer_eos_token": [
+  "<|end|>",
+  "200020"
+ ],
+ "tokenizer_bos_token": [
+  "<|endoftext|>",
+  "199999"
+ ],
+ "eot_token_id": 200020,
+ "max_length": 32768,
+ "wall_s": 2071.823696374893,
+ "run": {
+  "lm": "hf-aion",
+  "tasks": "leaderboard_mmlu_pro",
+  "model": "",
+  "fewshot": 5,
+  "chat": false,
+  "limit": null,
+  "out": "/root/ev/res",
+  "tag": "bf16_mmlupro",
+  "batch": "4",
+  "workers": 1,
+  "base_url": "http://127.0.0.1:8091",
+  "cortiq": "/root/cmf/target/release/cortiq",
+  "gen_kwargs": null
+ }
+}

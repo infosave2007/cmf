@@ -39,7 +39,8 @@ Metal, and the CPU. Measured:
 - **The same card over Vulkan:** 110 and 79 tok/s; a 16 384-token prompt in 10.3 s.
 - **MacBook Air M4 (24 GB):** 59.6 and 38.6 tok/s through Metal, 40.2 and 28.2 on the CPU alone.
 - **Accuracy:** WikiText-2 perplexity 14.25 (8-bit) and 14.61 (4-bit) against 14.24 for Transformers bf16; greedy
-  answers of the 8-bit file match Transformers word for word.
+  answers of the 8-bit file match Transformers word for word. On Microsoft's benchmark set the 8-bit file is within
+  0.4 points of bf16 (MMLU 55.14, GSM8K 71.57, IFEval 81.36), the 4-bit one within 3.
 
 [English](#quick-start) · [Русский](#документация-на-русском) · [中文](#中文文档)
 
@@ -68,6 +69,25 @@ for every row. Over 4 windows of 4096 tokens (past the 2048-token sliding window
 The 4-bit weights are rounded with GPTQ on 4096 tokens of WikiText-2, code and the model's own answers in its chat
 template, with channel scales and a code refinement. Greedy answers of the 8-bit file match Transformers word for
 word on CUDA, Vulkan and the CPU.
+
+## Benchmarks
+
+Microsoft's own benchmark set through lm-evaluation-harness 0.4.13, with the same prompts and settings in every
+column: the model's chat template with a fixed date, greedy decoding. The bf16 column is Transformers 5.22.1 on the
+same stand; the CMF files run in cortiq on CUDA (loglikelihood through `cortiq loglik`, generation through
+`cortiq serve`).
+
+| benchmark | setting | Microsoft's card | Transformers bf16 | `q8_2f` | `q4tp` |
+|---|---|---:|---:|---:|---:|
+| MMLU | 0-shot | 55.15 | 54.87 | 55.14 | 54.55 |
+| MMLU-Pro | 5-shot (Open LLM Leaderboard task) | 33.35 | 32.27 | 32.46 | 31.24 |
+| GSM8K | 5-shot as chat turns, answers up to 1024 tokens, flexible match | 74.91 | 71.95 | 71.57 | 68.99 |
+| IFEval | 0-shot, chat; mean of prompt- and instruction-level strict | 83.90 | 81.73 | 81.36 | 79.50 |
+
+Stand: NVIDIA L4 (24 GB), Google Colab; `q4tp` MMLU-Pro on an RTX 3060, where `q8_2f` gives the same 32.46.
+Microsoft's card does not state its harness settings, so the bf16 column is the point of comparison. The Turbo file
+reads prompts under 8 192 tokens exactly and scores as `q4tp`. The scripts are in
+[scripts/aion/evals](https://github.com/infosave2007/cmf/pull/220).
 
 For long prompts with the card's memory held in place:
 [Aion-1.0-Instruct-2.3B Turbo](https://huggingface.co/infosave/Aion-1.0-Instruct-2.3B-Turbo-cmf).
@@ -202,7 +222,25 @@ Python и ML-фреймворков: GPU NVIDIA через CUDA или Vulkan, A
 - **Та же карта через Vulkan:** 110 и 79 ток/с; промпт из 16 384 токенов — за 10,3 с.
 - **MacBook Air M4 (24 ГБ):** 59,6 и 38,6 ток/с через Metal, 40,2 и 28,2 на одном CPU.
 - **Точность:** перплексия WikiText-2 14,25 (8 бит) и 14,61 (4 бита) против 14,24 у Transformers bf16; жадные
-  ответы 8-битного файла совпадают с Transformers слово в слово.
+  ответы 8-битного файла совпадают с Transformers слово в слово. На бенчмарках Microsoft 8-битный файл отстаёт от
+  bf16 не больше чем на 0,4 пункта (MMLU 55,14, GSM8K 71,57, IFEval 81,36), 4-битный — не больше чем на 3.
+
+### Бенчмарки
+
+Набор бенчмарков из карточки Microsoft через lm-evaluation-harness 0.4.13, во всех столбцах одни и те же промпты и
+настройки: шаблон чата модели с фиксированной датой, жадная генерация. Столбец bf16 — Transformers 5.22.1 на том же
+стенде; CMF-файлы работают в cortiq на CUDA (правдоподобие через `cortiq loglik`, генерация через `cortiq serve`).
+
+| бенчмарк | настройка | карточка Microsoft | Transformers bf16 | `q8_2f` | `q4tp` |
+|---|---|---:|---:|---:|---:|
+| MMLU | 0-shot | 55,15 | 54,87 | 55,14 | 54,55 |
+| MMLU-Pro | 5-shot (задача Open LLM Leaderboard) | 33,35 | 32,27 | 32,46 | 31,24 |
+| GSM8K | 5-shot репликами чата, ответ до 1024 токенов, мягкое сравнение | 74,91 | 71,95 | 71,57 | 68,99 |
+| IFEval | 0-shot, чат; среднее строгих метрик по промптам и инструкциям | 83,90 | 81,73 | 81,36 | 79,50 |
+
+Стенд: NVIDIA L4 (24 ГБ), Google Colab; MMLU-Pro для `q4tp` — на RTX 3060, где `q8_2f` даёт те же 32,46. Настройки
+Microsoft в карточке не указаны, поэтому сравнивать стоит со столбцом bf16. Turbo-файл читает промпты короче 8 192
+токенов точно и даёт результаты `q4tp`. Скрипты — в [scripts/aion/evals](https://github.com/infosave2007/cmf/pull/220).
 
 Для длинных промптов при неизменной памяти карты:
 [Aion-1.0-Instruct-2.3B Turbo](https://huggingface.co/infosave/Aion-1.0-Instruct-2.3B-Turbo-cmf).
@@ -330,8 +368,26 @@ Intel 显卡走 Vulkan/DX12，Apple silicon 走 Metal，也可在 CPU 上运行�
 - **同一块显卡，Vulkan：** 110 和 79 tok/s；16 384 token 的提示词 10.3 秒。
 - **MacBook Air M4（24 GB）：** Metal 59.6 和 38.6 tok/s，仅 CPU 为 40.2 和 28.2。
 - **精度：** WikiText-2 困惑度 14.25（8 位）和 14.61（4 位），Transformers bf16 为 14.24；8 位文件的贪心回答与
-  Transformers 逐词一致。
+  Transformers 逐词一致。在微软的基准上，8 位文件与 bf16 相差不超过 0.4 分（MMLU 55.14，GSM8K 71.57，IFEval
+  81.36），4 位文件不超过 3 分。
 
+
+### 基准测试
+
+微软模型卡中的基准，通过 lm-evaluation-harness 0.4.13 运行，各列使用相同的提示词和设置：模型自带的对话模板（固定日期），
+贪心解码。bf16 列为同一测试平台上的 Transformers 5.22.1；CMF 文件在 cortiq 中以 CUDA 运行（似然度用
+`cortiq loglik`，生成用 `cortiq serve`）。
+
+| 基准 | 设置 | 微软模型卡 | Transformers bf16 | `q8_2f` | `q4tp` |
+|---|---|---:|---:|---:|---:|
+| MMLU | 0-shot | 55.15 | 54.87 | 55.14 | 54.55 |
+| MMLU-Pro | 5-shot（Open LLM Leaderboard 任务） | 33.35 | 32.27 | 32.46 | 31.24 |
+| GSM8K | 5-shot 对话轮次，回答最多 1024 token，宽松匹配 | 74.91 | 71.95 | 71.57 | 68.99 |
+| IFEval | 0-shot，对话；提示级与指令级严格指标的平均 | 83.90 | 81.73 | 81.36 | 79.50 |
+
+测试平台：NVIDIA L4（24 GB），Google Colab；`q4tp` 的 MMLU-Pro 在 RTX 3060 上运行，`q8_2f` 在那里同样为 32.46。微软模型卡
+未给出评测设置，因此应与 bf16 列比较。Turbo 文件对 8 192 token 以内的提示词做精确计算，结果与 `q4tp` 相同。脚本见
+[scripts/aion/evals](https://github.com/infosave2007/cmf/pull/220)。
 
 长提示词且显存保持不变：[Aion-1.0-Instruct-2.3B Turbo](https://huggingface.co/infosave/Aion-1.0-Instruct-2.3B-Turbo-cmf)。
 

@@ -1,0 +1,109 @@
+{
+ "results": {
+  "leaderboard_mmlu_pro": {
+   "name": "leaderboard_mmlu_pro",
+   "alias": "leaderboard_mmlu_pro",
+   "sample_len": 12032,
+   "acc,none": 0.31241688829787234,
+   "acc_stderr,none": 0.004225508584748053
+  }
+ },
+ "group_subtasks": {},
+ "configs": {
+  "leaderboard_mmlu_pro": {
+   "task": "leaderboard_mmlu_pro",
+   "dataset_path": "TIGER-Lab/MMLU-Pro",
+   "test_split": "test",
+   "fewshot_split": "validation",
+   "doc_to_text": "def doc_to_text(doc):\n    doc_to_text = f\"{doc['question']}\\n\"\n\n    for i in range(len(doc[\"options\"])):\n        doc_to_text += f\"{string.ascii_uppercase[i]}. {doc['options'][i]}\\n\"\n\n    doc_to_text += \"Answer:\"\n    return doc_to_text\n",
+   "doc_to_target": "answer",
+   "unsafe_code": false,
+   "doc_to_choice": "def doc_to_choice(doc):\n    return [string.ascii_uppercase[i] for i in range(len(doc[\"options\"]))]\n",
+   "description": "",
+   "target_delimiter": " ",
+   "fewshot_delimiter": "\n\n",
+   "fewshot_config": {
+    "sampler": "first_n",
+    "split": "validation",
+    "process_docs": null,
+    "fewshot_indices": null,
+    "samples": null,
+    "doc_to_text": "<function doc_to_text at 0x76de39a007c0>",
+    "doc_to_choice": "<function doc_to_choice at 0x76de39a039c0>",
+    "doc_to_target": "answer",
+    "gen_prefix": null,
+    "fewshot_delimiter": "\n\n",
+    "target_delimiter": " "
+   },
+   "num_fewshot": 5,
+   "metric_list": [
+    {
+     "metric": "acc",
+     "aggregation": "mean",
+     "higher_is_better": true
+    }
+   ],
+   "output_type": "multiple_choice",
+   "repeats": 1,
+   "should_decontaminate": false,
+   "metadata": {
+    "version": 0.1,
+    "config_source": "/dev/shm/aionev/venv/lib/python3.12/site-packages/lm_eval/tasks/leaderboard/mmlu_pro/mmlu_pro.yaml"
+   }
+  }
+ },
+ "versions": {
+  "leaderboard_mmlu_pro": 0.1
+ },
+ "n-shot": {
+  "leaderboard_mmlu_pro": 5
+ },
+ "higher_is_better": {
+  "leaderboard_mmlu_pro": {
+   "acc": true
+  }
+ },
+ "n-samples": {
+  "leaderboard_mmlu_pro": {
+   "original": 12032,
+   "effective": 12032
+  }
+ },
+ "config": {
+  "model": "CortiqLM",
+  "model_args": null,
+  "batch_size": null,
+  "batch_sizes": [],
+  "device": null,
+  "use_cache": null,
+  "limit": null,
+  "bootstrap_iters": 100000,
+  "gen_kwargs": null,
+  "random_seed": 0,
+  "numpy_seed": 1234,
+  "torch_seed": 1234,
+  "fewshot_seed": 1234
+ },
+ "git_hash": null,
+ "date": 1796356448.4867096,
+ "pretty_env_info": "PyTorch version: 2.15.0+cu132\nIs debug build: False\nCUDA used to build PyTorch: 13.2\nROCm SDK used to build PyTorch: N/A\nHIP used to build PyTorch: N/A\n\nOS: Ubuntu 26.04.1 LTS (x86_64)\nGCC version: (Ubuntu 15.2.0-16ubuntu1) 15.2.0\nClang version: Could not collect\nCMake version: version 4.2.3\nLibc version: glibc-2.43\n\nPython version: 3.12.16 (main, Nov 11 2026, 00:15:59) [Clang 23.1.3 ] (64-bit runtime)\nPython platform: Linux-7.0.0-44-generic-x86_64-with-glibc2.43\nIs CUDA available: True\nCUDA runtime version: Could not collect\nCUDA_MODULE_LOADING set to: \nGPU models and configuration: GPU 0: NVIDIA GeForce RTX 3060\nNvidia driver version: 580.178.04\ncuDNN version: Could not collect\nIs XPU available: False\nHIP runtime version: N/A\nMIOpen runtime version: N/A\nIs XNNPACK available: False\nCaching allocator config: N/A\n\nCPU:\nArchitecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           39 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  16\nOn-line CPU(s) list:                     0-15\nVendor ID:                               GenuineIntel\nModel name:                              11th Gen Intel(R) Core(TM) i9-11900K @ 3.50GHz\nCPU family:                              6\nModel:                                   167\nThread(s) per core:                      2\nCore(s) per socket:                      8\nSocket(s):                               1\nStepping:                                1\nCPU(s) scaling MHz:                      52%\nCPU max MHz:                             5300,0000\nCPU min MHz:                             800,0000\nBogoMIPS:                                7008,00\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid mpx avx512f avx512dq rdseed adx smap avx512ifma clflushopt intel_pt avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req vnmi avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq rdpid fsrm md_clear flush_l1d arch_capabilities\nVirtualization:                          VT-x\nL1d cache:                               384 KiB (8 instances)\nL1i cache:                               256 KiB (8 instances)\nL2 cache:                                4 MiB (8 instances)\nL3 cache:                                16 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-15\nVulnerability Gather data sampling:      Vulnerable\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Mitigation; Aligned branch/return thunks\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Mitigation; Clear CPU buffers; SMT vulnerable\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Mitigation; Enhanced IBRS\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Enhanced / Automatic IBRS; IBPB conditional; PBRSB-eIBRS SW sequence; BHI SW loop, KVM SW loop\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected\n\nVersions of relevant libraries:\n[pip3] Could not collect\n[conda] Could not collect",
+ "transformers_version": "5.22.1",
+ "lm_eval_version": "0.4.13",
+ "upper_git_hash": null,
+ "wall_s": 3149.8465225696564,
+ "run": {
+  "lm": "cortiq",
+  "tasks": "leaderboard_mmlu_pro",
+  "model": "out/aion-q4tp.cmf",
+  "fewshot": 5,
+  "chat": false,
+  "limit": null,
+  "out": "/dev/shm/aionev/res",
+  "tag": "q4tp_mmlupro",
+  "batch": "16",
+  "workers": 1,
+  "base_url": "http://127.0.0.1:8091",
+  "cortiq": "/dev/shm/aionev/target/release/cortiq",
+  "gen_kwargs": null
+ }
+}
