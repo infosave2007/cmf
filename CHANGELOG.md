@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.28] — 2026-12-04
+
 ### Fixed
 - A q8 prompt on an x86 CPU (and on ARM Linux) under exact float activations — the default of an Embryo or Flint
   file, and `CMF_SDOT=0` — ran its batched GEMM as a scalar loop: Embryo-340M q8_2f read a prompt at 8.4 tok/s on
