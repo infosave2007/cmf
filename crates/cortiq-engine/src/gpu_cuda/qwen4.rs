@@ -3,9 +3,11 @@
 //! (`qwen4.cu`). Sequence state (GDN matrices, conv rings, QSA keys/values,
 //! indexer keys, PLE history) lives on the card between chunks.
 //!
-//! Experts stay in their file form (q4tp) in one arena allocation and are
-//! expanded per sub-batch for a strided batched GEMM; the arena is an LRU
-//! over (layer, expert) that never evicts what the current layer needs.
+//! Experts stay in their file form (q4tp) in one arena allocation; a chunk
+//! runs them as grouped tensor-core GEMMs straight from their slots (sm_80
+//! and later, `prompt_grouped`) or expands them per sub-batch for a strided
+//! batched GEMM. The arena is an LRU over (layer, expert) that never evicts
+//! what the current layer needs.
 //!
 //! A speculation round runs as a *window* (`Dev::spec`): the chunk (at most
 //! `tape` rows: eight, or 256 with the copy frames) goes through the stack with
@@ -17,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
@@ -68,6 +70,13 @@ macro_rules! qfuncs {
                     // and the norms, gates and conv in f32 (F64OPS; CMF_QWEN_DEFS="-DF64OPS=1" keeps f64)
                     defs.push("-DF64OPS=0".to_string());
                 }
+                if q2_dp4a() {
+                    defs.push("-DEXP_DP4A2=1".to_string());
+                }
+                // the q8 hyper-connection kernels exist only in the module of `CMF_QWEN_HC_Q8=1`
+                if hc_q8() {
+                    defs.push("-DHC_Q8=1".to_string());
+                }
                 if let Ok(v) = std::env::var("CMF_QWEN_DEFS") {
                     defs.extend(v.split_whitespace().map(str::to_string));
                 }
@@ -75,15 +84,15 @@ macro_rules! qfuncs {
                 // work without a rebuild; the launches must still match)
                 let file = std::env::var("CMF_QWEN_CU_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok());
                 let module = compile(file.as_deref().unwrap_or(include_str!("qwen4.cu")), defs, c.arch)?;
-                Ok(Self { $($name: func(module, concat!("q4_", stringify!($name)))?,)* sm: QSmall::load(module)? })
+                Ok(Self { $($name: func(module, concat!("q4_", stringify!($name)))?,)* sm: QSmall::load(module, c)? })
             }
         }
     };
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_out, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, expand_exp, expand_q8, to_wt, zero, gather, act,
-    scatter, shared_add, argmax, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
+    scatter, shared_add, argmax, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, tk_part, tk_merge,
 );
 unsafe impl Send for QFuncs {}
 unsafe impl Sync for QFuncs {}
@@ -96,13 +105,27 @@ struct QSmall {
     mvb: [cs::CUfunction; SMALL_ROWS],
     /// The same matvecs with int8-quantized inputs (`__dp4a`), the fast precision.
     mvq: [cs::CUfunction; SMALL_ROWS],
-    /// Whether the matvec of b + 1 rows (f32 / int8) can run 512 threads (its registers allow it).
+    /// The f32 matvecs that also take q4tp (kind 13), for a launch with a q4tp trunk matrix in it: kernels of their
+    /// own, so the decoder's registers do not count against the q8_2f ones.
+    mvt: [cs::CUfunction; SMALL_ROWS],
+    /// Whether the matvec of b + 1 rows (f32 / int8 / with q4tp) can run 512 threads (its registers allow it).
     mv512: [bool; SMALL_ROWS],
     mvq512: [bool; SMALL_ROWS],
+    mvt512: [bool; SMALL_ROWS],
     hc_di: [cs::CUfunction; SMALL_ROWS],
     hc_up: [cs::CUfunction; SMALL_ROWS],
     /// The fold with four streams at once (`hc == 4`, rows of at most 48 words).
     hc_up4: [cs::CUfunction; SMALL_ROWS],
+    /// The same down kernel and four-stream fold on grids of one wave (`hc_wave`).
+    hc_dw: [cs::CUfunction; SMALL_ROWS],
+    hc_uw4: [cs::CUfunction; SMALL_ROWS],
+    /// `CMF_QWEN_HC_Q8=1`: the down kernel on q8 rows (the inject rows in wt) and the four-stream fold on q8 rows;
+    /// None in the default module.
+    hc_dq: Option<[cs::CUfunction; SMALL_ROWS]>,
+    hc_uq4: Option<[cs::CUfunction; SMALL_ROWS]>,
+    /// Those two on grids of one wave (`hc_wave`).
+    hc_dqw: Option<[cs::CUfunction; SMALL_ROWS]>,
+    hc_uqw4: Option<[cs::CUfunction; SMALL_ROWS]>,
     exp_gu: cs::CUfunction,
     /// The same for q2tp gate/up.
     exp_gu2: cs::CUfunction,
@@ -118,10 +141,14 @@ struct QSmall {
     mvb_max: usize,
     hc_max: usize,
     ex_max: usize,
+    /// The same for the q8 hyper-connection kernels (0 without them).
+    hcq_max: usize,
+    /// The card's multiprocessors: the wave launches size their grids by them.
+    sms: usize,
 }
 
 impl QSmall {
-    fn load(module: cs::CUmodule) -> Res<Self> {
+    fn load(module: cs::CUmodule, c: &Ctx) -> Res<Self> {
         let set = |pre: &str| -> Res<[cs::CUfunction; SMALL_ROWS]> {
             let mut v = [std::ptr::null_mut(); SMALL_ROWS];
             for (i, f) in v.iter_mut().enumerate() {
@@ -129,7 +156,9 @@ impl QSmall {
             }
             Ok(v)
         };
-        let (mvb, mvq, hc_di, hc_up, hc_up4) = (set("mvb")?, set("mvq")?, set("hc_di")?, set("hc_up")?, set("hc_up4_")?);
+        let (mvb, mvq, mvt) = (set("mvb")?, set("mvq")?, set("mvt")?);
+        let (hc_di, hc_up, hc_up4) = (set("hc_di")?, set("hc_up")?, set("hc_up4_")?);
+        let (hc_dw, hc_uw4) = (set("hc_dw")?, set("hc_uw4_")?);
         let fits512 = |fs: &[cs::CUfunction; SMALL_ROWS]| -> [bool; SMALL_ROWS] {
             let mut v = [false; SMALL_ROWS];
             for (b, &f) in v.iter_mut().zip(fs) {
@@ -138,7 +167,7 @@ impl QSmall {
             }
             v
         };
-        let (mv512, mvq512) = (fits512(&mvb), fits512(&mvq));
+        let (mv512, mvq512, mvt512) = (fits512(&mvb), fits512(&mvq), fits512(&mvt));
         let (exp_gu, exp_gu2, exp_d) = (func(module, "q4_exp_gu")?, func(module, "q4_exp_gu2")?, func(module, "q4_exp_d")?);
         let exp_d4 = func(module, "q4_exp_d4")?;
         let (tube_gu, tube_d) = (func(module, "q4_tube_gu")?, func(module, "q4_tube_d")?);
@@ -162,14 +191,55 @@ impl QSmall {
             }
             48 << 10
         };
-        let (mvb_max, ex_max) = (family(&[mvb.as_slice(), mvq.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, tube_gu, tube_d]));
-        let hc_max = family(&[hc_di.as_slice(), hc_up.as_slice(), hc_up4.as_slice()].concat());
-        Ok(Self { mvb, mvq, mv512, mvq512, hc_di, hc_up, hc_up4, exp_gu, exp_gu2, exp_d, exp_d4, tube_gu, tube_d, exp_sum: func(module, "q4_exp_sum")?, mvb_max, hc_max, ex_max })
+        let (mvb_max, ex_max) =
+            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, tube_gu, tube_d]));
+        let hc_max = family(&[hc_di.as_slice(), hc_up.as_slice(), hc_up4.as_slice(), hc_dw.as_slice(), hc_uw4.as_slice()].concat());
+        let (hc_dq, hc_uq4) = if hc_q8() { (Some(set("hc_dq")?), Some(set("hc_uq4_")?)) } else { (None, None) };
+        let (hc_dqw, hc_uqw4) = if hc_q8() { (Some(set("hc_dqw")?), Some(set("hc_uqw4_")?)) } else { (None, None) };
+        let hcq_max = match (&hc_dq, &hc_uq4, &hc_dqw, &hc_uqw4) {
+            (Some(a), Some(b), Some(cq), Some(d)) => family(&[a.as_slice(), b.as_slice(), cq.as_slice(), d.as_slice()].concat()),
+            _ => 0,
+        };
+        // this card's count (the process-wide `sm_count` is the last card a context was made on)
+        let sms = cu::device::get(c.ordinal)
+            .ok()
+            .and_then(|dev| unsafe { cu::device::get_attribute(dev, cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) }.ok())
+            .map_or(super::sm_count() as usize, |v| v.max(0) as usize);
+        Ok(Self {
+            mvb,
+            mvq,
+            mvt,
+            mv512,
+            mvq512,
+            mvt512,
+            hc_di,
+            hc_up,
+            hc_up4,
+            hc_dw,
+            hc_uw4,
+            hc_dq,
+            hc_uq4,
+            hc_dqw,
+            hc_uqw4,
+            exp_gu,
+            exp_gu2,
+            exp_d,
+            exp_d4,
+            tube_gu,
+            tube_d,
+            exp_sum: func(module, "q4_exp_sum")?,
+            mvb_max,
+            hc_max,
+            ex_max,
+            hcq_max,
+            sms,
+        })
     }
 }
 
 /// One matvec of a small-path launch: the weights (kind 7 = q8_2f with its
-/// row scale and column field, kind 4 = an f32 plane) and where the rows go.
+/// row scale and column field, kind 13 = q4tp with its codes and ladder
+/// parameters, kind 4 = an f32 plane) and where the rows go.
 #[derive(Clone, Copy)]
 struct SOp {
     w: u64,
@@ -184,9 +254,70 @@ impl SOp {
     fn q8(m: &DevMat, y: u64) -> Self {
         Self { w: m.w.ptr, aux0: m.aux0(), aux1: m.aux1(), rows: m.rows, kind: 7, y }
     }
+    /// A projection held in the file's form (`DW::mv`): q8_2f (kind 7) or q4tp (kind 13).
+    fn mat(m: &DevMat, y: u64) -> Self {
+        Self { w: m.w.ptr, aux0: m.aux0(), aux1: m.aux1(), rows: m.rows, kind: m.kind as i32, y }
+    }
+    /// Rows `r0..r0 + rows` of such a projection (q8_2f: the column field is the whole matrix's).
+    fn rows_of(m: &DevMat, r0: usize, rows: usize, y: u64) -> Self {
+        let (w, a0, a1) = if m.kind == 13 {
+            let gpr = m.cols / 32;
+            (r0 * gpr * 16, r0 * cortiq_core::quant::q4tp_code_stride(gpr), r0 * 4)
+        } else {
+            (r0 * m.cols, r0 * 4, 0)
+        };
+        Self { w: m.w.ptr + w as u64, aux0: m.aux0() + a0 as u64, aux1: m.aux1() + a1 as u64, rows, ..Self::mat(m, y) }
+    }
     fn f32(w: u64, rows: usize, y: u64) -> Self {
         Self { w, aux0: 0, aux1: 0, rows, kind: 4, y }
     }
+    /// A small plane (`SmallPlane`): kind 16 when it is f16 in lane order, kind 4 when f32.
+    fn small(p: &SmallPlane, y: u64) -> Self {
+        Self { w: p.buf.ptr, aux0: 0, aux1: 0, rows: p.rows, kind: if p.half { 16 } else { 4 }, y }
+    }
+}
+
+/// A small plane `[rows][cols]` the small path's matvecs read whole and a prompt's GEMM reads in f32: a router with
+/// the shared expert's gate row, a GDN layer's a and b rows. With `half` it is f16 in the lane order of kind 16 of
+/// `q4_mvb*` (`f16_lanes`, `CMF_QWEN_F16_SMALL`), else f32 in column order (kind 4).
+struct SmallPlane {
+    buf: Buf,
+    rows: usize,
+    cols: usize,
+    half: bool,
+}
+
+/// The f16 bits of `v` when `v` is exactly an f16 value (zero, subnormal or normal), else None.
+fn f16_exact(v: f32) -> Option<u16> {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let e = ((b >> 23) & 0xff) as i32 - 127;
+    let m = b & 0x7f_ffff;
+    let h = if v == 0.0 {
+        sign
+    } else if (-14..=15).contains(&e) {
+        sign | (((e + 15) as u16) << 10) | (m >> 13) as u16
+    } else if (-24..-14).contains(&e) {
+        // an f16 subnormal: (2^23 + m) 2^(e - 23) = k 2^-24 with k = (2^23 + m) >> (-1 - e)
+        sign | ((0x80_0000 | m) >> (-1 - e)) as u16
+    } else {
+        return None;
+    };
+    // bits the encoding dropped show here
+    (h2f(h).to_bits() == b).then_some(h)
+}
+
+/// The f16 bits of a plane `[rows][cols]` (cols a multiple of 256) in the lane order of kind 16 of `q4_mvb*`: value
+/// (r, c) at r cols + 256 (c / 256) + 8 (c % 32) + (c / 32) % 8, so lane l of a warp finds its columns l, l + 32,
+/// ... of a 256-column word in one 16 bytes. None when a value is not exactly an f16 one.
+fn f16_lanes(d: &[f32], cols: usize) -> Option<Vec<u16>> {
+    let mut out = vec![0u16; d.len()];
+    for (row, dst) in d.chunks(cols).zip(out.chunks_mut(cols)) {
+        for (c, &v) in row.iter().enumerate() {
+            dst[(c & !255) + ((c & 31) << 3) + ((c >> 5) & 7)] = f16_exact(v)?;
+        }
+    }
+    Some(out)
 }
 
 /// Launch shapes of the small path's kernels. They are bound by the latency
@@ -276,6 +407,70 @@ fn mv_int8() -> bool {
     *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_MV_INT8").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `CMF_QWEN_Q2_DP4A`: the q2tp gate/up kernel (`q4_exp_gu2`) on int8-quantized inputs and `__dp4a`, as the q4tp
+/// expert kernels run in the fast precision (EXP_DP4A2 of `qwen4.cu`). On by default for Qwen4-35B-A3B, where its
+/// KL against bf16 was checked on an L4 (`measured_switch`: 0.450 against 0.457 with the f32 dot), off for the rest
+/// of the family; the exact precision ignores it.
+fn q2_dp4a() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| prec().0 == Gemm::Half && crate::qwen4_exp::measured_switch("CMF_QWEN_Q2_DP4A"))
+}
+
+/// A q4tp trunk projection (GDN, QSA, PLE, the MTP head's fc) is held as the file stores it and runs through the
+/// small path's kind 13 (`mvb_q4t`): about half the bytes of q8_2f a token, the file's weights in an f32 dot. It used
+/// to become an f16 plane, twice the bytes of q8_2f, and its decode fell back to cuBLAS on one row.
+/// `CMF_QWEN_Q4_TRUNK=0` keeps the f16 planes.
+fn q4_trunk() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_Q4_TRUNK").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `CMF_QWEN_HC_Q8`: the hyper-connection down and up projections held as q8_2f (int8 rows, a row scale and a
+/// column field), made at load time from the file's f16 (or taken as they are from a q8_2f file): half the bytes
+/// of the f16 planes, every mix of a token. The inject rows stay in the GEMM operand type. The small path runs
+/// `q4_hc_dq*` / `q4_hc_uq4_*`; a prompt chunk expands the rows into the scratch plane for its GEMMs. The converter
+/// keeps HC at f16 (the mixes feed sigmoid residual gates); on by default for Qwen4-35B-A3B, where the q8 rounding's
+/// KL against bf16 stayed within the paths' noise on an L4 (`measured_switch`), off for the rest of the family.
+fn hc_q8() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| crate::qwen4_exp::measured_switch("CMF_QWEN_HC_Q8"))
+}
+
+/// The column chunk of the q8 down kernel: `CMF_QWEN_CUDA_HC`'s first value at a multiple of 16 (a word of 16 int8).
+fn hcq_cw(t: &Tune) -> usize {
+    (t.cw / 16 * 16).max(16)
+}
+
+/// The small path's hyper-connection mix on grids of one wave (`q4_hc_dw*` / `q4_hc_uw4_*`, and `q4_hc_dqw*` /
+/// `q4_hc_uqw4_*` under `CMF_QWEN_HC_Q8=1`). The old launches give a warp one row of the down projection (one d of
+/// the up) and size the grid by the rows: 119 and 128 blocks of 512 threads for a 35B mix, which an L4's 58 SMs run
+/// in more than one wave at those kernels' registers, each wave a load latency of its own (the q8 pair measured 130
+/// and 165 GB/s where the trunk's matvecs reach 250). The wave kernels walk several rows a warp with the next round
+/// of words in flight, and the host takes as many blocks as the card holds at once (the driver's occupancy for the
+/// kernel's registers and shared memory, times the SMs). Every sum is the old kernel's to the bit: the same lanes
+/// take the same words in the same order and the chunks are summed in the same order; only which warp does it
+/// changes. `CMF_QWEN_HC_WAVE=0` keeps the old launches.
+fn hc_wave() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_HC_WAVE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Blocks of `f` (`threads` threads, `smem` bytes of dynamic shared memory) one multiprocessor holds at once, as the
+/// driver's occupancy calculator says (registers, shared memory, threads), kept by shape: a query a launch would cost
+/// a driver call on every mix of a decode step. 0 when the driver cannot say.
+fn blocks_per_sm(f: cs::CUfunction, threads: usize, smem: usize) -> usize {
+    static KEPT: Mutex<Option<HashMap<(usize, usize, usize), usize>>> = Mutex::new(None);
+    let key = (f as usize, threads, smem);
+    if let Some(&v) = KEPT.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        return v;
+    }
+    let mut nb: std::os::raw::c_int = 0;
+    let r = unsafe { cs::cuOccupancyMaxActiveBlocksPerMultiprocessor(&mut nb, f, threads as std::os::raw::c_int, smem) };
+    let v = if r == cs::CUresult::CUDA_SUCCESS && nb > 0 { nb as usize } else { 0 };
+    KEPT.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, v);
+    v
+}
+
 fn grms4() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| !std::env::var("CMF_QWEN_GRMS4").is_ok_and(|v| v.trim() == "0"))
@@ -292,10 +487,74 @@ fn mv_wide() -> bool {
     *V.get_or_init(|| !std::env::var("CMF_QWEN_MV_WIDE").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// `CMF_QWEN_F16_SMALL=0`: the routers (with the shared expert's gate row) and the GDN layers' a/b rows stay f32
+/// planes on the card, as before. By default such a plane stays f16 there when every value of it is an f16 one (the
+/// file stores them F16 and the host widened them exactly), in the lane order of kind 16 of `q4_mvb*`: the decode's
+/// router matvec (257 x 2048) read 2.1 MB a layer in f32, 12.3 us on an L4, and reads half that. Kind 16 sums each
+/// lane's products in kind 4's order, so the logits are the same bits. A prompt's chunk or a copy frame's window
+/// (over eight rows) widens the plane back into the scratch plane for the same f32 GEMM: one launch more a plane
+/// and about 1 MB more traffic a router, by estimate some 0.2-0.3 ms a chunk or frame step on an L4 against about
+/// 0.25 ms a decode token saved. A plane the small path would not read (`CMF_QWEN_CUDA_SMALL=0`, a GDN layer
+/// whose qkv or z is held as a dense plane) stays f32, so no decode widens one. A V100 keeps f32 (its kind 4 sums
+/// four columns a lane, an order kind 16 does not keep).
+fn f16_small() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_F16_SMALL").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `CMF_QWEN_CUDA_SMALL=0`: no small path; every window, a decode's single row too, takes the chunk's GEMMs.
+fn small_on() -> bool {
+    std::env::var("CMF_QWEN_CUDA_SMALL").map(|v| v != "0").unwrap_or(true)
+}
+
+/// `CMF_QWEN_ROUTE_WARP=0`: the route by `q4_route`, a block of 256 threads a token (8.4 us a decode layer on an
+/// L4, most of it barriers and every thread ranking its expert against all the others). By default `q4_route_w*`,
+/// a warp a token with no barrier, for up to 1024 experts and a top 32 (wider routes keep `q4_route`). Its weights
+/// and picks are the generic `q4_route`'s bit for bit (the same expressions, its sum tree, its order of picks).
+/// Compute capability 7.0 builds a `q4_route` of its own (a warp form whose sum tree and masked picks differ), so
+/// there the default is off and `=1` turns it on.
+fn route_warp(volta: bool) -> bool {
+    static V: OnceLock<Option<bool>> = OnceLock::new();
+    let set = *V.get_or_init(|| match std::env::var("CMF_QWEN_ROUTE_WARP").as_deref().map(str::trim) {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    });
+    set.unwrap_or(!volta)
+}
+
 /// Shared memory a q4_mvb* block takes per input row: the side-by-side layout (MV_CONTIG, columns up to MV_CMAX)
 /// keeps 20 floats per 16 columns, the transposed one 16 per chunk plus an odd stride.
 fn mv_row_bytes(cols: usize) -> usize {
     if cols <= 4096 { (cols >> 4) * 20 * 4 } else { 16 * ((cols >> 4) | 1) * 4 }
+}
+
+/// Shared memory of kind 13 (q4tp, `mvb_q4t`) per input row: 36 floats a group of 32 (`MT_G`).
+fn mvt_row_bytes(cols: usize) -> usize {
+    (cols >> 5) * 36 * 4
+}
+
+/// Floats a row's ladder takes in a kind 13 block's shared memory (`MT_L`), after the staged rows.
+const MT_LAD: usize = 33;
+/// The most rows a small-path matvec block owns (`rows_per_block`, and the wide launches of `mvb_x`).
+const MV_RPB_MAX: usize = 80;
+
+/// A q4tp projection as kind 13 of the small path (`mvb_q4t`): the file's bytes in one allocation, the nibbles at
+/// its start, the packed rung codes (aux0) and the rows' (f16 lo, f16 step) (aux1) as views of it. The ladder is
+/// made on the card: 4 bytes a row read where `dev_mat(6)` reads its 128-byte expansion. Not kind 6, whose aux
+/// planes differ, nor 5 (hyb's int8 tiles): a number no arm uses, so a matrix of another layout cannot pass for it.
+fn q4t_mat(bytes: &[u8], rows: usize, cols: usize) -> Res<DevMat> {
+    use cortiq_core::quant::q4tp_sections;
+    if cols == 0 || !cols.is_multiple_of(32) {
+        return Err("q4tp width not a multiple of 32".into());
+    }
+    let (params_off, codes_off, stride) = q4tp_sections(rows, cols);
+    if bytes.len() < codes_off + rows * stride {
+        return Err("q4tp payload shorter than its planes".into());
+    }
+    let all = Buf::from_slice(&bytes[..codes_off + rows * stride])?;
+    let (codes, params) = (all.view(codes_off, rows * stride), all.view(params_off, rows * 4));
+    Ok(DevMat { kind: 13, rows, cols, w: Arc::new(all), aux0: Some(codes), aux1: Some(params), held: bytes.len() as u64 })
 }
 
 /// `CMF_QWEN_ZERO_COPY=1`: the experts outside the arena are mapped into the card's address space and read in
@@ -306,6 +565,53 @@ fn mv_row_bytes(cols: usize) -> usize {
 fn zero_copy() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("CMF_QWEN_ZERO_COPY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The arena holds every routed expert of the backbone and the MTP head's beside them when the card has the room:
+/// the cap leaves the head's experts room of their own, the experts go in at load, and once the backbone is
+/// whole its route needs no mask and no admission, so every layer of a decode step or a verify window takes the
+/// lean path (units built on the card, no wait for the host between the layers). `CMF_QWEN_HOLD_ALL=0` keeps
+/// the arena as before: capped at the backbone's count, filled by use, the host route at every layer.
+fn hold_all() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_HOLD_ALL").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `CMF_QWEN_WHOLE_ROUTE=0`: a backbone held whole keeps the host route (the arena as `hold_all` fills it; the
+/// A/B of the route alone).
+fn whole_route() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| hold_all() && !std::env::var("CMF_QWEN_WHOLE_ROUTE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The plain head's vocabulary matvec on the small path's kernel (`mvb_x`: the f32 dot of `mv_multi` with several
+/// loads a lane in flight, as the verify windows' head runs; the row scale goes on after the warp's sum, so the low
+/// bits of a logit may differ from `mv_multi`'s); `CMF_QWEN_HEAD_MVB=0` keeps `mv_multi`.
+fn head_mvb() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_HEAD_MVB").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// A decode step's n-gram projections (PLE key and value) as one small-path matvec straight from their q8_2f
+/// bodies, f32 as the step's other projections, instead of two expansions and two GEMMs on f16 inputs;
+/// `CMF_QWEN_PLE_MVB=0` keeps the GEMMs.
+fn ple_mvb() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_PLE_MVB").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `CMF_QWEN_CUDA_GRAPH=1`: a decode step's or a verify window's runs of launches that do not depend on the
+/// position (everything between two attention mixers and the n-gram uploads) recorded once per pointer
+/// signature as CUDA graphs and replayed. On by default for Qwen4-35B-A3B, where it was measured on an L4
+/// (`measured_switch`), off for the rest of the family until measured there.
+fn graph_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| crate::qwen4_exp::measured_switch("CMF_QWEN_CUDA_GRAPH"))
+}
+
+/// The card's compute capability, major (7 for a V100, 8 for an A100 or an L4's 8.9).
+fn arch_major(c: &Ctx) -> u32 {
+    c.arch.and_then(|a| a.strip_prefix("compute_")).and_then(|v| v.parse::<u32>().ok()).map_or(0, |v| v / 10)
 }
 
 /// In a decode step or a verify window, the experts the arena does not hold are computed by the host's cores
@@ -464,6 +770,19 @@ fn scan(c: &Ctx, q: &QFuncs, d: &Dims, mix: u64, gb: u64, st: u64, st2: u64, out
     Ok(())
 }
 
+/// What a GDN layer's step leaves on the host: the new state becomes current, or with `hold` waits for `settle`.
+/// A step whose launches a graph replays (`GraphRun`) moves it on the same way.
+fn gdn_moved(g: &mut GdnW, d: &Dims, hold: bool) {
+    if hold {
+        g.dirty = true;
+    } else {
+        std::mem::swap(&mut g.s, &mut g.s2);
+        if d.kk > 1 {
+            std::mem::swap(&mut g.ring, &mut g.ring2);
+        }
+    }
+}
+
 /// Blocks of 256 threads that cover `n` items.
 fn blocks(n: usize) -> u32 {
     n.div_ceil(256).max(1) as u32
@@ -575,6 +894,15 @@ fn host_rows(ts: &[&QTensor]) -> Vec<f32> {
     out
 }
 
+/// The q8_2f bytes of a hyper-connection matrix (`CMF_QWEN_HC_Q8=1`): the file's own when it holds the matrix so,
+/// else encoded from its values `vals` with the converter's encoder (the bytes a q8_2f file would carry).
+fn hc_q8_bytes(t: &QTensor, vals: &[f32]) -> Vec<u8> {
+    match (t.mapped_q8_2f(), t.mapped_bytes()) {
+        (Some(_), Some(b)) => b.to_vec(),
+        _ => cortiq_core::quant::encode_q8_2f(vals, t.rows(), t.cols()),
+    }
+}
+
 /// Bytes of a q4tp matrix in the file.
 fn q4_bytes(rows: usize, cols: usize) -> usize {
     rows * (cols / 32) * 16 + rows * 4 + rows * (cols / 32 * 5).div_ceil(8)
@@ -585,15 +913,27 @@ fn q2_bytes(rows: usize, cols: usize) -> usize {
     rows * (cols / 32) * 8 + rows * 4 + rows * (cols / 32 * 5).div_ceil(8)
 }
 
-/// A projection on the card: its q8_2f file form (expanded into the scratch
-/// plane right before its GEMM) or a resident plane in the GEMM operand type.
+/// A projection on the card: its q8_2f or q4tp file form (expanded into the
+/// scratch plane right before its GEMM) or a resident plane in the GEMM
+/// operand type.
 enum DW {
     Q8(DevMat),
+    /// q4tp, kind 13 (`q4t_mat`).
+    Q4(DevMat),
     Plane(Buf),
 }
 
 impl DW {
-    /// The q8_2f file form, when the projection is held in it.
+    /// The file form the small path's matvecs take (q8_2f or q4tp), when the projection is held in it.
+    fn mv(&self) -> Option<&DevMat> {
+        match self {
+            DW::Q8(m) if m.kind == 7 => Some(m),
+            DW::Q4(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The q8_2f file form alone (paths whose kernels read only kind 7: the PLE small matvec, the graphed step).
     fn q8(&self) -> Option<&DevMat> {
         match self {
             DW::Q8(m) if m.kind == 7 => Some(m),
@@ -605,20 +945,26 @@ impl DW {
 /// One hyper-connection mix.
 struct Hc {
     norm: Buf,
-    /// `[r][w]`: the down projection, then the inject rows.
-    di: Buf,
-    /// `[w][lr]`.
-    up: Buf,
+    w: HcW,
     r: usize,
     lr: usize,
+}
+
+/// The weights of a hyper-connection mix.
+enum HcW {
+    /// wt planes: `di [r][w]` the down projection, then the inject rows; `up [w][lr]`.
+    Plane { di: Buf, up: Buf },
+    /// `CMF_QWEN_HC_Q8=1`: down `[lr][w]` and up `[w][lr]` as q8_2f, the inject rows `[r - lr][w]` a wt plane
+    /// (None for a mix without them).
+    Q8 { down: DevMat, up: DevMat, inj: Option<Buf> },
 }
 
 struct GdnW {
     qkv: DW,
     z: DW,
     out: DW,
-    /// `[2 nv][h]` f32: a rows, then b rows.
-    ab: Buf,
+    /// `[2 nv][h]`: a rows, then b rows.
+    ab: SmallPlane,
     conv: Buf,
     a_log: Buf,
     dt_bias: Buf,
@@ -683,8 +1029,8 @@ enum Mix {
 }
 
 struct MoeW {
-    /// `[r][h]` f32: router rows, then the shared expert's gate row.
-    router: Buf,
+    /// `[r][h]`: router rows, then the shared expert's gate row.
+    router: SmallPlane,
     /// The shared expert in the arena's slot layout.
     shared: Option<Buf>,
     /// Column of the shared gate in the logits, -1 without one.
@@ -761,7 +1107,9 @@ fn lat_rb() -> usize {
 /// From this many tokens of context on, the attention layers score a query's visible keys alone (its kept
 /// blocks and its unfinished one, `q4_qsa_sp_*`) instead of every key under a mask: `CMF_QWEN_QSA_SPARSE`; 0
 /// keeps the dense pass at any length. By default 8192 on compute capability 7.0 (V100), where it was measured
-/// and checked against the dense pass, and 0 on other cards until it is.
+/// and checked against the dense pass, and 0 on other cards until it is. The L4 (sm_89) is next: its dense pass
+/// reads every key and value of the context, which grows with a long request; turn it on by default there once
+/// `CMF_QWEN_QSA_SPARSE=2052 CMF_QWEN_QSA_AB=1` shows the two passes agree at 5K and 16K.
 fn qsa_sparse_from() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
@@ -796,6 +1144,29 @@ fn lat_fused() -> bool {
         Some("1") => true,
         _ => super::cc_major() >= 7,
     })
+}
+
+/// The compute capability the card's kernels are built for (`compute_89` -> 89); 0 when NVRTC takes its default.
+fn arch_num(c: &Ctx) -> u32 {
+    c.arch.and_then(|a| a.strip_prefix("compute_")).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// A prompt chunk's experts, routed and shared, as grouped f16 tensor-core GEMMs straight from their raw slots
+/// (`q4_xg_gu2` / `q4_xg_gu4`, `q4_xg_dn`, then `q4_exp_sum`; `Core::moe_grouped`): no dense copy of each
+/// sub-batch's weights, f32 sums with the SwiGLU on them. The kernels are built for the m16n8k16 shape only, so
+/// sm_80 and later; older cards keep the expanded planes and cuBLAS' batched GEMMs, as does
+/// `CMF_QWEN_PROMPT_GROUPED=0`.
+fn prompt_grouped(c: &Ctx) -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    let on = *V.get_or_init(|| !std::env::var("CMF_QWEN_PROMPT_GROUPED").is_ok_and(|v| v.trim() == "0"));
+    on && arch_num(c) >= 80
+}
+
+/// `CMF_QWEN_PROMPT_GROUPED_CHECK=1`: a chunk's experts both ways, grouped and through the batched GEMMs, with how
+/// far apart each layer's outputs are on the log; the batched result goes on.
+fn xg_check() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_PROMPT_GROUPED_CHECK").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The latent D / U matvecs of a decode step or a verify round in the small path's form (`q4_lat_mv2`);
@@ -1592,6 +1963,9 @@ struct Arena {
     zc_ready: Vec<bool>,
     /// Every backbone layer pinned and mapped: the route covers all experts through the table.
     zc_full: bool,
+    /// Every expert of every backbone layer is in the arena (`whole`), as of the arena's epoch `whole_at`.
+    whole: bool,
+    whole_at: u64,
     /// Host-computed expert rows, experts and milliseconds (`CMF_QWEN_CPU_EXPERTS`), since the last report.
     cpu_rows: u64,
     cpu_experts: u64,
@@ -1751,12 +2125,14 @@ impl Arena {
 
     /// The table row of layer `li` as a device address, when the route may use it: the
     /// route is masked and the layer holds more than `topk` experts, or `force` (the MTP
-    /// head, whose experts all stay). 0: no.
+    /// head, whose experts all stay), or the arena holds the whole backbone (the table is
+    /// then every expert's slot: the route's mask lets every expert through). 0: no.
     fn tbl_ptr(&mut self, c: &Ctx, li: usize, topk: usize, force: bool) -> Res<u64> {
         if !self.zc.is_empty() && !self.zc_full {
             self.refresh_table(c)?;
         }
-        if li >= self.tbl_ne.len() || !(self.masked || force || self.zc_full) {
+        let whole = li < self.main_layers() && whole_route() && self.whole();
+        if li >= self.tbl_ne.len() || !(self.masked || force || self.zc_full || whole) {
             return Ok(0);
         }
         self.refresh_table(c)?;
@@ -1810,6 +2186,24 @@ impl Arena {
     /// Layers of the backbone (the rows before the MTP head's).
     fn main_layers(&self) -> usize {
         self.hist.len() / self.hist_ne.max(1)
+    }
+
+    /// Whether every expert of every backbone layer is in the arena: nothing a route of the backbone picks
+    /// can miss, so no layer waits for the host to admit or to mask. Counted again only when the arena's
+    /// contents changed (a held backbone stops changing them).
+    fn whole(&mut self) -> bool {
+        if self.whole_at != self.epoch {
+            self.whole = self.holds_main();
+            self.whole_at = self.epoch;
+        }
+        self.whole
+    }
+
+    /// `whole`, counted now.
+    fn holds_main(&self) -> bool {
+        let main = self.main_layers();
+        let need = main * self.hist_ne;
+        hold_all() && need > 0 && self.map.len() >= need && self.map.keys().filter(|&&k| ((k >> 16) as usize) < main).count() == need
     }
 
     /// Count the picks of a layer's step.
@@ -2183,6 +2577,37 @@ impl Arena {
     }
 }
 
+/// The embedding table on the card for the MTP head's draft chain (`Seg::draft`: a cell's token row is read
+/// there, so the chain runs with one wait a round instead of one a cell); None with `CMF_QWEN_MTP_DEVICE_DRAFT=0`
+/// or a table that is not q8_2f.
+fn draft_embed(globals: &Globals) -> Option<DevMat> {
+    if std::env::var("CMF_QWEN_MTP_DEVICE_DRAFT").as_deref() == Ok("0") || globals.embed.mapped_q8_2f().is_none() {
+        return None;
+    }
+    let bytes = globals.embed.mapped_bytes()?;
+    dev_mat(7, bytes, globals.embed.rows(), globals.embed.cols()).ok()
+}
+
+/// `CMF_QWEN_MTP_FILL` (on by default; `=0` off): the MTP head's attention cache gets an entry at every position of
+/// the sequence, as the reference drafter's first pass writes it (vLLM's EAGLE proposer runs the head over every
+/// token the target has taken): position `i` pairs the main model's final state of row `i` with the embedding of
+/// token `i + 1`. Without it the cells alone write that cache: a prompt's positions stay zero keys, which take a
+/// share of every dense softmax and leave the indexer's blocks empty, the accepted positions keep the entries of the
+/// chained draft states, and the one before the next round's first cell is never written after a round that took
+/// every draft. A fill runs after each prompt chunk, decode step and settled window (`Core::mtp_keep`): one batched
+/// pass of the head's input projections, its attention mix and its key, value and index-key rows, none of its
+/// queries, experts or vocabulary head. It runs outside the step's graphs (`CMF_QWEN_CUDA_GRAPH`), after the pass's
+/// logits or ids have come back, and writes the head's own cache and scratch rows that the next pass writes before
+/// it reads them: the main model's text does not change, only the drafts do.
+/// `=0` runs the head exactly as before the fill on the host chain (`CMF_QWEN_MTP_DEVICE_DRAFT=0`). The draft chain
+/// on the card of Ampere and later drafts differently either way: its cells' token rows come from `q4_embed_q8`,
+/// which only the V100 build compiled before, so every cell there read a stale row. An A/B of the fill flips this
+/// switch alone; a comparison with figures measured before it sets `CMF_QWEN_MTP_DEVICE_DRAFT=0` on both sides.
+fn mtp_fill() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_MTP_FILL").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// Bytes of one expert in the file.
 fn slot_bytes(d: &Dims) -> usize {
     2 * d.sgu + d.sd
@@ -2235,8 +2660,12 @@ struct Build {
     q: &'static QFuncs,
     half: bool,
     held: u64,
-    /// Elements of the largest q8 projection (the scratch plane's size).
+    /// Elements of the largest q8 or q4tp projection (the scratch plane's size).
     wq_elems: usize,
+    /// Projections held as q4tp (kind 13), for the load report.
+    q4t: usize,
+    /// Small planes (`small_plane`) held f16, and all of them, for the load report.
+    small16: [usize; 2],
     /// `CMF_QWEN_CUDA_RANGE`: report how the planes sit in the f16 range.
     range: bool,
     li: usize,
@@ -2312,6 +2741,33 @@ impl Build {
         );
     }
 
+    /// A small plane `d [rows][cols]` (`SmallPlane`): f16 in lane order when `f16_small` allows it, the small path
+    /// is on and would read it by kind 16 (`read16`, the caller's say: the layer's other projections or widths
+    /// let it; a plane the decode takes through a GEMM would be widened back every step and gain nothing), the
+    /// card is not a V100, the width is a multiple of 256 and every value is an f16 one, else f32. Only the one
+    /// copy goes to the card. A prompt's GEMM widens an f16 plane into the scratch plane, so that must hold it in
+    /// f32, and `q4_h16_f32` takes a row per grid row, so under 65536 of them.
+    fn small_plane(&mut self, d: &[f32], rows: usize, cols: usize, read16: bool) -> Res<SmallPlane> {
+        self.small16[1] += 1;
+        if f16_small()
+            && read16
+            && small_on()
+            && !self.c.is_volta()
+            && rows < 65536
+            && cols.is_multiple_of(256)
+            && d.len() == rows * cols
+            && let Some(h) = f16_lanes(d, cols)
+        {
+            let buf = Buf::from_slice(&h)?;
+            self.held += buf.bytes as u64;
+            let es = if self.half { 2 } else { 4 };
+            self.wq_elems = self.wq_elems.max((rows * cols * 4).div_ceil(es));
+            self.small16[0] += 1;
+            return Ok(SmallPlane { buf, rows, cols, half: true });
+        }
+        Ok(SmallPlane { buf: self.f32buf(d)?, rows, cols, half: false })
+    }
+
     /// A plane in the GEMM operand type (f16 under `fast`, else f32).
     fn plane_wt(&mut self, d: &[f32]) -> Res<Buf> {
         if !self.half {
@@ -2337,6 +2793,17 @@ impl Build {
             self.wq_elems = self.wq_elems.max(t.rows() * t.cols());
             return Ok(DW::Q8(m));
         }
+        if q4_trunk()
+            && t.mapped_q4tp().is_some()
+            && t.cols().is_multiple_of(32)
+            && let Some(bytes) = t.mapped_bytes()
+        {
+            let m = q4t_mat(bytes, t.rows(), t.cols())?;
+            self.held += m.held;
+            self.q4t += 1;
+            self.wq_elems = self.wq_elems.max(t.rows() * t.cols());
+            return Ok(DW::Q4(m));
+        }
         Ok(DW::Plane(self.plane_wt(&host_rows(&[t]))?))
     }
 
@@ -2356,7 +2823,22 @@ impl Build {
         self.wstat("hc.down", &di, d.w);
         self.wstat("hc.up", &up, lr);
         self.wstat("hc.norm", &g.norm, d.w);
-        Ok(Hc { norm: self.f32buf(&g.norm)?, di: self.plane_wt(&di)?, up: self.plane_wt(&up)?, r, lr })
+        let norm = self.f32buf(&g.norm)?;
+        if hc_q8() && d.w.is_multiple_of(16) && lr.is_multiple_of(16) {
+            // the two encodings side by side (each is one pass over 2M values on one core)
+            let (dq, uq) = std::thread::scope(|sc| {
+                let u = sc.spawn(|| hc_q8_bytes(&g.up, &up));
+                (hc_q8_bytes(&g.down, &di[..lr * d.w]), u.join())
+            });
+            let uq = uq.map_err(|_| "qwen4 cuda: the hyper-connection q8 encoder failed".to_string())?;
+            let (down, upm) = (dev_mat(7, &dq, lr, d.w)?, dev_mat(7, &uq, d.w, lr)?);
+            self.held += down.held + upm.held;
+            let inj = if r > lr { Some(self.plane_wt(&di[lr * d.w..])?) } else { None };
+            // a prompt chunk expands each into the scratch plane, the inject rows after the down rows
+            self.wq_elems = self.wq_elems.max(r * d.w).max(d.w * lr);
+            return Ok(Hc { norm, w: HcW::Q8 { down, up: upm, inj }, r, lr });
+        }
+        Ok(Hc { norm, w: HcW::Plane { di: self.plane_wt(&di)?, up: self.plane_wt(&up)? }, r, lr })
     }
 
     fn gdn(&mut self, g: &GdnWeights, d: &Dims) -> Res<GdnW> {
@@ -2378,11 +2860,16 @@ impl Build {
         if !ok {
             return Err("qwen4 cuda: unexpected GDN shapes".into());
         }
+        let qkv = self.dw(&g.in_proj_qkv, "gdn.qkv")?;
+        let z = self.dw(&g.in_proj_z, "gdn.z")?;
+        let out = self.dw(&g.out_proj, "gdn.out")?;
+        // the small path reads a and b in the launch of qkv and z, so only when those two take it (`Core::gdn`)
+        let read16 = qkv.mv().is_some() && z.mv().is_some();
         Ok(GdnW {
-            qkv: self.dw(&g.in_proj_qkv, "gdn.qkv")?,
-            z: self.dw(&g.in_proj_z, "gdn.z")?,
-            out: self.dw(&g.out_proj, "gdn.out")?,
-            ab: self.f32buf(&host_rows(&[&g.in_proj_a, &g.in_proj_b]))?,
+            ab: self.small_plane(&host_rows(&[&g.in_proj_a, &g.in_proj_b]), 2 * d.nv, d.h, read16)?,
+            qkv,
+            z,
+            out,
             conv: self.f32buf(&g.conv1d)?,
             a_log: self.f32buf(&g.a_log)?,
             dt_bias: self.f32buf(&g.dt_bias)?,
@@ -2412,32 +2899,24 @@ impl Build {
         let moe = self.moe(&p.layer.moe, d, ne)?;
         let mixer = self.hc(p.mixer, d, false)?;
         let mut mat = |t: &QTensor| -> Res<DevMat> {
-            if t.rows() != d.h || t.cols() != d.h || t.mapped_q8_2f().is_none() {
-                return Err("an MTP projection is not q8_2f hidden x hidden".into());
+            let q4 = q4_trunk() && t.mapped_q4tp().is_some();
+            if t.rows() != d.h || t.cols() != d.h || (t.mapped_q8_2f().is_none() && !q4) {
+                return Err("an MTP projection is not q8_2f (or q4tp) hidden x hidden".into());
             }
             let bytes = t.mapped_bytes().ok_or_else(|| "an MTP projection has no file bytes".to_string())?;
-            let m = dev_mat(7, bytes, t.rows(), t.cols())?;
+            let m = if q4 { q4t_mat(bytes, t.rows(), t.cols())? } else { dev_mat(7, bytes, t.rows(), t.cols())? };
             self.held += m.held;
+            self.q4t += q4 as usize;
             Ok(m)
         };
         let (fc_e, fc_h) = (mat(p.fc_e)?, mat(p.fc_h)?);
-        // the draft chain on the card (the V100): it holds the embedding table there, so it is on only where that
-        // was measured; `CMF_QWEN_MTP_DEVICE_DRAFT=0` keeps the host chain
-        let embed = if self.c.is_volta()
-            && std::env::var("CMF_QWEN_MTP_DEVICE_DRAFT").as_deref() != Ok("0")
-            && globals.embed.mapped_q8_2f().is_some()
-            && let Some(bytes) = globals.embed.mapped_bytes()
-        {
-            match dev_mat(7, bytes, globals.embed.rows(), globals.embed.cols()) {
-                Ok(em) => {
-                    self.held += em.held;
-                    Some(em)
-                }
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
+        // the draft chain on the card: it holds the embedding table there. A V100 takes it here, where it was
+        // measured; Ampere and later take it after the arena, from what the arena leaves (`draft_embed`);
+        // `CMF_QWEN_MTP_DEVICE_DRAFT=0` keeps the host chain
+        let embed = if self.c.is_volta() { draft_embed(globals) } else { None };
+        if let Some(em) = &embed {
+            self.held += em.held;
+        }
         Ok(MtpW {
             lw: LayerW { attn, mlp, mix, ple: None, moe, lat: None },
             li,
@@ -2449,6 +2928,7 @@ impl Build {
             hnorm: self.f32buf(p.hnorm)?,
             r_last: self.zeroed(d.w)?,
             r_pos: None,
+            filled: 0,
             en: self.zeroed(d.h)?,
             e: self.zeroed(d.h)?,
             rn: self.zeroed(d.w)?,
@@ -2598,7 +3078,10 @@ impl Build {
             None => (None, -1),
         };
         let r = ts.iter().map(|t| t.rows()).sum();
-        Ok(MoeW { router: self.f32buf(&host_rows(&ts))?, shared, gcol, r, topk: m.top_k.min(ne), ne, tubes, shared_tube, has_tubes })
+        // the small path's router matvec runs with its unit kernels, which want these widths (`Core::moe`'s `fits`)
+        let read16 = d.inter.is_multiple_of(32) && d.sgu.is_multiple_of(16);
+        let router = self.small_plane(&host_rows(&ts), r, d.h, read16)?;
+        Ok(MoeW { router, shared, gcol, r, topk: m.top_k.min(ne), ne, tubes, shared_tube, has_tubes })
     }
 
     /// A latent layer: every routed expert goes to the card whole, NVFP4 as the file has it, each matrix
@@ -2681,7 +3164,8 @@ impl Build {
             all: false,
         };
         // the placeholder of the layer's MoeW: nothing of it is read
-        let ph = MoeW { router: self.buf(16)?, shared: None, gcol: -1, r, topk, ne, tubes: vec![-1; ne], shared_tube: -1, has_tubes: false };
+        let router = SmallPlane { buf: self.buf(16)?, rows: 0, cols: 0, half: false };
+        let ph = MoeW { router, shared: None, gcol: -1, r, topk, ne, tubes: vec![-1; ne], shared_tube: -1, has_tubes: false };
         Ok((lw, ph))
     }
 }
@@ -2763,7 +3247,8 @@ pub(crate) struct MtpParts<'a> {
 /// The draft head on the card. A cell pairs the main model's final hyper
 /// state at position p with the token at p + 1 and drafts the token at p + 2;
 /// its attention state (a zeroed QSA cache of its own) is written by the cells
-/// alone.
+/// and, with `CMF_QWEN_MTP_FILL` (`mtp_fill`), at every position the main
+/// model has taken by the fill (`Core::mtp_keep`).
 struct MtpW {
     lw: LayerW,
     /// The layer's index in the expert arena's keys.
@@ -2777,6 +3262,11 @@ struct MtpW {
     /// The main model's final hyper state of the last position `[hc][hidden]`, the token count it was taken at.
     r_last: Buf,
     r_pos: Option<usize>,
+    /// The positions below this have had their cache entry built from the main model's own state (by a fill, or by
+    /// a round's first cell, which pairs `r_last` with the token sampled after it); the positions from here on may
+    /// hold a chained cell's entry or a refused draft's. A pass's fill starts at the pass's first position when this
+    /// has reached it, else at the position before it (`Core::mtp_keep`).
+    filled: usize,
     en: Buf,
     e: Buf,
     rn: Buf,
@@ -2823,6 +3313,142 @@ struct Core {
     /// A window of more than `SMALL_ROWS` rows runs its experts on the unit kernels too
     /// (`CMF_QWEN_CUDA_MID=0` gives it the batched GEMMs).
     mid: bool,
+    /// The LM head's `mv_multi` jobs on the card, `SMALL_ROWS` of them (job r writes row r of `s.out`); 0 on a
+    /// card without the head.
+    head_jobs: u64,
+    /// Page-locked staging of a step's host rows.
+    up: Option<UpPin>,
+    /// MoE layers that ran on the lean route (`Seg::run` learns from it which steps a graph may record).
+    lean_hits: AtomicUsize,
+}
+
+/// Slots of `UpPin`: a step uploads its embedding rows and a few layers' n-gram rows.
+const UP_SLOTS: usize = 4;
+
+/// Page-locked staging of a decode step's or a window's host rows (the embedding rows, a layer's n-gram rows):
+/// the copy is a plain DMA in stream order, where a pageable one is staged by the driver on the calling thread
+/// first. A ring of slots, each with the event of the last copy out of it: a slot is written again only once
+/// that copy is through (steps ago by then: each step ends with a wait).
+struct UpPin {
+    pin: Pinned,
+    slot: usize,
+    ev: Vec<cs::CUevent>,
+    next: AtomicUsize,
+}
+
+impl UpPin {
+    fn new(slot: usize) -> Option<Self> {
+        let slot = slot.next_multiple_of(256);
+        let pin = Pinned::new(slot * UP_SLOTS)?;
+        let mut up = Self { pin, slot, ev: Vec::with_capacity(UP_SLOTS), next: AtomicUsize::new(0) };
+        for _ in 0..UP_SLOTS {
+            up.ev.push(cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).ok()?);
+        }
+        Some(up)
+    }
+}
+
+impl Drop for UpPin {
+    fn drop(&mut self) {
+        for &e in &self.ev {
+            let _ = unsafe { cu::event::destroy(e) };
+        }
+    }
+}
+
+/// An instantiated graph of a run of a step's launches (`CMF_QWEN_CUDA_GRAPH=1`).
+struct Graph(cs::CUgraphExec);
+
+impl Drop for Graph {
+    fn drop(&mut self) {
+        let _ = unsafe { cs::cuGraphExecDestroy(self.0) };
+    }
+}
+
+/// Graphs kept for one run of a step (by its place, the rows, a window or not): this many pointer signatures
+/// (the recurrent state's buffers trade places every step, so a run has two).
+const GRAPH_SIGS: usize = 4;
+
+/// Where `Seg::run` stands with its graphs. The runs of a step lie between its steps that cannot be in a graph
+/// (a layer's n-gram rows come from the host; an attention mixer's launches depend on the position): a run is
+/// opened at its first launch and closed at the next such step. Opened, it is either recorded (the stream is
+/// captured until the close, then the graph is made and launched) or replayed (its graph is launched at once and
+/// the run's launches are skipped; the host's own state moves on as they would have moved it).
+struct GraphRun {
+    on: bool,
+    stream: cs::CUstream,
+    /// Runs closed so far this step: the place of the next one.
+    no: usize,
+    rows: usize,
+    hold: bool,
+    /// The step's pointer signature: what a graph read and wrote that may change between steps.
+    sig: Vec<u64>,
+    /// 0: closed, 1: recording, 2: replaying.
+    state: u8,
+}
+
+impl GraphRun {
+    /// Before a launch of a run: open the run if it is not; false when its launches are skipped (replay).
+    fn go(&mut self, graphs: &mut HashMap<(usize, usize, bool), Vec<(Vec<u64>, Graph)>>) -> Res<bool> {
+        if !self.on {
+            return Ok(true);
+        }
+        if self.state == 0 {
+            let key = (self.no, self.rows, self.hold);
+            if let Some((_, g)) = graphs.get(&key).and_then(|v| v.iter().find(|(s, _)| *s == self.sig)) {
+                unsafe { cs::cuGraphLaunch(g.0, self.stream) }.result().map_err(derr)?;
+                self.state = 2;
+            } else {
+                unsafe { cs::cuStreamBeginCapture_v2(self.stream, cs::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) }
+                    .result()
+                    .map_err(derr)?;
+                self.state = 1;
+            }
+        }
+        Ok(self.state != 2)
+    }
+
+    /// A step that cannot be in a graph comes: close the open run (a recorded one is made and launched).
+    fn close(&mut self, graphs: &mut HashMap<(usize, usize, bool), Vec<(Vec<u64>, Graph)>>) -> Res<()> {
+        if !self.on {
+            return Ok(());
+        }
+        let was = std::mem::replace(&mut self.state, 0);
+        let key = (self.no, self.rows, self.hold);
+        self.no += 1;
+        if was != 1 {
+            return Ok(());
+        }
+        let mut g: cs::CUgraph = std::ptr::null_mut();
+        unsafe { cs::cuStreamEndCapture(self.stream, &mut g) }.result().map_err(derr)?;
+        let mut ex: cs::CUgraphExec = std::ptr::null_mut();
+        let made = unsafe { cs::cuGraphInstantiateWithFlags(&mut ex, g, 0) }.result();
+        let _ = unsafe { cs::cuGraphDestroy(g) };
+        made.map_err(derr)?;
+        let g = Graph(ex);
+        unsafe { cs::cuGraphLaunch(g.0, self.stream) }.result().map_err(derr)?;
+        let v = graphs.entry(key).or_default();
+        if v.len() >= GRAPH_SIGS {
+            v.remove(0);
+        }
+        v.push((self.sig.clone(), g));
+        Ok(())
+    }
+}
+
+impl Drop for GraphRun {
+    /// A step that failed while a run was recorded leaves the stream out of capture.
+    fn drop(&mut self) {
+        if self.state == 1 {
+            let mut g: cs::CUgraph = std::ptr::null_mut();
+            unsafe {
+                let _ = cs::cuStreamEndCapture(self.stream, &mut g);
+                if !g.is_null() {
+                    let _ = cs::cuGraphDestroy(g);
+                }
+            }
+        }
+    }
 }
 
 /// The device state of one sequence on one card: a run of the model's layers (all of them on a single
@@ -2841,6 +3467,13 @@ struct Seg {
     _keep: Option<Arc<cortiq_core::CmfModel>>,
     /// The tubes' matrices and descriptors.
     _tubes: (Vec<DevMat>, Option<Buf>),
+    /// The buffer of `Core::head_jobs`.
+    _head_jobs: Option<Buf>,
+    /// The step's graphs (`CMF_QWEN_CUDA_GRAPH=1`, see `GraphRun`) by (run, rows, window), a few signatures each.
+    graphs: HashMap<(usize, usize, bool), Vec<(Vec<u64>, Graph)>>,
+    /// (rows, window) whose last step without graphs kept every MoE layer on the lean route: no step of theirs
+    /// waits for the host, so a graph may record it.
+    lean_rows: HashSet<(usize, bool)>,
     /// Tokens the device state holds.
     pos: usize,
     /// The window (position, rows) a `spec` pass left to settle.
@@ -2858,6 +3491,8 @@ struct Seg {
     done_ev: cs::CUevent,
     /// Pinned host bounce buffer for small-window logits D2H on the last card.
     logits_pin: Option<Pinned>,
+    /// The teacher dump of `CMF_QWEN_TEACHER_DUMP` (the last card; see `Teacher`), None when it is off.
+    teacher: Option<Teacher>,
 }
 
 unsafe impl Send for Seg {}
@@ -2962,7 +3597,8 @@ impl Seg {
 
         let range = std::env::var_os("CMF_QWEN_CUDA_RANGE").is_some();
         let tape = tape_rows(n_cap);
-        let mut b = Build { c, q, half, held: 0, wq_elems: 16, range, li: 0, tape, tube_desc: Vec::new(), tube_keep: Vec::new() };
+        let mut b =
+            Build { c, q, half, held: 0, wq_elems: 16, q4t: 0, small16: [0; 2], range, li: 0, tape, tube_desc: Vec::new(), tube_keep: Vec::new() };
         let mut lws = Vec::with_capacity(layers.len());
         let (mut r_max, mut lr_max, mut pin_max, mut hist_max, mut rl_max) = (1usize, 1usize, 16usize, 1usize, 1usize);
         // what the card holds by kind, for the load report: hyper-connections, GDN, QSA, PLE, routers and
@@ -3084,7 +3720,8 @@ impl Seg {
             normed_h: b.buf(n * d.w * es)?,
             low: b.buf(n * r_max * 4)?,
             lowh: b.buf((n * lr_max * es).max(n.min(SMALL_ROWS) * lr_max * 4))?,
-            hcp: b.buf(d.w.div_ceil(tune.cw.min(d.w)) * n.min(SMALL_ROWS) * r_max * 4)?,
+            // the q8 down's chunk can be the smaller one (a multiple of 16), so the chunk count the larger
+            hcp: b.buf(d.w.div_ceil(if hc_q8() { hcq_cw(&tune).min(tune.cw) } else { tune.cw }.min(d.w)) * n.min(SMALL_ROWS) * r_max * 4)?,
             iw: b.buf(n * d.hc * 4)?,
             tick: b.zeroed(1024)?,
             mix: b.buf(n * mixw * 4)?,
@@ -3149,21 +3786,27 @@ impl Seg {
         let mib = |v: u64| v as f64 / (1u64 << 20) as f64;
         let grow = std::env::var("CMF_QWEN_CUDA_GROW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20;
         let free1 = super::mem_free();
-        let room = match (free0, free1) {
-            (Some(f0), Some(f1)) => {
-                let spare = f1.saturating_sub((96 << 20) + grow);
-                match std::env::var("CMF_GPU_VRAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-                    Some(mb) => spare.min((mb << 20).saturating_sub(CTX_BYTES + (32 << 20) + res0 + f0.saturating_sub(f1) + grow)),
-                    None => spare,
-                }
+        let vram_mb = std::env::var("CMF_GPU_VRAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        // what may still go on the card with `f` of it free (`f0` at the start)
+        let left = |f: u64, f0: u64| -> u64 {
+            let spare = f.saturating_sub((96 << 20) + grow);
+            match vram_mb {
+                Some(mb) => spare.min((mb << 20).saturating_sub(CTX_BYTES + (32 << 20) + res0 + f0.saturating_sub(f) + grow)),
+                None => spare,
             }
+        };
+        let room = match (free0, free1) {
+            (Some(f0), Some(f1)) => left(f1, f0),
             _ => vram_budget().saturating_sub(c.resident.load(std::sync::atomic::Ordering::Relaxed) + b.held + (512 << 20) + grow),
         };
         let mut slots = (room / slot as u64) as usize;
         if let Some(mb) = std::env::var("CMF_QWEN_CUDA_ARENA_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
             slots = slots.min((mb << 20) / slot);
         }
-        slots = slots.min(ne * layers.len());
+        // every expert of these layers and the MTP head's beside them: the head keeps its experts for good
+        // (`warm_mtp`), and under the backbone's count alone they pushed as many backbone experts out for good
+        let all = ne * layers.len() + if hold_all() { head_ne } else { 0 };
+        slots = slots.min(all);
         if latent {
             // the arena holds the MTP head's experts only: all of them, the head routes over every one
             slots = slots.min(head_ne.max(16));
@@ -3243,8 +3886,23 @@ impl Seg {
             }
             None => None,
         };
+        // the draft chain's embedding table on Ampere and later, from what the experts left (a card that holds
+        // them all has the room; one that does not keeps the host chain rather than lose slots to it)
+        let mut mtp_w = mtp_w;
+        if let Some(m) = mtp_w.as_mut()
+            && m.embed.is_none()
+            && arch_major(c) >= 8
+            && lm.as_ref().is_some_and(|l| l.kind == 7)
+            && let (Some(f0), Some(f2)) = (free0, super::mem_free())
+            && left(f2, f0) >= (globals.embed.rows() * (globals.embed.cols() + 4) + 4 * globals.embed.cols()) as u64 + (64 << 20)
+            && let Some(em) = draft_embed(globals)
+        {
+            b.held += em.held;
+            mem[6] += em.held;
+            m.embed = Some(em);
+        }
         let stagers = if cpu_experts() { Stagers::start(c, slot, d.sgu) } else { None };
-        let arena = Arena {
+        let mut arena = Arena {
             stagers,
             buf,
             slot,
@@ -3293,6 +3951,8 @@ impl Seg {
             zc_dsc: None,
             zc_ready: Vec::new(),
             zc_full: false,
+            whole: false,
+            whole_at: 0,
             cpu_rows: 0,
             cpu_experts: 0,
             cpu_ms: 0.0,
@@ -3302,10 +3962,51 @@ impl Seg {
             host: HostScratch::new(),
             epoch: 1,
         };
+        // every expert of these layers goes in at load when the arena holds them all with the MTP head's beside
+        // them: the first request meets no misses, and the backbone's route never waits for the host
+        // (`Arena::whole`); `CMF_QWEN_HOLD_ALL=0` leaves the arena to fill by use
+        if hold_all() && !latent && slots >= all {
+            let t0 = Instant::now();
+            let mut slot_of = vec![0u64; ne];
+            for (li, l) in layers.iter().enumerate() {
+                // a hot expert is read from its tube, not from a slot
+                let order: Vec<usize> = (0..ne).filter(|&e| l.moe.experts[e].segs.is_empty()).collect();
+                arena.admit_layer(li, &order, &l.moe.experts, &d, c, &mut slot_of)?;
+                c.sync()?;
+                arena.pending = false;
+            }
+            eprintln!(
+                "qwen4 cuda: every routed expert of {} layers on {} ({} experts, {:.1} GiB) in {:.1}s",
+                layers.len(),
+                c.name,
+                arena.admitted,
+                (arena.admitted as usize * slot) as f64 / (1u64 << 30) as f64,
+                t0.elapsed().as_secs_f64()
+            );
+            (arena.admitted, arena.evicted, arena.stage_ms) = (0, 0, 0.0);
+        }
         // the pinned expert pages (`Dev::prefill`) need the mapped model to outlive them
         let keep = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc());
         let done_ev = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
         let logits_pin = if last { Pinned::new(d.vocab * 4) } else { None };
+        // the vocabulary head's `mv_multi` jobs, one a row of `s.out`, built once: a token no longer allocates
+        // and frees them (each a wait for the card)
+        let head_jobs = match lm.as_ref() {
+            Some(m) => {
+                let mut jobs = Vec::with_capacity(SMALL_ROWS);
+                for r in 0..SMALL_ROWS {
+                    let mut blk = 0u32;
+                    push_job(&mut jobs, &mut blk, m, s.out.ptr + (r * d.vocab * 4) as u64, 0);
+                }
+                let jb = Buf::from_slice(&jobs)?;
+                b.held += jb.bytes as u64;
+                Some(jb)
+            }
+            None => None,
+        };
+        // page-locked staging of a step's host rows (its embedding rows, its n-gram rows) and of its logits
+        // (`CMF_QWEN_UP_PIN=0`: the pageable copies)
+        let up = if std::env::var("CMF_QWEN_UP_PIN").is_ok_and(|v| v.trim() == "0") { None } else { UpPin::new(SMALL_ROWS * d.h.max(pin_max) * 4) };
         c.sync()?;
         c.resident.fetch_add(b.held, std::sync::atomic::Ordering::Relaxed);
         if super::debug() || std::env::var_os("CMF_QWEN_PROF").is_some() {
@@ -3319,6 +4020,16 @@ impl Seg {
                 n,
                 if half { "f16" } else { "f32" },
                 format!("{}/{}/{}", q.sm.mvb_max >> 10, q.sm.hc_max >> 10, q.sm.ex_max >> 10),
+            );
+            eprintln!(
+                "qwen4 cuda: {} trunk projections held as q4tp (kind 13{}), q2tp gate/up inputs {}, {} of {} routers and GDN a/b planes f16 (kind 16{}), route {}",
+                b.q4t,
+                if q4_trunk() { "" } else { ", off: CMF_QWEN_Q4_TRUNK=0" },
+                if q2_dp4a() { "int8 (CMF_QWEN_Q2_DP4A=1)" } else { "f32" },
+                b.small16[0],
+                b.small16[1],
+                if f16_small() { "" } else { ", off: CMF_QWEN_F16_SMALL=0" },
+                if route_warp(c.is_volta()) { "a warp a token" } else { "a block a token" },
             );
             eprintln!(
                 "qwen4 cuda: card free {:.0} MiB at the start, {:.0} before the arena, {:.0} now; arena {:.0} MiB, {:.0} MiB left to grow into; {}",
@@ -3360,6 +4071,8 @@ impl Seg {
             QTensor::moe_expert_rows_fast_prof(true);
             Mutex::new(Prof { t0: Instant::now(), acc: [0.0; STAGES.len()], steps: 0, sync: v.trim() != "2" })
         });
+        // the card with the vocabulary head writes the teacher dump (`CMF_QWEN_TEACHER_DUMP`)
+        let teacher = if lm.is_some() { Teacher::open(&d) } else { None };
         Ok(Self {
             k: Core {
                 c,
@@ -3374,7 +4087,7 @@ impl Seg {
                 invf,
                 prof,
                 range,
-                small: std::env::var("CMF_QWEN_CUDA_SMALL").map(|v| v != "0").unwrap_or(true),
+                small: small_on(),
                 tune,
                 tube_desc: tube_buf.as_ref().map_or(0, |t| t.ptr),
                 tube_host,
@@ -3391,6 +4104,9 @@ impl Seg {
                 mid: !std::env::var("CMF_QWEN_CUDA_MID").is_ok_and(|v| v.trim() == "0"),
                 tail: std::env::var("CMF_QWEN_ROUTE_TAIL").ok().and_then(|v| v.trim().parse::<f32>().ok()).map_or(0.0, |t| t.clamp(0.0, 0.5)),
                 tape,
+                head_jobs: head_jobs.as_ref().map_or(0, |b| b.ptr),
+                up,
+                lean_hits: AtomicUsize::new(0),
             },
             layers: lws,
             head,
@@ -3400,6 +4116,9 @@ impl Seg {
             held: b.held,
             _keep: keep,
             _tubes: (std::mem::take(&mut b.tube_keep), tube_buf),
+            _head_jobs: head_jobs,
+            graphs: HashMap::new(),
+            lean_rows: HashSet::new(),
             pos: 0,
             pending: None,
             launch_ms: 0.0,
@@ -3409,6 +4128,7 @@ impl Seg {
             lat: lat_bank,
             done_ev,
             logits_pin,
+            teacher,
         })
     }
 
@@ -3631,7 +4351,7 @@ impl Seg {
         let d = &self.k.d;
         let total = layers.len() * d.ne;
         // the kernel halves a matrix by its 16-row blocks; an arena that holds every expert leaves the host none
-        if d.gbits != 4 || d.inter % 32 != 0 || d.h % 32 != 0 || self.arena.n.saturating_sub(self.arena.used) >= total {
+        if d.gbits != 4 || d.inter % 32 != 0 || d.h % 32 != 0 || self.arena.n.saturating_sub(self.arena.used) >= total || self.arena.holds_main() {
             return;
         }
         // the nibble planes are the bytes a row costs (96 % of a matrix), row after row from the start
@@ -3916,10 +4636,10 @@ impl Seg {
                     emb_m.w.ptr, emb_m.aux0(), emb_m.aux1(), s.ids.ptr, j as i32, s.emb.ptr, emb_m.rows as i32, emb_m.cols as i32);
                 let src = if j == 0 { m.r_last.ptr } else { s.hyper.ptr };
                 go!(c, q.grms, (1u32, 1), 256; s.emb.ptr, m.enorm.ptr, m.en.ptr, 0u64, d.h as i32, 1i32, d.eps, 0i32);
-                k.mvb(&[SOp::q8(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
+                k.mvb(&[SOp::mat(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
                 go!(c, q.grms, (1u32, 1), 256; src, m.hnorm.ptr, m.rn.ptr, 0u64, d.w as i32, 1i32, d.eps, 0i32);
-                k.mvb(&[SOp::q8(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
-                go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32);
+                k.mvb(&[SOp::mat(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
+                go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32, 1i32);
                 k.hc_mix(&m.lw.attn, s.hyper.ptr, 1)?;
                 if let Mix::Qsa(a) = &mut m.lw.mix {
                     let grown = k.qsa(a, maskb, cell, 1)?;
@@ -3941,14 +4661,14 @@ impl Seg {
                 let cell = pos - 1 + j;
                 emb.iter_mut().for_each(|v| *v = 0.0);
                 embed(tok, &mut emb);
-                k.put(s.emb.ptr, &emb)?;
+                k.put_rows(s.emb.ptr, &emb)?;
                 let src = if j == 0 { m.r_last.ptr } else { s.hyper.ptr };
                 // e = fc_e(rms(embed) (1 + w_e)); h = fc_h per stream of rms(R) (1 + w_h); R' = h + e
                 go!(c, q.grms, (1u32, 1), 256; s.emb.ptr, m.enorm.ptr, m.en.ptr, 0u64, d.h as i32, 1i32, d.eps, 0i32);
-                k.mvb(&[SOp::q8(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
+                k.mvb(&[SOp::mat(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
                 go!(c, q.grms, (1u32, 1), 256; src, m.hnorm.ptr, m.rn.ptr, 0u64, d.w as i32, 1i32, d.eps, 0i32);
-                k.mvb(&[SOp::q8(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
-                go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32);
+                k.mvb(&[SOp::mat(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
+                go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32, 1i32);
                 // the layer, one row at the cell's position
                 k.hc_mix(&m.lw.attn, s.hyper.ptr, 1)?;
                 if let Mix::Qsa(a) = &mut m.lw.mix {
@@ -3964,6 +4684,11 @@ impl Seg {
                 tok = ids.first().copied().unwrap_or(0);
                 out.push(tok);
             }
+        }
+        if kmax > 0 {
+            // the first cell wrote the entry of `pos - 1` from `r_last` and the token sampled after it: the one a
+            // fill would write there, so the settle after this round starts its fill at `pos`
+            m.filled = m.filled.max(pos);
         }
         if let (Some(p), Some((acc, steps))) = (&k.prof, saved_prof) {
             let mut p = p.lock().unwrap();
@@ -4004,6 +4729,10 @@ impl Seg {
         arena.admitted = 0;
         arena.evicted = 0;
         arena.stage_ms = 0.0;
+        // a backbone held whole (`Seg::new` loads it when it fits) leaves no expert outside the arena to pin
+        if arena.holds_main() {
+            return Ok(n);
+        }
         // `CMF_QWEN_CUDA_REG=1`: the experts outside the prefilled arena (the ones it keeps
         // missing) get their file pages pinned, up to `CMF_QWEN_CUDA_REG_MB` (default: all of them).
         // Unset, they are pinned when the RAM holds them beside the n-gram table with 8 GB to spare (a prompt's
@@ -4159,8 +4888,12 @@ impl Seg {
         self.arena.hist_on = true;
         self.arena.masked = false;
         self.arena.prot.iter_mut().for_each(|p| *p = false);
+        if let Some(t) = &mut self.teacher {
+            t.moved(0);
+        }
         if let Some(m) = &mut self.mtp {
             m.r_pos = None;
+            m.filled = 0;
             if let Mix::Qsa(a) = &m.lw.mix {
                 for (b, bytes) in [(&a.keys, a.keys.bytes), (&a.vals, a.vals.bytes), (&a.ikraw, a.ikraw.bytes), (&a.bkey, a.bkey.bytes)] {
                     go!(k.c, k.q.zero, (blocks(bytes / 4), 1), 256; b.ptr, (bytes / 4) as u64);
@@ -4306,6 +5039,15 @@ impl Dev {
         self.last().has_mtp()
     }
 
+    /// The token ids of the passes to come, from position `pos0`, for the teacher dump (`Teacher`,
+    /// `CMF_QWEN_TEACHER_DUMP`): a pass that stands dumps its rows when its positions are among them. Empty `ids`
+    /// clear them. Nothing when the dump is off.
+    pub(crate) fn teacher_ids(&mut self, pos0: usize, ids: &[u32]) {
+        if let Some(t) = self.last_mut().teacher.as_mut() {
+            t.feed(pos0, ids);
+        }
+    }
+
     /// The prompt has run: refill every card's arena with what this request needs of its layers (see
     /// [`Seg::retarget`]; `pack` is `[layer][expert]` over the whole model, `max_swap` shared by the cards'
     /// layer counts). Returns (out, in).
@@ -4391,7 +5133,7 @@ impl Dev {
             seg.want_trace = *want_trace;
             let input = match prev {
                 None => In::Emb(emb),
-                Some((from, ptr, ev, n)) => In::Peer { from, ptr, ev: Some(ev), n },
+                Some((from, ptr, ev, n)) => In::Peer { from, ptr, ev: Some(ev), n, emb },
             };
             let own = |li: usize| ple(li + lo);
             let o = if i + 1 == ns { out.take().unwrap_or(Out::None) } else { Out::Pipe };
@@ -4467,7 +5209,7 @@ impl Dev {
                             let input = match (src, &up) {
                                 (Some((from, ptr)), Some((ready, _))) => {
                                     ready.recv().map_err(|_| "qwen4 cuda: the card before stopped".to_string())?;
-                                    In::Peer { from, ptr, ev: None, n }
+                                    In::Peer { from, ptr, ev: None, n, emb: &part.emb }
                                 }
                                 _ => In::Emb(&part.emb),
                             };
@@ -4659,13 +5401,64 @@ impl Core {
         unsafe { self.c.gemm(true, false, rows, n, cols, 1.0, w, cols, x, cols, 0.0, out, rows, mode) }
     }
 
-    /// The projection as a dense plane in the GEMM operand type. A q8 weight
-    /// is expanded into the one scratch plane (valid until the next q8 one).
+    /// `out [n][rows]` (f32) = `x [n][cols]` times a small plane's transpose, by cuBLAS in f32. An f16 plane is
+    /// widened into the scratch plane in column order first: the values its f32 plane held, so the GEMM is the same.
+    /// That widening is the price of the f16 plane outside the small path (a prompt's chunk, a copy frame's window
+    /// over eight rows): one more launch a plane, its f16 bytes read and f32 bytes written, about 1 MB more traffic
+    /// a 257 x 2048 router than the f32 plane's GEMM alone. `Build::small_plane` keeps planes the small path would
+    /// not read in f16 as f32, so a decode never pays it.
+    fn gemm_small(&self, p: &SmallPlane, x: u64, n: usize, out: u64) -> Res<()> {
+        let w = if p.half {
+            let elems = p.rows * p.cols;
+            if elems * 4 > self.s.wq.bytes {
+                return Err(format!("qwen4 cuda: the scratch plane cannot hold a {}x{} plane in f32", p.rows, p.cols));
+            }
+            // a thread per 16-byte word, a row per grid row (`small_plane` keeps rows under 65536)
+            go!(self.c, self.q.h16_f32, (blocks(p.cols / 8), p.rows as u32), 256;
+                p.buf.ptr, self.s.wq.ptr, p.rows as i32, p.cols as i32);
+            self.s.wq.ptr
+        } else {
+            p.buf.ptr
+        };
+        self.gemm_w(w, p.rows, p.cols, x, n, out, Gemm::F32)
+    }
+
+    /// The softmax route of `n` token rows: of each row of `logits` (`r` apart) the top `topk` of its first `ne`,
+    /// their indices into `picks` and their renormalised weights into `wts`, picks lighter than `tail` of the
+    /// picked weight dropped, `mask` the table of allowed experts (0: all). The warp kernels where they cover the
+    /// shape (`route_warp`), four tokens a block; else `q4_route`, a block a token.
+    #[allow(clippy::too_many_arguments)]
+    fn route(&self, logits: u64, picks: u64, wts: u64, n: usize, ne: usize, r: usize, topk: usize, tail: f32, mask: u64) -> Res<()> {
+        let (c, q) = (self.c, self.q);
+        if route_warp(c.is_volta()) && (1..=32).contains(&topk) && topk <= ne && ne <= 1024 {
+            let f = if ne <= 256 {
+                q.route_w8
+            } else if ne <= 512 {
+                q.route_w16
+            } else {
+                q.route_w32
+            };
+            let per = n.clamp(1, 4);
+            go!(c, f, (n.div_ceil(per) as u32, 1), 32 * per;
+                logits, picks, wts, ne as i32, r as i32, topk as i32, tail, mask, n as i32);
+        } else {
+            go!(c, q.route, (n as u32, 1), 256; logits, picks, wts, ne as i32, r as i32, topk as i32, tail, mask);
+        }
+        Ok(())
+    }
+
+    /// The projection as a dense plane in the GEMM operand type. A q8 or q4tp
+    /// weight is expanded into the one scratch plane (valid until the next one).
     fn plane(&self, w: &DW, rows: usize, cols: usize) -> Res<u64> {
         match w {
             DW::Plane(b) => Ok(b.ptr),
             DW::Q8(m) => {
                 go!(self.c, self.q.expand_q8, (blocks(rows * cols / 4), 1), 256;
+                    m.w.ptr, m.aux0(), m.aux1(), self.s.wq.ptr, rows as i32, cols as i32, self.hi);
+                Ok(self.s.wq.ptr)
+            }
+            DW::Q4(m) => {
+                go!(self.c, self.q.expand_q4t, (blocks(rows * cols / 8), 1), 256;
                     m.w.ptr, m.aux0(), m.aux1(), self.s.wq.ptr, rows as i32, cols as i32, self.hi);
                 Ok(self.s.wq.ptr)
             }
@@ -4733,6 +5526,42 @@ impl Core {
         unsafe { cu::memcpy_htod_async(dst, src, self.c.stream) }.map_err(derr)
     }
 
+    /// `put` of a step's host rows through the page-locked ring (`UpPin`): the copy joins the stream without
+    /// waiting for the kernels before it. Rows wider than a slot go the pageable way.
+    fn put_rows(&self, dst: u64, src: &[f32]) -> Res<()> {
+        let Some(up) = self.up.as_ref().filter(|u| src.len() * 4 <= u.slot) else {
+            return self.put(dst, src);
+        };
+        let i = up.next.fetch_add(1, Ordering::Relaxed) % UP_SLOTS;
+        // the slot's last copy has left it (a step or more ago: this is a wait in name only)
+        unsafe { cu::event::synchronize(up.ev[i]) }.map_err(derr)?;
+        // SAFETY: slot `i` is `slot` bytes inside the block, no copy reads it now, and the caller holds the card
+        let p = unsafe { std::slice::from_raw_parts_mut(up.pin.ptr.add(i * up.slot) as *mut f32, src.len()) };
+        p.copy_from_slice(src);
+        unsafe { cu::memcpy_htod_async(dst, &*p, self.c.stream) }.map_err(derr)?;
+        unsafe { cu::event::record(up.ev[i], self.c.stream) }.map_err(derr)
+    }
+
+    /// The `vocab` logits at `src` into `logits`, through the page-locked `pin` when there is one.
+    fn logits_out(&self, src: u64, logits: &mut Vec<f32>, pin: Option<&Pinned>) -> Res<()> {
+        let (v, c) = (self.d.vocab, self.c);
+        logits.clear();
+        match pin.filter(|p| p.len >= v * 4) {
+            Some(p) => {
+                let dst = unsafe { std::slice::from_raw_parts_mut(p.ptr as *mut f32, v) };
+                unsafe { cu::memcpy_dtoh_async(dst, src, c.stream) }.map_err(derr)?;
+                c.sync()?;
+                logits.extend_from_slice(dst);
+            }
+            None => {
+                logits.resize(v, 0.0);
+                unsafe { cu::memcpy_dtoh_async(logits.as_mut_slice(), src, c.stream) }.map_err(derr)?;
+                c.sync()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `n` token rows go the small path.
     fn small(&self, n: usize) -> bool {
         self.small && n <= SMALL_ROWS
@@ -4748,16 +5577,28 @@ impl Core {
     /// `mvb`; with `exact` (the vocabulary head) the f32 dot even in the fast precision.
     fn mvb_x(&self, ops: &[SOp], x: u64, xstride: usize, cols: usize, n: usize, exact: bool) -> Res<()> {
         let sm = &self.q.sm;
-        let use_q = !exact && mv_int8();
-        let (fam, fam512) = if use_q { (&sm.mvq, &sm.mvq512) } else { (&sm.mvb, &sm.mv512) };
+        // a q4tp matrix in the launch: the kernels that take kind 13, all in f32
+        let q4 = ops.iter().any(|o| o.kind == 13);
+        let use_q = !exact && !q4 && mv_int8();
+        let (fam, fam512) = if q4 {
+            (&sm.mvt, &sm.mvt512)
+        } else if use_q {
+            (&sm.mvq, &sm.mvq512)
+        } else {
+            (&sm.mvb, &sm.mv512)
+        };
         let all_q8 = ops.iter().all(|o| o.kind == 7);
         let per = if self.c.is_volta() && use_q && cols.is_multiple_of(16) {
             let qbytes = (cols >> 4) * 8 * 4;
             if all_q8 { qbytes } else { qbytes.max(cols * 4) }
+        } else if q4 {
+            mv_row_bytes(cols).max(mvt_row_bytes(cols))
         } else {
             mv_row_bytes(cols)
         };
-        let cap = (sm.mvb_max / per).min(SMALL_ROWS);
+        // kind 13 keeps its block's row ladders after the staged inputs
+        let lad_max = if q4 { MV_RPB_MAX * MT_LAD * 4 } else { 0 };
+        let cap = (sm.mvb_max.saturating_sub(lad_max) / per).min(SMALL_ROWS);
         if cap == 0 || ops.is_empty() || ops.len() > 5 {
             return Err(format!("qwen4 cuda: a small matvec of {} jobs over {cols} columns", ops.len()));
         }
@@ -4772,9 +5613,12 @@ impl Core {
             // the kernels of many rows hold too many registers for 512 threads
             let wide = big && fam512[nb - 1];
             let threads = if wide { 512u32 } else { 256 };
-            let mut blk = 0u32;
+            let (mut blk, mut lad) = (0u32, 0usize);
             for (j, o) in jobs.iter_mut().zip(ops) {
-                let rpb = if wide { (o.rows / 128).next_multiple_of(16).clamp(16, 80) } else { rows_per_block(o.rows) };
+                let rpb = if wide { (o.rows / 128).next_multiple_of(16).clamp(16, MV_RPB_MAX) } else { rows_per_block(o.rows) };
+                if o.kind == 13 {
+                    lad = lad.max(rpb * MT_LAD * 4);
+                }
                 *j = MvJob {
                     w: o.w,
                     aux0: o.aux0,
@@ -4795,7 +5639,7 @@ impl Core {
                     fam[nb - 1],
                     (blk, 1),
                     threads,
-                    nb * per,
+                    nb * per + lad,
                     kargs!(j0, j1, j2, j3, j4, ops.len() as i32, xp, xstride as i32, cols as i32),
                 )
             }?;
@@ -4826,6 +5670,10 @@ impl Core {
             go!(self.c, self.q.grms, ((n * d.hc) as u32, 1), 256;
                 hyper, hc.norm.ptr, s.normed.ptr, s.normed_h.ptr, d.h as i32, d.hc as i32, d.eps, self.hi);
         }
+        let (di, up) = match &hc.w {
+            HcW::Plane { di, up } => (di, up),
+            HcW::Q8 { down, up, inj } => return self.hc_mix_q8(hc, down, up, inj.as_ref(), n),
+        };
         if self.small(n) {
             // two launches, the low-rank values kept in f32: the down rows by
             // column chunks, then their sums and the fold
@@ -4843,25 +5691,38 @@ impl Core {
                 && n * hc.r <= s.low.bytes / 4
                 && nch * n * hc.r * 4 <= s.hcp.bytes;
             if fits {
+                // the down rows on a grid of one wave (`hc_wave`), or a warp a row
+                let need = hc.r.div_ceil(t.di_t / 32);
+                let (fd, gd) = if hc_wave() {
+                    (sm.hc_dw[n - 1], self.wave_groups(sm.hc_dw[n - 1], t.di_t, dsh, need, nch))
+                } else {
+                    (sm.hc_di[n - 1], need)
+                };
                 unsafe {
                     self.c.launch(
-                        sm.hc_di[n - 1],
-                        (hc.r.div_ceil(t.di_t / 32) as u32, nch as u32),
+                        fd,
+                        (gd as u32, nch as u32),
                         t.di_t as u32,
                         dsh,
-                        kargs!(hc.di.ptr, s.normed.ptr, s.hcp.ptr, hc.r as i32, d.w as i32, cw as i32, self.hi, s.low.ptr, s.iw.ptr, s.tick.ptr, hc.lr as i32, d.hc as i32),
+                        kargs!(di.ptr, s.normed.ptr, s.hcp.ptr, hc.r as i32, d.w as i32, cw as i32, self.hi, s.low.ptr, s.iw.ptr, s.tick.ptr, hc.lr as i32, d.hc as i32),
                     )
                 }?;
                 let nl = hc.lr / per;
                 if d.hc == 4 && nl <= 48 && !std::env::var("CMF_QWEN_HC_UP4").is_ok_and(|v| v.trim() == "0") {
+                    let need = d.h.div_ceil(t.up_t / 32);
+                    let (fu, gu) = if hc_wave() {
+                        (sm.hc_uw4[n - 1], self.wave_blocks(sm.hc_uw4[n - 1], t.up_t, ush, need))
+                    } else {
+                        (sm.hc_up4[n - 1], need)
+                    };
                     unsafe {
                         self.c.launch(
-                            sm.hc_up4[n - 1],
-                            (d.h.div_ceil(t.up_t / 32) as u32, 1),
+                            fu,
+                            (gu as u32, 1),
                             t.up_t as u32,
                             ush,
                             kargs!(
-                                hc.up.ptr,
+                                up.ptr,
                                 s.low.ptr,
                                 s.normed.ptr,
                                 s.folded.ptr,
@@ -4882,7 +5743,7 @@ impl Core {
                         t.up_t as u32,
                         ush,
                         kargs!(
-                            hc.up.ptr,
+                            up.ptr,
                             s.low.ptr,
                             s.iw.ptr,
                             s.normed.ptr,
@@ -4900,10 +5761,129 @@ impl Core {
                 return Ok(());
             }
         }
-        self.gemm_w(hc.di.ptr, hc.r, d.w, s.normed_h.ptr, n, s.low.ptr, self.gw)?;
+        self.gemm_w(di.ptr, hc.r, d.w, s.normed_h.ptr, n, s.low.ptr, self.gw)?;
         go!(self.c, self.q.hc_low, (blocks(n * hc.r), 1), 256;
             s.low.ptr, s.lowh.ptr, s.iw.ptr, n as i32, hc.r as i32, hc.lr as i32, d.hc as f32, self.hi);
-        self.gemm_w(hc.up.ptr, d.w, hc.lr, s.lowh.ptr, n, s.mix.ptr, self.gw)?;
+        self.gemm_w(up.ptr, d.w, hc.lr, s.lowh.ptr, n, s.mix.ptr, self.gw)?;
+        go!(self.c, self.q.hc_fold, (blocks(n * d.h), 1), 256;
+            s.mix.ptr, s.normed.ptr, s.folded.ptr, s.folded_h.ptr, n as i32, d.h as i32, d.hc as i32, self.hi);
+        Ok(())
+    }
+
+    /// The row groups of a wave launch of a down kernel (`hc_wave`): as many as make `nch` column chunks of blocks of
+    /// `f` (`threads` each, `smem` bytes of shared memory) the card holds at once, at most `need` (a warp a row: more
+    /// would leave warps idle) and the words of the tick buffer; `need` when the driver cannot say.
+    fn wave_groups(&self, f: cs::CUfunction, threads: usize, smem: usize, need: usize, nch: usize) -> usize {
+        let held = blocks_per_sm(f, threads, smem) * self.q.sm.sms;
+        let g = if held == 0 { need } else { (held / nch).min(need) };
+        g.min(self.s.tick.bytes / 4).max(1)
+    }
+
+    /// The blocks of a wave launch of an up kernel (`hc_wave`): `need` (a warp a d) when the card holds them all at
+    /// once, else as many as it holds, each taking an even share of the d.
+    fn wave_blocks(&self, f: cs::CUfunction, threads: usize, smem: usize, need: usize) -> usize {
+        let held = blocks_per_sm(f, threads, smem) * self.q.sm.sms;
+        if held == 0 { need } else { need.min(held).max(1) }
+    }
+
+    /// The mix on q8 rows (`CMF_QWEN_HC_Q8=1`), after the norm: up to `SMALL_ROWS` rows in two launches
+    /// (`q4_hc_dq*`, then the four-stream fold `q4_hc_uq4_*`; the head's mix, which has no inject rows, too). A
+    /// prompt chunk, or a shape those kernels refuse, expands the rows into the scratch plane (the inject rows
+    /// copied after the down rows) for the GEMMs.
+    fn hc_mix_q8(&self, hc: &Hc, down: &DevMat, up: &DevMat, inj: Option<&Buf>, n: usize) -> Res<()> {
+        let (d, s) = (&self.d, &self.s);
+        if self.small(n)
+            && let (Some(dq), Some(uq4)) = (&self.q.sm.hc_dq, &self.q.sm.hc_uq4)
+        {
+            let (sm, t) = (&self.q.sm, &self.tune);
+            let cw = hcq_cw(t).min(d.w);
+            let nch = d.w.div_ceil(cw);
+            let nl = hc.lr / 16;
+            let (dsh, ush) = (n * 16 * ((cw / 16) | 1) * 4, n * 16 * (nl | 1) * 4);
+            let fits = d.w.is_multiple_of(16)
+                && cw.is_multiple_of(16)
+                && hc.lr.is_multiple_of(16)
+                && (hc.r == hc.lr + d.hc || hc.r == hc.lr)
+                && inj.is_some() == (hc.r > hc.lr)
+                && d.hc == 4
+                && nl <= 48
+                && dsh.max(ush) <= sm.hcq_max
+                && nch <= 32
+                && hc.r.div_ceil(t.di_t / 32) <= s.tick.bytes / 4
+                && n * hc.r <= s.low.bytes / 4
+                && nch * n * hc.r * 4 <= s.hcp.bytes;
+            if fits {
+                let ip = inj.map_or(0u64, |b| b.ptr);
+                // the down rows and the fold on grids of one wave (`hc_wave`), or a warp a row (a d)
+                let (need_d, need_u) = (hc.r.div_ceil(t.di_t / 32), d.h.div_ceil(t.up_t / 32));
+                let ((fd, gd), (fu, gu)) = match (&sm.hc_dqw, &sm.hc_uqw4) {
+                    (Some(dw), Some(uw)) if hc_wave() => (
+                        (dw[n - 1], self.wave_groups(dw[n - 1], t.di_t, dsh, need_d, nch)),
+                        (uw[n - 1], self.wave_blocks(uw[n - 1], t.up_t, ush, need_u)),
+                    ),
+                    _ => ((dq[n - 1], need_d), (uq4[n - 1], need_u)),
+                };
+                unsafe {
+                    self.c.launch(
+                        fd,
+                        (gd as u32, nch as u32),
+                        t.di_t as u32,
+                        dsh,
+                        kargs!(
+                            down.w.ptr,
+                            down.aux0(),
+                            down.aux1(),
+                            ip,
+                            s.normed.ptr,
+                            s.hcp.ptr,
+                            hc.r as i32,
+                            hc.lr as i32,
+                            d.w as i32,
+                            cw as i32,
+                            self.hi,
+                            s.low.ptr,
+                            s.iw.ptr,
+                            s.tick.ptr,
+                            d.hc as i32
+                        ),
+                    )
+                }?;
+                unsafe {
+                    self.c.launch(
+                        fu,
+                        (gu as u32, 1),
+                        t.up_t as u32,
+                        ush,
+                        kargs!(
+                            up.w.ptr,
+                            up.aux0(),
+                            up.aux1(),
+                            s.low.ptr,
+                            s.normed.ptr,
+                            s.folded.ptr,
+                            s.folded_h.ptr,
+                            d.h as i32,
+                            hc.lr as i32,
+                            hc.r as i32,
+                            self.hi
+                        ),
+                    )
+                }?;
+                return Ok(());
+            }
+        }
+        let wd = self.plane_q8(down)?;
+        if let Some(b) = inj {
+            let es = self.es;
+            unsafe { cu::memcpy_dtod_async(wd + (hc.lr * d.w * es) as u64, b.ptr, (hc.r - hc.lr) * d.w * es, self.c.stream) }
+                .map_err(derr)?;
+        }
+        self.gemm_w(wd, hc.r, d.w, s.normed_h.ptr, n, s.low.ptr, self.gw)?;
+        go!(self.c, self.q.hc_low, (blocks(n * hc.r), 1), 256;
+            s.low.ptr, s.lowh.ptr, s.iw.ptr, n as i32, hc.r as i32, hc.lr as i32, d.hc as f32, self.hi);
+        // the up rows overwrite the plane only after the down GEMM read it (one stream)
+        let wu = self.plane_q8(up)?;
+        self.gemm_w(wu, d.w, hc.lr, s.lowh.ptr, n, s.mix.ptr, self.gw)?;
         go!(self.c, self.q.hc_fold, (blocks(n * d.h), 1), 256;
             s.mix.ptr, s.normed.ptr, s.folded.ptr, s.folded_h.ptr, n as i32, d.h as i32, d.hc as i32, self.hi);
         Ok(())
@@ -4957,15 +5937,15 @@ impl Core {
         let small = self.small(n);
         let tape = hold && n <= self.tape;
         let (s1, mix, gb) = if tape { (g.t_s1.ptr, g.t_mix.ptr, g.t_gb.ptr) } else { (s.s1.ptr, s.mix.ptr, s.gb.ptr) };
-        if small && let (Some(mq), Some(mz)) = (g.qkv.q8(), g.z.q8()) {
-            let ops = [SOp::q8(mq, s1), SOp::q8(mz, s.z.ptr), SOp::f32(g.ab.ptr, 2 * d.nv, s.ab.ptr)];
+        if small && let (Some(mq), Some(mz)) = (g.qkv.mv(), g.z.mv()) {
+            let ops = [SOp::mat(mq, s1), SOp::mat(mz, s.z.ptr), SOp::small(&g.ab, s.ab.ptr)];
             self.mvb(&ops, s.folded.ptr, d.h, d.h, n)?;
         } else {
             let w = self.plane(&g.qkv, d.c_dim, d.h)?;
             self.gemm_w(w, d.c_dim, d.h, s.folded_h.ptr, n, s1, self.gw)?;
             let w = self.plane(&g.z, vd, d.h)?;
             self.gemm_w(w, vd, d.h, s.folded_h.ptr, n, s.z.ptr, self.gw)?;
-            self.gemm_w(g.ab.ptr, 2 * d.nv, d.h, s.folded.ptr, n, s.ab.ptr, Gemm::F32)?;
+            self.gemm_small(&g.ab, s.folded.ptr, n, s.ab.ptr)?;
         }
         if c.is_volta() && prec().0 == Gemm::Half && def_value("F64OPS") != Some(1) && n <= 8 && d.c_dim.is_multiple_of(128) && d.dk == 128 && d.nv <= 128 {
             go!(c, q.gdn_pre, ((n * (d.c_dim / 128)) as u32, 1), 128;
@@ -4984,31 +5964,24 @@ impl Core {
                 s.ab.ptr, g.a_log.ptr, g.dt_bias.ptr, gb, n as i32, d.nv as i32);
         }
         scan(c, q, d, mix, gb, g.s.ptr, g.s2.ptr, s.qo.ptr, n)?;
-        if hold {
-            g.dirty = true;
-        } else {
-            std::mem::swap(&mut g.s, &mut g.s2);
-            if d.kk > 1 {
-                std::mem::swap(&mut g.ring, &mut g.ring2);
-            }
-        }
+        gdn_moved(g, d, hold);
         // the small path keeps the gated output in f32
-        let direct = if small { g.out.q8() } else { None };
+        let direct = if small { g.out.mv() } else { None };
         let oh = if direct.is_some() { 0i32 } else { self.hi };
         go!(c, q.gdn_out, ((n * d.nv) as u32, 1), 128;
             s.qo.ptr, s.z.ptr, g.norm.ptr, s.ofh.ptr, d.dv as i32, d.gdn_eps, oh);
         if let Some(m) = direct {
-            return self.mvb(&[SOp::q8(m, s.blk.ptr)], s.ofh.ptr, vd, vd, n);
+            return self.mvb(&[SOp::mat(m, s.blk.ptr)], s.ofh.ptr, vd, vd, n);
         }
         let w = self.plane(&g.out, d.h, vd)?;
         self.gemm_w(w, d.h, vd, s.ofh.ptr, n, s.blk.ptr, self.gw)
     }
 
-    /// Sparse attention over `n` tokens at `pos0..`: `blk` = the mixer's
-    /// output. Returns the bytes its state grew by.
-    fn qsa(&self, a: &mut QsaW, maskb: &mut Buf, pos0: usize, n: usize) -> Res<u64> {
-        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
-        let (kv, qi, es) = (d.kvh * d.hd, d.ih * d.idim, self.es);
+    /// Room in the attention state of `a` for the positions below `pos0 + n`: the buffers grow (by half at
+    /// least, to whole blocks) and keep the cells before `pos0`. Returns the bytes they grew by.
+    fn qsa_room(&self, a: &mut QsaW, pos0: usize, n: usize) -> Res<u64> {
+        let (d, c, q) = (&self.d, self.c, self.q);
+        let kv = d.kvh * d.hd;
         let mut grown = 0u64;
         if pos0 + n > a.cap {
             let cap = (pos0 + n).max(a.cap + a.cap / 2).next_multiple_of(d.cr);
@@ -5033,19 +6006,75 @@ impl Core {
             regrow(&mut a.bkey, (cap / d.cr + 1) * d.idim * 4, (kept / d.cr) * d.idim * 4)?;
             a.cap = cap;
         }
+        Ok(grown)
+    }
+
+    /// The key rows of `n` tokens at `pos0..` (normed and rotated) from their raw projections in `kraw`.
+    fn qsa_key_rows(&self, a: &QsaW, pos0: usize, n: usize) -> Res<()> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        let kv = d.kvh * d.hd;
+        go!(c, q.norm_rope, ((n * d.kvh) as u32, 1), d.hd.next_power_of_two() as u32;
+            s.kraw.ptr, a.keys.ptr + (pos0 * kv * 4) as u64, a.k_norm.ptr, self.invf.ptr, d.kvh as i32, d.hd as i32,
+            kv as u64, d.hd as u64, kv as u64, d.hd as u64, d.kvh as i32, 0u64,
+            d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps);
+        Ok(())
+    }
+
+    /// The indexer's keys of the blocks the positions `pos0..pos0 + n` complete: the mean of a block's raw keys.
+    fn qsa_block_keys(&self, a: &QsaW, pos0: usize, n: usize) -> Res<()> {
+        let (d, c, q) = (&self.d, self.c, self.q);
+        let (b0, b1) = (pos0 / d.cr, (pos0 + n) / d.cr);
+        if b1 > b0 {
+            go!(c, q.norm_rope, ((b1 - b0) as u32, 1), d.idim.next_power_of_two() as u32;
+                a.ikraw.ptr + (b0 * d.cr * d.idim * 4) as u64, a.bkey.ptr + (b0 * d.idim * 4) as u64, a.ik_norm.ptr,
+                self.invf.ptr, 1i32, d.idim as i32, d.idim as u64, 0u64, d.idim as u64, d.idim as u64, 1i32, 0u64,
+                d.rot as i32, d.nfreq as i32, (b0 * d.cr) as i32, d.cr as i32, d.cr as i32, d.eps);
+        }
+        Ok(())
+    }
+
+    /// The attention state's rows alone of `n` tokens at `pos0..`, from `folded` (and `folded_h`): the keys, the
+    /// values, the raw index keys and the keys of the blocks they complete. What `qsa` leaves for the queries after
+    /// it, without the pass's own queries, indexer, scores or output: the MTP head's fill (`Core::mtp_keep`) writes
+    /// its cache with it. Returns the bytes the state grew by.
+    fn qsa_kv(&self, a: &mut QsaW, pos0: usize, n: usize) -> Res<u64> {
+        let (d, s) = (&self.d, &self.s);
+        let (kv, qi, es) = (d.kvh * d.hd, d.ih * d.idim, self.es);
+        let grown = self.qsa_room(a, pos0, n)?;
+        let (vals, ikraw) = (a.vals.ptr + (pos0 * kv * 4) as u64, a.ikraw.ptr + (pos0 * d.idim * 4) as u64);
+        if self.small(n)
+            && let (Some(mk), Some(mv), Some(mi)) = (a.k.mv(), a.v.mv(), a.iqk.mv())
+        {
+            // the three in one launch; of the indexer's matrix its key rows alone
+            let ops = [SOp::mat(mk, s.kraw.ptr), SOp::mat(mv, vals), SOp::rows_of(mi, qi, d.idim, ikraw)];
+            self.mvb(&ops, s.folded.ptr, d.h, d.h, n)?;
+        } else {
+            let w = self.plane(&a.k, kv, d.h)?;
+            self.gemm_w(w, kv, d.h, s.folded_h.ptr, n, s.kraw.ptr, self.gw)?;
+            let w = self.plane(&a.v, kv, d.h)?;
+            self.gemm_w(w, kv, d.h, s.folded_h.ptr, n, vals, self.gw)?;
+            let w = self.plane(&a.iqk, qi + d.idim, d.h)?;
+            self.gemm_w(w + (qi * d.h * es) as u64, d.idim, d.h, s.folded_h.ptr, n, ikraw, self.gw)?;
+        }
+        self.qsa_key_rows(a, pos0, n)?;
+        self.qsa_block_keys(a, pos0, n)?;
+        Ok(grown)
+    }
+
+    /// Sparse attention over `n` tokens at `pos0..`: `blk` = the mixer's
+    /// output. Returns the bytes its state grew by.
+    fn qsa(&self, a: &mut QsaW, maskb: &mut Buf, pos0: usize, n: usize) -> Res<u64> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        let (kv, qi, es) = (d.kvh * d.hd, d.ih * d.idim, self.es);
+        let mut grown = self.qsa_room(a, pos0, n)?;
         // projections: s1 = [q | gate] per head (kept until the merge)
         let small = self.small(n);
-        if small && let (Some(mq), Some(mk), Some(mv), Some(mi)) = (a.q.q8(), a.k.q8(), a.v.q8(), a.iqk.q8()) {
+        if small && let (Some(mq), Some(mk), Some(mv), Some(mi)) = (a.q.mv(), a.k.mv(), a.v.mv(), a.iqk.mv()) {
             // all five in one launch; the indexer's matrix is two jobs: its
             // query rows, then its key rows
-            let iq = SOp { rows: qi, ..SOp::q8(mi, s.mix.ptr) };
-            let ik = SOp {
-                w: mi.w.ptr + (qi * d.h) as u64,
-                aux0: mi.aux0() + (qi * 4) as u64,
-                rows: d.idim,
-                ..SOp::q8(mi, a.ikraw.ptr + (pos0 * d.idim * 4) as u64)
-            };
-            let ops = [SOp::q8(mq, s.s1.ptr), SOp::q8(mk, s.kraw.ptr), SOp::q8(mv, a.vals.ptr + (pos0 * kv * 4) as u64), iq, ik];
+            let iq = SOp::rows_of(mi, 0, qi, s.mix.ptr);
+            let ik = SOp::rows_of(mi, qi, d.idim, a.ikraw.ptr + (pos0 * d.idim * 4) as u64);
+            let ops = [SOp::mat(mq, s.s1.ptr), SOp::mat(mk, s.kraw.ptr), SOp::mat(mv, a.vals.ptr + (pos0 * kv * 4) as u64), iq, ik];
             self.mvb(&ops, s.folded.ptr, d.h, d.h, n)?;
         } else {
             let w = self.plane(&a.q, d.nh * 2 * d.hd, d.h)?;
@@ -5065,23 +6094,14 @@ impl Core {
             (d.nh * 2 * d.hd) as u64, (2 * d.hd) as u64, (d.groups * d.hd) as u64, d.hd as u64, d.groups as i32,
             (n * d.groups * d.hd) as u64, d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps);
         // key heads -> the key rows of these positions
-        go!(c, q.norm_rope, ((n * d.kvh) as u32, 1), bq;
-            s.kraw.ptr, a.keys.ptr + (pos0 * kv * 4) as u64, a.k_norm.ptr, self.invf.ptr, d.kvh as i32, d.hd as i32,
-            kv as u64, d.hd as u64, kv as u64, d.hd as u64, d.kvh as i32, 0u64,
-            d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps);
+        self.qsa_key_rows(a, pos0, n)?;
         // indexer queries
         go!(c, q.norm_rope, ((n * d.ih) as u32, 1), bi;
             s.mix.ptr, s.iq.ptr, a.iq_norm.ptr, self.invf.ptr, d.ih as i32, d.idim as i32,
             qi as u64, d.idim as u64, qi as u64, d.idim as u64, d.ih as i32, 0u64,
             d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps);
-        // keys of the blocks this chunk completes: the mean of a block's raw keys
-        let (b0, b1) = (pos0 / d.cr, (pos0 + n) / d.cr);
-        if b1 > b0 {
-            go!(c, q.norm_rope, ((b1 - b0) as u32, 1), bi;
-                a.ikraw.ptr + (b0 * d.cr * d.idim * 4) as u64, a.bkey.ptr + (b0 * d.idim * 4) as u64, a.ik_norm.ptr,
-                self.invf.ptr, 1i32, d.idim as i32, d.idim as u64, 0u64, d.idim as u64, d.idim as u64, 1i32, 0u64,
-                d.rot as i32, d.nfreq as i32, (b0 * d.cr) as i32, d.cr as i32, d.cr as i32, d.eps);
-        }
+        // keys of the blocks this chunk completes
+        self.qsa_block_keys(a, pos0, n)?;
         // the indexer, for the tokens that see more complete blocks than the
         // budget keeps (every pass before the score passes: both use `sbuf`)
         let t_act0 = ((d.keep + 1) * d.cr - 1).saturating_sub(pos0);
@@ -5222,12 +6242,12 @@ impl Core {
                 t0 += r;
             }
         }
-        let direct = if small { a.o.q8() } else { None };
+        let direct = if small { a.o.mv() } else { None };
         let oh = if direct.is_some() { 0i32 } else { self.hi };
         go!(c, q.qsa_merge, (blocks(n * d.nh * d.hd), 1), 256;
             s.qo.ptr, s.s1.ptr, s.ofh.ptr, n as i32, d.nh as i32, d.groups as i32, d.hd as i32, oh);
         if let Some(m) = direct {
-            self.mvb(&[SOp::q8(m, s.blk.ptr)], s.ofh.ptr, d.nh * d.hd, d.nh * d.hd, n)?;
+            self.mvb(&[SOp::mat(m, s.blk.ptr)], s.ofh.ptr, d.nh * d.hd, d.nh * d.hd, n)?;
             return Ok(grown);
         }
         let w = self.plane(&a.o, d.h, d.nh * d.hd)?;
@@ -5246,16 +6266,32 @@ impl Core {
         for r in rows {
             flat.extend_from_slice(r);
         }
-        self.put(s.ple_in.ptr, &flat)?;
-        go!(c, q.to_wt, (blocks(n * p.pin), 1), 256; s.ple_in.ptr, s.ple_h.ptr, (n * p.pin) as u64, self.hi);
-        let w = self.plane(&p.key, d.w, p.pin)?;
-        self.gemm_w(w, d.w, p.pin, s.ple_h.ptr, n, s.mix.ptr, self.gw)?;
+        self.put_rows(s.ple_in.ptr, &flat)?;
+        let mvb = match (p.key.q8(), p.value.q8()) {
+            (Some(mk), Some(mv))
+                if self.small(n) && ple_mvb() && p.pin.is_multiple_of(16) && (mk.rows, mk.cols, mv.rows, mv.cols) == (d.w, p.pin, d.h, p.pin) =>
+            {
+                Some((mk, mv))
+            }
+            _ => None,
+        };
+        if let Some((mk, mv)) = mvb {
+            // key and value in one small matvec, f32 from the int8 body: a decode step expanded both into a
+            // plane for a one-row GEMM (`CMF_QWEN_PLE_MVB=0` keeps that way)
+            self.mvb(&[SOp::q8(mk, s.mix.ptr), SOp::q8(mv, s.blk.ptr)], s.ple_in.ptr, p.pin, p.pin, n)?;
+        } else {
+            go!(c, q.to_wt, (blocks(n * p.pin), 1), 256; s.ple_in.ptr, s.ple_h.ptr, (n * p.pin) as u64, self.hi);
+            let w = self.plane(&p.key, d.w, p.pin)?;
+            self.gemm_w(w, d.w, p.pin, s.ple_h.ptr, n, s.mix.ptr, self.gw)?;
+        }
         go!(c, q.grms, ((n * d.hc) as u32, 1), 256;
             s.mix.ptr, p.norm_key.ptr, s.s1.ptr, 0u64, d.h as i32, d.hc as i32, d.eps, 0i32);
         go!(c, q.grms, ((n * d.hc) as u32, 1), 256;
             s.hyper.ptr, p.norm_query.ptr, s.normed.ptr, 0u64, d.h as i32, d.hc as i32, d.eps, 0i32);
-        let w = self.plane(&p.value, d.h, p.pin)?;
-        self.gemm_w(w, d.h, p.pin, s.ple_h.ptr, n, s.blk.ptr, self.gw)?;
+        if mvb.is_none() {
+            let w = self.plane(&p.value, d.h, p.pin)?;
+            self.gemm_w(w, d.h, p.pin, s.ple_h.ptr, n, s.blk.ptr, self.gw)?;
+        }
         // mix = the gated value per stream
         go!(c, q.ple_gate, ((n * d.hc) as u32, 1), 256; s.s1.ptr, s.normed.ptr, s.blk.ptr, s.mix.ptr, d.h as i32, d.hc as i32);
         let normed = if hold && n <= self.tape { p.t_normed.ptr } else { s.normed.ptr };
@@ -5309,20 +6345,22 @@ impl Core {
                 && n * kk * UNIT_ROWS * d.h * 4 <= s.d.bytes;
             if fits {
                 if small {
-                    self.mvb(&[SOp::f32(lw.router.ptr, lw.r, s.logits.ptr)], s.folded.ptr, d.h, d.h, n)?;
+                    self.mvb(&[SOp::small(&lw.router, s.logits.ptr)], s.folded.ptr, d.h, d.h, n)?;
                 } else {
-                    self.gemm_w(lw.router.ptr, lw.r, d.h, s.folded.ptr, n, s.logits.ptr, Gemm::F32)?;
+                    self.gemm_small(&lw.router, s.folded.ptr, n, s.logits.ptr)?;
                 }
                 let head = li >= arena.main_layers();
-                // the host computes the misses: the route stays whole and the host path runs, with no table
-                let cpu_on = small && cpu_experts() && (!head || arena.head_host) && d.gbits == 4 && !lw.has_tubes;
+                // the host computes the misses: the route stays whole and the host path runs, with no table (a
+                // backbone held whole has none: its route stays on the card)
+                let whole = !head && whole_route() && arena.whole();
+                let cpu_on = small && !whole && cpu_experts() && (!head || arena.head_host) && d.gbits == 4 && !lw.has_tubes;
                 if !cpu_on {
                     arena.land();
                 }
                 let tbl_p = if cpu_on { 0 } else { arena.tbl_ptr(c, li, topk, head)? };
                 // the route is masked by the table in the backbone's layers; the head routes over all its experts
                 let mask_p = if head { 0u64 } else { tbl_p };
-                go!(c, q.route, (n as u32, 1), 256; s.logits.ptr, s.picks.ptr, s.wts.ptr, lw.ne as i32, lw.r as i32, topk as i32, self.tail, mask_p);
+                self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, self.tail, mask_p)?;
                 let mut lean_saved: Option<Vec<f32>> = None;
                 if small && self.lean_on() && !lw.has_tubes && tbl_p != 0 && ur == UNIT_ROWS && lw.ne <= arena.tbl_stride {
                     // every pick is in the arena: the units are built on the card and nothing waits for the host
@@ -5353,6 +6391,7 @@ impl Core {
                             refs_at, s.d.ptr, s.wts.ptr, s.logits.ptr, s.blk.ptr,
                             n as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
                         if std::env::var_os("CMF_QWEN_LEAN_CHECK").is_none() {
+                            self.lean_hits.fetch_add(1, Ordering::Relaxed);
                             return self.lap(7);
                         }
                         // check mode: keep the lean result, the host path runs too and the two are compared
@@ -5590,9 +6629,9 @@ impl Core {
         let half = self.hi != 0;
         // f16 activations: scaled down before the down projection, back up in it
         let (inv, alpha) = if half { (1.0f32 / 16.0, 16.0f32) } else { (1.0f32, 1.0f32) };
-        self.gemm_w(lw.router.ptr, lw.r, d.h, s.folded.ptr, n, s.logits.ptr, Gemm::F32)?;
+        self.gemm_small(&lw.router, s.folded.ptr, n, s.logits.ptr)?;
         let allow_p = if hold && li < arena.main_layers() { arena.tbl_ptr(c, li, topk, false)? } else { 0u64 };
-        go!(c, q.route, (n as u32, 1), 256; s.logits.ptr, s.picks.ptr, s.wts.ptr, lw.ne as i32, lw.r as i32, topk as i32, 0.0f32, allow_p);
+        self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, 0.0, allow_p)?;
         let mut picks = vec![0i32; n * topk];
         unsafe { cu::memcpy_dtoh_async(&mut picks, s.picks.ptr, c.stream) }.map_err(derr)?;
         c.sync()?;
@@ -5616,6 +6655,17 @@ impl Core {
             arena.admit_layer(li, &cold, &layer.moe.experts, d, c, &mut slot_of)?;
         }
         self.lap(6)?;
+        // the grouped kernels read the slots in place: no expansion, no batched GEMMs (`prompt_grouped`)
+        let per = self.xg_per(lw, arena.slot);
+        let mut xg_saved: Option<Vec<f32>> = None;
+        if per > 0 {
+            self.moe_grouped(lw, &lists, &order, &slot_of, n, per)?;
+            if !xg_check() {
+                return Ok(());
+            }
+            // check mode: keep the grouped result, the batched path runs too and the two are compared
+            xg_saved = Some(self.grab(s.blk.ptr, n * d.h)?);
+        }
         let (mut i, mut first) = (0usize, true);
         while i < order.len() {
             let ne_max = lists[order[i]].len();
@@ -5705,7 +6755,159 @@ impl Core {
             go!(c, q.shared_add, (blocks(n * d.h), 1), 256; s.blk.ptr, s.d.ptr, s.logits.ptr, n as i32, d.h as i32, lw.r as i32, lw.gcol);
             self.lap(8)?;
         }
+        if let Some(a) = xg_saved {
+            let b = self.grab(s.blk.ptr, n * d.h)?;
+            let (mut worst, mut at, mut dd, mut bb) = (0f32, 0usize, 0f64, 0f64);
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                if (x - y).abs() > worst {
+                    (worst, at) = ((x - y).abs(), i);
+                }
+                dd += ((x - y) as f64).powi(2);
+                bb += (*y as f64).powi(2);
+            }
+            let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            eprintln!(
+                "qwen4 cuda: grouped check layer {li} rows {n}: rms diff / rms {:.3e}, max diff {worst:e} at {at} (grouped {} batched {}), scale {scale:e}",
+                (dd / bb.max(1e-30)).sqrt(),
+                a[at],
+                b[at]
+            );
+        }
         Ok(())
+    }
+
+    /// Tokens a pass of `moe_grouped` takes; 0 when the grouped form does not apply to the layer: not
+    /// `prompt_grouped`, the exact or tf32 precision (f32 operands), tubes (their 8-bit form has no grouped
+    /// kernel), the range report (it reads the expanded planes), shapes the kernels do not tile (64 rows of
+    /// gate/up, 128 of down a block) or slots off 16 bytes (`slot`: the arena's).
+    fn xg_per(&self, lw: &MoeW, slot: usize) -> usize {
+        let (d, s) = (&self.d, &self.s);
+        if self.hi == 0
+            || lw.has_tubes
+            || self.range
+            || !prompt_grouped(self.c)
+            || !matches!(d.gbits, 2 | 4)
+            || !d.inter.is_multiple_of(64)
+            || !d.h.is_multiple_of(128)
+            || !d.sgu.is_multiple_of(16)
+            || !slot.is_multiple_of(16)
+        {
+            return 0;
+        }
+        let kk = lw.topk + lw.shared.is_some() as usize;
+        // a pass's places as f32 rows in the attention scores' scratch (free once the layer's attention is done:
+        // 128 MiB on a lean card, a 1024-token chunk in one pass), its rows' activations as f16 in `wu`
+        let per = (s.sbuf.bytes / (kk * d.h * 4)).min(s.wu.bytes / (kk * d.inter * 2));
+        // and in `wd` its units (one an expert and one a 64 of the places at most) and three maps of the places
+        let maps = |t: usize| 16 * (t * kk / 64 + lw.ne + 2) + 12 * t * kk;
+        if per == 0 || maps(per) > s.wd.bytes {
+            return 0;
+        }
+        per
+    }
+
+    /// A chunk's experts as grouped GEMMs straight from their slots (`prompt_grouped`), from the picks the
+    /// host already holds: units of up to 64 of an expert's rows, the shared expert's first (every row of the
+    /// pass), then the routed ones by `order` (most rows first); gate and up with the SwiGLU into f16
+    /// activations by unit row, down into f32 rows by place (token, pick), then the weighted sums
+    /// (`q4_exp_sum`: picks in order, the shared expert's sigmoid gate). Scratch it borrows: the place rows in
+    /// the attention scores' `sbuf`, the activations in `wu` and the units and maps in `wd` (expansion planes
+    /// this form leaves idle). A chunk whose places do not fit goes in passes of `per` tokens, each reading its
+    /// experts again.
+    fn moe_grouped(&self, lw: &MoeW, lists: &[Vec<u32>], order: &[usize], slot_of: &[u64], n: usize, per: usize) -> Res<()> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "qwen4 cuda: a chunk's experts run grouped from their slots ({per} tokens a pass; CMF_QWEN_PROMPT_GROUPED=0: the batched GEMMs)"
+            );
+        }
+        let topk = lw.topk;
+        let kk = topk + lw.shared.is_some() as usize;
+        // the activations scaled into f16 and back as the batched path does (the same range); the sums stay f32
+        let (inv, alpha) = (1.0f32 / 16.0, 16.0f32);
+        let gu = if d.gbits == 2 { q.xg_gu2 } else { q.xg_gu4 };
+        // an expert's rows (token, place) into units of 64: the unit words, row -> token, row -> place
+        let unitize = |slot: u64, rows: &[(i32, i32)], units: &mut Vec<i32>, rt: &mut Vec<i32>, rk: &mut Vec<i32>| {
+            for ch in rows.chunks(64) {
+                units.extend([slot as u32 as i32, (slot >> 32) as u32 as i32, rt.len() as i32, ch.len() as i32]);
+                for &(t, p) in ch {
+                    rt.push(t);
+                    rk.push(p);
+                }
+            }
+        };
+        let mut tmp: Vec<(i32, i32)> = Vec::new();
+        let mut t0 = 0usize;
+        while t0 < n {
+            let t1 = (t0 + per).min(n);
+            let nt = t1 - t0;
+            let mut units: Vec<i32> = Vec::new();
+            let (mut rt, mut rk) = (Vec::with_capacity(nt * kk), Vec::with_capacity(nt * kk));
+            if let Some(sh) = &lw.shared {
+                tmp.clear();
+                tmp.extend((t0..t1).map(|t| (t as i32, ((t - t0) * kk + topk) as i32)));
+                unitize(sh.ptr, &tmp, &mut units, &mut rt, &mut rk);
+            }
+            for &e in order {
+                // a list holds pick indices t * topk + k in order: this pass's are a run of it
+                let l = &lists[e];
+                let (a, b) = (l.partition_point(|&i| (i as usize) < t0 * topk), l.partition_point(|&i| (i as usize) < t1 * topk));
+                if a == b {
+                    continue;
+                }
+                if slot_of[e] == 0 {
+                    return Err("qwen4 cuda: a picked expert without a slot".into());
+                }
+                tmp.clear();
+                tmp.extend(l[a..b].iter().map(|&i| {
+                    let (t, k) = (i as usize / topk, i as usize % topk);
+                    (t as i32, ((t - t0) * kk + k) as i32)
+                }));
+                unitize(slot_of[e], &tmp, &mut units, &mut rt, &mut rk);
+            }
+            // a place's row of y is its own index; -1 where nothing was picked
+            let mut refs = vec![-1i32; nt * kk];
+            for &p in &rk {
+                refs[p as usize] = p;
+            }
+            let (nu, rows) = (units.len() / 4, rt.len());
+            let (ub, mb) = (nu * 16, rows * 4);
+            if ub + 2 * mb + refs.len() * 4 > s.wd.bytes || rows * d.inter * 2 > s.wu.bytes {
+                return Err("qwen4 cuda: the grouped experts' units do not fit their scratch".into());
+            }
+            units.extend_from_slice(&rt);
+            units.extend_from_slice(&rk);
+            units.extend_from_slice(&refs);
+            self.put(s.wd.ptr, &units)?;
+            let (up, rtp) = (s.wd.ptr, s.wd.ptr + ub as u64);
+            let (rkp, refp) = (rtp + mb as u64, rtp + 2 * mb as u64);
+            if nu > 0 {
+                unsafe {
+                    c.launch(
+                        gu,
+                        (nu as u32, (d.inter / 64) as u32),
+                        128,
+                        0,
+                        kargs!(up, rtp, s.folded_h.ptr, s.wu.ptr, d.inter as i32, d.h as i32, inv),
+                    )
+                }?;
+                unsafe {
+                    c.launch(
+                        q.xg_dn,
+                        (nu as u32, (d.h / 128) as u32),
+                        128,
+                        0,
+                        kargs!(up, rkp, s.wu.ptr, s.sbuf.ptr, d.inter as i32, d.h as i32, d.gbits as i32, alpha),
+                    )
+                }?;
+            }
+            go!(c, q.sm.exp_sum, (blocks(nt * d.h), 1), 256;
+                refp, s.sbuf.ptr, s.wts.ptr + (t0 * topk * 4) as u64, s.logits.ptr + (t0 * lw.r * 4) as u64, s.blk.ptr + (t0 * d.h * 4) as u64,
+                nt as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
+            t0 = t1;
+        }
+        self.lap(7)
     }
 
     /// A latent layer's MoE (Edge0): the route as the base model's, D, the routed experts in their
@@ -5729,7 +6931,7 @@ impl Core {
             self.gemm_w(lw.router.ptr, lw.r, d.h, s.folded.ptr, n, s.logits.ptr, Gemm::F32)?;
         }
         let tail = if small { self.tail } else { 0.0f32 };
-        go!(c, q.route, (n as u32, 1), 256; s.logits.ptr, s.picks.ptr, s.wts.ptr, ne as i32, lw.r as i32, topk as i32, tail, 0u64);
+        self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, ne, lw.r, topk, tail, 0)?;
         if bank.prof.is_some() {
             let mut pk = vec![0i32; n * topk];
             unsafe { cu::memcpy_dtoh_async(&mut pk, s.picks.ptr, c.stream) }.map_err(derr)?;
@@ -6226,29 +7428,126 @@ impl Core {
         Ok(())
     }
 
-    /// The logits of the chunk's last token.
-    fn head(&self, head: &Hc, lm: &DevMat, n: usize, logits: &mut Vec<f32>) -> Res<()> {
-        let (d, s, c) = (&self.d, &self.s, self.c);
+    /// After a pass of `rows` rows at `pos0` that stand (a prompt chunk, a decode step, the settled part of a
+    /// window): keep the final state of its last row for the MTP head (`keep_r`), and with `fill` (`mtp_fill`) write
+    /// the head's cache entries of the positions the pass completes, as the reference drafter's pass over the
+    /// target's tokens does. The entry of position `i` pairs the main model's final state of row `i` with the
+    /// embedding of token `i + 1` and sits at position `i`; `hyper` and `emb` hold the pass's rows, so rows
+    /// `0..rows - 1` have both. The last row's partner is the token sampled after the pass: the next round's first
+    /// cell writes that entry (or the next pass, here). The position before the pass is written too when nothing
+    /// wrote it yet (`filled`): with `r_last`, the state the pass before kept, and the pass's first token (the next
+    /// chunk of a prompt, a decode step after one without a round, a window of copied drafts). A window's rows past
+    /// `rows` were refused: their entries stay to be written over, as the main model's attention rows do, and the
+    /// rows that stand replace the entries the chained cells wrote at their positions.
+    /// One batched pass over those positions: the head's input as a cell builds it (`e = fc_e(rms(embed))`, `h =
+    /// fc_h(rms(R))` per stream, `R' = h + e`), its attention mix and the cache rows (`qsa_kv`); none of its queries,
+    /// experts or vocabulary head. It reads the main model's final rows and writes the head's cache and scratch the
+    /// next pass writes before it reads, so the main model's results do not change. Returns the bytes the head's
+    /// cache grew by.
+    fn mtp_keep(&self, m: &mut MtpW, pos0: usize, rows: usize, fill: bool) -> Res<u64> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        // the positions start..end; `lead`: the one before the pass is among them
+        let end = pos0 + rows - 1;
+        let lead = usize::from(m.filled < pos0 && pos0 > 0 && m.r_pos == Some(pos0));
+        let start = pos0 - lead;
+        let n = end - start;
+        if !fill || n == 0 {
+            self.keep_r(m, rows - 1, pos0 + rows)?;
+            if fill {
+                m.filled = m.filled.max(end);
+            }
+            return Ok(0);
+        }
+        // a pass past the small path's rows takes the projections as GEMMs on the GEMM-typed copies
+        let big = !self.small(n);
+        let es = self.es;
+        // rms(R) (1 + w_h) of the main model's states, `r_last` first when the position before the pass is filled
+        let rn_h = |row: usize| if big { s.normed_h.ptr + (row * d.w * es) as u64 } else { 0u64 };
+        if lead == 1 {
+            go!(c, q.grms, (1u32, 1), 256; m.r_last.ptr, m.hnorm.ptr, s.normed.ptr, rn_h(0), d.w as i32, 1i32, d.eps, self.hi);
+        }
+        if n > lead {
+            go!(c, q.grms, ((n - lead) as u32, 1), 256;
+                s.hyper.ptr, m.hnorm.ptr, s.normed.ptr + (lead * d.w * 4) as u64, rn_h(lead), d.w as i32, 1i32, d.eps, self.hi);
+        }
+        // both read, the last row's state is kept before the head's input takes `hyper`
+        self.keep_r(m, rows - 1, pos0 + rows)?;
+        // rms(embed) (1 + w_e) of the tokens after those states: the pass's rows from `1 - lead` on
+        let en_h = if big { s.folded_h.ptr } else { 0u64 };
+        go!(c, q.grms, (n as u32, 1), 256;
+            s.emb.ptr + ((1 - lead) * d.h * 4) as u64, m.enorm.ptr, s.folded.ptr, en_h, d.h as i32, 1i32, d.eps, self.hi);
+        self.mtp_fc(&m.fc_e, s.folded.ptr, s.folded_h.ptr, n, s.blk.ptr, big)?;
+        self.mtp_fc(&m.fc_h, s.normed.ptr, s.normed_h.ptr, n * d.hc, s.mix.ptr, big)?;
+        go!(c, q.mtp_fuse, (blocks(n * d.w), 1), 256; s.mix.ptr, s.blk.ptr, s.hyper.ptr, d.h as i32, d.hc as i32, n as i32);
+        self.hc_mix(&m.lw.attn, s.hyper.ptr, n)?;
+        let grown = match &mut m.lw.mix {
+            Mix::Qsa(a) => self.qsa_kv(a, start, n)?,
+            Mix::Gdn(_) => 0,
+        };
+        m.filled = m.filled.max(end);
+        Ok(grown)
+    }
+
+    /// `y [rows][h]` = one of the MTP head's input projections (h x h, in its file form) of `rows` rows `x`: the small
+    /// path's matvec, or with `big` a GEMM on the expanded plane from `xh`, the GEMM-typed copy of `x`.
+    fn mtp_fc(&self, w: &DevMat, x: u64, xh: u64, rows: usize, y: u64, big: bool) -> Res<()> {
+        if big && let Some(p) = self.plane_mat(w)? {
+            return self.gemm_w(p, w.rows, w.cols, xh, rows, y, self.gw);
+        }
+        self.mvb(&[SOp::mat(w, y)], x, w.cols, w.cols, rows)
+    }
+
+    /// A projection in its file form (q8_2f, kind 7, or q4tp, kind 13) expanded into the one scratch plane, as `plane`
+    /// expands a `DW`; None when the plane is smaller than the matrix or the form is another.
+    fn plane_mat(&self, m: &DevMat) -> Res<Option<u64>> {
+        if m.rows * m.cols * self.es > self.s.wq.bytes {
+            return Ok(None);
+        }
+        match m.kind {
+            7 => self.plane_q8(m).map(Some),
+            13 => {
+                go!(self.c, self.q.expand_q4t, (blocks(m.rows * m.cols / 8), 1), 256;
+                    m.w.ptr, m.aux0(), m.aux1(), self.s.wq.ptr, m.rows as i32, m.cols as i32, self.hi);
+                Ok(Some(self.s.wq.ptr))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The logits of the chunk's last token (`pin`: the page-locked buffer they come back through).
+    fn head(&self, head: &Hc, lm: &DevMat, n: usize, logits: &mut Vec<f32>, pin: Option<&Pinned>) -> Res<()> {
+        let (d, s) = (&self.d, &self.s);
         // the head's mix has no inject rows: nothing is written to `iw`
         self.hc_mix(head, s.hyper.ptr + ((n - 1) * d.w * 4) as u64, 1)?;
-        let (mut jobs, mut blk) = (Vec::new(), 0u32);
-        push_job(&mut jobs, &mut blk, lm, s.out.ptr, 0);
-        let jb = Buf::from_slice(&jobs)?;
-        let (nullp, no_act, cols_i, eps) = (0u64, -1i32, lm.cols as i32, 0f32);
-        logits.clear();
-        logits.resize(d.vocab, 0.0);
-        unsafe {
-            c.launch(
-                c.f.mv_multi,
-                (blk, 1),
-                256,
-                mv_shared_bytes(lm.cols),
-                kargs!(jb.ptr, 1i32, s.folded.ptr, nullp, no_act, nullp, eps, 0i32, cols_i),
-            )?;
-            cu::memcpy_dtoh_async(logits.as_mut_slice(), s.out.ptr, c.stream).map_err(derr)?;
+        if lm.kind == 7 && self.small && head_mvb() {
+            // the small path's matvec in f32, as `head_rows_v` (the verify windows) runs it: the row scale goes on
+            // after the warp's sum rather than on each lane's part (`CMF_QWEN_HEAD_MVB=0`: `mv_multi`)
+            self.mvb_x(&[SOp::q8(lm, s.out.ptr)], s.folded.ptr, d.h, d.h, 1, true)?;
+        } else {
+            self.head_mv(lm, s.folded.ptr, 0)?;
         }
-        c.sync()?;
-        drop(jb);
+        self.logits_out(s.out.ptr, logits, pin)
+    }
+
+    /// `mv_multi` of the vocabulary head on the input row `x` into row `r` of `s.out`, by the job built at load
+    /// (`head_jobs`), or by one made now on a card without them.
+    fn head_mv(&self, lm: &DevMat, x: u64, r: usize) -> Res<()> {
+        let c = self.c;
+        let (nullp, no_act, cols_i, eps) = (0u64, -1i32, lm.cols as i32, 0f32);
+        let blk = lm.rows.div_ceil(rows_per_block(lm.rows)) as u32;
+        let (jp, made) = if self.head_jobs != 0 && r < SMALL_ROWS {
+            (self.head_jobs + (r * std::mem::size_of::<MvJob>()) as u64, None)
+        } else {
+            let (mut jobs, mut b) = (Vec::new(), 0u32);
+            push_job(&mut jobs, &mut b, lm, self.s.out.ptr + (r * self.d.vocab * 4) as u64, 0);
+            let jb = Buf::from_slice(&jobs)?;
+            (jb.ptr, Some(jb))
+        };
+        unsafe { c.launch(c.f.mv_multi, (blk, 1), 256, mv_shared_bytes(lm.cols), kargs!(jp, 1i32, x, nullp, no_act, nullp, eps, 0i32, cols_i)) }?;
+        if made.is_some() {
+            // a job made now is freed on return: its launch has to be through first
+            c.sync()?;
+        }
         Ok(())
     }
 
@@ -6265,7 +7564,6 @@ impl Core {
         let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
         let vp = if vp > 0 && vp < d.vocab && lm.kind == 7 && self.small { vp } else { d.vocab };
         self.hc_mix(head, s.hyper.ptr, n)?;
-        let mut held: Vec<Buf> = Vec::new();
         let mut t0 = 0;
         while t0 < n {
             let rows = (n - t0).min(SMALL_ROWS);
@@ -6275,21 +7573,9 @@ impl Core {
                 op.rows = vp;
                 self.mvb_x(&[op], x, d.h, d.h, rows, !draft)?;
             } else {
+                // the jobs built at load: no allocation (and free, a wait for the card) a row
                 for r in 0..rows {
-                    let (mut jobs, mut blk) = (Vec::new(), 0u32);
-                    push_job(&mut jobs, &mut blk, lm, s.out.ptr + (r * d.vocab * 4) as u64, 0);
-                    let jb = Buf::from_slice(&jobs)?;
-                    let (nullp, no_act, cols_i, eps) = (0u64, -1i32, lm.cols as i32, 0f32);
-                    unsafe {
-                        c.launch(
-                            c.f.mv_multi,
-                            (blk, 1),
-                            256,
-                            mv_shared_bytes(lm.cols),
-                            kargs!(jb.ptr, 1i32, x + (r * d.h * 4) as u64, nullp, no_act, nullp, eps, 0i32, cols_i),
-                        )?;
-                    }
-                    held.push(jb);
+                    self.head_mv(lm, x + (r * d.h * 4) as u64, r)?;
                 }
             }
             go!(c, q.argmax, (rows as u32, 1), 1024; s.out.ptr, s.ids.ptr + (t0 * 4) as u64, vp as i32);
@@ -6298,7 +7584,6 @@ impl Core {
         let mut got = vec![0i32; n];
         unsafe { cu::memcpy_dtoh_async(got.as_mut_slice(), s.ids.ptr, c.stream) }.map_err(derr)?;
         c.sync()?;
-        drop(held);
         ids.clear();
         ids.extend(got.iter().map(|&i| i.max(0) as u32));
         Ok(())
@@ -6320,6 +7605,451 @@ impl Core {
     }
 }
 
+/// `Core::mtp_keep` after a pass of `rows` rows at `pos0` that stand, on the head of `mtp` if there is one. With the
+/// fill on, a failure of it (the head's cache that cannot grow on a full card) turns the head off, as a failed draft
+/// does, instead of failing the pass: the main model's state is whole, and the device would go with an `Err`.
+fn mtp_keep_or_off(k: &Core, mtp: &mut Option<MtpW>, held: &mut u64, pos0: usize, rows: usize) -> Res<()> {
+    let Some(m) = mtp.as_mut() else { return Ok(()) };
+    match k.mtp_keep(m, pos0, rows, mtp_fill()) {
+        Ok(grown) => {
+            *held += grown;
+            k.c.resident.fetch_add(grown, Ordering::Relaxed);
+        }
+        Err(e) if mtp_fill() => {
+            eprintln!("qwen4 cuda: the MTP head's cache fill failed ({e}); the head stays off");
+            *mtp = None;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// The files of the teacher dump (`Teacher`), in the order of `Teacher::files`.
+const TEACHER_FILES: [&str; 5] = ["tokens.u32", "pos.u32", "prev.u32", "hyper.bf16", "topk.bin"];
+/// `prev.u32` of a row at position 0 or after a position that was not dumped.
+const NO_ROW: u32 = u32::MAX;
+/// `meta.json`'s `format`. Format 1 kept the hyper state as f16 (`hyper.f16`, inf past 65504): a directory of another
+/// format is refused, never appended to (its row count would be read as 0 and its files cut).
+const TEACHER_FORMAT: &str = "cortiq qwen4 teacher dump 2";
+/// `meta.json`'s counts of bad values (`Teacher::bad`): hyper values stored non-finite, the rows that hold one, the
+/// rows whose logits held a NaN or +inf (their log-sum-exp is NaN).
+const TEACHER_BAD_KEYS: [&str; 3] = ["hyper_nonfinite_values", "hyper_nonfinite_rows", "logit_bad_rows"];
+
+/// f32 -> bf16 bits for `hyper.bf16`: round to nearest even, NaN stays a quiet NaN, a value past the bf16 range
+/// (the f32 range) becomes +-inf.
+fn teacher_bf16(v: f32) -> u16 {
+    let u = v.to_bits();
+    if u & 0x7fff_ffff > 0x7f80_0000 {
+        return ((u >> 16) | 0x40) as u16;
+    }
+    ((u + 0x7fff + ((u >> 16) & 1)) >> 16) as u16
+}
+
+/// `CMF_QWEN_TEACHER_DUMP=<dir>`: the teacher dump for the MTP head's self-distillation (the head's drafts made to
+/// match this quantized backbone). Off when unset or empty: then nothing of it runs (`Seg::teacher` is None).
+///
+/// Every pass of the CUDA path that stands (not a speculation window) and came with its token ids
+/// (`Dev::teacher_ids`: the prompt chunks and plain decode steps of `qwen4_exp::cuda_run`, on one card or a
+/// pipeline over several) appends a record a row to these files in `<dir>` (created when missing), little-endian,
+/// the rows in the same order in every file:
+///
+/// - `tokens.u32`: the token id the row took (u32);
+/// - `pos.u32`: its position in the sequence (u32; 0 = the sequence's first token);
+/// - `prev.u32`: the row of these files that holds position `pos - 1` of the same sequence (u32), `u32::MAX` at
+///   position 0 and after a position that was not dumped (a gap);
+/// - `hyper.bf16`: the backbone's final hyper state after the row, `hc * hidden` bf16 (the f32 rounded to nearest
+///   even: the f32 range, so a large residual activation stays finite where f16 overflows at 65520; 4 x 2048 for
+///   Qwen4-35B-A3B), stream-major `[hc][hidden]` as `s.hyper` holds it: the `R` the MTP head reads (its fill,
+///   `Core::mtp_keep`, takes the same rows);
+/// - `topk.bin`: the backbone's logits of the row, the distribution of the token after it: `K` u32 ids, then their
+///   `K` raw f32 logits (value descending, the lower id first among equal values), then one f32, the log-sum-exp
+///   over the whole vocabulary (`p(id) = exp(logit - lse)`). `K` = `CMF_QWEN_TEACHER_TOPK` (default 64, at most
+///   1024 and the vocabulary). The logits are a verify window's (`head_rows_v`): the head's mix of up to
+///   `SMALL_ROWS` rows and the vocabulary head in f32; top-k and log-sum-exp on the card (`q4_tk_part`,
+///   `q4_tk_merge`), so a row brings back `(2K + 1) * 4` bytes of them. A NaN or +inf logit is never in the top k
+///   and makes the row's log-sum-exp NaN: the mark of a row to drop;
+/// - `meta.json`: shapes, rows, this layout and the counts of bad values (`TEACHER_BAD_KEYS`), rewritten after every
+///   pass that wrote rows. The counts are also printed at exit.
+///
+/// The MTP head's cell at position `i` takes `hyper` of the row at `i` and the embedding of the token at `i + 1`
+/// and predicts the token at `i + 2`: its teacher is `topk` of the row at `i + 1`.
+///
+/// A row is written once: rows whose token follows the same row as one written before (`prev`, token) are not
+/// written again (a prompt run again from position 0, the history replayed after a reset, a second sequence with the
+/// same start: its first new row links to the rows it continues). Not dumped: a speculation window's rows
+/// (`Dev::spec`, `Dev::settle`) and a pass without ids (the re-run of a window's rows); the rows after them start
+/// with a gap. That memory lives in the process: a new process appends what it runs, as it runs it. The files
+/// are appended to: a directory written with another format (`TEACHER_FORMAT`), `hc`, `hidden`, `vocab` or `K`
+/// stops the run, and a row a
+/// crash left half-written is cut on open. An error writing the files stops the process (a dump run that no longer
+/// dumps only costs).
+struct Teacher {
+    dir: std::path::PathBuf,
+    /// Logits kept a row, and the parts of a row the first stage of the top-k takes.
+    k: usize,
+    parts: usize,
+    hc: usize,
+    hidden: usize,
+    vocab: usize,
+    files: Vec<std::io::BufWriter<std::fs::File>>,
+    /// Rows in the files, and at open.
+    rows: u64,
+    rows0: u64,
+    /// Rows of this process found written already.
+    skipped: u64,
+    /// Seconds the dump took (the card's head and top-k, the copies, the writes).
+    secs: f64,
+    /// The row each position of the device's sequence was dumped as (`NO_ROW`: not dumped).
+    cur: Vec<u32>,
+    /// The row of (previous row, token).
+    seen: HashMap<(u32, u32), u32>,
+    /// The token ids of the passes to come, from position `base` (`Dev::teacher_ids`).
+    base: usize,
+    ids: Vec<u32>,
+    /// The counts of `TEACHER_BAD_KEYS` this process wrote, and the directory's from before (its `meta.json`).
+    bad: [u64; 3],
+    bad0: [u64; 3],
+    /// On the card: the first stage's candidates `[SMALL_ROWS][parts][2k]`, its (max, sum, NaN and +inf count)
+    /// `[SMALL_ROWS][parts][3]`, the rows' records `[n_cap][2k + 1]`; made by the first pass that dumps.
+    dev: Option<(Buf, Buf, Buf)>,
+}
+
+impl Teacher {
+    /// The dump of `CMF_QWEN_TEACHER_DUMP` with the shapes of `d`, None when it is off. A directory it cannot use
+    /// stops the process.
+    fn open(d: &Dims) -> Option<Self> {
+        let dir = std::env::var_os("CMF_QWEN_TEACHER_DUMP").filter(|v| !v.is_empty())?;
+        let k = std::env::var("CMF_QWEN_TEACHER_TOPK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .clamp(1, 1024.min(d.vocab.max(1)));
+        match Self::open_in(std::path::PathBuf::from(dir), k, d) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("qwen4 cuda: teacher dump (CMF_QWEN_TEACHER_DUMP): {e}; stopping");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    fn open_in(dir: std::path::PathBuf, k: usize, d: &Dims) -> Result<Self, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut t = Self {
+            dir,
+            k,
+            parts: (d.vocab / 4096).clamp(1, 64),
+            hc: d.hc,
+            hidden: d.h,
+            vocab: d.vocab,
+            files: Vec::with_capacity(TEACHER_FILES.len()),
+            rows: 0,
+            rows0: 0,
+            skipped: 0,
+            secs: 0.0,
+            cur: Vec::new(),
+            seen: HashMap::new(),
+            base: 0,
+            ids: Vec::new(),
+            bad: [0; 3],
+            bad0: [0; 3],
+            dev: None,
+        };
+        // a directory written before takes rows of the same format and shapes only
+        let meta = t.dir.join("meta.json");
+        if t.dir.join("hyper.f16").exists() {
+            return Err(format!(
+                "{} holds hyper.f16, a dump of format 1 (f16 hyper state): give the dump another directory",
+                t.dir.display()
+            ));
+        }
+        if let Ok(text) = std::fs::read_to_string(&meta) {
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", meta.display()))?;
+            let format = v.get("format").and_then(serde_json::Value::as_str);
+            if format != Some(TEACHER_FORMAT) {
+                return Err(format!(
+                    "{} is of format {}, this run writes {TEACHER_FORMAT:?}: give the dump another directory",
+                    meta.display(),
+                    format.map_or("none".to_string(), |f| format!("{f:?}"))
+                ));
+            }
+            for (b, key) in t.bad0.iter_mut().zip(TEACHER_BAD_KEYS) {
+                *b = v.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0);
+            }
+            for (key, want) in [("hc", t.hc), ("hidden", t.hidden), ("vocab", t.vocab), ("topk", t.k)] {
+                let got = v.get(key).and_then(serde_json::Value::as_u64);
+                if got != Some(want as u64) {
+                    return Err(format!(
+                        "{} has {key} {}, this run {want}: another directory, or the same CMF_QWEN_TEACHER_TOPK",
+                        meta.display(),
+                        got.map_or("none".to_string(), |g| g.to_string())
+                    ));
+                }
+            }
+        }
+        // the whole rows every file holds; the part of a row a crash left is cut
+        let rec = t.rec_bytes();
+        let paths: Vec<std::path::PathBuf> = TEACHER_FILES.iter().map(|f| t.dir.join(f)).collect();
+        let rows = paths.iter().zip(rec).map(|(p, r)| std::fs::metadata(p).map_or(0, |m| m.len() / r)).min().unwrap_or(0);
+        if rows >= NO_ROW as u64 {
+            return Err(format!("{} holds {rows} rows, the most a dump indexes is {}", t.dir.display(), NO_ROW - 1));
+        }
+        for (p, r) in paths.iter().zip(rec) {
+            let f = std::fs::OpenOptions::new().create(true).append(true).open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let len = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?.len();
+            if len != rows * r {
+                f.set_len(rows * r).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+            t.files.push(std::io::BufWriter::with_capacity(1 << 20, f));
+        }
+        t.rows = rows;
+        t.rows0 = rows;
+        eprintln!(
+            "qwen4 cuda: teacher dump to {}: tokens, positions, rows before, the final hyper state ({} x {} bf16) and the top {} logits of every row ({rows} rows there)",
+            t.dir.display(),
+            t.hc,
+            t.hidden,
+            t.k
+        );
+        Ok(t)
+    }
+
+    /// Bytes of a row in each file (`TEACHER_FILES`).
+    fn rec_bytes(&self) -> [u64; 5] {
+        [4, 4, 4, (self.hc * self.hidden * 2) as u64, ((2 * self.k + 1) * 4) as u64]
+    }
+
+    /// The token ids of the passes to come, from position `pos0` (empty: none).
+    fn feed(&mut self, pos0: usize, ids: &[u32]) {
+        self.base = pos0;
+        self.ids.clear();
+        self.ids.extend_from_slice(ids);
+    }
+
+    /// The device's sequence changed from position `pos` on without a dump.
+    fn moved(&mut self, pos: usize) {
+        self.cur.truncate(pos);
+    }
+
+    /// Append `bytes` to file `f` of `TEACHER_FILES`; an error stops the process.
+    fn put(&mut self, f: usize, bytes: &[u8]) {
+        use std::io::Write;
+        if let Err(e) = self.files[f].write_all(bytes) {
+            eprintln!("qwen4 cuda: teacher dump: {}: {e}; stopping", self.dir.join(TEACHER_FILES[f]).display());
+            std::process::exit(2);
+        }
+    }
+
+    /// The rows of a pass of `n` rows at `pos0` that stands (`Seg::run`, after the pass's own output, before the MTP
+    /// fill writes `hyper`): the rows not written yet, when the pass's ids were fed.
+    fn pass(&mut self, k: &Core, head: &Hc, lm: &DevMat, pos0: usize, n: usize, held: &mut u64) -> Res<()> {
+        let ids: Vec<u32> = match pos0.checked_sub(self.base) {
+            Some(off) if off + n <= self.ids.len() => self.ids[off..off + n].to_vec(),
+            _ => {
+                self.moved(pos0);
+                return Ok(());
+            }
+        };
+        let t0 = Instant::now();
+        // positions before the pass that were not dumped are a gap
+        self.cur.truncate(pos0);
+        self.cur.resize(pos0, NO_ROW);
+        let prev_of = |cur: &[u32], p: usize| if p == 0 { NO_ROW } else { cur[p - 1] };
+        // the rows written before: the same token after the same row (once a row is new, so are the rows after it)
+        let mut r0 = 0;
+        while r0 < n {
+            let p = pos0 + r0;
+            let prev = prev_of(&self.cur, p);
+            match self.seen.get(&(prev, ids[r0])) {
+                Some(&row) if p == 0 || prev != NO_ROW => {
+                    self.cur.push(row);
+                    r0 += 1;
+                }
+                _ => break,
+            }
+        }
+        self.skipped += r0 as u64;
+        let m = n - r0;
+        if m == 0 {
+            return Ok(());
+        }
+        if self.rows + m as u64 >= NO_ROW as u64 {
+            eprintln!("qwen4 cuda: teacher dump: {} would pass {} rows; stopping", self.dir.display(), NO_ROW - 1);
+            std::process::exit(2);
+        }
+        let recs = self.device_rows(k, head, lm, r0, m, held)?;
+        // the records of the rows r0.., by file
+        let (mut tok, mut at, mut pv, mut tk) = (Vec::with_capacity(m * 4), Vec::with_capacity(m * 4), Vec::with_capacity(m * 4), Vec::with_capacity(recs.len() * 4));
+        for (r, &id) in ids.iter().enumerate().skip(r0) {
+            let p = pos0 + r;
+            let prev = prev_of(&self.cur, p);
+            let row = self.rows as u32;
+            tok.extend_from_slice(&id.to_le_bytes());
+            at.extend_from_slice(&(p as u32).to_le_bytes());
+            pv.extend_from_slice(&prev.to_le_bytes());
+            if p == 0 || prev != NO_ROW {
+                self.seen.insert((prev, id), row);
+            }
+            self.cur.push(row);
+            self.rows += 1;
+        }
+        for w in &recs {
+            tk.extend_from_slice(&w.to_le_bytes());
+        }
+        self.put(0, &tok);
+        self.put(1, &at);
+        self.put(2, &pv);
+        self.put(4, &tk);
+        for f in 0..self.files.len() {
+            if let Err(e) = std::io::Write::flush(&mut self.files[f]) {
+                eprintln!("qwen4 cuda: teacher dump: {}: {e}; stopping", self.dir.join(TEACHER_FILES[f]).display());
+                std::process::exit(2);
+            }
+        }
+        self.write_meta();
+        self.secs += t0.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// Rows `r0..r0 + m` of the pass on the card: their logits' records (`[m][2k + 1]` words, `q4_tk_merge`) come
+    /// back, their hyper state goes to `hyper.bf16`; the bad values are counted (`Teacher::bad`).
+    fn device_rows(&mut self, k: &Core, head: &Hc, lm: &DevMat, r0: usize, m: usize, held: &mut u64) -> Res<Vec<u32>> {
+        let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
+        let rec = 2 * self.k + 1;
+        if self.dev.is_none() {
+            let bufs = (
+                Buf::direct(SMALL_ROWS * self.parts * 2 * self.k * 4)?,
+                Buf::direct(SMALL_ROWS * self.parts * 3 * 4)?,
+                Buf::direct(k.n_cap * rec * 4)?,
+            );
+            let bytes = (bufs.0.bytes + bufs.1.bytes + bufs.2.bytes) as u64;
+            *held += bytes;
+            c.resident.fetch_add(bytes, Ordering::Relaxed);
+            self.dev = Some(bufs);
+        }
+        let (cand, ms, out) = match &self.dev {
+            Some((a, b, o)) => (a.ptr, b.ptr, o.ptr),
+            None => return Err("qwen4 cuda: the teacher dump's buffers".into()),
+        };
+        // the head's mix and the vocabulary head of up to `SMALL_ROWS` rows at a time, as a verify window runs them
+        // (`head_rows_v`), into `s.out`; then the rows' top-k and log-sum-exp
+        let mut t0 = 0;
+        while t0 < m {
+            let rows = (m - t0).min(SMALL_ROWS);
+            k.hc_mix(head, s.hyper.ptr + ((r0 + t0) * d.w * 4) as u64, rows)?;
+            if lm.kind == 7 && k.small {
+                k.mvb_x(&[SOp::q8(lm, s.out.ptr)], s.folded.ptr, d.h, d.h, rows, true)?;
+            } else {
+                for r in 0..rows {
+                    k.head_mv(lm, s.folded.ptr + (r * d.h * 4) as u64, r)?;
+                }
+            }
+            go!(c, q.tk_part, (self.parts as u32, rows as u32), 256; s.out.ptr, cand, ms, d.vocab as i32, self.parts as i32, self.k as i32);
+            go!(c, q.tk_merge, (rows as u32, 1), 256; cand, ms, out + (t0 * rec * 4) as u64, self.parts as i32, self.k as i32);
+            t0 += rows;
+        }
+        let mut recs = vec![0u32; m * rec];
+        unsafe { cu::memcpy_dtoh_async(recs.as_mut_slice(), out, c.stream) }.map_err(derr)?;
+        c.sync()?;
+        // a NaN log-sum-exp: the row's logits held a NaN or +inf (`q4_tk_merge`)
+        let lse_at = 2 * self.k;
+        let bad_lse = recs.chunks_exact(rec).filter(|r| !f32::from_bits(r[lse_at]).is_finite()).count();
+        self.bad[2] += bad_lse as u64;
+        // the final hyper state, f32 on the card, bf16 in the file, a few hundred rows at a time
+        let hb = m.min(256);
+        let mut f = vec![0f32; hb * d.w];
+        let mut bytes: Vec<u8> = Vec::with_capacity(hb * d.w * 2);
+        let mut b0 = 0;
+        while b0 < m {
+            let rows = (m - b0).min(hb);
+            let dst = &mut f[..rows * d.w];
+            unsafe { cu::memcpy_dtoh_async(&mut *dst, s.hyper.ptr + ((r0 + b0) * d.w * 4) as u64, c.stream) }.map_err(derr)?;
+            c.sync()?;
+            bytes.clear();
+            for row in dst.chunks_exact(d.w) {
+                let mut nf = 0u64;
+                for &v in row {
+                    let h = teacher_bf16(v);
+                    nf += u64::from((h & 0x7f80) == 0x7f80);
+                    bytes.extend_from_slice(&h.to_le_bytes());
+                }
+                self.bad[0] += nf;
+                self.bad[1] += u64::from(nf > 0);
+            }
+            self.put(3, &bytes);
+            b0 += rows;
+        }
+        Ok(recs)
+    }
+
+    /// `meta.json`: the shapes, the rows and the files' layout (written aside, then moved over the old one).
+    fn write_meta(&self) {
+        let rec = self.rec_bytes();
+        let none = NO_ROW;
+        let mut v = serde_json::json!({
+            "format": TEACHER_FORMAT,
+            "hc": self.hc,
+            "hidden": self.hidden,
+            "vocab": self.vocab,
+            "topk": self.k,
+            "rows": self.rows,
+            "endian": "little",
+            "files": {
+                "tokens.u32": { "bytes_per_row": rec[0], "layout": "u32: the token id the row took" },
+                "pos.u32": { "bytes_per_row": rec[1], "layout": "u32: the row's position in its sequence (0 = the first token)" },
+                "prev.u32": {
+                    "bytes_per_row": rec[2],
+                    "layout": format!("u32: the row of these files at position pos - 1 of the same sequence; {none} at position 0 and after a position that was not dumped (a gap)")
+                },
+                "hyper.bf16": {
+                    "bytes_per_row": rec[3],
+                    "layout": "hc * hidden bf16 (the high half of the f32, round to nearest even; NaN kept): the backbone's final hyper state after the row, [hc][hidden] stream-major, the R the MTP head reads"
+                },
+                "topk.bin": {
+                    "bytes_per_row": rec[4],
+                    "layout": format!("topk u32 ids, then topk f32 raw logits (value descending, the lower id first among equal values; an empty slot is id {none} with -inf; NaN and +inf never in it), then one f32: the log-sum-exp over the whole vocabulary, NaN when the row's logits held a NaN or +inf (a row to drop); the backbone's distribution of the token after the row, p(id) = exp(logit - lse)")
+                }
+            },
+            "pairing": "the MTP head's cell at position i takes hyper of the row at i and the embedding of the token at i + 1 (the row whose prev is that row) and predicts the token at i + 2: its teacher is topk of the row at i + 1. A row's context is its chain of prev links back to position 0; a chain that ends in a gap (prev none at pos > 0) lacks its start",
+            "written_once": "a row whose token follows the same row as a row written before in the same process is not written again; speculation windows and passes without ids are not dumped",
+            "logits": "as a verify window computes them: the head's hyper-connection mix of up to 8 rows on the small path and the vocabulary head (q8_2f or q4tp) in f32; top-k and log-sum-exp on the card"
+        });
+        if let Some(o) = v.as_object_mut() {
+            for ((key, b0), b) in TEACHER_BAD_KEYS.iter().zip(self.bad0).zip(self.bad) {
+                o.insert((*key).to_string(), serde_json::json!(b0 + b));
+            }
+        }
+        let tmp = self.dir.join("meta.json.tmp");
+        let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, self.dir.join("meta.json"))) {
+            eprintln!("qwen4 cuda: teacher dump: {}: {e}; stopping", self.dir.join("meta.json").display());
+            std::process::exit(2);
+        }
+    }
+}
+
+impl Drop for Teacher {
+    fn drop(&mut self) {
+        for f in &mut self.files {
+            let _ = std::io::Write::flush(f);
+        }
+        let wrote = self.rows - self.rows0;
+        if wrote > 0 || self.skipped > 0 {
+            eprintln!(
+                "qwen4 cuda: teacher dump: {wrote} rows written to {} ({} there now), {} found written already; {:.0} rows/s",
+                self.dir.display(),
+                self.rows,
+                self.skipped,
+                wrote as f64 / self.secs.max(1e-9)
+            );
+            let [vals, hrows, lrows] = self.bad;
+            eprintln!(
+                "qwen4 cuda: teacher dump: of the {wrote} rows written, {hrows} hold a non-finite hyper value ({vals} values), {lrows} have a NaN or +inf logit (NaN log-sum-exp: the reader drops them)"
+            );
+        }
+    }
+}
+
 /// What a pass brings back.
 enum Out<'a> {
     /// Nothing: the hyper state stays in the segment's scratch, final (the next segment takes it).
@@ -6336,8 +8066,9 @@ enum Out<'a> {
 enum In<'a> {
     /// The tokens' embedding rows `[n][h]`: the first segment.
     Emb(&'a [f32]),
-    /// The hyper state `[n][w]` (f32) the segment before left at `ptr` on the card of `from`.
-    Peer { from: &'static Ctx, ptr: u64, ev: Option<cs::CUevent>, n: usize },
+    /// The hyper state `[n][w]` (f32) the segment before left at `ptr` on the card of `from`; `emb` are the tokens'
+    /// embedding rows on the host, which the last card's MTP fill pairs with that state (`Core::mtp_keep`).
+    Peer { from: &'static Ctx, ptr: u64, ev: Option<cs::CUevent>, n: usize, emb: &'a [f32] },
 }
 
 impl Seg {
@@ -6349,7 +8080,7 @@ impl Seg {
     /// then go on with its next part.
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>) -> Res<()> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, launch_ms, lat, done_ev, .. } = self;
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, launch_ms, lat, done_ev, logits_pin, graphs, lean_rows, teacher, .. } = self;
         let t_run = Instant::now();
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
@@ -6394,16 +8125,19 @@ impl Seg {
         let tr = *want_trace;
         // a stage's row of the chunk's last token
         let last = |ptr: u64, width: usize| k.grab(ptr + ((n - 1) * width * 4) as u64, width);
+        // the tokens' embedding rows on the host when this card takes another card's state (for the MTP fill)
+        let mut peer_emb: Option<&[f32]> = None;
         match input {
             In::Emb(emb) => {
-                k.put(s.emb.ptr, emb)?;
+                k.put_rows(s.emb.ptr, emb)?;
                 go!(c, q.tile, (blocks(n * d.h), 1), 256; s.emb.ptr, s.hyper.ptr, n as i32, d.h as i32, d.hc as i32);
                 if tr {
                     trace.push(("embedding", 0, last(s.emb.ptr, d.h)?));
                 }
             }
             // the state the card before finished with (its stream was waited for), card to card
-            In::Peer { from, ptr, ev, .. } => {
+            In::Peer { from, ptr, ev, emb, .. } => {
+                peer_emb = Some(emb);
                 if let Some(ev) = ev {
                     c.wait_event(ev)?;
                 }
@@ -6420,23 +8154,68 @@ impl Seg {
         // the inject that closes a block is folded into the norm launch that opens the next one
         // (CMF_QWEN_FUSE_INJ=0 keeps them apart); a layer's PLE reads the hyper state, so it flushes first
         let fuse = !tr && std::env::var("CMF_QWEN_FUSE_INJ").map(|v| v != "0").unwrap_or(true);
+        // `CMF_QWEN_CUDA_GRAPH=1`: the step's runs of launches as graphs, when nothing in them waits for the host
+        // (every MoE layer on the lean route the last time these rows ran without them) or reads a host pointer
+        let graph = graph_on()
+            && k.small(n)
+            && !tr
+            && !k.range
+            && k.prof.is_none()
+            && k.lean_mode == 1
+            && lat.is_none()
+            && !super::KT_ON.load(Ordering::Relaxed)
+            && std::env::var_os("CMF_QWEN_LEAN_CHECK").is_none()
+            && arena.inflight.is_empty()
+            && arena.zc.is_empty()
+            && whole_route()
+            && arena.whole()
+            && lean_rows.contains(&(n, hold))
+            && lws.iter().all(|l| {
+                l.lat.is_none() && !l.moe.has_tubes && !matches!(&l.mix, Mix::Gdn(g) if g.qkv.q8().is_none() || g.z.q8().is_none() || g.out.q8().is_none())
+            });
+        let hits0 = k.lean_hits.load(Ordering::Relaxed);
+        // a graph's n-gram rows are read before the step: where its runs break is then part of the signature
+        let mut ple_rows: Vec<Option<Vec<Vec<f32>>>> = Vec::new();
+        let mut gr = GraphRun { on: graph, stream: c.stream, no: 0, rows: n, hold, sig: Vec::new(), state: 0 };
+        if graph {
+            // the address table is current before a capture: its refresh is a pageable upload
+            arena.refresh_table(c)?;
+            gr.sig.push(arena.epoch);
+            for (li, lw) in lws.iter().enumerate() {
+                let rows = lw.ple.as_ref().map(|_| ple(li)).filter(|r| !r.is_empty());
+                if rows.is_some() {
+                    gr.sig.push((1u64 << 63) | li as u64);
+                }
+                ple_rows.push(rows);
+                // the recurrent state's buffers trade places every step
+                if let Mix::Gdn(g) = &lw.mix {
+                    gr.sig.extend([g.s.ptr, g.s2.ptr, g.ring.ptr, g.ring2.ptr]);
+                }
+            }
+        }
         let mut pend = false;
         for (li, (lw, layer)) in lws.iter_mut().zip(layers).enumerate() {
             if let Some(p) = &mut lw.ple
-                && let rows = ple(li)
+                && let rows = if graph { ple_rows[li].take().unwrap_or_default() } else { ple(li) }
                 && !rows.is_empty()
             {
                 if pend {
-                    k.inject(n)?;
+                    if gr.go(graphs)? {
+                        k.inject(n)?;
+                    }
                     pend = false;
                 }
+                // the rows come from the host: the run before ends here
+                gr.close(graphs)?;
                 k.ple(p, &rows, n, hold)?;
                 if tr {
                     trace.push(("post_ple", li, last(s.hyper.ptr, d.w)?));
                 }
                 k.lap(1)?;
             }
-            k.hc_mix_inj(&lw.attn, s.hyper.ptr, n, pend)?;
+            if gr.go(graphs)? {
+                k.hc_mix_inj(&lw.attn, s.hyper.ptr, n, pend)?;
+            }
             pend = false;
             if k.range {
                 k.range("attn normed", li, s.normed_h.ptr, n * d.w)?;
@@ -6451,13 +8230,19 @@ impl Seg {
             k.lap(2)?;
             match &mut lw.mix {
                 Mix::Gdn(g) => {
-                    k.gdn(g, n, hold)?;
+                    if gr.go(graphs)? {
+                        k.gdn(g, n, hold)?;
+                    } else {
+                        gdn_moved(g, d, hold);
+                    }
                     if !k.small(n) {
                         k.range("gdn out", li, s.ofh.ptr, n * d.nv * d.dv)?;
                     }
                     k.lap(3)?;
                 }
                 Mix::Qsa(a) => {
+                    // its launches depend on the position
+                    gr.close(graphs)?;
                     let grown = k.qsa(a, maskb, pos0, n)?;
                     *held += grown;
                     c.resident.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
@@ -6470,13 +8255,15 @@ impl Seg {
             if tr {
                 trace.push(("attn_out", li, last(s.blk.ptr, d.h)?));
             }
-            if !fuse {
+            if !fuse && gr.go(graphs)? {
                 k.inject(n)?;
             }
             if tr {
                 trace.push(("post_attn", li, last(s.hyper.ptr, d.w)?));
             }
-            k.hc_mix_inj(&lw.mlp, s.hyper.ptr, n, fuse)?;
+            if gr.go(graphs)? {
+                k.hc_mix_inj(&lw.mlp, s.hyper.ptr, n, fuse)?;
+            }
             if k.range {
                 k.range("moe normed", li, s.normed_h.ptr, n * d.w)?;
                 if !k.small(n) {
@@ -6490,29 +8277,42 @@ impl Seg {
             k.lap(2)?;
             match &lw.lat {
                 Some(lt) => k.moe_lat(lt, layer, lat.as_mut().ok_or("qwen4 cuda: a latent layer without its bank")?, li, n)?,
-                None => k.moe(&lw.moe, layer, li, arena, n, hold)?,
+                // a replayed run skips the host's part of the lean route too: the table is current, nothing lands
+                None => {
+                    if gr.go(graphs)? {
+                        k.moe(&lw.moe, layer, li, arena, n, hold)?;
+                    }
+                }
             }
             if tr {
                 trace.push(("moe_out", li, last(s.blk.ptr, d.h)?));
             }
             if fuse {
                 pend = true;
-            } else {
+            } else if gr.go(graphs)? {
                 k.inject(n)?;
             }
             if tr {
                 trace.push(("post_moe", li, last(s.hyper.ptr, d.w)?));
             }
         }
-        if pend {
+        if pend && gr.go(graphs)? {
             k.inject(n)?;
+        }
+        gr.close(graphs)?;
+        if graph_on() && !graph {
+            if k.lean_hits.load(Ordering::Relaxed) - hits0 == lws.len() {
+                lean_rows.insert((n, hold));
+            } else {
+                lean_rows.remove(&(n, hold));
+            }
         }
         *launch_ms = t_run.elapsed().as_secs_f64() * 1e3;
         let tail = || head.as_ref().zip(lm.as_ref()).ok_or_else(|| "qwen4 cuda: this card does not hold the model's head".to_string());
         match out {
             Out::Last(lg) => {
                 let (head, lm) = tail()?;
-                k.head(head, lm, n, lg)?;
+                k.head(head, lm, n, lg, logits_pin.as_ref().filter(|_| k.up.is_some()))?;
                 if tr {
                     trace.push(("head_in", layers.len(), k.grab(s.folded.ptr, d.h)?));
                     trace.push(("logits", layers.len(), lg.clone()));
@@ -6526,13 +8326,26 @@ impl Seg {
             Out::Pipe => c.record_event(*done_ev)?,
         }
         k.lap(9)?;
+        // the teacher dump (`CMF_QWEN_TEACHER_DUMP`): the rows of a pass that stands, before the MTP fill writes `hyper`
+        if !hold && let Some(t) = teacher.as_mut() {
+            match head.as_ref().zip(lm.as_ref()) {
+                Some((hh, lmh)) => t.pass(k, hh, lmh, pos0, n, held)?,
+                None => t.moved(pos0),
+            }
+        }
+        // the last of several cards: the MTP fill (here, or in the window's settle) pairs the final states with the
+        // embedding rows, which only the first card took
+        if mtp.is_some()
+            && mtp_fill()
+            && let Some(e) = peer_emb.filter(|e| e.len() >= n * d.h)
+        {
+            k.put_rows(s.emb.ptr, &e[..n * d.h])?;
+        }
         if hold {
             *pending = Some((pos0, n));
         } else {
             *pos = pos0 + n;
-            if let Some(m) = mtp.as_mut() {
-                k.keep_r(m, n - 1, pos0 + n)?;
-            }
+            mtp_keep_or_off(k, mtp, held, pos0, n)?;
             k.lean_flip.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(p) = &k.prof {
@@ -6570,7 +8383,7 @@ impl Seg {
     /// come back. `Ok(false)`: the window is too long for a partial settle
     /// (nothing changed; run the `m` tokens again with `forward`).
     fn settle(&mut self, m: usize, logits: Option<&mut Vec<f32>>, sync: bool) -> Res<bool> {
-        let Self { k, layers: lws, head, lm, pending, pos, mtp, logits_pin, .. } = self;
+        let Self { k, layers: lws, head, lm, held, pending, pos, mtp, logits_pin, teacher, .. } = self;
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
         let Some((pos0, n)) = pending.take() else {
@@ -6625,24 +8438,10 @@ impl Seg {
         }
         // the logits of row m - 1 (the segment with the head)
         match logits {
-            Some(logits) if n <= SMALL_ROWS => {
-                let src = s.out.ptr + ((m - 1) * d.vocab * 4) as u64;
-                if let Some(pin) = logits_pin.as_ref().filter(|p| p.len >= d.vocab * 4) {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(pin.ptr as *mut f32, d.vocab) };
-                    unsafe { cu::memcpy_dtoh_async(dst, src, c.stream) }.map_err(derr)?;
-                    c.sync()?;
-                    logits.clear();
-                    logits.extend_from_slice(dst);
-                } else {
-                    logits.clear();
-                    logits.resize(d.vocab, 0.0);
-                    unsafe { cu::memcpy_dtoh_async(logits.as_mut_slice(), src, c.stream) }.map_err(derr)?;
-                    c.sync()?;
-                }
-            }
+            Some(logits) if n <= SMALL_ROWS => k.logits_out(s.out.ptr + ((m - 1) * d.vocab * 4) as u64, logits, logits_pin.as_ref())?,
             Some(logits) => {
                 let (head, lm) = head.as_ref().zip(lm.as_ref()).ok_or_else(|| "qwen4 cuda: this card does not hold the model's head".to_string())?;
-                k.head(head, lm, m, logits)?;
+                k.head(head, lm, m, logits, logits_pin.as_ref().filter(|_| k.up.is_some()))?;
             }
             None => {
                 if sync {
@@ -6651,9 +8450,12 @@ impl Seg {
             }
         }
         *pos = pos0 + m;
-        if let Some(h) = mtp.as_mut() {
-            k.keep_r(h, m - 1, pos0 + m)?;
+        // a window's rows are not dumped: the teacher's sequence has a gap from here
+        if let Some(t) = teacher.as_mut() {
+            t.moved(pos0);
         }
+        // the rows that stand fill the head's cache at their positions
+        mtp_keep_or_off(k, mtp, held, pos0, m)?;
         k.lean_flip.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
         Ok(true)
     }

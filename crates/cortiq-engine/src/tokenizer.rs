@@ -326,6 +326,27 @@ pub fn template_reads_reasoning_effort(tpl: &str) -> bool {
     tpl.contains("reasoning_effort")
 }
 
+/// The `reasoning_effort` value a direct answer (`enable_thinking=false`)
+/// renders with. Each template names its own "no reasoning" level:
+/// Hy4-flash `no_think`, Inkling 2 the number `none`; a dial that has an
+/// `off` level (Qwen4: xhigh/high/low/off, where upstream defines
+/// `enable_thinking=False` as `reasoning_effort="off"` and raises on any
+/// other pairing; Minico-M1: off..max) gets `off`; GLM-5's budget, which
+/// has none of these, takes `low`.
+fn direct_answer_effort(tpl_src: &str, inkling: bool) -> &'static str {
+    if tpl_src.contains("no_think") {
+        "no_think"
+    } else if inkling {
+        "none"
+    } else if template_reads_reasoning_effort(tpl_src)
+        && (tpl_src.contains("'off'") || tpl_src.contains("\"off\""))
+    {
+        "off"
+    } else {
+        "low"
+    }
+}
+
 /// Close a template's generation-time `<think>` marker for direct answers.
 ///
 /// GLM-5's template ends in `<|assistant|><think>` and controls the reasoning
@@ -1559,13 +1580,7 @@ impl Tokenizer {
         // Inkling 2's dial is a number (`none` = 0, a direct answer) and its turn
         // has no think block to close
         let inkling = tpl_src.contains("<|content_model_end_sampling|>") && tpl_src.contains("Thinking effort level");
-        let off_effort: &'static str = if tpl_src.contains("no_think") {
-            "no_think"
-        } else if inkling {
-            "none"
-        } else {
-            "low"
-        };
+        let off_effort = direct_answer_effort(&tpl_src, inkling);
         env.add_template("chat", &tpl_src)?;
         let msgs: Vec<minijinja::Value> = messages
             .iter()
@@ -1693,13 +1708,7 @@ impl Tokenizer {
         // Hy4-flash's only `no_think` / `high` / `max` (it raises on `low`),
         // Inkling 2 a number (`none` = 0)
         let inkling = tpl_src.contains("<|content_model_end_sampling|>") && tpl_src.contains("Thinking effort level");
-        let off_effort: &'static str = if tpl_src.contains("no_think") {
-            "no_think"
-        } else if inkling {
-            "none"
-        } else {
-            "low"
-        };
+        let off_effort = direct_answer_effort(&tpl_src, inkling);
         env.add_template("chat", &tpl_src)?;
         let msgs: Vec<minijinja::Value> = messages
             .iter()

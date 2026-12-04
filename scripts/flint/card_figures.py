@@ -116,10 +116,16 @@ def fig(lang, bk, title, name, series, panels):
         # point sits just above).
         full = sorted((e for e in ends if e[0][3] == ctxs[-1]), key=lambda e: e[0][1])
         ys = [e[0][1] + 6 for e in full]
-        for i in range(1, len(ys)):
-            if ys[i] - ys[i - 1] < 24:
-                mid = (ys[i] + ys[i - 1]) / 2
-                ys[i - 1], ys[i] = mid - 12, mid + 12
+        # until no two names are closer than a line of text: three or more close ends push each other in turn
+        for _ in range(50):
+            moved = False
+            for i in range(1, len(ys)):
+                if ys[i] - ys[i - 1] < 23.9:
+                    mid = (ys[i] + ys[i - 1]) / 2
+                    ys[i - 1], ys[i] = mid - 12, mid + 12
+                    moved = True
+            if not moved:
+                break
         for (last, col, label, _), y in zip(full, ys):
             s.text(last[0] + 14, y, f"{label} {num(lang, last[2], 1 if last[2] < 100 else 0)}", 19, INK if col == BLUE else INK2, "700", "start")
         for last, col, label, prev in (e for e in ends if e[0][3] != ctxs[-1]):

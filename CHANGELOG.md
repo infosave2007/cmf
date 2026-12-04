@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.29] — 2026-12-04
+
+### Added
+- Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`, `model_type` `qwen4_moe`): the text model is the Qwen4 architecture that
+  Qwen3.8-Flash-Next brought (hyper-connections, QSA sparse attention, Gated DeltaNet, the n-gram PLE table, routed
+  and shared experts), so `cortiq convert` reads it as that family and the runtime runs it unchanged on the CPU,
+  Vulkan/wgpu, Metal through wgpu and CUDA. Missing config keys take upstream's defaults; the tokenizer, its config
+  and the chat template come from the checkpoint's `tokenizer-compat/` folder when the root has no `tokenizer.json`;
+  `--mtp-sidecar` and `tools/qwen4_mtp_fetch.py --repo` write its draft head beside the model.
+- CUDA, Qwen4 family: `CMF_QWEN_TEACHER_DUMP=<dir>` writes every row of a prompt pass and of plain decode steps
+  (draft verify windows excluded) for training a draft head against the quantized model that actually runs: its
+  token, position and the row before it, the final hyper-connection state (bf16) and the top `CMF_QWEN_TEACHER_TOPK`
+  (64) logits with the log-sum-exp over the whole vocabulary, ranked on the card. `meta.json` counts the rows and
+  any non-finite values. Off, it costs one branch a pass.
+
+### Changed
+- wgpu, Qwen4 family, a card that cannot hold every expert: after the prompt the expert arena stays as the prompt
+  left it unless expert packs are configured or `CMF_QWEN_SELF_PACK=1` (CUDA's default since the packs came). The
+  refill from the prompt's own routing dropped every resident expert a short prompt did not use, and the next
+  request read them back: Qwen4-35B-A3B on a 24 GB M4, a 116-token prompt's first token 27 s before, 3.8 s now.
+- Qwen4-35B-A3B with its MTP draft head: a round drafts only as deep as its drafts have been paying
+  (`CMF_QWEN_DRAFT_KEEP`: 0.3 on CUDA, 0.4 on Vulkan/wgpu by default for this model; other models keep the head's
+  full depth off the V100), and on Vulkan/wgpu the draft chain runs on the card with a 65 536-id draft vocabulary
+  (`CMF_QWEN_MTP_DEVICE_DRAFT`, `CMF_QWEN_DRAFT_VOCAB`; the V100 had both already). The head's drafts stand less
+  often than Qwen3.8-Flash-Next's (the first about 60–70 % of the time), so its third draft never paid. Such a
+  head's first round starts from that measured acceptance by position instead of from full trust, and every eighth
+  round tries one draft deeper than the depth in force. On an L4, q2tp, greedy 192 tokens, prose / code review: CUDA
+  75.8 / 78.1 tok/s (57.4 / 56.3 without the head; on the build before, 60.6 / 63.9 with three drafts a round
+  against 51.8 / 50.3 without); Vulkan with the chain on the card and one draft 57.6 / 59.9 (43.4 / 47.2 with three
+  on the host, 50.6 / 50.0 without). Vulkan's text is the same as without the head.
+- CUDA, Qwen4 family: the hyper-connection mix kernels run in one wave of the card's resident blocks with the next
+  round of weights in flight (`CMF_QWEN_HC_WAVE`), the route takes a warp a token with no barrier
+  (`CMF_QWEN_ROUTE_WARP`; off by default on a V100, whose route kernel is its own), and the routers and the GDN
+  layers' a/b rows stay f16 on the card when the file stores them f16 (`CMF_QWEN_F16_SMALL`). The output is the
+  same bits. Qwen4-35B-A3B q2tp on an L4, greedy 192 tokens, prose / code review: 57.4 / 56.3 tok/s without the
+  draft head (55.8 / 54.8 with the three off), 75.8 / 78.1 with it (74.3 / 75.7).
+- CUDA, Qwen4 family, decode: the arena holds every routed expert of the backbone and the MTP head's when the card
+  has the room, and a backbone held whole routes on the card with no admission, so each layer of a step or verify
+  window takes the lean path (`CMF_QWEN_HOLD_ALL`, `CMF_QWEN_WHOLE_ROUTE`); the plain head's vocabulary matvec and
+  the n-gram key/value projections run on the small path's kernels (`CMF_QWEN_HEAD_MVB`, `CMF_QWEN_PLE_MVB`); a
+  step's host rows and logits go through page-locked staging (`CMF_QWEN_UP_PIN`); a q4tp trunk projection stays
+  q4tp on the card instead of becoming an f16 plane (`CMF_QWEN_Q4_TRUNK`). For Qwen4-35B-A3B only, where each was
+  measured on an L4, the hyper-connection projections are held as q8_2f (`CMF_QWEN_HC_Q8`), the q2tp gate/up
+  kernel runs on int8 inputs with `__dp4a` (`CMF_QWEN_Q2_DP4A`), and a step's launches between two attention
+  mixers replay as CUDA graphs (`CMF_QWEN_CUDA_GRAPH`); KL against bf16 on a short prompt 0.457 with all of them,
+  0.452 before. On an L4, q2tp, 64 tokens without a prompt or the draft head: 46.2 tok/s before, 53.3 with the
+  arena and kernel changes, 60.2 with the three Qwen4-35B-A3B switches.
+- CUDA, Qwen4 family, prompts on sm_80 and later: a chunk's routed and shared experts run as grouped f16
+  tensor-core GEMMs straight from their raw slots, with f32 sums (`CMF_QWEN_PROMPT_GROUPED`); there is no dense
+  copy of each sub-batch's weights. Qwen4-35B-A3B q2tp on an L4 in `cortiq serve`: a 4 096-token prompt at 2 147
+  tok/s, 954 before; 16 384 tokens at 1 804 tok/s.
+- wgpu, Qwen4 family: q4tp dense matrices run on the card (one-row and verify-window batch kernels;
+  `CMF_QWEN_Q4TP`, `CMF_QWEN_Q4TP_BATCH`) instead of sending the token to the host; on 32-lane subgroups a
+  one-token q8_2f step fuses its projections into one launch (`CMF_QWEN_FUSE_MV`, Apple GPUs included unless
+  `CMF_QWEN_SG_APPLE=0`) and greedy decode takes its argmax on the card (`CMF_QWEN_DEV_ARGMAX`). The q8_2f
+  hyper-connections (`CMF_QWEN_HC_Q8`) are on by default for Qwen4-35B-A3B.
+- An expert-routing profile given with `CMF_QWEN_PROFILE` warms the arena and is then dropped unless
+  `CMF_QWEN_PROFILE_SAVE` names a file to save the run's routing to: a live profile kept every layer copying its
+  cold lists and MoE inputs back to the host and every prompt chunk waiting for that readback.
+
+### Fixed
+- Chat templates with an `off` step on their reasoning-effort scale (Qwen4's) get `off` for `enable_thinking: false`
+  / `--no-think`; they got `low`, which the Qwen4 template rejects, and the turn fell back to plain ChatML without
+  the effort line.
+- wgpu, Qwen4 family: on a card below 24 GiB the 2–4 GiB carve-out under the expert arena gives way to the smallest
+  arena the device path runs with, the streamed prompt's included. On an 8 GB card the shared experts had no room
+  and the model ran on the host at 2–3 tok/s.
+- CUDA, Qwen4 family with the MTP draft head: the head's attention cache gets an entry at every position, the main
+  model's final state of that row paired with the next token's embedding, as the reference drafter's pass over the
+  target's tokens writes it (after each prompt chunk, decode step and settled verify window: one batched pass of
+  the head's input projections and its key, value and index-key rows). Only the draft cells wrote it before: the
+  prompt's positions stayed zero keys inside the head's softmax, and accepted positions kept the chained draft
+  states. The main model's output is unchanged; `CMF_QWEN_MTP_FILL=0` turns the fill off.
+
 ## [0.9.28] — 2026-12-04
 
 ### Fixed
