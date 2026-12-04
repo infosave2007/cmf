@@ -765,6 +765,12 @@ mod tests {
 
     #[test]
     fn profile_codecs() {
+        // the --tensor-quant overrides are process-global and converting tests set them
+        // (Maxwell's reference check: `*=f16`) under ENV_LOCK; a policy check holds it too
+        let _env = crate::convert::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::convert::set_tensor_quant_overrides(&[]).unwrap();
         let gu = "model.layers.3.mlp.experts.7.gate_proj.weight";
         assert_eq!(matrix_codec(gu, Profile::Q4), Quant::Q4TiledP);
         assert_eq!(matrix_codec(gu, Profile::Q8), Quant::Q8_2f);

@@ -1627,7 +1627,10 @@ pub(crate) fn qwen4_mtp_sidecar() -> bool {
 /// `lm_head.weight=q8_2f`, `model.layers.*.mlp.down_proj.weight=q8_2f`.
 /// The file keeps its profile name (the requested `--quant`); only the
 /// per-tensor dtypes in the directory change, which every reader already
-/// dispatches on.
+/// dispatches on. Tests run on threads of one process: a test that sets
+/// them, and a test that asserts a packer's codec policy, holds
+/// `tests::ENV_LOCK` (a `*=f16` set by one test made another's policy
+/// check read `Exact`).
 static TENSOR_QUANT_OVERRIDES: Mutex<Vec<(String, Quant)>> = Mutex::new(Vec::new());
 
 /// Parse one `PATTERN=QUANT` override.
@@ -2221,7 +2224,12 @@ fn profile_quant(arch: &ModelArch, requested: Quant, name: &str) -> Quant {
     } else {
         requested
     };
-    let expert_gu = q2tp_expert_gate_or_up(name)
+    // Recursive Flint's released q2tp profile puts only the routed experts'
+    // gate/up on the 2-bit plane: the always-active shared expert stays q4tp
+    // (47 MB over 47 layers), the layout `repair-flint` and `flint-hybrid`
+    // validate and the native-Metal selected-expert route executes.
+    let flint_shared = arch.arch_name == "flint" && name.contains(".mlp.shared_expert.");
+    let expert_gu = (q2tp_expert_gate_or_up(name) && !flint_shared)
         || (matches!(requested, Quant::Q2TiledP)
             && arch.moe.is_none()
             && q2tp_dense_gate_or_up(name));
@@ -10119,8 +10127,8 @@ pub fn run_convert_multi_excluding(
     let downloaded;
     let mut stream_shards: Vec<String> = Vec::new();
     let mut stream_repo: Option<String> = None;
-    // Only the M3 route fills this. Other streamed converters deliberately
-    // preserve their established `main` behavior below.
+    // Only the M3 and Flint routes fill this. Other streamed converters
+    // deliberately preserve their established `main` behavior below.
     let mut stream_revision: Option<String> = None;
     let local_ready_dir = local_ready_dir_from_env();
     let dir: &Path = if Path::new(model).join("config.json").exists() {
@@ -10145,11 +10153,25 @@ pub fn run_convert_multi_excluding(
                 hf_download_opts_at_revision(repo, hf_token, false, Some(&revision))?;
             stream_revision = Some(revision);
             downloaded
+        } else if let Some(release) = crate::flint::release_for_repo(repo) {
+            // Recursive Flint releases share one catalogue and differ only in
+            // their weights: read the reviewed commit, never a moving `main`,
+            // and record it so the file names the release it holds.
+            eprintln!(
+                "  Flint: reading {} at reviewed revision {}",
+                release.repo, release.revision
+            );
+            stream_revision = Some(release.revision.to_string());
+            hf_download_opts_at_revision(release.repo, hf_token, false, Some(release.revision))?
         } else {
             hf_download_opts(repo, hf_token, false)?
         };
         stream_shards = shards;
-        stream_repo = Some(repo.to_string());
+        stream_repo = Some(
+            crate::flint::release_for_repo(repo)
+                .map_or(repo, |release| release.repo)
+                .to_string(),
+        );
         downloaded = d;
         downloaded.as_path()
     } else {
@@ -12396,6 +12418,20 @@ pub fn run_convert_multi_excluding(
             p
         }
         None => provenance,
+    };
+    // Recursive Flint: the release (repo id and reviewed commit) and the
+    // upstream sampling settings belong in the file, as `repair-flint` and
+    // `flint-hybrid` read them.
+    let provenance = if arch.arch_name == "flint" {
+        let mut p = provenance;
+        if let (Some(repo), Some(revision)) = (stream_repo.as_deref(), stream_revision.as_deref()) {
+            p["source_model"] = serde_json::json!(repo);
+            p["source_revision"] = serde_json::json!(revision);
+        }
+        p["sampling"] = crate::flint::flint_sampling();
+        p
+    } else {
+        provenance
     };
     let provenance = match sampling_defaults() {
         Some(s) => {
@@ -17338,6 +17374,20 @@ mod hunyuan_tests {
                 .collect::<Vec<_>>(),
             vec![0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 48]
         );
+        // The released q2tp profile: routed gate/up on q2tp; the routed down,
+        // the shared expert and the rest on q4tp.
+        let q = |name: &str| profile_quant(&arch, Quant::Q2TiledP, name);
+        assert_eq!(q("model.layers.2.mlp.experts.7.gate_proj.weight"), Quant::Q2TiledP);
+        assert_eq!(q("model.layers.2.mlp.experts.7.up_proj.weight"), Quant::Q2TiledP);
+        assert_eq!(q("model.layers.2.mlp.experts.7.down_proj.weight"), Quant::Q4TiledP);
+        for leaf in ["gate_proj", "up_proj", "down_proj"] {
+            assert_eq!(
+                q(&format!("model.layers.2.mlp.shared_expert.{leaf}.weight")),
+                Quant::Q4TiledP
+            );
+        }
+        assert_eq!(q("model.layers.0.mlp.gate_proj.weight"), Quant::Q4TiledP);
+        assert_eq!(q("model.layers.0.self_attn.q_proj.weight"), Quant::Q4TiledP);
     }
 
     #[test]

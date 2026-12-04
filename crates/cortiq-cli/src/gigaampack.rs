@@ -458,6 +458,12 @@ mod tests {
 
     #[test]
     fn only_encoder_matrices_quantize() {
+        // the --tensor-quant overrides are process-global and converting tests set them
+        // (Maxwell's reference check: `*=f16`) under ENV_LOCK; a policy check holds it too
+        let _env = crate::convert::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::convert::set_tensor_quant_overrides(&[]).unwrap();
         let q8 = Profile::Quant(Quant::Q8_2f);
         let q4 = Profile::Quant(Quant::Q4TiledP);
         let ff = "model.encoder.encoder.encoders.1.layers.3.feed_forward1.in_proj.weight";
