@@ -16688,6 +16688,7 @@ impl Pipeline {
                     .or_else(|| t.q8_2f_parts().map(|(i, r, c, rs, _)| (i, r, c, rs)))
                     .or_else(|| t.q4t_parts().map(|(i, r, c)| (i, r, c, &[][..])))
                     .or_else(|| t.q4tp_parts().map(|(i, r, c)| (i, r, c, &[][..])))
+                    .or_else(|| t.f16_parts().map(|(i, r, c)| (i, r, c, &[][..])))
             }
             fn cf(t: &QTensor) -> &[f32] {
                 t.q8_2f_parts().map_or(&[][..], |(_, _, _, _, cf)| cf)

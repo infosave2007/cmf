@@ -208,6 +208,18 @@ impl QTensor {
     /// Wrap a directory tensor without dequantizing the payload.
     /// Falls back to dequantized f32 for dtypes without a fused kernel.
     pub fn from_model(model: &Arc<CmfModel>, name: &str) -> Result<Self, String> {
+        Self::from_model_with(model, name, false)
+    }
+
+    /// `from_model` for the text pipeline's loader: an f16 file keeps its
+    /// matrices mapped when no CUDA/wgpu graph runs (see the F16 arm). The
+    /// other stacks (speech, image, video) read their f16 weights through
+    /// f32 views and keep the copy.
+    pub fn from_model_text(model: &Arc<CmfModel>, name: &str) -> Result<Self, String> {
+        Self::from_model_with(model, name, true)
+    }
+
+    fn from_model_with(model: &Arc<CmfModel>, name: &str, text: bool) -> Result<Self, String> {
         // Indexed lookup: the linear directory scan made pipeline build
         // O(N²) on MoE/skills files with thousands of tensors.
         let idx = model
@@ -413,13 +425,20 @@ impl QTensor {
                 )?)))
             }
             // Native f16 weights stay memory-mapped on disk/pagecache (half RAM & bandwidth)
-            // and stream through fused AVX-512F / AVX2+F16C SIMD kernels. Only for the
-            // Embryo stack, whose CPU kernels and GPU packers read them mapped: elsewhere
-            // an f16 matrix has no graph kind as a mapped tensor, and Flint 1.1's f16
-            // router alone sent its CUDA decode from 92 tok/s to 2.6 (graph refused).
+            // and stream through fused AVX-512F / AVX2+F16C / NEON SIMD kernels. The Embryo
+            // stack always (its CPU kernels and GPU packers read them mapped); a text model's
+            // f16 file (`quant_type` F16, `from_model_text`) too when no CUDA/wgpu graph runs:
+            // there the f32 copy fed only the scalar f32 reference kernel, four times slower
+            // than q8, and the Metal graph takes the mapped rows (`gpu_metal::dense_f16`).
+            // A mapped f16 matrix has no CUDA/wgpu graph kind: Flint 1.1's f16 router alone
+            // sent its CUDA decode from 92 tok/s to 2.6 (graph refused), so quantized files
+            // and those runs keep the f32 copy. `CMF_F16_MMAP=0` keeps it everywhere.
             TensorDtype::F16
                 if cols % 16 == 0
-                    && model.header.arch.arch_name == "cortiq_embryo"
+                    && (model.header.arch.arch_name == "cortiq_embryo"
+                        || (text
+                            && model.header.quant_type == cortiq_core::QuantType::F16
+                            && !crate::gpu::graph_reads_f32_views()))
                     && rows
                         .checked_mul(cols)
                         .and_then(|n| n.checked_mul(2))
@@ -615,7 +634,30 @@ impl QTensor {
                 return Some((idx, *e.shape.first()?, *e.shape.get(1)?));
             }
         }
+        // Dense half rows of an f16 file (`gpu_metal::dense_f16`); the
+        // Embryo stack keeps its own graph.
+        if let Some(p) = self.f16_parts() {
+            return Some(p);
+        }
         self.q1_parts()
+    }
+
+    /// (directory idx, rows, cols) of a mapped f16 matrix outside the Embryo
+    /// stack (an f16 file under `from_model_text`): the Metal chunk-prefill
+    /// graph's `MmKind::F16` slot, empty row scales like q4t.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn f16_parts(&self) -> Option<(usize, usize, usize)> {
+        match self {
+            Self::Mapped {
+                model,
+                idx,
+                dtype: TensorDtype::F16,
+                rows,
+                cols,
+                ..
+            } if model.header.arch.arch_name != "cortiq_embryo" => Some((*idx, *rows, *cols)),
+            _ => None,
+        }
     }
 
     /// (directory idx, rows, cols) of a q4_tiled mapped tensor. The

@@ -1183,6 +1183,21 @@ enum Backend {
     Cuda,
 }
 
+/// Whether the selected backend builds its graphs from host f32 views of
+/// the unquantized weights (CUDA, wgpu). Metal reads the file's own bytes,
+/// and the CPU kernels read f16 straight from the map.
+pub fn graph_reads_f32_views() -> bool {
+    match backend() {
+        Backend::None => false,
+        #[cfg(target_os = "macos")]
+        Backend::Metal => false,
+        #[cfg(feature = "gpu")]
+        Backend::Wgpu => true,
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => true,
+    }
+}
+
 /// The selected backend's name for reports: "metal", "wgpu" or "cpu".
 pub fn backend_name() -> String {
     match backend() {
