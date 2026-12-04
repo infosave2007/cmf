@@ -208,6 +208,18 @@ impl QTensor {
     /// Wrap a directory tensor without dequantizing the payload.
     /// Falls back to dequantized f32 for dtypes without a fused kernel.
     pub fn from_model(model: &Arc<CmfModel>, name: &str) -> Result<Self, String> {
+        Self::from_model_with(model, name, false)
+    }
+
+    /// `from_model` for the text pipeline's loader: an f16 file keeps its
+    /// matrices mapped when no CUDA/wgpu graph runs (see the F16 arm). The
+    /// other stacks (speech, image, video) read their f16 weights through
+    /// f32 views and keep the copy.
+    pub fn from_model_text(model: &Arc<CmfModel>, name: &str) -> Result<Self, String> {
+        Self::from_model_with(model, name, true)
+    }
+
+    fn from_model_with(model: &Arc<CmfModel>, name: &str, text: bool) -> Result<Self, String> {
         // Indexed lookup: the linear directory scan made pipeline build
         // O(N²) on MoE/skills files with thousands of tensors.
         let idx = model
@@ -413,13 +425,20 @@ impl QTensor {
                 )?)))
             }
             // Native f16 weights stay memory-mapped on disk/pagecache (half RAM & bandwidth)
-            // and stream through fused AVX-512F / AVX2+F16C SIMD kernels. Only for the
-            // Embryo stack, whose CPU kernels and GPU packers read them mapped: elsewhere
-            // an f16 matrix has no graph kind as a mapped tensor, and Flint 1.1's f16
-            // router alone sent its CUDA decode from 92 tok/s to 2.6 (graph refused).
+            // and stream through fused AVX-512F / AVX2+F16C / NEON SIMD kernels. The Embryo
+            // stack always (its CPU kernels and GPU packers read them mapped); a text model's
+            // f16 file (`quant_type` F16, `from_model_text`) too when no CUDA/wgpu graph runs:
+            // there the f32 copy fed only the scalar f32 reference kernel, four times slower
+            // than q8, and the Metal graph takes the mapped rows (`gpu_metal::dense_f16`).
+            // A mapped f16 matrix has no CUDA/wgpu graph kind: Flint 1.1's f16 router alone
+            // sent its CUDA decode from 92 tok/s to 2.6 (graph refused), so quantized files
+            // and those runs keep the f32 copy. `CMF_F16_MMAP=0` keeps it everywhere.
             TensorDtype::F16
                 if cols % 16 == 0
-                    && model.header.arch.arch_name == "cortiq_embryo"
+                    && (model.header.arch.arch_name == "cortiq_embryo"
+                        || (text
+                            && model.header.quant_type == cortiq_core::QuantType::F16
+                            && !crate::gpu::graph_reads_f32_views()))
                     && rows
                         .checked_mul(cols)
                         .and_then(|n| n.checked_mul(2))
@@ -615,7 +634,30 @@ impl QTensor {
                 return Some((idx, *e.shape.first()?, *e.shape.get(1)?));
             }
         }
+        // Dense half rows of an f16 file (`gpu_metal::dense_f16`); the
+        // Embryo stack keeps its own graph.
+        if let Some(p) = self.f16_parts() {
+            return Some(p);
+        }
         self.q1_parts()
+    }
+
+    /// (directory idx, rows, cols) of a mapped f16 matrix outside the Embryo
+    /// stack (an f16 file under `from_model_text`): the Metal chunk-prefill
+    /// graph's `MmKind::F16` slot, empty row scales like q4t.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn f16_parts(&self) -> Option<(usize, usize, usize)> {
+        match self {
+            Self::Mapped {
+                model,
+                idx,
+                dtype: TensorDtype::F16,
+                rows,
+                cols,
+                ..
+            } if model.header.arch.arch_name != "cortiq_embryo" => Some((*idx, *rows, *cols)),
+            _ => None,
+        }
     }
 
     /// (directory idx, rows, cols) of a q4_tiled mapped tensor. The
@@ -5730,16 +5772,36 @@ fn qmatmat(
         dispatch_rows(pool, rows, &run);
         return;
     }
+    // Exact float activations — an Embryo or Flint file's default, and
+    // `CMF_SDOT=0`. This was a scalar loop: an Embryo-340M q8_2f prompt
+    // read at 8.6 tok/s on an x86 core while the token path, on the
+    // vector dot below, read 90. Every cell is now that dot, the one
+    // `qmatvec` takes, so a batched prefill equals the token path cell for
+    // cell; on x86 four tokens share one widening of the row.
     let out_addr = SendMut(out.as_mut_ptr());
     let run = |start: usize, end: usize| {
         for o in start..end {
             let row = &q[o * cols..(o + 1) * cols];
-            for (bi, x) in pre.iter().enumerate() {
-                let mut acc = 0f32;
-                for j in 0..cols {
-                    acc += (row[j] as i8) as f32 * x[j];
+            let s = row_scale[o];
+            let mut bi = 0usize;
+            #[cfg(target_arch = "x86_64")]
+            if avx2_enabled() {
+                while bi + 4 <= b {
+                    let xs = [&*pre[bi], &*pre[bi + 1], &*pre[bi + 2], &*pre[bi + 3]];
+                    // SAFETY: AVX2+FMA checked; every stream holds `cols` values.
+                    let d = unsafe { dot_i8_f32_avx2_x4(row, xs) };
+                    for (k, v) in d.into_iter().enumerate() {
+                        // SAFETY: disjoint row ranges per worker.
+                        unsafe { *out_addr.at((bi + k) * rows + o) = v * s };
+                    }
+                    bi += 4;
                 }
-                unsafe { *out_addr.at(bi * rows + o) = acc * row_scale[o] };
+            }
+            while bi < b {
+                let v = dot_i8_f32(row, &pre[bi]) * s;
+                // SAFETY: disjoint row ranges per worker.
+                unsafe { *out_addr.at(bi * rows + o) = v };
+                bi += 1;
             }
         }
     };
@@ -13167,6 +13229,52 @@ unsafe fn dot_i8_i8_vnni(w: &[u8], xq: &[i8]) -> i32 {
     }
 }
 
+/// `dot_i8_f32_avx2` for four activation streams over one i8 row: the row
+/// is widened to f32 once for all four. Each stream keeps that kernel's two
+/// accumulators, its reduction and its scalar tail, so every result is
+/// bit-identical to the one-stream call.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_f32_avx2_x4(w: &[u8], xs: [&[f32]; 4]) -> [f32; 4] {
+    // SAFETY: callers uphold slice-length contracts (every stream and the
+    // row hold at least `xs[0].len()` values).
+    unsafe {
+        use core::arch::x86_64::*;
+        let n = xs[0].len();
+        let wp = w.as_ptr();
+        let p = [xs[0].as_ptr(), xs[1].as_ptr(), xs[2].as_ptr(), xs[3].as_ptr()];
+        let mut a0 = [_mm256_setzero_ps(); 4];
+        let mut a1 = [_mm256_setzero_ps(); 4];
+        let mut j = 0usize;
+        while j + 16 <= n {
+            let wb = _mm_loadu_si128(wp.add(j) as *const __m128i);
+            let lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wb));
+            let hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(wb)));
+            for k in 0..4 {
+                a0[k] = _mm256_fmadd_ps(lo, _mm256_loadu_ps(p[k].add(j)), a0[k]);
+                a1[k] = _mm256_fmadd_ps(hi, _mm256_loadu_ps(p[k].add(j + 8)), a1[k]);
+            }
+            j += 16;
+        }
+        let mut out = [0f32; 4];
+        for k in 0..4 {
+            let acc = _mm256_add_ps(a0[k], a1[k]);
+            let hi128 = _mm256_extractf128_ps::<1>(acc);
+            let s128 = _mm_add_ps(_mm256_castps256_ps128(acc), hi128);
+            let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+            let s32 = _mm_add_ss(s64, _mm_shuffle_ps::<1>(s64, s64));
+            let mut sum = _mm_cvtss_f32(s32);
+            let mut t = j;
+            while t < n {
+                sum += (*wp.add(t) as i8) as f32 * *p[k].add(t);
+                t += 1;
+            }
+            out[k] = sum;
+        }
+        out
+    }
+}
+
 /// i8 row · f32 x via AVX2/FMA (x86 mirror of `dot_i8_f32_neon`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -14942,6 +15050,44 @@ mod tests {
         assert_eq!(raw, vec![-24.0]);
         assert_eq!(affine, vec![-8.0]);
         assert!((affine[0] - (raw[0] + 0.5 * cols as f32)).abs() < 1e-6);
+    }
+
+    /// Under exact float activations (an Embryo file's default) the batched
+    /// q8 GEMM of a prefill must compute what the token path's `qmatvec`
+    /// computes, bit for bit: four-token blocks, the token tail, a 16-lane
+    /// body and a scalar column tail.
+    #[test]
+    fn exact_q8_matmat_equals_token_matvec_cell_for_cell() {
+        use std::borrow::Cow;
+        super::float_activations_scope(|| {
+            let (rows, cols, b) = (5usize, 70usize, 7usize);
+            let q: Vec<u8> = (0..rows * cols).map(|i| ((i * 37 + 11) % 255) as u8).collect();
+            let row_scale: Vec<f32> = (0..rows).map(|r| 0.01 + r as f32 * 0.003).collect();
+            let xs: Vec<Vec<f32>> = (0..b)
+                .map(|t| (0..cols).map(|j| ((t * 31 + j * 17) % 23) as f32 * 0.137 - 1.4).collect())
+                .collect();
+            let pre: Vec<Cow<'_, [f32]>> = xs.iter().map(|x| Cow::Borrowed(x.as_slice())).collect();
+            let mut out = vec![0f32; b * rows];
+            super::qmatmat(&q, &row_scale, &pre, rows, cols, &mut out, None);
+            for (t, x) in xs.iter().enumerate() {
+                let mut one = vec![0f32; rows];
+                super::qmatvec(
+                    &q,
+                    &[],
+                    &row_scale,
+                    x,
+                    &[],
+                    cortiq_core::TensorDtype::Q8Row,
+                    rows,
+                    cols,
+                    &mut one,
+                    None,
+                );
+                for r in 0..rows {
+                    assert_eq!(out[t * rows + r].to_bits(), one[r].to_bits(), "token {t} row {r}");
+                }
+            }
+        });
     }
 
     #[test]

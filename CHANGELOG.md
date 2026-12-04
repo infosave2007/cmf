@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.28] — 2026-12-04
+
+### Fixed
+- A q8 prompt on an x86 CPU (and on ARM Linux) under exact float activations — the default of an Embryo or Flint
+  file, and `CMF_SDOT=0` — ran its batched GEMM as a scalar loop: Embryo-340M q8_2f read a prompt at 8.4 tok/s on
+  an i9-11900K core while the token path read 91. Every cell is now the token path's vector dot (bit-identical to
+  it), with four tokens sharing one widening of the weight row on AVX2: 136 tok/s on one core, 236 on two.
+- A two-core machine, such as a free Hugging Face CPU Space, ran a model on one core: the default pool of
+  cores − 1 workers came to 1, which meant serial. The default is now one worker next to the caller, and
+  `cortiq serve` with one slot keeps it (it set the count by hand). Embryo-340M q8_2f decode on two i9-11900K
+  cores: 74 → 116 tok/s. An explicit `CMF_THREADS=1` still means serial.
+- An f16 file of a text model ran every matrix through the scalar f32 reference kernel: the loader expanded f16
+  to an f32 copy for every architecture but Embryo, and the Metal graphs had no f16 kind, so the file never took
+  them. The text loader now keeps an f16 file's matrices mapped when no CUDA or wgpu graph runs (the CPU, Apple
+  Metal), the CPU reads them with its f16 SIMD kernels, and the Metal token and prompt graphs read the half rows
+  straight from the file (`f16_matvec_r4`, and `f16_mul_mm` with f32 tiles). SmolLM2-360M-Instruct f16 on an M4,
+  best runs: CPU decode 39 → 79 tok/s, a 512-token prompt 110 → 330; GPU decode 40 → 100, the prompt 111 →
+  2,733. Peak memory of a CPU run 1.78 GB → 0.13 GB; perplexity unchanged (8.827 over 1,024 tokens on the old
+  path, the new CPU and the GPU). On two i9-11900K cores: decode 9.3 → 39.7 tok/s, a 256-token prompt 31 → 269,
+  2.39 GB → 0.79 GB of resident memory. CUDA and wgpu runs, quantized files and the speech, image and video stacks keep
+  the f32 copy (Flint 1.1's f16 router has no graph kind there). `CMF_F16_MMAP=0` keeps it everywhere,
+  `CMF_METAL_F16=0` keeps f16 off the Metal graphs.
+
 ### Changed
 - `cortiq loglik` on the device scorer (CUDA, wgpu): consecutive requests with one context and one-token
   continuations — the answer letters of a multiple-choice question — share one forward, every letter read off the

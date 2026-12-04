@@ -942,7 +942,7 @@ pub(crate) fn load_matrix(
         let data = load_f32(model, name, &Overlay::None).map_err(err)?;
         Ok(QTensor::from_f32(data, entry.shape[0], entry.shape[1]))
     } else {
-        QTensor::from_model(model, name).map_err(err)
+        QTensor::from_model_text(model, name).map_err(err)
     }
 }
 

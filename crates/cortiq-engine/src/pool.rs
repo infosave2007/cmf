@@ -26,7 +26,8 @@
 //! park-immediately for share-the-box serving.
 //!
 //! `CMF_THREADS` env: 0/1 = serial, N = worker count
-//! (default: available_parallelism − 1, capped at 8).
+//! (default: available_parallelism − 1, capped at 32; on a two-core
+//! machine that default is one worker next to the caller).
 
 use std::sync::Arc;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -356,11 +357,12 @@ impl Pool {
         None
     }
 
-    /// The thread count `from_env` would use RIGHT NOW: forced (C ABI)
+    /// The worker count `from_env` would use RIGHT NOW: forced (C ABI)
     /// > CMF_THREADS > big-core topology > available_parallelism−1.
-    /// > ≤1 means the model runs serial (no pool). Introspection
-    /// > (`execution_mode`, status endpoints) must report THIS, not
-    /// > available_parallelism.
+    /// > 0, or an explicit 1, means the model runs serial (no pool); a
+    /// > default 1 (a two-core machine) is one worker next to the caller.
+    /// > Introspection (`execution_mode`, status endpoints) must report
+    /// > THIS, not available_parallelism.
     pub fn effective_threads() -> usize {
         let forced = FORCED_THREADS.load(std::sync::atomic::Ordering::Relaxed);
         if forced > 0 {
@@ -393,11 +395,21 @@ impl Pool {
     /// Without the env, heterogeneous ARM defaults to its BIG cores.
     pub fn from_env() -> Option<Arc<Self>> {
         let n = Self::effective_threads();
-        if n <= 1 {
+        // An explicit 1 keeps its documented meaning, serial. The default
+        // (cores − 1) is 1 only on a two-core machine, where it meant the
+        // second core sat idle: a free Hugging Face CPU Space (2 vCPU) ran
+        // Embryo-340M on one. There it is one worker next to the caller.
+        if n == 0 || (n == 1 && Self::threads_explicit()) {
             None
         } else {
             Some(Arc::new(Self::new(n)))
         }
+    }
+
+    /// Was the worker count set by hand (C ABI or `CMF_THREADS`)?
+    fn threads_explicit() -> bool {
+        FORCED_THREADS.load(std::sync::atomic::Ordering::Relaxed) > 0
+            || std::env::var_os("CMF_THREADS").is_some()
     }
 
     /// Spawned worker threads (the caller joins each job on top).

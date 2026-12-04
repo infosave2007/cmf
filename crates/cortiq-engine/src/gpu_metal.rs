@@ -54,6 +54,10 @@ pub mod mhc;
 #[doc(hidden)]
 pub mod moe_q8;
 
+// Dense f16 projections (an f16 file) on the token graph and the batch
+// graph — child module, `gpu_metal/dense_f16.rs`.
+mod dense_f16;
+
 // Gemma-4 (humanizer 12B) on the token graph and the chunk prefill —
 // child module, `gpu_metal/gemma4.rs`.
 #[doc(hidden)]
@@ -11195,6 +11199,8 @@ pub enum MmKind {
     Q4t,
     /// q4tp — 16 B nibble stride, scale from the row ladder.
     Q4tp,
+    /// Dense half rows of an f16 file (`dense_f16::enc_matmat`, f32 tiles).
+    F16,
 }
 
 /// Which GPU kernel a graph projection uses.
@@ -11229,6 +11235,8 @@ enum ProjKind {
         row_scale: Buffer,
         col_field: Option<Buffer>,
     },
+    /// Dense half rows of an f16 file (`dense_f16`).
+    F16,
 }
 
 /// Encode q4_block matvec (precise 4-bit, no overlay). Split layout: packed
@@ -12940,6 +12948,7 @@ fn note_weight_bytes(kind: &ProjKind, rows: usize, gpr: usize) {
         ProjKind::Q1 | ProjKind::Q1t => 5,
         // 4.5 B per 32-tile: counted below in exact eighths.
         ProjKind::Q1g => 0,
+        ProjKind::F16 => 64,
         _ => 16,
     };
     let add = if matches!(kind, ProjKind::Q1g) {
@@ -13023,6 +13032,12 @@ fn encode_proj(
                 rows,
                 gpr,
             );
+        }
+        ProjKind::F16 => {
+            // proj_abs admits F16 only once the kernels compiled.
+            if let Some(p) = dense_f16::pipes(c) {
+                dense_f16::enc_matvec(p, enc, fbuf, abs, in_buf, out_buf, rows, gpr * GROUP_SIZE);
+            }
         }
     }
 }
@@ -13478,6 +13493,55 @@ pub fn q4tp_matvec_for_test(
     true
 }
 
+/// The dense f16 kernels on one mapped f16 tensor: `xs` holds `nb` rows of
+/// `cols`; `nb == 1` runs the token graph's matvec, more the prompt GEMM.
+/// `out` gets `[nb × rows]`. False when the device or the tensor refuses.
+#[doc(hidden)]
+pub fn f16_matmul_for_test(
+    model: &Arc<CmfModel>,
+    idx: usize,
+    xs: &[f32],
+    nb: usize,
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) -> bool {
+    let Some(c) = ctx() else { return false };
+    let Some(p) = dense_f16::pipes(c) else { return false };
+    if cols % GROUP_SIZE != 0 || xs.len() != nb * cols || out.len() != nb * rows {
+        return false;
+    }
+    let entry = &model.tensors[idx];
+    let Some(abs) = model.entry_abs_offset(entry) else {
+        return false;
+    };
+    let Some((fbuf, safe_len)) = file_buffer(c, model) else {
+        return false;
+    };
+    if abs % 8 != 0 || abs + rows * cols * 2 > safe_len {
+        return false;
+    }
+    let new_buf = |nbytes: usize| c._device.new_buffer(nbytes as u64, MTLResourceOptions::StorageModeShared);
+    let xs_buf = new_buf(xs.len() * 4);
+    unsafe {
+        std::ptr::copy_nonoverlapping(xs.as_ptr(), xs_buf.contents() as *mut f32, xs.len());
+    }
+    let y_buf = new_buf(out.len() * 4);
+    let cmd = c.queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    if nb == 1 {
+        dense_f16::enc_matvec(p, enc, &fbuf, abs, &xs_buf, &y_buf, rows, cols);
+    } else {
+        dense_f16::enc_matmat(p, enc, &fbuf, abs, &xs_buf, &y_buf, nb, rows, cols);
+    }
+    enc.end_encoding();
+    submit_and_wait(c, cmd, &[&y_buf]);
+    unsafe {
+        std::ptr::copy_nonoverlapping(y_buf.contents() as *const f32, out.as_mut_ptr(), out.len());
+    }
+    true
+}
+
 /// Time `reps` back-to-back matvec dispatches in ONE command buffer, so the
 /// number is kernel cost and not submit latency — a single-dispatch timing
 /// is ~0.25 ms of round trip on Metal and hides everything smaller.
@@ -13718,6 +13782,13 @@ fn enc_mul_mm(
     // q4t has no function-constant twin (its K loop is already tile-shaped
     // and fully unrolled over the 18 B group), so it takes the generic
     // pipeline; q8 keeps the cols/rows-specialized one.
+    if kind == MmKind::F16 {
+        // Admitted only once the kernels compiled (`abs_of`).
+        if let Some(p) = dense_f16::pipes(c) {
+            dense_f16::enc_matmat(p, enc, fbuf, abs, xs, y, b, rows, cols);
+        }
+        return;
+    }
     let (cols_u, rows_u, b_u) = (cols as u32, rows as u32, b as u32);
     if kind != MmKind::Q8 {
         enc.set_compute_pipeline_state(if kind == MmKind::Q4tp {
@@ -14397,6 +14468,7 @@ pub fn chunk_run_gpu(
             Some(match l.model.tensors.get(t.0)?.dtype {
                 cortiq_core::TensorDtype::Q4Tiled => MmKind::Q4t,
                 cortiq_core::TensorDtype::Q4TiledP => MmKind::Q4tp,
+                cortiq_core::TensorDtype::F16 => MmKind::F16,
                 _ => MmKind::Q8,
             })
         };
@@ -14404,6 +14476,14 @@ pub fn chunk_run_gpu(
             let entry = l.model.tensors.get(t.0)?;
             let abs = l.model.entry_abs_offset(entry)?;
             let bytes = match kind_of(t)? {
+                // The f16 GEMM reads K in whole 32-column steps from
+                // half4-aligned rows.
+                MmKind::F16 => {
+                    if t.2 % 32 != 0 || abs % 8 != 0 || dense_f16::pipes(c).is_none() {
+                        return None;
+                    }
+                    t.1.checked_mul(t.2)?.checked_mul(2)?
+                }
                 MmKind::Q4t => {
                     if t.2 % GROUP_SIZE != 0 {
                         return None;
@@ -15274,10 +15354,11 @@ pub fn chunk_run_gpu(
                 enc.end_encoding();
             }
             cmd = prof.cut(c, cmd, "mm_gateup");
-            if l.act == 1 || !l.ffn_col[2].is_empty() {
+            if l.act == 1 || !l.ffn_col[2].is_empty() || prep.kind[6] == MmKind::F16 {
                 // GELU: gelu(g)·u in place over the gate rows, then the plain
                 // down GEMM (the fused-activation GEMMs compute SiLU only). A
-                // q8_2f SiLU down takes it too: the fused GEMM has no field.
+                // q8_2f SiLU down takes it too: the fused GEMM has no field;
+                // so does an f16 down, which has no fused twin.
                 let enc = cmd.new_compute_command_encoder();
                 enc.set_compute_pipeline_state(if l.act == 1 { &c.gelu } else { &c.silu });
                 enc.set_buffer(0, Some(&gb), 0);
@@ -21228,8 +21309,27 @@ impl TokenGraph {
                     )
                 })
             }
+            cortiq_core::TensorDtype::F16 => self.f16_abs(t).map(|a| (a, ProjKind::F16)),
             _ => None,
         }
+    }
+
+    /// Validate a dense f16 projection: whole 32-column groups (the graph
+    /// passes groups per row), half4-aligned rows inside the arena, and the
+    /// kernels compiled.
+    fn f16_abs(&self, t: (usize, usize, usize)) -> Option<usize> {
+        let (idx, rows, cols) = t;
+        if cols % GROUP_SIZE != 0 || !dense_f16::enabled() {
+            return None;
+        }
+        let entry = &self.model.tensors[idx];
+        let abs = self.model.entry_abs_offset(entry)?;
+        let need = rows.checked_mul(cols)?.checked_mul(2)?;
+        if abs % 8 != 0 || !self.arena_contains(abs, need) || (entry.nbytes as usize) < need {
+            return None;
+        }
+        dense_f16::pipes(self.c)?;
+        Some(abs)
     }
 
     /// Validate q8_row/q8_2f and cache their f16-decoded fields as f32 Metal
@@ -25490,9 +25590,10 @@ impl VerifyGraph {
             return None;
         }
         match self.tg.proj_abs(t) {
-            Some((abs, kind @ (ProjKind::Q4tp | ProjKind::Q2tp { .. } | ProjKind::Q8 { .. }))) => {
-                Some((abs, kind))
-            }
+            Some((
+                abs,
+                kind @ (ProjKind::Q4tp | ProjKind::Q2tp { .. } | ProjKind::Q8 { .. } | ProjKind::F16),
+            )) => Some((abs, kind)),
             _ => None,
         }
     }
@@ -25806,6 +25907,12 @@ impl VerifyGraph {
                     t.2,
                     self.b,
                 );
+            }
+            ProjKind::F16 => {
+                // f32 operand tiles: nothing for `xsc` to guard.
+                if let Some(p) = dense_f16::pipes(self.tg.c) {
+                    dense_f16::enc_matmat(p, enc, &self.tg.fbuf, abs, xs, y, self.b, t.1, t.2);
+                }
             }
             _ => unreachable!("VerifyGraph::batch_abs admitted an unsupported projection"),
         }
