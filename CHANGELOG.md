@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A q8 prompt on an x86 CPU (and on ARM Linux) under exact float activations — the default of an Embryo or Flint
+  file, and `CMF_SDOT=0` — ran its batched GEMM as a scalar loop: Embryo-340M q8_2f read a prompt at 8.4 tok/s on
+  an i9-11900K core while the token path read 91. Every cell is now the token path's vector dot (bit-identical to
+  it), with four tokens sharing one widening of the weight row on AVX2: 136 tok/s on one core, 236 on two.
+- A two-core machine, such as a free Hugging Face CPU Space, ran a model on one core: the default pool of
+  cores − 1 workers came to 1, which meant serial. The default is now one worker next to the caller, and
+  `cortiq serve` with one slot keeps it (it set the count by hand). Embryo-340M q8_2f decode on two i9-11900K
+  cores: 74 → 116 tok/s. An explicit `CMF_THREADS=1` still means serial.
+
 ### Changed
 - `cortiq loglik` on the device scorer (CUDA, wgpu): consecutive requests with one context and one-token
   continuations — the answer letters of a multiple-choice question — share one forward, every letter read off the

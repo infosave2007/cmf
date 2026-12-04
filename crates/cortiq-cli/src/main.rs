@@ -8909,9 +8909,11 @@ async fn cmd_serve(
         println!("    note: inkling2_loop serves with 1 slot");
         slots = 1;
     }
-    if std::env::var("CMF_THREADS").is_err() {
+    if slots > 1 && std::env::var("CMF_THREADS").is_err() {
         // Split the cores between slots instead of oversubscribing
-        // N pools × (cores−1) workers. Explicit CMF_THREADS wins.
+        // N pools × (cores−1) workers. Explicit CMF_THREADS wins. One
+        // slot keeps the engine's default (cores − 1, capped): setting it
+        // here made a two-core machine's 1 an explicit serial.
         let per = (avail.saturating_sub(1) / slots).max(1);
         // SAFETY: single-threaded startup, before any pipeline/pool spawn.
         unsafe { std::env::set_var("CMF_THREADS", per.to_string()) };
