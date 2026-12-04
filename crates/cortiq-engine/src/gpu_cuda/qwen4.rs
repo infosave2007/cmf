@@ -3887,11 +3887,13 @@ impl Seg {
             None => None,
         };
         // the draft chain's embedding table on Ampere and later, from what the experts left (a card that holds
-        // them all has the room; one that does not keeps the host chain rather than lose slots to it)
+        // them all has the room; one that does not keeps the host chain rather than lose slots to it); by default
+        // for Qwen4-35B-A3B only, where it was measured (`CMF_QWEN_MTP_DEVICE_DRAFT=1` asks for it on the rest)
         let mut mtp_w = mtp_w;
         if let Some(m) = mtp_w.as_mut()
             && m.embed.is_none()
             && arch_major(c) >= 8
+            && crate::qwen4_exp::measured_switch("CMF_QWEN_MTP_DEVICE_DRAFT")
             && lm.as_ref().is_some_and(|l| l.kind == 7)
             && let (Some(f0), Some(f2)) = (free0, super::mem_free())
             && left(f2, f0) >= (globals.embed.rows() * (globals.embed.cols() + 4) + 4 * globals.embed.cols()) as u64 + (64 << 20)
