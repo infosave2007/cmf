@@ -371,6 +371,12 @@ mod tests {
 
     #[test]
     fn quantized_profiles_keep_the_sensitive_planes() {
+        // the --tensor-quant overrides are process-global and converting tests set them
+        // (Maxwell's reference check: `*=f16`) under ENV_LOCK; a policy check holds it too
+        let _env = crate::convert::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::convert::set_tensor_quant_overrides(&[]).unwrap();
         let q4 = Profile::Quant(Quant::Q4TiledP);
         assert_eq!(
             codec_for(
@@ -428,6 +434,12 @@ mod tests {
 
     #[test]
     fn audio_tower_codecs() {
+        // the --tensor-quant overrides are process-global and converting tests set them
+        // (Maxwell's reference check: `*=f16`) under ENV_LOCK; a policy check holds it too
+        let _env = crate::convert::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::convert::set_tensor_quant_overrides(&[]).unwrap();
         let q8 = Profile::Quant(Quant::Q8_2f);
         let q4 = Profile::Quant(Quant::Q4TiledP);
         for p in [q8, q4] {

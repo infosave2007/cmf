@@ -1627,7 +1627,10 @@ pub(crate) fn qwen4_mtp_sidecar() -> bool {
 /// `lm_head.weight=q8_2f`, `model.layers.*.mlp.down_proj.weight=q8_2f`.
 /// The file keeps its profile name (the requested `--quant`); only the
 /// per-tensor dtypes in the directory change, which every reader already
-/// dispatches on.
+/// dispatches on. Tests run on threads of one process: a test that sets
+/// them, and a test that asserts a packer's codec policy, holds
+/// `tests::ENV_LOCK` (a `*=f16` set by one test made another's policy
+/// check read `Exact`).
 static TENSOR_QUANT_OVERRIDES: Mutex<Vec<(String, Quant)>> = Mutex::new(Vec::new());
 
 /// Parse one `PATTERN=QUANT` override.
