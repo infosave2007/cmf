@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   straight from the file (`f16_matvec_r4`, and `f16_mul_mm` with f32 tiles). SmolLM2-360M-Instruct f16 on an M4,
   best runs: CPU decode 39 → 79 tok/s, a 512-token prompt 110 → 330; GPU decode 40 → 100, the prompt 111 →
   2,733. Peak memory of a CPU run 1.78 GB → 0.13 GB; perplexity unchanged (8.827 over 1,024 tokens on the old
-  path, the new CPU and the GPU). CUDA and wgpu runs, quantized files and the speech, image and video stacks keep
+  path, the new CPU and the GPU). On two i9-11900K cores: decode 9.3 → 39.7 tok/s, a 256-token prompt 31 → 269,
+  2.39 GB → 0.79 GB of resident memory. CUDA and wgpu runs, quantized files and the speech, image and video stacks keep
   the f32 copy (Flint 1.1's f16 router has no graph kind there). `CMF_F16_MMAP=0` keeps it everywhere,
   `CMF_METAL_F16=0` keeps f16 off the Metal graphs.
 
