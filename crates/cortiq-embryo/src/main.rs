@@ -809,6 +809,12 @@ enum Sub {
         /// do not spend GPU time on them (printed as 0).
         #[arg(long)]
         skip_eval_before: bool,
+        /// Micro-batch accumulation factor (batch must be divisible by accum).
+        #[arg(long, default_value_t = 1)]
+        accum: usize,
+        /// Cosine LR decay final multiplier at `steps` (1.0 = constant LR).
+        #[arg(long, default_value_t = 1.0)]
+        cosine_min_ratio: f32,
     },
     /// Synthetic recall probe (MQAR/NIAH-lite) through the trainer forward:
     /// K key→value pairs, real-text filler, one key repeated at distance D.
@@ -2500,6 +2506,8 @@ fn main() {
             fresh_moments,
             replay_fifths,
             skip_eval_before,
+            accum,
+            cosine_min_ratio,
         } => {
             use cortiq_embryo::model::EmbryoGpu;
             use cortiq_embryo::sft::{SftSampler, SftShard};
@@ -2515,14 +2523,20 @@ fn main() {
                 assert!(final_path != &val, "SFT dev and final shards must be distinct");
             }
             assert!(batch >= 5 && batch % 5 == 0, "SFT batch must be a multiple of 5");
+            assert!(accum >= 1 && batch % accum == 0, "SFT --accum must divide --batch");
+            assert!(
+                cosine_min_ratio.is_finite() && cosine_min_ratio > 0.0 && cosine_min_ratio <= 1.0,
+                "SFT --cosine-min-ratio must be in (0, 1]"
+            );
             assert!(seq % 64 == 0, "Vulkan SFT requires --seq multiple of 64");
+            let bm = batch / accum;
             let ck = load_checkpoint(&ckpt).expect("load checkpoint");
             // optimizer step the stage starts from (0 with fresh moments)
             let base = if fresh_moments { 0 } else { ck.step as usize };
             assert!(steps > base, "SFT --steps must advance the checkpoint");
             assert!(
-                steps <= base + 500,
-                "SFT pilot is capped at 500 steps beyond the input checkpoint"
+                steps <= base + 5000,
+                "SFT stage is capped at 5000 steps beyond the input checkpoint"
             );
             if steps > base + 100 {
                 assert!(
@@ -2530,8 +2544,8 @@ fn main() {
                     "SFT extension beyond the initial 100 steps requires --allow-extended"
                 );
                 assert!(
-                    sampler_skip > 0,
-                    "SFT extension requires explicit --sampler-skip to continue the data stream"
+                    sampler_skip > 0 || fresh_moments,
+                    "SFT extension requires explicit --sampler-skip (or --fresh-moments) to continue cleanly"
                 );
             }
             let train_sft = SftShard::load(&shard).expect("load SFT training shard");
@@ -2554,11 +2568,14 @@ fn main() {
             let lay = cortiq_embryo::model::Layout::new(&ck.cfg);
             assert_eq!(ck.params.len(), lay.total, "checkpoint/layout arena mismatch");
             let mut gpu = if dropless {
-                EmbryoGpu::new_eval_dropless(ck.cfg.clone(), batch, seq, &ck.params)
+                EmbryoGpu::new_eval_dropless(ck.cfg.clone(), bm, seq, &ck.params)
             } else {
-                EmbryoGpu::new(ck.cfg.clone(), batch, seq, &ck.params)
+                EmbryoGpu::new(ck.cfg.clone(), bm, seq, &ck.params)
             }
             .expect("native Vulkan adapter/context");
+            if accum > 1 {
+                gpu.accum_enable();
+            }
             if fresh_moments {
                 // zero moments as allocated; the bias correction counts from 0
                 gpu.step = 0;
@@ -2589,47 +2606,43 @@ fn main() {
             let mut vg = Vec::new();
             let mut rt = Vec::new();
             let mut rg = Vec::new();
-            let eval_sft = |gpu: &EmbryoGpu, tokens: &mut Vec<u32>, targets: &mut Vec<u32>| {
-                (0..sft_val_batches)
-                    .map(|i| {
-                        val_sft.fixed_batch(batch, i, tokens, targets);
-                        gpu.eval_loss(tokens, targets)
-                    })
-                    .sum::<f32>()
-                    / sft_val_batches as f32
+            let eval_sft_shard = |gpu: &EmbryoGpu, shard: &SftShard, batches: usize, tokens: &mut Vec<u32>, targets: &mut Vec<u32>| {
+                let (mut lsum, mut nsum) = (0.0f64, 0usize);
+                for i in 0..(batches * accum) {
+                    shard.fixed_batch(bm, i, tokens, targets);
+                    let nv = targets.iter().filter(|&&t| t != u32::MAX).count();
+                    if nv == 0 {
+                        continue;
+                    }
+                    let l = gpu.eval_loss(tokens, targets);
+                    lsum += l as f64 * nv as f64;
+                    nsum += nv;
+                }
+                (lsum / nsum.max(1) as f64) as f32
             };
             let eval_raw = |gpu: &EmbryoGpu, tokens: &mut Vec<u32>, targets: &mut Vec<u32>| {
-                (0..raw_batches)
+                (0..(raw_batches * accum))
                     .map(|i| {
-                        Sampler::fixed_batch(&raw_val_shard, batch, seq, i, tokens, targets);
+                        Sampler::fixed_batch(&raw_val_shard, bm, seq, i, tokens, targets);
                         gpu.eval_loss(tokens, targets)
                     })
                     .sum::<f32>()
-                    / raw_batches as f32
+                    / (raw_batches * accum) as f32
             };
-            let response_before = if skip_eval_before { 0.0 } else { eval_sft(&gpu, &mut vt, &mut vg) };
+            let response_before = if skip_eval_before { 0.0 } else { eval_sft_shard(&gpu, &val_sft, sft_val_batches, &mut vt, &mut vg) };
             let raw_before = if skip_eval_before { 0.0 } else { eval_raw(&gpu, &mut rt, &mut rg) };
             assert!(response_before.is_finite() && raw_before.is_finite());
             eprintln!(
-                "native Vulkan SFT adapter active; response_nll_before={response_before:.6} batches={sft_val_batches} raw_lm_before={raw_before:.6} batches={raw_batches} replay={}%", replay_fifths * 20
+                "native Vulkan SFT adapter active; response_nll_before={response_before:.6} batches={sft_val_batches} raw_lm_before={raw_before:.6} batches={raw_batches} replay={}% accum={accum} cosine_min={cosine_min_ratio}", replay_fifths * 20
             );
             let mut sampler = SftSampler::with_replay_fifths(batch, seq, seed, replay_fifths);
             sampler.skip_batches(sampler_skip);
             eprintln!(
                 "sft_sampler seed={seed} skipped_batches={sampler_skip} continuation=explicit"
             );
-            let mut tok = Vec::new();
-            let mut tgt = Vec::new();
-            for _ in 0..(steps - base) {
-                sampler.batch(&train_sft, &replay_shard, &mut tok, &mut tgt);
-                let (loss, gnorm, ms) = gpu.train_step(&tok, &tgt, lr, wd, clip);
-                assert!(
-                    loss.is_finite() && gnorm.is_finite(),
-                    "non-finite Vulkan SFT result at step {}: loss={loss:?} grad_l2={gnorm:?}",
-                    gpu.step
-                );
+            let check_dropless = |gpu: &EmbryoGpu, step: u32| {
                 if dropless {
-                    let cap = (batch * seq).div_ceil(64) * 64;
+                    let cap = (bm * seq).div_ceil(64) * 64;
                     let drops: usize = gpu
                         .routing_counts()
                         .iter()
@@ -2638,31 +2651,54 @@ fn main() {
                         .sum();
                     assert_eq!(
                         drops, 0,
-                        "dropless Vulkan SFT route overflow at step {}: cap={cap} drops={drops}",
-                        gpu.step
+                        "dropless Vulkan SFT route overflow at step {step}: cap={cap} drops={drops}",
                     );
                 }
+            };
+            let mut tok = Vec::new();
+            let mut tgt = Vec::new();
+            let total_sft_steps = steps - base;
+            for si in 0..total_sft_steps {
+                let step_lr = sft_cosine_lr(lr, cosine_min_ratio, si, total_sft_steps);
+                sampler.batch(&train_sft, &replay_shard, &mut tok, &mut tgt);
+                let (loss, gnorm, ms) = if accum == 1 {
+                    let r = gpu.train_step(&tok, &tgt, step_lr, wd, clip);
+                    check_dropless(&gpu, gpu.step);
+                    r
+                } else {
+                    let t0 = std::time::Instant::now();
+                    let micro_rows = bm * seq;
+                    let (mut lsum, mut nsum) = (0.0f64, 0usize);
+                    for j in 0..accum {
+                        let lo = j * micro_rows;
+                        let hi = lo + micro_rows;
+                        let (l, n) = gpu.accum_micro(&tok[lo..hi], &tgt[lo..hi], j == 0);
+                        check_dropless(&gpu, gpu.step + 1);
+                        lsum += l as f64 * n as f64;
+                        nsum += n;
+                    }
+                    let g = gpu.accum_apply(step_lr, wd, clip, nsum);
+                    ((lsum / nsum.max(1) as f64) as f32, g, t0.elapsed().as_secs_f64() * 1e3)
+                };
+                assert!(
+                    loss.is_finite() && gnorm.is_finite(),
+                    "non-finite Vulkan SFT result at step {}: loss={loss:?} grad_l2={gnorm:?}",
+                    gpu.step
+                );
                 eprintln!(
                     "sft_step={} train_response_replay_loss={loss:.6} grad_l2={gnorm:.6} gpu_ms={ms:.3}",
                     gpu.step
                 );
             }
-            let response_after = eval_sft(&gpu, &mut vt, &mut vg);
+            let response_after = eval_sft_shard(&gpu, &val_sft, sft_val_batches, &mut vt, &mut vg);
             let raw_after = eval_raw(&gpu, &mut rt, &mut rg);
             assert!(response_after.is_finite() && raw_after.is_finite());
             // The final split is deliberately evaluated only after the dev
             // gate is fixed.  Never feed this terminal number back into the
             // extension/selection decision above.
-            let final_response_after = final_sft.as_ref().map(|shard| {
-                let batches = final_val_batches.expect("final batch count");
-                (0..batches)
-                    .map(|i| {
-                        shard.fixed_batch(batch, i, &mut vt, &mut vg);
-                        gpu.eval_loss(&vt, &vg)
-                    })
-                    .sum::<f32>()
-                    / batches as f32
-            });
+            let final_response_after = final_sft
+                .as_ref()
+                .map(|shard| eval_sft_shard(&gpu, shard, final_val_batches.expect("final batch count"), &mut vt, &mut vg));
             if let Some(value) = final_response_after {
                 assert!(value.is_finite(), "non-finite terminal final response loss");
                 eprintln!(
@@ -2888,5 +2924,35 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+/// Computes SFT learning rate at step `step_idx` with cosine decay down to `lr * cosine_min_ratio`.
+#[allow(dead_code)]
+fn sft_cosine_lr(lr: f32, cosine_min_ratio: f32, step_idx: usize, total_steps: usize) -> f32 {
+    let prog = if total_steps > 1 {
+        step_idx as f32 / (total_steps - 1) as f32
+    } else {
+        0.0
+    };
+    let cos = 0.5 * (1.0 + (std::f32::consts::PI * prog).cos());
+    lr * (cosine_min_ratio + (1.0 - cosine_min_ratio) * cos)
+}
+
+#[cfg(test)]
+mod sft_tests {
+    use super::sft_cosine_lr;
+
+    #[test]
+    fn cosine_lr_matches_constant_and_endpoints() {
+        let base_lr = 1e-4;
+        assert!((sft_cosine_lr(base_lr, 1.0, 0, 10) - base_lr).abs() < 1e-9);
+        assert!((sft_cosine_lr(base_lr, 1.0, 5, 10) - base_lr).abs() < 1e-9);
+        assert!((sft_cosine_lr(base_lr, 1.0, 9, 10) - base_lr).abs() < 1e-9);
+
+        assert!((sft_cosine_lr(base_lr, 0.2, 0, 1) - base_lr).abs() < 1e-9);
+        assert!((sft_cosine_lr(base_lr, 0.25, 0, 5) - base_lr).abs() < 1e-9);
+        assert!((sft_cosine_lr(base_lr, 0.25, 2, 5) - base_lr * 0.625).abs() < 1e-9);
+        assert!((sft_cosine_lr(base_lr, 0.25, 4, 5) - base_lr * 0.25).abs() < 1e-9);
     }
 }
