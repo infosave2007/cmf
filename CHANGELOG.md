@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.30] — 2026-12-04
+
+### Fixed
+- CUDA, Qwen4 family on Ampere and later: 0.9.29 put the MTP draft chain's embedding table on the card, and the
+  chain with it, for every model of the family whose card had room for it after the experts, not only for
+  Qwen4-35B-A3B as documented. Unset `CMF_QWEN_MTP_DEVICE_DRAFT` now means the card for Qwen4-35B-A3B and the host
+  for the rest (0.9.28's chain); `=1` asks for the card on any of them.
+
 ## [0.9.29] — 2026-12-04
 
 ### Added
@@ -74,10 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - wgpu, Qwen4 family: on a card below 24 GiB the 2–4 GiB carve-out under the expert arena gives way to the smallest
   arena the device path runs with, the streamed prompt's included. On an 8 GB card the shared experts had no room
   and the model ran on the host at 2–3 tok/s.
-- CUDA, Qwen4 family with the MTP draft head: the head's attention cache gets an entry at every position, the main
-  model's final state of that row paired with the next token's embedding, as the reference drafter's pass over the
-  target's tokens writes it (after each prompt chunk, decode step and settled verify window: one batched pass of
-  the head's input projections and its key, value and index-key rows). Only the draft cells wrote it before: the
+- CUDA and Vulkan/wgpu (Metal through wgpu included), Qwen4 family with the MTP draft head: the head's attention
+  cache gets an entry at every position, the main model's final state of that row paired with the next token's
+  embedding, as the reference drafter's pass over the target's tokens writes it (after each prompt chunk, decode
+  step and settled verify window: one batched pass of the head's input projections and its key, value and
+  index-key rows; on wgpu plain decode steps are staged and filled in batches). Only the draft cells wrote it before: the
   prompt's positions stayed zero keys inside the head's softmax, and accepted positions kept the chained draft
   states. The main model's output is unchanged; `CMF_QWEN_MTP_FILL=0` turns the fill off.
 
