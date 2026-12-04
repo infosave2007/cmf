@@ -1024,7 +1024,7 @@ pub fn birth(a: BirthArgs) {
     };
     let t_start = Instant::now();
     let mut ema = 0.0f32;
-    let mut cov_ema: Vec<f32> = Vec::new();
+    let mut cov_ema: Vec<f32> = restore_desc_cov(&cfg, &extras);
     // the last 10% of the run trains on the served anchor window (relative
     // to the resume point with --lr-restart, like the schedule)
     let origin = a.schedule_from.unwrap_or(step0 as usize);
@@ -1250,7 +1250,10 @@ pub fn birth(a: BirthArgs) {
         if tick % a.save_every == 0 || step + 1 == a.steps {
             let p = gpu.params_host();
             let d = gpu.desc_host();
-            let ex: Vec<(&str, &[f32])> = d.iter().map(|(n, x)| (*n, x.as_slice())).collect();
+            let mut ex: Vec<(&str, &[f32])> = d.iter().map(|(n, x)| (*n, x.as_slice())).collect();
+            if !cov_ema.is_empty() {
+                ex.push(("desc.cov", cov_ema.as_slice()));
+            }
             save_checkpoint(
                 &a.out,
                 &cfg,
@@ -3476,4 +3479,58 @@ fn subsample_docs(docs: &[Vec<u16>], max_docs: usize) -> Vec<Vec<u16>> {
         return docs.to_vec();
     }
     (0..max_docs).map(|i| docs[i * docs.len() / max_docs].clone()).collect()
+}
+
+/// Restores saved descriptor subspace covariance EMA from checkpoint extras when the shape matches.
+fn restore_desc_cov(cfg: &EmbryoCfg, extras: &[(String, Vec<f32>)]) -> Vec<f32> {
+    let cov_len = cfg.layers * cfg.experts * cfg.hidden * cfg.hidden;
+    extras
+        .iter()
+        .find(|(n, x)| n == "desc.cov" && x.len() == cov_len)
+        .map(|(_, x)| {
+            println!("restored descriptor subspace covariance ({cov_len} floats)");
+            x.clone()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Layout;
+
+    #[test]
+    fn desc_cov_restores_matching_shape_and_ignores_mismatch() {
+        let mut cfg = EmbryoCfg::tiny();
+        cfg.experts = 2;
+        let cov_len = cfg.layers * cfg.experts * cfg.hidden * cfg.hidden;
+        assert!(cov_len > 0);
+        let expected: Vec<f32> = (0..cov_len).map(|i| i as f32 * 0.25).collect();
+
+        assert!(restore_desc_cov(&cfg, &[]).is_empty());
+        assert!(restore_desc_cov(&cfg, &[("desc.cov".into(), vec![1.0; cov_len - 1])]).is_empty());
+        assert_eq!(
+            restore_desc_cov(&cfg, &[("desc.cov".into(), expected.clone())]),
+            expected
+        );
+    }
+
+    #[test]
+    fn desc_cov_checkpoint_roundtrip() {
+        let mut cfg = EmbryoCfg::tiny();
+        cfg.experts = 2;
+        let lay = Layout::new(&cfg);
+        let params = vec![0.0f32; lay.total];
+        let cov_len = cfg.layers * cfg.experts * cfg.hidden * cfg.hidden;
+        let cov: Vec<f32> = (0..cov_len).map(|i| (i as f32 + 1.0) * 0.5).collect();
+
+        let dir = std::env::temp_dir().join(format!("cmf_desc_cov_rt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt_path = dir.join("test.ckpt");
+        save_checkpoint(&ckpt_path, &cfg, 42, &params, None, None, &[("desc.cov", cov.as_slice())])
+            .expect("save checkpoint with desc.cov");
+        let loaded = load_checkpoint(&ckpt_path).expect("load checkpoint");
+        assert_eq!(restore_desc_cov(&loaded.cfg, &loaded.extras), cov);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
