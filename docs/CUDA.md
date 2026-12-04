@@ -656,7 +656,8 @@ tokens a round there; where its drafts stand less often, as in prose after a lon
 (`CMF_QWEN_DRAFT_KEEP`).
 
 On compute capability 7.0 (V100) the backend builds its own form of several Fast Code kernels, pipelines the cards
-by events and runs the draft chain on the card; other cards keep the general kernels and the host draft chain.
+by events and runs the draft chain on the card; other cards keep the general kernels and the host draft chain, except
+for Qwen4-35B-A3B, whose draft chain runs on the card on any card.
 
 ## Options
 
@@ -669,9 +670,12 @@ by events and runs the draft chain on the card; other cards keep the general ker
 | `CMF_CUDA_SPLIT=a,b,..` | the first layer of the second, third, .. card, instead of even runs |
 | `CMF_QWEN_PIPE=0` | the cards read a Fast Code prompt one after another, not as a pipeline (`CMF_QWEN_PIPE_ROWS=N`: tokens a part) |
 | `CMF_QWEN_QSA_SPARSE=N` | the Fast Code attention scores a query's visible keys alone from N tokens of context on; 0: every key under a mask. Default 8 192 on a V100, 0 on other cards (not measured there) |
-| `CMF_QWEN_DRAFT_KEEP=P` | a Fast Code round drafts the positions likely to stand with at least this chance; 0: always the head's depth. Default 0.4 on a V100, 0 on other cards (not measured there) |
-| `CMF_QWEN_MTP_DEVICE_DRAFT=0` | a V100 drafts on the host; by default its draft chain runs on the card, which then holds the embedding table |
+| `CMF_QWEN_DRAFT_KEEP=P` | a Fast Code round drafts the positions likely to stand with at least this chance; 0: always the head's depth. Default 0.4 on a V100, 0.3 for Qwen4-35B-A3B on other cards (measured on an L4), 0 otherwise (not measured) |
+| `CMF_QWEN_MTP_DEVICE_DRAFT=0\|1` | the MTP head's draft chain on the host (0) or on the card (1), which then holds the embedding table (a q8_2f one). Default: on the card on a V100 and for Qwen4-35B-A3B (measured on an L4), on the host otherwise |
 | `CMF_QWEN_LAT_MV2_I8=1`, `CMF_QWEN_MV_INT8=1` | int8 forms of the small matvecs (the first on a V100, the second on any card), off by default: up to 3 % more decode speed each on a V100, logits further from the f32 reference |
+| `CMF_QWEN_HC_Q8`, `CMF_QWEN_Q2_DP4A`, `CMF_QWEN_CUDA_GRAPH` (`=0\|1`) | hyper-connections held as q8_2f; the q2tp gate/up kernel on int8 inputs with `__dp4a`; a step's launches replayed as CUDA graphs. On by default for Qwen4-35B-A3B (measured on an L4), off for the rest of the family |
+| `CMF_QWEN_HOLD_ALL=0` | the expert arena capped at the backbone's experts and filled by use, the route on the host at every layer, as before; by default it holds every expert of the backbone and the draft head when the card has the room |
+| `CMF_QWEN_PROMPT_GROUPED=0` | a prompt chunk's experts through expanded planes and cuBLAS' batched GEMMs, as before; by default grouped f16 tensor-core GEMMs from the raw slots (sm_80 and later) |
 | `CMF_QWEN_HOST_FALLBACK=0` | a Fast Code stack the cards refuse stops the process instead of running on the host |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | the prompt's precision, see above |
 | `CMF_CUDA_BATCH=N` | prompt rows per chunk, 1024 by default |

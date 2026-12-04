@@ -22,6 +22,7 @@ hf upload infosave/EmbeddingGemma-2-cmf \
     docs/hf/EmbeddingGemma-2-cmf.md README.md
 hf upload infosave/flint-cmf docs/hf/Flint-cmf.md README.md
 hf upload infosave/flint-v1.1-cmf docs/hf/Flint-v1.1-cmf.md README.md
+hf upload infosave/Qwen4-35B-A3B-cmf docs/hf/Qwen4-35B-A3B-cmf.md README.md
 hf upload infosave/Ornith-1.5-cmf docs/hf/Ornith-1.5-cmf.md README.md
 hf upload infosave/Ornith-1.5-122B-cmf docs/hf/Ornith-1.5-122B-cmf.md README.md
 hf upload infosave/cmf docs/hf/cmf.md README.md

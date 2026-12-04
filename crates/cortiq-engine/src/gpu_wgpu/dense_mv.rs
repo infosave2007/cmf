@@ -252,11 +252,47 @@ pub(crate) fn sg_prep<'a>(
     cols: usize,
     mats: &[(&wgpu::Buffer, &wgpu::Buffer, usize)],
 ) -> Option<(&'a wgpu::ComputePipeline, wgpu::BindGroup, u32)> {
-    let p = pipes(c)?;
     if cols % 32 != 0 || mats.is_empty() || mats.len() > 3 {
         return None;
     }
     let r = |i: usize| mats.get(i).map_or(0, |m| m.2);
+    let (pipe, layout, groups, dummy) = sg_plan(c, [r(0), r(1), r(2)])?;
+    let u = uniform_u32x8(
+        c,
+        [r(0) as u32, r(1) as u32, r(2) as u32, (cols / 32) as u32, 0, 0, 0, 0],
+    );
+    let w = |i: usize| mats.get(i).map_or(mats[0].0, |m| m.0);
+    let y = |i: usize| mats.get(i).map_or(dummy, |m| m.1);
+    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("mv-sg"),
+        layout,
+        entries: &[
+            bind_buf(0, w(0)),
+            bind_buf(1, w(1)),
+            bind_buf(2, w(2)),
+            bind_buf(3, w(0)),
+            bind_buf(4, w(1)),
+            bind_buf(5, w(2)),
+            bind_buf(6, xs),
+            bind_buf(7, y(0)),
+            bind_buf(8, y(1)),
+            bind_buf(9, y(2)),
+            bind_buf(10, &u),
+        ],
+    });
+    Some((pipe, bind, groups))
+}
+
+/// The kernel `sg_prep` picks for up to three matrices of `rows` rows (0:
+/// an empty slot): the pipeline, its layout, the workgroups, and the
+/// never-written output an empty slot binds. For callers that cache their
+/// own bind group (the bindings are `sg_prep`'s).
+pub(crate) fn sg_plan(
+    c: &Ctx,
+    rows: [usize; 3],
+) -> Option<(&wgpu::ComputePipeline, &wgpu::BindGroupLayout, u32, &wgpu::Buffer)> {
+    let p = pipes(c)?;
+    let r = |i: usize| rows[i];
     // Two knobs for the thin grids (fewer four-row workgroups than two an
     // SM), both MEASURED WORSE on an RTX PRO 6000 and off by default: the
     // two-row kernel (`CMF_MV_SG_THIN=1`, twice the workgroups, the same
@@ -279,30 +315,7 @@ pub(crate) fn sg_prep<'a>(
     if groups == 0 || groups as u32 > MAX_WG {
         return None;
     }
-    let u = uniform_u32x8(
-        c,
-        [r(0) as u32, r(1) as u32, r(2) as u32, (cols / 32) as u32, 0, 0, 0, 0],
-    );
-    let w = |i: usize| mats.get(i).map_or(mats[0].0, |m| m.0);
-    let y = |i: usize| mats.get(i).map_or(&p.dummy_y, |m| m.1);
-    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("mv-sg"),
-        layout,
-        entries: &[
-            bind_buf(0, w(0)),
-            bind_buf(1, w(1)),
-            bind_buf(2, w(2)),
-            bind_buf(3, w(0)),
-            bind_buf(4, w(1)),
-            bind_buf(5, w(2)),
-            bind_buf(6, xs),
-            bind_buf(7, y(0)),
-            bind_buf(8, y(1)),
-            bind_buf(9, y(2)),
-            bind_buf(10, &u),
-        ],
-    });
-    Some((pipe, bind, groups as u32))
+    Some((pipe, layout, groups as u32, &p.dummy_y))
 }
 
 /// `CMF_MV_SG_KS=1`: the column-split kernel for every shape (a measurement knob).

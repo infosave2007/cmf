@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fetch only the Qwen3.8-Flash-Next MTP head from the BF16 checkpoint.
+"""Fetch only the MTP head of a Qwen4-family BF16 checkpoint.
 
-The 31 `mtp.*` tensors sit in 28 of the 131 shards (~50 GB of shards for
-~5.5 GB of tensors). Safetensors keeps a JSON header (name -> dtype, shape,
+Qwen3.8-Flash-Next (the default `--repo`): the 31 `mtp.*` tensors sit in 28
+of the 131 shards (~50 GB of shards for ~5.5 GB of tensors); Qwen4-35B-A3B
+(`--repo Qwen/Qwen4-35B-A3B`) has the same 31 tensors, ~1.7 GB. Safetensors keeps a JSON header (name -> dtype, shape,
 byte range) at the start of every shard, so the headers are read with small
 HTTP range requests and only the MTP byte ranges follow. The result is a
 minimal HF-style directory the converter accepts:
@@ -28,7 +29,7 @@ import sys
 import time
 import urllib.request
 
-REPO = "Qwen/Qwen3.8-Flash-Next"
+REPO = "Qwen/Qwen3.8-Flash-Next"  # default --repo
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4}
 
 
@@ -52,10 +53,11 @@ def get(url: str, headers: dict | None = None, retries: int = 6) -> bytes:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--repo", default=REPO)
     ap.add_argument("--revision", default="main")
     ap.add_argument("--endpoint", default=os.environ.get("HF_ENDPOINT", "https://huggingface.co"))
     args = ap.parse_args()
-    base = f"{args.endpoint.rstrip('/')}/{REPO}/resolve/{args.revision}"
+    base = f"{args.endpoint.rstrip('/')}/{args.repo}/resolve/{args.revision}"
     out = args.out
     os.makedirs(os.path.join(out, "tensors"), exist_ok=True)
 

@@ -4559,6 +4559,189 @@ fn q4t_q82_matvec_sg(@builtin(workgroup_id) wid: vec3<u32>,
 }
 "#;
 
+/// One-token q8_2f matvecs of up to four matrices over one input row as ONE
+/// dispatch (`q4_q82_sgm`): the GDN qkv and z, the QSA index/q/k/v, which
+/// otherwise cost a launch (and a drain) each. A row is `q4_q82_sg`'s row
+/// to the bit — the lane walk, the add order, the xor tail and the row
+/// scale are copied; only which workgroup takes which four-row block
+/// changes. `q4_q82_sgm_cv` also runs `gdn_conv_k`'s one-token step for
+/// every row of matrix 0 (the GDN qkv channels) in that row's epilogue:
+/// the same expression over the same f32 the conv kernel would read back,
+/// and the channel's ring is touched by that one lane only. Its own module
+/// (`build_sgm`): a rejection leaves the subgroup module as it was.
+const QWEN4_SGM_HEAD: &str = r#"
+struct QmP { ngrp: u32, cols: u32, r0: u32, r1: u32, r2: u32, r3: u32, kk: u32, _p: u32 };
+@group(0) @binding(0) var<storage, read>       qm_w0  : array<u32>;
+@group(0) @binding(1) var<storage, read>       qm_w1  : array<u32>;
+@group(0) @binding(2) var<storage, read>       qm_w2  : array<u32>;
+@group(0) @binding(3) var<storage, read>       qm_w3  : array<u32>;
+@group(0) @binding(4) var<storage, read>       qm_x   : array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> qm_y0  : array<f32>;
+@group(0) @binding(6) var<storage, read_write> qm_y1  : array<f32>;
+@group(0) @binding(7) var<storage, read_write> qm_y2  : array<f32>;
+@group(0) @binding(8) var<storage, read_write> qm_y3  : array<f32>;
+@group(0) @binding(9) var<uniform>             qm_p   : QmP;
+@group(0) @binding(10) var<storage, read>       qm_taps: array<f32>;
+@group(0) @binding(11) var<storage, read_write> qm_ring: array<f32>;
+@group(0) @binding(12) var<storage, read_write> qm_cq  : array<f32>;
+var<workgroup> qm_t: array<f32, 128>;
+fn qm_i8x4(w: u32) -> vec4<f32> {
+    let s = i32(w);
+    let b0 = (s << 24u) >> 24u;
+    let b1 = (s << 16u) >> 24u;
+    let b2 = (s <<  8u) >> 24u;
+    let b3 =  s          >> 24u;
+    return vec4<f32>(f32(b0), f32(b1), f32(b2), f32(b3));
+}
+"#;
+
+/// Matrix `@M@`'s column-scale fetch (`tq_f16x4` on its own binding).
+const QWEN4_SGM_F16: &str = r#"
+fn qm_f16x4_@M@(half: u32) -> vec4<f32> {
+    let w = half >> 1u;
+    let a = unpack2x16float(qm_w@M@[w]);
+    let b = unpack2x16float(qm_w@M@[w + 1u]);
+    if ((half & 1u) == 0u) {
+        return vec4<f32>(a.x, a.y, b.x, b.y);
+    }
+    let c = unpack2x16float(qm_w@M@[w + 2u]);
+    return vec4<f32>(a.y, b.x, b.y, c.x);
+}
+"#;
+
+/// One four-row block `wb` of matrix `@M@`: the loop body of `q4_q82_sg`
+/// (rows = `qm_p.r@M@`, no row limit), `@EPI@` after the row's store.
+const QWEN4_SGM_BLK: &str = r#"
+fn qm_blk@F@(wb: u32, lid: u32) {
+    let rows = qm_p.r@M@;
+    let ngrp = qm_p.ngrp;
+    let qbytes = rows * qm_p.cols;
+    let rs0 = qbytes >> 2u;
+    let cs0h = (qbytes >> 1u) + rows;
+    let sub = lid >> 6u;
+    let l = lid & 63u;
+    let row = wb * 4u + sub;
+    var acc = 0.0;
+    if (row < rows) {
+        let roww = row * ngrp;
+        var i = l;
+        loop {
+            if (i + 192u >= ngrp) { break; }
+            let w0 = qm_w@M@[roww + i];
+            let w1 = qm_w@M@[roww + i + 64u];
+            let w2 = qm_w@M@[roww + i + 128u];
+            let w3 = qm_w@M@[roww + i + 192u];
+            let x0 = qm_x[i];
+            let x1 = qm_x[i + 64u];
+            let x2 = qm_x[i + 128u];
+            let x3 = qm_x[i + 192u];
+            let s0 = qm_f16x4_@M@(cs0h + i * 4u);
+            let s1 = qm_f16x4_@M@(cs0h + (i + 64u) * 4u);
+            let s2 = qm_f16x4_@M@(cs0h + (i + 128u) * 4u);
+            let s3 = qm_f16x4_@M@(cs0h + (i + 192u) * 4u);
+            acc = acc + dot(qm_i8x4(w0), x0 * s0);
+            acc = acc + dot(qm_i8x4(w1), x1 * s1);
+            acc = acc + dot(qm_i8x4(w2), x2 * s2);
+            acc = acc + dot(qm_i8x4(w3), x3 * s3);
+            i = i + 256u;
+        }
+        loop {
+            if (i >= ngrp) { break; }
+            acc = acc + dot(qm_i8x4(qm_w@M@[roww + i]), qm_x[i] * qm_f16x4_@M@(cs0h + i * 4u));
+            i = i + 64u;
+        }
+    }
+    if (l >= 32u) {
+        qm_t[sub * 32u + l - 32u] = acc;
+    }
+    workgroupBarrier();
+    if (l < 32u) {
+        var r = acc + qm_t[sub * 32u + l];
+        r = r + subgroupShuffleXor(r, 16u);
+        r = r + subgroupShuffleXor(r, 8u);
+        r = r + subgroupShuffleXor(r, 4u);
+        r = r + subgroupShuffleXor(r, 2u);
+        r = r + subgroupShuffleXor(r, 1u);
+        if (l == 0u && row < rows) {
+            let rw = unpack2x16float(qm_w@M@[rs0 + (row >> 1u)]);
+            var sc = rw.x;
+            if ((row & 1u) == 1u) { sc = rw.y; }
+            let y = r * sc;
+            qm_y@M@[row] = y;
+@EPI@
+        }
+    }
+    workgroupBarrier();
+}
+"#;
+
+/// `gdn_conv_k` at one token (kb = 1, no snapshot) for channel `row` of
+/// `rows` = cdim, its input `y` the value just stored to `qm_y0`.
+const QWEN4_SGM_CONV: &str = r#"            let kk = qm_p.kk;
+            let tb = row * kk;
+            var cacc = y * qm_taps[tb + kk - 1u];
+            for (var j = 0u; j + 1u < kk; j = j + 1u) {
+                cacc = cacc + qm_ring[j * rows + row] * qm_taps[tb + j];
+            }
+            qm_cq[row] = cacc / (1.0 + exp(-cacc));
+            for (var j = 0u; j + 2u < kk; j = j + 1u) {
+                qm_ring[j * rows + row] = qm_ring[(j + 1u) * rows + row];
+            }
+            if (kk > 1u) {
+                qm_ring[(kk - 2u) * rows + row] = y;
+            }"#;
+
+/// The entry point: the four matrices' blocks one after another over the
+/// grid (`@B0@` is matrix 0's block function).
+const QWEN4_SGM_ENTRY: &str = r#"
+@compute @workgroup_size(256)
+fn @EP@(@builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(num_workgroups) nwg: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {
+    let e0 = (qm_p.r0 + 3u) / 4u;
+    let e1 = e0 + (qm_p.r1 + 3u) / 4u;
+    let e2 = e1 + (qm_p.r2 + 3u) / 4u;
+    let e3 = e2 + (qm_p.r3 + 3u) / 4u;
+    var wb = wid.x;
+    loop {
+        if (wb >= e3) { break; }
+        if (wb < e0) {
+            @B0@(wb, lid);
+        } else if (wb < e1) {
+            qm_blk1(wb - e0, lid);
+        } else if (wb < e2) {
+            qm_blk2(wb - e1, lid);
+        } else {
+            qm_blk3(wb - e2, lid);
+        }
+        wb = wb + nwg.x;
+    }
+}
+"#;
+
+/// The module of `q4_q82_sgm` and `q4_q82_sgm_cv`.
+pub(crate) fn sgm_src() -> String {
+    let mut s = QWEN4_SGM_HEAD.to_string();
+    for m in 0..4 {
+        s.push_str(&QWEN4_SGM_F16.replace("@M@", &m.to_string()));
+        s.push_str(
+            &QWEN4_SGM_BLK
+                .replace("@F@", &m.to_string())
+                .replace("@M@", &m.to_string())
+                .replace("@EPI@", ""),
+        );
+    }
+    s.push_str(
+        &QWEN4_SGM_BLK
+            .replace("@F@", "0c")
+            .replace("@M@", "0")
+            .replace("@EPI@", QWEN4_SGM_CONV),
+    );
+    s.push_str(&QWEN4_SGM_ENTRY.replace("@EP@", "q4_q82_sgm").replace("@B0@", "qm_blk0"));
+    s.push_str(&QWEN4_SGM_ENTRY.replace("@EP@", "q4_q82_sgm_cv").replace("@B0@", "qm_blk0c"));
+    s
+}
+
 /// HC v3: one hyper-connection mix in two subgroup kernels (`hc3_down`:
 /// group RMS norm folded into the down projection and the injection gate,
 /// `hc3_upfold`: up-projection and sigmoid fold). Every 16-byte weight word
@@ -5123,6 +5306,294 @@ fn hc3_upfold4(@builtin(workgroup_id) wid: vec3<u32>,
             h3u_out[t * h3u_p.os + d] = v;
         }
     }
+}
+
+// ── q8 twins of the stream-split pair (`CMF_QWEN_HC_Q8=1`): the down rows (A) and the up rows as int8 with an f32
+// row scale and column field (q8_2f, made when the weights are uploaded), eight codes a vec2<u32>, so a lane walks
+// the same 8-column chunks as the f16 kernels with half the bytes; the injection rows (B) stay f16. A q8 buffer in
+// vec2<u32> units: the body [rows][cols / 8], the row scales from `rsv`, the column field from `cfv` (f32 bits). ──
+@group(0) @binding(0) var<storage, read> h3q_a : array<vec2<u32>>;
+@group(0) @binding(0) var<storage, read> h3q_u : array<vec2<u32>>;
+
+fn h3q_dot8(w: vec2<u32>, a: vec4<f32>, b: vec4<f32>) -> f32 {
+    let x = bitcast<i32>(w.x);
+    let y = bitcast<i32>(w.y);
+    let lo = vec4<f32>(f32((x << 24u) >> 24u), f32((x << 16u) >> 24u), f32((x << 8u) >> 24u), f32(x >> 24u));
+    let hi = vec4<f32>(f32((y << 24u) >> 24u), f32((y << 16u) >> 24u), f32((y << 8u) >> 24u), f32(y >> 24u));
+    return dot(lo, a) + dot(hi, b);
+}
+
+// the column field of 8-column chunk q of the down rows, and row g's scale
+fn h3q_acf(q: u32) -> array<vec4<f32>, 2> {
+    let o = h3d_p._b + 4u * q;
+    return array<vec4<f32>, 2>(
+        vec4<f32>(bitcast<vec2<f32>>(h3q_a[o]), bitcast<vec2<f32>>(h3q_a[o + 1u])),
+        vec4<f32>(bitcast<vec2<f32>>(h3q_a[o + 2u]), bitcast<vec2<f32>>(h3q_a[o + 3u])));
+}
+fn h3q_ars(g: u32) -> f32 {
+    let v = h3q_a[h3d_p._a + (g >> 1u)];
+    return bitcast<f32>(select(v.x, v.y, (g & 1u) == 1u));
+}
+
+// `hc3_down4` with the A rows in q8: the column field rides on the (1 + w) gain of the A dots, the row scale on the
+// row's share. Uniform `_a` / `_b`: the down buffer's `rsv` / `cfv`. rows_a is even (host), so the two rows of a
+// workgroup are both A or both B. Same grid, bindings (0 = the q8 down buffer) and outputs.
+@compute @workgroup_size(256)
+fn hc3_down4q(@builtin(workgroup_id) wid: vec3<u32>,
+              @builtin(local_invocation_index) lid: u32,
+              @builtin(subgroup_invocation_id) sgi: u32,
+              @builtin(subgroup_size) ssz: u32) {
+    let hidden = h3d_p.hidden;
+    let nch = h3d_p.cols >> 3u;
+    let cps = hidden >> 3u;
+    let s = wid.y;
+    let nt = h3d_p.nt;
+    let nsg = 256u / ssz;
+    let sg = lid / ssz;
+    let total = h3d_p.rows_a + h3d_p.rows_b;
+    let g0 = wid.x * 2u;
+    let g1 = g0 + 1u;
+    let qa = g0 < h3d_p.rows_a;
+    if (lid < 4u * nt && (h3d_p.flags & 1u) != 0u) {
+        let t = lid >> 2u;
+        h3d_sc[32u + lid] = 2.0 / (1.0 + exp(-h3d_g[t * h3d_p.gs + (lid & 3u)] * h3d_p.inv_hc));
+    }
+    workgroupBarrier();
+    var ssl = vec4<f32>(0.0);
+    var ssh = vec4<f32>(0.0);
+    var d0l = vec4<f32>(0.0);
+    var d0h = vec4<f32>(0.0);
+    var d1l = vec4<f32>(0.0);
+    var d1h = vec4<f32>(0.0);
+    let kd = (cps + 255u) >> 8u;
+    for (var k = 0u; k < kd; k = k + 1u) {
+        let qs = lid + 256u * k;
+        if (qs >= cps) { break; }
+        let q = s * cps + qs;
+        let bo = 2u * qs;
+        var wa = vec4<u32>(0u);
+        var wb = vec4<u32>(0u);
+        var ua = vec2<u32>(0u);
+        var ub = vec2<u32>(0u);
+        var ga = vec4<f32>(1.0) + h3d_w[2u * q];
+        var gb = vec4<f32>(1.0) + h3d_w[2u * q + 1u];
+        if (qa) {
+            ua = h3q_a[g0 * nch + q];
+            ub = h3q_a[g1 * nch + q];
+            let cf = h3q_acf(q);
+            ga = ga * cf[0];
+            gb = gb * cf[1];
+        } else {
+            if (g0 < total) { wa = h3d_b[(g0 - h3d_p.rows_a) * nch + q]; }
+            if (g1 < total) { wb = h3d_b[(g1 - h3d_p.rows_a) * nch + q]; }
+        }
+        for (var t = 0u; t < 8u; t = t + 1u) {
+            if (t >= nt) { break; }
+            let v = h3d_row(t, q, s, bo);
+            let e = dot(v[0], v[0]) + dot(v[1], v[1]);
+            let na = v[0] * ga;
+            let nb = v[1] * gb;
+            var x = 0.0;
+            var y = 0.0;
+            if (qa) {
+                x = h3q_dot8(ua, na, nb);
+                y = h3q_dot8(ub, na, nb);
+            } else {
+                x = h2_dot8(wa, na, nb);
+                y = h2_dot8(wb, na, nb);
+            }
+            let m = select(vec4<f32>(0.0), vec4<f32>(1.0), vec4<u32>(0u, 1u, 2u, 3u) == vec4<u32>(t & 3u));
+            if (t < 4u) {
+                ssl = ssl + m * e;
+                d0l = d0l + m * x;
+                d1l = d1l + m * y;
+            } else {
+                ssh = ssh + m * e;
+                d0h = d0h + m * x;
+                d1h = d1h + m * y;
+            }
+        }
+    }
+    ssl = subgroupAdd(ssl);
+    d0l = subgroupAdd(d0l);
+    d1l = subgroupAdd(d1l);
+    if (nt > 4u) {
+        ssh = subgroupAdd(ssh);
+        d0h = subgroupAdd(d0h);
+        d1h = subgroupAdd(d1h);
+    }
+    if (sgi == 0u) {
+        h3s_red[sg * 6u] = ssl;
+        h3s_red[sg * 6u + 1u] = ssh;
+        h3s_red[sg * 6u + 2u] = d0l;
+        h3s_red[sg * 6u + 3u] = d0h;
+        h3s_red[sg * 6u + 4u] = d1l;
+        h3s_red[sg * 6u + 5u] = d1h;
+    }
+    workgroupBarrier();
+    if (lid < 2u * nt) {
+        let r = lid / nt;
+        let t = lid % nt;
+        let hi = t >> 2u;
+        var ss = 0.0;
+        var dd = 0.0;
+        for (var i = 0u; i < nsg; i = i + 1u) {
+            ss = ss + h3s_red[i * 6u + hi][t & 3u];
+            dd = dd + h3s_red[i * 6u + 2u + 2u * r + hi][t & 3u];
+        }
+        let inv = inverseSqrt(ss / f32(hidden) + h3d_p.eps);
+        if (wid.x == 0u && r == 0u) { h3d_inv[t * 4u + s] = inv; }
+        let g = g0 + r;
+        if (g < h3d_p.rows_a) {
+            h3d_ya[t * h3d_p.yas + s * h3d_p.rows_a + g] = inv * (dd * h3q_ars(g));
+        } else if (g < total) {
+            h3d_yb[t * h3d_p.ybs + s * h3d_p.rows_b + g - h3d_p.rows_a] = inv * dd;
+        }
+    }
+}
+
+// the column field of 8-column chunk c of the up rows, and row o's scale (uniform `_d` / `_e`: `rsv` / `cfv`)
+fn h3q_ucf(c: u32) -> array<vec4<f32>, 2> {
+    let o = h3u_p._e + 4u * c;
+    return array<vec4<f32>, 2>(
+        vec4<f32>(bitcast<vec2<f32>>(h3q_u[o]), bitcast<vec2<f32>>(h3q_u[o + 1u])),
+        vec4<f32>(bitcast<vec2<f32>>(h3q_u[o + 2u]), bitcast<vec2<f32>>(h3q_u[o + 3u])));
+}
+fn h3q_urs(o: u32) -> f32 {
+    let v = h3q_u[h3u_p._d + (o >> 1u)];
+    return bitcast<f32>(select(v.x, v.y, (o & 1u) == 1u));
+}
+
+// h3u_dot4 against a q8 word: the SiLU'd low chunk times its column field
+fn h3q_dot4(wq: vec2<u32>, t: u32, c: u32, ca: vec4<f32>, cb: vec4<f32>) -> f32 {
+    let lq = h3u_p.low >> 2u;
+    var a = vec4<f32>(0.0);
+    var b = vec4<f32>(0.0);
+    for (var s4 = 0u; s4 < 4u; s4 = s4 + 1u) {
+        let lb = t * h3u_p.ls4 + s4 * lq + 2u * c;
+        a = a + h3u_low[lb];
+        b = b + h3u_low[lb + 1u];
+    }
+    let za = a * h3u_p.inv_hc;
+    let zb = b * h3u_p.inv_hc;
+    return h3q_dot8(wq, za / (vec4<f32>(1.0) + exp(-za)) * ca, zb / (vec4<f32>(1.0) + exp(-zb)) * cb);
+}
+
+// `hc3_upfold4` with the up rows in q8: the row scale on the octet's sum, before the σ-fold. Same grid, bindings
+// (0 = the q8 up buffer) and outputs.
+@compute @workgroup_size(256)
+fn hc3_upfold4q(@builtin(workgroup_id) wid: vec3<u32>,
+                @builtin(local_invocation_index) lid: u32) {
+    let hidden = h3u_p.hidden;
+    let nt = h3u_p.nt;
+    // the injection logits: the four streams' shares added (workgroup 0)
+    if (wid.x == 0u && lid < h3u_p._a * nt) {
+        let t = lid / h3u_p._a;
+        let r = lid % h3u_p._a;
+        var v = 0.0;
+        for (var s4 = 0u; s4 < 4u; s4 = s4 + 1u) { v = v + h3u_ybp[t * h3u_p._b + s4 * h3u_p._a + r]; }
+        h3u_yb[t * h3u_p._c + r] = v;
+    }
+    let lane = lid & 31u;
+    let s = lane >> 3u;
+    let j = lane & 7u;
+    let d = wid.x * 8u + (lid >> 5u);
+    let dd = min(d, hidden - 1u);
+    let lc = h3u_p.low >> 3u;
+    let o = s * hidden + dd;
+    let base = o * lc;
+    var lo = vec4<f32>(0.0);
+    var hi = vec4<f32>(0.0);
+    let ku = select((lc + 7u) >> 3u, H3_KU, H3_KU != 0u);
+    for (var k = 0u; k < ku; k = k + 1u) {
+        let c = j + 8u * k;
+        if (c >= lc) { break; }
+        let wq = h3q_u[base + c];
+        let cf = h3q_ucf(c);
+        lo.x = lo.x + h3q_dot4(wq, 0u, c, cf[0], cf[1]);
+        if (nt > 1u) { lo.y = lo.y + h3q_dot4(wq, 1u, c, cf[0], cf[1]); }
+        if (nt > 2u) { lo.z = lo.z + h3q_dot4(wq, 2u, c, cf[0], cf[1]); }
+        if (nt > 3u) { lo.w = lo.w + h3q_dot4(wq, 3u, c, cf[0], cf[1]); }
+        if (nt > 4u) {
+            hi.x = hi.x + h3q_dot4(wq, 4u, c, cf[0], cf[1]);
+            if (nt > 5u) { hi.y = hi.y + h3q_dot4(wq, 5u, c, cf[0], cf[1]); }
+            if (nt > 6u) { hi.z = hi.z + h3q_dot4(wq, 6u, c, cf[0], cf[1]); }
+            if (nt > 7u) { hi.w = hi.w + h3q_dot4(wq, 7u, c, cf[0], cf[1]); }
+        }
+    }
+    lo = lo + subgroupShuffleXor(lo, 1u);
+    lo = lo + subgroupShuffleXor(lo, 2u);
+    lo = lo + subgroupShuffleXor(lo, 4u);
+    if (nt > 4u) {
+        hi = hi + subgroupShuffleXor(hi, 1u);
+        hi = hi + subgroupShuffleXor(hi, 2u);
+        hi = hi + subgroupShuffleXor(hi, 4u);
+    }
+    let rsc = h3q_urs(o);
+    lo = lo * rsc;
+    hi = hi * rsc;
+    let nw1 = 1.0 + h3u_nw[o];
+    let wh = j == 0u && d < hidden;
+    // one lane per (stream, column) folds: it alone reads (and, with the
+    // fused inject, rewrites) h[t,s,d]; the other seven contribute zero
+    var vlo = vec4<f32>(0.0);
+    var vhi = vec4<f32>(0.0);
+    if (j == 0u) {
+        vlo.x = h3u_fold(0u, s, o, dd, lo.x, nw1, wh);
+        if (nt > 1u) { vlo.y = h3u_fold(1u, s, o, dd, lo.y, nw1, wh); }
+        if (nt > 2u) { vlo.z = h3u_fold(2u, s, o, dd, lo.z, nw1, wh); }
+        if (nt > 3u) { vlo.w = h3u_fold(3u, s, o, dd, lo.w, nw1, wh); }
+        if (nt > 4u) {
+            vhi.x = h3u_fold(4u, s, o, dd, hi.x, nw1, wh);
+            if (nt > 5u) { vhi.y = h3u_fold(5u, s, o, dd, hi.y, nw1, wh); }
+            if (nt > 6u) { vhi.z = h3u_fold(6u, s, o, dd, hi.z, nw1, wh); }
+            if (nt > 7u) { vhi.w = h3u_fold(7u, s, o, dd, hi.w, nw1, wh); }
+        }
+    }
+    vlo = vlo + subgroupShuffleXor(vlo, 8u);
+    vlo = vlo + subgroupShuffleXor(vlo, 16u);
+    if (nt > 4u) {
+        vhi = vhi + subgroupShuffleXor(vhi, 8u);
+        vhi = vhi + subgroupShuffleXor(vhi, 16u);
+    }
+    if (lane == 0u && d < hidden) {
+        for (var t = 0u; t < nt; t = t + 1u) {
+            var v = vlo[t & 3u];
+            if (t >= 4u) { v = vhi[t & 3u]; }
+            h3u_out[t * h3u_p.os + d] = v;
+        }
+    }
+}
+"#;
+
+/// q8 hyper-connection rows (the `hc3_down4q` layout) back to f16 rows `[rows][cols]`, w = code · row scale ·
+/// column field: the f16 mix kernels of a prompt frame past eight tokens (or of a device without HC v3) run on
+/// them under `CMF_QWEN_HC_Q8=1`. One vec2<u32> of eight codes a lane, one vec4<u32> of eight halves out. No
+/// subgroups, so it builds wherever the f16 kernels do.
+pub(crate) const HC3Q_X_WGSL: &str = r#"
+struct HqxP { rows: u32, cols: u32, rsv: u32, cfv: u32 };
+@group(0) @binding(0) var<storage, read>       hqx_w : array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> hqx_o : array<vec4<u32>>;
+@group(0) @binding(2) var<uniform>             hqx_p : HqxP;
+
+@compute @workgroup_size(256)
+fn hc3q_expand(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let nch = hqx_p.cols >> 3u;
+    let i = gid.x;
+    if (i >= hqx_p.rows * nch) { return; }
+    let r = i / nch;
+    let q = i - r * nch;
+    let w = hqx_w[i];
+    let x = bitcast<i32>(w.x);
+    let y = bitcast<i32>(w.y);
+    let rv = hqx_w[hqx_p.rsv + (r >> 1u)];
+    let sc = bitcast<f32>(select(rv.x, rv.y, (r & 1u) == 1u));
+    let o = hqx_p.cfv + 4u * q;
+    let ca = vec4<f32>(bitcast<vec2<f32>>(hqx_w[o]), bitcast<vec2<f32>>(hqx_w[o + 1u]));
+    let cb = vec4<f32>(bitcast<vec2<f32>>(hqx_w[o + 2u]), bitcast<vec2<f32>>(hqx_w[o + 3u]));
+    let a = vec4<f32>(f32((x << 24u) >> 24u), f32((x << 16u) >> 24u), f32((x << 8u) >> 24u), f32(x >> 24u)) * sc * ca;
+    let b = vec4<f32>(f32((y << 24u) >> 24u), f32((y << 16u) >> 24u), f32((y << 8u) >> 24u), f32(y >> 24u)) * sc * cb;
+    hqx_o[i] = vec4<u32>(pack2x16float(a.xy), pack2x16float(a.zw), pack2x16float(b.xy), pack2x16float(b.zw));
 }
 "#;
 
@@ -5874,6 +6345,9 @@ pub(crate) struct Pipes {
     /// HC v3 (`HC3_WGSL`), where the device takes it; None keeps every
     /// hyper-connection mix on the kernels above.
     hc3: Option<Hc3>,
+    /// `hc3q_expand` (`HC3Q_X_WGSL`): the q8 HC rows back to f16 for the f16 mix kernels; built only under
+    /// `CMF_QWEN_HC_Q8=1`, None otherwise or on rejection.
+    hcq_x: Option<wgpu::ComputePipeline>,
     /// `q4_gu_q2tp4w` (`CMF_QWEN_GU4W`: two four-row halves a 128-lane
     /// group) and `q4_dn_q4tp4s` (`CMF_QWEN_DN4S`: the tree finished in
     /// registers), subgroup twins of the four-row expert pair; None without
@@ -5898,6 +6372,10 @@ pub(crate) struct Pipes {
     q82sg: Option<wgpu::ComputePipeline>,
     /// `q4_q82_sg1`: the long-row twin (one row a workgroup); `CMF_QWEN_Q82SG1=0` off.
     q82sg1: Option<wgpu::ComputePipeline>,
+    /// (`q4_q82_sgm`, `q4_q82_sgm_cv`) (`sgm_src`): one token's q8_2f matvecs
+    /// of one input as one dispatch, the GDN conv riding on the qkv rows;
+    /// None without 32-lane subgroups, on rejection, or with `CMF_QWEN_FUSE_MV=0`.
+    q82sgm: Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>,
 }
 
 impl Pipes {
@@ -6169,6 +6647,35 @@ fn build_hc3(c: &Ctx) -> Option<Hc3> {
     })
 }
 
+/// `hc3q_expand`, under `CMF_QWEN_HC_Q8=1` only.
+fn build_hcq_x(c: &Ctx) -> Option<wgpu::ComputePipeline> {
+    if !hc_q8() {
+        return None;
+    }
+    let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = qwen_module(c, "qwen4-hc3q-x", HC3Q_X_WGSL);
+    let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("hc3q_expand"),
+        layout: None,
+        module: &module,
+        entry_point: Some("hc3q_expand"),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants: &[],
+            zero_initialize_workgroup_memory: qwen_checked(),
+        },
+        cache: c.pipeline_cache.as_ref(),
+    });
+    let ev = pollster::block_on(sv.pop());
+    let ei = pollster::block_on(si.pop());
+    if let Some(e) = ev.or(ei) {
+        tracing::warn!("qwen4 HC q8 expand pipeline rejected: {e}");
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        return None;
+    }
+    Some(p)
+}
+
 /// The one-pass `hc3_down1` for a frame of `nt` tokens: by default the
 /// two-to-four-token frames (the drafts' verify window: 40 → 36 µs a mix on
 /// the PRO 6000, one token equal); `CMF_QWEN_HC1=1` also one token, `=0` never.
@@ -6193,6 +6700,129 @@ fn hc4() -> bool {
     *S.get_or_init(|| std::env::var("CMF_QWEN_HC4").as_deref() != Ok("0"))
 }
 
+/// `CMF_QWEN_HC_Q8=1`: the hyper-connection down and up matrices go to the card as q8_2f rows (int8, f32 row scale
+/// and column field; made from the file's f16 when the skeleton is uploaded, or taken from a q8_2f file), half the
+/// bytes of the f16 the mixes read every token; the injection rows stay f16. Frames up to eight tokens run the q8
+/// twins of the stream-split pair (`hc3_down4q` / `hc3_upfold4q`); a prompt frame past eight (or a device or
+/// setting without that pair) expands the rows back to f16 for the f16 kernels. The converter keeps HC at f16 (the
+/// mixes feed sigmoid residual gates); on by default for Qwen4-35B-A3B, where the q8 rounding's KL against bf16
+/// stayed within the paths' noise on an L4 (`measured_switch`), off for the rest of the family.
+pub(crate) fn hc_q8() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| crate::qwen4_exp::measured_switch("CMF_QWEN_HC_Q8"))
+}
+
+/// The weight-cache key bit of a tensor's q8 HC rows, beside the file bytes' own key.
+const HCQ_KEY: usize = !(usize::MAX >> 1);
+
+/// vec2<u32> offsets of the row scales and of the column field in a q8 HC buffer of `rows` x `cols`.
+fn hcq_offs(rows: usize, cols: usize) -> (u32, u32) {
+    let rsv = rows * cols / 8;
+    (rsv as u32, (rsv + rows / 2) as u32)
+}
+
+/// Bytes of a q8 HC buffer: the body, the f32 row scales and column field, padded to 16.
+fn hcq_len(rows: usize, cols: usize) -> usize {
+    (rows * cols + 4 * (rows + cols)).next_multiple_of(16)
+}
+
+/// Is tensor `idx` a hyper-connection down / up matrix the q8 path takes (f16 or q8_2f, even rows, 8 | cols)?
+fn hcq_tensor(model: &CmfModel, idx: usize) -> bool {
+    let Some(e) = model.tensors.get(idx) else { return false };
+    (e.name.ends_with("input_mix_weight_down.weight") || e.name.ends_with("input_mix_weight_up.weight"))
+        && e.shape.len() == 2
+        && matches!(e.dtype, TensorDtype::F16 | TensorDtype::Q8_2f)
+        && e.shape[0] % 2 == 0
+        && e.shape[1] % 8 == 0
+}
+
+/// The q8 HC buffer of tensor `idx`: q8_2f (the file's own, or the converter's encoding of its f16) as the q8
+/// kernels read it.
+fn hcq_bytes(model: &CmfModel, idx: usize) -> Option<Vec<u8>> {
+    use cortiq_core::quant::{encode_q8_2f, f16_to_f32};
+    let e = model.tensors.get(idx)?;
+    let (rows, cols) = (e.shape[0], e.shape[1]);
+    let abs = model.entry_abs_offset(e)?;
+    let raw = model.primary_bytes().get(abs..abs + e.nbytes as usize)?;
+    let enc;
+    let q: &[u8] = match e.dtype {
+        TensorDtype::Q8_2f => raw,
+        TensorDtype::F16 => {
+            if raw.len() < rows * cols * 2 {
+                return None;
+            }
+            let vals: Vec<f32> = raw[..rows * cols * 2]
+                .chunks_exact(2)
+                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect();
+            enc = encode_q8_2f(&vals, rows, cols);
+            &enc
+        }
+        _ => return None,
+    };
+    let body = rows * cols;
+    if q.len() < body + 2 * (rows + cols) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hcq_len(rows, cols));
+    out.extend_from_slice(&q[..body]);
+    for h in q[body..body + 2 * (rows + cols)].chunks_exact(2) {
+        out.extend_from_slice(&f16_to_f32(u16::from_le_bytes([h[0], h[1]])).to_bits().to_le_bytes());
+    }
+    out.resize(hcq_len(rows, cols), 0);
+    Some(out)
+}
+
+/// Upload a q8 HC buffer under its own key. The WeightRef's dtype says Q8_2f, its layout is `hcq_bytes`'s: only
+/// the HC encoders take it.
+fn hcq_put(c: &Ctx, model: &Arc<CmfModel>, idx: usize, bytes: &[u8]) -> Option<WeightRef> {
+    let e = model.tensors.get(idx)?;
+    let buf = weight_buffer_l(c, (model.uid() as usize, idx | HCQ_KEY), bytes, layer_of_name(&e.name))?;
+    Some(WeightRef { buf, dtype: TensorDtype::Q8_2f, rows: e.shape[0], cols: e.shape[1] })
+}
+
+/// `weight` for the q8 HC rows: the resident buffer, or made and uploaded on a miss.
+fn hcq_weight(c: &Ctx, model: &Arc<CmfModel>, idx: usize) -> Option<WeightRef> {
+    if !hcq_tensor(model, idx) {
+        return None;
+    }
+    let e = model.tensors.get(idx)?;
+    let (rows, cols) = (e.shape[0], e.shape[1]);
+    let key = (model.uid() as usize, idx | HCQ_KEY);
+    if weight_resident(c, key)
+        && let Some(buf) = weight_buffer_l(c, key, &[], layer_of_name(&e.name))
+        && buf.size() >= hcq_len(rows, cols) as u64
+    {
+        return Some(WeightRef { buf, dtype: TensorDtype::Q8_2f, rows, cols });
+    }
+    hcq_put(c, model, idx, &hcq_bytes(model, idx)?)
+}
+
+/// The q8 HC rows of every listed tensor: made on the host's cores a few tensors at a time (the f32 copies stay
+/// small), uploaded and pinned. The bytes resident.
+fn hcq_prewarm(c: &Ctx, model: &Arc<CmfModel>, idxs: &[usize]) -> Option<u64> {
+    let uid = model.uid() as usize;
+    let todo: Vec<usize> = idxs.iter().copied().filter(|&i| !weight_resident(c, (uid, i | HCQ_KEY))).collect();
+    let par = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    let m: &CmfModel = model;
+    for chunk in todo.chunks(par) {
+        let made: Vec<Option<Vec<u8>>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = chunk.iter().map(|&i| sc.spawn(move || hcq_bytes(m, i))).collect();
+            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        });
+        for (&i, b) in chunk.iter().zip(made) {
+            hcq_put(c, model, i, &b?)?;
+        }
+    }
+    let mut bytes = 0u64;
+    for &i in idxs {
+        bytes += hcq_weight(c, model, i)?.buf.size();
+    }
+    let keys: Vec<usize> = idxs.iter().map(|&i| i | HCQ_KEY).collect();
+    pin_weights(model, &keys);
+    Some(bytes)
+}
+
 /// `hc3_down` (`down`) or `hc3_upfold` with its loop count fixed at `k`,
 /// built on first use; None (remembered) when the device rejects it.
 fn hc3_pipe(c: &Ctx, h: &Hc3, down: bool, k: u32) -> Option<wgpu::ComputePipeline> {
@@ -6201,13 +6831,15 @@ fn hc3_pipe(c: &Ctx, h: &Hc3, down: bool, k: u32) -> Option<wgpu::ComputePipelin
         return p.clone();
     }
     // bit 15 of `k` asks for the one-pass down (`hc3_down1`), bit 14 for the
-    // stream-split pair (`hc3_down4` / `hc3_upfold4`)
+    // stream-split pair (`hc3_down4` / `hc3_upfold4`), bit 13 with it for the
+    // pair's q8 twins (`hc3_down4q` / `hc3_upfold4q`)
     let one = down && k & 0x8000 != 0;
     let split = k & 0x4000 != 0;
+    let q8 = split && k & 0x2000 != 0;
     let (ep, knob) = if down {
-        (if split { "hc3_down4" } else if one { "hc3_down1" } else { "hc3_down" }, "H3_KD")
+        (if q8 { "hc3_down4q" } else if split { "hc3_down4" } else if one { "hc3_down1" } else { "hc3_down" }, "H3_KD")
     } else {
-        (if split { "hc3_upfold4" } else { "hc3_upfold" }, "H3_KU")
+        (if q8 { "hc3_upfold4q" } else if split { "hc3_upfold4" } else { "hc3_upfold" }, "H3_KU")
     };
     // Validation and Internal both: a shader the translator or the driver
     // turns down (`CreateComputePipelineError::Internal`) is not a
@@ -6223,7 +6855,7 @@ fn hc3_pipe(c: &Ctx, h: &Hc3, down: bool, k: u32) -> Option<wgpu::ComputePipelin
             module: &h.module,
             entry_point: Some(ep),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[(knob, f64::from(k & 0x3FFF))],
+                constants: &[(knob, f64::from(k & 0x1FFF))],
                 zero_initialize_workgroup_memory: qwen_checked(),
             },
             cache: c.pipeline_cache.as_ref(),
@@ -6507,6 +7139,7 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         t_tube_gu: pipe("q4t_tube_gu"),
         t_tube_dn: pipe("q4t_tube_dn"),
         hc3: build_hc3(c),
+        hcq_x: build_hcq_x(c),
         gu4w: build_sg_l(c, &sgm, "q4_gu_q2tp4w", "CMF_QWEN_GU4W", true, &gu_layout, opts()),
         gu4vw: build_sg_l(c, &sgm, "q4_gu_q4tp4vw", "CMF_QWEN_GU4VW", true, &gu_layout, opts()),
         gu4vg: build_sg_l(c, &sgm, "q4_gu_q4tp4vg", "CMF_QWEN_GU4VG", false, &gu_layout, opts()),
@@ -6517,7 +7150,48 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         f16_matvec2: pipe("q4_f16_matvec2"),
         q82sg: build_sg_auto(c, &sgm, "q4_q82_sg", "CMF_QWEN_Q82SG", opts()),
         q82sg1: build_sg_auto(c, &sgm, "q4_q82_sg1", "CMF_QWEN_Q82SG1", opts()),
+        q82sgm: build_sgm(c),
     })
+}
+
+/// The fused one-token q8_2f module (`sgm_src`), in isolation.
+fn build_sgm(c: &Ctx) -> Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)> {
+    if std::env::var("CMF_QWEN_FUSE_MV").as_deref() == Ok("0") || !sg32_ok(c) {
+        return None;
+    }
+    let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = qwen_module(c, "qwen4-sgm", &sgm_src());
+    let mk = |ep: &str| {
+        c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(ep),
+            layout: None,
+            module: &module,
+            entry_point: Some(ep),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[],
+                zero_initialize_workgroup_memory: qwen_checked(),
+            },
+            cache: c.pipeline_cache.as_ref(),
+        })
+    };
+    let plain = mk("q4_q82_sgm");
+    let conv = mk("q4_q82_sgm_cv");
+    let ev = pollster::block_on(sv.pop());
+    let ei = pollster::block_on(si.pop());
+    if let Some(e) = ev.or(ei) {
+        tracing::warn!("qwen4 fused q8_2f matvec module rejected: {e}");
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        return None;
+    }
+    Some((plain, conv))
+}
+
+/// `CMF_QWEN_FUSE_MV=0`: one launch per projection again (the A/B arm of
+/// `q4_q82_sgm`); read once, as the pipelines are.
+fn fuse_mv_on() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| std::env::var("CMF_QWEN_FUSE_MV").as_deref() != Ok("0"))
 }
 
 /// The subgroup module (`QWEN4_SG_WGSL` on top of the qwen4 sources) of
@@ -6525,14 +7199,28 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
 /// the subgroup-size check) belongs to the device its context drives.
 type SgModule = std::cell::OnceCell<Option<wgpu::ShaderModule>>;
 
-/// The subgroup module on 32-lane-subgroup devices; None elsewhere or on
-/// rejection.
+/// Subgroups of exactly 32 lanes laid out over the local index, which the
+/// subgroup module's kernels assume (xor-16..1 trees, `lid >> 5` warps).
+/// Vulkan reports the driver's range (NVIDIA 32..32). Metal reports a
+/// blanket 4..64, but Apple GPUs run 32-wide SIMD-groups, the exception
+/// `hc3_subgroups_ok` already takes: without it the M-series ran every
+/// generic kernel. `CMF_QWEN_SG_APPLE=0` keeps Metal off the module.
+fn sg32_ok(c: &Ctx) -> bool {
+    if !c.device.features().contains(wgpu::Features::SUBGROUP) {
+        return false;
+    }
+    let i = &c.adapter_info;
+    (i.subgroup_min_size == 32 && i.subgroup_max_size == 32)
+        || (i.backend == wgpu::Backend::Metal
+            && i.name.starts_with("Apple")
+            && std::env::var("CMF_QWEN_SG_APPLE").as_deref() != Ok("0"))
+}
+
+/// The subgroup module on 32-lane-subgroup devices (`sg32_ok`); None
+/// elsewhere or on rejection.
 fn sg_module<'a>(c: &Ctx, m: &'a SgModule) -> Option<&'a wgpu::ShaderModule> {
     m.get_or_init(|| {
-        if !c.device.features().contains(wgpu::Features::SUBGROUP)
-            || c.adapter_info.subgroup_min_size != 32
-            || c.adapter_info.subgroup_max_size != 32
-        {
+        if !sg32_ok(c) {
             return None;
         }
         let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -6938,6 +7626,11 @@ pub(crate) struct Dev {
     pub(crate) masked: bool,
     /// Latent MoE layers (Edge0): per layer its resident experts and router, or None.
     pub(crate) lat: Vec<Option<lat::LatDev>>,
+    /// The draft head's context fill (`qwen4_exp::MtpHead::fill_from`): `encode_layer` stops
+    /// once the attention half has written the frame's keys, values and indexer keys into
+    /// the caches. Nothing reads a fill row's state after the layer, so the MoE half would
+    /// be work for nobody.
+    pub(crate) cache_only: bool,
 }
 
 /// Indirect-argument slots per layer row (16 bytes each).
@@ -6954,6 +7647,7 @@ fn step_slot(step: u16) -> usize {
         300..=309 => 20 + (step as usize - 300), // head HC (its own row)
         400..=409 => 40 + (step as usize - 400), // GDN (409: the prompt scan)
         500..=513 => 40 + (step as usize - 500), // QSA (never with GDN in one row)
+        410 | 514 => 40,                         // the fused one-token projections, in the first one's slot
         520..=523 => 70 + (step as usize - 520), // QSA O(1) pack / gate
         524 => 51,                               // split attention (in the per-head attend's slot)
         525 => 78,                               // its fold
@@ -6965,6 +7659,10 @@ fn step_slot(step: u16) -> usize {
         110..=113 => 70 + (step as usize - 100), // HC stream-split pair (attention)
         310..=313 => 70 + (step as usize - 300), // the head's (its own row)
         210..=213 => 74 + (step as usize - 200), // the MoE's
+        // its q8 twins (`CMF_QWEN_HC_Q8=1`): the pair's slots, as only one of the two runs a mix
+        116..=119 => 80 + (step as usize - 116),
+        316..=319 => 80 + (step as usize - 316),
+        216..=219 => 84 + (step as usize - 216),
         _ => 79,
     };
     s.min(SLOTS - 1)
@@ -7340,6 +8038,10 @@ const T_LOW: u8 = 201;
 /// HC v3 stream-split shares: the A rows' `[t][s][row]`, the injection rows'.
 const T_LOW4: u8 = 185;
 const T_HCYB: u8 = 186;
+/// The f16 rows of a q8 HC mix's down / up matrix (`hcq_expand`), at token slot 0 (`lat`'s frame rows take the same
+/// numbers at `TROW`, so the pool keys differ).
+const T_HCQD: u8 = 176;
+const T_HCQU: u8 = 177;
 const T_INJ_ATTN: u8 = 202;
 const T_INJ_MLP: u8 = 203;
 const T_X: u8 = 205;
@@ -7379,6 +8081,8 @@ const T_CSCNT: u8 = 21;
 /// The prompt frame's activation scale and its partial maxima (`q82_t` on the matrix units).
 const T_Q82ASC: u8 = 22;
 const T_Q82AMP: u8 = 23;
+/// The fused one-token matvec's empty output slots (`q82_fused`), one per slot.
+const T_QMDUM: u8 = 24;
 
 /// `CMF_QWEN_Q82COOP=0`: prompt frames keep the scalar int8 GEMM for q8_2f projections.
 /// `CMF_QWEN_MASK_TAU=<share>` (e.g. 0.2): the hybrid mask — a routed winner the arena does
@@ -7780,6 +8484,7 @@ impl Dev {
             route_cap: None,
             masked: false,
             lat: Vec::new(),
+            cache_only: false,
         })
     }
 
@@ -7806,6 +8511,72 @@ impl Dev {
         submit(c, enc.finish());
         self.pos = 0;
         self.pending_inject = false;
+        true
+    }
+
+    /// Zero every attention layer's caches (keys, values, raw and compressed indexer keys).
+    /// The backbone never needs it: each position is written before any query reads it. The
+    /// draft head's cache is written by its fill and its draft cells only, and a request
+    /// served on the same device would otherwise attend to the previous request's entries
+    /// wherever the fill left a gap.
+    pub(crate) fn clear_caches(&mut self) -> bool {
+        let Some(c) = ctx() else { return false };
+        let mut enc = c
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("qwen4-cache-clear"),
+            });
+        for q in self.layers.iter().filter_map(|l| l.qsa.as_ref()) {
+            for b in [&q.k, &q.v, &q.rawk, &q.ckeys] {
+                enc.clear_buffer(b, 0, None);
+            }
+        }
+        submit(c, enc.finish());
+        true
+    }
+
+    /// Grow every attention layer's caches to hold position `last` and a frame past it, in a
+    /// submission of its own. `encode_layer` grows them as a frame needs, but its growth
+    /// copies what the queue holds: the MTP draft chain encodes all its cells before it
+    /// submits, so a cell that grew the caches would leave the cells before it writing into
+    /// the replaced buffers. The chain reserves for its last cell before it encodes the first.
+    pub(crate) fn reserve_positions(&mut self, g: &Geom, last: usize) -> bool {
+        let Some(c) = ctx() else { return false };
+        if self.o1.as_ref().is_some_and(|o| o.sealed && !o.refused) {
+            return true;
+        }
+        for li in 0..self.layers.len() {
+            if self.layers[li].qsa.as_mut().is_some_and(|q| ensure_qsa(c, g, q, last + TROWS)) {
+                self.forget_layer(li);
+            }
+        }
+        true
+    }
+
+    /// Copy `n` hyper rows of `src` (rows `from..`) into this state's rows `to..`: another
+    /// device state's frame rows as the input of this one's (the draft head's fill reads the
+    /// backbone's final rows). Both states live on the same card.
+    pub(crate) fn copy_rows_from(&self, enc: &mut wgpu::CommandEncoder, src: &Dev, from: usize, to: usize, n: usize) -> bool {
+        let bytes = (n * self.hh * 4) as u64;
+        if src.hh != self.hh
+            || n == 0
+            || ((from + n) * src.hh * 4) as u64 > src.hyper.size()
+            || ((to + n) * self.hh * 4) as u64 > self.hyper.size()
+        {
+            return false;
+        }
+        flush_pass(&*enc);
+        enc.copy_buffer_to_buffer(&src.hyper, (from * src.hh * 4) as u64, &self.hyper, (to * self.hh * 4) as u64, bytes);
+        true
+    }
+
+    /// Copy `src`'s last kept R (`keep_r`) into this state's hyper row `to`.
+    pub(crate) fn copy_r_last_from(&self, enc: &mut wgpu::CommandEncoder, src: &Dev, to: usize) -> bool {
+        if src.hh != self.hh || ((to + 1) * self.hh * 4) as u64 > self.hyper.size() {
+            return false;
+        }
+        flush_pass(&*enc);
+        enc.copy_buffer_to_buffer(&src.r_last, 0, &self.hyper, (to * self.hh * 4) as u64, (self.hh * 4) as u64);
         true
     }
 
@@ -8485,16 +9256,22 @@ fn weight(c: &Ctx, model: &Arc<CmfModel>, idx: usize) -> Option<WeightRef> {
 /// bank sees afterwards is the real one) and pin them against eviction.
 pub(crate) fn prewarm(model: &Arc<CmfModel>, idxs: &[usize]) -> Option<u64> {
     let c = ctx()?;
+    // `CMF_QWEN_HC_Q8=1`: the HC down / up matrices go up as their q8 rows, never as the file's f16
+    let q8 = hc_q8();
+    let (hq, rest): (Vec<usize>, Vec<usize>) = idxs.iter().partition(|&&i| q8 && hcq_tensor(model, i));
     let mut bytes = 0u64;
-    for &i in idxs {
+    for &i in &rest {
         let w = weight(c, model, i)?;
         bytes += w.buf.size();
     }
-    pin_weights(model, idxs);
+    pin_weights(model, &rest);
+    if !hq.is_empty() {
+        bytes += hcq_prewarm(c, model, &hq)?;
+    }
     Some(bytes)
 }
 
-/// y = W·x for a q8_2f / f16 / f32 matrix resident on the card.
+/// y = W·x for a q8_2f / f16 / f32 / q4tp matrix resident on the card.
 #[allow(clippy::too_many_arguments)]
 fn encode_mv(
     c: &Ctx,
@@ -8569,6 +9346,7 @@ fn encode_mv(
             bc.launch(pass, step, (w.rows as u32, 1, 1));
             true
         }
+        TensorDtype::Q4TiledP => q4tp_on() && q4tp_rows(c, pass, &[(w, Rng::all(y))], &Rng::all(xs), bc, step),
         _ => false,
     }
 }
@@ -9070,6 +9848,10 @@ fn q82_t_lim(
     step: u16,
     lim: usize,
 ) -> Option<usize> {
+    // the q4tp-dense trunk (its kernels take no row limit)
+    if w.dtype == TensorDtype::Q4TiledP {
+        return q4tp_t(c, pass, w, x, xs, y, ys, nt, bc, step).then_some(w.rows);
+    }
     if nt == 1 {
         // long rows: one row a workgroup
         let long = w.cols >= 4096 && w.rows % 2 == 0;
@@ -9242,6 +10024,304 @@ fn q82_t_lim(
         (q82_wg, 1, 1),
     );
     Some(w.rows)
+}
+
+/// `CMF_QWEN_Q4TP=0`: a q4tp dense matrix declines the frame again (the
+/// token runs on the host, as before the q4tp branch).
+fn q4tp_on() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| std::env::var("CMF_QWEN_Q4TP").as_deref() != Ok("0"))
+}
+
+/// `CMF_QWEN_Q4TP_BATCH=0`: a verify window's q4tp matvecs go one token at
+/// a time through the one-row kernel instead of the batch kernels.
+fn q4tp_batch_on() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| std::env::var("CMF_QWEN_Q4TP_BATCH").as_deref() != Ok("0"))
+}
+
+/// Up to three q4tp matvecs of one token's `x` (`mats`: weight and output;
+/// `x` and the outputs a row each, from its offset): the dense models'
+/// subgroup decode kernel (`dense_mv`, one launch for all of them) where it
+/// came up, else the dense decode's one-row pick per matrix
+/// (`q4tp_matvec16nl` by default, whose rows the subgroup kernel matches to
+/// the bit). False, nothing encoded, when a matrix is not q4tp of `x`'s
+/// width or several were asked for without the subgroup kernel.
+fn q4tp_rows(c: &Ctx, pass: &mut wgpu::ComputePass<'_>, mats: &[(&WeightRef, Rng)], x: &Rng, bc: Bc, step: u16) -> bool {
+    let Some(cols) = mats.first().map(|m| m.0.cols) else {
+        return false;
+    };
+    if mats.len() > 3
+        || cols % 32 != 0
+        || mats
+            .iter()
+            .any(|(w, _)| w.dtype != TensorDtype::Q4TiledP || w.cols != cols || w.rows == 0)
+    {
+        return false;
+    }
+    let gpr = cols / 32;
+    let r = |i: usize| mats.get(i).map_or(0, |m| m.0.rows);
+    let sg = (c.use_mv_nl && c.q4tp_mv16w_probe.is_none())
+        .then(|| super::dense_mv::sg_plan(c, [r(0), r(1), r(2)]))
+        .flatten();
+    if let Some((pipe, layout, groups, dummy)) = sg {
+        let bind = bc.get(step, || {
+            let u = uniform_u32x8(c, [r(0) as u32, r(1) as u32, r(2) as u32, gpr as u32, 0, 0, 0, 0]);
+            let w = |i: usize| mats.get(i).map_or(&mats[0].0.buf, |m| &m.0.buf);
+            let y = |i: usize| mats.get(i).map_or_else(|| Rng::all(dummy), |m| m.1.clone());
+            let (y0, y1, y2) = (y(0), y(1), y(2));
+            c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("qwen4-q4tp-sg"),
+                layout,
+                entries: &[
+                    bind_buf(0, w(0)),
+                    bind_buf(1, w(1)),
+                    bind_buf(2, w(2)),
+                    bind_buf(3, w(0)),
+                    bind_buf(4, w(1)),
+                    bind_buf(5, w(2)),
+                    x.entry(6),
+                    y0.entry(7),
+                    y1.entry(8),
+                    y2.entry(9),
+                    bind_buf(10, &u),
+                ],
+            })
+        });
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &bind, &[]);
+        bc.launch(pass, step, (groups, 1, 1));
+        return true;
+    }
+    let [(w, y)] = mats else {
+        return false;
+    };
+    // the dense decode's pick (`CMF_MV_PROBE`'s timing kernel left out)
+    let (pipe, per_wg) = if c.use_mv_nl {
+        (&c.q4tp_mv16nl, 16)
+    } else if gpr <= 64 {
+        (&c.q4tp_mv16, 16)
+    } else if !super::mv16w_on() {
+        (&c.q4tp_mv4, 8)
+    } else {
+        (&c.q4tp_mv16w, 16)
+    };
+    let bind = bc.get(step, || {
+        let pb = q4tp_mv_params(c, gpr, w.rows, 1);
+        c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("qwen4-q4tp-16"),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                bind_buf(0, &w.buf),
+                y.entry(2),
+                bind_buf(3, &pb),
+                bind_buf(4, &w.buf),
+                x.entry(5),
+            ],
+        })
+    });
+    pass.set_pipeline(pipe);
+    pass.set_bind_group(0, &bind, &[]);
+    bc.launch(pass, step, (mv_grid((w.rows as u32).div_ceil(per_wg)), 1, 1));
+    true
+}
+
+/// A q4tp matrix over `nt` inputs (rows `xs` / `ys` floats apart): the
+/// q4tp-dense trunk, which the frame used to decline (the whole token then
+/// ran on the host). One token: `q4tp_rows`. Two to eight: where the rows
+/// are packed at their widths, the batch kernels that keep the one-row
+/// kernel's sums per element (`q4tp_matvec4_bk(u)` past 64 groups a row,
+/// `q4tp_matvec16` at 64), else the one-row kernel token by token. Past
+/// eight: the prompt GEMM `q4tp_mm_r` (its own sums, as the q8_2f frames'
+/// GEMM). No int8 activations anywhere.
+#[allow(clippy::too_many_arguments)]
+fn q4tp_t(
+    c: &Ctx,
+    pass: &mut wgpu::ComputePass<'_>,
+    w: &WeightRef,
+    x: &wgpu::Buffer,
+    xs: u32,
+    y: &wgpu::Buffer,
+    ys: u32,
+    nt: usize,
+    bc: Bc,
+    step: u16,
+) -> bool {
+    let (cols, rows) = (w.cols, w.rows);
+    if !q4tp_on() || w.dtype != TensorDtype::Q4TiledP || cols % 32 != 0 || rows == 0 || nt == 0 {
+        return false;
+    }
+    if nt == 1 {
+        return q4tp_rows(c, pass, &[(w, Rng::all(y))], &Rng::all(x), bc, step);
+    }
+    let gpr = cols / 32;
+    let packed = xs as usize == cols && ys as usize == rows;
+    if nt > TMAX {
+        let Some((mm, ml)) = super::dense_batch::pipes(c).and_then(|p| p.mm_r.as_ref()) else {
+            return false;
+        };
+        if !packed || cols % 64 != 0 || rows.div_ceil(64) > MAX_WG as usize {
+            return false;
+        }
+        let bind = bc.get(step, || {
+            let u = uniform_u32x4(c, [(cols / 4) as u32, rows as u32, nt as u32, 0]);
+            c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("qwen4-q4tp-mm"),
+                layout: ml,
+                entries: &[bind_buf(0, &w.buf), bind_buf(1, x), bind_buf(2, y), bind_buf(3, &u)],
+            })
+        });
+        pass.set_pipeline(mm);
+        pass.set_bind_group(0, &bind, &[]);
+        bc.launch(pass, step, (rows.div_ceil(64) as u32, nt.div_ceil(64) as u32, 1));
+        return true;
+    }
+    if packed && q4tp_batch_on() {
+        let bk_max = if c.use_mv_bk >= 2 { 8 } else { 4 };
+        let pick = if gpr > 64 && c.use_mv_bk > 0 && nt <= bk_max {
+            // the batch inside the workgroup: the grid is the row blocks alone
+            Some((if c.use_mv_bk >= 2 { &c.q4tp_mv4_bku } else { &c.q4tp_mv4_bk }, rows.div_ceil(16)))
+        } else if gpr == 64 {
+            // one workgroup per (row block, token)
+            Some((&c.q4tp_mv16, rows.div_ceil(16) * nt))
+        } else {
+            None
+        };
+        if let Some((pipe, blocks)) = pick {
+            let bind = bc.get(step, || {
+                let pb = q4tp_mv_params(c, gpr, rows, nt);
+                c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("qwen4-q4tp-bk"),
+                    layout: &pipe.get_bind_group_layout(0),
+                    entries: &[
+                        bind_buf(0, &w.buf),
+                        bind_buf(2, y),
+                        bind_buf(3, &pb),
+                        bind_buf(4, &w.buf),
+                        bind_buf(5, x),
+                    ],
+                })
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &bind, &[]);
+            bc.launch(pass, step, (mv_grid(blocks as u32), 1, 1));
+            return true;
+        }
+    }
+    // token by token, each row bound at its offset: a bind-cache slot per
+    // token, above every frame's token slot and draft salt
+    let align = (c.device.limits().min_storage_buffer_offset_alignment as usize).max(4);
+    let (xb, yb) = (xs as usize * 4, ys as usize * 4);
+    if xb % align != 0
+        || yb % align != 0
+        || ((nt - 1) * xb + cols * 4) as u64 > x.size()
+        || ((nt - 1) * yb + rows * 4) as u64 > y.size()
+    {
+        return false;
+    }
+    for t in 0..nt {
+        let row = |b: &wgpu::Buffer, off: usize, len: usize| Rng {
+            buf: b.clone(),
+            off: off as u64,
+            len: len as u64,
+        };
+        let bt = Bc {
+            tok: bc.tok + ((t + 1) << 20),
+            ..bc
+        };
+        if !q4tp_rows(c, pass, &[(w, row(y, t * yb, rows * 4))], &row(x, t * xb, cols * 4), bt, step) {
+            return false;
+        }
+    }
+    true
+}
+
+/// One token's q8_2f matvecs of one input `x` as one `q4_q82_sgm` launch
+/// (`mats`: weight and output, at most four, each output from row 0); with
+/// `conv` = (taps, ring, cq, kk) the `_cv` twin also runs `gdn_conv_k`'s
+/// one-token step on matrix 0's rows. False, nothing encoded, unless the
+/// one-token path would have given every matrix `q4_q82_sg` (q8_2f, one
+/// width, `cols % 16 == 0`, rows short of `q4_q82_sg1`'s 4096 columns):
+/// then each row is that kernel's to the bit.
+#[allow(clippy::too_many_arguments)]
+fn q82_fused(
+    c: &Ctx,
+    p: &Pipes,
+    pass: &mut wgpu::ComputePass<'_>,
+    mats: &[(&WeightRef, &wgpu::Buffer)],
+    x: &wgpu::Buffer,
+    conv: Option<(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, usize)>,
+    bc: Bc,
+    step: u16,
+) -> bool {
+    let Some((plain, cv)) = p.q82sgm.as_ref() else {
+        return false;
+    };
+    if !fuse_mv_on() || mats.is_empty() || mats.len() > 4 || p.q82sg.is_none() || !c.use_q82_mv4 {
+        return false;
+    }
+    let cols = mats[0].0.cols;
+    if cols % 16 != 0
+        || cols >= 4096
+        || mats
+            .iter()
+            .any(|(w, _)| w.dtype != TensorDtype::Q8_2f || w.cols != cols || w.rows == 0)
+    {
+        return false;
+    }
+    let mut rows = [0usize; 4];
+    for (r, (w, _)) in rows.iter_mut().zip(mats) {
+        *r = w.rows;
+    }
+    let blocks: usize = rows.iter().map(|r| r.div_ceil(4)).sum();
+    let kk = conv.map_or(0, |v| v.3);
+    dispatch(
+        c,
+        pass,
+        if conv.is_some() { cv } else { plain },
+        bc,
+        step,
+        "qwen4-q82sgm",
+        || {
+            // an empty slot reads matrix 0 (never: its row count is 0) and writes
+            // a scratch word of its own
+            let w = |i: usize| mats.get(i).map_or_else(|| mats[0].0.buf.clone(), |m| m.0.buf.clone());
+            let y = |i: usize| {
+                mats.get(i)
+                    .map_or_else(|| frame_buf_t(c, T_QMDUM, i, 16, false), |m| m.1.clone())
+            };
+            let mut v = vec![
+                w(0),
+                w(1),
+                w(2),
+                w(3),
+                x.clone(),
+                y(0),
+                y(1),
+                y(2),
+                y(3),
+                uniform_u32x8(
+                    c,
+                    [
+                        (cols / 4) as u32,
+                        cols as u32,
+                        rows[0] as u32,
+                        rows[1] as u32,
+                        rows[2] as u32,
+                        rows[3] as u32,
+                        kk as u32,
+                        0,
+                    ],
+                ),
+            ];
+            if let Some((taps, ring, cq, _)) = conv {
+                v.extend([taps.clone(), ring.clone(), cq.clone()]);
+            }
+            v
+        },
+        ((blocks as u32).min(MAX_WG), 1, 1),
+    );
+    true
 }
 
 /// Model matrix `idx` over `nt` inputs, by dtype.
@@ -9426,8 +10506,13 @@ fn encode_hc_t(
     bc: Bc,
     base: u16,
 ) -> Option<()> {
-    let down = weight(c, model, hc.down)?;
-    let up = weight(c, model, hc.up)?;
+    // `CMF_QWEN_HC_Q8=1`: the q8 rows (the f16 ones are never uploaded then); a pair the q8 path does not take
+    // stays as stored
+    let (down, up) = if hc_q8() && hcq_tensor(model, hc.down) && hcq_tensor(model, hc.up) {
+        (hcq_weight(c, model, hc.down)?, hcq_weight(c, model, hc.up)?)
+    } else {
+        (weight(c, model, hc.down)?, weight(c, model, hc.up)?)
+    };
     let inj_w = match hc.inject.filter(|_| inj.is_some()) {
         Some(i) => Some(weight(c, model, i)?),
         None => None,
@@ -9472,9 +10557,10 @@ fn encode_hc_w(
     base: u16,
 ) -> Option<()> {
     let hh = g.hc * g.hidden;
-    if down.dtype != TensorDtype::F16
+    // f16 rows, or both as q8 rows (`hcq_bytes`'s layout, `CMF_QWEN_HC_Q8=1`)
+    let q8 = down.dtype == TensorDtype::Q8_2f && up.dtype == TensorDtype::Q8_2f;
+    if !(q8 || down.dtype == TensorDtype::F16 && up.dtype == TensorDtype::F16)
         || down.rows % 2 != 0
-        || up.dtype != TensorDtype::F16
         || up.cols != down.rows
         || up.rows != hh
         || norm.len() < hh
@@ -9485,6 +10571,18 @@ fn encode_hc_w(
     let low = tbuf(c, T_LOW, down.rows * 4, false);
     let zero = zero_buf(c);
     let injb = inj.cloned().unwrap_or_else(|| zero.clone());
+    let (xd, xu);
+    let (down, up) = if q8 {
+        if encode_hc_v3q(c, p, pass, g, &nw, down, up, inj_w, hyper, x, &injb, pre.as_ref(), nt, bc, base).is_some() {
+            return Some(());
+        }
+        // a prompt frame past eight tokens, or no q8 pair here: the f16 rows back for the kernels below
+        xd = hcq_expand(c, p, pass, down, T_HCQD, bc, base + 14)?;
+        xu = hcq_expand(c, p, pass, up, T_HCQU, bc, base + 15)?;
+        (&xd, &xu)
+    } else {
+        (down, up)
+    };
     if encode_hc_v3(
         c,
         p,
@@ -9513,6 +10611,193 @@ fn encode_hc_w(
     encode_hc_old(
         c, p, pass, g, &nw, down, up, inj_w, hyper, x, &low, &injb, nt, bc, base,
     )
+}
+
+/// The f16 rows `[rows][cols]` of a q8 HC matrix in the frame buffer `tag` (one dispatch, direct: it only fills
+/// scratch, so it may run in an aborted gated frame). None without the expand pipeline.
+fn hcq_expand(
+    c: &Ctx,
+    p: &Pipes,
+    pass: &mut wgpu::ComputePass<'_>,
+    w: &WeightRef,
+    tag: u8,
+    bc: Bc,
+    step: u16,
+) -> Option<WeightRef> {
+    let pipe = p.hcq_x.as_ref()?;
+    let n = w.rows * w.cols / 8;
+    let groups = n.div_ceil(256);
+    if w.cols % 8 != 0 || w.rows % 2 != 0 || groups > MAX_WG as usize {
+        return None;
+    }
+    let out = frame_buf_t(c, tag, 0, w.rows * w.cols * 2, false);
+    let (rsv, cfv) = hcq_offs(w.rows, w.cols);
+    let o = out.clone();
+    dispatch(
+        c,
+        pass,
+        pipe,
+        Bc { direct: true, ..bc },
+        step,
+        "qwen4t-hc3q-expand",
+        || vec![w.buf.clone(), o, uniform_u32x4(c, [w.rows as u32, w.cols as u32, rsv, cfv])],
+        (groups as u32, 1, 1),
+    );
+    Some(WeightRef { buf: out, dtype: TensorDtype::F16, rows: w.rows, cols: w.cols })
+}
+
+/// The stream-split v3 pair on q8 rows (`hc3_down4q` + `hc3_upfold4q`, `CMF_QWEN_HC_Q8=1`): `encode_hc_v3`'s
+/// split branch with the q8 down and up buffers (the injection rows f16) and their own cache slots
+/// `base + 16..=19`. None, with nothing encoded, where the device, the setting or the shape does not take it.
+#[allow(clippy::too_many_arguments)]
+fn encode_hc_v3q(
+    c: &Ctx,
+    p: &Pipes,
+    pass: &mut wgpu::ComputePass<'_>,
+    g: &Geom,
+    nw: &wgpu::Buffer,
+    down: &WeightRef,
+    up: &WeightRef,
+    inj_w: Option<&WeightRef>,
+    hyper: &wgpu::Buffer,
+    x: &wgpu::Buffer,
+    injb: &wgpu::Buffer,
+    pre: Option<&PreInject>,
+    nt: usize,
+    bc: Bc,
+    base: u16,
+) -> Option<()> {
+    let h3 = p.hc3.as_ref()?;
+    let hh = g.hc * g.hidden;
+    let lr = down.rows;
+    let rows_b = inj_w.map_or(0, |b| b.rows);
+    if !hc4()
+        || g.hc != 4
+        || g.hidden % 8 != 0
+        || lr % 8 != 0
+        || down.cols != hh
+        || up.rows != hh
+        || up.cols != lr
+        || nt == 0
+        || nt > TMAX
+        || rows_b > 64
+        || inj_w.is_some_and(|b| b.dtype != TensorDtype::F16 || b.cols != hh)
+        || pre.is_some_and(|q| q.bs % 4 != 0)
+    {
+        return None;
+    }
+    let groups = (lr + rows_b).div_ceil(2);
+    if groups > MAX_WG as usize || g.hidden / 8 > MAX_WG as usize {
+        return None;
+    }
+    let kd = (hh / 8).div_ceil(256) as u32;
+    let pd4 = hc3_pipe(c, h3, true, kd | 0x6000)?;
+    let pu4 = hc3_pipe(c, h3, false, (lr / 8).div_ceil(8) as u32 | 0x6000)?;
+    let hinv = tbuf_exact(c, T_HINV, g.hc * 4, false);
+    let inv = (1.0 / g.hc as f32).to_bits();
+    let flags = u32::from(pre.is_some());
+    let (blk, bs, gate, gs) = match pre {
+        Some(q) => (q.blk.clone(), q.bs, q.gate.clone(), q.gs),
+        None => (nw.clone(), 0, nw.clone(), 0),
+    };
+    // no injection rows: the down buffer stands in for their binding (read-only, never read)
+    let bbuf = inj_w.map_or_else(|| down.buf.clone(), |b| b.buf.clone());
+    let hs = es(hh * 4);
+    let (ls4s, ybs4) = (es(4 * lr * 4), es(4 * rows_b.max(1) * 4));
+    let low4 = tbuf(c, T_LOW4, 4 * lr * 4, false);
+    let ybp = tbuf(c, T_HCYB, 4 * rows_b.max(1) * 4, false);
+    let (drs, dcf) = hcq_offs(down.rows, down.cols);
+    let (urs, ucf) = hcq_offs(up.rows, up.cols);
+    let (blk2, gate2) = (blk.clone(), gate.clone());
+    let (s_down, s_up) = if pre.is_some() { (base + 18, base + 19) } else { (base + 16, base + 17) };
+    dispatch(
+        c,
+        pass,
+        &pd4,
+        bc,
+        s_down,
+        "qwen4t-hc3-down4q",
+        || {
+            vec![
+                down.buf.clone(),
+                bbuf,
+                hyper.clone(),
+                nw.clone(),
+                low4.clone(),
+                ybp.clone(),
+                hinv.clone(),
+                uniform_u32x16(
+                    c,
+                    [
+                        hh as u32,
+                        lr as u32,
+                        rows_b as u32,
+                        g.hidden as u32,
+                        g.eps.to_bits(),
+                        inv,
+                        nt as u32,
+                        hs / 4,
+                        ls4s,
+                        ybs4,
+                        flags,
+                        bs / 4,
+                        gs,
+                        drs,
+                        dcf,
+                        0,
+                    ],
+                ),
+                blk2,
+                gate2,
+            ]
+        },
+        (groups as u32, 4, 1),
+    );
+    dispatch(
+        c,
+        pass,
+        &pu4,
+        bc,
+        s_up,
+        "qwen4t-hc3-upfold4q",
+        || {
+            vec![
+                up.buf.clone(),
+                low4.clone(),
+                hyper.clone(),
+                nw.clone(),
+                hinv.clone(),
+                x.clone(),
+                uniform_u32x16(
+                    c,
+                    [
+                        g.hidden as u32,
+                        lr as u32,
+                        nt as u32,
+                        inv,
+                        ls4s / 4,
+                        hs,
+                        es(g.hidden * 4),
+                        flags,
+                        bs,
+                        gs,
+                        rows_b as u32,
+                        ybs4,
+                        es(g.hc * 4),
+                        urs,
+                        ucf,
+                        0,
+                    ],
+                ),
+                blk,
+                gate,
+                ybp.clone(),
+                injb.clone(),
+            ]
+        },
+        ((g.hidden / 8) as u32, 1, 1),
+    );
+    Some(())
 }
 
 /// The v3 mix: `hc3_down` (stream norms, down rows and injection-gate rows
@@ -10665,8 +11950,34 @@ pub(crate) fn encode_layer(
                 if cdim % 4 != 0 || (gd.nv * gd.dv) % 4 != 0 {
                     return None;
                 }
-                mv_t(c, p, &mut pass, model, *qkv, &x, hs, &qkvb, qs, nt, bc, 400)?;
-                mv_t(c, p, &mut pass, model, *z, &x, hs, &zb, zs, nt, bc, 401)?;
+                let taps = const_buf(c, bytemuck::cast_slice(&conv1d[..cdim * gd.kk]));
+                // One token outside a verify window: qkv and z as one launch with the
+                // conv on the qkv rows (`q4_q82_sgm_cv`), the same bits as the three
+                // launches it replaces; `CMF_QWEN_FUSE_MV=0` keeps those.
+                let conv_done = nt == 1 && !snapshot && gd.kk >= 1 && p.q82sgm.is_some() && fuse_mv_on() && {
+                    let (wq, wz) = (weight(c, model, *qkv)?, weight(c, model, *z)?);
+                    wq.rows == cdim
+                        && wz.rows == gd.nv * gd.dv
+                        && q82_fused(
+                            c,
+                            p,
+                            &mut pass,
+                            &[(&wq, &qkvb), (&wz, &zb)],
+                            &x,
+                            Some((&taps, ring, &cq, gd.kk)),
+                            bc,
+                            410,
+                        )
+                };
+                // a q4tp trunk: qkv and z as one launch of the dense subgroup kernel
+                let q4tp_done = !conv_done && nt == 1 && fuse_mv_on() && q4tp_on() && {
+                    let (wq, wz) = (weight(c, model, *qkv)?, weight(c, model, *z)?);
+                    q4tp_rows(c, &mut pass, &[(&wq, Rng::all(&qkvb)), (&wz, Rng::all(&zb))], &Rng::all(&x), bc, 400)
+                };
+                if !conv_done && !q4tp_done {
+                    mv_t(c, p, &mut pass, model, *qkv, &x, hs, &qkvb, qs, nt, bc, 400)?;
+                    mv_t(c, p, &mut pass, model, *z, &x, hs, &zb, zs, nt, bc, 401)?;
+                }
                 if pair_t(
                     c,
                     p,
@@ -10693,7 +12004,6 @@ pub(crate) fn encode_layer(
                     mv_t(c, p, &mut pass, model, *b, &x, hs, &bb, abs_, nt, bc, 403)?;
                 }
                 ts_pass(&mut pass, 9);
-                let taps = const_buf(c, bytemuck::cast_slice(&conv1d[..cdim * gd.kk]));
                 let alog = const_buf(c, bytemuck::cast_slice(&a_log[..gd.nv]));
                 let dtb = const_buf(c, bytemuck::cast_slice(&dt_bias[..gd.nv]));
                 let gnorm = const_buf(c, bytemuck::cast_slice(&norm[..gd.dv]));
@@ -10759,23 +12069,25 @@ pub(crate) fn encode_layer(
                     tok: TW + nt + usize::from(snapping) * (TROWS + TMAX),
                     direct: false,
                 };
-                let bg_conv = bs.get(404, || {
-                    c.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("qwen4-gdn-conv-k"),
-                        layout: &c.gdn_conv_k.get_bind_group_layout(0),
-                        entries: &[
-                            bind_buf(0, &qkvb),
-                            bind_buf(1, &taps),
-                            bind_buf(2, ring),
-                            bind_buf(3, &cq),
-                            bind_buf(4, &gc_p),
-                            bind_buf(5, &snapb),
-                        ],
-                    })
-                });
-                pass.set_pipeline(&c.gdn_conv_k);
-                pass.set_bind_group(0, &bg_conv, &[]);
-                bs.launch(&mut pass, 404, ((cdim as u32).div_ceil(256), 1, 1));
+                if !conv_done {
+                    let bg_conv = bs.get(404, || {
+                        c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("qwen4-gdn-conv-k"),
+                            layout: &c.gdn_conv_k.get_bind_group_layout(0),
+                            entries: &[
+                                bind_buf(0, &qkvb),
+                                bind_buf(1, &taps),
+                                bind_buf(2, ring),
+                                bind_buf(3, &cq),
+                                bind_buf(4, &gc_p),
+                                bind_buf(5, &snapb),
+                            ],
+                        })
+                    });
+                    pass.set_pipeline(&c.gdn_conv_k);
+                    pass.set_bind_group(0, &bg_conv, &[]);
+                    bs.launch(&mut pass, 404, ((cdim as u32).div_ceil(256), 1, 1));
+                }
                 // the subgroup-tree twin where it came up (the same sums,
                 // `CMF_GDN_SG=0` keeps the loops)
                 // a prompt frame past eight tokens: the register-resident scan
@@ -10974,62 +12286,105 @@ pub(crate) fn encode_layer(
                 let cnt = tbuf(c, T_CNT, 16, false);
                 let idx = tbuf(c, T_IDX, MAX_ATTEND * 4, false);
                 let att = tbuf(c, T_ATT, nh * hd * 4, false);
-                mv_t(
-                    c,
-                    p,
-                    &mut pass,
-                    model,
-                    *index_qk,
-                    &x,
-                    hs,
-                    &iqk,
-                    es(iqk_len),
-                    nt,
-                    bc,
-                    500,
-                )?;
-                mv_t(
-                    c,
-                    p,
-                    &mut pass,
-                    model,
-                    *q,
-                    &x,
-                    hs,
-                    &qg,
-                    es(nh * hd * 2 * 4),
-                    nt,
-                    bc,
-                    501,
-                )?;
-                mv_t(
-                    c,
-                    p,
-                    &mut pass,
-                    model,
-                    *k,
-                    &x,
-                    hs,
-                    &kb,
-                    es(nkv * hd * 4),
-                    nt,
-                    bc,
-                    502,
-                )?;
-                mv_t(
-                    c,
-                    p,
-                    &mut pass,
-                    model,
-                    *v,
-                    &x,
-                    hs,
-                    &vb,
-                    es(nkv * hd * 4),
-                    nt,
-                    bc,
-                    503,
-                )?;
+                // One token: the four projections of `x` as one launch (`q4_q82_sgm`,
+                // each row the bits of its own launch); `CMF_QWEN_FUSE_MV=0` keeps four.
+                let fused = nt == 1 && p.q82sgm.is_some() && fuse_mv_on() && {
+                    let ws = [
+                        weight(c, model, *index_qk)?,
+                        weight(c, model, *q)?,
+                        weight(c, model, *k)?,
+                        weight(c, model, *v)?,
+                    ];
+                    q82_fused(
+                        c,
+                        p,
+                        &mut pass,
+                        &[(&ws[0], &iqk), (&ws[1], &qg), (&ws[2], &kb), (&ws[3], &vb)],
+                        &x,
+                        None,
+                        bc,
+                        514,
+                    )
+                };
+                // a q4tp trunk: index_qk, q and k as one launch of the dense subgroup
+                // kernel (three matrices at most), v as its own
+                let q4tp_done = !fused && nt == 1 && fuse_mv_on() && q4tp_on() && {
+                    let ws = [
+                        weight(c, model, *index_qk)?,
+                        weight(c, model, *q)?,
+                        weight(c, model, *k)?,
+                        weight(c, model, *v)?,
+                    ];
+                    // all four or none: the second launch must not fail after the first
+                    ws.iter().all(|w| w.dtype == TensorDtype::Q4TiledP && w.cols == ws[0].cols && w.rows > 0)
+                        && q4tp_rows(
+                            c,
+                            &mut pass,
+                            &[(&ws[0], Rng::all(&iqk)), (&ws[1], Rng::all(&qg)), (&ws[2], Rng::all(&kb))],
+                            &Rng::all(&x),
+                            bc,
+                            500,
+                        )
+                        && q4tp_rows(c, &mut pass, &[(&ws[3], Rng::all(&vb))], &Rng::all(&x), bc, 503)
+                };
+                if !fused && !q4tp_done {
+                    mv_t(
+                        c,
+                        p,
+                        &mut pass,
+                        model,
+                        *index_qk,
+                        &x,
+                        hs,
+                        &iqk,
+                        es(iqk_len),
+                        nt,
+                        bc,
+                        500,
+                    )?;
+                    mv_t(
+                        c,
+                        p,
+                        &mut pass,
+                        model,
+                        *q,
+                        &x,
+                        hs,
+                        &qg,
+                        es(nh * hd * 2 * 4),
+                        nt,
+                        bc,
+                        501,
+                    )?;
+                    mv_t(
+                        c,
+                        p,
+                        &mut pass,
+                        model,
+                        *k,
+                        &x,
+                        hs,
+                        &kb,
+                        es(nkv * hd * 4),
+                        nt,
+                        bc,
+                        502,
+                    )?;
+                    mv_t(
+                        c,
+                        p,
+                        &mut pass,
+                        model,
+                        *v,
+                        &x,
+                        hs,
+                        &vb,
+                        es(nkv * hd * 4),
+                        nt,
+                        bc,
+                        503,
+                    )?;
+                }
                 ts_pass(&mut pass, 9);
                 if qsa_tw() {
                     let freq = const_buf(c, bytemuck::cast_slice(&inv_freq[..rd / 2]));
@@ -11892,6 +13247,20 @@ pub(crate) fn encode_layer(
         }
     }
     ts_pass(&mut pass, 4);
+    // The draft head's context fill wants this layer's caches only, and they are written:
+    // the rest of the layer (the attention block's inject, the MoE half) would compute a
+    // state nothing reads. No MoE output is left pending.
+    if d.cache_only {
+        drop(pass);
+        for (t, h, r) in ple_snapped {
+            if let Some(e) = dev.ple_snaps[li].get_mut(t) {
+                e.1 = h;
+                e.2 = r;
+            }
+        }
+        dev.ple_touched[li] += ple_pushes;
+        return Some(LayerOut { cold: tbuf(c, T_COLD, 4 * g.top_k * 4, false), x2 });
+    }
     // the attention block enters the state: inside the MoE mix's kernels
     // (HC v3), or by its own dispatch in front of it
     let attn_blk = PreInject {
@@ -12623,6 +13992,39 @@ pub(crate) fn encode_head_with(
     Some((logits, rows, tstride(head.rows * 4)))
 }
 
+/// The last layer's MoE output, left pending in the frame buffers, into the hyper state
+/// of the frame's `nt` rows: the inject `encode_head` makes in front of its mix, without
+/// the head. A frame whose final rows feed the draft head's context fill rather than the
+/// vocabulary (a prompt chunk nobody reads logits from) ends with it. It takes the head's
+/// argument row, so a gated chain runs it or skips it as it would the head frame.
+pub(crate) fn encode_settle(enc: &mut wgpu::CommandEncoder, dev: &Dev, g: &Geom, nt: usize) -> bool {
+    let Some(c) = ctx() else { return false };
+    let Some(p) = pipes(c) else { return false };
+    if nt == 0 || nt > TROWS {
+        return false;
+    }
+    let bc = Bc {
+        dev,
+        li: dev.rows - 1,
+        tok: TW + nt,
+        direct: false,
+    };
+    let mo = tbuf(c, T_MO, g.hidden * 4, true);
+    let inj_mlp = tbuf(c, T_INJ_MLP, g.hc * 4, true);
+    let pre = PreInject {
+        blk: &mo,
+        bs: es(g.hidden * 4),
+        gate: &inj_mlp,
+        gs: es(g.hc * 4),
+        step: 2,
+    };
+    let mut pass = begin_pass(enc);
+    encode_gate(c, p, &mut pass, dev, dev.rows - 1);
+    inject_pre(c, p, &mut pass, g, &dev.hyper, &pre, nt, bc);
+    drop(pass);
+    true
+}
+
 /// The previous layer's MoE output enters the hyper state of every token
 /// slot, together with the cold winners the arena admitted after the route
 /// (the same expert kernels over their fresh slots, into a second output
@@ -13128,6 +14530,73 @@ pub(crate) fn encode_mtp_input(
     true
 }
 
+/// The MTP cell input of `nt` rows at once, for the draft head's context fill
+/// (`qwen4_exp::MtpHead::fill_from`). On entry row t of `dev`'s hyper state holds R_t, the
+/// backbone's final hyper state of a position (`Dev::copy_rows_from`); on exit it holds
+/// R'_t = fc_hidden(rms_{hc·hidden}(R_t)·(1+w_h)) per stream + fc_embedding(rms(e_t)·(1+w_e)),
+/// `emb` holding the `nt` embedding rows of the positions' next tokens. This is
+/// `encode_mtp_input`'s arithmetic on the token-wide kernels: a row of the state is its `hc`
+/// streams side by side, so the streams' fc_hidden go as one product over `nt·hc` rows of
+/// `hidden`, written straight over the state once its norm is taken, and the fuse is
+/// `q4t_inject` with a zero gate (a weight of 2σ(0) = 1). False when a projection's kernels
+/// do not take the shape; the caller then drops the encoder unsubmitted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_mtp_rows(
+    enc: &mut wgpu::CommandEncoder,
+    dev: &Dev,
+    side: &Arc<CmfModel>,
+    g: &Geom,
+    emb: &[f32],
+    enorm: &[f32],
+    hnorm: &[f32],
+    fc_e: usize,
+    fc_h: usize,
+    nt: usize,
+) -> bool {
+    let Some(c) = ctx() else { return false };
+    let Some(p) = pipes(c) else { return false };
+    let (hidden, hc) = (g.hidden, g.hc);
+    let hh = hc * hidden;
+    // rows packed at their width: the product over `nt·hc` stream rows reads the state's rows as they lie
+    if nt == 0
+        || nt > TROWS
+        || emb.len() < nt * hidden
+        || enorm.len() < hidden
+        || hnorm.len() < hh
+        || (hidden * 4) % 256 != 0
+        || dev.hh != hh
+    {
+        return false;
+    }
+    let bc = Bc {
+        dev,
+        li: LI_MTP_IN,
+        tok: TW + nt,
+        direct: true,
+    };
+    let (hs, rs) = (es(hidden * 4), es(hh * 4));
+    let embb = frame_buf_t(c, T_MEMB, TROW, TROWS * hidden * 4, true);
+    let en = frame_buf_t(c, T_MEN, TROW, TROWS * hidden * 4, false);
+    let e = frame_buf_t(c, T_ME, TROW, TROWS * hidden * 4, false);
+    let rn = frame_buf_t(c, T_MRN, TROW, TROWS * hh * 4, false);
+    c.queue.write_buffer(&embb, 0, bytemuck::cast_slice(&emb[..nt * hidden]));
+    let enw = const_buf(c, bytemuck::cast_slice(&enorm[..hidden]));
+    let hnw = const_buf(c, bytemuck::cast_slice(&hnorm[..hh]));
+    let zero = zero_buf(c);
+    let mut pass = begin_pass(enc);
+    gn_t(c, p, &mut pass, &embb, hs, &enw, &en, hs, 1, hidden, g.eps, nt, bc, 960);
+    if mv_t(c, p, &mut pass, side, fc_e, &en, hs, &e, hs, nt, bc, 961).is_none() {
+        return false;
+    }
+    gn_t(c, p, &mut pass, &dev.hyper, rs, &hnw, &rn, rs, 1, hh, g.eps, nt, bc, 962);
+    if mv_t(c, p, &mut pass, side, fc_h, &rn, hs, &dev.hyper, hs, nt * hc, bc, 963).is_none() {
+        return false;
+    }
+    inject_t(c, p, &mut pass, g, &dev.hyper, &e, hs, &zero, 0, (&zero, 0), (&zero, 0), 0, &zero, nt, bc, 964);
+    drop(pass);
+    true
+}
+
 /// The draft chain's token ids: slot 0 the host's input token, slot j+1
 /// the argmax of cell j (what the chain hands back as its drafts).
 pub(crate) fn draft_ids(host_tok: u32) -> Option<wgpu::Buffer> {
@@ -13233,6 +14702,57 @@ pub(crate) fn encode_argmax(
     );
     drop(pass);
     Some(())
+}
+
+/// A greedy decode step's token on the card: the argmax of row 0 of the
+/// head's logits `lb` into word 0 of the returned buffer, so the host reads
+/// four bytes instead of the ~1 MB row. The same two-stage reduction as
+/// `encode_argmax` (highest index on a tie, as the host sampler's
+/// `argmax`), with bind groups of its own on the main device.
+pub(crate) fn encode_greedy_id(
+    enc: &mut wgpu::CommandEncoder,
+    dev: &Dev,
+    lb: &wgpu::Buffer,
+    vocab: usize,
+) -> Option<wgpu::Buffer> {
+    let c = ctx()?;
+    const PARTS: u32 = 512;
+    if vocab == 0 || (vocab * 4) as u64 > lb.size() {
+        return None;
+    }
+    let ids = frame_buf_t(c, T_MIDS, 1, 16, false);
+    let pv = frame_buf_t(c, T_AMPV, 0, PARTS as usize * 4, false);
+    let pi = frame_buf_t(c, T_AMPI, 0, PARTS as usize * 4, false);
+    let bc = Bc {
+        dev,
+        li: LI_MTP_IN,
+        tok: 0,
+        direct: true,
+    };
+    let u = uniform_u32x4(c, [vocab as u32, PARTS, 0, 0]);
+    let mut pass = begin_pass(enc);
+    dispatch(
+        c,
+        &mut pass,
+        &c.argmax_part,
+        bc,
+        937,
+        "qwen4-greedy-part",
+        || vec![lb.clone(), pv.clone(), pi.clone(), u.clone()],
+        (PARTS, 1, 1),
+    );
+    dispatch(
+        c,
+        &mut pass,
+        &c.argmax_final,
+        bc,
+        938,
+        "qwen4-greedy-final",
+        || vec![pv.clone(), pi.clone(), ids.clone(), u.clone()],
+        (1, 1, 1),
+    );
+    drop(pass);
+    Some(ids)
 }
 
 /// The argmax of each of the first `nt` rows of the head's logits `lb`
@@ -14224,6 +15744,48 @@ mod shader_tests {
         }
     }
 
+    /// The fused one-token q8_2f module (`build_sgm`), and its rows still
+    /// `q4_q82_sg`'s text: the lane walk, the tree, the scale (and the two
+    /// helpers) under the renamed bindings — an edit to one without the
+    /// other fails here instead of drifting a bit.
+    #[test]
+    fn qwen4_shaders_sgm_validate() {
+        let src = super::sgm_src();
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("qwen4 sgm WGSL must parse: {}", e.emit_to_string(&src)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("qwen4 sgm WGSL must validate: {}", e.emit_to_string(&src)));
+        for ep in ["q4_q82_sgm", "q4_q82_sgm_cv"] {
+            assert!(module.entry_points.iter().any(|e| e.name == ep), "entry point {ep}");
+        }
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let ren = |s: &str| {
+            s.replace("tq_w[", "qm_w0[")
+                .replace("tq_x[", "qm_x[")
+                .replace("tq_f16x4(", "qm_f16x4_0(")
+                .replace("tq_i8x4(", "qm_i8x4(")
+                .replace("q8s_t[", "qm_t[")
+        };
+        let span = |s: &str, from: &str, to: &str| -> String {
+            let a = s.find(from).unwrap_or_else(|| panic!("{from}"));
+            let b = a + s[a..].find(to).unwrap_or_else(|| panic!("{to}")) + to.len();
+            s[a..b].to_string()
+        };
+        let got = norm(&src);
+        let sg = super::QWEN4_SG_WGSL;
+        let body = span(&sg[sg.find("fn q4_q82_sg(").unwrap()..], "let row = wb * 4u + sub;", "sc = rw.y; }");
+        assert!(got.contains(&norm(&ren(&body))), "q4_q82_sgm's row body left q4_q82_sg's");
+        let t = super::QWEN4T_WGSL;
+        for (f, to) in [("fn tq_i8x4(", "return vec4<f32>(f32(b0), f32(b1), f32(b2), f32(b3));"), ("fn tq_f16x4(", "return vec4<f32>(a.y, b.x, b.y, c.x);")] {
+            let h = norm(&ren(&span(t, f, to)));
+            assert!(got.contains(&h), "{f} left its qm_ twin");
+        }
+    }
+
     #[test]
     fn qwen4_mm_shader_validates() {
         let src = super::QWEN4_MM_WGSL;
@@ -14323,7 +15885,7 @@ mod shader_tests {
         let info = naga::valid::Validator::new(flags, naga::valid::Capabilities::all())
             .validate(&module)
             .expect("HC3 WGSL validates");
-        for ep in ["hc3_down", "hc3_down1", "hc3_down4", "hc3_upfold", "hc3_upfold4"] {
+        for ep in ["hc3_down", "hc3_down1", "hc3_down4", "hc3_down4q", "hc3_upfold", "hc3_upfold4", "hc3_upfold4q"] {
             assert!(
                 module.entry_points.iter().any(|e| e.name == ep),
                 "entry point {ep} missing"
@@ -14345,7 +15907,15 @@ mod shader_tests {
                 .is_err(),
             "HC3 must need the subgroup capability"
         );
-        for (ep, knob) in [("hc3_down", "H3_KD"), ("hc3_down1", "H3_KD"), ("hc3_down4", "H3_KD"), ("hc3_upfold", "H3_KU"), ("hc3_upfold4", "H3_KU")] {
+        for (ep, knob) in [
+            ("hc3_down", "H3_KD"),
+            ("hc3_down1", "H3_KD"),
+            ("hc3_down4", "H3_KD"),
+            ("hc3_down4q", "H3_KD"),
+            ("hc3_upfold", "H3_KU"),
+            ("hc3_upfold4", "H3_KU"),
+            ("hc3_upfold4q", "H3_KU"),
+        ] {
             for k in [0.0, 1.0, 5.0, 8.0] {
                 let mut pc = naga::back::PipelineConstants::default();
                 pc.insert(knob.to_string(), k);
@@ -14361,6 +15931,12 @@ mod shader_tests {
                     .unwrap_or_else(|e| panic!("{ep} with {knob} = {k} validates: {e:?}"));
             }
         }
+        // the q8 expand the big frames fall back on
+        let x = naga::front::wgsl::parse_str(super::HC3Q_X_WGSL).expect("HC3Q expand WGSL parses");
+        naga::valid::Validator::new(flags, naga::valid::Capabilities::all())
+            .validate(&x)
+            .expect("HC3Q expand WGSL validates");
+        assert!(x.entry_points.iter().any(|e| e.name == "hc3q_expand"), "entry point hc3q_expand missing");
     }
 }
 

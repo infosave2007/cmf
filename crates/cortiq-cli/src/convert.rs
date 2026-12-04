@@ -5477,6 +5477,32 @@ fn cfg_usize(c: &serde_json::Value, key: &str) -> Option<usize> {
     c.get(key).and_then(|v| v.as_u64()).map(|x| x as usize)
 }
 
+/// Subfolder where Qwen4 keeps its conventional Hugging Face tokenizer.
+pub(crate) const TOKENIZER_COMPAT_DIR: &str = "tokenizer-compat";
+
+/// Directory to read `tokenizer.json` / `tokenizer_config.json` from: the
+/// checkpoint root, or `tokenizer-compat/` when only that one holds a
+/// tokenizer.json (Qwen4: the root has tiktoken.model for its Python
+/// tokenizer; upstream points HF-format consumers at the compat folder).
+pub(crate) fn tokenizer_source_dir(dir: &Path) -> PathBuf {
+    let compat = dir.join(TOKENIZER_COMPAT_DIR);
+    if !dir.join("tokenizer.json").exists() && compat.join("tokenizer.json").exists() {
+        compat
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// The Qwen4 architecture family: Qwen3.8-Flash-Next shipped it as
+/// `qwen4_exp`; the Qwen4 open series (Qwen4-35B-A3B) as `qwen4_moe`, whose
+/// transformers text model is `class Qwen4MoeTextModel(Qwen4ExpTextModel)`
+/// with no override — the same stack (hyper-connections, QSA, GDN, n-gram
+/// PLE, hybrid MTP head) at other sizes, carried in the same descriptor.
+pub(crate) fn is_qwen4_family(model_type: &str) -> bool {
+    let mt = model_type.to_ascii_lowercase();
+    mt.contains("qwen4_exp") || mt.contains("qwen4_moe")
+}
+
 /// Source FP8 tile width for DeepSeek-family checkpoints. V4.1 stores its
 /// E4M3 weight and E8M0 scale plane over 32×32 tiles; older V4 files use the
 /// 128×128 layout. Keep the source policy separate from the CMF quantizer,
@@ -8165,7 +8191,7 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
             let ntp_default = is_qwen35_text
                 || is_prism
                 || mt.contains("qwen3_next")
-                || mt.contains("qwen4_exp")
+                || is_qwen4_family(&mt)
                 || mt.contains("gemma4");
             // LFM2-MoE routes with a sigmoid gate + selection bias (DeepSeek-V3
             // noaux_tc); Qwen keeps the softmax-over-all default.
@@ -8283,7 +8309,7 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
     let norm_style = if (mt.contains("gemma") && !mt.contains("gemma4") && !mt.contains("gemma3n"))
         || is_qwen35_text
         || mt.contains("qwen3_next")
-        || mt.contains("qwen4_exp")
+        || is_qwen4_family(&mt)
     {
         NormStyle::Gemma
     } else {
@@ -8616,7 +8642,7 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
         // `mtp_num_hidden_layers`; DeepSeek-lineage configs say
         // `num_nextn_predict_layers`. Absent → no speculative head, which is
         // the honest default for every model that has none.
-        mtp: if mt.contains("qwen4_exp") {
+        mtp: if is_qwen4_family(&mt) {
             // qwen4_exp ships a second hyper-connected hybrid stack.  It is
             // not wire-compatible with the legacy DeepSeek/Qwen MTP block;
             // leave it out until that speculative-only head has an exact op.
@@ -8647,12 +8673,17 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
                 })
         },
         moe,
-        qwen4_exp: (model_type == "qwen4_exp").then(|| Qwen4ExpConfig {
+        qwen4_exp: is_qwen4_family(&model_type).then(|| Qwen4ExpConfig {
             hc_count: cfg_usize(tc, "hc_count").unwrap_or(4),
             hc_lowrank: cfg_usize(tc, "hc_lowrank").unwrap_or(320),
             indexer_n_heads: cfg_usize(tc, "indexer_n_heads").unwrap_or(4),
             indexer_kv_heads: cfg_usize(tc, "indexer_kv_heads").unwrap_or(1),
-            indexer_head_dim: cfg_usize(tc, "indexer_head_dim").unwrap_or(128),
+            // Upstream defaults when a key is absent: `qwen4_moe` declares a
+            // 256-wide indexer head, `qwen4_exp` left QSA geometry unset
+            // (Flash-Next spells 128 out).
+            indexer_head_dim: cfg_usize(tc, "indexer_head_dim").unwrap_or(
+                if model_type.to_ascii_lowercase().contains("qwen4_moe") { 256 } else { 128 },
+            ),
             indexer_budget: cfg_usize(tc, "indexer_budget").unwrap_or(2048),
             indexer_compress_ratio: cfg_usize(tc, "indexer_compress_ratio").unwrap_or(4),
             ple_layer_ids: tc
@@ -8671,7 +8702,8 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
             ngram_vocab_size_base: cfg_usize(tc, "ngram_vocab_size_base").unwrap_or(20_000_000),
             make_ngram_vocab_size_divisible_by: cfg_usize(tc, "make_ngram_vocab_size_divisible_by")
                 .unwrap_or(128),
-            split_ngram_parts: cfg_usize(tc, "split_ngram_parts").unwrap_or(128),
+            // Both upstream configurations default to 512 shards.
+            split_ngram_parts: cfg_usize(tc, "split_ngram_parts").unwrap_or(512),
             seed: cfg_usize(tc, "seed").unwrap_or(1234) as u64,
             latent_dim: None,
             latent_groups: None,
@@ -9501,6 +9533,24 @@ fn hf_download_opts_at_revision(
             required,
             threads,
         )?;
+    }
+    // Qwen4 ships its reference tokenizer as tiktoken + Python and the
+    // conventional HF tokenizer (tokenizer.json, its config and the Jinja
+    // chat template) in `tokenizer-compat/`; fetched only when the root has
+    // no tokenizer.json, so other checkpoints see no extra requests.
+    if !dir.join("tokenizer.json").exists() {
+        let sub = dir.join(TOKENIZER_COMPAT_DIR);
+        fs::create_dir_all(&sub)?;
+        for f in ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"] {
+            fetch(
+                &agent,
+                &format!("{base}/{TOKENIZER_COMPAT_DIR}/{f}"),
+                &sub.join(f),
+                token,
+                false,
+                threads,
+            )?;
+        }
     }
     // LFM3-Audio / LFM3-Omni: the speech codec (LiquidCodec) in its own
     // subfolder, read into the file as `codec.*`.
@@ -12063,12 +12113,17 @@ pub fn run_convert_multi_excluding(
         src.emit_tail(&mut tensors, &profiles, &active, &mut tower_stats)?;
     }
 
-    // Tokenizer + chat bundle (optional but recommended).
-    let tok_cfg: serde_json::Value = fs::read(dir.join("tokenizer_config.json"))
+    // Tokenizer + chat bundle (optional but recommended).  A checkpoint
+    // whose root holds no tokenizer.json but a `tokenizer-compat/` one
+    // (Qwen4) is read from there: tokenizer, its config and the template
+    // belong together.
+    let tok_dir = tokenizer_source_dir(&dir);
+    let tok_dir = tok_dir.as_path();
+    let tok_cfg: serde_json::Value = fs::read(tok_dir.join("tokenizer_config.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(serde_json::Value::Null);
-    let vocab = fs::read(dir.join("tokenizer.json")).ok().or_else(|| {
+    let vocab = fs::read(tok_dir.join("tokenizer.json")).ok().or_else(|| {
         // Kimi (tiktoken): synthesize a standard tokenizer.json from the
         // rank table so the runtime tokenizer stays unchanged.
         let tk = fs::read_to_string(dir.join("tiktoken.model")).ok()?;
@@ -12106,6 +12161,11 @@ pub fn run_convert_multi_excluding(
         fs::read_to_string(dir.join("chat_template.jinja"))
             .ok()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                fs::read_to_string(tok_dir.join("chat_template.jinja"))
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| {
                 tok_cfg
                     .get("chat_template")
@@ -14569,6 +14629,95 @@ pub(crate) mod tests {
         let strip: Vec<u32> = ids.iter().copied().filter(|&i| i != 100).collect(); // drop a possible auto-BOS
         assert_eq!(strip, vec![12, 15, 2, 7], "ids: {ids:?}");
         assert_eq!(tok.decode(&strip), "hello world");
+    }
+
+    /// Qwen4-35B-A3B: `qwen4_moe` is upstream's `Qwen4ExpTextModel` at other
+    /// sizes, so it fills the same descriptor (geometry from its own config,
+    /// upstream's qwen4_moe defaults for absent keys) and the same policies.
+    #[test]
+    fn qwen4_moe_is_the_qwen4_family() {
+        let mut cfg = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "moe_intermediate_size": 512,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 248320,
+                "max_position_embeddings": 1048576,
+                "partial_rotary_factor": 0.25,
+                "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25},
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "shared_expert_intermediate_size": 512,
+                "linear_num_value_heads": 32,
+                "linear_num_key_heads": 16,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "hc_count": 4,
+                "hc_lowrank": 256,
+                "indexer_n_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "ple_layer_ids": [2],
+                "ple_embed_dim": 2048,
+                "ple_conv_kernel_size": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 8,
+                "ngram_vocab_size_base": 10000000,
+                "make_ngram_vocab_size_divisible_by": 512,
+                "split_ngram_parts": 128,
+                "mtp_num_hidden_layers": 1
+            }
+        });
+        let arch = build_arch(&cfg).unwrap();
+        let q = arch.qwen4_exp.as_ref().expect("qwen4_moe fills the qwen4 descriptor");
+        assert_eq!(arch.norm_style, NormStyle::Gemma);
+        assert_eq!((q.hc_count, q.hc_lowrank), (4, 256));
+        assert_eq!((q.indexer_head_dim, q.split_ngram_parts), (128, 128));
+        assert_eq!((q.ngram_vocab_size_base, q.make_ngram_vocab_size_divisible_by), (10_000_000, 512));
+        assert_eq!(q.seed, 1234, "absent in the config: upstream's default");
+        assert!(arch.moe.as_ref().unwrap().norm_topk_prob);
+        assert!(arch.mtp.is_none(), "the hybrid MTP head goes to its sidecar");
+        assert_eq!(
+            quant_for_tensor(&arch, "model.layers.3.self_attn.q_proj.weight", Quant::Q4TiledP),
+            Quant::Q8_2f
+        );
+        assert_eq!(
+            profile_quant(&arch, Quant::Q2TiledP, "model.layers.0.mlp.experts.7.gate_proj.weight"),
+            Quant::Q2TiledP
+        );
+        assert_eq!(
+            profile_quant(&arch, Quant::Q2TiledP, "model.layers.0.mlp.experts.7.down_proj.weight"),
+            Quant::Q4TiledP
+        );
+        // keys absent: upstream's qwen4_moe class defaults
+        let tc = cfg["text_config"].as_object_mut().unwrap();
+        tc.remove("indexer_head_dim");
+        tc.remove("split_ngram_parts");
+        let q = build_arch(&cfg).unwrap().qwen4_exp.unwrap();
+        assert_eq!((q.indexer_head_dim, q.split_ngram_parts), (256, 512));
+    }
+
+    #[test]
+    fn tokenizer_compat_folder_is_read_when_the_root_has_none() {
+        let root = std::env::temp_dir().join(format!("cortiq-tokcompat-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(TOKENIZER_COMPAT_DIR)).unwrap();
+        fs::write(root.join("tiktoken.model"), b"x").unwrap();
+        assert_eq!(tokenizer_source_dir(&root), root, "no tokenizer.json anywhere: the root");
+        fs::write(root.join(TOKENIZER_COMPAT_DIR).join("tokenizer.json"), b"{}").unwrap();
+        assert_eq!(tokenizer_source_dir(&root), root.join(TOKENIZER_COMPAT_DIR));
+        fs::write(root.join("tokenizer.json"), b"{}").unwrap();
+        assert_eq!(tokenizer_source_dir(&root), root, "a root tokenizer.json wins");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

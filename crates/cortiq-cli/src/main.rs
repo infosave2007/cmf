@@ -5061,7 +5061,11 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 && std::fs::read_to_string(std::path::Path::new(&model).join("config.json"))
                     .ok()
                     .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-                    .is_some_and(|c| c.get("model_type").and_then(|m| m.as_str()) == Some("qwen4_exp"));
+                    .is_some_and(|c| {
+                        c.get("model_type")
+                            .and_then(|m| m.as_str())
+                            .is_some_and(convert::is_qwen4_family)
+                    });
             let output = if qwen4_mtp {
                 // SAFETY: single-threaded here — before any pipeline/pool spawn.
                 unsafe { std::env::set_var("CMF_CONVERT_QWEN4_MTP", "1") };

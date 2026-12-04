@@ -379,6 +379,19 @@ pub struct State {
     /// Tokens the request still takes after the one in hand (`set_draft_budget`).
     #[cfg(feature = "gpu")]
     draft_budget: usize,
+    /// The caller samples the next forward greedily and reads nothing else of its row
+    /// (`set_greedy_argmax`): the wgpu path may bring back the argmax alone.
+    #[cfg(feature = "gpu")]
+    greedy_argmax: bool,
+    /// The token that forward picked on the card (`take_greedy_id`).
+    #[cfg(feature = "gpu")]
+    greedy_id: Option<u32>,
+    /// The position whose final hyper state the device's `r_last` holds (`Dev::keep_r`):
+    /// the last forward's last row, or a window's last accepted one. None when the last
+    /// forward kept none (a prompt chunk without the draft head's fill, a run of a cut
+    /// stack that hands its rows on).
+    #[cfg(feature = "gpu")]
+    r_last_pos: Option<usize>,
 }
 
 /// Summed wall time and count of expert uploads (every thread), for the
@@ -711,7 +724,38 @@ impl State {
             copy_run: 0,
             #[cfg(feature = "gpu")]
             draft_budget: usize::MAX,
+            #[cfg(feature = "gpu")]
+            greedy_argmax: false,
+            #[cfg(feature = "gpu")]
+            greedy_id: None,
+            #[cfg(feature = "gpu")]
+            r_last_pos: None,
         }
+    }
+
+    /// The next forward's row goes to a plain argmax and nowhere else (temperature 0,
+    /// no penalties, no dump, no confidence): a single-token wgpu decode then reduces
+    /// it on the card and returns only the id (`take_greedy_id`), not the logits. The
+    /// caller turns it off after that forward. `CMF_QWEN_DEV_ARGMAX=0` ignores it.
+    pub fn set_greedy_argmax(&mut self, on: bool) {
+        #[cfg(feature = "gpu")]
+        {
+            self.greedy_argmax = on;
+            self.greedy_id = None;
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = on;
+    }
+
+    /// The id the last forward picked on the card under `set_greedy_argmax`; None when
+    /// it returned logits as usual (another path ran it, or it declined).
+    pub fn take_greedy_id(&mut self) -> Option<u32> {
+        #[cfg(feature = "gpu")]
+        {
+            self.greedy_id.take()
+        }
+        #[cfg(not(feature = "gpu"))]
+        None
     }
 
     /// How many more tokens the request takes after the one in hand: a copy frame drafts
@@ -747,6 +791,11 @@ impl State {
             self.phi_last_tokens = 0;
             self.row_snap.iter_mut().for_each(|c| *c = 0);
             self.row_snap_tokens = 0;
+            // the draft head's context belongs to the sequence, its card state too
+            self.r_last_pos = None;
+            if let Some(h) = self.mtp.as_mut() {
+                h.reset_context();
+            }
         }
         for st in &mut self.layers {
             *st = LayerState::default();
@@ -2424,12 +2473,32 @@ fn load_ple(
     })
 }
 
+/// The model read last is Qwen4-35B-A3B (`qwen4_moe`): the speed switches measured on it default on there
+/// (`measured_default`). `load` sets it before any device path of the model starts.
+static QWEN4_MOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The default of a speed switch measured on Qwen4-35B-A3B alone (an L4, KL against bf16 within the paths' noise):
+/// on for that model, off for the rest of the family until measured there.
+pub(crate) fn measured_default() -> bool {
+    QWEN4_MOE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A speed switch: `env` = "1" on, "0" off, unset `measured_default`.
+pub(crate) fn measured_switch(env: &str) -> bool {
+    match std::env::var(env).ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => measured_default(),
+    }
+}
+
 /// Load the dedicated stack. All large matrices remain mmap-backed QTensor
 /// views, so loading does not allocate a second copy of the model.
 pub fn load(
     model: &Arc<CmfModel>,
     arch: &ModelArch,
 ) -> Result<(Globals, Vec<Layer>, Cfg, State), CmfError> {
+    QWEN4_MOE.store(arch.arch_name == "qwen4_moe", std::sync::atomic::Ordering::Relaxed);
     let qc = arch
         .qwen4_exp
         .as_ref()
@@ -4116,23 +4185,26 @@ fn note_route_weights(pairs: &[u32]) {
 }
 
 /// Vocabulary rows the device draft chain's head projects
-/// (`CMF_QWEN_DRAFT_VOCAB`, 0 = the whole vocabulary): by default 65 536 on a V100, where it was measured, and the
-/// whole vocabulary on other cards.
+/// (`CMF_QWEN_DRAFT_VOCAB`, 0 = the whole vocabulary): by default 65 536 on a V100 and for a `shallow` head
+/// (`MtpHead::shallow`), where it was measured, and the whole vocabulary otherwise.
 #[cfg(feature = "gpu")]
-fn draft_vocab_rows() -> usize {
+fn draft_vocab_rows(shallow: bool) -> usize {
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_VOCAB").ok().and_then(|v| v.trim().parse().ok()))
-        .unwrap_or_else(|| if crate::gpu_wgpu::qwen4::volta() { 65536 } else { 0 })
+        .unwrap_or_else(|| if crate::gpu_wgpu::qwen4::volta() || shallow { 65536 } else { 0 })
 }
 
 /// The draft chain on the card, with the embedding table there (`CMF_QWEN_MTP_DEVICE_DRAFT`): by default on a
-/// V100, where it was measured; elsewhere the table would take expert slots, so it is on only when asked for.
+/// V100 and for a `shallow` head, where it was measured; elsewhere the table would take expert slots, so it is on
+/// only when asked for. Qwen4-35B-A3B q2tp on an L4, greedy 192 tokens, one draft a round: the chain on the card
+/// with the 65 536-row vocabulary 57.6 / 59.9 tok/s (prose / code review) against 53.6 / 56.5 on the host, 50.6
+/// without the head; text identical.
 #[cfg(feature = "gpu")]
-fn device_draft() -> bool {
+fn device_draft(shallow: bool) -> bool {
     match std::env::var("CMF_QWEN_MTP_DEVICE_DRAFT").ok().as_deref().map(str::trim) {
         Some("0") => false,
         Some("1") => true,
-        _ => crate::gpu_wgpu::qwen4::volta(),
+        _ => crate::gpu_wgpu::qwen4::volta() || shallow,
     }
 }
 
@@ -4458,9 +4530,12 @@ fn cuda_copy_cfg() -> Option<SuffixCfg> {
 /// the time and all three go in; on prose after a long context each holds about 69 % given the one before, the
 /// second and third stand 48 % and 33 % of the time, and one draft a round writes 9 % faster than three. Kept
 /// here: for each draft position, how often it stood when the ones before it did (a moving mean). A round
-/// drafts the positions whose chance to stand is at least `CMF_QWEN_DRAFT_KEEP` (0.6 on compute capability 7.x,
-/// 0 = always the head's depth elsewhere: `draft_keep`), every eighth round the whole depth so the deeper
-/// positions are seen again.
+/// drafts the positions whose chance to stand is at least `CMF_QWEN_DRAFT_KEEP` (`draft_keep`, `vk_draft_keep`;
+/// 0 = always the head's depth), every eighth round the whole depth so the deeper positions are seen again.
+/// A `shallow` head (`MtpHead::shallow`) starts from what its drafts measured (`SHALLOW_HELD`) instead of 0.9 a
+/// position, and its eighth rounds go one draft deeper than pays, not to the whole depth: from 0.9 a 150-token
+/// answer spent most of its rounds on three drafts that stand a fifth of the time (Qwen4-35B-A3B on an L4, Vulkan:
+/// 54.6 tok/s with the head against 53.4 without it, one draft a round 57.6).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DraftDepth {
     held: [f32; 8],
@@ -4473,25 +4548,35 @@ impl Default for DraftDepth {
     }
 }
 
+/// How often a draft of Qwen4-35B-A3B's head stood given the ones before it (L4, q2tp, prose and code review:
+/// 58-72 %, 32-55 %, 12-24 %), the start of a `shallow` head's `DraftDepth`.
+const SHALLOW_HELD: [f32; 8] = [0.65, 0.45, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1];
+
 #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
 impl DraftDepth {
-    fn k(&self, kmax: usize, keep: f32) -> usize {
-        if keep <= 0.0 || self.rounds.is_multiple_of(8) {
+    fn k(&self, kmax: usize, keep: f32, shallow: bool) -> usize {
+        let explore = self.rounds.is_multiple_of(8);
+        if keep <= 0.0 || (explore && !shallow) {
             return kmax;
         }
+        let held = if shallow && self.rounds == 0 { &SHALLOW_HELD } else { &self.held };
         let (mut p, mut k) = (1.0f32, 0usize);
-        for &c in self.held.iter().take(kmax) {
+        for &c in held.iter().take(kmax) {
             p *= c;
             if p < keep {
                 break;
             }
             k += 1;
         }
+        let k = if explore && self.rounds > 0 { k + 1 } else { k };
         k.clamp(1, kmax.max(1))
     }
 
     /// A round of `k` drafts of which the first `a` stood.
-    fn note(&mut self, k: usize, a: usize) {
+    fn note(&mut self, k: usize, a: usize, shallow: bool) {
+        if shallow && self.rounds == 0 {
+            self.held = SHALLOW_HELD;
+        }
         self.rounds = self.rounds.wrapping_add(1);
         for (i, c) in self.held.iter_mut().enumerate().take(k) {
             if a >= i {
@@ -4501,25 +4586,39 @@ impl DraftDepth {
     }
 }
 
+/// `CMF_QWEN_DRAFT_KEEP` when it is set (`DraftDepth`).
 #[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
-fn draft_keep() -> f32 {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        // measured on compute capability 7.0 (V100) only, where a window's rows are dear: 0.4 there, elsewhere the
-        // head's full depth until measured
+fn draft_keep_env() -> Option<f32> {
+    static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_KEEP").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// The CUDA path's `DraftDepth` threshold. `shallow`: the head's drafts stand less often (Qwen4-35B-A3B,
+/// `MtpHead::shallow`).
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+fn draft_keep(shallow: bool) -> f32 {
+    draft_keep_env().unwrap_or_else(|| {
+        // V100 (compute capability 7.0), where a window's rows are dear: 0.4
         #[cfg(feature = "cuda")]
-        let auto = if crate::gpu_cuda::volta() { 0.40 } else { 0.0 };
-        #[cfg(not(feature = "cuda"))]
-        let auto = 0.0;
-        std::env::var("CMF_QWEN_DRAFT_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(auto)
+        if crate::gpu_cuda::volta() {
+            return 0.40;
+        }
+        // L4, Qwen4-35B-A3B q2tp, greedy 192 tokens, decode tok/s for 3 / 2 / 1 drafts a round (51.8 and 50.3
+        // without the head): prose 60.6 / 67.2 / 70.3, code review 63.9 / 72.7 / 70.2. The second draft pays where
+        // it stands about a third of the time (code review 37 %, prose 20 %), the third nowhere: 0.3 drafts one on
+        // prose and two on code review. Elsewhere the head's full depth until measured.
+        if shallow { 0.30 } else { 0.0 }
     })
 }
 
+/// The Vulkan/wgpu path's `DraftDepth` threshold (`draft_keep`).
 #[cfg(feature = "gpu")]
-fn vk_draft_keep() -> f32 {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("CMF_QWEN_DRAFT_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
+fn vk_draft_keep(shallow: bool) -> f32 {
+    draft_keep_env().unwrap_or({
+        // L4, Qwen4-35B-A3B q2tp: a window row costs about 4 ms of a 20 ms token and a draft 3.5 ms, so the second
+        // draft pays only where it stands more than a third of the time; decode tok/s for 3 / 2 / 1 drafts a round
+        // (50.4 and 50.0 without the head): prose 43.4 / 50.1 / 53.6, code review 47.2 / 54.5 / 56.5
+        if shallow { 0.40 } else { 0.0 }
     })
 }
 
@@ -4585,7 +4684,7 @@ fn cuda_spec_round(
                     }
                 };
                 let kmax = head.k.min(budget).min(tape.saturating_sub(1)).min(7);
-                let kmax = depth.k(kmax, draft_keep());
+                let kmax = depth.k(kmax, draft_keep(head.shallow), head.shallow);
                 let mut out: Vec<u32> = Vec::new();
                 match dev.draft(&head.layer, &embed, all_ids[next_pos], next_pos, kmax, &all_ids[all_ids.len().saturating_sub(256)..], &mut out) {
                     Ok(true) => drafts = out,
@@ -4684,7 +4783,8 @@ fn cuda_spec_round(
             state.pos = next_pos + a + 1;
             state.cuda = Some(dev);
             if !copied {
-                state.cuda_draft.note(k, a);
+                let shallow = state.mtp.as_ref().is_some_and(|h| h.shallow);
+                state.cuda_draft.note(k, a, shallow);
             }
             Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k })
         }
@@ -4889,9 +4989,34 @@ const PIPE_MIN: usize = 256;
 
 /// `ids` at `pos0..` through the CUDA device, in chunks of its capacity;
 /// `history` are the tokens before them (the n-gram tables hash it).
+/// With `CMF_QWEN_TEACHER_DUMP=<dir>` every row of these passes goes to the
+/// teacher dump (`gpu_cuda::qwen4::Teacher`: its token, position, final hyper
+/// state and top-k logits): the device gets the ids by position for the call
+/// (`Dev::teacher_ids`) and none outlive it, so a pass of other tokens (a
+/// window's re-run) is not dumped.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn cuda_run(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    dev: &mut crate::gpu_cuda::qwen4::Dev,
+    history: &[u32],
+    ids: &[u32],
+    pos0: usize,
+    pool: Option<&Pool>,
+    logits: Option<&mut Vec<f32>>,
+) -> Result<(), String> {
+    dev.teacher_ids(pos0, ids);
+    let r = cuda_run_chunks(globals, layers, cfg, dev, history, ids, pos0, pool, logits);
+    dev.teacher_ids(0, &[]);
+    r
+}
+
+/// `cuda_run` without the teacher dump's ids.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_run_chunks(
     globals: &Globals,
     layers: &[Layer],
     cfg: &Cfg,
@@ -6109,7 +6234,7 @@ fn forward_tokens_card(
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
             state.mtp = MtpHead::load(&model, model.arch());
-            let prewarm_embed = device_draft()
+            let prewarm_embed = device_draft(state.mtp.as_ref().is_some_and(|h| h.shallow))
                 .then_some(globals.embed_idx)
                 .flatten()
                 .map(|idx| (&model, idx));
@@ -6137,9 +6262,14 @@ fn forward_tokens_card(
         // The generic bank allocator would carve another (budget/10)
         // clamped to 2-4 GiB below the request, a workspace for the DSV4/GLM
         // paths that this path never uses: its KV and frames live in the
-        // reserve above. Below a 24 GiB budget the carve-out stays (slot
-        // counts as before); on a 32 GB card it would idle ~2.8 GiB, about
-        // 1,700 expert slots. `CMF_QWEN_WORKSPACE_MB` overrides.
+        // reserve above. Below a 24 GiB budget the carve-out stays as slack
+        // for long prompts (without it an 8 GB card ran out of memory at 6K
+        // tokens of a 16K prompt), but gives way to the smallest arena the
+        // path runs with: every layer's shared expert, one layer's routed
+        // experts and the streamed prompt's one slot more
+        // (`forward_stream_device`), the cold passes' staging and a few slots
+        // the allocator may round off. An 8 GB card otherwise had no room for
+        // the shared experts and ran on the host. `CMF_QWEN_WORKSPACE_MB` sets it.
         let workspace = std::env::var("CMF_QWEN_WORKSPACE_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -6147,7 +6277,9 @@ fn forward_tokens_card(
             .unwrap_or(if budget >= 24 << 30 {
                 0
             } else {
-                (budget / 10).clamp(2 << 30, 4 << 30)
+                let least = (layers.len() + g.n_experts + 8 + q4::TMAX * g.top_k) as u64 * per as u64;
+                let room = budget.saturating_sub(resident).saturating_sub(reserve_mb << 20);
+                (budget / 10).clamp(2 << 30, 4 << 30).min(room.saturating_sub(least))
             });
         // The verify window's recurrent-state snapshots (`ensure_snaps`,
         // one row per window position on every GDN and PLE layer) are
@@ -6448,6 +6580,17 @@ fn forward_tokens_card(
     // while the next one is encoded. Anything else first drains it.
     // a run of a cut stack hands its rows on: they are read back at once
     let export = state.hyper_out;
+    // A plain greedy step (`set_greedy_argmax`): the head's argmax on the card, four
+    // bytes back instead of the ~1 MB row; the caller takes the id as the token.
+    state.greedy_id = None;
+    let greedy = state.greedy_argmax
+        && want_logits
+        && ntok == 1
+        && !snapshot
+        && !export
+        && !frame_mode
+        && !check
+        && std::env::var("CMF_QWEN_DEV_ARGMAX").as_deref() != Ok("0");
     let defer_readback = resident_all
         && !want_logits
         && !export
@@ -6461,6 +6604,29 @@ fn forward_tokens_card(
             return off(state, "readback");
         }
     }
+    // The draft head's context (`MtpHead::fill_from`): every forward hands its rows to the
+    // head when their final state is there, sampled or speculative, so a sequence that
+    // drafts later (a greedy turn after a sampled one, on the same served sequence) finds
+    // an entry at every earlier position. A verify window waits for its acceptance
+    // (`mtp_settle`). The backbone's last R, which this forward overwrites, is staged for
+    // the head first while its position is still owed (paired with this forward's first
+    // token); a plain decode step stages only that, and its fill waits for a batch.
+    let fill_ctx = !export
+        && !check
+        && !q4::capture_on()
+        && state.mtp.as_ref().is_some_and(MtpHead::fill_ready);
+    if fill_ctx
+        && position > 0
+        && state.r_last_pos == Some(position - 1)
+        && let (Some(head), Some(dev)) = (state.mtp.as_mut(), state.dev.as_ref())
+    {
+        let hg = device_geom(cfg, &head.layer.moe, gu_q2);
+        head.stage_lead(globals, cfg, &hg, inv_freq, dev, position - 1, token_id);
+    }
+    let end_fill = fill_ctx && !snapshot && !frame_verify;
+    // A chunk without logits still ends on a frame of its own then: the last layer's MoE
+    // output into its rows, and its last R kept (`q4::encode_settle`).
+    let settle = end_fill && !want_logits;
     let dev = state.dev.as_mut().unwrap();
     let arena = state.gpu_pool.as_mut().unwrap();
 
@@ -6540,6 +6706,8 @@ fn forward_tokens_card(
     // holds a window of four (MTP k = 3); five rows (k = 4) overran it.
     let logit_rows = match (want_logits, snapshot) {
         (false, _) => 0,
+        // (the greedy id rides in the 16 bytes added below)
+        (true, false) if greedy => 0,
         // (a copy frame's ids ride behind its one row)
         (true, false) if frame_dbg => ntok + 1,
         (true, false) => 1 + usize::from(frame_verify),
@@ -6551,6 +6719,7 @@ fn forward_tokens_card(
         logit_rows,
         q4::head_stride(&model, lm_head_idx).unwrap_or(0),
     )
+    .saturating_add(if greedy { 16 } else { 0 })
     .max(if export { dev.hyper_bytes(ntok) + 16 } else { 0 });
     if !dev.ensure_stage(stage_need) {
         failed = Some("readback stage allocation");
@@ -6575,11 +6744,12 @@ fn forward_tokens_card(
     let tp = std::time::Instant::now();
     let ple_rows = ple_frame_rows(layers, cfg, &state.token_history, ids, pool);
     pf.ple += tp.elapsed();
-    // Frames 0..n are the layers, frame n the head. A chain of frames goes
+    // Frames 0..n are the layers, frame n the head (or the settle frame of a chunk
+    // without logits whose rows go to the draft head). A chain of frames goes
     // out in one submission; its layers are gated on the card so that a
     // cold expert in one of them leaves every later frame unexecuted, and
     // the chain resumes after the miss once the arena admitted it.
-    let frames_total = if want_logits || export { n + 1 } else { n };
+    let frames_total = if want_logits || export || settle { n + 1 } else { n };
     // nothing can miss when every expert is resident: plain dispatches
     dev.gated = chain_len > 1 && !resident_all;
     let mut fi = 0usize;
@@ -6644,12 +6814,22 @@ fn forward_tokens_card(
                     stage_off += dev.hyper_bytes(ntok).div_ceil(16) * 16;
                     continue;
                 }
+                if f == n && !want_logits {
+                    // the settle frame: the last layer's MoE output into the rows (a
+                    // chain head took it already), their last R kept, no logits
+                    for i in 2..8 {
+                        q4::ts_mark(&mut enc, i);
+                    }
+                    if inject_prev && !q4::encode_settle(&mut enc, dev, &g, ntok) {
+                        return Err("settle frame declined");
+                    }
+                    dev.keep_r(&mut enc, ntok - 1);
+                    continue;
+                }
                 if f == n {
                     for i in 2..8 {
                         q4::ts_mark(&mut enc, i);
                     }
-                    // the last position's final hyper state, for the MTP's next cell
-                    dev.keep_r(&mut enc, ntok - 1);
                     let hw = head_hc.as_ref().ok_or("head hyper-connection indices")?;
                     // logits of the chunk's last token; of every token in a
                     // verify window
@@ -6665,13 +6845,29 @@ fn forward_tokens_card(
                         ntok,
                     )
                     .ok_or("head frame declined")?;
+                    // The last position's final hyper state, for the MTP's next cell: taken
+                    // after the head, whose mix (or the inject in front of it) has just added
+                    // the last layer's MoE output to the state when that output was still
+                    // pending in this chain (every expert resident: the head rides the
+                    // layers' chain). Taken before it, the first draft of every round after
+                    // a fully accepted one saw a state without the last layer's MLP branch.
+                    dev.keep_r(&mut enc, ntok - 1);
+                    *vocab_out = vocab;
+                    if greedy {
+                        let idb = q4::encode_greedy_id(&mut enc, dev, &lb, vocab).ok_or("greedy argmax")?;
+                        if !q4::copy_to_stage(&mut enc, dev, &idb, 0, stage_off, 4) {
+                            return Err("the greedy id overruns the readback stage");
+                        }
+                        logits_off = Some(stage_off as usize);
+                        stage_off += 16;
+                        continue;
+                    }
                     let bytes = ((ntok - first) * ls) as u64;
                     if !q4::copy_to_stage(&mut enc, dev, &lb, (first * ls) as u64, stage_off, bytes)
                     {
                         return Err("logits overrun the readback stage");
                     }
                     logits_off = Some(stage_off as usize);
-                    *vocab_out = vocab;
                     lstride = ls;
                     stage_off += bytes.div_ceil(16) * 16;
                     if row_argmax {
@@ -6852,8 +7048,19 @@ fn forward_tokens_card(
             }
             pf.encode += te.elapsed();
             // its remap is now fixed: the admissions below must not evict
-            // that layer's experts, nor this layer's own winners of the frame
-            arena.hold_layers = [(hi < n).then_some(hi), (fi < n).then_some(fi)];
+            // that layer's experts, nor this layer's own winners of the frame.
+            // The settle frame alone (a chunk without logits whose rows go to the
+            // draft head) holds nothing: without the fill the chunk ends on this
+            // frame and its admissions run unheld, and a hold here would make them
+            // evict other slots. The arena, so which winners are warm or cold and
+            // so the backbone's sums, must not depend on `CMF_QWEN_MTP_FILL`; a
+            // winner of the last layer one of its own later tokens evicts in
+            // between only feeds the head's fill a wrong expert.
+            arena.hold_layers = if settle && hi == n {
+                [None, None]
+            } else {
+                [(hi < n).then_some(hi), (fi < n).then_some(fi)]
+            };
         }
         let ts = std::time::Instant::now();
         let Some(bytes) = pend.wait() else {
@@ -7096,7 +7303,20 @@ fn forward_tokens_card(
                             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                             .collect()
                     };
-                    if export {
+                    if greedy {
+                        // the id alone came back: the caller commits it as the token
+                        let Some(b) = bytes.get(lo..lo + 4) else {
+                            failed = Some("greedy id readback");
+                            break;
+                        };
+                        let id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        if id as usize >= vocab_out {
+                            failed = Some("greedy id out of the vocabulary");
+                            break;
+                        }
+                        state.greedy_id = Some(id);
+                        logits.clear();
+                    } else if export {
                         let len = ntok * cfg.hc * cfg.hidden * 4;
                         state.hyper_got = bytes.get(lo..lo + len).map(|b| {
                             b.chunks_exact(4).map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
@@ -7179,6 +7399,17 @@ fn forward_tokens_card(
         if !check && !snapshot && d.o1_seal_at().is_some_and(|at| pos0 + ntok >= at) {
             d.seal(&g, pos0 + ntok);
         }
+    }
+    // the head or the settle frame kept the last row's R
+    state.r_last_pos = (frames_total > n && !export).then_some(pos0 + ntok - 1);
+    // Every row but the last knows its next token: into the draft head's context, behind
+    // the run staged above (queued behind this forward, nothing waits on it). A single
+    // row (a plain decode step) has none of its own: its staged R waits for a batch.
+    if end_fill
+        && let (Some(head), Some(d)) = (state.mtp.as_mut(), state.dev.as_ref())
+    {
+        let hg = device_geom(cfg, &head.layer.moe, gu_q2);
+        head.fill_from(globals, cfg, &hg, inv_freq, d, pos0, ids, ntok - 1);
     }
     if let (Some(pr), Ok(path)) = (
         state.profile.as_mut(),
@@ -7549,9 +7780,46 @@ fn forward_stream_device(
         phi_dump(&state.route_hist, state.route_tokens, &mut state.phi_last, &mut state.phi_last_tokens);
     }
     let t_route = tr.elapsed();
+    // The draft head's context (`MtpHead::fill_from`): the frames' rows wait in the bank
+    // without the last layer's MoE output, so each comes back, takes it
+    // (`q4::encode_settle`) and goes to the head, frame by frame; the chunk's last R is
+    // kept for the forward after it. Nothing here runs the backbone's layers again, and
+    // the backbone reads none of it (the next forward seeds its rows from the embedding).
+    let r_prev = state.r_last_pos.take();
+    let t_fill = Instant::now();
+    if let Some(head) = state.mtp.as_mut().filter(|h| h.fill_ready()) {
+        let hg = device_geom(cfg, &head.layer.moe, gu_q2);
+        // the stream itself keeps no R: the backbone's last one is still the forward
+        // before's, staged ahead of the first frame's rows
+        if pos0 > 0 && r_prev == Some(pos0 - 1) {
+            head.stage_lead(globals, cfg, &hg, inv_freq, dev, pos0 - 1, ids[0]);
+        }
+        for (k, &(a, nt)) in frames.iter().enumerate() {
+            let last = k + 1 == frames.len();
+            let Some(mut enc) = q4::new_encoder("qwen4-stream-settle") else { break };
+            let merge = q4::merge_guard(&enc);
+            if !dev.stream_swap(&mut enc, &g, k, nt, false, true) || !q4::encode_settle(&mut enc, dev, &g, nt) {
+                break;
+            }
+            if last {
+                dev.keep_r(&mut enc, nt - 1);
+            }
+            drop(merge);
+            q4::submit_only(enc);
+            if last {
+                state.r_last_pos = Some(pos0 + ntok - 1);
+            }
+            head.fill_from(globals, cfg, &hg, inv_freq, dev, pos0 + a, &ids[a..], nt - usize::from(last));
+        }
+    }
+    let t_fill = t_fill.elapsed();
     state.token_history.extend_from_slice(ids);
     state.pos = pos0 + ntok;
     if prof {
+        eprintln!(
+            "qwen4-stream draft-head fill encoded in {:.1}ms",
+            t_fill.as_secs_f64() * 1e3
+        );
         eprintln!(
             "qwen4-stream routing read in {:.1}ms",
             t_route.as_secs_f64() * 1e3
@@ -7835,8 +8103,11 @@ fn core_set(n_layers: usize, ne: usize) -> Option<Vec<Vec<usize>>> {
 /// The prompt has run: on a card that cannot hold every expert, the arena is refilled
 /// with the narrow bundle this request needs — the chosen pack's experts blended with
 /// the prompt's own routing (`CMF_QWEN_PACK_MIX`, the prompt's share, default 0.5; 1
-/// without packs; `CMF_QWEN_SELF_PACK=0` keeps the arena as the prompt left it when
-/// there are no packs). Each layer gets the same share of the arena, ranked by score.
+/// without packs). Each layer gets the same share of the arena, ranked by score.
+/// Without packs the arena stays as the prompt left it unless `CMF_QWEN_SELF_PACK=1`, as
+/// on CUDA: the refill drops every resident expert a short prompt did not route to, and
+/// the next request reads them back (Qwen4-35B-A3B on a 24 GB M4: a 116-token prompt's
+/// first token 27 s with it, 3.8 s without; decode 7.1 and 9.5 tok/s).
 #[cfg(feature = "gpu")]
 fn prompt_done(layers: &[Layer], state: &mut State) {
     route_row("prompt", &state.route_hist, state.route_tokens, &mut state.row_snap, &mut state.row_snap_tokens);
@@ -7862,7 +8133,7 @@ fn prompt_done(layers: &[Layer], state: &mut State) {
     let t0 = std::time::Instant::now();
     let packs = state.packs.as_ref().unwrap().as_ref();
     let choice = packs.and_then(|p| p.decide(&state.route_hist, ne));
-    if packs.is_none() && std::env::var("CMF_QWEN_SELF_PACK").as_deref() == Ok("0") {
+    if packs.is_none() && std::env::var("CMF_QWEN_SELF_PACK").as_deref() != Ok("1") {
         return;
     }
     let mix: f32 = match choice {
@@ -8165,6 +8436,13 @@ pub struct SpecRound {
 /// token at i+1 (rope position i) and predicts the token at i+2; its own
 /// state feeds the next draft of a chain. Drafts only propose: the verify
 /// window decides every emitted token.
+///
+/// The head's attention reads its own cache over every earlier position, so
+/// that cache holds an entry for each one, built like a cell's from the
+/// backbone's final state of the position and the token after it (`fill_from`,
+/// `CMF_QWEN_MTP_FILL`): every prompt row, every accepted row of a window
+/// (replacing what the chained draft states wrote there), and every plain
+/// decode step's position, sampled or not (staged, then filled in batches).
 #[cfg(feature = "gpu")]
 pub struct MtpHead {
     side: Arc<CmfModel>,
@@ -8178,9 +8456,28 @@ pub struct MtpHead {
     dev: Option<crate::gpu_wgpu::qwen4::Dev>,
     arena: Option<QwenGpuPool>,
     pub k: usize,
+    /// The head's drafts stand less often than Qwen3.8-Flash-Next's (Qwen4-35B-A3B, `qwen4_moe`): a round drafts
+    /// only as deep as pays by default (`draft_keep`).
+    pub shallow: bool,
     pub drafted: u64,
     pub accepted: u64,
     pub rounds: u64,
+    /// Positions `0..filled` of this sequence hold their backbone-built entry in the
+    /// head's cache (as far as the fill reached them: a stretch it could not see stays
+    /// a gap, logged where it opens); the staged run (`lead`) follows them.
+    filled: usize,
+    /// The staged run: the R of positions `filled..filled + lead.len()` (each the backbone's
+    /// `Dev::r_last` before the forward that overwrote it) waits in rows `0..lead.len()` of
+    /// the head's hyper state, `lead[i]` the token after its position. A plain decode step
+    /// has no row of its own to fill, so its R waits here; the run goes into the cache with
+    /// the next forward that has rows of its own, before the next draft chain reads the
+    /// cache, or once `LEAD_ROWS` wait: one batched pass for many steps, not one per step.
+    lead: Vec<u32>,
+    /// A fill was refused in this sequence: no more until the next one starts.
+    fill_off: bool,
+    /// The cache zeroing a new sequence owes (`reset_context`), done where the head's
+    /// commands are encoded (`clear_if_due`).
+    clear_due: bool,
 }
 
 /// The main file carries the MTP draft head itself (`model.mtp.*`).
@@ -8315,6 +8612,7 @@ impl MtpHead {
                 crate::gpu_wgpu::qwen4::TMAX
             );
         }
+        let shallow = sa.arch_name == "qwen4_moe";
         tracing::info!("qwen4 MTP: draft head from {} (k = {k})", path.display());
         Some(Self {
             side,
@@ -8328,9 +8626,14 @@ impl MtpHead {
             dev: None,
             arena: None,
             k,
+            shallow,
             drafted: 0,
             accepted: 0,
             rounds: 0,
+            filled: 0,
+            lead: Vec::new(),
+            fill_off: false,
+            clear_due: false,
         })
     }
 
@@ -8377,6 +8680,305 @@ impl MtpHead {
         self.dev = Some(dev);
         self.arena = Some(arena);
         Ok(())
+    }
+
+    /// The context fill can run: it is on (`CMF_QWEN_MTP_FILL`), the head sits on the card
+    /// and no fill of this sequence was refused.
+    fn fill_ready(&self) -> bool {
+        mtp_fill_on() && !self.fill_off && self.dev.is_some() && self.arena.is_some()
+    }
+
+    /// A new sequence: nothing of the last one is the head's context any more. Its cache is
+    /// to be zeroed, so a position the fill could not reach reads as no context rather than
+    /// as another request's (serve keeps the head's card state between requests). With
+    /// `CMF_QWEN_MTP_FILL=0` the cache stays as it was, as before the fill.
+    fn reset_context(&mut self) {
+        self.filled = 0;
+        self.lead.clear();
+        self.fill_off = false;
+        self.clear_due = mtp_fill_on();
+    }
+
+    /// The zeroing `reset_context` owes, before the sequence's first fill or draft. Not in
+    /// `reset_context` itself: `State::reset` also runs on the caller's thread, whose
+    /// current card need not be the head's (a stack cut over cards keeps the head on the
+    /// last one), while the fill and the drafts run on the head's card.
+    fn clear_if_due(&mut self) {
+        if std::mem::take(&mut self.clear_due)
+            && let Some(d) = self.dev.as_mut()
+        {
+            d.clear_caches();
+        }
+    }
+
+    /// A fill was refused: the head drafts from its own cells for the rest of the sequence.
+    fn refuse(&mut self) {
+        self.fill_off = true;
+        self.lead.clear();
+        tracing::warn!("qwen4 MTP: the card refused the draft head's context fill; the head drafts from its own cells for the rest of this sequence");
+    }
+
+    /// The fill is about to write from position `from` on while positions `filled..from` hold
+    /// no entry: a forward the fill could not follow (a card capture, the device check, a
+    /// cut stack's run that hands its rows on) left them. The draft head reads zero keys
+    /// there; nothing else is wrong, so this is a note, not a warning.
+    fn note_gap(&self, from: usize) {
+        if from > self.filled {
+            tracing::debug!(
+                "qwen4 MTP: positions {}..{from} have no entry in the draft head's context",
+                self.filled
+            );
+        }
+    }
+
+    /// Stage the backbone's last R (`main`'s `r_last`, the final state of position `pos`)
+    /// before the forward about to run overwrites it, with `next`, that forward's first
+    /// token, the token after `pos`. The R joins the staged run (`lead`) in the head's hyper
+    /// state; the fill after the forward takes the run with the forward's own rows. A run
+    /// that cannot grow (full, or `pos` past its end) goes into the cache first. A position
+    /// already staged or filled is left as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_lead(
+        &mut self,
+        globals: &Globals,
+        cfg: &Cfg,
+        g: &crate::gpu_wgpu::qwen4::Geom,
+        inv_freq: &[f32],
+        main: &crate::gpu_wgpu::qwen4::Dev,
+        pos: usize,
+        next: u32,
+    ) {
+        use crate::gpu_wgpu::qwen4 as q4;
+        let owed = self.filled + self.lead.len();
+        if !self.fill_ready() || pos < owed {
+            return;
+        }
+        if (pos > owed || self.lead.len() >= LEAD_ROWS) && !self.flush_lead(globals, cfg, g, inv_freq, main) {
+            return;
+        }
+        if pos > self.filled {
+            self.note_gap(pos);
+            self.filled = pos;
+        }
+        let Some(hd) = self.dev.as_ref() else { return };
+        let Some(mut enc) = q4::new_encoder("qwen4-mtp-lead") else { return };
+        if hd.copy_r_last_from(&mut enc, main, self.lead.len()) {
+            q4::submit_only(enc);
+            self.lead.push(next);
+        }
+    }
+
+    /// The staged run into the head's cache on its own: before a draft chain reads the cache
+    /// (its cells also write the head rows the run waits in), or when the run cannot grow.
+    /// False when the fill is off or was refused now.
+    fn flush_lead(
+        &mut self,
+        globals: &Globals,
+        cfg: &Cfg,
+        g: &crate::gpu_wgpu::qwen4::Geom,
+        inv_freq: &[f32],
+        main: &crate::gpu_wgpu::qwen4::Dev,
+    ) -> bool {
+        if self.lead.is_empty() {
+            return self.fill_ready();
+        }
+        if !self.fill_ready() {
+            self.lead.clear();
+            return false;
+        }
+        self.clear_if_due();
+        let next = std::mem::take(&mut self.lead);
+        if self.fill_rows(globals, cfg, g, inv_freq, main, next.len(), self.filled, &next).is_none() {
+            self.refuse();
+            return false;
+        }
+        self.filled += next.len();
+        true
+    }
+
+    /// The context fill after a backbone forward of `ids` from position `pos`, whose hyper
+    /// rows `0..rows` hold their final state (every stream, after the last layer's MoE):
+    /// row i's entry pairs that state with the token after it, `ids[i + 1]`, at position
+    /// `pos + i`, behind the staged run when it ends at `pos - 1` (the run's last R is then
+    /// paired with `ids[0]`). This is the drafter's first pass over the target's tokens in
+    /// vLLM's EAGLE proposer: the head's attention then reads an entry for every earlier
+    /// position, built from the backbone, where the cells alone left zero keys over the
+    /// prompt and the chained draft states' entries at accepted positions. The last row's
+    /// own entry is the next draft chain's first cell (or the next forward's staged R). A
+    /// forward without rows of its own (`rows == 0`: a plain decode step) leaves the staged
+    /// run waiting. Only the head's state is written; the backbone's is read.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_from(
+        &mut self,
+        globals: &Globals,
+        cfg: &Cfg,
+        g: &crate::gpu_wgpu::qwen4::Geom,
+        inv_freq: &[f32],
+        main: &crate::gpu_wgpu::qwen4::Dev,
+        pos: usize,
+        ids: &[u32],
+        rows: usize,
+    ) {
+        if rows == 0 || rows >= ids.len() || !self.fill_ready() {
+            return;
+        }
+        self.clear_if_due();
+        // a run that does not end where these rows start goes in on its own
+        if self.filled + self.lead.len() != pos && !self.flush_lead(globals, cfg, g, inv_freq, main) {
+            return;
+        }
+        let lead = std::mem::take(&mut self.lead);
+        let start = if lead.is_empty() {
+            self.note_gap(pos);
+            pos
+        } else {
+            self.filled
+        };
+        let mut next = lead;
+        let staged = next.len();
+        next.extend_from_slice(&ids[1..=rows]);
+        if self.fill_rows(globals, cfg, g, inv_freq, main, staged, start, &next).is_none() {
+            self.refuse();
+            return;
+        }
+        self.filled = self.filled.max(pos + rows);
+    }
+
+    /// `fill_from`'s layer passes: positions `pos..pos + next.len()`, the first `lead` states
+    /// in the head's rows `0..lead` (the staged run), the others' in the backbone's rows
+    /// `0..`. Each pass takes `TROWS` rows at most: the backbone's rows into the head's
+    /// hyper state behind the run, the head's input over every row at once
+    /// (`encode_mtp_rows`), the head's layer up to its caches (`Dev::cache_only`). None
+    /// when a pass is refused (nothing of it submitted).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rows(
+        &mut self,
+        globals: &Globals,
+        cfg: &Cfg,
+        g: &crate::gpu_wgpu::qwen4::Geom,
+        inv_freq: &[f32],
+        main: &crate::gpu_wgpu::qwen4::Dev,
+        lead: usize,
+        pos: usize,
+        next: &[u32],
+    ) -> Option<()> {
+        use crate::gpu_wgpu::qwen4 as q4;
+        let ix = self.layer.idx.as_ref()?;
+        let w = device_layer_w(&self.layer, ix)?;
+        let (remap, shared_slot) = self.arena.as_ref()?.remap_snapshot(0);
+        let hd = self.dev.as_mut()?;
+        let hidden = cfg.hidden;
+        let mut emb = vec![0.0f32; next.len().min(q4::TROWS) * hidden];
+        let (mut done, mut from) = (0usize, 0usize);
+        while done < next.len() {
+            // (the run is at most `LEAD_ROWS` long: it fits the first pass)
+            let lead_here = if done == 0 { lead } else { 0 };
+            let n = (next.len() - done).min(q4::TROWS);
+            let main_rows = n - lead_here;
+            for (row, &id) in emb.chunks_exact_mut(hidden).zip(&next[done..done + n]) {
+                row.fill(0.0);
+                if (id as usize) < globals.embed.rows() {
+                    globals.embed.row_f32(id as usize, row);
+                }
+            }
+            let mut enc = q4::new_encoder("qwen4-mtp-fill")?;
+            let merge = q4::merge_guard(&enc);
+            if main_rows > 0 && !hd.copy_rows_from(&mut enc, main, from, lead_here, main_rows) {
+                return None;
+            }
+            if !q4::encode_mtp_rows(
+                &mut enc,
+                hd,
+                &self.side,
+                g,
+                &emb[..n * hidden],
+                &self.enorm,
+                &self.hnorm,
+                self.fc_e,
+                self.fc_h,
+                n,
+            ) {
+                return None;
+            }
+            hd.cache_only = true;
+            let out = q4::encode_layer(
+                &mut enc,
+                hd,
+                &self.side,
+                g,
+                &w,
+                0,
+                pos + done,
+                n,
+                inv_freq,
+                &remap,
+                shared_slot,
+                &[],
+                false,
+                false,
+            );
+            hd.cache_only = false;
+            out?;
+            drop(merge);
+            q4::submit_only(enc);
+            done += n;
+            from += main_rows;
+        }
+        Some(())
+    }
+}
+
+/// The longest staged run of the draft head's fill (`MtpHead::lead`): plain decode steps
+/// stage their R one copy each and go into the head's cache together, one batched pass for
+/// this many steps instead of a pass per step. The run waits in the head's hyper rows, so
+/// it must fit one frame with room to spare.
+#[cfg(feature = "gpu")]
+const LEAD_ROWS: usize = 64;
+#[cfg(feature = "gpu")]
+const _: () = assert!(LEAD_ROWS < crate::gpu_wgpu::qwen4::TROWS);
+
+/// The draft head's context fill (`CMF_QWEN_MTP_FILL`, default on): its cache gets an
+/// entry for every position, built from the backbone's final state there and the token
+/// after it (`MtpHead::fill_from`), over the prompt, every accepted row of a verify window
+/// and every plain decode step (a sampled turn too: a greedy turn after it on the same
+/// served sequence drafts over it), and a new sequence starts from a zeroed cache. `=0`
+/// leaves the cache to the draft cells alone, as before: the head then attends over zero
+/// keys at every prompt position and over the chained draft states' entries at accepted
+/// ones. The backbone's output is the same either way (the fill never changes which
+/// experts the backbone's arena holds); only the drafts (and so the speed) differ.
+#[cfg(feature = "gpu")]
+fn mtp_fill_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_QWEN_MTP_FILL").as_deref() != Ok("0"))
+}
+
+/// The verify window's accepted rows into the draft head's context (`MtpHead::fill_from`):
+/// rows `0..a` of the window `ids` from `next_pos` hold their final state and the token
+/// after each is known (the accepted drafts, the backbone's own picks), behind the staged
+/// run when no draft chain wrote position `next_pos - 1` (a copy round's window staged its
+/// R). They replace the entries the chained draft states wrote there. The row past them
+/// waits for its token, the round's bonus: the next chain's first cell writes it, or the
+/// next forward stages it. With nothing accepted the staged run waits too.
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn mtp_settle(
+    globals: &Globals,
+    cfg: &Cfg,
+    state: &mut State,
+    gu_q2: bool,
+    inv_freq: &[f32],
+    next_pos: usize,
+    ids: &[u32],
+    a: usize,
+) {
+    if crate::gpu_wgpu::qwen4::capture_on() {
+        return;
+    }
+    if let (Some(head), Some(dev)) = (state.mtp.as_mut(), state.dev.as_ref())
+        && head.fill_ready()
+    {
+        let g = device_geom(cfg, &head.layer.moe, gu_q2);
+        head.fill_from(globals, cfg, &g, inv_freq, dev, next_pos, ids, a);
     }
 }
 
@@ -8494,7 +9096,7 @@ fn spec_round_card(
         // K experts a layer (`moe-defrag --keep`) keeps the head's full 512,
         // so its frames take the head's geometry, not the backbone's.
         let g = device_geom(cfg, &head.layer.moe, gu_q2);
-        let prewarm_embed = device_draft()
+        let prewarm_embed = device_draft(head.shallow)
             .then(|| globals.embed_idx.map(|idx| (e0.gate_proj.model_arc(), idx)))
             .flatten();
         let prewarm_ref = prewarm_embed.as_ref().and_then(|(m, idx)| m.as_ref().map(|m| (m, *idx)));
@@ -8503,11 +9105,24 @@ fn spec_round_card(
             state.mtp = None;
             return None;
         }
-        let k = head.k.min(state.vk_draft.k(head.k, vk_draft_keep())).min(state.draft_budget);
+        // a new sequence's zeroed cache, when no fill came first (`MtpHead::clear_if_due`)
+        head.clear_if_due();
+        let k = head.k.min(state.vk_draft.k(head.k, vk_draft_keep(head.shallow), head.shallow)).min(state.draft_budget);
         if k == 0 {
             return None;
         }
+        // The plain decode steps' staged R into the cache before the cells read it (and
+        // before they write the head rows the run waits in).
+        if let Some(main_dev) = state.dev.as_ref() {
+            head.flush_lead(globals, cfg, &g, inv_freq, main_dev);
+        }
         let mdev = head.dev.as_mut()?;
+        // The fill keeps the head's caches as long as the context; the chain's cells reach
+        // `k - 1` past it, and growing them between two cells of one submit loses the
+        // earlier cells' entries (`Dev::reserve_positions`).
+        if mtp_fill_on() {
+            mdev.reserve_positions(&g, next_pos - 1 + k);
+        }
         let arena = head.arena.as_mut()?;
         let (remap, shared_slot) = arena.remap_snapshot(0);
         let ix = head.layer.idx.as_ref()?;
@@ -8531,7 +9146,7 @@ fn spec_round_card(
         let tok_in = all_ids[next_pos];
         // ── the whole chain in one submit: each cell's argmax is re-embedded
         // on the card for the next; the host reads k ids, not k×vocab logits ──
-        let device_chain = device_draft();
+        let device_chain = device_draft(head.shallow);
         // The chain's head reads a vocabulary prefix (`CMF_QWEN_DRAFT_VOCAB`
         // rows, 0 = all): a draft outside it is a draft the window rejects,
         // never a wrong token. Text whose ids sit above the prefix (CJK,
@@ -8539,7 +9154,7 @@ fn spec_round_card(
         // last tokens in ten may lie past it (the chat template's special
         // tokens at the top of the vocabulary do not count).
         let draft_rows = {
-            let cut = draft_vocab_rows();
+            let cut = draft_vocab_rows(head.shallow);
             let top = globals.embed.rows().saturating_sub(1024);
             let tail = &all_ids[all_ids.len().saturating_sub(64)..];
             let out = tail.iter().filter(|&&t| (cut..top).contains(&(t as usize))).count();
@@ -8731,6 +9346,14 @@ fn spec_round_card(
                 tok_in = best.0 as u32;
             }
         }
+        // The chain's first cell wrote position `next_pos - 1` from the backbone's R: that
+        // entry is the context's own. Its cells overwrote the head's rows, which a run still
+        // staged would have read (none is: it went in before the chain).
+        head.lead.clear();
+        if head.fill_ready() {
+            head.note_gap(next_pos - 1);
+        }
+        head.filled = head.filled.max(next_pos);
         // the gate: the window verifies the drafts the chain still believed in
         let kept = if conf.len() == k { draft_gate_keep(&conf, minp) } else { k };
         drafts.truncate(kept);
@@ -8811,6 +9434,10 @@ fn spec_round_card(
                 return None;
             }
             sfx_note.push_str(&format!(" redo={}", a + 1));
+        } else {
+            // the whole frame held: its rows into the draft head's context (a redo fills
+            // its own rows as any forward does)
+            mtp_settle(globals, cfg, state, gu_q2, inv_freq, next_pos, &ids, a);
         }
         (a, last_logits, t_accept)
     } else {
@@ -8864,20 +9491,25 @@ fn spec_round_card(
             state.pos = next_pos + a + 1;
             dev.pos = state.pos;
             // the last accepted position's R for the next round's first cell
+            state.r_last_pos = None;
             if let Some(mut enc) = q4::new_encoder("qwen4-keep-r") {
                 dev.keep_r(&mut enc, a);
                 q4::submit_only(enc);
+                state.r_last_pos = Some(next_pos + a);
             }
             if !split_rollback(state, &g, a, k, next_pos) {
                 return None;
             }
         }
+        // the accepted rows into the draft head's context, over the chain states' entries
+        mtp_settle(globals, cfg, state, gu_q2, inv_freq, next_pos, &ids, a);
         (a, logits, t_accept)
     };
     // how long the copy has held: the next frame's size
     state.copy_run = if copied && a == k { state.copy_run + k + 1 } else { 0 };
     if !copied {
-        state.vk_draft.note(k, a);
+        let shallow = state.mtp.as_ref().is_some_and(|h| h.shallow);
+        state.vk_draft.note(k, a, shallow);
     }
     if let Some(d) = state.dev.as_mut() {
         if d.o1_seal_at().is_some_and(|at| state.pos >= at) {

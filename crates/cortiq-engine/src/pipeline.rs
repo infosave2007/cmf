@@ -9606,7 +9606,28 @@ impl Pipeline {
                     if let Some(d) = self.dash.as_mut() {
                         d.at_decode(t_fwd, next_pos);
                     }
+                    // Qwen4 on wgpu: a plain greedy step whose row nothing but the argmax
+                    // reads takes that argmax on the card and brings back four bytes, not
+                    // the row (`set_greedy_argmax`; the forward hands the id over as
+                    // `spec_forced`).
+                    let dev_greedy = self.qwen4_exp.is_some()
+                        && pure_greedy
+                        && task_mask.is_none()
+                        && router.is_none()
+                        && !trace_on
+                        && !self.confidence_on
+                        && self.clover.is_none()
+                        && self.dash.as_ref().is_none_or(|d| d.guard.is_none())
+                        && std::env::var_os("CMF_FORCE_IDS").is_none()
+                        && std::env::var_os("CMF_LOGIT_DUMP").is_none()
+                        && std::env::var_os("CMF_LOGIT_DUMP_ALL").is_none();
+                    if let Some(b) = self.qwen4_exp.as_mut() {
+                        b.3.set_greedy_argmax(dev_greedy);
+                    }
                     hidden = self.forward_layers(&self.embed_single(t_fwd), next_pos, task_mask);
+                    if let Some(b) = self.qwen4_exp.as_mut() {
+                        b.3.set_greedy_argmax(false);
+                    }
                     next_pos += 1;
                     // Dynamic routing: the forward updated φ; ask the
                     // router whether to switch skills before the next token.
@@ -23303,6 +23324,11 @@ impl Pipeline {
                 &mut logits,
                 true,
             );
+            // a greedy step decided on the card (`set_greedy_argmax`): the loop top
+            // commits the id as it does a verified draft, no row to sample
+            if let Some(id) = b.3.take_greedy_id() {
+                self.spec_forced = Some(id);
+            }
             self.graph_logits = Some(logits);
             return vec![0.0; self.hidden_size];
         }
