@@ -562,6 +562,14 @@ pub struct Pipeline {
     /// best-effort `graph_want_logits` behavior.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     graph_head_required: bool,
+    /// The ids the device scorer last ran whose K/V rows stay on the card
+    /// ([`Self::score_ids_device_alts`] on a stack of plain full-attention
+    /// layers): the next call starts at the first id that differs, the
+    /// mirrors step back to it (`sync_to`). Empty: nothing kept.
+    device_score_kept: Vec<u32>,
+    /// Context positions the device scorer took from kept rows instead of
+    /// running them again, over the pipeline's life.
+    device_score_reused: usize,
     /// Logits the graph produced for the token just forwarded (taken by
     /// the decode loop; None = compute on the CPU path).
     graph_logits: Option<Vec<f32>>,
@@ -2692,6 +2700,7 @@ impl Pipeline {
     /// sequence entry point on this one reset path so a new request cannot
     /// inherit the prior request's device state.
     fn clear_sequence_state(&mut self) {
+        self.device_score_kept.clear();
         // a replay still writing the GDN owners must land before they are
         // cleared or reallocated (the device holds raw pointers to them)
         #[cfg(target_os = "macos")]
@@ -5084,6 +5093,8 @@ impl Pipeline {
             attn_softcap: 0.0,
             graph_want_logits: false,
             graph_head_required: false,
+            device_score_kept: Vec::new(),
+            device_score_reused: 0,
             graph_logits: None,
             embryo_graph: None,
             embryo_wide_refused: false,
@@ -14886,6 +14897,48 @@ impl Pipeline {
         tok_nll
     }
 
+    /// The device scorer may keep a sequence's K/V rows on the card for the
+    /// next request: every layer is full attention without a window (no
+    /// recurrent state, no ring that let rows go), no O(1) far field, no
+    /// draft stack. `CMF_LOGLIK_KEEP=0` frees the rows after every request.
+    fn device_score_keeps_rows(&self) -> bool {
+        std::env::var("CMF_LOGLIK_KEEP").as_deref() != Ok("0")
+            && !self.o1_active()
+            && self.dflash.is_none()
+            && self.swa.is_none()
+            && (0..self.num_layers).all(|li| {
+                matches!(self.weights.layers[self.phys_layer(li)].attn, AttnKind::Full { .. })
+                    && self.layer_window(li).is_none()
+            })
+    }
+
+    /// The kept rows `[0, start)` when the kept sequence holds this call's
+    /// whole context (the next answer choice of one question): every
+    /// mirror's cursor moves back to `start`, where the scored window
+    /// appends. 0 otherwise (a shorter shared start, a mirror that refuses):
+    /// rows reused from a forward cut into other chunks would round apart
+    /// from a fresh sequence, so a new context starts from position 0.
+    fn device_score_rows_held(&self, ids: &[u32], start: usize) -> usize {
+        let common = self.device_score_kept.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        if start == 0 || common < start {
+            return 0;
+        }
+        let held = (0..self.num_layers)
+            .map(|li| crate::gpu::graph_kv_stored(self.graph_kv_id, li).unwrap_or(0))
+            .min()
+            .unwrap_or(0);
+        if held < start || !(0..self.num_layers).all(|li| crate::gpu::graph_kv_set_stored(self.graph_kv_id, li, start)) {
+            return 0;
+        }
+        start
+    }
+
+    /// Context positions the device scorer has taken from rows a previous
+    /// request left on the card instead of running them again.
+    pub fn device_score_reused(&self) -> usize {
+        self.device_score_reused
+    }
+
     /// Why the device scorer ([`Self::score_ids_device`]) does not take
     /// this pipeline, `None` when it does: a CUDA or wgpu backend with the
     /// batch graph, a plain head the verify tail can run, and none of the
@@ -14969,9 +15022,26 @@ impl Pipeline {
         if let Some(&bad) = ids[start + 1..].iter().chain(alts).find(|&&t| t as usize >= vocab) {
             return Err(format!("device scorer: target {bad} outside the head's {vocab} rows"));
         }
-        self.nll_begin()?;
+        // A kept sequence: when the last call ran this context (the previous
+        // answer choice of the question), its rows stay on the card and only
+        // the scored window runs.
+        let keep = self.device_score_keeps_rows();
+        let held = if keep && !self.graph_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.device_score_rows_held(ids, start)
+        } else {
+            0
+        };
+        if held > 0 {
+            self.device_score_reused += held;
+            self.graph_logits = None;
+            self.graph_want_logits = false;
+            self.graph_head_required = false;
+        } else {
+            self.nll_begin()?;
+        }
+        self.device_score_kept.clear();
         let hs = self.hidden_size;
-        let mut ran = false;
+        let mut ran = held > 0;
         // what a decline means: nothing on the device yet, or a broken sequence
         let declined = |p: &mut Self, ran: bool, at: usize| -> Result<Option<ScoresWithAlts>, String> {
             p.nll_end();
@@ -14985,7 +15055,7 @@ impl Pipeline {
             0 => 128,
             k => k,
         };
-        let mut pos = 0usize;
+        let mut pos = held;
         while pos < start {
             let end = (pos + chunk).min(start);
             let k = end - pos;
@@ -15096,7 +15166,15 @@ impl Pipeline {
             out.extend(scored);
             pos = end;
         }
-        self.nll_end();
+        if keep {
+            // the rows stay on the card for the next request
+            self.graph_logits = None;
+            self.graph_want_logits = false;
+            self.graph_head_required = false;
+            self.device_score_kept = ids[..n - 1].to_vec();
+        } else {
+            self.nll_end();
+        }
         Ok(Some((out, alt_out)))
     }
 
