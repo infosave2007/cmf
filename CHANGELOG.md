@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.31] — 2026-12-05
+
 ### Added
 - Qwen4-35B-A3B with a loop adapter ([Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)):
   `cortiq convert --loop-sidecar` writes the adapter's checkpoint as `<model>.loop.cmf` (54 MB, f32; one file serves
