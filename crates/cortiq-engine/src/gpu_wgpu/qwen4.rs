@@ -7876,6 +7876,9 @@ pub(crate) struct Dev {
     /// crosses a layer boundary — the hyper rows, the MoE output and its inject weights —
     /// parked while the chunk's other frames run the same layer.
     sbank: Vec<[wgpu::Buffer; 3]>,
+    /// A looped stack's streamed prompt: frame k's rows of the hooks (`LoopDev::sa`, every row's exit of the
+    /// previous pass and its anchor), parked while the stream runs the same slot over the other frames.
+    loop_bank: Vec<wgpu::Buffer>,
     /// The streamed prompt's routing: every (layer, frame)'s cold/pick rows copied out,
     /// read once when the chunk is done (`route_cap_read`).
     route_cap: Option<wgpu::Buffer>,
@@ -8743,6 +8746,7 @@ impl Dev {
             tubes_shared: Vec::new(),
             tube_act_s: None,
             sbank: Vec::new(),
+            loop_bank: Vec::new(),
             route_cap: None,
             masked: false,
             lat: Vec::new(),
@@ -8894,6 +8898,33 @@ impl Dev {
                 storage_buf(c, "qwen4-sbank-mo", (TROWS * tstride(g.hidden * 4)) as u64),
                 storage_buf(c, "qwen4-sbank-inj", (TROWS * tstride(g.hc * 4)) as u64),
             ]);
+        }
+        if self.looped.is_some() {
+            while self.loop_bank.len() < frames {
+                self.loop_bank.push(storage_buf(c, "qwen4-sbank-loop", (TROWS * 2 * self.hh * 4) as u64));
+            }
+        }
+        true
+    }
+
+    /// Device slots of the stack: its layers, or the unrolled stack of a looped one (`set_loop`).
+    pub(crate) fn slots(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Frame `k`'s rows of the loop's hooks between the streamed prompt's bank and the live buffer (`save`
+    /// parks them). The stream runs one slot over every frame before the next slot, so the anchor and the
+    /// exit a slot's hook leaves for a later slot's wait in the bank beside the frame's hyper rows. True with
+    /// nothing to move (a looped stack none of whose slots acts).
+    pub(crate) fn loop_swap(&self, enc: &mut wgpu::CommandEncoder, k: usize, nt: usize, save: bool) -> bool {
+        let Some(ld) = self.looped.as_ref() else { return true };
+        let Some(b) = self.loop_bank.get(k) else { return false };
+        flush_pass(&*enc);
+        let bytes = (nt * 2 * self.hh * 4) as u64;
+        if save {
+            enc.copy_buffer_to_buffer(&ld.sa, 0, b, 0, bytes);
+        } else {
+            enc.copy_buffer_to_buffer(b, 0, &ld.sa, 0, bytes);
         }
         true
     }

@@ -8279,6 +8279,10 @@ fn forward_tokens_card(
 /// frames run the resident model's kernels; the card keeps one layer queued while the host
 /// admits the next. False (nothing done) when the chunk does not qualify; a failure past
 /// the first admission turns the device path off.
+/// Prompt tokens a looped stack has streamed (the tests' look at which prompt path ran).
+#[cfg(all(test, feature = "gpu"))]
+static LOOP_STREAMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 fn forward_stream_device(
@@ -8294,20 +8298,6 @@ fn forward_stream_device(
     use crate::gpu_wgpu::qwen4 as q4;
     use std::time::{Duration, Instant};
     let ntok = ids.len();
-    // A looped stack's prompt is not streamed: a layer's frames of a chunk would run before the pass's entry
-    // has every frame's exit, and the bank parks one hyper state a frame, not the anchor and the exit beside
-    // it. Its chunk goes through the unrolled frames of `forward_tokens_card`, eight rows at a time on a card
-    // that cannot hold every expert.
-    if globals.looped.is_some() {
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !state.device_off && ntok > q4::TMAX && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "qwen4 loop: the streamed prompt is not walked under the loop; a card that cannot hold every expert reads the prompt {} tokens a frame, on the card",
-                q4::TMAX
-            );
-        }
-        return false;
-    }
     if ntok <= q4::TMAX
         || state.device_off
         || state.split_cards.len() > 1
@@ -8320,6 +8310,8 @@ fn forward_stream_device(
         || q4::capture_on()
         || std::env::var_os("CMF_QWEN_DUMP_HYPER").is_some()
         || std::env::var("CMF_QWEN_DEVICE_CHECK").as_deref() == Ok("1")
+        // (the prompt then goes through the frames of `forward_tokens_card`: the other path to compare with)
+        || std::env::var("CMF_QWEN_STREAM").as_deref() == Ok("0")
     {
         return false;
     }
@@ -8328,10 +8320,19 @@ fn forward_stream_device(
     let Some(model) = e0.gate_proj.model_arc() else { return false };
     let gu_q2 = e0.gate_proj.model_dtype() == Some(TensorDtype::Q2TiledP);
     let g = device_geom(cfg, &first.moe, gu_q2);
-    let n = layers.len();
+    // A looped stack streams its unrolled slots: a slot runs over every frame before the next slot, as a layer
+    // does in a stock stack, with the slot's stack layer in the arena (a core layer is admitted once a pass).
+    // The loop's act in front of a slot reads what an earlier slot's hook kept for the same rows, so each
+    // frame's anchor and exit wait in the bank beside its hyper rows (`Dev::loop_swap`).
+    let slots: Option<Vec<crate::qwen4_loop::DevSlot>> = globals.looped.as_ref().map(|a| a.device_slots(layers.len()));
+    let n = slots.as_ref().map_or(layers.len(), Vec::len);
+    if state.dev.as_ref().is_some_and(|d| d.slots() != n) {
+        return false;
+    }
+    let phys = |f: usize| slots.as_ref().map_or(f, |s| s[f].phys);
     let frames: Vec<(usize, usize)> =
         (0..ntok).step_by(q4::TROWS).map(|a| (a, (ntok - a).min(q4::TROWS))).collect();
-    if state.gpu_pool.as_ref().is_some_and(|a| a.staging_base < g.n_experts + n + 1) {
+    if state.gpu_pool.as_ref().is_some_and(|a| a.staging_base < g.n_experts + layers.len() + 1) {
         return false;
     }
     let cs = q4::cold_stride(&g);
@@ -8379,7 +8380,8 @@ fn forward_stream_device(
     let mut prev: Option<wgpu::SubmissionIndex> = None;
     let mut failed: Option<&'static str> = None;
     'layers: for f in 0..n {
-        let layer = &layers[f];
+        let pl = phys(f);
+        let layer = &layers[pl];
         let Some(ix) = layer.idx.as_ref() else {
             failed = Some("layer index");
             break;
@@ -8391,7 +8393,7 @@ fn forward_stream_device(
         let arena = state.gpu_pool.as_mut().unwrap();
         arena.hold_layers = [None, None];
         let ta = Instant::now();
-        let Some((remap, shared_slot)) = arena.ensure_layer(&model, f, &layer.expert_ids, layer.shared_ids) else {
+        let Some((remap, shared_slot)) = arena.ensure_layer(&model, pl, &layer.expert_ids, layer.shared_ids) else {
             failed = Some("the arena cannot hold a layer's experts");
             break;
         };
@@ -8399,11 +8401,12 @@ fn forward_stream_device(
         t_admit += ta.elapsed();
         let tp = Instant::now();
         let rows = if layer.ple.is_some() {
-            ple_rows_of(layers, cfg, &state.token_history, ids, pool, Some(f)).swap_remove(f)
+            ple_rows_of(layers, cfg, &state.token_history, ids, pool, Some(pl)).swap_remove(pl)
         } else {
             Vec::new()
         };
         t_ple += tp.elapsed();
+        let act = slots.as_ref().map(|s| s[f]).filter(|s| s.acts());
         let dev = state.dev.as_mut().unwrap();
         for (k, &(a, nt)) in frames.iter().enumerate() {
             let te = Instant::now();
@@ -8420,7 +8423,21 @@ fn forward_stream_device(
                 break 'layers;
             }
             let ple: &[Vec<f32>] = if rows.is_empty() { &[] } else { &rows[a..a + nt] };
-            if q4::encode_layer(&mut enc, dev, &model, &g, &w, f, pos0 + a, nt, inv_freq, &remap, shared_slot, ple, f > 0, false)
+            // The hook lands the block the slot before left pending itself, so the layer is encoded with
+            // nothing pending (as in `forward_tokens_card`). The anchor's slot has nothing parked yet: its
+            // hook writes the anchor half, and the exit half is written by the entry that first reads it.
+            let mut inject_layer = f > 0;
+            if let Some(slot) = act {
+                if (!slot.anchor && !dev.loop_swap(&mut enc, k, nt, false))
+                    || !q4::encode_loop_hook(&mut enc, dev, &g, f, slot, f > 0, nt)
+                    || !dev.loop_swap(&mut enc, k, nt, true)
+                {
+                    failed = Some("loop hook declined");
+                    break 'layers;
+                }
+                inject_layer = false;
+            }
+            if q4::encode_layer(&mut enc, dev, &model, &g, &w, f, pos0 + a, nt, inv_freq, &remap, shared_slot, ple, inject_layer, false)
                 .is_none()
             {
                 failed = Some("layer frame declined");
@@ -8508,7 +8525,8 @@ fn forward_stream_device(
                             (e != u32::MAX && (e as usize) < g.n_experts).then_some(e as usize)
                         })
                         .collect();
-                    note_route(&mut state.route_hist, n, g.n_experts, f, &picks);
+                    // (a core layer's routing is counted once a pass, as the frames of a decode step count it)
+                    note_route(&mut state.route_hist, layers.len(), g.n_experts, phys(f), &picks);
                 }
             }
         }
@@ -8551,6 +8569,10 @@ fn forward_stream_device(
     let t_fill = t_fill.elapsed();
     state.token_history.extend_from_slice(ids);
     state.pos = pos0 + ntok;
+    #[cfg(test)]
+    if slots.is_some() {
+        LOOP_STREAMED.fetch_add(ntok, std::sync::atomic::Ordering::Relaxed);
+    }
     if prof {
         eprintln!(
             "qwen4-stream draft-head fill encoded in {:.1}ms",
@@ -11406,6 +11428,31 @@ mod tests {
                     assert!(moved >= 0.05, "T={passes}: the loop moves the logits ({moved})");
                     assert!(d <= CARD_TOL, "T={passes}, a prompt of {prompt}: {d}");
                 }
+            }
+        }
+
+        /// A prompt longer than a stream frame (`TROWS` rows): on a card that streams its prompt the slots run
+        /// frame after frame, each frame's anchor and exit parked between them; the rows after the prompt are
+        /// the looped host's whichever path read it.
+        #[test]
+        fn qwen4_loop_card_prompt_over_two_frames() {
+            let _gpu_env = crate::gpu::test_gpu_env("wgpu");
+            if !card_up() {
+                return;
+            }
+            let fx = stack("frames", 2);
+            let prompt = crate::gpu_wgpu::qwen4::TROWS + 44;
+            let ids = ids(prompt + 4);
+            let stock_host = rows(&fx, None, &ids, prompt, false);
+            for passes in [2, 3] {
+                let before = super::super::LOOP_STREAMED.load(std::sync::atomic::Ordering::Relaxed);
+                let card = rows(&fx, Some(loop_adapter(&fx, passes, 0.3)), &ids, prompt, true);
+                let streamed = super::super::LOOP_STREAMED.load(std::sync::atomic::Ordering::Relaxed) - before;
+                let host = rows(&fx, Some(loop_adapter(&fx, passes, 0.3)), &ids, prompt, false);
+                let (d, moved) = (apart(&card, &host), apart(&host, &stock_host));
+                eprintln!("qwen4 loop card: T={passes}, a prompt of {prompt} ({streamed} tokens streamed): card vs host {d:.3e}, looped vs stock {moved:.3e}");
+                assert!(moved >= 0.05, "T={passes}: the loop moves the logits ({moved})");
+                assert!(d <= CARD_TOL, "T={passes}, a prompt of {prompt}: {d}");
             }
         }
 
