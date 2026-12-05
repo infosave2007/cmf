@@ -1516,7 +1516,7 @@ fn main() {
                         .expect("read corpus");
                     }
                     println!("skill corpus: {} tokens", toks.len());
-                    let shard = cortiq_embryo::train::Shard { tokens: toks };
+                    let shard = cortiq_embryo::train::Shard { tokens: toks.into() };
                     let nl = ck.cfg.layers;
                     let layers =
                         layers.unwrap_or_else(|| vec![nl.saturating_sub(2), nl.saturating_sub(1)]);
@@ -1997,7 +1997,7 @@ fn main() {
                     })
                     .expect("read corpus");
                 }
-                let shard = cortiq_embryo::train::Shard { tokens: toks };
+                let shard = cortiq_embryo::train::Shard { tokens: toks.into() };
                 let (_gpu, st, held) =
                     cortiq_embryo::mtp::train_mtp(&ck, &shard, heads, steps, lr, batch, seq, seed)
                         .expect("mtp");

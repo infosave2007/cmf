@@ -245,10 +245,10 @@ pub fn train_mtp(
     let n = corpus.tokens.len();
     let cut = n - n / 10;
     let train = Shard {
-        tokens: corpus.tokens[..cut].to_vec(),
+        tokens: corpus.tokens[..cut].to_vec().into(),
     };
     let held = Shard {
-        tokens: corpus.tokens[cut..].to_vec(),
+        tokens: corpus.tokens[cut..].to_vec().into(),
     };
     let mut sampler = Sampler::new(batch, seq, seed);
     let (mut tk, mut tg) = (Vec::new(), Vec::new());

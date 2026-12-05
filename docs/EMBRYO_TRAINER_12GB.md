@@ -21,6 +21,7 @@ Measured on an RTX 3060 12 GB (Ampere, CUDA 12.4 libraries, `--features cuda`).
 | `CMF_CUDA_BAND_SPLIT=1` | the anchor's banded GEMMs as 128-row blocks over each KV group's band | same |
 | `CMF_CUDA_DYN_TAIL=0` | expert rows past their count are not cleared (no reader looks past the count) | same |
 | `CMF_CUDA_ALLOC_LOG=MIN` | prints every card allocation of at least MIN bytes with a running total | — |
+| `CMF_SHARD_READ=1` | `--shard` files are read into memory, as before; by default they are mapped read-only and the page cache keeps the pages the sampler touches, so a mix larger than RAM trains (37 GB of shards on a 31 GB machine) | same |
 
 The 340M at base4's dynamics on a 12 GB card:
 

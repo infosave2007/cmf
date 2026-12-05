@@ -174,7 +174,7 @@ pub fn run(a: SleepArgs) -> anyhow::Result<()> {
             let copy = tokens.clone();
             tokens.extend(copy);
         }
-        let corpus = Shard { tokens };
+        let corpus = Shard { tokens: tokens.into() };
         // preemption: the idle marker moving = a request arrived
         let marker_at_start = marker_mtime(&a.ood_dir);
         let should_stop = || !a.force && marker_mtime(&a.ood_dir) > marker_at_start;
@@ -416,7 +416,7 @@ fn try_growth(
         let c = tokens.clone();
         tokens.extend(c);
     }
-    let corpus = Shard { tokens };
+    let corpus = Shard { tokens: tokens.into() };
     let (grown, sources) = grow_experts(ck, 1e-3, 0.1, now());
     let ga = GrowArgs {
         steps: a.steps_a + a.steps_b,
