@@ -657,6 +657,14 @@ code, 256 tokens, greedy, the mean of two runs:
 
 Peak card memory is 21.3 GB at either pass count; without the draft head two passes decode at 34–43 tok/s.
 
+A build without CUDA walks the passes on a wgpu card (Vulkan, Metal, DX12) the same way: a state slot for every
+pass of a looped layer, the adapter's hooks in WGSL kernels, the draft head's rounds under the loop, and the prompt
+in frames or, on a card that cannot hold every expert, streamed layer by layer (`CMF_QWEN_STREAM=0` reads it in
+frames of eight rows instead). There the passes need the `per_loop` cache; `last_loop` runs on the host path. On
+the same L4 through Vulkan, `q4tp`: two passes decode at 43–53 tok/s against 52–74 at one and read a 5 288-token
+prompt in 12.0 s against 8.4 s; the first 16 of the texts above lose 11.1 % of their negative log-likelihood at
+two passes (11.5 % on CUDA).
+
 `cortiq loglik` and the perplexity path score the family's stacks on the card in prompt chunks: a kernel takes each
 row's target log-probability and argmax from the head's logits (`q4_score`), so the logits never leave the card.
 The 156 texts above (110 872 tokens) take 112 s at one pass and 136 s at two on the L4, against 50 tokens a

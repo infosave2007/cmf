@@ -38,6 +38,8 @@ Measured on an NVIDIA L4 (24 GB) with the `q4tp` file:
   bf16 weights gives 5.7 % on the same texts.
 - **CUDA:** with two passes `cortiq serve` decodes at 62–85 tok/s and reads a 5 288-token prompt in 3.7 s; one pass
   on the same card decodes at 80–110 tok/s and reads it in 2.6 s. Both take 21.3 GB of the card.
+- **Vulkan, the same card:** two passes decode at 43–53 tok/s and read the 5 288-token prompt in
+  12.0 s; one pass decodes at 52–74 tok/s and reads it in 8.4 s.
 - **Not measured here:** scores on task benchmarks. The adapter's authors report theirs on
   [their page](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B).
 
@@ -56,6 +58,13 @@ CMF_GPU=cuda cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 \
   --prompt "A train leaves at 9:40 and arrives at 13:05, with two stops of 12 minutes. How long was it moving?"
 ```
 
+Vulkan, DX12 or Metal (a build without CUDA):
+
+```bash
+cargo install cortiq-cli
+cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 --prompt "..."
+```
+
 Use cortiq 0.9.31 or newer. The adapter is found by its name: `<model>.loop.cmf` beside `<model>.cmf`.
 `--loops 2` is the setting measured here; `--loops 3` is the depth the adapter was trained at, with the same
 likelihood as two passes and a quarter less decode speed, and it is what runs without the flag; `--loops 1` is the
@@ -64,7 +73,8 @@ plain model. The gain was measured on reasoning, so leave the model's thinking o
 ## Server
 
 ```bash
-CMF_GPU=cuda cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1
+CMF_GPU=cuda cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1   # CUDA
+cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1                # Vulkan, DX12, Metal
 ```
 
 The OpenAI-compatible API, its endpoints and options are those of the
@@ -138,10 +148,29 @@ Peak card memory is 21.3 GB at either pass count. Keep the `.mtp.cmf` beside the
 passes decode at 34–43 tok/s. In `cortiq run` (160 tokens after an 898-token prompt) two passes decode at
 70.9 tok/s and three at 51.8.
 
+### Vulkan · NVIDIA L4
+
+Stand: the same L4, `CMF_GPU=1` (wgpu over Vulkan), the same task and client. On Vulkan `q4tp`'s experts do
+not all stay on this card, so the prompt is streamed layer by layer, at two passes as at one.
+
+![One pass and two on Vulkan](https://huggingface.co/infosave/Looped-Qwen4-35B-A3B-cmf/resolve/main/assets/loop_serve_vulkan_en.png)
+
+| prompt, tokens | 117 | 1 467 | 5 288 | 17 232 |
+|---|---:|---:|---:|---:|
+| 2 passes: first token, s | 0.69 | 3.23 | 12.0 | 41.9 |
+| 1 pass: first token, s | 0.49 | 2.23 | 8.36 | 29.1 |
+| 2 passes: decode, tok/s | 51 | 47 | 46 | 45 |
+| 1 pass: decode, tok/s | 70 | 60 | 56 | 63 |
+
+Peak card memory is 21.7 GB at two passes and 21.1 GB at one. Without the draft head two passes decode at
+29–30 tok/s.
+
 ## Limits
 
 - The pass count is one number for a run: the same for every token.
 - The authors' optional LoopCD decoding is not implemented.
+- The passes run on a CUDA card or on a wgpu card (Vulkan, Metal, DX12). `--kv-cache last_loop` on a wgpu card and a
+  stack cut over several cards through the looped layers run on the CPU path.
 - Everything on the [Qwen4-35B-A3B page](https://huggingface.co/infosave/Qwen4-35B-A3B-cmf#limits) applies.
 
 ## License
@@ -167,6 +196,8 @@ ML-фреймворков. Файл кладётся рядом с [CMF-файл
   исходных весах bf16 даёт на тех же текстах 5,7 %.
 - **CUDA:** с двумя проходами `cortiq serve` генерирует 62–85 ток/с и читает промпт из 5 288 токенов за 3,7 с;
   один проход на той же карте — 80–110 ток/с и 2,6 с. Оба занимают 21,3 ГБ карты.
+- **Vulkan, та же карта:** с двумя проходами генерация 43–53 ток/с, промпт из 5 288 токенов читается за
+  12,0 с; один проход — 52–74 ток/с и 8,4 с.
 - **Не измерено:** баллы на задачных бенчмарках. Свои авторы адаптера приводят на
   [своей странице](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B).
 
@@ -183,6 +214,13 @@ CMF_GPU=cuda cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 \
   --prompt "Поезд выехал в 9:40 и прибыл в 13:05, сделав две остановки по 12 минут. Сколько времени он был в движении?"
 ```
 
+Vulkan, DX12 или Metal (сборка без CUDA):
+
+```bash
+cargo install cortiq-cli
+cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 --prompt "..."
+```
+
 Нужен cortiq 0.9.31 или новее. Адаптер находится по имени: `<модель>.loop.cmf` рядом с `<модель>.cmf`.
 `--loops 2` — режим, измеренный здесь; `--loops 3` — глубина, на которой адаптер обучали: правдоподобие то же, что
 у двух проходов, генерация на четверть медленнее, и именно она включается без флага; `--loops 1` — обычная модель.
@@ -191,7 +229,8 @@ CMF_GPU=cuda cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 \
 ### Сервер
 
 ```bash
-CMF_GPU=cuda cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1
+CMF_GPU=cuda cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1   # CUDA
+cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1                # Vulkan, DX12, Metal
 ```
 
 OpenAI-совместимый API, его адреса и параметры — как на
@@ -264,10 +303,29 @@ top-p 0,95, top-k 20). Затем `cortiq loglik` оценил каждый то
 прохода генерируют 34–43 ток/с. В `cortiq run` (160 токенов после промпта из 898) два прохода дают 70,9 ток/с,
 три — 51,8.
 
+#### Vulkan · NVIDIA L4
+
+Стенд: та же L4, `CMF_GPU=1` (wgpu поверх Vulkan), та же задача и тот же клиент. Под Vulkan эксперты `q4tp`
+не помещаются на эту карту целиком, поэтому промпт читается потоком слой за слоем — и при двух проходах, и при одном.
+
+![Один проход и два на Vulkan](https://huggingface.co/infosave/Looped-Qwen4-35B-A3B-cmf/resolve/main/assets/loop_serve_vulkan_ru.png)
+
+| промпт, токенов | 117 | 1 467 | 5 288 | 17 232 |
+|---|---:|---:|---:|---:|
+| 2 прохода: первый токен, с | 0,69 | 3,23 | 12,0 | 41,9 |
+| 1 проход: первый токен, с | 0,49 | 2,23 | 8,36 | 29,1 |
+| 2 прохода: генерация, ток/с | 51 | 47 | 46 | 45 |
+| 1 проход: генерация, ток/с | 70 | 60 | 56 | 63 |
+
+Пик памяти карты — 21,7 ГБ при двух проходах и 21,1 ГБ при одном. Без головы-черновика два прохода генерируют
+29–30 ток/с.
+
 ### Ограничения и лицензия
 
 - Число проходов — одно на запуск: одинаковое для каждого токена.
 - Необязательное декодирование LoopCD авторов не реализовано.
+- Проходы исполняет карта CUDA или карта wgpu (Vulkan, Metal, DX12). `--kv-cache last_loop` на карте wgpu и стек,
+  разрезанный по нескольким картам внутри зацикленных слоёв, исполняются на CPU.
 - Действует всё, что сказано на [странице Qwen4-35B-A3B](https://huggingface.co/infosave/Qwen4-35B-A3B-cmf).
 
 Адаптер принадлежит его авторам, лицензия [MIT](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B); веса
@@ -289,6 +347,8 @@ top-p 0,95, top-k 20). Затем `cortiq loglik` оценил каждый то
   HumanEvalFix 推理降低 4.5 %。适配器作者的 PyTorch 代码在原始 bf16 权重上对同样的文本给出 5.7 %。
 - **CUDA：** 两遍时 `cortiq serve` 的生成速度为 62–85 tok/s，读完 5 288 个 token 的提示词用 3.7 秒；同一块卡上
   一遍为 80–110 tok/s 和 2.6 秒。两者都占用 21.3 GB 显存。
+- **Vulkan，同一块卡：** 两遍的生成速度为 43–53 tok/s，读完 5 288 个 token 的提示词用 12.0 秒；
+  一遍为 52–74 tok/s 和 8.4 秒。
 - **未测量：** 任务基准的得分。适配器作者的结果见[他们的页面](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)。
 
 ### 快速开始
@@ -304,6 +364,13 @@ CMF_GPU=cuda cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 \
   --prompt "一列火车 9:40 出发，13:05 到达，中途停靠两次，每次 12 分钟。它实际行驶了多长时间？"
 ```
 
+Vulkan、DX12 或 Metal（不带 CUDA 的构建）：
+
+```bash
+cargo install cortiq-cli
+cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 --prompt "..."
+```
+
 需要 cortiq 0.9.31 或更新版本。适配器按文件名查找：`<模型>.loop.cmf` 与 `<模型>.cmf` 放在一起。`--loops 2` 是
 这里测量的设置；`--loops 3` 是适配器训练时的深度：似然与两遍相同，生成速度慢四分之一，不加参数时运行的就是它；
 `--loops 1` 是原模型。收益是在推理文本上测得的，所以请保持思考模式开启（默认开启）。
@@ -311,7 +378,8 @@ CMF_GPU=cuda cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 \
 ### 服务器
 
 ```bash
-CMF_GPU=cuda cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1
+CMF_GPU=cuda cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1   # CUDA
+cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1                # Vulkan, DX12, Metal
 ```
 
 OpenAI 兼容的 API、接口与选项同 [Qwen4-35B-A3B 页面](https://huggingface.co/infosave/Qwen4-35B-A3B-cmf#服务器)；
@@ -381,10 +449,28 @@ token，贪心，不带思考，记录首个 token 的时间和流式回答的�
 两种遍数下显存峰值都是 21.3 GB。请把 `.mtp.cmf` 放在模型旁边：没有草稿头时两遍的生成速度为 34–43 tok/s。
 在 `cortiq run` 中（898 个 token 的提示词后生成 160 个 token）两遍为 70.9 tok/s，三遍为 51.8。
 
+#### Vulkan · NVIDIA L4
+
+测试平台：同一块 L4，`CMF_GPU=1`（Vulkan 上的 wgpu），同样的任务和客户端。在 Vulkan 下 `q4tp` 的专家不能全部留在这块卡上，
+因此提示词逐层流式读取，两遍和一遍都是如此。
+
+![Vulkan 上的一遍与两遍](https://huggingface.co/infosave/Looped-Qwen4-35B-A3B-cmf/resolve/main/assets/loop_serve_vulkan_zh.png)
+
+| 提示词，token 数 | 117 | 1 467 | 5 288 | 17 232 |
+|---|---:|---:|---:|---:|
+| 2 遍：首个 token，秒 | 0.69 | 3.23 | 12.0 | 41.9 |
+| 1 遍：首个 token，秒 | 0.49 | 2.23 | 8.36 | 29.1 |
+| 2 遍：生成，tok/s | 51 | 47 | 46 | 45 |
+| 1 遍：生成，tok/s | 70 | 60 | 56 | 63 |
+
+显存峰值：两遍 21.7 GB，一遍 21.1 GB。没有草稿头时两遍的生成速度为 29–30 tok/s。
+
 ### 限制与许可证
 
 - 遍数在一次运行中是一个固定的数：每个 token 都相同。
 - 作者可选的 LoopCD 解码未实现。
+- 各遍由 CUDA 显卡或 wgpu 显卡（Vulkan、Metal、DX12）执行。wgpu 显卡上的 `--kv-cache last_loop`，以及在循环层内被切分到
+  多张显卡的堆栈，在 CPU 路径上运行。
 - [Qwen4-35B-A3B 页面](https://huggingface.co/infosave/Qwen4-35B-A3B-cmf)上的限制同样适用。
 
 适配器归其作者所有，许可证为 [MIT](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)；模型权重归

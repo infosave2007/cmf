@@ -15,10 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adapter's entry and mixers between the passes. `--kv-cache per_loop|last_loop` (`CMF_QWEN_LOOP_KV`) keeps those
   layers' state per pass, as the adapter was trained, or one set. The CPU path is the reference, and a CUDA card
   walks the passes itself: a state set per pass, the adapter in f32 kernels, prompt chunks, the decode step as a
-  graph and the draft head's rounds under the loop (`CMF_QWEN_LOOP_MTP=0` turns them off). On an NVIDIA L4 with the
+  graph and the draft head's rounds under the loop (`CMF_QWEN_LOOP_MTP=0` turns them off). A wgpu card (Vulkan,
+  Metal, DX12) walks them too: a state slot for every pass of a looped layer, the hooks in WGSL kernels, the draft
+  rounds, and the prompt streamed layer by layer on a card that cannot hold every expert (`CMF_QWEN_STREAM=0` reads
+  it in frames of eight rows); `last_loop` runs on the CPU path there. On an NVIDIA L4 with the
   `q4tp` file a second pass lowers the negative log-likelihood of the model's own reasoning (156 texts, 73 939
   tokens) by 5.9 %, where the adapter's PyTorch code on the bf16 weights gives 5.7 %; `cortiq serve` decodes at
-  63–84 tok/s at two passes against 81–109 at one, in the same 21.3 GB. See `docs/CUDA.md`.
+  63–84 tok/s at two passes against 81–109 at one, in the same 21.3 GB; through Vulkan on the same card at 43–53
+  against 52–74. See `docs/CUDA.md`.
 - CUDA, Qwen4 family: `cortiq loglik` and the perplexity path score a stack on the card in prompt chunks. A kernel
   takes each row's target log-probability and argmax from the head's logits, so the logits never leave the card:
   110 872 tokens of Qwen4-35B-A3B `q4tp` in 112 s on an L4, where one decode step at a time gives 50 tokens a second
