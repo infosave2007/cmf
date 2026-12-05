@@ -69,7 +69,7 @@ prompt eval time =    8334.96 ms / 20283 tokens (    0.41 ms per token,  2433.49
 
 ## What runs on it
 
-Dense stacks with full or sliding-window attention, the Spark-X2.x class: weights in q4tp, q8_2f or f32,
+Dense stacks with full or sliding-window attention, the Spark-X2.x class: weights in q4tp, q8_2f, f16 or f32,
 RMS norms, rotary positions per layer, Spark's head-wise output gate, SiLU or GELU FFNs. For those the
 backend serves the two graph contracts the wgpu backend serves:
 
@@ -79,6 +79,14 @@ backend serves the two graph contracts the wgpu backend serves:
   sealed once after it; from there a token reads the far-field state the card keeps, and its cost and the
   card's memory stop growing with the text. On the hybrid arm (below) the prompt itself stays within the
   seal's memory. `CMF_O1=off` keeps exact attention at any length.
+
+A text model's f16 file (the converter's `f16` profile, Llama class) runs on this arm as it lies in the
+file: decode reads the halves, the prompt's f16 GEMM takes them as its operand (`exact` widens them on the
+card), and `cortiq loglik`'s device scorer reads its logits off the same arm. SmolLM2-360M-Instruct f16 on
+an RTX 3060, a 512-token prompt: 12 700–13 400 tok/s and decode 241–243 tok/s, against the CPU path's ~730
+and 40 on the same machine. Its 400-request ARC/MMLU/HellaSwag pilot scores in 6.7 s (the host's scorer:
+145 s) within 0.034 of the host's log-probabilities, no answer changed; `CMF_CUDA_PREC=exact`: 15 s, within
+4e-5.
 
 Hybrids of the Qwen3.5 family (`qwen3_5`: GDN mixers and gated full attention with Q/K norms, dense FFNs,
 an MTP block; Qwen3.8-27B) run on a second arm of the backend with drafts and their verify on the card,

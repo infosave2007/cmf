@@ -404,9 +404,26 @@ impl DevMat {
 /// A codec tensor's bytes as the planes the kernels read (the layouts at the
 /// top of `kernels.cu`): q4tp keeps its nibbles and gets its 5-bit rung codes
 /// as bytes and every row's 32-scale ladder expanded; q8_2f keeps its int8
-/// body and gets its two f16 scale planes as f32.
+/// body and gets its two f16 scale planes as f32; f16 goes up as it lies.
 fn dev_mat(kind: u8, bytes: &[u8], rows: usize, cols: usize) -> Res<DevMat> {
     match kind {
+        crate::gpu::GRAPH_KIND_F16 => {
+            if cols % 16 != 0 {
+                return Err("f16 width not a multiple of 16".into());
+            }
+            if bytes.len() < rows * cols * 2 {
+                return Err("f16 payload shorter than its rows".into());
+            }
+            Ok(DevMat {
+                kind,
+                rows,
+                cols,
+                w: Arc::new(Buf::from_slice(&bytes[..rows * cols * 2])?),
+                aux0: None,
+                aux1: None,
+                held: (rows * cols * 2) as u64,
+            })
+        }
         6 => {
             use cortiq_core::quant::{GROUP_SIZE, q4tp_code, q4tp_ladder, q4tp_sections};
             if cols % GROUP_SIZE != 0 {
@@ -495,7 +512,11 @@ fn rows_per_block(rows: usize) -> usize {
 }
 
 fn push_job(jobs: &mut Vec<MvJob>, blk: &mut u32, m: &DevMat, y: u64, res: u64) {
-    push_job_rpb(jobs, blk, m, y, res, rows_per_block(m.rows));
+    // an f16 row is a short read next to the staging of the input row a
+    // block does first: 32 rows a block at least (SmolLM2-360M f16 on a
+    // 3060: decode 228 -> 242 tok/s; 16 gave 240)
+    let rpb = if m.kind == crate::gpu::GRAPH_KIND_F16 { rows_per_block(m.rows).max(32) } else { rows_per_block(m.rows) };
+    push_job_rpb(jobs, blk, m, y, res, rpb);
 }
 
 fn push_job_rpb(jobs: &mut Vec<MvJob>, blk: &mut u32, m: &DevMat, y: u64, res: u64, rpb: usize) {
@@ -764,6 +785,7 @@ struct Funcs {
     expand_q8: cs::CUfunction,
     expand_q4tp_h: cs::CUfunction,
     expand_q8_h: cs::CUfunction,
+    expand_f16: cs::CUfunction,
     to_half: cs::CUfunction,
     act_half: cs::CUfunction,
     act_mul: cs::CUfunction,
@@ -1263,6 +1285,7 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
         expand_q8: func(module, "expand_q8")?,
         expand_q4tp_h: func(module, "expand_q4tp_h")?,
         expand_q8_h: func(module, "expand_q8_h")?,
+        expand_f16: func(module, "expand_f16")?,
         to_half: func(module, "to_half")?,
         act_half: func(module, "act_half")?,
         act_mul: func(module, "act_mul")?,
@@ -2711,6 +2734,25 @@ fn decline(site: &str, why: &str) {
     }
 }
 
+/// A stack (or its head) with f16 weights — a text model's f16 file. The
+/// hybrid arm has no f16 kernels, so such a plain stack goes straight to
+/// the dense arm instead of being offered there first.
+fn f16_stack(layers: &[GraphLayer], head: Option<&GraphW>) -> bool {
+    let f16 = |w: &GraphW| w.kind == crate::gpu::GRAPH_KIND_F16;
+    head.is_some_and(f16)
+        || layers.iter().any(|l| {
+            let attn = match &l.attn {
+                GraphAttn::Full { wq, wk, wv, wo, .. } => [wq, wk, wv, wo].into_iter().any(f16),
+                _ => false,
+            };
+            let ffn = match &l.ffn {
+                GraphFfn::Dense { gate, up, down, .. } => [gate, up, down].into_iter().any(f16),
+                _ => false,
+            };
+            attn || ffn
+        })
+}
+
 /// (sin, cos) per position and frequency for every distinct table of the
 /// plan, laid out `[table][row][pair][2]` — `attention::rope_table`'s values.
 fn rope_tables(plan: &Plan, positions: impl Iterator<Item = usize> + Clone, rows: usize) -> Vec<f32> {
@@ -3036,7 +3078,7 @@ fn forward_token_graph_one(
     // a plain stack it declines goes on to the dense arm (A5000: Granite-8B
     // 92 against the dense arm's 66 tok/s, MiniCPM5-2B 180 against 146)
     let hyb_only = hyb::wants(layers, nh, nkv, hd) || !loop_norm_at.is_empty();
-    if hyb_only || hyb::all_on() {
+    if hyb_only || (hyb::all_on() && !f16_stack(layers, lm_head.map(|(w, _)| w))) {
         let r = hyb::token(
             c, model, kv_id, layers, o1, o1_epoch, invf, &mut *h, nh, nkv, hd, attn_scale, rd, hidden, position, cap, gemma, eps,
             lm_head, final_norm, logits, loop_norm_at, steps, layers_run.as_deref_mut(), layer_base, hidden_too,
@@ -3466,7 +3508,9 @@ fn forward_batch_graph_one(
     // a Looped Transformer's loop norms (`gpu::set_batch_loop_norm`): the
     // hybrid arm alone applies them
     let looped = crate::gpu::batch_loop_norm().is_some();
-    if hyb::wants(layers, nh, nkv, hd) || looped || (hyb::all_on() && spec.is_some()) {
+    // an f16 stack is the dense arm's, its verify tail included (`f16_stack`)
+    let f16 = f16_stack(layers, spec.as_ref().map(|s| &s.lm));
+    if hyb::wants(layers, nh, nkv, hd) || looped || (hyb::all_on() && spec.is_some() && !f16) {
         let defer = BATCH_DEFER.with(|d| d.get());
         return hyb::batch(
             c, model, kv_id, layer_base, layers, invf, h, nh, nkv, hd, rd, hidden, positions, cap, gemma, eps,
@@ -3474,7 +3518,7 @@ fn forward_batch_graph_one(
         );
     }
     // a plain stack's prompt tries the hybrid arm first, the dense arm after a decline
-    if hyb::all_on() {
+    if hyb::all_on() && !f16 {
         let defer = BATCH_DEFER.with(|d| d.get());
         let r = hyb::batch(
             c, model, kv_id, layer_base, layers, invf, &mut *h, nh, nkv, hd, rd, hidden, positions, cap, gemma, eps,
@@ -3485,8 +3529,12 @@ fn forward_batch_graph_one(
         }
     }
     let b = k;
-    if spec.is_some() || o1.iter().any(|v| v.is_some()) {
-        decline("batch", "a speculative verify tail or a sealed far field");
+    // a verify tail without a device pick: the final norm and the head over
+    // every row, the logits (or, armed, each row's argmax) back to the host
+    if spec.as_ref().is_some_and(|s| s.pick.is_some() || s.final_norm.len() != hidden || b * s.lm_rows > 64 << 20)
+        || o1.iter().any(|v| v.is_some())
+    {
+        decline("batch", "a verify tail with a device pick or past 64M logits, or a sealed far field");
         return BatchGraphOutcome::Declined;
     }
     if b == 0
@@ -3512,6 +3560,18 @@ fn forward_batch_graph_one(
             decline("batch", &e);
             return BatchGraphOutcome::Declined;
         }
+    };
+    // the verify tail's head and final norm, resident like the layers'
+    let mut spec = spec;
+    let tail = match spec.as_ref() {
+        Some(sp) => match st.mat(c, model, &sp.lm, sp.lm_rows, hidden).and_then(|m| Ok((m, st.f32_buf(sp.final_norm)?))) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                decline("batch", &format!("the verify tail's head: {e}"));
+                return BatchGraphOutcome::Declined;
+            }
+        },
+        None => None,
     };
     let hint = st.kv_hint;
     for (li, (pl, l)) in plan.layers.iter().zip(layers).enumerate() {
@@ -3565,11 +3625,14 @@ fn forward_batch_graph_one(
         let buu = st.scr(c, "buu", b * plan.intermax * 4)?;
         let bmh = if half { st.scr(c, "bmh", b * plan.intermax * 2)? } else { 0 };
         let bis = st.scr(c, "bis", b * nh * 4)?;
+        // the dense plane a weight is expanded into (an f32 weight needs
+        // none, nor does an f16 one on the f16 path: the GEMM reads it)
         let wmax = plan
             .layers
             .iter()
             .flat_map(|l| [&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down])
-            .filter(|m| m.kind != 4)
+            .chain(tail.as_ref().map(|(m, _)| m))
+            .filter(|m| m.kind != 4 && !(half && m.kind == crate::gpu::GRAPH_KIND_F16))
             .map(|m| m.rows * m.cols)
             .max()
             .unwrap_or(0);
@@ -3594,6 +3657,7 @@ fn forward_batch_graph_one(
                 (6, true) => Some(f.expand_q4tp_h),
                 (7, false) => Some(f.expand_q8),
                 (7, true) => Some(f.expand_q8_h),
+                (crate::gpu::GRAPH_KIND_F16, false) => Some(f.expand_f16),
                 _ => None,
             };
             let wp = match (expand, wh) {
@@ -3601,6 +3665,8 @@ fn forward_batch_graph_one(
                     unsafe { c.launch(e, (quads, 1), 256, 0, kargs!(m.w.ptr, m.aux0(), m.aux1(), wd, rows_i, cols_i))? };
                     wd
                 }
+                // an f16 weight on the f16 path: its own halves are the plane
+                (None, _) if m.kind == crate::gpu::GRAPH_KIND_F16 => m.w.ptr,
                 // an f32 weight: as it is, or its resident f16 copy
                 (None, Some(hb)) if half => hb.ptr,
                 (None, _) if half => return Err("f32 weight without an f16 copy".into()),
@@ -3766,7 +3832,31 @@ fn forward_batch_graph_one(
                 mul(&pl.down, None, bgg, bh, 1.0, 1.0, &mut t0)?;
             }
         }
-        if !defer {
+        // the verify tail: every row's final norm and head GEMM on the card
+        if let (Some((lm, fnorm)), Some(sp)) = (&tail, spec.as_mut()) {
+            let rows = lm.rows;
+            let blog = st.scr(c, "blog", b * rows * 4)?;
+            unsafe {
+                c.launch(f.rmsnorm_rows, (b as u32, 1), 256, 0, kargs!(bh, fnorm.ptr, bxn, hidden_i, eps_f, gemma_i, half_i))?;
+            }
+            c.stage(0, &mut t0)?;
+            mul(lm, None, bxn, blog, 1.0, 0.0, &mut t0)?;
+            let mut logits = std::mem::take(sp.logits_out);
+            logits.resize(b * rows, 0.0);
+            unsafe { cu::memcpy_dtoh_async(logits.as_mut_slice(), blog, c.stream).map_err(derr)? };
+            c.sync()?;
+            if verify_argmax_armed() {
+                // a greedy verify the pipeline armed: each row's first argmax
+                let ids = logits
+                    .chunks_exact(rows)
+                    .map(|r| r.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |a, (i, &v)| if v > a.1 { (i, v) } else { a }).0 as u32)
+                    .collect();
+                verify_argmax_put(ids);
+                logits.clear();
+            }
+            *sp.logits_out = logits;
+        }
+        if !defer || tail.is_some() {
             unsafe { cu::memcpy_dtoh_async(h, bh, c.stream).map_err(derr)? };
             c.sync()?;
             c.stage(9, &mut t0)?;
@@ -4674,5 +4764,80 @@ mod tests {
             let e = worst_rel(&device_matvec(c, &m, &x, Some(&nw), 1e-6), &host_matvec(&wf, &xn, rows, cols));
             assert!(e < 2e-5, "f32 {rows}x{cols} with the norm folded: off by {e:e}");
         }
+    }
+
+    /// A random f16 matrix: its file bytes and their f32 values.
+    fn f16_payload(rows: usize, cols: usize, seed: &mut u64) -> (Vec<u8>, Vec<f32>) {
+        let h: Vec<u16> = (0..rows * cols).map(|_| quant::f32_to_f16(rnd(seed) * 0.1)).collect();
+        (h.iter().flat_map(|v| v.to_le_bytes()).collect(), h.iter().map(|&v| quant::f16_to_f32(v)).collect())
+    }
+
+    /// The f16 kind (`GRAPH_KIND_F16`, a text model's f16 file): the decode
+    /// matvec in every form the dense arm launches — one block's shared row
+    /// (bare and with the RMS norm folded into the staging), a down row in
+    /// K chunks, and split across blocks — against the host's product of
+    /// the same halves, and the f32 prompt plane bit for bit.
+    #[test]
+    fn f16_kernels_match_the_host() {
+        let Some(c) = ctx() else {
+            eprintln!("cuda: no device or libraries here — f16 kernel parity skipped");
+            return;
+        };
+        let _st = c.st.lock().unwrap();
+        c.current().unwrap();
+        let kind = crate::gpu::GRAPH_KIND_F16;
+        let mut seed = 0xf16_u64;
+        for &(rows, cols) in &[(96usize, 160usize), (40, 2560), (17, 1056), (8, 16)] {
+            let x: Vec<f32> = (0..cols).map(|_| rnd(&mut seed)).collect();
+            let (bytes, w) = f16_payload(rows, cols, &mut seed);
+            let m = dev_mat(kind, &bytes, rows, cols).unwrap();
+            let e = worst_rel(&device_matvec(c, &m, &x, None, 0.0), &host_matvec(&w, &x, rows, cols));
+            assert!(e < 2e-5, "f16 {rows}x{cols}: matvec off by {e:e}");
+            let nw: Vec<f32> = (0..cols).map(|_| 1.0 + 0.5 * rnd(&mut seed)).collect();
+            let xn = crate::inference::rms_norm(&x, &nw, 1e-6, cortiq_core::types::NormStyle::Qwen);
+            let e = worst_rel(&device_matvec(c, &m, &x, Some(&nw), 1e-6), &host_matvec(&w, &xn, rows, cols));
+            assert!(e < 2e-5, "f16 {rows}x{cols} with the norm folded: off by {e:e}");
+            let quads = (rows * cols / 4).div_ceil(256) as u32;
+            let (rows_i, cols_i) = (rows as i32, cols as i32);
+            let wd = Buf::new(rows * cols * 4).unwrap();
+            let mut dense = vec![0f32; rows * cols];
+            unsafe {
+                c.launch(c.f.expand_f16, (quads, 1), 256, 0, kargs!(m.w.ptr, m.aux0(), m.aux1(), wd.ptr, rows_i, cols_i)).unwrap();
+                cu::memcpy_dtoh_async(&mut dense, wd.ptr, c.stream).unwrap();
+            }
+            c.sync().unwrap();
+            assert!(dense.iter().zip(&w).all(|(a, b)| a.to_bits() == b.to_bits()), "f16 {rows}x{cols}: f32 plane differs");
+        }
+        // a down row wider than one chunk: K chunks in one block, and split-K
+        let (rows, cols, kc) = (40usize, 12288usize, 4096usize);
+        let x: Vec<f32> = (0..cols).map(|_| rnd(&mut seed)).collect();
+        let (bytes, w) = f16_payload(rows, cols, &mut seed);
+        let m = dev_mat(kind, &bytes, rows, cols).unwrap();
+        let host = host_matvec(&w, &x, rows, cols);
+        let xb = Buf::from_slice(&x).unwrap();
+        let yb = Buf::new(rows * 4).unwrap();
+        let (mut jobs, mut blk) = (Vec::new(), 0u32);
+        push_job_rpb(&mut jobs, &mut blk, &m, yb.ptr, 0, 16);
+        let jb = Buf::from_slice(&jobs).unwrap();
+        let nc = cols.div_ceil(kc);
+        let part = Buf::new(nc * rows * 4).unwrap();
+        let (cols_i, kc_i, nc_i) = (cols as i32, kc as i32, nc as i32);
+        let shared = (64 + kc + 64 + kc / 32 + 8) * 4;
+        let mut y = vec![0f32; rows];
+        unsafe {
+            c.launch(c.f.mv_multi_k, (blk, 1), 256, shared, kargs!(jb.ptr, xb.ptr, cols_i, kc_i)).unwrap();
+            cu::memcpy_dtoh_async(&mut y, yb.ptr, c.stream).unwrap();
+        }
+        c.sync().unwrap();
+        let e = worst_rel(&y, &host);
+        assert!(e < 2e-5, "f16 {rows}x{cols} in K chunks: off by {e:e}");
+        unsafe {
+            c.launch(c.f.mv_multi_ks, (blk, nc as u32), 256, shared, kargs!(jb.ptr, xb.ptr, cols_i, kc_i, part.ptr)).unwrap();
+            c.launch(c.f.mv_reduce_k, ((rows as u32).div_ceil(256), 1), 256, 0, kargs!(jb.ptr, part.ptr, nc_i)).unwrap();
+            cu::memcpy_dtoh_async(&mut y, yb.ptr, c.stream).unwrap();
+        }
+        c.sync().unwrap();
+        let e = worst_rel(&y, &host);
+        assert!(e < 2e-5, "f16 {rows}x{cols} split-K: off by {e:e}");
     }
 }

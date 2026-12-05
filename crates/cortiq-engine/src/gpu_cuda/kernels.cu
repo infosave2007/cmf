@@ -10,9 +10,11 @@
 //          rs    f32[rows]             row scales
 //          col   f32[cols]             column field
 //   f32    w     f32[rows * cols]
+//   f16    w     u16[rows * cols]      the halves of a text model's f16 file
 typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef unsigned char u8;
+typedef unsigned short u16;
 
 struct MvJob {
     u64 w;     // weight body
@@ -21,7 +23,7 @@ struct MvJob {
     u64 y;     // output [rows]
     u64 res;   // 0, or the rows added to the product (a residual stream)
     int rows;
-    int kind;  // 6 = q4tp, 7 = q8_2f, 4 = f32
+    int kind;  // 6 = q4tp, 7 = q8_2f, 4 = f32, 16 = f16
     int blk0;  // first block of this job in the launch
     int rpb;   // rows per block
 };
@@ -41,6 +43,32 @@ __device__ __forceinline__ float act_f(float g, int act) {
         return 0.5f * g * (1.0f + e);
     }
     return 0.5f * g * (1.0f + tanhf(0.7978846f * (g + 0.044715f * g * g * g)));
+}
+
+// IEEE half -> f32 (exact).
+__device__ __forceinline__ float h2f(u16 h) {
+    float f;
+    asm("{ cvt.f32.f16 %0, %1; }" : "=f"(f) : "h"(h));
+    return f;
+}
+
+// One lane's share of an f16 row segment of `n` halves (a multiple of 4)
+// against the staged row in its natural order: four halves (8 bytes) a
+// step, the four staged floats one 16-byte shared load. (Sixteen bytes a
+// step measured the same on a 3060.)
+__device__ __forceinline__ float f16_dot(const u16* __restrict__ w, const float* xs, int n, int lane) {
+    const uint2* W = (const uint2*)w;
+    const float4* X = (const float4*)xs;
+    float a = 0.0f;
+    for (int c = lane; c < (n >> 2); c += 32) {
+        const uint2 v = W[c];
+        const float4 x = X[c];
+        a += h2f((u16)(v.x & 0xFFFFu)) * x.x;
+        a += h2f((u16)(v.x >> 16)) * x.y;
+        a += h2f((u16)(v.y & 0xFFFFu)) * x.z;
+        a += h2f((u16)(v.y >> 16)) * x.w;
+    }
+    return a;
 }
 
 // Eight nibbles of one word against eight staged inputs `st` floats apart.
@@ -118,6 +146,8 @@ __device__ __forceinline__ void mv_rows(const MvJob& jb, const float* xs, const 
                 acc += a;
             }
             acc *= ((const float*)jb.aux0)[r];
+        } else if (jb.kind == 16) {
+            acc = f16_dot((const u16*)jb.w + (size_t)r * cols, xs, cols, lane);
         } else {
             const float* W = (const float*)jb.w + (size_t)r * cols;
             for (int c = lane; c < cols; c += 32) acc += W[c] * xs[c];
@@ -141,6 +171,7 @@ __device__ __forceinline__ void mv_rows(const MvJob& jb, const float* xs, const 
 //   q4tp   xs[k * GP + g] = x[32 g + k]   GP = groups | 1
 //   q8_2f  xs[k * CP + c] = x[16 c + k]   CP = 16-byte chunks | 1
 //   f32    xs[c] = x[c]
+//   f16    xs[c] = x[c]                  a lane reads four consecutive floats
 extern "C" __global__ void mv_multi(const MvJob* __restrict__ jobs, int njobs,
                                     const float* __restrict__ x, const float* __restrict__ x2, int act,
                                     const float* __restrict__ nw, float eps, int gemma, int cols)
@@ -312,6 +343,8 @@ extern "C" __global__ void mv_multi_k(const MvJob* __restrict__ jobs, const floa
                     acc += a;
                 }
                 acc *= ((const float*)jb.aux0)[r];
+            } else if (jb.kind == 16) {
+                acc = f16_dot((const u16*)jb.w + (size_t)r * cols + c0, xs, n, lane);
             } else {
                 const float* W = (const float*)jb.w + (size_t)r * cols + c0;
                 for (int c = lane; c < n; c += 32) acc += W[c] * xs[c];
@@ -403,6 +436,8 @@ extern "C" __global__ void mv_multi_ks(const MvJob* __restrict__ jobs, const flo
                     acc += a;
                 }
                 acc *= ((const float*)jb.aux0)[r];
+            } else if (jb.kind == 16) {
+                acc = f16_dot((const u16*)jb.w + (size_t)r * cols + c0, xs, n, lane);
             } else {
                 const float* W = (const float*)jb.w + (size_t)r * cols + c0;
                 for (int c = lane; c < n; c += 32) acc += W[c] * xs[c];
@@ -516,6 +551,18 @@ extern "C" __global__ void expand_q8(const u32* __restrict__ body, const float* 
                          __fmul_rn(__fmul_rn((float)((int)(w << 16) >> 24), s), c.y),
                          __fmul_rn(__fmul_rn((float)((int)(w << 8) >> 24), s), c.z),
                          __fmul_rn(__fmul_rn((float)((int)w >> 24), s), c.w));
+}
+
+// f16 -> dense f32 [rows][cols] (the f32 / TF32 prompt GEMM's weight
+// plane; the f16 GEMM takes the halves as they are). The two unused
+// pointers keep the other expanders' argument list.
+extern "C" __global__ void expand_f16(const uint2* __restrict__ w, const float* __restrict__ unused0,
+                                      const float* __restrict__ unused1, float4* __restrict__ W, int rows, int cols)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)rows * (cols >> 2)) return;
+    const uint2 v = w[idx];
+    W[idx] = make_float4(h2f((u16)(v.x & 0xFFFFu)), h2f((u16)(v.x >> 16)), h2f((u16)(v.y & 0xFFFFu)), h2f((u16)(v.y >> 16)));
 }
 
 // q4tp -> dense f16 [rows][cols] (the tensor-core GEMM's weight plane).
