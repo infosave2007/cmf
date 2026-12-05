@@ -101,6 +101,9 @@ pub mod qtensor;
 pub mod qwen3te;
 pub mod qwen3vis;
 pub mod qwen4_exp;
+pub mod qwen4_loop;
+#[cfg(test)]
+mod qwen4_loop_parity;
 pub mod qwen4_o1;
 pub mod qwen_image;
 pub mod qwen_image21;

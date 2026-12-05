@@ -39,6 +39,17 @@ pub const TOOL_MARKUP_TOKENS: &[&str] = &[
     "</param>",
 ];
 
+/// Thinking markers that decode as TEXT even when the vocabulary marks them
+/// special.
+///
+/// The reply protocol is textual: the server and the command line find where
+/// the thinking ends by the `</think>` in the decoded reply. Qwen3's
+/// tokenizer marks the pair non-special; Qwen4's marks both special, so the
+/// closer was dropped and the whole reply, the answer included, was filed
+/// under the reasoning with an empty `content`. This list gives every
+/// vocabulary the non-special behaviour.
+pub const THINK_MARKUP_TOKENS: &[&str] = &["<think>", "</think>"];
+
 /// Inkling 2's turn markers: a model turn is `<|message_model|>` (a tool
 /// call's name after it), then `<|content_thinking|>`, `<|content_text|>` or
 /// `<|content_invoke_tool_json|>`, the part, `<|end_message|>`.
@@ -551,7 +562,9 @@ impl Tokenizer {
             vocab.insert(at.content.clone(), at.id);
             added.push((at.content.clone(), at.id));
             added_ids.insert(at.id);
-            if at.special && !TOOL_MARKUP_TOKENS.contains(&at.content.as_str()) {
+            let markup = TOOL_MARKUP_TOKENS.contains(&at.content.as_str())
+                || THINK_MARKUP_TOKENS.contains(&at.content.as_str());
+            if at.special && !markup {
                 special_ids.insert(at.id);
             }
             match at.content.as_str() {
@@ -2167,6 +2180,27 @@ mod tests {
             !t.decode(&[10]).contains("im_end"),
             "control tokens stay hidden"
         );
+    }
+
+    /// Qwen4 marks `<think>` / `</think>` special. The reply must keep them:
+    /// the split between reasoning and answer is found in the decoded text.
+    #[test]
+    fn think_markup_decodes_even_when_special() {
+        let json = r#"{
+          "model": {"type": "BPE", "vocab": {"h": 0, "e": 1, "l": 2, "o": 3}, "merges": []},
+          "added_tokens": [
+            {"id": 10, "content": "<|im_end|>", "special": true},
+            {"id": 11, "content": "<think>", "special": true},
+            {"id": 12, "content": "</think>", "special": true}
+          ]
+        }"#;
+        let t = Tokenizer::from_json(json).unwrap();
+        let ids = [11, 0, 1, 12, 2, 3, 10];
+        assert_eq!(t.decode(&ids), "<think>he</think>lo");
+        let mut pending = Vec::new();
+        let streamed: String = ids.iter().map(|&i| t.decode_token_stream(i, &mut pending)).collect();
+        assert_eq!(streamed, t.decode(&ids), "streaming must agree with decode");
+        assert!(!t.decode(&[10]).contains("im_end"), "control tokens stay hidden");
     }
 
     /// Parity against HuggingFace on a real tokenizer, run only when the

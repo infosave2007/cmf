@@ -14,8 +14,11 @@
 //! the continuation, `whole = enc(context + continuation)`,
 //! `ctx = enc(context)`, `cont = whole[len(ctx)..]`; an empty context is
 //! the end-of-text token. `--split separate` encodes the two strings
-//! independently. No BOS (the Embryo tokenizer declares none; `--bos`
-//! prepends one when the tokenizer has it).
+//! independently. `--split ids` takes both strings as token ids already
+//! (decimals separated by spaces) and scores exactly that sequence: a
+//! sampled completion is not always the canonical encoding of its own text,
+//! so its text does not give its tokens back. No BOS (the Embryo tokenizer
+//! declares none; `--bos` prepends one when the tokenizer has it).
 //!
 //! `--frame chat` renders the context as a cmf-im-v1 user turn and scores
 //! the continuation (leading whitespace trimmed) as the assistant answer;
@@ -112,6 +115,8 @@ pub fn parse_requests(text: &str) -> anyhow::Result<Vec<Request>> {
 pub enum Split {
     Hflm,
     Separate,
+    /// Both strings are token ids already: decimals separated by spaces.
+    Ids,
 }
 
 impl Split {
@@ -119,7 +124,8 @@ impl Split {
         match s.trim().to_ascii_lowercase().as_str() {
             "hflm" | "lm-eval" => Ok(Self::Hflm),
             "separate" => Ok(Self::Separate),
-            other => anyhow::bail!("--split {other}: expected hflm | separate"),
+            "ids" => Ok(Self::Ids),
+            other => anyhow::bail!("--split {other}: expected hflm | separate | ids"),
         }
     }
 }
@@ -132,6 +138,13 @@ pub fn hflm_move_spaces(context: &str, continuation: &str) -> (String, String) {
     (trimmed.to_string(), format!("{spaces}{continuation}"))
 }
 
+/// A string of token ids: decimals separated by whitespace.
+fn parse_ids(s: &str) -> anyhow::Result<Vec<u32>> {
+    s.split_whitespace()
+        .map(|t| t.parse::<u32>().map_err(|_| anyhow::anyhow!("--split ids: {t:?} is not a token id")))
+        .collect()
+}
+
 /// Context and continuation token ids of one request.
 pub fn encode_pair(
     encode: &dyn Fn(&str) -> Vec<u32>,
@@ -140,6 +153,9 @@ pub fn encode_pair(
     split: Split,
     eot: Option<u32>,
 ) -> anyhow::Result<(Vec<u32>, Vec<u32>)> {
+    if split == Split::Ids {
+        return Ok((parse_ids(context)?, parse_ids(continuation)?));
+    }
     if context.is_empty() {
         let e = eot.ok_or_else(|| {
             anyhow::anyhow!("an empty context needs an end-of-text token; the tokenizer has none")
@@ -148,6 +164,7 @@ pub fn encode_pair(
     }
     match split {
         Split::Separate => Ok((encode(context), encode(continuation))),
+        Split::Ids => unreachable!("answered above"),
         Split::Hflm => {
             let (ctx, cont) = hflm_move_spaces(context, continuation);
             let whole = encode(&format!("{ctx}{cont}"));
@@ -380,6 +397,7 @@ pub fn cmd_loglik(a: LoglikArgs<'_>) -> anyhow::Result<()> {
     let mut ctxs = Vec::with_capacity(reqs.len());
     let mut conts = Vec::with_capacity(reqs.len());
     for (i, r) in reqs.iter().enumerate() {
+        anyhow::ensure!(!(chat && split == Split::Ids), "--split ids scores the ids as given: use --frame raw");
         let (mut c, k) = if chat {
             let framed = crate::utility::chat_prefix(r.context.trim_end());
             (encode(&framed), encode(r.continuation.trim_start()))
@@ -522,6 +540,10 @@ mod tests {
         assert_eq!(c, vec![7]);
         assert_eq!(k, vec![b'c' as u32, b'd' as u32]);
         assert!(encode_pair(&enc, "", "cd", Split::Hflm, None).is_err());
+        // ids are taken as they are, the tokenizer is not asked
+        let (c, k) = encode_pair(&enc, "5 6\n7", " 8 ", Split::Ids, None).unwrap();
+        assert_eq!((c, k), (vec![5, 6, 7], vec![8]));
+        assert!(encode_pair(&enc, "5 x", "8", Split::Ids, None).is_err());
     }
 
     #[test]

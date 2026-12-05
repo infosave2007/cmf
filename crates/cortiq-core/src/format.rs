@@ -2543,6 +2543,24 @@ impl CmfStreamWriter {
 
 // ───────────────────── MTP sidecar naming ─────────────────────
 
+/// The loop sidecar that belongs to a main CMF file: `<stem>.loop.cmf` beside
+/// it (`qwen4-35b-a3b-q4tp.cmf` → `qwen4-35b-a3b-q4tp.loop.cmf`). It holds the
+/// recurrent-depth adapter (the modules that let the middle layers run more
+/// than once per token) and nothing of the base model, so one adapter file
+/// serves every quantization of that base. A path that already names a loop
+/// sidecar is returned unchanged.
+pub fn loop_sidecar_path(main: &Path) -> std::path::PathBuf {
+    let name = main
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.ends_with(".loop.cmf") {
+        return main.to_path_buf();
+    }
+    let stem = name.strip_suffix(".cmf").unwrap_or(&name);
+    main.with_file_name(format!("{stem}.loop.cmf"))
+}
+
 /// The multi-token-prediction sidecar that belongs to a main CMF file:
 /// `<stem>.mtp.cmf` beside it (`mimo-v26-flash-q4tp.cmf` →
 /// `mimo-v26-flash-q4tp.mtp.cmf`). A path that already names a sidecar is

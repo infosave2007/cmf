@@ -74,6 +74,7 @@ mod utility;
 mod videopack;
 mod zimagepack;
 mod qi21pack;
+mod qwen4_loop;
 mod sam3pack;
 mod sam3seg;
 mod tdata;
@@ -316,10 +317,19 @@ struct Cli {
     /// (one pass when its top token is confident, a second when it is not, on the
     /// last-loop cache). Inkling 2 (TML-d24-varloop-research, trained at 1 to 5):
     /// N passes of its middle layers. More passes reason better and cost more.
+    /// Qwen4-35B-A3B with a loop sidecar (`<model>.loop.cmf`, written by
+    /// `convert --loop-sidecar`): N passes of its core layers; without the flag
+    /// the sidecar's own count, 1 = the plain model. The passes run on a CUDA
+    /// card or on a wgpu card (Vulkan, Metal, DX12; the `per_loop` cache), and on
+    /// the host path otherwise.
     #[arg(long, global = true, value_name = "N|auto")]
     loops: Option<String>,
     /// Looped models (Dory): `per_loop` keeps a KV cache per pass, `last_loop`
     /// one per recurrent layer, so its memory does not grow with `--loops`.
+    /// Qwen4 loop sidecar: `per_loop` (default) keeps the state of the core
+    /// layers per pass, as the adapter was trained; `last_loop` keeps one: every
+    /// pass of a token starts from the state before that token, its last is kept
+    /// (a CUDA card or the host path).
     #[arg(long = "kv-cache", global = true, value_name = "MODE")]
     kv_cache: Option<String>,
     /// Looped models (Dory): the full-attention layers read and keep only the last
@@ -592,6 +602,14 @@ enum Commands {
         /// (default q4tp; q8_2f or f16), the rest a fixed layout.
         #[arg(long, conflicts_with_all = ["mtp_sidecar", "dspark_sidecar"])]
         dflash_sidecar: bool,
+        /// Qwen4-35B-A3B recurrent-depth adapter: convert the published loop
+        /// checkpoint (--model = `ckpt_best.safetensors`, with `ckpt_best.json`
+        /// beside it) into the loop sidecar that `--loops N` runs. --output
+        /// names the existing base .cmf (the adapter is checked against it and
+        /// written beside it as `<stem>.loop.cmf`) or the `.loop.cmf` file
+        /// itself. The adapter's tensors stay F32; --quant does not apply.
+        #[arg(long, conflicts_with_all = ["mtp_sidecar", "dspark_sidecar", "dflash_sidecar"])]
+        loop_sidecar: bool,
         /// MiMo-V2 towers: `text` (default) drops them; `mm-only` writes the
         /// companion `<stem>.mm.cmf` (vision, audio encoder, speech
         /// embeddings, audio tokenizer encoder — no text tensors; `auto`
@@ -2731,7 +2749,8 @@ enum Commands {
         /// Output JSONL (default: stdout)
         #[arg(long)]
         out: Option<String>,
-        /// hflm (lm-eval HFLM._encode_pair) | separate
+        /// hflm (lm-eval HFLM._encode_pair) | separate | ids (both strings are
+        /// token ids, space-separated: the sequence is scored as given)
         #[arg(long, default_value = "hflm")]
         split: String,
         /// raw (plain text, lm-eval without a chat template) | chat
@@ -4731,7 +4750,9 @@ async fn cortiq_main() -> anyhow::Result<()> {
     // `run` hands the screen to the model: the loader's INFO chatter is noise
     // in front of an answer. Every other command keeps the informative
     // default. RUST_LOG overrides either way.
-    // Read when a Dory file loads; both are checked there.
+    // Read when a Dory file loads; both are checked there. The Qwen4 loop
+    // reads its own two variables when a model with a loop sidecar loads, and
+    // gets the flags' values as typed (`auto` included: its loader answers it).
     // SAFETY: no other thread runs this early.
     unsafe {
         match cli.loops.as_deref() {
@@ -4741,14 +4762,17 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 if std::env::var_os("CMF_DORY_GATE").is_none() {
                     std::env::set_var("CMF_DORY_GATE", "auto");
                 }
+                std::env::set_var(cortiq_engine::qwen4_loop::ENV_LOOPS, "auto");
             }
             Some(n) => {
                 std::env::set_var("CMF_DORY_LOOPS", n);
                 std::env::set_var("CMF_INKLING_PASSES", n);
+                std::env::set_var(cortiq_engine::qwen4_loop::ENV_LOOPS, n);
             }
         }
         if let Some(m) = &cli.kv_cache {
             std::env::set_var("CMF_DORY_KV", m);
+            std::env::set_var(cortiq_engine::qwen4_loop::ENV_KV, m);
         }
         if let Some(d) = &cli.o1_spill {
             std::env::set_var("CMF_O1_SPILL", d);
@@ -4900,6 +4924,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             mtp_sidecar,
             dspark_sidecar,
             dflash_sidecar,
+            loop_sidecar,
             mimo_towers,
             sampling,
             blr_bpw,
@@ -4920,6 +4945,29 @@ async fn cortiq_main() -> anyhow::Result<()> {
             // anonymous multi-hundred-GB streamed conversion runs into the
             // Hub's rate limit, and a token on the command line shows in ps.
             let hf_token = hf_token.or_else(convert::hf_token_from_env);
+            // The loop adapter is a local checkpoint file, not a model
+            // directory: it is recognised by its flag before anything probes
+            // --model as a source.
+            if loop_sidecar {
+                anyhow::ensure!(
+                    quant.is_none()
+                        && also_output.is_empty()
+                        && tensor_quant.is_empty()
+                        && exclude_tensors.is_empty()
+                        && !resume
+                        && defrag.is_none()
+                        && o1.is_none()
+                        && mimo_towers == "text",
+                    "--loop-sidecar writes the adapter's F32 tensors unchanged: --quant, --also-output, \
+                     --tensor-quant, --exclude-tensors, --resume, --defrag, --o1 and --mimo-towers do not apply"
+                );
+                let report = qwen4_loop::write_sidecar(
+                    std::path::Path::new(&model),
+                    std::path::Path::new(&output),
+                )?;
+                println!("{report}");
+                return Ok(());
+            }
             // A Primal VAE checkpoint packs as a standalone autoencoder.
             if primalvaepack::is_primal_vae_source(&model) {
                 return primalvaepack::pack(&model, quant.as_deref(), &output);
@@ -12242,6 +12290,9 @@ async fn cmd_info(model_path: &str, tensors: Option<&str>) -> anyhow::Result<()>
             d.sliding_window,
             d.layer_pattern.len() - attn
         );
+    }
+    if let Some(line) = qwen4_loop::info_line(std::path::Path::new(model_path)) {
+        println!("{line}");
     }
     println!("  Format:      CMF v{}", model.header.version);
     println!("  Arch:        {}", arch.arch_name);

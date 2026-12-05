@@ -7,7 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.31] — 2026-12-05
+
 ### Added
+- Qwen4-35B-A3B with a loop adapter ([Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)):
+  `cortiq convert --loop-sidecar` writes the adapter's checkpoint as `<model>.loop.cmf` (54 MB, f32; one file serves
+  every quantization of the model), and with it beside the model the middle layers (12–27 of 40) run `--loops N`
+  times for every token (`CMF_QWEN_LOOPS`; 1 is the plain model, without the flag the adapter's own count), with the
+  adapter's entry and mixers between the passes. `--kv-cache per_loop|last_loop` (`CMF_QWEN_LOOP_KV`) keeps those
+  layers' state per pass, as the adapter was trained, or one set. The CPU path is the reference, and a CUDA card
+  walks the passes itself: a state set per pass, the adapter in f32 kernels, prompt chunks, the decode step as a
+  graph and the draft head's rounds under the loop (`CMF_QWEN_LOOP_MTP=0` turns them off). A wgpu card (Vulkan,
+  Metal, DX12) walks them too: a state slot for every pass of a looped layer, the hooks in WGSL kernels, the draft
+  rounds, and the prompt streamed layer by layer on a card that cannot hold every expert (`CMF_QWEN_STREAM=0` reads
+  it in frames of eight rows); `last_loop` runs on the CPU path there. On an NVIDIA L4 with the
+  `q4tp` file a second pass lowers the negative log-likelihood of the model's own reasoning (156 texts, 73 939
+  tokens) by 5.9 %, where the adapter's PyTorch code on the bf16 weights gives 5.7 %; `cortiq serve` decodes at
+  63–84 tok/s at two passes against 81–109 at one, in the same 21.3 GB; through Vulkan on the same card at 43–53
+  against 52–74. See `docs/CUDA.md`.
+- CUDA, Qwen4 family: `cortiq loglik` and the perplexity path score a stack on the card in prompt chunks. A kernel
+  takes each row's target log-probability and argmax from the head's logits, so the logits never leave the card:
+  110 872 tokens of Qwen4-35B-A3B `q4tp` in 112 s on an L4, where one decode step at a time gives 50 tokens a second
+  (`CMF_NLL_SERIAL=1` keeps that path).
+- `cortiq loglik --split ids`: the context and the continuation are token ids already (decimals separated by
+  spaces), for scoring a sampled completion, whose text does not always encode back to its own tokens.
+- `cortiq loglik`, device scorer (CUDA, wgpu; stacks of plain full-attention layers): a sequence's K/V rows stay on
+  the card after a request, and when the next request holds the whole kept context (the next answer choice of one
+  question) only its scored window runs. 2 400 of 2 400 scores are bit-identical to a fresh run and a pilot is
+  2.1–2.3× faster (SmolLM2-360M, MMLU 2k: 844 → 360 s). Any other request starts from position 0;
+  `CMF_LOGLIK_KEEP=0` frees the rows after every request.
+- `cortiq-embryo loglik`: a scoring instance without gradients or optimizer moments, `--cmf FILE` for the weights
+  and tokenizer of an Embryo export, `--tokens N` (default 4096) for the positions of one forward, so long buckets
+  fit the card.
+- Built-in tool `help`, beside `calc` and `table` (`cortiq serve` with `builtin_tools`, `cortiq tool help`). With
+  `command` it reads the command's man page (else `--help`, `-h`, `/?`) as usage lines and options and answers with
+  the options whose description has the words of `find`; without one it returns the eight commands whose help best
+  matches the task (BM25F over the name line, the start of the description and the whole page). The index is the
+  call's `--input`, else the file `CMF_HELP_INDEX` names, else this machine's man pages; `CMF_BUILTIN_HELP=0` leaves
+  `help` calls to the client. On 95 tasks the task's own sentence puts the right command in the first three for 63.
 - CUDA: a text model's f16 file (the converter's `f16` profile, Llama class, e.g. SmolLM2-360M-Instruct) runs on
   the dense arm's graphs instead of the CPU. The text loader keeps its f16 matrices mapped under `CMF_GPU=cuda`
   too, and they reach the card as graph kind 16: decode reads the halves as they lie, the prompt's f16 GEMM takes
@@ -16,6 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   12 700–13 400 tok/s and decode 241–243 tok/s, where it ran on the CPU at ~140 and 22; its 400-request pilot
   scores in 6.7 s against the host's 145 s, within 0.034 of the host's log-probabilities (4e-5 under
   `CMF_CUDA_PREC=exact`).
+
+### Changed
+- Embryo trainer: `--shard` files are mapped, not read, so a mix larger than the machine's memory trains (37 GB of
+  shards on a 31 GB machine, where reading them whole was stopped by the OOM killer). Same tokens, windows and
+  losses, 21.8–22.0k tok/s; `CMF_SHARD_READ=1` reads the files into memory as before.
+
+### Fixed
+- Qwen4-35B-A3B: its tokenizer marks `<think>` and `</think>` special, so the decoded reply lost them and the
+  server filed the whole reply, the answer included, under the reasoning with an empty `content`. Both markers now
+  decode as text in every vocabulary, as Qwen3's do.
+- Qwen4 family: a step back to an earlier position (the continuation tree that `cortiq loglik` and `cortiq choice
+  --scorer shared` walk) reset the state without the tokens before that position, and the next attention layer read
+  rows that were not there: a panic on the CPU path, an erased history on a CUDA card. The tokens up to the
+  position are kept through the reset and replayed.
 
 ## [0.9.30] — 2026-12-04
 
