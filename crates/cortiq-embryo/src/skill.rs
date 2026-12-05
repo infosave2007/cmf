@@ -294,10 +294,10 @@ pub fn bake(
     anyhow::ensure!(n > 20 * (a.seq + 2), "skill corpus too small: {n} tokens");
     let cut = n - n / 10;
     let train = Shard {
-        tokens: corpus.tokens[..cut].to_vec(),
+        tokens: corpus.tokens[..cut].to_vec().into(),
     };
     let held = Shard {
-        tokens: corpus.tokens[cut..].to_vec(),
+        tokens: corpus.tokens[cut..].to_vec().into(),
     };
     let mut sampler = Sampler::new(a.batch, a.seq, a.seed);
     let (mut tk, mut tg) = (Vec::new(), Vec::new());

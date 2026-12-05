@@ -18,7 +18,7 @@ fn retrieval_tasks_hold_across_windows() {
         })
         .collect();
     let mix = Mix {
-        shards: vec![Shard { tokens }],
+        shards: vec![Shard { tokens: tokens.into() }],
         weights: vec![1.0],
     };
     let (b, t, windows) = (4, 256, 48);
@@ -104,7 +104,7 @@ fn retrieval_tasks_hold_across_windows() {
 fn retrieval_off_keeps_the_plain_stream() {
     let tokens: Vec<u16> = (0..100_000u32).map(|k| (k % 5003) as u16).collect();
     let mix = Mix {
-        shards: vec![Shard { tokens }],
+        shards: vec![Shard { tokens: tokens.into() }],
         weights: vec![1.0],
     };
     let mut a = StreamSampler::new(3, 128, 5, 4, None);

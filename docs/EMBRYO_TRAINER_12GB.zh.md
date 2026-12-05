@@ -20,6 +20,7 @@ GEMM 放到并行 CUDA 流上。测量环境为 RTX 3060 12 GB（Ampere，CUDA 1
 | `CMF_CUDA_BAND_SPLIT=1` | 锚点的带状 GEMM 按每个 KV 组的带宽拆成 128 行的块 | 相同 |
 | `CMF_CUDA_DYN_TAIL=0` | 不清零专家计数之外的行（没有读取者会越过计数） | 相同 |
 | `CMF_CUDA_ALLOC_LOG=MIN` | 打印每次不小于 MIN 字节的显存分配及累计总量 | — |
+| `CMF_SHARD_READ=1` | `--shard` 文件像以前一样读入内存；默认以只读方式映射，由页缓存保留采样器访问过的页，因此大于内存的数据混合也能训练（31 GB 内存的机器上 37 GB 的分片） | 相同 |
 
 在 12 GB 显卡上以 base4 的动态训练 340M：
 

@@ -643,6 +643,7 @@ dependencies = [
  "cudarc",
  "fancy-regex 0.14.0",
  "flate2",
+ "memmap2",
  "metal",
  "parquet",
  "pollster",

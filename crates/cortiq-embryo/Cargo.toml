@@ -18,6 +18,7 @@ name = "cortiq-embryo"
 path = "src/main.rs"
 
 [dependencies]
+memmap2 = { workspace = true }
 cortiq-core = { path = "../cortiq-core", version = "0.9.0" }
 cortiq-engine = { path = "../cortiq-engine", version = "0.9.0", default-features = false }
 anyhow = { workspace = true }

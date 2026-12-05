@@ -429,9 +429,9 @@ fn carried_window_every_tensor_matches_finite_differences() {
 #[test]
 fn stream_sampler_windows_are_consecutive_and_reset() {
     use cortiq_embryo::train::{Mix, Shard, StreamSampler};
-    let toks: Vec<u16> = (0..4000u16).collect();
-    let mut sh = Shard { tokens: toks.clone() };
-    sh.tokens[1000] = 9999; // an "EOT"
+    let mut toks: Vec<u16> = (0..4000u16).collect();
+    toks[1000] = 9999; // an "EOT"
+    let sh = Shard { tokens: toks.into() };
     let mix = Mix {
         shards: vec![sh],
         weights: vec![1.0],
