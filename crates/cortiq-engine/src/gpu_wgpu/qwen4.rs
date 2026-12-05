@@ -6277,6 +6277,261 @@ fn q4g_mm_dn(@builtin(workgroup_id) wid: vec3<u32>,
 }
 "#;
 
+/// The loop's hooks between two frames of a looped stack (`crate::qwen4_loop`), over the
+/// `nt` token rows of a frame: the anchor and the previous pass's exit are kept, the entry
+/// module writes an extra pass's input, a cross-pass mixer acts on the running state. A
+/// module of its own, built when a looped stack first loads (`loop_pipes`): a stock model
+/// compiles nothing of it. The adapter's planes are f32 and row-major as the sidecar stores
+/// them; the group norms in front of the low-rank maps are `q4t_group_rmsnorm`. No kernel
+/// here uses a subgroup operation; the workgroup tables are 256 floats each.
+pub(crate) const QWEN4_LOOP_WGSL: &str = r#"
+// ── strided row copy: dst[t*ds + doff + i] = src[t*ss + soff + i], i < n; grid (ceil(n/256), nt) ──
+struct LcP { n: u32, ss: u32, soff: u32, ds: u32, doff: u32, _a: u32, _b: u32, _c: u32 };
+@group(0) @binding(0) var<storage, read>       lc_src : array<f32>;
+@group(0) @binding(1) var<storage, read_write> lc_dst : array<f32>;
+@group(0) @binding(2) var<uniform>             lc_p   : LcP;
+@compute @workgroup_size(256)
+fn q4t_loop_copy(@builtin(workgroup_id) wid: vec3<u32>,
+                 @builtin(local_invocation_index) lid: u32) {
+    let i = wid.x * 256u + lid;
+    if (i >= lc_p.n) { return; }
+    let t = wid.y;
+    lc_dst[t * lc_p.ds + lc_p.doff + i] = lc_src[t * lc_p.ss + lc_p.soff + i];
+}
+
+// ── low-rank down: lo[t*ls + r] = sum_j A[r*cols + j] * x[t*xs + j]; grid (rank, nt) ──
+// One workgroup a (row of A, token): every lane sums its stride of the columns, the tree
+// folds the 256 partial sums.
+struct LdP { cols: u32, xs: u32, ls: u32, _a: u32 };
+@group(0) @binding(0) var<storage, read>       ld_a : array<f32>;
+@group(0) @binding(1) var<storage, read>       ld_x : array<f32>;
+@group(0) @binding(2) var<storage, read_write> ld_o : array<f32>;
+@group(0) @binding(3) var<uniform>             ld_p : LdP;
+var<workgroup> ld_part: array<f32, 256>;
+@compute @workgroup_size(256)
+fn q4t_loop_down(@builtin(workgroup_id) wid: vec3<u32>,
+                 @builtin(local_invocation_index) lid: u32) {
+    let r = wid.x;
+    let t = wid.y;
+    let cols = ld_p.cols;
+    let ba = r * cols;
+    let bx = t * ld_p.xs;
+    var acc = 0.0;
+    var j = lid;
+    loop {
+        if (j >= cols) { break; }
+        acc = acc + ld_a[ba + j] * ld_x[bx + j];
+        j = j + 256u;
+    }
+    ld_part[lid] = acc;
+    workgroupBarrier();
+    var s = 128u;
+    loop {
+        if (s == 0u) { break; }
+        if (lid < s) { ld_part[lid] = ld_part[lid] + ld_part[lid + s]; }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    if (lid == 0u) { ld_o[t * ld_p.ls + r] = ld_part[0]; }
+}
+
+// ── low-rank up: d[t*ds + i] = sum_r B[i*rank + r] * lo[t*ls + r], i < n; grid (ceil(n/256), nt) ──
+struct LuP { n: u32, rank: u32, ls: u32, ds: u32 };
+@group(0) @binding(0) var<storage, read>       lu_b : array<f32>;
+@group(0) @binding(1) var<storage, read>       lu_l : array<f32>;
+@group(0) @binding(2) var<storage, read_write> lu_o : array<f32>;
+@group(0) @binding(3) var<uniform>             lu_p : LuP;
+@compute @workgroup_size(256)
+fn q4t_loop_up(@builtin(workgroup_id) wid: vec3<u32>,
+               @builtin(local_invocation_index) lid: u32) {
+    let i = wid.x * 256u + lid;
+    if (i >= lu_p.n) { return; }
+    let t = wid.y;
+    let bb = i * lu_p.rank;
+    let bl = t * lu_p.ls;
+    var acc = 0.0;
+    for (var r = 0u; r < lu_p.rank; r = r + 1u) {
+        acc = acc + lu_b[bb + r] * lu_l[bl + r];
+    }
+    lu_o[t * lu_p.ds + i] = acc;
+}
+
+// ── the entry module's combine, one workgroup a (stream, token); grid (hc, nt) ──
+//   h = a + tanh(gs) * (ns * rms(a)/rms(ns) - a) + tanh(gm) * (d * rms(a)/rms(d))
+// a: the anchor (`le_sa` behind the exit), ns: the normalized exit (`le_cat`), d: the
+// low-rank term; rms(v) = sqrt(mean(v^2) + eps) over the stream. `le_g` holds tanh(gs) then
+// tanh(gm), each [hc*hidden].
+struct LeP { hc: u32, hidden: u32, eps: f32, hs: u32, ss: u32, cs: u32, ds: u32, _a: u32 };
+@group(0) @binding(0) var<storage, read_write> le_h   : array<f32>;
+@group(0) @binding(1) var<storage, read>       le_sa  : array<f32>;
+@group(0) @binding(2) var<storage, read>       le_cat : array<f32>;
+@group(0) @binding(3) var<storage, read>       le_d   : array<f32>;
+@group(0) @binding(4) var<storage, read>       le_g   : array<f32>;
+@group(0) @binding(5) var<uniform>             le_p   : LeP;
+var<workgroup> le_qa: array<f32, 256>;
+var<workgroup> le_qn: array<f32, 256>;
+var<workgroup> le_qd: array<f32, 256>;
+@compute @workgroup_size(256)
+fn q4t_loop_entry(@builtin(workgroup_id) wid: vec3<u32>,
+                  @builtin(local_invocation_index) lid: u32) {
+    let t = wid.y;
+    let n = le_p.hidden;
+    let hh = le_p.hc * n;
+    let o = wid.x * n;
+    let ba = t * le_p.ss + hh + o;
+    let bn = t * le_p.cs + o;
+    let bd = t * le_p.ds + o;
+    let bh = t * le_p.hs + o;
+    var qa = 0.0;
+    var qn = 0.0;
+    var qd = 0.0;
+    var i = lid;
+    loop {
+        if (i >= n) { break; }
+        let a = le_sa[ba + i];
+        let v = le_cat[bn + i];
+        let d = le_d[bd + i];
+        qa = qa + a * a;
+        qn = qn + v * v;
+        qd = qd + d * d;
+        i = i + 256u;
+    }
+    le_qa[lid] = qa;
+    le_qn[lid] = qn;
+    le_qd[lid] = qd;
+    workgroupBarrier();
+    var s = 128u;
+    loop {
+        if (s == 0u) { break; }
+        if (lid < s) {
+            le_qa[lid] = le_qa[lid] + le_qa[lid + s];
+            le_qn[lid] = le_qn[lid] + le_qn[lid + s];
+            le_qd[lid] = le_qd[lid] + le_qd[lid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    let inv_n = 1.0 / f32(n);
+    let ra = sqrt(le_qa[0] * inv_n + le_p.eps);
+    let ks = ra / sqrt(le_qn[0] * inv_n + le_p.eps);
+    let kd = ra / sqrt(le_qd[0] * inv_n + le_p.eps);
+    i = lid;
+    loop {
+        if (i >= n) { break; }
+        let a = le_sa[ba + i];
+        le_h[bh + i] = a + le_g[o + i] * (le_cat[bn + i] * ks - a) + le_g[hh + o + i] * (le_d[bd + i] * kd);
+        i = i + 256u;
+    }
+}
+
+// ── a cross-pass mixer's combine, in place, one workgroup a (stream, token); grid (hc, nt) ──
+//   x = x + tanh(dk) * x + tanh(g) * (d * rms(x)/rms(d))
+// rms(x) is that of the state coming in: both sums are whole before the first write.
+// `lm_g` holds tanh(g) then tanh(dk), each [hc*hidden].
+struct LmP { hc: u32, hidden: u32, eps: f32, hs: u32, ds: u32, _a: u32, _b: u32, _c: u32 };
+@group(0) @binding(0) var<storage, read_write> lm_h : array<f32>;
+@group(0) @binding(1) var<storage, read>       lm_d : array<f32>;
+@group(0) @binding(2) var<storage, read>       lm_g : array<f32>;
+@group(0) @binding(3) var<uniform>             lm_p : LmP;
+var<workgroup> lm_qx: array<f32, 256>;
+var<workgroup> lm_qd: array<f32, 256>;
+@compute @workgroup_size(256)
+fn q4t_loop_mix(@builtin(workgroup_id) wid: vec3<u32>,
+                @builtin(local_invocation_index) lid: u32) {
+    let t = wid.y;
+    let n = lm_p.hidden;
+    let hh = lm_p.hc * n;
+    let o = wid.x * n;
+    let bh = t * lm_p.hs + o;
+    let bd = t * lm_p.ds + o;
+    var qx = 0.0;
+    var qd = 0.0;
+    var i = lid;
+    loop {
+        if (i >= n) { break; }
+        let v = lm_h[bh + i];
+        let d = lm_d[bd + i];
+        qx = qx + v * v;
+        qd = qd + d * d;
+        i = i + 256u;
+    }
+    lm_qx[lid] = qx;
+    lm_qd[lid] = qd;
+    workgroupBarrier();
+    var s = 128u;
+    loop {
+        if (s == 0u) { break; }
+        if (lid < s) {
+            lm_qx[lid] = lm_qx[lid] + lm_qx[lid + s];
+            lm_qd[lid] = lm_qd[lid] + lm_qd[lid + s];
+        }
+        workgroupBarrier();
+        s = s >> 1u;
+    }
+    let inv_n = 1.0 / f32(n);
+    let k = sqrt(lm_qx[0] * inv_n + lm_p.eps) / sqrt(lm_qd[0] * inv_n + lm_p.eps);
+    i = lid;
+    loop {
+        if (i >= n) { break; }
+        let v = lm_h[bh + i];
+        lm_h[bh + i] = v + lm_g[hh + o + i] * v + lm_g[o + i] * (lm_d[bd + i] * k);
+        i = i + 256u;
+    }
+}
+"#;
+
+/// The pipelines of `QWEN4_LOOP_WGSL`.
+pub(crate) struct LoopPipes {
+    copy: wgpu::ComputePipeline,
+    down: wgpu::ComputePipeline,
+    up: wgpu::ComputePipeline,
+    entry: wgpu::ComputePipeline,
+    mix: wgpu::ComputePipeline,
+}
+
+// Workgroup-memory audit of `QWEN4_LOOP_WGSL` for the trusted build: ld_part, le_qa/qn/qd
+// and lm_qx/qd are tree reductions every lane stores its slot of before the first barrier;
+// the tree reads lid + s < 256 only. The grids are exactly (rank, nt) and (hc, nt), so no
+// workgroup returns before a barrier.
+fn build_loop_pipes(c: &Ctx) -> Option<LoopPipes> {
+    let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = qwen_module(c, "qwen4-loop", QWEN4_LOOP_WGSL);
+    let pipe = |ep: &str| {
+        c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(ep),
+            layout: None,
+            module: &module,
+            entry_point: Some(ep),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[],
+                zero_initialize_workgroup_memory: qwen_checked(),
+            },
+            cache: c.pipeline_cache.as_ref(),
+        })
+    };
+    let p = LoopPipes {
+        copy: pipe("q4t_loop_copy"),
+        down: pipe("q4t_loop_down"),
+        up: pipe("q4t_loop_up"),
+        entry: pipe("q4t_loop_entry"),
+        mix: pipe("q4t_loop_mix"),
+    };
+    let ev = pollster::block_on(sv.pop());
+    let ei = pollster::block_on(si.pop());
+    if let Some(e) = ev.or(ei) {
+        tracing::warn!("qwen4 loop kernels rejected: {e}");
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        return None;
+    }
+    Some(p)
+}
+
+/// The loop's pipelines on this context, built at the first looped stack.
+fn loop_pipes<'a>(c: &Ctx, p: &'a Pipes) -> Option<&'a LoopPipes> {
+    p.loop_k.get_or_init(|| build_loop_pipes(c)).as_ref()
+}
+
 pub(crate) struct Pipes {
     group_rmsnorm: wgpu::ComputePipeline,
     f16_matvec: wgpu::ComputePipeline,
@@ -6376,6 +6631,8 @@ pub(crate) struct Pipes {
     /// of one input as one dispatch, the GDN conv riding on the qkv rows;
     /// None without 32-lane subgroups, on rejection, or with `CMF_QWEN_FUSE_MV=0`.
     q82sgm: Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>,
+    /// The loop's hook kernels (`loop_pipes`): empty until a looped stack asks.
+    loop_k: std::sync::OnceLock<Option<LoopPipes>>,
 }
 
 impl Pipes {
@@ -7151,6 +7408,7 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         q82sg: build_sg_auto(c, &sgm, "q4_q82_sg", "CMF_QWEN_Q82SG", opts()),
         q82sg1: build_sg_auto(c, &sgm, "q4_q82_sg1", "CMF_QWEN_Q82SG1", opts()),
         q82sgm: build_sgm(c),
+        loop_k: std::sync::OnceLock::new(),
     })
 }
 
@@ -7631,6 +7889,10 @@ pub(crate) struct Dev {
     /// the caches. Nothing reads a fill row's state after the layer, so the MoE half would
     /// be work for nobody.
     pub(crate) cache_only: bool,
+    /// The stack layer each device slot runs (`phys`); empty: the slot's own index.
+    phys: Vec<usize>,
+    /// A looped stack's rows and adapter planes (`set_loop`); None: a stock stack.
+    looped: Option<LoopDev>,
 }
 
 /// Indirect-argument slots per layer row (16 bytes each).
@@ -8485,6 +8747,8 @@ impl Dev {
             masked: false,
             lat: Vec::new(),
             cache_only: false,
+            phys: Vec::new(),
+            looped: None,
         })
     }
 
@@ -8725,6 +8989,335 @@ impl Dev {
         }
         true
     }
+}
+
+/// One low-rank module of the loop adapter on the card, its planes as the sidecar stores
+/// them (f32, row-major): the norm weights of its inputs, `a` `[rank, in]`, `b` `[hh, rank]`.
+struct LoopModule {
+    norm: wgpu::Buffer,
+    a: wgpu::Buffer,
+    b: wgpu::Buffer,
+    rank: usize,
+}
+
+/// A looped stack's own device state (`Dev::set_loop`): the token rows its hooks keep from
+/// one frame of a token to a later one, their scratch, and the adapter's planes.
+struct LoopDev {
+    /// `[TROWS][2 * hh]`: a row's exit of the previous pass, then its anchor. Written by the
+    /// hooks of the forward that reads them, so nothing of it outlives a forward.
+    sa: wgpu::Buffer,
+    /// `[TROWS][2 * hh]`: the normalized exit then the normalized anchor (the entry's
+    /// low-rank input); a mixer's normalized message in the first half.
+    cat: wgpu::Buffer,
+    /// `[TROWS][low_stride]`: the low-rank map's middle.
+    low: wgpu::Buffer,
+    low_stride: usize,
+    /// `[TROWS][hh]`: the low-rank term.
+    delta: wgpu::Buffer,
+    /// The entry: its norm weights are `[norm_s; norm_a]`, the order `a` reads its input in.
+    entry: LoopModule,
+    mixers: Vec<LoopModule>,
+    /// Per extra pass (`pass - 1`): the entry's `[tanh gs; tanh gm]` and every mixer's
+    /// `[tanh g; tanh dk]`. None: both gates of the module are exactly zero, and it hands
+    /// its input back untouched (`qwen4_loop::entry`, `mix`).
+    gates: Vec<(Option<wgpu::Buffer>, Vec<Option<wgpu::Buffer>>)>,
+}
+
+impl Dev {
+    /// The stack layer device slot `li` runs: `li` itself in a stock stack, the unrolled
+    /// stack's map under a loop (`set_loop`). What a frame keeps by slot (recurrent state,
+    /// caches, snapshots, bind groups, argument rows, the route table) is indexed by `li`;
+    /// what belongs to the layer's weights (latent experts, tubes, the calibration capture)
+    /// by this.
+    fn phys(&self, li: usize) -> usize {
+        self.phys.get(li).copied().unwrap_or(li)
+    }
+
+    /// Bytes of the looped stack's rows, scratch and adapter planes for this geometry:
+    /// what `set_loop` allocates, for the budget that is drawn up before it.
+    pub(crate) fn loop_bytes(g: &Geom, a: &crate::qwen4_loop::LoopAdapter) -> u64 {
+        // one pass has no act between frames: `set_loop` then keeps the map alone
+        if a.passes() < 2 {
+            return 0;
+        }
+        let hh = (g.hc * g.hidden) as u64;
+        let (ew, n_mix) = (a.entry_w(), a.mixer_layers().len());
+        let mrank = if n_mix == 0 { 0 } else { a.mixer_w(0).rank };
+        let rank = ew.rank.max(mrank).max(1) as u64;
+        let rows = TROWS as u64 * (5 * hh + rank) * 4;
+        let entry = (2 * hh + ew.rank as u64 * 3 * hh) * 4;
+        let mixers = n_mix as u64 * (hh + mrank as u64 * 2 * hh) * 4;
+        let live = |p: usize| u64::from(!a.entry_idle(p)) + (0..n_mix).filter(|&m| !a.mix_idle(p, m)).count() as u64;
+        let gates = (1..a.passes()).map(live).sum::<u64>() * 2 * hh * 4;
+        rows + entry + mixers + gates
+    }
+
+    /// Lay a looped stack out over this device state, which was made with one layer per
+    /// slot of `slots` (`LoopAdapter::device_slots`): the slot-to-layer map, and when the
+    /// loop acts between frames (more than one pass) its rows and the adapter's planes.
+    /// False when the kernels do not build or the shapes disagree; the state is then not a
+    /// looped one and the caller keeps the stack off the card.
+    pub(crate) fn set_loop(&mut self, g: &Geom, a: &crate::qwen4_loop::LoopAdapter, slots: &[crate::qwen4_loop::DevSlot]) -> bool {
+        let Some(c) = ctx() else { return false };
+        let Some(p) = pipes(c) else { return false };
+        let hh = g.hc * g.hidden;
+        let ew = a.entry_w();
+        if slots.len() != self.layers.len() || hh != self.hh || ew.norm_a.len() != hh || ew.a.len() != ew.rank * 2 * hh {
+            return false;
+        }
+        self.phys = slots.iter().map(|s| s.phys).collect();
+        self.binds.borrow_mut().clear();
+        self.looped = None;
+        if !slots.iter().any(|s| s.acts()) {
+            return true;
+        }
+        if loop_pipes(c, p).is_none() {
+            return false;
+        }
+        let plane = |label: &str, data: &[f32]| {
+            c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+        let pair = |label: &str, x: &[f32], y: &[f32]| {
+            let mut v = Vec::with_capacity(x.len() + y.len());
+            v.extend_from_slice(x);
+            v.extend_from_slice(y);
+            plane(label, &v)
+        };
+        let n_mix = a.mixer_layers().len();
+        let mixers: Vec<LoopModule> = (0..n_mix)
+            .map(|m| {
+                let w = a.mixer_w(m);
+                LoopModule { norm: plane("qwen4-loop-mix-norm", w.norm), a: plane("qwen4-loop-mix-a", w.a), b: plane("qwen4-loop-mix-b", w.b), rank: w.rank }
+            })
+            .collect();
+        let low_stride = ew.rank.max(mixers.iter().map(|m| m.rank).max().unwrap_or(0)).max(1);
+        let gates = (1..a.passes())
+            .map(|p| {
+                let ps = a.pass(p);
+                let entry = (!a.entry_idle(p)).then(|| pair("qwen4-loop-entry-gates", &ps.gs.tanh, &ps.gm.tanh));
+                let mix = (0..n_mix).map(|m| (!a.mix_idle(p, m)).then(|| pair("qwen4-loop-mix-gates", &ps.g[m].tanh, &ps.dk[m].tanh))).collect();
+                (entry, mix)
+            })
+            .collect();
+        self.looped = Some(LoopDev {
+            sa: storage_buf(c, "qwen4-loop-sa", (TROWS * 2 * hh * 4) as u64),
+            cat: storage_buf(c, "qwen4-loop-cat", (TROWS * 2 * hh * 4) as u64),
+            low: storage_buf(c, "qwen4-loop-low", (TROWS * low_stride * 4) as u64),
+            low_stride,
+            delta: storage_buf(c, "qwen4-loop-delta", (TROWS * hh * 4) as u64),
+            entry: LoopModule { norm: pair("qwen4-loop-entry-norm", ew.norm_s, ew.norm_a), a: plane("qwen4-loop-entry-a", ew.a), b: plane("qwen4-loop-entry-b", ew.b), rank: ew.rank },
+            mixers,
+            gates,
+        });
+        true
+    }
+
+    /// Bytes of the per-slot state `new` allocates for `kinds`: a GDN layer's conv ring and
+    /// recurrent state, an attention layer's caches at their first capacity (4096 positions;
+    /// they double as the sequence grows), a PLE layer's history. What every extra slot of an
+    /// unrolled looped stack adds to the card before a token runs.
+    pub(crate) fn state_bytes(g: &Geom, kinds: &[(bool, bool)]) -> u64 {
+        const CAP: usize = 4096;
+        let ple_cap = ((g.ple_kernel.max(1) - 1) * g.ple_dilation).max(1);
+        kinds
+            .iter()
+            .map(|&(is_gdn, has_ple)| {
+                let own = if is_gdn {
+                    let cdim = 2 * g.gdn.nk * g.gdn.dk + g.gdn.nv * g.gdn.dv;
+                    (g.gdn.kk.max(1) - 1) * cdim * 4 + g.gdn.nv * g.gdn.dk * g.gdn.dv * 4
+                } else {
+                    2 * g.n_kv_heads * CAP * g.head_dim * 4 + CAP * g.index_dim * 4 + (CAP / g.compress_ratio.max(1)) * g.index_dim * 4
+                };
+                let ple = if has_ple { ple_cap * g.hc * g.hidden * 4 } else { 0 };
+                (own + ple) as u64
+            })
+            .sum()
+    }
+}
+
+/// The loop's acts in front of slot `li`'s layer, over the `nt` rows of the frame, on the
+/// card (`slot` from `LoopAdapter::device_slots`). Every act reads or writes whole hyper
+/// rows, so with `inject_prev` (the frame before of this chain left its MoE output pending)
+/// that output enters the state first, by the frame's own inject launch: the one
+/// `encode_layer` makes in front of a mix that does not take the block into its kernels,
+/// same site and bind group. The caller then encodes the layer with nothing pending. A
+/// chain head's pending block was landed by `encode_pending` already.
+///
+/// In order: the anchor is kept (`sa` behind the exit); the state is kept as the previous
+/// pass's exit and the entry module writes the pass's input (the anchor copied back when
+/// both its gates are zero); a mixer adds the previous exit's low-rank message to the
+/// running state. The exit stays in `sa` for the pass's mixers until the next entry.
+pub(crate) fn encode_loop_hook(
+    enc: &mut wgpu::CommandEncoder,
+    dev: &Dev,
+    g: &Geom,
+    li: usize,
+    slot: crate::qwen4_loop::DevSlot,
+    inject_prev: bool,
+    nt: usize,
+) -> bool {
+    let Some(c) = ctx() else { return false };
+    let Some(p) = pipes(c) else { return false };
+    let (Some(lp), Some(ld)) = (loop_pipes(c, p), dev.looped.as_ref()) else { return false };
+    // the hooks dispatch directly: a gated chain's aborted frame would still run them
+    if nt == 0 || nt > TROWS || dev.gated || !slot.acts() {
+        return false;
+    }
+    // the modules of the slot's pass; pass 0 has none, only the anchor to keep
+    let gates = slot.pass.checked_sub(1).and_then(|i| ld.gates.get(i));
+    if gates.is_none() && (slot.entry || slot.mixer.is_some()) {
+        return false;
+    }
+    let (hc, hidden) = (g.hc, g.hidden);
+    let hh = hc * hidden;
+    let (hs, ss) = (hh as u32, 2 * hh as u32);
+    let eps = crate::qwen4_loop::EPS as f32;
+    let bc = Bc { dev, li, tok: TW + nt, direct: false };
+    let mut pass = begin_pass(enc);
+    loop_inject(c, p, &mut pass, g, dev, inject_prev, nt, bc);
+    if slot.anchor {
+        loop_copy(c, lp, &mut pass, &dev.hyper, (hs, 0), &ld.sa, (ss, hs), hh, nt, bc, 970);
+    }
+    if slot.entry {
+        loop_copy(c, lp, &mut pass, &dev.hyper, (hs, 0), &ld.sa, (ss, 0), hh, nt, bc, 971);
+        match gates.and_then(|(e, _)| e.as_ref()) {
+            // both gates zero: the pass starts from the anchor itself
+            None => loop_copy(c, lp, &mut pass, &ld.sa, (ss, hs), &dev.hyper, (hs, 0), hh, nt, bc, 972),
+            Some(gb) => {
+                // [exit; anchor] under [norm_s; norm_a]: the low-rank map's input, the exit first
+                gn_t(c, p, &mut pass, &ld.sa, ss, &ld.entry.norm, &ld.cat, ss, 2 * hc, hidden, eps, nt, bc, 973);
+                loop_low_rank(c, lp, &mut pass, ld, &ld.entry, 2 * hh, hh, nt, bc, 974);
+                dispatch(
+                    c,
+                    &mut pass,
+                    &lp.entry,
+                    bc,
+                    976,
+                    "qwen4-loop-entry",
+                    || {
+                        vec![
+                            dev.hyper.clone(),
+                            ld.sa.clone(),
+                            ld.cat.clone(),
+                            ld.delta.clone(),
+                            gb.clone(),
+                            uniform_u32x8(c, [hc as u32, hidden as u32, eps.to_bits(), hs, ss, ss, hs, 0]),
+                        ]
+                    },
+                    (hc as u32, nt as u32, 1),
+                );
+            }
+        }
+    }
+    if let Some(m) = slot.mixer {
+        let (Some(md), Some(gb)) = (ld.mixers.get(m), gates.and_then(|(_, mg)| mg.get(m)).and_then(Option::as_ref)) else {
+            return false;
+        };
+        // the message: the previous pass's exit under the mixer's norm
+        gn_t(c, p, &mut pass, &ld.sa, ss, &md.norm, &ld.cat, ss, hc, hidden, eps, nt, bc, 977);
+        loop_low_rank(c, lp, &mut pass, ld, md, hh, hh, nt, bc, 978);
+        dispatch(
+            c,
+            &mut pass,
+            &lp.mix,
+            bc,
+            980,
+            "qwen4-loop-mix",
+            || {
+                vec![
+                    dev.hyper.clone(),
+                    ld.delta.clone(),
+                    gb.clone(),
+                    uniform_u32x8(c, [hc as u32, hidden as u32, eps.to_bits(), hs, hs, 0, 0, 0]),
+                ]
+            },
+            (hc as u32, nt as u32, 1),
+        );
+    }
+    drop(pass);
+    true
+}
+
+/// The pending MoE output of the frame before into the hyper rows, in front of a hook.
+#[allow(clippy::too_many_arguments)]
+fn loop_inject(c: &Ctx, p: &Pipes, pass: &mut wgpu::ComputePass<'_>, g: &Geom, dev: &Dev, inject_prev: bool, nt: usize, bc: Bc) {
+    if !inject_prev {
+        return;
+    }
+    let mo = tbuf(c, T_MO, g.hidden * 4, true);
+    let inj_mlp = tbuf(c, T_INJ_MLP, g.hc * 4, true);
+    let pre = PreInject { blk: &mo, bs: es(g.hidden * 4), gate: &inj_mlp, gs: es(g.hc * 4), step: 2 };
+    inject_pre(c, p, pass, g, &dev.hyper, &pre, nt, bc);
+}
+
+/// `n` floats of every token row from `src` to `dst`, each given as (row stride, offset in
+/// the row), in floats.
+#[allow(clippy::too_many_arguments)]
+fn loop_copy(
+    c: &Ctx,
+    lp: &LoopPipes,
+    pass: &mut wgpu::ComputePass<'_>,
+    src: &wgpu::Buffer,
+    (ss, soff): (u32, u32),
+    dst: &wgpu::Buffer,
+    (ds, doff): (u32, u32),
+    n: usize,
+    nt: usize,
+    bc: Bc,
+    step: u16,
+) {
+    dispatch(
+        c,
+        pass,
+        &lp.copy,
+        bc,
+        step,
+        "qwen4-loop-copy",
+        || vec![src.clone(), dst.clone(), uniform_u32x8(c, [n as u32, ss, soff, ds, doff, 0, 0, 0])],
+        ((n as u32).div_ceil(256), nt as u32, 1),
+    );
+}
+
+/// A module's low-rank map over the frame's rows: `delta = B (A cat[..cols])`, at the bind
+/// sites `step` (down) and `step + 1` (up).
+#[allow(clippy::too_many_arguments)]
+fn loop_low_rank(
+    c: &Ctx,
+    lp: &LoopPipes,
+    pass: &mut wgpu::ComputePass<'_>,
+    ld: &LoopDev,
+    md: &LoopModule,
+    cols: usize,
+    hh: usize,
+    nt: usize,
+    bc: Bc,
+    step: u16,
+) {
+    let (xs, ls) = (2 * hh as u32, ld.low_stride as u32);
+    dispatch(
+        c,
+        pass,
+        &lp.down,
+        bc,
+        step,
+        "qwen4-loop-down",
+        || vec![md.a.clone(), ld.cat.clone(), ld.low.clone(), uniform_u32x4(c, [cols as u32, xs, ls, 0])],
+        (md.rank as u32, nt as u32, 1),
+    );
+    dispatch(
+        c,
+        pass,
+        &lp.up,
+        bc,
+        step + 1,
+        "qwen4-loop-up",
+        || vec![md.b.clone(), ld.low.clone(), ld.delta.clone(), uniform_u32x4(c, [hh as u32, md.rank as u32, ls, hh as u32])],
+        ((hh as u32).div_ceil(256), nt as u32, 1),
+    );
 }
 
 // ── small encoders ──
@@ -11551,7 +12144,7 @@ pub(crate) fn encode_layer(
         dev.forget_layer(li);
     }
     // a latent layer (Edge0) runs its own MoE stage: no expert arena
-    let latent_here = dev.lat.get(li).is_some_and(Option::is_some);
+    let latent_here = dev.lat.get(dev.phys(li)).is_some_and(Option::is_some);
     let global = c.dsv4_global_moe.lock().unwrap().get(&uid).cloned();
     let arena_parts = if latent_here {
         None
@@ -13294,7 +13887,7 @@ pub(crate) fn encode_layer(
         )?;
     }
     ts_pass(&mut pass, 5);
-    if let Some(Some(lt)) = d.lat.get(li) {
+    if let Some(Some(lt)) = d.lat.get(d.phys(li)) {
         if !skip("experts") {
             lat::encode(c, p, &mut pass, bc, model, lt, hidden, &x2, hs, &mo, nt)?;
         }
@@ -13361,7 +13954,7 @@ pub(crate) fn encode_layer(
             let tail_ok = nt <= TMAX
                 && blocked_experts(g, global.segments)
                 && p.tail_kernels(g)
-                && d.tubes.get(li).and_then(Option::as_ref).is_none();
+                && d.tubes.get(d.phys(li)).and_then(Option::as_ref).is_none();
             if tail_ok { route_tail_milli() } else { 0 }
         } else {
             mask_tau_milli()
@@ -13401,7 +13994,7 @@ pub(crate) fn encode_layer(
         );
     }
     ts_pass(&mut pass, 6);
-    capture_rows(c, &mut pass, li, nt, &x2, hs, &logits, es(g.n_experts * 4), hidden, g.n_experts);
+    capture_rows(c, &mut pass, d.phys(li), nt, &x2, hs, &logits, es(g.n_experts * 4), hidden, g.n_experts);
     if !skip("experts") {
         // resident experts straight from the global arena, every token in
         // one dispatch (the kernels take the token as their batch index)
@@ -13813,7 +14406,7 @@ pub(crate) fn encode_layer(
         }
     }
     // the winners' hot neurons: their tubes against the MoE input, into the output
-    if let (Some(tb), Some(act)) = (d.tubes.get(li).and_then(Option::as_ref), d.tube_act.as_ref()) {
+    if let (Some(tb), Some(act)) = (d.tubes.get(d.phys(li)).and_then(Option::as_ref), d.tube_act.as_ref()) {
         if !skip("experts") {
             let (hidden32, h32, k32, e32) = (hidden as u32, tb.h as u32, g.top_k as u32, g.n_experts as u32);
             let tu = uniform_u32x16(
@@ -13845,7 +14438,7 @@ pub(crate) fn encode_layer(
         }
     }
     // the shared expert's tube (the whole expert at eight bits), with the route's σ
-    if let (Some(tb), Some(act)) = (d.tubes_shared.get(li).and_then(Option::as_ref), d.tube_act_s.as_ref()) {
+    if let (Some(tb), Some(act)) = (d.tubes_shared.get(d.phys(li)).and_then(Option::as_ref), d.tube_act_s.as_ref()) {
         if !skip("experts") {
             let (hidden32, h32, k32) = (hidden as u32, tb.h as u32, g.top_k as u32);
             let tu = uniform_u32x16(
@@ -15725,6 +16318,28 @@ pub(crate) fn new_encoder(label: &'static str) -> Option<wgpu::CommandEncoder> {
 
 #[cfg(test)]
 mod shader_tests {
+    /// The loop's module as the device builds it (`build_loop_pipes`): its own source,
+    /// every entry point the pipelines name. No subgroup operation and no workgroup table
+    /// above three rows of 256 floats: what Metal takes through wgpu.
+    #[test]
+    fn qwen4_loop_module_validates() {
+        let src = super::QWEN4_LOOP_WGSL;
+        let module = wgpu::naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("qwen4 loop WGSL must parse: {}", e.emit_to_string(src)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("qwen4 loop WGSL must validate: {}", e.emit_to_string(src)));
+        for ep in ["q4t_loop_copy", "q4t_loop_down", "q4t_loop_up", "q4t_loop_entry", "q4t_loop_mix"] {
+            assert!(module.entry_points.iter().any(|e| e.name == ep), "entry point {ep}");
+        }
+        assert!(!src.contains("subgroup"), "the loop's kernels stay off subgroup operations");
+        let shared: usize = src.matches("var<workgroup>").count();
+        assert_eq!(shared, 6, "one 1 KiB table a sum: the count the 32 KiB bound was drawn for");
+    }
+
     /// The module the device path compiles: both sources, every entry
     /// point the pipelines name.
     /// The subgroup module as the device builds it (the qwen4 sources first).
@@ -17575,5 +18190,223 @@ mod frame_tests {
             Dev::snap_bytes(&g, &kinds, 8),
             2 * Dev::snap_bytes(&g, &kinds, 4)
         );
+    }
+}
+
+/// The loop's hooks (`encode_loop_hook`) against the host modules they stand for
+/// (`qwen4_loop::entry`, `mix`), on the device the runtime uses.
+#[cfg(test)]
+mod qwen4_loop_hook_tests {
+    use super::hc3_device_tests::{POISON, rel};
+    use super::*;
+    use crate::qwen4_loop::{DevSlot, KvPolicy, LoopAdapter, testkit};
+
+    const HC: usize = 2;
+    /// Not a multiple of the workgroup's 256 lanes: the lane strides and the tail both run.
+    const HIDDEN: usize = 320;
+    const HH: usize = HC * HIDDEN;
+    const LAYERS: usize = 4;
+    const RANK: usize = 5;
+
+    fn geom() -> Geom {
+        Geom {
+            hidden: HIDDEN,
+            hc: HC,
+            eps: 1e-6,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 16,
+            rotary_dim: 8,
+            index_heads: 1,
+            index_dim: 16,
+            index_budget: 64,
+            compress_ratio: 4,
+            gdn: GdnGeom { nv: 2, nk: 1, dk: 8, dv: 8, kk: 2 },
+            ple_kernel: 1,
+            ple_dilation: 1,
+            top_k: 2,
+            n_experts: 4,
+            inter: 32,
+            gu_q2: false,
+        }
+    }
+
+    /// Core 1..3 of a four-layer stack with one mixer in front of layer 2.
+    fn adapter(passes: usize, gates: f32) -> LoopAdapter {
+        testkit::adapter(testkit::record(HC, HIDDEN, (1, 3), &[2], RANK), passes, KvPolicy::PerLoop, gates, 0x100B_0001)
+    }
+
+    /// A device state with a slot for every visit of `a`'s unrolled stack, the loop laid
+    /// over it. None where no device (or no kernel) is up: the test is skipped.
+    fn looped_dev(a: &LoopAdapter) -> Option<(&'static Ctx, Dev, Geom, Vec<DevSlot>)> {
+        let Some(c) = ctx() else {
+            eprintln!("no wgpu device: skipped");
+            return None;
+        };
+        let g = geom();
+        let slots = a.device_slots(LAYERS);
+        let Some(mut dev) = Dev::new(0x100B, &g, &vec![(true, false); slots.len()]) else {
+            eprintln!("qwen4 kernels unavailable on this adapter: skipped");
+            return None;
+        };
+        assert!(dev.set_loop(&g, a, &slots), "the loop's kernels and rows");
+        Some((c, dev, g, slots))
+    }
+
+    fn rows(seed: u64, nt: usize) -> Vec<f32> {
+        testkit::Rng(seed).vec(nt * HH, 1.5)
+    }
+
+    /// `rows` into the hyper state, the row after them poisoned.
+    fn put(c: &Ctx, dev: &Dev, rows: &[f32]) {
+        c.queue.write_buffer(&dev.hyper, 0, bytemuck::cast_slice(rows));
+        if rows.len() < TROWS * HH {
+            c.queue.write_buffer(&dev.hyper, (rows.len() * 4) as u64, bytemuck::cast_slice(&[POISON; HH]));
+        }
+    }
+
+    /// The hyper rows of the frame, and that the row behind them was left alone.
+    fn get(c: &Ctx, dev: &Dev, nt: usize) -> Vec<f32> {
+        let n = nt * HH + if nt < TROWS { HH } else { 0 };
+        let mut v = train_ops::download(c, &dev.hyper, n).expect("hyper rows");
+        if nt < TROWS {
+            assert!(v[nt * HH..].iter().all(|&x| x == POISON), "a row past the frame's {nt} was written");
+            v.truncate(nt * HH);
+        }
+        v
+    }
+
+    fn hook(c: &Ctx, dev: &Dev, g: &Geom, li: usize, slot: DevSlot, inject_prev: bool, nt: usize) -> bool {
+        let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("t-loop-hook") });
+        let ok = encode_loop_hook(&mut enc, dev, g, li, slot, inject_prev, nt);
+        submit(c, enc.finish());
+        ok
+    }
+
+    fn host_entry(a: &LoopAdapter, p: usize, anchor: &[f32], exit: &[f32]) -> Vec<f32> {
+        let mut out = vec![0f32; anchor.len()];
+        for ((o, an), ex) in out.chunks_exact_mut(HH).zip(anchor.chunks_exact(HH)).zip(exit.chunks_exact(HH)) {
+            a.entry(p, an, ex, o);
+        }
+        out
+    }
+
+    fn host_mix(a: &LoopAdapter, p: usize, exit: &[f32], x: &[f32]) -> Vec<f32> {
+        let mut out = x.to_vec();
+        for (o, ex) in out.chunks_exact_mut(HH).zip(exit.chunks_exact(HH)) {
+            a.mix(p, 0, ex, o);
+        }
+        out
+    }
+
+    /// The device sums in f32 where the host modules carry f64: what separates the two.
+    const TOL: f32 = 2e-5;
+
+    /// One, five and 64 rows through the anchor, both extra passes' entries and their
+    /// mixers: the rows the hooks keep (anchor, exit) and the rows they write.
+    #[test]
+    fn qwen4_loop_hooks_match_host() {
+        let _gpu_env = crate::gpu::test_gpu_env("wgpu");
+        let a = adapter(3, 0.3);
+        let Some((c, dev, g, slots)) = looped_dev(&a) else { return };
+        // L0 | L1 (anchor) L2 | entry L1, mix L2 | entry L1, mix L2 | L3
+        assert_eq!(slots.len(), 8);
+        assert!(slots[1].anchor && slots[3].entry && slots[4].mixer == Some(0) && slots[5].entry && slots[6].mixer == Some(0));
+        assert!(!slots[0].acts() && !slots[2].acts() && !slots[7].acts());
+        let mut worst = 0f32;
+        for (k, nt) in [1usize, 5, 64].into_iter().enumerate() {
+            let seed = 0x5EED_0000 + 16 * k as u64;
+            let anchor = rows(seed, nt);
+            put(c, &dev, &anchor);
+            assert!(hook(c, &dev, &g, 1, slots[1], false, nt));
+            assert_eq!(get(c, &dev, nt), anchor, "keeping the anchor leaves the state as it is ({nt} rows)");
+            for pass in 1..3 {
+                let (entry_at, mix_at) = (1 + 2 * pass, 2 + 2 * pass);
+                let exit = rows(seed + 2 * pass as u64, nt);
+                put(c, &dev, &exit);
+                assert!(hook(c, &dev, &g, entry_at, slots[entry_at], false, nt));
+                let (got, want) = (get(c, &dev, nt), host_entry(&a, pass, &anchor, &exit));
+                let d = rel(&got, &want, nt, HH, HH);
+                assert!(d <= TOL, "entry of pass {pass}, {nt} rows: {d}");
+                worst = worst.max(d);
+                let x = rows(seed + 2 * pass as u64 + 1, nt);
+                put(c, &dev, &x);
+                assert!(hook(c, &dev, &g, mix_at, slots[mix_at], false, nt));
+                let (got, want) = (get(c, &dev, nt), host_mix(&a, pass, &exit, &x));
+                let d = rel(&got, &want, nt, HH, HH);
+                assert!(d <= TOL, "mixer of pass {pass}, {nt} rows: {d}");
+                worst = worst.max(d);
+            }
+        }
+        eprintln!("qwen4 loop hooks vs host: worst relative difference {worst:.3e}");
+    }
+
+    /// Zero gates: the entry hands the anchor back bit for bit, and a mixer is no act at
+    /// all (its slot stays a stock frame).
+    #[test]
+    fn qwen4_loop_zero_gate_hooks_keep_the_anchor() {
+        let _gpu_env = crate::gpu::test_gpu_env("wgpu");
+        let a = adapter(2, 0.0);
+        let Some((c, dev, g, slots)) = looped_dev(&a) else { return };
+        // L0 | L1 (anchor) L2 | entry L1, L2 | L3
+        assert_eq!(slots.len(), 6);
+        assert!(slots[3].entry && !slots[4].acts());
+        for nt in [1usize, 5, 64] {
+            let (anchor, exit) = (rows(0xA0 + nt as u64, nt), rows(0xB0 + nt as u64, nt));
+            put(c, &dev, &anchor);
+            assert!(hook(c, &dev, &g, 1, slots[1], false, nt));
+            put(c, &dev, &exit);
+            assert!(hook(c, &dev, &g, 3, slots[3], false, nt));
+            assert_eq!(get(c, &dev, nt), anchor, "{nt} rows");
+            assert!(!hook(c, &dev, &g, 4, slots[4], false, nt), "an idle mixer has no hook");
+        }
+    }
+
+    /// A hook in the middle of a chain: the MoE output the frame before left pending
+    /// enters the state before the anchor is kept and before the entry reads the exit.
+    #[test]
+    fn qwen4_loop_hooks_land_the_pending_block_first() {
+        let _gpu_env = crate::gpu::test_gpu_env("wgpu");
+        let a = adapter(2, 0.3);
+        let Some((c, dev, g, slots)) = looped_dev(&a) else { return };
+        let nt = 5usize;
+        let mut r = testkit::Rng(0xB10C);
+        let (bs, gs) = (es(HIDDEN * 4) as usize, es(HC * 4) as usize);
+        let (blk, gate) = (r.vec(nt * bs, 0.7), r.vec(nt * gs, 2.0));
+        c.queue.write_buffer(&tbuf(c, T_MO, HIDDEN * 4, true), 0, bytemuck::cast_slice(&blk));
+        c.queue.write_buffer(&tbuf(c, T_INJ_MLP, HC * 4, true), 0, bytemuck::cast_slice(&gate));
+        let landed = |x: &[f32]| -> Vec<f32> {
+            let mut out = x.to_vec();
+            for t in 0..nt {
+                for s in 0..HC {
+                    let w = 2.0 / (1.0 + (-gate[t * gs + s] / HC as f32).exp());
+                    for d in 0..HIDDEN {
+                        out[t * HH + s * HIDDEN + d] += w * blk[t * bs + d];
+                    }
+                }
+            }
+            out
+        };
+        // the anchor: the state with the block in it, kept as the card computed it
+        let before = rows(0xC1, nt);
+        put(c, &dev, &before);
+        assert!(hook(c, &dev, &g, 1, slots[1], true, nt));
+        let anchor = get(c, &dev, nt);
+        let d = rel(&anchor, &landed(&before), nt, HH, HH);
+        assert!(d <= 1e-5, "the block in front of the anchor: {d}");
+        // the entry: the exit it reads has the block in it, the anchor is the one kept above
+        let exit = rows(0xC2, nt);
+        put(c, &dev, &exit);
+        assert!(hook(c, &dev, &g, 3, slots[3], true, nt));
+        let (got, want) = (get(c, &dev, nt), host_entry(&a, 1, &anchor, &landed(&exit)));
+        let d = rel(&got, &want, nt, HH, HH);
+        assert!(d <= TOL, "the entry over the landed exit: {d}");
+        // and the mixer of the same pass reads that exit, not the one before the block
+        let x = rows(0xC3, nt);
+        put(c, &dev, &x);
+        assert!(hook(c, &dev, &g, 4, slots[4], false, nt));
+        let (got, want) = (get(c, &dev, nt), host_mix(&a, 1, &landed(&exit), &x));
+        let d = rel(&got, &want, nt, HH, HH);
+        assert!(d <= TOL, "the mixer over the landed exit: {d}");
     }
 }

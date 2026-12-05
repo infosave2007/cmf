@@ -14971,7 +14971,8 @@ impl Pipeline {
             return Some("an O(1) far field");
         }
         // The batch graph runs every layer once a token; a looped Qwen4 stack runs its core T times, and only
-        // its own forward does that (the host path, or the stack's walk on a CUDA card).
+        // its own forward does that (the host path, the stack's walk on a CUDA card, or the unrolled frames of
+        // the wgpu one).
         if self.qwen4_exp.as_ref().is_some_and(|b| crate::qwen4_exp::loop_passes(&b.0) > 1) {
             return Some("a looped stack, scored by its own forward");
         }

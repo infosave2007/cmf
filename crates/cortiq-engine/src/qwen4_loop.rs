@@ -566,9 +566,9 @@ impl LoopAdapter {
 
 /// What a run that is one arm of a pass-count comparison is told about the other arm. One pass is the stock
 /// model, which a build with a device path puts on the card where one is in use; more passes run on the card
-/// only under the CUDA backend and keep to the host path under every other. Off CUDA the two are the same code
-/// only with every op on the host (`CMF_GPU=0` on both runs), and the effect of a second pass is small enough
-/// to be lost in a device-against-host difference.
+/// under the CUDA backend and under the wgpu one with the per-loop cache, and keep to the host path anywhere
+/// else. There the two are the same code only with every op on the host (`CMF_GPU=0` on both runs), and the
+/// effect of a second pass is small enough to be lost in a device-against-host difference.
 ///
 /// `looped`: the run has more than one pass. `stock_arm`: one pass was asked for by name beside an adapter.
 /// `same_path`: both arms take one path: nothing of this run can go to a card, or the backend in use walks the
@@ -598,7 +598,7 @@ fn stock_arm(main: &Path, loops: Option<&str>) -> bool {
 
 /// [`arms_note`] on stderr for the stack loaded from `main`, once a process. The device frames exist only in a
 /// build with the `gpu` feature, and `CMF_GPU=0` (or `off`) keeps such a build on the host. `on_card`: the
-/// backend in use runs a looped stack on the card (`qwen4_exp::loop_on_cuda`).
+/// backend in use runs a looped stack on the card (`qwen4_exp::loop_on_card`).
 pub(crate) fn announce_arms(main: &Path, looped: bool, on_card: bool) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let cards_off = !cfg!(feature = "gpu") || matches!(std::env::var("CMF_GPU").as_deref(), Ok("0" | "off"));
@@ -781,7 +781,7 @@ pub(crate) fn mix(hidden: usize, w: MixW<'_>, g: &Gate, dk: &Gate, m: &[f32], x:
 /// loop's own acts between two layers. Every act but `Layer` reads or writes
 /// the whole hyper state, so a backend that leaves a block's inject for the
 /// next layer's norm launch lands it before the act.
-// the walk and what follows are the device path's (`gpu_cuda::qwen4`), built with `cuda` alone
+// the walk and what follows are the device paths' (`gpu_cuda::qwen4`, the wgpu frames through `device_slots`)
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Visit {
@@ -862,6 +862,77 @@ impl LoopAdapter {
     pub(crate) fn mix_idle(&self, p: usize, m: usize) -> bool {
         let ps = self.pass(p);
         ps.g[m].zero && ps.dk[m].zero
+    }
+}
+
+/// One slot of a looped stack laid out on a device that keeps a layer's
+/// recurrent state, caches and cached launches by the layer's place in the
+/// token's walk: the layers before the core, the core once per pass, the
+/// layers after it. Slot `i` runs stack layer `phys` (its weights, experts,
+/// n-gram rows and routing) on a state of its own, which is the per-loop
+/// cache: pass `p` of a core layer reads and extends what pass `p` of the
+/// earlier tokens left. The flags name what the loop does to the hyper state
+/// before the slot's layer runs, in this order: the anchor is kept, the
+/// previous pass's exit is kept and the entry module writes the pass's input,
+/// a mixer acts on the running state.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DevSlot {
+    /// The stack layer this slot runs.
+    pub(crate) phys: usize,
+    /// The pass of the core the slot belongs to; 0 outside the core.
+    pub(crate) pass: usize,
+    /// The hyper state entering the slot is the token's anchor.
+    pub(crate) anchor: bool,
+    /// The hyper state entering the slot is the exit of pass `pass - 1`,
+    /// and the slot's layer reads the entry module's output for `pass`.
+    pub(crate) entry: bool,
+    /// The mixer (its ordinal) that acts before the slot's layer. A mixer
+    /// whose gates are all zero leaves the state as it is and is not named:
+    /// the slot is then a stock visit of its layer.
+    pub(crate) mixer: Option<usize>,
+}
+
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+impl DevSlot {
+    /// Whether the loop reads or writes the hyper state before the slot's
+    /// layer: the block the layer before left pending has to be in the
+    /// state by then.
+    pub(crate) fn acts(&self) -> bool {
+        self.anchor || self.entry || self.mixer.is_some()
+    }
+}
+
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+impl LoopAdapter {
+    /// The device slots of a stack of `n_layers` layers under this adapter:
+    /// the layer visits of [`LoopAdapter::schedule`] in its order, each with
+    /// the acts the walk puts in front of it. An exit needs no act of its
+    /// own: the state after the core's last layer of a pass is what the next
+    /// pass's entry slot finds, and nothing reads the last pass's exit.
+    pub(crate) fn device_slots(&self, n_layers: usize) -> Vec<DevSlot> {
+        let mut slots = Vec::with_capacity(n_layers + (self.passes - 1) * (self.rec.core_end - self.rec.core_start));
+        let (mut anchor, mut entry, mut mixer) = (false, false, None);
+        for v in self.schedule(0, n_layers) {
+            match v {
+                // one pass has no extra pass to start from the anchor
+                Visit::Anchor => anchor = self.passes > 1,
+                Visit::Exit { .. } => {}
+                Visit::Entry { .. } => entry = true,
+                Visit::Mix { pass, mixer: m, .. } => mixer = (!self.mix_idle(pass, m)).then_some(m),
+                Visit::Layer { li, pass } => {
+                    slots.push(DevSlot { phys: li, pass, anchor, entry, mixer });
+                    (anchor, entry, mixer) = (false, false, None);
+                }
+            }
+        }
+        slots
+    }
+
+    /// State slots a device stack holds beyond the stock one: the core's
+    /// layers once per extra pass.
+    pub(crate) fn extra_slots(&self) -> usize {
+        (self.passes - 1) * (self.rec.core_end - self.rec.core_start)
     }
 }
 
@@ -1664,6 +1735,79 @@ mod walk_tests {
         assert!((1..3).all(|p| zero.entry_idle(p) && zero.mix_idle(p, 0)));
         let live = looped(3, KvPolicy::PerLoop, 0.1);
         assert!((1..3).all(|p| !live.entry_idle(p) && !live.mix_idle(p, 0)));
+    }
+
+    #[test]
+    fn device_slots_of_three_passes() {
+        let slot = |phys: usize, pass: usize| DevSlot { phys, pass, anchor: false, entry: false, mixer: None };
+        let a = looped(3, KvPolicy::PerLoop, 0.1);
+        let want = vec![
+            slot(0, 0),
+            slot(1, 0),
+            DevSlot { anchor: true, ..slot(2, 0) },
+            slot(3, 0),
+            slot(4, 0),
+            DevSlot { entry: true, ..slot(2, 1) },
+            DevSlot { mixer: Some(0), ..slot(3, 1) },
+            slot(4, 1),
+            DevSlot { entry: true, ..slot(2, 2) },
+            DevSlot { mixer: Some(0), ..slot(3, 2) },
+            slot(4, 2),
+            slot(5, 0),
+        ];
+        assert_eq!(a.device_slots(6), want);
+        assert_eq!(a.extra_slots(), 6);
+    }
+
+    #[test]
+    fn device_slots_are_the_unrolled_stack() {
+        // six layers, the core 2..5 (three layers), the mixer before layer 3
+        let (n, cs, nc) = (6usize, 2usize, 3usize);
+        for passes in 1..=5 {
+            let a = looped(passes, KvPolicy::PerLoop, 0.1);
+            let slots = a.device_slots(n);
+            assert_eq!(slots.len(), n + (passes - 1) * nc, "T={passes}");
+            assert_eq!(a.extra_slots(), (passes - 1) * nc);
+            for (d, s) in slots.iter().enumerate() {
+                // prelude, the core pass after pass, coda
+                let (phys, pass) = if d < cs {
+                    (d, 0)
+                } else if d < cs + passes * nc {
+                    (cs + (d - cs) % nc, (d - cs) / nc)
+                } else {
+                    (d - (passes - 1) * nc, 0)
+                };
+                assert_eq!((s.phys, s.pass), (phys, pass), "T={passes} slot {d}");
+                // the anchor is kept where the core starts, when an extra pass will read it
+                assert_eq!(s.anchor, passes > 1 && d == cs, "T={passes} slot {d}");
+                // every extra pass enters at the core's first layer, its mixer acts before layer 3
+                assert_eq!(s.entry, pass > 0 && phys == cs, "T={passes} slot {d}");
+                assert_eq!(s.mixer, (pass > 0 && phys == 3).then_some(0), "T={passes} slot {d}");
+                assert_eq!(s.acts(), s.anchor || s.entry || s.mixer.is_some());
+            }
+            // every layer once, a core layer once a pass, in stack order within a pass
+            for li in 0..n {
+                let visits = slots.iter().filter(|s| s.phys == li).count();
+                assert_eq!(visits, if (cs..cs + nc).contains(&li) { passes } else { 1 }, "T={passes} layer {li}");
+            }
+        }
+        // one pass: the stock stack, slot by slot, with no act
+        let one = looped(1, KvPolicy::PerLoop, 0.1).device_slots(n);
+        assert!(one.iter().enumerate().all(|(d, s)| s.phys == d && s.pass == 0 && !s.acts()));
+    }
+
+    #[test]
+    fn device_slots_leave_idle_mixers_out() {
+        // all gates zero: a mixer leaves the state as it is, so its slot is a stock visit; the entry still has
+        // to hand the anchor back, and the anchor is still kept for it
+        let zero = looped(3, KvPolicy::PerLoop, 0.0).device_slots(6);
+        assert!(zero.iter().all(|s| s.mixer.is_none()));
+        assert_eq!(zero.iter().filter(|s| s.entry).count(), 2);
+        assert_eq!(zero.iter().filter(|s| s.anchor).count(), 1);
+        // the slots are the walk's, whatever the cache policy keeps of a pass
+        let live = looped(3, KvPolicy::PerLoop, 0.1).device_slots(6);
+        assert_eq!(looped(3, KvPolicy::LastLoop, 0.1).device_slots(6), live);
+        assert_eq!(live.iter().filter(|s| s.mixer.is_some()).count(), 2);
     }
 
     #[test]
