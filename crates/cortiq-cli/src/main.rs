@@ -319,17 +319,17 @@ struct Cli {
     /// N passes of its middle layers. More passes reason better and cost more.
     /// Qwen4-35B-A3B with a loop sidecar (`<model>.loop.cmf`, written by
     /// `convert --loop-sidecar`): N passes of its core layers; without the flag
-    /// the sidecar's own count, 1 = the plain model. More than one pass runs on
-    /// a CUDA card; with any other device backend it runs on the host path while
-    /// one pass stays on the card: there, to compare pass counts on the same
-    /// code, run each of them (1 included) with CMF_GPU=0.
+    /// the sidecar's own count, 1 = the plain model. The passes run on a CUDA
+    /// card or on a wgpu card (Vulkan, Metal, DX12; the `per_loop` cache), and on
+    /// the host path otherwise.
     #[arg(long, global = true, value_name = "N|auto")]
     loops: Option<String>,
     /// Looped models (Dory): `per_loop` keeps a KV cache per pass, `last_loop`
     /// one per recurrent layer, so its memory does not grow with `--loops`.
     /// Qwen4 loop sidecar: `per_loop` (default) keeps the state of the core
     /// layers per pass, as the adapter was trained; `last_loop` keeps one: every
-    /// pass of a token starts from the state before that token, its last is kept.
+    /// pass of a token starts from the state before that token, its last is kept
+    /// (a CUDA card or the host path).
     #[arg(long = "kv-cache", global = true, value_name = "MODE")]
     kv_cache: Option<String>,
     /// Looped models (Dory): the full-attention layers read and keep only the last
