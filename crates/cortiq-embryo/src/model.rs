@@ -1674,6 +1674,9 @@ mod gpu {
         pub g: GBuf,
         pub m: GBuf,
         pub v: GBuf,
+        /// [`EmbryoGpu::new_score`]: forward-only, `g` / `m` / `v` hold one
+        /// element; every gradient or optimizer entry point refuses it.
+        pub score_only: bool,
         pub pow: GBuf,
         /// Decay table for the optional one-head correction lane.
         pub gdn_pow: GBuf,
@@ -1793,7 +1796,7 @@ mod gpu {
 
     impl EmbryoGpu {
         pub fn new(cfg: EmbryoCfg, b: usize, t: usize, params: &[f32]) -> Option<EmbryoGpu> {
-            Self::new_with_moe_capacity(cfg, b, t, params, false, false)
+            Self::new_with_moe_capacity(cfg, b, t, params, false, false, false)
         }
 
         /// `new` / `new_eval_dropless` with the carry-over state allocated
@@ -1805,7 +1808,7 @@ mod gpu {
             params: &[f32],
             dropless_eval: bool,
         ) -> Option<EmbryoGpu> {
-            Self::new_with_moe_capacity(cfg, b, t, params, dropless_eval, true)
+            Self::new_with_moe_capacity(cfg, b, t, params, dropless_eval, true, false)
         }
 
         /// Evaluation-only constructor with enough resident expert capacity
@@ -1818,7 +1821,23 @@ mod gpu {
             t: usize,
             params: &[f32],
         ) -> Option<EmbryoGpu> {
-            Self::new_with_moe_capacity(cfg, b, t, params, true, false)
+            Self::new_with_moe_capacity(cfg, b, t, params, true, false, false)
+        }
+
+        /// [`Self::new_eval_dropless`] for scoring only (`cortiq-embryo
+        /// loglik`): no gradient and no optimizer moments on the device, three
+        /// arena-sized buffers fewer (4.1 GB on a 340M model), so a scorer
+        /// fits a 12 GB card next to its activations.
+        pub fn new_score(cfg: EmbryoCfg, b: usize, t: usize, params: &[f32]) -> Option<EmbryoGpu> {
+            Self::new_with_moe_capacity(cfg, b, t, params, true, false, true)
+        }
+
+        /// Gradient and optimizer entry points: a scoring instance has neither.
+        pub(crate) fn train_bufs(&self) {
+            assert!(
+                !self.score_only,
+                "EmbryoGpu::new_score holds no gradients or optimizer moments: build a training instance"
+            );
         }
 
         fn new_with_moe_capacity(
@@ -1828,6 +1847,7 @@ mod gpu {
             params: &[f32],
             dropless_eval: bool,
             carry: bool,
+            score_only: bool,
         ) -> Option<EmbryoGpu> {
             cfg.validate_phase_delta_layer();
             // The resident Vulkan graph deliberately exposes only the fixed
@@ -2295,9 +2315,10 @@ mod gpu {
                 accum_n: std::cell::Cell::new(None),
                 desc_pool: std::cell::RefCell::new(None),
                 p: GBuf::from_slice(c, params),
-                g: z(lay.total),
-                m: z(lay.total),
-                v: z(lay.total),
+                g: z(if score_only { 1 } else { lay.total }),
+                m: z(if score_only { 1 } else { lay.total }),
+                v: z(if score_only { 1 } else { lay.total }),
+                score_only,
                 pow,
                 gdn_pow,
                 gdn_lane_count,
@@ -6428,6 +6449,7 @@ mod gpu {
         /// student's carried state knows nothing at a window's start). Arms
         /// the next `train_step`; returns the teacher's mean CE on the batch.
         pub fn kd_gather(&self, teacher: &EmbryoGpu, tokens: &[u32], targets: &[u32], skip: usize) -> f32 {
+            self.train_bufs();
             let kd = self.kd.as_ref().expect("enable_kd before kd_gather");
             let (m, t, ncl) = (self.b * self.t, self.t, self.cfg.head_clusters);
             let cs = self.cfg.vocab / ncl;
@@ -6969,6 +6991,7 @@ mod gpu {
         /// in `scratch.xft`, and the head's dxf gains the MSE term
         /// (2w/M)·(xf − xft) — two axpby dispatches, no new kernels.
         pub fn encode_fwd_bwd_d(&self, cmd: &Cmd, distill: Option<f32>) -> usize {
+            self.train_bufs();
             cmd.axpby(0.0, &self.g, 0.0, &self.g, self.lay.total);
             self.encode_fwd_bwd_grads(cmd, distill);
             cmd.sumsq(&self.g, self.lay.total, &self.scratch.partial)
@@ -6979,6 +7002,7 @@ mod gpu {
         /// (the GEMMs with β = 1, the norm / conv / GDN / sink / embedding
         /// reductions as sums), which is what gradient accumulation relies on.
         fn encode_fwd_bwd_grads(&self, cmd: &Cmd, distill: Option<f32>) {
+            self.train_bufs();
             let cfg = &self.cfg;
             let (h, m) = (cfg.hidden, self.b * self.t);
             let s = &self.scratch;
@@ -7039,6 +7063,7 @@ mod gpu {
         /// can learn through the frozen trunk.  Callers select the trainable
         /// tail ranges when computing the norm and applying AdamW.
         pub fn encode_fwd_bwd_residual(&self, cmd: &Cmd) {
+            self.train_bufs();
             let cfg = &self.cfg;
             let (h, m) = (cfg.hidden, self.b * self.t);
             let s = &self.scratch;
@@ -7091,6 +7116,7 @@ mod gpu {
         /// One optimiser step: AdamW over the arena with global-norm clip.
         /// `gnorm` is the pre-clip gradient norm (already computed).
         pub fn encode_adamw(&self, cmd: &Cmd, lr: f32, wd: f32, clip: f32, gnorm: f32, step: u32) {
+            self.train_bufs();
             let gscale = if gnorm > clip { clip / gnorm } else { 1.0 };
             cmd.adamw(
                 &self.p,
@@ -7145,6 +7171,7 @@ mod gpu {
             wd: f32,
             clip: f32,
         ) -> (f32, f32, f64) {
+            self.train_bufs();
             let m = self.b * self.t;
             assert!(tokens.len() == m && targets.len() == m);
             let c = self.ctx();
@@ -7291,6 +7318,7 @@ mod gpu {
         /// turns the sum into the mean over all of them). Returns (mean loss,
         /// valid targets); nothing is updated.
         pub fn accum_micro(&self, tokens: &[u32], targets: &[u32], first: bool) -> (f32, usize) {
+            self.train_bufs();
             let m = self.b * self.t;
             assert!(tokens.len() == m && targets.len() == m);
             assert!(self.accum_n.get().is_some(), "accum_micro before accum_enable");
@@ -7325,6 +7353,7 @@ mod gpu {
         /// micro-batches' counts) from the sum in `g`, clipped by its global
         /// norm as `train_step` clips. Returns that pre-clip norm.
         pub fn accum_apply(&mut self, lr: f32, wd: f32, clip: f32, n_valid: usize) -> f32 {
+            self.train_bufs();
             assert!(self.freeze.is_empty(), "gradient accumulation with frozen tensors");
             let last = self.accum_n.get().expect("accum_apply before accum_enable");
             let cmd = Cmd::new(self.ctx());
@@ -7392,6 +7421,7 @@ mod gpu {
             xft: &[f32],
             w: f32,
         ) -> (f32, f32, f32, f64) {
+            self.train_bufs();
             let m = self.b * self.t;
             let h = self.cfg.hidden;
             assert!(tokens.len() == m && targets.len() == m && xft.len() == m * h);
@@ -7475,6 +7505,7 @@ mod gpu {
             wd: f32,
             clip: f32,
         ) -> (f32, f32, f64) {
+            self.train_bufs();
             use crate::metal::Cmd;
             let m = self.b * self.t;
             let h = self.cfg.hidden;
@@ -7610,6 +7641,7 @@ mod gpu {
             wd: f32,
             clip: f32,
         ) -> (f32, f32, f64) {
+            self.train_bufs();
             let ranges = self.gqa_tail_ranges();
             assert!(!ranges.is_empty(), "gqa lane training requires gqa_lane");
             let t0 = std::time::Instant::now();
@@ -7713,6 +7745,7 @@ mod gpu {
             self.p.to_vec()
         }
         pub fn grads_host(&self) -> Vec<f32> {
+            self.train_bufs();
             self.g.to_vec()
         }
         pub fn set_params(&self, p: &[f32]) {
@@ -7873,6 +7906,7 @@ impl EmbryoGpu {
     /// Per-phase GPU time of one step (each phase its own command buffer):
     /// the profile the kernel work is prioritised from.
     pub fn profile_step(&self) -> Vec<(String, f64)> {
+        self.train_bufs();
         use crate::metal::Cmd;
         let cfg = &self.cfg;
         let (h, m) = (cfg.hidden, self.b * self.t);
@@ -8642,6 +8676,7 @@ impl EmbryoGpu {
         phase_b: bool,
     ) -> (f32, f32) {
         use crate::metal::Cmd;
+        self.train_bufs();
         let m = self.b * self.t;
         assert!(tokens.len() == m && targets.len() == m);
         let c = self.ctx();
@@ -8826,6 +8861,7 @@ impl EmbryoGpu {
         ranges: &[(usize, usize)],
     ) -> (f32, f32) {
         use crate::metal::Cmd;
+        self.train_bufs();
         let m = self.b * self.t;
         assert!(tokens.len() == m && targets.len() == m);
         let c = self.ctx();

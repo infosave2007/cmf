@@ -486,6 +486,12 @@ pub fn cmd_loglik(a: LoglikArgs<'_>) -> anyhow::Result<()> {
         }
     }
     sink.flush()?;
+    if p.device_score_reused() > 0 {
+        eprintln!(
+            "loglik: {} context positions taken from rows the previous answer choice left on the device",
+            p.device_score_reused()
+        );
+    }
     Ok(())
 }
 

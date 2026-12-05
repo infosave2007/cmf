@@ -58,12 +58,15 @@ enum Sub {
     /// evaluation forward: the numbers of `cortiq loglik --split hflm --frame
     /// raw` (same tokenizer and pair encoding, backbone only) at GPU speed
     Loglik {
-        /// trainer checkpoint (the weights)
+        /// trainer checkpoint (the weights); with --vocab
+        #[arg(long, conflicts_with = "cmf", requires = "vocab")]
+        ckpt: Option<PathBuf>,
+        /// a .cmf with the same vocabulary as --ckpt (its tokenizer)
         #[arg(long)]
-        ckpt: PathBuf,
-        /// a .cmf with the same vocabulary (its tokenizer)
-        #[arg(long)]
-        vocab: PathBuf,
+        vocab: Option<PathBuf>,
+        /// an Embryo export (.cmf): weights and tokenizer from the file
+        #[arg(long, required_unless_present = "ckpt")]
+        cmf: Option<PathBuf>,
         #[arg(long)]
         requests_jsonl: PathBuf,
         #[arg(long)]
@@ -71,6 +74,9 @@ enum Sub {
         /// requests per forward
         #[arg(long, default_value_t = 64)]
         rows: usize,
+        /// positions per forward (requests × bucket length): bounds the activations on the card
+        #[arg(long, default_value_t = 4096)]
+        tokens: usize,
         /// `hflm` | `separate`, as `cortiq loglik --split`
         #[arg(long, default_value = "hflm")]
         split: String,
@@ -1166,19 +1172,32 @@ fn main() {
         Sub::Loglik {
             ckpt,
             vocab,
+            cmf,
             requests_jsonl,
             out,
             rows,
+            tokens,
             split,
         } => {
             #[cfg(any(target_os = "macos", feature = "vulkan"))]
-            cortiq_embryo::loglik::run(&ckpt, &vocab, &requests_jsonl, &out, rows, &split).unwrap_or_else(|e| {
-                eprintln!("loglik: {e:#}");
-                std::process::exit(1)
-            });
+            {
+                use cortiq_embryo::loglik::Weights;
+                let w = match (&ckpt, &vocab, &cmf) {
+                    (Some(c), Some(v), None) => Weights::Ckpt { ckpt: c, vocab: v },
+                    (None, None, Some(f)) => Weights::Cmf(f),
+                    _ => {
+                        eprintln!("loglik: give --cmf FILE, or --ckpt with --vocab");
+                        std::process::exit(2)
+                    }
+                };
+                cortiq_embryo::loglik::run(w, &requests_jsonl, &out, rows, tokens, &split).unwrap_or_else(|e| {
+                    eprintln!("loglik: {e:#}");
+                    std::process::exit(1)
+                });
+            }
             #[cfg(not(any(target_os = "macos", feature = "vulkan")))]
             {
-                let _ = (ckpt, vocab, requests_jsonl, out, rows, split);
+                let _ = (ckpt, vocab, cmf, requests_jsonl, out, rows, tokens, split);
                 eprintln!("loglik needs a GPU build (macOS, or --features vulkan / cuda)");
                 std::process::exit(1);
             }

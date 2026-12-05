@@ -45,18 +45,31 @@ fn encode_pair(
     Ok((ctx_ids.clone(), whole.get(ctx_ids.len()..).unwrap_or(&[]).to_vec()))
 }
 
-/// Scores `requests` (JSONL, `context` + `continuation`) with the weights of
-/// `ckpt` and the tokenizer of `vocab` (a `.cmf` with the same vocabulary),
-/// `rows` requests per forward.
+/// Where the scorer's weights come from.
+pub enum Weights<'a> {
+    /// A trainer checkpoint and a `.cmf` with the same vocabulary (its tokenizer).
+    Ckpt { ckpt: &'a Path, vocab: &'a Path },
+    /// An Embryo export: the checkpoint is rebuilt from the file
+    /// ([`crate::export::import_cmf`], byte-identical trunk), the tokenizer is its own.
+    Cmf(&'a Path),
+}
+
+/// Scores `requests` (JSONL, `context` + `continuation`) with `weights`: requests
+/// grouped in length buckets of 64 tokens, each bucket on one scoring instance
+/// ([`EmbryoGpu::new_score`]: no gradients or optimizer moments) with up to
+/// `rows` requests and `tokens` positions a forward.
 /// `split`: `hflm` (lm-eval's pair encoding) or `separate` (the two strings encoded apart), as `cortiq loglik`.
-pub fn run(ckpt: &Path, vocab: &Path, requests: &Path, out: &Path, rows: usize, split: &str) -> anyhow::Result<()> {
+pub fn run(weights: Weights, requests: &Path, out: &Path, rows: usize, tokens: usize, split: &str) -> anyhow::Result<()> {
     let separate = match split {
         "hflm" | "lm-eval" => false,
         "separate" => true,
         other => anyhow::bail!("--split {other}: expected hflm | separate"),
     };
     let t0 = std::time::Instant::now();
-    let ck = load_checkpoint(ckpt)?;
+    let (ck, vocab, source) = match weights {
+        Weights::Ckpt { ckpt, vocab } => (load_checkpoint(ckpt)?, vocab, ckpt),
+        Weights::Cmf(cmf) => (crate::export::import_cmf(cmf)?.0, cmf, cmf),
+    };
     let model = CmfModel::open(vocab)?;
     let tok = crate::skill::runtime_tokenizer(
         model.vocab.as_ref().ok_or_else(|| anyhow::anyhow!("{} has no VOCAB section", vocab.display()))?,
@@ -92,8 +105,8 @@ pub fn run(ckpt: &Path, vocab: &Path, requests: &Path, out: &Path, rows: usize, 
         by_t.entry(len.div_ceil(64) * 64).or_default().push(i);
     }
     for (&t, idx) in &by_t {
-        let b = rows.min(idx.len()).max(1);
-        let gpu = EmbryoGpu::new_eval_dropless(cfg.clone(), b, t, &ck.params)
+        let b = rows.min(idx.len()).min(tokens / t).max(1);
+        let gpu = EmbryoGpu::new_score(cfg.clone(), b, t, &ck.params)
             .ok_or_else(|| anyhow::anyhow!("no GPU device for the scorer (Metal / Vulkan / CUDA)"))?;
         gpu.set_desc(&ck.extras);
         gpu.desc_updates.set(false);
@@ -140,7 +153,7 @@ pub fn run(ckpt: &Path, vocab: &Path, requests: &Path, out: &Path, rows: usize, 
         by_t.len(),
         if cfg!(target_os = "macos") { "Metal" } else if cfg!(feature = "cuda") { "CUDA" } else { "Vulkan" },
         t0.elapsed().as_secs_f64(),
-        ckpt.display()
+        source.display()
     );
     Ok(())
 }
