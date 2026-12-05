@@ -6936,6 +6936,17 @@ fn forward_tokens_card(
             }
             None => (reserve_stock, 0, 0),
         };
+        // The verify window's recurrent-state snapshots (`ensure_snaps`,
+        // one row per window position on every GDN and PLE layer) are
+        // allocated later, out of the reserve. The 768 MiB default held the
+        // four rows of the default k = 3 on the test cards; a longer window
+        // (k up to 7, eight rows) reserves its extra rows on top.
+        let window = state.mtp.as_ref().map_or(0, |h| h.k + 1);
+        // (the extra slots of a looped stack were not on the test cards: every row of their window is counted)
+        let snap_loop = q4::Dev::snap_bytes(&g, &extra_kinds, window.min(MTP_MEASURED_WINDOW));
+        let snap_extra = q4::Dev::snap_bytes(&g, &slot_kinds(), window.saturating_sub(MTP_MEASURED_WINDOW)) + snap_loop;
+        // every byte the loop's extra slots take before a token runs
+        let loop_fixed = loop_state + loop_rows + snap_loop;
         // The generic bank allocator would carve another (budget/10)
         // clamped to 2-4 GiB below the request, a workspace for the DSV4/GLM
         // paths that this path never uses: its KV and frames live in the
@@ -6955,18 +6966,11 @@ fn forward_tokens_card(
                 0
             } else {
                 let least = (layers.len() + g.n_experts + 8 + q4::TMAX * g.top_k) as u64 * per as u64;
-                let room = budget.saturating_sub(resident).saturating_sub(reserve_mb << 20);
+                // what a looped stack's extra slots hold is not slack: it comes off the room first, so the
+                // carve-out gives way to the smallest arena after it, as it does on a stock stack
+                let room = budget.saturating_sub(resident).saturating_sub(reserve_mb << 20).saturating_sub(loop_fixed);
                 (budget / 10).clamp(2 << 30, 4 << 30).min(room.saturating_sub(least))
             });
-        // The verify window's recurrent-state snapshots (`ensure_snaps`,
-        // one row per window position on every GDN and PLE layer) are
-        // allocated later, out of the reserve. The 768 MiB default held the
-        // four rows of the default k = 3 on the test cards; a longer window
-        // (k up to 7, eight rows) reserves its extra rows on top.
-        let window = state.mtp.as_ref().map_or(0, |h| h.k + 1);
-        // (the extra slots of a looped stack were not on the test cards: every row of their window is counted)
-        let snap_extra = q4::Dev::snap_bytes(&g, &slot_kinds(), window.saturating_sub(MTP_MEASURED_WINDOW))
-            + q4::Dev::snap_bytes(&g, &extra_kinds, window.min(MTP_MEASURED_WINDOW));
         if let (Some(a), Some(s)) = (looped, slots) {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -11337,10 +11341,15 @@ mod tests {
         /// The logits rows of `ids`: the first `prompt` as one prompt call (its last row), every later id a
         /// decode step.
         fn rows(fx: &Stack, looped: Option<LoopAdapter>, ids: &[u32], prompt: usize, card: bool) -> Vec<Vec<f32>> {
+            rows_whole(fx, looped, ids, prompt, card).0
+        }
+
+        /// `rows`, and whether the card held every expert of the stack while it ran them (its budget decides).
+        fn rows_whole(fx: &Stack, looped: Option<LoopAdapter>, ids: &[u32], prompt: usize, card: bool) -> (Vec<Vec<f32>>, bool) {
             let mut run = Run::new(fx, looped);
             let mut out = vec![run.feed(&ids[..prompt], card)];
             out.extend(ids[prompt..].iter().map(|id| run.feed(std::slice::from_ref(id), card)));
-            out
+            (out, run.state.resident_all)
         }
 
         /// The largest difference of two runs' rows, relative to the largest logit of the second.
@@ -11382,7 +11391,10 @@ mod tests {
         /// state of its own that saw what pass 0's saw. The stock logits come back unless a pass disturbed
         /// another's slot, a hook ran out of order, or the anchor was kept without the block before it. With
         /// four streams the stock frames take that block into the HC v3 mix where the hooked frames land it
-        /// first: the same sum, bit for bit.
+        /// first: the same sum, bit for bit. That holds on a card with a slot for every expert. A card with fewer
+        /// sums a block in two parts, the winners it holds and the ones staged for the frame (the cold pass), and
+        /// an extra pass finds resident what the pass before it staged: the same terms in another order, so the
+        /// logits agree to the f32 sums' rounding there.
         #[test]
         fn qwen4_loop_card_zero_gates_repeat_the_stock_logits() {
             let _gpu_env = crate::gpu::test_gpu_env("wgpu");
@@ -11393,10 +11405,16 @@ mod tests {
             for hc in [2, 4] {
                 let fx = stack("zero-gates", hc);
                 for prompt in [6, 30] {
-                    let stock = rows(&fx, None, &ids, prompt, true);
+                    let (stock, stock_whole) = rows_whole(&fx, None, &ids, prompt, true);
                     for passes in [2, 3] {
-                        let got = rows(&fx, Some(loop_adapter(&fx, passes, 0.0)), &ids, prompt, true);
-                        assert_eq!(loop_bits(&got), loop_bits(&stock), "{hc} streams, T={passes}, a prompt of {prompt}");
+                        let (got, whole) = rows_whole(&fx, Some(loop_adapter(&fx, passes, 0.0)), &ids, prompt, true);
+                        if stock_whole && whole {
+                            assert_eq!(loop_bits(&got), loop_bits(&stock), "{hc} streams, T={passes}, a prompt of {prompt}");
+                        } else {
+                            let d = apart(&got, &stock);
+                            eprintln!("qwen4 loop card: zero gates, {hc} streams, T={passes}, a prompt of {prompt}, experts streamed through the card's slots: {d:.3e} from the stock logits");
+                            assert!(d <= CARD_TOL, "{hc} streams, T={passes}, a prompt of {prompt}: {d}");
+                        }
                     }
                 }
             }

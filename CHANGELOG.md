@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- wgpu, Qwen4-35B-A3B with a loop adapter: on a card with little room beside the weights (a budget where the 2 GiB
+  workspace already gives way to the smallest expert arena), the memory of the loop's extra state slots was taken out
+  of that arena, which was left without a slot: the card refused the looped stack and the run went on along the CPU
+  path, where the stock model ran on the card. The workspace now gives way after the loop's own bytes, so a looped
+  stack gets the same smallest arena. Reproduced with `CMF_GPU_VRAM_MB=3072` on the tests' stack; they pass at 2048,
+  2560 and 3072 MB and without the limit, and at the small budgets the looped prompt is streamed there.
+
 ## [0.9.31] — 2026-12-05
 
 ### Added
