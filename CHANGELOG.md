@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`CMF_NLL_SERIAL=1` keeps that path).
 - `cortiq loglik --split ids`: the context and the continuation are token ids already (decimals separated by
   spaces), for scoring a sampled completion, whose text does not always encode back to its own tokens.
+- `cortiq loglik`, device scorer (CUDA, wgpu; stacks of plain full-attention layers): a sequence's K/V rows stay on
+  the card after a request, and when the next request holds the whole kept context (the next answer choice of one
+  question) only its scored window runs. 2 400 of 2 400 scores are bit-identical to a fresh run and a pilot is
+  2.1–2.3× faster (SmolLM2-360M, MMLU 2k: 844 → 360 s). Any other request starts from position 0;
+  `CMF_LOGLIK_KEEP=0` frees the rows after every request.
+- `cortiq-embryo loglik`: a scoring instance without gradients or optimizer moments, `--cmf FILE` for the weights
+  and tokenizer of an Embryo export, `--tokens N` (default 4096) for the positions of one forward, so long buckets
+  fit the card.
+- Built-in tool `help`, beside `calc` and `table` (`cortiq serve` with `builtin_tools`, `cortiq tool help`). With
+  `command` it reads the command's man page (else `--help`, `-h`, `/?`) as usage lines and options and answers with
+  the options whose description has the words of `find`; without one it returns the eight commands whose help best
+  matches the task (BM25F over the name line, the start of the description and the whole page). The index is the
+  call's `--input`, else the file `CMF_HELP_INDEX` names, else this machine's man pages; `CMF_BUILTIN_HELP=0` leaves
+  `help` calls to the client. On 95 tasks the task's own sentence puts the right command in the first three for 63.
 - CUDA: a text model's f16 file (the converter's `f16` profile, Llama class, e.g. SmolLM2-360M-Instruct) runs on
   the dense arm's graphs instead of the CPU. The text loader keeps its f16 matrices mapped under `CMF_GPU=cuda`
   too, and they reach the card as graph kind 16: decode reads the halves as they lie, the prompt's f16 GEMM takes
@@ -33,6 +47,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   12 700–13 400 tok/s and decode 241–243 tok/s, where it ran on the CPU at ~140 and 22; its 400-request pilot
   scores in 6.7 s against the host's 145 s, within 0.034 of the host's log-probabilities (4e-5 under
   `CMF_CUDA_PREC=exact`).
+
+### Changed
+- Embryo trainer: `--shard` files are mapped, not read, so a mix larger than the machine's memory trains (37 GB of
+  shards on a 31 GB machine, where reading them whole was stopped by the OOM killer). Same tokens, windows and
+  losses, 21.8–22.0k tok/s; `CMF_SHARD_READ=1` reads the files into memory as before.
 
 ### Fixed
 - Qwen4-35B-A3B: its tokenizer marks `<think>` and `</think>` special, so the decoded reply lost them and the
