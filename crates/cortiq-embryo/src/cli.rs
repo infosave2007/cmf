@@ -2324,7 +2324,7 @@ fn tokenize_docs(
             "sha256": crate::skill::sha256_file(p)?,
         }));
     }
-    Ok((Shard { tokens: toks }, docs, roles))
+    Ok((Shard { tokens: toks.into() }, docs, roles))
 }
 
 /// The canonical file of `p` (its directory canonicalized + file name),
@@ -3470,7 +3470,7 @@ fn subsample_windows(s: &crate::train::Shard, t: usize, max_tokens: usize) -> cr
         let w = i * n_w / keep;
         tokens.extend_from_slice(&s.tokens[w * t..(w + 1) * t]);
     }
-    crate::train::Shard { tokens }
+    crate::train::Shard { tokens: tokens.into() }
 }
 
 /// Evenly spaced documents within a budget (0 = all).

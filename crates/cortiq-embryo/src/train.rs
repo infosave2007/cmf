@@ -8,12 +8,77 @@ use std::path::Path;
 /// A flat token stream (u16 little-endian on disk — any tokenizer with a
 /// vocabulary ≤ 65536; the Embryo vocab is 32768).
 pub struct Shard {
-    pub tokens: Vec<u16>,
+    pub tokens: Tokens,
+}
+
+/// The token ids of a shard: in memory, or a `.u16` file mapped read-only.
+/// A mapped shard holds no anonymous memory: the page cache keeps the pages
+/// the sampler touches, so a mix larger than RAM trains (5.12.2026: 37 GB of
+/// shards on a 31 GB machine — reading them whole was killed by the OOM
+/// killer). Same tokens, same windows, same losses.
+pub enum Tokens {
+    Owned(Vec<u16>),
+    Mapped { map: std::sync::Arc<memmap2::Mmap>, len: usize },
+}
+
+impl std::ops::Deref for Tokens {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        match self {
+            Tokens::Owned(v) => v,
+            // SAFETY: the map is page-aligned (so u16-aligned), at least
+            // `len * 2` bytes long, little-endian (checked at mapping) and
+            // read-only; the file is not written while it is trained on.
+            Tokens::Mapped { map, len } => unsafe { std::slice::from_raw_parts(map.as_ptr().cast::<u16>(), *len) },
+        }
+    }
+}
+
+impl Clone for Tokens {
+    fn clone(&self) -> Self {
+        match self {
+            Tokens::Owned(v) => Tokens::Owned(v.clone()),
+            Tokens::Mapped { map, len } => Tokens::Mapped { map: map.clone(), len: *len },
+        }
+    }
+}
+
+impl From<Vec<u16>> for Tokens {
+    fn from(v: Vec<u16>) -> Self {
+        Tokens::Owned(v)
+    }
+}
+
+impl FromIterator<u16> for Tokens {
+    fn from_iter<I: IntoIterator<Item = u16>>(it: I) -> Self {
+        Tokens::Owned(it.into_iter().collect())
+    }
+}
+
+impl Tokens {
+    /// Keep the first `n` ids.
+    pub fn truncate(&mut self, n: usize) {
+        match self {
+            Tokens::Owned(v) => v.truncate(n),
+            Tokens::Mapped { len, .. } => *len = (*len).min(n),
+        }
+    }
 }
 
 impl Shard {
+    /// Map the file (little-endian hosts; `CMF_SHARD_READ=1` reads it into
+    /// memory instead, as before 5.12.2026).
     pub fn load(path: &Path) -> anyhow::Result<Shard> {
         let mut f = std::fs::File::open(path)?;
+        let size = f.metadata()?.len() as usize;
+        if cfg!(target_endian = "little") && size > 0 && std::env::var("CMF_SHARD_READ").as_deref() != Ok("1") {
+            anyhow::ensure!(size % 2 == 0, "shard {}: odd byte length", path.display());
+            // SAFETY: read-only map of a shard nobody writes during training.
+            let map = unsafe { memmap2::Mmap::map(&f)? };
+            #[cfg(unix)]
+            let _ = map.advise(memmap2::Advice::Random); // windows at random offsets: no read-ahead
+            return Ok(Shard { tokens: Tokens::Mapped { map: std::sync::Arc::new(map), len: size / 2 } });
+        }
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes)?;
         anyhow::ensure!(
@@ -21,22 +86,22 @@ impl Shard {
             "shard {}: odd byte length",
             path.display()
         );
-        let tokens = bytes
+        let tokens: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        Ok(Shard { tokens })
+        Ok(Shard { tokens: tokens.into() })
     }
     /// Bytes as tokens (vocab 256) — the zero-dependency smoke corpus.
     pub fn from_bytes(text: &[u8]) -> Shard {
         Shard {
-            tokens: text.iter().map(|b| *b as u16).collect(),
+            tokens: text.iter().map(|b| *b as u16).collect::<Vec<u16>>().into(),
         }
     }
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let mut f = std::fs::File::create(path)?;
         let mut bytes = Vec::with_capacity(self.tokens.len() * 2);
-        for t in &self.tokens {
+        for t in self.tokens.iter() {
             bytes.extend_from_slice(&t.to_le_bytes());
         }
         f.write_all(&bytes)?;
@@ -1097,7 +1162,7 @@ impl Mix {
         for w in &mut weights {
             *w /= tot;
         }
-        Ok((Mix { shards, weights }, Shard { tokens: val }))
+        Ok((Mix { shards, weights }, Shard { tokens: val.into() }))
     }
     pub fn total_tokens(&self) -> usize {
         self.shards.iter().map(|s| s.tokens.len()).sum()

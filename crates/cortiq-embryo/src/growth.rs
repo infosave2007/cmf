@@ -834,10 +834,10 @@ pub fn split_tail(corpus: &Shard, seq: usize) -> anyhow::Result<(Shard, Shard)> 
     let cut = n - n / 10;
     Ok((
         Shard {
-            tokens: corpus.tokens[..cut].to_vec(),
+            tokens: corpus.tokens[..cut].to_vec().into(),
         },
         Shard {
-            tokens: corpus.tokens[cut..].to_vec(),
+            tokens: corpus.tokens[cut..].to_vec().into(),
         },
     ))
 }

@@ -7,5 +7,8 @@
      "rows": {"type": "array", "items": {"type": "string"}, "description": "only the rows with these names"},
      "where": {"type": "object", "properties": {"column": {}, "op": {"type": "string", "enum": ["=", "!=", ">", "<", ">=", "<=", "contains"]}, "value": {}},
        "description": "only the rows whose cell passes the test"}},
-     "required": ["op"]}}
+     "required": ["op"]}},
+  {"name": "help", "description": "Reads the help of a command on this machine (its man page or --help) and returns its usage lines and the options whose description has one of the words in find. Without a command it looks one up by what the task needs: the commands whose help (name, description, options) best matches find, the best first.",
+   "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "the command's name, one word; leave it out to look up a command"},
+     "find": {"type": "array", "items": {"type": "string"}, "description": "words of what is needed (extract, gzip, recursive) or option names (-x); without a command, the task in a few words"}}}}
 ]

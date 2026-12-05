@@ -2471,18 +2471,18 @@ enum Commands {
         #[arg(long)]
         temperature: Option<f64>,
     },
-    /// Run one of the engine's built-in tools (`calc`, `table`) as the server
+    /// Run one of the engine's built-in tools (`calc`, `table`, `help`) as the server
     /// runs it inside a completion (`builtin_tools`). `--batch`: one call a line
     /// on stdin, `{"name", "arguments", "input"}`, one `{"result"}` or
     /// `{"error"}` a line on stdout (the trace generators check their tool
     /// turns with it)
     Tool {
-        /// calc | table (not with --batch)
+        /// calc | table | help (not with --batch)
         name: Option<String>,
         /// The call's arguments as JSON
         #[arg(long)]
         args: Option<String>,
-        /// The text `table` reads: a file, or - for stdin; a cmf-im-v1
+        /// The text `table` reads (for `help`: the command's help text; without it `help` reads this machine's): a file, or - for stdin; a cmf-im-v1
         /// transcript is read as the server reads its prompt
         #[arg(long)]
         input: Option<String>,

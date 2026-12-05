@@ -506,7 +506,7 @@ pub fn make_raw_replay(inputs: &[PathBuf], out: &Path, max_tokens: usize) -> any
     tokens.truncate(max_tokens);
     ensure!(tokens.len() > 1025, "raw replay is too short");
     let n_tokens = tokens.len();
-    Shard { tokens }.save(out)?;
+    Shard { tokens: tokens.into() }.save(out)?;
     println!("raw replay: {} tokens → {}", n_tokens, out.display());
     Ok(())
 }

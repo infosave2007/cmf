@@ -130,7 +130,7 @@ pub fn shard(tok: &std::path::Path, inputs: &[PathBuf], out: &std::path::Path, m
         }
     }
     all.truncate(max_tokens);
-    crate::train::Shard { tokens: all }
+    crate::train::Shard { tokens: all.into() }
         .save(out)
         .expect("write shard");
     println!(
