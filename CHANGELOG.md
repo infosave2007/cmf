@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- CUDA: a text model's f16 file (the converter's `f16` profile, Llama class, e.g. SmolLM2-360M-Instruct) runs on
+  the dense arm's graphs instead of the CPU. The text loader keeps its f16 matrices mapped under `CMF_GPU=cuda`
+  too, and they reach the card as graph kind 16: decode reads the halves as they lie, the prompt's f16 GEMM takes
+  them as its operand, and the dense arm now takes a verify tail (final norm and head over every row), so
+  `cortiq loglik`'s device scorer runs such files on the card. SmolLM2-360M-Instruct f16 on an RTX 3060: prompt
+  12 700–13 400 tok/s and decode 241–243 tok/s, where it ran on the CPU at ~140 and 22; its 400-request pilot
+  scores in 6.7 s against the host's 145 s, within 0.034 of the host's log-probabilities (4e-5 under
+  `CMF_CUDA_PREC=exact`).
+
 ## [0.9.30] — 2026-12-04
 
 ### Fixed

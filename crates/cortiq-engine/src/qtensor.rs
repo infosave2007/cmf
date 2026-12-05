@@ -429,10 +429,11 @@ impl QTensor {
             // stack always (its CPU kernels and GPU packers read them mapped); a text model's
             // f16 file (`quant_type` F16, `from_model_text`) too when no CUDA/wgpu graph runs:
             // there the f32 copy fed only the scalar f32 reference kernel, four times slower
-            // than q8, and the Metal graph takes the mapped rows (`gpu_metal::dense_f16`).
-            // A mapped f16 matrix has no CUDA/wgpu graph kind: Flint 1.1's f16 router alone
-            // sent its CUDA decode from 92 tok/s to 2.6 (graph refused), so quantized files
-            // and those runs keep the f32 copy. `CMF_F16_MMAP=0` keeps it everywhere.
+            // than q8, the Metal graph takes the mapped rows (`gpu_metal::dense_f16`) and the
+            // CUDA graph reads them as kind `GRAPH_KIND_F16`. A mapped f16 matrix has no wgpu
+            // graph kind, and a quantized file's f16 matrices stay f32 copies on every backend:
+            // Flint 1.1's f16 router alone sent its CUDA decode from 92 tok/s to 2.6 (graph
+            // refused). `CMF_F16_MMAP=0` keeps the f32 copy everywhere.
             TensorDtype::F16
                 if cols % 16 == 0
                     && (model.header.arch.arch_name == "cortiq_embryo"
@@ -924,7 +925,8 @@ impl QTensor {
     /// kind: 0=q8_row (per-row scales), 1=q1, 2=q4_block, 3=q1t
     /// (tile-embedded, no rs), 5=q4_tiled, 6=q4tp, 7=q8_2f (both scale
     /// planes live inside the tensor), 9=q2tp, 10=q1g (sign + scale
-    /// planes). None only for `vbit`.
+    /// planes), 16=f16 (a text model's f16 file, CUDA only). None for
+    /// `vbit` and for f16 under any other backend.
     ///
     /// The old comment here claimed q4_block was unhandled while the arm
     /// right below mapped it, and it named q8_2f as unhandled after that
@@ -1016,6 +1018,18 @@ impl QTensor {
                 dtype: TensorDtype::Q2TiledP,
                 ..
             } => Some((model, *idx, 9, &[])),
+            // A text model's f16 file, mapped by `from_model_text`: CUDA's
+            // dense arm reads the halves where they lie. No other backend
+            // has a kernel for it (Metal takes `f16_parts`), and the Embryo
+            // stack's f16 matrices go to its own packers.
+            Self::Mapped {
+                model,
+                idx,
+                dtype: TensorDtype::F16,
+                ..
+            } if crate::gpu::cuda_active() && model.header.arch.arch_name != "cortiq_embryo" => {
+                Some((model, *idx, crate::gpu::GRAPH_KIND_F16, &[]))
+            }
             _ => None,
         }
     }

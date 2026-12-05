@@ -1184,8 +1184,9 @@ enum Backend {
 }
 
 /// Whether the selected backend builds its graphs from host f32 views of
-/// the unquantized weights (CUDA, wgpu). Metal reads the file's own bytes,
-/// and the CPU kernels read f16 straight from the map.
+/// the unquantized weights (wgpu). Metal and CUDA read the file's own f16
+/// bytes ([`GRAPH_KIND_F16`] on CUDA), and the CPU kernels read f16
+/// straight from the map.
 pub fn graph_reads_f32_views() -> bool {
     match backend() {
         Backend::None => false,
@@ -1194,7 +1195,7 @@ pub fn graph_reads_f32_views() -> bool {
         #[cfg(feature = "gpu")]
         Backend::Wgpu => true,
         #[cfg(feature = "cuda")]
-        Backend::Cuda => true,
+        Backend::Cuda => false,
     }
 }
 
@@ -2086,8 +2087,15 @@ pub enum GraphPrismOp {
 /// the wgpu token graph builder asks for it (`QTensor::graph_weight_or_blr`).
 pub const GRAPH_KIND_BLR: u8 = 11;
 
+/// Graph kind of an f16 weight of a text model's f16 file, read from the
+/// map as it lies (row-major halves). Only the CUDA backend has kernels for
+/// it (`gpu_cuda`'s dense arm: an f16 row per warp in decode, the plane
+/// itself as the prompt GEMM's f16 operand), so `QTensor::graph_weight`
+/// hands it out only while CUDA is the backend.
+pub const GRAPH_KIND_F16: u8 = 16;
+
 /// One weight in the whole-token graph: tensor idx + a codec tag (0=q8_row,
-/// 1=q1, 2=q4_tiled, 3=q1t, 4=f32, … 11=blr) + per-row scales (q8_row only) + the raw f32
+/// 1=q1, 2=q4_tiled, 3=q1t, 4=f32, … 11=blr, 16=f16) + per-row scales (q8_row only) + the raw f32
 /// data (kind 4 only — small unquantized projections like GDN in_proj_a/b).
 pub struct GraphW<'a> {
     pub idx: usize,
