@@ -222,6 +222,97 @@ extern "C" __global__ void q4_inject(float* __restrict__ hyper, const float* __r
     hyper[i] += iw[t * hc + s] * block[t * hid + (r - (u64)s * hid)];
 }
 
+// The entry of an extra pass of a looped stack (qwen4_loop), a block per (token, stream). From the anchor `a`, the
+// normalized exit of the pass before `ns` and the module's low-rank delta `d` (each [n][groups][group]), with the
+// two gates after their tanh (`gs`, `gm`: [groups][group]):
+//   out = a + gs * (ns * rms(a) / rms(ns) - a) + gm * (d * rms(a) / rms(d)),   rms(v) = sqrt(mean(v^2) + eps)
+// over the stream's `group` values. The sums of squares are f64 in either precision, as the host's are;
+// `out` is none of the inputs.
+extern "C" __global__ void q4_loop_entry(const float* __restrict__ a, const float* __restrict__ ns,
+                                         const float* __restrict__ d, const float* __restrict__ gs,
+                                         const float* __restrict__ gm, float* __restrict__ out,
+                                         int group, int groups, double eps)
+{ PDL_PRO();
+    __shared__ double ra[256];
+    __shared__ double rn[256];
+    __shared__ double rd[256];
+    const u64 b = blockIdx.x;
+    const int g = (int)(b % groups);
+    const float* ar = a + b * group;
+    const float* nr = ns + b * group;
+    const float* dr = d + b * group;
+    double sa = 0.0, sn = 0.0, sd = 0.0;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const double va = ar[i], vn = nr[i], vd = dr[i];
+        sa += va * va;
+        sn += vn * vn;
+        sd += vd * vd;
+    }
+    ra[threadIdx.x] = sa;
+    rn[threadIdx.x] = sn;
+    rd[threadIdx.x] = sd;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) {
+            ra[threadIdx.x] += ra[threadIdx.x + s];
+            rn[threadIdx.x] += rn[threadIdx.x + s];
+            rd[threadIdx.x] += rd[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    const double ma = sqrt(ra[0] / (double)group + eps);
+    const float ks = (float)(ma / sqrt(rn[0] / (double)group + eps));
+    const float kd = (float)(ma / sqrt(rd[0] / (double)group + eps));
+    const float* gsr = gs + (u64)g * group;
+    const float* gmr = gm + (u64)g * group;
+    float* o = out + b * group;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const float av = ar[i];
+        o[i] = av + gsr[i] * (nr[i] * ks - av) + gmr[i] * (dr[i] * kd);
+    }
+}
+
+// A cross-pass mixer of a looped stack (qwen4_loop), a block per (token, stream): the running state `x`
+// ([n][groups][group], in place) takes in the low-rank delta `d` of the exit of the pass before, with the two
+// gates after their tanh (`dk`, `gam`: [groups][group]):
+//   x = x + dk * x + gam * (d * rms(x) / rms(d)),   rms(v) = sqrt(mean(v^2) + eps)
+// over the stream's `group` values, rms(x) that of the state coming in: every thread has read its values of `x`
+// for the sum before any is written. The sums of squares are f64 in either precision, as the host's are.
+extern "C" __global__ void q4_loop_mix(float* __restrict__ x, const float* __restrict__ d,
+                                       const float* __restrict__ dk, const float* __restrict__ gam,
+                                       int group, int groups, double eps)
+{ PDL_PRO();
+    __shared__ double rx[256];
+    __shared__ double rd[256];
+    const u64 b = blockIdx.x;
+    const int g = (int)(b % groups);
+    float* xr = x + b * group;
+    const float* dr = d + b * group;
+    double sx = 0.0, sd = 0.0;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const double vx = xr[i], vd = dr[i];
+        sx += vx * vx;
+        sd += vd * vd;
+    }
+    rx[threadIdx.x] = sx;
+    rd[threadIdx.x] = sd;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) {
+            rx[threadIdx.x] += rx[threadIdx.x + s];
+            rd[threadIdx.x] += rd[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    const float k = (float)(sqrt(rx[0] / (double)group + eps) / sqrt(rd[0] / (double)group + eps));
+    const float* dkr = dk + (u64)g * group;
+    const float* gr = gam + (u64)g * group;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const float v = xr[i];
+        xr[i] = v + dkr[i] * v + gr[i] * (dr[i] * k);
+    }
+}
+
 // A right-aligned history of `cap` rows after a chunk of n rows:
 // out[r] = the row at chunk position n - cap + r, older ones from `hist`.
 extern "C" __global__ void q4_hist(const float* __restrict__ hist, const float* __restrict__ chunk,
@@ -4612,6 +4703,56 @@ extern "C" __global__ void q4_argmax(const float* __restrict__ rows, int* __rest
         __syncthreads();
     }
     if (threadIdx.x == 0) ids[blockIdx.x] = bi[0] == 0x7fffffff ? 0 : bi[0];
+}
+
+// The teacher-forced score of each row [vocab] of `logits` (a block per row, as q4_argmax): lp[row] = the natural
+// log-probability of target[row] under the row's softmax, arg[row] = the row's argmax, found and its ties resolved
+// as q4_argmax does (the lower index; 0 for a row with no value above -inf). The max and the sum in double:
+// m = max over the row, S = sum of exp(x - m), lp = (x[target] - m) - log(S). A row with a NaN logit gets a NaN lp
+// (the NaN takes no part in the max and makes the sum NaN), a target outside the vocabulary a NaN lp too.
+extern "C" __global__ void q4_score(const float* __restrict__ logits, const int* __restrict__ target,
+                                    float* __restrict__ lp, int* __restrict__ arg, int vocab)
+{ PDL_PRO();
+    __shared__ float bv[1024];
+    __shared__ int bi[1024];
+    __shared__ double bs[1024];
+    const float* l = logits + (u64)blockIdx.x * vocab;
+    float best = -__int_as_float(0x7f800000);
+    int at = 0x7fffffff;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        const float v = l[i];
+        if (v > best) { best = v; at = i; }
+    }
+    bv[threadIdx.x] = best;
+    bi[threadIdx.x] = at;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) {
+            const float v = bv[threadIdx.x + s];
+            const int j = bi[threadIdx.x + s];
+            if (v > bv[threadIdx.x] || (v == bv[threadIdx.x] && j < bi[threadIdx.x])) {
+                bv[threadIdx.x] = v;
+                bi[threadIdx.x] = j;
+            }
+        }
+        __syncthreads();
+    }
+    // every thread reads the row's max after the last barrier of the reduction
+    const double m = (double)bv[0];
+    double acc = 0.0;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) acc += exp((double)l[i] - m);
+    bs[threadIdx.x] = acc;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) bs[threadIdx.x] += bs[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const int t = target[blockIdx.x];
+        arg[blockIdx.x] = bi[0] == 0x7fffffff ? 0 : bi[0];
+        if (t >= 0 && t < vocab) lp[blockIdx.x] = (float)(((double)l[t] - m) - log(bs[0]));
+        else lp[blockIdx.x] = __int_as_float(0x7fc00000);
+    }
 }
 
 // The teacher dump (`CMF_QWEN_TEACHER_DUMP`, `Teacher` of qwen4.rs): the k largest logits of each row of the

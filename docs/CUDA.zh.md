@@ -511,6 +511,46 @@ CMF_GPU=cuda cortiq nvg-train m.cmf --teacher teacher.cmf --calib text.txt --tok
 
 0.8B 训练后的留出 KL：CUDA 为 1.4440，wgpu 为 1.4490；在 CUDA 上重复转换得到相同的字节。
 
+## 带循环适配器的 Qwen4-35B-A3B
+
+[Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) 是一个适配器，让模型的中间层
+（40 层中的第 12–27 层）对每个 token 走两遍或三遍。`cortiq convert --loop-sidecar` 把它写成
+`<模型>.loop.cmf`；放在模型文件旁边时随模型一起加载，`--loops N` 设定遍数（1 为原模型，不加参数则用适配器自带的
+遍数）。
+
+```bash
+cortiq convert --model ckpt_best.safetensors --output qwen4-35b-a3b-q4tp.cmf --loop-sidecar
+CMF_GPU=cuda cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --prompt "..."
+CMF_GPU=cuda cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1
+```
+
+服务器的接口与设置见[服务器](#服务器)一节；遍数在启动时确定。
+
+显卡自己走完各遍。第 11 层之后它把状态保存为锚点并执行第 12–27 层；之后的每一遍先应用适配器的入口（把锚点向
+上一遍的出口靠拢，并加上 128 秩的修正），并在第 15、19、23、27 层之前应用混合器，均为 f32 内核
+（`q4_loop_entry`、`q4_loop_mix`）；第 28–39 层只执行一次。每一遍在显卡上有自己的注意力缓存和 DeltaNet 状态
+（`--kv-cache per_loop`，与适配器训练时一致），提示词分块对其各行执行全部遍数，解码步骤与一遍时一样以 CUDA 图
+重放。草稿头的回合在循环下照常运行：验证草稿的窗口本身就是带循环的一遍，被拒绝的行会从每一遍的状态中撤回
+（`CMF_QWEN_LOOP_MTP=0` 关闭这些回合）。`--kv-cache last_loop` 只保留一套状态，两遍时损失相同，但提示词要逐个
+token 读取，且不运行草稿回合。在第 12–27 层内被切分到多张显卡的堆栈在主机路径上运行。
+
+在 NVIDIA L4 上用 `q4tp` 文件，第二遍把模型自身推理文本（156 段，73 939 个 token）的负对数似然降低 5.9 %，
+从 0.272 降到 0.256；适配器作者的 PyTorch 代码在 bf16 权重上对同样的文本给出 5.7 %，第三遍没有额外收益。
+`cortiq serve`，N 个代码 token 之后的写作任务，256 个 token，贪心，两次运行的平均值：
+
+| 提示词，token 数 | 117 | 1 467 | 5 288 | 17 232 |
+|---|---:|---:|---:|---:|
+| 2 遍：首个 token，秒 | 0.18 | 1.03 | 3.71 | 13.8 |
+| 1 遍：首个 token，秒 | 0.13 | 0.74 | 2.64 | 9.8 |
+| 2 遍：生成，tok/s | 84 | 78 | 68 | 63 |
+| 1 遍：生成，tok/s | 109 | 103 | 89 | 81 |
+
+两种遍数下显存峰值都是 21.3 GB；没有草稿头时两遍的生成速度为 34–43 tok/s。
+
+`cortiq loglik` 和困惑度路径在显卡上按提示词分块为该家族的堆栈打分：一个内核从输出头的 logits 中取出每一行
+目标的对数概率和 argmax（`q4_score`），logits 不离开显卡。上述 156 段文本（110 872 个 token）在 L4 上一遍用
+112 秒，两遍用 136 秒；逐步计算时为每秒 50 个 token（`CMF_NLL_SERIAL=1`）。
+
 ## 多张显卡
 
 一张显卡放不下的层栈，会按层切分到交给进程的几张显卡上。每张卡保存自己那些层的权重、K/V 行和循环状态；
@@ -573,6 +613,10 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_QWEN_HOLD_ALL=0` | 专家区以主模型的专家数为上限、按使用填充，每层在主机上路由，与以前相同；默认在显卡有空间时容纳主模型和草稿头的全部专家 |
 | `CMF_QWEN_PROMPT_GROUPED=0` | 提示块的专家走展开的平面和 cuBLAS 批量 GEMM，与以前相同；默认直接从原始槽位做分组 f16 张量核心 GEMM（sm_80 及更新） |
 | `CMF_QWEN_HOST_FALLBACK=0` | 显卡拒绝 Fast Code 栈时停止进程，而不是改在主机上运行 |
+| `CMF_QWEN_LOOPS=N`（`--loops N`） | 旁边带循环适配器的 Qwen4-35B-A3B 文件第 12–27 层的遍数；1 为原模型。默认：适配器自带的遍数 |
+| `CMF_QWEN_LOOP_KV=per_loop\|last_loop`（`--kv-cache`） | 这些层的状态每遍一套（默认，与适配器训练时一致）或只保留一套：此时提示词逐个 token 读取，且不运行草稿回合 |
+| `CMF_QWEN_LOOP_MTP=0` | 循环下不运行草稿回合 |
+| `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | 提示的精度，见上 |
 | `CMF_CUDA_BATCH=N` | 每块的提示行数，默认 1024 |
 | `CMF_GPU_VRAM_MB=N` | 权重预算，代替显卡内存减 2 GB |

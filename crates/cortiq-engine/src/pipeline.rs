@@ -7562,8 +7562,10 @@ impl Pipeline {
             && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
         {
             // The device path takes several prompt tokens per layer frame;
-            // the host path runs them one by one inside the same call.
-            let end = (pos + crate::qwen4_exp::prefill_call()).min(input_ids.len());
+            // the host path runs them one by one inside the same call (a
+            // looped stack with no card walking its passes is given one).
+            let call = self.qwen4_exp.as_ref().map_or(1, |b| crate::qwen4_exp::prefill_call_for(&b.0, &b.3));
+            let end = (pos + call).min(input_ids.len());
             let want_logits = end == input_ids.len();
             let mut lg = Vec::new();
             if let Some(b) = &mut self.qwen4_exp {
@@ -13069,7 +13071,8 @@ impl Pipeline {
         // generation's own prefill took 6.4 s.
         if task_mask.is_none() && pos == 0 && self.qwen4_exp.is_some() {
             while pos < ids.len() && !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let end = (pos + crate::qwen4_exp::prefill_call()).min(ids.len());
+                let call = self.qwen4_exp.as_ref().map_or(1, |b| crate::qwen4_exp::prefill_call_for(&b.0, &b.3));
+                let end = (pos + call).min(ids.len());
                 let want = end == ids.len();
                 let mut lg = Vec::new();
                 if let Some(b) = &mut self.qwen4_exp {
@@ -14669,6 +14672,17 @@ impl Pipeline {
             // — the perplexity gate of a decode kernel, which the batched
             // prefill arm below never runs.
             let force_serial = std::env::var("CMF_NLL_SERIAL").as_deref() == Ok("1");
+            // A Qwen4 stack on a CUDA card: the document in the chunks a prompt takes, scored on the card
+            // (`qwen4_exp::score_ids`), where the serial arm below takes one forward and one vocabulary of
+            // logits a token. `None`: the card does not take the stack, and the serial arm scores it. An error
+            // of the card is the answer: the part of the sum it made is not continued on the host.
+            if task_mask.is_none()
+                && !force_serial
+                && let Some(b) = &mut self.qwen4_exp
+                && let Some(r) = crate::qwen4_exp::score_ids(&b.0, &b.1, &b.2, &mut b.3, ids, start, &self.inv_freq, self.pool.as_deref())
+            {
+                return r;
+            }
             if self.can_prefill_batched() && !graph_quality && !force_serial {
                 // prefill-GEMM: layer-major position chunks, lm_head batched
                 // (254MB lm_head read once per chunk, not per position).
@@ -14902,6 +14916,11 @@ impl Pipeline {
         }
         if self.o1_active() {
             return Some("an O(1) far field");
+        }
+        // The batch graph runs every layer once a token; a looped Qwen4 stack runs its core T times, and only
+        // its own forward does that (the host path, or the stack's walk on a CUDA card).
+        if self.qwen4_exp.as_ref().is_some_and(|b| crate::qwen4_exp::loop_passes(&b.0) > 1) {
+            return Some("a looped stack, scored by its own forward");
         }
         if self.dory.is_some()
             || self.hy4.is_some()

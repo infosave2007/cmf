@@ -618,6 +618,50 @@ reads a prompt in fewer rows a call (more room for experts). A spill past three 
 (`MemAvailable`, or a container's limit) is declined and the host runs the sequence, as is any spill under
 `CMF_HYB_HOST_EXPERTS=0`.
 
+## Qwen4-35B-A3B with a loop adapter
+
+[Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) is an adapter that lets the
+model's middle layers (12–27 of 40) run two or three times for every token. `cortiq convert --loop-sidecar` writes
+it as `<model>.loop.cmf`; beside the model file it is loaded with it, and `--loops N` sets the pass count (1 is the
+plain model, without the flag the adapter's own count).
+
+```bash
+cortiq convert --model ckpt_best.safetensors --output qwen4-35b-a3b-q4tp.cmf --loop-sidecar
+CMF_GPU=cuda cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --prompt "..."
+CMF_GPU=cuda cortiq serve qwen4-35b-a3b-q4tp.cmf --loops 2 --port 8080 --host 127.0.0.1
+```
+
+The server's endpoints and settings are in [The server](#the-server); the pass count is fixed when it starts.
+
+The card walks the passes itself. After layer 11 it keeps the state as the anchor and runs layers 12–27; for each
+further pass it applies the adapter's entry (the anchor moved towards the previous pass's exit, with a rank-128
+correction) and its mixers in front of layers 15, 19, 23 and 27, in f32 kernels (`q4_loop_entry`, `q4_loop_mix`);
+layers 28–39 follow once. Every pass has its own attention cache and DeltaNet state on the card (`--kv-cache
+per_loop`, as the adapter was trained), a prompt chunk runs all passes for its rows, and a decode step is replayed
+as a CUDA graph as at one pass. The draft head's rounds run under the loop: the window that verifies the drafts is
+a looped pass, and a row it rejects is taken back in every pass's state (`CMF_QWEN_LOOP_MTP=0` turns the rounds
+off). `--kv-cache last_loop` keeps one state set and reaches the same loss at two passes, but then a prompt is read
+token by token and no draft round runs. A stack cut over several cards through layers 12–27 runs on the host path.
+
+On an NVIDIA L4 with the `q4tp` file a second pass lowers the negative log-likelihood of the model's own
+reasoning (156 texts, 73 939 tokens) by 5.9 %, from 0.272 to 0.256; the adapter's PyTorch code on the bf16 weights
+gives 5.7 % on the same texts, and a third pass adds nothing. `cortiq serve`, a writing task after N tokens of
+code, 256 tokens, greedy, the mean of two runs:
+
+| prompt, tokens | 117 | 1 467 | 5 288 | 17 232 |
+|---|---:|---:|---:|---:|
+| 2 passes: first token, s | 0.18 | 1.03 | 3.71 | 13.8 |
+| 1 pass: first token, s | 0.13 | 0.74 | 2.64 | 9.8 |
+| 2 passes: decode, tok/s | 84 | 78 | 68 | 63 |
+| 1 pass: decode, tok/s | 109 | 103 | 89 | 81 |
+
+Peak card memory is 21.3 GB at either pass count; without the draft head two passes decode at 34–43 tok/s.
+
+`cortiq loglik` and the perplexity path score the family's stacks on the card in prompt chunks: a kernel takes each
+row's target log-probability and argmax from the head's logits (`q4_score`), so the logits never leave the card.
+The 156 texts above (110 872 tokens) take 112 s at one pass and 136 s at two on the L4, against 50 tokens a
+second one step at a time (`CMF_NLL_SERIAL=1`).
+
 ## Several cards
 
 A stack that does not fit one card is cut by layers over the cards the process is given. A card holds its
@@ -685,6 +729,10 @@ for Qwen4-35B-A3B, whose draft chain runs on the card on Ampere and later when t
 | `CMF_QWEN_HOLD_ALL=0` | the expert arena capped at the backbone's experts and filled by use, the route on the host at every layer, as before; by default it holds every expert of the backbone and the draft head when the card has the room |
 | `CMF_QWEN_PROMPT_GROUPED=0` | a prompt chunk's experts through expanded planes and cuBLAS' batched GEMMs, as before; by default grouped f16 tensor-core GEMMs from the raw slots (sm_80 and later) |
 | `CMF_QWEN_HOST_FALLBACK=0` | a Fast Code stack the cards refuse stops the process instead of running on the host |
+| `CMF_QWEN_LOOPS=N` (`--loops N`) | passes of layers 12–27 for a Qwen4-35B-A3B file with a loop sidecar beside it; 1: the plain model. Default: the sidecar's count |
+| `CMF_QWEN_LOOP_KV=per_loop\|last_loop` (`--kv-cache`) | the state of those layers per pass (default, as the adapter was trained) or one set, which reads a prompt token by token and runs no draft round |
+| `CMF_QWEN_LOOP_MTP=0` | no draft rounds under the loop |
+| `CMF_NLL_SERIAL=1` | `cortiq loglik` and the perplexity path score a Fast Code stack one decode step at a time instead of in prompt chunks on the card |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | the prompt's precision, see above |
 | `CMF_CUDA_BATCH=N` | prompt rows per chunk, 1024 by default |
 | `CMF_GPU_VRAM_MB=N` | the weight budget instead of the card's memory less 2 GB |

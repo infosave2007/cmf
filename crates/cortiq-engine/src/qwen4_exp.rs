@@ -10,6 +10,7 @@ use crate::loader::{Overlay, build_ffn_at, load_f32, load_matrix};
 use crate::pipeline::{FfnKind, MoeFfn, dense_ffn, moe_ffn, moe_ffn_route};
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
+use crate::qwen4_loop::{KvPolicy, LoopAdapter};
 use cortiq_core::{CmfError, CmfModel, LayerType, ModelArch, Qwen4ExpConfig, TensorDtype};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -213,6 +214,10 @@ pub struct Globals {
     /// Every skeleton matrix the device frame reads, for the one-time
     /// upload-and-pin before the expert arena takes the rest of the card.
     skeleton_idxs: Vec<usize>,
+    /// The recurrent-depth adapter (`qwen4_loop`) when the core layers run more than once per token; None is
+    /// the stock forward. The pass count is the adapter's for as long as the stack lives: the state of an extra
+    /// pass is only valid under the count it was written at.
+    pub(crate) looped: Option<LoopAdapter>,
 }
 
 #[derive(Clone)]
@@ -256,6 +261,17 @@ struct LayerState {
 pub struct State {
     hyper: Vec<f32>,
     layers: Vec<LayerState>,
+    /// A looped stack under the per-loop cache: the core layers' state for the extra passes,
+    /// `[pass - 1][layer - core_start]`. Pass `p` reads and writes set `p` alone, so it sees what pass `p` of
+    /// the earlier tokens left; pass 0 and the layers outside the core use `layers`. Every set holds the same
+    /// positions as `layers`. Empty without a loop and under the last-loop cache.
+    loop_layers: Vec<Vec<LayerState>>,
+    /// A looped token's anchor: the hyper state entering the core, which every extra pass starts from.
+    loop_anchor: Vec<f32>,
+    /// The hyper state the pass before left after the core's last layer.
+    loop_prev: Vec<f32>,
+    /// The last-loop cache: every core GDN layer's packed state as this token found it, `[layer - core_start]`.
+    loop_keep: Vec<Vec<f32>>,
     token_history: Vec<u32>,
     gpu_pool: Option<QwenGpuPool>,
     pub pos: usize,
@@ -653,6 +669,10 @@ impl State {
         Self {
             hyper: Vec::new(),
             layers: (0..n_layers).map(|_| LayerState::default()).collect(),
+            loop_layers: Vec::new(),
+            loop_anchor: Vec::new(),
+            loop_prev: Vec::new(),
+            loop_keep: Vec::new(),
             token_history: Vec::new(),
             gpu_pool: None,
             pos: 0,
@@ -800,6 +820,13 @@ impl State {
         for st in &mut self.layers {
             *st = LayerState::default();
         }
+        // the extra passes' sets stand at the same position as `layers`: they start over with it
+        for st in self.loop_layers.iter_mut().flatten() {
+            *st = LayerState::default();
+        }
+        self.loop_anchor.clear();
+        self.loop_prev.clear();
+        self.loop_keep.iter_mut().for_each(Vec::clear);
     }
 }
 
@@ -2553,6 +2580,32 @@ pub fn load(
         return Err(err("unsupported QSA head grouping"));
     }
 
+    // The loop adapter beside the file (`<stem>.loop.cmf`) and the pass count of this run, settled before the
+    // stack is read: more than one pass with no adapter for it, or an adapter of another function or another
+    // base, is an error here and never a stock run under a looped name.
+    let ple_layers: Vec<usize> = qc.ple_layer_ids.iter().filter_map(|&id| id.checked_sub(1)).collect();
+    let loop_err = |e: String| CmfError::Parse(format!("qwen4 loop: {e}"));
+    let looped = LoopAdapter::load(
+        model,
+        &crate::qwen4_loop::Base { hidden: cfg.hidden, hc: cfg.hc, layers: arch.num_layers, ple_layers: &ple_layers },
+    )
+    .map_err(loop_err)?;
+    if let Some(a) = &looped {
+        // The CUDA path walks the passes on the card (`gpu_cuda::qwen4`); on every other backend a looped token
+        // is the host path's (`loop_host_only`), and there a run that forbids the host path cannot be served.
+        // On CUDA that switch keeps its meaning: a card that refuses the stack ends the run with the reason.
+        if !loop_on_cuda() && std::env::var("CMF_QWEN_HOST_FALLBACK").is_ok_and(|v| v.trim() == "0") {
+            return Err(loop_err(format!(
+                "T={} passes run on a CUDA card or on the host path, and CMF_QWEN_HOST_FALLBACK=0 forbids the host path; unset it, or run one pass ({}=1)",
+                a.passes(),
+                crate::qwen4_loop::ENV_LOOPS
+            )));
+        }
+        a.announce(&loop_place(a));
+    }
+    // A looped run and the one-pass run beside it are told what the other runs on (`qwen4_loop::arms_note`).
+    crate::qwen4_loop::announce_arms(&model.path, looped.is_some(), loop_on_cuda());
+
     let head_hc = load_hc(model, "model.hyper_connection_mixer.", false)?;
     let lm_head_idx = model.tensor_index("lm_head.weight");
     let embed_idx = model.tensor_index("model.embed_tokens.weight");
@@ -2661,9 +2714,71 @@ pub fn load(
         lm_head_idx,
         embed_idx,
         skeleton_idxs,
+        looped,
     };
-    let state = State::new(layers.len());
+    let mut state = State::new(layers.len());
+    loop_host_only(&globals, &mut state);
     Ok((globals, layers, cfg, state))
+}
+
+/// Passes of the core layers per token: 1 for a stock stack, T under a loop adapter (`qwen4_loop`).
+pub fn loop_passes(globals: &Globals) -> usize {
+    globals.looped.as_ref().map_or(1, LoopAdapter::passes)
+}
+
+/// Whether a looped stack's passes may run on a card: the CUDA backend is the selected one. Its walk of a step is
+/// the adapter's own (`gpu_cuda::qwen4`, `LoopAdapter::schedule`); no other backend has one.
+fn loop_on_cuda() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        crate::gpu_cuda::selected()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
+}
+
+/// Speculation rounds under a looped stack, on the CUDA card with the per-loop cache; `CMF_QWEN_LOOP_MTP=0` turns
+/// them off. The window that verifies the drafts is a looped pass like any step, and the rows it does not keep are
+/// taken back in every pass's state, so each token that stands is the looped model's. The draft head was trained
+/// on the stock model's states; a looped stack accepts its drafts about as often (61 % of them at two passes and
+/// 67 % at three on the L4, q4tp), and the text parts from the run without drafts only where the stock model's
+/// does: at a near-tie that the window's precision decides the other way.
+fn loop_drafts(a: &LoopAdapter) -> bool {
+    loop_on_cuda() && a.kv() == KvPolicy::PerLoop && !std::env::var("CMF_QWEN_LOOP_MTP").is_ok_and(|v| v.trim() == "0")
+}
+
+/// The card does not take this stack (or stopped taking it): the sequence goes on along the host path. A looped
+/// run is then no longer on the code a one-pass run of the same command uses, and says so once
+/// (`qwen4_loop::arms_note`; the load line could not know).
+#[cfg(feature = "cuda")]
+fn cuda_refused(globals: &Globals, state: &mut State) {
+    state.cuda_off = true;
+    if globals.looped.is_some() {
+        crate::qwen4_loop::announce_arms(std::path::Path::new(""), true, false);
+    }
+}
+
+/// Where a looped stack runs and whether it drafts, for the load line.
+fn loop_place(a: &LoopAdapter) -> String {
+    let drafts = if loop_drafts(a) { "MTP drafts on (CMF_QWEN_LOOP_MTP=0 turns them off)" } else { "MTP drafts off" };
+    if loop_on_cuda() { format!("CUDA card (the host path if it refuses the stack), {drafts}") } else { format!("host path, {drafts}") }
+}
+
+/// A looped stack (T > 1) keeps off the wgpu device frames, which run every layer once per token: a token they
+/// answered would be the stock model's under a looped name. `device_off` is set at load and again at every
+/// forward (a new cut of the stack, `set_cards`, clears it); `forward_tokens_card`, `forward_cards`,
+/// `forward_stream_device` and `spec_round_card` read it before they do anything. The CUDA path walks the passes
+/// itself, so its switch is set only in a build without it; when the card refuses a looped stack `cuda_forward`
+/// sets it, and the sequence goes on along the host path, which walks them too.
+fn loop_host_only(globals: &Globals, state: &mut State) {
+    if globals.looped.is_some() {
+        state.device_off = true;
+        if !cfg!(feature = "cuda") {
+            state.cuda_off = true;
+        }
+    }
 }
 
 #[inline]
@@ -3689,6 +3804,217 @@ fn dynamic_moe_gpu(
     Some((out, picks))
 }
 
+/// Host time of a token by stage, summed over every layer and pass (`CMF_QWEN_PROF`).
+#[derive(Default)]
+struct StepTimes {
+    ple: std::time::Duration,
+    attn_hc: std::time::Duration,
+    mixer: std::time::Duration,
+    mlp_hc: std::time::Duration,
+    moe: std::time::Duration,
+}
+
+/// A stage's tap name: the stage's own in pass 0, so a stock run and the first pass of a looped one read the
+/// same; an extra pass of a looped stack carries its number (`attn_out_p2`).
+pub(crate) fn pass_label(label: &'static str, pass: usize) -> std::borrow::Cow<'static, str> {
+    if pass == 0 {
+        std::borrow::Cow::Borrowed(label)
+    } else {
+        std::borrow::Cow::Owned(format!("{label}_p{pass}"))
+    }
+}
+
+/// One layer over the hyper state: the PLE side channel, the attention-side HC mix, the layer's mixer (GDN or
+/// QSA) and its injection, then the MLP-side HC mix, the MoE and its injection. `pass` picks the recurrent
+/// state the layer reads and extends: pass 0 the stack's own (`State::layers`), an extra pass of a looped stack
+/// under the per-loop cache a set of its own (`State::loop_layers`), which holds what that same pass left at
+/// the earlier positions.
+#[allow(clippy::too_many_arguments)]
+fn layer_step(
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    looped: Option<&LoopAdapter>,
+    li: usize,
+    pass: usize,
+    token_id: u32,
+    position: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    times: &mut StepTimes,
+) {
+    let layer = &layers[li];
+    // Feed the logical layer into the shared residency manager. This lets
+    // Vulkan/DX12/Metal keep the hottest projections in VRAM while older
+    // layers fall back to the mmap-backed CPU representation.
+    crate::gpu::set_layer(li as i64);
+    let st = match looped.map(|a| (a.state_set(pass), a.core().0)) {
+        Some((set, core_start)) if set > 0 => &mut state.loop_layers[set - 1][li - core_start],
+        _ => &mut state.layers[li],
+    };
+    if let Some(ple) = &layer.ple
+        && std::env::var_os("CMF_QWEN_NO_PLE").is_none()
+    {
+        let t0 = std::time::Instant::now();
+        let side = ple_forward(
+            &state.hyper,
+            token_id,
+            &state.token_history,
+            ple,
+            cfg,
+            st,
+            pool,
+        );
+        for (h, s) in state.hyper.iter_mut().zip(side) {
+            *h += s;
+        }
+        times.ple += t0.elapsed();
+        observe(&pass_label("post_ple", pass), li, position, &state.hyper);
+    }
+    let t0 = std::time::Instant::now();
+    let (mixed, inject_w) = hc_mix(&layer.attn_hc, &state.hyper, cfg, pool);
+    times.attn_hc += t0.elapsed();
+    observe(&pass_label("attn_in", pass), li, position, &mixed);
+    let t0 = std::time::Instant::now();
+    let block = match &layer.mixer {
+        Mixer::Gdn(w) => gdn_forward(&mixed, w, &cfg.gdn, &mut st.gdn, pool),
+        Mixer::Qsa(w) => qsa_forward(&mixed, w, cfg, &mut st.qsa, position, inv_freq, pool),
+    };
+    times.mixer += t0.elapsed();
+    observe(&pass_label("attn_out", pass), li, position, &block);
+    inject(
+        &mut state.hyper,
+        &block,
+        inject_w.as_deref().expect("layer HC has injection"),
+        cfg,
+    );
+    observe(&pass_label("post_attn", pass), li, position, &state.hyper);
+    let t0 = std::time::Instant::now();
+    let (mixed, inject_w) = hc_mix(&layer.mlp_hc, &state.hyper, cfg, pool);
+    times.mlp_hc += t0.elapsed();
+    observe(&pass_label("moe_in", pass), li, position, &mixed);
+    let t0 = std::time::Instant::now();
+    // The card's expert arena admits a layer's winners one token late and counts on one visit of a layer per
+    // token; a looped stack visits its core layers once per pass, so its experts stay on the host.
+    #[cfg(feature = "gpu")]
+    let gpu_moe = if layer.latent.is_some() || looped.is_some() {
+        None
+    } else {
+        dynamic_moe_gpu(layer, li, &mixed, state, pool)
+    };
+    #[cfg(not(feature = "gpu"))]
+    let gpu_moe: Option<(Vec<f32>, Vec<usize>)> = None;
+    let block = match gpu_moe {
+        Some((block, _)) => block,
+        None => match &layer.latent {
+            Some(lat) => latent_moe(&layer.moe, lat, &mixed, pool),
+            // `moe_ffn` already routed once. The old implementation ran
+            // the 512×hidden router a SECOND time merely to predict a
+            // future cache fill, but the dynamic path computes the exact
+            // current route before dispatch and never consumed that
+            // prediction. Removing it saves 48 matrix passes per token.
+            None => moe_ffn(&layer.moe, &mixed, pool, None),
+        },
+    };
+    times.moe += t0.elapsed();
+    observe(&pass_label("moe_out", pass), li, position, &block);
+    inject(
+        &mut state.hyper,
+        &block,
+        inject_w.as_deref().expect("layer HC has injection"),
+        cfg,
+    );
+    observe(&pass_label("post_moe", pass), li, position, &state.hyper);
+}
+
+/// The last-loop cache, before an extra pass runs core layer `li`: put the layer's recurrent state back to what
+/// this token found. A GDN layer takes its packed state (conv ring and S) from the copy made before pass 0; a
+/// QSA layer drops the rows the pass before appended for this position, and the pass appends its own. What the
+/// last pass writes is then the only trace the token leaves.
+fn loop_rewind(layer: &Layer, cfg: &Cfg, state: &mut State, li: usize, core_start: usize, position: usize) {
+    let st = &mut state.layers[li];
+    match &layer.mixer {
+        Mixer::Gdn(_) => st.gdn.clone_from(&state.loop_keep[li - core_start]),
+        Mixer::Qsa(_) => {
+            st.qsa.raw_keys.truncate(position * cfg.index_kv_heads * cfg.index_dim);
+            st.qsa.keys.truncate(position * cfg.n_kv_heads * cfg.head_dim);
+            st.qsa.values.truncate(position * cfg.n_kv_heads * cfg.head_dim);
+        }
+    }
+}
+
+/// A token through a looped stack (`qwen4_loop`, T > 1): the layers before the core once, the core T times, the
+/// layers after it once.
+///
+/// ```text
+/// anchor = hyper after layer core_start - 1
+/// pass 0:  the core as the stock stack runs it                       -> exit s_0
+/// pass p:  hyper = entry_p(anchor, s_{p-1})
+///          for each core layer L:  hyper = mix_p(hyper, s_{p-1}) if L is a mixer layer;  layer L
+///                                                                    -> exit s_p
+/// ```
+///
+/// The message of every mixer of pass `p` is the whole exit of pass `p - 1`, which is complete before pass `p`
+/// starts. Under the per-loop cache pass `p` runs on state set `p` at every position, so all sets advance one
+/// position a token; under the last-loop cache there is one set, every pass of a token starts from the state
+/// the token found (`loop_rewind`) and only the last pass's writes stay.
+#[allow(clippy::too_many_arguments)]
+fn loop_token(
+    adapter: &LoopAdapter,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    token_id: u32,
+    position: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    times: &mut StepTimes,
+) {
+    let (cs, ce) = adapter.core();
+    let passes = adapter.passes();
+    let last_loop = adapter.kv() == KvPolicy::LastLoop;
+    // The extra passes' sets, made when the first token arrives (every set is then empty, as `layers` is).
+    let sets = if last_loop { 0 } else { passes - 1 };
+    if state.loop_layers.len() != sets || state.loop_layers.iter().any(|set| set.len() != ce - cs) {
+        state.loop_layers = (0..sets).map(|_| (cs..ce).map(|_| LayerState::default()).collect()).collect();
+    }
+    let looped = Some(adapter);
+    for li in 0..cs {
+        layer_step(layers, cfg, state, looped, li, 0, token_id, position, inv_freq, pool, times);
+    }
+    state.loop_anchor.clone_from(&state.hyper);
+    observe("loop_anchor", cs, position, &state.loop_anchor);
+    if last_loop {
+        state.loop_keep.resize_with(ce - cs, Vec::new);
+        for li in cs..ce {
+            if matches!(layers[li].mixer, Mixer::Gdn(_)) {
+                state.loop_keep[li - cs].clone_from(&state.layers[li].gdn);
+            }
+        }
+    }
+    for li in cs..ce {
+        layer_step(layers, cfg, state, looped, li, 0, token_id, position, inv_freq, pool, times);
+    }
+    for p in 1..passes {
+        state.loop_prev.clone_from(&state.hyper);
+        adapter.entry(p, &state.loop_anchor, &state.loop_prev, &mut state.hyper);
+        observe(&format!("loop_entry_p{p}"), cs, position, &state.hyper);
+        for li in cs..ce {
+            if let Some(m) = adapter.mixer_at(li) {
+                adapter.mix(p, m, &state.loop_prev, &mut state.hyper);
+                observe(&format!("loop_mix_p{p}"), li, position, &state.hyper);
+            }
+            if last_loop {
+                loop_rewind(&layers[li], cfg, state, li, cs, position);
+            }
+            layer_step(layers, cfg, state, looped, li, p, token_id, position, inv_freq, pool, times);
+        }
+    }
+    for li in ce..layers.len() {
+        layer_step(layers, cfg, state, looped, li, 0, token_id, position, inv_freq, pool, times);
+    }
+}
+
 /// Decode one token and return full-vocabulary logits. The state is entirely
 /// host-owned; GPU use is opportunistic per projection and therefore safe to
 /// change between requests or even between layers.
@@ -3704,6 +4030,7 @@ pub fn forward_token(
     logits: &mut Vec<f32>,
     want_logits: bool,
 ) {
+    loop_host_only(globals, state);
     #[cfg(feature = "cuda")]
     if cuda_forward(globals, layers, cfg, state, &[token_id], position, inv_freq, pool, logits, want_logits) {
         return;
@@ -3751,23 +4078,38 @@ pub fn forward_token(
         None
     };
     let token_t0 = std::time::Instant::now();
-    let mut ple_dt = std::time::Duration::ZERO;
-    let mut attn_hc_dt = std::time::Duration::ZERO;
-    let mut mixer_dt = std::time::Duration::ZERO;
-    let mut mlp_hc_dt = std::time::Duration::ZERO;
-    let mut moe_dt = std::time::Duration::ZERO;
+    let mut times = StepTimes::default();
+    // A token at a position the sequence has passed: the caller stepped back (a scorer walking a trie of
+    // continuations returns to a branch point and takes the next branch). The tokens before `position` are
+    // still the sequence: they are kept through the reset, and the replay below rebuilds the caches over them,
+    // every pass's state set of a looped stack included (the replay is this forward). Under the reset alone the
+    // token would run with nothing before it, its attention reading rows that were never stored.
+    let kept = (position > 0 && position < state.pos && position <= state.token_history.len()).then(|| {
+        let mut history = std::mem::take(&mut state.token_history);
+        history.truncate(position);
+        history
+    });
     if position == 0 || state.pos != position {
         state.reset();
+    }
+    let stepped_back = kept.is_some();
+    if let Some(history) = kept {
+        state.token_history = history;
     }
     if state.host_pos != position && state.token_history.len() == position {
         // The device path ran positions host_pos..position and then turned
         // off (a refused frame): the host's K/V, GDN and PLE caches never
         // saw them, and attention would index keys that were never stored.
         // Rebuild them from the token history (slow, but the text stays
-        // that of the device path).
-        tracing::warn!(
-            "qwen4: host caches rebuilt over {position} tokens after the device path turned off"
-        );
+        // that of the device path). A step back comes here too, with the
+        // tokens it kept.
+        if stepped_back {
+            tracing::debug!("qwen4: host caches rebuilt over {position} tokens after a step back");
+        } else {
+            tracing::warn!(
+                "qwen4: host caches rebuilt over {position} tokens after the device path turned off"
+            );
+        }
         if std::env::var_os("CMF_QWEN_PROF").is_some() {
             eprintln!("qwen4: replaying {position} tokens on the host path");
         }
@@ -3793,79 +4135,13 @@ pub fn forward_token(
     for _ in 0..cfg.hc {
         state.hyper.extend_from_slice(&emb);
     }
-    for (li, layer) in layers.iter().enumerate() {
-        // Feed the logical layer into the shared residency manager. This lets
-        // Vulkan/DX12/Metal keep the hottest projections in VRAM while older
-        // layers fall back to the mmap-backed CPU representation.
-        crate::gpu::set_layer(li as i64);
-        let st = &mut state.layers[li];
-        if let Some(ple) = &layer.ple
-            && std::env::var_os("CMF_QWEN_NO_PLE").is_none()
-        {
-            let t0 = std::time::Instant::now();
-            let side = ple_forward(
-                &state.hyper,
-                token_id,
-                &state.token_history,
-                ple,
-                cfg,
-                st,
-                pool,
-            );
-            for (h, s) in state.hyper.iter_mut().zip(side) {
-                *h += s;
+    match globals.looped.as_ref() {
+        None => {
+            for li in 0..layers.len() {
+                layer_step(layers, cfg, state, None, li, 0, token_id, position, inv_freq, pool, &mut times);
             }
-            ple_dt += t0.elapsed();
-            observe("post_ple", li, position, &state.hyper);
         }
-        let t0 = std::time::Instant::now();
-        let (mixed, inject_w) = hc_mix(&layer.attn_hc, &state.hyper, cfg, pool);
-        attn_hc_dt += t0.elapsed();
-        observe("attn_in", li, position, &mixed);
-        let t0 = std::time::Instant::now();
-        let block = match &layer.mixer {
-            Mixer::Gdn(w) => gdn_forward(&mixed, w, &cfg.gdn, &mut st.gdn, pool),
-            Mixer::Qsa(w) => qsa_forward(&mixed, w, cfg, &mut st.qsa, position, inv_freq, pool),
-        };
-        mixer_dt += t0.elapsed();
-        observe("attn_out", li, position, &block);
-        inject(
-            &mut state.hyper,
-            &block,
-            inject_w.as_deref().expect("layer HC has injection"),
-            cfg,
-        );
-        observe("post_attn", li, position, &state.hyper);
-        let t0 = std::time::Instant::now();
-        let (mixed, inject_w) = hc_mix(&layer.mlp_hc, &state.hyper, cfg, pool);
-        mlp_hc_dt += t0.elapsed();
-        observe("moe_in", li, position, &mixed);
-        let t0 = std::time::Instant::now();
-        #[cfg(feature = "gpu")]
-        let gpu_moe = if layer.latent.is_some() { None } else { dynamic_moe_gpu(layer, li, &mixed, state, pool) };
-        #[cfg(not(feature = "gpu"))]
-        let gpu_moe: Option<(Vec<f32>, Vec<usize>)> = None;
-        let block = match gpu_moe {
-            Some((block, _)) => block,
-            None => match &layer.latent {
-                Some(lat) => latent_moe(&layer.moe, lat, &mixed, pool),
-                // `moe_ffn` already routed once. The old implementation ran
-                // the 512×hidden router a SECOND time merely to predict a
-                // future cache fill, but the dynamic path computes the exact
-                // current route before dispatch and never consumed that
-                // prediction. Removing it saves 48 matrix passes per token.
-                None => moe_ffn(&layer.moe, &mixed, pool, None),
-            },
-        };
-        moe_dt += t0.elapsed();
-        observe("moe_out", li, position, &block);
-        inject(
-            &mut state.hyper,
-            &block,
-            inject_w.as_deref().expect("layer HC has injection"),
-            cfg,
-        );
-        observe("post_moe", li, position, &state.hyper);
+        Some(adapter) => loop_token(adapter, layers, cfg, state, token_id, position, inv_freq, pool, &mut times),
     }
     crate::gpu::set_layer(-1);
     let head_t0 = std::time::Instant::now();
@@ -3886,11 +4162,11 @@ pub fn forward_token(
         eprintln!(
             "qwen-prof pos={position} total={:.3}s ple={:.3}s attn_hc={:.3}s mixer={:.3}s mlp_hc={:.3}s moe={:.3}s head={:.3}s",
             token_t0.elapsed().as_secs_f64(),
-            ple_dt.as_secs_f64(),
-            attn_hc_dt.as_secs_f64(),
-            mixer_dt.as_secs_f64(),
-            mlp_hc_dt.as_secs_f64(),
-            moe_dt.as_secs_f64(),
+            times.ple.as_secs_f64(),
+            times.attn_hc.as_secs_f64(),
+            times.mixer.as_secs_f64(),
+            times.mlp_hc.as_secs_f64(),
+            times.moe.as_secs_f64(),
             head_dt.as_secs_f64(),
         );
         #[cfg(feature = "gpu")]
@@ -4792,7 +5068,7 @@ fn cuda_spec_round(
             host_fallback_or_exit(&e);
             eprintln!("qwen4 cuda: {e}; the sequence continues on the host path");
             drop(dev);
-            state.cuda_off = true;
+            cuda_refused(globals, state);
             None
         }
     }
@@ -4958,6 +5234,28 @@ pub fn prefill_call() -> usize {
     prefill_chunk()
 }
 
+/// [`prefill_call`] for this stack. A looped stack whose passes no card walks reads its prompt on the host path,
+/// where a call is a plain loop over its tokens however many it is given: it takes one token a call, so the
+/// caller's look at its cancel flag comes after every token and not after a chunk sized for a card. With a live
+/// CUDA device the card walks the passes of a whole chunk, and the call is the stock one; the first call of a
+/// sequence, which builds the device or records its refusal, is one token too.
+pub fn prefill_call_for(globals: &Globals, state: &State) -> usize {
+    if globals.looped.is_some() && !loop_card_live(state) { 1 } else { prefill_call() }
+}
+
+/// A CUDA device that walks this looped stack's passes exists and has not been turned off.
+fn loop_card_live(state: &State) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        loop_on_cuda() && !state.cuda_off && state.cuda.is_some()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = state;
+        false
+    }
+}
+
 /// Several consecutive tokens (`ids` at `pos0..`), logits of the last one
 /// when `want_logits`. The device path runs them in one frame per layer;
 /// otherwise each token takes the host path.
@@ -4994,6 +5292,7 @@ const PIPE_MIN: usize = 256;
 /// state and top-k logits): the device gets the ids by position for the call
 /// (`Dev::teacher_ids`) and none outlive it, so a pass of other tokens (a
 /// window's re-run) is not dumped.
+/// With `score` the chunks are scored on the way (`Scored`).
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn cuda_run(
@@ -5006,14 +5305,88 @@ fn cuda_run(
     pos0: usize,
     pool: Option<&Pool>,
     logits: Option<&mut Vec<f32>>,
+    score: Option<&mut Scored>,
 ) -> Result<(), String> {
     dev.teacher_ids(pos0, ids);
-    let r = cuda_run_chunks(globals, layers, cfg, dev, history, ids, pos0, pool, logits);
+    let r = cuda_run_chunks(globals, layers, cfg, dev, history, ids, pos0, pool, logits, score);
     dev.teacher_ids(0, &[]);
     r
 }
 
-/// `cuda_run` without the teacher dump's ids.
+/// The first row of a chunk of `rows` rows at position `pos0` that a score starting at position `start` takes
+/// (`rows`: none of them, the chunk only builds the state the later ones are scored on).
+#[cfg(any(feature = "cuda", test))]
+fn score_from(pos0: usize, rows: usize, start: usize) -> usize {
+    start.saturating_sub(pos0).min(rows)
+}
+
+/// A teacher-forced score that rides a prompt's chunk walk (`cuda_run_chunks`, a walk from position 0): every
+/// chunk goes through the card and stands exactly as a prompt's does, and its rows at positions `start..` are
+/// scored there against the token that follows each (`Dev::forward_score`), so a chunk brings back two words a
+/// scored row instead of a vocabulary of logits a token.
+#[cfg(feature = "cuda")]
+struct Scored<'a> {
+    /// `next[p]`: the token after the one at position `p`.
+    next: &'a [u32],
+    /// The first scored position.
+    start: usize,
+    /// The sum of `-ln p(next)` over the scored positions, in f64, and their count.
+    nll: f64,
+    cnt: usize,
+    /// Scored positions whose most likely token was the one that followed.
+    top1: usize,
+    /// `CMF_PPL_TRACE`: a line a scored position, as the serial scorer prints (without the two logits, which
+    /// stay on the card).
+    trace: bool,
+    /// The walk stopped at a row whose log-probability was not finite: the `Err` is the score's, the card's
+    /// chunk stands and its device is whole.
+    bad: bool,
+    lp: Vec<f32>,
+    arg: Vec<u32>,
+}
+
+#[cfg(feature = "cuda")]
+impl Scored<'_> {
+    /// One chunk of the walk, `rows` tokens at position `pos0` (their embedding rows `emb`, a layer's n-gram rows
+    /// from `ple`), through the card and scored. A row whose log-probability is not finite (a NaN or infinite
+    /// logit, a target outside the vocabulary) ends the score with an `Err` and `bad` set: a sum with it in is
+    /// not a measure.
+    fn chunk(
+        &mut self,
+        dev: &mut crate::gpu_cuda::qwen4::Dev,
+        layers: &[Layer],
+        emb: &[f32],
+        ple: &dyn Fn(usize) -> Vec<Vec<f32>>,
+        pos0: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        let from = score_from(pos0, rows, self.start);
+        let targets = self
+            .next
+            .get(pos0 + from..pos0 + rows)
+            .ok_or_else(|| format!("qwen4 cuda: no next tokens for the rows at {}..{}", pos0 + from, pos0 + rows))?;
+        dev.forward_score(layers, emb, ple, pos0, from, targets, &mut self.lp, &mut self.arg)?;
+        if self.lp.len() != targets.len() || self.arg.len() != targets.len() {
+            return Err(format!("qwen4 cuda: {} scores came back for {} rows at {}", self.lp.len(), targets.len(), pos0 + from));
+        }
+        for (j, ((&lp, &top), &target)) in self.lp.iter().zip(&self.arg).zip(targets).enumerate() {
+            let pos = pos0 + from + j;
+            if !lp.is_finite() {
+                self.bad = true;
+                return Err(format!("qwen4 cuda: the log-probability of token {target} at position {pos} is {lp}"));
+            }
+            self.nll -= lp as f64;
+            self.cnt += 1;
+            self.top1 += usize::from(top == target);
+            if self.trace && pos < 10_000 {
+                eprintln!("pos {pos:3} tgt {target:6} nll {:7.3} | top1 {top:6}", -lp);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `cuda_run` without the teacher dump's ids. A scored walk (`score`) brings no logits back.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn cuda_run_chunks(
@@ -5026,6 +5399,7 @@ fn cuda_run_chunks(
     pos0: usize,
     pool: Option<&Pool>,
     mut logits: Option<&mut Vec<f32>>,
+    mut score: Option<&mut Scored>,
 ) -> Result<(), String> {
     let h = cfg.hidden;
     let chunk = dev.chunk().max(1);
@@ -5038,8 +5412,10 @@ fn cuda_run_chunks(
     // the history of a later chunk also holds the chunks before it
     let mut grown: Vec<u32> = Vec::new();
     // several chunks over several cards: a pipeline, every card on a chunk of its own (`Dev::forward_parts`),
-    // this thread making a chunk's host rows while the cards run the ones before
-    if dev.cards() > 1 && !dev.want_trace && crate::gpu_cuda::qwen4::pipe_on() && ids.len() >= 2 * PIPE_MIN {
+    // this thread making a chunk's host rows while the cards run the ones before. Not for a scored walk: the
+    // pipeline brings back the last chunk's logits alone, and every chunk of a score brings its rows' results,
+    // so its chunks take the cards one after another.
+    if dev.cards() > 1 && !dev.want_trace && crate::gpu_cuda::qwen4::pipe_on() && ids.len() >= 2 * PIPE_MIN && score.is_none() {
         // The part a card takes at a time. A part costs a card about 90 ms whatever its rows (every expert of
         // its layers is read once a part, 17 GB a card) and 0.185 ms a token on a V100, and with four cards a
         // prompt of N tokens in parts of p takes (N / p + 3) parts: the least at p = sqrt(N * 90 / (3 * 0.185)),
@@ -5111,7 +5487,13 @@ fn cuda_run_chunks(
             eprintln!("qwen4 cuda: host rows of {} tokens {:.1} ms", part.len(), t0.elapsed().as_secs_f64() * 1e3);
         }
         let lg = if end == ids.len() { logits.take() } else { None };
-        if lazy {
+        if let Some(sc) = score.as_deref_mut() {
+            // the chunk as below, with the same n-gram rows asked for the same way, and its rows scored
+            let rows_of = |li: usize| ple_rows_of(layers, cfg, history, part, pool, Some(li)).into_iter().nth(li).unwrap_or_default();
+            let eager = |li: usize| ple.get(li).cloned().unwrap_or_default();
+            let rows: &dyn Fn(usize) -> Vec<Vec<f32>> = if lazy { &rows_of } else { &eager };
+            sc.chunk(dev, layers, &emb, rows, pos0 + off, part.len())?;
+        } else if lazy {
             let rows_of = |li: usize| ple_rows_of(layers, cfg, history, part, pool, Some(li)).into_iter().nth(li).unwrap_or_default();
             dev.forward_lazy(layers, &emb, &rows_of, pos0 + off, lg)?;
         } else {
@@ -5194,25 +5576,12 @@ fn host_fallback_or_exit(why: &str) {
     }
 }
 
-/// The whole stack of `ids` at `position..` on the CUDA card
-/// (`gpu_cuda::qwen4`). Returns `false` when that path is not available or
-/// has refused: the caller then runs the tokens on the host path, which
-/// replays the history into its own caches first.
+/// The stack's device on the CUDA card (`state.cuda`), made by the first call. Returns `false` when the CUDA
+/// path is not this stack's: another backend is selected, the path was turned off, or the card refused the stack
+/// (`state.cuda_off` then stays set). `cuda_forward` and `score_ids` both start here.
 #[cfg(feature = "cuda")]
-#[allow(clippy::too_many_arguments)]
-fn cuda_forward(
-    globals: &Globals,
-    layers: &[Layer],
-    cfg: &Cfg,
-    state: &mut State,
-    ids: &[u32],
-    position: usize,
-    inv_freq: &[f32],
-    pool: Option<&Pool>,
-    logits: &mut Vec<f32>,
-    want_logits: bool,
-) -> bool {
-    if state.cuda_off || ids.is_empty() || !crate::gpu_cuda::selected() {
+fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, inv_freq: &[f32], pool: Option<&Pool>) -> bool {
+    if state.cuda_off || !crate::gpu_cuda::selected() {
         return false;
     }
     // the wgpu device path never runs beside this one
@@ -5222,15 +5591,18 @@ fn cuda_forward(
     }
     if !crate::gpu_cuda::enabled() {
         host_fallback_or_exit("the CUDA backend is not available");
-        state.cuda_off = true;
+        cuda_refused(globals, state);
         return false;
     }
     if state.cuda.is_none() {
         ple_lock(layers);
-        // the file's MTP draft head (`CMF_QWEN_MTP=0` leaves it out)
+        // the file's MTP draft head (`CMF_QWEN_MTP=0` leaves it out); a looped stack that runs no draft round
+        // (`loop_drafts`) leaves it out too, with its experts and its cache
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
-            if let Some(model) = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc()) {
+            if globals.looped.as_ref().is_none_or(loop_drafts)
+                && let Some(model) = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
+            {
                 state.mtp = MtpHead::load(&model, model.arch());
             }
         }
@@ -5301,7 +5673,7 @@ fn cuda_forward(
                         Err(e) => {
                             host_fallback_or_exit(&e);
                             eprintln!("qwen4 cuda: {e}; staying on the host path");
-                            state.cuda_off = true;
+                            cuda_refused(globals, state);
                             return false;
                         }
                     }
@@ -5328,10 +5700,34 @@ fn cuda_forward(
             Err(e) => {
                 host_fallback_or_exit(&e);
                 eprintln!("qwen4 cuda: {e}; staying on the host path");
-                state.cuda_off = true;
+                cuda_refused(globals, state);
                 return false;
             }
         }
+    }
+    true
+}
+
+/// The whole stack of `ids` at `position..` on the CUDA card
+/// (`gpu_cuda::qwen4`). Returns `false` when that path is not available or
+/// has refused: the caller then runs the tokens on the host path, which
+/// replays the history into its own caches first.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_forward(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    ids: &[u32],
+    position: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    logits: &mut Vec<f32>,
+    want_logits: bool,
+) -> bool {
+    if ids.is_empty() || !cuda_open(globals, layers, cfg, state, inv_freq, pool) {
+        return false;
     }
     let Some(mut dev) = state.cuda.take() else {
         return false;
@@ -5339,8 +5735,22 @@ fn cuda_forward(
     let check = cuda_check_on();
     dev.want_trace = check;
     let res = (|| -> Result<bool, String> {
+        // A token at a position the sequence has passed: the caller stepped back (a scorer walking a trie of
+        // continuations returns to a branch point). The tokens before `position` are still the sequence: they
+        // are kept through the reset, and the branch below runs them again on the card, every pass's state set
+        // of a looped stack included. They are put back before the device's own reset, with the state standing
+        // at `position`: if the card fails here, the host path finds the same history and replays it itself.
+        let kept = (position > 0 && position < state.pos && position <= state.token_history.len()).then(|| {
+            let mut history = std::mem::take(&mut state.token_history);
+            history.truncate(position);
+            history
+        });
         if position == 0 || state.pos != position {
             state.reset();
+            if let Some(history) = kept {
+                state.token_history = history;
+                state.pos = position;
+            }
             dev.reset()?;
         }
         if dev.pos != position {
@@ -5350,7 +5760,7 @@ fn cuda_forward(
                 return Ok(false);
             }
             dev.reset()?;
-            cuda_run(globals, layers, cfg, &mut dev, &[], &state.token_history, 0, pool, None)?;
+            cuda_run(globals, layers, cfg, &mut dev, &[], &state.token_history, 0, pool, None, None)?;
         }
         cuda_run(
             globals,
@@ -5362,6 +5772,7 @@ fn cuda_forward(
             position,
             pool,
             if want_logits { Some(&mut *logits) } else { None },
+            None,
         )?;
         Ok(true)
     })();
@@ -5389,8 +5800,89 @@ fn cuda_forward(
             host_fallback_or_exit(&e);
             eprintln!("qwen4 cuda: {e}; the sequence continues on the host path");
             drop(dev);
-            state.cuda_off = true;
+            cuda_refused(globals, state);
             false
+        }
+    }
+}
+
+/// `score_ids` on the CUDA card: `None` when the card does not take the stack (`cuda_open`), or in the check
+/// mode (`CMF_QWEN_CUDA_CHECK=1`), whose comparison with the host path belongs to the token-by-token forward.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_score(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    ids: &[u32],
+    start: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+) -> Option<Result<(f64, usize), String>> {
+    let n = ids.len().checked_sub(1).filter(|&n| n > 0)?;
+    if cuda_check_on() || !cuda_open(globals, layers, cfg, state, inv_freq, pool) {
+        return None;
+    }
+    let mut dev = state.cuda.take()?;
+    dev.want_trace = false;
+    let chunk = dev.chunk().max(1);
+    let t0 = std::time::Instant::now();
+    let mut sc = Scored {
+        next: &ids[1..],
+        start,
+        nll: 0.0,
+        cnt: 0,
+        top1: 0,
+        trace: std::env::var("CMF_PPL_TRACE").is_ok(),
+        bad: false,
+        lp: Vec::new(),
+        arg: Vec::new(),
+    };
+    // A sequence of its own from position 0, as `cuda_forward` starts one: the host state and the card's cleared.
+    // Then the tokens in the calls a card's prompt comes in (`prefill_call`: the device is in hand, and it walks
+    // a looped stack's passes over a whole chunk), each with the tokens before it as its history and the host
+    // state moved on after it, as `cuda_forward` does after a call that stood.
+    state.reset();
+    let call = prefill_call().max(1);
+    let mut run = dev.reset();
+    let mut pos = 0;
+    while run.is_ok() && pos < n {
+        let end = (pos + call).min(n);
+        run = cuda_run(globals, layers, cfg, &mut dev, &state.token_history, &ids[pos..end], pos, pool, None, Some(&mut sc));
+        if run.is_ok() {
+            state.token_history.extend_from_slice(&ids[pos..end]);
+            state.pos = end;
+            pos = end;
+        }
+    }
+    match run {
+        Ok(()) => {
+            state.cuda = Some(dev);
+            let secs = t0.elapsed().as_secs_f64();
+            tracing::info!(
+                "qwen4 nll: {n} rows through the card in chunks of {chunk} in {secs:.1} s ({:.1} rows/s), {} scored on it, the next token the most likely one at {}",
+                n as f64 / secs.max(1e-9),
+                sc.cnt,
+                sc.top1
+            );
+            Some(Ok((sc.nll, sc.cnt)))
+        }
+        // a row without a finite score: the card did its work and keeps its device; the host state goes back to
+        // an empty sequence, so the next forward starts both over
+        Err(e) if sc.bad => {
+            state.cuda = Some(dev);
+            state.reset();
+            Some(Err(e))
+        }
+        Err(e) => {
+            // the device's state is undefined after an error: it goes, and the path stays off as after any
+            // refusal in the middle of a sequence; the part of the sum made so far is dropped with it
+            host_fallback_or_exit(&e);
+            drop(dev);
+            cuda_refused(globals, state);
+            state.reset();
+            Some(Err(format!("{e}; the score stopped on the card after {} scored rows and is not continued on the host", sc.cnt)))
         }
     }
 }
@@ -5472,7 +5964,7 @@ fn cuda_check(
         };
         let r = rel(hv, dv);
         if r > worst.0 || worst.1.is_empty() {
-            worst = (r, label, *li);
+            worst = (r, label.as_ref(), *li);
         }
         if *label == "logits" {
             let arg = |v: &[f32]| v.iter().enumerate().fold((0usize, f32::MIN), |m, (i, &x)| if x > m.1 { (i, x) } else { m }).0;
@@ -5507,6 +5999,48 @@ fn cuda_check(
     );
 }
 
+/// The teacher-forced score of `ids` on the CUDA card: the tokens `ids[..n - 1]` run from position 0 as a prompt
+/// does (the calls of `prefill_call_for` and in them the chunks of the device's capacity, the same embedding and
+/// n-gram rows, positions and committed state as `forward_tokens` gives a prompt; a looped stack walks its
+/// passes, a row a chunk under the last-loop cache), and every position `p >= start` is scored on the card
+/// against `ids[p + 1]`: a chunk brings back its rows' log-probabilities instead of a vocabulary of logits a
+/// token. Returns the sum of `-ln p` (f64) and the count. Over several cards the chunks take the cards one
+/// after another (the prompt pipeline of `Dev::forward_parts` brings back its last chunk's logits alone).
+///
+/// `None`: the card does not take this stack (a build without the `cuda` feature, another backend selected, the
+/// CUDA path turned off for this state, the card refusing the stack when the device is made), or there is
+/// nothing to score; nothing was scored and the caller scores its own way.
+///
+/// `Some(Err)`: the card failed on the way, or a scored row's log-probability was not finite (a NaN or infinite
+/// logit, a token outside the vocabulary). The sum made so far is dropped, never continued on the host, and the
+/// state is an empty sequence (position 0). After a failure of the card its device is gone and the CUDA path is
+/// off for this state, as after a failed forward.
+///
+/// After `Some(Ok)` the state is what a prompt of `ids[..n - 1]` leaves: the sequence stands at position
+/// `n - 1` on the card with those tokens as its history, and may be continued with `ids[n - 1]`.
+#[allow(clippy::too_many_arguments)]
+pub fn score_ids(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    ids: &[u32],
+    start: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+) -> Option<Result<(f64, usize), String>> {
+    loop_host_only(globals, state);
+    #[cfg(feature = "cuda")]
+    {
+        cuda_score(globals, layers, cfg, state, ids, start, inv_freq, pool)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (layers, cfg, ids, start, inv_freq, pool);
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn forward_tokens(
     globals: &Globals,
@@ -5520,6 +6054,7 @@ pub fn forward_tokens(
     logits: &mut Vec<f32>,
     want_logits: bool,
 ) {
+    loop_host_only(globals, state);
     #[cfg(feature = "cuda")]
     if cuda_forward(globals, layers, cfg, state, ids, pos0, inv_freq, pool, logits, want_logits) {
         return;
@@ -5749,6 +6284,15 @@ pub fn capture_window(
     pool: Option<&Pool>,
 ) -> Result<Vec<Vec<f32>>, String> {
     use crate::gpu_wgpu::qwen4 as q4;
+    // The capture reads the device frames, and a looped stack runs none: its core layers see T MoE inputs a
+    // token, which the one-row-a-token capture has no place for.
+    if let Some(a) = &globals.looped {
+        return Err(format!(
+            "the calibration capture runs on the device frames, and a looped stack (T={}) runs none of them; capture with {}=1",
+            a.passes(),
+            crate::qwen4_loop::ENV_LOOPS
+        ));
+    }
     let first = layers.first().ok_or("no layers")?;
     let hidden = first.moe.experts.first().ok_or("no experts")?.gate_proj.cols();
     let ne = first.moe.experts.len();
@@ -8999,6 +9543,13 @@ pub fn spec_round(
     pool: Option<&Pool>,
     is_stop: &dyn Fn(u32) -> bool,
 ) -> Option<SpecRound> {
+    // The draft head was trained on one pass of every layer, and the wgpu frames that would verify its drafts
+    // run one: under a looped stack no round runs but the CUDA card's (`loop_drafts`).
+    if let Some(a) = globals.looped.as_ref()
+        && !loop_drafts(a)
+    {
+        return None;
+    }
     #[cfg(feature = "cuda")]
     if crate::gpu_cuda::selected() {
         return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop);
@@ -9687,6 +10238,33 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_score_takes_every_position_from_start_once() {
+        // a document of n tokens runs its first n - 1; whatever the chunk (one row under the last-loop cache of a
+        // looped stack), the rows scored are the positions start..n - 1, each once and in order
+        for n in [2usize, 3, 9, 100] {
+            let run = n - 1;
+            for chunk in [1usize, 2, 7, 8, 64, 4096] {
+                for start in [0usize, 1, 5, 8, 98, 99, 100, 500] {
+                    let (mut pos, mut scored) = (0usize, Vec::new());
+                    while pos < run {
+                        let rows = chunk.min(run - pos);
+                        let from = score_from(pos, rows, start);
+                        assert!(from <= rows);
+                        scored.extend(pos + from..pos + rows);
+                        pos += rows;
+                    }
+                    let want: Vec<usize> = (start.min(run)..run).collect();
+                    assert_eq!(scored, want, "n {n}, chunk {chunk}, start {start}");
+                }
+            }
+        }
+        // a chunk wholly before the start scores no row, one at or after it every row, one across it the rest
+        assert_eq!(score_from(0, 8, 8), 8);
+        assert_eq!(score_from(8, 8, 8), 0);
+        assert_eq!(score_from(4, 8, 6), 2);
+    }
+
+    #[test]
     fn dynamic_pool_percent_is_bounded_per_policy() {
         // GLM's 40% default leaves a physical-VRAM reserve for static
         // attention/control tensors and transient cold-expert staging; the
@@ -9757,5 +10335,464 @@ mod tests {
         assert_eq!(shifted_token(&[1, eos], 3, 1, eos), eos);
         assert_eq!(shifted_token(&[1, 2], eos, 1, eos), 2);
         assert_eq!(shifted_token(&[], 3, 2, eos), eos);
+    }
+
+    // ── a looped stack (`qwen4_loop`) on the host path ──
+    //
+    // A made-up stack with the real one's shape: two streams of eight, six layers with GDN and QSA mixers in
+    // turn, a routed MoE with a gated shared expert in every layer, no PLE. The core is layers 1..=4, with
+    // cross-pass mixers before layers 2 and 4.
+
+    use crate::pipeline::{Act, DenseFfn};
+    use crate::qwen4_loop::testkit::{Rng, adapter, record};
+
+    const LOOP_HIDDEN: usize = 8;
+    const LOOP_HC: usize = 2;
+    const LOOP_LAYERS: usize = 6;
+    const LOOP_CORE: (usize, usize) = (1, 5);
+    const LOOP_MIXERS: [usize; 2] = [2, 4];
+    const LOOP_VOCAB: usize = 16;
+    /// Nine positions: the QSA index then drops whole blocks of keys, so a pass reads a chosen part of its set.
+    const LOOP_IDS: [u32; 9] = [3, 7, 1, 12, 7, 0, 9, 15, 4];
+
+    struct LoopStack {
+        globals: Globals,
+        layers: Vec<Layer>,
+        cfg: Cfg,
+        inv_freq: Vec<f32>,
+    }
+
+    fn loop_mat(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> QTensor {
+        QTensor::from_f32(rng.vec(rows * cols, scale), rows, cols)
+    }
+
+    fn loop_hc(rng: &mut Rng, cfg: &Cfg, inject: bool) -> GatedResidual {
+        let n = cfg.hc * cfg.hidden;
+        GatedResidual {
+            norm: rng.vec(n, 0.1),
+            down: loop_mat(rng, 3, n, 0.5),
+            up: loop_mat(rng, n, 3, 0.5),
+            inject: inject.then(|| loop_mat(rng, cfg.hc, n, 0.5)),
+            down_idx: None,
+            up_idx: None,
+            inject_idx: None,
+        }
+    }
+
+    fn loop_dense(rng: &mut Rng, hidden: usize, inter: usize) -> DenseFfn {
+        DenseFfn {
+            gate_proj: loop_mat(rng, inter, hidden, 0.5),
+            up_proj: loop_mat(rng, inter, hidden, 0.5),
+            down_proj: loop_mat(rng, hidden, inter, 0.5),
+            act: Act::Silu,
+            down_t: None,
+            segs: Vec::new(),
+        }
+    }
+
+    fn loop_moe(rng: &mut Rng, hidden: usize) -> MoeFfn {
+        MoeFfn {
+            router: loop_mat(rng, 4, hidden, 1.0),
+            experts: (0..4).map(|_| loop_dense(rng, hidden, 6)).collect(),
+            top_k: 2,
+            norm_topk_prob: true,
+            router_sigmoid: false,
+            sigmoid_denom_eps: 1e-6,
+            expert_bias: None,
+            routed_scaling: 1.0,
+            route_tau: None,
+            shared: Some((loop_dense(rng, hidden, 6), Some(loop_mat(rng, 1, hidden, 0.5)))),
+            stats: std::cell::RefCell::new(Vec::new()),
+            act_sq: std::cell::RefCell::new(Vec::new()),
+            act_rows: std::cell::RefCell::new(Vec::new()),
+            mask: None,
+            per_expert_scale: None,
+            router_input_norm: false,
+            resonance: None,
+            grown: Vec::new(),
+        }
+    }
+
+    fn loop_mixer(rng: &mut Rng, cfg: &Cfg, li: usize) -> Mixer {
+        let h = cfg.hidden;
+        if li.is_multiple_of(2) {
+            let g = &cfg.gdn;
+            let vd = g.num_v_heads * g.value_head_dim;
+            Mixer::Gdn(GdnWeights {
+                in_proj_qkv: loop_mat(rng, g.conv_dim(), h, 0.5),
+                in_proj_z: loop_mat(rng, vd, h, 0.5),
+                in_proj_a: loop_mat(rng, g.num_v_heads, h, 0.5),
+                in_proj_b: loop_mat(rng, g.num_v_heads, h, 0.5),
+                conv1d: rng.vec(g.conv_dim() * g.conv_kernel, 0.5),
+                a_log: rng.vec(g.num_v_heads, 0.5),
+                dt_bias: rng.vec(g.num_v_heads, 0.5),
+                norm: rng.vec(g.value_head_dim, 0.5).into_iter().map(|v| 1.0 + v).collect(),
+                out_proj: loop_mat(rng, h, vd, 0.5),
+            })
+        } else {
+            Mixer::Qsa(QsaWeights {
+                q_proj: loop_mat(rng, cfg.n_heads * cfg.head_dim * 2, h, 0.5),
+                k_proj: loop_mat(rng, cfg.n_kv_heads * cfg.head_dim, h, 0.5),
+                v_proj: loop_mat(rng, cfg.n_kv_heads * cfg.head_dim, h, 0.5),
+                o_proj: loop_mat(rng, h, cfg.n_heads * cfg.head_dim, 0.5),
+                q_norm: rng.vec(cfg.head_dim, 0.1),
+                k_norm: rng.vec(cfg.head_dim, 0.1),
+                index_qk: loop_mat(rng, (cfg.index_heads + cfg.index_kv_heads) * cfg.index_dim, h, 0.5),
+                index_q_norm: rng.vec(cfg.index_dim, 0.1),
+                index_k_norm: rng.vec(cfg.index_dim, 0.1),
+            })
+        }
+    }
+
+    /// The stack, the same weights at every call; `looped` is the adapter it runs under (None: stock).
+    fn loop_stack(looped: Option<LoopAdapter>) -> LoopStack {
+        let cfg = Cfg {
+            hidden: LOOP_HIDDEN,
+            hc: LOOP_HC,
+            eps: 1e-6,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 4,
+            rotary_dim: 4,
+            index_heads: 1,
+            index_kv_heads: 1,
+            index_dim: 4,
+            index_budget: 4,
+            compress_ratio: 2,
+            gdn: GdnCfg {
+                num_v_heads: 2,
+                num_k_heads: 2,
+                key_head_dim: 2,
+                value_head_dim: 2,
+                conv_kernel: 3,
+                hidden_size: LOOP_HIDDEN,
+                rms_eps: 1e-6,
+                output_gate_sigmoid: true,
+            },
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            ple_kernel: 2,
+            ple_dilation: 1,
+            eos: 0,
+        };
+        let mut rng = Rng(0x51ED_270B);
+        let layers = (0..LOOP_LAYERS)
+            .map(|li| Layer {
+                attn_hc: loop_hc(&mut rng, &cfg, true),
+                mlp_hc: loop_hc(&mut rng, &cfg, true),
+                mixer: loop_mixer(&mut rng, &cfg, li),
+                moe: loop_moe(&mut rng, cfg.hidden),
+                ple: None,
+                expert_ids: Vec::new(),
+                shared_ids: None,
+                idx: None,
+                latent: None,
+            })
+            .collect();
+        let globals = Globals {
+            embed: loop_mat(&mut rng, LOOP_VOCAB, cfg.hidden, 1.0),
+            lm_head: loop_mat(&mut rng, LOOP_VOCAB, cfg.hidden, 1.0),
+            head_hc: loop_hc(&mut rng, &cfg, false),
+            lm_head_idx: None,
+            embed_idx: None,
+            skeleton_idxs: Vec::new(),
+            looped,
+        };
+        LoopStack { globals, layers, cfg, inv_freq: vec![1.0, 0.01] }
+    }
+
+    /// An adapter for the stack; `gates` 0 is the adapter whose every gate is exactly zero.
+    fn loop_adapter(passes: usize, kv: KvPolicy, gates: f32) -> LoopAdapter {
+        adapter(record(LOOP_HC, LOOP_HIDDEN, LOOP_CORE, &LOOP_MIXERS, 3), passes, kv, gates, 0xA11CE)
+    }
+
+    /// Logits of `ids` at positions `from..`, through `forward_token`.
+    fn loop_run(fx: &LoopStack, state: &mut State, ids: &[u32], from: usize) -> Vec<Vec<f32>> {
+        crate::gpu::cpu_scope(|| {
+            ids.iter()
+                .enumerate()
+                .map(|(i, &id)| {
+                    let mut logits = Vec::new();
+                    forward_token(&fx.globals, &fx.layers, &fx.cfg, state, id, from + i, &fx.inv_freq, None, &mut logits, true);
+                    logits
+                })
+                .collect()
+        })
+    }
+
+    fn loop_bits(rows: &[Vec<f32>]) -> Vec<Vec<u32>> {
+        rows.iter().map(|r| r.iter().map(|v| v.to_bits()).collect()).collect()
+    }
+
+    fn loop_copy(st: &LayerState) -> LayerState {
+        LayerState {
+            gdn: st.gdn.clone(),
+            qsa: QsaState { raw_keys: st.qsa.raw_keys.clone(), keys: st.qsa.keys.clone(), values: st.qsa.values.clone() },
+            ple_history: st.ple_history.clone(),
+            ple_history_rows: st.ple_history_rows,
+        }
+    }
+
+    /// The looped token written out over whole stock states, with nothing of `loop_token`'s bookkeeping. Per
+    /// loop: one stock state per pass, pass `p` running its core layers on state `p` alone. Last loop: one
+    /// state, whose core layers are put back from a whole copy made before pass 0, ahead of every extra pass.
+    fn loop_reference(fx: &LoopStack, a: &LoopAdapter, ids: &[u32]) -> Vec<Vec<f32>> {
+        let (cs, ce) = a.core();
+        let per_loop = a.kv() == KvPolicy::PerLoop;
+        let mut states: Vec<State> = (0..if per_loop { a.passes() } else { 1 }).map(|_| State::new(fx.layers.len())).collect();
+        let mut times = StepTimes::default();
+        crate::gpu::cpu_scope(|| {
+            ids.iter()
+                .enumerate()
+                .map(|(pos, &id)| {
+                    let mut step = |st: &mut State, li: usize| {
+                        layer_step(&fx.layers, &fx.cfg, st, None, li, 0, id, pos, &fx.inv_freq, None, &mut times)
+                    };
+                    let mut emb = vec![0f32; fx.cfg.hidden];
+                    fx.globals.embed.row_f32(id as usize, &mut emb);
+                    states[0].hyper = emb.repeat(fx.cfg.hc);
+                    for li in 0..cs {
+                        step(&mut states[0], li);
+                    }
+                    let anchor = states[0].hyper.clone();
+                    let found: Vec<LayerState> = (cs..ce).map(|li| loop_copy(&states[0].layers[li])).collect();
+                    for li in cs..ce {
+                        step(&mut states[0], li);
+                    }
+                    let mut exit = std::mem::take(&mut states[0].hyper);
+                    for p in 1..a.passes() {
+                        let set = if per_loop { p } else { 0 };
+                        let mut x = vec![0f32; anchor.len()];
+                        a.entry(p, &anchor, &exit, &mut x);
+                        for li in cs..ce {
+                            if let Some(m) = a.mixer_at(li) {
+                                a.mix(p, m, &exit, &mut x);
+                            }
+                            if !per_loop {
+                                states[0].layers[li] = loop_copy(&found[li - cs]);
+                            }
+                            states[set].hyper = x;
+                            step(&mut states[set], li);
+                            x = std::mem::take(&mut states[set].hyper);
+                        }
+                        exit = x;
+                    }
+                    states[0].hyper = exit;
+                    for li in ce..fx.layers.len() {
+                        step(&mut states[0], li);
+                    }
+                    let (hidden, _) = hc_mix(&fx.globals.head_hc, &states[0].hyper, &fx.cfg, None);
+                    let mut logits = vec![0f32; fx.globals.lm_head.rows()];
+                    fx.globals.lm_head.matvec(&hidden, &mut logits, None);
+                    logits
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn qwen4_loop_zero_gates_leave_the_stock_logits() {
+        // Every extra pass then starts from the anchor and takes no message: it repeats pass 0 on a state that
+        // saw what pass 0's saw, so the stack gives the stock rows unless a pass disturbed another's state.
+        let stock = loop_stack(None);
+        let want = loop_bits(&loop_run(&stock, &mut State::new(LOOP_LAYERS), &LOOP_IDS, 0));
+        for kv in [KvPolicy::PerLoop, KvPolicy::LastLoop] {
+            for passes in [2, 3, 5] {
+                let fx = loop_stack(Some(loop_adapter(passes, kv, 0.0)));
+                let got = loop_bits(&loop_run(&fx, &mut State::new(LOOP_LAYERS), &LOOP_IDS, 0));
+                assert_eq!(got, want, "T={passes} {}", kv.name());
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_loop_per_loop_runs_each_pass_on_a_state_of_its_own() {
+        let stock = loop_bits(&loop_run(&loop_stack(None), &mut State::new(LOOP_LAYERS), &LOOP_IDS, 0));
+        for passes in [2, 3, 4] {
+            let fx = loop_stack(Some(loop_adapter(passes, KvPolicy::PerLoop, 0.4)));
+            let got = loop_run(&fx, &mut State::new(LOOP_LAYERS), &LOOP_IDS, 0);
+            assert!(got.iter().flatten().all(|v| v.is_finite()));
+            let want = loop_reference(&fx, &loop_adapter(passes, KvPolicy::PerLoop, 0.4), &LOOP_IDS);
+            assert_eq!(loop_bits(&got), loop_bits(&want), "T={passes}");
+            // the passes do something: no row is the stock one
+            assert!(loop_bits(&got).iter().zip(&stock).all(|(g, s)| g != s), "T={passes}");
+        }
+    }
+
+    #[test]
+    fn qwen4_loop_last_loop_keeps_the_last_pass_alone() {
+        for passes in [2, 3, 4] {
+            let fx = loop_stack(Some(loop_adapter(passes, KvPolicy::LastLoop, 0.4)));
+            let got = loop_run(&fx, &mut State::new(LOOP_LAYERS), &LOOP_IDS, 0);
+            assert!(got.iter().flatten().all(|v| v.is_finite()));
+            let want = loop_reference(&fx, &loop_adapter(passes, KvPolicy::LastLoop, 0.4), &LOOP_IDS);
+            assert_eq!(loop_bits(&got), loop_bits(&want), "T={passes}");
+        }
+    }
+
+    #[test]
+    fn qwen4_loop_cache_policies_part_after_the_first_token() {
+        // At position 0 every pass starts from an empty state under either policy. From position 1 on a pass
+        // reads its own earlier writes under one and the last pass's under the other.
+        let rows = |kv| {
+            let fx = loop_stack(Some(loop_adapter(3, kv, 0.4)));
+            loop_bits(&loop_run(&fx, &mut State::new(LOOP_LAYERS), &LOOP_IDS, 0))
+        };
+        let (per, last) = (rows(KvPolicy::PerLoop), rows(KvPolicy::LastLoop));
+        assert_eq!(per[0], last[0]);
+        assert!(per[1..].iter().zip(&last[1..]).all(|(a, b)| a != b));
+    }
+
+    #[test]
+    fn qwen4_loop_state_sets_keep_step() {
+        let n = LOOP_IDS.len();
+        let (cs, ce) = LOOP_CORE;
+        let fx = loop_stack(Some(loop_adapter(3, KvPolicy::PerLoop, 0.4)));
+        let cfg = &fx.cfg;
+        let (raw, kv) = (n * cfg.index_kv_heads * cfg.index_dim, n * cfg.n_kv_heads * cfg.head_dim);
+        let holds = |st: &LayerState, li: usize| match &fx.layers[li].mixer {
+            Mixer::Gdn(_) => st.gdn.len() == cfg.gdn.state_len() && st.qsa.keys.is_empty(),
+            Mixer::Qsa(_) => st.qsa.raw_keys.len() == raw && st.qsa.keys.len() == kv && st.qsa.values.len() == kv,
+        };
+        let mut state = State::new(LOOP_LAYERS);
+        loop_run(&fx, &mut state, &LOOP_IDS, 0);
+        assert!((0..LOOP_LAYERS).all(|li| holds(&state.layers[li], li)));
+        assert_eq!(state.loop_layers.len(), 2);
+        for set in &state.loop_layers {
+            assert_eq!(set.len(), ce - cs);
+            assert!((cs..ce).all(|li| holds(&set[li - cs], li)));
+        }
+        // a pass's set is its own: pass 1 did not store what pass 0 stored
+        assert_ne!(state.loop_layers[0][0].qsa.keys, state.layers[cs].qsa.keys);
+        assert_ne!(state.loop_layers[0][0].qsa.keys, state.loop_layers[1][0].qsa.keys);
+
+        // one set under the last-loop cache, a row a position whatever the pass count
+        let fx = loop_stack(Some(loop_adapter(3, KvPolicy::LastLoop, 0.4)));
+        let mut state = State::new(LOOP_LAYERS);
+        loop_run(&fx, &mut state, &LOOP_IDS, 0);
+        assert!(state.loop_layers.is_empty());
+        assert!((0..LOOP_LAYERS).all(|li| holds(&state.layers[li], li)));
+    }
+
+    #[test]
+    fn qwen4_loop_reset_and_replay_act_on_every_set() {
+        for kv in [KvPolicy::PerLoop, KvPolicy::LastLoop] {
+            let fx = loop_stack(Some(loop_adapter(3, kv, 0.4)));
+            let mut state = State::new(LOOP_LAYERS);
+            let whole = loop_bits(&loop_run(&fx, &mut state, &LOOP_IDS, 0));
+
+            state.reset();
+            let empty = |st: &LayerState| st.gdn.is_empty() && st.qsa.raw_keys.is_empty() && st.qsa.keys.is_empty() && st.qsa.values.is_empty();
+            assert!(state.layers.iter().chain(state.loop_layers.iter().flatten()).all(empty), "{}", kv.name());
+            assert!(state.loop_anchor.is_empty() && state.loop_prev.is_empty() && state.loop_keep.iter().all(Vec::is_empty));
+
+            // The host caches fall behind the sequence (a device path that turned off): the next token rebuilds
+            // them from the token history, every set with them.
+            let mut state = State::new(LOOP_LAYERS);
+            loop_run(&fx, &mut state, &LOOP_IDS[..5], 0);
+            state.host_pos = 0;
+            let tail = loop_bits(&loop_run(&fx, &mut state, &LOOP_IDS[5..], 5));
+            assert_eq!(tail, whole[5..], "{}", kv.name());
+
+            // a second sequence on the same state starts from nothing
+            let again = loop_bits(&loop_run(&fx, &mut state, &LOOP_IDS, 0));
+            assert_eq!(again, whole, "{}", kv.name());
+        }
+    }
+
+    #[test]
+    fn qwen4_loop_a_step_back_reruns_the_kept_tokens() {
+        // A scorer's trie walk: the sequence stands past a branch point and the next token is asked for at
+        // it. The branch must read what a fresh run of the kept tokens leaves, in every state set.
+        let (cs, ce) = LOOP_CORE;
+        let branch: [u32; 3] = [11, 2, 14];
+        let cases = [None, Some((3, KvPolicy::PerLoop)), Some((2, KvPolicy::PerLoop)), Some((3, KvPolicy::LastLoop))];
+        for case in cases {
+            let fx = loop_stack(case.map(|(passes, kv)| loop_adapter(passes, kv, 0.4)));
+            let what = case.map_or("stock".to_string(), |(passes, kv)| format!("T={passes} {}", kv.name()));
+            let mut state = State::new(LOOP_LAYERS);
+            // the stack stands at the end of the whole sequence every time, on the one state
+            for at in [6usize, 1, 4] {
+                let mut ids = LOOP_IDS[..at].to_vec();
+                ids.extend_from_slice(&branch);
+                let want = loop_bits(&loop_run(&fx, &mut State::new(LOOP_LAYERS), &ids, 0));
+                loop_run(&fx, &mut state, &LOOP_IDS, 0);
+                let got = loop_bits(&loop_run(&fx, &mut state, &branch, at));
+                assert_eq!(got, want[at..], "{what}: branch at {at}");
+                assert_eq!((state.pos, state.host_pos), (ids.len(), ids.len()), "{what}: branch at {at}");
+                assert_eq!(state.token_history, ids, "{what}: branch at {at}");
+                // every set holds the branch's positions and no row of the sequence it left
+                let rows = ids.len() * fx.cfg.n_kv_heads * fx.cfg.head_dim;
+                let sets = match case {
+                    Some((passes, KvPolicy::PerLoop)) => passes - 1,
+                    _ => 0,
+                };
+                assert_eq!(state.loop_layers.len(), sets, "{what}");
+                for li in (cs..ce).filter(|&li| matches!(fx.layers[li].mixer, Mixer::Qsa(_))) {
+                    assert_eq!(state.layers[li].qsa.keys.len(), rows, "{what}: layer {li}");
+                    for set in &state.loop_layers {
+                        assert_eq!(set[li - cs].qsa.keys.len(), rows, "{what}: layer {li}");
+                    }
+                }
+            }
+            // a step back inside the branch itself: the walk goes on from a deeper node
+            let mut ids = LOOP_IDS[..4].to_vec();
+            ids.extend_from_slice(&[branch[0], 5]);
+            let want = loop_bits(&loop_run(&fx, &mut State::new(LOOP_LAYERS), &ids, 0));
+            let got = loop_bits(&loop_run(&fx, &mut state, &[5], 5));
+            assert_eq!(got, want[5..], "{what}: second branch");
+        }
+    }
+
+    #[test]
+    fn qwen4_loop_prompt_goes_a_token_a_call() {
+        // off the CUDA backend nothing of a looped prompt runs on a card: a call of more tokens would only hide
+        // them from the caller's cancel flag (no card is selected in a test process)
+        let fx = loop_stack(Some(loop_adapter(2, KvPolicy::PerLoop, 0.4)));
+        assert_eq!(prefill_call_for(&fx.globals, &State::new(LOOP_LAYERS)), 1);
+        // a stock stack keeps the chunk its backend takes (one token in a build with no device path)
+        #[cfg(not(feature = "gpu"))]
+        assert_eq!(prefill_call_for(&loop_stack(None).globals, &State::new(LOOP_LAYERS)), prefill_call());
+    }
+
+    #[test]
+    fn qwen4_loop_keeps_the_stack_off_the_cards() {
+        let fx = loop_stack(Some(loop_adapter(2, KvPolicy::PerLoop, 0.4)));
+        assert_eq!(loop_passes(&fx.globals), 2);
+        let mut state = State::new(LOOP_LAYERS);
+        // whatever cleared the switches (a new cut of the stack does), a forward sets them again first
+        // (the CUDA switch only where no CUDA path is built: that path walks the passes itself)
+        let cuda_off = !cfg!(feature = "cuda");
+        loop_run(&fx, &mut state, &LOOP_IDS[..1], 0);
+        assert!(state.device_off && state.cuda_off == cuda_off);
+        state.device_off = false;
+        state.cuda_off = false;
+        let mut logits = Vec::new();
+        crate::gpu::cpu_scope(|| forward_tokens(&fx.globals, &fx.layers, &fx.cfg, &mut state, &LOOP_IDS[1..3], 1, &fx.inv_freq, None, &mut logits, true));
+        assert!(state.device_off && state.cuda_off == cuda_off);
+        assert_eq!(state.pos, 3);
+
+        let stock = loop_stack(None);
+        assert_eq!(loop_passes(&stock.globals), 1);
+        let mut state = State::new(LOOP_LAYERS);
+        loop_host_only(&stock.globals, &mut state);
+        assert!(!state.device_off && !state.cuda_off);
+    }
+
+    #[test]
+    fn qwen4_loop_prefill_is_the_token_loop() {
+        // a prompt chunk and the same ids token by token leave the same row
+        let fx = loop_stack(Some(loop_adapter(3, KvPolicy::PerLoop, 0.4)));
+        let by_token = loop_bits(&loop_run(&fx, &mut State::new(LOOP_LAYERS), &LOOP_IDS, 0));
+        let mut state = State::new(LOOP_LAYERS);
+        let mut logits = Vec::new();
+        crate::gpu::cpu_scope(|| forward_tokens(&fx.globals, &fx.layers, &fx.cfg, &mut state, &LOOP_IDS, 0, &fx.inv_freq, None, &mut logits, true));
+        assert_eq!(loop_bits(&[logits]), by_token[LOOP_IDS.len() - 1..]);
+    }
+
+    #[test]
+    fn qwen4_loop_taps_of_an_extra_pass_carry_its_number() {
+        assert_eq!(pass_label("attn_out", 0), "attn_out");
+        assert_eq!(pass_label("attn_out", 2), "attn_out_p2");
     }
 }
