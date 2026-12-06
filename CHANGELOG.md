@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.34] — 2026-12-06
+
 ### Fixed
 - `cortiq loglik` on a Qwen4-35B-A3B file: the default `--scorer auto` took the device batch graph, which holds no
   layer of a Qwen4 stack, and the run ended in a panic (an index into an empty layer list) before the first request.
