@@ -39,7 +39,8 @@
 //! state rolled back between siblings — the walk of `probe-choice`,
 //! extended with the greedy check (per-op on the host route: the KV
 //! snapshot lives on the host). `--scorer auto`, the default: `device`
-//! when the backend and the model admit it, `shared` otherwise.
+//! when the backend and the model admit it, `full` for a stack whose own
+//! forward runs on the card (the Qwen4 family), `shared` otherwise.
 //! `--scorer full` re-forwards `context + continuation` per request
 //! through the engine's `nll_ids_from` (the slow cross-check; `is_greedy`
 //! is then null).
@@ -381,6 +382,11 @@ pub fn cmd_loglik(a: LoglikArgs<'_>) -> anyhow::Result<()> {
         match p.device_score_decline() {
             None => scorer = "device".into(),
             Some(why) if scorer == "device" => anyhow::bail!("--scorer device: {why}"),
+            // a stack with its own forward on the card: that forward scores it, a request at a time
+            Some(_) if p.scores_by_own_forward() => {
+                eprintln!("loglik: this stack is scored by its own forward on the card (--scorer full)");
+                scorer = "full".into();
+            }
             Some(why) => {
                 eprintln!("loglik: the device scorer does not take this pipeline ({why}); host trie walk");
                 scorer = "shared".into();

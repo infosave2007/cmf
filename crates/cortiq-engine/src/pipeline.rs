@@ -14970,11 +14970,11 @@ impl Pipeline {
         if self.o1_active() {
             return Some("an O(1) far field");
         }
-        // The batch graph runs every layer once a token; a looped Qwen4 stack runs its core T times, and only
-        // its own forward does that (the host path, the stack's walk on a CUDA card, or the unrolled frames of
-        // the wgpu one).
-        if self.qwen4_exp.as_ref().is_some_and(|b| crate::qwen4_exp::loop_passes(&b.0) > 1) {
-            return Some("a looped stack, scored by its own forward");
+        // A Qwen4 stack keeps its layers in its own structure: the batch graph has none of them (and a looped
+        // one runs its core T times besides). Its own forward scores it (`nll_ids_from`: the stack's walk on a
+        // CUDA card, the frames of the wgpu one, or the host path).
+        if self.qwen4_exp.is_some() {
+            return Some("a Qwen4 stack, scored by its own forward (--scorer full)");
         }
         if self.dory.is_some()
             || self.hy4.is_some()
@@ -14994,6 +14994,13 @@ impl Pipeline {
             return Some("the lm_head has no plain graph weight");
         }
         None
+    }
+
+    /// Whether the pipeline's own forward is its scorer on a card: a stack the batch graph does not hold, whose
+    /// `nll_ids_from` walks it there in prompt chunks (the Qwen4 family). `loglik --scorer auto` takes `full`
+    /// for it instead of the host trie walk.
+    pub fn scores_by_own_forward(&self) -> bool {
+        self.qwen4_exp.is_some() && crate::gpu::enabled_here() && (crate::gpu::cuda_active() || crate::gpu::wgpu_active())
     }
 
     /// Teacher-forced scores of `ids[start + 1..]` on the device batch

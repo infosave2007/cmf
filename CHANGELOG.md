@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `cortiq loglik` on a Qwen4-35B-A3B file: the default `--scorer auto` took the device batch graph, which holds no
+  layer of a Qwen4 stack, and the run ended in a panic (an index into an empty layer list) before the first request.
+  The device scorer now declines such a stack by name, and `auto` takes the stack's own forward on the card
+  (`--scorer full`: prompt chunks, the scores read off the head on the card) instead of the host trie walk.
+
 ## [0.9.33] — 2026-12-06
 
 ### Added
