@@ -1191,11 +1191,17 @@ mod tests {
         let base = Arc::new(CmfModel::open(format!("{k}/tiny.cmf")).unwrap());
         let full = Arc::new(CmfModel::open(format!("{k}/full.cmf")).unwrap());
         let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(format!("{k}/phase-a-step-40.json")).unwrap()).unwrap();
-        let gains: Vec<Vec<f32>> = doc["selected_logits"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| sigmoid_f(x.as_f64().unwrap() as f32)).collect()).collect();
+        let row = |r: &serde_json::Value| -> Vec<f32> { r.as_array().unwrap().iter().map(|x| sigmoid_f(x.as_f64().unwrap() as f32)).collect() };
+        let mut gains: Vec<Vec<f32>> = doc["selected_logits"].as_array().unwrap().iter().map(row).collect();
+        // a bake under CMF_BAKE_Q4_PLE_GAINS=1: the n-gram table's gains ride past the layers'
+        if let Some(p) = doc.get("ple_logits").filter(|v| v.is_array()) {
+            gains.push(row(p));
+        }
         let rec = ids(40, 0x1D5);
         let targets: Vec<usize> = (1..rec.len()).collect();
         let pr = Prepared::new(&base, &mut |_: &str| {}).unwrap();
         let ones: Vec<Vec<f32>> = gains.iter().map(|g| vec![1.0; g.len()]).collect();
+        eprintln!("gain groups: {} (layers {})", gains.len(), base.arch().num_layers);
         let (plain, _, _) = pr.run(&rec, &targets, &ones, false).unwrap();
         let (gained, _, _) = pr.run(&rec, &targets, &gains, false).unwrap();
         drop(pr);
