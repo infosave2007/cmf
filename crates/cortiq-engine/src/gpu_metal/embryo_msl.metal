@@ -28,6 +28,15 @@ struct GemmParams {
 #ifndef Q8
 #define Q8 0
 #endif
+// Anchor ring storage: 0 f32, 1 f16, 2 q8 (codes + a scale a row),
+// 3 q8 keys + q4 values (a scale per 32 values). RQ > 0 stages the token's
+// K/V rows at S_KV_STAGE of its scratch and `ew_ring_commit` stores them.
+#ifndef RQ
+#define RQ 0
+#endif
+#ifndef S_KV_STAGE
+#define S_KV_STAGE 434176u
+#endif
 
 #define CONV_MAX 16u
 #define HEADER 32u
@@ -562,6 +571,33 @@ inline uint group_window(device const float* small1, device const uint* md, uint
 }
 inline uint ring_slot(uint pm, uint d, uint w) { return pm >= d ? pm - d : pm + w - d; }
 
+#if RQ
+// One layer's compact ring (bytes from md[r + 26] · 4): K codes [kvh][W][hd],
+// V codes, then the K scales [kvh][W] and the V scales ([kvh][W], or
+// [kvh][W][hd/32] for q4 values). `plane` = kvh·W·hd, `rows` = kvh·W.
+inline ulong rq_vc(uint plane) { return (RQ == 1) ? 2ul * plane : (ulong)plane; }
+inline ulong rq_ks(uint plane) { return (RQ == 3) ? (ulong)plane + plane / 2u : 2ul * plane; }
+inline ulong rq_vs(uint plane, uint rows) { return rq_ks(plane) + 4ul * rows; }
+inline float4 ring_k4(device const char* b, uint plane, uint row, uint n, uint lane) {
+#if RQ == 1
+    return float4(((device const half4*)b)[row * n + lane]);
+#else
+    return float4(((device const char4*)b)[row * n + lane]) * ((device const float*)(b + rq_ks(plane)))[row];
+#endif
+}
+inline float4 ring_v4(device const char* b, uint plane, uint rows, uint row, uint n, uint lane) {
+#if RQ == 1
+    return float4(((device const half4*)(b + rq_vc(plane)))[row * n + lane]);
+#elif RQ == 2
+    return float4(((device const char4*)(b + rq_vc(plane)))[row * n + lane]) * ((device const float*)(b + rq_vs(plane, rows)))[row];
+#else
+    const uint c = ((device const ushort*)(b + rq_vc(plane)))[row * n + lane];
+    const float s = ((device const float*)(b + rq_vs(plane, rows)))[row * (n >> 3u) + (lane >> 3u)];
+    return (float4((float)(c & 15u), (float)((c >> 4u) & 15u), (float)((c >> 8u) & 15u), (float)(c >> 12u)) - 8.0f) * s;
+#endif
+}
+#endif
+
 kernel void ew_anchor_project(EW_PARAMS) {
     EW_Z;
     threadgroup float4 sx[256];
@@ -598,17 +634,21 @@ kernel void ew_anchor_project(EW_PARAMS) {
     const uint ik = id - qrows, w = md[18u];
     if (ik < krows) {
         const uint rel = ik % hd;
-        const uint o = md[r + 26u] + ((ik / hd) * w + p.position % w) * hd + rel;
+#if RQ
+        device float* dst = s1 + S_KV_STAGE + ik;
+#else
+        device float* dst = kv1 + md[r + 26u] + ((ik / hd) * w + p.position % w) * hd + rel;
+#endif
         if (rel < half_dim) {
             const float2 k = mv2r_warp_sx(small1, md, mats, sx, md[r + 12u], ik, ik + half_dim, hidden, lane);
             if (lane == 0u) {
                 const float c = s1[S_ROPE + rel], sn = s1[S_ROPE + half_dim + rel];
-                kv1[o] = k.x * c - k.y * sn;
-                kv1[o + half_dim] = k.x * sn + k.y * c;
+                dst[0] = k.x * c - k.y * sn;
+                dst[half_dim] = k.x * sn + k.y * c;
             }
         } else if (rel >= 2u * half_dim) {
             const float k = mv_warp_sx(small1, md, mats, sx, md[r + 12u], ik, hidden, lane);
-            if (lane == 0u) kv1[o] = k;
+            if (lane == 0u) dst[0] = k;
         }
         return;
     }
@@ -616,9 +656,55 @@ kernel void ew_anchor_project(EW_PARAMS) {
     if (iv >= krows) return;
     const float v = mv_warp_sx(small1, md, mats, sx, md[r + 13u], iv, hidden, lane);
     if (lane == 0u) {
+#if RQ
+        s1[S_KV_STAGE + krows + iv] = v;
+#else
         const uint o = md[r + 26u] + ((iv / hd) * w + p.position % w) * hd + iv % hd;
         kv1[o + md[8u] * w * hd] = v;
+#endif
     }
+}
+
+// The token's staged K/V rows (S_KV_STAGE: [kvh][hd] keys, then values) into
+// its ring slot in the RQ storage; one simdgroup a row (grid 2·kvh × 1 × z).
+// The rounding is the CPU reference's (`bounded::RingMode`): s = amax/127
+// (q8) or amax/7 per 32 values (q4), code = round(x / s) clamped.
+kernel void ew_ring_commit(EW_PARAMS) {
+    EW_Z;
+#if RQ
+    const uint hd = md[9u], n = hd >> 2u, w = md[18u], kvh = md[8u], r = rb(p);
+    const uint j = tg.x;
+    if (j >= 2u * kvh) return;
+    const bool is_v = j >= kvh;
+    const uint row = (is_v ? j - kvh : j) * w + p.position % w;
+    const uint plane = kvh * w * hd, rows = kvh * w;
+    device char* b = (device char*)kv1 + (ulong)md[r + 26u] * 4ul;
+    const float4 x = (lane < n) ? s4[((S_KV_STAGE + j * hd) >> 2u) + lane] : f4(0.0f);
+#if RQ == 1
+    if (lane < n) ((device half4*)(b + (is_v ? rq_vc(plane) : 0ul)))[row * n + lane] = half4(x);
+#else
+    const float4 ax = abs(x);
+    float a = max(max(ax.x, ax.y), max(ax.z, ax.w));
+    if (RQ == 2 || !is_v) {
+        a = simd_max(a);
+        const float s = a / 127.0f;
+        const float4 c = (a > 0.0f) ? clamp(round(precise::divide(x, f4(s))), -127.0f, 127.0f) : f4(0.0f);
+        if (lane < n) ((device char4*)(b + (is_v ? rq_vc(plane) : 0ul)))[row * n + lane] = char4(c);
+        if (lane == 0u) ((device float*)(b + (is_v ? rq_vs(plane, rows) : rq_ks(plane))))[row] = s;
+    } else {
+        a = max(a, simd_shuffle_xor(a, (ushort)1));
+        a = max(a, simd_shuffle_xor(a, (ushort)2));
+        a = max(a, simd_shuffle_xor(a, (ushort)4));
+        const float s = a / 7.0f;
+        const float4 c = (a > 0.0f) ? clamp(round(precise::divide(x, f4(s))), -7.0f, 7.0f) : f4(0.0f);
+        const uint4 u = uint4(c + 8.0f);
+        if (lane < n) {
+            ((device ushort*)(b + rq_vc(plane)))[row * n + lane] = (ushort)(u.x | (u.y << 4u) | (u.z << 8u) | (u.w << 12u));
+            if ((lane & 7u) == 0u) ((device float*)(b + rq_vs(plane, rows)))[row * (n >> 3u) + (lane >> 3u)] = s;
+        }
+    }
+#endif
+#endif
 }
 
 kernel void ew_attend_fused(EW_PARAMS) {
@@ -658,8 +744,13 @@ kernel void ew_attend_fused(EW_PARAMS) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint pm = p.position % w;
+#if RQ
+    device const char* rbase = (device const char*)kv1 + (ulong)md[r + 26u] * 4ul;
+    const uint plane = md[8u] * w * hd, rows = md[8u] * w;
+#else
     const uint kb = md[r + 26u] + kh * w * hd;
     const uint vb = md[r + 26u] + md[8u] * w * hd + kh * w * hd;
+#endif
     const float inv_hd = rsqrt((float)hd);
 
     float mw = -FMAX;
@@ -679,10 +770,16 @@ kernel void ew_attend_fused(EW_PARAMS) {
         } else {
             const uint slot = ring_slot(pm, u - sink, w);
             if (lane < n) {
+#if RQ
+                const uint row = kh * w + slot;
+                d = dot(sq[lane], ring_k4(rbase, plane, row, n, lane));
+                v4 = ring_v4(rbase, plane, rows, row, n, lane);
+#else
                 const uint ko = ((kb + slot * hd) >> 2u) + lane;
                 const uint vo = ((vb + slot * hd) >> 2u) + lane;
                 d = dot(sq[lane], kv4[ko]);
                 v4 = kv4[vo];
+#endif
             }
         }
         const float score = simd_sum(d) * inv_hd;
@@ -1020,16 +1117,23 @@ kernel void ew_scatter_anchor_qkv(
     }
     for (uint id = tg.x * nt.x + lid; id < krows; id += ng.x * nt.x) {
         const uint rel = id % hd;
+#if RQ
+        device float* dk = s + S_KV_STAGE + id;
+        device float* dv = s + S_KV_STAGE + krows + id;
+#else
         const uint o = kv_ring_off + ((id / hd) * w + pos % w) * hd + rel;
+        device float* dk = kv1 + o;
+        device float* dv = kv1 + o + kvh * w * hd;
+#endif
         if (rel < half_dim) {
             const float c = s[S_ROPE + rel], sn = s[S_ROPE + half_dim + rel];
             const float x0 = k_src[id], x1 = k_src[id + half_dim];
-            kv1[o] = x0 * c - x1 * sn;
-            kv1[o + half_dim] = x0 * sn + x1 * c;
+            dk[0] = x0 * c - x1 * sn;
+            dk[half_dim] = x0 * sn + x1 * c;
         } else if (rel >= 2u * half_dim) {
-            kv1[o] = k_src[id];
+            dk[0] = k_src[id];
         }
-        kv1[o + kvh * w * hd] = v_src[id];
+        dv[0] = v_src[id];
     }
 }
 
