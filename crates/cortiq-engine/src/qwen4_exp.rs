@@ -15,6 +15,10 @@ use cortiq_core::{CmfError, CmfModel, LayerType, ModelArch, Qwen4ExpConfig, Tens
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+/// `cortiq skill bake` for this family: a gain per expert neuron, trained on a CUDA card.
+#[path = "qwen4_bake.rs"]
+pub mod bake;
+
 const PRIME_1: u64 = 10_007;
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;

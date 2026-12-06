@@ -11,6 +11,18 @@ use std::sync::Mutex;
 
 const BK_SRC: &str = include_str!("bake.cu");
 
+/// The Qwen4 MoE family's resident step (hyper-connections, routed experts).
+#[path = "bake_q4.rs"]
+pub(crate) mod q4;
+
+/// The GDN output gate of the modules built from here on: a sigmoid (Qwen4) instead of SiLU. Set by the
+/// family's step before its kernels are asked for; the modules are kept per gate.
+pub(crate) static GDN_OUT_SIGMOID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn gdn_out_sigmoid() -> bool {
+    GDN_OUT_SIGMOID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy)]
 struct BkFuncs {
     conv_fwd: cs::CUfunction,
@@ -226,9 +238,14 @@ impl BakeGdn<'_> {
 }
 
 fn funcs(c: &Ctx, s: &mut BkState, dk: usize, dv: usize) -> Res<BkFuncs> {
-    s.f.entry((dk, dv))
+    let sig = gdn_out_sigmoid();
+    s.f.entry((dk | (sig as usize) << 20, dv))
         .or_insert_with(|| {
-            let m = compile(BK_SRC, vec![format!("-DDK={dk}"), format!("-DDV={dv}")], c.arch)?;
+            let mut defs = vec![format!("-DDK={dk}"), format!("-DDV={dv}")];
+            if sig {
+                defs.push("-DBK_OUT_SIGMOID=1".into());
+            }
+            let m = compile(BK_SRC, defs, c.arch)?;
             Ok(BkFuncs {
                 conv_fwd: func(m, "bk_conv_fwd")?,
                 conv_bwd: func(m, "bk_conv_bwd")?,

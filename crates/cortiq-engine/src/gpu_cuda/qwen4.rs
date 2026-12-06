@@ -2756,6 +2756,17 @@ fn slot_bytes(d: &Dims) -> usize {
     2 * d.sgu + d.sd
 }
 
+/// Whether the expert is an 8-bit one as a whole: gate, up and down in q8_2f (an 8-bit file). It is a tube on the
+/// card like a hot expert's (`Build::tube_of`), resident from the load, and takes no arena slot.
+fn whole8(f: &DenseFfn) -> bool {
+    f.segs.is_empty() && f.gate_proj.mapped_q8_2f().is_some()
+}
+
+/// Whether the arena holds the expert: its own q2tp/q4tp triple, not a tube.
+fn cold(f: &DenseFfn) -> bool {
+    f.segs.is_empty() && !whole8(f)
+}
+
 /// The three matrices of an expert as the arena stores them.
 fn expert_parts<'a>(f: &'a DenseFfn, d: &Dims) -> Res<[&'a [u8]; 3]> {
     if !matches!(f.act, Act::Silu) {
@@ -3263,39 +3274,44 @@ impl Build {
     /// The expert's 8-bit tube on the card (`hot-bake`: gate, up and down at eight bits, the expert's own
     /// rows zero): its index, -1 for an expert without one.
     fn tube_of(&mut self, f: &DenseFfn, d: &Dims) -> Res<i32> {
-        match f.segs.as_slice() {
-            [] => Ok(-1),
-            [sg] => {
-                if sg.width != d.inter || sg.gate.rows() != d.inter || sg.up.rows() != d.inter || sg.gate.cols() != d.h || sg.up.cols() != d.h
-                    || sg.down.rows() != d.h || sg.down.cols() != d.inter
-                {
-                    return Err("qwen4 cuda: a tube that is not a whole expert".into());
+        let (gate, up, down) = match f.segs.as_slice() {
+            // an expert of an 8-bit file is a tube as a whole
+            [] if whole8(f) => {
+                if !matches!(f.act, Act::Silu) {
+                    return Err("qwen4 cuda: an expert without SiLU".into());
                 }
-                let mut desc = [0u64; 9];
-                for (i, t) in [&sg.gate, &sg.up, &sg.down].into_iter().enumerate() {
-                    if t.mapped_q8_2f().is_none() {
-                        return Err("qwen4 cuda: a tube that is not q8_2f".into());
-                    }
-                    let bytes = t.mapped_bytes().ok_or_else(|| "qwen4 cuda: a tube without file bytes".to_string())?;
-                    let m = dev_mat(7, bytes, t.rows(), t.cols())?;
-                    self.held += m.held;
-                    desc[3 * i] = m.w.ptr;
-                    desc[3 * i + 1] = m.aux0();
-                    desc[3 * i + 2] = m.aux1();
-                    self.tube_keep.push(m);
-                }
-                self.tube_desc.extend(desc);
-                Ok((self.tube_desc.len() / 9 - 1) as i32)
+                (&f.gate_proj, &f.up_proj, &f.down_proj)
             }
-            _ => Err("qwen4 cuda: an expert with more than one tube".into()),
+            [] => return Ok(-1),
+            [sg] if sg.width == d.inter => (&sg.gate, &sg.up, &sg.down),
+            [_] => return Err("qwen4 cuda: a tube that is not a whole expert".into()),
+            _ => return Err("qwen4 cuda: an expert with more than one tube".into()),
+        };
+        if gate.rows() != d.inter || up.rows() != d.inter || gate.cols() != d.h || up.cols() != d.h || down.rows() != d.h || down.cols() != d.inter {
+            return Err("qwen4 cuda: a tube that is not a whole expert".into());
         }
+        let mut desc = [0u64; 9];
+        for (i, t) in [gate, up, down].into_iter().enumerate() {
+            if t.mapped_q8_2f().is_none() {
+                return Err("qwen4 cuda: a tube that is not q8_2f".into());
+            }
+            let bytes = t.mapped_bytes().ok_or_else(|| "qwen4 cuda: a tube without file bytes".to_string())?;
+            let m = dev_mat(7, bytes, t.rows(), t.cols())?;
+            self.held += m.held;
+            desc[3 * i] = m.w.ptr;
+            desc[3 * i + 1] = m.aux0();
+            desc[3 * i + 2] = m.aux1();
+            self.tube_keep.push(m);
+        }
+        self.tube_desc.extend(desc);
+        Ok((self.tube_desc.len() / 9 - 1) as i32)
     }
 
     fn moe(&mut self, m: &MoeFfn, d: &Dims, ne: usize) -> Res<MoeW> {
         if !moe_ok(m) || m.experts.len() != ne || m.router.rows() != ne || m.router.cols() != d.h {
             return Err("qwen4 cuda: a router this path does not reproduce".into());
         }
-        for e in &m.experts {
+        for e in m.experts.iter().filter(|e| !whole8(e)) {
             expert_parts(e, d)?;
         }
         if self.range {
@@ -3317,10 +3333,14 @@ impl Build {
         let mut ts = vec![&m.router];
         let (shared, gcol) = match &m.shared {
             Some((ffn, gate)) => {
-                let parts = expert_parts(ffn, d)?;
+                // an 8-bit shared expert is read from its tube: its slot is never read and stays zero
                 let mut raw = Vec::with_capacity(2 * d.sgu + d.sd);
-                for p in parts {
-                    raw.extend_from_slice(p);
+                if whole8(ffn) {
+                    raw.resize(2 * d.sgu + d.sd, 0u8);
+                } else {
+                    for p in expert_parts(ffn, d)? {
+                        raw.extend_from_slice(p);
+                    }
                 }
                 let b = Buf::from_slice(&raw)?;
                 self.held += b.bytes as u64;
@@ -3852,6 +3872,25 @@ impl Seg {
             ple_k: cfg.ple_kernel.max(1),
             ple_dil: cfg.ple_dilation.max(1),
         };
+        // an 8-bit file's experts are tubes, resident as a whole: they fit the card beside the rest of the stack
+        // (some 8 GiB of it), or the host keeps them
+        let tube_bytes: u64 = layers
+            .iter()
+            .flat_map(|l| l.moe.experts.iter().chain(l.moe.shared.iter().map(|(f, _)| f)))
+            .filter(|f| whole8(f))
+            .map(|f| (f.gate_proj.rows() * f.gate_proj.cols() + f.up_proj.rows() * f.up_proj.cols() + f.down_proj.rows() * f.down_proj.cols()) as u64)
+            .sum();
+        if tube_bytes > 0 {
+            let free = super::mem_free().unwrap_or(u64::MAX);
+            let cap = std::env::var("CMF_GPU_VRAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(free, |mb| free.min(mb << 20));
+            if tube_bytes + (8 << 30) > cap {
+                return Err(format!(
+                    "qwen4 cuda: the 8-bit experts take {:.1} GiB on the card beside 8 GiB of the stack, {:.1} GiB is free",
+                    tube_bytes as f64 / (1u64 << 30) as f64,
+                    cap as f64 / (1u64 << 30) as f64
+                ));
+            }
+        }
         let topk = layers.iter().map(|l| l.moe.top_k.min(ne)).max().unwrap_or(1).max(1);
         let refuse = [
             (d.dk != 128, "GDN key head dim is not 128"),
@@ -4127,13 +4166,15 @@ impl Seg {
         }
         // every expert of these layers and the MTP head's beside them: the head keeps its experts for good
         // (`warm_mtp`), and under the backbone's count alone they pushed as many backbone experts out for good
-        let all = ne * layers.len() + if hold_all() { head_ne } else { 0 };
+        // (an 8-bit file's experts are tubes: its arena is a token one)
+        let tubes_only = layers.iter().all(|l| l.moe.experts.iter().all(whole8));
+        let all = if tubes_only { head_ne.max(16) } else { ne * layers.len() + if hold_all() { head_ne } else { 0 } };
         slots = slots.min(all);
         if latent {
             // the arena holds the MTP head's experts only: all of them, the head routes over every one
             slots = slots.min(head_ne.max(16));
         }
-        let least = if latent { head_ne } else { ne.max(256).min(ne * layers.len()) };
+        let least = if latent { head_ne } else if tubes_only { 1 } else { ne.max(256).min(ne * layers.len()) };
         if slots < least {
             return Err(format!("qwen4 cuda: room for {slots} experts only, a layer has {ne}"));
         }
@@ -4289,12 +4330,20 @@ impl Seg {
         // every expert of these layers goes in at load when the arena holds them all with the MTP head's beside
         // them: the first request meets no misses, and the backbone's route never waits for the host
         // (`Arena::whole`); `CMF_QWEN_HOLD_ALL=0` leaves the arena to fill by use
-        if hold_all() && !latent && slots >= all {
+        if tubes_only {
+            let n = b.tube_desc.len() / 9;
+            eprintln!(
+                "qwen4 cuda: the 8-bit experts of {} layers on {} as tubes ({n} experts, {:.1} GiB)",
+                layers.len(),
+                c.name,
+                (n * 3 * d.inter * d.h) as f64 / (1u64 << 30) as f64
+            );
+        } else if hold_all() && !latent && slots >= all {
             let t0 = Instant::now();
             let mut slot_of = vec![0u64; ne];
             for (li, l) in layers.iter().enumerate() {
                 // a hot expert is read from its tube, not from a slot
-                let order: Vec<usize> = (0..ne).filter(|&e| l.moe.experts[e].segs.is_empty()).collect();
+                let order: Vec<usize> = (0..ne).filter(|&e| cold(&l.moe.experts[e])).collect();
                 arena.admit_layer(li, &order, &l.moe.experts, &d, c, &mut slot_of)?;
                 c.sync()?;
                 arena.pending = false;
@@ -4656,7 +4705,7 @@ impl Seg {
         for &(l, e) in &ranked {
             match arena.map.get(&(((l as u32) << 16) | e as u32)) {
                 Some(&s) => arena.last[s as usize] = pass,
-                None if swaps < max_swap && layers[l].moe.experts[e].segs.is_empty() => {
+                None if swaps < max_swap && cold(&layers[l].moe.experts[e]) => {
                     missing[l].push(e);
                     swaps += 1;
                 }
@@ -4722,7 +4771,7 @@ impl Seg {
             if std::mem::replace(&mut seen[l * d.ne + e], true) {
                 continue;
             }
-            let Some(f) = layers[l].moe.experts.get(e).filter(|f| f.segs.is_empty()) else {
+            let Some(f) = layers[l].moe.experts.get(e).filter(|f| cold(f)) else {
                 continue;
             };
             let Ok(parts) = expert_parts(f, d) else {
@@ -4821,7 +4870,7 @@ impl Seg {
                     break;
                 }
                 let e = next() % ne.min(l.moe.experts.len());
-                if !set.contains(&e) && l.moe.experts[e].segs.is_empty() && !self.arena.map.contains_key(&(((li as u32) << 16) | e as u32)) {
+                if !set.contains(&e) && cold(&l.moe.experts[e]) && !self.arena.map.contains_key(&(((li as u32) << 16) | e as u32)) {
                     set.push(e);
                 }
             }
@@ -4930,7 +4979,8 @@ impl Seg {
         let _st = c.st.lock().unwrap();
         c.current()?;
         let ne = head.moe.experts.len();
-        let order: Vec<usize> = (0..ne).collect();
+        // an 8-bit head's experts are tubes, on the card already
+        let order: Vec<usize> = (0..ne).filter(|&e| cold(&head.moe.experts[e])).collect();
         let mut slot_of = vec![0u64; ne];
         arena.admit_layer(m.li, &order, &head.moe.experts, d, c, &mut slot_of)?;
         c.sync()?;
@@ -5069,7 +5119,7 @@ impl Seg {
         // the free slots only: the MTP head's experts already hold theirs, and an admission past the room
         // would evict a hotter expert of an earlier layer
         let room = arena.n.saturating_sub(arena.used);
-        for &(l, e) in ranked.iter().filter(|&&(l, e)| l < layers.len() && e < d.ne && layers[l].moe.experts[e].segs.is_empty()).take(room) {
+        for &(l, e) in ranked.iter().filter(|&&(l, e)| l < layers.len() && e < d.ne && cold(&layers[l].moe.experts[e])).take(room) {
             by_layer[l].push(e);
         }
         let mut slot_of = vec![0u64; d.ne];
@@ -5112,7 +5162,7 @@ impl Seg {
                 // RAM holds them beside the n-gram table with 8 GB to spare, so a refill (`CMF_QWEN_SELF_PACK=1`)
                 // may trade them for what a request routes to. Off by default: the refill from the prompt's
                 // routing left the aquarium's window as it was (35.4 vs 35.0 ms)
-                if zero_copy() && !layers.iter().any(|l| l.moe.experts.iter().any(|f| !f.segs.is_empty())) {
+                if zero_copy() && !layers.iter().any(|l| l.moe.experts.iter().any(|f| !cold(f))) {
                     let outside: usize = sel.iter().map(|v| v.iter().filter(|&&b| b).count()).sum();
                     let (avail, table) = (crate::qwen4_exp::mem_available(), crate::qwen4_exp::ple_table_bytes(layers));
                     let room = avail.saturating_sub(table + (8 << 30) + outside * slot_bytes(d)) / slot_bytes(d).max(1);
@@ -5174,7 +5224,7 @@ impl Seg {
                         continue;
                     }
                     // a hot expert is read from its tube, not from the file's pages
-                    let Ok(parts) = expert_parts(f, d).and_then(|p| if f.segs.is_empty() { Ok(p) } else { Err(String::new()) }) else {
+                    let Ok(parts) = (if cold(f) { expert_parts(f, d) } else { Err(String::new()) }) else {
                         sel[li][e] = false;
                         continue;
                     };
@@ -5213,7 +5263,7 @@ impl Seg {
                 ok
             };
             if reg.as_deref() == Some("1") || host_pins || fits() {
-                let zc_on = zero_copy() && !layers.iter().any(|l| l.moe.experts.iter().any(|f| !f.segs.is_empty()));
+                let zc_on = zero_copy() && !layers.iter().any(|l| l.moe.experts.iter().any(|f| !cold(f)));
                 // zero copy waits for the pins: a prompt that came first would evict experts nobody maps
                 arena.pins = Some(Pins::start(c, sel, ranges, zc_on));
                 if zc_on {

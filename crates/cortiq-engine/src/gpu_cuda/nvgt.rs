@@ -100,11 +100,16 @@ struct FBox(Result<F, String>);
 // SAFETY: the function handles are used under the context's lock.
 unsafe impl Send for FBox {}
 
-static FUNCS: Mutex<Option<FBox>> = Mutex::new(None);
+/// By the GDN output gate the module is built with (`bake::gdn_out_sigmoid`).
+static FUNCS: Mutex<[Option<FBox>; 2]> = Mutex::new([None, None]);
 
-fn build(c: &Ctx) -> Res<F> {
+fn build(c: &Ctx, sig: bool) -> Res<F> {
     let src = format!("{NT_BK_SRC}\n{NT_SRC}");
-    let m = compile(&src, vec![format!("-DDK={DKV}"), format!("-DDV={DKV}"), format!("-DGC={}", gdn_gc())], c.arch)?;
+    let mut defs = vec![format!("-DDK={DKV}"), format!("-DDV={DKV}"), format!("-DGC={}", gdn_gc())];
+    if sig {
+        defs.push("-DBK_OUT_SIGMOID=1".into());
+    }
+    let m = compile(&src, defs, c.arch)?;
     // the sign kernels' arithmetic is the host mirrors': no contraction
     let ms = compile(NT_SIGN_SRC, vec!["-fmad=false".into()], c.arch)?;
     let f = |n: &str| func(m, n);
@@ -180,8 +185,9 @@ fn enter() -> Result<Dev, String> {
     let c = ctx().ok_or("no CUDA device")?;
     let g = c.st.lock().unwrap();
     c.current()?;
+    let sig = super::bake::gdn_out_sigmoid();
     let mut fg = FUNCS.lock().unwrap();
-    let f = fg.get_or_insert_with(|| FBox(build(c))).0.clone()?;
+    let f = fg[sig as usize].get_or_insert_with(|| FBox(build(c, sig))).0.clone()?;
     Ok(Dev { c, f, _g: Some(g), tf32: false })
 }
 
@@ -1867,7 +1873,8 @@ pub(super) unsafe fn bake_gdn_bwd(
     db: u64,
 ) -> Res<()> {
     let (nb, t, nv, nk, kk, eps) = geom;
-    let f = FUNCS.lock().unwrap().get_or_insert_with(|| FBox(build(c))).0.clone()?;
+    let sig = super::bake::gdn_out_sigmoid();
+    let f = FUNCS.lock().unwrap()[sig as usize].get_or_insert_with(|| FBox(build(c, sig))).0.clone()?;
     let d = Dev { c, f, _g: None, tf32: !crate::gpu_wgpu::bake_f32_strict() };
     let g = GdnG { nb, t, nv, nk, kk, eps };
     let p = GdnP { a_log: prm[0], dt_bias: prm[1], norm: prm[2], conv: prm[3] };
@@ -1904,7 +1911,8 @@ pub(super) unsafe fn bake_gdn_fwd_dev(
     out: u64,
 ) -> Res<()> {
     let (nb, t, nv, nk, kk, eps) = geom;
-    let f = FUNCS.lock().unwrap().get_or_insert_with(|| FBox(build(c))).0.clone()?;
+    let sig = super::bake::gdn_out_sigmoid();
+    let f = FUNCS.lock().unwrap()[sig as usize].get_or_insert_with(|| FBox(build(c, sig))).0.clone()?;
     let d = Dev { c, f, _g: None, tf32: !crate::gpu_wgpu::bake_f32_strict() };
     let g = GdnG { nb, t, nv, nk, kk, eps };
     let p = GdnP { a_log: prm[0], dt_bias: prm[1], norm: prm[2], conv: prm[3] };

@@ -21,6 +21,16 @@ __device__ __forceinline__ float bk_silu_bwd(float x) {
 __device__ __forceinline__ float bk_softplus(float x) { return x > 20.f ? x : log1pf(__expf(x)); }
 __device__ __forceinline__ float bk_sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
 
+// The GDN output gate on z: SiLU in the Qwen3.5 family, a sigmoid in Qwen4
+// (`GdnCfg::output_gate_sigmoid`), chosen when the module is built.
+#ifdef BK_OUT_SIGMOID
+#define BK_OG(x) bk_sigmoid(x)
+#define BK_OG_BWD(x) (bk_sigmoid(x) * (1.f - bk_sigmoid(x)))
+#else
+#define BK_OG(x) bk_silu(x)
+#define BK_OG_BWD(x) bk_silu_bwd(x)
+#endif
+
 // Σ v over the block (blockDim a multiple of 32); every thread gets it.
 __device__ __forceinline__ float bk_block_sum(float v, float* red) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -126,7 +136,7 @@ extern "C" __global__ void bk_gdn_fwd(const float* cq, const float* z, const flo
         }
         const float ss = bk_block_sum(o * o, red);
         const float inv = rsqrtf(ss / DV + eps);
-        out[row * vd + h * DV + j] = o * inv * wn * bk_silu(z[row * vd + h * DV + j]);
+        out[row * vd + h * DV + j] = o * inv * wn * BK_OG(z[row * vd + h * DV + j]);
         __syncthreads();
     }
 }
@@ -202,10 +212,10 @@ extern "C" __global__ void bk_gdn_bwd(const float* cq, const float* z, const flo
         const float ss = bk_block_sum(oj * oj, red);
         const float inv = rsqrtf(ss / DV + eps);
         const float zv = z[row * vd + h * DV + j];
-        const float weff = wn * bk_silu(zv);
+        const float weff = wn * BK_OG(zv);
         const float dof = dout[row * vd + h * DV + j];
         const float sdot = bk_block_sum(dof * weff * oj, red);
-        dz[row * vd + h * DV + j] = dof * oj * inv * wn * bk_silu_bwd(zv);
+        dz[row * vd + h * DV + j] = dof * oj * inv * wn * BK_OG_BWD(zv);
         const float doj = inv * weff * dof - oj * (sdot / DV) * inv * inv * inv;
         // 2./3. dS += q̂ ⊗ do; dq̂ = S_t·do (across columns); du = dSᵀk̂ (local)
         float du = 0.f;

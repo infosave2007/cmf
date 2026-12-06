@@ -816,8 +816,20 @@ fn fold_rows(base: &CmfModel, name: &str, gains: &[f32]) -> anyhow::Result<(Tens
 /// on `base`: dequantize, scale the columns, encode as `skill bake` encodes a
 /// full-shape folded down_proj (the layer's gate codec; q8_2f when the width
 /// is not a multiple of 32).
-fn fold_down(base: &CmfModel, name: &str, gains: &[f32]) -> anyhow::Result<(TensorDtype, Vec<usize>, Vec<u8>)> {
-    let e = base.tensors.iter().find(|t| t.name == name).with_context(|| format!("the base has no tensor {name}"))?;
+///
+/// With `values` (`skill apply --values-from`) the matrix is read from that
+/// file, the one the gains were trained on, and encoded in the codec `base`
+/// holds this tensor in: a 4-bit base gets `gains x the 8-bit values`
+/// quantized once, not its own 4-bit values quantized a second time.
+///
+/// `exact` (the gains of a MoE expert) keeps a `q8_2f` matrix's codes: the gains
+/// go into its column field ([`fold_q8_2f_columns`]). The bake's own fold of a
+/// dense layer is not exact, and `skill export --gains-from` matches it byte for byte.
+fn fold_down(base: &CmfModel, values: Option<&CmfModel>, name: &str, gains: &[f32], exact: bool) -> anyhow::Result<(TensorDtype, Vec<usize>, Vec<u8>)> {
+    let target = base.tensors.iter().find(|t| t.name == name).with_context(|| format!("the base has no tensor {name}"))?;
+    let from = values.unwrap_or(base);
+    let e = from.tensors.iter().find(|t| t.name == name).with_context(|| format!("--values-from has no tensor {name}"))?;
+    anyhow::ensure!(e.shape == target.shape, "{name}: {:?} in --values-from against {:?} in the base", e.shape, target.shape);
     anyhow::ensure!(
         e.shape.len() == 2 && e.shape[1] == gains.len(),
         "{name}: {:?} does not take {} gains",
@@ -825,24 +837,107 @@ fn fold_down(base: &CmfModel, name: &str, gains: &[f32]) -> anyhow::Result<(Tens
         gains.len()
     );
     let (rows, cols) = (e.shape[0], e.shape[1]);
+    let q = if values.is_some() {
+        dtype_to_quant(target.dtype, weight_quant_hint(base)).with_context(|| format!("{name}: unsupported dtype in the base"))?
+    } else {
+        let gate = name.replace(".down_proj.", ".gate_proj.");
+        let gate_dtype = base.tensors.iter().find(|t| t.name == gate).map_or(e.dtype, |t| t.dtype);
+        let q_rowsafe = dtype_to_quant(gate_dtype, weight_quant_hint(base)).context("unsupported ffn dtype")?;
+        if cols % 32 == 0 { q_rowsafe } else { Quant::Q8_2f }
+    };
+    // q8_2f into q8_2f: the gains go into the column field, the codes are not rounded a second time
+    if exact && e.dtype == TensorDtype::Q8_2f && matches!(q, Quant::Q8_2f) {
+        let data = fold_q8_2f_columns(from.tensor_bytes(name)?, rows, cols, gains)?;
+        return Ok((TensorDtype::Q8_2f, vec![rows, cols], data));
+    }
     let mut vals = vec![0f32; rows * cols];
-    cortiq_core::quant::dequant_tensor(e, base.tensor_bytes(name)?, &mut vals).map_err(|e| anyhow::anyhow!(e))?;
+    cortiq_core::quant::dequant_tensor(e, from.tensor_bytes(name)?, &mut vals).map_err(|e| anyhow::anyhow!(e))?;
     for row in vals.chunks_exact_mut(cols) {
         for (v, &g) in row.iter_mut().zip(gains) {
             // a dead column is zeroed before the fold, as the bake does
             *v = if g == 0.0 { 0.0 } else { *v * g };
         }
     }
-    let gate = name.replace(".down_proj.", ".gate_proj.");
-    let gate_dtype = base.tensors.iter().find(|t| t.name == gate).map_or(e.dtype, |t| t.dtype);
-    let q_rowsafe = dtype_to_quant(gate_dtype, weight_quant_hint(base)).context("unsupported ffn dtype")?;
-    let q = if cols % 32 == 0 { q_rowsafe } else { Quant::Q8_2f };
     let (dtype, data) = quantize_2d(q, &vals, rows, cols);
     Ok((dtype, vec![rows, cols], data))
 }
 
+/// A `q8_2f` matrix (int8 codes, f16 row scales, f16 column field: `w = code x row x column`) with its columns
+/// scaled by `gains`: each gain multiplies its column's field value, the codes and the row scales stay as they
+/// are, so the fold costs one f16 rounding a column. A column whose gain is 0, or whose field would fall under
+/// the smallest f16 the codec stores, gets zero codes.
+fn fold_q8_2f_columns(bytes: &[u8], rows: usize, cols: usize, gains: &[f32]) -> anyhow::Result<Vec<u8>> {
+    use cortiq_core::quant::{f16_to_f32, f32_to_f16};
+    const TINY: f32 = 6.103_515_6e-5;
+    anyhow::ensure!(bytes.len() == rows * cols + 2 * rows + 2 * cols && gains.len() == cols, "q8_2f fold: unexpected tensor size");
+    let mut out = bytes.to_vec();
+    let field = rows * cols + 2 * rows;
+    for (j, &g) in gains.iter().enumerate() {
+        let at = field + 2 * j;
+        let c = f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])) * g;
+        if g == 0.0 || c.abs() < TINY {
+            for r in 0..rows {
+                out[r * cols + j] = 0;
+            }
+        } else {
+            out[at..at + 2].copy_from_slice(&f32_to_f16(c).to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+/// A `q4tp` or `q2tp` matrix with its rows scaled by `gains`. Every scale of row `r` is `2^(lo + c x step)`, so a
+/// gain adds `log2(gain)` to the row's `lo`: the weight codes and the rung codes stay as they are, and the fold
+/// costs one f16 rounding of `lo` a row (under 0.3 % of the scale). A row whose gain is 0 gets zero weights.
+fn fold_tp_rows(bytes: &[u8], rows: usize, cols: usize, gains: &[f32], two_bit: bool) -> anyhow::Result<Vec<u8>> {
+    use cortiq_core::quant::{f16_to_f32, f32_to_f16, q2tp_sections, q4tp_sections};
+    anyhow::ensure!(rows > 0 && cols > 0 && cols % 32 == 0 && gains.len() == rows, "tp fold: {rows} x {cols} does not take {} row gains", gains.len());
+    let (params, codes, stride) = if two_bit { q2tp_sections(rows, cols) } else { q4tp_sections(rows, cols) };
+    anyhow::ensure!(bytes.len() == codes + rows * stride, "tp fold: unexpected tensor size");
+    let per_row = params / rows;
+    let mut out = bytes.to_vec();
+    for (r, &g) in gains.iter().enumerate() {
+        anyhow::ensure!(g.is_finite() && g >= 0.0, "tp fold: gain {g} of row {r}");
+        if g == 0.0 {
+            if two_bit {
+                // the 2-bit grid has no zero: rung 0 is the exact-zero scale
+                out[codes + r * stride..codes + (r + 1) * stride].fill(0);
+            } else {
+                // nibble 8 is the zero weight
+                out[r * per_row..(r + 1) * per_row].fill(0x88);
+            }
+            continue;
+        }
+        let at = params + r * 4;
+        let lo = f16_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])) + g.log2();
+        out[at..at + 2].copy_from_slice(&f32_to_f16(lo).to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// A MoE expert's tensor (a routed expert or the shared one): its gains fold without a second rounding.
+fn is_expert(name: &str) -> bool {
+    name.contains(".mlp.experts.") || name.contains(".mlp.shared_expert.")
+}
+
+/// The gains of an expert whose `up_proj` is `q4tp` or `q2tp` on `base`, folded into that matrix's row ladders:
+/// the gain of neuron `j` scales `silu(gate_j x) * (up_j x)`, which is linear in row `j` of `up_proj`, so
+/// `down_proj` is left as it is. `None` when the expert's `up_proj` is in another codec.
+fn fold_up_rows(base: &CmfModel, down: &str, gains: &[f32]) -> anyhow::Result<Option<TensorSpec>> {
+    let name = down.replace(".down_proj.", ".up_proj.");
+    let Some(e) = base.tensors.iter().find(|t| t.name == name) else { return Ok(None) };
+    let two_bit = match e.dtype {
+        TensorDtype::Q4TiledP => false,
+        TensorDtype::Q2TiledP => true,
+        _ => return Ok(None),
+    };
+    anyhow::ensure!(e.shape.len() == 2 && e.shape[0] == gains.len(), "{name}: {:?} does not take {} row gains", e.shape, gains.len());
+    let data = fold_tp_rows(base.tensor_bytes(&name)?, e.shape[0], e.shape[1], gains, two_bit)?;
+    Ok(Some(TensorSpec { name, dtype: e.dtype, shape: e.shape.clone(), data }))
+}
+
 /// The gain tensors of `skill` rebuilt into full tensors against `base`.
-fn expand_gains(base: &CmfModel, skill: &CmfModel) -> anyhow::Result<Vec<TensorSpec>> {
+fn expand_gains(base: &CmfModel, values: Option<&CmfModel>, skill: &CmfModel) -> anyhow::Result<Vec<TensorSpec>> {
     let mut out = Vec::new();
     for t in skill.tensors.iter().filter(|t| is_gain(&t.name)) {
         let rows = t.name.ends_with(ROWGAIN_SUFFIX);
@@ -850,7 +945,14 @@ fn expand_gains(base: &CmfModel, skill: &CmfModel) -> anyhow::Result<Vec<TensorS
         let bytes = skill.tensor_bytes(&t.name)?;
         anyhow::ensure!(t.dtype == TensorDtype::F32 && bytes.len() % 4 == 0, "{}: gains must be f32", t.name);
         let gains: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        let (dtype, shape, data) = if rows { fold_rows(base, name, &gains)? } else { fold_down(base, name, &gains)? };
+        anyhow::ensure!(!rows || values.is_none(), "{}: --values-from folds column gains only", t.name);
+        if !rows && is_expert(name) {
+            if let Some(up) = fold_up_rows(base, name, &gains)? {
+                out.push(up);
+                continue;
+            }
+        }
+        let (dtype, shape, data) = if rows { fold_rows(base, name, &gains)? } else { fold_down(base, values, name, &gains, is_expert(name))? };
         out.push(TensorSpec { name: name.to_string(), dtype, shape, data });
     }
     Ok(out)
@@ -921,6 +1023,120 @@ fn export_linear(base: &CmfModel, id: &str, name: Option<&str>, output: &str, ck
     Ok(())
 }
 
+/// A Qwen4 MoE gains skill: for every expert of every layer (the routed ones, then the shared one) the gains of
+/// its neurons as a `{down_proj}{GAIN_SUFFIX}` vector — σ(m), or 0 for a gate under `tau`. `skill apply` folds
+/// them into a scale the expert's codec stores apart from the weight codes: the row ladders of a `q4tp` or `q2tp`
+/// `up_proj`, the column field of a `q8_2f` `down_proj`.
+#[allow(clippy::too_many_arguments)]
+fn write_q4_gains(
+    base: &CmfModel,
+    id: &str,
+    name: Option<&str>,
+    output: &str,
+    logits: &[Vec<f32>],
+    experts: usize,
+    inter: usize,
+    tau: f32,
+    soft: bool,
+    provenance: serde_json::Value,
+) -> anyhow::Result<()> {
+    use cortiq_core::TensorSpecRef;
+    anyhow::ensure!(logits.len() == base.header.arch.num_layers, "the mask has {} layers, the base {}", logits.len(), base.header.arch.num_layers);
+    let mut gains: Vec<(String, Vec<u8>)> = Vec::with_capacity(logits.len() * (experts + 1));
+    let (mut closed, mut total) = (0usize, 0usize);
+    for (li, row) in logits.iter().enumerate() {
+        anyhow::ensure!(row.len() == (experts + 1) * inter, "layer {li}: {} logits, expected {} experts x {inter}", row.len(), experts + 1);
+        for (e, l) in row.chunks_exact(inter).enumerate() {
+            let p = if e < experts { format!("model.layers.{li}.mlp.experts.{e}.") } else { format!("model.layers.{li}.mlp.shared_expert.") };
+            let tname = format!("{p}down_proj.weight");
+            let t = base.tensors.iter().find(|t| t.name == tname).with_context(|| format!("the base has no tensor {tname}"))?;
+            anyhow::ensure!(t.shape.len() == 2 && t.shape[1] == inter, "{tname}: {:?} against {inter} gains", t.shape);
+            anyhow::ensure!(
+                !base.tensors.iter().any(|t| t.name == format!("{p}down_proj.t.weight") || t.name.starts_with(&format!("{p}down_proj.tube"))),
+                "{tname}: the base stores this expert transposed or in tubes; a gains skill folds the plain layout only"
+            );
+            let g: Vec<u8> = l
+                .iter()
+                .flat_map(|&m| {
+                    let s = 1.0 / (1.0 + (-m).exp());
+                    total += 1;
+                    let g: f32 = if s > tau {
+                        if soft { s } else { 1.0 }
+                    } else {
+                        closed += 1;
+                        0.0
+                    };
+                    g.to_le_bytes()
+                })
+                .collect();
+            gains.push((format!("{tname}{GAIN_SUFFIX}"), g));
+        }
+    }
+    let refs: Vec<TensorSpecRef> = gains.iter().map(|(n, b)| TensorSpecRef { name: n.clone(), dtype: TensorDtype::F32, shape: vec![inter], data: b.as_slice() }).collect();
+    let mut header = base.header.clone();
+    header.skills = vec![SkillRecord {
+        id: id.to_string(),
+        name: name.map(str::to_string),
+        layers: (0..logits.len()).collect(),
+        selection: None,
+        input_mask_task: None,
+        quality: None,
+        base_dir_hash: Some(format!("{:016x}", base.dir_hash())),
+        kind: None,
+        overrides: Vec::new(),
+        bound: None,
+        state_effect: None,
+        status: None,
+        gate: None,
+        prompt_contract: None,
+        origin: None,
+        experts: None,
+        lookup: None,
+        base_arch: Some(base.header.arch.arch_name.clone()),
+        task: None,
+        provenance: Some(provenance),
+    }];
+    CmfModel::write_ref(output, &header, &refs, None, None)?;
+    println!(
+        "✓ skill '{id}': {total} neuron gains over {} experts ({closed} closed) | {:.3} MB (`skill apply` folds them into the base)",
+        refs.len(),
+        std::fs::metadata(output)?.len() as f64 / 1e6
+    );
+    Ok(())
+}
+
+/// `skill export --gains-from` of a Qwen4 MoE bake checkpoint: the skill is the base plus the gains of the
+/// checkpoint's mask (no specialist diff).
+fn export_q4(base: &CmfModel, id: &str, name: Option<&str>, output: &str, ck: &str, doc: &serde_json::Value) -> anyhow::Result<()> {
+    let logits: Vec<Vec<f32>> = doc
+        .get("selected_logits")
+        .and_then(|v| v.as_array())
+        .with_context(|| format!("{ck} has no selected_logits"))?
+        .iter()
+        .map(|l| l.as_array().map(|a| a.iter().map(|x| x.as_f64().unwrap_or(f64::NAN) as f32).collect()))
+        .collect::<Option<_>>()
+        .context("selected_logits: not a list of lists")?;
+    let n = |k: &str| doc.get(k).and_then(|v| v.as_u64()).map(|v| v as usize).with_context(|| format!("{ck}: no `{k}`"));
+    let tau = doc.get("tau").and_then(|v| v.as_f64()).with_context(|| format!("{ck}: no `tau`"))? as f32;
+    let soft = doc.get("soft_fold").and_then(|v| v.as_bool()).with_context(|| format!("{ck}: no `soft_fold`"))?;
+    write_q4_gains(
+        base,
+        id,
+        name,
+        output,
+        &logits,
+        n("experts")?,
+        n("inter")?,
+        tau,
+        soft,
+        serde_json::json!({
+            "q4_gains": true,
+            "checkpoint": std::path::Path::new(ck).file_name().map(|s| s.to_string_lossy().into_owned()),
+            "step": doc.get("step"),
+        }),
+    )
+}
+
 pub fn run_skill_export(
     specialist_path: &str,
     base_path: &str,
@@ -938,6 +1154,9 @@ pub fn run_skill_export(
             .with_context(|| format!("parsing {ck}"))?;
         if doc.get("linear_logits").is_some_and(|v| !v.is_null()) {
             return export_linear(&base, id, name, output, ck, &doc);
+        }
+        if doc.get("family").and_then(|v| v.as_str()) == Some("qwen4_moe") {
+            return export_q4(&base, id, name, output, ck, &doc);
         }
     }
     if spec.header.arch.arch_name != base.header.arch.arch_name
@@ -1076,7 +1295,7 @@ pub fn run_skill_export(
                     if alive { 1.0 / (1.0 + (-l[c]).exp()) } else { 0.0 }
                 })
                 .collect();
-            let (dtype, _, data) = fold_down(&base, &r.name, &gains)?;
+            let (dtype, _, data) = fold_down(&base, None, &r.name, &gains, false)?;
             if dtype == r.dtype && data.as_slice() == r.data {
                 gain_bytes.push((ri, format!("{}{GAIN_SUFFIX}", r.name), gains.iter().flat_map(|g| g.to_le_bytes()).collect(), cols));
             }
@@ -1178,10 +1397,12 @@ pub fn run_skill_apply(
     output: &str,
     force: bool,
     overlay: bool,
+    values_from: Option<&str>,
 ) -> anyhow::Result<()> {
     use cortiq_core::TensorSpecRef;
     let base = CmfModel::open(base_path)?;
     let skill = CmfModel::open(skill_path)?;
+    let values = values_from.map(CmfModel::open).transpose()?;
     crate::knowledge::refuse_genome_rewrite(&base, "skill apply")?;
     let rec = skill
         .header
@@ -1192,7 +1413,8 @@ pub fn run_skill_apply(
             anyhow::anyhow!("{skill_path} carries no standalone-skill record — not a skill file")
         })?;
     let want = rec.base_dir_hash.as_deref().unwrap_or_default();
-    let have = format!("{:016x}", base.dir_hash());
+    // with --values-from the skill's key is that file's: the base only receives the folded tensors
+    let have = format!("{:016x}", values.as_ref().unwrap_or(&base).dir_hash());
     if want != have {
         if force {
             eprintln!(
@@ -1221,7 +1443,11 @@ pub fn run_skill_apply(
         }
     }
     // gains (`skill export --gains-from`) rebuild their tensors from the base
-    let expanded = expand_gains(&base, &skill)?;
+    anyhow::ensure!(
+        !overlay || !skill.tensors.iter().any(|t| is_gain(&t.name) && is_expert(&t.name)),
+        "the gains of MoE experts fold into the base's own tensors; --overlay carries dense layers only"
+    );
+    let expanded = expand_gains(&base, values.as_ref(), &skill)?;
     if overlay {
         return apply_as_overlay(&base, &skill, rec, output, &expanded);
     }
@@ -1260,7 +1486,10 @@ pub fn run_skill_apply(
     // original backbone.  The standalone skill was cut from that exact
     // specialist, so its header is the authoritative overlay header; the
     // base still supplies byte-identical shared tensors and the tokenizer.
-    let mut header = skill.header.clone();
+    // With --values-from the output is the base in its own codecs with the
+    // folded tensors: the base's header describes it, the skill's header is
+    // the header of the file the gains were trained on.
+    let mut header = if values.is_some() { base.header.clone() } else { skill.header.clone() };
     // The record rides along minus the binding keys: the output is a
     // complete model again, not a partial file.
     let mut carried = rec.clone();
@@ -2050,6 +2279,48 @@ pub fn run_skill_bake(
         },
         ..Default::default()
     };
+    if model.arch().qwen4_exp.is_some() {
+        // The routed family: one gain per expert neuron, the whole run on a CUDA card. There is no FCD
+        // phase and nothing is cut: the result is a gains skill, `skill apply` folds it into the base.
+        anyhow::ensure!(!mask_linear, "--mask-scope linear is not built for the Qwen4 MoE family");
+        if steps_b > 0 {
+            println!("note: the Qwen4 MoE bake has no FCD phase; --steps-b {steps_b} is ignored");
+        }
+        let r = cortiq_engine::qwen4_exp::bake::skill_bake_q4(&model, &chunks, held_n, &hyper, |line| println!("{line}"))
+            .map_err(|e| anyhow::anyhow!(e))?;
+        println!(
+            "=== bake (qwen4 moe): whole-answer macro {:.2}% → {:.2}% | PPL {:.3} → {:.3} | best step {} | {:.1}s",
+            r.base.whole_macro * 100.0,
+            r.best.whole_macro * 100.0,
+            r.base.ppl,
+            r.best.ppl,
+            r.best_step,
+            r.sec
+        );
+        for (tag, acc, n) in &r.best.per_tag {
+            println!("    {tag}: {:.2}% of {n}", acc * 100.0);
+        }
+        return write_q4_gains(
+            &model,
+            mask_name,
+            None,
+            output,
+            &r.logits,
+            r.experts,
+            r.inter,
+            tau,
+            soft_fold,
+            serde_json::json!({
+                "q4_gains": true,
+                "step": r.best_step,
+                "held_whole_macro": r.best.whole_macro,
+                "held_whole_micro": r.best.whole_micro,
+                "held_ppl": r.best.ppl,
+                "base_whole_macro": r.base.whole_macro,
+                "base_ppl": r.base.ppl,
+            }),
+        );
+    }
     let (report, arts) =
         cortiq_engine::skillbake::skill_bake(&model, &chunks, held_n, &hyper, |line| {
             println!("{line}");
@@ -2650,6 +2921,83 @@ pub fn run_skill_bake(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exact q8_2f fold: every column of the folded matrix is its gain times the column before, to the f16
+    /// rounding of the column field, the codes and row scales untouched; a closed column is zero.
+    #[test]
+    fn tp_fold_scales_the_row_ladders() {
+        use cortiq_core::quant::{dequant_q2tp, dequant_q4tp};
+        let (rows, cols) = (12usize, 64usize);
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let vals: Vec<f32> = (0..rows * cols).map(|i| next() * 0.02 * (1.0 + (i / cols) as f32 * 0.4)).collect();
+        let gains: Vec<f32> = (0..rows).map(|r| if r == 5 { 0.0 } else { 0.03 + 0.085 * r as f32 }).collect();
+        for two_bit in [false, true] {
+            let bytes = if two_bit { crate::convert::encode_q2tp(&vals, rows, cols) } else { crate::convert::encode_q4tp(&vals, rows, cols) };
+            let folded = fold_tp_rows(&bytes, rows, cols, &gains, two_bit).unwrap();
+            assert_eq!(folded.len(), bytes.len());
+            let (mut before, mut after) = (vec![0f32; rows * cols], vec![0f32; rows * cols]);
+            if two_bit {
+                dequant_q2tp(&bytes, rows, cols, &mut before);
+                dequant_q2tp(&folded, rows, cols, &mut after);
+            } else {
+                dequant_q4tp(&bytes, rows, cols, &mut before);
+                dequant_q4tp(&folded, rows, cols, &mut after);
+            }
+            assert!(before.iter().any(|v| *v != 0.0));
+            for r in 0..rows {
+                for j in 0..cols {
+                    let (want, got) = (before[r * cols + j] * gains[r], after[r * cols + j]);
+                    if r == 5 {
+                        assert_eq!(got, 0.0, "two_bit {two_bit}: closed row {r} column {j}");
+                    } else {
+                        assert!((got - want).abs() <= want.abs() * 4e-3 + 1e-12, "two_bit {two_bit}: row {r} column {j}: {got} against {want}");
+                    }
+                }
+            }
+            assert!(fold_tp_rows(&bytes, rows, cols, &gains[1..], two_bit).is_err());
+        }
+    }
+
+    #[test]
+    fn q8_2f_fold_scales_the_column_field() {
+        use cortiq_core::quant::{dequant_q8_2f, encode_q8_2f};
+        let (rows, cols) = (24usize, 16usize);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let vals: Vec<f32> = (0..rows * cols).map(|i| next() * (1.0 + (i % cols) as f32 * 0.3)).collect();
+        let bytes = encode_q8_2f(&vals, rows, cols);
+        let gains: Vec<f32> = (0..cols).map(|j| if j == 3 { 0.0 } else { 0.05 + 0.06 * j as f32 }).collect();
+        let folded = fold_q8_2f_columns(&bytes, rows, cols, &gains).unwrap();
+        assert_eq!(folded.len(), bytes.len());
+        // the row scales are the same bytes; the codes too, outside the closed column
+        assert_eq!(folded[rows * cols..rows * cols + 2 * rows], bytes[rows * cols..rows * cols + 2 * rows]);
+        let (mut before, mut after) = (vec![0f32; rows * cols], vec![0f32; rows * cols]);
+        dequant_q8_2f(&bytes, rows, cols, &mut before);
+        dequant_q8_2f(&folded, rows, cols, &mut after);
+        for r in 0..rows {
+            for j in 0..cols {
+                let (want, got) = (before[r * cols + j] * gains[j], after[r * cols + j]);
+                if j == 3 {
+                    assert_eq!(got, 0.0);
+                } else {
+                    assert_eq!(folded[r * cols + j], bytes[r * cols + j]);
+                    assert!((got - want).abs() <= want.abs() * 1e-3 + 1e-9, "row {r} column {j}: {got} against {want}");
+                }
+            }
+        }
+        assert!(fold_q8_2f_columns(&bytes, rows, cols, &gains[1..]).is_err());
+    }
 
     #[test]
     fn layers_specs() {

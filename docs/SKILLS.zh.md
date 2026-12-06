@@ -242,6 +242,55 @@ cortiq skill bake model.cmf --files train.txt --held-files held.txt --held 16 --
   --tau 0.001 --through-attn --soft-fold --no-defrag --skip-runtime-gate --mask-name ode --output ode.cmf
 ```
 
+### 专家混合模型上的技能
+
+在 Qwen4-35B-A3B 中，每层的前馈部分由 256 个路由专家和一个共享专家组成，路由器为每个词元挑选其中几个。这里的
+技能是每个专家的每个神经元一个增益（每个专家 512 个神经元：40 层共 5 263 360 个增益，技能文件 22 MB）。路由器
+和所有权重保持不变；烘焙学到的是任务需要哪些专家的哪些神经元更响、更轻或关闭。训练步整体驻留在能放下该文件的
+CUDA 显卡上（`CMF_GPU=cuda`；8 位文件用的是 96 GB 的 RTX PRO 6000），包括模型的 n-gram 表：
+
+```sh
+export CMF_GPU=cuda CMF_BAKE_A_STRICT=0 CMF_BAKE_RES_BF16=1
+cortiq skill bake qwen4-35b-a3b-q8_2f.cmf --files train.txt --held-files held.txt --held-tags held_tags.jsonl \
+  --held 192 --calib-chunks 3000 --chunk 2048 --length-buckets --drop-oversize --batch 1 \
+  --record-start $'<|im_start|>system\nReasoning effort is set to off.' \
+  --answer-after '<think></think>' --answer-end '<|im_end|>' --checkpoint-accuracy \
+  --steps-a 6000 --eval-every 500 --steps-b 0 --mask-init 4.0 --lr-a 0.02 --l1-init 0 --l1-step 0 \
+  --tau 0.001 --through-attn --soft-fold --no-defrag --skip-runtime-gate --mask-name onec \
+  --checkpoint-dir ckpt --output onec.skill.cmf
+cortiq skill apply qwen4-35b-a3b-q8_2f.cmf onec.skill.cmf -o qwen4-35b-a3b-1c-q8_2f.cmf
+```
+
+增益属于烘焙它的那个基座。8 位基座的增益在 `q4tp` 文件上得到 93.8 % 的完整答案，在 `q2tp` 上为 57.6 %，因此要
+从 8 位检查点出发在每个基座上继续烘焙（这里是 750 步和 3 000 步），并从该基座自己的检查点导出技能：
+
+```sh
+cortiq skill bake qwen4-35b-a3b-q4tp.cmf ... --steps-a 750 --eval-every 250 \
+  --mask-from ckpt/phase-a-step-6000.json --checkpoint-dir ckpt-q4tp --output tmp.skill.cmf
+cortiq skill export qwen4-35b-a3b-q4tp.cmf --base qwen4-35b-a3b-q4tp.cmf --id onec \
+  --gains-from ckpt-q4tp/phase-a-step-750.json -o onec-q4tp.skill.cmf
+cortiq skill apply qwen4-35b-a3b-q4tp.cmf onec-q4tp.skill.cmf -o qwen4-35b-a3b-1c-q4tp.cmf
+```
+
+`--mask-from` 在第一步之前用一行 `[loaded]` 打印载入的增益在该基座上的得分。`skill apply` 写入专家增益时不会
+再次舍入权重：在 `q4tp` 或 `q2tp` 文件中，神经元的增益移动其 `up_proj` 行的尺度阶梯，权重编码逐字节不变；在
+`q8_2f` 文件中，增益进入 `down_proj` 的列场。得到的文件在基座能运行的地方都能运行，速度与基座相同。
+
+用 1C 查询语言技能实测
+（[infosave/Qwen4-35B-A3B-1C-cmf](https://huggingface.co/infosave/Qwen4-35B-A3B-1C-cmf)）：192 段未参与烘焙的
+留出对话；答案的每个词元都是模型在正确前缀之后的首选时才算对，按任务类型取平均。`cortiq run` 在 RTX PRO 6000
+上的解码速度，括号内为带草稿头：
+
+| 文件 | 完整答案，基座 | 写入技能后 | 答案 PPL | 带技能解码，词元/秒 |
+|---|---:|---:|---:|---:|
+| `q8_2f` | 27.62 % | 97.26 % | 3.67 → 1.01 | 127 (208) |
+| `q4tp` | 28.81 % | 99.05 % | 3.79 → 1.01 | 197 (322) |
+| `q2tp` | 19.05 % | 99.05 % | 4.59 → 1.02 | 195 (313) |
+
+专家混合模型的烘焙只在 CUDA 上运行，没有 FCD 阶段（忽略 `--steps-b`），也不支持 `--mask-scope linear`。专家以
+转置或管（`hot-bake`）形式存放的文件不接受增益技能，`skill apply --overlay` 会按名称拒绝这种技能：增益就在基座
+自己的张量里。
+
 ## 创建技能：真正重要的事
 
 `cortiq skill add` 把**供体**检查点的张量移植进主干容器：
