@@ -4428,6 +4428,12 @@ enum SkillCmd {
         /// base, byte for byte in every base tensor
         #[arg(long)]
         overlay: bool,
+        /// Fold a gains skill from this file's values (the base the skill
+        /// was cut against, e.g. the 8-bit one) into BASE, another
+        /// quantization of the same model: each gained matrix is
+        /// `gains x these values` encoded once in BASE's own codec
+        #[arg(long = "values-from", value_name = "CMF")]
+        values_from: Option<String>,
     },
     /// Graft a skill from a donor HF checkpoint (same architecture):
     /// replacement tensors + routing subspace + measured quality
@@ -7362,7 +7368,8 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 output,
                 force,
                 overlay,
-            } => skill::run_skill_apply(&base, &skill, &output, force, overlay),
+                values_from,
+            } => skill::run_skill_apply(&base, &skill, &output, force, overlay, values_from.as_deref()),
             SkillCmd::Bake {
                 model,
                 files,

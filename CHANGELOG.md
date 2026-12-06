@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.33] — 2026-12-06
+
+### Added
+- `cortiq skill bake` for a mixture of experts: on a Qwen4-35B-A3B file (`qwen4_moe`) under `CMF_GPU=cuda` a skill
+  is one gain per neuron of every expert (the 256 routed experts and the shared one of each of the 40 layers,
+  512 neurons each: 5 263 360 gains, a 22 MB skill file), with the router and every weight left as they are. The
+  step is resident on the card: the model's own layers and its n-gram table, the answer-span loss and the gains'
+  gradients (the step's gradient is checked against finite differences, the card against the host path, in the
+  tests). `--held-tags` gives the held accuracy per task type, `--mask-from <checkpoint>` continues the gains of
+  another base and prints their score on this one as a `[loaded]` line before the first step;
+  `CMF_BAKE_Q4_PLE_OFF=1` leaves the n-gram table out of a pass, to measure what it gives a task. Measured with a
+  skill of the 1C query language on an RTX PRO 6000, 192 held dialogs that never entered the bake, whole answers
+  reproduced token for token: 27.6 → 99.2 % on the 8-bit base (token accuracy 77.7 → 99.8 %, answer PPL 3.67 →
+  1.01). Gains belong to the base they were baked on: the 8-bit ones give 93.8 % on the `q4tp` file and 57.6 % on
+  the `q2tp` one, and 750 and 3 000 more steps on those bases bring both to 99.0 % (from 28.8 % and 19.0 % without
+  the skill). See `docs/SKILLS.md`.
+- `cortiq skill export --gains-from <checkpoint>` and `cortiq skill apply` take such gains. `skill apply` folds an
+  expert's gains without rounding its weights a second time: in a `q4tp` or `q2tp` file a neuron's gain moves the
+  scale ladder of its `up_proj` row (the weight codes stay byte for byte; a closed neuron's row becomes zero), in a
+  `q8_2f` file it goes into the column field of `down_proj`. Encoding `down_proj × gain` in four bits again cost
+  the same skill 1.1 points of whole answers on the `q4tp` file and 2.7 on the `q2tp` one; the new fold stays
+  within two answers of 147 of the gains applied on the fly. `skill apply --overlay` refuses a skill with expert gains by name: they
+  live in the base's own tensors.
+- `cortiq skill apply --values-from <CMF>` folds a gains skill of a dense model from another quantization of it
+  (the 8-bit file the skill was baked on) into the base: each gained matrix is `gains × those values`, encoded once
+  in the base's own codec.
+- CUDA, Qwen4-35B-A3B: the experts of an 8-bit (`q8_2f`) file run on the card. They are held there whole in their
+  own 8-bit form (30.1 GiB) when the card has that room and 8 GiB more for the rest of the stack; before, such a
+  file ran on the CPU path under `CMF_GPU=cuda`. On an RTX PRO 6000 the decode goes from 8.5 to 127–131 tok/s, and
+  to 208 tok/s with the draft head beside the file. A card without the room keeps the CPU path. See `docs/CUDA.md`.
+
 ## [0.9.32] — 2026-12-06
 
 ### Fixed

@@ -719,6 +719,12 @@ On compute capability 7.0 (V100) the backend builds its own form of several Fast
 by events and runs the draft chain on the card; other cards keep the general kernels and the host draft chain, except
 for Qwen4-35B-A3B, whose draft chain runs on the card on Ampere and later when the experts leave room for the table.
 
+An 8-bit (`q8_2f`) Qwen4-35B-A3B file keeps its experts on the card whole, in their own 8-bit form: 30.1 GiB,
+taken when the card has that room and 8 GiB more for the rest of the stack (a card without it keeps the CPU
+path, as cortiq 0.9.32 did on every card). On an RTX PRO 6000 (96 GB) `cortiq run` decodes at 127–131 tok/s where
+the CPU path gave 8.5, and at 208 tok/s with the draft head beside the file; the first request reads the experts
+from the disk.
+
 ## Options
 
 | variable | meaning |

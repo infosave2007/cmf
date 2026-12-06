@@ -269,6 +269,61 @@ cortiq skill bake model.cmf --files train.txt --held-files held.txt --held 16 --
   --tau 0.001 --through-attn --soft-fold --no-defrag --skip-runtime-gate --mask-name ode --output ode.cmf
 ```
 
+### Навык на смеси экспертов
+
+В Qwen4-35B-A3B полносвязная часть слоя — это 256 экспертов по выбору и один общий; маршрутизатор берёт
+несколько из них на каждый токен. Навык здесь — один коэффициент усиления на нейрон каждого эксперта (по 512
+нейронов: 5 263 360 коэффициентов на 40 слоёв, файл навыка 22 МБ). Маршрутизатор и все веса остаются как есть;
+запекание учит, какие нейроны каких экспертов задаче нужны громче, тише или закрытыми. Шаг целиком идёт на
+карте CUDA, которая держит файл (`CMF_GPU=cuda`; для 8-битного — RTX PRO 6000 с 96 ГБ), вместе с таблицей
+n-грамм модели:
+
+```sh
+export CMF_GPU=cuda CMF_BAKE_A_STRICT=0 CMF_BAKE_RES_BF16=1
+cortiq skill bake qwen4-35b-a3b-q8_2f.cmf --files train.txt --held-files held.txt --held-tags held_tags.jsonl \
+  --held 192 --calib-chunks 3000 --chunk 2048 --length-buckets --drop-oversize --batch 1 \
+  --record-start $'<|im_start|>system\nReasoning effort is set to off.' \
+  --answer-after '<think></think>' --answer-end '<|im_end|>' --checkpoint-accuracy \
+  --steps-a 6000 --eval-every 500 --steps-b 0 --mask-init 4.0 --lr-a 0.02 --l1-init 0 --l1-step 0 \
+  --tau 0.001 --through-attn --soft-fold --no-defrag --skip-runtime-gate --mask-name onec \
+  --checkpoint-dir ckpt --output onec.skill.cmf
+cortiq skill apply qwen4-35b-a3b-q8_2f.cmf onec.skill.cmf -o qwen4-35b-a3b-1c-q8_2f.cmf
+```
+
+Коэффициенты принадлежат той базе, на которой запечены. Коэффициенты 8-битной базы дают 93,8 % целых ответов
+на файле `q4tp` и 57,6 % на `q2tp`, поэтому запекание продолжается на каждой базе с 8-битного чекпойнта (здесь
+750 и 3 000 шагов), а навык этой базы вырезается из её собственного чекпойнта:
+
+```sh
+cortiq skill bake qwen4-35b-a3b-q4tp.cmf ... --steps-a 750 --eval-every 250 \
+  --mask-from ckpt/phase-a-step-6000.json --checkpoint-dir ckpt-q4tp --output tmp.skill.cmf
+cortiq skill export qwen4-35b-a3b-q4tp.cmf --base qwen4-35b-a3b-q4tp.cmf --id onec \
+  --gains-from ckpt-q4tp/phase-a-step-750.json -o onec-q4tp.skill.cmf
+cortiq skill apply qwen4-35b-a3b-q4tp.cmf onec-q4tp.skill.cmf -o qwen4-35b-a3b-1c-q4tp.cmf
+```
+
+`--mask-from` печатает оценку загруженных коэффициентов на этой базе строкой `[loaded]` перед первым шагом.
+`skill apply` вносит коэффициенты эксперта без повторного округления его весов: в файле `q4tp` или `q2tp`
+коэффициент нейрона сдвигает лестницу масштабов его строки `up_proj`, а коды весов остаются байт в байт; в
+файле `q8_2f` он уходит в поле столбцов `down_proj`. Такой файл работает везде, где работает база, с её
+скоростью.
+
+Измерено на навыке языка запросов 1С
+([infosave/Qwen4-35B-A3B-1C-cmf](https://huggingface.co/infosave/Qwen4-35B-A3B-1C-cmf)): 192 отложенных диалога,
+которых не было в запекании; ответ засчитан, когда каждый его токен — первый выбор модели после верного
+начала; среднее по типам задач. Декодирование `cortiq run` на RTX PRO 6000, в скобках — с черновой головой:
+
+| файл | целые ответы, база | с внесённым навыком | PPL ответа | декодирование с навыком, ток/с |
+|---|---:|---:|---:|---:|
+| `q8_2f` | 27,62 % | 97,26 % | 3,67 → 1,01 | 127 (208) |
+| `q4tp` | 28,81 % | 99,05 % | 3,79 → 1,01 | 197 (322) |
+| `q2tp` | 19,05 % | 99,05 % | 4,59 → 1,02 | 195 (313) |
+
+Запекание для смеси экспертов идёт только на CUDA и не имеет фазы FCD (`--steps-b` игнорируется);
+`--mask-scope linear` для него не собран. Файл, где эксперты хранятся транспонированными или трубками
+(`hot-bake`), навык с коэффициентами не принимает, а `skill apply --overlay` отказывает такому навыку по имени:
+коэффициенты живут в собственных тензорах базы.
+
 ## Путь 2 подробно: `cortiq skill add` — привить донора
 
 `cortiq skill add` прививает тензоры **донора** в контейнер базы:

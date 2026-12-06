@@ -283,6 +283,60 @@ cortiq skill bake model.cmf --files train.txt --held-files held.txt --held 16 --
   --tau 0.001 --through-attn --soft-fold --no-defrag --skip-runtime-gate --mask-name ode --output ode.cmf
 ```
 
+### A skill on a mixture of experts
+
+In Qwen4-35B-A3B the feed-forward part of a layer is 256 routed experts and a shared one, and a router picks a
+few of them for every token. A skill there is one gain per neuron of every expert (512 neurons in each:
+5 263 360 gains over the 40 layers, a 22 MB skill file). The router and every weight stay as they are; the bake
+learns which neurons of which experts the task needs louder, quieter or closed. The step is resident on a CUDA
+card that holds the file (`CMF_GPU=cuda`; an RTX PRO 6000 with 96 GB for the 8-bit one), the model's n-gram
+table included:
+
+```sh
+export CMF_GPU=cuda CMF_BAKE_A_STRICT=0 CMF_BAKE_RES_BF16=1
+cortiq skill bake qwen4-35b-a3b-q8_2f.cmf --files train.txt --held-files held.txt --held-tags held_tags.jsonl \
+  --held 192 --calib-chunks 3000 --chunk 2048 --length-buckets --drop-oversize --batch 1 \
+  --record-start $'<|im_start|>system\nReasoning effort is set to off.' \
+  --answer-after '<think></think>' --answer-end '<|im_end|>' --checkpoint-accuracy \
+  --steps-a 6000 --eval-every 500 --steps-b 0 --mask-init 4.0 --lr-a 0.02 --l1-init 0 --l1-step 0 \
+  --tau 0.001 --through-attn --soft-fold --no-defrag --skip-runtime-gate --mask-name onec \
+  --checkpoint-dir ckpt --output onec.skill.cmf
+cortiq skill apply qwen4-35b-a3b-q8_2f.cmf onec.skill.cmf -o qwen4-35b-a3b-1c-q8_2f.cmf
+```
+
+Gains belong to the base they were baked on. Those of the 8-bit base give 93.8 % of whole answers on the `q4tp`
+file and 57.6 % on the `q2tp` one, so the bake continues on each base from the 8-bit checkpoint (750 and 3 000
+steps here), and the skill of that base is cut from its own checkpoint:
+
+```sh
+cortiq skill bake qwen4-35b-a3b-q4tp.cmf ... --steps-a 750 --eval-every 250 \
+  --mask-from ckpt/phase-a-step-6000.json --checkpoint-dir ckpt-q4tp --output tmp.skill.cmf
+cortiq skill export qwen4-35b-a3b-q4tp.cmf --base qwen4-35b-a3b-q4tp.cmf --id onec \
+  --gains-from ckpt-q4tp/phase-a-step-750.json -o onec-q4tp.skill.cmf
+cortiq skill apply qwen4-35b-a3b-q4tp.cmf onec-q4tp.skill.cmf -o qwen4-35b-a3b-1c-q4tp.cmf
+```
+
+`--mask-from` prints the loaded gains' score on this base as a `[loaded]` line before the first step.
+`skill apply` folds an expert's gains without rounding its weights again: in a `q4tp` or `q2tp` file a neuron's
+gain moves the scale ladder of its `up_proj` row and the weight codes stay byte for byte, in a `q8_2f` file it
+goes into the column field of `down_proj`. The file then runs anywhere the base does, at the base's speed.
+
+Measured with a skill of the 1C query language
+([infosave/Qwen4-35B-A3B-1C-cmf](https://huggingface.co/infosave/Qwen4-35B-A3B-1C-cmf)): 192 held dialogs that
+never entered the bake, an answer counted when every token of it is the model's first choice after the true
+prefix, averaged over the task types; decode of `cortiq run` on the RTX PRO 6000, in brackets with the draft
+head:
+
+| file | whole answers, base | with the skill folded in | answer PPL | decode with the skill, tok/s |
+|---|---:|---:|---:|---:|
+| `q8_2f` | 27.62 % | 97.26 % | 3.67 → 1.01 | 127 (208) |
+| `q4tp` | 28.81 % | 99.05 % | 3.79 → 1.01 | 197 (322) |
+| `q2tp` | 19.05 % | 99.05 % | 4.59 → 1.02 | 195 (313) |
+
+The MoE bake runs on CUDA only and has no FCD phase (`--steps-b` is ignored); `--mask-scope linear` is not built
+for it. A file whose experts are stored transposed or in tubes (`hot-bake`) does not take a gains skill, and
+`skill apply --overlay` refuses one by name: the gains live in the base's own tensors.
+
 ## Creating a skill: what actually matters
 
 `cortiq skill add` grafts tensors from a **donor** checkpoint into the

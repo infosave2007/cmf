@@ -528,7 +528,7 @@ extern "C" __global__ void nt_gdn_fwd(const float* cq, const float* z, const flo
         // the position before: its output under its norm (the sums landed before this barrier)
         if (c == 0 && out && ti > 0) {
             const float inv = rsqrtf(nt_gsum(ro) / DV + eps);
-            out[(row - 1) * vd + h * DV + j] = o_prev * inv * wn * bk_silu(z_prev);
+            out[(row - 1) * vd + h * DV + j] = o_prev * inv * wn * BK_OG(z_prev);
         }
         float kv = 0.f;
 #pragma unroll
@@ -565,7 +565,7 @@ extern "C" __global__ void nt_gdn_fwd(const float* cq, const float* z, const flo
     __syncthreads();
     if (c == 0 && out) {
         const float inv = rsqrtf(nt_gsum(ro) / DV + eps);
-        out[(row0 + t - 1) * vd + h * DV + j] = o_prev * inv * wn * bk_silu(z_prev);
+        out[(row0 + t - 1) * vd + h * DV + j] = o_prev * inv * wn * BK_OG(z_prev);
     }
 }
 
@@ -575,7 +575,7 @@ extern "C" __global__ void nt_gdn_fwd(const float* cq, const float* z, const flo
     if (tid < DK) {                                                \
         qs[SL][tid] = QV;                                          \
         ks[SL][tid] = KV_;                                         \
-        float pq = QV * QV, pk = KV_ * KV_, so = OV * OV, sd = DOV * (wn * bk_silu(ZV)) * OV; \
+        float pq = QV * QV, pk = KV_ * KV_, so = OV * OV, sd = DOV * (wn * BK_OG(ZV)) * OV; \
         for (int o = 16; o > 0; o >>= 1) {                         \
             pq += __shfl_xor_sync(0xffffffffu, pq, o);             \
             pk += __shfl_xor_sync(0xffffffffu, pk, o);             \
@@ -699,14 +699,14 @@ extern "C" __global__ void __launch_bounds__(DV * GC) nt_gdn_rev(const float* cq
                 bn = bb[(row - 2) * nv + h];
             }
         }
-        const float weff = wn * bk_silu(zv);
+        const float weff = wn * BK_OG(zv);
         const float nq2 = nt_gsum(rq[p]) + 1e-6f, nk2 = nt_gsum(rk[p]) + 1e-6f;
         const float invq = 1.f / (sqrtf(nq2) * sqrtf((float)DK)), invk = 1.f / sqrtf(nk2);
         const float arg = av + dtb;
         const float g = __expf(-ea * bk_softplus(arg)), beta = bk_sigmoid(bv);
         const float inv = rsqrtf(nt_gsum(ro[p]) / DV + eps), sdot = nt_gsum(rs[p]);
         const float doj = inv * weff * dof - oj * (sdot / DV) * inv * inv * inv;
-        if (c == 0) dz[row * vd + h * DV + j] = dof * oj * inv * wn * bk_silu_bwd(zv);
+        if (c == 0) dz[row * vd + h * DV + j] = dof * oj * inv * wn * BK_OG_BWD(zv);
         // the state after this position: St itself at a stored position, St
         // (the stored state before) advanced by this position otherwise
         const float cs = stored ? 1.f : g, ck = stored ? 0.f : invk * (beta * vmk);
@@ -859,7 +859,7 @@ extern "C" __global__ void nt_gdc_prep(const float* cq, const float* z, const fl
     const long hp = ((long)unit * t + ti) * DV + j;
     const float kv = kvh[hp], o = oh[hp];
     const float zv = z[row * vd + h * DV + j], dof = dout[row * vd + h * DV + j];
-    const float wn = normw[j], weff = wn * bk_silu(zv);
+    const float wn = normw[j], weff = wn * BK_OG(zv);
     float nq2 = q * q, nk2 = k * k, so = o * o, sd = dof * weff * o;
     nt_block_sum4(nq2, nk2, so, sd, red);
     nq2 += 1e-6f;
@@ -868,7 +868,7 @@ extern "C" __global__ void nt_gdc_prep(const float* cq, const float* z, const fl
     const float arg = a[row * nv + h] + dt_bias[h], ea = __expf(a_log[h]);
     const float beta = bk_sigmoid(bb[row * nv + h]);
     const float inv = rsqrtf(so / DV + eps);
-    dz[row * vd + h * DV + j] = dof * o * inv * wn * bk_silu_bwd(zv);
+    dz[row * vd + h * DV + j] = dof * o * inv * wn * BK_OG_BWD(zv);
     const size_t m = ((size_t)unit * C + tau) * DV + j;
     KH[m] = k * invk;
     QH[m] = q * invq;
