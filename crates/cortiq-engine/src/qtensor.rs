@@ -36,6 +36,16 @@ mod moe_fast;
 pub static MATMAT_GATE: AtomicU64 = AtomicU64::new(0);
 pub static MATMAT_GPU_HIT: AtomicU64 = AtomicU64::new(0);
 
+/// A matrix as [`QTensor::dev_form`] gives it: its stored codes and the f32 scales they multiply.
+pub enum DevForm<'a> {
+    /// w[r][c] = (code · row[r]) · col[c]; `col` is all ones for q8_row.
+    Q8 { codes: &'a [u8], row: Vec<f32>, col: Vec<f32> },
+    /// w[r][c] = (nibble − 8) · scales[r·gpr + c / 32]: 16 bytes a group of 32, the low nibble first.
+    Q4 { nib: &'a [u8], scales: Vec<f32> },
+    /// w[r][c] = (crumb − center) · scales[r·gpr + c / 32]: 8 bytes a group, the low crumb first.
+    Q2 { chunks: &'a [u8], scales: Vec<f32>, center: f32 },
+}
+
 pub enum QTensor {
     F32 {
         data: Vec<f32>,
@@ -471,6 +481,42 @@ impl QTensor {
     /// back to per-tensor calls.
     pub fn is_blr(&self) -> bool {
         matches!(self, Self::Blr(_))
+    }
+
+    /// The matrix in a form a CUDA kernel turns into the values of [`Self::row_f32`], bit for bit and with the
+    /// products in the same order (`gpu_cuda::bake_q4`'s expert planes keep their codes on the card this way):
+    /// the q8 family, q4tp and q2tp. None for every other storage, and for a model under the Prism contract (its
+    /// matrices live in a rotated basis the descriptor-aware host path undoes).
+    pub fn dev_form(&self) -> Option<DevForm<'_>> {
+        if self.has_prism_contract() {
+            return None;
+        }
+        let Self::Mapped { dtype, row_scale, col_field, .. } = self else { return None };
+        let (rows, cols) = (self.rows(), self.cols());
+        let bytes = self.quant_bytes();
+        match dtype {
+            TensorDtype::Q8Row | TensorDtype::Q8_2f => Some(DevForm::Q8 {
+                codes: &bytes[..rows * cols],
+                row: row_scale.clone(),
+                col: if *dtype == TensorDtype::Q8_2f { col_field.clone() } else { vec![1.0; cols] },
+            }),
+            TensorDtype::Q4TiledP | TensorDtype::Q2TiledP if cols % GROUP_SIZE == 0 => {
+                let q2 = *dtype == TensorDtype::Q2TiledP;
+                let v = if q2 { Q4tpView::new_q2(bytes, rows, cols) } else { Q4tpView::new(bytes, rows, cols) };
+                let gpr = cols / GROUP_SIZE;
+                let mut scales = vec![0f32; rows * gpr];
+                for (r, sc) in scales.chunks_exact_mut(gpr).enumerate() {
+                    v.scales_into(r, gpr, sc);
+                }
+                Some(if q2 {
+                    // 1.0 only for a Prism affine target, which never gets here
+                    DevForm::Q2 { chunks: &v.nib[..rows * gpr * Q2TP_CHUNK], scales, center: 1.5 }
+                } else {
+                    DevForm::Q4 { nib: &v.nib[..rows * gpr * Q4TP_NIB], scales }
+                })
+            }
+            _ => None,
+        }
     }
 
     pub fn mapped_dtype(&self) -> Option<TensorDtype> {

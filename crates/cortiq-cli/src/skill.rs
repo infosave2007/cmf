@@ -920,6 +920,11 @@ fn is_expert(name: &str) -> bool {
     name.contains(".mlp.experts.") || name.contains(".mlp.shared_expert.")
 }
 
+/// A Qwen4 n-gram table projection (`q8_2f` in every profile): its column gains fold into the column field.
+fn is_ple_proj(name: &str) -> bool {
+    name.contains(".ple.") && (name.ends_with(".key_proj.weight") || name.ends_with(".value_proj.weight"))
+}
+
 /// The gains of an expert whose `up_proj` is `q4tp` or `q2tp` on `base`, folded into that matrix's row ladders:
 /// the gain of neuron `j` scales `silu(gate_j x) * (up_j x)`, which is linear in row `j` of `up_proj`, so
 /// `down_proj` is left as it is. `None` when the expert's `up_proj` is in another codec.
@@ -952,7 +957,7 @@ fn expand_gains(base: &CmfModel, values: Option<&CmfModel>, skill: &CmfModel) ->
                 continue;
             }
         }
-        let (dtype, shape, data) = if rows { fold_rows(base, name, &gains)? } else { fold_down(base, values, name, &gains, is_expert(name))? };
+        let (dtype, shape, data) = if rows { fold_rows(base, name, &gains)? } else { fold_down(base, values, name, &gains, is_expert(name) || is_ple_proj(name))? };
         out.push(TensorSpec { name: name.to_string(), dtype, shape, data });
     }
     Ok(out)
@@ -1026,7 +1031,9 @@ fn export_linear(base: &CmfModel, id: &str, name: Option<&str>, output: &str, ck
 /// A Qwen4 MoE gains skill: for every expert of every layer (the routed ones, then the shared one) the gains of
 /// its neurons as a `{down_proj}{GAIN_SUFFIX}` vector — σ(m), or 0 for a gate under `tau`. `skill apply` folds
 /// them into a scale the expert's codec stores apart from the weight codes: the row ladders of a `q4tp` or `q2tp`
-/// `up_proj`, the column field of a `q8_2f` `down_proj`.
+/// `up_proj`, the column field of a `q8_2f` `down_proj`. `ple` = (layer, logits `[pdim]`) of the n-gram table's
+/// channel gains: one gain a column of that layer's `ple.key_proj` and `ple.value_proj` (`q8_2f`: their column
+/// fields).
 #[allow(clippy::too_many_arguments)]
 fn write_q4_gains(
     base: &CmfModel,
@@ -1034,6 +1041,7 @@ fn write_q4_gains(
     name: Option<&str>,
     output: &str,
     logits: &[Vec<f32>],
+    ple: Option<(usize, &[f32])>,
     experts: usize,
     inter: usize,
     tau: f32,
@@ -1072,7 +1080,23 @@ fn write_q4_gains(
             gains.push((format!("{tname}{GAIN_SUFFIX}"), g));
         }
     }
-    let refs: Vec<TensorSpecRef> = gains.iter().map(|(n, b)| TensorSpecRef { name: n.clone(), dtype: TensorDtype::F32, shape: vec![inter], data: b.as_slice() }).collect();
+    let mut ple_note = String::new();
+    if let Some((li, l)) = ple {
+        let gate = |m: f32| -> f32 {
+            let s = 1.0 / (1.0 + (-m).exp());
+            if s > tau { if soft { s } else { 1.0 } } else { 0.0 }
+        };
+        let g: Vec<u8> = l.iter().flat_map(|&m| gate(m).to_le_bytes()).collect();
+        for proj in ["key_proj", "value_proj"] {
+            let tname = format!("model.layers.{li}.ple.{proj}.weight");
+            let t = base.tensors.iter().find(|t| t.name == tname).with_context(|| format!("the base has no tensor {tname}"))?;
+            anyhow::ensure!(t.shape.len() == 2 && t.shape[1] == l.len(), "{tname}: {:?} against {} channel gains", t.shape, l.len());
+            gains.push((format!("{tname}{GAIN_SUFFIX}"), g.clone()));
+        }
+        let (lo, hi) = l.iter().map(|&m| gate(m)).fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
+        ple_note = format!(" + {} n-gram channel gains ({lo:.3}..{hi:.3})", l.len());
+    }
+    let refs: Vec<TensorSpecRef> = gains.iter().map(|(n, b)| TensorSpecRef { name: n.clone(), dtype: TensorDtype::F32, shape: vec![b.len() / 4], data: b.as_slice() }).collect();
     let mut header = base.header.clone();
     header.skills = vec![SkillRecord {
         id: id.to_string(),
@@ -1098,11 +1122,20 @@ fn write_q4_gains(
     }];
     CmfModel::write_ref(output, &header, &refs, None, None)?;
     println!(
-        "✓ skill '{id}': {total} neuron gains over {} experts ({closed} closed) | {:.3} MB (`skill apply` folds them into the base)",
-        refs.len(),
+        "✓ skill '{id}': {total} neuron gains over {} experts ({closed} closed){ple_note} | {:.3} MB (`skill apply` folds them into the base)",
+        logits.len() * (experts + 1),
         std::fs::metadata(output)?.len() as f64 / 1e6
     );
     Ok(())
+}
+
+/// A Qwen4 MoE checkpoint's n-gram table gains: `ple_layer` and `ple_logits`, when the bake learnt them.
+fn q4_ple_logits(doc: &serde_json::Value) -> anyhow::Result<Option<(usize, Vec<f32>)>> {
+    let (Some(li), Some(l)) = (doc.get("ple_layer").and_then(|v| v.as_u64()), doc.get("ple_logits").and_then(|v| v.as_array())) else {
+        return Ok(None);
+    };
+    let l: Vec<f32> = l.iter().map(|x| x.as_f64().map(|v| v as f32).context("ple_logits: a non-numeric logit")).collect::<anyhow::Result<_>>()?;
+    Ok(Some((li as usize, l)))
 }
 
 /// `skill export --gains-from` of a Qwen4 MoE bake checkpoint: the skill is the base plus the gains of the
@@ -1119,12 +1152,14 @@ fn export_q4(base: &CmfModel, id: &str, name: Option<&str>, output: &str, ck: &s
     let n = |k: &str| doc.get(k).and_then(|v| v.as_u64()).map(|v| v as usize).with_context(|| format!("{ck}: no `{k}`"));
     let tau = doc.get("tau").and_then(|v| v.as_f64()).with_context(|| format!("{ck}: no `tau`"))? as f32;
     let soft = doc.get("soft_fold").and_then(|v| v.as_bool()).with_context(|| format!("{ck}: no `soft_fold`"))?;
+    let ple = q4_ple_logits(doc).with_context(|| format!("{ck}: the n-gram table's gains"))?;
     write_q4_gains(
         base,
         id,
         name,
         output,
         &logits,
+        ple.as_ref().map(|(li, l)| (*li, l.as_slice())),
         n("experts")?,
         n("inter")?,
         tau,
@@ -2263,17 +2298,21 @@ pub fn run_skill_bake(
                     .get("selected_logits")
                     .and_then(|v| v.as_array())
                     .context("--mask-from: no `selected_logits` array (an archaeology report)")?;
-                Some(
-                    rows.iter()
-                        .map(|row| {
-                            row.as_array()
-                                .context("--mask-from: a logit row is not an array")?
-                                .iter()
-                                .map(|x| x.as_f64().map(|v| v as f32).context("--mask-from: non-numeric logit"))
-                                .collect::<anyhow::Result<Vec<f32>>>()
-                        })
-                        .collect::<anyhow::Result<Vec<Vec<f32>>>>()?,
-                )
+                let mut l = rows
+                    .iter()
+                    .map(|row| {
+                        row.as_array()
+                            .context("--mask-from: a logit row is not an array")?
+                            .iter()
+                            .map(|x| x.as_f64().map(|v| v as f32).context("--mask-from: non-numeric logit"))
+                            .collect::<anyhow::Result<Vec<f32>>>()
+                    })
+                    .collect::<anyhow::Result<Vec<Vec<f32>>>>()?;
+                // a Qwen4 MoE bake's n-gram table gains ride past the layers' rows
+                if let Some((_, p)) = q4_ple_logits(&doc).context("--mask-from")? {
+                    l.push(p);
+                }
+                Some(l)
             }
             None => None,
         },
@@ -2306,6 +2345,7 @@ pub fn run_skill_bake(
             None,
             output,
             &r.logits,
+            r.ple.as_ref().map(|(li, l)| (*li, l.as_slice())),
             r.experts,
             r.inter,
             tau,

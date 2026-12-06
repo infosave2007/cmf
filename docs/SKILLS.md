@@ -337,6 +337,48 @@ The MoE bake runs on CUDA only and has no FCD phase (`--steps-b` is ignored); `-
 for it. A file whose experts are stored transposed or in tubes (`hot-bake`) does not take a gains skill, and
 `skill apply --overlay` refuses one by name: the gains live in the base's own tensors.
 
+#### Long records
+
+A record of the MoE bake can be a whole page: up to `CMF_BAKE_Q4_MAX_TOKENS` tokens (65 536), every token of it
+in context, the answer span scored. Records that long are the usual case for code that is one file, such as a
+three.js scene of 10–30 thousand tokens. The step keeps them on one card this way:
+
+- **Experts in their file codes.** A layer's 257 experts stay on the card as the file stores them (`q8_2f` int8
+  codes with their row and column scales, `q4tp` nibbles, `q2tp` crumbs with their group scales) and are decoded
+  into one shared plane right before the layer uses them, bit for bit the values the host path reads. The 8-bit
+  file's experts take 32 GB there instead of 65 GB as bf16.
+- **The model's own sparse attention.** Past the index budget (2 048 tokens in Qwen4-35B-A3B) a full-attention
+  layer reads the blocks its index picks for each token, chosen by the same kernels the runtime decodes with (ties
+  go to the earlier block on the card and on the host), plus the tail of the last unfinished block. Scores and
+  their gradient go through tiles of query rows, at most `CMF_BAKE_Q4_TILE_KB` of a score plane each.
+- **Experts in bands.** The routed and shared experts run over `CMF_BAKE_Q4_BAND` tokens at a time; their gains'
+  gradient adds up over the bands.
+- **Layer inputs on the host.** When the per-layer saves of the backward pass would take more than
+  `CMF_BAKE_Q4_SAVES_GB`, the step keeps only each layer's input, in pinned host memory, copied on a side stream
+  while the next layer computes, and on the way back fetches the layer ahead and computes the layer again from
+  it. A record that takes more memory than the card has is left out of the run with a line in the log.
+
+| knob | default | what it bounds |
+|---|---:|---|
+| `CMF_BAKE_Q4_MAX_TOKENS` | 65536 | the longest record a run takes |
+| `CMF_BAKE_Q4_SAVES_GB` | 12 | per-layer saves on the card before layer inputs go to the host |
+| `CMF_BAKE_Q4_BAND` | 8192 | tokens of one band of the experts |
+| `CMF_BAKE_Q4_TILE_KB` | 524288 | one tile's attention score plane (512 MB) |
+
+A run over records of up to 32 768 tokens takes `--chunk 32768 --length-buckets --drop-oversize`: each record is
+padded to its own length rounded up to 32 tokens, never cut. `CMF_BAKE_RES_PROF=1` prints where a step's time
+goes (forward, attention, experts, the recompute, the backward).
+
+#### Gains on the n-gram table
+
+Qwen4-35B-A3B adds an n-gram table to its hidden state in one layer: an embedding of the last tokens, projected by
+`ple.key_proj` and `ple.value_proj`. Under `CMF_BAKE_Q4_PLE_GAINS=1` the bake also learns a gain for each channel
+of that embedding (2 048 of them), next to the experts' gains, with the same mask rule and optimizer. A
+checkpoint keeps them as `ple_logits` with their layer in `ple_layer`; `--mask-from` carries them to the next
+base, `skill export --gains-from` and the bake's own output write them as gains of the two projections, and
+`skill apply` folds them into those projections' column fields (both are `q8_2f` in every Qwen4 profile), the
+weight codes left as they are. Without the variable a checkpoint's table gains are read and left out.
+
 ## Creating a skill: what actually matters
 
 `cortiq skill add` grafts tensors from a **donor** checkpoint into the
