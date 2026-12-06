@@ -48,6 +48,8 @@ pub struct Q4BakeReport {
     pub ple: Option<(usize, Vec<f32>)>,
     pub experts: usize,
     pub inter: usize,
+    /// The gains' ceiling of the run (`CMF_BAKE_Q4_GAIN_MAX`): a gain is `gain_max·σ(logit)`.
+    pub gain_max: f32,
     pub sec: f64,
 }
 
@@ -516,6 +518,8 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
         return Err("skill bake (qwen4): no training record fits".into());
     }
     let run = |ids: &[u32], gains: &[Vec<f32>], grad: bool| pr.run(ids, &targets_of(ids, hy), gains, grad);
+    // a gain is gmax·σ(logit): gmax 1 only damps a neuron, gmax 2 can also raise it (CMF_BAKE_Q4_GAIN_MAX)
+    let gmax = crate::skillbake::q4_gain_max();
 
     // the held-out score of a mask (hard gates: a gate under tau is closed)
     let hard = |logits: &[Vec<f32>]| -> Vec<Vec<f32>> {
@@ -524,7 +528,7 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
             .map(|r| {
                 r.iter()
                     .map(|&x| {
-                        let s = sigmoid_f(x);
+                        let s = gmax * sigmoid_f(x);
                         if s > hy.tau {
                             if hy.soft_fold { s } else { 1.0 }
                         } else {
@@ -607,6 +611,9 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
     if ple_n > 0 {
         log(&format!("  the n-gram table's {ple_n} channels (layer {}) get gains as well", pr.ple.as_ref().map_or(0, |p| p.0)));
     }
+    if gmax > 1.0 {
+        log(&format!("  gains up to {gmax}x: a neuron can be raised as well as damped (CMF_BAKE_Q4_GAIN_MAX)"));
+    }
     // a run that starts from saved logits says where it starts
     if hy.mask_logits.is_some() && !held.is_empty() {
         let h = score(&hard(&logits))?;
@@ -642,7 +649,7 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
         let ids = train[order[at]];
         // the next record's n-gram rows come into the page cache while the card runs this one
         pr.prefetch(train[order[(at + 1) % train.len()]]);
-        let gains: Vec<Vec<f32>> = logits.iter().map(|r| r.iter().map(|&x| sigmoid_f(x)).collect()).collect();
+        let gains: Vec<Vec<f32>> = logits.iter().map(|r| r.iter().map(|&x| gmax * sigmoid_f(x)).collect()).collect();
         let (nll, _, dgain) = match run(ids, &gains, true) {
             Ok(o) => o,
             // a record the card has no room for is left out, the run goes on
@@ -656,8 +663,12 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
         run_nll += nll.iter().map(|&x| x as f64).sum::<f64>();
         run_tok += nll.len();
         run_steps += 1;
-        // through σ(m)
-        let grads: Vec<Vec<f64>> = dgain.iter().zip(&gains).map(|(d, g)| d.iter().zip(g).map(|(&d, &s)| d as f64 * s as f64 * (1.0 - s as f64)).collect()).collect();
+        // through gmax·σ(m): d gain / d m = gain·(1 − gain/gmax)
+        let grads: Vec<Vec<f64>> = dgain
+            .iter()
+            .zip(&gains)
+            .map(|(d, g)| d.iter().zip(g).map(|(&d, &s)| d as f64 * s as f64 * (1.0 - s as f64 / gmax as f64)).collect())
+            .collect();
         adam.step(&mut logits, &grads);
         let done = step + 1;
         if done % 50 == 0 || done == hy.steps_a || done <= 3 {
@@ -676,6 +687,7 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
                     "step": done,
                     "tau": hy.tau,
                     "soft_fold": hy.soft_fold,
+                    "gain_max": gmax,
                     "ppl": h.ppl,
                     "accuracy": h.whole_macro,
                     "micro_accuracy": h.whole_micro,
@@ -706,7 +718,7 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
         (true, Some((li, _))) => best_logits.pop().map(|l| (*li, l)),
         _ => None,
     };
-    Ok(Q4BakeReport { base, best: best_h, best_step, checkpoints, logits: best_logits, ple, experts, inter, sec: t0.elapsed().as_secs_f64() })
+    Ok(Q4BakeReport { base, best: best_h, best_step, checkpoints, logits: best_logits, ple, experts, inter, gain_max: gmax, sec: t0.elapsed().as_secs_f64() })
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -1260,7 +1272,8 @@ mod tests {
         let base = Arc::new(CmfModel::open(format!("{k}/tiny.cmf")).unwrap());
         let full = Arc::new(CmfModel::open(format!("{k}/full.cmf")).unwrap());
         let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(format!("{k}/phase-a-step-40.json")).unwrap()).unwrap();
-        let row = |r: &serde_json::Value| -> Vec<f32> { r.as_array().unwrap().iter().map(|x| sigmoid_f(x.as_f64().unwrap() as f32)).collect() };
+        let gmax = doc.get("gain_max").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let row = |r: &serde_json::Value| -> Vec<f32> { r.as_array().unwrap().iter().map(|x| gmax * sigmoid_f(x.as_f64().unwrap() as f32)).collect() };
         let mut gains: Vec<Vec<f32>> = doc["selected_logits"].as_array().unwrap().iter().map(row).collect();
         // a bake under CMF_BAKE_Q4_PLE_GAINS=1: the n-gram table's gains ride past the layers'
         if let Some(p) = doc.get("ple_logits").filter(|v| v.is_array()) {

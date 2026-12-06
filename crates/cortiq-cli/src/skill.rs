@@ -1029,7 +1029,8 @@ fn export_linear(base: &CmfModel, id: &str, name: Option<&str>, output: &str, ck
 }
 
 /// A Qwen4 MoE gains skill: for every expert of every layer (the routed ones, then the shared one) the gains of
-/// its neurons as a `{down_proj}{GAIN_SUFFIX}` vector — σ(m), or 0 for a gate under `tau`. `skill apply` folds
+/// its neurons as a `{down_proj}{GAIN_SUFFIX}` vector — `gmax`·σ(m) (`gmax` 1 unless the bake ran under
+/// `CMF_BAKE_Q4_GAIN_MAX`), or 0 for a gate under `tau`. `skill apply` folds
 /// them into a scale the expert's codec stores apart from the weight codes: the row ladders of a `q4tp` or `q2tp`
 /// `up_proj`, the column field of a `q8_2f` `down_proj`. `ple` = (layer, logits `[pdim]`) of the n-gram table's
 /// channel gains: one gain a column of that layer's `ple.key_proj` and `ple.value_proj` (`q8_2f`: their column
@@ -1046,6 +1047,7 @@ fn write_q4_gains(
     inter: usize,
     tau: f32,
     soft: bool,
+    gmax: f32,
     provenance: serde_json::Value,
 ) -> anyhow::Result<()> {
     use cortiq_core::TensorSpecRef;
@@ -1066,7 +1068,7 @@ fn write_q4_gains(
             let g: Vec<u8> = l
                 .iter()
                 .flat_map(|&m| {
-                    let s = 1.0 / (1.0 + (-m).exp());
+                    let s = gmax / (1.0 + (-m).exp());
                     total += 1;
                     let g: f32 = if s > tau {
                         if soft { s } else { 1.0 }
@@ -1083,7 +1085,7 @@ fn write_q4_gains(
     let mut ple_note = String::new();
     if let Some((li, l)) = ple {
         let gate = |m: f32| -> f32 {
-            let s = 1.0 / (1.0 + (-m).exp());
+            let s = gmax / (1.0 + (-m).exp());
             if s > tau { if soft { s } else { 1.0 } } else { 0.0 }
         };
         let g: Vec<u8> = l.iter().flat_map(|&m| gate(m).to_le_bytes()).collect();
@@ -1153,6 +1155,7 @@ fn export_q4(base: &CmfModel, id: &str, name: Option<&str>, output: &str, ck: &s
     let tau = doc.get("tau").and_then(|v| v.as_f64()).with_context(|| format!("{ck}: no `tau`"))? as f32;
     let soft = doc.get("soft_fold").and_then(|v| v.as_bool()).with_context(|| format!("{ck}: no `soft_fold`"))?;
     let ple = q4_ple_logits(doc).with_context(|| format!("{ck}: the n-gram table's gains"))?;
+    let gmax = doc.get("gain_max").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
     write_q4_gains(
         base,
         id,
@@ -1164,10 +1167,12 @@ fn export_q4(base: &CmfModel, id: &str, name: Option<&str>, output: &str, ck: &s
         n("inter")?,
         tau,
         soft,
+        gmax,
         serde_json::json!({
             "q4_gains": true,
             "checkpoint": std::path::Path::new(ck).file_name().map(|s| s.to_string_lossy().into_owned()),
             "step": doc.get("step"),
+            "gain_max": gmax,
         }),
     )
 }
@@ -2312,6 +2317,14 @@ pub fn run_skill_bake(
                 if let Some((_, p)) = q4_ple_logits(&doc).context("--mask-from")? {
                     l.push(p);
                 }
+                // a mask saved under another gain ceiling keeps its gains under this run's
+                let (from, to) = (doc.get("gain_max").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32, cortiq_engine::skillbake::q4_gain_max());
+                if from != to {
+                    for m in l.iter_mut().flatten() {
+                        *m = cortiq_engine::skillbake::q4_logit_rescale(*m, from, to);
+                    }
+                    println!("--mask-from: gains up to {from}x moved to logits of gains up to {to}x (the same gains)");
+                }
                 Some(l)
             }
             None => None,
@@ -2350,8 +2363,10 @@ pub fn run_skill_bake(
             r.inter,
             tau,
             soft_fold,
+            r.gain_max,
             serde_json::json!({
                 "q4_gains": true,
+                "gain_max": r.gain_max,
                 "step": r.best_step,
                 "held_whole_macro": r.best.whole_macro,
                 "held_whole_micro": r.best.whole_micro,

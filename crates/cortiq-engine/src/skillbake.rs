@@ -132,6 +132,29 @@ pub fn answer_values(ids: &[u32], first: usize, last: usize, text: &TokenText) -
     groups
 }
 
+/// The ceiling of a Qwen4 MoE bake's gains: `CMF_BAKE_Q4_GAIN_MAX` (1). A gain is `max·σ(m)`: at 1 it can only
+/// damp its neuron (the mask), at 2 it can also raise it up to twice, and a logit of 0 is then a gain of 1.
+/// Clamped to 1..=16.
+pub fn q4_gain_max() -> f32 {
+    std::env::var("CMF_BAKE_Q4_GAIN_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(1.0, 16.0)
+}
+
+/// The logit that gives a mask with ceiling `to` the gain `from·σ(m)` had (a gain over the new ceiling is held
+/// just under it).
+pub fn q4_logit_rescale(m: f32, from: f32, to: f32) -> f32 {
+    if from == to {
+        return m;
+    }
+    let g = from / (1.0 + (-m).exp());
+    let p = (g / to).clamp(1e-7, 1.0 - 1e-7);
+    (p / (1.0 - p)).ln()
+}
+
 /// The scored target range `(first, last)` (inclusive, indices into
 /// `ids`) of one record, or `None` when the record carries no answer.
 pub fn answer_targets(ids: &[u32], span: &AnswerSpan) -> Option<(usize, usize)> {
@@ -3406,6 +3429,22 @@ fn keep_masks(logits: &[Vec<f32>], tau: f32, align: usize, uniform: bool) -> Vec
 
 #[cfg(test)]
 mod tests {
+
+    /// A mask moved to another gain ceiling keeps its gains.
+    #[test]
+    fn q4_logits_keep_their_gains_across_ceilings() {
+        for m in [-6.0f32, -1.0, 0.0, 2.5, 4.0, 9.0] {
+            let g = 1.0 / (1.0 + (-m).exp());
+            let m2 = q4_logit_rescale(m, 1.0, 2.0);
+            let g2 = 2.0 / (1.0 + (-m2).exp());
+            assert!((g - g2).abs() < 1e-5, "m {m}: gain {g} → {g2}");
+            assert!((q4_logit_rescale(m2, 2.0, 1.0) - m).abs() < 2e-3 || g > 0.999, "m {m}: back to {}", q4_logit_rescale(m2, 2.0, 1.0));
+        }
+        // a gain over the new ceiling stays just under it
+        let m = q4_logit_rescale(3.0, 2.0, 1.0);
+        assert!(1.0 / (1.0 + (-m).exp()) > 0.999);
+    }
+
     use super::*;
 
     fn kept(masks: &[Vec<bool>]) -> Vec<usize> {
