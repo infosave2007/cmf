@@ -4,8 +4,10 @@
 //! whose FFN is a routed set of experts. The step runs on a CUDA card (`gpu_cuda::bake_q4_step`): the
 //! experts' matrices are loaded there once, the rest of the weights are kept as f32 masters on the host.
 //!
-//! A record is scored whole, teacher-forced, so it has to fit the full attention's index budget (2048 tokens
-//! for Qwen4-35B-A3B): longer records are refused, not truncated.
+//! A record is scored whole, teacher-forced, never truncated: past the full attention's index budget (2048
+//! tokens for Qwen4-35B-A3B) a query sees the key blocks the runtime's index keeps, as it does in generation
+//! (`gpu_cuda::bake_q4`: tiled attention, experts in bands of tokens, layer inputs on the host for a record
+//! whose saves do not fit the card). `CMF_BAKE_Q4_MAX_TOKENS` (65536) bounds a record.
 
 // the step lives on the card: a build without CUDA keeps the types and the host reference only
 #![cfg_attr(not(feature = "cuda"), allow(dead_code, unused_imports))]
@@ -41,6 +43,9 @@ pub struct Q4BakeReport {
     pub checkpoints: Vec<Q4Checkpoint>,
     /// The selected mask logits per layer `[(experts + 1) × inter]`, the shared expert last.
     pub logits: Vec<Vec<f32>>,
+    /// With `CMF_BAKE_Q4_PLE_GAINS=1`: the layer of the n-gram table and the logits of its channel gains
+    /// `[pdim]` (a gain scales one channel of the table's embedding, so one column of `key_proj` and `value_proj`).
+    pub ple: Option<(usize, Vec<f32>)>,
     pub experts: usize,
     pub inter: usize,
     pub sec: f64,
@@ -80,7 +85,7 @@ impl HcM {
 
 enum AttnM {
     Gdn { wqkv: Vec<f32>, wz: Vec<f32>, wa: Vec<f32>, wb: Vec<f32>, wout: Vec<f32> },
-    Full { wqkv: Vec<f32>, wo: Vec<f32> },
+    Full { wqkv: Vec<f32>, wo: Vec<f32>, wix: Vec<f32> },
 }
 
 struct LayerM {
@@ -143,6 +148,44 @@ fn targets_of(ids: &[u32], hy: &BakeHyper) -> Vec<usize> {
     }
 }
 
+/// Threads that gather a record's embedding and n-gram rows: `CMF_BAKE_Q4_GATHER_THREADS` (32; they wait on the
+/// disk more than they compute).
+#[cfg(feature = "cuda")]
+fn gather_threads() -> usize {
+    std::env::var("CMF_BAKE_Q4_GATHER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1)
+}
+
+/// The longest record the bake takes: `CMF_BAKE_Q4_MAX_TOKENS` (65536).
+fn max_tokens() -> usize {
+    std::env::var("CMF_BAKE_Q4_MAX_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(65536)
+}
+
+/// The rotary table of `positions` positions, `[position][pair] → (cos, sin)`: the runtime's angles.
+fn rope_table(inv_freq: &[f32], half_rot: usize, positions: usize) -> Vec<f32> {
+    let mut rope = Vec::with_capacity(positions * half_rot * 2);
+    for pos in 0..positions {
+        for &fr in inv_freq.iter().take(half_rot) {
+            let a = pos as f32 * fr;
+            rope.push(a.cos());
+            rope.push(a.sin());
+        }
+    }
+    rope
+}
+
+/// An expert matrix for the card: its codes when the card decodes them (`QTensor::dev_form`), else its values.
+#[cfg(feature = "cuda")]
+fn expert_mat(t: &QTensor, rows: usize, cols: usize, li: usize) -> Result<crate::gpu_cuda::Q4Mat<'_>, String> {
+    use crate::gpu_cuda::Q4Mat;
+    if t.rows() != rows || t.cols() != cols {
+        return Err(format!("skill bake (qwen4): layer {li} has an expert of another shape"));
+    }
+    Ok(match t.dev_form() {
+        Some(f) => Q4Mat::Form(f),
+        None => Q4Mat::Values(dense(t)),
+    })
+}
+
 /// The stack ready for the card's step: the experts' planes loaded, the other weights as f32 masters.
 #[cfg(feature = "cuda")]
 struct Prepared {
@@ -153,8 +196,10 @@ struct Prepared {
     ple: Option<(usize, PleM)>,
     head_hc: HcM,
     lm_head: Vec<f32>,
-    /// `[position][rotary pair] → (cos, sin)`, the runtime's table.
+    /// `[position][rotary pair] → (cos, sin)`, the runtime's table, for the index budget's positions (a longer
+    /// record builds its own).
     rope: Vec<f32>,
+    inv_freq: Vec<f32>,
     experts: usize,
     inter: usize,
     top_k: usize,
@@ -169,7 +214,7 @@ fn hc_of(m: &HcM) -> crate::gpu_cuda::Q4Hc<'_> {
 #[cfg(feature = "cuda")]
 impl Prepared {
     fn new(model: &Arc<CmfModel>, log: &mut impl FnMut(&str)) -> Result<Self, String> {
-        use crate::gpu_cuda::{q4_plane_put, q4_planes_begin};
+        use crate::gpu_cuda::{Q4Mat, q4_plane_layer, q4_planes_begin, q4_planes_bytes};
         let t0 = std::time::Instant::now();
         let arch = model.arch().clone();
         if arch.yarn.is_some() {
@@ -209,37 +254,52 @@ impl Prepared {
         let e1 = experts + 1;
         log(&format!("qwen4 bake: {nl} layers, {experts} experts x {inter} neurons + shared, top-{top_k}, hidden {hsz} x {hc} streams"));
 
-        // ── the experts' planes on the card ──
+        // ── the experts on the card, in their codes ──
         let half = q4_planes_begin(nl, e1, inter, hsz)?;
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+        let (mut coded, mut values) = (0usize, 0usize);
         for (li, l) in layers.iter().enumerate() {
             let shared = &l.moe.shared.as_ref().expect("checked above").0;
             let routed: &[crate::pipeline::DenseFfn] = &l.moe.experts;
             let of = |e: usize| if e < experts { &routed[e] } else { shared };
-            let mut done: Vec<Option<(Vec<f32>, Vec<f32>)>> = (0..e1).map(|_| None).collect();
+            let mat = |t, rows, cols| expert_mat(t, rows, cols, li);
+            // (gate, up, down) of every expert, the shared one last; the matrices the card cannot decode as values
+            let mut done: Vec<Option<Result<[Q4Mat<'_>; 3], String>>> = (0..e1).map(|_| None).collect();
             std::thread::scope(|sc| {
                 let per = e1.div_ceil(threads);
                 for (ci, out) in done.chunks_mut(per).enumerate() {
-                    let of = &of;
+                    let (of, mat) = (&of, &mat);
                     sc.spawn(move || {
                         for (k, slot) in out.iter_mut().enumerate() {
                             let d = of(ci * per + k);
-                            let mut gu = dense(&d.gate_proj);
-                            gu.extend_from_slice(&dense(&d.up_proj));
-                            *slot = Some((gu, dense(&d.down_proj)));
+                            *slot = Some((|| Ok([mat(&d.gate_proj, inter, hsz)?, mat(&d.up_proj, inter, hsz)?, mat(&d.down_proj, hsz, inter)?]))());
                         }
                     });
                 }
             });
-            for (e, x) in done.into_iter().enumerate() {
-                let (gu, down) = x.expect("filled above");
-                if gu.len() != 2 * inter * hsz || down.len() != hsz * inter {
-                    return Err(format!("skill bake (qwen4): layer {li} expert {e} has another shape"));
+            let mut gu: Vec<Q4Mat<'_>> = Vec::with_capacity(2 * e1);
+            let mut down: Vec<Q4Mat<'_>> = Vec::with_capacity(e1);
+            for x in done {
+                let [g, u, dn] = x.expect("filled above")?;
+                for m in [&g, &u, &dn] {
+                    match m {
+                        Q4Mat::Form(_) => coded += 1,
+                        Q4Mat::Values(_) => values += 1,
+                    }
                 }
-                q4_plane_put(li, e, &gu, &down)?;
+                gu.push(g);
+                gu.push(u);
+                down.push(dn);
             }
+            q4_plane_layer(li, &gu, &down)?;
             if li == 0 || (li + 1) % 8 == 0 || li + 1 == nl {
-                log(&format!("  experts on the card: layer {}/{nl} ({}, {:.0}s)", li + 1, if half { "bf16" } else { "f32" }, t0.elapsed().as_secs_f64()));
+                log(&format!(
+                    "  experts on the card: layer {}/{nl}, {:.1} GB ({coded} matrices in their codes, {values} as {} values; {:.0}s)",
+                    li + 1,
+                    q4_planes_bytes() as f64 / 1e9,
+                    if half { "bf16" } else { "f32" },
+                    t0.elapsed().as_secs_f64()
+                ));
             }
         }
 
@@ -253,7 +313,7 @@ impl Prepared {
                     let mut wqkv = dense(&a.q_proj);
                     wqkv.extend_from_slice(&dense(&a.k_proj));
                     wqkv.extend_from_slice(&dense(&a.v_proj));
-                    AttnM::Full { wqkv, wo: dense(&a.o_proj) }
+                    AttnM::Full { wqkv, wo: dense(&a.o_proj), wix: dense(&a.index_qk) }
                 }
             };
             let mut router = dense(&l.moe.router);
@@ -274,42 +334,91 @@ impl Prepared {
         let lm_head = dense(&globals.lm_head);
         let half_rot = cfg.rotary_dim / 2;
         let inv_freq = crate::attention::rope_inv_freq(cfg.rotary_dim, arch.rope_theta as f32);
-        let mut rope = Vec::with_capacity(cfg.index_budget * half_rot * 2);
-        for pos in 0..cfg.index_budget {
-            for &fr in inv_freq.iter().take(half_rot) {
-                let a = pos as f32 * fr;
-                rope.push(a.cos());
-                rope.push(a.sin());
-            }
-        }
+        let rope = rope_table(&inv_freq, half_rot, cfg.index_budget);
         log(&format!("  masters ready ({:.0}s)", t0.elapsed().as_secs_f64()));
-        Ok(Self { globals, layers, cfg, lm, ple, head_hc, lm_head, rope, experts, inter, top_k, norm_topk })
+        Ok(Self { globals, layers, cfg, lm, ple, head_hc, lm_head, rope, inv_freq, experts, inter, top_k, norm_topk })
     }
 
-    /// One record through the card with `gains` (`[layer][(experts + 1) × inter]`): the NLL and the argmax of
-    /// each scored row (`targets`: the rows whose token is predicted), and with `grad` the gradient of the
-    /// mean NLL by the gains.
-    fn run(&self, ids: &[u32], targets: &[usize], gains: &[Vec<f32>], grad: bool) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
-        use crate::gpu_cuda::{BakeGdn, BakeGdnW, BkAttn, BkFull, Q4Layer, Q4Ple, Q4Step, bake_q4_step};
+    /// The n-gram table's channels (the gains `run` takes past the layers' own), 0 without a table.
+    fn ple_dim(&self) -> usize {
+        self.ple.as_ref().map_or(0, |(_, p)| p.value.len() / self.cfg.hidden)
+    }
+
+    /// A record's token embeddings (`[token][hidden]`) and, with a table, its n-gram rows (`[token][ple_dim]`),
+    /// read by `gather_threads()` threads at once, each on its own run of tokens. The table's rows are scattered
+    /// over a ~25 GB mapping (three pages a row), so on a host whose page cache does not hold it every row is a
+    /// disk read: one after another they cost ~4 ms a token (70 of an 87 s step at 18K tokens on a G4); side by
+    /// side they arrive at the disk's queue depth.
+    fn gather(&self, ids: &[u32]) -> (Vec<f32>, Option<Vec<f32>>) {
         let (cfg, hsz, n) = (&self.cfg, self.cfg.hidden, ids.len());
-        if n > cfg.index_budget {
-            return Err(format!("skill bake (qwen4): a record of {n} tokens is over the index budget of {}", cfg.index_budget));
+        let threads = gather_threads().clamp(1, n.max(1));
+        let per = n.div_ceil(threads);
+        let embed_t = &self.globals.embed;
+        let mut embed = vec![0f32; n * hsz];
+        let table = self.ple.as_ref().map(|(li, _)| self.layers[*li].ple.as_ref().expect("the layer with the features"));
+        let pdim = self.ple_dim();
+        let mut ple = table.map(|_| vec![0f32; n * pdim]);
+        std::thread::scope(|sc| {
+            let mut ple_parts: Vec<Option<&mut [f32]>> = match ple.as_mut() {
+                Some(v) => v.chunks_mut(per * pdim).map(Some).collect(),
+                None => Vec::new(),
+            };
+            ple_parts.resize_with(n.div_ceil(per), || None);
+            for ((c, e), p) in embed.chunks_mut(per * hsz).enumerate().zip(ple_parts) {
+                sc.spawn(move || {
+                    let t0 = c * per;
+                    for (j, row) in e.chunks_exact_mut(hsz).enumerate() {
+                        embed_t.row_f32(ids[t0 + j] as usize, row);
+                    }
+                    if let (Some(w), Some(p)) = (table, p) {
+                        for (j, row) in p.chunks_exact_mut(pdim).enumerate() {
+                            let t = t0 + j;
+                            row.copy_from_slice(&ple_embedding(w, cfg, &ids[..t], ids[t]));
+                        }
+                    }
+                });
+            }
+        });
+        (embed, ple)
+    }
+
+    /// Read-ahead of a record's n-gram rows (the next one's, while the card runs this one): advice from detached
+    /// threads, so its rows are in the page cache when `gather` reads them.
+    fn prefetch(&self, ids: &[u32]) {
+        if self.ple.is_some() {
+            ple_prefetch_min(&self.layers, &self.cfg, &[], ids, 1);
+        }
+    }
+
+    /// One record through the card with `gains` (`[layer][(experts + 1) × inter]`, then optionally the n-gram
+    /// table's channel gains `[ple_dim]`): the NLL and the argmax of each scored row (`targets`: the rows whose
+    /// token is predicted), and with `grad` the gradient of the mean NLL by the gains, laid out as they are.
+    fn run(&self, ids: &[u32], targets: &[usize], gains: &[Vec<f32>], grad: bool) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
+        use crate::gpu_cuda::{BakeGdn, BakeGdnW, BkAttn, BkFull, Q4Ix, Q4Layer, Q4Ple, Q4Step, bake_q4_step};
+        let (cfg, hsz, n) = (&self.cfg, self.cfg.hidden, ids.len());
+        let nl = self.layers.len();
+        let ple_gain: Option<&[f32]> = match gains.len() {
+            x if x == nl => None,
+            x if x == nl + 1 && self.ple.is_some() && gains[nl].len() == self.ple_dim() => Some(&gains[nl]),
+            x => return Err(format!("skill bake (qwen4): {x} gain groups against {nl} layers{}", if self.ple.is_some() { " (and the n-gram table)" } else { "" })),
+        };
+        if n > max_tokens() {
+            return Err(format!("skill bake (qwen4): a record of {n} tokens is over CMF_BAKE_Q4_MAX_TOKENS ({})", max_tokens()));
         }
         let target_ids: Vec<u32> = targets.iter().map(|&r| ids[r]).collect();
-        let mut embed = vec![0f32; n * hsz];
-        for (row, &id) in embed.chunks_exact_mut(hsz).zip(ids) {
-            self.globals.embed.row_f32(id as usize, row);
+        let tg = std::time::Instant::now();
+        let (embed, ple_emb) = self.gather(ids);
+        if std::env::var("CMF_BAKE_RES_PROF").as_deref() == Ok("1") {
+            eprintln!("[bake-q4-host] {n} tokens: embedding and n-gram rows gathered in {:.1} ms on {} threads", tg.elapsed().as_secs_f64() * 1e3, gather_threads());
         }
-        let ple_emb: Option<Vec<f32>> = self.ple.as_ref().map(|(li, _)| {
-            let w = self.layers[*li].ple.as_ref().expect("the layer with the features");
-            let mut v = Vec::new();
-            for t in 0..n {
-                v.extend_from_slice(&ple_embedding(w, cfg, &ids[..t], ids[t]));
-            }
-            v
-        });
         let half_rot = cfg.rotary_dim / 2;
-        let rope = &self.rope[..n * half_rot * 2];
+        let long_rope: Vec<f32>;
+        let rope: &[f32] = if n * half_rot * 2 <= self.rope.len() {
+            &self.rope[..n * half_rot * 2]
+        } else {
+            long_rope = rope_table(&self.inv_freq, half_rot, n);
+            &long_rope
+        };
         let ql: Vec<Q4Layer> = self
             .layers
             .iter()
@@ -321,15 +430,30 @@ impl Prepared {
                         BakeGdn { nv: cfg.gdn.num_v_heads, nk: cfg.gdn.num_k_heads, dk: cfg.gdn.key_head_dim, dv: cfg.gdn.value_head_dim, kk: cfg.gdn.conv_kernel, eps: cfg.gdn.rms_eps as f32, conv: &g.conv1d, a_log: &g.a_log, dt_bias: &g.dt_bias, norm: &g.norm },
                         BakeGdnW { wqkv, wz, wa, wb, wout, hsz },
                     ),
-                    (Mixer::Qsa(a), AttnM::Full { wqkv, wo }) => BkAttn::Full(BkFull { wqkv, wo, q_norm: Some(&a.q_norm), k_norm: Some(&a.k_norm), gated: true, nh: cfg.n_heads, nkv: cfg.n_kv_heads, hd: cfg.head_dim, rope, half: half_rot, window: None }),
+                    (Mixer::Qsa(a), AttnM::Full { wqkv, wo, .. }) => BkAttn::Full(BkFull { wqkv, wo, q_norm: Some(&a.q_norm), k_norm: Some(&a.k_norm), gated: true, nh: cfg.n_heads, nkv: cfg.n_kv_heads, hd: cfg.head_dim, rope, half: half_rot, window: None }),
                     _ => unreachable!("the masters follow the layers"),
                 };
-                Q4Layer { attn_hc: hc_of(&m.attn_hc), mlp_hc: hc_of(&m.mlp_hc), attn, router: &m.router, gain }
+                let ix = match (&l.mixer, &m.attn) {
+                    (Mixer::Qsa(a), AttnM::Full { wix, .. }) => Some(Q4Ix {
+                        wqk: wix,
+                        q_norm: &a.index_q_norm,
+                        k_norm: &a.index_k_norm,
+                        heads: cfg.index_heads,
+                        dim: cfg.index_dim,
+                        budget: cfg.index_budget,
+                        cr: cfg.compress_ratio,
+                        rot: cfg.rotary_dim,
+                        inv_freq: &self.inv_freq,
+                        eps: cfg.eps,
+                    }),
+                    _ => None,
+                };
+                Q4Layer { ix, attn_hc: hc_of(&m.attn_hc), mlp_hc: hc_of(&m.mlp_hc), attn, router: &m.router, gain }
             })
             .collect();
         let ple = self.ple.as_ref().zip(ple_emb.as_ref()).map(|((li, pm), emb)| {
             let w = self.layers[*li].ple.as_ref().expect("the layer with the features");
-            (*li, Q4Ple { emb, key: &pm.key, value: &pm.value, norm_key: &w.norm_key, norm_query: &w.norm_query, norm_conv: &w.norm_conv, conv: &w.conv, kernel: cfg.ple_kernel, dilation: cfg.ple_dilation })
+            (*li, Q4Ple { emb, key: &pm.key, value: &pm.value, norm_key: &w.norm_key, norm_query: &w.norm_query, norm_conv: &w.norm_conv, conv: &w.conv, kernel: cfg.ple_kernel, dilation: cfg.ple_dilation, gain: ple_gain })
         });
         let st = Q4Step {
             layers: ql,
@@ -352,7 +476,12 @@ impl Prepared {
             ple,
         };
         let o = bake_q4_step(&st)?;
-        Ok((o.nll, o.argmax, o.dgain))
+        let mut dg = o.dgain;
+        if grad && ple_gain.is_some() {
+            // CMF_BAKE_Q4_PLE_OFF=1 takes the table out: its gains then have no gradient
+            dg.push(if o.dple.is_empty() { vec![0.0; self.ple_dim()] } else { o.dple });
+        }
+        Ok((o.nll, o.argmax, dg))
     }
 }
 
@@ -375,14 +504,13 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
     let e1 = experts + 1;
 
     // ── records ──
-    let budget = pr.cfg.index_budget;
     let held_n = held_n.min(chunks.len());
-    let usable = |ids: &Vec<u32>| ids.len() >= 2 && ids.len() <= budget && !targets_of(ids, hy).is_empty();
+    let usable = |ids: &Vec<u32>| ids.len() >= 2 && ids.len() <= max_tokens() && !targets_of(ids, hy).is_empty();
     let held: Vec<(usize, &Vec<u32>)> = chunks[..held_n].iter().enumerate().filter(|(_, c)| usable(c)).collect();
     let train: Vec<&Vec<u32>> = chunks[held_n..].iter().filter(|c| usable(c)).collect();
     let dropped = chunks.len() - held.len() - train.len();
     if dropped > 0 {
-        log(&format!("  {dropped} records left out: longer than the index budget of {budget} tokens, or without a scored span"));
+        log(&format!("  {dropped} records left out: longer than {} tokens, or without a scored span", max_tokens()));
     }
     if train.is_empty() && hy.steps_a > 0 {
         return Err("skill bake (qwen4): no training record fits".into());
@@ -412,7 +540,10 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
         let (mut nll, mut tok, mut ok_tok, mut whole, mut asked) = (0f64, 0usize, 0usize, 0usize, 0usize);
         let ntag = tags.map_or(0, |t| t.names.len());
         let mut by_tag = vec![(0usize, 0usize); ntag];
-        for &(ri, ids) in &held {
+        for (hi, &(ri, ids)) in held.iter().enumerate() {
+            if let Some((_, next)) = held.get(hi + 1) {
+                pr.prefetch(next);
+            }
             let (n, am, _) = run(ids, gains, false)?;
             let tg = targets_of(ids, hy);
             nll += n.iter().map(|&x| x as f64).sum::<f64>();
@@ -449,21 +580,40 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
     log(&format!("  [base] {} ({:.0}s)", line(&base), t0.elapsed().as_secs_f64()));
 
     // ── Phase A: the mask ──
+    // CMF_BAKE_Q4_PLE_GAINS=1: the n-gram table's channels get gains too, one group past the layers'
+    let ple_n = if std::env::var("CMF_BAKE_Q4_PLE_GAINS").as_deref() == Ok("1") { pr.ple_dim() } else { 0 };
+    if ple_n == 0 && std::env::var("CMF_BAKE_Q4_PLE_GAINS").as_deref() == Ok("1") {
+        log("  CMF_BAKE_Q4_PLE_GAINS=1, but the model has no n-gram table: the experts' gains only");
+    }
     let mut logits: Vec<Vec<f32>> = match &hy.mask_logits {
         Some(l) => {
-            if l.len() != nl || l.iter().any(|r| r.len() != e1 * inter) {
+            if l.len() < nl || l[..nl].iter().any(|r| r.len() != e1 * inter) {
                 return Err("skill bake (qwen4): --mask-from holds another model's mask".into());
             }
-            l.clone()
+            let mut l = l.clone();
+            match (l.len() > nl, ple_n > 0) {
+                (true, true) if l[nl].len() != ple_n => return Err("skill bake (qwen4): --mask-from holds another table's gains".into()),
+                (true, false) => {
+                    log("  --mask-from holds n-gram table gains; without CMF_BAKE_Q4_PLE_GAINS=1 they are left out");
+                    l.truncate(nl);
+                }
+                (false, true) => l.push(vec![hy.mask_init; ple_n]),
+                _ => {}
+            }
+            l
         }
-        None => (0..nl).map(|_| vec![hy.mask_init; e1 * inter]).collect(),
+        None => (0..nl).map(|_| vec![hy.mask_init; e1 * inter]).chain((ple_n > 0).then(|| vec![hy.mask_init; ple_n])).collect(),
     };
+    if ple_n > 0 {
+        log(&format!("  the n-gram table's {ple_n} channels (layer {}) get gains as well", pr.ple.as_ref().map_or(0, |p| p.0)));
+    }
     // a run that starts from saved logits says where it starts
     if hy.mask_logits.is_some() && !held.is_empty() {
         let h = score(&hard(&logits))?;
         log(&format!("  [loaded] held {} ({:.0}s)", line(&h), t0.elapsed().as_secs_f64()));
     }
-    let mut adam = Adam::new(&vec![e1 * inter; nl], hy.lr_a);
+    let sizes: Vec<usize> = logits.iter().map(Vec::len).collect();
+    let mut adam = Adam::new(&sizes, hy.lr_a);
     let mut order: Vec<usize> = (0..train.len()).collect();
     let mut seed = hy.seed | 1;
     let mut shuffle = |v: &mut Vec<usize>| {
@@ -490,6 +640,8 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
             shuffle(&mut order);
         }
         let ids = train[order[at]];
+        // the next record's n-gram rows come into the page cache while the card runs this one
+        pr.prefetch(train[order[(at + 1) % train.len()]]);
         let gains: Vec<Vec<f32>> = logits.iter().map(|r| r.iter().map(|&x| sigmoid_f(x)).collect()).collect();
         let (nll, _, dgain) = match run(ids, &gains, true) {
             Ok(o) => o,
@@ -529,7 +681,9 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
                     "micro_accuracy": h.whole_micro,
                     "token_accuracy": h.token_accuracy,
                     "per_tag": h.per_tag.iter().map(|t| serde_json::json!([t.0, t.1, t.2])).collect::<Vec<_>>(),
-                    "selected_logits": &logits,
+                    "selected_logits": &logits[..nl],
+                    "ple_layer": (ple_n > 0).then(|| pr.ple.as_ref().map(|p| p.0)).flatten(),
+                    "ple_logits": logits.get(nl),
                 });
                 let path = format!("{dir}/phase-a-step-{done}.json");
                 match serde_json::to_vec(&doc).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
@@ -544,11 +698,15 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
             (run_nll, run_tok, run_steps, t_last) = (0.0, 0, 0, std::time::Instant::now());
         }
     }
-    let (best_step, best_h, best_logits) = match best {
+    let (best_step, best_h, mut best_logits) = match best {
         Some(b) => b,
         None => (hy.steps_a, Q4Held::default(), logits),
     };
-    Ok(Q4BakeReport { base, best: best_h, best_step, checkpoints, logits: best_logits, experts, inter, sec: t0.elapsed().as_secs_f64() })
+    let ple = match (best_logits.len() > nl, &pr.ple) {
+        (true, Some((li, _))) => best_logits.pop().map(|l| (*li, l)),
+        _ => None,
+    };
+    Ok(Q4BakeReport { base, best: best_h, best_step, checkpoints, logits: best_logits, ple, experts, inter, sec: t0.elapsed().as_secs_f64() })
 }
 
 #[cfg(all(test, feature = "cuda"))]
@@ -775,6 +933,274 @@ mod tests {
         out
     }
 
+    /// The card's decode of the experts' codes (q8_2f, q4tp, q2tp, plain values) against `row_f32`: bit for bit in
+    /// the f32 planes, the same value rounded to the nearest bf16 in the half ones.
+    #[test]
+    fn q4_plane_decode_is_the_host_rows() {
+        use cortiq_core::quant::{GROUP_SIZE, Q2TP_CHUNK, Q4TP_NIB, q4tp_code_stride, q4tp_put_code};
+        use cortiq_core::types::TensorDtype;
+        let _gpu_env = crate::gpu::test_gpu_env("0");
+        if !crate::gpu_cuda::ctx_ready() {
+            eprintln!("no CUDA device: skipped");
+            return;
+        }
+        const R: usize = 8;
+        const C: usize = 96;
+        let gpr = C / GROUP_SIZE;
+        let mut rng = Rng(0xC0DE);
+        // a tiled payload by hand: the lanes, the row ladders (f16 log2 start, f16 log2 step), the 5-bit codes
+        let tiled = |rng: &mut Rng, q2: bool| -> Vec<u8> {
+            let lane = if q2 { Q2TP_CHUNK } else { Q4TP_NIB };
+            let mut b: Vec<u8> = (0..R * gpr * lane).map(|_| ((rng.next() * 0.5 + 0.5) * 255.0) as u8).collect();
+            for _ in 0..R {
+                b.extend_from_slice(&f32_to_f16(-7.0 + rng.next()).to_le_bytes());
+                b.extend_from_slice(&f32_to_f16(0.15 + 0.05 * rng.next()).to_le_bytes());
+            }
+            let stride = q4tp_code_stride(gpr);
+            let mut codes = vec![0u8; R * stride];
+            for r in 0..R {
+                for g in 0..gpr {
+                    q4tp_put_code(&mut codes[r * stride..(r + 1) * stride], g, ((rng.next() * 0.5 + 0.5) * 29.0) as usize);
+                }
+            }
+            b.extend_from_slice(&codes);
+            b
+        };
+        let specs = vec![
+            q8("p.q8".into(), R, C, &mut rng, 0.3),
+            TensorSpec { name: "p.q4".into(), dtype: TensorDtype::Q4TiledP, shape: vec![R, C], data: tiled(&mut rng, false) },
+            TensorSpec { name: "p.q2".into(), dtype: TensorDtype::Q2TiledP, shape: vec![R, C], data: tiled(&mut rng, true) },
+            f16s("p.f16".into(), R, C, &mut rng, 0.3),
+        ];
+        let (dir, base) = tiny_of("planes", "g", false);
+        let path = dir.join("planes.cmf");
+        CmfModel::write(&path, &base.header, &specs, None, None).unwrap();
+        let m = Arc::new(CmfModel::open(&path).unwrap());
+        let ts: Vec<QTensor> = ["p.q8", "p.q4", "p.q2", "p.f16"].iter().map(|n| t(&m, n).unwrap()).collect();
+        let mats: Vec<crate::gpu_cuda::Q4Mat> = ts.iter().map(|x| expert_mat(x, R, C, 0).unwrap()).collect();
+        let coded = mats.iter().filter(|x| matches!(x, crate::gpu_cuda::Q4Mat::Form(_))).count();
+        assert_eq!(coded, 3, "q8_2f, q4tp and q2tp go to the card in their codes");
+        let mut want = vec![0f32; 4 * R * C];
+        for (k, x) in ts.iter().enumerate() {
+            for r in 0..R {
+                x.row_f32(r, &mut want[(k * R + r) * C..(k * R + r + 1) * C]);
+            }
+        }
+        let rne = |x: f32| -> f32 {
+            let b = x.to_bits();
+            f32::from_bits(((b + 0x7FFF + ((b >> 16) & 1)) >> 16) << 16)
+        };
+        for half in [false, true] {
+            let got = crate::gpu_cuda::q4_plane_probe(&mats, R, C, half).unwrap();
+            for (k, name) in ["q8_2f", "q4tp", "q2tp", "values"].iter().enumerate() {
+                let span = k * R * C..(k + 1) * R * C;
+                let off = got[span.clone()].iter().zip(&want[span]).filter(|&(&g, &w)| g.to_bits() != if half { rne(w) } else { w }.to_bits()).count();
+                assert_eq!(off, 0, "{name} (bf16 {half}): {off} of {} values leave the host's", R * C);
+            }
+        }
+        crate::gpu_cuda::q4_planes_free();
+        drop(ts);
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record past the index's budget (the sparse attention picks its blocks) on the card against the runtime;
+    /// then the long way (layer inputs on the host, the experts in bands, small attention tiles) against the step
+    /// that keeps its saves on the card, and the gradient against finite differences.
+    #[test]
+    fn q4_long_record_matches_the_runtime() {
+        let _gpu_env = crate::gpu::test_gpu_env("0");
+        if !crate::gpu_cuda::ctx_ready() {
+            eprintln!("no CUDA device: skipped");
+            return;
+        }
+        crate::gpu::bake_precision_strict(true);
+        let exact = std::env::var("CMF_SDOT").as_deref() == Ok("0");
+        // bf16 planes (CMF_BAKE_RES_BF16=1): the forward within bf16's reach, no finite differences
+        let bf16 = std::env::var("CMF_BAKE_RES_BF16").as_deref() == Ok("1");
+        const LAYERS: usize = 4;
+        let e1 = EXPERTS + 1;
+        // budget 64 at compress ratio 2: the index acts from position 65 on
+        let (dir, model) = tiny_of("long", "gfgf", true);
+        let rec = ids(200, 0x10C);
+        let want = host_nll(&model, &rec);
+        let pr = Prepared::new(&model, &mut |_: &str| {}).unwrap();
+        let ones: Vec<Vec<f32>> = (0..LAYERS).map(|_| vec![1.0f32; e1 * INTER]).collect();
+        let targets: Vec<usize> = (1..rec.len()).collect();
+        let (nll, _, _) = pr.run(&rec, &targets, &ones, false).unwrap();
+        let d: Vec<f64> = nll.iter().zip(&want).map(|(&a, &b)| (a as f64 - b).abs()).collect();
+        let (early, late) = (d[..64].iter().cloned().fold(0.0, f64::max), d[64..].iter().cloned().fold(0.0, f64::max));
+        eprintln!("long record: worst row before the index {early:.2e}, under it {late:.2e} (exact host {exact}, bf16 {bf16})");
+        let tol = if bf16 { 0.08 } else if exact { 2e-3 } else { 0.05 };
+        assert!(early.max(late) < tol, "the card's long record leaves the runtime: {early} / {late}");
+
+        let mut rng = Rng(0xD1FF);
+        let gains: Vec<Vec<f32>> = (0..LAYERS).map(|_| (0..e1 * INTER).map(|_| 0.9 + 0.08 * rng.next()).collect()).collect();
+        let tg: Vec<usize> = (100..rec.len()).collect();
+        let (n_saved, _, g_saved) = pr.run(&rec, &tg, &gains, true).unwrap();
+        let knobs = [("CMF_BAKE_Q4_SAVES_GB", "0"), ("CMF_BAKE_Q4_BAND", "48"), ("CMF_BAKE_Q4_TILE_KB", "1")];
+        // SAFETY: the bake's knobs, read on this thread under the GPU test lock only
+        for (k, v) in knobs {
+            unsafe { std::env::set_var(k, v) };
+        }
+        let long = pr.run(&rec, &tg, &gains, true);
+        for (k, _) in knobs {
+            unsafe { std::env::remove_var(k) };
+        }
+        let (n_long, _, g_long) = long.unwrap();
+        let dn = n_saved.iter().zip(&n_long).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let mut rel = 0.0f32;
+        for li in 0..LAYERS {
+            let top = g_saved[li].iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-12);
+            let dd = g_saved[li].iter().zip(&g_long[li]).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+            rel = rel.max(dd / top);
+        }
+        eprintln!("long way against the saved one: nll {dn:.2e}, gradient {rel:.2e} of its largest entry");
+        assert!(dn < 1e-4 && rel < 1e-3, "the long way leaves the saved one: nll {dn}, gradient {rel}");
+        if bf16 {
+            drop(pr);
+            crate::gpu_cuda::q4_planes_free();
+            crate::gpu::bake_precision_strict(false);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let loss = |g: &[Vec<f32>]| -> f64 {
+            let (n, _, _) = pr.run(&rec, &tg, g, false).unwrap();
+            n.iter().map(|&x| x as f64).sum::<f64>() / n.len() as f64
+        };
+        let (mut checked, mut bad) = (0, 0);
+        let l0 = loss(&gains);
+        let close = |an: f64, fd: f64| (fd - an).abs() <= 0.05 * an.abs().max(fd.abs()) + 2e-4;
+        // layer 0 feeds the n-gram gate of layer 1, which the step holds constant
+        for li in 1..LAYERS {
+            let mut top: Vec<usize> = (0..e1 * INTER).collect();
+            top.sort_by(|&a, &b| g_saved[li][b].abs().total_cmp(&g_saved[li][a].abs()));
+            for &j in top.iter().take(2) {
+                let h = 4e-3f32;
+                let (mut gp, mut gm) = (gains.clone(), gains.clone());
+                gp[li][j] += h;
+                gm[li][j] -= h;
+                let (lp, lm) = (loss(&gp), loss(&gm));
+                let (fd, right, left) = ((lp - lm) / (2.0 * h as f64), (lp - l0) / h as f64, (l0 - lm) / h as f64);
+                let an = g_saved[li][j] as f64;
+                // past the budget the index's choice of blocks is a step: a nudge may move a block in or out on one
+                // side, and the loss jumps there; the gradient is the slope of the smooth side
+                let ok = close(an, fd) || close(an, right) || close(an, left);
+                let note = if close(an, fd) { "" } else if ok { "  (one side crosses a block choice)" } else { "  <-- off" };
+                eprintln!("  layer {li} gain {j}: analytic {an:+.5e} differences {fd:+.5e} (sides {right:+.5e} / {left:+.5e}){note}");
+                checked += 1;
+                bad += !ok as usize;
+            }
+        }
+        drop(pr);
+        crate::gpu_cuda::q4_planes_free();
+        crate::gpu::bake_precision_strict(false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad == 0, "{bad} of {checked} gain gradients of the long record leave their finite differences");
+    }
+
+    /// The n-gram table's channel gains: the card's step with them against the runtime on a model whose
+    /// `key_proj` / `value_proj` columns carry them (the fold), and their gradient against finite differences.
+    #[test]
+    fn q4_ple_gains_are_the_folded_columns() {
+        use cortiq_core::types::TensorDtype;
+        let _gpu_env = crate::gpu::test_gpu_env("0");
+        if !crate::gpu_cuda::ctx_ready() {
+            eprintln!("no CUDA device: skipped");
+            return;
+        }
+        crate::gpu::bake_precision_strict(true);
+        let exact = std::env::var("CMF_SDOT").as_deref() == Ok("0");
+        let bf16 = std::env::var("CMF_BAKE_RES_BF16").as_deref() == Ok("1");
+        const LAYERS: usize = 4;
+        let e1 = EXPERTS + 1;
+        let (dir, model) = tiny_of("pleg", "gfgf", true);
+        let pdim = PLE_ROW * PLE_HEADS_PER * (NGRAM - 1);
+        let mut rng = Rng(0x9A1);
+        let g: Vec<f32> = (0..pdim).map(|_| 0.75 + 0.25 * rng.next()).collect();
+        // the fold: the same model, the table's projections f32 with their columns scaled
+        let specs: Vec<TensorSpec> = model
+            .tensors
+            .iter()
+            .map(|e| {
+                if e.name.contains(".ple.") && (e.name.ends_with("key_proj.weight") || e.name.ends_with("value_proj.weight")) {
+                    let x = t(&model, &e.name).unwrap();
+                    let (rows, cols) = (x.rows(), x.cols());
+                    let mut v = vec![0f32; rows * cols];
+                    for r in 0..rows {
+                        x.row_f32(r, &mut v[r * cols..(r + 1) * cols]);
+                    }
+                    for row in v.chunks_exact_mut(cols) {
+                        for (w, &gj) in row.iter_mut().zip(&g) {
+                            *w *= gj;
+                        }
+                    }
+                    f32s(e.name.clone(), &[rows, cols], v)
+                } else {
+                    TensorSpec { name: e.name.clone(), dtype: e.dtype, shape: e.shape.clone(), data: model.tensor_bytes(&e.name).unwrap().to_vec() }
+                }
+            })
+            .collect();
+        let folded_path = dir.join("folded.cmf");
+        CmfModel::write(&folded_path, &model.header, &specs, None, None).unwrap();
+        assert!(specs.iter().any(|x| x.dtype == TensorDtype::F32 && x.name.ends_with("value_proj.weight")));
+        let folded = Arc::new(CmfModel::open(&folded_path).unwrap());
+        let rec = ids(120, 0x51);
+        let want = host_nll(&folded, &rec);
+        let plain = host_nll(&model, &rec);
+        let pr = Prepared::new(&model, &mut |_: &str| {}).unwrap();
+        assert_eq!(pr.ple_dim(), pdim);
+        let mut gains: Vec<Vec<f32>> = (0..LAYERS).map(|_| vec![1.0f32; e1 * INTER]).collect();
+        gains.push(g.clone());
+        let targets: Vec<usize> = (1..rec.len()).collect();
+        let (nll, _, _) = pr.run(&rec, &targets, &gains, false).unwrap();
+        let diff = |a: &[f64]| nll.iter().zip(a).map(|(&x, &y)| (x as f64 - y).abs()).fold(0.0, f64::max);
+        let (to_folded, to_plain) = (diff(&want), diff(&plain));
+        eprintln!("table gains on the card against the folded model: worst row {to_folded:.2e}; against the plain one {to_plain:.2e}");
+        let tol = if bf16 { 0.08 } else if exact { 2e-3 } else { 0.05 };
+        assert!(to_folded < tol && to_folded < 0.2 * to_plain, "the card's table gains are not the folded columns: {to_folded} / {to_plain}");
+        if bf16 {
+            drop(pr);
+            crate::gpu_cuda::q4_planes_free();
+            crate::gpu::bake_precision_strict(false);
+            drop(folded);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // the gradient on a record inside the index's budget: no block choice to step over
+        let rec = ids(60, 0x52);
+        let tg: Vec<usize> = (20..rec.len()).collect();
+        let (_, _, dg) = pr.run(&rec, &tg, &gains, true).unwrap();
+        assert_eq!(dg.len(), LAYERS + 1);
+        let loss = |gs: &[Vec<f32>]| -> f64 {
+            let (n, _, _) = pr.run(&rec, &tg, gs, false).unwrap();
+            n.iter().map(|&x| x as f64).sum::<f64>() / n.len() as f64
+        };
+        let mut top: Vec<usize> = (0..pdim).collect();
+        top.sort_by(|&a, &b| dg[LAYERS][b].abs().total_cmp(&dg[LAYERS][a].abs()));
+        let (mut checked, mut bad) = (0, 0);
+        for &j in top.iter().take(4) {
+            let h = 4e-3f32;
+            let (mut gp, mut gm) = (gains.clone(), gains.clone());
+            gp[LAYERS][j] += h;
+            gm[LAYERS][j] -= h;
+            let fd = (loss(&gp) - loss(&gm)) / (2.0 * h as f64);
+            let an = dg[LAYERS][j] as f64;
+            let ok = (fd - an).abs() <= 0.05 * an.abs().max(fd.abs()) + 2e-4;
+            eprintln!("  table channel {j}: analytic {an:+.5e} differences {fd:+.5e}{}", if ok { "" } else { "  <-- off" });
+            checked += 1;
+            bad += !ok as usize;
+        }
+        drop(pr);
+        crate::gpu_cuda::q4_planes_free();
+        crate::gpu::bake_precision_strict(false);
+        drop(folded);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad == 0, "{bad} of {checked} table gain gradients leave their finite differences");
+    }
+
     /// A bisect of the backward: the first layer's gain gradient against central differences, with blocks
     /// of the second layer silenced one by one.
     #[test]
@@ -834,11 +1260,17 @@ mod tests {
         let base = Arc::new(CmfModel::open(format!("{k}/tiny.cmf")).unwrap());
         let full = Arc::new(CmfModel::open(format!("{k}/full.cmf")).unwrap());
         let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(format!("{k}/phase-a-step-40.json")).unwrap()).unwrap();
-        let gains: Vec<Vec<f32>> = doc["selected_logits"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|x| sigmoid_f(x.as_f64().unwrap() as f32)).collect()).collect();
+        let row = |r: &serde_json::Value| -> Vec<f32> { r.as_array().unwrap().iter().map(|x| sigmoid_f(x.as_f64().unwrap() as f32)).collect() };
+        let mut gains: Vec<Vec<f32>> = doc["selected_logits"].as_array().unwrap().iter().map(row).collect();
+        // a bake under CMF_BAKE_Q4_PLE_GAINS=1: the n-gram table's gains ride past the layers'
+        if let Some(p) = doc.get("ple_logits").filter(|v| v.is_array()) {
+            gains.push(row(p));
+        }
         let rec = ids(40, 0x1D5);
         let targets: Vec<usize> = (1..rec.len()).collect();
         let pr = Prepared::new(&base, &mut |_: &str| {}).unwrap();
         let ones: Vec<Vec<f32>> = gains.iter().map(|g| vec![1.0; g.len()]).collect();
+        eprintln!("gain groups: {} (layers {})", gains.len(), base.arch().num_layers);
         let (plain, _, _) = pr.run(&rec, &targets, &ones, false).unwrap();
         let (gained, _, _) = pr.run(&rec, &targets, &gains, false).unwrap();
         drop(pr);

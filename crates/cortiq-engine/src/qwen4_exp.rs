@@ -3071,8 +3071,11 @@ fn selected_tokens(
     }
     let keep = (cfg.index_budget / cr).min(complete);
     if complete > keep {
+        // Ties (all-negative blocks score 0) go to the lower block, as on the card.
         scores.select_nth_unstable_by(keep, |a, b| {
-            b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal)
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then(a.0.cmp(&b.0))
         });
         scores.truncate(keep);
     }

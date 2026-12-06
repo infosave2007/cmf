@@ -369,6 +369,14 @@ impl Tune {
     }
 }
 
+/// The sparse attention's index (`q4_norm_rope`, `q4_idx_reduce`, `q4_idx_topk`) and its masked softmax
+/// (`q4_qsa_softmax`): the skill bake (`bake_q4`) runs a long record's full attention through the runtime's own
+/// selection of key blocks, ties included.
+pub(super) fn qsa_index_kernels(c: &'static Ctx) -> Res<[cs::CUfunction; 4]> {
+    let q = qf(c)?;
+    Ok([q.norm_rope, q.idx_reduce, q.idx_topk, q.qsa_softmax])
+}
+
 /// The module of `qwen4.cu` on the card of `c`: compiled once a card (a kernel handle belongs to its context).
 fn qf(c: &'static Ctx) -> Res<&'static QFuncs> {
     static QF: Mutex<Vec<(usize, Result<&'static QFuncs, String>)>> = Mutex::new(Vec::new());

@@ -1014,7 +1014,9 @@ pub use embryo::{
 /// The skill bake's GDN layers (conv, delta rule and its BPTT) and its dX
 /// GEMMs on the card; declared after `kargs!`, which it uses.
 mod bake;
-pub use bake::q4::{Q4Hc, Q4Layer, Q4Out, Q4Ple, Q4Step, bake_q4_step, q4_plane_put, q4_planes_begin, q4_planes_free};
+pub use bake::q4::{Q4Hc, Q4Ix, Q4Layer, Q4Mat, Q4Out, Q4Ple, Q4Step, bake_q4_step, q4_plane_layer, q4_planes_begin, q4_planes_bytes, q4_planes_free};
+#[cfg(test)]
+pub use bake::q4::q4_plane_probe;
 pub use bake::{BakeGdn, BakeGdnW, BkAttn, BkFull, BkLayer, BkOut, BkStep, bake_attn_bwd, bake_phase_a, bake_attn_fwd, bake_ffn_bwd, bake_ffn_fwd, bake_gdn_bwd, bake_gdn_fwd, bake_gdn_layer_fwd, bake_gdn_ok, bake_gemm_dx, bake_gemm_nt, bake_lm_loss, bake_planes_clear};
 
 /// quantize-moe's GPTQ host parts on the card (the row-square GEMM, SFq's

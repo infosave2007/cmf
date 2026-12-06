@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.35] — 2026-12-06
+
+### Added
+- The Qwen4-35B-A3B skill bake takes long records: up to `CMF_BAKE_Q4_MAX_TOKENS` tokens (65 536) a record, all of
+  it in context, where it stopped at the attention index's budget (2 048) before. The experts stay on the card in
+  their file codes (`q8_2f`, `q4tp`, `q2tp`, decoded a layer at a time into one plane, bit for bit the host's
+  values: 32 GB instead of 65 GB for the 8-bit file); full-attention layers past the budget read the blocks the
+  model's own index picks, with the runtime's kernels, in tiles of query rows (`CMF_BAKE_Q4_TILE_KB`); the experts
+  run in bands of tokens (`CMF_BAKE_Q4_BAND`); and when the backward pass's saves would pass
+  `CMF_BAKE_Q4_SAVES_GB` only the layer inputs are kept, in pinned host memory copied on a side stream, and each
+  layer is computed again on the way back. Tests check the decoded planes against the host bit for bit, a record
+  past the budget against the runtime, the host-memory way against the saved one and the gradient against finite
+  differences.
+- `CMF_BAKE_Q4_PLE_GAINS=1`: the Qwen4 bake also learns a gain per channel of the n-gram table's embedding
+  (2 048), kept in a checkpoint as `ple_logits` / `ple_layer`, carried by `--mask-from`, written by the bake and by
+  `skill export --gains-from`, and folded by `skill apply` into the column fields of `ple.key_proj` and
+  `ple.value_proj` without rounding their codes again.
+
+### Performance
+- The Qwen4 bake gathers a record's token embeddings and n-gram table rows on `CMF_BAKE_Q4_GATHER_THREADS` threads
+  (32) and asks the disk for the next record's table rows while the card runs the current one. Read by one thread,
+  the table's scattered rows cost ~4 ms a token on a host whose page cache does not hold the ~25 GB table: a step
+  of 18 335 tokens on an RTX PRO 6000 went from 87.3 s to 15.4 s (the card's own time), a held pass over 16
+  records (288 thousand tokens) from 367 s to 86 s.
+
+### Fixed
+- The host's sparse attention picks the earlier block when two index scores tie (blocks whose index heads all score
+  below zero score 0), as the card does; before, a tie could select a different block on the host.
+- `QTensor::dev_form` declines a model under the Prism contract, whose matrices live in a rotated basis only the
+  descriptor-aware host path undoes.
+
 ## [0.9.34] — 2026-12-06
 
 ### Fixed
