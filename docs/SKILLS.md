@@ -388,6 +388,15 @@ base, `skill export --gains-from` and the bake's own output write them as gains 
 `skill apply` folds them into those projections' column fields (both are `q8_2f` in every Qwen4 profile), the
 weight codes left as they are. Without the variable a checkpoint's table gains are read and left out.
 
+#### Gains above 1
+
+By default a gain is σ(m), so it can only damp its neuron: the mask keeps what the task uses and quiets the rest.
+Under `CMF_BAKE_Q4_GAIN_MAX=2` a gain is 2σ(m) and can also raise a neuron up to twice; a logit of 0 is then a
+gain of 1, so a run from scratch takes `--mask-init 0`. A checkpoint records its `gain_max`; `--mask-from` moves
+a mask saved under another ceiling to the same gains under the run's, and `skill export --gains-from` and the
+bake's own output write the gains themselves. The folds take a gain above 1 as they take one below: `log2(gain)`
+added to a `q4tp`/`q2tp` row's `lo`, the gain multiplied into a `q8_2f` column field.
+
 ## Creating a skill: what actually matters
 
 `cortiq skill add` grafts tensors from a **donor** checkpoint into the

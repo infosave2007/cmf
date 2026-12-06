@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `CMF_BAKE_Q4_GAIN_MAX`: the Qwen4 bake's gains go up to that ceiling (`max·σ(m)`, 1..16; default 1), so a skill
+  can raise a neuron as well as damp it. Checkpoints record `gain_max`; `--mask-from` moves a mask saved under
+  another ceiling to the same gains; export and the folds take gains above 1.
+
 ## [0.9.35] — 2026-12-06
 
 ### Added
