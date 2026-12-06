@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::bounded::RingMode;
+
 const EW_SRC: &str = include_str!("embryo_msl.metal");
 
 #[derive(Clone)]
@@ -38,6 +40,7 @@ struct EwFuncs {
     silu_mul_pack_f16: ComputePipelineState,
     scatter_anchor_qkv: ComputePipelineState,
     gemm_f16: ComputePipelineState,
+    ring_commit: ComputePipelineState,
 }
 
 #[repr(C)]
@@ -97,7 +100,8 @@ struct ChunkBufs {
 
 #[derive(Default)]
 struct EwState {
-    f: [Option<Result<EwFuncs, String>>; 2],
+    /// Kernels by (q8_2f matrices, ring storage code).
+    f: HashMap<(bool, u32), Result<EwFuncs, String>>,
     models: HashMap<u64, DevModel>,
     seqs: HashMap<(u64, u64), DevSeq>,
     chunk: Option<ChunkBufs>,
@@ -113,6 +117,10 @@ pub const INTER_MAX: usize = 2048;
 const FFN_WORDS: usize = 2 * 2048 + 16 * 1024;
 const S_FFN: usize = 1 << 20;
 const S_PART: usize = 434_176;
+/// The token's K/V rows before `ew_ring_commit` stores them in a compact
+/// ring (`2·kvh·hd ≤ 2048` words of its scratch; the parts region, which the
+/// Metal kernels do not use otherwise).
+const S_KV_STAGE: usize = S_PART;
 const S_NORM_PLANE: u32 = 0;
 const S_GDN_Z_PLANE: u32 = 2048;
 const S_GDN_O_PLANE: u32 = 6144;
@@ -126,6 +134,11 @@ const STRIDE: usize = S_FFN + FFN_WORDS;
 
 fn parts_end(model: &crate::gpu::EmbryoGraphModel) -> usize {
     S_PART + model.anchor_q_heads * (model.anchor_window + model.anchor_sink).div_ceil(32).max(1) * model.anchor_head_dim
+}
+
+/// Bytes of one anchor's ring on the device in the model's storage.
+fn ring_layer_bytes(model: &crate::gpu::EmbryoGraphModel) -> usize {
+    model.ring.layer_bytes(model.anchor_kv_heads, model.anchor_window, model.anchor_head_dim)
 }
 
 fn chunk_fits(model: &crate::gpu::EmbryoGraphModel) -> bool {
@@ -165,10 +178,13 @@ fn decline(where_: &str, e: &str) {
     }
 }
 
-fn compile_funcs(c: &Ctx, q8: bool) -> Result<EwFuncs, String> {
+fn compile_funcs(c: &Ctx, q8: bool, rq: u32) -> Result<EwFuncs, String> {
     let opts = metal::CompileOptions::new();
     opts.set_language_version(metal::MTLLanguageVersion::V3_0);
-    let src = format!("#define Q8 {}\n#define S_FFN {}u\n{}", q8 as u32, S_FFN, EW_SRC);
+    let src = format!(
+        "#define Q8 {}\n#define RQ {rq}\n#define S_FFN {}u\n#define S_KV_STAGE {}u\n{}",
+        q8 as u32, S_FFN, S_KV_STAGE, EW_SRC
+    );
     let lib = c
         ._device
         .new_library_with_source(&src, &opts)
@@ -204,22 +220,19 @@ fn compile_funcs(c: &Ctx, q8: bool) -> Result<EwFuncs, String> {
         silu_mul_pack_f16: pso("ew_silu_mul_pack_f16")?,
         scatter_anchor_qkv: pso("ew_scatter_anchor_qkv")?,
         gemm_f16: pso("ew_gemm_f16")?,
+        ring_commit: pso("ew_ring_commit")?,
     })
 }
 
-fn funcs(c: &Ctx, s: &mut EwState, q8: bool) -> Result<EwFuncs, String> {
-    let slot = &mut s.f[q8 as usize];
-    if slot.is_none() {
-        *slot = Some(compile_funcs(c, q8));
-    }
-    slot.as_ref().expect("set above").clone()
+fn funcs(c: &Ctx, s: &mut EwState, q8: bool, rq: u32) -> Result<EwFuncs, String> {
+    s.f.entry((q8, rq)).or_insert_with(|| compile_funcs(c, q8, rq)).clone()
 }
 
 pub fn embryo_wide_ready(q8: bool) -> bool {
     let Some(c) = ctx() else { return false };
     let mut g = STATE.lock().unwrap();
     let s = g.get_or_insert_with(EwState::default);
-    match funcs(c, s, q8) {
+    match funcs(c, s, q8, 0) {
         Ok(_) => true,
         Err(e) => {
             decline("embryo wide", &e);
@@ -261,6 +274,7 @@ fn fits(m: &crate::gpu::EmbryoGraphModel, hidden_len: usize, n: usize) -> bool {
         && m.anchor_q_heads % m.anchor_kv_heads == 0
         && m.anchor_q_heads * m.anchor_head_dim <= 1024
         && m.anchor_kv_heads * m.anchor_head_dim <= 1024
+        && (m.ring != RingMode::Q8kQ4v || m.anchor_head_dim % 32 == 0)
         && m.vocab > 0
         && m.cluster_count > 0
         && m.cluster_count <= 256
@@ -324,7 +338,7 @@ fn forward_rows(
     let Some(c) = ctx() else { return false };
     let mut g = STATE.lock().unwrap();
     let s = g.get_or_insert_with(EwState::default);
-    let f = match funcs(c, s, model.wide_q8) {
+    let f = match funcs(c, s, model.wide_q8, model.ring.code()) {
         Ok(f) => f,
         Err(e) => {
             decline("embryo wide", &e);
@@ -355,13 +369,15 @@ fn forward_rows(
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
                 eprintln!(
-                    "embryo resident graph: metal wide active device={} layers={} hidden={} vocab={} {} matrices {} MB",
+                    "embryo resident graph: metal wide active device={} layers={} hidden={} vocab={} {} matrices {} MB, anchor ring {} {} KB a layer",
                     c._device.name(),
                     model.layers,
                     model.hidden,
                     model.vocab,
                     if model.wide_q8 { "q8_2f" } else { "f16" },
                     (model.mats.len() + model.lm_head_packed.len()) / 1_000_000,
+                    model.ring.name(),
+                    ring_layer_bytes(model) / 1024,
                 );
             }
             true
@@ -449,6 +465,9 @@ fn encode_single_token(
         } else {
             let (qh, qrows, krows) = (model.anchor_q_heads, model.anchor_q_heads * hd, model.anchor_kv_heads * hd);
             go(&f.anchor_project, gw8(qrows + 2 * krows), 256);
+            if model.ring != RingMode::F32 {
+                go(&f.ring_commit, (2 * model.anchor_kv_heads as u32, 1, 1), 32);
+            }
             go(&f.attend_fused, (qh as u32, 1, 1), 256);
             go(&f.anchor_out, gw8(hidden), 256);
         }
@@ -628,6 +647,9 @@ fn encode_chunk(
                     MTLSize::new(g256(qrows.max(krows)) as u64, 1, z as u64),
                     MTLSize::new(256, 1, 1),
                 );
+                if model.ring != RingMode::F32 {
+                    go(&f.ring_commit, (2 * model.anchor_kv_heads as u32, 1, z), 32, &p0);
+                }
                 go(&f.attend_fused, (qh as u32, 1, z), 256, &p0);
                 pack_f16(CP_ATT_PLANE, qrows, z);
                 gemm(model.meta[r + 14], hidden, qrows, &b.x_f16, &b.y_f32);
@@ -638,6 +660,9 @@ fn encode_chunk(
                 for (first, zs) in runs {
                     let pf = params(first);
                     go(&f.anchor_project, (gw8(qrows + 2 * krows), 1, zs), 256, &pf);
+                    if model.ring != RingMode::F32 {
+                        go(&f.ring_commit, (2 * model.anchor_kv_heads as u32, 1, zs), 32, &pf);
+                    }
                     go(&f.attend_fused, (qh as u32, 1, zs), 256, &pf);
                     go(&f.anchor_out, (gw8(hidden), 1, zs), 256, &pf);
                 }
@@ -696,6 +721,18 @@ fn run(
     if !s.models.contains_key(&model.id) {
         let mut weights_host = model.weights.clone();
         let mut meta_host = model.meta.clone();
+        if model.ring != RingMode::F32 {
+            // Compact rings: each anchor's ring starts at its ordinal times
+            // the compact layer size (in words), not at `ordinal·kv_stride`.
+            let lb = ring_layer_bytes(model);
+            for li in 0..model.layers {
+                let r = crate::gpu::EMBRYO_META_HEADER + li * 64;
+                if meta_host.get(r) == Some(&3) {
+                    let ordinal = meta_host[r + 26] as usize / model.kv_stride.max(1);
+                    meta_host[r + 26] = (ordinal * lb / 4) as u32;
+                }
+            }
+        }
         if meta_host.len() > 23 {
             meta_host[23] = if model.rope_freq.is_empty() {
                 u32::MAX
@@ -719,7 +756,11 @@ fn run(
     let key = (model.id, kv_id);
     if !s.seqs.contains_key(&key) {
         let state_bytes = (model.state_layers * model.state_stride).max(1) * 4;
-        let kv_bytes = (model.kv_layers * model.kv_stride).max(1) * 4;
+        let kv_bytes = if model.ring == RingMode::F32 {
+            (model.kv_layers * model.kv_stride).max(1) * 4
+        } else {
+            (model.kv_layers * ring_layer_bytes(model)).max(4)
+        };
         let logits_words = model.vocab + 2 * model.cluster_count + 16;
         let scratch_bytes = STRIDE * 4;
         let q = DevSeq {

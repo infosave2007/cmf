@@ -417,7 +417,15 @@ impl LayerKvCache {
             .bounded
             .as_mut()
             .expect("bounded_step on a layer without an installed ring");
-        st.insert(k, v);
+        if rope.ring == crate::bounded::RingMode::F32 {
+            st.insert(k, v);
+        } else {
+            // The compact ring of the resident graph, reproduced: the row
+            // as the device stores it (`CMF_EMBRYO_RING`).
+            let (mut kr, mut vr) = (k.to_vec(), v.to_vec());
+            rope.round_row(st.seen, st.head_dim, &mut kr, &mut vr);
+            st.insert(&kr, &vr);
+        }
         st.attend(q, num_heads, &w.sink_k, &w.sink_v, w.sink, &w.group_windows, rope, scale, out);
         // Honest context depth for the memory/seq report — nothing is
         // stored per position.

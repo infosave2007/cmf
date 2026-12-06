@@ -84,6 +84,9 @@ pub struct EmbryoGraphModel {
     pub gdn_dk: usize,
     pub gdn_dv: usize,
     pub gdn_kk: usize,
+    /// How the anchor rings are stored on the device (`CMF_EMBRYO_RING`).
+    /// The Metal graph honours it; CUDA and wgpu keep f32 rings.
+    pub ring: crate::bounded::RingMode,
 }
 
 impl EmbryoGraphModel {
