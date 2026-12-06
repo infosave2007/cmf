@@ -65,7 +65,7 @@ cargo install cortiq-cli
 cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 --prompt "..."
 ```
 
-Use cortiq 0.9.31 or newer. The adapter is found by its name: `<model>.loop.cmf` beside `<model>.cmf`.
+Use cortiq 0.9.32 or newer. The adapter is found by its name: `<model>.loop.cmf` beside `<model>.cmf`.
 `--loops 2` is the setting measured here; `--loops 3` is the depth the adapter was trained at, with the same
 likelihood as two passes and a quarter less decode speed, and it is what runs without the flag; `--loops 1` is the
 plain model. The gain was measured on reasoning, so leave the model's thinking on (it is by default).
@@ -221,7 +221,7 @@ cargo install cortiq-cli
 cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 --prompt "..."
 ```
 
-Нужен cortiq 0.9.31 или новее. Адаптер находится по имени: `<модель>.loop.cmf` рядом с `<модель>.cmf`.
+Нужен cortiq 0.9.32 или новее. Адаптер находится по имени: `<модель>.loop.cmf` рядом с `<модель>.cmf`.
 `--loops 2` — режим, измеренный здесь; `--loops 3` — глубина, на которой адаптер обучали: правдоподобие то же, что
 у двух проходов, генерация на четверть медленнее, и именно она включается без флага; `--loops 1` — обычная модель.
 Выигрыш измерен на рассуждениях, поэтому оставьте режим размышления включённым (он включён по умолчанию).
@@ -371,7 +371,7 @@ cargo install cortiq-cli
 cortiq run qwen4-35b-a3b-q4tp.cmf --loops 2 --max-tokens 2048 --prompt "..."
 ```
 
-需要 cortiq 0.9.31 或更新版本。适配器按文件名查找：`<模型>.loop.cmf` 与 `<模型>.cmf` 放在一起。`--loops 2` 是
+需要 cortiq 0.9.32 或更新版本。适配器按文件名查找：`<模型>.loop.cmf` 与 `<模型>.cmf` 放在一起。`--loops 2` 是
 这里测量的设置；`--loops 3` 是适配器训练时的深度：似然与两遍相同，生成速度慢四分之一，不加参数时运行的就是它；
 `--loops 1` 是原模型。收益是在推理文本上测得的，所以请保持思考模式开启（默认开启）。
 

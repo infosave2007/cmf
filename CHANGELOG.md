@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.32] — 2026-12-06
+
 ### Fixed
 - wgpu, Qwen4-35B-A3B with a loop adapter: on a card with little room beside the weights (a budget where the 2 GiB
   workspace already gives way to the smallest expert arena), the memory of the loop's extra state slots was taken out
