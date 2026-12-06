@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.35] — 2026-12-06
+
 ### Added
 - The Qwen4-35B-A3B skill bake takes long records: up to `CMF_BAKE_Q4_MAX_TOKENS` tokens (65 536) a record, all of
   it in context, where it stopped at the attention index's budget (2 048) before. The experts stay on the card in
