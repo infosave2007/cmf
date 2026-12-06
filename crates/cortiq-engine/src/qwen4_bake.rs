@@ -965,6 +965,8 @@ mod tests {
         }
         crate::gpu::bake_precision_strict(true);
         let exact = std::env::var("CMF_SDOT").as_deref() == Ok("0");
+        // bf16 planes (CMF_BAKE_RES_BF16=1): the forward within bf16's reach, no finite differences
+        let bf16 = std::env::var("CMF_BAKE_RES_BF16").as_deref() == Ok("1");
         const LAYERS: usize = 4;
         let e1 = EXPERTS + 1;
         // budget 64 at compress ratio 2: the index acts from position 65 on
@@ -977,8 +979,8 @@ mod tests {
         let (nll, _, _) = pr.run(&rec, &targets, &ones, false).unwrap();
         let d: Vec<f64> = nll.iter().zip(&want).map(|(&a, &b)| (a as f64 - b).abs()).collect();
         let (early, late) = (d[..64].iter().cloned().fold(0.0, f64::max), d[64..].iter().cloned().fold(0.0, f64::max));
-        eprintln!("long record: worst row before the index {early:.2e}, under it {late:.2e} (exact host {exact})");
-        let tol = if exact { 2e-3 } else { 0.05 };
+        eprintln!("long record: worst row before the index {early:.2e}, under it {late:.2e} (exact host {exact}, bf16 {bf16})");
+        let tol = if bf16 { 0.08 } else if exact { 2e-3 } else { 0.05 };
         assert!(early.max(late) < tol, "the card's long record leaves the runtime: {early} / {late}");
 
         let mut rng = Rng(0xD1FF);
@@ -1004,6 +1006,13 @@ mod tests {
         }
         eprintln!("long way against the saved one: nll {dn:.2e}, gradient {rel:.2e} of its largest entry");
         assert!(dn < 1e-4 && rel < 1e-3, "the long way leaves the saved one: nll {dn}, gradient {rel}");
+        if bf16 {
+            drop(pr);
+            crate::gpu_cuda::q4_planes_free();
+            crate::gpu::bake_precision_strict(false);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
 
         let loss = |g: &[Vec<f32>]| -> f64 {
             let (n, _, _) = pr.run(&rec, &tg, g, false).unwrap();
@@ -1052,6 +1061,7 @@ mod tests {
         }
         crate::gpu::bake_precision_strict(true);
         let exact = std::env::var("CMF_SDOT").as_deref() == Ok("0");
+        let bf16 = std::env::var("CMF_BAKE_RES_BF16").as_deref() == Ok("1");
         const LAYERS: usize = 4;
         let e1 = EXPERTS + 1;
         let (dir, model) = tiny_of("pleg", "gfgf", true);
@@ -1097,8 +1107,16 @@ mod tests {
         let diff = |a: &[f64]| nll.iter().zip(a).map(|(&x, &y)| (x as f64 - y).abs()).fold(0.0, f64::max);
         let (to_folded, to_plain) = (diff(&want), diff(&plain));
         eprintln!("table gains on the card against the folded model: worst row {to_folded:.2e}; against the plain one {to_plain:.2e}");
-        let tol = if exact { 2e-3 } else { 0.05 };
+        let tol = if bf16 { 0.08 } else if exact { 2e-3 } else { 0.05 };
         assert!(to_folded < tol && to_folded < 0.2 * to_plain, "the card's table gains are not the folded columns: {to_folded} / {to_plain}");
+        if bf16 {
+            drop(pr);
+            crate::gpu_cuda::q4_planes_free();
+            crate::gpu::bake_precision_strict(false);
+            drop(folded);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
 
         // the gradient on a record inside the index's budget: no block choice to step over
         let rec = ids(60, 0x52);
