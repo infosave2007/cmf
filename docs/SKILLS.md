@@ -362,6 +362,10 @@ three.js scene of 10–30 thousand tokens. The step keeps them on one card this 
   card runs the current one. The table's rows are scattered over a ~25 GB mapping, so on a host whose page cache
   does not hold it, one reader costs ~4 ms a token: 70 s of an 87 s step at 18 thousand tokens.
 
+Measured on an RTX PRO 6000 (96 GB) with the 8-bit base and the n-gram table's gains: a record of 32 582 tokens
+takes 86.5 GB of the card at its peak and 34 s a step, one of 18 335 tokens 15.4 s; a held pass over 16 records
+(288 thousand tokens) takes 86 s.
+
 | knob | default | what it bounds |
 |---|---:|---|
 | `CMF_BAKE_Q4_MAX_TOKENS` | 65536 | the longest record a run takes |

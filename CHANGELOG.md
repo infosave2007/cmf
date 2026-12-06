@@ -26,8 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Performance
 - The Qwen4 bake gathers a record's token embeddings and n-gram table rows on `CMF_BAKE_Q4_GATHER_THREADS` threads
   (32) and asks the disk for the next record's table rows while the card runs the current one. Read by one thread,
-  the table's scattered rows cost ~4 ms a token on a host whose page cache does not hold the ~25 GB table: 70 s of
-  an 87 s step at 18 thousand tokens on an RTX PRO 6000.
+  the table's scattered rows cost ~4 ms a token on a host whose page cache does not hold the ~25 GB table: a step
+  of 18 335 tokens on an RTX PRO 6000 went from 87.3 s to 15.4 s (the card's own time), a held pass over 16
+  records (288 thousand tokens) from 367 s to 86 s.
 
 ### Fixed
 - The host's sparse attention picks the earlier block when two index scores tie (blocks whose index heads all score

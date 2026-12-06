@@ -311,6 +311,9 @@ cortiq skill apply qwen4-35b-a3b-q4tp.cmf onec-q4tp.skill.cmf -o qwen4-35b-a3b-1
   在卡计算当前记录时，下一条记录的表行已提前向磁盘请求。表行散布在约 25 GB 的映射中，页缓存装不下它的主机上，
   单线程读取每个 token 约 4 ms：18 000 token 的一步 87 s 中占 70 s。
 
+在 RTX PRO 6000（96 GB）上以 8 位基座并训练 n-gram 表增益实测：32 582 token 的记录峰值占卡 86.5 GB，一步 34 s；
+18 335 token 的记录一步 15.4 s；16 条留出记录（28.8 万 token）的一次评估用时 86 s。
+
 | 参数 | 默认值 | 限制的对象 |
 |---|---:|---|
 | `CMF_BAKE_Q4_MAX_TOKENS` | 65536 | 一次运行接受的最长记录 |
