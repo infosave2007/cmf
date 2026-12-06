@@ -148,6 +148,13 @@ fn targets_of(ids: &[u32], hy: &BakeHyper) -> Vec<usize> {
     }
 }
 
+/// Threads that gather a record's embedding and n-gram rows: `CMF_BAKE_Q4_GATHER_THREADS` (32; they wait on the
+/// disk more than they compute).
+#[cfg(feature = "cuda")]
+fn gather_threads() -> usize {
+    std::env::var("CMF_BAKE_Q4_GATHER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1)
+}
+
 /// The longest record the bake takes: `CMF_BAKE_Q4_MAX_TOKENS` (65536).
 fn max_tokens() -> usize {
     std::env::var("CMF_BAKE_Q4_MAX_TOKENS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(65536)
@@ -337,6 +344,52 @@ impl Prepared {
         self.ple.as_ref().map_or(0, |(_, p)| p.value.len() / self.cfg.hidden)
     }
 
+    /// A record's token embeddings (`[token][hidden]`) and, with a table, its n-gram rows (`[token][ple_dim]`),
+    /// read by `gather_threads()` threads at once, each on its own run of tokens. The table's rows are scattered
+    /// over a ~25 GB mapping (three pages a row), so on a host whose page cache does not hold it every row is a
+    /// disk read: one after another they cost ~4 ms a token (70 of an 87 s step at 18K tokens on a G4); side by
+    /// side they arrive at the disk's queue depth.
+    fn gather(&self, ids: &[u32]) -> (Vec<f32>, Option<Vec<f32>>) {
+        let (cfg, hsz, n) = (&self.cfg, self.cfg.hidden, ids.len());
+        let threads = gather_threads().clamp(1, n.max(1));
+        let per = n.div_ceil(threads);
+        let embed_t = &self.globals.embed;
+        let mut embed = vec![0f32; n * hsz];
+        let table = self.ple.as_ref().map(|(li, _)| self.layers[*li].ple.as_ref().expect("the layer with the features"));
+        let pdim = self.ple_dim();
+        let mut ple = table.map(|_| vec![0f32; n * pdim]);
+        std::thread::scope(|sc| {
+            let mut ple_parts: Vec<Option<&mut [f32]>> = match ple.as_mut() {
+                Some(v) => v.chunks_mut(per * pdim).map(Some).collect(),
+                None => Vec::new(),
+            };
+            ple_parts.resize_with(n.div_ceil(per), || None);
+            for ((c, e), p) in embed.chunks_mut(per * hsz).enumerate().zip(ple_parts) {
+                sc.spawn(move || {
+                    let t0 = c * per;
+                    for (j, row) in e.chunks_exact_mut(hsz).enumerate() {
+                        embed_t.row_f32(ids[t0 + j] as usize, row);
+                    }
+                    if let (Some(w), Some(p)) = (table, p) {
+                        for (j, row) in p.chunks_exact_mut(pdim).enumerate() {
+                            let t = t0 + j;
+                            row.copy_from_slice(&ple_embedding(w, cfg, &ids[..t], ids[t]));
+                        }
+                    }
+                });
+            }
+        });
+        (embed, ple)
+    }
+
+    /// Read-ahead of a record's n-gram rows (the next one's, while the card runs this one): advice from detached
+    /// threads, so its rows are in the page cache when `gather` reads them.
+    fn prefetch(&self, ids: &[u32]) {
+        if self.ple.is_some() {
+            ple_prefetch_min(&self.layers, &self.cfg, &[], ids, 1);
+        }
+    }
+
     /// One record through the card with `gains` (`[layer][(experts + 1) × inter]`, then optionally the n-gram
     /// table's channel gains `[ple_dim]`): the NLL and the argmax of each scored row (`targets`: the rows whose
     /// token is predicted), and with `grad` the gradient of the mean NLL by the gains, laid out as they are.
@@ -353,18 +406,11 @@ impl Prepared {
             return Err(format!("skill bake (qwen4): a record of {n} tokens is over CMF_BAKE_Q4_MAX_TOKENS ({})", max_tokens()));
         }
         let target_ids: Vec<u32> = targets.iter().map(|&r| ids[r]).collect();
-        let mut embed = vec![0f32; n * hsz];
-        for (row, &id) in embed.chunks_exact_mut(hsz).zip(ids) {
-            self.globals.embed.row_f32(id as usize, row);
+        let tg = std::time::Instant::now();
+        let (embed, ple_emb) = self.gather(ids);
+        if std::env::var("CMF_BAKE_RES_PROF").as_deref() == Ok("1") {
+            eprintln!("[bake-q4-host] {n} tokens: embedding and n-gram rows gathered in {:.1} ms on {} threads", tg.elapsed().as_secs_f64() * 1e3, gather_threads());
         }
-        let ple_emb: Option<Vec<f32>> = self.ple.as_ref().map(|(li, _)| {
-            let w = self.layers[*li].ple.as_ref().expect("the layer with the features");
-            let mut v = Vec::new();
-            for t in 0..n {
-                v.extend_from_slice(&ple_embedding(w, cfg, &ids[..t], ids[t]));
-            }
-            v
-        });
         let half_rot = cfg.rotary_dim / 2;
         let long_rope: Vec<f32>;
         let rope: &[f32] = if n * half_rot * 2 <= self.rope.len() {
@@ -494,7 +540,10 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
         let (mut nll, mut tok, mut ok_tok, mut whole, mut asked) = (0f64, 0usize, 0usize, 0usize, 0usize);
         let ntag = tags.map_or(0, |t| t.names.len());
         let mut by_tag = vec![(0usize, 0usize); ntag];
-        for &(ri, ids) in &held {
+        for (hi, &(ri, ids)) in held.iter().enumerate() {
+            if let Some((_, next)) = held.get(hi + 1) {
+                pr.prefetch(next);
+            }
             let (n, am, _) = run(ids, gains, false)?;
             let tg = targets_of(ids, hy);
             nll += n.iter().map(|&x| x as f64).sum::<f64>();
@@ -591,6 +640,8 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
             shuffle(&mut order);
         }
         let ids = train[order[at]];
+        // the next record's n-gram rows come into the page cache while the card runs this one
+        pr.prefetch(train[order[(at + 1) % train.len()]]);
         let gains: Vec<Vec<f32>> = logits.iter().map(|r| r.iter().map(|&x| sigmoid_f(x)).collect()).collect();
         let (nll, _, dgain) = match run(ids, &gains, true) {
             Ok(o) => o,
