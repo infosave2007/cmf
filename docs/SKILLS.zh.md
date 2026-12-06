@@ -307,6 +307,9 @@ cortiq skill apply qwen4-35b-a3b-q4tp.cmf onec-q4tp.skill.cmf -o qwen4-35b-a3b-1
 - **层输入放在主机。** 当反向传播所需的逐层保存超过 `CMF_BAKE_Q4_SAVES_GB` 时，只保存每层的输入，放在锁页
   主机内存中，在下一层计算的同时由旁路流拷贝；反向时提前取回下一个要处理的层，从输入重新计算该层。卡上放不下
   的记录会被跳过，并在日志中记一行。
+- **主机行的多线程读取。** 一条记录的 token 嵌入和 n-gram 表行由 `CMF_BAKE_Q4_GATHER_THREADS` 个线程同时读取；
+  在卡计算当前记录时，下一条记录的表行已提前向磁盘请求。表行散布在约 25 GB 的映射中，页缓存装不下它的主机上，
+  单线程读取每个 token 约 4 ms：18 000 token 的一步 87 s 中占 70 s。
 
 | 参数 | 默认值 | 限制的对象 |
 |---|---:|---|
@@ -314,9 +317,10 @@ cortiq skill apply qwen4-35b-a3b-q4tp.cmf onec-q4tp.skill.cmf -o qwen4-35b-a3b-1
 | `CMF_BAKE_Q4_SAVES_GB` | 12 | 层输入转到主机之前卡上的逐层保存 |
 | `CMF_BAKE_Q4_BAND` | 8192 | 专家一段的 token 数 |
 | `CMF_BAKE_Q4_TILE_KB` | 524288 | 一块注意力分数平面（512 MB） |
+| `CMF_BAKE_Q4_GATHER_THREADS` | 32 | 读取记录嵌入和 n-gram 行的线程数 |
 
 记录最长 32 768 token 的运行使用 `--chunk 32768 --length-buckets --drop-oversize`：每条记录补齐到自身长度向上
-取整到 32 的倍数，从不截断。`CMF_BAKE_RES_PROF=1` 打印一步的时间分布（前向、注意力、专家、重算、反向）。
+取整到 32 的倍数，从不截断。`CMF_BAKE_RES_PROF=1` 打印一步的时间分布（前向、注意力、专家、重算、反向）以及主机读取各行所用的时间。
 
 #### n-gram 表上的增益
 

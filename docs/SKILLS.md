@@ -357,6 +357,10 @@ three.js scene of 10–30 thousand tokens. The step keeps them on one card this 
   `CMF_BAKE_Q4_SAVES_GB`, the step keeps only each layer's input, in pinned host memory, copied on a side stream
   while the next layer computes, and on the way back fetches the layer ahead and computes the layer again from
   it. A record that takes more memory than the card has is left out of the run with a line in the log.
+- **Rows from the host on threads.** A record's token embeddings and n-gram table rows are read by
+  `CMF_BAKE_Q4_GATHER_THREADS` threads at once, and the next record's table rows are asked from the disk while the
+  card runs the current one. The table's rows are scattered over a ~25 GB mapping, so on a host whose page cache
+  does not hold it, one reader costs ~4 ms a token: 70 s of an 87 s step at 18 thousand tokens.
 
 | knob | default | what it bounds |
 |---|---:|---|
@@ -364,10 +368,11 @@ three.js scene of 10–30 thousand tokens. The step keeps them on one card this 
 | `CMF_BAKE_Q4_SAVES_GB` | 12 | per-layer saves on the card before layer inputs go to the host |
 | `CMF_BAKE_Q4_BAND` | 8192 | tokens of one band of the experts |
 | `CMF_BAKE_Q4_TILE_KB` | 524288 | one tile's attention score plane (512 MB) |
+| `CMF_BAKE_Q4_GATHER_THREADS` | 32 | threads that read a record's embedding and n-gram rows |
 
 A run over records of up to 32 768 tokens takes `--chunk 32768 --length-buckets --drop-oversize`: each record is
 padded to its own length rounded up to 32 tokens, never cut. `CMF_BAKE_RES_PROF=1` prints where a step's time
-goes (forward, attention, experts, the recompute, the backward).
+goes (forward, attention, experts, the recompute, the backward) and how long the host took to gather the rows.
 
 #### Gains on the n-gram table
 

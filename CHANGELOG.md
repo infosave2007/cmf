@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `skill export --gains-from`, and folded by `skill apply` into the column fields of `ple.key_proj` and
   `ple.value_proj` without rounding their codes again.
 
+### Performance
+- The Qwen4 bake gathers a record's token embeddings and n-gram table rows on `CMF_BAKE_Q4_GATHER_THREADS` threads
+  (32) and asks the disk for the next record's table rows while the card runs the current one. Read by one thread,
+  the table's scattered rows cost ~4 ms a token on a host whose page cache does not hold the ~25 GB table: 70 s of
+  an 87 s step at 18 thousand tokens on an RTX PRO 6000.
+
 ### Fixed
 - The host's sparse attention picks the earlier block when two index scores tie (blocks whose index heads all score
   below zero score 0), as the card does; before, a tie could select a different block on the host.
