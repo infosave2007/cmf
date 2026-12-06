@@ -7,6 +7,9 @@
 //! A record is scored whole, teacher-forced, so it has to fit the full attention's index budget (2048 tokens
 //! for Qwen4-35B-A3B): longer records are refused, not truncated.
 
+// the step lives on the card: a build without CUDA keeps the types and the host reference only
+#![cfg_attr(not(feature = "cuda"), allow(dead_code, unused_imports))]
+
 use super::*;
 use crate::skillbake::{BakeHyper, answer_targets, answer_values};
 
