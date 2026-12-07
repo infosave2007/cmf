@@ -5248,8 +5248,17 @@ impl Pipeline {
         if n == 0 {
             return Err("anchor_core is present but no layer executes it".into());
         }
-        let rope = crate::bounded::BoundedRope::new(cfg.window, &self.inv_freq, self.rope_scale);
+        let ring = crate::bounded::RingMode::from_env();
+        let rope = crate::bounded::BoundedRope::new(cfg.window, &self.inv_freq, self.rope_scale).with_ring(ring);
         self.bounded_rope = Some(std::sync::Arc::new(rope));
+        if ring != crate::bounded::RingMode::F32 {
+            tracing::info!(
+                "anchor ring {}: the resident Metal graph stores {} B a layer, the CPU path rounds to the same values \
+                 (the CUDA and wgpu resident graphs keep f32)",
+                ring.name(),
+                ring.layer_bytes(self.num_kv_heads, cfg.window, self.head_dim)
+            );
+        }
         self.anchor_core = Some(cfg.clone());
         self.embryo_graph = None;
         tracing::info!(
@@ -23340,6 +23349,7 @@ impl Pipeline {
                 gdn_dk: gdn.map(|g| g.key_head_dim).unwrap_or(0),
                 gdn_dv: gdn.map(|g| g.value_head_dim).unwrap_or(0),
                 gdn_kk: gdn.map(|g| g.conv_kernel).unwrap_or(0),
+                ring: self.bounded_rope.as_ref().map(|r| r.ring).unwrap_or_default(),
             };
             self.embryo_graph = Some(std::sync::Arc::new(model));
         }

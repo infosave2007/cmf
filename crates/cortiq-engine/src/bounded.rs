@@ -59,6 +59,133 @@ pub struct BoundedRope {
     pub half: usize,
     pub cos: Vec<f32>,
     pub sin: Vec<f32>,
+    /// The `half` rotary frequencies (the ring rounding of a key works in
+    /// the frame of its absolute position, as the resident graph stores it).
+    pub inv_freq: Vec<f32>,
+    /// How the ring rows are stored (`CMF_EMBRYO_RING`, read at load).
+    pub ring: RingMode,
+}
+
+/// How the anchor ring stores a key/value row. `F32` is exact; the other
+/// modes are the resident Metal graph's compact storage, which the CPU path
+/// reproduces by rounding each row to the same values on insert (the CPU
+/// ring stays f32 in memory).
+///
+/// * `F16` — every value an IEEE half.
+/// * `Q8` — 8-bit codes `−127..127`, one f32 scale a row (`amax / 127`).
+/// * `Q8kQ4v` — keys as `Q8`; values as 4-bit codes `−7..7`, one f32 scale
+///   per 32 values (`amax / 7`).
+///
+/// A key is rounded in the frame the device stores it in: rotated by its
+/// absolute position (`R(pos)·k`), rounded, rotated back. Values carry no
+/// rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RingMode {
+    #[default]
+    F32,
+    F16,
+    Q8,
+    Q8kQ4v,
+}
+
+impl RingMode {
+    /// `f32` | `f16` | `q8` | `q8k_q4v`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "f32" => Some(Self::F32),
+            "f16" => Some(Self::F16),
+            "q8" => Some(Self::Q8),
+            "q8k_q4v" => Some(Self::Q8kQ4v),
+            _ => None,
+        }
+    }
+
+    /// `CMF_EMBRYO_RING`, unset = `F32`; an unknown value is refused loudly
+    /// and keeps `F32`.
+    pub fn from_env() -> Self {
+        match std::env::var("CMF_EMBRYO_RING") {
+            Err(_) => Self::F32,
+            Ok(v) => Self::parse(&v).unwrap_or_else(|| {
+                tracing::warn!("CMF_EMBRYO_RING={v:?}: expected f32, f16, q8 or q8k_q4v; keeping f32");
+                Self::F32
+            }),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Q8 => "q8",
+            Self::Q8kQ4v => "q8k_q4v",
+        }
+    }
+
+    /// The shader's `RQ` define.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Q8 => 2,
+            Self::Q8kQ4v => 3,
+        }
+    }
+
+    /// Bytes of one layer's ring (K + V, scales included) in this storage,
+    /// rounded up to 16: `[kvh][W][hd]` codes per plane, then the K scales
+    /// `[kvh][W]` and the V scales (`[kvh][W]` or `[kvh][W][hd/32]`).
+    pub fn layer_bytes(self, kv_heads: usize, window: usize, head_dim: usize) -> usize {
+        let plane = kv_heads * window * head_dim;
+        let rows = kv_heads * window;
+        let b = match self {
+            Self::F32 => 2 * plane * 4,
+            Self::F16 => 2 * plane * 2,
+            Self::Q8 => 2 * plane + 2 * rows * 4,
+            Self::Q8kQ4v => plane + plane / 2 + rows * 4 + rows * head_dim.div_ceil(32) * 4,
+        };
+        b.next_multiple_of(16)
+    }
+
+    /// Round one key row (`hd` values) in place.
+    pub fn round_key(self, x: &mut [f32]) {
+        match self {
+            Self::F32 => {}
+            Self::F16 => round_f16(x),
+            Self::Q8 | Self::Q8kQ4v => round_codes(x, 127.0),
+        }
+    }
+
+    /// Round one value row (`hd` values) in place.
+    pub fn round_value(self, x: &mut [f32]) {
+        match self {
+            Self::F32 => {}
+            Self::F16 => round_f16(x),
+            Self::Q8 => round_codes(x, 127.0),
+            Self::Q8kQ4v => {
+                for g in x.chunks_mut(32) {
+                    round_codes(g, 7.0);
+                }
+            }
+        }
+    }
+}
+
+fn round_f16(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        *v = cortiq_core::quant::f16_to_f32(cortiq_core::quant::f32_to_f16(*v));
+    }
+}
+
+/// Symmetric codes `−levels..levels` with one scale `amax / levels` for
+/// the slice (the shader's `ew_ring_commit`: `round(x / s)`, clamped).
+fn round_codes(x: &mut [f32], levels: f32) {
+    let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if amax > 0.0 {
+        let s = amax / levels;
+        for v in x.iter_mut() {
+            *v = (*v / s).round().clamp(-levels, levels) * s;
+        }
+    }
 }
 
 impl BoundedRope {
@@ -82,6 +209,49 @@ impl BoundedRope {
             half,
             cos,
             sin,
+            inv_freq: inv_freq.to_vec(),
+            ring: RingMode::F32,
+        }
+    }
+
+    /// The same table with `ring` as the ring storage.
+    pub fn with_ring(mut self, ring: RingMode) -> Self {
+        self.ring = ring;
+        self
+    }
+
+    /// Round the `[kvh][hd]` key `k` and value `v` of absolute position
+    /// `pos` to what `self.ring` stores. Each key row is rotated by
+    /// `R(pos)` (the angle `pos · f` in f32, as the device forms it),
+    /// rounded, and rotated back, so the CPU ring holds the device's
+    /// values up to the rounding of the two rotations.
+    pub fn round_row(&self, pos: usize, hd: usize, k: &mut [f32], v: &mut [f32]) {
+        if self.ring == RingMode::F32 {
+            return;
+        }
+        let half = self.half;
+        let cs: Vec<(f32, f32)> = self.inv_freq[..half]
+            .iter()
+            .map(|&f| {
+                let a = ((pos as f32) * f) as f64;
+                (a.cos() as f32, a.sin() as f32)
+            })
+            .collect();
+        for row in k.chunks_mut(hd) {
+            for (i, &(c, s)) in cs.iter().enumerate() {
+                let (x0, x1) = (row[i], row[i + half]);
+                row[i] = x0 * c - x1 * s;
+                row[i + half] = x0 * s + x1 * c;
+            }
+            self.ring.round_key(row);
+            for (i, &(c, s)) in cs.iter().enumerate() {
+                let (r0, r1) = (row[i], row[i + half]);
+                row[i] = r0 * c + r1 * s;
+                row[i + half] = r1 * c - r0 * s;
+            }
+        }
+        for row in v.chunks_mut(hd) {
+            self.ring.round_value(row);
         }
     }
 
@@ -462,6 +632,92 @@ mod tests {
     /// `(R(t−j) q)·k == (R(t) q)·(R(j) k)` — the relative table against
     /// the absolute `rope_rotate_scaled` of the full-attention path, so
     /// the sign convention is the runtime's own, not assumed.
+    #[test]
+    fn ring_mode_sizes_match_the_device_layout() {
+        // Embryo-340M: 2 KV heads × W 2048 × hd 128.
+        assert_eq!(RingMode::F32.layer_bytes(2, 2048, 128), 4_194_304);
+        assert_eq!(RingMode::F16.layer_bytes(2, 2048, 128), 2_097_152);
+        assert_eq!(RingMode::Q8.layer_bytes(2, 2048, 128), 1_048_576 + 2 * 4096 * 4);
+        assert_eq!(RingMode::Q8kQ4v.layer_bytes(2, 2048, 128), 524_288 + 262_144 + 4096 * 4 + 4096 * 4 * 4);
+        for m in [RingMode::F32, RingMode::F16, RingMode::Q8, RingMode::Q8kQ4v] {
+            assert_eq!(RingMode::parse(m.name()), Some(m));
+        }
+        assert_eq!(RingMode::parse("q4"), None);
+    }
+
+    #[test]
+    fn ring_rounding_keeps_codes_and_scales() {
+        let x = synth(128, 5, 3.0);
+        let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let mut q8 = x.clone();
+        RingMode::Q8.round_value(&mut q8);
+        let s = amax / 127.0;
+        for (a, b) in x.iter().zip(&q8) {
+            assert!((a - b).abs() <= 0.5 * s * 1.0001, "q8 error {} > s/2", (a - b).abs());
+            let code = b / s;
+            assert!((code - code.round()).abs() < 1e-3 && code.abs() <= 127.0 + 1e-3);
+        }
+        let mut q4 = x.clone();
+        RingMode::Q8kQ4v.round_value(&mut q4);
+        for (g, (xa, xb)) in x.chunks(32).zip(q4.chunks(32)).enumerate() {
+            let s = xa.iter().fold(0f32, |m, v| m.max(v.abs())) / 7.0;
+            for (a, b) in xa.iter().zip(xb) {
+                assert!((a - b).abs() <= 0.5 * s * 1.0001, "group {g}: q4 error {}", (a - b).abs());
+            }
+        }
+        let mut h = x.clone();
+        RingMode::F16.round_value(&mut h);
+        for (a, b) in x.iter().zip(&h) {
+            assert!((a - b).abs() <= a.abs() * 4.9e-4, "f16 error {} at {a}", (a - b).abs());
+        }
+        let mut z = vec![0.0f32; 64];
+        RingMode::Q8.round_key(&mut z);
+        assert!(z.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn ring_key_rounds_in_the_rotated_frame() {
+        let hd = 64;
+        let inv = crate::attention::rope_inv_freq(hd, 10_000.0);
+        let rope = BoundedRope::new(128, &inv, 1.0).with_ring(RingMode::Q8);
+        let k = synth(2 * hd, 9, 2.0);
+        let v = synth(2 * hd, 10, 2.0);
+        // F32 leaves the row as it is.
+        let (mut k0, mut v0) = (k.clone(), v.clone());
+        BoundedRope::new(128, &inv, 1.0).round_row(77, hd, &mut k0, &mut v0);
+        assert_eq!((k0.as_slice(), v0.as_slice()), (k.as_slice(), v.as_slice()));
+        // R(pos) with the device's angle `pos · f` formed in f32.
+        let rot = |x: &[f32], pos: usize| -> Vec<f32> {
+            let half = inv.len();
+            let mut y = x.to_vec();
+            for (i, &f) in inv.iter().enumerate() {
+                let a = ((pos as f32) * f) as f64;
+                let (c, s) = (a.cos(), a.sin());
+                let (x0, x1) = (x[i] as f64, x[i + half] as f64);
+                y[i] = (x0 * c - x1 * s) as f32;
+                y[i + half] = (x0 * s + x1 * c) as f32;
+            }
+            y
+        };
+        for pos in [0usize, 1, 77, 5000, 32767] {
+            let (mut kr, mut vr) = (k.clone(), v.clone());
+            rope.round_row(pos, hd, &mut kr, &mut vr);
+            for h in 0..2 {
+                // Rotated by R(pos), the stored key is the q8 rounding of the rotated key.
+                let want = rot(&k[h * hd..(h + 1) * hd], pos);
+                let got = rot(&kr[h * hd..(h + 1) * hd], pos);
+                let mut rounded = want.clone();
+                RingMode::Q8.round_key(&mut rounded);
+                let s = want.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
+                let d = got.iter().zip(&rounded).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(d < 2e-3 * s.max(1e-3) + 1e-5, "pos {pos} head {h}: {d} (scale {s})");
+                let mut vv = v[h * hd..(h + 1) * hd].to_vec();
+                RingMode::Q8.round_value(&mut vv);
+                assert_eq!(&vr[h * hd..(h + 1) * hd], vv.as_slice());
+            }
+        }
+    }
+
     #[test]
     fn relative_rotation_equals_absolute_pair() {
         let hd = 16;
