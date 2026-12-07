@@ -467,12 +467,18 @@ pub struct FcdModel {
     /// eagerly — 16.7 GB for a 4 B model before the fused concats, ~25
     /// after — which a 24 GB laptop answered with ten minutes of swap.
     mats_cache: Vec<std::sync::Mutex<Option<std::sync::Arc<LayerMats>>>>,
+    /// Full-attention layers' frozen projections on the card for the
+    /// resident bake step on Apple unified memory (`freeze_on_gpu`).
+    #[cfg(feature = "gpu")]
+    frozen: Vec<std::sync::Mutex<Option<std::sync::Arc<crate::gpu_wgpu::bake_res::DevWeights>>>>,
     /// cos/sin table for the device attention chain, keyed by t. Arc so
     /// the underlying address stays STABLE across calls — the GPU const
     /// cache dedups uploads by (pointer, fingerprint).
     rope_tab: std::sync::Mutex<Option<((usize, bool), std::sync::Arc<Vec<f32>>)>>,
-    /// How many layers stay resident (0 = all, big machines).
-    mats_window: usize,
+    /// How many layers stay resident (0 = all, big machines). Shrinks to
+    /// 2 once the projections are frozen on the card (`freeze_on_gpu`):
+    /// the host copies then only stream through the layer path.
+    mats_window: std::sync::atomic::AtomicUsize,
     /// Which layers run the Nyström kernel in the student forward.
     o1_flags: Vec<bool>,
     nys: NysCfg,
@@ -666,6 +672,38 @@ pub(crate) struct LayerMats {
 }
 
 impl FcdModel {
+    /// Apple unified memory: put every full-attention layer's frozen
+    /// projections on the card once and drop the host replica, so the
+    /// model is not held twice in the same RAM. False: not this device, a
+    /// GDN layer, or an upload declined — the caller keeps the host path.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn freeze_on_gpu(&self) -> bool {
+        if !crate::gpu_wgpu::bake_frozen_on() || self.loops > 1 {
+            return false;
+        }
+        for li in 0..self.layers.len() {
+            if !matches!(self.layers[li].attn, FcdAttn::Full { .. }) {
+                return false;
+            }
+            if self.frozen[li].lock().unwrap().is_some() {
+                continue;
+            }
+            let Ok(m) = self.mats(li) else { return false };
+            let Some(d) = crate::gpu_wgpu::bake_res::freeze_layer(&m.wqkv, &m.wo, &m.gu, &m.down) else { return false };
+            drop(m);
+            *self.mats_cache[li].lock().unwrap() = None;
+            *self.frozen[li].lock().unwrap() = Some(d);
+        }
+        // The full set now sits on the card; a layer-path pass (an eval,
+        // the fold) must not raise a second full copy beside it in the
+        // same RAM (a 2B model was killed for memory at the final eval).
+        let w = self.mats_window();
+        if w == 0 || w > 2 {
+            self.mats_window.store(2, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    }
+
     /// The layer's big matrices, dequantized on first touch. Sequential
     /// sweeps (forward 0..nl, backward nl..0) hit the same physical
     /// layer at most twice per virtual pass, so a small window streams
@@ -751,8 +789,8 @@ impl FcdModel {
         *self.mats_cache[li].lock().unwrap() = Some(arc.clone());
         // Evict outside the window — cheap, and the access pattern is
         // sequential, so the evicted slots are exactly the cold ones.
-        if self.mats_window > 0 {
-            let w = self.mats_window;
+        let w = self.mats_window.load(std::sync::atomic::Ordering::Relaxed);
+        if w > 0 {
             for (j, slot) in self.mats_cache.iter().enumerate() {
                 let dist = li.abs_diff(j).min(self.layers.len() - li.abs_diff(j));
                 if dist > w {
@@ -1008,8 +1046,10 @@ impl FcdModel {
         Ok(Self {
             src: model.clone(),
             mats_cache,
+            #[cfg(feature = "gpu")]
+            frozen: (0..arch.num_layers).map(|_| std::sync::Mutex::new(None)).collect(),
             rope_tab: std::sync::Mutex::new(None),
-            mats_window,
+            mats_window: std::sync::atomic::AtomicUsize::new(mats_window),
             hidden: h,
             nh,
             nkv,
@@ -1679,7 +1719,8 @@ impl FcdModel {
                     })
                 }
             };
-            layers.push(WgLayer { iln: w.iln, pln: w.pln, attn, gu, down: w.down, inter: l.inter, gain });
+            let dev = self.frozen.get(li).and_then(|f| f.lock().unwrap().clone());
+            layers.push(WgLayer { dev, iln: w.iln, pln: w.pln, attn, gu, down: w.down, inter: l.inter, gain });
         }
         let step = WgStep {
             layers,
@@ -2639,7 +2680,7 @@ impl FcdModel {
 
     /// How many layers the matrix cache keeps (0 = all, never evicted).
     pub(crate) fn mats_window(&self) -> usize {
-        self.mats_window
+        self.mats_window.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Mutate a layer's cached matrices in place (metric genesis rescales
@@ -2647,8 +2688,8 @@ impl FcdModel {
     /// an evicted layer would come back from the file without the change)
     /// and no forward holding the layer.
     pub(crate) fn mats_mut<R>(&self, li: usize, f: impl FnOnce(&mut LayerMats) -> R) -> Result<R, String> {
-        if self.mats_window != 0 {
-            return Err("mats_mut needs every layer resident (CMF_BAKE_MATS_LAYERS=0)".into());
+        if self.mats_window() != 0 {
+            return Err("mats_mut needs every layer resident (CMF_BAKE_MATS_LAYERS=0, nothing frozen on the card)".into());
         }
         drop(self.mats(li)?);
         let mut slot = self.mats_cache[li].lock().unwrap();

@@ -52,7 +52,48 @@ pub enum WgAttn<'a> {
     Gdn(WgGdn<'a>),
 }
 
+/// A layer's frozen projections held on the card for the whole bake (Apple
+/// unified memory: the host replica is dropped once they are up, so the
+/// model sits in RAM once, not twice). Lengths in floats.
+pub struct DevWeights {
+    pub wqkv: wgpu::Buffer,
+    pub wo: wgpu::Buffer,
+    pub gu: wgpu::Buffer,
+    pub down: wgpu::Buffer,
+    pub lens: [usize; 4],
+}
+
+/// Upload one layer's frozen projections into buffers of their own and
+/// wait for the copies, so the staging memory is freed layer by layer.
+pub fn freeze_layer(wqkv: &[f32], wo: &[f32], gu: &[f32], down: &[f32]) -> Option<std::sync::Arc<DevWeights>> {
+    let c = ctx()?;
+    let lim = c.device.limits().max_buffer_size;
+    if !buffers_fit(lim, &[wqkv, wo, gu, down].map(|w| (w.len() * 4) as u64)) {
+        return None;
+    }
+    let up = |w: &[f32], label: &'static str| {
+        let b = storage(c, w.len(), label);
+        if !w.is_empty() {
+            c.queue.write_buffer(&b, 0, bytemuck::cast_slice(w));
+        }
+        b
+    };
+    let d = DevWeights {
+        wqkv: up(wqkv, "bake-frozen-wqkv"),
+        wo: up(wo, "bake-frozen-wo"),
+        gu: up(gu, "bake-frozen-gu"),
+        down: up(down, "bake-frozen-dn"),
+        lens: [wqkv.len(), wo.len(), gu.len(), down.len()],
+    };
+    c.queue.submit(std::iter::empty());
+    let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+    Some(std::sync::Arc::new(d))
+}
+
 pub struct WgLayer<'a> {
+    /// The frozen projections already on the card (`freeze_layer`); the
+    /// host slices below are then empty.
+    pub dev: Option<std::sync::Arc<DevWeights>>,
     pub iln: &'a [f32],
     pub pln: &'a [f32],
     pub attn: WgAttn<'a>,
@@ -925,8 +966,9 @@ fn full_fwd(e: &mut Enc, s: &mut State, st: &WgStep, li: usize, a: &WgFull, nt_p
     let (qdim, kvdim) = (nh * hd, nkv * hd);
     let qrows = if a.gated { 2 * qdim } else { qdim };
     let fused = qrows + 2 * kvdim;
-    let wq = bake_weight(c, a.wqkv, "bake-wqkv");
-    let wo = if y.is_some() { Some(bake_weight(c, a.wo, "bake-wo")) } else { None };
+    let dev = st.layers[li].dev.as_ref();
+    let wq = dev.map_or_else(|| bake_weight(c, a.wqkv, "bake-wqkv"), |d| d.wqkv.clone());
+    let wo = if y.is_some() { Some(dev.map_or_else(|| bake_weight(c, a.wo, "bake-wo"), |d| d.wo.clone())) } else { None };
     let p = full_planes(c, s, st, li, a, tag);
     let (qi, ki) = (s.buf(c, "qinv", n * nh), s.buf(c, "kinv", n * nkv));
     let zero = s.buf(c, "zero", fused);
@@ -998,7 +1040,9 @@ pub fn phase_a(st: &WgStep) -> Option<WgOut> {
         return None;
     }
     let c = ctx()?;
-    if !c.discrete {
+    // A discrete card, or Apple unified memory (the M-series GPU through
+    // Metal): the layer path's per-GEMM readbacks leave that GPU idle.
+    if !c.discrete && !crate::gpu_wgpu::mac_bake_gpu() {
         return None;
     }
     let (nt_p, nn_p) = (bake_nt(c)?, bake_nn(c)?);
@@ -1025,7 +1069,14 @@ pub fn phase_a(st: &WgStep) -> Option<WgOut> {
     let mut gdn_key = None;
     let mut gdn_first: Option<&GdnTrainCfg> = None;
     for l in &st.layers {
-        if l.inter % 4 != 0 || l.gain.len() < l.inter || l.gu.len() < 2 * l.inter * hsz || l.down.len() < hsz * l.inter || l.iln.len() < hsz || l.pln.len() < hsz {
+        let [qkv_len, wo_len, gu_len, down_len] = l.dev.as_ref().map_or_else(
+            || match &l.attn {
+                WgAttn::Full(a) => [a.wqkv.len(), a.wo.len(), l.gu.len(), l.down.len()],
+                WgAttn::Gdn(_) => [0, 0, l.gu.len(), l.down.len()],
+            },
+            |d| d.lens,
+        );
+        if l.inter % 4 != 0 || l.gain.len() < l.inter || gu_len < 2 * l.inter * hsz || down_len < hsz * l.inter || l.iln.len() < hsz || l.pln.len() < hsz {
             return None;
         }
         match &l.attn {
@@ -1037,8 +1088,8 @@ pub fn phase_a(st: &WgStep) -> Option<WgOut> {
                     || a.nkv == 0
                     || a.nh % a.nkv != 0
                     || (a.nh * a.hd) % 4 != 0
-                    || a.wqkv.len() < fused * hsz
-                    || a.wo.len() < hsz * a.nh * a.hd
+                    || qkv_len < fused * hsz
+                    || wo_len < hsz * a.nh * a.hd
                     || a.rope.len() < t * a.half * 2
                     || a.q_norm.is_some_and(|w| w.len() < a.hd)
                     || a.k_norm.is_some_and(|w| w.len() < a.hd)
@@ -1213,8 +1264,8 @@ fn run(st: &WgStep, c: &Ctx, s: &mut State, nt_p: &wgpu::ComputePipeline, nn_p: 
         let both = if st.grad { s.buf(c, &format!("both{li}"), n * 2 * inter) } else { s.buf(c, "both", n * 2 * inter) };
         e.add(pp, &h, &ao, &h1, n * hsz);
         e.rms(pp, &h1, &pln, &nrm, &inv2, n, hsz, st.eps, st.gemma);
-        let wgu = bake_weight(c, l.gu, "bake-gu");
-        let wdn = bake_weight(c, l.down, "bake-dn");
+        let wgu = l.dev.as_ref().map_or_else(|| bake_weight(c, l.gu, "bake-gu"), |d| d.gu.clone());
+        let wdn = l.dev.as_ref().map_or_else(|| bake_weight(c, l.down, "bake-dn"), |d| d.down.clone());
         e.gemm(nt_p, &wgu, &nrm, &both, n, hsz, 2 * inter);
         let (grid, stride) = Enc::elem_grid(n * inter);
         let ug = e.uni(&[inter as u32, (n * inter) as u32, 1u32, stride]);
@@ -1291,8 +1342,8 @@ fn run(st: &WgStep, c: &Ctx, s: &mut State, nt_p: &wgpu::ComputePipeline, nn_p: 
         e.rms_bwd(pp, &h, &fnw, &finv, &dhn, &dh, n, hsz, st.gemma, false);
         for (li, l) in st.layers.iter().enumerate().rev() {
             let inter = l.inter;
-            let wgu = bake_weight(c, l.gu, "bake-gu");
-            let wdn = bake_weight(c, l.down, "bake-dn");
+            let wgu = l.dev.as_ref().map_or_else(|| bake_weight(c, l.gu, "bake-gu"), |d| d.gu.clone());
+            let wdn = l.dev.as_ref().map_or_else(|| bake_weight(c, l.down, "bake-dn"), |d| d.down.clone());
             let pln = const_buf(c, bytemuck::cast_slice(&l.pln[..hsz]));
             let (h1, inv2, both) = (s.buf(c, &format!("h1_{li}"), n * hsz), s.buf(c, &format!("inv2_{li}"), n), s.buf(c, &format!("both{li}"), n * 2 * inter));
             let dm = s.buf(c, &format!("dm{li}"), inter);
@@ -1339,8 +1390,8 @@ fn run(st: &WgStep, c: &Ctx, s: &mut State, nt_p: &wgpu::ComputePipeline, nn_p: 
                     let fused = qrows + 2 * kvdim;
                     let p = if keep { full_planes(c, s, st, li, a, &format!("{li}")) } else { full_fwd(&mut e, s, st, li, a, nt_p, &nrm, None, "") };
                     prof.mark(&mut e, "bwd.attn.recompute");
-                    let wq = bake_weight(c, a.wqkv, "bake-wqkv");
-                    let wo = bake_weight(c, a.wo, "bake-wo");
+                    let wq = l.dev.as_ref().map_or_else(|| bake_weight(c, a.wqkv, "bake-wqkv"), |d| d.wqkv.clone());
+                    let wo = l.dev.as_ref().map_or_else(|| bake_weight(c, a.wo, "bake-wo"), |d| d.wo.clone());
                     let dao = s.buf(c, "dao", n * qdim);
                     let dgt = s.buf(c, "dgate", n * qdim);
                     let (dq, dk, dv) = (s.buf(c, "dq", n * qdim), s.buf(c, "dk", n * kvdim), s.buf(c, "dv", n * kvdim));
@@ -1531,6 +1582,95 @@ mod tests {
             eprintln!("{} nb {nb} cols {cols} rows {rows}: split {:?} | rel. error whole K {:.3e}, split {:.3e}", if nn { "NN" } else { "NT" }, split_k(tiles, cols), errs[0], errs[1]);
             assert!(errs[0] < 1e-5 && errs[1] < 1e-5, "{errs:?}");
             assert!(errs[1] <= errs[0] * 1.05, "split-K less accurate than whole K: {errs:?}");
+        }
+    }
+
+    /// Apple's 8×8 f32 simdgroup GEMMs (`gemm_nt_coop8`, `gemm_nn_coop8`)
+    /// against an f64 reference on sampled rows, edge shapes included, and
+    /// their time beside the plain-f32 tile kernels on the bake's shapes
+    /// (`CMF_GPU=wgpu`, macOS; run with --release --nocapture).
+    #[test]
+    fn coop8_gemm_matches_f64_and_times() {
+        if std::env::var("CMF_GPU").is_err() {
+            eprintln!("no backend requested — skip");
+            return;
+        }
+        let Some(c) = ctx() else {
+            eprintln!("no wgpu device — skip");
+            return;
+        };
+        let (Some(nt8), Some(nn8)) = (c.gemm_nt_coop8.as_ref(), c.gemm_nn_coop8.as_ref()) else {
+            eprintln!("no 8×8 simdgroup matrices — skip");
+            return;
+        };
+        let pp: &'static super::Pipes = Box::leak(Box::new(build_pipes(c)));
+        // The GPU may be shared with other jobs: rounds interleave the
+        // kernels and each keeps its best round.
+        let (reps, rounds) = (5usize, 5usize);
+        for &(nn, nb, cols, rows) in &[
+            (false, 100usize, 1028usize, 260usize),
+            (true, 100, 1028, 262),
+            (false, 96, 2048, 12288),
+            (true, 96, 6144, 2048),
+            (true, 96, 12288, 2048),
+            (false, 96, 2048, 2560),
+            (false, 3072, 2048, 12288),
+            (true, 3072, 6144, 2048),
+        ] {
+            let x = synth(nb * cols, 1);
+            let w = synth(cols * rows, 2);
+            let sample: Vec<usize> = (0..nb).step_by((nb / 7).max(1)).chain([nb - 1]).collect();
+            let mut r64 = vec![0f64; sample.len() * rows];
+            for (si, &m) in sample.iter().enumerate() {
+                for k in 0..cols {
+                    let xv = x[m * cols + k] as f64;
+                    for q in 0..rows {
+                        let wv = if nn { w[k * rows + q] } else { w[q * cols + k] } as f64;
+                        r64[si * rows + q] += xv * wv;
+                    }
+                }
+            }
+            let (xb, wb, yb) = (storage(c, nb * cols, "t"), storage(c, cols * rows, "t"), storage(c, nb * rows, "t"));
+            c.queue.write_buffer(&xb, 0, bytemuck::cast_slice(&x));
+            c.queue.write_buffer(&wb, 0, bytemuck::cast_slice(&w));
+            let f32t = if nn { &c.gemm_nn_f32t } else { &c.gemm_nt_f32t };
+            let kernels = [("f32t", f32t, true), ("coop8", if nn { nn8 } else { nt8 }, false)];
+            let run = |pipe: &wgpu::ComputePipeline, split: bool, n: usize| {
+                let mut e = Enc { c, enc: new_enc(c), pp, part: storage(c, SPLIT_FLOATS, "t"), split };
+                for _ in 0..n {
+                    e.gemm(pipe, &wb, &xb, &yb, nb, cols, rows);
+                }
+                e.submit_now();
+                c.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            };
+            let mut best = [f64::INFINITY; 2];
+            for _ in 0..rounds {
+                for (ki, &(_, pipe, split)) in kernels.iter().enumerate() {
+                    run(pipe, split, 1);
+                    let t0 = std::time::Instant::now();
+                    run(pipe, split, reps);
+                    best[ki] = best[ki].min(t0.elapsed().as_secs_f64() * 1e3 / reps as f64);
+                }
+            }
+            let mut line = format!("{} nb {nb:5} K {cols:5} N {rows:5}:", if nn { "NN" } else { "NT" });
+            for (ki, &(label, pipe, split)) in kernels.iter().enumerate() {
+                run(pipe, split, 1);
+                let y = read(c, &yb, nb * rows);
+                let (mut num, mut den) = (0f64, 0f64);
+                for (si, &m) in sample.iter().enumerate() {
+                    for q in 0..rows {
+                        let (a, r) = (y[m * rows + q] as f64, r64[si * rows + q]);
+                        num += (a - r) * (a - r);
+                        den += r * r;
+                    }
+                }
+                let err = (num / den).sqrt();
+                let ms = best[ki];
+                let tf = 2.0 * (nb * cols * rows) as f64 / (ms * 1e-3) / 1e12;
+                line += &format!(" | {label} {ms:7.2} ms {tf:5.2} TF err {err:.1e}");
+                assert!(err < 1e-5, "{label}: rel. error {err:.3e}");
+            }
+            eprintln!("{line}");
         }
     }
 
