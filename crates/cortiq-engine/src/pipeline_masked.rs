@@ -27,10 +27,43 @@ impl SetMask<'_> {
     }
 }
 
-fn rms_rows(x: &[f32], w: &[f32], eps: f64, style: NormStyle, out: &mut [f32]) {
+/// The contiguous runs `(start, len)` of `group` when every group id is
+/// one run, else None.
+fn group_runs(group: &[i32]) -> Option<Vec<(usize, usize)>> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut ids: Vec<i32> = Vec::new();
+    for (i, &g) in group.iter().enumerate() {
+        match runs.last_mut() {
+            Some(r) if ids.last() == Some(&g) => r.1 += 1,
+            _ => {
+                if ids.contains(&g) {
+                    return None;
+                }
+                ids.push(g);
+                runs.push((i, 1));
+            }
+        }
+    }
+    Some(runs)
+}
+
+/// RMSNorm of every row of `x` into `out`, rows over the pool (each row
+/// as on one thread).
+fn rms_rows(x: &[f32], w: &[f32], eps: f64, style: NormStyle, out: &mut [f32], pool: Option<&crate::pool::Pool>) {
     let d = w.len();
-    for (src, dst) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
-        inference::rms_norm_into(src, w, eps, style, dst);
+    let rows = x.len() / d.max(1);
+    assert!(out.len() >= rows * d, "rms_rows: output shorter than the input");
+    let dst = crate::pool::SendMut::new(out.as_mut_ptr());
+    let f = |lo: usize, hi: usize| {
+        for r in lo..hi {
+            // SAFETY: disjoint rows per worker.
+            let o = unsafe { std::slice::from_raw_parts_mut(dst.at(r * d), d) };
+            inference::rms_norm_into(&x[r * d..(r + 1) * d], w, eps, style, o);
+        }
+    };
+    match pool {
+        Some(p) if rows >= 16 => p.run_rows(rows, &f),
+        _ => f(0, rows),
     }
 }
 
@@ -87,7 +120,7 @@ impl Pipeline {
         for li in 0..self.num_layers {
             let t_mix = std::time::Instant::now();
             let lw = &self.weights.layers[self.phys_layer(li)];
-            rms_rows(&h, &lw.input_norm, eps, style, &mut normed);
+            rms_rows(&h, &lw.input_norm, eps, style, &mut normed, pool);
             let mut mixed = match &lw.attn {
                 AttnKind::ShortConv(w) => {
                     let cfg = self
@@ -119,19 +152,19 @@ impl Pipeline {
             let t_ffn = std::time::Instant::now();
             if let Some(w) = &lw.attn_out_norm {
                 let raw = mixed.clone();
-                rms_rows(&raw, w, eps, style, &mut mixed);
+                rms_rows(&raw, w, eps, style, &mut mixed, pool);
             }
             for (a, b) in h.iter_mut().zip(&mixed) {
                 *a += *b;
             }
-            rms_rows(&h, &lw.post_norm, eps, style, &mut normed);
+            rms_rows(&h, &lw.post_norm, eps, style, &mut normed, pool);
             let FfnKind::Dense(d) = &lw.ffn else {
                 return Err(format!("layer {li}: the masked forward runs dense FFNs only"));
             };
             let mut ffn = dense_ffn_batch(d, &normed, t, pool, None);
             if let Some(w) = &lw.ffn_out_norm {
                 let raw = ffn.clone();
-                rms_rows(&raw, w, eps, style, &mut ffn);
+                rms_rows(&raw, w, eps, style, &mut ffn, pool);
             }
             for (a, b) in h.iter_mut().zip(&ffn) {
                 *a += *b;
@@ -146,7 +179,7 @@ impl Pipeline {
                 spent[2] * 1e3
             );
         }
-        rms_rows(&h, &self.weights.final_norm, eps, style, &mut normed);
+        rms_rows(&h, &self.weights.final_norm, eps, style, &mut normed, pool);
         Ok(normed)
     }
 
@@ -312,24 +345,119 @@ impl Pipeline {
         wq.matmat(x, t, &mut q, pool);
         wk.matmat(x, t, &mut k, pool);
         wv.matmat(x, t, &mut v, pool);
-        let mut tmp = vec![0f32; hd];
-        for (buf, norm, heads) in [(&mut q, q_norm, nh), (&mut k, k_norm, nkv)] {
-            for pos in 0..t {
-                for hh in 0..heads {
-                    let head = &mut buf[(pos * heads + hh) * hd..(pos * heads + hh + 1) * hd];
-                    if let Some(w) = norm {
-                        inference::rms_norm_into(head, w, self.rms_eps, self.norm_style, &mut tmp);
-                        head.copy_from_slice(&tmp);
-                    }
-                    crate::attention::rope_rotate_scaled(&mut head[..rd], pos, &inv, rope_scale);
-                }
+        // The per-head norms and RoPE, rows over the pool, the angles once
+        // a layer: `rope_rotate_scaled` took a `sin_cos` per element of
+        // every head, ten million a step of OmniVoice's 242 rows, on one
+        // thread. The same angles and products: bit-identical.
+        let half = inv.len();
+        let mut ang = vec![(0f32, 0f32); t * half];
+        for (pos, row) in ang.chunks_exact_mut(half.max(1)).enumerate() {
+            for (a, &freq) in row.iter_mut().zip(inv.iter()) {
+                *a = (pos as f32 * freq).sin_cos();
             }
         }
-        // One head at a time: scores [T, T] through the host GEMM, the
-        // layer's mask, a row softmax, then P·V.
+        {
+            let (eps, style) = (self.rms_eps, self.norm_style);
+            let (qp, kp) = (crate::pool::SendMut::new(q.as_mut_ptr()), crate::pool::SendMut::new(k.as_mut_ptr()));
+            let fix = |lo: usize, hi: usize| {
+                let mut tmp = vec![0f32; hd];
+                for pos in lo..hi {
+                    let a = &ang[pos * half..(pos + 1) * half];
+                    for (p, norm, width) in [(qp, q_norm, qd), (kp, k_norm, kvd)] {
+                        // SAFETY: disjoint rows per worker.
+                        let row = unsafe { std::slice::from_raw_parts_mut(p.at(pos * width), width) };
+                        for head in row.chunks_exact_mut(hd) {
+                            if let Some(w) = norm {
+                                inference::rms_norm_into(head, w, eps, style, &mut tmp);
+                                head.copy_from_slice(&tmp);
+                            }
+                            for (i, &(sin, cos)) in a.iter().enumerate() {
+                                let (x0, x1) = (head[i], head[i + half]);
+                                head[i] = (x0 * cos - x1 * sin) * rope_scale;
+                                head[i + half] = (x0 * sin + x1 * cos) * rope_scale;
+                            }
+                        }
+                    }
+                }
+            };
+            match pool {
+                Some(p) => p.run_rows(t, &fix),
+                None => fix(0, t),
+            }
+        }
         let group = nh / nkv;
         let scale = self.attn_scale;
         let mut out = vec![0f32; t * qd];
+        // No state and every question one contiguous run (OmniVoice's
+        // conditional and unconditional rows): a full-attention layer is
+        // block-diagonal, so each (head, run) is its own small attention —
+        // the masked half of a [T, T] score matrix is never computed, and
+        // the blocks spread over the pool instead of splitting a 242-row
+        // GEMM in two.
+        let runs = if window.is_none() && mask.state == 0 { group_runs(mask.group) } else { None };
+        if let Some(runs) = runs {
+            let op = crate::pool::SendMut::new(out.as_mut_ptr());
+            let (qs, ks, vs) = (q.as_slice(), k.as_slice(), v.as_slice());
+            let task = |ti: usize| {
+                let (hh, (s0, len)) = (ti / runs.len(), runs[ti % runs.len()]);
+                let g = hh / group;
+                let mut sc = vec![0f32; len * len];
+                // SAFETY: the strides stay inside q, k (rows s0..s0+len,
+                // this head's columns) and sc.
+                unsafe {
+                    crate::host_gemm::sgemm_strided(
+                        len,
+                        hd,
+                        len,
+                        scale,
+                        qs.as_ptr().add(s0 * qd + hh * hd),
+                        qd as isize,
+                        1,
+                        ks.as_ptr().add(s0 * kvd + g * hd),
+                        1,
+                        kvd as isize,
+                        sc.as_mut_ptr(),
+                        len as isize,
+                        1,
+                    )
+                };
+                for row in sc.chunks_exact_mut(len) {
+                    let mx = row.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
+                    let mut sum = 0f32;
+                    for s in row.iter_mut() {
+                        *s = (*s - mx).exp();
+                        sum += *s;
+                    }
+                    let inv_sum = 1.0 / sum;
+                    for s in row.iter_mut() {
+                        *s *= inv_sum;
+                    }
+                }
+                // SAFETY: rows s0..s0+len and head hh's columns of `out`
+                // belong to this task alone; v's strides stay inside it.
+                unsafe {
+                    crate::host_gemm::sgemm_strided(
+                        len,
+                        len,
+                        hd,
+                        1.0,
+                        sc.as_ptr(),
+                        len as isize,
+                        1,
+                        vs.as_ptr().add(s0 * kvd + g * hd),
+                        kvd as isize,
+                        1,
+                        op.at(s0 * qd + hh * hd),
+                        qd as isize,
+                        1,
+                    )
+                };
+            };
+            crate::host_gemm::run_tasks(pool, nh * runs.len(), &task);
+            return self.masked_attention_gate(x, t, gate, hd, out);
+        }
+        // One head at a time: scores [T, T] through the host GEMM, the
+        // layer's mask, a row softmax, then P·V.
         let mut qh = vec![0f32; t * hd];
         let mut kh = vec![0f32; t * hd];
         let mut vt = vec![0f32; hd * t];
@@ -387,6 +515,21 @@ impl Pipeline {
                 }
             }
         }
+        self.masked_attention_gate(x, t, gate, hd, out)
+    }
+
+    /// The per-head output gate of [`Self::masked_attention`], when the
+    /// layer has one.
+    fn masked_attention_gate(
+        &self,
+        x: &[f32],
+        t: usize,
+        gate: &Option<(QTensor, bool)>,
+        hd: usize,
+        mut out: Vec<f32>,
+    ) -> Result<Vec<f32>, String> {
+        let pool = self.pool.as_deref();
+        let qd = out.len() / t.max(1);
         if let Some((g, per_head)) = gate {
             let mut raw = vec![0f32; t * g.rows()];
             g.matmat(x, t, &mut raw, pool);

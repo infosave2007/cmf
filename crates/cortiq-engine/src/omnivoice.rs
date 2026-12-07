@@ -703,6 +703,48 @@ fn log_softmax(x: &[f32], out: &mut [f32]) {
     }
 }
 
+/// The classifier-free-guided log-probabilities of cell (codebook `c`,
+/// frame `t`) in `lp` (`log_softmax(c + g·(c − u))`, the mask code out),
+/// and their best value and code. `logits` holds the conditional frames,
+/// then the unconditional ones, `vv` (books · v) wide.
+#[allow(clippy::too_many_arguments)]
+fn guided_best(
+    logits: &[f32],
+    c: usize,
+    t: usize,
+    t_len: usize,
+    vv: usize,
+    v: usize,
+    mask_id: u32,
+    guidance: f32,
+    c_lp: &mut [f32],
+    u_lp: &mut [f32],
+    comb: &mut [f32],
+    lp: &mut [f32],
+) -> (f32, usize) {
+    let cl = &logits[t * vv + c * v..t * vv + (c + 1) * v];
+    let ul = &logits[(t_len + t) * vv + c * v..(t_len + t) * vv + (c + 1) * v];
+    if guidance != 0.0 {
+        log_softmax(cl, c_lp);
+        log_softmax(ul, u_lp);
+        for i in 0..v {
+            comb[i] = c_lp[i] + guidance * (c_lp[i] - u_lp[i]);
+        }
+        log_softmax(comb, lp);
+    } else {
+        log_softmax(cl, lp);
+    }
+    lp[mask_id as usize] = f32::NEG_INFINITY;
+    let (mut best, mut bi) = (f32::NEG_INFINITY, 0usize);
+    for (i, &x) in lp.iter().enumerate() {
+        if x > best {
+            best = x;
+            bi = i;
+        }
+    }
+    (best, bi)
+}
+
 fn gumbel(rng: &mut SplitMix64) -> f32 {
     let u = rng.next_f32();
     -(-(u + 1e-10).ln() + 1e-10).ln()
@@ -881,14 +923,18 @@ pub fn generate_prompt(
             continue;
         }
         let t_fwd = std::time::Instant::now();
-        let (hidden, _) = pipeline.forward_masked_head(&rows, &SetMask { state: 0, group: &group }, &[])?;
+        // f32 GEMMs for the q8 projections on the host (`float_gemm_scope`):
+        // a step is 242-odd rows deep, a GEMM, not a decode.
+        let (hidden, _) = crate::qtensor::float_gemm_scope(|| {
+            pipeline.forward_masked_head(&rows, &SetMask { state: 0, group: &group }, &[])
+        })?;
         let ms_fwd = t_fwd.elapsed().as_secs_f64() * 1e3;
         let t_head = std::time::Instant::now();
         let x: Vec<f32> = head_rows.iter().flat_map(|&r| hidden[r * h..(r + 1) * h].iter().copied()).collect();
         let nr = head_rows.len();
         let mut logits = vec![0f32; nr * books * v];
         if !crate::gpu::gemm_nt_f32(&x, &heads, &mut logits, nr, h, books * v) {
-            crate::fcd_ops::gemm_nt(&x, &heads, &mut logits, nr, h, books * v, pool);
+            crate::host_gemm::gemm_nt_auto(&x, &heads, &mut logits, nr, h, books * v, pool);
         }
         let ms_head = t_head.elapsed().as_secs_f64() * 1e3;
         if logits.len() < 2 * t_len * vv {
@@ -902,31 +948,43 @@ pub fn generate_prompt(
         }
         let mut pred = vec![0u32; books * t_len];
         let mut score = vec![f32::NEG_INFINITY; books * t_len];
+        // The guided log-probabilities of a cell (codebook, frame) depend on
+        // no draw: with codes by argmax, every masked cell's best code and
+        // value over the pool first (three log-softmaxes of 1025 a cell,
+        // 864 cells at the start, took one thread tens of milliseconds a
+        // step); the draws below keep the reference's order. Bit-identical.
+        let pre_best = gc.class_temperature <= 0.0;
+        let mut bests = vec![(f32::NEG_INFINITY, 0usize); if pre_best { books * t_len } else { 0 }];
+        if pre_best {
+            let cells: Vec<usize> = (0..books * t_len).filter(|&i| tokens[i / t_len][i % t_len] == cfg.mask_id).collect();
+            let bp = crate::pool::SendMutT::new(bests.as_mut_ptr());
+            let logits = &logits;
+            let f = |lo: usize, hi: usize| {
+                let mut buf = vec![0f32; 4 * v];
+                let (c_lp, rest) = buf.split_at_mut(v);
+                let (u_lp, rest) = rest.split_at_mut(v);
+                let (comb, lp) = rest.split_at_mut(v);
+                for &i in &cells[lo..hi] {
+                    let r = guided_best(logits, i / t_len, i % t_len, t_len, vv, v, cfg.mask_id, gc.guidance, c_lp, u_lp, comb, lp);
+                    // SAFETY: each cell is written by one worker.
+                    unsafe { *bp.at(i) = r };
+                }
+            };
+            match pool {
+                Some(p) => p.run_rows(cells.len(), &f),
+                None => f(0, cells.len()),
+            }
+        }
         for c in 0..books {
             for t in 0..t_len {
                 if tokens[c][t] != cfg.mask_id {
                     continue;
                 }
-                let cl = &logits[t * vv + c * v..t * vv + (c + 1) * v];
-                let ul = &logits[(t_len + t) * vv + c * v..(t_len + t) * vv + (c + 1) * v];
-                if gc.guidance != 0.0 {
-                    log_softmax(cl, &mut c_lp);
-                    log_softmax(ul, &mut u_lp);
-                    for i in 0..v {
-                        comb[i] = c_lp[i] + gc.guidance * (c_lp[i] - u_lp[i]);
-                    }
-                    log_softmax(&comb, &mut lp);
+                let (best, bi) = if pre_best {
+                    bests[c * t_len + t]
                 } else {
-                    log_softmax(cl, &mut lp);
-                }
-                lp[cfg.mask_id as usize] = f32::NEG_INFINITY;
-                let (mut best, mut bi) = (f32::NEG_INFINITY, 0usize);
-                for (i, &x) in lp.iter().enumerate() {
-                    if x > best {
-                        best = x;
-                        bi = i;
-                    }
-                }
+                    guided_best(&logits, c, t, t_len, vv, v, cfg.mask_id, gc.guidance, &mut c_lp, &mut u_lp, &mut comb, &mut lp)
+                };
                 let id = if gc.class_temperature > 0.0 {
                     // `_filter_top_k` (10 %) then a Gumbel draw
                     let keep = (0.1 * v as f64).ceil() as usize;
@@ -994,9 +1052,9 @@ impl Unit {
     fn apply(&self, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
         let mut h = x.to_vec();
         self.s1.apply_pool(&mut h, n, pool);
-        let mut h = self.c1.apply(&h, n, pool);
+        let mut h = self.c1.apply_gemm(&h, n, pool);
         self.s2.apply_pool(&mut h, n, pool);
-        let mut r = self.c2.apply(&h, n, pool);
+        let mut r = self.c2.apply_gemm(&h, n, pool);
         for (a, &b) in r.iter_mut().zip(x) {
             *a += b;
         }
@@ -1095,7 +1153,7 @@ impl Codec {
                 e[t * dim..(t + 1) * dim].copy_from_slice(&self.embed[c][id * dim..(id + 1) * dim]);
             }
             let mut y = vec![0f32; frames * hd];
-            crate::fcd_ops::gemm_nt(&e, &self.proj[c].0, &mut y, frames, dim, hd, pool);
+            crate::host_gemm::gemm_nt_auto(&e, &self.proj[c].0, &mut y, frames, dim, hd, pool);
             for (row, qr) in y.chunks_exact(hd).zip(q.chunks_exact_mut(hd)) {
                 for ((a, &b), &bias) in qr.iter_mut().zip(row).zip(&self.proj[c].1) {
                     *a += b + bias;
@@ -1104,7 +1162,7 @@ impl Codec {
         }
         let ac = self.acoustic;
         let mut z = vec![0f32; frames * ac];
-        crate::fcd_ops::gemm_nt(&q, &self.fc2.0, &mut z, frames, hd, ac, pool);
+        crate::host_gemm::gemm_nt_auto(&q, &self.fc2.0, &mut z, frames, hd, ac, pool);
         // [frames, ac] + bias → channel-major [ac, frames]
         let mut x = vec![0f32; ac * frames];
         for t in 0..frames {
@@ -1114,7 +1172,7 @@ impl Codec {
         }
         let prof = prof_on();
         let t = std::time::Instant::now();
-        let mut h = self.conv1.apply(&x, frames, pool);
+        let mut h = self.conv1.apply_gemm(&x, frames, pool);
         let mut n = frames;
         let mut last = t.elapsed().as_secs_f64();
         if prof {
@@ -1135,7 +1193,7 @@ impl Codec {
             last = now;
         }
         self.snake.apply_pool(&mut h, n, pool);
-        let y = self.conv2.apply(&h, n, pool);
+        let y = self.conv2.apply_gemm(&h, n, pool);
         if prof {
             eprintln!("[ov codec] conv2: {:.3} s, total {:.3} s", t.elapsed().as_secs_f64() - last, t.elapsed().as_secs_f64());
         }
@@ -1204,7 +1262,7 @@ impl SConv {
                     }
                 }
                 let mut yt = vec![0f32; m * go];
-                crate::fcd_ops::gemm_nt(&col, wg, &mut yt, m, kk, go, pool);
+                crate::host_gemm::gemm_nt_auto(&col, wg, &mut yt, m, kk, go, pool);
                 for o in 0..go {
                     let bias = self.b.as_ref().map_or(0.0, |b| b[g * go + o]);
                     let dst = &mut y[(g * go + o) * n_out + t0..(g * go + o) * n_out + t0 + m];
@@ -1406,7 +1464,7 @@ impl Hubert {
                 let pick = |x: &[f32]| -> Vec<f32> { (0..n).flat_map(|t| x[t * hs + hh * hd..t * hs + (hh + 1) * hd].to_vec()).collect() };
                 let (qh, kh, vh) = (pick(&q), pick(&k), pick(&v));
                 let mut sc = vec![0f32; n * n];
-                crate::fcd_ops::gemm_nt(&qh, &kh, &mut sc, n, hd, n, pool);
+                crate::host_gemm::gemm_nt_auto(&qh, &kh, &mut sc, n, hd, n, pool);
                 for row in sc.chunks_exact_mut(n) {
                     let m = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b * scale));
                     let mut s = 0f64;
@@ -1418,7 +1476,7 @@ impl Hubert {
                     row.iter_mut().for_each(|x| *x *= inv);
                 }
                 let mut oh = vec![0f32; n * hd];
-                crate::fcd_ops::gemm_nt(&sc, &transpose(&vh, n, hd), &mut oh, n, n, hd, pool);
+                crate::host_gemm::gemm_nt_auto(&sc, &transpose(&vh, n, hd), &mut oh, n, n, hd, pool);
                 for t in 0..n {
                     att[t * hs + hh * hd..t * hs + (hh + 1) * hd].copy_from_slice(&oh[t * hd..(t + 1) * hd]);
                 }
@@ -1662,7 +1720,7 @@ impl Encoder {
             let xi = pin.apply(&resid, ns, pool); // [ns, dim]
             let rows = norms.len();
             let mut dots = vec![0f32; ns * rows];
-            crate::fcd_ops::gemm_nt(&xi, emb, &mut dots, ns, self.dim, rows, pool);
+            crate::host_gemm::gemm_nt_auto(&xi, emb, &mut dots, ns, self.dim, rows, pool);
             let mut ids = Vec::with_capacity(ns);
             let mut q = vec![0f32; ns * self.dim];
             for t in 0..ns {

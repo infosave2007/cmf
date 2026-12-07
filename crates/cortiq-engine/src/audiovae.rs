@@ -115,6 +115,82 @@ impl Conv1d {
         })
     }
 
+    /// [`Self::apply`] with a host arm that is a GEMM (OmniVoice's codec):
+    /// the device arm of `apply` while a device is up; on the host, time in
+    /// tiles over the pool, each task building its tile's im2col columns
+    /// `[in_ch·k × tile]` and multiplying `W [out_ch × in_ch·k]` by them on
+    /// the packed kernels. The loop in `apply` reads `x` once per tap with
+    /// a bounds branch per product — the codec's residual units spent
+    /// seconds a clip there on a CPU.
+    pub(crate) fn apply_gemm(&self, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
+        if crate::gpu::enabled_here() || std::env::var("CMF_CONV_GEMM").as_deref() == Ok("0") {
+            return self.apply(x, n, pool);
+        }
+        let out_n = (n + 2 * self.pad).saturating_sub(self.dilation * (self.k - 1));
+        let (oc, kk) = (self.out_ch, self.in_ch * self.k);
+        let mut out = vec![0f32; oc * out_n];
+        if out_n == 0 || oc == 0 {
+            return out;
+        }
+        let th = pool.map_or(1, |p| p.n_workers() + 1);
+        // a column tile at most 1M floats; two tasks a thread
+        let max_tile = ((1usize << 20) / kk.max(1)).max(16);
+        let tile = out_n.div_ceil(2 * th).clamp(16, max_tile).min(out_n);
+        let tiles = out_n.div_ceil(tile);
+        // too few time tiles (a short clip's first stages): split the
+        // output channels too
+        let ob = if tiles >= 2 * th { oc } else { oc.div_ceil((2 * th).div_ceil(tiles)).next_multiple_of(8).min(oc) };
+        let obs = oc.div_ceil(ob);
+        let ptr = SendPtr(out.as_mut_ptr());
+        let task = |ti: usize| {
+            let (tt, oi) = (ti / obs, ti % obs);
+            let (t0, o0) = (tt * tile, oi * ob);
+            let (tl, on) = (tile.min(out_n - t0), ob.min(oc - o0));
+            let mut col = vec![0f32; kk * tl];
+            for (r, dst) in col.chunks_exact_mut(tl).enumerate() {
+                let (i, j) = (r / self.k, r % self.k);
+                let src = &x[i * n..(i + 1) * n];
+                // input index of output t: t + j·dilation − pad
+                let off = (j * self.dilation) as isize - self.pad as isize;
+                for (u, d) in dst.iter_mut().enumerate() {
+                    let p = (t0 + u) as isize + off;
+                    if p >= 0 && (p as usize) < n {
+                        *d = src[p as usize];
+                    }
+                }
+            }
+            let ptr = &ptr;
+            // SAFETY: rows o0..o0+on, columns t0..t0+tl of `out` are this
+            // task's alone; w and col hold the shapes the strides reach.
+            unsafe {
+                crate::host_gemm::sgemm_strided(
+                    on,
+                    kk,
+                    tl,
+                    1.0,
+                    self.w.as_ptr().add(o0 * kk),
+                    kk as isize,
+                    1,
+                    col.as_ptr(),
+                    tl as isize,
+                    1,
+                    ptr.0.add(o0 * out_n + t0),
+                    out_n as isize,
+                    1,
+                );
+                if let Some(b) = &self.b {
+                    for (o, &bo) in b.iter().enumerate().skip(o0).take(on) {
+                        for d in ptr.row(o * out_n + t0, tl) {
+                            *d += bo;
+                        }
+                    }
+                }
+            }
+        };
+        crate::host_gemm::run_tasks(pool, tiles * obs, &task);
+        out
+    }
+
     /// `x` is `[in_ch, n]`; the result is `[out_ch, n]` for the
     /// paddings used here (all `same`).
     pub(crate) fn apply(&self, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
@@ -411,7 +487,7 @@ impl ConvT1d {
             let r = span.min(n - t0);
             let (xs, ys) = (&xt[t0 * ic..(t0 + r) * ic], &mut y[t0 * m..(t0 + r) * m]);
             if !crate::gpu::gemm_nt_f32(xs, wt, ys, r, ic, m) {
-                crate::fcd_ops::gemm_nt(xs, wt, ys, r, ic, m, pool);
+                crate::host_gemm::gemm_nt_auto(xs, wt, ys, r, ic, m, pool);
             }
             t0 += r;
         }
@@ -1166,6 +1242,41 @@ mod tests {
             // a device's products are TF32-class
             let tol = if matches!(crate::gpu::backend_name().as_str(), "cuda" | "wgpu") { 2e-3 } else { 1e-5 };
             assert!(d < tol, "stride {s}: max |Δ| {d}");
+        }
+    }
+
+    /// The im2col GEMM arm of the convolution against its loop, with and
+    /// without a pool, over dilations, paddings and lengths that leave
+    /// partial tiles and a channel split.
+    #[test]
+    fn conv_gemm_matches_the_loop() {
+        let mut seed = 0x1234_5679u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32) - 0.5
+        };
+        let pool = Pool::new(3);
+        for &(ic, oc, k, dil, pad, n) in &[(16usize, 24usize, 7usize, 1usize, 3usize, 37usize), (8, 8, 7, 9, 27, 300), (32, 1, 7, 1, 3, 1000), (12, 40, 1, 1, 0, 5), (6, 9, 3, 2, 0, 50)] {
+            let c = Conv1d {
+                w: (0..oc * ic * k).map(|_| rnd()).collect(),
+                b: Some((0..oc).map(|_| rnd()).collect()),
+                out_ch: oc,
+                in_ch: ic,
+                k,
+                pad,
+                dilation: dil,
+            };
+            let x: Vec<f32> = (0..ic * n).map(|_| rnd()).collect();
+            let a = c.apply(&x, n, None);
+            for p in [None, Some(&pool)] {
+                let b = c.apply_gemm(&x, n, p);
+                assert_eq!(a.len(), b.len());
+                let d = a.iter().zip(&b).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+                let tol = if crate::gpu::enabled_here() { 2e-3 } else { 1e-5 };
+                assert!(d < tol, "ic {ic} oc {oc} k {k} dil {dil}: max |Δ| {d}");
+            }
         }
     }
 

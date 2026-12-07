@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.36] — 2026-12-07
+
+### Added
+- `CMF_EMBRYO_RING=f32|f16|q8|q8k_q4v`, read when the file loads, sets how the resident Metal graph of an Embryo
+  model keeps its bounded anchor rings: as codes and scales (q8: one scale a row; q4 values: one scale per 32)
+  instead of f32. On Embryo-340M the sequence state goes from 20.1 MB to 11.8 / 7.7 / 6.8 MB, with perplexity
+  32.971 → 32.972 / 32.984 / 32.985 and the same decode speed. The CPU rounds every inserted row to the same
+  values; CUDA and wgpu keep f32 rings. The default stays f32.
+
+### Performance
+- OmniVoice on a CPU without a GPU: on a 4-core AVX2 Xeon one sentence (4.5 s of speech) took 105.9 s (0.043× real
+  time) and now takes 45.2 s (0.100×); a 34-second text in three pieces went from 1268.9 s to 553.5 s.
+  - The Higgs decoder's convolutions run as matrix products (im2col tiles) instead of a scalar loop: 17.1 s → 1.1 s.
+  - The masked forward computes the RoPE angles once a layer and spreads the norms over the pool. When the groups
+    are contiguous runs, attention is block-diagonal: each head and group is its own small attention, and the
+    masked half of the scores is never computed.
+  - On x86 without AVX-512 VNNI, the step's 8-bit projections keep f32 activations, in a new AVX2 kernel (16 weight
+    rows dequantized into an L1 panel, a 6×16 output tile in registers) at about 80 % of a core's FMA peak.
+    `CMF_X86_SGEMM=0` keeps the int8 kernels; `CMF_CONV_GEMM=0` keeps the decoder's loop.
+  - The guided scores of all masked cells are computed over the pool, with the same draws.
+
+### Changed
+- OmniVoice on a CPU is closer to the float32 reference: at the first step the top-1 agreement of the conditional
+  logits went from 92.4 % to 95.8 % (en) and from 93.4 % to 96.3 % (ru), because the activations are no longer
+  rounded to 8 bits. The audio tokens therefore differ from 0.9.35's CPU output.
+
 ## [0.9.35] — 2026-12-06
 
 ### Added
