@@ -540,6 +540,7 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
         let (mut nll, mut tok, mut ok_tok, mut whole, mut asked) = (0f64, 0usize, 0usize, 0usize, 0usize);
         let ntag = tags.map_or(0, |t| t.names.len());
         let mut by_tag = vec![(0usize, 0usize); ntag];
+        let mut tag_nll = vec![(0f64, 0usize); ntag]; // per tag: summed NLL, tokens
         for (hi, &(ri, ids)) in held.iter().enumerate() {
             if let Some((_, next)) = held.get(hi + 1) {
                 pr.prefetch(next);
@@ -563,15 +564,26 @@ fn bake_loop(pr: &Prepared, chunks: &[Vec<u32>], held_n: usize, hy: &BakeHyper, 
                 && tag < ntag
             {
                 by_tag[tag].1 += groups.len();
+                tag_nll[tag].0 += n.iter().map(|&x| x as f64).sum::<f64>();
+                tag_nll[tag].1 += n.len();
                 by_tag[tag].0 += right;
             }
+        }
+        if let Some(t) = tags {
+            eprintln!("  [tags] {}", crate::skillbake::tag_ppl_line(&t.names, &tag_nll));
         }
         let per_tag: Vec<(String, f64, usize)> = tags
             .map(|t| t.names.iter().zip(&by_tag).filter(|(_, c)| c.1 > 0).map(|(nm, c)| (nm.clone(), c.0 as f64 / c.1 as f64, c.1)).collect())
             .unwrap_or_default();
         let micro = whole as f64 / asked.max(1) as f64;
         let mac = if per_tag.is_empty() { micro } else { per_tag.iter().map(|t| t.1).sum::<f64>() / per_tag.len() as f64 };
-        Ok(Q4Held { ppl: (nll / tok.max(1) as f64).exp(), token_accuracy: ok_tok as f64 / tok.max(1) as f64, whole_micro: micro, whole_macro: mac, per_tag, records: held.len(), tokens: tok })
+        // CMF_BAKE_BEST_TAG=<tag>: the held figure (and so the best step) is that tag's perplexity alone.
+        let best = std::env::var("CMF_BAKE_BEST_TAG").ok();
+        let ppl = match tags {
+            Some(t) => crate::skillbake::ranking_ppl(nll, tok, &t.names, &tag_nll, best.as_deref()),
+            None => (nll / tok.max(1) as f64).exp(),
+        };
+        Ok(Q4Held { ppl, token_accuracy: ok_tok as f64 / tok.max(1) as f64, whole_micro: micro, whole_macro: mac, per_tag, records: held.len(), tokens: tok })
     };
     let line = |h: &Q4Held| format!("PPL {:.3} | whole-answer macro {:.2}% micro {:.2}% | token {:.2}% ({} records, {} tokens)", h.ppl, h.whole_macro * 100.0, h.whole_micro * 100.0, h.token_accuracy * 100.0, h.records, h.tokens);
 

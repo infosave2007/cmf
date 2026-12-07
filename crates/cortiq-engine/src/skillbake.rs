@@ -757,6 +757,29 @@ pub struct HeldTags {
     pub of: Vec<usize>,
 }
 
+/// "<tag> PPL 12.345" per tag that scored tokens: `tag_nll` holds each
+/// tag's summed NLL and token count.
+pub(crate) fn tag_ppl_line(names: &[String], tag_nll: &[(f64, usize)]) -> String {
+    let parts: Vec<String> =
+        names.iter().zip(tag_nll).filter(|(_, c)| c.1 > 0).map(|(nm, c)| format!("{nm} PPL {:.3}", (c.0 / c.1 as f64).exp())).collect();
+    parts.join(" | ")
+}
+
+/// The held-out perplexity a bake ranks its steps by: the whole set's
+/// (`nll` over `n` tokens), or — `best` (`CMF_BAKE_BEST_TAG`) naming a tag
+/// that scored tokens — that tag's alone. A balance bake keeps the step
+/// where the model's own knowledge of one group is best, not the step
+/// where its training group is learned by heart.
+pub(crate) fn ranking_ppl(nll: f64, n: usize, names: &[String], tag_nll: &[(f64, usize)], best: Option<&str>) -> f64 {
+    if let Some(i) = best.and_then(|b| names.iter().position(|nm| nm == b))
+        && let Some(&(l, k)) = tag_nll.get(i)
+        && k > 0
+    {
+        return (l / k as f64).exp();
+    }
+    (nll / n.max(1) as f64).exp()
+}
+
 /// " | <tag> 61.0 (41)" per tag — the macro gate's ingredients.
 fn tag_line(score: &HeldScore) -> Option<String> {
     (!score.per_tag.is_empty()).then(|| {
@@ -872,7 +895,14 @@ impl Pass<'_> {
         if targets.is_empty() {
             return None;
         }
-        let mats: Vec<std::sync::Arc<crate::fcd::LayerMats>> = (0..nl).map(|li| fm.mats(li).ok()).collect::<Option<_>>()?;
+        let mats: Vec<std::sync::Arc<crate::fcd::LayerMats>> = if fm.freeze_on_gpu() {
+            // the projections live on the card; the host slices stay empty
+            static EMPTY: std::sync::OnceLock<std::sync::Arc<crate::fcd::LayerMats>> = std::sync::OnceLock::new();
+            let e = EMPTY.get_or_init(|| std::sync::Arc::new(crate::fcd::LayerMats { wqkv: Vec::new(), wo: Vec::new(), gu: Vec::new(), down: Vec::new() }));
+            vec![e.clone(); nl]
+        } else {
+            (0..nl).map(|li| fm.mats(li).ok()).collect::<Option<_>>()?
+        };
         let ffn: Vec<(LnFfn, Vec<f32>)> = (0..nl).map(|li| (self.wts(li, &mats[li]), self.gates(li))).collect();
         let scored = targets.len();
         let inv_n = 1.0 / scored as f64;
@@ -1938,7 +1968,9 @@ fn held_score_tagged(pass: &Pass, held: &[Vec<u32>], tags: Option<&HeldTags>) ->
             let len = held[i].len();
             let cap = (group_tokens / len.max(1)).clamp(1, GROUP_MAX);
             let mut j = i;
-            while j < held.len() && held[j].len() == len && j - i < cap {
+            while j < held.len() && held[j].len() == len && j - i < cap
+                && tags.is_none_or(|tg| tg.of.get(j) == tg.of.get(i))
+            {
                 j += 1;
             }
             v.push(&held[i..j]);
@@ -1947,6 +1979,7 @@ fn held_score_tagged(pass: &Pass, held: &[Vec<u32>], tags: Option<&HeldTags>) ->
         v
     };
     let mut per_tag: Vec<(usize, usize)> = vec![(0, 0); tags.map_or(0, |t| t.names.len())];
+    let mut tag_nll: Vec<(f64, usize)> = vec![(0.0, 0); tags.map_or(0, |t| t.names.len())];
     let mut credit = |at: usize, part: &FocusStats| {
         if let Some(tg) = tags {
             for (j, &(q, ok)) in part.seq.iter().enumerate() {
@@ -1967,6 +2000,10 @@ fn held_score_tagged(pass: &Pass, held: &[Vec<u32>], tags: Option<&HeldTags>) ->
             nll += l;
             n += k;
             credit(at, &part);
+            if let Some(&ti) = tags.and_then(|tg| tg.of.get(at)) {
+                tag_nll[ti].0 += l;
+                tag_nll[ti].1 += k;
+            }
             stats.merge(&part);
         } else {
             for (j, c) in group.iter().enumerate() {
@@ -1975,6 +2012,10 @@ fn held_score_tagged(pass: &Pass, held: &[Vec<u32>], tags: Option<&HeldTags>) ->
                 nll += l;
                 n += k;
                 credit(at + j, &part);
+                if let Some(&ti) = tags.and_then(|tg| tg.of.get(at + j)) {
+                    tag_nll[ti].0 += l;
+                    tag_nll[ti].1 += k;
+                }
                 stats.merge(&part);
             }
         }
@@ -1994,8 +2035,13 @@ fn held_score_tagged(pass: &Pass, held: &[Vec<u32>], tags: Option<&HeldTags>) ->
             tagged = tg.names.iter().cloned().zip(per_tag).map(|(name, (q, ok))| (name, q, ok)).collect();
         }
     }
+    let mut ppl = (nll / n.max(1) as f64).exp();
+    if let Some(tg) = tags {
+        eprintln!("  [tags] {}", tag_ppl_line(&tg.names, &tag_nll));
+        ppl = ranking_ppl(nll, n, &tg.names, &tag_nll, std::env::var("CMF_BAKE_BEST_TAG").ok().as_deref());
+    }
     HeldScore {
-        ppl: (nll / n.max(1) as f64).exp(),
+        ppl,
         accuracy,
         balanced_accuracy: stats.balanced_accuracy(),
         token_accuracy,
@@ -3407,6 +3453,37 @@ fn keep_masks(logits: &[Vec<f32>], tau: f32, align: usize, uniform: bool) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranking_ppl_takes_the_named_tag_alone() {
+        let names: Vec<String> = ["S", "A", "F"].iter().map(|s| s.to_string()).collect();
+        // S learned by heart, A (base knowledge) and F (fresh) still high
+        let tag_nll = [(10.0 * 0.5f64.ln().abs(), 10usize), (20.0 * 3.0f64.ln(), 20), (0.0, 0)];
+        let (nll, n) = (tag_nll[0].0 + tag_nll[1].0, 30usize);
+        let whole = (nll / n as f64).exp();
+        assert!((ranking_ppl(nll, n, &names, &tag_nll, None) - whole).abs() < 1e-12);
+        assert!((ranking_ppl(nll, n, &names, &tag_nll, Some("A")) - 3.0).abs() < 1e-12);
+        assert!((ranking_ppl(nll, n, &names, &tag_nll, Some("S")) - 2.0).abs() < 1e-12);
+        // an unknown tag, or one without tokens, ranks by the whole set
+        assert!((ranking_ppl(nll, n, &names, &tag_nll, Some("X")) - whole).abs() < 1e-12);
+        assert!((ranking_ppl(nll, n, &names, &tag_nll, Some("F")) - whole).abs() < 1e-12);
+        // the best step by A differs from the best step by the whole set
+        let steps = [
+            (vec![(10.0 * 2.0f64.ln(), 10usize), (20.0 * 4.0f64.ln(), 20), (0.0, 0)], "early"),
+            (vec![(10.0 * 1.01f64.ln(), 10), (20.0 * 5.0f64.ln(), 20), (0.0, 0)], "late"),
+        ];
+        let best_by = |tag: Option<&str>| {
+            steps
+                .iter()
+                .map(|(t, nm)| (ranking_ppl(t[0].0 + t[1].0, 30, &names, t, tag), *nm))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap()
+                .1
+        };
+        assert_eq!(best_by(Some("A")), "early");
+        assert_eq!(best_by(None), "late");
+        assert_eq!(tag_ppl_line(&names, &tag_nll), "S PPL 2.000 | A PPL 3.000");
+    }
 
     fn kept(masks: &[Vec<bool>]) -> Vec<usize> {
         masks

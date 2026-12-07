@@ -20967,6 +20967,11 @@ pub struct Ctx {
     /// where the f16-staged coop kernels may not run.
     gemm_nt_f32t: wgpu::ComputePipeline,
     gemm_nn_f32t: wgpu::ComputePipeline,
+    /// The same two on Apple's 8×8 f32 simdgroup matrices (`COOP8_NT_SRC`,
+    /// `COOP8_NN_SRC`, same bindings and 64×64 grid, f32 throughout); None
+    /// off Metal. The bake takes them before the plain-f32 pair.
+    gemm_nt_coop8: Option<wgpu::ComputePipeline>,
+    gemm_nn_coop8: Option<wgpu::ComputePipeline>,
     /// silu(g)·u·scale between the chain's two GEMMs (plain f32 module).
     bake_silu: wgpu::ComputePipeline,
     /// Its backward: dact + the resident plane → concatenated dgu.
@@ -23749,6 +23754,8 @@ fn init(dev: usize) -> Result<Ctx, String> {
     };
     let gemm_nt_f32t = trusted(F32T_NT_SRC, "bake-nt-f32t", "gemm_nt_f32t");
     let gemm_nn_f32t = trusted(F32T_NN_SRC, "bake-nn-f32t", "gemm_nn_f32t");
+    let gemm_nt_coop8 = want_coop8.then(|| bake_coop(COOP8_NT_SRC, "bake-nt-coop8", "gemm_nt_coop8")).flatten();
+    let gemm_nn_coop8 = want_coop8.then(|| bake_coop(COOP8_NN_SRC, "bake-nn-coop8", "gemm_nn_coop8")).flatten();
     let bake_silu = plain(BAKE_SILU_SRC, "bake-silu", "bake_silu_mul");
     let bake_silu_bwd = plain(BAKE_SILU_BWD_SRC, "bake-silu-bwd", "bake_silu_bwd");
     let bake_gelu = plain(BAKE_GELU_SRC, "bake-gelu", "bake_gelu_mul");
@@ -24645,6 +24652,8 @@ fn init(dev: usize) -> Result<Ctx, String> {
         gemm_nn_coop,
         gemm_nt_f32t,
         gemm_nn_f32t,
+        gemm_nt_coop8,
+        gemm_nn_coop8,
         bake_silu,
         bake_silu_bwd,
         bake_gelu,
@@ -55289,6 +55298,534 @@ fn gemm_nt_coop(@builtin(workgroup_id) wid: vec3<u32>,
 }
 "#;
 
+/// The bake's GEMM on Apple's 8×8 f32 simdgroup matrices: y[nb][rows] = x[nb][cols]·w[rows][cols]ᵀ.
+/// A 64×64 tile a workgroup of 2×2 SIMD groups (32×32 of sixteen 8×8 f32
+/// accumulators each); K in steps of 8, one MMA deep, the next step's loads in
+/// registers behind the math; 6 KB of workgroup memory, so several workgroups
+/// share a core. A full C tile is stored straight, an edge one through an 8×8
+/// scratch per SIMD group. M4: 1.3–1.7× `F32T_*` at the bake's shapes, f32
+/// error class; K steps of 32 (18 KB) ran 0.7×, f16-staged operands no faster.
+/// Unrolled: no control flow depends on `sg`.
+const COOP8_NT_SRC: &str = r#"
+enable wgpu_cooperative_matrix;
+
+struct MmP { cols4: u32, rows: u32, nb: u32, pad: u32 };
+@group(0) @binding(0) var<storage, read> wmm: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> xmm: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> ymm: array<f32>;
+@group(0) @binding(3) var<uniform> pmm: MmP;
+
+var<workgroup> sm: array<f32, 1536>;
+var<workgroup> sc: array<f32, 256>;
+
+@compute @workgroup_size(128)
+fn gemm_nt_coop8(@builtin(workgroup_id) wid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32,
+           @builtin(subgroup_id) sg: u32) {
+  let cols = pmm.cols4 * 4u;
+  let rows = pmm.rows;
+  let nb = pmm.nb;
+  let m0 = wid.y * 64u;
+  let n0 = wid.x * 64u;
+  let wy = sg / 2u;
+  let wx = sg % 2u;
+  let nkt = (cols + 7u) / 8u;
+  var c0_0: coop_mat8x8<f32, C>;
+  var c0_1: coop_mat8x8<f32, C>;
+  var c0_2: coop_mat8x8<f32, C>;
+  var c0_3: coop_mat8x8<f32, C>;
+  var c1_0: coop_mat8x8<f32, C>;
+  var c1_1: coop_mat8x8<f32, C>;
+  var c1_2: coop_mat8x8<f32, C>;
+  var c1_3: coop_mat8x8<f32, C>;
+  var c2_0: coop_mat8x8<f32, C>;
+  var c2_1: coop_mat8x8<f32, C>;
+  var c2_2: coop_mat8x8<f32, C>;
+  var c2_3: coop_mat8x8<f32, C>;
+  var c3_0: coop_mat8x8<f32, C>;
+  var c3_1: coop_mat8x8<f32, C>;
+  var c3_2: coop_mat8x8<f32, C>;
+  var c3_3: coop_mat8x8<f32, C>;
+  var ra0 = vec4<f32>(0.0);
+  var rb0 = vec4<f32>(0.0);
+  { let v = tid + 0u; let r = v / 2u; let kc = 0u + (v % 2u) * 4u; var x = vec4<f32>(0.0); if ((m0 + r < nb) & (kc < cols)) { x = xmm[((m0 + r) * cols + kc) >> 2u]; } ra0 = x; }
+  { let v = tid + 0u; let r = v / 2u; let kc = 0u + (v % 2u) * 4u; var x = vec4<f32>(0.0); if ((n0 + r < rows) & (kc < cols)) { x = wmm[((n0 + r) * cols + kc) >> 2u]; } rb0 = x; }
+  var kt = 0u;
+  loop {
+    if (kt >= nkt) { break; }
+    workgroupBarrier();
+    { let v = tid + 0u; let d = (v / 2u) * 12u + (v % 2u) * 4u; sm[d] = ra0.x; sm[d + 1u] = ra0.y; sm[d + 2u] = ra0.z; sm[d + 3u] = ra0.w; }
+    { let v = tid + 0u; let d = 768u + (v / 2u) * 12u + (v % 2u) * 4u; sm[d] = rb0.x; sm[d + 1u] = rb0.y; sm[d + 2u] = rb0.z; sm[d + 3u] = rb0.w; }
+    workgroupBarrier();
+    if (kt + 1u < nkt) {
+      { let v = tid + 0u; let r = v / 2u; let kc = (kt + 1u) * 8u + (v % 2u) * 4u; var x = vec4<f32>(0.0); if ((m0 + r < nb) & (kc < cols)) { x = xmm[((m0 + r) * cols + kc) >> 2u]; } ra0 = x; }
+      { let v = tid + 0u; let r = v / 2u; let kc = (kt + 1u) * 8u + (v % 2u) * 4u; var x = vec4<f32>(0.0); if ((n0 + r < rows) & (kc < cols)) { x = wmm[((n0 + r) * cols + kc) >> 2u]; } rb0 = x; }
+    }
+    {
+      let b0 = coopLoad<coop_mat8x8<f32, B>>(&sm[768u + (wx * 32u + 0u) * 12u + 0u], 12u);
+      let b1 = coopLoad<coop_mat8x8<f32, B>>(&sm[768u + (wx * 32u + 8u) * 12u + 0u], 12u);
+      let b2 = coopLoad<coop_mat8x8<f32, B>>(&sm[768u + (wx * 32u + 16u) * 12u + 0u], 12u);
+      let b3 = coopLoad<coop_mat8x8<f32, B>>(&sm[768u + (wx * 32u + 24u) * 12u + 0u], 12u);
+      let a0 = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + 0u) * 12u + 0u], 12u);
+      c0_0 = coopMultiplyAdd(a0, b0, c0_0);
+      c0_1 = coopMultiplyAdd(a0, b1, c0_1);
+      c0_2 = coopMultiplyAdd(a0, b2, c0_2);
+      c0_3 = coopMultiplyAdd(a0, b3, c0_3);
+      let a1 = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + 8u) * 12u + 0u], 12u);
+      c1_0 = coopMultiplyAdd(a1, b0, c1_0);
+      c1_1 = coopMultiplyAdd(a1, b1, c1_1);
+      c1_2 = coopMultiplyAdd(a1, b2, c1_2);
+      c1_3 = coopMultiplyAdd(a1, b3, c1_3);
+      let a2 = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + 16u) * 12u + 0u], 12u);
+      c2_0 = coopMultiplyAdd(a2, b0, c2_0);
+      c2_1 = coopMultiplyAdd(a2, b1, c2_1);
+      c2_2 = coopMultiplyAdd(a2, b2, c2_2);
+      c2_3 = coopMultiplyAdd(a2, b3, c2_3);
+      let a3 = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + 24u) * 12u + 0u], 12u);
+      c3_0 = coopMultiplyAdd(a3, b0, c3_0);
+      c3_1 = coopMultiplyAdd(a3, b1, c3_1);
+      c3_2 = coopMultiplyAdd(a3, b2, c3_2);
+      c3_3 = coopMultiplyAdd(a3, b3, c3_3);
+    }
+    kt = kt + 1u;
+  }
+  let full = (m0 + 64u <= nb) & (n0 + 64u <= rows);
+  let ob = (m0 + wy * 32u) * rows + n0 + wx * 32u;
+  if (full) {
+    let ldo = rows;
+    { let oi = ob + 0u * ldo + 0u; coopStoreT(c0_0, &ymm[oi], ldo); }
+    { let oi = ob + 0u * ldo + 8u; coopStoreT(c0_1, &ymm[oi], ldo); }
+    { let oi = ob + 0u * ldo + 16u; coopStoreT(c0_2, &ymm[oi], ldo); }
+    { let oi = ob + 0u * ldo + 24u; coopStoreT(c0_3, &ymm[oi], ldo); }
+    { let oi = ob + 8u * ldo + 0u; coopStoreT(c1_0, &ymm[oi], ldo); }
+    { let oi = ob + 8u * ldo + 8u; coopStoreT(c1_1, &ymm[oi], ldo); }
+    { let oi = ob + 8u * ldo + 16u; coopStoreT(c1_2, &ymm[oi], ldo); }
+    { let oi = ob + 8u * ldo + 24u; coopStoreT(c1_3, &ymm[oi], ldo); }
+    { let oi = ob + 16u * ldo + 0u; coopStoreT(c2_0, &ymm[oi], ldo); }
+    { let oi = ob + 16u * ldo + 8u; coopStoreT(c2_1, &ymm[oi], ldo); }
+    { let oi = ob + 16u * ldo + 16u; coopStoreT(c2_2, &ymm[oi], ldo); }
+    { let oi = ob + 16u * ldo + 24u; coopStoreT(c2_3, &ymm[oi], ldo); }
+    { let oi = ob + 24u * ldo + 0u; coopStoreT(c3_0, &ymm[oi], ldo); }
+    { let oi = ob + 24u * ldo + 8u; coopStoreT(c3_1, &ymm[oi], ldo); }
+    { let oi = ob + 24u * ldo + 16u; coopStoreT(c3_2, &ymm[oi], ldo); }
+    { let oi = ob + 24u * ldo + 24u; coopStoreT(c3_3, &ymm[oi], ldo); }
+  } else {
+    let lane = tid - sg * 32u;
+    let sb0 = sg * 64u;
+    let er = (lane * 2u) / 8u;
+    let ec = (lane * 2u) % 8u;
+    coopStoreT(c0_0, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 0u + er; let n = n0 + wx * 32u + 0u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c0_1, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 0u + er; let n = n0 + wx * 32u + 8u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c0_2, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 0u + er; let n = n0 + wx * 32u + 16u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c0_3, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 0u + er; let n = n0 + wx * 32u + 24u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c1_0, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 8u + er; let n = n0 + wx * 32u + 0u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c1_1, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 8u + er; let n = n0 + wx * 32u + 8u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c1_2, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 8u + er; let n = n0 + wx * 32u + 16u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c1_3, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 8u + er; let n = n0 + wx * 32u + 24u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c2_0, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 16u + er; let n = n0 + wx * 32u + 0u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c2_1, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 16u + er; let n = n0 + wx * 32u + 8u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c2_2, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 16u + er; let n = n0 + wx * 32u + 16u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c2_3, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 16u + er; let n = n0 + wx * 32u + 24u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c3_0, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 24u + er; let n = n0 + wx * 32u + 0u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c3_1, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 24u + er; let n = n0 + wx * 32u + 8u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c3_2, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 24u + er; let n = n0 + wx * 32u + 16u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c3_3, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 24u + er; let n = n0 + wx * 32u + 24u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+  }
+}
+"#;
+
+/// The bake's GEMM on Apple's 8×8 f32 simdgroup matrices: dx[nb][rows] = dy[nb][cols]·w[cols][rows].
+/// A 64×64 tile a workgroup of 2×2 SIMD groups (32×32 of sixteen 8×8 f32
+/// accumulators each); K in steps of 8, one MMA deep, the next step's loads in
+/// registers behind the math; 6 KB of workgroup memory, so several workgroups
+/// share a core. A full C tile is stored straight, an edge one through an 8×8
+/// scratch per SIMD group. M4: 1.3–1.7× `F32T_*` at the bake's shapes, f32
+/// error class; K steps of 32 (18 KB) ran 0.7×, f16-staged operands no faster.
+/// Unrolled: no control flow depends on `sg`.
+const COOP8_NN_SRC: &str = r#"
+enable wgpu_cooperative_matrix;
+
+struct MmP { cols4: u32, rows: u32, nb: u32, pad: u32 };
+@group(0) @binding(0) var<storage, read> wmm: array<f32>;
+@group(0) @binding(1) var<storage, read> xmm: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> ymm: array<f32>;
+@group(0) @binding(3) var<uniform> pmm: MmP;
+
+var<workgroup> sm: array<f32, 1312>;
+var<workgroup> sc: array<f32, 256>;
+
+@compute @workgroup_size(128)
+fn gemm_nn_coop8(@builtin(workgroup_id) wid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32,
+           @builtin(subgroup_id) sg: u32) {
+  let cols = pmm.cols4 * 4u;
+  let rows = pmm.rows;
+  let nb = pmm.nb;
+  let m0 = wid.y * 64u;
+  let n0 = wid.x * 64u;
+  let wy = sg / 2u;
+  let wx = sg % 2u;
+  let nkt = (cols + 7u) / 8u;
+  var c0_0: coop_mat8x8<f32, C>;
+  var c0_1: coop_mat8x8<f32, C>;
+  var c0_2: coop_mat8x8<f32, C>;
+  var c0_3: coop_mat8x8<f32, C>;
+  var c1_0: coop_mat8x8<f32, C>;
+  var c1_1: coop_mat8x8<f32, C>;
+  var c1_2: coop_mat8x8<f32, C>;
+  var c1_3: coop_mat8x8<f32, C>;
+  var c2_0: coop_mat8x8<f32, C>;
+  var c2_1: coop_mat8x8<f32, C>;
+  var c2_2: coop_mat8x8<f32, C>;
+  var c2_3: coop_mat8x8<f32, C>;
+  var c3_0: coop_mat8x8<f32, C>;
+  var c3_1: coop_mat8x8<f32, C>;
+  var c3_2: coop_mat8x8<f32, C>;
+  var c3_3: coop_mat8x8<f32, C>;
+  var ra0 = vec4<f32>(0.0);
+  var rb0 = vec4<f32>(0.0);
+  { let v = tid + 0u; let r = v / 2u; let kc = 0u + (v % 2u) * 4u; var x = vec4<f32>(0.0); if ((m0 + r < nb) & (kc < cols)) { x = xmm[((m0 + r) * cols + kc) >> 2u]; } ra0 = x; }
+  { let v = tid + 0u; let kr = v / 16u; let nc = n0 + (v % 16u) * 4u; var x = vec4<f32>(0.0); if (0u + kr < cols) { let b = (0u + kr) * rows + nc; if (nc < rows) { x.x = wmm[b]; } if (nc + 1u < rows) { x.y = wmm[b + 1u]; } if (nc + 2u < rows) { x.z = wmm[b + 2u]; } if (nc + 3u < rows) { x.w = wmm[b + 3u]; } } rb0 = x; }
+  var kt = 0u;
+  loop {
+    if (kt >= nkt) { break; }
+    workgroupBarrier();
+    { let v = tid + 0u; let d = (v / 2u) * 12u + (v % 2u) * 4u; sm[d] = ra0.x; sm[d + 1u] = ra0.y; sm[d + 2u] = ra0.z; sm[d + 3u] = ra0.w; }
+    { let v = tid + 0u; let d = 768u + (v / 16u) * 68u + (v % 16u) * 4u; sm[d] = rb0.x; sm[d + 1u] = rb0.y; sm[d + 2u] = rb0.z; sm[d + 3u] = rb0.w; }
+    workgroupBarrier();
+    if (kt + 1u < nkt) {
+      { let v = tid + 0u; let r = v / 2u; let kc = (kt + 1u) * 8u + (v % 2u) * 4u; var x = vec4<f32>(0.0); if ((m0 + r < nb) & (kc < cols)) { x = xmm[((m0 + r) * cols + kc) >> 2u]; } ra0 = x; }
+      { let v = tid + 0u; let kr = v / 16u; let nc = n0 + (v % 16u) * 4u; var x = vec4<f32>(0.0); if ((kt + 1u) * 8u + kr < cols) { let b = ((kt + 1u) * 8u + kr) * rows + nc; if (nc < rows) { x.x = wmm[b]; } if (nc + 1u < rows) { x.y = wmm[b + 1u]; } if (nc + 2u < rows) { x.z = wmm[b + 2u]; } if (nc + 3u < rows) { x.w = wmm[b + 3u]; } } rb0 = x; }
+    }
+    {
+      let b0 = coopLoadT<coop_mat8x8<f32, B>>(&sm[768u + 0u + wx * 32u + 0u], 68u);
+      let b1 = coopLoadT<coop_mat8x8<f32, B>>(&sm[768u + 0u + wx * 32u + 8u], 68u);
+      let b2 = coopLoadT<coop_mat8x8<f32, B>>(&sm[768u + 0u + wx * 32u + 16u], 68u);
+      let b3 = coopLoadT<coop_mat8x8<f32, B>>(&sm[768u + 0u + wx * 32u + 24u], 68u);
+      let a0 = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + 0u) * 12u + 0u], 12u);
+      c0_0 = coopMultiplyAdd(a0, b0, c0_0);
+      c0_1 = coopMultiplyAdd(a0, b1, c0_1);
+      c0_2 = coopMultiplyAdd(a0, b2, c0_2);
+      c0_3 = coopMultiplyAdd(a0, b3, c0_3);
+      let a1 = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + 8u) * 12u + 0u], 12u);
+      c1_0 = coopMultiplyAdd(a1, b0, c1_0);
+      c1_1 = coopMultiplyAdd(a1, b1, c1_1);
+      c1_2 = coopMultiplyAdd(a1, b2, c1_2);
+      c1_3 = coopMultiplyAdd(a1, b3, c1_3);
+      let a2 = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + 16u) * 12u + 0u], 12u);
+      c2_0 = coopMultiplyAdd(a2, b0, c2_0);
+      c2_1 = coopMultiplyAdd(a2, b1, c2_1);
+      c2_2 = coopMultiplyAdd(a2, b2, c2_2);
+      c2_3 = coopMultiplyAdd(a2, b3, c2_3);
+      let a3 = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + 24u) * 12u + 0u], 12u);
+      c3_0 = coopMultiplyAdd(a3, b0, c3_0);
+      c3_1 = coopMultiplyAdd(a3, b1, c3_1);
+      c3_2 = coopMultiplyAdd(a3, b2, c3_2);
+      c3_3 = coopMultiplyAdd(a3, b3, c3_3);
+    }
+    kt = kt + 1u;
+  }
+  let full = (m0 + 64u <= nb) & (n0 + 64u <= rows);
+  let ob = (m0 + wy * 32u) * rows + n0 + wx * 32u;
+  if (full) {
+    let ldo = rows;
+    { let oi = ob + 0u * ldo + 0u; coopStoreT(c0_0, &ymm[oi], ldo); }
+    { let oi = ob + 0u * ldo + 8u; coopStoreT(c0_1, &ymm[oi], ldo); }
+    { let oi = ob + 0u * ldo + 16u; coopStoreT(c0_2, &ymm[oi], ldo); }
+    { let oi = ob + 0u * ldo + 24u; coopStoreT(c0_3, &ymm[oi], ldo); }
+    { let oi = ob + 8u * ldo + 0u; coopStoreT(c1_0, &ymm[oi], ldo); }
+    { let oi = ob + 8u * ldo + 8u; coopStoreT(c1_1, &ymm[oi], ldo); }
+    { let oi = ob + 8u * ldo + 16u; coopStoreT(c1_2, &ymm[oi], ldo); }
+    { let oi = ob + 8u * ldo + 24u; coopStoreT(c1_3, &ymm[oi], ldo); }
+    { let oi = ob + 16u * ldo + 0u; coopStoreT(c2_0, &ymm[oi], ldo); }
+    { let oi = ob + 16u * ldo + 8u; coopStoreT(c2_1, &ymm[oi], ldo); }
+    { let oi = ob + 16u * ldo + 16u; coopStoreT(c2_2, &ymm[oi], ldo); }
+    { let oi = ob + 16u * ldo + 24u; coopStoreT(c2_3, &ymm[oi], ldo); }
+    { let oi = ob + 24u * ldo + 0u; coopStoreT(c3_0, &ymm[oi], ldo); }
+    { let oi = ob + 24u * ldo + 8u; coopStoreT(c3_1, &ymm[oi], ldo); }
+    { let oi = ob + 24u * ldo + 16u; coopStoreT(c3_2, &ymm[oi], ldo); }
+    { let oi = ob + 24u * ldo + 24u; coopStoreT(c3_3, &ymm[oi], ldo); }
+  } else {
+    let lane = tid - sg * 32u;
+    let sb0 = sg * 64u;
+    let er = (lane * 2u) / 8u;
+    let ec = (lane * 2u) % 8u;
+    coopStoreT(c0_0, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 0u + er; let n = n0 + wx * 32u + 0u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c0_1, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 0u + er; let n = n0 + wx * 32u + 8u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c0_2, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 0u + er; let n = n0 + wx * 32u + 16u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c0_3, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 0u + er; let n = n0 + wx * 32u + 24u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c1_0, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 8u + er; let n = n0 + wx * 32u + 0u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c1_1, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 8u + er; let n = n0 + wx * 32u + 8u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c1_2, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 8u + er; let n = n0 + wx * 32u + 16u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c1_3, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 8u + er; let n = n0 + wx * 32u + 24u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c2_0, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 16u + er; let n = n0 + wx * 32u + 0u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c2_1, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 16u + er; let n = n0 + wx * 32u + 8u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c2_2, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 16u + er; let n = n0 + wx * 32u + 16u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c2_3, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 16u + er; let n = n0 + wx * 32u + 24u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c3_0, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 24u + er; let n = n0 + wx * 32u + 0u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c3_1, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 24u + er; let n = n0 + wx * 32u + 8u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c3_2, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 24u + er; let n = n0 + wx * 32u + 16u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+    coopStoreT(c3_3, &sc[sb0], 8u);
+    workgroupBarrier();
+    { let m = m0 + wy * 32u + 24u + er; let n = n0 + wx * 32u + 24u + ec;
+      if (m < nb) {
+        if (n < rows) { ymm[m * rows + n] = sc[sb0 + lane * 2u]; }
+        if (n + 1u < rows) { ymm[m * rows + n + 1u] = sc[sb0 + lane * 2u + 1u]; }
+      }
+    }
+    workgroupBarrier();
+  }
+}
+"#;
+
 /// The backward twin on the same units: dx[nb,rows] = dy[nb,cols] ·
 /// w[cols,rows] — the reduction runs over w's ROWS (its leading axis), so
 /// the B staging reads a column of w per output: four stride-`rows` loads
@@ -73217,16 +73754,37 @@ pub(crate) fn bake_f32_strict() -> bool {
 fn bake_nt(c: &Ctx) -> Option<&wgpu::ComputePipeline> {
     match c.gemm_nt_coop.as_ref() {
         Some(p) if !f32_strict() => Some(p),
-        _ if c.discrete => Some(&c.gemm_nt_f32t),
+        _ if coop8_bake(c) => c.gemm_nt_coop8.as_ref(),
+        _ if c.discrete || mac_bake_gpu() => Some(&c.gemm_nt_f32t),
         _ => None,
     }
+}
+
+/// Apple unified memory (M-series GPU through Metal) runs the bake's resident
+/// step on the card too; `CMF_BAKE_GPU=discrete` keeps it to discrete cards.
+pub(crate) fn mac_bake_gpu() -> bool {
+    cfg!(target_os = "macos") && std::env::var("CMF_BAKE_GPU").as_deref() != Ok("discrete")
+}
+
+/// Apple's 8×8 f32 simdgroup GEMMs for the bake (both built, the Mac bake
+/// on); `CMF_BAKE_COOP8=0` keeps the plain-f32 tile kernels.
+fn coop8_bake(c: &Ctx) -> bool {
+    c.gemm_nt_coop8.is_some() && c.gemm_nn_coop8.is_some() && mac_bake_gpu() && std::env::var("CMF_BAKE_COOP8").as_deref() != Ok("0")
+}
+
+/// The bake's resident step keeps the frozen projections on the card and
+/// drops the host replica: Apple unified memory, where both would sit in
+/// the same RAM. `CMF_BAKE_FROZEN=0` keeps the host replica.
+pub(crate) fn bake_frozen_on() -> bool {
+    mac_bake_gpu() && ctx().is_some_and(|c| !c.discrete) && std::env::var("CMF_BAKE_FROZEN").as_deref() != Ok("0")
 }
 
 /// `bake_nt` for the backward's NN product (`F32T_NN_SRC`).
 fn bake_nn(c: &Ctx) -> Option<&wgpu::ComputePipeline> {
     match c.gemm_nn_coop.as_ref() {
         Some(p) if !f32_strict() => Some(p),
-        _ if c.discrete => Some(&c.gemm_nn_f32t),
+        _ if coop8_bake(c) => c.gemm_nn_coop8.as_ref(),
+        _ if c.discrete || mac_bake_gpu() => Some(&c.gemm_nn_f32t),
         _ => None,
     }
 }
@@ -74074,7 +74632,7 @@ pub fn ffn_chain_f32(
     // A training call parks the plane per LAYER so the backward chain can
     // consume it without the round trip; anything else shares one slot.
     // Discrete cards only — on unified memory those 22 planes are RAM.
-    let both = match plane.filter(|_| c.discrete) {
+    let both = match plane.filter(|_| c.discrete || mac_bake_gpu()) {
         Some(li) => {
             let mut planes = c.bake_planes.lock().unwrap();
             let slot = planes.entry(li).or_insert((
@@ -74922,7 +75480,7 @@ pub fn ffn_bwd_chain_f32(
     let Some(nn) = bake_nn(c) else {
         return false;
     };
-    if !c.discrete
+    if !(c.discrete || mac_bake_gpu())
         || hsz % 4 != 0
         || inter % 2 != 0
         || n * hsz * 2 * inter < (1 << 22)
