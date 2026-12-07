@@ -2982,6 +2982,28 @@ impl QTensor {
                     );
                     return;
                 }
+                // A caller in `float_gemm_scope` (OmniVoice's masked steps)
+                // on an x86 host without AVX-512 VNNI and without a device:
+                // the f32 GEMM over dequantized weight blocks
+                // (`host_gemm::q8_gemm`, the column field folded into the
+                // block), activations unquantized — the device GEMM's
+                // contract. The A8W8 kernels of `qmatmat` quantize every
+                // activation row to int8 (OmniVoice's step-0 argmax 92.4 %
+                // against the float reference, 95.9 % without), and their
+                // AVX2 2×4 dot kernel ran a 242-row step at a fraction of the
+                // FMA rate. VNNI machines keep their int8 kernel.
+                #[cfg(target_arch = "x86_64")]
+                if b >= 16
+                    && FLOAT_GEMM.get()
+                    && matches!(dtype, TensorDtype::Q8Row | TensorDtype::Q8_2f)
+                    && !row_exact()
+                    && x86_float_gemm_on()
+                    && !crate::gpu::enabled_here()
+                {
+                    let cf = (*dtype == TensorDtype::Q8_2f).then_some(col_field.as_slice());
+                    crate::host_gemm::q8_gemm(self.quant_bytes(), row_scale, cf, xs_all, b, rows, cols, out, pool);
+                    return;
+                }
                 let _pmp = crate::cpuprof::spans::span("mm.prescale");
                 let pre: Vec<std::borrow::Cow<'_, [f32]>> = (0..b)
                     .map(|bi| prescale(&xs_all[bi * cols..(bi + 1) * cols], col_field, *dtype))
@@ -12980,6 +13002,35 @@ pub(crate) fn enter_full_gpu_q8_scope() -> impl Drop {
         }
     }
     Restore(FULL_GPU_Q8.replace(true), std::marker::PhantomData)
+}
+
+thread_local! {
+    static FLOAT_GEMM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with wide int8 products (`matmat`, 16 rows or more) as f32
+/// GEMMs over dequantized weight blocks on x86 machines without AVX-512
+/// VNNI (`host_gemm::q8_gemm`). Thread-local: the products of the calling
+/// thread only. OmniVoice's masked steps enter it.
+pub(crate) fn float_gemm_scope<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FLOAT_GEMM.set(self.0);
+        }
+    }
+    let _restore = Restore(FLOAT_GEMM.replace(true));
+    f()
+}
+
+/// `CMF_X86_SGEMM=0` keeps the int8 kernels inside `float_gemm_scope`
+/// (A/B); VNNI machines keep them always.
+#[cfg(target_arch = "x86_64")]
+fn x86_float_gemm_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CMF_X86_SGEMM").map(|v| v != "0").unwrap_or(true) && !avx512vnni_enabled()
+    })
 }
 
 // Dynamic MiMo experts must not change activation precision when a cache
