@@ -190,6 +190,10 @@ The release ran its own `voxtream` 0.3.0 commands on the same text, with the sam
 |---|---:|---:|---:|
 | cortiq | 3.1–3.7× | 3.25× | 1.05× |
 
+### CPU · MacBook Air M4 (24 GB)
+
+**Stand:** the macOS release binary, 4 threads, a saved voice, an English and a Russian sentence: 2.1–3.3× real time.
+
 ## Accuracy
 
 ![Accuracy against the float32 model](assets/accuracy_en.png)
@@ -337,7 +341,8 @@ herimor/voxtream3-prompts (CC-BY-4.0).
 | 4 | 1,64–1,71× | 0,92–1,06× | 0,53× | 0,14× |
 | 1 | 0,63–0,66× | 0,40–0,42× | 0,29–0,39× | — |
 
-Intel Core i9-11900K с сохранённым голосом: 16 потоков — 3,1–3,7×, 4 — 3,25×, 1 — 1,05×.
+Intel Core i9-11900K с сохранённым голосом: 16 потоков — 3,1–3,7×, 4 — 3,25×, 1 — 1,05×. MacBook Air M4 (бинарник
+релиза для macOS, 4 потока, сохранённый голос): 2,1–3,3×.
 
 ### Точность
 
@@ -412,6 +417,8 @@ cortiq tts voxtream3-q8_2f.cmf "Hello! This voice runs on an ordinary CPU." --la
 |---|---:|---:|---:|---:|
 | 4 | 1.64–1.71× | 0.92–1.06× | 0.53× | 0.14× |
 | 1 | 0.63–0.66× | 0.40–0.42× | 0.29–0.39× | — |
+
+MacBook Air M4（macOS 发布版二进制，4 线程，已保存的音色）：2.1–3.3× 实时。
 
 ### 许可
 
