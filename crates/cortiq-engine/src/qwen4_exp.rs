@@ -5134,7 +5134,7 @@ fn cuda_spec_round(
                 let shallow = state.mtp.as_ref().is_some_and(|h| h.shallow);
                 state.cuda_draft.note(k, a, shallow);
             }
-            Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k })
+            Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k, bonus: None })
         }
         Err(e) => {
             host_fallback_or_exit(&e);
@@ -6965,11 +6965,26 @@ fn forward_tokens_card(
         // (`forward_stream_device`), the cold passes' staging and a few slots
         // the allocator may round off. An 8 GB card otherwise had no room for
         // the shared experts and ran on the host. `CMF_QWEN_WORKSPACE_MB` sets it.
+        let n_layers = layers.len();
+        // A cut model the card holds whole takes exactly its experts (every
+        // routed one, the shared ones, a little slack), not the whole budget:
+        // the rest of the card stays free (a 40-48 GB card runs it whole).
+        let whole = n_layers * g.n_experts + n_layers + q4::TMAX * g.top_k + 64;
+        // Apple silicon (`uma_budget`: seven eighths of Metal's working set): where the whole stack (skeleton,
+        // reserve, every expert) fits the budget, the workspace carve-out below goes, and what the budget keeps
+        // past the stack is the slack the carve-out stood for. With the carve-out a 32 GB M5 (budget 22.4 GB)
+        // held 10380 of the 10408 slots Qwen4-35B-A3B q4tp runs whole, so a few experts a token came from the
+        // file.
+        let need_whole = resident + (reserve_mb << 20) + snap_extra + loop_state + loop_rows + whole as u64 * per as u64;
+        let uma_whole = cfg!(target_os = "macos")
+            && !latent
+            && std::env::var("CMF_QWEN_RESIDENT").as_deref() != Ok("0")
+            && need_whole <= budget;
         let workspace = std::env::var("CMF_QWEN_WORKSPACE_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .map(|m| m << 20)
-            .unwrap_or(if budget >= 24 << 30 {
+            .unwrap_or(if budget >= 24 << 30 || uma_whole {
                 0
             } else {
                 let least = (layers.len() + g.n_experts + 8 + q4::TMAX * g.top_k) as u64 * per as u64;
@@ -7006,11 +7021,6 @@ fn forward_tokens_card(
             .saturating_sub(snap_extra)
             .saturating_sub(loop_state + loop_rows);
         let mut slots = (free / per as u64) as usize;
-        let n_layers = layers.len();
-        // A cut model the card holds whole takes exactly its experts (every
-        // routed one, the shared ones, a little slack), not the whole budget:
-        // the rest of the card stays free (a 40-48 GB card runs it whole).
-        let whole = n_layers * g.n_experts + n_layers + q4::TMAX * g.top_k + 64;
         if std::env::var("CMF_QWEN_RESIDENT").as_deref() != Ok("0") && slots >= whole {
             slots = whole;
         }
@@ -7033,8 +7043,9 @@ fn forward_tokens_card(
         };
         if prof {
             eprintln!(
-                "qwen4-device: budget {} MB, skeleton resident {} MB, reserve {} MB, workspace {} MB, window snapshots beyond {MTP_MEASURED_WINDOW} rows {} MB, arena request {} slots ({} MB), got {} slots",
+                "qwen4-device: budget {} MB{}, skeleton resident {} MB, reserve {} MB, workspace {} MB, window snapshots beyond {MTP_MEASURED_WINDOW} rows {} MB, arena request {} slots ({} MB), got {} slots",
                 budget >> 20,
+                if uma_whole { " (Apple: whole, no workspace)" } else { "" },
                 resident >> 20,
                 reserve_mb,
                 workspace >> 20,
@@ -9190,7 +9201,16 @@ pub struct SpecRound {
     pub accepted: Vec<u32>,
     pub logits: Vec<f32>,
     pub drafted: usize,
+    /// A sampled round (`SpecPick`): the token drawn at the first row whose draft it did not match, the next token
+    /// as it is (drawing again from that row would favour the rejected draft); `logits` is then empty.
+    pub bonus: Option<u32>,
 }
+
+/// A sampled round's draw for one verify row: the row's logits and the drafts accepted before it in this round
+/// (the history past the committed tokens), the token the plain sampler picks there. A draft holds while the draw
+/// equals it, as llama.cpp's `common_sampler_sample_and_accept_n`: every emitted token is a draw of the plain
+/// sampler from the main model's row, so the stream is distributed as the plain decode's.
+pub type SpecPick<'a> = &'a mut dyn FnMut(&[f32], &[u32]) -> u32;
 
 /// The Qwen3.8-Flash-Next multi-token-prediction head from the sidecar
 /// `<stem>.mtp.cmf`: one hyper-connected hybrid layer (QSA attention, its
@@ -9767,6 +9787,7 @@ pub fn spec_round(
     inv_freq: &[f32],
     pool: Option<&Pool>,
     is_stop: &dyn Fn(u32) -> bool,
+    pick: Option<SpecPick<'_>>,
 ) -> Option<SpecRound> {
     // Under a looped stack a round runs only where a card walks the passes and verifies the drafts in a looped
     // window (`loop_drafts`): the CUDA card, or the wgpu frames' unrolled stack.
@@ -9777,13 +9798,19 @@ pub fn spec_round(
     }
     #[cfg(feature = "cuda")]
     if crate::gpu_cuda::selected() {
+        // the card's rounds accept by argmax only
+        if pick.is_some() {
+            return None;
+        }
         return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop);
     }
     // a cut stack drafts and accepts on the last run's card (the draft head lives there)
     if let Some(&card) = state.split_cards.get(state.split.len()).filter(|_| !state.split.is_empty()) {
-        return crate::gpu::with_device(card, || spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool, is_stop));
+        return crate::gpu::with_device(card, || {
+            spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool, is_stop, pick)
+        });
     }
-    spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool, is_stop)
+    spec_round_card(globals, layers, cfg, state, next_pos, all_ids, inv_freq, pool, is_stop, pick)
 }
 
 /// The recurrent state of the runs before the last, back to the window's row `a` as the last run's is.
@@ -9820,6 +9847,7 @@ fn spec_round_card(
     inv_freq: &[f32],
     pool: Option<&Pool>,
     is_stop: &dyn Fn(u32) -> bool,
+    mut pick: Option<SpecPick<'_>>,
 ) -> Option<SpecRound> {
     use crate::gpu_wgpu::qwen4 as q4;
     if state.device_off || state.dev.is_none() || next_pos == 0 || all_ids.len() != next_pos + 1 {
@@ -9854,7 +9882,9 @@ fn spec_round_card(
                 && state.split.is_empty()
                 && state.dev.as_ref().is_some_and(|d| d.o1.is_none())
         })
-        .and_then(|(most, factor)| copy_frame_drafts(most, factor, state.copy_run, state.draft_budget));
+        .and_then(|(most, factor)| copy_frame_drafts(most, factor, state.copy_run, state.draft_budget))
+        // a copy frame brings back the last row's logits alone: a sampled round draws from every row
+        .filter(|_| pick.is_none());
     let copy = sfx.filter(|s| s.strong > 0 && state.mtp.is_some()).and_then(|s| {
         let (m, cont) = suffix_draft(all_ids, s.strong, frame_k.unwrap_or(s.max));
         (m > 0).then_some((m, cont))
@@ -10153,6 +10183,7 @@ fn spec_round_card(
     ids.push(all_ids[next_pos]);
     ids.extend_from_slice(&drafts);
     let mut last_logits = Vec::new();
+    let mut bonus = None;
     let (a, logits, t_accept) = if framed {
         // ── a copy frame: the prompt kernels over the whole stretch, every row's argmax
         // taken on the card; the last row's logits come back with the ids ──
@@ -10240,13 +10271,25 @@ fn spec_round_card(
             return None;
         };
         let mut a = 0usize;
-        while a < k
-            && rows.as_ref().map_or_else(|| argmax_le(win.row(a)) as u32, |r| r[a]) == drafts[a]
-            && !is_stop(drafts[a])
-        {
-            a += 1;
+        if let Some(pick) = pick.as_mut() {
+            // sampled: the plain sampler's draw at each row, a draft held while the draw is it
+            while a < k {
+                let s = pick(&win.floats(a), &drafts[..a]);
+                if s != drafts[a] || is_stop(s) {
+                    bonus = Some(s);
+                    break;
+                }
+                a += 1;
+            }
+        } else {
+            while a < k
+                && rows.as_ref().map_or_else(|| argmax_le(win.row(a)) as u32, |r| r[a]) == drafts[a]
+                && !is_stop(drafts[a])
+            {
+                a += 1;
+            }
         }
-        let logits = win.floats(a);
+        let logits = if bonus.is_some() { Vec::new() } else { win.floats(a) };
         drop(win);
         let t_accept = t_accept.elapsed();
         // Sealed O(1) layers: the accepted rows' keys and values go from the spec
@@ -10321,6 +10364,7 @@ fn spec_round_card(
         accepted: drafts[..a].to_vec(),
         logits,
         drafted: k,
+        bonus,
     })
 }
 

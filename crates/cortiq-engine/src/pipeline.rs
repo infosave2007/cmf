@@ -9087,12 +9087,27 @@ impl Pipeline {
                 solo.last = Some((now, 0));
             }
             // ── Qwen3.8-Flash-Next draft head: k greedy drafts from the MTP
-            //    sidecar, one batched verify window on the device ──
+            //    sidecar, one batched verify window on the device. Greedy
+            //    accepts by argmax; a sampled config (or penalties) draws
+            //    each row with the plain sampler and keeps a draft while the
+            //    draw is it (`qwen4_exp::SpecPick`, `CMF_QWEN_MTP_SAMPLE=0`
+            //    keeps such configs on the plain path) ──
+            #[cfg(feature = "gpu")]
+            let q4_pick = {
+                let c = &self.sampler_config;
+                c.temperature >= 1e-6
+                    || c.repetition_penalty != 1.0
+                    || c.presence_penalty != 0.0
+                    || !c.suppress_tokens.is_empty()
+            };
             #[cfg(feature = "gpu")]
             if self.speculative
                 && self.qwen4_exp.is_some()
                 && task_mask.is_none()
-                && self.sampler_config.temperature < 1e-6
+                && (!q4_pick
+                    || (qwen4_mtp_sample_on()
+                        && self.clover.is_none()
+                        && self.dash.as_ref().is_none_or(|d| d.guard.is_none())))
                 && generated + 1 < max_tokens
                 && next_pos > 0
                 && std::env::var("CMF_QWEN_MTP").as_deref() != Ok("0")
@@ -9101,6 +9116,31 @@ impl Pipeline {
                 let tok = &self.tokenizer;
                 let pool = self.pool.as_deref();
                 let inv_freq = &self.inv_freq;
+                let (scfg, rng, scratch) = (&self.sampler_config, &mut self.rng, &mut self.sampler_scratch);
+                let committed = &all_ids[penalty_from..];
+                let mut past: Vec<u32> = Vec::new();
+                // the plain loop's draw (`sample_with_scratch_pool`) over the row, with the
+                // round's accepted drafts after the committed tokens as its history
+                // (read only by the repetition and presence penalties)
+                let pen = scfg.repetition_penalty != 1.0 || scfg.presence_penalty != 0.0;
+                let mut draw = |row: &[f32], held: &[u32]| -> u32 {
+                    let hist = if pen && !held.is_empty() {
+                        past.clear();
+                        past.extend_from_slice(committed);
+                        past.extend_from_slice(held);
+                        &past[..]
+                    } else {
+                        committed
+                    };
+                    sampler::sample_with_scratch_pool(
+                        row,
+                        scfg,
+                        scfg.penalty_past(hist, bounded_native),
+                        rng,
+                        scratch,
+                        pool,
+                    )
+                };
                 let r = match &mut self.qwen4_exp {
                     Some(b) => {
                         // a copy frame drafts no further than the request goes
@@ -9116,6 +9156,7 @@ impl Pipeline {
                             inv_freq,
                             pool,
                             &is_stop,
+                            if q4_pick { Some(&mut draw) } else { None },
                         )
                     }
                     None => None,
@@ -9138,6 +9179,8 @@ impl Pipeline {
                     }
                     next_pos += r.accepted.len() + 1;
                     hidden.fill(0.0);
+                    // a sampled round's draw at the row that ended it is the next token as it is
+                    self.spec_forced = r.bonus;
                     self.graph_logits = Some(r.logits);
                     continue 'decode;
                 }
@@ -27314,6 +27357,14 @@ fn metal_moe_graph_parts(m: &MoeFfn, hidden: usize) -> Option<crate::gpu::GpuMoe
         shared_gated,
         detached,
     })
+}
+
+/// Sampled configs (temperature, penalties) through the Qwen4 MTP rounds, each row drawn by the plain sampler
+/// (`qwen4_exp::SpecPick`): `CMF_QWEN_MTP_SAMPLE=0` keeps them on the plain path.
+#[cfg(feature = "gpu")]
+fn qwen4_mtp_sample_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_QWEN_MTP_SAMPLE").as_deref() != Ok("0"))
 }
 
 /// `CMF_FORCE_IDS=<file>` (diagnostics): decode step n commits the n-th

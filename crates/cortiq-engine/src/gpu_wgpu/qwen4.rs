@@ -5564,6 +5564,105 @@ fn hc3_upfold4q(@builtin(workgroup_id) wid: vec3<u32>,
         }
     }
 }
+
+// `hc3_upfold4q` with the SiLU'd low rows of every token made once a workgroup (`h3z`, low × nt ≤ 4096 floats)
+// instead of once a chunk, row and token: the same sums (streams 0..3 in order, then `za / (1 + exp(-za))`,
+// then the column field) with a sixteenth of the reads and the exponentials; Metal's compiler leaves a unit in the
+// last place here and there (M5: 6744 of 4.2M outputs, |diff| ≤ 4.8e-7). Pair (down + up) of Qwen4-35B-A3B on an
+// M5, µs for 1 / 2 / 4 tokens: 48.6 / 56.2 / 76.7 against 55.1 / 78.4 / 127.2. Same grid, bindings and outputs
+// (`CMF_QWEN_HC_UPZ=0` keeps `hc3_upfold4q`).
+var<workgroup> h3z: array<vec4<f32>, 1024>;
+@compute @workgroup_size(256)
+fn hc3_upfold4qz(@builtin(workgroup_id) wid: vec3<u32>,
+                 @builtin(local_invocation_index) lid: u32) {
+    let hidden = h3u_p.hidden;
+    let nt = h3u_p.nt;
+    if (wid.x == 0u && lid < h3u_p._a * nt) {
+        let t = lid / h3u_p._a;
+        let r = lid % h3u_p._a;
+        var v = 0.0;
+        for (var s4 = 0u; s4 < 4u; s4 = s4 + 1u) { v = v + h3u_ybp[t * h3u_p._b + s4 * h3u_p._a + r]; }
+        h3u_yb[t * h3u_p._c + r] = v;
+    }
+    let lq = h3u_p.low >> 2u;
+    for (var e = lid; e < nt * lq; e = e + 256u) {
+        let t = e / lq;
+        let i = e - t * lq;
+        var a = vec4<f32>(0.0);
+        for (var s4 = 0u; s4 < 4u; s4 = s4 + 1u) { a = a + h3u_low[t * h3u_p.ls4 + s4 * lq + i]; }
+        let za = a * h3u_p.inv_hc;
+        h3z[e] = za / (vec4<f32>(1.0) + exp(-za));
+    }
+    workgroupBarrier();
+    let lane = lid & 31u;
+    let s = lane >> 3u;
+    let j = lane & 7u;
+    let d = wid.x * 8u + (lid >> 5u);
+    let dd = min(d, hidden - 1u);
+    let lc = h3u_p.low >> 3u;
+    let o = s * hidden + dd;
+    let base = o * lc;
+    var lo = vec4<f32>(0.0);
+    var hi = vec4<f32>(0.0);
+    let ku = select((lc + 7u) >> 3u, H3_KU, H3_KU != 0u);
+    for (var k = 0u; k < ku; k = k + 1u) {
+        let c = j + 8u * k;
+        if (c >= lc) { break; }
+        let wq = h3q_u[base + c];
+        let cf = h3q_ucf(c);
+        let c2 = 2u * c;
+        lo.x = lo.x + h3q_dot8(wq, h3z[c2] * cf[0], h3z[c2 + 1u] * cf[1]);
+        if (nt > 1u) { lo.y = lo.y + h3q_dot8(wq, h3z[lq + c2] * cf[0], h3z[lq + c2 + 1u] * cf[1]); }
+        if (nt > 2u) { lo.z = lo.z + h3q_dot8(wq, h3z[2u * lq + c2] * cf[0], h3z[2u * lq + c2 + 1u] * cf[1]); }
+        if (nt > 3u) { lo.w = lo.w + h3q_dot8(wq, h3z[3u * lq + c2] * cf[0], h3z[3u * lq + c2 + 1u] * cf[1]); }
+        if (nt > 4u) {
+            hi.x = hi.x + h3q_dot8(wq, h3z[4u * lq + c2] * cf[0], h3z[4u * lq + c2 + 1u] * cf[1]);
+            if (nt > 5u) { hi.y = hi.y + h3q_dot8(wq, h3z[5u * lq + c2] * cf[0], h3z[5u * lq + c2 + 1u] * cf[1]); }
+            if (nt > 6u) { hi.z = hi.z + h3q_dot8(wq, h3z[6u * lq + c2] * cf[0], h3z[6u * lq + c2 + 1u] * cf[1]); }
+            if (nt > 7u) { hi.w = hi.w + h3q_dot8(wq, h3z[7u * lq + c2] * cf[0], h3z[7u * lq + c2 + 1u] * cf[1]); }
+        }
+    }
+    lo = lo + subgroupShuffleXor(lo, 1u);
+    lo = lo + subgroupShuffleXor(lo, 2u);
+    lo = lo + subgroupShuffleXor(lo, 4u);
+    if (nt > 4u) {
+        hi = hi + subgroupShuffleXor(hi, 1u);
+        hi = hi + subgroupShuffleXor(hi, 2u);
+        hi = hi + subgroupShuffleXor(hi, 4u);
+    }
+    let rsc = h3q_urs(o);
+    lo = lo * rsc;
+    hi = hi * rsc;
+    let nw1 = 1.0 + h3u_nw[o];
+    let wh = j == 0u && d < hidden;
+    var vlo = vec4<f32>(0.0);
+    var vhi = vec4<f32>(0.0);
+    if (j == 0u) {
+        vlo.x = h3u_fold(0u, s, o, dd, lo.x, nw1, wh);
+        if (nt > 1u) { vlo.y = h3u_fold(1u, s, o, dd, lo.y, nw1, wh); }
+        if (nt > 2u) { vlo.z = h3u_fold(2u, s, o, dd, lo.z, nw1, wh); }
+        if (nt > 3u) { vlo.w = h3u_fold(3u, s, o, dd, lo.w, nw1, wh); }
+        if (nt > 4u) {
+            vhi.x = h3u_fold(4u, s, o, dd, hi.x, nw1, wh);
+            if (nt > 5u) { vhi.y = h3u_fold(5u, s, o, dd, hi.y, nw1, wh); }
+            if (nt > 6u) { vhi.z = h3u_fold(6u, s, o, dd, hi.z, nw1, wh); }
+            if (nt > 7u) { vhi.w = h3u_fold(7u, s, o, dd, hi.w, nw1, wh); }
+        }
+    }
+    vlo = vlo + subgroupShuffleXor(vlo, 8u);
+    vlo = vlo + subgroupShuffleXor(vlo, 16u);
+    if (nt > 4u) {
+        vhi = vhi + subgroupShuffleXor(vhi, 8u);
+        vhi = vhi + subgroupShuffleXor(vhi, 16u);
+    }
+    if (lane == 0u && d < hidden) {
+        for (var t = 0u; t < nt; t = t + 1u) {
+            var v = vlo[t & 3u];
+            if (t >= 4u) { v = vhi[t & 3u]; }
+            h3u_out[t * h3u_p.os + d] = v;
+        }
+    }
+}
 "#;
 
 /// q8 hyper-connection rows (the `hc3_down4q` layout) back to f16 rows `[rows][cols]`, w = code · row scale ·
@@ -6550,6 +6649,11 @@ pub(crate) struct Pipes {
     t_hc_upfold: wgpu::ComputePipeline,
     t_q82_matvec: wgpu::ComputePipeline,
     t_q82_matvec_sg: Option<wgpu::ComputePipeline>,
+    /// `q4t_q82_mvn{nt}r{q82_mvn_r}` for each `Q82MVN_NT` (Apple GPUs; `CMF_QWEN_Q82MVN=0` keeps
+    /// `q4t_q82_matvec`, `=1` builds them on other 32-lane devices).
+    t_q82_mvn: [Option<wgpu::ComputePipeline>; 4],
+    /// `q4tp_mvn{nt}r{r}` for each `Q4MVN_NT` (Apple GPUs; `CMF_QWEN_Q4MVN=0` keeps the batch kernels).
+    t_q4_mvn: [Option<wgpu::ComputePipeline>; 5],
     t_inject: wgpu::ComputePipeline,
     t_gdn_norm: wgpu::ComputePipeline,
     t_route: wgpu::ComputePipeline,
@@ -6587,6 +6691,10 @@ pub(crate) struct Pipes {
     /// expert GEMMs on the matrix units; None without cooperative matrices,
     /// 32-lane subgroups, on rejection, or with `CMF_QWEN_MM=0`.
     mm: Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)>,
+    /// `q82_mm_c8`: the q8_2f prompt GEMM on 8×8 simdgroup matrices (Apple; None elsewhere).
+    c8_q82: Option<wgpu::ComputePipeline>,
+    /// `q4t_f16_pair_c8`: the prompt frames' f16 pair GEMM on 8×8 simdgroup matrices (Apple; None elsewhere).
+    pair_c8: Option<wgpu::ComputePipeline>,
     /// `q4g_mm_gu64q2`: the gate/up GEMM for q2tp banks (same layout as `mm.0`).
     mm_gu_q2: Option<wgpu::ComputePipeline>,
     /// `q4t_f16_pair_coop` (`QWEN4_MM_WGSL`): the prompt frames' f16 pair GEMMs
@@ -6744,6 +6852,692 @@ fn qwen_module(c: &Ctx, label: &str, src: &str) -> wgpu::ShaderModule {
     }
 }
 
+/// The token counts `q4t_q82_mvn*` is built for: a window of `nt` tokens runs the smallest one at least `nt`
+/// (the eight-token one masks the tokens past `nt`).
+const Q82MVN_NT: [usize; 4] = [2, 3, 4, 8];
+
+/// `q4t_q82_mvn{nt}r{r}`: the q8_2f matvec of a verify window of `nt` tokens (`QWEN4_SG_WGSL` module, 32-lane
+/// subgroups). A row block of `r` rows lives on a 32-lane group (eight a 256-lane workgroup): each lane reads a
+/// weight word once for the window, the column scales and every token's x once for the block's rows, and the
+/// `r * nt` sums meet in one butterfly that halves the values each xor step (`r * nt` shuffles, not `5 r nt`).
+/// The one-token kernel's products (`dot(q, x * s)`), in another order.
+fn q82_mvn_wgsl(nt: usize, r: usize) -> String {
+    use std::fmt::Write as _;
+    let v = (r * nt).next_power_of_two();
+    assert!(v <= 32 && nt >= 2 && r >= 1);
+    let lv = v.trailing_zeros() as usize;
+    let rows_wg = 8 * r;
+    let mut s = String::new();
+    let _ = writeln!(s, "@compute @workgroup_size(256)");
+    let _ = writeln!(
+        s,
+        "fn q4t_q82_mvn{nt}r{r}(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{"
+    );
+    s += "    let rows = tq_p.rows;\n    let ngrp = tq_p.ngrp;\n    let xs4 = tq_p.xs4;\n    let qbytes = rows * tq_p.cols;\n";
+    s += "    let rs0 = qbytes >> 2u;\n    let cs0h = (qbytes >> 1u) + rows;\n    let nlive = max(tq_p.nt, 1u);\n";
+    s += "    let l = lid & 31u;\n    let g = lid >> 5u;\n";
+    for t in 0..nt {
+        let _ = writeln!(s, "    let xo{t} = min({t}u, nlive - 1u) * xs4;");
+    }
+    let _ = writeln!(s, "    let blocks = (rows + {}u) / {rows_wg}u;", rows_wg - 1);
+    s += "    var wb = wid.x;\n    loop {\n        if (wb >= blocks) { break; }\n";
+    let _ = writeln!(s, "        let row0 = wb * {rows_wg}u + g * {r}u;");
+    for k in 0..r {
+        let _ = writeln!(s, "        let rw{k} = min(row0 + {k}u, rows - 1u) * ngrp;");
+    }
+    for k in 0..r {
+        for t in 0..nt {
+            let _ = writeln!(s, "        var a{k}_{t} = 0.0;");
+        }
+    }
+    s += "        var i = l;\n        loop {\n            if (i + 32u >= ngrp) { break; }\n";
+    s += "            let s0 = tq_f16x4(cs0h + i * 4u);\n            let s1 = tq_f16x4(cs0h + (i + 32u) * 4u);\n";
+    for t in 0..nt {
+        let _ = writeln!(s, "            let x{t}a = tq_x[xo{t} + i] * s0;\n            let x{t}b = tq_x[xo{t} + i + 32u] * s1;");
+    }
+    for k in 0..r {
+        let _ = writeln!(s, "            let q{k}a = tq_i8x4(tq_w[rw{k} + i]);\n            let q{k}b = tq_i8x4(tq_w[rw{k} + i + 32u]);");
+        for t in 0..nt {
+            let _ = writeln!(s, "            a{k}_{t} = a{k}_{t} + dot(q{k}a, x{t}a) + dot(q{k}b, x{t}b);");
+        }
+    }
+    s += "            i = i + 64u;\n        }\n        loop {\n            if (i >= ngrp) { break; }\n";
+    s += "            let s0 = tq_f16x4(cs0h + i * 4u);\n";
+    for t in 0..nt {
+        let _ = writeln!(s, "            let x{t}a = tq_x[xo{t} + i] * s0;");
+    }
+    for k in 0..r {
+        let _ = writeln!(s, "            let q{k}a = tq_i8x4(tq_w[rw{k} + i]);");
+        for t in 0..nt {
+            let _ = writeln!(s, "            a{k}_{t} = a{k}_{t} + dot(q{k}a, x{t}a);");
+        }
+    }
+    s += "            i = i + 32u;\n        }\n";
+    // the butterfly: at xor mask m the upper lanes keep the upper half of the values, the lower lanes the lower
+    // half, and each adds what its partner sent of the half it keeps
+    let mut cur: Vec<String> =
+        (0..v).map(|j| if j < r * nt { format!("a{}_{}", j / nt, j % nt) } else { "0.0".to_string() }).collect();
+    let mut mask = 16usize;
+    let mut step = 0usize;
+    while cur.len() > 1 {
+        let h = cur.len() / 2;
+        let _ = writeln!(s, "        let up{step} = (l & {mask}u) != 0u;");
+        let mut next = Vec::with_capacity(h);
+        for j in 0..h {
+            let (lo, hi) = (&cur[j], &cur[h + j]);
+            let _ = writeln!(
+                s,
+                "        let m{step}_{j} = select({lo}, {hi}, up{step}) + subgroupShuffleXor(select({hi}, {lo}, up{step}), {mask}u);"
+            );
+            next.push(format!("m{step}_{j}"));
+        }
+        cur = next;
+        mask >>= 1;
+        step += 1;
+    }
+    let _ = writeln!(s, "        var fin = {};", cur[0]);
+    while mask >= 1 {
+        let _ = writeln!(s, "        fin = fin + subgroupShuffleXor(fin, {mask}u);");
+        mask >>= 1;
+    }
+    let low = (1usize << (5 - lv)) - 1;
+    let _ = writeln!(s, "        let idx = l >> {}u;", 5 - lv);
+    let _ = writeln!(s, "        let kr = idx / {nt}u;\n        let t = idx % {nt}u;\n        let row = row0 + kr;");
+    let _ = writeln!(s, "        if ((l & {low}u) == 0u && idx < {}u && row < rows && t < nlive) {{", r * nt);
+    s += "            let rw = unpack2x16float(tq_w[rs0 + (row >> 1u)]);\n            var sc = rw.x;\n";
+    s += "            if ((row & 1u) == 1u) { sc = rw.y; }\n            tq_y[t * tq_p.ys + row] = fin * sc;\n        }\n";
+    s += "        wb = wb + nwg.x;\n    }\n}\n";
+    s
+}
+
+/// Every `q4t_q82_mvn*` entry point (`Q82MVN_NT` by rows a group 2 and 4), appended to the subgroup module.
+fn q82_mvn_src() -> &'static str {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut s = String::new();
+        for r in [2, 4] {
+            for nt in Q82MVN_NT {
+                s += &q82_mvn_wgsl(nt, r);
+            }
+        }
+        s
+    })
+}
+
+/// Rows a 32-lane group in `q4t_q82_mvn*`: `CMF_QWEN_Q82MVN_R` (2 or 4, default 2). Apple M5 (10-core GPU,
+/// Qwen4-35B-A3B q8_2f, µs a call for 1 / 2 / 4 / 8 tokens): GDN in_proj_qkv 8192×2048 119 / 128 / 128 / 218 with
+/// two rows (237 at nt 8 with four), out_proj 2048×4096 61 / 65 / 65 / 126 (153); lm_head 248320×2048 3473 / 3727 /
+/// 3755 (four rows 3648 / 3685). `q4t_q82_matvec` before it: 120 / 179 / 183 / 273, 61 / 79 / 80 / 126, 3478 / 5320
+/// / 5412.
+fn q82_mvn_r() -> usize {
+    static R: OnceLock<usize> = OnceLock::new();
+    *R.get_or_init(|| match std::env::var("CMF_QWEN_Q82MVN_R").ok().as_deref().map(str::trim) {
+        Some("4") => 4,
+        _ => 2,
+    })
+}
+
+/// `q82_mm_c8`: the q8_2f prompt GEMM y[nt][rows] = x[nt][cols]·Wᵀ on Apple's 8×8 f32 simdgroup matrices —
+/// the trainer's `gemm_nt_coop8` (64×64 tile, 2×2 SIMD groups of sixteen 8×8 accumulators, K steps of 8 staged in
+/// 6 KB of workgroup memory, llama.cpp `kernel_mul_mm`'s simdgroup-matrix scheme) with the q8_2f weight staged as
+/// int8 · row scale and the activations times the column field, both in f32: the scalar `q8_2f_mm_r2`'s
+/// factors, the 16×16 path's f16 rounding absent.
+fn c8_q82_src() -> String {
+    let src = super::COOP8_NT_SRC;
+    let w_old = "x = wmm[((n0 + r) * cols + kc) >> 2u];";
+    let x_old = "x = xmm[((m0 + r) * cols + kc) >> 2u];";
+    assert_eq!(src.matches(w_old).count(), 2, "coop8 source: weight loads");
+    assert_eq!(src.matches(x_old).count(), 2, "coop8 source: activation loads");
+    let head = "@group(0) @binding(0) var<storage, read> qmm: array<u32>;\n\
+fn c8_w4(r: u32, kc: u32, cols: u32, rows: u32) -> vec4<f32> {\n\
+  let w = qmm[(r * cols + kc) >> 2u];\n\
+  let rw = unpack2x16float(qmm[((rows * cols) >> 2u) + (r >> 1u)]);\n\
+  let rs = select(rw.x, rw.y, (r & 1u) == 1u);\n\
+  return vec4<f32>(f32(i32(w << 24u) >> 24u), f32(i32(w << 16u) >> 24u), f32(i32(w << 8u) >> 24u), f32(i32(w) >> 24u)) * rs;\n\
+}\n\
+fn c8_cf4(kc: u32, cols: u32, rows: u32) -> vec4<f32> {\n\
+  let hh = ((rows * cols) >> 1u) + rows + kc;\n\
+  let w = hh >> 1u;\n\
+  let a = unpack2x16float(qmm[w]);\n\
+  let b = unpack2x16float(qmm[w + 1u]);\n\
+  if ((hh & 1u) == 0u) { return vec4<f32>(a.x, a.y, b.x, b.y); }\n\
+  let c = unpack2x16float(qmm[w + 2u]);\n\
+  return vec4<f32>(a.y, b.x, b.y, c.x);\n\
+}\n";
+    src.replace("@group(0) @binding(0) var<storage, read> wmm: array<vec4<f32>>;\n", head)
+        .replace(w_old, "x = c8_w4(n0 + r, kc, cols, rows);")
+        .replace(x_old, "x = xmm[((m0 + r) * cols + kc) >> 2u] * c8_cf4(kc, cols, rows);")
+        .replace("fn gemm_nt_coop8(", "fn q82_mm_c8(")
+}
+
+/// `q4t_f16_pair_c8`: the prompt frames' f16 pair GEMM (`q4t_f16_pair_mm`'s bindings, uniform, split-K partials
+/// and epilogue: A rows to ya, SiLU(v·inv) under act & 1; B rows to yb at yb_off, σ under act & 2) on Apple's 8×8
+/// f32 simdgroup matrices, `gemm_nt_coop8`'s tile: 64 rows × 64 tokens a workgroup, 2×2 SIMD groups of sixteen
+/// accumulators, K steps of 8 staged in 6 KB, the next step's loads in registers behind the math. The finished
+/// accumulators go out through an 8×8 scratch per SIMD group (the epilogue needs each element). The scalar kernel
+/// made four FMAs of five workgroup loads; the hyper-connections' two GEMMs a layer were 38 % of an Apple M5 prompt.
+fn c8_pair_src() -> String {
+    use std::fmt::Write;
+    let mut s = String::from(
+        "enable wgpu_cooperative_matrix;
+struct TmmP { cols: u32, rows_a: u32, rows_b: u32, act: u32, inv: f32, yb_off: u32, nt: u32, xs: u32,
+              yas: u32, ybs: u32, kc: u32, ks: u32, _c: u32, _d: u32, _e: u32, _f: u32 };
+@group(0) @binding(0) var<storage, read>       pc_a    : array<u32>;
+@group(0) @binding(1) var<storage, read>       pc_b    : array<u32>;
+@group(0) @binding(2) var<storage, read>       pc_x    : array<f32>;
+@group(0) @binding(3) var<storage, read_write> pc_ya   : array<f32>;
+@group(0) @binding(4) var<storage, read_write> pc_yb   : array<f32>;
+@group(0) @binding(5) var<uniform>             pc_p    : TmmP;
+@group(0) @binding(6) var<storage, read_write> pc_part : array<f32>;
+var<workgroup> sm: array<f32, 1536>;
+var<workgroup> sc: array<f32, 256>;
+// four f16 weights of row `row` of [A; B] from column k (k + 3 < kend)
+fn pc_w4(row: u32, k: u32, kend: u32) -> vec4<f32> {
+  let ra = pc_p.rows_a;
+  if (row >= ra + pc_p.rows_b || k >= kend) { return vec4<f32>(0.0); }
+  var lo = vec2<f32>(0.0);
+  var hi = vec2<f32>(0.0);
+  if (row < ra) {
+    let o = (row * pc_p.cols + k) >> 1u;
+    lo = unpack2x16float(pc_a[o]);
+    hi = unpack2x16float(pc_a[o + 1u]);
+  } else {
+    let o = ((row - ra) * pc_p.cols + k) >> 1u;
+    lo = unpack2x16float(pc_b[o]);
+    hi = unpack2x16float(pc_b[o + 1u]);
+  }
+  return vec4<f32>(lo.x, lo.y, hi.x, hi.y);
+}
+fn pc_x4(t: u32, k: u32, kend: u32) -> vec4<f32> {
+  if (t >= pc_p.nt || k >= kend) { return vec4<f32>(0.0); }
+  let o = t * pc_p.xs + k;
+  return vec4<f32>(pc_x[o], pc_x[o + 1u], pc_x[o + 2u], pc_x[o + 3u]);
+}
+fn pc_out(t: u32, row: u32, v0: f32, z: u32) {
+  let ra = pc_p.rows_a;
+  let total = ra + pc_p.rows_b;
+  if (t >= pc_p.nt || row >= total) { return; }
+  if (pc_p.ks > 1u) { pc_part[(z * pc_p.nt + t) * total + row] = v0; return; }
+  var v = v0;
+  if (row >= ra) {
+    if ((pc_p.act & 2u) != 0u) { v = 1.0 / (1.0 + exp(-v)); }
+    pc_yb[t * pc_p.ybs + pc_p.yb_off + row - ra] = v;
+  } else {
+    if ((pc_p.act & 1u) != 0u) { let zz = v * pc_p.inv; v = zz / (1.0 + exp(-zz)); }
+    pc_ya[t * pc_p.yas + row] = v;
+  }
+}
+@compute @workgroup_size(128)
+fn q4t_f16_pair_c8(@builtin(workgroup_id) wid: vec3<u32>,
+                   @builtin(local_invocation_index) tid: u32,
+                   @builtin(subgroup_id) sg: u32) {
+  let m0 = wid.y * 64u;
+  let n0 = wid.x * 64u;
+  let kbeg = wid.z * pc_p.kc;
+  let kend = max(kbeg, min(pc_p.cols, kbeg + pc_p.kc));
+  let wy = sg / 2u;
+  let wx = sg % 2u;
+  let nkt = (kend - kbeg + 7u) / 8u;
+",
+    );
+    for i in 0..4 {
+        for j in 0..4 {
+            let _ = writeln!(s, "  var c{i}_{j}: coop_mat8x8<f32, C>;");
+        }
+    }
+    s += "  let r = tid / 2u;
+  let kq = (tid % 2u) * 4u;
+  var ra0 = pc_x4(m0 + r, kbeg + kq, kend);
+  var rb0 = pc_w4(n0 + r, kbeg + kq, kend);
+  var kt = 0u;
+  loop {
+    if (kt >= nkt) { break; }
+    workgroupBarrier();
+    { let d = r * 12u + kq; sm[d] = ra0.x; sm[d + 1u] = ra0.y; sm[d + 2u] = ra0.z; sm[d + 3u] = ra0.w; }
+    { let d = 768u + r * 12u + kq; sm[d] = rb0.x; sm[d + 1u] = rb0.y; sm[d + 2u] = rb0.z; sm[d + 3u] = rb0.w; }
+    workgroupBarrier();
+    if (kt + 1u < nkt) {
+      let k = kbeg + (kt + 1u) * 8u + kq;
+      ra0 = pc_x4(m0 + r, k, kend);
+      rb0 = pc_w4(n0 + r, k, kend);
+    }
+    {
+";
+    for j in 0..4 {
+        let _ = writeln!(s, "      let b{j} = coopLoad<coop_mat8x8<f32, B>>(&sm[768u + (wx * 32u + {}u) * 12u], 12u);", 8 * j);
+    }
+    for i in 0..4 {
+        let _ = writeln!(s, "      let a{i} = coopLoadT<coop_mat8x8<f32, A>>(&sm[(wy * 32u + {}u) * 12u], 12u);", 8 * i);
+        for j in 0..4 {
+            let _ = writeln!(s, "      c{i}_{j} = coopMultiplyAdd(a{i}, b{j}, c{i}_{j});");
+        }
+    }
+    s += "    }
+    kt = kt + 1u;
+  }
+  let lane = tid - sg * 32u;
+  let sb0 = sg * 64u;
+  let er = (lane * 2u) / 8u;
+  let ec = (lane * 2u) % 8u;
+";
+    for i in 0..4 {
+        for j in 0..4 {
+            let _ = writeln!(s, "  coopStoreT(c{i}_{j}, &sc[sb0], 8u);\n  workgroupBarrier();");
+            let _ = writeln!(
+                s,
+                "  {{ let m = m0 + wy * 32u + {}u + er; let n = n0 + wx * 32u + {}u + ec;\n    \
+                 pc_out(m, n, sc[sb0 + lane * 2u], wid.z); pc_out(m, n + 1u, sc[sb0 + lane * 2u + 1u], wid.z); }}\n  workgroupBarrier();",
+                8 * i,
+                8 * j
+            );
+        }
+    }
+    s += "}\n";
+    s
+}
+
+/// `q4t_f16_pair_c8` where the card has 8×8 simdgroup matrices only (Apple); `CMF_QWEN_C8=0` keeps the scalar GEMM.
+fn build_c8_pair(c: &Ctx) -> Option<wgpu::ComputePipeline> {
+    if !super::coop8_active() || std::env::var("CMF_QWEN_C8").as_deref() == Ok("0") {
+        return None;
+    }
+    let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = qwen_module(c, "qwen4-c8-pair", &c8_pair_src());
+    let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("q4t_f16_pair_c8"),
+        layout: None,
+        module: &module,
+        entry_point: Some("q4t_f16_pair_c8"),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants: &[],
+            zero_initialize_workgroup_memory: qwen_checked(),
+        },
+        cache: c.pipeline_cache.as_ref(),
+    });
+    let ev = pollster::block_on(sv.pop());
+    let ei = pollster::block_on(si.pop());
+    if let Some(e) = ev.or(ei) {
+        tracing::warn!("qwen4 f16 pair simdgroup GEMM rejected: {e}");
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        return None;
+    }
+    Some(p)
+}
+
+/// `q82_mm_c8` where the card has 8×8 simdgroup matrices only (Apple); `CMF_QWEN_C8=0` keeps the scalar GEMM.
+fn build_c8_q82(c: &Ctx) -> Option<wgpu::ComputePipeline> {
+    if !super::coop8_active() || std::env::var("CMF_QWEN_C8").as_deref() == Ok("0") {
+        return None;
+    }
+    let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = qwen_module(c, "qwen4-c8-q82", &c8_q82_src());
+    let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("q82_mm_c8"),
+        layout: None,
+        module: &module,
+        entry_point: Some("q82_mm_c8"),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            constants: &[],
+            zero_initialize_workgroup_memory: qwen_checked(),
+        },
+        cache: c.pipeline_cache.as_ref(),
+    });
+    let ev = pollster::block_on(sv.pop());
+    let ei = pollster::block_on(si.pop());
+    if let Some(e) = ev.or(ei) {
+        tracing::warn!("qwen4 q8_2f simdgroup GEMM rejected: {e}");
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        return None;
+    }
+    tracing::info!("qwen4 prompt q8_2f GEMMs on 8x8 simdgroup matrices (q82_mm_c8)");
+    Some(p)
+}
+
+/// The token counts `q4tp_mvn*` is built for: a window of `nt` tokens runs the smallest one at least `nt`; one token
+/// runs `q4tp_mvn1r*` too (`q4mv1_on`).
+const Q4MVN_NT: [usize; 5] = [1, 2, 3, 4, 8];
+
+/// `q4tp_mvn{nt}r{r}`: the q4tp dense matvec of a verify window of `nt` tokens, llama.cpp `mul_mv_ext` / the
+/// q4 `mul_mv`'s rows-a-SIMD-group layout on 32-lane subgroups: `r` rows a group (eight groups a 256-lane workgroup),
+/// each lane one 32-weight group of every row at a time (16 B of nibbles, a vec4 load, adjacent lanes adjacent
+/// groups), its eight activation vec4 a token loaded once for the `r` rows, each nibble word unpacked once for every
+/// token, the group's scale (exp2(lo + code·step), the row's 5-bit code) applied once a group; one `subgroupAdd`
+/// a (row, token). The batch kernel it replaces in a window (`q4tp_matvec4_bku`) re-reads the activations a row and
+/// reduces through workgroup memory: 43 GB/s at four tokens on an M5 against 99 at one.
+fn q4mvn_wgsl(nt: usize, r: usize) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(s, "@compute @workgroup_size(256)");
+    let _ = writeln!(
+        s,
+        "fn q4tp_mvn{nt}r{r}(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{"
+    );
+    s += "    let gpr = q4m_p.gpr;\n    let rows = q4m_p.rows;\n    let params_w = rows * gpr * 4u;\n";
+    s += "    let codes_b = rows * gpr * 16u + rows * 4u;\n    let cstride = (gpr * 5u + 7u) / 8u;\n";
+    s += "    let nlive = max(q4m_p.nt, 1u);\n    let l = lid & 31u;\n    let sg = lid >> 5u;\n";
+    for t in 0..nt {
+        let _ = writeln!(s, "    let xo{t} = min({t}u, nlive - 1u) * q4m_p.xs4;");
+    }
+    let _ = writeln!(s, "    let blocks = (rows + {}u) / {}u;", 8 * r - 1, 8 * r);
+    s += "    var wb = wid.x;\n    loop {\n        if (wb >= blocks) { break; }\n";
+    let _ = writeln!(s, "        let row0 = wb * {}u + sg * {r}u;", 8 * r);
+    for k in 0..r {
+        let _ = writeln!(s, "        let rw{k} = min(row0 + {k}u, rows - 1u);");
+        let _ = writeln!(s, "        let pr{k} = unpack2x16float(q4m_w[params_w + rw{k}]);");
+        let _ = writeln!(s, "        let cb{k} = codes_b + rw{k} * cstride;");
+        for t in 0..nt {
+            let _ = writeln!(s, "        var a{k}_{t} = 0.0;");
+        }
+    }
+    s += "        var g = l;\n        loop {\n            if (g >= gpr) { break; }\n";
+    s += "            let bit = g * 5u;\n            let cbo = bit >> 3u;\n            let sh = bit & 7u;\n";
+    for k in 0..r {
+        let _ = writeln!(s, "            let wv{k} = q4m_v[rw{k} * gpr + g];");
+        let _ = writeln!(
+            s,
+            "            let cw{k} = (q4m_byte(cb{k} + cbo) | (q4m_byte(cb{k} + cbo + 1u) << 8u)) >> sh;"
+        );
+        let _ = writeln!(s, "            let sc{k} = exp2(pr{k}.x + f32(cw{k} & 31u) * pr{k}.y);");
+        for t in 0..nt {
+            let _ = writeln!(s, "            var p{k}_{t} = 0.0;");
+        }
+    }
+    for j in 0..4 {
+        let comp = ["x", "y", "z", "w"][j];
+        s += "            {\n";
+        for t in 0..nt {
+            let _ = writeln!(
+                s,
+                "            let xa{t} = q4m_x[xo{t} + g * 8u + {}u];\n            let xb{t} = q4m_x[xo{t} + g * 8u + {}u];",
+                2 * j,
+                2 * j + 1
+            );
+        }
+        for k in 0..r {
+            let _ = writeln!(s, "            let lo{k} = q4m_lo(wv{k}.{comp});\n            let hi{k} = q4m_hi(wv{k}.{comp});");
+            for t in 0..nt {
+                let _ = writeln!(s, "            p{k}_{t} = p{k}_{t} + dot(lo{k}, xa{t}) + dot(hi{k}, xb{t});");
+            }
+        }
+        s += "            }\n";
+    }
+    for k in 0..r {
+        for t in 0..nt {
+            let _ = writeln!(s, "            a{k}_{t} = a{k}_{t} + sc{k} * p{k}_{t};");
+        }
+    }
+    s += "            g = g + 32u;\n        }\n";
+    for k in 0..r {
+        for t in 0..nt {
+            let _ = writeln!(s, "        let s{k}_{t} = subgroupAdd(a{k}_{t});");
+        }
+    }
+    s += "        if (l == 0u) {\n";
+    for k in 0..r {
+        for t in 0..nt {
+            let _ = writeln!(
+                s,
+                "            if (row0 + {k}u < rows && {t}u < nlive) {{ q4m_y[{t}u * q4m_p.ys + row0 + {k}u] = s{k}_{t}; }}"
+            );
+        }
+    }
+    s += "        }\n        wb = wb + nwg.x;\n    }\n}\n";
+    s
+}
+
+/// The `q4tp_mvn*` module: its bindings (the weight bound twice: u32 for the row params and codes, vec4 for the
+/// nibble tiles), the unpack helpers and every (token count, rows a group) entry point.
+fn q4mvn_src() -> String {
+    let mut s = String::from(
+        r#"struct Q4mP { gpr: u32, rows: u32, nt: u32, xs4: u32, ys: u32, _a: u32, _b: u32, _c: u32 };
+@group(0) @binding(0) var<storage, read>       q4m_w : array<u32>;
+@group(0) @binding(1) var<storage, read>       q4m_v : array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read>       q4m_x : array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> q4m_y : array<f32>;
+@group(0) @binding(4) var<uniform>             q4m_p : Q4mP;
+fn q4m_byte(off: u32) -> u32 {
+    return (q4m_w[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+// nibbles 0..3 and 4..7 of a word as (n - 8), the mantissa trick of `q4v_nib`
+fn q4m_lo(w: u32) -> vec4<f32> {
+    let m = vec4<u32>(w, w >> 4u, w >> 8u, w >> 12u) & vec4<u32>(0xFu);
+    return bitcast<vec4<f32>>(m | vec4<u32>(0x4B000000u)) - vec4<f32>(8388616.0);
+}
+fn q4m_hi(w: u32) -> vec4<f32> {
+    let m = vec4<u32>(w >> 16u, w >> 20u, w >> 24u, w >> 28u) & vec4<u32>(0xFu);
+    return bitcast<vec4<f32>>(m | vec4<u32>(0x4B000000u)) - vec4<f32>(8388616.0);
+}
+"#,
+    );
+    for r in [2, 4] {
+        for nt in Q4MVN_NT {
+            s += &q4mvn_wgsl(nt, r);
+        }
+    }
+    s
+}
+
+/// One token's q4tp matvecs on `q4tp_mvn1r*` (where it is built) instead of the dense subgroup kernels
+/// (`q4tp_rows`): `CMF_QWEN_Q4MV1=0` keeps those. Apple M5, Qwen4-35B-A3B q4tp trunk, µs a call: in_proj_qkv
+/// 8192×2048 88 with the dense kernel, the window kernel 66 at two tokens.
+fn q4mv1_on() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| std::env::var("CMF_QWEN_Q4MV1").as_deref() != Ok("0"))
+}
+
+/// True where one token's q4tp matvecs take `q4tp_mvn1r*`: the fused one-token launches step aside for it.
+fn q4mv1_active(p: &Pipes) -> bool {
+    q4mv1_on() && p.t_q4_mvn[0].is_some()
+}
+
+/// Rows a 32-lane group in `q4tp_mvn*`: `CMF_QWEN_Q4MVN_R` (2 or 4, default 2).
+fn q4mvn_r() -> usize {
+    static R: OnceLock<usize> = OnceLock::new();
+    *R.get_or_init(|| match std::env::var("CMF_QWEN_Q4MVN_R").ok().as_deref().map(str::trim) {
+        Some("4") => 4,
+        _ => 2,
+    })
+}
+
+/// `q4tp_mvn{nt}r{r}` for each `Q4MVN_NT` at `q4mvn_r()` rows a group: on Apple GPUs by default, `CMF_QWEN_Q4MVN=0/1`.
+fn build_q4mvn(c: &Ctx) -> [Option<wgpu::ComputePipeline>; 5] {
+    let on = match std::env::var("CMF_QWEN_Q4MVN").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple"),
+    };
+    if !on || !sg32_ok(c) {
+        return [None, None, None, None, None];
+    }
+    let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = qwen_module(c, "qwen4-q4mvn", &q4mvn_src());
+    let r = q4mvn_r();
+    let pipes = Q4MVN_NT.map(|nt| {
+        let ep = format!("q4tp_mvn{nt}r{r}");
+        c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(&ep),
+            layout: None,
+            module: &module,
+            entry_point: Some(&ep),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[],
+                zero_initialize_workgroup_memory: qwen_checked(),
+            },
+            cache: c.pipeline_cache.as_ref(),
+        })
+    });
+    let ev = pollster::block_on(sv.pop());
+    let ei = pollster::block_on(si.pop());
+    if let Some(e) = ev.or(ei) {
+        tracing::warn!("qwen4 q4tp window matvec rejected: {e}");
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        return [None, None, None, None, None];
+    }
+    pipes.map(Some)
+}
+
+/// Token rows a pass of `q4g_sm_gu` / `q4g_sm_dn` keeps in registers: `CMF_QWEN_SM_TB` (4, 8 or 16; default 8).
+fn sm_tb() -> usize {
+    static S: OnceLock<usize> = OnceLock::new();
+    *S.get_or_init(|| match std::env::var("CMF_QWEN_SM_TB").ok().as_deref().map(str::trim) {
+        Some("4") => 4,
+        Some("16") => 16,
+        _ => 8,
+    })
+}
+
+/// 32-column groups of the token rows `q4g_sm_*` stage in workgroup memory at a time.
+const SM_KC: usize = 8;
+
+/// The prompt frames' expert GEMMs on scalar tiles (`q4g_sm_gu` / `q4g_sm_dn`), for cards without
+/// 16×16 matrix units (Apple): the bindings, segment table (`q4g_segs`) and launch grid of
+/// `q4g_mm_gu` / `q4g_mm_dn` — a workgroup per (64-row tile, expert segment), a lane a row
+/// (gate and up both on the gate/up side). The segment's tokens go `tb` at a time: their rows
+/// staged `SM_KC` groups at once in workgroup memory, each weight word dequantized once
+/// for all of them (nibble − 8, scale exp2(lo + code·step)) into `tb` f32 sums a matrix.
+/// The per-winner kernels (`q4g_gu_q4tp4`) dequantize a word once a (token, expert) winner.
+fn sm_wgsl(tb: usize) -> String {
+    use std::fmt::Write;
+    let kc = SM_KC;
+    let xs = tb * kc * 8;
+    let mut s = String::new();
+    s += "enable wgpu_binding_array;\n";
+    s += "struct SmBank { words: array<u32> };\n";
+    s += "struct SmGuP { gpr: u32, inter: u32, slots: u32, mat16: u32, lim: f32, segment_slots: u32, p0: u32, p1: u32 };\n";
+    s += "struct SmDnP { gpr: u32, hidden: u32, slots: u32, mat16: u32, segment_slots: u32, p0: u32, p1: u32, p2: u32 };\n";
+    s += "@group(0) @binding(0) var<storage, read>       smg_gw  : binding_array<SmBank, 8>;\n";
+    s += "@group(0) @binding(1) var<storage, read>       smg_uw  : binding_array<SmBank, 8>;\n";
+    s += "@group(0) @binding(2) var<storage, read>       smg_x   : array<vec4<f32>>;\n";
+    s += "@group(0) @binding(4) var<storage, read_write> smg_act : array<f32>;\n";
+    s += "@group(0) @binding(5) var<storage, read>       smg_ord : array<u32>;\n";
+    s += "@group(0) @binding(6) var<storage, read>       smg_seg : array<vec4<u32>>;\n";
+    s += "@group(1) @binding(0) var<uniform>             smg_p   : SmGuP;\n";
+    s += "@group(0) @binding(0) var<storage, read>       smd_w   : binding_array<SmBank, 8>;\n";
+    s += "@group(0) @binding(1) var<storage, read>       smd_act : array<vec4<f32>>;\n";
+    s += "@group(0) @binding(3) var<storage, read>       smd_wt  : array<f32>;\n";
+    s += "@group(0) @binding(4) var<storage, read_write> smd_y   : array<f32>;\n";
+    s += "@group(0) @binding(5) var<storage, read>       smd_ord : array<u32>;\n";
+    s += "@group(0) @binding(6) var<storage, read>       smd_seg : array<vec4<u32>>;\n";
+    s += "@group(1) @binding(0) var<uniform>             smd_p   : SmDnP;\n";
+    let _ = writeln!(s, "var<workgroup> sm_x: array<vec4<f32>, {xs}>;");
+    let _ = writeln!(s, "var<workgroup> sm_xr: array<u32, {tb}>;");
+    s += "var<workgroup> sm_hdr: vec4<u32>;\n";
+    s += "fn sm_n4(w: u32, sh: u32) -> vec4<f32> {\n";
+    s += "    return vec4<f32>((vec4<u32>(w >> sh) >> vec4<u32>(0u, 4u, 8u, 12u)) & vec4<u32>(15u)) - vec4<f32>(8.0);\n}\n";
+    for (f, b) in [("sm_gw", "smg_gw"), ("sm_uw", "smg_uw"), ("sm_dw", "smd_w")] {
+        let _ = writeln!(s, "fn {f}(seg: u32, o: u32) -> u32 {{ return {b}[seg].words[o]; }}");
+        // five code bits at bit `bit` of the code bytes from byte `c0`
+        let _ = writeln!(
+            s,
+            "fn {f}c(seg: u32, c0: u32, bit: u32) -> u32 {{\n    let o = c0 + (bit >> 3u);\n    \
+             let lo = ({f}(seg, o >> 2u) >> ((o & 3u) * 8u)) & 0xFFu;\n    \
+             let hi = ({f}(seg, (o + 1u) >> 2u) >> (((o + 1u) & 3u) * 8u)) & 0xFFu;\n    \
+             return ((lo | (hi << 8u)) >> (bit & 7u)) & 31u;\n}}"
+        );
+    }
+    // one kernel: `gu` the gate/up side, else the down side
+    for gu in [true, false] {
+        let (name, p, seg, ord, xin) = if gu {
+            ("q4g_sm_gu", "smg_p", "smg_seg", "smg_ord", "smg_x")
+        } else {
+            ("q4g_sm_dn", "smd_p", "smd_seg", "smd_ord", "smd_act")
+        };
+        let rows = if gu { "inter" } else { "hidden" };
+        let _ = writeln!(
+            s,
+            "@compute @workgroup_size(64)\nfn {name}(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{"
+        );
+        let _ = writeln!(
+            s,
+            "    if (lid == 0u) {{ var h = vec4<u32>(0u); if (wid.y < {seg}[4096].x) {{ h = {seg}[wid.y]; }} sm_hdr = h; }}"
+        );
+        s += "    let hdr = workgroupUniformLoad(&sm_hdr);\n    let cnt = hdr.z;\n";
+        let _ = writeln!(s, "    let seg = hdr.x / {p}.segment_slots;\n    let local = hdr.x - seg * {p}.segment_slots;");
+        let _ = writeln!(s, "    let gpr = {p}.gpr;\n    let rows = {p}.{rows};\n    let base16 = local * {p}.mat16;");
+        s += "    let cst = (gpr * 5u + 7u) / 8u;\n    let row = wid.x * 64u + lid;\n    let r = min(row, rows - 1u);\n";
+        s += "    let pw = (base16 + rows * gpr * 8u + r * 2u) >> 1u;\n";
+        if gu {
+            s += "    let plg = unpack2x16float(sm_gw(seg, pw));\n    let plu = unpack2x16float(sm_uw(seg, pw));\n";
+        } else {
+            s += "    let pld = unpack2x16float(sm_dw(seg, pw));\n";
+        }
+        s += "    let cod8 = (base16 + rows * gpr * 8u + rows * 2u) * 2u + r * cst;\n";
+        s += "    let w0 = (base16 >> 1u) + r * gpr * 4u;\n";
+        let _ = writeln!(s, "    for (var tb = 0u; tb < cnt; tb = tb + {tb}u) {{");
+        s += "        workgroupBarrier();\n";
+        // the x row (gate/up: the token's normed row; down: the winner's activation row) of each token
+        let xrow = if gu { format!("({ord}[hdr.y + tb + lid] / {p}.slots) * gpr * 8u") } else { format!("{ord}[hdr.y + tb + lid] * gpr * 8u") };
+        let _ = writeln!(
+            s,
+            "        if (lid < {tb}u) {{ var xr = 0xFFFFFFFFu; if (tb + lid < cnt) {{ xr = {xrow}; }} sm_xr[lid] = xr; }}"
+        );
+        for t in 0..tb {
+            if gu {
+                let _ = writeln!(s, "        var g{t} = 0.0;\n        var u{t} = 0.0;");
+            } else {
+                let _ = writeln!(s, "        var d{t} = 0.0;");
+            }
+        }
+        let _ = writeln!(s, "        for (var k0 = 0u; k0 < gpr; k0 = k0 + {kc}u) {{");
+        s += "            workgroupBarrier();\n";
+        let _ = writeln!(s, "            for (var e = lid; e < {xs}u; e = e + 64u) {{");
+        let _ = writeln!(s, "                let t = e / {}u;\n                let o = e - t * {}u;", kc * 8, kc * 8);
+        s += "                let xr = sm_xr[t];\n                var v = vec4<f32>(0.0);\n";
+        let _ = writeln!(s, "                if (xr != 0xFFFFFFFFu && k0 * 8u + o < gpr * 8u) {{ v = {xin}[xr + k0 * 8u + o]; }}");
+        s += "                sm_x[e] = v;\n            }\n            workgroupBarrier();\n";
+        let _ = writeln!(s, "            let kn = min({kc}u, gpr - k0);");
+        s += "            for (var kk = 0u; kk < kn; kk = kk + 1u) {\n                let k = k0 + kk;\n";
+        if gu {
+            s += "                let sg = exp2(plg.x + f32(sm_gwc(seg, cod8, k * 5u)) * plg.y);\n";
+            s += "                let su = exp2(plu.x + f32(sm_uwc(seg, cod8, k * 5u)) * plu.y);\n";
+        } else {
+            s += "                let sd = exp2(pld.x + f32(sm_dwc(seg, cod8, k * 5u)) * pld.y);\n";
+        }
+        for j in 0..4 {
+            s += "                {\n";
+            if gu {
+                let _ = writeln!(s, "                    let qg = sm_gw(seg, w0 + k * 4u + {j}u);\n                    let qu = sm_uw(seg, w0 + k * 4u + {j}u);");
+                s += "                    let ga = sm_n4(qg, 0u) * sg;\n                    let gb = sm_n4(qg, 16u) * sg;\n";
+                s += "                    let ua = sm_n4(qu, 0u) * su;\n                    let ub = sm_n4(qu, 16u) * su;\n";
+            } else {
+                let _ = writeln!(s, "                    let qd = sm_dw(seg, w0 + k * 4u + {j}u);");
+                s += "                    let da = sm_n4(qd, 0u) * sd;\n                    let db = sm_n4(qd, 16u) * sd;\n";
+            }
+            for t in 0..tb {
+                let o = t * kc * 8;
+                let _ = writeln!(
+                    s,
+                    "                    {{ let xa = sm_x[{o}u + kk * 8u + {}u]; let xb = sm_x[{o}u + kk * 8u + {}u];",
+                    2 * j,
+                    2 * j + 1
+                );
+                if gu {
+                    let _ = writeln!(s, "                      g{t} = g{t} + dot(ga, xa) + dot(gb, xb); u{t} = u{t} + dot(ua, xa) + dot(ub, xb); }}");
+                } else {
+                    let _ = writeln!(s, "                      d{t} = d{t} + dot(da, xa) + dot(db, xb); }}");
+                }
+            }
+            s += "                }\n";
+        }
+        s += "            }\n        }\n";
+        for t in 0..tb {
+            let _ = writeln!(s, "        if (tb + {t}u < cnt && row < rows) {{");
+            let _ = writeln!(s, "            let bslot = {ord}[hdr.y + tb + {t}u];");
+            if gu {
+                let _ = writeln!(s, "            smg_act[bslot * rows + row] = (g{t} / (1.0 + exp(-g{t}))) * u{t};");
+            } else {
+                let _ = writeln!(s, "            smd_y[bslot * rows + row] = smd_wt[bslot] * d{t};");
+            }
+            s += "        }\n";
+        }
+        s += "    }\n}\n";
+    }
+    s
+}
+
 /// Does the adapter guarantee what `hc3_upfold` assumes of a subgroup: at
 /// least 32 lanes (its xor-8/16 shuffles), at most 128 (`hc3_down`'s
 /// per-subgroup tables), laid out linearly over the local index? Vulkan and
@@ -6826,6 +7620,51 @@ fn build_pair_coop(c: &Ctx) -> Option<wgpu::ComputePipeline> {
         return None;
     }
     Some(p)
+}
+
+/// The scalar-tile expert GEMMs (`sm_wgsl`) in `build_mm`'s place where it builds nothing: Apple GPUs
+/// by default (`CMF_QWEN_SM=0` keeps the per-winner kernels, `=1` builds them on any card).
+fn build_sm(
+    c: &Ctx,
+    gu: &wgpu::PipelineLayout,
+    dn: &wgpu::PipelineLayout,
+) -> Option<(wgpu::ComputePipeline, wgpu::ComputePipeline)> {
+    let want = match std::env::var("CMF_QWEN_SM").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple"),
+    };
+    if !want || std::env::var("CMF_QWEN_MM").as_deref() == Ok("0") {
+        return None;
+    }
+    let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let tb = sm_tb();
+    let module = qwen_module(c, "qwen4-sm", &sm_wgsl(tb));
+    let mk = |ep: &str, layout: &wgpu::PipelineLayout| {
+        c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(ep),
+            layout: Some(layout),
+            module: &module,
+            entry_point: Some(ep),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[],
+                zero_initialize_workgroup_memory: qwen_checked(),
+            },
+            cache: c.pipeline_cache.as_ref(),
+        })
+    };
+    let pg = mk("q4g_sm_gu", gu);
+    let pd = mk("q4g_sm_dn", dn);
+    let ev = pollster::block_on(sv.pop());
+    let ei = pollster::block_on(si.pop());
+    if let Some(e) = ev.or(ei) {
+        tracing::warn!("qwen4 scalar-tile expert GEMMs rejected: {e}");
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        return None;
+    }
+    tracing::info!("qwen4 prompt experts on scalar tiles (q4g_sm_gu / q4g_sm_dn, {tb} tokens a pass)");
+    Some((pg, pd))
 }
 
 /// The matrix-unit expert GEMMs, in isolation like HC v3: a rejection keeps
@@ -7093,10 +7932,23 @@ fn hc3_pipe(c: &Ctx, h: &Hc3, down: bool, k: u32) -> Option<wgpu::ComputePipelin
     let one = down && k & 0x8000 != 0;
     let split = k & 0x4000 != 0;
     let q8 = split && k & 0x2000 != 0;
+    // bit 12 with the q8 up: the up kernel that makes the SiLU'd low rows once a workgroup (`hc3_upfold4qz`)
+    let z = !down && q8 && k & 0x1000 != 0;
     let (ep, knob) = if down {
         (if q8 { "hc3_down4q" } else if split { "hc3_down4" } else if one { "hc3_down1" } else { "hc3_down" }, "H3_KD")
     } else {
-        (if q8 { "hc3_upfold4q" } else if split { "hc3_upfold4" } else { "hc3_upfold" }, "H3_KU")
+        (
+            if z {
+                "hc3_upfold4qz"
+            } else if q8 {
+                "hc3_upfold4q"
+            } else if split {
+                "hc3_upfold4"
+            } else {
+                "hc3_upfold"
+            },
+            "H3_KU",
+        )
     };
     // Validation and Internal both: a shader the translator or the driver
     // turns down (`CreateComputePipelineError::Internal`) is not a
@@ -7112,7 +7964,7 @@ fn hc3_pipe(c: &Ctx, h: &Hc3, down: bool, k: u32) -> Option<wgpu::ComputePipelin
             module: &h.module,
             entry_point: Some(ep),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[(knob, f64::from(k & 0x1FFF))],
+                constants: &[(knob, f64::from(k & 0x0FFF))],
                 zero_initialize_workgroup_memory: qwen_checked(),
             },
             cache: c.pipeline_cache.as_ref(),
@@ -7356,6 +8208,16 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         t_hc_upfold: pipe("q4t_hc_upfold"),
         t_q82_matvec: pipe("q4t_q82_matvec"),
         t_q82_matvec_sg: if volta_default(c, "CMF_QWEN_Q82T_SG") { build_sg_auto(c, &sgm, "q4t_q82_matvec_sg", "CMF_QWEN_Q82T_SG", opts()) } else { None },
+        t_q82_mvn: {
+            let on = match std::env::var("CMF_QWEN_Q82MVN").ok().as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple"),
+            };
+            let r = q82_mvn_r();
+            Q82MVN_NT.map(|nt| if on { build_sg_auto(c, &sgm, &format!("q4t_q82_mvn{nt}r{r}"), "CMF_QWEN_Q82MVN", opts()) } else { None })
+        },
+        t_q4_mvn: build_q4mvn(c),
         t_inject: pipe("q4t_inject"),
         t_gdn_norm: pipe("q4t_gdn_norm"),
         t_route: pipe("q4t_route"),
@@ -7387,7 +8249,9 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         g_sort: pipe("q4g_sort"),
         g_segs: pipe("q4g_segs"),
         g_cs: [pipe("q4g_cs_clear"), pipe("q4g_cs_count"), pipe("q4g_cs_scan"), pipe("q4g_cs_scatter")],
-        mm: build_mm(c, &gu_layout_t, &dn_layout_t),
+        mm: build_mm(c, &gu_layout_t, &dn_layout_t).or_else(|| build_sm(c, &gu_layout_t, &dn_layout_t)),
+        c8_q82: build_c8_q82(c),
+        pair_c8: build_c8_pair(c),
         mm_gu_q2: build_mm_q2(c, &gu_layout_t),
         pair_coop: build_pair_coop(c),
         t_hc_fold_t: pipe("q4t_hc_fold_t"),
@@ -7486,7 +8350,7 @@ fn sg_module<'a>(c: &Ctx, m: &'a SgModule) -> Option<&'a wgpu::ShaderModule> {
         let module = qwen_module(
             c,
             "qwen4-sg",
-            &format!("{QWEN4_WGSL}{QWEN4T_WGSL}{QWEN4_SG_WGSL}"),
+            &format!("{QWEN4_WGSL}{QWEN4T_WGSL}{QWEN4_SG_WGSL}{}", q82_mvn_src()),
         );
         let ev = pollster::block_on(sv.pop());
         let ei = pollster::block_on(si.pop());
@@ -10301,6 +11165,8 @@ fn pair_w(
         let row_tiles = total.div_ceil(64);
         // the matrix-unit twin takes 64-token tiles and 32-column slices
         let coop = p.pair_coop.as_ref().filter(|_| a.cols % 32 == 0 && xs % 4 == 0);
+        // Apple: the 8×8 simdgroup-matrix twin (64-token tiles too)
+        let coop = coop.or_else(|| p.pair_c8.as_ref().filter(|_| a.cols % 4 == 0));
         let tok_tile = if coop.is_some() { 64 } else { 16 };
         let ks = if row_tiles * nt.div_ceil(tok_tile) < 256 { a.cols.div_ceil(1024).clamp(1, 16) } else { 1 };
         let kc = a.cols.div_ceil(ks).div_ceil(64) * 64;
@@ -10474,6 +11340,35 @@ fn q82_t_lim(
 ) -> Option<usize> {
     // the q4tp-dense trunk (its kernels take no row limit)
     if w.dtype == TensorDtype::Q4TiledP {
+        // a verify window: the weights read once for its tokens (`q4tp_mvn*`); one token too (`q4mv1_on`)
+        if (1..=TMAX).contains(&nt)
+            && (nt > 1 || q4mv1_on())
+            && w.cols % 32 == 0
+            && xs % 4 == 0
+            && let Some((j, _)) = Q4MVN_NT.iter().enumerate().find(|&(_, &n)| n >= nt)
+            && let Some(mvn) = p.t_q4_mvn[j].as_ref()
+        {
+            let r = q4mvn_r() as u32;
+            dispatch(
+                c,
+                pass,
+                mvn,
+                bc,
+                step,
+                "qwen4t-q4-mvn",
+                || {
+                    vec![
+                        w.buf.clone(),
+                        w.buf.clone(),
+                        x.clone(),
+                        y.clone(),
+                        uniform_u32x8(c, [(w.cols / 32) as u32, w.rows as u32, nt as u32, xs / 4, ys, 0, 0, 0]),
+                    ]
+                },
+                ((w.rows as u32).div_ceil(8 * r).min(MAX_WG), 1, 1),
+            );
+            return Some(w.rows);
+        }
         return q4tp_t(c, pass, w, x, xs, y, ys, nt, bc, step).then_some(w.rows);
     }
     if nt == 1 {
@@ -10586,6 +11481,32 @@ fn q82_t_lim(
             );
             return Some(w.rows);
         }
+        // Apple: the 8×8 simdgroup-matrix GEMM (`q82_mm_c8`)
+        if xs as usize == w.cols
+            && ys as usize == w.rows
+            && w.cols % 8 == 0
+            && w.rows.div_ceil(64) <= MAX_WG as usize
+            && let Some(c8) = p.c8_q82.as_ref()
+        {
+            dispatch(
+                c,
+                pass,
+                c8,
+                bc,
+                step,
+                "qwen4t-q82-c8",
+                || {
+                    vec![
+                        w.buf.clone(),
+                        x.clone(),
+                        y.clone(),
+                        uniform_u32x4(c, [(w.cols / 4) as u32, w.rows as u32, nt as u32, 0]),
+                    ]
+                },
+                ((w.rows as u32).div_ceil(64), (nt as u32).div_ceil(64), 1),
+            );
+            return Some(w.rows);
+        }
         // the batch graph's scalar q8_2f GEMM (`q8_2f_mm_r2`, 64 x 64 tiles), rows
         // packed at their width
         let Some((mm, _)) = super::gemma_batch::pipes(c).and_then(|g| g.mm.as_ref()) else {
@@ -10610,6 +11531,32 @@ fn q82_t_lim(
                 ]
             },
             ((w.rows as u32).div_ceil(64), (nt as u32).div_ceil(64), 1),
+        );
+        return Some(w.rows);
+    }
+    if let Some((j, _)) = Q82MVN_NT.iter().enumerate().find(|&(_, &n)| n >= nt)
+        && let Some(mvn) = p.t_q82_mvn[j].as_ref()
+    {
+        let r = q82_mvn_r() as u32;
+        dispatch(
+            c,
+            pass,
+            mvn,
+            bc,
+            step,
+            "qwen4t-q82-mvn",
+            || {
+                vec![
+                    w.buf.clone(),
+                    x.clone(),
+                    y.clone(),
+                    uniform_u32x8(
+                        c,
+                        [(w.cols / 4) as u32, w.rows as u32, w.cols as u32, nt as u32, xs / 4, ys, 0, 0],
+                    ),
+                ]
+            },
+            ((w.rows as u32).div_ceil(8 * r).min(MAX_WG), 1, 1),
         );
         return Some(w.rows);
     }
@@ -10648,6 +11595,18 @@ fn q82_t_lim(
         (q82_wg, 1, 1),
     );
     Some(w.rows)
+}
+
+/// A verify window over 2048-wide q4tp rows (`gpr == 64`, the whole q4tp trunk's input projections) in the
+/// batch kernel too, which reads each weight once for the window (`q4tp_matvec4_bku`), not once a token
+/// (`q4tp_matvec16`, a workgroup a row block and token): `CMF_QWEN_BK64=1/0`, on Apple GPUs by default.
+fn q4tp_bk64(c: &Ctx) -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| match std::env::var("CMF_QWEN_BK64").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple"),
+    })
 }
 
 /// `CMF_QWEN_Q4TP=0`: a q4tp dense matrix declines the frame again (the
@@ -10802,7 +11761,7 @@ fn q4tp_t(
     }
     if packed && q4tp_batch_on() {
         let bk_max = if c.use_mv_bk >= 2 { 8 } else { 4 };
-        let pick = if gpr > 64 && c.use_mv_bk > 0 && nt <= bk_max {
+        let pick = if (gpr > 64 || (gpr == 64 && q4tp_bk64(c))) && c.use_mv_bk > 0 && nt <= bk_max {
             // the batch inside the workgroup: the grid is the row blocks alone
             Some((if c.use_mv_bk >= 2 { &c.q4tp_mv4_bku } else { &c.q4tp_mv4_bk }, rows.div_ceil(16)))
         } else if gpr == 64 {
@@ -11270,6 +12229,25 @@ fn hcq_expand(
     Some(WeightRef { buf: out, dtype: TensorDtype::F16, rows: w.rows, cols: w.cols })
 }
 
+/// The register-resident GDN scan (`gdn_scan_k`) for decode frames too, not only for prompt frames past
+/// `TMAX`: `CMF_QWEN_GDN_SCAN1=1/0`, on Apple GPUs by default. The step kernel (`gdn_step_par_k_sg`) takes four
+/// 128-lane reductions, sixteen barriers, a position for four columns.
+fn gdn_scan_decode(c: &Ctx) -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| match std::env::var("CMF_QWEN_GDN_SCAN1").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple"),
+    })
+}
+
+/// `CMF_QWEN_HC_UPZ=0`: the q8 up kernel makes the SiLU'd low rows again for each chunk, row and token
+/// (`hc3_upfold4q` instead of `hc3_upfold4qz`).
+fn hc_upz_on() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| std::env::var("CMF_QWEN_HC_UPZ").as_deref() != Ok("0"))
+}
+
 /// The stream-split v3 pair on q8 rows (`hc3_down4q` + `hc3_upfold4q`, `CMF_QWEN_HC_Q8=1`): `encode_hc_v3`'s
 /// split branch with the q8 down and up buffers (the injection rows f16) and their own cache slots
 /// `base + 16..=19`. None, with nothing encoded, where the device, the setting or the shape does not take it.
@@ -11316,7 +12294,9 @@ fn encode_hc_v3q(
     }
     let kd = (hh / 8).div_ceil(256) as u32;
     let pd4 = hc3_pipe(c, h3, true, kd | 0x6000)?;
-    let pu4 = hc3_pipe(c, h3, false, (lr / 8).div_ceil(8) as u32 | 0x6000)?;
+    // the SiLU'd low rows of the window fit `hc3_upfold4qz`'s 4096 floats
+    let upz = if lr * TMAX <= 4096 && hc_upz_on() { 0x1000 } else { 0 };
+    let pu4 = hc3_pipe(c, h3, false, (lr / 8).div_ceil(8) as u32 | 0x6000 | upz)?;
     let hinv = tbuf_exact(c, T_HINV, g.hc * 4, false);
     let inv = (1.0 / g.hc as f32).to_bits();
     let flags = u32::from(pre.is_some());
@@ -12594,7 +13574,7 @@ pub(crate) fn encode_layer(
                         )
                 };
                 // a q4tp trunk: qkv and z as one launch of the dense subgroup kernel
-                let q4tp_done = !conv_done && nt == 1 && fuse_mv_on() && q4tp_on() && {
+                let q4tp_done = !conv_done && nt == 1 && fuse_mv_on() && q4tp_on() && !q4mv1_active(p) && {
                     let (wq, wz) = (weight(c, model, *qkv)?, weight(c, model, *z)?);
                     q4tp_rows(c, &mut pass, &[(&wq, Rng::all(&qkvb)), (&wz, Rng::all(&zb))], &Rng::all(&x), bc, 400)
                 };
@@ -12716,7 +13696,7 @@ pub(crate) fn encode_layer(
                 // `CMF_GDN_SG=0` keeps the loops)
                 // a prompt frame past eight tokens: the register-resident scan
                 // (`gdn_scan_k`) where it applies; window snapshots keep the step
-                let scan = (nt > TMAX && !snapping && gd.dk == super::dense_mv::GDN_SCAN_DK)
+                let scan = ((nt > TMAX || gdn_scan_decode(c)) && !snapping && gd.dk == super::dense_mv::GDN_SCAN_DK)
                     .then(|| super::dense_mv::gdn(c).and_then(|g| g.scan.as_ref()))
                     .flatten();
                 // `CMF_QWEN_SCAN3=1`: the staged scan (`gdn_prep_k` + `gdn_scan3_k`) of the
@@ -12932,7 +13912,7 @@ pub(crate) fn encode_layer(
                 };
                 // a q4tp trunk: index_qk, q and k as one launch of the dense subgroup
                 // kernel (three matrices at most), v as its own
-                let q4tp_done = !fused && nt == 1 && fuse_mv_on() && q4tp_on() && {
+                let q4tp_done = !fused && nt == 1 && fuse_mv_on() && q4tp_on() && !q4mv1_active(p) && {
                     let ws = [
                         weight(c, model, *index_qk)?,
                         weight(c, model, *q)?,
@@ -16432,6 +17412,75 @@ mod shader_tests {
         }
     }
 
+    /// The f16 pair simdgroup-matrix GEMM (`c8_pair_src`).
+    #[test]
+    fn qwen4_c8_pair_shader_validates() {
+        let src = super::c8_pair_src();
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("q4t_f16_pair_c8 WGSL must parse: {}", e.emit_to_string(&src)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("q4t_f16_pair_c8 WGSL must validate: {}", e.emit_to_string(&src)));
+        assert!(module.entry_points.iter().any(|e| e.name == "q4t_f16_pair_c8"));
+    }
+
+    /// The q4tp verify-window matvecs (`q4mvn_src`), every token count and rows a group.
+    #[test]
+    fn qwen4_q4mvn_shader_validates() {
+        let src = super::q4mvn_src();
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("q4tp_mvn WGSL must parse: {}", e.emit_to_string(&src)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("q4tp_mvn WGSL must validate: {}", e.emit_to_string(&src)));
+        for r in [2, 4] {
+            for nt in super::Q4MVN_NT {
+                assert!(module.entry_points.iter().any(|e| e.name == format!("q4tp_mvn{nt}r{r}")));
+            }
+        }
+    }
+
+    /// The q8_2f simdgroup-matrix GEMM (`c8_q82_src`): the trainer's kernel with its loads rewritten.
+    #[test]
+    fn qwen4_c8_q82_shader_validates() {
+        let src = super::c8_q82_src();
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("q82_mm_c8 WGSL must parse: {}", e.emit_to_string(&src)));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("q82_mm_c8 WGSL must validate: {}", e.emit_to_string(&src)));
+        assert!(module.entry_points.iter().any(|e| e.name == "q82_mm_c8"));
+        assert!(!src.contains("wmm"), "every weight load rewritten");
+    }
+
+    /// The scalar-tile expert GEMMs (`sm_wgsl`) at every token count `sm_tb` takes.
+    #[test]
+    fn qwen4_sm_shader_validates() {
+        for tb in [4, 8, 16] {
+            let src = super::sm_wgsl(tb);
+            let module = wgpu::naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("qwen4 sm WGSL ({tb}) must parse: {}", e.emit_to_string(&src)));
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("qwen4 sm WGSL ({tb}) must validate: {}", e.emit_to_string(&src)));
+            for ep in ["q4g_sm_gu", "q4g_sm_dn"] {
+                assert!(module.entry_points.iter().any(|e| e.name == ep), "entry point {ep}");
+            }
+        }
+    }
+
     #[test]
     fn qwen4_mm_shader_validates() {
         let src = super::QWEN4_MM_WGSL;
@@ -17408,6 +18457,398 @@ mod hc3_device_tests {
                 pass.dispatch_workgroups(nh as u32, 1, 1);
             }
         });
+    }
+
+    /// Decode kernels on a real Qwen4-35B-A3B file (`CMF_KB_MODEL=<file.cmf>`, `--ignored --nocapture`): the
+    /// q8_2f frame matvec (`q82_t`) over the GDN projections and the head, and the q8 HC pair, for 1..8 token
+    /// rows, each over a ring of the file's layers so the weights come from DRAM; with a plain read of 1 GiB as
+    /// the device's ceiling. Microseconds a call and GB/s of weights.
+    #[test]
+    #[ignore = "timing probe for the card, needs CMF_KB_MODEL"]
+    fn mac_decode_kbench() {
+        let Ok(path) = std::env::var("CMF_KB_MODEL") else {
+            eprintln!("CMF_KB_MODEL unset: skipped");
+            return;
+        };
+        let Some(c) = ctx() else {
+            eprintln!("no wgpu device: skipped");
+            return;
+        };
+        let Some(p) = pipes(c) else {
+            eprintln!("qwen4 kernels unavailable: skipped");
+            return;
+        };
+        let model = Arc::new(CmfModel::open(&path).expect("open model"));
+        let wait = || {
+            let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        };
+        let time = |n: usize, enc_fn: &dyn Fn(&mut wgpu::ComputePass<'_>, usize)| -> f64 {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mkb") });
+                {
+                    let mut pass = begin_pass(&mut enc);
+                    for i in 0..n {
+                        enc_fn(&mut pass, i);
+                    }
+                }
+                let cmd = enc.finish();
+                wait();
+                let t0 = std::time::Instant::now();
+                c.queue.submit([cmd]);
+                wait();
+                best = best.min(t0.elapsed().as_secs_f64() * 1e6 / n as f64);
+            }
+            best
+        };
+        // 0. the ceiling: every lane reads vec4<u32> words of a 1 GiB buffer, grid-strided
+        {
+            let src = "@group(0) @binding(0) var<storage, read> w: array<vec4<u32>>;\n\
+                       @group(0) @binding(1) var<storage, read_write> o: array<u32>;\n\
+                       @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid: vec3<u32>, \
+                       @builtin(num_workgroups) nw: vec3<u32>) {\n\
+                         var a = vec4<u32>(0u); let n = arrayLength(&w); let step = nw.x * 256u;\n\
+                         for (var i = gid.x; i < n; i = i + step) { a = a ^ w[i]; }\n\
+                         if (a.x == 0x9e3779b9u) { o[gid.x] = a.y; }\n\
+                       }";
+            let m = c.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mkb-read"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+            let pipe = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("mkb-read"),
+                layout: None,
+                module: &m,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let big = storage_buf(c, "mkb-big", 1 << 30);
+            let o = storage_buf(c, "mkb-o", 1 << 22);
+            let bg = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &[bind_buf(0, &big), bind_buf(1, &o)],
+            });
+            for wgs in [1024u32, 4096] {
+                let us = time(8, &|pass, _| {
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(wgs, 1, 1);
+                });
+                eprintln!("[mkb] read 1 GiB, {wgs} WGs: {us:.0} us = {:.1} GB/s", (1u64 << 30) as f64 / us / 1e3);
+            }
+        }
+        let idx = |name: &str| model.tensors.iter().position(|e| e.name == name);
+        let layer_t = |l: usize, suffix: &str| {
+            idx(&format!("model.layers.{l}.{suffix}")).or_else(|| idx(&format!("model.language_model.layers.{l}.{suffix}")))
+        };
+        let gdn_layers: Vec<usize> = (0..64).filter(|&l| layer_t(l, "linear_attn.in_proj_qkv.weight").is_some()).collect();
+        eprintln!("[mkb] {} GDN layers", gdn_layers.len());
+        // the frame matvec's buffers, 8 rows of the widest input and output
+        let xmax = 8192usize;
+        let ymax = 248_320usize;
+        let mut r = Rnd(0x5EED_0B5E);
+        let x = upload(c, "mkb-x", bytemuck::cast_slice(&(0..TMAX * xmax).map(|_| r.n()).collect::<Vec<f32>>()));
+        let y = storage_buf(c, "mkb-y", (TMAX * ymax * 4) as u64);
+        let g = Geom {
+            hidden: 2048,
+            hc: 4,
+            eps: 1e-6,
+            n_heads: 16,
+            n_kv_heads: 2,
+            head_dim: 256,
+            rotary_dim: 64,
+            index_heads: 4,
+            index_dim: 128,
+            index_budget: 2048,
+            compress_ratio: 4,
+            gdn: GdnGeom { nv: 32, nk: 16, dk: 128, dv: 128, kk: 4 },
+            ple_kernel: 4,
+            ple_dilation: 1,
+            top_k: 8,
+            n_experts: 256,
+            inter: 512,
+            gu_q2: false,
+        };
+        let dev = Dev::new(0x3AC0_0B01, &g, &[]).expect("device state");
+        for (label, suffix, step) in [
+            ("GDN in_proj_qkv", "linear_attn.in_proj_qkv.weight", 900u16),
+            ("GDN in_proj_z", "linear_attn.in_proj_z.weight", 910),
+            ("GDN out_proj", "linear_attn.out_proj.weight", 920),
+        ] {
+            let ws: Vec<WeightRef> = gdn_layers.iter().filter_map(|&l| weight(c, &model, layer_t(l, suffix)?)).collect();
+            let Some(w0) = ws.first() else { continue };
+            let bytes = model.tensors[layer_t(gdn_layers[0], suffix).unwrap()].nbytes as f64;
+            for nt in [1usize, 2, 4, 8] {
+                let us = time(ws.len() * 4, &|pass, i| {
+                    let w = &ws[i % ws.len()];
+                    let bc = Bc { dev: &dev, li: i % ws.len(), tok: TW + nt, direct: true };
+                    assert!(q82_t(c, p, pass, w, &x, w.cols as u32, &y, w.rows as u32, nt, bc, step + nt as u16));
+                });
+                eprintln!(
+                    "[mkb] {label} {}x{} nt {nt}: {us:.1} us = {:.1} GB/s",
+                    w0.rows,
+                    w0.cols,
+                    bytes / us / 1e3
+                );
+            }
+        }
+        // the window kernel against the one-token kernel, token by token (GDN in_proj_qkv of the first layer)
+        if let Some(w) = gdn_layers.first().and_then(|&l| weight(c, &model, layer_t(l, "linear_attn.in_proj_qkv.weight")?)) {
+            let read = |buf: &wgpu::Buffer, n: usize| -> Vec<f32> {
+                let stage = c.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mkb-rb"),
+                    size: (n * 4) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mkb-rb") });
+                enc.copy_buffer_to_buffer(buf, 0, &stage, 0, (n * 4) as u64);
+                c.queue.submit([enc.finish()]);
+                let slice = stage.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |_| {});
+                wait();
+                let v = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range().unwrap()).to_vec();
+                stage.unmap();
+                v
+            };
+            let y1 = storage_buf(c, "mkb-y1", (w.rows * 4) as u64);
+            let x1 = storage_buf(c, "mkb-x1", (w.cols * 4) as u64);
+            for nt in [2usize, 3, 4, 5, 8] {
+                let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mkb-chk") });
+                {
+                    let mut pass = begin_pass(&mut enc);
+                    let bc = Bc { dev: &dev, li: 0, tok: TW + nt, direct: true };
+                    assert!(q82_t(c, p, &mut pass, &w, &x, w.cols as u32, &y, w.rows as u32, nt, bc, 960 + nt as u16));
+                }
+                c.queue.submit([enc.finish()]);
+                wait();
+                let got = read(&y, nt * w.rows);
+                let mut worst = 0f32;
+                let mut scale = 0f32;
+                for t in 0..nt {
+                    let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mkb-chk1") });
+                    enc.copy_buffer_to_buffer(&x, (t * w.cols * 4) as u64, &x1, 0, (w.cols * 4) as u64);
+                    {
+                        let mut pass = begin_pass(&mut enc);
+                        let bc = Bc { dev: &dev, li: 1, tok: TW + 1, direct: true };
+                        assert!(q82_t(c, p, &mut pass, &w, &x1, w.cols as u32, &y1, w.rows as u32, 1, bc, 980 + t as u16));
+                    }
+                    c.queue.submit([enc.finish()]);
+                    wait();
+                    let want = read(&y1, w.rows);
+                    for (a, b) in got[t * w.rows..(t + 1) * w.rows].iter().zip(&want) {
+                        worst = worst.max((a - b).abs());
+                        scale = scale.max(b.abs());
+                    }
+                }
+                eprintln!("[mkb] window nt {nt} vs one-token rows: max |diff| {worst:.3e} (max |y| {scale:.2})");
+                assert!(worst <= 1e-4 * scale.max(1.0), "window kernel strays at nt {nt}");
+            }
+        }
+        if let Some(hi) = idx("lm_head.weight") {
+            let w = weight(c, &model, hi).expect("head");
+            let bytes = model.tensors[hi].nbytes as f64;
+            for nt in [1usize, 2, 4] {
+                let us = time(8, &|pass, _| {
+                    let bc = Bc { dev: &dev, li: 63, tok: TW + nt, direct: true };
+                    assert!(q82_t(c, p, pass, &w, &x, w.cols as u32, &y, w.rows as u32, nt, bc, 940 + nt as u16));
+                });
+                eprintln!("[mkb] lm_head {}x{} nt {nt}: {us:.0} us = {:.1} GB/s", w.rows, w.cols, bytes / us / 1e3);
+            }
+        }
+        // the GDN recurrence over every GDN layer's own state (so the states come from DRAM): the one-token step
+        // (`gdn_step_par_k_sg`) and scan (`gdn_scan_k`), and the verify window's snapshotting scan (`gdn_scan_w`),
+        // microseconds a layer and GB/s of state read and written
+        if let Some(gs) = super::dense_mv::gdn(c) {
+            let gd = g.gdn;
+            let cdim = 2 * gd.nk * gd.dk + gd.nv * gd.dv;
+            let nl = gdn_layers.len().max(1);
+            let sz = gd.nv * gd.dk * gd.dv;
+            let ring_els = (gd.kk - 1) * cdim;
+            let fill = |n: usize, sc: f32, r: &mut Rnd| -> Vec<f32> { (0..n).map(|_| r.n() * sc).collect() };
+            let cq = upload(c, "mkb-gcq", bytemuck::cast_slice(&fill(TMAX * cdim, 1.0, &mut r)));
+            let ab = upload(c, "mkb-ga", bytemuck::cast_slice(&fill(TMAX * gd.nv, 1.0, &mut r)));
+            let bb = upload(c, "mkb-gb", bytemuck::cast_slice(&fill(TMAX * gd.nv, 1.0, &mut r)));
+            let alog = upload(c, "mkb-galog", bytemuck::cast_slice(&fill(gd.nv, 0.5, &mut r)));
+            let dtb = upload(c, "mkb-gdtb", bytemuck::cast_slice(&fill(gd.nv, 0.5, &mut r)));
+            let st0 = fill(sz, 0.05, &mut r);
+            let states: Vec<wgpu::Buffer> = (0..nl).map(|_| upload(c, "mkb-gst", bytemuck::cast_slice(&st0))).collect();
+            let o = storage_buf(c, "mkb-go", (TMAX * gd.nv * gd.dv * 4) as u64);
+            let snap = storage_buf(c, "mkb-gsnap", (TMAX * (ring_els + sz) * 4) as u64);
+            let gu = |nt: usize, stride: usize| {
+                uniform_u32x16(
+                    c,
+                    [
+                        gd.nv as u32,
+                        gd.dk as u32,
+                        gd.dv as u32,
+                        (gd.nk * gd.dk) as u32,
+                        (gd.nv / gd.nk) as u32,
+                        cdim as u32,
+                        g.eps.to_bits(),
+                        nt as u32,
+                        stride as u32,
+                        ring_els as u32,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
+            };
+            let bytes = (2 * sz * 4) as f64;
+            let mut arms: Vec<(&str, &wgpu::ComputePipeline, usize, usize, bool)> = vec![("step", &gs.park, 4, 1, true)];
+            if let Some((sc, cols)) = gs.scan.as_ref() {
+                arms.push(("scan", sc, *cols, 1, false));
+            }
+            if let Some((sw, cols)) = super::dense_mv::gdn_scan_w(c) {
+                arms.push(("scan_w", sw, *cols, 2, true));
+                arms.push(("scan_w", sw, *cols, 3, true));
+            }
+            for (name, pipe, cols, nt, with_snap) in arms {
+                let stride = if with_snap && nt > 1 { ring_els + sz } else { 0 };
+                let u = gu(nt, stride);
+                let bgs: Vec<wgpu::BindGroup> = states
+                    .iter()
+                    .map(|st| {
+                        let mut ents = vec![
+                            bind_buf(0, &cq),
+                            bind_buf(2, &ab),
+                            bind_buf(3, &bb),
+                            bind_buf(4, &alog),
+                            bind_buf(5, &dtb),
+                            bind_buf(7, st),
+                            bind_buf(8, &o),
+                            bind_buf(9, &u),
+                        ];
+                        if with_snap {
+                            ents.push(bind_buf(10, &snap));
+                        }
+                        c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("mkb-gdn"),
+                            layout: &pipe.get_bind_group_layout(0),
+                            entries: &ents,
+                        })
+                    })
+                    .collect();
+                let us = time(nl * 4, &|pass, i| {
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &bgs[i % nl], &[]);
+                    pass.dispatch_workgroups(gd.nv as u32, (gd.dv as u32).div_ceil(cols as u32), 1);
+                });
+                eprintln!("[mkb] GDN {name} nt {nt}: {us:.1} us a layer = {:.1} GB/s of state", bytes / us / 1e3);
+            }
+        }
+        // the router pair (expert gate + shared-expert gate) of every layer, 1..4 tokens (`pair_w`'s pick)
+        {
+            let routers: Vec<(WeightRef, WeightRef)> = (0..64)
+                .filter_map(|l| {
+                    let a = weight(c, &model, layer_t(l, "mlp.gate.weight")?)?;
+                    let b = weight(c, &model, layer_t(l, "mlp.shared_expert_gate.weight")?)?;
+                    Some((a, b))
+                })
+                .collect();
+            eprintln!("[mkb] {} router pairs", routers.len());
+            if let Some((a0, b0)) = routers.first() {
+                let ya = storage_buf(c, "mkb-ra", (TMAX * a0.rows * 4) as u64);
+                let yb = storage_buf(c, "mkb-rb", (TMAX * 16 * 4) as u64);
+                let bytes = (a0.buf.size() + b0.buf.size()) as f64;
+                for nt in [1usize, 2, 3, 4] {
+                    let us = time(routers.len() * 4, &|pass, i| {
+                        let (a, b) = &routers[i % routers.len()];
+                        let bc = Bc { dev: &dev, li: i % routers.len(), tok: TW + nt, direct: true };
+                        pair_w(c, p, pass, a, Some(b), &x, a.cols as u32, &ya, a.rows as u32, &yb, 16, 2, 1.0, 8, nt, bc, 708)
+                            .expect("router pair");
+                    });
+                    eprintln!(
+                        "[mkb] router pair {}+{}x{} nt {nt}: {us:.1} us = {:.1} GB/s",
+                        a0.rows,
+                        b0.rows,
+                        a0.cols,
+                        bytes / us / 1e3
+                    );
+                }
+            }
+        }
+        // the q8 HC pair (attention side) of every layer, pending inject, 1..4 tokens
+        if p.hc3.is_some() {
+            let hh = g.hc * g.hidden;
+            let sets: Vec<(WeightRef, WeightRef, WeightRef)> = (0..40)
+                .filter_map(|l| {
+                    let d = hcq_weight(c, &model, layer_t(l, "attn_hyper_connection.input_mix_weight_down.weight")?)?;
+                    let u = hcq_weight(c, &model, layer_t(l, "attn_hyper_connection.input_mix_weight_up.weight")?)?;
+                    let j = weight(c, &model, layer_t(l, "attn_hyper_connection.block_inject_weight.weight")?)?;
+                    Some((d, u, j))
+                })
+                .collect();
+            eprintln!("[mkb] {} q8 HC sets", sets.len());
+            if let Some((d0, u0, j0)) = sets.first() {
+                let norm: Vec<f32> = (0..hh).map(|_| 1.0 + r.n() * 0.1).collect();
+                let nw = upload(c, "mkb-nw", bytemuck::cast_slice(&norm));
+                let os = es(g.hidden * 4) as usize;
+                let gsd = es(g.hc * 4) as usize;
+                let h0: Vec<f32> = (0..TMAX * es(hh * 4) as usize).map(|_| r.n()).collect();
+                c.queue.write_buffer(&dev.hyper, 0, bytemuck::cast_slice(&h0));
+                let blk = upload(c, "mkb-blk", bytemuck::cast_slice(&(0..TMAX * os).map(|_| r.n()).collect::<Vec<f32>>()));
+                let gate = upload(c, "mkb-gate", bytemuck::cast_slice(&(0..TMAX * gsd).map(|_| r.n()).collect::<Vec<f32>>()));
+                let hx = storage_buf(c, "mkb-hx", (TMAX * os * 4) as u64);
+                let injb = storage_buf(c, "mkb-injb", (TMAX * gsd * 4) as u64);
+                let bytes = (d0.buf.size() + u0.buf.size() + j0.buf.size()) as f64;
+                for nt in [1usize, 2, 4] {
+                    let us = time(sets.len() * 4, &|pass, i| {
+                        let (d, u, j) = &sets[i % sets.len()];
+                        let bc = Bc { dev: &dev, li: i % sets.len(), tok: TW + nt, direct: true };
+                        let pre = PreInject { blk: &blk, bs: os as u32, gate: &gate, gs: gsd as u32, step: 2 };
+                        encode_hc_v3q(c, p, pass, &g, &nw, d, u, Some(j), &dev.hyper, &hx, &injb, Some(&pre), nt, bc, 100)
+                            .expect("q8 HC takes this shape");
+                    });
+                    eprintln!("[mkb] q8 HC pair nt {nt}: {us:.1} us = {:.1} GB/s over {:.2} MB", bytes / us / 1e3, bytes / 1e6);
+                }
+                // the bits of one window from a known state (compare runs under CMF_QWEN_HC_UPZ=0 and 1)
+                for nt in [1usize, 4] {
+                    c.queue.write_buffer(&dev.hyper, 0, bytemuck::cast_slice(&h0));
+                    let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mkb-hc") });
+                    {
+                        let mut pass = begin_pass(&mut enc);
+                        let (d, u, j) = &sets[0];
+                        let bc = Bc { dev: &dev, li: 0, tok: TW + nt, direct: true };
+                        let pre = PreInject { blk: &blk, bs: os as u32, gate: &gate, gs: gsd as u32, step: 2 };
+                        encode_hc_v3q(c, p, &mut pass, &g, &nw, d, u, Some(j), &dev.hyper, &hx, &injb, Some(&pre), nt, bc, 100)
+                            .expect("q8 HC takes this shape");
+                    }
+                    c.queue.submit([enc.finish()]);
+                    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                    for buf in [&hx, &dev.hyper] {
+                        let n = (buf.size() / 4) as usize;
+                        let stage = c.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("mkb-hc-rb"),
+                            size: (n * 4) as u64,
+                            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mkb-hc-rb") });
+                        enc.copy_buffer_to_buffer(buf, 0, &stage, 0, (n * 4) as u64);
+                        c.queue.submit([enc.finish()]);
+                        let slice = stage.slice(..);
+                        slice.map_async(wgpu::MapMode::Read, |_| {});
+                        wait();
+                        let data = slice.get_mapped_range().unwrap();
+                        for w in bytemuck::cast_slice::<u8, u32>(&data) {
+                            hash = (hash ^ u64::from(*w)).wrapping_mul(0x100_0000_01b3);
+                        }
+                        if let Ok(dump) = std::env::var("CMF_KB_DUMP") {
+                            use std::io::Write as _;
+                            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dump).unwrap();
+                            f.write_all(&data).unwrap();
+                        }
+                        drop(data);
+                        stage.unmap();
+                    }
+                    eprintln!("[mkb] q8 HC pair nt {nt} bits: {hash:016x}");
+                }
+            }
+        }
     }
 
     #[test]
