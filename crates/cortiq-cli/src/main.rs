@@ -10595,17 +10595,27 @@ fn read_prompt_ids(path: &std::path::Path) -> anyhow::Result<Vec<u32>> {
 
 #[allow(clippy::too_many_arguments)]
 /// An Embryo file runs on its resident GPU graph (native Metal on macOS,
-/// CUDA/wgpu elsewhere), unless the caller chose a backend.
+/// CUDA/wgpu elsewhere), unless the caller chose a backend. A Qwen4 MoE file
+/// on macOS runs on wgpu (Metal underneath): its device path — the expert
+/// arena, the streamed prompt and the MTP draft head — is wgpu's, and the
+/// native Metal default left it on the host with per-layer MoE blocks
+/// (MacBook Pro M5 32 GB, q4tp: decode 8.3 → 23.6 tok/s, drafts accepted).
 fn prefer_resident_gpu(model_path: &str) {
-    if std::env::var_os("CMF_GPU").is_some() || std::env::var_os("CMF_EMBRYO_RESIDENT").is_some() {
+    if std::env::var_os("CMF_GPU").is_some() {
         return;
     }
-    if CmfModel::open_sharded(model_path).is_ok_and(|m| m.header.arch.arch_name == "cortiq_embryo") {
+    let Ok(model) = CmfModel::open_sharded(model_path) else { return };
+    let arch = model.header.arch.arch_name.as_str();
+    if arch == "cortiq_embryo" && std::env::var_os("CMF_EMBRYO_RESIDENT").is_none() {
         unsafe {
             #[cfg(not(target_os = "macos"))]
             std::env::set_var("CMF_GPU", "wgpu");
             std::env::set_var("CMF_EMBRYO_RESIDENT", "1");
         }
+    }
+    #[cfg(target_os = "macos")]
+    if arch == "qwen4_moe" {
+        unsafe { std::env::set_var("CMF_GPU", "wgpu") };
     }
 }
 

@@ -47,10 +47,17 @@ pub(crate) struct MvSg {
     dummy_y: wgpu::Buffer,
 }
 
+/// 32-lane subgroups laid out linearly over the local index. Metal reports a blanket 4..64 for every adapter,
+/// but Apple GPUs run 32-wide SIMD-groups (`qwen4::sg32_ok` takes them the same way): without them the qwen4
+/// path on an Apple GPU had neither the register-resident GDN scans (a verify window's step kernel moved the
+/// state through memory at every position) nor the q4tp subgroup matvecs.
 fn sg32(c: &Ctx) -> bool {
+    let i = &c.adapter_info;
     c.device.features().contains(wgpu::Features::SUBGROUP)
-        && c.adapter_info.subgroup_min_size == 32
-        && c.adapter_info.subgroup_max_size == 32
+        && ((i.subgroup_min_size == 32 && i.subgroup_max_size == 32)
+            || (i.backend == wgpu::Backend::Metal
+                && i.name.starts_with("Apple")
+                && std::env::var("CMF_QWEN_SG_APPLE").as_deref() != Ok("0")))
 }
 
 fn shape(var_r: &str, r_default: usize) -> usize {
