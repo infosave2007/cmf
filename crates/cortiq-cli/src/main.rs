@@ -951,6 +951,8 @@ enum Commands {
         #[arg(long)]
         duration: Option<f32>,
         /// OmniVoice: speaking rate (above 1 faster, below 1 slower).
+        /// VoXtream3: target syllables a second, 2-6 (without it, the
+        /// pace of the voice).
         #[arg(long)]
         speed: Option<f32>,
     },
