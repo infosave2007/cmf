@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-cli"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "anyhow",
  "axum",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-core"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-decision"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-embryo"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-engine"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "anyhow",
  "ash",
@@ -666,6 +666,7 @@ dependencies = [
  "fancy-regex 0.14.0",
  "image",
  "libc",
+ "libloading 0.8.9",
  "matrixmultiply",
  "memmap2",
  "metal",
@@ -692,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-ffi"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "cortiq-core",
  "cortiq-engine",
@@ -703,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-net"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "bincode",
  "cortiq-core",
@@ -715,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-server"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "anyhow",
  "axum",
@@ -740,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "cortiq-spectra"
-version = "0.9.37"
+version = "0.9.38"
 dependencies = [
  "anyhow",
  "clap",

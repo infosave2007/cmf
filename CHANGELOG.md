@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.38] — 2026-12-08
+
+### Added
+- VoXtream3 ([herimor/voxtream3](https://huggingface.co/herimor/voxtream3)): streaming multilingual text-to-speech
+  with voice cloning, on the CPU with no Python.
+  - `cortiq voxtream-pack DIR --mimi … --speaker … --output voxtream3-q8_2f.cmf` packs the model, its Mimi codec and
+    the ReDimNet2-B3 speaker encoder into one file (`--quant q8_2f` by default, `bf16`).
+  - `cortiq tts voxtream3-q8_2f.cmf "text" --lang ru --ref-audio voice.wav --out out.wav` clones the voice of a
+    3–20 s recording in any language. `--voice-file v.json` with `--ref-audio` saves the encoded voice (Mimi codes
+    and the speaker embedding, under 40 KB); without it, loads it and skips the recording. `--speed` sets the
+    target pace in syllables a second (2–6).
+  - The text front end is the release's: English with its normalizer (numbers, times, currency, abbreviations) and
+    espeak-ng `en-us`, the other espeak-ng languages with its multilingual normalizer. espeak-ng is opened at run
+    time (`CMF_ESPEAK_LIB`, `CMF_ESPEAK_DATA`, else the system library). Not ported yet: Arabic, Chinese, Hebrew,
+    Japanese, Mongolian, Maltese, Thai and Cantonese (front ends of their own), and RUAccent stress in Russian
+    (Russian takes espeak-ng's stress, the release's fallback).
+  - Projections keep f32 activations against 8-bit weights. Teacher-forced along a PyTorch float32 run, the acoustic
+    codes match on 95.9 / 92.3 % of the steps (English / Russian), against 92.4 / 89.6 % for the release's PyTorch
+    bf16 path on CUDA (RTX 3060) and 87.7 / 86.3 % with 8-bit activations.
+
+### Performance
+VoXtream3 on a CPU, one sentence (4.3–4.7 s of speech), the model loaded. Google Colab CPU (AMD EPYC 7B12, Zen 2,
+4 cores, AVX2), 4 threads: 1.01× real time from the text and the recording, 1.68× with `--voice-file`; the release's
+llama.cpp GGUF q8_0 path 0.53×, its PyTorch float32 path 0.14×. One thread: 0.41× / 0.65× against 0.35×.
+- On x86, batches of 16 rows and more (prefill, the phoneme encoder, the Mimi encoder) run as q8 GEMM with f32
+  activations (`CMF_VX_GEMM=0` turns it off): prefill 0.55 → 0.18 s, phonemes 0.41 → 0.14 s on an i9-11900K.
+- Mimi and ReDimNet convolutions, norms and the RVQ search run on the thread pool (the output is unchanged).
+- After the first audible frame the Mimi decoder takes 8 frames at a time (`CMF_VX_DECODE_CHUNK`).
+- `CMF_VX_PROF=1` prints the time of each stage.
+
 ## [0.9.37] — 2026-12-08
 
 ### Added

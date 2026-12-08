@@ -55,6 +55,9 @@ mod npy;
 #[cfg(feature = "phonon")]
 mod phononpack;
 mod pointer_decision;
+mod torchpt;
+mod voxtream_cli;
+mod voxtreampack;
 mod nvg;
 mod nvg_linalg;
 mod nvgbench;
@@ -811,6 +814,26 @@ enum Commands {
         #[arg(long)]
         vad: bool,
     },
+    /// Package VoXtream3 (herimor/voxtream3) with its Mimi codec and
+    /// ReDimNet2 speaker encoder as one CMF file for `cortiq tts`.
+    VoxtreamPack {
+        /// Directory with config.json, model.safetensors and phoneme_vocab.json
+        /// (generator.json and speaking_rate.json are taken when present).
+        source: String,
+        /// Mimi checkpoint: kyutai/moshiko-pytorch-bf16
+        /// tokenizer-e351c8d8-checkpoint125.safetensors.
+        #[arg(long)]
+        mimi: String,
+        /// ReDimNet2-B3 checkpoint b3-vb2+vox2+cnc2_v0-lm.pt (PalabraAI/redimnet2 v1.0.0).
+        #[arg(long)]
+        speaker: String,
+        /// Matrix storage: q8_2f (default) or bf16.
+        #[arg(long, default_value = "q8_2f")]
+        quant: String,
+        /// Destination .cmf file.
+        #[arg(long)]
+        output: String,
+    },
     /// Package a Gradium Phonon Q8 checkpoint as a self-contained CMF file.
     #[cfg(feature = "phonon")]
     PhononPack {
@@ -880,6 +903,9 @@ enum Commands {
         out: String,
         /// Optional precomputed Phonon voice-latent `.safetensors` file.
         /// Audio recordings are not supported because the speaker codec is not released.
+        /// VoXtream3: with --ref-audio, the encoded voice (codes + speaker
+        /// embedding) is saved here; alone, it is loaded instead of encoding
+        /// the recording again.
         #[arg(long)]
         voice_file: Option<String>,
         /// Phonon: the name assigned to --voice-file (without it only
@@ -925,6 +951,8 @@ enum Commands {
         #[arg(long)]
         duration: Option<f32>,
         /// OmniVoice: speaking rate (above 1 faster, below 1 slower).
+        /// VoXtream3: target syllables a second, 2-6 (without it, the
+        /// pace of the voice).
         #[arg(long)]
         speed: Option<f32>,
     },
@@ -5279,6 +5307,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             println!("{text}");
             Ok(())
         }
+        Commands::VoxtreamPack { source, mimi, speaker, quant, output } => voxtreampack::cmd_voxtream_pack(&source, &mimi, &speaker, &output, &quant),
         #[cfg(feature = "phonon")]
         Commands::PhononPack { source, output } => phononpack::cmd_phonon_pack(&source, &output),
         #[cfg(feature = "phonon")]
@@ -5313,6 +5342,9 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 if cortiq_engine::omnivoice::is_omnivoice(&m) {
                     let o = OmniSay { lang: lang.as_deref(), instruct: instruct.as_deref(), ref_audio: ref_audio.as_deref(), ref_text: ref_text.as_deref(), steps, guidance, temperature, seed, duration, speed };
                     return omnivoice_say(Arc::new(m), &text, &o, &out);
+                }
+                if cortiq_engine::voxtream::is_voxtream(&m) {
+                    return voxtream_cli::say(Arc::new(m), &text, lang.as_deref(), ref_audio.as_deref(), voice_file.as_deref(), &out, seed, speed);
                 }
                 if cortiq_engine::qwen3_tts::is_qwen3_tts(&m) {
                     return qwen3_tts_say(Arc::new(m), &text, lang.as_deref().unwrap_or("en"), &voice, temperature, seed, &out);
