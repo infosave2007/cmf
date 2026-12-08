@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the ReDimNet2-B3 speaker encoder into one file (`--quant q8_2f` by default, `bf16`).
   - `cortiq tts voxtream3-q8_2f.cmf "text" --lang ru --ref-audio voice.wav --out out.wav` clones the voice of a
     3–20 s recording in any language. `--voice-file v.json` with `--ref-audio` saves the encoded voice (Mimi codes
-    and the speaker embedding, 21 KB); without it, loads it and skips the recording. `--speed` sets the target pace in syllables a second (2–6).
+    and the speaker embedding, under 40 KB); without it, loads it and skips the recording. `--speed` sets the
+    target pace in syllables a second (2–6).
   - The text front end is the release's: English with its normalizer (numbers, times, currency, abbreviations) and
     espeak-ng `en-us`, the other espeak-ng languages with its multilingual normalizer. espeak-ng is opened at run
     time (`CMF_ESPEAK_LIB`, `CMF_ESPEAK_DATA`, else the system library). Not ported yet: Arabic, Chinese, Hebrew,
