@@ -666,6 +666,7 @@ dependencies = [
  "fancy-regex 0.14.0",
  "image",
  "libc",
+ "libloading 0.8.9",
  "matrixmultiply",
  "memmap2",
  "metal",

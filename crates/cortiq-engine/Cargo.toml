@@ -32,6 +32,8 @@ fancy-regex = { workspace = true }
 unicode-normalization = { workspace = true }
 # Unicode general categories for OmniVoice's duration estimate.
 unicode_categories = "0.1"
+# VoXtream3: espeak-ng is opened at run time (`voxtream_text`).
+libloading = "0.8"
 minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 base64 = { workspace = true }
