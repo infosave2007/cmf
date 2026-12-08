@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.37] — 2026-12-08
+
+### Added
+- Qwen4 MoE drafts for sampled requests too. A request with a temperature, or with penalties, used to decode
+  without the MTP head. Now each row of the verify window is drawn with the plain sampler, and a draft holds while
+  the draw equals it (the scheme of llama.cpp's `common_sampler_sample_and_accept_n`). Every emitted token is a draw
+  of the plain sampler from the main model's row, so the output has the same distribution as without drafts.
+  Penalties see the drafts accepted earlier in the round. The draw at the row that ends the round is the next token.
+  `CMF_QWEN_MTP_SAMPLE=0` keeps sampled requests on the plain path. This runs on wgpu only; CUDA rounds still
+  accept by argmax, so sampled requests there decode plainly as before.
+  Measured on a MacBook Pro M5 (32 GB) with Qwen4-35B-A3B-OBLITERATED q4tp, `cortiq serve`, temperature 0.7,
+  top-p 0.8, top-k 20, two drafts a round: code 35 → 52 tok/s, prose 35 → 45 tok/s.
+- Skill bake on the Apple GPU (#239):
+  - The resident bake step, the f32t pair and the FFN backward chain run on the M-series GPU through wgpu/Metal.
+    `CMF_BAKE_GPU=discrete` opts out.
+  - Frozen weights go to the card once, and the host f32 copy is dropped (`CMF_BAKE_FROZEN=0` keeps it).
+  - `gemm_nt_coop8` / `gemm_nn_coop8` run on 8×8 f32 simdgroup matrices; `CMF_BAKE_COOP8=0` keeps the f32t pair.
+    A MiniCPM5-2B step on an M4 went from 910 to 705 ms.
+  - With `--held-tags`, the held perplexity is printed per tag. `CMF_BAKE_BEST_TAG=<tag>` ranks the steps by that
+    tag alone.
+
+### Performance
+Qwen4-35B-A3B on Apple silicon (wgpu over Metal). Measured on a MacBook Pro M5 (10-core GPU, 32 GB) with
+Qwen4-35B-A3B-OBLITERATED q4tp:
+- **Backend and memory.**
+  - A `qwen4_moe` file now picks wgpu by default on macOS. The native Metal default had kept its MoE on the host:
+    decode 8.3 → 23.6 tok/s.
+  - The Apple GPU budget is now seven eighths of Metal's working set, up from three quarters. When the whole stack
+    fits, the workspace carve-out is dropped, so all 10 408 expert slots stay resident: 23.6 → 33.0 tok/s.
+  - Apple GPUs count as 32-lane subgroups (`CMF_QWEN_SG_APPLE=0` turns this off). This enables the
+    register-resident GDN scans and the q4tp subgroup matvecs.
+- **Prompt: 68 → ~135 tok/s.** Three new kernels:
+  - the experts on scalar segment GEMMs (`q4g_sm_gu` / `q4g_sm_dn`, `CMF_QWEN_SM=0`);
+  - q8_2f GEMMs on 8×8 simdgroup matrices (`q82_mm_c8`, the layout of llama.cpp's `kernel_mul_mm`, `CMF_QWEN_C8=0`);
+  - the hyper-connection pairs on the same matrices.
+- **MTP verify window.** Each q8_2f weight is read once for all tokens of the window (`q4t_q82_mvn*`). The window
+  also uses `hc3_upfold4qz` and the register-resident GDN scan (`CMF_QWEN_GDN_SCAN1`). Two drafts a round decode
+  code at 52–54 tok/s (greedy, `cortiq run`).
+- **q4tp trunk** (a file from `requant --quant q4tp-dense`):
+  - `q4tp_mvn*` reads a q4tp weight once for a whole window (`CMF_QWEN_Q4MVN=0`) and also runs single tokens
+    (`CMF_QWEN_Q4MV1=0`). `in_proj_qkv` dropped from 88 to 65 µs. A window and a single token now give bit-identical
+    rows, so the output with drafts equals the output without them.
+  - Where `q4tp_mvn` is off, `CMF_QWEN_BK64` sends 2048-wide q4tp rows in a window to the batch kernel.
+  - Decode 38 → 42 tok/s; with two drafts a round, code 51 → 59 tok/s.
+
 ## [0.9.36] — 2026-12-07
 
 ### Added

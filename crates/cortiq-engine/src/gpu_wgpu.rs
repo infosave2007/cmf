@@ -22895,13 +22895,16 @@ fn uma_budget(adapter: &wgpu::Adapter) -> Option<u64> {
     Some(uma_share(kb << 10, vulkan_vram_total(adapter)))
 }
 
-/// Apple silicon: three quarters of the GPU's recommended working set
+/// Apple silicon: seven eighths of the GPU's recommended working set
 /// (Metal's `recommendedMaxWorkingSetSize`, itself about ¾ of the memory),
 /// the rest for K/V rows, scratch and the file pages the host reads. The
 /// working set is noted as the card's total (`gpu::wgpu_card_total`). It
 /// used to be unlimited: a 20.5 GB Maxwell file was planned whole onto a
 /// 24 GB M4's shared memory; within the budget its routed experts stream
-/// through slots instead (`expert_plan`).
+/// through slots instead (`expert_plan`). Three quarters, until 0.9.36,
+/// kept a 32 GB M5 (working set 25.6 GB) from holding Qwen4-35B-A3B q4tp's
+/// 20.2 GB device stack whole: 8456 of its 10408 expert slots, the rest
+/// filled from the file each token, decode 23.6 tok/s against 33.0 whole.
 #[cfg(target_os = "macos")]
 fn uma_budget(_adapter: &wgpu::Adapter) -> Option<u64> {
     let ws = metal::Device::system_default()?.recommended_max_working_set_size();
@@ -22909,7 +22912,7 @@ fn uma_budget(_adapter: &wgpu::Adapter) -> Option<u64> {
         return None;
     }
     crate::gpu::wgpu_note_card_total(ws);
-    Some(ws / 4 * 3)
+    Some(ws - ws / 8)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
