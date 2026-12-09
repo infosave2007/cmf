@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: "CMF (Cortiq Model Format): Self-Describing Memory-Mappable Single-File Container and Zero-Copy Runtime for Quantized LLMs"
+message: "If you use CMF or Cortiq in your research, please cite it using these metadata."
+type: software
+authors:
+  - family-names: Kirichenko
+    given-names: Oleg
+    orcid: "https://orcid.org/0009-0001-1036-3265"
+repository-code: "https://github.com/infosave2007/cmf"
+url: "https://crates.io/crates/cortiq-core"
+license: Apache-2.0
+version: "0.9.38"
+date-released: "2026-12-08"
+keywords:
+  - quantized-llm
+  - model-format
+  - zero-copy
+  - vulkan
+  - metal
+  - rust
