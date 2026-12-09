@@ -647,6 +647,20 @@ pub struct Pipeline {
     /// bounded-native model; `kv_history` stays empty there so nothing
     /// in the pipeline grows with the dialogue.
     pub kv_prefix: KvPrefix,
+    /// Keep the router φ probe's work ([`Self::set_probe_keep`]): the
+    /// server's probe pipeline hands it to the lane that serves the request.
+    probe_keep: bool,
+    /// The last φ probe's prefix ([`ProbePrefix`]), until taken.
+    probe_prefix: Option<ProbePrefix>,
+    /// The φ input's head (the framed system turn) of the last host probe
+    /// with [`Self::set_probe_keep`]: the next probe whose ids start with
+    /// it walks only the rest ([`Self::probe_phi_span_head`]).
+    probe_head: Option<ProbeHead>,
+    /// Ids the last φ probe took from the kept head (0 = it walked all).
+    probe_head_used: usize,
+    /// The head the resident graph keeps a device copy of
+    /// (`gpu::keep_embryo_graph_head`): its ids, layer and rows.
+    probe_dev_head: Option<(Vec<u32>, usize, Vec<f32>)>,
     /// Prompt positions the last `generate*` call actually forwarded
     /// (prefix reuse subtracts what the cache already held).
     pub last_prefill_tokens: usize,
@@ -2224,6 +2238,51 @@ fn nll_graph_policy(unmasked: bool, prefer_graph: bool, native_metal: bool) -> (
     let graph_quality = unmasked && prefer_graph;
     let fused_head_quality = graph_quality && native_metal;
     (graph_quality, fused_head_quality)
+}
+
+/// The router φ probe's work on the host path (spec §9.4): `ids` (the
+/// φ input up to the end of its span) through layers `0..=layer` — every
+/// position's hidden after `layer` and the state of those layers. Every
+/// lane of a routed file shares those layers, so the lane that serves the
+/// request starts from here ([`Pipeline::adopt_probe_prefix`]) instead of
+/// prefilling them again.
+/// The head of a φ input (`ids`: the framed system turn) through layers
+/// `0..=layer` on the host: the rows after `layer` and those layers' state
+/// at its end. A probe whose input starts with it walks only the rest —
+/// an agent sends the same system turn (its tools) with every request.
+struct ProbeHead {
+    ids: Vec<u32>,
+    layer: usize,
+    rows: Vec<f32>,
+    layers: Vec<crate::kv_cache::LayerKvCache>,
+}
+
+#[derive(Clone)]
+pub struct ProbePrefix {
+    ids: Vec<u32>,
+    layer: usize,
+    rows: Vec<f32>,
+    /// The host path: the state of layers `0..=layer`.
+    layers: Vec<crate::kv_cache::LayerKvCache>,
+    /// The resident graph's path: the ticket of the probe's device
+    /// sequence, parked whole (layers past `layer` cold) for one lane.
+    device: Option<u64>,
+}
+
+impl ProbePrefix {
+    /// Positions the probe covered.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The last layer the probe ran (`router.phi.layer`).
+    pub fn layer(&self) -> usize {
+        self.layer
+    }
 }
 
 /// Input to the layer-major batched span walk: token ids (embeds itself,
@@ -5078,6 +5137,11 @@ impl Pipeline {
             anchor_core: None,
             bounded_rope: None,
             kv_prefix: KvPrefix::default(),
+            probe_keep: false,
+            probe_prefix: None,
+            probe_head: None,
+            probe_head_used: 0,
+            probe_dev_head: None,
             last_prefill_tokens: 0,
             inv_freq_local: None,
             rotary_dim_local: None,
@@ -15687,6 +15751,94 @@ impl Pipeline {
         acc
     }
 
+    /// The φ probe's rows on the resident Embryo graph: `ids` from position 0
+    /// through layers `0..=layer` as chunk prefills on the device, every
+    /// position's hidden after `layer` back (n × hidden) — the quantity of the
+    /// per-position walk, computed by the prompt prefill's kernels. None = no
+    /// device path here (CMF_EMBRYO_PROBE=0, no resident graph, a backend
+    /// without the probe, or `layer` is the last one): the caller walks.
+    /// Leaves the device sequence partial: the caller resets it.
+    ///
+    /// `head` (the framed system turn, `0` = none): with
+    /// [`Self::set_probe_keep`] on, the device keeps a copy of the
+    /// sequence after the head's whole chunks, and a probe whose ids start
+    /// with those starts from that copy. The device kernels round by the
+    /// chunk partition, so the kept head is a whole number of chunks: the
+    /// walk's chunks are those of a walk from position 0, bit for bit.
+    fn embryo_probe_rows_head(&mut self, ids: &[u32], layer: usize, head: usize) -> Option<Vec<f32>> {
+        let cmax = crate::gpu::EMBRYO_CHUNK_MAX;
+        let head = head.min(ids.len().saturating_sub(1)) / cmax * cmax;
+        let head = if self.probe_keep && head > 0 && std::env::var("CMF_PROBE_HEAD").as_deref() != Ok("0") {
+            head
+        } else {
+            0
+        };
+        if head == 0 {
+            return self.embryo_probe_rows(ids, layer, 0);
+        }
+        let kept = self
+            .probe_dev_head
+            .as_ref()
+            .is_some_and(|(h, l, _)| *l == layer && h[..] == ids[..head]);
+        if kept && self.embryo_resident_wanted() {
+            if let Some(model) = self.ensure_embryo_graph()
+                && crate::gpu::restore_embryo_graph_head(&model, self.graph_kv_id) == Some(head)
+            {
+                let rest = self.embryo_probe_rows(ids, layer, head)?;
+                let mut out = self.probe_dev_head.as_ref().expect("checked above").2.clone();
+                out.extend_from_slice(&rest);
+                self.probe_head_used = head;
+                return Some(out);
+            }
+            self.clear_sequence_state();
+        }
+        let mut out = self.embryo_probe_rows(&ids[..head], layer, 0)?;
+        self.probe_dev_head = None;
+        if let Some(m) = self.embryo_graph.clone()
+            && crate::gpu::keep_embryo_graph_head(&m, self.graph_kv_id)
+        {
+            self.probe_dev_head = Some((ids[..head].to_vec(), layer, out.clone()));
+        }
+        out.extend_from_slice(&self.embryo_probe_rows(ids, layer, head)?);
+        Some(out)
+    }
+
+    /// The device walk of `ids[from..]` (the sequence stands at `from`).
+    fn embryo_probe_rows(&mut self, ids: &[u32], layer: usize, from: usize) -> Option<Vec<f32>> {
+        if ids.len() <= from
+            || layer + 1 >= self.num_layers
+            || std::env::var("CMF_EMBRYO_PROBE").as_deref() == Ok("0")
+            || !self.embryo_resident_wanted()
+        {
+            return None;
+        }
+        let model = self.ensure_embryo_graph()?;
+        let hs = self.hidden_size;
+        // The resident graph takes at most EMBRYO_CHUNK_MAX rows a call; the
+        // device sequence carries the recurrent state and the anchor KV from
+        // one chunk to the next, as in the prompt prefill.
+        let cmax = crate::gpu::EMBRYO_CHUNK_MAX;
+        let mut out = Vec::with_capacity((ids.len() - from) * hs);
+        let (mut emb, mut part) = (Vec::with_capacity(cmax * hs), Vec::new());
+        let mut pos = from;
+        while pos < ids.len() {
+            let end = (pos + cmax).min(ids.len());
+            emb.clear();
+            for &id in &ids[pos..end] {
+                emb.extend_from_slice(&self.embed_single(id));
+            }
+            if !crate::gpu::probe_embryo_graph_rows(&model, self.graph_kv_id, &emb, pos, end - pos, layer, &mut part) {
+                if std::env::var("CMF_EMBRYO_DBG").as_deref() == Ok("1") {
+                    eprintln!("embryo-dbg: φ probe refused at position {pos} of {}", ids.len());
+                }
+                return None;
+            }
+            out.extend_from_slice(&part);
+            pos = end;
+        }
+        Some(out)
+    }
+
     /// Every position's hidden AFTER `layer` (n × hidden, not normalized): the
     /// walk of [`Self::probe_phi_span`] without the pooling, for `phi-dump`.
     pub fn probe_hidden_rows(&mut self, ids: &[u32], layer: usize) -> Vec<f32> {
@@ -15721,12 +15873,280 @@ impl Pipeline {
         layer: usize,
         span: std::ops::Range<usize>,
     ) -> Vec<f32> {
+        self.probe_phi_span_head(ids, layer, span, 0)
+    }
+
+    /// [`Self::probe_phi_span`] whose first `head` ids are the framed
+    /// system turn: with [`Self::set_probe_keep`] on, the probe keeps their
+    /// rows and state, and the next probe that starts with the same head
+    /// walks only the rest — the same rows bit for bit. The host walk
+    /// splits at the head (its kernels do not round by the partition); the
+    /// resident graph keeps the head's whole chunks only.
+    /// `CMF_PROBE_HEAD=0`: no head is kept.
+    pub fn probe_phi_span_head(
+        &mut self,
+        ids: &[u32],
+        layer: usize,
+        span: std::ops::Range<usize>,
+        head: usize,
+    ) -> Vec<f32> {
         #[cfg(target_os = "macos")]
         crate::gpu_metal::set_io_namespace(self.graph_kv_id);
         let end = span.end.min(ids.len());
         let start = span.start.min(end);
         let reset = |p: &mut Self| p.clear_sequence_state();
+        self.probe_prefix = None;
+        self.probe_head_used = 0;
         reset(self);
+        let mut acc = vec![0f32; self.hidden_size];
+        let mut rows = self.embryo_probe_rows_head(&ids[..end], layer, head);
+        // The device holds layers 0..=layer of `ids[..end]`: park that
+        // sequence for the lane that serves this request
+        // (`adopt_probe_prefix`); the reset below then finds none.
+        let mut device = None;
+        if rows.is_some()
+            && self.probe_keep
+            && let Some(m) = self.embryo_graph.clone()
+        {
+            device = crate::gpu::park_embryo_graph_seq(&m, self.graph_kv_id)
+                .filter(|d| d.1 == end)
+                .map(|d| d.0);
+        }
+        // a refusal after the first chunk left device state behind
+        reset(self);
+        let mut kept = None;
+        if rows.is_none() {
+            rows = self.probe_rows_batched(&ids[..end], layer, head);
+            // The host holds layers 0..=layer of `ids[..end]` now: keep them
+            // for the lane that serves this request (`adopt_probe_prefix`).
+            if rows.is_some() && self.probe_keep && self.device_sequence_position().is_none() {
+                kept = Some(self.kv_cache.layers[..=layer].to_vec());
+            }
+            reset(self);
+        }
+        if let Some(rows) = rows {
+            let hs = self.hidden_size;
+            for row in rows[start * hs..].chunks_exact(hs) {
+                for (a, v) in acc.iter_mut().zip(row) {
+                    *a += v;
+                }
+            }
+            let n = (end - start).max(1) as f32;
+            for a in acc.iter_mut() {
+                *a /= n;
+            }
+            if kept.is_some() || device.is_some() {
+                let layers = kept.unwrap_or_default();
+                self.probe_prefix = Some(ProbePrefix { ids: ids[..end].to_vec(), layer, rows, layers, device });
+            }
+            return acc;
+        }
+        self.probe_phi_span_walk(ids, layer, span)
+    }
+
+    /// The rows after layers `0..=layer` of `ids` from position 0 by the
+    /// batched prefill walk (`prefill_batch_span` over the partial stack,
+    /// chunked as the prefill chunks), where the CUDA graph did not take
+    /// the probe: the per-position walk pays a whole forward per token.
+    /// `CMF_PHI_BATCH=0`: `None` (the walk).
+    ///
+    /// `head` (the framed system turn, `0` = none): the walk splits there;
+    /// with [`Self::set_probe_keep`] on it keeps the head's rows and state
+    /// and starts from them when `ids` begins with the kept head.
+    fn probe_rows_batched(&mut self, ids: &[u32], layer: usize, head: usize) -> Option<Vec<f32>> {
+        if ids.len() < 2
+            || layer >= self.num_layers
+            || !self.can_prefill_batched()
+            || std::env::var("CMF_PHI_BATCH").as_deref() == Ok("0")
+        {
+            return None;
+        }
+        let (chunk, hs) = (self.prefill_chunk().max(1), self.hidden_size);
+        let head = if self.probe_keep
+            && head >= 2
+            && head < ids.len()
+            && std::env::var("CMF_PROBE_HEAD").as_deref() != Ok("0")
+        {
+            head
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(ids.len() * hs);
+        let mut pos = 0;
+        if head > 0 {
+            let kept = self
+                .probe_head
+                .as_ref()
+                .is_some_and(|h| h.layer == layer && h.ids[..] == ids[..head] && h.layers.len() == layer + 1);
+            if kept {
+                let h = self.probe_head.take().expect("checked above");
+                let ok = (0..=layer).all(|li| self.kv_cache.layers[li].adopt_state_from(&h.layers[li]));
+                if ok {
+                    out.extend_from_slice(&h.rows);
+                    pos = head;
+                    self.probe_head_used = head;
+                } else {
+                    self.clear_sequence_state();
+                }
+                self.probe_head = Some(h);
+            }
+        }
+        let run = |p: &mut Self, out: &mut Vec<f32>, from: usize, to: usize| -> bool {
+            let mut pos = from;
+            while pos < to {
+                let k = (to - pos).min(chunk);
+                let h = p.prefill_batch_span(PrefillIn::Ids(&ids[pos..pos + k]), pos, None, 0, layer + 1);
+                if h.len() != k * hs {
+                    return false;
+                }
+                out.extend_from_slice(&h);
+                pos += k;
+            }
+            true
+        };
+        if head > 0 && pos == 0 {
+            if !run(self, &mut out, 0, head) {
+                return None;
+            }
+            self.probe_head = Some(ProbeHead {
+                ids: ids[..head].to_vec(),
+                layer,
+                rows: out.clone(),
+                layers: self.kv_cache.layers[..=layer].to_vec(),
+            });
+            pos = head;
+        }
+        if !run(self, &mut out, pos, ids.len()) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Ids the last φ probe took from the kept system-turn head instead of
+    /// walking them ([`Self::probe_phi_span_head`]; 0 = it walked all).
+    pub fn last_probe_head_reuse(&self) -> usize {
+        self.probe_head_used
+    }
+
+    /// Keep the φ probe's work after [`Self::probe_phi_span`] for
+    /// [`Self::take_probe_prefix`] (the server's dedicated probe pipeline).
+    pub fn set_probe_keep(&mut self, keep: bool) {
+        self.probe_keep = keep;
+        if !keep {
+            self.probe_prefix = None;
+            self.probe_head = None;
+            self.probe_dev_head = None;
+        }
+    }
+
+    /// The last φ probe's prefix, when it ran with [`Self::set_probe_keep`]
+    /// on: the host walk's layers, or the resident graph's sequence parked
+    /// on the device (None after a per-position walk, whose state is not
+    /// kept).
+    pub fn take_probe_prefix(&mut self) -> Option<ProbePrefix> {
+        self.probe_prefix.take()
+    }
+
+    /// Start this request from another pipeline's φ probe: the probe ran
+    /// `pp.ids` (a prefix of `input_ids`) through layers `0..=pp.layer`,
+    /// and every lane of a routed file shares those layers (spec §9.4: a
+    /// routed record's layers all lie above `phi.layer`). The layers'
+    /// state comes in — copied on the host path; on the resident graph the
+    /// probe's parked device sequence becomes this pipeline's, no copy —
+    /// layers `pp.layer+1..` run the probe's rows in the prefill's chunks,
+    /// and the reuse key records `pp.ids`: the next
+    /// `generate_from_ids(input_ids)` prefills only the tail after them.
+    /// False (nothing kept, the sequence left fresh) when this pipeline
+    /// would continue another way (the probe ran on the host and the device
+    /// graph owns this sequence, or the reverse), prefix reuse is off or
+    /// does not apply, or its own cached prefix is as long.
+    /// `CMF_PROBE_REUSE=0`: always false.
+    pub fn adopt_probe_prefix(&mut self, pp: &ProbePrefix, input_ids: &[u32]) -> bool {
+        let (n, l, hs) = (pp.ids.len(), pp.layer, self.hidden_size);
+        let fits = std::env::var("CMF_PROBE_REUSE").as_deref() != Ok("0")
+            && std::env::var("CMF_KV_REUSE").as_deref() != Ok("0")
+            && n >= 1
+            && n < input_ids.len()
+            && input_ids[..n] == pp.ids[..]
+            && l + 1 < self.num_layers
+            && pp.rows.len() == n * hs
+            && self.dyn_router.is_none()
+            && self.mtp.is_none()
+            && self.o1_cfg.is_none()
+            && self.dsv41.is_none()
+            && self.dory.is_none()
+            && self.inkling.is_none()
+            && self.qwen4_exp.is_none()
+            && self.value_blend.is_none()
+            && self.gpu_plan.is_none()
+            && self.cached_prefix_len(input_ids) < n;
+        if !fits {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        crate::gpu_metal::set_io_namespace(self.graph_kv_id);
+        // The resident graph owns this pipeline's sequence: the probe's
+        // device image goes in on the device, layers l+1.. run there.
+        if let Some(ticket) = pp.device {
+            if !self.embryo_resident_wanted() || !self.graph_prefill_preferred() {
+                return false;
+            }
+            let Some(model) = self.ensure_embryo_graph() else {
+                return false;
+            };
+            self.reset_fresh_mtp_draft_state();
+            self.clear_sequence_state();
+            if !crate::gpu::adopt_embryo_graph_rows(&model, self.graph_kv_id, ticket, &pp.rows, n, l + 1)
+                || self.device_sequence_position() != Some(n)
+            {
+                self.clear_sequence_state();
+                return false;
+            }
+            self.record_consumed_prefix(&pp.ids, 0);
+            return true;
+        }
+        // The host path: the host must own this pipeline's sequence.
+        if pp.layers.len() != l + 1
+            || self.kv_cache.layers.len() != self.num_layers
+            || !self.can_prefill_batched()
+            || self.graph_prefill_preferred()
+            || self.device_sequence_position().is_some()
+        {
+            return false;
+        }
+        self.reset_fresh_mtp_draft_state();
+        self.clear_sequence_state();
+        let mut ok = (0..=l).all(|li| self.kv_cache.layers[li].adopt_state_from(&pp.layers[li]));
+        let chunk = self.prefill_chunk().max(1);
+        let mut pos = 0;
+        while ok && pos < n {
+            let k = (n - pos).min(chunk);
+            let rows = &pp.rows[pos * hs..(pos + k) * hs];
+            ok = self.prefill_batch_span(PrefillIn::Hidden(rows), pos, None, l + 1, self.num_layers).len() == k * hs;
+            pos += k;
+        }
+        if !ok {
+            self.clear_sequence_state();
+            return false;
+        }
+        self.record_consumed_prefix(&pp.ids, 0);
+        true
+    }
+
+    /// The φ reference: [`Self::probe_phi_span`] one position at a time
+    /// through layers `0..=layer` on the host (what every other φ path is
+    /// checked against).
+    pub fn probe_phi_span_walk(
+        &mut self,
+        ids: &[u32],
+        layer: usize,
+        span: std::ops::Range<usize>,
+    ) -> Vec<f32> {
+        #[cfg(target_os = "macos")]
+        crate::gpu_metal::set_io_namespace(self.graph_kv_id);
+        let end = span.end.min(ids.len());
+        let start = span.start.min(end);
+        self.clear_sequence_state();
         let mut acc = vec![0f32; self.hidden_size];
         for (pos, &id) in ids[..end].iter().enumerate() {
             let h = self.forward_layers_upto(&self.embed_single(id), pos, None, Some(layer));
@@ -15743,7 +16163,7 @@ impl Pipeline {
                 *a /= n;
             }
         }
-        reset(self);
+        self.clear_sequence_state();
         acc
     }
 

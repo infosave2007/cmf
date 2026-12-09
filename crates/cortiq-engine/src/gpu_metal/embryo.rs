@@ -105,6 +105,23 @@ struct EwState {
     models: HashMap<u64, DevModel>,
     seqs: HashMap<(u64, u64), DevSeq>,
     chunk: Option<ChunkBufs>,
+    /// The router probe's last sequence, parked for the lane that serves
+    /// its request ([`park_embryo_graph_seq`], [`adopt_embryo_graph_rows`]):
+    /// its ticket and the sequence. The next park frees it.
+    parked: Option<(u64, DevSeq)>,
+    /// A copy of the router probe's sequence at the end of its φ input's
+    /// head (the framed system turn): [`keep_embryo_graph_head`].
+    head: Option<HeadCopy>,
+}
+
+/// A sequence's state and anchor KV at position `n` (shared buffers).
+struct HeadCopy {
+    model: u64,
+    state: Buffer,
+    kv: Buffer,
+    state_bytes: usize,
+    kv_bytes: usize,
+    n: usize,
 }
 
 unsafe impl Send for EwState {}
@@ -500,6 +517,8 @@ fn encode_chunk(
     eps: f32,
     flags: u32,
     gate: f32,
+    stop: Option<usize>,
+    start: usize,
 ) -> Result<(), String> {
     if b.hidden_bytes < k * model.hidden * 4 {
         return Err(format!(
@@ -567,9 +586,12 @@ fn encode_chunk(
     };
 
     let z = k as u32;
-    for li in 0..model.layers {
+    for li in start..model.layers {
         let r = crate::gpu::EMBRYO_META_HEADER + li * 64;
         let kind = model.meta[r];
+        // A run from ready rows (`start` > 0): its first layer makes the
+        // RoPE table and folds no earlier part (`ew_norm`, flags bit 2).
+        let flags = if li == start && start > 0 { flags | 2 } else { flags };
         let params = |chunk: usize| Params {
             position: position as u32,
             max_seq: model.max_seq as u32,
@@ -697,6 +719,13 @@ fn encode_chunk(
             go(&f.ffn_up, (gw8(inter * if moe { 2 } else { 1 }), 1, z), 256, &p0);
             go(&f.ffn_down, (gw8(hidden), 1, z), 256, &p0);
         }
+        if stop == Some(li) {
+            // The residual is lazy: this layer's FFN output sits in each
+            // row's S_PARTS until the next layer's input norm folds it into
+            // the hidden. Run that norm (layer li + 1) for the fold alone.
+            go(&f.norm, (1, 1, z), 256, &Params { layer: li as u32 + 1, flags: flags & !2, ..p0 });
+            return Ok(());
+        }
         if li + 1 == model.layers {
             let plast = params(k - 1);
             go(&f.final_norm, (1, 1, 1), 256, &plast);
@@ -718,6 +747,20 @@ fn run(
     position: usize,
     logits: &mut Vec<f32>,
 ) -> Result<(), String> {
+    ensure_seq(c, s, model, kv_id);
+    let dm = &s.models[&model.id];
+    let key = (model.id, kv_id);
+    let q = s.seqs.get_mut(&key).expect("made by ensure_seq");
+    if !q.initialized || position == 0 {
+        zero_buf(&q.state, q.state_bytes);
+        zero_buf(&q.kv, q.kv_bytes);
+    }
+    run_on(c, &mut s.chunk, f, dm, q, model, rows, n, position, logits)
+}
+
+/// The packed model on the device and the sequence `(model.id, kv_id)`
+/// (state, anchor KV and scratch allocated; a new sequence starts cold).
+fn ensure_seq(c: &Ctx, s: &mut EwState, model: &crate::gpu::EmbryoGraphModel, kv_id: u64) {
     if !s.models.contains_key(&model.id) {
         let mut weights_host = model.weights.clone();
         let mut meta_host = model.meta.clone();
@@ -752,15 +795,9 @@ fn run(
         };
         s.models.insert(model.id, dm);
     }
-    let dm = &s.models[&model.id];
     let key = (model.id, kv_id);
     if !s.seqs.contains_key(&key) {
-        let state_bytes = (model.state_layers * model.state_stride).max(1) * 4;
-        let kv_bytes = if model.ring == RingMode::F32 {
-            (model.kv_layers * model.kv_stride).max(1) * 4
-        } else {
-            (model.kv_layers * ring_layer_bytes(model)).max(4)
-        };
+        let (state_bytes, kv_bytes) = seq_bytes(model);
         let logits_words = model.vocab + 2 * model.cluster_count + 16;
         let scratch_bytes = STRIDE * 4;
         let q = DevSeq {
@@ -777,11 +814,98 @@ fn run(
         zero_buf(&q.scratch, scratch_bytes);
         s.seqs.insert(key, q);
     }
-    let q = s.seqs.get_mut(&key).expect("inserted above");
-    if !q.initialized || position == 0 {
-        zero_buf(&q.state, q.state_bytes);
-        zero_buf(&q.kv, q.kv_bytes);
+}
+
+/// The chunk buffers, made on first use.
+fn ensure_chunk<'a>(c: &Ctx, chunk: &'a mut Option<ChunkBufs>, model: &crate::gpu::EmbryoGraphModel) -> &'a ChunkBufs {
+    if chunk.is_none() {
+        let scratch_bytes = CHUNK_POS * STRIDE * 4;
+        let hidden_bytes = CHUNK_POS * model.hidden * 4 + 64;
+        let b = ChunkBufs {
+            scratch: buf_alloc(c, scratch_bytes),
+            hidden: buf_alloc(c, hidden_bytes),
+            hidden_bytes,
+            x_f16: buf_alloc(c, CHUNK_POS * 2048 * 2),
+            y_f32: buf_alloc(c, CHUNK_POS * 2048 * 4),
+            y2_f32: buf_alloc(c, CHUNK_POS * 2048 * 4),
+            y3_f32: buf_alloc(c, CHUNK_POS * 2048 * 4),
+        };
+        zero_buf(&b.scratch, scratch_bytes);
+        *chunk = Some(b);
     }
+    chunk.as_ref().expect("made above")
+}
+
+fn eps_flags_gate(model: &crate::gpu::EmbryoGraphModel) -> (f32, u32, f32) {
+    static GATE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let gate = *GATE.get_or_init(|| {
+        std::env::var("CMF_EMBRYO_HEAD_GATE").ok().and_then(|v| v.parse().ok()).unwrap_or(-9.21)
+    });
+    (f32::from_bits(model.meta.get(19).copied().unwrap_or(0)), model.norm_gemma as u32, gate)
+}
+
+/// `rows` (n × hidden, the input of layer `start`) through the chunk
+/// kernels from `position`, layers `start..` — or `start..=upto`, every
+/// row's hidden after `upto` then appended to `out`.
+#[allow(clippy::too_many_arguments)]
+fn run_chunks(
+    c: &Ctx,
+    chunk: &mut Option<ChunkBufs>,
+    f: &EwFuncs,
+    dm: &DevModel,
+    q: &DevSeq,
+    model: &crate::gpu::EmbryoGraphModel,
+    rows: &[f32],
+    n: usize,
+    position: usize,
+    stop: Option<usize>,
+    start: usize,
+    mut out: Option<&mut Vec<f32>>,
+) -> Result<(), String> {
+    let (eps, flags, gate) = eps_flags_gate(model);
+    let hidden = model.hidden;
+    let b = ensure_chunk(c, chunk, model);
+    let mut done = 0;
+    while done < n {
+        let k = (n - done).min(CHUNK_POS);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                rows[done * hidden..(done + k) * hidden].as_ptr(),
+                b.hidden.contents() as *mut f32,
+                k * hidden,
+            );
+        }
+        let cb = c.queue.new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        encode_chunk(enc, f, dm, q, b, model, k, position + done, eps, flags, gate, stop, start)?;
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        if let Some(o) = out.as_mut() {
+            let at = o.len();
+            o.resize(at + k * hidden, 0.0);
+            unsafe {
+                std::ptr::copy_nonoverlapping(b.hidden.contents() as *const f32, o[at..].as_mut_ptr(), k * hidden);
+            }
+        }
+        done += k;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_on(
+    c: &Ctx,
+    chunk: &mut Option<ChunkBufs>,
+    f: &EwFuncs,
+    dm: &DevModel,
+    q: &DevSeq,
+    model: &crate::gpu::EmbryoGraphModel,
+    rows: &[f32],
+    n: usize,
+    position: usize,
+    logits: &mut Vec<f32>,
+) -> Result<(), String> {
     static GATE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     let gate = *GATE.get_or_init(|| {
         std::env::var("CMF_EMBRYO_HEAD_GATE").ok().and_then(|v| v.parse().ok()).unwrap_or(-9.21)
@@ -791,40 +915,7 @@ fn run(
     let flags = model.norm_gemma as u32;
 
     if n > 1 && chunk_fits(model) {
-        if s.chunk.is_none() {
-            let scratch_bytes = CHUNK_POS * STRIDE * 4;
-            let hidden_bytes = CHUNK_POS * model.hidden * 4 + 64;
-            let b = ChunkBufs {
-                scratch: buf_alloc(c, scratch_bytes),
-                hidden: buf_alloc(c, hidden_bytes),
-                hidden_bytes,
-                x_f16: buf_alloc(c, CHUNK_POS * 2048 * 2),
-                y_f32: buf_alloc(c, CHUNK_POS * 2048 * 4),
-                y2_f32: buf_alloc(c, CHUNK_POS * 2048 * 4),
-                y3_f32: buf_alloc(c, CHUNK_POS * 2048 * 4),
-            };
-            zero_buf(&b.scratch, scratch_bytes);
-            s.chunk = Some(b);
-        }
-        let b = s.chunk.as_ref().expect("made above");
-        let mut done = 0;
-        while done < n {
-            let k = (n - done).min(CHUNK_POS);
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    rows[done * hidden..(done + k) * hidden].as_ptr(),
-                    b.hidden.contents() as *mut f32,
-                    k * hidden,
-                );
-            }
-            let cb = c.queue.new_command_buffer();
-            let enc = cb.new_compute_command_encoder();
-            encode_chunk(enc, f, dm, q, b, model, k, position + done, eps, flags, gate)?;
-            enc.end_encoding();
-            cb.commit();
-            cb.wait_until_completed();
-            done += k;
-        }
+        run_chunks(c, chunk, f, dm, q, model, rows, n, position, None, 0, None)?;
         logits.resize(model.vocab, 0.0);
         unsafe {
             std::ptr::copy_nonoverlapping(q.logits.contents() as *const f32, logits.as_mut_ptr(), model.vocab);
@@ -865,6 +956,214 @@ fn run(
         std::ptr::copy_nonoverlapping(q.logits.contents() as *const f32, logits.as_mut_ptr(), model.vocab);
     }
     Ok(())
+}
+
+/// The router's φ probe on the resident graph: `n` embedded rows from
+/// `position` through layers `0..=upto` in the prompt prefill's chunks,
+/// stopping there; `out` gets every row's hidden AFTER layer `upto`
+/// (`n × hidden`). The sequence's device state past `upto` is left cold
+/// (a fresh sequence) or behind: the caller resets it. False = refused
+/// before any device work.
+pub fn probe_embryo_graph_rows(
+    model: &Arc<crate::gpu::EmbryoGraphModel>,
+    kv_id: u64,
+    rows: &[f32],
+    position: usize,
+    n: usize,
+    upto: usize,
+    out: &mut Vec<f32>,
+) -> bool {
+    if n == 0 || upto + 1 >= model.layers || !chunk_fits(model) || !fits(model, rows.len(), n) {
+        return false;
+    }
+    if !matches!(std::env::var("CMF_EMBRYO_RESIDENT").as_deref(), Ok("parallel") | Ok("1")) {
+        return false;
+    }
+    let Some(c) = ctx() else { return false };
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(EwState::default);
+    let f = match funcs(c, s, model.wide_q8, model.ring.code()) {
+        Ok(f) => f,
+        Err(e) => {
+            decline("embryo wide", &e);
+            return false;
+        }
+    };
+    let key = (model.id, kv_id);
+    if position != 0 && s.seqs.get(&key).is_none_or(|q| !q.initialized || q.next_position != position) {
+        return false;
+    }
+    ensure_seq(c, s, model, kv_id);
+    let dm = &s.models[&model.id];
+    let q = s.seqs.get_mut(&key).expect("made by ensure_seq");
+    if !q.initialized || position == 0 {
+        zero_buf(&q.state, q.state_bytes);
+        zero_buf(&q.kv, q.kv_bytes);
+    }
+    out.clear();
+    match run_chunks(c, &mut s.chunk, &f, dm, q, model, rows, n, position, Some(upto), 0, Some(out)) {
+        Ok(()) => {
+            q.initialized = true;
+            q.next_position = position + n;
+            true
+        }
+        Err(e) => {
+            decline("embryo probe", &e);
+            s.seqs.remove(&key);
+            false
+        }
+    }
+}
+
+/// The state and anchor KV bytes a sequence of `model` holds.
+fn seq_bytes(model: &crate::gpu::EmbryoGraphModel) -> (usize, usize) {
+    let state_bytes = (model.state_layers * model.state_stride).max(1) * 4;
+    let kv_bytes = if model.ring == RingMode::F32 {
+        (model.kv_layers * model.kv_stride).max(1) * 4
+    } else {
+        (model.kv_layers * ring_layer_bytes(model)).max(4)
+    };
+    (state_bytes, kv_bytes)
+}
+
+/// Park the router probe's sequence `kv_id` of `model` — its buffers, as
+/// they stand — for the lane that serves the probed request; no copy. The
+/// ticket and the sequence's next position come back; the previously
+/// parked sequence is freed. None = no initialized sequence there.
+pub fn park_embryo_graph_seq(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64) -> Option<(u64, usize)> {
+    static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    ctx()?;
+    let mut g = STATE.lock().ok()?;
+    let s = g.as_mut()?;
+    s.parked = None;
+    let key = (model.id, kv_id);
+    if !s.seqs.get(&key).is_some_and(|q| q.initialized) {
+        return None;
+    }
+    let q = s.seqs.remove(&key).expect("checked above");
+    let (t, n) = (TICKET.fetch_add(1, Ordering::Relaxed), q.next_position);
+    s.parked = Some((t, q));
+    Some((t, n))
+}
+
+/// Make the parked probe sequence `ticket` (layers `0..from` over
+/// positions `0..n`, every later layer cold) sequence `kv_id` of `model`
+/// and run `rows` — those positions' hiddens after layer `from - 1` —
+/// through layers `from..` in the prompt prefill's chunks: the sequence
+/// then stands at `n`. No copy of the state. False = refused or failed
+/// (the sequence is dropped: the caller starts fresh).
+pub fn adopt_embryo_graph_rows(
+    model: &Arc<crate::gpu::EmbryoGraphModel>,
+    kv_id: u64,
+    ticket: u64,
+    rows: &[f32],
+    n: usize,
+    from: usize,
+) -> bool {
+    // `fits` judges one call's rows (at most EMBRYO_CHUNK_MAX); the rows
+    // below go through in chunks of CHUNK_POS.
+    let k = n.min(crate::gpu::EMBRYO_CHUNK_MAX);
+    if n == 0 || from == 0 || from >= model.layers || rows.len() != n * model.hidden || !chunk_fits(model) || !fits(model, k * model.hidden, k) {
+        return false;
+    }
+    if !matches!(std::env::var("CMF_EMBRYO_RESIDENT").as_deref(), Ok("parallel") | Ok("1")) {
+        return false;
+    }
+    let Some(c) = ctx() else { return false };
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(EwState::default);
+    let (sb, kb) = seq_bytes(model);
+    let q = match s.parked.take() {
+        Some((t, q)) if t == ticket && q.initialized && q.next_position == n && q.state_bytes == sb && q.kv_bytes == kb => q,
+        other => {
+            s.parked = other.filter(|(t, _)| *t != ticket);
+            return false;
+        }
+    };
+    let f = match funcs(c, s, model.wide_q8, model.ring.code()) {
+        Ok(f) => f,
+        Err(e) => {
+            decline("embryo wide", &e);
+            return false;
+        }
+    };
+    let key = (model.id, kv_id);
+    s.seqs.insert(key, q);
+    // the packed model (the sequence is there)
+    ensure_seq(c, s, model, kv_id);
+    let dm = &s.models[&model.id];
+    let q = s.seqs.get_mut(&key).expect("inserted above");
+    q.initialized = false;
+    match run_chunks(c, &mut s.chunk, &f, dm, q, model, rows, n, 0, None, from, None) {
+        Ok(()) => {
+            q.initialized = true;
+            q.next_position = n;
+            true
+        }
+        Err(e) => {
+            decline("embryo adopt", &e);
+            s.seqs.remove(&key);
+            false
+        }
+    }
+}
+
+fn copy_buf(dst: &Buffer, src: &Buffer, bytes: usize) {
+    unsafe { std::ptr::copy_nonoverlapping(src.contents() as *const u8, dst.contents() as *mut u8, bytes) }
+}
+
+/// Copy sequence `kv_id` of `model` as it stands (the router probe at the
+/// end of its φ input's head) into the head slot: a later probe with the
+/// same head starts from it ([`restore_embryo_graph_head`]) instead of
+/// walking the head again. Every submit was waited for, so the shared
+/// buffers are at rest. False = nothing kept.
+pub fn keep_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64) -> bool {
+    let Some(c) = ctx() else { return false };
+    let mut g = STATE.lock().unwrap();
+    let Some(s) = g.as_mut() else { return false };
+    let Some((sb, kb)) = s.seqs.get(&(model.id, kv_id)).filter(|q| q.initialized).map(|q| (q.state_bytes, q.kv_bytes)) else {
+        s.head = None;
+        return false;
+    };
+    if !s.head.as_ref().is_some_and(|h| h.state_bytes == sb && h.kv_bytes == kb) {
+        s.head = Some(HeadCopy {
+            model: model.id,
+            state: buf_alloc(c, sb),
+            kv: buf_alloc(c, kb),
+            state_bytes: sb,
+            kv_bytes: kb,
+            n: 0,
+        });
+    }
+    let q = &s.seqs[&(model.id, kv_id)];
+    let h = s.head.as_mut().expect("made above");
+    copy_buf(&h.state, &q.state, sb);
+    copy_buf(&h.kv, &q.kv, kb);
+    (h.model, h.n) = (model.id, q.next_position);
+    true
+}
+
+/// Start sequence `kv_id` of `model` from the kept head: it then stands
+/// at the head's end, whose position comes back. None = no head of this
+/// model kept (the sequence is untouched).
+pub fn restore_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64) -> Option<usize> {
+    let c = ctx()?;
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(EwState::default);
+    if !s.head.as_ref().is_some_and(|h| h.model == model.id) {
+        return None;
+    }
+    ensure_seq(c, s, model, kv_id);
+    let h = s.head.as_ref().expect("checked above");
+    let q = s.seqs.get_mut(&(model.id, kv_id)).expect("made by ensure_seq");
+    if q.state_bytes != h.state_bytes || q.kv_bytes != h.kv_bytes {
+        return None;
+    }
+    copy_buf(&q.state, &h.state, h.state_bytes);
+    copy_buf(&q.kv, &h.kv, h.kv_bytes);
+    q.initialized = true;
+    q.next_position = h.n;
+    Some(h.n)
 }
 
 pub fn embryo_device_state_bytes(kv_id: u64) -> Option<(u64, u64)> {

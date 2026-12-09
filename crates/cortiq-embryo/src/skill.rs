@@ -610,6 +610,9 @@ pub const PROMPT_CONTRACT: &str = "cmf-im-v1";
 pub const RECIPE_V2: &str = "DTG-MA mask (phase A) + polish under the hard mask (phase B)";
 /// `origin.recipe` of a v2 record baked with `--soft-fold`.
 pub const RECIPE_V2_SOFT: &str = "DTG-MA mask (phase A) + Soft-Fold: every neuron's learned gain σ(m) folded into down_proj + FCD under it (phase B)";
+/// `skill-bake --task-ckpt`: a task trained from the genome's own
+/// checkpoint with the core frozen; the record is what it changed.
+pub const RECIPE_TASK: &str = "task trained over the frozen core (sft --train-only @proj): the changed mixer projections, FFNs and experts as a proj_replace record";
 /// Fewest prompts per φ class (skill / backbone) a descriptor is fitted on.
 pub const PHI_MIN_PROMPTS: usize = 8;
 
@@ -672,6 +675,10 @@ pub struct BakeV2Args {
     pub phi_batch: usize,
     /// longest canonical φ input (prefix + q + suffix) probed; longer skipped
     pub phi_max_len: usize,
+    /// > 0: φ also reads the system text of a class prompt (its `"system"`
+    /// field) — the head of this many tokens (`router.phi.system`); 0: the
+    /// user message only
+    pub phi_system_max: usize,
     pub rank: usize,
     /// a skill must beat the backbone by this much in unit error; `None`
     /// keeps the margin of the router `--base` already carries (0 for the
@@ -705,6 +712,11 @@ pub struct BakeV2Inputs {
     /// backbone φ class; required for the first record (a `--base` without
     /// a router) and with `refit_base`, otherwise unused
     pub general_prompts: Option<PathBuf>,
+    /// a task trained elsewhere from `ckpt` with its core frozen (`sft
+    /// --train-only @proj`): the record is the tensors it changed
+    /// ([`task_record`]), a `proj_replace` record on a lane of its own; no
+    /// mask and no polish run
+    pub task_ckpt: Option<PathBuf>,
 }
 
 /// The token data of a v2 bake.
@@ -786,7 +798,58 @@ pub fn phi_spec(bpe: &Bpe, layer: usize) -> anyhow::Result<PhiSpec> {
         followup_margin: None,
         prefix_ids,
         suffix_ids,
+        system: None,
     })
+}
+
+/// `router.phi.system` of cmf-im-v1: the system turn's opener and the ids
+/// between the system text and the user text, both with the added tokens.
+pub fn phi_system_spec(bpe: &Bpe, max_tokens: usize) -> cortiq_core::PhiSystem {
+    let mut cache = HashMap::new();
+    let (mut prefix_ids, mut join_ids) = (Vec::new(), Vec::new());
+    bpe.encode_with_specials("<|im_start|>system\n", &mut cache, &mut prefix_ids);
+    bpe.encode_with_specials("<|im_end|>\n<|im_start|>user\n", &mut cache, &mut join_ids);
+    cortiq_core::PhiSystem {
+        prefix_ids,
+        join_ids,
+        max_tokens,
+    }
+}
+
+/// One φ class prompt: its 1-based JSONL line, the optional `"system"` text
+/// and the `"prompt"` (the user message).
+pub type PhiInput = (usize, Option<String>, String);
+
+/// `"prompt"` and the optional non-empty `"system"` of every JSONL line
+/// (lines without a prompt are skipped).
+pub fn read_phi_inputs(path: &Path) -> anyhow::Result<Vec<PhiInput>> {
+    let f = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("open prompts {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (no, line) in std::io::BufRead::lines(std::io::BufReader::new(f)).enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|e| anyhow::anyhow!("{}:{}: {e}", path.display(), no + 1))?;
+        if let Some(p) = v.get("prompt").and_then(|p| p.as_str()) {
+            if !p.trim().is_empty() {
+                let s = v.get("system").and_then(|s| s.as_str()).filter(|s| !s.is_empty());
+                out.push((no + 1, s.map(str::to_string), p.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The key a φ class prompt is sampled, deduplicated and hashed by: the user
+/// message alone, or `system ␞ message`.
+pub fn phi_input_key(system: Option<&str>, prompt: &str) -> String {
+    match system {
+        Some(s) => format!("{s}\u{1e}{prompt}"),
+        None => prompt.to_string(),
+    }
 }
 
 /// `"prompt"` of every JSONL line (lines without one are skipped).
@@ -952,8 +1015,9 @@ pub fn bind_ckpt_to_base(ck: &Checkpoint, base: &CmfModel) -> anyhow::Result<Ckp
     let enc = match g.encoding.as_str() {
         "f32" => TensorDtype::F32,
         "f16" => TensorDtype::F16,
+        "q8_2f" => TensorDtype::Q8_2f,
         e => anyhow::bail!(
-            "genome '{}' is encoded as {e}; a bake binds to the f32/f16 export of its checkpoint",
+            "genome '{}' is encoded as {e}; a bake binds to the f32/f16/q8_2f export of its checkpoint",
             g.id
         ),
     };
@@ -1028,11 +1092,28 @@ pub fn probe_prompts(
     max_len: usize,
     pad: u32,
 ) -> anyhow::Result<(Vec<Vec<f32>>, Vec<usize>)> {
-    let frame = spec.prefix_ids.len() + spec.suffix_ids.len();
+    let framed: Vec<_> = q_ids
+        .iter()
+        .map(|q| if q.is_empty() { (Vec::new(), 0..0) } else { phi_span_ids(spec, q) })
+        .collect();
+    probe_framed(ck, spec.layer, &framed, rows, max_len, pad)
+}
+
+/// [`probe_prompts`] on canonical φ inputs already framed
+/// ([`cortiq_engine::router::phi_input_ids`]): `(ids, pooled span)`. An
+/// input with an empty span or longer than `max_len` is skipped.
+pub fn probe_framed(
+    ck: &Checkpoint,
+    layer: usize,
+    framed: &[(Vec<u32>, std::ops::Range<usize>)],
+    rows: usize,
+    max_len: usize,
+    pad: u32,
+) -> anyhow::Result<(Vec<Vec<f32>>, Vec<usize>)> {
     let mut keep = Vec::new();
     let mut skipped = Vec::new();
-    for (k, q) in q_ids.iter().enumerate() {
-        if q.is_empty() || frame + q.len() > max_len {
+    for (k, (ids, span)) in framed.iter().enumerate() {
+        if span.is_empty() || ids.len() > max_len {
             skipped.push(k);
         } else {
             keep.push(k);
@@ -1041,7 +1122,7 @@ pub fn probe_prompts(
     if keep.is_empty() {
         return Ok((Vec::new(), skipped));
     }
-    let longest = keep.iter().map(|&k| frame + q_ids[k].len()).max().unwrap();
+    let longest = keep.iter().map(|&k| framed[k].0.len()).max().unwrap();
     let t = longest.div_ceil(64).max(1) * 64;
     let rows = rows.max(1);
     let gpu = EmbryoGpu::new_eval_dropless(ck.cfg.clone(), rows, t, &ck.params)
@@ -1055,11 +1136,11 @@ pub fn probe_prompts(
         tokens.fill(pad);
         let mut spans = vec![0..0; rows];
         for (r, &k) in chunk.iter().enumerate() {
-            let (ids, span) = phi_span_ids(spec, &q_ids[k]);
-            tokens[r * t..r * t + ids.len()].copy_from_slice(&ids);
-            spans[r] = span;
+            let (ids, span) = &framed[k];
+            tokens[r * t..r * t + ids.len()].copy_from_slice(ids);
+            spans[r] = span.clone();
         }
-        let phis = gpu.probe_phi_span(&tokens, spec.layer, &spans);
+        let phis = gpu.probe_phi_span(&tokens, layer, &spans);
         out.extend(phis.into_iter().take(chunk.len()));
     }
     drop(gpu);
@@ -2071,14 +2152,28 @@ fn check_manifest(
 /// descriptor's holdout is the last [`holdout_count`] of them).
 struct PhiClass {
     phis: Vec<Vec<f32>>,
+    /// the user messages
     texts: Vec<String>,
     q_ids: Vec<Vec<u32>>,
+    /// the system texts (`--phi-system-max`) and their ids
+    systems: Vec<Option<String>>,
+    s_ids: Vec<Option<Vec<u32>>>,
     /// 1-based line of each prompt in its JSONL file
     lines: Vec<usize>,
     info: serde_json::Value,
 }
 
 impl PhiClass {
+    /// what a class prompt is sampled and hashed by: the user message, or
+    /// `system ␞ message` when it has a system text
+    fn keys(&self) -> Vec<String> {
+        self.texts
+            .iter()
+            .zip(&self.systems)
+            .map(|(t, s)| phi_input_key(s.as_deref(), t))
+            .collect()
+    }
+
     fn holdout(&self) -> std::ops::Range<usize> {
         let n = self.phis.len();
         n - holdout_count(n)..n
@@ -2093,7 +2188,7 @@ impl PhiClass {
         j["holdout"] = serde_json::json!({
             "n": r.len(),
             "lines": &self.lines[r.clone()],
-            "sha256": sha256_hex(self.texts[r].join("\n").as_bytes()),
+            "sha256": sha256_hex(self.keys()[r].join("\n").as_bytes()),
         });
         j
     }
@@ -2110,15 +2205,41 @@ fn probe_class(
     seed: u64,
     pad: u32,
 ) -> anyhow::Result<PhiClass> {
-    let all = read_prompts_lines(path)?;
-    let mut first_line: HashMap<&str, usize> = HashMap::new();
-    for (l, p) in &all {
-        first_line.entry(p.as_str()).or_insert(*l);
+    let all = read_phi_inputs(path)?;
+    let with_system = all.iter().filter(|x| x.1.is_some()).count();
+    anyhow::ensure!(
+        with_system == 0 || spec.system.is_some(),
+        "{what}: {with_system} prompts of {} carry a \"system\" text, which φ reads only with \
+         --phi-system-max N",
+        path.display()
+    );
+    // sampled by key: a file without system texts samples exactly as before
+    let keys: Vec<String> = all.iter().map(|(_, s, p)| phi_input_key(s.as_deref(), p)).collect();
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        first.entry(k.as_str()).or_insert(i);
     }
-    let texts: Vec<String> = all.iter().map(|(_, p)| p.clone()).collect();
-    let sample = sample_prompts(&texts, a.phi_max, seed);
-    let q: Vec<Vec<u32>> = sample.iter().map(|p| user_text_ids(tok, p)).collect();
-    let (phis, skipped) = probe_prompts(ck, spec, &q, a.phi_batch, a.phi_max_len, pad)?;
+    let sample: Vec<usize> = sample_prompts(&keys, a.phi_max, seed)
+        .iter()
+        .map(|k| first[k.as_str()])
+        .collect();
+    let q: Vec<Vec<u32>> = sample.iter().map(|&i| user_text_ids(tok, &all[i].2)).collect();
+    let s: Vec<Option<Vec<u32>>> = sample
+        .iter()
+        .map(|&i| all[i].1.as_deref().map(|t| user_text_ids(tok, t)))
+        .collect();
+    let framed: Vec<_> = q
+        .iter()
+        .zip(&s)
+        .map(|(q, s)| {
+            if q.is_empty() {
+                (Vec::new(), 0..0)
+            } else {
+                cortiq_engine::router::phi_input_ids(spec, s.as_deref(), q)
+            }
+        })
+        .collect();
+    let (phis, skipped) = probe_framed(ck, spec.layer, &framed, a.phi_batch, a.phi_max_len, pad)?;
     anyhow::ensure!(
         phis.len() >= PHI_MIN_PROMPTS,
         "{what}: {} usable prompts in {} (need ≥ {PHI_MIN_PROMPTS}; {} skipped as empty or \
@@ -2131,15 +2252,14 @@ fn probe_class(
     let skip: HashSet<usize> = skipped.iter().copied().collect();
     let kept: Vec<usize> = (0..sample.len()).filter(|k| !skip.contains(k)).collect();
     Ok(PhiClass {
-        lines: kept
-            .iter()
-            .map(|&k| first_line[sample[k].as_str()])
-            .collect(),
+        lines: kept.iter().map(|&k| all[sample[k]].0).collect(),
         q_ids: kept.iter().map(|&k| q[k].clone()).collect(),
-        texts: kept.iter().map(|&k| sample[k].clone()).collect(),
+        texts: kept.iter().map(|&k| all[sample[k]].2.clone()).collect(),
+        systems: kept.iter().map(|&k| all[sample[k]].1.clone()).collect(),
+        s_ids: kept.iter().map(|&k| s[k].clone()).collect(),
         info: serde_json::json!({
             "lines": all.len(), "sampled": sample.len(), "probed": phis.len(),
-            "skipped_too_long_or_empty": skipped.len(),
+            "skipped_too_long_or_empty": skipped.len(), "with_system": with_system,
         }),
         phis,
     })
@@ -2154,8 +2274,12 @@ pub const RUNTIME_CHECK_PER_CLASS: usize = 64;
 /// computed for it (q ids, raw φ, and [`route_gaps`]: the smallest relative
 /// gap of a routed choice its φ depends on; `INFINITY` = claim no tie).
 pub struct PhiCase<'a> {
+    /// the user message
     pub text: &'a str,
     pub q_ids: &'a [u32],
+    /// the system text φ reads with `router.phi.system`, and its ids
+    pub system: Option<&'a str>,
+    pub s_ids: Option<&'a [u32]>,
     pub phi: &'a [f32],
     pub route_gap: f64,
 }
@@ -2250,13 +2374,20 @@ fn padded(ids: &[u32], t: usize) -> Vec<u32> {
 /// runtime formula in f64. `INFINITY` (no tie can be claimed) for a genome
 /// without routed experts or with a selection the formula does not describe
 /// (`router_smooth_k4`, `router_top2_margin`).
-pub fn route_gaps(ck: &Checkpoint, spec: &PhiSpec, q_ids: &[&[u32]]) -> anyhow::Result<Vec<f64>> {
+pub fn route_gaps(
+    ck: &Checkpoint,
+    spec: &PhiSpec,
+    inputs: &[(Option<&[u32]>, &[u32])],
+) -> anyhow::Result<Vec<f64>> {
     let cfg = &ck.cfg;
-    if cfg.experts < 2 || cfg.router_smooth_k4 || cfg.router_top2_margin.is_some() || q_ids.is_empty() {
-        return Ok(vec![f64::INFINITY; q_ids.len()]);
+    if cfg.experts < 2 || cfg.router_smooth_k4 || cfg.router_top2_margin.is_some() || inputs.is_empty() {
+        return Ok(vec![f64::INFINITY; inputs.len()]);
     }
     let desc = crate::growth::GrowthDesc::from_checkpoint(ck, cfg.experts)?;
-    let framed: Vec<_> = q_ids.iter().map(|q| phi_span_ids(spec, q)).collect();
+    let framed: Vec<_> = inputs
+        .iter()
+        .map(|(s, q)| cortiq_engine::router::phi_input_ids(spec, *s, q))
+        .collect();
     let t = framed.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1).div_ceil(64).max(1) * 64;
     let gpu = eval_instance_1xt(ck, t)?;
     let top = spec.layer.min(cfg.layers - 1);
@@ -2291,7 +2422,7 @@ fn diag_trainer_rows(
         .then(|| crate::growth::GrowthDesc::from_checkpoint(ck, ck.cfg.experts))
         .transpose()?;
     for &k in idx.iter().filter(|&&k| k < cases.len()) {
-        let (ids, span) = phi_span_ids(spec, cases[k].q_ids);
+        let (ids, span) = cortiq_engine::router::phi_input_ids(spec, cases[k].s_ids, cases[k].q_ids);
         let t = ids.len().div_ceil(64).max(1) * 64;
         let gpu = eval_instance_1xt(ck, t)?;
         let xs = gpu.hidden_after_layer(&padded(&ids, t), spec.layer);
@@ -2340,7 +2471,9 @@ pub fn runtime_route_check(
     cases: &[PhiCase],
     tol: f32,
 ) -> anyhow::Result<serde_json::Value> {
-    use cortiq_engine::router::{RouteOptions, phi_span_ids, route_policy_with, route_request_ids};
+    use cortiq_engine::router::{
+        RouteOptions, phi_input_ids, route_policy_with, route_request_ids, route_request_system,
+    };
     let _restore = GpuEnvGuard(std::env::var_os("CMF_GPU"));
     // SAFETY: the bake is between phases — the trainer's GPU work is done
     // and the engine pipeline (and its pool) is created only below, so no
@@ -2383,7 +2516,14 @@ pub fn runtime_route_check(
                 c.q_ids.len(),
                 c.text
             );
-            let (ids, span) = phi_span_ids(&policy.phi, &q);
+            let s = c.system.map(|s| pipe.tokenizer.encode(s));
+            anyhow::ensure!(
+                s.as_deref() == c.s_ids,
+                "runtime check: the system text of holdout prompt #{k} encodes differently in the \
+                 runtime and the trainer ({:?})",
+                c.system
+            );
+            let (ids, span) = phi_input_ids(&policy.phi, s.as_deref(), &q);
             let phi_rt = pipe.probe_phi_span(&ids, policy.phi.layer, span.clone());
             let d = unit_vec(&phi_rt)
                 .iter()
@@ -2419,7 +2559,12 @@ pub fn runtime_route_check(
             } else {
                 worst = worst.max(d);
             }
-            let rt = route_request_ids(&model, &mut pipe, &q, opts);
+            // the serve path: with phi.system the decision on the system text + message
+            let rt = if policy.phi.system.is_some() {
+                route_request_system(&model, &mut pipe, c.system, c.text, opts)
+            } else {
+                route_request_ids(&model, &mut pipe, &q, opts)
+            };
             let tr = route_policy_with(&model.header, c.phi, opts);
             anyhow::ensure!(
                 rt.target == tr.target,
@@ -2567,6 +2712,122 @@ pub fn publish_new_file(tmp: &Path, out: &Path) -> anyhow::Result<()> {
 /// `recalibrate` lineage event, verify G1, replay the holdouts through the
 /// runtime, and publish without overwriting. Returns the summary JSON
 /// `skill-bake` prints.
+/// The record of a task trained elsewhere (`sft --train-only @proj` from
+/// the genome's checkpoint `ck`): every tensor of a layer that a
+/// `proj_replace` record may carry (mixer projections, FFN, experts) whose
+/// served bytes differ from the genome's. Any other trunk tensor that moved
+/// (embedding, norms, conv, decay, sinks, head) refuses the record: the core
+/// must stay frozen (FCD / DTG-MA isolation). `--layers` must name exactly
+/// the layers the task changed. No mask, no polish, no evaluation here (the
+/// SFT stage logged its own dev / final NLL).
+fn task_record(
+    ck: &Checkpoint,
+    task: &Path,
+    vocab: &[u8],
+    encoding: &str,
+    data: &BakeV2Data,
+    a: &BakeV2Args,
+) -> anyhow::Result<BakeV2Trained> {
+    let mut tk = crate::train::load_checkpoint(task)?;
+    anyhow::ensure!(
+        tk.params.len() == ck.params.len() && tk.cfg.layers == ck.cfg.layers && tk.cfg.vocab == ck.cfg.vocab,
+        "--task-ckpt {} is not a checkpoint of the genome's shape",
+        task.display()
+    );
+    // What changed is judged on the trunk the runtime serves (`ck` is already rounded to the
+    // genome's encoding): an f16 genome's record carries the served f16 values; a q8_2f genome's
+    // record carries the task's master values, which the writer encodes like the export (q8_2f
+    // where the genome stores q8_2f), so the record is the task checkpoint's own q8_2f export.
+    let master = match encoding {
+        "q8_2f" => {
+            let m = crate::export::build_export(&tk, vocab, TensorDtype::F32, None)?.1;
+            tk.params = crate::export::served_params(&tk, vocab, TensorDtype::Q8_2f)?;
+            Some(m.into_iter().map(|t| (t.name.clone(), t)).collect::<HashMap<String, TensorSpec>>())
+        }
+        "f16" => {
+            tk.params = crate::export::served_params(&tk, vocab, TensorDtype::F16)?;
+            None
+        }
+        _ => None,
+    };
+    let (_, base) = crate::export::build_export(ck, vocab, TensorDtype::F32, None)?;
+    let (_, mine) = crate::export::build_export(&tk, vocab, TensorDtype::F32, None)?;
+    let by_name: HashMap<&str, &TensorSpec> = base.iter().map(|t| (t.name.as_str(), t)).collect();
+    let mut tensors = Vec::new();
+    let mut layers = std::collections::BTreeSet::new();
+    let mut moved_core = Vec::new();
+    for t in &mine {
+        let b = by_name
+            .get(t.name.as_str())
+            .ok_or_else(|| anyhow::anyhow!("--task-ckpt exports '{}', the genome does not", t.name))?;
+        anyhow::ensure!(b.shape == t.shape, "'{}': shape {:?} != genome {:?}", t.name, t.shape, b.shape);
+        if b.data == t.data {
+            continue;
+        }
+        let layer = t
+            .name
+            .strip_prefix("model.layers.")
+            .and_then(|r| r.split_once('.'))
+            .and_then(|(l, leaf)| l.parse::<usize>().ok().filter(|_| cortiq_core::is_proj_replace_leaf(leaf)));
+        match layer {
+            Some(l) => {
+                layers.insert(l);
+                let src = match &master {
+                    Some(m) => m
+                        .get(&t.name)
+                        .ok_or_else(|| anyhow::anyhow!("'{}': no master value in the task export", t.name))?,
+                    None => t,
+                };
+                let x: Vec<f32> = src
+                    .data
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                tensors.push((format!("skill.{}.{}", a.id, t.name), t.shape.clone(), x));
+            }
+            None => moved_core.push(t.name.clone()),
+        }
+    }
+    anyhow::ensure!(
+        moved_core.is_empty(),
+        "refusing: --task-ckpt moved {} core tensors (first '{}'); train the task with \
+         `sft --train-only @proj` so the core stays the genome's",
+        moved_core.len(),
+        moved_core[0]
+    );
+    anyhow::ensure!(!tensors.is_empty(), "--task-ckpt changed no tensor of the genome");
+    let changed: Vec<usize> = layers.into_iter().collect();
+    anyhow::ensure!(
+        changed == a.layers,
+        "--layers {:?} must name exactly the layers the task changed: {:?}",
+        a.layers,
+        changed
+    );
+    eprintln!(
+        "task record '{}': {} tensors over layers {:?} ({:.1} M values) from {}",
+        a.id,
+        tensors.len(),
+        changed,
+        tensors.iter().map(|t| t.2.len()).sum::<usize>() as f64 / 1e6,
+        task.display()
+    );
+    let none = DevPoint { answer_nll: f32::NAN, lm_nll: None, step: 0 };
+    Ok(BakeV2Trained {
+        tensors,
+        kept: Vec::new(),
+        masks: Vec::new(),
+        base: none.clone(),
+        best_a: none.clone(),
+        best_b: none,
+        final_nll: None,
+        seq: data.sft_train.seq,
+        lm_rows: 0,
+        dev_records: (0, data.sft_dev.records),
+        final_records: None,
+        moe_capacity: "dropless",
+    })
+}
+
 pub fn bake_v2(
     inp: &BakeV2Inputs,
     a: &BakeV2Args,
@@ -2584,8 +2845,12 @@ pub fn bake_v2(
         a.layers
     );
     let lmin = a.layers[0];
+    // A `proj_replace` record (a task checkpoint) runs on a lane of its own
+    // and φ comes from a plain backbone pipeline: its layers may include
+    // the router's.
+    let proj = inp.task_ckpt.is_some();
     anyhow::ensure!(
-        a.phi_layer < lmin,
+        a.phi_layer < lmin || proj,
         "refusing: --phi-layer {} must be < min(--layers) {lmin} (φ is read from the backbone \
          before the first replaced FFN, so routing never depends on the active skill)",
         a.phi_layer
@@ -2718,7 +2983,10 @@ pub fn bake_v2(
         );
     }
     let bpe = Bpe::from_json(&vocab)?;
-    let spec = phi_spec(&bpe, a.phi_layer)?;
+    let mut spec = phi_spec(&bpe, a.phi_layer)?;
+    if a.phi_system_max > 0 {
+        spec.system = Some(phi_system_spec(&bpe, a.phi_system_max));
+    }
     // φ's user text is encoded exactly as the runtime does (added tokens
     // split out of raw text); the frame must agree too
     let rt_tok = runtime_tokenizer(&vocab)?;
@@ -2727,6 +2995,13 @@ pub fn bake_v2(
             && rt_tok.encode("<|im_end|>\n<|im_start|>assistant\n") == spec.suffix_ids,
         "the runtime tokenizer renders the cmf-im-v1 frame differently from the trainer's"
     );
+    if let Some(sp) = &spec.system {
+        anyhow::ensure!(
+            rt_tok.encode("<|im_start|>system\n") == sp.prefix_ids
+                && rt_tok.encode("<|im_end|>\n<|im_start|>user\n") == sp.join_ids,
+            "the runtime tokenizer renders the cmf-im-v1 system frame differently from the trainer's"
+        );
+    }
     if let Some(r) = &old_router {
         anyhow::ensure!(
             r.phi == spec,
@@ -2738,6 +3013,10 @@ pub fn bake_v2(
         "f16" => {
             ck.params = crate::export::served_params(&ck, &vocab, TensorDtype::F16)?;
             "f16 (served trunk: every f16-stored matrix rounded f32→f16→f32)"
+        }
+        "q8_2f" => {
+            ck.params = crate::export::served_params(&ck, &vocab, TensorDtype::Q8_2f)?;
+            "q8_2f (served trunk: every q8-stored matrix through q8_2f, the rest through f16)"
         }
         _ => "f32",
     };
@@ -2838,8 +3117,32 @@ pub fn bake_v2(
         },
         base_sel.rank
     );
-    // ---- bake ----
-    let trained = bake_v2_train(&ck, &data, a, should_stop)?;
+    // ---- bake (or the task trained elsewhere) ----
+    let trained = match &inp.task_ckpt {
+        Some(tp) => task_record(&ck, tp, &vocab, &genome.encoding, &data, a)?,
+        None => bake_v2_train(&ck, &data, a, should_stop)?,
+    };
+    // a task record keeps the genome's encoding: f16 values are exact in an f16 genome; on a
+    // q8_2f genome every replaced tensor takes its trunk entry's dtype (q8_2f matrices encoded
+    // from the task's master values as the export encodes them, f16 / f32 tensors as stored)
+    let rec_dtype_of = |x: &str| -> anyhow::Result<TensorDtype> {
+        Ok(match (proj, genome.encoding.as_str()) {
+            (true, "f16") => TensorDtype::F16,
+            (true, "q8_2f") => {
+                let d = base
+                    .tensor(x)
+                    .ok_or_else(|| anyhow::anyhow!("{x}: not a tensor of --base"))?
+                    .dtype;
+                anyhow::ensure!(
+                    matches!(d, TensorDtype::Q8_2f | TensorDtype::F16 | TensorDtype::F32),
+                    "{x}: --base stores it as {}, a task record replaces q8_2f, f16 or f32 tensors",
+                    d.name()
+                );
+                d
+            }
+            _ => TensorDtype::F32,
+        })
+    };
     // ---- the record ----
     let prefix = format!("skill.{}.", a.id);
     let mut overrides = Vec::with_capacity(trained.tensors.len());
@@ -2854,18 +3157,30 @@ pub fn bake_v2(
             name: x.to_string(),
             base_hash: hex64(*mh),
         });
-        let mut bytes = Vec::with_capacity(data.len() * 4);
-        for f in data {
-            bytes.extend_from_slice(&f.to_le_bytes());
-        }
+        let rec_dtype = rec_dtype_of(x)?;
+        let bytes = match rec_dtype {
+            TensorDtype::Q8_2f => {
+                anyhow::ensure!(shape.len() == 2, "{x}: a q8_2f tensor is a matrix, shape {shape:?}");
+                cortiq_core::quant::encode_q8_2f(data, shape[0], shape[1])
+            }
+            TensorDtype::F16 => data
+                .iter()
+                .flat_map(|f| cortiq_core::quant::f32_to_f16(*f).to_le_bytes())
+                .collect(),
+            _ => data.iter().flat_map(|f| f.to_le_bytes()).collect(),
+        };
         specs.push(TensorSpec {
             name: name.clone(),
-            dtype: TensorDtype::F32,
+            dtype: rec_dtype,
             shape: shape.clone(),
             data: bytes,
         });
     }
-    let state_effect = ffn_replace_state_effect(&base.header.arch, &a.layers);
+    let state_effect = if proj {
+        cortiq_core::knowledge::proj_replace_state_effect(&a.layers)
+    } else {
+        ffn_replace_state_effect(&base.header.arch, &a.layers)
+    };
     let mask_json: serde_json::Map<String, serde_json::Value> = a
         .layers
         .iter()
@@ -2887,7 +3202,7 @@ pub fn bake_v2(
         Some(g) => g.origin_json(),
         None => serde_json::json!({"descriptor": "kept from the router of --base"}),
     };
-    let origin = serde_json::json!({
+    let mut origin = serde_json::json!({
         "trigger": "user_corpus",
         "dataset_sha256": roles.iter().map(|r| r["sha256"].clone()).collect::<Vec<_>>(),
         "inputs": roles,
@@ -2927,6 +3242,17 @@ pub fn bake_v2(
         },
         "ckpt_step": ck.step,
     });
+    if let Some(tp) = &inp.task_ckpt {
+        // no mask was trained here: the bake's own knobs say nothing about this record
+        if let Some(o) = origin.as_object_mut() {
+            for k in ["mask_init", "soft_fold", "fcd_layers", "mask_experts", "steps", "lr", "l1", "tau"] {
+                o.remove(k);
+            }
+        }
+        origin["recipe"] = serde_json::json!(RECIPE_TASK);
+        origin["task_ckpt"] = file_role("task_ckpt", tp)?;
+    }
+    let recipe = origin["recipe"].clone();
     let record = SkillRecord {
         id: a.id.clone(),
         layers: a.layers.clone(),
@@ -2939,9 +3265,9 @@ pub fn bake_v2(
         })),
         base_arch: Some(base.header.arch.arch_name.clone()),
         provenance: Some(
-            serde_json::json!({"producer": "cortiq-embryo skill-bake v2", "recipe": RECIPE_V2}),
+            serde_json::json!({"producer": "cortiq-embryo skill-bake v2", "recipe": recipe}),
         ),
-        kind: Some(skill_kind::FFN_REPLACE.into()),
+        kind: Some(if proj { skill_kind::PROJ_REPLACE } else { skill_kind::FFN_REPLACE }.into()),
         overrides,
         bound: Some(SkillBound {
             genome_id: genome.id.clone(),
@@ -3012,13 +3338,15 @@ pub fn bake_v2(
             cases.push(PhiCase {
                 text: &cls.texts[k],
                 q_ids: &cls.q_ids[k],
+                system: cls.systems[k].as_deref(),
+                s_ids: cls.s_ids[k].as_deref(),
                 phi: &cls.phis[k],
                 route_gap: f64::INFINITY,
             });
         }
     }
     // the routing gaps the holdouts' φ depends on: a check may excuse a φ only at a tie
-    let q_of: Vec<&[u32]> = cases.iter().map(|c| c.q_ids).collect();
+    let q_of: Vec<(Option<&[u32]>, &[u32])> = cases.iter().map(|c| (c.s_ids, c.q_ids)).collect();
     let gaps = route_gaps(&ck, &router.phi, &q_of)?;
     for (c, g) in cases.iter_mut().zip(gaps) {
         c.route_gap = g;

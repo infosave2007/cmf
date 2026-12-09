@@ -359,6 +359,7 @@ fn inputs(fx: &Fixture, out: PathBuf) -> BakeV2Inputs {
         lm_dev: Some(fx.lm[1].clone()),
         phi_prompts: fx.phi_prompts.clone(),
         general_prompts: Some(fx.general_prompts.clone()),
+        task_ckpt: None,
     }
 }
 
@@ -388,6 +389,7 @@ fn args(id: &str) -> BakeV2Args {
         phi_max: 4000,
         phi_batch: 4,
         phi_max_len: 512,
+        phi_system_max: 0,
         rank: 4,
         route_margin: None,
         refit_base: false,
@@ -888,6 +890,8 @@ fn bake_v2_appends_a_bound_routed_record_and_leaves_the_genome_untouched() {
             &[PhiCase {
                 text,
                 q_ids: q,
+                system: None,
+                s_ids: None,
                 phi,
                 route_gap: f64::INFINITY,
             }],
@@ -909,7 +913,7 @@ fn bake_v2_appends_a_bound_routed_record_and_leaves_the_genome_untouched() {
     assert!(e.contains("unit φ"), "{e}");
     let tied = runtime_route_check(
         &out,
-        &[PhiCase { text, q_ids: &q, phi: &tie, route_gap: 1e-7 }],
+        &[PhiCase { text, q_ids: &q, system: None, s_ids: None, phi: &tie, route_gap: 1e-7 }],
         1e-5,
     )
     .expect("the same drift at a measured routing tie passes");
@@ -993,6 +997,64 @@ fn bake_v2_appends_a_bound_routed_record_and_leaves_the_genome_untouched() {
         "F2 extends F1 by a tail only"
     );
     let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// `--phi-system-max`: the skill class carries a tool list as its system
+/// text, the backbone class a generic system text or none; φ reads the head
+/// of the system text + the message, the runtime replays the holdouts on the
+/// serve path (`route_request_system`) and agrees with the trainer, and the
+/// header records the frame. Without the flag such prompts are refused.
+#[test]
+fn bake_v2_routes_on_the_system_text_with_phi_system() {
+    let Some(fx) = fixture("sysbake") else {
+        return;
+    };
+    let tools = "You have access to the following tools.\n<tools>\n{\"name\": \"plant_family\", \
+                 \"description\": \"Botanical family of a plant\"}\n</tools>";
+    let generic = ["You are a helpful assistant.", "Answer briefly and politely."];
+    let mut s = String::new();
+    for q in skill_questions() {
+        s.push_str(&serde_json::json!({ "system": tools, "prompt": q }).to_string());
+        s.push('\n');
+    }
+    let sk = fx.dir.join("skill_sys.prompts.jsonl");
+    std::fs::write(&sk, s).unwrap();
+    let mut g = String::new();
+    for (i, q) in general_questions().iter().enumerate() {
+        let row = match i % 3 {
+            2 => serde_json::json!({ "prompt": q }),
+            k => serde_json::json!({ "system": generic[k], "prompt": q }),
+        };
+        g.push_str(&row.to_string());
+        g.push('\n');
+    }
+    let gp = fx.dir.join("general_sys.prompts.jsonl");
+    std::fs::write(&gp, g).unwrap();
+    let inp = |out: PathBuf| BakeV2Inputs {
+        phi_prompts: sk.clone(),
+        general_prompts: Some(gp.clone()),
+        ..inputs(&fx, out)
+    };
+    // without the flag a system text would be silently dropped: refused
+    let e = format!(
+        "{:#}",
+        bake_v2(&inp(fx.dir.join("nosys.cmf")), &args("herbs"), &|| false).expect_err("must refuse")
+    );
+    assert!(e.contains("--phi-system-max"), "{e}");
+    let mut a = args("herbs");
+    a.phi_system_max = 24;
+    let out = fx.dir.join("sys.cmf");
+    let summary = bake_v2(&inp(out.clone()), &a, &|| false).expect("bake v2 with phi.system");
+    let rc = &summary["runtime_check"];
+    assert!(rc["prompts"].as_u64().unwrap() > 0, "{rc}");
+    assert_eq!(rc["decisions_equal"], rc["prompts"]);
+    assert!(rc["max_unit_phi_delta"].as_f64().unwrap() <= 1e-5, "{rc}");
+    let m = CmfModel::open(&out).unwrap();
+    let sp = m.header.router.as_ref().unwrap().phi.system.clone().expect("phi.system");
+    assert_eq!(sp.max_tokens, 24);
+    let rt = runtime_tokenizer(m.vocab.as_ref().unwrap()).unwrap();
+    assert_eq!(sp.prefix_ids, rt.encode("<|im_start|>system\n"));
+    assert_eq!(sp.join_ids, rt.encode("<|im_end|>\n<|im_start|>user\n"));
 }
 
 #[test]
@@ -1328,6 +1390,262 @@ fn f16_genome_is_probed_and_baked_on_the_served_trunk() {
         before,
         "NF-8: the base (named like the old fixed temp) is untouched"
     );
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// A task checkpoint (`--task-ckpt`, a `proj_replace` record) packed on a
+/// q8_2f genome: φ and the routing calibration run on the served q8 trunk
+/// (the runtime replay passes), every replaced tensor keeps its trunk
+/// entry's dtype, and the record IS the task checkpoint's own q8_2f export —
+/// the skill lane computes exactly what that export computes.
+#[test]
+fn task_record_on_a_q8_genome_is_the_tasks_q8_export() {
+    let Some(fx) = fixture("q8task") else {
+        return;
+    };
+    let tok = fx.tok_json.as_bytes();
+    let genome = cortiq_embryo::export::ExportGenome {
+        id: "embryo-o1-fam-a-tiny".into(),
+        status: "candidate".into(),
+        chat_template: None,
+    };
+    let q8 = fx.dir.join("base-q8.cmf");
+    cortiq_embryo::export::export_genome(&fx.ck, tok, &q8, cortiq_core::TensorDtype::Q8_2f, Some(&genome))
+        .unwrap();
+    // the task: the projections of layers 2 and 3 moved, the core untouched
+    let mut tk = Checkpoint {
+        cfg: fx.ck.cfg.clone(),
+        step: fx.ck.step,
+        params: fx.ck.params.clone(),
+        m: None,
+        v: None,
+        extras: fx.ck.extras.clone(),
+    };
+    let (_, _, sources) =
+        cortiq_embryo::export::build_export_sources(&fx.ck, tok, cortiq_core::TensorDtype::Q8_2f, None)
+            .unwrap();
+    let mut moved = 0;
+    for src in &sources {
+        let leaf = ["model.layers.2.", "model.layers.3."]
+            .iter()
+            .find_map(|p| src.name.strip_prefix(p));
+        let (Some(leaf), Some(off)) = (leaf, src.arena_offset) else {
+            continue;
+        };
+        if !cortiq_core::is_proj_replace_leaf(leaf) {
+            continue;
+        }
+        for (i, x) in tk.params[off..off + src.len].iter_mut().enumerate() {
+            *x *= 1.0 + 0.2 * ((i % 7) as f32 - 3.0) / 3.0;
+        }
+        moved += 1;
+    }
+    assert!(moved > 4, "{moved} projections moved");
+    let task = fx.dir.join("task.ckpt");
+    let ex: Vec<(&str, &[f32])> = tk.extras.iter().map(|(n, x)| (n.as_str(), x.as_slice())).collect();
+    save_checkpoint(&task, &tk.cfg, tk.step, &tk.params, None, None, &ex).unwrap();
+    let out = fx.dir.join("q8task.cmf");
+    let mut inp = inputs(&fx, out.clone());
+    inp.base = q8.clone();
+    inp.task_ckpt = Some(task.clone());
+    let a = args("tools8");
+    let s = bake_v2(&inp, &a, &|| false).expect("task bake over the q8_2f genome");
+    assert!(s["trunk_params"].as_str().unwrap().starts_with("q8_2f"), "{s}");
+    assert!(s["runtime_check"]["decisions_equal"].as_u64().unwrap() > 0, "{s}");
+    // every replaced tensor in its trunk dtype, the q8 ones byte-equal to the task's own export
+    let task_q8 = fx.dir.join("task-q8.cmf");
+    cortiq_embryo::export::export_genome(&tk, tok, &task_q8, cortiq_core::TensorDtype::Q8_2f, Some(&genome))
+        .unwrap();
+    let (m, base_m, tm) = (
+        CmfModel::open(&out).unwrap(),
+        CmfModel::open(&q8).unwrap(),
+        CmfModel::open(&task_q8).unwrap(),
+    );
+    let prefix = "skill.tools8.";
+    let mut q8_n = 0;
+    for t in m.tensors.iter().filter(|t| t.name.starts_with(prefix)) {
+        let x = &t.name[prefix.len()..];
+        assert_eq!(t.dtype, base_m.tensor(x).unwrap().dtype, "{x}: not the trunk dtype");
+        q8_n += usize::from(t.dtype == cortiq_core::TensorDtype::Q8_2f);
+        assert!(
+            m.tensor_bytes(&t.name).unwrap() == tm.tensor_bytes(x).unwrap(),
+            "{x}: the record is not the task's own export"
+        );
+    }
+    assert!(q8_n > 0, "no q8_2f tensor in the record");
+    // the record says what made it: the task, not a mask bake
+    let rec = m.header.skills.iter().find(|r| r.id == "tools8").unwrap();
+    let origin = rec.origin.as_ref().unwrap();
+    assert_eq!(origin["recipe"], cortiq_embryo::skill::RECIPE_TASK);
+    assert_eq!(rec.provenance.as_ref().unwrap()["recipe"], cortiq_embryo::skill::RECIPE_TASK);
+    assert!(origin.get("steps").is_none() && origin.get("mask_init").is_none(), "{origin}");
+    assert!(origin["task_ckpt"]["sha256"].as_str().unwrap().len() == 64, "{origin}");
+    // the skill lane = the task's q8 export; the backbone = the q8 genome
+    let m = std::sync::Arc::new(m);
+    let (tm, base_m) = (std::sync::Arc::new(tm), std::sync::Arc::new(base_m));
+    let cfg = cortiq_engine::sampler::SamplerConfig::default;
+    let mut lane = cortiq_engine::pipeline::Pipeline::from_model_with_skill(&m, cfg(), Some("tools8")).unwrap();
+    let mut own = cortiq_engine::pipeline::Pipeline::from_model(&tm, cfg()).unwrap();
+    let mut bb = cortiq_engine::pipeline::Pipeline::from_model(&base_m, cfg()).unwrap();
+    let ids = lane.tokenizer.encode("Which family does Matricaria chamomilla belong to?");
+    let span = 0..ids.len();
+    let (h_lane, h_own, h_bb) = (
+        lane.probe_phi_span(&ids, 3, span.clone()),
+        own.probe_phi_span(&ids, 3, span.clone()),
+        bb.probe_phi_span(&ids, 3, span),
+    );
+    assert_eq!(max_abs_diff(&h_lane, &h_own), 0.0, "the lane is not the task's q8 export");
+    assert!(max_abs_diff(&h_lane, &h_bb) > 1e-3, "the lane runs the backbone");
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// The CPU φ of a long input (system head + user span, past two prefill
+/// chunks) by the batched prefill walk = the per-position reference walk,
+/// on the f16 and the q8_2f genome, and the sequence state is clean after.
+#[test]
+fn phi_probe_batched_walk_matches_the_per_position_walk() {
+    let Some(fx) = fixture("phibatch") else {
+        return;
+    };
+    let tok = fx.tok_json.as_bytes();
+    let genome = cortiq_embryo::export::ExportGenome {
+        id: "embryo-o1-fam-a-tiny".into(),
+        status: "candidate".into(),
+        chat_template: None,
+    };
+    let q8 = fx.dir.join("base-q8.cmf");
+    cortiq_embryo::export::export_genome(&fx.ck, tok, &q8, cortiq_core::TensorDtype::Q8_2f, Some(&genome))
+        .unwrap();
+    for path in [&fx.base, &q8] {
+        let m = std::sync::Arc::new(CmfModel::open(path).unwrap());
+        let mut p =
+            cortiq_engine::pipeline::Pipeline::from_model(&m, cortiq_engine::sampler::SamplerConfig::default()).unwrap();
+        let unit = p.tokenizer.encode("Which family does Matricaria chamomilla belong to? It flowers in June. ");
+        let n = 2 * p.prefill_chunk() + 7;
+        let ids: Vec<u32> = unit.iter().cycle().take(n).copied().collect();
+        let layers = fx.ck.cfg.layers;
+        for (layer, span) in [(layers / 2, 0..n), (layers - 2, n / 3..n), (1, 5..n - 3)] {
+            let fast = p.probe_phi_span(&ids, layer, span.clone());
+            let walk = p.probe_phi_span_walk(&ids, layer, span.clone());
+            let scale = walk.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
+            let d = max_abs_diff(&fast, &walk);
+            assert!(d / scale < 2e-4, "{}: layer {layer} span {span:?}: max|Δ| {d} vs scale {scale}", path.display());
+            // the probe leaves no state behind: the same call answers the same
+            assert_eq!(max_abs_diff(&p.probe_phi_span(&ids, layer, span.clone()), &fast), 0.0);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// The lane that adopts the φ probe's prefix (layers 0..=φ of the
+/// prompt's head, run on the probe pipeline) generates the tokens a lane
+/// that prefills the whole prompt itself generates, prefills only the tail
+/// after the prefix, and refuses a prompt the prefix does not start.
+#[test]
+fn lane_adopting_the_probe_prefix_generates_the_same_tokens() {
+    let Some(fx) = fixture("probeprefix") else {
+        return;
+    };
+    let tok = fx.tok_json.as_bytes();
+    let genome = cortiq_embryo::export::ExportGenome {
+        id: "embryo-o1-fam-a-tiny".into(),
+        status: "candidate".into(),
+        chat_template: None,
+    };
+    let q8 = fx.dir.join("base-q8.cmf");
+    cortiq_embryo::export::export_genome(&fx.ck, tok, &q8, cortiq_core::TensorDtype::Q8_2f, Some(&genome))
+        .unwrap();
+    let greedy = cortiq_engine::sampler::SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    for path in [&fx.base, &q8] {
+        let m = std::sync::Arc::new(CmfModel::open(path).unwrap());
+        let pipe = || cortiq_engine::pipeline::Pipeline::from_model(&m, greedy.clone()).unwrap();
+        let (mut probe, mut lane, mut fresh) = (pipe(), pipe(), pipe());
+        probe.set_probe_keep(true);
+        let unit = probe.tokenizer.encode("Which family does Matricaria chamomilla belong to? It flowers in June. ");
+        let n = 2 * probe.prefill_chunk() + 7;
+        let prompt: Vec<u32> = unit.iter().cycle().take(n + 5).copied().collect();
+        let layer = fx.ck.cfg.layers / 2;
+        // as the router calls it: the φ span ends before the template's suffix
+        let _ = probe.probe_phi_span(&prompt, layer, 3..n);
+        let pp = probe.take_probe_prefix().expect("a host probe keeps its prefix");
+        assert_eq!((pp.len(), pp.layer()), (n, layer));
+        assert!(probe.take_probe_prefix().is_none(), "taken once");
+        let mut other = prompt.clone();
+        other[1] = other[1].wrapping_add(1) % 1000;
+        assert!(!lane.adopt_probe_prefix(&pp, &other), "{}: another head", path.display());
+        assert!(!lane.adopt_probe_prefix(&pp, &prompt[..n]), "no tail to prefill");
+        assert!(lane.adopt_probe_prefix(&pp, &prompt), "{}", path.display());
+        let a = lane.generate_from_ids(&prompt, 24, None, None).unwrap();
+        assert_eq!(lane.last_prefill_tokens, 5, "only the tail after the probe's prefix");
+        let b = fresh.generate_from_ids(&prompt, 24, None, None).unwrap();
+        assert_eq!(a.token_ids, b.token_ids, "{}", path.display());
+        // the lane's next turn extends its own sequence, the prefix is no longer asked for
+        let mut next = prompt.clone();
+        next.extend_from_slice(&a.token_ids);
+        next.extend_from_slice(&unit[..3]);
+        assert!(!lane.adopt_probe_prefix(&pp, &next));
+    }
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}
+
+/// The probe keeps the walk of the framed system turn (its head): the next
+/// probe with the same head walks only the rest and gives the same φ and
+/// the same prefix bit for bit, and a lane adopting that prefix generates
+/// what a fresh pipeline does.
+#[test]
+fn probe_head_kept_gives_the_same_phi_and_tokens() {
+    let Some(fx) = fixture("probehead") else {
+        return;
+    };
+    let greedy = cortiq_engine::sampler::SamplerConfig {
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let m = std::sync::Arc::new(CmfModel::open(&fx.base).unwrap());
+    let pipe = || cortiq_engine::pipeline::Pipeline::from_model(&m, greedy.clone()).unwrap();
+    let (mut probe, mut cold) = (pipe(), pipe());
+    probe.set_probe_keep(true);
+    let sys = probe.tokenizer.encode("Tools: get_weather(city), get_time(zone). Answer with one call. ");
+    let head_len = probe.prefill_chunk() + 3;
+    let head: Vec<u32> = sys.iter().cycle().take(head_len).copied().collect();
+    // head + a question + a 5-id suffix, as `phi_input_ids` frames them
+    let ask = |q: &str| -> Vec<u32> {
+        let mut ids = head.clone();
+        ids.extend(q.bytes().map(|b| 40 + b as u32 % 200));
+        ids.extend_from_slice(&head[..5]);
+        ids
+    };
+    let (a, b) = (ask("weather in Paris tomorrow"), ask("what time is it in Tokyo now"));
+    let layer = fx.ck.cfg.layers / 2;
+    let span = |ids: &[u32]| 3..ids.len() - 5;
+    let phi_a1 = probe.probe_phi_span_head(&a, layer, span(&a), head_len);
+    assert_eq!(probe.last_probe_head_reuse(), 0, "the first probe walks the head");
+    let pa1 = probe.take_probe_prefix().expect("kept");
+    let phi_b = probe.probe_phi_span_head(&b, layer, span(&b), head_len);
+    assert_eq!(probe.last_probe_head_reuse(), head_len, "the same head is not walked again");
+    let pb = probe.take_probe_prefix().expect("kept");
+    let phi_a2 = probe.probe_phi_span_head(&a, layer, span(&a), head_len);
+    assert_eq!(probe.last_probe_head_reuse(), head_len);
+    let pa2 = probe.take_probe_prefix().expect("kept");
+    assert_eq!(phi_a1, phi_a2, "φ from the kept head is the walk's, bit for bit");
+    // the same φ as the probe that never splits at the head
+    let phi_b_cold = cold.probe_phi_span(&b, layer, span(&b));
+    assert_eq!(phi_b, phi_b_cold, "splitting the walk at the head changes nothing");
+    // a different head is walked
+    let mut c = a.clone();
+    c[1] = c[1].wrapping_add(1) % 1000;
+    let _ = probe.probe_phi_span_head(&c, layer, span(&c), head_len);
+    assert_eq!(probe.last_probe_head_reuse(), 0);
+    for (pp, ids) in [(&pa1, &a), (&pa2, &a), (&pb, &b)] {
+        let (mut lane, mut fresh) = (pipe(), pipe());
+        assert!(lane.adopt_probe_prefix(pp, ids));
+        let x = lane.generate_from_ids(ids, 24, None, None).unwrap();
+        let y = fresh.generate_from_ids(ids, 24, None, None).unwrap();
+        assert_eq!(x.token_ids, y.token_ids);
+    }
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
 

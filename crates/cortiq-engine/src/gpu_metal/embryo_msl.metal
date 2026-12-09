@@ -253,7 +253,12 @@ kernel void ew_norm(EW_PARAMS) {
     threadgroup float wred[8];
     threadgroup float winv;
     const uint r = rb(p);
-    if (p.layer == 0u && md[23u] != UMAX) {
+    // The first layer of a run: layer 0, or the layer a run that starts
+    // from ready rows begins at (flags bit 2: a lane continuing the router
+    // probe's rows) — the row's RoPE table is made here and there is no
+    // earlier FFN part to fold.
+    const bool first = p.layer == 0u || (p.flags & 2u) != 0u;
+    if (first && md[23u] != UMAX) {
         const uint half_dim = md[16u] >> 1u;
         if (lid < half_dim) {
             const float ang = (float)p.position * small1[md[23u] + lid];
@@ -261,7 +266,7 @@ kernel void ew_norm(EW_PARAMS) {
             s1[S_ROPE + half_dim + lid] = sin(ang);
         }
     }
-    const float4 v = norm_lanes(small1, md, p, s1, final1, hb1, lid, false, md[r + 1u], p.layer == 0u ? 0u : 1u, wred, winv);
+    const float4 v = norm_lanes(small1, md, p, s1, final1, hb1, lid, false, md[r + 1u], first ? 0u : 1u, wred, winv);
     if (lid >= (md[0u] >> 2u)) return;
     if (md[r] == 4u) {
         FOLD_LANE(0u, md[r + 56u], lid, v);

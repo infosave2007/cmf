@@ -245,7 +245,12 @@ extern "C" __global__ void __launch_bounds__(256) ew_norm(EW_ARGS) {
     __shared__ float wred[8];
     __shared__ float winv;
     const u32 lid = threadIdx.x, r = rb(p);
-    if (p.layer == 0u && md[23u] != UMAX) {
+    // The first layer of a run: layer 0, or the layer a run that starts
+    // from ready rows begins at (flags bit 2: a lane continuing the router
+    // probe's rows) — the row's RoPE table is made here and there is no
+    // earlier FFN part to fold.
+    const bool first = p.layer == 0u || (p.flags & 2u) != 0u;
+    if (first && md[23u] != UMAX) {
         const u32 half = md[16u] >> 1u;
         if (lid < half) {
             const double ang = (double)p.position * (double)small1[md[23u] + lid];
@@ -253,7 +258,7 @@ extern "C" __global__ void __launch_bounds__(256) ew_norm(EW_ARGS) {
             s1[S_ROPE + half + lid] = (float)sin(ang);
         }
     }
-    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 1u], p.layer == 0u ? 0u : 1u, wred, winv);
+    const float4 v = norm_lanes(NORM_ARGS, lid, false, md[r + 1u], first ? 0u : 1u, wred, winv);
     if (lid >= (md[0u] >> 2u)) return;
     if (md[r] == 4u) {
         FOLD_LANE(0u, md[r + 56u], lid, v);
@@ -532,6 +537,106 @@ extern "C" __global__ void __launch_bounds__(128) ew_gdn_step_n(EW_ARGS) {
     for (u32 t = 0; t < p.count; t++) {
         s1 = base + (size_t)t * p.stride;
         gdn_step_one(NORM_ARGS, threadIdx.x, h, wo, wp, wred, wnq, wnk, winv);
+    }
+}
+
+// The GDN recurrence of a chunk, one WARP per float4 column group (four value
+// columns) of a head, all heads' groups across the grid: lane l keeps the
+// state rows of key groups c4 = l, l + 32, ... in registers for the whole
+// chunk, and every sum over the key rows (|q|, |k|, S^T k, S^T q) is a warp
+// all-reduce — no block barrier inside a position. The same arithmetic as
+// gdn_step_one, summed in another order. Each position's raw output
+// (S_t^T q, times 1/(|q| sqrt(dk))) goes to S_GDN_O; the per-head output norm
+// and the gate need every column and run in ew_gdn_out_norm.
+#define GDN_R4MAX 4u
+extern "C" __global__ void __launch_bounds__(128) ew_gdn_step_w(EW_ARGS) {
+    const u32 nv = md[24u], nk = md[25u], dk = md[26u], dv = md[27u], kk = md[28u], cdim = md[29u];
+    const u32 dv4 = dv >> 2u, dk4 = dk >> 2u, r = rb(p);
+    const u32 lane = threadIdx.x & 31u;
+    const u32 gcol = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    if (gcol >= nv * dv4) return;
+    const u32 h = gcol / dv4, col = gcol % dv4;
+    const u32 ko = h / (nv / nk), kd = nk * dk;
+    const u32 qb = (S_GDN_CQ + ko * dk) >> 2u, kb = (S_GDN_CQ + kd + ko * dk) >> 2u;
+    const u32 vb = ((S_GDN_CQ + 2u * kd + h * dv) >> 2u) + col;
+    const u32 ob = (S_GDN_O >> 2u) + ((h * dv) >> 2u) + col;
+    const u32 base = ((md[r + 25u] + (kk - 1u) * cdim + h * dk * dv) >> 2u) + col * dk;
+    const float alog = expf(small1[md[r + 61u] + h]), dtb = small1[md[r + 62u] + h];
+    float4 st[GDN_R4MAX][4];
+#pragma unroll
+    for (u32 j = 0; j < GDN_R4MAX; j++) {
+        const u32 c4 = lane + 32u * j;
+#pragma unroll
+        for (u32 i = 0; i < 4u; i++) st[j][i] = (c4 < dk4) ? state4[base + 4u * c4 + i] : f4(0.0f);
+    }
+    for (u32 t = 0; t < p.count; t++) {
+        float* const sr = s1 + (size_t)t * p.stride;
+        float4* const sr4 = (float4*)sr;
+        float4 qf[GDN_R4MAX], kf[GDN_R4MAX];
+        float nq = 0.0f, nkk = 0.0f;
+        float4 kv = f4(0.0f);
+#pragma unroll
+        for (u32 j = 0; j < GDN_R4MAX; j++) {
+            const u32 c4 = lane + 32u * j;
+            const bool on = c4 < dk4;
+            qf[j] = on ? sr4[qb + c4] : f4(0.0f);
+            kf[j] = on ? sr4[kb + c4] : f4(0.0f);
+            nq += dot4(qf[j], qf[j]);
+            nkk += dot4(kf[j], kf[j]);
+            kv = add4(kv, add4(add4(scl4(st[j][0], kf[j].x), scl4(st[j][1], kf[j].y)), add4(scl4(st[j][2], kf[j].z), scl4(st[j][3], kf[j].w))));
+        }
+        nq = warp_all_sum(nq);
+        nkk = warp_all_sum(nkk);
+        kv = make_float4(warp_all_sum(kv.x), warp_all_sum(kv.y), warp_all_sum(kv.z), warp_all_sum(kv.w));
+        const float invq = 1.0f / (sqrtf(nq + 1e-6f) * sqrtf((float)dk));
+        const float invk = 1.0f / sqrtf(nkk + 1e-6f);
+        const float g = expf(-alog * gdn_softplus(sr[S_GDN_A + h] + dtb));
+        const float beta = 1.0f / (1.0f + expf(-sr[S_GDN_B + h]));
+        const float4 delta = scl4(sub4(sr4[vb], scl4(kv, g * invk)), beta * invk);
+        float4 o = f4(0.0f);
+#pragma unroll
+        for (u32 j = 0; j < GDN_R4MAX; j++) {
+            st[j][0] = add4(scl4(st[j][0], g), scl4(delta, kf[j].x));
+            st[j][1] = add4(scl4(st[j][1], g), scl4(delta, kf[j].y));
+            st[j][2] = add4(scl4(st[j][2], g), scl4(delta, kf[j].z));
+            st[j][3] = add4(scl4(st[j][3], g), scl4(delta, kf[j].w));
+            o = add4(o, add4(add4(scl4(st[j][0], qf[j].x), scl4(st[j][1], qf[j].y)), add4(scl4(st[j][2], qf[j].z), scl4(st[j][3], qf[j].w))));
+        }
+        o = make_float4(warp_all_sum(o.x), warp_all_sum(o.y), warp_all_sum(o.z), warp_all_sum(o.w));
+        if (lane == 0u) sr4[ob] = scl4(o, invq);
+    }
+#pragma unroll
+    for (u32 j = 0; j < GDN_R4MAX; j++) {
+        const u32 c4 = lane + 32u * j;
+        if (c4 < dk4) {
+#pragma unroll
+            for (u32 i = 0; i < 4u; i++) state4[base + 4u * c4 + i] = st[j][i];
+        }
+    }
+}
+
+// ew_gdn_step_w's tail per (head, position): the RMS norm over the head's
+// value columns, its weight, the silu(z) gate, the fold — gdn_step_one's.
+extern "C" __global__ void __launch_bounds__(64) ew_gdn_out_norm(EW_ARGS) {
+    EW_Z;
+    __shared__ float wred[2];
+    const u32 nv = md[24u], dv = md[27u], dv4 = dv >> 2u, r = rb(p), h = blockIdx.x, lid = threadIdx.x;
+    if (h >= nv) return;
+    const u32 cell = ((h * dv) >> 2u) + lid;
+    float4 o = f4(0.0f);
+    float sq = 0.0f;
+    if (lid < dv4) {
+        o = s4[(S_GDN_O >> 2u) + cell];
+        sq = dot4(o, o);
+    }
+    sq = warp_all_sum(sq);
+    if ((lid & 31u) == 0u) wred[lid >> 5u] = sq;
+    __syncthreads();
+    const float winv = 1.0f / sqrtf((wred[0] + wred[1]) / (float)dv + p.eps);
+    if (lid < dv4) {
+        const float4 z = s4[(S_GDN_Z >> 2u) + cell];
+        const float4 gate = make_float4(silu(z.x), silu(z.y), silu(z.z), silu(z.w));
+        s4[(S_GDN_O >> 2u) + cell] = fold4(small1, md, md[r + 29u], cell, mul4(mul4(scl4(o, winv), small4[(md[r + 63u] >> 2u) + lid]), gate));
     }
 }
 
@@ -969,6 +1074,22 @@ extern "C" __global__ void __launch_bounds__(256) ew_silu_mul_pack_f16(
 ) {
     for (u32 i = blockIdx.x * 256u + threadIdx.x; i < total; i += gridDim.x * 256u) {
         out_f16[i] = f32_to_u16(silu(g_f32[i]) * u_f32[i]);
+    }
+}
+
+// Routed experts of a chunk as GEMMs: expert `e`'s gated product for every
+// row, zero on the rows whose pick (S_SEL) is another expert — those rows'
+// share of e's down GEMM is then exactly zero, so the four down GEMMs can
+// accumulate into one output.
+extern "C" __global__ void __launch_bounds__(256) ew_expert_glu_mask_f16(
+    const float* __restrict__ g_f32, const float* __restrict__ u_f32, const float* __restrict__ s_base,
+    u16* __restrict__ out_f16, u32 inter, u32 count, u32 stride, u32 e
+) {
+    const u32 total = inter * count;
+    for (u32 i = blockIdx.x * 256u + threadIdx.x; i < total; i += gridDim.x * 256u) {
+        const u32 t = i / inter;
+        const bool on = (u32)s_base[(size_t)t * stride + S_SEL] == e;
+        out_f16[i] = f32_to_u16(on ? silu(g_f32[i]) * u_f32[i] : 0.0f);
     }
 }
 

@@ -636,6 +636,67 @@ Everything except the license and provenance travels inside the file
 Moving a skill between files of the same backbone is a catalog
 operation — no weight recomputation.
 
+## A task over a frozen core (Embryo)
+
+A DTG-MA bake replaces a few FFNs. A task goes further: it retrains every projection a token passes through, yet the
+base loses nothing, because the router sends the task only the requests that need it and runs everything else on the
+genome itself.
+
+```bash
+# 1. the task, trained from the genome's own checkpoint with the core frozen
+cortiq-embryo sft --ckpt genome.ckpt --shard task-train.sft --val task-dev.sft \
+  --train-only @proj --steps N --lr LR --out task.ckpt
+# 2. packed over the genome: a proj_replace record + router v2 that reads the system turn
+cortiq-embryo skill-bake --ckpt genome.ckpt --base genome.cmf --task-ckpt task.ckpt --id tools \
+  --sft-train task-train.sft --sft-dev task-dev.sft --sft-final task-final.sft --sft-manifest task.manifest.json \
+  --phi-prompts tools.prompts.jsonl --general-prompts general.prompts.jsonl \
+  --phi-system-max 512 --phi-layer 7 --layers 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 --out routed.cmf
+# 3. the gate: prompts the task must not take stay on the backbone; then the record goes live
+cortiq route-eval routed.cmf --prompts-jsonl general.jsonl --expect backbone --include-quarantine --json > gate.json
+cortiq skill-gate routed.cmf --id tools --gate gate.json --status active
+cortiq serve routed.cmf --port 8000
+```
+
+- `@proj` is what a `proj_replace` record may carry: the GDN in/out projections, attention q/k/v/o, the shared FFN and
+  the experts. Embeddings, norms, the convolution, the decay parameters and the head stay bit-identical; the trainer
+  checks them before every save, and `skill-bake` refuses a checkpoint whose core moved.
+- The file's backbone is the genome byte for byte, so its perplexity, knowledge and instruction following are the
+  genome's. The record is the changed tensors in the genome's encoding: on a `q8_2f` genome the task's lane is its
+  own `q8_2f` export byte for byte.
+- The router reads the system turn (`--phi-system-max`): the tool list a client puts there decides the request.
+  Class prompts and `route-eval` rows carry `"system"` for that. `serve` routes chat and completions requests.
+- The record is written in quarantine. `skill-gate --status active` with a measured `route-eval` summary puts it live;
+  then `serve` needs no flag.
+
+Measured on Embryo-340M: the published alpha plus a "tools" task, on the card's harness (IFEval with Google's checker,
+BFCL v4, Set R), RTX 3060. Every IFEval prompt and every Set R request stayed on the backbone; their texts are
+alpha's byte for byte.
+
+| Embryo-340M, card harness | alpha | alpha + task, routed |
+|---|---|---|
+| IFEval strict, prompt / instruction | 25.32 / 36.45 | 25.32 / 36.45 |
+| BFCL v4 micro | 33.67 | 35.05 |
+| BFCL live simple | 23.64 | 26.36 |
+| BFCL irrelevance | 35.83 | 43.33 |
+| BFCL simple Python | 51.50 | 51.50 |
+| BFCL multiple | 30.5 | 32.5 |
+| BFCL parallel | 11.5 | 6.0 |
+| Set R, 362 agent tasks | 139 | 139 |
+| Perplexity | 21.94 | 21.94 |
+
+Speed: on the CUDA and Metal resident graph φ runs in the graph, stopped after its layer (`CMF_EMBRYO_PROBE=0`: the
+host walk). On CUDA the chunk prefill runs the routed experts as GEMMs (`CMF_EMBRYO_CUDA_MOE_GEMM=0`) and the GDN
+recurrence one warp per four value columns (`CMF_EMBRYO_CUDA_GDN_WARP=0`). Where the graph does not take φ (CPU, wgpu),
+φ runs through the batched prefill (`CMF_PHI_BATCH=0`: one position at a time).
+
+The lane that serves a request continues the router's probe. Every routed record lies above φ's layer, so the probe's
+layers up to φ — their rows and state — go to the lane, which prefills only the layers above (`CMF_PROBE_REUSE=0`: the
+lane prefills the whole stack). On the host the state is copied; on the resident graph the probe's device sequence
+changes hands. The probe also keeps its walk of the system turn: the next request with the same system turn (an agent's
+tool list, a fixed instruction) walks only the user turn; the resident graph keeps the turn's whole 64-row chunks
+(`CMF_PROBE_HEAD=0`: off). Greedy replies stay the same token for token. A record that replaces layers below φ (the
+`tools` record of Embryo-340M replaces all 16) still prefills the whole stack after the probe.
+
 ## How it works underneath
 
 - Skill tensors are ordinary directory entries named

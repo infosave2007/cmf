@@ -321,3 +321,49 @@ fn chat_frame_gates_the_skill_contract() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `/v1/completions` under `router.phi.system`: a prompt of exactly one
+/// system turn + one user turn is routed (φ on both, as the chat route);
+/// a file whose φ does not read the system turn runs the same prompt on
+/// the backbone with the no-user-turn reason. The single user turn routes
+/// as before on both files.
+#[tokio::test]
+async fn completions_route_a_system_turn_only_under_phi_system() {
+    unsafe { std::env::set_var("CMF_GPU", "0") };
+    let dir = std::env::temp_dir().join(format!("cmf-serve-route-sys-{}", std::process::id()));
+    let files = knowledge_synth::write_knowledge_pair(
+        &dir,
+        &embryo_synth::SynthGeom::tiny_gdn_bounded(),
+        "active",
+    );
+    let sys_file = dir.join("f1_sys.cmf");
+    std::fs::copy(&files.f1, &sys_file).unwrap();
+    knowledge_synth::rewrite_header_json(&sys_file, |h| {
+        h["router"]["phi"]["system"] =
+            serde_json::json!({"prefix_ids": [1, 2, 3], "join_ids": [4, 5, 1, 2, 3], "max_tokens": 64});
+    });
+    let prompt = cortiq_engine::router::render_cmf_im_v1_system("Answer briefly.", SKILL_TEXTS[1]);
+    for (path, reads) in [(&files.f1, false), (&sys_file, true)] {
+        let model = Arc::new(CmfModel::open(path).unwrap());
+        let backbone = Pipeline::from_model(&model, SamplerConfig::default()).unwrap();
+        let router = Arc::new(skill_router(&model));
+        assert_eq!(router.reads_system(), reads);
+        let state = Arc::new(AppState {
+            runtime: CortiqRuntime::new(model.clone()),
+            tokenizer: backbone.tokenizer.clone(),
+            slots: PipelinePool::new(vec![backbone]),
+            remote: None,
+            routing: Some(router.clone()),
+        });
+        let app = build_router(state);
+        let v = completion(&app, &prompt).await;
+        let reason = v["x_cortiq_route"]["reason"].as_str().unwrap().to_string();
+        assert_eq!(!reason.contains("no user turn"), reads, "{v}");
+        if !reads {
+            assert_eq!(v["x_cortiq_route"]["target"], "backbone", "{v}");
+        }
+        let one = cortiq_engine::router::render_cmf_im_v1(SKILL_TEXTS[1]);
+        assert_eq!(completion(&app, &one).await["x_cortiq_route"]["target"], SKILL_ID);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

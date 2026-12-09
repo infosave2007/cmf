@@ -548,6 +548,59 @@ skill-hub 做准备），最小护照如下：
 请写在旁边的说明里。在同一主干的文件间搬移技能是目录操作——无需重算
 权重。
 
+## 冻结核心之上的任务（Embryo）
+
+DTG-MA 烘焙替换几个 FFN。任务走得更远：它重新训练 token 经过的每一个投影，而基础模型毫无损失，因为路由器只把需要任务的
+请求交给它，其余一切仍由基因组本身执行。
+
+```bash
+# 1. the task, trained from the genome's own checkpoint with the core frozen
+cortiq-embryo sft --ckpt genome.ckpt --shard task-train.sft --val task-dev.sft \
+  --train-only @proj --steps N --lr LR --out task.ckpt
+# 2. packed over the genome: a proj_replace record + router v2 that reads the system turn
+cortiq-embryo skill-bake --ckpt genome.ckpt --base genome.cmf --task-ckpt task.ckpt --id tools \
+  --sft-train task-train.sft --sft-dev task-dev.sft --sft-final task-final.sft --sft-manifest task.manifest.json \
+  --phi-prompts tools.prompts.jsonl --general-prompts general.prompts.jsonl \
+  --phi-system-max 512 --phi-layer 7 --layers 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 --out routed.cmf
+# 3. the gate: prompts the task must not take stay on the backbone; then the record goes live
+cortiq route-eval routed.cmf --prompts-jsonl general.jsonl --expect backbone --include-quarantine --json > gate.json
+cortiq skill-gate routed.cmf --id tools --gate gate.json --status active
+cortiq serve routed.cmf --port 8000
+```
+
+- `@proj` 是 `proj_replace` 记录可以携带的部分：GDN 的输入/输出投影、注意力的 q/k/v/o、共享 FFN 和专家。嵌入、归一化、
+  卷积、衰减参数和输出头逐位保持不变；训练器在每次保存前核对它们，核心若有变动，`skill-bake` 拒绝该检查点。
+- 文件的主干与基因组逐字节相同，因此困惑度、知识和指令遵循都与基因组一致。记录是按基因组编码存储的被改动张量：在
+  `q8_2f` 基因组上，任务通道与其自身的 `q8_2f` 导出逐字节相同。
+- 路由器读取系统轮（`--phi-system-max`）：客户端放在那里的工具列表决定请求的去向。为此，类别提示和 `route-eval` 的行带有
+  `"system"`。`serve` 对 chat 和 completions 请求都这样路由。
+- 记录以隔离状态写入。`skill-gate --status active` 配合已测量的 `route-eval` 摘要将其启用；之后 `serve` 不需要任何参数。
+
+在 Embryo-340M 上的测量：已发布的 alpha 加上 "tools" 任务，模型卡评测框架（IFEval 用 Google 检查器、BFCL v4、R 集），
+RTX 3060。所有 IFEval 提示和所有 R 集请求都留在主干上；它们的文本与 alpha 逐字节相同。
+
+| Embryo-340M，模型卡评测框架 | alpha | alpha + 任务，经路由 |
+|---|---|---|
+| IFEval strict，提示 / 指令 | 25.32 / 36.45 | 25.32 / 36.45 |
+| BFCL v4 micro | 33.67 | 35.05 |
+| BFCL live simple | 23.64 | 26.36 |
+| BFCL irrelevance | 35.83 | 43.33 |
+| BFCL simple Python | 51.50 | 51.50 |
+| BFCL multiple | 30.5 | 32.5 |
+| BFCL parallel | 11.5 | 6.0 |
+| R 集，362 个智能体任务 | 139 | 139 |
+| 困惑度 | 21.94 | 21.94 |
+
+速度：在 CUDA 与 Metal 常驻图上，φ 在图中计算，到其所在层即停止（`CMF_EMBRYO_PROBE=0`：主机计算）。在 CUDA 上，分块预填充
+以 GEMM 运行被路由的专家（`CMF_EMBRYO_CUDA_MOE_GEMM=0`），GDN 递推每四个值列一个 warp（`CMF_EMBRYO_CUDA_GDN_WARP=0`）。在图不
+接管 φ 的地方（CPU、wgpu），φ 走批量预填充（`CMF_PHI_BATCH=0`：逐位置）。
+
+响应请求的通道接续路由器的探测。每条被路由的记录都位于 φ 所在层之上，因此探测在 φ 及以下各层的行与状态交给通道，通道只
+预填充其上的各层（`CMF_PROBE_REUSE=0`：通道预填充整个堆栈）。在主机上状态被复制；在常驻图上，探测的设备序
+列直接转交给通道。探测还会保留它对系统轮次的计算：下一个系统轮次相同的请求（智能体的工具列表、固定指令）只计算用户轮次；常驻
+图保留该轮次中完整的 64 行分块（`CMF_PROBE_HEAD=0`：关闭）。贪心回复逐 token 相同。替换 φ 以
+下层的记录（Embryo-340M 的 `tools` 记录替换全部 16 层）在探测之后仍需预填充整个堆栈。
+
 ## 底层原理
 
 - 技能张量是名为 `skill.{id}.{tensor}` 的普通目录条目——像其它张量一样

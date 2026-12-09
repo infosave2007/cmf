@@ -19,6 +19,7 @@ pub mod cli;
 pub mod corpus;
 pub mod data;
 pub mod export;
+pub mod fcd;
 #[cfg(any(target_os = "macos", feature = "vulkan"))]
 pub mod gdn_wy;
 #[cfg(any(target_os = "macos", feature = "vulkan"))]

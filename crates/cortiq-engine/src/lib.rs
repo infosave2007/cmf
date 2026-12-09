@@ -154,7 +154,7 @@ pub mod zimagegen;
     any(target_os = "linux", target_os = "windows", target_os = "android")
 ))]
 pub use nystrom::NystromState;
-pub use pipeline::{GenerateResult, MtpFfnProbe, Pipeline, TokenCallback, TokenScore, TokenTrace, DEVICE_SCORE_ROWS};
+pub use pipeline::{GenerateResult, MtpFfnProbe, Pipeline, ProbePrefix, TokenCallback, TokenScore, TokenTrace, DEVICE_SCORE_ROWS};
 pub use runtime::CortiqRuntime;
 
 /// Test-only: N empty Metal command-buffer round trips, total seconds.

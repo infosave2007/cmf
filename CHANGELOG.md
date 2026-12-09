@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.39] — 2026-12-09
+
+### Added
+- Embryo task router: a task trained over the genome's frozen core, served beside the genome in one file.
+  - `cortiq-embryo sft --train-only @proj` trains only what a `proj_replace` record may carry (token mixer
+    projections, the shared FFN, the experts). The frozen ranges are restored every step and bit-checked before a
+    save.
+  - `cortiq-embryo skill-bake --task-ckpt T` writes the changed tensors as a `proj_replace` record over the genome.
+    It refuses a checkpoint whose core moved. On a `q8_2f` genome the record keeps each trunk tensor's dtype: the
+    skill lane is the task's own `q8_2f` export byte for byte, and the backbone stays the genome byte for byte.
+  - Router v2 reads the system turn (`router.phi.system`, packer `--phi-system-max N`): a tool list in the system
+    message routes the request. `serve` routes `/v1/chat/completions` and `/v1/completions` (system + user) on it.
+- `route-eval` reads a row's `"system"`, so a gate measures what the server routes on. `skill-gate --status active`
+  with that summary makes the record auto-routable without `--route-include-quarantine`.
+
+### Performance
+Embryo-340M on an RTX 3060 (CUDA resident graph):
+- The router φ runs in the CUDA graph: the chunk prefill stops after the φ layer (`CMF_EMBRYO_PROBE=0`: the host
+  walk). A routed BFCL request went from 1.2–2.7 s to 86 ms.
+- The chunk prefill runs the routed experts as GEMMs (`CMF_EMBRYO_CUDA_MOE_GEMM=0`: per-row matvecs): a 64-row
+  chunk 28.9 → 11.4 ms.
+- The chunk GDN recurrence runs one warp per four value columns, the state in registers
+  (`CMF_EMBRYO_CUDA_GDN_WARP=0`: one block per head): 1.56 → 0.11 ms a layer; greedy texts and routes unchanged.
+- Where the CUDA graph does not take the router φ (CPU, Metal, wgpu), φ runs through the batched prefill
+  (`CMF_PHI_BATCH=0`: one position at a time). The φ probe of a routed BFCL request: 1.70 → 0.47 s on two x86 cores,
+  0.9 → 0.35 s on an Apple M4 (Metal), 1.2 → 0.4 s on wgpu over Metal; the same decisions, φ within 4e-7 of the host
+  walk. On Metal φ now runs in the resident graph, as on CUDA.
+
+The routed lane continues the router's φ probe (`CMF_PROBE_REUSE=0`: off):
+- Every routed record lies above φ's layer, so the probe's layers up to φ go to the lane with their rows and state.
+  The lane prefills only the layers above. On the host the state is copied; on the CUDA and Metal resident graph the
+  probe's device sequence changes hands, no copy.
+- Time to the first token of IFEval requests (the backbone lane of tk4): two x86 cores (the Space) 0.48 → 0.32 s,
+  RTX 3060 22 → 20 ms, Apple M4 (Metal) 0.17 → 0.12 s. alpha without a router: 0.32 s, 15 ms, 0.11 s.
+- Greedy replies are the same token for token (30 BFCL and 30 IFEval requests, 64 tokens, on all three).
+- The `tools` record of Embryo-340M replaces all 16 layers, so its lane still prefills the whole stack after the probe.
+
+The φ probe keeps its walk of the system turn (`CMF_PROBE_HEAD=0`: off):
+- The next request with the same system turn (an agent's tool list, a fixed instruction) walks only the user turn.
+  On the resident graph the kept head is its whole 64-row chunks, so the rounding matches a walk from position 0.
+- An agent's requests (one BFCL tool list, 21 questions): two x86 cores 1.40 → 0.97 s, RTX 3060 50 → 38 ms,
+  Apple M4 0.45 → 0.33 s. IFEval requests (a fixed 34-token system turn): two x86 cores 0.32 → 0.25 s, under alpha's
+  time; on the resident graph that turn is shorter than a chunk and stays as is.
+- Greedy replies are the same token for token (an agent, BFCL and IFEval, 30 each, on all three).
+
 ## [0.9.38] — 2026-12-08
 
 ### Added

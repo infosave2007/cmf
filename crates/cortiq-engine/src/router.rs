@@ -563,6 +563,25 @@ pub fn cmf_im_v1_single_user_turn(prompt: &str) -> Option<&str> {
     (!q.contains("<|im_start|>") && !q.contains("<|im_end|>")).then_some(q)
 }
 
+const IM_SYSTEM: &str = "<|im_start|>system\n";
+const IM_SYSTEM_TO_USER: &str = "<|im_end|>\n<|im_start|>user\n";
+
+/// One system turn + one user turn rendered under cmf-im-v1 (the frame a
+/// chat with a leading system message renders).
+pub fn render_cmf_im_v1_system(system: &str, user_text: &str) -> String {
+    format!("{IM_SYSTEM}{system}{IM_SYSTEM_TO_USER}{user_text}{IM_ASSISTANT}")
+}
+
+/// The system and user texts of a prompt that is EXACTLY one non-empty
+/// cmf-im-v1 system turn, one user turn and the generation prompt (no
+/// history, no template markers inside either text); `None` otherwise.
+pub fn cmf_im_v1_system_user_turn(prompt: &str) -> Option<(&str, &str)> {
+    let body = prompt.strip_prefix(IM_SYSTEM)?.strip_suffix(IM_ASSISTANT)?;
+    let (s, q) = body.split_once(IM_SYSTEM_TO_USER)?;
+    let clean = |t: &str| !t.contains("<|im_start|>") && !t.contains("<|im_end|>");
+    (!s.is_empty() && clean(s) && clean(q)).then_some((s, q))
+}
+
 /// How the prompt a lane will generate from is framed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptFrame {
@@ -694,6 +713,46 @@ pub fn route_request_with(
         backbone.tokenizer.encode(user_text)
     };
     route_request_ids(model, backbone, &q_ids, opts)
+}
+
+/// [`route_request_keyed`] with the request's system text: a policy with
+/// `phi.system` computes φ on it and the user message ([`phi_input_ids`]);
+/// every other policy ignores it.
+pub fn route_request_system(
+    model: &std::sync::Arc<CmfModel>,
+    backbone: &mut Pipeline,
+    system: Option<&str>,
+    user_text: &str,
+    opts: RouteOptions,
+) -> RouteDecision {
+    match &model.header.router {
+        Some(p) if p.phi.system.is_some() && p.phi.pool != cortiq_core::knowledge::phi_pool::KEY_SPAN => {
+            let t0 = std::time::Instant::now();
+            let s_ids = system.map(|s| backbone.tokenizer.encode_plain(s));
+            let q_ids = backbone.tokenizer.encode_plain(user_text);
+            let (ids, span) = phi_input_ids(&p.phi, s_ids.as_deref(), &q_ids);
+            let t1 = t0.elapsed();
+            // The framed system turn: an agent sends the same one with every
+            // request, and the probe keeps its walk (`probe_phi_span_head`).
+            let head = span.end.saturating_sub(q_ids.len());
+            let head = if head > span.start { head } else { 0 };
+            let phi = backbone.probe_phi_span_head(&ids, p.phi.layer, span, head);
+            let t2 = t0.elapsed();
+            let d = route_policy_with(&model.header, &phi, opts);
+            if std::env::var("CMF_ROUTE_PROFILE").as_deref() == Ok("1") {
+                eprintln!(
+                    "route-profile: tokenize {:.1} ms, φ probe {:.1} ms ({} ids, {} from the kept head), decision {:.1} ms",
+                    t1.as_secs_f64() * 1e3,
+                    (t2 - t1).as_secs_f64() * 1e3,
+                    ids.len(),
+                    backbone.last_probe_head_reuse(),
+                    (t0.elapsed() - t2).as_secs_f64() * 1e3
+                );
+            }
+            d
+        }
+        _ => route_request_keyed(model, backbone, user_text, opts),
+    }
 }
 
 /// [`route_request_with`] for every router policy: under `key_span` the φ
@@ -979,6 +1038,36 @@ pub fn phi_span_ids(policy: &PhiSpec, q_ids: &[u32]) -> (Vec<u32>, std::ops::Ran
     (ids, start..end)
 }
 
+/// φ input of a request: the user message alone ([`phi_span_ids`]), or —
+/// when the policy has `phi.system` and the request a non-empty system text
+/// — `system.prefix_ids ++ head(s_ids, system.max_tokens) ++ system.join_ids
+/// ++ q_ids ++ suffix_ids`, pooled from the first id of s to the last id of q.
+/// `s_ids` / `q_ids` are encoded exactly as for [`phi_span_ids`].
+pub fn phi_input_ids(
+    policy: &PhiSpec,
+    s_ids: Option<&[u32]>,
+    q_ids: &[u32],
+) -> (Vec<u32>, std::ops::Range<usize>) {
+    let head = |sp: &cortiq_core::knowledge::PhiSystem, s: &[u32]| s.len().min(sp.max_tokens);
+    match (policy.system.as_ref(), s_ids) {
+        (Some(sp), Some(s)) if head(sp, s) > 0 => {
+            let s = &s[..head(sp, s)];
+            let mut ids = Vec::with_capacity(
+                sp.prefix_ids.len() + s.len() + sp.join_ids.len() + q_ids.len() + policy.suffix_ids.len(),
+            );
+            ids.extend_from_slice(&sp.prefix_ids);
+            let start = ids.len();
+            ids.extend_from_slice(s);
+            ids.extend_from_slice(&sp.join_ids);
+            ids.extend_from_slice(q_ids);
+            let end = ids.len();
+            ids.extend_from_slice(&policy.suffix_ids);
+            (ids, start..end)
+        }
+        _ => phi_span_ids(policy, q_ids),
+    }
+}
+
 /// `span_mean` + `unit`: mean of the per-position hidden rows
 /// (`hiddens` = n × `hidden`, the residual stream AFTER `phi.layer`) over
 /// `span`, unit-normalized. An empty span gives the zero vector, which the
@@ -1227,6 +1316,7 @@ pub fn cmf_im_v1_phi_spec(tok: &crate::tokenizer::Tokenizer, layer: usize) -> Re
         followup_margin: None,
         prefix_ids: tok.encode(IM_USER),
         suffix_ids: tok.encode(IM_ASSISTANT),
+        system: None,
     })
 }
 
@@ -1935,6 +2025,7 @@ mod tests {
                 followup_margin: None,
                 prefix_ids: vec![1, 7, 8],
                 suffix_ids: vec![2, 1, 9],
+                system: None,
             },
             base,
             margin: 0.05,
@@ -2222,6 +2313,21 @@ mod tests {
             ),
             None
         );
+        // The system + user form and its inverse.
+        let ps = render_cmf_im_v1_system("You have tools.", "Find 450's factors");
+        assert_eq!(
+            ps,
+            "<|im_start|>system\nYou have tools.<|im_end|>\n<|im_start|>user\nFind 450's factors<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(cmf_im_v1_system_user_turn(&ps), Some(("You have tools.", "Find 450's factors")));
+        assert_eq!(cmf_im_v1_system_user_turn(&p), None, "no system turn");
+        assert_eq!(cmf_im_v1_system_user_turn(&render_cmf_im_v1_system("", "q")), None, "empty system");
+        let hist = format!(
+            "{}ok<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n",
+            render_cmf_im_v1_system("s", "q1")
+        );
+        assert_eq!(cmf_im_v1_system_user_turn(&hist), None, "history is not one turn");
+        assert_eq!(cmf_im_v1_system_user_turn("<|im_start|>system\ns<|im_end|>\n"), None);
     }
 
     #[test]
@@ -2262,6 +2368,34 @@ mod tests {
         let mut h5 = h.clone();
         h5.router.as_mut().unwrap().base.rank = 0;
         assert_ne!(skills_hash(&h5), h0);
+    }
+
+    #[test]
+    fn phi_system_reads_the_head_of_the_system_text() {
+        let mut p = policy(descriptor(&[vec![1.0; HID]], &[], 0)).phi;
+        let user_only = phi_span_ids(&p, &[40, 41]);
+        // without phi.system the system text is ignored
+        assert_eq!(phi_input_ids(&p, Some(&[60, 61, 62]), &[40, 41]), user_only);
+        p.system = Some(cortiq_core::knowledge::PhiSystem {
+            prefix_ids: vec![1, 5],
+            join_ids: vec![2, 1, 7, 8],
+            max_tokens: 2,
+        });
+        let (ids, span) = phi_input_ids(&p, Some(&[60, 61, 62]), &[40, 41]);
+        assert_eq!(ids, vec![1, 5, 60, 61, 2, 1, 7, 8, 40, 41, 2, 1, 9]);
+        assert_eq!(span, 2..10, "from the first system id to the last user id");
+        // no system text, or an empty one: the user-only input
+        assert_eq!(phi_input_ids(&p, None, &[40, 41]), user_only);
+        assert_eq!(phi_input_ids(&p, Some(&[]), &[40, 41]), user_only);
+        let mut z = p.clone();
+        z.system.as_mut().unwrap().max_tokens = 0;
+        assert_eq!(phi_input_ids(&z, Some(&[60]), &[40, 41]), user_only);
+        // the field round-trips and an old header (no field) reads as None
+        let j = serde_json::to_value(&p).unwrap();
+        assert_eq!(serde_json::from_value::<PhiSpec>(j).unwrap(), p);
+        let mut old = serde_json::to_value(&p).unwrap();
+        old.as_object_mut().unwrap().remove("system");
+        assert!(serde_json::from_value::<PhiSpec>(old).unwrap().system.is_none());
     }
 
     #[test]
