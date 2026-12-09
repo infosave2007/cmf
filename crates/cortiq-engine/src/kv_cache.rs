@@ -465,6 +465,53 @@ impl LayerKvCache {
         self.linear_scratch.clear();
     }
 
+    /// Take the sequence state of `src` — the same layer of another
+    /// pipeline of the same model, at the same position — into this
+    /// layer's own buffers (`Vec::clone_from` keeps an allocation that is
+    /// large enough, so a host view a device graph holds stays valid). A
+    /// fresh storage generation: no device mirror keyed on the old rows
+    /// takes these for its own. False when the layers differ in shape or
+    /// either carries state this copy does not describe (O(1), frozen
+    /// columns): the caller then starts a fresh sequence.
+    pub fn adopt_state_from(&mut self, src: &LayerKvCache) -> bool {
+        let same = self.num_kv_heads == src.num_kv_heads
+            && self.head_dim == src.head_dim
+            && self.mode == src.mode
+            && self.tail == src.tail
+            && self.k.len() == src.k.len()
+            && self.bounded.is_some() == src.bounded.is_some()
+            && self.o1.is_none()
+            && src.o1.is_none()
+            && src.kcol.iter().chain(&src.vcol).all(|c| c.is_empty());
+        if !same {
+            return false;
+        }
+        if let (Some(d), Some(s)) = (self.bounded.as_mut(), src.bounded.as_ref())
+            && !d.copy_from(s)
+        {
+            return false;
+        }
+        for h in 0..self.k.len() {
+            self.k[h].clone_from(&src.k[h]);
+            self.v[h].clone_from(&src.v[h]);
+            self.kq[h].clone_from(&src.kq[h]);
+            self.ks[h].clone_from(&src.ks[h]);
+            self.vq[h].clone_from(&src.vq[h]);
+            self.vs[h].clone_from(&src.vs[h]);
+            self.kcol[h].clear();
+            self.vcol[h].clear();
+        }
+        self.imp.clone_from(&src.imp);
+        self.linear_state.clone_from(&src.linear_state);
+        self.discard_linear_scratch();
+        (self.seq_len, self.base) = (src.seq_len, src.base);
+        (self.kv_amax, self.kv_amax_rows) = (src.kv_amax, src.kv_amax_rows);
+        self.o1_error = None;
+        self.o1_transitioned = false;
+        self.generation = next_gen();
+        true
+    }
+
     /// Per-KV-head stored keys `[seq_len × head_dim]` (GPU token graph
     /// sync): the stored tail, row 0 = position `base()`.
     pub fn k_heads(&self) -> &[Vec<f32>] {

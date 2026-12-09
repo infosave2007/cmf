@@ -15,7 +15,7 @@
 
 use crate::PipelinePool;
 use cortiq_core::CmfModel;
-use cortiq_engine::Pipeline;
+use cortiq_engine::{Pipeline, ProbePrefix};
 use cortiq_engine::lookup::{self, LookupMode, LookupOutcome, LookupTable, LookupTables};
 use cortiq_engine::router::{self, RouteDecision, RouteOptions, RouteTarget};
 use std::collections::BTreeMap;
@@ -47,6 +47,10 @@ impl SkillRouter {
         factory: LaneFactory,
         include_quarantine: bool,
     ) -> Self {
+        let mut probe = probe;
+        // The probe's layers 0..=phi.layer are the lane's too: keep them
+        // for `decide_framed_system_prefix`.
+        probe.set_probe_keep(true);
         Self {
             lookups: LookupTables::new(model.clone()),
             model,
@@ -139,6 +143,12 @@ impl SkillRouter {
         router::route_request_keyed(&self.model, &mut probe, user_text, self.opts)
     }
 
+    /// Does the router's φ read the leading system turn
+    /// (`router.phi.system`)?
+    pub fn reads_system(&self) -> bool {
+        self.model.header.router.as_ref().is_some_and(|p| p.phi.system.is_some())
+    }
+
     /// The lane of a skill target (blocking on first use: loads one
     /// pipeline with the skill overlaid). `None` for the backbone — the
     /// caller's own slot pool.
@@ -189,23 +199,84 @@ impl SkillRouter {
         let d = self.decide(user_text);
         router::enforce_prompt_contract(&self.model.header, d, frame, false).0
     }
+
+    /// [`Self::decide_framed`] with the request's system text: a policy with
+    /// `router.phi.system` computes φ on it and the user message (a tool
+    /// list in the system turn is what a tool-calling task routes on).
+    pub fn decide_framed_system(
+        &self,
+        system: Option<&str>,
+        user_text: &str,
+        frame: router::PromptFrame,
+    ) -> RouteDecision {
+        self.decide_framed_system_prefix(system, user_text, frame).0
+    }
+
+    /// [`Self::decide_framed_system`] and the probe's prefix (layers
+    /// `0..=phi.layer` of the φ input, which a cmf-im-v1 prompt starts
+    /// with) when the chosen lane shares those layers: the lane adopts it
+    /// (`Pipeline::adopt_probe_prefix`) and prefills only the layers above
+    /// φ, instead of the whole prompt again. `None` after a device-graph
+    /// probe, or when the lane's record reaches down to φ's layers.
+    pub fn decide_framed_system_prefix(
+        &self,
+        system: Option<&str>,
+        user_text: &str,
+        frame: router::PromptFrame,
+    ) -> (RouteDecision, Option<ProbePrefix>) {
+        let (d, prefix) = {
+            let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+            let d = router::route_request_system(&self.model, &mut probe, system, user_text, self.opts);
+            (d, probe.take_probe_prefix())
+        };
+        let d = router::enforce_prompt_contract(&self.model.header, d, frame, false).0;
+        let prefix = prefix.filter(|p| self.lane_shares_layers(&d.target, p.layer()));
+        (d, prefix)
+    }
+
+    /// Do the lane of `target` and the backbone share layers `0..=layer`?
+    /// The backbone (and a lookup record, which runs on the backbone slots)
+    /// does; a skill lane when its record replaces only layers above it —
+    /// what the spec requires of every routed record (§9.4).
+    fn lane_shares_layers(&self, target: &RouteTarget, layer: usize) -> bool {
+        match target {
+            RouteTarget::Skill(id) if !LookupTable::is_lookup(&self.model, id) => self
+                .model
+                .header
+                .skills
+                .iter()
+                .find(|s| &s.id == id)
+                .is_some_and(|s| s.layers.iter().all(|&l| l > layer)),
+            _ => true,
+        }
+    }
 }
 
-/// What a `/v1/completions` prompt routes on: the user text of a prompt
-/// that is EXACTLY one cmf-im-v1 user turn + generation prompt (its
-/// frame then satisfies a cmf-im-v1 skill's contract and φ is the
-/// canonical one); anything else — raw text, a pre-rendered history, a
-/// system turn — has no single user turn to route on and runs the
-/// backbone (R5/PHI-2: never a φ over a whole transcript under one probe
-/// lock, never a skill on a prompt outside its contract).
-pub fn completions_route_text(prompt: &str) -> Option<String> {
-    router::cmf_im_v1_single_user_turn(prompt).map(str::to_string)
+/// What a `/v1/completions` prompt routes on: `(system, user)` of a
+/// prompt that is EXACTLY one cmf-im-v1 user turn + generation prompt, or
+/// — when the router's φ reads the system turn (`reads_system`,
+/// `router.phi.system`) — one system turn + one user turn + generation
+/// prompt, the frame the chat route renders for the same request (its
+/// frame then satisfies a cmf-im-v1 skill's contract and φ is the one the
+/// router was calibrated on); anything else — raw text, a pre-rendered
+/// history, a system turn the router does not read — has no single user
+/// turn to route on and runs the backbone (R5/PHI-2: never a φ over a
+/// whole transcript under one probe lock, never a skill on a prompt
+/// outside its contract).
+pub fn completions_route_text(prompt: &str, reads_system: bool) -> Option<(Option<String>, String)> {
+    if let Some(q) = router::cmf_im_v1_single_user_turn(prompt) {
+        return Some((None, q.to_string()));
+    }
+    let (s, q) = reads_system
+        .then(|| router::cmf_im_v1_system_user_turn(prompt))
+        .flatten()?;
+    Some((Some(s.to_string()), q.to_string()))
 }
 
 /// Reason reported when a `/v1/completions` prompt is not routed.
 pub const COMPLETIONS_NO_USER_TURN: &str =
-    "completions: no user turn (the prompt is not exactly one cmf-im-v1 user turn) — the \
-     backbone runs";
+    "completions: no user turn (the prompt is not exactly one cmf-im-v1 user turn, or a \
+     system turn + one user turn under router.phi.system) — the backbone runs";
 
 /// The text a chat request is routed on: the LAST `user` message.
 pub fn last_user_text<'a>(
@@ -214,6 +285,18 @@ pub fn last_user_text<'a>(
     messages
         .rev()
         .find(|(role, _)| *role == "user")
+        .map(|(_, text)| text)
+}
+
+/// The system text a chat request routes on under `router.phi.system`: the
+/// FIRST message when it is a non-empty `system` turn (the system turn the
+/// chat frame renders first), else none.
+pub fn leading_system_text<'a>(
+    mut messages: impl Iterator<Item = (&'a str, String)>,
+) -> Option<String> {
+    messages
+        .next()
+        .filter(|(role, text)| *role == "system" && !text.is_empty())
         .map(|(_, text)| text)
 }
 

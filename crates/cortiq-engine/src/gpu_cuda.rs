@@ -1007,8 +1007,9 @@ pub fn hy4_capture_take() -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
 /// router, the hierarchical head); declared after `kargs!`, which it uses.
 mod embryo;
 pub use embryo::{
-    embryo_device_next_position, embryo_device_state_bytes, embryo_graph_reset, embryo_wide_ready, forward_embryo_graph,
-    forward_embryo_graph_chunk, INTER_MAX as EMBRYO_INTER_MAX,
+    adopt_embryo_graph_rows, embryo_device_next_position, embryo_device_state_bytes, embryo_graph_reset, embryo_wide_ready,
+    forward_embryo_graph, forward_embryo_graph_chunk, keep_embryo_graph_head, park_embryo_graph_seq,
+    probe_embryo_graph_rows, restore_embryo_graph_head, INTER_MAX as EMBRYO_INTER_MAX,
 };
 
 /// The skill bake's GDN layers (conv, delta rule and its BPTT) and its dX

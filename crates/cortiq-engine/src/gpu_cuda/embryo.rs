@@ -33,6 +33,9 @@ struct EwFuncs {
     scatter_plane: cs::CUfunction,
     silu_mul_pack_f16: cs::CUfunction,
     scatter_anchor_qkv: cs::CUfunction,
+    expert_glu_mask_f16: cs::CUfunction,
+    gdn_step_w: cs::CUfunction,
+    gdn_out_norm: cs::CUfunction,
 }
 
 #[repr(C)]
@@ -91,6 +94,8 @@ struct ChunkBufs {
     y_f32: Buf,
     y2_f32: Buf,
     y3_f32: Buf,
+    /// The masked gated product of one routed expert (`k × inter` f16).
+    g_f16: Buf,
 }
 
 #[derive(Default)]
@@ -99,6 +104,21 @@ struct EwState {
     models: HashMap<u64, DevModel>,
     seqs: HashMap<(u64, u64), DevSeq>,
     chunk: Option<ChunkBufs>,
+    /// The router probe's last sequence, parked for the lane that serves
+    /// its request ([`park_embryo_graph_seq`], [`adopt_embryo_graph_rows`]):
+    /// its ticket and the sequence. The next park frees it.
+    parked: Option<(u64, DevSeq)>,
+    /// A copy of the router probe's sequence at the end of its φ input's
+    /// head (the framed system turn): [`keep_embryo_graph_head`].
+    head: Option<HeadCopy>,
+}
+
+/// A sequence's state and anchor KV at position `n`, copied on the device.
+struct HeadCopy {
+    model: u64,
+    state: Buf,
+    kv: Buf,
+    n: usize,
 }
 
 unsafe impl Send for EwState {}
@@ -165,6 +185,9 @@ fn funcs(c: &Ctx, s: &mut EwState, q8: bool) -> Res<EwFuncs> {
                 pack_plane_f16: func(m, "ew_pack_plane_f16")?,
                 scatter_plane: func(m, "ew_scatter_plane")?,
                 silu_mul_pack_f16: func(m, "ew_silu_mul_pack_f16")?,
+                expert_glu_mask_f16: func(m, "ew_expert_glu_mask_f16")?,
+                gdn_step_w: func(m, "ew_gdn_step_w")?,
+                gdn_out_norm: func(m, "ew_gdn_out_norm")?,
                 scatter_anchor_qkv: func(m, "ew_scatter_anchor_qkv")?,
             })
         })();
@@ -237,7 +260,7 @@ pub fn forward_embryo_graph(
     position: usize,
     logits: &mut Vec<f32>,
 ) -> bool {
-    forward_rows(model, kv_id, hidden, 1, position, logits)
+    forward_rows(model, kv_id, hidden, 1, position, logits, None)
 }
 
 pub fn forward_embryo_graph_chunk(
@@ -248,7 +271,29 @@ pub fn forward_embryo_graph_chunk(
     n: usize,
     logits: &mut Vec<f32>,
 ) -> bool {
-    forward_rows(model, kv_id, rows, n, position, logits)
+    forward_rows(model, kv_id, rows, n, position, logits, None)
+}
+
+/// The router's φ probe on the resident graph: `n` embedded rows from
+/// `position` through layers `0..=upto` in chunks of [`CHUNK_POS`] (the
+/// prompt prefill's chunk kernels), stopping there; `out` gets every row's
+/// hidden AFTER layer `upto` (`n × hidden`, the residual with that layer's
+/// FFN folded in). The sequence's device state past `upto` is left behind,
+/// so the caller resets the sequence after the probe. False = refused
+/// before any device work (geometry, or `upto` is the last layer).
+pub fn probe_embryo_graph_rows(
+    model: &Arc<crate::gpu::EmbryoGraphModel>,
+    kv_id: u64,
+    rows: &[f32],
+    position: usize,
+    n: usize,
+    upto: usize,
+    out: &mut Vec<f32>,
+) -> bool {
+    if n == 0 || upto + 1 >= model.layers || !chunk_fits(model) {
+        return false;
+    }
+    forward_rows(model, kv_id, rows, n, position, out, Some(upto))
 }
 
 fn forward_rows(
@@ -258,6 +303,7 @@ fn forward_rows(
     n: usize,
     position: usize,
     logits: &mut Vec<f32>,
+    probe: Option<usize>,
 ) -> bool {
     let dbg = std::env::var("CMF_EMBRYO_DBG").as_deref() == Ok("1");
     if !fits(model, rows.len(), n) {
@@ -299,7 +345,7 @@ fn forward_rows(
     if kt {
         super::kt_start();
     }
-    let ran = unsafe { run(c, s, f, model, kv_id, rows, n, position, logits) };
+    let ran = unsafe { run(c, s, f, model, kv_id, rows, n, position, logits, probe) };
     if kt {
         super::kt_stop();
     }
@@ -428,7 +474,22 @@ unsafe fn run(
     n: usize,
     position: usize,
     logits: &mut Vec<f32>,
+    probe: Option<usize>,
 ) -> Res<()> {
+    ensure_seq(c, s, model, kv_id)?;
+    let q = s.seqs.get_mut(&(model.id, kv_id)).expect("made by ensure_seq");
+    if !q.initialized || position == 0 {
+        unsafe {
+            cu::memset_d8_async(q.state.ptr, 0, q.state.bytes, c.stream).map_err(derr)?;
+            cu::memset_d8_async(q.kv.ptr, 0, q.kv.bytes, c.stream).map_err(derr)?;
+        }
+    }
+    unsafe { run_on(c, s, f, model, kv_id, rows, n, position, logits, probe) }
+}
+
+/// The packed model on the device and the sequence `(model.id, kv_id)`
+/// (state, anchor KV and scratch allocated; a new sequence starts cold).
+fn ensure_seq(c: &Ctx, s: &mut EwState, model: &crate::gpu::EmbryoGraphModel, kv_id: u64) -> Res<()> {
     if !s.models.contains_key(&model.id) {
         let mut weights_host = model.weights.clone();
         let mut meta_host = model.meta.clone();
@@ -451,7 +512,6 @@ unsafe fn run(
         };
         s.models.insert(model.id, dm);
     }
-    let dm = &s.models[&model.id];
     let key = (model.id, kv_id);
     if !s.seqs.contains_key(&key) {
         let state_bytes = (model.state_layers * model.state_stride).max(1) * 4;
@@ -470,13 +530,24 @@ unsafe fn run(
         unsafe { cu::memset_d8_async(q.scratch.ptr, 0, q.scratch.bytes, c.stream).map_err(derr)? };
         s.seqs.insert(key, q);
     }
-    let q = s.seqs.get_mut(&key).expect("inserted above");
-    if !q.initialized || position == 0 {
-        unsafe {
-            cu::memset_d8_async(q.state.ptr, 0, q.state.bytes, c.stream).map_err(derr)?;
-            cu::memset_d8_async(q.kv.ptr, 0, q.kv.bytes, c.stream).map_err(derr)?;
-        }
-    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_on(
+    c: &Ctx,
+    s: &mut EwState,
+    f: EwFuncs,
+    model: &crate::gpu::EmbryoGraphModel,
+    kv_id: u64,
+    rows: &[f32],
+    n: usize,
+    position: usize,
+    logits: &mut Vec<f32>,
+    probe: Option<usize>,
+) -> Res<()> {
+    let dm = &s.models[&model.id];
+    let q = s.seqs.get_mut(&(model.id, kv_id)).expect("made by ensure_seq");
     static GATE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     let gate = *GATE.get_or_init(|| {
         std::env::var("CMF_EMBRYO_HEAD_GATE").ok().and_then(|v| v.parse().ok()).unwrap_or(-9.21)
@@ -484,12 +555,29 @@ unsafe fn run(
     let hidden = model.hidden;
     let eps = f32::from_bits(model.meta.get(19).copied().unwrap_or(0));
     let flags = model.norm_gemma as u32;
+    if let Some(upto) = probe {
+        // φ probe: every row's hidden after `upto` comes back (`logits` is
+        // the row buffer); the chunk kernels serve any k >= 1.
+        logits.clear();
+        logits.resize(n * hidden, 0.0);
+        let mut done = 0;
+        while done < n {
+            let k = (n - done).min(CHUNK_POS);
+            unsafe {
+                run_chunk(c, &f, dm, q, &mut s.chunk, model, &rows[done * hidden..(done + k) * hidden], k, position + done, eps, flags, gate, Some(upto), 0)?;
+                let b = s.chunk.as_ref().expect("made by run_chunk");
+                cu::memcpy_dtoh_async(&mut logits[done * hidden..(done + k) * hidden], b.hidden.ptr, c.stream).map_err(derr)?;
+            }
+            done += k;
+        }
+        return c.sync();
+    }
     if n > 1 && chunk_fits(model) {
         let mut done = 0;
         while done < n {
             let k = (n - done).min(CHUNK_POS);
             unsafe {
-                run_chunk(c, &f, dm, q, &mut s.chunk, model, &rows[done * hidden..(done + k) * hidden], k, position + done, eps, flags, gate)?;
+                run_chunk(c, &f, dm, q, &mut s.chunk, model, &rows[done * hidden..(done + k) * hidden], k, position + done, eps, flags, gate, None, 0)?;
             }
             done += k;
         }
@@ -567,6 +655,8 @@ unsafe fn run_chunk(
     eps: f32,
     flags: u32,
     gate: f32,
+    stop: Option<usize>,
+    start: usize,
 ) -> Res<()> {
     if bufs.is_none() {
         let b = ChunkBufs {
@@ -576,6 +666,7 @@ unsafe fn run_chunk(
             y_f32: Buf::direct(CHUNK_POS * 2048 * 4)?,
             y2_f32: Buf::direct(CHUNK_POS * 2048 * 4)?,
             y3_f32: Buf::direct(CHUNK_POS * 2048 * 4)?,
+            g_f16: Buf::direct(CHUNK_POS * 2048 * 2)?,
         };
         unsafe { cu::memset_d8_async(b.scratch.ptr, 0, b.scratch.bytes, c.stream).map_err(derr)? };
         *bufs = Some(b);
@@ -592,12 +683,31 @@ unsafe fn run_chunk(
     let use_tc = !model.wide_q8
         && k >= 8
         && std::env::var("CMF_EMBRYO_CUDA_TC").as_deref() != Ok("0");
+    let moe_gemm = std::env::var("CMF_EMBRYO_CUDA_MOE_GEMM").as_deref() != Ok("0");
+    // The chunk's GDN recurrence one warp per column group, the state in
+    // registers (CMF_EMBRYO_CUDA_GDN_WARP=0: one block per head, the state
+    // read and written in device memory every position).
+    let gdn_warp = std::env::var("CMF_EMBRYO_CUDA_GDN_WARP").as_deref() != Ok("0")
+        && model.gdn_dk <= 4 * 32 * 4
+        && model.gdn_dv <= 256;
+    let gdn_step = |li_go: &dyn Fn(cs::CUfunction, (u32, u32, u32), u32) -> Res<()>| -> Res<()> {
+        if gdn_warp {
+            let groups = model.gdn_heads * (model.gdn_dv / 4);
+            li_go(f.gdn_step_w, (groups.div_ceil(4) as u32, 1, 1), 128)?;
+            li_go(f.gdn_out_norm, (model.gdn_heads as u32, 1, k as u32), 64)
+        } else {
+            li_go(f.gdn_step_n, (model.gdn_heads as u32, 1, 1), 128)
+        }
+    };
     let mat_ptr = |off_vals: u32| -> u64 { dm.mats.ptr + (off_vals as u64) * 2 };
 
     unsafe { cu::memcpy_htod_async(b.hidden.ptr, &rows[..k * hidden], c.stream).map_err(derr)? };
-    for li in 0..model.layers {
+    for li in start..model.layers {
         let r = crate::gpu::EMBRYO_META_HEADER + li * 64;
         let kind = model.meta[r];
+        // A run from ready rows (`start` > 0): its first layer makes the
+        // RoPE table and folds no earlier part (`ew_norm`, flags bit 2).
+        let flags = if li == start && start > 0 { flags | 2 } else { flags };
         let params = |chunk: usize| Params {
             position: position as u32,
             max_seq: model.max_seq as u32,
@@ -676,7 +786,7 @@ unsafe fn run_chunk(
                 scatter(b.y_f32.ptr, 5120, nv, z, 0)?; // S_GDN_A
                 scatter(b.y2_f32.ptr, 5632, nv, z, 0)?; // S_GDN_B
                 go(f.gdn_conv, (g32(cdim), 1, 1), 32, params(0))?;
-                go(f.gdn_step_n, (nv as u32, 1, 1), 128, params(0))?;
+                gdn_step(&|func, grid, block| go(func, grid, block, params(0)))?;
                 pack_f16(S_GDN_O_PLANE, vd, z)?;
                 unsafe {
                     c.gemm(true, false, hidden, k, vd, 1.0, mat_ptr(model.meta[r + 29]), vd, b.x_f16.ptr, vd, 0.0, b.y_f32.ptr, hidden, Gemm::Half)?;
@@ -685,7 +795,7 @@ unsafe fn run_chunk(
             } else {
                 go(f.gdn_proj_b, (gw8(cdim + nv * dv + nv), 1, z), 256, params(0))?;
                 go(f.gdn_conv, (g32(cdim), 1, 1), 32, params(0))?;
-                go(f.gdn_step_n, (nv as u32, 1, 1), 128, params(0))?;
+                gdn_step(&|func, grid, block| go(func, grid, block, params(0)))?;
                 go(f.gdn_out, (gw8(hidden), 1, z), 256, params(0))?;
             }
         } else {
@@ -761,7 +871,31 @@ unsafe fn run_chunk(
                 c.gemm(true, false, hidden, k, inter, 1.0, mat_ptr(model.meta[r + 23]), inter, b.x_f16.ptr, inter, 0.0, b.y_f32.ptr, hidden, Gemm::Half)?;
             }
             scatter(b.y_f32.ptr, S_PARTS_PLANE, hidden, z, 0)?;
-            if moe {
+            if moe && moe_gemm {
+                // The routed expert as chunk GEMMs (CMF_EMBRYO_CUDA_MOE_GEMM=0:
+                // the per-row matvecs, which read an expert's matrices once
+                // per row): every expert over every row, the rows of the
+                // others masked to zero before its down GEMM; the four down
+                // GEMMs accumulate, then add onto the shared FFN's output.
+                pack_f16(S_NORM_PLANE, hidden, z)?;
+                for e in 0..model.meta[r + 16] as usize {
+                    let (wg, wu, wd) = (model.meta[r + 32 + e * 3], model.meta[r + 33 + e * 3], model.meta[r + 34 + e * 3]);
+                    unsafe {
+                        c.gemm(true, false, inter, k, hidden, 1.0, mat_ptr(wg), hidden, b.x_f16.ptr, hidden, 0.0, b.y_f32.ptr, inter, Gemm::Half)?;
+                        c.gemm(true, false, inter, k, hidden, 1.0, mat_ptr(wu), hidden, b.x_f16.ptr, hidden, 0.0, b.y2_f32.ptr, inter, Gemm::Half)?;
+                        c.launch_3d(
+                            f.expert_glu_mask_f16,
+                            (g256(k * inter), 1, 1),
+                            256,
+                            0,
+                            kargs!(b.y_f32.ptr, b.y2_f32.ptr, b.scratch.ptr, b.g_f16.ptr, inter as u32, k as u32, STRIDE as u32, e as u32),
+                        )?;
+                        let beta = if e == 0 { 0.0 } else { 1.0 };
+                        c.gemm(true, false, hidden, k, inter, 1.0, mat_ptr(wd), inter, b.g_f16.ptr, inter, beta, b.y3_f32.ptr, hidden, Gemm::Half)?;
+                    }
+                }
+                scatter(b.y3_f32.ptr, S_PARTS_PLANE, hidden, z, 1)?;
+            } else if moe {
                 go(f.ffn_up_exp, (gw8(inter), 1, z), 256, params(0))?;
                 go(f.ffn_down_exp_add, (gw8(hidden), 1, z), 256, params(0))?;
             }
@@ -769,12 +903,197 @@ unsafe fn run_chunk(
             go(f.ffn_up, (gw8(inter * if moe { 2 } else { 1 }), 1, z), 256, params(0))?;
             go(f.ffn_down, (gw8(hidden), 1, z), 256, params(0))?;
         }
+        if stop == Some(li) {
+            // The residual is lazy: this layer's FFN output sits in each
+            // row's S_PARTS until the next layer's input norm folds it into
+            // the hidden. Run that norm (layer li + 1) for the fold alone;
+            // its normalized rows and folds land in scratch, unread.
+            go(f.norm, (1, 1, z), 256, Params { layer: li as u32 + 1, ..params(0) })?;
+            return Ok(());
+        }
         if li + 1 == model.layers {
             go(f.final_norm, (1, 1, 1), 256, params(k - 1))?;
             go(f.head, (model.cluster_count as u32, 1, 1), 256, params(k - 1))?;
         }
     }
     Ok(())
+}
+
+/// The state and anchor KV bytes a sequence of `model` holds.
+fn seq_bytes(model: &crate::gpu::EmbryoGraphModel) -> (usize, usize) {
+    ((model.state_layers * model.state_stride).max(1) * 4, (model.kv_layers * model.kv_stride).max(1) * 4)
+}
+
+/// Park the router probe's sequence `kv_id` of `model` — its buffers, as
+/// they stand — for the lane that serves the probed request; no copy. The
+/// ticket and the sequence's next position come back; the previously
+/// parked sequence is freed. None = no initialized sequence there.
+pub fn park_embryo_graph_seq(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64) -> Option<(u64, usize)> {
+    static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let c = ctx()?;
+    c.current().ok()?;
+    let _st = c.st.lock().unwrap();
+    let mut g = STATE.lock().ok()?;
+    let s = g.as_mut()?;
+    s.parked = None;
+    let key = (model.id, kv_id);
+    if !s.seqs.get(&key).is_some_and(|q| q.initialized) {
+        return None;
+    }
+    let mut q = s.seqs.remove(&key).expect("checked above");
+    // a decode graph captured on this sequence names its owner's buffers
+    q.graph = None;
+    let (t, n) = (TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed), q.next_position);
+    s.parked = Some((t, q));
+    Some((t, n))
+}
+
+/// Make the parked probe sequence `ticket` (layers `0..from` over
+/// positions `0..n`, every later layer cold) sequence `kv_id` of `model`
+/// and run `rows` — those positions' hiddens after layer `from - 1` —
+/// through layers `from..` in the prompt prefill's chunks: the sequence
+/// then stands at `n` as if the whole stack had prefilled it. No copy of
+/// the state. False = refused or failed (the sequence is dropped: the
+/// caller starts fresh).
+pub fn adopt_embryo_graph_rows(
+    model: &Arc<crate::gpu::EmbryoGraphModel>,
+    kv_id: u64,
+    ticket: u64,
+    rows: &[f32],
+    n: usize,
+    from: usize,
+) -> bool {
+    // `fits` judges one call's rows (at most EMBRYO_CHUNK_MAX); the rows
+    // below go through in chunks of CHUNK_POS.
+    let k = n.min(crate::gpu::EMBRYO_CHUNK_MAX);
+    if n == 0 || from == 0 || from >= model.layers || rows.len() != n * model.hidden || !chunk_fits(model) || !fits(model, k * model.hidden, k) {
+        return false;
+    }
+    if !matches!(std::env::var("CMF_EMBRYO_RESIDENT").as_deref(), Ok("parallel") | Ok("1")) {
+        return false;
+    }
+    let Some(c) = ctx() else { return false };
+    if c.current().is_err() {
+        return false;
+    }
+    let _st = c.st.lock().unwrap();
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(EwState::default);
+    let (sb, kb) = seq_bytes(model);
+    let q = match s.parked.take() {
+        Some((t, q)) if t == ticket && q.initialized && q.next_position == n && q.state.bytes == sb && q.kv.bytes == kb => q,
+        other => {
+            s.parked = other.filter(|(t, _)| *t != ticket);
+            return false;
+        }
+    };
+    let f = match funcs(c, s, model.wide_q8) {
+        Ok(f) => f,
+        Err(e) => {
+            decline("embryo wide", &e);
+            return false;
+        }
+    };
+    let key = (model.id, kv_id);
+    s.seqs.insert(key, q);
+    let ran = (|| -> Res<()> {
+        // the packed model (the sequence is there)
+        ensure_seq(c, s, model, kv_id)?;
+        let dm = &s.models[&model.id];
+        let q = s.seqs.get_mut(&key).expect("inserted above");
+        q.initialized = false;
+        let (hidden, eps, flags) = (model.hidden, f32::from_bits(model.meta.get(19).copied().unwrap_or(0)), model.norm_gemma as u32);
+        let gate = std::env::var("CMF_EMBRYO_HEAD_GATE").ok().and_then(|v| v.parse().ok()).unwrap_or(-9.21f32);
+        let mut done = 0;
+        while done < n {
+            let k = (n - done).min(CHUNK_POS);
+            unsafe {
+                run_chunk(c, &f, dm, q, &mut s.chunk, model, &rows[done * hidden..(done + k) * hidden], k, done, eps, flags, gate, None, from)?;
+            }
+            done += k;
+        }
+        c.sync()
+    })();
+    match ran {
+        Ok(()) => {
+            let q = s.seqs.get_mut(&key).expect("inserted above");
+            q.initialized = true;
+            q.next_position = n;
+            true
+        }
+        Err(e) => {
+            let _ = c.sync();
+            decline("embryo adopt", &e);
+            s.seqs.remove(&key);
+            false
+        }
+    }
+}
+
+/// Copy sequence `kv_id` of `model` as it stands (the router probe at the
+/// end of its φ input's head) into the head slot, on the device: a later
+/// probe with the same head starts from it ([`restore_embryo_graph_head`])
+/// instead of walking the head again. False = nothing kept.
+pub fn keep_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64) -> bool {
+    let Some(c) = ctx() else { return false };
+    if c.current().is_err() {
+        return false;
+    }
+    let _st = c.st.lock().unwrap();
+    let mut g = STATE.lock().unwrap();
+    let Some(s) = g.as_mut() else { return false };
+    let Some((sb, kb)) = s.seqs.get(&(model.id, kv_id)).filter(|q| q.initialized).map(|q| (q.state.bytes, q.kv.bytes)) else {
+        s.head = None;
+        return false;
+    };
+    if !s.head.as_ref().is_some_and(|h| h.state.bytes == sb && h.kv.bytes == kb) {
+        s.head = None;
+        let (Ok(state), Ok(kv)) = (Buf::direct(sb), Buf::direct(kb)) else { return false };
+        s.head = Some(HeadCopy { model: model.id, state, kv, n: 0 });
+    }
+    let q = &s.seqs[&(model.id, kv_id)];
+    let h = s.head.as_mut().expect("made above");
+    let ok = unsafe {
+        cs::cuMemcpyDtoDAsync_v2(h.state.ptr, q.state.ptr, sb, c.stream).result().is_ok()
+            && cs::cuMemcpyDtoDAsync_v2(h.kv.ptr, q.kv.ptr, kb, c.stream).result().is_ok()
+    };
+    (h.model, h.n) = (model.id, q.next_position);
+    if !ok {
+        s.head = None;
+    }
+    ok
+}
+
+/// Start sequence `kv_id` of `model` from the kept head (a device copy):
+/// it then stands at the head's end, whose position comes back. None =
+/// no head of this model kept (the sequence is untouched).
+pub fn restore_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64) -> Option<usize> {
+    let c = ctx()?;
+    c.current().ok()?;
+    let _st = c.st.lock().unwrap();
+    let mut g = STATE.lock().unwrap();
+    let s = g.get_or_insert_with(EwState::default);
+    if !s.head.as_ref().is_some_and(|h| h.model == model.id) {
+        return None;
+    }
+    ensure_seq(c, s, model, kv_id).ok()?;
+    let h = s.head.as_ref().expect("checked above");
+    let q = s.seqs.get_mut(&(model.id, kv_id)).expect("made by ensure_seq");
+    if q.state.bytes != h.state.bytes || q.kv.bytes != h.kv.bytes {
+        return None;
+    }
+    let ok = unsafe {
+        cs::cuMemcpyDtoDAsync_v2(q.state.ptr, h.state.ptr, h.state.bytes, c.stream).result().is_ok()
+            && cs::cuMemcpyDtoDAsync_v2(q.kv.ptr, h.kv.ptr, h.kv.bytes, c.stream).result().is_ok()
+    };
+    if !ok {
+        q.initialized = false;
+        q.next_position = 0;
+        return None;
+    }
+    q.initialized = true;
+    q.next_position = h.n;
+    Some(h.n)
 }
 
 pub fn embryo_device_state_bytes(kv_id: u64) -> Option<(u64, u64)> {

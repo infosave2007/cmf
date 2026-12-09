@@ -546,6 +546,39 @@ entry (4-aligned):
 生产配方、recon-argmin 路由、仅追加 + 压实、
 软混合）；claim 16 由测量满足（运行时任务 PPL −24.9%）。
 
+### 9.2 任务记录与系统轮（路由 v2）
+
+路由 v2 与 v2 记录的完整规范（`ROUTER_V2`、`SKILLS_V2`：`backbone_gated`
+决策、校准、门、`expert_append`、`lookup`）写在俄文版 §9.4–9.5。这里有两个
+附加字段，服务于在冻结核心之上训练的任务。
+
+**`router.phi.system`** `{prefix_ids, join_ids, max_tokens}`：φ 也读取请求的
+系统轮，调用工具的客户端在那里列出它的工具。系统文本 s 非空时，φ 的输入为
+`prefix_ids ++ head(encode_plain(s), max_tokens) ++ join_ids ++
+encode_plain(q) ++ suffix_ids`（`prefix_ids` 是模板的系统开头，`join_ids` 是
+系统轮的结尾加用户开头），池化范围从 s 的第一个 id 到 q 的最后一个 id。没有
+系统轮的请求保持只含用户文本的输入。`serve` 以这种方式路由
+`/v1/chat/completions`（首条为系统消息时）和 `/v1/completions`（cmf-im-v1
+模板中的系统轮加用户轮）；`route-eval` 的一行可以带 `"system"`，因此门测量
+的正是服务器看到的输入。旧读取器忽略该字段，只按用户文本路由。
+
+**`kind: "proj_replace"`**：记录在其层中替换 token 混合器的投影
+（`linear_attn.in_proj_{qkv,z,a,b}`、`linear_attn.out_proj`、
+`self_attn.{q,k,v,o}_proj`）以及任何 `mlp.*` 张量（共享 FFN、MoE 专家）。
+嵌入、归一化、卷积、衰减参数、sinks、输出头和 MoE 描述符保持主干的。被替换的
+混合器会改变序列状态本身，因此技能只在序列开始时启用
+（`state_effect.switch = "sequence_start"`），并在服务器上运行于自己的通道。路由不变式
+`phi.layer < min(layers)` 不适用于这种记录：整条记录都在自己的通道上运行，φ 在纯主干上计算。
+Embryo 用 `cortiq-embryo sft --train-only @proj` 训练它（冻结范围每一步都会
+恢复，保存前逐位核对），再用 `cortiq-embryo skill-bake --task-ckpt T` 打包；
+核心若有变动，打包器拒绝。在 `q8_2f` 主干上，每个被替换的张量保持其主干条目
+的 dtype，q8 矩阵就是任务自身的 `q8_2f` 导出，因此该通道与那份导出逐字节相同。
+
+记录以 `quarantine` 状态写入。`cortiq skill-gate FILE --id ID --gate G
+--status active`（G 为带 `"status": "measured"` 的 `route-eval` 摘要）通过只
+追加头部的方式启用它，并记录一条 lineage 事件；之后 `serve` 无需
+`--route-include-quarantine` 即可路由到它。
+
 ## 10. 分片 —— 一个模型分为 N 个文件
 
 命名：`{base}-{no:05}-of-{count:05}.cmf`（在精神上与

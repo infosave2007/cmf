@@ -332,6 +332,9 @@ impl CmfModel {
                     record.state_effect =
                         Some(ffn_replace_state_effect(&header.arch, &record.layers));
                 }
+                Some(skill_kind::PROJ_REPLACE) => {
+                    record.state_effect = Some(crate::knowledge::proj_replace_state_effect(&record.layers));
+                }
                 Some(skill_kind::EXPERT_APPEND) => {
                     record.state_effect = Some(expert_append_state_effect(&record.layers));
                 }

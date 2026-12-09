@@ -673,6 +673,46 @@ production recipes, recon-argmin routing, append-only + compaction,
 soft-blend); claim 16 met by measurement (−24.9% task-PPL in the
 runtime).
 
+### 9.2 Task records and the system turn (router v2)
+
+The full router v2 and v2 record specification (`ROUTER_V2`, `SKILLS_V2`:
+the `backbone_gated` decision, calibration, gates, `expert_append`,
+`lookup`) is written in the Russian edition, §9.4–9.5. Two additive
+fields serve a task trained over a frozen core.
+
+**`router.phi.system`** `{prefix_ids, join_ids, max_tokens}`: φ also
+reads the request's system turn, where a tool-calling client lists its
+tools. With a non-empty system text s the φ input is
+`prefix_ids ++ head(encode_plain(s), max_tokens) ++ join_ids ++
+encode_plain(q) ++ suffix_ids` (`prefix_ids` = the template's system
+opener, `join_ids` = the end of the system turn and the user opener),
+pooled from the first id of s to the last id of q. A request without a
+system turn keeps the user-only input. `serve` routes
+`/v1/chat/completions` (a leading system message) and `/v1/completions`
+(system + user in the cmf-im-v1 template) this way; a `route-eval` row
+may carry `"system"`, so a gate measures the input the server sees. Old
+readers ignore the field and route on the user text.
+
+**`kind: "proj_replace"`**: the record replaces, in its layers, the
+token mixer projections (`linear_attn.in_proj_{qkv,z,a,b}`,
+`linear_attn.out_proj`, `self_attn.{q,k,v,o}_proj`) and any `mlp.*`
+tensor (shared FFN, MoE experts). Embeddings, norms, convolution, decay
+parameters, sinks, the head and the MoE descriptors stay the trunk's. A
+replaced mixer changes the sequence state, so the skill starts only with
+a sequence (`state_effect.switch = "sequence_start"`) and runs on its own
+server lane. The router invariant `phi.layer < min(layers)` does not apply
+to it: the whole record runs on its lane and φ is read on the plain trunk. Embryo makes one with `cortiq-embryo sft --train-only @proj`
+(the frozen ranges restored every step and bit-checked before a save),
+then `cortiq-embryo skill-bake --task-ckpt T`, which refuses a checkpoint
+whose core moved. On a `q8_2f` trunk every replaced tensor keeps its trunk
+entry's dtype and the q8 matrices are the task's own `q8_2f` export, so
+the lane is that export byte for byte.
+
+A record is written in `quarantine`. `cortiq skill-gate FILE --id ID
+--gate G --status active` (G = a `route-eval` summary with `"status":
+"measured"`) activates it by a header-only tail append with a lineage
+event; `serve` then routes to it without `--route-include-quarantine`.
+
 ## 10. Sharding — a model in N files
 
 Naming: `{base}-{no:05}-of-{count:05}.cmf` (spiritually compatible with

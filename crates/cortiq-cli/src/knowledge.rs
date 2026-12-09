@@ -331,12 +331,15 @@ pub fn warn_phi_backend(model: &CmfModel, tool: &str) -> Option<String> {
 
 pub struct EvalRow {
     pub prompt: String,
+    /// The request's system turn, when the set carries one: a router that
+    /// reads the system turn (`phi.system`) decides on it as serve does.
+    pub system: Option<String>,
     pub lang: String,
     pub src: String,
 }
 
-/// JSONL `{"prompt", "lang"?, "src"?, …}` per line (the probe-utility
-/// shape; other keys ignored).
+/// JSONL `{"prompt", "system"?, "lang"?, "src"?, …}` per line (the
+/// probe-utility shape; other keys ignored).
 pub fn parse_eval_jsonl(text: &str) -> anyhow::Result<Vec<EvalRow>> {
     let mut rows = Vec::new();
     for (ln, line) in text.lines().enumerate() {
@@ -352,6 +355,7 @@ pub fn parse_eval_jsonl(text: &str) -> anyhow::Result<Vec<EvalRow>> {
         let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("?").to_string();
         rows.push(EvalRow {
             prompt: prompt.to_string(),
+            system: v.get("system").and_then(|x| x.as_str()).map(str::to_string),
             lang: s("lang"),
             src: s("src"),
         });
@@ -651,7 +655,9 @@ pub fn cmd_route_eval(a: RouteEvalArgs<'_>) -> anyhow::Result<()> {
     let mut decisions = Vec::with_capacity(rows.len());
     let mut decided_by = Vec::with_capacity(rows.len());
     for row in rows {
-        let d = router::route_request_keyed(&model, &mut probe, &row.prompt, opts);
+        // serve's decision: a router that reads the system turn gets the row's
+        // (route_request_system falls back to route_request_keyed otherwise)
+        let d = router::route_request_system(&model, &mut probe, row.system.as_deref(), &row.prompt, opts);
         let (d, by) = if key_first_step {
             let (dk, outcome) = lookup::resolve_lookup_gated(
                 &tables,
@@ -683,6 +689,15 @@ pub fn cmd_route_eval(a: RouteEvalArgs<'_>) -> anyhow::Result<()> {
     summary["router_only"] = serde_json::json!(a.router_only);
     summary["model"] = serde_json::json!(a.model);
     summary["router_v2"] = serde_json::json!(router::is_router_v2(&model));
+    let reads_system = model.header.router.as_ref().is_some_and(|p| p.phi.system.is_some());
+    summary["reads_system"] = serde_json::json!(reads_system);
+    summary["rows_with_system"] = serde_json::json!(decisions.iter().filter(|(r, _)| r.system.is_some()).count());
+    if reads_system && summary["rows_with_system"] == 0 {
+        eprintln!(
+            "route-eval: the router reads the system turn and no row carries one (\"system\") — \
+             every decision is the one serve makes for a request without a system message"
+        );
+    }
     summary["phi_backend"] = serde_json::json!(phi_backend_label());
     summary["phi_backend_fitted"] = serde_json::json!(fitted_backend);
     summary["include_quarantine"] = serde_json::json!(a.include_quarantine);
@@ -1713,6 +1728,7 @@ mod tests {
     fn row(lang: &str, src: &str) -> EvalRow {
         EvalRow {
             prompt: "x".into(),
+            system: None,
             lang: lang.into(),
             src: src.into(),
         }

@@ -353,6 +353,13 @@ enum Sub {
         /// needed for the first record over a genome and with --refit-base
         #[arg(long)]
         general_prompts: Option<PathBuf>,
+        /// v2: a task trained elsewhere from --ckpt with its core frozen
+        /// (`sft --train-only @proj`): no mask, no polish — the record is
+        /// every mixer projection / FFN / expert tensor the task changed
+        /// (`proj_replace`, its own lane), routed by router v2 as usual.
+        /// Every other trunk tensor must be bit-identical to --ckpt's.
+        #[arg(long)]
+        task_ckpt: Option<PathBuf>,
         /// v2: refit the backbone descriptor from --general-prompts although
         /// --base already routes (every active skill is then re-gated)
         #[arg(long)]
@@ -366,6 +373,11 @@ enum Sub {
         /// v2: longest canonical φ input in tokens (longer prompts skipped)
         #[arg(long, default_value_t = 512)]
         phi_max_len: usize,
+        /// v2: φ also reads the system text of a class prompt (JSONL field
+        /// "system"), its first N tokens; the server then routes a chat on its
+        /// leading system turn + last user message (0 = user message only)
+        #[arg(long, default_value_t = 0)]
+        phi_system_max: usize,
         /// v2: a skill must beat the backbone by this much in unit error
         /// (default: the margin of --base's router, 0 for the first record)
         #[arg(long)]
@@ -821,6 +833,44 @@ enum Sub {
         /// Cosine LR decay final multiplier at `steps` (1.0 = constant LR).
         #[arg(long, default_value_t = 1.0)]
         cosine_min_ratio: f32,
+        /// Train only the tensors whose trainer names start with one of these
+        /// prefixes (e.g. `layers.3.attn.q,layers.3.ffn.`); every other tensor
+        /// is restored to the input checkpoint after each optimizer step, so
+        /// it leaves the stage bit-identical (a task's own parameters over a
+        /// frozen core: FCD / DTG-MA isolation). `@proj` = every tensor a
+        /// `proj_replace` record may carry (mixer projections, FFN, experts).
+        #[arg(long, value_delimiter = ',')]
+        train_only: Vec<String>,
+        /// FCD — Frozen Core Decomposition (O. Kirichenko, Zenodo 18006952)
+        /// over the frozen checkpoint, `RANK,K`: every target projection
+        /// trains as W0 + U·(S ×₃ v_t)·V and nothing of the checkpoint itself
+        /// moves. Task 0 trains the core (U, S, V) and v_0; a later task
+        /// (`--fcd-task`, with `--fcd-in`) trains only its own v_t, orthogonal
+        /// to the earlier ones (separation loss `--fcd-sep`). The output
+        /// checkpoint holds the materialised W_t (for `skill-bake
+        /// --task-ckpt`); the factors go to `--fcd-out`. Needs
+        /// --fresh-moments (the checkpoint's own optimizer is not used).
+        #[arg(long)]
+        fcd: Option<String>,
+        /// FCD factor file to continue from (same task) or to add a task to
+        #[arg(long)]
+        fcd_in: Option<PathBuf>,
+        /// FCD factor file written after the stage
+        #[arg(long)]
+        fcd_out: Option<PathBuf>,
+        /// FCD task trained by this stage (0 trains the core too)
+        #[arg(long, default_value_t = 0)]
+        fcd_task: usize,
+        /// Adam learning rate of the FCD factors (cosine as --lr)
+        #[arg(long, default_value_t = 2e-4)]
+        fcd_lr: f32,
+        /// separation loss weight λ of a later task's vector
+        #[arg(long, default_value_t = 0.5)]
+        fcd_sep: f32,
+        /// FCD target leaves (default: GDN in_qkv / in_z / o, SWA q / k / v /
+        /// o, shared FFN gate / up / down of every layer)
+        #[arg(long, value_delimiter = ',')]
+        fcd_leaves: Vec<String>,
     },
     /// Synthetic recall probe (MQAR/NIAH-lite) through the trainer forward:
     /// K key→value pairs, real-text filler, one key repeated at distance D.
@@ -1399,10 +1449,12 @@ fn main() {
             sft_manifest,
             phi_prompts,
             general_prompts,
+            task_ckpt,
             refit_base,
             phi_max,
             phi_batch,
             phi_max_len,
+            phi_system_max,
             route_margin,
             target_fpr,
             dropless,
@@ -1437,6 +1489,7 @@ fn main() {
                         lm_dev,
                         phi_prompts: need(phi_prompts, "--phi-prompts"),
                         general_prompts,
+                        task_ckpt,
                     };
                     // cheap header reads for the defaults (the bake re-checks everything)
                     let nl = cortiq_core::format::CmfModel::open(&base)
@@ -1490,6 +1543,7 @@ fn main() {
                         phi_max,
                         phi_batch,
                         phi_max_len,
+                        phi_system_max,
                         rank,
                         route_margin,
                         refit_base,
@@ -1602,7 +1656,7 @@ fn main() {
                     l1, tau, eval_every, batch, seq, phi_layer, phi_len, rank, seed, sft_train,
                     sft_dev, sft_final, lm_train, lm_dev, lm_frac, dev_batches, sft_manifest,
                     phi_prompts, general_prompts, refit_base, phi_max, phi_batch, phi_max_len,
-                    route_margin, target_fpr,
+                    phi_system_max, route_margin, target_fpr,
                 );
                 eprintln!("skill-bake needs a GPU backend: Metal (macOS), --features vulkan or --features cuda");
                 std::process::exit(1);
@@ -2527,6 +2581,14 @@ fn main() {
             skip_eval_before,
             accum,
             cosine_min_ratio,
+            train_only,
+            fcd,
+            fcd_in,
+            fcd_out,
+            fcd_task,
+            fcd_lr,
+            fcd_sep,
+            fcd_leaves,
         } => {
             use cortiq_embryo::model::EmbryoGpu;
             use cortiq_embryo::sft::{SftSampler, SftShard};
@@ -2592,7 +2654,7 @@ fn main() {
                 EmbryoGpu::new(ck.cfg.clone(), bm, seq, &ck.params)
             }
             .expect("native Vulkan adapter/context");
-            if accum > 1 {
+            if accum > 1 || fcd.is_some() {
                 gpu.accum_enable();
             }
             if fresh_moments {
@@ -2612,6 +2674,104 @@ fn main() {
             }
             gpu.set_desc(&ck.extras);
             gpu.desc_updates.set(false);
+            // --train-only: the frozen ranges of the arena and their input
+            // values; restored after every optimizer step (AdamW moments and
+            // weight decay would otherwise move them), checked bit-exact
+            // before the checkpoint is written.
+            let frozen: Vec<(usize, usize)> = if train_only.is_empty() {
+                Vec::new()
+            } else {
+                let mut prefixes: Vec<String> = Vec::new();
+                for p in &train_only {
+                    if p == "@proj" {
+                        for l in 0..ck.cfg.layers {
+                            for leaf in [
+                                "ffn.", "experts.", "attn.q", "attn.k", "attn.v", "attn.o", "gdn.in_qkv",
+                                "gdn.in_z", "gdn.in_a", "gdn.in_b", "gdn.o",
+                            ] {
+                                prefixes.push(format!("layers.{l}.{leaf}"));
+                            }
+                        }
+                    } else {
+                        prefixes.push(p.clone());
+                    }
+                }
+                let hit = |name: &str| {
+                    prefixes.iter().any(|p| {
+                        name == p
+                            || (name.starts_with(p.as_str()) && (p.ends_with('.') || name.as_bytes()[p.len()] == b'.'))
+                    })
+                };
+                let (mut free, mut fixed, mut out) = (0usize, 0usize, Vec::new());
+                for (name, off, len) in &lay.names {
+                    if hit(name) {
+                        free += len;
+                    } else {
+                        fixed += len;
+                        out.push((*off, *len));
+                    }
+                }
+                assert!(free > 0, "--train-only matches no tensor");
+                eprintln!(
+                    "train-only {:?}: {:.2} M params train, {:.2} M frozen (restored every step)",
+                    train_only,
+                    free as f64 / 1e6,
+                    fixed as f64 / 1e6
+                );
+                out
+            };
+            let frozen_base: Vec<f32> = if frozen.is_empty() { Vec::new() } else { ck.params.clone() };
+            let restore_frozen = |gpu: &EmbryoGpu| {
+                if frozen.is_empty() {
+                    return;
+                }
+                let mut p = gpu.p.to_vec();
+                for &(o, n) in &frozen {
+                    p[o..o + n].copy_from_slice(&frozen_base[o..o + n]);
+                }
+                gpu.p.write_from(&p);
+            };
+            // --fcd: the factors, W0 (the checkpoint, never moved) and the
+            // arena image the GPU runs (W0 with every target's W_t)
+            let mut fcd_state = fcd.as_ref().map(|spec| {
+                assert!(train_only.is_empty(), "--fcd and --train-only are exclusive");
+                assert!(fresh_moments, "--fcd needs --fresh-moments (the checkpoint's optimizer is not used)");
+                let (r, k) = spec
+                    .split_once(',')
+                    .and_then(|(a, b)| Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?)))
+                    .expect("--fcd RANK,K");
+                let fo = fcd_out.as_ref().expect("--fcd needs --fcd-out");
+                assert!(!fo.exists(), "refusing to overwrite {}", fo.display());
+                let leaves: Vec<String> = if fcd_leaves.is_empty() {
+                    cortiq_embryo::fcd::DEFAULT_LEAVES.iter().map(|x| x.to_string()).collect()
+                } else {
+                    fcd_leaves.clone()
+                };
+                let tg = cortiq_embryo::fcd::targets(&lay, ck.cfg.hidden, &leaves).expect("FCD targets");
+                let mut f = match &fcd_in {
+                    Some(p) => cortiq_embryo::fcd::Fcd::load(p, &tg).expect("load --fcd-in"),
+                    None => cortiq_embryo::fcd::Fcd::new(tg, r, k, seed),
+                };
+                assert!(f.r == r && f.k == k, "--fcd {r},{k} differs from --fcd-in's {},{}", f.r, f.k);
+                f.select_task(fcd_task, seed).expect("--fcd-task");
+                let tgt_vals: usize = f.targets.iter().map(|t| t.rows * t.cols).sum();
+                eprintln!(
+                    "fcd: rank {r} k {k} over {} projections ({:.1} M genome values, frozen); core {:.2} M ({}); task {} of {}",
+                    f.targets.len(),
+                    tgt_vals as f64 / 1e6,
+                    f.n_core() as f64 / 1e6,
+                    if f.core_trains() { "trains" } else { "frozen" },
+                    f.task,
+                    f.tv.len()
+                );
+                f
+            });
+            let mut fcd_p: Vec<f32> = Vec::new();
+            if let Some(f) = &fcd_state {
+                fcd_p = ck.params.clone();
+                f.materialize(&ck.params, &mut fcd_p, f.task);
+                gpu.p.write_from(&fcd_p);
+            }
             let sft_val_batches = val_batches
                 .max(1)
                 .min((val_sft.records / batch).max(1));
@@ -2680,7 +2840,32 @@ fn main() {
             for si in 0..total_sft_steps {
                 let step_lr = sft_cosine_lr(lr, cosine_min_ratio, si, total_sft_steps);
                 sampler.batch(&train_sft, &replay_shard, &mut tok, &mut tgt);
-                let (loss, gnorm, ms) = if accum == 1 {
+                let (loss, gnorm, ms) = if let Some(f) = fcd_state.as_mut() {
+                    // FCD: the GPU sums ∂L/∂W over the micro-batches, the
+                    // factors step on the host, W_t goes back to the arena
+                    let t0 = std::time::Instant::now();
+                    let micro_rows = bm * seq;
+                    let (mut lsum, mut nsum, mut nlast) = (0.0f64, 0usize, 0usize);
+                    for j in 0..accum {
+                        let lo = j * micro_rows;
+                        let hi = lo + micro_rows;
+                        let (l, n) = gpu.accum_micro(&tok[lo..hi], &tgt[lo..hi], j == 0);
+                        check_dropless(&gpu, gpu.step + 1);
+                        lsum += l as f64 * n as f64;
+                        nsum += n;
+                        if n > 0 {
+                            nlast = n;
+                        }
+                    }
+                    let g = gpu.grads_host();
+                    let gscale = nlast as f32 / nsum.max(1) as f32;
+                    let flr = sft_cosine_lr(fcd_lr, cosine_min_ratio, si, total_sft_steps);
+                    let (gn, _sep) = f.step(&g, gscale, flr, clip, fcd_sep);
+                    f.materialize(&ck.params, &mut fcd_p, f.task);
+                    gpu.p.write_from(&fcd_p);
+                    gpu.step += 1;
+                    ((lsum / nsum.max(1) as f64) as f32, gn, t0.elapsed().as_secs_f64() * 1e3)
+                } else if accum == 1 {
                     let r = gpu.train_step(&tok, &tgt, step_lr, wd, clip);
                     check_dropless(&gpu, gpu.step);
                     r
@@ -2704,6 +2889,7 @@ fn main() {
                     "non-finite Vulkan SFT result at step {}: loss={loss:?} grad_l2={gnorm:?}",
                     gpu.step
                 );
+                restore_frozen(&gpu);
                 eprintln!(
                     "sft_step={} train_response_replay_loss={loss:.6} grad_l2={gnorm:.6} gpu_ms={ms:.3}",
                     gpu.step
@@ -2740,6 +2926,37 @@ fn main() {
             assert!(params.iter().all(|x| x.is_finite()));
             assert!(moments_m.iter().all(|x| x.is_finite()) && moments_v.iter().all(|x| x.is_finite()));
             assert!(desc_refs.iter().all(|(_, x)| x.iter().all(|v| v.is_finite())));
+            for &(o, n) in &frozen {
+                assert!(
+                    params[o..o + n].iter().zip(&frozen_base[o..o + n]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "--train-only: a frozen range [{o}, {}) moved",
+                    o + n
+                );
+            }
+            if !frozen.is_empty() {
+                eprintln!("train-only: every frozen range is bit-identical to the input checkpoint");
+            }
+            if let Some(f) = &fcd_state {
+                // everything outside the FCD targets is the checkpoint's, bit for bit
+                let mut spans: Vec<(usize, usize)> = f.targets.iter().map(|t| (t.off, t.rows * t.cols)).collect();
+                spans.sort_unstable();
+                let mut at = 0usize;
+                for (o, n) in spans.iter().copied().chain(std::iter::once((params.len(), 0))) {
+                    assert!(
+                        params[at..o].iter().zip(&ck.params[at..o]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "--fcd: a value outside the FCD targets moved in [{at}, {o})"
+                    );
+                    at = o + n;
+                }
+                let fo = fcd_out.as_ref().expect("checked above");
+                f.save(fo).expect("write --fcd-out");
+                eprintln!(
+                    "fcd: outside the targets every value is the checkpoint's; factors {} (tasks {}, mean |cos| between task vectors {:.4})",
+                    fo.display(),
+                    f.tv.len(),
+                    f.mean_abs_cos()
+                );
+            }
             save_checkpoint(
                 &out,
                 &ck.cfg,

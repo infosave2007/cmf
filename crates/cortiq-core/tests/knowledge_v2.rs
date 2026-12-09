@@ -312,6 +312,7 @@ fn policy(layer: usize) -> RouterPolicy {
             followup_margin: None,
             prefix_ids: vec![1, 5],
             suffix_ids: vec![2, 1, 6],
+            system: None,
         },
         base: descriptor(layer, 0),
         margin: 0.05,
@@ -735,6 +736,62 @@ fn ffn_replace_state_effect_follows_the_layer_schedule() {
         ffn_replace_state_effect(&a, &[7]).switch,
         state_switch::SEQUENCE_START
     );
+}
+
+/// A `proj_replace` record takes a mixer projection beside the FFN tensors,
+/// starts only with a sequence, and refuses what is no projection; the same
+/// tensor under `ffn_replace` is refused.
+#[test]
+fn proj_replace_takes_mixer_projections_and_starts_with_a_sequence() {
+    use cortiq_core::knowledge::{is_proj_replace_leaf, proj_replace_state_effect};
+    assert!(is_proj_replace_leaf("mlp.experts.2.gate_proj.weight"));
+    assert!(is_proj_replace_leaf("linear_attn.in_proj_qkv.weight"));
+    assert!(is_proj_replace_leaf("self_attn.o_proj.weight"));
+    assert!(!is_proj_replace_leaf("linear_attn.conv1d.weight"));
+    assert!(!is_proj_replace_leaf("input_layernorm.weight"));
+    let e = proj_replace_state_effect(&[7]);
+    assert_eq!((e.first_affected_layer, e.switch.as_str()), (7, state_switch::SEQUENCE_START));
+
+    let dir = tempdir("proj");
+    let f0 = dir.join("f0.cmf");
+    // the trunk of the other tests plus one mixer projection in layer 3
+    let mut trunk = trunk_specs();
+    trunk.push(spec("model.layers.3.self_attn.q_proj.weight", &[H, H], 5.0));
+    trunk.push(spec("model.layers.3.input_layernorm.weight", &[H], 6.0));
+    CmfModel::write(&f0, &genome_header(), &trunk, None, Some(b"{}".as_slice())).unwrap();
+    let record_of = |kind: &str, leaf: &str, shape: &[usize], path: &Path| {
+        let m = CmfModel::open(path).unwrap();
+        let (mut rec, mut ts) = ffn_skill(&m, "gates", &[3]);
+        let name = format!("model.layers.3.{leaf}");
+        let base = m.tensor(&name).unwrap();
+        ts.push(spec(&format!("skill.gates.{name}"), shape, 7.0));
+        rec.overrides.push(SkillOverride { name, base_hash: hex64(base.hash) });
+        rec.kind = Some(kind.into());
+        (rec, ts)
+    };
+    // a mixer projection: taken as proj_replace, sequence_start filled in
+    let f1 = dir.join("f1.cmf");
+    std::fs::copy(&f0, &f1).unwrap();
+    let (rec, ts) = record_of(skill_kind::PROJ_REPLACE, "self_attn.q_proj.weight", &[H, H], &f1);
+    CmfModel::append_skill(&f1, rec, &ts, None, None, None).unwrap();
+    let m1 = CmfModel::open(&f1).unwrap();
+    let r = &m1.header.skills[0];
+    assert_eq!(r.kind.as_deref(), Some(skill_kind::PROJ_REPLACE));
+    assert_eq!(r.state_effect.as_ref().unwrap().switch, state_switch::SEQUENCE_START);
+    assert!(m1.tensor("skill.gates.model.layers.3.self_attn.q_proj.weight").is_some());
+    // the same tensor in an ffn_replace record: refused
+    let f2 = dir.join("f2.cmf");
+    std::fs::copy(&f0, &f2).unwrap();
+    let (rec, ts) = record_of(skill_kind::FFN_REPLACE, "self_attn.q_proj.weight", &[H, H], &f2);
+    let e = CmfModel::append_skill(&f2, rec, &ts, None, None, None).unwrap_err().to_string();
+    assert!(e.contains("is not an FFN tensor"), "{e}");
+    // a norm gain is no projection: refused by proj_replace
+    let f3 = dir.join("f3.cmf");
+    std::fs::copy(&f0, &f3).unwrap();
+    let (rec, ts) = record_of(skill_kind::PROJ_REPLACE, "input_layernorm.weight", &[H], &f3);
+    let e = CmfModel::append_skill(&f3, rec, &ts, None, None, None).unwrap_err().to_string();
+    assert!(e.contains("is not a projection of a layer"), "{e}");
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]

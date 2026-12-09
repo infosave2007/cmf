@@ -22,8 +22,9 @@ pub use format::{
 pub use hash::hash64;
 pub use knowledge::{
     ExecHashes, ExpertAppend, ExpertTensorSpec, GenomeInfo, GenomeParent, LineageEvent, LookupInfo,
-    PhiSpec, RouterPolicy, Segment, SkillBound, SkillOverride, StateEffect, expert_append_base,
-    expert_append_layout, expert_append_state_effect, ffn_replace_state_effect, genome_moe_experts,
+    PhiSpec, PhiSystem, RouterPolicy, Segment, SkillBound, SkillOverride, StateEffect, expert_append_base,
+    expert_append_layout, expert_append_state_effect, ffn_replace_state_effect, genome_moe_experts, is_proj_replace_leaf,
+    proj_replace_state_effect,
     key_hash, lookup_state_effect, lookup_tensor_name, lookup_tensors, moe_layers, normalize_key,
     normalized_key_hash, trunk_expert_rank, trunk_hash, trunk_hash_exec,
     validate_expert_append_values, validate_lookup_values,

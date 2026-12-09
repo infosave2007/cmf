@@ -321,16 +321,27 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// `CMF_ROUTE_PROFILE=1`: stage times of a routed request on stderr.
+fn route_profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_ROUTE_PROFILE").as_deref() == Ok("1"))
+}
+
 /// The router-v2 decision of a request and the lane that runs it
 /// (`None` lane = the backbone slots). Without a router policy, or without
 /// a text to route on, nothing is decided.
+/// A routed request's decision, the lane that runs it (`None` = the
+/// backbone slots) and the φ probe's prefix the lane may start from.
+type Routed = (Option<RouteDecision>, Option<Arc<crate::PipelinePool>>, Option<cortiq_engine::ProbePrefix>);
+
 async fn route_request(
     state: &Arc<AppState>,
     route_text: Option<(String, PromptFrame)>,
+    route_system: Option<String>,
     pre: Option<RouteDecision>,
-) -> Result<(Option<RouteDecision>, Option<Arc<crate::PipelinePool>>), Response> {
+) -> Result<Routed, Response> {
     let Some(router) = state.routing.clone() else {
-        return Ok((None, None));
+        return Ok((None, None, None));
     };
     let decided_here = pre.is_none();
     let outcome = match (pre, route_text) {
@@ -339,7 +350,7 @@ async fn route_request(
         (Some(d), _) => {
             tokio::task::spawn_blocking(move || {
                 let lane = router.lane(&d.target);
-                (d, lane)
+                (d, lane, None)
             })
             .await
         }
@@ -347,22 +358,32 @@ async fn route_request(
             tokio::task::spawn_blocking(move || {
                 // The decision, then the chosen skill's prompt contract
                 // against the frame this request generates in (PHI-1/PHI-2).
-                let d = router.decide_framed(&text, frame);
+                let t0 = std::time::Instant::now();
+                let (d, prefix) = router.decide_framed_system_prefix(route_system.as_deref(), &text, frame);
+                let t1 = t0.elapsed();
                 let lane = router.lane(&d.target);
-                (d, lane)
+                if route_profile() {
+                    eprintln!(
+                        "route-profile: decide {:.1} ms, lane {:.1} ms, probe prefix {}",
+                        t1.as_secs_f64() * 1e3,
+                        (t0.elapsed() - t1).as_secs_f64() * 1e3,
+                        prefix.as_ref().map_or(0, |p| p.len())
+                    );
+                }
+                (d, lane, prefix)
             })
             .await
         }
-        (None, None) => return Ok((None, None)),
+        (None, None) => return Ok((None, None, None)),
     };
     match outcome {
-        Ok((d, Ok(lane))) => {
+        Ok((d, Ok(lane), prefix)) => {
             if decided_here {
                 tracing::info!("{}", d.describe());
             }
-            Ok((Some(d), lane))
+            Ok((Some(d), lane, prefix))
         }
-        Ok((d, Err(e))) => {
+        Ok((d, Err(e), _)) => {
             tracing::error!("{} — lane failed: {e}", d.describe());
             Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, e))
         }
@@ -563,6 +584,7 @@ async fn run_generation(
     sampler_config: SamplerConfig,
     on_token: Option<cortiq_engine::TokenCallback>,
     route_text: Option<(String, PromptFrame)>,
+    route_system: Option<String>,
     pre_decision: Option<RouteDecision>,
 ) -> Result<(GenerateResult, f64, Option<RouteDecision>, streaming::Timings), Response> {
     let started = std::time::Instant::now();
@@ -587,7 +609,7 @@ async fn run_generation(
     } else {
         (None, None)
     };
-    let (decision, lane) = route_request(&state, route_text, pre_decision).await?;
+    let (decision, lane, probe_prefix) = route_request(&state, route_text, route_system, pre_decision).await?;
     let ood_decision = decision.clone();
 
     // Check a pipeline slot out for this generation: up to
@@ -671,7 +693,24 @@ async fn run_generation(
                         p.prompt_mrope = mrope.clone();
                         p.generate_from_embeds(&prompt_ids, rows, max_tokens, mask.as_ref(), on_token)
                     }
-                    None => p.generate_from_ids(&prompt_ids, max_tokens, mask.as_ref(), on_token),
+                    None => {
+                        // The φ probe ran this prompt's head through the
+                        // layers every lane shares: start from there.
+                        if let Some(pp) = probe_prefix.as_ref().filter(|_| mask.is_none()) {
+                            let t0 = std::time::Instant::now();
+                            let took = p.adopt_probe_prefix(pp, &prompt_ids);
+                            if route_profile() {
+                                eprintln!(
+                                    "route-profile: probe prefix {} of {} positions {} ({:.1} ms)",
+                                    pp.len(),
+                                    prompt_ids.len(),
+                                    if took { "adopted" } else { "not adopted" },
+                                    t0.elapsed().as_secs_f64() * 1e3
+                                );
+                            }
+                        }
+                        p.generate_from_ids(&prompt_ids, max_tokens, mask.as_ref(), on_token)
+                    }
                 },
             },
         };
@@ -1266,6 +1305,9 @@ async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatCompletionsRequest>,
 ) -> Response {
+    if route_profile() {
+        eprintln!("route-profile: chat request in");
+    }
     if req.messages.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "messages must not be empty");
     }
@@ -1353,6 +1395,18 @@ async fn chat_completions(
         None => Vec::new(),
     };
     let route_text = user_turns.first().map(|t| (t.clone(), chat_frame));
+    // `router.phi.system`: φ also reads the leading system turn.
+    let route_system: Option<String> = state.routing.as_ref().and_then(|_| {
+        crate::route::leading_system_text(req.messages.iter().map(|m| {
+            (
+                m.role.as_str(),
+                m.content
+                    .as_ref()
+                    .map(MessageContent::text)
+                    .unwrap_or_default(),
+            )
+        }))
+    });
     let request_id = format!("cmf-{}", uuid::Uuid::new_v4());
     let created = chrono::Utc::now().timestamp() as u64;
     // The lookup pre-pass (spec §9.5.2): on a file with a lookup record the
@@ -2043,6 +2097,7 @@ async fn chat_completions(
                 sampler_config,
                 Some(callback),
                 route_text,
+                route_system,
                 pre_decision,
             )
             .await;
@@ -2214,6 +2269,7 @@ async fn chat_completions(
             sampler_config,
             None,
             route_text,
+            route_system,
             pre_decision,
         )
         .await
@@ -2771,13 +2827,17 @@ async fn completions(
     let (_, request_mask) = state.runtime.active_selection().await;
     // Router v2 on /v1/completions: only a prompt that is exactly one
     // cmf-im-v1 user turn routes (on that turn's text; the lane generates
-    // from the very same prompt, whose frame is the skill's contract).
-    // Raw text or a client-rendered transcript runs the backbone — no φ
-    // over a whole history on every turn, no skill outside its contract
-    // (R5/PHI-2).
-    let route_text = state.routing.as_ref().and_then(|_| {
-        crate::route::completions_route_text(&req.prompt).map(|q| (q, PromptFrame::CmfImV1))
-    });
+    // from the very same prompt, whose frame is the skill's contract) —
+    // or, under `router.phi.system`, one system turn + one user turn (φ on
+    // both, as the chat route). Raw text or a client-rendered transcript
+    // runs the backbone — no φ over a whole history on every turn, no
+    // skill outside its contract (R5/PHI-2).
+    let routed = state
+        .routing
+        .as_ref()
+        .and_then(|r| crate::route::completions_route_text(&req.prompt, r.reads_system()));
+    let route_system: Option<String> = routed.as_ref().and_then(|(s, _)| s.clone());
+    let route_text = routed.map(|(_, q)| (q, PromptFrame::CmfImV1));
     let not_routed = (state.routing.is_some() && route_text.is_none()).then(|| {
         RouteDecision::forced(
             cortiq_engine::router::RouteTarget::Backbone,
@@ -2823,9 +2883,11 @@ async fn completions(
                 }
                 LookupOutcome::Context(a) => {
                     if let Some((q, _)) = &route_text {
-                        prompt = cortiq_engine::router::render_cmf_im_v1(
-                            &cortiq_engine::lookup::context_prompt(&a.card, q),
-                        );
+                        let user = cortiq_engine::lookup::context_prompt(&a.card, q);
+                        prompt = match &route_system {
+                            Some(sys) => cortiq_engine::router::render_cmf_im_v1_system(sys, &user),
+                            None => cortiq_engine::router::render_cmf_im_v1(&user),
+                        };
                     }
                 }
                 _ => {}
@@ -2852,6 +2914,7 @@ async fn completions(
         sampler_config.clone(),
         None,
         route_text,
+        route_system,
         pre_decision,
     )
     .await
@@ -2886,6 +2949,7 @@ async fn completions(
                 max_new,
                 request_mask.clone(),
                 sampler_config.clone(),
+                None,
                 None,
                 None,
                 None,

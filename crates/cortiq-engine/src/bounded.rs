@@ -347,6 +347,24 @@ impl BoundedState {
             + std::mem::size_of::<u64>()
     }
 
+    /// Take `src`'s sequence (ring, counter, rollback rows) into this
+    /// record's own buffers — the allocation stays, so a device view of it
+    /// stays valid. False (nothing written) when the shapes differ.
+    pub fn copy_from(&mut self, src: &BoundedState) -> bool {
+        if (self.window, self.num_kv_heads, self.head_dim) != (src.window, src.num_kv_heads, src.head_dim)
+            || self.ring_k.len() != src.ring_k.len()
+            || self.undo_k.len() != src.undo_k.len()
+        {
+            return false;
+        }
+        self.ring_k.copy_from_slice(&src.ring_k);
+        self.ring_v.copy_from_slice(&src.ring_v);
+        self.undo_k.copy_from_slice(&src.undo_k);
+        self.undo_v.copy_from_slice(&src.undo_v);
+        (self.seen, self.undo_len, self.undo_head) = (src.seen, src.undo_len, src.undo_head);
+        true
+    }
+
     /// Zero the record (fresh sequence). Capacity never changes.
     pub fn clear(&mut self) {
         self.ring_k.fill(0.0);

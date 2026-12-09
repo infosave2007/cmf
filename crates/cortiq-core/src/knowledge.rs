@@ -62,8 +62,17 @@ pub mod skill_kind {
     /// are untouched), O(1) per query. Layout and rules:
     /// [`super::LookupInfo`], [`super::lookup_leaf`].
     pub const LOOKUP: &str = "lookup";
+    /// Full-shape replacement of PROJECTION tensors of some layers: the
+    /// FFN's (`mlp.*`, as `ffn_replace`) and the mixer's — a GDN's
+    /// in-projections and out_proj, an attention's q / k / v / o. A skill
+    /// that gates every projection (DTG-MA row gates) is such a record.
+    /// A replaced mixer computes another sequence state, so the record is
+    /// never switched mid-sequence: its `state_effect.switch` is
+    /// `sequence_start`, a request runs wholly on the skill's own lane.
+    /// Rules: [`super::is_proj_replace_leaf`].
+    pub const PROJ_REPLACE: &str = "proj_replace";
     /// Kinds this reader implements.
-    pub const IMPLEMENTED: &[&str] = &[FFN_REPLACE, EXPERT_APPEND, LOOKUP];
+    pub const IMPLEMENTED: &[&str] = &[FFN_REPLACE, PROJ_REPLACE, EXPERT_APPEND, LOOKUP];
     /// Kinds that are named (so files can be planned against them) but
     /// REFUSED until a reader implements them: `anchor_sinks`, `mask_only`,
     /// `fcd_vector` (FCD-JMLR Tucker v_t / P1 cl.7).
@@ -253,6 +262,37 @@ pub fn ffn_replace_state_effect(arch: &ModelArch, layers: &[usize]) -> StateEffe
             state_switch::TRANSPARENT
         }
         .into(),
+        state_bytes_added: 0,
+    }
+}
+
+/// The mixer projections a `proj_replace` record may replace besides the
+/// FFN tensors (`mlp.*`): the part of a tensor name after
+/// `model.layers.{l}.`.
+pub const PROJ_REPLACE_MIXER_LEAVES: &[&str] = &[
+    "linear_attn.in_proj_qkv.weight",
+    "linear_attn.in_proj_z.weight",
+    "linear_attn.in_proj_a.weight",
+    "linear_attn.in_proj_b.weight",
+    "linear_attn.out_proj.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.o_proj.weight",
+];
+
+/// May a `proj_replace` record replace `model.layers.{l}.{leaf}`?
+pub fn is_proj_replace_leaf(leaf: &str) -> bool {
+    leaf.starts_with("mlp.") || PROJ_REPLACE_MIXER_LEAVES.contains(&leaf)
+}
+
+/// The state effect of a `proj_replace` record over `layers`: a replaced
+/// mixer changes the sequence state itself, so the skill starts only with
+/// a sequence, whatever the layer schedule.
+pub fn proj_replace_state_effect(layers: &[usize]) -> StateEffect {
+    StateEffect {
+        first_affected_layer: layers.iter().copied().min().unwrap_or(0),
+        switch: state_switch::SEQUENCE_START.into(),
         state_bytes_added: 0,
     }
 }
@@ -1284,6 +1324,24 @@ pub struct PhiSpec {
     pub prefix_ids: Vec<u32>,
     #[serde(default)]
     pub suffix_ids: Vec<u32>,
+    /// φ also reads the request's system text (where a tool-calling client
+    /// lists its tools). Without it φ reads the user message only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<PhiSystem>,
+}
+
+/// `router.phi.system`: with a non-empty system text s, the φ input is
+/// `prefix_ids ++ head(encode(s), max_tokens) ++ join_ids ++ encode(q) ++
+/// phi.suffix_ids` and the pooled span runs from the first id of s to the
+/// last id of q. A request without a system text keeps the user-only input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PhiSystem {
+    /// `encode("<|im_start|>system\n")`
+    pub prefix_ids: Vec<u32>,
+    /// `encode("<|im_end|>\n<|im_start|>user\n")`
+    pub join_ids: Vec<u32>,
+    /// ids of the system text read (its head)
+    pub max_tokens: usize,
 }
 
 // ───────────────────────── trunk hash ─────────────────────────
@@ -1851,7 +1909,8 @@ fn validate_skill_v2(
     match kind {
         skill_kind::EXPERT_APPEND => validate_expert_append(header, at, s, tensors, by_name),
         skill_kind::LOOKUP => validate_lookup(s, tensors, by_name),
-        _ => validate_ffn_replace(header, s, tensors, by_name),
+        skill_kind::PROJ_REPLACE => validate_replace(header, s, tensors, by_name, true),
+        _ => validate_replace(header, s, tensors, by_name, false),
     }
 }
 
@@ -2092,22 +2151,29 @@ fn validate_expert_append(
 }
 
 /// `ffn_replace`: tensors ⇔ overrides, same shape as the trunk entry.
-fn validate_ffn_replace(
+/// `ffn_replace` and, with `proj`, `proj_replace`: every tensor under
+/// `skill.{id}.` replaces a trunk tensor of the same shape that the kind
+/// may replace (FFN tensors; with `proj` the mixer projections too), each
+/// with its override entry, the layers as declared, the state effect no
+/// more permissive than the kind allows.
+fn validate_replace(
     header: &CmfHeader,
     s: &SkillRecord,
     tensors: &[TensorEntry],
     by_name: &HashMap<&str, &TensorEntry>,
+    proj: bool,
 ) -> Result<(), CmfError> {
     let id = &s.id;
+    let kind = if proj { skill_kind::PROJ_REPLACE } else { skill_kind::FFN_REPLACE };
     let g = header.genome.as_ref().expect("checked by the caller");
     if s.experts.is_some() {
         return Err(perr(format!(
-            "skill '{id}': `experts` belongs to an expert_append record, not to ffn_replace"
+            "skill '{id}': `experts` belongs to an expert_append record, not to {kind}"
         )));
     }
     if s.lookup.is_some() {
         return Err(perr(format!(
-            "skill '{id}': `lookup` belongs to a lookup record, not to ffn_replace"
+            "skill '{id}': `lookup` belongs to a lookup record, not to {kind}"
         )));
     }
     let prefix = format!("skill.{id}.");
@@ -2131,13 +2197,19 @@ fn validate_ffn_replace(
                 t.name
             )));
         };
-        let li =
-            layer_of(x).filter(|&l| x[format!("model.layers.{l}.").len()..].starts_with("mlp."));
+        let li = layer_of(x).filter(|&l| {
+            let leaf = &x[format!("model.layers.{l}.").len()..];
+            if proj { is_proj_replace_leaf(leaf) } else { leaf.starts_with("mlp.") }
+        });
         let Some(li) = li else {
-            return Err(perr(format!(
-                "skill '{id}': ffn_replace tensor '{}' is not an FFN tensor (model.layers.N.mlp.*)",
-                t.name
-            )));
+            return Err(perr(if proj {
+                format!(
+                    "skill '{id}': proj_replace tensor '{}' is not a projection of a layer (model.layers.N.mlp.* or one of {PROJ_REPLACE_MIXER_LEAVES:?})",
+                    t.name
+                )
+            } else {
+                format!("skill '{id}': ffn_replace tensor '{}' is not an FFN tensor (model.layers.N.mlp.*)", t.name)
+            }));
         };
         if li >= header.arch.num_layers {
             return Err(perr(format!(
@@ -2184,9 +2256,7 @@ fn validate_ffn_replace(
         }
     }
     if n_tensors == 0 {
-        return Err(perr(format!(
-            "skill '{id}': ffn_replace record carries no tensors"
-        )));
+        return Err(perr(format!("skill '{id}': {kind} record carries no tensors")));
     }
     let declared: BTreeSet<usize> = s.layers.iter().copied().collect();
     if declared != layers_named || declared.len() != s.layers.len() {
@@ -2214,7 +2284,7 @@ fn validate_ffn_replace(
             state_switch::ALL
         )));
     };
-    let computed = ffn_replace_state_effect(&header.arch, &s.layers);
+    let computed = if proj { proj_replace_state_effect(&s.layers) } else { ffn_replace_state_effect(&header.arch, &s.layers) };
     if claimed < rank(&computed.switch).unwrap() {
         return Err(perr(format!(
             "skill '{id}': state_effect.switch '{}' is more permissive than the layer schedule \
@@ -2297,7 +2367,11 @@ fn validate_router(header: &CmfHeader, r: &RouterPolicy) -> Result<(), CmfError>
     for s in header.skills.iter().filter(|s| s.is_v2()) {
         if let Some(sel) = &s.selection {
             check_desc(&format!("skill '{}'", s.id), sel)?;
-            if let Some(&lmin) = s.layers.iter().min() {
+            // A `proj_replace` record runs wholly on its own lane and φ is
+            // read from a plain backbone pipeline (`route_request_keyed`):
+            // its layers may start at or below the router's layer.
+            let own_lane = s.kind.as_deref() == Some(skill_kind::PROJ_REPLACE);
+            if let Some(&lmin) = s.layers.iter().min().filter(|_| !own_lane) {
                 if r.phi.layer >= lmin {
                     return Err(perr(format!(
                         "skill '{}': router.phi.layer {} must be < min(layers) {lmin} \

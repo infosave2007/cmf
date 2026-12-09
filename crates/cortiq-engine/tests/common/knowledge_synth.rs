@@ -70,6 +70,7 @@ pub fn phi_spec() -> PhiSpec {
         followup_margin: None,
         prefix_ids: vec![1, 2, 3],
         suffix_ids: vec![4, 5, 6],
+        system: None,
     }
 }
 

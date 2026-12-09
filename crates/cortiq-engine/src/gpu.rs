@@ -133,6 +133,107 @@ pub fn forward_embryo_graph_chunk(
     false
 }
 
+/// The router's φ probe on the resident Embryo graph: `n` embedded rows
+/// from `position` through layers `0..=upto`; `out` gets every row's
+/// hidden after `upto` (`n × hidden`). False = this backend has no probe
+/// path or refused it before any device work (the caller walks positions).
+/// The sequence's device state is left partial: reset it afterwards.
+pub fn probe_embryo_graph_rows(
+    model: &Arc<EmbryoGraphModel>,
+    kv_id: u64,
+    rows: &[f32],
+    position: usize,
+    n: usize,
+    upto: usize,
+    out: &mut Vec<f32>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::probe_embryo_graph_rows(model, kv_id, rows, position, n, upto, out);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::probe_embryo_graph_rows(model, kv_id, rows, position, n, upto, out);
+    }
+    let _ = (model, kv_id, rows, position, n, upto, out);
+    false
+}
+
+/// Park the resident Embryo sequence `kv_id` (the router probe's) for the
+/// lane that serves the probed request ([`adopt_embryo_graph_rows`]): its
+/// device buffers change hands, nothing is copied. Returns the ticket and
+/// the sequence's next position; the previously parked sequence is freed.
+/// None = nothing parked (another backend, or no sequence there).
+pub fn park_embryo_graph_seq(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> Option<(u64, usize)> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::park_embryo_graph_seq(model, kv_id);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::park_embryo_graph_seq(model, kv_id);
+    }
+    let _ = (model, kv_id);
+    None
+}
+
+/// Make the parked probe sequence `ticket` (layers `0..from` over
+/// positions `0..n`, every later layer cold) the resident sequence
+/// `kv_id` and run `rows` — the hiddens after layer `from - 1` — through
+/// layers `from..`: the sequence then stands at `n`. False = refused (the
+/// caller starts fresh).
+pub fn adopt_embryo_graph_rows(
+    model: &Arc<EmbryoGraphModel>,
+    kv_id: u64,
+    ticket: u64,
+    rows: &[f32],
+    n: usize,
+    from: usize,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::adopt_embryo_graph_rows(model, kv_id, ticket, rows, n, from);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::adopt_embryo_graph_rows(model, kv_id, ticket, rows, n, from);
+    }
+    let _ = (model, kv_id, ticket, rows, n, from);
+    false
+}
+
+/// Keep a device copy of the resident Embryo sequence `kv_id` as it stands
+/// — the router probe at the end of its φ input's head (the framed system
+/// turn) — for the next probe with the same head
+/// ([`restore_embryo_graph_head`]). False = nothing kept.
+pub fn keep_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::keep_embryo_graph_head(model, kv_id);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::keep_embryo_graph_head(model, kv_id);
+    }
+    let _ = (model, kv_id);
+    false
+}
+
+/// Start the resident Embryo sequence `kv_id` from the kept head; its end
+/// position comes back. None = no head kept for `model`.
+pub fn restore_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> Option<usize> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::restore_embryo_graph_head(model, kv_id);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::restore_embryo_graph_head(model, kv_id);
+    }
+    let _ = (model, kv_id);
+    None
+}
+
 /// Bytes the resident Embryo graph holds on the device for a sequence:
 /// `(recurrent state, anchor KV/ring)`. None when the sequence has no
 /// device image (host path, or not started yet). This is the measured

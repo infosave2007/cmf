@@ -2809,7 +2809,9 @@ enum Commands {
     RouteEval {
         /// .cmf file
         model: String,
-        /// JSONL prompt set: {"prompt", "lang"?, "src"?} per line
+        /// JSONL prompt set: {"prompt", "system"?, "lang"?, "src"?} per
+        /// line ("system": the request's system turn, read by a router
+        /// with `phi.system` as serve reads it)
         #[arg(long)]
         prompts_jsonl: String,
         /// Expected target of every prompt: backbone | <skill id>
