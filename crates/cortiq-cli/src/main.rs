@@ -77,6 +77,7 @@ mod utility;
 mod videopack;
 mod zimagepack;
 mod ideogrampack;
+mod hive;
 mod qi21pack;
 mod qwen4_loop;
 mod sam3pack;
@@ -3450,6 +3451,14 @@ enum Commands {
         /// images and the default output size); 1024 is the official profile
         #[arg(long, default_value_t = 1024)]
         reference_size: usize,
+        /// Ideogram 4.6: Hive Text Moderation key (or HIVE_TEXT_MODERATION_KEY):
+        /// the prompt is screened before generation, as the reference script does
+        #[arg(long)]
+        hive_text_key: Option<String>,
+        /// Ideogram 4.6: Hive Visual Content Moderation key (or
+        /// HIVE_VISUAL_MODERATION_KEY): reference images and outputs are screened
+        #[arg(long)]
+        hive_visual_key: Option<String>,
         /// Ideogram 4.6: keep the edited image as generated (by default the
         /// pixels the edit did not change are restored from the first
         /// --image, as the reference pipeline does)
@@ -6570,6 +6579,8 @@ async fn cortiq_main() -> anyhow::Result<()> {
             scheduler,
             reference_size,
             no_snapback,
+            hive_text_key,
+            hive_visual_key,
             out,
         } => {
             let arch = if std::path::Path::new(&model_dir).is_file() {
@@ -6665,10 +6676,24 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 return cmd_ideogram(
                     &model_dir,
                     &prompt,
-                    IdeogramCli { height, width, steps, num_images, seed, images, snapback: !no_snapback, out },
+                    IdeogramCli {
+                        height,
+                        width,
+                        steps,
+                        num_images,
+                        seed,
+                        images,
+                        snapback: !no_snapback,
+                        hive_text: hive::key(hive_text_key, "HIVE_TEXT_MODERATION_KEY"),
+                        hive_visual: hive::key(hive_visual_key, "HIVE_VISUAL_MODERATION_KEY"),
+                        out,
+                    },
                 );
             }
-            anyhow::ensure!(!no_snapback, "--no-snapback applies only to Ideogram 4.6");
+            anyhow::ensure!(
+                !no_snapback && hive_text_key.is_none() && hive_visual_key.is_none(),
+                "--no-snapback/--hive-text-key/--hive-visual-key apply only to Ideogram 4.6"
+            );
             if arch == cortiq_engine::qwen_image21::ARCH_NAME {
                 anyhow::ensure!(
                     text_encoder.is_none()
@@ -13002,6 +13027,8 @@ struct IdeogramCli {
     seed: u64,
     images: Vec<String>,
     snapback: bool,
+    hive_text: Option<String>,
+    hive_visual: Option<String>,
     out: Option<String>,
 }
 
@@ -13038,11 +13065,46 @@ fn cmd_ideogram(model: &str, prompt: &str, o: IdeogramCli) -> anyhow::Result<()>
         p.num_images,
         if p.references.is_empty() { String::new() } else { format!(", {} reference image(s)", p.references.len()) }
     );
+    // the reference script's screening (ideogram4/safety.py), before any work
+    match &o.hive_text {
+        Some(k) => {
+            let flags = hive::moderate_prompt(prompt, k)?;
+            if !flags.is_empty() {
+                eprintln!("Prompt rejected by Hive text moderation: {}", hive::describe(&flags));
+                std::process::exit(2);
+            }
+        }
+        None => eprintln!("{}", hive::NO_TEXT_KEY),
+    }
+    match &o.hive_visual {
+        Some(k) => {
+            for r in &p.references {
+                let f = cortiq_engine::media::read_rgb(r).map_err(anyhow::Error::msg)?;
+                let png = cortiq_engine::media::png_bytes(f.width, f.height, &f.data).map_err(anyhow::Error::msg)?;
+                let flags = hive::moderate_png(&png, k)?;
+                if !flags.is_empty() {
+                    eprintln!("Reference image {} rejected by Hive visual moderation: {}", r.display(), hive::describe(&flags));
+                    std::process::exit(2);
+                }
+            }
+        }
+        None => eprintln!("{}", hive::NO_VISUAL_KEY),
+    }
     let t0 = std::time::Instant::now();
     let (imgs, tm) = generate_images(path_of(model), prompt, &p, |img, i, n| {
         eprintln!("image {}/{}: step {i}/{n} ({:.1}s)", img + 1, p.num_images, t0.elapsed().as_secs_f64());
     })
     .map_err(anyhow::Error::msg)?;
+    if let Some(k) = &o.hive_visual {
+        for (i, img) in imgs.iter().enumerate() {
+            let png = cortiq_engine::media::png_bytes(img.width, img.height, &img.rgb).map_err(anyhow::Error::msg)?;
+            let flags = hive::moderate_png(&png, k)?;
+            if !flags.is_empty() {
+                eprintln!("Generated image {} rejected by Hive visual moderation: {}", i + 1, hive::describe(&flags));
+                std::process::exit(2);
+            }
+        }
+    }
     for (img, name) in imgs.iter().zip(&names) {
         img.save(name).map_err(anyhow::Error::msg)?;
         println!("{}: {}x{}, seed {}", name.display(), img.width, img.height, img.seed);

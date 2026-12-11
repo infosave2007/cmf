@@ -114,6 +114,19 @@ pub fn read_rgb(path: &std::path::Path) -> Result<RgbFrame, String> {
     decode_rgb(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// An RGB raster as PNG bytes (lossless, 8-bit), in memory.
+pub fn png_bytes(width: usize, height: usize, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    if rgb.len() != width * height * 3 {
+        return Err("RGB buffer does not match its dimensions".into());
+    }
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(rgb, width as u32, height as u32, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("png encode failed: {e}"))?;
+    Ok(out)
+}
+
 /// Write an RGB raster as PNG (lossless, 8-bit).
 pub fn save_png(path: &std::path::Path, frame: &RgbFrame) -> Result<(), String> {
     let img = image::RgbImage::from_raw(frame.width as u32, frame.height as u32, frame.data.clone())
