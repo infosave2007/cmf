@@ -1,0 +1,111 @@
+# Ideogram 4.6 dev
+
+Ideogram 的开放权重文生图与图像编辑模型（[ideogram-ai/Ideogram-4.6-dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev)）。
+流水线由三部分组成：
+
+- 93 亿参数的单流 DiT：34 层，宽度 4608，18 个 256 维注意力头，SwiGLU 12288，"三明治"式 RMS 归一化，带 tanh 门控的
+  adaLN，θ 为 5·10⁶ 的三轴交错 MRoPE；
+- 文本编码器为 Qwen3-VL-8B 的语言模型：最终归一化之前的 13 路残差流拼成每个 token 一个 53248 维特征；
+- Flux2 VAE，32 个潜空间通道按 2×2 打包为每个 token 128 维。
+
+采样为 12 步、无 guidance，使用随分辨率变化的 logit-normal 调度。cortiq 把整条流水线打包为一个 `.cmf` 文件。
+
+权重采用 [Ideogram Non-Commercial Model Agreement](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL)，
+打包后的文件属于该协议所称的 Model Derivative：
+
+- 允许非商业使用；
+- 仅在年收入低于 100 万美元时允许商业使用；
+- 不允许以 Model Service 的形式提供模型。
+
+再分发文件的人须一并传递这些条款、协议原文及其 Notice。cortiq 打包的文件不是 Ideogram 的官方发布。
+
+## 运行
+
+```sh
+cortiq imagine image-4.6-dev.cmf --prompt "a ginger cat wearing a tiny wizard hat reading a spellbook"
+cortiq imagine image-4.6-dev.cmf --prompt "make the hat bright green" --image photo.png
+```
+
+模型在结构化 JSON 描述下效果最好（见上游的
+[提示词指南](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md)），普通提示词也可以使用。
+提示词按原样放入参考实现的对话模板。
+
+选项：
+
+| 选项 | 含义 |
+|---|---|
+| `--height`、`--width` | 图像尺寸。每边须为 16 的倍数，范围 256 到 8192，总像素不超过 4096²，长宽比不超过 6。默认 1024²；使用 `--image` 时默认取第一张参考图的尺寸。 |
+| `--image` | 用于编辑的参考图，每张参考图传一次。每张参考图用与 PIL 逐位一致的双三次重采样，调整为 32 的倍数且不超过 4096² 像素。 |
+| `--no-snapback` | 保留生成的编辑结果原样。默认与参考流水线一致：编辑未改变的像素从第一张参考图恢复（模糊差异掩码、羽化距离变换、LAB 色调匹配）。 |
+| `--steps` | 默认 12，即模型唯一的预设 |
+| `--num-images N` | 第 i 张图使用 seed + i，文件名为 `<stem>_<i>.<ext>` |
+| `--seed` | 随机种子 |
+| `--hive-text-key`、`--hive-visual-key` | 安全审核，见下文 |
+| `--out` | 输出路径：`.png`（默认 `out.png`）或 `.jpg` |
+
+以下选项对本模型不适用，cortiq 会拒绝：`--cfg`、`--negative-prompt`、`--shift`、`--scheduler`、`--text-encoder`、
+`--vae`、`--slg-*`、`--max-sequence-length`、`--reference-size`。
+
+## 安全审核
+
+Ideogram 的参考脚本用 [Hive](https://thehive.ai/) 审核提示词、每张参考图和每张输出。Ideogram 的
+[安全说明](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/safety.md) 要求提供服务或再分发模型的人保留这些
+过滤器，或使用同等乃至更严格的过滤器。
+
+`cortiq imagine` 执行同样的检查，接口地址、类别和阈值与参考实现相同：
+
+- 设置了 `HIVE_TEXT_MODERATION_KEY`（或 `--hive-text-key`）时，提示词在任何计算之前先审核；
+- 设置了 `HIVE_VISUAL_MODERATION_KEY`（或 `--hive-visual-key`）时，每张参考图在生成前审核，每张生成的图在写入前审核。
+
+被标记的提示词或图像会以退出码 2 结束运行，不保存任何文件。没有密钥时，cortiq 打印与参考实现相同的警告并继续生成。
+未设置密钥时，cortiq 不向任何地方发送数据。
+
+## 打包
+
+```sh
+hf download ideogram-ai/Ideogram-4.6-dev --local-dir Ideogram-4.6-dev --exclude "magic_prompt_lora/*" "assets/*"
+cortiq imagine-pack Ideogram-4.6-dev --out image-4.6-dev.cmf
+```
+
+| 选项 | 含义 |
+|---|---|
+| `--quant` | DiT 块的投影：`q8`（即 q8_2f，默认）、`q4tp`、`raw`（源 bf16） |
+| `--te-quant` | 文本编码器的投影：`q8`（默认）、`q4tp`、`raw` |
+| `--dit-keep` | 在较低 `--quant` 下仍保留为 q8_2f 的 DiT 投影：`layers.N`、种类（`to_q`、`to_k`、`to_v`、`to_out`、`w1`、`w2`、`w3`）或 `layers.N.<种类>` |
+| `--te-keep` | 保留为源 bf16 的文本编码器投影（`layers.N` 或种类，例如 `down_proj`） |
+| `--no-source-sha` | 不把源分片的哈希写入文件头 |
+
+其余张量的打包方式：
+
+- **保留源 bf16**（每步或每张图只运行一次，体积无关紧要）：adaLN、时间 MLP、`adaln_proj` 和最终调制。
+- **q8_2f**：`llm_cond_proj`（53248 → 4608，每个提示词运行一次），基础编解码器为 16 位时除外。
+- **f32**：归一化权重、偏置和指示嵌入。
+- **不打包**：Qwen3-VL 的视觉塔，本流水线从不运行它。
+
+打包器在三处改变布局：
+
+- **q/k 行。** 在每个头内重排 `to_q`/`to_k` 的行以及 `norm_q`/`norm_k`，使维度 (j, j+128) 变为 (2j, 2j+1)。参考实现
+  rotate-half 形式的 RoPE 由此变成引擎内核使用的相邻对形式，q·k 保持不变。
+- **VAE 编码器。** `quant_conv` 以 f64 精度并入编码器的 `conv_out`，并截取流水线唯一读取的 32 个均值通道。
+- **旋转表。** 文件中存放参考实现的 f32 旋转表。torch 以 f32 计算的 `1 / 5e6 ** (arange(0, 256, 2) / 256)` 与 libm 的
+  f32 表在 128 项中有 20 项不同，与由 f64 舍入得到的表有 34 项不同。
+
+## 设备
+
+- **CPU。** 所有阶段都可在 CPU 上运行，这是参考路径。
+- **GPU 上的 DiT。** DiT 块通过 Lumina 和 Z-Image 共用的整块入口运行：
+  - CUDA（`CMF_GPU=cuda`）读取 q8_2f/q8_row/q4tp 平面，一步的全部 34 个块都把行数据留在显卡上；
+  - Metal 和 wgpu 读取 q4tp，每次调用一个块。
+- **嵌入、最终层、文本编码器。** 嵌入和最终层在主机上计算。文本编码器也在主机上以精确的 q8 乘积运行，除非设置
+  `CMF_IDEOGRAM_TE_GPU=1`。
+- **VAE。** 解码器走与其他 Flux VAE 模型相同的设备路径。
+
+| 变量 | 作用 |
+|---|---|
+| `CMF_IDEOGRAM_PROF=1` | 打印各阶段和各步耗时，以及运行 DiT 块的后端 |
+| `CMF_IDEOGRAM_TRACE=<dir>` | 原始 f32 转储：`tokens`、`feats`、`ref_tokens`、`v_k`、`z_k`、`image_raw` |
+| `CMF_INIT_LATENT=<raw f32 [n_img,128]>` | 注入初始噪声，例如参考实现的 `torch.randn` |
+| `CMF_IDEOGRAM_FEATS=<raw f32 [L,53248]>` | 跳过文本编码器 |
+| `CMF_IDEOGRAM_GPU=0` | DiT 在 CPU 上运行 |
+| `CMF_IDEOGRAM_BLOCKWISE=1` | CUDA：每个块调用一次，而不是常驻整栈 |
+| `CMF_IDEOGRAM_TE_GPU=1` | 文本编码器在设备上运行 |

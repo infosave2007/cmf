@@ -1,0 +1,122 @@
+# Ideogram 4.6 dev
+
+Ideogram's open-weight text-to-image and image-editing model
+([ideogram-ai/Ideogram-4.6-dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev)). The pipeline has three parts:
+
+- a 9.3B single-stream DiT: 34 layers, width 4608, 18 heads of 256, SwiGLU 12288, sandwich RMS norms, adaLN with
+  tanh gates, 3-axis interleaved MRoPE with θ 5·10⁶;
+- the language model of Qwen3-VL-8B as the text encoder: 13 residual streams before the final norm become one
+  53248-wide feature per token;
+- a Flux2 VAE with 32 latent channels, packed 2×2 into 128 per token.
+
+It samples in 12 steps without guidance on a logit-normal schedule that depends on the resolution. cortiq ships the
+whole pipeline as one `.cmf` file.
+
+The weights are under the
+[Ideogram Non-Commercial Model Agreement](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL),
+and a packed file is a Model Derivative under that agreement:
+
+- non-commercial use is allowed;
+- commercial use is allowed only below US$1M annual revenue;
+- running the model as a Model Service is not allowed.
+
+Anyone who redistributes a file passes on those terms, the agreement and its Notice. A file packed by cortiq is not
+an official Ideogram release.
+
+## Run
+
+```sh
+cortiq imagine image-4.6-dev.cmf --prompt "a ginger cat wearing a tiny wizard hat reading a spellbook"
+cortiq imagine image-4.6-dev.cmf --prompt "make the hat bright green" --image photo.png
+```
+
+The model gives its best results with structured JSON captions (see the upstream
+[prompting guide](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md)). Plain prompts work too.
+A prompt is wrapped in the reference's chat template exactly as written.
+
+Options:
+
+| option | meaning |
+|---|---|
+| `--height`, `--width` | image size. Each side must be a multiple of 16, between 256 and 8192, with at most 4096² pixels and an aspect ratio of at most 6. The default is 1024². With `--image` the default is the first reference's size. |
+| `--image` | a reference image for editing. Pass it once per reference. Each reference is snapped to a multiple of 32 and to at most 4096² pixels, with PIL-exact bicubic resampling. |
+| `--no-snapback` | keep the edited image as generated. By default, pixels the edit did not change are restored from the first reference, as the reference pipeline does: a blurred difference mask, a feathered distance transform and a LAB shade match. |
+| `--steps` | 12 by default, the model's one preset |
+| `--num-images N` | image i uses seed + i. Files are named `<stem>_<i>.<ext>`. |
+| `--seed` | random seed |
+| `--hive-text-key`, `--hive-visual-key` | safety screening, see below |
+| `--out` | output path: `.png` (default `out.png`) or `.jpg` |
+
+These options do not apply and are refused: `--cfg`, `--negative-prompt`, `--shift`, `--scheduler`,
+`--text-encoder`, `--vae`, `--slg-*`, `--max-sequence-length`, `--reference-size`.
+
+## Safety screening
+
+Ideogram's reference script screens the prompt, every reference image and every output with
+[Hive](https://thehive.ai/) moderation. Ideogram's
+[safety notes](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/safety.md) expect anyone who serves or
+redistributes the model to keep these filters, or equal or stronger ones, in place.
+
+`cortiq imagine` runs the same checks with the same endpoints, classes and thresholds:
+
+- With `HIVE_TEXT_MODERATION_KEY` set (or `--hive-text-key`), the prompt is screened before any work.
+- With `HIVE_VISUAL_MODERATION_KEY` set (or `--hive-visual-key`), every reference image is screened before
+  generation, and every generated image before it is written.
+
+A flagged prompt or image stops the run with exit code 2, and nothing is saved. Without the keys, the reference's
+warnings are printed and generation continues. cortiq sends nothing anywhere unless a key is set.
+
+## Pack
+
+```sh
+hf download ideogram-ai/Ideogram-4.6-dev --local-dir Ideogram-4.6-dev --exclude "magic_prompt_lora/*" "assets/*"
+cortiq imagine-pack Ideogram-4.6-dev --out image-4.6-dev.cmf
+```
+
+| option | meaning |
+|---|---|
+| `--quant` | the DiT block projections: `q8` (q8_2f, the default), `q4tp`, `raw` (the source bf16) |
+| `--te-quant` | the text encoder projections: `q8` (the default), `q4tp`, `raw` |
+| `--dit-keep` | DiT projections kept at q8_2f over a lower `--quant`: `layers.N`, a kind (`to_q`, `to_k`, `to_v`, `to_out`, `w1`, `w2`, `w3`), or `layers.N.<kind>` |
+| `--te-keep` | text-encoder projections kept at the source bf16 (`layers.N` or a kind such as `down_proj`) |
+| `--no-source-sha` | skip hashing the source shards into the header |
+
+The other tensors are packed as follows:
+
+- **Kept at the source bf16** (once per step or once per image, so their size does not matter): adaLN, the time
+  MLP, `adaln_proj` and the final modulation.
+- **q8_2f**: `llm_cond_proj` (53248 → 4608, once per prompt), unless the base codec is 16-bit.
+- **f32**: norms, biases and the indicator embeddings.
+- **Not packed**: the vision tower of Qwen3-VL, because this pipeline never runs it.
+
+The packer changes the layout in three places:
+
+- **q/k rows.** Inside every head, the `to_q`/`to_k` rows and `norm_q`/`norm_k` are reordered so that dimensions
+  (j, j+128) become (2j, 2j+1). The reference's rotate-half RoPE then becomes the adjacent-pair form the engine's
+  kernels use, and q·k is unchanged.
+- **VAE encoder.** `quant_conv` is folded into the encoder's `conv_out` in f64 and cut to the 32 mean channels,
+  the only ones the pipeline reads.
+- **Rotary table.** The reference's f32 rotary table is stored in the file. torch's
+  `1 / 5e6 ** (arange(0, 256, 2) / 256)` in f32 differs from a libm-f32 table in 20 of 128 entries and from a
+  rounded f64 table in 34.
+
+## Devices
+
+- **CPU.** Every stage runs on the CPU; this is the reference path.
+- **DiT on a GPU.** The DiT blocks run through the shared whole-block entry that Lumina and Z-Image use:
+  - CUDA (`CMF_GPU=cuda`) reads q8_2f/q8_row/q4tp planes and keeps the rows on the card for all 34 blocks of a
+    step;
+  - Metal and wgpu read q4tp, one block per call.
+- **Embeddings, final layer, text encoder.** The embeddings and the final layer stay on the host. The text encoder
+  runs on the host with exact q8 products unless `CMF_IDEOGRAM_TE_GPU=1`.
+- **VAE.** The decoder takes the same device path as the other Flux-VAE models.
+
+| variable | effect |
+|---|---|
+| `CMF_IDEOGRAM_PROF=1` | stage times, the step times, and the backend that ran the DiT blocks |
+| `CMF_IDEOGRAM_TRACE=<dir>` | raw f32 dumps: `tokens`, `feats`, `ref_tokens`, `v_k`, `z_k`, `image_raw` |
+| `CMF_INIT_LATENT=<raw f32 [n_img,128]>` | injects the initial noise, for example the reference's `torch.randn` |
+| `CMF_IDEOGRAM_FEATS=<raw f32 [L,53248]>` | skips the text encoder |
+| `CMF_IDEOGRAM_GPU=0` | the DiT on the CPU |
+| `CMF_IDEOGRAM_BLOCKWISE=1` | CUDA: one call per block instead of the resident stack |
+| `CMF_IDEOGRAM_TE_GPU=1` | the text encoder on the device |
