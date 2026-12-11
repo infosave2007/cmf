@@ -1197,6 +1197,7 @@ impl IdeogramDit {
                 if !crate::gpu::dit_block(&self.model, a, &mut x) {
                     self.device_off.store(true, std::sync::atomic::Ordering::Relaxed);
                     if i == 0 {
+                        eprintln!("ideogram: the device declined the DiT blocks; the run is on the CPU");
                         return None;
                     }
                     eprintln!("ideogram: the device declined block {i}; the rest of the run is on the CPU");

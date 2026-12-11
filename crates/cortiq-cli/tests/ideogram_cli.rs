@@ -12,7 +12,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn cortiq(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cortiq")).args(args).env("CMF_GPU", "0").env("RUST_LOG", "warn").output().expect("spawn cortiq")
+    cortiq_gpu(args, "0")
+}
+
+fn cortiq_gpu(args: &[&str], gpu: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cortiq"))
+        .args(args)
+        .env("CMF_GPU", gpu)
+        .env("CMF_IDEOGRAM_PROF", "1")
+        .env("RUST_LOG", "warn")
+        .output()
+        .expect("spawn cortiq")
 }
 
 fn ok(out: &Output) -> String {
@@ -220,9 +230,9 @@ fn tokenizer_json() -> Vec<u8> {
     .unwrap()
 }
 
-/// The synthetic pipeline directory (written once per test process).
-fn pipeline_dir() -> PathBuf {
-    let root = std::env::temp_dir().join(format!("cortiq-ideogram46-synth-{}", std::process::id()));
+/// The synthetic pipeline directory (written once per test).
+fn pipeline_dir(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("cortiq-ideogram46-synth-{tag}-{}", std::process::id()));
     if root.join("model_index.json").exists() {
         return root;
     }
@@ -284,7 +294,7 @@ fn reference_png(dir: &Path) -> PathBuf {
 
 #[test]
 fn ideogram_pack_and_generate_end_to_end() {
-    let root = pipeline_dir();
+    let root = pipeline_dir("e2e");
     let dir = root.join("out");
     std::fs::create_dir_all(&dir).unwrap();
     let rs = root.to_str().unwrap();
@@ -318,5 +328,44 @@ fn ideogram_pack_and_generate_end_to_end() {
     let cmf = dir.join("q8.cmf");
     let bad = cortiq(&["imagine", cmf.to_str().unwrap(), "--prompt", "x", "--cfg", "4", "--out", "/dev/null"]);
     assert!(!bad.status.success());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The DiT blocks on this machine's GPU backend (q4tp: Metal, wgpu and CUDA
+/// all read it) against the host path, on the same seed. Needs a device:
+/// `cargo test -p cortiq-cli --test ideogram_cli -- --ignored`
+/// (`CMF_IDEOGRAM_TEST_GPU=cuda` / `wgpu` for those backends; wgpu on
+/// unified memory also needs `CMF_DIT_FUSED=1`).
+#[test]
+#[ignore]
+fn ideogram_device_blocks_match_the_host() {
+    let root = pipeline_dir("dev");
+    let dir = root.join("out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cmf = dir.join("q4tp.cmf");
+    let cs = cmf.to_str().unwrap();
+    ok(&cortiq(&["imagine-pack", root.to_str().unwrap(), "--quant", "q4tp", "--te-quant", "q8", "--out", cs]));
+    let run = |gpu: &str| {
+        let o = dir.join(format!("gpu{gpu}.png"));
+        let out = cortiq_gpu(
+            &["imagine", cs, "--prompt", "a red fox", "--steps", "4", "--seed", "3", "--height", "256", "--width", "256", "--out", o.to_str().unwrap()],
+            gpu,
+        );
+        ok(&out);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let on = err.lines().find(|l| l.contains("dit blocks on")).unwrap_or("").to_string();
+        eprintln!("CMF_GPU={gpu}: {on}");
+        if gpu != "0" {
+            assert!(!on.ends_with("on cpu") && !err.contains("device declined"), "the device did not run the blocks:\n{err}");
+        }
+        cortiq_engine::media::read_rgb(&o).unwrap().data
+    };
+    // CMF_IDEOGRAM_TEST_GPU picks the backend: 1 (the default one), wgpu, cuda
+    let gpu = std::env::var("CMF_IDEOGRAM_TEST_GPU").unwrap_or_else(|_| "1".into());
+    let (host, dev) = (run("0"), run(&gpu));
+    let mse = host.iter().zip(&dev).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>() / host.len() as f64;
+    let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+    eprintln!("device vs host: PSNR {psnr:.2} dB");
+    assert!(psnr > 30.0, "device vs host PSNR {psnr:.2} dB");
     let _ = std::fs::remove_dir_all(&root);
 }

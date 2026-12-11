@@ -303,8 +303,9 @@ pub fn generate_images(
     let n_img = grid.0 * grid.1;
     if prof_on() {
         eprintln!(
-            "ideogram: {n_text} text + {} reference + {n_img} image tokens; text-encode {:.2}s references {:.2}s dit-load {:.2}s prepare {:.2}s",
-            prep.layout.n_ref, tm.text_encode, tm.references, tm.dit_load, tm.prepare
+            "ideogram: {n_text} text + {} reference + {n_img} image tokens; text-encode {:.2}s references {:.2}s dit-load {:.2}s prepare {:.2}s; dit blocks on {}",
+            prep.layout.n_ref, tm.text_encode, tm.references, tm.dit_load, tm.prepare,
+            dit.device_backend().unwrap_or_else(|| "cpu".into())
         );
     }
     let mut latents: Vec<Vec<f32>> = Vec::with_capacity(p.num_images);
