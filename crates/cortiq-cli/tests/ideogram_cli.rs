@@ -590,19 +590,27 @@ fn ideogram_device_blocks_match_the_host() {
     std::fs::create_dir_all(&dir).unwrap();
     // CMF_IDEOGRAM_TEST_GPU picks the backend: 1 (the default one), wgpu, cuda
     let gpu = std::env::var("CMF_IDEOGRAM_TEST_GPU").unwrap_or_else(|_| "1".into());
-    let codecs: &[&str] = if gpu == "cuda" {
-        &["q4tp", "q8", "f16"]
+    // (name, --quant, --dit-keep): "mix" holds w1/w3 at f16 and the rest at q8_2f, one codec per weight
+    let codecs: &[(&str, &str, &str)] = if gpu == "cuda" {
+        &[
+            ("q4tp", "q4tp", "none"),
+            ("q8", "q8", "none"),
+            ("f16", "f16", "none"),
+            ("mix", "f16", "to_q,to_k,to_v,to_out,w2"),
+        ]
     } else {
-        &["q4tp"]
+        &[("q4tp", "q4tp", "none")]
     };
-    for codec in codecs {
+    for &(codec, quant, keep) in codecs {
         let cmf = dir.join(format!("{codec}.cmf"));
         let cs = cmf.to_str().unwrap();
         ok(&cortiq(&[
             "imagine-pack",
             root.to_str().unwrap(),
             "--quant",
-            codec,
+            quant,
+            "--dit-keep",
+            keep,
             "--te-quant",
             "q8",
             "--out",

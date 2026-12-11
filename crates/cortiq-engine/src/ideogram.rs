@@ -1104,32 +1104,43 @@ impl IdeogramDit {
         self.step_cpu(p, x_tok, mods, final_scale, &mut |_, _| {})
     }
 
-    /// The codec every block projection shares, if one does.
-    fn block_dtype(&self) -> Option<TensorDtype> {
-        let mut dt = None;
+    /// The codecs of the block projections (one entry per codec, in order of
+    /// first use); `None` if a block has no projections.
+    fn block_dtypes(&self) -> Option<Vec<TensorDtype>> {
+        let mut dts = Vec::new();
         for b in &self.layers {
             for &i in b.idx.as_ref()? {
                 let d = self.model.tensors.get(i)?.dtype;
-                if *dt.get_or_insert(d) != d {
-                    return None;
+                if !dts.contains(&d) {
+                    dts.push(d);
                 }
             }
         }
-        dt
+        Some(dts)
+    }
+
+    /// The codec every block projection shares, if one does.
+    fn block_dtype(&self) -> Option<TensorDtype> {
+        match self.block_dtypes()?.as_slice() {
+            [d] => Some(*d),
+            _ => None,
+        }
     }
 
     /// Can this backend run the blocks? The shared whole-block entry
-    /// (`gpu::dit_block`) reads q8/q8_2f/q4tp/f16 planes on CUDA and
-    /// q4tp/q4t on Metal and wgpu.
+    /// (`gpu::dit_block`) reads q8/q8_2f/q4tp/f16 planes on CUDA, one codec
+    /// per weight, so a mixed stack runs too; Metal and wgpu read one of
+    /// q4tp/q4t for the whole stack.
     pub fn device_backend(&self) -> Option<String> {
         if !gpu_allowed() || self.device_off.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let dt = self.block_dtype()?;
         let be = crate::gpu::backend_name();
         let ok = match be.as_str() {
-            "cuda" => matches!(dt, TensorDtype::Q4TiledP | TensorDtype::Q8_2f | TensorDtype::Q8Row | TensorDtype::F16),
-            "metal" | "wgpu" => matches!(dt, TensorDtype::Q4TiledP | TensorDtype::Q4Tiled),
+            "cuda" => self.block_dtypes()?.iter().all(|d| {
+                matches!(d, TensorDtype::Q4TiledP | TensorDtype::Q8_2f | TensorDtype::Q8Row | TensorDtype::F16)
+            }),
+            "metal" | "wgpu" => matches!(self.block_dtype()?, TensorDtype::Q4TiledP | TensorDtype::Q4Tiled),
             _ => false,
         };
         ok.then_some(be)
