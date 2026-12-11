@@ -76,6 +76,7 @@ mod mtpcompact;
 mod utility;
 mod videopack;
 mod zimagepack;
+mod ideogrampack;
 mod qi21pack;
 mod qwen4_loop;
 mod sam3pack;
@@ -3449,6 +3450,11 @@ enum Commands {
         /// images and the default output size); 1024 is the official profile
         #[arg(long, default_value_t = 1024)]
         reference_size: usize,
+        /// Ideogram 4.6: keep the edited image as generated (by default the
+        /// pixels the edit did not change are restored from the first
+        /// --image, as the reference pipeline does)
+        #[arg(long, default_value_t = false)]
+        no_snapback: bool,
         /// Output image path (Z-Image/Qwen: PNG/JPEG/PPM by extension, Z-Image
         /// default out.png; Lumina: P6 PPM, default out.ppm)
         #[arg(long)]
@@ -6563,6 +6569,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             negative_prompt,
             scheduler,
             reference_size,
+            no_snapback,
             out,
         } => {
             let arch = if std::path::Path::new(&model_dir).is_file() {
@@ -6634,6 +6641,34 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 );
                 prompt.ok_or_else(|| anyhow::anyhow!("--prompt is required for this image model"))?
             };
+            if arch == cortiq_engine::ideogramgen::ARCH_NAME {
+                anyhow::ensure!(
+                    cfg.is_none()
+                        && negative_prompt.is_none()
+                        && text_encoder.is_none()
+                        && vae.is_none()
+                        && scheduler.is_none()
+                        && cfg_normalization.is_none()
+                        && cfg_truncation.is_none()
+                        && shift.is_none()
+                        && uncond_skip_layers.is_none()
+                        && slg_layers.is_none()
+                        && slg_scale.is_none()
+                        && slg_start.is_none()
+                        && slg_stop.is_none()
+                        && max_sequence_length.is_none()
+                        && reference_size == 1024,
+                    "Ideogram 4.6 dev runs without guidance and with its own schedule and text limits: \
+                     --cfg/--negative-prompt/--shift/--scheduler/--text-encoder/--vae/--slg-*/\
+                     --max-sequence-length/--reference-size do not apply"
+                );
+                return cmd_ideogram(
+                    &model_dir,
+                    &prompt,
+                    IdeogramCli { height, width, steps, num_images, seed, images, snapback: !no_snapback, out },
+                );
+            }
+            anyhow::ensure!(!no_snapback, "--no-snapback applies only to Ideogram 4.6");
             if arch == cortiq_engine::qwen_image21::ARCH_NAME {
                 anyhow::ensure!(
                     text_encoder.is_none()
@@ -6857,6 +6892,28 @@ async fn cortiq_main() -> anyhow::Result<()> {
                             .map(zimagepack::parse_codec)
                             .transpose()?,
                         te_keep: te_keep.into_iter().filter(|key| key != "none").collect(),
+                        source_sha: !no_source_sha,
+                    },
+                );
+            }
+            if !bundle && component.is_none() && ideogrampack::is_ideogram_root(zroot) {
+                anyhow::ensure!(
+                    te_embed_quant.is_none()
+                        && variant.is_none()
+                        && dit_layers.is_none()
+                        && vis_quant.is_none()
+                        && vae_quant.is_none()
+                        && !no_vision,
+                    "--te-embed-quant/--variant/--dit-layers/--vis-quant/--vae-quant/--no-vision do not apply to Ideogram 4.6"
+                );
+                return ideogrampack::pack(
+                    zroot,
+                    &out,
+                    &ideogrampack::PackOpts {
+                        dit: zimagepack::parse_codec(quant.as_deref().unwrap_or(ideogrampack::DEFAULT_DIT_CODEC))?,
+                        te: zimagepack::parse_codec(te_quant.as_deref().unwrap_or(ideogrampack::DEFAULT_TE_CODEC))?,
+                        dit_keep: dit_keep.into_iter().filter(|k| k != "none").collect(),
+                        te_keep: te_keep.into_iter().filter(|k| k != "none").collect(),
                         source_sha: !no_source_sha,
                     },
                 );
@@ -12937,6 +12994,70 @@ struct ZimageCli {
 
 /// Z-Image / Z-Image-Turbo text-to-image: every unset option comes from the
 /// recipe stored in the container (`zimage.config_json`).
+struct IdeogramCli {
+    height: Option<usize>,
+    width: Option<usize>,
+    steps: Option<usize>,
+    num_images: usize,
+    seed: u64,
+    images: Vec<String>,
+    snapback: bool,
+    out: Option<String>,
+}
+
+fn cmd_ideogram(model: &str, prompt: &str, o: IdeogramCli) -> anyhow::Result<()> {
+    use cortiq_engine::ideogramgen::{generate_images, recipe_of, IdParams};
+    let recipe = recipe_of(&CmfModel::open(model)?).map_err(anyhow::Error::msg)?;
+    let p = IdParams {
+        height: o.height,
+        width: o.width,
+        steps: o.steps.unwrap_or(recipe.steps),
+        seed: o.seed,
+        num_images: o.num_images.max(1),
+        references: o.images.iter().map(std::path::PathBuf::from).collect(),
+        snapback: o.snapback,
+    };
+    let out = o.out.unwrap_or_else(|| "out.png".into());
+    let path = std::path::Path::new(&out);
+    let names: Vec<std::path::PathBuf> = if p.num_images == 1 {
+        vec![path.to_path_buf()]
+    } else {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("png");
+        (0..p.num_images).map(|i| path.with_file_name(format!("{stem}_{i}.{ext}"))).collect()
+    };
+    eprintln!(
+        "ideogram-4.6-dev: {}, {} steps, seed {}, {} image(s){}",
+        match (p.width, p.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            _ if !p.references.is_empty() => "the first reference's size".into(),
+            _ => format!("{}x{}", recipe.width, recipe.height),
+        },
+        p.steps,
+        p.seed,
+        p.num_images,
+        if p.references.is_empty() { String::new() } else { format!(", {} reference image(s)", p.references.len()) }
+    );
+    let t0 = std::time::Instant::now();
+    let (imgs, tm) = generate_images(path_of(model), prompt, &p, |img, i, n| {
+        eprintln!("image {}/{}: step {i}/{n} ({:.1}s)", img + 1, p.num_images, t0.elapsed().as_secs_f64());
+    })
+    .map_err(anyhow::Error::msg)?;
+    for (img, name) in imgs.iter().zip(&names) {
+        img.save(name).map_err(anyhow::Error::msg)?;
+        println!("{}: {}x{}, seed {}", name.display(), img.width, img.height, img.seed);
+    }
+    println!(
+        "text-encode {:.2}s, references {:.2}s, dit load {:.2}s, prepare {:.2}s, median step {:.2}s, vae {:.2}s, total {:.2}s",
+        tm.text_encode, tm.references, tm.dit_load, tm.prepare, tm.median_step(), tm.vae, tm.total
+    );
+    Ok(())
+}
+
+fn path_of(s: &str) -> &std::path::Path {
+    std::path::Path::new(s)
+}
+
 fn cmd_zimage(model: &str, prompt: &str, o: ZimageCli) -> anyhow::Result<()> {
     use cortiq_engine::zimagegen::{generate_images, ZDefaults, ZParams};
     let d = ZDefaults::of(&CmfModel::open(model)?);

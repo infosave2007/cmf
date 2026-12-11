@@ -585,7 +585,7 @@ pub(crate) mod host_gemm {
 /// to f32 in row chunks (weight-only error — the activations stay f32, as
 /// on the device paths). `CMF_ZIMAGE_HOST_GEMM=engine` uses the engine's
 /// own `Proj::matmat` (its quantized CPU kernels and per-op device arms).
-fn lin(p: &Proj, x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) {
+pub(crate) fn lin(p: &Proj, x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) {
     if matches!(std::env::var("CMF_ZIMAGE_HOST_GEMM").as_deref(), Ok("engine")) {
         return p.matmat(x, n, y, pool);
     }

@@ -37,6 +37,8 @@ pub mod host_gemm;
 pub mod hy4;
 pub mod maxwell;
 pub mod inkling;
+pub mod ideogram;
+pub mod ideogramgen;
 pub mod gpu;
 #[cfg(target_os = "macos")]
 pub mod gpu_metal;
