@@ -102,8 +102,9 @@ Measured against the reference in fp32 on the same noise, 12 steps, 1024², on C
   layers at bf16 give nothing, the whole MLP at bf16 gives 36.9 dB at 256².
 - **Text encoder.** q8 with layer 6's `down_proj` at bf16 brings the whole f16 file to 38.0 dB. torch's own bf16
   run lands at 38.6 dB from its fp32 run.
-- **Speed.** Both DiT codecs take the same 0.38 s per 1024² step on an RTX PRO 6000. On a 12 GB card the f16 DiT
-  does not fit and streams.
+- **Speed.** Both DiT codecs take the same 0.38 s per 1024² step on an RTX PRO 6000 through CUDA, 0.68–0.70 s
+  through Vulkan. On a 12 GB card the f16 DiT does not fit and streams: an A100 held to 11 GB
+  (`CMF_GPU_VRAM_MB=11000`) takes 2.75 s per step through CUDA.
 
 The packer changes the layout in three places:
 
@@ -124,7 +125,8 @@ The packer changes the layout in three places:
     too. Weights stay on the card for all 34 blocks of a step while they fit, and the rest stream;
   - wgpu (`CMF_GPU=wgpu`: Vulkan, DX12, Metal) reads q4tp/q4t for a whole stack, or q8_2f/q8_row/f16 in any mix;
     the rows stay on the card from the first block to the last, and weights the card has no room for are
-    uploaded for their call;
+    uploaded for their call. On matrix units the projections run on them (NVIDIA's 16×16, Apple's 8×8), and on
+    NVIDIA so does the attention of the 256-wide heads; other cards take a tiled f32 GEMM, several times slower;
   - Metal reads q4tp, one block per call.
 - **Embeddings, final layer, text encoder.** The embeddings and the final layer stay on the host. The text encoder
   runs on the host with exact q8 products unless `CMF_IDEOGRAM_TE_GPU=1`.
@@ -141,4 +143,5 @@ The packer changes the layout in three places:
 | `CMF_IDEOGRAM_GPU=0` | the DiT on the CPU |
 | `CMF_IDEOGRAM_BLOCKWISE=1` | CUDA: one call per block instead of the resident stack |
 | `CMF_IDEOGRAM_CHAIN=0` | wgpu: the rows go back to the host after every block |
+| `CMF_DIT_COOP=0` | wgpu: the f32 GEMM and attention instead of the matrix units |
 | `CMF_IDEOGRAM_TE_GPU=1` | the text encoder on the device |

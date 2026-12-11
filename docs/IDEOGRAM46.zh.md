@@ -93,7 +93,8 @@ cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
   在全部 34 层中，以 MLP 和 `to_v`/`to_out` 最多：首尾各两层改为 bf16 没有收益，整个 MLP 改为 bf16 在 256² 下为 36.9 dB。
 - **文本编码器。** q8 加上 bf16 的第 6 层 `down_proj`，使整个 f16 文件达到 38.0 dB。torch 自身的 bf16 运行与其 fp32
   运行相差 38.6 dB。
-- **速度。** 在 RTX PRO 6000 上，两种 DiT 编解码器每个 1024² 步都是 0.38 秒。在 12 GB 显卡上 f16 DiT 放不下，需要流式加载。
+- **速度。** 在 RTX PRO 6000 上，两种 DiT 编解码器每个 1024² 步通过 CUDA 都是 0.38 秒，通过 Vulkan 为 0.68–0.70 秒。
+  在 12 GB 显卡上 f16 DiT 放不下，需要流式加载：限制为 11 GB（`CMF_GPU_VRAM_MB=11000`）的 A100 通过 CUDA 每步 2.75 秒。
 
 打包器在三处改变布局：
 
@@ -110,7 +111,8 @@ cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
   - CUDA（`CMF_GPU=cuda`）读取 q8_2f/q8_row/q4tp/f16 平面，每个权重各用自己的编解码器，因此混合编解码器的整栈也能运行。
     放得下时，一步的全部 34 个块的权重都留在显卡上，其余部分流式加载；
   - wgpu（`CMF_GPU=wgpu`：Vulkan、DX12、Metal）对整个堆栈读取 q4tp/q4t，或以任意组合读取 q8_2f/q8_row/f16；
-    各行从第一个块到最后一个块都留在显卡上，显卡放不下的权重在各自调用时上传；
+    各行从第一个块到最后一个块都留在显卡上，显卡放不下的权重在各自调用时上传。有矩阵单元时（NVIDIA 的 16×16、Apple 的 8×8）
+    投影在矩阵单元上计算，在 NVIDIA 上宽 256 的注意力头也是如此；其他显卡使用分块 f32 GEMM，慢数倍；
   - Metal 读取 q4tp，每次调用一个块。
 - **嵌入、最终层、文本编码器。** 嵌入和最终层在主机上计算。文本编码器也在主机上以精确的 q8 乘积运行，除非设置
   `CMF_IDEOGRAM_TE_GPU=1`。
@@ -126,4 +128,5 @@ cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
 | `CMF_IDEOGRAM_GPU=0` | DiT 在 CPU 上运行 |
 | `CMF_IDEOGRAM_BLOCKWISE=1` | CUDA：每个块调用一次，而不是常驻整栈 |
 | `CMF_IDEOGRAM_CHAIN=0` | wgpu：每个块之后各行都返回主机 |
+| `CMF_DIT_COOP=0` | wgpu：使用 f32 GEMM 和注意力，而不是矩阵单元 |
 | `CMF_IDEOGRAM_TE_GPU=1` | 文本编码器在设备上运行 |

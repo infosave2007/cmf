@@ -7,7 +7,10 @@
 //! and rounded to f16 as they are staged. Its output rows are written a whole tile at a time, so the caller pads
 //! the output panels to [`PAD`] rows. Attention runs through the 256-wide flash kernel of the prompt graph
 //! (`pf_flash`, 16×16 fragments only), built without its causal mask. `CMF_DIT_ZIMM=0` takes the parent's
-//! 64-row tensor-core kernels instead (`q82_mm_coop_s`, `q4tp_mm_coop_f16`: a third of the rate). Elsewhere, one 64×64-tiled f32 GEMM, laid out like `q8_mul_mm`: `y[k][rows] = xs[k][cols] · Wᵀ`. An
+//! 64-row tensor-core kernels instead (`q82_mm_coop_s`, `q4tp_mm_coop_f16`), `CMF_DIT_FLASH=0` the f32
+//! attention. Measured on an RTX PRO 6000 (Vulkan), the f16 file at 1024²: 0.68 s a step, against 0.38 s
+//! through CUDA; on an A100 the tiled f32 GEMM took 37.9 s a step, the 64-row kernels with flash 3.61 s, and
+//! without flash 4.88 s. Elsewhere, one 64×64-tiled f32 GEMM, laid out like `q8_mul_mm`: `y[k][rows] = xs[k][cols] · Wᵀ`. An
 //! int8 row is scaled by its row scale at the store, and q8_2f's column field is folded into the activations as
 //! they are staged; an f16 row is unpacked as it is staged. `CMF_DIT_COOP=0` keeps that GEMM and the f32
 //! attention everywhere.
@@ -276,22 +279,10 @@ fn encode_coop(
     let bytes = model.entry_bytes(e);
     let (pipe, payload) = match e.dtype {
         // the int8 body, the row scales and the column field, as the decode matvecs read them
-        TensorDtype::Q8_2f => {
-            let pipe = if std::env::var("CMF_DIT_Q82V2").as_deref() == Ok("1") {
-                c.q82_mm_coop_v2_s.as_ref().or(c.q82_mm_coop_s.as_ref())
-            } else {
-                c.q82_mm_coop_s.as_ref()
-            };
-            (pipe, &bytes[..rows * cols + rows * 2 + cols * 2])
-        }
-        TensorDtype::F16 => {
-            let pipe = if std::env::var("CMF_DIT_F16M128").as_deref() == Ok("1") {
-                c.q4tp_mm_coop_f16_m128.as_ref().or(c.q4tp_mm_coop_f16.as_ref())
-            } else {
-                c.q4tp_mm_coop_f16.as_ref()
-            };
-            (pipe, &bytes[..rows * cols * 2])
-        }
+        // (their pipelined and 128-row twins measured slower here: 4.70 and 4.20 s a 1024² step on an A100,
+        // against 3.66 and 3.61)
+        TensorDtype::Q8_2f => (c.q82_mm_coop_s.as_ref(), &bytes[..rows * cols + rows * 2 + cols * 2]),
+        TensorDtype::F16 => (c.q4tp_mm_coop_f16.as_ref(), &bytes[..rows * cols * 2]),
         _ => return false,
     };
     let Some(pipe) = pipe else { return false };
