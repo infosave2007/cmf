@@ -8,7 +8,7 @@
 //!   names the ones kept at q8_2f over a lower base (`layers.N`, a kind
 //!   `to_q`/`to_k`/`to_v`/`to_out`/`w1`/`w2`/`w3`, or `layers.N.<kind>`).
 //!   `llm_cond_proj` (53248 → 4608, once per prompt) is q8_2f unless the
-//!   base is 16-bit. adaLN, the time MLP, `adaln_proj` and the final
+//!   base is 16-bit or `--dit-keep llm_cond_proj` keeps it at the source. adaLN, the time MLP, `adaln_proj` and the final
 //!   modulation stay at the source bf16 (once per step, rows widened on
 //!   the host); the small input/output projections bf16; norms, biases and
 //!   the indicator embeddings f32. `to_q`/`to_k` rows and `norm_q`/`norm_k`
@@ -249,7 +249,15 @@ pub(crate) fn pack(root: &Path, out: &str, o: &PackOpts) -> anyhow::Result<()> {
                     o.dit
                 }
             } else if n == "llm_cond_proj.weight" {
-                if sixteen(o.dit) { o.dit } else { q8 }
+                // `--dit-keep llm_cond_proj` keeps it at the source dtype: it runs once per prompt, on text features
+                // whose few huge channels make its quantization error large
+                if sixteen(o.dit) {
+                    o.dit
+                } else if o.dit_keep.iter().any(|k| k == "llm_cond_proj") {
+                    Codec::Raw
+                } else {
+                    q8
+                }
             } else if t.shape.len() == 2 && !n.ends_with("indicator.weight") {
                 Codec::Raw
             } else {

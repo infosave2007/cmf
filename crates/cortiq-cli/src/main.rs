@@ -3597,7 +3597,9 @@ enum Commands {
         /// Qwen-Image-2.1/MOSS DiT projections kept at q8_2f over the
         /// --quant base. Qwen: `blocks.N`, a projection kind, or
         /// `blocks.N.<kind>`; MOSS: `layers.N`, `q`/`k`/`v`/`o`/
-        /// `ffn_up_gate`/`ffn_down`, or `layers.N.<projection>`.
+        /// `ffn_up_gate`/`ffn_down`, or `layers.N.<projection>`; Ideogram:
+        /// `layers.N`, a kind, `layers.N.<kind>`, or `llm_cond_proj` (kept
+        /// at the source dtype).
         #[arg(long, value_delimiter = ',')]
         dit_keep: Vec<String>,
         /// Qwen-Image-2.1: leave out the vision tower (text-to-image only)
