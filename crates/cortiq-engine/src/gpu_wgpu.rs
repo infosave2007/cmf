@@ -78613,17 +78613,19 @@ pub fn dit_block_seg(
             .write_buffer(&xb, 0, bytemuck::cast_slice(&x[..n * hs]));
     }
     let xn = mk(n * hs, "dit-xn", false);
-    let qtok = mk(n * nh * hd, "dit-qt", false);
-    let ktok = mk(n * nkv * hd, "dit-kt", false);
-    let vtok = mk(n * nkv * hd, "dit-vt", false);
+    // `dit_w`'s tile GEMM writes whole 128-row tiles: its output panels get the padding rows
+    let np = if dw { n.next_multiple_of(dit_w::PAD) } else { n };
+    let qtok = mk(np * nh * hd, "dit-qt", false);
+    let ktok = mk(np * nkv * hd, "dit-kt", false);
+    let vtok = mk(np * nkv * hd, "dit-vt", false);
     let qhm = mk(nh * n * hd, "dit-qh", false);
     let khm = mk(nkv * n * hd, "dit-kh", false);
     let vhm = mk(nkv * n * hd, "dit-vh", false);
     let pan = mk(if flash { 1 } else { nh * n * hd }, "dit-pan", false);
     let attn = mk(n * nh * hd, "dit-attn", false);
-    let proj = mk(n * hs, "dit-proj", false);
-    let gbuf = mk(n * inter, "dit-g", false);
-    let ubuf = mk(n * inter, "dit-u", false);
+    let proj = mk(np * hs, "dit-proj", false);
+    let gbuf = mk(np * inter, "dit-g", false);
+    let ubuf = mk(np * inter, "dit-u", false);
     let abuf = mk(n * inter, "dit-a", false);
     let seg_max = segs.iter().copied().max().unwrap_or(n);
     let scb = mk(if flash { 1 } else { seg_max * seg_max * nh }, "dit-sc", false);

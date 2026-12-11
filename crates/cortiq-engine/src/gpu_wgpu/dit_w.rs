@@ -1,11 +1,13 @@
 //! The image-DiT block's projections over q8_2f, q8_row and f16 weights on wgpu (Vulkan, DX12, Metal): the codecs
 //! of Ideogram 4.6's files, which the q4 tile GEMM of `dit_block_seg` cannot read.
 //!
-//! On 16×16 matrix units (NVIDIA on Vulkan or DX12) the projections run on the tensor cores: q8_2f through
-//! `q82_mm_coop_s`, which reads the int8 word, the row scale and the column field from the tensor's own bytes,
-//! f16 through `q4tp_mm_coop_f16` over the weight itself, both with the activation scale reduced on the card;
-//! and attention through the 256-wide flash kernel of the prompt graph (`pf_flash`), built without its causal
-//! mask. Elsewhere, one 64×64-tiled f32 GEMM, laid out like `q8_mul_mm`: `y[k][rows] = xs[k][cols] · Wᵀ`. An
+//! On matrix units the projections run through Z-Image's tiled GEMM (`zi_mm`, 128×128×32 on NVIDIA's 16×16
+//! fragments, 64×64×32 on Apple's 8×8): an f16 weight is its own plane, a q8 weight is unpacked into a scratch
+//! f16 plane right before its product, and the f32 activations are scaled by their max (reduced on the card)
+//! and rounded to f16 as they are staged. Its output rows are written a whole tile at a time, so the caller pads
+//! the output panels to [`PAD`] rows. Attention runs through the 256-wide flash kernel of the prompt graph
+//! (`pf_flash`, 16×16 fragments only), built without its causal mask. `CMF_DIT_ZIMM=0` takes the parent's
+//! 64-row tensor-core kernels instead (`q82_mm_coop_s`, `q4tp_mm_coop_f16`: a third of the rate). Elsewhere, one 64×64-tiled f32 GEMM, laid out like `q8_mul_mm`: `y[k][rows] = xs[k][cols] · Wᵀ`. An
 //! int8 row is scaled by its row scale at the store, and q8_2f's column field is folded into the activations as
 //! they are staged; an f16 row is unpacked as it is staged. `CMF_DIT_COOP=0` keeps that GEMM and the f32
 //! attention everywhere.
@@ -124,6 +126,7 @@ struct State {
     q8: Option<wgpu::ComputePipeline>,
     f16: Option<wgpu::ComputePipeline>,
     none: Option<wgpu::Buffer>,
+    dq: Option<wgpu::ComputePipeline>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -151,10 +154,14 @@ fn f16s(b: &[u8]) -> Vec<f32> {
 }
 
 fn pipeline(c: &Ctx, entry: &str) -> Option<wgpu::ComputePipeline> {
+    pipeline_src(c, DW_SRC, entry)
+}
+
+fn pipeline_src(c: &Ctx, src: &str, entry: &str) -> Option<wgpu::ComputePipeline> {
     let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("dit_w"),
-        source: wgpu::ShaderSource::Wgsl(DW_SRC.into()),
+        source: wgpu::ShaderSource::Wgsl(src.to_string().into()),
     });
     let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
@@ -169,6 +176,48 @@ fn pipeline(c: &Ctx, entry: &str) -> Option<wgpu::ComputePipeline> {
         return None;
     }
     Some(p)
+}
+
+/// Output panels of [`encode`] are padded to a multiple of this many rows (the largest `zi_mm` M tile).
+pub(super) const PAD: usize = 128;
+
+/// q8 weight → f16 plane `[rows][cols]` (packed pairs), `q · row scale · column field`.
+const DQ_SRC: &str = r#"
+struct QP { rows: u32, cols: u32, col: u32, _p: u32 };
+@group(0) @binding(0) var<storage, read> q: array<u32>;
+@group(0) @binding(1) var<storage, read> qrs: array<f32>;
+@group(0) @binding(2) var<storage, read> qcf: array<f32>;
+@group(0) @binding(3) var<storage, read_write> plane: array<u32>;
+@group(0) @binding(4) var<uniform> qp: QP;
+
+@compute @workgroup_size(256)
+fn dw_dq(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let words = qp.rows * qp.cols / 4u;
+    for (var i = gid.x; i < words; i = i + nwg.x * 256u) {
+        let s = i32(q[i]);
+        let k = (i * 4u) % qp.cols;
+        let r = qrs[(i * 4u) / qp.cols];
+        var v = vec4<f32>(f32((s << 24u) >> 24u), f32((s << 16u) >> 24u), f32((s << 8u) >> 24u), f32(s >> 24u)) * r;
+        if (qp.col != 0u) { v = v * vec4<f32>(qcf[k], qcf[k + 1u], qcf[k + 2u], qcf[k + 3u]); }
+        plane[i * 2u] = pack2x16float(v.xy);
+        plane[i * 2u + 1u] = pack2x16float(v.zw);
+    }
+}
+"#;
+
+/// The `zi_mm` variant for this device (f32 activations scaled on the card, f32 output), when the device has
+/// matrix units and the shared trainer/Z-Image context is the one the block runs on.
+fn zimm_cfg(c: &Ctx) -> Option<super::zimage::MmCfg> {
+    use super::zimage::{Epi, MmCfg, default_cfg, tctx, train_cfg, zctx};
+    if std::env::var("CMF_DIT_COOP").as_deref() == Ok("0") || std::env::var("CMF_DIT_ZIMM").as_deref() == Ok("0") {
+        return None;
+    }
+    if !tctx().is_some_and(|t| std::ptr::eq(t, c)) {
+        return None;
+    }
+    let base = if zctx().is_some() { default_cfg(Epi::F32) } else { train_cfg(Epi::F32) };
+    let g = MmCfg { dscale: true, a32: true, ..base };
+    (g.valid() && PAD % g.bm as usize == 0).then_some(g)
 }
 
 /// Bytes uploaded for single calls since the last [`throttle`] wait.
@@ -214,6 +263,13 @@ fn encode_coop(
     k: usize,
 ) -> bool {
     let e = &model.tensors[idx];
+    if let Some(g) = zimm_cfg(c)
+        && rows % g.bn as usize == 0
+        && cols % g.bk as usize == 0
+        && encode_zimm(c, enc, g, model, idx, xs, y, rows, cols, k)
+    {
+        return true;
+    }
     if !coop_on(c) || cols % 32 != 0 || rows % 2 != 0 {
         return false;
     }
@@ -256,6 +312,104 @@ fn encode_coop(
     true
 }
 
+/// The `zi_mm` product (see the module doc); `y` must hold `k` rounded up to [`PAD`] rows.
+#[allow(clippy::too_many_arguments)]
+fn encode_zimm(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    g: super::zimage::MmCfg,
+    model: &Arc<CmfModel>,
+    idx: usize,
+    xs: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    rows: usize,
+    cols: usize,
+    k: usize,
+) -> bool {
+    let e = &model.tensors[idx];
+    let bytes = model.entry_bytes(e);
+    let uid = model.uid() as usize;
+    let Some(mm) = super::zimage::mm_pipe(c, g) else { return false };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("dit_w: projections on zi_mm {}x{}x{}, {}x{} fragments", g.bm, g.bn, g.bk, g.frag, g.frag));
+    let plane = match e.dtype {
+        TensorDtype::F16 => weight(c, (uid, idx), &bytes[..rows * cols * 2], layer_of_name(&e.name)),
+        TensorDtype::Q8_2f | TensorDtype::Q8Row => {
+            let col = e.dtype == TensorDtype::Q8_2f;
+            let mut gs = STATE.lock().unwrap();
+            if gs.as_ref().is_none_or(|s| s.uid != uid) {
+                *gs = Some(State { uid, scales: HashMap::new(), q8: None, f16: None, none: None, dq: None });
+            }
+            let st = gs.as_mut().unwrap();
+            if st.dq.is_none() {
+                st.dq = pipeline_src(c, DQ_SRC, "dw_dq");
+            }
+            let Some(dq) = st.dq.clone() else { return false };
+            let (rs, cf, _) = st
+                .scales
+                .entry(idx)
+                .or_insert_with(|| scales(c, bytes, rows, cols, col))
+                .clone();
+            drop(gs);
+            let w = weight(c, (uid, idx), &bytes[..rows * cols], layer_of_name(&e.name));
+            let plane = pooled(c, "dit_w plane", (rows * cols * 2) as u64);
+            let u = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dw_dq p"),
+                contents: bytemuck::cast_slice(&[rows as u32, cols as u32, col as u32, 0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dw_dq"),
+                layout: &dq.get_bind_group_layout(0),
+                entries: &[bind_buf(0, &w), bind_buf(1, &rs), bind_buf(2, &cf), bind_buf(3, &plane), bind_buf(4, &u)],
+            });
+            let mut pass = begin_pass(enc);
+            pass.set_pipeline(&dq);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(((rows * cols / 4) as u32).div_ceil(256).min(16384), 1, 1);
+            plane
+        }
+        _ => return false,
+    };
+    let asc = c.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dit_w ascale"),
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    if !encode_act_absmax(c, enc, xs, k * cols, &asc) {
+        return false;
+    }
+    let a = super::zimage::MmArgs {
+        m: k as u32,
+        n: rows as u32,
+        k: cols as u32,
+        ldo: rows as u32,
+        ocol: 0,
+        arow: 0,
+        oscale: 1.0,
+        conv: [0; 3],
+    };
+    let u = super::zimage::mm_uniform(c, &a);
+    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dit_w zi_mm"),
+        layout: &mm.get_bind_group_layout(0),
+        entries: &[bind_buf(0, &plane), bind_buf(1, xs), bind_buf(2, y), bind_buf(3, &u), bind_buf(4, &asc)],
+    });
+    let mut pass = begin_pass(enc);
+    pass.set_pipeline(&mm);
+    pass.set_bind_group(0, &bind, &[]);
+    pass.dispatch_workgroups(rows as u32 / g.bn, (k as u32).div_ceil(g.bm), 1);
+    true
+}
+
+/// The f32 row scales and column field of a q8 weight (`[1.0]` without a column field).
+fn scales(c: &Ctx, bytes: &[u8], rows: usize, cols: usize, col: bool) -> (wgpu::Buffer, wgpu::Buffer, bool) {
+    let rs = f16s(&bytes[rows * cols..rows * cols + rows * 2]);
+    let cf = if col { f16s(&bytes[rows * cols + rows * 2..rows * cols + rows * 2 + cols * 2]) } else { vec![1.0] };
+    (storage(c, bytemuck::cast_slice(&rs), "dit_w rs"), storage(c, bytemuck::cast_slice(&cf), "dit_w cf"), col)
+}
+
 /// Encode `y[k][rows] = xs[k][cols] · Wᵀ` for weight `idx` into `enc`. `false`: nothing was encoded (a codec or
 /// shape [`reads`] refuses, or a pipeline that did not compile).
 #[allow(clippy::too_many_arguments)]
@@ -283,7 +437,7 @@ pub(super) fn encode(
     let uid = model.uid() as usize;
     let mut g = STATE.lock().unwrap();
     if g.as_ref().is_none_or(|s| s.uid != uid) {
-        *g = Some(State { uid, scales: HashMap::new(), q8: None, f16: None, none: None });
+        *g = Some(State { uid, scales: HashMap::new(), q8: None, f16: None, none: None, dq: None });
     }
     let s = g.as_mut().unwrap();
     let pipe = if q8 { &mut s.q8 } else { &mut s.f16 };
@@ -295,16 +449,7 @@ pub(super) fn encode(
     let (rs, cf, col) = if q8 {
         s.scales
             .entry(idx)
-            .or_insert_with(|| {
-                let rs = f16s(&bytes[rows * cols..rows * cols + rows * 2]);
-                let col = e.dtype == TensorDtype::Q8_2f;
-                let cf = if col { f16s(&bytes[rows * cols + rows * 2..rows * cols + rows * 2 + cols * 2]) } else { vec![1.0] };
-                (
-                    storage(c, bytemuck::cast_slice(&rs), "dit_w rs"),
-                    storage(c, bytemuck::cast_slice(&cf), "dit_w cf"),
-                    col,
-                )
-            })
+            .or_insert_with(|| scales(c, bytes, rows, cols, e.dtype == TensorDtype::Q8_2f))
             .clone()
     } else {
         (none.clone(), none.clone(), false)
@@ -523,7 +668,7 @@ mod tests {
     fn sources_validate() {
         let flash = super::flash_src().expect("pf_flash changed: the bidirectional edit no longer applies");
         assert!(!flash.contains("<= qpos"));
-        for s in [flash, super::DW_SRC.to_string(), super::H16_SRC.to_string()] {
+        for s in [flash, super::DW_SRC.to_string(), super::H16_SRC.to_string(), super::DQ_SRC.to_string()] {
             let module = wgpu::naga::front::wgsl::parse_str(&s).unwrap_or_else(|e| panic!("{e}"));
             wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
                 .validate(&module)
