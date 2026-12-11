@@ -582,7 +582,7 @@ fn ideogram_pack_and_generate_end_to_end() {
 }
 
 /// The DiT blocks on this machine's GPU backend (q4tp: Metal, wgpu and CUDA
-/// all read it; CUDA also q8_2f and f16) against the host path, on the same
+/// all read it; CUDA and wgpu also q8_2f and f16) against the host path, on the same
 /// seed. Needs a device:
 /// `cargo test -p cortiq-cli --test ideogram_cli -- --ignored`
 /// (`CMF_IDEOGRAM_TEST_GPU=cuda` / `wgpu` for those backends; wgpu on
@@ -604,6 +604,13 @@ fn ideogram_device_blocks_match_the_host() {
             ("f16", "f16", "none", ""),
             ("mix", "f16", "to_q,to_k,to_v,to_out,w2", ""),
             ("f16_stream", "f16", "none", "1"),
+        ]
+    } else if gpu == "wgpu" {
+        &[
+            ("q4tp", "q4tp", "none", ""),
+            ("q8", "q8", "none", ""),
+            ("f16", "f16", "none", ""),
+            ("mix", "f16", "to_q,to_k,to_v,to_out,w2", ""),
         ]
     } else {
         &[("q4tp", "q4tp", "none", "")]

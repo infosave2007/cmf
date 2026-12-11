@@ -23,6 +23,8 @@ pub mod ksr;
 pub mod s2v;
 pub mod s2v_vae;
 pub mod zimage;
+// The DiT block's q8_2f / q8_row / f16 projections (Ideogram 4.6) — child module, `gpu_wgpu/dit_w.rs`.
+mod dit_w;
 // Qwen-Image-2.1 denoiser and resident VAE decoder — child modules,
 // `gpu_wgpu/qi21.rs` and `gpu_wgpu/qi21_vae.rs`.
 pub(crate) mod qi21;
@@ -78456,6 +78458,16 @@ pub fn qwen_image_attention(
 /// send both branches through as one batch and still never let them
 /// meet in a score matrix), everything position-wise sees the whole
 /// batch. A single-element slice is the plain one-sequence block.
+/// A tiny buffer standing in for a weight `dit_w` fetches itself.
+fn dit_w_placeholder(c: &Ctx) -> wgpu::Buffer {
+    c.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dit-w-placeholder"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
 pub fn dit_block_seg(
     model: &Arc<CmfModel>,
     a: &crate::gpu::DitBlockArgs,
@@ -78487,20 +78499,32 @@ pub fn dit_block_seg(
         bail("rope len");
         return false;
     }
+    // q8_2f / q8_row / f16 projections go through `dit_w`'s GEMM, which fetches its own weights; the
+    // placeholders below are never read
+    let dw = [
+        (a.wq, nh * hd, hs),
+        (a.wk, nkv * hd, hs),
+        (a.wv, nkv * hd, hs),
+        (a.wo, hs, nh * hd),
+        (a.w1, inter, hs),
+        (a.w3, inter, hs),
+        (a.w2, hs, inter),
+    ]
+    .iter()
+    .all(|&(i, r, co)| dit_w::reads(model, i, r, co));
+    let weight = |idx: usize, rows: usize, cols: usize| {
+        if dw { Some(dit_w_placeholder(c)) } else { tensor_weight(c, model, idx, rows, cols) }
+    };
     let (Some(wq), Some(wk), Some(wv), Some(wo)) = (
-        tensor_weight(c, model, a.wq, nh * hd, hs),
-        tensor_weight(c, model, a.wk, nkv * hd, hs),
-        tensor_weight(c, model, a.wv, nkv * hd, hs),
-        tensor_weight(c, model, a.wo, hs, nh * hd),
+        weight(a.wq, nh * hd, hs),
+        weight(a.wk, nkv * hd, hs),
+        weight(a.wv, nkv * hd, hs),
+        weight(a.wo, hs, nh * hd),
     ) else {
         bail("weights");
         return false;
     };
-    let (Some(w1), Some(w3), Some(w2)) = (
-        tensor_weight(c, model, a.w1, inter, hs),
-        tensor_weight(c, model, a.w3, inter, hs),
-        tensor_weight(c, model, a.w2, hs, inter),
-    ) else {
+    let (Some(w1), Some(w3), Some(w2)) = (weight(a.w1, inter, hs), weight(a.w3, inter, hs), weight(a.w2, hs, inter)) else {
         bail("weights");
         return false;
     };
@@ -78688,6 +78712,11 @@ pub fn dit_block_seg(
                   rows: usize,
                   cols: usize,
                   k: usize| {
+        if dw {
+            // `reads` vetted every weight above, so this encodes
+            let _ = dit_w::encode(c, enc, model, idx, xs, y, rows, cols, k);
+            return;
+        }
         if coop16 && cols % 2 == 0 {
             // Cached per weight: the unpack pass is encoded on the FIRST
             // step only, and the remaining twenty-nine read the plane.
