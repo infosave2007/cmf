@@ -230,6 +230,8 @@ pub fn generate_images(
             let mut enc = crate::qwen3te::Qwen3Encoder::from_cmf(&model)?;
             enc.set_exact_q8(true);
             let taps = enc.encode_taps(&ids, &recipe.taps)?;
+            drop(enc);
+            crate::gpu::stage_done(&model);
             let hidden = taps[0].len() / n_text;
             ideogram::interleave_taps(&taps, n_text, hidden)
         }
@@ -334,6 +336,9 @@ pub fn generate_images(
     }
     drop(prep);
     drop(dit);
+    // the card holds the DiT's weights in their codec: drop them, or a card sized for the DiT has no room
+    // left for the decoder's activations (a 12 GB card at 1024²)
+    crate::gpu::stage_done(&model);
     drop(_stage);
 
     // ── VAE
