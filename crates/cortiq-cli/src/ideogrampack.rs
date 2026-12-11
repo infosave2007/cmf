@@ -395,9 +395,16 @@ pub(crate) fn pack(root: &Path, out: &str, o: &PackOpts) -> anyhow::Result<()> {
                         s.spawn(move || match it.xform {
                             Xform::None => zp::encode(t, raw, it.codec),
                             Xform::PairRows => {
-                                ensure!(t.shape[0] == heads * hd, "{}: {} rows, not heads·head_dim", t.name, t.shape[0]);
-                                let row_bytes = raw.len() / t.shape[0];
-                                zp::encode(t, &pair_rows(raw, heads, hd, row_bytes), it.codec)
+                                // to_q / to_k rows are [heads·hd]; norm_q / norm_k are one [hd] vector every head shares
+                                let rows = t.shape[0];
+                                ensure!(
+                                    rows == heads * hd || (t.shape.len() == 1 && rows == hd),
+                                    "{}: {} rows, not heads·head_dim or head_dim",
+                                    t.name,
+                                    rows
+                                );
+                                let row_bytes = raw.len() / rows;
+                                zp::encode(t, &pair_rows(raw, rows / hd, hd, row_bytes), it.codec)
                             }
                         })
                     })

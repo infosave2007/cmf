@@ -1,6 +1,6 @@
 //! Ideogram 4.6 end to end on a tiny synthetic pipeline: a diffusers
 //! `Ideogram46Pipeline` directory with the real tensor names and layouts
-//! (a 2-layer DiT with one 256-wide head, a 36-layer 64-wide Qwen3 text
+//! (a 2-layer DiT with two 256-wide heads, a 36-layer 64-wide Qwen3 text
 //! model so all 13 taps exist, a 32-channel Flux2 VAE), packed by
 //! `imagine-pack` at q8 and at the source dtypes, then run by `imagine`
 //! for text to image and for an edit with snapback. Checks the files load,
@@ -79,7 +79,8 @@ fn write_safetensors(path: &Path, tensors: &[T], bf16: bool) {
     std::fs::write(path, out).unwrap();
 }
 
-const DIM: usize = 256; // one head of 256
+const HD: usize = 256;
+const DIM: usize = 2 * HD; // two heads of 256, so a q/k norm shared by the heads is tested
 const FFN: usize = 512;
 const ADALN: usize = 64;
 const LAYERS: usize = 2;
@@ -118,8 +119,8 @@ fn dit_tensors(r: &mut Rng) -> Vec<T> {
         for q in ["to_q", "to_k", "to_v", "to_out.0"] {
             lin(&mut t, r, &format!("{p}.attention.{q}"), DIM, DIM, false, 0.06);
         }
-        t.push((format!("{p}.attention.norm_q.weight"), vec![DIM], r.vals(DIM, 0.2).iter().map(|v| 1.0 + v).collect()));
-        t.push((format!("{p}.attention.norm_k.weight"), vec![DIM], r.vals(DIM, 0.2).iter().map(|v| 1.0 + v).collect()));
+        t.push((format!("{p}.attention.norm_q.weight"), vec![HD], r.vals(HD, 0.2).iter().map(|v| 1.0 + v).collect()));
+        t.push((format!("{p}.attention.norm_k.weight"), vec![HD], r.vals(HD, 0.2).iter().map(|v| 1.0 + v).collect()));
         lin(&mut t, r, &format!("{p}.feed_forward.w1"), FFN, DIM, false, 0.06);
         lin(&mut t, r, &format!("{p}.feed_forward.w3"), FFN, DIM, false, 0.06);
         lin(&mut t, r, &format!("{p}.feed_forward.w2"), DIM, FFN, false, 0.04);
@@ -243,9 +244,9 @@ fn pipeline_dir(tag: &str) -> PathBuf {
     w("model_index.json", json!({"_class_name": "Ideogram46Pipeline"}));
     w(
         "transformer/config.json",
-        json!({"_class_name": "Ideogram46Transformer2DModel", "adaln_dim": ADALN, "attention_head_dim": 256,
+        json!({"_class_name": "Ideogram46Transformer2DModel", "adaln_dim": ADALN, "attention_head_dim": HD,
                "in_channels": 4 * ZC, "intermediate_size": FFN, "llm_features_dim": TE_H * 13,
-               "mrope_section": [24, 20, 20], "norm_eps": 1e-5, "num_attention_heads": 1, "num_layers": LAYERS,
+               "mrope_section": [24, 20, 20], "norm_eps": 1e-5, "num_attention_heads": DIM / HD, "num_layers": LAYERS,
                "ref_in_channels": 16 * ZC, "rope_theta": 5000000}),
     );
     w(
