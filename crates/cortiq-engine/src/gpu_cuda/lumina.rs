@@ -166,11 +166,11 @@ pub(super) unsafe fn block_dev(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, a
     // ── attention ──
     unsafe {
         c.launch(f.norm, rows, 256, 0, kargs!(xb, xn, at(o_n1), at(o_sm), hsi, eps, 1.0f32))?;
-        expand(c, st, model, a.wq, w, true, true)?;
+        expand(c, st, model, a.wq, w, keep_if_room(st, model, a.wq), true)?;
         c.gemm(true, false, qd, n, hs, 1.0, w, hs, xn, hs, 0.0, y, qd, Gemm::Half)?;
-        expand(c, st, model, a.wk, w2, true, true)?;
+        expand(c, st, model, a.wk, w2, keep_if_room(st, model, a.wk), true)?;
         c.gemm(true, false, kd, n, hs, 1.0, w2, hs, xn, hs, 0.0, y2, kd, Gemm::Half)?;
-        expand(c, st, model, a.wv, w, true, true)?;
+        expand(c, st, model, a.wv, w, keep_if_room(st, model, a.wv), true)?;
         c.gemm(true, false, kd, n, hs, 1.0, w, hs, xn, hs, 0.0, y3, kd, Gemm::Half)?;
     }
     let scale = 1.0 / (hd as f32).sqrt();
@@ -201,7 +201,7 @@ pub(super) unsafe fn block_dev(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, a
         r0 += sn;
     }
     unsafe {
-        expand(c, st, model, a.wo, w, true, true)?;
+        expand(c, st, model, a.wo, w, keep_if_room(st, model, a.wo), true)?;
         c.gemm(true, false, hs, n, qd, 1.0, w, qd, ao, qd, 0.0, y, hs, Gemm::Half)?;
         c.launch(f.res, rows, 256, 0, kargs!(xb, y, at(o_n2), at(o_gm), hsi, eps))?;
     }
@@ -210,13 +210,13 @@ pub(super) unsafe fn block_dev(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, a
     const INV: f32 = 1.0 / 64.0;
     unsafe {
         c.launch(f.norm, rows, 256, 0, kargs!(xb, xn, at(o_f1), at(o_sf), hsi, eps, 1.0f32))?;
-        expand(c, st, model, a.w1, w, true, true)?;
+        expand(c, st, model, a.w1, w, keep_if_room(st, model, a.w1), true)?;
         c.gemm(true, false, inter, n, hs, 1.0, w, hs, xn, hs, 0.0, y, inter, Gemm::Half)?;
-        expand(c, st, model, a.w3, w2, true, true)?;
+        expand(c, st, model, a.w3, w2, keep_if_room(st, model, a.w3), true)?;
         c.gemm(true, false, inter, n, hs, 1.0, w2, hs, xn, hs, 0.0, y2, inter, Gemm::Half)?;
         let total = (n * inter) as u64;
         c.launch(f.swiglu, (total.div_ceil(256) as u32, 1), 256, 0, kargs!(y, y2, xn, INV, total))?;
-        expand(c, st, model, a.w2, w, true, true)?;
+        expand(c, st, model, a.w2, w, keep_if_room(st, model, a.w2), true)?;
         c.gemm(true, false, hs, n, inter, 1.0 / INV, w, inter, xn, inter, 0.0, y, hs, Gemm::Half)?;
         c.launch(f.res, rows, 256, 0, kargs!(xb, y, at(o_f2), at(o_gf), hsi, eps))?;
     }

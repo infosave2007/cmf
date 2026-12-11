@@ -432,6 +432,25 @@ fn packed_dev_bytes(kind: u8, rows: usize, cols: usize) -> u64 {
     }
 }
 
+/// Whether a weight of `need` bytes may stay on the card: it must leave
+/// `KEEP_RESERVE` free for what streams through and for the working buffers
+/// a larger call allocates, and the process must stay under
+/// `CMF_GPU_VRAM_MB`. A weight that may not streams through a slot instead
+/// (an f16 DiT of 17 GB on a 12 GB card ran out of memory on block 21).
+fn room_for(need: u64) -> bool {
+    const KEEP_RESERVE: u64 = 768 << 20;
+    let Ok((free, total)) = cu::mem_get_info() else { return false };
+    let (free, total) = (free as u64, total as u64);
+    free >= need + KEEP_RESERVE && ceiling().is_none_or(|cap| total - free + need + KEEP_RESERVE <= cap)
+}
+
+/// `expand`'s `keep` for a caller that does not plan the card's memory
+/// ahead (the one-block DiT path): resident already, or room for it.
+pub(super) fn keep_if_room(st: &State, model: &Arc<CmfModel>, idx: usize) -> bool {
+    st.h3.mats.contains_key(&(model.uid(), idx))
+        || packed(model, idx).is_ok_and(|(kind, rows, cols, _)| room_for(packed_dev_bytes(kind, rows, cols)))
+}
+
 fn dev_bytes(m: &DevMat) -> u64 {
     (m.w.bytes + m.aux0.as_ref().map_or(0, |b| b.bytes) + m.aux1.as_ref().map_or(0, |b| b.bytes)) as u64
 }

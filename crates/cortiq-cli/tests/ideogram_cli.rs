@@ -16,8 +16,13 @@ fn cortiq(args: &[&str]) -> Output {
 }
 
 fn cortiq_gpu(args: &[&str], gpu: &str) -> Output {
+    cortiq_gpu_env(args, gpu, &[])
+}
+
+fn cortiq_gpu_env(args: &[&str], gpu: &str, env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cortiq"))
         .args(args)
+        .envs(env.iter().copied())
         .env("CMF_GPU", gpu)
         .env("CMF_IDEOGRAM_PROF", "1")
         .env("RUST_LOG", "warn")
@@ -590,18 +595,20 @@ fn ideogram_device_blocks_match_the_host() {
     std::fs::create_dir_all(&dir).unwrap();
     // CMF_IDEOGRAM_TEST_GPU picks the backend: 1 (the default one), wgpu, cuda
     let gpu = std::env::var("CMF_IDEOGRAM_TEST_GPU").unwrap_or_else(|_| "1".into());
-    // (name, --quant, --dit-keep): "mix" holds w1/w3 at f16 and the rest at q8_2f, one codec per weight
-    let codecs: &[(&str, &str, &str)] = if gpu == "cuda" {
+    // (name, --quant, --dit-keep, CMF_GPU_VRAM_MB): "mix" holds w1/w3 at f16 and the rest at q8_2f, one codec per
+    // weight; "f16_stream" runs under a ceiling no weight fits, so every weight streams through the slot
+    let codecs: &[(&str, &str, &str, &str)] = if gpu == "cuda" {
         &[
-            ("q4tp", "q4tp", "none"),
-            ("q8", "q8", "none"),
-            ("f16", "f16", "none"),
-            ("mix", "f16", "to_q,to_k,to_v,to_out,w2"),
+            ("q4tp", "q4tp", "none", ""),
+            ("q8", "q8", "none", ""),
+            ("f16", "f16", "none", ""),
+            ("mix", "f16", "to_q,to_k,to_v,to_out,w2", ""),
+            ("f16_stream", "f16", "none", "1"),
         ]
     } else {
-        &[("q4tp", "q4tp", "none")]
+        &[("q4tp", "q4tp", "none", "")]
     };
-    for &(codec, quant, keep) in codecs {
+    for &(codec, quant, keep, vram) in codecs {
         let cmf = dir.join(format!("{codec}.cmf"));
         let cs = cmf.to_str().unwrap();
         ok(&cortiq(&[
@@ -618,7 +625,7 @@ fn ideogram_device_blocks_match_the_host() {
         ]));
         let run = |gpu: &str| {
             let o = dir.join(format!("{codec}_gpu{gpu}.png"));
-            let out = cortiq_gpu(
+            let out = cortiq_gpu_env(
                 &[
                     "imagine",
                     cs,
@@ -636,6 +643,11 @@ fn ideogram_device_blocks_match_the_host() {
                     o.to_str().unwrap(),
                 ],
                 gpu,
+                if vram.is_empty() || gpu == "0" {
+                    &[]
+                } else {
+                    &[("CMF_GPU_VRAM_MB", vram)]
+                },
             );
             ok(&out);
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
