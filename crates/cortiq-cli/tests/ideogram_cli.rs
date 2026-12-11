@@ -625,6 +625,11 @@ fn ideogram_device_blocks_match_the_host() {
         ]));
         let run = |gpu: &str| {
             let o = dir.join(format!("{codec}_gpu{gpu}.png"));
+            let env: Vec<(&str, &str)> = if vram.is_empty() || gpu == "0" {
+                Vec::new()
+            } else {
+                vec![("CMF_GPU_VRAM_MB", vram)]
+            };
             let out = cortiq_gpu_env(
                 &[
                     "imagine",
@@ -643,11 +648,7 @@ fn ideogram_device_blocks_match_the_host() {
                     o.to_str().unwrap(),
                 ],
                 gpu,
-                if vram.is_empty() || gpu == "0" {
-                    &[]
-                } else {
-                    &[("CMF_GPU_VRAM_MB", vram)]
-                },
+                &env,
             );
             ok(&out);
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
