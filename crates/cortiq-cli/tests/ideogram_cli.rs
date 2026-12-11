@@ -328,7 +328,12 @@ fn ideogram_pack_and_generate_end_to_end() {
     let cmf = dir.join("q8.cmf");
     let bad = cortiq(&["imagine", cmf.to_str().unwrap(), "--prompt", "x", "--cfg", "4", "--out", "/dev/null"]);
     assert!(!bad.status.success());
-    let _ = std::fs::remove_dir_all(&root);
+    // CMF_IDEOGRAM_KEEP=1 leaves the synthetic pipeline and its packs for manual runs
+    if std::env::var_os("CMF_IDEOGRAM_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&root);
+    } else {
+        eprintln!("kept {}", root.display());
+    }
 }
 
 /// The DiT blocks on this machine's GPU backend (q4tp: Metal, wgpu and CUDA

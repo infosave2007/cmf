@@ -209,6 +209,7 @@ pub fn generate_images(
     let vocab = model.vocab.as_deref().ok_or("Ideogram .cmf has no embedded tokenizer")?;
     let tok = Tokenizer::from_bytes(vocab).map_err(|e| format!("tokenizer: {e}"))?;
     let ids = tok.encode(&chat_text(prompt, !refs.is_empty()));
+    trace_write("tokens", &ids.iter().map(|&i| i as f32).collect::<Vec<f32>>())?;
     if ids.len() > recipe.max_text_tokens {
         return Err(format!(
             "prompt has {} tokens, more than the model's {}",
