@@ -1119,8 +1119,8 @@ impl IdeogramDit {
     }
 
     /// Can this backend run the blocks? The shared whole-block entry
-    /// (`gpu::dit_block`) reads q8/q8_2f/q4tp planes on CUDA and q4tp/q4t
-    /// on Metal and wgpu.
+    /// (`gpu::dit_block`) reads q8/q8_2f/q4tp/f16 planes on CUDA and
+    /// q4tp/q4t on Metal and wgpu.
     pub fn device_backend(&self) -> Option<String> {
         if !gpu_allowed() || self.device_off.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
@@ -1128,7 +1128,7 @@ impl IdeogramDit {
         let dt = self.block_dtype()?;
         let be = crate::gpu::backend_name();
         let ok = match be.as_str() {
-            "cuda" => matches!(dt, TensorDtype::Q4TiledP | TensorDtype::Q8_2f | TensorDtype::Q8Row),
+            "cuda" => matches!(dt, TensorDtype::Q4TiledP | TensorDtype::Q8_2f | TensorDtype::Q8Row | TensorDtype::F16),
             "metal" | "wgpu" => matches!(dt, TensorDtype::Q4TiledP | TensorDtype::Q4Tiled),
             _ => false,
         };

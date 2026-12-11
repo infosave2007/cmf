@@ -411,6 +411,8 @@ fn packed(model: &Arc<CmfModel>, idx: usize) -> Res<(u8, usize, usize, &[u8])> {
         TensorDtype::Q8_2f => 7u8,
         // int8 rows without the column field: kind 7's planes with a field of ones
         TensorDtype::Q8Row => 8u8,
+        // stored at f16: the plane is the bytes themselves
+        TensorDtype::F16 => crate::gpu::GRAPH_KIND_F16,
         d => return Err(format!("{}: codec {d:?} has no CUDA plane", e.name)),
     };
     if e.shape.len() != 2 {
@@ -425,6 +427,7 @@ fn packed_dev_bytes(kind: u8, rows: usize, cols: usize) -> u64 {
     let page = |b: usize| (b + 64).next_multiple_of(2 << 20) as u64;
     match kind {
         6 => page(rows * (cols / 32) * 16) + page(rows * (cols / 32)) + page(rows * 32 * 4),
+        crate::gpu::GRAPH_KIND_F16 => page(rows * cols * 2),
         _ => page(rows * cols) + page(rows * 4) + page(cols * 4),
     }
 }
@@ -437,10 +440,20 @@ fn dev_bytes(m: &DevMat) -> u64 {
 enum HostPlanes<'a> {
     Q4tp(&'a [u8], Vec<u8>, Vec<f32>),
     Q8(&'a [u8], Vec<f32>, Vec<f32>),
+    F16(&'a [u8]),
 }
 
 fn host_planes(kind: u8, bytes: &[u8], rows: usize, cols: usize) -> Res<HostPlanes<'_>> {
     match kind {
+        crate::gpu::GRAPH_KIND_F16 => {
+            if cols % 16 != 0 {
+                return Err("f16 width not a multiple of 16".into());
+            }
+            if bytes.len() < rows * cols * 2 {
+                return Err("f16 payload shorter than its rows".into());
+            }
+            Ok(HostPlanes::F16(&bytes[..rows * cols * 2]))
+        }
         6 => {
             use cortiq_core::quant::{GROUP_SIZE, q4tp_code, q4tp_ladder, q4tp_sections};
             if cols % GROUP_SIZE != 0 {
@@ -516,6 +529,8 @@ unsafe fn expand(
     let f = match (kind, half) {
         (6, true) => c.f.expand_q4tp_h,
         (6, false) => c.f.expand_q4tp,
+        (crate::gpu::GRAPH_KIND_F16, true) => c.f.expand_f16_h,
+        (crate::gpu::GRAPH_KIND_F16, false) => c.f.expand_f16,
         (_, true) => c.f.expand_q8_h,
         (_, false) => c.f.expand_q8,
     };
@@ -542,6 +557,7 @@ unsafe fn expand(
                 let tp = std::time::Instant::now();
                 let (body, a0, a1): (&[u8], Vec<u8>, Vec<f32>) = match host_planes(kind, bytes, rows, cols)? {
                     HostPlanes::Q4tp(b, codes, lad) => (b, codes, lad),
+                    HostPlanes::F16(b) => (b, Vec::new(), Vec::new()),
                     HostPlanes::Q8(b, rs, col) => {
                         // the row scales ride the byte slot as raw f32 bytes
                         let raw: Vec<u8> = rs.iter().flat_map(|v| v.to_le_bytes()).collect();
