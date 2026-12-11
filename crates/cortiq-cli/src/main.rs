@@ -3574,7 +3574,7 @@ enum Commands {
         te_embed_quant: Option<String>,
         /// Z-Image / Qwen-Image-2.1 / MOSS text-encoder projections kept at
         /// source precision (comma list: `layers.N.mlp.down_proj` or a suffix
-        /// like `down_proj`; Z-Image defaults layer 6; MOSS/Qwen default none;
+        /// like `down_proj`; Z-Image and Ideogram default layer 6; MOSS/Qwen default none;
         /// a whole `layers.N` also works; `none` keeps nothing)
         #[arg(long, value_delimiter = ',')]
         te_keep: Vec<String>,
@@ -6940,7 +6940,13 @@ async fn cortiq_main() -> anyhow::Result<()> {
                         dit: zimagepack::parse_codec(quant.as_deref().unwrap_or(ideogrampack::DEFAULT_DIT_CODEC))?,
                         te: zimagepack::parse_codec(te_quant.as_deref().unwrap_or(ideogrampack::DEFAULT_TE_CODEC))?,
                         dit_keep: dit_keep.into_iter().filter(|k| k != "none").collect(),
-                        te_keep: te_keep.into_iter().filter(|k| k != "none").collect(),
+                        // Qwen3-VL-8B's layer 6 MLP writes the massive channels (|h| ~ 13000), as in Z-Image's
+                        // Qwen3: at q8 its down_proj costs the other channels 6-30 % of their size
+                        te_keep: if te_keep.is_empty() {
+                            ideogrampack::DEFAULT_TE_KEEP.iter().map(|s| s.to_string()).collect()
+                        } else {
+                            te_keep.into_iter().filter(|k| k != "none").collect()
+                        },
                         source_sha: !no_source_sha,
                     },
                 );

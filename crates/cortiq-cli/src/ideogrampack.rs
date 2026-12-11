@@ -40,6 +40,10 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const DEFAULT_DIT_CODEC: &str = "q8";
 pub(crate) const DEFAULT_TE_CODEC: &str = "q8";
+/// Text-encoder projections kept at the source dtype when `--te-keep` is not
+/// given: Qwen3-VL-8B's layer 6 MLP writes the massive channels (|h| ~ 13000),
+/// and at q8 its down_proj costs the other channels 6-30 % of their size.
+pub(crate) const DEFAULT_TE_KEEP: &[&str] = &["layers.6.mlp.down_proj"];
 
 pub(crate) struct PackOpts {
     pub dit: Codec,
