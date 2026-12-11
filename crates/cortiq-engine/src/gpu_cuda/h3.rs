@@ -78,7 +78,7 @@ pub use qi21::{qi21_prefill, qi21_release, qi21_release_key, qi21_step};
 /// The Lumina Next-DiT block, one block a call, on this module's weight store.
 #[path = "lumina.rs"]
 mod lumina;
-pub use lumina::lumina_block;
+pub use lumina::{lumina_block, lumina_blocks};
 
 /// LTX-2.5's blocks as a resident chain, on this module's weight store.
 #[path = "ltx.rs"]

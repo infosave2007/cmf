@@ -1148,12 +1148,17 @@ impl IdeogramDit {
         let mut x = p.cond.clone();
         x.extend(self.embed_image(x_tok, l.n_img()));
         let n = l.rows();
+        let gates: Vec<(Vec<f32>, Vec<f32>)> = (0..self.layers.len())
+            .map(|i| {
+                let m = &mods[i * md..(i + 1) * md];
+                (m[hs..2 * hs].iter().map(|v| v.tanh()).collect(), m[3 * hs..].iter().map(|v| v.tanh()).collect())
+            })
+            .collect();
+        let mut args = Vec::with_capacity(self.layers.len());
         for (i, b) in self.layers.iter().enumerate() {
             let m = &mods[i * md..(i + 1) * md];
             let idx = b.idx?;
-            let gate_msa: Vec<f32> = m[hs..2 * hs].iter().map(|v| v.tanh()).collect();
-            let gate_mlp: Vec<f32> = m[3 * hs..].iter().map(|v| v.tanh()).collect();
-            let args = crate::gpu::DitBlockArgs {
+            args.push(crate::gpu::DitBlockArgs {
                 n,
                 hidden: hs,
                 inter: c.ffn_dim,
@@ -1170,9 +1175,9 @@ impl IdeogramDit {
                 norm_q: &b.norm_q,
                 norm_k: &b.norm_k,
                 s_msa: &m[..hs],
-                gate_msa: &gate_msa,
+                gate_msa: &gates[i].0,
                 s_mlp: &m[2 * hs..3 * hs],
-                gate_mlp: &gate_mlp,
+                gate_mlp: &gates[i].1,
                 wq: idx[0],
                 wk: idx[1],
                 wv: idx[2],
@@ -1183,17 +1188,23 @@ impl IdeogramDit {
                 q4tp,
                 resident_in: false,
                 resident_out: false,
-            };
-            if !crate::gpu::dit_block(&self.model, &args, &mut x) {
-                self.device_off.store(true, std::sync::atomic::Ordering::Relaxed);
-                if i == 0 {
-                    return None;
+            });
+        }
+        // the whole stack with the rows kept on the card (CUDA), else a block a call
+        let stack = std::env::var("CMF_IDEOGRAM_BLOCKWISE").as_deref() != Ok("1");
+        if !(stack && crate::gpu::dit_blocks(&self.model, &args, &mut x)) {
+            for (i, a) in args.iter().enumerate() {
+                if !crate::gpu::dit_block(&self.model, a, &mut x) {
+                    self.device_off.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if i == 0 {
+                        return None;
+                    }
+                    eprintln!("ideogram: the device declined block {i}; the rest of the run is on the CPU");
+                    for j in i..self.layers.len() {
+                        self.block_cpu(j, &mut x, n, (&p.rope.0, &p.rope.1), &mods[j * md..(j + 1) * md]);
+                    }
+                    break;
                 }
-                eprintln!("ideogram: the device declined block {i}; the rest of the run is on the CPU");
-                for j in i..self.layers.len() {
-                    self.block_cpu(j, &mut x, n, (&p.rope.0, &p.rope.1), &mods[j * md..(j + 1) * md]);
-                }
-                break;
             }
         }
         Some(self.final_layer(&x[l.cond_len() * hs..], l.n_img(), final_scale))

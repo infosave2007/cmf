@@ -73,6 +73,49 @@ unsafe fn block(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, a: &DitBlockArgs
     Ok(())
 }
 
+/// Every block of `blocks` in order over `x` `[n][hidden]` (one sequence),
+/// in place: `x` goes up once and comes back once, the blocks run on the
+/// card in between. `false`: nothing was written.
+pub fn lumina_blocks(model: &Arc<CmfModel>, blocks: &[DitBlockArgs<'_>], x: &mut [f32]) -> bool {
+    let Some(c) = ctx() else { return false };
+    let Some(a0) = blocks.first() else { return false };
+    if c.current().is_err()
+        || blocks.iter().any(|a| a.resident_in || a.resident_out || a.n != a0.n || a.hidden != a0.hidden)
+        || std::env::var("CMF_LUMINA_CUDA").as_deref() == Ok("0")
+    {
+        return false;
+    }
+    let mut st = c.st.lock().unwrap();
+    let r = (|| -> Res<()> {
+        if x.len() != a0.n * a0.hidden {
+            return Err("a block of the wrong shape".into());
+        }
+        let xb = st.h3.buf(c, "lb x", a0.n * a0.hidden * 4)?;
+        unsafe {
+            cu::memcpy_htod_async(xb, x, c.stream).map_err(derr)?;
+            for a in blocks {
+                block_dev(c, &mut st, model, a, &[a.n], xb)?;
+            }
+        }
+        let mut out = vec![0f32; a0.n * a0.hidden];
+        unsafe { cu::memcpy_dtoh_async(&mut out, xb, c.stream).map_err(derr)? };
+        c.sync()?;
+        if out.iter().any(|v| !v.is_finite()) {
+            return Err("the blocks produced a value that is not finite".into());
+        }
+        x.copy_from_slice(&out);
+        Ok(())
+    })();
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            let _ = c.sync();
+            decline("lumina blocks", &e);
+            false
+        }
+    }
+}
+
 /// One block over the rows `xb` (`[n][hidden]` f32 on the card), in place
 /// on the card: the Lumina Next-DiT block, and Z-Image's (`zimage.rs`), whose
 /// block is the same arithmetic. The gates arrive `tanh`-ed.
