@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Ideogram 4.6 dev (`docs/IDEOGRAM46.md`): text to image and editing with reference images, one `.cmf` per pipeline.
+  - `cortiq imagine-pack <Ideogram-4.6-dev dir>` packs the DiT (block projections `--quant`, default q8_2f), the
+    Qwen3-VL-8B language model (`--te-quant`, default q8_2f; the vision tower is not packed) and the Flux2 VAE. The
+    q/k rows are reordered into the pair layout of the engine's RoPE kernels, the encoder's `quant_conv` is folded
+    into its `conv_out`, and the reference's f32 rotary table is stored.
+  - `cortiq imagine` runs it on the CPU, with the DiT blocks on CUDA (q8_2f/q8_row/q4tp, rows resident for the whole
+    stack), Metal or wgpu (q4tp). The schedule, the 13-tap text features, the reference latents, PIL-exact bicubic
+    resizing and the snapback of edits follow the reference pipeline (`--no-snapback` turns snapback off).
+  - Optional Hive screening of prompts, references and outputs, as in the reference script
+    (`HIVE_TEXT_MODERATION_KEY` / `HIVE_VISUAL_MODERATION_KEY`). Nothing is sent without a key.
+- `gpu::dit_blocks`: a stack of DiT blocks with the rows resident on CUDA (`lumina_blocks`).
+
 ## [0.9.39] — 2026-12-09
 
 ### Added
