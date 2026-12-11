@@ -693,6 +693,8 @@ pub struct IdeogramDit {
     pub(crate) final_b: Vec<f32>,
     pub(crate) layers: Vec<IdBlock>,
     pool: Option<Arc<Pool>>,
+    /// Set once the device declined a block: the run stays on the host.
+    device_off: std::sync::atomic::AtomicBool,
 }
 
 fn cmf_f32(model: &CmfModel, name: &str) -> Result<Vec<f32>, String> {
@@ -781,6 +783,7 @@ impl IdeogramDit {
             final_b: f("final_layer.linear.bias")?,
             layers,
             pool: Pool::from_env(),
+            device_off: std::sync::atomic::AtomicBool::new(false),
             cfg,
             model: model.clone(),
         })
@@ -1095,7 +1098,105 @@ impl IdeogramDit {
     /// `final_scale` [dim]. Returns v [n_img, 128].
     pub fn step(&self, p: &IdPrepared, step: usize, x_tok: &[f32], mods: &[f32], final_scale: &[f32]) -> Vec<f32> {
         let _ = step;
+        if let Some(v) = self.step_device(p, x_tok, mods, final_scale) {
+            return v;
+        }
         self.step_cpu(p, x_tok, mods, final_scale, &mut |_, _| {})
+    }
+
+    /// The codec every block projection shares, if one does.
+    fn block_dtype(&self) -> Option<TensorDtype> {
+        let mut dt = None;
+        for b in &self.layers {
+            for &i in b.idx.as_ref()? {
+                let d = self.model.tensors.get(i)?.dtype;
+                if *dt.get_or_insert(d) != d {
+                    return None;
+                }
+            }
+        }
+        dt
+    }
+
+    /// Can this backend run the blocks? The shared whole-block entry
+    /// (`gpu::dit_block`) reads q8/q8_2f/q4tp planes on CUDA and q4tp/q4t
+    /// on Metal and wgpu.
+    pub fn device_backend(&self) -> Option<String> {
+        if !gpu_allowed() || self.device_off.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let dt = self.block_dtype()?;
+        let be = crate::gpu::backend_name();
+        let ok = match be.as_str() {
+            "cuda" => matches!(dt, TensorDtype::Q4TiledP | TensorDtype::Q8_2f | TensorDtype::Q8Row),
+            "metal" | "wgpu" => matches!(dt, TensorDtype::Q4TiledP | TensorDtype::Q4Tiled),
+            _ => false,
+        };
+        ok.then_some(be)
+    }
+
+    /// One step with the blocks on the device (embeddings, final layer on
+    /// the host). `None` = the device declined before the first block; a
+    /// decline later finishes the step on the host and turns the device
+    /// off for the rest of the run.
+    fn step_device(&self, p: &IdPrepared, x_tok: &[f32], mods: &[f32], final_scale: &[f32]) -> Option<Vec<f32>> {
+        self.device_backend()?;
+        let l = &p.layout;
+        let c = &self.cfg;
+        let (hs, md) = (c.dim, 4 * c.dim);
+        let q4tp = self.block_dtype() == Some(TensorDtype::Q4TiledP);
+        let mut x = p.cond.clone();
+        x.extend(self.embed_image(x_tok, l.n_img()));
+        let n = l.rows();
+        for (i, b) in self.layers.iter().enumerate() {
+            let m = &mods[i * md..(i + 1) * md];
+            let idx = b.idx?;
+            let gate_msa: Vec<f32> = m[hs..2 * hs].iter().map(|v| v.tanh()).collect();
+            let gate_mlp: Vec<f32> = m[3 * hs..].iter().map(|v| v.tanh()).collect();
+            let args = crate::gpu::DitBlockArgs {
+                n,
+                hidden: hs,
+                inter: c.ffn_dim,
+                nh: c.n_heads,
+                nkv: c.n_heads,
+                hd: c.head_dim,
+                eps: c.norm_eps,
+                rope_cos: &p.rope.0,
+                rope_sin: &p.rope.1,
+                norm1: &b.norm1,
+                norm2: &b.norm2,
+                ffn_norm1: &b.ffn_norm1,
+                ffn_norm2: &b.ffn_norm2,
+                norm_q: &b.norm_q,
+                norm_k: &b.norm_k,
+                s_msa: &m[..hs],
+                gate_msa: &gate_msa,
+                s_mlp: &m[2 * hs..3 * hs],
+                gate_mlp: &gate_mlp,
+                wq: idx[0],
+                wk: idx[1],
+                wv: idx[2],
+                wo: idx[3],
+                w1: idx[4],
+                w3: idx[5],
+                w2: idx[6],
+                q4tp,
+                resident_in: false,
+                resident_out: false,
+            };
+            if !crate::gpu::dit_block(&self.model, &args, &mut x) {
+                self.device_off.store(true, std::sync::atomic::Ordering::Relaxed);
+                if i == 0 {
+                    return None;
+                }
+                eprintln!("ideogram: the device declined block {i}; the rest of the run is on the CPU");
+                for j in i..self.layers.len() {
+                    self.block_cpu(j, &mut x, n, (&p.rope.0, &p.rope.1), &mods[j * md..(j + 1) * md]);
+                }
+                break;
+            }
+        }
+        Some(self.final_layer(&x[l.cond_len() * hs..], l.n_img(), final_scale))
     }
 
     /// The host reference forward with a tap callback (`x_in`, `l{i}_out`,
