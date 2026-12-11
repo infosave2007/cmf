@@ -1158,7 +1158,11 @@ impl IdeogramDit {
     /// decline later finishes the step on the host and turns the device
     /// off for the rest of the run.
     fn step_device(&self, p: &IdPrepared, x_tok: &[f32], mods: &[f32], final_scale: &[f32]) -> Option<Vec<f32>> {
-        self.device_backend()?;
+        let be = self.device_backend()?;
+        // wgpu: the rows stay on the card from the first block to the last (`CMF_IDEOGRAM_CHAIN=0`: in and out of
+        // every block)
+        let chain = be == "wgpu" && std::env::var("CMF_IDEOGRAM_CHAIN").as_deref() != Ok("0");
+        let last = self.layers.len().saturating_sub(1);
         let l = &p.layout;
         let c = &self.cfg;
         let (hs, md) = (c.dim, 4 * c.dim);
@@ -1204,8 +1208,8 @@ impl IdeogramDit {
                 w3: idx[5],
                 w2: idx[6],
                 q4tp,
-                resident_in: false,
-                resident_out: false,
+                resident_in: chain && i > 0,
+                resident_out: chain && i < last,
             });
         }
         // the whole stack with the rows kept on the card (CUDA), else a block a call
@@ -1219,6 +1223,10 @@ impl IdeogramDit {
                         return None;
                     }
                     eprintln!("ideogram: the device declined block {i}; the rest of the run is on the CPU");
+                    // a chained block leaves the rows on the card
+                    if chain {
+                        crate::gpu::dit_state_fetch(&mut x[..n * hs]);
+                    }
                     for j in i..self.layers.len() {
                         self.block_cpu(j, &mut x, n, (&p.rope.0, &p.rope.1), &mods[j * md..(j + 1) * md]);
                     }
