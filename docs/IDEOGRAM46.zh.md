@@ -109,7 +109,9 @@ cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
 - **GPU 上的 DiT。** DiT 块通过 Lumina 和 Z-Image 共用的整块入口运行：
   - CUDA（`CMF_GPU=cuda`）读取 q8_2f/q8_row/q4tp/f16 平面，每个权重各用自己的编解码器，因此混合编解码器的整栈也能运行。
     放得下时，一步的全部 34 个块的权重都留在显卡上，其余部分流式加载；
-  - Metal 和 wgpu 读取 q4tp，每次调用一个块。
+  - wgpu（`CMF_GPU=wgpu`：Vulkan、DX12、Metal）对整个堆栈读取 q4tp/q4t，或以任意组合读取 q8_2f/q8_row/f16；
+    各行从第一个块到最后一个块都留在显卡上，显卡放不下的权重在各自调用时上传；
+  - Metal 读取 q4tp，每次调用一个块。
 - **嵌入、最终层、文本编码器。** 嵌入和最终层在主机上计算。文本编码器也在主机上以精确的 q8 乘积运行，除非设置
   `CMF_IDEOGRAM_TE_GPU=1`。
 - **VAE。** 解码器走与其他 Flux VAE 模型相同的设备路径。
@@ -123,4 +125,5 @@ cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
 | `CMF_IDEOGRAM_FEATS=<raw f32 [L,53248]>` | 跳过文本编码器 |
 | `CMF_IDEOGRAM_GPU=0` | DiT 在 CPU 上运行 |
 | `CMF_IDEOGRAM_BLOCKWISE=1` | CUDA：每个块调用一次，而不是常驻整栈 |
+| `CMF_IDEOGRAM_CHAIN=0` | wgpu：每个块之后各行都返回主机 |
 | `CMF_IDEOGRAM_TE_GPU=1` | 文本编码器在设备上运行 |

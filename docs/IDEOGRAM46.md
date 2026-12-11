@@ -122,7 +122,10 @@ The packer changes the layout in three places:
 - **DiT on a GPU.** The DiT blocks run through the shared whole-block entry that Lumina and Z-Image use:
   - CUDA (`CMF_GPU=cuda`) reads q8_2f/q8_row/q4tp/f16 planes, one codec per weight, so a stack that mixes them runs
     too. Weights stay on the card for all 34 blocks of a step while they fit, and the rest stream;
-  - Metal and wgpu read q4tp, one block per call.
+  - wgpu (`CMF_GPU=wgpu`: Vulkan, DX12, Metal) reads q4tp/q4t for a whole stack, or q8_2f/q8_row/f16 in any mix;
+    the rows stay on the card from the first block to the last, and weights the card has no room for are
+    uploaded for their call;
+  - Metal reads q4tp, one block per call.
 - **Embeddings, final layer, text encoder.** The embeddings and the final layer stay on the host. The text encoder
   runs on the host with exact q8 products unless `CMF_IDEOGRAM_TE_GPU=1`.
 - **VAE.** The decoder takes the same device path as the other Flux-VAE models.
@@ -137,4 +140,5 @@ The packer changes the layout in three places:
 | `CMF_IDEOGRAM_FEATS=<raw f32 [L,53248]>` | skips the text encoder |
 | `CMF_IDEOGRAM_GPU=0` | the DiT on the CPU |
 | `CMF_IDEOGRAM_BLOCKWISE=1` | CUDA: one call per block instead of the resident stack |
+| `CMF_IDEOGRAM_CHAIN=0` | wgpu: the rows go back to the host after every block |
 | `CMF_IDEOGRAM_TE_GPU=1` | the text encoder on the device |
