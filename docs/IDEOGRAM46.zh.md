@@ -64,15 +64,15 @@ Ideogram 的参考脚本用 [Hive](https://thehive.ai/) 审核提示词、每张
 
 ```sh
 hf download ideogram-ai/Ideogram-4.6-dev --local-dir Ideogram-4.6-dev --exclude "magic_prompt_lora/*" "assets/*"
-cortiq imagine-pack Ideogram-4.6-dev --out image-4.6-dev.cmf
+cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
 ```
 
 | 选项 | 含义 |
 |---|---|
-| `--quant` | DiT 块的投影：`q8`（即 q8_2f，默认）、`q4tp`、`raw`（源 bf16） |
+| `--quant` | DiT 块的投影：`q8`（即 q8_2f，默认）、`f16`、`q4tp`、`raw`（源 bf16） |
 | `--te-quant` | 文本编码器的投影：`q8`（默认）、`q4tp`、`raw` |
-| `--dit-keep` | 在较低 `--quant` 下仍保留为 q8_2f 的 DiT 投影：`layers.N`、种类（`to_q`、`to_k`、`to_v`、`to_out`、`w1`、`w2`、`w3`）或 `layers.N.<种类>` |
-| `--te-keep` | 保留为源 bf16 的文本编码器投影（`layers.N` 或种类，例如 `down_proj`） |
+| `--dit-keep` | 无论 `--quant` 为何都保留为 q8_2f 的 DiT 投影：`layers.N`、种类（`to_q`、`to_k`、`to_v`、`to_out`、`w1`、`w2`、`w3`）或 `layers.N.<种类>`；`llm_cond_proj` 让文本特征投影保持源 bf16 |
+| `--te-keep` | 保留为源 bf16 的文本编码器投影（`layers.N`、`layers.N.mlp.down_proj` 或种类，例如 `down_proj`）；默认 `layers.6.mlp.down_proj`，`none` 表示都不保留 |
 | `--no-source-sha` | 不把源分片的哈希写入文件头 |
 
 其余张量的打包方式：
@@ -81,6 +81,19 @@ cortiq imagine-pack Ideogram-4.6-dev --out image-4.6-dev.cmf
 - **q8_2f**：`llm_cond_proj`（53248 → 4608，每个提示词运行一次），基础编解码器为 16 位时除外。
 - **f32**：归一化权重、偏置和指示嵌入。
 - **不打包**：Qwen3-VL 的视觉塔，本流水线从不运行它。
+
+`--te-keep` 的默认值来自文本编码器：Qwen3-VL 第 6 层的 MLP 会写出几个大小约 13 000 的通道（在它之前最大值为 66）。
+在 q8 下，它的 `down_proj` 会让之后每个抽头的其他通道产生其自身大小 6–30% 的误差；将其保持为 bf16 只让文件增加 0.05 GB。
+
+## 编解码器选择
+
+在同一噪声下与 fp32 参考对比，12 步，1024²，CUDA：
+
+- **DiT。** 使用参考实现自己的文本特征时，f16 DiT 与 fp32 的一致度为 57.0 dB，q8_2f DiT 为 29.3 dB。q8_2f 的误差分布
+  在全部 34 层中，以 MLP 和 `to_v`/`to_out` 最多：首尾各两层改为 bf16 没有收益，整个 MLP 改为 bf16 在 256² 下为 36.9 dB。
+- **文本编码器。** q8 加上 bf16 的第 6 层 `down_proj`，使整个 f16 文件达到 38.0 dB。torch 自身的 bf16 运行与其 fp32
+  运行相差 38.6 dB。
+- **速度。** 在 RTX PRO 6000 上，两种 DiT 编解码器每个 1024² 步都是 0.38 秒。在 12 GB 显卡上 f16 DiT 放不下，需要流式加载。
 
 打包器在三处改变布局：
 
@@ -94,11 +107,13 @@ cortiq imagine-pack Ideogram-4.6-dev --out image-4.6-dev.cmf
 
 - **CPU。** 所有阶段都可在 CPU 上运行，这是参考路径。
 - **GPU 上的 DiT。** DiT 块通过 Lumina 和 Z-Image 共用的整块入口运行：
-  - CUDA（`CMF_GPU=cuda`）读取 q8_2f/q8_row/q4tp 平面，一步的全部 34 个块都把行数据留在显卡上；
+  - CUDA（`CMF_GPU=cuda`）读取 q8_2f/q8_row/q4tp/f16 平面，每个权重各用自己的编解码器，因此混合编解码器的整栈也能运行。
+    放得下时，一步的全部 34 个块的权重都留在显卡上，其余部分流式加载；
   - Metal 和 wgpu 读取 q4tp，每次调用一个块。
 - **嵌入、最终层、文本编码器。** 嵌入和最终层在主机上计算。文本编码器也在主机上以精确的 q8 乘积运行，除非设置
   `CMF_IDEOGRAM_TE_GPU=1`。
 - **VAE。** 解码器走与其他 Flux VAE 模型相同的设备路径。
+- **阶段之间。** 每个阶段在下一阶段开始前释放自己在设备上的权重，因此 12 GB 显卡上 VAE 也有空间。
 
 | 变量 | 作用 |
 |---|---|

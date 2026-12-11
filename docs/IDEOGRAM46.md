@@ -70,15 +70,15 @@ warnings are printed and generation continues. cortiq sends nothing anywhere unl
 
 ```sh
 hf download ideogram-ai/Ideogram-4.6-dev --local-dir Ideogram-4.6-dev --exclude "magic_prompt_lora/*" "assets/*"
-cortiq imagine-pack Ideogram-4.6-dev --out image-4.6-dev.cmf
+cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
 ```
 
 | option | meaning |
 |---|---|
-| `--quant` | the DiT block projections: `q8` (q8_2f, the default), `q4tp`, `raw` (the source bf16) |
+| `--quant` | the DiT block projections: `q8` (q8_2f, the default), `f16`, `q4tp`, `raw` (the source bf16) |
 | `--te-quant` | the text encoder projections: `q8` (the default), `q4tp`, `raw` |
-| `--dit-keep` | DiT projections kept at q8_2f over a lower `--quant`: `layers.N`, a kind (`to_q`, `to_k`, `to_v`, `to_out`, `w1`, `w2`, `w3`), or `layers.N.<kind>` |
-| `--te-keep` | text-encoder projections kept at the source bf16 (`layers.N` or a kind such as `down_proj`) |
+| `--dit-keep` | DiT projections kept at q8_2f whatever `--quant` is: `layers.N`, a kind (`to_q`, `to_k`, `to_v`, `to_out`, `w1`, `w2`, `w3`), or `layers.N.<kind>`; `llm_cond_proj` keeps the text-feature projection at the source bf16 |
+| `--te-keep` | text-encoder projections kept at the source bf16 (`layers.N`, `layers.N.mlp.down_proj`, or a kind such as `down_proj`); the default is `layers.6.mlp.down_proj`, `none` keeps nothing |
 | `--no-source-sha` | skip hashing the source shards into the header |
 
 The other tensors are packed as follows:
@@ -88,6 +88,22 @@ The other tensors are packed as follows:
 - **q8_2f**: `llm_cond_proj` (53248 → 4608, once per prompt), unless the base codec is 16-bit.
 - **f32**: norms, biases and the indicator embeddings.
 - **Not packed**: the vision tower of Qwen3-VL, because this pipeline never runs it.
+
+The default `--te-keep` comes from the text encoder: the MLP of Qwen3-VL's layer 6 writes a few channels of
+size ~13 000 (the largest value before it is 66). At q8 its `down_proj` costs the other channels of every later tap
+6–30 % of their size; keeping it at bf16 adds 0.05 GB to the file.
+
+## Codec choice
+
+Measured against the reference in fp32 on the same noise, 12 steps, 1024², on CUDA:
+
+- **DiT.** With the reference's own text features, the f16 DiT matches fp32 at 57.0 dB; the q8_2f DiT reaches
+  29.3 dB. Its error is spread over all 34 layers, the MLP and `to_v`/`to_out` the most: the first and last two
+  layers at bf16 give nothing, the whole MLP at bf16 gives 36.9 dB at 256².
+- **Text encoder.** q8 with layer 6's `down_proj` at bf16 brings the whole f16 file to 38.0 dB. torch's own bf16
+  run lands at 38.6 dB from its fp32 run.
+- **Speed.** Both DiT codecs take the same 0.38 s per 1024² step on an RTX PRO 6000. On a 12 GB card the f16 DiT
+  does not fit and streams.
 
 The packer changes the layout in three places:
 
@@ -104,12 +120,14 @@ The packer changes the layout in three places:
 
 - **CPU.** Every stage runs on the CPU; this is the reference path.
 - **DiT on a GPU.** The DiT blocks run through the shared whole-block entry that Lumina and Z-Image use:
-  - CUDA (`CMF_GPU=cuda`) reads q8_2f/q8_row/q4tp planes and keeps the rows on the card for all 34 blocks of a
-    step;
+  - CUDA (`CMF_GPU=cuda`) reads q8_2f/q8_row/q4tp/f16 planes, one codec per weight, so a stack that mixes them runs
+    too. Weights stay on the card for all 34 blocks of a step while they fit, and the rest stream;
   - Metal and wgpu read q4tp, one block per call.
 - **Embeddings, final layer, text encoder.** The embeddings and the final layer stay on the host. The text encoder
   runs on the host with exact q8 products unless `CMF_IDEOGRAM_TE_GPU=1`.
 - **VAE.** The decoder takes the same device path as the other Flux-VAE models.
+- **Between stages.** Each stage frees its device weights before the next one starts, so the VAE has room on a
+  12 GB card.
 
 | variable | effect |
 |---|---|

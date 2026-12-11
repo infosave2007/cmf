@@ -711,7 +711,8 @@ impl IdeogramDit {
         let f = |n: &str| cmf_f32(model, &format!("dit.{n}"));
         let proj = |n: &str| -> Result<(Proj, Option<usize>), String> {
             let full = format!("dit.{n}");
-            Ok((Proj::from_model(model, &full)?, model.tensor_index(&full)))
+            // an f16 DiT stays mapped: its f32 copy would hold 35 GB the CUDA blocks never read
+            Ok((Proj::from_model_f16_mapped(model, &full)?, model.tensor_index(&full)))
         };
         let block = |i: usize| -> Result<IdBlock, String> {
             let p = format!("layers.{i}");
