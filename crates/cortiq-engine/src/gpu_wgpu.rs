@@ -78515,6 +78515,11 @@ pub fn dit_block_seg(
     let weight = |idx: usize, rows: usize, cols: usize| {
         if dw { Some(dit_w_placeholder(c)) } else { tensor_weight(c, model, idx, rows, cols) }
     };
+    // and attention on the matrix units when the card has them (`gpu_wgpu/dit_w.rs`)
+    let flash = dw && dit_w::flash_on(c, nh, nkv, hd, segs.len());
+    if dw {
+        dit_w::throttle(c);
+    }
     let (Some(wq), Some(wk), Some(wv), Some(wo)) = (
         weight(a.wq, nh * hd, hs),
         weight(a.wk, nkv * hd, hs),
@@ -78614,14 +78619,14 @@ pub fn dit_block_seg(
     let qhm = mk(nh * n * hd, "dit-qh", false);
     let khm = mk(nkv * n * hd, "dit-kh", false);
     let vhm = mk(nkv * n * hd, "dit-vh", false);
-    let pan = mk(nh * n * hd, "dit-pan", false);
+    let pan = mk(if flash { 1 } else { nh * n * hd }, "dit-pan", false);
     let attn = mk(n * nh * hd, "dit-attn", false);
     let proj = mk(n * hs, "dit-proj", false);
     let gbuf = mk(n * inter, "dit-g", false);
     let ubuf = mk(n * inter, "dit-u", false);
     let abuf = mk(n * inter, "dit-a", false);
     let seg_max = segs.iter().copied().max().unwrap_or(n);
-    let scb = mk(seg_max * seg_max * nh, "dit-sc", false);
+    let scb = mk(if flash { 1 } else { seg_max * seg_max * nh }, "dit-sc", false);
     // The attention kernels' param block is EIGHT words; a 16-byte
     // uniform is rejected outright (min binding size 32).
     let p8 = |m: u32, k: u32, nn: u32, sc: f32| -> wgpu::Buffer {
@@ -78878,6 +78883,7 @@ pub fn dit_block_seg(
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(n as u32, nkv as u32, 1);
     }
+    if !(flash && dit_w::attn_flash(c, &mut enc, &qhm, &khm, &vhm, &attn, n, nh, scale)) {
     // E4 — attention: one dispatch for ALL heads of a segment, the head
     // index riding wid.z. Per head it was 24 launches of three kernels
     // apiece, and the P·V grid — hd/64 by ns/64, 34 workgroups — left a
@@ -79017,6 +79023,7 @@ pub fn dit_block_seg(
         pass.set_pipeline(&c.dit_unstack);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups_flat(((nh * n * hd) as u32).div_ceil(256));
+    }
     }
     mm_enc(&mut enc, a.wo, &wo, &attn, &proj, hs, nh * hd, n);
     let gr_p = c

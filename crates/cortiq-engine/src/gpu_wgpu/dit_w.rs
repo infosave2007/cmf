@@ -1,13 +1,21 @@
 //! The image-DiT block's projections over q8_2f, q8_row and f16 weights on wgpu (Vulkan, DX12, Metal): the codecs
 //! of Ideogram 4.6's files, which the q4 tile GEMM of `dit_block_seg` cannot read.
 //!
-//! One 64×64-tiled GEMM, laid out like `q8_mul_mm`: `y[k][rows] = xs[k][cols] · Wᵀ`, f32 activations, f32 sums.
-//! An int8 row is scaled by its row scale at the store, and q8_2f's column field is folded into the activations
-//! as they are staged; an f16 row is unpacked as it is staged. The weight body goes through the parent's
-//! residency cache (`weight_buffer_l`), so the card keeps what fits its budget; a weight it refuses is uploaded
-//! for the call (an f16 DiT larger than the card streams through).
+//! On 16×16 matrix units (NVIDIA on Vulkan or DX12) the projections run on the tensor cores: q8_2f through
+//! `q82_mm_coop_s`, which reads the int8 word, the row scale and the column field from the tensor's own bytes,
+//! f16 through `q4tp_mm_coop_f16` over the weight itself, both with the activation scale reduced on the card;
+//! and attention through the 256-wide flash kernel of the prompt graph (`pf_flash`), built without its causal
+//! mask. Elsewhere, one 64×64-tiled f32 GEMM, laid out like `q8_mul_mm`: `y[k][rows] = xs[k][cols] · Wᵀ`. An
+//! int8 row is scaled by its row scale at the store, and q8_2f's column field is folded into the activations as
+//! they are staged; an f16 row is unpacked as it is staged. `CMF_DIT_COOP=0` keeps that GEMM and the f32
+//! attention everywhere.
+//!
+//! The weight goes through the parent's residency cache (`weight_buffer_l`), so the card keeps what fits its
+//! budget; a weight it refuses is uploaded for the call (an f16 DiT larger than the card streams through), and
+//! [`throttle`] waits for the card once a gigabyte of such uploads is in flight.
 
-use super::{Ctx, MAX_WG, begin_pass, layer_of_name, weight_buffer_l};
+use super::{Ctx, MAX_WG, begin_pass, bind_buf, encode_act_absmax, encode_q4_tile_mm_full, layer_of_name, weight_buffer_l};
+use std::sync::atomic::{AtomicU64, Ordering};
 use cortiq_core::{CmfModel, TensorDtype};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -163,6 +171,91 @@ fn pipeline(c: &Ctx, entry: &str) -> Option<wgpu::ComputePipeline> {
     Some(p)
 }
 
+/// Bytes uploaded for single calls since the last [`throttle`] wait.
+static STREAMED: AtomicU64 = AtomicU64::new(0);
+
+/// Before a block is encoded: once a gigabyte of per-call weight uploads is in flight, wait for the card. Without
+/// it the host runs ahead of a card that streams its weights, and the uploads pile up in VRAM and RAM (an f16 DiT
+/// under an 11 GB cap peaked at 25 GB).
+pub(super) fn throttle(c: &Ctx) {
+    if STREAMED.load(Ordering::Relaxed) > 1 << 30 {
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        STREAMED.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Whether the projections run on the matrix units.
+pub(super) fn coop_on(c: &Ctx) -> bool {
+    std::env::var("CMF_DIT_COOP").as_deref() != Ok("0")
+        && c.q82_mm_coop_s.is_some()
+        && c.q4tp_mm_coop_f16.is_some()
+        && ((c.act_amax_part.is_some() && c.act_amax_fold.is_some()) || c.act_absmax.is_some())
+}
+
+/// The weight's bytes on the card: resident when the budget has room, else uploaded for this call.
+fn weight(c: &Ctx, key: (usize, usize), bytes: &[u8], layer: u16) -> wgpu::Buffer {
+    weight_buffer_l(c, key, bytes, layer).unwrap_or_else(|| {
+        STREAMED.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        storage(c, bytes, "dit_w stream")
+    })
+}
+
+/// The tensor-core product for a q8_2f or f16 weight; `false` when it does not apply.
+#[allow(clippy::too_many_arguments)]
+fn encode_coop(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    model: &Arc<CmfModel>,
+    idx: usize,
+    xs: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    rows: usize,
+    cols: usize,
+    k: usize,
+) -> bool {
+    let e = &model.tensors[idx];
+    if !coop_on(c) || cols % 32 != 0 || rows % 2 != 0 {
+        return false;
+    }
+    let bytes = model.entry_bytes(e);
+    let (pipe, payload) = match e.dtype {
+        // the int8 body, the row scales and the column field, as the decode matvecs read them
+        TensorDtype::Q8_2f => {
+            let pipe = if std::env::var("CMF_DIT_Q82V2").as_deref() == Ok("1") {
+                c.q82_mm_coop_v2_s.as_ref().or(c.q82_mm_coop_s.as_ref())
+            } else {
+                c.q82_mm_coop_s.as_ref()
+            };
+            (pipe, &bytes[..rows * cols + rows * 2 + cols * 2])
+        }
+        TensorDtype::F16 => {
+            let pipe = if std::env::var("CMF_DIT_F16M128").as_deref() == Ok("1") {
+                c.q4tp_mm_coop_f16_m128.as_ref().or(c.q4tp_mm_coop_f16.as_ref())
+            } else {
+                c.q4tp_mm_coop_f16.as_ref()
+            };
+            (pipe, &bytes[..rows * cols * 2])
+        }
+        _ => return false,
+    };
+    let Some(pipe) = pipe else { return false };
+    if bytes.len() < payload.len() || payload.len() % 4 != 0 {
+        return false;
+    }
+    let asc = c.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dit_w ascale"),
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    if !encode_act_absmax(c, enc, xs, k * cols, &asc) {
+        return false;
+    }
+    let w = weight(c, (model.uid() as usize, idx), payload, layer_of_name(&e.name));
+    encode_q4_tile_mm_full(c, enc, pipe, &w, xs, y, rows, cols, k, 0.0, Some(&asc));
+    true
+}
+
 /// Encode `y[k][rows] = xs[k][cols] · Wᵀ` for weight `idx` into `enc`. `false`: nothing was encoded (a codec or
 /// shape [`reads`] refuses, or a pipeline that did not compile).
 #[allow(clippy::too_many_arguments)]
@@ -179,6 +272,9 @@ pub(super) fn encode(
 ) -> bool {
     if !reads(model, idx, rows, cols) {
         return false;
+    }
+    if encode_coop(c, enc, model, idx, xs, y, rows, cols, k) {
+        return true;
     }
     let e = &model.tensors[idx];
     let bytes = model.entry_bytes(e);
@@ -215,7 +311,7 @@ pub(super) fn encode(
     };
     drop(g);
     // resident when the budget has room, else uploaded for this call
-    let w = weight_buffer_l(c, (uid, idx), body, layer_of_name(&e.name)).unwrap_or_else(|| storage(c, body, "dit_w stream"));
+    let w = weight(c, (uid, idx), body, layer_of_name(&e.name));
     let u = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dit_w p"),
         contents: bytemuck::cast_slice(&[(cols / 4) as u32, rows as u32, k as u32, col as u32]),
@@ -242,4 +338,196 @@ pub(super) fn encode(
 #[allow(dead_code)]
 pub(crate) fn release() {
     *STATE.lock().unwrap() = None;
+}
+
+/// f32 rows `[g][n][256]` → f16 pairs `[g][rows][256]`, rows past `n` zero (the flash kernel's operands).
+const H16_SRC: &str = r#"
+struct HP { n: u32, rows: u32, groups: u32, _p: u32 };
+@group(0) @binding(0) var<storage, read> hs: array<f32>;
+@group(0) @binding(1) var<storage, read_write> hd: array<u32>;
+@group(0) @binding(2) var<uniform> hp: HP;
+
+@compute @workgroup_size(256)
+fn dw_h16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let total = hp.groups * hp.rows * 128u;
+    for (var i = gid.x; i < total; i = i + nwg.x * 256u) {
+        let g = i / (hp.rows * 128u);
+        let rem = i % (hp.rows * 128u);
+        let r = rem / 128u;
+        let c2 = rem % 128u;
+        var v = vec2<f32>(0.0);
+        if (r < hp.n) {
+            let b = (g * hp.n + r) * 256u + c2 * 2u;
+            v = vec2<f32>(hs[b], hs[b + 1u]);
+        }
+        hd[i] = pack2x16float(v);
+    }
+}
+"#;
+
+struct Flash {
+    attn: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    h16: wgpu::ComputePipeline,
+}
+
+static FLASH: std::sync::OnceLock<Option<Flash>> = std::sync::OnceLock::new();
+
+/// The prompt graph's 256-wide flash kernel without its causal mask: every query reads keys `0..pos0` (the
+/// caller passes the key count as `pos0`). `None` without 16×16 matrix units, or when a source edit no longer
+/// matches (the kernel changed: the f32 attention stays).
+fn flash(c: &Ctx) -> Option<&'static Flash> {
+    FLASH
+        .get_or_init(|| {
+            if std::env::var("CMF_DIT_COOP").as_deref() == Ok("0") || std::env::var("CMF_DIT_FLASH").as_deref() == Ok("0") {
+                return None;
+            }
+            super::zimage::zctx()?;
+            let Some(src) = flash_src() else {
+                tracing::warn!("dit_w: the flash source changed; the DiT keeps the f32 attention");
+                return None;
+            };
+            let lim = c.device.limits().max_compute_workgroup_storage_size;
+            if lim < 49152 {
+                return None;
+            }
+            let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("dit_w flash"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            let attn = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("dit_w flash"),
+                layout: None,
+                module: &module,
+                entry_point: Some("pf_flash"),
+                compilation_options: super::pco(),
+                cache: c.pipeline_cache.as_ref(),
+            });
+            let hm = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("dit_w h16"),
+                source: wgpu::ShaderSource::Wgsl(H16_SRC.into()),
+            });
+            let h16 = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("dw_h16"),
+                layout: None,
+                module: &hm,
+                entry_point: Some("dw_h16"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            if let Some(e) = pollster::block_on(sc.pop()) {
+                tracing::warn!("dit_w: flash rejected ({e}); the DiT keeps the f32 attention");
+                return None;
+            }
+            let l = attn.get_bind_group_layout(0);
+            Some(Flash { attn: (attn, l), h16 })
+        })
+        .as_ref()
+}
+
+/// `pf_flash::src32` with its causal mask taken out: the key loop ends at `pos0`, and a key is live below it.
+fn flash_src() -> Option<String> {
+    let src = super::pf_flash::src32();
+    let (kend, mask) = ("  let kend = p.pos0 + tlast + 1u;\n", " <= qpos && live)");
+    (src.matches(kend).count() == 1 && src.matches(mask).count() == 8)
+        .then(|| src.replace(kend, "  let kend = p.pos0;\n").replace(mask, " < kend && live)"))
+}
+
+/// Whether [`attn_flash`] runs for a block of `nh` heads of 256, as many K/V heads, one sequence.
+pub(super) fn flash_on(c: &Ctx, nh: usize, nkv: usize, hd: usize, segs: usize) -> bool {
+    nh == nkv && hd == 256 && segs == 1 && flash(c).is_some()
+}
+
+fn pooled(c: &Ctx, label: &'static str, bytes: u64) -> wgpu::Buffer {
+    let mut pool = c.dit_pool.lock().unwrap();
+    if let Some((b, have)) = pool.get(label)
+        && *have >= bytes
+    {
+        return b.clone();
+    }
+    let b = c.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.max(16),
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    pool.insert(label, (b.clone(), bytes.max(16)));
+    b
+}
+
+/// Bidirectional attention of one sequence on the matrix units: `qhm`, `khm`, `vhm` are the head-major f32
+/// panels `[nh][n][256]` (q/k normed and rotated), `attn` the token-major output `[n][nh·256]`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attn_flash(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    qhm: &wgpu::Buffer,
+    khm: &wgpu::Buffer,
+    vhm: &wgpu::Buffer,
+    attn: &wgpu::Buffer,
+    n: usize,
+    nh: usize,
+    scale: f32,
+) -> bool {
+    let Some(f) = flash(c) else { return false };
+    let kpad = n.next_multiple_of(64);
+    let q16 = pooled(c, "dit_w q16", (nh * kpad * 512) as u64);
+    let k16 = pooled(c, "dit_w k16", (nh * n * 512) as u64);
+    let v16 = pooled(c, "dit_w v16", (nh * n * 512) as u64);
+    for (src, dst, rows) in [(qhm, &q16, kpad), (khm, &k16, n), (vhm, &v16, n)] {
+        let u = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("dw_h16 p"),
+            contents: bytemuck::cast_slice(&[n as u32, rows as u32, nh as u32, 0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dw_h16"),
+            layout: &f.h16.get_bind_group_layout(0),
+            entries: &[bind_buf(0, src), bind_buf(1, dst), bind_buf(2, &u)],
+        });
+        let mut pass = begin_pass(enc);
+        pass.set_pipeline(&f.h16);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(((nh * rows * 128) as u32).div_ceil(256).min(8192), 1, 1);
+    }
+    // nh, hpk, cap, pos0 (= the key count, see `flash`), k, kpad, scale·log2 e, nkv
+    let u = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("dit_w flash p"),
+        contents: bytemuck::cast_slice(&[
+            nh as u32,
+            1,
+            n as u32,
+            n as u32,
+            n as u32,
+            kpad as u32,
+            (scale * std::f32::consts::LOG2_E).to_bits(),
+            nh as u32,
+        ]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bind = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dit_w flash"),
+        layout: &f.attn.1,
+        entries: &[bind_buf(0, &q16), bind_buf(1, &k16), bind_buf(2, &v16), bind_buf(3, attn), bind_buf(4, &u)],
+    });
+    let mut pass = begin_pass(enc);
+    pass.set_pipeline(&f.attn.0);
+    pass.set_bind_group(0, &bind, &[]);
+    pass.dispatch_workgroups(kpad.div_ceil(64) as u32, nh as u32, 1);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sources_validate() {
+        let flash = super::flash_src().expect("pf_flash changed: the bidirectional edit no longer applies");
+        assert!(!flash.contains("<= qpos"));
+        for s in [flash, super::DW_SRC.to_string(), super::H16_SRC.to_string()] {
+            let module = wgpu::naga::front::wgsl::parse_str(&s).unwrap_or_else(|e| panic!("{e}"));
+            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        }
+    }
 }
