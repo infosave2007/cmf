@@ -136,9 +136,9 @@ through `cortiq serve`, median of 30 after warm-up:
 
 | d1-2B, 640×360 picture + 4 questions (580 tokens) | q8_2f | q4tp | of it, the tower |
 |---|---:|---:|---:|
-| NVIDIA A100, CUDA | 104 ms | 100 ms | 33 ms |
-| NVIDIA A100, Vulkan | 342 ms | 281 ms | 58 ms |
-| Apple M4, Metal | 1021 ms (was 1692) | 964 ms (was 1617) | 143 ms |
+| NVIDIA A100, CUDA | 92 ms | 92 ms | 33 ms |
+| NVIDIA A100, Vulkan | 154 ms | 154 ms | 58 ms |
+| Apple M4, Metal | 867 ms (was 1692) | 895 ms (was 1617) | 143 ms |
 
 ```sh
 cortiq serve d1-2b-q8_2f.cmf --port 8080
@@ -150,6 +150,10 @@ curl http://127.0.0.1:8080/v1/system_one -H 'Content-Type: application/json' -d 
 
 `CMF_LFM3_VL_DEVICE=0` keeps the tower on the CPU; `CMF_LFM3_VL_PROF=1` prints
 the time of each stage (decode, resize, tower, text pass) to stderr.
+
+d1's text pass over Vulkan uses NVIDIA's matrix units, with f16 operands and
+f32 sums; `CMF_D1_COOP=0` keeps the f32 kernels. `CMF_D1_PROF=1` prints the time
+of the pass by class of operation (Metal, Vulkan/DX12).
 
 ## Primal VAE on CUDA (0.8.84)
 
