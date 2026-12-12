@@ -52,6 +52,7 @@ pub mod gpu_wgpu;
 pub use wgpu;
 pub mod imagegen;
 pub mod inference;
+mod kept_rows;
 pub mod kv_cache;
 pub mod lfm3_audio;
 pub mod lfm3_speech;

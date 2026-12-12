@@ -26,6 +26,7 @@ use crate::linear_core::{
     gdn_pair, short_conv_forward, short_conv_forward_batch, short_conv_pair, vmf_phase_forward,
     vmf_phase_pair,
 };
+pub(crate) mod o1_host;
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
 use crate::sampler::{self, SamplerConfig, SamplerScratch, SplitMix64};
@@ -525,6 +526,8 @@ pub struct Pipeline {
     o1_cfg: Option<crate::nystrom::O1Cfg>,
     /// A turbo file: the far field on long prompts only (`cortiq far-turbo`).
     pub(crate) o1_turbo: Option<O1Turbo>,
+    /// The fixed memory of a conversation on the CPU (`o1_host` in the header).
+    o1_host: Option<o1_host::O1Host>,
     /// Over a far field the draft head starts at this prompt row, and counts from it.
     mtp_pos_base: usize,
     /// A whole prompt's tail rows read by the far field's prefix (the draft
@@ -5115,6 +5118,7 @@ impl Pipeline {
             dyn_router: None,
             o1_cfg: None,
             o1_turbo: None,
+            o1_host: None,
             mtp_pos_base: 0,
             o1_prefix_tail: Vec::new(),
             gdn_snap: None,
@@ -5545,7 +5549,7 @@ impl Pipeline {
                     .layer_window(li)
                     .is_some_and(|w| l.base() + w <= n + 1);
             if !matches!(self.weights.layers[self.phys_layer(li)].attn, AttnKind::Full { .. })
-                || l.o1.is_some()
+                || (l.o1.is_some() && !l.kept().is_some_and(|s| s.can_drop(h.len() - n)))
                 || l.bounded.is_some()
                 || !l.linear_state.is_empty()
                 || l.mode != crate::kv_cache::KvMode::F32
@@ -5818,6 +5822,9 @@ impl Pipeline {
     /// The effective barrier is always at least the skeleton-safe floor, so
     /// a short requested prefix cannot create an exact-only runtime state.
     pub fn o1_begin_with_prefix(&mut self, requested_prefix: Option<usize>) {
+        if self.o1_host_active() {
+            return self.o1_host_begin();
+        }
         if let Some(c) = &self.o1_cfg {
             let (m, w, sink, rect) = (c.m, c.w, c.sink, c.rect);
             let boundary = requested_prefix.map(|p| {
@@ -6362,6 +6369,7 @@ impl Pipeline {
         // already disappeared from the cache.
         self.o1_note_transition();
         if !self.o1_pending() {
+            self.o1_host_settle();
             return;
         }
         if let Err(err) = self.o1_seal_checked() {
@@ -6843,6 +6851,7 @@ impl Pipeline {
         // A turbo file picks its far field by the prompt's length: an image prompt
         // under the seal reads exact, whatever the previous request held.
         self.o1_turbo_gate(input_ids.len());
+        self.o1_host_gate(false);
         if !self.can_prefill_batched()
             || self.dyn_router.is_some()
             || self.o1_active()
@@ -6893,6 +6902,7 @@ impl Pipeline {
         // narrowed file whose one segment is always on carries exactly
         // such a mask — drop it here rather than pay 5x for a no-op.
         self.o1_turbo_gate(input_ids.len());
+        self.o1_host_gate(task_mask.is_none() && prompt_rows.is_none());
         self.mtp_pos_base = 0;
         let prev_mtp_warm = self.mtp_warm_base.take();
         // the draft head's rows a chat snapshot keeps (counted from its base)
@@ -6935,7 +6945,7 @@ impl Pipeline {
                 && task_mask.is_none()
                 && self.mtp.is_none()
                 && !(self.mimo_mtp.is_some() && self.speculative)
-                && self.o1_cfg.is_none()
+                && (self.o1_cfg.is_none() || self.o1_host_active())
                 && self.dsv41.is_none()
             {
                 self.cached_prefix_len(input_ids)
@@ -7040,7 +7050,8 @@ impl Pipeline {
         // Optional bounded calibration prefix. Keep the requested value
         // even when it is longer than the prompt; the collecting layer will
         // defer at the effective boundary and remain exact for short input.
-        let o1_prefill = if self.o1_active() && task_mask.is_none() {
+        let o1_host = self.o1_host_active();
+        let o1_prefill = if self.o1_active() && task_mask.is_none() && !o1_host {
             std::env::var("CMF_O1_PREFILL")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -7061,7 +7072,8 @@ impl Pipeline {
         } else {
             None
         };
-        if task_mask.is_none() {
+        // A conversation in the fixed memory goes on from its rows.
+        if task_mask.is_none() && !(o1_host && reuse_from > 0) {
             self.o1_begin_with_prefix(o1_prefill);
         }
         if let Ok(f) = std::env::var("CMF_O1_TOKENS_DUMP") {
@@ -7771,6 +7783,14 @@ impl Pipeline {
             }
             pos = end;
             hidden = vec![0.0; self.hidden_size];
+        }
+        if o1_host && pos < input_ids.len() {
+            let hs = self.hidden_size;
+            if let Err(err) = self.o1_host_read(input_ids, pos, |_, _, rows| hidden.copy_from_slice(&rows[rows.len() - hs..])) {
+                self.finish_generation(&mut mtp, &mut router, true);
+                return Err(err);
+            }
+            pos = input_ids.len();
         }
         // With dynamic routing, prefill sequentially so the φ hook fires
         // over the PROMPT — the router enters decode with a warm φ (the
@@ -15420,6 +15440,9 @@ impl Pipeline {
     /// Pair with `nll_ids_from(ids, prefill)` for the exact baseline
     /// over the identical token set — that ratio is the honest one.
     pub fn nll_ids_o1(&mut self, ids: &[u32], prefill: usize) -> Result<(f64, usize), String> {
+        if self.o1_on_host() {
+            return self.nll_ids_o1_host(ids, prefill);
+        }
         // This scorer consumes host hiddens, so never request the optional
         // token-graph lm_head side channel. `nll_begin` also consumes a
         // prior graph failure and clears only the cancel bit that failure

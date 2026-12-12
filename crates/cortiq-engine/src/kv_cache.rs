@@ -90,6 +90,8 @@ pub enum O1State {
     Sealed {
         groups: Vec<crate::nystrom::NystromState>,
     },
+    /// A fixed set of exact rows from the first one on: the CPU's way.
+    Kept(Box<crate::kept_rows::KeptRows>),
 }
 
 /// KV cache for a single layer, head-major.
@@ -701,8 +703,29 @@ impl LayerKvCache {
         }
     }
 
+    /// The layer's rows are not in `k` and `v`: one row or a chunk at a time goes through its state.
     pub fn o1_sealed(&self) -> bool {
-        matches!(self.o1, Some(O1State::Sealed { .. }))
+        matches!(self.o1, Some(O1State::Sealed { .. } | O1State::Kept(_)))
+    }
+
+    /// An empty layer keeps a fixed set of rows from here on.
+    pub(crate) fn keep_rows(&mut self, geo: crate::kept_rows::Geometry, heads: usize) {
+        assert_eq!(self.seq_len, 0, "rows are kept from the first one on");
+        self.o1 = Some(O1State::Kept(Box::new(crate::kept_rows::KeptRows::new(geo, self.num_kv_heads, heads / self.num_kv_heads, self.head_dim))));
+    }
+
+    pub(crate) fn kept(&self) -> Option<&crate::kept_rows::KeptRows> {
+        match &self.o1 {
+            Some(O1State::Kept(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn kept_mut(&mut self) -> Option<&mut crate::kept_rows::KeptRows> {
+        match &mut self.o1 {
+            Some(O1State::Kept(s)) => Some(s),
+            _ => None,
+        }
     }
 
     /// Pending completed-row barrier, if any. A plain full-prompt seal has
@@ -1069,6 +1092,7 @@ impl LayerKvCache {
         match &self.o1 {
             Some(O1State::Collecting { q_buf, .. }) => q_buf.len() * std::mem::size_of::<f32>(),
             Some(O1State::Sealed { groups }) => groups.iter().map(|s| s.memory_bytes()).sum(),
+            Some(O1State::Kept(s)) => s.memory_bytes(),
             None => 0,
         }
     }
@@ -1784,6 +1808,11 @@ impl LayerKvCache {
                 );
             }
             self.seq_len = b.seen;
+            return;
+        }
+        if let Some(s) = self.kept_mut() {
+            s.drop_last(d);
+            self.seq_len -= d;
             return;
         }
         // A trimmed tail keeps `slack` rows past its window for exactly

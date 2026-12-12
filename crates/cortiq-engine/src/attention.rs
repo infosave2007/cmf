@@ -1314,7 +1314,25 @@ pub(crate) fn exp_shift_sum(row: &mut [f32], m: f32) -> f32 {
         // SAFETY: both features were just detected on this CPU.
         return unsafe { exp_shift_sum_avx2(row, m) };
     }
-    let mut s = 0f32;
+    #[cfg(target_arch = "aarch64")]
+    let (row, head) = {
+        use core::arch::aarch64::*;
+        let (four, rest) = row.split_at_mut(row.len() / 4 * 4);
+        // SAFETY: NEON is in every aarch64 target; each access is one whole chunk of four.
+        let head = unsafe {
+            let (mv, mut sv) = (vdupq_n_f32(m), vdupq_n_f32(0.0));
+            for c in four.chunks_exact_mut(4) {
+                let e = vexpq_f32(vsubq_f32(vld1q_f32(c.as_ptr()), mv));
+                vst1q_f32(c.as_mut_ptr(), e);
+                sv = vaddq_f32(sv, e);
+            }
+            vaddvq_f32(sv)
+        };
+        (rest, head)
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let head = 0f32;
+    let mut s = head;
     for v in row.iter_mut() {
         *v = (*v - m).exp();
         s += *v;
@@ -1868,6 +1886,9 @@ pub fn qwen_attention_batch(
     // A chunk that reaches the deferred barrier is walked row by row so the
     // completed exact row can seal before the first compressed row. A
     // sealed state also cannot use this append-and-batched-attend path.
+    if b > 1 && cache.kept().is_some() {
+        return qwen_attention_kept(normed_all, b, wq, wk, wv, wo, cache, cfg);
+    }
     if cache.o1_sealed() || cache.o1_boundary_crossed_by(b) {
         let mut out = take_buf(b * cfg.hidden_size);
         for bi in 0..b {
@@ -2629,6 +2650,42 @@ pub fn qwen_attention_batch(
     out
 }
 
+/// A chunk of rows over a layer that keeps a fixed set of them (`kept_rows`): the projections as
+/// matrix products, then the rows' attention together.
+#[allow(clippy::too_many_arguments)]
+fn qwen_attention_kept(
+    normed_all: &[f32],
+    b: usize,
+    wq: &QTensor,
+    wk: &QTensor,
+    wv: &QTensor,
+    wo: &QTensor,
+    cache: &mut LayerKvCache,
+    cfg: &QwenAttnCfg,
+) -> Vec<f32> {
+    let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
+    let (qr, kr) = (nh * hd, nkv * hd);
+    let (mut q, mut k, mut v, mut ao) = (take_buf(b * qr), take_buf(b * kr), take_buf(b * kr), take_buf(b * qr));
+    wq.matmat(normed_all, b, &mut q, cfg.pool);
+    wk.matmat(normed_all, b, &mut k, cfg.pool);
+    wv.matmat(normed_all, b, &mut v, cfg.pool);
+    for r in 0..b {
+        let (q, k, v) = (&mut q[r * qr..(r + 1) * qr], &mut k[r * kr..(r + 1) * kr], &mut v[r * kr..(r + 1) * kr]);
+        if let Some((bq, bk, bv)) = cfg.bias {
+            q.iter_mut().zip(bq).for_each(|(x, b)| *x += b);
+            k.iter_mut().zip(bk).for_each(|(x, b)| *x += b);
+            v.iter_mut().zip(bv).for_each(|(x, b)| *x += b);
+        }
+        qk_norm_and_rope(cfg, q, k, nh, nkv, hd, cfg.position + r);
+    }
+    cache.seq_len += b;
+    cache.kept_mut().expect("the caller checked").rows(&q, &k, &v, b, &mut ao, cfg.pool);
+    let mut out = take_buf(b * cfg.hidden_size);
+    wo.matmat(&ao, b, &mut out, cfg.pool);
+    [&mut q, &mut k, &mut v, &mut ao].into_iter().for_each(recycle_buf);
+    out
+}
+
 /// Block-diffusion preview (Clover): every row of the block attends the
 /// whole committed prefix AND every row of the block, itself and the
 /// rows after it included — the denoiser is bidirectional inside the
@@ -2753,7 +2810,14 @@ pub fn qwen_attention_nystrom(
     check_v_width(cfg);
     let p = project_position(hidden, wq, wk, wv, cfg, cfg.position);
     let mut projected = projected_gate(hidden, cfg);
-    let ao = cache.o1_step(&p.q, &p.k, &p.v, cfg.num_heads);
+    let ao = if cache.kept().is_some() {
+        cache.seq_len += 1;
+        let mut ao = take_buf(cfg.num_heads * cfg.head_dim);
+        cache.kept_mut().expect("just seen").rows(&p.q, &p.k, &p.v, 1, &mut ao, cfg.pool);
+        ao
+    } else {
+        cache.o1_step(&p.q, &p.k, &p.v, cfg.num_heads)
+    };
     // (p.v was padded to head_dim; drop the zero pad dims again.)
     let mut ao = compact_heads(ao, cfg.num_heads, cfg.head_dim, cfg.v_head_dim);
     if std::env::var("CMF_O1_TRACE").is_ok() {

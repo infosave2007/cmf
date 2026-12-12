@@ -18228,7 +18228,7 @@ impl<T> SendConstPtr<T> { #[inline] fn ptr(self) -> *const T { self.0 } }
 unsafe impl<T> Send for SendConstPtr<T> {}
 unsafe impl<T> Sync for SendConstPtr<T> {}
 
-fn f16_row_to_f32(raw: &[u8], dst: &mut [f32]) {
+pub(crate) fn f16_row_to_f32(raw: &[u8], dst: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if dst.len() % 16 == 0 && !FLOAT_ACTIVATIONS.get() {
@@ -18279,7 +18279,7 @@ unsafe fn f16_row_to_f32_f16c(src: *const u8, dst: *mut f32, cols: usize) {
 }
 
 #[inline]
-fn f16_dot_f32(raw: &[u8], x: &[f32]) -> f32 {
+pub(crate) fn f16_dot_f32(raw: &[u8], x: &[f32]) -> f32 {
     let cols = x.len();
     #[cfg(target_arch = "x86_64")]
     {
@@ -18348,7 +18348,7 @@ unsafe fn f16_dot_f16c(w: *const u8, x: *const f32, cols: usize) -> f32 {
 
 #[inline]
 #[allow(unused_variables)]
-fn f16_axpy_f32(out: &mut [f32], raw: &[u8], w: f32) {
+pub(crate) fn f16_axpy_f32(out: &mut [f32], raw: &[u8], w: f32) {
     let cols = out.len();
     #[cfg(target_arch = "x86_64")]
     {
