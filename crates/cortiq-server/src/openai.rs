@@ -65,7 +65,7 @@ async fn system_one(State(state): State<Arc<AppState>>, Json(body): Json<serde_j
     if !cortiq_engine::d1::is_d1(model) {
         return error_response(StatusCode::BAD_REQUEST, "this model is not a d1 decision model");
     }
-    let d1 = match cortiq_engine::d1::D1::from_model(model) {
+    let d1 = match cortiq_engine::d1::D1::shared(model) {
         Ok(d) => d,
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     };

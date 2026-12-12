@@ -115,6 +115,29 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 思考型模型的推理放在 `reasoning_content` 中，回答放在 `content` 中；`"reasoning_format": "none"` 让推理以
 `<think>…</think>` 的形式留在 `content` 中。
 
+## 在 GPU 上处理 d1 与 LFM3-VL 的图像
+
+LFM3-VL、LFM3-Omni 与 d1 的视觉塔在设备上一次完成（CUDA、Vulkan/DX12、Metal）：
+图像块只上传一次，文本行只读回一次。权重按文件中的 f16 读取，所有乘法的激活均为 f32，
+因此结果与 CPU 上的 f32 视觉塔一致。通过 `cortiq serve` 逐个请求，预热后 30 次的中位数：
+
+| d1-2B, 640×360 图像与 4 个问题（580 token） | q8_2f | q4tp | 其中视觉塔 |
+|---|---:|---:|---:|
+| NVIDIA A100, CUDA | 104 ms | 100 ms | 33 ms |
+| NVIDIA A100, Vulkan | 342 ms | 281 ms | 58 ms |
+| Apple M4, Metal | 1021 ms (此前 1692) | 964 ms (此前 1617) | 143 ms |
+
+```sh
+cortiq serve d1-2b-q8_2f.cmf --port 8080
+curl http://127.0.0.1:8080/v1/system_one -H 'Content-Type: application/json' -d '{
+  "media": ["frame.jpg"],
+  "questions": {"gesture": {"type": "choice", "instructions": "手做的是哪种手势？",
+                            "criteria": {"open_palm": "五指张开的手掌", "fist": "握紧的拳头", "none": "看不到手"}}}}'
+```
+
+`CMF_LFM3_VL_DEVICE=0` 让视觉塔留在 CPU 上；`CMF_LFM3_VL_PROF=1` 在 stderr 输出各阶段耗时
+（解码、缩放、视觉塔、文本前向）。
+
 ## Kandinsky ImageSR 2.0：图像放大
 
 `cortiq upscale` 完全用 Rust 运行 [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B)——

@@ -63,6 +63,10 @@ mod dense_f16;
 #[doc(hidden)]
 pub mod gemma4;
 
+// The LFM3-VL vision tower — child module, `gpu_metal/lfm_vis.rs`.
+#[doc(hidden)]
+pub mod lfm_vis;
+
 // d1's one-pass `set` forward over an LFM3 stack — child module,
 // `gpu_metal/lfm_set.rs`.
 #[doc(hidden)]

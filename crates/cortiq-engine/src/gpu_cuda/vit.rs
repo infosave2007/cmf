@@ -71,6 +71,13 @@ fn funcs(c: &Ctx, s: &mut VtState) -> Res<VtFuncs> {
     Ok(f)
 }
 
+/// The LayerNorm and bias + activation kernels (`vt_ln`, `vt_bias_act`) for a
+/// tower of another module; the caller holds the context's state lock.
+pub(super) fn norm_act(c: &Ctx) -> Res<(cs::CUfunction, cs::CUfunction)> {
+    let f = funcs(c, &mut STATE.lock().unwrap())?;
+    Ok((f.ln, f.act))
+}
+
 fn blocks(total: usize) -> (u32, u32) {
     (total.div_ceil(256).max(1) as u32, 1)
 }
