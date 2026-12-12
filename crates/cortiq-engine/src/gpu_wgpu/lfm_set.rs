@@ -271,6 +271,29 @@ fn ls_gather_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
     ga_dst[gid.y * n + gid.x] = ga_src[ga_idx[gid.y] * n + gid.x];
 }
 
+// A q8_2f tensor as the packed f16 plane [rows][cols] of `zi_mm`: int8 ·
+// row scale · input field, the file's two f16 scales behind the codes. One
+// lane a word of four codes (x) of a row (y).
+struct DqP { rows: u32, cols: u32, pa: u32, pb: u32 };
+@group(0) @binding(0) var<storage, read>       dq_q: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dq_w: array<vec2<u32>>;
+@group(0) @binding(2) var<uniform>             dq_p: DqP;
+@compute @workgroup_size(256)
+fn ls_q82_f16(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let words = dq_p.cols / 4u;
+    if (gid.x >= words) { return; }
+    let code = i32(dq_q[gid.y * words + gid.x]);
+    let q = vec4<f32>(vec4<i32>(code << 24u, code << 16u, code << 8u, code) >> vec4<u32>(24u));
+    let rp = unpack2x16float(dq_q[dq_p.rows * words + gid.y / 2u]);
+    let h = dq_p.rows * words * 2u + dq_p.rows + gid.x * 4u;
+    let a = unpack2x16float(dq_q[h / 2u]);
+    let b = unpack2x16float(dq_q[h / 2u + 1u]);
+    var f = vec4<f32>(a, b);
+    if (h % 2u == 1u) { f = vec4<f32>(a.y, b, unpack2x16float(dq_q[h / 2u + 2u]).x); }
+    let w = q * f * select(rp.x, rp.y, gid.y % 2u == 1u);
+    dq_w[gid.y * words + gid.x] = vec2<u32>(pack2x16float(w.xy), pack2x16float(w.zw));
+}
+
 // a = silu(g)·u over n elements, grid-stride.
 struct SmP { n: u32, stride: u32, pa: u32, pb: u32 };
 @group(0) @binding(0) var<storage, read>       sm_g: array<f32>;
@@ -436,6 +459,7 @@ pub(super) struct Pipes {
     head_gate: Pipe,
     pub(super) silu_mul: Pipe,
     gather: Pipe,
+    q82_f16: Pipe,
 }
 
 static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
@@ -480,6 +504,7 @@ pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
                 head_gate: pipe("ls_head_gate"),
                 silu_mul: pipe("ls_silu_mul"),
                 gather: pipe("ls_gather_rows"),
+                q82_f16: pipe("ls_q82_f16"),
             };
             if let Some(e) = pollster::block_on(scope.pop()) {
                 tracing::warn!("cmf-d1-set module rejected ({e}): d1 keeps the host path");
@@ -573,6 +598,9 @@ fn mm_coop(
             zi_cast_reuse_next(false);
             done
         }
+        W::Q8(b) if std::env::var("CMF_D1_COOP").as_deref() != Ok("v2") => {
+            mm_q8_zi(c, enc, b, xs, y, (rows, cols), k, again).is_some()
+        }
         W::Q8(b) => {
             let Some(p) = c.q82_mm_coop_v2_s.as_ref() else {
                 return false;
@@ -594,6 +622,81 @@ fn mm_coop(
             true
         }
     }
+}
+
+/// The q8_2f GEMM as `encode_batch_zi_gemm` runs the q4tp one: the weight to
+/// an f16 plane, the rows to f16 under their largest value, `zi_mm`'s
+/// 128×128 tiles, the scale back at the store.
+#[allow(clippy::too_many_arguments)]
+fn mm_q8_zi(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    weight: &wgpu::Buffer,
+    xs: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    (rows, cols): (usize, usize),
+    k: usize,
+    again: bool,
+) -> Option<()> {
+    let p = pipes(c)?;
+    let (mm, cast, _, cfg) = zi_batch_pipes(c)?;
+    let (bm, bn, bk) = (cfg.bm as usize, cfg.bn as usize, cfg.bk as usize);
+    let kp = zimage::pad_rows(k);
+    // The tile kernel runs unchecked and writes whole tiles.
+    if !cfg.dscale
+        || rows % bn != 0
+        || cols % bk != 0
+        || rows > MAX_WG as usize
+        || y.size() < (k.div_ceil(bm) * bm * rows * 4) as u64
+        || k.div_ceil(bm) * bm > kp
+    {
+        return None;
+    }
+    let st = wgpu::BufferUsages::STORAGE;
+    let scale = scratch(c, 12, 16, st);
+    let plane = scratch(c, 13, rows * cols * 2, st);
+    let act = scratch(c, 14, kp * cols * 2, st);
+    if !again {
+        if !encode_act_absmax(c, enc, xs, k * cols, &scale) {
+            return None;
+        }
+        let n = (kp * cols) as u32;
+        let u = uniform_u32x4(c, [(k * cols) as u32, n, u32::MAX, 0]);
+        let b = bind_pairs(c, &cast.get_bind_group_layout(0), &[(0, xs), (1, &act), (2, &u), (3, &scale)]);
+        let mut pass = begin_pass(enc);
+        pass.set_pipeline(&cast);
+        pass.set_bind_group(0, &b, &[]);
+        let groups = n.div_ceil(256);
+        pass.dispatch_workgroups(groups.min(MAX_WG), groups.div_ceil(MAX_WG), 1);
+    }
+    {
+        let u = uniform_u32x4(c, [rows as u32, cols as u32, 0, 0]);
+        let b = bind_pairs(c, &p.q82_f16.l, &[(0, weight), (1, &plane), (2, &u)]);
+        let mut pass = begin_pass(enc);
+        pass.set_pipeline(&p.q82_f16.p);
+        pass.set_bind_group(0, &b, &[]);
+        pass.dispatch_workgroups((cols as u32 / 4).div_ceil(256), rows as u32, 1);
+    }
+    let u = zimage::mm_uniform(
+        c,
+        &zimage::MmArgs {
+            m: k as u32,
+            n: rows as u32,
+            k: cols as u32,
+            ldo: rows as u32,
+            ocol: 0,
+            arow: 0,
+            oscale: 1.0,
+            conv: [0; 3],
+        },
+    );
+    let bufs = [(0, &plane), (1, &act), (2, y), (3, &u), (4, &scale)];
+    let b = bind_pairs(c, &mm.get_bind_group_layout(0), &bufs);
+    let mut pass = begin_pass(enc);
+    pass.set_pipeline(&mm);
+    pass.set_bind_group(0, &b, &[]);
+    pass.dispatch_workgroups((rows / bn) as u32, k.div_ceil(bm) as u32, 1);
+    Some(())
 }
 
 /// y[k][rows] = x[k][cols] · Wᵀ through the batch graph's kernels; `again`
