@@ -365,17 +365,32 @@ kernel void moe_act_rows_col(
 //   1 = half tiles, W = q exact in half, the row scale applied to the f32
 //       result (only X is rounded);
 //   2 = f32 tiles: q·scale is exact in f32 (7 × 11 significant bits) and
-//       x·col stays f32 — the CPU's products, the GEMM's summation order.
+//       x·col stays f32 — the CPU's products, the GEMM's summation order;
+//   3 = W as in 1, X as in 2: no operand is rounded and the weight tile is
+//       half the size (10 % faster than 2 on an M4 at 580 rows).
 #ifndef Q8MM_MODE
 #define Q8MM_MODE 2
 #endif
 #if Q8MM_MODE == 2
-typedef float q8mm_t;
-typedef simdgroup_float8x8 q8mm_mat;
+typedef float q8mm_w;
+typedef simdgroup_float8x8 q8mm_wmat;
+#else
+typedef half q8mm_w;
+typedef simdgroup_half8x8 q8mm_wmat;
+#endif
+#if Q8MM_MODE >= 2
+typedef float q8mm_x;
+typedef simdgroup_float8x8 q8mm_xmat;
+#else
+typedef half q8mm_x;
+typedef simdgroup_half8x8 q8mm_xmat;
+#endif
+// The row scale multiplies the finished sum instead of the weights.
+#define Q8MM_LATE (Q8MM_MODE == 1 || Q8MM_MODE == 3)
+// Both tiles, and at least the 64×32 f32 results of an edge tile.
+#if Q8MM_MODE == 2
 #define Q8MM_SHMEM 12288
 #else
-typedef half q8mm_t;
-typedef simdgroup_half8x8 q8mm_mat;
 #define Q8MM_SHMEM 8192
 #endif
 
@@ -392,8 +407,8 @@ kernel void q8f_mul_mm_blob(
     uint2 tg  [[threadgroup_position_in_grid]])
 {
     threadgroup char shmem[Q8MM_SHMEM];
-    threadgroup q8mm_t* sa = (threadgroup q8mm_t*)shmem;
-    threadgroup q8mm_t* sb = (threadgroup q8mm_t*)(shmem + 64 * 32 * sizeof(q8mm_t));
+    threadgroup q8mm_w* sa = (threadgroup q8mm_w*)shmem;
+    threadgroup q8mm_x* sb = (threadgroup q8mm_x*)(shmem + 64 * 32 * sizeof(q8mm_w));
     const uint NK = 32u;
     uint r0 = tg.y * 64u;   // weight-row tile
     uint r1 = tg.x * 32u;   // batch-row tile
@@ -410,15 +425,15 @@ kernel void q8f_mul_mm_blob(
     device const char* xrow = q + (ulong)(r0 + lr0) * cols + 16u * il0;
     device const float* yrow = xs + (ulong)(r1 + lr1) * cols + iy;
     device const half* crow = colh + iy;
-#if Q8MM_MODE == 1
+#if Q8MM_LATE
     const float wscale = 1.0f;
 #else
     const float wscale = (float)rsh[r0 + lr0];
 #endif
     bool usecol = xcol != 0u;
 
-    q8mm_mat ma[4];
-    q8mm_mat mb[2];
+    q8mm_wmat ma[4];
+    q8mm_xmat mb[2];
     simdgroup_float8x8 mc[8];
     for (uint i = 0; i < 8u; ++i) {
         mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -441,8 +456,8 @@ kernel void q8f_mul_mm_blob(
             uint ib0 = 8u * (2u * il0) + sy;
             uint ib1 = 8u * (2u * il0 + 1u) + sy;
             for (uint i = 0; i < 8u; ++i) {
-                sa[64u * ib0 + 8u * i + lx] = (q8mm_t)wv[i];
-                sa[64u * ib1 + 8u * i + lx] = (q8mm_t)wv[i + 8u];
+                sa[64u * ib0 + 8u * i + lx] = (q8mm_w)wv[i];
+                sa[64u * ib1 + 8u * i + lx] = (q8mm_w)wv[i + 8u];
             }
         }
         {
@@ -457,19 +472,19 @@ kernel void q8f_mul_mm_blob(
                 v0 = v0 * float4((float)crow[0], (float)crow[1], (float)crow[2], (float)crow[3]);
                 v1 = v1 * float4((float)crow[4], (float)crow[5], (float)crow[6], (float)crow[7]);
             }
-            threadgroup q8mm_t* dst = sb + 64u * ib + 8u * ly;
-            dst[0] = (q8mm_t)v0.x; dst[1] = (q8mm_t)v0.y;
-            dst[2] = (q8mm_t)v0.z; dst[3] = (q8mm_t)v0.w;
-            dst[4] = (q8mm_t)v1.x; dst[5] = (q8mm_t)v1.y;
-            dst[6] = (q8mm_t)v1.z; dst[7] = (q8mm_t)v1.w;
+            threadgroup q8mm_x* dst = sb + 64u * ib + 8u * ly;
+            dst[0] = (q8mm_x)v0.x; dst[1] = (q8mm_x)v0.y;
+            dst[2] = (q8mm_x)v0.z; dst[3] = (q8mm_x)v0.w;
+            dst[4] = (q8mm_x)v1.x; dst[5] = (q8mm_x)v1.y;
+            dst[6] = (q8mm_x)v1.z; dst[7] = (q8mm_x)v1.w;
         }
         xrow += NK;
         yrow += NK;
         crow += NK;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup const q8mm_t* lsma = sa + 4u * 64u * (sgitg % 2u);
-        threadgroup const q8mm_t* lsmb = sb + 2u * 64u * (sgitg / 2u);
+        threadgroup const q8mm_w* lsma = sa + 4u * 64u * (sgitg % 2u);
+        threadgroup const q8mm_x* lsmb = sb + 2u * 64u * (sgitg / 2u);
         #pragma clang loop unroll(full)
         for (short ik = 0; ik < 4; ++ik) {
             simdgroup_barrier(mem_flags::mem_none);
@@ -492,7 +507,7 @@ kernel void q8f_mul_mm_blob(
         }
     }
 
-#if Q8MM_MODE != 1
+#if !Q8MM_LATE
     if (r0 + 64u <= rows && r1 + 32u <= nb) {
         // Interior tile: straight to device.
         device float* C = y + (r0 + 32u * (sgitg & 1u))
@@ -504,7 +519,7 @@ kernel void q8f_mul_mm_blob(
         return;
     }
 #endif
-    // Edge tiles (and mode 1, whose row scales multiply the f32 result):
+    // Edge tiles (and modes 1 and 3, whose row scales multiply the f32 result):
     // stage C through the re-cast shmem, then write it out.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float* temp_str = ((threadgroup float*)shmem)
@@ -517,7 +532,7 @@ kernel void q8f_mul_mm_blob(
     for (uint i = tiitg; i < 32u * 64u; i += 128u) {
         uint m = i / 64u, n = i % 64u;
         if (m < nr1 && n < nr0) {
-#if Q8MM_MODE == 1
+#if Q8MM_LATE
             float s = (float)rsh[r0 + n];
 #else
             float s = 1.0f;
