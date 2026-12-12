@@ -299,9 +299,9 @@ fn sam_conv(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
 }
 "#;
 
-struct Pipes {
-    ln: wgpu::ComputePipeline,
-    act: wgpu::ComputePipeline,
+pub(super) struct Pipes {
+    pub(super) ln: wgpu::ComputePipeline,
+    pub(super) act: wgpu::ComputePipeline,
     add: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     sam_part: wgpu::ComputePipeline,
@@ -313,7 +313,7 @@ struct Pipes {
 
 static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
-fn pipes(c: &Ctx) -> Option<&'static Pipes> {
+pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
         .get(c, || {
             let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -386,7 +386,7 @@ fn stor(c: &Ctx, label: &str, data: &[f32]) -> wgpu::Buffer {
     b
 }
 
-fn grid(n: usize) -> (u32, u32) {
+pub(super) fn grid(n: usize) -> (u32, u32) {
     let wgs = n.div_ceil(256).max(1);
     let x = wgs.min(65_535);
     (x as u32, wgs.div_ceil(x) as u32)

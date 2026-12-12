@@ -7263,6 +7263,10 @@ pub fn lfm3_vis_encode(a: &Lfm3VisArgs, patches: &[f32], out: &mut [f32]) -> boo
     match backend() {
         #[cfg(target_os = "macos")]
         Backend::Metal => crate::gpu_metal::lfm_vis::encode(a, patches, out),
+        #[cfg(feature = "gpu")]
+        Backend::Wgpu => crate::gpu_wgpu::lfm_vis::encode(a, patches, out),
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::lfm3_vis_encode(a, patches, out),
         #[allow(unreachable_patterns)]
         _ => false,
     }

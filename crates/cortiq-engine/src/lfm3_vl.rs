@@ -953,7 +953,9 @@ impl Lfm3VlTower {
         Some(out)
     }
 
-    /// The same on the host, f32 throughout.
+    /// The same on the host, f32 throughout; a device takes only its
+    /// attention, where one answers `dit_attention` (`CMF_LFM3_VL_GPU_ATTN=0`
+    /// keeps that here too).
     pub fn forward_host(&self, input: &VisualInput) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         let pool = self.pool.as_deref();
@@ -1420,5 +1422,228 @@ mod tests {
         assert!(items.is_empty());
         let other = vec![json!({"role": "user", "content": [{"type": "file", "file": {}}]})];
         assert!(normalize(&other).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tower_tests {
+    use super::*;
+    use cortiq_core::format::{CmfHeader, TensorSpec};
+    use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
+
+    /// xorshift values in [-1, 1).
+    struct Noise(u64);
+
+    impl Noise {
+        fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    ((self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale
+                })
+                .collect()
+        }
+    }
+
+    /// A tower of four layers (conv, attention, conv, attention), two query
+    /// heads over one key head of 64, 4-pixel patches, every matrix f16.
+    fn small_tower(name: &str) -> Lfm3VlTower {
+        let (d, hd, inter, ph, th) = (128, 64, 160, 192, 100);
+        let config = json!({
+            "vision_config": {
+                "hidden_size": d, "num_attention_heads": 2, "num_key_value_heads": 1,
+                "num_hidden_layers": 4, "intermediate_size": inter, "conv_kernel_size": 3,
+                "layer_types": ["conv", "full_attention", "conv", "full_attention"],
+                "patch_size": 4, "temporal_patch_size": 2, "spatial_merge_size": 2, "norm_eps": 1e-5,
+                "rope_parameters": {"rope_type": "axial", "rope_theta": 1e6},
+            },
+            "text_config": {"hidden_size": th},
+            "projector_hidden_act": "gelu", "projector_hidden_size": ph, "projector_layer_norm_eps": 1e-5,
+            "image_token_id": 1, "video_token_id": 2, "downsample_factor": 2,
+        });
+        let processor = json!({
+            "image_processor": {
+                "size": {"shortest_edge": 64, "longest_edge": 1 << 20},
+                "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "rescale_factor": 1.0 / 255.0,
+                "patch_size": 4, "merge_size": 2, "temporal_patch_size": 2,
+            },
+            "video_processor": {
+                "fps": 2.0, "min_frames": 2, "max_frames": 16,
+                "size": {"shortest_edge": 64, "longest_edge": 1 << 20},
+            },
+        });
+        let arch: ModelArch = serde_json::from_value(json!({
+            "arch_name": "lfm3", "hidden_size": th, "intermediate_size": 2, "num_layers": 1,
+            "num_attention_heads": 1, "num_kv_heads": 1, "head_dim": 2, "vocab_size": 2,
+            "layer_types": ["FullAttention"], "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+            "max_position_embeddings": 16, "linear_conv_kernel_dim": 0, "linear_num_key_heads": 0,
+            "linear_num_value_heads": 0,
+        }))
+        .unwrap();
+        let header = CmfHeader {
+            format: "cmf".into(),
+            version: cortiq_core::CMF_VERSION,
+            arch,
+            quant_type: QuantType::F16,
+            provenance: Some(json!({"lfm3_vl": {"config": config, "processor": processor}})),
+            tokenizer_config: None,
+            section_hashes: None,
+            skills: Vec::new(),
+            shard: None,
+            calibration: None,
+            routing: None,
+            genome: None,
+            lineage: Vec::new(),
+            router: None,
+            segments: Vec::new(),
+        };
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        let mut tensors = Vec::new();
+        let mut put = |name: String, shape: Vec<usize>, v: Vec<f32>| {
+            let data = v.iter().flat_map(|&x| cortiq_core::quant::f32_to_f16(x).to_le_bytes()).collect();
+            tensors.push(TensorSpec { name, dtype: TensorDtype::F16, shape, data });
+        };
+        let mut matrix = |put: &mut dyn FnMut(String, Vec<usize>, Vec<f32>), name: String, rows: usize, cols: usize| {
+            let w = noise.vec(rows * cols, 2.0 / (cols as f32).sqrt());
+            put(name, vec![rows, cols], w);
+        };
+        let gains = |n: usize, at: f32| (0..n).map(|i| at + 0.3 * (i as f32 * 0.7).sin()).collect::<Vec<f32>>();
+        matrix(&mut put, PATCHIFIER.into(), d, 96);
+        put("vision_tower.embedding_norm.weight".into(), vec![d], gains(d, 1.0));
+        for i in 0..4 {
+            let p = |leaf: &str| format!("vision_tower.layers.{i}.{leaf}");
+            put(p("operator_norm.weight"), vec![d], gains(d, 0.9));
+            put(p("ffn_norm.weight"), vec![d], gains(d, 1.1));
+            if i % 2 == 0 {
+                matrix(&mut put, p("conv.in_proj.weight"), 3 * d, d);
+                matrix(&mut put, p("conv.out_proj.weight"), d, d);
+                let taps = gains(9 * d, 0.2).iter().enumerate().map(|(t, v)| v - 0.03 * (t % 9) as f32).collect();
+                put(p("conv.spatial_conv.weight"), vec![d, 1, 3, 3], taps);
+            } else {
+                matrix(&mut put, p("self_attn.q_proj.weight"), 2 * hd, d);
+                matrix(&mut put, p("self_attn.k_proj.weight"), hd, d);
+                matrix(&mut put, p("self_attn.v_proj.weight"), hd, d);
+                matrix(&mut put, p("self_attn.out_proj.weight"), d, 2 * hd);
+                put(p("self_attn.q_layernorm.weight"), vec![hd], gains(hd, 1.0));
+                put(p("self_attn.k_layernorm.weight"), vec![hd], gains(hd, 0.8));
+            }
+            matrix(&mut put, p("feed_forward.w1.weight"), inter, d);
+            matrix(&mut put, p("feed_forward.w3.weight"), inter, d);
+            matrix(&mut put, p("feed_forward.w2.weight"), d, inter);
+        }
+        let mp = |leaf: &str| format!("multi_modal_projector.{leaf}");
+        put(mp("layer_norm.weight"), vec![d], gains(d, 1.0));
+        put(mp("layer_norm.bias"), vec![d], gains(d, 0.0));
+        matrix(&mut put, mp("linear_1.weight"), ph, 4 * d);
+        put(mp("linear_1.bias"), vec![ph], gains(ph, 0.1));
+        matrix(&mut put, mp("linear_2.weight"), th, ph);
+        put(mp("linear_2.bias"), vec![th], gains(th, -0.1));
+        // Metal maps whole pages of the file: the tower must not end in its
+        // last, partial one.
+        put("filler".into(), vec![32 << 10], vec![0.0; 32 << 10]);
+        let dir = std::env::temp_dir().join(format!("cortiq-lfm3-vl-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tower.cmf");
+        CmfModel::write(&path, &header, &tensors, None, None).unwrap();
+        let model = Arc::new(CmfModel::open(&path).unwrap());
+        // Where an open file cannot be removed the temporary directory keeps it.
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut tower = Lfm3VlTower::from_model(&model, None).unwrap();
+        tower.gpu_attention = false;
+        tower
+    }
+
+    fn noise_input(tower: &Lfm3VlTower, (grid_t, grid_h, grid_w): (usize, usize, usize), seed: u64) -> VisualInput {
+        let patch_dim = tower.cfg.patch_dim();
+        VisualInput {
+            kind: if grid_t > 1 { VisualKind::Video } else { VisualKind::Image },
+            rows: Noise(seed).vec(grid_t * grid_h * grid_w * patch_dim, 1.0),
+            grid_t,
+            grid_h,
+            grid_w,
+            patch_dim,
+            merge_size: tower.cfg.merge_size,
+            timestamps: Vec::new(),
+            frame_indices: Vec::new(),
+            resized: (grid_h * tower.cfg.patch_size, grid_w * tower.cfg.patch_size),
+        }
+    }
+
+    /// The largest difference of a row over the row's largest value.
+    fn worst_row(got: &[f32], want: &[f32], width: usize) -> f32 {
+        assert_eq!(got.len(), want.len());
+        got.chunks_exact(width)
+            .zip(want.chunks_exact(width))
+            .map(|(g, w)| {
+                let top = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+                g.iter().zip(w).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / top
+            })
+            .fold(0f32, f32::max)
+    }
+
+    /// The device tower's rows against the host's: a picture whose frame is
+    /// not a multiple of the attention's tiles, a single merge block, a clip,
+    /// and the first again over the buffers the others left.
+    fn device_rows_match(backend: &str) {
+        let _gpu = crate::gpu::test_gpu_env(backend);
+        if !crate::gpu::enabled_here() {
+            eprintln!("no {backend} device: skipped");
+            return;
+        }
+        let tower = small_tower(backend);
+        for (i, grid) in [(1, 10, 14), (1, 2, 2), (3, 6, 8), (1, 10, 14)].into_iter().enumerate() {
+            let input = noise_input(&tower, grid, 77 + i as u64);
+            let host = tower.forward_host(&input).unwrap();
+            let device = tower.forward_device(&input).expect("the device runs this tower");
+            let off = worst_row(&device, &host, tower.cfg.text_hidden);
+            eprintln!("{backend} {grid:?}: worst row {off}");
+            assert!(off < 2e-5, "{backend} {grid:?}: a row is {off} off the host's");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_tower_matches_the_host() {
+        device_rows_match("metal");
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn wgpu_tower_matches_the_host() {
+        device_rows_match("wgpu");
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn cuda_tower_matches_the_host() {
+        device_rows_match("cuda");
+    }
+
+    /// The same on a released file (`CMF_LFM3_VL_MODEL=<path>`, `CMF_GPU`
+    /// picks the backend): a 640×352 picture and one of 4320 patches.
+    #[test]
+    #[ignore = "needs CMF_LFM3_VL_MODEL"]
+    fn released_tower_matches_the_host() {
+        let path = std::env::var("CMF_LFM3_VL_MODEL").expect("CMF_LFM3_VL_MODEL");
+        let model = Arc::new(CmfModel::open(path).unwrap());
+        let mut tower = Lfm3VlTower::from_model(&model, Pool::from_env()).unwrap();
+        tower.gpu_attention = false;
+        for (h, w) in [(352, 640), (960, 1152)] {
+            let mut data = Vec::with_capacity(h * w * 3);
+            for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                let wave = ((x as f32 / 37.0).sin() + (y as f32 / 23.0).cos()) * 40.0;
+                let block = if (x / 96 + y / 80) % 3 == 0 { 70.0 } else { 0.0 };
+                data.extend([120.0 + wave, 90.0 + block, 60.0 + block - wave].map(|v: f32| v as u8));
+            }
+            let frame = RgbFrame { width: w, height: h, data };
+            let input = prepare_image(&frame, &tower.cfg, None).unwrap();
+            let host = tower.forward_host(&input).unwrap();
+            let device = tower.forward_device(&input).expect("the device runs this tower");
+            let off = worst_row(&device, &host, tower.cfg.text_hidden);
+            eprintln!("{} patches: worst row {off}", input.grid_h * input.grid_w);
+            assert!(off < 1e-3, "{h}x{w}: a row is {off} off the host's");
+        }
     }
 }

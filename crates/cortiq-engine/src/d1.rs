@@ -602,6 +602,23 @@ type NumberIds = Option<Arc<Vec<Vec<u32>>>>;
 #[derive(Default)]
 struct NumberCache(Mutex<Vec<((Grid, usize), NumberIds)>>);
 
+impl NumberCache {
+    /// The groups of `key`, made by `encode` on its first use.
+    fn get(&self, key: (Grid, usize), encode: impl FnOnce() -> NumberIds) -> NumberIds {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ids)) = seen.iter().find(|(k, _)| *k == key) {
+            return ids.clone();
+        }
+        let ids = encode();
+        // A caller's own ranges are unbounded in number; keep the last few.
+        if seen.len() >= 64 {
+            seen.remove(0);
+        }
+        seen.push((key, ids.clone()));
+        ids
+    }
+}
+
 struct Proto<'a> {
     t: Tok<'a>,
     spec: &'a D1Spec,
@@ -639,18 +656,7 @@ impl Proto<'_> {
     /// Each grid value times `scale` as one token, plain and after a space
     /// (`prompt.number_ids`); None when the tokenizer cannot write one so.
     fn number_ids(&self, grid: &Grid, scale: usize) -> NumberIds {
-        let key = (*grid, scale);
-        let mut seen = self.numbers.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, ids)) = seen.iter().find(|(k, _)| *k == key) {
-            return ids.clone();
-        }
-        let ids = self.encode_numbers(grid, scale).map(Arc::new);
-        // A caller's own ranges are unbounded in number; keep the last few.
-        if seen.len() >= 64 {
-            seen.remove(0);
-        }
-        seen.push((key, ids.clone()));
-        ids
+        self.numbers.get((*grid, scale), || self.encode_numbers(grid, scale).map(Arc::new))
     }
 
     fn encode_numbers(&self, grid: &Grid, scale: usize) -> Option<Vec<Vec<u32>>> {
@@ -1724,6 +1730,23 @@ mod tests {
         assert_eq!(option_codes(&labels(28), 2)[26..], ["AA".to_string(), "AB".to_string()]);
         assert_eq!(option_codes(&labels(28), 1)[27], "27");
         assert_eq!(option_codes(&["x".into(), "y".into()], 2), vec!["x", "y"]);
+    }
+
+    #[test]
+    fn number_groups_are_encoded_once_and_bounded() {
+        let grid = |high: f64| Grid { low: 0.0, high, size: 11 };
+        let ids = |v: u32| Some(Arc::new(vec![vec![v]]));
+        let cache = NumberCache::default();
+        assert_eq!(cache.get((grid(1.0), 1), || ids(7)), ids(7));
+        assert_eq!(cache.get((grid(1.0), 1), || unreachable!()), ids(7));
+        // another scale or range is another entry, and so is "cannot be written"
+        assert_eq!(cache.get((grid(1.0), 1000), || None), None);
+        assert_eq!(cache.get((grid(1.0), 1000), || unreachable!()), None);
+        for i in 2..70 {
+            cache.get((grid(i as f64), 1), || ids(i));
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), 64);
+        assert_eq!(cache.get((grid(1.0), 1), || ids(8)), ids(8), "the oldest entry made room");
     }
 
     #[test]

@@ -289,24 +289,24 @@ fn ls_silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-struct Pipe {
-    p: wgpu::ComputePipeline,
-    l: wgpu::BindGroupLayout,
+pub(super) struct Pipe {
+    pub(super) p: wgpu::ComputePipeline,
+    pub(super) l: wgpu::BindGroupLayout,
 }
 
-struct Pipes {
-    norm_add: Pipe,
+pub(super) struct Pipes {
+    pub(super) norm_add: Pipe,
     sconv: Pipe,
     qk_rope: Pipe,
     attn: Pipe,
     head_gate: Pipe,
-    silu_mul: Pipe,
+    pub(super) silu_mul: Pipe,
     gather: Pipe,
 }
 
 static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
-fn pipes(c: &Ctx) -> Option<&'static Pipes> {
+pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     PIPES
         .get(c, || {
             let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
