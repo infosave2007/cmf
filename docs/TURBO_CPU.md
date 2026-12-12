@@ -40,8 +40,8 @@ CMF_GPU=0 cortiq serve SmolLM2-1.7B-Instruct-Turbo-q4tp.cmf --port 8080 --host 1
   text. A chosen row brings the 16 rows before it and 2 after, the words that say what the number is.
 - **Own rows** are what a head came back to. A head's attention to a row counts once the row is half a window old; the
   running mean decides who stays.
-- The prompt is read 512 rows at a time, and the rows are chosen after each chunk and every 64 rows of an answer, so the peak is the same for a prompt of 2 000
-  tokens and of 8 000.
+- The prompt is read 512 rows at a time, and the rows are chosen after each chunk and every 64 rows of an answer, so
+  the peak is the same for a prompt of 2 000 tokens and of 8 000.
 - Keys and values are stored in f16. The next turn of a chat reads only its new tokens.
 
 ## Build one

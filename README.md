@@ -126,6 +126,26 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 A thinking model's reasoning comes in `reasoning_content` and the answer in `content`;
 `"reasoning_format": "none"` keeps the reasoning inline in `content` as `<think>…</think>`.
 
+## Turbo files for servers with little memory
+
+The K/V of a long conversation soon outweighs a small model. A Turbo file keeps 1 284 exact rows per layer on the CPU,
+whatever the length: the first rows, the newest, the ones that hold the text's facts and the ones each head came back to.
+On a GPU the same file runs with the whole K/V. 7 000 tokens on 8 vCPUs of an AMD EPYC 9B45, memory of the whole process
+with the weights:
+
+| file | memory, whole K/V | memory, Turbo | tok/s, whole K/V | tok/s, Turbo |
+|---|---:|---:|---:|---:|
+| [SLM4ALL-v1](https://huggingface.co/infosave/SLM4ALL-v1-Turbo-cmf) q8_2f | 564 MB | **277 MB** | 86.8 | **201** |
+| [SmolLM2-360M-Instruct](https://huggingface.co/infosave/SmolLM2-360M-Instruct-Turbo-cmf) q8_2f | 1.07 GB | **567 MB** | 44.6 | **93.2** |
+| [SmolLM2-1.7B-Instruct](https://huggingface.co/infosave/SmolLM2-1.7B-Instruct-Turbo-cmf) q4tp | 4.08 GB | **1.53 GB** | 11.7 | **31.1** |
+
+```sh
+hf download infosave/SmolLM2-1.7B-Instruct-Turbo-cmf SmolLM2-1.7B-Instruct-Turbo-q4tp.cmf --local-dir .
+CMF_GPU=0 cortiq serve SmolLM2-1.7B-Instruct-Turbo-q4tp.cmf --port 8080 --host 127.0.0.1
+```
+
+How it works, its limits and how to make one: [docs/TURBO_CPU.md](docs/TURBO_CPU.md).
+
 ## d1 and LFM3-VL pictures on the GPU
 
 The vision tower of LFM3-VL, LFM3-Omni and d1 runs on the device in one pass on

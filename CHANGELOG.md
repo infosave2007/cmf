@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.9.42] — 2026-12-12
+## [0.9.42] — 2026-12-13
 
 ### Added
 - Turbo files for the CPU: a conversation in a fixed amount of memory (`docs/TURBO_CPU.md`). A file with the `o1_host`
