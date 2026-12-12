@@ -118,14 +118,14 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 ## 在 GPU 上处理 d1 与 LFM3-VL 的图像
 
 LFM3-VL、LFM3-Omni 与 d1 的视觉塔在设备上一次完成（CUDA、Vulkan/DX12、Metal）：
-图像块只上传一次，文本行只读回一次。权重按文件中的 f16 读取，所有乘法的激活均为 f32，
+图像块只上传一次，文本行只读回一次。权重按文件中的 f16 读取，所有乘法的激活均为 f32（Metal 4 上为 f16，见下文），
 因此结果与 CPU 上的 f32 视觉塔一致。通过 `cortiq serve` 逐个请求，预热后 30 次的中位数：
 
 | d1-2B, 640×360 图像与 4 个问题（580 token） | q8_2f | q4tp | 其中视觉塔 |
 |---|---:|---:|---:|
 | NVIDIA A100, CUDA | 92 ms | 92 ms | 33 ms |
 | NVIDIA A100, Vulkan | 154 ms | 154 ms | 58 ms |
-| Apple M4, Metal | 867 ms (此前 1692) | 895 ms (此前 1617) | 143 ms |
+| Apple M4, Metal | 805 ms | 836 ms | 120 ms |
 
 ```sh
 cortiq serve d1-2b-q8_2f.cmf --port 8080
@@ -140,6 +140,9 @@ curl http://127.0.0.1:8080/v1/system_one -H 'Content-Type: application/json' -d 
 
 d1 的文本前向在 Vulkan 上使用 NVIDIA 的矩阵单元：操作数为 f16，求和为 f32；`CMF_D1_COOP=0`
 保留 f32 内核。`CMF_D1_PROF=1` 按运算类别输出该前向的耗时（Metal、Vulkan/DX12）。
+
+在 macOS 26 及更新版本、M3 及更新芯片上，视觉塔和文本前向的矩阵乘法使用 Metal 4 的 `matmul2d`，
+它可以调用 M5 GPU 核心中的矩阵单元：操作数为 f16，求和为 f32。`CMF_METAL_TENSOR=0` 保留 simdgroup 内核。
 
 ## Kandinsky ImageSR 2.0：图像放大
 

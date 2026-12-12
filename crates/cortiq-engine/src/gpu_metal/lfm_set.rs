@@ -10,9 +10,10 @@
 //! The kernels live in `lfm_set_msl.metal`, compiled the first time a d1
 //! request asks for them; `CMF_D1_DEVICE=0` keeps the host path.
 
-use super::{Ctx, GROUP_SIZE, MmKind, ctx, enc_mul_mm, file_buffer, io_buf_grow, moe_q8};
+use super::{Ctx, GROUP_SIZE, MmKind, ctx, enc_mul_mm, file_buffer, io_buf_grow, moe_q8, tensor_mm};
 use crate::gpu::{SetDims, SetHead, SetLayer, SetMixer, SetW};
 use cortiq_core::{CmfModel, TensorDtype};
+use tensor_mm::X;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLSize};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -175,6 +176,12 @@ struct Proj {
     rows: usize,
     cols: usize,
     q8: bool,
+}
+
+impl Proj {
+    fn codec(&self) -> tensor_mm::Codec {
+        if self.q8 { tensor_mm::Codec::Q8_2f } else { tensor_mm::Codec::Q4tp }
+    }
 }
 
 fn resolve(model: &CmfModel, safe_len: usize, w: SetW) -> Option<Proj> {
@@ -382,7 +389,33 @@ pub fn forward(
         set_u32(enc, 6, w.is_some() as u32);
         rows_tg(enc);
     };
-    let mm_b = |w: &Proj, xs: &Buffer, y: &Buffer, t: usize| {
+    // The matrix units' GEMMs, where the device has them.
+    let units = tensor_mm::get(c).map(|u| {
+        let all = preps.iter().flat_map(|p| p.mix.iter().chain(&p.ffn)).chain(head.iter().map(|h| &h.0));
+        let q4 = all.filter(|w| !w.q8 && u.takes(w.codec(), w.rows, w.cols));
+        let q4 = q4.map(|w| w.rows * w.cols).max().unwrap_or(0);
+        (u, u.operands(c, t, t * wide, q4))
+    });
+    let mm_b = |w: &Proj, x: X, y: &Buffer, t: usize| {
+        let (codec, abs, rows, cols) = (w.codec(), w.abs, w.rows, w.cols);
+        if let Some((u, o)) = units.as_ref().filter(|(u, _)| u.takes(codec, rows, cols)) {
+            let g = tensor_mm::Gemm { codec, abs, rows, cols, x, nb: t, y, ldy: rows, y_off: 0 };
+            u.encode(run.enc("gemm"), &fbuf, o, &g);
+            return;
+        }
+        let xs = match x {
+            X::Rows(x) | X::Again(x) => x,
+            X::Gated([(gate, _), (up, _)]) => {
+                let enc = run.enc("norms");
+                enc.set_compute_pipeline_state(&p.silu_mul);
+                enc.set_buffer(0, Some(gate), 0);
+                enc.set_buffer(1, Some(up), 0);
+                enc.set_buffer(2, Some(&a_b), 0);
+                set_u32(enc, 3, (t * w.cols) as u32);
+                enc.dispatch_threads(MTLSize::new((t * w.cols) as u64, 1, 1), MTLSize::new(256, 1, 1));
+                &a_b
+            }
+        };
         let enc = run.enc("gemm");
         if w.q8 {
             moe_q8::enc_mm_rows_with(
@@ -403,7 +436,8 @@ pub fn forward(
             enc_mul_mm(c, enc, &fbuf, w.abs, &dummy, MmKind::Q4tp, xs, y, t, w.rows, w.cols);
         }
     };
-    let mm = |w: &Proj, xs: &Buffer, y: &Buffer| mm_b(w, xs, y, t);
+    let mm = |w: &Proj, x: &Buffer, y: &Buffer| mm_b(w, X::Rows(x), y, t);
+    let mm_again = |w: &Proj, x: &Buffer, y: &Buffer| mm_b(w, X::Again(x), y, t);
     for (l, pr) in layers.iter().zip(&preps) {
         rms(&h_b, l.input_norm, &n_b);
         match &l.mixer {
@@ -430,8 +464,8 @@ pub fn forward(
                 ..
             } => {
                 mm(&pr.mix[0], &n_b, &x_b);
-                mm(&pr.mix[1], &n_b, &k_b);
-                mm(&pr.mix[2], &n_b, &v_b);
+                mm_again(&pr.mix[1], &n_b, &k_b);
+                mm_again(&pr.mix[2], &n_b, &v_b);
                 let invf = cb(&inv_freq[..rd / 2]);
                 for (buf, norm, heads) in [(&x_b, q_norm, d.nh), (&k_b, k_norm, *nkv)] {
                     let enc = run.enc("qk");
@@ -502,17 +536,9 @@ pub fn forward(
         }
         norm_add(&d_b, l.attn_out_norm);
         rms(&h_b, l.post_norm, &n_b);
-        let inter = pr.ffn[0].rows;
         mm(&pr.ffn[0], &n_b, &x_b);
-        mm(&pr.ffn[1], &n_b, &u_b);
-        let enc = run.enc("norms");
-        enc.set_compute_pipeline_state(&p.silu_mul);
-        enc.set_buffer(0, Some(&x_b), 0);
-        enc.set_buffer(1, Some(&u_b), 0);
-        enc.set_buffer(2, Some(&a_b), 0);
-        set_u32(enc, 3, (t * inter) as u32);
-        enc.dispatch_threads(MTLSize::new((t * inter) as u64, 1, 1), MTLSize::new(256, 1, 1));
-        mm(&pr.ffn[2], &a_b, &d_b);
+        mm_again(&pr.ffn[1], &n_b, &u_b);
+        mm_b(&pr.ffn[2], X::Gated([(&x_b, 0), (&u_b, 0)]), &d_b, t);
         norm_add(&d_b, l.ffn_out_norm);
     }
     rms(&h_b, final_norm, &n_b);
@@ -531,7 +557,7 @@ pub fn forward(
         set_u32(enc, 3, hs as u32);
         enc.dispatch_threads(MTLSize::new(hs as u64, nb as u64, 1), MTLSize::new(256, 1, 1));
         let lb = buf(91_000_000_037, nb * w.rows);
-        mm_b(w, &d_b, &lb, nb);
+        mm_b(w, X::Rows(&d_b), &lb, nb);
         lb
     });
     if let Err(st) = run.finish(t) {

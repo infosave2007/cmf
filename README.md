@@ -131,14 +131,14 @@ A thinking model's reasoning comes in `reasoning_content` and the answer in `con
 The vision tower of LFM3-VL, LFM3-Omni and d1 runs on the device in one pass on
 CUDA, Vulkan/DX12 and Metal: the patches go up once and the text rows come back
 once. The weights are read as stored (f16) and every product takes f32
-activations, so the rows match the f32 host tower. One request at a time
+activations (f16 on Metal 4, see below), so the rows match the f32 host tower. One request at a time
 through `cortiq serve`, median of 30 after warm-up:
 
 | d1-2B, 640×360 picture + 4 questions (580 tokens) | q8_2f | q4tp | of it, the tower |
 |---|---:|---:|---:|
 | NVIDIA A100, CUDA | 92 ms | 92 ms | 33 ms |
 | NVIDIA A100, Vulkan | 154 ms | 154 ms | 58 ms |
-| Apple M4, Metal | 867 ms (was 1692) | 895 ms (was 1617) | 143 ms |
+| Apple M4, Metal | 805 ms | 836 ms | 120 ms |
 
 ```sh
 cortiq serve d1-2b-q8_2f.cmf --port 8080
@@ -154,6 +154,11 @@ the time of each stage (decode, resize, tower, text pass) to stderr.
 d1's text pass over Vulkan uses NVIDIA's matrix units, with f16 operands and
 f32 sums; `CMF_D1_COOP=0` keeps the f32 kernels. `CMF_D1_PROF=1` prints the time
 of the pass by class of operation (Metal, Vulkan/DX12).
+
+On macOS 26 and later with an M3 or newer, the products of the tower and of the
+text pass go through Metal 4's `matmul2d`, the call that reaches the matrix units
+in the GPU cores of the M5; operands are f16, sums f32. `CMF_METAL_TENSOR=0`
+keeps the simdgroup kernels.
 
 ## Primal VAE on CUDA (0.8.84)
 

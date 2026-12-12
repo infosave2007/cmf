@@ -1586,7 +1586,7 @@ mod tower_tests {
     /// The device tower's rows against the host's: a picture whose frame is
     /// not a multiple of the attention's tiles, a single merge block, a clip,
     /// and the first again over the buffers the others left.
-    fn device_rows_match(backend: &str) {
+    fn device_rows_match(backend: &str, tolerance: f32) {
         let _gpu = crate::gpu::test_gpu_env(backend);
         if !crate::gpu::enabled_here() {
             eprintln!("no {backend} device: skipped");
@@ -1599,26 +1599,36 @@ mod tower_tests {
             let device = tower.forward_device(&input).expect("the device runs this tower");
             let off = worst_row(&device, &host, tower.cfg.text_hidden);
             eprintln!("{backend} {grid:?}: worst row {off}");
-            assert!(off < 2e-5, "{backend} {grid:?}: a row is {off} off the host's");
+            assert!(off < tolerance, "{backend} {grid:?}: a row is {off} off the host's");
         }
     }
 
     #[test]
     #[cfg(target_os = "macos")]
     fn metal_tower_matches_the_host() {
-        device_rows_match("metal");
+        let _units = crate::gpu_metal::tensor_mm::in_test(false);
+        device_rows_match("metal", 2e-5);
+    }
+
+    /// The same through Metal 4's `matmul2d` (f16 inputs), whatever the
+    /// device's cores run it on.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_tensor_tower_matches_the_host() {
+        let _units = crate::gpu_metal::tensor_mm::in_test(true);
+        device_rows_match("metal", 5e-3);
     }
 
     #[test]
     #[cfg(feature = "gpu")]
     fn wgpu_tower_matches_the_host() {
-        device_rows_match("wgpu");
+        device_rows_match("wgpu", 2e-5);
     }
 
     #[test]
     #[cfg(feature = "cuda")]
     fn cuda_tower_matches_the_host() {
-        device_rows_match("cuda");
+        device_rows_match("cuda", 2e-5);
     }
 
     /// The same on a released file (`CMF_LFM3_VL_MODEL=<path>`, `CMF_GPU`
