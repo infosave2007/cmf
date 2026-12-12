@@ -51,6 +51,12 @@ pub fn set_value_mass(on: bool) {
     VALUE_MASS.store(on, Ordering::SeqCst);
 }
 
+/// Is a capture weighing V by attention now? The attend must run where it
+/// keeps the sums ([`crate::kv_cache::LayerKvCache::attention_mass`]).
+pub fn value_mass() -> bool {
+    capturing() && VALUE_MASS.load(Ordering::Relaxed)
+}
+
 /// The V projection `set_value_mass` speaks of, and its layer.
 fn value_layer(name: &str) -> Option<usize> {
     name.strip_suffix(".self_attn.v_proj.weight")?.rsplit('.').next()?.parse().ok()
