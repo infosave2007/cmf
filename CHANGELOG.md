@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.41] — 2026-12-12
+
 ### Performance
 - Ideogram 4.6: the text encoder runs on the GPU (CUDA, wgpu, Metal) instead of the CPU. An image from a detailed JSON
   caption on an RTX PRO 6000 went from 14–15 s to 7.4–7.9 s through CUDA and from 20–21 s to 13.0–13.8 s through Vulkan;
