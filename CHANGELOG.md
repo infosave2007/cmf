@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`gpu_metal/q8_fuse.rs`; `CMF_METAL_Q8FUSE=0`, `CMF_METAL_NORMFOLD=0`).
   - Llama stacks up to 1 024 wide keep their K/V in f16 on the card (`CMF_METAL_KV_F16=0` keeps f32) and commit a command
     buffer every 8 layers (`CMF_METAL_CB`).
+- Prompts of models with 64- and 128-wide heads over Vulkan on NVIDIA. SLM4ALL-v1 q8_2f on an A100: the first token of a
+  2 048-token prompt after 74 ms instead of 662 ms, of 7 000 tokens after 0.30 s instead of 4.7 s.
+  - The attention of a whole chunk is one dispatch on the matrix units, for any head group up to eight and for f16 and f32
+    caches (`gpu_wgpu/pf_narrow.rs`; `CMF_PF_NARROW=0` keeps the old arms).
+  - Every matrix of a q8_2f chunk of 256 rows or more goes to the matrix units; those of fewer than 1 024 rows did not.
+  - Such a model reads 1 024 prompt rows a chunk, 512 if its hidden size is over 1 024; it was 128.
 - CPU on Apple silicon: attention-sized matrices of a prompt go to the matrix unit when the batch is long enough, and
   f16 files go there at all. SLM4ALL-v1 reads 512 tokens at 2 436 tok/s instead of 1 734 (q8_2f), 2 851 instead of 1 745
   (q4tp), 2 915 instead of 882 (f16).
