@@ -10,7 +10,7 @@
 //! (`lfm_vis_msl.metal`) is the tower's own.
 
 use super::egemma2::{self, Arena, EgFlash, EgMm, EgQkv, Prog, Rec, Scratch, proj, set_p, write};
-use super::{Ctx, WeightArena, file_buffer, lfm_set, vit};
+use super::{Ctx, WeightArena, file_buffer, lfm_set, tensor_mm, vit};
 use crate::gpu::{Lfm3VisArgs, Lfm3VisMixer, SetW};
 use cortiq_core::{CmfModel, TensorDtype};
 use metal::{Buffer, ComputePipelineState, MTLResourceOptions, MTLSize};
@@ -107,8 +107,39 @@ fn at(model: &CmfModel, safe_len: usize, (idx, rows, cols): SetW) -> Option<usiz
         .then_some(abs)
 }
 
+/// The mapped file and, on a device with matrix units, their GEMM.
+struct Weights {
+    fbuf: std::sync::Arc<WeightArena>,
+    units: Option<(&'static tensor_mm::TensorMm, tensor_mm::Operands)>,
+}
+
 /// `items[i]` with the f16 weights at `ws[i]` of the file.
-fn mm(g: &mut Prog, fbuf: &WeightArena, x: &Buffer, ws: &[usize], y: &Buffer, items: &[EgMm]) -> Option<()> {
+fn mm(g: &mut Prog, w: &Weights, x: &Buffer, ws: &[usize], y: &Buffer, items: &[EgMm]) -> Option<()> {
+    let fbuf = &w.fbuf;
+    if let Some((u, o)) = &w.units {
+        let enc = g.rec.enc("gemm");
+        for (i, (it, &abs)) in items.iter().zip(ws).enumerate() {
+            debug_assert!(it.ldx == it.k && it.x_off == 0 && it.alpha == 1.0);
+            u.encode(
+                enc,
+                fbuf,
+                o,
+                &tensor_mm::Gemm {
+                    codec: tensor_mm::Codec::F16,
+                    abs,
+                    rows: it.m as usize,
+                    cols: it.k as usize,
+                    x,
+                    nb: it.n as usize,
+                    y,
+                    ldy: it.ldy as usize,
+                    y_off: it.y_off as usize,
+                    again: i > 0,
+                },
+            );
+        }
+        return Some(());
+    }
     let off = g.arena.push(items).ok()?;
     let gx = items.iter().map(|i| i.n as u64).max()?.div_ceil(64);
     let gy = items.iter().map(|i| i.m as u64).max()?.div_ceil(64);
@@ -234,14 +265,16 @@ fn encode_opt(a: &Lfm3VisArgs, patches: &[f32], out: &mut [f32]) -> Option<()> {
     write(&bseg, &(0..gt).flat_map(|f| [(f * l) as u32, l as u32]).collect::<Vec<_>>());
     let t_up = t0.elapsed().as_secs_f64();
 
+    let x_max = (n * d.max(pd).max(qd).max(inter)).max(tokens * a.l1.2.max(ph));
+    let weights = Weights { fbuf, units: tensor_mm::get(c).map(|u| (u, u.operands(c, n, x_max, 0))) };
     let mut g = Prog { p, rec: Rec::new(c), arena: Arena { buf: bi, cap, off: 0 }, eps: a.norm_eps };
-    mm(&mut g, &fbuf, &bpix, &[embed], &bt, &[proj(n, d, pd, pd, d, 0)])?;
+    mm(&mut g, &weights, &bpix, &[embed], &bt, &[proj(n, d, pd, pd, d, 0)])?;
     g.rms(&bt, &t.emb_norm, &bx, d, n, 1.0);
     for ((y, b), (mix, ffn)) in a.layers.iter().zip(&t.layers).zip(&ws) {
         g.rms(&bx, &b.op_norm, &bn, d, n, 1.0);
         match &y.mixer {
             Lfm3VisMixer::Conv { .. } => {
-                mm(&mut g, &fbuf, &bn, &[mix[0]], &bwide, &[proj(n, 3 * d, d, d, 3 * d, 0)])?;
+                mm(&mut g, &weights, &bn, &[mix[0]], &bwide, &[proj(n, 3 * d, d, d, 3 * d, 0)])?;
                 let enc = g.rec.enc("conv");
                 enc.set_compute_pipeline_state(conv);
                 enc.set_buffer(0, Some(&bwide), 0);
@@ -260,7 +293,7 @@ fn encode_opt(a: &Lfm3VisArgs, patches: &[f32], out: &mut [f32]) -> Option<()> {
                     },
                 );
                 enc.dispatch_threads(MTLSize::new(d as u64 / 4, n as u64, 1), MTLSize::new(32, 8, 1));
-                mm(&mut g, &fbuf, &bmix, &[mix[3]], &bt, &[proj(n, d, d, d, d, 0)])?;
+                mm(&mut g, &weights, &bmix, &[mix[3]], &bt, &[proj(n, d, d, d, d, 0)])?;
             }
             Lfm3VisMixer::Attn { .. } => {
                 let items = [
@@ -268,7 +301,7 @@ fn encode_opt(a: &Lfm3VisArgs, patches: &[f32], out: &mut [f32]) -> Option<()> {
                     proj(n, kvd, d, d, ld, qd),
                     proj(n, kvd, d, d, ld, qd + kvd),
                 ];
-                mm(&mut g, &fbuf, &bn, &mix[..3], &bwide, &items)?;
+                mm(&mut g, &weights, &bn, &mix[..3], &bwide, &items)?;
                 // `eg_qkv_prep` also norms the values it is told of; here they
                 // stay as projected, so q and k each go as its queries.
                 for (norm, heads, off) in [(&b.a, a.heads, 0), (b.b.as_ref()?, a.kv_heads, qd)] {
@@ -306,13 +339,13 @@ fn encode_opt(a: &Lfm3VisArgs, patches: &[f32], out: &mut [f32]) -> Option<()> {
                     MTLSize::new((l as u64).div_ceil(64), a.heads as u64, gt as u64),
                     MTLSize::new(256, 1, 1),
                 );
-                mm(&mut g, &fbuf, &bmix, &[mix[3]], &bt, &[proj(n, d, qd, qd, d, 0)])?;
+                mm(&mut g, &weights, &bmix, &[mix[3]], &bt, &[proj(n, d, qd, qd, d, 0)])?;
             }
         }
         add(&mut g, sp, &bx, &bt, n, d);
         g.rms(&bx, &b.ffn_norm, &bn, d, n, 1.0);
         let items = [proj(n, inter, d, d, inter, 0), proj(n, inter, d, d, inter, n * inter)];
-        mm(&mut g, &fbuf, &bn, &ffn[..2], &bwide, &items)?;
+        mm(&mut g, &weights, &bn, &ffn[..2], &bwide, &items)?;
         {
             let enc = g.rec.enc("rows");
             enc.set_compute_pipeline_state(&sp.silu_mul);
@@ -322,15 +355,15 @@ fn encode_opt(a: &Lfm3VisArgs, patches: &[f32], out: &mut [f32]) -> Option<()> {
             lfm_set::set_u32(enc, 3, (n * inter) as u32);
             enc.dispatch_threads(MTLSize::new((n * inter) as u64, 1, 1), MTLSize::new(256, 1, 1));
         }
-        mm(&mut g, &fbuf, &bwide, &[ffn[2]], &bt, &[proj(n, d, inter, inter, d, 0)])?;
+        mm(&mut g, &weights, &bwide, &[ffn[2]], &bt, &[proj(n, d, inter, inter, d, 0)])?;
         add(&mut g, sp, &bx, &bt, n, d);
         // The device starts on a layer while the host encodes the next.
         g.rec.close();
     }
     vit::layer_norm(&mut g, vp, &bx, &t.ln_w, &t.ln_b, &bn, n, d, a.ln_eps);
-    mm(&mut g, &fbuf, &bn, &[l1], &bp1, &[proj(tokens, ph, a.l1.2, a.l1.2, ph, 0)])?;
+    mm(&mut g, &weights, &bn, &[l1], &bp1, &[proj(tokens, ph, a.l1.2, a.l1.2, ph, 0)])?;
     vit::bias_act(&mut g, vp, &bp1, &t.l1_b, tokens, ph, ph, 1);
-    mm(&mut g, &fbuf, &bp1, &[l2], &bp2, &[proj(tokens, th, ph, ph, th, 0)])?;
+    mm(&mut g, &weights, &bp1, &[l2], &bp2, &[proj(tokens, th, ph, ph, th, 0)])?;
     vit::bias_act(&mut g, vp, &bp2, &t.l2_b, tokens, th, th, 0);
     let t_enc = t0.elapsed().as_secs_f64();
     let times = match g.rec.finish() {

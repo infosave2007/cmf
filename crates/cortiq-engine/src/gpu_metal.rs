@@ -67,6 +67,10 @@ pub mod gemma4;
 #[doc(hidden)]
 pub mod lfm_vis;
 
+// GEMMs on the matrix units of Apple10 through Metal 4 — child module,
+// `gpu_metal/tensor_mm.rs`.
+pub(crate) mod tensor_mm;
+
 // d1's one-pass `set` forward over an LFM3 stack — child module,
 // `gpu_metal/lfm_set.rs`.
 #[doc(hidden)]
