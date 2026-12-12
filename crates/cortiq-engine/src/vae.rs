@@ -1453,6 +1453,25 @@ impl Flux2VaeDecoder {
         }
         Ok(self.decoder.decode_fast(&z, h2, w2))
     }
+
+    /// Decode a latent already in the decoder's space `[C, h2, w2]` (the
+    /// caller undid its own normalisation and patching — Ideogram 4.6
+    /// keeps its statistics outside the autoencoder): `post_quant_conv`,
+    /// then the decoder. RGB `[3, 8·h2, 8·w2]` in ≈[-1, 1].
+    pub fn decode_latent_fast(&self, z: &[f32], h2: usize, w2: usize) -> Result<Vec<f32>, String> {
+        if z.len() != self.packed_channels * h2 * w2 {
+            return Err(format!(
+                "Flux2 latent has {} values; expected {} channels × {h2}×{w2}",
+                z.len(),
+                self.packed_channels
+            ));
+        }
+        let z = match &self.post_quant_conv {
+            Some(conv) => conv.apply(z, h2, w2),
+            None => z.to_vec(),
+        };
+        Ok(self.decoder.decode_fast(&z, h2, w2))
+    }
 }
 
 #[cfg(test)]

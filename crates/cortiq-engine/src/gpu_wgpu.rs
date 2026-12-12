@@ -23,6 +23,8 @@ pub mod ksr;
 pub mod s2v;
 pub mod s2v_vae;
 pub mod zimage;
+// The DiT block's q8_2f / q8_row / f16 projections (Ideogram 4.6) — child module, `gpu_wgpu/dit_w.rs`.
+mod dit_w;
 // Qwen-Image-2.1 denoiser and resident VAE decoder — child modules,
 // `gpu_wgpu/qi21.rs` and `gpu_wgpu/qi21_vae.rs`.
 pub(crate) mod qi21;
@@ -78456,6 +78458,16 @@ pub fn qwen_image_attention(
 /// send both branches through as one batch and still never let them
 /// meet in a score matrix), everything position-wise sees the whole
 /// batch. A single-element slice is the plain one-sequence block.
+/// A tiny buffer standing in for a weight `dit_w` fetches itself.
+fn dit_w_placeholder(c: &Ctx) -> wgpu::Buffer {
+    c.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dit-w-placeholder"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
 pub fn dit_block_seg(
     model: &Arc<CmfModel>,
     a: &crate::gpu::DitBlockArgs,
@@ -78487,20 +78499,37 @@ pub fn dit_block_seg(
         bail("rope len");
         return false;
     }
+    // q8_2f / q8_row / f16 projections go through `dit_w`'s GEMM, which fetches its own weights; the
+    // placeholders below are never read
+    let dw = [
+        (a.wq, nh * hd, hs),
+        (a.wk, nkv * hd, hs),
+        (a.wv, nkv * hd, hs),
+        (a.wo, hs, nh * hd),
+        (a.w1, inter, hs),
+        (a.w3, inter, hs),
+        (a.w2, hs, inter),
+    ]
+    .iter()
+    .all(|&(i, r, co)| dit_w::reads(model, i, r, co));
+    let weight = |idx: usize, rows: usize, cols: usize| {
+        if dw { Some(dit_w_placeholder(c)) } else { tensor_weight(c, model, idx, rows, cols) }
+    };
+    // and attention on the matrix units when the card has them (`gpu_wgpu/dit_w.rs`)
+    let flash = dw && dit_w::flash_on(c, nh, nkv, hd, segs.len());
+    if dw {
+        dit_w::throttle(c);
+    }
     let (Some(wq), Some(wk), Some(wv), Some(wo)) = (
-        tensor_weight(c, model, a.wq, nh * hd, hs),
-        tensor_weight(c, model, a.wk, nkv * hd, hs),
-        tensor_weight(c, model, a.wv, nkv * hd, hs),
-        tensor_weight(c, model, a.wo, hs, nh * hd),
+        weight(a.wq, nh * hd, hs),
+        weight(a.wk, nkv * hd, hs),
+        weight(a.wv, nkv * hd, hs),
+        weight(a.wo, hs, nh * hd),
     ) else {
         bail("weights");
         return false;
     };
-    let (Some(w1), Some(w3), Some(w2)) = (
-        tensor_weight(c, model, a.w1, inter, hs),
-        tensor_weight(c, model, a.w3, inter, hs),
-        tensor_weight(c, model, a.w2, hs, inter),
-    ) else {
+    let (Some(w1), Some(w3), Some(w2)) = (weight(a.w1, inter, hs), weight(a.w3, inter, hs), weight(a.w2, hs, inter)) else {
         bail("weights");
         return false;
     };
@@ -78584,20 +78613,22 @@ pub fn dit_block_seg(
             .write_buffer(&xb, 0, bytemuck::cast_slice(&x[..n * hs]));
     }
     let xn = mk(n * hs, "dit-xn", false);
-    let qtok = mk(n * nh * hd, "dit-qt", false);
-    let ktok = mk(n * nkv * hd, "dit-kt", false);
-    let vtok = mk(n * nkv * hd, "dit-vt", false);
+    // `dit_w`'s tile GEMM writes whole 128-row tiles: its output panels get the padding rows
+    let np = if dw { n.next_multiple_of(dit_w::PAD) } else { n };
+    let qtok = mk(np * nh * hd, "dit-qt", false);
+    let ktok = mk(np * nkv * hd, "dit-kt", false);
+    let vtok = mk(np * nkv * hd, "dit-vt", false);
     let qhm = mk(nh * n * hd, "dit-qh", false);
     let khm = mk(nkv * n * hd, "dit-kh", false);
     let vhm = mk(nkv * n * hd, "dit-vh", false);
-    let pan = mk(nh * n * hd, "dit-pan", false);
+    let pan = mk(if flash { 1 } else { nh * n * hd }, "dit-pan", false);
     let attn = mk(n * nh * hd, "dit-attn", false);
-    let proj = mk(n * hs, "dit-proj", false);
-    let gbuf = mk(n * inter, "dit-g", false);
-    let ubuf = mk(n * inter, "dit-u", false);
+    let proj = mk(np * hs, "dit-proj", false);
+    let gbuf = mk(np * inter, "dit-g", false);
+    let ubuf = mk(np * inter, "dit-u", false);
     let abuf = mk(n * inter, "dit-a", false);
     let seg_max = segs.iter().copied().max().unwrap_or(n);
-    let scb = mk(seg_max * seg_max * nh, "dit-sc", false);
+    let scb = mk(if flash { 1 } else { seg_max * seg_max * nh }, "dit-sc", false);
     // The attention kernels' param block is EIGHT words; a 16-byte
     // uniform is rejected outright (min binding size 32).
     let p8 = |m: u32, k: u32, nn: u32, sc: f32| -> wgpu::Buffer {
@@ -78688,6 +78719,11 @@ pub fn dit_block_seg(
                   rows: usize,
                   cols: usize,
                   k: usize| {
+        if dw {
+            // `reads` vetted every weight above, so this encodes
+            let _ = dit_w::encode(c, enc, model, idx, xs, y, rows, cols, k);
+            return;
+        }
         if coop16 && cols % 2 == 0 {
             // Cached per weight: the unpack pass is encoded on the FIRST
             // step only, and the remaining twenty-nine read the plane.
@@ -78849,6 +78885,7 @@ pub fn dit_block_seg(
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(n as u32, nkv as u32, 1);
     }
+    if !(flash && dit_w::attn_flash(c, &mut enc, &qhm, &khm, &vhm, &attn, n, nh, scale)) {
     // E4 — attention: one dispatch for ALL heads of a segment, the head
     // index riding wid.z. Per head it was 24 launches of three kernels
     // apiece, and the P·V grid — hd/64 by ns/64, 34 workgroups — left a
@@ -78988,6 +79025,7 @@ pub fn dit_block_seg(
         pass.set_pipeline(&c.dit_unstack);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups_flat(((nh * n * hd) as u32).div_ceil(256));
+    }
     }
     mm_enc(&mut enc, a.wo, &wo, &attn, &proj, hs, nh * hd, n);
     let gr_p = c

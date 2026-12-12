@@ -552,6 +552,8 @@ impl Qwen3Encoder {
         pos: &[[f32; 3]],
         deepstack: &[Vec<f32>],
         visual: &[usize],
+        taps: &[usize],
+        sink: &mut Vec<Vec<f32>>,
     ) -> usize {
         let hs = self.hidden;
         let half = self.hd / 2;
@@ -601,9 +603,13 @@ impl Qwen3Encoder {
         }
         let inter = self.layers[0].gate.rows();
         let mut done = 0usize;
-        while done < layers.len() {
-            // up to and including the next layer a deepstack feature follows
-            let stop = if done < deepstack.len() { done + 1 } else { layers.len() };
+        // With taps, nothing past the last tapped layer runs.
+        let end = taps.last().map_or(layers.len(), |&t| (t + 1).min(layers.len()));
+        while done < end {
+            // up to and including the next layer a deepstack feature follows,
+            // or the next tapped layer (its residual is copied out between runs)
+            let stop = if done < deepstack.len() { done + 1 } else { end };
+            let stop = taps.iter().copied().filter(|&t| t >= done && t < stop).map(|t| t + 1).min().unwrap_or(stop);
             let job = crate::gpu::TeChain {
                 model: &model,
                 layers: &layers[done..stop],
@@ -620,6 +626,9 @@ impl Qwen3Encoder {
                 return done;
             }
             for li in done..stop {
+                if taps.contains(&li) {
+                    sink.push(h.to_vec());
+                }
                 if let Some(f) = deepstack.get(li) {
                     for (k, &row) in visual.iter().enumerate() {
                         for c in 0..hs {
@@ -645,7 +654,45 @@ impl Qwen3Encoder {
         embeds: &[Vec<f32>],
         deepstack: &[Vec<f32>],
     ) -> Vec<f32> {
+        self.encode_inner(ids, spans, embeds, deepstack, &[], &mut Vec::new())
+    }
+
+    /// Text-only forward that returns the residual stream leaving each
+    /// layer in `taps` (0-based, ascending; before any final norm), in
+    /// `taps` order — the hidden states an image DiT conditions on
+    /// (Ideogram 4.6 concatenates 13 of them). The layers after the last
+    /// tap are not run.
+    pub fn encode_taps(&self, ids: &[u32], taps: &[usize]) -> Result<Vec<Vec<f32>>, String> {
+        if taps.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(format!("encode_taps: taps {taps:?} must be strictly ascending"));
+        }
+        match taps.last() {
+            Some(&t) if t < self.layers.len() => {}
+            Some(&t) => {
+                return Err(format!("encode_taps: tap {t} but the file has {} layers", self.layers.len()))
+            }
+            None => return Ok(Vec::new()),
+        }
+        let mut sink = Vec::with_capacity(taps.len());
+        self.encode_inner(ids, &[], &[], &[], taps, &mut sink);
+        if sink.len() != taps.len() {
+            return Err(format!("encode_taps: {} of {} taps captured", sink.len(), taps.len()));
+        }
+        Ok(sink)
+    }
+
+    fn encode_inner(
+        &self,
+        ids: &[u32],
+        spans: &[ImageSpan],
+        embeds: &[Vec<f32>],
+        deepstack: &[Vec<f32>],
+        taps: &[usize],
+        sink: &mut Vec<Vec<f32>>,
+    ) -> Vec<f32> {
         let n = ids.len();
+        // With taps, stop after the last tapped layer.
+        let n_layers = taps.last().map_or(self.layers.len(), |&t| t + 1);
         let hs = self.hidden;
         let (nh, nkv, hd) = (self.nh, self.nkv, self.hd);
         let hpk = nh / nkv;
@@ -675,9 +722,9 @@ impl Qwen3Encoder {
 
         // `CMF_TE_TAPS=<dir>`: the residual after every layer and the
         // intermediates of every layer (parity work).
-        let taps = std::env::var("CMF_TE_TAPS").ok();
+        let tap_dir = std::env::var("CMF_TE_TAPS").ok();
         let tap = |name: String, v: &[f32]| {
-            if let Some(dir) = &taps {
+            if let Some(dir) = &tap_dir {
                 let _ = std::fs::create_dir_all(dir);
                 let _ = std::fs::write(
                     std::path::Path::new(dir).join(format!("{name}.f32")),
@@ -689,16 +736,16 @@ impl Qwen3Encoder {
         // one: the stream goes up once, every layer's weights pass through
         // on their way to a GEMM, and nothing but the result comes back.
         // `CMF_TE_CHAIN=0` keeps the per-op path; the taps need it.
-        let chained = if taps.is_none()
+        let chained = if tap_dir.is_none()
             && std::env::var("CMF_TE_CHAIN").as_deref() != Ok("0")
             && crate::gpu::enabled_here()
             && crate::gpu::h3_chain_available()
         {
-            self.chain(&mut h, n, &pos, deepstack, &visual)
+            self.chain(&mut h, n, &pos, deepstack, &visual, taps, sink)
         } else {
             0
         };
-        for (li, layer) in self.layers.iter().enumerate().skip(chained) {
+        for (li, layer) in self.layers.iter().enumerate().take(n_layers).skip(chained) {
             for (o, src) in xn.chunks_exact_mut(hs).zip(h.chunks_exact(hs)) {
                 rms_norm_into(src, &layer.input_norm, self.eps, o);
             }
@@ -776,6 +823,9 @@ impl Qwen3Encoder {
                 *d += v;
             }
             tap(format!("layer{li}"), &h);
+            if taps.contains(&li) {
+                sink.push(h.clone());
+            }
             if let Some(f) = deepstack.get(li) {
                 for (k, &row) in visual.iter().enumerate() {
                     for c in 0..hs {

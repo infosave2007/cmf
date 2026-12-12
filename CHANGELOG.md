@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.40] — 2026-12-12
+
+### Added
+- Ideogram 4.6 dev (`docs/IDEOGRAM46.md`): text to image and editing with reference images, one `.cmf` per pipeline.
+  - `cortiq imagine-pack <Ideogram-4.6-dev dir>` packs the DiT (block projections `--quant`, default q8_2f), the
+    Qwen3-VL-8B language model (`--te-quant`, default q8_2f; the vision tower is not packed) and the Flux2 VAE. The
+    q/k rows are reordered into the pair layout of the engine's RoPE kernels, the encoder's `quant_conv` is folded
+    into its `conv_out`, and the reference's f32 rotary table is stored.
+  - `cortiq imagine` runs it on the CPU, with the DiT blocks on CUDA (q8_2f/q8_row/q4tp/f16 in any mix, rows
+    resident for the whole stack, weights that do not fit streamed), wgpu (q4tp/q4t, or q8_2f/q8_row/f16 in any mix,
+    rows resident from the first block to the last) or Metal (q4tp). The schedule, the 13-tap text features, the
+    reference latents, PIL-exact bicubic resizing and the snapback of edits follow the reference pipeline
+    (`--no-snapback` turns snapback off).
+  - The text encoder keeps layer 6's `down_proj` at the source dtype by default (`--te-keep`): it writes the
+    ~13 000-sized activation channels that a q8 product smears.
+  - An f16 DiT stays mapped (`QTensor::from_model_f16_mapped`) instead of an f32 copy: 26 GB of RAM instead of 60.
+- wgpu DiT blocks on q8_2f, q8_row and f16 weights (`gpu_wgpu/dit_w.rs`): on matrix units through Z-Image's tiled
+  GEMM (`zi_mm`; q8 unpacked on the card into a scratch f16 plane) and, for 256-wide heads, the prompt graph's flash
+  kernel without its causal mask; elsewhere a tiled f32 GEMM. Ideogram 4.6 f16 at 1024² on an RTX PRO 6000:
+  12.7 s an image through Vulkan, 7.0 s through CUDA.
+  - Optional Hive screening of prompts, references and outputs, as in the reference script
+    (`HIVE_TEXT_MODERATION_KEY` / `HIVE_VISUAL_MODERATION_KEY`). Nothing is sent without a key.
+- `gpu::dit_blocks`: a stack of DiT blocks with the rows resident on CUDA (`lumina_blocks`).
+
+### Fixed
+- CUDA one-block DiT path: a weight stays on the card only while a 768 MB reserve stays free (`keep_if_room`);
+  before, a model larger than the card pinned every weight and fell to the CPU at the block that ran out of memory.
+
 ## [0.9.39] — 2026-12-09
 
 ### Added

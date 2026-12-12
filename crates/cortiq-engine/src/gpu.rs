@@ -5319,6 +5319,19 @@ pub fn fused_dit_block_available() -> bool {
     }
 }
 
+/// A whole stack of blocks over one sequence with the rows kept on the
+/// device in between (CUDA). `false`: nothing was written; the caller runs
+/// the blocks one by one.
+#[allow(unused_variables)]
+pub fn dit_blocks(model: &Arc<CmfModel>, blocks: &[DitBlockArgs], x: &mut [f32]) -> bool {
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::lumina_blocks(model, blocks, x),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
 pub fn dit_block(model: &Arc<CmfModel>, a: &DitBlockArgs, x: &mut [f32]) -> bool {
     dit_block_seg(model, a, &[a.n], x)
 }

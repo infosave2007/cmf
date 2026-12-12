@@ -78,7 +78,7 @@ pub use qi21::{qi21_prefill, qi21_release, qi21_release_key, qi21_step};
 /// The Lumina Next-DiT block, one block a call, on this module's weight store.
 #[path = "lumina.rs"]
 mod lumina;
-pub use lumina::lumina_block;
+pub use lumina::{lumina_block, lumina_blocks};
 
 /// LTX-2.5's blocks as a resident chain, on this module's weight store.
 #[path = "ltx.rs"]
@@ -411,6 +411,8 @@ fn packed(model: &Arc<CmfModel>, idx: usize) -> Res<(u8, usize, usize, &[u8])> {
         TensorDtype::Q8_2f => 7u8,
         // int8 rows without the column field: kind 7's planes with a field of ones
         TensorDtype::Q8Row => 8u8,
+        // stored at f16: the plane is the bytes themselves
+        TensorDtype::F16 => crate::gpu::GRAPH_KIND_F16,
         d => return Err(format!("{}: codec {d:?} has no CUDA plane", e.name)),
     };
     if e.shape.len() != 2 {
@@ -425,8 +427,28 @@ fn packed_dev_bytes(kind: u8, rows: usize, cols: usize) -> u64 {
     let page = |b: usize| (b + 64).next_multiple_of(2 << 20) as u64;
     match kind {
         6 => page(rows * (cols / 32) * 16) + page(rows * (cols / 32)) + page(rows * 32 * 4),
+        crate::gpu::GRAPH_KIND_F16 => page(rows * cols * 2),
         _ => page(rows * cols) + page(rows * 4) + page(cols * 4),
     }
+}
+
+/// Whether a weight of `need` bytes may stay on the card: it must leave
+/// `KEEP_RESERVE` free for what streams through and for the working buffers
+/// a larger call allocates, and the process must stay under
+/// `CMF_GPU_VRAM_MB`. A weight that may not streams through a slot instead
+/// (an f16 DiT of 17 GB on a 12 GB card ran out of memory on block 21).
+fn room_for(need: u64) -> bool {
+    const KEEP_RESERVE: u64 = 768 << 20;
+    let Ok((free, total)) = cu::mem_get_info() else { return false };
+    let (free, total) = (free as u64, total as u64);
+    free >= need + KEEP_RESERVE && ceiling().is_none_or(|cap| total - free + need + KEEP_RESERVE <= cap)
+}
+
+/// `expand`'s `keep` for a caller that does not plan the card's memory
+/// ahead (the one-block DiT path): resident already, or room for it.
+pub(super) fn keep_if_room(st: &State, model: &Arc<CmfModel>, idx: usize) -> bool {
+    st.h3.mats.contains_key(&(model.uid(), idx))
+        || packed(model, idx).is_ok_and(|(kind, rows, cols, _)| room_for(packed_dev_bytes(kind, rows, cols)))
 }
 
 fn dev_bytes(m: &DevMat) -> u64 {
@@ -437,10 +459,20 @@ fn dev_bytes(m: &DevMat) -> u64 {
 enum HostPlanes<'a> {
     Q4tp(&'a [u8], Vec<u8>, Vec<f32>),
     Q8(&'a [u8], Vec<f32>, Vec<f32>),
+    F16(&'a [u8]),
 }
 
 fn host_planes(kind: u8, bytes: &[u8], rows: usize, cols: usize) -> Res<HostPlanes<'_>> {
     match kind {
+        crate::gpu::GRAPH_KIND_F16 => {
+            if cols % 16 != 0 {
+                return Err("f16 width not a multiple of 16".into());
+            }
+            if bytes.len() < rows * cols * 2 {
+                return Err("f16 payload shorter than its rows".into());
+            }
+            Ok(HostPlanes::F16(&bytes[..rows * cols * 2]))
+        }
         6 => {
             use cortiq_core::quant::{GROUP_SIZE, q4tp_code, q4tp_ladder, q4tp_sections};
             if cols % GROUP_SIZE != 0 {
@@ -516,6 +548,8 @@ unsafe fn expand(
     let f = match (kind, half) {
         (6, true) => c.f.expand_q4tp_h,
         (6, false) => c.f.expand_q4tp,
+        (crate::gpu::GRAPH_KIND_F16, true) => c.f.expand_f16_h,
+        (crate::gpu::GRAPH_KIND_F16, false) => c.f.expand_f16,
         (_, true) => c.f.expand_q8_h,
         (_, false) => c.f.expand_q8,
     };
@@ -542,6 +576,7 @@ unsafe fn expand(
                 let tp = std::time::Instant::now();
                 let (body, a0, a1): (&[u8], Vec<u8>, Vec<f32>) = match host_planes(kind, bytes, rows, cols)? {
                     HostPlanes::Q4tp(b, codes, lad) => (b, codes, lad),
+                    HostPlanes::F16(b) => (b, Vec::new(), Vec::new()),
                     HostPlanes::Q8(b, rs, col) => {
                         // the row scales ride the byte slot as raw f32 bytes
                         let raw: Vec<u8> = rs.iter().flat_map(|v| v.to_le_bytes()).collect();

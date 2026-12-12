@@ -55,6 +55,19 @@ impl Proj {
         })
     }
 
+    /// `from_model`, an f16 matrix kept mapped (see
+    /// [`QTensor::from_model_f16_mapped`]).
+    pub(crate) fn from_model_f16_mapped(model: &Arc<CmfModel>, name: &str) -> Result<Self, String> {
+        Ok(match QTensor::from_model_f16_mapped(model, name)? {
+            QTensor::F32 { data, rows, cols } => Proj::F32 {
+                w: data,
+                rows,
+                cols,
+            },
+            q => Proj::Q(q),
+        })
+    }
+
     /// The container-mapped q4tp weight behind this projection, when the
     /// codec put one there — a batched device path needs the tensor index,
     /// not the bytes.

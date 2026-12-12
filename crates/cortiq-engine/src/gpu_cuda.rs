@@ -786,6 +786,7 @@ struct Funcs {
     expand_q4tp_h: cs::CUfunction,
     expand_q8_h: cs::CUfunction,
     expand_f16: cs::CUfunction,
+    expand_f16_h: cs::CUfunction,
     to_half: cs::CUfunction,
     act_half: cs::CUfunction,
     act_mul: cs::CUfunction,
@@ -1041,7 +1042,7 @@ pub mod nvgt;
 mod h3;
 pub use h3::{
     h3_attention, h3_chain, h3_conv1d, h3_conv_chain, h3_gemm_nt, h3_matmat, h3_music3_ffn, h3_plane_fits, h3_plane_ready, h3_planes_grow, h3_prof_report, h3_release, h3_resident_bytes,
-    flux_vae_chain, h3_te_chain, h3_vae_conv2d, lumina_block, ltx_chain, ltx_vae_chain, moss_chain, primal_vae_run, qi21_prefill, qi21_release,
+    flux_vae_chain, h3_te_chain, h3_vae_conv2d, lumina_block, lumina_blocks, ltx_chain, ltx_vae_chain, moss_chain, primal_vae_run, qi21_prefill, qi21_release,
     ksr_prepare, qi21_release_key, qi21_step, qi21_vae_decode, qwen_image_chain, s2v_prepare, s2v_vae_decode, s2v_vae_encode, s2v_vae_release, sam3_attn_core, sam3_attn_sep, sam3_conv2d, sam3_convt2x2, sam3_mm, sam3_text, sam3_trunk, sam_encode, vit_encode, gigaam_encode, gigaam_encode_feats, gigaam_vad, zimage_prepare, zimage_release, zimage_step, h3_lfm_set_forward};
 
 fn compile(src: &str, defs: Vec<String>, arch: Option<&'static str>) -> Res<cs::CUmodule> {
@@ -1290,6 +1291,7 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
         expand_q4tp_h: func(module, "expand_q4tp_h")?,
         expand_q8_h: func(module, "expand_q8_h")?,
         expand_f16: func(module, "expand_f16")?,
+        expand_f16_h: func(module, "expand_f16_h")?,
         to_half: func(module, "to_half")?,
         act_half: func(module, "act_half")?,
         act_mul: func(module, "act_mul")?,

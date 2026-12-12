@@ -565,6 +565,16 @@ extern "C" __global__ void expand_f16(const uint2* __restrict__ w, const float* 
     W[idx] = make_float4(h2f((u16)(v.x & 0xFFFFu)), h2f((u16)(v.x >> 16)), h2f((u16)(v.y & 0xFFFFu)), h2f((u16)(v.y >> 16)));
 }
 
+// f16 -> dense f16 [rows][cols]: the plane of a weight stored at f16 is its own bytes (the uniform entry the other
+// codecs' expansions have, so the stack reads every codec the same way).
+extern "C" __global__ void expand_f16_h(const uint2* __restrict__ w, const float* __restrict__ unused0,
+                                        const float* __restrict__ unused1, uint2* __restrict__ W, int rows, int cols)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)rows * (cols >> 2)) return;
+    W[idx] = w[idx];
+}
+
 // q4tp -> dense f16 [rows][cols] (the tensor-core GEMM's weight plane).
 extern "C" __global__ void expand_q4tp_h(const u32* __restrict__ nib, const u8* __restrict__ codes,
                                          const float* __restrict__ lad, u64* __restrict__ W, int rows, int cols)

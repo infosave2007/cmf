@@ -73,6 +73,49 @@ unsafe fn block(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, a: &DitBlockArgs
     Ok(())
 }
 
+/// Every block of `blocks` in order over `x` `[n][hidden]` (one sequence),
+/// in place: `x` goes up once and comes back once, the blocks run on the
+/// card in between. `false`: nothing was written.
+pub fn lumina_blocks(model: &Arc<CmfModel>, blocks: &[DitBlockArgs<'_>], x: &mut [f32]) -> bool {
+    let Some(c) = ctx() else { return false };
+    let Some(a0) = blocks.first() else { return false };
+    if c.current().is_err()
+        || blocks.iter().any(|a| a.resident_in || a.resident_out || a.n != a0.n || a.hidden != a0.hidden)
+        || std::env::var("CMF_LUMINA_CUDA").as_deref() == Ok("0")
+    {
+        return false;
+    }
+    let mut st = c.st.lock().unwrap();
+    let r = (|| -> Res<()> {
+        if x.len() != a0.n * a0.hidden {
+            return Err("a block of the wrong shape".into());
+        }
+        let xb = st.h3.buf(c, "lb x", a0.n * a0.hidden * 4)?;
+        unsafe {
+            cu::memcpy_htod_async(xb, x, c.stream).map_err(derr)?;
+            for a in blocks {
+                block_dev(c, &mut st, model, a, &[a.n], xb)?;
+            }
+        }
+        let mut out = vec![0f32; a0.n * a0.hidden];
+        unsafe { cu::memcpy_dtoh_async(&mut out, xb, c.stream).map_err(derr)? };
+        c.sync()?;
+        if out.iter().any(|v| !v.is_finite()) {
+            return Err("the blocks produced a value that is not finite".into());
+        }
+        x.copy_from_slice(&out);
+        Ok(())
+    })();
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            let _ = c.sync();
+            decline("lumina blocks", &e);
+            false
+        }
+    }
+}
+
 /// One block over the rows `xb` (`[n][hidden]` f32 on the card), in place
 /// on the card: the Lumina Next-DiT block, and Z-Image's (`zimage.rs`), whose
 /// block is the same arithmetic. The gates arrive `tanh`-ed.
@@ -123,11 +166,11 @@ pub(super) unsafe fn block_dev(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, a
     // ── attention ──
     unsafe {
         c.launch(f.norm, rows, 256, 0, kargs!(xb, xn, at(o_n1), at(o_sm), hsi, eps, 1.0f32))?;
-        expand(c, st, model, a.wq, w, true, true)?;
+        expand(c, st, model, a.wq, w, keep_if_room(st, model, a.wq), true)?;
         c.gemm(true, false, qd, n, hs, 1.0, w, hs, xn, hs, 0.0, y, qd, Gemm::Half)?;
-        expand(c, st, model, a.wk, w2, true, true)?;
+        expand(c, st, model, a.wk, w2, keep_if_room(st, model, a.wk), true)?;
         c.gemm(true, false, kd, n, hs, 1.0, w2, hs, xn, hs, 0.0, y2, kd, Gemm::Half)?;
-        expand(c, st, model, a.wv, w, true, true)?;
+        expand(c, st, model, a.wv, w, keep_if_room(st, model, a.wv), true)?;
         c.gemm(true, false, kd, n, hs, 1.0, w, hs, xn, hs, 0.0, y3, kd, Gemm::Half)?;
     }
     let scale = 1.0 / (hd as f32).sqrt();
@@ -158,7 +201,7 @@ pub(super) unsafe fn block_dev(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, a
         r0 += sn;
     }
     unsafe {
-        expand(c, st, model, a.wo, w, true, true)?;
+        expand(c, st, model, a.wo, w, keep_if_room(st, model, a.wo), true)?;
         c.gemm(true, false, hs, n, qd, 1.0, w, qd, ao, qd, 0.0, y, hs, Gemm::Half)?;
         c.launch(f.res, rows, 256, 0, kargs!(xb, y, at(o_n2), at(o_gm), hsi, eps))?;
     }
@@ -167,13 +210,13 @@ pub(super) unsafe fn block_dev(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, a
     const INV: f32 = 1.0 / 64.0;
     unsafe {
         c.launch(f.norm, rows, 256, 0, kargs!(xb, xn, at(o_f1), at(o_sf), hsi, eps, 1.0f32))?;
-        expand(c, st, model, a.w1, w, true, true)?;
+        expand(c, st, model, a.w1, w, keep_if_room(st, model, a.w1), true)?;
         c.gemm(true, false, inter, n, hs, 1.0, w, hs, xn, hs, 0.0, y, inter, Gemm::Half)?;
-        expand(c, st, model, a.w3, w2, true, true)?;
+        expand(c, st, model, a.w3, w2, keep_if_room(st, model, a.w3), true)?;
         c.gemm(true, false, inter, n, hs, 1.0, w2, hs, xn, hs, 0.0, y2, inter, Gemm::Half)?;
         let total = (n * inter) as u64;
         c.launch(f.swiglu, (total.div_ceil(256) as u32, 1), 256, 0, kargs!(y, y2, xn, INV, total))?;
-        expand(c, st, model, a.w2, w, true, true)?;
+        expand(c, st, model, a.w2, w, keep_if_room(st, model, a.w2), true)?;
         c.gemm(true, false, hs, n, inter, 1.0 / INV, w, inter, xn, inter, 0.0, y, hs, Gemm::Half)?;
         c.launch(f.res, rows, 256, 0, kargs!(xb, y, at(o_f2), at(o_gf), hsi, eps))?;
     }

@@ -229,6 +229,37 @@ impl QTensor {
         Self::from_model_with(model, name, true)
     }
 
+    /// `from_model` that keeps an f16 matrix mapped on every backend: for a
+    /// stack whose device path reads the container by tensor index (the
+    /// Ideogram DiT blocks on CUDA) and whose host path takes the mapped f16
+    /// kernels, where the f32 copy is only twice the RAM (35 GB for that
+    /// DiT). Other dtypes load as `from_model` loads them.
+    pub fn from_model_f16_mapped(model: &Arc<CmfModel>, name: &str) -> Result<Self, String> {
+        let idx = model
+            .tensor_index(name)
+            .ok_or_else(|| format!("tensor '{name}' not found in CMF directory"))?;
+        let entry = &model.tensors[idx];
+        let mapped = entry.dtype == TensorDtype::F16
+            && entry.shape.len() == 2
+            && entry.shape[1] % 16 == 0
+            && model.entry_bytes(entry).len() >= entry.shape[0] * entry.shape[1] * 2
+            && std::env::var("CMF_F16_MMAP").as_deref() != Ok("0");
+        if !mapped {
+            return Self::from_model(model, name);
+        }
+        Ok(Self::Mapped {
+            model: model.clone(),
+            idx,
+            dtype: entry.dtype,
+            rows: entry.shape[0],
+            cols: entry.shape[1],
+            row_scale: Vec::new(),
+            col_field: Vec::new(),
+            vbit_offsets: Vec::new(),
+            repack: Vec::new(),
+        })
+    }
+
     fn from_model_with(model: &Arc<CmfModel>, name: &str, text: bool) -> Result<Self, String> {
         // Indexed lookup: the linear directory scan made pipeline build
         // O(N²) on MoE/skills files with thousands of tensors.
