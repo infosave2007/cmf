@@ -53,8 +53,8 @@ fn ls_norm_add_rows(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invoca
 }
 
 // The gated short convolution over `t` positions from an empty ring, one
-// lane a channel: bcx rows [B | C | x] (3h), taps [h][k] with tap k-1 on
-// the current position; y = C·(tap[k-1]·B·x + Σ tap[k-2-s]·ring[s]).
+// lane a (position, channel): bcx rows [B | C | x] (3h), taps [h][k] with tap
+// k-1 on the current position; y[r] = C[r]·Σ tap[k-1-s]·(B·x)[r-s], s ≤ r.
 struct ScP { h: u32, k: u32, t: u32, pad: u32 };
 @group(0) @binding(0) var<storage, read>       sc_bcx:  array<f32>;
 @group(0) @binding(1) var<storage, read>       sc_taps: array<f32>;
@@ -63,23 +63,16 @@ struct ScP { h: u32, k: u32, t: u32, pad: u32 };
 @compute @workgroup_size(256)
 fn ls_sconv(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ch = gid.x;
+    let r = gid.y;
     let h = sc_p.h;
     if (ch >= h) { return; }
-    let k = sc_p.k;
-    let rl = k - 1u;
-    var ring: array<f32, 15>;
-    for (var s = 0u; s < 15u; s = s + 1u) { ring[s] = 0.0; }
-    let tb = ch * k;
-    for (var r = 0u; r < sc_p.t; r = r + 1u) {
-        let rb = r * 3u * h;
-        let bx = sc_bcx[rb + ch] * sc_bcx[rb + 2u * h + ch];
-        var acc = sc_taps[tb + k - 1u] * bx;
-        for (var s = 0u; s < rl; s = s + 1u) { acc = acc + sc_taps[tb + k - 2u - s] * ring[s]; }
-        sc_y[r * h + ch] = sc_bcx[rb + h + ch] * acc;
-        var j = rl;
-        loop { if (j <= 1u) { break; } ring[j - 1u] = ring[j - 2u]; j = j - 1u; }
-        if (rl > 0u) { ring[0] = bx; }
+    let tap = ch * sc_p.k + sc_p.k - 1u;
+    var acc = 0.0;
+    for (var s = 0u; s < min(sc_p.k, r + 1u); s = s + 1u) {
+        let rb = (r - s) * 3u * h + ch;
+        acc = acc + sc_taps[tap - s] * (sc_bcx[rb] * sc_bcx[rb + 2u * h]);
     }
+    sc_y[r * h + ch] = sc_bcx[(r * 3u + 1u) * h + ch] * acc;
 }
 
 // Per (head, row): the head's RMS norm (when `hasw`), then RoPE at the
@@ -271,6 +264,29 @@ fn ls_gather_rows(@builtin(global_invocation_id) gid: vec3<u32>) {
     ga_dst[gid.y * n + gid.x] = ga_src[ga_idx[gid.y] * n + gid.x];
 }
 
+// A q8_2f tensor as the packed f16 plane [rows][cols] of `zi_mm`: int8 ·
+// row scale · input field, the file's two f16 scales behind the codes. One
+// lane a word of four codes (x) of a row (y).
+struct DqP { rows: u32, cols: u32, pa: u32, pb: u32 };
+@group(0) @binding(0) var<storage, read>       dq_q: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dq_w: array<vec2<u32>>;
+@group(0) @binding(2) var<uniform>             dq_p: DqP;
+@compute @workgroup_size(256)
+fn ls_q82_f16(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let words = dq_p.cols / 4u;
+    if (gid.x >= words) { return; }
+    let code = i32(dq_q[gid.y * words + gid.x]);
+    let q = vec4<f32>(vec4<i32>(code << 24u, code << 16u, code << 8u, code) >> vec4<u32>(24u));
+    let rp = unpack2x16float(dq_q[dq_p.rows * words + gid.y / 2u]);
+    let h = dq_p.rows * words * 2u + dq_p.rows + gid.x * 4u;
+    let a = unpack2x16float(dq_q[h / 2u]);
+    let b = unpack2x16float(dq_q[h / 2u + 1u]);
+    var f = vec4<f32>(a, b);
+    if (h % 2u == 1u) { f = vec4<f32>(a.y, b, unpack2x16float(dq_q[h / 2u + 2u]).x); }
+    let w = q * f * select(rp.x, rp.y, gid.y % 2u == 1u);
+    dq_w[gid.y * words + gid.x] = vec2<u32>(pack2x16float(w.xy), pack2x16float(w.zw));
+}
+
 // a = silu(g)·u over n elements, grid-stride.
 struct SmP { n: u32, stride: u32, pa: u32, pb: u32 };
 @group(0) @binding(0) var<storage, read>       sm_g: array<f32>;
@@ -289,6 +305,137 @@ fn ls_silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// The same attention in tiles: a workgroup takes 32 queries of one head
+/// through an online softmax in blocks of 16 keys, so a block of K and V is
+/// read once for the 32 (`lfm_vis`'s kernel under d1's masks). Lane (row,
+/// part) scores its row against keys 4·part … +3 and carries a quarter of the
+/// row's output. Written per head width, a multiple of 32 up to 128; 24.5 KB
+/// of workgroup memory at 128.
+fn flash_src(hd: usize) -> String {
+    use std::fmt::Write;
+    let h4 = hd / 4; // vec4s a head
+    let part = hd / 16; // vec4s of a row's output a lane carries
+    let load = hd / 32; // vec4s of a key block a lane loads
+    let mut zero = String::new();
+    let mut scale = String::new();
+    let mut add = String::new();
+    let mut store = String::new();
+    for e in 0..part {
+        let _ = writeln!(zero, "    var a{e} = vec4<f32>(0.0);");
+        let _ = writeln!(scale, "        a{e} = a{e} * corr;");
+        let _ = writeln!(
+            add,
+            "            a{e} = a{e} + w.x * ft_kt[o + {e}u] + w.y * ft_kt[o + {}u] + w.z * ft_kt[o + {}u] + w.w * ft_kt[o + {}u];",
+            e + h4,
+            e + 2 * h4,
+            e + 3 * h4
+        );
+        let _ = writeln!(store, "        ft_o[qb + {e}u] = a{e} * inv;");
+    }
+    format!(
+        r#"
+struct FtP {{ t: u32, nh: u32, nkv: u32, hd: u32, state: u32, window: u32, scale: f32, pad: u32 }};
+@group(0) @binding(0) var<storage, read>       ft_q: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       ft_k: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       ft_v: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> ft_o: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read>       ft_g: array<i32>;
+@group(0) @binding(5) var<uniform>             ft_p: FtP;
+var<workgroup> ft_qt: array<vec4<f32>, {qt}>;
+var<workgroup> ft_kt: array<vec4<f32>, {kt}>;
+var<workgroup> ft_pt: array<vec4<f32>, 128>;
+var<workgroup> ft_mx: array<f32, 128>;
+const NEG: f32 = -3.0e38;
+@compute @workgroup_size(128)
+fn ls_flash(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) l: u32) {{
+    let t = ft_p.t;
+    let h = wid.y;
+    let g = h / (ft_p.nh / ft_p.nkv);
+    let row = l / 4u;
+    let part = l % 4u;
+    let q0 = wid.x * 32u;
+    let qi = q0 + row;
+    let rb = row * 4u;
+    let d0 = part * {part}u;
+    let qb = (qi * ft_p.nh + h) * {h4}u + d0;
+    var gi = -1;
+    if (qi < t) {{ gi = ft_g[qi]; }}
+    for (var e = 0u; e < {part}u; e = e + 1u) {{
+        var x = vec4<f32>(0.0);
+        if (qi < t) {{ x = ft_q[qb + e] * ft_p.scale; }}
+        ft_qt[row * {h4}u + d0 + e] = x;
+    }}
+    // the keys any row of the tile reads
+    var lo = 0u;
+    var hi = t;
+    if (ft_p.window != 0u) {{
+        lo = select(0u, q0 + 1u - ft_p.window, q0 + 1u > ft_p.window) / 16u * 16u;
+        hi = min(t, q0 + 32u);
+    }}
+    var m = NEG;
+    var sum = 0.0;
+{zero}    for (var j0 = lo; j0 < hi; j0 = j0 + 16u) {{
+        // the lane's vec4s of the block: key j0 + l/8
+        let kr = j0 + l / 8u;
+        let kb = (kr * ft_p.nkv + g) * {h4}u + (l % 8u) * {load}u;
+        for (var e = 0u; e < {load}u; e = e + 1u) {{
+            var x = vec4<f32>(0.0);
+            if (kr < t) {{ x = ft_k[kb + e]; }}
+            ft_kt[l * {load}u + e] = x;
+        }}
+        workgroupBarrier();
+        var s = vec4<f32>(0.0);
+        let b = part * {h16}u;
+        for (var d = 0u; d < {h4}u; d = d + 1u) {{
+            let x = ft_qt[row * {h4}u + d];
+            s = s + vec4<f32>(dot(x, ft_kt[b + d]), dot(x, ft_kt[b + {h4}u + d]), dot(x, ft_kt[b + {h8}u + d]), dot(x, ft_kt[b + {h12}u + d]));
+        }}
+        let j = vec4<u32>(j0 + part * 4u) + vec4<u32>(0u, 1u, 2u, 3u);
+        var ok = j < vec4<u32>(t);
+        if (ft_p.window != 0u) {{
+            ok = ok & (j <= vec4<u32>(qi)) & (j + vec4<u32>(ft_p.window) > vec4<u32>(qi));
+        }} else if (qi >= ft_p.state) {{
+            let c = min(j, vec4<u32>(t - 1u));
+            let gj = vec4<i32>(ft_g[c.x], ft_g[c.y], ft_g[c.z], ft_g[c.w]);
+            ok = ok & ((j < vec4<u32>(ft_p.state)) | (gj == vec4<i32>(gi)));
+        }}
+        s = select(vec4<f32>(NEG), s, ok);
+        ft_mx[l] = max(max(s.x, s.y), max(s.z, s.w));
+        workgroupBarrier();
+        let mn = max(m, max(max(ft_mx[rb], ft_mx[rb + 1u]), max(ft_mx[rb + 2u], ft_mx[rb + 3u])));
+        ft_pt[l] = select(vec4<f32>(0.0), exp(s - vec4<f32>(mn)), ok);
+        // the same block of V over K's tile
+        for (var e = 0u; e < {load}u; e = e + 1u) {{
+            var x = vec4<f32>(0.0);
+            if (kr < t) {{ x = ft_v[kb + e]; }}
+            ft_kt[l * {load}u + e] = x;
+        }}
+        workgroupBarrier();
+        var corr = 0.0;
+        if (m > -1.0e38) {{ corr = exp(m - mn); }}
+        sum = sum * corr;
+{scale}        for (var c = 0u; c < 4u; c = c + 1u) {{
+            let w = ft_pt[rb + c];
+            let o = c * {h16}u + d0;
+            sum = sum + w.x + w.y + w.z + w.w;
+{add}        }}
+        m = mn;
+        workgroupBarrier();
+    }}
+    if (qi < t) {{
+        var inv = 0.0;
+        if (sum > 0.0) {{ inv = 1.0 / sum; }}
+{store}    }}
+}}
+"#,
+        qt = 32 * h4,
+        kt = 16 * h4,
+        h8 = 2 * h4,
+        h12 = 3 * h4,
+        h16 = 4 * h4,
+    )
+}
+
 pub(super) struct Pipe {
     pub(super) p: wgpu::ComputePipeline,
     pub(super) l: wgpu::BindGroupLayout,
@@ -299,9 +446,13 @@ pub(super) struct Pipes {
     sconv: Pipe,
     qk_rope: Pipe,
     attn: Pipe,
+    /// [`flash_src`] for 64- and 128-wide heads, where the adapter has the
+    /// workgroup memory.
+    flash: Option<[Pipe; 2]>,
     head_gate: Pipe,
     pub(super) silu_mul: Pipe,
     gather: Pipe,
+    q82_f16: Pipe,
 }
 
 static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
@@ -314,11 +465,11 @@ pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
                 label: Some("cmf-d1-set"),
                 source: wgpu::ShaderSource::Wgsl(LS_WGSL.into()),
             });
-            let pipe = |ep: &str| {
+            let pipe_of = |module: &wgpu::ShaderModule, ep: &str| {
                 let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(ep),
                     layout: None,
-                    module: &module,
+                    module,
                     entry_point: Some(ep),
                     compilation_options: pco(),
                     cache: c.pipeline_cache.as_ref(),
@@ -328,14 +479,25 @@ pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
                     p,
                 }
             };
+            let pipe = |ep: &str| pipe_of(&module, ep);
+            let flash = |hd: usize| {
+                let m = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("cmf-d1-flash"),
+                    source: wgpu::ShaderSource::Wgsl(flash_src(hd).into()),
+                });
+                pipe_of(&m, "ls_flash")
+            };
             let pipes = Pipes {
                 norm_add: pipe("ls_norm_add_rows"),
                 sconv: pipe("ls_sconv"),
                 qk_rope: pipe("ls_qk_rope"),
                 attn: pipe("ls_attn"),
+                flash: (c.device.limits().max_compute_workgroup_storage_size >= 32 * 1024)
+                    .then(|| [flash(64), flash(128)]),
                 head_gate: pipe("ls_head_gate"),
                 silu_mul: pipe("ls_silu_mul"),
                 gather: pipe("ls_gather_rows"),
+                q82_f16: pipe("ls_q82_f16"),
             };
             if let Some(e) = pollster::block_on(scope.pop()) {
                 tracing::warn!("cmf-d1-set module rejected ({e}): d1 keeps the host path");
@@ -391,8 +553,144 @@ fn resolve(c: &Ctx, model: &Arc<CmfModel>, w: SetW) -> Option<Proj> {
     Some(Proj { w, rows, cols })
 }
 
-/// y[k][rows] = x[k][cols] · Wᵀ through the batch graph's kernels.
-fn mm(c: &Ctx, enc: &mut wgpu::CommandEncoder, w: &Proj, xs: &wgpu::Buffer, y: &wgpu::Buffer, k: usize) {
+/// Whether the long GEMMs run on the matrix units: the batched prefill's
+/// kernels and its default (NVIDIA; `CMF_BATCH_COOP`). Their operands are f16
+/// under the panel's own scale, the sums f32. `CMF_D1_COOP=0` keeps the f32
+/// tiles here alone.
+fn coop_on(c: &Ctx) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_D1_COOP").as_deref() != Ok("0")) && batch_coop_on(c)
+}
+
+/// [`coop_on`] of the process's device.
+#[cfg(test)]
+pub(crate) fn on_matrix_units() -> bool {
+    ctx().is_some_and(coop_on)
+}
+
+/// [`mm`] on the matrix units; false when this shape or device has none.
+/// `held`: whether a q4tp / a q8_2f GEMM before this one has left the scale
+/// and the f16 rows of these same `xs` (each codec casts into its own buffer).
+#[allow(clippy::too_many_arguments)]
+fn mm_coop(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    w: &Proj,
+    xs: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    k: usize,
+    held: &mut [bool; 2],
+) -> bool {
+    let (rows, cols) = (w.rows, w.cols);
+    if k < 128 || !coop_on(c) {
+        return false;
+    }
+    match &w.w {
+        W::Q4(b) => {
+            zi_cast_reuse_next(held[0]);
+            let done = encode_batch_zi_gemm(c, enc, b, xs, y, rows, cols, k);
+            zi_cast_reuse_next(false);
+            held[0] |= done;
+            done
+        }
+        W::Q8(b) => {
+            let done = mm_q8_zi(c, enc, b, xs, y, (rows, cols), k, held[1]).is_some();
+            held[1] |= done;
+            done
+        }
+    }
+}
+
+/// The q8_2f GEMM as `encode_batch_zi_gemm` runs the q4tp one: the weight to
+/// an f16 plane, the rows to f16 under their largest value, `zi_mm`'s
+/// 128×128 tiles, the scale back at the store.
+#[allow(clippy::too_many_arguments)]
+fn mm_q8_zi(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    weight: &wgpu::Buffer,
+    xs: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    (rows, cols): (usize, usize),
+    k: usize,
+    held: bool,
+) -> Option<()> {
+    let p = pipes(c)?;
+    let (mm, cast, _, cfg) = zi_batch_pipes(c)?;
+    let (bm, bn, bk) = (cfg.bm as usize, cfg.bn as usize, cfg.bk as usize);
+    let kp = zimage::pad_rows(k);
+    // The tile kernel runs unchecked and writes whole tiles.
+    if !cfg.dscale
+        || rows % bn != 0
+        || cols % bk != 0
+        || rows > MAX_WG as usize
+        || y.size() < (k.div_ceil(bm) * bm * rows * 4) as u64
+        || k.div_ceil(bm) * bm > kp
+    {
+        return None;
+    }
+    let st = wgpu::BufferUsages::STORAGE;
+    let scale = scratch(c, 12, 16, st);
+    let plane = scratch(c, 13, rows * cols * 2, st);
+    let act = scratch(c, 14, kp * cols * 2, st);
+    if !held {
+        if !encode_act_absmax(c, enc, xs, k * cols, &scale) {
+            return None;
+        }
+        let n = (kp * cols) as u32;
+        let u = uniform_u32x4(c, [(k * cols) as u32, n, u32::MAX, 0]);
+        let b = bind_pairs(c, &cast.get_bind_group_layout(0), &[(0, xs), (1, &act), (2, &u), (3, &scale)]);
+        let mut pass = begin_pass(enc);
+        pass.set_pipeline(&cast);
+        pass.set_bind_group(0, &b, &[]);
+        let groups = n.div_ceil(256);
+        pass.dispatch_workgroups(groups.min(MAX_WG), groups.div_ceil(MAX_WG), 1);
+    }
+    {
+        let u = uniform_u32x4(c, [rows as u32, cols as u32, 0, 0]);
+        let b = bind_pairs(c, &p.q82_f16.l, &[(0, weight), (1, &plane), (2, &u)]);
+        let mut pass = begin_pass(enc);
+        pass.set_pipeline(&p.q82_f16.p);
+        pass.set_bind_group(0, &b, &[]);
+        pass.dispatch_workgroups((cols as u32 / 4).div_ceil(256), rows as u32, 1);
+    }
+    let u = zimage::mm_uniform(
+        c,
+        &zimage::MmArgs {
+            m: k as u32,
+            n: rows as u32,
+            k: cols as u32,
+            ldo: rows as u32,
+            ocol: 0,
+            arow: 0,
+            oscale: 1.0,
+            conv: [0; 3],
+        },
+    );
+    let bufs = [(0, &plane), (1, &act), (2, y), (3, &u), (4, &scale)];
+    let b = bind_pairs(c, &mm.get_bind_group_layout(0), &bufs);
+    let mut pass = begin_pass(enc);
+    pass.set_pipeline(&mm);
+    pass.set_bind_group(0, &b, &[]);
+    pass.dispatch_workgroups((rows / bn) as u32, k.div_ceil(bm) as u32, 1);
+    Some(())
+}
+
+/// y[k][rows] = x[k][cols] · Wᵀ through the batch graph's kernels; `held`
+/// as in [`mm_coop`].
+#[allow(clippy::too_many_arguments)]
+fn mm(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    w: &Proj,
+    xs: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    k: usize,
+    held: &mut [bool; 2],
+) {
+    if mm_coop(c, enc, w, xs, y, k, held) {
+        return;
+    }
     let (rows, cols) = (w.rows, w.cols);
     match &w.w {
         // The batch graph's arms by batch size: the batched matvec for a
@@ -588,13 +886,16 @@ pub(crate) fn forward(
 
     use wgpu::BufferUsages as U;
     let st = U::STORAGE | U::COPY_DST | U::COPY_SRC;
+    // The GEMMs' outputs end on a whole tile of rows: the matrix-unit kernel
+    // writes its last one out in full.
+    let tp = t.div_ceil(128) * 128;
     let h_b = scratch(c, 1, t * hs * 4, st);
     let n_b = scratch(c, 2, t * hs * 4, st);
-    let d_b = scratch(c, 3, t * hs * 4, st);
-    let x_b = scratch(c, 4, t * wide * 4, st);
-    let u_b = scratch(c, 5, t * inter_max.max(d.nh * d.hd) * 4, st);
-    let k_b = scratch(c, 6, t * kv_max * 4, st);
-    let v_b = scratch(c, 7, t * kv_max * 4, st);
+    let d_b = scratch(c, 3, tp * hs * 4, st);
+    let x_b = scratch(c, 4, tp * wide * 4, st);
+    let u_b = scratch(c, 5, tp * inter_max.max(d.nh * d.hd) * 4, st);
+    let k_b = scratch(c, 6, tp * kv_max * 4, st);
+    let v_b = scratch(c, 7, tp * kv_max * 4, st);
     let a_b = scratch(c, 8, t * wide * 4, st);
     let g_b = scratch(c, 9, t * 4, st);
     let staging = scratch(c, 10, t * hs * 4, U::MAP_READ | U::COPY_DST);
@@ -624,10 +925,28 @@ pub(crate) fn forward(
         pass.set_bind_group(0, b, &[]);
         pass.dispatch_workgroups(x, y, 1);
     };
+    // `CMF_D1_PROF=1`: each class of operations in submissions of its own,
+    // waited for; the host's clock around them (a submission's overhead in).
+    let prof = std::env::var_os("CMF_D1_PROF").is_some_and(|v| v == "1");
+    let laps = std::cell::RefCell::new(std::collections::BTreeMap::<&str, f64>::new());
+    let new_enc = || {
+        c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("d1-set"),
+        })
+    };
+    let lap = |enc: &mut wgpu::CommandEncoder, class: &'static str| {
+        if !prof {
+            return;
+        }
+        flush_pass(enc);
+        let done = std::mem::replace(enc, new_enc());
+        let t0 = std::time::Instant::now();
+        submit(c, done.finish());
+        let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        *laps.borrow_mut().entry(class).or_default() += t0.elapsed().as_secs_f64() * 1e3;
+    };
     let rms_u = unif(&[hs as u32, d.gemma as u32, d.eps.to_bits(), 0]);
-    let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("d1-set"),
-    });
+    let mut enc = new_enc();
     let _merge_guard = PassMergeGuard::new(&enc);
     let rms = |enc: &mut wgpu::CommandEncoder, x: &wgpu::Buffer, w: &[f32], o: &wgpu::Buffer| {
         go(enc, &c.rmsnorm_b, &bg(&c.layout_rmsnorm_b, &[x, &stor(w), o, &rms_u]), t as u32, 1);
@@ -639,18 +958,21 @@ pub(crate) fn forward(
     };
     for (l, pr) in layers.iter().zip(&preps) {
         rms(&mut enc, &h_b, l.input_norm, &n_b);
+        lap(&mut enc, "norms");
         match &l.mixer {
             SetMixer::Conv { taps, kernel, .. } => {
-                mm(c, &mut enc, &pr.mix[0], &n_b, &x_b, t);
+                mm(c, &mut enc, &pr.mix[0], &n_b, &x_b, t, &mut [false; 2]);
+                lap(&mut enc, "gemm");
                 let u = unif(&[hs as u32, *kernel as u32, t as u32, 0]);
                 go(
                     &mut enc,
                     &p.sconv.p,
                     &bg(&p.sconv.l, &[&x_b, &stor(*taps), &a_b, &u]),
                     (hs as u32).div_ceil(256),
-                    1,
+                    t as u32,
                 );
-                mm(c, &mut enc, &pr.mix[1], &a_b, &d_b, t);
+                lap(&mut enc, "conv");
+                mm(c, &mut enc, &pr.mix[1], &a_b, &d_b, t, &mut [false; 2]);
             }
             SetMixer::Attn {
                 q_norm,
@@ -662,9 +984,11 @@ pub(crate) fn forward(
                 window,
                 ..
             } => {
-                mm(c, &mut enc, &pr.mix[0], &n_b, &x_b, t);
-                mm(c, &mut enc, &pr.mix[1], &n_b, &k_b, t);
-                mm(c, &mut enc, &pr.mix[2], &n_b, &v_b, t);
+                let mut held = [false; 2];
+                mm(c, &mut enc, &pr.mix[0], &n_b, &x_b, t, &mut held);
+                mm(c, &mut enc, &pr.mix[1], &n_b, &k_b, t, &mut held);
+                mm(c, &mut enc, &pr.mix[2], &n_b, &v_b, t, &mut held);
+                lap(&mut enc, "gemm");
                 let invf = stor(&inv_freq[..(rd / 2).max(1)]);
                 for (buf, norm, heads) in [(&x_b, q_norm, d.nh), (&k_b, k_norm, *nkv)] {
                     let wb = norm.map(stor).unwrap_or_else(|| dummy.clone());
@@ -686,6 +1010,7 @@ pub(crate) fn forward(
                         t as u32,
                     );
                 }
+                lap(&mut enc, "qk");
                 let u = unif(&[
                     t as u32,
                     d.nh as u32,
@@ -696,13 +1021,16 @@ pub(crate) fn forward(
                     d.scale.to_bits(),
                     0,
                 ]);
-                go(
-                    &mut enc,
-                    &p.attn.p,
-                    &bg(&p.attn.l, &[&x_b, &k_b, &v_b, &a_b, &g_b, &u]),
-                    t as u32,
-                    d.nh as u32,
-                );
+                let bufs = [&x_b, &k_b, &v_b, &a_b, &g_b, &u];
+                let flash = p.flash.as_ref().and_then(|f| match d.hd {
+                    64 => Some(&f[0]),
+                    128 => Some(&f[1]),
+                    _ => None,
+                });
+                match flash {
+                    Some(f) => go(&mut enc, &f.p, &bg(&f.l, &bufs), (t as u32).div_ceil(32), d.nh as u32),
+                    None => go(&mut enc, &p.attn.p, &bg(&p.attn.l, &bufs), t as u32, d.nh as u32),
+                }
                 if let Some(gw) = head_gate {
                     let u = unif(&[d.nh as u32, d.hd as u32, hs as u32, 0]);
                     go(
@@ -713,20 +1041,32 @@ pub(crate) fn forward(
                         t as u32,
                     );
                 }
-                mm(c, &mut enc, &pr.mix[3], &a_b, &d_b, t);
+                lap(&mut enc, "attention");
+                mm(c, &mut enc, &pr.mix[3], &a_b, &d_b, t, &mut [false; 2]);
             }
         }
+        lap(&mut enc, "gemm");
         norm_add(&mut enc, &d_b, l.attn_out_norm);
         rms(&mut enc, &h_b, l.post_norm, &n_b);
+        lap(&mut enc, "norms");
         let inter = pr.ffn[0].rows;
-        mm(c, &mut enc, &pr.ffn[0], &n_b, &x_b, t);
-        mm(c, &mut enc, &pr.ffn[1], &n_b, &u_b, t);
+        let mut held = [false; 2];
+        mm(c, &mut enc, &pr.ffn[0], &n_b, &x_b, t, &mut held);
+        mm(c, &mut enc, &pr.ffn[1], &n_b, &u_b, t, &mut held);
+        lap(&mut enc, "gemm");
         let n = (t * inter) as u32;
         let groups = n.div_ceil(256).min(4096);
         let u = unif(&[n, groups * 256, 0, 0]);
         go(&mut enc, &p.silu_mul.p, &bg(&p.silu_mul.l, &[&x_b, &u_b, &a_b, &u]), groups, 1);
-        mm(c, &mut enc, &pr.ffn[2], &a_b, &d_b, t);
+        lap(&mut enc, "norms");
+        mm(c, &mut enc, &pr.ffn[2], &a_b, &d_b, t, &mut [false; 2]);
+        lap(&mut enc, "gemm");
         norm_add(&mut enc, &d_b, l.ffn_out_norm);
+    }
+    lap(&mut enc, "norms");
+    if prof {
+        let l: Vec<String> = laps.borrow().iter().map(|(k, v)| format!("{k} {v:.1}")).collect();
+        eprintln!("d1 wgpu: {t} rows: {} ms", l.join(", "));
     }
     rms(&mut enc, &h_b, final_norm, &n_b);
     let mut out = vec![0f32; t * hs];
@@ -749,7 +1089,7 @@ pub(crate) fn forward(
         nb as u32,
     );
     let lb = scratch(c, 11, nb * w.rows * 4, st);
-    mm(c, &mut enc, w, &d_b, &lb, nb);
+    mm(c, &mut enc, w, &d_b, &lb, nb, &mut [false; 2]);
     let mut logits = vec![0f32; nb * w.rows];
     readback2(c, enc, (&n_b, &mut out), (&lb, &mut logits)).then_some((out, logits))
 }

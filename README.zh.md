@@ -123,9 +123,9 @@ LFM3-VL、LFM3-Omni 与 d1 的视觉塔在设备上一次完成（CUDA、Vulkan/
 
 | d1-2B, 640×360 图像与 4 个问题（580 token） | q8_2f | q4tp | 其中视觉塔 |
 |---|---:|---:|---:|
-| NVIDIA A100, CUDA | 104 ms | 100 ms | 33 ms |
-| NVIDIA A100, Vulkan | 342 ms | 281 ms | 58 ms |
-| Apple M4, Metal | 1021 ms (此前 1692) | 964 ms (此前 1617) | 143 ms |
+| NVIDIA A100, CUDA | 92 ms | 92 ms | 33 ms |
+| NVIDIA A100, Vulkan | 154 ms | 154 ms | 58 ms |
+| Apple M4, Metal | 867 ms (此前 1692) | 895 ms (此前 1617) | 143 ms |
 
 ```sh
 cortiq serve d1-2b-q8_2f.cmf --port 8080
@@ -137,6 +137,9 @@ curl http://127.0.0.1:8080/v1/system_one -H 'Content-Type: application/json' -d 
 
 `CMF_LFM3_VL_DEVICE=0` 让视觉塔留在 CPU 上；`CMF_LFM3_VL_PROF=1` 在 stderr 输出各阶段耗时
 （解码、缩放、视觉塔、文本前向）。
+
+d1 的文本前向在 Vulkan 上使用 NVIDIA 的矩阵单元：操作数为 f16，求和为 f32；`CMF_D1_COOP=0`
+保留 f32 内核。`CMF_D1_PROF=1` 按运算类别输出该前向的耗时（Metal、Vulkan/DX12）。
 
 ## Kandinsky ImageSR 2.0：图像放大
 

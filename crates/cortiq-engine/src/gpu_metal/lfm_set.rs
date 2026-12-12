@@ -25,6 +25,10 @@ pub(super) struct Pipes {
     sconv: ComputePipelineState,
     qk_rope: ComputePipelineState,
     attn: ComputePipelineState,
+    /// The same attention in tiles of 64 queries, for 64- and 128-wide heads.
+    flash: Option<[ComputePipelineState; 2]>,
+    /// The q8_2f GEMM with exact half weights and f32 activations.
+    mm_q8: ComputePipelineState,
     head_gate: ComputePipelineState,
     pub(super) silu_mul: ComputePipelineState,
     gather: ComputePipelineState,
@@ -54,6 +58,10 @@ pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
             sconv: pso("ls_sconv")?,
             qk_rope: pso("ls_qk_rope")?,
             attn: pso("ls_attn")?,
+            flash: fragments_as_expected(c, &pso("ls_fragprobe")?)
+                .then(|| Ok::<_, String>([pso("ls_flash_64")?, pso("ls_flash_128")?]))
+                .transpose()?,
+            mm_q8: moe_q8::mm_mode(c, 3)?,
             head_gate: pso("ls_head_gate")?,
             silu_mul: pso("ls_silu_mul")?,
             gather: pso("ls_gather_rows")?,
@@ -71,12 +79,93 @@ pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     }
 }
 
+/// Whether a lane holds the elements of an 8×8 fragment `ls_fc` says it does
+/// (the flash kernels mask and normalise the fragments lane by lane).
+fn fragments_as_expected(c: &Ctx, probe: &ComputePipelineState) -> bool {
+    let out = c
+        ._device
+        .new_buffer(128 * 4, metal::MTLResourceOptions::StorageModeShared);
+    let cmd = c.queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(probe);
+    enc.set_buffer(0, Some(&out), 0);
+    enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+    // SAFETY: the command buffer completed; the buffer holds 128 floats.
+    let v = unsafe { std::slice::from_raw_parts(out.contents() as *const f32, 128) };
+    v.chunks(4).all(|r| r[0] == r[2] && r[1] == r[3])
+}
+
 pub(super) fn set_u32(enc: &ComputeCommandEncoderRef, slot: u64, v: u32) {
     enc.set_bytes(slot, 4, &v as *const u32 as *const c_void);
 }
 
 pub(super) fn set_f32(enc: &ComputeCommandEncoderRef, slot: u64, v: f32) {
     enc.set_bytes(slot, 4, &v as *const f32 as *const c_void);
+}
+
+/// The forward's command buffer. Under `CMF_D1_PROF=1` every class of
+/// operations goes into buffers of its own, and their GPU times are printed.
+struct Run<'a> {
+    c: &'a Ctx,
+    prof: bool,
+    cur: std::cell::Cell<(&'a metal::CommandBufferRef, &'a ComputeCommandEncoderRef, &'static str)>,
+    done: std::cell::RefCell<Vec<(&'a metal::CommandBufferRef, &'static str)>>,
+}
+
+impl<'a> Run<'a> {
+    fn new(c: &'a Ctx) -> Self {
+        let cmd = c.queue.new_command_buffer();
+        Run {
+            c,
+            prof: std::env::var("CMF_D1_PROF").as_deref() == Ok("1"),
+            cur: std::cell::Cell::new((cmd, cmd.new_compute_command_encoder(), "")),
+            done: Default::default(),
+        }
+    }
+
+    fn enc(&self, class: &'static str) -> &'a ComputeCommandEncoderRef {
+        let (cmd, enc, was) = self.cur.get();
+        if !self.prof || was == class {
+            return enc;
+        }
+        if was.is_empty() {
+            self.cur.set((cmd, enc, class));
+            return enc;
+        }
+        enc.end_encoding();
+        cmd.commit();
+        self.done.borrow_mut().push((cmd, was));
+        let cmd = self.c.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        self.cur.set((cmd, enc, class));
+        enc
+    }
+
+    fn finish(self, t: usize) -> Result<(), metal::MTLCommandBufferStatus> {
+        let (cmd, enc, was) = self.cur.get();
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        let mut done = self.done.into_inner();
+        done.push((cmd, was));
+        let bad = done.iter().find(|(c, _)| c.status() != metal::MTLCommandBufferStatus::Completed);
+        if let Some((c, _)) = bad {
+            return Err(c.status());
+        }
+        if self.prof {
+            let mut ms: std::collections::BTreeMap<&str, f64> = Default::default();
+            for (c, k) in &done {
+                *ms.entry(k).or_default() += super::cmd_gpu_ms(c);
+            }
+            let all: f64 = ms.values().sum();
+            let parts: Vec<String> = ms.iter().map(|(k, v)| format!("{k} {v:.1}")).collect();
+            eprintln!("d1 metal: {t} rows: {} ms; GPU {all:.1} ms", parts.join(", "));
+        }
+        Ok(())
+    }
 }
 
 /// A resolved projection: its offset in the file arena and its GEMM.
@@ -88,7 +177,7 @@ struct Proj {
     q8: bool,
 }
 
-fn resolve(model: &CmfModel, safe_len: usize, w: SetW, q8_ok: bool) -> Option<Proj> {
+fn resolve(model: &CmfModel, safe_len: usize, w: SetW) -> Option<Proj> {
     let (idx, rows, cols) = w;
     let e = model.tensors.get(idx)?;
     if e.shape.as_slice() != [rows, cols] || cols % GROUP_SIZE != 0 {
@@ -102,7 +191,7 @@ fn resolve(model: &CmfModel, safe_len: usize, w: SetW, q8_ok: bool) -> Option<Pr
         ),
         // The blob GEMM tiles K by 32 and reads the payload, the row
         // scales and the input field from the mapping.
-        TensorDtype::Q8_2f if q8_ok && cols % 32 == 0 && abs % 4 == 0 => {
+        TensorDtype::Q8_2f if cols % 32 == 0 && abs % 4 == 0 => {
             (moe_q8::tensor_bytes(rows, cols)?, true)
         }
         _ => return None,
@@ -148,8 +237,7 @@ pub fn forward(
         return None;
     }
     let (fbuf, safe_len) = file_buffer(c, model)?;
-    let q8p = moe_q8::pipes(c);
-    let res = |w: SetW| resolve(model, safe_len, w, q8p.is_some());
+    let res = |w: SetW| resolve(model, safe_len, w);
     // Validate the whole stack before anything is encoded.
     struct Prep {
         mix: [Proj; 4],
@@ -267,12 +355,12 @@ pub fn forward(
     }
     let cb = |data: &[f32]| super::const_buf(c, data);
     let dummy = cb(&[0f32; 4]);
-    let cmd = c.queue.new_command_buffer();
-    let enc = cmd.new_compute_command_encoder();
+    let run = Run::new(c);
     let rows_tg = |enc: &ComputeCommandEncoderRef| {
         enc.dispatch_thread_groups(MTLSize::new(t as u64, 1, 1), MTLSize::new(256, 1, 1));
     };
     let rms = |x: &Buffer, w: &[f32], o: &Buffer| {
+        let enc = run.enc("norms");
         enc.set_compute_pipeline_state(&p.rms);
         enc.set_buffer(0, Some(x), 0);
         enc.set_buffer(1, Some(&cb(w)), 0);
@@ -283,6 +371,7 @@ pub fn forward(
         rows_tg(enc);
     };
     let norm_add = |dl: &Buffer, w: Option<&[f32]>| {
+        let enc = run.enc("norms");
         enc.set_compute_pipeline_state(&p.norm_add);
         enc.set_buffer(0, Some(&h_b), 0);
         enc.set_buffer(1, Some(dl), 0);
@@ -294,9 +383,10 @@ pub fn forward(
         rows_tg(enc);
     };
     let mm_b = |w: &Proj, xs: &Buffer, y: &Buffer, t: usize| {
+        let enc = run.enc("gemm");
         if w.q8 {
-            moe_q8::enc_mm_rows(
-                q8p.expect("checked in resolve"),
+            moe_q8::enc_mm_rows_with(
+                &p.mm_q8,
                 enc,
                 &fbuf,
                 w.abs,
@@ -319,14 +409,14 @@ pub fn forward(
         match &l.mixer {
             SetMixer::Conv { taps, kernel, .. } => {
                 mm(&pr.mix[0], &n_b, &x_b);
+                let enc = run.enc("conv");
                 enc.set_compute_pipeline_state(&p.sconv);
                 enc.set_buffer(0, Some(&x_b), 0);
                 enc.set_buffer(1, Some(&cb(*taps)), 0);
                 enc.set_buffer(2, Some(&a_b), 0);
                 set_u32(enc, 3, hs as u32);
                 set_u32(enc, 4, *kernel as u32);
-                set_u32(enc, 5, t as u32);
-                enc.dispatch_threads(MTLSize::new(hs as u64, 1, 1), MTLSize::new(256, 1, 1));
+                enc.dispatch_threads(MTLSize::new(hs as u64, t as u64, 1), MTLSize::new(256, 1, 1));
                 mm(&pr.mix[1], &a_b, &d_b);
             }
             SetMixer::Attn {
@@ -344,6 +434,7 @@ pub fn forward(
                 mm(&pr.mix[2], &n_b, &v_b);
                 let invf = cb(&inv_freq[..rd / 2]);
                 for (buf, norm, heads) in [(&x_b, q_norm, d.nh), (&k_b, k_norm, *nkv)] {
+                    let enc = run.enc("qk");
                     enc.set_compute_pipeline_state(&p.qk_rope);
                     enc.set_buffer(0, Some(buf), 0);
                     enc.set_buffer(1, Some(&norm.map(cb).unwrap_or_else(|| dummy.clone())), 0);
@@ -359,24 +450,41 @@ pub fn forward(
                         MTLSize::new(32, 1, 1),
                     );
                 }
-                enc.set_compute_pipeline_state(&p.attn);
+                let enc = run.enc("attention");
+                let flash = p.flash.as_ref().and_then(|f| match d.hd {
+                    64 => Some(&f[0]),
+                    128 => Some(&f[1]),
+                    _ => None,
+                });
+                enc.set_compute_pipeline_state(flash.unwrap_or(&p.attn));
                 enc.set_buffer(0, Some(&x_b), 0);
                 enc.set_buffer(1, Some(&k_b), 0);
                 enc.set_buffer(2, Some(&v_b), 0);
                 enc.set_buffer(3, Some(&a_b), 0);
                 enc.set_buffer(4, Some(&g_b), 0);
-                set_u32(enc, 5, t as u32);
-                set_u32(enc, 6, d.nh as u32);
-                set_u32(enc, 7, *nkv as u32);
-                set_u32(enc, 8, d.hd as u32);
-                set_u32(enc, 9, state as u32);
-                set_u32(enc, 10, window.unwrap_or(0) as u32);
-                set_f32(enc, 11, d.scale);
-                enc.dispatch_thread_groups(
-                    MTLSize::new(t as u64, d.nh as u64, 1),
-                    MTLSize::new(128, 1, 1),
-                );
+                let w = window.unwrap_or(0) as u32;
+                if flash.is_some() {
+                    let args = [t as u32, d.nh as u32, *nkv as u32, state as u32, w, d.scale.to_bits()];
+                    enc.set_bytes(5, 24, args.as_ptr() as *const c_void);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new((t as u64).div_ceil(64), d.nh as u64, 1),
+                        MTLSize::new(256, 1, 1),
+                    );
+                } else {
+                    set_u32(enc, 5, t as u32);
+                    set_u32(enc, 6, d.nh as u32);
+                    set_u32(enc, 7, *nkv as u32);
+                    set_u32(enc, 8, d.hd as u32);
+                    set_u32(enc, 9, state as u32);
+                    set_u32(enc, 10, w);
+                    set_f32(enc, 11, d.scale);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(t as u64, d.nh as u64, 1),
+                        MTLSize::new(128, 1, 1),
+                    );
+                }
                 if let Some(gw) = head_gate {
+                    let enc = run.enc("qk");
                     enc.set_compute_pipeline_state(&p.head_gate);
                     enc.set_buffer(0, Some(&a_b), 0);
                     enc.set_buffer(1, Some(&n_b), 0);
@@ -397,6 +505,7 @@ pub fn forward(
         let inter = pr.ffn[0].rows;
         mm(&pr.ffn[0], &n_b, &x_b);
         mm(&pr.ffn[1], &n_b, &u_b);
+        let enc = run.enc("norms");
         enc.set_compute_pipeline_state(&p.silu_mul);
         enc.set_buffer(0, Some(&x_b), 0);
         enc.set_buffer(1, Some(&u_b), 0);
@@ -414,6 +523,7 @@ pub fn forward(
             (nb * 4) as u64,
             metal::MTLResourceOptions::StorageModeShared,
         );
+        let enc = run.enc("norms");
         enc.set_compute_pipeline_state(&p.gather);
         enc.set_buffer(0, Some(&n_b), 0);
         enc.set_buffer(1, Some(&ib), 0);
@@ -424,11 +534,8 @@ pub fn forward(
         mm_b(w, &d_b, &lb, nb);
         lb
     });
-    enc.end_encoding();
-    cmd.commit();
-    cmd.wait_until_completed();
-    if cmd.status() != metal::MTLCommandBufferStatus::Completed {
-        tracing::warn!("d1 Metal forward: command buffer {:?}", cmd.status());
+    if let Err(st) = run.finish(t) {
+        tracing::warn!("d1 Metal forward: command buffer {st:?}");
         return None;
     }
     let mut out = vec![0f32; t * hs];

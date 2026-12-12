@@ -20,13 +20,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `CMF_LFM3_VL_DEVICE=0` keeps the tower on the host, where a shape outside the kernels also lands.
 - d1 keeps the token groups of its number grids between requests (`D1::shared`). Two `box` questions encoded the
   numbers 0–999 again on every request, ~420 ms on an M4.
+- d1's text pass (the masked forward over the whole prompt) on Metal, wgpu and CUDA:
+  - wgpu on NVIDIA runs its long GEMMs on the matrix units: f16 operands under the panel's own scale, f32 sums.
+    580 rows of d1-2B on an A100: 200 → 51 ms for q8_2f, 147 → 43 ms for q4tp. `CMF_D1_COOP=0` keeps the f32 tiles.
+  - Metal and wgpu read 16 keys at a time for 64 and 32 queries in the attention, with the set mask, the causal
+    window and the key groups of the model. Head widths other than 64 and 128 keep the one-query kernel.
+  - The q8_2f GEMM on Metal takes exact weights and f32 activations.
+  - The short convolution computes every position at once; it walked them one after another. On the A100 17 → 2 ms
+    over Vulkan, and the whole text pass on CUDA 53 → 44 ms.
 - d1-2B through `cortiq serve`, one 640×360 picture, two `choice` and two `box` questions (580 tokens), median of 30
-  requests after warm-up:
-  - Apple M4 (Metal): q8_2f 1692 → 1021 ms, q4tp 1617 → 964 ms. The tower takes 302 → 143 ms of it.
-  - NVIDIA A100, CUDA: q8_2f 104 ms, q4tp 100 ms, the tower 33 ms. Vulkan: 342 and 281 ms, the tower 58 ms. With the
+  requests after warm-up, before and after this release:
+  - Apple M4 (Metal): q8_2f 1692 → 867 ms, q4tp 1617 → 895 ms. The tower takes 302 → 143 ms of it.
+  - NVIDIA A100: CUDA 92 ms for both files, the tower 33 ms; Vulkan 154 ms for both files, the tower 58 ms. With the
     tower on that machine's CPU (12 threads) it alone takes 3.4 s.
+  - The answers carry the labels of `CMF_D1_DEVICE=0` on both pictures tried.
 
 ### Added
+- `CMF_D1_PROF=1`: time of d1's text pass by class of operation (attention, convolution, GEMM, norms, query and key
+  rotation) on Metal and wgpu, on stderr. Each class goes to the device on its own, so the pass is slower under it.
 - `CMF_LFM3_VL_PROF=1`: wall time of the picture path's stages (weights, decode, resize, tower, text pass) on stderr.
 
 ## [0.9.40] — 2026-12-12
