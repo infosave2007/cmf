@@ -14429,8 +14429,10 @@ async fn cmd_bench(
     // the timed run then read only the rest. It runs right before the timed
     // generation: after the pair micro-bench (per-op, token graph off) the
     // first timed chunk spent ~350 against ~80 ms on the card.
+    // A prompt of one chunk reads on the same kernels: cold, an A100 took 100 ms
+    // for 1024 tokens and 33 ms for 2048.
     let chunk = pipeline.generation_batch_k();
-    if chunk >= 128 && prompt_ids.len() > chunk && !pipeline.o1_active() && !pipeline.is_far_turbo() {
+    if chunk >= 128 && prompt_ids.len() >= 32 && !pipeline.o1_active() && !pipeline.is_far_turbo() {
         let warm_n = prompt_ids.len().min(8192);
         let mut warm_long = pipeline
             .tokenizer

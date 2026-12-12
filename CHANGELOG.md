@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `cortiq bench --core` warms the kernels and the card's clock for prompts of one chunk too, as it did for longer ones: an
+  A100 showed 100 ms to the first token of 1 024 tokens and 33 ms of 2 048.
 - `cortiq quantize-gptq`: the value projection (`self_attn.v_proj`) is calibrated by the attention each position receives.
   The first token of a window is one sample of 2 048 and takes a large share of every head; unweighted, GPTQ moved the
   rounding error onto it. SLM4ALL-v1 with only V in 4 bits: perplexity 19.99 → 15.94, plain rounding 16.20, q8_2f 15.96;
