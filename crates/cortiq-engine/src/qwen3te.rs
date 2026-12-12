@@ -43,6 +43,8 @@ struct Layer {
     gate: Proj,
     up: Proj,
     down: Proj,
+    /// Directory indices of the seven projections, in `PROJ_NAMES` order.
+    idx: [Option<usize>; 7],
 }
 
 /// From this many tokens the attention runs as per-head GEMMs
@@ -52,6 +54,7 @@ struct Layer {
 const GEMM_ATTN_MIN: usize = 256;
 
 pub struct Qwen3Encoder {
+    model: Arc<CmfModel>,
     embed: QTensor,
     layers: Vec<Layer>,
     final_norm: Option<Vec<f32>>,
@@ -76,6 +79,11 @@ pub struct Qwen3Encoder {
     /// device GEMM of their codec (`QTensor::device_matmat`) before the
     /// host kernels — the device-text-encoder experiment (vk2). 0 = off.
     dev_ops: u8,
+    /// The device chain takes every codec with a plane, the 16-bit
+    /// projections included ([`Self::set_device_codecs`]).
+    any_codec: bool,
+    /// Layers the device ran in the last forward.
+    chained: std::sync::atomic::AtomicUsize,
 }
 
 /// Projection names, in `dev_ops` bit order.
@@ -264,6 +272,10 @@ impl Qwen3Encoder {
                 gate: Proj::from_model(model, &format!("{p}.mlp.gate_proj.weight"))?,
                 up: Proj::from_model(model, &format!("{p}.mlp.up_proj.weight"))?,
                 down: Proj::from_model(model, &format!("{p}.mlp.down_proj.weight"))?,
+                idx: PROJ_NAMES.map(|w| {
+                    let part = if w.len() == 1 { "self_attn" } else { "mlp" };
+                    model.tensor_index(&format!("{p}.{part}.{w}_proj.weight"))
+                }),
             });
         }
         let hidden = u("hidden_size", 0);
@@ -323,6 +335,7 @@ impl Qwen3Encoder {
             _ => None,
         };
         Ok(Self {
+            model: model.clone(),
             embed: QTensor::from_model(model, "te.embed_tokens.weight")?,
             layers,
             final_norm: match cfg["final_norm"].as_bool() {
@@ -340,6 +353,8 @@ impl Qwen3Encoder {
             eps: cfg["rms_norm_eps"].as_f64().unwrap_or(1e-6),
             exact_q8: false,
             dev_ops: 0,
+            any_codec: false,
+            chained: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -348,6 +363,20 @@ impl Qwen3Encoder {
     /// its numbers; Z-Image turns it on.
     pub fn set_exact_q8(&mut self, on: bool) {
         self.exact_q8 = on;
+    }
+
+    /// Let the device run the stack whatever codecs its projections are in
+    /// (q4tp, q8_row, q8_2f, f16, bf16, any mix). Off by default: the stack
+    /// then goes to the device only where every projection is quantized (and
+    /// on wgpu and Metal only in q4tp), and an encoder that keeps one matrix
+    /// at 16 bits runs on the host as a whole.
+    pub fn set_device_codecs(&mut self, on: bool) {
+        self.any_codec = on;
+    }
+
+    /// How many of the encoder's layers the device ran in the last forward.
+    pub fn device_layers(&self) -> usize {
+        self.chained.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Route the named projections (`all`, or a comma list of
@@ -558,24 +587,29 @@ impl Qwen3Encoder {
         let hs = self.hidden;
         let half = self.hd / 2;
         let mapped = |p: &Proj| match p {
-            Proj::Q(q) => q.mapped_device_gemm().map(|(m, i)| (m.clone(), i)),
+            Proj::Q(q) => q.mapped_device_gemm().map(|(_, i)| i),
             Proj::F32 { .. } => None,
         };
-        let Some((model, _)) = self.layers.first().and_then(|l| mapped(&l.q)) else {
-            return 0;
+        let model = &self.model;
+        let at = |p: &Proj, idx: Option<usize>| match p {
+            Proj::F32 { .. } if self.any_codec => {
+                use cortiq_core::TensorDtype as T;
+                idx.filter(|&i| model.tensors.get(i).is_some_and(|e| matches!(e.dtype, T::F16 | T::Bf16)))
+            }
+            p => mapped(p),
         };
         let layers: Option<Vec<crate::gpu::TeChainLayer>> = self
             .layers
             .iter()
             .map(|l| {
                 Some(crate::gpu::TeChainLayer {
-                    q: mapped(&l.q)?.1,
-                    k: mapped(&l.k)?.1,
-                    v: mapped(&l.v)?.1,
-                    o: mapped(&l.o)?.1,
-                    gate: mapped(&l.gate)?.1,
-                    up: mapped(&l.up)?.1,
-                    down: mapped(&l.down)?.1,
+                    q: at(&l.q, l.idx[0])?,
+                    k: at(&l.k, l.idx[1])?,
+                    v: at(&l.v, l.idx[2])?,
+                    o: at(&l.o, l.idx[3])?,
+                    gate: at(&l.gate, l.idx[4])?,
+                    up: at(&l.up, l.idx[5])?,
+                    down: at(&l.down, l.idx[6])?,
                     input_norm: &l.input_norm,
                     post_norm: &l.post_attn_norm,
                     q_norm: &l.q_norm,
@@ -606,12 +640,13 @@ impl Qwen3Encoder {
         // With taps, nothing past the last tapped layer runs.
         let end = taps.last().map_or(layers.len(), |&t| (t + 1).min(layers.len()));
         while done < end {
-            // up to and including the next layer a deepstack feature follows,
-            // or the next tapped layer (its residual is copied out between runs)
+            // up to and including the next layer a deepstack feature follows
             let stop = if done < deepstack.len() { done + 1 } else { end };
-            let stop = taps.iter().copied().filter(|&t| t >= done && t < stop).map(|t| t + 1).min().unwrap_or(stop);
+            // the tapped layers of this run
+            let mine: Vec<usize> = taps.iter().filter(|&&t| t >= done && t < stop).map(|&t| t - done).collect();
+            let mut kept = vec![0f32; mine.len() * n * hs];
             let job = crate::gpu::TeChain {
-                model: &model,
+                model,
                 layers: &layers[done..stop],
                 n,
                 hidden: hs,
@@ -621,14 +656,14 @@ impl Qwen3Encoder {
                 inter,
                 eps: self.eps as f32,
                 cs: &cs,
+                taps: &mine,
+                any_codec: self.any_codec,
             };
-            if !crate::gpu::te_chain(&job, h) {
+            if !crate::gpu::te_chain(&job, h, &mut kept) {
                 return done;
             }
+            sink.extend(kept.chunks_exact((n * hs).max(1)).map(<[f32]>::to_vec));
             for li in done..stop {
-                if taps.contains(&li) {
-                    sink.push(h.to_vec());
-                }
                 if let Some(f) = deepstack.get(li) {
                     for (k, &row) in visual.iter().enumerate() {
                         for c in 0..hs {
@@ -745,6 +780,7 @@ impl Qwen3Encoder {
         } else {
             0
         };
+        self.chained.store(chained, std::sync::atomic::Ordering::Relaxed);
         for (li, layer) in self.layers.iter().enumerate().take(n_layers).skip(chained) {
             for (o, src) in xn.chunks_exact_mut(hs).zip(h.chunks_exact(hs)) {
                 rms_norm_into(src, &layer.input_norm, self.eps, o);

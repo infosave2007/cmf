@@ -43,6 +43,12 @@
 //! step of the DiT: 1.01 s at 1024² and 4.0 s at 2048², against 10.2 and
 //! 36.2 s through the per-op kernels.
 //!
+//! An encoder in other codecs (q8_2f, q8_row, f16, bf16, any mix:
+//! Ideogram 4.6's) streams ([`te_stream`]): a layer's int8 bytes go up as
+//! they lie in the file, become f16 planes on the card and are gone with
+//! the next layer, so the stage holds one layer's planes whatever the
+//! stack's size.
+//!
 //! **Memory is a ceiling.** A stack's weights stay on the card in their
 //! codec between calls when they fit the adapter's weight budget beside the
 //! activations (10 GB of the DiT, 12.7 GB of the encoder, one stage at a
@@ -639,6 +645,21 @@ type Amax<'a> = (&'a wgpu::Buffer, &'a [(&'a str, i32)]);
 /// The dispatches of a run of blocks, given the run's weights on the card.
 type Build<'a> = dyn Fn(std::ops::Range<usize>, &[wgpu::Buffer]) -> Option<ZCalls> + 'a;
 
+/// Print what the probes of `CMF_H3_WGPU_AMAX` saw.
+fn say_amax(c: &Ctx, amax: Option<Amax<'_>>, what: &str) {
+    if let Some((ab, sites)) = amax
+        && let Some(r) = zi::read_bytes(c, ab, 64)
+    {
+        let m: &[f32] = bytemuck::cast_slice(&r);
+        let s: Vec<String> = sites
+            .iter()
+            .enumerate()
+            .map(|(i, (name, sh))| format!("{name} {:.1} (×2^{sh} = {:.3e})", m[i], m[i] * p2(*sh)))
+            .collect();
+        eprintln!("h3 wgpu amax, {what} (stored): {}", s.join(" · "));
+    }
+}
+
 /// The stream up, the stack's runs of blocks in order — each run's weights
 /// fetched, its dispatches built by `build(blocks, weights)` and submitted,
 /// a passing run's weights dropped before the next — and the stream back
@@ -714,17 +735,7 @@ fn run(
         return decline("the readback failed");
     };
     let v: &[f32] = bytemuck::cast_slice(&raw);
-    if let Some((ab, sites)) = amax
-        && let Some(r) = zi::read_bytes(c, ab, 64)
-    {
-        let m: &[f32] = bytemuck::cast_slice(&r);
-        let s: Vec<String> = sites
-            .iter()
-            .enumerate()
-            .map(|(i, (name, sh))| format!("{name} {:.1} (×2^{sh} = {:.3e})", m[i], m[i] * p2(*sh)))
-            .collect();
-        eprintln!("h3 wgpu amax, {what} (stored): {}", s.join(" · "));
-    }
+    say_amax(c, amax, what);
     if v.iter().any(|x| !x.is_finite()) {
         return decline("a chain produced a non-finite stream (an f16 range guard overflowed?)");
     }
@@ -1096,7 +1107,7 @@ pub(crate) fn chain(job: &H3Chain<'_>, h: &mut [f32]) -> bool {
 /// with per-head q/k norms and a rotation over the whole head, a SwiGLU MLP
 /// with separate gate and up projections, plain residuals) over one causal
 /// sequence `h` `[n][hidden]`, in place. `false`: nothing was written.
-pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
+pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32], taps: &mut [f32]) -> bool {
     if !enabled() || std::env::var("CMF_H3_WGPU_TE").as_deref() == Ok("0") {
         return false;
     }
@@ -1134,21 +1145,23 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
         return decline("the attention tile does not fit the workgroup memory");
     }
 
-    let mut spans = Vec::with_capacity(7 * nl);
-    for l in job.layers {
-        for s in [
-            span(job.model, l.q, qd, hs),
-            span(job.model, l.k, kd, hs),
-            span(job.model, l.v, kd, hs),
-            span(job.model, l.o, hs, qd),
-            span(job.model, l.gate, inter, hs),
-            span(job.model, l.up, inter, hs),
-            span(job.model, l.down, hs, inter),
-        ] {
-            match s {
-                Some(s) => spans.push(s),
-                None => return not_mine("an encoder projection that is not a q4tp tensor of the stack's shape"),
-            }
+    // (rows, columns) of a layer's seven projections
+    let shapes = [(qd, hs), (kd, hs), (kd, hs), (hs, qd), (inter, hs), (inter, hs), (hs, inter)];
+    let weights: Vec<[usize; 7]> =
+        job.layers.iter().map(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]).collect();
+    let spans: Option<Vec<_>> = weights
+        .iter()
+        .flat_map(|w| w.iter().zip(shapes))
+        .map(|(&idx, (rows, cols))| span(job.model, idx, rows, cols))
+        .collect();
+    let planar = spans.is_none();
+    let spans = spans.unwrap_or_default();
+    if planar {
+        if !job.any_codec {
+            return not_mine("an encoder projection that is not a q4tp tensor of the stack's shape");
+        }
+        if !weights.iter().flat_map(|w| w.iter().zip(shapes)).all(|(&i, (r, k))| has_plane(job.model, i, r, k)) {
+            return decline("an encoder projection of another shape, or in a codec without an f16 plane");
         }
     }
     let mp = zi::pad_rows(n);
@@ -1158,10 +1171,17 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
         Ok(a) => a,
         Err(said) => return said,
     };
-    let plan = match plan(c, job.model, &spans, 7, a.w.bytes(a.mp)) {
-        Ok(p) => p,
-        Err(said) => return said,
+    let tap_bytes = std::mem::size_of_val(taps) as u64;
+    let plan = if planar {
+        Plan::all(nl)
+    } else {
+        match plan(c, job.model, &spans, 7, a.w.bytes(a.mp) + tap_bytes) {
+            Ok(p) => p,
+            Err(said) => return said,
+        }
     };
+    let tap_bufs: Vec<wgpu::Buffer> =
+        job.taps.iter().map(|_| zi::sbuf(c, (n * hs * 4) as u64, "h3_te_tap")).collect();
 
     let cstride = 2 * hs + 2 * hd;
     let mut cw = Vec::with_capacity(nl * cstride);
@@ -1196,7 +1216,9 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
             }
             Some(())
         };
-        let (f16, f32e) = (site_cfg(t, Epi::F16), site_cfg(t, Epi::F32));
+        let cfg = |epi: Epi| if planar { MmCfg::new(t.0, t.1, t.2, t.3, t.4, epi) } else { site_cfg(t, epi) };
+        let (f16, f32e) = (cfg(Epi::F16), cfg(Epi::F32));
+        let tpipe = if tap_bufs.is_empty() { None } else { Some(zi::pipeline(c, "h3_tap", TAP_SRC, "h3_tap")?) };
         if blocks.start == 0 {
             calls.push(Class::Rows, row(false, Some(0)));
         }
@@ -1239,6 +1261,13 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
             let ad = margs(n, hs, inter, hs, 0, p2(gd.hid));
             calls.push_mm(Class::MmW2, mm(c, f32e, &ad, 0, &w[6], &a.hid, &a.y)?);
             calls.push(Class::Rows, row(true, (l + 1 < nl).then(|| (l + 1) * cstride)));
+            if let Some(ti) = job.taps.iter().position(|&t| t == l)
+                && let Some(tp) = &tpipe
+            {
+                let u = zi::ubuf(c, &[(hs / 4) as u32, 0, 0, 0]);
+                let bg = zi::bg(c, tp, &[&a.x, &tap_bufs[ti], &u]);
+                calls.push(Class::Io, Call { pipe: tp.clone(), bg, grid: (n as u32, 1, 1) });
+            }
         }
         Some(calls)
     };
@@ -1250,19 +1279,245 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
         (AMAX_SITES[4], gd.hid),
         (AMAX_SITES[5], gd.gu),
     ];
-    run(
-        c,
-        job.model,
-        &spans,
-        7,
-        &plan,
-        a,
-        h,
-        &format!("encoder, {n} rows x {nl} layers"),
-        t0,
-        amax.as_ref().map(|b| (b, &sites[..])),
-        &build,
-    )
+    let what = format!("encoder, {n} rows x {nl} layers");
+    let amax = amax.as_ref().map(|b| (b, &sites[..]));
+    // read the taps before `h` is written: a failed readback leaves it as it was
+    let mut kept = vec![0f32; taps.len()];
+    let read_taps = |kept: &mut [f32]| -> bool {
+        tap_bufs.iter().zip(kept.chunks_exact_mut(n * hs)).all(|(b, out)| {
+            zi::read_bytes(c, b, (n * hs * 4) as u64).is_some_and(|raw| {
+                out.copy_from_slice(bytemuck::cast_slice(&raw));
+                true
+            })
+        })
+    };
+    let ok = if planar {
+        te_stream(c, job.model, &weights, &shapes, a, h, &what, t0, amax, tap_bytes, &build)
+    } else {
+        run(c, job.model, &spans, 7, &plan, a, h, &what, t0, amax, &build)
+    };
+    if !ok {
+        return false;
+    }
+    if !read_taps(&mut kept) || kept.iter().any(|v| !v.is_finite()) {
+        return decline("the encoder's taps could not be read back");
+    }
+    taps.copy_from_slice(&kept);
+    true
+}
+
+/// One workgroup a row: the stream `[n][4·w]` f32 as it is, into a tap.
+const TAP_SRC: &str = r#"
+struct TP { w: u32, _a: u32, _b: u32, _c: u32 };
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> o: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> tp: TP;
+
+@compute @workgroup_size(256)
+fn h3_tap(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    for (var i = lid; i < tp.w; i = i + 256u) {
+        o[wid.x * tp.w + i] = x[wid.x * tp.w + i];
+    }
+}
+"#;
+
+/// Whether a tensor of this shape can become an f16 plane on the card.
+fn has_plane(model: &CmfModel, idx: usize, rows: usize, cols: usize) -> bool {
+    use TensorDtype as T;
+    model.tensors.get(idx).is_some_and(|e| {
+        matches!(e.dtype, T::Q4TiledP | T::Q8Row | T::Q8_2f | T::F16 | T::Bf16)
+            && e.shape == [rows, cols]
+            && rows.is_multiple_of(32)
+            && cols.is_multiple_of(32)
+            && cortiq_core::quant::expected_nbytes(e.dtype, &[rows, cols]).is_some_and(|b| model.entry_bytes(e).len() >= b)
+    })
+}
+
+/// `src` into the mapped staging memory at `dst`, across threads (the file's
+/// pages fault in as they are read).
+///
+/// # Safety
+/// `dst` must be valid for `src.len()` bytes and written by nobody else.
+unsafe fn par_copy<'s>(sc: &'s std::thread::Scope<'s, '_>, src: &'static [u8], dst: usize, parts: usize) {
+    let part = src.len().div_ceil(parts).next_multiple_of(1 << 16);
+    for (i, piece) in src.chunks(part).enumerate() {
+        sc.spawn(move || {
+            // SAFETY: disjoint ranges of the destination, one a thread.
+            unsafe { std::ptr::copy_nonoverlapping(piece.as_ptr(), (dst + i * part) as *mut u8, piece.len()) }
+        });
+    }
+}
+
+/// [`run`] for an encoder whose projections are not all q4tp: one set of f16
+/// planes and one int8 source buffer on the card, refilled layer by layer.
+/// The host fills a layer's staging memory while the card runs the one
+/// before it; a 16-bit or q4tp projection goes through `tensor_to_plane`.
+/// Every layer is a submission of its own, so a write to the shared buffers
+/// lands after the layer that read them. `false`: `h` is untouched.
+#[allow(clippy::too_many_arguments)]
+fn te_stream(
+    c: &Ctx,
+    model: &Arc<CmfModel>,
+    weights: &[[usize; 7]],
+    shapes: &[(usize, usize); 7],
+    a: &Acts,
+    h: &mut [f32],
+    what: &str,
+    t0: std::time::Instant,
+    amax: Option<Amax<'_>>,
+    tap_bytes: u64,
+    build: &Build<'_>,
+) -> bool {
+    /// Staging buffers in rotation.
+    const STAGES: usize = 3;
+    let q8 = |idx: usize| matches!(model.tensors[idx].dtype, TensorDtype::Q8_2f | TensorDtype::Q8Row);
+    // an int8 tensor as it lies in the file: the body, the row scales, the column field
+    let len = |idx: usize, (rows, cols): (usize, usize)| {
+        let col = model.tensors[idx].dtype == TensorDtype::Q8_2f;
+        rows * cols + 2 * rows + if col { 2 * cols } else { 0 }
+    };
+    let src_bytes = weights
+        .iter()
+        .map(|w| w.iter().zip(shapes).filter(|(i, _)| q8(**i)).map(|(&i, &s)| len(i, s).next_multiple_of(256)).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let plane_bytes: usize = shapes.iter().map(|(r, k)| r * k * 2).sum();
+    let need = (src_bytes + plane_bytes) as u64 + a.w.bytes(a.mp) + tap_bytes + (64 << 20);
+    let free = c.vram_budget.saturating_sub(super::resident_bytes());
+    if need > free {
+        return decline(&format!(
+            "the encoder needs {:.2} GB on the card and {:.2} GB of the adapter's {:.1} GB budget are free",
+            need as f64 / 1e9,
+            free as f64 / 1e9,
+            c.vram_budget as f64 / 1e9
+        ));
+    }
+    let Some(dq) = zi::pipeline(c, "zi_dq8", zi::DQ8_SRC, "zi_dq8") else {
+        return decline("the int8 plane kernel was rejected by the device");
+    };
+    let oom = c.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let sc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let planes: Vec<wgpu::Buffer> =
+        shapes.iter().map(|(r, k)| zi::sbuf(c, (r * k * 2) as u64, "h3_te_plane")).collect();
+    let src = zi::sbuf(c, src_bytes as u64, "h3_te_src");
+    let stg: Vec<wgpu::Buffer> = (0..if src_bytes > 0 { STAGES } else { 0 })
+        .map(|_| {
+            c.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("h3_te_stage"),
+                size: src_bytes as u64,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
+        })
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 16);
+    let (mut t_wait, mut t_copy) = (0f64, 0f64);
+    let mut used: [Option<wgpu::SubmissionIndex>; STAGES] = [const { None }; STAGES];
+    let mut failed: Option<&str> = None;
+    c.queue.write_buffer(&a.x, 0, bytemuck::cast_slice(h));
+    for (l, w) in weights.iter().enumerate() {
+        let k = l % STAGES;
+        let mut enc = c.device.create_command_encoder(&Default::default());
+        let mut off = 0usize;
+        let mut jobs: Vec<(usize, usize, usize)> = Vec::new(); // (projection, offset, length)
+        for (i, (&idx, &s)) in w.iter().zip(shapes).enumerate() {
+            if q8(idx) {
+                let n = len(idx, s);
+                jobs.push((i, off, n));
+                off += n.next_multiple_of(256);
+                continue;
+            }
+            let e = &model.tensors[idx];
+            if let Some(half) = crate::gpu::half_plane(e.dtype, &model.entry_bytes(e)[..s.0 * s.1 * 2]) {
+                c.queue.write_buffer(&planes[i], 0, &half);
+            } else if zi::tensor_to_plane(c, model, idx, s.0, s.1, &planes[i], &|p| 16 * p).is_none() {
+                failed = Some("an encoder projection could not become an f16 plane");
+            }
+        }
+        if failed.is_some() {
+            break;
+        }
+        if !jobs.is_empty() {
+            let t = std::time::Instant::now();
+            if let Some(ix) = used[k].take() {
+                let _ = c.device.poll(wgpu::PollType::Wait { submission_index: Some(ix), timeout: None });
+                stg[k].slice(..).map_async(wgpu::MapMode::Write, |_| {});
+                let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            t_wait += t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            {
+                let Ok(mut view) = stg[k].slice(..).get_mapped_range_mut() else {
+                    failed = Some("the staging memory could not be mapped");
+                    break;
+                };
+                let base = view.slice(..).as_raw_ptr().as_ptr() as *mut u8 as usize;
+                std::thread::scope(|ts| {
+                    for &(i, at, n) in &jobs {
+                        let b = &model.entry_bytes(&model.tensors[w[i]])[..n];
+                        // SAFETY: the mapping lives as long as `model`, which
+                        // outlives this scope; the jobs' ranges of the live
+                        // staging mapping are disjoint and inside it.
+                        unsafe {
+                            let b: &'static [u8] = std::slice::from_raw_parts(b.as_ptr(), n);
+                            par_copy(ts, b, base + at, threads.div_ceil(2));
+                        }
+                    }
+                });
+            }
+            stg[k].unmap();
+            t_copy += t.elapsed().as_secs_f64();
+            enc.copy_buffer_to_buffer(&stg[k], 0, &src, 0, off as u64);
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&dq);
+            for &(i, at, _) in &jobs {
+                let (rows, cols) = shapes[i];
+                let sw = (at / 4) as u32;
+                let rs_w = sw + (rows * cols / 4) as u32;
+                let col = model.tensors[w[i]].dtype == TensorDtype::Q8_2f;
+                let u = zi::ubuf(c, &[cols as u32, rows as u32, col as u32, 0, sw, rs_w, rs_w + (rows / 2) as u32, 0]);
+                pass.set_bind_group(0, &zi::bg(c, &dq, &[&src, &planes[i], &u]), &[]);
+                let wgs = ((rows * cols / 4) as u32).div_ceil(256);
+                pass.dispatch_workgroups(wgs.min(65535), wgs.div_ceil(65535), 1);
+            }
+        }
+        let Some(calls) = build(l..l + 1, &planes) else {
+            failed = Some("a kernel of the chain was rejected by the device");
+            break;
+        };
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            calls.record(&mut pass, None);
+        }
+        used[k] = Some(c.queue.submit(Some(enc.finish())));
+        if jobs.is_empty() {
+            // nothing above waited for the card: the uploads must not pile up
+            zi::wait(c);
+        }
+    }
+    let raw = if failed.is_none() { zi::read_bytes(c, &a.x, std::mem::size_of_val(h) as u64) } else { None };
+    zi::wait(c);
+    let errs = [pollster::block_on(sc.pop()), pollster::block_on(oom.pop())];
+    if let Some(e) = errs.into_iter().flatten().next() {
+        return decline(&format!("the encoder's command buffers failed: {e}"));
+    }
+    if let Some(why) = failed {
+        return decline(why);
+    }
+    let Some(raw) = raw else { return decline("the readback failed") };
+    let v: &[f32] = bytemuck::cast_slice(&raw);
+    say_amax(c, amax, what);
+    if v.iter().any(|x| !x.is_finite()) {
+        return decline("a chain produced a non-finite stream (an f16 range guard overflowed?)");
+    }
+    h.copy_from_slice(v);
+    if std::env::var("CMF_H3_WGPU_PROF").as_deref() == Ok("1") {
+        eprintln!(
+            "h3 wgpu chain, {what}: {:.3} s (streamed: staging copies {t_copy:.3} s, waits for the card {t_wait:.3} s)",
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    true
 }
 
 // ───────────────────────── the VAE's ViT decoder ─────────────────────────
