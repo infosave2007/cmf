@@ -16,7 +16,7 @@
 
 use crate::attention::{axpy_f32, dot_f32, exp_shift_sum};
 use crate::pool::{Pool, SendMut, SendMutT};
-use crate::qtensor::{f16_axpy_f32, f16_dot_f32, f16_row_to_f32};
+use crate::qtensor::{f16_row_to_f32, f16_rows_add, f16_rows_dot};
 
 /// Rows that wait for a place before it is chosen.
 pub(crate) const SETTLE_ROWS: usize = 64;
@@ -306,8 +306,15 @@ impl KeptRows {
     fn one_row(&self, g: usize, q: &[f32], k: &[f32], v: &[f32], s: &mut Scratch, got: &mut Vec<f32>) {
         let (d, scale) = (self.d, 1.0 / (self.d as f32).sqrt());
         let segs = self.segments(g);
+        let held: usize = segs.iter().map(|(ks, _)| ks.len() / d).sum();
         got.clear();
-        got.extend(segs.iter().flat_map(|(ks, _)| ks.chunks_exact(d)).map(|row| f16_dot_f32(raw(row), q) * scale));
+        got.resize(held, 0.0);
+        let mut at = 0;
+        for (ks, _) in &segs {
+            f16_rows_dot(raw(ks), q, &mut got[at..at + ks.len() / d]);
+            at += ks.len() / d;
+        }
+        got.iter_mut().for_each(|x| *x *= scale);
         got.push(dot_f32(q, k) * scale);
         let max = row_max(got);
         let inv = 1.0 / exp_shift_sum(got, max).max(DEN_EPS);
@@ -316,8 +323,10 @@ impl KeptRows {
         let out = &mut s.o[..d];
         out.fill(0.0);
         axpy_f32(out, v, got.pop().expect("the row itself"));
-        for (row, &p) in segs.iter().flat_map(|(_, vs)| vs.chunks_exact(d)).zip(&*got) {
-            f16_axpy_f32(out, raw(row), p);
+        let mut at = 0;
+        for (_, vs) in &segs {
+            f16_rows_add(raw(vs), &got[at..at + vs.len() / d], out);
+            at += vs.len() / d;
         }
     }
 
@@ -555,6 +564,29 @@ mod tests {
         assert_eq!(a.len(), b.len(), "{what}");
         for (i, (x, y)) in a.iter().zip(b).enumerate() {
             assert!((x - y).abs() <= 3e-3 * (1.0 + x.abs()), "{what}: value {i}: {x} against {y}");
+        }
+    }
+
+    #[test]
+    fn rows_at_once_equal_rows_one_by_one() {
+        for d in [8, 16, 32, 48, 64, 80, 96, 128] {
+            for n in [0, 1, 3, 4, 7, 33] {
+                let (x, w, f) = (noise(d, 1), noise(n, 2), noise(n * d, 3));
+                let mut rows = Vec::new();
+                half(&f, &mut rows);
+                let mut wide = vec![0f32; n * d];
+                f16_row_to_f32(raw(&rows), &mut wide);
+                let mut got = vec![0f32; n];
+                f16_rows_dot(raw(&rows), &x, &mut got);
+                let want: Vec<f32> = wide.chunks_exact(d).map(|r| r.iter().zip(&x).map(|(a, b)| a * b).sum()).collect();
+                close(&want, &got, &format!("{n} products of {d}"));
+                let (mut sum, mut plain) = (x.clone(), x.clone());
+                f16_rows_add(raw(&rows), &w, &mut sum);
+                for (r, p) in wide.chunks_exact(d).zip(&w) {
+                    plain.iter_mut().zip(r).for_each(|(o, v)| *o += p * v);
+                }
+                close(&plain, &sum, &format!("the sum of {n} rows of {d}"));
+            }
         }
     }
 
