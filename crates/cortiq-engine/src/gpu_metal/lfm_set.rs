@@ -416,8 +416,7 @@ pub fn forward(
                 enc.set_buffer(2, Some(&a_b), 0);
                 set_u32(enc, 3, hs as u32);
                 set_u32(enc, 4, *kernel as u32);
-                set_u32(enc, 5, t as u32);
-                enc.dispatch_threads(MTLSize::new(hs as u64, 1, 1), MTLSize::new(256, 1, 1));
+                enc.dispatch_threads(MTLSize::new(hs as u64, t as u64, 1), MTLSize::new(256, 1, 1));
                 mm(&pr.mix[1], &a_b, &d_b);
             }
             SetMixer::Attn {

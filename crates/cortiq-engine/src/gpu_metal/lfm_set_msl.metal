@@ -79,31 +79,27 @@ kernel void ls_norm_add_rows(
 }
 
 // The gated short convolution over `t` positions from an empty ring, one
-// thread a channel: bcx rows are [B | C | x] (3h), taps [h][k] with tap k-1
-// on the current position; y = C·(tap[k-1]·B·x + Σ tap[k-2-s]·ring[s]).
+// thread a (position, channel): bcx rows are [B | C | x] (3h), taps [h][k]
+// with tap k-1 on the current position; y[r] = C[r]·Σ tap[k-1-s]·(B·x)[r-s],
+// s ≤ r.
 kernel void ls_sconv(
     device const float* bcx  [[buffer(0)]],
     device const float* taps [[buffer(1)]],
     device float*       y    [[buffer(2)]],
     constant uint& h         [[buffer(3)]],
     constant uint& k         [[buffer(4)]],
-    constant uint& t         [[buffer(5)]],
-    uint ch [[thread_position_in_grid]])
+    uint2 gid [[thread_position_in_grid]])
 {
+    const uint ch = gid.x, r = gid.y;
     if (ch >= h) return;
-    float ring[15];
-    for (uint s = 0; s < 15u; ++s) ring[s] = 0.0f;
-    device const float* tp = taps + (ulong)ch * k;
-    uint rl = k - 1u;
-    for (uint r = 0; r < t; ++r) {
-        device const float* row = bcx + (ulong)r * 3u * h;
-        float bx = row[ch] * row[2u * h + ch];
-        float acc = tp[k - 1u] * bx;
-        for (uint s = 0; s < rl; ++s) acc += tp[k - 2u - s] * ring[s];
-        y[(ulong)r * h + ch] = row[h + ch] * acc;
-        for (uint s = rl; s > 1u; --s) ring[s - 1u] = ring[s - 2u];
-        if (rl > 0u) ring[0] = bx;
+    device const float* tp = taps + (ulong)ch * k + k - 1u;
+    device const float* row = bcx + (ulong)r * 3u * h + ch;
+    float acc = 0.0f;
+    for (uint s = 0; s < min(k, r + 1u); ++s) {
+        device const float* b = row - (ulong)s * 3u * h;
+        acc += *(tp - s) * (b[0] * b[2u * h]);
     }
+    y[(ulong)r * h + ch] = row[h] * acc;
 }
 
 // Per (head, row): the head's RMS norm (when `hasw`), then RoPE at the row's

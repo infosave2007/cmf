@@ -1690,7 +1690,7 @@ unsafe fn lfm_set(
                 let k_i = *kernel as i32;
                 unsafe {
                     ls_mm(c, st, model, *in_proj, xn, bcx, t, prec)?;
-                    c.launch(f.ls_sconv, (hs.div_ceil(128) as u32, 1), 128, 0, kargs!(bcx, tp.ptr, ao, hs_i, k_i, t_i))?;
+                    c.launch(f.ls_sconv, (hs.div_ceil(128) as u32, t as u32), 128, 0, kargs!(bcx, tp.ptr, ao, hs_i, k_i))?;
                     ls_mm(c, st, model, *out_proj, ao, mix, t, prec)?;
                 }
             }
