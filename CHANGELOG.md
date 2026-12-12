@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- Ideogram 4.6: the text encoder runs on the GPU (CUDA, wgpu, Metal) instead of the CPU. An image from a detailed JSON
+  caption on an RTX PRO 6000 went from 14–15 s to 7.4–7.9 s through CUDA and from 20–21 s to 13.0–13.8 s through Vulkan;
+  with 8 CPU cores, from 25.5 s to 8.1 s and from 31.8 s to 14.3 s. `CMF_IDEOGRAM_TE_GPU=0` keeps the encoder on the CPU.
+  - `gpu::te_chain` returns the hidden states after the layers it is asked for (`TeChain::taps`) and, with
+    `any_codec`, takes projections in any mix of q4tp, q8_2f, q8_row, f16 and bf16, streamed layer by layer.
+- Ideogram 4.6 on Metal: the DiT blocks read q8_2f, q8_row and f16 as well as q4tp, so the published files no longer
+  fall back to the CPU. A 1024² block takes 1.0 s on an M4 instead of 2.4 s.
+
 ## [0.9.40] — 2026-12-12
 
 ### Added
@@ -23,12 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The text encoder keeps layer 6's `down_proj` at the source dtype by default (`--te-keep`): it writes the
     ~13 000-sized activation channels that a q8 product smears.
   - An f16 DiT stays mapped (`QTensor::from_model_f16_mapped`) instead of an f32 copy: 26 GB of RAM instead of 60.
+  - Optional Hive screening of prompts, references and outputs, as in the reference script
+    (`HIVE_TEXT_MODERATION_KEY` / `HIVE_VISUAL_MODERATION_KEY`). Nothing is sent without a key.
 - wgpu DiT blocks on q8_2f, q8_row and f16 weights (`gpu_wgpu/dit_w.rs`): on matrix units through Z-Image's tiled
   GEMM (`zi_mm`; q8 unpacked on the card into a scratch f16 plane) and, for 256-wide heads, the prompt graph's flash
   kernel without its causal mask; elsewhere a tiled f32 GEMM. Ideogram 4.6 f16 at 1024² on an RTX PRO 6000:
   12.7 s an image through Vulkan, 7.0 s through CUDA.
-  - Optional Hive screening of prompts, references and outputs, as in the reference script
-    (`HIVE_TEXT_MODERATION_KEY` / `HIVE_VISUAL_MODERATION_KEY`). Nothing is sent without a key.
 - `gpu::dit_blocks`: a stack of DiT blocks with the rows resident on CUDA (`lumina_blocks`).
 
 ### Fixed
