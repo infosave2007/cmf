@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.40] — 2026-12-12
+
 ### Added
 - Ideogram 4.6 dev (`docs/IDEOGRAM46.md`): text to image and editing with reference images, one `.cmf` per pipeline.
   - `cortiq imagine-pack <Ideogram-4.6-dev dir>` packs the DiT (block projections `--quant`, default q8_2f), the
