@@ -569,7 +569,8 @@ pub(crate) fn on_matrix_units() -> bool {
 }
 
 /// [`mm`] on the matrix units; false when this shape or device has none.
-/// `again`: the previous GEMM read the same `xs`, its scale and cast hold.
+/// `held`: whether a q4tp / a q8_2f GEMM before this one has left the scale
+/// and the f16 rows of these same `xs` (each codec casts into its own buffer).
 #[allow(clippy::too_many_arguments)]
 fn mm_coop(
     c: &Ctx,
@@ -578,7 +579,7 @@ fn mm_coop(
     xs: &wgpu::Buffer,
     y: &wgpu::Buffer,
     k: usize,
-    again: bool,
+    held: &mut [bool; 2],
 ) -> bool {
     let (rows, cols) = (w.rows, w.cols);
     if k < 128 || !coop_on(c) {
@@ -586,33 +587,16 @@ fn mm_coop(
     }
     match &w.w {
         W::Q4(b) => {
-            zi_cast_reuse_next(again);
+            zi_cast_reuse_next(held[0]);
             let done = encode_batch_zi_gemm(c, enc, b, xs, y, rows, cols, k);
             zi_cast_reuse_next(false);
+            held[0] |= done;
             done
         }
-        W::Q8(b) if std::env::var("CMF_D1_COOP").as_deref() != Ok("v2") => {
-            mm_q8_zi(c, enc, b, xs, y, (rows, cols), k, again).is_some()
-        }
         W::Q8(b) => {
-            let Some(p) = c.q82_mm_coop_v2_s.as_ref() else {
-                return false;
-            };
-            if cols % 32 != 0 {
-                return false;
-            }
-            let asc = Scratch::ensure(
-                &c.device,
-                &mut c.scratch.lock().unwrap().amax1,
-                4,
-                wgpu::BufferUsages::STORAGE,
-                "batch-ascale",
-            );
-            if !again && !encode_act_absmax(c, enc, xs, k * cols, &asc) {
-                return false;
-            }
-            encode_q4_tile_mm_full(c, enc, p, b, xs, y, rows, cols, k, 0.0, Some(&asc));
-            true
+            let done = mm_q8_zi(c, enc, b, xs, y, (rows, cols), k, held[1]).is_some();
+            held[1] |= done;
+            done
         }
     }
 }
@@ -629,7 +613,7 @@ fn mm_q8_zi(
     y: &wgpu::Buffer,
     (rows, cols): (usize, usize),
     k: usize,
-    again: bool,
+    held: bool,
 ) -> Option<()> {
     let p = pipes(c)?;
     let (mm, cast, _, cfg) = zi_batch_pipes(c)?;
@@ -649,7 +633,7 @@ fn mm_q8_zi(
     let scale = scratch(c, 12, 16, st);
     let plane = scratch(c, 13, rows * cols * 2, st);
     let act = scratch(c, 14, kp * cols * 2, st);
-    if !again {
+    if !held {
         if !encode_act_absmax(c, enc, xs, k * cols, &scale) {
             return None;
         }
@@ -692,7 +676,7 @@ fn mm_q8_zi(
     Some(())
 }
 
-/// y[k][rows] = x[k][cols] · Wᵀ through the batch graph's kernels; `again`
+/// y[k][rows] = x[k][cols] · Wᵀ through the batch graph's kernels; `held`
 /// as in [`mm_coop`].
 #[allow(clippy::too_many_arguments)]
 fn mm(
@@ -702,9 +686,9 @@ fn mm(
     xs: &wgpu::Buffer,
     y: &wgpu::Buffer,
     k: usize,
-    again: bool,
+    held: &mut [bool; 2],
 ) {
-    if mm_coop(c, enc, w, xs, y, k, again) {
+    if mm_coop(c, enc, w, xs, y, k, held) {
         return;
     }
     let (rows, cols) = (w.rows, w.cols);
@@ -977,7 +961,7 @@ pub(crate) fn forward(
         lap(&mut enc, "norms");
         match &l.mixer {
             SetMixer::Conv { taps, kernel, .. } => {
-                mm(c, &mut enc, &pr.mix[0], &n_b, &x_b, t, false);
+                mm(c, &mut enc, &pr.mix[0], &n_b, &x_b, t, &mut [false; 2]);
                 lap(&mut enc, "gemm");
                 let u = unif(&[hs as u32, *kernel as u32, t as u32, 0]);
                 go(
@@ -988,7 +972,7 @@ pub(crate) fn forward(
                     t as u32,
                 );
                 lap(&mut enc, "conv");
-                mm(c, &mut enc, &pr.mix[1], &a_b, &d_b, t, false);
+                mm(c, &mut enc, &pr.mix[1], &a_b, &d_b, t, &mut [false; 2]);
             }
             SetMixer::Attn {
                 q_norm,
@@ -1000,9 +984,10 @@ pub(crate) fn forward(
                 window,
                 ..
             } => {
-                mm(c, &mut enc, &pr.mix[0], &n_b, &x_b, t, false);
-                mm(c, &mut enc, &pr.mix[1], &n_b, &k_b, t, true);
-                mm(c, &mut enc, &pr.mix[2], &n_b, &v_b, t, true);
+                let mut held = [false; 2];
+                mm(c, &mut enc, &pr.mix[0], &n_b, &x_b, t, &mut held);
+                mm(c, &mut enc, &pr.mix[1], &n_b, &k_b, t, &mut held);
+                mm(c, &mut enc, &pr.mix[2], &n_b, &v_b, t, &mut held);
                 lap(&mut enc, "gemm");
                 let invf = stor(&inv_freq[..(rd / 2).max(1)]);
                 for (buf, norm, heads) in [(&x_b, q_norm, d.nh), (&k_b, k_norm, *nkv)] {
@@ -1057,7 +1042,7 @@ pub(crate) fn forward(
                     );
                 }
                 lap(&mut enc, "attention");
-                mm(c, &mut enc, &pr.mix[3], &a_b, &d_b, t, false);
+                mm(c, &mut enc, &pr.mix[3], &a_b, &d_b, t, &mut [false; 2]);
             }
         }
         lap(&mut enc, "gemm");
@@ -1065,15 +1050,16 @@ pub(crate) fn forward(
         rms(&mut enc, &h_b, l.post_norm, &n_b);
         lap(&mut enc, "norms");
         let inter = pr.ffn[0].rows;
-        mm(c, &mut enc, &pr.ffn[0], &n_b, &x_b, t, false);
-        mm(c, &mut enc, &pr.ffn[1], &n_b, &u_b, t, true);
+        let mut held = [false; 2];
+        mm(c, &mut enc, &pr.ffn[0], &n_b, &x_b, t, &mut held);
+        mm(c, &mut enc, &pr.ffn[1], &n_b, &u_b, t, &mut held);
         lap(&mut enc, "gemm");
         let n = (t * inter) as u32;
         let groups = n.div_ceil(256).min(4096);
         let u = unif(&[n, groups * 256, 0, 0]);
         go(&mut enc, &p.silu_mul.p, &bg(&p.silu_mul.l, &[&x_b, &u_b, &a_b, &u]), groups, 1);
         lap(&mut enc, "norms");
-        mm(c, &mut enc, &pr.ffn[2], &a_b, &d_b, t, false);
+        mm(c, &mut enc, &pr.ffn[2], &a_b, &d_b, t, &mut [false; 2]);
         lap(&mut enc, "gemm");
         norm_add(&mut enc, &d_b, l.ffn_out_norm);
     }
@@ -1103,7 +1089,7 @@ pub(crate) fn forward(
         nb as u32,
     );
     let lb = scratch(c, 11, nb * w.rows * 4, st);
-    mm(c, &mut enc, w, &d_b, &lb, nb, false);
+    mm(c, &mut enc, w, &d_b, &lb, nb, &mut [false; 2]);
     let mut logits = vec![0f32; nb * w.rows];
     readback2(c, enc, (&n_b, &mut out), (&lb, &mut logits)).then_some((out, logits))
 }

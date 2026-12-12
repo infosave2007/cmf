@@ -637,10 +637,10 @@ mod device_tests {
 
     /// An LFM3 stack of five layers (convolution, full attention, convolution,
     /// attention in a window of 40, full attention) with gated heads `hd` wide
-    /// over half as many key heads, projections and head in `dtype`, or the
-    /// very values of that file as f32 matrices (`decoded`): the host's q8 and
-    /// q4tp kernels round their inputs to 8 bits, the device's do not.
-    fn small_stack(name: &str, hd: usize, dtype: TensorDtype, decoded: bool) -> Pipeline {
+    /// over half as many key heads, projections and head in `dtypes` by turns,
+    /// or the very values of that file as f32 matrices (`decoded`): the host's
+    /// q8 and q4tp kernels round their inputs to 8 bits, the device's do not.
+    fn small_stack(name: &str, hd: usize, dtypes: [TensorDtype; 2], decoded: bool) -> Pipeline {
         let (nh, inter) = (2 * HIDDEN / hd, 384);
         let nkv = nh / 2;
         let kinds = ["ShortConv", "FullAttention", "ShortConv", "SlidingAttention", "FullAttention"];
@@ -674,6 +674,7 @@ mod device_tests {
         let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
         let mut tensors = Vec::new();
         let mut matrix = |tensors: &mut Vec<TensorSpec>, name: String, rows: usize, cols: usize| {
+            let dtype = dtypes[tensors.len() % 2];
             let data = match dtype {
                 TensorDtype::Q4TiledP => q4tp(&mut noise, rows, cols),
                 _ => {
@@ -735,7 +736,7 @@ mod device_tests {
         // Metal maps whole pages of the file: the stack must not end in its
         // last, partial one.
         f16(t, "filler".into(), vec![32 << 10], 0.0, 0.0);
-        let dir = std::env::temp_dir().join(format!("cortiq-set-{}-{name}-{hd}-{dtype:?}-{decoded}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cortiq-set-{}-{name}-{hd}-{dtypes:?}-{decoded}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("stack.cmf");
         CmfModel::write(&path, &header, &tensors, None, None).unwrap();
@@ -769,15 +770,11 @@ mod device_tests {
             eprintln!("no {backend} device: skipped");
             return;
         }
-        for (hd, dtype) in [
-            (128, TensorDtype::Q8_2f),
-            (64, TensorDtype::Q8_2f),
-            (128, TensorDtype::Q4TiledP),
-            (32, TensorDtype::Q4TiledP),
-        ] {
-            let stack = small_stack(backend, hd, dtype, false);
-            let twin = small_stack(backend, hd, dtype, true);
-            let (tolerance, tolerance_lp) = if half(dtype) { (1e-1, 5e-3) } else { (2e-4, 2e-5) };
+        let (q8, q4) = (TensorDtype::Q8_2f, TensorDtype::Q4TiledP);
+        for (hd, dtypes) in [(128, [q8, q8]), (64, [q8, q8]), (128, [q4, q4]), (32, [q4, q4]), (64, [q8, q4])] {
+            let stack = small_stack(backend, hd, dtypes, false);
+            let twin = small_stack(backend, hd, dtypes, true);
+            let (tolerance, tolerance_lp) = if dtypes.into_iter().any(half) { (1e-1, 5e-3) } else { (2e-4, 2e-5) };
             for (i, (t, state, ends)) in [
                 (211, 133, vec![150, 171, 211]),
                 (140, 0, vec![70, 140]),
@@ -802,9 +799,9 @@ mod device_tests {
                 lp.truncate(slots.len() * VOCAB);
                 stack.log_softmax_rows(&mut lp);
                 let off_lp = worst_row(&lp, &host_lp, VOCAB);
-                eprintln!("{backend} {dtype:?} heads of {hd}, {t} rows: worst row {off:.1e}, log-probabilities {off_lp:.1e}");
-                assert!(off < tolerance, "{backend} {dtype:?} {hd} {t}: a row is {off} off the host's");
-                assert!(off_lp < tolerance_lp, "{backend} {dtype:?} {hd} {t}: an answer is {off_lp} off the host's");
+                eprintln!("{backend} {dtypes:?} heads of {hd}, {t} rows: worst row {off:.1e}, log-probabilities {off_lp:.1e}");
+                assert!(off < tolerance, "{backend} {dtypes:?} {hd} {t}: a row is {off} off the host's");
+                assert!(off_lp < tolerance_lp, "{backend} {dtypes:?} {hd} {t}: an answer is {off_lp} off the host's");
             }
         }
     }
