@@ -22799,6 +22799,8 @@ impl Pipeline {
         task_mask: Option<&TaskMask>,
         upto: Option<usize>,
     ) -> Vec<f32> {
+        let pool = self.pool.clone();
+        let _short_jobs = pool.as_deref().map(|p| p.decode_scope());
         // In-process multi-GPU: each segment runs pinned to its card,
         // and the only thing crossing the boundary is one hidden vector
         // that never leaves this address space. Same layer split the
@@ -25211,6 +25213,7 @@ impl Pipeline {
     /// LM head: hidden → logits [vocab_size]. The dominant matvec of
     /// every decode step — row-parallel on the worker pool.
     fn lm_head_forward(&self, hidden: &[f32]) -> Vec<f32> {
+        let _short_jobs = self.pool.as_deref().map(|p| p.decode_scope());
         let _mimo_q8 = self
             .mimo_moe
             .is_on()

@@ -114,6 +114,8 @@ struct Inner {
     /// caller). Its own line: the caller polls it while workers
     /// decrement.
     remaining: Padded<AtomicUsize>,
+    /// Most workers a job may take now (`decode_scope`).
+    limit: AtomicUsize,
     /// One mailbox per worker, same order as `Pool::threads`.
     slots: Box<[Slot]>,
     shutdown: AtomicBool,
@@ -161,6 +163,17 @@ pub struct Pool {
     /// Thread handles for `unpark` (same order as `parked`).
     threads: Vec<std::thread::Thread>,
     joins: Vec<std::thread::JoinHandle<()>>,
+    /// Workers a decoded token's jobs take (`decode_scope`).
+    decode_workers: usize,
+}
+
+/// `Pool::decode_scope`: every worker is back when it drops.
+pub struct DecodeScope<'a>(&'a Pool);
+
+impl Drop for DecodeScope<'_> {
+    fn drop(&mut self) {
+        self.0.inner.limit.store(usize::MAX, Ordering::Relaxed);
+    }
 }
 
 fn spin_budget_from_env() -> usize {
@@ -208,6 +221,7 @@ impl Pool {
             desc_dev: AtomicUsize::new(0),
             desc_float_activations: AtomicBool::new(false),
             remaining: Padded(AtomicUsize::new(0)),
+            limit: AtomicUsize::new(usize::MAX),
             slots: (0..n_workers)
                 .map(|_| Slot {
                     ticket: AtomicUsize::new(0),
@@ -264,6 +278,7 @@ impl Pool {
             inner,
             threads,
             joins,
+            decode_workers: Self::decode_workers_default(n_workers),
         }
     }
 
@@ -305,19 +320,9 @@ impl Pool {
         Some(caps.iter().filter(|&&c| c * 8 >= max * 5).count())
     }
 
+    /// Apple silicon's cores by kind (performance, efficiency).
     #[cfg(target_os = "macos")]
-    fn big_cores() -> Option<usize> {
-        // Apple silicon: the P-only default measured WORSE than mixing the
-        // efficiency cores in — the grain-pulling dispatch absorbs the
-        // speed skew exactly as designed, and decode is memory-bound
-        // enough that E-cores add real serviceable work (M4, dense 3B:
-        // 4 threads 8.4 tok/s, 6-9 threads 9.6-10.7). Fall through to
-        // available_parallelism - 1; CMF_THREADS still pins by hand.
-        // The sysctl probe stays for introspection tooling.
-        if true {
-            return None;
-        }
-        #[allow(unreachable_code)]
+    fn mac_cores() -> Option<(usize, usize)> {
         unsafe extern "C" {
             fn sysctlbyname(
                 name: *const std::ffi::c_char,
@@ -327,23 +332,59 @@ impl Pool {
                 newlen: usize,
             ) -> std::ffi::c_int;
         }
-        unsafe {
-            let name = std::ffi::CString::new("hw.perflevel0.physicalcpu").ok()?;
-            let mut count: i32 = 0;
-            let mut size = std::mem::size_of::<i32>();
-            let ret = sysctlbyname(
-                name.as_ptr(),
-                &mut count as *mut i32 as *mut std::ffi::c_void,
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            );
-            if ret == 0 && count > 0 {
-                Some(count as usize)
-            } else {
-                None
-            }
+        let read = |name: &std::ffi::CStr| {
+            let (mut count, mut size) = (0i32, std::mem::size_of::<i32>());
+            // SAFETY: the buffer is one i32 and `size` says so.
+            let ret = unsafe {
+                sysctlbyname(
+                    name.as_ptr(),
+                    &mut count as *mut i32 as *mut std::ffi::c_void,
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (ret == 0 && count > 0).then_some(count as usize)
+        };
+        Some((read(c"hw.perflevel0.physicalcpu")?, read(c"hw.perflevel1.physicalcpu")?))
+    }
+
+    // Apple silicon: the P-only default measured WORSE than mixing the
+    // efficiency cores in — the grain-pulling dispatch absorbs the
+    // speed skew exactly as designed, and decode is memory-bound
+    // enough that E-cores add real serviceable work (M4, dense 3B:
+    // 4 threads 8.4 tok/s, 6-9 threads 9.6-10.7): the pool takes
+    // available_parallelism - 1, a decoded token `decode_workers_default`
+    // of them; CMF_THREADS still pins both by hand.
+    #[cfg(target_os = "macos")]
+    fn big_cores() -> Option<usize> {
+        None
+    }
+
+    /// Workers a decoded token's dispatches take, next to the caller. A token
+    /// is some 150 short jobs with a barrier after each, and a barrier waits
+    /// for the last core: on an M4 (4 + 6 cores, other programs running) the
+    /// six efficiency cores together cost a 135M model 8 threads' worth and
+    /// more (9 / 6 / 4 / 3 workers: 205 / 329 / 320 / 323 tok/s) and gave a
+    /// 2B model nothing (32.5 / 32.2 / 30.8 / 28.1). So half of them stay out;
+    /// a prompt's long jobs keep every worker. `CMF_DECODE_THREADS` sets it.
+    fn decode_workers_default(n_workers: usize) -> usize {
+        if let Some(n) = std::env::var("CMF_DECODE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            return n.clamp(1, n_workers.max(1));
         }
+        #[cfg(target_os = "macos")]
+        if !Self::threads_explicit()
+            && let Some((big, little)) = Self::mac_cores()
+        {
+            return (big + little / 2).saturating_sub(1).clamp(1, n_workers.max(1));
+        }
+        n_workers
+    }
+
+    /// Until the guard drops, jobs take `decode_workers_default` workers.
+    pub fn decode_scope(&self) -> DecodeScope<'_> {
+        self.inner.limit.store(self.decode_workers, Ordering::Relaxed);
+        DecodeScope(self)
     }
 
     #[cfg(not(any(
@@ -856,7 +897,7 @@ impl Pool {
     /// identifies itself as the capped count, which is NOT `n_workers()`.
     fn run_limited(&self, max_workers: usize, f: &(dyn Fn(usize, usize) + Sync)) {
         let nw = self.threads.len().min(max_workers);
-        if nw == self.threads.len() {
+        if nw >= self.threads.len().min(self.inner.limit.load(Ordering::Relaxed)) {
             return self.run(f);
         }
         #[cfg(target_os = "linux")]
@@ -909,7 +950,7 @@ impl Pool {
         #[cfg(target_os = "linux")]
         numa::adopt_caller();
         DISPATCHES.fetch_add(1, Ordering::Relaxed);
-        self.dispatch(f, self.threads.len());
+        self.dispatch(f, self.threads.len().min(self.inner.limit.load(Ordering::Relaxed)));
     }
 }
 
