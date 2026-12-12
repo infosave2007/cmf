@@ -27,6 +27,7 @@ use crate::pipeline::masked::SetMask;
 use crate::tokenizer::Tokenizer;
 use cortiq_core::CmfModel;
 use serde_json::{Map, Value, json};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
@@ -577,7 +578,7 @@ enum Slot {
     Position,
     /// Option token groups; `bucket` names the calibration temperature of
     /// an untyped question.
-    Codes { groups: Vec<Vec<u32>>, bucket: Option<String> },
+    Codes { groups: Arc<Vec<Vec<u32>>>, bucket: Option<String> },
 }
 
 fn bucket(kind: &str, k: usize) -> String {
@@ -591,9 +592,20 @@ fn bucket(kind: &str, k: usize) -> String {
     }
 }
 
+/// The token groups of every value of a grid, or None where the tokenizer
+/// does not write one as a single token.
+type NumberIds = Option<Arc<Vec<Vec<u32>>>>;
+
+/// `number_ids` of the grids met so far. They depend on the tokenizer alone,
+/// and a box question asks for its 1000 thousandths seven times: 21 000
+/// encodings, 0.2 s a question on an M4.
+#[derive(Default)]
+struct NumberCache(Mutex<Vec<((Grid, usize), NumberIds)>>);
+
 struct Proto<'a> {
     t: Tok<'a>,
     spec: &'a D1Spec,
+    numbers: &'a NumberCache,
 }
 
 impl Proto<'_> {
@@ -626,7 +638,22 @@ impl Proto<'_> {
 
     /// Each grid value times `scale` as one token, plain and after a space
     /// (`prompt.number_ids`); None when the tokenizer cannot write one so.
-    fn number_ids(&self, grid: &Grid, scale: usize) -> Option<Vec<Vec<u32>>> {
+    fn number_ids(&self, grid: &Grid, scale: usize) -> NumberIds {
+        let key = (*grid, scale);
+        let mut seen = self.numbers.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ids)) = seen.iter().find(|(k, _)| *k == key) {
+            return ids.clone();
+        }
+        let ids = self.encode_numbers(grid, scale).map(Arc::new);
+        // A caller's own ranges are unbounded in number; keep the last few.
+        if seen.len() >= 64 {
+            seen.remove(0);
+        }
+        seen.push((key, ids.clone()));
+        ids
+    }
+
+    fn encode_numbers(&self, grid: &Grid, scale: usize) -> Option<Vec<Vec<u32>>> {
         let mut groups = Vec::new();
         for value in grid.values() {
             let x = value * scale as f64;
@@ -664,7 +691,7 @@ impl Proto<'_> {
             let keys: Vec<String> = (0..labels.len()).map(|i| i.to_string()).collect();
             self.choice_groups(&keys)?
         };
-        Ok(Slot::Codes { groups, bucket: None })
+        Ok(Slot::Codes { groups: Arc::new(groups), bucket: None })
     }
 
     fn uses_numbers(&self, grid: &Grid, scale: usize) -> bool {
@@ -682,7 +709,7 @@ impl Proto<'_> {
 
     fn box_slots(&self) -> Result<Vec<Slot>, String> {
         let (grid, scale) = self.edge_grid();
-        let mut out = vec![Slot::Codes { groups: self.yes_no()?, bucket: None }];
+        let mut out = vec![Slot::Codes { groups: Arc::new(self.yes_no()?), bucket: None }];
         for _ in EDGES {
             out.push(self.grid_slot(&grid, scale)?);
         }
@@ -700,18 +727,18 @@ impl Proto<'_> {
                 (0..blocks).flat_map(|_| one.clone()).collect()
             }
             Question::Choice { criteria, multiple: true, .. } => {
-                let yn = self.yes_no()?;
+                let yn = Arc::new(self.yes_no()?);
                 criteria.iter().map(|_| Slot::Codes { groups: yn.clone(), bucket: None }).collect()
             }
-            Question::Noul { .. } => vec![Slot::Codes { groups: self.yes_no()?, bucket: Some(bucket("noul", 2)) }],
+            Question::Noul { .. } => vec![Slot::Codes { groups: Arc::new(self.yes_no()?), bucket: Some(bucket("noul", 2)) }],
             Question::Score { levels, .. } => vec![Slot::Codes {
-                groups: self.score_groups(levels.len())?,
+                groups: Arc::new(self.score_groups(levels.len())?),
                 bucket: Some(bucket("score", levels.len())),
             }],
             Question::Choice { criteria, .. } => {
                 let labels: Vec<String> = criteria.iter().map(|(k, _)| k.clone()).collect();
                 vec![Slot::Codes {
-                    groups: self.choice_groups(&labels)?,
+                    groups: Arc::new(self.choice_groups(&labels)?),
                     bucket: Some(bucket("choice", labels.len())),
                 }]
             }
@@ -1206,6 +1233,7 @@ pub struct Request {
 /// A d1 engine over a loaded pipeline.
 pub struct D1 {
     spec: D1Spec,
+    numbers: NumberCache,
 }
 
 /// A probability readout of one question.
@@ -1232,12 +1260,29 @@ fn log_softmax(x: &[f64]) -> Vec<f64> {
 
 impl D1 {
     pub fn from_model(model: &CmfModel) -> Result<Self, String> {
-        Ok(Self { spec: D1Spec::from_model(model)? })
+        Ok(Self { spec: D1Spec::from_model(model)?, numbers: NumberCache::default() })
+    }
+
+    /// The engine of an open file, kept for the next request: a server asks
+    /// for it every time, and the grids' token groups need encoding once.
+    pub fn shared(model: &CmfModel) -> Result<Arc<Self>, String> {
+        static LAST: OnceLock<Mutex<Option<(u64, Arc<D1>)>>> = OnceLock::new();
+        let mut last = LAST.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((uid, d1)) = last.as_ref() {
+            if *uid == model.uid() {
+                return Ok(d1.clone());
+            }
+        }
+        let d1 = Arc::new(Self::from_model(model)?);
+        *last = Some((model.uid(), d1.clone()));
+        Ok(d1)
     }
 
     /// `system_one`: `{"answers": {name: answer}, "usage": {...}}`.
     pub fn system_one(&self, pipeline: &Pipeline, req: &Request) -> Result<Value, String> {
-        let p = Proto { t: Tok::new(&pipeline.tokenizer), spec: &self.spec };
+        let p = Proto { t: Tok::new(&pipeline.tokenizer), spec: &self.spec, numbers: &self.numbers };
+        let t_req = std::time::Instant::now();
+        let mut t_text = 0f64;
         let mut questions = Vec::new();
         for (name, q) in &req.questions {
             let q = parse_question(q, self.spec.prompt).map_err(|e| format!("question {name:?}: {e}"))?;
@@ -1262,12 +1307,30 @@ impl D1 {
         let mut media_rows: Vec<f32> = Vec::new();
         if !req.images.is_empty() {
             let model = pipeline.model.as_ref().ok_or("d1 media need a file-backed pipeline")?;
+            let t0 = std::time::Instant::now();
             let tower = crate::lfm3_vl::Lfm3VlTower::from_model(model, crate::pool::Pool::from_env())?;
+            let t_load = t0.elapsed().as_secs_f64();
             for src in &req.images {
+                let t0 = std::time::Instant::now();
                 let frame = crate::media::decode_rgb(&crate::media::load_image_bytes(src)?)?;
+                let t_dec = t0.elapsed().as_secs_f64();
                 let frame = cap_pixels(&frame, self.spec.vision_max_pixels);
                 let input = crate::lfm3_vl::prepare_image(&frame, &tower.cfg, None)?;
+                let t_prep = t0.elapsed().as_secs_f64();
                 media_rows.extend(tower.forward(&input)?);
+                if crate::lfm3_vl::prof_on() {
+                    eprintln!(
+                        "d1: picture {}x{} -> {}x{}: weights {:.1} ms, decode {:.1} ms, resize + patches {:.1} ms, tower {:.1} ms",
+                        frame.width,
+                        frame.height,
+                        input.resized.1,
+                        input.resized.0,
+                        t_load * 1e3,
+                        t_dec * 1e3,
+                        (t_prep - t_dec) * 1e3,
+                        (t0.elapsed().as_secs_f64() - t_prep) * 1e3
+                    );
+                }
                 markup.push_str("<|vision_start|>");
                 markup.push_str(&"<|image|>".repeat(input.tokens()));
                 markup.push_str("<|vision_end|>");
@@ -1289,6 +1352,7 @@ impl D1 {
                 media_rows.extend(rows);
             }
         }
+        let t_layout = std::time::Instant::now();
         let bos = pipeline
             .tokenizer
             .bos_token_id
@@ -1303,6 +1367,7 @@ impl D1 {
         let layouts: Vec<(String, Vec<isize>)> =
             questions.iter().map(|(_, q)| p.suffix_layout(q)).collect::<Result<_, _>>()?;
         let slot_kinds: Vec<Vec<Slot>> = questions.iter().map(|(_, q)| p.slots(q)).collect::<Result<_, _>>()?;
+        let t_layout = t_layout.elapsed().as_secs_f64();
         let mut probs: Vec<Option<Probs>> = (0..questions.len()).map(|_| None).collect();
         let mut read_tokens = 0usize;
         let step = self.spec.set_size.max(1);
@@ -1361,6 +1426,7 @@ impl D1 {
             let t_fwd = std::time::Instant::now();
             let (hidden, logz_all) =
                 pipeline.forward_masked_head(&rows, &SetMask { state: state_len, group: &group }, &code_at)?;
+            t_text += t_fwd.elapsed().as_secs_f64();
             if std::env::var_os("CMF_D1_DEBUG").is_some() {
                 eprintln!(
                     "d1: forward {} tokens + head over {} slots in {:.0} ms",
@@ -1445,6 +1511,14 @@ impl D1 {
                 }
             }
             answers.insert(name.clone(), self.answer(q, pr, &context(q))?);
+        }
+        if crate::lfm3_vl::prof_on() {
+            eprintln!(
+                "d1: {read_tokens} tokens: question layout {:.1} ms, text pass {:.1} ms; request {:.1} ms",
+                t_layout * 1e3,
+                t_text * 1e3,
+                t_req.elapsed().as_secs_f64() * 1e3
+            );
         }
         Ok(json!({"answers": answers, "usage": {"input_tokens": read_tokens, "output_tokens": 0}}))
     }

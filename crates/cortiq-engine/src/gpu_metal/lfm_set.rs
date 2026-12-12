@@ -19,20 +19,20 @@ use std::sync::{Arc, OnceLock};
 
 const LMSL: &str = include_str!("lfm_set_msl.metal");
 
-struct Pipes {
+pub(super) struct Pipes {
     rms: ComputePipelineState,
-    norm_add: ComputePipelineState,
+    pub(super) norm_add: ComputePipelineState,
     sconv: ComputePipelineState,
     qk_rope: ComputePipelineState,
     attn: ComputePipelineState,
     head_gate: ComputePipelineState,
-    silu_mul: ComputePipelineState,
+    pub(super) silu_mul: ComputePipelineState,
     gather: ComputePipelineState,
 }
 
 static PIPES: OnceLock<Result<Pipes, String>> = OnceLock::new();
 
-fn pipes(c: &Ctx) -> Option<&'static Pipes> {
+pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     let r = PIPES.get_or_init(|| {
         let opts = metal::CompileOptions::new();
         opts.set_language_version(metal::MTLLanguageVersion::V3_0);
@@ -71,11 +71,11 @@ fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     }
 }
 
-fn set_u32(enc: &ComputeCommandEncoderRef, slot: u64, v: u32) {
+pub(super) fn set_u32(enc: &ComputeCommandEncoderRef, slot: u64, v: u32) {
     enc.set_bytes(slot, 4, &v as *const u32 as *const c_void);
 }
 
-fn set_f32(enc: &ComputeCommandEncoderRef, slot: u64, v: f32) {
+pub(super) fn set_f32(enc: &ComputeCommandEncoderRef, slot: u64, v: f32) {
     enc.set_bytes(slot, 4, &v as *const f32 as *const c_void);
 }
 

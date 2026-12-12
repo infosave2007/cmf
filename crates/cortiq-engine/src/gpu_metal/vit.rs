@@ -21,7 +21,7 @@ use std::sync::{Mutex, OnceLock};
 
 const VMSL: &str = include_str!("vit_msl.metal");
 
-struct Pipes {
+pub(super) struct Pipes {
     ln: ComputePipelineState,
     act: ComputePipelineState,
     add: ComputePipelineState,
@@ -35,7 +35,7 @@ struct Pipes {
 
 static PIPES: OnceLock<Result<Pipes, String>> = OnceLock::new();
 
-fn pipes(c: &Ctx) -> Option<&'static Pipes> {
+pub(super) fn pipes(c: &Ctx) -> Option<&'static Pipes> {
     let r = PIPES.get_or_init(|| {
         let opts = metal::CompileOptions::new();
         opts.set_language_version(metal::MTLLanguageVersion::V3_0);
@@ -181,7 +181,7 @@ const S_WN: usize = 7;
 const S_ITEMS: usize = 8;
 const S_OUT0: usize = 9;
 
-fn layer_norm(g: &mut Prog, vp: &Pipes, src: &Buffer, w: &Buffer, b: &Buffer, dst: &Buffer, rows: usize, cols: usize, eps: f32) {
+pub(super) fn layer_norm(g: &mut Prog, vp: &Pipes, src: &Buffer, w: &Buffer, b: &Buffer, dst: &Buffer, rows: usize, cols: usize, eps: f32) {
     let enc = g.rec.enc("rows");
     enc.set_compute_pipeline_state(&vp.ln);
     enc.set_buffer(0, Some(src), 0);
@@ -192,7 +192,7 @@ fn layer_norm(g: &mut Prog, vp: &Pipes, src: &Buffer, w: &Buffer, b: &Buffer, ds
     enc.dispatch_thread_groups(MTLSize::new((rows as u64).div_ceil(4), 1, 1), MTLSize::new(128, 1, 1));
 }
 
-fn bias_act(g: &mut Prog, vp: &Pipes, y: &Buffer, b: &Buffer, rows: usize, cols: usize, ld: usize, act: u32) {
+pub(super) fn bias_act(g: &mut Prog, vp: &Pipes, y: &Buffer, b: &Buffer, rows: usize, cols: usize, ld: usize, act: u32) {
     let enc = g.rec.enc("rows");
     enc.set_compute_pipeline_state(&vp.act);
     enc.set_buffer(0, Some(y), 0);

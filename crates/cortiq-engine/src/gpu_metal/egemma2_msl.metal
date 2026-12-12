@@ -61,13 +61,20 @@ struct EgMm {
 // 32 rows × 32 features (4×4 fragments). Operand tiles are packed as dense
 // 8×8 blocks in threadgroup memory; the next tile is prefetched into
 // registers while the current one multiplies.
-template <bool NN>
+// `WT` is the weights' storage: f32, or half read straight from an f16 file
+// (`eg_mm_nt_h`) and widened as the tile is staged — the arithmetic stays f32.
+template <typename WT> struct EgW4;
+template <> struct EgW4<float> { using type = float4; };
+template <> struct EgW4<half> { using type = half4; };
+
+template <bool NN, typename WT = float>
 static inline void eg_mm_body(
-    device const float* X, device const float* W, device float* Y,
+    device const float* X, device const WT* W, device float* Y,
     device const EgMm& p,
     threadgroup float* sw, threadgroup float* sx,
     uint tid, ushort sg, ushort lane, uint2 tg)
 {
+    using W4 = typename EgW4<WT>::type;
     const uint t0 = tg.x * 64u, o0 = tg.y * 64u;
     if (t0 >= p.n || o0 >= p.m) return;
     const uint K = p.K;
@@ -76,7 +83,7 @@ static inline void eg_mm_body(
     device const float4* xp =
         (device const float4*)(X + p.x_off + (ulong)min(t0 + r, p.n - 1u) * p.ldx + kh);
     // W tile
-    device const float* wbase;
+    device const WT* wbase;
     uint wr, wc;
     if (NN) {
         wr = tid >> 2;            // k row within the tile, 0..31
@@ -96,10 +103,10 @@ static inline void eg_mm_body(
     float4 xa = xp[0], xb = xp[1], xc = xp[2], xd = xp[3];
     float4 wa, wb, wcc, wd;
     {
-        device const float4* wp = NN
-            ? (device const float4*)(wbase + (ulong)min(wr, p.wrows - 1u) * p.ldw)
-            : (device const float4*)wbase;
-        wa = wp[0]; wb = wp[1]; wcc = wp[2]; wd = wp[3];
+        device const W4* wp = NN
+            ? (device const W4*)(wbase + (ulong)min(wr, p.wrows - 1u) * p.ldw)
+            : (device const W4*)wbase;
+        wa = float4(wp[0]); wb = float4(wp[1]); wcc = float4(wp[2]); wd = float4(wp[3]);
     }
     threadgroup float4* xs = (threadgroup float4*)(sx + ((r / 8u) * 4u + kh / 8u) * 64u + (r % 8u) * 8u);
     threadgroup float4* ws = NN
@@ -115,10 +122,10 @@ static inline void eg_mm_body(
         if (k0 + 32u < K) {
             xp += 8;
             xa = xp[0]; xb = xp[1]; xc = xp[2]; xd = xp[3];
-            device const float4* wp = NN
-                ? (device const float4*)(wbase + (ulong)min(k0 + 32u + wr, p.wrows - 1u) * p.ldw)
-                : (device const float4*)(wbase + k0 + 32u);
-            wa = wp[0]; wb = wp[1]; wcc = wp[2]; wd = wp[3];
+            device const W4* wp = NN
+                ? (device const W4*)(wbase + (ulong)min(k0 + 32u + wr, p.wrows - 1u) * p.ldw)
+                : (device const W4*)(wbase + k0 + 32u);
+            wa = float4(wp[0]); wb = float4(wp[1]); wcc = float4(wp[2]); wd = float4(wp[3]);
         }
         #pragma clang loop unroll(full)
         for (ushort kb = 0; kb < 4; ++kb) {
@@ -176,6 +183,16 @@ kernel void eg_mm_nt(EG_MM_ARGS)
     const uint z = tg.z;
     device const float* W = z == 0u ? w0 : (z == 1u ? w1 : w2);
     eg_mm_body<false>(X, W, Y, items[z], sw, sx, tid, sg, lane, tg.xy);
+}
+
+// `eg_mm_nt` over half weights: bindings 1–3 are an f16 file's rows
+kernel void eg_mm_nt_h(EG_MM_ARGS)
+{
+    threadgroup float sw[2048];
+    threadgroup float sx[2048];
+    const uint z = tg.z;
+    device const half* W = (device const half*)(z == 0u ? w0 : (z == 1u ? w1 : w2));
+    eg_mm_body<false, half>(X, W, Y, items[z], sw, sx, tid, sg, lane, tg.xy);
 }
 
 kernel void eg_mm_nn(EG_MM_ARGS)

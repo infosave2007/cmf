@@ -7141,6 +7141,133 @@ pub fn lfm_set_forward(
     }
 }
 
+// ── the LFM3-VL vision tower (`lfm3_vl`) ────────────────────────────────
+
+/// The token mixer of a layer of [`Lfm3VisArgs`], every projection f16 in the
+/// file.
+pub enum Lfm3VisMixer<'a> {
+    /// `[b, c, x] = in_proj(h)`; `out_proj(c ⊙ conv(b ⊙ x))`, the depthwise
+    /// `kernel × kernel` convolution over the frame's patch grid with zero
+    /// padding, `taps` `[channel][ky][kx]`.
+    Conv { in_proj: SetW, taps: &'a [f32], out_proj: SetW },
+    /// Bidirectional GQA over a frame's patches: q and k RMS-normed per head
+    /// and rotated (lane j with j ± head_dim/2), scores scaled by
+    /// `head_dim^-½`.
+    Attn { q: SetW, k: SetW, v: SetW, o: SetW, q_norm: &'a [f32], k_norm: &'a [f32] },
+}
+
+/// A pre-norm layer: `h += mixer(rms(h))`, `h += w2(silu(w1(x)) ⊙ w3(x))`
+/// with `x = rms(h)`.
+pub struct Lfm3VisLayer<'a> {
+    pub op_norm: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub mixer: Lfm3VisMixer<'a>,
+    pub w1: SetW,
+    pub w3: SetW,
+    pub w2: SetW,
+}
+
+/// The LFM3-VL tower with its patch embedding and projector for
+/// [`lfm3_vis_encode`]. Rows are in merge-block order (`merge × merge`
+/// patches of a block are consecutive).
+pub struct Lfm3VisArgs<'a> {
+    pub model: &'a Arc<CmfModel>,
+    /// `rms(patchifier(patches))·emb_norm`
+    pub patchifier: SetW,
+    pub emb_norm: &'a [f32],
+    pub layers: Vec<Lfm3VisLayer<'a>>,
+    /// The projector: LayerNorm a row, `merge²` rows joined, `l1`, exact
+    /// GELU, `l2`.
+    pub ln_w: &'a [f32],
+    pub ln_b: &'a [f32],
+    pub l1: SetW,
+    pub l1_b: &'a [f32],
+    pub l2: SetW,
+    pub l2_b: &'a [f32],
+    pub hidden: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub kernel: usize,
+    pub merge: usize,
+    pub norm_eps: f32,
+    pub ln_eps: f32,
+    /// Frames, and the patch grid's height and width.
+    pub grid: (usize, usize, usize),
+    /// One frame's angles, `[height·width][head_dim / 2]`.
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+    pub prof: bool,
+}
+
+impl Lfm3VisArgs<'_> {
+    /// Whether the shapes are the ones the tower's equations need, so a
+    /// backend only checks its own kernels' limits.
+    pub fn consistent(&self, patches: &[f32], out: &[f32]) -> bool {
+        let (t, h, w) = self.grid;
+        let (l, n) = (h * w, t * h * w);
+        let (d, hd) = (self.hidden, self.head_dim);
+        let (qd, kvd) = (self.heads * hd, self.kv_heads * hd);
+        let is = |m: SetW, rows: usize, cols: usize| m.1 == rows && m.2 == cols;
+        let m2 = self.merge * self.merge;
+        n > 0
+            && self.merge > 0
+            && h % self.merge == 0
+            && w % self.merge == 0
+            && self.kv_heads > 0
+            && self.heads % self.kv_heads == 0
+            && self.kernel % 2 == 1
+            && patches.len() == n * self.patchifier.2
+            && out.len() == n / m2 * self.l2.1
+            && self.cos.len() == l * hd / 2
+            && self.sin.len() == l * hd / 2
+            && [self.emb_norm, self.ln_w, self.ln_b].iter().all(|v| v.len() == d)
+            && is(self.patchifier, d, self.patchifier.2)
+            && self.l1.2 == d * m2
+            && self.l1_b.len() == self.l1.1
+            && self.l2.2 == self.l1.1
+            && self.l2_b.len() == self.l2.1
+            && self.layers.iter().all(|y| {
+                y.op_norm.len() == d
+                    && y.ffn_norm.len() == d
+                    && is(y.w1, self.inter, d)
+                    && is(y.w3, self.inter, d)
+                    && is(y.w2, d, self.inter)
+                    && match &y.mixer {
+                        Lfm3VisMixer::Conv { in_proj, taps, out_proj } => {
+                            is(*in_proj, 3 * d, d) && is(*out_proj, d, d) && taps.len() == d * self.kernel * self.kernel
+                        }
+                        Lfm3VisMixer::Attn { q, k, v, o, q_norm, k_norm } => {
+                            is(*q, qd, d)
+                                && is(*k, kvd, d)
+                                && is(*v, kvd, d)
+                                && is(*o, d, qd)
+                                && q_norm.len() == hd
+                                && k_norm.len() == hd
+                        }
+                    }
+            })
+    }
+}
+
+/// The LFM3-VL tower over `patches` (`[patches, patch_dim]`) on the device,
+/// one upload and one readback: `out` (`[patches / merge², text_hidden]`)
+/// receives the projector's rows. The arithmetic is f32 (the file's f16
+/// weights widen exactly). `false` = declined; the caller runs the host path.
+#[allow(unused_variables)]
+pub fn lfm3_vis_encode(a: &Lfm3VisArgs, patches: &[f32], out: &mut [f32]) -> bool {
+    if !a.consistent(patches, out) {
+        return false;
+    }
+    match backend() {
+        #[cfg(target_os = "macos")]
+        Backend::Metal => crate::gpu_metal::lfm_vis::encode(a, patches, out),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
 /// Whole-block token-graph types re-exported from the Metal backend.
 #[cfg(target_os = "macos")]
 pub use crate::gpu_metal::{
