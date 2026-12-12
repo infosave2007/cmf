@@ -25,6 +25,15 @@ const INTER: usize = 512;
 const LAYERS: usize = 4;
 const VOCAB: usize = 97;
 
+/// `compare` parks the GPU for the whole process while the host computes the
+/// reference, so a test running beside it would lose its device: every test
+/// here holds this for its whole body.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> f32 {
@@ -216,6 +225,7 @@ fn compare(model: &Arc<CmfModel>, reference: &Arc<CmfModel>, ids: &[u32], taps: 
 
 #[test]
 fn device_chain_matches_the_host_over_mixed_codecs() {
+    let _alone = alone();
     if std::env::var_os("CMF_GPU").is_none() {
         unsafe { std::env::set_var("CMF_GPU", "1") };
     }
@@ -239,6 +249,7 @@ fn device_chain_matches_the_host_over_mixed_codecs() {
 
 #[test]
 fn every_codec_alone_matches_the_host() {
+    let _alone = alone();
     if std::env::var_os("CMF_GPU").is_none() {
         unsafe { std::env::set_var("CMF_GPU", "1") };
     }
@@ -260,6 +271,7 @@ fn every_codec_alone_matches_the_host() {
 #[test]
 fn a_real_encoder_matches_the_host() {
     let Some(path) = std::env::var_os("CMF_TE_CHECK") else { return };
+    let _alone = alone();
     let model = Arc::new(CmfModel::open(std::path::Path::new(&path)).unwrap());
     let n: usize = std::env::var("CMF_TE_CHECK_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let taps: Vec<usize> = std::env::var("CMF_TE_CHECK_TAPS")
