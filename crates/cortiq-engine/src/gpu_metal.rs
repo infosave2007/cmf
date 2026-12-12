@@ -58,6 +58,14 @@ pub mod moe_q8;
 // graph — child module, `gpu_metal/dense_f16.rs`.
 mod dense_f16;
 
+// Fused q8_2f passes of the dense token decode — child module,
+// `gpu_metal/q8_fuse.rs`.
+mod q8_fuse;
+
+// Prompt attention with the scores kept in registers (both prompt graphs) —
+// child module, `gpu_metal/attend_stream.rs`.
+mod attend_stream;
+
 // Gemma-4 (humanizer 12B) on the token graph and the chunk prefill —
 // child module, `gpu_metal/gemma4.rs`.
 #[doc(hidden)]
@@ -11361,6 +11369,15 @@ pub const ATT_SMALL: u16 = 512;
 /// (`short_split_bs`): the per-head / per-key kernels as before
 /// (`CMF_METAL_AB` letter l; `CMF_GQA_SHORT=0` outside the A/B).
 pub const ATT_SHORT_OFF: u16 = 1024;
+/// The q8_2f twins of the fused passes (`q8_fuse`): q|k|v + RoPE + append,
+/// h += O·ao, gate|up|SiLU, h += Down·act. `CMF_METAL_Q8FUSE=0` closes it.
+pub const DENSE_Q8F: u16 = 2048;
+/// The RMSNorm folded into the fused q8_2f pass that reads it (needs
+/// `DENSE_Q8F`). `CMF_METAL_NORMFOLD=0` closes it.
+pub const DENSE_NF: u16 = 4096;
+/// The decode attend in registers (`attend_stream::encode_token`).
+/// `CMF_METAL_ATT_STREAM=0` closes it.
+pub const ATT_REG: u16 = 8192;
 
 pub const MOE_PLAN_BITS: u16 = DENSE_Q8R4 | MOE_SEL | MOE_GU;
 
@@ -11394,6 +11411,17 @@ fn qkvfuse_on() -> bool {
     fuse_on() && !*OFF.get_or_init(|| std::env::var("CMF_METAL_QKVFUSE").as_deref() == Ok("0"))
 }
 
+/// The fused q8_2f passes, when this thread's plan opened them and the
+/// library compiled.
+fn q8fuse(c: &Ctx) -> Option<&'static q8_fuse::Pipes> {
+    if moe_bit(DENSE_Q8F) { q8_fuse::pipes(c) } else { None }
+}
+
+/// Whether the fused q8_2f passes take the norm in front of them too.
+fn normfold_on() -> bool {
+    MV_FAST.with(|f| f.get() & (DENSE_Q8F | DENSE_NF) == DENSE_Q8F | DENSE_NF)
+}
+
 /// Scope in which the token graph's q4tp matvecs use `q4tp_matvec_m`
 /// (and, with `DENSE_FUSE`, its fused residual / gate|up|SiLU forms).
 ///
@@ -11420,12 +11448,22 @@ impl MvFastGuard {
         MvFastGuard { prev }
     }
 
-    /// `DENSE_MV` / `DENSE_FUSE` / `DENSE_Q8R4` bits (others ignored).
+    /// `DENSE_MV` / `DENSE_FUSE` / `DENSE_Q8R4` / `DENSE_Q8F` / `DENSE_NF` bits
+    /// (and the MoE ones; others ignored).
     pub fn set_bits(bits: u16) -> MvFastGuard {
         static ENV: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
         let allowed = *ENV.get_or_init(|| {
             let off = |k: &str| std::env::var(k).as_deref() == Ok("0");
-            let mut a = DENSE_MV | DENSE_FUSE | DENSE_Q8R4 | MOE_GU | MOE_DN | MOE_SEL | ATT_BLK;
+            let mut a = DENSE_MV
+                | DENSE_FUSE
+                | DENSE_Q8R4
+                | DENSE_Q8F
+                | DENSE_NF
+                | ATT_REG
+                | MOE_GU
+                | MOE_DN
+                | MOE_SEL
+                | ATT_BLK;
             if off("CMF_METAL_MOEFAST") {
                 a &= !(MOE_GU | MOE_DN | MOE_SEL);
             }
@@ -11437,6 +11475,12 @@ impl MvFastGuard {
             }
             if off("CMF_Q8_R4") {
                 a &= !DENSE_Q8R4;
+            }
+            if off("CMF_METAL_Q8FUSE") {
+                a &= !DENSE_Q8F;
+            }
+            if off("CMF_METAL_NORMFOLD") {
+                a &= !DENSE_NF;
             }
             a
         });
@@ -11453,7 +11497,8 @@ impl Drop for MvFastGuard {
 
 /// In-process A/B of the dense decode levers (`CMF_METAL_AB=a/b`): each
 /// side is `off`, `all`, or letters from m (masked-nibble kernel), c
-/// (concurrent encoder), f (fused epilogues). Tokens alternate between the
+/// (concurrent encoder), f (fused epilogues), q (fused q8_2f passes), n
+/// (norm folded into them), t (the attend in registers). Tokens alternate between the
 /// two arms and the whole token-graph call (encode + GPU + readback) is
 /// timed per arm, so a drifting or shared GPU loads both arms alike.
 /// Returns this token's lever bits and its arm index, or None when the
@@ -11483,6 +11528,9 @@ pub fn dense_ab_arm() -> Option<(u16, usize)> {
                     'x' => SKIP_AB,
                     'k' => ATT_SMALL,
                     'l' => ATT_SHORT_OFF,
+                    'q' => DENSE_Q8F,
+                    'n' => DENSE_NF,
+                    't' => ATT_REG,
                     _ => return None,
                 };
             }
@@ -13903,7 +13951,7 @@ pub struct ChunkLayer<'a> {
     pub dash: Option<crate::gpu::GraphDash<'a>>,
     /// q8_2f input fields of the dense gate, up and down (empty = none):
     /// gate and up read n·col staged like q/k/v, down's field scales the
-    /// activation rows in place before its GEMM. Exact-GELU FFNs only.
+    /// activation rows in place before its GEMM.
     pub ffn_col: [&'a [f32]; 3],
     /// A routed-experts FFN instead of gate/up/down (Mellum2.1): `gate`,
     /// `up`, `down` then carry the FIRST expert's trio for the shape checks.
@@ -14514,13 +14562,12 @@ pub fn chunk_run_gpu(
                 None => return false,
             }
         }
-        // Dense q8_2f FFN fields: the exact-GELU branch alone stages them
-        // (the SiLU down GEMM fuses its activation into the X load), each
-        // as wide as the input it scales.
+        // Dense q8_2f FFN fields: each as wide as the input it scales. Gate
+        // and up read staged rows; down takes the separate activation pass
+        // (the fused SiLU GEMM has no input field).
         let ffn_in = [l.gate.2, l.up.2, l.down.2];
         if l.ffn_col.iter().any(|f| !f.is_empty())
-            && ((l.act != 1 && l.dash.is_none())
-                || l.moe.is_some()
+            && (l.moe.is_some()
                 || l.g4.is_some()
                 || l.ffn_col
                     .iter()
@@ -15055,13 +15102,39 @@ pub fn chunk_run_gpu(
             o1c::capture(c, enc, l.layer, false, &qrope, &prep.k_mb, &prep.v_mb, b * nh * hd, 0);
             enc.end_encoding();
         }
+        // The register attend (`attend_stream`) straight into the O panel;
+        // where it does not fit, the three score GEMMs below.
+        let streamed = {
+            let enc = cmd.new_compute_command_encoder();
+            let scale = l.g4.as_ref().map_or(1.0f32 / (hd as f32).sqrt(), |g| g.scale);
+            let at = attend_stream::Attend {
+                nh, nkv, hd, cap: prep.cap, stored: prep.st0, nb: b, scale, win: l.window,
+            };
+            let ok = q8att.is_none()
+                && attend_stream::encode(
+                    c,
+                    enc,
+                    &attend_stream::Panel { buf: &qrope, off: 0, row: hd, head: b * hd },
+                    (&prep.k_mb, &prep.v_mb),
+                    &attend_stream::Panel { buf: &attn, off: 0, row: nh * hd, head: hd },
+                    &at,
+                );
+            if ok {
+                encode_sampled_importance(c, enc, &qrope, &prep.k_mb, &prep.imp_mb, &at);
+                if let Some(gw) = l.head_gate {
+                    encode_head_gate(c, enc, &attn, &const_buf(c, gw), &n_b, nh, hd, hs, b);
+                }
+            }
+            enc.end_encoding();
+            ok
+        };
         // GEMM attention (profiled: the streaming attend was 47% of the
         // chunk): scores = Qpanel·Kᵀ·scale per KV group, causal softmax
         // rows, attention column sums, attn = P·V. Groups get their own
         // score REGIONS so same-stage dispatches of every group share
         // one encoder and may overlap; the imp and P·V passes both only
         // read the softmaxed scores and merge into one encoder too.
-        {
+        if !streamed {
             let hpk = nh / nkv.max(1);
             let ncur = prep.st0 + b;
             let m_rows = hpk * b;
@@ -21000,6 +21073,9 @@ pub struct TokenGraph {
     /// barriers only between dependent stages, so q|k|v and gate|up
     /// overlap instead of draining the GPU between them.
     conc: bool,
+    /// Layers per command buffer after the first (`set_commit_every`).
+    cb_every: usize,
+    commits: usize,
     /// True while an open layer encoder is concurrent: `bar` emits.
     in_conc: std::cell::Cell<bool>,
     /// The plan's own depth past which the single-token attend takes the
@@ -21103,6 +21179,8 @@ impl TokenGraph {
             logits_b: None,
             ids_b: None,
             conc: false,
+            cb_every: 1,
+            commits: 0,
             blk_from: None,
             blk_size: None,
             taps_b: None,
@@ -21133,6 +21211,15 @@ impl TokenGraph {
         self.blk_size = Some(size);
     }
 
+    /// Close a command buffer every `n` layers instead of every one: on a
+    /// small model (75 us a layer) the hand-over between them showed.
+    /// `CMF_METAL_CB=<n>` overrides.
+    pub fn set_commit_every(&mut self, n: usize) {
+        static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let env = *ENV.get_or_init(|| std::env::var("CMF_METAL_CB").ok()?.parse().ok());
+        self.cb_every = env.unwrap_or(n).max(1);
+    }
+
     /// `set_dense_concurrent` without the env gate (the in-process A/B).
     pub fn set_dense_concurrent_raw(&mut self, on: bool) {
         self.conc = on;
@@ -21145,6 +21232,22 @@ impl TokenGraph {
         if self.in_conc.get() {
             enc_barrier(enc);
         }
+    }
+
+    /// `t` as a projection of the fused q8_2f passes (a q8 tensor with a
+    /// column field, rows in fours), or None.
+    fn q8f(&self, t: (usize, usize, usize)) -> Option<q8_fuse::Q8> {
+        match self.proj_abs(t)? {
+            (abs, ProjKind::Q8 { row_scale, col_field: Some(col) }) if t.1 % 4 == 0 => {
+                Some(q8_fuse::Q8 { abs, rs: row_scale, col })
+            }
+            _ => None,
+        }
+    }
+
+    /// `w` as this model's RMSNorm, for a pass that folds it in.
+    fn norm<'a>(&self, w: &'a [f32]) -> q8_fuse::Norm<'a> {
+        q8_fuse::Norm { w, gemma: self.dims.gemma, eps: self.dims.eps }
     }
 
     /// A graph page is a strict address-space boundary, not merely a hint for
@@ -21679,6 +21782,13 @@ impl TokenGraph {
         if onebuf {
             return;
         }
+        if self.cb_every > 1 && self.cmd.is_some() {
+            self.commits += 1;
+            // the first one goes at once: the GPU starts on it while the rest encodes
+            if self.commits > 1 && (self.commits - 1) % self.cb_every != 0 {
+                return;
+            }
+        }
         if let Some(cmd) = self.cmd.take() {
             let t_commit = self.pager_page.as_ref().map(|_| std::time::Instant::now());
             METAL_SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -22182,6 +22292,22 @@ impl TokenGraph {
     pub fn encode_lm_head(&mut self, norm: &[f32], lm: (usize, usize, usize)) {
         WCAT.store(5, std::sync::atomic::Ordering::Relaxed);
         let cmd = self.ensure_cmd();
+        let lg_b = io_buf(self.c, 44_000_000_077 + lm.1, lm.1 * 4);
+        // The fused q8_2f head reads h itself: norm and matvec in one pass.
+        if let Some((p, w)) = q8fuse(self.c)
+            .filter(|_| normfold_on() && lm.1 % 4 == 0 && lm.2 == self.dims.hidden)
+            .and_then(|p| Some((p, self.q8f(lm)?)))
+            .filter(|_| !decode_skip('h'))
+        {
+            let enc = cmd.new_compute_command_encoder();
+            q8_fuse::enc_mv(
+                self.c, p, enc, &self.fbuf, &w, Some(self.norm(norm)), &self.h_b, &lg_b, false,
+                (lm.1, lm.2),
+            );
+            enc.end_encoding();
+            self.logits_b = Some(lg_b);
+            return;
+        }
         enc_simple(
             &cmd,
             &self.c.rmsn,
@@ -22195,7 +22321,6 @@ impl TokenGraph {
             (256, 256),
         );
         let (abs, q1t) = self.proj_abs(lm).unwrap();
-        let lg_b = io_buf(self.c, 44_000_000_077 + lm.1, lm.1 * 4);
         let enc = cmd.new_compute_command_encoder();
         if !decode_skip('h') {
             encode_proj(
@@ -22392,6 +22517,12 @@ impl TokenGraph {
             && l.mhc.is_none()
     }
 
+    /// `o_fusable` for a q8_2f O projection (`q8_fuse`; no output gate).
+    fn o_fusable_q8(&self, l: &AttnGpuLayer) -> Option<(&'static q8_fuse::Pipes, q8_fuse::Q8)> {
+        let p = q8fuse(self.c).filter(|_| l.attn_out_norm.is_none() && l.mhc.is_none())?;
+        Some((p, self.q8f(l.wo)?))
+    }
+
     /// `gain`: the per-head output gate (`[nh]` sigmoids, head width) the
     /// fused q|k|v pass computed, applied as the O projection reads `ao`.
     fn encode_o_ffn(
@@ -22405,9 +22536,15 @@ impl TokenGraph {
         // Dense decode (`fuse_on`): h += O·ao in the projection's epilogue,
         // so the norm below runs without a delta — bit-exact, one pass less.
         // Not under a Gemma-4 sandwich norm: O·ao is normed before its add.
-        let o_fused = self.o_fusable(l);
+        let o_q8 = self.o_fusable_q8(l).filter(|_| gain.is_none());
+        let o_fused = o_q8.is_some() || self.o_fusable(l);
         debug_assert!(gain.is_none() || o_fused, "a fused gate needs the fused O projection");
         if decode_skip('o') {
+        } else if let Some((p, w)) = &o_q8 {
+            note_weight_bytes(&q1t, l.wo.1, l.wo.2 / GROUP_SIZE);
+            q8_fuse::enc_mv(
+                self.c, p, enc, &self.fbuf, w, None, ao_b, &self.h_b, true, (l.wo.1, l.wo.2),
+            );
         } else if let (true, Some((g, hd))) = (o_fused, gain) {
             encode_q4tp_matvec_m_add_gain(
                 self.c,
@@ -22480,6 +22617,21 @@ impl TokenGraph {
                 self.encode_post_flint_moe_ffn(enc, l.post_norm, m, delta);
             }
         }
+    }
+
+    /// Heads the fused q|k|v + RoPE + append passes can take: plain RoPE, no
+    /// qk-norm, no output-gate split, no V norm, `rd` a multiple of 4 (row
+    /// pairs come in quads).
+    fn plain_heads(p: &AttnDeviceParams) -> bool {
+        p.dash.is_none()
+            && !p.output_gate
+            && !p.v_norm
+            && p.hd <= 256
+            && p.hd % 4 == 0
+            && p.rd % 4 == 0
+            && p.q_norm.is_none()
+            && p.k_norm.is_none()
+            && !p.late_qk_norm
     }
 
     /// Dims contract of the device-attend kernels (host-side check).
@@ -22655,8 +22807,20 @@ impl TokenGraph {
             );
             self.bar(enc);
         }
+        // The fused q8_2f q|k|v pass (`q8_fuse`), and whether it norms h itself.
+        let qkv_q8 = q8fuse(self.c)
+            .filter(|_| {
+                mirror.is_some()
+                    && Self::plain_heads(p)
+                    && p.head_gate.is_none()
+                    && l.mhc.is_none()
+                    && !decode_skip('q')
+                    && !decode_skip('p')
+            })
+            .and_then(|pp| Some((pp, self.q8f(l.wq)?, self.q8f(l.wk)?, self.q8f(l.wv)?)));
+        let norm_in = qkv_q8.is_some() && normfold_on();
         // 1. attn rmsnorm h → n
-        if !decode_skip('n') {
+        if !decode_skip('n') && !norm_in {
             disp(
                 enc,
                 &self.c.rmsn,
@@ -22669,8 +22833,8 @@ impl TokenGraph {
                 &[self.dims.eps],
                 (256, 256),
             );
+            self.bar(enc);
         }
-        self.bar(enc);
         // 2. QKV projections n → q_raw / k / v
         let q_b = io_buf(self.c, 40_000_000_003 + l.wq.1, l.wq.1 * 4);
         let k_b = io_buf(self.c, 41_000_000_019 + l.wk.1, l.wk.1 * 4);
@@ -22690,15 +22854,7 @@ impl TokenGraph {
         let qkv_fused = qkvfuse_on()
             && l.mhc.is_none()
             && mirror.is_some()
-            && p.dash.is_none()
-            && !p.output_gate
-            && !p.v_norm
-            && p.hd <= 256
-            && p.hd % 4 == 0
-            && p.rd % 4 == 0
-            && p.q_norm.is_none()
-            && p.k_norm.is_none()
-            && !p.late_qk_norm
+            && Self::plain_heads(p)
             && matches!(aq.1, ProjKind::Q4tp)
             && matches!(ak.1, ProjKind::Q4tp)
             && matches!(av.1, ProjKind::Q4tp)
@@ -22706,7 +22862,34 @@ impl TokenGraph {
             && !decode_skip('q')
             && !decode_skip('p');
         let gain_b = io_buf(self.c, 46_000_000_011 + p.nh, p.nh * 4);
-        if qkv_fused {
+        if let Some((pp, q, k, v)) = &qkv_q8 {
+            let (k_mb, v_mb, _, cap, stored) = mirror.as_ref().unwrap();
+            let inv_freq: &[f32] = if p.rd == 0 { &NO_ROPE_INV_FREQ } else { p.inv_freq };
+            note_weight_bytes(&aq.1, l.wq.1 + l.wk.1 + l.wv.1, l.wq.2 / GROUP_SIZE);
+            q8_fuse::enc_qkv(
+                self.c,
+                pp,
+                enc,
+                &self.fbuf,
+                [q, k, v],
+                norm_in.then(|| self.norm(l.attn_norm)),
+                if norm_in { &self.h_b } else { &self.n_b },
+                &qr_b,
+                (k_mb, v_mb),
+                &const_buf(self.c, inv_freq),
+                &q8_fuse::QkvDims {
+                    cols: l.wq.2,
+                    nh: p.nh,
+                    nkv: p.nkv,
+                    hd: p.hd,
+                    rd: p.rd,
+                    pos: p.position,
+                    st0: *stored,
+                    cap: *cap,
+                    rope_scale: p.rope_scale,
+                },
+            );
+        } else if qkv_fused {
             let (k_mb, v_mb, _, cap, stored) = mirror.as_ref().unwrap();
             let inv_freq: &[f32] = if p.rd == 0 { &NO_ROPE_INV_FREQ } else { p.inv_freq };
             encode_q4tp_qkv_rope(
@@ -22801,6 +22984,7 @@ impl TokenGraph {
         } else {
             p.inv_freq
         };
+        let qkv_fused = qkv_fused || qkv_q8.is_some();
         if decode_skip('p') || qkv_fused {
             // (the fused q|k|v pass rotated and appended already)
         } else if rope_app {
@@ -23055,7 +23239,32 @@ impl TokenGraph {
                     && std::env::var("CMF_GQA_BLK").is_err()
                     && std::env::var("CMF_GQA_BLKSZ").is_err()
             });
+            let in_conc = self.in_conc.get();
             let blk = skip_a
+                || (moe_bit(ATT_REG)
+                    && p.softmax_sink.is_none()
+                    && attend_stream::encode_token(
+                        self.c,
+                        enc,
+                        &qr_b,
+                        (&k_mb, &v_mb, kv_off),
+                        &ao_b,
+                        &attend_stream::Attend {
+                            nh: p.nh,
+                            nkv: p.nkv,
+                            hd: p.hd,
+                            cap,
+                            stored: stored - first,
+                            nb: 1,
+                            scale: p.scale,
+                            win: None,
+                        },
+                        &move |e| {
+                            if in_conc {
+                                enc_barrier(e);
+                            }
+                        },
+                    ))
                 || short.is_some_and(|bs| {
                     encode_gqa_attend_blk_with(
                         self.c,
@@ -23218,6 +23427,28 @@ impl TokenGraph {
         self.in_conc.set(false);
         true
     }
+    /// h += delta (when present), n = rmsnorm(h, w): one `add_rmsnorm_rows` dispatch.
+    fn encode_add_norm(&self, enc: &metal::ComputeCommandEncoderRef, w: &[f32], delta: Option<&Buffer>) {
+        let pn_buf = const_buf(self.c, w);
+        enc.set_compute_pipeline_state(&self.c.addnorm);
+        enc.set_buffer(0, Some(&self.h_b), 0);
+        enc.set_buffer(1, Some(delta.unwrap_or(&self.h_b)), 0);
+        enc.set_buffer(2, Some(&pn_buf), 0);
+        enc.set_buffer(3, Some(&self.n_b), 0);
+        let n_u = self.dims.hidden as u32;
+        let g_u = self.dims.gemma as u32;
+        let hd_u = delta.is_some() as u32;
+        enc.set_bytes(4, 4, &n_u as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(5, 4, &g_u as *const u32 as *const std::ffi::c_void);
+        enc.set_bytes(
+            6,
+            4,
+            &self.dims.eps as *const f32 as *const std::ffi::c_void,
+        );
+        enc.set_bytes(7, 4, &hd_u as *const u32 as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    }
+
     /// post-norm(h) → n_b, gate/up, SiLU·mul, down, h += d — shared by
     /// the GDN layer tail and the attention suffix. When `delta` is
     /// Some, fuses `h += delta` and `n = rmsnorm(h, post_norm)` into a
@@ -23283,29 +23514,49 @@ impl TokenGraph {
             self.bar(enc);
         }
         let delta = if mhc.is_some() { None } else { delta };
+        // The fused q8_2f passes: gate|up|SiLU with the norm in front of it
+        // (when h already holds the mixer's output), then h += Down·act.
+        if let Some((p, g, u, d)) = q8fuse(self.c)
+            .filter(|_| {
+                act == 0
+                    && tail.is_none()
+                    && mhc.is_none()
+                    && gate.1 == up.1
+                    && gate.2 == up.2
+                    && !decode_skip('g')
+                    && !decode_skip('d')
+            })
+            .and_then(|p| Some((p, self.q8f(gate)?, self.q8f(up)?, self.q8f(down)?)))
+        {
+            let norm_in = normfold_on() && delta.is_none();
+            if !norm_in {
+                self.encode_add_norm(enc, post_norm, delta);
+                self.bar(enc);
+            }
+            let kind = ProjKind::Q8 { row_scale: g.rs.clone(), col_field: None };
+            note_weight_bytes(&kind, 2 * gate.1, gate.2 / GROUP_SIZE);
+            q8_fuse::enc_gu(
+                self.c,
+                p,
+                enc,
+                &self.fbuf,
+                (&g, &u),
+                norm_in.then(|| self.norm(post_norm)),
+                if norm_in { &self.h_b } else { &self.n_b },
+                &fa_b,
+                (gate.1, gate.2),
+            );
+            self.bar(enc);
+            note_weight_bytes(&kind, down.1, down.2 / GROUP_SIZE);
+            q8_fuse::enc_mv(
+                self.c, p, enc, &self.fbuf, &d, None, &fa_b, &self.h_b, true, (down.1, down.2),
+            );
+            return;
+        }
         // Fused residual-add + RMSNorm: h += delta (when present),
         // n = rmsnorm(h, post_norm). Uses add_rmsnorm_rows which
         // already handles the `hasd` flag.
-        {
-            let pn_buf = const_buf(self.c, post_norm);
-            enc.set_compute_pipeline_state(&self.c.addnorm);
-            enc.set_buffer(0, Some(&self.h_b), 0);
-            enc.set_buffer(1, Some(delta.unwrap_or(&self.h_b)), 0);
-            enc.set_buffer(2, Some(&pn_buf), 0);
-            enc.set_buffer(3, Some(&self.n_b), 0);
-            let n_u = self.dims.hidden as u32;
-            let g_u = self.dims.gemma as u32;
-            let hd_u = delta.is_some() as u32;
-            enc.set_bytes(4, 4, &n_u as *const u32 as *const std::ffi::c_void);
-            enc.set_bytes(5, 4, &g_u as *const u32 as *const std::ffi::c_void);
-            enc.set_bytes(
-                6,
-                4,
-                &self.dims.eps as *const f32 as *const std::ffi::c_void,
-            );
-            enc.set_bytes(7, 4, &hd_u as *const u32 as *const std::ffi::c_void);
-            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
-        }
+        self.encode_add_norm(enc, post_norm, delta);
         self.bar(enc);
         let (ag, au) = (self.proj_abs(gate).unwrap(), self.proj_abs(up).unwrap());
         // Dense decode (`fuse_on`): gate|up|SiLU as one dispatch into fa_b.
@@ -27080,6 +27331,55 @@ fn attn_gemm_mode() -> u8 {
     })
 }
 
+/// Attention importance of a chunk the register attend took: the softmax of
+/// each head's last eight rows, summed per position into `imp`. The evicting
+/// cache ranks by it, so a sample of the mass is enough; the full plane would
+/// cost what the register attend saves.
+fn encode_sampled_importance(
+    c: &Ctx,
+    enc: &metal::ComputeCommandEncoderRef,
+    // [nh][nb][hd], rope'd
+    q: &Buffer,
+    k_mb: &Buffer,
+    imp_mb: &Buffer,
+    a: &attend_stream::Attend,
+) {
+    const ROWS: usize = 8;
+    let n = a.stored + a.nb;
+    let first = a.nb - ROWS;
+    let hpk = a.nh / a.nkv;
+    let scores = io_buf_grow(c, 72_100_000_093 + a.nh, a.nh * ROWS * n * 4);
+    let words = |at: u64, w: &[u32]| {
+        for (i, v) in w.iter().enumerate() {
+            enc.set_bytes(at + i as u64, 4, v as *const u32 as *const std::ffi::c_void);
+        }
+    };
+    enc.set_compute_pipeline_state(&kv_mm(c, 0, a.hd, 2));
+    for h in 0..a.nh {
+        enc.set_buffer(0, Some(k_mb), (h / hpk * a.cap * a.hd * kv_elem()) as u64);
+        enc.set_buffer(1, Some(q), ((h * a.nb + first) * a.hd * 4) as u64);
+        enc.set_buffer(2, Some(&scores), (h * ROWS * n * 4) as u64);
+        words(3, &[a.hd as u32, n as u32, ROWS as u32]);
+        enc.set_bytes(6, 4, &a.scale as *const f32 as *const std::ffi::c_void);
+        enc.dispatch_thread_groups(
+            MTLSize::new(1, (n as u64).div_ceil(64), 1),
+            MTLSize::new(128, 1, 1),
+        );
+    }
+    let rows = a.nh * ROWS;
+    enc.set_compute_pipeline_state(if a.win.is_some() { &c.csmaxw } else { &c.csmax });
+    enc.set_buffer(0, Some(&scores), 0);
+    words(1, &[n as u32, (a.stored + first) as u32, ROWS as u32, rows as u32]);
+    if let Some(w) = a.win {
+        words(5, &[w.min(u32::MAX as usize) as u32]);
+    }
+    enc.dispatch_thread_groups(MTLSize::new((rows as u64).div_ceil(8), 1, 1), MTLSize::new(256, 1, 1));
+    enc.set_compute_pipeline_state(&c.impcol);
+    enc.set_buffer(1, Some(imp_mb), 0);
+    words(2, &[n as u32, rows as u32]);
+    enc.dispatch_threads(MTLSize::new(n as u64, 32, 1), MTLSize::new(64, 4, 1));
+}
+
 /// The bytes of scores one pass of the GEMM attend may hold (`CMF_ATTN_GEMM_MB`, default 64).
 fn attn_gemm_bytes() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
@@ -27119,6 +27419,19 @@ fn encode_attend_gemm(
     win: Option<usize>,
 ) -> bool {
     let mode = attn_gemm_mode();
+    // Scores in registers where the heads fit (`attend_stream`).
+    if mode == 1
+        && attend_stream::encode(
+            c,
+            enc,
+            &attend_stream::Panel { buf: q, off: 0, row: nh * hd, head: hd },
+            (k_mb, v_mb),
+            &attend_stream::Panel { buf: ao, off: 0, row: nh * hd, head: hd },
+            &attend_stream::Attend { nh, nkv, hd, cap, stored, nb, scale, win },
+        )
+    {
+        return true;
+    }
     if mode == 0 || nkv == 0 || nh % nkv != 0 || hd % 32 != 0 || hd > 256 || nb < 32 {
         return false;
     }
