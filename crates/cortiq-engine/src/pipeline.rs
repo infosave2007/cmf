@@ -13367,6 +13367,10 @@ impl Pipeline {
                 self.nll_check_graph("calibration prefill", pos)?;
                 pos = end;
             }
+            if crate::gptq_capture::capturing() {
+                let layers = &self.kv_cache.layers;
+                crate::gptq_capture::close_values(|l| layers.get(l).map(|c| c.attention_mass()));
+            }
             Ok(())
         })();
         self.nll_end();

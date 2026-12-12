@@ -240,6 +240,12 @@ impl crate::dory::LayerRows for GroupRows<'_> {
 }
 
 impl LayerKvCache {
+    /// Attention each stored position has received, summed over heads and
+    /// queries (empty where the attend ran on a device that keeps it).
+    pub fn attention_mass(&self) -> &[f32] {
+        &self.imp
+    }
+
     pub(crate) fn o1_set_q_stride(&mut self, stride: usize) {
         self.o1_q_stride = stride.max(1);
     }
