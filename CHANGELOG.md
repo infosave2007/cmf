@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- The LFM3-VL vision tower (LFM3-VL, LFM3-Omni, d1) runs on the device in one pass: one upload of the patches, the
+  patch embedding, every layer and the projector on the card, one readback of the text rows
+  (`gpu::lfm3_vis_encode`; Metal, wgpu, CUDA). Before, only the attention went to the device, one layer at a time.
+  - The f16 weights are read as stored: bound in place from the mapped file on Metal, uploaded once on wgpu and
+    CUDA. They are no longer widened to f32 in RAM for every request.
+  - Every product takes f32 activations. On d1-2B no value of a text row moves by more than 5e-5 of the row's
+    largest against the f32 host tower at 880 patches, 2e-4 at 4320, on all three backends.
+  - wgpu and CUDA read 16 keys at a time for 32 queries in the tower's attention. The wgpu tower on an Apple M4 spent
+    375 ms in the one-query kernel and spends 25 ms in this one.
+  - `CMF_LFM3_VL_DEVICE=0` keeps the tower on the host, where a shape outside the kernels also lands.
+- d1 keeps the token groups of its number grids between requests (`D1::shared`). Two `box` questions encoded the
+  numbers 0–999 again on every request, ~420 ms on an M4.
+- d1-2B through `cortiq serve`, one 640×360 picture, two `choice` and two `box` questions (580 tokens), median of 30
+  requests after warm-up:
+  - Apple M4 (Metal): q8_2f 1692 → 1021 ms, q4tp 1617 → 964 ms. The tower takes 302 → 143 ms of it.
+  - NVIDIA A100, CUDA: q8_2f 104 ms, q4tp 100 ms, the tower 33 ms. Vulkan: 342 and 281 ms, the tower 58 ms. With the
+    tower on that machine's CPU (12 threads) it alone takes 3.4 s.
+
+### Added
+- `CMF_LFM3_VL_PROF=1`: wall time of the picture path's stages (weights, decode, resize, tower, text pass) on stderr.
+
 ## [0.9.40] — 2026-12-12
 
 ### Added
