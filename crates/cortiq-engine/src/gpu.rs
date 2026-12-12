@@ -1892,6 +1892,20 @@ pub fn batched_attend_tiled() -> bool {
     }
 }
 
+/// A prompt chunk of this head shape attends in one dispatch on the matrix
+/// units of a wgpu card (`pf_narrow`).
+pub fn batched_attend_narrow(nh: usize, nkv: usize, hd: usize) -> bool {
+    #[cfg(feature = "gpu")]
+    {
+        backend() == Backend::Wgpu && crate::gpu_wgpu::batched_attend_narrow(nh, nkv, hd)
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (nh, nkv, hd);
+        false
+    }
+}
+
 /// Prompt rows per batched-graph chunk when the CUDA backend runs the
 /// graphs (`CMF_CUDA_BATCH`), None on every other backend.
 pub fn cuda_batch_rows() -> Option<usize> {

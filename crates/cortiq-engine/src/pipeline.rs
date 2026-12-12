@@ -5612,6 +5612,19 @@ impl Pipeline {
     /// RTX 3090, 1000-token prompt: 51 tok/s at 32, 82 at 64, 95 at 128,
     /// 97 at 256; greedy output byte-identical to the 32-row chunks
     /// (every GEMM row and the k-looped recurrences are per position).
+    /// A plain dense stack whose heads attend a whole chunk in one dispatch
+    /// (`gpu_wgpu::pf_narrow`): the chunk that fills its tiles and the weight
+    /// GEMMs.
+    #[cfg(not(target_os = "macos"))]
+    fn narrow_head_batch(&self) -> Option<usize> {
+        let plain = self.sliding_layers.is_none()
+            && self.swa.is_none()
+            && self.graph_gdn_layer_count() == 0
+            && !self.weights.layers.iter().any(|lw| matches!(&lw.ffn, FfnKind::Moe(_)))
+            && crate::gpu::batched_attend_narrow(self.num_heads, self.num_kv_heads, self.head_dim);
+        plain.then_some(if self.hidden_size <= 1024 { 1024 } else { 512 })
+    }
+
     /// A dense sliding-window stack whose batched prefill attends with the
     /// query-tiled kernels (the Spark-X2.6 class on a discrete wgpu card).
     #[cfg(not(target_os = "macos"))]
@@ -5673,6 +5686,9 @@ impl Pipeline {
             // once per sub-run of whole tiles).
             if self.tiled_sliding_batch() {
                 return 512;
+            }
+            if let Some(k) = self.narrow_head_batch() {
+                return k;
             }
             // 128 is measured on the dense hybrids; MoE stacks other than
             // the two expert codecs below keep the 32 their expert-grouped
