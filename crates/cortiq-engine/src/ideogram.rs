@@ -1131,7 +1131,8 @@ impl IdeogramDit {
     /// Can this backend run the blocks? The shared whole-block entry
     /// (`gpu::dit_block`) reads q8/q8_2f/q4tp/f16 planes on CUDA, one codec
     /// per weight, so a mixed stack runs too; wgpu reads one of q4tp/q4t for
-    /// the whole stack or any mix of q8_2f/q8_row/f16; Metal reads q4tp/q4t.
+    /// the whole stack or any mix of q8_2f/q8_row/f16; Metal reads any mix
+    /// of the five.
     pub fn device_backend(&self) -> Option<String> {
         if !gpu_allowed() || self.device_off.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
@@ -1141,7 +1142,12 @@ impl IdeogramDit {
             "cuda" => self.block_dtypes()?.iter().all(|d| {
                 matches!(d, TensorDtype::Q4TiledP | TensorDtype::Q8_2f | TensorDtype::Q8Row | TensorDtype::F16)
             }),
-            "metal" => matches!(self.block_dtype()?, TensorDtype::Q4TiledP | TensorDtype::Q4Tiled),
+            "metal" => self.block_dtypes()?.iter().all(|d| {
+                matches!(
+                    d,
+                    TensorDtype::Q4TiledP | TensorDtype::Q4Tiled | TensorDtype::Q8_2f | TensorDtype::Q8Row | TensorDtype::F16
+                )
+            }),
             // wgpu: one q4 tile codec for the stack, or any mix of q8_2f / q8_row / f16 (`gpu_wgpu/dit_w.rs`)
             "wgpu" => {
                 let dts = self.block_dtypes()?;

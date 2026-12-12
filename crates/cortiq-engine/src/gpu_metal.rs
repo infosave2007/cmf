@@ -17301,6 +17301,72 @@ pub fn dit_attention(
     true
 }
 
+/// A projection of [`dit_block`] where it lies in the file mapping, its
+/// codec, and an int8 weight's row scales and column field on the card.
+struct DitWeight {
+    abs: usize,
+    kind: MmKind,
+    rs: Option<Buffer>,
+    col: Option<Buffer>,
+}
+
+/// One weight of a DiT block: q4tp, q4t, q8_row, q8_2f or f16 (a block may
+/// mix them). `None`: another codec or shape, or bytes past the mapped span.
+fn dit_weight(c: &Ctx, model: &Arc<CmfModel>, idx: usize, rows: usize, cols: usize, safe_len: usize) -> Option<DitWeight> {
+    use cortiq_core::TensorDtype as T;
+    type Scales = (Buffer, Option<Buffer>);
+    struct Cache(std::collections::HashMap<(u64, usize), Scales>);
+    // SAFETY: Metal buffers are shared between threads; nobody writes these.
+    unsafe impl Send for Cache {}
+    static SCALES: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let e = model.tensors.get(idx)?;
+    if e.shape != [rows, cols] {
+        return None;
+    }
+    let kind = match e.dtype {
+        T::Q4TiledP => MmKind::Q4tp,
+        T::Q4Tiled => MmKind::Q4t,
+        T::Q8Row | T::Q8_2f => MmKind::Q8,
+        T::F16 if dense_f16::pipes(c).is_some() => MmKind::F16,
+        _ => return None,
+    };
+    let need = cortiq_core::quant::expected_nbytes(e.dtype, &[rows, cols])?;
+    let abs = model.entry_abs_offset(e)?;
+    let bytes = model.entry_bytes(e);
+    if abs + need > safe_len || bytes.len() < need {
+        return None;
+    }
+    let (mut rs, mut col) = (None, None);
+    if kind == MmKind::Q8 {
+        let cache = SCALES.get_or_init(|| Mutex::new(Cache(std::collections::HashMap::new())));
+        let mut g = cache.lock().unwrap();
+        let uid = model.uid();
+        // one model at a time: another file's scales leave the card
+        g.0.retain(|k, _| k.0 == uid);
+        let (r, k) = g
+            .0
+            .entry((uid, idx))
+            .or_insert_with(|| {
+                let up = |b: &[u8]| {
+                    let v: Vec<f32> = b
+                        .chunks_exact(2)
+                        .map(|x| cortiq_core::quant::f16_to_f32(u16::from_le_bytes([x[0], x[1]])))
+                        .collect();
+                    c._device.new_buffer_with_data(
+                        v.as_ptr() as *const std::ffi::c_void,
+                        (v.len() * 4) as u64,
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                };
+                let q = rows * cols;
+                (up(&bytes[q..q + 2 * rows]), (e.dtype == T::Q8_2f).then(|| up(&bytes[q + 2 * rows..q + 2 * rows + 2 * cols])))
+            })
+            .clone();
+        (rs, col) = (Some(r), k);
+    }
+    Some(DitWeight { abs, kind, rs, col })
+}
+
 /// One whole modulated DiT block in a single command buffer: x stays
 /// device-resident through norm1·(1+s) → qkv GEMMs → qk-norm+RoPE+
 /// head pack → per-head attention → unstack → O GEMM → gated
@@ -17319,15 +17385,7 @@ pub fn dit_block(model: &Arc<CmfModel>, a: &crate::gpu::DitBlockArgs, x: &mut [f
     let Some((fbuf, safe_len)) = file_buffer(c, model) else {
         return false;
     };
-    let abs_ok = |idx: usize, rows: usize, cols: usize| -> Option<usize> {
-        let abs = model.entry_abs_offset(&model.tensors[idx])?;
-        let need = if a.q4tp {
-            cortiq_core::quant::expected_nbytes(cortiq_core::TensorDtype::Q4TiledP, &[rows, cols])?
-        } else {
-            rows * (cols / 32) * 18
-        };
-        (abs + need <= safe_len).then_some(abs)
-    };
+    let abs_ok = |idx: usize, rows: usize, cols: usize| dit_weight(c, model, idx, rows, cols, safe_len);
     let (Some(aq), Some(ak), Some(av), Some(ao)) = (
         abs_ok(a.wq, nh * hd, h),
         abs_ok(a.wk, nkv * hd, h),
@@ -17428,28 +17486,30 @@ pub fn dit_block(model: &Arc<CmfModel>, a: &crate::gpu::DitBlockArgs, x: &mut [f
         enc.dispatch_thread_groups(MTLSize::new(n as u64, 1, 1), MTLSize::new(256, 1, 1));
         enc.end_encoding();
     };
+    // q8_2f: the activations times the weight's column field, staged for
+    // the product that reads them (the encoder's dispatches run in order)
+    let xpre = [&aq, &ak, &av, &ao, &a1, &a3, &a2]
+        .iter()
+        .any(|w| w.col.is_some())
+        .then(|| get_io(30_000_000_091 + n * h.max(nh * hd).max(inter), n * h.max(nh * hd).max(inter) * 4));
     let mm = |enc: &metal::ComputeCommandEncoderRef,
-              abs: usize,
+              w: &DitWeight,
               xbuf: &Buffer,
               ybuf: &Buffer,
               rows: usize,
               cols: usize| {
-        enc.set_compute_pipeline_state(if a.q4tp { &c.q4tpmm } else { &c.q4tmm });
-        fbuf.bind(enc, 0, abs);
-        enc.set_buffer(1, Some(xbuf), 0);
-        enc.set_buffer(2, Some(ybuf), 0);
-        let (cu, ru, nbu) = (u32c(cols), u32c(rows), u32c(n));
-        enc.set_bytes(3, 4, &cu as *const u32 as *const std::ffi::c_void);
-        enc.set_bytes(4, 4, &ru as *const u32 as *const std::ffi::c_void);
-        enc.set_bytes(5, 4, &nbu as *const u32 as *const std::ffi::c_void);
-        // q4tp weight boost slot (device-resident activations: 1.0; an
-        // unbound constant reads as garbage — see enc_mul_mm)
-        let one = 1.0f32;
-        enc.set_bytes(6, 4, &one as *const f32 as *const std::ffi::c_void);
-        enc.dispatch_thread_groups(
-            MTLSize::new((n as u64).div_ceil(32), (rows as u64).div_ceil(64), 1),
-            MTLSize::new(128, 1, 1),
-        );
+        let mut x = xbuf;
+        if let (Some(col), Some(pre)) = (&w.col, &xpre) {
+            enc.set_compute_pipeline_state(&c.colscale);
+            enc.set_buffer(0, Some(xbuf), 0);
+            enc.set_buffer(1, Some(col), 0);
+            enc.set_buffer(2, Some(pre), 0);
+            let cu = u32c(cols);
+            enc.set_bytes(3, 4, &cu as *const u32 as *const std::ffi::c_void);
+            enc.dispatch_threads(MTLSize::new(cols as u64, n as u64, 1), MTLSize::new(256, 1, 1));
+            x = pre;
+        }
+        enc_mul_mm(c, enc, &fbuf, w.abs, w.rs.as_ref().unwrap_or(x), w.kind, x, ybuf, n, rows, cols);
     };
 
     // E1: attention pre-norm ·(1+s_msa)
@@ -17457,9 +17517,9 @@ pub fn dit_block(model: &Arc<CmfModel>, a: &crate::gpu::DitBlockArgs, x: &mut [f
     // E2: qkv GEMMs (independent — one encoder)
     {
         let enc = cmd.new_compute_command_encoder();
-        mm(enc, aq, &xnb, &qtok, nh * hd, h);
-        mm(enc, ak, &xnb, &ktok, nkv * hd, h);
-        mm(enc, av, &xnb, &vtok, nkv * hd, h);
+        mm(enc, &aq, &xnb, &qtok, nh * hd, h);
+        mm(enc, &ak, &xnb, &ktok, nkv * hd, h);
+        mm(enc, &av, &xnb, &vtok, nkv * hd, h);
         enc.end_encoding();
     }
     // E3: qk-norm + RoPE + head-major packs (independent). When the
@@ -17586,7 +17646,7 @@ pub fn dit_block(model: &Arc<CmfModel>, a: &crate::gpu::DitBlockArgs, x: &mut [f
     // E6: O projection
     {
         let enc = cmd.new_compute_command_encoder();
-        mm(enc, ao, &attnb, &projb, h, nh * hd);
+        mm(enc, &ao, &attnb, &projb, h, nh * hd);
         enc.end_encoding();
     }
     // E7: x += gate_msa ⊙ rms(proj)·norm2
@@ -17596,8 +17656,8 @@ pub fn dit_block(model: &Arc<CmfModel>, a: &crate::gpu::DitBlockArgs, x: &mut [f
     // E9: W1/W3 GEMMs (independent)
     {
         let enc = cmd.new_compute_command_encoder();
-        mm(enc, a1, &xnb, &gb, inter, h);
-        mm(enc, a3, &xnb, &ub, inter, h);
+        mm(enc, &a1, &xnb, &gb, inter, h);
+        mm(enc, &a3, &xnb, &ub, inter, h);
         enc.end_encoding();
     }
     // E10: silu(g)·u in place
@@ -17621,7 +17681,7 @@ pub fn dit_block(model: &Arc<CmfModel>, a: &crate::gpu::DitBlockArgs, x: &mut [f
     // E11: W2 GEMM
     {
         let enc = cmd.new_compute_command_encoder();
-        mm(enc, a2, &gb, &db, h, inter);
+        mm(enc, &a2, &gb, &db, h, inter);
         enc.end_encoding();
     }
     // E12: x += gate_mlp ⊙ rms(d)·ffn_norm2
