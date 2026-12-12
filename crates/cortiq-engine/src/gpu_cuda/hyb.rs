@@ -169,7 +169,7 @@ const OAI_M3_LIMIT: f32 = 7.0;
 
 /// An empty job (no weights, no rows).
 fn job_zero() -> HyJob {
-    HyJob { w: 0, aux0: 0, aux1: 0, y: 0, res: 0, rows: 0, kind: 0, blk0: 0, ystride: 0, xoff: 0, nr: 0, lim: 0.0, pad: [0; 3] }
+    HyJob { w: 0, aux0: 0, aux1: 0, y: 0, res: 0, rows: 0, kind: 0, blk0: 0, ystride: 0, xoff: 0, nr: 0, lim: 0.0, pad: 0, ocf: 0 }
 }
 
 /// `struct HyJob` of `hyb.cu`.
@@ -192,7 +192,10 @@ struct HyJob {
     /// A gate/up pair's clamp (Ripple's SwiGLU limit): the gate cut from
     /// above and the up branch on both sides before the product; 0 = none.
     lim: f32,
-    pad: [i32; 3],
+    pad: i32,
+    /// 0, or the next launch's column field: a gate/up pair's products go out
+    /// under it (`put_under`).
+    ocf: u64,
 }
 
 pub(super) struct HFuncs {
@@ -291,6 +294,13 @@ pub(super) struct HFuncs {
     scores: cs::CUfunction,
     values: cs::CUfunction,
     finish: cs::CUfunction,
+    /// `hy_values` and `hy_finish` in one launch.
+    values_fin: cs::CUfunction,
+    /// `hy_rmsnorm2` writing the next launch's rows under its column fields.
+    rmsnorm2f: cs::CUfunction,
+    /// `hy_mmpkt_{16_6, 16_5, 32_6}`: a decode row's matvec into the stream with
+    /// the next norm behind it (`norm_tail`).
+    mmpkt: [cs::CUfunction; 3],
     attn_out: cs::CUfunction,
     softmax_h: cs::CUfunction,
     far_insert: cs::CUfunction,
@@ -458,6 +468,9 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
         scores: func(module, "hy_scores")?,
         values: func(module, "hy_values")?,
         finish: func(module, "hy_finish")?,
+        values_fin: func(module, "hy_values_fin")?,
+        rmsnorm2f: func(module, "hy_rmsnorm2f")?,
+        mmpkt: [func(module, "hy_mmpkt_16_6")?, func(module, "hy_mmpkt_16_5")?, func(module, "hy_mmpkt_32_6")?],
         attn_out: func(module, "hy_attn_out")?,
         softmax_h: func(module, "hy_softmax_h")?,
         far_insert: func(module, "hy_far_insert")?,
@@ -531,6 +544,9 @@ struct MmaSet {
     /// `blr` (NVG) matrices of the launch, as binary tile matrices after
     /// the tile launch (see `BlrDev`).
     blr: Option<Box<BlrChain>>,
+    /// Narrow enough for its fields and the norm behind it to ride in other
+    /// launches (`fold_max`).
+    fold: bool,
 }
 
 /// A launch's rows under its jobs' column fields: each job's region of
@@ -542,6 +558,49 @@ struct Prescale {
     width: usize,
     /// (field(s) or 0, fields, columns, region at)
     ents: Vec<(u64, usize, usize, usize)>,
+    /// The regions as `struct HyFold` records, a two-field entry as two.
+    tab: Buf,
+    regions: usize,
+}
+
+/// `struct HyFold` of `hyb.cu`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HyFold {
+    cf: u64,
+    at: i32,
+    pad: i32,
+}
+
+/// `struct HyTail` of `hyb.cu`: the norm a matvec's last block adds.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HyTail {
+    h: u64,
+    w: u64,
+    fe: u64,
+    q0: u64,
+    q1: u64,
+    cnt: u64,
+    n: i32,
+    nfe: i32,
+    eps: f32,
+    gemma: i32,
+}
+
+/// The widest matrix (its shorter side) and attention output of the small path
+/// whose column fields, sums and norms ride in their neighbours' launches. A
+/// narrow model gains on an A100 (SLM4ALL-v1 q8_2f, 576 wide: 481 -> 212
+/// launches, 2.3 -> 2.0 ms a token), a wide one loses (MiniCPM5-2B q8_2f: 144
+/// tok/s apart, 135 folded). `CMF_CUDA_FOLD=0`: none, `1`: any width. The
+/// arithmetic is the same.
+fn fold_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| match std::env::var("CMF_CUDA_FOLD").as_deref() {
+        Ok("0") => 0,
+        Ok("1") => usize::MAX,
+        _ => 1024,
+    })
 }
 
 /// A `blr` (NVG) weight on the card as binary tile matrices of the q1
@@ -721,11 +780,11 @@ fn blr_chain(jobs: &[JobSpec], kind: i32) -> Res<BlrChain> {
     }
     let t = Buf::new(NMAX * tw * 4 + 64)?;
     let v_list: Vec<JobSpec> = vl.iter().map(|(m, at)| (&**m, t.ptr + (*at * 4) as u64, 0u64, tw, m.rows)).collect();
-    let v_set = mmaset_core(&v_list, 6, Some(&vx), 0.0)?;
+    let v_set = mmaset_core(&v_list, 6, Some(&vx), 0.0, 0)?;
     let mut u_sets = Vec::with_capacity(devs.len());
     for (k, (d, &(_, y, res, ystride, rows))) in devs.iter().zip(jobs).enumerate() {
         let u = &*d.u;
-        u_sets.push((mmaset_core(&[(u, y, res, ystride, rows.min(u.rows))], kind, Some(&[lat_at[k] as i32]), 0.0)?, u.cols));
+        u_sets.push((mmaset_core(&[(u, y, res, ystride, rows.min(u.rows))], kind, Some(&[lat_at[k] as i32]), 0.0, 0)?, u.cols));
     }
     let plane = || Buf::new(NMAX * tw * 2 + 64);
     let zplane = || Buf::new(NMAX * slot * din * 2 + 64);
@@ -763,6 +822,15 @@ fn mmaset_pair(m: &DevMat, p0: u64, p1: u64, pstride: usize) -> Res<MmaSet> {
     mmaset_kind(&[(m, p0, p1, pstride, m.rows)], 6 | 0x100)
 }
 
+/// A gate/up pair into the planes `p0`, `p1`, its products under the next
+/// matrix's column field `ocf` (0: as they are).
+fn mmaset_pair_under(m: &DevMat, p0: u64, p1: u64, pstride: usize, kind: i32, lim: f32, ocf: u64) -> Res<MmaSet> {
+    let t = std::time::Instant::now();
+    let r = mmaset_kind_(&[(m, p0, p1, pstride, m.rows)], kind, lim, ocf);
+    SETS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    r
+}
+
 fn mmaset_kind(list: &[JobSpec], kind: i32) -> Res<MmaSet> {
     mmaset_kind_lim(list, kind, 0.0)
 }
@@ -770,18 +838,18 @@ fn mmaset_kind(list: &[JobSpec], kind: i32) -> Res<MmaSet> {
 /// [`mmaset_kind`] whose gate/up pairs clamp at `lim` (0: none).
 fn mmaset_kind_lim(list: &[JobSpec], kind: i32, lim: f32) -> Res<MmaSet> {
     let t = std::time::Instant::now();
-    let r = mmaset_kind_(list, kind, lim);
+    let r = mmaset_kind_(list, kind, lim, 0);
     SETS_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     r
 }
 
-fn mmaset_kind_(all: &[JobSpec], kind: i32, lim: f32) -> Res<MmaSet> {
+fn mmaset_kind_(all: &[JobSpec], kind: i32, lim: f32, ocf: u64) -> Res<MmaSet> {
     // `blr` matrices run as their own chain of binary tile launches
     let blr_jobs: Vec<JobSpec> = all.iter().filter(|(m, ..)| matches!(m.kind, 11 | 12)).copied().collect();
     let list: Vec<JobSpec> = all.iter().filter(|(m, ..)| !matches!(m.kind, 11 | 12)).copied().collect();
-    let mut set = mmaset_core(&list, kind, None, lim)?;
+    let mut set = mmaset_core(&list, kind, None, lim, ocf)?;
     if !blr_jobs.is_empty() {
-        if lim > 0.0 {
+        if lim > 0.0 || ocf != 0 {
             return Err("a clamped gate/up pair over blr matrices".into());
         }
         set.blr = Some(Box::new(blr_chain(&blr_jobs, kind)?));
@@ -791,7 +859,8 @@ fn mmaset_kind_(all: &[JobSpec], kind: i32, lim: f32) -> Res<MmaSet> {
 
 /// The tile jobs of `list`; `xoffs`: each job's offset into the input
 /// planes (a blr chain's slots), else 0 (or the prescaled region).
-fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32) -> Res<MmaSet> {
+/// `ocf`: the next launch's column field, a pair's products written under it.
+fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32, ocf: u64) -> Res<MmaSet> {
     if list.iter().any(|(m, ..)| !matches!(m.kind, 1 | 2 | 3 | 5 | 6 | 9 | 10 | 15) || m.cols % 32 != 0) {
         return Err("a tensor-core job over a matrix that is not repacked (q4tp, q2tp, int8, q1 or ternary tiles)".into());
     }
@@ -810,7 +879,13 @@ fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32) -> 
                 e
             })
             .collect();
-        Some(Prescale { p0: Buf::new(NMAX * at * 2 + 64)?, p1: Buf::new(NMAX * at * 2 + 64)?, width: at, ents })
+        let mut tab = Vec::new();
+        for &(cf, fields, cols, at) in &ents {
+            for f in 0..fields.max(1) {
+                tab.push(HyFold { cf: if fields == 0 { 0 } else { cf + (f * cols * 4) as u64 }, at: (at + f * cols) as i32, pad: 0 });
+            }
+        }
+        Some(Prescale { p0: Buf::new(NMAX * at * 2 + 64)?, p1: Buf::new(NMAX * at * 2 + 64)?, width: at, ents, regions: tab.len(), tab: Buf::from_slice(&tab)? })
     } else {
         None
     };
@@ -836,7 +911,8 @@ fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32) -> 
                 xoff: pre.as_ref().map_or_else(|| xoffs.map_or(0, |x| x[i]), |p| p.ents[i].3 as i32),
                 nr: 0,
                 lim,
-                pad: [0; 3],
+                pad: 0,
+                ocf,
             });
             blk += rows.div_ceil(16).div_ceil(tb) as u32;
         }
@@ -846,6 +922,7 @@ fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32) -> 
     let b1 = bufs.pop().unwrap();
     let b0 = bufs.pop().unwrap();
     let total_rows: usize = list.iter().map(|&(_, _, _, _, r)| r).sum();
+    let fold = max_rows.min(list.iter().map(|(m, ..)| m.cols).max().unwrap_or(0)) <= fold_max();
     let kd = list
         .first()
         .and_then(|(m, ..)| kd_of(m.kind as i32))
@@ -854,7 +931,7 @@ fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32) -> 
     // us at KS 8 against 16): 5120 x 17408 49.8 / 52.7, 78.5 / 86.7;
     // 10240 x 5120 25.5 / 27.8, 48.9 / 53.2; 2048 x 2048 4.9 / 4.3, 5.9 / 5.4
     // (the all-codec loop's 16 384 came from a 3090)
-    Ok(MmaSet { bufs: [b0, b1], blocks, n: list.len() as i32, ks16: max_rows < 4096, tb1: max_rows <= 2048, tb1_n1: total_rows >= 12288, kd, pre, blr: None })
+    Ok(MmaSet { bufs: [b0, b1], blocks, n: list.len() as i32, ks16: max_rows < 4096, tb1: max_rows <= 2048, tb1_n1: total_rows >= 12288, kd, pre, blr: None, fold })
 }
 
 /// The row planes a tensor-core launch reads: two bf16 parts of each f32
@@ -872,10 +949,39 @@ impl MmaSet {
         self.blr.is_some()
     }
 
+    /// Where a producer may write this set's rows straight under its column
+    /// fields (`hy_rmsnorm2f`); then [`Self::run_under`] reads them.
+    fn folds(&self) -> Option<&Prescale> {
+        self.pre.as_ref().filter(|_| self.fold && self.n > 0 && self.blr.is_none())
+    }
+
+    /// The column field of a set of one matrix under one field: its rows may
+    /// come under it in the caller's own planes.
+    fn one_field(&self) -> Option<u64> {
+        self.folds().filter(|p| p.ents.len() == 1 && p.ents[0].1 == 1).map(|p| p.ents[0].0)
+    }
+
+    /// The set over rows already under its fields, with the next norm behind
+    /// the launch when `tail` is given (a decode row; see [`Self::tail_fn`]).
+    unsafe fn run_under(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, tail: u64) -> Res<()> {
+        unsafe { self.run_tiles(c, fx, p, cols, n, true, tail) }
+    }
+
+    /// The set's decode-row kernel with a norm behind it, when it has one.
+    fn tail_fn(&self, fx: &HFuncs) -> Option<(cs::CUfunction, usize)> {
+        if self.n == 0 || self.blr.is_some() || !self.fold || !pf_on() || decode_ks().is_some() {
+            return None;
+        }
+        if self.kd == Some(0) && ks32_on() && super::sm_count() > 0 && self.blocks[0] < super::sm_count() {
+            return Some((fx.mmpkt[2], 32));
+        }
+        self.kd.filter(|&d| d < 2 && self.ks16).map(|d| (fx.mmpkt[d], 16))
+    }
+
     /// The window's rows of x (as split planes) through every matrix.
     unsafe fn run(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize) -> Res<()> {
         if self.n > 0 {
-            unsafe { self.run_tiles(c, fx, p, cols, n)? };
+            unsafe { self.run_tiles(c, fx, p, cols, n, false, 0)? };
         }
         if let Some(ch) = &self.blr {
             unsafe { ch.run(c, fx, p, n)? };
@@ -883,7 +989,8 @@ impl MmaSet {
         Ok(())
     }
 
-    unsafe fn run_tiles(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize) -> Res<()> {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_tiles(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, under: bool, tail: u64) -> Res<()> {
         // one codec's decode row takes one tile a block at any height (A5000,
         // q4tp 5120 x 17408: 76.7 against 80.5 us; 10240 x 5120 49.3 / 56.3)
         // a narrow q4tp matrix: 32 warps a tile at any window size, so a verify
@@ -904,7 +1011,7 @@ impl MmaSet {
         };
         // the rows under the fields first, every job's region
         let (x0, x1, xs) = match &self.pre {
-            Some(pre) => {
+            Some(pre) if !under => {
                 if n > NMAX {
                     return Err(format!("a prescaled tile launch of {n} rows"));
                 }
@@ -918,9 +1025,13 @@ impl MmaSet {
                 }
                 (pre.p0.ptr, pre.p1.ptr, pre.width)
             }
-            None => (p.p0, p.p1, p.stride),
+            _ => (p.p0, p.p1, p.stride),
         };
         let (nj, xs_i, n_i, cols_i) = (self.n, xs as i32, n as i32, cols as i32);
+        if tail != 0 {
+            let (f, ks) = self.tail_fn(fx).filter(|_| n == 1).ok_or("a norm behind a launch without the kernel for it")?;
+            return unsafe { c.launch(f, (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, x0, x1, x1, xs_i, n_i, cols_i, tail)) };
+        }
         unsafe { c.launch(f, (self.blocks[tb - 1], 1), (32 * ks) as u32, 0, kargs!(self.bufs[tb - 1].ptr, nj, x0, x1, x1, xs_i, n_i, cols_i)) }
     }
 }
@@ -2827,6 +2938,29 @@ struct HLayer {
     layer_scale: Option<f32>,
     /// Hy4-flash's Engram before the attention's fold.
     engram: Option<EngL>,
+    /// The pair writes its products under `down`'s column field.
+    dn_under: bool,
+    /// A decode row's norms behind the matvecs: `post_norm` behind the output
+    /// projection, the next layer's `in_norm` behind `down` (`HyTail` records, 0: none).
+    tails: [u64; 2],
+}
+
+impl HLayer {
+    /// An attention whose output rows reach `ms_out` as `hy_finish` leaves them.
+    fn plain_out(&self, plan_prism: bool) -> bool {
+        matches!(&self.mix, Mix::Attn(a) if !plan_prism && a.hg.is_none() && a.mla.is_none() && a.dash.is_none() && a.vd >= a.hd)
+    }
+
+    /// An attention that reads nothing of its normed input but `ms_in`'s rows.
+    fn plain_in(&self, plan_prism: bool) -> bool {
+        self.plain_out(plan_prism) && matches!(&self.mix, Mix::Attn(a) if a.vres.is_none() && a.route.is_none() && !a.ogate)
+    }
+
+    /// No stream of its own, no sandwich norm, no routed experts: the stream
+    /// passes from sub-layer to sub-layer through the two matvecs alone.
+    fn plain_stream(&self) -> bool {
+        self.mhc.is_none() && self.moe.is_none() && self.attn_out.is_none() && self.ffn_out.is_none() && self.layer_scale.is_none() && self.engram.is_none()
+    }
 }
 
 /// The vocabulary head: q4tp on the tensor cores, or another codec (a q8_2f
@@ -3398,7 +3532,8 @@ impl ExpertStream {
             xoff: 0,
             nr: 0,
             lim,
-            pad: [0; 3],
+            pad: 0,
+            ocf: 0,
         };
         Ok(((job(&pm, 2 * l.inter, pm.kind as i32 | 0x100 | l.act.0, l.act.1), job(&dm, l.hidden, dm.kind as i32, 0.0)), used))
     }
@@ -3416,8 +3551,8 @@ impl ExpertStream {
             let l = &mut self.layers[l2];
             l.slot_of[e2] = None;
             let (mut mg, mut md) = l.marker;
-            mg.pad[0] = e2 as i32 + 1;
-            md.pad[0] = e2 as i32 + 1;
+            mg.pad = e2 as i32 + 1;
+            md.pad = e2 as i32 + 1;
             self.put_jobs(c, l2, e2, mg, md)?;
         }
         let t = std::time::Instant::now();
@@ -3514,7 +3649,7 @@ impl ExpertStream {
     fn register(&mut self, li: usize, gu_t: u64, dn_t: u64) -> Res<()> {
         self.drain_jobs()?;
         let l = &self.layers[li];
-        let mark = |j: HyJob, e: usize| HyJob { pad: [e as i32 + 1, 0, 0], ..j };
+        let mark = |j: HyJob, e: usize| HyJob { pad: e as i32 + 1, ..j };
         let (tg, td): (Vec<HyJob>, Vec<HyJob>) = (0..l.experts.len())
             .map(|e| match (l.fixed.get(e).copied().flatten(), l.slot_of[e]) {
                 (Some(j), _) => j,
@@ -3775,7 +3910,8 @@ pub(super) fn moe_row(
             xoff: 0,
             nr: 0,
             lim,
-            pad: [0; 3],
+            pad: 0,
+            ocf: 0,
         };
         rows.push((job(pm, 2 * sw, pm.kind as i32 | 0x100, limit), job(dm, hidden, dm.kind as i32, 0.0), weight, sw));
     }
@@ -4063,7 +4199,7 @@ unsafe fn stream_fix(c: &Ctx, fx: &HFuncs, m: &MoeL, mb: &MoeBufs, s_n: usize) -
     let missing: Vec<usize> = ga
         .iter()
         .filter(|g| g.rows > 0 && g.w == 0)
-        .map(|g| (g.pad[0] - 1) as usize)
+        .map(|g| (g.pad - 1) as usize)
         .filter(|&e| e < es.layers[*li].experts.len() && es.layers[*li].slot_of[e].is_none())
         .collect();
     if missing.len() > 1 {
@@ -4080,7 +4216,7 @@ unsafe fn stream_fix(c: &Ctx, fx: &HFuncs, m: &MoeL, mb: &MoeBufs, s_n: usize) -
         if g.rows == 0 || g.w != 0 {
             continue;
         }
-        let e = (g.pad[0] - 1) as usize;
+        let e = (g.pad - 1) as usize;
         if e >= es.layers[*li].experts.len() {
             return Err(format!("expert stream: a pick of expert {e} past the layer's"));
         }
@@ -4157,6 +4293,10 @@ pub(super) struct HPlan {
     id: u64,
     /// The call records of the attention layers (8 words each).
     ci: Buf,
+    /// The counters of the folded launches (`hy_values_fin`, `norm_tail`).
+    fold_cnt: Buf,
+    /// The norms behind the matvecs (`HLayer::tails` points into it).
+    _fold_tails: Buf,
     sig: Vec<usize>,
     consts: Vec<(usize, usize, u64)>,
     fx: Arc<HFuncs>,
@@ -5363,7 +5503,8 @@ fn build(
                     xoff: 0,
                     nr: 0,
                     lim: 0.0,
-                    pad: [0; 3],
+                    pad: 0,
+                    ocf: 0,
                 };
                 // routed experts take the card's room after the dense matrices
                 // (streamed: built into slots later, their jobs markers until then)
@@ -5995,13 +6136,15 @@ fn build(
             GraphFfn::Moe { limit, shared_limit, .. } => shared_limit.unwrap_or(*limit),
             _ => 0.0,
         };
-        let ms_gu = mmaset_kind_lim(&[(&gum, qq[0].ptr, qq[1].ptr, pstride, gum.rows)], 6 | 0x100 | [0, 0x200, 0x400, 0x1000][gelu as usize], lim)?;
+        let ms_gu_of = |ocf: u64| mmaset_pair_under(&gum, qq[0].ptr, qq[1].ptr, pstride, 6 | 0x100 | [0, 0x200, 0x400, 0x1000][gelu as usize], lim, ocf);
         // a routed FFN's shared expert goes to its own rows, mixed in after the routed ones
         let ms_dn = match (&moe, &moe_bufs) {
             (Some(_), Some(mb)) => mmaset(&[(&dm, mb.dsh.ptr, 0, hidden, hidden)])?,
             _ if l.ffn_out_norm.is_some() || l.mhc.is_some() => mmaset(&[(&dm, yo.ptr, 0, hidden, hidden)])?,
             _ => mmaset(&[(&dm, h.ptr, h.ptr, hidden, hidden)])?,
         };
+        let dn_field = ms_dn.one_field().filter(|_| prism.is_none() && moe.is_none() && !matches!(gum.kind, 11 | 12));
+        let ms_gu = ms_gu_of(dn_field.unwrap_or(0))?;
         let mut sw = |w: Option<&[f32]>, st: &mut State| -> Res<Option<Arc<Buf>>> {
             match w {
                 Some(w) => {
@@ -6076,7 +6219,7 @@ fn build(
             }
             None => None,
         };
-        out.push(HLayer { mix, gu: gum, down: dm, in_norm, post_norm, inter, gelu, lim, ms_gu, ms_dn, moe, mhc, attn_out, ffn_out, layer_scale: l.layer_scale, engram });
+        out.push(HLayer { mix, gu: gum, down: dm, in_norm, post_norm, inter, gelu, lim, ms_gu, ms_dn, moe, mhc, attn_out, ffn_out, layer_scale: l.layer_scale, engram, dn_under: dn_field.is_some(), tails: [0; 2] });
     }
     let loop_w = if loop_norm.is_empty() {
         None
@@ -6201,6 +6344,52 @@ fn build(
         None => None,
     };
     let pp = [Buf::new(NMAX * pstride * 2)?, Buf::new(NMAX * pstride * 2)?, Buf::new(NMAX * pstride * 2)?];
+    // the folded launches' counters (the tails' one, then the attention's, a row
+    // and KV group each), zero between launches, and the norms behind the matvecs
+    let fold_n = 1 + NMAX * layers.iter().map(|l| if let GraphAttn::Full { geom, .. } = &l.attn { geom.as_ref().map_or(nkv, |g| g.nkv.max(nkv)) } else { nkv }).max().unwrap_or(1);
+    let fold_cnt = Buf::from_slice(&vec![0i32; fold_n])?;
+    let mut tail_recs: Vec<HyTail> = Vec::new();
+    {
+        let pr = prism.is_some();
+        // the rows `set` reads: under its fields in its own planes, or the plan's
+        let target = |set: &MmaSet, w: u64| -> Option<HyTail> {
+            let (fe, nfe, q0, q1) = match (&set.pre, set.folds()) {
+                (_, Some(p)) => (p.tab.ptr, p.regions as i32, p.p0.ptr, p.p1.ptr),
+                (None, _) if set.blr.is_none() => (0, 0, pp[0].ptr, pp[1].ptr),
+                _ => return None,
+            };
+            Some(HyTail { h: h.ptr, w, fe, q0, q1, cnt: fold_cnt.ptr, n: hidden as i32, nfe, eps, gemma: gemma as i32 })
+        };
+        for li in 0..out.len() {
+            let l: &HLayer = &out[li];
+            if pr || !l.plain_stream() || !l.plain_out(pr) {
+                continue;
+            }
+            let Mix::Attn(a) = &l.mix else { continue };
+            let after_o = if a.ms_out.tail_fn(&fx).is_some() { target(&l.ms_gu, l.post_norm.ptr) } else { None };
+            let after_dn = match out.get(li + 1) {
+                Some(x) if (l.dn_under || l.ms_dn.pre.is_none()) && l.ms_dn.tail_fn(&fx).is_some() && x.plain_stream() && x.plain_in(pr) && !loop_norm.contains(&li) => match &x.mix {
+                    Mix::Attn(b) => target(&b.ms_in, x.in_norm.ptr),
+                    _ => None,
+                },
+                _ => None,
+            };
+            for (k, t) in [after_o, after_dn].into_iter().enumerate() {
+                if let Some(t) = t {
+                    tail_recs.push(t);
+                    out[li].tails[k] = tail_recs.len() as u64;
+                }
+            }
+        }
+    }
+    let fold_tails = Buf::from_slice(&tail_recs)?;
+    for l in &mut out {
+        for t in &mut l.tails {
+            if *t > 0 {
+                *t = fold_tails.ptr + (*t - 1) * std::mem::size_of::<HyTail>() as u64;
+            }
+        }
+    }
     static PLAN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     // every attention layer's call record (MLA's included)
     let n_attn = layers.iter().filter(|l| matches!(l.attn, GraphAttn::Full { .. } | GraphAttn::Mla { .. })).count();
@@ -6217,6 +6406,8 @@ fn build(
     Ok(HPlan {
         id: PLAN_ID.fetch_add(1, Ordering::Relaxed),
         ci: Buf::new(n_attn.max(1) * 8 * 4)?,
+        fold_cnt,
+        _fold_tails: fold_tails,
         sig,
         consts,
         fx,
@@ -7172,6 +7363,35 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
     let mut ai = 0usize;
     let mut t0 = std::time::Instant::now();
     hst(c, 11, &mut t0)?;
+    // a whole-stack decode row carries its norms behind the matvecs
+    let tails = n == 1 && SPAN.with(|s| s.get().is_none());
+    // this sub-layer's norm ran behind the launch before it
+    let mut normed = false;
+    let pr = plan.prism.is_some();
+    // the stream's norm into a set's rows: under its fields, or the planes
+    let norm_into = |set: &MmaSet, plain: bool, w: u64, xn: u64| -> Res<bool> {
+        match set.folds().filter(|_| plain && !pr) {
+            Some(p) => {
+                let (xs_i, nfe) = (p.width as i32, p.regions as i32);
+                unsafe {
+                    c.launch(fx.rmsnorm2f, (hidden.div_ceil(1024) as u32, n as u32), 256, 0, kargs!(plan.h.ptr, w, xn, hid_i, eps, gemma_i, p.p0.ptr, p.p1.ptr, xs_i, p.tab.ptr, nfe))?;
+                }
+                Ok(true)
+            }
+            None => {
+                unsafe {
+                    c.launch(fx.rmsnorm2, (hidden.div_ceil(1024) as u32, n as u32), 256, 0, kargs!(plan.h.ptr, w, xn, hid_i, eps, gemma_i, pp0, pp1, pp2, ps_i))?;
+                }
+                Ok(false)
+            }
+        }
+    };
+    let run_set = |set: &MmaSet, under: bool, p: &Planes, cols: usize| -> Res<()> {
+        match set.folds().filter(|_| under) {
+            Some(q) => unsafe { set.run_under(c, fx, &Planes { p0: q.p0.ptr, p1: q.p1.ptr, p2: q.p1.ptr, stride: q.width }, cols, n, 0) },
+            None => unsafe { set.run(c, fx, p, cols, n) },
+        }
+    };
     for (li, pl) in plan.layers.iter().enumerate() {
         if !in_span(li) {
             if matches!(&pl.mix, Mix::Attn(_)) {
@@ -7183,13 +7403,25 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
         unsafe {
             // SenseNova-Loop: the attention's input from the mHC streams
             sub_in(c, fx, plan, pl, false, n)?;
-            c.launch(
-                fx.rmsnorm2,
-                (hidden.div_ceil(1024) as u32, n as u32),
-                256,
-                0,
-                kargs!(plan.h.ptr, pl.in_norm.ptr, plan.xn.ptr, hid_i, eps, gemma_i, pp0, pp1, pp2, ps_i),
-            )?;
+        }
+        let in_under = if std::mem::take(&mut normed) {
+            true
+        } else {
+            let (set, plain) = match &pl.mix {
+                Mix::Attn(a) => (Some(&a.ms_in), a.vres.is_none() && a.mla.is_none()),
+                _ => (None, false),
+            };
+            match set {
+                Some(set) => norm_into(set, plain, pl.in_norm.ptr, plan.xn.ptr)?,
+                None => {
+                    unsafe {
+                        c.launch(fx.rmsnorm2, (hidden.div_ceil(1024) as u32, n as u32), 256, 0, kargs!(plan.h.ptr, pl.in_norm.ptr, plan.xn.ptr, hid_i, eps, gemma_i, pp0, pp1, pp2, ps_i))?;
+                    }
+                    false
+                }
+            }
+        };
+        unsafe {
             // a Prism file: the projections' input in their basis (the GDN
             // gates read the f32 rows in `xn`, untouched)
             prism_planes(c, plan, pp0, pp1, plan.pstride, hidden, n)?;
@@ -7378,8 +7610,8 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                 // Qwen3.5's gate split out of q by `hy_qk`, or Hy4-flash's projected by `ms_in`
                 let gate_p = if a.gated || a.ogate { plan.gate.ptr } else { 0 };
                 let nul16 = 0u64;
+                run_set(&a.ms_in, in_under, planes, hidden)?;
                 unsafe {
-                    a.ms_in.run(c, fx, planes, hidden, n)?;
                     if let (Some((blend, ms_v)), Some((e0, vp))) = (&a.vres, &plan.vres) {
                         let tot = (n * hidden) as u64;
                         c.launch(fx.vres, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(plan.xn.ptr, e0.ptr, *blend, n_i, hid_i, vp[0].ptr, vp[1].ptr, vp[2].ptr, ps_i))?;
@@ -7678,20 +7910,35 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                         }
                     }
                     let sinkp = a.sink.as_ref().map_or(0u64, |b| b.ptr);
-                    c.launch_3d(
-                        fx.values,
-                        (nblk, nkv as u32, n as u32),
-                        256,
-                        0,
-                        kargs!(s_p, mx_p, vp, p_p, e_p, n0_i, r0, nkv_i, rb_i, ncap_i, nbcap_i, n_i, cip, sinkp, bmp, bsh_i, mw_i),
-                    )?;
-                    c.launch(
-                        fx.finish,
-                        (nh as u32, n as u32),
-                        256,
-                        0,
-                        kargs!(p_p, e_p, gate_p, pp0, pp1, pp2, ps_i, n0_i, rb_i, nh_i, nbcap_i, cip),
-                    )?;
+                    // the output projection's column field taken in here
+                    let o_field = if pl.plain_out(pr) { a.ms_out.one_field() } else { None };
+                    let ocf = o_field.unwrap_or(0);
+                    if nh * hd <= fold_max() && far == 0 && hpk_l * hd <= 1024 {
+                        // the sums behind the last block of each row and KV group
+                        let cnt = plan.fold_cnt.ptr + 4;
+                        c.launch_3d(
+                            fx.values_fin,
+                            (nblk, nkv as u32, n as u32),
+                            256,
+                            0,
+                            kargs!(s_p, mx_p, vp, p_p, e_p, n0_i, r0, nkv_i, rb_i, ncap_i, nbcap_i, n_i, cip, sinkp, bmp, bsh_i, mw_i, cnt, gate_p, pp0, pp1, pp2, ps_i, ocf),
+                        )?;
+                    } else {
+                        c.launch_3d(
+                            fx.values,
+                            (nblk, nkv as u32, n as u32),
+                            256,
+                            0,
+                            kargs!(s_p, mx_p, vp, p_p, e_p, n0_i, r0, nkv_i, rb_i, ncap_i, nbcap_i, n_i, cip, sinkp, bmp, bsh_i, mw_i),
+                        )?;
+                        c.launch(
+                            fx.finish,
+                            (nh as u32, n as u32),
+                            256,
+                            0,
+                            kargs!(p_p, e_p, gate_p, pp0, pp1, pp2, ps_i, n0_i, rb_i, nh_i, nbcap_i, cip, ocf),
+                        )?;
+                    }
                     hst(c, 5, &mut t0)?;
                     if let Some((_, tabs, blk, _)) = &a.hg {
                         let (nullp, no_act, zero_g) = (0u64, -1i32, 0i32);
@@ -7718,7 +7965,14 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                         let opl = Planes { p0: op[0].ptr, p1: op[1].ptr, p2: op[1].ptr, stride: nh * a.vd };
                         a.ms_out.run(c, fx, &opl, nh * a.vd, n)?;
                     } else {
-                        a.ms_out.run(c, fx, planes, nh * hd, n)?;
+                        let tail = if tails { pl.tails[0] } else { 0 };
+                        if o_field.is_some() || tail != 0 {
+                            // (no field of its own: the planes are what it reads)
+                            a.ms_out.run_under(c, fx, planes, nh * hd, n, tail)?;
+                            normed = tail != 0;
+                        } else {
+                            a.ms_out.run(c, fx, planes, nh * hd, n)?;
+                        }
                     }
                     sub_out(c, fx, plan, pl, false, n)?;
                     hst(c, 6, &mut t0)?;
@@ -7731,13 +7985,7 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             // a routed FFN also wants the normed rows in f32 (the router's input)
             let xn32 = if pl.moe.is_some() { plan.xn.ptr } else { nullp };
             sub_in(c, fx, plan, pl, true, n)?;
-            c.launch(
-                fx.rmsnorm2,
-                (hidden.div_ceil(1024) as u32, n as u32),
-                256,
-                0,
-                kargs!(plan.h.ptr, pl.post_norm.ptr, xn32, hid_i, eps, gemma_i, pp0, pp1, pp2, ps_i),
-            )?;
+            let gu_under = std::mem::take(&mut normed) || norm_into(&pl.ms_gu, pl.moe.is_none(), pl.post_norm.ptr, xn32)?;
             prism_planes(c, plan, pp0, pp1, plan.pstride, hidden, n)?;
             hst(c, 0, &mut t0)?;
             if let (Some(m), Some(mb)) = (&pl.moe, &plan.moe) {
@@ -7752,13 +8000,19 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             // when it has one)
             let dense_pair = pl.moe.as_ref().is_none_or(|m| m.shared);
             if dense_pair {
-                pl.ms_gu.run(c, fx, planes, hidden, n)?;
+                run_set(&pl.ms_gu, gu_under, planes, hidden)?;
             }
             hst(c, 7, &mut t0)?;
             let mid = Planes { p0: plan.qq[0].ptr, p1: plan.qq[1].ptr, p2: plan.qq[1].ptr, stride: plan.pstride };
             if dense_pair {
                 prism_planes(c, plan, mid.p0, mid.p1, mid.stride, pl.inter, n)?;
-                pl.ms_dn.run(c, fx, &mid, pl.inter, n)?;
+                let tail = if tails && !taps.iter().any(|&(tl, _)| tl == li) { pl.tails[1] } else { 0 };
+                if pl.dn_under || tail != 0 {
+                    pl.ms_dn.run_under(c, fx, &mid, pl.inter, n, tail)?;
+                    normed = tail != 0;
+                } else {
+                    pl.ms_dn.run(c, fx, &mid, pl.inter, n)?;
+                }
             }
             // under mHC a routed FFN's mixture is the product the merge takes:
             // into a zeroed `yo` first, the stream's own rows untouched

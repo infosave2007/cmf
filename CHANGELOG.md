@@ -7,7 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `cortiq bench --core` warms the kernels and the card's clock for prompts of one chunk too, as it did for longer ones: an
+  A100 showed 100 ms to the first token of 1 024 tokens and 33 ms of 2 048.
+- `cortiq quantize-gptq`: the value projection (`self_attn.v_proj`) is calibrated by the attention each position receives.
+  The first token of a window is one sample of 2 048 and takes a large share of every head; unweighted, GPTQ moved the
+  rounding error onto it. SLM4ALL-v1 with only V in 4 bits: perplexity 19.99 → 15.94, plain rounding 16.20, q8_2f 15.96;
+  the whole q4tp file 24.77 → 19.05. `CMF_GPTQ_VALUE_MASS=0` keeps the old Hessian. A Hessian cache written before
+  still holds it. Models calibrated in the wgpu trainer's forward (the Qwen3.5 layout) are not weighed yet.
+
 ### Performance
+- Small dense Llama models on Metal, measured with SLM4ALL-v1 (135M, SmolLM2-135M's shape) q8_2f on an Apple M4 against
+  0.9.41: the first token of a 7 000-token prompt after 1.6 s instead of 8.1 s, of 2 048 tokens after 0.29 s instead of
+  1.5 s; decode 261 tok/s instead of 135 at 7 000 tokens, 429 instead of 268 at 512.
+  - A q8_2f prompt with a SiLU FFN runs on the GPU. It was read on the CPU (`CMF_METAL_Q82_CHUNK=0` keeps that).
+  - The attention of a prompt chunk and of a token keeps its softmax and sums in the registers of one simdgroup a head
+    (`gpu_metal/attend_stream.rs`, head widths 32 to 128; `CMF_METAL_ATT_STREAM=0`).
+  - A q8_2f token's q|k|v, gate|up|SiLU|down and head are fused passes with the RMSNorm folded into their column field
+    (`gpu_metal/q8_fuse.rs`; `CMF_METAL_Q8FUSE=0`, `CMF_METAL_NORMFOLD=0`).
+  - Llama stacks up to 1 024 wide keep their K/V in f16 on the card (`CMF_METAL_KV_F16=0` keeps f32) and commit a command
+    buffer every 8 layers (`CMF_METAL_CB`).
+- Prompts of models with 64- and 128-wide heads over Vulkan on NVIDIA. SLM4ALL-v1 q8_2f on an A100: the first token of a
+  2 048-token prompt after 74 ms instead of 662 ms, of 7 000 tokens after 0.30 s instead of 4.7 s.
+  - The attention of a whole chunk is one dispatch on the matrix units, for any head group up to eight and for f16 and f32
+    caches (`gpu_wgpu/pf_narrow.rs`; `CMF_PF_NARROW=0` keeps the old arms).
+  - Every matrix of a q8_2f chunk of 256 rows or more goes to the matrix units; those of fewer than 1 024 rows did not.
+  - Such a model reads 1 024 prompt rows a chunk, 512 if its hidden size is over 1 024; it was 128. MiniCPM5-2B q8_2f:
+    the first token of 4 096 tokens after 1.4 s instead of 4.5 s.
+- A decoded token of a narrow model on CUDA takes 212 launches instead of 481 (SLM4ALL-v1 q8_2f): a matrix's column field,
+  the sums of the attention and the RMSNorm after a matrix ride in the launch before them. Matrices and attention outputs
+  up to 1 024 wide; `CMF_CUDA_FOLD=0` keeps the launches, `1` folds at any width.
+- CPU on Apple silicon: attention-sized matrices of a prompt go to the matrix unit when the batch is long enough, and
+  f16 files go there at all. SLM4ALL-v1 reads 512 tokens at 2 436 tok/s instead of 1 734 (q8_2f), 2 851 instead of 1 745
+  (q4tp), 2 915 instead of 882 (f16).
+- CPU on Apple silicon: a decoded token leaves half of the efficiency cores out of its short jobs: 205 → 329 tok/s on
+  SLM4ALL-v1 with other programs running, a 2B model unchanged. `CMF_DECODE_THREADS` sets the number.
 - d1 and the LFM3-VL vision tower on Metal: the matrix products go through Metal 4's `matmul2d` (`gpu_metal/tensor_mm.rs`),
   the call that reaches the matrix units in the GPU cores of the M5. On from the M3 and macOS 26;
   `CMF_METAL_TENSOR=0` keeps the simdgroup kernels, which older devices and systems use as before.

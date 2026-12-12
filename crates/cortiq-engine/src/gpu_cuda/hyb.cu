@@ -89,6 +89,34 @@ __device__ __forceinline__ void put3(u16* __restrict__ p0, u16* __restrict__ p1,
     if (NPL > 2) p2[i] = f2bf(__fsub_rn(r1, bf2f(b)));
 }
 
+// v as the two planes the next launch reads under its column field f: the
+// bits `hy_field_planes` writes from `put3`'s, without a launch for it.
+__device__ __forceinline__ void put_under(u16* __restrict__ p0, u16* __restrict__ p1, size_t i, float v, float f)
+{
+    const u16 a = f2bf(v), b = f2bf(__fsub_rn(v, bf2f(a)));
+    const float w = __fmul_rn(__fadd_rn(__fadd_rn(0.0f, bf2f(a)), bf2f(b)), f);
+    const u16 c = f2bf(w);
+    p0[i] = c;
+    p1[i] = f2bf(__fsub_rn(w, bf2f(c)));
+}
+
+// A region of the next launch's input rows: its column field (0: the rows
+// as they are) and where it starts in a row (`HyFold` in hyb.rs).
+struct HyFold {
+    u64 cf;
+    int at, pad;
+};
+
+// The RMS norm a launch's last block adds after it (`HyTail` in hyb.rs):
+// the stream h [n] the launch completed, normed under w into the planes of
+// the next launch, once per region of fe (none: one row as it is).
+struct HyTail {
+    u64 h, w, fe, q0, q1;
+    u64 cnt;   // the launch's finished blocks, zero between launches
+    int n, nfe;
+    float eps;
+    int gemma;
+};
 
 // Job record of the small-path matvec launches (`HyJob` in hyb.rs).
 struct HyJob {
@@ -104,7 +132,8 @@ struct HyJob {
     int xoff;  // elements into the input planes this job's rows start at (a MoE slot's own input)
     int nr;    // > 0: this job's input rows (fewer than the launch's), a grouped expert's
     float lim; // a gate/up pair's clamp (Ripple's SwiGLU limit), 0 = none
-    int pad0, pad1, pad2;
+    int pad0;
+    u64 ocf;   // 0, or the next launch's column field: a pair's products go out under it
 };
 
 // Ripple's value residual: lerp(e0, xn, blend) of every row into V's input
@@ -553,13 +582,18 @@ extern "C" __global__ void hy_scores(const float* __restrict__ qg, const u16* __
     }
 }
 
-extern "C" __global__ void hy_values(const float* __restrict__ S, const float* __restrict__ Mx,
-                                     const u16* __restrict__ Vm, float* __restrict__ P, float* __restrict__ E,
-                                     int n0, int r0, int nkv, int rb, int ncap, int nbcap, int B,
-                                     const int* __restrict__ ci, const float* __restrict__ sink,
-                                     const u32* __restrict__ BM, int bshift, int mw)
+// FIN: the last block of a (row, KV group) to finish adds `hy_finish`'s sums
+// for the group's heads, counted in cnt [B][nkv] (zero between launches).
+template <bool FIN>
+__device__ __forceinline__ void values_body(const float* __restrict__ S, const float* __restrict__ Mx,
+                                            const u16* __restrict__ Vm, float* P, float* E,
+                                            int n0, int r0, int nkv, int rb, int ncap, int nbcap, int B,
+                                            const int* __restrict__ ci, const float* __restrict__ sink,
+                                            const u32* __restrict__ BM, int bshift, int mw, int* cnt,
+                                            const float* __restrict__ gate, u16* __restrict__ p0,
+                                            u16* __restrict__ p1, u16* __restrict__ p2, int pstride,
+                                            const float* __restrict__ ocf)
 {
-    PDL_PRO();
     __shared__ float sp[8][HD];
     // `extra`: a far field's block after the near ones (ci[5])
     int extra = 0;
@@ -639,6 +673,53 @@ extern "C" __global__ void hy_values(const float* __restrict__ S, const float* _
         }
         Eb[(size_t)blk * nh + g * HPK + tid] = s;
     }
+    if (FIN) {
+        __shared__ int last;
+        __syncthreads();
+        __threadfence();
+        if (tid == 0) {
+            int* c = cnt + b * nkv + g;
+            last = atomicAdd(c, 1) == nblk - 1;
+            if (last) atomicExch(c, 0);
+        }
+        __syncthreads();
+        if (!last) return;
+        __threadfence();
+        for (int o = tid; o < HPK * HD; o += blockDim.x) {
+            const int h = g * HPK + o / HD, d = o % HD;
+            float tot = 0.0f, s = 0.0f;
+            for (int q = 0; q < nblk; q++) tot = __fadd_rn(tot, Eb[(size_t)q * nh + h]);
+            for (int q = 0; q < nblk; q++) s = __fadd_rn(s, Pb[((size_t)q * nh + h) * HD + d]);
+            float a = tot > 0.0f ? __fdiv_rn(s, tot) : s;
+            if (gate) a = __fmul_rn(a, sigm(gate[((size_t)b * nh + h) * HD + d]));
+            const size_t at = (size_t)b * pstride + (size_t)h * HD + d;
+            if (ocf) put_under(p0, p1, at, a, ocf[h * HD + d]);
+            else put3(p0, p1, p2, at, a);
+        }
+    }
+}
+
+extern "C" __global__ void hy_values(const float* __restrict__ S, const float* __restrict__ Mx,
+                                     const u16* __restrict__ Vm, float* __restrict__ P, float* __restrict__ E,
+                                     int n0, int r0, int nkv, int rb, int ncap, int nbcap, int B,
+                                     const int* __restrict__ ci, const float* __restrict__ sink,
+                                     const u32* __restrict__ BM, int bshift, int mw)
+{
+    PDL_PRO();
+    values_body<false>(S, Mx, Vm, P, E, n0, r0, nkv, rb, ncap, nbcap, B, ci, sink, BM, bshift, mw, 0, 0, 0, 0, 0, 0, 0);
+}
+
+// `hy_values` and `hy_finish` in one launch (no far field's blocks).
+extern "C" __global__ void hy_values_fin(const float* __restrict__ S, const float* __restrict__ Mx,
+                                         const u16* __restrict__ Vm, float* P, float* E, int n0, int r0, int nkv,
+                                         int rb, int ncap, int nbcap, int B, const int* __restrict__ ci,
+                                         const float* __restrict__ sink, const u32* __restrict__ BM, int bshift,
+                                         int mw, int* cnt, const float* __restrict__ gate, u16* __restrict__ p0,
+                                         u16* __restrict__ p1, u16* __restrict__ p2, int pstride,
+                                         const float* __restrict__ ocf)
+{
+    PDL_PRO();
+    values_body<true>(S, Mx, Vm, P, E, n0, r0, nkv, rb, ncap, nbcap, B, ci, sink, BM, bshift, mw, cnt, gate, p0, p1, p2, pstride, ocf);
 }
 
 // ao [B][nh][HD] = sum of the blocks' partials / sum of their weights, times
@@ -646,7 +727,7 @@ extern "C" __global__ void hy_values(const float* __restrict__ S, const float* _
 extern "C" __global__ void hy_finish(const float* __restrict__ P, const float* __restrict__ E,
                                      const float* __restrict__ gate, u16* __restrict__ p0, u16* __restrict__ p1,
                                      u16* __restrict__ p2, int pstride, int n0, int rb, int nh, int nbcap,
-                                     const int* __restrict__ ci)
+                                     const int* __restrict__ ci, const float* __restrict__ ocf)
 {
     PDL_PRO();
     int extra = 0;
@@ -668,7 +749,9 @@ extern "C" __global__ void hy_finish(const float* __restrict__ P, const float* _
         for (int q = 0; q < nblk; q++) s = __fadd_rn(s, Pb[((size_t)q * nh + h) * HD + d]);
         float a = tot > 0.0f ? __fdiv_rn(s, tot) : s;
         if (gate) a = __fmul_rn(a, sigm(gate[((size_t)b * nh + h) * HD + d]));
-        put3(p0, p1, p2, (size_t)b * pstride + (size_t)h * HD + d, a);
+        const size_t at = (size_t)b * pstride + (size_t)h * HD + d;
+        if (ocf) put_under(p0, p1, at, a, ocf[h * HD + d]);
+        else put3(p0, p1, p2, at, a);
     }
 }
 
@@ -1160,7 +1243,9 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                     : __fdiv_rn(g, __fadd_rn(1.0f, expf(oai ? -1.702f * g : -g)));
                 v = __fmul_rn(act, oai ? __fadd_rn(u, 1.0f) : u);
             }
-            put3(q0, q1, q1, (size_t)j * jb.ystride + r, v);
+            const size_t at = (size_t)j * jb.ystride + r;
+            if (jb.ocf) put_under(q0, q1, at, v, ((const float*)jb.ocf)[r]);
+            else put3(q0, q1, q1, at, v);
         }
         return;
     }
@@ -1496,11 +1581,13 @@ extern "C" __global__ void hy_gdn_out32(const float* __restrict__ o, const float
 // sums the squares of the whole row j (every block the same sum, in the
 // same order) and writes its 1024 columns, f32 into `out` (when given) and
 // into the planes.
-extern "C" __global__ void hy_rmsnorm2(const float* __restrict__ x, const float* __restrict__ w,
-                                       float* __restrict__ out, int n, float eps, int gemma, u16* __restrict__ p0,
-                                       u16* __restrict__ p1, u16* __restrict__ p2, int pstride)
+// fe (nfe regions): the planes are the next launch's, written once a region
+// under its field.
+__device__ __forceinline__ void norm2_body(const float* __restrict__ x, const float* __restrict__ w,
+                                           float* __restrict__ out, int n, float eps, int gemma, u16* __restrict__ p0,
+                                           u16* __restrict__ p1, u16* __restrict__ p2, int pstride,
+                                           const HyFold* __restrict__ fe, int nfe)
 {
-    PDL_PRO();
     __shared__ float red[32];
     const int j = blockIdx.y, chunk = blockIdx.x;
     const int T = blockDim.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = T >> 5;
@@ -1523,9 +1610,90 @@ extern "C" __global__ void hy_rmsnorm2(const float* __restrict__ x, const float*
     for (int i = chunk * 1024 + tid; i < c1; i += T) {
         const float v = __fmul_rn(__fmul_rn(xr[i], inv), gemma ? 1.0f + w[i] : w[i]);
         if (out) out[(size_t)j * n + i] = v;
-        if (p0) put3(p0, p1, p2, (size_t)j * pstride + i, v);
+        if (p0 && nfe == 0) put3(p0, p1, p2, (size_t)j * pstride + i, v);
+        for (int f = 0; f < nfe; f++) {
+            const size_t at = (size_t)j * pstride + fe[f].at + i;
+            if (fe[f].cf) put_under(p0, p1, at, v, ((const float*)fe[f].cf)[i]);
+            else put3(p0, p1, p1, at, v);
+        }
     }
 }
+
+extern "C" __global__ void hy_rmsnorm2(const float* __restrict__ x, const float* __restrict__ w,
+                                       float* __restrict__ out, int n, float eps, int gemma, u16* __restrict__ p0,
+                                       u16* __restrict__ p1, u16* __restrict__ p2, int pstride)
+{
+    PDL_PRO();
+    norm2_body(x, w, out, n, eps, gemma, p0, p1, p2, pstride, 0, 0);
+}
+
+extern "C" __global__ void hy_rmsnorm2f(const float* __restrict__ x, const float* __restrict__ w,
+                                        float* __restrict__ out, int n, float eps, int gemma, u16* __restrict__ p0,
+                                        u16* __restrict__ p1, int pstride, const HyFold* __restrict__ fe, int nfe)
+{
+    PDL_PRO();
+    norm2_body(x, w, out, n, eps, gemma, p0, p1, p1, pstride, fe, nfe);
+}
+
+// A decode row's matvec into the stream (`hy_mmpkp`, 32 x KS threads), and
+// the next sub-layer's norm by its last block to finish: `hy_rmsnorm2`'s
+// arithmetic, 256 threads summing.
+__device__ __forceinline__ void norm_tail(const HyTail* __restrict__ tp)
+{
+    __shared__ float red[8];
+    __shared__ int last;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const HyTail t = *tp;
+    __syncthreads();
+    __threadfence();
+    if (tid == 0) {
+        int* c = (int*)t.cnt;
+        last = atomicAdd(c, 1) == (int)gridDim.x - 1;
+        if (last) atomicExch(c, 0);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const float* h = (const float*)t.h;
+    const float* w = (const float*)t.w;
+    if (warp < 8) {
+        float s = 0.0f;
+        for (int i = tid * 4; i < t.n; i += 1024) {
+            const float4 v = *(const float4*)(h + i);
+            s = fmaf(v.x, v.x, s);
+            s = fmaf(v.y, v.y, s);
+            s = fmaf(v.z, v.z, s);
+            s = fmaf(v.w, v.w, s);
+        }
+        for (int k = 16; k > 0; k >>= 1) s = __fadd_rn(s, __shfl_xor_sync(FULL, s, k));
+        if (lane == 0) red[warp] = s;
+    }
+    __syncthreads();
+    double tot = 0.0;
+    for (int k = 0; k < 8; k++) tot += (double)red[k];
+    const float inv = 1.0f / (float)sqrt(tot / (double)t.n + (double)t.eps);
+    const HyFold* fe = (const HyFold*)t.fe;
+    u16* q0 = (u16*)t.q0;
+    u16* q1 = (u16*)t.q1;
+    for (int i = tid; i < t.n; i += blockDim.x) {
+        const float v = __fmul_rn(__fmul_rn(h[i], inv), t.gemma ? 1.0f + w[i] : w[i]);
+        if (t.nfe == 0) put3(q0, q1, q1, i, v);
+        for (int f = 0; f < t.nfe; f++) {
+            if (fe[f].cf) put_under(q0, q1, fe[f].at + i, v, ((const float*)fe[f].cf)[i]);
+            else put3(q0, q1, q1, fe[f].at + i, v);
+        }
+    }
+}
+
+#define MMPKT(KS, KD)                                                                                           \
+    extern "C" __global__ void __launch_bounds__(32 * KS) hy_mmpkt_##KS##_##KD(                                 \
+        const HyJob* __restrict__ j, int nj, const u16* __restrict__ x0, const u16* __restrict__ x1,              \
+        const u16* __restrict__ x2, int xstride, int n, int cols, const HyTail* __restrict__ tail)               \
+    {                                                                                                           \
+        mmp_body<1, 1, KS, KD, true>(j, nj, x0, x1, x2, xstride, n, cols);                                      \
+        norm_tail(tail);                                                                                        \
+    }
+MMPKT(16, 6) MMPKT(16, 5) MMPKT(32, 6)
 
 // ---------------------------------------- GDN glue of the prompt path, f32
 // (a chunk of many rows: element- and head-parallel, unlike the front

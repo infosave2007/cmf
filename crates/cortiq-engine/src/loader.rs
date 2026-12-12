@@ -2854,9 +2854,13 @@ impl Pipeline {
         pipeline.uniform_full_layers = arch.arch_name == "aion_instruct"
             && std::env::var("CMF_MIXED_GEOM").as_deref() != Ok("0");
         // Spark-X2.6's KV mirrors in f16 on Metal: at 14 000 tokens a token read 1.03 GB of f32
-        // rows on the M4 (`CMF_METAL_KV_F16=0` keeps f32).
+        // rows on the M4 (`CMF_METAL_KV_F16=0` keeps f32). A small Llama is in the same place
+        // sooner: at 7 000 tokens SLM4ALL-v1 read 322 MB of f32 rows a token beside 135 MB of weights
+        // (decode 156 -> 191 tok/s).
         #[cfg(target_os = "macos")]
-        if matches!(arch.arch_name.as_str(), "spark2_5" | "aion_instruct") {
+        if matches!(arch.arch_name.as_str(), "spark2_5" | "aion_instruct")
+            || (arch.arch_name == "llama" && arch.hidden_size <= 1024)
+        {
             crate::gpu_metal::set_kv_f16_default(true);
         }
         // Spark-X2.6-4B q8_2f on the M4: an 8..31-token prompt prefills in

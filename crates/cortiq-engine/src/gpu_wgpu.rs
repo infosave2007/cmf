@@ -80,6 +80,7 @@ pub(crate) mod amd_mv;
 pub(crate) mod attend_fd;
 pub(crate) mod kv16;
 pub(crate) mod pf_flash;
+pub(crate) mod pf_narrow;
 /// A sealed (far-field) layer's decode attention in two dispatches.
 pub(crate) mod o1_fd;
 pub(crate) mod dense_mv;
@@ -22434,6 +22435,12 @@ fn ctx() -> Option<&'static Ctx> {
     ctx_for(crate::gpu::current_device())
 }
 
+/// Whether a prompt chunk of this head shape attends in one dispatch on the
+/// matrix units (`pf_narrow`): the pipeline gives such a stack wide chunks.
+pub fn batched_attend_narrow(nh: usize, nkv: usize, hd: usize) -> bool {
+    ctx().is_some_and(|c| pf_narrow::ready(c, nh, nkv, hd))
+}
+
 /// Whether the batched prefill attends a whole run with the query-tiled
 /// kernels (`gqa_attend_part_xt` / `_xc`): the pipeline sends a dense
 /// sliding-window stack's prompt through the batched graph only then.
@@ -39065,6 +39072,9 @@ pub fn forward_batch_graph_at(
     // matrices (1024-row K/V) sit in L2 for the eight-row matvec. A file
     // whose dense FFN is 8-bit reads every matrix through the matvec at
     // 1024: Aion-2.3B q8_2f on an L4, 2k prompt 4.73 → 1.24 s, 8k 20.8 → 6.4 s.
+    // From 256 rows a chunk of such a file takes them for any height: on an
+    // A100 a 1024-row chunk of SmolLM2-135M's shape spent 96 ms in the 576-
+    // and 192-row matrices through the matvec and 18 ms here.
     let q8_trunk = lws.iter().any(|lw| matches!(&lw.ffn, BFfn::Dense { gate, .. } if gate.kind == 7));
     let q82_coop_rows = {
         static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
@@ -39102,7 +39112,7 @@ pub fn forward_batch_graph_at(
             // reduction cost the four-bit file's prompt 209 -> 196 tok/s.
             7 if k > 16
                 && q82_coop_chunk
-                && rows >= q82_coop_rows
+                && (rows >= q82_coop_rows || (q8_trunk && k >= 256))
                 && cols % 32 == 0
                 && c.q82_mm_coop_s.is_some()
                 && {
@@ -41214,7 +41224,21 @@ pub fn forward_batch_graph_at(
                             0,
                             1.0,
                         );
+                        // 64- and 128-wide heads in any group up to 8: the whole
+                        // run in one dispatch off the mirror (`pf_narrow`), for a
+                        // chunk long enough to fill a tile or two.
+                        let narrow = t_from == 0
+                            && k >= 32
+                            && spec.is_none()
+                            && preview.is_none()
+                            && pos_end <= cap
+                            && positions.windows(2).all(|w| w[1] == w[0] + 1)
+                            && pf_narrow::ready(c, nh, nkv, hd);
                         let (qall, gall, pacc, pml, sub, nc) = bt_bufs.get_or_insert_with(|| {
+                            if narrow {
+                                // the same for every layer of the call: no partials
+                                return (rwc(k * nh * hd), rwc(k * nh * hd), rwc(4), rwc(4), 1, 1);
+                            }
                             let nc = pos_end.div_ceil(dense_batch::BT_CK);
                             let per_tok = nh * nc * hd * 4;
                             let sub = ((64usize << 20) / per_tok.max(1)).clamp(1, k);
@@ -41242,7 +41266,8 @@ pub fn forward_batch_graph_at(
                             .and_then(|xb| xb.tile.as_ref())
                             .and_then(|xt| xt.coop.as_ref().map(|cp| (xt, cp)))
                             .filter(|(xt, _)| {
-                                t_from == 0
+                                !narrow
+                                    && t_from == 0
                                     && spec.is_none()
                                     && preview.is_none()
                                     && hpk > 0
@@ -41259,8 +41284,15 @@ pub fn forward_batch_graph_at(
                         dense_batch::encode_attn_bt(
                             c, &mut enc, p, rope_words, &qraw_b, &kb_b, &vb_b, qall, gall, &qnw,
                             &knw, mrope_tab.as_ref().unwrap_or(&invf_b), kbuf, vbuf, pacc, pml, &attn_bb, nh, nkv, hd, cap,
-                            positions[0], t_from, t_split, k, *sub, *nc, attn_scale, 0, tile.is_none(),
+                            positions[0], t_from, t_split, k, *sub, *nc, attn_scale, 0, tile.is_none() && !narrow,
                         );
+                        if narrow {
+                            let mut pass = begin_pass(&mut enc);
+                            pf_narrow::encode(
+                                c, &mut pass, half, qall, kbuf, vbuf, &attn_bb, nh, nkv, hd, cap, positions[0], k,
+                                attn_scale,
+                            );
+                        }
                         if let Some((xt, (xc_part, xc_part_l))) = tile {
                             // The Spark-X2.6 arm's tile run, at this layer's
                             // uniform geometry (dv = hd, no window, no sink).

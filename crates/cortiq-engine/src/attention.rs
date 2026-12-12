@@ -2047,7 +2047,10 @@ pub fn qwen_attention_batch(
     // it does not need the device to know it. Admitted for Spark-X2.5's
     // head-wise sigmoid only: Laguna's softplus gate keeps the CPU attend
     // it has always had (no Laguna parity was measured on this arm).
+    // (A GPTQ calibration reads the attention each position received, which
+    // only the host attends keep.)
     let gpu_attend = attend_ok
+        && !crate::gptq_capture::value_mass()
         && crate::gpu::enabled_here()
         && !crate::gpu::mm_killed()
         && !cfg.output_gate

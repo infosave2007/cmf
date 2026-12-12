@@ -4410,12 +4410,18 @@ impl Pipeline {
                 // Spark-X2.5 1.7B 40.5 against 27.7 tok/s. `CMF_Q8_R4=0` closes it.
                 let _ = swa_graph;
                 crate::gpu_metal::MvFastGuard::set_bits(if dense_fast {
-                    crate::gpu_metal::DENSE_MV | crate::gpu_metal::DENSE_FUSE | crate::gpu_metal::DENSE_Q8R4
+                    use crate::gpu_metal as g;
+                    g::DENSE_MV | g::DENSE_FUSE | g::DENSE_Q8R4 | g::DENSE_Q8F | g::DENSE_NF | g::ATT_REG
                 } else {
                     0
                 })
             }
         };
+
+        // Token wall 0.963x on SLM4ALL-v1 (30 x 576, in-process A/B on the M4).
+        if dense_fast && self.hidden_size <= 1024 {
+            graph.set_commit_every(8);
+        }
 
         // RoPE table and rotary width are per layer (`layer_inv_freq`,
         // `layer_geom`) inside the loop below.
@@ -5606,6 +5612,19 @@ impl Pipeline {
     /// RTX 3090, 1000-token prompt: 51 tok/s at 32, 82 at 64, 95 at 128,
     /// 97 at 256; greedy output byte-identical to the 32-row chunks
     /// (every GEMM row and the k-looped recurrences are per position).
+    /// A plain dense stack whose heads attend a whole chunk in one dispatch
+    /// (`gpu_wgpu::pf_narrow`): the chunk that fills its tiles and the weight
+    /// GEMMs.
+    #[cfg(not(target_os = "macos"))]
+    fn narrow_head_batch(&self) -> Option<usize> {
+        let plain = self.sliding_layers.is_none()
+            && self.swa.is_none()
+            && self.graph_gdn_layer_count() == 0
+            && !self.weights.layers.iter().any(|lw| matches!(&lw.ffn, FfnKind::Moe(_)))
+            && crate::gpu::batched_attend_narrow(self.num_heads, self.num_kv_heads, self.head_dim);
+        plain.then_some(if self.hidden_size <= 1024 { 1024 } else { 512 })
+    }
+
     /// A dense sliding-window stack whose batched prefill attends with the
     /// query-tiled kernels (the Spark-X2.6 class on a discrete wgpu card).
     #[cfg(not(target_os = "macos"))]
@@ -5667,6 +5686,9 @@ impl Pipeline {
             // once per sub-run of whole tiles).
             if self.tiled_sliding_batch() {
                 return 512;
+            }
+            if let Some(k) = self.narrow_head_batch() {
+                return k;
             }
             // 128 is measured on the dense hybrids; MoE stacks other than
             // the two expert codecs below keep the 32 their expert-grouped
@@ -13361,6 +13383,10 @@ impl Pipeline {
                 self.nll_check_graph("calibration prefill", pos)?;
                 pos = end;
             }
+            if crate::gptq_capture::capturing() {
+                let layers = &self.kv_cache.layers;
+                crate::gptq_capture::close_values(|l| layers.get(l).map(|c| c.attention_mass()));
+            }
             Ok(())
         })();
         self.nll_end();
@@ -17293,20 +17319,17 @@ impl Pipeline {
             }
             let col = [cf(wq), cf(wk), cf(wv), cf(wo)];
             let ffn_col = [cf(gate_t), cf(up_t), cf(down_t)];
-            // q8_2f projections ride the chunk graph on the MoE layers it
-            // was measured on (Mellum2.1) and on the dense exact-GELU FFN
-            // (Spark-X2.6-4B q8_2f on the M4: the gate/up inputs staged as
-            // x·col, the down field applied after the activation —
-            // `ChunkLayer::ffn_col`). A dense SiLU q8_2f stack keeps the host
-            // walk: its down GEMM fuses the activation into the X-tile load
-            // and has no input field (0.8.14 refused every q8_2f weight here).
-            // Gemma-4 reads every q8_2f weight through the blob GEMM with its
-            // own field (`ChunkGemma4`), so its dense q8_2f stack rides.
+            // q8_2f projections: the gate/up inputs are staged as x·col, the
+            // down field is applied to the activation rows before a plain down
+            // GEMM (`ChunkLayer::ffn_col`), for SiLU and exact GELU alike.
+            // `CMF_METAL_Q82_CHUNK=0` keeps a dense SiLU q8_2f stack on the
+            // host walk.
             if moe.is_none()
                 && !gemma4
                 && self.dash.is_none()
                 && ffn_act != Act::Gelu
                 && (col.iter().any(|c| !c.is_empty()) || ffn_col.iter().any(|c| !c.is_empty()))
+                && std::env::var("CMF_METAL_Q82_CHUNK").as_deref() == Ok("0")
             {
                 break;
             }
@@ -22792,6 +22815,8 @@ impl Pipeline {
         task_mask: Option<&TaskMask>,
         upto: Option<usize>,
     ) -> Vec<f32> {
+        let pool = self.pool.clone();
+        let _short_jobs = pool.as_deref().map(|p| p.decode_scope());
         // In-process multi-GPU: each segment runs pinned to its card,
         // and the only thing crossing the boundary is one hidden vector
         // that never leaves this address space. Same layer split the
@@ -25204,6 +25229,7 @@ impl Pipeline {
     /// LM head: hidden → logits [vocab_size]. The dominant matvec of
     /// every decode step — row-parallel on the worker pool.
     fn lm_head_forward(&self, hidden: &[f32]) -> Vec<f32> {
+        let _short_jobs = self.pool.as_deref().map(|p| p.decode_scope());
         let _mimo_q8 = self
             .mimo_moe
             .is_on()

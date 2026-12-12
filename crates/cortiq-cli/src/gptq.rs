@@ -1220,6 +1220,8 @@ impl CalibRun {
         }
         let pipe = self.pipe.as_mut().unwrap();
         let upto = calib_upto_visit(pipe, upto);
+        // V's error counts by the attention a position gets, not by the token.
+        cortiq_engine::gptq_capture::set_value_mass(std::env::var("CMF_GPTQ_VALUE_MASS").as_deref() != Ok("0"));
         cortiq_engine::gptq_capture::begin_filtered(true, move |n| names.contains(n));
         // Positions per batched prefill step: the per-op device GEMMs of a
         // GPU calibration pay one round trip per projection per step.
@@ -1232,6 +1234,7 @@ impl CalibRun {
         for (k, win) in self.windows.iter().enumerate() {
             if let Err(e) = pipe.calib_forward(win, upto, chunk) {
                 let _ = cortiq_engine::gptq_capture::end_shared();
+                cortiq_engine::gptq_capture::set_value_mass(false);
                 anyhow::bail!("calibration window {k}: {e}");
             }
             eprint!(
@@ -1242,6 +1245,7 @@ impl CalibRun {
             );
         }
         eprintln!();
+        cortiq_engine::gptq_capture::set_value_mass(false);
         let n_tok: usize = self.windows.iter().map(Vec::len).sum();
         cortiq_engine::cpuprof::report("calibration pass", n_tok);
         Ok(if lazy {

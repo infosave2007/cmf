@@ -5105,6 +5105,19 @@ pub(crate) fn accel_gemm_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_ACCEL").map(|v| v != "0").unwrap_or(true))
 }
 
+/// Does a batch of `b` through a `rows × cols` matrix go to the matrix unit?
+/// A large matrix always; a smaller one when the batch makes up for it. By the
+/// size of the matrix alone the attention of a 576-wide model (q 576 × 576, k
+/// and v 192 × 576) stayed on the int8 dots and took 1.5 s of a 2 048-token
+/// prompt, its FFN with three times the weights 0.6 s. Tiny test models stay
+/// on the exact integer path.
+#[cfg(target_os = "macos")]
+fn accel_pays(b: usize, rows: usize, cols: usize) -> bool {
+    b >= 8
+        && (rows * cols >= 500_000 || (rows * cols >= 50_000 && b * rows * cols >= 16_000_000))
+        && accel_gemm_enabled()
+}
+
 /// Off macOS the "accel" GEMM is the portable NEON micro-kernel below —
 /// same entry point, so the batched-attention path opens on mobile.
 #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
@@ -5727,7 +5740,7 @@ fn qmatmat(
     // below the matrix units. Small tensors and tiny test models stay
     // on the exact integer path.
     #[cfg(target_os = "macos")]
-    if b >= 8 && rows * cols >= 500_000 && accel_gemm_enabled() {
+    if accel_pays(b, rows, cols) {
         qmatmat_accel(q, row_scale, pre, rows, cols, out, pool);
         return;
     }
@@ -9149,7 +9162,7 @@ fn q4tp_matmat_with(
     // An f32 GEMM over dequantized weights is not the matvec's int8 sum,
     // so a row-exact batch never takes it.
     #[cfg(target_os = "macos")]
-    if !exact && b >= 8 && rows * cols >= 500_000 && accel_gemm_enabled() {
+    if !exact && accel_pays(b, rows, cols) {
         dequant_matmat_accel(
             &|r, dst| {
                 let mut sc = [0f32; 32];
@@ -9619,7 +9632,7 @@ fn q4t_matmat(
     // the dequant-tile sgemm is an order above the SDOT row loop for
     // prefill shapes (imagegen DiT forwards are exactly this).
     #[cfg(target_os = "macos")]
-    if b >= 8 && rows * cols >= 500_000 && accel_gemm_enabled() {
+    if accel_pays(b, rows, cols) {
         dequant_matmat_accel(
             &|r, dst| {
                 for gi in 0..gpr {
@@ -16381,6 +16394,39 @@ mod tests {
         }
     }
 
+    /// A 576-wide model's attention matrices: too small for the matrix unit
+    /// by themselves, a prompt's batch takes them there (`accel_pays`), q8 and
+    /// f16 alike, to the f64 product; a short batch stays on the int8 dots.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn small_matrices_take_the_matrix_unit_with_a_long_batch() {
+        if !accel_gemm_enabled() {
+            return; // CMF_ACCEL=0
+        }
+        assert!(accel_pays(512, 192, 576) && accel_pays(64, 576, 576));
+        assert!(!accel_pays(32, 576, 576) && !accel_pays(4, 2048, 2048) && !accel_pays(4096, 64, 64));
+        for (rows, cols, b) in [(576usize, 576usize, 64usize), (192, 576, 150)] {
+            let x: Vec<f32> = (0..b * cols).map(|i| ((i * 13 + 7) % 97) as f32 / 97.0 - 0.5).collect();
+            let code = |r: usize, j: usize| ((r * 31 + j * 7) % 251) as u8 as i8;
+            let q: Vec<u8> = (0..rows * cols).map(|i| code(i / cols, i % cols) as u8).collect();
+            let scale: Vec<f32> = (0..rows).map(|r| 0.01 + r as f32 * 1e-5).collect();
+            let half: Vec<u8> = (0..rows * cols)
+                .flat_map(|i| cortiq_core::quant::f32_to_f16(code(i / cols, i % cols) as f32 * 0.25).to_le_bytes())
+                .collect();
+            let pre: Vec<std::borrow::Cow<'_, [f32]>> = x.chunks(cols).map(std::borrow::Cow::Borrowed).collect();
+            let (mut a, mut c) = (vec![0f32; b * rows], vec![0f32; b * rows]);
+            qmatmat(&q, &scale, &pre, rows, cols, &mut a, None);
+            f16_matmat(&half, &x, b, rows, cols, &mut c, None);
+            for bi in (0..b).step_by(7) {
+                for r in 0..rows {
+                    let want: f64 = (0..cols).map(|j| x[bi * cols + j] as f64 * code(r, j) as f64).sum();
+                    let (ga, gc) = (a[bi * rows + r] as f64 / scale[r] as f64, c[bi * rows + r] as f64 * 4.0);
+                    assert!((ga - want).abs() < 2e-2 && (gc - want).abs() < 2e-2, "({bi},{r}): {ga}, {gc} vs {want}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn q4matvec_matches_full_dequant() {
         let (rows, cols) = (8, 64);
@@ -17834,14 +17880,14 @@ mod gemm_bench {
         // 72 groups of accumulation, which is where a reordered sum can
         // actually drift — and runs through the thread pool, since the
         // blocked path splits rows across workers. Its row count stays
-        // under 500k cells on purpose: above that, macOS diverts the whole
-        // matmat to the Accelerate/AMX dequant sgemm and neither kernel
-        // here would run.
+        // under 500k cells, and its work under 16M products, on purpose:
+        // above that (`accel_pays`) macOS diverts the whole matmat to the
+        // Accelerate/AMX dequant sgemm and neither kernel here would run.
         for &(rows, cols, b) in &[
             (64usize, 128usize, 7usize),
             (33, 96, 4),
             (16, 256, 9),
-            (192, 2304, 37),
+            (192, 2304, 33),
         ] {
             let total = cortiq_core::quant::expected_nbytes(
                 cortiq_core::TensorDtype::Q4TiledP,
@@ -18663,8 +18709,38 @@ unsafe fn f16_matmat_kernel_f16c(w: *const u8, xs: *const f32, out: *mut f32, bi
     }
 }
 
+/// One f16 row to f32, `dst.len()` a multiple of 8.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn f16_row_neon(src: &[u8], dst: &mut [f32]) {
+    use core::arch::aarch64::*;
+    assert!(dst.len() % 8 == 0 && src.len() == dst.len() * 2);
+    for (d, w) in dst.chunks_exact_mut(8).zip(src.chunks_exact(16)) {
+        // SAFETY: eight f16 in, eight f32 out, bounds checked above.
+        unsafe {
+            let h = vld1q_u8(w.as_ptr());
+            let (lo, hi): (float32x4_t, float32x4_t);
+            core::arch::asm!(
+                "fcvtl {lo:v}.4s, {h:v}.4h",
+                "fcvtl2 {hi:v}.4s, {h:v}.8h",
+                h = in(vreg) h, lo = out(vreg) lo, hi = lateout(vreg) hi,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+            vst1q_f32(d.as_mut_ptr(), lo);
+            vst1q_f32(d.as_mut_ptr().add(4), hi);
+        }
+    }
+}
+
 #[allow(unused_variables)]
 fn f16_matmat(bytes: &[u8], xs_all: &[f32], b: usize, rows: usize, cols: usize, out: &mut [f32], pool: Option<&Pool>) {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if !FLOAT_ACTIVATIONS.get() && cols % 16 == 0 && accel_pays(b, rows, cols) {
+        // SAFETY: every Apple silicon core converts f16; a row is `cols` long.
+        let row = |r: usize, dst: &mut [f32]| unsafe { f16_row_neon(&bytes[r * cols * 2..(r + 1) * cols * 2], dst) };
+        dequant_matmat_accel(&row, xs_all, b, rows, cols, out, pool);
+        return;
+    }
     let out_addr = SendMut(out.as_mut_ptr());
     let wa = SendConstPtr(bytes.as_ptr());
     let xa = SendConstPtr(xs_all.as_ptr());

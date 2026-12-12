@@ -36,6 +36,32 @@ static REG: Mutex<Option<State>> = Mutex::new(None);
 /// `Σx²` is read off the diagonal at the end instead of summed on the host.
 static DEVICE: AtomicBool = AtomicBool::new(false);
 
+/// Weigh every `self_attn.v_proj` input by the attention its position
+/// received (`set_value_mass`). What attention puts out is `Σ_p a_qp·V·x_p`, so
+/// an error of V counts at a position as often as that position is read. The
+/// first token of a window is one sample of 2 048 and takes a large share of
+/// every head: folded unweighted, GPTQ moves the rounding error onto it.
+/// SLM4ALL-v1 (9 heads of 64), V alone in q4tp: ppl 19.99 against 16.20
+/// with plain rounding and 15.96 in q8_2f.
+static VALUE_MASS: AtomicBool = AtomicBool::new(false);
+
+/// Weigh the V inputs by attention from the next `begin` on. The caller's
+/// forward must close every window ([`close_values`]).
+pub fn set_value_mass(on: bool) {
+    VALUE_MASS.store(on, Ordering::SeqCst);
+}
+
+/// Is a capture weighing V by attention now? The attend must run where it
+/// keeps the sums ([`crate::kv_cache::LayerKvCache::attention_mass`]).
+pub fn value_mass() -> bool {
+    capturing() && VALUE_MASS.load(Ordering::Relaxed)
+}
+
+/// The V projection `set_value_mass` speaks of, and its layer.
+fn value_layer(name: &str) -> Option<usize> {
+    name.strip_suffix(".self_attn.v_proj.weight")?.rsplit('.').next()?.parse().ok()
+}
+
 struct Entry {
     acc: HessianAcc,
     dev: Option<u64>,
@@ -48,6 +74,8 @@ struct Entry {
 struct State {
     map: HashMap<String, Entry>,
     alias: HashMap<String, String>,
+    /// The window's V inputs by tensor, held back until its attention is known.
+    values: HashMap<String, (usize, Vec<f32>)>,
     /// The owner of the last folded input, its length and content hash.
     last: Option<(String, usize, u64)>,
     /// Aliases whose input later differed from their owner's, and device
@@ -225,7 +253,50 @@ pub fn capturing() -> bool {
 /// Fold a batch of `b` input vectors (`xs = [b·cols]`) into `name`'s Hessian.
 pub fn accumulate(name: &str, xs: &[f32], b: usize, cols: usize) {
     let t0 = std::time::Instant::now();
-    accumulate_inner(name, xs, b, cols);
+    if !hold_value(name, xs, cols) {
+        accumulate_inner(name, xs, b, cols);
+    }
+    ACC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// Keep a V input for [`close_values`]; false: not one, or not asked for.
+fn hold_value(name: &str, xs: &[f32], cols: usize) -> bool {
+    if !VALUE_MASS.load(Ordering::Relaxed) || !FULL_H.load(Ordering::Relaxed) || value_layer(name).is_none() {
+        return false;
+    }
+    if FILTER.lock().unwrap().as_ref().is_some_and(|keep| !keep(name)) {
+        return true;
+    }
+    if let Some(st) = REG.lock().unwrap().as_mut() {
+        let held = st.values.entry(name.to_string()).or_insert_with(|| (cols, Vec::new()));
+        held.1.extend_from_slice(xs);
+    }
+    true
+}
+
+/// End of a calibration window: fold the V inputs held back, each position
+/// times the root of the attention it received. `mass(layer)` gives that sum
+/// per position; a layer without one (no host attention, a looped stack with
+/// more rows than positions) folds unweighted.
+pub fn close_values<'a>(mass: impl Fn(usize) -> Option<&'a [f32]>) {
+    let held = match REG.lock().unwrap().as_mut() {
+        Some(st) => std::mem::take(&mut st.values),
+        None => return,
+    };
+    let t0 = std::time::Instant::now();
+    for (name, (cols, mut xs)) in held {
+        let n = xs.len() / cols;
+        if let Some(m) = value_layer(&name).and_then(&mass).filter(|m| m.len() == n) {
+            let total: f32 = m.iter().sum();
+            if total.is_finite() && total > 0.0 {
+                for (x, &w) in xs.chunks_mut(cols).zip(m) {
+                    let r = (w * n as f32 / total).max(0.0).sqrt();
+                    x.iter_mut().for_each(|v| *v *= r);
+                }
+            }
+        }
+        accumulate_inner(&name, &xs, n, cols);
+    }
     ACC_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
@@ -560,6 +631,42 @@ mod tests {
         begin(true);
         accumulate("l0.drop", &xs, b, cols);
         assert_eq!(end().len(), 1, "a later unfiltered capture sees everything");
+    }
+
+    /// With `set_value_mass` V's inputs leave the q/k/v alias group and fold
+    /// at the window's end, weighed by the attention each position received;
+    /// a layer with no attention to show folds as before.
+    #[test]
+    fn value_inputs_fold_by_received_attention() {
+        let _g = CAPTURE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (b, cols) = (4usize, 8usize);
+        let xs: Vec<f32> = (0..2 * b * cols).map(|k| (k as f32 * 0.21).cos()).collect();
+        let (v0, v1) = ("model.layers.0.self_attn.v_proj.weight", "model.layers.1.self_attn.v_proj.weight");
+        let mass = [7.0f32, 0.5, 0.0, 1.0, 0.25, 0.25, 0.5, 0.5];
+        set_value_mass(true);
+        begin(true);
+        for x in xs.chunks(b * cols) {
+            for name in ["model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight", v0, v1] {
+                accumulate(name, x, b, cols);
+            }
+        }
+        close_values(|l| (l == 0).then_some(&mass[..]));
+        let got = end();
+        set_value_mass(false);
+        let total: f32 = mass.iter().sum();
+        let want = |name: &str, w: &dyn Fn(usize) -> f64| {
+            let h = &got[name].h;
+            for i in 0..cols {
+                for j in 0..cols {
+                    let x = |p: usize, c: usize| xs[p * cols + c] as f64;
+                    let e: f64 = (0..2 * b).map(|p| w(p) * x(p, i) * x(p, j)).sum();
+                    assert!((h[i * cols + j] - e).abs() < 1e-5, "{name} [{i},{j}]: {} vs {e}", h[i * cols + j]);
+                }
+            }
+        };
+        want(v0, &|p| (mass[p] * 8.0 / total) as f64);
+        want(v1, &|_| 1.0);
+        want("model.layers.0.self_attn.k_proj.weight", &|_| 1.0);
     }
 
     /// Back-to-back projections of one panel share one Hessian; an alias

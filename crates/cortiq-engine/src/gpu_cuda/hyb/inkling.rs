@@ -554,7 +554,7 @@ fn f32b(v: &[f32]) -> Res<Buf> {
 }
 
 fn job(m: &DevMat, rows: usize, kind: i32) -> HyJob {
-    HyJob { w: m.w.ptr, aux0: m.aux0(), aux1: m.aux1(), y: 0, res: 0, rows: rows as i32, kind, blk0: 0, ystride: 0, xoff: 0, nr: 0, lim: 0.0, pad: [0; 3] }
+    HyJob { w: m.w.ptr, aux0: m.aux0(), aux1: m.aux1(), y: 0, res: 0, rows: rows as i32, kind, blk0: 0, ystride: 0, xoff: 0, nr: 0, lim: 0.0, pad: 0, ocf: 0 }
 }
 
 /// Card bytes of one Inkling matrix in its codec's card layout (q4tp planes,
@@ -840,7 +840,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         let qset = mmaset(&[(&q, yq.ptr, 0, qs, qs), (&gt, yg.ptr, 0, qs, qs), (&rl, yr.ptr, 0, rs, rs)])?;
         let qkv = if l.sliding { Some(mmaset(&[(&q, yq.ptr, 0, qs, qs), (&gt, yg.ptr, 0, qs, qs), (&rl, yr.ptr, 0, rs, rs), (&km, yk.ptr, 0, kvs, kvs), (&vm, yv.ptr, 0, kvs, kvs)])?) } else { None };
         let plane = (rows * hidden) as i32;
-        let qkv3 = mmaset_core(&[(&q, yq.ptr, 0, qs, qs), (&gt, yg.ptr, 0, qs, qs), (&rl, yr.ptr, 0, rs, rs), (&km, yk.ptr, 0, kvs, kvs), (&vm, yv.ptr, 0, kvs, kvs)], 6, Some(&[0, 0, 0, plane, 2 * plane]), 0.0)?;
+        let qkv3 = mmaset_core(&[(&q, yq.ptr, 0, qs, qs), (&gt, yg.ptr, 0, qs, qs), (&rl, yr.ptr, 0, rs, rs), (&km, yk.ptr, 0, kvs, kvs), (&vm, yv.ptr, 0, kvs, kvs)], 6, Some(&[0, 0, 0, plane, 2 * plane]), 0.0, 0)?;
         let kset = mmaset(&[(&km, yk.ptr, 0, kvs, kvs)])?;
         let vset = mmaset(&[(&vm, yv.ptr, 0, kvs, kvs)])?;
         let oset = mmaset(&[(&om, ya.ptr, 0, hidden, hidden)])?;
@@ -860,7 +860,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 let (_, gwu) = gw_of(eu).ok_or("expert up codec")?;
                 let pm = hmat_pair(c, st, &mg, &gwg, &gwu, inter, hidden)?;
                 let dmx = mat(c, st, ed)?;
-                gu_t.push(HyJob { lim: cfg.gate_cap, pad: [cfg.up_cap.to_bits() as i32, 0, 0], ..job(&pm, 2 * inter, pm.kind as i32 | 0x100 | 0x2000) });
+                gu_t.push(HyJob { lim: cfg.gate_cap, pad: cfg.up_cap.to_bits() as i32, ..job(&pm, 2 * inter, pm.kind as i32 | 0x100 | 0x2000) });
                 dn_t.push(job(&dmx, hidden, dmx.kind as i32));
                 mats.push(pm);
                 mats.push(dmx);
