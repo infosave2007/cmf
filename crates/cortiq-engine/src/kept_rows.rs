@@ -24,8 +24,9 @@ pub(crate) const SETTLE_ROWS: usize = 64;
 /// Rows attended at once.
 const CHUNK_ROWS: usize = 128;
 
-/// Rows a prompt goes by: a wider chunk reads faster and holds more waiting rows.
-pub(crate) const PROMPT_ROWS: usize = 256;
+/// Rows a prompt goes by: the matrix products of a wider chunk cost less a row. 1 024 is no faster and
+/// holds more waiting rows.
+pub(crate) const PROMPT_ROWS: usize = 512;
 
 /// The shortest window: no row of a chunk may meet it twice.
 pub(crate) const MIN_WINDOW: usize = CHUNK_ROWS;
