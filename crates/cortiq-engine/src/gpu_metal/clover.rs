@@ -65,22 +65,11 @@ fn pipes(c: &Ctx) -> Result<&'static Pipes, String> {
                     .new_compute_pipeline_state_with_function(&f)
                     .map_err(|e| format!("pipeline {name}: {e}"))
             };
-            let q8 = |mode: u32| -> Result<ComputePipelineState, String> {
-                let src = format!("#define Q8MM_MODE {mode}\n{}", moe_q8::QMSL);
-                let lib = c
-                    ._device
-                    .new_library_with_source(&src, &opts)
-                    .map_err(|e| format!("q8 blob GEMM (mode {mode}) compile: {e}"))?;
-                let f = lib.get_function("q8f_mul_mm_blob", None).map_err(|e| format!("q8f_mul_mm_blob: {e}"))?;
-                c._device
-                    .new_compute_pipeline_state_with_function(&f)
-                    .map_err(|e| format!("pipeline q8f_mul_mm_blob: {e}"))
-            };
             Ok(Pipes {
                 conv: pso("bdp_conv")?,
                 mix: pso("bdp_mix")?,
                 attend: pso("bdp_attend_blk")?,
-                q8: [q8(2)?, q8(1)?],
+                q8: [moe_q8::mm_mode(c, 2)?, moe_q8::mm_mode(c, 1)?],
             })
         })
         .as_ref()

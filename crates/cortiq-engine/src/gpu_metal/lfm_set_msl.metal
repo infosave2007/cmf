@@ -79,31 +79,27 @@ kernel void ls_norm_add_rows(
 }
 
 // The gated short convolution over `t` positions from an empty ring, one
-// thread a channel: bcx rows are [B | C | x] (3h), taps [h][k] with tap k-1
-// on the current position; y = C·(tap[k-1]·B·x + Σ tap[k-2-s]·ring[s]).
+// thread a (position, channel): bcx rows are [B | C | x] (3h), taps [h][k]
+// with tap k-1 on the current position; y[r] = C[r]·Σ tap[k-1-s]·(B·x)[r-s],
+// s ≤ r.
 kernel void ls_sconv(
     device const float* bcx  [[buffer(0)]],
     device const float* taps [[buffer(1)]],
     device float*       y    [[buffer(2)]],
     constant uint& h         [[buffer(3)]],
     constant uint& k         [[buffer(4)]],
-    constant uint& t         [[buffer(5)]],
-    uint ch [[thread_position_in_grid]])
+    uint2 gid [[thread_position_in_grid]])
 {
+    const uint ch = gid.x, r = gid.y;
     if (ch >= h) return;
-    float ring[15];
-    for (uint s = 0; s < 15u; ++s) ring[s] = 0.0f;
-    device const float* tp = taps + (ulong)ch * k;
-    uint rl = k - 1u;
-    for (uint r = 0; r < t; ++r) {
-        device const float* row = bcx + (ulong)r * 3u * h;
-        float bx = row[ch] * row[2u * h + ch];
-        float acc = tp[k - 1u] * bx;
-        for (uint s = 0; s < rl; ++s) acc += tp[k - 2u - s] * ring[s];
-        y[(ulong)r * h + ch] = row[h + ch] * acc;
-        for (uint s = rl; s > 1u; --s) ring[s - 1u] = ring[s - 2u];
-        if (rl > 0u) ring[0] = bx;
+    device const float* tp = taps + (ulong)ch * k + k - 1u;
+    device const float* row = bcx + (ulong)r * 3u * h + ch;
+    float acc = 0.0f;
+    for (uint s = 0; s < min(k, r + 1u); ++s) {
+        device const float* b = row - (ulong)s * 3u * h;
+        acc += *(tp - s) * (b[0] * b[2u * h]);
     }
+    y[(ulong)r * h + ch] = row[h] * acc;
 }
 
 // Per (head, row): the head's RMS norm (when `hasw`), then RoPE at the row's
@@ -293,3 +289,161 @@ kernel void ls_gather_rows(
     if (gid.x >= n) return;
     dst[(ulong)gid.y * n + gid.x] = src[(ulong)idx[gid.y] * n + gid.x];
 }
+
+// (row, col) of this lane's two consecutive elements in an 8×8 fragment (the
+// Apple GPU layout; `pipes` checks it once with `ls_fragprobe`).
+static inline short2 ls_fc(ushort lane) {
+    short qid = (short)(lane / 4);
+    return short2((qid & 4) + ((lane / 2) % 4), (qid & 2) * 2 + (lane % 2) * 2);
+}
+
+kernel void ls_fragprobe(
+    device float* out [[buffer(0)]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float src[64];
+    for (ushort i = lane; i < 64; i += 32) src[i] = (float)i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 m;
+    simdgroup_load(m, src, 8);
+    short2 fc = ls_fc(lane);
+    out[lane * 4 + 0] = m.thread_elements()[0];
+    out[lane * 4 + 1] = m.thread_elements()[1];
+    out[lane * 4 + 2] = (float)(fc.x * 8 + fc.y);
+    out[lane * 4 + 3] = (float)(fc.x * 8 + fc.y + 1);
+}
+
+// ───────────────────────── attention tile ─────────────────────────
+// `ls_attn`'s arithmetic for a tile of 8·NSG queries of one head: 16 keys at
+// a time are staged once for the whole group, S = Q·Kᵀ and O += P·V run on
+// 8×8 fragments, the softmax is online (running maximum and sum a query).
+struct LsAt { uint t; uint nh; uint nkv; uint state; uint window; float scale; };
+
+template <uint HD, uint NSG>
+static inline void ls_flash_body(
+    device const float* Q, device const float* Kx, device const float* V, device float* O,
+    device const int* grp, constant LsAt& p,
+    threadgroup float* sk, threadgroup float* sv,
+    uint tid, ushort sg, ushort lane, uint2 tg)
+{
+    constexpr uint NF = HD / 8u, C4 = HD / 4u, KB = 16u;
+    const uint t = p.t, h = tg.y, g = h / (p.nh / p.nkv);
+    const uint ldq = p.nh * HD, ldk = p.nkv * HD;
+    const uint qbase = tg.x * 8u * NSG;
+    const uint q0 = min(qbase + 8u * sg, t - 8u);   // t ≥ 8
+    device const float* qrow = Q + (ulong)q0 * ldq + h * HD;
+    simdgroup_float8x8 qf[NF], of[NF];
+    for (uint d = 0; d < NF; ++d) {
+        simdgroup_load(qf[d], qrow + 8u * d, ldq);
+        of[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    const short2 fc = ls_fc(lane);
+    const uint i = q0 + (uint)fc.x;
+    const int gi = grp[i];
+    const bool all = i < p.state;
+    // the keys any query of the group may read
+    const uint last = min(qbase + 8u * NSG, t) - 1u, first = min(qbase, t - 8u);
+    uint lo = 0u, hi = t, mylo = 0u;
+    if (p.window != 0u) {
+        hi = last + 1u;
+        lo = first + 1u > p.window ? first + 1u - p.window : 0u;
+        mylo = i + 1u > p.window ? i + 1u - p.window : 0u;
+    }
+    float m = -INFINITY, l = 0.0f;
+    for (uint kb0 = lo; kb0 < hi; kb0 += KB) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = tid; e < KB * C4; e += 32u * NSG) {
+            const uint r = e / C4, c = (e % C4) * 4u;
+            const ulong off = (ulong)min(kb0 + r, t - 1u) * ldk + g * HD + c;
+            *(threadgroup float4*)(sk + r * HD + c) = *(device const float4*)(Kx + off);
+            *(threadgroup float4*)(sv + r * HD + c) = *(device const float4*)(V + off);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 s[2];
+        float mx = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (ushort c = 0; c < 2; ++c) {
+            s[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < NF; ++d) {
+                simdgroup_float8x8 kf;
+                simdgroup_load(kf, sk + 8u * c * HD + 8u * d, HD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s[c], qf[d], kf, s[c]);
+            }
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < 2; ++e) {
+                const uint j = kb0 + 8u * c + (uint)fc.y + e;
+                bool ok = j < t;
+                if (p.window != 0u) ok = ok && j <= i && j >= mylo;
+                else ok = ok && (all || j < p.state || grp[j] == gi);
+                const float v = ok ? s[c].thread_elements()[e] * p.scale : -INFINITY;
+                s[c].thread_elements()[e] = v;
+                mx = max(mx, v);
+            }
+        }
+        // a fragment row is four lanes: lane ^ 1 and lane ^ 8
+        mx = max(mx, simd_shuffle_xor(mx, 1));
+        mx = max(mx, simd_shuffle_xor(mx, 8));
+        if (!simd_any(mx != -INFINITY)) continue;
+        const float mn = max(m, mx);
+        const bool live = mn != -INFINITY;
+        const float alpha = m == -INFINITY ? 0.0f : exp(m - mn);
+        float sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (ushort c = 0; c < 2; ++c) {
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < 2; ++e) {
+                const float v = live ? exp(s[c].thread_elements()[e] - mn) : 0.0f;
+                s[c].thread_elements()[e] = v;
+                sum += v;
+            }
+        }
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 8);
+        l = l * alpha + sum;
+        m = mn;
+        if (simd_any(alpha != 1.0f)) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < NF; ++d) {
+                of[d].thread_elements()[0] *= alpha;
+                of[d].thread_elements()[1] *= alpha;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (ushort c = 0; c < 2; ++c) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < NF; ++d) {
+                simdgroup_float8x8 vf;
+                simdgroup_load(vf, sv + 8u * c * HD + 8u * d, HD);
+                simdgroup_multiply_accumulate(of[d], s[c], vf, of[d]);
+            }
+        }
+    }
+    if (qbase + 8u * sg >= t) return;
+    const float il = l > 0.0f ? 1.0f / l : 0.0f;
+    device float* orow = O + (ulong)i * ldq + h * HD + (uint)fc.y;
+    for (uint d = 0; d < NF; ++d) {
+        orow[8u * d] = of[d].thread_elements()[0] * il;
+        orow[8u * d + 1u] = of[d].thread_elements()[1] * il;
+    }
+}
+
+#define LS_FLASH(NAME, HD, NSG) \
+kernel void NAME( \
+    device const float* Q [[buffer(0)]], \
+    device const float* Kx [[buffer(1)]], \
+    device const float* V [[buffer(2)]], \
+    device float* O [[buffer(3)]], \
+    device const int* grp [[buffer(4)]], \
+    constant LsAt& p [[buffer(5)]], \
+    uint tid [[thread_index_in_threadgroup]], \
+    ushort sg [[simdgroup_index_in_threadgroup]], \
+    ushort lane [[thread_index_in_simdgroup]], \
+    uint2 tg [[threadgroup_position_in_grid]]) \
+{ \
+    threadgroup float sk[16 * HD]; \
+    threadgroup float sv[16 * HD]; \
+    ls_flash_body<HD, NSG>(Q, Kx, V, O, grp, p, sk, sv, tid, sg, lane, tg); \
+}
+LS_FLASH(ls_flash_64, 64, 8)
+LS_FLASH(ls_flash_128, 128, 8)

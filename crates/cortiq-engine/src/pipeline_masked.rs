@@ -582,3 +582,245 @@ impl Pipeline {
         }
     }
 }
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use cortiq_core::CmfModel;
+    use cortiq_core::format::{CmfHeader, TensorSpec};
+    use cortiq_core::quant::{
+        GROUP_SIZE, Q4TP_NIB, dequant_q4tp, dequant_q8_2f, encode_q8_2f, f32_to_f16, q4tp_put_code, q4tp_sections,
+    };
+    use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const HIDDEN: usize = 256;
+    const VOCAB: usize = 320;
+
+    /// xorshift values in [-1, 1).
+    struct Noise(u64);
+
+    impl Noise {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 >> 40
+        }
+
+        fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| (self.next() as f32 / (1u64 << 23) as f32 - 1.0) * scale).collect()
+        }
+    }
+
+    /// A q4tp matrix of random codes, its rows about `1/√cols` in size.
+    fn q4tp(noise: &mut Noise, rows: usize, cols: usize) -> Vec<u8> {
+        let (params, codes, stride) = q4tp_sections(rows, cols);
+        let mut out: Vec<u8> = (0..rows * (cols / GROUP_SIZE) * Q4TP_NIB).map(|_| noise.next() as u8).collect();
+        assert_eq!(out.len(), params);
+        for r in 0..rows {
+            let lo = -(5.0 * (cols as f32).sqrt()).log2() + 0.1 * (r % 5) as f32;
+            out.extend(f32_to_f16(lo).to_le_bytes());
+            out.extend(f32_to_f16(0.03).to_le_bytes());
+        }
+        assert_eq!(out.len(), codes);
+        for _ in 0..rows {
+            let mut row = vec![0u8; stride];
+            for g in 0..cols / GROUP_SIZE {
+                q4tp_put_code(&mut row, g, (noise.next() % 32) as usize);
+            }
+            out.extend(row);
+        }
+        out
+    }
+
+    /// An LFM3 stack of five layers (convolution, full attention, convolution,
+    /// attention in a window of 40, full attention) with gated heads `hd` wide
+    /// over half as many key heads, projections and head in `dtypes` by turns,
+    /// or the very values of that file as f32 matrices (`decoded`): the host's
+    /// q8 and q4tp kernels round their inputs to 8 bits, the device's do not.
+    fn small_stack(name: &str, hd: usize, dtypes: [TensorDtype; 2], decoded: bool) -> Pipeline {
+        let (nh, inter) = (2 * HIDDEN / hd, 384);
+        let nkv = nh / 2;
+        let kinds = ["ShortConv", "FullAttention", "ShortConv", "SlidingAttention", "FullAttention"];
+        let arch: ModelArch = serde_json::from_value(json!({
+            "arch_name": "lfm3", "hidden_size": HIDDEN, "intermediate_size": inter, "num_layers": kinds.len(),
+            "num_attention_heads": nh, "num_kv_heads": nkv, "head_dim": hd, "vocab_size": VOCAB,
+            "layer_types": kinds, "rms_norm_eps": 1e-5, "norm_style": "qwen", "rope_theta": 1e6,
+            "tie_word_embeddings": true, "partial_rotary_factor": 1.0, "sliding_window": 40,
+            "rope_local_base_freq": 10000.0, "local_partial_rotary_factor": 1.0,
+            "global_partial_rotary_factor": 0.5, "attention_sink": false, "max_position_embeddings": 4096,
+            "linear_conv_kernel_dim": 7, "linear_num_key_heads": null, "linear_num_value_heads": null,
+        }))
+        .unwrap();
+        let header = CmfHeader {
+            format: "cmf".into(),
+            version: cortiq_core::CMF_VERSION,
+            arch,
+            quant_type: QuantType::Q8_2f,
+            provenance: None,
+            tokenizer_config: None,
+            section_hashes: None,
+            skills: Vec::new(),
+            shard: None,
+            calibration: None,
+            routing: None,
+            genome: None,
+            lineage: Vec::new(),
+            router: None,
+            segments: Vec::new(),
+        };
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        let mut tensors = Vec::new();
+        let mut matrix = |tensors: &mut Vec<TensorSpec>, name: String, rows: usize, cols: usize| {
+            let dtype = dtypes[tensors.len() % 2];
+            let data = match dtype {
+                TensorDtype::Q4TiledP => q4tp(&mut noise, rows, cols),
+                _ => {
+                    // columns of unequal size: the codec's input field is not flat
+                    let mut w = noise.vec(rows * cols, 1.5 / (cols as f32).sqrt());
+                    for (i, v) in w.iter_mut().enumerate() {
+                        *v *= 1.0 + 0.5 * ((i % cols) as f32 * 0.37).sin();
+                    }
+                    encode_q8_2f(&w, rows, cols)
+                }
+            };
+            let (dtype, data) = if decoded {
+                let mut w = vec![0f32; rows * cols];
+                match dtype {
+                    TensorDtype::Q4TiledP => dequant_q4tp(&data, rows, cols, &mut w),
+                    _ => dequant_q8_2f(&data, rows, cols, &mut w),
+                }
+                (TensorDtype::F32, w.iter().flat_map(|v| v.to_le_bytes()).collect())
+            } else {
+                (dtype, data)
+            };
+            tensors.push(TensorSpec { name, dtype, shape: vec![rows, cols], data });
+        };
+        let f16 = |tensors: &mut Vec<TensorSpec>, name: String, shape: Vec<usize>, at: f32, by: f32| {
+            let n: usize = shape.iter().product();
+            let data = (0..n).flat_map(|i| f32_to_f16(at + by * (i as f32 * 0.7).sin()).to_le_bytes()).collect();
+            tensors.push(TensorSpec { name, dtype: TensorDtype::F16, shape, data });
+        };
+        let t = &mut tensors;
+        matrix(t, "model.embed_tokens.weight".into(), VOCAB, HIDDEN);
+        f16(t, "model.norm.weight".into(), vec![HIDDEN], 1.0, 0.2);
+        for (li, kind) in kinds.iter().enumerate() {
+            let p = |leaf: &str| format!("model.layers.{li}.{leaf}.weight");
+            for (leaf, at) in [
+                ("input_layernorm", 1.0),
+                ("post_attention_layernorm", 0.6),
+                ("pre_feedforward_layernorm", 0.9),
+                ("post_feedforward_layernorm", 0.5),
+            ] {
+                f16(t, p(leaf), vec![HIDDEN], at, 0.2);
+            }
+            if *kind == "ShortConv" {
+                matrix(t, p("short_conv.in_proj"), 3 * HIDDEN, HIDDEN);
+                f16(t, p("short_conv.conv"), vec![HIDDEN, 1, 7], 0.1, 0.4);
+                matrix(t, p("short_conv.out_proj"), HIDDEN, HIDDEN);
+            } else {
+                matrix(t, p("self_attn.q_proj"), nh * hd, HIDDEN);
+                matrix(t, p("self_attn.k_proj"), nkv * hd, HIDDEN);
+                matrix(t, p("self_attn.v_proj"), nkv * hd, HIDDEN);
+                matrix(t, p("self_attn.o_proj"), HIDDEN, nh * hd);
+                f16(t, p("self_attn.q_norm"), vec![hd], 1.0, 0.3);
+                f16(t, p("self_attn.k_norm"), vec![hd], 0.8, 0.3);
+                f16(t, p("self_attn.g_proj"), vec![nh, HIDDEN], 0.0, 0.1);
+            }
+            matrix(t, p("mlp.gate_proj"), inter, HIDDEN);
+            matrix(t, p("mlp.up_proj"), inter, HIDDEN);
+            matrix(t, p("mlp.down_proj"), HIDDEN, inter);
+        }
+        // Metal maps whole pages of the file: the stack must not end in its
+        // last, partial one.
+        f16(t, "filler".into(), vec![32 << 10], 0.0, 0.0);
+        let dir = std::env::temp_dir().join(format!("cortiq-set-{}-{name}-{hd}-{dtypes:?}-{decoded}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stack.cmf");
+        CmfModel::write(&path, &header, &tensors, None, None).unwrap();
+        let model = Arc::new(CmfModel::open(&path).unwrap());
+        // Where an open file cannot be removed the temporary directory keeps it.
+        let _ = std::fs::remove_dir_all(&dir);
+        Pipeline::from_model(&model, crate::SamplerConfig::default()).unwrap()
+    }
+
+    /// The largest difference of a row over the row's largest value.
+    fn worst_row(got: &[f32], want: &[f32], width: usize) -> f32 {
+        assert_eq!(got.len(), want.len());
+        got.chunks_exact(width)
+            .zip(want.chunks_exact(width))
+            .map(|(g, w)| {
+                let top = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+                g.iter().zip(w).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / top
+            })
+            .fold(0f32, f32::max)
+    }
+
+    /// The device's hidden rows and log-probabilities against the host's: a
+    /// state and three questions over several attention tiles and into a part
+    /// of one, rows without a state, a row shorter than a tile, and the first
+    /// again over the buffers the others left.
+    ///
+    /// `half`: whether the backend's GEMM over this dtype takes f16 inputs.
+    fn device_rows_match(backend: &str, half: fn(TensorDtype) -> bool) {
+        let _gpu = crate::gpu::test_gpu_env(backend);
+        if !crate::gpu::enabled_here() {
+            eprintln!("no {backend} device: skipped");
+            return;
+        }
+        let (q8, q4) = (TensorDtype::Q8_2f, TensorDtype::Q4TiledP);
+        for (hd, dtypes) in [(128, [q8, q8]), (64, [q8, q8]), (128, [q4, q4]), (32, [q4, q4]), (64, [q8, q4])] {
+            let stack = small_stack(backend, hd, dtypes, false);
+            let twin = small_stack(backend, hd, dtypes, true);
+            let (tolerance, tolerance_lp) = if dtypes.into_iter().any(half) { (1e-1, 5e-3) } else { (2e-4, 2e-5) };
+            for (i, (t, state, ends)) in [
+                (211, 133, vec![150, 171, 211]),
+                (140, 0, vec![70, 140]),
+                (21, 9, vec![15, 21]),
+                (211, 133, vec![150, 171, 211]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rows = Noise(41 + i as u64 % 3).vec(t * HIDDEN, 1.0);
+                let group: Vec<i32> =
+                    (0..t).map(|r| if r < state { -1 } else { ends.iter().position(|&e| r < e).unwrap() as i32 }).collect();
+                let mask = SetMask { state, group: &group };
+                let slots: Vec<usize> = ends.iter().map(|e| e - 1).collect();
+                let host = twin.forward_masked_host(&rows, t, &mask).unwrap();
+                let picked: Vec<f32> =
+                    slots.iter().flat_map(|&r| host[r * HIDDEN..(r + 1) * HIDDEN].to_vec()).collect();
+                let host_lp = twin.log_probs_rows(&picked, slots.len());
+                let (device, mut lp) =
+                    stack.forward_masked_device(&rows, t, &mask, &slots).expect("the device runs this stack");
+                let off = worst_row(&device, &host, HIDDEN);
+                lp.truncate(slots.len() * VOCAB);
+                stack.log_softmax_rows(&mut lp);
+                let off_lp = worst_row(&lp, &host_lp, VOCAB);
+                eprintln!("{backend} {dtypes:?} heads of {hd}, {t} rows: worst row {off:.1e}, log-probabilities {off_lp:.1e}");
+                assert!(off < tolerance, "{backend} {dtypes:?} {hd} {t}: a row is {off} off the host's");
+                assert!(off_lp < tolerance_lp, "{backend} {dtypes:?} {hd} {t}: an answer is {off_lp} off the host's");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_set_forward_matches_the_host() {
+        device_rows_match("metal", |dtype| dtype == TensorDtype::Q4TiledP);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn wgpu_set_forward_matches_the_host() {
+        device_rows_match("wgpu", |_| crate::gpu_wgpu::lfm_set::on_matrix_units());
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn cuda_set_forward_matches_the_host() {
+        device_rows_match("cuda", |_| true);
+    }
+}

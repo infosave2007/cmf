@@ -54,6 +54,8 @@ const QB: usize = 512;
 pub(super) struct Pipes {
     pub(super) mm_nt: ComputePipelineState,
     pub(super) mm_nn: ComputePipelineState,
+    /// `mm_nt` over an f16 file's rows
+    pub(super) mm_nt_h: ComputePipelineState,
     rms: ComputePipelineState,
     add_norm: ComputePipelineState,
     gelu_mul: ComputePipelineState,
@@ -62,7 +64,7 @@ pub(super) struct Pipes {
     row_inv: ComputePipelineState,
     pool: ComputePipelineState,
     flash64: ComputePipelineState,
-    flash64s: ComputePipelineState,
+    pub(super) flash64s: ComputePipelineState,
 }
 
 static PIPES: OnceLock<Result<Pipes, String>> = OnceLock::new();
@@ -119,6 +121,7 @@ pub(super) fn pipes(c: &Ctx) -> Result<&'static Pipes, String> {
             Ok(Pipes {
                 mm_nt: pso("eg_mm_nt")?,
                 mm_nn: pso("eg_mm_nn")?,
+                mm_nt_h: pso("eg_mm_nt_h")?,
                 rms: pso("eg_rms")?,
                 add_norm: pso("eg_add_norm")?,
                 gelu_mul: pso("eg_gelu_mul")?,
@@ -177,31 +180,31 @@ struct EgAct {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct EgQkv {
-    ld: u32,
-    hd: u32,
-    nq: u32,
-    nkv: u32,
-    q_off: u32,
-    k_off: u32,
-    v_off: u32,
-    eps: f32,
+pub(super) struct EgQkv {
+    pub(super) ld: u32,
+    pub(super) hd: u32,
+    pub(super) nq: u32,
+    pub(super) nkv: u32,
+    pub(super) q_off: u32,
+    pub(super) k_off: u32,
+    pub(super) v_off: u32,
+    pub(super) eps: f32,
     /// RoPE section: `rotate_half` within each `sec` channels of a head
-    sec: u32,
-    pad0: u32,
+    pub(super) sec: u32,
+    pub(super) pad0: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct EgFlash {
-    ld: u32,
-    q_off: u32,
-    k_off: u32,
-    v_off: u32,
-    ldo: u32,
-    nq: u32,
-    group: u32,
-    scale: f32,
+pub(super) struct EgFlash {
+    pub(super) ld: u32,
+    pub(super) q_off: u32,
+    pub(super) k_off: u32,
+    pub(super) v_off: u32,
+    pub(super) ldo: u32,
+    pub(super) nq: u32,
+    pub(super) group: u32,
+    pub(super) scale: f32,
 }
 
 #[repr(C)]
@@ -578,7 +581,7 @@ impl<'a> Prog<'a> {
     }
 
     /// Y = rms(pre·X)·w
-    fn rms(&mut self, x: &Buffer, w: &Buffer, y: &Buffer, d: usize, n: usize, pre: f32) {
+    pub(super) fn rms(&mut self, x: &Buffer, w: &Buffer, y: &Buffer, d: usize, n: usize, pre: f32) {
         let prm = self.row(d, n, pre, 1.0, true);
         let p = self.p;
         let enc = self.rec.enc("rows");
@@ -637,7 +640,7 @@ impl<'a> Prog<'a> {
 
     /// q/k norm + RoPE, v norm, in place on the q|k|v rows
     #[allow(clippy::too_many_arguments)]
-    fn qkv(
+    pub(super) fn qkv(
         &mut self,
         qkv: &Buffer,
         qn: &Buffer,

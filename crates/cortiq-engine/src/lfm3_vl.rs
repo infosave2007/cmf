@@ -43,7 +43,7 @@ use crate::mimo_vision::{MimoProcessorConfig, VisualInput, VisualKind};
 use crate::pool::Pool;
 use cortiq_core::CmfModel;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Tensor whose presence marks a vision-capable LFM3 file.
 pub const PATCHIFIER: &str = "vision_tower.patchifier.weight";
@@ -472,18 +472,57 @@ pub(crate) fn load_proj(model: &Arc<CmfModel>, name: &str, rows: usize, cols: us
     Ok(Dense { w, rows, cols })
 }
 
+/// A projection of the tower by its place in the file. The device reads the
+/// file's own f16 rows; the f32 operand of the host GEMM is made the first
+/// time the host path runs it.
+struct Mat {
+    name: String,
+    idx: usize,
+    rows: usize,
+    cols: usize,
+    host: OnceLock<Result<Dense, String>>,
+}
+
+impl Mat {
+    fn find(model: &CmfModel, name: &str, rows: usize, cols: usize) -> Result<Self, String> {
+        let idx = model
+            .tensors
+            .iter()
+            .position(|e| e.name == name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        if model.tensors[idx].shape.iter().product::<usize>() != rows * cols {
+            return Err(format!("tensor '{name}' has shape {:?}, expected [{rows}, {cols}]", model.tensors[idx].shape));
+        }
+        Ok(Self { name: name.to_string(), idx, rows, cols, host: OnceLock::new() })
+    }
+
+    fn at(&self) -> crate::gpu::SetW {
+        (self.idx, self.rows, self.cols)
+    }
+
+    /// `y[n, rows] = x[n, cols] · Wᵀ` on the host.
+    fn matmat(&self, model: &Arc<CmfModel>, x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) -> Result<(), String> {
+        self.host
+            .get_or_init(|| load_proj(model, &self.name, self.rows, self.cols))
+            .as_ref()
+            .map_err(Clone::clone)?
+            .matmat(x, n, y, pool);
+        Ok(())
+    }
+}
+
 enum Mixer {
     Conv {
-        in_proj: Dense,
+        in_proj: Mat,
         /// `[channel][ky][kx]`, the source `[C, 1, k, k]` flattened.
         taps: Vec<f32>,
-        out_proj: Dense,
+        out_proj: Mat,
     },
     Attn {
-        q: Dense,
-        k: Dense,
-        v: Dense,
-        o: Dense,
+        q: Mat,
+        k: Mat,
+        v: Mat,
+        o: Mat,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
     },
@@ -493,22 +532,28 @@ struct Layer {
     op_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
     mixer: Mixer,
-    w1: Dense,
-    w3: Dense,
-    w2: Dense,
+    w1: Mat,
+    w3: Mat,
+    w2: Mat,
+}
+
+/// `CMF_LFM3_VL_PROF=1`: wall time of the picture path's stages on stderr.
+pub(crate) fn prof_on() -> bool {
+    std::env::var("CMF_LFM3_VL_PROF").as_deref() == Ok("1")
 }
 
 /// The LFM3-VL vision tower and projector.
 pub struct Lfm3VlTower {
     pub cfg: Lfm3VlConfig,
-    patchifier: Dense,
+    model: Arc<CmfModel>,
+    patchifier: Mat,
     emb_norm: Vec<f32>,
     layers: Vec<Layer>,
     ln_w: Vec<f32>,
     ln_b: Vec<f32>,
-    l1: Dense,
+    l1: Mat,
     l1_b: Vec<f32>,
-    l2: Dense,
+    l2: Mat,
     l2_b: Vec<f32>,
     pool: Option<Arc<Pool>>,
     gpu_attention: bool,
@@ -572,40 +617,41 @@ impl Lfm3VlTower {
             let p = |leaf: &str| format!("vision_tower.layers.{i}.{leaf}");
             let mixer = if attn {
                 Mixer::Attn {
-                    q: load_proj(model, &p("self_attn.q_proj.weight"), qd, d)?,
-                    k: load_proj(model, &p("self_attn.k_proj.weight"), kvd, d)?,
-                    v: load_proj(model, &p("self_attn.v_proj.weight"), kvd, d)?,
-                    o: load_proj(model, &p("self_attn.out_proj.weight"), d, qd)?,
+                    q: Mat::find(model, &p("self_attn.q_proj.weight"), qd, d)?,
+                    k: Mat::find(model, &p("self_attn.k_proj.weight"), kvd, d)?,
+                    v: Mat::find(model, &p("self_attn.v_proj.weight"), kvd, d)?,
+                    o: Mat::find(model, &p("self_attn.out_proj.weight"), d, qd)?,
                     q_norm: load_vec(model, &p("self_attn.q_layernorm.weight"), hd)?,
                     k_norm: load_vec(model, &p("self_attn.k_layernorm.weight"), hd)?,
                 }
             } else {
                 Mixer::Conv {
-                    in_proj: load_proj(model, &p("conv.in_proj.weight"), 3 * d, d)?,
+                    in_proj: Mat::find(model, &p("conv.in_proj.weight"), 3 * d, d)?,
                     taps: load_vec(model, &p("conv.spatial_conv.weight"), d * kk)?,
-                    out_proj: load_proj(model, &p("conv.out_proj.weight"), d, d)?,
+                    out_proj: Mat::find(model, &p("conv.out_proj.weight"), d, d)?,
                 }
             };
             layers.push(Layer {
                 op_norm: load_vec(model, &p("operator_norm.weight"), d)?,
                 ffn_norm: load_vec(model, &p("ffn_norm.weight"), d)?,
                 mixer,
-                w1: load_proj(model, &p("feed_forward.w1.weight"), inter, d)?,
-                w3: load_proj(model, &p("feed_forward.w3.weight"), inter, d)?,
-                w2: load_proj(model, &p("feed_forward.w2.weight"), d, inter)?,
+                w1: Mat::find(model, &p("feed_forward.w1.weight"), inter, d)?,
+                w3: Mat::find(model, &p("feed_forward.w3.weight"), inter, d)?,
+                w2: Mat::find(model, &p("feed_forward.w2.weight"), d, inter)?,
             });
         }
         let merged = d * cfg.merge_size * cfg.merge_size;
         let mp = |leaf: &str| format!("multi_modal_projector.{leaf}");
         Ok(Self {
-            patchifier: load_proj(model, PATCHIFIER, d, cfg.patch_dim())?,
+            model: model.clone(),
+            patchifier: Mat::find(model, PATCHIFIER, d, cfg.patch_dim())?,
             emb_norm: load_vec(model, "vision_tower.embedding_norm.weight", d)?,
             layers,
             ln_w: load_vec(model, &mp("layer_norm.weight"), d)?,
             ln_b: load_vec(model, &mp("layer_norm.bias"), d)?,
-            l1: load_proj(model, &mp("linear_1.weight"), cfg.projector_hidden, merged)?,
+            l1: Mat::find(model, &mp("linear_1.weight"), cfg.projector_hidden, merged)?,
             l1_b: load_vec(model, &mp("linear_1.bias"), cfg.projector_hidden)?,
-            l2: load_proj(model, &mp("linear_2.weight"), cfg.text_hidden, cfg.projector_hidden)?,
+            l2: Mat::find(model, &mp("linear_2.weight"), cfg.text_hidden, cfg.projector_hidden)?,
             l2_b: load_vec(model, &mp("linear_2.bias"), cfg.text_hidden)?,
             pool,
             gpu_attention: std::env::var("CMF_LFM3_VL_GPU_ATTN").as_deref() != Ok("0"),
@@ -817,19 +863,112 @@ impl Lfm3VlTower {
         }
     }
 
-    /// The tower and projector over one image or video: `[tokens, text_hidden]`.
+    /// The tower and projector over one image or video: `[tokens, text_hidden]`,
+    /// in one device submission where a backend runs it
+    /// (`gpu::lfm3_vis_encode`, `CMF_LFM3_VL_DEVICE=0` declines), else on the
+    /// host.
     pub fn forward(&self, input: &VisualInput) -> Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        let n = input.grid_t * input.grid_h * input.grid_w;
+        if input.patch_dim != c.patch_dim() || input.rows.len() != n * c.patch_dim() {
+            return Err("lfm3_vl: patch rows do not match the tower".into());
+        }
+        if let Some(out) = self.forward_device(input) {
+            return Ok(out);
+        }
+        self.forward_host(input)
+    }
+
+    /// The same on the device, or None: no backend for it, a weight outside
+    /// its kernels, or rows that came back non-finite.
+    pub fn forward_device(&self, input: &VisualInput) -> Option<Vec<f32>> {
+        use crate::gpu::{Lfm3VisArgs, Lfm3VisLayer, Lfm3VisMixer};
+        if std::env::var("CMF_LFM3_VL_DEVICE").as_deref() == Ok("0") || !crate::gpu::enabled_here() {
+            return None;
+        }
+        let c = &self.cfg;
+        let t0 = std::time::Instant::now();
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| Lfm3VisLayer {
+                op_norm: &l.op_norm,
+                ffn_norm: &l.ffn_norm,
+                mixer: match &l.mixer {
+                    Mixer::Conv { in_proj, taps, out_proj } => {
+                        Lfm3VisMixer::Conv { in_proj: in_proj.at(), taps, out_proj: out_proj.at() }
+                    }
+                    Mixer::Attn { q, k, v, o, q_norm, k_norm } => {
+                        Lfm3VisMixer::Attn { q: q.at(), k: k.at(), v: v.at(), o: o.at(), q_norm, k_norm }
+                    }
+                },
+                w1: l.w1.at(),
+                w3: l.w3.at(),
+                w2: l.w2.at(),
+            })
+            .collect();
+        // Half a head's lanes: the other half repeats the angles.
+        let half = c.head_dim / 2;
+        let (cos, sin) = self.rope_tables(&self.frame_coords(input.grid_h, input.grid_w));
+        let halve = |t: &[f32]| -> Vec<f32> {
+            t.chunks_exact(c.head_dim).flat_map(|r| r[..half].iter().copied()).collect()
+        };
+        let (cos, sin) = (halve(&cos), halve(&sin));
+        let args = Lfm3VisArgs {
+            model: &self.model,
+            patchifier: self.patchifier.at(),
+            emb_norm: &self.emb_norm,
+            layers,
+            ln_w: &self.ln_w,
+            ln_b: &self.ln_b,
+            l1: self.l1.at(),
+            l1_b: &self.l1_b,
+            l2: self.l2.at(),
+            l2_b: &self.l2_b,
+            hidden: c.hidden,
+            heads: c.heads,
+            kv_heads: c.kv_heads,
+            head_dim: c.head_dim,
+            inter: c.intermediate,
+            kernel: c.conv_kernel,
+            merge: c.merge_size,
+            norm_eps: c.norm_eps as f32,
+            ln_eps: c.projector_eps as f32,
+            grid: (input.grid_t, input.grid_h, input.grid_w),
+            cos: &cos,
+            sin: &sin,
+            prof: prof_on(),
+        };
+        let mut out = vec![0f32; input.tokens() * c.text_hidden];
+        if !crate::gpu::lfm3_vis_encode(&args, &input.rows, &mut out) {
+            return None;
+        }
+        if !out.iter().all(|v| v.is_finite()) {
+            tracing::warn!("lfm3_vl: the device tower produced non-finite rows — the host path answers");
+            return None;
+        }
+        if prof_on() {
+            eprintln!("lfm3-vl: tower on the device, {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Some(out)
+    }
+
+    /// The same on the host, f32 throughout; a device takes only its
+    /// attention, where one answers `dit_attention` (`CMF_LFM3_VL_GPU_ATTN=0`
+    /// keeps that here too).
+    pub fn forward_host(&self, input: &VisualInput) -> Result<Vec<f32>, String> {
         let c = &self.cfg;
         let pool = self.pool.as_deref();
         let (d, hd) = (c.hidden, c.head_dim);
         let (gt, gh, gw) = (input.grid_t, input.grid_h, input.grid_w);
         let l = gh * gw;
         let n = gt * l;
-        if input.patch_dim != c.patch_dim() || input.rows.len() != n * c.patch_dim() {
-            return Err("lfm3_vl: patch rows do not match the tower".into());
-        }
+        let prof = prof_on();
+        let t0 = std::time::Instant::now();
+        // patch embedding, conv mixers, attention, FFNs, projector
+        let mut spent = [0f64; 5];
         let mut x = vec![0f32; n * d];
-        self.patchifier.matmat(&input.rows, n, &mut x, pool);
+        self.patchifier.matmat(&self.model, &input.rows, n, &mut x, pool)?;
         let mut xn = vec![0f32; n * d];
         rms_rows(&x, &self.emb_norm, c.norm_eps, &mut xn, pool);
         std::mem::swap(&mut x, &mut xn);
@@ -838,12 +977,14 @@ impl Lfm3VlTower {
         let (cos, sin): (Vec<f32>, Vec<f32>) = (cos1.repeat(gt), sin1.repeat(gt));
         let (qd, kvd) = (c.heads * hd, c.kv_heads * hd);
         let mut mix = vec![0f32; n * d];
+        spent[0] = t0.elapsed().as_secs_f64();
         for layer in &self.layers {
+            let t_mix = std::time::Instant::now();
             rms_rows(&x, &layer.op_norm, c.norm_eps, &mut xn, pool);
             match &layer.mixer {
                 Mixer::Conv { in_proj, taps, out_proj } => {
                     let mut bcx = vec![0f32; n * 3 * d];
-                    in_proj.matmat(&xn, n, &mut bcx, pool);
+                    in_proj.matmat(&self.model, &xn, n, &mut bcx, pool)?;
                     let mut gated = vec![0f32; n * d];
                     for r in 0..n {
                         let row = &bcx[r * 3 * d..(r + 1) * 3 * d];
@@ -867,41 +1008,45 @@ impl Lfm3VlTower {
                             conv[r * d + j] *= bcx[r * 3 * d + d + j];
                         }
                     }
-                    out_proj.matmat(&conv, n, &mut mix, pool);
+                    out_proj.matmat(&self.model, &conv, n, &mut mix, pool)?;
                 }
                 Mixer::Attn { q, k, v, o, q_norm, k_norm } => {
                     let mut qb = vec![0f32; n * qd];
                     let mut kb = vec![0f32; n * kvd];
                     let mut vb = vec![0f32; n * kvd];
-                    q.matmat(&xn, n, &mut qb, pool);
-                    k.matmat(&xn, n, &mut kb, pool);
-                    v.matmat(&xn, n, &mut vb, pool);
+                    q.matmat(&self.model, &xn, n, &mut qb, pool)?;
+                    k.matmat(&self.model, &xn, n, &mut kb, pool)?;
+                    v.matmat(&self.model, &xn, n, &mut vb, pool)?;
                     self.norm_rope(&mut qb, c.heads, q_norm, &cos, &sin);
                     self.norm_rope(&mut kb, c.kv_heads, k_norm, &cos, &sin);
                     let mut ao = vec![0f32; n * qd];
                     for t in 0..gt {
                         self.attend(&qb, &kb, &vb, t * l, l, &mut ao);
                     }
-                    o.matmat(&ao, n, &mut mix, pool);
+                    o.matmat(&self.model, &ao, n, &mut mix, pool)?;
                 }
             }
             for (a, &b) in x.iter_mut().zip(&mix) {
                 *a += b;
             }
+            spent[1 + usize::from(matches!(layer.mixer, Mixer::Attn { .. }))] += t_mix.elapsed().as_secs_f64();
+            let t_ffn = std::time::Instant::now();
             rms_rows(&x, &layer.ffn_norm, c.norm_eps, &mut xn, pool);
             let inter = c.intermediate;
             let mut g = vec![0f32; n * inter];
             let mut u = vec![0f32; n * inter];
-            layer.w1.matmat(&xn, n, &mut g, pool);
-            layer.w3.matmat(&xn, n, &mut u, pool);
+            layer.w1.matmat(&self.model, &xn, n, &mut g, pool)?;
+            layer.w3.matmat(&self.model, &xn, n, &mut u, pool)?;
             for (a, &b) in g.iter_mut().zip(&u) {
                 *a = *a / (1.0 + (-*a).exp()) * b;
             }
-            layer.w2.matmat(&g, n, &mut mix, pool);
+            layer.w2.matmat(&self.model, &g, n, &mut mix, pool)?;
             for (a, &b) in x.iter_mut().zip(&mix) {
                 *a += b;
             }
+            spent[3] += t_ffn.elapsed().as_secs_f64();
         }
+        let t_proj = std::time::Instant::now();
         // Projector: LayerNorm per row, 2×2 merge blocks (consecutive rows)
         // into one row, linear → exact GELU → linear.
         for r in 0..n {
@@ -916,14 +1061,26 @@ impl Lfm3VlTower {
         let m2 = c.merge_size * c.merge_size;
         let tokens = n / m2;
         let mut h1 = vec![0f32; tokens * c.projector_hidden];
-        self.l1.matmat(&x, tokens, &mut h1, pool);
+        self.l1.matmat(&self.model, &x, tokens, &mut h1, pool)?;
         add_bias(&mut h1, &self.l1_b);
         for v in h1.iter_mut() {
             *v = (0.5 * *v as f64 * (1.0 + erf(*v as f64 / std::f64::consts::SQRT_2))) as f32;
         }
         let mut out = vec![0f32; tokens * c.text_hidden];
-        self.l2.matmat(&h1, tokens, &mut out, pool);
+        self.l2.matmat(&self.model, &h1, tokens, &mut out, pool)?;
         add_bias(&mut out, &self.l2_b);
+        spent[4] = t_proj.elapsed().as_secs_f64();
+        if prof {
+            eprintln!(
+                "lfm3-vl: tower on the host, {n} patches: embed {:.1} ms, conv {:.1} ms, attention {:.1} ms, FFN {:.1} ms, projector {:.1} ms; {:.1} ms in all",
+                spent[0] * 1e3,
+                spent[1] * 1e3,
+                spent[2] * 1e3,
+                spent[3] * 1e3,
+                spent[4] * 1e3,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
         if !out.iter().all(|v| v.is_finite()) {
             return Err("lfm3_vl: the tower produced non-finite rows".into());
         }
@@ -1265,5 +1422,228 @@ mod tests {
         assert!(items.is_empty());
         let other = vec![json!({"role": "user", "content": [{"type": "file", "file": {}}]})];
         assert!(normalize(&other).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tower_tests {
+    use super::*;
+    use cortiq_core::format::{CmfHeader, TensorSpec};
+    use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
+
+    /// xorshift values in [-1, 1).
+    struct Noise(u64);
+
+    impl Noise {
+        fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    ((self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale
+                })
+                .collect()
+        }
+    }
+
+    /// A tower of four layers (conv, attention, conv, attention), two query
+    /// heads over one key head of 64, 4-pixel patches, every matrix f16.
+    fn small_tower(name: &str) -> Lfm3VlTower {
+        let (d, hd, inter, ph, th) = (128, 64, 160, 192, 100);
+        let config = json!({
+            "vision_config": {
+                "hidden_size": d, "num_attention_heads": 2, "num_key_value_heads": 1,
+                "num_hidden_layers": 4, "intermediate_size": inter, "conv_kernel_size": 3,
+                "layer_types": ["conv", "full_attention", "conv", "full_attention"],
+                "patch_size": 4, "temporal_patch_size": 2, "spatial_merge_size": 2, "norm_eps": 1e-5,
+                "rope_parameters": {"rope_type": "axial", "rope_theta": 1e6},
+            },
+            "text_config": {"hidden_size": th},
+            "projector_hidden_act": "gelu", "projector_hidden_size": ph, "projector_layer_norm_eps": 1e-5,
+            "image_token_id": 1, "video_token_id": 2, "downsample_factor": 2,
+        });
+        let processor = json!({
+            "image_processor": {
+                "size": {"shortest_edge": 64, "longest_edge": 1 << 20},
+                "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "rescale_factor": 1.0 / 255.0,
+                "patch_size": 4, "merge_size": 2, "temporal_patch_size": 2,
+            },
+            "video_processor": {
+                "fps": 2.0, "min_frames": 2, "max_frames": 16,
+                "size": {"shortest_edge": 64, "longest_edge": 1 << 20},
+            },
+        });
+        let arch: ModelArch = serde_json::from_value(json!({
+            "arch_name": "lfm3", "hidden_size": th, "intermediate_size": 2, "num_layers": 1,
+            "num_attention_heads": 1, "num_kv_heads": 1, "head_dim": 2, "vocab_size": 2,
+            "layer_types": ["FullAttention"], "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+            "max_position_embeddings": 16, "linear_conv_kernel_dim": 0, "linear_num_key_heads": 0,
+            "linear_num_value_heads": 0,
+        }))
+        .unwrap();
+        let header = CmfHeader {
+            format: "cmf".into(),
+            version: cortiq_core::CMF_VERSION,
+            arch,
+            quant_type: QuantType::F16,
+            provenance: Some(json!({"lfm3_vl": {"config": config, "processor": processor}})),
+            tokenizer_config: None,
+            section_hashes: None,
+            skills: Vec::new(),
+            shard: None,
+            calibration: None,
+            routing: None,
+            genome: None,
+            lineage: Vec::new(),
+            router: None,
+            segments: Vec::new(),
+        };
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        let mut tensors = Vec::new();
+        let mut put = |name: String, shape: Vec<usize>, v: Vec<f32>| {
+            let data = v.iter().flat_map(|&x| cortiq_core::quant::f32_to_f16(x).to_le_bytes()).collect();
+            tensors.push(TensorSpec { name, dtype: TensorDtype::F16, shape, data });
+        };
+        let mut matrix = |put: &mut dyn FnMut(String, Vec<usize>, Vec<f32>), name: String, rows: usize, cols: usize| {
+            let w = noise.vec(rows * cols, 2.0 / (cols as f32).sqrt());
+            put(name, vec![rows, cols], w);
+        };
+        let gains = |n: usize, at: f32| (0..n).map(|i| at + 0.3 * (i as f32 * 0.7).sin()).collect::<Vec<f32>>();
+        matrix(&mut put, PATCHIFIER.into(), d, 96);
+        put("vision_tower.embedding_norm.weight".into(), vec![d], gains(d, 1.0));
+        for i in 0..4 {
+            let p = |leaf: &str| format!("vision_tower.layers.{i}.{leaf}");
+            put(p("operator_norm.weight"), vec![d], gains(d, 0.9));
+            put(p("ffn_norm.weight"), vec![d], gains(d, 1.1));
+            if i % 2 == 0 {
+                matrix(&mut put, p("conv.in_proj.weight"), 3 * d, d);
+                matrix(&mut put, p("conv.out_proj.weight"), d, d);
+                let taps = gains(9 * d, 0.2).iter().enumerate().map(|(t, v)| v - 0.03 * (t % 9) as f32).collect();
+                put(p("conv.spatial_conv.weight"), vec![d, 1, 3, 3], taps);
+            } else {
+                matrix(&mut put, p("self_attn.q_proj.weight"), 2 * hd, d);
+                matrix(&mut put, p("self_attn.k_proj.weight"), hd, d);
+                matrix(&mut put, p("self_attn.v_proj.weight"), hd, d);
+                matrix(&mut put, p("self_attn.out_proj.weight"), d, 2 * hd);
+                put(p("self_attn.q_layernorm.weight"), vec![hd], gains(hd, 1.0));
+                put(p("self_attn.k_layernorm.weight"), vec![hd], gains(hd, 0.8));
+            }
+            matrix(&mut put, p("feed_forward.w1.weight"), inter, d);
+            matrix(&mut put, p("feed_forward.w3.weight"), inter, d);
+            matrix(&mut put, p("feed_forward.w2.weight"), d, inter);
+        }
+        let mp = |leaf: &str| format!("multi_modal_projector.{leaf}");
+        put(mp("layer_norm.weight"), vec![d], gains(d, 1.0));
+        put(mp("layer_norm.bias"), vec![d], gains(d, 0.0));
+        matrix(&mut put, mp("linear_1.weight"), ph, 4 * d);
+        put(mp("linear_1.bias"), vec![ph], gains(ph, 0.1));
+        matrix(&mut put, mp("linear_2.weight"), th, ph);
+        put(mp("linear_2.bias"), vec![th], gains(th, -0.1));
+        // Metal maps whole pages of the file: the tower must not end in its
+        // last, partial one.
+        put("filler".into(), vec![32 << 10], vec![0.0; 32 << 10]);
+        let dir = std::env::temp_dir().join(format!("cortiq-lfm3-vl-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tower.cmf");
+        CmfModel::write(&path, &header, &tensors, None, None).unwrap();
+        let model = Arc::new(CmfModel::open(&path).unwrap());
+        // Where an open file cannot be removed the temporary directory keeps it.
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut tower = Lfm3VlTower::from_model(&model, None).unwrap();
+        tower.gpu_attention = false;
+        tower
+    }
+
+    fn noise_input(tower: &Lfm3VlTower, (grid_t, grid_h, grid_w): (usize, usize, usize), seed: u64) -> VisualInput {
+        let patch_dim = tower.cfg.patch_dim();
+        VisualInput {
+            kind: if grid_t > 1 { VisualKind::Video } else { VisualKind::Image },
+            rows: Noise(seed).vec(grid_t * grid_h * grid_w * patch_dim, 1.0),
+            grid_t,
+            grid_h,
+            grid_w,
+            patch_dim,
+            merge_size: tower.cfg.merge_size,
+            timestamps: Vec::new(),
+            frame_indices: Vec::new(),
+            resized: (grid_h * tower.cfg.patch_size, grid_w * tower.cfg.patch_size),
+        }
+    }
+
+    /// The largest difference of a row over the row's largest value.
+    fn worst_row(got: &[f32], want: &[f32], width: usize) -> f32 {
+        assert_eq!(got.len(), want.len());
+        got.chunks_exact(width)
+            .zip(want.chunks_exact(width))
+            .map(|(g, w)| {
+                let top = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+                g.iter().zip(w).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / top
+            })
+            .fold(0f32, f32::max)
+    }
+
+    /// The device tower's rows against the host's: a picture whose frame is
+    /// not a multiple of the attention's tiles, a single merge block, a clip,
+    /// and the first again over the buffers the others left.
+    fn device_rows_match(backend: &str) {
+        let _gpu = crate::gpu::test_gpu_env(backend);
+        if !crate::gpu::enabled_here() {
+            eprintln!("no {backend} device: skipped");
+            return;
+        }
+        let tower = small_tower(backend);
+        for (i, grid) in [(1, 10, 14), (1, 2, 2), (3, 6, 8), (1, 10, 14)].into_iter().enumerate() {
+            let input = noise_input(&tower, grid, 77 + i as u64);
+            let host = tower.forward_host(&input).unwrap();
+            let device = tower.forward_device(&input).expect("the device runs this tower");
+            let off = worst_row(&device, &host, tower.cfg.text_hidden);
+            eprintln!("{backend} {grid:?}: worst row {off}");
+            assert!(off < 2e-5, "{backend} {grid:?}: a row is {off} off the host's");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_tower_matches_the_host() {
+        device_rows_match("metal");
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn wgpu_tower_matches_the_host() {
+        device_rows_match("wgpu");
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn cuda_tower_matches_the_host() {
+        device_rows_match("cuda");
+    }
+
+    /// The same on a released file (`CMF_LFM3_VL_MODEL=<path>`, `CMF_GPU`
+    /// picks the backend): a 640×352 picture and one of 4320 patches.
+    #[test]
+    #[ignore = "needs CMF_LFM3_VL_MODEL"]
+    fn released_tower_matches_the_host() {
+        let path = std::env::var("CMF_LFM3_VL_MODEL").expect("CMF_LFM3_VL_MODEL");
+        let model = Arc::new(CmfModel::open(path).unwrap());
+        let mut tower = Lfm3VlTower::from_model(&model, Pool::from_env()).unwrap();
+        tower.gpu_attention = false;
+        for (h, w) in [(352, 640), (960, 1152)] {
+            let mut data = Vec::with_capacity(h * w * 3);
+            for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                let wave = ((x as f32 / 37.0).sin() + (y as f32 / 23.0).cos()) * 40.0;
+                let block = if (x / 96 + y / 80) % 3 == 0 { 70.0 } else { 0.0 };
+                data.extend([120.0 + wave, 90.0 + block, 60.0 + block - wave].map(|v: f32| v as u8));
+            }
+            let frame = RgbFrame { width: w, height: h, data };
+            let input = prepare_image(&frame, &tower.cfg, None).unwrap();
+            let host = tower.forward_host(&input).unwrap();
+            let device = tower.forward_device(&input).expect("the device runs this tower");
+            let off = worst_row(&device, &host, tower.cfg.text_hidden);
+            eprintln!("{} patches: worst row {off}", input.grid_h * input.grid_w);
+            assert!(off < 1e-3, "{h}x{w}: a row is {off} off the host's");
+        }
     }
 }

@@ -575,26 +575,21 @@ extern "C" __global__ void ls_norm_add_rows(float* __restrict__ h, const float* 
     }
 }
 
-// The gated short convolution over `t` positions from an empty ring, a thread
-// a channel: bcx rows [B | C | x] (3h), taps [h][k] with tap k-1 on the
-// current position; y = C (tap[k-1] B x + sum tap[k-2-s] ring[s]).
-extern "C" __global__ void ls_sconv(const float* __restrict__ bcx, const float* __restrict__ taps, float* __restrict__ y, int h, int k, int t)
+// The gated short convolution over `t` positions from an empty ring, a thread a
+// (position, channel): bcx rows [B | C | x] (3h), taps [h][k] with tap k-1 on the
+// current position; y[r] = C[r] sum tap[k-1-s] (B x)[r-s], s <= r.
+extern "C" __global__ void ls_sconv(const float* __restrict__ bcx, const float* __restrict__ taps, float* __restrict__ y, int h, int k)
 {
-    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (ch >= h) return;
-    float ring[15];
-    for (int s = 0; s < 15; s++) ring[s] = 0.0f;
-    const float* tp = taps + (size_t)ch * k;
-    const int rl = k - 1;
-    for (int r = 0; r < t; r++) {
-        const float* row = bcx + (size_t)r * 3 * h;
-        const float bx = row[ch] * row[2 * h + ch];
-        float acc = tp[k - 1] * bx;
-        for (int s = 0; s < rl; s++) acc += tp[k - 2 - s] * ring[s];
-        y[(size_t)r * h + ch] = row[h + ch] * acc;
-        for (int s = rl; s > 1; s--) ring[s - 1] = ring[s - 2];
-        if (rl > 0) ring[0] = bx;
+    const float* tp = taps + (size_t)ch * k + k - 1;
+    const float* row = bcx + (size_t)r * 3 * h + ch;
+    float acc = 0.0f;
+    for (int s = 0; s < k && s <= r; s++) {
+        const float* b = row - (size_t)s * 3 * h;
+        acc += tp[-s] * (b[0] * b[2 * h]);
     }
+    y[(size_t)r * h + ch] = row[h] * acc;
 }
 
 // Per (head, row): the head's RMS norm (when `hasw`), then RoPE at the row's own

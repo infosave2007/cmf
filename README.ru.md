@@ -126,6 +126,35 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 Рассуждения думающей модели приходят в `reasoning_content`, ответ — в `content`;
 `"reasoning_format": "none"` оставляет рассуждения в `content` в виде `<think>…</think>`.
 
+## Изображения d1 и LFM3-VL на GPU
+
+Зрительная башня LFM3-VL, LFM3-Omni и d1 считается на GPU за один проход — на
+CUDA, Vulkan/DX12 и Metal: патчи один раз загружаются на карту, готовые строки
+текста один раз возвращаются. Веса читаются как в файле (f16), активации во всех
+умножениях f32, поэтому строки совпадают с башней на CPU в f32. Один запрос за
+раз через `cortiq serve`, медиана 30 запросов после прогрева:
+
+| d1-2B, кадр 640×360 и 4 вопроса (580 токенов) | q8_2f | q4tp | из них башня |
+|---|---:|---:|---:|
+| NVIDIA A100, CUDA | 92 мс | 92 мс | 33 мс |
+| NVIDIA A100, Vulkan | 154 мс | 154 мс | 58 мс |
+| Apple M4, Metal | 867 мс (было 1692) | 895 мс (было 1617) | 143 мс |
+
+```sh
+cortiq serve d1-2b-q8_2f.cmf --port 8080
+curl http://127.0.0.1:8080/v1/system_one -H 'Content-Type: application/json' -d '{
+  "media": ["frame.jpg"],
+  "questions": {"gesture": {"type": "choice", "instructions": "Какой жест показывает рука?",
+                            "criteria": {"open_palm": "Открытая ладонь, пальцы разведены", "fist": "Сжатый кулак", "none": "Руки не видно"}}}}'
+```
+
+`CMF_LFM3_VL_DEVICE=0` оставляет башню на CPU; `CMF_LFM3_VL_PROF=1` печатает в
+stderr время каждого этапа (декодирование, масштабирование, башня, текстовый проход).
+
+Текстовый проход d1 через Vulkan считается на матричных блоках NVIDIA: операнды
+f16, суммы f32; `CMF_D1_COOP=0` оставляет ядра f32. `CMF_D1_PROF=1` печатает время
+прохода по видам операций (Metal, Vulkan/DX12).
+
 ## Primal VAE на CUDA (0.8.84)
 
 [Primal VAE](https://huggingface.co/infosave/primal_vae-cmf) теперь кодирует и декодирует и на CUDA, весь проход одним

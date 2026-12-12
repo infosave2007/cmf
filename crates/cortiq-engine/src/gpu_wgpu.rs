@@ -73,6 +73,7 @@ pub(crate) mod o1_stages;
 pub(crate) mod gemma_batch;
 /// d1's one-pass `set` forward over an LFM3 stack.
 pub(crate) mod lfm_set;
+pub(crate) mod lfm_vis;
 /// Warp-per-row q4tp decode matvecs (bit-identical to the 16nl rows).
 pub(crate) mod amd_mv;
 /// Flash-decoding split attend of the decode graph (subgroups, all lanes).

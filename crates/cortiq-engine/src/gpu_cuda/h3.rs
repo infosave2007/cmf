@@ -62,6 +62,9 @@ pub use sam3::{sam3_attn_core, sam3_attn_sep, sam3_conv2d, sam3_convt2x2, sam3_m
 #[path = "vit.rs"]
 mod vit;
 pub use vit::{sam_encode, vit_encode};
+#[path = "lfm_vis.rs"]
+mod lfm_vis;
+pub use lfm_vis::lfm3_vis_encode;
 #[path = "gigaam.rs"]
 mod gigaam;
 pub use gigaam::{gigaam_encode, gigaam_encode_feats, gigaam_vad};
@@ -1687,7 +1690,7 @@ unsafe fn lfm_set(
                 let k_i = *kernel as i32;
                 unsafe {
                     ls_mm(c, st, model, *in_proj, xn, bcx, t, prec)?;
-                    c.launch(f.ls_sconv, (hs.div_ceil(128) as u32, 1), 128, 0, kargs!(bcx, tp.ptr, ao, hs_i, k_i, t_i))?;
+                    c.launch(f.ls_sconv, (hs.div_ceil(128) as u32, t as u32), 128, 0, kargs!(bcx, tp.ptr, ao, hs_i, k_i))?;
                     ls_mm(c, st, model, *out_proj, ao, mix, t, prec)?;
                 }
             }

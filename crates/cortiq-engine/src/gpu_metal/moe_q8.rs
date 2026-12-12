@@ -268,7 +268,42 @@ pub(super) fn enc_mm_rows(
     cols: usize,
     xcol: bool,
 ) {
-    enc.set_compute_pipeline_state(&p.mm);
+    enc_mm_rows_with(&p.mm, enc, fbuf, abs, xs, x_row, y, y_row, nb, rows, cols, xcol)
+}
+
+/// The blob GEMM in another operand precision: `q8f_mul_mm_blob` compiled
+/// with `Q8MM_MODE` = `mode` (see the kernel).
+pub(super) fn mm_mode(c: &Ctx, mode: u32) -> Result<ComputePipelineState, String> {
+    let opts = metal::CompileOptions::new();
+    opts.set_language_version(metal::MTLLanguageVersion::V3_0);
+    let src = format!("#define Q8MM_MODE {mode}\n{QMSL}");
+    let lib = c
+        ._device
+        .new_library_with_source(&src, &opts)
+        .map_err(|e| format!("q8 blob GEMM (mode {mode}) compile: {e}"))?;
+    let f = lib.get_function("q8f_mul_mm_blob", None).map_err(|e| format!("q8f_mul_mm_blob: {e}"))?;
+    c._device
+        .new_compute_pipeline_state_with_function(&f)
+        .map_err(|e| format!("pipeline q8f_mul_mm_blob: {e}"))
+}
+
+/// [`enc_mm_rows`] through the given pipeline (one of [`mm_mode`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn enc_mm_rows_with(
+    mm: &ComputePipelineState,
+    enc: &ComputeCommandEncoderRef,
+    fbuf: &WeightArena,
+    abs: usize,
+    xs: &Buffer,
+    x_row: usize,
+    y: &Buffer,
+    y_row: usize,
+    nb: usize,
+    rows: usize,
+    cols: usize,
+    xcol: bool,
+) {
+    enc.set_compute_pipeline_state(mm);
     fbuf.bind(enc, 0, abs);
     enc.set_buffer(1, Some(xs), (x_row * cols * 4) as u64);
     enc.set_buffer(2, Some(y), (y_row * rows * 4) as u64);
