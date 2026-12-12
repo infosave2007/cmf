@@ -1,14 +1,15 @@
 //! GEMMs through Metal 4's `matmul2d` (`tensor_mm_msl.metal`), which runs on
 //! the matrix units in the GPU cores of Apple10 (M5, A19): simdgroup
 //! matrices, which every other kernel here multiplies with, do not reach
-//! them. On older devices the same call is shader code of about the speed of
-//! ours, so it is taken by default on Apple10 only; `CMF_METAL_TENSOR=1`
-//! takes it on any device with Metal 4, `0` on none.
+//! them. On Apple9 (M3, M4) the same call is shader code, a little faster
+//! than ours (d1-2B, 580 rows on an M4: 649 → 617 ms of GEMMs for q8_2f), so
+//! both families take it; `CMF_METAL_TENSOR=1` takes it on any device with
+//! Metal 4, `0` on none.
 //!
 //! X is cast to f16 once per GEMM (a row past 2^14 by a power of two, which
 //! the result takes back), the weights are read where the file maps them:
-//! q8_2f codes as int8, f16 rows as they are, q4tp nibbles as uint4 with the
-//! group scales applied to the sums of 32 columns.
+//! q8_2f codes as int8, f16 rows as they are, q4tp either written out in f16
+//! first or as uint4 with the group scales applied to the sums of 32 columns.
 
 use super::{Ctx, WeightArena, io_buf_grow};
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLSize};
@@ -44,11 +45,10 @@ struct TmArgs {
     nb: u32,
     rows: u32,
     cols: u32,
-    ldx: u32,
     ldy: u32,
     y_off: u32,
     flags: u32,
-    pad: u32,
+    pad: [u32; 2],
 }
 
 /// One GEMM: `y[b][y_off + r] = Σ x[b][k]·w[r][k]`, rows of `y` `ldy` apart.
@@ -58,13 +58,21 @@ pub(super) struct Gemm<'a> {
     pub(super) abs: usize,
     pub(super) rows: usize,
     pub(super) cols: usize,
-    pub(super) x: &'a Buffer,
+    pub(super) x: X<'a>,
     pub(super) nb: usize,
     pub(super) y: &'a Buffer,
     pub(super) ldy: usize,
     pub(super) y_off: usize,
-    /// `x` is what the GEMM before this one multiplied.
-    pub(super) again: bool,
+}
+
+/// What a GEMM multiplies the weight with, `[nb][cols]` f32.
+#[derive(Clone, Copy)]
+pub(super) enum X<'a> {
+    Rows(&'a Buffer),
+    /// The rows the GEMM before this one had.
+    Again(&'a Buffer),
+    /// SiLU(gate)·up, the two planes each from a byte offset.
+    Gated([(&'a Buffer, u64); 2]),
 }
 
 /// The operands a forward writes out, sized once for its largest GEMM.
@@ -118,7 +126,7 @@ pub(crate) fn in_use() -> bool {
 
 /// Whether this device's GEMMs go through `matmul2d`.
 fn wanted(c: &Ctx) -> bool {
-    const APPLE10: i64 = 1010;
+    const APPLE9: i64 = 1009;
     const METAL4: i64 = 5002;
     static ON: OnceLock<[bool; 2]> = OnceLock::new();
     let [metal4, units] = *ON.get_or_init(|| {
@@ -126,7 +134,7 @@ fn wanted(c: &Ctx) -> bool {
         let units = match std::env::var("CMF_METAL_TENSOR").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
-            _ => supports(c, APPLE10),
+            _ => supports(c, APPLE9),
         };
         [metal4, units]
     });
@@ -148,6 +156,8 @@ pub(super) fn get(c: &Ctx) -> Option<&'static TensorMm> {
     .as_ref()
 }
 
+const APPLE10: i64 = 1010;
+
 fn build(c: &Ctx) -> Result<TensorMm, String> {
     // `64x32x4`: another result tile, for measurements.
     let tile = std::env::var("CMF_METAL_TENSOR_TILE")
@@ -156,7 +166,7 @@ fn build(c: &Ctx) -> Result<TensorMm, String> {
             let v: Vec<u64> = s.split('x').filter_map(|x| x.parse().ok()).collect();
             <[u64; 3]>::try_from(v).ok()
         })
-        .unwrap_or([64, 32, 4]);
+        .unwrap_or([32, 32, 1]);
     let opts = metal::CompileOptions::new();
     // SAFETY: MTLLanguageVersion4_0, past the end of metal-rs' enum; the
     // Metal 4 family means an OS that knows it.
@@ -171,7 +181,11 @@ fn build(c: &Ctx) -> Result<TensorMm, String> {
             .new_compute_pipeline_state_with_function(&f)
             .map_err(|e| format!("pipeline {name}: {e}"))
     };
-    let nib = std::env::var("CMF_METAL_TENSOR_Q4").as_deref() != Ok("f16");
+    let nib = match std::env::var("CMF_METAL_TENSOR_Q4").as_deref() {
+        Ok("nib") => true,
+        Ok("f16") => false,
+        _ => supports(c, APPLE10),
+    };
     Ok(TensorMm {
         x16: pso("tm_x16")?,
         i8: pso("tm_mm_i8")?,
@@ -185,6 +199,12 @@ fn build(c: &Ctx) -> Result<TensorMm, String> {
 }
 
 impl TensorMm {
+    /// Whether a weight goes this way: a q4tp one that has to be written out
+    /// only up to 32 M weights (64 MB), which leaves out a vocabulary's head.
+    pub(super) fn takes(&self, codec: Codec, rows: usize, cols: usize) -> bool {
+        codec != Codec::Q4tp || self.nib.is_some() || rows * cols <= 1 << 25
+    }
+
     /// The buffers for X of up to `x_floats`, `nb` rows of them, and q4tp
     /// weights of up to `q4_weights`.
     pub(super) fn operands(&self, c: &Ctx, nb: usize, x_floats: usize, q4_weights: usize) -> Operands {
@@ -206,24 +226,28 @@ impl TensorMm {
                 nb: g.nb as u32,
                 rows: g.rows as u32,
                 cols: g.cols as u32,
-                ldx: g.cols as u32,
                 ldy: g.ldy as u32,
                 y_off: g.y_off as u32,
                 flags,
-                pad: 0,
+                pad: [0; 2],
             };
             enc.set_bytes(5, std::mem::size_of::<TmArgs>() as u64, &a as *const TmArgs as *const c_void);
         };
         let field = g.codec == Codec::Q8_2f;
-        if field || !(g.again && o.plain.get()) {
+        if field || !(matches!(g.x, X::Again(_)) && o.plain.get()) {
+            let ([x, up], gated) = match g.x {
+                X::Rows(x) | X::Again(x) => ([(x, 0); 2], 0),
+                X::Gated(planes) => (planes, 4),
+            };
             enc.set_compute_pipeline_state(&self.x16);
-            enc.set_buffer(0, Some(g.x), 0);
+            enc.set_buffer(0, Some(x.0), x.1);
             enc.set_buffer(1, Some(&o.x16), 0);
             enc.set_buffer(2, Some(&o.up), 0);
             // The input field lies behind the codes and the row scales.
             fbuf.bind(enc, 3, if field { g.abs + g.rows * g.cols + g.rows * 2 } else { g.abs });
             enc.set_buffer(4, Some(&o.sums), 0);
-            args(field as u32 + if g.codec == Codec::Q4tp { 2 } else { 0 });
+            enc.set_buffer(6, Some(up.0), up.1);
+            args(field as u32 + if g.codec == Codec::Q4tp { 2 } else { 0 } + gated);
             enc.dispatch_thread_groups(MTLSize::new(n, 1, 1), MTLSize::new(256, 1, 1));
             o.plain.set(!field);
         }

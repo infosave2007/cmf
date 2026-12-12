@@ -24,16 +24,16 @@ struct TmArgs {
     uint nb;     // batch rows
     uint rows;   // weight rows
     uint cols;   // weight columns
-    uint ldx;    // floats between the rows of the f32 X
     uint ldy;    // floats between the rows of Y
     uint y_off;  // first float of Y
-    uint flags;  // X: 1 = times the weight's input field, 2 = group sums;
-                 // GEMM: 1 = times the weight's row scales
-    uint pad;
+    uint flags;  // X: 1 = times the weight's input field, 2 = group sums,
+                 // 4 = SiLU(xs)·gated; GEMM: 1 = times the weight's row scales
+    uint pad[2];
 };
 
 // Rows of X to f16, at most 2^14 in size: `up[row]` takes the power of two
-// back. A row a threadgroup of 256.
+// back. A row a threadgroup of 256. With flag 4, X is SiLU(xs)·gated: the
+// FFN's product goes straight into the operand of its down projection.
 kernel void tm_x16(
     device const float* xs    [[buffer(0)]],
     device half*        out   [[buffer(1)]],
@@ -41,35 +41,41 @@ kernel void tm_x16(
     device const half*  field [[buffer(3)]],
     device float*       sums  [[buffer(4)]],
     constant TmArgs&    p     [[buffer(5)]],
+    device const float* gated [[buffer(6)]],
     uint tid  [[thread_position_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint row  [[threadgroup_position_in_grid]])
 {
     threadgroup float part[8];
-    threadgroup float sc[1];
-    device const float4* x = (device const float4*)(xs + (ulong)row * p.ldx);
+    device const float4* x = (device const float4*)(xs + (ulong)row * p.cols);
+    device const float4* u = (device const float4*)(gated + (ulong)row * p.cols);
     device const packed_half4* f = (device const packed_half4*)field;
     device half4* o = (device half4*)(out + (ulong)row * p.cols);
     const uint n4 = p.cols / 4u;
-    const bool col = (p.flags & 1u) != 0u;
+    const bool col = (p.flags & 1u) != 0u, gate = (p.flags & 4u) != 0u;
+    auto value = [&](uint i) -> float4 {
+        float4 v = x[i];
+        if (gate) v = v / (1.0f + exp(-v)) * u[i];
+        return col ? v * float4(half4(f[i])) : v;
+    };
     float4 m4 = 0.0f;
-    for (uint i = tid; i < n4; i += 256u)
-        m4 = max(m4, fabs(col ? x[i] * float4(half4(f[i])) : x[i]));
+    for (uint i = tid; i < n4; i += 256u) {
+        const float4 v = value(i);
+        m4 = max(m4, fabs(v));
+        o[i] = half4(v);
+    }
     const float m = simd_max(max(max(m4.x, m4.y), max(m4.z, m4.w)));
     if (lane == 0u) part[sg] = m;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float top = 0.0f;
-        for (uint q = 0u; q < 8u; ++q) top = max(top, part[q]);
-        const float e = top > 16384.0f ? ceil(log2(top / 16384.0f)) : 0.0f;
-        sc[0] = exp2(-e);
-        up[row] = exp2(e);
+    float top = 0.0f;
+    for (uint q = 0u; q < 8u; ++q) top = max(top, part[q]);
+    const float e = top > 16384.0f ? ceil(log2(top / 16384.0f)) : 0.0f;
+    if (tid == 0u) up[row] = exp2(e);
+    if (e > 0.0f) {
+        const float s = exp2(-e);
+        for (uint i = tid; i < n4; i += 256u) o[i] = half4(value(i) * s);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float s = sc[0];
-    for (uint i = tid; i < n4; i += 256u)
-        o[i] = half4((col ? x[i] * float4(half4(f[i])) : x[i]) * s);
     if ((p.flags & 2u) == 0u) return;
     // Σ over each 32 columns of what was just written: what the nibbles'
     // offset of 8 costs (`tm_mm_nib`).

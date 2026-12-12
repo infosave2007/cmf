@@ -13,6 +13,7 @@ use super::egemma2::{self, Arena, EgFlash, EgMm, EgQkv, Prog, Rec, Scratch, proj
 use super::{Ctx, WeightArena, file_buffer, lfm_set, tensor_mm, vit};
 use crate::gpu::{Lfm3VisArgs, Lfm3VisMixer, SetW};
 use cortiq_core::{CmfModel, TensorDtype};
+use tensor_mm::X;
 use metal::{Buffer, ComputePipelineState, MTLResourceOptions, MTLSize};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -129,12 +130,11 @@ fn mm(g: &mut Prog, w: &Weights, x: &Buffer, ws: &[usize], y: &Buffer, items: &[
                     abs,
                     rows: it.m as usize,
                     cols: it.k as usize,
-                    x,
+                    x: if i == 0 { X::Rows(x) } else { X::Again(x) },
                     nb: it.n as usize,
                     y,
                     ldy: it.ldy as usize,
                     y_off: it.y_off as usize,
-                    again: i > 0,
                 },
             );
         }
@@ -346,16 +346,22 @@ fn encode_opt(a: &Lfm3VisArgs, patches: &[f32], out: &mut [f32]) -> Option<()> {
         g.rms(&bx, &b.ffn_norm, &bn, d, n, 1.0);
         let items = [proj(n, inter, d, d, inter, 0), proj(n, inter, d, d, inter, n * inter)];
         mm(&mut g, &weights, &bn, &ffn[..2], &bwide, &items)?;
-        {
+        let up = (n * inter * 4) as u64;
+        if let Some((u, o)) = &weights.units {
+            let x = X::Gated([(&bwide, 0), (&bwide, up)]);
+            let (codec, abs) = (tensor_mm::Codec::F16, ffn[2]);
+            let gemm = tensor_mm::Gemm { codec, abs, rows: d, cols: inter, x, nb: n, y: &bt, ldy: d, y_off: 0 };
+            u.encode(g.rec.enc("gemm"), &weights.fbuf, o, &gemm);
+        } else {
             let enc = g.rec.enc("rows");
             enc.set_compute_pipeline_state(&sp.silu_mul);
             enc.set_buffer(0, Some(&bwide), 0);
-            enc.set_buffer(1, Some(&bwide), (n * inter * 4) as u64);
+            enc.set_buffer(1, Some(&bwide), up);
             enc.set_buffer(2, Some(&bwide), 0);
             lfm_set::set_u32(enc, 3, (n * inter) as u32);
             enc.dispatch_threads(MTLSize::new((n * inter) as u64, 1, 1), MTLSize::new(256, 1, 1));
+            mm(&mut g, &weights, &bwide, &[ffn[2]], &bt, &[proj(n, d, inter, inter, d, 0)])?;
         }
-        mm(&mut g, &weights, &bwide, &[ffn[2]], &bt, &[proj(n, d, inter, inter, d, 0)])?;
         add(&mut g, sp, &bx, &bt, n, d);
         // The device starts on a layer while the host encodes the next.
         g.rec.close();
