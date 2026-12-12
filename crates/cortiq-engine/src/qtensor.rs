@@ -18228,7 +18228,7 @@ impl<T> SendConstPtr<T> { #[inline] fn ptr(self) -> *const T { self.0 } }
 unsafe impl<T> Send for SendConstPtr<T> {}
 unsafe impl<T> Sync for SendConstPtr<T> {}
 
-fn f16_row_to_f32(raw: &[u8], dst: &mut [f32]) {
+pub(crate) fn f16_row_to_f32(raw: &[u8], dst: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if dst.len() % 16 == 0 && !FLOAT_ACTIVATIONS.get() {
@@ -18279,7 +18279,7 @@ unsafe fn f16_row_to_f32_f16c(src: *const u8, dst: *mut f32, cols: usize) {
 }
 
 #[inline]
-fn f16_dot_f32(raw: &[u8], x: &[f32]) -> f32 {
+pub(crate) fn f16_dot_f32(raw: &[u8], x: &[f32]) -> f32 {
     let cols = x.len();
     #[cfg(target_arch = "x86_64")]
     {
@@ -18346,9 +18346,157 @@ unsafe fn f16_dot_f16c(w: *const u8, x: *const f32, cols: usize) -> f32 {
     _mm_cvtss_f32(s)
 }
 
+/// `out[r]` is the product of row `r` of `raw` with `x`.
+pub(crate) fn f16_rows_dot(raw: &[u8], x: &[f32], out: &mut [f32]) {
+    let cols = x.len();
+    assert_eq!(raw.len(), out.len() * cols * 2);
+    let plain = cols == 0 || cols % 16 != 0 || FLOAT_ACTIVATIONS.get();
+    #[cfg(target_arch = "x86_64")]
+    if !plain && is_x86_feature_detected!("avx512f") {
+        // SAFETY: the sizes were just checked, so was the feature.
+        return unsafe { f16_matvec_4_avx512(raw.as_ptr(), x.as_ptr(), out.as_mut_ptr(), 0, out.len(), cols) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !plain && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") && is_x86_feature_detected!("fma") {
+        // SAFETY: as above.
+        return unsafe { f16_matvec_4_f16c(raw.as_ptr(), x.as_ptr(), out.as_mut_ptr(), 0, out.len(), cols) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !plain && std::arch::is_aarch64_feature_detected!("fp16") {
+        // SAFETY: as above.
+        return unsafe { f16_matvec_4_neon(raw.as_ptr(), x.as_ptr(), out.as_mut_ptr(), 0, out.len(), cols) };
+    }
+    let _ = plain;
+    for (o, row) in out.iter_mut().zip(raw.chunks_exact(cols.max(1) * 2)) {
+        *o = f16_dot_f32(row, x);
+    }
+}
+
+/// `out` takes every row of `raw` times its weight. The sums stay in registers over the rows.
+pub(crate) fn f16_rows_add(raw: &[u8], w: &[f32], out: &mut [f32]) {
+    let cols = out.len();
+    assert_eq!(raw.len(), w.len() * cols * 2);
+    let plain = cols == 0 || cols % 16 != 0 || FLOAT_ACTIVATIONS.get();
+    #[cfg(target_arch = "x86_64")]
+    if !plain && is_x86_feature_detected!("avx512f") {
+        let mut j = 0;
+        while j < cols {
+            let n = if cols - j >= 64 { 4 } else { 1 };
+            // SAFETY: columns j..j + 16n lie within every row and `out`; the feature was just checked.
+            unsafe {
+                match n {
+                    4 => f16_cols_add_avx512::<4>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
+                    _ => f16_cols_add_avx512::<1>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
+                }
+            }
+            j += 16 * n;
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !plain && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("f16c") && is_x86_feature_detected!("fma") {
+        let mut j = 0;
+        while j < cols {
+            let n = if cols - j >= 64 { 8 } else { 2 };
+            // SAFETY: columns j..j + 8n lie within every row and `out`; the features were just checked.
+            unsafe {
+                match n {
+                    8 => f16_cols_add_f16c::<8>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
+                    _ => f16_cols_add_f16c::<2>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
+                }
+            }
+            j += 8 * n;
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if !plain && std::arch::is_aarch64_feature_detected!("fp16") {
+        let mut j = 0;
+        while j < cols {
+            let n = if cols - j >= 64 { 8 } else { 2 };
+            // SAFETY: columns j..j + 8n lie within every row and `out`; the feature was just checked.
+            unsafe {
+                match n {
+                    8 => f16_cols_add_neon::<8>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
+                    _ => f16_cols_add_neon::<2>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
+                }
+            }
+            j += 8 * n;
+        }
+        return;
+    }
+    let _ = plain;
+    for (&p, row) in w.iter().zip(raw.chunks_exact(cols.max(1) * 2)) {
+        f16_axpy_f32(out, row, p);
+    }
+}
+
+/// Columns `j..j + 16N` of `f16_rows_add`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn f16_cols_add_avx512<const N: usize>(raw: *const u8, w: &[f32], out: *mut f32, j: usize, cols: usize) {
+    use std::arch::x86_64::*;
+    let mut a = [_mm512_setzero_ps(); N];
+    for (i, a) in a.iter_mut().enumerate() {
+        *a = _mm512_loadu_ps(out.add(j + 16 * i));
+    }
+    for (r, &p) in w.iter().enumerate() {
+        let (p, row) = (_mm512_set1_ps(p), raw.add((r * cols + j) * 2));
+        for (i, a) in a.iter_mut().enumerate() {
+            *a = _mm512_fmadd_ps(p, _mm512_cvtph_ps(_mm256_loadu_si256(row.add(32 * i) as *const __m256i)), *a);
+        }
+    }
+    for (i, a) in a.iter().enumerate() {
+        _mm512_storeu_ps(out.add(j + 16 * i), *a);
+    }
+}
+
+/// Columns `j..j + 8N` of `f16_rows_add`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn f16_cols_add_f16c<const N: usize>(raw: *const u8, w: &[f32], out: *mut f32, j: usize, cols: usize) {
+    use std::arch::x86_64::*;
+    let mut a = [_mm256_setzero_ps(); N];
+    for (i, a) in a.iter_mut().enumerate() {
+        *a = _mm256_loadu_ps(out.add(j + 8 * i));
+    }
+    for (r, &p) in w.iter().enumerate() {
+        let (p, row) = (_mm256_set1_ps(p), raw.add((r * cols + j) * 2));
+        for (i, a) in a.iter_mut().enumerate() {
+            *a = _mm256_fmadd_ps(p, _mm256_cvtph_ps(_mm_loadu_si128(row.add(16 * i) as *const __m128i)), *a);
+        }
+    }
+    for (i, a) in a.iter().enumerate() {
+        _mm256_storeu_ps(out.add(j + 8 * i), *a);
+    }
+}
+
+/// Columns `j..j + 8N` of `f16_rows_add`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn f16_cols_add_neon<const N: usize>(raw: *const u8, w: &[f32], out: *mut f32, j: usize, cols: usize) {
+    use core::arch::aarch64::*;
+    let mut a = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); N];
+    for (i, a) in a.iter_mut().enumerate() {
+        *a = (vld1q_f32(out.add(j + 8 * i)), vld1q_f32(out.add(j + 8 * i + 4)));
+    }
+    for (r, &p) in w.iter().enumerate() {
+        let (p, row) = (vdupq_n_f32(p), raw.add((r * cols + j) * 2));
+        for (i, a) in a.iter_mut().enumerate() {
+            let (lo, hi) = f16x8_to_f32x4x2(row.add(16 * i));
+            *a = (vfmaq_f32(a.0, lo, p), vfmaq_f32(a.1, hi, p));
+        }
+    }
+    for (i, a) in a.iter().enumerate() {
+        vst1q_f32(out.add(j + 8 * i), a.0);
+        vst1q_f32(out.add(j + 8 * i + 4), a.1);
+    }
+}
+
 #[inline]
 #[allow(unused_variables)]
-fn f16_axpy_f32(out: &mut [f32], raw: &[u8], w: f32) {
+pub(crate) fn f16_axpy_f32(out: &mut [f32], raw: &[u8], w: f32) {
     let cols = out.len();
     #[cfg(target_arch = "x86_64")]
     {

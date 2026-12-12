@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.42] — 2026-12-13
+
+### Added
+- Turbo files for the CPU: a conversation in a fixed amount of memory (`docs/TURBO_CPU.md`). A file with the `o1_host`
+  header keeps 1 284 exact rows per layer, in f16, from the first token on: the first rows, a window, rows all layers
+  share (the facts, chosen by a fitted score, with the words before them) and rows each K/V head came back to. Files of
+  SLM4ALL-v1, SmolLM2-360M-Instruct and SmolLM2-1.7B-Instruct are on Hugging Face; on a GPU they run with the whole K/V.
+  - `cortiq far-turbo --cpu-rows window,sinks,shared,own --cpu-weights FILE` writes the header and `--o1 none` leaves a
+    GPU with the whole K/V; `scripts/dory/router/host_feat.py` fits the weights. `CMF_O1_HOST=window,sinks,shared,own`
+    tries other sizes on any file, `0` is the whole K/V.
+  - `cortiq ppl` scores the kept rows beside the whole K/V. The next turn of a chat reads only its new tokens.
+
 ### Fixed
 - `cortiq bench --core` warms the kernels and the card's clock for prompts of one chunk too, as it did for longer ones: an
   A100 showed 100 ms to the first token of 1 024 tokens and 33 ms of 2 048.

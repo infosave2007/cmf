@@ -115,6 +115,25 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 思考型模型的推理放在 `reasoning_content` 中，回答放在 `content` 中；`"reasoning_format": "none"` 让推理以
 `<think>…</think>` 的形式留在 `content` 中。
 
+## 面向小内存服务器的 Turbo 文件
+
+长对话的 K/V 很快就会超过小模型本身。Turbo 文件在 CPU 上每层只保留 1 284 个精确的行，与长度无关：最前面的行、最新的行、
+承载文本事实的行，以及各个头反复回看的行。在 GPU 上，同一文件使用完整的 K/V。AMD EPYC 9B45 的 8 个 vCPU 上 7 000 个 token，
+内存为含权重的整个进程：
+
+| 文件 | 内存，完整 K/V | 内存，Turbo | tok/s，完整 K/V | tok/s，Turbo |
+|---|---:|---:|---:|---:|
+| [SLM4ALL-v1](https://huggingface.co/infosave/SLM4ALL-v1-Turbo-cmf) q8_2f | 564 MB | **277 MB** | 86.8 | **201** |
+| [SmolLM2-360M-Instruct](https://huggingface.co/infosave/SmolLM2-360M-Instruct-Turbo-cmf) q8_2f | 1.07 GB | **567 MB** | 44.6 | **93.2** |
+| [SmolLM2-1.7B-Instruct](https://huggingface.co/infosave/SmolLM2-1.7B-Instruct-Turbo-cmf) q4tp | 4.08 GB | **1.53 GB** | 11.7 | **31.1** |
+
+```sh
+hf download infosave/SmolLM2-1.7B-Instruct-Turbo-cmf SmolLM2-1.7B-Instruct-Turbo-q4tp.cmf --local-dir .
+CMF_GPU=0 cortiq serve SmolLM2-1.7B-Instruct-Turbo-q4tp.cmf --port 8080 --host 127.0.0.1
+```
+
+原理、限制与制作方法：[docs/TURBO_CPU.zh.md](docs/TURBO_CPU.zh.md)。
+
 ## 在 GPU 上处理 d1 与 LFM3-VL 的图像
 
 LFM3-VL、LFM3-Omni 与 d1 的视觉塔在设备上一次完成（CUDA、Vulkan/DX12、Metal）：

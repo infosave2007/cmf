@@ -29,6 +29,11 @@ fn weights(rows: usize, cols: usize, seed: u64, gain: f32) -> Vec<f32> {
 
 /// `exact`: the same weights, dequantized, in an f32 file.
 pub fn tiny_llama(exact: bool) -> Arc<CmfModel> {
+    tiny_llama_with(exact, None, Vec::new())
+}
+
+/// [`tiny_llama`] with a provenance record and tensors of the caller's.
+pub fn tiny_llama_with(exact: bool, provenance: Option<serde_json::Value>, more: Vec<TensorSpec>) -> Arc<CmfModel> {
     let arch: ModelArch = serde_json::from_value(serde_json::json!({
         "arch_name": "llama",
         "hidden_size": HIDDEN,
@@ -53,7 +58,7 @@ pub fn tiny_llama(exact: bool) -> Arc<CmfModel> {
         version: CMF_VERSION,
         arch,
         quant_type: if exact { QuantType::F32 } else { QuantType::Q8_2f },
-        provenance: None,
+        provenance,
         tokenizer_config: None,
         section_hashes: None,
         skills: Vec::new(),
@@ -98,7 +103,10 @@ pub fn tiny_llama(exact: bool) -> Arc<CmfModel> {
         t.push(mat(format!("{p}.mlp.down_proj.weight"), HIDDEN, INTER, 0.25));
     }
     t.push(ones("model.norm.weight".into()));
-    let dir = std::env::temp_dir().join(format!("cmf-tiny-llama-{exact}-{}", std::process::id()));
+    t.extend(more);
+    static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cmf-tiny-llama-{n}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.cmf");
     CmfModel::write(&path, &header, &t, None, None).unwrap();

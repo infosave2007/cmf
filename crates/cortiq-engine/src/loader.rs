@@ -2965,6 +2965,11 @@ impl Pipeline {
                 }
             }
         }
+        if matches!(o1_env, crate::nystrom::O1Env::Unset) {
+            let hint = model.header.provenance.as_ref().and_then(|p| p.get("o1_host"));
+            let weights = load_f32(model, "o1.host.weights", &Overlay::None).unwrap_or_default();
+            pipeline.set_o1_host(crate::pipeline::o1_host::O1Host::new(hint, weights));
+        }
         let o1 = match o1_env {
             crate::nystrom::O1Env::Off => None,
             crate::nystrom::O1Env::On(cfg) => Some(cfg),

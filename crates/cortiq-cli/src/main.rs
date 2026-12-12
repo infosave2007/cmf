@@ -351,6 +351,37 @@ struct Cli {
     command: Commands,
 }
 
+/// `cortiq far-turbo`: what a card does with a long prompt.
+#[derive(clap::Args)]
+struct FarTurboCard {
+    /// Weights that choose the rows a card keeps exact: `f32` count, then the weights
+    /// (scripts/dory/router/q27_feat.py); without them no row is kept exact
+    #[arg(long)]
+    exact_weights: Option<String>,
+    /// How many rows those are
+    #[arg(long, default_value_t = 248)]
+    exact_rows: usize,
+    /// Far field on a card: landmarks,window,sinks; `none` leaves a card with the whole K/V
+    #[arg(long, default_value = "32,1800,4")]
+    o1: String,
+    /// A prompt at least this long goes over to the far field
+    #[arg(long, default_value_t = 8192)]
+    seal: usize,
+}
+
+/// `cortiq far-turbo`: what the CPU keeps.
+#[derive(clap::Args)]
+struct FarTurboCpu {
+    /// Rows each layer keeps on the CPU: window,sinks,shared,own. Shared rows are chosen by
+    /// --cpu-weights, own ones by each KV head's attention
+    #[arg(long)]
+    cpu_rows: Option<String>,
+    /// Weights that choose the shared rows: `f32` count, then the weights
+    /// (scripts/dory/router/host_feat.py)
+    #[arg(long)]
+    cpu_weights: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Start the inference server with web dashboard (on a decision file:
@@ -2466,27 +2497,19 @@ enum Commands {
         #[arg(long, default_value_t = 512)]
         exact_rows: usize,
     },
-    /// A turbo file for a model with full-attention layers: the same weights, and by
-    /// default long prompts in a far field of fixed size, with the rows it would lose
-    /// exact; shorter prompts stay as they are
+    /// A turbo file for a model with full-attention layers: the same weights, and a
+    /// conversation of any length in memory of a fixed size. On a card long prompts go to a
+    /// far field, with the rows it would lose exact; on the CPU every layer keeps a fixed set
+    /// of exact rows from the first one on (--cpu-rows)
     FarTurbo {
         /// Input .cmf
         input: String,
         /// Output .cmf
         output: String,
-        /// Weights that choose the rows kept exact: `f32` count, then the weights
-        /// (scripts/dory/router/q27_feat.py); without them no row is kept exact
-        #[arg(long)]
-        exact_weights: Option<String>,
-        /// How many rows those are
-        #[arg(long, default_value_t = 248)]
-        exact_rows: usize,
-        /// Far field: landmarks,window,sinks
-        #[arg(long, default_value = "32,1800,4")]
-        o1: String,
-        /// A prompt at least this long goes over to the far field
-        #[arg(long, default_value_t = 8192)]
-        seal: usize,
+        #[command(flatten)]
+        card: FarTurboCard,
+        #[command(flatten)]
+        cpu: FarTurboCpu,
     },
     /// Typed decisions (choice / noul / score) with a pointer-head decision model
     /// (MNN-Pocket-0.3B-Dec): a request {"state", "questions"} (or a list of them)
@@ -6198,7 +6221,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
         Commands::DecidePointer { model, input, temperature } => pointer_decision::run(&model, &input, temperature),
         Commands::Phi { model, prompts, layer, out } => cmd_phi(&model, &prompts, layer, &out),
         Commands::Tool { name, args, input, batch, describe } => cmd_tool(name, args, input, batch, describe),
-        Commands::FarTurbo { input, output, exact_weights, exact_rows, o1, seal } => cmd_far_turbo(&input, &output, exact_weights.as_deref(), exact_rows, &o1, seal),
+        Commands::FarTurbo { input, output, card, cpu } => cmd_far_turbo(&input, &output, card, cpu),
         Commands::DoryTurbo { input, output, topologies, bias, o1, exact_weights, exact_rows } => {
             cmd_dory_turbo(&input, &output, &topologies, bias, &o1, exact_weights.as_deref(), exact_rows)
         }
@@ -9575,38 +9598,57 @@ fn cmd_fcd(
 
 /// `cortiq far-turbo`: the same weights under a header that holds long prompts in a far
 /// field of fixed size.
-fn cmd_far_turbo(input: &str, output: &str, exact_weights: Option<&str>, exact_rows: usize, o1: &str, seal: usize) -> anyhow::Result<()> {
+fn cmd_far_turbo(input: &str, output: &str, card: FarTurboCard, cpu: FarTurboCpu) -> anyhow::Result<()> {
     let model = CmfModel::open_sharded(input)?;
     let mut header = model.header.clone();
-    let o: Vec<usize> = o1.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-    anyhow::ensure!(o.len() == 3, "--o1 wants landmarks,window,sinks");
-    // Without weights no row is kept exact: the far field holds the whole sealed prompt.
-    let exact_rows = if exact_weights.is_some() { exact_rows } else { 0 };
-    anyhow::ensure!(o[1] + o[2] + exact_rows <= 2052 && o[2] + exact_rows <= 255, "window, sinks and exact rows go over what the batch kernels hold");
-    let w: Vec<f32> = match exact_weights {
-        Some(path) => {
-            let raw = std::fs::read(path)?;
-            let w: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            anyhow::ensure!(w.len() > 1 && w[0] as usize == w.len() - 1, "{path}: a count, then that many weights");
-            w
-        }
-        None => Vec::new(),
+    let numbers = |s: &str| -> Vec<usize> { s.split(',').filter_map(|v| v.trim().parse().ok()).collect() };
+    let weights = |path: &Option<String>| -> anyhow::Result<Vec<u8>> {
+        let Some(path) = path else { return Ok(Vec::new()) };
+        let raw = std::fs::read(path)?;
+        let n = raw.first_chunk::<4>().map_or(0.0, |c| f32::from_le_bytes(*c)) as usize;
+        anyhow::ensure!(n > 0 && raw.len() == 4 * (n + 1), "{path}: a count, then that many weights");
+        Ok(raw[4..].to_vec())
     };
     let mut prov = header.provenance.clone().unwrap_or_else(|| serde_json::json!({}));
-    prov["o1_turbo"] = serde_json::json!({ "layers": "all", "m": o[0], "w": o[1], "sink": o[2], "seal": seal, "exact_rows": exact_rows });
+    let keys = prov.as_object_mut().ok_or_else(|| anyhow::anyhow!("{input}: the provenance is not an object"))?;
+    keys.remove("o1_turbo");
+    keys.remove("o1_host");
+    let mut added: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut said = Vec::new();
+    if card.o1 != "none" {
+        let o = numbers(&card.o1);
+        anyhow::ensure!(o.len() == 3, "--o1 wants landmarks,window,sinks, or none");
+        // Without weights no row is kept exact: the far field holds the whole sealed prompt.
+        let exact_rows = if card.exact_weights.is_some() { card.exact_rows } else { 0 };
+        anyhow::ensure!(o[1] + o[2] + exact_rows <= 2052 && o[2] + exact_rows <= 255, "window, sinks and exact rows go over what the batch kernels hold");
+        keys.insert("o1_turbo".into(), serde_json::json!({ "layers": "all", "m": o[0], "w": o[1], "sink": o[2], "seal": card.seal, "exact_rows": exact_rows }));
+        added.push(("o1.exact.weights", weights(&card.exact_weights)?));
+        said.push(format!("on a card far field {} from {} rows, {exact_rows} exact rows", card.o1, card.seal));
+    }
+    if let Some(rows) = &cpu.cpu_rows {
+        let o = numbers(rows);
+        anyhow::ensure!(o.len() == 4 && o[0] >= 128, "--cpu-rows wants window,sinks,shared,own with a window of 128 or more");
+        anyhow::ensure!(o[2] == 0 || cpu.cpu_weights.is_some(), "shared rows are chosen by --cpu-weights");
+        keys.insert("o1_host".into(), serde_json::json!({ "window": o[0], "sinks": o[1], "shared": o[2], "own": o[3] }));
+        let w = weights(&cpu.cpu_weights)?;
+        let want = 2 * header.arch.num_layers * header.arch.num_kv_heads;
+        anyhow::ensure!(w.is_empty() || w.len() == 4 * want, "--cpu-weights: {} weights, this model takes {want}", w.len() / 4);
+        added.push(("o1.host.weights", w));
+        said.push(format!("on the CPU {} rows per layer", o.iter().sum::<usize>()));
+    }
+    anyhow::ensure!(!said.is_empty(), "nothing to write: --o1 none and no --cpu-rows");
     header.provenance = Some(prov);
-    let bytes: Vec<u8> = w.iter().skip(1).flat_map(|x| x.to_le_bytes()).collect();
     let mut refs: Vec<cortiq_core::format::TensorSpecRef> = model
         .tensors
         .iter()
-        .filter(|e| e.name != "o1.exact.weights")
+        .filter(|e| e.name != "o1.exact.weights" && e.name != "o1.host.weights")
         .map(|e| cortiq_core::format::TensorSpecRef { name: e.name.clone(), dtype: e.dtype, shape: e.shape.clone(), data: model.entry_bytes(e) })
         .collect();
-    if w.len() > 1 {
-        refs.push(cortiq_core::format::TensorSpecRef { name: "o1.exact.weights".to_string(), dtype: TensorDtype::F32, shape: vec![w.len() - 1], data: &bytes });
+    for (name, w) in added.iter().filter(|(_, w)| !w.is_empty()) {
+        refs.push(cortiq_core::format::TensorSpecRef { name: name.to_string(), dtype: TensorDtype::F32, shape: vec![w.len() / 4], data: w });
     }
     CmfModel::write_ref(output, &header, &refs, Some(&model.masks), model.vocab.as_deref())?;
-    println!("wrote {output}: {} tensors, far field {o1} from {seal} rows, {exact_rows} exact rows", refs.len());
+    println!("wrote {output}: {} tensors, {}", refs.len(), said.join("; "));
     Ok(())
 }
 
@@ -9922,6 +9964,8 @@ fn ppl_windows(
     o1_prefill: Option<usize>,
 ) -> anyhow::Result<()> {
     let cfg = o1.cfg()?;
+    // A turbo file on the CPU: its far field beside the exact baseline.
+    let far = cfg.is_none() && pipeline.o1_on_host();
     // Without --o1, `score_from` is the first scored position (the earlier
     // ones are context only); with it, the seal point plays that part.
     let prefill = match &cfg {
@@ -9945,6 +9989,11 @@ fn ppl_windows(
                 .map_err(|e| anyhow::anyhow!(e))?;
             debug_assert_eq!(k, k2, "o1 and exact must score the same tokens");
             nll_ex += n;
+            cnt += k;
+        } else if far {
+            let (n, k) = pipeline.nll_ids_o1(w, prefill).map_err(|e| anyhow::anyhow!(e))?;
+            nll_o1 += n;
+            nll_ex += pipeline.nll_ids_from(w, prefill).map_err(|e| anyhow::anyhow!(e))?.0;
             cnt += k;
         } else {
             let (n, k) = pipeline
@@ -9988,6 +10037,7 @@ fn ppl_windows(
             );
             report_o1_ppl(nll_o1, nll_ex, cnt, prefill, wlen);
         }
+        None if far => report_o1_ppl(nll_o1, nll_ex, cnt, prefill, wlen),
         None => println!(
             "PPL = {:.3} ({})",
             (nll_ex / cnt.max(1) as f64).exp(),
@@ -14367,9 +14417,12 @@ async fn cmd_bench(
     // path.  Running forward_ids here would silently do a second full
     // prefill before the real selected generation, so it would dominate
     // depth/TTFT and report the wrong path as `prefill_tok_s`.
+    // A turbo file on the CPU: the whole K/V of an extra pass would be the peak it avoids.
+    let kept = pipeline.o1_on_host() && mask.is_none();
     let o1_prefill_requested = std::env::var("CMF_O1_PREFILL")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
+        .or_else(|| kept.then_some(prompt_ids.len()))
         .or_else(|| {
             // Exact rows seal before the prompt's last rows: the bounded path too.
             (std::env::var_os("CMF_O1_EXACT").is_some() || pipeline.is_far_turbo()).then(|| prompt_ids.len().saturating_sub(cortiq_engine::dory::EXACT_TAIL))
@@ -14378,7 +14431,7 @@ async fn cmd_bench(
     // reported prefill is the one generation takes.
     let batch_k_requested = Some(pipeline.generation_batch_k()).filter(|k| *k > 0);
     let prefill_measurement = bench_generation_prefill_path(
-        pipeline.o1_active() || (pipeline.is_far_turbo() && prompt_ids.len() >= pipeline.far_turbo_seal()),
+        pipeline.o1_active() || kept || (pipeline.is_far_turbo() && prompt_ids.len() >= pipeline.far_turbo_seal()),
         mask.is_some(),
         prompt_ids.len(),
         o1_prefill_requested,
@@ -14411,7 +14464,7 @@ async fn cmd_bench(
     // `CMF_BENCH_PAIR=0` skips it: it runs on the host, which at a long context
     // (16 000 tokens on an M4) takes longer than the whole Metal measurement.
     let (singles_ms, pair_ms) =
-        if pipeline.o1_active() || pipeline.bounded_native() || std::env::var("CMF_BENCH_PAIR").as_deref() == Ok("0") {
+        if pipeline.o1_active() || kept || pipeline.bounded_native() || std::env::var("CMF_BENCH_PAIR").as_deref() == Ok("0") {
             (0.0, 0.0)
         } else {
             pipeline.measure_pair_fusion(8)
@@ -14432,7 +14485,7 @@ async fn cmd_bench(
     // A prompt of one chunk reads on the same kernels: cold, an A100 took 100 ms
     // for 1024 tokens and 33 ms for 2048.
     let chunk = pipeline.generation_batch_k();
-    if chunk >= 128 && prompt_ids.len() >= 32 && !pipeline.o1_active() && !pipeline.is_far_turbo() {
+    if chunk >= 128 && prompt_ids.len() >= 32 && !pipeline.o1_active() && !kept && !pipeline.is_far_turbo() {
         let warm_n = prompt_ids.len().min(8192);
         let mut warm_long = pipeline
             .tokenizer

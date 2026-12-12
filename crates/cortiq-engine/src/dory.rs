@@ -145,7 +145,7 @@ pub const MAX_NEAR: usize = 8192;
 pub const EXACT_TAIL: usize = 512;
 
 /// Neighbours kept on each side of a chosen row: a fact is several tokens.
-const EXACT_NEIGHBOURS: usize = 2;
+pub(crate) const EXACT_NEIGHBOURS: usize = 2;
 
 /// One row in this many of a sealed prompt keeps its queries for the far field's rebuild:
 /// landmark queries are means over long segments, and a row's take 8 KB per full layer.
@@ -254,6 +254,56 @@ fn key_residuals(l0: &dyn LayerRows, rows: usize, kh: usize, hd: usize, m: usize
         .collect()
 }
 
+/// A row's two features for KV head `kh` of one layer: its key outside the span of `m` landmarks
+/// and its value's norm, as ranks among `rows`.
+pub(crate) fn exact_row_features(layer: &dyn LayerRows, rows: usize, kh: usize, hd: usize, m: usize) -> (Vec<f32>, Vec<f32>) {
+    let res = rank_share(&key_residuals(layer, rows, kh, hd, m.min(rows).max(1)));
+    let vn: Vec<f32> = (0..rows)
+        .map(|r| {
+            let v = layer.value(kh, r);
+            crate::attention::dot_f32(v, v)
+        })
+        .collect();
+    (res, rank_share(&vn))
+}
+
+/// Every row's score by the fitted `weights` over `features(layer, KV head)`, and with `table` the
+/// features too, `[rows][layers][residual | value][nk]`.
+pub(crate) fn exact_row_scores(weights: &[f32], layers: usize, rows: usize, nk: usize, table: bool, features: &(dyn Fn(usize, usize) -> (Vec<f32>, Vec<f32>) + Sync)) -> (Vec<f32>, Vec<f32>) {
+    let tasks: Vec<(usize, usize)> = (0..layers).flat_map(|l| (0..nk).map(move |h| (l, h))).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(tasks.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let total = std::sync::Mutex::new(vec![0f32; rows]);
+    let wanted = table;
+    let table = std::sync::Mutex::new(vec![0f32; if wanted { rows * tasks.len() * 2 } else { 0 }]);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(l, kh)) = tasks.get(t) else { break };
+                let (res, vn) = features(l, kh);
+                if wanted {
+                    let mut tb = table.lock().unwrap();
+                    let (f0, f1) = ((l * 2) * nk + kh, (l * 2 + 1) * nk + kh);
+                    let nf = tasks.len() * 2;
+                    for r in 0..rows {
+                        tb[r * nf + f0] = res[r];
+                        tb[r * nf + f1] = vn[r];
+                    }
+                }
+                if weights.len() == tasks.len() * 2 {
+                    let (wr, wv) = (weights[(l * 2) * nk + kh], weights[(l * 2 + 1) * nk + kh]);
+                    let mut tot = total.lock().unwrap();
+                    for r in 0..rows {
+                        tot[r] += wr * res[r] + wv * vn[r];
+                    }
+                }
+            });
+        }
+    });
+    (total.into_inner().unwrap(), table.into_inner().unwrap())
+}
+
 /// The rows to keep exact, ascending. `lo..hi` are the rows that can go, which leaves
 /// out the sinks and the window. A row goes with its neighbours until the budget is spent.
 pub fn pick_exact_rows(x: &ExactRows, layers: &[&dyn LayerRows], rows: usize, nk: usize, hd: usize, m: usize, lo: usize, hi: usize) -> Vec<usize> {
@@ -265,50 +315,11 @@ pub fn pick_exact_rows(x: &ExactRows, layers: &[&dyn LayerRows], rows: usize, nk
     if x.weights.len() != layers.len() * 2 * nk && dump.is_none() {
         return Vec::new();
     }
-    let m = m.min(rows).max(1);
-    let tasks: Vec<(usize, usize)> = (0..layers.len()).flat_map(|l| (0..nk).map(move |h| (l, h))).collect();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(tasks.len()).max(1);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let total = std::sync::Mutex::new(vec![0f32; rows]);
-    let table = std::sync::Mutex::new(vec![0f32; if dump.is_some() { rows * tasks.len() * 2 } else { 0 }]);
-    std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| loop {
-                let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&(l, kh)) = tasks.get(t) else { break };
-                let res = rank_share(&key_residuals(layers[l], rows, kh, hd, m));
-                let vn: Vec<f32> = (0..rows)
-                    .map(|r| {
-                        let v = layers[l].value(kh, r);
-                        crate::attention::dot_f32(v, v)
-                    })
-                    .collect();
-                let vn = rank_share(&vn);
-                if dump.is_some() {
-                    let mut tb = table.lock().unwrap();
-                    let (f0, f1) = ((l * 2) * nk + kh, (l * 2 + 1) * nk + kh);
-                    let nf = tasks.len() * 2;
-                    for r in 0..rows {
-                        tb[r * nf + f0] = res[r];
-                        tb[r * nf + f1] = vn[r];
-                    }
-                }
-                if x.weights.len() == tasks.len() * 2 {
-                    let (wr, wv) = (x.weights[(l * 2) * nk + kh], x.weights[(l * 2 + 1) * nk + kh]);
-                    let mut tot = total.lock().unwrap();
-                    for r in 0..rows {
-                        tot[r] += wr * res[r] + wv * vn[r];
-                    }
-                }
-            });
-        }
-    });
+    let (score, table) = exact_row_scores(&x.weights, layers.len(), rows, nk, dump.is_some(), &|l, kh| exact_row_features(layers[l], rows, kh, hd, m));
     if let Some(f) = dump {
-        let tb = table.into_inner().unwrap();
-        let b: Vec<u8> = tb.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
         let _ = std::fs::write(f, b);
     }
-    let score = total.into_inner().unwrap();
     if let Ok(f) = std::env::var("CMF_DORY_EXACT_LOG") {
         let b: Vec<u8> = score.iter().flat_map(|v| v.to_le_bytes()).collect();
         let _ = std::fs::write(f, b);
