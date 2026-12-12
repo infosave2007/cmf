@@ -96,6 +96,8 @@ struct Pipes {
     /// The ViT decoder's: the int8 GEMM, attention over 64-wide heads and
     /// tile batches, its q/k/v step.
     mm_q8: ComputePipelineState,
+    /// The GEMM over a dense f16 weight.
+    mm_f16: ComputePipelineState,
     flash64: ComputePipelineState,
     vit_qk: ComputePipelineState,
     amax: ComputePipelineState,
@@ -132,6 +134,7 @@ fn build_pipes(c: &Ctx) -> Result<Pipes, String> {
         swiglu2: pso("qi_swiglu")?,
         flash_g: pso("h3_flash_128")?,
         mm_q8: pso("qi_mm_q8")?,
+        mm_f16: pso("qi_mm_f16")?,
         flash64: pso("h3_flash_64")?,
         vit_qk: pso("h3_vit_qk")?,
         amax: pso("qi_amax")?,
@@ -333,7 +336,8 @@ struct Tens {
     abs: usize,
     rows: usize,
     cols: usize,
-    /// 0 = q4tp, 1 = int8 with a row scale and a column field
+    /// 0 = q4tp, 1 = int8 with a row scale and a column field, 2 = f16
+    /// (bf16 in the file: converted as it is copied)
     fmt: u8,
     params_off: usize,
     codes_off: usize,
@@ -408,6 +412,27 @@ fn tens_any(model: &CmfModel, idx: usize, rows: usize, cols: usize, safe_len: us
     }
     pad4(aux);
     (abs.is_multiple_of(16) && abs + q <= safe_len).then_some(t)
+}
+
+/// [`tens_any`] for a stack whose weights are copied before they are read:
+/// a 16-bit matrix too (`fmt` 2, f16 after the copy).
+fn tens_copied(model: &CmfModel, idx: usize, rows: usize, cols: usize, safe_len: usize, aux: &mut Vec<f32>) -> Option<Tens> {
+    let e = model.tensors.get(idx)?;
+    if !matches!(e.dtype, TensorDtype::F16 | TensorDtype::Bf16) {
+        return tens_any(model, idx, rows, cols, safe_len, aux);
+    }
+    let abs = model.entry_abs_offset(e)?;
+    (e.shape == [rows, cols] && cols.is_multiple_of(32) && model.entry_bytes(e).len() >= rows * cols * 2)
+        .then_some(Tens { abs, rows, cols, fmt: 2, params_off: 0, codes_off: 0, stride: 0, rs: 0, col: 0 })
+}
+
+/// Bytes of a tensor the GEMM reads from its weight buffer.
+fn tens_len(t: &Tens) -> usize {
+    match t.fmt {
+        1 => t.rows * t.cols,
+        2 => t.rows * t.cols * 2,
+        _ => t.codes_off + t.rows * t.stride,
+    }
 }
 
 /// `src` into the buffer at `dst`, across eight threads: the source is the
@@ -821,7 +846,11 @@ impl Enc<'_, '_> {
         pm.y_off[0] = y_off as u32;
         let (p, arena, aux, n, own) = (self.p, self.arena.clone(), self.aux, self.n, self.own);
         let enc = self.rec.enc("gemm");
-        enc.set_compute_pipeline_state(if t.fmt == 1 { &p.mm_q8 } else { &p.mm });
+        enc.set_compute_pipeline_state(match t.fmt {
+            1 => &p.mm_q8,
+            2 => &p.mm_f16,
+            _ => &p.mm,
+        });
         for s in 0..3u64 {
             match own {
                 Some(b) => enc.set_buffer(s, Some(b), t.abs as u64),
@@ -1435,7 +1464,7 @@ pub(crate) fn moss_chain(model: &Arc<CmfModel>, a: &mut MossChainArgs<'_>) -> bo
 /// pages, that took 35 s of a 38 s call whose kernels ran 3.5 s — against
 /// 17–21 s for the stage on the host path.
 /// `CMF_H3_METAL_TE=0` keeps the host path.
-pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
+pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32], taps: &mut [f32]) -> bool {
     if !enabled() || std::env::var("CMF_H3_METAL_TE").as_deref() == Ok("0") {
         return false;
     }
@@ -1465,16 +1494,23 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
         return decline("the file mapping cannot be wrapped as a Metal buffer");
     };
     let mut ts = Vec::with_capacity(7 * nl);
+    // the int8 tensors' row scales and column fields
+    let mut auxv: Vec<f32> = Vec::new();
     for l in job.layers {
-        for t in [
-            tens(job.model, l.q, qd, hs, safe_len),
-            tens(job.model, l.k, kd, hs, safe_len),
-            tens(job.model, l.v, kd, hs, safe_len),
-            tens(job.model, l.o, hs, qd, safe_len),
-            tens(job.model, l.gate, inter, hs, safe_len),
-            tens(job.model, l.up, inter, hs, safe_len),
-            tens(job.model, l.down, hs, inter, safe_len),
+        for (idx, rows, cols) in [
+            (l.q, qd, hs),
+            (l.k, kd, hs),
+            (l.v, kd, hs),
+            (l.o, hs, qd),
+            (l.gate, inter, hs),
+            (l.up, inter, hs),
+            (l.down, hs, inter),
         ] {
+            let t = if job.any_codec {
+                tens_copied(job.model, idx, rows, cols, safe_len, &mut auxv)
+            } else {
+                tens(job.model, idx, rows, cols, safe_len)
+            };
             match t {
                 Some(t) => ts.push(t),
                 None => return not_mine("an encoder projection that is not a q4tp tensor of the stack's shape"),
@@ -1501,15 +1537,26 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
     let cw = buf_from(c, &cwv);
     let cs = buf_from(c, job.cs);
     let none = buf_zeroed(c, 16);
+    let aux = if auxv.is_empty() { cw.clone() } else { buf_from(c, &auxv) };
     unsafe {
         std::ptr::copy_nonoverlapping(h.as_ptr(), a.x.contents() as *mut f32, n * hs);
     }
     // one layer's tensors, back to back
     let bytes = job.model.primary_bytes();
-    let tlen = |t: &Tens| (t.codes_off + t.rows * t.stride).next_multiple_of(16);
+    let tlen = |t: &Tens| tens_len(t).next_multiple_of(16);
     let layer_bytes = ts.chunks(7).map(|l| l.iter().map(tlen).sum::<usize>()).max().unwrap_or(0);
     let wown = buf_zeroed(c, layer_bytes + 64);
 
+    // the stream leaving layer `l`, once its commands have run
+    let mut kept = vec![0f32; taps.len()];
+    let keep = |l: usize, kept: &mut [f32]| {
+        if let Some(t) = job.taps.iter().position(|&t| t == l) {
+            // SAFETY: the stream's buffer holds `n` rows of `hs`, and no
+            // command is writing it.
+            let x = unsafe { std::slice::from_raw_parts(a.x.contents() as *const f32, n * hs) };
+            kept[t * n * hs..(t + 1) * n * hs].copy_from_slice(x);
+        }
+    };
     let mut rec = Rec::new(c);
     {
         let mut e = Enc {
@@ -1520,7 +1567,7 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
             n,
             hs,
             cw: &cw,
-            aux: &cw,
+            aux: &aux,
             own: Some(&wown),
             mods: &none,
             mrow: &none,
@@ -1536,14 +1583,27 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
             if !e.rec.drain() {
                 return decline("a command buffer of the encoder chain failed");
             }
+            if l > 0 {
+                keep(l - 1, &mut kept);
+            }
+            let wi = &job.layers[l];
+            let wi = [wi.q, wi.k, wi.v, wi.o, wi.gate, wi.up, wi.down];
             let mut w = [ts[7 * l]; 7];
             let mut at = 0usize;
             for (k, t) in ts[7 * l..7 * l + 7].iter().enumerate() {
-                let len = t.codes_off + t.rows * t.stride;
+                let len = tens_len(t);
+                // a 16-bit matrix as f16, any other as it lies in the file
+                let half = if t.fmt == 2 {
+                    let en = &job.model.tensors[wi[k]];
+                    crate::gpu::half_plane(en.dtype, &job.model.entry_bytes(en)[..len])
+                } else {
+                    None
+                };
+                let from = half.as_deref().unwrap_or_else(|| &bytes[t.abs..t.abs + len]);
                 // SAFETY: the layer's tensors fit `wown` (sized by the
-                // largest layer); `tens` checked the source range.
+                // largest layer); `from` is `len` bytes.
                 unsafe {
-                    par_copy(&bytes[t.abs..t.abs + len], (wown.contents() as *mut u8).add(at));
+                    par_copy(from, (wown.contents() as *mut u8).add(at));
                 }
                 w[k] = Tens { abs: at, ..*t };
                 at += tlen(t);
@@ -1634,7 +1694,9 @@ pub(crate) fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
     if out.iter().any(|v| !v.is_finite()) {
         return decline("the encoder chain produced a non-finite stream (a half range guard overflowed?)");
     }
+    keep(nl - 1, &mut kept);
     h.copy_from_slice(out);
+    taps.copy_from_slice(&kept);
     if std::env::var("CMF_H3_METAL_PROF").as_deref() == Ok("1") {
         eprintln!("h3 metal chain, {what}: {:.3} s", t0.elapsed().as_secs_f64());
     }

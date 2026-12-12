@@ -581,9 +581,9 @@ fn ideogram_pack_and_generate_end_to_end() {
     }
 }
 
-/// The DiT blocks on this machine's GPU backend (q4tp: Metal, wgpu and CUDA
-/// all read it; CUDA and wgpu also q8_2f and f16) against the host path, on the same
-/// seed. Needs a device:
+/// The DiT blocks on this machine's GPU backend (Metal, wgpu and CUDA all
+/// read q4tp, q8_2f, f16 and a mix of them) against the host path, on the
+/// same seed. Needs a device:
 /// `cargo test -p cortiq-cli --test ideogram_cli -- --ignored`
 /// (`CMF_IDEOGRAM_TEST_GPU=cuda` / `wgpu` for those backends; wgpu on
 /// unified memory also needs `CMF_DIT_FUSED=1`).
@@ -605,15 +605,14 @@ fn ideogram_device_blocks_match_the_host() {
             ("mix", "f16", "to_q,to_k,to_v,to_out,w2", ""),
             ("f16_stream", "f16", "none", "1"),
         ]
-    } else if gpu == "wgpu" {
+    } else {
+        // wgpu, and Metal (the default one on a Mac)
         &[
             ("q4tp", "q4tp", "none", ""),
             ("q8", "q8", "none", ""),
             ("f16", "f16", "none", ""),
             ("mix", "f16", "to_q,to_k,to_v,to_out,w2", ""),
         ]
-    } else {
-        &[("q4tp", "q4tp", "none", "")]
     };
     for &(codec, quant, keep, vram) in codecs {
         let cmf = dir.join(format!("{codec}.cmf"));

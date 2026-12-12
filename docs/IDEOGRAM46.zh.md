@@ -64,7 +64,7 @@ Ideogram 的参考脚本用 [Hive](https://thehive.ai/) 审核提示词、每张
 
 ```sh
 hf download ideogram-ai/Ideogram-4.6-dev --local-dir Ideogram-4.6-dev --exclude "magic_prompt_lora/*" "assets/*"
-cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
+cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Ideogram-4.6-dev-f16.cmf
 ```
 
 | 选项 | 含义 |
@@ -95,6 +95,9 @@ cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
   运行相差 38.6 dB。
 - **速度。** 在 RTX PRO 6000 上，两种 DiT 编解码器每个 1024² 步通过 CUDA 都是 0.38 秒，通过 Vulkan 为 0.68–0.70 秒。
   在 12 GB 显卡上 f16 DiT 放不下，需要流式加载：限制为 11 GB（`CMF_GPU_VRAM_MB=11000`）的 A100 通过 CUDA 每步 2.75 秒。
+- **整张图像。** 同一显卡、f16 文件、详细的 JSON 描述（250–520 个词元）、12 步：通过 CUDA 为 7.4–7.9 秒，通过 Vulkan 为
+  13.0–13.8 秒，其中文本编码器分别占 0.9 秒和 1.1 秒。CPU 核心从 48 个减到 8 个时为 8.1 秒和 14.3 秒。
+  q8_2f 文件通过 CUDA 为 6.7–7.2 秒；同一显卡限制为 8 GB 和 6 GB（`CMF_GPU_VRAM_MB`）时为 8.6 秒和 9.3 秒。
 
 打包器在三处改变布局：
 
@@ -107,21 +110,25 @@ cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
 ## 设备
 
 - **CPU。** 所有阶段都可在 CPU 上运行，这是参考路径。
+- **GPU 上的文本编码器。** 全部 36 层在 CUDA、wgpu 和 Metal 上作为一条链运行，13 个隐藏状态留在显卡上，最后一起取回。
+  投影可以任意混合 q4tp、q8_2f、q8_row、f16 和 bf16。权重通过一层大小的 f16 平面流式加载，因此编码器约需 1 GB 显存。
+  与使用精确 q8 乘积的主机相比，任一隐藏状态中最差词元的差异为 0.05–0.6%。512 个词元通过 CUDA 需 0.8 秒，
+  在 48 个 CPU 核心上需 9.9 秒。
 - **GPU 上的 DiT。** DiT 块通过 Lumina 和 Z-Image 共用的整块入口运行：
   - CUDA（`CMF_GPU=cuda`）读取 q8_2f/q8_row/q4tp/f16 平面，每个权重各用自己的编解码器，因此混合编解码器的整栈也能运行。
     放得下时，一步的全部 34 个块的权重都留在显卡上，其余部分流式加载；
   - wgpu（`CMF_GPU=wgpu`：Vulkan、DX12、Metal）对整个堆栈读取 q4tp/q4t，或以任意组合读取 q8_2f/q8_row/f16；
     各行从第一个块到最后一个块都留在显卡上，显卡放不下的权重在各自调用时上传。有矩阵单元时（NVIDIA 的 16×16、Apple 的 8×8）
     投影在矩阵单元上计算，在 NVIDIA 上宽 256 的注意力头也是如此；其他显卡使用分块 f32 GEMM，慢数倍；
-  - Metal 读取 q4tp，每次调用一个块。
-- **嵌入、最终层、文本编码器。** 嵌入和最终层在主机上计算。文本编码器也在主机上以精确的 q8 乘积运行，除非设置
-  `CMF_IDEOGRAM_TE_GPU=1`。
+  - Metal 读取 q4tp/q4t/q8_2f/q8_row/f16，每个权重各用自己的编解码器，每次调用一个块。在 1024² 下，基础版 M4
+    每块 1.0 秒，其 CPU 为 2.4 秒。
+- **在主机上。** 文本特征的投影（每张图像一次：48 核 0.3–0.45 秒，8 核 0.8 秒）、嵌入和最终层。
 - **VAE。** 解码器走与其他 Flux VAE 模型相同的设备路径。
 - **阶段之间。** 每个阶段在下一阶段开始前释放自己在设备上的权重，因此 12 GB 显卡上 VAE 也有空间。
 
 | 变量 | 作用 |
 |---|---|
-| `CMF_IDEOGRAM_PROF=1` | 打印各阶段和各步耗时，以及运行 DiT 块的后端 |
+| `CMF_IDEOGRAM_PROF=1` | 打印各阶段和各步耗时，以及运行文本编码器和 DiT 块的后端 |
 | `CMF_IDEOGRAM_TRACE=<dir>` | 原始 f32 转储：`tokens`、`feats`、`ref_tokens`、`v_k`、`z_k`、`image_raw` |
 | `CMF_INIT_LATENT=<raw f32 [n_img,128]>` | 注入初始噪声，例如参考实现的 `torch.randn` |
 | `CMF_IDEOGRAM_FEATS=<raw f32 [L,53248]>` | 跳过文本编码器 |
@@ -129,4 +136,4 @@ cortiq imagine-pack Ideogram-4.6-dev --quant f16 --out Image-4.6-dev-f16.cmf
 | `CMF_IDEOGRAM_BLOCKWISE=1` | CUDA：每个块调用一次，而不是常驻整栈 |
 | `CMF_IDEOGRAM_CHAIN=0` | wgpu：每个块之后各行都返回主机 |
 | `CMF_DIT_COOP=0` | wgpu：使用 f32 GEMM 和注意力，而不是矩阵单元 |
-| `CMF_IDEOGRAM_TE_GPU=1` | 文本编码器在设备上运行 |
+| `CMF_IDEOGRAM_TE_GPU=0` | 文本编码器在 CPU 上运行 |

@@ -226,10 +226,16 @@ pub fn generate_images(
         }
         Err(_) => {
             let _stage = crate::gpu::image_stage_scope();
-            let _cpu = (std::env::var("CMF_IDEOGRAM_TE_GPU").as_deref() != Ok("1")).then(crate::gpu::pause_gpu);
+            // The stack runs on the device as one chain; `CMF_IDEOGRAM_TE_GPU=0` (or a device without the
+            // chain) keeps it on the host with exact q8 products.
+            let _cpu = (std::env::var("CMF_IDEOGRAM_TE_GPU").as_deref() == Ok("0")).then(crate::gpu::pause_gpu);
             let mut enc = crate::qwen3te::Qwen3Encoder::from_cmf(&model)?;
             enc.set_exact_q8(true);
+            enc.set_device_codecs(true);
             let taps = enc.encode_taps(&ids, &recipe.taps)?;
+            if prof_on() {
+                eprintln!("ideogram: text encoder, {} layers on {}", enc.device_layers(), crate::gpu::backend_name());
+            }
             drop(enc);
             crate::gpu::stage_done(&model);
             let hidden = taps[0].len() / n_text;

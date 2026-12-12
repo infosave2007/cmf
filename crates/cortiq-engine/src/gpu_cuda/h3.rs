@@ -1832,13 +1832,13 @@ pub fn h3_attention(
 /// the first layer to the last. Every weight is used once, so none is kept:
 /// each passes through the stream slot into the plane buffer, and the stage
 /// holds one layer's planes whatever the stack's size.
-pub fn h3_te_chain(job: &crate::gpu::TeChain<'_>, h: &mut [f32]) -> bool {
+pub fn h3_te_chain(job: &crate::gpu::TeChain<'_>, h: &mut [f32], taps: &mut [f32]) -> bool {
     let Some(c) = ctx() else { return false };
     if c.current().is_err() {
         return false;
     }
     let mut st = c.st.lock().unwrap();
-    match unsafe { te_chain(c, &mut st, job, h) } {
+    match unsafe { te_chain(c, &mut st, job, h, taps) } {
         Ok(()) => true,
         Err(e) => {
             let _ = c.sync();
@@ -1848,7 +1848,28 @@ pub fn h3_te_chain(job: &crate::gpu::TeChain<'_>, h: &mut [f32]) -> bool {
     }
 }
 
-unsafe fn te_chain(c: &Ctx, st: &mut State, job: &crate::gpu::TeChain<'_>, h: &mut [f32]) -> Res<()> {
+/// One projection of the encoder as an f16 plane at `dst`: any codec
+/// [`expand`] reads, and bf16 (the layer an 8-bit encoder keeps at the
+/// source dtype), converted on the host.
+unsafe fn te_plane(c: &Ctx, st: &mut State, job: &crate::gpu::TeChain<'_>, idx: usize, dst: u64) -> Res<(usize, usize)> {
+    if let Some(e) = job.model.tensors.get(idx)
+        && job.any_codec
+        && e.dtype == TensorDtype::Bf16
+        && let [rows, cols] = e.shape[..]
+    {
+        let bytes = job.model.entry_bytes(e);
+        if bytes.len() < rows * cols * 2 {
+            return Err(format!("{}: bf16 payload shorter than its rows", e.name));
+        }
+        let half = crate::gpu::half_plane(e.dtype, &bytes[..rows * cols * 2]).ok_or("no f16 plane")?;
+        unsafe { cu::memcpy_htod_async(dst, &half[..], c.stream).map_err(derr)? };
+        STREAMED_BYTES.fetch_add(half.len() as u64, Ordering::Relaxed);
+        return Ok((rows, cols));
+    }
+    unsafe { expand(c, st, job.model, idx, dst, false, true) }
+}
+
+unsafe fn te_chain(c: &Ctx, st: &mut State, job: &crate::gpu::TeChain<'_>, h: &mut [f32], taps: &mut [f32]) -> Res<()> {
     let (n, hs, nh, nkv, hd, inter) = (job.n, job.hidden, job.heads, job.kv_heads, job.head_dim, job.inter);
     if n == 0 || job.layers.is_empty() || h.len() != n * hs {
         return Err("empty stack or a stream of the wrong size".into());
@@ -1898,6 +1919,7 @@ unsafe fn te_chain(c: &Ctx, st: &mut State, job: &crate::gpu::TeChain<'_>, h: &m
     }
     let cb = st.h3.buf(c, "consts", consts.len() * 4 + 64)?;
     let csb = st.h3.buf(c, "cs", job.cs.len() * 4 + 64)?;
+    let tb = st.h3.buf(c, "te taps", taps.len() * 4 + 64)?;
     CHAIN_CALLS.fetch_add(1, Ordering::Relaxed);
     let mut t0 = std::time::Instant::now();
     unsafe {
@@ -1915,9 +1937,9 @@ unsafe fn te_chain(c: &Ctx, st: &mut State, job: &crate::gpu::TeChain<'_>, h: &m
         let [n1, n2, qn, kn] = lay[li];
         // ── attention ──
         let (wq, wk, wv) = (w, w + (qd * hs * 2) as u64, w + ((qd + kd) * hs * 2) as u64);
-        let dq = unsafe { expand(c, st, job.model, l.q, wq, false, true)? };
-        let dk = unsafe { expand(c, st, job.model, l.k, wk, false, true)? };
-        let dv = unsafe { expand(c, st, job.model, l.v, wv, false, true)? };
+        let dq = unsafe { te_plane(c, st, job, l.q, wq)? };
+        let dk = unsafe { te_plane(c, st, job, l.k, wk)? };
+        let dv = unsafe { te_plane(c, st, job, l.v, wv)? };
         if dq != (qd, hs) || dk != (kd, hs) || dv != (kd, hs) {
             return Err("an attention projection of the wrong shape".into());
         }
@@ -1945,7 +1967,7 @@ unsafe fn te_chain(c: &Ctx, st: &mut State, job: &crate::gpu::TeChain<'_>, h: &m
             }
             r0 += rows;
         }
-        let (or, oc) = unsafe { expand(c, st, job.model, l.o, w, false, true)? };
+        let (or, oc) = unsafe { te_plane(c, st, job, l.o, w)? };
         if or != hs || oc != qd {
             return Err("the output projection is of the wrong shape".into());
         }
@@ -1968,9 +1990,9 @@ unsafe fn te_chain(c: &Ctx, st: &mut State, job: &crate::gpu::TeChain<'_>, h: &m
         }
         // ── the MLP ──
         let (wg, wu, wd) = (w, w + (inter * hs * 2) as u64, w + (2 * inter * hs * 2) as u64);
-        let dg = unsafe { expand(c, st, job.model, l.gate, wg, false, true)? };
-        let du = unsafe { expand(c, st, job.model, l.up, wu, false, true)? };
-        let dd = unsafe { expand(c, st, job.model, l.down, wd, false, true)? };
+        let dg = unsafe { te_plane(c, st, job, l.gate, wg)? };
+        let du = unsafe { te_plane(c, st, job, l.up, wu)? };
+        let dd = unsafe { te_plane(c, st, job, l.down, wd)? };
         if dg != (inter, hs) || du != (inter, hs) || dd != (hs, inter) {
             return Err("an MLP projection of the wrong shape".into());
         }
@@ -1996,8 +2018,16 @@ unsafe fn te_chain(c: &Ctx, st: &mut State, job: &crate::gpu::TeChain<'_>, h: &m
             }
             r0 += rows;
         }
+        if let Some(t) = job.taps.iter().position(|&t| t == li) {
+            unsafe { cu::memcpy_dtod_async(tb + (t * n * hs * 4) as u64, x, n * hs * 4, c.stream).map_err(derr)? };
+        }
     }
-    unsafe { cu::memcpy_dtoh_async(h, x, c.stream).map_err(derr)? };
+    unsafe {
+        cu::memcpy_dtoh_async(h, x, c.stream).map_err(derr)?;
+        if !taps.is_empty() {
+            cu::memcpy_dtoh_async(taps, tb, c.stream).map_err(derr)?;
+        }
+    }
     c.sync()?;
     stage(c, 12, &mut t0)?;
     Ok(())

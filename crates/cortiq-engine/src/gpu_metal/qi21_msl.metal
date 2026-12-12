@@ -63,7 +63,7 @@ static inline float qi_f16(device const uchar* p) {
 // Staging of one thread's 16 weights (row r, k in [kh, kh+16) of the
 // current 32-wide k step) into `hv`.
 // FMT 0: q4tp (w = the tensor start); FMT 1: q8 int8 with the column
-// field `col` (w = the int8 plane).
+// field `col` (w = the int8 plane); FMT 2: f16 (w = the plane).
 template <ushort FMT>
 struct QiW {
     device const uchar* w;
@@ -73,7 +73,8 @@ struct QiW {
     device const uchar* codes; // q4tp row codes
     device const float* col;   // q8: column field
     uint2 nb;                  // prefetched q4tp nibble bytes
-    uint4 qb;                  // prefetched int8
+    uint4 qb;                  // prefetched int8, or the first 8 halves
+    uint4 qc;                  // the other 8 halves
     uint code;                 // prefetched q4tp code
 
     void init(device const uchar* base, uint r, uint K_, constant QMm& p, device const float* colf, uint kh) {
@@ -98,8 +99,12 @@ struct QiW {
             uint v = (uint)codes[b];
             if (sh > 3u) v |= (uint)codes[b + 1] << 8;
             code = (v >> sh) & 31u;
-        } else {
+        } else if (FMT == 1) {
             qb = *(device const uint4*)(w + (ulong)row * K + k0 + kh);
+        } else {
+            device const uint4* hp = (device const uint4*)(w + ((ulong)row * K + k0 + kh) * 2u);
+            qb = hp[0];
+            qc = hp[1];
         }
     }
     void stage(thread half* hv, uint k0, uint kh) {
@@ -112,6 +117,14 @@ struct QiW {
                 hv[2u * i + 1u] = (half)(((float)(byte0 >> 4) - 8.0f) * s);
                 hv[8u + 2u * i] = (half)(((float)(byte1 & 15u) - 8.0f) * s);
                 hv[8u + 2u * i + 1u] = (half)(((float)(byte1 >> 4) - 8.0f) * s);
+            }
+        } else if (FMT == 2) {
+            for (uint i = 0; i < 4u; ++i) {
+                const half2 a = as_type<half2>(qb[i]), b = as_type<half2>(qc[i]);
+                hv[2u * i] = a.x;
+                hv[2u * i + 1u] = a.y;
+                hv[8u + 2u * i] = b.x;
+                hv[8u + 2u * i + 1u] = b.y;
             }
         } else {
             char4 c0 = as_type<char4>(qb.x), c1 = as_type<char4>(qb.y);
@@ -190,8 +203,8 @@ static inline void qi_mm_body(
     const short2 fc = qi_fc(lane);
     for (ushort j = 0; j < 4; ++j) {
         const uint o = o0 + 32u * sgo + 8u * j + (uint)fc.y;
-        const float s0 = (FMT == 0 ? 1.0f : rs[o]) * p.mul;
-        const float s1 = (FMT == 0 ? 1.0f : rs[o + 1]) * p.mul;
+        const float s0 = (FMT == 1 ? rs[o] : 1.0f) * p.mul;
+        const float s1 = (FMT == 1 ? rs[o + 1] : 1.0f) * p.mul;
         for (ushort i = 0; i < 4; ++i) {
             const uint t = t0 + 32u * sgt + 8u * i + (uint)fc.x;
             if (t >= p.n) continue;
@@ -243,6 +256,15 @@ kernel void qi_mm_q8(QI_MM_ARGS)
     device const float* rs = z == 0u ? rs0 : (z == 1u ? rs1 : rs2);
     device const float* cf = z == 0u ? cf0 : (z == 1u ? cf1 : cf2);
     qi_mm_body<1>(W, rs, cf, X, Y, p, z, sw, sx, tid, sg, lane, tg.xy);
+}
+
+kernel void qi_mm_f16(QI_MM_ARGS)
+{
+    threadgroup half sw[2048];
+    threadgroup half sx[2048];
+    const uint z = tg.z;
+    device const uchar* W = z == 0u ? w0 : (z == 1u ? w1 : w2);
+    qi_mm_body<2>(W, rs0, cf0, X, Y, p, z, sw, sx, tid, sg, lane, tg.xy);
 }
 
 // ───────────────────── flash attention (hd 128) ─────────────────────

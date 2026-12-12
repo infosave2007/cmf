@@ -5563,6 +5563,34 @@ pub struct TeChainLayer<'a> {
     pub k_norm: &'a [f32],
 }
 
+/// A dense 16-bit matrix as f16 bytes: f16 as stored, bf16 converted across
+/// threads (exact from 6.1e-5 to 65504, within 3e-8 below). `None` for any
+/// other codec.
+#[allow(dead_code)]
+pub(crate) fn half_plane(dtype: cortiq_core::TensorDtype, bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    use cortiq_core::TensorDtype as T;
+    match dtype {
+        T::F16 => Some(std::borrow::Cow::Borrowed(bytes)),
+        T::Bf16 => {
+            let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 16);
+            let part = bytes.len().div_ceil(threads).next_multiple_of(4096);
+            let mut out = vec![0u8; bytes.len()];
+            std::thread::scope(|s| {
+                for (d, b) in out.chunks_mut(part).zip(bytes.chunks(part)) {
+                    s.spawn(move || {
+                        for (o, v) in d.chunks_exact_mut(2).zip(b.chunks_exact(2)) {
+                            let f = cortiq_core::quant::bf16_to_f32(u16::from_le_bytes([v[0], v[1]]));
+                            o.copy_from_slice(&cortiq_core::quant::f32_to_f16(f).to_le_bytes());
+                        }
+                    });
+                }
+            });
+            Some(std::borrow::Cow::Owned(out))
+        }
+        _ => None,
+    }
+}
+
 /// A run of prompt-encoder layers over one causal sequence.
 pub struct TeChain<'a> {
     pub model: &'a Arc<CmfModel>,
@@ -5576,19 +5604,33 @@ pub struct TeChain<'a> {
     pub eps: f32,
     /// `[n][head_dim / 2][2]`: (cos, sin) of every row's rotation angles.
     pub cs: &'a [f32],
+    /// Layers (indices into `layers`, ascending) whose output stream is
+    /// kept as well: the hidden states an image DiT conditions on.
+    pub taps: &'a [usize],
+    /// The projections may be in any codec with a plane — q4tp, q8_row,
+    /// q8_2f, f16, bf16 — in any mix, on every backend. Off: only what the
+    /// backend's chain took before (wgpu and Metal: q4tp throughout).
+    pub any_codec: bool,
 }
 
-/// The layers over `h` `[n][hidden]`, in place, on the card. `false`: nothing
-/// was written and the caller runs its per-op path.
+/// The layers over `h` `[n][hidden]`, in place, on the card, and the streams
+/// leaving `job.taps` into `taps` `[taps][n][hidden]`. `false`: `h` is
+/// untouched and the caller runs its per-op path.
 #[allow(unused_variables)]
-pub fn te_chain(job: &TeChain<'_>, h: &mut [f32]) -> bool {
+pub fn te_chain(job: &TeChain<'_>, h: &mut [f32], taps: &mut [f32]) -> bool {
+    if taps.len() != job.taps.len() * job.n * job.hidden
+        || job.taps.windows(2).any(|w| w[0] >= w[1])
+        || job.taps.last().is_some_and(|&t| t >= job.layers.len())
+    {
+        return false;
+    }
     match backend() {
         #[cfg(feature = "cuda")]
-        Backend::Cuda => crate::gpu_cuda::h3_te_chain(job, h),
+        Backend::Cuda => crate::gpu_cuda::h3_te_chain(job, h, taps),
         #[cfg(all(feature = "gpu", not(target_os = "macos")))]
-        Backend::Wgpu => crate::gpu_wgpu::h3::te_chain(job, h),
+        Backend::Wgpu => crate::gpu_wgpu::h3::te_chain(job, h, taps),
         #[cfg(target_os = "macos")]
-        Backend::Metal => crate::gpu_metal::h3::te_chain(job, h),
+        Backend::Metal => crate::gpu_metal::h3::te_chain(job, h, taps),
         #[allow(unreachable_patterns)]
         _ => false,
     }
