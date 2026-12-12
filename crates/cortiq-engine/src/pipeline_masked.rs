@@ -809,8 +809,8 @@ mod device_tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn metal_set_forward_matches_the_host() {
-        use crate::gpu_metal::tensor_mm;
-        device_rows_match("metal", |dtype| dtype == TensorDtype::Q4TiledP || tensor_mm::in_use());
+        let _units = crate::gpu_metal::tensor_mm::in_test(false);
+        device_rows_match("metal", |dtype| dtype == TensorDtype::Q4TiledP);
     }
 
     /// The same through Metal 4's `matmul2d`, whatever the device's cores run
@@ -818,7 +818,7 @@ mod device_tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn metal_tensor_set_forward_matches_the_host() {
-        let _units = crate::gpu_metal::tensor_mm::in_test();
+        let _units = crate::gpu_metal::tensor_mm::in_test(true);
         device_rows_match("metal", |_| true);
     }
 

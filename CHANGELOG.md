@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- d1 and the LFM3-VL vision tower on Metal: the matrix products go through Metal 4's `matmul2d` (`gpu_metal/tensor_mm.rs`),
+  the call that reaches the matrix units in the GPU cores of the M5. On from the M3 and macOS 26;
+  `CMF_METAL_TENSOR=0` keeps the simdgroup kernels, which older devices and systems use as before.
+  - Measured on an Apple M4, which has no such units: a 640×360 picture with four questions took 875–905 ms and takes
+    801–809 ms for q8_2f, 912–929 → 834–838 ms for q4tp, of it the tower 149 → 120 ms. No M5 has been measured yet.
+  - Operands are f16 with f32 sums; a row of activations past 2^14 is scaled by a power of two. q8_2f codes and f16
+    weights are read from the mapped file, q4tp weights are written out in f16 a GEMM at a time.
+  - The FFN's SiLU gate is computed into the operand of the down projection instead of a pass of its own.
+
 ## [0.9.41] — 2026-12-12
 
 ### Performance

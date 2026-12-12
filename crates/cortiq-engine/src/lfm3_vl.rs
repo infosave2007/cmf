@@ -1606,11 +1606,8 @@ mod tower_tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn metal_tower_matches_the_host() {
-        let units = {
-            let _gpu = crate::gpu::test_gpu_env("metal");
-            crate::gpu_metal::tensor_mm::in_use()
-        };
-        device_rows_match("metal", if units { 5e-3 } else { 2e-5 });
+        let _units = crate::gpu_metal::tensor_mm::in_test(false);
+        device_rows_match("metal", 2e-5);
     }
 
     /// The same through Metal 4's `matmul2d` (f16 inputs), whatever the
@@ -1618,7 +1615,7 @@ mod tower_tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn metal_tensor_tower_matches_the_host() {
-        let _units = crate::gpu_metal::tensor_mm::in_test();
+        let _units = crate::gpu_metal::tensor_mm::in_test(true);
         device_rows_match("metal", 5e-3);
     }
 

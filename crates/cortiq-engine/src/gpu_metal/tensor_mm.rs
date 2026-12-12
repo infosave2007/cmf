@@ -95,33 +95,29 @@ fn supports(c: &Ctx, family: i64) -> bool {
     yes != objc::runtime::NO
 }
 
+/// What a test asks for instead of the device's own choice: 1 = `matmul2d`
+/// on any device with Metal 4, 2 = on none.
 #[cfg(test)]
-static IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IN_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// For a test: these GEMMs on any device with Metal 4 until it is dropped.
+/// For a test: the GEMMs go through `matmul2d`, or do not, until this is dropped.
 #[cfg(test)]
 pub(crate) struct TestUnits {
     _gpu: crate::gpu::TestGpuEnv,
 }
 
 #[cfg(test)]
-pub(crate) fn in_test() -> TestUnits {
+pub(crate) fn in_test(units: bool) -> TestUnits {
     let _gpu = crate::gpu::test_gpu_env("metal");
-    IN_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    IN_TEST.store(if units { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     TestUnits { _gpu }
 }
 
 #[cfg(test)]
 impl Drop for TestUnits {
     fn drop(&mut self) {
-        IN_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+        IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-}
-
-/// Whether the process' GEMMs go through `matmul2d` (a test's tolerance).
-#[cfg(test)]
-pub(crate) fn in_use() -> bool {
-    super::ctx().is_some_and(|c| get(c).is_some())
 }
 
 /// Whether this device's GEMMs go through `matmul2d`.
@@ -139,7 +135,10 @@ fn wanted(c: &Ctx) -> bool {
         [metal4, units]
     });
     #[cfg(test)]
-    let units = units || IN_TEST.load(std::sync::atomic::Ordering::Relaxed);
+    let units = match IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => units,
+        v => v == 1,
+    };
     metal4 && units
 }
 
