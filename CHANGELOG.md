@@ -30,7 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The attention of a whole chunk is one dispatch on the matrix units, for any head group up to eight and for f16 and f32
     caches (`gpu_wgpu/pf_narrow.rs`; `CMF_PF_NARROW=0` keeps the old arms).
   - Every matrix of a q8_2f chunk of 256 rows or more goes to the matrix units; those of fewer than 1 024 rows did not.
-  - Such a model reads 1 024 prompt rows a chunk, 512 if its hidden size is over 1 024; it was 128.
+  - Such a model reads 1 024 prompt rows a chunk, 512 if its hidden size is over 1 024; it was 128. MiniCPM5-2B q8_2f:
+    the first token of 4 096 tokens after 1.4 s instead of 4.5 s.
+- A decoded token of a narrow model on CUDA takes 212 launches instead of 481 (SLM4ALL-v1 q8_2f): a matrix's column field,
+  the sums of the attention and the RMSNorm after a matrix ride in the launch before them. Matrices and attention outputs
+  up to 1 024 wide; `CMF_CUDA_FOLD=0` keeps the launches, `1` folds at any width.
 - CPU on Apple silicon: attention-sized matrices of a prompt go to the matrix unit when the batch is long enough, and
   f16 files go there at all. SLM4ALL-v1 reads 512 tokens at 2 436 tok/s instead of 1 734 (q8_2f), 2 851 instead of 1 745
   (q4tp), 2 915 instead of 882 (f16).
