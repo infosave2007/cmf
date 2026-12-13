@@ -27,12 +27,14 @@ mod imp {
     use crate::qtensor::QTensor;
     use cortiq_core::CmfModel;
     use std::collections::VecDeque;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use std::sync::atomic::Ordering::Relaxed;
     use std::sync::{Arc, Condvar, Mutex};
 
-    /// Threads that wait for the disk. Phone flash gives what it has at four
-    /// requests of this size in flight (iPhone 16: 0.58 GB/s at one, 0.75 at
-    /// four and at eight).
-    const THREADS: usize = 4;
+    /// Threads that wait for the disk. Phone flash wants several requests of
+    /// this size in flight: an iPhone 16 gives 0.58 GB/s at one and 0.75 at
+    /// four, a Snapdragon 778G phone reads a prompt 8 % sooner at eight.
+    const THREADS: usize = if cfg!(target_os = "ios") { 4 } else { 8 };
     /// One request: a layer's experts share out evenly, and it is still a
     /// large read.
     const PART: usize = 256 << 10;
@@ -40,11 +42,24 @@ mod imp {
     /// (address, length) of whole pages of the model's mapping.
     type Part = (usize, usize);
 
+    #[derive(Default)]
+    struct Todo {
+        /// Small scattered reads, named to the kernel and not waited for.
+        hints: VecDeque<Part>,
+        /// Parts the pool will wait for.
+        parts: VecDeque<Part>,
+        /// Parts a guess asked for, read when nothing else is due.
+        maybe: VecDeque<Part>,
+        /// The reader is gone.
+        over: bool,
+    }
+
     struct Queue {
-        /// The parts to read, and whether the reader is gone.
-        parts: Mutex<(VecDeque<Part>, bool)>,
+        /// What is left to do.
+        todo: Mutex<Todo>,
         wake: Condvar,
         page: usize,
+        guess: bool,
         /// The mapping the parts point into.
         _model: Arc<CmfModel>,
     }
@@ -69,7 +84,9 @@ mod imp {
 
         pub(super) fn start(model: &Arc<CmfModel>) -> Option<Self> {
             let page = page_size()?;
-            let q = Arc::new(Queue { parts: Mutex::default(), wake: Condvar::new(), page, _model: model.clone() });
+            // on the iPhone 16 it gained nothing
+            let guess = std::env::var("CMF_MOE_GUESS").map_or(!cfg!(target_os = "ios"), |v| v != "0");
+            let q = Arc::new(Queue { todo: Mutex::default(), wake: Condvar::new(), page, guess, _model: model.clone() });
             for _ in 0..THREADS {
                 let q = q.clone();
                 std::thread::Builder::new().name("cmf-read".into()).spawn(move || q.serve()).ok()?;
@@ -83,18 +100,101 @@ mod imp {
             let parts = missing(qs, self.0.page);
             let bytes = parts.iter().map(|p| p.1).sum();
             if bytes > 0 {
-                self.0.parts.lock().unwrap().0.extend(parts);
+                self.0.todo.lock().unwrap().parts.extend(parts);
                 self.0.wake.notify_all();
             }
             bytes
+        }
+
+        /// The same for matrices that may turn out to be wanted: read while
+        /// the disk has nothing else to do, and forgotten at the next guess.
+        pub(crate) fn maybe<'a>(&self, qs: impl IntoIterator<Item = &'a QTensor>) {
+            let parts = missing(qs, self.0.page);
+            let some = !parts.is_empty();
+            self.0.todo.lock().unwrap().maybe = parts.into();
+            if some {
+                self.0.wake.notify_all();
+            }
+        }
+
+        /// Name small reads (address, length) to the kernel, all at once.
+        pub(crate) fn hint(&self, spans: &[Part]) {
+            let page = self.0.page;
+            let mut pages: Vec<usize> = spans.iter().flat_map(|&(a, n)| a / page..(a + n).div_ceil(page)).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            let mut runs: Vec<Part> = Vec::new();
+            for p in pages {
+                match runs.last_mut() {
+                    Some((a, n)) if *a + *n == p * page => *n += page,
+                    _ => runs.push((p * page, page)),
+                }
+            }
+            self.0.todo.lock().unwrap().hints.extend(runs);
+            self.0.wake.notify_all();
+        }
+
+        /// What every token reads, moved out of the page cache's reach: whole
+        /// pages of these matrices become memory of the process's own, with
+        /// the same bytes at the same addresses. Linux drops the pages of a
+        /// file that were read longest ago, and over a set larger than the
+        /// cache that is always the one the next layer wants: a phone with
+        /// 7 GB read all 2.4 GB of them again for each token, 3.6 s instead of
+        /// 0.6. A quarter of the RAM at most (`CMF_MOE_KEEP`, MB; 0 = none).
+        /// Returns the bytes kept, and of how many.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub(crate) fn keep(&self, qs: &[&QTensor]) -> (usize, usize) {
+            const STEP: usize = 1 << 20;
+            let page = self.0.page;
+            // SAFETY: a plain sysconf query.
+            let ram = usize::try_from(unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) }).unwrap_or(0) * page;
+            let asked = std::env::var("CMF_MOE_KEEP").ok().and_then(|v| v.parse::<usize>().ok());
+            let mut room = asked.map_or(ram / 4, |mb| mb << 20);
+            let mut parts: Vec<Part> = Vec::new();
+            let mut of = 0;
+            for b in qs.iter().filter_map(|q| q.mapped_bytes()) {
+                of += b.len();
+                let end = (b.as_ptr() as usize + b.len()) / page * page;
+                let mut at = (b.as_ptr() as usize).next_multiple_of(page);
+                while at < end && room >= page {
+                    let n = STEP.min(end - at).min(room / page * page);
+                    parts.push((at, n));
+                    (at, room) = (at + n, room - n);
+                }
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let kept = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        while let Some(&(at, n)) = parts.get(next.fetch_add(1, Relaxed)) {
+                            if !own(at, n) {
+                                break;
+                            }
+                            kept.fetch_add(n, Relaxed);
+                        }
+                    });
+                }
+            });
+            (kept.into_inner(), of)
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        pub(crate) fn keep(&self, _: &[&QTensor]) -> (usize, usize) {
+            (0, 0)
+        }
+
+        /// Whether a layer's experts are guessed from the layer below
+        /// (`CMF_MOE_GUESS`; 0 = never).
+        pub(crate) fn guesses(&self) -> bool {
+            self.0.guess
         }
     }
 
     impl Drop for Ahead {
         fn drop(&mut self) {
-            if let Ok(mut g) = self.0.parts.lock() {
-                g.0.clear();
-                g.1 = true;
+            if let Ok(mut g) = self.0.todo.lock() {
+                *g = Todo { over: true, ..Todo::default() };
             }
             self.0.wake.notify_all();
         }
@@ -102,9 +202,12 @@ mod imp {
 
     impl Queue {
         fn serve(&self) {
-            while let Some((a, n)) = self.next() {
+            while let Some((a, n, wait)) = self.next() {
                 // SAFETY: an advice on whole pages of a mapping `_model` keeps.
                 unsafe { libc::madvise(a as *mut libc::c_void, n, libc::MADV_WILLNEED) };
+                if !wait {
+                    continue;
+                }
                 for p in (a..a + n).step_by(self.page) {
                     // SAFETY: a readable byte of that mapping; volatile so it is not elided.
                     unsafe { std::ptr::read_volatile(p as *const u8) };
@@ -112,17 +215,48 @@ mod imp {
             }
         }
 
-        fn next(&self) -> Option<Part> {
-            let mut g = self.parts.lock().ok()?;
+        /// The next part, and whether to wait until it is here.
+        fn next(&self) -> Option<(usize, usize, bool)> {
+            let mut g = self.todo.lock().ok()?;
             loop {
-                if g.1 {
+                if g.over {
                     return None;
                 }
-                if let Some(p) = g.0.pop_front() {
-                    return Some(p);
+                if let Some((a, n)) = g.hints.pop_front() {
+                    return Some((a, n, false));
+                }
+                if let Some((a, n)) = g.parts.pop_front().or_else(|| g.maybe.pop_front()) {
+                    return Some((a, n, true));
                 }
                 g = self.wake.wait(g).ok()?;
             }
+        }
+    }
+
+    /// `n` bytes at `at`, whole pages of a live read-only mapping, replaced by
+    /// private memory that holds the same. False = the system refused, and
+    /// nothing changed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn own(at: usize, n: usize) -> bool {
+        // SAFETY: the copy is complete and read-only before it takes the
+        // place of the mapped pages, in one step, so a reader finds the same
+        // bytes before and after; whoever unmaps the file unmaps it too.
+        unsafe {
+            let (rw, private) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+            let m = libc::mmap(std::ptr::null_mut(), n, rw, private, -1, 0);
+            if m == libc::MAP_FAILED {
+                return false;
+            }
+            libc::madvise(at as *mut libc::c_void, n, libc::MADV_WILLNEED);
+            std::ptr::copy_nonoverlapping(at as *const u8, m.cast(), n);
+            libc::mprotect(m, n, libc::PROT_READ);
+            // MREMAP_MAYMOVE | MREMAP_FIXED; for bionic the `libc` crate has
+            // the call's number and not the call
+            let moved = libc::syscall(libc::SYS_mremap, m, n, n, 3usize, at) != -1;
+            if !moved {
+                libc::munmap(m, n);
+            }
+            moved
         }
     }
 
@@ -175,9 +309,21 @@ impl Ahead {
     pub(crate) fn ask<'a>(&self, _: impl IntoIterator<Item = &'a QTensor>) -> usize {
         0
     }
+
+    pub(crate) fn maybe<'a>(&self, _: impl IntoIterator<Item = &'a QTensor>) {}
+
+    pub(crate) fn hint(&self, _: &[(usize, usize)]) {}
+
+    pub(crate) fn keep(&self, _: &[&QTensor]) -> (usize, usize) {
+        (0, 0)
+    }
+
+    pub(crate) fn guesses(&self) -> bool {
+        false
+    }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android", target_os = "macos")))]
 mod tests {
     use super::*;
     use cortiq_core::{CMF_VERSION, CmfHeader, CmfModel, QuantType, TensorDtype, TensorSpec};
@@ -220,7 +366,7 @@ mod tests {
             router: None,
             segments: Vec::new(),
         };
-        let spec = |name: &str| TensorSpec { name: name.into(), dtype: TensorDtype::F16, shape: vec![rows, cols], data: vec![0; rows * cols * 2] };
+        let spec = |name: &str| TensorSpec { name: name.into(), dtype: TensorDtype::F16, shape: vec![rows, cols], data: (0..rows * cols).flat_map(|i| (i as u16 % 0x7c00).to_le_bytes()).collect() };
         let dir = std::env::temp_dir().join(format!("cmf-ahead-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("m.cmf");
@@ -240,6 +386,17 @@ mod tests {
         // a matrix that is no mapping has nothing to ask for
         assert_eq!(ahead.ask([&plain]), 0);
         wait(&|| ahead.ask([&q[0], &plain, &q[1]]) == 0);
+        ahead.maybe([&q[0]]);
+        ahead.hint(&[(q[1].mapped_bytes().unwrap().as_ptr() as usize + 5, 90)]);
+
+        // whole pages at most, at the same addresses and with the same bytes
+        let before = q.each_ref().map(|q| q.mapped_bytes().unwrap().to_vec());
+        let (kept, of) = ahead.keep(&[&q[0], &plain, &q[1]]);
+        assert!(kept <= of);
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert!(of == 2 * rows * cols * 2 && kept >= of - 2 * (64 << 10), "{kept} of {of}");
+        }
+        q.iter().zip(&before).for_each(|(q, b)| assert!(q.mapped_bytes().unwrap() == &b[..]));
         drop(ahead);
         drop(q);
         wait(&|| Arc::strong_count(&model) == 1);

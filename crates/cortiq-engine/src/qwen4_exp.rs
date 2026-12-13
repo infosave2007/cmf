@@ -214,6 +214,19 @@ impl Layer {
         self.ahead.as_ref().map_or(0, |a| a.ask(qs))
     }
 
+    /// Ask for the experts this layer is likely to pick: its routing of the state the layer below starts its own
+    /// experts with. Three in four are right, and the disk reads them while the pool is busy below.
+    fn guess(&self, hyper: &[f32], cfg: &Cfg, pool: Option<&Pool>) {
+        let Some(ahead) = self.ahead.as_ref().filter(|a| a.guesses()) else { return };
+        let (x, _) = hc_mix(&self.mlp_hc, hyper, cfg, pool);
+        let mut score = vec![0.0f32; self.moe.router.rows()];
+        self.moe.router.matvec(&x, &mut score, pool);
+        let mut idx: Vec<usize> = (0..score.len()).collect();
+        idx.sort_unstable_by(|&a, &b| score[b].total_cmp(&score[a]));
+        idx.truncate(self.moe.top_k);
+        ahead.maybe(crate::moe_read::experts(&self.moe, &idx));
+    }
+
     /// The matrices every token reads before the layer's experts.
     fn dense(&self) -> Vec<&QTensor> {
         let mixer = match &self.mixer {
@@ -221,7 +234,8 @@ impl Layer {
             Mixer::Qsa(w) => vec![&w.index_qk, &w.q_proj, &w.k_proj, &w.v_proj, &w.o_proj],
         };
         let hc = [&self.attn_hc, &self.mlp_hc].into_iter().flat_map(|h| [&h.down, &h.up]);
-        hc.chain(mixer).chain([&self.moe.router]).collect()
+        let shared = self.moe.shared.iter().flat_map(|(d, gate)| [&d.gate_proj, &d.up_proj, &d.down_proj].into_iter().chain(gate));
+        hc.chain(mixer).chain([&self.moe.router]).chain(shared).collect()
     }
 }
 
@@ -2759,6 +2773,13 @@ pub fn load(
     };
     let mut state = State::new(layers.len());
     loop_host_only(&globals, &mut state);
+    if let Some(ahead) = &ahead {
+        let t0 = std::time::Instant::now();
+        let (kept, of) = ahead.keep(&layers.iter().flat_map(Layer::dense).chain([&globals.lm_head]).collect::<Vec<_>>());
+        if std::env::var_os("CMF_QWEN_PROF").is_some() {
+            eprintln!("qwen-prof keep {} of {} MB in {:.2}s", kept >> 20, of >> 20, t0.elapsed().as_secs_f64());
+        }
+    }
     Ok((globals, layers, cfg, state))
 }
 
@@ -3326,6 +3347,24 @@ fn shifted_token(history: &[u32], current: u32, shift: usize, eos: u32) -> u32 {
     } else {
         history[source]
     }
+}
+
+/// The n-gram rows of `ids` named to the read-ahead before the first layer runs: their numbers depend on the
+/// tokens alone, and each is three pages of its own in a table the page cache does not hold.
+fn ple_ahead(layers: &[Layer], cfg: &Cfg, history: &[u32], ids: &[u32]) {
+    let Some(ahead) = layers.first().and_then(|l| l.ahead.as_ref()) else { return };
+    let mut hist = history.to_vec();
+    let mut spans = Vec::new();
+    for &id in ids {
+        for w in layers.iter().filter_map(|l| l.ple.as_ref()) {
+            for r in ple_row_ids(w, cfg, &hist, id) {
+                let r = r as usize;
+                w.shards[r / w.rows_per_shard].row_spans(r % w.rows_per_shard, &mut spans);
+            }
+        }
+        hist.push(id);
+    }
+    ahead.hint(&spans);
 }
 
 fn ple_embedding(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32, pool: Option<&Pool>) -> Vec<f32> {
@@ -4147,6 +4186,9 @@ fn layer_step(
             None => {
                 let route = moe_ffn_route(&layer.moe, &mixed, pool, None);
                 times.read += layer.ask(crate::moe_read::experts(&layer.moe, &route.idx));
+                if let Some(next) = layers.get(li + 1) {
+                    next.guess(&state.hyper, cfg, pool);
+                }
                 moe_ffn_experts(&layer.moe, &mixed, &route, pool)
             }
         },
@@ -4361,6 +4403,7 @@ pub fn forward_token(
     for _ in 0..cfg.hc {
         state.hyper.extend_from_slice(&emb);
     }
+    ple_ahead(layers, cfg, &state.token_history, &[token_id]);
     match globals.looped.as_ref() {
         None => {
             for li in 0..layers.len() {
@@ -6539,6 +6582,7 @@ fn prompt_host(
         host_spin(pool);
     }
     let seen = state.token_history.len();
+    ple_ahead(layers, cfg, &state.token_history, ids);
     let (b, n) = (ids.len(), cfg.hc * cfg.hidden);
     // the hyper state of every token, one after another
     let mut hypers = vec![0.0f32; b * n];
