@@ -26,9 +26,14 @@ fn greedy() -> SamplerConfig {
     SamplerConfig { temperature: 0.0, repetition_penalty: 1.0, ..SamplerConfig::default() }
 }
 
+/// The rows read in f32: an ARM prompt chunk read in f16 (`half_rows`, with its own tests of how
+/// near it comes) rounds otherwise than the plain file, and these tests are about which rows are kept.
 fn cpu() {
-    // SAFETY: both tests set the same value before anything reads it.
-    unsafe { std::env::set_var("CMF_GPU", "0") };
+    // SAFETY: both tests set the same values before anything reads them.
+    unsafe {
+        std::env::set_var("CMF_GPU", "0");
+        std::env::set_var("CMF_O1_HALF", "0");
+    }
 }
 
 #[test]
