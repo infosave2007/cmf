@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.43] — 2026-12-13
+
+### Performance
+- Prompts on ARM without Accelerate (phones, ARM servers). On a Snapdragon 778G in the Android app, 4 threads, against
+  0.9.42: the first token of a 1 024-token prompt after 27 s instead of 57 s (SmolLM2-1.7B q4tp), 7.2 instead of 12.2
+  (360M q4tp), 3.2 instead of 5.2 (SLM4ALL-v1 q8_2f). The products of the weights hold the same bits, and the
+  greedy answers of the six models compared are the same text.
+  - The columns of a prompt chunk are taken in panels that stay in the first cache (`arm_panel`), for q4tp, q8 and the
+    float activations of Embryo; two q4tp rows are unpacked once for four columns.
+  - The attention of a chunk packs both sides into strips for an 8×12 kernel, 256 terms of the sum at a time.
+- Decode on big.LITTLE chips: one worker fewer than there are big cores, since the calling thread computes too. The fifth
+  thread had no big core. Snapdragon 778G: SLM4ALL-v1 q8_2f 34 → 58 tok/s, SmolLM2-360M q4tp 24.8 → 36.1.
+
+### Changed
+- `CMF_REPACK` is off by default on Android as everywhere else. The second copy of q8 weights made decode slower there
+  (SmolLM2-1.7B q8_2f 5.5 tok/s in 4.0 GB, 7.1 tok/s in 2.3 GB without it). `CMF_REPACK=1` brings it back.
+
 ## [0.9.42] — 2026-12-13
 
 ### Added

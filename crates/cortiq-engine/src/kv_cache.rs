@@ -1614,10 +1614,11 @@ impl LayerKvCache {
             static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> =
                 const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
         }
-        // The portable micro-GEMM (NEON, AVX2) pays dearly for the
-        // gathered Bᵀ loads of the scores multiply — pack Kᵀ once per
-        // (group, chunk) and hand it the sequential-B fast path instead.
-        // Accelerate keeps the no-copy transposed call.
+        // The AVX2 micro-GEMM pays dearly for the gathered Bᵀ loads of the
+        // scores multiply — pack Kᵀ once per (group, chunk) and hand it the
+        // sequential-B fast path instead. Accelerate and the NEON kernel,
+        // which packs its own strips, take the keys as they lie.
+        let transposed = cfg!(not(target_arch = "aarch64"));
         let neon_gemm = cfg!(not(target_os = "macos"))
             || std::env::var("CMF_FORCE_NEON_GEMM")
                 .map(|v| v == "1")
@@ -1645,8 +1646,8 @@ impl LayerKvCache {
                     }
                 }
                 if neon_gemm {
-                    ktpack.resize(hd * nk, 0.0);
-                    {
+                    if transposed {
+                        ktpack.resize(hd * nk, 0.0);
                         // Each worker transposes its own key rows into
                         // its own columns of Kᵀ.
                         let sp_kt = SendPtr(ktpack.as_mut_ptr());
@@ -1668,7 +1669,7 @@ impl LayerKvCache {
                     // splits the m rows across the pool instead.
                     let sp_q = SendPtr(qpanel.as_ptr() as *mut f32);
                     let sp_s = SendPtr(scores.as_mut_ptr());
-                    let kt = &*ktpack;
+                    let (kt, ldk) = if transposed { (&ktpack[..], nk) } else { (kmat, hd) };
                     let run = |start: usize, end: usize| {
                         if end > start {
                             // SAFETY: workers write disjoint score rows.
@@ -1689,8 +1690,8 @@ impl LayerKvCache {
                                 a,
                                 hd,
                                 kt,
-                                nk,
-                                false,
+                                ldk,
+                                !transposed,
                                 c,
                                 nk,
                             );
