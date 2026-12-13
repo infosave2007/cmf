@@ -94,8 +94,9 @@ objc = "0.2"
 # pthread_set_qos_class_self_np: the pool's workers ask for the P-cores.
 libc = "0.2"
 
-# gettid for the worker-tid registry (ADPF) + Android core pinning.
-[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+# gettid for the worker-tid registry (ADPF) + Android core pinning; madvise and
+# mincore over the mapped experts (`moe_read`).
+[target.'cfg(any(target_os = "android", target_os = "linux", target_os = "ios"))'.dependencies]
 libc = "0.2"
 
 # The native Vulkan fast lane. `ash` is bindings and nothing else — it

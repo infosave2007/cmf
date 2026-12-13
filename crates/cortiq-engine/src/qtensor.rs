@@ -4391,17 +4391,17 @@ impl QTensor {
                 let gpr = cols / GROUP_SIZE;
                 let gv_view = Q4tpView::new_q2(gate.quant_bytes(), inter, cols);
                 let uv_view = Q4tpView::new_q2(up.quant_bytes(), inter, cols);
-                let gsum = q1_group_sums(&act.xq, gpr);
-                let gsum = &gsum;
+                let q2 = Q2Act::new(&act.xq, gpr);
+                let q2 = &q2;
                 let run = move |start: usize, end: usize| {
                     with_krows(gpr, |gsc, usc| {
                         for r in start..end {
                             gv_view.scales_into(r, gpr, gsc);
                             uv_view.scales_into(r, gpr, usc);
                             let mut gv =
-                                dot_q2tp_row_i8(gv_view.nib, r, gpr, &act.xq, gsum, gsc) * act.sx;
+                                dot_q2tp_row_i8(gv_view.nib, r, gpr, q2, gsc) * act.sx;
                             let mut uv =
-                                dot_q2tp_row_i8(uv_view.nib, r, gpr, &act.xq, gsum, usc) * act.sx;
+                                dot_q2tp_row_i8(uv_view.nib, r, gpr, q2, usc) * act.sx;
                             for &(j, xv) in &act.outliers {
                                 let (w, s) = q2tp_outlier(gv_view.nib, r, gpr, j, gsc);
                                 gv += w * s * xv;
@@ -4575,12 +4575,8 @@ impl QTensor {
             views.push(mk(u.quant_bytes(), inter, cols));
         }
         let act = split_act(x);
-        let gsum = if q2 {
-            q1_group_sums(&act.xq, gpr)
-        } else {
-            Vec::new()
-        };
-        let (act, gsum) = (&act, &gsum);
+        let q2act = q2.then(|| Q2Act::new(&act.xq, gpr));
+        let (act, q2act) = (&act, &q2act);
         let ptrs: Vec<SendMut> = outs.iter_mut().map(|o| SendMut(o.as_mut_ptr())).collect();
         let (views, ptrs) = (&views, &ptrs);
         let run = |start: usize, end: usize| {
@@ -4591,10 +4587,10 @@ impl QTensor {
                     let uv_view = &views[e * 2 + 1];
                     gv_view.scales_into(r, gpr, gsc);
                     uv_view.scales_into(r, gpr, usc);
-                    let (mut gv, mut uv) = if q2 {
+                    let (mut gv, mut uv) = if let Some(a) = q2act {
                         (
-                            dot_q2tp_row_i8(gv_view.nib, r, gpr, &act.xq, gsum, gsc) * act.sx,
-                            dot_q2tp_row_i8(uv_view.nib, r, gpr, &act.xq, gsum, usc) * act.sx,
+                            dot_q2tp_row_i8(gv_view.nib, r, gpr, a, gsc) * act.sx,
+                            dot_q2tp_row_i8(uv_view.nib, r, gpr, a, usc) * act.sx,
                         )
                     } else {
                         (
@@ -8352,89 +8348,204 @@ fn q2tp_avx2_enabled() -> bool {
     *ON.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
+/// Quantized activations as the q2tp rows read them: the group sums the
+/// half-integer grid asks for and, on ARM, the bytes in the order the 2-bit
+/// fields unpack in, laid out once per product and not once per row.
+struct Q2Act<'a> {
+    xq: &'a [i8],
+    sums: Vec<i32>,
+    /// Two groups (64 bytes) at a time: the bytes of every fourth position
+    /// together, as `c & 3`, `c >> 2 & 3`, .. of sixteen code bytes lie.
+    #[cfg(target_arch = "aarch64")]
+    lanes: Vec<i8>,
+    /// `1.5 · sums`.
+    #[cfg(target_arch = "aarch64")]
+    half: Vec<f32>,
+}
+
+impl<'a> Q2Act<'a> {
+    fn new(xq: &'a [i8], gpr: usize) -> Self {
+        let sums = q1_group_sums(xq, gpr);
+        #[cfg(target_arch = "aarch64")]
+        let lanes = (0..gpr / 2 * 64).map(|i| xq[i / 64 * 64 + i % 16 * 4 + i / 16 % 4]).collect();
+        #[cfg(target_arch = "aarch64")]
+        let half = sums.iter().map(|&s| 1.5 * s as f32).collect();
+        Self {
+            xq,
+            sums,
+            #[cfg(target_arch = "aarch64")]
+            lanes,
+            #[cfg(target_arch = "aarch64")]
+            half,
+        }
+    }
+}
+
+/// [`dot_q2tp_row_i8`] over `K` activation vectors: the row's codes unpack
+/// once for all of them, and each vector gets the bits it gets alone.
+#[inline]
+fn dot_q2tp_rows_i8<const K: usize>(
+    chunks: &[u8],
+    r: usize,
+    gpr: usize,
+    acts: [&Q2Act; K],
+    scales: &[f32],
+) -> [f32; K] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let row = &chunks[r * gpr * Q2TP_CHUNK..(r + 1) * gpr * Q2TP_CHUNK];
+        debug_assert!(scales.len() >= gpr && acts.iter().all(|a| a.half.len() == gpr));
+        // SAFETY: the slices above hold `gpr` groups; every caller is gated
+        // by `a8w8_enabled()`, which asks for dotprod.
+        let mut acc = unsafe { dot_q2tp_rows_sdot(row, gpr, acts, scales) };
+        // the groups past the last four
+        for (acc, a) in acc.iter_mut().zip(acts) {
+            for gi in gpr / 4 * 4..gpr {
+                *acc += scales[gi] * (q2tp_group_dot(row, gi, a.xq) as f32 - a.half[gi]);
+            }
+        }
+        acc
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        acts.map(|a| dot_q2tp_row_i8(chunks, r, gpr, a, scales))
+    }
+}
+
+/// One group's code dot, the plain loop.
+#[cfg(target_arch = "aarch64")]
+fn q2tp_group_dot(row: &[u8], gi: usize, xq: &[i8]) -> i32 {
+    let xg = &xq[gi * GROUP_SIZE..(gi + 1) * GROUP_SIZE];
+    let code = |k: usize| (row[gi * Q2TP_CHUNK + k / 4] >> (2 * (k % 4)) & 3) as i32;
+    xg.iter().enumerate().map(|(k, &x)| code(k) * x as i32).sum()
+}
+
+/// Four groups a step: 32 code bytes unpack into eight vectors of codes,
+/// eight SDOTs a token turn them into four group dots, and the scales apply
+/// to the four at once.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q2tp_rows_sdot<const K: usize>(
+    row: &[u8],
+    gpr: usize,
+    acts: [&Q2Act; K],
+    scales: &[f32],
+) -> [f32; K] {
+    use core::arch::aarch64::*;
+    use core::arch::asm;
+    // SAFETY: `gpr` groups of codes, scales and activations (see the caller).
+    unsafe {
+        let three = vdupq_n_u8(3);
+        let mut acc = [vdupq_n_f32(0.0); K];
+        for bi in 0..gpr / 4 {
+            let p = row.as_ptr().add(bi * 4 * Q2TP_CHUNK);
+            let (b0, b1) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+            let c = [
+                vandq_u8(b0, three),
+                vandq_u8(vshrq_n_u8::<2>(b0), three),
+                vandq_u8(vshrq_n_u8::<4>(b0), three),
+                vshrq_n_u8::<6>(b0),
+                vandq_u8(b1, three),
+                vandq_u8(vshrq_n_u8::<2>(b1), three),
+                vandq_u8(vshrq_n_u8::<4>(b1), three),
+                vshrq_n_u8::<6>(b1),
+            ];
+            let sc = vld1q_f32(scales.as_ptr().add(bi * 4));
+            for (acc, a) in acc.iter_mut().zip(acts) {
+                let x = a.lanes.as_ptr().add(bi * 4 * GROUP_SIZE);
+                let (mut d0, mut d1) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                asm!(
+                    "ldp {x0:q}, {x1:q}, [{x}]",
+                    "ldp {x2:q}, {x3:q}, [{x}, #32]",
+                    "sdot {d0:v}.4s, {c0:v}.16b, {x0:v}.16b",
+                    "sdot {d0:v}.4s, {c1:v}.16b, {x1:v}.16b",
+                    "sdot {d0:v}.4s, {c2:v}.16b, {x2:v}.16b",
+                    "sdot {d0:v}.4s, {c3:v}.16b, {x3:v}.16b",
+                    "ldp {x0:q}, {x1:q}, [{x}, #64]",
+                    "ldp {x2:q}, {x3:q}, [{x}, #96]",
+                    "sdot {d1:v}.4s, {c4:v}.16b, {x0:v}.16b",
+                    "sdot {d1:v}.4s, {c5:v}.16b, {x1:v}.16b",
+                    "sdot {d1:v}.4s, {c6:v}.16b, {x2:v}.16b",
+                    "sdot {d1:v}.4s, {c7:v}.16b, {x3:v}.16b",
+                    x = in(reg) x,
+                    d0 = inout(vreg) d0, d1 = inout(vreg) d1,
+                    c0 = in(vreg) c[0], c1 = in(vreg) c[1], c2 = in(vreg) c[2], c3 = in(vreg) c[3],
+                    c4 = in(vreg) c[4], c5 = in(vreg) c[5], c6 = in(vreg) c[6], c7 = in(vreg) c[7],
+                    x0 = out(vreg) _, x1 = out(vreg) _, x2 = out(vreg) _, x3 = out(vreg) _,
+                    options(pure, readonly, nostack),
+                );
+                let d = vcvtq_f32_s32(vpaddq_s32(d0, d1));
+                *acc = vfmaq_f32(*acc, sc, vsubq_f32(d, vld1q_f32(a.half.as_ptr().add(bi * 4))));
+            }
+        }
+        acc.map(|a| vaddvq_f32(a))
+    }
+}
+
 /// Integer dot of one q2tp row against pre-quantized activations:
 /// Σ_g s_g · (Σ c·xq − 1.5·Σ xq). The half-integer grid (c − 1.5)
 /// becomes exact integer math through the group sums — the same trick
-/// every a8w8 kernel in this file rides. The codes decode into a
-/// 32-byte scratch in natural order and the dot itself is the shared
-/// SDOT primitive; elsewhere a scalar integer loop.
+/// every a8w8 kernel in this file rides.
 #[inline]
 fn dot_q2tp_row_i8(
     chunks: &[u8],
     r: usize,
     gpr: usize,
-    xq: &[i8],
-    gsum: &[i32],
+    act: &Q2Act,
     scales: &[f32],
 ) -> f32 {
-    let mut acc = 0f32;
-    let base = r * gpr * Q2TP_CHUNK;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let mut codes = [0i8; GROUP_SIZE];
-    #[cfg(target_arch = "x86_64")]
-    // Cache the process-wide AVX2 decision; probing it for every 32-weight
-    // group adds a branch to the hottest Q2TP row loop while retaining the
-    // established table-load AVX2 arithmetic (and without coupling this path
-    // to the separate FMA-gated A8W8 switch).
-    let avx2 = q2tp_avx2_enabled();
-    for gi in 0..gpr {
-        let ch = &chunks[base + gi * Q2TP_CHUNK..base + (gi + 1) * Q2TP_CHUNK];
-        let xg = &xq[gi * GROUP_SIZE..(gi + 1) * GROUP_SIZE];
-        #[cfg(target_arch = "aarch64")]
-        // NEON: the byte's four 2-bit fields land in four lane vectors
-        // (shift+mask), vld4 de-interleaves xq to match (xj[k] =
-        // xq[4k+j]), widening MACs accumulate exactly in i32. A scalar
-        // decode here cost as much as the dot it fed — the profile put
-        // it at the top of the whole W2 decode.
-        let dot = unsafe {
-            use core::arch::aarch64::*;
-            let b = vld1_u8(ch.as_ptr());
-            let three = vdup_n_u8(3);
-            let c0 = vreinterpret_s8_u8(vand_u8(b, three));
-            let c1 = vreinterpret_s8_u8(vand_u8(vshr_n_u8(b, 2), three));
-            let c2 = vreinterpret_s8_u8(vand_u8(vshr_n_u8(b, 4), three));
-            let c3 = vreinterpret_s8_u8(vand_u8(vshr_n_u8(b, 6), three));
-            let x4 = vld4_s8(xg.as_ptr());
-            let mut acc4 = vdupq_n_s32(0);
-            acc4 = vpadalq_s16(acc4, vmull_s8(c0, x4.0));
-            acc4 = vpadalq_s16(acc4, vmull_s8(c1, x4.1));
-            acc4 = vpadalq_s16(acc4, vmull_s8(c2, x4.2));
-            acc4 = vpadalq_s16(acc4, vmull_s8(c3, x4.3));
-            vaddvq_s32(acc4)
-        };
+    #[cfg(target_arch = "aarch64")]
+    return dot_q2tp_rows_i8(chunks, r, gpr, [act], scales)[0];
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let (xq, gsum) = (act.xq, &act.sums);
+        let mut acc = 0f32;
+        let base = r * gpr * Q2TP_CHUNK;
+        #[cfg(not(target_arch = "x86_64"))]
+        let mut codes = [0i8; GROUP_SIZE];
         #[cfg(target_arch = "x86_64")]
-        let dot: i32 = if avx2 {
-            // SAFETY: the runtime feature check gates the target-feature body;
-            // the group slices above are exactly 8 and 32 bytes long.
-            unsafe { q2tp_code_dot_avx2(ch, xg) }
-        } else {
-            ch.iter()
-                .enumerate()
-                .map(|(k, &b)| {
-                    ((b & 3) as i32) * xg[k * 4] as i32
-                        + (((b >> 2) & 3) as i32) * xg[k * 4 + 1] as i32
-                        + (((b >> 4) & 3) as i32) * xg[k * 4 + 2] as i32
-                        + (((b >> 6) & 3) as i32) * xg[k * 4 + 3] as i32
-                })
-                .sum()
-        };
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let dot: i32 = {
-            for (k, &b) in ch.iter().enumerate() {
-                codes[k * 4] = (b & 3) as i8;
-                codes[k * 4 + 1] = ((b >> 2) & 3) as i8;
-                codes[k * 4 + 2] = ((b >> 4) & 3) as i8;
-                codes[k * 4 + 3] = ((b >> 6) & 3) as i8;
-            }
-            codes
-                .iter()
-                .zip(xg)
-                .map(|(&c, &x)| c as i32 * x as i32)
-                .sum()
-        };
-        acc += scales[gi] * (dot as f32 - 1.5 * gsum[gi] as f32);
+        // Cache the process-wide AVX2 decision; probing it for every 32-weight
+        // group adds a branch to the hottest Q2TP row loop while retaining the
+        // established table-load AVX2 arithmetic (and without coupling this path
+        // to the separate FMA-gated A8W8 switch).
+        let avx2 = q2tp_avx2_enabled();
+        for gi in 0..gpr {
+            let ch = &chunks[base + gi * Q2TP_CHUNK..base + (gi + 1) * Q2TP_CHUNK];
+            let xg = &xq[gi * GROUP_SIZE..(gi + 1) * GROUP_SIZE];
+            #[cfg(target_arch = "x86_64")]
+            let dot: i32 = if avx2 {
+                // SAFETY: the runtime feature check gates the target-feature body;
+                // the group slices above are exactly 8 and 32 bytes long.
+                unsafe { q2tp_code_dot_avx2(ch, xg) }
+            } else {
+                ch.iter()
+                    .enumerate()
+                    .map(|(k, &b)| {
+                        ((b & 3) as i32) * xg[k * 4] as i32
+                            + (((b >> 2) & 3) as i32) * xg[k * 4 + 1] as i32
+                            + (((b >> 4) & 3) as i32) * xg[k * 4 + 2] as i32
+                            + (((b >> 6) & 3) as i32) * xg[k * 4 + 3] as i32
+                    })
+                    .sum()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let dot: i32 = {
+                for (k, &b) in ch.iter().enumerate() {
+                    codes[k * 4] = (b & 3) as i8;
+                    codes[k * 4 + 1] = ((b >> 2) & 3) as i8;
+                    codes[k * 4 + 2] = ((b >> 4) & 3) as i8;
+                    codes[k * 4 + 3] = ((b >> 6) & 3) as i8;
+                }
+                codes
+                    .iter()
+                    .zip(xg)
+                    .map(|(&c, &x)| c as i32 * x as i32)
+                    .sum()
+            };
+            acc += scales[gi] * (dot as f32 - 1.5 * gsum[gi] as f32);
+        }
+        acc
     }
-    acc
 }
 
 /// Exact f32 dot of one q2tp row: 2-bit fields LSB-first, (c − 1.5)·s.
@@ -8519,13 +8630,13 @@ fn q2tp_matvec_mode(
     // only scalar holdout in the family.
     if !affine && a8w8_enabled() {
         let act = split_act(x);
-        let gsum = q1_group_sums(&act.xq, gpr);
-        let (act, gsum) = (&act, &gsum);
+        let q2 = Q2Act::new(&act.xq, gpr);
+        let (act, q2) = (&act, &q2);
         let run = move |start: usize, end: usize| {
             with_krow(gpr, |sc| {
                 for r in start..end {
                     v.scales_into(r, gpr, sc);
-                    let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, &act.xq, gsum, sc) * act.sx;
+                    let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, q2, sc) * act.sx;
                     for &(j, xv) in &act.outliers {
                         let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
                         acc += w * s * xv;
@@ -8704,6 +8815,42 @@ fn q2tp_matmat_mode(
     let gpr = cols / GROUP_SIZE;
     let v = Q4tpView::new_q2(bytes, rows, cols);
     let out_addr = SendMut(out.as_mut_ptr());
+    // The integer rows of `q2tp_matvec_mode`, a row's codes and scales read
+    // once for every column: each column gets the bits of its own matvec.
+    if !affine && a8w8_enabled() {
+        let acts = split_columns(&|bi| &xs_all[bi * cols..(bi + 1) * cols], b, pool);
+        let q2: Vec<Q2Act> = acts.iter().map(|a| Q2Act::new(&a.xq, gpr)).collect();
+        let (acts, q2) = (&acts, &q2);
+        let run = |start: usize, end: usize| {
+            with_krow(gpr, |sc| {
+                for r in start..end {
+                    v.scales_into(r, gpr, sc);
+                    let put = |bi: usize, acc: f32| {
+                        let act = &acts[bi];
+                        let mut acc = acc * act.sx;
+                        for &(j, xv) in &act.outliers {
+                            let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
+                            acc += w * s * xv;
+                        }
+                        // SAFETY: disjoint row ranges per worker.
+                        unsafe { *out_addr.at(bi * rows + r) = acc };
+                    };
+                    let mut bi = 0;
+                    while bi + 4 <= b {
+                        let four = [&q2[bi], &q2[bi + 1], &q2[bi + 2], &q2[bi + 3]];
+                        let accs = dot_q2tp_rows_i8(v.nib, r, gpr, four, sc);
+                        accs.into_iter().enumerate().for_each(|(k, acc)| put(bi + k, acc));
+                        bi += 4;
+                    }
+                    for bi in bi..b {
+                        put(bi, dot_q2tp_row_i8(v.nib, r, gpr, &q2[bi], sc));
+                    }
+                }
+            })
+        };
+        dispatch_rows(pool, rows, &run);
+        return;
+    }
     let run = |start: usize, end: usize| {
         let mut sc = vec![0f32; gpr];
         for r in start..end {
@@ -15478,6 +15625,32 @@ mod tests {
     }
 
     #[test]
+    fn q2tp_rows_match_the_integer_sum_and_each_other() {
+        for gpr in [1usize, 2, 3, 4, 7, 8, 64] {
+            let (rows, cols) = (3, gpr * GROUP_SIZE);
+            let mix = |i: usize, k: u32| (i as u32).wrapping_mul(2654435761).wrapping_add(k).rotate_left(k % 31) as u8;
+            let chunks: Vec<u8> = (0..rows * gpr * Q2TP_CHUNK).map(|i| mix(i, 7)).collect();
+            let scales: Vec<f32> = (0..gpr).map(|g| 0.01 + (g * 13 % 17) as f32 * 0.003).collect();
+            let xs: Vec<Vec<i8>> = (0..4).map(|t| (0..cols).map(|i| (mix(i, 11 + t) as i8).max(-127)).collect()).collect();
+            let acts: Vec<Q2Act> = xs.iter().map(|x| Q2Act::new(x, gpr)).collect();
+            for r in 0..rows {
+                let four = dot_q2tp_rows_i8(&chunks, r, gpr, [&acts[0], &acts[1], &acts[2], &acts[3]], &scales);
+                for (x, (act, got)) in xs.iter().zip(acts.iter().zip(four)) {
+                    // Σ s·(c − 1.5)·x in f64, from the packed bytes
+                    let want: f64 = (0..cols)
+                        .map(|j| {
+                            let (c, s) = q2tp_outlier(&chunks, r, gpr, j, &scales);
+                            c as f64 * s as f64 * x[j] as f64
+                        })
+                        .sum();
+                    assert!((want - got as f64).abs() <= 1e-3 * (1.0 + want.abs()), "gpr {gpr} row {r}: {want} {got}");
+                    assert_eq!(got.to_bits(), dot_q2tp_row_i8(&chunks, r, gpr, act, &scales).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn q2tp_i8_dot_matches_exact_on_grid() {
         // On-grid activations (±1 → sx=1/127, xq=±127 dequantizes
         // exactly, no outliers) must make the integer path agree with
@@ -15499,10 +15672,10 @@ mod tests {
             act.outliers.is_empty(),
             "on-grid input must have no outliers"
         );
-        let gsum = q1_group_sums(&act.xq, gpr);
+        let q2 = Q2Act::new(&act.xq, gpr);
         for r in 0..rows {
             let exact = q2tp_row_exact(&chunks, r, gpr, &x, &scales);
-            let fast = dot_q2tp_row_i8(&chunks, r, gpr, &act.xq, &gsum, &scales) * act.sx;
+            let fast = dot_q2tp_row_i8(&chunks, r, gpr, &q2, &scales) * act.sx;
             assert!(
                 (exact - fast).abs() <= exact.abs() * 1e-5 + 1e-5,
                 "row {r}: exact {exact} vs i8 {fast}"

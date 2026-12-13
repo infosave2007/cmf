@@ -373,7 +373,7 @@ impl Prepared {
                     if let (Some(w), Some(p)) = (table, p) {
                         for (j, row) in p.chunks_exact_mut(pdim).enumerate() {
                             let t = t0 + j;
-                            row.copy_from_slice(&ple_embedding(w, cfg, &ids[..t], ids[t]));
+                            row.copy_from_slice(&ple_embedding(w, cfg, &ids[..t], ids[t], None));
                         }
                     }
                 });

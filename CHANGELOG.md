@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- Qwen4-35B-A3B (q2tp, 26 GB) on a phone whose RAM holds a sixth of the file. iPhone 16 in the app, 6 threads, against
+  0.9.43: 2.9 instead of 1.0 tok/s, and the first token of a 38-token question after 9 s instead of 37. A prompt of 519
+  tokens takes 46 s, one of 1 054 tokens 101 s.
+  - The host reads a prompt layer by layer, 256 tokens at a time (`CMF_QWEN_HOST_CHUNK`; 1 = token by token), so a
+    layer's weights and the experts the tokens share come off the disk once a chunk.
+  - Where the file is larger than the RAM, the routed experts are asked for before they are computed, by threads of
+    their own (`moe_read`; `CMF_MOE_READ=0` leaves it to the page faults).
+  - The half-precision matrices (hyper-connections, router) stay in the mapping when no device is in use: 1.4 GB less
+    memory, and a kernel that takes a tenth of the time.
+- 2-bit weights (q2tp) on ARM: four groups of 32 a step and four prompt columns a pass. A prompt's products take the
+  integer path of the decode; they went through a scalar loop before.
+- The experts of a prompt chunk are handed to the threads one at a time.
+
 ## [0.9.43] — 2026-12-13
 
 ### Performance

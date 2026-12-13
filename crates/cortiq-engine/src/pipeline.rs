@@ -7679,11 +7679,10 @@ impl Pipeline {
             && pos < input_ids.len()
             && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
         {
-            // The device path takes several prompt tokens per layer frame;
-            // the host path runs them one by one inside the same call (a
-            // looped stack with no card walking its passes is given one).
-            let call = self.qwen4_exp.as_ref().map_or(1, |b| crate::qwen4_exp::prefill_call_for(&b.0, &b.3));
-            let end = (pos + call).min(input_ids.len());
+            // The device path takes several prompt tokens per layer frame,
+            // the host path a chunk layer by layer (a looped stack with no
+            // card walking its passes is given one token).
+            let end = self.qwen4_exp.as_ref().map_or(pos + 1, |b| crate::qwen4_exp::prefill_end(&b.0, &b.3, pos, input_ids.len()));
             let want_logits = end == input_ids.len();
             let mut lg = Vec::new();
             if let Some(b) = &mut self.qwen4_exp {
@@ -13240,8 +13239,7 @@ impl Pipeline {
         // generation's own prefill took 6.4 s.
         if task_mask.is_none() && pos == 0 && self.qwen4_exp.is_some() {
             while pos < ids.len() && !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let call = self.qwen4_exp.as_ref().map_or(1, |b| crate::qwen4_exp::prefill_call_for(&b.0, &b.3));
-                let end = (pos + call).min(ids.len());
+                let end = self.qwen4_exp.as_ref().map_or(pos + 1, |b| crate::qwen4_exp::prefill_end(&b.0, &b.3, pos, ids.len()));
                 let want = end == ids.len();
                 let mut lg = Vec::new();
                 if let Some(b) = &mut self.qwen4_exp {
@@ -26145,6 +26143,20 @@ fn moe_ffn_batch(
     pool: Option<&Pool>,
     allowed: Option<&[bool]>,
 ) -> Vec<f32> {
+    moe_ffn_batch_after(m, xs, b, hidden, pool, allowed, |_| {})
+}
+
+/// [`moe_ffn_batch`], with the experts the batch was routed to (ascending)
+/// shown to `routed` before the first one is computed.
+pub(crate) fn moe_ffn_batch_after(
+    m: &MoeFfn,
+    xs: &[f32],
+    b: usize,
+    hidden: usize,
+    pool: Option<&Pool>,
+    allowed: Option<&[bool]>,
+    routed: impl FnOnce(&[usize]),
+) -> Vec<f32> {
     accumulate_act(m, xs, b);
     let ne = m.experts.len();
     let mut logits = vec![0.0f32; b * ne];
@@ -26178,6 +26190,9 @@ fn moe_ffn_batch(
         }
     }
 
+    let active: Vec<usize> = (0..ne).filter(|&e| !assign[e].is_empty()).collect();
+    routed(&active);
+
     let mut out = vec![0.0f32; b * hidden];
     let cols = m.experts[0].gate_proj.cols();
     let run_expert = |d: &DenseFfn, list: &[(usize, f32)], out: &mut [f32]| {
@@ -26198,7 +26213,6 @@ fn moe_ffn_batch(
     // pure barrier cost. Invert the parallelism: workers take WHOLE
     // experts (serial math inside), then one deterministic scatter in
     // expert order — the exact accumulation order the serial loop had.
-    let active: Vec<usize> = (0..ne).filter(|&e| !assign[e].is_empty()).collect();
     if pool.is_some() && active.len() >= 8 {
         let mut panels: Vec<Vec<f32>> = vec![Vec::new(); active.len()];
         {
@@ -26234,8 +26248,18 @@ fn moe_ffn_batch(
                     }
                 }
             };
+            // One expert at a time: `run_rows` hands out 32, half a phone
+            // core's whole share of a layer's 80.
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let one_by_one = |_: usize, _: usize| loop {
+                let ai = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ai >= active_r.len() {
+                    break;
+                }
+                run(ai, ai + 1);
+            };
             match pool {
-                Some(p) => p.run_rows(active.len(), &run),
+                Some(p) => p.run(&one_by_one),
                 None => run(0, active.len()),
             }
         }

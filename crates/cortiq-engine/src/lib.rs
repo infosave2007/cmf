@@ -70,6 +70,7 @@ pub mod loader;
 pub mod lookup;
 pub mod tools;
 pub mod mimo_moe;
+mod moe_read;
 pub(crate) mod minicpm_tail;
 pub mod ltxaudio;
 pub mod ltxdit;
