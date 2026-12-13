@@ -279,6 +279,52 @@ pub(crate) unsafe fn vexpq_f32(x: core::arch::aarch64::float32x4_t) -> core::arc
     }
 }
 
+/// [`vexpq_f32`] of one number, the same steps and the same bits: a lone value
+/// and a value in a vector have to agree (a matvec and the batch beside it).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn exp_lane(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
+    let x = x.clamp(-87.0, 88.0);
+    let n = (x * std::f32::consts::LOG2_E).round_ties_even();
+    let r = n.mul_add(-0.693_359_4, x);
+    let r = n.mul_add(2.121_944_4e-4, r);
+    let mut p = 1.987_569_1e-4f32;
+    for c in [1.398_2e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 5.000_000_3e-1] {
+        p = p.mul_add(r, c);
+    }
+    let e = (1.0 + r) + p * (r * r);
+    e * f32::from_bits(((n as i32 + 127) << 23) as u32)
+}
+
+/// `exp` as the vector kernels of this target have it.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+pub(crate) fn exp_lane(x: f32) -> f32 {
+    x.exp()
+}
+
+/// `g[i] = silu(g[i]) · u[i]`, the bits of `Act::Silu.combine`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn silu_mul(g: &mut [f32], u: &[f32]) {
+    use core::arch::aarch64::*;
+    assert_eq!(g.len(), u.len());
+    let whole = g.len() / 4 * 4;
+    for (g, u) in g.chunks_exact_mut(4).zip(u.chunks_exact(4)) {
+        // SAFETY: four values of each; NEON is in every aarch64 target.
+        unsafe {
+            let x = vld1q_f32(g.as_ptr());
+            let s = vdivq_f32(x, vaddq_f32(vdupq_n_f32(1.0), vexpq_f32(vnegq_f32(x))));
+            vst1q_f32(g.as_mut_ptr(), vmulq_f32(s, vld1q_f32(u.as_ptr())));
+        }
+    }
+    for (g, u) in g[whole..].iter_mut().zip(&u[whole..]) {
+        *g = crate::inference::silu(*g) * u;
+    }
+}
+
 /// Numerically stable in-place softmax of one score row, the plain loop of
 /// the targets without a vector form below (32-bit ARM, RISC-V, wasm).
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]

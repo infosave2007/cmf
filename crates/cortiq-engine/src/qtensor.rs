@@ -3464,7 +3464,7 @@ impl QTensor {
                             let (t, r) = locate(flat);
                             let v = &views[t];
                             v.scales_into(r, gpr, sc);
-                            let mut acc = dot_q4tp_row_i8(v.nib, r, gpr, &act.xq, sc) * act.sx;
+                            let mut acc = dot_q4tp_row_i8(v.nib, r, gpr, &act, sc) * act.sx;
                             for &(j, xv) in &act.outliers {
                                 let (w, s) = q4tp_outlier(v.nib, r, gpr, j, sc);
                                 acc += w * s * xv;
@@ -4319,9 +4319,9 @@ impl QTensor {
                             gv_view.scales_into(r, gpr, gsc);
                             uv_view.scales_into(r, gpr, usc);
                             let mut gv =
-                                dot_q4tp_row_i8(gv_view.nib, r, gpr, &act.xq, gsc) * act.sx;
+                                dot_q4tp_row_i8(gv_view.nib, r, gpr, &act, gsc) * act.sx;
                             let mut uv =
-                                dot_q4tp_row_i8(uv_view.nib, r, gpr, &act.xq, usc) * act.sx;
+                                dot_q4tp_row_i8(uv_view.nib, r, gpr, &act, usc) * act.sx;
                             for &(j, xv) in &act.outliers {
                                 let (w, s) = q4tp_outlier(gv_view.nib, r, gpr, j, gsc);
                                 gv += w * s * xv;
@@ -4391,17 +4391,17 @@ impl QTensor {
                 let gpr = cols / GROUP_SIZE;
                 let gv_view = Q4tpView::new_q2(gate.quant_bytes(), inter, cols);
                 let uv_view = Q4tpView::new_q2(up.quant_bytes(), inter, cols);
-                let gsum = q1_group_sums(&act.xq, gpr);
-                let gsum = &gsum;
+                let q2 = Q2Act::new(&act.xq, gpr);
+                let q2 = &q2;
                 let run = move |start: usize, end: usize| {
                     with_krows(gpr, |gsc, usc| {
                         for r in start..end {
                             gv_view.scales_into(r, gpr, gsc);
                             uv_view.scales_into(r, gpr, usc);
                             let mut gv =
-                                dot_q2tp_row_i8(gv_view.nib, r, gpr, &act.xq, gsum, gsc) * act.sx;
+                                dot_q2tp_row_i8(gv_view.nib, r, gpr, q2, gsc) * act.sx;
                             let mut uv =
-                                dot_q2tp_row_i8(uv_view.nib, r, gpr, &act.xq, gsum, usc) * act.sx;
+                                dot_q2tp_row_i8(uv_view.nib, r, gpr, q2, usc) * act.sx;
                             for &(j, xv) in &act.outliers {
                                 let (w, s) = q2tp_outlier(gv_view.nib, r, gpr, j, gsc);
                                 gv += w * s * xv;
@@ -4575,12 +4575,8 @@ impl QTensor {
             views.push(mk(u.quant_bytes(), inter, cols));
         }
         let act = split_act(x);
-        let gsum = if q2 {
-            q1_group_sums(&act.xq, gpr)
-        } else {
-            Vec::new()
-        };
-        let (act, gsum) = (&act, &gsum);
+        let q2act = q2.then(|| Q2Act::new(&act.xq, gpr));
+        let (act, q2act) = (&act, &q2act);
         let ptrs: Vec<SendMut> = outs.iter_mut().map(|o| SendMut(o.as_mut_ptr())).collect();
         let (views, ptrs) = (&views, &ptrs);
         let run = |start: usize, end: usize| {
@@ -4591,15 +4587,15 @@ impl QTensor {
                     let uv_view = &views[e * 2 + 1];
                     gv_view.scales_into(r, gpr, gsc);
                     uv_view.scales_into(r, gpr, usc);
-                    let (mut gv, mut uv) = if q2 {
+                    let (mut gv, mut uv) = if let Some(a) = q2act {
                         (
-                            dot_q2tp_row_i8(gv_view.nib, r, gpr, &act.xq, gsum, gsc) * act.sx,
-                            dot_q2tp_row_i8(uv_view.nib, r, gpr, &act.xq, gsum, usc) * act.sx,
+                            dot_q2tp_row_i8(gv_view.nib, r, gpr, a, gsc) * act.sx,
+                            dot_q2tp_row_i8(uv_view.nib, r, gpr, a, usc) * act.sx,
                         )
                     } else {
                         (
-                            dot_q4tp_row_i8(gv_view.nib, r, gpr, &act.xq, gsc) * act.sx,
-                            dot_q4tp_row_i8(uv_view.nib, r, gpr, &act.xq, usc) * act.sx,
+                            dot_q4tp_row_i8(gv_view.nib, r, gpr, &act, gsc) * act.sx,
+                            dot_q4tp_row_i8(uv_view.nib, r, gpr, &act, usc) * act.sx,
                         )
                     };
                     for &(j, xv) in &act.outliers {
@@ -4705,7 +4701,7 @@ impl QTensor {
                     for (e, v) in views.iter().enumerate() {
                         v.scales_into(r, gpr, sc);
                         let a = &acts[e];
-                        let mut d = dot_q4tp_row_i8(v.nib, r, gpr, &a.xq, sc) * a.sx;
+                        let mut d = dot_q4tp_row_i8(v.nib, r, gpr, &a, sc) * a.sx;
                         for &(j, xv) in &a.outliers {
                             let (w, s) = q4tp_outlier(v.nib, r, gpr, j, sc);
                             d += w * s * xv;
@@ -4818,8 +4814,8 @@ impl QTensor {
                         continue;
                     }
                     let act = &acts[t];
-                    let mut gv = dot_q4tp_row_i8(gv_view.nib, r, gpr, &act.xq, &gsc) * act.sx;
-                    let mut uv = dot_q4tp_row_i8(uv_view.nib, r, gpr, &act.xq, &usc) * act.sx;
+                    let mut gv = dot_q4tp_row_i8(gv_view.nib, r, gpr, &act, &gsc) * act.sx;
+                    let mut uv = dot_q4tp_row_i8(uv_view.nib, r, gpr, &act, &usc) * act.sx;
                     for &(j, xv) in &act.outliers {
                         let og = q4tp_outlier(gv_view.nib, r, gpr, j, &gsc);
                         let ou = q4tp_outlier(uv_view.nib, r, gpr, j, &usc);
@@ -4915,7 +4911,7 @@ impl QTensor {
                         continue;
                     }
                     let a = &acts[offs[e] + k];
-                    let mut d = dot_q4tp_row_i8(v.nib, r, gpr, &a.xq, &sc) * a.sx;
+                    let mut d = dot_q4tp_row_i8(v.nib, r, gpr, &a, &sc) * a.sx;
                     for &(j, xv) in &a.outliers {
                         let (w, s) = q4tp_outlier(v.nib, r, gpr, j, &sc);
                         d += w * s * xv;
@@ -7067,7 +7063,7 @@ impl<'a> Q4tpView<'a> {
     fn ladder_via_avx2(&self) -> bool {
         avx2_enabled()
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[inline]
     fn ladder_via_avx2(&self) -> bool {
         false
@@ -7075,7 +7071,16 @@ impl<'a> Q4tpView<'a> {
 
     #[inline]
     fn scales_into(&self, r: usize, gpr: usize, out: &mut [f32]) {
-        let tab = if self.zero_rung {
+        #[cfg(target_arch = "aarch64")]
+        ladders_of(self.params, r, self.zero_rung, |tab| self.rungs_into(tab, r, gpr, out));
+        #[cfg(not(target_arch = "aarch64"))]
+        self.rungs_into(&self.ladder(r), r, gpr, out);
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline]
+    fn ladder(&self, r: usize) -> [f32; 32] {
+        if self.zero_rung {
             q2tp_ladder(self.params, r)
         } else if self.ladder_via_avx2() {
             // One lane of the 4-wide vector ladder (the other three are
@@ -7105,7 +7110,12 @@ impl<'a> Q4tpView<'a> {
             tab
         } else {
             q4tp_ladder(self.params, r)
-        };
+        }
+    }
+
+    /// Row `r`'s scales out of its ladder.
+    #[inline]
+    fn rungs_into(&self, tab: &[f32; 32], r: usize, gpr: usize, out: &mut [f32]) {
         let codes = &self.codes[r * self.stride..(r + 1) * self.stride];
         let out = &mut out[..gpr];
         let mut chunks = out.chunks_exact_mut(8);
@@ -7121,29 +7131,146 @@ impl<'a> Q4tpView<'a> {
             }
             ci += 5;
         }
-        // Fewer than eight codes left: the shared total accessor, which
-        // tolerates a 5-bit field whose spill byte is past the stride.
-        let tail = &codes[ci..];
+        // Fewer than eight codes left, in at most five bytes.
+        let w = codes[ci..].iter().take(5).rev().fold(0u64, |w, &b| w << 8 | u64::from(b));
         for (k, o) in chunks.into_remainder().iter_mut().enumerate() {
-            *o = tab[q4tp_code(tail, k)];
+            *o = tab[((w >> (5 * k)) & 31) as usize];
         }
     }
 }
 
+/// Row `r`'s ladder, decoded with the rest of its eight: a ladder is 31
+/// products one after another, so a row alone waits for each of them, and a
+/// fifth of a 4-bit token went there. A worker walks its rows in order and
+/// finds seven of eight ready. What is kept is known by the parameters it was
+/// made of, not by where they lie; two sets, for loops over a pair of matrices.
+#[cfg(target_arch = "aarch64")]
 #[inline]
-fn dot_q4tp_row_i8(nib: &[u8], r: usize, gpr: usize, xq: &[i8], scales: &[f32]) -> f32 {
-    #[cfg(target_arch = "aarch64")]
+fn ladders_of<R>(params: &[u8], r: usize, zero_rung: bool, f: impl FnOnce(&[f32; 32]) -> R) -> R {
+    struct Eight {
+        of: [u8; 32],
+        zero_rung: bool,
+        ready: bool,
+        rungs: [[f32; 32]; 8],
+    }
+    const NONE: Eight = Eight { of: [0; 32], zero_rung: false, ready: false, rungs: [[0.0; 32]; 8] };
+    thread_local! {
+        static KEPT: std::cell::RefCell<([Eight; 2], usize)> = const { std::cell::RefCell::new(([NONE, NONE], 0)) };
+    }
+    let first = r & !7;
+    let mut of = [0u8; 32];
+    let have = &params[first * 4..params.len().min(first * 4 + 32)];
+    of[..have.len()].copy_from_slice(have);
+    KEPT.with(|k| {
+        let (sets, next) = &mut *k.borrow_mut();
+        let at = sets.iter().position(|s| s.ready && s.zero_rung == zero_rung && s.of == of).unwrap_or_else(|| {
+            let at = *next;
+            *next ^= 1;
+            let s = &mut sets[at];
+            (s.of, s.zero_rung, s.ready) = (of, zero_rung, true);
+            ladder_8(&of, zero_rung, &mut s.rungs);
+            at
+        });
+        f(&sets[at].rungs[r - first])
+    })
+}
+
+/// `2^x` of four f16 numbers, the f32 nearest to it, as `q4tp_ladder` has it
+/// (a test goes through every f16 there is). The sum is the Taylor one in f64, its first dropped term
+/// under 1e-12.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+fn exp2_f16(x: core::arch::aarch64::uint16x4_t) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::*;
+    let wide: float32x4_t;
+    // SAFETY: pure register arithmetic; `fcvtl` from f16 is in every aarch64.
     unsafe {
-        return dot_q4tp_row_sdot(nib, r, gpr, xq, scales);
+        core::arch::asm!("fcvtl {w:v}.4s, {x:v}.4h", x = in(vreg) x, w = out(vreg) wide, options(pure, nomem, nostack));
+    }
+    // Past these ends the answer is infinity or zero, as it is at them.
+    let wide = vminq_f32(vmaxq_f32(wide, vdupq_n_f32(-200.0)), vdupq_n_f32(200.0));
+    let two = |x: float64x2_t| {
+        let n = vrndnq_f64(x);
+        let r = vmulq_n_f64(vsubq_f64(x, n), std::f64::consts::LN_2);
+        const C: [f64; 10] = [
+            1.0 / 3_628_800.0,
+            1.0 / 362_880.0,
+            1.0 / 40_320.0,
+            1.0 / 5_040.0,
+            1.0 / 720.0,
+            1.0 / 120.0,
+            1.0 / 24.0,
+            1.0 / 6.0,
+            0.5,
+            1.0,
+        ];
+        let mut p = vdupq_n_f64(C[0]);
+        for c in &C[1..] {
+            p = vfmaq_f64(vdupq_n_f64(*c), p, r);
+        }
+        p = vfmaq_f64(vdupq_n_f64(1.0), p, r);
+        let pow = vshlq_n_s64::<52>(vaddq_s64(vcvtq_s64_f64(n), vdupq_n_s64(1023)));
+        vmulq_f64(p, vreinterpretq_f64_s64(pow))
+    };
+    vcombine_f32(vcvt_f32_f64(two(vcvt_f64_f32(vget_low_f32(wide)))), vcvt_f32_f64(two(vcvt_high_f64_f32(wide))))
+}
+
+/// [`q4tp_ladder`] ([`q2tp_ladder`] with `zero_rung`) of eight rows, the same
+/// products in the same order, so the same bits.
+#[cfg(target_arch = "aarch64")]
+fn ladder_8(params: &[u8; 32], zero_rung: bool, out: &mut [[f32; 32]; 8]) {
+    use core::arch::aarch64::*;
+    // SAFETY: each half reads 16 bytes of `params` and writes 32 floats of
+    // its own four rows.
+    unsafe {
+        let z = vdupq_n_f32(0.0);
+        let half = |at: usize| {
+            let p = vld2_u16(params.as_ptr().add(at).cast());
+            (exp2_f16(p.0), exp2_f16(p.1))
+        };
+        let (a, b) = (half(0), half(16));
+        let (mut t, m) = ([a.0, b.0], [a.1, b.1]);
+        let mut left = zero_rung;
+        for c in (0..32).step_by(4) {
+            let mut v = [[z; 4]; 2];
+            for i in 0..4 {
+                if std::mem::take(&mut left) {
+                    continue;
+                }
+                (v[0][i], v[1][i]) = (t[0], t[1]);
+                t = [vmulq_f32(t[0], m[0]), vmulq_f32(t[1], m[1])];
+            }
+            for (v, out) in v.iter().zip(out.chunks_exact_mut(4)) {
+                let (a, b) = (vtrnq_f32(v[0], v[1]), vtrnq_f32(v[2], v[3]));
+                vst1q_f32(out[0].as_mut_ptr().add(c), vcombine_f32(vget_low_f32(a.0), vget_low_f32(b.0)));
+                vst1q_f32(out[1].as_mut_ptr().add(c), vcombine_f32(vget_low_f32(a.1), vget_low_f32(b.1)));
+                vst1q_f32(out[2].as_mut_ptr().add(c), vcombine_f32(vget_high_f32(a.0), vget_high_f32(b.0)));
+                vst1q_f32(out[3].as_mut_ptr().add(c), vcombine_f32(vget_high_f32(a.1), vget_high_f32(b.1)));
+            }
+        }
+    }
+}
+
+/// Integer dot of one q4tp row against split activations, every group by its
+/// scale. On ARM a batch tile ([`dot_q4tp_2x4_sdot`]) holds the same bits.
+#[inline]
+fn dot_q4tp_row_i8(nib: &[u8], r: usize, gpr: usize, act: &SplitAct, scales: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(act.planes.len() >= gpr * GROUP_SIZE && act.xg8.len() >= gpr);
+        let row = &nib[r * gpr * Q4TP_NIB..(r + 1) * gpr * Q4TP_NIB];
+        // SAFETY: `gpr` groups in every slice; a8w8 asks for dotprod.
+        unsafe { dot_q4tp_row_sdot(row, &act.planes, &act.xg8[..gpr], &scales[..gpr]) }
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
         if vnni_tiles_enabled() {
-            return dot_q4tp_row_vnni(nib, r, gpr, xq, scales);
+            return dot_q4tp_row_vnni(nib, r, gpr, &act.xq, scales);
         }
-        return dot_q4tp_row_avx2(nib, r, gpr, xq, scales);
+        return dot_q4tp_row_avx2(nib, r, gpr, &act.xq, scales);
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let mut acc = 0f32;
         for gi in 0..gpr {
@@ -7151,8 +7278,8 @@ fn dot_q4tp_row_i8(nib: &[u8], r: usize, gpr: usize, xq: &[i8], scales: &[f32]) 
             let s = scales[gi];
             let mut d = 0i32;
             for (k, &b) in tile.iter().enumerate() {
-                d += ((b & 0x0F) as i32 - 8) * xq[gi * GROUP_SIZE + k * 2] as i32
-                    + (((b >> 4) & 0x0F) as i32 - 8) * xq[gi * GROUP_SIZE + k * 2 + 1] as i32;
+                d += ((b & 0x0F) as i32 - 8) * act.xq[gi * GROUP_SIZE + k * 2] as i32
+                    + (((b >> 4) & 0x0F) as i32 - 8) * act.xq[gi * GROUP_SIZE + k * 2 + 1] as i32;
             }
             acc += d as f32 * s;
         }
@@ -7160,40 +7287,52 @@ fn dot_q4tp_row_i8(nib: &[u8], r: usize, gpr: usize, xq: &[i8], scales: &[f32]) 
     }
 }
 
-/// q4tp twin of `dot_q4t_row_sdot`: identical nibble math, but the tile
-/// stride is 16 B (no inline scale) and the scale is a ladder lookup.
+/// Four groups a step, a lane of the sum each: the nibbles stay where they
+/// lie (`planes` has the activations as the low and the high ones read them),
+/// their offset of 8 comes off as `8 · Σx`, an integer f32 holds exactly, and
+/// one conversion and one fma serve the four. The groups past the last four
+/// take a step with zeros beside them.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn dot_q4tp_row_sdot(nib: &[u8], r: usize, gpr: usize, xq: &[i8], scales: &[f32]) -> f32 {
-    // SAFETY: callers uphold slice-length contracts (16B tile per group,
-    // xq.len() == gpr·GROUP_SIZE, codes covering gpr 5-bit fields).
+unsafe fn dot_q4tp_row_sdot(row: &[u8], planes: &[i8], xsum: &[f32], scales: &[f32]) -> f32 {
+    // SAFETY: callers hand one row of tiles and as many groups of the rest.
     unsafe {
         use core::arch::aarch64::*;
         use core::arch::asm;
-        let lomask = vdupq_n_u8(0x0F);
-        let eight = vdupq_n_s8(8);
-        let mut acc = 0f32;
-        for gi in 0..gpr {
-            let t = nib.as_ptr().add((r * gpr + gi) * Q4TP_NIB);
-            let s = *scales.get_unchecked(gi);
-            let b = vld1q_u8(t);
-            let lo = vandq_u8(b, lomask);
-            let hi = vshrq_n_u8::<4>(b);
-            let e0 = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo, hi)), eight);
-            let e1 = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo, hi)), eight);
-            let x0 = vld1q_s8(xq.as_ptr().add(gi * GROUP_SIZE));
-            let x1 = vld1q_s8(xq.as_ptr().add(gi * GROUP_SIZE + 16));
-            let (mut a0, mut a1) = (vdupq_n_s32(0), vdupq_n_s32(0));
+        let gpr = scales.len();
+        let (lomask, eight, z) = (vdupq_n_u8(0x0F), vdupq_n_f32(8.0), vdupq_n_s32(0));
+        let mut acc = vdupq_n_f32(0.0);
+        let group = |gi: usize| -> int32x4_t {
+            let b = vld1q_u8(row.as_ptr().add(gi * Q4TP_NIB));
+            let x = planes.as_ptr().add(gi * GROUP_SIZE);
+            let (x0, x1) = (vld1q_s8(x), vld1q_s8(x.add(16)));
+            let mut d = z;
             asm!(
-                "sdot {a0:v}.4s, {e0:v}.16b, {x0:v}.16b",
-                "sdot {a1:v}.4s, {e1:v}.16b, {x1:v}.16b",
-                a0 = inout(vreg) a0, a1 = inout(vreg) a1,
-                e0 = in(vreg) e0, x0 = in(vreg) x0, e1 = in(vreg) e1, x1 = in(vreg) x1,
+                "sdot {d:v}.4s, {lo:v}.16b, {x0:v}.16b",
+                "sdot {d:v}.4s, {hi:v}.16b, {x1:v}.16b",
+                d = inout(vreg) d, lo = in(vreg) vandq_u8(b, lomask), hi = in(vreg) vshrq_n_u8::<4>(b),
+                x0 = in(vreg) x0, x1 = in(vreg) x1,
                 options(pure, nomem, nostack),
             );
-            acc += vaddvq_s32(vaddq_s32(a0, a1)) as f32 * s;
+            d
+        };
+        let sum4 = |a, b, c, d| vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(a, b), vpaddq_s32(c, d)));
+        for g in (0..gpr / 4 * 4).step_by(4) {
+            let d = sum4(group(g), group(g + 1), group(g + 2), group(g + 3));
+            let d = vfmsq_f32(d, vld1q_f32(xsum.as_ptr().add(g)), eight);
+            acc = vfmaq_f32(acc, d, vld1q_f32(scales.as_ptr().add(g)));
         }
-        acc
+        if gpr % 4 != 0 {
+            let g = gpr / 4 * 4;
+            let mut d = [z; 4];
+            let (mut x, mut s) = ([0f32; 4], [0f32; 4]);
+            for i in 0..gpr - g {
+                (d[i], x[i], s[i]) = (group(g + i), xsum[g + i], scales[g + i]);
+            }
+            let d = vfmsq_f32(sum4(d[0], d[1], d[2], d[3]), vld1q_f32(x.as_ptr()), eight);
+            acc = vfmaq_f32(acc, d, vld1q_f32(s.as_ptr()));
+        }
+        vaddvq_f32(acc)
     }
 }
 
@@ -7697,7 +7836,9 @@ fn q4tp_panel_cols(cols: usize) -> usize {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        arm_panel(cols)
+        // A pair of rows opened for the tile pays over every column of the
+        // panel, so here it is as wide as a core's L2 takes.
+        (192 * 1024 / cols.max(1)).clamp(8, 128) & !3
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -8237,7 +8378,7 @@ fn q4tp_matvec(
             with_krow(gpr, |sc| {
                 for r in start..end {
                     v.scales_into(r, gpr, sc);
-                    let mut acc = dot_q4tp_row_i8(v.nib, r, gpr, &act.xq, sc) * act.sx;
+                    let mut acc = dot_q4tp_row_i8(v.nib, r, gpr, &act, sc) * act.sx;
                     for &(j, xv) in &act.outliers {
                         let (w, s) = q4tp_outlier(v.nib, r, gpr, j, sc);
                         acc += w * s * xv;
@@ -8352,89 +8493,204 @@ fn q2tp_avx2_enabled() -> bool {
     *ON.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
+/// Quantized activations as the q2tp rows read them: the group sums the
+/// half-integer grid asks for and, on ARM, the bytes in the order the 2-bit
+/// fields unpack in, laid out once per product and not once per row.
+struct Q2Act<'a> {
+    xq: &'a [i8],
+    sums: Vec<i32>,
+    /// Two groups (64 bytes) at a time: the bytes of every fourth position
+    /// together, as `c & 3`, `c >> 2 & 3`, .. of sixteen code bytes lie.
+    #[cfg(target_arch = "aarch64")]
+    lanes: Vec<i8>,
+    /// `1.5 · sums`.
+    #[cfg(target_arch = "aarch64")]
+    half: Vec<f32>,
+}
+
+impl<'a> Q2Act<'a> {
+    fn new(xq: &'a [i8], gpr: usize) -> Self {
+        let sums = q1_group_sums(xq, gpr);
+        #[cfg(target_arch = "aarch64")]
+        let lanes = (0..gpr / 2 * 64).map(|i| xq[i / 64 * 64 + i % 16 * 4 + i / 16 % 4]).collect();
+        #[cfg(target_arch = "aarch64")]
+        let half = sums.iter().map(|&s| 1.5 * s as f32).collect();
+        Self {
+            xq,
+            sums,
+            #[cfg(target_arch = "aarch64")]
+            lanes,
+            #[cfg(target_arch = "aarch64")]
+            half,
+        }
+    }
+}
+
+/// [`dot_q2tp_row_i8`] over `K` activation vectors: the row's codes unpack
+/// once for all of them, and each vector gets the bits it gets alone.
+#[inline]
+fn dot_q2tp_rows_i8<const K: usize>(
+    chunks: &[u8],
+    r: usize,
+    gpr: usize,
+    acts: [&Q2Act; K],
+    scales: &[f32],
+) -> [f32; K] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let row = &chunks[r * gpr * Q2TP_CHUNK..(r + 1) * gpr * Q2TP_CHUNK];
+        debug_assert!(scales.len() >= gpr && acts.iter().all(|a| a.half.len() == gpr));
+        // SAFETY: the slices above hold `gpr` groups; every caller is gated
+        // by `a8w8_enabled()`, which asks for dotprod.
+        let mut acc = unsafe { dot_q2tp_rows_sdot(row, gpr, acts, scales) };
+        // the groups past the last four
+        for (acc, a) in acc.iter_mut().zip(acts) {
+            for gi in gpr / 4 * 4..gpr {
+                *acc += scales[gi] * (q2tp_group_dot(row, gi, a.xq) as f32 - a.half[gi]);
+            }
+        }
+        acc
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        acts.map(|a| dot_q2tp_row_i8(chunks, r, gpr, a, scales))
+    }
+}
+
+/// One group's code dot, the plain loop.
+#[cfg(target_arch = "aarch64")]
+fn q2tp_group_dot(row: &[u8], gi: usize, xq: &[i8]) -> i32 {
+    let xg = &xq[gi * GROUP_SIZE..(gi + 1) * GROUP_SIZE];
+    let code = |k: usize| (row[gi * Q2TP_CHUNK + k / 4] >> (2 * (k % 4)) & 3) as i32;
+    xg.iter().enumerate().map(|(k, &x)| code(k) * x as i32).sum()
+}
+
+/// Four groups a step: 32 code bytes unpack into eight vectors of codes,
+/// eight SDOTs a token turn them into four group dots, and the scales apply
+/// to the four at once.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q2tp_rows_sdot<const K: usize>(
+    row: &[u8],
+    gpr: usize,
+    acts: [&Q2Act; K],
+    scales: &[f32],
+) -> [f32; K] {
+    use core::arch::aarch64::*;
+    use core::arch::asm;
+    // SAFETY: `gpr` groups of codes, scales and activations (see the caller).
+    unsafe {
+        let three = vdupq_n_u8(3);
+        let mut acc = [vdupq_n_f32(0.0); K];
+        for bi in 0..gpr / 4 {
+            let p = row.as_ptr().add(bi * 4 * Q2TP_CHUNK);
+            let (b0, b1) = (vld1q_u8(p), vld1q_u8(p.add(16)));
+            let c = [
+                vandq_u8(b0, three),
+                vandq_u8(vshrq_n_u8::<2>(b0), three),
+                vandq_u8(vshrq_n_u8::<4>(b0), three),
+                vshrq_n_u8::<6>(b0),
+                vandq_u8(b1, three),
+                vandq_u8(vshrq_n_u8::<2>(b1), three),
+                vandq_u8(vshrq_n_u8::<4>(b1), three),
+                vshrq_n_u8::<6>(b1),
+            ];
+            let sc = vld1q_f32(scales.as_ptr().add(bi * 4));
+            for (acc, a) in acc.iter_mut().zip(acts) {
+                let x = a.lanes.as_ptr().add(bi * 4 * GROUP_SIZE);
+                let (mut d0, mut d1) = (vdupq_n_s32(0), vdupq_n_s32(0));
+                asm!(
+                    "ldp {x0:q}, {x1:q}, [{x}]",
+                    "ldp {x2:q}, {x3:q}, [{x}, #32]",
+                    "sdot {d0:v}.4s, {c0:v}.16b, {x0:v}.16b",
+                    "sdot {d0:v}.4s, {c1:v}.16b, {x1:v}.16b",
+                    "sdot {d0:v}.4s, {c2:v}.16b, {x2:v}.16b",
+                    "sdot {d0:v}.4s, {c3:v}.16b, {x3:v}.16b",
+                    "ldp {x0:q}, {x1:q}, [{x}, #64]",
+                    "ldp {x2:q}, {x3:q}, [{x}, #96]",
+                    "sdot {d1:v}.4s, {c4:v}.16b, {x0:v}.16b",
+                    "sdot {d1:v}.4s, {c5:v}.16b, {x1:v}.16b",
+                    "sdot {d1:v}.4s, {c6:v}.16b, {x2:v}.16b",
+                    "sdot {d1:v}.4s, {c7:v}.16b, {x3:v}.16b",
+                    x = in(reg) x,
+                    d0 = inout(vreg) d0, d1 = inout(vreg) d1,
+                    c0 = in(vreg) c[0], c1 = in(vreg) c[1], c2 = in(vreg) c[2], c3 = in(vreg) c[3],
+                    c4 = in(vreg) c[4], c5 = in(vreg) c[5], c6 = in(vreg) c[6], c7 = in(vreg) c[7],
+                    x0 = out(vreg) _, x1 = out(vreg) _, x2 = out(vreg) _, x3 = out(vreg) _,
+                    options(pure, readonly, nostack),
+                );
+                let d = vcvtq_f32_s32(vpaddq_s32(d0, d1));
+                *acc = vfmaq_f32(*acc, sc, vsubq_f32(d, vld1q_f32(a.half.as_ptr().add(bi * 4))));
+            }
+        }
+        acc.map(|a| vaddvq_f32(a))
+    }
+}
+
 /// Integer dot of one q2tp row against pre-quantized activations:
 /// Σ_g s_g · (Σ c·xq − 1.5·Σ xq). The half-integer grid (c − 1.5)
 /// becomes exact integer math through the group sums — the same trick
-/// every a8w8 kernel in this file rides. The codes decode into a
-/// 32-byte scratch in natural order and the dot itself is the shared
-/// SDOT primitive; elsewhere a scalar integer loop.
+/// every a8w8 kernel in this file rides.
 #[inline]
 fn dot_q2tp_row_i8(
     chunks: &[u8],
     r: usize,
     gpr: usize,
-    xq: &[i8],
-    gsum: &[i32],
+    act: &Q2Act,
     scales: &[f32],
 ) -> f32 {
-    let mut acc = 0f32;
-    let base = r * gpr * Q2TP_CHUNK;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let mut codes = [0i8; GROUP_SIZE];
-    #[cfg(target_arch = "x86_64")]
-    // Cache the process-wide AVX2 decision; probing it for every 32-weight
-    // group adds a branch to the hottest Q2TP row loop while retaining the
-    // established table-load AVX2 arithmetic (and without coupling this path
-    // to the separate FMA-gated A8W8 switch).
-    let avx2 = q2tp_avx2_enabled();
-    for gi in 0..gpr {
-        let ch = &chunks[base + gi * Q2TP_CHUNK..base + (gi + 1) * Q2TP_CHUNK];
-        let xg = &xq[gi * GROUP_SIZE..(gi + 1) * GROUP_SIZE];
-        #[cfg(target_arch = "aarch64")]
-        // NEON: the byte's four 2-bit fields land in four lane vectors
-        // (shift+mask), vld4 de-interleaves xq to match (xj[k] =
-        // xq[4k+j]), widening MACs accumulate exactly in i32. A scalar
-        // decode here cost as much as the dot it fed — the profile put
-        // it at the top of the whole W2 decode.
-        let dot = unsafe {
-            use core::arch::aarch64::*;
-            let b = vld1_u8(ch.as_ptr());
-            let three = vdup_n_u8(3);
-            let c0 = vreinterpret_s8_u8(vand_u8(b, three));
-            let c1 = vreinterpret_s8_u8(vand_u8(vshr_n_u8(b, 2), three));
-            let c2 = vreinterpret_s8_u8(vand_u8(vshr_n_u8(b, 4), three));
-            let c3 = vreinterpret_s8_u8(vand_u8(vshr_n_u8(b, 6), three));
-            let x4 = vld4_s8(xg.as_ptr());
-            let mut acc4 = vdupq_n_s32(0);
-            acc4 = vpadalq_s16(acc4, vmull_s8(c0, x4.0));
-            acc4 = vpadalq_s16(acc4, vmull_s8(c1, x4.1));
-            acc4 = vpadalq_s16(acc4, vmull_s8(c2, x4.2));
-            acc4 = vpadalq_s16(acc4, vmull_s8(c3, x4.3));
-            vaddvq_s32(acc4)
-        };
+    #[cfg(target_arch = "aarch64")]
+    return dot_q2tp_rows_i8(chunks, r, gpr, [act], scales)[0];
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let (xq, gsum) = (act.xq, &act.sums);
+        let mut acc = 0f32;
+        let base = r * gpr * Q2TP_CHUNK;
+        #[cfg(not(target_arch = "x86_64"))]
+        let mut codes = [0i8; GROUP_SIZE];
         #[cfg(target_arch = "x86_64")]
-        let dot: i32 = if avx2 {
-            // SAFETY: the runtime feature check gates the target-feature body;
-            // the group slices above are exactly 8 and 32 bytes long.
-            unsafe { q2tp_code_dot_avx2(ch, xg) }
-        } else {
-            ch.iter()
-                .enumerate()
-                .map(|(k, &b)| {
-                    ((b & 3) as i32) * xg[k * 4] as i32
-                        + (((b >> 2) & 3) as i32) * xg[k * 4 + 1] as i32
-                        + (((b >> 4) & 3) as i32) * xg[k * 4 + 2] as i32
-                        + (((b >> 6) & 3) as i32) * xg[k * 4 + 3] as i32
-                })
-                .sum()
-        };
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let dot: i32 = {
-            for (k, &b) in ch.iter().enumerate() {
-                codes[k * 4] = (b & 3) as i8;
-                codes[k * 4 + 1] = ((b >> 2) & 3) as i8;
-                codes[k * 4 + 2] = ((b >> 4) & 3) as i8;
-                codes[k * 4 + 3] = ((b >> 6) & 3) as i8;
-            }
-            codes
-                .iter()
-                .zip(xg)
-                .map(|(&c, &x)| c as i32 * x as i32)
-                .sum()
-        };
-        acc += scales[gi] * (dot as f32 - 1.5 * gsum[gi] as f32);
+        // Cache the process-wide AVX2 decision; probing it for every 32-weight
+        // group adds a branch to the hottest Q2TP row loop while retaining the
+        // established table-load AVX2 arithmetic (and without coupling this path
+        // to the separate FMA-gated A8W8 switch).
+        let avx2 = q2tp_avx2_enabled();
+        for gi in 0..gpr {
+            let ch = &chunks[base + gi * Q2TP_CHUNK..base + (gi + 1) * Q2TP_CHUNK];
+            let xg = &xq[gi * GROUP_SIZE..(gi + 1) * GROUP_SIZE];
+            #[cfg(target_arch = "x86_64")]
+            let dot: i32 = if avx2 {
+                // SAFETY: the runtime feature check gates the target-feature body;
+                // the group slices above are exactly 8 and 32 bytes long.
+                unsafe { q2tp_code_dot_avx2(ch, xg) }
+            } else {
+                ch.iter()
+                    .enumerate()
+                    .map(|(k, &b)| {
+                        ((b & 3) as i32) * xg[k * 4] as i32
+                            + (((b >> 2) & 3) as i32) * xg[k * 4 + 1] as i32
+                            + (((b >> 4) & 3) as i32) * xg[k * 4 + 2] as i32
+                            + (((b >> 6) & 3) as i32) * xg[k * 4 + 3] as i32
+                    })
+                    .sum()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let dot: i32 = {
+                for (k, &b) in ch.iter().enumerate() {
+                    codes[k * 4] = (b & 3) as i8;
+                    codes[k * 4 + 1] = ((b >> 2) & 3) as i8;
+                    codes[k * 4 + 2] = ((b >> 4) & 3) as i8;
+                    codes[k * 4 + 3] = ((b >> 6) & 3) as i8;
+                }
+                codes
+                    .iter()
+                    .zip(xg)
+                    .map(|(&c, &x)| c as i32 * x as i32)
+                    .sum()
+            };
+            acc += scales[gi] * (dot as f32 - 1.5 * gsum[gi] as f32);
+        }
+        acc
     }
-    acc
 }
 
 /// Exact f32 dot of one q2tp row: 2-bit fields LSB-first, (c − 1.5)·s.
@@ -8519,13 +8775,13 @@ fn q2tp_matvec_mode(
     // only scalar holdout in the family.
     if !affine && a8w8_enabled() {
         let act = split_act(x);
-        let gsum = q1_group_sums(&act.xq, gpr);
-        let (act, gsum) = (&act, &gsum);
+        let q2 = Q2Act::new(&act.xq, gpr);
+        let (act, q2) = (&act, &q2);
         let run = move |start: usize, end: usize| {
             with_krow(gpr, |sc| {
                 for r in start..end {
                     v.scales_into(r, gpr, sc);
-                    let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, &act.xq, gsum, sc) * act.sx;
+                    let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, q2, sc) * act.sx;
                     for &(j, xv) in &act.outliers {
                         let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
                         acc += w * s * xv;
@@ -8622,9 +8878,6 @@ fn q2tp_matvec2_mode(
     dispatch_rows(pool, rows, &run);
 }
 
-/// Batched q2tp matmat: scalar row kernel over every batch column. CPU
-/// prefill only — decode rides the graph, so plain and correct beats
-/// clever here.
 /// Test doors into the host 2-bit kernels: the stand's heap corruption
 /// pointed at down-shaped tensors, and the private fns need a way to be
 /// held to a reference without a model file around them.
@@ -8666,6 +8919,7 @@ pub fn q2tp_matmat_for_test(
     q2tp_matmat(bytes, xs_all, b, rows, cols, out, None);
 }
 
+/// Batched q2tp matmat: the rows of `q2tp_matvec`, every column at once.
 fn q2tp_matmat(
     bytes: &[u8],
     xs_all: &[f32],
@@ -8704,6 +8958,42 @@ fn q2tp_matmat_mode(
     let gpr = cols / GROUP_SIZE;
     let v = Q4tpView::new_q2(bytes, rows, cols);
     let out_addr = SendMut(out.as_mut_ptr());
+    // The integer rows of `q2tp_matvec_mode`, a row's codes and scales read
+    // once for every column: each column gets the bits of its own matvec.
+    if !affine && a8w8_enabled() {
+        let acts = split_columns(&|bi| &xs_all[bi * cols..(bi + 1) * cols], b, pool);
+        let q2: Vec<Q2Act> = acts.iter().map(|a| Q2Act::new(&a.xq, gpr)).collect();
+        let (acts, q2) = (&acts, &q2);
+        let run = |start: usize, end: usize| {
+            with_krow(gpr, |sc| {
+                for r in start..end {
+                    v.scales_into(r, gpr, sc);
+                    let put = |bi: usize, acc: f32| {
+                        let act = &acts[bi];
+                        let mut acc = acc * act.sx;
+                        for &(j, xv) in &act.outliers {
+                            let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
+                            acc += w * s * xv;
+                        }
+                        // SAFETY: disjoint row ranges per worker.
+                        unsafe { *out_addr.at(bi * rows + r) = acc };
+                    };
+                    let mut bi = 0;
+                    while bi + 4 <= b {
+                        let four = [&q2[bi], &q2[bi + 1], &q2[bi + 2], &q2[bi + 3]];
+                        let accs = dot_q2tp_rows_i8(v.nib, r, gpr, four, sc);
+                        accs.into_iter().enumerate().for_each(|(k, acc)| put(bi + k, acc));
+                        bi += 4;
+                    }
+                    for bi in bi..b {
+                        put(bi, dot_q2tp_row_i8(v.nib, r, gpr, &q2[bi], sc));
+                    }
+                }
+            })
+        };
+        dispatch_rows(pool, rows, &run);
+        return;
+    }
     let run = |start: usize, end: usize| {
         let mut sc = vec![0f32; gpr];
         for r in start..end {
@@ -8724,65 +9014,12 @@ fn q2tp_matmat_mode(
     dispatch_rows(pool, rows, &run);
 }
 
-/// The pre-vectorised shape, kept for A/B (`CMF_Q4TP_V1=1`): the
-/// horizontal add lands once per group per column instead of once per
-/// row. Same weights, same activations — only the reduction differs.
-/// It is also the row-exact batch kernel: per group and column it forms
-/// `int dot as f32 * scale` and adds it to a scalar running sum, which is
-/// `dot_q4tp_row_sdot` step for step (Rust never contracts to an fma),
-/// so each column is bit-identical to that column's matvec.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn dot_q4tp_row_1x4_sdot_v1(
-    nib: &[u8],
-    r: usize,
-    gpr: usize,
-    xs: [&[i8]; 4],
-    scales: &[f32],
-) -> [f32; 4] {
-    unsafe {
-        use core::arch::aarch64::*;
-        use core::arch::asm;
-        let lomask = vdupq_n_u8(0x0F);
-        let eight = vdupq_n_s8(8);
-        let (mut f0, mut f1, mut f2, mut f3) = (0f32, 0f32, 0f32, 0f32);
-        for gi in 0..gpr {
-            let t = nib.as_ptr().add((r * gpr + gi) * Q4TP_NIB);
-            let s = *scales.get_unchecked(gi);
-            let bb = vld1q_u8(t);
-            let lo = vandq_u8(bb, lomask);
-            let hi = vshrq_n_u8::<4>(bb);
-            let e0 = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo, hi)), eight);
-            let e1 = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo, hi)), eight);
-            let mut d = [0f32; 4];
-            for (k, dk) in d.iter_mut().enumerate() {
-                let x0 = vld1q_s8(xs[k].as_ptr().add(gi * GROUP_SIZE));
-                let x1 = vld1q_s8(xs[k].as_ptr().add(gi * GROUP_SIZE + 16));
-                let (mut a0, mut a1) = (vdupq_n_s32(0), vdupq_n_s32(0));
-                asm!(
-                    "sdot {a0:v}.4s, {e0:v}.16b, {x0:v}.16b",
-                    "sdot {a1:v}.4s, {e1:v}.16b, {x1:v}.16b",
-                    a0 = inout(vreg) a0, a1 = inout(vreg) a1,
-                    e0 = in(vreg) e0, x0 = in(vreg) x0, e1 = in(vreg) e1, x1 = in(vreg) x1,
-                    options(pure, nomem, nostack),
-                );
-                *dk = vaddvq_s32(vaddq_s32(a0, a1)) as f32 * s;
-            }
-            f0 += d[0];
-            f1 += d[1];
-            f2 += d[2];
-            f3 += d[3];
-        }
-        [f0, f1, f2, f3]
-    }
-}
-
 /// Which q4tp batch kernel to run: 1 = the previous one, 2 = the tuned
 /// one, 0 = decide from the CPU. An atomic rather than a `OnceLock` so a
 /// benchmark can alternate the two inside one process, where the machine's
 /// mood — a shared box drifts ±25% between runs — is the same for both.
 /// What the two mean is per-architecture: on x86 the blocked AVX-512 path
-/// against the per-column one, on ARM the two reduction shapes.
+/// against the per-column one, on ARM the two-row tile against the same.
 #[allow(dead_code)]
 static Q4TP_ALT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -8809,20 +9046,6 @@ fn q4tp_blocked_x86() -> bool {
         // hold their own `OnceLock`, and latching their answer here would
         // make a test's override outlive the test that set it.
         _ => blocked_enabled() && avx512vnni_enabled(),
-    }
-}
-
-/// `CMF_Q4TP_V1=1` picks the old reduction shape (A/B only).
-#[cfg(target_arch = "aarch64")]
-#[allow(dead_code)]
-fn q4tp_v1() -> bool {
-    match Q4TP_ALT.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| std::env::var("CMF_Q4TP_V1").is_ok_and(|v| v != "0"))
-        }
     }
 }
 
@@ -9098,110 +9321,85 @@ unsafe fn dot_q4tp_row_1x4_avx512(
     }
 }
 
-/// Four batch columns against one q4tp row: the tile is unpacked ONCE and
-/// spent on four activation streams, which is where a prefill batch stops
-/// being weight-bandwidth-bound. Twin of `dot_q4t_row_1x4_sdot`.
+/// Four groups (32 bytes each, the even places before the odd ones) as eight
+/// vectors that hold four bytes of every group: summed over the eight, an
+/// SDOT leaves one group's dot in each lane.
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn dot_q4tp_row_1x4_sdot(
-    nib: &[u8],
-    r: usize,
-    gpr: usize,
-    xs: [&[i8]; 4],
-    scales: &[f32],
-) -> [f32; 4] {
-    // SAFETY: see dot_q4tp_row_sdot; every xs[k] is gpr·GROUP_SIZE long.
-    unsafe {
-        use core::arch::aarch64::*;
-        use core::arch::asm;
-        let lomask = vdupq_n_u8(0x0F);
-        let eight = vdupq_n_s8(8);
-        // Named accumulators, NOT an array indexed by a loop variable: the
-        // latter does not stay in registers (the same defect cost 2x in the
-        // AVX2 q4t kernel and again in WGSL).
-        //
-        // They are VECTORS, and the horizontal add happens once at the end
-        // instead of once per group per column. `vaddvq` is a cross-lane
-        // reduction — with 72 groups and four columns the old shape paid
-        // 288 of them per row, each one a dependency stall the pipeline
-        // cannot hide, to save four float adds. The group's scale now
-        // rides an fma into the lane accumulators, so the arithmetic per
-        // group is one convert and one fma. Summation order changes (the
-        // lanes carry independent partial sums), which is the same
-        // round-off class the SDOT path already lives in — the strict
-        // kernel (`CMF_SDOT=0`, what `cortiq ppl` runs) is unchanged and
-        // stays the reference.
-        let (mut v0, mut v1, mut v2, mut v3) = (
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-            vdupq_n_f32(0.0),
-        );
-        for gi in 0..gpr {
-            let t = nib.as_ptr().add((r * gpr + gi) * Q4TP_NIB);
-            let s = *scales.get_unchecked(gi);
-            let bb = vld1q_u8(t);
-            let lo = vandq_u8(bb, lomask);
-            let hi = vshrq_n_u8::<4>(bb);
-            let e0 = vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo, hi)), eight);
-            let e1 = vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo, hi)), eight);
-            let off = gi * GROUP_SIZE;
-            let dot4 = |x: &[i8]| -> int32x4_t {
-                let x0 = vld1q_s8(x.as_ptr().add(off));
-                let x1 = vld1q_s8(x.as_ptr().add(off + 16));
-                let (mut a0, mut a1) = (vdupq_n_s32(0), vdupq_n_s32(0));
-                asm!(
-                    "sdot {a0:v}.4s, {e0:v}.16b, {x0:v}.16b",
-                    "sdot {a1:v}.4s, {e1:v}.16b, {x1:v}.16b",
-                    a0 = inout(vreg) a0, a1 = inout(vreg) a1,
-                    e0 = in(vreg) e0, x0 = in(vreg) x0, e1 = in(vreg) e1, x1 = in(vreg) x1,
-                    options(pure, nomem, nostack),
-                );
-                vaddq_s32(a0, a1)
-            };
-            v0 = vfmaq_n_f32(v0, vcvtq_f32_s32(dot4(xs[0])), s);
-            v1 = vfmaq_n_f32(v1, vcvtq_f32_s32(dot4(xs[1])), s);
-            v2 = vfmaq_n_f32(v2, vcvtq_f32_s32(dot4(xs[2])), s);
-            v3 = vfmaq_n_f32(v3, vcvtq_f32_s32(dot4(xs[3])), s);
-        }
-        [
-            vaddvq_f32(v0),
-            vaddvq_f32(v1),
-            vaddvq_f32(v2),
-            vaddvq_f32(v3),
-        ]
-    }
-}
-
-/// Row `r` of a q4tp matrix as i8, the tiles side by side.
-#[cfg(target_arch = "aarch64")]
+#[inline]
 #[target_feature(enable = "neon")]
-unsafe fn q4tp_unpack_row(nib: &[u8], r: usize, gpr: usize, out: &mut [i8]) {
-    debug_assert!(out.len() >= gpr * GROUP_SIZE);
-    // SAFETY: 16 B of `nib` a group (callers uphold it), 32 values out.
-    unsafe {
-        use core::arch::aarch64::*;
-        let (lomask, eight) = (vdupq_n_u8(0x0F), vdupq_n_s8(8));
-        for gi in 0..gpr {
-            let b = vld1q_u8(nib.as_ptr().add((r * gpr + gi) * Q4TP_NIB));
-            let (lo, hi) = (vandq_u8(b, lomask), vshrq_n_u8::<4>(b));
-            let o = out.as_mut_ptr().add(gi * GROUP_SIZE);
-            vst1q_s8(o, vsubq_s8(vreinterpretq_s8_u8(vzip1q_u8(lo, hi)), eight));
-            vst1q_s8(o.add(16), vsubq_s8(vreinterpretq_s8_u8(vzip2q_u8(lo, hi)), eight));
+unsafe fn groups_across(g: [[core::arch::aarch64::int8x16_t; 2]; 4]) -> [core::arch::aarch64::int8x16_t; 8] {
+    use core::arch::aarch64::*;
+    let mut out = [vdupq_n_s8(0); 8];
+    for half in 0..2 {
+        let w = g.map(|g| vreinterpretq_s32_s8(g[half]));
+        let (a, b) = (vtrnq_s32(w[0], w[1]), vtrnq_s32(w[2], w[3]));
+        let low = |x, y| vreinterpretq_s8_s64(vtrn1q_s64(vreinterpretq_s64_s32(x), vreinterpretq_s64_s32(y)));
+        let high = |x, y| vreinterpretq_s8_s64(vtrn2q_s64(vreinterpretq_s64_s32(x), vreinterpretq_s64_s32(y)));
+        let o = 4 * half;
+        (out[o], out[o + 1], out[o + 2], out[o + 3]) = (low(a.0, b.0), low(a.1, b.1), high(a.0, b.0), high(a.1, b.1));
+    }
+    out
+}
+
+/// Bytes of one open q4tp row, and of one column beside it: whole fours of groups.
+#[cfg(target_arch = "aarch64")]
+fn q4tp_open_len(gpr: usize) -> usize {
+    gpr.next_multiple_of(4) * GROUP_SIZE
+}
+
+/// Row `r` of a q4tp matrix as i8 in [`groups_across`] order, zeros after the last group.
+#[cfg(target_arch = "aarch64")]
+fn q4tp_open_row(nib: &[u8], r: usize, gpr: usize, out: &mut [i8]) {
+    use core::arch::aarch64::*;
+    let row = &nib[r * gpr * Q4TP_NIB..(r + 1) * gpr * Q4TP_NIB];
+    for (tiles, out) in row.chunks(4 * Q4TP_NIB).zip(out.chunks_exact_mut(4 * GROUP_SIZE)) {
+        // SAFETY: whole tiles in, four groups out.
+        unsafe {
+            let (lomask, eight) = (vdupq_n_u8(0x0F), vdupq_n_s8(8));
+            let mut g = [[vdupq_n_s8(0); 2]; 4];
+            for (g, t) in g.iter_mut().zip(tiles.chunks_exact(Q4TP_NIB)) {
+                let b = vld1q_u8(t.as_ptr());
+                let part = |x| vsubq_s8(vreinterpretq_s8_u8(x), eight);
+                *g = [part(vandq_u8(b, lomask)), part(vshrq_n_u8::<4>(b))];
+            }
+            for (i, v) in groups_across(g).into_iter().enumerate() {
+                vst1q_s8(out.as_mut_ptr().add(16 * i), v);
+            }
         }
     }
 }
 
-/// Two unpacked q4tp rows against four batch columns. [`dot_q4tp_row_1x4_sdot`]
-/// opens a row's tiles again for every four columns; here a row is opened once
-/// a panel ([`q4tp_unpack_row`]) and a column's 32 bytes are loaded once for
-/// two rows. The sums are that kernel's: a group's integer dot, one fma by its
-/// scale into the lane accumulators, one horizontal add at the end.
+/// Four columns in [`groups_across`] order, a vector of each in turn.
+#[cfg(target_arch = "aarch64")]
+fn q4tp_open_columns(acts: &[SplitAct], gpr: usize, out: &mut [i8]) {
+    use core::arch::aarch64::*;
+    for (c, a) in acts.iter().enumerate() {
+        let groups = a.planes[..gpr * GROUP_SIZE].chunks(4 * GROUP_SIZE);
+        for (x, out) in groups.zip(out.chunks_exact_mut(4 * 4 * GROUP_SIZE)) {
+            // SAFETY: whole groups in, a quarter of sixteen out.
+            unsafe {
+                let mut g = [[vdupq_n_s8(0); 2]; 4];
+                for (g, x) in g.iter_mut().zip(x.chunks_exact(GROUP_SIZE)) {
+                    *g = [vld1q_s8(x.as_ptr()), vld1q_s8(x.as_ptr().add(16))];
+                }
+                for (i, v) in groups_across(g).into_iter().enumerate() {
+                    vst1q_s8(out.as_mut_ptr().add(16 * (4 * i + c)), v);
+                }
+            }
+        }
+    }
+}
+
+/// Two open q4tp rows against four open columns: eight SDOTs of a cell run
+/// into one vector that then holds four groups' dots, so the conversion and
+/// the fma, half of the work when each group had its own, come once in four.
+/// A cell is [`dot_q4tp_row_sdot`]'s bit for bit.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
-unsafe fn dot_q4tp_2x4_sdot(w0: &[i8], w1: &[i8], xs: [&[i8]; 4], s0: &[f32], s1: &[f32]) -> [[f32; 4]; 2] {
-    debug_assert!(s0.len() == s1.len() && w0.len() >= s0.len() * GROUP_SIZE && w1.len() >= s0.len() * GROUP_SIZE);
-    // SAFETY: both rows and every column hold `s0.len() · GROUP_SIZE` values.
+unsafe fn dot_q4tp_2x4_sdot(w: [&[i8]; 2], x: &[i8], s: [&[f32]; 2]) -> [[f32; 4]; 2] {
+    let fours = s[0].len() / 4;
+    assert!(s[1].len() == s[0].len() && w.iter().all(|w| w.len() >= fours * 128) && x.len() >= fours * 512);
+    // SAFETY: the lengths asserted above.
     unsafe {
         use core::arch::aarch64::*;
         use core::arch::asm;
@@ -9209,34 +9407,53 @@ unsafe fn dot_q4tp_2x4_sdot(w0: &[i8], w1: &[i8], xs: [&[i8]; 4], s0: &[f32], s1
         // Named, not an array: an indexed one does not stay in registers.
         let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
         let (mut b0, mut b1, mut b2, mut b3) = (z, z, z, z);
-        for gi in 0..s0.len() {
-            let off = gi * GROUP_SIZE;
-            let (p0, p1) = (vld1q_s8(w0.as_ptr().add(off)), vld1q_s8(w0.as_ptr().add(off + 16)));
-            let (q0, q1) = (vld1q_s8(w1.as_ptr().add(off)), vld1q_s8(w1.as_ptr().add(off + 16)));
-            let (t0, t1) = (vld1q_dup_f32(s0.as_ptr().add(gi)), vld1q_dup_f32(s1.as_ptr().add(gi)));
-            macro_rules! column {
-                ($x:expr, $a:ident, $b:ident) => {{
-                    let x0 = vld1q_s8($x.as_ptr().add(off));
-                    let x1 = vld1q_s8($x.as_ptr().add(off + 16));
-                    let (mut d, mut e) = (vdupq_n_s32(0), vdupq_n_s32(0));
+        for f in 0..fours {
+            let (mut p, mut q, mut xs) = (w[0].as_ptr().add(f * 128), w[1].as_ptr().add(f * 128), x.as_ptr().add(f * 512));
+            let i = vdupq_n_s32(0);
+            let (mut d0, mut d1, mut d2, mut d3) = (i, i, i, i);
+            let (mut e0, mut e1, mut e2, mut e3) = (i, i, i, i);
+            macro_rules! step {
+                () => {
                     asm!(
-                        "sdot {d:v}.4s, {p0:v}.16b, {x0:v}.16b",
-                        "sdot {e:v}.4s, {q0:v}.16b, {x0:v}.16b",
-                        "sdot {d:v}.4s, {p1:v}.16b, {x1:v}.16b",
-                        "sdot {e:v}.4s, {q1:v}.16b, {x1:v}.16b",
-                        d = inout(vreg) d, e = inout(vreg) e,
-                        p0 = in(vreg) p0, p1 = in(vreg) p1, q0 = in(vreg) q0, q1 = in(vreg) q1,
-                        x0 = in(vreg) x0, x1 = in(vreg) x1,
-                        options(pure, nomem, nostack),
-                    );
-                    $a = vfmaq_f32($a, vcvtq_f32_s32(d), t0);
-                    $b = vfmaq_f32($b, vcvtq_f32_s32(e), t1);
-                }};
+                        "ldr {p0:q}, [{p}], #16",
+                        "ldr {q0:q}, [{q}], #16",
+                        "ldp {x0:q}, {x1:q}, [{x}], #32",
+                        "ldp {x2:q}, {x3:q}, [{x}], #32",
+                        "sdot {d0:v}.4s, {p0:v}.16b, {x0:v}.16b",
+                        "sdot {e0:v}.4s, {q0:v}.16b, {x0:v}.16b",
+                        "sdot {d1:v}.4s, {p0:v}.16b, {x1:v}.16b",
+                        "sdot {e1:v}.4s, {q0:v}.16b, {x1:v}.16b",
+                        "sdot {d2:v}.4s, {p0:v}.16b, {x2:v}.16b",
+                        "sdot {e2:v}.4s, {q0:v}.16b, {x2:v}.16b",
+                        "sdot {d3:v}.4s, {p0:v}.16b, {x3:v}.16b",
+                        "sdot {e3:v}.4s, {q0:v}.16b, {x3:v}.16b",
+                        p = inout(reg) p, q = inout(reg) q, x = inout(reg) xs,
+                        d0 = inout(vreg) d0, d1 = inout(vreg) d1, d2 = inout(vreg) d2, d3 = inout(vreg) d3,
+                        e0 = inout(vreg) e0, e1 = inout(vreg) e1, e2 = inout(vreg) e2, e3 = inout(vreg) e3,
+                        p0 = out(vreg) _, q0 = out(vreg) _,
+                        x0 = out(vreg) _, x1 = out(vreg) _, x2 = out(vreg) _, x3 = out(vreg) _,
+                        options(pure, readonly, nostack),
+                    )
+                };
             }
-            column!(xs[0], a0, b0);
-            column!(xs[1], a1, b1);
-            column!(xs[2], a2, b2);
-            column!(xs[3], a3, b3);
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            step!();
+            let _ = (p, q, xs);
+            let (s0, s1) = (vld1q_f32(s[0].as_ptr().add(4 * f)), vld1q_f32(s[1].as_ptr().add(4 * f)));
+            a0 = vfmaq_f32(a0, vcvtq_f32_s32(d0), s0);
+            a1 = vfmaq_f32(a1, vcvtq_f32_s32(d1), s0);
+            a2 = vfmaq_f32(a2, vcvtq_f32_s32(d2), s0);
+            a3 = vfmaq_f32(a3, vcvtq_f32_s32(d3), s0);
+            b0 = vfmaq_f32(b0, vcvtq_f32_s32(e0), s1);
+            b1 = vfmaq_f32(b1, vcvtq_f32_s32(e1), s1);
+            b2 = vfmaq_f32(b2, vcvtq_f32_s32(e2), s1);
+            b3 = vfmaq_f32(b3, vcvtq_f32_s32(e3), s1);
         }
         [
             [vaddvq_f32(a0), vaddvq_f32(a1), vaddvq_f32(a2), vaddvq_f32(a3)],
@@ -9436,14 +9653,12 @@ fn q4tp_matmat_with(
     if a8w8_enabled() {
         let acts = split_acts_pooled(xs_all, b, cols, pool);
         let acts = &acts;
-        // ARM stays blocked under `exact` too: the 1x4 kernel then runs in
-        // its v1 shape, whose per-group `int dot as f32 * scale` and scalar
-        // running sum are exactly `dot_q4tp_row_sdot`'s, so the tile is
-        // still unpacked once for four columns and each column equals its
-        // matvec. The tuned shape (fma into lane partials, one horizontal
-        // add per row) is 1-16 ulp off the matvec and is kept for `!exact`.
+        // ARM stays blocked under `exact` too: a tile's cells are the
+        // matvec's bit for bit. The columns are laid out for it once.
         #[cfg(target_arch = "aarch64")]
-        let blocked_ok = sdot_enabled() && blocked_enabled();
+        let blocked_ok = sdot_enabled()
+            && blocked_enabled()
+            && Q4TP_ALT.load(std::sync::atomic::Ordering::Relaxed) != 1;
         // x86 gets the same blocking: one tile unpack spent on four
         // columns. Without it every column re-decoded the row, which is
         // why a 48-core EPYC measured a sixth of an M4's per-core rate.
@@ -9466,7 +9681,26 @@ fn q4tp_matmat_with(
         // 256 columns is 590 KB beside 221 KB of this worker's weights:
         // both stay resident and the batch crosses L3 once instead of
         // once per row.
-        let panel_cols = q4tp_panel_cols(cols);
+        let panel_cols = q4tp_panel_cols(cols).next_multiple_of(4);
+        #[cfg(target_arch = "aarch64")]
+        let (four, mut open) = (4 * q4tp_open_len(gpr), vec![0i8; if blocked_ok { b / 4 * 4 * q4tp_open_len(gpr) } else { 0 }]);
+        #[cfg(target_arch = "aarch64")]
+        if blocked_ok {
+            let to = crate::pool::SendMutT::new(open.as_mut_ptr());
+            let lay = |s: usize, e: usize| {
+                for c in s..e {
+                    // SAFETY: a worker's own fours of columns.
+                    let out = unsafe { std::slice::from_raw_parts_mut(to.at(c * four), four) };
+                    q4tp_open_columns(&acts[4 * c..4 * c + 4], gpr, out);
+                }
+            };
+            match pool {
+                Some(p) if b >= 64 => p.run_rows(b / 4, &lay),
+                _ => lay(0, b / 4),
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        let open = &open;
         let run = |start: usize, end: usize| {
             for abase in (0..acts.len()).step_by(panel_cols) {
                 let alen = (acts.len() - abase).min(panel_cols);
@@ -9565,56 +9799,54 @@ fn q4tp_matmat_with(
                         r_lo += 2;
                     }
                 }
-                // ARM, a batch that need not be row-exact: two rows opened
-                // once for the whole panel; columns past the last four and
-                // an odd last row take the loop below.
+                // ARM: two rows opened once for the whole panel; columns past
+                // the last four take the row dot, and an odd last row goes
+                // through the tile twice.
                 #[cfg(target_arch = "aarch64")]
                 let mut r_lo = start;
                 #[cfg(target_arch = "aarch64")]
-                if blocked_ok && !exact && !q4tp_v1() && alen >= 4 {
-                    let mut sc1 = vec![0f32; gpr];
-                    let mut open = vec![0i8; 2 * gpr * GROUP_SIZE];
-                    while r_lo + 2 <= end {
-                        v.scales_into(r_lo, gpr, &mut sc);
-                        v.scales_into(r_lo + 1, gpr, &mut sc1);
-                        let (w0, w1) = open.split_at_mut(gpr * GROUP_SIZE);
-                        // SAFETY: rows below `rows`, buffers of a row each.
-                        unsafe {
-                            q4tp_unpack_row(v.nib, r_lo, gpr, w0);
-                            q4tp_unpack_row(v.nib, r_lo + 1, gpr, w1);
+                if blocked_ok && alen >= 4 {
+                    let wide = gpr.next_multiple_of(4);
+                    let mut scs = [vec![0f32; wide], vec![0f32; wide]];
+                    let mut rows2 = [vec![0i8; q4tp_open_len(gpr)], vec![0i8; q4tp_open_len(gpr)]];
+                    while r_lo < end {
+                        let rs = [r_lo, (r_lo + 1).min(end - 1)];
+                        for i in 0..2 {
+                            v.scales_into(rs[i], gpr, &mut scs[i]);
+                            q4tp_open_row(v.nib, rs[i], gpr, &mut rows2[i]);
                         }
                         let mut bi = 0usize;
                         while bi + 4 <= alen {
                             let a = &acts[abase + bi..abase + bi + 4];
-                            let xs = [&a[0].xq[..], &a[1].xq[..], &a[2].xq[..], &a[3].xq[..]];
-                            // SAFETY: dotprod is `blocked_ok`; lengths above.
-                            let d = unsafe { dot_q4tp_2x4_sdot(w0, w1, xs, &sc, &sc1) };
-                            for (i, (dr, scr)) in [(&d[0], &sc), (&d[1], &sc1)].into_iter().enumerate() {
+                            let x = &open[(abase + bi) / 4 * four..][..four];
+                            // SAFETY: dotprod is `blocked_ok`.
+                            let d = unsafe { dot_q4tp_2x4_sdot([&rows2[0], &rows2[1]], x, [&scs[0], &scs[1]]) };
+                            for i in 0..2 {
                                 for (k, act) in a.iter().enumerate() {
-                                    let mut acc = dr[k] * act.sx;
+                                    let mut acc = d[i][k] * act.sx;
                                     for &(j, xv) in &act.outliers {
-                                        let (w, s) = q4tp_outlier(v.nib, r_lo + i, gpr, j, scr);
+                                        let (w, s) = q4tp_outlier(v.nib, rs[i], gpr, j, &scs[i]);
                                         acc += w * s * xv;
                                     }
                                     // SAFETY: disjoint (bi, r) cells per worker.
-                                    unsafe { *out_addr.at((abase + bi + k) * rows + r_lo + i) = acc };
+                                    unsafe { *out_addr.at((abase + bi + k) * rows + rs[i]) = acc };
                                 }
                             }
                             bi += 4;
                         }
-                        for (i, scr) in [&sc, &sc1].into_iter().enumerate() {
+                        for i in 0..2 {
                             for b2 in bi..alen {
                                 let act = &acts[abase + b2];
-                                let mut acc = dot_q4tp_row_i8(v.nib, r_lo + i, gpr, &act.xq, scr) * act.sx;
+                                let mut acc = dot_q4tp_row_i8(v.nib, rs[i], gpr, act, &scs[i]) * act.sx;
                                 for &(j, xv) in &act.outliers {
-                                    let (w, s) = q4tp_outlier(v.nib, r_lo + i, gpr, j, scr);
+                                    let (w, s) = q4tp_outlier(v.nib, rs[i], gpr, j, &scs[i]);
                                     acc += w * s * xv;
                                 }
                                 // SAFETY: disjoint (bi, r) cells per worker.
-                                unsafe { *out_addr.at((abase + b2) * rows + r_lo + i) = acc };
+                                unsafe { *out_addr.at((abase + b2) * rows + rs[i]) = acc };
                             }
                         }
-                        r_lo += 2;
+                        r_lo = rs[1] + 1;
                     }
                 }
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -9671,35 +9903,6 @@ fn q4tp_matmat_with(
                             bi += 4;
                         }
                     }
-                    #[cfg(target_arch = "aarch64")]
-                    if blocked_ok {
-                        while bi + 4 <= alen {
-                            let xs = [
-                                acts[abase + bi].xq.as_slice(),
-                                acts[abase + bi + 1].xq.as_slice(),
-                                acts[abase + bi + 2].xq.as_slice(),
-                                acts[abase + bi + 3].xq.as_slice(),
-                            ];
-                            let d = unsafe {
-                                if exact || q4tp_v1() {
-                                    dot_q4tp_row_1x4_sdot_v1(v.nib, r, gpr, xs, &sc)
-                                } else {
-                                    dot_q4tp_row_1x4_sdot(v.nib, r, gpr, xs, &sc)
-                                }
-                            };
-                            for k in 0..4 {
-                                let act = &acts[abase + bi + k];
-                                let mut acc = d[k] * act.sx;
-                                for &(j, xv) in &act.outliers {
-                                    let (w, s) = q4tp_outlier(v.nib, r, gpr, j, &sc);
-                                    acc += w * s * xv;
-                                }
-                                // SAFETY: disjoint (bi, r) cells per worker.
-                                unsafe { *out_addr.at((abase + bi + k) * rows + r) = acc };
-                            }
-                            bi += 4;
-                        }
-                    }
                     let _ = blocked_ok;
                     // AVX2: the vertical column panel shares each group's
                     // unpack across four columns and keeps the row-exact
@@ -9729,7 +9932,7 @@ fn q4tp_matmat_with(
                     }
                     while bi < alen {
                         let act = &acts[abase + bi];
-                        let mut acc = dot_q4tp_row_i8(v.nib, r, gpr, &act.xq, &sc) * act.sx;
+                        let mut acc = dot_q4tp_row_i8(v.nib, r, gpr, &act, &sc) * act.sx;
                         for &(j, xv) in &act.outliers {
                             let (w, s) = q4tp_outlier(v.nib, r, gpr, j, &sc);
                             acc += w * s * xv;
@@ -14241,6 +14444,30 @@ struct SplitAct {
     /// equals the old `(nib − 8)` dot bit for bit.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     xg8: Vec<f32>,
+    /// `xq` with the even places of each group before the odd ones, the order
+    /// the low and the high nibbles of a q4tp tile come in.
+    #[cfg(target_arch = "aarch64")]
+    planes: Vec<i8>,
+}
+
+#[cfg(target_arch = "aarch64")]
+fn planes_of(xq: &[i8]) -> Vec<i8> {
+    use core::arch::aarch64::*;
+    let mut out = XQ_FREE.with(|f| f.borrow_mut().pop()).unwrap_or_default();
+    out.clear();
+    let whole = xq.len() / GROUP_SIZE * GROUP_SIZE;
+    out.reserve(whole);
+    for at in (0..whole).step_by(GROUP_SIZE) {
+        // SAFETY: a group of `xq`, and as much of the room reserved above.
+        unsafe {
+            let x = vld2q_s8(xq.as_ptr().add(at));
+            vst1q_s8(out.as_mut_ptr().add(at), x.0);
+            vst1q_s8(out.as_mut_ptr().add(at + 16), x.1);
+        }
+    }
+    // SAFETY: the loop wrote all of it.
+    unsafe { out.set_len(whole) };
+    out
 }
 
 thread_local! {
@@ -14270,6 +14497,18 @@ impl Drop for SplitAct {
                     f.push(buf);
                 }
             });
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let buf = std::mem::take(&mut self.planes);
+            if buf.capacity() > 0 {
+                XQ_FREE.with(|f| {
+                    let mut f = f.borrow_mut();
+                    if f.len() < 16 {
+                        f.push(buf);
+                    }
+                });
+            }
         }
         let buf = std::mem::take(&mut self.xg8);
         if buf.capacity() > 0 {
@@ -14375,7 +14614,7 @@ fn silu_mul_limited(mut gate: f32, mut up: f32, limit: f32) -> f32 {
         up = up.clamp(-limit, limit);
         gate = gate.min(limit);
     }
-    gate / (1.0 + (-gate).exp()) * up
+    gate / (1.0 + crate::attention::exp_lane(-gate)) * up
 }
 
 /// `split_act` of every column of a batch, the columns spread over the
@@ -14419,6 +14658,10 @@ fn split_columns<'a>(column: &(dyn Fn(usize) -> &'a [f32] + Sync), b: usize, poo
 
 fn split_act(x: &[f32]) -> SplitAct {
     let _prof = crate::cpuprof::time(crate::cpuprof::Slot::SplitAct);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(a) = split_act_neon(x) {
+        return a;
+    }
     let n = x.len();
     let rms = (x.iter().map(|&v| (v * v) as f64).sum::<f64>() / n.max(1) as f64).sqrt() as f32;
     let thr = 8.0 * rms;
@@ -14459,17 +14702,86 @@ fn split_act(x: &[f32]) -> SplitAct {
     let xsum = xq.iter().map(|&v| v as i32).sum();
     let mut xg8 = xg8_take();
     xg8_fill(&xq, &mut xg8);
+    #[cfg(target_arch = "aarch64")]
+    let planes = planes_of(&xq);
     SplitAct {
         xq,
         sx,
         outliers,
         xsum,
         xg8,
+        #[cfg(target_arch = "aarch64")]
+        planes,
     }
+}
+
+/// [`split_act`] of whole groups without outliers, which is nearly every one:
+/// the caller does it alone while its workers wait, and the plain loops took
+/// it one value at a time. `None`: there is an outlier, or a short group.
+#[cfg(target_arch = "aarch64")]
+fn split_act_neon(x: &[f32]) -> Option<SplitAct> {
+    use core::arch::aarch64::*;
+    let n = x.len();
+    if n == 0 || n % GROUP_SIZE != 0 {
+        return None;
+    }
+    let (squares, amax) = x.chunks_exact(16).fold(([0f32; 4], 0f32), |(s, m), c| {
+        // SAFETY: sixteen values of `x`.
+        unsafe {
+            let v = vld1q_f32_x4(c.as_ptr());
+            let two = |a, b| vfmaq_f32(vmulq_f32(a, a), b, b);
+            let s = vaddq_f32(vld1q_f32(s.as_ptr()), vaddq_f32(two(v.0, v.1), two(v.2, v.3)));
+            let top = |a, b| vmaxq_f32(vabsq_f32(a), vabsq_f32(b));
+            let mut out = [0f32; 4];
+            vst1q_f32(out.as_mut_ptr(), s);
+            (out, m.max(vmaxvq_f32(vmaxq_f32(top(v.0, v.1), top(v.2, v.3)))))
+        }
+    });
+    let rms = (squares.iter().map(|v| *v as f64).sum::<f64>() / n as f64).sqrt() as f32;
+    // NaN goes the plain way too.
+    if !(amax <= 8.0 * rms) || !rms.is_finite() {
+        return None;
+    }
+    let sx = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+    let inv = 1.0 / sx;
+    crate::cpuprof::count_outliers(0);
+    let take = || XQ_FREE.with(|f| f.borrow_mut().pop()).unwrap_or_default();
+    let (mut xq, mut planes, mut xg8) = (take(), take(), xg8_take());
+    (xq.clear(), planes.clear());
+    (xq.reserve(n), planes.reserve(n), xg8.reserve(n / GROUP_SIZE));
+    let mut xsum = 0i32;
+    for (g, x) in x.chunks_exact(GROUP_SIZE).enumerate() {
+        // SAFETY: a group of `x`, and as much of the room reserved above.
+        unsafe {
+            // To the nearest, halves away from zero: `q8_round`.
+            let four = |i: usize| vcvtaq_s32_f32(vmulq_n_f32(vld1q_f32(x.as_ptr().add(4 * i)), inv));
+            let eight = |i: usize| vqmovn_high_s32(vqmovn_s32(four(2 * i)), four(2 * i + 1));
+            let a = vqmovn_high_s16(vqmovn_s16(eight(0)), eight(1));
+            let b = vqmovn_high_s16(vqmovn_s16(eight(2)), eight(3));
+            let at = g * GROUP_SIZE;
+            vst1q_s8(xq.as_mut_ptr().add(at), a);
+            vst1q_s8(xq.as_mut_ptr().add(at + 16), b);
+            vst1q_s8(planes.as_mut_ptr().add(at), vuzp1q_s8(a, b));
+            vst1q_s8(planes.as_mut_ptr().add(at + 16), vuzp2q_s8(a, b));
+            let sum = i32::from(vaddlvq_s8(a)) + i32::from(vaddlvq_s8(b));
+            xsum += sum;
+            xg8.push(sum as f32);
+        }
+    }
+    // SAFETY: the loop wrote `n` values of each.
+    unsafe { (xq.set_len(n), planes.set_len(n)) };
+    Some(SplitAct { xq, sx, outliers: Vec::new(), xsum, xg8, planes })
 }
 
 fn split_act_q8_2f(x: &[f32], col: &[f32]) -> SplitAct {
     let _prof = crate::cpuprof::time(crate::cpuprof::Slot::SplitAct);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: Vec<f32> = x.iter().zip(col).map(|(a, c)| a * c).collect();
+        if let Some(a) = split_act_neon(&v) {
+            return a;
+        }
+    }
     let n = x.len();
     let rms = (x
         .iter()
@@ -14519,12 +14831,16 @@ fn split_act_q8_2f(x: &[f32], col: &[f32]) -> SplitAct {
     let xsum = xq.iter().map(|&v| v as i32).sum();
     let mut xg8 = xg8_take();
     xg8_fill(&xq, &mut xg8);
+    #[cfg(target_arch = "aarch64")]
+    let planes = planes_of(&xq);
     SplitAct {
         xq,
         sx,
         outliers,
         xsum,
         xg8,
+        #[cfg(target_arch = "aarch64")]
+        planes,
     }
 }
 
@@ -15478,6 +15794,32 @@ mod tests {
     }
 
     #[test]
+    fn q2tp_rows_match_the_integer_sum_and_each_other() {
+        for gpr in [1usize, 2, 3, 4, 7, 8, 64] {
+            let (rows, cols) = (3, gpr * GROUP_SIZE);
+            let mix = |i: usize, k: u32| (i as u32).wrapping_mul(2654435761).wrapping_add(k).rotate_left(k % 31) as u8;
+            let chunks: Vec<u8> = (0..rows * gpr * Q2TP_CHUNK).map(|i| mix(i, 7)).collect();
+            let scales: Vec<f32> = (0..gpr).map(|g| 0.01 + (g * 13 % 17) as f32 * 0.003).collect();
+            let xs: Vec<Vec<i8>> = (0..4).map(|t| (0..cols).map(|i| (mix(i, 11 + t) as i8).max(-127)).collect()).collect();
+            let acts: Vec<Q2Act> = xs.iter().map(|x| Q2Act::new(x, gpr)).collect();
+            for r in 0..rows {
+                let four = dot_q2tp_rows_i8(&chunks, r, gpr, [&acts[0], &acts[1], &acts[2], &acts[3]], &scales);
+                for (x, (act, got)) in xs.iter().zip(acts.iter().zip(four)) {
+                    // Σ s·(c − 1.5)·x in f64, from the packed bytes
+                    let want: f64 = (0..cols)
+                        .map(|j| {
+                            let (c, s) = q2tp_outlier(&chunks, r, gpr, j, &scales);
+                            c as f64 * s as f64 * x[j] as f64
+                        })
+                        .sum();
+                    assert!((want - got as f64).abs() <= 1e-3 * (1.0 + want.abs()), "gpr {gpr} row {r}: {want} {got}");
+                    assert_eq!(got.to_bits(), dot_q2tp_row_i8(&chunks, r, gpr, act, &scales).to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn q2tp_i8_dot_matches_exact_on_grid() {
         // On-grid activations (±1 → sx=1/127, xq=±127 dequantizes
         // exactly, no outliers) must make the integer path agree with
@@ -15499,10 +15841,10 @@ mod tests {
             act.outliers.is_empty(),
             "on-grid input must have no outliers"
         );
-        let gsum = q1_group_sums(&act.xq, gpr);
+        let q2 = Q2Act::new(&act.xq, gpr);
         for r in 0..rows {
             let exact = q2tp_row_exact(&chunks, r, gpr, &x, &scales);
-            let fast = dot_q2tp_row_i8(&chunks, r, gpr, &act.xq, &gsum, &scales) * act.sx;
+            let fast = dot_q2tp_row_i8(&chunks, r, gpr, &q2, &scales) * act.sx;
             assert!(
                 (exact - fast).abs() <= exact.abs() * 1e-5 + 1e-5,
                 "row {r}: exact {exact} vs i8 {fast}"
@@ -15687,28 +16029,134 @@ mod tests {
             let (view, gpr) = (super::Q4tpView::new(&bytes, rows, cols), cols / 32);
             let flat: Vec<f32> = xs.concat();
             super::q4tp_matmat_with(&bytes, &flat, b, rows, cols, &mut all, Some(&pool), false);
-            // The kernel the panels replaced, a row and four columns.
-            let one = |x: &Cow<'_, [f32]>, o: &mut [f32]| {
+            // Every cell is the row dot's, of the whole fours and of the tail.
+            same("q4tp", &all, &|x, o| {
                 let act = super::split_act(x);
                 let mut sc = vec![0f32; gpr];
                 for (r, o) in o.iter_mut().enumerate() {
                     view.scales_into(r, gpr, &mut sc);
-                    // SAFETY: dotprod checked above; lengths are the shape's.
-                    let d = unsafe { super::dot_q4tp_row_1x4_sdot(view.nib, r, gpr, [&act.xq[..]; 4], &sc) };
-                    *o = d[0] * act.sx;
+                    *o = super::dot_q4tp_row_i8(view.nib, r, gpr, &act, &sc) * act.sx;
                     for &(j, xv) in &act.outliers {
                         let (w, s) = super::q4tp_outlier(view.nib, r, gpr, j, &sc);
                         *o += w * s * xv;
                     }
                 }
-            };
-            // Whole fours only: a tail column takes the plain row dot, as ever.
-            let mut o = vec![0f32; rows];
-            for (t, x) in pre.iter().enumerate().take(b & !3) {
-                one(x, &mut o);
-                for r in 0..rows {
-                    assert_eq!(all[t * rows + r].to_bits(), o[r].to_bits(), "q4tp {rows}x{cols} column {t} row {r}");
+            });
+        }
+    }
+
+    /// The vector split is the plain one's bytes, and steps aside for an outlier.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_split_in_vectors_is_the_plain_one() {
+        for n in [32usize, 96, 960, 2560] {
+            let x: Vec<f32> = (0..n).map(|j| (((j * 7919) % 1009) as f32 - 504.0) * 0.0037).collect();
+            let a = super::split_act_neon(&x).expect("no outlier here");
+            let top = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert_eq!(a.sx, top / 127.0);
+            let want: Vec<i8> = x.iter().map(|v| super::q8_round(v * (1.0 / a.sx))).collect();
+            assert_eq!(a.xq, want);
+            assert_eq!(a.planes, super::planes_of(&want));
+            let mut sums = Vec::new();
+            super::xg8_fill(&want, &mut sums);
+            assert_eq!(a.xg8, sums);
+            assert_eq!(a.xsum, want.iter().map(|v| *v as i32).sum::<i32>());
+            let mut far = x.clone();
+            far[n / 2] = 1e4;
+            assert!(super::split_act_neon(&far).is_none() == (n > 64));
+            far[n / 2] = f32::NAN;
+            assert!(super::split_act_neon(&far).is_none());
+        }
+        assert!(super::split_act_neon(&[1.0; 40]).is_none());
+        let zero = super::split_act_neon(&[0.0; 64]).unwrap();
+        assert!(zero.sx == 1.0 && zero.xq.iter().all(|v| *v == 0));
+    }
+
+    /// A value alone and a value in a vector: one exponent, one activation.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn one_exponent_for_a_value_and_a_vector() {
+        let x: Vec<f32> = (0..4001).map(|i| (i as f32 - 2000.0) * 0.0553).chain([0.0, -0.0, 1e30, -1e3, 87.9, -88.1]).collect();
+        let u: Vec<f32> = (0..x.len()).map(|i| 0.5 - (i % 7) as f32).collect();
+        let mut g = x.clone();
+        crate::attention::silu_mul(&mut g, &u);
+        for ((x, u), g) in x.iter().zip(&u).zip(&g) {
+            let alone = crate::inference::silu(*x) * u;
+            assert_eq!(alone.to_bits(), g.to_bits(), "silu({x})");
+            assert_eq!(super::silu_mul_limited(*x, *u, 0.0).to_bits(), g.to_bits());
+            let want = *x as f64 / (1.0 + (-*x as f64).exp()) * *u as f64;
+            assert!((*g as f64 - want).abs() <= 1e-6 * want.abs() + 1e-30, "silu({x}): {g} against {want}");
+        }
+    }
+
+    /// Every f16 number's power of two is the one the plain ladder takes.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn powers_of_two_are_the_ladders() {
+        let mut off = 0;
+        for at in (0..=u16::MAX).step_by(4) {
+            let x: [u16; 4] = std::array::from_fn(|i| at + i as u16);
+            let mut got = [0f32; 4];
+            // SAFETY: four u16 in, four f32 out.
+            unsafe { core::arch::aarch64::vst1q_f32(got.as_mut_ptr(), super::exp2_f16(core::arch::aarch64::vld1_u16(x.as_ptr()))) };
+            for (x, got) in x.iter().zip(got) {
+                let x = cortiq_core::quant::f16_to_f32(*x);
+                let want = (x as f64).exp2() as f32;
+                if x.is_finite() && want.to_bits() != got.to_bits() {
+                    off += 1;
+                    eprintln!("2^{x}: {want:e} against {got:e}");
                 }
+            }
+        }
+        assert_eq!(off, 0);
+    }
+
+    /// The ladders come eight rows at a time and stay a while: whatever the
+    /// order of the rows and of the matrices, a row's are its own, and a row
+    /// dot is the sum of its products.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q4tp_rows_decoded_together_are_the_rows() {
+        let (rows, cols) = (21usize, 32 * 11);
+        let gpr = cols / 32;
+        let make = |seed: usize| {
+            let n = cortiq_core::quant::expected_nbytes(cortiq_core::TensorDtype::Q4TiledP, &[rows, cols]).unwrap();
+            let mut bytes: Vec<u8> = (0..n).map(|i| ((i + seed) * 61 % 251) as u8).collect();
+            let (params, _, _) = cortiq_core::quant::q4tp_sections(rows, cols);
+            for r in 0..rows {
+                let o = params + r * 4;
+                bytes[o..o + 2].copy_from_slice(&cortiq_core::quant::f32_to_f16(-5.0 + (r * 7 + seed) as f32 * 0.03).to_le_bytes());
+                bytes[o + 2..o + 4].copy_from_slice(&cortiq_core::quant::f32_to_f16(0.05 + r as f32 * 0.01).to_le_bytes());
+            }
+            bytes
+        };
+        let all = [make(1), make(2), make(3)];
+        let x: Vec<f32> = (0..cols).map(|j| ((j * 17) % 97) as f32 * 0.037 - 1.7).collect();
+        let act = super::split_act(&x);
+        for i in 0..rows * 3 * 2 {
+            let (m, r) = (i % 3, if i % 2 == 0 { i / 3 % rows } else { (i * 13) % rows });
+            for zero_rung in [false, true] {
+                let mut v = super::Q4tpView::new(&all[m], rows, cols);
+                v.zero_rung = zero_rung;
+                let tab = if zero_rung { super::q2tp_ladder(v.params, r) } else { super::q4tp_ladder(v.params, r) };
+                let mut sc = vec![0f32; gpr];
+                v.scales_into(r, gpr, &mut sc);
+                let codes = &v.codes[r * v.stride..];
+                for (g, s) in sc.iter().enumerate() {
+                    assert_eq!(s.to_bits(), tab[super::q4tp_code(codes, g)].to_bits(), "matrix {m} row {r} group {g}");
+                }
+                if !super::sdot_enabled() {
+                    continue;
+                }
+                let want: f64 = (0..cols)
+                    .map(|j| {
+                        let (w, s) = super::q4tp_outlier(v.nib, r, gpr, j, &sc);
+                        w as f64 * s as f64 * act.xq[j] as f64
+                    })
+                    .sum();
+                let size: f64 = sc.iter().map(|s| *s as f64 * 127.0).sum();
+                let got = super::dot_q4tp_row_i8(v.nib, r, gpr, &act, &sc) as f64;
+                assert!((got - want).abs() <= 1e-5 * size, "matrix {m} row {r}: {got} against {want}");
             }
         }
     }
@@ -17526,10 +17974,8 @@ mod tests {
     }
 
     /// The row-exact fix must not touch the fast path. Outside the scope
-    /// `q4tp_matmat` has to produce exactly what it did before, and on ARM
-    /// "before" is spelled out below: the tuned 1x4 SDOT tile for every
-    /// four columns and the single-row kernel for the tail. Inside the
-    /// scope every column equals its token's matvec. `q4tp_matmat_with`
+    /// ARM runs the same two-row tile, whose cells are the matvec's bits.
+    /// Inside the scope every column equals its token's matvec. `q4tp_matmat_with`
     /// takes the mode as an argument, so a concurrent test holding the
     /// shared scope cannot flip it under this one.
     #[test]
@@ -17537,8 +17983,7 @@ mod tests {
         use crate::pool::Pool;
         use std::sync::atomic::Ordering::Relaxed;
         let _alt = Q4TP_ALT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // The tuned ARM shape, which is also what an unset switch picks
-        // unless CMF_Q4TP_V1 is exported.
+        // The tuned shape, which is also what an unset switch picks.
         Q4TP_ALT.store(2, Relaxed);
         let pool = Pool::new(3);
         // Under 500k cells, so macOS keeps the matmat off the AMX; the
@@ -17577,68 +18022,7 @@ mod tests {
                 "{rows}x{cols} b={b}: row-exact matmat must equal per-token matvecs"
             );
             #[cfg(target_arch = "aarch64")]
-            {
-                // The pre-fix ARM loop, cell for cell.
-                let gpr = cols / GROUP_SIZE;
-                let v = Q4tpView::new(&bytes, rows, cols);
-                let mut old = vec![0f32; b * rows];
-                let mut sc = vec![0f32; gpr];
-                let a8w8 = a8w8_enabled();
-                let blocked = sdot_enabled() && blocked_enabled();
-                let acts: Vec<SplitAct> = (0..b)
-                    .map(|bi| split_act(&xs[bi * cols..(bi + 1) * cols]))
-                    .collect();
-                for r in 0..rows {
-                    v.scales_into(r, gpr, &mut sc);
-                    if !a8w8 {
-                        for bi in 0..b {
-                            let x = &xs[bi * cols..(bi + 1) * cols];
-                            old[bi * rows + r] = q4tp_row_exact(v.nib, r, gpr, x, &sc);
-                        }
-                        continue;
-                    }
-                    let finish = |d: f32, act: &SplitAct| {
-                        let mut acc = d * act.sx;
-                        for &(j, xv) in &act.outliers {
-                            let (w, s) = q4tp_outlier(v.nib, r, gpr, j, &sc);
-                            acc += w * s * xv;
-                        }
-                        acc
-                    };
-                    let mut bi = 0usize;
-                    while blocked && bi + 4 <= b {
-                        let xs4 = [
-                            acts[bi].xq.as_slice(),
-                            acts[bi + 1].xq.as_slice(),
-                            acts[bi + 2].xq.as_slice(),
-                            acts[bi + 3].xq.as_slice(),
-                        ];
-                        let d = unsafe { dot_q4tp_row_1x4_sdot(v.nib, r, gpr, xs4, &sc) };
-                        for k in 0..4 {
-                            old[(bi + k) * rows + r] = finish(d[k], &acts[bi + k]);
-                        }
-                        bi += 4;
-                    }
-                    for (bi, act) in acts.iter().enumerate().skip(bi) {
-                        let d = dot_q4tp_row_i8(v.nib, r, gpr, &act.xq, &sc);
-                        old[bi * rows + r] = finish(d, act);
-                    }
-                }
-                assert_eq!(
-                    bits(&fast),
-                    bits(&old),
-                    "{rows}x{cols} b={b}: the fast path changed outside row_exact"
-                );
-                // And it is still the fast tile that runs: its lane-parallel
-                // fma sum rounds differently from the matvec somewhere.
-                if blocked {
-                    assert_ne!(
-                        bits(&fast),
-                        bits(&matvecs),
-                        "{rows}x{cols} b={b}: the tuned tile no longer runs outside row_exact"
-                    );
-                }
-            }
+            assert_eq!(bits(&fast), bits(&exact), "{rows}x{cols} b={b}: one kernel, one answer");
         }
         Q4TP_ALT.store(0, Relaxed);
     }
@@ -18831,6 +19215,14 @@ pub(crate) fn f16_rows_dot(raw: &[u8], x: &[f32], out: &mut [f32]) {
     }
     #[cfg(target_arch = "aarch64")]
     if !plain && std::arch::is_aarch64_feature_detected!("fp16") {
+        if crate::half_rows::on() {
+            // SAFETY: as above.
+            unsafe { f16_rows_dot_half(raw.as_ptr(), x, out) };
+            if out.iter().all(|x| x.is_finite()) {
+                return;
+            }
+        }
+        // Keys in the thousands went past the largest f16: the sum in f32.
         // SAFETY: as above.
         return unsafe { f16_matvec_4_neon(raw.as_ptr(), x.as_ptr(), out.as_mut_ptr(), 0, out.len(), cols) };
     }
@@ -18878,15 +19270,15 @@ pub(crate) fn f16_rows_add(raw: &[u8], w: &[f32], out: &mut [f32]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    if !plain && std::arch::is_aarch64_feature_detected!("fp16") {
+    if !plain && crate::half_rows::on() {
         let mut j = 0;
         while j < cols {
             let n = if cols - j >= 64 { 8 } else { 2 };
             // SAFETY: columns j..j + 8n lie within every row and `out`; the feature was just checked.
             unsafe {
                 match n {
-                    8 => f16_cols_add_neon::<8>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
-                    _ => f16_cols_add_neon::<2>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
+                    8 => f16_cols_add_half::<8>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
+                    _ => f16_cols_add_half::<2>(raw.as_ptr(), w, out.as_mut_ptr(), j, cols),
                 }
             }
             j += 8 * n;
@@ -18939,26 +19331,140 @@ unsafe fn f16_cols_add_f16c<const N: usize>(raw: *const u8, w: &[f32], out: *mut
     }
 }
 
-/// Columns `j..j + 8N` of `f16_rows_add`.
+/// Rows summed in half precision before the sum goes to f32.
+#[cfg(target_arch = "aarch64")]
+const HALF_ROWS: usize = 32;
+
+/// [`f16_rows_dot`] in half precision itself: a Cortex-A78 widens eight values
+/// in four cycles and multiplies them in half a one, so nine tenths of a row
+/// went to widening. The query is brought to 1 first, which leaves a sum as
+/// far from the top of f16 as the keys are; a lane adds `cols / 8` products
+/// and meets the others in f32. Eight rows a pass.
+///
+/// # Safety
+/// `cols % 8 == 0`, `raw` holds `out.len()` rows of them, the CPU has `fp16`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,fp16")]
 #[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn f16_cols_add_neon<const N: usize>(raw: *const u8, w: &[f32], out: *mut f32, j: usize, cols: usize) {
+unsafe fn f16_rows_dot_half(raw: *const u8, x: &[f32], out: &mut [f32]) {
     use core::arch::aarch64::*;
-    let mut a = [(vdupq_n_f32(0.0), vdupq_n_f32(0.0)); N];
-    for (i, a) in a.iter_mut().enumerate() {
-        *a = (vld1q_f32(out.add(j + 8 * i)), vld1q_f32(out.add(j + 8 * i + 4)));
+    use core::arch::asm;
+    let cols = x.len();
+    let top = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if top == 0.0 {
+        return out.fill(0.0);
     }
-    for (r, &p) in w.iter().enumerate() {
-        let (p, row) = (vdupq_n_f32(p), raw.add((r * cols + j) * 2));
-        for (i, a) in a.iter_mut().enumerate() {
-            let (lo, hi) = f16x8_to_f32x4x2(row.add(16 * i));
-            *a = (vfmaq_f32(a.0, lo, p), vfmaq_f32(a.1, hi, p));
+    HALF.with(|h| {
+        let h = &mut *h.borrow_mut();
+        h.resize(cols, 0);
+        to_half(x, 1.0 / top, h);
+        let z = vdupq_n_u16(0);
+        for (eight, out) in out.chunks_mut(8).enumerate() {
+            let n = out.len();
+            // A short last pass reads its first row again in place of the missing ones.
+            let row = |i: usize| raw.add((8 * eight + if i < n { i } else { 0 }) * cols * 2);
+            let (p0, p1, p2, p3, p4, p5, p6, p7) = (row(0), row(1), row(2), row(3), row(4), row(5), row(6), row(7));
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (z, z, z, z, z, z, z, z);
+            for j in (0..cols).step_by(8) {
+                let at = |p: *const u8| vld1q_u16(p.add(2 * j).cast());
+                asm!(
+                    "fmla {a0:v}.8h, {w0:v}.8h, {x:v}.8h",
+                    "fmla {a1:v}.8h, {w1:v}.8h, {x:v}.8h",
+                    "fmla {a2:v}.8h, {w2:v}.8h, {x:v}.8h",
+                    "fmla {a3:v}.8h, {w3:v}.8h, {x:v}.8h",
+                    "fmla {a4:v}.8h, {w4:v}.8h, {x:v}.8h",
+                    "fmla {a5:v}.8h, {w5:v}.8h, {x:v}.8h",
+                    "fmla {a6:v}.8h, {w6:v}.8h, {x:v}.8h",
+                    "fmla {a7:v}.8h, {w7:v}.8h, {x:v}.8h",
+                    a0 = inout(vreg) a0, a1 = inout(vreg) a1, a2 = inout(vreg) a2, a3 = inout(vreg) a3,
+                    a4 = inout(vreg) a4, a5 = inout(vreg) a5, a6 = inout(vreg) a6, a7 = inout(vreg) a7,
+                    w0 = in(vreg) at(p0), w1 = in(vreg) at(p1), w2 = in(vreg) at(p2), w3 = in(vreg) at(p3),
+                    w4 = in(vreg) at(p4), w5 = in(vreg) at(p5), w6 = in(vreg) at(p6), w7 = in(vreg) at(p7),
+                    x = in(vreg) vld1q_u16(h.as_ptr().add(j)),
+                    options(pure, nomem, nostack),
+                );
+            }
+            // Two rows meet in f16 (four pairs of lanes each), the rest in f32.
+            let pair = |a: uint16x8_t, b: uint16x8_t| -> float32x4_t {
+                let (lo, hi): (float32x4_t, float32x4_t);
+                asm!(
+                    "faddp {s:v}.8h, {a:v}.8h, {b:v}.8h",
+                    "fcvtl {lo:v}.4s, {s:v}.4h",
+                    "fcvtl2 {hi:v}.4s, {s:v}.8h",
+                    a = in(vreg) a, b = in(vreg) b, s = out(vreg) _, lo = out(vreg) lo, hi = lateout(vreg) hi,
+                    options(pure, nomem, nostack),
+                );
+                vpaddq_f32(lo, hi)
+            };
+            let (b0, b1) = (vpaddq_f32(pair(a0, a1), pair(a2, a3)), vpaddq_f32(pair(a4, a5), pair(a6, a7)));
+            let mut got = [0f32; 8];
+            vst1q_f32(got.as_mut_ptr(), vmulq_n_f32(b0, top));
+            vst1q_f32(got.as_mut_ptr().add(4), vmulq_n_f32(b1, top));
+            out.copy_from_slice(&got[..n]);
+        }
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+thread_local! {
+    static HALF: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `x · by` as f16, whole fours of values.
+#[cfg(target_arch = "aarch64")]
+fn to_half(x: &[f32], by: f32, out: &mut [u16]) {
+    use core::arch::aarch64::*;
+    assert!(x.len() % 4 == 0 && out.len() == x.len());
+    for (x, out) in x.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        // SAFETY: four f32 in, four u16 out; `fcvtn` to f16 is in every aarch64.
+        unsafe {
+            let y: uint16x4_t;
+            core::arch::asm!("fcvtn {y:v}.4h, {x:v}.4s", x = in(vreg) vmulq_n_f32(vld1q_f32(x.as_ptr()), by),
+                y = out(vreg) y, options(pure, nomem, nostack));
+            vst1_u16(out.as_mut_ptr(), y);
         }
     }
-    for (i, a) in a.iter().enumerate() {
-        vst1q_f32(out.add(j + 8 * i), a.0);
-        vst1q_f32(out.add(j + 8 * i + 4), a.1);
+}
+
+/// Columns `j..j + 8N` of [`f16_rows_add`] in half precision: [`HALF_ROWS`]
+/// rows at a time, their weights brought to a sum of 1, so the partial sum is
+/// no larger than the rows and what it loses is a share of their own rounding.
+///
+/// # Safety
+/// The columns lie in `out` and in every one of the `w.len()` rows of `raw`;
+/// the CPU has `fp16`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn f16_cols_add_half<const N: usize>(raw: *const u8, w: &[f32], out: *mut f32, j: usize, cols: usize) {
+    use core::arch::aarch64::*;
+    use core::arch::asm;
+    let mut p = [0u16; HALF_ROWS];
+    for (block, w) in w.chunks(HALF_ROWS).enumerate() {
+        let total: f32 = w.iter().map(|w| w.abs()).sum();
+        if total == 0.0 {
+            continue;
+        }
+        let mut full = [0f32; HALF_ROWS];
+        full[..w.len()].copy_from_slice(w);
+        to_half(&full, 1.0 / total, &mut p);
+        let mut a = [vdupq_n_u16(0); N];
+        for (r, p) in p[..w.len()].iter().enumerate() {
+            let (p, row) = (vdupq_n_u16(*p), raw.add(((block * HALF_ROWS + r) * cols + j) * 2));
+            for (i, a) in a.iter_mut().enumerate() {
+                asm!(
+                    "fmla {a:v}.8h, {v:v}.8h, {p:v}.8h",
+                    a = inout(vreg) *a, v = in(vreg) vld1q_u16(row.add(16 * i).cast()), p = in(vreg) p,
+                    options(pure, nomem, nostack),
+                );
+            }
+        }
+        for (i, a) in a.iter().enumerate() {
+            let (lo, hi) = f16x8_to_f32x4x2((a as *const uint16x8_t).cast());
+            let o = out.add(j + 8 * i);
+            vst1q_f32(o, vfmaq_n_f32(vld1q_f32(o), lo, total));
+            vst1q_f32(o.add(4), vfmaq_n_f32(vld1q_f32(o.add(4)), hi, total));
+        }
     }
 }
 

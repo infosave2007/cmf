@@ -981,9 +981,14 @@ mod tests {
         let xs: Vec<f32> = x.iter().chain(x.iter()).copied().collect();
         let mut got2 = vec![0.0f32; 2 * rows];
         cortiq_engine::qtensor::q2tp_matmat_for_test(&q2, &xs, 2, rows, cols, &mut got2);
+        // It may take the activations as bytes: each is then off by half a
+        // step at most, and a row by that times the sum of its weights.
+        let step = x.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
         for r in (0..rows).step_by(777) {
-            assert!((got2[r] - got[r]).abs() <= got[r].abs().max(1.0) * 1e-5);
-            assert!((got2[rows + r] - got[r]).abs() <= got[r].abs().max(1.0) * 1e-5);
+            let sum: f32 = back[r * cols..(r + 1) * cols].iter().map(|w| w.abs()).sum();
+            let near = 0.5 * step * sum + got[r].abs().max(1.0) * 1e-4;
+            assert!((got2[r] - got[r]).abs() <= near, "row {r}: {} vs {}", got2[r], got[r]);
+            assert_eq!(got2[r].to_bits(), got2[rows + r].to_bits(), "row {r}: the two columns");
         }
     }
 

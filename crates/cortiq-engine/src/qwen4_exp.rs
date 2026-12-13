@@ -5,9 +5,9 @@
 //! same CPU/Vulkan/DX12/Metal kernels, resident arena and expert LRU as every
 //! other CMF model; weights that do not fit VRAM remain mmap-backed in RAM.
 
-use crate::linear_core::{GdnCfg, GdnWeights, gdn_forward};
+use crate::linear_core::{GdnCfg, GdnWeights, gdn_forward, gdn_forward_batch};
 use crate::loader::{Overlay, build_ffn_at, load_f32, load_matrix};
-use crate::pipeline::{FfnKind, MoeFfn, dense_ffn, moe_ffn, moe_ffn_route};
+use crate::pipeline::{FfnKind, MoeFfn, dense_ffn, moe_ffn_batch_after, moe_ffn_experts, moe_ffn_route};
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
 use crate::qwen4_loop::{KvPolicy, LoopAdapter};
@@ -197,6 +197,8 @@ pub struct Layer {
     idx: Option<LayerIdx>,
     /// The latent D/U pair of an Edge0 layer (None: experts at full width).
     pub(crate) latent: Option<Latent>,
+    /// The host's read-ahead, where the file is larger than the RAM.
+    ahead: Option<Arc<crate::moe_read::Ahead>>,
 }
 
 impl Layer {
@@ -205,6 +207,35 @@ impl Layer {
     pub fn expert_geometry(&self) -> (usize, usize) {
         let inter = self.moe.experts.first().map_or(0, |d| d.gate_proj.rows());
         (self.moe.experts.len(), inter)
+    }
+
+    /// Ask for matrices the host is about to read; the bytes the page cache did not hold.
+    fn ask<'a>(&self, qs: impl IntoIterator<Item = &'a QTensor>) -> usize {
+        self.ahead.as_ref().map_or(0, |a| a.ask(qs))
+    }
+
+    /// Ask for the experts this layer is likely to pick: its routing of the state the layer below starts its own
+    /// experts with. Three in four are right, and the disk reads them while the pool is busy below.
+    fn guess(&self, hyper: &[f32], cfg: &Cfg, pool: Option<&Pool>) {
+        let Some(ahead) = self.ahead.as_ref().filter(|a| a.guesses()) else { return };
+        let (x, _) = hc_mix(&self.mlp_hc, hyper, cfg, pool);
+        let mut score = vec![0.0f32; self.moe.router.rows()];
+        self.moe.router.matvec(&x, &mut score, pool);
+        let mut idx: Vec<usize> = (0..score.len()).collect();
+        idx.sort_unstable_by(|&a, &b| score[b].total_cmp(&score[a]));
+        idx.truncate(self.moe.top_k);
+        ahead.maybe(crate::moe_read::experts(&self.moe, &idx));
+    }
+
+    /// The matrices every token reads before the layer's experts.
+    fn dense(&self) -> Vec<&QTensor> {
+        let mixer = match &self.mixer {
+            Mixer::Gdn(w) => vec![&w.in_proj_qkv, &w.in_proj_z, &w.out_proj],
+            Mixer::Qsa(w) => vec![&w.index_qk, &w.q_proj, &w.k_proj, &w.v_proj, &w.o_proj],
+        };
+        let hc = [&self.attn_hc, &self.mlp_hc].into_iter().flat_map(|h| [&h.down, &h.up]);
+        let shared = self.moe.shared.iter().flat_map(|(d, gate)| [&d.gate_proj, &d.up_proj, &d.down_proj].into_iter().chain(gate));
+        hc.chain(mixer).chain([&self.moe.router]).chain(shared).collect()
     }
 }
 
@@ -2300,13 +2331,25 @@ fn t(model: &Arc<CmfModel>, name: &str) -> Result<QTensor, CmfError> {
     load_matrix(model, name, false, &Overlay::None)
 }
 
+/// A matrix the file keeps in half precision. With no device the host reads
+/// it from the mapping: the f32 copies of the hyper-connections alone were
+/// 1.3 GB of a phone's memory for Qwen4-35B-A3B, and the f32 kernel, which
+/// keeps the scalar order of the sums, took a third of a token. A device
+/// path builds its graphs from the f32 view and keeps it.
+fn t_half(model: &Arc<CmfModel>, name: &str) -> Result<QTensor, CmfError> {
+    if crate::gpu::backend_name() != "cpu" {
+        return t(model, name);
+    }
+    QTensor::from_model_f16_mapped(model, name).map_err(err)
+}
+
 fn load_hc(model: &Arc<CmfModel>, prefix: &str, inject: bool) -> Result<GatedResidual, CmfError> {
     Ok(GatedResidual {
         norm: f(model, &format!("{prefix}hc_norm.weight"))?,
-        down: t(model, &format!("{prefix}input_mix_weight_down.weight"))?,
-        up: t(model, &format!("{prefix}input_mix_weight_up.weight"))?,
+        down: t_half(model, &format!("{prefix}input_mix_weight_down.weight"))?,
+        up: t_half(model, &format!("{prefix}input_mix_weight_up.weight"))?,
         inject: inject
-            .then(|| t(model, &format!("{prefix}block_inject_weight.weight")))
+            .then(|| t_half(model, &format!("{prefix}block_inject_weight.weight")))
             .transpose()?,
         down_idx: model.tensor_index(&format!("{prefix}input_mix_weight_down.weight")),
         up_idx: model.tensor_index(&format!("{prefix}input_mix_weight_up.weight")),
@@ -2631,6 +2674,7 @@ pub fn load(
         t(model, "lm_head.weight")?,
         head_hc,
     );
+    let ahead = (crate::gpu::backend_name() == "cpu").then(|| crate::moe_read::Ahead::new(model)).flatten().map(Arc::new);
     let mut layers = Vec::with_capacity(arch.num_layers);
     let mut ple_index = 0usize;
     for li in 0..arch.num_layers {
@@ -2648,10 +2692,15 @@ pub fn load(
         } else {
             None
         };
-        let moe = match build_ffn_at(model, arch, &p, false, &Overlay::None)? {
+        let mut moe = match build_ffn_at(model, arch, &p, false, &Overlay::None)? {
             FfnKind::Moe(m) => m,
             _ => return Err(err(format!("layer {li} is not MoE"))),
         };
+        if let Ok(r) = t_half(model, &format!("{p}mlp.gate.weight"))
+            && (r.rows(), r.cols()) == (moe.router.rows(), moe.router.cols())
+        {
+            moe.router = r;
+        }
         let expert_ids: Vec<_> = moe
             .experts
             .iter()
@@ -2710,6 +2759,7 @@ pub fn load(
             shared_ids: Some(shared_ids),
             idx,
             latent,
+            ahead: ahead.clone(),
         });
     }
     let globals = Globals {
@@ -2723,6 +2773,13 @@ pub fn load(
     };
     let mut state = State::new(layers.len());
     loop_host_only(&globals, &mut state);
+    if let Some(ahead) = &ahead {
+        let t0 = std::time::Instant::now();
+        let (kept, of) = ahead.keep(&layers.iter().flat_map(Layer::dense).chain([&globals.lm_head]).collect::<Vec<_>>());
+        if std::env::var_os("CMF_QWEN_PROF").is_some() {
+            eprintln!("qwen-prof keep {} of {} MB in {:.2}s", kept >> 20, of >> 20, t0.elapsed().as_secs_f64());
+        }
+    }
     Ok((globals, layers, cfg, state))
 }
 
@@ -2924,6 +2981,38 @@ fn hc_mix(
     (folded, inject)
 }
 
+/// [`hc_mix`] over the hyper states of `b` tokens; the injection weights come `hc` a token.
+fn hc_mix_batch(w: &GatedResidual, hypers: &[f32], b: usize, cfg: &Cfg, pool: Option<&Pool>) -> (Vec<f32>, Vec<f32>) {
+    let n = cfg.hc * cfg.hidden;
+    let mm = |q: &QTensor, xs: &[f32]| {
+        let mut out = vec![0.0f32; b * q.rows()];
+        q.matmat(xs, b, &mut out, pool);
+        out
+    };
+    let mut normed = vec![0.0f32; b * n];
+    for (x, y) in hypers.chunks(n).zip(normed.chunks_mut(n)) {
+        group_rms_zero_into(x, &w.norm, cfg.hidden, cfg.eps, y);
+    }
+    let mut low = mm(&w.down, &normed);
+    for v in &mut low {
+        *v = silu(*v / cfg.hc as f32);
+    }
+    let mix = mm(&w.up, &low);
+    let mut folded = vec![0.0f32; b * cfg.hidden];
+    for ((folded, mix), normed) in folded.chunks_mut(cfg.hidden).zip(mix.chunks(n)).zip(normed.chunks(n)) {
+        for (mix, normed) in mix.chunks(cfg.hidden).zip(normed.chunks(cfg.hidden)) {
+            for d in 0..cfg.hidden {
+                folded[d] += sigmoid(mix[d]) * normed[d] / cfg.hc as f32;
+            }
+        }
+    }
+    let mut inject = w.inject.as_ref().map_or(Vec::new(), |iw| mm(iw, &normed));
+    for x in &mut inject {
+        *x = 2.0 * sigmoid(*x / cfg.hc as f32);
+    }
+    (folded, inject)
+}
+
 fn inject(hyper: &mut [f32], block: &[f32], weights: &[f32], cfg: &Cfg) {
     for stream in 0..cfg.hc {
         let off = stream * cfg.hidden;
@@ -3110,6 +3199,57 @@ fn qsa_forward(
         [&mut iqk, &mut qg, &mut k, &mut v],
         pool,
     );
+    let mut merged = qsa_attend(&iqk, &qg, &mut k, &v, w, cfg, st, position, inv_freq);
+    let mut out = vec![0.0f32; cfg.hidden];
+    w.o_proj.matvec(&merged, &mut out, pool);
+    crate::attention::recycle_buf(&mut merged);
+    crate::attention::recycle_buf(&mut v);
+    crate::attention::recycle_buf(&mut k);
+    crate::attention::recycle_buf(&mut qg);
+    crate::attention::recycle_buf(&mut iqk);
+    out
+}
+
+/// [`qsa_forward`] over `b` consecutive positions from `position`: the projections read their rows once for the
+/// batch, the attention goes through the positions in order.
+#[allow(clippy::too_many_arguments)]
+fn qsa_forward_batch(
+    xs: &[f32],
+    b: usize,
+    w: &QsaWeights,
+    cfg: &Cfg,
+    st: &mut QsaState,
+    position: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+) -> Vec<f32> {
+    let mm = |q: &QTensor, xs: &[f32]| {
+        let mut out = vec![0.0f32; b * q.rows()];
+        q.matmat(xs, b, &mut out, pool);
+        out
+    };
+    let (iqk, qg, mut k, v) = (mm(&w.index_qk, xs), mm(&w.q_proj, xs), mm(&w.k_proj, xs), mm(&w.v_proj, xs));
+    let mut merged = Vec::with_capacity(b * cfg.n_heads * cfg.head_dim);
+    let rows = iqk.chunks(iqk.len() / b).zip(qg.chunks(qg.len() / b)).zip(k.chunks_mut(v.len() / b)).zip(v.chunks(v.len() / b));
+    for (t, (((iqk, qg), k), v)) in rows.enumerate() {
+        merged.extend(qsa_attend(iqk, qg, k, v, w, cfg, st, position + t, inv_freq));
+    }
+    mm(&w.o_proj, &merged)
+}
+
+/// The attention of one position from its projected rows; its key and value join the state.
+#[allow(clippy::too_many_arguments)]
+fn qsa_attend(
+    iqk: &[f32],
+    qg: &[f32],
+    k: &mut [f32],
+    v: &[f32],
+    w: &QsaWeights,
+    cfg: &Cfg,
+    st: &mut QsaState,
+    position: usize,
+    inv_freq: &[f32],
+) -> Vec<f32> {
     let qlen = cfg.index_heads * cfg.index_dim;
     let mut iq = crate::attention::take_buf(qlen);
     iq.copy_from_slice(&iqk[..qlen]);
@@ -3134,7 +3274,7 @@ fn qsa_forward(
             .copy_from_slice(&qg[src + cfg.head_dim..src + cfg.head_dim * 2]);
     }
     rms_zero_head(&mut q, &w.q_norm, cfg.head_dim, cfg.eps);
-    rms_zero_head(&mut k, &w.k_norm, cfg.head_dim, cfg.eps);
+    rms_zero_head(k, &w.k_norm, cfg.head_dim, cfg.eps);
     for h in 0..cfg.n_heads {
         rope(
             &mut q[h * cfg.head_dim..(h + 1) * cfg.head_dim],
@@ -3151,8 +3291,8 @@ fn qsa_forward(
             cfg.rotary_dim,
         );
     }
-    st.keys.extend_from_slice(&k);
-    st.values.extend_from_slice(&v);
+    st.keys.extend_from_slice(k);
+    st.values.extend_from_slice(v);
     let npos = position + 1;
     let selected = selected_tokens(&iq, &st.raw_keys, npos, w, cfg, inv_freq);
     let groups = cfg.n_heads / cfg.n_kv_heads;
@@ -3188,17 +3328,10 @@ fn qsa_forward(
             out[d] *= sigmoid(gate[go + d]);
         }
     }
-    let mut out = vec![0.0f32; cfg.hidden];
-    w.o_proj.matvec(&merged, &mut out, pool);
-    crate::attention::recycle_buf(&mut merged);
     crate::attention::recycle_buf(&mut gate);
     crate::attention::recycle_buf(&mut q);
     crate::attention::recycle_buf(&mut iq);
-    crate::attention::recycle_buf(&mut v);
-    crate::attention::recycle_buf(&mut k);
-    crate::attention::recycle_buf(&mut qg);
-    crate::attention::recycle_buf(&mut iqk);
-    out
+    merged
 }
 
 fn shifted_token(history: &[u32], current: u32, shift: usize, eos: u32) -> u32 {
@@ -3216,11 +3349,38 @@ fn shifted_token(history: &[u32], current: u32, shift: usize, eos: u32) -> u32 {
     }
 }
 
-fn ple_embedding(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32) -> Vec<f32> {
+/// The n-gram rows of `ids` named to the read-ahead before the first layer runs: their numbers depend on the
+/// tokens alone, and each is three pages of its own in a table the page cache does not hold.
+fn ple_ahead(layers: &[Layer], cfg: &Cfg, history: &[u32], ids: &[u32]) {
+    let Some(ahead) = layers.first().and_then(|l| l.ahead.as_ref()) else { return };
+    let mut hist = history.to_vec();
+    let mut spans = Vec::new();
+    for &id in ids {
+        for w in layers.iter().filter_map(|l| l.ple.as_ref()) {
+            for r in ple_row_ids(w, cfg, &hist, id) {
+                let r = r as usize;
+                w.shards[r / w.rows_per_shard].row_spans(r % w.rows_per_shard, &mut spans);
+            }
+        }
+        hist.push(id);
+    }
+    ahead.hint(&spans);
+}
+
+fn ple_embedding(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32, pool: Option<&Pool>) -> Vec<f32> {
     let ids = ple_row_ids(w, cfg, history, token);
     let mut out = vec![0.0f32; ids.len() * w.row_dim];
-    for (hi, &id) in ids.iter().enumerate() {
-        ple_row(w, id, &mut out[hi * w.row_dim..(hi + 1) * w.row_dim]);
+    // each row is a read of its own from a table of gigabytes: all at once
+    let dst = crate::pool::SendMut::new(out.as_mut_ptr());
+    let read = |s: usize, e: usize| {
+        for hi in s..e {
+            // SAFETY: one row of `out` a head, each head taken once.
+            ple_row(w, ids[hi], unsafe { std::slice::from_raw_parts_mut(dst.at(hi * w.row_dim), w.row_dim) });
+        }
+    };
+    match pool {
+        Some(p) => p.run_rows(ids.len(), &read),
+        None => read(0, ids.len()),
     }
     out
 }
@@ -3656,7 +3816,7 @@ fn ple_forward(
     st: &mut LayerState,
     pool: Option<&Pool>,
 ) -> Vec<f32> {
-    let emb = ple_embedding(w, cfg, history, token);
+    let emb = ple_embedding(w, cfg, history, token, pool);
     let mut key = vec![0.0f32; cfg.hc * cfg.hidden];
     let mut value = vec![0.0f32; cfg.hidden];
     w.key_proj.matvec(&emb, &mut key, pool);
@@ -3884,6 +4044,23 @@ struct StepTimes {
     mixer: std::time::Duration,
     mlp_hc: std::time::Duration,
     moe: std::time::Duration,
+    /// Bytes the page cache did not hold when they were asked for.
+    read: usize,
+}
+
+impl std::fmt::Display for StepTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ple={:.3}s attn_hc={:.3}s mixer={:.3}s mlp_hc={:.3}s moe={:.3}s read={:.0}MB",
+            self.ple.as_secs_f64(),
+            self.attn_hc.as_secs_f64(),
+            self.mixer.as_secs_f64(),
+            self.mlp_hc.as_secs_f64(),
+            self.moe.as_secs_f64(),
+            self.read as f64 / 1e6,
+        )
+    }
 }
 
 /// A stage's tap name: the stage's own in pass 0, so a stock run and the first pass of a looped one read the
@@ -3896,13 +4073,14 @@ pub(crate) fn pass_label(label: &'static str, pass: usize) -> std::borrow::Cow<'
     }
 }
 
-/// One layer over the hyper state: the PLE side channel, the attention-side HC mix, the layer's mixer (GDN or
-/// QSA) and its injection, then the MLP-side HC mix, the MoE and its injection. `pass` picks the recurrent
+/// A layer up to its experts, over the hyper state: the PLE side channel, the attention-side HC mix, the
+/// layer's mixer (GDN or QSA) and its injection, then the MLP-side HC mix. Returns the MoE's input and the
+/// weights its output is injected with. `pass` picks the recurrent
 /// state the layer reads and extends: pass 0 the stack's own (`State::layers`), an extra pass of a looped stack
 /// under the per-loop cache a set of its own (`State::loop_layers`), which holds what that same pass left at
 /// the earlier positions.
 #[allow(clippy::too_many_arguments)]
-fn layer_step(
+fn layer_front(
     layers: &[Layer],
     cfg: &Cfg,
     state: &mut State,
@@ -3914,7 +4092,7 @@ fn layer_step(
     inv_freq: &[f32],
     pool: Option<&Pool>,
     times: &mut StepTimes,
-) {
+) -> (Vec<f32>, Vec<f32>) {
     let layer = &layers[li];
     // Feed the logical layer into the shared residency manager. This lets
     // Vulkan/DX12/Metal keep the hottest projections in VRAM while older
@@ -3965,6 +4143,26 @@ fn layer_step(
     let (mixed, inject_w) = hc_mix(&layer.mlp_hc, &state.hyper, cfg, pool);
     times.mlp_hc += t0.elapsed();
     observe(&pass_label("moe_in", pass), li, position, &mixed);
+    (mixed, inject_w.expect("layer HC has injection"))
+}
+
+/// One layer: [`layer_front`], then the MoE and its injection.
+#[allow(clippy::too_many_arguments)]
+fn layer_step(
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    looped: Option<&LoopAdapter>,
+    li: usize,
+    pass: usize,
+    token_id: u32,
+    position: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    times: &mut StepTimes,
+) {
+    let layer = &layers[li];
+    let (mixed, inject_w) = layer_front(layers, cfg, state, looped, li, pass, token_id, position, inv_freq, pool, times);
     let t0 = std::time::Instant::now();
     // The card's expert arena admits a layer's winners one token late and counts on one visit of a layer per
     // token; a looped stack visits its core layers once per pass, so its experts stay on the host.
@@ -3985,7 +4183,14 @@ fn layer_step(
             // future cache fill, but the dynamic path computes the exact
             // current route before dispatch and never consumed that
             // prediction. Removing it saves 48 matrix passes per token.
-            None => moe_ffn(&layer.moe, &mixed, pool, None),
+            None => {
+                let route = moe_ffn_route(&layer.moe, &mixed, pool, None);
+                times.read += layer.ask(crate::moe_read::experts(&layer.moe, &route.idx));
+                if let Some(next) = layers.get(li + 1) {
+                    next.guess(&state.hyper, cfg, pool);
+                }
+                moe_ffn_experts(&layer.moe, &mixed, &route, pool)
+            }
         },
     };
     times.moe += t0.elapsed();
@@ -3993,7 +4198,7 @@ fn layer_step(
     inject(
         &mut state.hyper,
         &block,
-        inject_w.as_deref().expect("layer HC has injection"),
+        &inject_w,
         cfg,
     );
     observe(&pass_label("post_moe", pass), li, position, &state.hyper);
@@ -4123,17 +4328,8 @@ pub fn forward_token(
         return;
     }
     let prof = std::env::var_os("CMF_QWEN_PROF").is_some();
-    #[cfg(target_arch = "x86_64")]
-    if position == 0
-        && std::env::var_os("CMF_POOL_SPIN").is_none()
-        && let Some(workers) = pool
-    {
-        // Qwen4Exp publishes hundreds of short HC/router/q8 jobs per token.
-        // On the 20-worker 4090 pod, letting workers park between them costs
-        // 3.5 tok/s; 200k bounded spins sustains 7.8-7.9. Scale with the real
-        // pool and cap it. ARM keeps the established 4k default (200k was a
-        // measured regression on Apple silicon); an explicit env always wins.
-        workers.set_spin_budget((workers.n_workers() * 10_000).clamp(30_000, 200_000));
+    if position == 0 {
+        host_spin(pool);
     }
     #[cfg(feature = "gpu")]
     let gpu_moe_before = if prof {
@@ -4207,6 +4403,7 @@ pub fn forward_token(
     for _ in 0..cfg.hc {
         state.hyper.extend_from_slice(&emb);
     }
+    ple_ahead(layers, cfg, &state.token_history, &[token_id]);
     match globals.looped.as_ref() {
         None => {
             for li in 0..layers.len() {
@@ -4217,28 +4414,15 @@ pub fn forward_token(
     }
     crate::gpu::set_layer(-1);
     let head_t0 = std::time::Instant::now();
-    if want_logits {
-        let (hidden, _) = hc_mix(&globals.head_hc, &state.hyper, cfg, pool);
-        observe("head_in", layers.len(), position, &hidden);
-        logits.resize(globals.lm_head.rows(), 0.0);
-        globals.lm_head.matvec(&hidden, logits, pool);
-        observe("logits", layers.len(), position, logits);
-    } else {
-        logits.clear();
-    }
+    host_logits(globals, layers.len(), cfg, state, position, pool, logits, want_logits);
     let head_dt = head_t0.elapsed();
     state.token_history.push(token_id);
     state.pos = position + 1;
     state.host_pos = position + 1;
     if prof {
         eprintln!(
-            "qwen-prof pos={position} total={:.3}s ple={:.3}s attn_hc={:.3}s mixer={:.3}s mlp_hc={:.3}s moe={:.3}s head={:.3}s",
+            "qwen-prof pos={position} total={:.3}s {times} head={:.3}s",
             token_t0.elapsed().as_secs_f64(),
-            times.ple.as_secs_f64(),
-            times.attn_hc.as_secs_f64(),
-            times.mixer.as_secs_f64(),
-            times.mlp_hc.as_secs_f64(),
-            times.moe.as_secs_f64(),
             head_dt.as_secs_f64(),
         );
         #[cfg(feature = "gpu")]
@@ -5306,6 +5490,20 @@ pub fn prefill_call() -> usize {
     prefill_chunk()
 }
 
+/// Prompt tokens one call of the host path takes (`prompt_host`): the caller looks at its cancel flag between two.
+/// `CMF_QWEN_HOST_CHUNK`; 1 = token by token.
+fn host_chunk() -> usize {
+    std::env::var("CMF_QWEN_HOST_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).max(1)
+}
+
+/// Where the call that starts at `pos` of a prompt of `len` tokens ends: [`prefill_call_for`] tokens on. On the host
+/// the last few tokens join the call before them: a call reads every layer's weights, whatever its length.
+pub fn prefill_end(globals: &Globals, state: &State, pos: usize, len: usize) -> usize {
+    let call = prefill_call_for(globals, state);
+    let end = (pos + call).min(len);
+    if call == host_chunk() && !crate::gpu::enabled_here() && len - end < call / 4 { len } else { end }
+}
+
 /// [`prefill_call`] for this stack. A looped stack whose passes no card walks reads its prompt on the host path,
 /// where a call is a plain loop over its tokens however many it is given: it takes one token a call, so the
 /// caller's look at its cancel flag comes after every token and not after a chunk sized for a card. With a live
@@ -5314,6 +5512,7 @@ pub fn prefill_call() -> usize {
 pub fn prefill_call_for(globals: &Globals, state: &State) -> usize {
     match globals.looped.as_ref() {
         Some(a) if !loop_card_live(a, state) => 1,
+        None if !crate::gpu::enabled_here() => host_chunk(),
         _ => prefill_call(),
     }
 }
@@ -6174,6 +6373,9 @@ fn forward_tokens_stream(
     logits: &mut Vec<f32>,
     want_logits: bool,
 ) {
+    if prompt_host(globals, layers, cfg, state, ids, pos0, inv_freq, pool, logits, want_logits) {
+        return;
+    }
     // A prompt chunk on a card that cannot hold every expert streams layer by layer:
     // the sequence's first frame builds (or resets) the device state the usual way, the
     // body streams, a last frame of at most TMAX tokens brings the logits.
@@ -6341,6 +6543,142 @@ fn forward_tokens_split(
         if last {
             *logits = lg;
         }
+    }
+}
+
+/// A prompt chunk on the host, layer by layer and the layer's matrices over the whole chunk. A layer reads only
+/// what the layer below left for each token and what it kept itself of the tokens before, so the order changes
+/// nothing; in a file larger than the RAM it is what a prompt costs: every layer's weights, and the experts the
+/// chunk's tokens share, come off the disk once a chunk and not once a token. False = not this run's to take (a
+/// device, a looped stack, a latent one, a tap or a trace that follows single tokens); nothing was changed.
+#[allow(clippy::too_many_arguments)]
+fn prompt_host(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    ids: &[u32],
+    pos0: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    logits: &mut Vec<f32>,
+    want_logits: bool,
+) -> bool {
+    if ids.len() < 2
+        || host_chunk() < 2
+        || globals.looped.is_some()
+        || layers.iter().any(|l| l.latent.is_some())
+        || crate::gpu::enabled_here()
+        || (pos0 > 0 && (state.pos != pos0 || state.host_pos != pos0))
+        || tap_layer().is_some()
+        || ["CMF_QWEN_TRACE", "CMF_QWEN_DUMP", "CMF_MOE_TRACE"].iter().any(|v| std::env::var_os(v).is_some())
+    {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    let mut times = StepTimes::default();
+    if pos0 == 0 {
+        state.reset();
+        host_spin(pool);
+    }
+    let seen = state.token_history.len();
+    ple_ahead(layers, cfg, &state.token_history, ids);
+    let (b, n) = (ids.len(), cfg.hc * cfg.hidden);
+    // the hyper state of every token, one after another
+    let mut hypers = vec![0.0f32; b * n];
+    for (&id, h) in ids.iter().zip(hypers.chunks_mut(n)) {
+        if (id as usize) < globals.embed.rows() {
+            let (first, rest) = h.split_at_mut(cfg.hidden);
+            globals.embed.row_f32(id as usize, first);
+            rest.chunks_mut(cfg.hidden).for_each(|c| c.copy_from_slice(first));
+        }
+    }
+    let inject_all = |hypers: &mut [f32], block: &[f32], w: &[f32]| {
+        for ((h, x), w) in hypers.chunks_mut(n).zip(block.chunks(cfg.hidden)).zip(w.chunks(cfg.hc)) {
+            inject(h, x, w, cfg);
+        }
+    };
+    for (li, layer) in layers.iter().enumerate() {
+        crate::gpu::set_layer(li as i64);
+        let st = &mut state.layers[li];
+        if let Some(ple) = &layer.ple
+            && std::env::var_os("CMF_QWEN_NO_PLE").is_none()
+        {
+            let t0 = std::time::Instant::now();
+            for (t, (&id, h)) in ids.iter().zip(hypers.chunks_mut(n)).enumerate() {
+                // the n-gram heads read the tokens before this one
+                state.token_history.truncate(seen);
+                state.token_history.extend_from_slice(&ids[..t]);
+                let side = ple_forward(h, id, &state.token_history, ple, cfg, st, pool);
+                h.iter_mut().zip(side).for_each(|(h, s)| *h += s);
+            }
+            times.ple += t0.elapsed();
+        }
+        let t0 = std::time::Instant::now();
+        if li == 0 {
+            times.read += layer.ask(layer.dense());
+        }
+        let (mixed, w) = hc_mix_batch(&layer.attn_hc, &hypers, b, cfg, pool);
+        times.attn_hc += t0.elapsed();
+        let t0 = std::time::Instant::now();
+        let block = match &layer.mixer {
+            Mixer::Gdn(w) => gdn_forward_batch(&mixed, b, w, &cfg.gdn, &mut st.gdn, pool),
+            Mixer::Qsa(w) => qsa_forward_batch(&mixed, b, w, cfg, &mut st.qsa, pos0, inv_freq, pool),
+        };
+        times.mixer += t0.elapsed();
+        inject_all(&mut hypers, &block, &w);
+        let t0 = std::time::Instant::now();
+        let (mixed, w) = hc_mix_batch(&layer.mlp_hc, &hypers, b, cfg, pool);
+        times.mlp_hc += t0.elapsed();
+        let t0 = std::time::Instant::now();
+        let block = moe_ffn_batch_after(&layer.moe, &mixed, b, cfg.hidden, pool, None, |picked| {
+            times.read += layer.ask(crate::moe_read::experts(&layer.moe, picked));
+            // and behind them what the next layer starts with
+            if let Some(next) = layers.get(li + 1) {
+                times.read += next.ask(next.dense());
+            }
+        });
+        times.moe += t0.elapsed();
+        inject_all(&mut hypers, &block, &w);
+    }
+    crate::gpu::set_layer(-1);
+    state.hyper.clear();
+    state.hyper.extend_from_slice(&hypers[(b - 1) * n..]);
+    host_logits(globals, layers.len(), cfg, state, pos0 + b - 1, pool, logits, want_logits);
+    state.token_history.truncate(seen);
+    state.token_history.extend_from_slice(ids);
+    state.pos = pos0 + b;
+    state.host_pos = state.pos;
+    if std::env::var_os("CMF_QWEN_PROF").is_some() {
+        eprintln!("qwen-prof prompt of {b} at {pos0} total={:.3}s {times}", t0.elapsed().as_secs_f64());
+    }
+    true
+}
+
+/// Qwen4Exp publishes hundreds of short HC/router/q8 jobs per token.
+/// On the 20-worker 4090 pod, letting workers park between them costs
+/// 3.5 tok/s; 200k bounded spins sustains 7.8-7.9. Scale with the real
+/// pool and cap it. ARM keeps the established 4k default (200k was a
+/// measured regression on Apple silicon); an explicit env always wins.
+fn host_spin(_pool: Option<&Pool>) {
+    #[cfg(target_arch = "x86_64")]
+    if std::env::var_os("CMF_POOL_SPIN").is_none()
+        && let Some(workers) = _pool
+    {
+        workers.set_spin_budget((workers.n_workers() * 10_000).clamp(30_000, 200_000));
+    }
+}
+
+/// The last token's row of the vocabulary, or an empty one when nobody asks for it.
+#[allow(clippy::too_many_arguments)]
+fn host_logits(globals: &Globals, depth: usize, cfg: &Cfg, state: &State, position: usize, pool: Option<&Pool>, logits: &mut Vec<f32>, want: bool) {
+    logits.clear();
+    if want {
+        let (hidden, _) = hc_mix(&globals.head_hc, &state.hyper, cfg, pool);
+        observe("head_in", depth, position, &hidden);
+        logits.resize(globals.lm_head.rows(), 0.0);
+        globals.lm_head.matvec(&hidden, logits, pool);
+        observe("logits", depth, position, logits);
     }
 }
 
@@ -9363,6 +9701,7 @@ impl MtpHead {
                     shared_ids: Some(shared_ids),
                     idx,
                     latent: None,
+                    ahead: None,
                 };
                 let mixer_hc = load_hc(&side, "model.mtp.hyper_connection_mixer.", false)?;
                 let enorm = f(&side, "model.mtp.enorm.weight")?;
@@ -10756,6 +11095,7 @@ mod tests {
                 shared_ids: None,
                 idx: None,
                 latent: None,
+                ahead: None,
             })
             .collect();
         let globals = Globals {
@@ -11020,9 +11360,17 @@ mod tests {
         let _gpu_env = crate::gpu::test_gpu_env("0");
         let fx = loop_stack(Some(loop_adapter(2, KvPolicy::PerLoop, 0.4)));
         assert_eq!(prefill_call_for(&fx.globals, &State::new(LOOP_LAYERS)), 1);
-        // a stock stack keeps the chunk its backend takes (one token in a build with no device path)
-        #[cfg(not(feature = "gpu"))]
-        assert_eq!(prefill_call_for(&loop_stack(None).globals, &State::new(LOOP_LAYERS)), prefill_call());
+        // a stock stack keeps the chunk its backend takes
+        let stock = if crate::gpu::enabled_here() { prefill_call() } else { host_chunk() };
+        assert_eq!(prefill_call_for(&loop_stack(None).globals, &State::new(LOOP_LAYERS)), stock);
+        let (looped, plain, state) = (&fx.globals, &loop_stack(None).globals, &State::new(LOOP_LAYERS));
+        crate::gpu::cpu_scope(|| {
+            let n = host_chunk();
+            assert_eq!(prefill_end(looped, state, 3, 100), 4);
+            assert_eq!(prefill_end(plain, state, 0, n + n / 8), n + n / 8);
+            assert_eq!(prefill_end(plain, state, 0, n + n / 2), n);
+            assert_eq!(prefill_end(plain, state, n, n + n / 2), n + n / 2);
+        });
     }
 
     #[test]
@@ -11087,6 +11435,30 @@ mod tests {
         let mut logits = Vec::new();
         crate::gpu::cpu_scope(|| forward_tokens(&fx.globals, &fx.layers, &fx.cfg, &mut state, &LOOP_IDS, 0, &fx.inv_freq, None, &mut logits, true));
         assert_eq!(loop_bits(&[logits]), by_token[LOOP_IDS.len() - 1..]);
+    }
+
+    #[test]
+    fn qwen4_host_prompt_by_layers_is_the_token_loop() {
+        // in one chunk and in two, and the token after the prompt finds the same state
+        let fx = loop_stack(None);
+        let by_token = loop_run(&fx, &mut State::new(LOOP_LAYERS), &LOOP_IDS, 0);
+        let close = |got: &[f32], want: &[f32]| {
+            assert_eq!(got.len(), want.len());
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-4), "{got:?} {want:?}");
+        };
+        let n = LOOP_IDS.len() - 1;
+        for cut in [n, 4] {
+            let mut state = State::new(LOOP_LAYERS);
+            let mut logits = Vec::new();
+            crate::gpu::cpu_scope(|| {
+                for (a, b) in [(0, cut), (cut, n)].into_iter().filter(|(a, b)| a < b) {
+                    assert!(prompt_host(&fx.globals, &fx.layers, &fx.cfg, &mut state, &LOOP_IDS[a..b], a, &fx.inv_freq, None, &mut logits, true));
+                    close(&logits, &by_token[b - 1]);
+                }
+            });
+            assert_eq!(state.token_history, LOOP_IDS[..n]);
+            close(&loop_run(&fx, &mut state, &LOOP_IDS[n..], n)[0], &by_token[n]);
+        }
     }
 
     #[test]

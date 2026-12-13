@@ -587,6 +587,14 @@ pub fn q4tp_put_code(codes: &mut [u8], g: usize, code: usize) {
     }
 }
 
+/// `2^x` of a ladder parameter. On ARM the engine takes eight rows' powers at
+/// once, the f32 nearest to each, and a libm's own f32 one is not always that
+/// (Apple's misses by a bit): through f64 both are the same.
+#[inline]
+fn rung_exp2(x: f32) -> f32 {
+    if cfg!(target_arch = "aarch64") { (x as f64).exp2() as f32 } else { x.exp2() }
+}
+
 /// Expand row `r`'s 32-rung scale ladder: `s[c] = 2^(lo + c·step)`,
 /// evaluated as one `exp2` plus 31 multiplies so that every consumer —
 /// scalar dequant, SIMD kernel, GPU shader — lands on the SAME f32 bits.
@@ -595,9 +603,9 @@ pub fn q4tp_put_code(codes: &mut [u8], g: usize, code: usize) {
 pub fn q4tp_ladder(params: &[u8], r: usize) -> [f32; 32] {
     let lo = f16_to_f32(u16::from_le_bytes([params[r * 4], params[r * 4 + 1]]));
     let st = f16_to_f32(u16::from_le_bytes([params[r * 4 + 2], params[r * 4 + 3]]));
-    let ratio = st.exp2();
+    let ratio = rung_exp2(st);
     let mut t = [0f32; 32];
-    t[0] = lo.exp2();
+    t[0] = rung_exp2(lo);
     for c in 1..32 {
         t[c] = t[c - 1] * ratio;
     }

@@ -33,7 +33,7 @@ pub fn gelu_tanh(x: f32) -> f32 {
 }
 
 pub fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + crate::attention::exp_lane(-x))
 }
 
 /// MiniMax M3's SwiGLU-OAI gated activation.

@@ -5,7 +5,50 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.44] — 2026-12-13
+
+### Performance
+- Qwen4-35B-A3B (q2tp, 26 GB) on a phone whose RAM holds a sixth of the file. iPhone 16 in the app, 6 threads, against
+  0.9.43: 2.9 instead of 1.0 tok/s, and the first token of a 38-token question after 9 s instead of 37. A prompt of 519
+  tokens takes 46 s, one of 1 054 tokens 101 s.
+  - The host reads a prompt layer by layer, 256 tokens at a time (`CMF_QWEN_HOST_CHUNK`; 1 = token by token), so a
+    layer's weights and the experts the tokens share come off the disk once a chunk.
+  - Where the file is larger than the RAM, the routed experts are asked for before they are computed, by threads of
+    their own (`moe_read`; `CMF_MOE_READ=0` leaves it to the page faults).
+  - The half-precision matrices (hyper-connections, router) stay in the mapping when no device is in use: 1.4 GB less
+    memory, and a kernel that takes a tenth of the time.
+- 2-bit weights (q2tp) on ARM: four groups of 32 a step and four prompt columns a pass. A prompt's products take the
+  integer path of the decode; they went through a scalar loop before.
+- The experts of a prompt chunk are handed to the threads one at a time.
+- The same model on Android (Snapdragon 778G, 8 GB, 4 threads, in the app): 2 tok/s instead of 0.28, and the first
+  token of a 37-token question after 7.5 s instead of 102-129.
+  - What every token reads (mixers, routers, hyper-connections, the head) moves to memory of the process's own, up to a
+    quarter of the RAM (`CMF_MOE_KEEP`, MB; 0 = none). Linux drops the pages of a file that were read longest ago, and
+    read all 2.4 GB of them again for each token.
+  - While a layer computes its experts, the disk reads the ones the next layer is likely to pick (`CMF_MOE_GUESS=0`
+    turns it off; off on iOS, where it gained nothing). Three in four are right.
+  - The rows of the n-gram tables are named to the kernel before the first layer runs.
+- Turbo files on phones and ARM servers. The same phone, in the app, against 0.9.43; the first token of a 4 096-token
+  prompt, and the speed of the answer after it:
+
+  | file | first token, s | answer, tok/s |
+  |---|---|---|
+  | SLM4ALL-v1 q4tp | 19.7 → 14.6 | 58 → 78 |
+  | SLM4ALL-v1 q8_2f | 16.8 → 14.5 | 53 → 63 |
+  | SmolLM2-360M q4tp | 35.0 → 24.0 | 30 → 40 |
+
+  iPhone 16, 6 threads: SLM4ALL-v1 q8_2f at 4 096 tokens 5.5 → 3.7 s and 172 → 222 tok/s, SmolLM2-360M q4tp at 1 024
+  tokens 2.4 → 1.7 s and 94 → 121 tok/s.
+
+  - The kept rows are read in half precision where the core counts in it (`FEAT_FP16`), instead of widened to f32 first;
+    `CMF_O1_HALF=0` keeps f32. The loss over 2 047 tokens of a book is the same to 0.001 (2.979 against 2.978).
+  - The heads of a K/V group read its rows together. Each head went over them alone, and a token waited for memory.
+  - 4-bit weights (q4tp): four groups of 32 a step for one column, two rows by four columns for a prompt, the scales of
+    eight rows at a time. One A78 core: 4.7 → 9.8 G weights/s for a token, 18.9 → 32 for a prompt.
+  - SiLU and the split of the activations to eight bits are vector loops.
+
+### Removed
+- `CMF_Q4TP_V1`, the earlier ARM kernel of q4tp prompts.
 
 ## [0.9.43] — 2026-12-13
 

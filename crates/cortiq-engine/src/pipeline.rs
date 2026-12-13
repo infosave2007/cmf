@@ -7679,11 +7679,10 @@ impl Pipeline {
             && pos < input_ids.len()
             && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
         {
-            // The device path takes several prompt tokens per layer frame;
-            // the host path runs them one by one inside the same call (a
-            // looped stack with no card walking its passes is given one).
-            let call = self.qwen4_exp.as_ref().map_or(1, |b| crate::qwen4_exp::prefill_call_for(&b.0, &b.3));
-            let end = (pos + call).min(input_ids.len());
+            // The device path takes several prompt tokens per layer frame,
+            // the host path a chunk layer by layer (a looped stack with no
+            // card walking its passes is given one token).
+            let end = self.qwen4_exp.as_ref().map_or(pos + 1, |b| crate::qwen4_exp::prefill_end(&b.0, &b.3, pos, input_ids.len()));
             let want_logits = end == input_ids.len();
             let mut lg = Vec::new();
             if let Some(b) = &mut self.qwen4_exp {
@@ -13240,8 +13239,7 @@ impl Pipeline {
         // generation's own prefill took 6.4 s.
         if task_mask.is_none() && pos == 0 && self.qwen4_exp.is_some() {
             while pos < ids.len() && !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let call = self.qwen4_exp.as_ref().map_or(1, |b| crate::qwen4_exp::prefill_call_for(&b.0, &b.3));
-                let end = (pos + call).min(ids.len());
+                let end = self.qwen4_exp.as_ref().map_or(pos + 1, |b| crate::qwen4_exp::prefill_end(&b.0, &b.3, pos, ids.len()));
                 let want = end == ids.len();
                 let mut lg = Vec::new();
                 if let Some(b) = &mut self.qwen4_exp {
@@ -25737,9 +25735,7 @@ fn tube_ffn(
                     seg.gate.matmat(xs, b, g, pool);
                     seg.up.matmat(xs, b, u, pool);
                 }
-                for i in 0..b * w {
-                    g[i] = d.act.combine(g[i], u[i]);
-                }
+                combine(d.act, &mut g[..b * w], &u[..b * w]);
             }
             acc.resize(b * hidden, 0.0);
             acc.fill(0.0);
@@ -25780,9 +25776,7 @@ pub(crate) fn expert_tubes_add(d: &DenseFfn, x: &[f32], weight: f32, out: &mut [
             if !(d.act == Act::Silu && QTensor::matvec_silu_mul(&seg.gate, &seg.up, x, g, pool)) {
                 u.resize(w, 0.0);
                 QTensor::matvec_many([&seg.gate, &seg.up], x, [g, u], pool);
-                for i in 0..w {
-                    g[i] = d.act.combine(g[i], u[i]);
-                }
+                combine(d.act, &mut g[..w], &u[..w]);
             }
             acc.resize(out.len(), 0.0);
             acc.fill(0.0);
@@ -26145,6 +26139,20 @@ fn moe_ffn_batch(
     pool: Option<&Pool>,
     allowed: Option<&[bool]>,
 ) -> Vec<f32> {
+    moe_ffn_batch_after(m, xs, b, hidden, pool, allowed, |_| {})
+}
+
+/// [`moe_ffn_batch`], with the experts the batch was routed to (ascending)
+/// shown to `routed` before the first one is computed.
+pub(crate) fn moe_ffn_batch_after(
+    m: &MoeFfn,
+    xs: &[f32],
+    b: usize,
+    hidden: usize,
+    pool: Option<&Pool>,
+    allowed: Option<&[bool]>,
+    routed: impl FnOnce(&[usize]),
+) -> Vec<f32> {
     accumulate_act(m, xs, b);
     let ne = m.experts.len();
     let mut logits = vec![0.0f32; b * ne];
@@ -26178,6 +26186,9 @@ fn moe_ffn_batch(
         }
     }
 
+    let active: Vec<usize> = (0..ne).filter(|&e| !assign[e].is_empty()).collect();
+    routed(&active);
+
     let mut out = vec![0.0f32; b * hidden];
     let cols = m.experts[0].gate_proj.cols();
     let run_expert = |d: &DenseFfn, list: &[(usize, f32)], out: &mut [f32]| {
@@ -26198,7 +26209,6 @@ fn moe_ffn_batch(
     // pure barrier cost. Invert the parallelism: workers take WHOLE
     // experts (serial math inside), then one deterministic scatter in
     // expert order — the exact accumulation order the serial loop had.
-    let active: Vec<usize> = (0..ne).filter(|&e| !assign[e].is_empty()).collect();
     if pool.is_some() && active.len() >= 8 {
         let mut panels: Vec<Vec<f32>> = vec![Vec::new(); active.len()];
         {
@@ -26234,8 +26244,18 @@ fn moe_ffn_batch(
                     }
                 }
             };
+            // One expert at a time: `run_rows` hands out 32, half a phone
+            // core's whole share of a layer's 80.
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let one_by_one = |_: usize, _: usize| loop {
+                let ai = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ai >= active_r.len() {
+                    break;
+                }
+                run(ai, ai + 1);
+            };
             match pool {
-                Some(p) => p.run_rows(active.len(), &run),
+                Some(p) => p.run(&one_by_one),
                 None => run(0, active.len()),
             }
         }
@@ -26508,20 +26528,22 @@ fn combine_pooled(act: Act, g: &mut [f32], u: &[f32], pool: Option<&Pool>) {
         Some(p) if g.len() >= 8192 => {
             let gp = crate::pool::SendMut::new(g.as_mut_ptr());
             p.run_rows(g.len(), &|start, end| {
-                for i in start..end {
-                    // SAFETY: each worker owns elements [start, end).
-                    unsafe {
-                        let v = gp.at(i);
-                        *v = act.combine(*v, u[i]);
-                    }
-                }
+                // SAFETY: each worker owns elements [start, end).
+                let g = unsafe { std::slice::from_raw_parts_mut(gp.at(start), end - start) };
+                combine(act, g, &u[start..end]);
             });
         }
-        _ => {
-            for (gv, &uv) in g.iter_mut().zip(u) {
-                *gv = act.combine(*gv, uv);
-            }
-        }
+        _ => combine(act, g, u),
+    }
+}
+
+fn combine(act: Act, g: &mut [f32], u: &[f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if act == Act::Silu {
+        return attention::silu_mul(g, u);
+    }
+    for (g, &u) in g.iter_mut().zip(u) {
+        *g = act.combine(*g, u);
     }
 }
 
@@ -27376,9 +27398,7 @@ fn dense_ffn_masked(d: &DenseFfn, x: &[f32], pool: Option<&Pool>, mask_row: &[u8
         } else {
             u.resize(inter, 0.0);
             QTensor::matvec_many([&d.gate_proj, &d.up_proj], x, [g, u], pool);
-            for i in 0..inter {
-                g[i] = d.act.combine(g[i], u[i]);
-            }
+            combine(d.act, &mut g[..inter], &u[..inter]);
         }
         zero_masked_cols(g, 1, inter, mask_row);
         let mut out = attention::take_buf(d.down_proj.rows());
@@ -29059,10 +29079,8 @@ fn ffn_forward_pair(
             [g2.as_mut_slice(), u2.as_mut_slice()],
             pool,
         );
-        for i in 0..inter {
-            g1[i] = d.act.combine(g1[i], u1[i]);
-            g2[i] = d.act.combine(g2[i], u2[i]);
-        }
+        combine(d.act, &mut g1[..inter], &u1[..inter]);
+        combine(d.act, &mut g2[..inter], &u2[..inter]);
         let mut o1 = attention::take_buf(d.down_proj.rows());
         let mut o2 = attention::take_buf(d.down_proj.rows());
         d.down_proj.matvec2(g1, g2, &mut o1, &mut o2, pool);
