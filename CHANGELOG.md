@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | SLM4ALL-v1 q8_2f | 16.8 → 14.5 | 53 → 63 |
   | SmolLM2-360M q4tp | 35.0 → 24.0 | 30 → 40 |
 
+  iPhone 16, 6 threads: SLM4ALL-v1 q8_2f at 4 096 tokens 5.5 → 3.7 s and 172 → 222 tok/s, SmolLM2-360M q4tp at 1 024
+  tokens 2.4 → 1.7 s and 94 → 121 tok/s.
+
   - The kept rows are read in half precision where the core counts in it (`FEAT_FP16`), instead of widened to f32 first;
     `CMF_O1_HALF=0` keeps f32. The loss over 2 047 tokens of a book is the same to 0.001 (2.979 against 2.978).
   - The heads of a K/V group read its rows together. Each head went over them alone, and a token waited for memory.
