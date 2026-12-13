@@ -25735,9 +25735,7 @@ fn tube_ffn(
                     seg.gate.matmat(xs, b, g, pool);
                     seg.up.matmat(xs, b, u, pool);
                 }
-                for i in 0..b * w {
-                    g[i] = d.act.combine(g[i], u[i]);
-                }
+                combine(d.act, &mut g[..b * w], &u[..b * w]);
             }
             acc.resize(b * hidden, 0.0);
             acc.fill(0.0);
@@ -25778,9 +25776,7 @@ pub(crate) fn expert_tubes_add(d: &DenseFfn, x: &[f32], weight: f32, out: &mut [
             if !(d.act == Act::Silu && QTensor::matvec_silu_mul(&seg.gate, &seg.up, x, g, pool)) {
                 u.resize(w, 0.0);
                 QTensor::matvec_many([&seg.gate, &seg.up], x, [g, u], pool);
-                for i in 0..w {
-                    g[i] = d.act.combine(g[i], u[i]);
-                }
+                combine(d.act, &mut g[..w], &u[..w]);
             }
             acc.resize(out.len(), 0.0);
             acc.fill(0.0);
@@ -26532,20 +26528,22 @@ fn combine_pooled(act: Act, g: &mut [f32], u: &[f32], pool: Option<&Pool>) {
         Some(p) if g.len() >= 8192 => {
             let gp = crate::pool::SendMut::new(g.as_mut_ptr());
             p.run_rows(g.len(), &|start, end| {
-                for i in start..end {
-                    // SAFETY: each worker owns elements [start, end).
-                    unsafe {
-                        let v = gp.at(i);
-                        *v = act.combine(*v, u[i]);
-                    }
-                }
+                // SAFETY: each worker owns elements [start, end).
+                let g = unsafe { std::slice::from_raw_parts_mut(gp.at(start), end - start) };
+                combine(act, g, &u[start..end]);
             });
         }
-        _ => {
-            for (gv, &uv) in g.iter_mut().zip(u) {
-                *gv = act.combine(*gv, uv);
-            }
-        }
+        _ => combine(act, g, u),
+    }
+}
+
+fn combine(act: Act, g: &mut [f32], u: &[f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if act == Act::Silu {
+        return attention::silu_mul(g, u);
+    }
+    for (g, &u) in g.iter_mut().zip(u) {
+        *g = act.combine(*g, u);
     }
 }
 
@@ -27400,9 +27398,7 @@ fn dense_ffn_masked(d: &DenseFfn, x: &[f32], pool: Option<&Pool>, mask_row: &[u8
         } else {
             u.resize(inter, 0.0);
             QTensor::matvec_many([&d.gate_proj, &d.up_proj], x, [g, u], pool);
-            for i in 0..inter {
-                g[i] = d.act.combine(g[i], u[i]);
-            }
+            combine(d.act, &mut g[..inter], &u[..inter]);
         }
         zero_masked_cols(g, 1, inter, mask_row);
         let mut out = attention::take_buf(d.down_proj.rows());
@@ -29083,10 +29079,8 @@ fn ffn_forward_pair(
             [g2.as_mut_slice(), u2.as_mut_slice()],
             pool,
         );
-        for i in 0..inter {
-            g1[i] = d.act.combine(g1[i], u1[i]);
-            g2[i] = d.act.combine(g2[i], u2[i]);
-        }
+        combine(d.act, &mut g1[..inter], &u1[..inter]);
+        combine(d.act, &mut g2[..inter], &u2[..inter]);
         let mut o1 = attention::take_buf(d.down_proj.rows());
         let mut o2 = attention::take_buf(d.down_proj.rows());
         d.down_proj.matvec2(g1, g2, &mut o1, &mut o2, pool);

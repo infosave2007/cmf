@@ -40,7 +40,10 @@ const RANK_ROWS: usize = 256;
 /// Queries the running mean of a kept row's attention looks back over.
 const RATE_ROWS: f32 = 2048.0;
 
-const DEN_EPS: f32 = 1e-30;
+pub(crate) const DEN_EPS: f32 = 1e-30;
+
+/// Rows a part of a single row's attention has: keys and values of one stay in a core's cache.
+const PART_ROWS: usize = 160;
 
 /// How many rows of each kind a layer keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +173,13 @@ pub struct KeptRows {
     groups: Vec<Group>,
 }
 
+/// What [`KeptRows::one_row`] writes: the weights, and every part's sums.
+#[derive(Default)]
+struct Single {
+    w: Vec<f32>,
+    o: Vec<f32>,
+}
+
 #[derive(Default)]
 struct Scratch {
     q: Vec<f32>,
@@ -181,6 +191,23 @@ struct Scratch {
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+    static SINGLE: std::cell::RefCell<Single> = std::cell::RefCell::new(Single::default());
+}
+
+/// `f` of every one of `n` tasks, each taken by whoever is free.
+fn each(pool: Option<&Pool>, n: usize, f: &(dyn Fn(usize) + Sync)) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if i >= n {
+            break;
+        }
+        f(i);
+    };
+    match pool {
+        Some(p) if n > 1 => p.run(&|_, _| run()),
+        _ => run(),
+    }
 }
 
 fn grow(x: &mut Vec<f32>, n: usize) {
@@ -189,7 +216,7 @@ fn grow(x: &mut Vec<f32>, n: usize) {
     }
 }
 
-fn row_max(row: &[f32]) -> f32 {
+pub(crate) fn row_max(row: &[f32]) -> f32 {
     let mut lanes = [f32::NEG_INFINITY; 8];
     let mut it = row.chunks_exact(8);
     for c in &mut it {
@@ -271,7 +298,18 @@ impl KeptRows {
         while at < b {
             let n = step.min(b - at);
             let (q, k, v) = (&q[at * qr..(at + n) * qr], &k[at * kr..(at + n) * kr], &v[at * kr..(at + n) * kr]);
-            let out_p = SendMut::new(out[at * qr..(at + n) * qr].as_mut_ptr());
+            let out = &mut out[at * qr..(at + n) * qr];
+            at += n;
+            if n == 1 {
+                self.one_row(q, k, v, out, pool);
+                continue;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if d % 8 == 0 && half_products() {
+                self.chunk_in_half(q, k, v, n, out, pool);
+                continue;
+            }
+            let out_p = SendMut::new(out.as_mut_ptr());
             let got_p = SendMutT::new(got.as_mut_ptr());
             let me = &*self;
             let run = |h0: usize, h1: usize| {
@@ -281,11 +319,7 @@ impl KeptRows {
                         let s = &mut *s.borrow_mut();
                         // SAFETY: head h alone writes its counts.
                         let got = unsafe { &mut *got_p.at(h) };
-                        if n == 1 {
-                            me.one_row(g, &q[h * d..(h + 1) * d], &k[g * d..(g + 1) * d], &v[g * d..(g + 1) * d], s, got);
-                        } else {
-                            me.many_rows(g, h, q, k, v, n, s, got);
-                        }
+                        me.many_rows(g, h, q, k, v, n, s, got);
                         for r in 0..n {
                             // SAFETY: head h alone writes its `d` values of every row.
                             unsafe { std::slice::from_raw_parts_mut(out_p.at(r * qr + h * d), d) }.copy_from_slice(&s.o[r * d..(r + 1) * d]);
@@ -299,36 +333,142 @@ impl KeptRows {
             }
             self.count(&got, n);
             (0..n).for_each(|r| self.take_row(&k[r * kr..(r + 1) * kr], &v[r * kr..(r + 1) * kr]));
-            at += n;
         }
     }
 
-    /// One row of one head: the stored rows are read where they lie.
-    fn one_row(&self, g: usize, q: &[f32], k: &[f32], v: &[f32], s: &mut Scratch, got: &mut Vec<f32>) {
-        let (d, scale) = (self.d, 1.0 / (self.d as f32).sqrt());
-        let segs = self.segments(g);
-        let held: usize = segs.iter().map(|(ks, _)| ks.len() / d).sum();
-        got.clear();
-        got.resize(held, 0.0);
-        let mut at = 0;
-        for (ks, _) in &segs {
-            f16_rows_dot(raw(ks), q, &mut got[at..at + ks.len() / d]);
-            at += ks.len() / d;
+    /// A chunk of `n` rows in half precision: a group's rows are laid out once for all its heads.
+    #[cfg(target_arch = "aarch64")]
+    fn chunk_in_half(&mut self, q: &[f32], k: &[f32], v: &[f32], n: usize, out: &mut [f32], pool: Option<&Pool>) {
+        use crate::half_rows::Laid;
+        thread_local! {
+            static LAID: std::cell::RefCell<Vec<Laid>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        got.iter_mut().for_each(|x| *x *= scale);
-        got.push(dot_f32(q, k) * scale);
-        let max = row_max(got);
-        let inv = 1.0 / exp_shift_sum(got, max).max(DEN_EPS);
-        got.iter_mut().for_each(|x| *x *= inv);
-        grow(&mut s.o, d);
-        let out = &mut s.o[..d];
-        out.fill(0.0);
-        axpy_f32(out, v, got.pop().expect("the row itself"));
-        let mut at = 0;
-        for (_, vs) in &segs {
-            f16_rows_add(raw(vs), &got[at..at + vs.len() / d], out);
-            at += vs.len() / d;
-        }
+        let (nkv, per_kv, d) = (self.groups.len(), self.per_kv, self.d);
+        let nh = nkv * per_kv;
+        let mut got: Vec<Vec<f32>> = vec![Vec::new(); nh];
+        LAID.with(|laid| {
+            let laid = &mut *laid.borrow_mut();
+            laid.resize_with(nkv.max(laid.len()), Laid::default);
+            let (laid_p, me) = (SendMutT::new(laid.as_mut_ptr()), &*self);
+            each(pool, nkv, &|g| {
+                let (mut nk, mut nv, mut h) = (Vec::with_capacity(n * d), Vec::with_capacity(n * d), Vec::new());
+                for r in 0..n {
+                    let at = (r * nkv + g) * d;
+                    half(&k[at..at + d], &mut h);
+                    nk.extend_from_slice(&h);
+                    half(&v[at..at + d], &mut h);
+                    nv.extend_from_slice(&h);
+                }
+                let segs = me.segments(g);
+                let rows = |k, v| <[u16]>::chunks_exact(k, d).zip(<[u16]>::chunks_exact(v, d));
+                let all: Vec<(&[u16], &[u16])> = segs.iter().flat_map(|(k, v)| rows(k, v)).chain(rows(&nk, &nv)).collect();
+                // SAFETY: group g alone is laid out here.
+                unsafe { &mut *laid_p.at(g) }.lay(&all, d);
+            });
+            let (out_p, got_p, laid) = (SendMut::new(out.as_mut_ptr()), SendMutT::new(got.as_mut_ptr()), &laid[..nkv]);
+            each(pool, nh, &|h| {
+                let mut o = vec![0f32; n * d];
+                let g = h / per_kv;
+                let held = me.segments(g).iter().map(|(k, _)| k.len() / d).sum();
+                // SAFETY: head h alone writes its counts.
+                let got = unsafe { &mut *got_p.at(h) };
+                got.resize(held, 0.0);
+                laid[g].read(held, n, d, |r| &q[(r * nh + h) * d..][..d], &mut o, got);
+                for (r, o) in o.chunks_exact(d).enumerate() {
+                    // SAFETY: head h alone writes its `d` values of every row.
+                    unsafe { std::slice::from_raw_parts_mut(out_p.at((r * nh + h) * d), d) }.copy_from_slice(o);
+                }
+            });
+        });
+        self.count(&got, n);
+        let kr = nkv * d;
+        (0..n).for_each(|r| self.take_row(&k[r * kr..(r + 1) * kr], &v[r * kr..(r + 1) * kr]));
+    }
+
+    /// One row of every head. The stored rows are read where they lie, [`PART_ROWS`] at a time and
+    /// by all the heads of a group together: more than a token's attention can compute, it waits
+    /// for memory, and a head that went over its group's rows alone read them anew. A part has its
+    /// own largest score; the parts meet once all are in.
+    fn one_row(&mut self, q: &[f32], k: &[f32], v: &[f32], out: &mut [f32], pool: Option<&Pool>) {
+        let (nkv, per, d) = (self.groups.len(), self.per_kv, self.d);
+        let scale = 1.0 / (d as f32).sqrt();
+        SINGLE.with(|s| {
+            let s = &mut *s.borrow_mut();
+            let held: Vec<usize> = (0..nkv).map(|g| self.segments(g).iter().map(|(k, _)| k.len() / d).sum()).collect();
+            let most = held.iter().copied().max().unwrap_or(0) + 1;
+            let tasks = pool.map_or(1, |p| 3 * (p.n_workers() + 1)).div_ceil(nkv);
+            let rows = PART_ROWS.min(most.div_ceil(tasks).next_multiple_of(8).max(16));
+            let parts: Vec<(usize, usize)> = (0..nkv).flat_map(|g| (0..=held[g]).step_by(rows).map(move |a| (g, a))).collect();
+            // Of head `h` of group `g`: a weight per row, the new one last.
+            let w_at = |g: usize, h: usize| (g * per + h) * most;
+            grow(&mut s.w, nkv * per * most);
+            // Of head `h` of part `i`: the sum of its values, the largest score, the sum of the weights.
+            let o_at = |i: usize, h: usize| (i * per + h) * (d + 2);
+            grow(&mut s.o, parts.len() * per * (d + 2));
+            let (w_p, o_p, me) = (SendMut::new(s.w.as_mut_ptr()), SendMut::new(s.o.as_mut_ptr()), &*self);
+            each(pool, parts.len(), &|i| {
+                let (g, a) = parts[i];
+                let b = (a + rows).min(held[g] + 1);
+                // What of `a..b` each segment has: its rows, and their place in the part.
+                let mut at = 0;
+                let mine = me.segments(g).map(|(k, v)| {
+                    let n = k.len() / d;
+                    let (lo, hi) = (a.clamp(at, at + n), b.clamp(at, at + n));
+                    let r = (&k[(lo - at) * d..(hi - at) * d], &v[(lo - at) * d..(hi - at) * d], lo.max(a) - a);
+                    at += n;
+                    r
+                });
+                let new = b == held[g] + 1;
+                // SAFETY: part `i` alone writes the weights of its rows and its own sums.
+                let w = |h: usize| unsafe { std::slice::from_raw_parts_mut(w_p.at(w_at(g, h) + a), b - a) };
+                for h in 0..per {
+                    let (q, w) = (&q[(g * per + h) * d..][..d], w(h));
+                    for (ks, _, at) in mine.iter().filter(|m| !m.0.is_empty()) {
+                        f16_rows_dot(raw(ks), q, &mut w[*at..*at + ks.len() / d]);
+                    }
+                    if new {
+                        w[b - a - 1] = dot_f32(q, &k[g * d..][..d]);
+                    }
+                }
+                for h in 0..per {
+                    let w = w(h);
+                    w.iter_mut().for_each(|x| *x *= scale);
+                    let max = row_max(w);
+                    let sum = exp_shift_sum(w, max);
+                    // SAFETY: as above.
+                    let o = unsafe { std::slice::from_raw_parts_mut(o_p.at(o_at(i, h)), d + 2) };
+                    o.fill(0.0);
+                    (o[d], o[d + 1]) = (max, sum);
+                    for (_, vs, at) in mine.iter().filter(|m| !m.0.is_empty()) {
+                        f16_rows_add(raw(vs), &w[*at..*at + vs.len() / d], &mut o[..d]);
+                    }
+                    if new {
+                        axpy_f32(&mut o[..d], &v[g * d..][..d], w[b - a - 1]);
+                    }
+                }
+            });
+            out.fill(0.0);
+            let mut got: Vec<Vec<f32>> = held.iter().map(|&n| vec![0f32; n]).collect();
+            for h in 0..per {
+                let mut first = 0;
+                for (g, got) in got.iter_mut().enumerate() {
+                    let n = parts[first..].iter().take_while(|p| p.0 == g).count();
+                    let o = |i: usize| &s.o[o_at(first + i, h)..][..d + 2];
+                    let max = (0..n).map(|i| o(i)[d]).fold(f32::NEG_INFINITY, f32::max);
+                    let inv = 1.0 / (0..n).map(|i| o(i)[d + 1] * (o(i)[d] - max).exp()).sum::<f32>().max(DEN_EPS);
+                    for i in 0..n {
+                        let by = (o(i)[d] - max).exp() * inv;
+                        axpy_f32(&mut out[(g * per + h) * d..][..d], &o(i)[..d], by);
+                        let a = parts[first + i].1;
+                        let b = (a + rows).min(got.len());
+                        axpy_f32(&mut got[a..b], &s.w[w_at(g, h) + a..w_at(g, h) + b], by);
+                    }
+                    first += n;
+                }
+            }
+            self.count(&got, 1);
+        });
+        self.take_row(k, v);
     }
 
     /// `n` rows of head `h` through two matrix products.
@@ -385,17 +525,18 @@ impl KeptRows {
         gemm(n, d, cols, 1.0, &s.s[..n * cols], &s.v[..cols * d], false, &mut s.o[..n * d]);
     }
 
-    /// The attention the last `n` queries gave goes to the rows' counts. A row in the younger half
+    /// The attention the last `n` queries gave, by head or by group, goes to the rows' counts. A row in the younger half
     /// of the window gets none: what reads it there reads it for being near.
     fn count(&mut self, got: &[Vec<f32>], n: usize) {
         if self.geo.own == 0 {
             return;
         }
+        let nkv = self.groups.len();
         let far = (self.win_len + 1).saturating_sub(self.geo.window / 2);
         let slots: Vec<usize> = (0..far).map(|i| self.slot(i)).collect();
         let keep = (1.0 - 1.0 / RATE_ROWS).powi(n as i32);
         let part = (1.0 - keep) / n as f32;
-        for (g, got) in self.groups.iter_mut().zip(got.chunks_exact(self.per_kv)) {
+        for (g, got) in self.groups.iter_mut().zip(got.chunks_exact(got.len() / nkv)) {
             g.own_rate.iter_mut().for_each(|x| *x *= keep);
             g.wait_got.iter_mut().for_each(|c| c.1 += n as f32);
             slots.iter().for_each(|&s| g.win_got[s].1 += n as f32);
@@ -522,6 +663,12 @@ impl KeptRows {
     }
 }
 
+/// Chunks go through [`crate::half_rows`]; Accelerate is faster still.
+#[cfg(target_arch = "aarch64")]
+fn half_products() -> bool {
+    crate::half_rows::on() && (!cfg!(target_os = "macos") || force_portable())
+}
+
 fn force_portable() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_FORCE_NEON_GEMM").as_deref() == Ok("1"))
@@ -564,12 +711,18 @@ mod tests {
     fn close(a: &[f32], b: &[f32], what: &str) {
         assert_eq!(a.len(), b.len(), "{what}");
         for (i, (x, y)) in a.iter().zip(b).enumerate() {
-            assert!((x - y).abs() <= 3e-3 * (1.0 + x.abs()), "{what}: value {i}: {x} against {y}");
+            // Sums in half precision are rounder (`half_rows`).
+            let near = if cfg!(target_arch = "aarch64") { 8e-3 } else { 3e-3 };
+            assert!((x - y).abs() <= near * (1.0 + x.abs()), "{what}: value {i}: {x} against {y}");
         }
     }
 
     #[test]
     fn rows_at_once_equal_rows_one_by_one() {
+        // Half precision rounds by a share of what was added up, not of what came out.
+        let near = |want: f32, got: f32, size: f32, what: &str| {
+            assert!((want - got).abs() <= 2e-3 * size + 1e-6, "{what}: {got} against {want}, {size} added up");
+        };
         for d in [8, 16, 32, 48, 64, 80, 96, 128] {
             for n in [0, 1, 3, 4, 7, 33] {
                 let (x, w, f) = (noise(d, 1), noise(n, 2), noise(n * d, 3));
@@ -579,14 +732,26 @@ mod tests {
                 f16_row_to_f32(raw(&rows), &mut wide);
                 let mut got = vec![0f32; n];
                 f16_rows_dot(raw(&rows), &x, &mut got);
-                let want: Vec<f32> = wide.chunks_exact(d).map(|r| r.iter().zip(&x).map(|(a, b)| a * b).sum()).collect();
-                close(&want, &got, &format!("{n} products of {d}"));
-                let (mut sum, mut plain) = (x.clone(), x.clone());
+                for (r, got) in wide.chunks_exact(d).zip(&got) {
+                    let sum = |f: fn(f32) -> f32| r.iter().zip(&x).map(|(a, b)| f(a * b)).sum::<f32>();
+                    near(sum(|v| v), *got, sum(f32::abs), &format!("{n} products of {d}"));
+                }
+                let (mut sum, mut plain, mut size) = (x.clone(), x.clone(), x.iter().map(|x| x.abs()).collect::<Vec<_>>());
                 f16_rows_add(raw(&rows), &w, &mut sum);
                 for (r, p) in wide.chunks_exact(d).zip(&w) {
                     plain.iter_mut().zip(r).for_each(|(o, v)| *o += p * v);
+                    size.iter_mut().zip(r).for_each(|(o, v)| *o += (p * v).abs());
                 }
-                close(&plain, &sum, &format!("the sum of {n} rows of {d}"));
+                for ((want, got), size) in plain.iter().zip(&sum).zip(&size) {
+                    near(*want, *got, *size, &format!("the sum of {n} rows of {d}"));
+                }
+                // Keys far past anything a model has: still the f32 answer.
+                let big: Vec<f32> = x.iter().map(|x| 4e4 * x.signum()).collect();
+                half(&big, &mut rows);
+                let mut got = [0f32];
+                f16_rows_dot(raw(&rows), &x, &mut got);
+                let want: f32 = big.iter().zip(&x).map(|(a, b)| a * b).sum();
+                near(want, got[0], want, "large keys");
             }
         }
     }

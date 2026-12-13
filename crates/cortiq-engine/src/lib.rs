@@ -53,6 +53,8 @@ pub use wgpu;
 pub mod imagegen;
 pub mod inference;
 mod kept_rows;
+#[cfg(target_arch = "aarch64")]
+mod half_rows;
 pub mod kv_cache;
 pub mod lfm3_audio;
 pub mod lfm3_speech;
