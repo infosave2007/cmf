@@ -809,7 +809,7 @@ fn q4t_silu_mul_fused_matches_composed() {
     let composed: Vec<f32> = gv
         .iter()
         .zip(&uv)
-        .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+        .map(|(&g, &u)| cortiq_engine::inference::silu(g) * u)
         .collect();
     assert_eq!(fused, composed, "fused q4t silu·mul ≠ composed");
     let (mut t_f, mut t_c) = (f64::MAX, f64::MAX);
