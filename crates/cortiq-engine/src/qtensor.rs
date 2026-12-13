@@ -8878,9 +8878,6 @@ fn q2tp_matvec2_mode(
     dispatch_rows(pool, rows, &run);
 }
 
-/// Batched q2tp matmat: scalar row kernel over every batch column. CPU
-/// prefill only — decode rides the graph, so plain and correct beats
-/// clever here.
 /// Test doors into the host 2-bit kernels: the stand's heap corruption
 /// pointed at down-shaped tensors, and the private fns need a way to be
 /// held to a reference without a model file around them.
@@ -8922,6 +8919,7 @@ pub fn q2tp_matmat_for_test(
     q2tp_matmat(bytes, xs_all, b, rows, cols, out, None);
 }
 
+/// Batched q2tp matmat: the rows of `q2tp_matvec`, every column at once.
 fn q2tp_matmat(
     bytes: &[u8],
     xs_all: &[f32],
