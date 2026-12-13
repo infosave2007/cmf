@@ -11360,8 +11360,7 @@ mod tests {
         let _gpu_env = crate::gpu::test_gpu_env("0");
         let fx = loop_stack(Some(loop_adapter(2, KvPolicy::PerLoop, 0.4)));
         assert_eq!(prefill_call_for(&fx.globals, &State::new(LOOP_LAYERS)), 1);
-        // a stock stack keeps the chunk its backend takes (one token in a build with no device path)
-        #[cfg(not(feature = "gpu"))]
+        // a stock stack keeps the chunk its backend takes
         let stock = if crate::gpu::enabled_here() { prefill_call() } else { host_chunk() };
         assert_eq!(prefill_call_for(&loop_stack(None).globals, &State::new(LOOP_LAYERS)), stock);
         let (looped, plain, state) = (&fx.globals, &loop_stack(None).globals, &State::new(LOOP_LAYERS));
