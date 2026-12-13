@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.43] — 2026-12-13
+
 ### Performance
 - Prompts on ARM without Accelerate (phones, ARM servers). On a Snapdragon 778G in the Android app, 4 threads, against
-  0.9.42: the first token of a 1 024-token prompt after 27.3 s instead of 57.3 s (SmolLM2-1.7B q4tp), 7.2 instead of 12.2
-  (360M q4tp), 3.1 instead of 5.2 (SLM4ALL-v1 q8_2f). Every answer is bit for bit the one of 0.9.42.
+  0.9.42: the first token of a 1 024-token prompt after 27 s instead of 57 s (SmolLM2-1.7B q4tp), 7.2 instead of 12.2
+  (360M q4tp), 3.2 instead of 5.2 (SLM4ALL-v1 q8_2f). The products of the weights hold the same bits, and the
+  greedy answers of the six models compared are the same text.
   - The columns of a prompt chunk are taken in panels that stay in the first cache (`arm_panel`), for q4tp, q8 and the
     float activations of Embryo; two q4tp rows are unpacked once for four columns.
   - The attention of a chunk packs both sides into strips for an 8×12 kernel, 256 terms of the sum at a time.

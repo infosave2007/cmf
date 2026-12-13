@@ -5153,7 +5153,9 @@ pub(crate) fn accel_gemm_enabled() -> bool {
 /// at a time, so a strip of B stays in L1 and the strips of A in L2.
 ///
 /// A cell is one chain of fmas in the order of the sum, as in the 4×8 loop
-/// this replaced, so it holds the same bits. That loop read B where it lay
+/// this replaced, so it holds the same bits; only the tail rows and columns,
+/// which that loop summed without fma, may differ in the last one. It read B
+/// where it lay
 /// and got half of what the core can do: a Cortex-A78 at 2.05 GHz (Snapdragon
 /// 778G, 16.4 billion fmas a second) ran Q·Kᵀ at 8.9 and P·V over 1 412 rows
 /// at 6.9, and the two were 44 % of a 4 096-token prompt of a 360M model.
