@@ -412,7 +412,14 @@ impl Pool {
         match std::env::var("CMF_THREADS") {
             Ok(v) => v.parse::<usize>().unwrap_or(0),
             Err(_) => match Self::big_cores() {
-                Some(big) => big,
+                // One big core is the caller's: it computes beside the
+                // workers. A worker on each left five threads on a phone's
+                // four, and every short job of a token waited for the one
+                // without a core. Snapdragon 778G, 4 -> 3 workers: decode
+                // 34 -> 58 tok/s (SLM4ALL-v1 q8_2f), 24.8 -> 36.1
+                // (SmolLM2-360M q4tp), 10.5 -> 11.2 (1.7B q4tp), the first
+                // token no later on any of them.
+                Some(big) => big.saturating_sub(1),
                 None => {
                     // The cap was 8, which left big machines idle: on a
                     // 256-core EPYC, Nanbeige 4.2 decoded at 7.4 tok/s on

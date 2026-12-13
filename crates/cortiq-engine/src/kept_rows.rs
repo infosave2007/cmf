@@ -348,9 +348,9 @@ impl KeptRows {
             s.q[r * d..(r + 1) * d].copy_from_slice(&q[r * qr + h * d..r * qr + (h + 1) * d]);
         }
         let mine = |x: &[f32], r: usize, out: &mut [f32]| out.copy_from_slice(&x[r * kr + g * d..r * kr + (g + 1) * d]);
-        // Accelerate multiplies by the rows as they are; the portable kernel wants them transposed,
-        // so they are decoded where the values go next.
-        let flat = cfg!(target_os = "macos") && !force_portable();
+        // Accelerate and the NEON kernel multiply by the rows as they are; the x86 one wants them
+        // transposed, so they are decoded where the values go next.
+        let flat = cfg!(target_arch = "aarch64") || (cfg!(target_os = "macos") && !force_portable());
         let keys = if flat { &mut s.k } else { &mut s.v };
         let mut at = 0;
         for (ks, _) in &segs {
