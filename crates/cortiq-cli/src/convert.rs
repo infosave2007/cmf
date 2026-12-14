@@ -7309,8 +7309,9 @@ fn dflash_tensor_specs(g: &cortiq_engine::dflash::Geometry) -> Vec<(String, Vec<
 }
 
 /// The geometry a DFlash 2 `config.json` declares; anything this converter
-/// and the engine's drafter do not implement is refused here.
-fn dflash_geometry(config: &serde_json::Value) -> anyhow::Result<cortiq_engine::dflash::Geometry> {
+/// and the engine's drafter do not implement is refused here. `target_layers`: the converted target's depth, for a
+/// config that does not name it.
+fn dflash_geometry(config: &serde_json::Value, target_layers: usize) -> anyhow::Result<cortiq_engine::dflash::Geometry> {
     let int = |v: &serde_json::Value, k: &str| -> anyhow::Result<usize> {
         v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: config has no integer {k}"))
     };
@@ -7325,9 +7326,9 @@ fn dflash_geometry(config: &serde_json::Value) -> anyhow::Result<cortiq_engine::
         "DFlash sidecar: only the default rotary positions are implemented"
     );
     anyhow::ensure!(config.get("hidden_act").and_then(|v| v.as_str()) == Some("silu"), "DFlash sidecar: hidden_act must be silu");
-    // The block is non-causal by design; SpecForge-trained configs
-    // (MNN-Pocket-0.3B-DFlash2) leave the key out, so only `true` is refused.
-    anyhow::ensure!(config.get("is_causal").and_then(|v| v.as_bool()) != Some(true), "DFlash sidecar: the block must be non-causal");
+    // A block's rows see each other both ways unless the config says causal (SpecForge's Qwen4 drafters do; the key
+    // is absent in MNN-Pocket-0.3B-DFlash2, whose block is not).
+    let causal = config.get("is_causal").and_then(|v| v.as_bool()) == Some(true);
     anyhow::ensure!(config.get("attention_bias").and_then(|v| v.as_bool()) != Some(true), "DFlash sidecar: attention biases are not implemented");
     let taps = d
         .get("target_layer_ids")
@@ -7376,10 +7377,15 @@ fn dflash_geometry(config: &serde_json::Value) -> anyhow::Result<cortiq_engine::
         selector_rank: int(d, "selector_rank")?,
         selector_top: int(d, "selector_top_k")?,
         taps,
-        target_layers: int(config, "num_target_layers")?,
+        // null in SpecForge's Qwen4 drafters: the converted target says it
+        target_layers: match config.get("num_target_layers") {
+            None | Some(serde_json::Value::Null) => target_layers,
+            Some(_) => int(config, "num_target_layers")?,
+        },
         window,
         windows,
         no_rope,
+        causal,
         rope_theta: rope.get("rope_theta").and_then(|v| v.as_f64()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: rope_parameters.rope_theta missing"))?,
         eps: config.get("rms_norm_eps").and_then(|v| v.as_f64()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: rms_norm_eps missing"))?,
     };
@@ -7412,11 +7418,10 @@ pub fn write_dflash_sidecar(model_dir: &Path, base_output: &Path, quant: &str) -
     let config_path = model_dir.join("config.json");
     let config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&config_path).map_err(|e| anyhow::anyhow!("DFlash sidecar: {}: {e}", config_path.display()))?)?;
-    let g = dflash_geometry(&config)?;
-
     // the target this draft was trained on: its depth, width and vocabulary,
     // and the embedding and head the draft shares with it
     let base = cortiq_core::CmfModel::open(base_output).map_err(|e| anyhow::anyhow!("DFlash sidecar: open base {}: {e}", base_output.display()))?;
+    let g = dflash_geometry(&config, base.arch().num_layers)?;
     let filename = base_output.file_name().and_then(|v| v.to_str()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: --output must be a UTF-8 base .cmf filename"))?;
     anyhow::ensure!(
         filename.ends_with(".cmf") && !filename.ends_with(".mtp.cmf") && !filename.ends_with(".dspark.cmf") && !filename.ends_with(".dflash.cmf"),
@@ -19297,6 +19302,10 @@ mod dspark_sidecar_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "convert_dflash_tests.rs"]
+mod dflash_tests;
 
 /// Native FP4: the `mxfp4` codec, the `fp4` profile and the NVFP4 decoder.
 #[cfg(test)]

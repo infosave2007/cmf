@@ -5207,6 +5207,31 @@ fn cuda_spec_round(
     let copied = !drafts.is_empty();
     let depth = state.cuda_draft;
     let t_draft0 = std::time::Instant::now();
+    // the block drafter beside the file, a whole round in one pass
+    let mut block = false;
+    if drafts.is_empty()
+        && budget > 0
+        && let Some(dev) = state.cuda.as_mut()
+        && dev.flash_len() > 0
+    {
+        let kmax = dev.flash_len().min(budget).min(tape.saturating_sub(1));
+        let (mut row, mut conf) = (vec![0f32; cfg.hidden], Vec::new());
+        if (all_ids[next_pos] as usize) < globals.embed.rows() {
+            globals.embed.row_f32(all_ids[next_pos] as usize, &mut row);
+        }
+        match dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, &mut drafts, &mut conf) {
+            Ok(true) => {
+                drafts.truncate(flash_keep(&conf));
+                block = true;
+            }
+            Ok(false) => drafts.clear(),
+            Err(e) => {
+                eprintln!("qwen4 cuda: the DFlash drafter failed ({e}); it stays off");
+                drafts.clear();
+                dev.flash_off();
+            }
+        }
+    }
     if drafts.is_empty() && budget > 0 {
         if let (Some(head), Some(dev)) = (state.mtp.as_ref(), state.cuda.as_mut()) {
             if dev.has_mtp() {
@@ -5294,7 +5319,13 @@ fn cuda_spec_round(
         if std::env::var_os("CMF_QWEN_ROUND_LOG").is_some() {
             eprintln!(
                 "qwen4 cuda: round {} k={k} a={a} draft {:.1} ms verify {:.1} ms lean={} spec {:.1} ms (queued in {:.1}) settle {:.1} ms host {:.1} ms",
-                if copied { "copy" } else { "mtp" },
+                if copied {
+                    "copy"
+                } else if block {
+                    "dflash"
+                } else {
+                    "mtp"
+                },
                 t_draft.as_secs_f64() * 1e3,
                 t_round.elapsed().as_secs_f64() * 1e3,
                 u8::from(dev.lean_was()),
@@ -5314,7 +5345,7 @@ fn cuda_spec_round(
             state.token_history.extend_from_slice(&ids[..a + 1]);
             state.pos = next_pos + a + 1;
             state.cuda = Some(dev);
-            if !copied {
+            if !copied && !block {
                 let shallow = state.mtp.as_ref().is_some_and(|h| h.shallow);
                 state.cuda_draft.note(k, a, shallow);
             }
@@ -5852,6 +5883,52 @@ fn host_fallback_or_exit(why: &str) {
     }
 }
 
+/// Whether the rounds' drafts come from the DFlash 2 sidecar beside the file (`<stem>.dflash.cmf`): it is there and
+/// `CMF_DFLASH=0` or `CMF_DFLASH_PICK=mtp` does not leave it out. The MTP head is then not loaded.
+#[cfg(feature = "cuda")]
+fn flash_beside(layers: &[Layer]) -> bool {
+    std::env::var("CMF_DFLASH").as_deref() != Ok("0")
+        && std::env::var("CMF_DFLASH_PICK").as_deref() != Ok("mtp")
+        && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
+}
+
+/// The model file the layers' experts are mapped from.
+#[cfg(feature = "cuda")]
+fn model_of(layers: &[Layer]) -> Option<Arc<CmfModel>> {
+    layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
+}
+
+/// The DFlash 2 sidecar's tensors and the target's embedding row of its mask token.
+#[cfg(feature = "cuda")]
+fn flash_parts(globals: &Globals, layers: &[Layer]) -> Option<crate::gpu_cuda::qwen4::FlashParts> {
+    if !flash_beside(layers) {
+        return None;
+    }
+    match crate::dflash::Parts::beside(&model_of(layers)?.path)? {
+        Ok(p) => {
+            let mut mask = vec![0f32; globals.embed.cols()];
+            if (p.g.mask_token as usize) < globals.embed.rows() {
+                globals.embed.row_f32(p.g.mask_token as usize, &mut mask);
+            }
+            Some((p, mask))
+        }
+        Err(e) => {
+            eprintln!("qwen4 cuda: the DFlash sidecar is left out: {e}");
+            None
+        }
+    }
+}
+
+/// How many of a block's drafts a round verifies: those whose chance to stand with all before them (the product of the
+/// selector's shares) is at least `CMF_QWEN_DFLASH_KEEP`, one at the least.
+#[cfg(feature = "cuda")]
+fn flash_keep(conf: &[f32]) -> usize {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let keep = *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.1));
+    let mut p = 1f32;
+    conf.iter().take_while(|&&c| { p *= c; p >= keep }).count().max(1).min(conf.len())
+}
+
 /// The stack's device on the CUDA card (`state.cuda`), made by the first call. Returns `false` when the CUDA
 /// path is not this stack's: another backend is selected, the path was turned off, or the card refused the stack
 /// (`state.cuda_off` then stays set). `cuda_forward` and `score_ids` both start here.
@@ -5877,6 +5954,7 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
             if globals.looped.as_ref().is_none_or(loop_drafts)
+                && !flash_beside(layers)
                 && let Some(model) = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
             {
                 state.mtp = MtpHead::load(&model, model.arch());
@@ -5894,11 +5972,12 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
             fc_h: fh,
         });
         // a card too small for the MTP head's experts beside the model runs without the head
-        let made = match crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), parts.as_ref()) {
+        let flash = flash_parts(globals, layers);
+        let made = match crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), parts.as_ref(), flash.as_ref()) {
             Err(e) if parts.is_some() && e.contains("room for") => {
                 eprintln!("qwen4 cuda: {e}; the MTP head stays off to make room");
                 state.mtp = None;
-                crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), None)
+                crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), None, flash.as_ref())
             }
             r => r,
         };

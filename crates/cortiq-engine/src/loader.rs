@@ -2815,7 +2815,8 @@ impl Pipeline {
         // full layers keep their scale in the rotation.
         fold_yarn_scale_into_qk_norms(&mut pipeline, arch.arch_name == "aion_instruct");
         // A DFlash block drafter beside the file drafts the rounds when asked to.
-        if std::env::var("CMF_DFLASH").as_deref() == Ok("1") {
+        // A Qwen4 stack takes its sidecar into its own device (`qwen4_exp::flash_parts`).
+        if std::env::var("CMF_DFLASH").as_deref() == Ok("1") && pipeline.qwen4_exp.is_none() {
             match crate::dflash::Drafter::for_target(model) {
                 Some(Ok(d)) => {
                     tracing::info!("DFlash drafter: {} layers on the trunk's layers {:?}, blocks of {}", d.g.layers, d.g.taps, d.g.block);

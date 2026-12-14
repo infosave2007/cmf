@@ -59,7 +59,7 @@ const SPARE_NEED: usize = 8;
 
 macro_rules! qfuncs {
     ($($name:ident),* $(,)?) => {
-        struct QFuncs { $($name: cs::CUfunction,)* sm: QSmall }
+        struct QFuncs { $($name: cs::CUfunction,)* sm: QSmall, fp4: bool }
         impl QFuncs {
             fn load(c: &Ctx) -> Res<Self> {
                 // CMF_QWEN_DEFS="-DQ4_GW=6 -DQ4_DW=8 ...": compile-time constants of the kernels (see the #ifndef blocks of qwen4.cu)
@@ -81,12 +81,28 @@ macro_rules! qfuncs {
                 if let Ok(v) = std::env::var("CMF_QWEN_DEFS") {
                     defs.extend(v.split_whitespace().map(str::to_string));
                 }
-                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu and qwen4_fp4.cu, in one file) from that file
+                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, qwen4_fp4.cu and qwen4_dflash.cu, in one file) from that file
                 // instead of the built-in one (kernel
                 // work without a rebuild; the launches must still match)
                 let file = std::env::var("CMF_QWEN_CU_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok());
-                let module = compile(file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_fp4.cu"))), defs, c.arch)?;
-                Ok(Self { $($name: func(module, concat!("q4_", stringify!($name)))?,)* sm: QSmall::load(module, c)? })
+                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu")));
+                // the block-scaled `mma` of the FP4 tensor cores is no part of the plain Blackwell target, only of its
+                // own one (`compute_120a`); an NVRTC that does not know that target leaves the f16 form
+                let own = (arch_num(c) == 120 && prompt_fp4() > 0).then(|| {
+                    let mut d = defs.clone();
+                    d.push("-DFP4_MMA=1".to_string());
+                    compile(src, d, Some("compute_120a"))
+                });
+                let (module, fp4) = match own {
+                    Some(Ok(m)) => (m, true),
+                    r => {
+                        if let Some(Err(e)) = r {
+                            eprintln!("qwen4 cuda: the FP4 tensor cores stay off, their kernels do not build here ({e})");
+                        }
+                        (compile(src, defs, c.arch)?, false)
+                    }
+                };
+                Ok(Self { $($name: func(module, concat!("q4_", stringify!($name)))?,)* sm: QSmall::load(module, c)?, fp4 })
             }
         }
     };
@@ -95,6 +111,7 @@ qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_out, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
+    df_tap, df_norm, df_conv, df_qk, df_ctx, df_attn, df_glu, df_walk,
 );
 unsafe impl Send for QFuncs {}
 unsafe impl Sync for QFuncs {}
@@ -412,6 +429,8 @@ macro_rules! go {
         unsafe { $c.launch($f, $grid, $block as u32, 0, kargs!($($a),*)) }?
     };
 }
+
+mod dflash;
 
 /// `CMF_QWEN_MV_INT8=1`: the small path's q8_2f matvecs on int8-quantized inputs (`q4_mvq*`, fast precision
 /// only; the vocabulary head keeps the f32 dot). Off by default: unlike the expert kernels these matvecs are not
@@ -1327,15 +1346,14 @@ fn prompt_grouped(c: &Ctx) -> bool {
 
 /// A prompt chunk's NVFP4 experts on Blackwell's FP4 tensor cores (`q4_xf_*`): the weights enter the product as the file
 /// stores them, the inputs rounded to NVFP4 in one term or in two (about 8 bits). The answer is the number of terms:
-/// `CMF_QWEN_PROMPT_FP4` = 0 (f16 inputs), 1 or 2, two by default; 0 before sm_120.
-fn prompt_fp4(c: &Ctx) -> usize {
+/// `CMF_QWEN_PROMPT_FP4` = 0 (f16 inputs), 1 or 2, two by default. Whether the card has them is `QFuncs::fp4`.
+fn prompt_fp4() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    let terms = *V.get_or_init(|| match std::env::var("CMF_QWEN_PROMPT_FP4").ok().as_deref().map(str::trim) {
+    *V.get_or_init(|| match std::env::var("CMF_QWEN_PROMPT_FP4").ok().as_deref().map(str::trim) {
         Some("0") => 0,
         Some("1") => 1,
         _ => 2,
-    });
-    if arch_num(c) >= 120 { terms } else { 0 }
+    })
 }
 
 /// Rows of a chunk from which its experts take the FP4 form: `CMF_QWEN_PROMPT_FP4_MIN`.
@@ -3786,6 +3804,9 @@ fn loop_cut_err(a: &LoopAdapter, lo: usize, hi: usize) -> String {
     )
 }
 
+/// The block drafter's sidecar and the target's embedding row of its mask token.
+pub(crate) type FlashParts = (crate::dflash::Parts, Vec<f32>);
+
 /// The device state of one sequence on one card: a run of the model's layers (all of them on a single
 /// card), and on the last card the head.
 struct Seg {
@@ -3822,6 +3843,8 @@ struct Seg {
     launch_ms: f64,
     /// The MTP draft head (`CMF_QWEN_MTP=0` leaves it out).
     mtp: Option<MtpW>,
+    /// The DFlash 2 block drafter of the sidecar beside the file (a stack on one card).
+    flash: Option<dflash::Flash>,
     /// Keep the stage rows of each chunk's last token (check mode).
     want_trace: bool,
     trace: Vec<(std::borrow::Cow<'static, str>, usize, Vec<f32>)>,
@@ -3852,7 +3875,7 @@ impl Seg {
     /// Place `layers` (a run of the model's layers, the first of them layer `l0` of the stack) on the card of
     /// `c`; with `last`, the head and the MTP head too. An `Err` leaves the model on the host path.
     #[allow(clippy::too_many_arguments)]
-    fn new(c: &'static Ctx, globals: &Globals, layers: &[Layer], l0: usize, cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>, last: bool) -> Res<Self> {
+    fn new(c: &'static Ctx, globals: &Globals, layers: &[Layer], l0: usize, cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>, flash: Option<&FlashParts>, last: bool) -> Res<Self> {
         // one user of the card at a time: the generic entry points take the same lock
         let _st = c.st.lock().unwrap();
         c.current()?;
@@ -4085,6 +4108,14 @@ impl Seg {
             },
             None => None,
         };
+        // the block drafter, where the sidecar is one this stack takes
+        let flash_w = flash.filter(|_| last && l0 == 0 && looped.is_none()).and_then(|(p, mask)| {
+            let held = b.held;
+            b.flash(p, &d, layers.len(), mask).map_err(|e| eprintln!("qwen4 cuda: the DFlash drafter stays off: {e}")).ok().or_else(|| {
+                b.held = held;
+                None
+            })
+        });
         mem[6] += b.held - h0;
         let topk = topk.max(mtp_w.as_ref().map_or(1, |m| m.lw.moe.topk));
         // the 8-bit tubes of a hot file: the descriptors the units point at
@@ -4581,6 +4612,7 @@ impl Seg {
             pending: None,
             launch_ms: 0.0,
             mtp: mtp_w,
+            flash: flash_w,
             want_trace: false,
             trace: Vec::new(),
             lat: lat_bank,
@@ -5351,6 +5383,9 @@ impl Seg {
         if let Some(t) = &mut self.teacher {
             t.moved(0);
         }
+        if let Some(f) = &mut self.flash {
+            f.forget();
+        }
         if let Some(m) = &mut self.mtp {
             m.r_pos = None;
             m.filled = 0;
@@ -5421,7 +5456,7 @@ impl Drop for Dev {
 impl Dev {
     /// Place the model on the card, or on the cards of `CMF_CUDA_DEVICES`. An `Err` leaves the model on
     /// the host path.
-    pub(crate) fn new(globals: &Globals, layers: &[Layer], cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>) -> Res<Self> {
+    pub(crate) fn new(globals: &Globals, layers: &[Layer], cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>, flash: Option<&FlashParts>) -> Res<Self> {
         let (mut ords, _) = super::spread_ords();
         ords.truncate(layers.len().max(1));
         let cut = super::layer_cut(layers.len(), ords.len());
@@ -5433,6 +5468,10 @@ impl Dev {
             let through = cut.windows(2).find(|r| r[0] < a.core().1 && a.core().0 < r[1]).map_or((0, layers.len()), |r| (r[0], r[1]));
             return Err(loop_cut_err(a, through.0, through.1));
         }
+        if flash.is_some() && ords.len() > 1 {
+            eprintln!("qwen4 cuda: the DFlash drafter stays off: it runs beside a stack on one card");
+        }
+        let flash = flash.filter(|_| ords.len() == 1);
         let mut segs: Vec<Seg> = Vec::with_capacity(ords.len());
         for (i, &o) in ords.iter().enumerate() {
             let c = super::ctx_at(o).map_err(|e| format!("qwen4 cuda: card {o}: {e}"))?;
@@ -5441,7 +5480,7 @@ impl Dev {
             // (`vram_budget`, a dense matrix's upload) then gets this one. Without it a thread the engine had
             // pinned (a server slot) was switched to its own card in the middle of another card's build, and the
             // rest of that build's buffers went there: three runs' scratch on card 0, out of memory at 30 GB.
-            segs.push(super::on_card(c, || Seg::new(c, globals, &layers[cut[i]..cut[i + 1]], cut[i], cfg, inv_freq, n_cap, if last { mtp } else { None }, last))?);
+            segs.push(super::on_card(c, || Seg::new(c, globals, &layers[cut[i]..cut[i + 1]], cut[i], cfg, inv_freq, n_cap, if last { mtp } else { None }, flash, last))?);
         }
         if segs.len() > 1 {
             let mut direct = true;
@@ -5571,6 +5610,39 @@ impl Dev {
     pub(crate) fn draft(&mut self, head: &Layer, embed: &dyn Fn(u32, &mut [f32]), tok0: u32, pos: usize, kmax: usize, recent: &[u32], out: &mut Vec<u32>) -> Res<bool> {
         let seg = self.last_mut();
         super::on_card(seg.k.c, || seg.draft(head, embed, tok0, pos, kmax, recent, out))
+    }
+
+    /// The block drafter's drafts a round, 0 without one.
+    pub(crate) fn flash_len(&self) -> usize {
+        self.last().flash.as_ref().map_or(0, |f| f.block - 1)
+    }
+
+    /// Up to `kmax` drafts of the block drafter after `anchor` (the token at `pos`, its embedding row `emb`) and each
+    /// one's share of its row's candidates. `Ok(false)`: its context does not reach `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flash_draft(&mut self, anchor: u32, emb: &[f32], pos: usize, kmax: usize, out: &mut Vec<u32>, conf: &mut Vec<f32>) -> Res<bool> {
+        let Seg { k, flash, lm, pos: at, .. } = self.last_mut();
+        let (Some(f), Some(lm)) = (flash.as_ref(), lm.as_ref()) else { return Ok(false) };
+        if *at != pos {
+            return Ok(false);
+        }
+        super::on_card(k.c, || {
+            let _st = k.c.st.lock().unwrap();
+            k.c.current()?;
+            k.flash_draft(f, lm, anchor, emb, pos, kmax, out, conf)
+        })
+    }
+
+    /// Leave the block drafter out from now on.
+    pub(crate) fn flash_off(&mut self) {
+        let seg = self.last_mut();
+        super::on_card(seg.k.c, || {
+            let _ = seg.k.c.current();
+            let _ = seg.k.c.sync();
+            // a recorded step copies the taps into the drafter's buffers
+            seg.graphs.clear();
+            seg.flash = None;
+        });
     }
 
     /// Fill every card's arena with the experts of its layers a profile ranks hottest (`ranked`:
@@ -7432,7 +7504,7 @@ impl Core {
         if d.gbits != GB_NV || !d.inter.is_multiple_of(64) || !d.h.is_multiple_of(64) || n < xf_min() {
             return 0;
         }
-        prompt_fp4(self.c)
+        if self.q.fp4 { prompt_fp4() } else { 0 }
     }
 
     /// A chunk's experts as grouped GEMMs straight from their slots (`prompt_grouped`), from the picks the
@@ -8838,7 +8910,7 @@ impl Seg {
     /// then go on with its next part.
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>) -> Res<()> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, launch_ms, lat, done_ev, logits_pin, graphs, lean_rows, teacher, sched, lp, .. } =
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, flash, launch_ms, lat, done_ev, logits_pin, graphs, lean_rows, teacher, sched, lp, .. } =
             self;
         let t_run = Instant::now();
         let k = &*k;
@@ -9045,6 +9117,9 @@ impl Seg {
             }
             if gr.go(graphs)? {
                 k.hc_mix_inj(&lw.attn, s.hyper.ptr, n, pend)?;
+                if let Some(f) = flash.as_ref() {
+                    k.flash_tap(f, li, n)?;
+                }
             }
             pend = false;
             if k.range {
@@ -9187,6 +9262,10 @@ impl Seg {
         {
             k.put_rows(s.emb.ptr, &e[..n * d.h])?;
         }
+        // the block drafter's context: a window's rows before it is known which of them stand
+        if let Some(f) = flash.as_mut() {
+            k.flash_keep(f, pos0, n)?;
+        }
         if hold {
             *pending = Some((pos0, n));
         } else {
@@ -9229,7 +9308,7 @@ impl Seg {
     /// come back. `Ok(false)`: the window is too long for a partial settle
     /// (nothing changed; run the `m` tokens again with `forward`).
     fn settle(&mut self, m: usize, logits: Option<&mut Vec<f32>>, sync: bool) -> Res<bool> {
-        let Self { k, layers: lws, head, lm, held, pending, pos, mtp, logits_pin, teacher, .. } = self;
+        let Self { k, layers: lws, head, lm, held, pending, pos, mtp, flash, logits_pin, teacher, .. } = self;
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
         let Some((pos0, n)) = pending.take() else {
@@ -9307,6 +9386,9 @@ impl Seg {
             }
         }
         *pos = pos0 + m;
+        if let Some(f) = flash.as_mut() {
+            f.stand(pos0 + m);
+        }
         // a window's rows are not dumped: the teacher's sequence has a gap from here
         if let Some(t) = teacher.as_mut() {
             t.moved(pos0);

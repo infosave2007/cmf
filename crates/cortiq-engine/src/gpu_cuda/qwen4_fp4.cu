@@ -485,7 +485,7 @@ extern "C" __global__ void q4_xf_quant(const void* __restrict__ x, u8* __restric
     }
 }
 
-#if __CUDA_ARCH__ >= 1200
+#ifdef FP4_MMA  // set by the host with the target compute_120a, the only one with the block-scaled mma
 #define XF_ST 3
 #define XF_ROW 48
 // c += A B: 16 input rows by 8 weight rows over 64 values, E2M1 codes with their UE4M3 scales.
@@ -681,7 +681,7 @@ __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int*
 XF_DN(1)
 XF_DN(2)
 #else
-// the FP4 tensor cores start at sm_120: empty before it (the host keeps the f16 form there)
+// the FP4 tensor cores belong to sm_120a: empty elsewhere (the host keeps the f16 form there)
 extern "C" __global__ void q4_xf_gu1() {}
 extern "C" __global__ void q4_xf_gu2() {}
 extern "C" __global__ void q4_xf_dn1() {}

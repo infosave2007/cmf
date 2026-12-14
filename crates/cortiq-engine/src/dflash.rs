@@ -85,6 +85,9 @@ pub struct Geometry {
     pub no_rope: Vec<usize>,
     pub rope_theta: f64,
     pub eps: f64,
+    /// A block row sees the block's rows up to its own only (SpecForge's causal drafters); without it every one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub causal: bool,
 }
 
 impl Geometry {
@@ -360,6 +363,113 @@ fn rms(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
+/// A draft layer's tensors as the sidecar holds them.
+pub(crate) struct PartLayer {
+    pub in_norm: Vec<f32>,
+    pub post_norm: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub attn_base: Vec<f32>,
+    pub mlp_base: Vec<f32>,
+    pub attn_proj: QTensor,
+    pub mlp_proj: QTensor,
+    pub q: QTensor,
+    pub k: QTensor,
+    pub v: QTensor,
+    pub o: QTensor,
+    pub gate: QTensor,
+    pub up: QTensor,
+    pub down: QTensor,
+}
+
+/// The sidecar's tensors for a target whose device runs the block inside its own passes
+/// (`gpu_cuda/qwen4/dflash.rs`): nothing is unpacked here.
+pub(crate) struct Parts {
+    pub g: Geometry,
+    pub layers: Vec<PartLayer>,
+    pub fc: QTensor,
+    pub hidden_norm: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub sel: QTensor,
+    pub inv_freq: Vec<f32>,
+    books: [usize; 2],
+    model: Arc<CmfModel>,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl Parts {
+    /// The sidecar beside `main`, when there is one.
+    pub(crate) fn beside(main: &Path) -> Option<Result<Self, String>> {
+        let path = sidecar_path(main);
+        path.exists().then(|| Self::of(Arc::new(CmfModel::open(&path).map_err(|e| format!("{}: {e}", path.display()))?)))
+    }
+
+    fn of(model: Arc<CmfModel>) -> Result<Self, String> {
+        let g = Geometry::of(&model)?;
+        let (hs, ffn, qd, kd) = (g.hidden, g.intermediate, g.heads * g.head_dim, g.kv_heads * g.head_dim);
+        let conv = 2 * g.conv_kernel * (hs / g.conv_group);
+        let layers = (0..g.layers)
+            .map(|i| {
+                let p = format!("layers.{i}");
+                let v = |n: &str, len: usize| vector(&model, &format!("{p}.{n}"), len);
+                let m = |n: &str, r: usize, c: usize| matrix(&model, &format!("{p}.{n}.weight"), r, c);
+                Ok(PartLayer {
+                    in_norm: v("input_layernorm.weight", hs)?,
+                    post_norm: v("post_attention_layernorm.weight", hs)?,
+                    q_norm: v("self_attn.q_norm.weight", g.head_dim)?,
+                    k_norm: v("self_attn.k_norm.weight", g.head_dim)?,
+                    attn_base: v("attention_conv.base_kernel", 2 * g.conv_kernel * hs)?,
+                    mlp_base: v("mlp_conv.base_kernel", 2 * g.conv_kernel * hs)?,
+                    attn_proj: m("attention_conv.kernel_projection", conv, hs)?,
+                    mlp_proj: m("mlp_conv.kernel_projection", conv, hs)?,
+                    q: m("self_attn.q_proj", qd, hs)?,
+                    k: m("self_attn.k_proj", kd, hs)?,
+                    v: m("self_attn.v_proj", kd, hs)?,
+                    o: m("self_attn.o_proj", hs, qd)?,
+                    gate: m("mlp.gate_proj", ffn, hs)?,
+                    up: m("mlp.up_proj", ffn, hs)?,
+                    down: m("mlp.down_proj", hs, ffn)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            layers,
+            fc: matrix(&model, "fc.weight", hs, g.tap_width())?,
+            hidden_norm: vector(&model, "hidden_norm.weight", hs)?,
+            norm: vector(&model, "norm.weight", hs)?,
+            sel: matrix(&model, "candidate_selector.hidden_projection.weight", g.selector_rank, hs)?,
+            inv_freq: inv_freq(&g),
+            books: [book(&model, &g, "predecessor_codebook")?, book(&model, &g, "successor_codebook")?],
+            model,
+            g,
+        })
+    }
+
+    /// The selector's codebooks, f16 `[vocab][rank]`: the rows of the token before, of the candidate.
+    pub(crate) fn pred(&self) -> &[u8] {
+        self.model.entry_bytes(&self.model.tensors[self.books[0]])
+    }
+
+    pub(crate) fn succ(&self) -> &[u8] {
+        self.model.entry_bytes(&self.model.tensors[self.books[1]])
+    }
+}
+
+/// The index of a selector codebook in the sidecar.
+fn book(model: &CmfModel, g: &Geometry, name: &str) -> Result<usize, String> {
+    let name = format!("{NAMESPACE}candidate_selector.{name}");
+    let i = model.tensor_index(&name).ok_or_else(|| format!("the sidecar has no {name}"))?;
+    let e = &model.tensors[i];
+    if e.dtype != TensorDtype::F16 || e.shape != [g.vocab, g.selector_rank] {
+        return Err(format!("{name}: {:?} {:?}, expected f16 [{}, {}]", e.dtype, e.shape, g.vocab, g.selector_rank));
+    }
+    Ok(i)
+}
+
+fn inv_freq(g: &Geometry) -> Vec<f32> {
+    (0..g.head_dim / 2).map(|i| (g.rope_theta.powf(-(2.0 * i as f64) / g.head_dim as f64)) as f32).collect()
+}
+
 impl Drafter {
     /// The drafter of `main`'s sidecar, when it has one.
     pub fn beside(main: &Path) -> Option<Result<Self, String>> {
@@ -414,16 +524,6 @@ impl Drafter {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let book = |name: &str| -> Result<usize, String> {
-            let name = format!("{NAMESPACE}candidate_selector.{name}");
-            let i = model.tensor_index(&name).ok_or_else(|| format!("the sidecar has no {name}"))?;
-            let e = &model.tensors[i];
-            if e.dtype != TensorDtype::F16 || e.shape != [g.vocab, g.selector_rank] {
-                return Err(format!("{name}: {:?} {:?}, expected f16 [{}, {}]", e.dtype, e.shape, g.vocab, g.selector_rank));
-            }
-            Ok(i)
-        };
-        let half = g.head_dim / 2;
         // a router that does not read is a sidecar without one
         let route = model
             .header
@@ -438,8 +538,8 @@ impl Drafter {
             hidden_norm: vector(&model, "hidden_norm.weight", hs)?,
             norm: vector(&model, "norm.weight", hs)?,
             sel: Small::of(matrix(&model, "candidate_selector.hidden_projection.weight", g.selector_rank, hs)?),
-            books: [book("predecessor_codebook")?, book("successor_codebook")?],
-            inv_freq: (0..half).map(|i| (g.rope_theta.powf(-(2.0 * i as f64) / g.head_dim as f64)) as f32).collect(),
+            books: [book(&model, &g, "predecessor_codebook")?, book(&model, &g, "successor_codebook")?],
+            inv_freq: inv_freq(&g),
             ctx: (0..g.layers).map(|_| Ctx { k: vec![Vec::new(); g.kv_heads], v: vec![Vec::new(); g.kv_heads], dropped: 0 }).collect(),
             first: 0,
             len: 0,
@@ -463,6 +563,11 @@ impl Drafter {
     /// first round (measured 480 ms there).
     #[cfg(feature = "gpu")]
     pub fn dev_ready(&self) -> bool {
+        // these blocks let every row see every row: a causal drafter runs on the host, or inside the Qwen4 stack's
+        // own passes (`Parts`)
+        if self.g.causal {
+            return false;
+        }
         #[cfg(feature = "cuda")]
         if crate::gpu::cuda_active() {
             return self.cuda_ready();
@@ -1050,6 +1155,9 @@ impl Drafter {
                     if window > 0 {
                         let from = (anchor_pos + i % rows + 1).saturating_sub(window);
                         row[..from.saturating_sub(lo).min(n)].fill(f32::NEG_INFINITY);
+                    }
+                    if g.causal {
+                        row[n + i % rows + 1..].fill(f32::NEG_INFINITY);
                     }
                     let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let mut sum = 0f32;
