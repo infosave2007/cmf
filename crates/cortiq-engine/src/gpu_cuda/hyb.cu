@@ -1261,6 +1261,11 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
 #pragma unroll
         for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][b][t][ln][i]);
         const size_t at = (size_t)j * jb.ystride + r;
+        // kind bit 0x4000: bf16 rows out, the next launch's first input plane
+        if (jb.kind & 0x4000) {
+            ((u16*)jb.y)[at] = f2bf(v);
+            continue;
+        }
         y[at] = res ? __fadd_rn(res[at], v) : v;
     }
 }

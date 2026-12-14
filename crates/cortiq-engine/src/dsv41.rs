@@ -507,6 +507,28 @@ impl RawFp8Rows {
         })
     }
 
+    /// Asks for the pages of `rows` together: a table of 100 GB lies on the
+    /// disk, and one read after another waits for each of them.
+    pub fn will_need(&self, rows: &[usize]) {
+        #[cfg(unix)]
+        {
+            let page = 4096usize;
+            for (idx, width) in [(self.weight_idx, self.cols), (self.scale_idx, self.cols / 32)] {
+                let b = self.model.entry_bytes(&self.model.tensors[idx]);
+                let mut at: Vec<usize> = rows.iter().map(|&r| (b.as_ptr() as usize + r.min(self.rows - 1) * width) & !(page - 1)).collect();
+                at.sort_unstable();
+                at.dedup();
+                for p in at {
+                    // SAFETY: a page of the model's mapping; the advice only
+                    // schedules a read
+                    unsafe { libc::madvise(p as *mut libc::c_void, 2 * page, libc::MADV_WILLNEED) };
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = rows;
+    }
+
     /// Decode one row into `dst`.  Invalid NaN payloads are treated as zero
     /// at the edge of the runtime: an accidental poisoned row cannot turn a
     /// token's whole hidden state into NaNs, while the converter still keeps
@@ -617,6 +639,11 @@ impl EngramHash {
 
     pub fn reset(&mut self) {
         self.history.clear();
+    }
+
+    /// Back to the sequence's first `n` tokens.
+    pub fn truncate(&mut self, n: usize) {
+        self.history.truncate(n);
     }
 
     /// Append one token and return one flattened hash column vector per
@@ -1140,6 +1167,9 @@ pub struct Dsv41State {
     /// GPTQ calibration capture (`cortiq quantize-moe`); `None` outside a
     /// capture. Survives [`Dsv41State::clear`]: [`capture_window`] owns it.
     pub moe_capture: Option<Dsv41MoeCapture>,
+    /// The sequence as a card has it (`card`); empty when the host runs it.
+    #[cfg(feature = "cuda")]
+    card: card::Seq,
 }
 
 /// What a GPTQ calibration window records at layers `lo..hi`: every
@@ -1197,6 +1227,8 @@ impl Dsv41State {
             #[cfg(feature = "gpu")]
             gpu_moe_calls: 0,
             moe_capture: None,
+            #[cfg(feature = "cuda")]
+            card: card::Seq::default(),
         }
     }
 
@@ -1232,6 +1264,8 @@ impl Dsv41State {
         if let Some(h) = &mut self.hash {
             h.reset();
         }
+        #[cfg(feature = "cuda")]
+        self.card.clear();
     }
 }
 
@@ -1962,6 +1996,12 @@ fn fp8_activation_inplace(v: &mut [f32]) {
 /// by default until a run on the released weights shows its effect. Both
 /// tails apply it: the CPU tail here, the device frame with its
 /// `fp8_act_quant32` kernel (bit-identical to `fp8_activation_inplace`).
+/// [`v41_o_fp8_enabled`] for the device stack.
+#[cfg(feature = "cuda")]
+pub(crate) fn o_fp8_enabled() -> bool {
+    v41_o_fp8_enabled()
+}
+
 fn v41_o_fp8_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_DSV41_O_FP8").is_ok_and(|value| value == "1"))
@@ -3179,6 +3219,23 @@ pub fn forward_token_masked_with_embedding(
     logits: &mut Vec<f32>,
     want_logits: bool,
 ) {
+    #[cfg(feature = "cuda")]
+    if card::forward(
+        globals,
+        layers,
+        cfg,
+        st,
+        &[token_id],
+        position,
+        |_| participates,
+        |_| embedding,
+        pool,
+        want_logits,
+        false,
+        logits,
+    ) {
+        return;
+    }
     forward_token_impl(
         globals,
         layers,
@@ -3379,6 +3436,10 @@ pub fn forward_chunk(
     pool: Option<&Pool>,
     logits: &mut Vec<f32>,
 ) {
+    #[cfg(feature = "cuda")]
+    if card::forward(globals, layers, cfg, st, ids, start, |_| true, |_| None, pool, true, false, logits) {
+        return;
+    }
     for (i, &id) in ids.iter().enumerate() {
         forward_token_masked_with_embedding(
             globals,
@@ -3413,6 +3474,23 @@ pub fn forward_chunk_masked_with_embeddings(
 ) {
     assert_eq!(ids.len(), embeddings.len());
     assert_eq!(ids.len(), participates.len());
+    #[cfg(feature = "cuda")]
+    if card::forward(
+        globals,
+        layers,
+        cfg,
+        st,
+        ids,
+        start,
+        |i| participates[i],
+        |i| embeddings[i].as_deref(),
+        pool,
+        true,
+        false,
+        logits,
+    ) {
+        return;
+    }
     for (i, &id) in ids.iter().enumerate() {
         forward_token_masked_with_embedding(
             globals,
@@ -3427,6 +3505,192 @@ pub fn forward_chunk_masked_with_embeddings(
             logits,
             i + 1 == ids.len(),
         );
+    }
+}
+
+/// Every row's logits of a fresh sequence, when a card runs the stack
+/// (`[ids][vocab]`); false leaves it to the caller token by token.
+#[allow(unused_variables)]
+pub fn forward_all(
+    globals: &Dsv41Globals,
+    layers: &[Dsv41Layer],
+    cfg: &Dsv41Cfg,
+    st: &mut Dsv41State,
+    ids: &[u32],
+    pool: Option<&Pool>,
+    logits: &mut Vec<f32>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        st.clear();
+        return card::forward(globals, layers, cfg, st, ids, 0, |_| true, |_| None, pool, true, true, logits);
+    }
+    #[cfg(not(feature = "cuda"))]
+    false
+}
+
+/// Prompt rows a call of this stack takes at best: the card's, else `host`.
+pub fn prompt_rows(host: usize) -> usize {
+    #[cfg(feature = "cuda")]
+    if crate::gpu_cuda::selected() {
+        return crate::gpu_cuda::dsv41_rows().max(host);
+    }
+    host
+}
+
+/// The stack on a card (`gpu_cuda::hyb::dsv41`): what the host keeps for it.
+#[cfg(feature = "cuda")]
+mod card {
+    use super::*;
+    use crate::gpu_cuda::{Dsv41Call, Dsv41Ran, dsv41_forward, selected};
+
+    /// The running sequence's tokens, for the card to start over with (another
+    /// sequence took it) or the host to go on from (the card gave up).
+    #[derive(Default)]
+    pub struct Seq {
+        tokens: Vec<u32>,
+        live: Vec<bool>,
+        /// Image rows' embeddings by position.
+        embeds: std::collections::BTreeMap<usize, Vec<f32>>,
+        /// The host runs this sequence.
+        host: bool,
+    }
+
+    impl Seq {
+        pub fn clear(&mut self) {
+            *self = Self::default();
+        }
+
+        fn truncate(&mut self, n: usize) {
+            self.tokens.truncate(n);
+            self.live.truncate(n);
+            self.embeds.split_off(&n);
+        }
+    }
+
+    /// The table rows of every hash in bf16, `[rows][hashes x width]`: their
+    /// pages asked for together, then read.
+    fn lookup(e: &Dsv41Engram, hashes: &[usize], pool: Option<&Pool>) -> Vec<u16> {
+        let w = e.embed.cols;
+        e.embed.will_need(hashes);
+        let mut out = vec![0u16; hashes.len() * w];
+        let at = out.as_mut_ptr() as usize;
+        let one = |i: usize, buf: &mut [f32]| {
+            e.embed.row_into(hashes[i].min(e.embed.rows.saturating_sub(1)), buf);
+            // SAFETY: row i's own cells of `out`, which outlives the loop
+            let o = unsafe { std::slice::from_raw_parts_mut((at as *mut u16).add(i * w), w) };
+            for (o, v) in o.iter_mut().zip(buf.iter()) {
+                *o = (bf16_roundtrip(*v).to_bits() >> 16) as u16;
+            }
+        };
+        match pool.filter(|_| hashes.len() >= 256) {
+            Some(p) => {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                p.run(&|_, _| {
+                    let mut buf = vec![0f32; w];
+                    loop {
+                        let i = next.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+                        if i >= hashes.len() {
+                            break;
+                        }
+                        for q in i..(i + 64).min(hashes.len()) {
+                            one(q, &mut buf);
+                        }
+                    }
+                });
+            }
+            None => {
+                let mut buf = vec![0f32; w];
+                for i in 0..hashes.len() {
+                    one(i, &mut buf);
+                }
+            }
+        }
+        out
+    }
+
+    /// Rows `from ..` of the sequence through the card.
+    #[allow(clippy::too_many_arguments)]
+    fn send(g: &Dsv41Globals, layers: &[Dsv41Layer], cfg: &Dsv41Cfg, st: &mut Dsv41State, from: usize, pool: Option<&Pool>, want: bool, all: bool, logits: &mut Vec<f32>) -> Dsv41Ran {
+        let Some(model) = layers.first().and_then(|l| l.wq_b.model_arc()) else { return Dsv41Ran::No };
+        let n = st.card.tokens.len() - from;
+        let mut embeds = vec![0f32; n * cfg.dim];
+        let mut hashes: Vec<Vec<usize>> = vec![Vec::new(); cfg.engram_layers.len()];
+        if let Some(h) = &mut st.hash {
+            h.truncate(from);
+        }
+        for (r, e) in embeds.chunks_mut(cfg.dim).enumerate() {
+            let (id, live) = (st.card.tokens[from + r], st.card.live[from + r]);
+            match st.card.embeds.get(&(from + r)) {
+                Some(v) => e.copy_from_slice(v),
+                None => g.embed.row_f32((id as usize).min(g.embed.rows().saturating_sub(1)), e),
+            }
+            if let Some(h) = &mut st.hash {
+                for (all, row) in hashes.iter_mut().zip(h.push(id, live)) {
+                    all.extend(row);
+                }
+            }
+        }
+        let engram: Vec<Vec<u16>> = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(li, l)| Some((l.engram.as_ref()?, cfg.engram_layers.iter().position(|&x| x == li)?)))
+            .map(|(e, ix)| lookup(e, &hashes[ix], pool))
+            .collect();
+        let flags: Vec<i32> = st.card.live[from..].iter().map(|&l| i32::from(!l)).collect();
+        let call = Dsv41Call { embeds: &embeds, engram: &engram, flags: &flags, pos: from };
+        dsv41_forward(st.gpu_kv_id, &model, g, layers, cfg, &call, want, all, logits)
+    }
+
+    /// `ids` from `start` on the card: the last row's logits (`all`: every
+    /// row's) when `want`. False: the host goes on from `start`, its state
+    /// brought there when the card had held the sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward<'a>(
+        g: &Dsv41Globals,
+        layers: &[Dsv41Layer],
+        cfg: &Dsv41Cfg,
+        st: &mut Dsv41State,
+        ids: &[u32],
+        start: usize,
+        live: impl Fn(usize) -> bool,
+        embed: impl Fn(usize) -> Option<&'a [f32]>,
+        pool: Option<&Pool>,
+        want: bool,
+        all: bool,
+        logits: &mut Vec<f32>,
+    ) -> bool {
+        if st.card.host || ids.is_empty() || st.moe_capture.is_some() || !selected() {
+            return false;
+        }
+        // a step back drops the tail; a gap was never on the card
+        if start > st.card.tokens.len() {
+            return false;
+        }
+        st.card.truncate(start);
+        for (i, &id) in ids.iter().enumerate() {
+            st.card.tokens.push(id);
+            st.card.live.push(live(i));
+            if let Some(e) = embed(i) {
+                st.card.embeds.insert(start + i, e.to_vec());
+            }
+        }
+        let mut ran = send(g, layers, cfg, st, start, pool, want, all, logits);
+        if ran == Dsv41Ran::Restart && !all {
+            ran = send(g, layers, cfg, st, 0, pool, want, all, logits);
+        }
+        if ran == Dsv41Ran::Yes {
+            st.pos = start + ids.len() - 1;
+            return true;
+        }
+        // the host reads what the card had, then goes on itself
+        let seq = std::mem::take(&mut st.card);
+        st.clear();
+        st.card.host = true;
+        for p in 0..start {
+            forward_token_impl(g, layers, cfg, st, seq.tokens[p], p, seq.live[p], seq.embeds.get(&p).map(Vec::as_slice), pool, logits, false);
+        }
+        false
     }
 }
 

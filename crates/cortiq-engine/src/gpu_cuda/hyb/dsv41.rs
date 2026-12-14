@@ -1,0 +1,1352 @@
+//! DeepSeek-V4.1 on CUDA, beside the hybrid arm whose matvecs, routed-expert
+//! launches and expert stream it borrows (`dsv41` has the semantics).
+//!
+//! A whole token runs on the card: the hyper-connection mixes, the shared
+//! key/value window, the compressed keys and their index, the attention, the
+//! router and the experts; the host keeps the n-gram memory's rows (two tables
+//! of ~100 GB read in the file's pages) and sends the ones a token hashes to.
+//! A one-row call is recorded once and replayed (a CUDA graph). A prompt goes
+//! up to `CMF_DSV41_ROWS` (512) rows a call: the dense weights expanded to f16
+//! and multiplied by cuBLAS, the experts' rows grouped by expert, so a call
+//! reads each expert once.
+//!
+//! Experts the card has no room for stream through card slots
+//! (`ExpertStream`): a layer's picks are read back, the missing ones come from
+//! page-locked host memory or the file, the least recently used slots giving
+//! way.
+//!
+//! Every state a later token reads is stored by position, so a sequence steps
+//! back (by less than a call's rows) by its position alone.
+
+use super::super::htod;
+use super::*;
+use crate::dsv41::{Dsv41Cfg as Cfg, Dsv41Expert, Dsv41Globals as Globals, Dsv41Layer as Layer};
+use crate::qtensor::QTensor;
+use std::sync::Mutex;
+
+const SRC: &str = include_str!("../dsv41.cu");
+/// Keys an attention tile takes (`KT` in `dsv41.cu`).
+const KT: usize = 128;
+/// Compressed rows an index block scores (`IT` in `dsv41.cu`).
+const IT: usize = 64;
+/// Rows one attention launch of a prompt call takes (its tiles' partial sums).
+const ATT_ROWS: usize = 64;
+/// Bytes of a prompt call's index keys (rows x compressed capacity x 2).
+const KEYS: usize = 256 << 20;
+/// `kind` bit of a matvec whose rows go out as the next one's bf16 plane.
+const PLANE_OUT: i32 = 0x4000;
+
+/// Rows of a prompt call (`CMF_DSV41_ROWS`, default 512; 16 turns the prompt
+/// path off).
+pub(in crate::gpu_cuda) fn bmax() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CMF_DSV41_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).map_or(512, |n| n.clamp(NMAX, 1024)))
+}
+
+/// The positions the card keeps caches for (`CMF_DSV41_CTX`, else
+/// `CMF_MAX_SEQ`, default 32768).
+fn context() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        ["CMF_DSV41_CTX", "CMF_MAX_SEQ"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok()?.trim().parse::<usize>().ok())
+            .map_or(32768, |n| n.clamp(1024, 1 << 20))
+            .next_multiple_of(1024)
+    })
+}
+
+struct Fx {
+    input: cs::CUfunction,
+    fold: cs::CUfunction,
+    out: cs::CUfunction,
+    fmv: cs::CUfunction,
+    qkv: cs::CUfunction,
+    comp: cs::CUfunction,
+    iscore: cs::CUfunction,
+    isel: cs::CUfunction,
+    cand: cs::CUfunction,
+    attn: cs::CUfunction,
+    merge: cs::CUfunction,
+    route1: cs::CUfunction,
+    topk: cs::CUfunction,
+    engram: cs::CUfunction,
+    h16: cs::CUfunction,
+}
+
+struct EngD {
+    wkv: Arc<DevMat>,
+    /// The projection, `NMAX` rows of a call a set.
+    sets: Vec<MmaSet>,
+    qw: Buf,
+    kw: Buf,
+    /// The call's looked-up rows (bf16: the first plane), and a second plane of zeros.
+    rows: [Buf; 2],
+}
+
+struct IdxD {
+    wq: Arc<DevMat>,
+    wp: Buf,
+}
+
+struct CompD {
+    wkv: Buf,
+    wgate: Option<Buf>,
+    norm: Buf,
+    wk: Option<Buf>,
+    kn: Option<Buf>,
+    /// The raw rows' rings (key, gate) of a pooling compressor.
+    rk: Buf,
+    rg: Buf,
+}
+
+struct LayerD {
+    ratio: usize,
+    /// The KV source this layer reads (its slot), when it reads one.
+    src: Option<usize>,
+    attn_norm: Buf,
+    ffn_norm: Buf,
+    q_norm: Buf,
+    kv_norm: Buf,
+    sink: Buf,
+    hc: [Buf; 2],
+    hc_sb: [Buf; 2],
+    wq_a: Arc<DevMat>,
+    wkv: Arc<DevMat>,
+    wq_b: Arc<DevMat>,
+    wo_b: Arc<DevMat>,
+    /// `wo_a`'s groups: views of one matrix, each over its own heads' rows.
+    groups: Vec<DevMat>,
+    set_a: MmaSet,
+    set_b: MmaSet,
+    set_oa: MmaSet,
+    set_ob: MmaSet,
+    ring: Buf,
+    comp: Option<CompD>,
+    idx: Option<IdxD>,
+    eng: Option<EngD>,
+    router: Buf,
+    bias: Buf,
+    /// Gate/up and down jobs by expert, the shared expert behind the routed ones.
+    gu_t: Buf,
+    dn_t: Buf,
+    /// One codec for every job of a table: the one-codec kernels' index.
+    kd: (Option<usize>, Option<usize>),
+    _mats: Vec<Arc<DevMat>>,
+}
+
+/// A KV source's caches: the compressed keys and the index keys by row.
+struct SrcD {
+    ck: Buf,
+    ik: Buf,
+    cap: usize,
+}
+
+/// The buffers only a prompt call uses.
+struct Big {
+    x16: Buf,
+    q16: Buf,
+    o16: Buf,
+    m16: Buf,
+    mid: Buf,
+    wd: Buf,
+    wd_elems: usize,
+}
+
+struct Dev {
+    fx: Fx,
+    hfx: Arc<HFuncs>,
+    layers: Vec<LayerD>,
+    srcs: Vec<SrcD>,
+    rows: usize,
+    ctx: usize,
+    ringlen: usize,
+    big: Option<Big>,
+    stream: Option<ExpertStream>,
+    /// Positions of the running sequence the caches hold.
+    end: usize,
+    invf_w: Buf,
+    invf_c: Buf,
+    h: Buf,
+    /// The coefficients of the attention half and of the experts' half.
+    coef: [Buf; 2],
+    first: Buf,
+    x: Buf,
+    p: [Buf; 2],
+    dots: Buf,
+    cnt: Buf,
+    yqa: Buf,
+    ykv: Buf,
+    q: [Buf; 2],
+    yq: Buf,
+    yck: Buf,
+    ycg: Buf,
+    yiq: Buf,
+    yiw: Buf,
+    keys: Buf,
+    key_rows: usize,
+    topk: Buf,
+    tcnt: Buf,
+    cand: Option<Buf>,
+    part: Buf,
+    po: [Buf; 2],
+    mp: [Buf; 2],
+    ya: Buf,
+    logits_e: Buf,
+    rcnt: Buf,
+    wsel: Buf,
+    gu_a: Buf,
+    dn_a: Buf,
+    qq: [Buf; 2],
+    dns: Buf,
+    pidx: Buf,
+    pwt: Buf,
+    pos: Buf,
+    srow: Buf,
+    xg: [Buf; 2],
+    ys: Buf,
+    y: Buf,
+    eng_y: Option<Buf>,
+    norm: Buf,
+    vocab: usize,
+    head_set: MmaSet,
+    pf: [Buf; 2],
+    logits: Buf,
+    cr: Buf,
+    flag: Buf,
+    e: usize,
+    k: usize,
+    inter: usize,
+    /// One-row calls, recorded: without and with the head.
+    graphs: [Option<GraphRec>; 2],
+}
+unsafe impl Send for Dev {}
+
+/// (model, sequence, the stack on the card)
+static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
+static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+const STAGES: [&str; 12] = ["engram", "mixes in", "q/kv", "compress", "index", "attention", "out proj", "streams", "router", "stream fix", "gate/up", "down"];
+static STAGE_NS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+static PROF_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn prof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_DSV41_PROF").as_deref() == Ok("1"))
+}
+
+/// Closes stage `i` when profiling: syncs and adds its time.
+fn st(c: &Ctx, i: usize, t: &mut std::time::Instant) -> Res<()> {
+    if prof() {
+        c.sync()?;
+        STAGE_NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        *t = std::time::Instant::now();
+    }
+    Ok(())
+}
+
+/// The stage table of the calls since the last one (`CMF_DSV41_PROF=1`).
+fn prof_report(calls: &str, rows: u64) {
+    let row: Vec<String> = STAGES.iter().zip(&STAGE_NS).map(|(n, v)| format!("{n} {:.2}", v.swap(0, Ordering::Relaxed) as f64 / 1e6)).collect();
+    tracing::info!("deepseek_v41 CUDA {calls}, {rows} rows, ms: {}", row.join(", "));
+}
+
+/// The matrix of the file behind `t`, when the arm has tiles for its codec.
+fn gw_of(t: &QTensor) -> Option<(Arc<CmfModel>, GraphW<'static>)> {
+    use cortiq_core::TensorDtype as D;
+    let idx = t.model_idx()?;
+    let model = t.model_arc()?;
+    let dtype = model.tensors.get(idx)?.dtype;
+    if !matches!(dtype, D::Q4TiledP | D::Q2TiledP | D::Q8_2f | D::Q8Row | D::Q4Tiled) || t.cols() % 32 != 0 {
+        return None;
+    }
+    let kind = if matches!(dtype, D::Q8_2f | D::Q8Row) { 7 } else { 6 };
+    Some((model, GraphW { idx, kind, row_scale: &[], data: &[], prism: crate::gpu::GraphPrismOp::None, affine: false }))
+}
+
+fn f32b(v: &[f32]) -> Res<Buf> {
+    Buf::from_slice(v)
+}
+
+/// Every row of a matrix as f32 on the card.
+fn rows_f32(t: &QTensor) -> Res<Buf> {
+    let (r, n) = (t.rows(), t.cols());
+    let mut v = vec![0f32; r * n];
+    for (i, o) in v.chunks_mut(n).enumerate() {
+        t.row_f32(i, o);
+    }
+    f32b(&v)
+}
+
+fn tiles(c: &Ctx, st: &mut State, t: &QTensor) -> Res<Arc<DevMat>> {
+    let (model, gw) = gw_of(t).ok_or("a dense weight outside the arm's codecs")?;
+    hmat(c, st, &model, &gw, t.rows(), t.cols())
+}
+
+/// A tile matrix's rows `r0 .. r0 + rows` (r0 a multiple of 16) as a matrix.
+fn sub_rows(m: &DevMat, r0: usize, rows: usize) -> Res<DevMat> {
+    let (t, gpr) = (r0 / 16, m.cols / 32);
+    let at = |b: &Buf, off: usize| Buf { ptr: b.ptr + off as u64, bytes: b.bytes.saturating_sub(off), owned: false, slab: None };
+    // bytes a tile group of the body, then of the two side planes' rows
+    let (w, a0, a1) = match m.kind {
+        6 => (256, t * gpr * 16, r0 * 8),
+        1 => (128, t * gpr * 16, r0 * 8),
+        10 => (256, t * gpr * 32, 0),
+        k => return Err(format!("a grouped projection of tile kind {k}")),
+    };
+    Ok(DevMat { kind: m.kind, rows, cols: m.cols, w: Arc::new(at(&m.w, t * gpr * w)), aux0: m.aux0.as_ref().map(|b| at(b, a0)), aux1: m.aux1.as_ref().map(|b| at(b, a1)), held: 0 })
+}
+
+/// `y[r] = W x[r]` for a small f32 matrix: a launch for a few rows, cuBLAS past that.
+#[allow(clippy::too_many_arguments)]
+unsafe fn fmv(c: &Ctx, f: &Fx, w: u64, rows: usize, cols: usize, x: u64, y: u64, n: usize) -> Res<()> {
+    unsafe {
+        if n > NMAX {
+            return c.gemm(true, false, rows, n, cols, 1.0, w, cols, x, cols, 0.0, y, rows, Gemm::F32);
+        }
+        let (r_i, c_i) = (rows as i32, cols as i32);
+        c.launch(f.fmv, (rows.div_ceil(8) as u32, n as u32), 256, 0, kargs!(w, r_i, c_i, x, c_i, y, r_i))
+    }
+}
+
+/// `y [n][ldy] = W x` for a prompt call's rows (`x` f16 `[n][ldx]`): the
+/// weight's tiles expanded to f16, a band at a time, and cuBLAS.
+#[allow(clippy::too_many_arguments)]
+unsafe fn wmul(c: &Ctx, fx: &HFuncs, b: &Big, m: &DevMat, x: u64, ldx: usize, y: u64, ldy: usize, n: usize) -> Res<()> {
+    let (rows_i, cols_i, wd) = (m.rows as i32, m.cols as i32, b.wd.ptr);
+    let ntile = m.rows.div_ceil(16);
+    let band = (b.wd_elems / m.cols / 16).max(1);
+    let mut t0 = 0usize;
+    unsafe {
+        while t0 < ntile {
+            let nt = band.min(ntile - t0);
+            let (r0, nr) = (t0 * 16, (nt * 16).min(m.rows - t0 * 16));
+            let threads = (nt * (m.cols / 32) * 32) as u64;
+            let (t0_i, nt_i) = (t0 as i32, nt as i32);
+            if m.kind == 5 {
+                let dual_i = 0i32;
+                c.launch(fx.expand_i8, (threads.div_ceil(256) as u32, 1), 256, 0, kargs!(m.w.ptr, m.aux1(), m.aux0(), wd, rows_i, cols_i, t0_i, nt_i, dual_i))?;
+            } else {
+                c.launch(fx.expand_pr, (threads.div_ceil(256) as u32, 1), 256, 0, kargs!(m.w.ptr, m.aux0(), m.aux1(), wd, rows_i, cols_i, t0_i, nt_i))?;
+            }
+            c.gemm(true, false, nr, n, m.cols, 1.0, wd, m.cols, x, ldx, 0.0, y + (r0 * 4) as u64, ldy, Gemm::Half)?;
+            t0 += nt;
+        }
+    }
+    Ok(())
+}
+
+fn job(m: &DevMat, rows: usize, kind: i32, lim: f32) -> HyJob {
+    HyJob { w: m.w.ptr, aux0: m.aux0(), aux1: m.aux1(), rows: rows as i32, kind, lim, ..job_zero() }
+}
+
+/// The card bytes of one matrix (0: not a tile matrix).
+fn tile_bytes(t: &QTensor, rows: usize) -> usize {
+    gw_of(t).map_or(0, |(m, g)| card_bytes(&m, g.idx, rows, t.cols()))
+}
+
+/// The card bytes of one expert's slot: the gate/up pair and the down tiles.
+fn expert_bytes(x: &Dsv41Expert, inter: usize, dim: usize) -> usize {
+    tile_bytes(&x.w1, 2 * inter) + tile_bytes(&x.w2, dim) + 512
+}
+
+/// The stack fits the arm: its geometry and the codecs of its matrices.
+fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
+    let geom = cfg.hc_mult == 4
+        && cfg.dim % 64 == 0
+        && cfg.head_dim % 64 == 0
+        && cfg.head_dim <= 512
+        && cfg.rope_head_dim <= cfg.head_dim
+        && cfg.index_head_dim % 32 == 0
+        && cfg.index_head_dim <= 256
+        && cfg.index_heads <= 32
+        && cfg.q_lora_rank % 32 == 0
+        && cfg.moe_inter % 32 == 0
+        && cfg.o_lora_rank % 16 == 0
+        && (cfg.o_groups * cfg.o_lora_rank) % 32 == 0
+        && cfg.n_routed_experts <= 1023
+        && (1..=31).contains(&cfg.top_k);
+    if !geom {
+        return Err("a geometry outside the arm's".into());
+    }
+    let tiled = |t: &QTensor, what: &str| if gw_of(t).is_some() { Ok(()) } else { Err(format!("{what} is not in a codec with tiles")) };
+    tiled(&g.head, "the head")?;
+    for (li, l) in layers.iter().enumerate() {
+        for (t, what) in [(&l.wq_a, "wq_a"), (&l.wkv, "wkv"), (&l.wq_b, "wq_b"), (&l.wo_a, "wo_a"), (&l.wo_b, "wo_b")] {
+            tiled(t, &format!("layer {li} {what}"))?;
+        }
+        if let Some(i) = &l.indexer {
+            tiled(&i.wq_b, &format!("layer {li} indexer.wq_b"))?;
+        }
+        if let Some(e) = &l.engram {
+            tiled(&e.wkv, &format!("layer {li} engram.wkv"))?;
+        }
+        for x in l.experts.iter().chain(std::iter::once(&l.shared)) {
+            for t in [&x.w1, &x.w2, &x.w3] {
+                tiled(t, &format!("layer {li}: an expert"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn funcs(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
+    let module = compile(
+        SRC,
+        vec![
+            format!("-DH={}", cfg.dim),
+            format!("-DNS={}", cfg.hc_mult),
+            format!("-DNH={}", cfg.n_heads),
+            format!("-DHD={}", cfg.head_dim),
+            format!("-DRD={}", cfg.rope_head_dim),
+            format!("-DNI={}", cfg.index_heads),
+            format!("-DID={}", cfg.index_head_dim),
+            format!("-DQL={}", cfg.q_lora_rank),
+            "-std=c++17".into(),
+        ],
+        c.arch,
+    )?;
+    Ok(Fx {
+        input: func(module, "hy_d4_in")?,
+        fold: func(module, "hy_d4_fold")?,
+        out: func(module, "hy_d4_out")?,
+        fmv: func(module, "hy_d4_fmv")?,
+        qkv: func(module, "hy_d4_qkv")?,
+        comp: func(module, "hy_d4_comp")?,
+        iscore: func(module, "hy_d4_iscore")?,
+        isel: func(module, "hy_d4_isel")?,
+        cand: func(module, "hy_d4_cand")?,
+        attn: func(module, "hy_d4_attn")?,
+        merge: func(module, "hy_d4_merge")?,
+        route1: func(module, "hy_d4_route1")?,
+        topk: func(module, "hy_d4_topk")?,
+        engram: func(module, "hy_d4_engram")?,
+        h16: func(module, "hy_d4_h16")?,
+    })
+}
+
+/// What the stack takes beside its experts, for calls of `rows` rows.
+struct Plan {
+    dense: usize,
+    caches: usize,
+    spare: usize,
+}
+
+impl Plan {
+    fn new(g: &Globals, layers: &[Layer], cfg: &Cfg, ctx: usize, rows: usize) -> Self {
+        let nm = (2 + cfg.hc_mult) * cfg.hc_mult;
+        let whole = |t: &QTensor| tile_bytes(t, t.rows());
+        let dense = layers
+            .iter()
+            .map(|l| {
+                [&l.wq_a, &l.wkv, &l.wq_b, &l.wo_a, &l.wo_b].into_iter().map(whole).sum::<usize>()
+                    + l.indexer.as_ref().map_or(0, |i| whole(&i.wq_b))
+                    + l.engram.as_ref().map_or(0, |e| whole(&e.wkv))
+                    + l.compressor.as_ref().map_or(0, |_| 2 * cfg.head_dim * cfg.dim * 4)
+                    + expert_bytes(&l.shared, cfg.moe_inter, cfg.dim)
+                    + 2 * nm * cfg.hc_mult * cfg.dim * 4
+                    + l.gate.rows() * cfg.dim * 4
+                    + (256 << 10)
+            })
+            .sum::<usize>()
+            + whole(&g.head);
+        // a window ring a layer, the compressed and the index keys a source
+        let caches = layers.len() * (cfg.window + rows) * cfg.head_dim * 2 + cfg.kv_sources.iter().map(|&s| ctx / cfg.ratio(s).max(1) * (cfg.head_dim + cfg.index_head_dim) * 2).sum::<usize>();
+        let spare = std::env::var("CMF_HYB_RESERVE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(1 << 30, |mb| mb << 20);
+        Self { dense: dense + dense / 64, caches, spare }
+    }
+
+    /// The buffers of calls of `r` rows.
+    fn call(cfg: &Cfg, ctx: usize, r: usize) -> usize {
+        let (dim, hd, qs) = (cfg.dim, cfg.head_dim, cfg.n_heads * cfg.head_dim);
+        let mid = cfg.o_groups * cfg.o_lora_rank;
+        let nk = r.max(NMAX) * (cfg.top_k + 1);
+        r * (cfg.hc_mult * dim * 4 + dim * 24 + qs * 12 + mid * 10 + (cfg.q_lora_rank + 2 * hd) * 8 + cfg.index_heads * cfg.index_head_dim * 4 + cfg.n_routed_experts * 4 + cfg.index_topk * 4)
+            + r * (cfg.hc_mult + 1) * dim * 4
+            + nk * (dim * 8 + cfg.moe_inter * 4)
+            + KEYS.min(r * ctx * 2)
+            + ATT_ROWS.min(r) * cfg.n_heads * (cfg.window.div_ceil(KT) + cfg.index_topk.div_ceil(KT)) * (hd + 2) * 4
+            + if r > NMAX { wd_bytes_cap() } else { 0 }
+    }
+
+    fn beside(&self, cfg: &Cfg, ctx: usize, r: usize) -> usize {
+        self.dense + self.caches + self.spare + Self::call(cfg, ctx, r)
+    }
+}
+
+fn wd_bytes_cap() -> usize {
+    wd_cap().max(128 << 20)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
+    use cortiq_core::TensorDtype as D;
+    let t0 = std::time::Instant::now();
+    admits(g, layers, cfg)?;
+    let slabs = super::super::SlabScope::enter();
+    let hfx = match st.hyb.funcs.values().next() {
+        Some(f) => f.clone(),
+        None => {
+            let f = Arc::new(load_funcs(c, 1, 128)?);
+            st.hyb.funcs.insert((1, 128), f.clone());
+            f
+        }
+    };
+    let fx = funcs(c, cfg)?;
+    let f4 = |n: usize| Buf::new(n * 4);
+    let h2 = |n: usize| Buf::new(n * 2 + 64);
+    let zeroed = |bytes: usize| -> Res<Buf> {
+        let b = Buf::new(bytes + 64)?;
+        unsafe { cu::memset_d8_async(b.ptr, 0, b.bytes, c.stream).map_err(derr)? };
+        Ok(b)
+    };
+    let (dim, nh, hd, ql, ns) = (cfg.dim, cfg.n_heads, cfg.head_dim, cfg.q_lora_rank, cfg.hc_mult);
+    let (ni, id, qs) = (cfg.index_heads, cfg.index_head_dim, nh * hd);
+    let (og, ol) = (cfg.o_groups, cfg.o_lora_rank);
+    let mid = og * ol;
+    let (e, k, inter) = (cfg.n_routed_experts, cfg.top_k, cfg.moe_inter);
+    let nm = (2 + ns) * ns;
+    let ctx = context();
+
+    // the prompt path expands every dense weight to f16
+    let wide = |t: &QTensor| gw_of(t).is_some_and(|(m, g)| matches!(m.tensors[g.idx].dtype, D::Q4TiledP | D::Q8_2f | D::Q8Row));
+    let big_on = bmax() > NMAX
+        && prec().0 == Gemm::Half
+        && layers.iter().all(|l| [&l.wq_a, &l.wkv, &l.wq_b, &l.wo_a, &l.wo_b].into_iter().all(wide) && l.indexer.as_ref().is_none_or(|i| wide(&i.wq_b)));
+
+    // what the weights take, and whether the experts all stay on the card
+    let slot = layers.iter().flat_map(|l| &l.experts).map(|x| expert_bytes(x, inter, dim)).max().unwrap_or(0).next_multiple_of(1 << 16);
+    let need_exp: usize = layers.iter().flat_map(|l| &l.experts).map(|x| expert_bytes(x, inter, dim)).sum();
+    let mut rows = if big_on { bmax() } else { NMAX };
+    let plan = Plan::new(g, layers, cfg, ctx, rows);
+    let free = super::super::card_free();
+    let all = need_exp + need_exp / 256;
+    let streamed = std::env::var("CMF_DSV41_STREAM").as_deref() == Ok("1") || plan.beside(cfg, ctx, rows.min(128)) + all > free;
+    if !streamed {
+        while rows > NMAX && plan.beside(cfg, ctx, rows) + all > free {
+            rows = (rows / 2).max(NMAX);
+        }
+    } else {
+        // a call's picks of a layer stand on the card at once
+        loop {
+            let slots = free.saturating_sub(plan.beside(cfg, ctx, rows)) / slot.max(1);
+            if slots >= 2 * e.min(rows * k).max(k) + 16 {
+                break;
+            }
+            if rows <= NMAX {
+                // NMAX rows pick at most e or 16 k experts of a layer
+                if slots < e.min(NMAX * k) + 2 {
+                    return Err(format!(
+                        "{:.1} GB of dense weights, caches and buffers leave room for {slots} experts of {} MB on the card (CMF_DSV41_CTX, CMF_HYB_RESERVE_MB)",
+                        plan.beside(cfg, ctx, rows) as f64 / 1e9,
+                        slot >> 20
+                    ));
+                }
+                break;
+            }
+            rows = (rows / 2).max(NMAX);
+        }
+    }
+    let small = rows.min(NMAX);
+    let nk = rows.max(NMAX) * (k + 1);
+    let jmax = e + 1 + nk.div_ceil(64) + 1;
+    let hj = std::mem::size_of::<HyJob>();
+    let ringlen = cfg.window + rows;
+
+    // the call's buffers the layers' jobs name
+    let (yqa, ykv, yq) = (f4(rows * ql)?, f4(rows * hd)?, f4(rows * qs)?);
+    let yiq = f4(rows * ni * id)?;
+    let po = [zeroed(small * qs * 2)?, zeroed(small * qs * 2)?];
+    let mp = [zeroed(small * mid * 2)?, zeroed(small * mid * 2)?];
+    let ya = f4(rows * dim)?;
+    let eng_y = if layers.iter().any(|l| l.engram.is_some()) { Some(f4(rows * (ns + 1) * dim)?) } else { None };
+
+    let mut srcs = Vec::with_capacity(cfg.kv_sources.len());
+    for &s in &cfg.kv_sources {
+        let cap = (ctx / cfg.ratio(s).max(1)).next_multiple_of(IT);
+        let d = SrcD { ck: h2(cap * hd)?, ik: h2(cap * id)?, cap };
+        c.kv_bytes.fetch_add((d.ck.bytes + d.ik.bytes) as u64, Ordering::Relaxed);
+        srcs.push(d);
+    }
+    let max_cap = srcs.iter().map(|s| s.cap).max().unwrap_or(IT);
+    let key_rows = (KEYS / (max_cap * 2)).clamp(1, rows);
+
+    let lim = cfg.swiglu_limit.max(0.0);
+    let mut dl: Vec<LayerD> = Vec::with_capacity(layers.len());
+    let mut stream_layers: Vec<StreamLayer> = Vec::new();
+    for (li, l) in layers.iter().enumerate() {
+        let (wq_a, wkv, wq_b) = (tiles(c, st, &l.wq_a)?, tiles(c, st, &l.wkv)?, tiles(c, st, &l.wq_b)?);
+        let (wo_a, wo_b) = (tiles(c, st, &l.wo_a)?, tiles(c, st, &l.wo_b)?);
+        if wo_a.rows != mid || wo_a.cols * og != qs || wo_b.cols != mid || wq_b.rows != qs || wkv.rows != hd {
+            return Err(format!("layer {li}: attention projections outside the geometry"));
+        }
+        let ratio = cfg.ratio(li);
+        let src = if ratio > 0 {
+            let s = cfg.kv_source(li).and_then(|s| cfg.kv_sources.iter().position(|&x| x == s));
+            Some(s.ok_or_else(|| format!("layer {li}: no KV source"))?)
+        } else {
+            None
+        };
+        let idx = match &l.indexer {
+            Some(ix) => Some(IdxD { wq: tiles(c, st, &ix.wq_b)?, wp: rows_f32(&ix.weights_proj)? }),
+            None => None,
+        };
+        let opt = |t: Option<&QTensor>| t.map(rows_f32).transpose();
+        let comp = match &l.compressor {
+            Some(cp) => {
+                let raw = if cp.ratio > 1 { (rows + 8) * hd } else { 1 };
+                Some(CompD {
+                    wkv: rows_f32(&cp.wkv)?,
+                    wgate: opt(cp.wgate.as_ref())?,
+                    norm: f32b(&cp.norm)?,
+                    wk: opt(l.indexer.as_ref().and_then(|i| i.wk.as_ref()))?,
+                    kn: l.indexer.as_ref().and_then(|i| i.k_norm.as_ref()).map(|v| f32b(v)).transpose()?,
+                    rk: f4(raw)?,
+                    rg: f4(raw)?,
+                })
+            }
+            None => None,
+        };
+        let eng = match (&l.engram, &eng_y) {
+            (Some(en), Some(y)) => {
+                let wkv = tiles(c, st, &en.wkv)?;
+                let cols = wkv.cols;
+                if wkv.rows != (ns + 1) * dim || en.q_weight.len() != ns * dim || en.k_weight.len() != ns * dim {
+                    return Err(format!("layer {li}: an n-gram projection of {} rows", wkv.rows));
+                }
+                let sets = (0..rows.div_ceil(NMAX)).map(|q| mmaset(&[(&wkv, y.ptr + (q * NMAX * wkv.rows * 4) as u64, 0, wkv.rows, wkv.rows)])).collect::<Res<Vec<_>>>()?;
+                Some(EngD { sets, qw: f32b(&en.q_weight)?, kw: f32b(&en.k_weight)?, rows: [h2(rows * cols)?, zeroed(small * cols * 2)?], wkv })
+            }
+            _ => None,
+        };
+        let set_a = mmaset(&[(&wq_a, yqa.ptr, 0, ql, ql), (&wkv, ykv.ptr, 0, hd, hd)])?;
+        let mut jb: Vec<JobSpec> = vec![(&wq_b, yq.ptr, 0, qs, qs)];
+        if let Some(i) = &idx {
+            jb.push((&i.wq, yiq.ptr, 0, ni * id, ni * id));
+        }
+        let set_b = mmaset(&jb)?;
+        // the output's groups: each takes its own heads' rows
+        let groups = (0..og).map(|q| sub_rows(&wo_a, q * ol, ol)).collect::<Res<Vec<_>>>()?;
+        let jobs: Vec<JobSpec> = groups.iter().enumerate().map(|(q, v)| (v, mp[0].ptr + (q * ol * 2) as u64, 0, mid, ol)).collect();
+        let offs: Vec<i32> = (0..og).map(|q| (q * wo_a.cols) as i32).collect();
+        let set_oa = mmaset_core(&jobs, 6 | PLANE_OUT, Some(&offs), 0.0, 0)?;
+        let set_ob = mmaset(&[(&wo_b, ya.ptr, 0, dim, dim)])?;
+
+        // the experts, the shared one behind the routed ones in the tables
+        let mut mats = vec![wo_a];
+        let mut one = |st: &mut State, x: &Dsv41Expert| -> Res<(HyJob, HyJob)> {
+            let codec = "an expert outside the arm's codecs";
+            let ((m, gg), (_, gu), (_, gd)) = (gw_of(&x.w1).ok_or(codec)?, gw_of(&x.w3).ok_or(codec)?, gw_of(&x.w2).ok_or(codec)?);
+            let pm = hmat_pair(c, st, &m, &gg, &gu, inter, dim)?;
+            let dm = hmat(c, st, &m, &gd, dim, inter)?;
+            let j = (job(&pm, 2 * inter, pm.kind as i32 | 0x100, lim), job(&dm, dim, dm.kind as i32, 0.0));
+            mats.push(pm);
+            mats.push(dm);
+            Ok(j)
+        };
+        let mut table = Vec::with_capacity(e + 1);
+        if streamed {
+            let ids = l.experts.iter().map(|x| Some((x.w1.model_idx()?, x.w3.model_idx()?, x.w2.model_idx()?))).collect::<Option<Vec<_>>>().ok_or("an expert outside the file")?;
+            stream_layers.push(StreamLayer {
+                slot_of: vec![None; ids.len()],
+                fixed: vec![None; ids.len()],
+                experts: ids,
+                inter,
+                hidden: dim,
+                tables: Vec::new(),
+                act: (0, lim),
+                marker: (job_zero(), job_zero()),
+            });
+            table.resize(e, (job_zero(), job_zero()));
+        } else {
+            for x in &l.experts {
+                table.push(one(st, x)?);
+            }
+        }
+        table.push(one(st, &l.shared)?);
+        let (gu_t, dn_t): (Vec<HyJob>, Vec<HyJob>) = table.into_iter().unzip();
+        let one_kd = |t: &[HyJob]| {
+            let d = t.last().and_then(|j| kd_of(j.kind & 0xFF))?;
+            (!streamed && t.iter().all(|j| kd_of(j.kind & 0xFF) == Some(d))).then_some(d)
+        };
+        let mut bias = l.gate_bias.clone();
+        bias.extend_from_slice(l.gate_bias_vl.as_deref().unwrap_or(&l.gate_bias));
+        if bias.len() != 2 * e || l.gate.rows() != e || l.experts.len() != e {
+            return Err(format!("layer {li}: a router of {} rows and {} biases for {} experts", l.gate.rows(), bias.len() / 2, l.experts.len()));
+        }
+        let scale_base = |s: &[f32; 3], b: &[f32]| f32b(&s.iter().chain(b).copied().collect::<Vec<f32>>());
+        dl.push(LayerD {
+            ratio,
+            src,
+            attn_norm: f32b(&l.attn_norm)?,
+            ffn_norm: f32b(&l.ffn_norm)?,
+            q_norm: f32b(&l.q_norm)?,
+            kv_norm: f32b(&l.kv_norm)?,
+            sink: f32b(&l.attn_sink)?,
+            hc: [f32b(&l.hc_attn_fn)?, f32b(&l.hc_ffn_fn)?],
+            hc_sb: [scale_base(&l.hc_attn_scale, &l.hc_attn_base)?, scale_base(&l.hc_ffn_scale, &l.hc_ffn_base)?],
+            wq_a,
+            wkv,
+            wq_b,
+            wo_b,
+            groups,
+            set_a,
+            set_b,
+            set_oa,
+            set_ob,
+            ring: h2(ringlen * hd)?,
+            comp,
+            idx,
+            eng,
+            router: rows_f32(&l.gate)?,
+            bias: f32b(&bias)?,
+            kd: (one_kd(&gu_t), one_kd(&dn_t)),
+            gu_t: Buf::from_slice(&gu_t)?,
+            dn_t: Buf::from_slice(&dn_t)?,
+            _mats: mats,
+        });
+    }
+    let head = tiles(c, st, &g.head)?;
+    let vocab = head.rows;
+    let logits = f4(NMAX * vocab)?;
+    let head_set = mmaset(&[(&head, logits.ptr, 0, vocab, vocab)])?;
+    dl.last_mut().ok_or("a stack without layers")?._mats.push(head);
+    let big = if rows > NMAX {
+        let wmax = layers.iter().flat_map(|l| [&l.wq_a, &l.wkv, &l.wq_b, &l.wo_a, &l.wo_b]).map(|t| t.rows() * t.cols()).max().unwrap_or(0);
+        let bytes = (wmax * 2).min(wd_bytes_cap());
+        Some(Big { x16: h2(rows * dim)?, q16: h2(rows * ql)?, o16: h2(rows * qs)?, m16: h2(rows * mid)?, mid: f4(rows * mid)?, wd: Buf::new(bytes + 64)?, wd_elems: bytes / 2 })
+    } else {
+        None
+    };
+    // before any half: the first stream alone
+    let mut first = vec![0f32; rows * nm];
+    for r in first.chunks_mut(nm) {
+        r[0] = 1.0;
+    }
+    let nt = cfg.window.div_ceil(KT) + cfg.index_topk.div_ceil(KT);
+    let mut d = Dev {
+        fx,
+        hfx,
+        layers: dl,
+        srcs,
+        rows,
+        ctx,
+        ringlen,
+        big,
+        stream: None,
+        end: 0,
+        invf_w: f32b(&g.inv_freq_window)?,
+        invf_c: f32b(&g.inv_freq_compress)?,
+        h: f4(rows * ns * dim)?,
+        coef: [f4(rows * nm)?, f4(rows * nm)?],
+        first: f32b(&first)?,
+        x: f4(rows * dim)?,
+        p: [h2(rows * dim)?, h2(rows * dim)?],
+        dots: f4(rows * (nm + 1))?,
+        cnt: zeroed(rows * 4)?,
+        yqa,
+        ykv,
+        q: [h2(rows * ql)?, h2(rows * ql)?],
+        yq,
+        yck: f4(rows * hd)?,
+        ycg: f4(rows * hd)?,
+        yiq,
+        yiw: f4(rows * ni)?,
+        keys: Buf::new(key_rows * max_cap * 2)?,
+        key_rows,
+        topk: f4(rows * cfg.index_topk)?,
+        tcnt: zeroed(rows * 4)?,
+        cand: match cfg.candidate_source {
+            Some(_) => Some(Buf::new(rows * max_cap.div_ceil(cfg.candidate_block_size.max(1)))?),
+            None => None,
+        },
+        part: f4(ATT_ROWS.min(rows) * nh.next_multiple_of(4) * nt * (hd + 2))?,
+        po,
+        mp,
+        ya,
+        logits_e: f4(rows * e)?,
+        rcnt: zeroed(4)?,
+        wsel: f4(k + 1)?,
+        gu_a: Buf::new(jmax * hj)?,
+        dn_a: Buf::new(jmax * hj)?,
+        qq: [h2(nk * inter)?, h2(nk * inter)?],
+        dns: f4((k + 1) * dim)?,
+        pidx: f4(nk)?,
+        pwt: f4(nk)?,
+        pos: f4(nk)?,
+        srow: f4(nk)?,
+        xg: [h2(nk * dim)?, h2(nk * dim)?],
+        ys: f4(nk * dim)?,
+        y: f4(rows * dim)?,
+        eng_y,
+        norm: f32b(&g.norm)?,
+        vocab,
+        head_set,
+        pf: [h2(NMAX * dim)?, h2(NMAX * dim)?],
+        logits,
+        cr: Buf::new(64)?,
+        flag: zeroed(rows * 4)?,
+        e,
+        k,
+        inter,
+        graphs: [None, None],
+    };
+    c.sync()?;
+    if streamed {
+        let n = (super::super::card_free().saturating_sub(plan.spare) / slot).min(e * layers.len() + 1);
+        if n < e.min(NMAX * k) + 2 {
+            return Err(format!("expert stream: room for {n} slots of {} MB", slot >> 20));
+        }
+        let pool = Buf::direct(n * slot)?;
+        c.resident.fetch_add(pool.bytes as u64, Ordering::Relaxed);
+        let kinds = stream_layers[0].experts.clone();
+        let mut es = ExpertStream {
+            model: model.clone(),
+            pool,
+            stage: Buf::direct(slot)?,
+            slot,
+            owner: vec![None; n],
+            jobs: vec![(job_zero(), job_zero()); n],
+            last: vec![0; n],
+            lru: (0..n).map(|s| std::cmp::Reverse((false, 0, s))).collect(),
+            tick: 0,
+            index: stream_layers.iter().enumerate().map(|(i, l)| (l.experts[0].0, i)).collect(),
+            layers: stream_layers,
+            ram: ram_tier(model, &kinds, need_exp),
+            loads: 0,
+            hits: 0,
+            load_ns: 0,
+            packed: 0,
+            ring: HostArena::new(JOB_RING * hj).ok(),
+            ring_at: 0,
+            pack_left: usize::MAX,
+            ring_stream: 0,
+            sm_seen: 0,
+            sm_built: 0,
+        };
+        // an expert of every layer brought in gives the layer's job shape, the
+        // marker of the ones not on the card
+        for li in 0..es.layers.len() {
+            es.tick += 1;
+            let (gj, dj) = es.ensure(c, &d.hfx, li, 0)?;
+            let bare = |j: HyJob| HyJob { w: 0, aux0: 0, aux1: 0, ..j };
+            es.layers[li].marker = (bare(gj), bare(dj));
+            es.register(li, d.layers[li].gu_t.ptr, d.layers[li].dn_t.ptr)?;
+        }
+        tracing::info!(
+            "deepseek_v41 on CUDA: {:.1} GB of experts through {n} card slots of {:.1} MB ({:.1} GB); host memory tier {}",
+            need_exp as f64 / 1e9,
+            slot as f64 / 1e6,
+            (n * slot) as f64 / 1e9,
+            es.ram.as_ref().map_or("off".into(), |r| format!("of {} experts", r.owner.len()))
+        );
+        es.prepack(c, &d.hfx)?;
+        d.stream = Some(es);
+    }
+    tracing::info!(
+        "deepseek_v41 on CUDA: {} layers of {e} experts, {:.1} GB on the card, {:.2} GB of caches for {ctx} positions, prompt calls of {rows} rows, built in {:.1} s; {}",
+        layers.len(),
+        c.resident.load(Ordering::Relaxed) as f64 / 1e9,
+        plan.caches as f64 / 1e9,
+        t0.elapsed().as_secs_f64(),
+        slabs.report()
+    );
+    Ok(d)
+}
+
+/// `n` rows from `pos`: their embeddings, the n-gram memory's rows of every
+/// layer that has one (bf16, `[n][cols]`) and which rows are an image's (1:
+/// no n-gram memory, the router's other bias).
+pub(crate) struct Call<'a> {
+    pub embeds: &'a [f32],
+    pub engram: &'a [Vec<u16>],
+    pub flags: &'a [i32],
+    pub pos: usize,
+}
+
+/// What became of a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ran {
+    Yes,
+    /// The card holds another sequence, or not this one up to `pos`: the
+    /// caller sends it from its start.
+    Restart,
+    /// The card does not run this model.
+    No,
+}
+
+/// Runs the call on the card: the last row's logits (`all`: every row's) when `want`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward(id: u64, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cfg, call: &Call, want: bool, all: bool, logits: &mut Vec<f32>) -> Ran {
+    let Some(c) = super::super::ctx() else { return Ran::No };
+    if DECLINED.lock().unwrap().contains(&model.uid()) || c.current().is_err() {
+        return Ran::No;
+    }
+    static PDL: std::sync::Once = std::sync::Once::new();
+    PDL.call_once(|| {
+        let on = match std::env::var("CMF_DSV41_PDL").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => super::super::cc_major() >= 9,
+        };
+        if on {
+            super::super::pdl_set(true);
+        }
+    });
+    let mut guard = DEVICES.lock().unwrap();
+    if guard.as_ref().is_none_or(|(uid, _, _)| *uid != model.uid()) {
+        *guard = None;
+        let built = {
+            let mut st = c.st.lock().unwrap();
+            build(c, &mut st, model, g, layers, cfg)
+        };
+        match built {
+            Ok(d) => *guard = Some((model.uid(), id, d)),
+            Err(e) => {
+                tracing::warn!("deepseek_v41 on CUDA declined: {e}; the host runs the stack");
+                DECLINED.lock().unwrap().push(model.uid());
+                return Ran::No;
+            }
+        }
+    }
+    let (_, owner, d) = guard.as_mut().expect("device");
+    let n = call.flags.len();
+    if call.pos + n > d.ctx {
+        tracing::warn!("deepseek_v41 on CUDA: {} positions, caches for {} (CMF_DSV41_CTX)", call.pos + n, d.ctx);
+        return Ran::No;
+    }
+    if call.pos == 0 {
+        (*owner, d.end) = (id, 0);
+    } else if *owner != id || call.pos > d.end || call.pos + d.rows < d.end {
+        return Ran::Restart;
+    }
+    match forward_(c, d, cfg, call, want, all, logits) {
+        Ok(()) => {
+            d.end = call.pos + n;
+            Ran::Yes
+        }
+        Err(e) => {
+            tracing::error!("deepseek_v41 on CUDA: {e}; the host runs the stack");
+            *guard = None;
+            DECLINED.lock().unwrap().push(model.uid());
+            Ran::No
+        }
+    }
+}
+
+fn forward_(c: &Ctx, d: &mut Dev, cfg: &Cfg, call: &Call, want: bool, all: bool, logits: &mut Vec<f32>) -> Res<()> {
+    let (dim, ns) = (cfg.dim, cfg.hc_mult);
+    let total = call.flags.len();
+    logits.clear();
+    let mut at = 0usize;
+    while at < total {
+        let left = total - at;
+        let n = if left > NMAX && d.big.is_some() { left.min(d.rows) } else { left.min(NMAX) };
+        let lrows = if all { n } else { usize::from(want && at + n == total) };
+        let mut h = vec![0f32; n * ns * dim];
+        for (r, e) in call.embeds[at * dim..(at + n) * dim].chunks(dim).enumerate() {
+            for s in 0..ns {
+                h[(r * ns + s) * dim..(r * ns + s + 1) * dim].copy_from_slice(e);
+            }
+        }
+        unsafe {
+            htod(d.h.ptr, &h)?;
+            htod(d.cr.ptr, &[(call.pos + at) as i32, n as i32])?;
+            htod(d.flag.ptr, &call.flags[at..at + n])?;
+            for (en, rows) in d.layers.iter().filter_map(|l| l.eng.as_ref()).zip(call.engram) {
+                htod(en.rows[0].ptr, &rows[at * en.wkv.cols..(at + n) * en.wkv.cols])?;
+            }
+        }
+        if n == 1 && d.stream.is_none() && graphs_on() && !prof() {
+            if d.graphs[lrows].is_none() {
+                let dd: &Dev = d;
+                let exec = unsafe { capture(c, || run(c, dd, cfg, None, 1, lrows))? };
+                d.graphs[lrows] = Some(GraphRec { exec, sig: Vec::new() });
+            }
+            let rec = d.graphs[lrows].as_ref().expect("recorded");
+            unsafe { curesult(cs::cuGraphLaunch(rec.exec, c.stream), "graph launch")? };
+        } else {
+            // the call holds the expert stream beside the rest of the device
+            let mut es = d.stream.take();
+            let r = unsafe { run(c, d, cfg, es.as_mut(), n, if n > NMAX { 0 } else { lrows }) };
+            d.stream = es;
+            r?;
+        }
+        if n <= NMAX {
+            take_logits(c, d, lrows, logits)?;
+        } else {
+            for r0 in (n - lrows..n).step_by(NMAX) {
+                let m = (n - r0).min(NMAX);
+                unsafe { head(c, d, cfg, r0, m)? };
+                take_logits(c, d, m, logits)?;
+            }
+        }
+        c.sync()?;
+        if prof() {
+            let seen = PROF_ROWS.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if n > 1 || seen % 32 == 0 {
+                prof_report(if n > 1 { "prompt call" } else { "decode" }, if n > 1 { n as u64 } else { 32 });
+                if let Some(es) = &d.stream {
+                    tracing::info!("deepseek_v41 CUDA experts: {} hits, {} loads, {:.2} s of loading", es.hits, es.loads, es.load_ns as f64 / 1e9);
+                }
+            }
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+fn take_logits(c: &Ctx, d: &Dev, rows: usize, out: &mut Vec<f32>) -> Res<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let at = out.len();
+    out.resize(at + rows * d.vocab, 0.0);
+    unsafe { cu::memcpy_dtoh_async(&mut out[at..], d.logits.ptr, c.stream).map_err(derr)? };
+    c.sync()
+}
+
+/// The last fold, its norm and the head for rows `r0 .. r0 + m` (at most `NMAX`).
+unsafe fn head(c: &Ctx, d: &Dev, cfg: &Cfg, r0: usize, m: usize) -> Res<()> {
+    let (eps, r0_i) = (cfg.norm_eps, r0 as i32);
+    let p = Planes { p0: d.pf[0].ptr, p1: d.pf[1].ptr, p2: d.pf[1].ptr, stride: cfg.dim };
+    unsafe {
+        c.launch(d.fx.fold, (m as u32, 1), 256, 0, kargs!(d.h.ptr, d.coef[1].ptr, d.norm.ptr, p.p0, p.p1, eps, r0_i))?;
+        d.head_set.run(c, &d.hfx, &p, cfg.dim, m)
+    }
+}
+
+/// The launches of one call of `n` rows, the head of its last `lrows`.
+#[allow(clippy::too_many_lines)]
+unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n: usize, lrows: usize) -> Res<()> {
+    let (f, fx) = (&d.fx, &d.hfx);
+    let (dim, nh, hd, ql, ns) = (cfg.dim, cfg.n_heads, cfg.head_dim, cfg.q_lora_rank, cfg.hc_mult);
+    let (ni, id, qs) = (cfg.index_heads, cfg.index_head_dim, nh * hd);
+    let (og, ol) = (cfg.o_groups, cfg.o_lora_rank);
+    let mid = og * ol;
+    let nm = ns * (2 + ns);
+    let nu = n as u32;
+    let big = if n > NMAX { Some(d.big.as_ref().ok_or("a prompt call without its buffers")?) } else { None };
+    let (eps, heps, iters) = (cfg.norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters as i32);
+    let (nul, zero) = (0u64, 0i32);
+    let planes = |p: &[Buf; 2], stride: usize| Planes { p0: p[0].ptr, p1: p[1].ptr, p2: p[1].ptr, stride };
+    let (px, pq, po, pm) = (planes(&d.p, dim), planes(&d.q, ql), planes(&d.po, qs), planes(&d.mp, mid));
+    let h16 = |x: u64, o: u64, tot: usize, bf: i32| -> Res<()> {
+        let t = tot as u64;
+        unsafe { c.launch(f.h16, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(x, o, t, bf)) }
+    };
+    // the coefficients a half's fold reads: the half before it
+    let halves = |pre: u64, norm: &Buf, w: &Buf, sb: &Buf, coef: u64| -> Res<()> {
+        unsafe {
+            c.launch(
+                f.input,
+                (nm as u32 + 1, nu),
+                256,
+                0,
+                kargs!(d.h.ptr, pre, norm.ptr, w.ptr, sb.ptr, coef, d.x.ptr, d.p[0].ptr, d.p[1].ptr, d.dots.ptr, d.cnt.ptr, eps, heps, iters),
+            )
+        }
+    };
+    let (w_i, rl_i, pr_i) = (cfg.window as i32, d.ringlen as i32, d.rows as i32 + 8);
+    let wt = cfg.window.div_ceil(KT);
+    let scale = (hd as f32).powf(-0.5);
+    let topk = cfg.index_topk as i32;
+    let fp8 = crate::dsv41::o_fp8_enabled() as i32;
+    let (cb, cbs) = (cfg.candidate_topk_blocks as i32, cfg.candidate_block_size.max(1) as i32);
+    let hb = dim.div_ceil(256) as u32;
+    let (ca, cf) = (d.coef[0].ptr, d.coef[1].ptr);
+    let mut tp = std::time::Instant::now();
+    for (li, l) in d.layers.iter().enumerate() {
+        unsafe {
+            // 0. the n-gram memory onto the streams
+            if let (Some(en), Some(y)) = (&l.eng, &d.eng_y) {
+                let cols = en.wkv.cols;
+                for (q, set) in en.sets.iter().enumerate().take(n.div_ceil(NMAX)) {
+                    let p = Planes { p0: en.rows[0].ptr + (q * NMAX * cols * 2) as u64, p1: en.rows[1].ptr, p2: en.rows[1].ptr, stride: cols };
+                    set.run(c, fx, &p, cols, (n - q * NMAX).min(NMAX))?;
+                }
+                c.launch(f.engram, (ns as u32, nu), 256, 0, kargs!(d.h.ptr, y.ptr, en.qw.ptr, en.kw.ptr, d.flag.ptr, eps))?;
+                st(c, 0, &mut tp)?;
+            }
+            // 1. this half's mixes, the attention's input
+            halves(if li == 0 { d.first.ptr } else { cf }, &l.attn_norm, &l.hc[0], &l.hc_sb[0], ca)?;
+            st(c, 1, &mut tp)?;
+            // 2. the low-rank query and the shared key/value, the window
+            let invf = if l.ratio > 0 { d.invf_c.ptr } else { d.invf_w.ptr };
+            let q16 = big.map_or(0, |b| b.q16.ptr);
+            match big {
+                Some(b) => {
+                    h16(d.x.ptr, b.x16.ptr, n * dim, 0)?;
+                    wmul(c, fx, b, &l.wq_a, b.x16.ptr, dim, d.yqa.ptr, ql, n)?;
+                    wmul(c, fx, b, &l.wkv, b.x16.ptr, dim, d.ykv.ptr, hd, n)?;
+                }
+                None => l.set_a.run(c, fx, &px, dim, n)?,
+            }
+            c.launch(f.qkv, (2, nu), 256, 0, kargs!(d.yqa.ptr, l.q_norm.ptr, pq.p0, pq.p1, q16, d.ykv.ptr, l.kv_norm.ptr, invf, l.ring.ptr, rl_i, d.cr.ptr, eps))?;
+            st(c, 2, &mut tp)?;
+            // 3. a source's compressed rows
+            let src = l.src.map(|s| &d.srcs[s]);
+            if let (Some(cp), Some(s)) = (&l.comp, src) {
+                fmv(c, f, cp.wkv.ptr, hd, dim, d.x.ptr, d.yck.ptr, n)?;
+                if let Some(w) = &cp.wgate {
+                    fmv(c, f, w.ptr, hd, dim, d.x.ptr, d.ycg.ptr, n)?;
+                }
+                let ptr = |b: &Option<Buf>| b.as_ref().map_or(0, |b| b.ptr);
+                let (wk, kn, ratio) = (ptr(&cp.wk), ptr(&cp.kn), l.ratio as i32);
+                c.launch(f.comp, (nu, 1), 256, 0, kargs!(d.yck.ptr, d.ycg.ptr, cp.norm.ptr, wk, kn, invf, ratio, cp.rk.ptr, cp.rg.ptr, pr_i, s.ck.ptr, s.ik.ptr, d.cr.ptr, eps))?;
+                st(c, 3, &mut tp)?;
+            }
+            // 4. the full queries; an index layer's picks
+            match big {
+                Some(b) => {
+                    wmul(c, fx, b, &l.wq_b, q16, ql, d.yq.ptr, qs, n)?;
+                    if let Some(ix) = &l.idx {
+                        wmul(c, fx, b, &ix.wq, q16, ql, d.yiq.ptr, ni * id, n)?;
+                    }
+                }
+                None => l.set_b.run(c, fx, &pq, ql, n)?,
+            }
+            if let (Some(ix), Some(s)) = (&l.idx, src) {
+                fmv(c, f, ix.wp.ptr, ni, dim, d.x.ptr, d.yiw.ptr, n)?;
+                let (ratio, cap_i) = (l.ratio as i32, s.cap as i32);
+                let cand = match (&d.cand, cfg.candidate_source) {
+                    (Some(b), Some(cs)) if li >= cs => Some((b.ptr, li == cs)),
+                    _ => None,
+                };
+                let masked = cand.filter(|c| !c.1).map_or(0, |c| c.0);
+                for r0 in (0..n).step_by(d.key_rows) {
+                    let m = (n - r0).min(d.key_rows) as u32;
+                    let r0_i = r0 as i32;
+                    c.launch(f.iscore, (s.cap.div_ceil(IT) as u32, m), 256, 0, kargs!(d.yiq.ptr, d.yiw.ptr, s.ik.ptr, invf, ratio, d.keys.ptr, cap_i, d.cr.ptr, r0_i))?;
+                    if let Some((b, true)) = cand {
+                        c.launch(f.cand, (m, 1), 1024, 0, kargs!(d.keys.ptr, cap_i, ratio, b, cb, cbs, d.cr.ptr, r0_i))?;
+                    }
+                    c.launch(f.isel, (m, 1), 1024, 0, kargs!(d.keys.ptr, cap_i, ratio, topk, d.topk.ptr, d.tcnt.ptr, masked, cb, cbs, d.cr.ptr, r0_i))?;
+                }
+            }
+            st(c, 4, &mut tp)?;
+            // 5. the attention over the window and the picked rows
+            let (ck, nt) = src.map_or((0, wt), |s| (s.ck.ptr, wt + cfg.index_topk.div_ceil(KT)));
+            let (wt_i, nt_i, o16) = (wt as i32, nt as i32, big.map_or(0, |b| b.o16.ptr));
+            for r0 in (0..n).step_by(ATT_ROWS) {
+                let m = (n - r0).min(ATT_ROWS) as u32;
+                let r0_i = r0 as i32;
+                c.launch_3d(
+                    f.attn,
+                    (nh.div_ceil(4) as u32, m, nt as u32),
+                    256,
+                    0,
+                    kargs!(d.yq.ptr, l.ring.ptr, rl_i, w_i, wt_i, ck, d.topk.ptr, d.tcnt.ptr, topk, invf, scale, d.part.ptr, nt_i, d.cr.ptr, r0_i),
+                )?;
+                c.launch(f.merge, (nh as u32, m), 256, 0, kargs!(d.part.ptr, nt_i, l.sink.ptr, invf, fp8, po.p0, o16, d.cr.ptr, r0_i))?;
+            }
+            st(c, 5, &mut tp)?;
+            // 6. the output projection: a group its own heads, then all of them
+            match big {
+                Some(b) => {
+                    for (q, v) in l.groups.iter().enumerate() {
+                        wmul(c, fx, b, v, o16 + (q * v.cols * 2) as u64, qs, b.mid.ptr + (q * ol * 4) as u64, mid, n)?;
+                    }
+                    h16(b.mid.ptr, b.m16.ptr, n * mid, 1)?;
+                    wmul(c, fx, b, &l.wo_b, b.m16.ptr, mid, d.ya.ptr, dim, n)?;
+                }
+                None => {
+                    l.set_oa.run(c, fx, &po, qs / og, n)?;
+                    l.set_ob.run(c, fx, &pm, mid, n)?;
+                }
+            }
+            st(c, 6, &mut tp)?;
+            c.launch(f.out, (hb, nu), 256, 0, kargs!(d.h.ptr, d.ya.ptr, nul, zero, ca))?;
+            st(c, 7, &mut tp)?;
+            // 7. the other half's mixes, the experts' input (folded under the attention's `pre`)
+            halves(ca, &l.ffn_norm, &l.hc[1], &l.hc_sb[1], cf)?;
+            st(c, 1, &mut tp)?;
+            // 8. the experts into the streams
+            if n == 1 {
+                let s_n = d.k as i32 + 1;
+                moe1(c, d, cfg, l, li, es.as_deref_mut(), &px, &mut tp)?;
+                c.launch(f.out, (hb, 1), 256, 0, kargs!(d.h.ptr, d.dns.ptr, d.wsel.ptr, s_n, cf))?;
+            } else {
+                moe_rows(c, d, cfg, l, li, es.as_deref_mut(), n, &mut tp)?;
+                c.launch(f.out, (hb, nu), 256, 0, kargs!(d.h.ptr, d.y.ptr, nul, zero, cf))?;
+            }
+            st(c, 7, &mut tp)?;
+        }
+    }
+    if lrows > 0 {
+        unsafe { head(c, d, cfg, n - lrows, lrows)? };
+    }
+    Ok(())
+}
+
+/// A decode row's experts: the router and the picks in one launch, the missing
+/// ones brought to the card when they stream, gate/up (the clamped SwiGLU in
+/// the epilogue) and down; their rows are left for the streams' launch.
+#[allow(clippy::too_many_arguments)]
+unsafe fn moe1(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&mut ExpertStream>, px: &Planes, tp: &mut std::time::Instant) -> Res<()> {
+    let (f, fx) = (&d.fx, &d.hfx);
+    let (dim, inter) = (cfg.dim, d.inter);
+    let s_n = d.k + 1;
+    let (e_i, k_i, si, in_i, hi, one, norm) = (d.e as i32, d.k as i32, s_n as i32, inter as i32, dim as i32, 1i32, cfg.norm_topk_prob as i32);
+    let (bpg, bpd) = ((2 * inter).div_ceil(16) as u32, dim.div_ceil(16) as u32);
+    let (bg, bd) = (bpg as i32, bpd as i32);
+    unsafe {
+        c.launch(
+            f.route1,
+            (d.e as u32, 1),
+            128,
+            0,
+            kargs!(
+                d.x.ptr, l.router.ptr, d.logits_e.ptr, e_i, l.bias.ptr, d.flag.ptr, k_i, cfg.route_scale, norm, l.gu_t.ptr, l.dn_t.ptr, d.gu_a.ptr, d.dn_a.ptr, d.wsel.ptr, d.qq[0].ptr, d.qq[1].ptr,
+                in_i, d.dns.ptr, bg, bd, d.rcnt.ptr
+            ),
+        )?;
+        st(c, 8, tp)?;
+        if let Some(es) = es {
+            stream_row(c, fx, es, li, d, s_n)?;
+            st(c, 9, tp)?;
+        }
+        let go = |kd: Option<usize>, jobs: u64, p: (u64, u64), stride: i32, blocks: u32| -> Res<()> {
+            let k = kd.map_or(fx.mmp[0][0][1], |q| fx.mmpk[0][0][1][q]);
+            c.launch(k, (blocks, 1), 32 * 16, 0, kargs!(jobs, si, p.0, p.1, p.1, stride, one, stride))
+        };
+        go(l.kd.0, d.gu_a.ptr, (px.p0, px.p1), hi, s_n as u32 * bpg)?;
+        st(c, 10, tp)?;
+        go(l.kd.1, d.dn_a.ptr, (d.qq[0].ptr, d.qq[1].ptr), in_i, s_n as u32 * bpd)?;
+        st(c, 11, tp)
+    }
+}
+
+/// The experts of layer `li` a call misses, their bytes asked for at once.
+fn stream_fetch(es: &mut ExpertStream, li: usize, missing: &[usize]) {
+    stream_will_need(&es.model, &es.layers[li], missing, es.ram.as_ref().map(|r| (r, li)));
+    if missing.len() > 1 {
+        let want: Vec<(usize, (usize, usize, usize))> = missing.iter().map(|&e| (e, es.layers[li].experts[e])).collect();
+        let (model, tick) = (es.model.clone(), es.tick);
+        if let Some(r) = es.ram.as_mut() {
+            r.fill_many(&model, li, &want, tick);
+        }
+    }
+}
+
+/// After a decode row's picks: the missing experts into slots, their jobs
+/// written over the call's.
+unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: &Dev, s_n: usize) -> Res<()> {
+    let (mut ga, mut da) = (vec![job_zero(); s_n], vec![job_zero(); s_n]);
+    unsafe {
+        cu::memcpy_dtoh_async(&mut ga, d.gu_a.ptr, c.stream).map_err(derr)?;
+        cu::memcpy_dtoh_async(&mut da, d.dn_a.ptr, c.stream).map_err(derr)?;
+    }
+    c.sync()?;
+    es.tick += 1;
+    let mut missing = Vec::new();
+    for j in &ga[..s_n - 1] {
+        if j.w != 0 {
+            if let Some(s) = es.slot_at(j.w) {
+                es.touch(s, es.tick);
+                es.hits += 1;
+            }
+        } else {
+            let e = (j.pad - 1) as usize;
+            if e >= es.layers[li].experts.len() {
+                return Err("expert stream: a pick past the layer's experts".into());
+            }
+            missing.push(e);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    stream_fetch(es, li, &missing);
+    for (g, dn) in ga.iter_mut().zip(da.iter_mut()).take(s_n - 1).filter(|(g, _)| g.w == 0) {
+        let (gj, dj) = es.ensure(c, fx, li, (g.pad - 1) as usize)?;
+        for (j, s) in [(g, gj), (dn, dj)] {
+            (j.w, j.aux0, j.aux1, j.kind, j.lim, j.pad) = (s.w, s.aux0, s.aux1, s.kind, s.lim, 0);
+        }
+    }
+    unsafe {
+        htod(d.gu_a.ptr, &ga)?;
+        htod(d.dn_a.ptr, &da)
+    }
+}
+
+/// The experts of `n` rows, grouped by expert, into `y`: the router, every
+/// row's picks and the shared expert, one launch over every expert's gate/up
+/// pair and one over its down (64 rows a job), the weighted sums.
+#[allow(clippy::too_many_arguments)]
+unsafe fn moe_rows(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&mut ExpertStream>, n: usize, tp: &mut std::time::Instant) -> Res<()> {
+    let (f, fx) = (&d.fx, &d.hfx);
+    let (dim, inter, e, kk) = (cfg.dim, d.inter, d.e, d.k + 1);
+    let (nk, rmax) = (n * kk, 64usize);
+    let jmax = e + 1 + nk.div_ceil(rmax) + 1;
+    let (n_i, e_i, e1_i, k_i, kk_i, nk_i) = (n as i32, e as i32, e as i32 + 1, d.k as i32, kk as i32, nk as i32);
+    let (rmax_i, jmax_i, in_i, hi, norm) = (rmax as i32, jmax as i32, inter as i32, dim as i32, cfg.norm_topk_prob as i32);
+    let (bpg, bpd) = ((2 * inter).div_ceil(16) as u32, dim.div_ceil(16) as u32);
+    let (bg, bd) = (bpg as i32, bpd as i32);
+    let (nul, zero) = (0u64, 0i32);
+    unsafe {
+        c.gemm(true, false, e, n, dim, 1.0, l.router.ptr, dim, d.x.ptr, dim, 0.0, d.logits_e.ptr, e, Gemm::F32)?;
+        c.launch(f.topk, (n.div_ceil(8) as u32, 1), 256, 0, kargs!(d.logits_e.ptr, l.bias.ptr, d.flag.ptr, n_i, e_i, k_i, cfg.route_scale, norm, d.pidx.ptr, d.pwt.ptr))?;
+        st(c, 8, tp)?;
+        if let Some(es) = es {
+            stream_rows(c, fx, es, li, d, nk, kk)?;
+            st(c, 9, tp)?;
+        }
+        c.launch(
+            if e < 256 { fx.moe_group2 } else { fx.moe_group },
+            (1, 1),
+            1024,
+            0,
+            kargs!(d.pidx.ptr, nk_i, kk_i, e1_i, rmax_i, jmax_i, l.gu_t.ptr, l.dn_t.ptr, d.gu_a.ptr, d.dn_a.ptr, d.pos.ptr, d.srow.ptr, d.qq[0].ptr, d.qq[1].ptr, hi, in_i, d.ys.ptr, bg, bd),
+        )?;
+        let tot = (nk * dim) as u64;
+        c.launch(fx.moe_gather, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(d.x.ptr, d.srow.ptr, nk_i, hi, d.xg[0].ptr, d.xg[1].ptr, d.xg[1].ptr))?;
+        c.launch(fx.mmp_g[1], (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(d.gu_a.ptr, jmax_i, d.xg[0].ptr, d.xg[1].ptr, d.xg[1].ptr, hi, rmax_i, hi))?;
+        st(c, 10, tp)?;
+        c.launch(fx.mmp_g[1], (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(d.dn_a.ptr, jmax_i, d.qq[0].ptr, d.qq[1].ptr, d.qq[1].ptr, in_i, rmax_i, in_i))?;
+        cu::memset_d8_async(d.y.ptr, 0, n * dim * 4, c.stream).map_err(derr)?;
+        c.launch(fx.moe_gcombine, (dim.div_ceil(256) as u32, n as u32), 256, 0, kargs!(d.y.ptr, d.ys.ptr, d.pos.ptr, d.pwt.ptr, nul, nul, zero, n_i, kk_i, hi))?;
+        st(c, 11, tp)
+    }
+}
+
+/// A prompt call's streamed layer after its picks: every picked expert on the
+/// card, the ones the call reads most kept for the tokens after it.
+unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: &Dev, nk: usize, kk: usize) -> Res<()> {
+    let mut ids = vec![0i32; nk];
+    unsafe { cu::memcpy_dtoh_async(&mut ids, d.pidx.ptr, c.stream).map_err(derr)? };
+    c.sync()?;
+    let mut count = vec![0u32; d.e];
+    for r in ids.chunks(kk) {
+        for &e in &r[..kk - 1] {
+            *count.get_mut(e as usize).ok_or("expert stream: a pick past the layer's experts")? += 1;
+        }
+    }
+    let mut picked: Vec<usize> = (0..d.e).filter(|&e| count[e] > 0).collect();
+    picked.sort_by_key(|&e| std::cmp::Reverse(count[e]));
+    es.tick += 1;
+    let mut missing = Vec::new();
+    for &e in &picked {
+        match es.layers[li].slot_of[e] {
+            Some(s) => {
+                es.touch(s, es.tick);
+                es.hits += 1;
+            }
+            None => missing.push(e),
+        }
+    }
+    if !missing.is_empty() {
+        stream_fetch(es, li, &missing);
+        for e in missing {
+            es.ensure(c, fx, li, e)?;
+        }
+    }
+    // a layer keeps its share of the slots; what it picked past that gives way first
+    let share = (es.slots() / es.layers.len().max(1)).max(16);
+    for &e in picked.iter().skip(share) {
+        if let Some(s) = es.layers[li].slot_of[e] {
+            es.touch(s, 1);
+        }
+    }
+    Ok(())
+}

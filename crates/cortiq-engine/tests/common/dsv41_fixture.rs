@@ -243,7 +243,13 @@ impl Fixture {
 
     /// Same weights (one seed), with candidate pre-filtering on or off.
     pub fn build_with(compressed_vocab: usize, candidate_source: Option<usize>) -> Self {
-        Self::build_impl(compressed_vocab, candidate_source, 1)
+        Self::build_impl(compressed_vocab, candidate_source, 1, false)
+    }
+
+    /// L4's attention and the head in q4tp as every other projection: the
+    /// CUDA stack takes tiles only, as every released file has them.
+    pub fn build_tiled(compressed_vocab: usize) -> Self {
+        Self::build_impl(compressed_vocab, Some(CANDIDATE_SOURCE), 1, true)
     }
 
     /// The gate/up layout flipped: q2tp on the even layers (L0, L2, L4),
@@ -251,7 +257,7 @@ impl Fixture {
     /// layout, so this is the variant that puts the q2tp bank on the card.
     /// Different weights from `build` (the payload sizes move the seed).
     pub fn build_q2_even(compressed_vocab: usize) -> Self {
-        Self::build_impl(compressed_vocab, Some(CANDIDATE_SOURCE), 0)
+        Self::build_impl(compressed_vocab, Some(CANDIDATE_SOURCE), 0, false)
     }
 
     /// `q2_parity`: the layers with `li % 2 == q2_parity` get q2tp gate/up.
@@ -259,6 +265,7 @@ impl Fixture {
         compressed_vocab: usize,
         candidate_source: Option<usize>,
         q2_parity: usize,
+        tiled: bool,
     ) -> Self {
         let mut fx = Self {
             specs: Vec::new(),
@@ -273,7 +280,7 @@ impl Fixture {
         fx.source = source_config(compressed_vocab, candidate_source);
         fx.vec_bf16("model.embed_tokens.weight", &[VOCAB, DIM], 1.0, 0.0);
         fx.vec_bf16("model.norm.weight", &[DIM], 0.1, 1.0);
-        fx.linear("lm_head.weight", VOCAB, DIM, Kind::Bf16);
+        fx.linear("lm_head.weight", VOCAB, DIM, if tiled { Kind::Q4tp } else { Kind::Bf16 });
         for li in 0..N_LAYERS {
             let p = format!("model.layers.{li}");
             let a = format!("{p}.self_attn");
@@ -284,7 +291,7 @@ impl Fixture {
                 0.1,
                 1.0,
             );
-            let attn = if li == 4 { Kind::Bf16 } else { Kind::Q4tp };
+            let attn = if li == 4 && !tiled { Kind::Bf16 } else { Kind::Q4tp };
             fx.linear(&format!("{a}.wq_a.weight"), Q_LORA, DIM, attn);
             fx.vec_bf16(&format!("{a}.q_norm.weight"), &[Q_LORA], 0.1, 1.0);
             fx.linear(&format!("{a}.wq_b.weight"), N_HEADS * HEAD_DIM, Q_LORA, attn);

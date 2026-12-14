@@ -7746,7 +7746,7 @@ impl Pipeline {
             && pos < input_ids.len()
             && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
         {
-            let end = (pos + prefill_chunk()).min(input_ids.len());
+            let end = (pos + crate::dsv41::prompt_rows(prefill_chunk())).min(input_ids.len());
             let ids: Vec<u32> = input_ids[pos..end].to_vec();
             let mut lg = Vec::new();
             if let Some(b) = &mut self.dsv41 {
