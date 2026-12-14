@@ -647,7 +647,7 @@ XF_GU(2)
 
 template <int TM>
 __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int* __restrict__ rowpick, const u8* __restrict__ codes,
-                                      const u8* __restrict__ scales, const float* __restrict__ gs, float* __restrict__ y, int inter,
+                                      const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ y, int inter,
                                       int hid, float alpha, u8 (*xs)[TM][64][XF_ROW])
 {
     const int4 un = units[blockIdx.x];
@@ -675,16 +675,17 @@ __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int*
             const int j = t * 16 + gid + 8 * h;
             if (j >= cnt) continue;
             const float g = gd * gs[off + j];
-            float* yr = y + (u64)rowpick[off + j] * hid + r0 + 2 * tig;
+            u16* yr = y + (u64)rowpick[off + j] * hid + r0 + 2 * tig;
 #pragma unroll
-            for (int i = 0; i < 4; i++) *(float2*)(yr + 8 * i) = make_float2(g * acc[t][i][2 * h], g * acc[t][i][2 * h + 1]);
+            for (int i = 0; i < 4; i++)
+                *(u32*)(yr + 8 * i) = (u32)f2h_sat(g * acc[t][i][2 * h]) | ((u32)f2h_sat(g * acc[t][i][2 * h + 1]) << 16);
         }
 }
-// Down of every unit's rows from the quantized activations (row off + i of the planes): y as `q4_xg_dn` writes it.
+// Down of every unit's rows from the quantized activations (row off + i of the planes): y as `q4_xg_dn` writes it, in f16.
 // Grid (units, hid / 128).
 #define XF_DN(TM) \
     extern "C" __global__ void __launch_bounds__(128) q4_xf_dn##TM(const int4* __restrict__ units, const int* __restrict__ rowpick, \
-        const u8* __restrict__ codes, const u8* __restrict__ scales, const float* __restrict__ gs, float* __restrict__ y, int inter, \
+        const u8* __restrict__ codes, const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ y, int inter, \
         int hid, float alpha) \
     { PDL_PRO(); \
         __shared__ __align__(16) u8 xs[XF_ST][TM][64][XF_ROW]; \

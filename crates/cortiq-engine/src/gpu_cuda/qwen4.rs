@@ -85,10 +85,10 @@ macro_rules! qfuncs {
                 if let Ok(v) = std::env::var("CMF_QWEN_DEFS") {
                     defs.extend(v.split_whitespace().map(str::to_string));
                 }
-                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, then its parts: _gdn, _qsa, _fp4 and _dflash, in one file) from that
+                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, then its parts: _gdn, _qsa, _hc, _fp4 and _dflash, in one file) from that
                 // file instead of the built-in one (kernel work without a rebuild; the launches must still match)
                 let file = std::env::var("CMF_QWEN_CU_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok());
-                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_gdn.cu"), include_str!("qwen4_qsa.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu")));
+                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_gdn.cu"), include_str!("qwen4_qsa.cu"), include_str!("qwen4_hc.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu")));
                 // the block-scaled `mma` of the FP4 tensor cores is no part of the plain Blackwell target, only of its
                 // own one (`compute_120a`); an NVRTC that does not know that target leaves the f16 form
                 let own = (arch_num(c) == 120 && prompt_fp4() > 0).then(|| {
@@ -112,7 +112,7 @@ macro_rules! qfuncs {
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_ctl, gdn_blk, gdn_out, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_half, qsa_uni, qsa_uatt, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_half, qsa_uni, qsa_uatt, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
     df_tap, df_norm, df_norm4, df_conv, df_qk, df_ctx, df_attn, df_attn4, df_glu, df_walk,
 );
@@ -6281,7 +6281,7 @@ impl Core {
         if d.h.is_multiple_of(4) && t4 <= 1024 && grms4() {
             let blk = if inj { s.blk.ptr } else { 0u64 };
             go!(self.c, self.q.grms_inj4, ((n * d.hc) as u32, 1), t4;
-                hyper, hc.norm.ptr, s.normed.ptr, s.normed_h.ptr, d.h as i32, d.hc as i32, d.eps, self.hi, blk, s.iw.ptr);
+                hyper, hc.norm.ptr, if self.up_folds(hc, n) { 0u64 } else { s.normed.ptr }, s.normed_h.ptr, d.h as i32, d.hc as i32, d.eps, self.hi, blk, s.iw.ptr);
         } else if inj {
             go!(self.c, self.q.grms_inj, ((n * d.hc) as u32, 1), 256;
                 hyper, hc.norm.ptr, s.normed.ptr, s.normed_h.ptr, d.h as i32, d.hc as i32, d.eps, self.hi, s.blk.ptr, s.iw.ptr);
@@ -6383,10 +6383,45 @@ impl Core {
         self.gemm_w(di.ptr, hc.r, d.w, s.normed_h.ptr, n, s.low.ptr, self.gw)?;
         go!(self.c, self.q.hc_low, (blocks(n * hc.r), 1), 256;
             s.low.ptr, s.lowh.ptr, s.iw.ptr, n as i32, hc.r as i32, hc.lr as i32, d.hc as f32, self.hi);
+        if self.up_folds(hc, n) {
+            return self.hc_up_fold(up.ptr, hc, n);
+        }
         self.gemm_w(up.ptr, d.w, hc.lr, s.lowh.ptr, n, s.mix.ptr, self.gw)?;
         go!(self.c, self.q.hc_fold, (blocks(n * d.h), 1), 256;
             s.mix.ptr, s.normed.ptr, s.folded.ptr, s.folded_h.ptr, n as i32, d.h as i32, d.hc as i32, self.hi);
         Ok(())
+    }
+
+    /// Whether the mix of `n` rows ends in `q4_hc_uf`: a prompt chunk in the fast precision on compute capability 8.0
+    /// and later (`CMF_QWEN_HC_UF=0`: the up GEMM and `q4_hc_fold`). It reads the normed rows in f16 alone.
+    fn up_folds(&self, hc: &Hc, n: usize) -> bool {
+        static V: OnceLock<bool> = OnceLock::new();
+        let d = &self.d;
+        *V.get_or_init(|| !std::env::var("CMF_QWEN_HC_UF").is_ok_and(|v| v.trim() == "0"))
+            && n > SMALL_ROWS
+            && self.hi != 0
+            && arch_num(self.c) >= 80
+            && d.hc == 4
+            && d.h.is_multiple_of(64)
+            && hc.lr.is_multiple_of(64)
+            && hc.lr > 0
+            && d.h.is_multiple_of(4)
+            && d.h <= 4096
+            && grms4()
+    }
+
+    /// The up product of `hc`'s plane `up` and the fold of `n` rows in one launch (`up_folds`).
+    fn hc_up_fold(&self, up: u64, hc: &Hc, n: usize) -> Res<()> {
+        let (d, s) = (&self.d, &self.s);
+        unsafe {
+            self.c.launch(
+                self.q.hc_uf,
+                (n.div_ceil(128) as u32, (d.h / 64) as u32),
+                512,
+                2 * (128 + 256) * 64 * 2,
+                kargs!(s.lowh.ptr, up, s.normed_h.ptr, s.folded.ptr, s.folded_h.ptr, n as i32, d.h as i32, hc.lr as i32),
+            )
+        }
     }
 
     /// The row groups of a wave launch of a down kernel (`hc_wave`): as many as make `nch` column chunks of blocks of
@@ -6525,6 +6560,9 @@ impl Core {
             s.low.ptr, s.lowh.ptr, s.iw.ptr, n as i32, hc.r as i32, hc.lr as i32, d.hc as f32, self.hi);
         // the up rows overwrite the plane only after the down GEMM read it (one stream)
         let wu = self.plane_q8(up)?;
+        if self.up_folds(hc, n) {
+            return self.hc_up_fold(wu, hc, n);
+        }
         self.gemm_w(wu, d.w, hc.lr, s.lowh.ptr, n, s.mix.ptr, self.gw)?;
         go!(self.c, self.q.hc_fold, (blocks(n * d.h), 1), 256;
             s.mix.ptr, s.normed.ptr, s.folded.ptr, s.folded_h.ptr, n as i32, d.h as i32, d.hc as i32, self.hi);
@@ -7753,7 +7791,9 @@ impl Core {
                     )
                 }?;
             }
-            go!(c, q.sm.exp_sum, (blocks(nt * d.h), 1), 256;
+            // the FP4 form leaves the places in f16
+            let (sum, per) = if tm > 0 { (q.exp_sumh, 4) } else { (q.sm.exp_sum, 1) };
+            go!(c, sum, (blocks(nt * d.h / per), 1), 256;
                 refp, s.sbuf.ptr, s.wts.ptr + (t0 * topk * 4) as u64, s.logits.ptr + (t0 * lw.r * 4) as u64, s.blk.ptr + (t0 * d.h * 4) as u64,
                 nt as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
             t0 = t1;
