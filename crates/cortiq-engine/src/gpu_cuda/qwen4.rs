@@ -81,11 +81,11 @@ macro_rules! qfuncs {
                 if let Ok(v) = std::env::var("CMF_QWEN_DEFS") {
                     defs.extend(v.split_whitespace().map(str::to_string));
                 }
-                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, qwen4_fp4.cu and qwen4_dflash.cu, in one file) from that file
+                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, qwen4_gdn.cu, qwen4_fp4.cu and qwen4_dflash.cu, in one file) from that file
                 // instead of the built-in one (kernel
                 // work without a rebuild; the launches must still match)
                 let file = std::env::var("CMF_QWEN_CU_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok());
-                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu")));
+                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_gdn.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu")));
                 // the block-scaled `mma` of the FP4 tensor cores is no part of the plain Blackwell target, only of its
                 // own one (`compute_120a`); an NVRTC that does not know that target leaves the f16 form
                 let own = (arch_num(c) == 120 && prompt_fp4() > 0).then(|| {
@@ -108,7 +108,7 @@ macro_rules! qfuncs {
     };
 }
 qfuncs!(
-    tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_out, norm_rope, idx_reduce,
+    tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_ctl, gdn_blk, gdn_out, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
     df_tap, df_norm, df_norm4, df_conv, df_qk, df_ctx, df_attn, df_attn4, df_glu, df_walk,
@@ -802,10 +802,27 @@ fn draft_vocab(recent: &[u32], vocab: usize) -> usize {
     if recent.len() >= 16 && out * 10 <= recent.len() { PREFIX } else { 0 }
 }
 
+/// Tokens of a run of the block scan, and the floats of its control matrices (`GDN_B`, `GDN_CTL` of `qwen4_gdn.cu`).
+const GDN_B: usize = 16;
+const GDN_CTL: usize = 2 * GDN_B * GDN_B + 2 * GDN_B;
+/// The longest window that stays with the token scan.
+const SCAN_B_MIN: usize = 64;
+
 /// The gated delta rule over `n` tokens from state `st` into `st2`: a state column per thread when the key
-/// width is 128 (`q4_gdn_scan_c`; `CMF_QWEN_SCAN_C=0` keeps the lane-per-four-rows kernel).
+/// width is 128 (`q4_gdn_scan_c`; `CMF_QWEN_SCAN_C=0` keeps the lane-per-four-rows kernel). A prompt's chunk goes 16
+/// tokens a step (`qwen4_gdn.cu`; `CMF_QWEN_SCAN_B=0`: a token a step), its control matrices in the scratch `ctl`
+/// (address, bytes).
 #[allow(clippy::too_many_arguments)]
-fn scan(c: &Ctx, q: &QFuncs, d: &Dims, mix: u64, gb: u64, st: u64, st2: u64, out: u64, n: usize) -> Res<()> {
+fn scan(c: &Ctx, q: &QFuncs, d: &Dims, mix: u64, gb: u64, st: u64, st2: u64, out: u64, n: usize, ctl: (u64, usize)) -> Res<()> {
+    static RUNS: OnceLock<bool> = OnceLock::new();
+    let by_run = *RUNS.get_or_init(|| !std::env::var("CMF_QWEN_SCAN_B").is_ok_and(|v| v.trim() == "0"));
+    let runs = n.div_ceil(GDN_B);
+    if by_run && n > SCAN_B_MIN && d.dk == 128 && d.dv.is_multiple_of(32) && d.nk > 0 && d.nv.is_multiple_of(d.nk) && runs * d.nv * GDN_CTL * 4 <= ctl.1 {
+        go!(c, q.gdn_ctl, (runs as u32, d.nk as u32), 256; mix, gb, ctl.0, n as i32, d.c_dim as i32, d.nv as i32, d.nk as i32);
+        go!(c, q.gdn_blk, (d.nv as u32, (d.dv / 32) as u32), 512;
+            mix, ctl.0, st, st2, out, n as i32, d.c_dim as i32, d.nv as i32, d.nk as i32, d.dv as i32);
+        return Ok(());
+    }
     static COL: OnceLock<bool> = OnceLock::new();
     let col = *COL.get_or_init(|| !std::env::var("CMF_QWEN_SCAN_C").is_ok_and(|v| v.trim() == "0"));
     // a state column split over GDN_PARTS lanes (`q4_gdn_scan_p`; Edge0-145B 16K prompt 4045 -> 4426 tok/s on a
@@ -6663,7 +6680,8 @@ impl Core {
             go!(c, q.gdn_gb, (blocks(n * d.nv), 1), 256;
                 s.ab.ptr, g.a_log.ptr, g.dt_bias.ptr, gb, n as i32, d.nv as i32);
         }
-        scan(c, q, d, mix, gb, g.s.ptr, g.s2.ptr, s.qo.ptr, n)?;
+        // the attention's query scratch is dead in a GDN layer
+        scan(c, q, d, mix, gb, g.s.ptr, g.s2.ptr, s.qo.ptr, n, (s.qq.ptr, s.qq.bytes))?;
         gdn_moved(g, d, hold);
         // the small path keeps the gated output in f32
         let direct = if small { g.out.mv() } else { None };
@@ -9355,7 +9373,7 @@ impl Seg {
                             go!(c, q.hist, (blocks(cap * d.c_dim), 1), 256;
                                 g.ring.ptr, g.t_s1.ptr, g.ring2.ptr, cap as i32, d.c_dim as i32, m as i32);
                         }
-                        scan(c, q, d, g.t_mix.ptr, g.t_gb.ptr, g.s.ptr, g.s2.ptr, s.qo.ptr, m)?;
+                        scan(c, q, d, g.t_mix.ptr, g.t_gb.ptr, g.s.ptr, g.s2.ptr, s.qo.ptr, m, (s.qq.ptr, s.qq.bytes))?;
                     }
                     std::mem::swap(&mut g.s, &mut g.s2);
                     if d.kk > 1 {
