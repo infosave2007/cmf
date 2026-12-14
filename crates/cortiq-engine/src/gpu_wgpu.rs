@@ -58,6 +58,9 @@ pub(crate) mod moe_cache;
 pub(crate) mod moe_stream;
 /// The MoE select for 257–512 experts (`moe_sel2`).
 pub(crate) mod moe_sel2;
+/// DeepSeek-V4.1's whole stack on the device (`dsv41_dev`).
+#[doc(hidden)]
+pub mod dsv41_dev;
 /// GLM-5.3's DSA on the token graph (`dsa`).
 pub(crate) mod dsa;
 /// Block-diffusion preview kernels of the batched graph (Clover).

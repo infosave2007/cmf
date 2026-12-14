@@ -24,6 +24,7 @@
 
 use super::super::htod;
 use super::*;
+use crate::dsv41::card_call::{Call, Ran, Want};
 use crate::dsv41::{Dsv41Cfg as Cfg, Dsv41Draft, Dsv41Expert, Dsv41Globals as Globals, Dsv41Layer as Layer};
 use crate::qtensor::QTensor;
 use std::sync::Mutex;
@@ -997,38 +998,6 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         slabs.report()
     );
     Ok(d)
-}
-
-/// `n` rows from `pos`: their embeddings, the n-gram memory's rows of every
-/// layer that has one (bf16, `[n][cols]`) and which rows are an image's (1:
-/// no n-gram memory, the router's other bias).
-pub(crate) struct Call<'a> {
-    pub embeds: &'a [f32],
-    pub engram: &'a [Vec<u16>],
-    pub flags: &'a [i32],
-    pub pos: usize,
-}
-
-/// The logits a call leaves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Want {
-    None,
-    Last,
-    /// Every row's, to the host.
-    All,
-    /// Every row's, on the card (`row`): a token and its drafts.
-    Keep,
-}
-
-/// What became of a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ran {
-    Yes,
-    /// The card holds another sequence, or not this one up to `pos`: the
-    /// caller sends it from its start.
-    Restart,
-    /// The card does not run this model.
-    No,
 }
 
 /// Runs the call on the card; the logits it was asked for in `logits`.

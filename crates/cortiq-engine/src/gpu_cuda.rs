@@ -4166,7 +4166,8 @@ pub fn dory_reset(id: u64) {
     hyb::dory::reset(id);
 }
 
-pub(crate) use hyb::dsv41::{Call as Dsv41Call, Ran as Dsv41Ran, Want as Dsv41Want, draft as dsv41_draft, row as dsv41_row};
+pub(crate) use hyb::dsv41::{draft as dsv41_draft, row as dsv41_row};
+use crate::dsv41::card_call::{Call as Dsv41Call, Ran as Dsv41Ran, Want as Dsv41Want};
 
 /// DeepSeek-V4.1's call on the card (`hyb::dsv41`).
 #[allow(clippy::too_many_arguments)]

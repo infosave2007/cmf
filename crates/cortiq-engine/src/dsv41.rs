@@ -1229,7 +1229,7 @@ pub struct Dsv41State {
     /// capture. Survives [`Dsv41State::clear`]: [`capture_window`] owns it.
     pub moe_capture: Option<Dsv41MoeCapture>,
     /// The sequence as a card has it (`card`); empty when the host runs it.
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "gpu")]
     card: card::Seq,
 }
 
@@ -1288,7 +1288,7 @@ impl Dsv41State {
             #[cfg(feature = "gpu")]
             gpu_moe_calls: 0,
             moe_capture: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(feature = "gpu")]
             card: card::Seq::default(),
         }
     }
@@ -1307,7 +1307,7 @@ impl Dsv41State {
 
     /// Rounds of drafts the card ran for this state, the drafts verified and
     /// the ones that held.
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "gpu")]
     pub fn draft_counts(&self) -> [u64; 3] {
         self.card.draft_counts()
     }
@@ -1332,7 +1332,7 @@ impl Dsv41State {
         if let Some(h) = &mut self.hash {
             h.reset();
         }
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "gpu")]
         self.card.clear();
     }
 }
@@ -2070,7 +2070,7 @@ fn fp8_activation_inplace(v: &mut [f32]) {
 /// tails apply it: the CPU tail here, the device frame with its
 /// `fp8_act_quant32` kernel (bit-identical to `fp8_activation_inplace`).
 /// [`v41_o_fp8_enabled`] for the device stack.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "gpu")]
 pub(crate) fn o_fp8_enabled() -> bool {
     v41_o_fp8_enabled()
 }
@@ -2799,7 +2799,7 @@ fn dsv41_cold_experts_cpu(
 /// fills faulting them in page by page (measured on an NVMe RAID that reads
 /// 7.7–12 GB/s directly: ~0.6 GB/s through faults). Advisory; resident pages
 /// cost a page-cache walk. `CMF_DSV41_WILLNEED=0` turns it off.
-fn will_need_experts(layer: &Dsv41Layer, picks: &[usize]) {
+pub(crate) fn will_need_experts(layer: &Dsv41Layer, picks: &[usize]) {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3292,7 +3292,7 @@ pub fn forward_token_masked_with_embedding(
     logits: &mut Vec<f32>,
     want_logits: bool,
 ) {
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "gpu")]
     if card::forward(
         globals,
         layers,
@@ -3509,7 +3509,7 @@ pub fn forward_chunk(
     pool: Option<&Pool>,
     logits: &mut Vec<f32>,
 ) {
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "gpu")]
     if card::forward(globals, layers, cfg, st, ids, start, |_| true, |_| None, pool, true, false, logits) {
         return;
     }
@@ -3547,7 +3547,7 @@ pub fn forward_chunk_masked_with_embeddings(
 ) {
     assert_eq!(ids.len(), embeddings.len());
     assert_eq!(ids.len(), participates.len());
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "gpu")]
     if card::forward(
         globals,
         layers,
@@ -3593,12 +3593,12 @@ pub fn forward_all(
     pool: Option<&Pool>,
     logits: &mut Vec<f32>,
 ) -> bool {
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "gpu")]
     {
         st.clear();
         return card::forward(globals, layers, cfg, st, ids, 0, |_| true, |_| None, pool, true, true, logits);
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(feature = "gpu"))]
     false
 }
 
@@ -3608,15 +3608,89 @@ pub fn prompt_rows(host: usize) -> usize {
     if crate::gpu_cuda::selected() {
         return crate::gpu_cuda::dsv41_rows().max(host);
     }
+    #[cfg(feature = "gpu")]
+    if crate::gpu_wgpu::dsv41_dev::wanted() {
+        return crate::gpu_wgpu::dsv41_dev::bmax().max(host);
+    }
     host
 }
 
-/// The stack on a card (`gpu_cuda::hyb::dsv41`): what the host keeps for it.
-#[cfg(feature = "cuda")]
+/// What a device's stack is called with (`gpu_cuda::hyb::dsv41`,
+/// `gpu_wgpu::dsv41_dev`).
+#[cfg(feature = "gpu")]
+pub(crate) mod card_call {
+    /// `n` rows from `pos`: their embeddings, the n-gram memory's rows of every
+    /// layer that has one (bf16, `[n][cols]`) and which rows are an image's (1:
+    /// no n-gram memory, the router's other bias).
+    pub(crate) struct Call<'a> {
+        pub embeds: &'a [f32],
+        pub engram: &'a [Vec<u16>],
+        pub flags: &'a [i32],
+        pub pos: usize,
+    }
+
+    /// The logits a call leaves.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Want {
+        None,
+        Last,
+        /// Every row's, to the host.
+        All,
+        /// Every row's, on the card (`row`): a token and its drafts.
+        Keep,
+    }
+
+    /// What became of a call.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Ran {
+        Yes,
+        /// The card holds another sequence, or not this one up to `pos`: the
+        /// caller sends it from its start.
+        Restart,
+        /// The card does not run this model.
+        No,
+    }
+}
+
+/// The stack on a card (`gpu_cuda::hyb::dsv41`, `gpu_wgpu::dsv41_dev`): what
+/// the host keeps for it.
+#[cfg(feature = "gpu")]
 mod card {
+    use super::card_call::{Call, Ran, Want};
     use super::*;
-    use crate::gpu_cuda::{Dsv41Call, Dsv41Ran, Dsv41Want, dsv41_draft, dsv41_forward, dsv41_row, selected};
+    use crate::gpu_wgpu::dsv41_dev;
     use std::time::Instant;
+
+    #[cfg(feature = "cuda")]
+    fn on_cuda() -> bool {
+        crate::gpu_cuda::selected()
+    }
+
+    fn selected() -> bool {
+        #[cfg(feature = "cuda")]
+        if on_cuda() {
+            return true;
+        }
+        dsv41_dev::wanted()
+    }
+
+    /// The kept row `r` of the last call.
+    fn row(id: u64, r: usize, logits: &mut Vec<f32>) -> bool {
+        #[cfg(feature = "cuda")]
+        if on_cuda() {
+            return crate::gpu_cuda::dsv41_row(id, r, logits);
+        }
+        dsv41_dev::row(id, r, logits)
+    }
+
+    /// A round of drafts after `anchor` at `pos`, and how sure the drafter is of each.
+    fn draft(id: u64, g: &Dsv41Globals, cfg: &Dsv41Cfg, anchor: u32, pos: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+        #[cfg(feature = "cuda")]
+        if on_cuda() {
+            return crate::gpu_cuda::dsv41_draft(id, g, cfg, anchor, pos);
+        }
+        dsv41_dev::draft(id, g, cfg, anchor, pos)
+    }
 
     /// The running sequence's tokens, for the card to start over with (another
     /// sequence took it) or the host to go on from (the card gave up).
@@ -3846,8 +3920,8 @@ mod card {
 
     /// Rows `from ..` of the sequence through the card.
     #[allow(clippy::too_many_arguments)]
-    fn send(g: &Dsv41Globals, layers: &[Dsv41Layer], cfg: &Dsv41Cfg, st: &mut Dsv41State, from: usize, pool: Option<&Pool>, want: Dsv41Want, logits: &mut Vec<f32>) -> Dsv41Ran {
-        let Some(model) = layers.first().and_then(|l| l.wq_b.model_arc()) else { return Dsv41Ran::No };
+    fn send(g: &Dsv41Globals, layers: &[Dsv41Layer], cfg: &Dsv41Cfg, st: &mut Dsv41State, from: usize, pool: Option<&Pool>, want: Want, logits: &mut Vec<f32>) -> Ran {
+        let Some(model) = layers.first().and_then(|l| l.wq_b.model_arc()) else { return Ran::No };
         let n = st.card.tokens.len() - from;
         let mut embeds = vec![0f32; n * cfg.dim];
         let mut hashes: Vec<Vec<usize>> = vec![Vec::new(); cfg.engram_layers.len()];
@@ -3873,8 +3947,12 @@ mod card {
             .map(|(e, ix)| lookup(e, &hashes[ix], pool))
             .collect();
         let flags: Vec<i32> = st.card.live[from..].iter().map(|&l| i32::from(!l)).collect();
-        let call = Dsv41Call { embeds: &embeds, engram: &engram, flags: &flags, pos: from };
-        dsv41_forward(st.gpu_kv_id, &model, g, layers, cfg, &call, want, logits)
+        let call = Call { embeds: &embeds, engram: &engram, flags: &flags, pos: from };
+        #[cfg(feature = "cuda")]
+        if on_cuda() {
+            return crate::gpu_cuda::dsv41_forward(st.gpu_kv_id, &model, g, layers, cfg, &call, want, logits);
+        }
+        dsv41_dev::forward(st.gpu_kv_id, &model, g, layers, cfg, &call, want, logits)
     }
 
     /// `ids` from `start` on the card: the last row's logits (`all`: every
@@ -3905,7 +3983,7 @@ mod card {
         // a token on its own: drafted by the last call, or worth a round itself
         let step = ids.len() == 1 && want && !all && live(0) && embed(0).is_none();
         if let Some(r) = st.card.drafted(start, step.then(|| ids[0])) {
-            if dsv41_row(st.gpu_kv_id, r, logits) {
+            if row(st.gpu_kv_id, r, logits) {
                 st.pos = start;
                 return true;
             }
@@ -3922,7 +4000,7 @@ mod card {
         let mut claim = Vec::new();
         if step && start > 0 && g.draft.is_some() && st.card.spec.wants() {
             let t = Instant::now();
-            if let Some((drafts, mut p)) = dsv41_draft(st.gpu_kv_id, g, cfg, ids[0], start) {
+            if let Some((drafts, mut p)) = draft(st.gpu_kv_id, g, cfg, ids[0], start) {
                 let k = st.card.spec.keep(&p, t.elapsed().as_secs_f32() * 1e3);
                 p.truncate(k);
                 st.card.tokens.extend_from_slice(&drafts[..k]);
@@ -3931,15 +4009,15 @@ mod card {
             }
         }
         let kind = match (want, all) {
-            _ if !claim.is_empty() => Dsv41Want::Keep,
-            (false, _) => Dsv41Want::None,
-            (_, true) => Dsv41Want::All,
-            _ => Dsv41Want::Last,
+            _ if !claim.is_empty() => Want::Keep,
+            (false, _) => Want::None,
+            (_, true) => Want::All,
+            _ => Want::Last,
         };
         let t = Instant::now();
         let mut ran = send(g, layers, cfg, st, start, pool, kind, logits);
-        if kind == Dsv41Want::Keep {
-            if ran == Dsv41Ran::Yes && dsv41_row(st.gpu_kv_id, 0, logits) {
+        if kind == Want::Keep {
+            if ran == Ran::Yes && row(st.gpu_kv_id, 0, logits) {
                 st.card.spec.ran(claim.len() + 1, t.elapsed().as_secs_f32() * 1e3);
                 st.card.spec.round(claim.len());
                 st.card.ahead = Some(Ahead { base: start, claim, held: 0 });
@@ -3947,16 +4025,16 @@ mod card {
                 return true;
             }
             st.card.truncate(start + 1);
-            if ran == Dsv41Ran::Yes {
-                ran = Dsv41Ran::Restart;
+            if ran == Ran::Yes {
+                ran = Ran::Restart;
             }
         }
-        if ran == Dsv41Ran::Restart && !all {
-            ran = send(g, layers, cfg, st, 0, pool, if want { Dsv41Want::Last } else { Dsv41Want::None }, logits);
-        } else if step && ran == Dsv41Ran::Yes {
+        if ran == Ran::Restart && !all {
+            ran = send(g, layers, cfg, st, 0, pool, if want { Want::Last } else { Want::None }, logits);
+        } else if step && ran == Ran::Yes {
             st.card.spec.ran(1, t.elapsed().as_secs_f32() * 1e3);
         }
-        if ran == Dsv41Ran::Yes {
+        if ran == Ran::Yes {
             st.pos = start + ids.len() - 1;
             return true;
         }
