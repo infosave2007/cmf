@@ -10736,13 +10736,7 @@ fn prepare_dsv41_cli_messages(
         },
     )
     .map_err(|e| anyhow::anyhow!(e))?;
-    dsv41_vision::prepare_vl_inputs(
-        &encoded.prompt,
-        &encoded.images,
-        &pipeline.tokenizer,
-        &vision,
-    )
-    .map_err(|e| anyhow::anyhow!(e))
+    dsv41_vision::prepare_vl_inputs(&encoded, &pipeline.tokenizer, &vision).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Token ids for `CMF_PROMPT_IDS`: a JSON array (`[1, 2, 3]`) or plain ids

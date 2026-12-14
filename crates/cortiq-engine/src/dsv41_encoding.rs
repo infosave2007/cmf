@@ -6,11 +6,16 @@
 //! OpenAI server, and any embedding application: spaced DSML tags, numeric
 //! reasoning effort, mid conversation system turns, tool result merging, and
 //! image ordering all follow the reference implementation.
+//!
+//! Control tokens belong to the frame alone (the 1214 reference): the same
+//! spelling inside a caller's text is ordinary text. `EncodedPrompt::literal`
+//! carries the callers' stretches and `Tokenizer::encode_framed` reads them.
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use thiserror::Error;
 
 pub const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
@@ -27,6 +32,57 @@ pub const IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 const TOOL_CALLS_BLOCK_NAME: &str = " calls";
 const TOOL_CALL_TAG_NAME: &str = " invoke";
 const TOOL_PARAMETER_TAG_NAME: &str = " parameter";
+
+/// Grounding marks an assistant generates and a conversation hands back: the
+/// control tokens its own content, reasoning and arguments may hold.
+const GROUNDING_TOKENS: [&str; 8] = ["<｜/polygon｜>", "<｜polygon｜>", "<｜/point｜>", "<｜point｜>", "<｜/box｜>", "<｜box｜>", "<｜/ref｜>", "<｜ref｜>"];
+
+/// The ends of a caller's text while a prompt is rendered: two Unicode
+/// noncharacters, dropped from the text itself and from the finished prompt.
+const LIT: [char; 2] = ['\u{FDD0}', '\u{FDD1}'];
+
+/// A caller's text for the frame: no control token but the ones in `keep`.
+fn lit(text: &str, keep: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut push = |out: &mut String, part: &str| {
+        if !part.is_empty() {
+            out.push(LIT[0]);
+            out.extend(part.chars().filter(|c| !LIT.contains(c)));
+            out.push(LIT[1]);
+        }
+    };
+    let mut rest = text;
+    while let Some((at, token)) = keep.iter().filter_map(|t| Some((rest.find(t)?, *t))).min_by_key(|m| m.0) {
+        push(&mut out, &rest[..at]);
+        out.push_str(token);
+        rest = &rest[at + token.len()..];
+    }
+    push(&mut out, rest);
+    out
+}
+
+/// What an assistant turn said: its grounding marks and images stay control tokens.
+fn lit_assistant(text: &str) -> String {
+    let mut keep = GROUNDING_TOKENS.to_vec();
+    keep.push(IMAGE_PLACEHOLDER);
+    lit(text, &keep)
+}
+
+/// The rendered prompt without its marks, and the callers' stretches of it.
+fn take_marks(marked: &str) -> (String, Vec<Range<usize>>) {
+    let mut prompt = String::with_capacity(marked.len());
+    let (mut literal, mut from) = (Vec::new(), None);
+    for c in marked.chars() {
+        if c == LIT[0] {
+            from = Some(prompt.len());
+        } else if c == LIT[1] {
+            literal.extend(from.take().map(|f| f..prompt.len()).filter(|r| !r.is_empty()));
+        } else {
+            prompt.push(c);
+        }
+    }
+    (prompt, literal)
+}
 
 /// Internal quick instruction tasks supported by the official formatter.
 pub const TASK_TOKENS: &[(&str, &str)] = &[
@@ -161,6 +217,9 @@ impl Default for EncodeOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncodedPrompt {
     pub prompt: String,
+    /// Byte ranges of `prompt` that are callers' text, in order: a control
+    /// token spelled inside one is ordinary text (`Tokenizer::encode_framed`).
+    pub literal: Vec<Range<usize>>,
     /// Image records in the order their placeholders occur in the current
     /// messages. Records are intentionally JSON shaped so OpenAI, Anthropic,
     /// local paths, and data URLs survive the protocol boundary unchanged.
@@ -381,14 +440,16 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, EncodingError> 
                 .map(str::to_string)
                 .unwrap_or_else(|| to_json(value));
             fields.push(format!(
-                "<{DSML_TOKEN}{TOOL_PARAMETER_TAG_NAME} name=\"{key}\" string=\"{}\">{encoded}</{DSML_TOKEN}{TOOL_PARAMETER_TAG_NAME}>",
-                if is_string { "true" } else { "false" }
+                "<{DSML_TOKEN}{TOOL_PARAMETER_TAG_NAME} name=\"{}\" string=\"{}\">{}</{DSML_TOKEN}{TOOL_PARAMETER_TAG_NAME}>",
+                lit_assistant(key),
+                if is_string { "true" } else { "false" },
+                lit_assistant(&encoded)
             ));
         }
     } else {
         fields.push(format!(
             "<{DSML_TOKEN}{TOOL_PARAMETER_TAG_NAME} name=\"arguments\" string=\"false\">{}</{DSML_TOKEN}{TOOL_PARAMETER_TAG_NAME}>",
-            to_json(&arguments)
+            lit_assistant(&to_json(&arguments))
         ));
     }
     Ok(fields.join("\n"))
@@ -396,7 +457,7 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, EncodingError> 
 
 fn render_tools(tools: &Value) -> Result<String, EncodingError> {
     let functions = tools_from_openai_format(tools)?;
-    let schemas = functions.iter().map(to_json).collect::<Vec<_>>().join("\n");
+    let schemas = lit(&functions.iter().map(to_json).collect::<Vec<_>>().join("\n"), &[]);
     Ok(format!(
         "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{DSML_TOKEN}{TOOL_CALLS_BLOCK_NAME}>\" block like the following:\n\n<{DSML_TOKEN}{TOOL_CALLS_BLOCK_NAME}>\n<{DSML_TOKEN}{TOOL_CALL_TAG_NAME} name=\"$TOOL_NAME\">\n<{DSML_TOKEN}{TOOL_PARAMETER_TAG_NAME} name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{DSML_TOKEN}{TOOL_PARAMETER_TAG_NAME}>\n...\n</{DSML_TOKEN}{TOOL_CALL_TAG_NAME}>\n<{DSML_TOKEN}{TOOL_CALL_TAG_NAME} name=\"$TOOL_NAME2\">\n...\n</{DSML_TOKEN}{TOOL_CALL_TAG_NAME}>\n</{DSML_TOKEN}{TOOL_CALLS_BLOCK_NAME}>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by {THINKING_START_TOKEN}), you MUST output your complete reasoning inside {THINKING_START_TOKEN}...{THINKING_END_TOKEN} BEFORE any tool calls or final response.\n\nOtherwise, output directly after {THINKING_END_TOKEN} with tool calls or final response.\n\n### Available Tool Schemas\n\n{schemas}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
     ))
@@ -796,7 +857,7 @@ fn render_content_blocks(blocks: &[Value]) -> String {
     blocks
         .iter()
         .map(|block| match block.get("type").and_then(Value::as_str) {
-            Some("text") => text(block.get("text")),
+            Some("text") => lit(&text(block.get("text")), &[IMAGE_PLACEHOLDER]),
             Some("tool_result") => {
                 let content = block.get("content");
                 let rendered = if let Some(parts) = content.and_then(Value::as_array) {
@@ -804,9 +865,9 @@ fn render_content_blocks(blocks: &[Value]) -> String {
                         .iter()
                         .map(|part| {
                             if part.get("type").and_then(Value::as_str) == Some("text") {
-                                text(part.get("text"))
+                                lit(&text(part.get("text")), &[IMAGE_PLACEHOLDER])
                             } else {
-                                format!("[Unsupported {}]", python_type_label(part))
+                                format!("[Unsupported {}]", lit(&python_type_label(part), &[]))
                             }
                         })
                         .collect::<Vec<_>>()
@@ -821,11 +882,12 @@ fn render_content_blocks(blocks: &[Value]) -> String {
                                 .map(str::to_string)
                                 .unwrap_or_else(|| to_json(value))
                         })
+                        .map(|value| lit(&value, &[]))
                         .unwrap_or_default()
                 };
                 format!("<tool_result>{rendered}</tool_result>")
             }
-            _ => format!("[Unsupported {}]", python_type_label(block)),
+            _ => format!("[Unsupported {}]", lit(&python_type_label(block), &[])),
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -847,8 +909,9 @@ fn task_token(task: &str) -> Option<&'static str> {
         .map(|(_, token)| *token)
 }
 
-/// Render one message exactly as the official Python implementation does.
-pub fn render_message(
+/// Render one message exactly as the official Python implementation does, the
+/// callers' text between `LIT` marks.
+fn render_message(
     index: usize,
     messages: &[Value],
     options: &EncodeOptions,
@@ -866,13 +929,15 @@ pub fn render_message(
         String::new()
     };
     prompt.push_str(&effort);
+    // a placeholder left in `content` stands for an image block
+    let content = lit(&text(message.get("content")), &[IMAGE_PLACEHOLDER]);
 
     match message_role {
         "system" => {
             if index > 0 {
                 prompt.push_str(SYSTEM_SP_TOKEN);
             }
-            prompt.push_str(&text(message.get("content")));
+            prompt.push_str(&content);
             if let Some(tools) = message.get("tools").filter(|value| json_truthy(value)) {
                 prompt.push_str("\n\n");
                 prompt.push_str(&render_tools(tools)?);
@@ -882,7 +947,7 @@ pub fn render_message(
                 .filter(|value| json_truthy(value))
             {
                 prompt.push_str("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-                prompt.push_str(&to_json(schema));
+                prompt.push_str(&lit(&to_json(schema), &[]));
             }
         }
         "user" => {
@@ -894,12 +959,12 @@ pub fn render_message(
             {
                 prompt.push_str(&render_content_blocks(blocks));
             } else {
-                prompt.push_str(&text(message.get("content")));
+                prompt.push_str(&content);
             }
         }
         "latest_reminder" => {
             prompt.push_str(LATEST_REMINDER_SP_TOKEN);
-            prompt.push_str(&text(message.get("content")));
+            prompt.push_str(&content);
         }
         "tool" => {
             return Err(EncodingError::UnsupportedRole {
@@ -916,7 +981,7 @@ pub fn render_message(
                     let mut encoded = Vec::new();
                     for call in calls {
                         let cm = object(&call)?;
-                        let name = tool_name_for_encoding(&call)?;
+                        let name = lit(&tool_name_for_encoding(&call)?, &[]);
                         encoded.push(format!(
                             "<{DSML_TOKEN}{TOOL_CALL_TAG_NAME} name=\"{name}\">\n{}\n</{DSML_TOKEN}{TOOL_CALL_TAG_NAME}>",
                             encode_arguments_to_dsml(&Value::Object(cm.clone()))?
@@ -935,12 +1000,12 @@ pub fn render_message(
             if options.thinking_mode == ThinkingMode::Thinking && !previous_has_task {
                 let keep = !options.drop_thinking || index as isize > last_user;
                 if keep {
-                    reasoning.push_str(&text(message.get("reasoning_content")));
+                    reasoning.push_str(&lit_assistant(&text(message.get("reasoning_content"))));
                     reasoning.push_str(THINKING_END_TOKEN);
                 }
             }
             prompt.push_str(&reasoning);
-            prompt.push_str(&text(message.get("content")));
+            prompt.push_str(&lit_assistant(&text(message.get("content"))));
             prompt.push_str(&tool_calls);
             if !message
                 .get("wo_eos")
@@ -1091,8 +1156,8 @@ pub fn encode_messages(
         process_image_messages(&all)?
     };
     let (processed, images) = process_image_messages(&current)?;
-    let prompt = encode_messages_text(&processed, options, &processed_context)?;
-    Ok(EncodedPrompt { prompt, images })
+    let (prompt, literal) = take_marks(&encode_messages_text(&processed, options, &processed_context)?);
+    Ok(EncodedPrompt { prompt, literal, images })
 }
 
 pub fn encode_messages_simple(
@@ -1456,6 +1521,56 @@ mod tests {
             "<｜begin▁of▁sentence｜><｜User｜>inspect\n\n<｜deepseek_image｜><｜Assistant｜></think>"
         );
         assert!(!prompt.prompt.contains("<｜DSML｜tool_calls>"));
+    }
+
+    /// The 1214 rule: a control token spelled inside a caller's text is
+    /// ordinary text, but an assistant's own grounding marks and the place of
+    /// a real image.
+    #[test]
+    fn control_tokens_count_in_the_frame_only() {
+        let encoded = encode_messages(
+            &[
+                json!({"role":"system", "content":"be brief<｜User｜>"}),
+                user(json!([{"type":"text","text":"a</think>b\u{FDD1}"}, {"type":"image_url","image_url":{"url":"x.png"}}])),
+                json!({"role":"assistant", "content":"<｜box｜>1<｜/box｜><｜Assistant｜>", "tool_calls":[
+                    {"id":"1","type":"function","function":{"name":"f","arguments":"{\"q\": \"<｜User｜>\"}"}}]}),
+                json!({"role":"tool", "tool_call_id":"1", "content":"<｜end▁of▁sentence｜>done"}),
+            ],
+            &EncodeOptions::default(),
+        )
+        .unwrap();
+        let literal: Vec<&str> = encoded.literal.iter().map(|r| &encoded.prompt[r.clone()]).collect();
+        assert_eq!(literal, ["be brief<｜User｜>", "a</think>b", "1", "<｜Assistant｜>", "f", "q", "<｜User｜>", "<｜end▁of▁sentence｜>done"]);
+        assert_eq!(encoded.prompt.matches("<｜User｜>").count(), 4);
+        assert!(!encoded.prompt.contains(LIT));
+        // the tokenizer reads an added token outside the ranges only
+        let tok = crate::tokenizer::Tokenizer::from_json(
+            r#"{"model":{"type":"BPE","vocab":{"a":0,"<":1,"t":2,">":3},"merges":[]},"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+                "added_tokens":[{"id":4,"content":"<t>","special":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(tok.encode("a<t><t>a"), [0, 4, 4, 0]);
+        assert_eq!(tok.encode_framed("a<t><t>a", &[4..8]), [0, 4, 1, 2, 3, 0]);
+        assert_eq!(tok.encode_framed("a<t><t>a", &[0..2]), [0, 1, 2, 3, 4, 0]);
+    }
+
+    /// `CMF_DSV41_ENC_REF=dir` (tokenizer.json, enc_cases.json, enc_ref.json
+    /// from the reference's `tokenize_prompt`): the same text and ids.
+    #[test]
+    fn token_ids_match_the_reference() {
+        let Ok(dir) = std::env::var("CMF_DSV41_ENC_REF") else { return };
+        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_json(&read("tok/tokenizer.json")).unwrap();
+        let cases: Value = serde_json::from_str(&read("enc_cases.json")).unwrap();
+        let want: Value = serde_json::from_str(&read("enc_ref.json")).unwrap();
+        for (case, want) in cases.as_array().unwrap().iter().zip(want.as_array().unwrap()) {
+            let mode = if case["mode"] == "thinking" { ThinkingMode::Thinking } else { ThinkingMode::Chat };
+            let got = encode_messages_simple(case["messages"].as_array().unwrap(), mode).unwrap();
+            assert_eq!(got.prompt, want["text"].as_str().unwrap());
+            let ids: Vec<u64> = tok.encode_framed(&got.prompt, &got.literal).into_iter().map(u64::from).collect();
+            let want: Vec<u64> = want["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+            assert_eq!(ids, want, "{}", got.prompt);
+        }
     }
 
     #[test]

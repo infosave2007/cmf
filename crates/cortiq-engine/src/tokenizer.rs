@@ -743,7 +743,41 @@ impl Tokenizer {
 
     /// Encode text to token IDs.
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let mut ids = Vec::new();
+        self.encode_between(text, &self.added_in(text))
+    }
+
+    /// Encode a rendered prompt whose `literal` byte ranges (in order) are its
+    /// callers' text: an added token counts in the frame around them only, the
+    /// same spelling inside a range is ordinary text.
+    pub fn encode_framed(&self, text: &str, literal: &[std::ops::Range<usize>]) -> Vec<u32> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        for r in literal.iter().cloned().chain([text.len()..text.len()]) {
+            found.extend(self.added_in(&text[at..r.start]).into_iter().map(|(p, n, id)| (at + p, n, id)));
+            at = r.end;
+        }
+        self.encode_between(text, &found)
+    }
+
+    /// `text` around the added tokens found in it, as (offset, bytes, id).
+    fn encode_between(&self, text: &str, found: &[(usize, usize, u32)]) -> Vec<u32> {
+        // `prepend_scheme: "first"` marks only the section that starts at
+        // offset 0 — HF drops the ▁ for everything after an added token,
+        // which is why a chat prompt opening with <|im_start|> tokenizes
+        // the same either way and only raw prompts were wrong.
+        let (mut ids, mut at, mut head) = (Vec::new(), 0, true);
+        for &(pos, len, id) in found {
+            self.encode_segment_at(&text[at..pos], head, &mut ids);
+            ids.push(id);
+            (at, head) = (pos + len, false);
+        }
+        self.encode_segment_at(&text[at..], head, &mut ids);
+        ids
+    }
+
+    /// The added tokens of `text` (offset, bytes, id), left to right.
+    fn added_in(&self, text: &str) -> Vec<(usize, usize, u32)> {
+        let mut found = Vec::new();
         // Added tokens match on raw text (normalized: false), longest first.
         let mut at = 0;
         // Next occurrence of each added token at or after `at`. A token is
@@ -752,12 +786,7 @@ impl Tokenizer {
         // token and per match made long chat-format text quadratic.
         let mut next: Vec<Option<usize>> =
             self.added.iter().map(|(content, _)| text.find(content.as_str())).collect();
-        // `prepend_scheme: "first"` marks only the section that starts at
-        // offset 0 — HF drops the ▁ for everything after an added token,
-        // which is why a chat prompt opening with <|im_start|> tokenizes
-        // the same either way and only raw prompts were wrong.
-        let mut head = true;
-        'outer: while at < text.len() {
+        while at < text.len() {
             let mut best: Option<(usize, usize, u32)> = None; // (pos, len, id)
             for (i, (content, id)) in self.added.iter().enumerate() {
                 if next[i].is_some_and(|p| p < at) {
@@ -776,20 +805,11 @@ impl Tokenizer {
                     }
                 }
             }
-            match best {
-                Some((pos, len, id)) => {
-                    self.encode_segment_at(&text[at..pos], head, &mut ids);
-                    ids.push(id);
-                    at = pos + len;
-                    head = false;
-                }
-                None => {
-                    self.encode_segment_at(&text[at..], head, &mut ids);
-                    break 'outer;
-                }
-            }
+            let Some((pos, len, id)) = best else { break };
+            found.push((pos, len, id));
+            at = pos + len;
         }
-        ids
+        found
     }
 
     /// Encode text as PLAIN text: the whole input is one added-token-free

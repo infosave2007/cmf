@@ -448,8 +448,7 @@ pub fn load_image(
 /// span.  The tokenizer must expose `<｜deepseek_image｜>` as one added token;
 /// a mismatched known id is rejected rather than silently feeding text tokens.
 pub fn prepare_vl_inputs(
-    prompt: &str,
-    images: &[Value],
+    prompt: &crate::dsv41_encoding::EncodedPrompt,
     tokenizer: &Tokenizer,
     config: &VisionConfig,
 ) -> Result<PreparedVlInputs, String> {
@@ -463,7 +462,8 @@ pub fn prepare_vl_inputs(
             ));
         }
     }
-    let prompt_tokens = tokenizer.encode(prompt);
+    let images = &prompt.images;
+    let prompt_tokens = tokenizer.encode_framed(&prompt.prompt, &prompt.literal);
     let placeholders = prompt_tokens
         .iter()
         .filter(|&&token| token == image_token_id)

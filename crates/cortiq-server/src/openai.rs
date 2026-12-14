@@ -1297,7 +1297,7 @@ pub fn encode_dsv41_messages(
     )
     .map_err(|error| error.to_string())?;
     let prepared =
-        dsv41_vision::prepare_vl_inputs(&encoded.prompt, &encoded.images, tokenizer, config)
+        dsv41_vision::prepare_vl_inputs(&encoded, tokenizer, config)
             .map_err(|error| error.to_string())?;
     Ok(PromptIngress {
         token_ids: prepared.token_ids,
