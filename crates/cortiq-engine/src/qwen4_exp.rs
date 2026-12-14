@@ -5169,6 +5169,7 @@ fn cuda_spec_round(
     all_ids: &[u32],
     pool: Option<&Pool>,
     is_stop: &dyn Fn(u32) -> bool,
+    mut pick: Option<SpecPick<'_>>,
 ) -> Option<SpecRound> {
     if state.cuda_off || next_pos == 0 || all_ids.len() != next_pos + 1 || state.pos != next_pos || state.token_history.len() != next_pos {
         return None;
@@ -5178,7 +5179,8 @@ fn cuda_spec_round(
         Some(d) if d.pos == next_pos => d.tape(),
         _ => return None,
     };
-    let budget = state.draft_budget;
+    // a sampled round draws from the rows' logits on the host: a window of the rows the card keeps
+    let budget = if pick.is_some() { state.draft_budget.min(crate::gpu_cuda::qwen4::ROWS_KEPT - 1) } else { state.draft_budget };
     let mut drafts: Vec<u32> = Vec::new();
     if let Some(sc) = sc {
         state.cuda_copy.account(all_ids);
@@ -5284,7 +5286,7 @@ fn cuda_spec_round(
     if ncu_on {
         dev.profiler_range(true);
     }
-    let res = (|| -> Result<(usize, Vec<f32>), String> {
+    let res = (|| -> Result<(usize, Vec<f32>, Option<u32>), String> {
         let mut emb = vec![0.0f32; ids.len() * h];
         for (row, &id) in emb.chunks_mut(h).zip(&ids) {
             if (id as usize) < globals.embed.rows() {
@@ -5305,10 +5307,24 @@ fn cuda_spec_round(
             return Err("qwen4 cuda: a window came back short".into());
         }
         let mut a = 0;
-        while a < k && row_ids[a] == drafts[a] && !is_stop(drafts[a]) {
-            a += 1;
-        }
+        let mut bonus = None;
         let mut logits: Vec<f32> = Vec::new();
+        if let Some(pick) = pick.as_mut() {
+            // sampled: the plain sampler's draw at each row, a draft held while the draw is it
+            while a < k {
+                dev.window_row(a, &mut logits)?;
+                let s = pick(&logits, &drafts[..a]);
+                if s != drafts[a] || is_stop(s) {
+                    bonus = Some(s);
+                    break;
+                }
+                a += 1;
+            }
+        } else {
+            while a < k && row_ids[a] == drafts[a] && !is_stop(drafts[a]) {
+                a += 1;
+            }
+        }
         let settled = dev.settle(a + 1, &mut logits)?;
         let t_settle = t_settle.elapsed();
         if !settled {
@@ -5342,13 +5358,17 @@ fn cuda_spec_round(
                 t_host.as_secs_f64() * 1e3
             );
         }
-        Ok((a, logits))
+        if bonus.is_some() {
+            // the next token is drawn already
+            logits.clear();
+        }
+        Ok((a, logits, bonus))
     })();
     if ncu_on {
         dev.profiler_range(false);
     }
     match res {
-        Ok((a, logits)) => {
+        Ok((a, logits, bonus)) => {
             state.token_history.extend_from_slice(&ids[..a + 1]);
             state.pos = next_pos + a + 1;
             state.cuda = Some(dev);
@@ -5356,7 +5376,7 @@ fn cuda_spec_round(
                 let shallow = state.mtp.as_ref().is_some_and(|h| h.shallow);
                 state.cuda_draft.note(k, a, shallow);
             }
-            Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k, bonus: None })
+            Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k, bonus })
         }
         Err(e) => {
             host_fallback_or_exit(&e);
@@ -10223,11 +10243,7 @@ pub fn spec_round(
     }
     #[cfg(feature = "cuda")]
     if crate::gpu_cuda::selected() {
-        // the card's rounds accept by argmax only
-        if pick.is_some() {
-            return None;
-        }
-        return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop);
+        return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop, pick);
     }
     // a cut stack drafts and accepts on the last run's card (the draft head lives there)
     if let Some(&card) = state.split_cards.get(state.split.len()).filter(|_| !state.split.is_empty()) {

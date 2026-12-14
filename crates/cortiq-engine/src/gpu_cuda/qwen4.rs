@@ -45,6 +45,8 @@ const DS_BUDGET: usize = 256 << 20;
 pub(crate) const MAX_CHUNK: usize = 8192;
 /// Token rows the small path takes: a decode step or a verify round.
 const SMALL_ROWS: usize = 8;
+/// The longest window whose rows' logits all stay on the card (`Dev::window_row`).
+pub(crate) const ROWS_KEPT: usize = SMALL_ROWS;
 /// Picks (token rows x top-k) a latent layer still computes straight from the NVFP4 slots; past
 /// them a chunk expands each sub-batch's experts for the batched GEMMs.
 const LAT_PICKS: usize = 512;
@@ -5912,6 +5914,23 @@ impl Dev {
     /// then keeps the rows that stand.
     pub(crate) fn spec(&mut self, layers: &[Layer], emb: &[f32], ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, ids: &mut Vec<u32>) -> Res<()> {
         self.pass(layers, emb, ple, pos0, true, Out::Rows(ids))
+    }
+
+    /// The logits of row `r` of the window `spec` ran (up to `ROWS_KEPT` rows), before it is settled: a sampled
+    /// round draws from them.
+    pub(crate) fn window_row(&mut self, r: usize, logits: &mut Vec<f32>) -> Res<()> {
+        let seg = self.segs.last_mut().ok_or("qwen4 cuda: no card")?;
+        let c = seg.k.c;
+        super::on_card(c, || {
+            let _st = c.st.lock().unwrap();
+            c.current()?;
+            match seg.pending {
+                Some((_, n)) if n <= ROWS_KEPT && r < n => {
+                    seg.k.logits_out(seg.k.s.out.ptr + (r * seg.k.d.vocab * 4) as u64, logits, seg.logits_pin.as_ref())
+                }
+                _ => Err("qwen4 cuda: no such window row".into()),
+            }
+        })
     }
 
     /// Keep the first `m` rows of the window `spec` ran: the recurrent state
