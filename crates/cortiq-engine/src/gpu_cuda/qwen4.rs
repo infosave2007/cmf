@@ -111,7 +111,7 @@ macro_rules! qfuncs {
     };
 }
 qfuncs!(
-    tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_ctl, gdn_blk, gdn_out, norm_rope, idx_reduce,
+    tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_ctl, gdn_blk, gdn_tc, gdn_out, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_half, qsa_uni, qsa_uatt, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
     df_tap, df_norm, df_norm4, df_conv, df_qk, df_ctx, df_attn, df_attn4, df_glu, df_walk,
@@ -808,6 +808,8 @@ fn draft_vocab(recent: &[u32], vocab: usize) -> usize {
 /// Tokens of a run of the block scan, and the floats of its control matrices (`GDN_B`, `GDN_CTL` of `qwen4_gdn.cu`).
 const GDN_B: usize = 16;
 const GDN_CTL: usize = 2 * GDN_B * GDN_B + 2 * GDN_B;
+/// The bytes of those in the form of the tensor-core scan (`GDN_CTLH`).
+const GDN_CTLH: usize = 2 * GDN_B * GDN_B * 2 + 2 * GDN_B * 4;
 /// The longest window that stays with the token scan.
 const SCAN_B_MIN: usize = 64;
 
@@ -821,7 +823,24 @@ fn scan(c: &Ctx, q: &QFuncs, d: &Dims, mix: u64, gb: u64, st: u64, st2: u64, out
     let by_run = *RUNS.get_or_init(|| !std::env::var("CMF_QWEN_SCAN_B").is_ok_and(|v| v.trim() == "0"));
     let runs = n.div_ceil(GDN_B);
     if by_run && n > SCAN_B_MIN && d.dk == 128 && d.dv.is_multiple_of(32) && d.nk > 0 && d.nv.is_multiple_of(d.nk) && runs * d.nv * GDN_CTL * 4 <= ctl.1 {
-        go!(c, q.gdn_ctl, (runs as u32, d.nk as u32), 256; mix, gb, ctl.0, n as i32, d.c_dim as i32, d.nv as i32, d.nk as i32);
+        // the state as tensor-core accumulators (`q4_gdn_tc`), fast precision, compute capability 8.0 and later;
+        // `CMF_QWEN_SCAN_TC=0`: the f32 kernel. Two to eight warps a block (`=2|4|8`)
+        static TC: OnceLock<usize> = OnceLock::new();
+        let warps = *TC.get_or_init(|| std::env::var("CMF_QWEN_SCAN_TC").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4));
+        let kq = (runs * d.nv * GDN_CTLH).next_multiple_of(256);
+        if matches!(warps, 2 | 4 | 8)
+            && prec().0 == Gemm::Half
+            && arch_num(c) >= 80
+            && d.dv.is_multiple_of(16 * warps)
+            && kq + runs * GDN_B * d.nk * 512 <= ctl.1
+        {
+            let kqh = ctl.0 + kq as u64;
+            go!(c, q.gdn_ctl, (runs as u32, d.nk as u32), 256; mix, gb, ctl.0, n as i32, d.c_dim as i32, d.nv as i32, d.nk as i32, kqh);
+            go!(c, q.gdn_tc, (d.nv as u32, (d.dv / (16 * warps)) as u32), 32 * warps;
+                mix, kqh, ctl.0, st, st2, out, n as i32, d.c_dim as i32, d.nv as i32, d.nk as i32, d.dv as i32);
+            return Ok(());
+        }
+        go!(c, q.gdn_ctl, (runs as u32, d.nk as u32), 256; mix, gb, ctl.0, n as i32, d.c_dim as i32, d.nv as i32, d.nk as i32, 0u64);
         go!(c, q.gdn_blk, (d.nv as u32, (d.dv / 32) as u32), 512;
             mix, ctl.0, st, st2, out, n as i32, d.c_dim as i32, d.nv as i32, d.nk as i32, d.dv as i32);
         return Ok(());

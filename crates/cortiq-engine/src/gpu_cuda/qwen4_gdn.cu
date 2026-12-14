@@ -13,8 +13,12 @@
 
 // ctl [run][nv][GDN_CTL] = (I + L)^-1 diag(b), N, G, R[B - 1][.]. Grid (runs, nk), 256 threads: thread (t, s) of B x B.
 // A token past n counts as g = 1, b = 0 and zero rows: it changes nothing.
+// With `kqh` the matrices go out for `q4_gdn_tc` instead: a run and value head's GDN_CTLH bytes are the first two in f16
+// (a row a token) and the last two in f32, and the keys and queries are copied to kqh [token][nk][key 128, query 128] in
+// f16, the rows past n as zeros.
+#define GDN_CTLH (2 * GDN_B * GDN_B * 2 + 2 * GDN_B * 4)
 extern "C" __global__ void q4_gdn_ctl(const float* __restrict__ cq, const float* __restrict__ gb, float* __restrict__ ctl,
-                                      int n, int c_dim, int nv, int nk)
+                                      int n, int c_dim, int nv, int nk, u16* __restrict__ kqh)
 { PDL_PRO();
     __shared__ float4 ks[GDN_B][32], qs[GDN_B][32];
     __shared__ float kk[GDN_B * GDN_B], qk[GDN_B * GDN_B], lm[GDN_B * GDN_B], gv[GDN_B], bv[GDN_B];
@@ -28,6 +32,12 @@ extern "C" __global__ void q4_gdn_ctl(const float* __restrict__ cq, const float*
         const float* row = cq + (u64)(t0 + r) * c_dim + (u64)ko * 128;
         qs[r][c] = in ? ((const float4*)row)[c] : zero;
         ks[r][c] = in ? ((const float4*)(row + kd))[c] : zero;
+        if (kqh) {
+            ushort4* to = (ushort4*)(kqh + ((u64)(t0 + r) * nk + ko) * 256);
+            const float4 x = ks[r][c], y = qs[r][c];
+            to[c] = make_ushort4(f2h_sat(x.x), f2h_sat(x.y), f2h_sat(x.z), f2h_sat(x.w));
+            to[32 + c] = make_ushort4(f2h_sat(y.x), f2h_sat(y.y), f2h_sat(y.z), f2h_sat(y.w));
+        }
     }
     __syncthreads();
     float a = 0.0f, b = 0.0f;
@@ -48,17 +58,21 @@ extern "C" __global__ void q4_gdn_ctl(const float* __restrict__ cq, const float*
             bv[tid] = in ? gb[(u64)(t0 + tid) * 2 * nv + nv + h] : 0.0f;
         }
         __syncthreads();
-        float* out = ctl + ((u64)blockIdx.x * nv + h) * GDN_CTL;
+        const u64 at = (u64)blockIdx.x * nv + h;
+        float* out = ctl + at * GDN_CTL;
+        u16* outh = (u16*)((u8*)ctl + at * GDN_CTLH);
+        float* outg = kqh ? (float*)(outh + 2 * GDN_B * GDN_B) : out + 2 * GDN_B * GDN_B;
         float r = 1.0f;
         for (int u = s + 1; u <= t; u++) r *= gv[u];
-        out[GDN_B * GDN_B + tid] = s <= t ? r * qk[tid] : 0.0f;
+        const float nts = s <= t ? r * qk[tid] : 0.0f;
+        if (kqh) outh[GDN_B * GDN_B + tid] = f2h_sat(nts); else out[GDN_B * GDN_B + tid] = nts;
         lm[tid] = s < t ? bv[t] * r * kk[tid] : 0.0f;
         if (tid < GDN_B) {
             float g = 1.0f, e = 1.0f;
             for (int u = 0; u <= tid; u++) g *= gv[u];
             for (int u = tid + 1; u < GDN_B; u++) e *= gv[u];
-            out[2 * GDN_B * GDN_B + tid] = g;
-            out[2 * GDN_B * GDN_B + GDN_B + tid] = e;
+            outg[tid] = g;
+            outg[GDN_B + tid] = e;
         }
         __syncthreads();
         // column tid of the inverse, by forward substitution
@@ -70,7 +84,7 @@ extern "C" __global__ void q4_gdn_ctl(const float* __restrict__ cq, const float*
 #pragma unroll
                 for (int m = 0; m < i; m++) w -= lm[i * GDN_B + m] * x[m];
                 x[i] = w;
-                out[i * GDN_B + tid] = w;
+                if (kqh) outh[i * GDN_B + tid] = f2h_sat(w); else out[i * GDN_B + tid] = w;
             }
         }
         __syncthreads();
@@ -226,3 +240,168 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_blk(const float* __rest
 #pragma unroll
         for (int k = 0; k < 4; k++) So[so + (u64)(lane * 4 + k) * dv + c] = st[c][k];
 }
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ u32 gt_sh(const void* p) { return (u32)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ void gt_mma(float* c, const u32* a, u32 b0, u32 b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ u32 gt_pack(float lo, float hi) { return (u32)f2h_sat(lo) | ((u32)f2h_sat(hi) << 16); }
+// The A operand of a 16 x 16 tile from the two accumulators (x: its columns 0-7, y: 8-15) that hold it.
+__device__ __forceinline__ void gt_frag(u32* a, const float* x, const float* y) {
+    a[0] = gt_pack(x[0], x[1]); a[1] = gt_pack(x[2], x[3]);
+    a[2] = gt_pack(y[0], y[1]); a[3] = gt_pack(y[2], y[3]);
+}
+// Rows of 128 halves, 16-byte pieces exchanged by the row: an ldmatrix meets no bank twice.
+__device__ __forceinline__ int gt_at(int row, int col) { return row * 128 + (col ^ ((row & 7) << 3)); }
+
+#define GDN_RING 4
+struct GdnRun { u16 kq[2 * GDN_B * 128], mn[2 * GDN_B * GDN_B]; float g[2 * GDN_B]; };
+// `q4_gdn_blk` on f16 tensor cores. A warp has 16 value columns of a head's state, transposed, as the accumulators of the
+// update's products: what the update leaves in a lane's registers is, rounded to f16, that lane's share of the next
+// run's left operand, so the state never moves. A run is
+//   X = S^T K^T, Y = S^T Q^T;  D^T = (V^T - X diag(G)) ((I + L)^-1 diag(b))^T;  o^T = Y diag(G) + D^T N^T;
+//   S^T = G[B - 1] S^T + D^T diag(R[B - 1]) K.
+// The state and the sums stay f32. Keys, queries and control come from `q4_gdn_ctl` (kqh, ctl), GDN_RING - 1 runs ahead.
+// Grid (nv, dv / 16 over the warps of a block), 64 .. 256 threads.
+extern "C" __global__ void __launch_bounds__(256) q4_gdn_tc(const float* __restrict__ cq, const u16* __restrict__ kqh,
+                                                            const u8* __restrict__ ctl, const float* S, float* So,
+                                                            float* __restrict__ o, int n, int c_dim, int nv, int nk, int dv)
+{ PDL_PRO();
+    __shared__ __align__(16) GdnRun ring[GDN_RING];
+    const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, lid = lane & 3;
+    const int h = blockIdx.x, ko = h / (nv / nk), runs = (n + GDN_B - 1) / GDN_B;
+    const int dj = blockIdx.y * (T >> 1) + warp * 16 + gid;
+    const u64 vo = (u64)2 * nk * 128 + (u64)h * dv + dj;
+    // the state: tile i holds key rows 8 i .. 8 i + 7, a lane's values (dj, 2 lid), (dj, 2 lid + 1), (dj + 8, ..) x 2
+    float st[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; i++)
+#pragma unroll
+        for (int q = 0; q < 4; q++) st[i][q] = S[((u64)h * 128 + 8 * i + 2 * lid + (q & 1)) * dv + dj + 8 * (q >> 1)];
+    auto stage = [&](int b) {
+        if (b < runs) {
+            GdnRun& r = ring[b % GDN_RING];
+            for (int i = tid; i < 2 * GDN_B * 16; i += T) {
+                const int row = i >> 4, c = (i & 15) * 8;
+                const u16* from = kqh + ((u64)(b * GDN_B + (row % GDN_B)) * nk + ko) * 256 + (row < GDN_B ? 0 : 128) + c;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(gt_sh(r.kq + gt_at(row, c))), "l"(from));
+            }
+            const u8* cf = ctl + ((u64)b * nv + h) * GDN_CTLH;
+            for (int i = tid; i < GDN_CTLH / 16; i += T)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(gt_sh((u8*)r.mn + i * 16)), "l"(cf + i * 16));
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    float v[GDN_B / 8][4], vn[GDN_B / 8][4];
+    auto values = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < GDN_B / 8; i++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const int t = b * GDN_B + 8 * i + 2 * lid + (q & 1);
+                vn[i][q] = t < n ? cq[(u64)t * c_dim + vo + 8 * (q >> 1)] : 0.0f;
+            }
+    };
+    values(0);
+#pragma unroll
+    for (int b = 0; b < GDN_RING - 1; b++) stage(b);
+    for (int b = 0; b < runs; b++) {
+        asm volatile("cp.async.wait_group %0;" ::"n"(GDN_RING - 2) : "memory");
+        // this run has landed, and every warp is done with the one before: its place takes the run GDN_RING - 1 ahead
+        __syncthreads();
+        stage(b + GDN_RING - 1);
+#pragma unroll
+        for (int i = 0; i < GDN_B / 8; i++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) v[i][q] = vn[i][q];
+        if (b + 1 < runs) values(b + 1);
+        const GdnRun& r = ring[b % GDN_RING];
+        float x[2][GDN_B / 8][4];
+#pragma unroll
+        for (int p = 0; p < 2; p++)
+#pragma unroll
+            for (int i = 0; i < GDN_B / 8; i++) x[p][i][0] = x[p][i][1] = x[p][i][2] = x[p][i][3] = 0.0f;
+        const int tk = (lane & 7) + (lane >> 4) * 8, kc = ((lane >> 3) & 1) * 8;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            u32 a[4];
+            gt_frag(a, st[2 * j], st[2 * j + 1]);
+#pragma unroll
+            for (int p = 0; p < 2; p++)
+#pragma unroll
+                for (int i = 0; i < GDN_B / 8; i += 2) {
+                    u32 k[4];
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                                 : "=r"(k[0]), "=r"(k[1]), "=r"(k[2]), "=r"(k[3])
+                                 : "r"(gt_sh(r.kq + gt_at(p * GDN_B + 8 * i + tk, j * 16 + kc))));
+                    gt_mma(x[p][i], a, k[0], k[1]);
+                    gt_mma(x[p][i + 1], a, k[2], k[3]);
+                }
+        }
+        float d[GDN_B / 8][4];
+#pragma unroll
+        for (int i = 0; i < GDN_B / 8; i++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const float g = r.g[8 * i + 2 * lid + (q & 1)];
+                v[i][q] -= g * x[0][i][q];
+                x[1][i][q] *= g;
+                d[i][q] = 0.0f;
+            }
+        // the two small products: the residuals through the inverse, the deltas into the outputs
+#pragma unroll
+        for (int p = 0; p < 2; p++)
+#pragma unroll
+            for (int j = 0; j < GDN_B / 16; j++) {
+                u32 a[4];
+                if (p) gt_frag(a, d[2 * j], d[2 * j + 1]); else gt_frag(a, v[2 * j], v[2 * j + 1]);
+#pragma unroll
+                for (int i = 0; i < GDN_B / 8; i += 2) {
+                    u32 m[4];
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                                 : "=r"(m[0]), "=r"(m[1]), "=r"(m[2]), "=r"(m[3])
+                                 : "r"(gt_sh(r.mn + (p * GDN_B + 8 * i + tk) * GDN_B + j * 16 + kc)));
+                    gt_mma(p ? x[1][i] : d[i], a, m[0], m[1]);
+                    gt_mma(p ? x[1][i + 1] : d[i + 1], a, m[2], m[3]);
+                }
+            }
+#pragma unroll
+        for (int i = 0; i < GDN_B / 8; i++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const int t = b * GDN_B + 8 * i + 2 * lid + (q & 1);
+                if (t < n) o[((u64)t * nv + h) * dv + dj + 8 * (q >> 1)] = x[1][i][q];
+                d[i][q] *= r.g[GDN_B + 8 * i + 2 * lid + (q & 1)];
+            }
+        const float gl = r.g[GDN_B - 1];
+#pragma unroll
+        for (int i = 0; i < 16; i++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) st[i][q] *= gl;
+#pragma unroll
+        for (int j = 0; j < GDN_B / 16; j++) {
+            u32 a[4];
+            gt_frag(a, d[2 * j], d[2 * j + 1]);
+#pragma unroll
+            for (int i = 0; i < 16; i += 2) {
+                u32 k[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+                             : "=r"(k[0]), "=r"(k[1]), "=r"(k[2]), "=r"(k[3])
+                             : "r"(gt_sh(r.kq + gt_at(j * 16 + (lane & 15), 8 * i + (lane >> 4) * 8))));
+                gt_mma(st[i], a, k[0], k[1]);
+                gt_mma(st[i + 1], a, k[2], k[3]);
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+#pragma unroll
+    for (int i = 0; i < 16; i++)
+#pragma unroll
+        for (int q = 0; q < 4; q++) So[((u64)h * 128 + 8 * i + 2 * lid + (q & 1)) * dv + dj + 8 * (q >> 1)] = st[i][q];
+}
+#else
+extern "C" __global__ void q4_gdn_tc() {}
+#endif
