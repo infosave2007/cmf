@@ -5,7 +5,8 @@
 //! The five-layer checkpoint of `dsv41_fixture.rs` (`Fixture::build_tiled`:
 //! the stack takes tiles only) against the f64 reference: a token at a time,
 //! prompt calls, a step back, two sequences by turns, with every expert on the
-//! device and with the experts streamed through slots. Runs with `CMF_GPU`
+//! device and with the experts streamed through slots, and tokens drafted by the
+//! file's drafter. Runs with `CMF_GPU`
 //! exported only.
 
 #![cfg(feature = "gpu")]
@@ -80,8 +81,11 @@ fn wgpu_stack_tracks_f64_reference() {
     let long: Vec<u32> = (0..40).map(|i| if i < TOKENS.len() { TOKENS[i] } else { (i as u32 * 29 + 7) % VOCAB as u32 }).collect();
     let want = reference_logits(&fx, &long, RefOpts::cortiq());
     for streamed in [false, true] {
-        // SAFETY: as above, no thread of the engine reads it meanwhile
-        unsafe { std::env::set_var("CMF_DSV41_STREAM", if streamed { "1" } else { "0" }) };
+        // SAFETY: as above, no thread of the engine reads them meanwhile
+        unsafe {
+            std::env::set_var("CMF_DSV41_STREAM", if streamed { "1" } else { "0" });
+            std::env::set_var("CMF_DSV41_SPEC", "0");
+        };
         let s = Stack::open(&fx, if streamed { "wgpu-stream" } else { "wgpu" });
         let tag = |t: &str| format!("{t}{}", if streamed { ", streamed" } else { "" });
         let mut st = s.state();
@@ -107,5 +111,24 @@ fn wgpu_stack_tracks_f64_reference() {
             s.token(&mut b, long[p + 1], p);
         }
         check(&tag("two sequences by turns"), &got, &want[..8]);
+        drop((a, b, st, s));
+        // every token's call takes three drafts; the text follows 0 to 3 of them
+        // SAFETY: as above
+        unsafe { std::env::set_var("CMF_DSV41_SPEC", "3") };
+        let s = Stack::open(&fx, if streamed { "wgpu-stream-drafts" } else { "wgpu-drafts" });
+        let mut text = long[..9].to_vec();
+        for round in 0..9usize {
+            for _ in 0..round % 4 {
+                text.push(fx.drafted(text[text.len() - 1]));
+            }
+            text.push((round as u32 * 13 + 5) % VOCAB as u32);
+        }
+        let want = reference_logits(&fx, &text, RefOpts::cortiq());
+        let mut st = s.state();
+        let got: Vec<Vec<f32>> = text.iter().enumerate().map(|(p, &t)| s.token(&mut st, t, p)).collect();
+        let [rounds, drafts, held] = st.draft_counts();
+        println!("dsv41 wgpu [{}]: {rounds} rounds, {drafts} drafts, {held} held", tag("drafts"));
+        check(&tag("drafts"), &got, &want);
+        assert!(rounds >= 15 && held >= 9, "{rounds} rounds, {held} drafts held");
     }
 }

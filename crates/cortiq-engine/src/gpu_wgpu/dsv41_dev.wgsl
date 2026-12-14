@@ -325,13 +325,14 @@ fn hout(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
 // Workgroup (0, r): the low-rank query, bf16, normed. (1, r): the row's shared
 // key/value, bf16, normed, rotated, act_quant, into the window's ring.
 // a[0] = (wq_a's rows, wkv's, the query), a[1] = (q_norm, kv_norm), a[2] =
-// (ring, its length, position, rotation table), a[3].x = eps. Grid (2, n).
+// (ring, its length, position, rotation table), a[3] = (eps, 1: the key/value
+// alone, a drafter's context). Grid (2, n).
 @compute @workgroup_size(256)
 fn qkv(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let r = wid.y;
     let eps = fp(P.a[3].x);
     var ss = 0.0;
-    if (wid.x == 0u) {
+    if (wid.x + P.a[3].y == 0u) {
         let y = (P.a[0].x + r * QL) >> 2u;
         let q = (P.a[0].z + r * QL) >> 2u;
         for (var i = lid; i < QL / 4u; i += 256u) {
@@ -1063,4 +1064,87 @@ fn engram(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     if (au(P.a[0].z + r) == 0u) {
         for (var i = lid; i < HF; i += 256u) { aset4(h4 + i, bfr4(af4(h4 + i) + gate * bfr4(af4(y4 + NS * HF + i)))); }
     }
+}
+
+// ---- the drafter (DSpark): window-only blocks of the kernels above over a
+// block of places, which all see each other (`attn`'s a[1].w)
+
+// The streams' mean before a target layer, bf16, into column block j of the
+// drafter's context rows. a[0] = (streams, rows, j, stride). Grid (H / 1024, n).
+@compute @workgroup_size(256)
+fn tap(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let i = wid.x * 256u + lid;
+    if (i >= HF) { return; }
+    let h4 = (P.a[0].x >> 2u) + wid.y * NS * HF + i;
+    let m = (af4(h4) + af4(h4 + HF) + af4(h4 + 2u * HF) + af4(h4 + 3u * HF)) * 0.25;
+    aset4(((P.a[0].y + wid.y * P.a[0].w) >> 2u) + P.a[0].z * HF + i, bfr4(m));
+}
+
+// Rows of H as bf16, RMS-normed. a[0] = (rows, out), a[1] = (norm), a[3].x = eps. Grid n.
+@compute @workgroup_size(256)
+fn rmsn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let y = (P.a[0].x >> 2u) + wid.x * HF;
+    let x = (P.a[0].y >> 2u) + wid.x * HF;
+    var ss = 0.0;
+    for (var i = lid; i < HF; i += 256u) {
+        let v = bfr4(af4(y + i));
+        ss += dot(v, v);
+    }
+    let inv = inverseSqrt(bsum(lid, ss) / f32(H) + fp(P.a[3].x));
+    for (var i = lid; i < HF; i += 256u) { aset4(x + i, bfr4(af4(y + i)) * inv * wf(P.a[1].x, P.a[1].y + i)); }
+}
+
+// The Markov head's input for a place: the row of the token before it.
+// a[0] = (that token's number, out, rank), a[1] = (rows).
+@compute @workgroup_size(256)
+fn mkrow(@builtin(local_invocation_index) lid: u32) {
+    let n = P.a[0].z >> 2u;
+    if (lid < n) { aset4((P.a[0].y >> 2u) + lid, wf(P.a[1].x, P.a[1].y + au(P.a[0].x) * n + lid)); }
+}
+
+// A place's draft: the first argmax of its logits and the bias.
+// a[0] = (logits, bias, how many, out).
+var<workgroup> sco: array<u32, 256>;
+@compute @workgroup_size(256)
+fn pick(@builtin(local_invocation_index) lid: u32) {
+    var b = NEG;
+    var bi = FULL;
+    let n = P.a[0].z >> 2u;
+    for (var i = lid; i < n; i += 256u) {
+        let v = af4((P.a[0].x >> 2u) + i) + af4((P.a[0].y >> 2u) + i);
+        for (var k = 0u; k < 4u; k++) {
+            if (v[k] > b) {
+                b = v[k];
+                bi = i * 4u + k;
+            }
+        }
+    }
+    tsc[lid] = b;
+    sco[lid] = bi;
+    workgroupBarrier();
+    if (lid == 0u) {
+        for (var i = 1u; i < 256u; i++) {
+            if (tsc[i] > b || (tsc[i] == b && sco[i] < bi)) {
+                b = tsc[i];
+                bi = sco[i];
+            }
+        }
+        usetv(P.a[0].w, bi);
+    }
+}
+
+// How sure the drafter is of a place: sigmoid(W [fold of the streams ; the
+// Markov row of the token before]). a[0] = (streams, dots, tokens, out), a[1] =
+// (W, scales), a[2] = (Markov rows, rank), a[3] = (eps, hc eps). Grid (places).
+@compute @workgroup_size(256)
+fn conf(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let r = wid.x;
+    let h4 = (P.a[0].x >> 2u) + r * NS * HF;
+    let p = pre4(P.a[0].y, r, P.a[1].z, P.a[1].w, fp(P.a[3].x), fp(P.a[3].y));
+    let n = P.a[2].z >> 2u;
+    var a = 0.0;
+    for (var i = lid; i < HF; i += 256u) { a += dot(fold(h4, i, p), wf(P.a[1].x, P.a[1].y + i)); }
+    if (lid < n) { a += dot(wf(P.a[2].x, P.a[2].y + au(P.a[0].z + r) * n + lid), wf(P.a[1].x, P.a[1].y + HF + lid)); }
+    let t = bsum(lid, a);
+    if (lid == 0u) { ufset(P.a[0].w + r, sigm(t)); }
 }

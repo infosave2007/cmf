@@ -1318,6 +1318,11 @@ unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n:
                 c.launch(f.engram, (ns as u32, nu), 256, 0, kargs!(d.h.ptr, y.ptr, en.qw.ptr, en.kw.ptr, d.flag.ptr, eps))?;
                 st(c, 0, &mut tp)?;
             }
+            // the drafter's context: the streams that enter its target layers
+            if let Some((dr, j)) = dr.and_then(|dr| Some((dr, dr.targets.iter().position(|&t| t == li)?))) {
+                let (j_i, ldo) = (j as i32, (dr.targets.len() * dim) as i32);
+                c.launch(f.tap, (hb, nu), 256, 0, kargs!(d.h.ptr, dr.taps[0].ptr, j_i, ldo))?;
+            }
             // 1. this half's mixes, the attention's input
             halves(if li == 0 { d.first.ptr } else { cf }, &l.attn_norm, &l.hc[0], &l.hc_sb[0], ca)?;
             st(c, 1, &mut tp)?;
@@ -1419,10 +1424,6 @@ unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n:
             } else {
                 moe_rows(c, d, cfg, l, li, es.as_deref_mut(), n, &mut tp)?;
                 c.launch(f.out, (hb, nu), 256, 0, kargs!(d.h.ptr, d.y.ptr, nul, zero, cf))?;
-            }
-            if let Some((dr, j)) = dr.and_then(|dr| Some((dr, dr.targets.iter().position(|&t| t == li)?))) {
-                let (j_i, ldo) = (j as i32, (dr.targets.len() * dim) as i32);
-                c.launch(f.tap, (hb, nu), 256, 0, kargs!(d.h.ptr, dr.taps[0].ptr, j_i, ldo))?;
             }
             st(c, 7, &mut tp)?;
         }

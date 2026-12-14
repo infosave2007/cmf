@@ -1031,7 +1031,7 @@ extern "C" __global__ void hy_d4_argmax(const float* __restrict__ lg, int vocab,
 // ---- the drafter (DSpark): window-only blocks of the same kernels over a
 // block of places, which all see each other (`blk` above)
 
-// The streams' mean after a target layer, bf16, into column block j of the
+// The streams' mean before a target layer, bf16, into column block j of the
 // drafter's context rows. Grid (H / 256, n).
 extern "C" __global__ void hy_d4_tap(const float* __restrict__ h, u16* __restrict__ out, int j, int ldo)
 {

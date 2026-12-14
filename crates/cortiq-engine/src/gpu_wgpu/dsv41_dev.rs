@@ -14,6 +14,11 @@
 //! go from the file's pages into the least recently used slots, and the layer
 //! goes on (a submission a layer).
 //!
+//! The file's drafter (DSpark) runs beside the stack, its experts always on the
+//! device: every call leaves its context (the streams that enter the target's
+//! last layers, through `main_proj`) in the drafter's window rings, and `draft`
+//! proposes the tokens after the last one.
+//!
 //! Every state a later token reads is stored by position, so a sequence steps
 //! back (by less than a call's rows) by its position alone.
 //!
@@ -22,7 +27,7 @@
 //! pipelines and buffers here.
 
 use super::Ctx;
-use crate::dsv41::{Dsv41Cfg as Cfg, Dsv41Expert, Dsv41Globals as Globals, Dsv41Layer as Layer, card_call::*};
+use crate::dsv41::{Dsv41Cfg as Cfg, Dsv41Draft, Dsv41Expert, Dsv41Globals as Globals, Dsv41Layer as Layer, card_call::*};
 use crate::qtensor::QTensor;
 use cortiq_core::{CmfModel, TensorDtype};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,8 +64,14 @@ enum K {
     Gu,
     Dn,
     Engram,
+    Tap,
+    Rmsn,
+    Mkrow,
+    Pick,
+    Conf,
 }
-const ENTRY: [&str; 16] = ["mv", "hin", "hout", "qkv", "comp", "iqry", "iscore", "cmax", "cmark", "isel", "attn", "merge", "topk", "gu", "dn", "engram"];
+const KERNELS: usize = 21;
+const ENTRY: [&str; KERNELS] = ["mv", "hin", "hout", "qkv", "comp", "iqry", "iscore", "cmax", "cmark", "isel", "attn", "merge", "topk", "gu", "dn", "engram", "tap", "rmsn", "mkrow", "pick", "conf"];
 
 /// One dispatch: a kernel, its parameters, its grid.
 struct Job {
@@ -158,6 +169,23 @@ struct SrcD {
     cap: usize,
 }
 
+/// The file's drafter: its blocks, what they read of the target and what a
+/// round of drafts writes.
+struct DraftD {
+    layers: Vec<LayerD>,
+    cfg: Cfg,
+    targets: Vec<usize>,
+    proj: Mat,
+    main_norm: At,
+    norm: At,
+    /// The Markov head: a row a token, and its product's bias.
+    embed: Mat,
+    head: Mat,
+    conf_w: At,
+    block: usize,
+    noise: Vec<f32>,
+}
+
 /// Places of the call's values, in f32: its rows in `A`, the single values in `U`.
 #[derive(Default)]
 struct Places {
@@ -199,6 +227,14 @@ struct Places {
     table: u32,
     xf: u32,
     logits: u32,
+    /// The drafter's: the target's streams (a row every target layer), through
+    /// `main_proj`; the Markov row and its bias; the tokens, how sure of each.
+    tap: u32,
+    yp: u32,
+    lat: u32,
+    mbias: u32,
+    ids: u32,
+    conf: u32,
 }
 
 /// Where an expert's matrices come from: their tensors (gate, up, down).
@@ -206,14 +242,15 @@ type Triple = [usize; 3];
 
 /// The slots the experts stand in.
 struct Bank {
-    /// First segment, slots a segment, bytes a slot.
+    /// First segment, slots a segment, bytes a slot, slots in all.
     seg0: usize,
     per: usize,
     slot: u64,
     n: usize,
-    /// By layer, the shared expert behind the routed ones.
+    /// By layer (the drafter's behind the target's), the shared expert behind
+    /// the routed ones.
     experts: Vec<Vec<Triple>>,
-    q2: Vec<bool>,
+    q2: Vec<Vec<bool>>,
     slot_of: Vec<Vec<u32>>,
     owner: Vec<Option<(u32, u32)>>,
     last: Vec<u64>,
@@ -236,6 +273,9 @@ struct Dev {
     stage: wgpu::Buffer,
     pick_stage: wgpu::Buffer,
     layers: Vec<LayerD>,
+    draft: Option<DraftD>,
+    /// The logits a `Want::Keep` call left.
+    kept: Vec<f32>,
     srcs: Vec<SrcD>,
     bank: Bank,
     pl: Places,
@@ -247,6 +287,8 @@ struct Dev {
     vocab: usize,
     /// Rows of logits a submission leaves.
     lrows: usize,
+    /// Entries a layer of the experts' place table.
+    stride: usize,
     end: usize,
     prof: Option<Prof>,
     bytes: u64,
@@ -273,7 +315,7 @@ struct Prof {
     buf: wgpu::Buffer,
     stage: wgpu::Buffer,
     cap: u32,
-    ms: [f64; 16],
+    ms: [f64; KERNELS],
     calls: u64,
     rows: u64,
     host: [f64; 3],
@@ -291,7 +333,7 @@ impl Prof {
             buf: mk(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
             stage: mk(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
             cap,
-            ms: [0.0; 16],
+            ms: [0.0; KERNELS],
             calls: 0,
             rows: 0,
             host: [0.0; 3],
@@ -371,6 +413,17 @@ impl Lay {
         self.puts.push((at.seg, at.w as u64 * 16, Put::Tensor(t.model_idx().ok_or("a weight outside the file")?)));
         Ok(Mat { at, rows: t.rows(), cols: t.cols(), kind })
     }
+}
+
+/// A drafter the kernels run beside the stack.
+fn admits_draft(d: &Dsv41Draft, cfg: &Cfg) -> Res<()> {
+    admits(&d.layers, &d.cfg)?;
+    let rank = d.markov_embed.cols();
+    let whole = d.main_proj.cols() == d.targets.len() * cfg.dim && d.main_proj.rows() == cfg.dim && d.markov_head.cols() == rank && d.markov_head.rows() % 4 == 0;
+    if !whole || rank % 32 != 0 || rank > 1024 || d.confidence.len() != cfg.dim + rank || d.block == 0 || d.block > 15 || d.cfg.top_k > cfg.top_k || d.cfg.n_routed_experts > cfg.n_routed_experts {
+        return Err("a drafter outside the kernels' geometry".into());
+    }
+    Ok(())
 }
 
 /// The stack fits the kernels: its geometry and its experts' codecs.
@@ -610,10 +663,29 @@ fn context() -> usize {
         .next_multiple_of(1024)
 }
 
-#[allow(clippy::too_many_lines)]
 fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
     let t0 = std::time::Instant::now();
     admits(layers, cfg)?;
+    let drafter = g.draft.as_ref().filter(|d| match admits_draft(d, cfg) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::info!("deepseek_v41 on wgpu: no drafts ({e})");
+            false
+        }
+    });
+    // the drafter beside experts that all stay, or out of slots many times its
+    // size; without it when that leaves the experts no room
+    match build_(c, model, g, layers, cfg, drafter, t0) {
+        Err(e) if drafter.is_some() => {
+            tracing::info!("deepseek_v41 on wgpu: no room for the drafter ({e})");
+            build_(c, model, g, layers, cfg, None, t0)
+        }
+        r => r,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cfg, drafter: Option<&Dsv41Draft>, t0: std::time::Instant) -> Res<Dev> {
     let lim = c.device.limits();
     let cap = (lim.max_storage_buffer_binding_size as u64).min(lim.max_buffer_size).min(1 << 32) & !(PAGE - 1);
     let array = super::dsv4_global_moe_supported() && std::env::var("CMF_DSV41_SEGMENTS").as_deref() != Ok("switch");
@@ -626,9 +698,12 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
 
     // the dense weights
     let mut lay = Lay { cap, seg: 0, off: 0, puts: Vec::new() };
-    let mut dl = Vec::with_capacity(layers.len());
-    for (li, l) in layers.iter().enumerate() {
-        let ratio = cfg.ratio(li);
+    let nl = layers.len();
+    // the target's layers, then the drafter's: window-only blocks with experts of their own number
+    let every: Vec<(&Layer, usize)> = layers.iter().map(|l| (l, cfg.n_routed_experts)).chain(drafter.iter().flat_map(|d| d.layers.iter().map(|l| (l, d.cfg.n_routed_experts)))).collect();
+    let mut dl = Vec::with_capacity(every.len());
+    for (li, &(l, le)) in every.iter().enumerate() {
+        let ratio = if li < nl { cfg.ratio(li) } else { 0 };
         let src = if ratio > 0 {
             let s = cfg.kv_source(li).and_then(|s| cfg.kv_sources.iter().position(|&x| x == s));
             Some(s.ok_or_else(|| format!("layer {li}: no KV source"))?)
@@ -638,7 +713,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         let sb = |s: &[f32; 3], b: &[f32]| s.iter().copied().chain([0.0]).chain(b.iter().copied()).collect::<Vec<f32>>();
         let mut bias = l.gate_bias.clone();
         bias.extend_from_slice(l.gate_bias_vl.as_deref().unwrap_or(&l.gate_bias));
-        if bias.len() != 2 * e {
+        if bias.len() != 2 * le {
             return Err(format!("layer {li}: {} router biases", bias.len()));
         }
         let (wq_a, wkv, wq_b) = (lay.mat(&l.wq_a)?, lay.mat(&l.wkv)?, lay.mat(&l.wq_b)?);
@@ -704,6 +779,26 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
     if vocab % 4 != 0 {
         return Err(format!("{vocab} logits"));
     }
+    let mut draft = match drafter {
+        Some(d) => {
+            let mut noise = vec![0f32; dim];
+            g.embed.row_f32((d.noise as usize).min(g.embed.rows().saturating_sub(1)), &mut noise);
+            Some(DraftD {
+                layers: Vec::new(),
+                cfg: d.cfg.clone(),
+                targets: d.targets.clone(),
+                proj: lay.mat(&d.main_proj)?,
+                main_norm: lay.vec(&d.main_norm)?,
+                norm: lay.vec(&d.norm)?,
+                embed: lay.f32s(&d.markov_embed)?,
+                head: lay.mat(&d.markov_head)?,
+                conf_w: lay.vec(&d.confidence)?,
+                block: d.block,
+                noise,
+            })
+        }
+        None => None,
+    };
     let dense_segs = lay.seg as usize + 1;
 
     // the state: rings a layer, compressed and index keys a source, in words of 16 bytes
@@ -735,7 +830,9 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
     let engs: Vec<usize> = dl.iter().filter_map(|l| l.eng.as_ref().map(|e| e.0.cols)).collect();
     let wt = cfg.window.div_ceil(128);
     let nt = wt + cfg.index_topk.div_ceil(128);
-    let lrows = 8usize;
+    // a token and its drafts leave their logits at once
+    let lrows = drafter.map_or(8, |d| (d.block + 1).max(8));
+    let (nt_d, rank, block) = drafter.map_or((0, 0, 0), |d| (d.targets.len(), d.markov_embed.cols(), d.block));
     let values = |rows: usize, max_cap: usize| -> (Places, u64, u64) {
         let mut at = [0u64; 2];
         let mut put = |b: usize, n: usize| {
@@ -763,7 +860,9 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
             picks: u(rows * ks),
             ks,
             flag: u(rows),
-            table: u(layers.len() * (e + 1)),
+            table: u(every.len() * (e + 1)),
+            ids: u(block + 1),
+            conf: u(block),
             ..Places::default()
         };
         let mut a = |n: usize| put(0, n);
@@ -789,15 +888,21 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         pl.rot = a(2 * (rows + BACK) * cfg.rope_head_dim);
         pl.xf = a(lrows * dim);
         pl.logits = a(lrows * vocab);
+        pl.tap = a(rows * nt_d * dim);
+        pl.yp = a(if nt_d > 0 { rows * dim } else { 0 });
+        pl.lat = a(rank);
+        pl.mbias = a(if nt_d > 0 { vocab } else { 0 });
         (pl, at[0] * 4, at[1] * 4)
     };
 
     // the experts' slots out of what is left
-    let kinds: Vec<Vec<u32>> = layers.iter().map(|l| l.experts.iter().chain(std::iter::once(&l.shared)).map(|x| tiled(&x.w1).unwrap_or(0)).collect()).collect();
+    let kinds: Vec<Vec<u32>> = every.iter().map(|(l, _)| l.experts.iter().chain(std::iter::once(&l.shared)).map(|x| tiled(&x.w1).unwrap_or(0)).collect()).collect();
     let slot_of_kind = |kd: u32| (2 * tile_bytes(kd, inter, dim).next_multiple_of(16) + tile_bytes(0, dim, inter)).next_multiple_of(PAGE);
     // the shared experts keep slots of their own size's class: one size for all
     let slot = kinds.iter().flatten().map(|&kd| slot_of_kind(kd)).max().unwrap_or(PAGE);
-    let total = layers.len() * (e + 1);
+    let total: usize = kinds.iter().map(Vec::len).sum();
+    // the shared experts and the drafter's own never give way
+    let pinned = nl + kinds[nl..].iter().map(Vec::len).sum::<usize>();
     let per = (cap / slot) as usize;
     if per == 0 {
         return Err(format!("an expert of {} MB past the device's binding", slot >> 20));
@@ -814,11 +919,11 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         let room = room.min(max_segs.saturating_sub(dense_segs) * per);
         let all = room >= total && std::env::var("CMF_DSV41_STREAM").as_deref() != Ok("1");
         let n = if all { total } else { room.min(total) };
-        let fits = a_bytes.max(s_bytes).max(u_bytes) <= cap && (all || n >= layers.len() + 2 * e.min(rows * k).max(k));
+        let fits = a_bytes.max(s_bytes).max(u_bytes) <= cap && rows > block && (all || (n >= pinned + 2 * e.min(rows * k).max(k) && 8 * (pinned - nl) as u64 * slot <= budget));
         if fits {
             break (srcs, pl, a_bytes, s_bytes, u_bytes, n);
         }
-        if rows == 1 {
+        if rows <= block + 1 {
             return Err(format!(
                 "{:.1} GB of dense weights, caches and values leave room for {n} experts of {} MB out of {:.1} GB (CMF_GPU_VRAM_MB, CMF_DSV41_CTX)",
                 (dense + own + spare) as f64 / 1e9,
@@ -826,7 +931,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
                 budget as f64 / 1e9
             ));
         }
-        rows = (rows / 2).max(1);
+        rows = (rows / 2).max(block + 1);
     };
     let all = n_slots == total && std::env::var("CMF_DSV41_STREAM").as_deref() != Ok("1");
 
@@ -844,7 +949,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
     let a = mk("dsv41-values", a_bytes, st | wgpu::BufferUsages::COPY_SRC);
     let s = mk("dsv41-state", s_bytes, st);
     let u = mk("dsv41-picks", u_bytes, st | wgpu::BufferUsages::COPY_SRC);
-    let prm_jobs = layers.len() * 40 + 16;
+    let prm_jobs = every.len() * 40 + 64;
     let prm = mk("dsv41-params", (prm_jobs * PW * 4) as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
     let rd = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
     let stage = mk("dsv41-logits", (lrows * vocab * 4) as u64, rd);
@@ -882,9 +987,9 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         per,
         slot,
         n: n_slots,
-        experts: layers.iter().map(|l| l.experts.iter().chain(std::iter::once(&l.shared)).map(triple).collect::<Res<Vec<_>>>()).collect::<Res<_>>()?,
-        q2: Vec::new(),
-        slot_of: vec![vec![FULL; e + 1]; layers.len()],
+        experts: every.iter().map(|(l, _)| l.experts.iter().chain(std::iter::once(&l.shared)).map(triple).collect::<Res<Vec<_>>>()).collect::<Res<_>>()?,
+        q2: kinds.iter().map(|v| v.iter().map(|&kd| kd == 1).collect()).collect(),
+        slot_of: kinds.iter().map(|v| vec![FULL; v.len()]).collect(),
         owner: vec![None; n_slots],
         last: vec![0; n_slots],
         tick: 0,
@@ -893,9 +998,8 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         hits: 0,
         ns: 0,
     };
-    bank.q2 = kinds.iter().flatten().map(|&kd| kd == 1).collect();
-    let mut first: Vec<(usize, usize, u32)> = (0..layers.len()).map(|li| (li, e, li as u32)).collect();
-    let mut s_at = layers.len();
+    let mut first: Vec<(usize, usize, u32)> = (0..nl).map(|li| (li, e)).chain((nl..kinds.len()).flat_map(|li| (0..kinds[li].len()).map(move |x| (li, x)))).enumerate().map(|(s, (li, x))| (li, x, s as u32)).collect();
+    let mut s_at = first.len();
     'fill: for x in 0..e {
         for li in 0..layers.len() {
             if s_at == n_slots {
@@ -914,20 +1018,29 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
     for &(li, x, s) in &first {
         bank.slot_of[li][x] = s;
         bank.owner[s as usize] = Some((li as u32, x as u32));
-        if x == e {
+        if (s as usize) < pinned {
             bank.last[s as usize] = u64::MAX;
         }
     }
     (bank.loads, bank.ns) = (0, 0);
-    let table: Vec<u32> = bank.slot_of.iter().enumerate().flat_map(|(li, v)| v.iter().enumerate().map(move |(x, &s)| (li, x, s))).map(|(li, x, s)| if s == FULL { FULL } else { bank.place(s, bank.q2[li * (e + 1) + x]) }).collect();
+    let mut table = vec![FULL; kinds.len() * (e + 1)];
+    for (li, v) in bank.slot_of.iter().enumerate() {
+        for (x, &s) in v.iter().enumerate().filter(|(_, s)| **s != FULL) {
+            table[li * (e + 1) + x] = bank.place(s, bank.q2[li][x]);
+        }
+    }
     c.queue.write_buffer(&u, pl.table as u64 * 4, bytemuck::cast_slice(&table));
     settle(c)?;
     c.resident.fetch_add(bytes, Ordering::Relaxed);
     super::note_resident_peak(c);
+    if let Some(d) = &mut draft {
+        d.layers = dl.split_off(nl);
+    }
     tracing::info!(
-        "deepseek_v41 on wgpu ({}): {} layers of {e} experts, {} of {total} in {} slots' {} segments{}, {:.1} GB on the device, {:.2} GB of caches for {ctx} positions, calls of {rows} rows, built in {:.1} s",
+        "deepseek_v41 on wgpu ({}): {} layers of {e} experts{}, {} of {total} in {} slots' {} segments{}, {:.1} GB on the device, {:.2} GB of caches for {ctx} positions, calls of {rows} rows, built in {:.1} s",
         c.adapter_info.name,
-        layers.len(),
+        nl,
+        draft.as_ref().map_or(String::new(), |d| format!(" and a drafter of {} blocks", d.layers.len())),
         if all { "all".to_string() } else { n_slots.to_string() },
         n_slots,
         segs.len(),
@@ -948,6 +1061,8 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         stage,
         pick_stage,
         layers: dl,
+        draft,
+        kept: Vec::new(),
         srcs,
         bank,
         pl,
@@ -958,6 +1073,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         head,
         vocab,
         lrows,
+        stride: e + 1,
         end: 0,
         prof: Prof::new(c),
         bytes,
@@ -966,10 +1082,14 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
 
 impl Dev {
     /// The dispatches of layer `li` up to its picks, then the experts', for `n`
-    /// rows from `pos`.
+    /// rows from `pos`; `drafts`: of the drafter's blocks over a block of `n`.
     #[allow(clippy::too_many_lines)]
-    fn layer(&self, cfg: &Cfg, li: usize, n: usize, pos: usize) -> (Vec<Job>, Vec<Job>) {
-        let (l, p) = (&self.layers[li], &self.pl);
+    fn layer(&self, cfg: &Cfg, drafts: Option<&DraftD>, li: usize, n: usize, pos: usize) -> (Vec<Job>, Vec<Job>) {
+        let (ls, cfg, t_at, blk) = match drafts {
+            Some(d) => (&d.layers, &d.cfg, self.layers.len(), n),
+            None => (&self.layers, cfg, 0, 0),
+        };
+        let (l, p) = (&ls[li], &self.pl);
         let (dim, nh, hd, ql, ns) = (cfg.dim, cfg.n_heads, cfg.head_dim, cfg.q_lora_rank, cfg.hc_mult);
         let (ni, id, qs) = (cfg.index_heads, cfg.index_head_dim, nh * hd);
         let (og, ol) = (cfg.o_groups, cfg.o_lora_rank);
@@ -985,6 +1105,12 @@ impl Dev {
             a.push(mv(&[Mv { m, r0: 0, rows: m.rows, x: p.eng + k as u32, xs: m.cols, y: p.ey, ys: m.rows }], false, n));
             a.push(job(K::Engram, &[[p.h, p.ey, p.flag, 0], [qw.seg, qw.w, kw.seg, kw.w], [0; 4], [eps, 0, 0, 0]], [ns, n, 1]));
         }
+        // the drafter's context: the streams that enter its target layers
+        if let (None, Some(d)) = (drafts, &self.draft) {
+            if let Some(j) = d.targets.iter().position(|&t| t == li) {
+                a.push(job(K::Tap, &[[p.h, p.tap, j as u32, (d.targets.len() * dim) as u32]], [dim.div_ceil(1024), n, 1]));
+            }
+        }
         let hin = |cur: usize, prev: u32, psb: At, norm: At, hc: At| {
             job(K::Hin, &[[p.h, prev, p.dots[cur], p.x], [hc.seg, hc.w, psb.seg, psb.w], [norm.seg, norm.w, 0, 0], [eps, heps, 0, 0]], [26, n, 1])
         };
@@ -992,7 +1118,7 @@ impl Dev {
         // the attention's input under the half before, its low-rank query, the key/value
         a.push(match li {
             0 => hin(0, FULL, l.sb[0], l.attn_norm, l.hc[0]),
-            _ => hin(0, p.dots[1], self.layers[li - 1].sb[1], l.attn_norm, l.hc[0]),
+            _ => hin(0, p.dots[1], ls[li - 1].sb[1], l.attn_norm, l.hc[0]),
         });
         fn whole(m: &Mat, y: u32, x: u32, xs: usize) -> Mv<'_> {
             Mv { m, r0: 0, rows: m.rows, x, xs, y, ys: m.rows }
@@ -1050,13 +1176,13 @@ impl Dev {
             a.push(job(K::Isel, &[[p.keys, ks, top, p.topk], [p.tcnt, ratio, ps, cap], [mask, cb, cbs, bs], [0, top, 0, 0]], [n, 1, 1]));
         }
         // the attention over the window and the picked rows
-        let wt = cfg.window.div_ceil(128);
+        let wt = (cfg.window + blk).div_ceil(128);
         let nt = wt + seen.min(cfg.index_topk).div_ceil(128);
         let ck = src.map_or(0, |s| s.ck);
         let scale = (hd as f32).powf(-0.5).to_bits();
         a.push(job(
             K::Attn,
-            &[[p.yq, p.part / 4, wt as u32, nt as u32], [l.ring, self.ringlen as u32, cfg.window as u32, 0], [ck, p.topk, p.tcnt, cfg.index_topk as u32], [ps, rot(0), scale, 0]],
+            &[[p.yq, p.part / 4, wt as u32, nt as u32], [l.ring, self.ringlen as u32, cfg.window as u32, blk as u32], [ck, p.topk, p.tcnt, cfg.index_topk as u32], [ps, rot(0), scale, 0]],
             [nh.div_ceil(4), n, nt],
         ));
         a.push(job(K::Merge, &[[p.part / 4, nt as u32, p.o, u32::from(crate::dsv41::o_fp8_enabled())], [l.sink.seg, l.sink.w, rot(0), 0]], [nh.div_ceil(4), n, 1]));
@@ -1072,7 +1198,7 @@ impl Dev {
             K::Topk,
             &[
                 [p.rl, e as u32, cfg.top_k as u32, p.pidx],
-                [p.pwt, p.table + (li * (e + 1)) as u32, l.bias.seg, l.bias.w],
+                [p.pwt, p.table + ((t_at + li) * self.stride) as u32, l.bias.seg, l.bias.w],
                 [p.flag, cfg.route_scale.to_bits(), u32::from(cfg.norm_topk_prob), p.ks as u32],
                 [p.picks, 0, 0, 0],
             ],
@@ -1087,12 +1213,50 @@ impl Dev {
         (a, b)
     }
 
-    /// The last fold, its norm and the head for rows `r0 .. r0 + m`.
-    fn head_jobs(&self, cfg: &Cfg, r0: usize, m: usize) -> Vec<Job> {
-        let (p, last) = (&self.pl, self.layers.len() - 1);
-        let sb = self.layers[last].sb[1];
+    /// The call's rows into the drafter's context: the target's mean streams
+    /// through `main_proj`, normed, and every block's key/value of them by position.
+    fn context_jobs(&self, cfg: &Cfg, n: usize, pos: usize) -> Vec<Job> {
+        let (p, dim, hd, eps) = (&self.pl, cfg.dim, cfg.head_dim, cfg.norm_eps.to_bits());
+        let Some(d) = &self.draft else { return Vec::new() };
+        let rot = p.rot / 4 + (BACK * cfg.rope_head_dim / 4) as u32;
+        let mut a = vec![
+            mv(&[Mv { m: &d.proj, r0: 0, rows: dim, x: p.tap, xs: d.proj.cols, y: p.yp, ys: dim }], false, n),
+            job(K::Rmsn, &[[p.yp, p.x, 0, 0], [d.main_norm.seg, d.main_norm.w, 0, 0], [0; 4], [eps, 0, 0, 0]], [n, 1, 1]),
+        ];
+        for l in &d.layers {
+            a.push(mv(&[Mv { m: &l.wkv, r0: 0, rows: hd, x: p.x, xs: dim, y: p.ykv, ys: hd }], false, n));
+            a.push(job(K::Qkv, &[[p.yqa, p.ykv, p.q, 0], [l.q_norm.seg, l.q_norm.w, l.kv_norm.seg, l.kv_norm.w], [l.ring, self.ringlen as u32, pos as u32, rot], [eps, 1, 0, 0]], [1, n, 1]));
+        }
+        a
+    }
+
+    /// A round of drafts: the blocks, the head over their places, then place by
+    /// place the bias of the token before it and the pick; how sure each is.
+    fn draft_jobs(&self, cfg: &Cfg, d: &DraftD, pos: usize) -> Vec<Job> {
+        let (p, n, rank) = (&self.pl, d.block, d.embed.cols as u32);
+        let mut a = Vec::new();
+        for li in 0..d.layers.len() {
+            let (x, y) = self.layer(cfg, Some(d), li, n, pos);
+            a.extend(x);
+            a.extend(y);
+        }
+        let sb = d.layers[d.layers.len() - 1].sb[1];
+        a.extend(self.head_jobs(cfg, d.norm, sb, 0, n));
+        for i in 0..n as u32 {
+            a.push(job(K::Mkrow, &[[p.ids + i, p.lat, rank, 0], [d.embed.at.seg, d.embed.at.w, 0, 0]], [1, 1, 1]));
+            a.push(mv(&[Mv { m: &d.head, r0: 0, rows: self.vocab, x: p.lat, xs: d.embed.cols, y: p.mbias, ys: self.vocab }], false, 1));
+            a.push(job(K::Pick, &[[p.logits + i * self.vocab as u32, p.mbias, self.vocab as u32, p.ids + i + 1]], [1, 1, 1]));
+        }
+        let (eps, heps) = (cfg.norm_eps.to_bits(), cfg.hc_eps.to_bits());
+        a.push(job(K::Conf, &[[p.h, p.dots[1], p.ids, p.conf], [d.conf_w.seg, d.conf_w.w, sb.seg, sb.w], [d.embed.at.seg, d.embed.at.w, rank, 0], [eps, heps, 0, 0]], [n, 1, 1]));
+        a
+    }
+
+    /// The last fold (under the scales `sb`), its norm and the head for rows `r0 .. r0 + m`.
+    fn head_jobs(&self, cfg: &Cfg, norm: At, sb: At, r0: usize, m: usize) -> Vec<Job> {
+        let p = &self.pl;
         vec![
-            job(K::Hin, &[[p.h, p.dots[1], 0, p.xf], [0, 0, sb.seg, sb.w], [self.norm.seg, self.norm.w, r0 as u32, 0], [cfg.norm_eps.to_bits(), cfg.hc_eps.to_bits(), 1, 0]], [1, m, 1]),
+            job(K::Hin, &[[p.h, p.dots[1], 0, p.xf], [0, 0, sb.seg, sb.w], [norm.seg, norm.w, r0 as u32, 0], [cfg.norm_eps.to_bits(), cfg.hc_eps.to_bits(), 1, 0]], [1, m, 1]),
             mv(&[Mv { m: &self.head, r0: 0, rows: self.vocab, x: p.xf, xs: cfg.dim, y: p.logits, ys: self.vocab }], false, m),
         ]
     }
@@ -1177,7 +1341,7 @@ fn run(c: &Ctx, d: &mut Dev, model: &Arc<CmfModel>, layers: &[Layer], cfg: &Cfg,
     let mut enc = encoder(c);
     let mut held: Vec<Job> = Vec::new();
     for li in 0..nl {
-        let (a, b) = d.layer(cfg, li, n, pos);
+        let (a, b) = d.layer(cfg, None, li, n, pos);
         held.extend(a);
         if d.bank.all {
             held.extend(b);
@@ -1212,7 +1376,7 @@ fn run(c: &Ctx, d: &mut Dev, model: &Arc<CmfModel>, layers: &[Layer], cfg: &Cfg,
                 }
             }
         }
-        let place = |x: u32| d.bank.place(d.bank.slot_of[li][x as usize], d.bank.q2[li * (e + 1) + x as usize]);
+        let place = |x: u32| d.bank.place(d.bank.slot_of[li][x as usize], d.bank.q2[li][x as usize]);
         let mut rows = vec![FULL; n * ks];
         for (o, r) in rows.chunks_mut(ks).zip(ids.chunks(cfg.top_k)) {
             o.iter_mut().zip(r).for_each(|(o, &x)| *o = place(x));
@@ -1222,11 +1386,13 @@ fn run(c: &Ctx, d: &mut Dev, model: &Arc<CmfModel>, layers: &[Layer], cfg: &Cfg,
         held = b;
     }
     let t1 = std::time::Instant::now();
+    held.extend(d.context_jobs(cfg, n, pos));
+    let sb = d.layers[nl - 1].sb[1];
     let mut done = 0usize;
     loop {
         let m = (lrows - done).min(d.lrows);
         if m > 0 {
-            held.extend(d.head_jobs(cfg, n - lrows + done, m));
+            held.extend(d.head_jobs(cfg, d.norm, sb, n - lrows + done, m));
         }
         d.encode(c, &mut enc, &held, at)?;
         at += held.len();
@@ -1271,10 +1437,26 @@ fn run(c: &Ctx, d: &mut Dev, model: &Arc<CmfModel>, layers: &[Layer], cfg: &Cfg,
                 pr.host[1] / pr.calls as f64,
                 ns as f64 / 1e9
             );
-            (pr.ms, pr.calls, pr.rows, pr.host) = ([0.0; 16], 0, 0, [0.0; 3]);
+            (pr.ms, pr.calls, pr.rows, pr.host) = ([0.0; KERNELS], 0, 0, [0.0; 3]);
         }
     }
     Ok(())
+}
+
+/// The rotations of `n` positions from `pos` and the few before, by word: cosines, then sines.
+fn rotations(c: &Ctx, d: &Dev, g: &Globals, cfg: &Cfg, n: usize, pos: usize) {
+    let half = cfg.rope_head_dim / 2;
+    let mut rot = vec![0f32; 2 * (d.rows + BACK) * 2 * half];
+    for (f, freqs) in [&g.inv_freq_window, &g.inv_freq_compress].into_iter().enumerate() {
+        for t in 0..n + BACK {
+            let p = (pos + t).saturating_sub(BACK) as f32;
+            let o = (f * (d.rows + BACK) + t) * 2 * half;
+            for (k, w) in freqs.iter().take(half).enumerate() {
+                (rot[o + half + k], rot[o + k]) = (p * w).sin_cos();
+            }
+        }
+    }
+    c.queue.write_buffer(&d.a, d.pl.rot as u64 * 4, bytemuck::cast_slice(&rot));
 }
 
 fn forward_(c: &Ctx, d: &mut Dev, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cfg, call: &Call, want: Want, logits: &mut Vec<f32>) -> Res<()> {
@@ -1300,19 +1482,7 @@ fn forward_(c: &Ctx, d: &mut Dev, model: &Arc<CmfModel>, g: &Globals, layers: &[
         w(d.pl.h, &h);
         let flags: Vec<u32> = call.flags[at..at + n].iter().map(|&f| f as u32).collect();
         c.queue.write_buffer(&d.u, d.pl.flag as u64 * 4, bytemuck::cast_slice(&flags));
-        // the rotations of the call's positions and the few before, by word: cosines, then sines
-        let half = cfg.rope_head_dim / 2;
-        let mut rot = vec![0f32; 2 * (d.rows + BACK) * 2 * half];
-        for (f, freqs) in [&g.inv_freq_window, &g.inv_freq_compress].into_iter().enumerate() {
-            for t in 0..n + BACK {
-                let p = (pos + t).saturating_sub(BACK) as f32;
-                let o = (f * (d.rows + BACK) + t) * 2 * half;
-                for (k, w) in freqs.iter().take(half).enumerate() {
-                    (rot[o + half + k], rot[o + k]) = (p * w).sin_cos();
-                }
-            }
-        }
-        w(d.pl.rot, &rot);
+        rotations(c, d, g, cfg, n, pos);
         let mut eo = d.pl.eng as usize;
         for (cols, rows) in d.layers.iter().filter_map(|l| l.eng.as_ref().map(|e| e.0.cols)).zip(call.engram) {
             let v: Vec<f32> = rows[at * cols..(at + n) * cols].iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
@@ -1357,9 +1527,18 @@ pub(crate) fn forward(id: u64, model: &Arc<CmfModel>, g: &Globals, layers: &[Lay
         return Ran::Restart;
     }
     CALLS.fetch_add(1, Ordering::Relaxed);
-    match forward_(c, d, model, g, layers, cfg, call, want, logits) {
+    let keep = want == Want::Keep;
+    if keep && n > d.lrows {
+        return Ran::No;
+    }
+    let ran = forward_(c, d, model, g, layers, cfg, call, want, logits);
+    match ran {
         Ok(()) => {
             d.end = call.pos + n;
+            if keep {
+                std::mem::swap(&mut d.kept, logits);
+                logits.clear();
+            }
             Ran::Yes
         }
         Err(e) => {
@@ -1371,14 +1550,66 @@ pub(crate) fn forward(id: u64, model: &Arc<CmfModel>, g: &Globals, layers: &[Lay
     }
 }
 
-/// The kept row `r` of the last call (drafts: CUDA only so far).
-pub(crate) fn row(_id: u64, _r: usize, _logits: &mut Vec<f32>) -> bool {
-    false
+/// Row `r` of the logits a `Want::Keep` call of this sequence left.
+pub(crate) fn row(id: u64, r: usize, logits: &mut Vec<f32>) -> bool {
+    let guard = DEVICES.lock().unwrap();
+    let Some((_, owner, d)) = guard.as_ref() else { return false };
+    let Some(v) = d.kept.get(r * d.vocab..(r + 1) * d.vocab).filter(|_| *owner == id) else { return false };
+    logits.clear();
+    logits.extend_from_slice(v);
+    true
 }
 
-/// A round of drafts after `anchor` (CUDA only so far).
-pub(crate) fn draft(_id: u64, _g: &Globals, _cfg: &Cfg, _anchor: u32, _pos: usize) -> Option<(Vec<u32>, Vec<f32>)> {
-    None
+/// The drafter's tokens after `anchor`, the sequence's token at `pos` (not
+/// yet through the stack), and how sure it is of each.
+pub(crate) fn draft(id: u64, g: &Globals, cfg: &Cfg, anchor: u32, pos: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+    let c = super::ctx()?;
+    let _op = c.op_gate.enter();
+    let mut guard = DEVICES.lock().unwrap();
+    let (_, owner, d) = guard.as_mut()?;
+    let block = d.draft.as_ref()?.block;
+    if *owner != id || pos == 0 || pos > d.end || pos + d.rows < d.end || pos + block > d.ctx {
+        return None;
+    }
+    match draft_(c, d, g, cfg, anchor, pos) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("deepseek_v41 on wgpu: a round of drafts failed ({e}); plain decoding");
+            d.draft = None;
+            None
+        }
+    }
+}
+
+fn draft_(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, anchor: u32, pos: usize) -> Res<(Vec<u32>, Vec<f32>)> {
+    let dr = d.draft.as_ref().ok_or("no drafter")?;
+    let (n, dim, ns) = (dr.block, cfg.dim, cfg.hc_mult);
+    let mut e = vec![0f32; dim];
+    g.embed.row_f32((anchor as usize).min(g.embed.rows().saturating_sub(1)), &mut e);
+    let mut h = Vec::with_capacity(n * ns * dim);
+    for r in 0..n {
+        for _ in 0..ns {
+            h.extend_from_slice(if r == 0 { &e } else { &dr.noise });
+        }
+    }
+    c.queue.write_buffer(&d.a, d.pl.h as u64 * 4, bytemuck::cast_slice(&h));
+    c.queue.write_buffer(&d.u, d.pl.flag as u64 * 4, bytemuck::cast_slice(&vec![0u32; n]));
+    c.queue.write_buffer(&d.u, d.pl.ids as u64 * 4, bytemuck::cast_slice(&[anchor]));
+    rotations(c, d, g, cfg, n, pos);
+    let jobs = d.draft_jobs(cfg, dr, pos);
+    let names: Vec<K> = jobs.iter().map(|j| j.k).collect();
+    let mut enc = encoder(c);
+    d.encode(c, &mut enc, &jobs, 0)?;
+    enc.copy_buffer_to_buffer(&d.u, (d.pl.ids as u64 + 1) * 4, &d.pick_stage, 0, n as u64 * 4);
+    enc.copy_buffer_to_buffer(&d.u, d.pl.conf as u64 * 4, &d.pick_stage, n as u64 * 4, n as u64 * 4);
+    super::submit(c, enc.finish());
+    let (mut ids, mut conf) = (vec![0u32; n], vec![0f32; n]);
+    read(c, &d.pick_stage, n * 8, |b| {
+        ids.copy_from_slice(bytemuck::cast_slice(&b[..n * 4]));
+        conf.copy_from_slice(bytemuck::cast_slice(&b[n * 4..]));
+    })?;
+    take_times(c, d, &names, &[0])?;
+    Ok((ids, conf))
 }
 
 fn drop_dev(c: &Ctx, slot: &mut Option<(u64, u64, Dev)>) {
