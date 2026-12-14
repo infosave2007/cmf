@@ -42,6 +42,11 @@ __device__ __forceinline__ u16 f2bf(float f) {
     asm("{ cvt.rn.bf16.f32 %0, %1; }" : "=h"(h) : "f"(f));
     return h;
 }
+__device__ __forceinline__ float h2f(u16 h) {
+    float f;
+    asm("{ cvt.f32.f16 %0, %1; }" : "=f"(f) : "h"(h));
+    return f;
+}
 __device__ __forceinline__ float bf2f(u16 h) { return __uint_as_float((u32)h << 16); }
 __device__ __forceinline__ float bfr(float f) { return bf2f(f2bf(f)); }
 __device__ __forceinline__ u16 f2h(float f) {
@@ -308,7 +313,8 @@ __device__ __forceinline__ float rot(const float* val, int i, int w, int rd, con
 // Block (0, r): the low-rank query, bf16, normed, as planes (as f16 rows when
 // `q16`: the prompt path). Block (1, r): the
 // row's shared key/value — bf16, normed, rotated, act_quant — into the
-// window's ring. Grid (2, n), 256 threads.
+// window's ring. Without `ya` (a drafter's context) block (0, r) has nothing
+// to do. Grid (2, n), 256 threads.
 extern "C" __global__ void hy_d4_qkv(const float* __restrict__ ya, const float* __restrict__ qn, u16* __restrict__ q0, u16* __restrict__ q1, u16* __restrict__ q16,
                                      const float* __restrict__ yk, const float* __restrict__ kn, const float* __restrict__ invf,
                                      u16* __restrict__ ring, int ringlen, const int* __restrict__ cr, float eps)
@@ -319,6 +325,7 @@ extern "C" __global__ void hy_d4_qkv(const float* __restrict__ ya, const float* 
     const int r = blockIdx.y, tid = threadIdx.x;
     float ss = 0.0f;
     if (blockIdx.x == 0) {
+        if (!ya) return;
         const float* y = ya + (size_t)r * QL;
         for (int i = tid; i < QL; i += blockDim.x) {
             const float v = bfr(y[i]);
@@ -610,7 +617,7 @@ extern "C" __global__ void hy_d4_cand(const u16* __restrict__ keys, int cap, int
 extern "C" __global__ void hy_d4_attn(const float* __restrict__ yq, const u16* __restrict__ ring, int ringlen, int W, int WT,
                                       const u16* __restrict__ CK, const int* __restrict__ topk, const int* __restrict__ cnt, int K,
                                       const float* __restrict__ invf, float scale, float* __restrict__ part, int nt,
-                                      const int* __restrict__ cr, int r0)
+                                      const int* __restrict__ cr, int r0, int blk)
 {
     PDL_PRO();
     __shared__ float raw[HG][HD];
@@ -627,8 +634,8 @@ extern "C" __global__ void hy_d4_attn(const float* __restrict__ yq, const u16* _
     if (tid < KT) {
         int a = -1;
         if (win) {
-            const int w = tile * KT + tid, p = pos - W + 1 + w;
-            if (w < W && p >= 0) a = p % ringlen;
+            const int w = tile * KT + tid, p = (blk ? cr[0] - W : pos - W + 1) + w;
+            if (w < W + blk && p >= 0) a = p % ringlen;
         } else {
             const int c = (tile - WT) * KT + tid;
             if (c < cnt[r]) a = topk[(size_t)r * K + c];
@@ -1019,4 +1026,111 @@ extern "C" __global__ void hy_d4_argmax(const float* __restrict__ lg, int vocab,
             }
         out[r] = ix;
     }
+}
+
+// ---- the drafter (DSpark): window-only blocks of the same kernels over a
+// block of places, which all see each other (`blk` above)
+
+// The streams' mean after a target layer, bf16, into column block j of the
+// drafter's context rows. Grid (H / 256, n).
+extern "C" __global__ void hy_d4_tap(const float* __restrict__ h, u16* __restrict__ out, int j, int ldo)
+{
+    PDL_PRO();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= H) return;
+    const float* hr = h + (size_t)r * NS * H;
+    float a = 0.0f;
+#pragma unroll
+    for (int k = 0; k < NS; k++) a += hr[(size_t)k * H + i];
+    out[(size_t)r * ldo + (size_t)j * H + i] = f2bf(a / (float)NS);
+}
+
+// bf16 rows of H, RMS-normed under `nw`, as planes. Grid n, 256 threads.
+extern "C" __global__ void hy_d4_rms(const float* __restrict__ y, const float* __restrict__ nw, u16* __restrict__ p0,
+                                     u16* __restrict__ p1, float eps)
+{
+    PDL_PRO();
+    __shared__ float sh[32];
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const float* yr = y + (size_t)r * H;
+    float ss = 0.0f;
+    for (int i = tid; i < H; i += blockDim.x) {
+        const float v = bfr(yr[i]);
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, sh) / (float)H + eps);
+    for (int i = tid; i < H; i += blockDim.x) put2(p0 + (size_t)r * H, p1 + (size_t)r * H, i, bfr(yr[i]) * inv * nw[i]);
+}
+
+// The Markov head's input for place i: the row of the token before it
+// (ids[i]), as planes. One block of R threads.
+extern "C" __global__ void hy_d4_mkrow(const u16* __restrict__ E16, int R, const int* __restrict__ ids, int i,
+                                       u16* __restrict__ p0, u16* __restrict__ p1)
+{
+    PDL_PRO();
+    const int j = threadIdx.x;
+    if (j < R) put2(p0, p1, j, h2f(E16[(size_t)ids[i] * R + j]));
+}
+
+// Place i's draft: the first argmax of its logits and the bias, into
+// ids[i + 1]. One block, 1024 threads.
+extern "C" __global__ void hy_d4_pick(const float* __restrict__ lg, const float* __restrict__ mb, int V, int* __restrict__ ids, int i)
+{
+    PDL_PRO();
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    float best = NEG;
+    int idx = 0x7fffffff;
+    const float* l = lg + (size_t)i * V;
+    for (int v = tid; v < V; v += blockDim.x) {
+        const float x = l[v] + mb[v];
+        if (x > best) {
+            best = x;
+            idx = v;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(FULL, best, o);
+        const int oi = __shfl_xor_sync(FULL, idx, o);
+        if (ob > best || (ob == best && oi < idx)) {
+            best = ob;
+            idx = oi;
+        }
+    }
+    if (lane == 0) {
+        bv[w] = best;
+        bi[w] = idx;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int k = 1; k < (int)(blockDim.x >> 5); k++)
+            if (bv[k] > bv[0] || (bv[k] == bv[0] && bi[k] < bi[0])) {
+                bv[0] = bv[k];
+                bi[0] = bi[k];
+            }
+        ids[i + 1] = bi[0];
+    }
+}
+
+// How sure the drafter is of every place: sigmoid(W · [fold of the streams ;
+// the Markov row of the token before]). Grid (places), 256 threads.
+extern "C" __global__ void hy_d4_conf(const float* __restrict__ h, const float* __restrict__ pre, const float* __restrict__ W,
+                                      const u16* __restrict__ E16, int R, const int* __restrict__ ids, float* __restrict__ out)
+{
+    PDL_PRO();
+    __shared__ float sh[32];
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const float* hr = h + (size_t)r * NS * H;
+    const float* pr = pre + (size_t)r * NM;
+    float a = 0.0f;
+    for (int i = tid; i < H; i += blockDim.x) {
+        float v = 0.0f;
+#pragma unroll
+        for (int q = 0; q < NS; q++) v = fmaf(pr[q], hr[(size_t)q * H + i], v);
+        a = fmaf(v, W[i], a);
+    }
+    for (int i = tid; i < R; i += blockDim.x) a = fmaf(h2f(E16[(size_t)ids[r] * R + i]), W[H + i], a);
+    a = block_sum(a, sh);
+    if (tid == 0) out[r] = sigm(a);
 }

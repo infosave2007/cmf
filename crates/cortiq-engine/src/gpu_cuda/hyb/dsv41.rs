@@ -17,10 +17,14 @@
 //!
 //! Every state a later token reads is stored by position, so a sequence steps
 //! back (by less than a call's rows) by its position alone.
+//!
+//! The file's drafter (DSpark) runs beside the stack: every call leaves its
+//! context (the target's last layers, through `main_proj`) in the drafter's
+//! window rings, and `draft` proposes the tokens after the last one.
 
 use super::super::htod;
 use super::*;
-use crate::dsv41::{Dsv41Cfg as Cfg, Dsv41Expert, Dsv41Globals as Globals, Dsv41Layer as Layer};
+use crate::dsv41::{Dsv41Cfg as Cfg, Dsv41Draft, Dsv41Expert, Dsv41Globals as Globals, Dsv41Layer as Layer};
 use crate::qtensor::QTensor;
 use std::sync::Mutex;
 
@@ -35,6 +39,9 @@ const ATT_ROWS: usize = 64;
 const KEYS: usize = 256 << 20;
 /// `kind` bit of a matvec whose rows go out as the next one's bf16 plane.
 const PLANE_OUT: i32 = 0x4000;
+/// A call of this many rows or fewer is recorded as a graph (a token, a
+/// token with its drafts).
+const GRAPH_ROWS: usize = 8;
 
 /// Rows of a prompt call (`CMF_DSV41_ROWS`, default 512; 16 turns the prompt
 /// path off).
@@ -72,6 +79,11 @@ struct Fx {
     topk: cs::CUfunction,
     engram: cs::CUfunction,
     h16: cs::CUfunction,
+    tap: cs::CUfunction,
+    rms: cs::CUfunction,
+    mkrow: cs::CUfunction,
+    pick: cs::CUfunction,
+    conf: cs::CUfunction,
 }
 
 struct EngD {
@@ -102,6 +114,9 @@ struct CompD {
 
 struct LayerD {
     ratio: usize,
+    /// Routed experts and the picks of a row.
+    e: usize,
+    k: usize,
     /// The KV source this layer reads (its slot), when it reads one.
     src: Option<usize>,
     attn_norm: Buf,
@@ -140,6 +155,41 @@ struct SrcD {
     ck: Buf,
     ik: Buf,
     cap: usize,
+}
+
+/// The file's drafter: its blocks, the context rows a call leaves for them,
+/// and what a round of drafts writes.
+struct DraftD {
+    layers: Vec<LayerD>,
+    /// Every block's `wkv` over the context, `NMAX` rows of a call a set.
+    ctx: Vec<Vec<MmaSet>>,
+    targets: Vec<usize>,
+    /// The target layers' mean streams (bf16: the first plane), a plane of zeros.
+    taps: [Buf; 2],
+    proj: Vec<MmaSet>,
+    yp: Buf,
+    main_norm: Buf,
+    norm: Buf,
+    /// The Markov head: a row a token (f16), and its product's bias.
+    embed: Buf,
+    rank: usize,
+    latp: [Buf; 2],
+    bias_set: MmaSet,
+    bias: Buf,
+    conf_w: Buf,
+    conf: Buf,
+    /// The last token, then a round's drafts.
+    ids: Buf,
+    block: usize,
+    noise: Vec<f32>,
+    _mats: Vec<Arc<DevMat>>,
+}
+
+/// The blocks a call runs.
+#[derive(Clone, Copy)]
+enum Stack<'a> {
+    Target,
+    Draft(&'a DraftD),
 }
 
 /// The buffers only a prompt call uses.
@@ -215,10 +265,10 @@ struct Dev {
     cr: Buf,
     flag: Buf,
     e: usize,
-    k: usize,
     inter: usize,
-    /// One-row calls, recorded: without and with the head.
-    graphs: [Option<GraphRec>; 2],
+    draft: Option<DraftD>,
+    /// Short calls, recorded, by their rows and the head's; `(0, 0)`: a round of drafts.
+    graphs: std::collections::HashMap<(usize, usize), GraphRec>,
 }
 unsafe impl Send for Dev {}
 
@@ -351,7 +401,7 @@ fn expert_bytes(x: &Dsv41Expert, inter: usize, dim: usize) -> usize {
 }
 
 /// The stack fits the arm: its geometry and the codecs of its matrices.
-fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
+fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg, draft: Option<&Dsv41Draft>) -> Res<()> {
     let geom = cfg.hc_mult == 4
         && cfg.dim % 64 == 0
         && cfg.head_dim % 64 == 0
@@ -371,7 +421,7 @@ fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
     }
     let tiled = |t: &QTensor, what: &str| if gw_of(t).is_some() { Ok(()) } else { Err(format!("{what} is not in a codec with tiles")) };
     tiled(&g.head, "the head")?;
-    for (li, l) in layers.iter().enumerate() {
+    for (li, l) in layers.iter().chain(draft.iter().flat_map(|d| &d.layers)).enumerate() {
         for (t, what) in [(&l.wq_a, "wq_a"), (&l.wkv, "wkv"), (&l.wq_b, "wq_b"), (&l.wo_a, "wo_a"), (&l.wo_b, "wo_b")] {
             tiled(t, &format!("layer {li} {what}"))?;
         }
@@ -387,7 +437,31 @@ fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
             }
         }
     }
+    if let Some(d) = draft {
+        tiled(&d.main_proj, "the drafter's main_proj")?;
+        tiled(&d.markov_head, "the drafter's Markov head")?;
+        let rank = d.markov_embed.cols();
+        if d.main_proj.cols() != d.targets.len() * cfg.dim || d.markov_head.cols() != rank || rank > 1024 || d.confidence.len() != cfg.dim + rank || d.block > NMAX || d.block == 0 || d.cfg.top_k > cfg.top_k || d.cfg.n_routed_experts > cfg.n_routed_experts {
+            return Err("a drafter outside the arm's geometry".into());
+        }
+    }
     Ok(())
+}
+
+/// What the drafter takes on the card.
+fn draft_bytes(d: &Dsv41Draft, cfg: &Cfg, rows: usize) -> usize {
+    let whole = |t: &QTensor| tile_bytes(t, t.rows());
+    let blocks: usize = d
+        .layers
+        .iter()
+        .map(|l| {
+            [&l.wq_a, &l.wkv, &l.wq_b, &l.wo_a, &l.wo_b].into_iter().map(whole).sum::<usize>()
+                + l.experts.iter().chain(std::iter::once(&l.shared)).map(|x| expert_bytes(x, cfg.moe_inter, cfg.dim)).sum::<usize>()
+                + (cfg.window + rows) * cfg.head_dim * 2
+                + (8 << 20)
+        })
+        .sum();
+    blocks + whole(&d.main_proj) + whole(&d.markov_head) + d.markov_embed.rows() * d.markov_embed.cols() * 2 + rows * cfg.dim * (2 * d.targets.len() + 4) + (16 << 20)
 }
 
 fn funcs(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
@@ -422,6 +496,11 @@ fn funcs(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         topk: func(module, "hy_d4_topk")?,
         engram: func(module, "hy_d4_engram")?,
         h16: func(module, "hy_d4_h16")?,
+        tap: func(module, "hy_d4_tap")?,
+        rms: func(module, "hy_d4_rms")?,
+        mkrow: func(module, "hy_d4_mkrow")?,
+        pick: func(module, "hy_d4_pick")?,
+        conf: func(module, "hy_d4_conf")?,
     })
 }
 
@@ -482,7 +561,14 @@ fn wd_bytes_cap() -> usize {
 fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
     use cortiq_core::TensorDtype as D;
     let t0 = std::time::Instant::now();
-    admits(g, layers, cfg)?;
+    admits(g, layers, cfg, None)?;
+    let mut drafter = g.draft.as_ref().filter(|d| match admits(g, &[], cfg, Some(d)) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::info!("deepseek_v41 on CUDA: no drafts ({e})");
+            false
+        }
+    });
     let slabs = super::super::SlabScope::enter();
     let hfx = match st.hyb.funcs.values().next() {
         Some(f) => f.clone(),
@@ -507,6 +593,7 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
     let (e, k, inter) = (cfg.n_routed_experts, cfg.top_k, cfg.moe_inter);
     let nm = (2 + ns) * ns;
     let ctx = context();
+    let mut graph_layers = layers.iter().map(|l| (l, cfg, true)).collect::<Vec<_>>();
 
     // the prompt path expands every dense weight to f16
     let wide = |t: &QTensor| gw_of(t).is_some_and(|(m, g)| matches!(m.tensors[g.idx].dtype, D::Q4TiledP | D::Q8_2f | D::Q8Row));
@@ -518,10 +605,23 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
     let slot = layers.iter().flat_map(|l| &l.experts).map(|x| expert_bytes(x, inter, dim)).max().unwrap_or(0).next_multiple_of(1 << 16);
     let need_exp: usize = layers.iter().flat_map(|l| &l.experts).map(|x| expert_bytes(x, inter, dim)).sum();
     let mut rows = if big_on { bmax() } else { NMAX };
-    let plan = Plan::new(g, layers, cfg, ctx, rows);
+    let mut plan = Plan::new(g, layers, cfg, ctx, rows);
     let free = super::super::card_free();
     let all = need_exp + need_exp / 256;
     let streamed = std::env::var("CMF_DSV41_STREAM").as_deref() == Ok("1") || plan.beside(cfg, ctx, rows.min(128)) + all > free;
+    // the drafter beside experts that all stay, or out of a streaming card's
+    // slots when they are many times its size
+    if let Some(d) = drafter {
+        let need = draft_bytes(d, cfg, rows);
+        let fits = if streamed { need * 8 <= free } else { plan.beside(cfg, ctx, rows.min(128)) + all + need <= free };
+        if fits {
+            plan.dense += need;
+            graph_layers.extend(d.layers.iter().map(|l| (l, &d.cfg, false)));
+        } else {
+            tracing::info!("deepseek_v41 on CUDA: no room for the drafter ({:.1} GB)", need as f64 / 1e9);
+            drafter = None;
+        }
+    }
     if !streamed {
         while rows > NMAX && plan.beside(cfg, ctx, rows) + all > free {
             rows = (rows / 2).max(NMAX);
@@ -572,15 +672,16 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
     let key_rows = (KEYS / (max_cap * 2)).clamp(1, rows);
 
     let lim = cfg.swiglu_limit.max(0.0);
-    let mut dl: Vec<LayerD> = Vec::with_capacity(layers.len());
+    let mut dl: Vec<LayerD> = Vec::with_capacity(graph_layers.len());
     let mut stream_layers: Vec<StreamLayer> = Vec::new();
-    for (li, l) in layers.iter().enumerate() {
+    for (li, &(l, cfg, main)) in graph_layers.iter().enumerate() {
+        let (e, k, streamed) = (cfg.n_routed_experts, cfg.top_k, streamed && main);
         let (wq_a, wkv, wq_b) = (tiles(c, st, &l.wq_a)?, tiles(c, st, &l.wkv)?, tiles(c, st, &l.wq_b)?);
         let (wo_a, wo_b) = (tiles(c, st, &l.wo_a)?, tiles(c, st, &l.wo_b)?);
         if wo_a.rows != mid || wo_a.cols * og != qs || wo_b.cols != mid || wq_b.rows != qs || wkv.rows != hd {
             return Err(format!("layer {li}: attention projections outside the geometry"));
         }
-        let ratio = cfg.ratio(li);
+        let ratio = if main { cfg.ratio(li) } else { 0 };
         let src = if ratio > 0 {
             let s = cfg.kv_source(li).and_then(|s| cfg.kv_sources.iter().position(|&x| x == s));
             Some(s.ok_or_else(|| format!("layer {li}: no KV source"))?)
@@ -677,6 +778,8 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         let scale_base = |s: &[f32; 3], b: &[f32]| f32b(&s.iter().chain(b).copied().collect::<Vec<f32>>());
         dl.push(LayerD {
             ratio,
+            e,
+            k,
             src,
             attn_norm: f32b(&l.attn_norm)?,
             ffn_norm: f32b(&l.ffn_norm)?,
@@ -710,6 +813,47 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
     let vocab = head.rows;
     let logits = f4(NMAX * vocab)?;
     let head_set = mmaset(&[(&head, logits.ptr, 0, vocab, vocab)])?;
+    let blocks = dl.split_off(layers.len());
+    let draft = match drafter {
+        Some(dr) => {
+            let (rank, nt) = (dr.markov_embed.cols(), dr.targets.len());
+            let (proj, mk) = (tiles(c, st, &dr.main_proj)?, tiles(c, st, &dr.markov_head)?);
+            let taps = [h2(rows * nt * dim)?, zeroed(small * nt * dim * 2)?];
+            let yp = f4(rows * dim)?;
+            let bias = f4(mk.rows)?;
+            let of = |m: &DevMat, y: u64| (0..rows.div_ceil(NMAX)).map(|q| mmaset(&[(m, y + (q * NMAX * m.rows * 4) as u64, 0, m.rows, m.rows)])).collect::<Res<Vec<_>>>();
+            let mut rows16 = vec![0u16; dr.markov_embed.rows() * rank];
+            let mut row = vec![0f32; rank];
+            for (i, o) in rows16.chunks_mut(rank).enumerate() {
+                dr.markov_embed.row_f32(i, &mut row);
+                o.iter_mut().zip(&row).for_each(|(o, &v)| *o = cortiq_core::quant::f32_to_f16(v));
+            }
+            let mut noise = vec![0f32; dim];
+            g.embed.row_f32((dr.noise as usize).min(g.embed.rows().saturating_sub(1)), &mut noise);
+            Some(DraftD {
+                ctx: blocks.iter().map(|l| of(&l.wkv, ykv.ptr)).collect::<Res<_>>()?,
+                targets: dr.targets.clone(),
+                taps,
+                proj: of(&proj, yp.ptr)?,
+                yp,
+                main_norm: f32b(&dr.main_norm)?,
+                norm: f32b(&dr.norm)?,
+                embed: Buf::from_slice(&rows16)?,
+                rank,
+                latp: [h2(rank)?, h2(rank)?],
+                bias_set: mmaset(&[(&mk, bias.ptr, 0, mk.rows, mk.rows)])?,
+                bias,
+                conf_w: f32b(&dr.confidence)?,
+                conf: f4(dr.block)?,
+                ids: zeroed((dr.block + 1) * 4)?,
+                block: dr.block,
+                noise,
+                layers: blocks,
+                _mats: vec![proj, mk],
+            })
+        }
+        None => None,
+    };
     dl.last_mut().ok_or("a stack without layers")?._mats.push(head);
     let big = if rows > NMAX {
         let wmax = layers.iter().flat_map(|l| [&l.wq_a, &l.wkv, &l.wq_b, &l.wo_a, &l.wo_b]).map(|t| t.rows() * t.cols()).max().unwrap_or(0);
@@ -787,9 +931,9 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         cr: Buf::new(64)?,
         flag: zeroed(rows * 4)?,
         e,
-        k,
         inter,
-        graphs: [None, None],
+        draft,
+        graphs: std::collections::HashMap::new(),
     };
     c.sync()?;
     if streamed {
@@ -844,8 +988,9 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         d.stream = Some(es);
     }
     tracing::info!(
-        "deepseek_v41 on CUDA: {} layers of {e} experts, {:.1} GB on the card, {:.2} GB of caches for {ctx} positions, prompt calls of {rows} rows, built in {:.1} s; {}",
+        "deepseek_v41 on CUDA: {} layers of {e} experts{}, {:.1} GB on the card, {:.2} GB of caches for {ctx} positions, prompt calls of {rows} rows, built in {:.1} s; {}",
         layers.len(),
+        d.draft.as_ref().map_or(String::new(), |dr| format!(" and a drafter of {} blocks", dr.layers.len())),
         c.resident.load(Ordering::Relaxed) as f64 / 1e9,
         plan.caches as f64 / 1e9,
         t0.elapsed().as_secs_f64(),
@@ -864,6 +1009,17 @@ pub(crate) struct Call<'a> {
     pub pos: usize,
 }
 
+/// The logits a call leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Want {
+    None,
+    Last,
+    /// Every row's, to the host.
+    All,
+    /// Every row's, on the card (`row`): a token and its drafts.
+    Keep,
+}
+
 /// What became of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ran {
@@ -875,9 +1031,9 @@ pub(crate) enum Ran {
     No,
 }
 
-/// Runs the call on the card: the last row's logits (`all`: every row's) when `want`.
+/// Runs the call on the card; the logits it was asked for in `logits`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn forward(id: u64, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cfg, call: &Call, want: bool, all: bool, logits: &mut Vec<f32>) -> Ran {
+pub(crate) fn forward(id: u64, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cfg, call: &Call, want: Want, logits: &mut Vec<f32>) -> Ran {
     let Some(c) = super::super::ctx() else { return Ran::No };
     if DECLINED.lock().unwrap().contains(&model.uid()) || c.current().is_err() {
         return Ran::No;
@@ -920,7 +1076,7 @@ pub(crate) fn forward(id: u64, model: &Arc<CmfModel>, g: &Globals, layers: &[Lay
     } else if *owner != id || call.pos > d.end || call.pos + d.rows < d.end {
         return Ran::Restart;
     }
-    match forward_(c, d, cfg, call, want, all, logits) {
+    match forward_(c, d, cfg, call, want, logits) {
         Ok(()) => {
             d.end = call.pos + n;
             Ran::Yes
@@ -934,7 +1090,124 @@ pub(crate) fn forward(id: u64, model: &Arc<CmfModel>, g: &Globals, layers: &[Lay
     }
 }
 
-fn forward_(c: &Ctx, d: &mut Dev, cfg: &Cfg, call: &Call, want: bool, all: bool, logits: &mut Vec<f32>) -> Res<()> {
+/// Row `r` of the logits a `Want::Keep` call of this sequence left on the card.
+pub(crate) fn row(id: u64, r: usize, logits: &mut Vec<f32>) -> bool {
+    let Some(c) = super::super::ctx() else { return false };
+    let guard = DEVICES.lock().unwrap();
+    let Some((_, owner, d)) = guard.as_ref() else { return false };
+    if *owner != id || r >= NMAX || c.current().is_err() {
+        return false;
+    }
+    logits.clear();
+    logits.resize(d.vocab, 0.0);
+    unsafe { cu::memcpy_dtoh_async(&mut logits[..], d.logits.ptr + (r * d.vocab * 4) as u64, c.stream).is_ok() && c.sync().is_ok() }
+}
+
+/// The drafter's tokens after `anchor`, the sequence's token at `pos` (not
+/// yet through the stack), and how sure it is of each.
+pub(crate) fn draft(id: u64, g: &Globals, cfg: &Cfg, anchor: u32, pos: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+    let c = super::super::ctx()?;
+    let mut guard = DEVICES.lock().unwrap();
+    let (_, owner, d) = guard.as_mut()?;
+    let dr = d.draft.as_ref()?;
+    if *owner != id || pos == 0 || pos > d.end || pos + d.rows < d.end || pos + dr.block > d.ctx || c.current().is_err() {
+        return None;
+    }
+    match draft_(c, d, g, cfg, anchor, pos) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("deepseek_v41 on CUDA: a round of drafts failed ({e}); plain decoding");
+            d.draft = None;
+            None
+        }
+    }
+}
+
+fn draft_(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, anchor: u32, pos: usize) -> Res<(Vec<u32>, Vec<f32>)> {
+    let (dim, ns) = (cfg.dim, cfg.hc_mult);
+    {
+        let dr = d.draft.as_ref().ok_or("no drafter")?;
+        let n = dr.block;
+        let mut e = vec![0f32; dim];
+        g.embed.row_f32((anchor as usize).min(g.embed.rows().saturating_sub(1)), &mut e);
+        let mut h = Vec::with_capacity(n * ns * dim);
+        for r in 0..n {
+            for _ in 0..ns {
+                h.extend_from_slice(if r == 0 { &e } else { &dr.noise });
+            }
+        }
+        unsafe {
+            htod(d.h.ptr, &h)?;
+            htod(d.cr.ptr, &[pos as i32, n as i32])?;
+            htod(d.flag.ptr, &vec![0i32; n])?;
+            htod(dr.ids.ptr, &[anchor as i32])?;
+        }
+    }
+    if graphs_on() && !prof() {
+        if !d.graphs.contains_key(&(0, 0)) {
+            let dd: &Dev = d;
+            let dr = dd.draft.as_ref().ok_or("no drafter")?;
+            let exec = unsafe { capture(c, || run(c, dd, cfg, None, dr.block, 0, Stack::Draft(dr)))? };
+            d.graphs.insert((0, 0), GraphRec { exec, sig: Vec::new() });
+        }
+        unsafe { curesult(cs::cuGraphLaunch(d.graphs[&(0, 0)].exec, c.stream), "graph launch")? };
+    } else {
+        let dr = d.draft.as_ref().ok_or("no drafter")?;
+        unsafe { run(c, d, cfg, None, dr.block, 0, Stack::Draft(dr))? };
+    }
+    let dr = d.draft.as_ref().ok_or("no drafter")?;
+    let (mut ids, mut conf) = (vec![0i32; dr.block], vec![0f32; dr.block]);
+    unsafe {
+        cu::memcpy_dtoh_async(&mut ids, dr.ids.ptr + 4, c.stream).map_err(derr)?;
+        cu::memcpy_dtoh_async(&mut conf, dr.conf.ptr, c.stream).map_err(derr)?;
+    }
+    c.sync()?;
+    Ok((ids.into_iter().map(|v| v.max(0) as u32).collect(), conf))
+}
+
+/// The call's rows into the drafter's context: the target's mean streams
+/// through `main_proj`, normed, and every block's key/value of them by position.
+unsafe fn context_rows(c: &Ctx, d: &Dev, cfg: &Cfg, dr: &DraftD, n: usize) -> Res<()> {
+    let (f, dim, hd) = (&d.fx, cfg.dim, cfg.head_dim);
+    let (cols, nul, rl_i) = (dr.targets.len() * dim, 0u64, d.ringlen as i32);
+    unsafe {
+        for (q, set) in dr.proj.iter().enumerate().take(n.div_ceil(NMAX)) {
+            let p = Planes { p0: dr.taps[0].ptr + (q * NMAX * cols * 2) as u64, p1: dr.taps[1].ptr, p2: dr.taps[1].ptr, stride: cols };
+            set.run(c, &d.hfx, &p, cols, (n - q * NMAX).min(NMAX))?;
+        }
+        c.launch(f.rms, (n as u32, 1), 256, 0, kargs!(dr.yp.ptr, dr.main_norm.ptr, d.p[0].ptr, d.p[1].ptr, cfg.norm_eps))?;
+        for (l, sets) in dr.layers.iter().zip(&dr.ctx) {
+            for (q, set) in sets.iter().enumerate().take(n.div_ceil(NMAX)) {
+                let at = (q * NMAX * dim * 2) as u64;
+                let p = Planes { p0: d.p[0].ptr + at, p1: d.p[1].ptr + at, p2: d.p[1].ptr + at, stride: dim };
+                set.run(c, &d.hfx, &p, dim, (n - q * NMAX).min(NMAX))?;
+            }
+            c.launch(f.qkv, (2, n as u32), 256, 0, kargs!(nul, nul, nul, nul, nul, d.ykv.ptr, l.kv_norm.ptr, d.invf_w.ptr, l.ring.ptr, rl_i, d.cr.ptr, cfg.norm_eps))?;
+        }
+    }
+    debug_assert!(hd > 0);
+    Ok(())
+}
+
+/// The drafts of a block that ran: the head over its places, then place by
+/// place the bias of the token before it and the pick; how sure each is.
+unsafe fn chain(c: &Ctx, d: &Dev, cfg: &Cfg, dr: &DraftD) -> Res<()> {
+    let f = &d.fx;
+    let (rk, v) = (dr.rank as i32, d.vocab as i32);
+    let p = Planes { p0: dr.latp[0].ptr, p1: dr.latp[1].ptr, p2: dr.latp[1].ptr, stride: dr.rank };
+    unsafe {
+        head(c, d, cfg, &dr.norm, 0, dr.block)?;
+        for i in 0..dr.block {
+            let i_i = i as i32;
+            c.launch(f.mkrow, (1, 1), (dr.rank as u32).next_multiple_of(32), 0, kargs!(dr.embed.ptr, rk, dr.ids.ptr, i_i, p.p0, p.p1))?;
+            dr.bias_set.run(c, &d.hfx, &p, dr.rank, 1)?;
+            c.launch(f.pick, (1, 1), 1024, 0, kargs!(d.logits.ptr, dr.bias.ptr, v, dr.ids.ptr, i_i))?;
+        }
+        c.launch(f.conf, (dr.block as u32, 1), 256, 0, kargs!(d.h.ptr, d.coef[1].ptr, dr.conf_w.ptr, dr.embed.ptr, rk, dr.ids.ptr, dr.conf.ptr))
+    }
+}
+
+fn forward_(c: &Ctx, d: &mut Dev, cfg: &Cfg, call: &Call, want: Want, logits: &mut Vec<f32>) -> Res<()> {
     let (dim, ns) = (cfg.dim, cfg.hc_mult);
     let total = call.flags.len();
     logits.clear();
@@ -942,7 +1215,7 @@ fn forward_(c: &Ctx, d: &mut Dev, cfg: &Cfg, call: &Call, want: bool, all: bool,
     while at < total {
         let left = total - at;
         let n = if left > NMAX && d.big.is_some() { left.min(d.rows) } else { left.min(NMAX) };
-        let lrows = if all { n } else { usize::from(want && at + n == total) };
+        let lrows = if matches!(want, Want::All | Want::Keep) { n } else { usize::from(want == Want::Last && at + n == total) };
         let mut h = vec![0f32; n * ns * dim];
         for (r, e) in call.embeds[at * dim..(at + n) * dim].chunks(dim).enumerate() {
             for s in 0..ns {
@@ -957,27 +1230,30 @@ fn forward_(c: &Ctx, d: &mut Dev, cfg: &Cfg, call: &Call, want: bool, all: bool,
                 htod(en.rows[0].ptr, &rows[at * en.wkv.cols..(at + n) * en.wkv.cols])?;
             }
         }
-        if n == 1 && d.stream.is_none() && graphs_on() && !prof() {
-            if d.graphs[lrows].is_none() {
+        if n <= GRAPH_ROWS && d.stream.is_none() && graphs_on() && !prof() {
+            if !d.graphs.contains_key(&(n, lrows)) {
                 let dd: &Dev = d;
-                let exec = unsafe { capture(c, || run(c, dd, cfg, None, 1, lrows))? };
-                d.graphs[lrows] = Some(GraphRec { exec, sig: Vec::new() });
+                let exec = unsafe { capture(c, || run(c, dd, cfg, None, n, lrows, Stack::Target))? };
+                d.graphs.insert((n, lrows), GraphRec { exec, sig: Vec::new() });
             }
-            let rec = d.graphs[lrows].as_ref().expect("recorded");
-            unsafe { curesult(cs::cuGraphLaunch(rec.exec, c.stream), "graph launch")? };
+            unsafe { curesult(cs::cuGraphLaunch(d.graphs[&(n, lrows)].exec, c.stream), "graph launch")? };
         } else {
             // the call holds the expert stream beside the rest of the device
             let mut es = d.stream.take();
-            let r = unsafe { run(c, d, cfg, es.as_mut(), n, if n > NMAX { 0 } else { lrows }) };
+            let r = unsafe { run(c, d, cfg, es.as_mut(), n, if n > NMAX { 0 } else { lrows }, Stack::Target) };
             d.stream = es;
             r?;
         }
-        if n <= NMAX {
+        if want == Want::Keep {
+            if n != total || n > NMAX {
+                return Err(format!("{total} rows of logits kept on the card"));
+            }
+        } else if n <= NMAX {
             take_logits(c, d, lrows, logits)?;
         } else {
             for r0 in (n - lrows..n).step_by(NMAX) {
                 let m = (n - r0).min(NMAX);
-                unsafe { head(c, d, cfg, r0, m)? };
+                unsafe { head(c, d, cfg, &d.norm, r0, m)? };
                 take_logits(c, d, m, logits)?;
             }
         }
@@ -1007,18 +1283,23 @@ fn take_logits(c: &Ctx, d: &Dev, rows: usize, out: &mut Vec<f32>) -> Res<()> {
 }
 
 /// The last fold, its norm and the head for rows `r0 .. r0 + m` (at most `NMAX`).
-unsafe fn head(c: &Ctx, d: &Dev, cfg: &Cfg, r0: usize, m: usize) -> Res<()> {
+unsafe fn head(c: &Ctx, d: &Dev, cfg: &Cfg, norm: &Buf, r0: usize, m: usize) -> Res<()> {
     let (eps, r0_i) = (cfg.norm_eps, r0 as i32);
     let p = Planes { p0: d.pf[0].ptr, p1: d.pf[1].ptr, p2: d.pf[1].ptr, stride: cfg.dim };
     unsafe {
-        c.launch(d.fx.fold, (m as u32, 1), 256, 0, kargs!(d.h.ptr, d.coef[1].ptr, d.norm.ptr, p.p0, p.p1, eps, r0_i))?;
+        c.launch(d.fx.fold, (m as u32, 1), 256, 0, kargs!(d.h.ptr, d.coef[1].ptr, norm.ptr, p.p0, p.p1, eps, r0_i))?;
         d.head_set.run(c, &d.hfx, &p, cfg.dim, m)
     }
 }
 
-/// The launches of one call of `n` rows, the head of its last `lrows`.
+/// The launches of one call of `n` rows, the head of its last `lrows`; over
+/// the drafter's blocks, of a round of drafts (`n` its block).
 #[allow(clippy::too_many_lines)]
-unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n: usize, lrows: usize) -> Res<()> {
+unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n: usize, lrows: usize, stack: Stack) -> Res<()> {
+    let (ls, blk, dr) = match stack {
+        Stack::Target => (&d.layers, 0i32, d.draft.as_ref()),
+        Stack::Draft(dr) => (&dr.layers, n as i32, None),
+    };
     let (f, fx) = (&d.fx, &d.hfx);
     let (dim, nh, hd, ql, ns) = (cfg.dim, cfg.n_heads, cfg.head_dim, cfg.q_lora_rank, cfg.hc_mult);
     let (ni, id, qs) = (cfg.index_heads, cfg.index_head_dim, nh * hd);
@@ -1048,7 +1329,7 @@ unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n:
         }
     };
     let (w_i, rl_i, pr_i) = (cfg.window as i32, d.ringlen as i32, d.rows as i32 + 8);
-    let wt = cfg.window.div_ceil(KT);
+    let wt = (cfg.window + blk as usize).div_ceil(KT);
     let scale = (hd as f32).powf(-0.5);
     let topk = cfg.index_topk as i32;
     let fp8 = crate::dsv41::o_fp8_enabled() as i32;
@@ -1056,7 +1337,7 @@ unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n:
     let hb = dim.div_ceil(256) as u32;
     let (ca, cf) = (d.coef[0].ptr, d.coef[1].ptr);
     let mut tp = std::time::Instant::now();
-    for (li, l) in d.layers.iter().enumerate() {
+    for (li, l) in ls.iter().enumerate() {
         unsafe {
             // 0. the n-gram memory onto the streams
             if let (Some(en), Some(y)) = (&l.eng, &d.eng_y) {
@@ -1136,7 +1417,7 @@ unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n:
                     (nh.div_ceil(4) as u32, m, nt as u32),
                     256,
                     0,
-                    kargs!(d.yq.ptr, l.ring.ptr, rl_i, w_i, wt_i, ck, d.topk.ptr, d.tcnt.ptr, topk, invf, scale, d.part.ptr, nt_i, d.cr.ptr, r0_i),
+                    kargs!(d.yq.ptr, l.ring.ptr, rl_i, w_i, wt_i, ck, d.topk.ptr, d.tcnt.ptr, topk, invf, scale, d.part.ptr, nt_i, d.cr.ptr, r0_i, blk),
                 )?;
                 c.launch(f.merge, (nh as u32, m), 256, 0, kargs!(d.part.ptr, nt_i, l.sink.ptr, invf, fp8, po.p0, o16, d.cr.ptr, r0_i))?;
             }
@@ -1163,20 +1444,29 @@ unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n:
             st(c, 1, &mut tp)?;
             // 8. the experts into the streams
             if n == 1 {
-                let s_n = d.k as i32 + 1;
+                let s_n = l.k as i32 + 1;
                 moe1(c, d, cfg, l, li, es.as_deref_mut(), &px, &mut tp)?;
                 c.launch(f.out, (hb, 1), 256, 0, kargs!(d.h.ptr, d.dns.ptr, d.wsel.ptr, s_n, cf))?;
             } else {
                 moe_rows(c, d, cfg, l, li, es.as_deref_mut(), n, &mut tp)?;
                 c.launch(f.out, (hb, nu), 256, 0, kargs!(d.h.ptr, d.y.ptr, nul, zero, cf))?;
             }
+            if let Some((dr, j)) = dr.and_then(|dr| Some((dr, dr.targets.iter().position(|&t| t == li)?))) {
+                let (j_i, ldo) = (j as i32, (dr.targets.len() * dim) as i32);
+                c.launch(f.tap, (hb, nu), 256, 0, kargs!(d.h.ptr, dr.taps[0].ptr, j_i, ldo))?;
+            }
             st(c, 7, &mut tp)?;
         }
     }
-    if lrows > 0 {
-        unsafe { head(c, d, cfg, n - lrows, lrows)? };
+    unsafe {
+        if lrows > 0 {
+            head(c, d, cfg, &d.norm, n - lrows, lrows)?;
+        }
+        match stack {
+            Stack::Target => dr.map_or(Ok(()), |dr| context_rows(c, d, cfg, dr, n)),
+            Stack::Draft(dr) => chain(c, d, cfg, dr),
+        }
     }
-    Ok(())
 }
 
 /// A decode row's experts: the router and the picks in one launch, the missing
@@ -1186,14 +1476,14 @@ unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n:
 unsafe fn moe1(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&mut ExpertStream>, px: &Planes, tp: &mut std::time::Instant) -> Res<()> {
     let (f, fx) = (&d.fx, &d.hfx);
     let (dim, inter) = (cfg.dim, d.inter);
-    let s_n = d.k + 1;
-    let (e_i, k_i, si, in_i, hi, one, norm) = (d.e as i32, d.k as i32, s_n as i32, inter as i32, dim as i32, 1i32, cfg.norm_topk_prob as i32);
+    let s_n = l.k + 1;
+    let (e_i, k_i, si, in_i, hi, one, norm) = (l.e as i32, l.k as i32, s_n as i32, inter as i32, dim as i32, 1i32, cfg.norm_topk_prob as i32);
     let (bpg, bpd) = ((2 * inter).div_ceil(16) as u32, dim.div_ceil(16) as u32);
     let (bg, bd) = (bpg as i32, bpd as i32);
     unsafe {
         c.launch(
             f.route1,
-            (d.e as u32, 1),
+            (l.e as u32, 1),
             128,
             0,
             kargs!(
@@ -1276,16 +1566,17 @@ unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: 
 #[allow(clippy::too_many_arguments)]
 unsafe fn moe_rows(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&mut ExpertStream>, n: usize, tp: &mut std::time::Instant) -> Res<()> {
     let (f, fx) = (&d.fx, &d.hfx);
-    let (dim, inter, e, kk) = (cfg.dim, d.inter, d.e, d.k + 1);
+    let (dim, inter, e, kk) = (cfg.dim, d.inter, l.e, l.k + 1);
     let (nk, rmax) = (n * kk, 64usize);
-    let jmax = e + 1 + nk.div_ceil(rmax) + 1;
-    let (n_i, e_i, e1_i, k_i, kk_i, nk_i) = (n as i32, e as i32, e as i32 + 1, d.k as i32, kk as i32, nk as i32);
+    // an expert of a short call takes one job
+    let jmax = if n <= rmax { (e + 1).min(nk) } else { e + 1 + nk.div_ceil(rmax) + 1 };
+    let (n_i, e_i, e1_i, k_i, kk_i, nk_i) = (n as i32, e as i32, e as i32 + 1, l.k as i32, kk as i32, nk as i32);
     let (rmax_i, jmax_i, in_i, hi, norm) = (rmax as i32, jmax as i32, inter as i32, dim as i32, cfg.norm_topk_prob as i32);
     let (bpg, bpd) = ((2 * inter).div_ceil(16) as u32, dim.div_ceil(16) as u32);
     let (bg, bd) = (bpg as i32, bpd as i32);
     let (nul, zero) = (0u64, 0i32);
     unsafe {
-        c.gemm(true, false, e, n, dim, 1.0, l.router.ptr, dim, d.x.ptr, dim, 0.0, d.logits_e.ptr, e, Gemm::F32)?;
+        fmv(c, f, l.router.ptr, e, dim, d.x.ptr, d.logits_e.ptr, n)?;
         c.launch(f.topk, (n.div_ceil(8) as u32, 1), 256, 0, kargs!(d.logits_e.ptr, l.bias.ptr, d.flag.ptr, n_i, e_i, k_i, cfg.route_scale, norm, d.pidx.ptr, d.pwt.ptr))?;
         st(c, 8, tp)?;
         if let Some(es) = es {

@@ -1129,6 +1129,67 @@ pub struct Dsv41Globals {
     pub head: QTensor,
     pub inv_freq_compress: Vec<f32>,
     pub inv_freq_window: Vec<f32>,
+    /// The file's own drafter (`model.mtp.*`); a card runs it, the host never.
+    pub draft: Option<Dsv41Draft>,
+}
+
+/// DSpark, the checkpoint's drafter: three window-only blocks over a block of
+/// `block` places (the last token, then noise), their context the mean stream
+/// of the target's `targets` layers through `main_proj`; the places' logits
+/// take a bias from the token before (a Markov head of low rank).
+pub struct Dsv41Draft {
+    pub cfg: Dsv41Cfg,
+    pub layers: Vec<Dsv41Layer>,
+    pub main_proj: QTensor,
+    pub main_norm: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub markov_embed: QTensor,
+    pub markov_head: QTensor,
+    /// `[hidden + rank]`: how sure the drafter is of a place.
+    pub confidence: Vec<f32>,
+    pub block: usize,
+    pub noise: u32,
+    pub targets: Vec<usize>,
+}
+
+impl Dsv41Draft {
+    /// The drafter of a file that carries it whole; `None` for one without,
+    /// or with `CMF_DSV41_SPEC=0`.
+    fn load(model: &Arc<CmfModel>, cfg: &Dsv41Cfg, n_layers: usize) -> Result<Option<Self>, String> {
+        if std::env::var("CMF_DSV41_SPEC").as_deref() == Ok("0") || model.tensor("model.mtp.0.main_proj.weight").is_none() {
+            return Ok(None);
+        }
+        let Some(source) = model.header.arch.deepseek_v41.as_ref() else { return Ok(None) };
+        let tc = source.get("text_config").unwrap_or(source);
+        let num = |k: &str| tc.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+        let stages = num("num_nextn_predict_layers").or_else(|| num("n_mtp_layers")).unwrap_or(0);
+        let targets: Vec<usize> = tc.get("dspark_target_layer_ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_u64().map(|v| v as usize)).collect()).unwrap_or_default();
+        let block = num("dspark_block_size").unwrap_or(0);
+        if stages == 0 || block == 0 || targets.is_empty() || targets.iter().any(|&t| t >= n_layers) {
+            return Ok(None);
+        }
+        let mut dc = cfg.clone();
+        dc.n_routed_experts = num("dspark_n_routed_experts").filter(|&n| n > 0).unwrap_or(cfg.n_routed_experts);
+        dc.top_k = num("dspark_num_experts_per_tok").or_else(|| num("dspark_n_activated_experts")).filter(|&n| n > 0).unwrap_or(cfg.top_k);
+        (dc.compress_ratios, dc.kv_sources, dc.index_sources, dc.engram_layers) = (vec![0; stages], Vec::new(), Vec::new(), Vec::new());
+        dc.candidate_source = None;
+        let last = format!("model.mtp.{}", stages - 1);
+        let q = |n: &str| QTensor::from_model(model, n);
+        let f = |n: String| f_any(model, &[n]);
+        Ok(Some(Self {
+            layers: (0..stages).map(|s| load_layer_at(model, &dc, &format!("model.mtp.{s}"), s)).collect::<Result<_, _>>()?,
+            main_proj: q("model.mtp.0.main_proj.weight")?,
+            main_norm: f("model.mtp.0.main_norm.weight".into())?,
+            norm: f(format!("{last}.norm.weight"))?,
+            markov_embed: q(&format!("{last}.markov_head.embed.weight"))?,
+            markov_head: q(&format!("{last}.markov_head.head.weight"))?,
+            confidence: f(format!("{last}.confidence_head.proj.weight"))?,
+            block,
+            noise: num("dspark_noise_token_id").unwrap_or(0) as u32,
+            targets,
+            cfg: dc,
+        }))
+    }
 }
 
 /// Sequence state. `compressed` and `index_k` are keyed by source index,
@@ -1242,6 +1303,13 @@ impl Dsv41State {
             self.gpu_moe_calls,
             self.gpu_pool.as_ref().map(|p| p.codec.label()),
         )
+    }
+
+    /// Rounds of drafts the card ran for this state, the drafts verified and
+    /// the ones that held.
+    #[cfg(feature = "cuda")]
+    pub fn draft_counts(&self) -> [u64; 3] {
+        self.card.draft_counts()
     }
 
     pub fn clear(&mut self) {
@@ -1430,7 +1498,11 @@ fn load_shared(model: &Arc<CmfModel>, p: &str) -> Result<Dsv41Expert, String> {
 /// by the V4.1 converter and the upstream `ffn.*` spelling, which keeps toy
 /// fixtures useful while the large source is converted in a separate job.
 pub fn load_layer(model: &Arc<CmfModel>, cfg: &Dsv41Cfg, li: usize) -> Result<Dsv41Layer, String> {
-    let p = format!("model.layers.{li}");
+    load_layer_at(model, cfg, &format!("model.layers.{li}"), li)
+}
+
+/// Layer `li` of `cfg`'s stack from the tensors under the prefix `p`.
+fn load_layer_at(model: &Arc<CmfModel>, cfg: &Dsv41Cfg, p: &str, li: usize) -> Result<Dsv41Layer, String> {
     let a = format!("{p}.self_attn");
     let q = |tail: &str| q_any(model, &[format!("{a}.{tail}"), format!("{p}.attn.{tail}")]);
     let attn_norm = f_any(
@@ -1457,12 +1529,12 @@ pub fn load_layer(model: &Arc<CmfModel>, cfg: &Dsv41Cfg, li: usize) -> Result<Ds
     )?;
     let wq_b = q("wq_b.weight")?;
     let wkv = q("wkv.weight")?;
-    let kv_norm = f_any(model, &[format!("{a}.kv_norm.weight")])?;
+    let kv_norm = f_any(model, &[format!("{a}.kv_norm.weight"), format!("{p}.attn.kv_norm.weight")])?;
     let wo_a = q("wo_a.weight")?;
     let wo_b = q("wo_b.weight")?;
     let attn_sink = f_any(
         model,
-        &[format!("{a}.attn_sink"), format!("{a}.attn_sink.weight")],
+        &[format!("{a}.attn_sink"), format!("{a}.attn_sink.weight"), format!("{p}.attn.attn_sink")],
     )?;
 
     let ratio = cfg.ratio(li);
@@ -1683,6 +1755,7 @@ pub fn load(
             cfg.beta_slow,
         ),
         inv_freq_window: crate::attention::rope_inv_freq(cfg.rope_head_dim, cfg.rope_theta),
+        draft: Dsv41Draft::load(model, cfg, n_layers)?,
     };
     let mut layers = Vec::with_capacity(n_layers);
     for li in 0..n_layers {
@@ -3542,7 +3615,8 @@ pub fn prompt_rows(host: usize) -> usize {
 #[cfg(feature = "cuda")]
 mod card {
     use super::*;
-    use crate::gpu_cuda::{Dsv41Call, Dsv41Ran, dsv41_forward, selected};
+    use crate::gpu_cuda::{Dsv41Call, Dsv41Ran, Dsv41Want, dsv41_draft, dsv41_forward, dsv41_row, selected};
+    use std::time::Instant;
 
     /// The running sequence's tokens, for the card to start over with (another
     /// sequence took it) or the host to go on from (the card gave up).
@@ -3554,11 +3628,172 @@ mod card {
         embeds: std::collections::BTreeMap<usize, Vec<f32>>,
         /// The host runs this sequence.
         host: bool,
+        /// The last token's call went with drafts: their tokens are `tokens`' tail.
+        ahead: Option<Ahead>,
+        spec: Spec,
+    }
+
+    /// A call of a token and the drafts after it, every row's logits still on the card.
+    struct Ahead {
+        base: usize,
+        /// How sure the drafter was of each draft.
+        claim: Vec<f32>,
+        /// The drafts the sequence has shown to hold.
+        held: usize,
+    }
+
+    /// `CMF_DSV41_SPEC`: a number pins the drafts of a token's call (0: none,
+    /// and the drafter is not loaded); unset, [`Spec`] picks them.
+    fn pinned() -> Option<usize> {
+        static K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *K.get_or_init(|| std::env::var("CMF_DSV41_SPEC").ok().and_then(|v| v.parse().ok()))
+    }
+
+    /// How many drafts a token's call verifies. Calls are timed by their rows
+    /// and drafts counted by what the drafter claimed for them; a round takes
+    /// the count that lands the most tokens a millisecond, and while rounds
+    /// lose to plain tokens the drafter rests.
+    struct Spec {
+        /// Milliseconds of a call of n rows; the first one records its graph
+        /// and is not counted.
+        call: [f32; 9],
+        seen: [u8; 9],
+        draft: f32,
+        drafted: u8,
+        /// How often a draft holds once reached, by its claim.
+        holds: [f32; 5],
+        gain: f32,
+        rest: u32,
+        rest_len: u32,
+        /// Rounds, drafts verified, drafts held.
+        count: [u64; 3],
+    }
+
+    impl Default for Spec {
+        fn default() -> Self {
+            Self { call: [0.0; 9], seen: [0; 9], draft: 0.0, drafted: 0, holds: [0.15, 0.4, 0.6, 0.75, 0.92], gain: 1.1, rest: 0, rest_len: 16, count: [0; 3] }
+        }
+    }
+
+    impl Spec {
+        fn bucket(p: f32) -> usize {
+            [0.4, 0.6, 0.8, 0.95].iter().take_while(|&&e| p >= e).count()
+        }
+
+        fn timed(slot: &mut f32, seen: &mut u8, ms: f32) {
+            match *seen {
+                0 => {}
+                1 => *slot = ms,
+                _ => *slot += 0.15 * (ms.min(*slot * 4.0) - *slot),
+            }
+            *seen = (*seen + 1).min(2);
+        }
+
+        fn ran(&mut self, rows: usize, ms: f32) {
+            Self::timed(&mut self.call[rows.min(8)], &mut self.seen[rows.min(8)], ms);
+        }
+
+        /// A call of `n` rows: its own time, or the nearest timed one's.
+        fn price(&self, n: usize) -> f32 {
+            let rel = |n: usize| 1.0 + 0.13 * (n as f32 - 1.0);
+            match (1..9usize).filter(|&j| self.seen[j] >= 2).min_by_key(|&j| j.abs_diff(n)) {
+                Some(j) => self.call[j] * rel(n) / rel(j),
+                None => rel(n),
+            }
+        }
+
+        /// Whether the next token's call is worth a round of drafts.
+        fn wants(&mut self) -> bool {
+            if let Some(k) = pinned() {
+                return k > 0;
+            }
+            if self.seen[1] < 2 {
+                return false;
+            }
+            if self.rest > 0 {
+                self.rest -= 1;
+                return false;
+            }
+            true
+        }
+
+        /// The drafts to verify of a round that took `ms` to draft.
+        fn keep(&mut self, claim: &[f32], ms: f32) -> usize {
+            Self::timed(&mut self.draft, &mut self.drafted, ms);
+            if let Some(k) = pinned() {
+                return k.min(claim.len());
+            }
+            let one = self.price(1);
+            let (mut best, mut rate) = (0usize, 1.0 / (self.draft + one));
+            let (mut reach, mut tokens) = (1f32, 1f32);
+            for (m, &p) in claim.iter().enumerate().take(7) {
+                reach *= self.holds[Self::bucket(p)];
+                tokens += reach;
+                let r = tokens / (self.draft + self.price(m + 2));
+                if r > rate {
+                    (best, rate) = (m + 1, r);
+                }
+            }
+            self.gain += 0.2 * (rate * one - self.gain);
+            if self.gain < 1.0 {
+                (self.rest, self.rest_len, self.gain) = (self.rest_len, (self.rest_len * 2).min(256), 1.0);
+            } else if self.gain > 1.1 {
+                self.rest_len = 16;
+            }
+            best
+        }
+
+        /// What became of the draft a token stood at.
+        fn met(&mut self, claim: f32, held: bool) {
+            let h = &mut self.holds[Self::bucket(claim)];
+            *h += 0.05 * (f32::from(held) - *h);
+            self.count[2] += u64::from(held);
+        }
+
+        fn round(&mut self, drafts: usize) {
+            self.count[0] += 1;
+            self.count[1] += drafts as u64;
+            if self.count[0] % 64 == 0 && std::env::var("CMF_DSV41_SPEC_STAT").is_ok() {
+                let [n, v, h] = self.count;
+                eprintln!(
+                    "dspark: {n} rounds, {:.2} drafts and {:.2} held a round; ms: draft {:.2}, calls of 1.. rows {:.2?}; holds by claim {:.2?}",
+                    v as f64 / n as f64,
+                    h as f64 / n as f64,
+                    self.draft,
+                    &self.call[1..7],
+                    self.holds
+                );
+            }
+        }
     }
 
     impl Seq {
         pub fn clear(&mut self) {
-            *self = Self::default();
+            // the times and the holds are the model's
+            *self = Self { spec: std::mem::take(&mut self.spec), ..Self::default() };
+        }
+
+        pub fn draft_counts(&self) -> [u64; 3] {
+            self.spec.count
+        }
+
+        /// The kept row of `id` at `start`, when the last call drafted it;
+        /// otherwise the call's drafts are done with.
+        fn drafted(&mut self, start: usize, id: Option<u32>) -> Option<usize> {
+            let a = self.ahead.as_mut()?;
+            let r = start.checked_sub(a.base).filter(|&r| r > 0 && r <= a.claim.len());
+            if let (Some(r), Some(id)) = (r, id) {
+                let hit = self.tokens.get(start) == Some(&id);
+                if r == a.held + 1 {
+                    self.spec.met(a.claim[r - 1], hit);
+                    a.held += usize::from(hit);
+                }
+                if hit {
+                    return Some(r);
+                }
+            }
+            self.ahead = None;
+            None
         }
 
         fn truncate(&mut self, n: usize) {
@@ -3611,7 +3846,7 @@ mod card {
 
     /// Rows `from ..` of the sequence through the card.
     #[allow(clippy::too_many_arguments)]
-    fn send(g: &Dsv41Globals, layers: &[Dsv41Layer], cfg: &Dsv41Cfg, st: &mut Dsv41State, from: usize, pool: Option<&Pool>, want: bool, all: bool, logits: &mut Vec<f32>) -> Dsv41Ran {
+    fn send(g: &Dsv41Globals, layers: &[Dsv41Layer], cfg: &Dsv41Cfg, st: &mut Dsv41State, from: usize, pool: Option<&Pool>, want: Dsv41Want, logits: &mut Vec<f32>) -> Dsv41Ran {
         let Some(model) = layers.first().and_then(|l| l.wq_b.model_arc()) else { return Dsv41Ran::No };
         let n = st.card.tokens.len() - from;
         let mut embeds = vec![0f32; n * cfg.dim];
@@ -3639,7 +3874,7 @@ mod card {
             .collect();
         let flags: Vec<i32> = st.card.live[from..].iter().map(|&l| i32::from(!l)).collect();
         let call = Dsv41Call { embeds: &embeds, engram: &engram, flags: &flags, pos: from };
-        dsv41_forward(st.gpu_kv_id, &model, g, layers, cfg, &call, want, all, logits)
+        dsv41_forward(st.gpu_kv_id, &model, g, layers, cfg, &call, want, logits)
     }
 
     /// `ids` from `start` on the card: the last row's logits (`all`: every
@@ -3667,6 +3902,15 @@ mod card {
         if start > st.card.tokens.len() {
             return false;
         }
+        // a token on its own: drafted by the last call, or worth a round itself
+        let step = ids.len() == 1 && want && !all && live(0) && embed(0).is_none();
+        if let Some(r) = st.card.drafted(start, step.then(|| ids[0])) {
+            if dsv41_row(st.gpu_kv_id, r, logits) {
+                st.pos = start;
+                return true;
+            }
+            st.card.ahead = None;
+        }
         st.card.truncate(start);
         for (i, &id) in ids.iter().enumerate() {
             st.card.tokens.push(id);
@@ -3675,9 +3919,42 @@ mod card {
                 st.card.embeds.insert(start + i, e.to_vec());
             }
         }
-        let mut ran = send(g, layers, cfg, st, start, pool, want, all, logits);
+        let mut claim = Vec::new();
+        if step && start > 0 && g.draft.is_some() && st.card.spec.wants() {
+            let t = Instant::now();
+            if let Some((drafts, mut p)) = dsv41_draft(st.gpu_kv_id, g, cfg, ids[0], start) {
+                let k = st.card.spec.keep(&p, t.elapsed().as_secs_f32() * 1e3);
+                p.truncate(k);
+                st.card.tokens.extend_from_slice(&drafts[..k]);
+                st.card.live.resize(st.card.tokens.len(), true);
+                claim = p;
+            }
+        }
+        let kind = match (want, all) {
+            _ if !claim.is_empty() => Dsv41Want::Keep,
+            (false, _) => Dsv41Want::None,
+            (_, true) => Dsv41Want::All,
+            _ => Dsv41Want::Last,
+        };
+        let t = Instant::now();
+        let mut ran = send(g, layers, cfg, st, start, pool, kind, logits);
+        if kind == Dsv41Want::Keep {
+            if ran == Dsv41Ran::Yes && dsv41_row(st.gpu_kv_id, 0, logits) {
+                st.card.spec.ran(claim.len() + 1, t.elapsed().as_secs_f32() * 1e3);
+                st.card.spec.round(claim.len());
+                st.card.ahead = Some(Ahead { base: start, claim, held: 0 });
+                st.pos = start;
+                return true;
+            }
+            st.card.truncate(start + 1);
+            if ran == Dsv41Ran::Yes {
+                ran = Dsv41Ran::Restart;
+            }
+        }
         if ran == Dsv41Ran::Restart && !all {
-            ran = send(g, layers, cfg, st, 0, pool, want, all, logits);
+            ran = send(g, layers, cfg, st, 0, pool, if want { Dsv41Want::Last } else { Dsv41Want::None }, logits);
+        } else if step && ran == Dsv41Ran::Yes {
+            st.card.spec.ran(1, t.elapsed().as_secs_f32() * 1e3);
         }
         if ran == Dsv41Ran::Yes {
             st.pos = start + ids.len() - 1;
@@ -4825,6 +5102,7 @@ mod tests {
             head: q(rnd(cfg.vocab * d, 0.3), cfg.vocab, d),
             inv_freq_compress: vec![1.0, 0.01],
             inv_freq_window: vec![1.0, 0.01],
+            draft: None,
         };
         let mut layers = Vec::new();
         for _ in 0..n_layers {

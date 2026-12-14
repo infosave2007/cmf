@@ -1743,7 +1743,8 @@ enum Commands {
         /// index and shards (read in place, never deleted)
         #[arg(long)]
         hf: String,
-        /// Calibration text, PATH or PATH=SHARE (repeatable)
+        /// Calibration text, PATH or PATH=SHARE (repeatable); a .u32 file
+        /// holds token ids as they are (u32, little-endian)
         #[arg(long, required = true)]
         calib: Vec<String>,
         #[arg(long, default_value = "131072")]

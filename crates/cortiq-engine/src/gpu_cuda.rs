@@ -4166,7 +4166,7 @@ pub fn dory_reset(id: u64) {
     hyb::dory::reset(id);
 }
 
-pub(crate) use hyb::dsv41::{Call as Dsv41Call, Ran as Dsv41Ran};
+pub(crate) use hyb::dsv41::{Call as Dsv41Call, Ran as Dsv41Ran, Want as Dsv41Want, draft as dsv41_draft, row as dsv41_row};
 
 /// DeepSeek-V4.1's call on the card (`hyb::dsv41`).
 #[allow(clippy::too_many_arguments)]
@@ -4177,14 +4177,13 @@ pub(crate) fn dsv41_forward(
     layers: &[crate::dsv41::Dsv41Layer],
     cfg: &crate::dsv41::Dsv41Cfg,
     call: &Dsv41Call,
-    want: bool,
-    all: bool,
+    want: Dsv41Want,
     logits: &mut Vec<f32>,
 ) -> Dsv41Ran {
     if !selected() {
         return Dsv41Ran::No;
     }
-    hyb::dsv41::forward(id, model, g, layers, cfg, call, want, all, logits)
+    hyb::dsv41::forward(id, model, g, layers, cfg, call, want, logits)
 }
 
 /// Rows of a DeepSeek-V4.1 prompt call.

@@ -6,9 +6,9 @@
 //! the stack takes tiles only), each route of the stack against the f64
 //! reference: a token at a time (the recorded graph), a short call (its
 //! experts grouped), a prompt call past 16 rows (the dense weights through
-//! cuBLAS), the same three with the experts streamed through card slots, and
-//! two sequences taking the card from each other. Runs with `CMF_GPU=cuda`
-//! exported only.
+//! cuBLAS), the same three with the experts streamed through card slots, two
+//! sequences taking the card from each other, and tokens drafted by the file's
+//! DSpark head, held and not. Runs with `CMF_GPU=cuda` exported only.
 
 #![cfg(feature = "cuda")]
 // The fixture's `json!` config nests past the default macro depth.
@@ -83,7 +83,10 @@ fn cuda_stack_tracks_f64_reference() {
     let want = reference_logits(&fx, &long, RefOpts::cortiq());
     for streamed in [false, true] {
         // SAFETY: as above, no thread of the engine reads it meanwhile
-        unsafe { std::env::set_var("CMF_DSV41_STREAM", if streamed { "1" } else { "0" }) };
+        unsafe {
+            std::env::set_var("CMF_DSV41_STREAM", if streamed { "1" } else { "0" });
+            std::env::set_var("CMF_DSV41_SPEC", "0");
+        }
         let s = Stack::open(&fx, if streamed { "cuda-stream" } else { "cuda" });
         let tag = |t: &str| format!("{t}{}", if streamed { ", streamed" } else { "" });
         let mut st = s.state();
@@ -107,5 +110,24 @@ fn cuda_stack_tracks_f64_reference() {
             s.token(&mut b, long[p + 1], p);
         }
         check(&tag("two sequences by turns"), &got, &want[..8]);
+        drop((a, b, st, s));
+        // every token's call takes three drafts; the text follows 0 to 3 of them
+        // SAFETY: as above
+        unsafe { std::env::set_var("CMF_DSV41_SPEC", "3") };
+        let s = Stack::open(&fx, if streamed { "cuda-stream-drafts" } else { "cuda-drafts" });
+        let mut text = long[..9].to_vec();
+        for round in 0..9usize {
+            for _ in 0..round % 4 {
+                text.push(fx.drafted(text[text.len() - 1]));
+            }
+            text.push((round as u32 * 13 + 5) % VOCAB as u32);
+        }
+        let want = reference_logits(&fx, &text, RefOpts::cortiq());
+        let mut st = s.state();
+        let got: Vec<Vec<f32>> = text.iter().enumerate().map(|(p, &t)| s.token(&mut st, t, p)).collect();
+        let [rounds, drafts, held] = st.draft_counts();
+        println!("dsv41 cuda [{}]: {rounds} rounds, {drafts} drafts, {held} held", tag("drafts"));
+        check(&tag("drafts"), &got, &want);
+        assert!(rounds >= 15 && held >= 9, "{rounds} rounds, {held} drafts held");
     }
 }
