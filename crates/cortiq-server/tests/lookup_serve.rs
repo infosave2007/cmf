@@ -67,6 +67,8 @@ fn make_app(model: &Arc<CmfModel>, mode: LookupMode) -> (axum::Router, Arc<AppSt
         slots: PipelinePool::new(vec![backbone]),
         remote: None,
         routing: Some(router.clone()),
+        info: Default::default(),
+        monitor: Default::default(),
     });
     (build_router(state.clone()), state, router)
 }

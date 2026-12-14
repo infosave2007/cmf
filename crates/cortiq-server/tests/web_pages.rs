@@ -1,0 +1,172 @@
+//! What `cortiq serve` prints and shows: every address of the block opens,
+//! the settings in it are the running server's, and the API monitor records
+//! how a request went without its text. CPU, a synthetic model.
+
+#[path = "../../cortiq-engine/tests/common/embryo_synth.rs"]
+mod embryo_synth;
+#[path = "../../cortiq-engine/tests/common/knowledge_synth.rs"]
+mod knowledge_synth;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use cortiq_core::CmfModel;
+use cortiq_engine::{CortiqRuntime, Pipeline, SamplerConfig};
+use cortiq_server::{AppState, PipelinePool, ServerInfo, banner, build_router};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+struct Server {
+    app: axum::Router,
+    info: ServerInfo,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn server(tag: &str) -> Server {
+    // SAFETY: set before any pipeline of this test binary exists; every
+    // test sets the same value.
+    unsafe { std::env::set_var("CMF_GPU", "0") };
+    let dir = std::env::temp_dir().join(format!("cmf-serve-web-{tag}-{}", std::process::id()));
+    let files = knowledge_synth::write_knowledge_pair(
+        &dir,
+        &embryo_synth::SynthGeom::tiny_gdn_bounded(),
+        "active",
+    );
+    let model = Arc::new(CmfModel::open(&files.f1).unwrap());
+    let pipe = Pipeline::from_model(&model, SamplerConfig::default()).unwrap();
+    let info = ServerInfo::new(&model, "/models/Tiny-Model.cmf", pipe.kv_cache.max_seq_len);
+    let app = build_router(Arc::new(AppState {
+        runtime: CortiqRuntime::new(model.clone()),
+        tokenizer: pipe.tokenizer.clone(),
+        slots: PipelinePool::new(vec![pipe]),
+        remote: None,
+        routing: None,
+        info: info.clone(),
+        monitor: Default::default(),
+    }));
+    Server { app, info, dir }
+}
+
+impl Server {
+    async fn send(&self, req: Request<Body>) -> (StatusCode, String, String) {
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let kind = resp.headers().get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap().to_string());
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22).await.unwrap();
+        (status, kind.unwrap_or_default(), String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, String, String) {
+        self.send(Request::get(path).body(Body::empty()).unwrap()).await
+    }
+
+    async fn json(&self, path: &str) -> Value {
+        let (status, _, text) = self.get(path).await;
+        assert_eq!(status, 200, "{path}: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn chat(&self, body: Value) -> (StatusCode, String) {
+        let req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("user-agent", "ZCode/1.0")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, _, text) = self.send(req).await;
+        (status, text)
+    }
+}
+
+#[tokio::test]
+async fn every_printed_address_opens() {
+    let s = server("addresses");
+    let block = banner::language_model("127.0.0.1:8080".parse().unwrap(), &s.info, &s.info.model_id);
+    let urls = block.urls();
+    assert!(urls.len() >= 4, "{urls:?}");
+    for url in urls {
+        let path = url.strip_prefix("http://127.0.0.1:8080").unwrap();
+        // The base URL itself is for the client, which appends to it.
+        let path = if path == "/v1" { "/v1/models" } else { path };
+        let (status, kind, text) = s.get(path).await;
+        assert_eq!(status, 200, "{url}: {text}");
+        let want = if matches!(path, "/" | "/api-monitor") { "text/html" } else { "application/json" };
+        assert!(kind.starts_with(want), "{url}: {kind}");
+    }
+    for page in ["/dashboard", "/chat", "/connect", "/assets/app.js", "/assets/app.css", "/assets/i18n.json", "/favicon.ico"] {
+        assert_eq!(s.get(page).await.0, 200, "{page}");
+    }
+}
+
+#[tokio::test]
+async fn the_settings_are_the_servers_own() {
+    let s = server("settings");
+    let (models, health, over) =
+        (s.json("/v1/models").await, s.json("/health").await, s.json("/v1/cortiq/overview").await);
+    assert_eq!(models["data"][0]["id"], "Tiny-Model");
+    assert_eq!(models["data"][0]["context_length"], s.info.context_window);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["model"], "Tiny-Model");
+    assert_eq!(health["context_window"], s.info.context_window);
+    assert_eq!(health["device"]["kind"], "cpu");
+    let c = &over["connection"];
+    assert_eq!(c["model_id"], "Tiny-Model");
+    assert_eq!(c["context_window"], s.info.context_window);
+    assert_eq!(c["max_output_tokens"], s.info.max_output());
+    let share: f64 = over["model"]["weights"].as_array().unwrap().iter().map(|w| w["share"].as_f64().unwrap()).sum();
+    assert!((0.9..=1.0001).contains(&share), "{over}");
+
+    // The printed model and key work, and so does any other model name.
+    for model in ["Tiny-Model", "gpt-4o"] {
+        let (status, text) =
+            s.chat(json!({"model": model, "max_tokens": 2, "messages": [{"role": "user", "content": "hi"}]})).await;
+        assert_eq!(status, 200, "{text}");
+    }
+    let (status, _, text) = s.get("/chat/completions").await;
+    assert_eq!(status, 404);
+    assert!(text.contains("/v1/chat/completions"), "{text}");
+}
+
+#[tokio::test]
+async fn the_monitor_records_how_a_request_went_and_never_its_text() {
+    let s = server("monitor");
+    let secret = "the blue heron at dawn";
+    let ask = |stream: bool| {
+        json!({"model": "x", "stream": stream, "max_tokens": 4, "temperature": 0.0,
+               "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": secret}]})
+    };
+    assert_eq!(s.chat(ask(false)).await.0, 200);
+    let (status, sse) = s.chat(ask(true)).await;
+    assert_eq!(status, 200);
+    assert!(sse.trim_end().ends_with("data: [DONE]"), "{sse}");
+    // Cut at `max_tokens`: the word a client looks for.
+    assert!(sse.contains(r#""finish_reason":"length""#), "{sse}");
+    assert!(s.chat(json!({"model": "x"})).await.0.is_client_error());
+    s.get("/health").await; // Not a request of a client.
+
+    let (_, _, text) = s.get("/v1/cortiq/requests").await;
+    assert!(!text.contains("heron"), "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["running"], 0, "{v}");
+    assert_eq!(v["totals"]["requests"], 3, "{v}");
+    assert_eq!(v["totals"]["failed"], 1, "{v}");
+    let list = v["requests"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["phase"], "failed");
+    assert!(list[0]["status"].as_u64().unwrap() >= 400);
+    for (r, stream) in [(&list[1], true), (&list[2], false)] {
+        assert_eq!(r["phase"], "done", "{r}");
+        assert_eq!(r["stream"], stream, "{r}");
+        assert_eq!(r["client"], "ZCode/1.0");
+        assert_eq!(r["messages"], 2);
+        assert_eq!(r["max_tokens"], 4);
+        assert!(r["prompt_tokens"].as_u64().unwrap() > 0, "{r}");
+        assert!(r["output_tokens"].as_u64().unwrap() > 0, "{r}");
+        assert_eq!(r["finish"], "length", "{r}");
+    }
+}

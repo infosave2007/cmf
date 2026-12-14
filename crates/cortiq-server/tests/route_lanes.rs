@@ -127,6 +127,8 @@ async fn chat_endpoint_routes_per_request_and_reports_the_decision() {
         slots: PipelinePool::new(vec![backbone]),
         remote: None,
         routing: Some(router.clone()),
+        info: Default::default(),
+        monitor: Default::default(),
     });
     let app = build_router(state.clone());
 
@@ -259,6 +261,8 @@ async fn completions_route_only_a_single_cmf_im_v1_user_turn() {
         slots: PipelinePool::new(vec![backbone]),
         remote: None,
         routing: Some(router.clone()),
+        info: Default::default(),
+        monitor: Default::default(),
     });
     let app = build_router(state.clone());
 
@@ -354,6 +358,8 @@ async fn completions_route_a_system_turn_only_under_phi_system() {
             slots: PipelinePool::new(vec![backbone]),
             remote: None,
             routing: Some(router.clone()),
+        info: Default::default(),
+        monitor: Default::default(),
         });
         let app = build_router(state);
         let v = completion(&app, &prompt).await;

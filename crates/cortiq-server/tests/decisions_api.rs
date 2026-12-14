@@ -519,6 +519,27 @@ fn action(r: &Resp, q: &str) -> String {
 
 // ------------------------------------------------------------------ 401 and the open mode
 
+/// The block printed at the start names no address that fails to open, with
+/// keys and without them.
+#[tokio::test]
+async fn every_address_of_the_start_block_opens() {
+    for (srv, keyed) in [
+        (Srv::open(cfg()), false),
+        (Srv::open_systemone(cfg()), false),
+        (Srv::open_with(cfg(), false, Some(ADMIN), tempfile::tempdir().unwrap()), true),
+    ] {
+        let b = srv.server().banner("127.0.0.1:8080".parse().unwrap());
+        let text = b.render();
+        assert_eq!(text.contains("Authorization: Bearer"), keyed, "{text}");
+        for url in b.urls() {
+            let path = url.strip_prefix("http://127.0.0.1:8080").unwrap();
+            if path != "/v1" {
+                assert_eq!(srv.get(path, None).await.status, 200, "{url}\n{text}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn keys_missing_wrong_expired_revoked_are_401_and_open_mode_is_loopback_without_keys() {
     let b = topics_body(accepted());

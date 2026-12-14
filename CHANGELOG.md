@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `cortiq serve` ends its start with one framed block: the addresses to open in a browser and the settings to enter in
+  ZCode, Cline, Open WebUI or another OpenAI-compatible program (base URL, API format, key, Model ID, context window,
+  recommended reply limit). Every value is the running server's. Speech, embedding and decision servers print their own.
+- A new web interface in English, Russian and Chinese, light and dark, for a wide window and a phone; it loads nothing
+  from other sites. Pages: overview (speed of the last answers, requests, device memory), chat (streamed, reasoning
+  apart, Markdown and code), `/api-monitor` (the last 200 requests: client, result, tokens, speed, errors; never their
+  texts), `/connect` (settings with Copy buttons, a check of the connection, examples).
+- `GET /health` (state as JSON), `GET /v1/cortiq/overview`, `GET /v1/cortiq/requests`.
+- An unknown address answers 404 with the likely one: a base URL without `/v1` is told so.
+- [docs/SERVER.md](docs/SERVER.md) in English, Russian and Chinese.
+
+### Changed
+- `GET /v1/models` names the model by its file and adds its context window and the recommended reply limit. The server
+  still accepts any model name.
+
+### Fixed
+- A reply cut at `max_tokens` finishes with `"finish_reason": "length"`, the API's word, instead of `"max_tokens"`.
+
 ## [0.9.44] — 2026-12-13
 
 ### Performance

@@ -8973,9 +8973,7 @@ async fn cmd_serve(
     skill: Option<&str>,
 ) -> anyhow::Result<()> {
     println!();
-    println!("  ╔═══════════════════════════════════════╗");
-    println!("  ║     Cortiq — Sparse Inference Engine   ║");
-    println!("  ╚═══════════════════════════════════════╝");
+    println!("  Cortiq {}", env!("CARGO_PKG_VERSION"));
     println!();
 
     // Load model + pipeline (real weights; fails loudly on a bad file).
@@ -9270,6 +9268,7 @@ async fn cmd_serve(
         }
     }
     let tokenizer = pipelines[0].tokenizer.clone();
+    let info = cortiq_server::ServerInfo::new(&model, model_path, pipelines[0].kv_cache.max_seq_len);
     let state = Arc::new(AppState {
         runtime,
         tokenizer,
@@ -9280,28 +9279,26 @@ async fn cmd_serve(
         },
         remote,
         routing,
+        info: info.clone(),
+        monitor: Default::default(),
     });
+    let model_id = state.model_id();
 
     // Build router
     let app = build_router(state);
 
-    // Start server
-    let addr = format!("{}:{}", host, port);
-    println!(
-        "  ✓ API server:     http://{}:{}/v1/chat/completions",
-        host, port
-    );
-    println!("  ✓ Web dashboard:  http://localhost:{}/", port);
-    println!(
-        "  ✓ Status:         http://localhost:{}/v1/cortiq/status",
-        port
-    );
-    println!();
+    // Start server. The addresses are printed once the port is open: none
+    // of them is dead.
+    let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    use anyhow::Context as _;
+    let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| {
+        format!("cannot listen on {addr} (is another server running there? --port N picks another port)")
+    })?;
+    let bound = listener.local_addr()?;
+    println!("{}", cortiq_server::banner::language_model(bound, &info, &model_id).render());
     println!("  Press Ctrl+C to stop.");
     println!();
-
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("Server listening on {}", addr);
+    tracing::info!("Server listening on {bound}");
     axum::serve(listener, app).await?;
 
     Ok(())
