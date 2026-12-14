@@ -78,7 +78,13 @@ __device__ __forceinline__ float nv_group(const uint4 w, u32 sc, const float* sh
 }
 
 // Gate and up of the round's units, as `q4_exp_gu`: act [U * Q4_UR][inter] = silu(gate x) * (up x). Grid (ceil(inter / rb), U).
-extern "C" __global__ void q4_exp_gu5(const u32* __restrict__ units, const float* __restrict__ folded,
+// The f32 form unpacks into more registers than 512 threads may have each unless it is told so.
+#if EXP_DP4A
+#define NV_GU_BOUNDS
+#else
+#define NV_GU_BOUNDS __launch_bounds__(512)
+#endif
+extern "C" __global__ void NV_GU_BOUNDS q4_exp_gu5(const u32* __restrict__ units, const float* __restrict__ folded,
                                       float* __restrict__ act, int inter, int hid, int rb)
 { PDL_PRO();
     extern __shared__ float sh[];
