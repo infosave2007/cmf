@@ -174,7 +174,9 @@ extern "C" __global__ void q4_grms_inj4(float* __restrict__ x, const float* __re
         const float o2 = v.z * inv * (1.0f + wv.z), o3 = v.w * inv * (1.0f + wv.w);
         const u64 i0 = b * group + (u64)tid * 4;
         if (y) ((float4*)(y + b * group))[tid] = make_float4(o0, o1, o2, o3);
-        if (yh) { stf(yh, i0, o0, half); stf(yh, i0 + 1, o1, half); stf(yh, i0 + 2, o2, half); stf(yh, i0 + 3, o3, half); }
+        // one store of four halves a thread: four of two bytes each keep the memory busy twice as long
+        if (yh && half) ((ushort4*)yh)[i0 >> 2] = make_ushort4(f2h_sat(o0), f2h_sat(o1), f2h_sat(o2), f2h_sat(o3));
+        else if (yh) ((float4*)yh)[i0 >> 2] = make_float4(o0, o1, o2, o3);
     }
 }
 

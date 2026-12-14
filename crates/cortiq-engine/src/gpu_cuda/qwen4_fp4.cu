@@ -498,6 +498,9 @@ extern "C" __global__ void q4_xf_quant(const void* __restrict__ x, u8* __restric
 
 #ifdef FP4_MMA  // set by the host with the target compute_120a, the only one with the block-scaled mma
 #define XF_ST 3
+// Rows of a unit here: 128, two sets of four warps over the same weights. An expert's weights are the larger part of what
+// a block reads, and a unit of 64 rows reads them twice as often.
+#define XF_UR 128
 #define XF_ROW 48
 // c += A B: 16 input rows by 8 weight rows over 64 values, E2M1 codes with their UE4M3 scales.
 __device__ __forceinline__ void xf_mma(float* c, const u32* a, u32 b0, u32 b1, u32 sfa, u32 sfb) {
@@ -525,7 +528,7 @@ __device__ __forceinline__ u32 xf_sf(u32 v) {
 template <int TM>
 __device__ __forceinline__ void xf_run(float (&acc)[4][4][4], const u8* const (&m)[4], const int (&r)[4], int rows, int K,
                                        const u8* __restrict__ codes, const u8* __restrict__ scales, const int* __restrict__ ridx,
-                                       int off, int cnt, u8 (*xs)[TM][64][XF_ROW])
+                                       int off, int cnt, u8 (*xs)[TM][XF_UR][XF_ROW])
 {
     const int tid = threadIdx.x, lane = tid & 31, gid = lane >> 2, tig = lane & 3, ks = K >> 6;
     const u64 so = (u64)rows * K / 2;
@@ -555,7 +558,8 @@ __device__ __forceinline__ void xf_run(float (&acc)[4][4][4], const u8* const (&
         w1[i] = *(const u32*)(wr[i] + 16);
         sb[i] = *(const u32*)sr[i];
     }
-    const int ntl = min(4, (cnt + 15) >> 4);
+    // the warp's 64 rows of the unit
+    const int base = (tid >> 7) * 64, ntl = min(4, (cnt - base + 15) >> 4);
     // the input row whose scales a lane hands the mma
     const int sfrow = ((lane & 1) << 3) | (lane >> 2);
     for (int k = 0; k < ks; k++) {
@@ -581,10 +585,10 @@ __device__ __forceinline__ void xf_run(float (&acc)[4][4][4], const u8* const (&
 #pragma unroll
             for (int tm = 0; tm < TM; tm++) {
                 u32 a[4];
-                const unsigned ad = (unsigned)__cvta_generic_to_shared(&xs[buf][tm][t * 16 + (lane & 15)][(lane >> 4) * 16]);
+                const unsigned ad = (unsigned)__cvta_generic_to_shared(&xs[buf][tm][base + t * 16 + (lane & 15)][(lane >> 4) * 16]);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
                              : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(ad));
-                const u32 sfa = *(const u32*)&xs[buf][tm][t * 16 + sfrow][32];
+                const u32 sfa = *(const u32*)&xs[buf][tm][base + t * 16 + sfrow][32];
 #pragma unroll
                 for (int i = 0; i < 4; i++) xf_mma(acc[t][i], a, b0[i], b1[i], sfa, sfb[i]);
             }
@@ -597,7 +601,7 @@ __device__ __forceinline__ void xf_run(float (&acc)[4][4][4], const u8* const (&
 template <int TM>
 __device__ __forceinline__ void xf_gu(const int4* __restrict__ units, const int* __restrict__ rowtok, const u8* __restrict__ codes,
                                       const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ act, int inter,
-                                      int hid, float inv, u8 (*xs)[TM][64][XF_ROW])
+                                      int hid, float inv, u8 (*xs)[TM][XF_UR][XF_ROW])
 {
     const int4 un = units[blockIdx.x];
     const u64 slot = ((u64)(u32)un.y << 32) | (u64)(u32)un.x;
@@ -609,7 +613,7 @@ __device__ __forceinline__ void xf_gu(const int4* __restrict__ units, const int*
     const u8 *mg = (const u8*)pg, *mu = (const u8*)pu;
     const float gg = lat_glob(mg, inter, hid), gu = lat_glob(mu, inter, hid);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
-    const int r0 = blockIdx.y * 64 + warp * 16;
+    const int r0 = blockIdx.y * 64 + (warp & 3) * 16, base = (warp >> 2) * 64;
     const u8* const m[4] = {mg, mg, mu, mu};
     const int r[4] = {r0, r0 + 8, r0, r0 + 8};
     float acc[4][4][4];
@@ -622,7 +626,7 @@ __device__ __forceinline__ void xf_gu(const int4* __restrict__ units, const int*
     for (int t = 0; t < 4; t++)
 #pragma unroll
         for (int h = 0; h < 2; h++) {
-            const int j = t * 16 + gid + 8 * h;
+            const int j = base + t * 16 + gid + 8 * h;
             if (j >= cnt) continue;
             const float g = gs[rowtok[off + j]];
             u16* ar = act + (u64)(off + j) * inter + r0 + 2 * tig;
@@ -636,11 +640,11 @@ __device__ __forceinline__ void xf_gu(const int4* __restrict__ units, const int*
 }
 // Gate and up of every unit's rows from the chunk's quantized inputs: act as `q4_xg_gu4` writes it. Grid (units, inter / 64).
 #define XF_GU(TM) \
-    extern "C" __global__ void __launch_bounds__(128) q4_xf_gu##TM(const int4* __restrict__ units, const int* __restrict__ rowtok, \
+    extern "C" __global__ void __launch_bounds__(256) q4_xf_gu##TM(const int4* __restrict__ units, const int* __restrict__ rowtok, \
         const u8* __restrict__ codes, const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ act, int inter, \
         int hid, float inv) \
     { PDL_PRO(); \
-        __shared__ __align__(16) u8 xs[XF_ST][TM][64][XF_ROW]; \
+        __shared__ __align__(16) u8 xs[XF_ST][TM][XF_UR][XF_ROW]; \
         xf_gu<TM>(units, rowtok, codes, scales, gs, act, inter, hid, inv, xs); }
 XF_GU(1)
 XF_GU(2)
@@ -648,7 +652,7 @@ XF_GU(2)
 template <int TM>
 __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int* __restrict__ rowpick, const u8* __restrict__ codes,
                                       const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ y, int inter,
-                                      int hid, float alpha, u8 (*xs)[TM][64][XF_ROW])
+                                      int hid, float alpha, u8 (*xs)[TM][XF_UR][XF_ROW])
 {
     const int4 un = units[blockIdx.x];
     const u64 slot = ((u64)(u32)un.y << 32) | (u64)(u32)un.x;
@@ -659,7 +663,7 @@ __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int*
     const u8* md = (const u8*)pd;
     const float gd = alpha * lat_glob(md, hid, inter);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
-    const int r0 = blockIdx.y * 128 + warp * 32;
+    const int r0 = blockIdx.y * 128 + (warp & 3) * 32, base = (warp >> 2) * 64;
     const u8* const m[4] = {md, md, md, md};
     const int r[4] = {r0, r0 + 8, r0 + 16, r0 + 24};
     float acc[4][4][4];
@@ -672,7 +676,7 @@ __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int*
     for (int t = 0; t < 4; t++)
 #pragma unroll
         for (int h = 0; h < 2; h++) {
-            const int j = t * 16 + gid + 8 * h;
+            const int j = base + t * 16 + gid + 8 * h;
             if (j >= cnt) continue;
             const float g = gd * gs[off + j];
             u16* yr = y + (u64)rowpick[off + j] * hid + r0 + 2 * tig;
@@ -684,11 +688,11 @@ __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int*
 // Down of every unit's rows from the quantized activations (row off + i of the planes): y as `q4_xg_dn` writes it, in f16.
 // Grid (units, hid / 128).
 #define XF_DN(TM) \
-    extern "C" __global__ void __launch_bounds__(128) q4_xf_dn##TM(const int4* __restrict__ units, const int* __restrict__ rowpick, \
+    extern "C" __global__ void __launch_bounds__(256) q4_xf_dn##TM(const int4* __restrict__ units, const int* __restrict__ rowpick, \
         const u8* __restrict__ codes, const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ y, int inter, \
         int hid, float alpha) \
     { PDL_PRO(); \
-        __shared__ __align__(16) u8 xs[XF_ST][TM][64][XF_ROW]; \
+        __shared__ __align__(16) u8 xs[XF_ST][TM][XF_UR][XF_ROW]; \
         xf_dn<TM>(units, rowpick, codes, scales, gs, y, inter, hid, alpha, xs); }
 XF_DN(1)
 XF_DN(2)

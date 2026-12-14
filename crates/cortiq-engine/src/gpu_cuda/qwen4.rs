@@ -7710,9 +7710,11 @@ impl Core {
         if tm > 0 {
             quant(s.folded.ptr, 0, tp, n, d.h)?;
         }
-        // an expert's rows (token, place) into units of 64: the unit words, row -> token, row -> place
+        // an expert's rows (token, place) into units of 64 (128 on the FP4 cores, `XF_UR`): the unit words, row -> token,
+        // row -> place
+        let ur = if tm > 0 { 128 } else { 64 };
         let unitize = |slot: u64, rows: &[(i32, i32)], units: &mut Vec<i32>, rt: &mut Vec<i32>, rk: &mut Vec<i32>| {
-            for ch in rows.chunks(64) {
+            for ch in rows.chunks(ur) {
                 units.extend([slot as u32 as i32, (slot >> 32) as u32 as i32, rt.len() as i32, ch.len() as i32]);
                 for &(t, p) in ch {
                     rt.push(t);
@@ -7775,7 +7777,7 @@ impl Core {
                     c.launch(
                         fgu,
                         (nu as u32, (d.inter / 64) as u32),
-                        128,
+                        256,
                         0,
                         kargs!(up, rtp, tp.0, tp.1, tp.2, s.wu.ptr, d.inter as i32, d.h as i32, inv),
                     )
@@ -7785,7 +7787,7 @@ impl Core {
                     c.launch(
                         fdn,
                         (nu as u32, (d.h / 128) as u32),
-                        128,
+                        256,
                         0,
                         kargs!(up, rkp, ap.0, ap.1, ap.2, s.sbuf.ptr, d.inter as i32, d.h as i32, alpha),
                     )
