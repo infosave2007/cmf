@@ -259,6 +259,17 @@ impl Core {
         Ok(())
     }
 
+    /// `y [n][h]` = the RMS-normed rows `x` times `w` (an f16 copy into `yh` unless it is 0).
+    fn flash_norm(&self, f: &Flash, n: usize, x: u64, w: &Buf, y: u64, yh: u64) -> Res<()> {
+        let (h, t4) = (self.d.h, self.d.h.div_ceil(4).next_multiple_of(32));
+        if h.is_multiple_of(4) && t4 <= 1024 {
+            go!(self.c, self.q.df_norm4, (n as u32, 1), t4; x, w.ptr, y, yh, h as i32, f.eps);
+        } else {
+            go!(self.c, self.q.df_norm, (n as u32, 1), 256; x, w.ptr, y, yh, h as i32, f.eps);
+        }
+        Ok(())
+    }
+
     /// After a pass of `n` rows at `pos0`: its last rows' taps become keys and values of every draft layer.
     pub(super) fn flash_keep(&self, f: &mut Flash, pos0: usize, n: usize) -> Res<()> {
         let (d, c, q) = (&self.d, self.c, self.q);
@@ -267,7 +278,7 @@ impl Core {
         let (h, kd) = (d.h, f.kv * f.hd);
         let w = self.plane(&f.fc, h, f.tw)?;
         self.gemm_w(w, h, f.tw, f.taps.ptr, m, f.t.ptr, self.gw)?;
-        go!(c, q.df_norm, (m as u32, 1), 256; f.t.ptr, f.hidden_norm.ptr, f.tn.ptr, f.tnh.ptr, h as i32, f.eps);
+        self.flash_norm(f, m, f.t.ptr, &f.hidden_norm, f.tn.ptr, f.tnh.ptr)?;
         let small = self.small(m);
         let at_of = |i: usize| if small { f.kvt.ptr + (i * SMALL_ROWS * kd * 4) as u64 } else { f.kvt.ptr + ((i & 1) * TAP_ROWS * kd * 4) as u64 };
         if small {
@@ -302,9 +313,10 @@ impl Core {
     }
 
     /// Up to `kmax` drafts for the tokens after `anchor` (the token at `pos`), with each one's share of its row's
-    /// candidates. `emb`: the anchor's embedding row. `false`: the rings do not reach `pos`.
+    /// candidates. `emb`: the anchor's embedding row; `recent`: the last accepted tokens. `false`: the rings do not
+    /// reach `pos`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn flash_draft(&self, f: &Flash, lm: &DevMat, anchor: u32, emb: &[f32], pos: usize, kmax: usize, out: &mut Vec<u32>, conf: &mut Vec<f32>) -> Res<bool> {
+    pub(super) fn flash_draft(&self, f: &Flash, lm: &DevMat, anchor: u32, emb: &[f32], pos: usize, kmax: usize, recent: &[u32], out: &mut Vec<u32>, conf: &mut Vec<f32>) -> Res<bool> {
         let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
         out.clear();
         conf.clear();
@@ -321,7 +333,7 @@ impl Core {
         let scale = (hd as f32).powf(-0.5);
         // x = norm(h), then the row convolution before a half
         let pre = |norm: &Buf, proj: &DevMat, base: &Buf| -> Res<()> {
-            go!(c, q.df_norm, (rows as u32, 1), 256; f.h.ptr, norm.ptr, f.x.ptr, 0u64, h as i32, f.eps);
+            self.flash_norm(f, rows, f.h.ptr, norm, f.x.ptr, 0)?;
             self.mvb(&[SOp::mat(proj, f.dyn_.ptr)], f.x.ptr, h, h, rows)?;
             debug_assert_eq!(proj.rows, conv);
             go!(c, q.df_conv, (h.div_ceil(256) as u32, rows as u32), 256;
@@ -343,11 +355,15 @@ impl Core {
             }
             let lo = f.from.max((pos + 1).saturating_sub(l.window));
             unsafe {
+                // heads of up to 32 float4: the warps' sums lie after the scores
+                let wide = hd.is_multiple_of(4) && hd <= 128;
+                let score = (pos - lo + rows) * 4;
+                let (kernel, threads, shared) = if wide { (q.df_attn4, 512, score.next_multiple_of(16) + 16 * hd * 4) } else { (q.df_attn, 128, score) };
                 c.launch(
-                    q.df_attn,
+                    kernel,
                     (f.nh as u32, rows as u32),
-                    128,
-                    (pos - lo + rows) * 4,
+                    threads,
+                    shared,
                     kargs!(
                         f.qx.ptr,
                         f.kx.ptr,
@@ -378,16 +394,19 @@ impl Core {
             post(&l.base_m)?;
         }
         // the rows after the anchor: the target's head, their top candidates, the selector's walk
-        go!(c, q.df_norm, (k as u32, 1), 256; f.h.ptr + (h * 4) as u64, f.norm.ptr, f.x.ptr, 0u64, h as i32, f.eps);
+        self.flash_norm(f, k, f.h.ptr + (h * 4) as u64, &f.norm, f.x.ptr, 0)?;
+        // the ids the draft chooses among: the MTP head's rule
+        let prefix = if lm.kind == 7 { draft_vocab(recent, d.vocab) } else { 0 };
+        let vocab = if prefix > 0 && prefix < d.vocab { prefix } else { d.vocab };
         if lm.kind == 7 {
-            self.mvb_x(&[SOp::q8(lm, s.out.ptr)], f.x.ptr, h, h, k, false)?;
+            self.mvb_x(&[SOp { rows: vocab, ..SOp::q8(lm, s.out.ptr) }], f.x.ptr, h, h, k, false)?;
         } else {
             for r in 0..k {
                 self.head_mv(lm, f.x.ptr + (r * h * 4) as u64, r)?;
             }
         }
         self.mvb(&[SOp::mat(&f.sel, f.hp.ptr)], f.x.ptr, h, h, k)?;
-        go!(c, q.tk_part, (TK_PARTS as u32, k as u32), 256; s.out.ptr, f.cand.ptr, f.ms.ptr, d.vocab as i32, TK_PARTS as i32, f.top as i32);
+        go!(c, q.tk_part, (TK_PARTS as u32, k as u32), 256; s.out.ptr, f.cand.ptr, f.ms.ptr, vocab as i32, TK_PARTS as i32, f.top as i32);
         go!(c, q.tk_merge, (k as u32, 1), 256; f.cand.ptr, f.ms.ptr, f.rec.ptr, TK_PARTS as i32, f.top as i32);
         let cp = f.res.ptr + (SMALL_ROWS * 4) as u64;
         go!(c, q.df_walk, (1u32, 1), 512;

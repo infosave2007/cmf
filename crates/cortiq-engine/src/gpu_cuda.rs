@@ -1191,11 +1191,16 @@ pub(crate) fn kt_stop_as(label: &str) {
     let names = KT_NAMES.lock().unwrap();
     let mut by: HashMap<String, (usize, f64)> = HashMap::new();
     let (mut total, mut n) = (0f64, 0usize);
+    // `CMF_KT_ORDER=<n>`: the first n launches one by one, in their order
+    let order = std::env::var("CMF_KT_ORDER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
     for KtEvent(f, a, b) in events {
         let ms = unsafe { cu::event::elapsed(a, b) }.unwrap_or(0.0) as f64;
         let (fp, gx) = (f & ((1usize << 48) - 1), f >> 48);
         let name = names.as_ref().and_then(|m| m.get(&fp)).cloned().unwrap_or_else(|| format!("{fp:x}"));
         let name = if gx > 0 { format!("{name}@{gx}") } else { name };
+        if n < order {
+            eprintln!("{label}: launch {n:<4} {name:<24} {:7.1} us", ms * 1e3);
+        }
         let e = by.entry(name).or_insert((0, 0.0));
         e.0 += 1;
         e.1 += ms;

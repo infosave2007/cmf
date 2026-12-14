@@ -111,7 +111,7 @@ qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_out, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
-    df_tap, df_norm, df_conv, df_qk, df_ctx, df_attn, df_glu, df_walk,
+    df_tap, df_norm, df_norm4, df_conv, df_qk, df_ctx, df_attn, df_attn4, df_glu, df_walk,
 );
 unsafe impl Send for QFuncs {}
 unsafe impl Sync for QFuncs {}
@@ -5618,9 +5618,10 @@ impl Dev {
     }
 
     /// Up to `kmax` drafts of the block drafter after `anchor` (the token at `pos`, its embedding row `emb`) and each
-    /// one's share of its row's candidates. `Ok(false)`: its context does not reach `pos`.
+    /// one's share of its row's candidates. `recent`: the last accepted tokens (`draft_vocab`). `Ok(false)`: its
+    /// context does not reach `pos`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn flash_draft(&mut self, anchor: u32, emb: &[f32], pos: usize, kmax: usize, out: &mut Vec<u32>, conf: &mut Vec<f32>) -> Res<bool> {
+    pub(crate) fn flash_draft(&mut self, anchor: u32, emb: &[f32], pos: usize, kmax: usize, recent: &[u32], out: &mut Vec<u32>, conf: &mut Vec<f32>) -> Res<bool> {
         let Seg { k, flash, lm, pos: at, .. } = self.last_mut();
         let (Some(f), Some(lm)) = (flash.as_ref(), lm.as_ref()) else { return Ok(false) };
         if *at != pos {
@@ -5629,7 +5630,7 @@ impl Dev {
         super::on_card(k.c, || {
             let _st = k.c.st.lock().unwrap();
             k.c.current()?;
-            k.flash_draft(f, lm, anchor, emb, pos, kmax, out, conf)
+            k.flash_draft(f, lm, anchor, emb, pos, kmax, recent, out, conf)
         })
     }
 

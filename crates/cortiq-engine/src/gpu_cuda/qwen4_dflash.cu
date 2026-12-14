@@ -35,6 +35,33 @@ extern "C" __global__ void q4_df_norm(const float* __restrict__ x, const float* 
     }
 }
 
+// `q4_df_norm` of rows of at most 4 x 1024 values, a multiple of four: one float4 a thread.
+extern "C" __global__ void q4_df_norm4(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+                                       u16* __restrict__ yh, int h, float eps)
+{ PDL_PRO();
+    __shared__ float red[32];
+    const int NW = blockDim.x >> 5, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, i = threadIdx.x, h4 = h >> 2;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f), wv = v;
+    if (i < h4) {
+        v = ((const float4*)(x + (u64)blockIdx.x * h))[i];
+        wv = ((const float4*)w)[i];
+    }
+    float s = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    if (i >= h4) return;
+    float tot = 0.0f;
+    for (int k = 0; k < NW; k++) tot += red[k];
+    const float sc = 1.0f / sqrtf(tot / (float)h + eps);
+    v.x *= sc * wv.x; v.y *= sc * wv.y; v.z *= sc * wv.z; v.w *= sc * wv.w;
+    ((float4*)(y + (u64)blockIdx.x * h))[i] = v;
+    if (yh) {
+        u16* o = yh + (u64)blockIdx.x * h + (u64)i * 4;
+        o[0] = f2h_sat(v.x); o[1] = f2h_sat(v.y); o[2] = f2h_sat(v.z); o[3] = f2h_sat(v.w);
+    }
+}
+
 // y[r][i] (+)= sum over o < min(kn, r + 1) of (base[stage][o][i] + d[r][stage][o][i / gs]) * x[r - o][i]; `add`: onto
 // what y holds (the residual stream), else in place of it.
 extern "C" __global__ void q4_df_conv(const float* __restrict__ x, const float* __restrict__ d,
@@ -160,6 +187,92 @@ extern "C" __global__ void q4_df_attn(const float* __restrict__ q, const float* 
         }
         y[((u64)r * nh + h) * hd + i] = acc * inv;
     }
+}
+
+// `q4_df_attn` for heads of at most 128 values, a multiple of four, and rings of a power of two positions: a row of keys
+// is one float4 a lane, DF_KF rows of a warp in flight; a warp sums the values of the rows it scored, so the block meets
+// three times. Shared memory: the scores [anchor - lo + rows], then a sum [warps][hd].
+#define DF_KF 4
+extern "C" __global__ void q4_df_attn4(const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
+                                       const float* __restrict__ ck, const float* __restrict__ cv, float* __restrict__ y,
+                                       int rows, int nh, int kv, int hd, int lo, int anchor, int cap, int window, int causal,
+                                       float scale)
+{ PDL_PRO();
+    extern __shared__ float sm[];
+    __shared__ float red[32];
+    const float INF = __int_as_float(0x7f800000);
+    const int h = blockIdx.x, r = blockIdx.y, g = h / (nh / kv), n = anchor - lo, q4 = hd >> 2;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, NW = blockDim.x >> 5;
+    const bool on = lane < q4;
+    const int m = window > 0 ? min(n, max(0, anchor + r + 1 - window - lo)) : 0;
+    const int total = n + (causal ? r + 1 : rows);
+    const float4* kg = (const float4*)(ck + (u64)g * cap * hd);
+    const float4* vg = (const float4*)(cv + (u64)g * cap * hd);
+    const float4* kn = (const float4*)(kb + (u64)g * hd);
+    const float4* vn = (const float4*)(vb + (u64)g * hd);
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 qv = on ? ((const float4*)(q + ((u64)r * nh + h) * hd))[lane] : zero;
+    float mx = -INF;
+    for (int j0 = m + warp; j0 < total; j0 += NW * DF_KF) {
+        float4 k[DF_KF];
+#pragma unroll
+        for (int f = 0; f < DF_KF; f++) {
+            const int j = j0 + f * NW;
+            k[f] = zero;
+            if (on && j < total) k[f] = j < n ? kg[((lo + j) & (cap - 1)) * q4 + lane] : kn[(j - n) * kv * q4 + lane];
+        }
+#pragma unroll
+        for (int f = 0; f < DF_KF; f++) {
+            const int j = j0 + f * NW;
+            if (j >= total) break;
+            float s = qv.x * k[f].x + qv.y * k[f].y + qv.z * k[f].z + qv.w * k[f].w;
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            s *= scale;
+            mx = fmaxf(mx, s);
+            if (lane == 0) sm[j] = s;
+        }
+    }
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    for (int w = 0; w < NW; w++) mx = fmaxf(mx, red[w]);
+    __syncthreads();
+    float sum = 0.0f;
+    float4 acc = zero;
+    for (int j0 = m + warp; j0 < total; j0 += NW * DF_KF) {
+        float4 v[DF_KF];
+#pragma unroll
+        for (int f = 0; f < DF_KF; f++) {
+            const int j = j0 + f * NW;
+            v[f] = zero;
+            if (on && j < total) v[f] = j < n ? vg[((lo + j) & (cap - 1)) * q4 + lane] : vn[(j - n) * kv * q4 + lane];
+        }
+#pragma unroll
+        for (int f = 0; f < DF_KF; f++) {
+            const int j = j0 + f * NW;
+            if (j >= total) break;
+            const float e = expf(sm[j] - mx);
+            sum += e;
+            acc.x = fmaf(e, v[f].x, acc.x);
+            acc.y = fmaf(e, v[f].y, acc.y);
+            acc.z = fmaf(e, v[f].z, acc.z);
+            acc.w = fmaf(e, v[f].w, acc.w);
+        }
+    }
+    float4* part = (float4*)(sm + ((n + rows + 3) & ~3));
+    if (lane == 0) red[warp] = sum;
+    if (on) part[warp * q4 + lane] = acc;
+    __syncthreads();
+    // a thread a float4 of the result
+    if ((int)threadIdx.x >= q4) return;
+    sum = 0.0f;
+    acc = zero;
+    for (int w = 0; w < NW; w++) {
+        sum += red[w];
+        const float4 p = part[w * q4 + threadIdx.x];
+        acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
+    }
+    const float inv = 1.0f / sum;
+    ((float4*)(y + ((u64)r * nh + h) * hd))[threadIdx.x] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
 }
 
 // y = silu(g) * u, n values.

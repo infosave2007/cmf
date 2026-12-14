@@ -5226,7 +5226,7 @@ fn cuda_spec_round(
         if ncu_on {
             dev.profiler_range(true);
         }
-        let drafted = dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, &mut drafts, &mut conf);
+        let drafted = dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, &all_ids[all_ids.len().saturating_sub(256)..], &mut drafts, &mut conf);
         if ncu_on {
             dev.profiler_range(false);
         }
