@@ -146,6 +146,19 @@ fn mxfp4_and_fp4_parse_and_resolve_per_tensor() {
             "{name}: the rest follows the q4tp profile"
         );
     }
+    // `nvfp4` is the same profile with the other FP4 codec on the experts.
+    assert_eq!(parse_quant("nvfp4").unwrap(), Quant::Nvfp4);
+    assert_eq!(quant_name(Quant::Nvfp4), "nvfp4");
+    for name in [
+        "model.layers.3.mlp.experts.17.gate_proj.weight",
+        "model.layers.3.mlp.experts.17.down_proj.weight",
+        "model.layers.3.mlp.shared_expert.up_proj.weight",
+    ] {
+        assert_eq!(profile_quant(&arch, Quant::Nvfp4, name), Quant::Nvfp4, "{name}");
+    }
+    for name in ["model.layers.3.self_attn.wq_a.weight", "lm_head.weight", "model.embed_tokens.weight"] {
+        assert_eq!(profile_quant(&arch, Quant::Nvfp4, name), profile_quant(&arch, Quant::Q4TiledP, name), "{name}");
+    }
     // The codec itself: OCP quantization of float values, q8_2f fallback on
     // a shape the format does not allow (like every grouped codec).
     let vals: Vec<f32> = (0..4 * 64)
@@ -158,6 +171,10 @@ fn mxfp4_and_fp4_parse_and_resolve_per_tensor() {
         quantize_2d(Quant::Mxfp4, &vals[..4 * 48], 4, 48).0,
         TensorDtype::Q8_2f
     );
+    let (dt, data) = quantize_2d(Quant::Nvfp4, &vals, 4, 64);
+    assert_eq!(dt, TensorDtype::Nvfp4);
+    assert_eq!(data, cortiq_core::nvfp4::quantize(&vals, 4, 64).unwrap());
+    assert_eq!(quantize_2d(Quant::Nvfp4, &vals[..4 * 40], 4, 40).0, TensorDtype::Q8_2f);
 }
 
 /// The historical float decoder and the dtype's dequant agree bit for bit on

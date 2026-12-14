@@ -2071,6 +2071,12 @@ pub(crate) enum Quant {
     /// keeps one codec — and every other tensor gets exactly what the
     /// `q4tp` profile gives it.
     Fp4,
+    /// NVIDIA NVFP4 (`nvfp4` dtype 22): E2M1 codes, one UE4M3 scale per 16
+    /// elements, one f32 factor per tensor, 4.5 bits/weight. `--quant nvfp4`
+    /// is the MoE profile for Blackwell cards: every routed and shared expert
+    /// matrix takes this codec and every other tensor gets exactly what the
+    /// `q4tp` profile gives it. `--tensor-quant PATTERN=nvfp4` is the codec alone.
+    Nvfp4,
 }
 
 /// Whether `name` is a routed or shared expert's gate/up/down matrix — the
@@ -2149,6 +2155,12 @@ pub(crate) fn quantize_2d(
             cortiq_core::mxfp4::quantize(vals, out_dim, in_dim),
         ),
         Quant::Mxfp4 => (TensorDtype::Q8_2f, encode_q8_2f(vals, out_dim, in_dim)),
+        // a matrix the codec does not take (a row length that is not a
+        // multiple of 16, values that are not finite) goes to q8_2f
+        Quant::Nvfp4 => match cortiq_core::nvfp4::quantize(vals, out_dim, in_dim) {
+            Ok(p) => (TensorDtype::Nvfp4, p),
+            Err(_) => (TensorDtype::Q8_2f, encode_q8_2f(vals, out_dim, in_dim)),
+        },
         // The profile resolves per tensor (`profile_quant`); a direct caller
         // gets the profile's expert codec.
         Quant::Fp4 => quantize_2d(Quant::Mxfp4, vals, out_dim, in_dim),
@@ -2172,8 +2184,9 @@ pub(crate) fn parse_quant(s: &str) -> anyhow::Result<Quant> {
         "q1t" | "q1_ternary" => Quant::Q1t,
         "mxfp4" | "mx_fp4" => Quant::Mxfp4,
         "fp4" => Quant::Fp4,
+        "nvfp4" | "nv_fp4" => Quant::Nvfp4,
         other => anyhow::bail!(
-            "unknown quant '{other}' (use q8, q8_2f, q4, q4t, q4tp, q2tp, q2tp_affine, f16, vbit, q1, q1p, q1s, q1t, mxfp4, or fp4)"
+            "unknown quant '{other}' (use q8, q8_2f, q4, q4t, q4tp, q2tp, q2tp_affine, f16, vbit, q1, q1p, q1s, q1t, mxfp4, fp4, or nvfp4)"
         ),
     })
 }
@@ -2195,6 +2208,7 @@ pub(crate) fn quant_name(quant: Quant) -> &'static str {
         Quant::Q1t => "q1t",
         Quant::Mxfp4 => "mxfp4",
         Quant::Fp4 => "fp4",
+        Quant::Nvfp4 => "nvfp4",
     }
 }
 
@@ -2204,11 +2218,11 @@ pub(crate) fn quant_name(quant: Quant) -> &'static str {
 /// on q2tp. Keeping this decision here means every requested output sees the
 /// same decoded source tensor and only the encoder differs.
 fn profile_quant(arch: &ModelArch, requested: Quant, name: &str) -> Quant {
-    if matches!(requested, Quant::Fp4) {
+    if matches!(requested, Quant::Fp4 | Quant::Nvfp4) {
         // Experts on the native FP4 codec, everything else exactly as the
         // q4tp profile places it (skeleton q8_2f rules included).
         return if fp4_expert_matrix(name) {
-            Quant::Mxfp4
+            if requested == Quant::Fp4 { Quant::Mxfp4 } else { Quant::Nvfp4 }
         } else {
             profile_quant(arch, Quant::Q4TiledP, name)
         };
@@ -12206,7 +12220,8 @@ pub fn run_convert_multi_excluding(
         | Quant::Q2TiledP
         | Quant::Q2TiledPAffine
         | Quant::Mxfp4
-        | Quant::Fp4 => QuantType::Q4Block,
+        | Quant::Fp4
+        | Quant::Nvfp4 => QuantType::Q4Block,
         // File-level label only (per-tensor truth is in the directory);
         // Vbit is the closest existing informational bucket for q1.
         Quant::Q1 | Quant::Q1p | Quant::Q1s | Quant::Q1t => QuantType::Vbit,

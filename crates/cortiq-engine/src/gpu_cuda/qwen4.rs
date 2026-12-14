@@ -81,10 +81,11 @@ macro_rules! qfuncs {
                 if let Ok(v) = std::env::var("CMF_QWEN_DEFS") {
                     defs.extend(v.split_whitespace().map(str::to_string));
                 }
-                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source from that file instead of the built-in one (kernel
+                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu and qwen4_fp4.cu, in one file) from that file
+                // instead of the built-in one (kernel
                 // work without a rebuild; the launches must still match)
                 let file = std::env::var("CMF_QWEN_CU_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok());
-                let module = compile(file.as_deref().unwrap_or(include_str!("qwen4.cu")), defs, c.arch)?;
+                let module = compile(file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_fp4.cu"))), defs, c.arch)?;
                 Ok(Self { $($name: func(module, concat!("q4_", stringify!($name)))?,)* sm: QSmall::load(module, c)? })
             }
         }
@@ -93,7 +94,7 @@ macro_rules! qfuncs {
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_out, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
-    scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, tk_part, tk_merge,
+    scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
 );
 unsafe impl Send for QFuncs {}
 unsafe impl Sync for QFuncs {}
@@ -133,6 +134,9 @@ struct QSmall {
     exp_d: cs::CUfunction,
     /// The down projection of the int8 path, four lanes a row.
     exp_d4: cs::CUfunction,
+    /// Gate/up and down of NVFP4 experts.
+    exp_gu5: cs::CUfunction,
+    exp_d5: cs::CUfunction,
     /// The 8-bit tubes of a hot file (gate/up, down).
     tube_gu: cs::CUfunction,
     tube_d: cs::CUfunction,
@@ -171,6 +175,7 @@ impl QSmall {
         let (mv512, mvq512, mvt512) = (fits512(&mvb), fits512(&mvq), fits512(&mvt));
         let (exp_gu, exp_gu2, exp_d) = (func(module, "q4_exp_gu")?, func(module, "q4_exp_gu2")?, func(module, "q4_exp_d")?);
         let exp_d4 = func(module, "q4_exp_d4")?;
+        let (exp_gu5, exp_d5) = (func(module, "q4_exp_gu5")?, func(module, "q4_exp_d5")?);
         let (tube_gu, tube_d) = (func(module, "q4_tube_gu")?, func(module, "q4_tube_d")?);
         // a block stages every row of the round: ask for all a block may have
         let family = |fs: &[cs::CUfunction]| -> usize {
@@ -193,7 +198,7 @@ impl QSmall {
             48 << 10
         };
         let (mvb_max, ex_max) =
-            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, tube_gu, tube_d]));
+            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, exp_gu5, exp_d5, tube_gu, tube_d]));
         let hc_max = family(&[hc_di.as_slice(), hc_up.as_slice(), hc_up4.as_slice(), hc_dw.as_slice(), hc_uw4.as_slice()].concat());
         let (hc_dq, hc_uq4) = if hc_q8() { (Some(set("hc_dq")?), Some(set("hc_uq4_")?)) } else { (None, None) };
         let (hc_dqw, hc_uqw4) = if hc_q8() { (Some(set("hc_dqw")?), Some(set("hc_uqw4_")?)) } else { (None, None) };
@@ -226,6 +231,8 @@ impl QSmall {
             exp_gu2,
             exp_d,
             exp_d4,
+            exp_gu5,
+            exp_d5,
             tube_gu,
             tube_d,
             exp_sum: func(module, "q4_exp_sum")?,
@@ -939,6 +946,14 @@ fn q4_bytes(rows: usize, cols: usize) -> usize {
     rows * (cols / 32) * 16 + rows * 4 + rows * (cols / 32 * 5).div_ceil(8)
 }
 
+/// `Dims::gbits` of NVFP4 experts (`cortiq convert --quant nvfp4`).
+const GB_NV: usize = 5;
+
+/// Bytes an NVFP4 matrix takes in a slot: its payload, padded to 16 (`lat_pbytes` of the kernels).
+fn nv_bytes(rows: usize, cols: usize) -> usize {
+    cortiq_core::nvfp4::nbytes(rows, cols).map_or(0, |b| b.next_multiple_of(16))
+}
+
 /// Bytes of a q2tp matrix: 8 bytes of weights a group of 32, the rest as q4tp.
 fn q2_bytes(rows: usize, cols: usize) -> usize {
     rows * (cols / 32) * 8 + rows * 4 + rows * (cols / 32 * 5).div_ceil(8)
@@ -1310,6 +1325,25 @@ fn prompt_grouped(c: &Ctx) -> bool {
     on && arch_num(c) >= 80
 }
 
+/// A prompt chunk's NVFP4 experts on Blackwell's FP4 tensor cores (`q4_xf_*`): the weights enter the product as the file
+/// stores them, the inputs rounded to NVFP4 in one term or in two (about 8 bits). The answer is the number of terms:
+/// `CMF_QWEN_PROMPT_FP4` = 0 (f16 inputs), 1 or 2, two by default; 0 before sm_120.
+fn prompt_fp4(c: &Ctx) -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    let terms = *V.get_or_init(|| match std::env::var("CMF_QWEN_PROMPT_FP4").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    });
+    if arch_num(c) >= 120 { terms } else { 0 }
+}
+
+/// Rows of a chunk from which its experts take the FP4 form: `CMF_QWEN_PROMPT_FP4_MIN`.
+fn xf_min() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_PROMPT_FP4_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 /// `CMF_QWEN_PROMPT_GROUPED_CHECK=1`: a chunk's experts both ways, grouped and through the batched GEMMs, with how
 /// far apart each layer's outputs are on the log; the batched result goes on.
 fn xg_check() -> bool {
@@ -1528,10 +1562,10 @@ struct Dims {
     nfreq: usize,
     ne: usize,
     inter: usize,
-    /// Bytes of an expert's gate (and up) matrix, of its down matrix.
+    /// Bytes of an expert's gate (and up) matrix in its slot, of its down matrix (NVFP4: padded to 16).
     sgu: usize,
     sd: usize,
-    /// Bits of the gate and up weights of an expert: 2 (q2tp) or 4 (q4tp); the down matrix is q4tp.
+    /// The codec of an expert: 2 (gate and up q2tp) or 4 (q4tp), the down matrix q4tp in both; `GB_NV`: all three NVFP4.
     gbits: usize,
     vocab: usize,
     ple_k: usize,
@@ -2137,9 +2171,10 @@ fn copy_jobs(pool: Option<&CopyPool>, jobs: &mut [(&mut [u8], [&[u8]; 3])], sgu:
     let wave = jobs.len();
     let copy = |group: &mut [(&mut [u8], [&[u8]; 3])]| {
         for (dst, parts) in group.iter_mut() {
-            dst[..sgu].copy_from_slice(parts[0]);
-            dst[sgu..2 * sgu].copy_from_slice(parts[1]);
-            dst[2 * sgu..].copy_from_slice(parts[2]);
+            // a part may be shorter than its place (NVFP4's padding)
+            for (k, p) in parts.iter().enumerate() {
+                dst[k * sgu..k * sgu + p.len()].copy_from_slice(p);
+            }
         }
     };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(24).min(wave.div_ceil(4));
@@ -2148,11 +2183,7 @@ fn copy_jobs(pool: Option<&CopyPool>, jobs: &mut [(&mut [u8], [&[u8]; 3])], sgu:
             .iter_mut()
             .flat_map(|(dst, parts)| {
                 let to = dst.as_mut_ptr() as usize;
-                [(to, parts[0].as_ptr() as usize, sgu), (to + sgu, parts[1].as_ptr() as usize, sgu), (
-                    to + 2 * sgu,
-                    parts[2].as_ptr() as usize,
-                    parts[2].len(),
-                )]
+                [0, 1, 2].map(|k| (to + k * sgu, parts[k].as_ptr() as usize, parts[k].len()))
             })
             .collect();
         if !pool.is_some_and(|p| p.run(&spans)) {
@@ -2784,10 +2815,16 @@ fn expert_parts<'a>(f: &'a DenseFfn, d: &Dims) -> Res<[&'a [u8]; 3]> {
         return Err("qwen4 cuda: an expert with task tubes".into());
     }
     let part = |t: &'a QTensor, rows: usize, cols: usize, len: usize, bits: usize| -> Res<&'a [u8]> {
-        let kind = if bits == 2 { t.mapped_q2tp().is_some() } else { t.mapped_q4tp().is_some() };
+        let (kind, name) = match bits {
+            2 => (t.mapped_q2tp().is_some(), "q2tp"),
+            GB_NV => (t.is_nvfp4(), "nvfp4"),
+            _ => (t.mapped_q4tp().is_some(), "q4tp"),
+        };
         if t.rows() != rows || t.cols() != cols || !kind {
-            return Err(format!("qwen4 cuda: an expert matrix is not q{bits}tp {rows}x{cols}"));
+            return Err(format!("qwen4 cuda: an expert matrix is not {name} {rows}x{cols}"));
         }
+        // the payload; its slot has the padding behind it
+        let len = if bits == GB_NV { cortiq_core::nvfp4::nbytes(rows, cols).unwrap_or(len) } else { len };
         match t.mapped_bytes() {
             Some(b) if b.len() == len => Ok(b),
             Some(b) => Err(format!("qwen4 cuda: an expert matrix of {} bytes, {len} expected", b.len())),
@@ -2797,7 +2834,7 @@ fn expert_parts<'a>(f: &'a DenseFfn, d: &Dims) -> Res<[&'a [u8]; 3]> {
     Ok([
         part(&f.gate_proj, d.inter, d.h, d.sgu, d.gbits)?,
         part(&f.up_proj, d.inter, d.h, d.sgu, d.gbits)?,
-        part(&f.down_proj, d.h, d.inter, d.sd, 4)?,
+        part(&f.down_proj, d.h, d.inter, d.sd, if d.gbits == GB_NV { GB_NV } else { 4 })?,
     ])
 }
 
@@ -3343,13 +3380,13 @@ impl Build {
             Some((ffn, gate)) => {
                 // an 8-bit shared expert is read from its tube: its slot is never read and stays zero
                 let mut raw = Vec::with_capacity(2 * d.sgu + d.sd);
-                if whole8(ffn) {
-                    raw.resize(2 * d.sgu + d.sd, 0u8);
-                } else {
-                    for p in expert_parts(ffn, d)? {
+                if !whole8(ffn) {
+                    for (p, end) in expert_parts(ffn, d)?.into_iter().zip([d.sgu, 2 * d.sgu, 2 * d.sgu + d.sd]) {
                         raw.extend_from_slice(p);
+                        raw.resize(end, 0u8);
                     }
                 }
+                raw.resize(2 * d.sgu + d.sd, 0u8);
                 let b = Buf::from_slice(&raw)?;
                 self.held += b.bytes as u64;
                 let gcol = match gate {
@@ -3847,8 +3884,12 @@ impl Seg {
         if ne == 0 || inter == 0 || !h.is_multiple_of(32) || !inter.is_multiple_of(32) || cfg.compress_ratio == 0 {
             return Err("qwen4 cuda: unexpected expert shapes".into());
         }
-        // the experts' gate and up: q2tp (the 2-bit codec) or q4tp
-        let gbits = if arena_moe.and_then(|m| m.experts.first()).is_some_and(|e| e.gate_proj.mapped_q2tp().is_some()) { 2 } else { 4 };
+        // the experts' gate and up: q2tp (the 2-bit codec) or q4tp; or the whole expert in NVFP4
+        let gbits = match arena_moe.and_then(|m| m.experts.first()) {
+            Some(e) if e.gate_proj.mapped_q2tp().is_some() => 2,
+            Some(e) if e.gate_proj.is_nvfp4() => GB_NV,
+            _ => 4,
+        };
         let d = Dims {
             h,
             hc: cfg.hc,
@@ -3873,8 +3914,12 @@ impl Seg {
             nfreq: inv_freq.len(),
             ne,
             inter,
-            sgu: if gbits == 2 { q2_bytes(inter, h) } else { q4_bytes(inter, h) },
-            sd: q4_bytes(h, inter),
+            sgu: match gbits {
+                2 => q2_bytes(inter, h),
+                GB_NV => nv_bytes(inter, h),
+                _ => q4_bytes(inter, h),
+            },
+            sd: if gbits == GB_NV { nv_bytes(h, inter) } else { q4_bytes(h, inter) },
             gbits,
             vocab: globals.lm_head.rows(),
             ple_k: cfg.ple_kernel.max(1),
@@ -6357,9 +6402,35 @@ impl Core {
 
     /// The down projections of `nu` units (`s.g` -> `s.d`): in the fast precision the int8 kernel with four lanes
     /// a row (`q4_exp_d4`, rows of up to 32 groups; `CMF_QWEN_EXP_D4=0` keeps `q4_exp_d`).
+    /// The unit kernel of the experts' gate and up by their codec.
+    fn exp_gu(&self) -> cs::CUfunction {
+        let sm = &self.q.sm;
+        match self.d.gbits {
+            2 => sm.exp_gu2,
+            GB_NV => sm.exp_gu5,
+            _ => sm.exp_gu,
+        }
+    }
+
     fn exp_down(&self, nu: usize, dsh: usize) -> Res<()> {
         let (d, s, c, sm, t) = (&self.d, &self.s, self.c, &self.q.sm, &self.tune);
         let gd = d.inter / 32;
+        if d.gbits == GB_NV {
+            // the rows staged as int8 groups of twelve words, or as floats in the exact precisions
+            let (rb, sh) = (64usize, UNIT_ROWS * d.inter * 4);
+            if gd.div_ceil(4) > 8 || sh > sm.ex_max {
+                return Err(format!("qwen4 cuda: NVFP4 experts {} wide", d.inter));
+            }
+            return unsafe {
+                c.launch(
+                    sm.exp_d5,
+                    (d.h.div_ceil(rb) as u32, nu as u32),
+                    256,
+                    sh,
+                    kargs!(s.slots.ptr, s.g.ptr, s.d.ptr, d.inter as i32, d.h as i32, rb as i32, d.sgu as u64),
+                )
+            };
+        }
         if exp_d4_on() && d.inter.is_multiple_of(32) && gd.div_ceil(4) <= 8 {
             let rb = 64usize;
             let sh4 = (UNIT_ROWS * gd * 12 + rb * 32) * 4;
@@ -6927,7 +6998,7 @@ impl Core {
                         let dsh = (UNIT_ROWS * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
                         unsafe {
                             c.launch(
-                                if d.gbits == 2 { sm.exp_gu2 } else { sm.exp_gu },
+                                self.exp_gu(),
                                 (d.inter.div_ceil(t.g_rb) as u32, nu as u32),
                                 t.g_t as u32,
                                 gsh,
@@ -7092,7 +7163,7 @@ impl Core {
                 if nu_q > 0 {
                     unsafe {
                         c.launch(
-                            if d.gbits == 2 { sm.exp_gu2 } else { sm.exp_gu },
+                            self.exp_gu(),
                             (d.inter.div_ceil(t.g_rb) as u32, nu_q as u32),
                             t.g_t as u32,
                             gsh,
@@ -7242,7 +7313,7 @@ impl Core {
             self.put(s.slots.ptr, &slots)?;
             self.put(s.rowtok.ptr, &rowtok)?;
             self.put(s.tokrow.ptr, &tokrow)?;
-            go!(c, q.expand_exp, (blocks(d.inter * d.h / 8), (3 * b) as u32), 256;
+            go!(c, if d.gbits == GB_NV { q.expand_nv } else { q.expand_exp }, (blocks(d.inter * d.h / 8), (3 * b) as u32), 256;
                 s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi, d.gbits as i32);
             for j in 0..b {
                 let t = lw.tubes[order[i + j]];
@@ -7292,7 +7363,7 @@ impl Core {
                 self.expand_tube(lw.shared_tube as usize, 0)?;
             } else {
                 self.put(s.slots.ptr, &[sh.ptr])?;
-                go!(c, q.expand_exp, (blocks(d.inter * d.h / 8), 3), 256;
+                go!(c, if d.gbits == GB_NV { q.expand_nv } else { q.expand_exp }, (blocks(d.inter * d.h / 8), 3), 256;
                     s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi, d.gbits as i32);
             }
             // one GEMM per projection over all tokens, f32 results
@@ -7334,7 +7405,7 @@ impl Core {
             || lw.has_tubes
             || self.range
             || !prompt_grouped(self.c)
-            || !matches!(d.gbits, 2 | 4)
+            || !matches!(d.gbits, 2 | 4 | GB_NV)
             || !d.inter.is_multiple_of(64)
             || !d.h.is_multiple_of(128)
             || !d.sgu.is_multiple_of(16)
@@ -7354,6 +7425,16 @@ impl Core {
         per
     }
 
+    /// Terms a chunk of `n` rows gives its inputs on the FP4 tensor cores (`prompt_fp4`); 0: the f16 form. The planes of
+    /// the rows and of their activations (9 places a token at the most the pass takes) must fit the idle gate plane.
+    fn xf_terms(&self, n: usize) -> usize {
+        let d = &self.d;
+        if d.gbits != GB_NV || !d.inter.is_multiple_of(64) || !d.h.is_multiple_of(64) || n < xf_min() {
+            return 0;
+        }
+        prompt_fp4(self.c)
+    }
+
     /// A chunk's experts as grouped GEMMs straight from their slots (`prompt_grouped`), from the picks the
     /// host already holds: units of up to 64 of an expert's rows, the shared expert's first (every row of the
     /// pass), then the routed ones by `order` (most rows first); gate and up with the SwiGLU into f16
@@ -7367,14 +7448,37 @@ impl Core {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             eprintln!(
-                "qwen4 cuda: a chunk's experts run grouped from their slots ({per} tokens a pass; CMF_QWEN_PROMPT_GROUPED=0: the batched GEMMs)"
+                "qwen4 cuda: a chunk's experts run grouped from their slots ({per} tokens a pass; CMF_QWEN_PROMPT_GROUPED=0: the batched GEMMs){}",
+                match self.xf_terms(n) {
+                    0 => String::new(),
+                    t => format!(", on the FP4 tensor cores (inputs in {t} NVFP4 term{})", if t == 1 { "" } else { "s" }),
+                }
             );
         }
         let topk = lw.topk;
         let kk = topk + lw.shared.is_some() as usize;
         // the activations scaled into f16 and back as the batched path does (the same range); the sums stay f32
         let (inv, alpha) = (1.0f32 / 16.0, 16.0f32);
-        let gu = if d.gbits == 2 { q.xg_gu2 } else { q.xg_gu4 };
+        let (gu, dn) = match d.gbits {
+            2 => (q.xg_gu2, q.xg_dn),
+            GB_NV => (q.xg_gu5, q.xg_dn5),
+            _ => (q.xg_gu4, q.xg_dn),
+        };
+        // the FP4 tensor cores (`prompt_fp4`): the chunk's rows rounded to NVFP4 once, into an idle expansion plane;
+        // a row of K values takes K / 2 + K / 16 bytes a term and its factor
+        let tm = self.xf_terms(n);
+        let planes = |at: u64, rows: usize, cols: usize| -> (u64, u64, u64, usize) {
+            let (cb, sb) = (rows * tm * cols / 2, (rows * tm * cols / 16).next_multiple_of(16));
+            (at, at + cb as u64, at + (cb + sb) as u64, (cb + sb + rows * 4).next_multiple_of(256))
+        };
+        let quant = |x: u64, half: i32, p: (u64, u64, u64, usize), rows: usize, cols: usize| -> Res<()> {
+            go!(c, q.xf_quant, (rows.div_ceil(4) as u32, 1), 128; x, p.0, p.1, p.2, rows as i32, cols as i32, half, tm as i32);
+            Ok(())
+        };
+        let tp = planes(s.wg.ptr, n, d.h);
+        if tm > 0 {
+            quant(s.folded.ptr, 0, tp, n, d.h)?;
+        }
         // an expert's rows (token, place) into units of 64: the unit words, row -> token, row -> place
         let unitize = |slot: u64, rows: &[(i32, i32)], units: &mut Vec<i32>, rt: &mut Vec<i32>, rk: &mut Vec<i32>| {
             for ch in rows.chunks(64) {
@@ -7430,7 +7534,32 @@ impl Core {
             self.put(s.wd.ptr, &units)?;
             let (up, rtp) = (s.wd.ptr, s.wd.ptr + ub as u64);
             let (rkp, refp) = (rtp + mb as u64, rtp + 2 * mb as u64);
-            if nu > 0 {
+            if nu > 0 && tm > 0 {
+                let ap = planes(s.wg.ptr + tp.3 as u64, rows, d.inter);
+                if tp.3 + ap.3 > s.wg.bytes {
+                    return Err("qwen4 cuda: the quantized activations do not fit their scratch".into());
+                }
+                let (fgu, fdn) = if tm == 1 { (q.xf_gu1, q.xf_dn1) } else { (q.xf_gu2, q.xf_dn2) };
+                unsafe {
+                    c.launch(
+                        fgu,
+                        (nu as u32, (d.inter / 64) as u32),
+                        128,
+                        0,
+                        kargs!(up, rtp, tp.0, tp.1, tp.2, s.wu.ptr, d.inter as i32, d.h as i32, inv),
+                    )
+                }?;
+                quant(s.wu.ptr, 1, ap, rows, d.inter)?;
+                unsafe {
+                    c.launch(
+                        fdn,
+                        (nu as u32, (d.h / 128) as u32),
+                        128,
+                        0,
+                        kargs!(up, rkp, ap.0, ap.1, ap.2, s.sbuf.ptr, d.inter as i32, d.h as i32, alpha),
+                    )
+                }?;
+            } else if nu > 0 {
                 unsafe {
                     c.launch(
                         gu,
@@ -7442,7 +7571,7 @@ impl Core {
                 }?;
                 unsafe {
                     c.launch(
-                        q.xg_dn,
+                        dn,
                         (nu as u32, (d.h / 128) as u32),
                         128,
                         0,

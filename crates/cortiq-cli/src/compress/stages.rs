@@ -1238,7 +1238,7 @@ fn s5_quant(run: &Run) -> Result<()> {
     let out = run.stage_dir(5).join("out.cmf");
     std::fs::create_dir_all(out.parent().unwrap())?;
     let _ = std::fs::remove_file(&out);
-    let low_bit = matches!(run.quant, Quant::Q4TiledP | Quant::Q2TiledP | Quant::Q4Tiled | Quant::Q4Block | Quant::Q1 | Quant::Q1p | Quant::Q1s | Quant::Q1t | Quant::Mxfp4 | Quant::Fp4);
+    let low_bit = matches!(run.quant, Quant::Q4TiledP | Quant::Q2TiledP | Quant::Q4Tiled | Quant::Q4Block | Quant::Q1 | Quant::Q1p | Quant::Q1s | Quant::Q1t | Quant::Mxfp4 | Quant::Fp4 | Quant::Nvfp4);
     let mut overrides = if low_bit { escort_patterns(&a.escort) } else { Vec::new() };
     overrides.extend(a.tensor_quant.iter().cloned());
     crate::convert::set_tensor_quant_overrides(&overrides)?;
