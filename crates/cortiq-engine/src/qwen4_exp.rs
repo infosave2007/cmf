@@ -5904,7 +5904,7 @@ fn flash_parts(globals: &Globals, layers: &[Layer]) -> Option<crate::gpu_cuda::q
     if !flash_beside(layers) {
         return None;
     }
-    match crate::dflash::Parts::beside(&model_of(layers)?.path)? {
+    match crate::dflash::Parts::for_target(&*model_of(layers)?)? {
         Ok(p) => {
             let mut mask = vec![0f32; globals.embed.cols()];
             if (p.g.mask_token as usize) < globals.embed.rows() {

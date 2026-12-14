@@ -398,10 +398,13 @@ pub(crate) struct Parts {
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 impl Parts {
-    /// The sidecar beside `main`, when there is one.
-    pub(crate) fn beside(main: &Path) -> Option<Result<Self, String>> {
-        let path = sidecar_path(main);
-        path.exists().then(|| Self::of(Arc::new(CmfModel::open(&path).map_err(|e| format!("{}: {e}", path.display()))?)))
+    /// The sidecar beside `main`, when there is one; it must have been converted for this very file.
+    pub(crate) fn for_target(main: &CmfModel) -> Option<Result<Self, String>> {
+        let path = sidecar_path(&main.path);
+        path.exists().then(|| {
+            let p = Self::of(Arc::new(CmfModel::open(&path).map_err(|e| format!("{}: {e}", path.display()))?))?;
+            bound(&p.model, &p.g, main).map(|()| p)
+        })
     }
 
     fn of(model: Arc<CmfModel>) -> Result<Self, String> {
@@ -455,6 +458,20 @@ impl Parts {
     }
 }
 
+/// Whether the sidecar `side` drafts for `main`: its geometry, and the trunk it was converted for.
+fn bound(side: &CmfModel, g: &Geometry, main: &CmfModel) -> Result<(), String> {
+    let a = main.arch();
+    if a.num_layers != g.target_layers || a.hidden_size != g.hidden || a.vocab_size != g.vocab {
+        return Err(format!("it drafts for {} layers of {} over {} tokens", g.target_layers, g.hidden, g.vocab));
+    }
+    let want = side.header.provenance.as_ref().and_then(|p| p["base_binding"]["trunk_hash64"].as_str().map(str::to_string));
+    let have = format!("{:016x}", main.trunk_hash());
+    if want.as_deref() != Some(have.as_str()) {
+        return Err(format!("it was converted for the trunk {}, this one is {have}", want.as_deref().unwrap_or("?")));
+    }
+    Ok(())
+}
+
 /// The index of a selector codebook in the sidecar.
 fn book(model: &CmfModel, g: &Geometry, name: &str) -> Result<usize, String> {
     let name = format!("{NAMESPACE}candidate_selector.{name}");
@@ -481,18 +498,7 @@ impl Drafter {
     /// converted for this very trunk.
     pub fn for_target(main: &CmfModel) -> Option<Result<Self, String>> {
         let r = Self::beside(&main.path)?;
-        Some(r.and_then(|d| {
-            let a = main.arch();
-            if a.num_layers != d.g.target_layers || a.hidden_size != d.g.hidden || a.vocab_size != d.g.vocab {
-                return Err(format!("it drafts for {} layers of {} over {} tokens", d.g.target_layers, d.g.hidden, d.g.vocab));
-            }
-            let want = d.model.header.provenance.as_ref().and_then(|p| p["base_binding"]["trunk_hash64"].as_str().map(str::to_string));
-            let have = format!("{:016x}", main.trunk_hash());
-            if want.as_deref() != Some(have.as_str()) {
-                return Err(format!("it was converted for the trunk {}, this one is {have}", want.as_deref().unwrap_or("?")));
-            }
-            Ok(d)
-        }))
+        Some(r.and_then(|d| bound(&d.model, &d.g, main).map(|()| d)))
     }
 
     pub fn new(model: Arc<CmfModel>) -> Result<Self, String> {
