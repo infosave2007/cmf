@@ -71,7 +71,8 @@ print(r.choices[0].message.content)
 | `POST /v1/completions` | 续写 `prompt` |
 | `GET /v1/models` | 提供的模型 |
 | `GET /healthz` | 服务器运行时返回 200 |
-| `GET /` | 网页面板 |
+| `GET /health` | 状态：模型、设备、运行时间、正在处理的请求 |
+| `GET /` | 网页界面：聊天、请求监控、应用的连接设置（[SERVER.zh.md](SERVER.zh.md)）|
 
 - `model` 可以是任意名字：服务器只提供一个文件。`"enable_thinking": false` 要求直接回答，和 `--no-think`
   一样；不加时模型会先推理，请给更大的 `max_tokens`。

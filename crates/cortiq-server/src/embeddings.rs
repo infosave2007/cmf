@@ -1031,6 +1031,7 @@ pub fn router(state: Arc<EmbedState>) -> Router {
         .route("/v1/embeddings/prompts", get(prompts))
         .route("/v1/models", get(models))
         .route("/healthz", get(healthz))
+        .route("/health", get(healthz))
         // images and short videos travel as base64 data URLs
         .layer(DefaultBodyLimit::max(256 << 20))
         .layer(CorsLayer::permissive())
@@ -1074,12 +1075,26 @@ pub async fn serve(
         enc.text.prompts().names().len(),
         modalities(&enc).join(", ")
     );
-    println!(
-        "  Embeddings API: POST http://{addr}/v1/embeddings (model \"{model_id}\"; local media paths {})",
-        if local_media { "on" } else { "off" }
-    );
-    let app = router(Arc::new(EmbedState::new(enc, model_id, local_media)));
+    let app = router(Arc::new(EmbedState::new(enc, model_id.clone(), local_media)));
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    let url = crate::banner::local_url(bound);
+    print!(
+        "\n{}\n  Press Ctrl+C to stop.\n",
+        crate::banner::Banner::default()
+            .section("CORTIQ ADDRESSES - open in a browser:")
+            .row("Models and their Model ID (JSON)", format!("{url}/v1/models"))
+            .row("Task prompts (JSON)", format!("{url}/v1/embeddings/prompts"))
+            .row("Server state (JSON)", format!("{url}/health"))
+            .reach(bound)
+            .section("CLIENT SETTINGS:")
+            .row("Base URL", format!("{url}/v1"))
+            .row("API format", "Embeddings (POST /embeddings)")
+            .row("API key", format!("{} (any text: this server does not check it)", crate::API_KEY))
+            .row("Model ID", model_id)
+            .row("Local media paths", if local_media { "on" } else { "off" })
+            .render()
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }

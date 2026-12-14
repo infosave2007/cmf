@@ -1760,6 +1760,16 @@ pub fn active_device() -> Option<String> {
     }
 }
 
+/// [`active_device`] with Apple's Metal path included ("Apple M4 / Metal"):
+/// what the engine computes on, as a person would name it. None on the CPU.
+pub fn active_device_label() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::device_name().map(|n| format!("{n} / Metal"));
+    }
+    active_device()
+}
+
 /// Memory in use on the active card for status reports: the allocator's
 /// blocks on wgpu, the driver's count on CUDA; None on the CPU and Metal.
 pub fn device_bytes_in_use() -> Option<u64> {

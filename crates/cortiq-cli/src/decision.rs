@@ -78,7 +78,7 @@ use cortiq_decision::oracle_setup::{
     self, CheckOptions, OracleFlags, OracleSetup, host_of, usd, usd_ceil, usd_fine,
 };
 use cortiq_decision::protocol::{
-    self, ApiError, FeedbackRequest, MODEL_ID, SYSTEMONE_MODEL_ID, model_name,
+    self, ApiError, FeedbackRequest, MODEL_ID, model_name,
 };
 use cortiq_decision::service::{
     Action, AdminCommand, Decided, DecisionService, Escalation, EscalationResult, Escalator,
@@ -422,17 +422,6 @@ pub async fn serve(model: &str, host: &str, port: u16, flags: &ServeFlags) -> Re
         );
         ensure!(t > 0, "--shadow-timeout-s must be at least 1 second");
         opts.shadow_timeout = std::time::Duration::from_secs(t);
-    }
-    println!(
-        "  Decision file: decisions API on http://{} (state {})",
-        opts.addr,
-        opts.state_root().display()
-    );
-    if opts.jev_compatible {
-        println!(
-            "  Jev-compatible API: POST http://{}/v1/systemone (responds as {})",
-            opts.addr, SYSTEMONE_MODEL_ID
-        );
     }
     if let Some(url) = &opts.shadow_of {
         // Checked before it is printed (credentials in it are refused).

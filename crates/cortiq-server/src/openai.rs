@@ -3,6 +3,7 @@
 //! panic inside the pipeline becomes a 500, never a dead process.
 
 use crate::AppState;
+use crate::monitor::Ticket;
 use crate::streaming::{self, ChatStream};
 use crate::tool_calls::{
     MiniMaxM3Stream, ToolHoldback, call_arguments, extract_minimax_m3_response, extract_tool_calls,
@@ -121,17 +122,24 @@ struct ModelEntry {
     object: String,
     created: u64,
     owned_by: String,
+    /// The server's context, under the two names clients look for
+    /// (OpenRouter's and vLLM's).
+    context_length: usize,
+    max_model_len: usize,
+    max_output_tokens: usize,
 }
 
 async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelsResponse> {
-    let arch = state.runtime.model().arch();
     Json(ModelsResponse {
         object: "list".to_string(),
         data: vec![ModelEntry {
-            id: format!("{}-cortiq", arch.arch_name),
+            id: state.model_id(),
             object: "model".to_string(),
             created: chrono::Utc::now().timestamp() as u64,
             owned_by: "cortiq".to_string(),
+            context_length: state.info.context_window,
+            max_model_len: state.info.context_window,
+            max_output_tokens: state.info.max_output(),
         }],
     })
 }
@@ -586,14 +594,22 @@ async fn run_generation(
     route_text: Option<(String, PromptFrame)>,
     route_system: Option<String>,
     pre_decision: Option<RouteDecision>,
+    ticket: Option<Ticket>,
 ) -> Result<(GenerateResult, f64, Option<RouteDecision>, streaming::Timings), Response> {
     let started = std::time::Instant::now();
     // The first new token closes the prompt's time, as llama-server counts it.
     let first = std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
     let mut inner = on_token;
     let first_cb = first.clone();
+    let seen = ticket.clone();
+    if let Some(t) = &ticket {
+        t.prompt(prompt_ids.len());
+    }
     let on_token: Option<cortiq_engine::TokenCallback> = Some(Box::new(move |t: &str| {
         let _ = first_cb.get_or_init(std::time::Instant::now);
+        if let Some(s) = &seen {
+            s.token();
+        }
         inner.as_mut().map_or(true, |cb| cb(t))
     }));
     // The organism's day side: idle marker + OOD buffer (CMF_OOD_DIR).
@@ -727,15 +743,31 @@ async fn run_generation(
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     match outcome {
-        Ok(Ok((result, timings))) => {
+        Ok(Ok((mut result, timings))) => {
             for line in timings.lines() {
                 tracing::info!("{line}");
             }
+            // The API's word for a reply cut at its limit: a client that looks
+            // for a truncated answer knows no other.
+            if result.finish_reason == "max_tokens" {
+                result.finish_reason = "length".into();
+            }
+            if let Some(t) = &ticket {
+                t.generated(result.prompt_tokens, &timings, &result.finish_reason);
+            }
             Ok((result, elapsed_ms, decision, timings))
         }
-        Ok(Err(e)) => Err(error_response(StatusCode::BAD_REQUEST, e)),
+        Ok(Err(e)) => {
+            if let Some(t) = &ticket {
+                t.failed(&e);
+            }
+            Err(error_response(StatusCode::BAD_REQUEST, e))
+        }
         Err(join_err) => {
             tracing::error!("generation task panicked: {join_err}");
+            if let Some(t) = &ticket {
+                t.failed("generation failed");
+            }
             Err(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "generation failed",
@@ -1303,8 +1335,15 @@ struct ChatChoice {
 
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    ticket: Option<axum::Extension<Ticket>>,
     Json(req): Json<ChatCompletionsRequest>,
 ) -> Response {
+    let ticket = ticket.map(|t| t.0);
+    let called = ticket.clone();
+    if let Some(t) = &ticket {
+        let limit = effective_max_tokens(&state, req.max_completion_tokens.or(req.max_tokens)) as usize;
+        t.asked(req.stream, Some(req.messages.len()), req.tools.as_ref().map(Vec::len), limit);
+    }
     if route_profile() {
         eprintln!("route-profile: chat request in");
     }
@@ -2099,6 +2138,7 @@ async fn chat_completions(
                 route_text,
                 route_system,
                 pre_decision,
+                ticket,
             )
             .await;
 
@@ -2146,6 +2186,9 @@ async fn chat_completions(
                                     created,
                                 ))
                                 .await;
+                            if let Some(t) = &called {
+                                t.finish("tool_calls");
+                            }
                             "tool_calls".to_string()
                         };
                         let mut usage = streaming::usage_chunk(
@@ -2230,6 +2273,9 @@ async fn chat_completions(
                                 created,
                             ))
                             .await;
+                        if let Some(t) = &called {
+                            t.finish("tool_calls");
+                        }
                         "tool_calls".to_string()
                     };
                     // exact counts ahead of the finish chunk (OpenAI include_usage shape)
@@ -2271,6 +2317,7 @@ async fn chat_completions(
             route_text,
             route_system,
             pre_decision,
+            ticket,
         )
         .await
         {
@@ -2365,6 +2412,9 @@ async fn chat_completions(
                     wo_eos: None,
                 },
                 finish_reason: if made_calls {
+                    if let Some(t) = &called {
+                        t.finish("tool_calls");
+                    }
                     "tool_calls".to_string()
                 } else {
                     result.finish_reason.clone()
@@ -2807,8 +2857,14 @@ struct CompletionChoice {
 
 async fn completions(
     State(state): State<Arc<AppState>>,
+    ticket: Option<axum::Extension<Ticket>>,
     Json(req): Json<CompletionsRequest>,
 ) -> Response {
+    let ticket = ticket.map(|t| t.0);
+    if let Some(t) = &ticket {
+        let limit = effective_max_tokens(&state, req.max_completion_tokens.or(req.max_tokens)) as usize;
+        t.asked(false, None, None, limit);
+    }
     let sampler_config = match request_sampler_from(
         file_sampler(&state),
         SamplerOptions {
@@ -2916,6 +2972,7 @@ async fn completions(
         route_text,
         route_system,
         pre_decision,
+        ticket.clone(),
     )
     .await
     {
@@ -2953,6 +3010,7 @@ async fn completions(
                 None,
                 None,
                 None,
+                ticket.clone(),
             )
             .await
             {
@@ -3001,6 +3059,11 @@ async fn completions(
 
 fn default_max_tokens() -> u32 {
     256
+}
+
+/// The answer's limit of a request that names none, on this file.
+pub(crate) fn default_budget(model: &cortiq_core::CmfModel) -> usize {
+    cortiq_engine::sampler::file_max_tokens(model.header.provenance.as_ref()).unwrap_or_else(default_max_tokens) as usize
 }
 
 /// The completion budget of a request: the client's own number when it
