@@ -16,15 +16,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 - Qwen4-35B-A3B on an RTX PRO 6000 Blackwell against 0.9.44, the same `q4tp` file and prompts, greedy, `cortiq serve`:
-  conversation 183 → 329 tok/s, JSON 183 → 592, prose 183 → 269; a prompt of 33 400 tokens 8 159 → 16 927 tok/s, and
-  17 335 with the `nvfp4` file. Perplexity on windows of 16 384 tokens stays where it was. Tables in `docs/CUDA.md`.
+  a chat with thinking 302 → 384 tok/s in conversation, 414 → 717 on JSON, 265 → 285 on prose with the DFlash 2 drafter
+  (340, 458 and 301 with the MTP head, which 0.9.44 drafts with); a prompt of 33 400 tokens 8 159 → 16 927 tok/s, and 17 335 with the
+  `nvfp4` file. Perplexity on windows of 16 384 tokens stays where it was. Tables in `docs/CUDA.md`.
   - A prompt's sparse attention runs over the blocks that eight queries keep together, its gated delta rule on tensor cores
     16 tokens a step, its hyper-connections fold in the launch that makes them.
   - Kernels ask for their weights before they wait for the one ahead (programmatic dependent launch, on by default from
     compute capability 12.0).
+- The same file on an L4: a prompt of 33 400 tokens 1 438 → 2 458 tok/s; decode with the MTP head
+  89 → 90, 123 → 117 and 80 → 76 tok/s on the three texts (a round takes 22 ms in both, the replies differ), without
+  drafts 56 in both. Memory and perplexity stay where they were.
 
 ### Fixed
-- A greedy chat with thinking off drafts on CUDA again.
+- A greedy chat with thinking off drafts on CUDA again. It bars the reasoning fences, and barred tokens kept the drafts off:
+  0.9.44 decodes it at 56 tok/s on an L4 and at 183 on an RTX PRO 6000 Blackwell, now at 78–120 and at 269–592.
 
 ## [0.9.44] — 2026-12-13
 

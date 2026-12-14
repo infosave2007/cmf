@@ -642,18 +642,23 @@ The server's endpoints and settings are in [The server](#the-server).
   the blocks that eight neighbouring queries keep together, and the gated delta rule 16 tokens a step with the state held
   in the accumulators of the tensor cores.
 
-RTX PRO 6000 Blackwell Server Edition, `cortiq serve`, one request at a time, greedy, thinking off, 1 024 new tokens, tok/s:
+RTX PRO 6000 Blackwell Server Edition, `cortiq serve`, one request at a time, greedy, 1 024 new tokens, tok/s:
 
 | | 0.9.44, `q4tp` | `q4tp` | `nvfp4` |
 |---|---:|---:|---:|
-| conversation | 183 | 329 | 331 |
-| structured output (JSON) | 183 | 592 | 573 |
-| prose | 183 | 269 | 261 |
+| decode, thinking on: conversation | 302 | 384 | 337 |
+| decode, thinking on: JSON | 414 | 717 | 618 |
+| decode, thinking on: prose | 265 | 285 | 263 |
+| decode, thinking off: conversation | 183 | 329 | 331 |
+| decode, thinking off: JSON | 183 | 592 | 573 |
+| decode, thinking off: prose | 183 | 269 | 261 |
 | prompt of 16 700 tokens | 9 645 | 17 107 | 17 281 |
 | prompt of 33 400 tokens | 8 159 | 16 927 | 17 335 |
 | peak card memory, GB | 25.6 | 25.9 | 27.1 |
 
-Without any draft both files decode at 208 tok/s, with the MTP head at 283–447 (`q4tp`). At temperature 0.7 and top-p 0.95
+0.9.44 drafts with the MTP head, and with thinking off it does not draft on CUDA at all: that was a defect, so the rows with
+thinking on are the ones that compare the kernels and the drafters. With the MTP head the `q4tp` file now decodes them at 340,
+458 and 301 tok/s; without any draft both files decode at 208, against 187 in 0.9.44. At temperature 0.7 and top-p 0.95
 the three texts run at 257, 389 and 217 tok/s against 170 in 0.9.44. Greedy text can differ between drafters: the rows of
 a window are not rounded exactly as a single row is.
 
@@ -666,6 +671,21 @@ Perplexity over windows of 16 384 tokens (6 a text), lower is better:
 
 The idea of NVFP4 experts and the block-union attention come from NInfer (Apache-2.0) and Basalt (MIT). No other Blackwell
 card was measured here.
+
+The kernels a prompt and a window run on are shared with older cards. NVIDIA L4 (24 GB), the same `q4tp` file, MTP head:
+
+| | 0.9.44 | now |
+|---|---:|---:|
+| decode, thinking on: conversation / JSON / prose, tok/s | 89 / 123 / 80 | 90 / 117 / 76 |
+| decode, thinking off, tok/s | 56 / 56 / 56 | 88 / 120 / 78 |
+| decode without drafts, tok/s | 56 | 57 |
+| prompt of 16 700 tokens, tok/s | 1 741 | 2 480 |
+| prompt of 33 400 tokens, tok/s | 1 438 | 2 458 |
+| peak card memory, GB | 23.5 | 23.5 |
+| perplexity, 4 windows of 16 384 tokens, text / code | 5.787 / 3.233 | 5.793 / 3.231 |
+
+A round of drafts takes 22 ms in both versions; the rates with thinking differ because the replies do.
+With the DFlash 2 drafter the L4 decodes the three texts at 88, 152 and 73 tok/s, thinking off, and holds 1.5 GB less.
 
 ## Qwen4-35B-A3B with a loop adapter
 
