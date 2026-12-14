@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 - Qwen4-35B-A3B on an RTX PRO 6000 Blackwell against 0.9.44, the same `q4tp` file and prompts, greedy, `cortiq serve`:
-  conversation @BC@ → @QC@ tok/s, JSON @BS@ → @QS@, prose @BP@ → @QP@; a prompt of 33 400 tokens @B32@ → @Q32@ tok/s, and
-  @N32@ with the `nvfp4` file. Perplexity on windows of 16 384 tokens stays where it was. Tables in `docs/CUDA.md`.
+  conversation 183 → 329 tok/s, JSON 183 → 592, prose 183 → 269; a prompt of 33 400 tokens 8 159 → 16 927 tok/s, and
+  17 335 with the `nvfp4` file. Perplexity on windows of 16 384 tokens stays where it was. Tables in `docs/CUDA.md`.
   - A prompt's sparse attention runs over the blocks that eight queries keep together, its gated delta rule on tensor cores
     16 tokens a step, its hyper-connections fold in the launch that makes them.
   - Kernels ask for their weights before they wait for the one ahead (programmatic dependent launch, on by default from

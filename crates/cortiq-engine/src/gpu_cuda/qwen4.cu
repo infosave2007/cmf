@@ -3550,7 +3550,7 @@ Q4_SMALL(1) Q4_SMALL(2) Q4_SMALL(3) Q4_SMALL(4) Q4_SMALL(5) Q4_SMALL(6) Q4_SMALL
 #define HC_Q8 0
 #endif
 #if HC_Q8
-// The dot of `q8_dec16` values with staged ones staged values `st` apart.
+// The dot of `q8_dec16` values with staged ones, `st` apart.
 __device__ __forceinline__ float q8_acc(const float* wf, const float* p, int st) {
     float a = 0.0f;
 #pragma unroll

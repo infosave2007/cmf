@@ -646,12 +646,12 @@ RTX PRO 6000 Blackwell Server Edition, `cortiq serve`, one request at a time, gr
 
 | | 0.9.44, `q4tp` | `q4tp` | `nvfp4` |
 |---|---:|---:|---:|
-| conversation | @BC@ | @QC@ | @NC@ |
-| structured output (JSON) | @BS@ | @QS@ | @NS@ |
-| prose | @BP@ | @QP@ | @NP@ |
-| prompt of 16 700 tokens | @B16@ | @Q16@ | @N16@ |
-| prompt of 33 400 tokens | @B32@ | @Q32@ | @N32@ |
-| peak card memory, GB | @BM@ | @QM@ | @NM@ |
+| conversation | 183 | 329 | 331 |
+| structured output (JSON) | 183 | 592 | 573 |
+| prose | 183 | 269 | 261 |
+| prompt of 16 700 tokens | 9 645 | 17 107 | 17 281 |
+| prompt of 33 400 tokens | 8 159 | 16 927 | 17 335 |
+| peak card memory, GB | 25.6 | 25.9 | 27.1 |
 
 Without any draft both files decode at 208 tok/s, with the MTP head at 283–447 (`q4tp`). At temperature 0.7 and top-p 0.95
 the three texts run at 257, 389 and 217 tok/s against 170 in 0.9.44. Greedy text can differ between drafters: the rows of
@@ -661,8 +661,8 @@ Perplexity over windows of 16 384 tokens (6 a text), lower is better:
 
 | | 0.9.44, `q4tp` | `q4tp` | `nvfp4` |
 |---|---:|---:|---:|
-| wikitext-2 | @PBW@ | @PQW@ | @PNW@ |
-| source code | @PBC@ | @PQC@ | @PNC@ |
+| wikitext-2 | 6.825 | 6.818 | 6.787 |
+| source code | 2.961 | 2.960 | 2.947 |
 
 The idea of NVFP4 experts and the block-union attention come from NInfer (Apache-2.0) and Basalt (MIT). No other Blackwell
 card was measured here.
