@@ -415,8 +415,8 @@ fn qf(c: &'static Ctx) -> Res<&'static QFuncs> {
     let made = (|| -> Res<&'static QFuncs> {
         c.current()?;
         let q = QFuncs::load(c)?;
-        // a round of eight rows stages 64 KB of latent inputs in `q4_lat_gu3`
-        for f in [q.lat_gu3, q.lat_dn3] {
+        // a round of eight rows stages 64 KB of latent inputs in `q4_lat_gu3`; `q4_hc_uf` holds 96 KB
+        for f in [q.lat_gu3, q.lat_dn3, q.hc_uf] {
             let _ = unsafe { cu::function::set_function_attribute(f, cs::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 96 << 10) };
         }
         Ok(Box::leak(Box::new(q)))
