@@ -13,6 +13,8 @@
   <nav id="nav" data-t-label="nav.label">
     <a href="/" data-view="overview" data-t="nav.overview">Overview</a>
     <a href="/chat" data-view="chat" data-t="nav.chat">Chat</a>
+    <a href="/test" data-view="test" data-t="nav.test">Test</a>
+    <a href="/settings" data-view="tune" data-t="nav.tune">Settings</a>
     <a href="/api-monitor" data-view="monitor"><span data-t="nav.monitor">API monitor</span><b id="nav-running" class="count" hidden></b></a>
     <a href="/connect" data-view="connect" data-t="nav.connect">Connect</a>
   </nav>
@@ -33,7 +35,8 @@
     </div>
     <div class="actions">
       <a class="btn primary" href="/chat" data-view="chat" data-t="overview.openChat">Open chat</a>
-      <a class="btn" href="/connect" data-view="connect" data-t="overview.connectApp">Connect an app</a>
+      <a class="btn" href="/test" data-view="test" data-t="overview.test">Test the model</a>
+      <a class="btn" href="/settings" data-view="tune" data-t="nav.tune">Settings</a>
     </div>
   </section>
 
@@ -78,6 +81,7 @@
       <div><h1 data-t="nav.chat">Chat</h1><span id="chat-model" class="muted"></span></div>
       <div class="actions">
         <button id="chat-settings" class="btn" type="button" aria-expanded="false" aria-controls="chat-panel" data-t="chat.settings">Settings</button>
+        <button id="chat-save" class="btn" type="button" data-t="chat.save">Save</button>
         <button id="chat-new" class="btn" type="button" data-t="chat.new">New chat</button>
       </div>
     </div>
@@ -89,12 +93,119 @@
       <label><span data-t="set.maxTokens">Reply limit, tokens</span><input id="set-max" type="number" min="1" step="1"></label>
     </form>
     <div id="log" class="log" aria-live="off"></div>
+    <div id="files" class="files" hidden></div>
     <form id="composer" class="composer">
+      <button id="attach" class="btn" type="button" data-t-title="chat.attach" data-t-label="chat.attach"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M16 9.2l-6.2 6.2a3.6 3.6 0 0 1-5.1-5.1l6.6-6.6a2.4 2.4 0 0 1 3.4 3.4l-6.5 6.5a1.2 1.2 0 0 1-1.7-1.7l5.6-5.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <input id="file" type="file" multiple hidden>
       <textarea id="input" rows="1" data-t-placeholder="chat.placeholder" data-t-label="chat.placeholder"></textarea>
       <button id="send" class="btn primary" type="submit" data-t="chat.send">Send</button>
       <button id="stop" class="btn" type="button" hidden data-t="chat.stop">Stop</button>
     </form>
+    <div id="room" class="room" hidden><span id="room-text"></span><div class="bar"><i id="room-bar"></i></div></div>
     <p class="hint muted" data-t="chat.hint">Enter sends, Shift+Enter starts a new line. The conversation stays in this browser tab.</p>
+  </div>
+</main>
+
+<main id="test" class="view" hidden>
+  <div class="page-head">
+    <div><h1 data-t="test.title">Model test</h1><p class="muted" data-t="test.sub">How fast this model answers on this computer, what it copes with and how long you will wait.</p></div>
+    <div class="actions">
+      <div class="seg" role="group" data-t-label="test.what">
+        <button type="button" data-mode="all" aria-pressed="true" data-t="test.all">Everything</button>
+        <button type="button" data-mode="speed" aria-pressed="false" data-t="test.speed">Speed</button>
+        <button type="button" data-mode="skills" aria-pressed="false" data-t="test.skills">Abilities</button>
+      </div>
+      <button id="test-run" class="btn primary" type="button"></button>
+      <button id="test-stop" class="btn" type="button" hidden data-t="chat.stop">Stop</button>
+    </div>
+  </div>
+  <p id="test-note" class="banner warn" role="status" hidden></p>
+  <section id="test-progress" class="card" hidden>
+    <div class="card-head"><h2 id="test-step"></h2><span class="muted"><span id="test-count"></span></span></div>
+    <div class="bar tall"><i id="test-bar"></i></div>
+    <div class="live"><p id="test-live"></p><b id="test-speed"></b></div>
+  </section>
+  <section id="test-empty" class="cols three">
+    <div class="card"><h2 data-t="test.introSpeed">Speed</h2><p class="muted" data-t="test.introSpeedSub">How fast it writes a conversation, data and prose, and how fast it reads texts of up to 64,000 tokens.</p></div>
+    <div class="card"><h2 data-t="test.introSkills">Abilities</h2><p class="muted" data-t="test.introSkillsSub">Ten small tasks with a known answer: numbers, logic, code, exact instructions, tools, languages, a fact in a long text.</p></div>
+    <div class="card"><h2 data-t="test.introWait">Waiting time</h2><p class="muted" data-t="test.introWaitSub">What the speeds mean for everyday work: a question, a letter, a document, a step of a coding agent.</p></div>
+  </section>
+  <div id="test-result" class="stack" hidden>
+    <section class="hero">
+      <div><h2 id="test-title" class="name"></h2><p id="test-facts" class="muted"></p></div>
+      <div class="actions">
+        <button id="test-save" class="btn" type="button" data-t="test.save">Save a picture</button>
+        <button id="test-copy" class="btn" type="button" data-t="test.copy">Copy the result</button>
+      </div>
+    </section>
+    <section class="tiles">
+      <div class="tile"><h2 data-t="tile.answer">Answer speed</h2><p class="big"><span id="tt-write">—</span> <small data-t="unit.tps">tok/s</small></p><p id="tt-write-sub" class="muted"></p></div>
+      <div class="tile"><h2 data-t="tile.prompt">Prompt reading</h2><p class="big"><span id="tt-read">—</span> <small data-t="unit.tps">tok/s</small></p><p id="tt-read-sub" class="muted"></p></div>
+      <div class="tile"><h2 data-t="test.first">First word</h2><p class="big"><span id="tt-first">—</span></p><p class="muted" data-t="test.firstSub">after a short question</p></div>
+      <div class="tile"><h2 data-t="test.skills">Abilities</h2><p class="big"><span id="tt-skills">—</span></p><p id="tt-dots" class="dots"></p></div>
+    </section>
+    <section class="cols even">
+      <div id="test-write-card" class="card">
+        <div class="card-head"><h2 data-t="test.writeTitle">How fast it writes</h2></div>
+        <div id="test-write" class="hbars"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2 data-t="test.readTitle">How fast it reads long texts</h2></div>
+        <div id="test-read" class="hbars"></div>
+      </div>
+    </section>
+    <section id="test-jobs-card" class="card">
+      <div class="card-head"><h2 data-t="test.jobsTitle">How long to wait</h2><span class="muted" data-t="test.jobsSub">calculated from the measured speeds</span></div>
+      <div id="test-jobs" class="hbars"></div>
+    </section>
+    <section id="test-skills-card" class="card">
+      <div class="card-head"><h2 data-t="test.skillsTitle">What it copes with</h2><span class="muted" data-t="test.skillsSub">click a task to see the question and the answer</span></div>
+      <div id="test-skills" class="skills"></div>
+    </section>
+  </div>
+  <section id="test-runs-card" class="card" hidden>
+    <div class="card-head"><h2 data-t="test.runs">Runs in this browser</h2><button id="test-clear" class="link" type="button" data-t="test.clear">Clear</button></div>
+    <div id="test-runs"></div>
+  </section>
+  <p class="muted" data-t="test.method">The tasks are always the same, reasoning is off and the likeliest word is taken, so that runs compare. It is a quick look at this computer, not a rating of the model.</p>
+</main>
+
+<main id="tune" class="view" hidden>
+  <div class="page-head">
+    <div><h1 data-t="nav.tune">Settings</h1><p class="muted" data-t="tune.sub">Change how the model works right here. What you leave alone stays the model's own choice.</p></div>
+    <button id="tune-reset" class="btn" type="button" hidden data-t="tune.reset">Reset everything</button>
+  </div>
+  <p id="tune-note" class="banner" role="status" hidden></p>
+  <section id="tune-wait" class="card" hidden><p id="tune-wait-text" class="wait" role="status"></p><p class="muted" data-t="tune.loadingSub">The page reconnects by itself. If the new settings do not work, the ones before come back.</p></section>
+  <div id="tune-form" class="stack" hidden>
+    <section id="tune-models-card" class="card" hidden>
+      <div class="card-head"><h2 data-t="tune.models">Model</h2><span class="muted" data-t="tune.modelsSub">the files in the folder of the running model</span></div>
+      <div id="tune-models" class="masks"></div>
+      <div class="apply"><button id="tune-load" class="btn primary" type="button" hidden></button></div>
+    </section>
+    <section class="cols even">
+      <div class="card">
+        <div class="card-head"><h2 data-t="tune.answers">Answers</h2><span class="tag done" data-t="tune.atOnce">at once</span></div>
+        <p class="muted" data-t="tune.answersSub">For every chat and app that does not set its own values.</p>
+        <div id="tune-answers" class="form"></div>
+      </div>
+      <div id="tune-engine-card" class="card" hidden>
+        <div class="card-head"><h2 data-t="tune.engine">Engine</h2><span class="tag" data-t="tune.byRestart">with a restart</span></div>
+        <p class="muted" data-t="tune.engineSub">The server starts again by itself with the new values and loads the model.</p>
+        <div id="tune-engine" class="form"></div>
+        <div class="apply">
+          <button id="tune-apply" class="btn primary" type="button" data-t="tune.apply">Apply and restart</button>
+          <button id="tune-undo" class="btn" type="button" data-t="tune.undo">Undo</button>
+          <span id="tune-changes" class="muted"></span>
+        </div>
+        <p id="tune-cut" class="muted" hidden data-t="tune.cut">An answer is being written now: the restart will cut it.</p>
+      </div>
+    </section>
+    <section id="tune-command-card" class="card" hidden>
+      <div class="card-head"><h2 data-t="tune.command">The same from the command line</h2></div>
+      <p class="muted" data-t="tune.commandSub">The values are kept for this model and come back at its next start. What you give on the command line wins over them.</p>
+      <div class="code"><button class="copy" type="button" id="tune-copy" data-t="copy.copy">Copy</button><pre><code id="tune-command"></code></pre></div>
+    </section>
   </div>
 </main>
 
@@ -151,6 +262,8 @@
 
 <div id="tip" class="tip" hidden></div>
 <noscript>This page needs JavaScript. The API works without it: /v1/models, /v1/chat/completions.</noscript>
+<script src="/assets/test.js"></script>
+<script src="/assets/settings.js"></script>
 <script src="/assets/app.js"></script>
 </body>
 </html>

@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn pages_and_probes_are_not_requests() {
-        for p in ["/", "/chat", "/api-monitor", "/connect", "/dashboard", "/assets/app.js", "/health", "/v1/cortiq/status"] {
+        for p in ["/", "/chat", "/test", "/settings", "/api-monitor", "/connect", "/dashboard", "/assets/app.js", "/health", "/v1/cortiq/status"] {
             assert!(own(&Method::GET, p), "{p}");
         }
         assert!(!own(&Method::POST, "/chat/completions"));

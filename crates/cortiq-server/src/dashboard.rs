@@ -1,5 +1,5 @@
-//! The web interface: one page with four views (overview, chat, API monitor,
-//! connection settings) in English, Russian and Chinese. Everything is in the
+//! The web interface: one page with six views (overview, chat, model test,
+//! settings, API monitor, connection) in English, Russian and Chinese. Everything is in the
 //! binary; the page loads nothing from other hosts.
 
 use crate::AppState;
@@ -9,11 +9,13 @@ use axum::{Json, Router, extract::State, routing::get};
 use std::sync::Arc;
 
 /// The addresses of the page; the view is picked from the path in the browser.
-pub const PAGES: [&str; 5] = ["/", "/dashboard", "/chat", "/api-monitor", "/connect"];
+pub const PAGES: [&str; 7] = ["/", "/dashboard", "/chat", "/test", "/settings", "/api-monitor", "/connect"];
 
 const INDEX: &str = include_str!("../static/index.html");
 const CSS: &str = include_str!("../static/app.css");
 const JS: &str = include_str!("../static/app.js");
+const TEST_JS: &str = include_str!("../static/test.js");
+const SETTINGS_JS: &str = include_str!("../static/settings.js");
 const I18N: &str = include_str!("../static/i18n.json");
 const ICON: &str = include_str!("../static/icon.svg");
 
@@ -29,6 +31,8 @@ pub fn routes() -> Router<Arc<AppState>> {
     }
     r.route("/assets/app.css", get(|| async { file("text/css; charset=utf-8", CSS) }))
         .route("/assets/app.js", get(|| async { file("text/javascript; charset=utf-8", JS) }))
+        .route("/assets/test.js", get(|| async { file("text/javascript; charset=utf-8", TEST_JS) }))
+        .route("/assets/settings.js", get(|| async { file("text/javascript; charset=utf-8", SETTINGS_JS) }))
         .route("/assets/i18n.json", get(|| async { file("application/json; charset=utf-8", I18N) }))
         .route("/assets/icon.svg", get(|| async { file("image/svg+xml", ICON) }))
         .route("/favicon.ico", get(|| async { file("image/svg+xml", ICON) }))
@@ -137,12 +141,13 @@ mod tests {
             used.extend(INDEX.split(attr).skip(1).map(|p| p.split('"').next().unwrap().to_string()));
         }
         // Script keys are written whole, in quotes, and have a dot.
-        for part in JS.split(['"', '\'', '`']) {
+        let js = [JS, TEST_JS, SETTINGS_JS].concat();
+        for part in js.split(['"', '\'', '`']) {
             if en.contains_key(part) {
                 used.insert(part.to_string());
             }
         }
-        for call in JS.split(" t(\"").chain(JS.split("(t(\"")).chain(JS.split("[t(\"")) {
+        for call in js.split(" t(\"").chain(js.split("(t(\"")).chain(js.split("[t(\"")) {
             let k = call.split('"').next().unwrap();
             if k.contains('.') && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
                 assert!(en.contains_key(k), "the script names a missing text {k:?}");

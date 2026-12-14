@@ -13,6 +13,7 @@ pub mod monitor;
 pub mod ood;
 pub mod openai;
 pub mod route;
+pub mod settings;
 pub mod streaming;
 pub mod tool_calls;
 pub mod transcriptions;
@@ -195,7 +196,7 @@ impl ServerInfo {
             "context_window": self.context_window,
             "model_context": self.model_context,
             "max_output_tokens": self.max_output(),
-            "default_max_tokens": self.default_max_tokens,
+            "default_max_tokens": state.settings.answers().max_tokens.map_or(self.default_max_tokens, |n| n as usize),
         })
     }
 }
@@ -234,6 +235,8 @@ pub struct AppState {
     pub info: ServerInfo,
     /// The last requests, for the API monitor.
     pub monitor: monitor::Monitor,
+    /// What the Settings page shows and changes.
+    pub settings: settings::Settings,
 }
 
 impl AppState {
@@ -250,11 +253,15 @@ impl AppState {
 /// What the loaded model takes beside text.
 fn capabilities(st: &AppState) -> serde_json::Value {
     let dsv41 = st.runtime.model().arch().deepseek_v41.is_some();
-    let tools = dsv41 || st.tokenizer.chat_template.as_deref().is_some_and(|t| t.contains("tool"));
+    let template = |word: &str| st.tokenizer.chat_template.as_deref().is_some_and(|t| t.contains(word));
+    let tools = dsv41 || template("tool");
     serde_json::json!({
         "tools": tools,
         "vision": dsv41,
         "reasoning_effort": dsv41,
+        // `enable_thinking: false` is an answer at once, not a reasoning
+        // model with its first word taken away.
+        "thinking_switch": dsv41 || template("enable_thinking"),
         "dsml": dsv41
     })
 }
@@ -329,6 +336,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(openai::routes())
         .merge(api::routes())
         .merge(dashboard::routes())
+        .merge(settings::routes())
         .fallback(no_such_address)
         .layer(axum::middleware::from_fn_with_state(state.clone(), monitor::watch))
         .layer(CorsLayer::permissive())
