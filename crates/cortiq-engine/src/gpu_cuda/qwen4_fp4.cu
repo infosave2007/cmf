@@ -96,16 +96,13 @@ extern "C" __global__ void q4_exp_gu5(const u32* __restrict__ units, const float
     const u64 so = (u64)inter * hid / 2;
     const u8 *mg = (const u8*)pg, *mu = (const u8*)pu;
     const float gg = lat_glob(mg, inter, hid), gu = lat_glob(mu, inter, hid);
-    nv_stage(sh, folded, hid, un + 2, 0, cnt, tid, T);
-    __syncthreads();
     const int r0 = blockIdx.x * rb;
     const int nit = (gpr + 31) >> 5;
     const int nz = warp < rb ? ((rb - warp + NW - 1) / NW) * nit : 0;
-    float ag[Q4_UR], au[Q4_UR];
-    for (int j = 0; j < Q4_UR; j++) { ag[j] = 0.0f; au[j] = 0.0f; }
-    for (int z0 = 0; z0 < nz; z0 += Q4_GW) {
-        uint4 wg[Q4_GW], wu[Q4_GW];
-        u32 sg[Q4_GW], su[Q4_GW];
+    uint4 wg[Q4_GW], wu[Q4_GW];
+    u32 sg[Q4_GW], su[Q4_GW];
+    auto ask = [&](int z0) {
+#pragma unroll
         for (int k = 0; k < Q4_GW; k++) {
             const int z = z0 + k;
             if (z < nz) {
@@ -119,6 +116,15 @@ extern "C" __global__ void q4_exp_gu5(const u32* __restrict__ units, const float
                 }
             }
         }
+    };
+    // the first round is asked for before the staging
+    ask(0);
+    nv_stage(sh, folded, hid, un + 2, 0, cnt, tid, T);
+    __syncthreads();
+    float ag[Q4_UR], au[Q4_UR];
+    for (int j = 0; j < Q4_UR; j++) { ag[j] = 0.0f; au[j] = 0.0f; }
+    for (int z0 = 0; z0 < nz; z0 += Q4_GW) {
+        if (z0 > 0) ask(z0);
         for (int k = 0; k < Q4_GW; k++) {
             const int z = z0 + k;
             if (z >= nz) break;
@@ -150,13 +156,13 @@ extern "C" __global__ void q4_exp_gu5(const u32* __restrict__ units, const float
 // row, each with a quarter of the row's groups in flight. Grid (ceil(hid / rb), U), rows up to 1024 wide.
 extern "C" __global__ void q4_exp_d5(const u32* __restrict__ units, const float* __restrict__ act,
                                      float* __restrict__ part, int inter, int hid, int rb, unsigned long long sgu)
-{ PDL_PRO();
+{
     extern __shared__ float sh[];
     const int tid = threadIdx.x, T = blockDim.x;
     const int lane = tid & 31, warp = tid >> 5, NW = T >> 5;
     const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
     const u64 slot = (u64)un[0] | ((u64)un[1] << 32);
-    if (!slot) return;
+    if (!slot) { PDL_PRO(); return; }
     int cnt = 0;
     while (cnt < Q4_UR && (int)un[2 + cnt] >= 0) cnt++;
     const int gpr = inter >> 5;
@@ -165,24 +171,29 @@ extern "C" __global__ void q4_exp_d5(const u32* __restrict__ units, const float*
     const u8* mat = (const u8*)pd;
     const u64 so = (u64)hid * inter / 2;
     const float glob = lat_glob(mat, hid, inter);
+    const int r0 = blockIdx.x * rb, rr = lane >> 2, sub = lane & 3, GPL = (gpr + 3) >> 2;
+    uint4 w[8];
+    u32 sc[8];
+    auto ask = [&](int r) {
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            const int g = sub * GPL + q;
+            if (q < GPL && g < gpr) {
+                w[q] = ((const uint4*)mat)[(u64)r * gpr + g];
+                sc[q] = ((const u16*)(mat + so))[(u64)r * gpr + g];
+            }
+        }
+    };
+    // the units are older than the kernel before this one (gate and up): the first rows' weights are read before the
+    // wait for its output
+    if (warp * 8 + rr < rb && r0 + warp * 8 + rr < hid) ask(r0 + warp * 8 + rr);
+    PDL_PRO();
     nv_stage(sh, act, inter, nullptr, (u64)blockIdx.y * Q4_UR, cnt, tid, T);
     __syncthreads();
-    const int r0 = blockIdx.x * rb, rr = lane >> 2, sub = lane & 3, GPL = (gpr + 3) >> 2;
     for (int base = warp * 8; base < rb; base += NW * 8) {
         const int i = base + rr, r = r0 + i;
         const bool ok = i < rb && r < hid;
-        uint4 w[8];
-        u32 sc[8];
-        if (ok) {
-#pragma unroll
-            for (int q = 0; q < 8; q++) {
-                const int g = sub * GPL + q;
-                if (q < GPL && g < gpr) {
-                    w[q] = ((const uint4*)mat)[(u64)r * gpr + g];
-                    sc[q] = ((const u16*)(mat + so))[(u64)r * gpr + g];
-                }
-            }
-        }
+        if (ok && base != warp * 8) ask(r);
         for (int j = 0; j < cnt; j++) {
             float a = 0.0f;
             if (ok) {

@@ -5931,7 +5931,7 @@ fn flash_parts(globals: &Globals, layers: &[Layer]) -> Option<crate::gpu_cuda::q
 #[cfg(feature = "cuda")]
 fn flash_keep(conf: &[f32]) -> usize {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let keep = *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.1));
+    let keep = *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.4));
     let mut p = 1f32;
     conf.iter().take_while(|&&c| { p *= c; p >= keep }).count().max(1).min(conf.len())
 }

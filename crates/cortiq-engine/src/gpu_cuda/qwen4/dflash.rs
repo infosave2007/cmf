@@ -395,8 +395,9 @@ impl Core {
         }
         // the rows after the anchor: the target's head, their top candidates, the selector's walk
         self.flash_norm(f, k, f.h.ptr + (h * 4) as u64, &f.norm, f.x.ptr, 0)?;
-        // the ids the draft chooses among: the MTP head's rule
-        let prefix = if lm.kind == 7 { draft_vocab(recent, d.vocab) } else { 0 };
+        // the ids the draft chooses among: the MTP head's rule, twice its prefix (a block pays for the head once, and
+        // a first draft lost to a short list costs the whole round)
+        let prefix = if lm.kind == 7 { 2 * draft_vocab(recent, d.vocab) } else { 0 };
         let vocab = if prefix > 0 && prefix < d.vocab { prefix } else { d.vocab };
         if lm.kind == 7 {
             self.mvb_x(&[SOp { rows: vocab, ..SOp::q8(lm, s.out.ptr) }], f.x.ptr, h, h, k, false)?;

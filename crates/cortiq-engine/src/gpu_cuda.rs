@@ -1115,8 +1115,9 @@ fn func(module: cs::CUmodule, name: &str) -> Res<cs::CUfunction> {
     Ok(f)
 }
 
-/// Programmatic dependent launch (`CMF_QWEN_PDL=1`): the kernels of the qwen4 module (each starts with
-/// `griddepcontrol.wait`) are launched so that one may begin to schedule while its predecessor drains.
+/// Programmatic dependent launch (`CMF_QWEN_PDL`): the kernels of the qwen4 module (each has a
+/// `griddepcontrol.wait` before it reads what its predecessor wrote) are launched so that one may begin while its
+/// predecessor drains.
 static PDL_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `CMF_QWEN_NOP=1` (a measurement): an empty kernel after every qwen4 launch, to see what a launch costs.
 static NOP_F: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

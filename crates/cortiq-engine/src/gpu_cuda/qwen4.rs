@@ -3900,7 +3900,13 @@ impl Seg {
         let free0 = super::mem_free();
         let slabs = super::SlabScope::enter();
         let res0 = c.resident.load(std::sync::atomic::Ordering::Relaxed);
-        super::pdl_set(std::env::var("CMF_QWEN_PDL").is_ok_and(|v| v == "1"));
+        // a kernel starts while the one before it drains: by default on compute capability 12 (Blackwell), where it
+        // was measured; `CMF_QWEN_PDL=1` asks for it on 9.0, `=0` turns it off
+        super::pdl_set(match std::env::var("CMF_QWEN_PDL").as_deref().map(str::trim) {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => super::cc_major() >= 12,
+        });
         let q = qf(c)?;
         if std::env::var("CMF_QWEN_NOP").is_ok_and(|v| v == "1") {
             super::nop_set(q.zero);
@@ -6664,7 +6670,7 @@ impl Core {
             self.gemm_w(w, vd, d.h, s.folded_h.ptr, n, s.z.ptr, self.gw)?;
             self.gemm_small(&g.ab, s.folded.ptr, n, s.ab.ptr)?;
         }
-        if c.is_volta() && prec().0 == Gemm::Half && def_value("F64OPS") != Some(1) && n <= 8 && d.c_dim.is_multiple_of(128) && d.dk == 128 && d.nv <= 128 {
+        if prec().0 == Gemm::Half && def_value("F64OPS") != Some(1) && n <= 8 && d.kk > 1 && d.c_dim.is_multiple_of(128) && d.dk == 128 && d.nv <= 128 {
             go!(c, q.gdn_pre, ((n * (d.c_dim / 128)) as u32, 1), 128;
                 s1, g.ring.ptr, g.conv.ptr, mix, g.ring2.ptr, s.ab.ptr, g.a_log.ptr, g.dt_bias.ptr, gb,
                 n as i32, d.c_dim as i32, d.kk as i32, d.nk as i32, d.dk as i32, d.nv as i32);
