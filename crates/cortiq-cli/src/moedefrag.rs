@@ -22,13 +22,13 @@ fn expert_parts(name: &str) -> Option<(usize, usize, &str)> {
     Some((li.parse().ok()?, e.parse().ok()?, rest))
 }
 
-/// "model.layers.L.mlp.expert_bias" (or Hy4-flash's
+/// "model.layers.L.mlp.expert_bias" (DeepSeek-V4.1's second one for image rows, or Hy4-flash's
 /// "model.layers.L.mlp.gate.e_score_correction_bias") → L (noaux_tc
 /// selection bias — one scalar per expert, sliced with the experts it scores).
 fn expert_bias_layer(name: &str) -> Option<usize> {
     let t = name.strip_prefix("model.layers.")?;
     let (li, t) = t.split_once('.')?;
-    (t == "mlp.expert_bias" || t == "mlp.gate.e_score_correction_bias").then(|| li.parse().ok())?
+    matches!(t, "mlp.expert_bias" | "mlp.expert_bias_vl" | "mlp.gate.e_score_correction_bias").then(|| li.parse().ok())?
 }
 
 /// "model.layers.L.mlp.gate.weight" → L.
