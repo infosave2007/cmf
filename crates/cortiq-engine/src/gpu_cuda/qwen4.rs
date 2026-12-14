@@ -37,6 +37,8 @@ use crate::qwen4_loop::{KvPolicy, LoopAdapter, Visit};
 const XR: usize = 16384;
 /// Experts of one sub-batch.
 const XB: usize = 64;
+/// Shared memory of `q4_qsa_uatt` (`QuSmem`): 64 rows of 256 halves and a stage's eight blocks with their memberships.
+const QSA_UATT_SMEM: usize = 64 * 256 * 2 + 64;
 /// Attention score scratch.
 const SBUF: usize = 512 << 20;
 /// Indexer score scratch (a part of the attention scratch).
@@ -83,11 +85,10 @@ macro_rules! qfuncs {
                 if let Ok(v) = std::env::var("CMF_QWEN_DEFS") {
                     defs.extend(v.split_whitespace().map(str::to_string));
                 }
-                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, qwen4_gdn.cu, qwen4_fp4.cu and qwen4_dflash.cu, in one file) from that file
-                // instead of the built-in one (kernel
-                // work without a rebuild; the launches must still match)
+                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, then its parts: _gdn, _qsa, _fp4 and _dflash, in one file) from that
+                // file instead of the built-in one (kernel work without a rebuild; the launches must still match)
                 let file = std::env::var("CMF_QWEN_CU_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok());
-                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_gdn.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu")));
+                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_gdn.cu"), include_str!("qwen4_qsa.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu")));
                 // the block-scaled `mma` of the FP4 tensor cores is no part of the plain Blackwell target, only of its
                 // own one (`compute_120a`); an NVRTC that does not know that target leaves the f16 form
                 let own = (arch_num(c) == 120 && prompt_fp4() > 0).then(|| {
@@ -111,7 +112,7 @@ macro_rules! qfuncs {
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_ctl, gdn_blk, gdn_out, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_half, qsa_uni, qsa_uatt, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
     df_tap, df_norm, df_norm4, df_conv, df_qk, df_ctx, df_attn, df_attn4, df_glu, df_walk,
 );
@@ -1319,6 +1320,13 @@ fn qsa_sparse_from() -> usize {
     })
 }
 
+/// A prompt chunk's queries past the index budget read the blocks they keep, eight queries a tile (`q4_qsa_uni`,
+/// `q4_qsa_uatt`: f16 tensor cores, compute capability 8.0 and later); `CMF_QWEN_QSA_UNION=0` keeps the dense pass.
+fn qsa_union() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_QSA_UNION").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// `CMF_QWEN_LAT_T=1`: the parts of a decode window's latent expert stage, timed with a wait after each.
 fn lat_t() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
@@ -1326,8 +1334,8 @@ fn lat_t() -> bool {
 }
 static LAT_T: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
-/// `CMF_QWEN_QSA_AB=1`: a decode window's attention by both passes, the visible keys and every key, with how
-/// far their outputs are apart on the log.
+/// `CMF_QWEN_QSA_AB=1`: the attention of a decode window, or of a prompt chunk's tiles, by both passes, the visible
+/// keys and every key, with how far their outputs are apart on the log.
 fn qsa_ab() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("CMF_QWEN_QSA_AB").is_ok_and(|v| v.trim() == "1"))
@@ -6891,12 +6899,27 @@ impl Core {
             go!(c, q.qsa_vis, (sp_rows as u32, 1), 256;
                 maskb.ptr, sp_list, sp_cnt, sp_rows as i32, mask_p0 as i32, mwords as i32, d.cr as i32, lmax as i32);
         }
+        // a prompt chunk's queries past the budget: the blocks eight of them keep together (`q4_qsa_uatt`), after the
+        // dense pass of those before. `sbuf` holds the context's keys and values in f16, then the tiles' lists
+        let n_un = n - t_act0.min(n);
+        let cells = (pos0 + n).next_multiple_of(4);
+        let half = cells * kv * 2;
+        let (tiles, tcap) = (n_un.div_ceil(8), (8 * (d.keep + 1)).min(cells / 4));
+        let union = qsa_union()
+            && sp_rows == 0
+            && n_un >= 64
+            && arch_num(c) >= 80
+            && (d.cr, d.groups, d.hd) == (4, 8, 256)
+            && cells <= a.cap
+            && 2 * half + tiles * (2 * tcap + 2) * 4 <= self.sbuf;
+        let ab_rows = union && qsa_ab();
+        let n_dense = if union && !ab_rows { t_act0 } else { n };
         // scores, softmax and values per key head and run of tokens
         let budget = self.sbuf / (4 * d.groups);
         let scale = 1.0 / (d.hd as f32).sqrt();
         for kh in 0..d.kvh {
             let mut t0 = 0usize;
-            while t0 < n {
+            while t0 < n_dense {
                 let p = pos0 + t0;
                 if sp_rows > 0 && p >= mask_p0 && p >= sp_from {
                     // every query of the run looks through the indexer: its visible keys alone
@@ -6964,7 +6987,7 @@ impl Core {
                     t0 += r;
                     continue;
                 }
-                let mut r = (n - t0).min(2048);
+                let mut r = (n_dense - t0).min(2048);
                 while r > 1 && r * (p + r) > budget {
                     r -= r.div_ceil(8);
                 }
@@ -6983,6 +7006,33 @@ impl Core {
                     c.gemm(false, false, d.hd, r * d.groups, l, 1.0, a.vals.ptr + (kh * d.hd * 4) as u64, kv, s.sbuf.ptr, l, 0.0, s.qo.ptr + qoff, d.hd, self.ga)
                 }?;
                 t0 += r;
+            }
+        }
+        if union {
+            let dense = if ab_rows { Some(self.grab(s.qo.ptr, d.kvh * n * d.groups * d.hd)?) } else { None };
+            let (k16, v16) = (s.sbuf.ptr, s.sbuf.ptr + half as u64);
+            let lists = v16 + half as u64;
+            go!(c, q.qsa_half, (blocks(cells * kv / 4), 2), 256; a.keys.ptr, a.vals.ptr, k16, v16, (cells * kv / 4) as u64);
+            go!(c, q.qsa_uni, (tiles as u32, 1), 256; maskb.ptr, lists, n_un as i32, mask_p0 as i32, mwords as i32, tcap as i32);
+            unsafe {
+                c.launch(q.qsa_uatt, (tiles as u32, d.kvh as u32), 256, QSA_UATT_SMEM,
+                    kargs!(s.qq.ptr, k16, v16, lists, s.qo.ptr, n_un as i32, n as i32, t_act0 as i32, tcap as i32, d.kvh as i32))
+            }?;
+            if let Some(dn) = dense {
+                let un = self.grab(s.qo.ptr, d.kvh * n * d.groups * d.hd)?;
+                let words: Vec<f32> = self.grab(lists, tiles * (2 * tcap + 2))?;
+                let kept: Vec<u32> = (0..tiles).map(|t| words[t * (2 * tcap + 2)].to_bits()).collect();
+                let (mut num, mut den) = (0f64, 0f64);
+                for (x, y) in un.iter().zip(&dn) {
+                    num += ((x - y) as f64).powi(2);
+                    den += (*y as f64).powi(2);
+                }
+                eprintln!(
+                    "qwen4 cuda: attention at {pos0} (+{n} rows, {n_un} in tiles): the kept blocks against every key, rel {:.2e}; blocks a tile {} on average, {} at most",
+                    (num / den.max(1e-30)).sqrt(),
+                    kept.iter().map(|&k| k as usize).sum::<usize>() / tiles,
+                    kept.iter().max().unwrap_or(&0)
+                );
             }
         }
         let direct = if small { a.o.mv() } else { None };
