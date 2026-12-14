@@ -126,6 +126,122 @@ pub fn dequant(bytes: &[u8], rows: usize, cols: usize, dst: &mut [f32]) {
     }
 }
 
+/// `round_ties_even` for `0 <= x < 2^22` as two additions, so that the encoder's inner loop stays free of calls
+/// (baseline x86-64 has no rounding instruction) and vectorizes on every target.
+#[inline(always)]
+fn round_small(x: f32) -> f32 {
+    const M: f32 = 12_582_912.0; // 1.5 * 2^23
+    (x + M) - M
+}
+
+/// The nearest E2M1 magnitude (0, 0.5, 1, 1.5, 2, 3, 4, 6; ties to the even code) of `a >= 0`, saturating at 6.
+#[inline(always)]
+fn nearest_e2m1(a: f32) -> f32 {
+    let a = a.min(6.0);
+    let lo = round_small(a * 2.0) * 0.5;
+    let mid = round_small(a);
+    let hi = round_small(a * 0.5) * 2.0;
+    if a < 2.0 {
+        lo
+    } else if a < 4.0 {
+        mid
+    } else {
+        hi
+    }
+}
+
+/// E2M1 code (bits 2..0) of a value [`nearest_e2m1`] returned.
+#[inline(always)]
+fn e2m1_index(m: f32) -> u8 {
+    // twice the magnitude: 0 1 2 3 4 6 8 12
+    const IDX: [u8; 13] = [0, 1, 2, 3, 4, 0, 5, 0, 6, 0, 0, 0, 7];
+    IDX[(m * 2.0) as usize]
+}
+
+/// Largest finite UE4M3 scale (byte 0x7E).
+pub const UE4M3_MAX: f32 = 448.0;
+
+/// The tensor factor [`quantize`] uses for a matrix whose largest magnitude is `amax`: the largest element takes
+/// the code 6 under the largest scale. 1.0 for an all-zero matrix.
+pub fn global_for(amax: f32) -> f32 {
+    let g = amax / (6.0 * UE4M3_MAX);
+    if g > 0.0 { g } else { 1.0 }
+}
+
+/// Encode one 16-element group under the tensor factor whose inverse is `inv_global`: the UE4M3 scale with the
+/// least squared error among those from half to four times `amax / 6` (three octaves, 24 codes; the smallest one
+/// on a tie), then the nearest E2M1 codes. Zero encodes as code 0, never as -0.
+pub fn encode_group(group: &[f32; GROUP], inv_global: f32) -> ([u8; GROUP_BYTES], u8) {
+    let mut codes = [0u8; GROUP_BYTES];
+    let mut a = [0f32; GROUP];
+    let mut amax = 0f32;
+    for (d, &v) in a.iter_mut().zip(group) {
+        *d = v.abs() * inv_global;
+        amax = amax.max(*d);
+    }
+    if amax == 0.0 {
+        return (codes, 0);
+    }
+    let t = amax / 6.0;
+    // the codes are monotonic: 0x01..=0x7E
+    let first = (1u8..0x7E).find(|&c| UE4M3[c as usize] >= 0.5 * t).unwrap_or(0x7E);
+    let (mut best, mut best_err) = (first, f32::INFINITY);
+    for c in first..=0x7E {
+        let s = UE4M3[c as usize];
+        if c > first && s > 4.0 * t {
+            break;
+        }
+        let inv = 1.0 / s;
+        let mut e = [0f32; GROUP];
+        for (e, &x) in e.iter_mut().zip(&a) {
+            let d = x - nearest_e2m1(x * inv) * s;
+            *e = d * d;
+        }
+        let err: f32 = e.iter().sum();
+        if err < best_err {
+            (best, best_err) = (c, err);
+        }
+    }
+    let inv = 1.0 / UE4M3[best as usize];
+    for (j, (&x, &v)) in a.iter().zip(group).enumerate() {
+        let m = e2m1_index(nearest_e2m1(x * inv));
+        let code = if m != 0 && v < 0.0 { m | 8 } else { m };
+        codes[j / 2] |= if j % 2 == 0 { code } else { code << 4 };
+    }
+    (codes, best)
+}
+
+/// Quantize a row-major `[rows, cols]` f32 matrix into the `nvfp4` payload: the tensor factor of [`global_for`]
+/// and [`encode_group`] for every 16 elements of a row. `cols % 16 == 0`; a value that is not finite is refused.
+pub fn quantize(vals: &[f32], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+    let n = nbytes(rows, cols).ok_or_else(|| format!("nvfp4: [{rows}, {cols}] is not a shape of the format"))?;
+    if vals.len() != rows * cols {
+        return Err(format!("nvfp4: {} values for [{rows}, {cols}]", vals.len()));
+    }
+    let mut amax = 0f32;
+    for &v in vals {
+        if !v.is_finite() {
+            return Err("nvfp4: a weight is not finite".into());
+        }
+        amax = amax.max(v.abs());
+    }
+    let g = global_for(amax);
+    let inv = 1.0 / g;
+    if !inv.is_finite() {
+        return Err(format!("nvfp4: weights up to {amax:e} are below the format's range"));
+    }
+    let mut out = vec![0u8; n];
+    let (codes, rest) = out.split_at_mut(scale_offset(rows, cols));
+    let (scales, tail) = rest.split_at_mut(rows * cols / GROUP);
+    for ((v, c), s) in vals.as_chunks::<GROUP>().0.iter().zip(codes.chunks_exact_mut(GROUP_BYTES)).zip(scales) {
+        let (cb, sb) = encode_group(v, inv);
+        c.copy_from_slice(&cb);
+        *s = sb;
+    }
+    tail.copy_from_slice(&g.to_le_bytes());
+    Ok(out)
+}
+
 /// Lossless re-pack of a row-major ggml `block_nvfp4` matrix (`rows` rows of
 /// `cols / 64` blocks, each `{u8 d[4]; u8 qs[32]}`; sub-block `s` keeps its
 /// element `j` in the low nibble of `qs[8s + j]` and element `j + 8` in the
@@ -205,6 +321,93 @@ mod tests {
             assert_eq!(UE4M3[x], want, "byte {x:#x}");
             assert_eq!(UE4M3_HALF[x], want * 0.5, "byte {x:#x}");
         }
+    }
+
+    fn noise(n: usize, seed: u64) -> Vec<f32> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                let mut s = 0f32;
+                for _ in 0..4 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    s += (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+                }
+                s * 0.02
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rounding_takes_the_nearest_level_and_the_even_code_on_a_tie() {
+        let grid: Vec<f32> = E2M1_LUT[..8].to_vec();
+        for i in 0..=8000 {
+            let a = i as f32 * 0.001;
+            let got = nearest_e2m1(a);
+            let best = grid.iter().map(|g| (g - a).abs()).fold(f32::INFINITY, f32::min);
+            assert!(((got - a).abs() - best).abs() < 1e-6, "{a}: {got}");
+            assert_eq!(E2M1_LUT[e2m1_index(got) as usize], got);
+        }
+        for (a, want) in [(0.25, 0.0), (0.75, 1.0), (1.25, 1.0), (1.75, 2.0), (2.5, 2.0), (3.5, 4.0), (5.0, 4.0), (9.0, 6.0)] {
+            assert_eq!(nearest_e2m1(a), want, "{a}");
+        }
+    }
+
+    #[test]
+    fn quantize_finds_the_best_scale_of_every_group() {
+        let (rows, cols) = (3usize, 64usize);
+        let vals = noise(rows * cols, 0x1234_5678_9abc);
+        let p = quantize(&vals, rows, cols).unwrap();
+        assert_eq!(p.len(), nbytes(rows, cols).unwrap());
+        let (codes, scales, g) = planes(&p, rows, cols);
+        let amax = vals.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert_eq!(g, global_for(amax));
+        let mut d = vec![0f32; rows * cols];
+        dequant(&p, rows, cols, &mut d);
+        for k in 0..rows * cols / GROUP {
+            let v = &vals[k * GROUP..(k + 1) * GROUP];
+            let err: f64 = v.iter().zip(&d[k * GROUP..]).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+            // every scale byte, not only the searched range
+            let mut best = f64::INFINITY;
+            for &s in &UE4M3[1..0x7F] {
+                let e: f64 = v
+                    .iter()
+                    .map(|&x| ((x.abs() - nearest_e2m1(x.abs() / g / s) * s * g) as f64).powi(2))
+                    .sum();
+                best = best.min(e);
+            }
+            assert!(err <= best * 1.0001 + 1e-18, "group {k}: {err:e} against {best:e}");
+            assert!(scales[k] > 0 && scales[k] < 0x7F);
+            assert!(codes[k * GROUP_BYTES..(k + 1) * GROUP_BYTES].iter().all(|b| b & 0x0F != 8 && b >> 4 != 8));
+        }
+        let (num, den) = vals.iter().zip(&d).fold((0f64, 0f64), |(n, q), (a, b)| (n + ((a - b) as f64).powi(2), q + (*a as f64).powi(2)));
+        assert!((num / den).sqrt() < 0.1, "relative error {}", (num / den).sqrt());
+    }
+
+    #[test]
+    fn quantize_keeps_values_that_are_on_the_grid_and_refuses_the_rest() {
+        // one group a scale: 6 is present, so the scale is the exact one
+        let mut v = vec![0f32; 32];
+        for (i, x) in v.iter_mut().enumerate().take(16) {
+            *x = E2M1_LUT[i] * 448.0;
+        }
+        for (i, x) in v[16..].iter_mut().enumerate() {
+            *x = E2M1_LUT[(i + 5) % 16] * 0.75;
+        }
+        let p = quantize(&v, 1, 32).unwrap();
+        let mut d = vec![0f32; 32];
+        dequant(&p, 1, 32, &mut d);
+        for (a, b) in v.iter().zip(&d) {
+            assert_eq!(a, b);
+        }
+        let z = quantize(&[0f32; 16], 1, 16).unwrap();
+        assert_eq!(global(&z, 1, 16), 1.0);
+        assert!(z[..9].iter().all(|&b| b == 0));
+        assert!(quantize(&[0f32; 24], 1, 24).is_err());
+        let mut bad = [0f32; 16];
+        bad[3] = f32::NAN;
+        assert!(quantize(&bad, 1, 16).is_err());
     }
 
     #[test]

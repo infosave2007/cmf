@@ -1115,8 +1115,9 @@ fn func(module: cs::CUmodule, name: &str) -> Res<cs::CUfunction> {
     Ok(f)
 }
 
-/// Programmatic dependent launch (`CMF_QWEN_PDL=1`): the kernels of the qwen4 module (each starts with
-/// `griddepcontrol.wait`) are launched so that one may begin to schedule while its predecessor drains.
+/// Programmatic dependent launch (`CMF_QWEN_PDL`): the kernels of the qwen4 module (each has a
+/// `griddepcontrol.wait` before it reads what its predecessor wrote) are launched so that one may begin while its
+/// predecessor drains.
 static PDL_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `CMF_QWEN_NOP=1` (a measurement): an empty kernel after every qwen4 launch, to see what a launch costs.
 static NOP_F: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1191,11 +1192,16 @@ pub(crate) fn kt_stop_as(label: &str) {
     let names = KT_NAMES.lock().unwrap();
     let mut by: HashMap<String, (usize, f64)> = HashMap::new();
     let (mut total, mut n) = (0f64, 0usize);
+    // `CMF_KT_ORDER=<n>`: the first n launches one by one, in their order
+    let order = std::env::var("CMF_KT_ORDER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
     for KtEvent(f, a, b) in events {
         let ms = unsafe { cu::event::elapsed(a, b) }.unwrap_or(0.0) as f64;
         let (fp, gx) = (f & ((1usize << 48) - 1), f >> 48);
         let name = names.as_ref().and_then(|m| m.get(&fp)).cloned().unwrap_or_else(|| format!("{fp:x}"));
         let name = if gx > 0 { format!("{name}@{gx}") } else { name };
+        if n < order {
+            eprintln!("{label}: launch {n:<4} {name:<24} {:7.1} us", ms * 1e3);
+        }
         let e = by.entry(name).or_insert((0, 0.0));
         e.0 += 1;
         e.1 += ms;
@@ -1915,6 +1921,39 @@ impl Ctx {
     /// A and B are f32, or f16 under `Gemm::Half`, bf16 under `Gemm::Bf16`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn gemm(
+        &self,
+        ta: bool,
+        tb: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: u64,
+        lda: usize,
+        b: u64,
+        ldb: usize,
+        beta: f32,
+        cptr: u64,
+        ldc: usize,
+        mode: Gemm,
+    ) -> Res<()> {
+        if !KT_ON.load(Ordering::Relaxed) {
+            return unsafe { self.gemm_run(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, cptr, ldc, mode) };
+        }
+        // a timed GEMM is a row of its own in the table, by its shape
+        let key = (m & 0x3fff) | (k & 0x3fff) << 14 | (n & 0xffff) << 28;
+        KT_NAMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, format!("gemm {m}x{n}x{k}"));
+        let start = cu::event::create(cs::CUevent_flags::CU_EVENT_DEFAULT).map_err(derr)?;
+        unsafe { cu::event::record(start, self.stream) }.map_err(derr)?;
+        let r = unsafe { self.gemm_run(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, cptr, ldc, mode) };
+        let end = cu::event::create(cs::CUevent_flags::CU_EVENT_DEFAULT).map_err(derr)?;
+        unsafe { cu::event::record(end, self.stream) }.map_err(derr)?;
+        KT_EVENTS.lock().unwrap().push(KtEvent(key, start, end));
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemm_run(
         &self,
         ta: bool,
         tb: bool,

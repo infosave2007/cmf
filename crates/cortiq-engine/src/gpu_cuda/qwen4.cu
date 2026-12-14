@@ -422,7 +422,6 @@ extern "C" __global__ void q4_gdn_gb(const float* __restrict__ ab, const float* 
     gb[t * 2 * nv + h] = (float)EXP64(-EXP64((acc64)a_log[h]) * sp);
     gb[t * 2 * nv + nv + h] = (float)(D64(1.0) / (D64(1.0) + EXP64(-(acc64)ab[t * 2 * nv + nv + h])));
 }
-#if Q4_V100
 
 // Fused decode GDN pre-scan (conv+silu + ring history + q/k L2 norm + gb):
 // replaces q4_gdn_conv + q4_hist + q4_gdn_prep + q4_gdn_gb when !F64OPS, n <= 8, c_dim % 128 == 0, dk == 128, nv <= 128.
@@ -470,7 +469,6 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdn_pre(
         gb[(u64)t * 2 * nv + nv + tid] = 1.0f / (1.0f + expf(-ab[(u64)t * 2 * nv + nv + tid]));
     }
 }
-#endif
 
 __device__ __forceinline__ float wsum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -2271,6 +2269,18 @@ extern "C" __global__ void q4_h16_f32(const uint4* __restrict__ src, float* __re
     d[224] = h2f((u16)(w.w >> 16));
 }
 
+// The 16 int8 codes of a word (low byte first) as floats, exact and without I2F (a quarter-rate instruction): each
+// byte with its sign bit flipped goes under the exponent of 2^23, and 2^23 + 128 comes off. For the q8 matvecs and HC_Q8.
+__device__ __forceinline__ void q8_dec16(const uint4 w, float* wf) {
+    const u32 v[4] = {w.x ^ 0x80808080u, w.y ^ 0x80808080u, w.z ^ 0x80808080u, w.w ^ 0x80808080u};
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+            wf[4 * j + k] = __int_as_float((int)__byte_perm(v[j], 0x4B000000u, 0x7440u + (u32)k)) - 8388736.0f;
+    }
+}
+
 #if Q4_V100
 // Up to five matvecs of one input over NB rows: y_j [NB][rows_j] = W_j x.
 // x [NB] rows `xstride` apart, `cols` wide. Kind 7 = q8_2f (int8 body, row
@@ -2584,6 +2594,100 @@ __device__ __forceinline__ void mvb_t(MvJob j0, MvJob j1, MvJob j2, MvJob j3, Mv
     }
 }
 #else
+#if MV_CONTIG
+// Kind 7 of `mvb_t` over rows of up to MV_CMAX columns. A lane's 16 inputs lie side by side (stride MV_CS floats, a phase
+// of 128-bit loads on distinct banks): four vector loads a word and row instead of sixteen scalar ones with an address
+// multiply each. The weights of a warp's first row are asked for before the wait for the kernels before this one (they
+// depend on none of them), and those of its next row before the current one is summed, so the latency of a read is
+// waited out once and not once a row. A row's sum is in the order of its words, as before.
+template <int NB>
+__device__ __forceinline__ void mvb_contig(const MvJob& jb, int row0, int row1, const float* __restrict__ x, int xstride, int cols)
+{
+    extern __shared__ float sh[];
+    const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5, NW = T >> 5;
+    const int nch = cols >> 4, XS = nch * MV_CS, c4 = cols >> 2;
+    const float* col = (const float*)jb.aux1;
+    const float* rs = (const float*)jb.aux0;
+    float* y = (float*)jb.y;
+    // a lane's words of a row: MV_CMAX / 16 / 32 at the most
+    constexpr int AH = MV_CMAX >> 9;
+    uint4 w[AH], wn[AH];
+    float sc = 0.0f, scn = 0.0f;
+    auto ask = [&](uint4* to, float& s, int r) {
+        const uint4* W = (const uint4*)(jb.w + (size_t)r * cols);
+#pragma unroll
+        for (int j = 0; j < AH; j++) {
+            const int c = lane + 32 * j;
+            if (c < nch) to[j] = W[c];
+        }
+        s = rs[r];
+    };
+    int r = row0 + warp;
+    if (r < row1) ask(w, sc, r);
+    PDL_PRO();
+    for (int m0 = tid; m0 < c4; m0 += T * MV_SG) {
+        float4 cv[MV_SG], xv[MV_SG][NB];
+#pragma unroll
+        for (int k = 0; k < MV_SG; k++) {
+            const int m = m0 + k * T;
+            if (m < c4) {
+                cv[k] = ((const float4*)col)[m];
+#pragma unroll
+                for (int b = 0; b < NB; b++) xv[k][b] = ((const float4*)(x + (size_t)b * xstride))[m];
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < MV_SG; k++) {
+            const int m = m0 + k * T;
+            if (m < c4) {
+                const int c = m >> 2, q = (m & 3) * 4;
+#pragma unroll
+                for (int b = 0; b < NB; b++)
+                    *(float4*)(sh + b * XS + c * MV_CS + q) =
+                        make_float4(xv[k][b].x * cv[k].x, xv[k][b].y * cv[k].y, xv[k][b].z * cv[k].z, xv[k][b].w * cv[k].w);
+            }
+        }
+    }
+    __syncthreads();
+    while (r < row1) {
+        const int rn = r + NW;
+        if (rn < row1) ask(wn, scn, rn);
+        float acc[NB];
+        for (int b = 0; b < NB; b++) acc[b] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < AH; j++) {
+            const int c = lane + 32 * j;
+            if (c < nch) {
+                float wf[16];
+                q8_dec16(w[j], wf);
+                for (int b = 0; b < NB; b++) {
+                    const float4* p = (const float4*)(sh + b * XS + c * MV_CS);
+                    float a = 0.0f;
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const float4 v = p[q];
+                        a += wf[4 * q] * v.x;
+                        a += wf[4 * q + 1] * v.y;
+                        a += wf[4 * q + 2] * v.z;
+                        a += wf[4 * q + 3] * v.w;
+                    }
+                    acc[b] += a;
+                }
+            }
+        }
+        for (int b = 0; b < NB; b++) {
+            float a = acc[b];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) y[(size_t)b * jb.rows + r] = a * sc;
+        }
+#pragma unroll
+        for (int j = 0; j < AH; j++) w[j] = wn[j];
+        sc = scn;
+        r = rn;
+    }
+}
+#endif
+
 // Up to five matvecs of one input over NB rows: y_j [NB][rows_j] = W_j x.
 // x [NB] rows `xstride` apart, `cols` wide. Kind 7 = q8_2f (int8 body, row
 // scale aux0, column field aux1), kind 4 = f32, kind 16 = an f16 plane in lane
@@ -2606,6 +2710,12 @@ __device__ __forceinline__ void mvb_t(MvJob j0, MvJob j1, MvJob j2, MvJob j3, Mv
     const int row0 = (bx - jb.blk0) * jb.rpb;
     const int row1 = min(row0 + jb.rpb, jb.rows);
     float* y = (float*)jb.y;
+#if MV_CONTIG
+    if (!Q && jb.kind == 7 && cols <= MV_CMAX && ((cols | xstride) & 3) == 0 && (((size_t)x | (size_t)jb.aux1) & 15) == 0) {
+        mvb_contig<NB>(jb, row0, row1, x, xstride, cols);
+        return;
+    }
+#endif
     PDL_PRO();
     if (T4 && jb.kind == 13) {
         mvb_q4t<NB>(jb, row0, row1, x, xstride, cols);
@@ -2671,88 +2781,6 @@ __device__ __forceinline__ void mvb_t(MvJob j0, MvJob j1, MvJob j2, MvJob j3, Mv
         }
         return;
     }
-#if MV_CONTIG
-    if (jb.kind == 7 && cols <= MV_CMAX && ((cols | xstride) & 3) == 0 && (((size_t)x | (size_t)jb.aux1) & 15) == 0) {
-        // a lane's 16 inputs side by side (stride MV_CS floats, a phase of 128-bit loads on distinct banks): four
-        // vector loads a word and row instead of sixteen scalar ones with an address multiply each
-        const int nch = cols >> 4, XS = nch * MV_CS;
-        const float* col = (const float*)jb.aux1;
-        const float* rs = (const float*)jb.aux0;
-        const int c4 = cols >> 2;
-        for (int m0 = tid; m0 < c4; m0 += T * MV_SG) {
-            float4 cv[MV_SG], xv[MV_SG][NB];
-#pragma unroll
-            for (int k = 0; k < MV_SG; k++) {
-                const int m = m0 + k * T;
-                if (m < c4) {
-                    cv[k] = ((const float4*)col)[m];
-#pragma unroll
-                    for (int b = 0; b < NB; b++) xv[k][b] = ((const float4*)(x + (size_t)b * xstride))[m];
-                }
-            }
-#pragma unroll
-            for (int k = 0; k < MV_SG; k++) {
-                const int m = m0 + k * T;
-                if (m < c4) {
-                    const int c = m >> 2, q = (m & 3) * 4;
-#pragma unroll
-                    for (int b = 0; b < NB; b++)
-                        *(float4*)(sh + b * XS + c * MV_CS + q) =
-                            make_float4(xv[k][b].x * cv[k].x, xv[k][b].y * cv[k].y, xv[k][b].z * cv[k].z, xv[k][b].w * cv[k].w);
-                }
-            }
-        }
-        __syncthreads();
-        for (int r = row0 + warp; r < row1; r += NW) {
-            const uint4* W = (const uint4*)(jb.w + (size_t)r * cols);
-            float acc[NB];
-            for (int b = 0; b < NB; b++) acc[b] = 0.0f;
-            for (int c0 = lane; c0 < nch; c0 += 32 * MV_AH) {
-                uint4 w[MV_AH];
-#pragma unroll
-                for (int j = 0; j < MV_AH; j++) {
-                    const int c = c0 + 32 * j;
-                    if (c < nch) w[j] = W[c];
-                }
-#pragma unroll
-                for (int j = 0; j < MV_AH; j++) {
-                    const int c = c0 + 32 * j;
-                    if (c < nch) {
-                        float wf[16];
-                        wf[0] = (float)((int)(w[j].x << 24) >> 24);  wf[1] = (float)((int)(w[j].x << 16) >> 24);
-                        wf[2] = (float)((int)(w[j].x << 8) >> 24);   wf[3] = (float)((int)w[j].x >> 24);
-                        wf[4] = (float)((int)(w[j].y << 24) >> 24);  wf[5] = (float)((int)(w[j].y << 16) >> 24);
-                        wf[6] = (float)((int)(w[j].y << 8) >> 24);   wf[7] = (float)((int)w[j].y >> 24);
-                        wf[8] = (float)((int)(w[j].z << 24) >> 24);  wf[9] = (float)((int)(w[j].z << 16) >> 24);
-                        wf[10] = (float)((int)(w[j].z << 8) >> 24);  wf[11] = (float)((int)w[j].z >> 24);
-                        wf[12] = (float)((int)(w[j].w << 24) >> 24); wf[13] = (float)((int)(w[j].w << 16) >> 24);
-                        wf[14] = (float)((int)(w[j].w << 8) >> 24);  wf[15] = (float)((int)w[j].w >> 24);
-                        for (int b = 0; b < NB; b++) {
-                            const float4* p = (const float4*)(sh + b * XS + c * MV_CS);
-                            float a = 0.0f;
-#pragma unroll
-                            for (int q = 0; q < 4; q++) {
-                                const float4 v = p[q];
-                                a += wf[4 * q] * v.x;
-                                a += wf[4 * q + 1] * v.y;
-                                a += wf[4 * q + 2] * v.z;
-                                a += wf[4 * q + 3] * v.w;
-                            }
-                            acc[b] += a;
-                        }
-                    }
-                }
-            }
-            const float sc = rs[r];
-            for (int b = 0; b < NB; b++) {
-                float a = acc[b];
-                for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-                if (lane == 0) y[(size_t)b * jb.rows + r] = a * sc;
-            }
-        }
-        return;
-    }
-#endif
     if (jb.kind == 7) {
         const int nch = cols >> 4, CP = nch | 1, XS = 16 * CP;
         const float* col = (const float*)jb.aux1;
@@ -3522,18 +3550,7 @@ Q4_SMALL(1) Q4_SMALL(2) Q4_SMALL(3) Q4_SMALL(4) Q4_SMALL(5) Q4_SMALL(6) Q4_SMALL
 #define HC_Q8 0
 #endif
 #if HC_Q8
-// The 16 int8 codes of a word (low byte first) as floats, exact and without I2F (a quarter-rate instruction): each
-// byte with its sign bit flipped goes under the exponent of 2^23, and 2^23 + 128 comes off.
-__device__ __forceinline__ void q8_dec16(const uint4 w, float* wf) {
-    const u32 v[4] = {w.x ^ 0x80808080u, w.y ^ 0x80808080u, w.z ^ 0x80808080u, w.w ^ 0x80808080u};
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-#pragma unroll
-        for (int k = 0; k < 4; k++)
-            wf[4 * j + k] = __int_as_float((int)__byte_perm(v[j], 0x4B000000u, 0x7440u + (u32)k)) - 8388736.0f;
-    }
-}
-// Its dot with staged values `st` apart.
+// The dot of `q8_dec16` values with staged ones, `st` apart.
 __device__ __forceinline__ float q8_acc(const float* wf, const float* p, int st) {
     float a = 0.0f;
 #pragma unroll
@@ -4291,6 +4308,29 @@ extern "C" __global__ void q4_exp_gu(const u32* __restrict__ units, const float*
     float* gs = xs + cnt * XS;      // [cnt][gpr]
     float* lad = gs + cnt * gpr;    // [2][rb][32]
     const int r0 = blockIdx.x * rb;
+    // the words of this warp's rows in one sequence: row q, word it; the first round is asked for before the staging
+    const int nit = (gpr + 31) >> 5;
+    const int nz = warp < rb ? ((rb - warp + NW - 1) / NW) * nit : 0;
+    const u8* mg = (const u8*)pg;
+    const u8* mu = (const u8*)pu;
+    uint4 wg[Q4_GW], wu[Q4_GW];
+    int cg[Q4_GW], cu[Q4_GW];
+    auto ask = [&](int z0) {
+#pragma unroll
+        for (int k = 0; k < Q4_GW; k++) {
+            const int z = z0 + k;
+            if (z < nz) {
+                const int q = z / nit, g = lane + 32 * (z - q * nit), r = r0 + warp + q * NW;
+                if (r < inter && g < gpr && !EXP_NOW) {
+                    wg[k] = ((const uint4*)(mg + (u64)r * gpr * 16))[g];
+                    wu[k] = ((const uint4*)(mu + (u64)r * gpr * 16))[g];
+                    cg[k] = q4_code(mg + codes_off + (u64)r * stride, g, stride);
+                    cu[k] = q4_code(mu + codes_off + (u64)r * stride, g, stride);
+                }
+            }
+        }
+    };
+    ask(0);
 #if EXP_DP4A
     stage_q8((int*)xs, folded, hid, un + 2, 0, cnt, tid, T);
 #elif !defined(EXP_NOSTAGE)
@@ -4315,44 +4355,27 @@ extern "C" __global__ void q4_exp_gu(const u32* __restrict__ units, const float*
     }
 #endif
     __syncthreads();
-    // the words of this warp's rows in one sequence: row q, word it
-    const int nit = (gpr + 31) >> 5;
-    const int nz = warp < rb ? ((rb - warp + NW - 1) / NW) * nit : 0;
-    const u8* mg = (const u8*)pg;
-    const u8* mu = (const u8*)pu;
     float ag[Q4_UR], au[Q4_UR];
     for (int j = 0; j < Q4_UR; j++) { ag[j] = 0.0f; au[j] = 0.0f; }
     for (int z0 = 0; z0 < nz; z0 += Q4_GW) {
-        uint4 wg[Q4_GW], wu[Q4_GW];
-        float lg[Q4_GW], lu[Q4_GW];
-        for (int k = 0; k < Q4_GW; k++) {
-            const int z = z0 + k;
-            if (z < nz) {
-                const int q = z / nit, g = lane + 32 * (z - q * nit), i = warp + q * NW, r = r0 + i;
-                if (r < inter && g < gpr && !EXP_NOW) {
-                    wg[k] = ((const uint4*)(mg + (u64)r * gpr * 16))[g];
-                    wu[k] = ((const uint4*)(mu + (u64)r * gpr * 16))[g];
-                    lg[k] = lad[i * 32 + q4_code(mg + codes_off + (u64)r * stride, g, stride)];
-                    lu[k] = lad[(rb + i) * 32 + q4_code(mu + codes_off + (u64)r * stride, g, stride)];
-                }
-            }
-        }
+        if (z0 > 0) ask(z0);
         for (int k = 0; k < Q4_GW; k++) {
             const int z = z0 + k;
             if (z >= nz) break;
             const int q = z / nit, it = z - q * nit, g = lane + 32 * it, i = warp + q * NW, r = r0 + i;
             if (r >= inter) break;
             if (g < gpr) {
+                const float lg = lad[i * 32 + cg[k]], lu = lad[(rb + i) * 32 + cu[k]];
                 for (int j = 0; j < cnt; j++) {
 #if EXP_DP4A
                     const int* qg = (const int*)xs + ((u64)j * gpr + g) * XQ_G;
-                    ag[j] += q4_group_q8(wg[k], lg[k], qg);
-                    au[j] += q4_group_q8(wu[k], lu[k], qg);
+                    ag[j] += q4_group_q8(wg[k], lg, qg);
+                    au[j] += q4_group_q8(wu[k], lu, qg);
 #else
                     const float* p = xs + j * XS + g;
                     const float gsum = gs[j * gpr + g];
-                    ag[j] += q4_group(wg[k], lg[k], p, GP, gsum);
-                    au[j] += q4_group(wu[k], lu[k], p, GP, gsum);
+                    ag[j] += q4_group(wg[k], lg, p, GP, gsum);
+                    au[j] += q4_group(wu[k], lu, p, GP, gsum);
 #endif
                 }
             }
@@ -4598,13 +4621,13 @@ extern "C" __global__ void q4_exp_d(const u32* __restrict__ units, const float* 
 // has GPL words in flight. `rb` rows a block (a multiple of 8 * warps for full use).
 extern "C" __global__ void q4_exp_d4(const u32* __restrict__ units, const float* __restrict__ act,
                                      float* __restrict__ part, int inter, int hid, int rb, unsigned long long sgu)
-{ PDL_PRO();
+{
     extern __shared__ float sh[];
     const int tid = threadIdx.x, T = blockDim.x;
     const int lane = tid & 31, warp = tid >> 5, NW = T >> 5;
     const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
     const u64 slot = (u64)un[0] | ((u64)un[1] << 32);
-    if (!slot) return;
+    if (!slot) { PDL_PRO(); return; }
     int cnt = 0;
     while (cnt < Q4_UR && (int)un[2 + cnt] >= 0) cnt++;
     const int gpr = inter >> 5, stride = (gpr * 5 + 7) / 8;
@@ -4614,28 +4637,40 @@ extern "C" __global__ void q4_exp_d4(const u32* __restrict__ units, const float*
     const u8* mat = (const u8*)pd;
     int* xq = (int*)sh;                                  // [cnt][gpr][XQ_G]
     float* lad = sh + Q4_UR * gpr * XQ_G;                // [rb][32]
-    const int r0 = blockIdx.x * rb;
+    const int r0 = blockIdx.x * rb, rr = lane >> 2, sub = lane & 3, GPL = (gpr + 3) >> 2;
+    uint4 w[8];
+    int cd[8];
+    auto ask = [&](int r) {
+        const u8* codes = mat + codes_off + (u64)r * stride;
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            const int g = sub * GPL + q;
+            if (q < GPL && g < gpr) {
+                w[q] = ((const uint4*)(mat + (u64)r * gpr * 16))[g];
+                cd[q] = q4_code(codes, g, stride);
+            }
+        }
+    };
+    // the units are older than the kernel before this one (gate and up): the first rows' weights and the rungs'
+    // parameters are read before the wait for its output
+    if (warp * 8 + rr < rb && r0 + warp * 8 + rr < hid) ask(r0 + warp * 8 + rr);
+    u16 lp[2] = {0, 0};
+    const bool lin = tid < rb && r0 + tid < hid;
+    if (lin) {
+        const u16* pp = (const u16*)(mat + params_off + (u64)(r0 + tid) * 4);
+        lp[0] = pp[0];
+        lp[1] = pp[1];
+    }
+    PDL_PRO();
     stage_q8(xq, act, inter, nullptr, (u64)blockIdx.y * Q4_UR, cnt, tid, T);
-    for (int i = tid; i < rb; i += T)
+    if (lin) q4_ladder(lp, lad + tid * 32);
+    for (int i = tid + T; i < rb; i += T)
         if (r0 + i < hid) q4_ladder((const u16*)(mat + params_off + (u64)(r0 + i) * 4), lad + i * 32);
     __syncthreads();
-    const int rr = lane >> 2, sub = lane & 3, GPL = (gpr + 3) >> 2;
     for (int base = warp * 8; base < rb; base += NW * 8) {
         const int i = base + rr, r = r0 + i;
         const bool ok = i < rb && r < hid;
-        uint4 w[8];
-        float lc[8];
-        if (ok) {
-            const u8* codes = mat + codes_off + (u64)r * stride;
-#pragma unroll
-            for (int q = 0; q < 8; q++) {
-                const int g = sub * GPL + q;
-                if (q < GPL && g < gpr) {
-                    w[q] = ((const uint4*)(mat + (u64)r * gpr * 16))[g];
-                    lc[q] = lad[i * 32 + q4_code(codes, g, stride)];
-                }
-            }
-        }
+        if (ok && base != warp * 8) ask(r);
         float acc[Q4_UR];
         for (int j = 0; j < Q4_UR; j++) acc[j] = 0.0f;
         if (ok) {
@@ -4643,7 +4678,7 @@ extern "C" __global__ void q4_exp_d4(const u32* __restrict__ units, const float*
             for (int q = 0; q < 8; q++) {
                 const int g = sub * GPL + q;
                 if (q < GPL && g < gpr)
-                    for (int j = 0; j < cnt; j++) acc[j] += q4_group_q8(w[q], lc[q], xq + ((u64)j * gpr + g) * XQ_G);
+                    for (int j = 0; j < cnt; j++) acc[j] += q4_group_q8(w[q], lad[i * 32 + cd[q]], xq + ((u64)j * gpr + g) * XQ_G);
             }
         }
         for (int j = 0; j < cnt; j++) {
@@ -4662,11 +4697,37 @@ extern "C" __global__ void q4_exp_d4(const u32* __restrict__ units, const float*
 extern "C" __global__ void q4_exp_sum(const int* __restrict__ ref, const float* __restrict__ part,
                                       const float* __restrict__ wts, const float* __restrict__ logits,
                                       float* __restrict__ blk, int n, int K, int topk, int hid, int R, int gcol)
-{ PDL_PRO();
+{
     const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (u64)n * hid) return;
     const u64 t = i / hid, r = i - t * hid;
+    const bool in = i < (u64)n * hid;
     float a = 0.0f;
+    if (K <= 12) {
+        // the route, its units and the router's logits are older than the kernel before this one (the down products):
+        // read before the wait for it; then every place's value at once
+        int p[12];
+        float w[12], v[12];
+#pragma unroll
+        for (int k = 0; k < 12; k++) {
+            p[k] = -1;
+            if (in && k < K) {
+                p[k] = ref[t * K + k];
+                w[k] = k < topk ? wts[t * topk + k] : (gcol < 0 ? 1.0f : sigm(logits[t * R + gcol]));
+            }
+        }
+        PDL_PRO();
+        if (!in) return;
+#pragma unroll
+        for (int k = 0; k < 12; k++)
+            if (p[k] >= 0) v[k] = part[(u64)p[k] * hid + r];
+#pragma unroll
+        for (int k = 0; k < 12; k++)
+            if (p[k] >= 0) a += w[k] * v[k];
+        blk[i] = a;
+        return;
+    }
+    PDL_PRO();
+    if (!in) return;
     for (int k = 0; k < K; k++) {
         const int p = ref[t * K + k];
         if (p < 0) continue;
@@ -7455,6 +7516,5 @@ extern "C" __global__ void q4_lat_put(const void* __restrict__ D, const int* __r
 
 #if !Q4_V100
 // the kernels only the V100 build carries: empty here (the host launches them on that card only)
-extern "C" __global__ void q4_gdn_pre() {}
 extern "C" __global__ void q4_lat_mv2i() {}
 #endif

@@ -1725,7 +1725,8 @@ pub(crate) fn quant_type_for(quant: Quant) -> QuantType {
         | Quant::Q2TiledP
         | Quant::Q2TiledPAffine
         | Quant::Mxfp4
-        | Quant::Fp4 => QuantType::Q4Block,
+        | Quant::Fp4
+        | Quant::Nvfp4 => QuantType::Q4Block,
         Quant::Q1 | Quant::Q1p | Quant::Q1s | Quant::Q1t => QuantType::Vbit,
     }
 }
@@ -2710,7 +2711,8 @@ pub fn run_import_gguf(
         | Quant::Q2TiledP
         | Quant::Q2TiledPAffine
         | Quant::Mxfp4
-        | Quant::Fp4 => QuantType::Q4Block,
+        | Quant::Fp4
+        | Quant::Nvfp4 => QuantType::Q4Block,
         Quant::Q1 | Quant::Q1p | Quant::Q1s | Quant::Q1t => QuantType::Vbit,
     };
     let header = CmfHeader {

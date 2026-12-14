@@ -1,0 +1,325 @@
+
+// ── The DFlash 2 block drafter of a Qwen4 stack (`gpu_cuda/qwen4/dflash.rs`) ────────────────────────────────────────
+// What the stack's own matvecs do not do: the taps of the target's layers, the norms, the row convolution, the context
+// rings with the attention over them, the MLP's gate and the selector's walk. f32, the arithmetic of the host block
+// (`dflash::Drafter::block`). Appended to `qwen4.cu`.
+
+// Rows x [n][h] of a tapped layer into slot `slot` of the joined context rows taps [n][tw] (f16).
+extern "C" __global__ void q4_df_tap(const float* __restrict__ x, u16* __restrict__ taps, int n, int h, int tw, int slot)
+{ PDL_PRO();
+    const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (u64)n * h) return;
+    const int r = (int)(i / h), j = (int)(i - (u64)r * h);
+    taps[(u64)r * tw + (u64)slot * h + j] = f2h_sat(x[i]);
+}
+
+// y [n][h] = x / rms(x) * w, a block a row; the f16 copy into yh unless it is null.
+extern "C" __global__ void q4_df_norm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+                                      u16* __restrict__ yh, int h, float eps)
+{ PDL_PRO();
+    __shared__ float red[32];
+    const int NW = blockDim.x >> 5, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float* p = x + (u64)blockIdx.x * h;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) s = fmaf(p[i], p[i], s);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int k = 0; k < NW; k++) tot += red[k];
+    const float sc = 1.0f / sqrtf(tot / (float)h + eps);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) {
+        const float v = p[i] * sc * w[i];
+        y[(u64)blockIdx.x * h + i] = v;
+        if (yh) yh[(u64)blockIdx.x * h + i] = f2h_sat(v);
+    }
+}
+
+// `q4_df_norm` of rows of at most 4 x 1024 values, a multiple of four: one float4 a thread.
+extern "C" __global__ void q4_df_norm4(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+                                       u16* __restrict__ yh, int h, float eps)
+{ PDL_PRO();
+    __shared__ float red[32];
+    const int NW = blockDim.x >> 5, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, i = threadIdx.x, h4 = h >> 2;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f), wv = v;
+    if (i < h4) {
+        v = ((const float4*)(x + (u64)blockIdx.x * h))[i];
+        wv = ((const float4*)w)[i];
+    }
+    float s = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    if (i >= h4) return;
+    float tot = 0.0f;
+    for (int k = 0; k < NW; k++) tot += red[k];
+    const float sc = 1.0f / sqrtf(tot / (float)h + eps);
+    v.x *= sc * wv.x; v.y *= sc * wv.y; v.z *= sc * wv.z; v.w *= sc * wv.w;
+    ((float4*)(y + (u64)blockIdx.x * h))[i] = v;
+    if (yh) {
+        u16* o = yh + (u64)blockIdx.x * h + (u64)i * 4;
+        o[0] = f2h_sat(v.x); o[1] = f2h_sat(v.y); o[2] = f2h_sat(v.z); o[3] = f2h_sat(v.w);
+    }
+}
+
+// y[r][i] (+)= sum over o < min(kn, r + 1) of (base[stage][o][i] + d[r][stage][o][i / gs]) * x[r - o][i]; `add`: onto
+// what y holds (the residual stream), else in place of it.
+extern "C" __global__ void q4_df_conv(const float* __restrict__ x, const float* __restrict__ d,
+                                      const float* __restrict__ base, float* __restrict__ y, int hs, int kn, int gs,
+                                      int stage, int rows, int add)
+{ PDL_PRO();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= hs || r >= rows) return;
+    const int groups = hs / gs, g = i / gs, pr = 2 * kn * groups, omax = min(kn, r + 1);
+    float acc = 0.0f;
+    for (int o = 0; o < omax; o++) {
+        const int so = stage * kn + o;
+        acc = fmaf(base[(u64)so * hs + i] + d[(u64)r * pr + so * groups + g], x[(u64)(r - o) * hs + i], acc);
+    }
+    const u64 at = (u64)r * hs + i;
+    y[at] = add ? y[at] + acc : acc;
+}
+
+// v[0..hd) in shared memory: the RMS norm with weight w, then the NeoX rotation of position `pos` when `rotary`.
+__device__ __forceinline__ float df_rot(const float* p, const float* w, const float* inv, float* buf, float* red, int hd,
+                                        int pos, int rotary, float eps)
+{
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, NW = blockDim.x >> 5;
+    const float v = t < hd ? p[t] : 0.0f;
+    float s = v * v;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int k = 0; k < NW; k++) tot += red[k];
+    const float sc = 1.0f / sqrtf(tot / (float)hd + eps);
+    if (t < hd) buf[t] = v * sc * w[t];
+    __syncthreads();
+    if (t >= hd) return 0.0f;
+    if (!rotary) return buf[t];
+    const int half = hd >> 1, i = t < half ? t : t - half;
+    const float a = (float)pos * inv[i], c = cosf(a), sn = sinf(a);
+    return t < half ? buf[t] * c - buf[t + half] * sn : buf[t] * c + buf[t - half] * sn;
+}
+
+// The block's queries or keys [rows][heads][hd] in place, a block a (head, row), hd threads (hd <= 256).
+extern "C" __global__ void q4_df_qk(float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ inv,
+                                    int heads, int hd, int pos0, int rotary, float eps)
+{ PDL_PRO();
+    __shared__ float red[8];
+    __shared__ float buf[256];
+    float* p = x + ((u64)blockIdx.y * heads + blockIdx.x) * hd;
+    const float v = df_rot(p, w, inv, buf, red, hd, pos0 + (int)blockIdx.y, rotary, eps);
+    if ((int)threadIdx.x < hd) p[threadIdx.x] = v;
+}
+
+// Context rows of one layer into its rings: keys k [n][kv][hd] normed and rotated, values v as they are, position
+// pos0 + row at place (position % cap) of ck / cv [kv][cap][hd]. A block a (key head, row), hd threads.
+extern "C" __global__ void q4_df_ctx(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
+                                     const float* __restrict__ inv, float* __restrict__ ck, float* __restrict__ cv, int kv,
+                                     int hd, int cap, int pos0, int rotary, float eps)
+{ PDL_PRO();
+    __shared__ float red[8];
+    __shared__ float buf[256];
+    const int g = blockIdx.x, r = blockIdx.y, pos = pos0 + r;
+    const u64 src = ((u64)r * kv + g) * hd, dst = ((u64)g * cap + pos % cap) * hd;
+    const float q = df_rot(k + src, w, inv, buf, red, hd, pos, rotary, eps);
+    if ((int)threadIdx.x >= hd) return;
+    ck[dst + threadIdx.x] = q;
+    cv[dst + threadIdx.x] = v[src + threadIdx.x];
+}
+
+// y [rows][nh][hd]: the query of (head, row) over the context positions lo .. anchor - 1 of the layer's rings and over
+// the block's own rows kb / vb [rows][kv][hd]: all of them, or with `causal` those up to its own. Row r sees the
+// positions from anchor + r + 1 - window on (window 0: every one). 128 threads a block, the scores in dynamic shared
+// memory (anchor - lo + rows floats).
+extern "C" __global__ void q4_df_attn(const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
+                                      const float* __restrict__ ck, const float* __restrict__ cv, float* __restrict__ y,
+                                      int rows, int nh, int kv, int hd, int lo, int anchor, int cap, int window, int causal,
+                                      float scale)
+{ PDL_PRO();
+    extern __shared__ float sm[];
+    __shared__ float qs[256];
+    __shared__ float red[8];
+    const float INF = __int_as_float(0x7f800000);
+    const int h = blockIdx.x, r = blockIdx.y, g = h / (nh / kv), n = anchor - lo;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
+    for (int i = tid; i < hd; i += blockDim.x) qs[i] = q[((u64)r * nh + h) * hd + i];
+    __syncthreads();
+    // the first context index this row sees, and how many of the block's rows
+    const int m = window > 0 ? min(n, max(0, anchor + r + 1 - window - lo)) : 0;
+    const int total = n + (causal ? r + 1 : rows);
+    const float* kg = ck + (u64)g * cap * hd;
+    const float* vg = cv + (u64)g * cap * hd;
+    for (int j = m + warp; j < total; j += NW) {
+        const float* kr = j < n ? kg + (u64)((lo + j) % cap) * hd : kb + ((u64)(j - n) * kv + g) * hd;
+        float s = 0.0f;
+        for (int i = lane; i < hd; i += 32) s = fmaf(qs[i], kr[i], s);
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (lane == 0) sm[j] = s * scale;
+    }
+    __syncthreads();
+    float mx = -INF;
+    for (int j = m + tid; j < total; j += blockDim.x) mx = fmaxf(mx, sm[j]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int k = 1; k < NW; k++) mx = fmaxf(mx, red[k]);
+    __syncthreads();
+    float sum = 0.0f;
+    for (int j = m + tid; j < total; j += blockDim.x) {
+        const float e = expf(sm[j] - mx);
+        sm[j] = e;
+        sum += e;
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    sum = 0.0f;
+    for (int k = 0; k < NW; k++) sum += red[k];
+    const float inv = 1.0f / sum;
+    for (int i = tid; i < hd; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = m; j < total; j++) {
+            const float* vr = j < n ? vg + (u64)((lo + j) % cap) * hd : vb + ((u64)(j - n) * kv + g) * hd;
+            acc = fmaf(sm[j], vr[i], acc);
+        }
+        y[((u64)r * nh + h) * hd + i] = acc * inv;
+    }
+}
+
+// `q4_df_attn` for heads of at most 128 values, a multiple of four, and rings of a power of two positions: a row of keys
+// is one float4 a lane, DF_KF rows of a warp in flight; a warp sums the values of the rows it scored, so the block meets
+// three times. Shared memory: the scores [anchor - lo + rows], then a sum [warps][hd].
+#define DF_KF 4
+extern "C" __global__ void q4_df_attn4(const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
+                                       const float* __restrict__ ck, const float* __restrict__ cv, float* __restrict__ y,
+                                       int rows, int nh, int kv, int hd, int lo, int anchor, int cap, int window, int causal,
+                                       float scale)
+{ PDL_PRO();
+    extern __shared__ float sm[];
+    __shared__ float red[32];
+    const float INF = __int_as_float(0x7f800000);
+    const int h = blockIdx.x, r = blockIdx.y, g = h / (nh / kv), n = anchor - lo, q4 = hd >> 2;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, NW = blockDim.x >> 5;
+    const bool on = lane < q4;
+    const int m = window > 0 ? min(n, max(0, anchor + r + 1 - window - lo)) : 0;
+    const int total = n + (causal ? r + 1 : rows);
+    const float4* kg = (const float4*)(ck + (u64)g * cap * hd);
+    const float4* vg = (const float4*)(cv + (u64)g * cap * hd);
+    const float4* kn = (const float4*)(kb + (u64)g * hd);
+    const float4* vn = (const float4*)(vb + (u64)g * hd);
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 qv = on ? ((const float4*)(q + ((u64)r * nh + h) * hd))[lane] : zero;
+    float mx = -INF;
+    for (int j0 = m + warp; j0 < total; j0 += NW * DF_KF) {
+        float4 k[DF_KF];
+#pragma unroll
+        for (int f = 0; f < DF_KF; f++) {
+            const int j = j0 + f * NW;
+            k[f] = zero;
+            if (on && j < total) k[f] = j < n ? kg[((lo + j) & (cap - 1)) * q4 + lane] : kn[(j - n) * kv * q4 + lane];
+        }
+#pragma unroll
+        for (int f = 0; f < DF_KF; f++) {
+            const int j = j0 + f * NW;
+            if (j >= total) break;
+            float s = qv.x * k[f].x + qv.y * k[f].y + qv.z * k[f].z + qv.w * k[f].w;
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            s *= scale;
+            mx = fmaxf(mx, s);
+            if (lane == 0) sm[j] = s;
+        }
+    }
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    for (int w = 0; w < NW; w++) mx = fmaxf(mx, red[w]);
+    __syncthreads();
+    float sum = 0.0f;
+    float4 acc = zero;
+    for (int j0 = m + warp; j0 < total; j0 += NW * DF_KF) {
+        float4 v[DF_KF];
+#pragma unroll
+        for (int f = 0; f < DF_KF; f++) {
+            const int j = j0 + f * NW;
+            v[f] = zero;
+            if (on && j < total) v[f] = j < n ? vg[((lo + j) & (cap - 1)) * q4 + lane] : vn[(j - n) * kv * q4 + lane];
+        }
+#pragma unroll
+        for (int f = 0; f < DF_KF; f++) {
+            const int j = j0 + f * NW;
+            if (j >= total) break;
+            const float e = expf(sm[j] - mx);
+            sum += e;
+            acc.x = fmaf(e, v[f].x, acc.x);
+            acc.y = fmaf(e, v[f].y, acc.y);
+            acc.z = fmaf(e, v[f].z, acc.z);
+            acc.w = fmaf(e, v[f].w, acc.w);
+        }
+    }
+    float4* part = (float4*)(sm + ((n + rows + 3) & ~3));
+    if (lane == 0) red[warp] = sum;
+    if (on) part[warp * q4 + lane] = acc;
+    __syncthreads();
+    // a thread a float4 of the result
+    if ((int)threadIdx.x >= q4) return;
+    sum = 0.0f;
+    acc = zero;
+    for (int w = 0; w < NW; w++) {
+        sum += red[w];
+        const float4 p = part[w * q4 + threadIdx.x];
+        acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
+    }
+    const float inv = 1.0f / sum;
+    ((float4*)(y + ((u64)r * nh + h) * hd))[threadIdx.x] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+}
+
+// y = silu(g) * u, n values.
+extern "C" __global__ void q4_df_glu(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ y, u64 n)
+{ PDL_PRO();
+    const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = g[i];
+    y[i] = v / (1.0f + expf(-v)) * u[i];
+}
+
+// The selector's walk, one block: row r's candidates (`q4_tk_merge`'s record rec [rows][2k + 1]: ids, then logits) are
+// scored logit + sum over the rank of pred[previous][i] hp[r][i] succ[candidate][i], the best one is the row's draft
+// and the next row's `previous`; the first row's is `anchor`. ids [rows], and in conf [rows] the draft's share of the
+// softmax over its row's candidates. A warp a candidate.
+extern "C" __global__ void q4_df_walk(const u32* __restrict__ rec, const float* __restrict__ hp, const u16* __restrict__ pred,
+                                      const u16* __restrict__ succ, int* __restrict__ ids, float* __restrict__ conf, int anchor,
+                                      int rows, int k, int rank, int vocab)
+{ PDL_PRO();
+    __shared__ float sc[32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, NW = blockDim.x >> 5;
+    const float INF = __int_as_float(0x7f800000);
+    int prev = anchor;
+    for (int r = 0; r < rows; r++) {
+        const u32* o = rec + (u64)r * (2 * k + 1);
+        const u16* pp = pred + (u64)min(max(prev, 0), vocab - 1) * rank;
+        for (int c = warp; c < k; c += NW) {
+            const int tok = (int)o[c];
+            float s = 0.0f;
+            if (tok >= 0 && tok < vocab) {
+                const u16* sp = succ + (u64)tok * rank;
+                for (int i = lane; i < rank; i += 32) s = fmaf(h2f(pp[i]) * hp[(u64)r * rank + i], h2f(sp[i]), s);
+            }
+            for (int q = 16; q > 0; q >>= 1) s += __shfl_xor_sync(0xffffffffu, s, q);
+            if (lane == 0) sc[c] = tok >= 0 && tok < vocab ? __int_as_float((int)o[k + c]) + s : -INF;
+        }
+        __syncthreads();
+        int at = 0;
+        for (int c = 1; c < k; c++)
+            if (sc[c] > sc[at]) at = c;
+        prev = (int)o[at];
+        if (threadIdx.x == 0) {
+            float sum = 0.0f;
+            for (int c = 0; c < k; c++) sum += expf(sc[c] - sc[at]);
+            ids[r] = prev;
+            conf[r] = 1.0f / sum;
+        }
+        __syncthreads();
+    }
+}

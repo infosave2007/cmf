@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.45] — 2026-12-14
+
 ### Added
+- `--quant nvfp4` (dtype 22): the experts of a mixture as NVIDIA NVFP4, the rest as the `q4tp` profile. On compute
+  capability 12.0 the CUDA backend multiplies them by the FP4 tensor cores straight from the file's bytes.
+- A DFlash 2 drafter for Qwen4-35B-A3B on CUDA: `<model>.dflash.cmf` beside the file is loaded and drafts a block a round
+  (`CMF_DFLASH_PICK=mtp` keeps the MTP head).
+- Sampled requests draft on the CUDA card too: the sampler draws at each row of the window.
 - `cortiq serve` ends its start with one framed block: the addresses to open in a browser and the settings to enter in
   ZCode, Cline, Open WebUI or another OpenAI-compatible program (base URL, API format, key, Model ID, context window,
   recommended reply limit). Every value is the running server's. Speech, embedding and decision servers print their own.
@@ -19,11 +26,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An unknown address answers 404 with the likely one: a base URL without `/v1` is told so.
 - [docs/SERVER.md](docs/SERVER.md) in English, Russian and Chinese.
 
+### Performance
+- Qwen4-35B-A3B on an RTX PRO 6000 Blackwell against 0.9.44, the same `q4tp` file and prompts, greedy, `cortiq serve`:
+  a chat with thinking 302 → 384 tok/s in conversation, 414 → 717 on JSON, 265 → 285 on prose with the DFlash 2 drafter
+  (340, 458 and 301 with the MTP head, which 0.9.44 drafts with); a prompt of 33 400 tokens 8 159 → 16 927 tok/s, and
+  17 335 with the `nvfp4` file. Perplexity on windows of 16 384 tokens stays where it was. Tables in `docs/CUDA.md`.
+  - A prompt's sparse attention runs over the blocks that eight queries keep together, its gated delta rule on tensor cores
+    16 tokens a step, its hyper-connections fold in the launch that makes them.
+  - Kernels ask for their weights before they wait for the one ahead (programmatic dependent launch, on by default from
+    compute capability 12.0).
+- The same file on an L4: a prompt of 33 400 tokens 1 438 → 2 458 tok/s; decode with the MTP head
+  89 → 90, 123 → 117 and 80 → 76 tok/s on the three texts (a round takes 22 ms in both, the replies differ), without
+  drafts 56 in both. Memory and perplexity stay where they were.
+
 ### Changed
 - `GET /v1/models` names the model by its file and adds its context window and the recommended reply limit. The server
   still accepts any model name.
 
 ### Fixed
+- A greedy chat with thinking off drafts on CUDA again. It bars the reasoning fences, and barred tokens kept the drafts off:
+  0.9.44 decodes it at 56 tok/s on an L4 and at 183 on an RTX PRO 6000 Blackwell, now at 78–120 and at 269–592.
 - A reply cut at `max_tokens` finishes with `"finish_reason": "length"`, the API's word, instead of `"max_tokens"`.
 
 ## [0.9.44] — 2026-12-13

@@ -512,6 +512,69 @@ CMF_GPU=cuda cortiq nvg-train m.cmf --teacher teacher.cmf --calib text.txt --tok
 
 0.8B 训练后的留出 KL：CUDA 为 1.4440，wgpu 为 1.4490；在 CUDA 上重复转换得到相同的字节。
 
+## Blackwell 显卡上的 Qwen4-35B-A3B
+
+在 compute capability 12.0 的显卡（RTX 50、RTX PRO Blackwell）上，该模型的加速来自三点：以 NVFP4 存储、由 FP4
+张量核心相乘的专家；文件旁的 DFlash 2 草稿器；以及把状态留在张量核心上的提示词内核。后两点对 `q4tp` 文件同样有效；
+其他设备请使用 `q4tp`。
+
+```bash
+cortiq convert --model Qwen/Qwen4-35B-A3B --quant nvfp4 --output qwen4-35b-a3b-nvfp4.cmf
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir dflash2
+cortiq convert --model dflash2 --quant q8_2f --output qwen4-35b-a3b-nvfp4.cmf --dflash-sidecar
+CMF_GPU=cuda cortiq serve qwen4-35b-a3b-nvfp4.cmf --port 8080 --host 127.0.0.1
+```
+
+服务器的端点和设置见[服务器](#服务器)。
+
+- **`--quant nvfp4`** 把路由专家和共享专家存为 NVFP4，其余与 `q4tp` 配置相同。旁边的草稿头文件（`.mtp.cmf`）也必须是
+  `nvfp4`。
+- **草稿器** `<模型>.dflash.cmf` 位于文件旁时会自动加载，每轮起草一个块。贪心请求按 argmax 接受，采样请求在窗口的每一行
+  抽样，因此同样使用草稿。`CMF_DFLASH_PICK=mtp` 保留 MTP 头，`CMF_DFLASH=0` 不使用草稿器。
+- **提示词**的专家在 FP4 核心上计算（输入以两项 NVFP4 表示），稀疏注意力按相邻八个查询共同保留的块计算，门控 delta
+  规则每步处理 16 个 token，状态保存在张量核心的累加器中。
+
+RTX PRO 6000 Blackwell Server Edition，`cortiq serve`，一次一个请求，贪心，生成 1 024 个 token，tok/s：
+
+| | 0.9.44，`q4tp` | `q4tp` | `nvfp4` |
+|---|---:|---:|---:|
+| 生成，开启思考：对话 | 302 | 384 | 337 |
+| 生成，开启思考：JSON | 414 | 717 | 618 |
+| 生成，开启思考：散文 | 265 | 285 | 263 |
+| 生成，关闭思考：对话 | 183 | 329 | 331 |
+| 生成，关闭思考：JSON | 183 | 592 | 573 |
+| 生成，关闭思考：散文 | 183 | 269 | 261 |
+| 16 700 token 的提示词 | 9 645 | 17 107 | 17 281 |
+| 33 400 token 的提示词 | 8 159 | 16 927 | 17 335 |
+| 显存峰值，GB | 25.6 | 25.9 | 27.1 |
+
+0.9.44 由 MTP 头起草，而关闭思考时它在 CUDA 上完全不起草：这是一个缺陷，因此比较内核与草稿器应看开启思考的几行。
+使用 MTP 头时，`q4tp` 文件在这几行上现为 340、458 和 301 tok/s；不用草稿时两个文件都是 208，0.9.44 为 187。温度 0.7、top-p 0.95 时，三种文本为 257、389 和
+217 tok/s，0.9.44 为 170。不同草稿器下贪心文本可能不同：窗口中各行的舍入与单行不完全一致。
+
+16 384 token 窗口上的困惑度（每种文本 6 个窗口），越低越好：
+
+| | 0.9.44，`q4tp` | `q4tp` | `nvfp4` |
+|---|---:|---:|---:|
+| wikitext-2 | 6.825 | 6.818 | 6.787 |
+| 源代码 | 2.961 | 2.960 | 2.947 |
+
+NVFP4 专家与块并集注意力的思路来自 NInfer（Apache-2.0）和 Basalt（MIT）。此处未测量其他 Blackwell 显卡。
+
+提示词与窗口所用的内核与较早的显卡共用。NVIDIA L4（24 GB），同一个 `q4tp` 文件，MTP 头：
+
+| | 0.9.44 | 现在 |
+|---|---:|---:|
+| 生成，开启思考：对话 / JSON / 散文，tok/s | 89 / 123 / 80 | 90 / 117 / 76 |
+| 生成，关闭思考，tok/s | 56 / 56 / 56 | 88 / 120 / 78 |
+| 不用草稿的生成，tok/s | 56 | 57 |
+| 16 700 token 的提示词，tok/s | 1 741 | 2 480 |
+| 33 400 token 的提示词，tok/s | 1 438 | 2 458 |
+| 显存峰值，GB | 23.5 | 23.5 |
+| 困惑度，4 个 16 384 token 窗口，文本 / 代码 | 5.787 / 3.233 | 5.793 / 3.231 |
+
+两个版本的一轮草稿都用时 22 ms；开启思考时速度不同，是因为回答内容不同。使用 DFlash 2 草稿器并关闭思考时，L4 上三种文本为 88、152 和 73 tok/s，显存少用 1.5 GB。
+
 ## 带循环适配器的 Qwen4-35B-A3B
 
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) 是一个适配器，让模型的中间层
@@ -629,6 +692,12 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_QWEN_LOOPS=N`（`--loops N`） | 旁边带循环适配器的 Qwen4-35B-A3B 文件第 12–27 层的遍数；1 为原模型。默认：适配器自带的遍数 |
 | `CMF_QWEN_LOOP_KV=per_loop\|last_loop`（`--kv-cache`） | 这些层的状态每遍一套（默认，与适配器训练时一致）或只保留一套：此时提示词逐个 token 读取，且不运行草稿回合 |
 | `CMF_QWEN_LOOP_MTP=0` | 循环下不运行草稿回合 |
+| `CMF_QWEN_PDL=0\|1` | Qwen4-35B-A3B 的程序化依赖启动。compute capability 12.0 起默认开启 |
+| `CMF_QWEN_PROMPT_FP4=0\|1\|2` | 提示词块的 NVFP4 专家：输入为 f16（0），或在 FP4 张量核心上以一项或两项表示。默认 2 |
+| `CMF_QWEN_QSA_UNION=0`、`CMF_QWEN_SCAN_TC=0`、`CMF_QWEN_SCAN_B=0`、`CMF_QWEN_HC_UF=0` | 提示词：稠密注意力；f32 的 delta 规则，或每步一个 token；超连接的折叠改为单独的 GEMM 和启动 |
+| `CMF_QWEN_CUDA_CHUNK=N` | 该模型每块的提示词行数（`CMF_CUDA_BATCH` 对其无效）：36 GB 及以上 8192，以下 4096，26 GB 以下 1024 |
+| `CMF_QWEN_DFLASH_KEEP=P` | DFlash 一轮只保留成立概率不低于该值的草稿。默认 0.4 |
+| `CMF_DFLASH=0`、`CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B 不使用旁边的 DFlash 文件；由 MTP 头起草 |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | 提示的精度，见上 |
 | `CMF_CUDA_BATCH=N` | 每块的提示行数，默认 1024 |

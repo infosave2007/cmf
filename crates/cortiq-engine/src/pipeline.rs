@@ -9200,10 +9200,12 @@ impl Pipeline {
             #[cfg(feature = "gpu")]
             let q4_pick = {
                 let c = &self.sampler_config;
+                // a greedy request that only bars some tokens (a chat with thinking off bars the fences): the CUDA card's
+                // rounds take it, a barred token ends a round and the sampler draws in its place
                 c.temperature >= 1e-6
                     || c.repetition_penalty != 1.0
                     || c.presence_penalty != 0.0
-                    || !c.suppress_tokens.is_empty()
+                    || (!c.suppress_tokens.is_empty() && !crate::gpu::cuda_active())
             };
             #[cfg(feature = "gpu")]
             if self.speculative
@@ -9250,7 +9252,8 @@ impl Pipeline {
                     Some(b) => {
                         // a copy frame drafts no further than the request goes
                         b.3.set_draft_budget(max_tokens - generated - 1);
-                        let is_stop = |id: u32| !ignore_eos && tok.is_eos(id);
+                        let barred = &scfg.suppress_tokens;
+                        let is_stop = |id: u32| (!ignore_eos && tok.is_eos(id)) || barred.contains(&id);
                         crate::qwen4_exp::spec_round(
                             &b.0,
                             &b.1,

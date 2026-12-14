@@ -5169,6 +5169,7 @@ fn cuda_spec_round(
     all_ids: &[u32],
     pool: Option<&Pool>,
     is_stop: &dyn Fn(u32) -> bool,
+    mut pick: Option<SpecPick<'_>>,
 ) -> Option<SpecRound> {
     if state.cuda_off || next_pos == 0 || all_ids.len() != next_pos + 1 || state.pos != next_pos || state.token_history.len() != next_pos {
         return None;
@@ -5178,7 +5179,8 @@ fn cuda_spec_round(
         Some(d) if d.pos == next_pos => d.tape(),
         _ => return None,
     };
-    let budget = state.draft_budget;
+    // a sampled round draws from the rows' logits on the host: a window of the rows the card keeps
+    let budget = if pick.is_some() { state.draft_budget.min(crate::gpu_cuda::qwen4::ROWS_KEPT - 1) } else { state.draft_budget };
     let mut drafts: Vec<u32> = Vec::new();
     if let Some(sc) = sc {
         state.cuda_copy.account(all_ids);
@@ -5206,7 +5208,43 @@ fn cuda_spec_round(
     // no copy to follow: the MTP head drafts
     let copied = !drafts.is_empty();
     let depth = state.cuda_draft;
+    // `CMF_QWEN_NCU=<n>`: round number n is the profiler's range, its block draft first, then its window
+    static ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let ncu_round = std::env::var("CMF_QWEN_NCU").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let ncu_on = ncu_round == Some(ROUNDS.load(std::sync::atomic::Ordering::Relaxed));
     let t_draft0 = std::time::Instant::now();
+    // the block drafter beside the file, a whole round in one pass
+    let mut block = false;
+    if drafts.is_empty()
+        && budget > 0
+        && let Some(dev) = state.cuda.as_mut()
+        && dev.flash_len() > 0
+    {
+        let kmax = dev.flash_len().min(budget).min(tape.saturating_sub(1));
+        let (mut row, mut conf) = (vec![0f32; cfg.hidden], Vec::new());
+        if (all_ids[next_pos] as usize) < globals.embed.rows() {
+            globals.embed.row_f32(all_ids[next_pos] as usize, &mut row);
+        }
+        if ncu_on {
+            dev.profiler_range(true);
+        }
+        let drafted = dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, &all_ids[all_ids.len().saturating_sub(256)..], &mut drafts, &mut conf);
+        if ncu_on {
+            dev.profiler_range(false);
+        }
+        match drafted {
+            Ok(true) => {
+                drafts.truncate(flash_keep(&conf));
+                block = true;
+            }
+            Ok(false) => drafts.clear(),
+            Err(e) => {
+                eprintln!("qwen4 cuda: the DFlash drafter failed ({e}); it stays off");
+                drafts.clear();
+                dev.flash_off();
+            }
+        }
+    }
     if drafts.is_empty() && budget > 0 {
         if let (Some(head), Some(dev)) = (state.mtp.as_ref(), state.cuda.as_mut()) {
             if dev.has_mtp() {
@@ -5234,11 +5272,7 @@ fn cuda_spec_round(
     if k == 0 {
         return None;
     }
-    // `CMF_QWEN_NCU=<n>`: round number n is the profiler's range
-    static ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let ncu_round = std::env::var("CMF_QWEN_NCU").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let this_round = ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let ncu_on = ncu_round == Some(this_round);
+    ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ids: Vec<u32> = std::iter::once(all_ids[next_pos]).chain(drafts.iter().copied()).collect();
     if !std::env::var_os("CMF_QWEN_NO_PLE").is_some() && std::env::var("CMF_QWEN_WINDOW_PREFETCH").map(|v| v.trim() != "0").unwrap_or(true) {
         // the window's n-gram rows are known now: their pages are asked for before the pass needs them
@@ -5252,7 +5286,7 @@ fn cuda_spec_round(
     if ncu_on {
         dev.profiler_range(true);
     }
-    let res = (|| -> Result<(usize, Vec<f32>), String> {
+    let res = (|| -> Result<(usize, Vec<f32>, Option<u32>), String> {
         let mut emb = vec![0.0f32; ids.len() * h];
         for (row, &id) in emb.chunks_mut(h).zip(&ids) {
             if (id as usize) < globals.embed.rows() {
@@ -5273,10 +5307,24 @@ fn cuda_spec_round(
             return Err("qwen4 cuda: a window came back short".into());
         }
         let mut a = 0;
-        while a < k && row_ids[a] == drafts[a] && !is_stop(drafts[a]) {
-            a += 1;
-        }
+        let mut bonus = None;
         let mut logits: Vec<f32> = Vec::new();
+        if let Some(pick) = pick.as_mut() {
+            // sampled: the plain sampler's draw at each row, a draft held while the draw is it
+            while a < k {
+                dev.window_row(a, &mut logits)?;
+                let s = pick(&logits, &drafts[..a]);
+                if s != drafts[a] || is_stop(s) {
+                    bonus = Some(s);
+                    break;
+                }
+                a += 1;
+            }
+        } else {
+            while a < k && row_ids[a] == drafts[a] && !is_stop(drafts[a]) {
+                a += 1;
+            }
+        }
         let settled = dev.settle(a + 1, &mut logits)?;
         let t_settle = t_settle.elapsed();
         if !settled {
@@ -5294,7 +5342,13 @@ fn cuda_spec_round(
         if std::env::var_os("CMF_QWEN_ROUND_LOG").is_some() {
             eprintln!(
                 "qwen4 cuda: round {} k={k} a={a} draft {:.1} ms verify {:.1} ms lean={} spec {:.1} ms (queued in {:.1}) settle {:.1} ms host {:.1} ms",
-                if copied { "copy" } else { "mtp" },
+                if copied {
+                    "copy"
+                } else if block {
+                    "dflash"
+                } else {
+                    "mtp"
+                },
                 t_draft.as_secs_f64() * 1e3,
                 t_round.elapsed().as_secs_f64() * 1e3,
                 u8::from(dev.lean_was()),
@@ -5304,21 +5358,25 @@ fn cuda_spec_round(
                 t_host.as_secs_f64() * 1e3
             );
         }
-        Ok((a, logits))
+        if bonus.is_some() {
+            // the next token is drawn already
+            logits.clear();
+        }
+        Ok((a, logits, bonus))
     })();
     if ncu_on {
         dev.profiler_range(false);
     }
     match res {
-        Ok((a, logits)) => {
+        Ok((a, logits, bonus)) => {
             state.token_history.extend_from_slice(&ids[..a + 1]);
             state.pos = next_pos + a + 1;
             state.cuda = Some(dev);
-            if !copied {
+            if !copied && !block {
                 let shallow = state.mtp.as_ref().is_some_and(|h| h.shallow);
                 state.cuda_draft.note(k, a, shallow);
             }
-            Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k, bonus: None })
+            Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k, bonus })
         }
         Err(e) => {
             host_fallback_or_exit(&e);
@@ -5436,7 +5494,14 @@ pub fn prefill_chunk() -> usize {
         return std::env::var("CMF_QWEN_CUDA_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(if crate::gpu_cuda::qwen4::lean_card() { lean } else { 4096 })
+            .unwrap_or(if crate::gpu_cuda::qwen4::lean_card() {
+                lean
+            } else if crate::gpu_cuda::vram_budget() >= 36 << 30 {
+                // an expert's weights are read once for more rows: 5 % over 4096 on Qwen4-35B-A3B for 0.8 GB of scratch
+                8192
+            } else {
+                4096
+            })
             .clamp(1, crate::gpu_cuda::qwen4::MAX_CHUNK);
     }
     // `forward_tokens` cuts a chunk into TROWS-token frames when every expert is
@@ -5852,6 +5917,52 @@ fn host_fallback_or_exit(why: &str) {
     }
 }
 
+/// Whether the rounds' drafts come from the DFlash 2 sidecar beside the file (`<stem>.dflash.cmf`): it is there and
+/// `CMF_DFLASH=0` or `CMF_DFLASH_PICK=mtp` does not leave it out. The MTP head is then not loaded.
+#[cfg(feature = "cuda")]
+fn flash_beside(layers: &[Layer]) -> bool {
+    std::env::var("CMF_DFLASH").as_deref() != Ok("0")
+        && std::env::var("CMF_DFLASH_PICK").as_deref() != Ok("mtp")
+        && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
+}
+
+/// The model file the layers' experts are mapped from.
+#[cfg(feature = "cuda")]
+fn model_of(layers: &[Layer]) -> Option<Arc<CmfModel>> {
+    layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
+}
+
+/// The DFlash 2 sidecar's tensors and the target's embedding row of its mask token.
+#[cfg(feature = "cuda")]
+fn flash_parts(globals: &Globals, layers: &[Layer]) -> Option<crate::gpu_cuda::qwen4::FlashParts> {
+    if !flash_beside(layers) {
+        return None;
+    }
+    match crate::dflash::Parts::for_target(&*model_of(layers)?)? {
+        Ok(p) => {
+            let mut mask = vec![0f32; globals.embed.cols()];
+            if (p.g.mask_token as usize) < globals.embed.rows() {
+                globals.embed.row_f32(p.g.mask_token as usize, &mut mask);
+            }
+            Some((p, mask))
+        }
+        Err(e) => {
+            eprintln!("qwen4 cuda: the DFlash sidecar is left out: {e}");
+            None
+        }
+    }
+}
+
+/// How many of a block's drafts a round verifies: those whose chance to stand with all before them (the product of the
+/// selector's shares) is at least `CMF_QWEN_DFLASH_KEEP`, one at the least.
+#[cfg(feature = "cuda")]
+fn flash_keep(conf: &[f32]) -> usize {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let keep = *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.4));
+    let mut p = 1f32;
+    conf.iter().take_while(|&&c| { p *= c; p >= keep }).count().max(1).min(conf.len())
+}
+
 /// The stack's device on the CUDA card (`state.cuda`), made by the first call. Returns `false` when the CUDA
 /// path is not this stack's: another backend is selected, the path was turned off, or the card refused the stack
 /// (`state.cuda_off` then stays set). `cuda_forward` and `score_ids` both start here.
@@ -5877,6 +5988,7 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
             if globals.looped.as_ref().is_none_or(loop_drafts)
+                && !flash_beside(layers)
                 && let Some(model) = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
             {
                 state.mtp = MtpHead::load(&model, model.arch());
@@ -5894,11 +6006,12 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
             fc_h: fh,
         });
         // a card too small for the MTP head's experts beside the model runs without the head
-        let made = match crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), parts.as_ref()) {
+        let flash = flash_parts(globals, layers);
+        let made = match crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), parts.as_ref(), flash.as_ref()) {
             Err(e) if parts.is_some() && e.contains("room for") => {
                 eprintln!("qwen4 cuda: {e}; the MTP head stays off to make room");
                 state.mtp = None;
-                crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), None)
+                crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), None, flash.as_ref())
             }
             r => r,
         };
@@ -10137,11 +10250,7 @@ pub fn spec_round(
     }
     #[cfg(feature = "cuda")]
     if crate::gpu_cuda::selected() {
-        // the card's rounds accept by argmax only
-        if pick.is_some() {
-            return None;
-        }
-        return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop);
+        return cuda_spec_round(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop, pick);
     }
     // a cut stack drafts and accepts on the last run's card (the draft head lives there)
     if let Some(&card) = state.split_cards.get(state.split.len()).filter(|_| !state.split.is_empty()) {

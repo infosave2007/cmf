@@ -619,6 +619,75 @@ reads a prompt in fewer rows a call (more room for experts). A spill past three 
 (`MemAvailable`, or a container's limit) is declined and the host runs the sequence, as is any spill under
 `CMF_HYB_HOST_EXPERTS=0`.
 
+## Qwen4-35B-A3B on a Blackwell card
+
+Three things make this model faster on compute capability 12.0 (RTX 50, RTX PRO Blackwell): experts stored as NVFP4 and
+multiplied by the FP4 tensor cores, a DFlash 2 drafter beside the file, and prompt kernels that keep their state on the
+tensor cores. The `q4tp` file gets the last two as well, and it is the one to take for any other device.
+
+```bash
+cortiq convert --model Qwen/Qwen4-35B-A3B --quant nvfp4 --output qwen4-35b-a3b-nvfp4.cmf
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir dflash2
+cortiq convert --model dflash2 --quant q8_2f --output qwen4-35b-a3b-nvfp4.cmf --dflash-sidecar
+CMF_GPU=cuda cortiq serve qwen4-35b-a3b-nvfp4.cmf --port 8080 --host 127.0.0.1
+```
+
+The server's endpoints and settings are in [The server](#the-server).
+
+- **`--quant nvfp4`** stores the routed and shared experts as NVFP4 and everything else as the `q4tp` profile does. A
+  draft-head file (`.mtp.cmf`) beside it has to be `nvfp4` too.
+- **The drafter** `<model>.dflash.cmf` is loaded when it lies beside the file. It drafts a block a round; greedy requests
+  accept by argmax, sampled ones draw at every row of the window, so they draft too. `CMF_DFLASH_PICK=mtp` keeps the MTP
+  head, `CMF_DFLASH=0` leaves the drafter out.
+- **A prompt** reads its experts on the FP4 cores with the inputs rounded to NVFP4 in two terms, its sparse attention over
+  the blocks that eight neighbouring queries keep together, and the gated delta rule 16 tokens a step with the state held
+  in the accumulators of the tensor cores.
+
+RTX PRO 6000 Blackwell Server Edition, `cortiq serve`, one request at a time, greedy, 1 024 new tokens, tok/s:
+
+| | 0.9.44, `q4tp` | `q4tp` | `nvfp4` |
+|---|---:|---:|---:|
+| decode, thinking on: conversation | 302 | 384 | 337 |
+| decode, thinking on: JSON | 414 | 717 | 618 |
+| decode, thinking on: prose | 265 | 285 | 263 |
+| decode, thinking off: conversation | 183 | 329 | 331 |
+| decode, thinking off: JSON | 183 | 592 | 573 |
+| decode, thinking off: prose | 183 | 269 | 261 |
+| prompt of 16 700 tokens | 9 645 | 17 107 | 17 281 |
+| prompt of 33 400 tokens | 8 159 | 16 927 | 17 335 |
+| peak card memory, GB | 25.6 | 25.9 | 27.1 |
+
+0.9.44 drafts with the MTP head, and with thinking off it does not draft on CUDA at all: that was a defect, so the rows with
+thinking on are the ones that compare the kernels and the drafters. With the MTP head the `q4tp` file now decodes them at 340,
+458 and 301 tok/s; without any draft both files decode at 208, against 187 in 0.9.44. At temperature 0.7 and top-p 0.95
+the three texts run at 257, 389 and 217 tok/s against 170 in 0.9.44. Greedy text can differ between drafters: the rows of
+a window are not rounded exactly as a single row is.
+
+Perplexity over windows of 16 384 tokens (6 a text), lower is better:
+
+| | 0.9.44, `q4tp` | `q4tp` | `nvfp4` |
+|---|---:|---:|---:|
+| wikitext-2 | 6.825 | 6.818 | 6.787 |
+| source code | 2.961 | 2.960 | 2.947 |
+
+The idea of NVFP4 experts and the block-union attention come from NInfer (Apache-2.0) and Basalt (MIT). No other Blackwell
+card was measured here.
+
+The kernels a prompt and a window run on are shared with older cards. NVIDIA L4 (24 GB), the same `q4tp` file, MTP head:
+
+| | 0.9.44 | now |
+|---|---:|---:|
+| decode, thinking on: conversation / JSON / prose, tok/s | 89 / 123 / 80 | 90 / 117 / 76 |
+| decode, thinking off, tok/s | 56 / 56 / 56 | 88 / 120 / 78 |
+| decode without drafts, tok/s | 56 | 57 |
+| prompt of 16 700 tokens, tok/s | 1 741 | 2 480 |
+| prompt of 33 400 tokens, tok/s | 1 438 | 2 458 |
+| peak card memory, GB | 23.5 | 23.5 |
+| perplexity, 4 windows of 16 384 tokens, text / code | 5.787 / 3.233 | 5.793 / 3.231 |
+
+A round of drafts takes 22 ms in both versions; the rates with thinking differ because the replies do.
+With the DFlash 2 drafter the L4 decodes the three texts at 88, 152 and 73 tok/s, thinking off, and holds 1.5 GB less.
+
 ## Qwen4-35B-A3B with a loop adapter
 
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) is an adapter that lets the
@@ -748,6 +817,12 @@ from the disk.
 | `CMF_QWEN_LOOPS=N` (`--loops N`) | passes of layers 12–27 for a Qwen4-35B-A3B file with a loop sidecar beside it; 1: the plain model. Default: the sidecar's count |
 | `CMF_QWEN_LOOP_KV=per_loop\|last_loop` (`--kv-cache`) | the state of those layers per pass (default, as the adapter was trained) or one set, which reads a prompt token by token and runs no draft round |
 | `CMF_QWEN_LOOP_MTP=0` | no draft rounds under the loop |
+| `CMF_QWEN_PDL=0\|1` | programmatic dependent launch for Qwen4-35B-A3B. Default: on from compute capability 12.0 |
+| `CMF_QWEN_PROMPT_FP4=0\|1\|2` | a prompt chunk's NVFP4 experts with f16 inputs (0) or on the FP4 tensor cores with the inputs in one or two terms. Default 2 |
+| `CMF_QWEN_QSA_UNION=0`, `CMF_QWEN_SCAN_TC=0`, `CMF_QWEN_SCAN_B=0`, `CMF_QWEN_HC_UF=0` | the prompt's dense attention; its delta rule in f32, or a token a step; its hyper-connection fold as a GEMM and a launch of its own |
+| `CMF_QWEN_CUDA_CHUNK=N` | prompt rows a chunk for this model (`CMF_CUDA_BATCH` does not apply): 8192 with 36 GB or more, 4096 below, 1024 under 26 GB |
+| `CMF_QWEN_DFLASH_KEEP=P` | a DFlash round keeps the drafts likely to stand with at least this chance. Default 0.4 |
+| `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B without the DFlash file that lies beside it; the MTP head drafts instead |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` and the perplexity path score a Fast Code stack one decode step at a time instead of in prompt chunks on the card |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | the prompt's precision, see above |
 | `CMF_CUDA_BATCH=N` | prompt rows per chunk, 1024 by default |

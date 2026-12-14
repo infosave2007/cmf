@@ -2071,6 +2071,12 @@ pub(crate) enum Quant {
     /// keeps one codec — and every other tensor gets exactly what the
     /// `q4tp` profile gives it.
     Fp4,
+    /// NVIDIA NVFP4 (`nvfp4` dtype 22): E2M1 codes, one UE4M3 scale per 16
+    /// elements, one f32 factor per tensor, 4.5 bits/weight. `--quant nvfp4`
+    /// is the MoE profile for Blackwell cards: every routed and shared expert
+    /// matrix takes this codec and every other tensor gets exactly what the
+    /// `q4tp` profile gives it. `--tensor-quant PATTERN=nvfp4` is the codec alone.
+    Nvfp4,
 }
 
 /// Whether `name` is a routed or shared expert's gate/up/down matrix — the
@@ -2149,6 +2155,12 @@ pub(crate) fn quantize_2d(
             cortiq_core::mxfp4::quantize(vals, out_dim, in_dim),
         ),
         Quant::Mxfp4 => (TensorDtype::Q8_2f, encode_q8_2f(vals, out_dim, in_dim)),
+        // a matrix the codec does not take (a row length that is not a
+        // multiple of 16, values that are not finite) goes to q8_2f
+        Quant::Nvfp4 => match cortiq_core::nvfp4::quantize(vals, out_dim, in_dim) {
+            Ok(p) => (TensorDtype::Nvfp4, p),
+            Err(_) => (TensorDtype::Q8_2f, encode_q8_2f(vals, out_dim, in_dim)),
+        },
         // The profile resolves per tensor (`profile_quant`); a direct caller
         // gets the profile's expert codec.
         Quant::Fp4 => quantize_2d(Quant::Mxfp4, vals, out_dim, in_dim),
@@ -2172,8 +2184,9 @@ pub(crate) fn parse_quant(s: &str) -> anyhow::Result<Quant> {
         "q1t" | "q1_ternary" => Quant::Q1t,
         "mxfp4" | "mx_fp4" => Quant::Mxfp4,
         "fp4" => Quant::Fp4,
+        "nvfp4" | "nv_fp4" => Quant::Nvfp4,
         other => anyhow::bail!(
-            "unknown quant '{other}' (use q8, q8_2f, q4, q4t, q4tp, q2tp, q2tp_affine, f16, vbit, q1, q1p, q1s, q1t, mxfp4, or fp4)"
+            "unknown quant '{other}' (use q8, q8_2f, q4, q4t, q4tp, q2tp, q2tp_affine, f16, vbit, q1, q1p, q1s, q1t, mxfp4, fp4, or nvfp4)"
         ),
     })
 }
@@ -2195,6 +2208,7 @@ pub(crate) fn quant_name(quant: Quant) -> &'static str {
         Quant::Q1t => "q1t",
         Quant::Mxfp4 => "mxfp4",
         Quant::Fp4 => "fp4",
+        Quant::Nvfp4 => "nvfp4",
     }
 }
 
@@ -2204,11 +2218,11 @@ pub(crate) fn quant_name(quant: Quant) -> &'static str {
 /// on q2tp. Keeping this decision here means every requested output sees the
 /// same decoded source tensor and only the encoder differs.
 fn profile_quant(arch: &ModelArch, requested: Quant, name: &str) -> Quant {
-    if matches!(requested, Quant::Fp4) {
+    if matches!(requested, Quant::Fp4 | Quant::Nvfp4) {
         // Experts on the native FP4 codec, everything else exactly as the
         // q4tp profile places it (skeleton q8_2f rules included).
         return if fp4_expert_matrix(name) {
-            Quant::Mxfp4
+            if requested == Quant::Fp4 { Quant::Mxfp4 } else { Quant::Nvfp4 }
         } else {
             profile_quant(arch, Quant::Q4TiledP, name)
         };
@@ -7295,8 +7309,9 @@ fn dflash_tensor_specs(g: &cortiq_engine::dflash::Geometry) -> Vec<(String, Vec<
 }
 
 /// The geometry a DFlash 2 `config.json` declares; anything this converter
-/// and the engine's drafter do not implement is refused here.
-fn dflash_geometry(config: &serde_json::Value) -> anyhow::Result<cortiq_engine::dflash::Geometry> {
+/// and the engine's drafter do not implement is refused here. `target_layers`: the converted target's depth, for a
+/// config that does not name it.
+fn dflash_geometry(config: &serde_json::Value, target_layers: usize) -> anyhow::Result<cortiq_engine::dflash::Geometry> {
     let int = |v: &serde_json::Value, k: &str| -> anyhow::Result<usize> {
         v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: config has no integer {k}"))
     };
@@ -7311,9 +7326,9 @@ fn dflash_geometry(config: &serde_json::Value) -> anyhow::Result<cortiq_engine::
         "DFlash sidecar: only the default rotary positions are implemented"
     );
     anyhow::ensure!(config.get("hidden_act").and_then(|v| v.as_str()) == Some("silu"), "DFlash sidecar: hidden_act must be silu");
-    // The block is non-causal by design; SpecForge-trained configs
-    // (MNN-Pocket-0.3B-DFlash2) leave the key out, so only `true` is refused.
-    anyhow::ensure!(config.get("is_causal").and_then(|v| v.as_bool()) != Some(true), "DFlash sidecar: the block must be non-causal");
+    // A block's rows see each other both ways unless the config says causal (SpecForge's Qwen4 drafters do; the key
+    // is absent in MNN-Pocket-0.3B-DFlash2, whose block is not).
+    let causal = config.get("is_causal").and_then(|v| v.as_bool()) == Some(true);
     anyhow::ensure!(config.get("attention_bias").and_then(|v| v.as_bool()) != Some(true), "DFlash sidecar: attention biases are not implemented");
     let taps = d
         .get("target_layer_ids")
@@ -7362,10 +7377,15 @@ fn dflash_geometry(config: &serde_json::Value) -> anyhow::Result<cortiq_engine::
         selector_rank: int(d, "selector_rank")?,
         selector_top: int(d, "selector_top_k")?,
         taps,
-        target_layers: int(config, "num_target_layers")?,
+        // null in SpecForge's Qwen4 drafters: the converted target says it
+        target_layers: match config.get("num_target_layers") {
+            None | Some(serde_json::Value::Null) => target_layers,
+            Some(_) => int(config, "num_target_layers")?,
+        },
         window,
         windows,
         no_rope,
+        causal,
         rope_theta: rope.get("rope_theta").and_then(|v| v.as_f64()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: rope_parameters.rope_theta missing"))?,
         eps: config.get("rms_norm_eps").and_then(|v| v.as_f64()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: rms_norm_eps missing"))?,
     };
@@ -7398,11 +7418,10 @@ pub fn write_dflash_sidecar(model_dir: &Path, base_output: &Path, quant: &str) -
     let config_path = model_dir.join("config.json");
     let config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&config_path).map_err(|e| anyhow::anyhow!("DFlash sidecar: {}: {e}", config_path.display()))?)?;
-    let g = dflash_geometry(&config)?;
-
     // the target this draft was trained on: its depth, width and vocabulary,
     // and the embedding and head the draft shares with it
     let base = cortiq_core::CmfModel::open(base_output).map_err(|e| anyhow::anyhow!("DFlash sidecar: open base {}: {e}", base_output.display()))?;
+    let g = dflash_geometry(&config, base.arch().num_layers)?;
     let filename = base_output.file_name().and_then(|v| v.to_str()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: --output must be a UTF-8 base .cmf filename"))?;
     anyhow::ensure!(
         filename.ends_with(".cmf") && !filename.ends_with(".mtp.cmf") && !filename.ends_with(".dspark.cmf") && !filename.ends_with(".dflash.cmf"),
@@ -12206,7 +12225,8 @@ pub fn run_convert_multi_excluding(
         | Quant::Q2TiledP
         | Quant::Q2TiledPAffine
         | Quant::Mxfp4
-        | Quant::Fp4 => QuantType::Q4Block,
+        | Quant::Fp4
+        | Quant::Nvfp4 => QuantType::Q4Block,
         // File-level label only (per-tensor truth is in the directory);
         // Vbit is the closest existing informational bucket for q1.
         Quant::Q1 | Quant::Q1p | Quant::Q1s | Quant::Q1t => QuantType::Vbit,
@@ -19282,6 +19302,10 @@ mod dspark_sidecar_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "convert_dflash_tests.rs"]
+mod dflash_tests;
 
 /// Native FP4: the `mxfp4` codec, the `fp4` profile and the NVFP4 decoder.
 #[cfg(test)]

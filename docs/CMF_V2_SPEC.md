@@ -310,6 +310,7 @@ Numbering shared with `.vmfc` (ids are never reused):
 | 15 | `q4tp`    | ✅ read/write — `q4_tiled` nibbles with the per-tile scale as a 5-bit rung on a per-row ladder (`--quant q4tp`, or `requant` in place) |
 | 20 | `q1g`     | ✅ read/write — 1-bit binary with ONE f16 scale per 128-group, sign and scale planes (1.125 bpw); lossless `requant --quant q1g` of a `q1` file whose tile scales agree per 128-group (Bonsai class), `requant --quant q1` back |
 | 21 | `mxfp4`   | ✅ read/write — OCP MX FP4: E2M1 codes + one E8M0 scale per 32 elements, code and scale planes (4.25 bpw); lossless re-pack of OCP MXFP4 checkpoints (DeepSeek-V4/V4.1 experts) by `convert --quant fp4` / `--tensor-quant PATTERN=mxfp4`, OCP-rule quantization of float sources |
+| 22 | `nvfp4`   | ✅ read/write — NVIDIA NVFP4: E2M1 codes + one E4M3 scale per 16 elements + one f32 factor per tensor, code and scale planes (4.5 bpw); the operand form of Blackwell's FP4 tensor cores (`convert --quant nvfp4`: the experts of a Qwen4 file), lossless re-pack of NVFP4 checkpoints |
 
 ### 3.2 Quant layouts (canon = `.vmfc`: "quants first, then scales")
 
@@ -399,6 +400,15 @@ Numbering shared with `.vmfc` (ids are never reused):
   (an all-zero group gets scale byte 0, a non-finite group scale 255),
   elements divided by `2^e`, rounded to nearest-even on the E2M1 grid and
   saturated to ±6; zero is code 0.
+- **`nvfp4`** (2-D only, `in % 16 == 0`):
+  `[E2M1 codes: rows·in/2][E4M3 scales: rows·in/16][f32 factor: 4 bytes]` —
+  the code plane is `mxfp4`'s; scale byte g of row r covers elements
+  16g..16g+16. `w = E2M1(code)·E4M3(scale)·factor`: bit 7 of a scale is
+  ignored, exponent bits 6..3 (bias 7), mantissa bits 2..0, a zero exponent
+  is the subnormal `m·2⁻⁹`, `0x7F` reads as zero. An encoder quantizing
+  floats sets the factor to `amax / (6·448)` of the matrix and takes, for
+  every 16 elements, the scale with the least squared error; a value that is
+  not finite is refused.
 - **`q1s`** (2-D only, `in % 32 == 0`): a `q1` base (identical 6-byte
   tiles; outliers are EXCLUDED from the group scale) followed by a
   sparse high-precision overlay: `[u32 count]` then
