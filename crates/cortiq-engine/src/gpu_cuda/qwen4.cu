@@ -2269,6 +2269,18 @@ extern "C" __global__ void q4_h16_f32(const uint4* __restrict__ src, float* __re
     d[224] = h2f((u16)(w.w >> 16));
 }
 
+// The 16 int8 codes of a word (low byte first) as floats, exact and without I2F (a quarter-rate instruction): each
+// byte with its sign bit flipped goes under the exponent of 2^23, and 2^23 + 128 comes off. For the q8 matvecs and HC_Q8.
+__device__ __forceinline__ void q8_dec16(const uint4 w, float* wf) {
+    const u32 v[4] = {w.x ^ 0x80808080u, w.y ^ 0x80808080u, w.z ^ 0x80808080u, w.w ^ 0x80808080u};
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+            wf[4 * j + k] = __int_as_float((int)__byte_perm(v[j], 0x4B000000u, 0x7440u + (u32)k)) - 8388736.0f;
+    }
+}
+
 #if Q4_V100
 // Up to five matvecs of one input over NB rows: y_j [NB][rows_j] = W_j x.
 // x [NB] rows `xstride` apart, `cols` wide. Kind 7 = q8_2f (int8 body, row
@@ -2583,7 +2595,6 @@ __device__ __forceinline__ void mvb_t(MvJob j0, MvJob j1, MvJob j2, MvJob j3, Mv
 }
 #else
 #if MV_CONTIG
-__device__ __forceinline__ void q8_dec16(const uint4 w, float* wf);
 // Kind 7 of `mvb_t` over rows of up to MV_CMAX columns. A lane's 16 inputs lie side by side (stride MV_CS floats, a phase
 // of 128-bit loads on distinct banks): four vector loads a word and row instead of sixteen scalar ones with an address
 // multiply each. The weights of a warp's first row are asked for before the wait for the kernels before this one (they
@@ -3539,18 +3550,7 @@ Q4_SMALL(1) Q4_SMALL(2) Q4_SMALL(3) Q4_SMALL(4) Q4_SMALL(5) Q4_SMALL(6) Q4_SMALL
 #define HC_Q8 0
 #endif
 #if HC_Q8
-// The 16 int8 codes of a word (low byte first) as floats, exact and without I2F (a quarter-rate instruction): each
-// byte with its sign bit flipped goes under the exponent of 2^23, and 2^23 + 128 comes off.
-__device__ __forceinline__ void q8_dec16(const uint4 w, float* wf) {
-    const u32 v[4] = {w.x ^ 0x80808080u, w.y ^ 0x80808080u, w.z ^ 0x80808080u, w.w ^ 0x80808080u};
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-#pragma unroll
-        for (int k = 0; k < 4; k++)
-            wf[4 * j + k] = __int_as_float((int)__byte_perm(v[j], 0x4B000000u, 0x7440u + (u32)k)) - 8388736.0f;
-    }
-}
-// Its dot with staged values `st` apart.
+// The dot of `q8_dec16` values with staged ones staged values `st` apart.
 __device__ __forceinline__ float q8_acc(const float* wf, const float* p, int st) {
     float a = 0.0f;
 #pragma unroll

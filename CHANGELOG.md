@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `--quant nvfp4` (dtype 22): the experts of a mixture as NVIDIA NVFP4, the rest as the `q4tp` profile. On compute
+  capability 12.0 the CUDA backend multiplies them by the FP4 tensor cores straight from the file's bytes.
+- A DFlash 2 drafter for Qwen4-35B-A3B on CUDA: `<model>.dflash.cmf` beside the file is loaded and drafts a block a round
+  (`CMF_DFLASH_PICK=mtp` keeps the MTP head).
+- Sampled requests draft on the CUDA card too: the sampler draws at each row of the window.
+
+### Performance
+- Qwen4-35B-A3B on an RTX PRO 6000 Blackwell against 0.9.44, the same `q4tp` file and prompts, greedy, `cortiq serve`:
+  conversation @BC@ → @QC@ tok/s, JSON @BS@ → @QS@, prose @BP@ → @QP@; a prompt of 33 400 tokens @B32@ → @Q32@ tok/s, and
+  @N32@ with the `nvfp4` file. Perplexity on windows of 16 384 tokens stays where it was. Tables in `docs/CUDA.md`.
+  - A prompt's sparse attention runs over the blocks that eight queries keep together, its gated delta rule on tensor cores
+    16 tokens a step, its hyper-connections fold in the launch that makes them.
+  - Kernels ask for their weights before they wait for the one ahead (programmatic dependent launch, on by default from
+    compute capability 12.0).
+
+### Fixed
+- A greedy chat with thinking off drafts on CUDA again.
+
 ## [0.9.44] — 2026-12-13
 
 ### Performance

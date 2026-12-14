@@ -7,7 +7,8 @@
 //   d = (I + L)^-1 diag(b) (v - diag(G) K S),   o = diag(G) Q S + N d,   N[t][s] = R[t][s] (q[t] . k[s])  for s <= t,
 // and the state after it is  G[B - 1] S + K^T diag(R[B - 1][s]) d.  The B x B matrices do not depend on the state, so
 // `q4_gdn_ctl` makes those of every run at once; `q4_gdn_blk` then walks the runs, n / B dependent steps. f32
-// throughout, the same sums as the token scan in another order. Appended to `qwen4.cu`.
+// throughout, the same sums as the token scan in another order. Sixteen tokens a step is the choice of NInfer
+// (Apache-2.0) and of Basalt (MIT), which adapts it; the kernels are written here. Appended to `qwen4.cu`.
 #define GDN_B 16
 #define GDN_CTL (2 * GDN_B * GDN_B + 2 * GDN_B)
 
