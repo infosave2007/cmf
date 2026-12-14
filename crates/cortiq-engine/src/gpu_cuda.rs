@@ -1936,6 +1936,39 @@ impl Ctx {
         ldc: usize,
         mode: Gemm,
     ) -> Res<()> {
+        if !KT_ON.load(Ordering::Relaxed) {
+            return unsafe { self.gemm_run(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, cptr, ldc, mode) };
+        }
+        // a timed GEMM is a row of its own in the table, by its shape
+        let key = (m & 0x3fff) | (k & 0x3fff) << 14 | (n & 0xffff) << 28;
+        KT_NAMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, format!("gemm {m}x{n}x{k}"));
+        let start = cu::event::create(cs::CUevent_flags::CU_EVENT_DEFAULT).map_err(derr)?;
+        unsafe { cu::event::record(start, self.stream) }.map_err(derr)?;
+        let r = unsafe { self.gemm_run(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, cptr, ldc, mode) };
+        let end = cu::event::create(cs::CUevent_flags::CU_EVENT_DEFAULT).map_err(derr)?;
+        unsafe { cu::event::record(end, self.stream) }.map_err(derr)?;
+        KT_EVENTS.lock().unwrap().push(KtEvent(key, start, end));
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemm_run(
+        &self,
+        ta: bool,
+        tb: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: u64,
+        lda: usize,
+        b: u64,
+        ldb: usize,
+        beta: f32,
+        cptr: u64,
+        ldc: usize,
+        mode: Gemm,
+    ) -> Res<()> {
         let op = |t| if t { bl::cublasOperation_t::CUBLAS_OP_T } else { bl::cublasOperation_t::CUBLAS_OP_N };
         let s = unsafe {
             if mode == Gemm::F32 {

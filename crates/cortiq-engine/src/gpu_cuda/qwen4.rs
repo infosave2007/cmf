@@ -5688,7 +5688,15 @@ impl Dev {
             };
             let own = |li: usize| ple(li + lo);
             let o = if i + 1 == ns { out.take().unwrap_or(Out::None) } else { Out::Pipe };
+            // `CMF_QWEN_KT_CHUNK=1`: the kernel times of a prompt's chunks, the first one left out
+            let timed = pos0 > 0 && emb.len() / seg.k.d.h > SMALL_ROWS && std::env::var("CMF_QWEN_KT_CHUNK").is_ok_and(|v| v.trim() == "1");
+            if timed {
+                seg.profiler_range(true);
+            }
             super::on_card(seg.k.c, || seg.run(&layers[lo..hi], input, &own, pos0, hold, o, None))?;
+            if timed {
+                seg.profiler_range(false);
+            }
             *launch_ms += seg.launch_ms;
             trace.extend(seg.trace.drain(..).map(|(what, li, v)| (what, li + lo, v)));
             prev = Some((seg.k.c, seg.k.s.hyper.ptr, seg.done_ev, emb.len() / seg.k.d.h));
