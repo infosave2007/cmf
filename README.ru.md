@@ -114,14 +114,17 @@ cortiq import-gguf model.gguf --output model.cmf
 cortiq verify model.cmf
 ```
 
-Сервер с OpenAI-совместимым API (чат и completions, с потоком и без, веб-панель на том же порту;
-`--host 127.0.0.1` оставляет его локальным):
+Сервер с OpenAI-совместимым API (чат и completions, с потоком и без; `--host 127.0.0.1` оставляет его локальным):
 
 ```sh
 cortiq serve model.cmf --port 8080
 curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"model": "cmf", "messages": [{"role": "user", "content": "Привет"}]}'
 ```
+
+После запуска консоль показывает, какие адреса открыть и что вписать в ZCode, Cline или Open WebUI. На том же порту
+веб-интерфейс (английский, русский, китайский): чат, скорость каждого ответа, монитор запросов к API и настройки с
+кнопками «Копировать»: [docs/SERVER.ru.md](docs/SERVER.ru.md).
 
 Рассуждения думающей модели приходят в `reasoning_content`, ответ — в `content`;
 `"reasoning_format": "none"` оставляет рассуждения в `content` в виде `<think>…</think>`.

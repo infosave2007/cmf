@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cortiq</title>
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/" data-view="overview"><img src="/assets/icon.svg" alt="" width="26" height="26"><span>Cortiq</span></a>
+  <nav id="nav" data-t-label="nav.label">
+    <a href="/" data-view="overview" data-t="nav.overview">Overview</a>
+    <a href="/chat" data-view="chat" data-t="nav.chat">Chat</a>
+    <a href="/api-monitor" data-view="monitor"><span data-t="nav.monitor">API monitor</span><b id="nav-running" class="count" hidden></b></a>
+    <a href="/connect" data-view="connect" data-t="nav.connect">Connect</a>
+  </nav>
+  <div class="tools">
+    <span id="state" class="state" role="status"><i></i><span id="state-text"></span></span>
+    <label class="lang"><span class="sr" data-t="lang.label">Language</span>
+      <select id="lang"><option value="en">English</option><option value="ru">Русский</option><option value="zh">中文</option></select>
+    </label>
+    <button id="theme" class="icon" type="button" data-t-label="theme.toggle" data-t-title="theme.toggle"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M10 2.5a7.5 7.5 0 1 0 0 15z" fill="currentColor"/><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></button>
+  </div>
+</header>
+
+<main id="overview" class="view" hidden>
+  <section class="hero">
+    <div>
+      <h1 id="ov-model">&nbsp;</h1>
+      <p id="ov-facts" class="muted"></p>
+    </div>
+    <div class="actions">
+      <a class="btn primary" href="/chat" data-view="chat" data-t="overview.openChat">Open chat</a>
+      <a class="btn" href="/connect" data-view="connect" data-t="overview.connectApp">Connect an app</a>
+    </div>
+  </section>
+
+  <section class="tiles">
+    <div class="tile"><h2 data-t="tile.answer">Answer speed</h2><p class="big"><span id="t-decode">—</span> <small data-t="unit.tps">tok/s</small></p><p id="t-decode-sub" class="muted"></p></div>
+    <div class="tile"><h2 data-t="tile.prompt">Prompt reading</h2><p class="big"><span id="t-prompt">—</span> <small data-t="unit.tps">tok/s</small></p><p id="t-prompt-sub" class="muted"></p></div>
+    <div class="tile"><h2 data-t="tile.requests">Requests</h2><p class="big"><span id="t-requests">0</span></p><p id="t-requests-sub" class="muted"></p></div>
+    <div class="tile"><h2 id="t-device-title"></h2><p class="big"><span id="t-device"></span> <small id="t-device-unit"></small></p><div id="t-device-bar" class="bar" hidden><i></i></div><p id="t-device-sub" class="muted"></p></div>
+  </section>
+
+  <section class="cols">
+    <div class="card">
+      <div class="card-head"><h2 data-t="chart.title">Answer speed by request</h2><span class="muted" data-t="chart.sub">tok/s, newest on the right</span></div>
+      <div id="chart" class="chart"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2 data-t="quick.title">Connect an app</h2><a href="/connect" data-view="connect" data-t="quick.more">All settings</a></div>
+      <dl id="quick" class="rows"></dl>
+    </div>
+  </section>
+
+  <section class="cols">
+    <div class="card">
+      <div class="card-head"><h2 data-t="recent.title">Latest requests</h2><a href="/api-monitor" data-view="monitor" data-t="recent.more">All requests</a></div>
+      <div id="recent"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2 data-t="model.title">Model and server</h2></div>
+      <dl id="facts" class="rows"></dl>
+    </div>
+  </section>
+
+  <section id="masks-card" class="card" hidden>
+    <div class="card-head"><h2 data-t="masks.title">Task masks</h2><span class="muted" data-t="masks.sub">A mask switches off the parts of the model a task does not need</span></div>
+    <div id="masks" class="masks"></div>
+  </section>
+</main>
+
+<main id="chat" class="view" hidden>
+  <div class="chat">
+    <div class="chat-bar">
+      <div><h1 data-t="nav.chat">Chat</h1><span id="chat-model" class="muted"></span></div>
+      <div class="actions">
+        <button id="chat-settings" class="btn" type="button" aria-expanded="false" aria-controls="chat-panel" data-t="chat.settings">Settings</button>
+        <button id="chat-new" class="btn" type="button" data-t="chat.new">New chat</button>
+      </div>
+    </div>
+    <form id="chat-panel" class="card panel" hidden>
+      <label class="wide"><span data-t="set.system">Instructions for the model</span><textarea id="set-system" rows="2" data-t-placeholder="set.systemHint"></textarea></label>
+      <label><span data-t="set.thinking">Reasoning</span>
+        <select id="set-thinking"><option value="" data-t="set.thinkingAuto">As the model does</option><option value="on" data-t="set.thinkingOn">On</option><option value="off" data-t="set.thinkingOff">Off, answer at once</option></select></label>
+      <label><span data-t="set.temperature">Temperature</span><input id="set-temperature" type="number" min="0" max="2" step="0.1" data-t-placeholder="set.modelDefault"></label>
+      <label><span data-t="set.maxTokens">Reply limit, tokens</span><input id="set-max" type="number" min="1" step="1"></label>
+    </form>
+    <div id="log" class="log" aria-live="off"></div>
+    <form id="composer" class="composer">
+      <textarea id="input" rows="1" data-t-placeholder="chat.placeholder" data-t-label="chat.placeholder"></textarea>
+      <button id="send" class="btn primary" type="submit" data-t="chat.send">Send</button>
+      <button id="stop" class="btn" type="button" hidden data-t="chat.stop">Stop</button>
+    </form>
+    <p class="hint muted" data-t="chat.hint">Enter sends, Shift+Enter starts a new line. The conversation stays in this browser tab.</p>
+  </div>
+</main>
+
+<main id="monitor" class="view" hidden>
+  <div class="page-head">
+    <div><h1 data-t="nav.monitor">API monitor</h1><p class="muted" data-t="monitor.sub">Every request to this server, with its speed and result. The texts are not kept.</p></div>
+    <div class="seg" role="group" data-t-label="monitor.filter">
+      <button type="button" data-filter="all" aria-pressed="true" data-t="monitor.all">All</button>
+      <button type="button" data-filter="running" aria-pressed="false" data-t="monitor.running">Running</button>
+      <button type="button" data-filter="failed" aria-pressed="false" data-t="monitor.failed">Errors</button>
+    </div>
+  </div>
+  <p id="monitor-totals" class="muted"></p>
+  <div id="requests"></div>
+</main>
+
+<main id="connect" class="view" hidden>
+  <div class="page-head">
+    <div><h1 data-t="connect.title">Connect an app</h1><p class="muted" data-t="connect.sub">For ZCode, Cline, Open WebUI and any other program that takes an OpenAI-compatible address.</p></div>
+    <button id="copy-all" class="btn" type="button" data-t="connect.copyAll">Copy all settings</button>
+  </div>
+  <div class="cols">
+    <div class="card">
+      <div class="card-head"><h2 data-t="connect.settings">Settings to enter</h2></div>
+      <dl id="settings" class="rows"></dl>
+      <ul class="notes">
+        <li id="note-limit"></li>
+        <li data-t="connect.noteRoom">Leave room in the context for the request, the history and the model's reasoning.</li>
+        <li id="note-context" hidden></li>
+      </ul>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2 data-t="connect.check">Check the connection</h2></div>
+      <p class="muted" data-t="connect.checkSub">Sends the model one short request through the same address your app will use.</p>
+      <button id="check" class="btn primary" type="button" data-t="connect.checkRun">Check</button>
+      <ul id="check-result" class="checks" role="status"></ul>
+    </div>
+  </div>
+  <div class="card">
+    <div class="card-head"><h2 data-t="connect.examples">Ready examples</h2>
+      <div class="seg" role="group" data-t-label="connect.examples" id="sample-tabs">
+        <button type="button" data-sample="curl" aria-pressed="true">curl</button>
+        <button type="button" data-sample="powershell" aria-pressed="false">PowerShell</button>
+        <button type="button" data-sample="python" aria-pressed="false">Python</button>
+        <button type="button" data-sample="js" aria-pressed="false">JavaScript</button>
+      </div></div>
+    <div class="code"><button class="copy" type="button" id="sample-copy" data-t="copy.copy">Copy</button><pre><code id="sample"></code></pre></div>
+  </div>
+  <div class="card">
+    <div class="card-head"><h2 data-t="connect.addresses">Addresses of this server</h2></div>
+    <dl id="addresses" class="rows"></dl>
+  </div>
+</main>
+
+<div id="tip" class="tip" hidden></div>
+<noscript>This page needs JavaScript. The API works without it: /v1/models, /v1/chat/completions.</noscript>
+<script src="/assets/app.js"></script>
+</body>
+</html>

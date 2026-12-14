@@ -1,0 +1,812 @@
+"use strict";
+// The page of `cortiq serve`: overview, chat, API monitor, connection
+// settings. No framework and no other host: the server may be offline.
+
+const $ = (id) => document.getElementById(id);
+const store = (area, key, value) => {
+  // A browser may forbid storage; the page works without it.
+  try {
+    if (value === undefined) return area().getItem("cortiq." + key);
+    if (value === null) area().removeItem("cortiq." + key);
+    else area().setItem("cortiq." + key, value);
+  } catch { /* nothing to keep it in */ }
+  return null;
+};
+const keep = (key, value) => store(() => window.localStorage, key, value);
+const keepTab = (key, value) => store(() => window.sessionStorage, key, value);
+
+/** An element: el("p", {class: "x"}, "text", child). Text is never markup. */
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...children.filter((c) => c !== null && c !== undefined && c !== false));
+  return e;
+}
+
+// ── Language ─────────────────────────────────────────────
+
+const LANGS = ["en", "ru", "zh"];
+let texts = {};
+let lang = "en";
+
+function t(key, vars = {}) {
+  const s = (texts[lang] || {})[key] ?? (texts.en || {})[key] ?? key;
+  return s.replace(/\{(\w+)\}/g, (m, name) => (name in vars ? vars[name] : m));
+}
+
+function pickLang() {
+  const saved = keep("lang");
+  if (LANGS.includes(saved)) return saved;
+  for (const l of navigator.languages || [navigator.language || "en"]) {
+    const short = l.slice(0, 2).toLowerCase();
+    if (LANGS.includes(short)) return short;
+  }
+  return "en";
+}
+
+const LOCALE = { en: "en-US", ru: "ru-RU", zh: "zh-CN" };
+const num = (n, digits = 0) =>
+  Number(n).toLocaleString(LOCALE[lang], { maximumFractionDigits: digits, minimumFractionDigits: digits });
+const speed = (n) => num(n, n < 100 ? 1 : 0);
+const secs = (ms) => t("unit.s", { n: num(ms / 1000, ms < 9950 ? 2 : 1) });
+const clock = (ms) => new Date(ms).toLocaleTimeString(LOCALE[lang], { hour12: false });
+
+function span(seconds) {
+  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60);
+  if (h) return t("unit.hm", { h, m });
+  return m ? t("unit.m", { m }) : t("unit.s", { n: Math.floor(seconds) });
+}
+
+function applyLang() {
+  document.documentElement.lang = lang === "zh" ? "zh-CN" : lang;
+  $("lang").value = lang;
+  for (const e of document.querySelectorAll("[data-t]")) e.textContent = t(e.dataset.t);
+  for (const e of document.querySelectorAll("[data-t-title]")) e.title = t(e.dataset.tTitle);
+  for (const e of document.querySelectorAll("[data-t-label]")) e.setAttribute("aria-label", t(e.dataset.tLabel));
+  for (const e of document.querySelectorAll("[data-t-placeholder]")) e.placeholder = t(e.dataset.tPlaceholder);
+  drawn = {};
+  render();
+  drawChat();
+}
+
+// ── Views ────────────────────────────────────────────────
+
+const VIEWS = { overview: "/", chat: "/chat", monitor: "/api-monitor", connect: "/connect" };
+const TITLES = { overview: "nav.overview", chat: "nav.chat", monitor: "nav.monitor", connect: "nav.connect" };
+let view = "overview";
+
+function viewOf(path) {
+  const p = path.replace(/\/+$/, "") || "/";
+  return Object.keys(VIEWS).find((v) => VIEWS[v] === p) || "overview";
+}
+
+function show(next, push) {
+  view = next;
+  if (push) history.pushState(null, "", VIEWS[next]);
+  for (const v of Object.keys(VIEWS)) $(v).hidden = v !== next;
+  for (const a of document.querySelectorAll("nav a")) {
+    if (a.dataset.view === next) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  }
+  if (push) window.scrollTo(0, 0);
+  drawn = {};
+  render();
+  if (next === "chat") { toEnd(); $("input").focus({ preventScroll: true }); }
+  poll();
+}
+
+// ── Data ─────────────────────────────────────────────────
+
+let info = null;       // /v1/cortiq/overview
+let log = null;        // /v1/cortiq/requests
+let masks = [];
+let online = null;     // null until the first answer
+let timer = 0;
+let polling = false;
+
+async function getJson(path) {
+  const r = await fetch(path, { cache: "no-store" });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+async function poll() {
+  if (polling) return;
+  polling = true;
+  clearTimeout(timer);
+  try {
+    [info, log] = await Promise.all([getJson("/v1/cortiq/overview"), getJson("/v1/cortiq/requests")]);
+    online = true;
+  } catch {
+    online = false;
+  }
+  polling = false;
+  render();
+  const busy = log && log.running > 0;
+  if (!document.hidden) timer = setTimeout(poll, online ? (busy ? 700 : 2000) : 3000);
+}
+
+async function loadMasks() {
+  try { masks = (await getJson("/v1/cortiq/masks")).masks || []; } catch { masks = []; }
+  render();
+}
+
+// ── Pieces ───────────────────────────────────────────────
+
+/** Redraw `box` only when what it shows has changed: a poll must not take
+ *  away a selection or the focus. */
+let drawn = {};
+function draw(box, key, make) {
+  const k = JSON.stringify(key);
+  if (drawn[box] === k) return;
+  drawn[box] = k;
+  $(box).replaceChildren(...[].concat(make()));
+}
+
+async function copy(text, button) {
+  let ok = true;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Outside https and localhost the clipboard API is closed.
+    const a = el("textarea", { class: "sr" });
+    a.value = text;
+    document.body.append(a);
+    a.select();
+    ok = document.execCommand("copy");
+    a.remove();
+  }
+  if (button.dataset.was === undefined) button.dataset.was = button.textContent;
+  button.textContent = ok ? t("copy.done") : t("copy.failed");
+  button.classList.toggle("done", ok);
+  setTimeout(() => {
+    button.textContent = button.dataset.was;
+    delete button.dataset.was;
+    button.classList.remove("done");
+  }, 1400);
+}
+
+const copyButton = (text, what) =>
+  el("button", { class: "copy", type: "button", "aria-label": `${t("copy.copy")}: ${what}`, onclick: (e) => copy(text, e.currentTarget) }, t("copy.copy"));
+
+/** One row of a list: a name, a value, a note under it, a copy button. */
+function row(name, value, { mono = false, note = null, copied = null, link = null } = {}) {
+  const shown = link ? el("a", { href: link, target: "_blank", rel: "noopener" }, value) : value;
+  return el("div", {},
+    el("dt", {}, name),
+    el("dd", { class: mono ? "mono" : null }, shown, note && el("small", {}, note)),
+    copied === null ? null : copyButton(copied, name));
+}
+
+const origin = () => window.location.origin;
+const baseUrl = () => origin() + info.connection.base_path;
+
+function settings() {
+  const c = info.connection;
+  return [
+    { name: t("conn.baseUrl"), key: "Base URL", value: baseUrl() },
+    { name: t("conn.format"), key: "API format", value: "Chat completions", note: "POST /chat/completions" },
+    { name: t("conn.key"), key: "API key", value: c.api_key, note: t("conn.keyNote") },
+    { name: t("conn.model"), key: "Model ID", value: c.model_id },
+    { name: t("conn.context"), key: "Context window", value: String(c.context_window) },
+    { name: t("conn.output"), key: "Max output tokens", value: String(c.max_output_tokens), note: t("conn.outputNote") },
+  ];
+}
+
+const device = () => ({ gpu: info.device.kind === "gpu", ...info.device });
+
+// ── Overview ─────────────────────────────────────────────
+
+const PHASES = { waiting: "phase.waiting", writing: "phase.writing", done: "phase.done", failed: "phase.failed", cancelled: "phase.cancelled" };
+const FINISH = { stop: "finish.stop", length: "finish.length", loop: "finish.loop", tool_calls: "finish.tools" };
+
+const answered = () => (log ? log.requests.filter((r) => r.decode_per_second && !isOpen(r)) : []);
+/** The speed of reading the prompt. A few new tokens take the time of one
+ *  step whatever the speed, so a short prompt measures nothing. */
+const readSpeed = (r) => (r.prompt_tokens - (r.cached_tokens || 0) >= 64 ? r.prompt_per_second : null);
+const isOpen = (r) => r.phase === "waiting" || r.phase === "writing";
+
+function renderTop() {
+  const s = $("state");
+  const running = log ? log.running : 0;
+  s.className = "state " + (online === false ? "off" : running ? "busy" : online ? "ok" : "");
+  $("state-text").textContent =
+    online === null ? t("state.connecting") : !online ? t("state.off") : running ? t("state.busy", { n: num(running) }) : t("state.ready");
+  $("nav-running").hidden = !running;
+  $("nav-running").textContent = running;
+  document.title = `${t(TITLES[view])} · Cortiq`;
+}
+
+function renderOverview() {
+  const m = info.model, d = device(), done = answered();
+  $("ov-model").textContent = m.id;
+  $("ov-facts").textContent = [
+    d.gpu ? `${d.name} · ${d.api}` : t("device.cpu"),
+    t("fact.context", { n: num(info.connection.context_window) }),
+    info.slots.total > 1 ? t("fact.slots", { n: num(info.slots.total) }) : null,
+  ].filter(Boolean).join(" · ");
+
+  const last = done[0];
+  const read = log.requests.find((r) => readSpeed(r) && !isOpen(r));
+  const live = log.requests.find((r) => r.phase === "writing" && r.decode_per_second);
+  const decode = live || last;
+  $("t-decode").textContent = decode ? speed(decode.decode_per_second) : "—";
+  $("t-decode-sub").textContent = live ? t("tile.now")
+    : last ? t("tile.best", { n: speed(Math.max(log.totals.best_decode_per_second, last.decode_per_second)) })
+    : t("tile.none");
+  $("t-prompt").textContent = read ? speed(readSpeed(read)) : "—";
+  $("t-prompt-sub").textContent = read
+    ? t("tile.lastPrompt", { n: num(read.prompt_tokens - (read.cached_tokens || 0)) }) : t("tile.none");
+  $("t-requests").textContent = num(log.totals.requests);
+  $("t-requests-sub").textContent = log.totals.failed
+    ? t("tile.running", { n: num(log.running) }) + " · " + t("tile.failed", { n: num(log.totals.failed) })
+    : t("tile.running", { n: num(log.running) });
+
+  // A card with memory of its own shows how full it is; Apple's shares the
+  // computer's, and a processor has its threads.
+  const counted = d.gpu && d.memory_used_mb !== undefined, limit = d.memory_limit_mb;
+  $("t-device-title").textContent = counted ? t("tile.vram") : t("tile.device");
+  $("t-device").textContent = counted ? num(d.memory_used_mb / 1024, 1) : d.gpu ? d.name : t("device.cpu");
+  $("t-device").parentElement.classList.toggle("text", !counted);
+  $("t-device-unit").textContent = counted ? t("unit.gb") : "";
+  $("t-device-bar").hidden = !(counted && limit > 0);
+  if (counted && limit > 0) $("t-device-bar").firstElementChild.style.width = `${Math.min(100, (d.memory_used_mb / limit) * 100)}%`;
+  $("t-device-sub").textContent = counted
+    ? (limit > 0 ? t("tile.vramOf", { n: num(limit / 1024, 1) }) : d.name)
+    : d.gpu ? t("tile.shared", { api: d.api }) : t("tile.threads", { n: num(d.threads) });
+
+  drawChart(done.slice(0, 30).reverse());
+  draw("quick", [lang, info.connection, origin()], () =>
+    settings().filter((s) => ["Base URL", "API key", "Model ID"].includes(s.key))
+      .map((s) => row(s.name, s.value, { mono: true, copied: s.value })));
+  const newest = log.requests.slice(0, 5);
+  draw("recent", [lang, newest], () => (newest.length ? requestTable(newest, true) : emptyRequests()));
+
+  const facts = [
+    [t("fact.file"), m.file],
+    [t("fact.arch"), `${m.architecture} · ${t("fact.layers", { n: num(m.layers) })}`],
+    [t("fact.params"), m.params >= 1e9 ? t("fact.billion", { n: num(m.params / 1e9, 1) }) : t("fact.million", { n: num(m.params / 1e6) })],
+    [t("fact.quant"), m.weights.map((w) => `${w.format} ${num(w.share * 100)} %`).join(", ")],
+    [t("fact.tools"), info.capabilities.tools ? t("yes") : t("no")],
+    m.skills.length ? [t("fact.skills"), m.skills.join(", ")] : null,
+    [t("fact.uptime"), span(info.performance.uptime_seconds)],
+    [t("fact.version"), `cortiq ${info.version}`],
+  ].filter(Boolean);
+  draw("facts", [lang, facts], () => facts.map(([k, v]) => row(k, v)));
+
+  $("masks-card").hidden = masks.length === 0;
+  draw("masks", [lang, masks, info.active_task], () => masks.map((k) =>
+    el("button", { type: "button", class: "mask", "aria-pressed": String(k.name === info.active_task), onclick: () => switchMask(k.name) },
+      el("b", {}, k.name), el("small", {}, t("masks.off", { n: num(k.sparsity * 100) })))));
+}
+
+async function switchMask(task) {
+  await fetch("/v1/cortiq/switch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ task }) }).catch(() => {});
+  poll();
+}
+
+/** Round steps for the axis: 1, 2 or 5 times a power of ten. */
+function ticks(max) {
+  const raw = max / 3, p = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((k) => k * p).find((s) => s >= raw);
+  const out = [];
+  for (let v = 0; v < max + step * 0.999; v += step) out.push(v);
+  return out;
+}
+
+const svg = (tag, attrs, ...kids) => {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  e.append(...kids);
+  return e;
+};
+
+function drawChart(rows) {
+  const width = $("chart").clientWidth;
+  if (!width) return;
+  draw("chart", [lang, width, rows.map((r) => r.id)], () => {
+    if (!rows.length) {
+      return el("div", { class: "empty" }, el("p", {}, t("chart.empty")),
+        el("a", { href: "/chat", class: "btn", onclick: (e) => { e.preventDefault(); show("chat", true); } }, t("overview.openChat")));
+    }
+    const H = 188, top = 8, bottom = 22, left = 44;
+    const marks = ticks(Math.max(...rows.map((r) => r.decode_per_second)));
+    const max = marks[marks.length - 1];
+    const y = (v) => top + (H - top - bottom) * (1 - v / max);
+    const s = svg("svg", { viewBox: `0 0 ${width} ${H}`, role: "img", "aria-label": t("chart.title") });
+    for (const v of marks) {
+      s.append(svg("line", { class: "grid", x1: left, x2: width, y1: y(v), y2: y(v) }),
+        svg("text", { x: left - 8, y: y(v) + 4, "text-anchor": "end" }, num(v)));
+    }
+    const slot = (width - left) / Math.max(rows.length, 12);
+    const w = Math.max(3, Math.min(24, slot - 2));
+    const x0 = width - slot * rows.length;
+    rows.forEach((r, i) => {
+      const x = x0 + slot * i + (slot - w) / 2, yt = y(r.decode_per_second), yb = y(0);
+      const c = Math.min(4, w / 2, yb - yt);
+      const tip = `${clock(r.started_ms)}\n${t("tip.decode", { n: speed(r.decode_per_second) })}\n${t("tip.tokens", { p: num(r.prompt_tokens || 0), n: num(r.output_tokens) })}`;
+      const g = svg("g", { tabindex: "0", role: "img", "aria-label": tip.replace(/\n/g, ", ") },
+        svg("path", { class: "col", d: `M${x} ${yb}V${yt + c}Q${x} ${yt} ${x + c} ${yt}H${x + w - c}Q${x + w} ${yt} ${x + w} ${yt + c}V${yb}Z` }),
+        svg("rect", { class: "hit", x: x0 + slot * i, y: top, width: slot, height: H - top - bottom }));
+      for (const on of ["pointerenter", "focus"]) g.addEventListener(on, () => showTip(g, tip));
+      for (const off of ["pointerleave", "blur"]) g.addEventListener(off, () => { $("tip").hidden = true; });
+      s.append(g);
+    });
+    s.append(svg("text", { x: x0, y: H - 4 }, clock(rows[0].started_ms)));
+    if (rows.length > 4) s.append(svg("text", { x: width, y: H - 4, "text-anchor": "end" }, clock(rows[rows.length - 1].started_ms)));
+    return s;
+  });
+}
+
+function showTip(target, text) {
+  const tip = $("tip"), r = target.getBoundingClientRect();
+  tip.textContent = text;
+  tip.hidden = false;
+  const w = tip.offsetWidth;
+  tip.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - w / 2))}px`;
+  tip.style.top = `${Math.max(8, r.top - tip.offsetHeight + 4)}px`;
+}
+
+// ── API monitor ──────────────────────────────────────────
+
+let filter = "all";
+
+function emptyRequests() {
+  return el("div", { class: "empty" }, el("p", {}, t("monitor.empty")),
+    el("a", { href: "/connect", class: "btn", onclick: (e) => { e.preventDefault(); show("connect", true); } }, t("overview.connectApp")));
+}
+
+/** "ZCode/1.4 (Windows NT…)" → "ZCode/1.4". */
+function clientName(ua) {
+  if (!ua) return t("monitor.unknown");
+  return /^Mozilla\//.test(ua) ? t("monitor.browser") : ua.split(" (")[0].slice(0, 48);
+}
+
+function requestTable(list, short) {
+  const n = (v, f = num) => (v === null || v === undefined ? "—" : f(v));
+  const cols = [
+    ["", t("col.time")], ["", t("col.request")], ["", t("col.result")], short ? null : ["n", t("col.prompt")], ["n", t("col.answer")],
+    short ? null : ["n", t("col.read")], ["n", t("col.speed")], short ? null : ["n", t("col.first")], short ? null : ["n", t("col.total")],
+  ].filter(Boolean);
+  return el("table", { class: "req" },
+    el("thead", {}, el("tr", {}, ...cols.map(([c, name]) => el("th", { class: c || null, scope: "col" }, name)))),
+    el("tbody", {}, ...list.map((r) => {
+      const asked = [
+        r.messages ? t("req.messages", { n: num(r.messages) }) : null,
+        r.tools ? t("req.tools", { n: num(r.tools) }) : null,
+        r.max_tokens ? t("req.limit", { n: num(r.max_tokens) }) : null,
+      ].filter(Boolean).join(" · ");
+      const end = r.finish && r.phase === "done" ? (FINISH[r.finish] ? t(FINISH[r.finish]) : r.finish) : null;
+      return el("tr", {},
+        el("td", { class: "time" }, clock(r.started_ms)),
+        el("td", { class: "what" }, el("span", { class: "path" }, `${r.method} ${r.path}`),
+          el("small", {}, [clientName(r.client), short ? null : asked].filter(Boolean).join(" · ")),
+          r.error && el("small", { class: "err" }, r.error)),
+        el("td", { class: "phase" }, el("span", { class: `tag ${r.phase}` }, r.phase === "failed" && r.status ? `${t(PHASES.failed)} ${r.status}` : t(PHASES[r.phase])),
+          !short && end && el("small", {}, end)),
+        short ? null : el("td", { class: "n", "data-k": t("col.prompt") }, n(r.prompt_tokens), r.cached_tokens ? el("small", {}, t("req.cached", { n: num(r.cached_tokens) })) : null),
+        el("td", { class: "n", "data-k": t("col.answer") }, r.prompt_tokens === null && !r.output_tokens ? "—" : num(r.output_tokens)),
+        short ? null : el("td", { class: "n", "data-k": t("col.read") }, n(readSpeed(r), speed)),
+        el("td", { class: "n", "data-k": t("col.speed") }, n(r.decode_per_second, speed)),
+        short ? null : el("td", { class: "n", "data-k": t("col.first") }, n(r.first_token_ms, secs)),
+        short ? null : el("td", { class: "n", "data-k": t("col.total") }, secs(r.duration_ms)));
+    })));
+}
+
+function renderMonitor() {
+  for (const b of document.querySelectorAll("[data-filter]")) b.setAttribute("aria-pressed", String(b.dataset.filter === filter));
+  const k = log.totals;
+  $("monitor-totals").textContent = k.requests
+    ? t("monitor.totals", { n: num(k.requests), p: num(k.prompt_tokens), a: num(k.output_tokens), f: num(k.failed) }) : "";
+  const list = log.requests.filter((r) => filter === "all" || (filter === "running" ? isOpen(r) : r.phase === "failed"));
+  draw("requests", [lang, filter, list], () => {
+    if (list.length) return el("div", { class: "card" }, requestTable(list, false));
+    return el("div", { class: "card" }, log.requests.length ? el("div", { class: "empty" }, t("monitor.nothing")) : emptyRequests());
+  });
+}
+
+// ── Connection ───────────────────────────────────────────
+
+let sample = "curl";
+
+function sampleText() {
+  const url = baseUrl(), c = info.connection, hi = t("sample.hello");
+  const body = { model: c.model_id, messages: [{ role: "user", content: hi }], max_tokens: 512 };
+  const one = JSON.stringify(body);
+  return {
+    curl: `curl ${url}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${c.api_key}" \\\n  -d '${one.replace(/'/g, "'\\''")}'`,
+    powershell: `$body = '${one.replace(/'/g, "''")}'\n$bytes = [Text.Encoding]::UTF8.GetBytes($body)\n$r = Invoke-RestMethod -Uri "${url}/chat/completions" -Method Post -ContentType "application/json" -Body $bytes\n$r.choices[0].message.content`,
+    python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${url}", api_key="${c.api_key}")\nreply = client.chat.completions.create(\n    model="${c.model_id}",\n    messages=[{"role": "user", "content": ${JSON.stringify(hi)}}],\n    max_tokens=512,\n)\nprint(reply.choices[0].message.content)`,
+    js: `const r = await fetch("${url}/chat/completions", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify(${JSON.stringify(body, null, 2).replace(/\n/g, "\n  ")}),\n});\nconsole.log((await r.json()).choices[0].message.content);`,
+  }[sample];
+}
+
+function renderConnect() {
+  const c = info.connection;
+  draw("settings", [lang, c, origin()], () => settings().map((s) => row(s.name, s.value, { mono: true, note: s.note, copied: s.value })));
+  $("note-limit").textContent = t("connect.noteLimit", { n: num(c.default_max_tokens) });
+  $("note-context").hidden = !(c.model_context > c.context_window);
+  $("note-context").textContent = t("connect.noteContext", { n: num(c.model_context), v: "CMF_MAX_SEQ" });
+  for (const b of document.querySelectorAll("[data-sample]")) b.setAttribute("aria-pressed", String(b.dataset.sample === sample));
+  const code = sampleText();
+  if ($("sample").textContent !== code) $("sample").textContent = code;
+  draw("addresses", [lang, origin()], () => [
+    [t("addr.web"), "/"], [t("addr.monitor"), "/api-monitor"], [t("addr.models"), "/v1/models"], [t("addr.health"), "/health"],
+  ].map(([name, path]) => row(name, origin() + path, { mono: true, copied: origin() + path, link: path })));
+}
+
+async function check() {
+  const out = $("check-result"), b = $("check");
+  const line = (ok, text) => el("li", {}, el("span", { class: `tag ${ok ? "done" : "failed"}` }, ok ? t("check.ok") : t("check.bad")), el("span", {}, text));
+  b.disabled = true;
+  out.replaceChildren(el("li", { class: "wait" }, t("check.running")));
+  const lines = [];
+  try {
+    const own = { "x-cortiq-client": "Cortiq web page" };
+    const models = await fetch("/v1/models", { headers: own }).then((r) => r.json());
+    lines.push(line(true, t("check.models", { m: models.data.map((m) => m.id).join(", ") })));
+    out.replaceChildren(...lines, el("li", { class: "wait" }, t("check.asking")));
+    const t0 = performance.now();
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST", headers: { ...own, "Content-Type": "application/json", Authorization: `Bearer ${info.connection.api_key}` },
+      body: JSON.stringify({ model: info.connection.model_id, messages: [{ role: "user", content: "Hi" }], max_tokens: 8 }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+    lines.push(line(true, t("check.answered", { s: secs(performance.now() - t0) })));
+  } catch (e) {
+    lines.push(line(false, e.message));
+  }
+  out.replaceChildren(...lines);
+  b.disabled = false;
+  poll();
+}
+
+// ── Chat ─────────────────────────────────────────────────
+
+let chat = [];         // {role, content, reasoning, stats, error, stopped}
+let abort = null;
+
+try { chat = JSON.parse(keepTab("chat") || "[]"); } catch { chat = []; }
+
+/** The text of `s` with `code`, **bold**, *italic* and links, as nodes. */
+function inline(s) {
+  const out = [];
+  const rx = /(`+)([\s\S]+?)\1(?!`)|\*\*([\s\S]+?)\*\*|(?<![\w*])\*(?!\s)([^*\n]+?)\*(?![\w*])|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  let at = 0;
+  for (const m of s.matchAll(rx)) {
+    if (m.index > at) out.push(s.slice(at, m.index));
+    if (m[2] !== undefined) out.push(el("code", {}, m[2].replace(/^ (.+) $/, "$1")));
+    else if (m[3] !== undefined) out.push(el("strong", {}, ...inline(m[3])));
+    else if (m[4] !== undefined) out.push(el("em", {}, ...inline(m[4])));
+    else out.push(el("a", { href: m[6], target: "_blank", rel: "noopener noreferrer" }, m[5]));
+    at = m.index + m[0].length;
+  }
+  if (at < s.length) out.push(s.slice(at));
+  return out;
+}
+
+const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+
+/** Markdown as nodes; everything else in the text stays text. */
+function markdown(src) {
+  const lines = src.replace(/\r/g, "").split("\n");
+  const out = [];
+  let i = 0;
+  const item = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+  const special = (l) => /^\s*(```|~~~)/.test(l) || /^#{1,6}\s/.test(l) || /^\s*>/.test(l) || item.test(l) || /^\s*([-*_])(\s*\1){2,}\s*$/.test(l);
+  while (i < lines.length) {
+    const l = lines[i];
+    const fence = l.match(/^\s*(```+|~~~+)\s*([\w+#.-]*)/);
+    if (fence) {
+      const body = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) body.push(lines[i]);
+      i++;
+      const text = body.join("\n");
+      out.push(el("div", { class: "code" }, copyButton(text, fence[2] || t("chat.code")), el("pre", {}, el("code", {}, text))));
+      continue;
+    }
+    if (!l.trim()) { i++; continue; }
+    const head = l.match(/^(#{1,6})\s+(.*)$/);
+    if (head) { out.push(el(head[1].length < 3 ? "h3" : "h4", {}, ...inline(head[2].replace(/\s*#+$/, "")))); i++; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out.push(el("hr")); i++; continue; }
+    if (/^\s*>/.test(l)) {
+      const q = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) q.push(lines[i].replace(/^\s*>\s?/, ""));
+      out.push(el("blockquote", {}, ...markdown(q.join("\n"))));
+      continue;
+    }
+    if (l.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+      const h = cells(l), body = [];
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) body.push(cells(lines[i]));
+      out.push(el("div", { class: "scroll" }, el("table", {},
+        el("thead", {}, el("tr", {}, ...h.map((c) => el("th", {}, ...inline(c))))),
+        el("tbody", {}, ...body.map((r) => el("tr", {}, ...r.map((c) => el("td", {}, ...inline(c)))))))));
+      continue;
+    }
+    if (item.test(l)) {
+      // Nested items are kept by their indent.
+      const list = [];
+      for (; i < lines.length; i++) {
+        const m = lines[i].match(item);
+        if (m) list.push({ depth: m[1].length, ordered: /\d/.test(m[2]), start: parseInt(m[2], 10), text: m[3] });
+        else if (lines[i].trim() && /^\s+/.test(lines[i]) && !/^\s*(```|~~~)/.test(lines[i])) list[list.length - 1].text += "\n" + lines[i].trim();
+        else break;
+      }
+      const build = (from, depth) => {
+        const first = list[from];
+        const ul = el(first.ordered ? "ol" : "ul", first.ordered && first.start > 1 ? { start: first.start } : {});
+        let k = from;
+        while (k < list.length && list[k].depth >= depth) {
+          if (list[k].depth > depth + 1 && ul.lastElementChild) {
+            const [child, next] = build(k, list[k].depth);
+            ul.lastElementChild.append(child);
+            k = next;
+          } else { ul.append(el("li", {}, ...inline(list[k].text))); k++; }
+        }
+        return [ul, k];
+      };
+      let k = 0;
+      while (k < list.length) { const [ul, next] = build(k, list[k].depth); out.push(ul); k = next; }
+      continue;
+    }
+    const p = [l];
+    for (i++; i < lines.length && lines[i].trim() && !special(lines[i]); i++) p.push(lines[i]);
+    const kids = [];
+    p.forEach((x, n) => { if (n) kids.push(el("br")); kids.push(...inline(x)); });
+    out.push(el("p", {}, ...kids));
+  }
+  return out;
+}
+
+const nearEnd = () => window.innerHeight + window.scrollY > document.documentElement.scrollHeight - 120;
+const toEnd = () => window.scrollTo(0, document.documentElement.scrollHeight);
+
+function botNode(m, writing) {
+  const box = el("div", { class: "msg bot" });
+  const thinking = writing && !m.content;
+  if (m.reasoning) {
+    // Open while the model reasons, folded when the answer starts; a click
+    // on the title decides from then on.
+    const open = m.openThought ?? thinking;
+    const title = el("summary", { class: thinking ? "wait" : null }, thinking ? t("chat.thinking") : t("chat.thought"));
+    title.addEventListener("click", () => { m.openThought = !title.parentElement.open; });
+    box.append(el("details", { class: "think", open }, title, el("div", {}, m.reasoning.trim())));
+  }
+  if (m.content) box.append(el("div", { class: "body" }, ...markdown(m.content)));
+  else if (writing && !m.reasoning) box.append(el("p", { class: "wait" }, t("chat.reading")));
+  if (m.error) box.append(el("p", { class: "err" }, t("chat.error", { e: m.error })));
+  if (!writing) {
+    const s = m.stats || {};
+    const facts = [
+      s.tokens ? t("chat.tokens", { n: num(s.tokens) }) : null,
+      s.speed ? `${speed(s.speed)} ${t("unit.tps")}` : null,
+      s.first ? t("chat.first", { s: secs(s.first) }) : null,
+      m.stopped ? t("chat.stopped") : s.finish === "length" ? t("chat.cut") : null,
+    ].filter(Boolean).join(" · ");
+    box.append(el("div", { class: "foot" }, el("span", { class: "muted" }, facts),
+      m.content && copyButton(m.content, t("nav.chat")),
+      m === chat[chat.length - 1] && el("button", { class: "copy", type: "button", onclick: again }, t("chat.again"))));
+  }
+  return box;
+}
+
+function drawChat() {
+  if (!texts.en) return;
+  const box = $("log");
+  if (!chat.length) {
+    const ideas = ["idea.explain", "idea.code", "idea.plan"].map((k) =>
+      el("button", { class: "btn idea", type: "button", onclick: () => ask(t(k)) }, t(k)));
+    box.replaceChildren(el("div", { class: "start" }, el("h2", {}, t("chat.start")), el("p", { class: "muted" }, t("chat.startSub")), el("div", { class: "ideas" }, ...ideas)));
+  } else {
+    box.replaceChildren(...chat.map((m) => (m.role === "user" ? el("div", { class: "msg user" }, m.content) : botNode(m, abort !== null && m === chat[chat.length - 1]))));
+  }
+  $("send").hidden = abort !== null;
+  $("stop").hidden = abort === null;
+  $("chat-new").disabled = !chat.length;
+}
+
+function saveChat() {
+  keepTab("chat", chat.length ? JSON.stringify(chat.map(({ openThought, ...m }) => m)) : null);
+}
+
+function again() {
+  if (abort) return;
+  chat.pop();
+  reply();
+}
+
+function ask(text) {
+  text = text.trim();
+  if (!text || abort) return;
+  chat.push({ role: "user", content: text });
+  $("input").value = "";
+  fit();
+  reply();
+}
+
+/** The request as the settings say; the reasoning of earlier turns stays out. */
+function requestBody() {
+  const messages = chat.filter((m) => m.role === "user" || m.content).map((m) => ({ role: m.role, content: m.content }));
+  const system = $("set-system").value.trim();
+  if (system) messages.unshift({ role: "system", content: system });
+  const body = { model: info ? info.connection.model_id : "cortiq", messages, stream: true };
+  const limit = parseInt($("set-max").value, 10);
+  body.max_tokens = limit > 0 ? limit : info ? info.connection.max_output_tokens : 2048;
+  const temp = parseFloat($("set-temperature").value);
+  if (temp >= 0) body.temperature = temp;
+  const think = $("set-thinking").value;
+  if (think) body.enable_thinking = think === "on";
+  return body;
+}
+
+async function reply() {
+  const m = { role: "assistant", content: "", reasoning: "", stats: {} };
+  const body = requestBody();
+  chat.push(m);
+  abort = new AbortController();
+  drawChat();
+  toEnd();
+  const box = $("log");
+  let frame = 0;
+  // One redraw a frame however fast the tokens come.
+  const refresh = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (!abort) return;
+      const stick = nearEnd();
+      box.lastElementChild.replaceWith(botNode(m, true));
+      const thought = m.content ? null : box.querySelector(".msg:last-child .think div");
+      if (thought) thought.scrollTop = thought.scrollHeight;
+      if (stick) toEnd();
+    });
+  };
+  const t0 = performance.now();
+  let first = 0, chunks = 0;
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST", signal: abort.signal,
+      headers: { "Content-Type": "application/json", "x-cortiq-client": "Cortiq web chat" }, body: JSON.stringify(body),
+    });
+    if (!r.ok) {
+      const text = await r.text();
+      let why = text;
+      try { why = JSON.parse(text).error.message; } catch { /* not JSON */ }
+      throw new Error(why || `HTTP ${r.status}`);
+    }
+    poll();
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let rest = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      rest += value;
+      const lines = rest.split("\n");
+      rest = lines.pop();
+      for (const l of lines) {
+        if (!l.startsWith("data:")) continue;
+        const data = l.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        const j = JSON.parse(data);
+        const c = (j.choices || [])[0];
+        if (c) {
+          const d = c.delta || {};
+          if (d.content || d.reasoning_content) { if (!first) first = performance.now() - t0; chunks++; }
+          if (d.reasoning_content) m.reasoning += d.reasoning_content;
+          if (d.content) m.content += d.content;
+          // A model that always reasons does so when asked not to, and the
+          // server then sees an answer: the closing mark tells them apart.
+          const end = d.content ? m.content.indexOf("</think>") : -1;
+          if (end >= 0) {
+            m.reasoning += m.content.slice(0, end).replace("<think>", "");
+            m.content = m.content.slice(end + 8).trimStart();
+          }
+          if (c.finish_reason) m.stats.finish = c.finish_reason;
+          if (c.finish_reason === "error") m.error = t("chat.failed");
+        }
+        if (j.usage) m.stats.tokens = j.usage.completion_tokens;
+        if (j.timings) m.stats.speed = j.timings.predicted_per_second;
+      }
+      refresh();
+    }
+  } catch (e) {
+    if (e.name === "AbortError") { m.stopped = true; m.stats.tokens = m.stats.tokens || chunks; }
+    // The browser's own words for a broken connection say nothing to a person.
+    else m.error = e instanceof TypeError ? t("chat.lost") : e.message;
+  }
+  m.stats.first = first;
+  abort = null;
+  cancelAnimationFrame(frame);
+  const stick = nearEnd();
+  drawChat();
+  if (stick) toEnd();
+  saveChat();
+  poll();
+}
+
+function fit() {
+  const a = $("input");
+  a.style.height = "auto";
+  a.style.height = `${Math.min(220, a.scrollHeight + 2)}px`;
+}
+
+// ── Everything together ──────────────────────────────────
+
+function render() {
+  if (!texts.en) return;
+  renderTop();
+  if (!info || !log) return;
+  $("chat-model").textContent = info.model.id;
+  if (!$("set-max").placeholder) $("set-max").placeholder = info.connection.max_output_tokens;
+  if (view === "overview") renderOverview();
+  if (view === "monitor") renderMonitor();
+  if (view === "connect") renderConnect();
+}
+
+function setTheme(next) {
+  document.documentElement.dataset.theme = next;
+}
+const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
+const theme = () => keep("theme") || (systemDark.matches ? "dark" : "light");
+setTheme(theme());
+systemDark.addEventListener("change", () => setTheme(theme()));
+
+function wire() {
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest("a[data-view]");
+    if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
+    e.preventDefault();
+    show(a.dataset.view, true);
+  });
+  window.addEventListener("popstate", () => show(viewOf(location.pathname), false));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+  window.addEventListener("resize", () => { if (view === "overview") render(); });
+  $("lang").addEventListener("change", (e) => { lang = e.target.value; keep("lang", lang); applyLang(); });
+  $("theme").addEventListener("click", () => { const next = theme() === "dark" ? "light" : "dark"; keep("theme", next); setTheme(next); });
+  for (const b of document.querySelectorAll("[data-filter]")) b.addEventListener("click", () => { filter = b.dataset.filter; render(); });
+  for (const b of document.querySelectorAll("[data-sample]")) b.addEventListener("click", () => { sample = b.dataset.sample; render(); });
+  $("sample-copy").addEventListener("click", (e) => copy($("sample").textContent, e.currentTarget));
+  // English names: they are the ones the apps show.
+  $("copy-all").addEventListener("click", (e) => info && copy(settings().map((s) => `${s.key}: ${s.value}`).join("\n"), e.currentTarget));
+  $("check").addEventListener("click", () => info && check());
+
+  for (const id of ["set-system", "set-thinking", "set-temperature", "set-max"]) {
+    $(id).value = keep(id) || "";
+    $(id).addEventListener("change", (e) => keep(id, e.target.value || null));
+  }
+  $("chat-panel").addEventListener("submit", (e) => e.preventDefault());
+  $("chat-settings").addEventListener("click", (e) => {
+    const p = $("chat-panel");
+    p.hidden = !p.hidden;
+    e.currentTarget.setAttribute("aria-expanded", String(!p.hidden));
+  });
+  $("chat-new").addEventListener("click", () => {
+    if (abort) abort.abort();
+    chat = [];
+    saveChat();
+    drawChat();
+    $("input").focus();
+  });
+  $("composer").addEventListener("submit", (e) => { e.preventDefault(); ask($("input").value); });
+  $("input").addEventListener("input", fit);
+  $("input").addEventListener("keydown", (e) => {
+    // Enter also picks a word of an input method (Chinese): not a send.
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(e.target.value); }
+  });
+  $("stop").addEventListener("click", () => abort && abort.abort());
+  window.addEventListener("pagehide", () => abort && abort.abort());
+}
+
+(async () => {
+  wire();
+  texts = await getJson("/assets/i18n.json");
+  lang = pickLang();
+  applyLang();
+  show(viewOf(location.pathname), false);
+  loadMasks();
+})();

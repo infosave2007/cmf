@@ -9693,6 +9693,11 @@ pub fn enabled() -> bool {
     ctx().is_some()
 }
 
+/// The GPU's name ("Apple M4"); None when the Metal path is off.
+pub fn device_name() -> Option<String> {
+    ctx().map(|c| c._device.name().to_string())
+}
+
 /// Micro-bench hook: N empty command-buffer commit+wait round trips.
 #[doc(hidden)]
 pub fn empty_submit_bench(n: usize) -> f64 {

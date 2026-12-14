@@ -5,9 +5,11 @@
 #![recursion_limit = "256"]
 
 pub mod api;
+pub mod banner;
 pub mod dashboard;
 pub mod decisions;
 pub mod embeddings;
+pub mod monitor;
 pub mod ood;
 pub mod openai;
 pub mod route;
@@ -98,6 +100,11 @@ impl PipelinePool {
         self.slots.len()
     }
 
+    /// Slots a request holds now.
+    pub fn busy(&self) -> usize {
+        self.slots.len().saturating_sub(self.sem.available_permits())
+    }
+
     /// Snapshot each lane's cache and recurrent-state allocation.  The
     /// locks are intentionally taken only for diagnostics; generation keeps
     /// its lane lock for the full request, so a snapshot waits for in-flight
@@ -141,6 +148,73 @@ impl PipelinePool {
     }
 }
 
+/// The key the settings name. The chat server checks no key; clients that
+/// insist on one are given this.
+pub const API_KEY: &str = "local";
+
+/// What a client needs to know of this server and its model.
+#[derive(Debug, Clone, Default)]
+pub struct ServerInfo {
+    /// The model's name in the API: the file's name without its extension.
+    /// Empty: the architecture's name. Requests may name any model.
+    pub model_id: String,
+    /// Positions the server keeps (prompt and answer together).
+    pub context_window: usize,
+    /// Positions the model was made for; more than `context_window` when
+    /// `CMF_MAX_SEQ` (or its default) caps it.
+    pub model_context: usize,
+    /// The answer's limit of a request that names none.
+    pub default_max_tokens: usize,
+}
+
+impl ServerInfo {
+    /// The facts of a loaded model: `path` as given to `serve`, `context`
+    /// as the pipeline holds it.
+    pub fn new(model: &cortiq_core::CmfModel, path: &str, context: usize) -> Self {
+        Self {
+            model_id: model_id_of(path),
+            context_window: context,
+            model_context: model.arch().max_position_embeddings,
+            default_max_tokens: openai::default_budget(model),
+        }
+    }
+
+    /// An answer limit to set in a client: 32768, or a quarter of a smaller
+    /// context, so that the request and the history keep their room.
+    pub fn max_output(&self) -> usize {
+        (self.context_window / 4).clamp(1, 32_768)
+    }
+
+    fn connection(&self, state: &AppState) -> serde_json::Value {
+        serde_json::json!({
+            "base_path": "/v1",
+            "api_format": "chat_completions",
+            "api_key": API_KEY,
+            "api_key_checked": false,
+            "model_id": state.model_id(),
+            "context_window": self.context_window,
+            "model_context": self.model_context,
+            "max_output_tokens": self.max_output(),
+            "default_max_tokens": self.default_max_tokens,
+        })
+    }
+}
+
+/// A file's name as a Model ID: no directory, no `.cmf`, no shard number.
+pub fn model_id_of(path: &str) -> String {
+    let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = name.strip_suffix(".cmf").unwrap_or(&name);
+    // name-00001-of-00004
+    let mut parts = name.rsplitn(4, '-');
+    if let (Some(n), Some("of"), Some(i), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next()) {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if digits(n) && digits(i) {
+            return rest.to_string();
+        }
+    }
+    name.to_string()
+}
+
 /// Shared application state: runtime (masks, metrics), a tokenizer
 /// handle that never blocks on generation, and the slot pool.
 pub struct AppState {
@@ -156,6 +230,49 @@ pub struct AppState {
     /// the last user message, one lazily loaded lane per routed skill;
     /// `slots` is the backbone lane. `None` = every request runs `slots`.
     pub routing: Option<Arc<SkillRouter>>,
+    /// The model's name, its context and the limits a client asks for.
+    pub info: ServerInfo,
+    /// The last requests, for the API monitor.
+    pub monitor: monitor::Monitor,
+}
+
+impl AppState {
+    /// The model's name in the API.
+    pub fn model_id(&self) -> String {
+        if self.info.model_id.is_empty() {
+            self.runtime.model().arch().arch_name.clone()
+        } else {
+            self.info.model_id.clone()
+        }
+    }
+}
+
+/// What the loaded model takes beside text.
+fn capabilities(st: &AppState) -> serde_json::Value {
+    let dsv41 = st.runtime.model().arch().deepseek_v41.is_some();
+    let tools = dsv41 || st.tokenizer.chat_template.as_deref().is_some_and(|t| t.contains("tool"));
+    serde_json::json!({
+        "tools": tools,
+        "vision": dsv41,
+        "reasoning_effort": dsv41,
+        "dsml": dsv41
+    })
+}
+
+/// What the model runs on, for `/health` and the overview: the card and its
+/// API with the memory it uses, or the processor and its threads.
+fn device(status: &cortiq_engine::runtime::RuntimeStatus) -> serde_json::Value {
+    let Some(label) = cortiq_engine::gpu::active_device_label() else {
+        return serde_json::json!({"kind": "cpu", "threads": cortiq_engine::pool::Pool::effective_threads()});
+    };
+    let (name, api) = label.rsplit_once(" / ").unwrap_or((&label, ""));
+    let mut v = serde_json::json!({"kind": "gpu", "name": name, "api": api});
+    // Memory is counted only where the weights are copied to the card.
+    if let cortiq_core::types::ExecutionMode::Gpu { budget_mb, .. } = &status.execution_mode {
+        v["memory_used_mb"] = serde_json::json!(status.performance.vram_used_mb);
+        v["memory_limit_mb"] = serde_json::json!(budget_mb);
+    }
+    v
 }
 
 /// Liveness probe — returns 200 as soon as the server is accepting
@@ -165,32 +282,78 @@ pub struct AppState {
 /// capability-gated traffic (tool calling) without manual configuration:
 /// tools are "supported" when the model's chat template has a tools branch.
 async fn healthz(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let dsv41 = st.runtime.model().arch().deepseek_v41.is_some();
-    let tools = dsv41
-        || st
-            .tokenizer
-            .chat_template
-            .as_deref()
-            .map(|t| t.contains("tool"))
-            .unwrap_or(false);
+    Json(serde_json::json!({"status": "ok", "capabilities": capabilities(&st)}))
+}
+
+/// The server's state for a person or a script: the model, its context, what
+/// runs now and since when. Never waits for a running generation.
+async fn health(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let status = st.runtime.status().await;
+    let totals = st.monitor.snapshot();
     Json(serde_json::json!({
         "status": "ok",
-        "capabilities": {
-            "tools": tools,
-            "vision": dsv41,
-            "reasoning_effort": dsv41,
-            "dsml": dsv41
-        }
+        "loaded": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "model": st.model_id(),
+        "context_window": st.info.context_window,
+        "device": device(&status),
+        "uptime_seconds": status.performance.uptime_seconds,
+        "slots": {"total": st.slots.n_slots(), "busy": st.slots.busy()},
+        "requests": {"running": totals.running, "total": totals.totals.requests, "failed": totals.totals.failed},
+        "capabilities": capabilities(&st)
     }))
+}
+
+/// An unknown address, with the one the client most likely meant: a base URL
+/// without `/v1` (or with it twice) is the usual slip.
+async fn no_such_address(uri: axum::http::Uri) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = uri.path();
+    let known = ["/chat/completions", "/completions", "/models"];
+    let hint = match known.iter().find(|k| path.ends_with(*k)) {
+        Some(k) => format!("; did you mean /v1{k}? The client's base URL ends in /v1"),
+        None => String::new(),
+    };
+    let body = serde_json::json!({"error": {
+        "message": format!("no address {path} on this server{hint}"),
+        "type": "invalid_request_error",
+    }});
+    (axum::http::StatusCode::NOT_FOUND, Json(body)).into_response()
 }
 
 /// Build the full router with all endpoints.
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/health", get(health))
         .merge(openai::routes())
         .merge(api::routes())
         .merge(dashboard::routes())
+        .fallback(no_such_address)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), monitor::watch))
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod info_tests {
+    use super::*;
+
+    #[test]
+    fn a_model_id_is_the_file_name() {
+        for (path, id) in [
+            ("models/Qwen4-35B-A3B-q4tp.cmf", "Qwen4-35B-A3B-q4tp"),
+            ("/a/b/big-00001-of-00004.cmf", "big"),
+            ("one-of-us.cmf", "one-of-us"),
+            ("plain", "plain"),
+        ] {
+            assert_eq!(model_id_of(path), id, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_recommended_answer_leaves_room() {
+        let out = |context_window| ServerInfo { context_window, ..ServerInfo::default() }.max_output();
+        assert_eq!((out(200_000), out(32_768), out(8_192), out(0)), (32_768, 8_192, 2_048, 1));
+    }
 }

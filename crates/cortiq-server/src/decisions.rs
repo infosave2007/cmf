@@ -3552,6 +3552,37 @@ impl DecisionServer {
         &self.dir
     }
 
+    /// The block printed when the server is up: only the addresses this
+    /// server answers without a key, and what a client has to enter.
+    pub fn banner(&self, bound: SocketAddr) -> crate::banner::Banner {
+        let url = crate::banner::local_url(bound);
+        let keyed = self.state.svc.auth_enabled();
+        let mut b = crate::banner::Banner::default()
+            .section("CORTIQ ADDRESSES - open in a browser:");
+        if !(keyed && self.state.jev_compatible) {
+            b = b.row("Models (JSON)", format!("{url}/v1/models"));
+        }
+        if !keyed {
+            b = b.row("Skills and their labels (JSON)", format!("{url}/v1/skills"));
+        }
+        b = b
+            .row("Server state (JSON)", format!("{url}/healthz"))
+            .row("Counters (Prometheus text)", format!("{url}/metrics"))
+            .reach(bound)
+            .section("DECISIONS API SETTINGS:")
+            .row("Base URL", format!("{url}/v1"))
+            .row("Decide", "POST /v1/decisions (a request format of its own, not a chat)");
+        if self.state.jev_compatible {
+            b = b.row("System One", format!("POST /v1/systemone (model {SYSTEMONE_MODEL_ID})"));
+        }
+        let key = if keyed {
+            "required, as \"Authorization: Bearer KEY\" (POST /v1/admin/keys creates one)"
+        } else {
+            "not needed on this server"
+        };
+        b.row("API key", key).row("State directory", self.dir.root().display().to_string())
+    }
+
     /// The HTTP router of this server.
     pub fn router(&self) -> Router {
         router(Arc::clone(&self.state))
@@ -3772,6 +3803,9 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
-    tracing::info!(addr = %addr, "decision server listening");
+    let bound = listener.local_addr().unwrap_or(addr);
+    println!("{}", server.banner(bound).render());
+    println!("  Press Ctrl+C to stop.\n");
+    tracing::info!(addr = %bound, "decision server listening");
     server.run(listener, shutdown).await
 }

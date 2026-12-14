@@ -45,12 +45,12 @@ For any other card, for a Mac or for a CPU take the files of
 | card memory | 25 GB at prompts up to 33 000 tokens; 21 GB with `CMF_GPU_VRAM_MB=22000`, for a 24 GB card |
 | system memory | the 11.4 GB n-gram table stays in RAM |
 | CUDA | a driver with CUDA 12.9 or newer, and `libnvrtc` of 12.9 or newer on the library path |
-| cortiq | a build with CUDA from the branch `qwen4-blackwell`: release 0.9.44 does not read NVFP4 files |
+| cortiq | 0.9.45 or newer, built with CUDA (`--features cuda`) |
 
 ## Quick start
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch qwen4-blackwell cortiq-cli --features cuda
+cargo install --git https://github.com/infosave2007/cmf --tag v0.9.45 cortiq-cli --features cuda
 hf download infosave/Qwen4-35B-A3B-Blackwell-cmf --include "*.cmf" "*.sha256" --local-dir .
 sha256sum -c qwen4-35b-a3b-nvfp4.cmf.sha256
 CMF_GPU=cuda cortiq run qwen4-35b-a3b-nvfp4.cmf --no-think --greedy --max-tokens 512 \
@@ -212,12 +212,12 @@ NVIDIA Blackwell. Эксперты лежат в NVFP4: этот 4-битный 
 | память карты | 25 ГБ при промптах до 33 000 токенов; 21 ГБ с `CMF_GPU_VRAM_MB=22000`, для карты на 24 ГБ |
 | оперативная память | таблица n-грамм на 11,4 ГБ остаётся в ОЗУ |
 | CUDA | драйвер с CUDA 12.9 или новее и `libnvrtc` 12.9 или новее в пути библиотек |
-| cortiq | сборка с CUDA из ветки `qwen4-blackwell`: релиз 0.9.44 файлы NVFP4 не читает |
+| cortiq | 0.9.45 или новее, собранный с CUDA (`--features cuda`) |
 
 ### Быстрый старт
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch qwen4-blackwell cortiq-cli --features cuda
+cargo install --git https://github.com/infosave2007/cmf --tag v0.9.45 cortiq-cli --features cuda
 hf download infosave/Qwen4-35B-A3B-Blackwell-cmf --include "*.cmf" "*.sha256" --local-dir .
 sha256sum -c qwen4-35b-a3b-nvfp4.cmf.sha256
 CMF_GPU=cuda cortiq run qwen4-35b-a3b-nvfp4.cmf --no-think --greedy --max-tokens 512 \
@@ -335,12 +335,12 @@ MTP 头。运行于 `cortiq`，一个不依赖 Python 的 Rust 引擎。
 | 显存 | 提示词不超过 33 000 个 token 时为 25 GB；24 GB 显卡可设 `CMF_GPU_VRAM_MB=22000`，占用 21 GB |
 | 内存 | 11.4 GB 的 n-gram 表留在内存中 |
 | CUDA | 支持 CUDA 12.9 或更新版本的驱动，库路径中有 12.9 或更新的 `libnvrtc` |
-| cortiq | 从分支 `qwen4-blackwell` 构建的 CUDA 版本：0.9.44 不能读取 NVFP4 文件 |
+| cortiq | 0.9.45 或更新版本，启用 CUDA 构建（`--features cuda`） |
 
 ### 快速开始
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --branch qwen4-blackwell cortiq-cli --features cuda
+cargo install --git https://github.com/infosave2007/cmf --tag v0.9.45 cortiq-cli --features cuda
 hf download infosave/Qwen4-35B-A3B-Blackwell-cmf --include "*.cmf" "*.sha256" --local-dir .
 sha256sum -c qwen4-35b-a3b-nvfp4.cmf.sha256
 CMF_GPU=cuda cortiq run qwen4-35b-a3b-nvfp4.cmf --no-think --greedy --max-tokens 512 \

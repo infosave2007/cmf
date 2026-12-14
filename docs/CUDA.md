@@ -43,7 +43,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `POST /v1/completions` | the continuation of a `prompt` |
 | `GET /v1/models` | the served model |
 | `GET /healthz` | 200 while the server is up |
-| `GET /` | the web dashboard |
+| `GET /health` | the state: model, device, uptime, requests running now |
+| `GET /` | the web interface: chat, request monitor, settings for an app ([SERVER.md](SERVER.md)) |
 | `GET /v1/cortiq/status` | the engine's state |
 
 - `model` is required in a request and may be any name: one file is served.

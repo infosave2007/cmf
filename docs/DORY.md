@@ -73,7 +73,8 @@ print(r.choices[0].message.content)
 | `POST /v1/completions` | the continuation of a `prompt` |
 | `GET /v1/models` | the served model |
 | `GET /healthz` | 200 while the server is up |
-| `GET /` | the web dashboard |
+| `GET /health` | the state: model, device, uptime, requests running now |
+| `GET /` | the web interface: chat, request monitor, settings for an app ([SERVER.md](SERVER.md)) |
 
 - `model` may be any name: one file is served. `"enable_thinking": false` asks for a direct answer, as
   `--no-think` does; without it the model reasons first, so give it a larger `max_tokens`.

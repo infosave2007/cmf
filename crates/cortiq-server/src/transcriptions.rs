@@ -332,6 +332,7 @@ pub fn router(state: Arc<AsrState>) -> Router {
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/models", get(models))
         .route("/healthz", get(healthz))
+        .route("/health", get(healthz))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -352,9 +353,24 @@ pub async fn serve(model: Arc<CmfModel>, model_path: &str, addr: std::net::Socke
         cortiq_engine::gpu::backend_name(),
         if tr.has_vad() { "cut by voice activity" } else { "not supported by this file" }
     );
-    println!("  Transcription API: POST http://{addr}/v1/audio/transcriptions (model \"{model_id}\")");
-    let app = router(Arc::new(AsrState::new(tr, model_id, local_media, pool)));
+    let app = router(Arc::new(AsrState::new(tr, model_id.clone(), local_media, pool)));
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+    let url = crate::banner::local_url(bound);
+    print!(
+        "\n{}\n  Press Ctrl+C to stop.\n",
+        crate::banner::Banner::default()
+            .section("CORTIQ ADDRESSES - open in a browser:")
+            .row("Models and their Model ID (JSON)", format!("{url}/v1/models"))
+            .row("Server state (JSON)", format!("{url}/health"))
+            .reach(bound)
+            .section("CLIENT SETTINGS:")
+            .row("Base URL", format!("{url}/v1"))
+            .row("API format", "Transcriptions (POST /audio/transcriptions)")
+            .row("API key", format!("{} (any text: this server does not check it)", crate::API_KEY))
+            .row("Model ID", model_id)
+            .render()
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }

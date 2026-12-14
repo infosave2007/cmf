@@ -41,7 +41,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `POST /v1/completions` | 续写 `prompt` |
 | `GET /v1/models` | 所服务的模型 |
 | `GET /healthz` | 服务器运行时返回 200 |
-| `GET /` | 网页面板 |
+| `GET /health` | 状态：模型、设备、运行时间、正在处理的请求 |
+| `GET /` | 网页界面：聊天、请求监控、应用的连接设置（[SERVER.zh.md](SERVER.zh.md)）|
 | `GET /v1/cortiq/status` | 引擎状态 |
 
 - 请求里必须有 `model` 字段，名字任意：服务器只服务一个文件。

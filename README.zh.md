@@ -104,13 +104,16 @@ cortiq import-gguf model.gguf --output model.cmf
 cortiq verify model.cmf
 ```
 
-作为 OpenAI 兼容 API 启动服务(聊天与 completions,流式或非流式,同一端口上有网页面板;`--host 127.0.0.1` 只在本机监听):
+作为 OpenAI 兼容 API 启动服务(聊天与 completions,流式或非流式;`--host 127.0.0.1` 只在本机监听):
 
 ```sh
 cortiq serve model.cmf --port 8080
 curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"model": "cmf", "messages": [{"role": "user", "content": "你好"}]}'
 ```
+
+启动后，控制台会显示可打开的地址，以及在 ZCode、Cline 或 Open WebUI 中需要填写的设置。同一端口上的网页界面
+（英文、俄文、中文）提供聊天、每次回答的速度、API 请求监控，以及带复制按钮的设置：[docs/SERVER.zh.md](docs/SERVER.zh.md)。
 
 思考型模型的推理放在 `reasoning_content` 中，回答放在 `content` 中；`"reasoning_format": "none"` 让推理以
 `<think>…</think>` 的形式留在 `content` 中。
