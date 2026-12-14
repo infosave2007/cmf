@@ -5206,6 +5206,10 @@ fn cuda_spec_round(
     // no copy to follow: the MTP head drafts
     let copied = !drafts.is_empty();
     let depth = state.cuda_draft;
+    // `CMF_QWEN_NCU=<n>`: round number n is the profiler's range, its block draft first, then its window
+    static ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let ncu_round = std::env::var("CMF_QWEN_NCU").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let ncu_on = ncu_round == Some(ROUNDS.load(std::sync::atomic::Ordering::Relaxed));
     let t_draft0 = std::time::Instant::now();
     // the block drafter beside the file, a whole round in one pass
     let mut block = false;
@@ -5219,7 +5223,14 @@ fn cuda_spec_round(
         if (all_ids[next_pos] as usize) < globals.embed.rows() {
             globals.embed.row_f32(all_ids[next_pos] as usize, &mut row);
         }
-        match dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, &mut drafts, &mut conf) {
+        if ncu_on {
+            dev.profiler_range(true);
+        }
+        let drafted = dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, &mut drafts, &mut conf);
+        if ncu_on {
+            dev.profiler_range(false);
+        }
+        match drafted {
             Ok(true) => {
                 drafts.truncate(flash_keep(&conf));
                 block = true;
@@ -5259,11 +5270,7 @@ fn cuda_spec_round(
     if k == 0 {
         return None;
     }
-    // `CMF_QWEN_NCU=<n>`: round number n is the profiler's range
-    static ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let ncu_round = std::env::var("CMF_QWEN_NCU").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let this_round = ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let ncu_on = ncu_round == Some(this_round);
+    ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ids: Vec<u32> = std::iter::once(all_ids[next_pos]).chain(drafts.iter().copied()).collect();
     if !std::env::var_os("CMF_QWEN_NO_PLE").is_some() && std::env::var("CMF_QWEN_WINDOW_PREFETCH").map(|v| v.trim() != "0").unwrap_or(true) {
         // the window's n-gram rows are known now: their pages are asked for before the pass needs them
