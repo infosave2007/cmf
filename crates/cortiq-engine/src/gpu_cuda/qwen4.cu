@@ -174,7 +174,6 @@ extern "C" __global__ void q4_grms_inj4(float* __restrict__ x, const float* __re
         const float o2 = v.z * inv * (1.0f + wv.z), o3 = v.w * inv * (1.0f + wv.w);
         const u64 i0 = b * group + (u64)tid * 4;
         if (y) ((float4*)(y + b * group))[tid] = make_float4(o0, o1, o2, o3);
-        // one store of four halves a thread: four of two bytes each keep the memory busy twice as long
         if (yh && half) ((ushort4*)yh)[i0 >> 2] = make_ushort4(f2h_sat(o0), f2h_sat(o1), f2h_sat(o2), f2h_sat(o3));
         else if (yh) ((float4*)yh)[i0 >> 2] = make_float4(o0, o1, o2, o3);
     }
@@ -4987,10 +4986,10 @@ extern "C" __global__ void q4_mtp_fuse(const float* __restrict__ hs, const float
 // (token, place), the row of the partial outputs it takes (`refs [n][K]`, -1 for none).
 // The shared expert's units (`nsh`, its slot `shared`) follow the experts'. The `umax`
 // units of the launch that are not used stay empty (slot 0): the kernels skip them.
-extern "C" __global__ void q4_units(const int* __restrict__ picks, const unsigned long long* __restrict__ tbl,
-                                    unsigned long long shared, u32* __restrict__ units, int* __restrict__ refs,
-                                    int n, int topk, int K, int ne, int umax, int nsh)
-{ PDL_PRO();
+__device__ __forceinline__ void units_run(const int* picks, const unsigned long long* __restrict__ tbl,
+                                          unsigned long long shared, u32* __restrict__ units, int* __restrict__ refs,
+                                          int n, int topk, int K, int ne, int umax, int nsh)
+{
     __shared__ int sp[8 * 32];
     __shared__ int cnt[512];
     __shared__ int off[512];
@@ -5046,6 +5045,23 @@ extern "C" __global__ void q4_units(const int* __restrict__ picks, const unsigne
             if (t < n) { w[2 + j] = (u32)t; refs[t * K + topk] = (total + g) * Q4_UR + j; }
         }
     }
+}
+extern "C" __global__ void q4_units(const int* __restrict__ picks, const unsigned long long* __restrict__ tbl,
+                                    unsigned long long shared, u32* __restrict__ units, int* __restrict__ refs,
+                                    int n, int topk, int K, int ne, int umax, int nsh)
+{ PDL_PRO();
+    units_run(picks, tbl, shared, units, refs, n, topk, K, ne, umax, nsh);
+}
+// The route of up to eight rows (`q4_route_w8`, a warp a row) and their units in one block of 256 threads: each alone is
+// one block, and a launch costs more than either of them computes. The barrier orders the picks for the second half.
+extern "C" __global__ void q4_route_units(const float* __restrict__ logits, int* picks, float* __restrict__ wts, int ne, int R,
+                                          int topk, float tail, const unsigned long long* __restrict__ mask, int n,
+                                          const unsigned long long* __restrict__ tbl, unsigned long long shared,
+                                          u32* __restrict__ units, int* __restrict__ refs, int K, int umax, int nsh)
+{ PDL_PRO();
+    route_w<8>(logits, picks, wts, ne, R, topk, tail, mask, n);
+    __syncthreads();
+    units_run(picks, tbl, shared, units, refs, n, topk, K, ne, umax, nsh);
 }
 
 // ---------------------------------------------------------------- 8-bit tubes

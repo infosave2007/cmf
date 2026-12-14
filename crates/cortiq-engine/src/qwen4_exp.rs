@@ -5494,7 +5494,14 @@ pub fn prefill_chunk() -> usize {
         return std::env::var("CMF_QWEN_CUDA_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(if crate::gpu_cuda::qwen4::lean_card() { lean } else { 4096 })
+            .unwrap_or(if crate::gpu_cuda::qwen4::lean_card() {
+                lean
+            } else if crate::gpu_cuda::vram_budget() >= 36 << 30 {
+                // an expert's weights are read once for more rows: 5 % over 4096 on Qwen4-35B-A3B for 0.8 GB of scratch
+                8192
+            } else {
+                4096
+            })
             .clamp(1, crate::gpu_cuda::qwen4::MAX_CHUNK);
     }
     // `forward_tokens` cuts a chunk into TROWS-token frames when every expert is

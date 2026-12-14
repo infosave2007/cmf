@@ -112,7 +112,7 @@ macro_rules! qfuncs {
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_ctl, gdn_blk, gdn_tc, gdn_out, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_half, qsa_uni, qsa_uatt, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_half, qsa_uni, qsa_uatt, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_units, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
     df_tap, df_norm, df_norm4, df_conv, df_qk, df_ctx, df_attn, df_attn4, df_glu, df_walk,
 );
@@ -543,6 +543,12 @@ fn f16_small() -> bool {
 /// `CMF_QWEN_CUDA_SMALL=0`: no small path; every window, a decode's single row too, takes the chunk's GEMMs.
 fn small_on() -> bool {
     std::env::var("CMF_QWEN_CUDA_SMALL").map(|v| v != "0").unwrap_or(true)
+}
+
+/// A decode window's route and units in one launch (`q4_route_units`; `CMF_QWEN_ROUTE_UNITS=0`: two).
+fn route_units_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_ROUTE_UNITS").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// `CMF_QWEN_ROUTE_WARP=0`: the route by `q4_route`, a block of 256 threads a token (8.4 us a decode layer on an
@@ -7210,44 +7216,58 @@ impl Core {
                 let tbl_p = if cpu_on { 0 } else { arena.tbl_ptr(c, li, topk, head)? };
                 // the route is masked by the table in the backbone's layers; the head routes over all its experts
                 let mask_p = if head { 0u64 } else { tbl_p };
-                self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, self.tail, mask_p)?;
+                let nsh = if lw.shared.is_some() { n.div_ceil(UNIT_ROWS) } else { 0 };
+                // at most one unit a pick, and the shared expert's
+                let nu = n * topk + nsh;
+                let refs_at = s.slots.ptr + (nu * UNIT_WORDS * 4) as u64;
+                // every pick is in the arena: the units are built on the card and nothing waits for the host
+                let lean = small
+                    && self.lean_on()
+                    && !lw.has_tubes
+                    && tbl_p != 0
+                    && ur == UNIT_ROWS
+                    && lw.ne <= arena.tbl_stride
+                    && refs_at + (n * kk * 4) as u64 <= s.slots.ptr + s.slots.bytes as u64
+                    && nu * UNIT_ROWS * d.inter * 4 <= s.g.bytes
+                    && nu * UNIT_ROWS * d.h * 4 <= s.d.bytes;
+                let shared_at = lw.shared.as_ref().map_or(0u64, |b| b.ptr);
+                // the route and the units in one launch
+                let one = lean && route_units_on() && route_warp(c.is_volta()) && n <= 8 && (1..=32).contains(&topk) && topk <= lw.ne && lw.ne <= 256;
+                if one {
+                    go!(c, q.route_units, (1u32, 1), 256;
+                        s.logits.ptr, s.picks.ptr, s.wts.ptr, lw.ne as i32, lw.r as i32, topk as i32, self.tail, mask_p, n as i32,
+                        tbl_p, shared_at, s.slots.ptr, refs_at, kk as i32, nu as i32, nsh as i32);
+                } else {
+                    self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, self.tail, mask_p)?;
+                }
                 let mut lean_saved: Option<Vec<f32>> = None;
-                if small && self.lean_on() && !lw.has_tubes && tbl_p != 0 && ur == UNIT_ROWS && lw.ne <= arena.tbl_stride {
-                    // every pick is in the arena: the units are built on the card and nothing waits for the host
-                    let nsh = if lw.shared.is_some() { n.div_ceil(UNIT_ROWS) } else { 0 };
-                    // at most one unit a pick, and the shared expert's
-                    let nu = n * topk + nsh;
-                    let refs_at = s.slots.ptr + (nu * UNIT_WORDS * 4) as u64;
-                    if refs_at + (n * kk * 4) as u64 <= s.slots.ptr + s.slots.bytes as u64
-                        && nu * UNIT_ROWS * d.inter * 4 <= s.g.bytes
-                        && nu * UNIT_ROWS * d.h * 4 <= s.d.bytes
-                    {
-                        let shared_at = lw.shared.as_ref().map_or(0u64, |b| b.ptr);
+                if lean {
+                    if !one {
                         go!(c, q.units, (1u32, 1), 256;
                             s.picks.ptr, tbl_p, shared_at, s.slots.ptr, refs_at, n as i32, topk as i32, kk as i32, lw.ne as i32, nu as i32, nsh as i32);
-                        let gsh = (UNIT_ROWS * (32 * (gg | 1) + gg) + 2 * t.g_rb * 32) * 4;
-                        let dsh = (UNIT_ROWS * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
-                        unsafe {
-                            c.launch(
-                                self.exp_gu(),
-                                (d.inter.div_ceil(t.g_rb) as u32, nu as u32),
-                                t.g_t as u32,
-                                gsh,
-                                kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, t.g_rb as i32),
-                            )
-                        }?;
-                        self.exp_down(nu, dsh)?;
-                        go!(c, sm.exp_sum, (blocks(n * d.h), 1), 256;
-                            refs_at, s.d.ptr, s.wts.ptr, s.logits.ptr, s.blk.ptr,
-                            n as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
-                        if std::env::var_os("CMF_QWEN_LEAN_CHECK").is_none() {
-                            self.lean_hits.fetch_add(1, Ordering::Relaxed);
-                            return self.lap(7);
-                        }
-                        // check mode: keep the lean result, the host path runs too and the two are compared
-                        c.sync()?;
-                        lean_saved = Some(self.grab(s.blk.ptr, n * d.h)?);
                     }
+                    let gsh = (UNIT_ROWS * (32 * (gg | 1) + gg) + 2 * t.g_rb * 32) * 4;
+                    let dsh = (UNIT_ROWS * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
+                    unsafe {
+                        c.launch(
+                            self.exp_gu(),
+                            (d.inter.div_ceil(t.g_rb) as u32, nu as u32),
+                            t.g_t as u32,
+                            gsh,
+                            kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, t.g_rb as i32),
+                        )
+                    }?;
+                    self.exp_down(nu, dsh)?;
+                    go!(c, sm.exp_sum, (blocks(n * d.h), 1), 256;
+                        refs_at, s.d.ptr, s.wts.ptr, s.logits.ptr, s.blk.ptr,
+                        n as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
+                    if std::env::var_os("CMF_QWEN_LEAN_CHECK").is_none() {
+                        self.lean_hits.fetch_add(1, Ordering::Relaxed);
+                        return self.lap(7);
+                    }
+                    // check mode: keep the lean result, the host path runs too and the two are compared
+                    c.sync()?;
+                    lean_saved = Some(self.grab(s.blk.ptr, n * d.h)?);
                 }
                 let mut picks_own: Vec<i32> = Vec::new();
                 let (mut xs_host, mut rows_host): (&[f32], &mut [f32]) = (&[], &mut []);
