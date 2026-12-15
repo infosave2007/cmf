@@ -267,33 +267,6 @@ __device__ __forceinline__ void nv_tc_x(u32* xb, const float* xr, int gq, bool o
 }
 #endif
 
-// An expert a window picks for more than Q4_UR rows has its units one after another: a block takes two of them, its
-// mma's eight columns, so the weights are read once for up to 2 * Q4_UR rows; the block of the second unit returns.
-// Column n is row n % Q4_UR of the block's unit n / Q4_UR (their outputs are rows y * Q4_UR + n, in order).
-__device__ __forceinline__ u64 nv_unit_slot(const u32* un) { return (u64)un[0] | ((u64)un[1] << 32); }
-__device__ __forceinline__ int nv_unit_rows(const u32* un) {
-    int k = 0;
-    while (k < Q4_UR && (int)un[2 + k] >= 0) k++;
-    return k;
-}
-// The rows of the block's unit (c0) and of the next one when it takes that too (c1, else 0); false when the block
-// before takes this unit. Units of one expert pair from the first of their run.
-__device__ __forceinline__ bool nv_tc_pair(const u32* __restrict__ units, int y, int ny, u64 slot, int& c0, int& c1) {
-    constexpr int W = 2 + Q4_UR;
-    c0 = nv_unit_rows(units + (u64)y * W);
-    c1 = 0;
-    if (2 * Q4_UR > 8) return true;
-    int back = 0;
-    while (back < y && nv_unit_slot(units + (u64)(y - 1 - back) * W) == slot) back++;
-    if (back & 1) return false;
-    if (y + 1 < ny && nv_unit_slot(units + (u64)(y + 1) * W) == slot) c1 = nv_unit_rows(units + (u64)(y + 1) * W);
-    return true;
-}
-// Whether column n of a block's mma is a row of its units.
-__device__ __forceinline__ bool nv_tc_live(int n, int c0, int c1) {
-    return n < Q4_UR ? n < c0 : (n < 2 * Q4_UR && n - Q4_UR < c1);
-}
-
 // Gate and up, as q4_exp_gu5 (act = silu(gate x) * (up x)); grid (inter / (16 * TILES), U), 256 threads.
 template <int TILES>
 __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const float* __restrict__ folded, float* __restrict__ act,
@@ -307,10 +280,10 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
     tab[tid] = bf16x2_of(lat_e2m1(tid & 15u), lat_e2m1(tid >> 4));
     PDL_PRO();
     const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
-    const u64 slot = nv_unit_slot(un);
+    const u64 slot = (u64)un[0] | ((u64)un[1] << 32);
     if (!slot) return;
-    int c0, c1;
-    if (!nv_tc_pair(units, blockIdx.y, gridDim.y, slot, c0, c1)) return;
+    int cnt = 0;
+    while (cnt < Q4_UR && (int)un[2 + cnt] >= 0) cnt++;
     const int gpr = hid >> 5;
     u64 pg, pu, pd;
     unit_parts(slot, lat_pbytes(inter, hid), pg, pu, pd);
@@ -322,8 +295,8 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
     const int r0 = blockIdx.x * 16 * TILES + 16 * tile;
     const int ra = min(r0 + g, inter - 1), rb = min(r0 + g + 8, inter - 1);
     const int q0 = kw * gpr / KS, q1 = (kw + 1) * gpr / KS;
-    const bool on = nv_tc_live(g, c0, c1);
-    const float* xr = folded + (u64)un[(on ? (g / Q4_UR) * (2 + Q4_UR) + g % Q4_UR : 0) + 2] * hid;
+    const bool on = g < cnt;
+    const float* xr = folded + (u64)un[2 + (on ? g : 0)] * hid;
     __syncthreads();
     float cg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int qb = q0; qb < q1; qb += 4) {
@@ -345,10 +318,10 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
     }
     __syncthreads();
     const float gg = lat_glob(mg, inter, hid), gu = lat_glob(mu, inter, hid);
-    for (int o = tid; o < TILES * 16 * 8; o += blockDim.x) {
-        const int tq = o >> 7, i = (o >> 3) & 15, n = o & 7;
+    for (int o = tid; o < TILES * 16 * cnt; o += blockDim.x) {
+        const int tq = o / (16 * cnt), rem = o - tq * 16 * cnt, i = rem / cnt, n = rem - i * cnt;
         const int r = blockIdx.x * 16 * TILES + 16 * tq + i;
-        if (r < inter && nv_tc_live(n, c0, c1)) {
+        if (r < inter) {
             const int ln = (i & 7) * 4 + (n >> 1), ri = (i >> 3) * 2 + (n & 1);
             float a = 0.0f, b = 0.0f;
             for (int k = 0; k < KS; k++) {
@@ -373,9 +346,10 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     tab[tid] = bf16x2_of(lat_e2m1(tid & 15u), lat_e2m1(tid >> 4));
     const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
-    const u64 slot = nv_unit_slot(un);
-    int c0 = 0, c1 = 0;
-    if (!slot || !nv_tc_pair(units, blockIdx.y, gridDim.y, slot, c0, c1)) { PDL_PRO(); return; }
+    const u64 slot = (u64)un[0] | ((u64)un[1] << 32);
+    if (!slot) { PDL_PRO(); return; }
+    int cnt = 0;
+    while (cnt < Q4_UR && (int)un[2 + cnt] >= 0) cnt++;
     const int gpr = inter >> 5;
     u64 pg, pu, pd;
     unit_parts(slot, sgu, pg, pu, pd);
@@ -386,7 +360,7 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
     const int r0 = blockIdx.x * 16 * TILES + 16 * tile;
     const int ra = min(r0 + g, hid - 1), rb = min(r0 + g + 8, hid - 1);
     const int q0 = kw * gpr / KS, q1 = (kw + 1) * gpr / KS;
-    const bool on = nv_tc_live(g, c0, c1);
+    const bool on = g < cnt;
     const float* xr = act + ((u64)blockIdx.y * Q4_UR + (on ? g : 0)) * inter;
     // the units are older than the kernel before this one: the first words are read before the wait for its output
     uint4 wa = make_uint4(0u, 0u, 0u, 0u), wb = wa;
@@ -424,10 +398,10 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
     for (int i = 0; i < 4; i++) red[warp][i][lane] = c[i];
     __syncthreads();
     const float glob = lat_glob(mat, hid, inter);
-    for (int o = tid; o < TILES * 16 * 8; o += blockDim.x) {
-        const int tq = o >> 7, i = (o >> 3) & 15, n = o & 7;
+    for (int o = tid; o < TILES * 16 * cnt; o += blockDim.x) {
+        const int tq = o / (16 * cnt), rem = o - tq * 16 * cnt, i = rem / cnt, n = rem - i * cnt;
         const int r = blockIdx.x * 16 * TILES + 16 * tq + i;
-        if (r < hid && nv_tc_live(n, c0, c1)) {
+        if (r < hid) {
             const int ln = (i & 7) * 4 + (n >> 1), ri = (i >> 3) * 2 + (n & 1);
             float a = 0.0f;
             for (int k = 0; k < KS; k++) a += red[tq * KS + k][ri][ln];
