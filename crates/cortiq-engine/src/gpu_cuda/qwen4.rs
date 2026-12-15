@@ -9566,9 +9566,10 @@ impl Seg {
             && !super::KT_ON.load(Ordering::Relaxed)
             && std::env::var_os("CMF_QWEN_LEAN_CHECK").is_none()
             && arena.inflight.is_empty()
-            && arena.zc.is_empty()
+            // every expert outside the arena mapped for the card (zero copy, `zc_full`) routes as a whole arena
+            // does: the units come from the address table, which is current before every capture and replay
+            && (arena.zc_full || (arena.zc.is_empty() && arena.whole()))
             && whole_route()
-            && arena.whole()
             && lean_rows.contains(&(n, hold))
             && lws.iter().all(|l| {
                 l.lat.is_none() && !l.moe.has_tubes && !matches!(&l.mix, Mix::Gdn(g) if g.qkv.q8().is_none() || g.z.q8().is_none() || g.out.q8().is_none())
