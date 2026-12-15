@@ -45,6 +45,22 @@ const SBUF: usize = 512 << 20;
 const DS_BUDGET: usize = 256 << 20;
 /// Largest chunk of tokens a call takes.
 pub(crate) const MAX_CHUNK: usize = 8192;
+
+/// The context window the attention caches grow to: the pipeline's (`CMF_MAX_SEQ`, default 32 768), at least a
+/// chunk. The caches grow by half at a time up to it, and the arena leaves the room they take there.
+fn ctx_cap() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_MAX_SEQ").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(32_768).max(MAX_CHUNK))
+}
+
+/// Bytes the attention caches of `caches` layers grow into from their first chunk to the context window `ctx`,
+/// and the new buffer of the largest single regrow beside its old one: per position the keys and values
+/// (`kv` floats each), the indexer's raw keys (`idim`) and a block key every `cr` positions.
+fn qsa_grow_bytes(caches: usize, kv: usize, idim: usize, cr: usize, ctx: usize) -> u64 {
+    let ctx = ctx.next_multiple_of(cr.max(1));
+    let per = |n: usize| (4 * (2 * n * kv + n * idim + (n / cr.max(1) + 1) * idim)) as u64;
+    (per(ctx).saturating_sub(per(MAX_CHUNK))) * caches as u64 + (4 * ctx * kv) as u64
+}
 /// Token rows the small path takes: a decode step or a verify round.
 const SMALL_ROWS: usize = 8;
 /// The longest window whose rows' logits all stay on the card (`Dev::window_row`).
@@ -4289,7 +4305,10 @@ impl Seg {
         // caches of a looped stack's extra passes grow with the positions as those do, so it scales with them.
         let grow = match std::env::var("CMF_QWEN_CUDA_GROW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             Some(mb) => mb << 20,
-            None => crate::qwen4_loop::grow_reserve(1024 << 20, n_qsa + usize::from(mtp_w.is_some()), loop_qsa),
+            // the caches at the context window, and 1024 MiB at least (the prompt's own scratch grows too)
+            None => crate::qwen4_loop::grow_reserve(1024 << 20, n_qsa + usize::from(mtp_w.is_some()), loop_qsa).max(
+                qsa_grow_bytes(n_qsa + usize::from(mtp_w.is_some()) + loop_qsa, d.kvh * d.hd, d.idim, d.cr, ctx_cap()) + (256 << 20),
+            ),
         };
         let free1 = super::mem_free();
         let vram_mb = std::env::var("CMF_GPU_VRAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -6801,7 +6820,8 @@ impl Core {
         let kv = d.kvh * d.hd;
         let mut grown = 0u64;
         if pos0 + n > a.cap {
-            let cap = (pos0 + n).max(a.cap + a.cap / 2).next_multiple_of(d.cr);
+            // by half, but not past the context window the arena left room for
+            let cap = (pos0 + n).max((a.cap + a.cap / 2).min(ctx_cap())).next_multiple_of(d.cr);
             let mut regrow = |old: &mut Buf, bytes: usize, keep: usize| -> Res<()> {
                 let nb = Buf::new(bytes)?;
                 go!(c, q.zero, (blocks(bytes / 4), 1), 256; nb.ptr, (bytes / 4) as u64);
