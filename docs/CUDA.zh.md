@@ -702,6 +702,7 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |
 | `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |
 | `CMF_DSV41_SPEC=N` | 固定 DeepSeek-V4.1 每次调用 N 个草稿；0：不加载草稿器。不设：取每毫秒落地 token 最多的数量（`CMF_DSV41_SPEC_STAT=1` 打印各轮） |
+| `CMF_DSV41_PIN=0` | 流式加载时显卡的槽位全部作为最近所选专家的缓存，RAM 层按全部专家估算；默认情况下调用用不到的槽位长期固定每层同样比例的专家，RAM 层保存其余专家，放不下时保存每层其余专家中固定的同样比例（加载时填好；提示词逐层走过时，最近所选专家的缓存一次也命中不了） |
 | `CMF_DSV41_STREAM=1` | 即使全部能放进显卡，DeepSeek-V4.1 的路由专家也走槽位 |
 | `CMF_DSV41_PDL=0\|1` | DeepSeek-V4.1 的 programmatic dependent launch。默认从 compute capability 9.0 起开启 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1 在显卡上各阶段的计时，以及专家的命中和加载 |

@@ -828,6 +828,7 @@ from the disk.
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 prompt rows a call: 512 by default on CUDA (at most 1024), 64 on wgpu (at most 256) |
 | `CMF_DSV41_CTX=N` | positions DeepSeek-V4.1's caches on the card are sized for, else `CMF_MAX_SEQ`, 32 768 by default |
 | `CMF_DSV41_SPEC=N` | DeepSeek-V4.1 drafts a call pinned to N; 0: the drafter is not loaded. Unset: the count that lands the most tokens a millisecond (`CMF_DSV41_SPEC_STAT=1` prints the rounds) |
+| `CMF_DSV41_PIN=0` | a streaming card's slots all a cache of the last picks, the RAM tier sized for every expert; by default the slots a call does not need pin an even share of every layer's experts for good and the tier holds the others, or a fixed even share of every layer's others when it cannot hold them all (filled at load; a cache of the last picks walked over every layer by a prompt hits nothing) |
 | `CMF_DSV41_STREAM=1` | DeepSeek-V4.1's routed experts through slots even when all of them fit the card |
 | `CMF_DSV41_PDL=0\|1` | programmatic dependent launch for DeepSeek-V4.1. Default: on from compute capability 9.0 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1's stage timers on the card, and its experts' hits and loads |

@@ -281,6 +281,14 @@ const STAGES: [&str; 12] = ["engram", "mixes in", "q/kv", "compress", "index", "
 static STAGE_NS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static PROF_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Whether a streaming card pins experts for good in the slots a call does
+/// not need (`CMF_DSV41_PIN=0`: every slot a cache of the last picks, the
+/// RAM tier sized for all the experts).
+fn pin_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_DSV41_PIN").as_deref() != Ok("0"))
+}
+
 fn prof() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_DSV41_PROF").as_deref() == Ok("1"))
@@ -945,6 +953,13 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         let pool = Buf::direct(n * slot)?;
         c.resident.fetch_add(pool.bytes as u64, Ordering::Relaxed);
         let kinds = stream_layers[0].experts.clone();
+        // the slots past a call's picks pin experts for good, an even share of
+        // every layer; the RAM tier is sized for the others alone
+        let nl = stream_layers.len().max(1);
+        let total = stream_layers.iter().map(|l| l.experts.len()).sum::<usize>();
+        let calls = 2 * e.min(rows * k).max(k) + 16;
+        let per = if pin_on() { (n.saturating_sub(calls) / nl).min(e) } else { 0 };
+        let tier_cap = need_exp / total.max(1) * total.saturating_sub(per * nl);
         let mut es = ExpertStream {
             model: model.clone(),
             pool,
@@ -957,7 +972,7 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             tick: 0,
             index: stream_layers.iter().enumerate().map(|(i, l)| (l.experts[0].0, i)).collect(),
             layers: stream_layers,
-            ram: ram_tier(model, &kinds, need_exp),
+            ram: None,
             loads: 0,
             hits: 0,
             load_ns: 0,
@@ -968,7 +983,22 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             ring_stream: 0,
             sm_seen: 0,
             sm_built: 0,
+            pinned: 0,
         };
+        // pinned first, into the lowest slots, read from the file (the tier
+        // is made after them and never holds them); then the tier
+        for li in 0..es.layers.len() {
+            es.tick += 1;
+            for x in 0..per.min(es.layers[li].experts.len()) {
+                let jobs = es.ensure(c, &d.hfx, li, x)?;
+                es.layers[li].fixed[x] = Some(jobs);
+            }
+        }
+        es.pinned = per * nl;
+        es.ram = ram_tier(model, &kinds, tier_cap).map(|mut r| {
+            r.frozen = per > 0;
+            r
+        });
         // an expert of every layer brought in gives the layer's job shape, the
         // marker of the ones not on the card
         for li in 0..es.layers.len() {
@@ -979,10 +1009,11 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             es.register(li, d.layers[li].gu_t.ptr, d.layers[li].dn_t.ptr)?;
         }
         tracing::info!(
-            "deepseek_v41 on CUDA: {:.1} GB of experts through {n} card slots of {:.1} MB ({:.1} GB); host memory tier {}",
+            "deepseek_v41 on CUDA: {:.1} GB of experts through {n} card slots of {:.1} MB ({:.1} GB), {} of them pinned; host memory tier {}",
             need_exp as f64 / 1e9,
             slot as f64 / 1e6,
             (n * slot) as f64 / 1e9,
+            es.pinned,
             es.ram.as_ref().map_or("off".into(), |r| format!("of {} experts", r.owner.len()))
         );
         es.prepack(c, &d.hfx)?;

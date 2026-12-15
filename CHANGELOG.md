@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CMF_DSV41_CARD_TRACE` are in `docs/CUDA.md`.
 - DeepSeek-V4.1 Engram tables as E2M1 nibbles under their E8M0 scales: 104 GB instead of 203 for the two tables, a
   row's cosine to the source 0.994. The loader tells the two layouts apart by the row width.
+- DeepSeek-V4.1 on a streaming card pins an even share of every layer's experts in the slots a call does not need,
+  and the RAM tier holds the others (a fixed even share of them, filled at load, when it cannot hold them all): the
+  card and the host memory no longer keep copies of the same experts, and a prompt that walks every layer's experts
+  no longer evicts what the next window needs (`CMF_DSV41_PIN=0`: the slots and the tier caches of the last picks,
+  as before).
 - `cortiq quantize-moe --calib` takes a `.u32` file of token ids as they are.
 
 ### Fixed
