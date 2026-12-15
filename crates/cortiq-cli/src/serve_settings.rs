@@ -1,0 +1,563 @@
+//! `cortiq serve` and the Settings page: the values saved for a model, and
+//! the restart the page asks for.
+//!
+//! The engine reads its settings once a process, so new ones need a new
+//! process. The first restart turns this process into a keeper (the same
+//! process id, and nothing left on the card): it starts the server as a
+//! child, starts it again when the page asks, and goes back to the settings
+//! that worked when the new ones do not. A server nobody restarts from the
+//! page stays the one process it was.
+
+use cortiq_server::settings::{Answers, Choices, Engine, Host, Plan};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+
+const ROLE: &str = "CMF_SERVE_ROLE";
+const PLAN: &str = "CMF_SERVE_PLAN";
+const NOTES: &str = "CMF_SERVE_NOTES";
+/// A child's exit code: the plan in the notes is the next one.
+const AGAIN: i32 = 75;
+
+// ── The settings as the engine reads them ──────────────────────────
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// What this start was given by the environment.
+fn given() -> Engine {
+    let is = |k: &str, want: &str| var(k).as_deref() == Some(want);
+    let drafts = if is("CMF_DFLASH", "1") {
+        Some("dflash")
+    } else if is("CMF_MTP", "0") || is("CMF_QWEN_MTP", "0") {
+        Some("off")
+    } else if is("CMF_DFLASH", "0") || is("CMF_DFLASH_PICK", "mtp") {
+        Some("mtp")
+    } else {
+        None
+    };
+    Engine {
+        context: var("CMF_MAX_SEQ").and_then(|v| v.parse().ok()),
+        device: var("CMF_GPU").map(|v| if v == "off" { "0".into() } else { v }),
+        memory_mb: var("CMF_GPU_VRAM_MB").and_then(|v| v.parse().ok()),
+        drafts: drafts.map(str::to_string),
+        slots: var("CMF_SERVE_SLOTS").and_then(|v| v.parse().ok()),
+        threads: var("CMF_THREADS").and_then(|v| v.parse().ok()),
+        attention: var("CMF_O1"),
+        skill: None,
+    }
+}
+
+/// The environment that gives an engine these settings. A name without a
+/// value is one to clear.
+fn environment(e: &Engine) -> Vec<(&'static str, Option<String>)> {
+    let text = |n: Option<usize>| n.map(|n| n.to_string());
+    let zero = || Some("0".to_string());
+    let (mtp, flash) = match e.drafts.as_deref() {
+        Some("off") => (zero(), zero()),
+        Some("mtp") => (None, zero()),
+        Some("dflash") => (None, Some("1".to_string())),
+        _ => (None, None),
+    };
+    vec![
+        ("CMF_MAX_SEQ", text(e.context)),
+        ("CMF_GPU", e.device.clone()),
+        ("CMF_GPU_VRAM_MB", e.memory_mb.map(|n| n.to_string())),
+        ("CMF_MTP", mtp.clone()),
+        ("CMF_QWEN_MTP", mtp),
+        ("CMF_DFLASH", flash),
+        ("CMF_DFLASH_PICK", None),
+        ("CMF_SERVE_SLOTS", text(e.slots)),
+        ("CMF_THREADS", text(e.threads)),
+        ("CMF_O1", None),
+    ]
+}
+
+/// The first value over the second.
+fn over(a: Engine, b: Engine) -> Engine {
+    Engine {
+        context: a.context.or(b.context),
+        device: a.device.or(b.device),
+        memory_mb: a.memory_mb.or(b.memory_mb),
+        drafts: a.drafts.or(b.drafts),
+        slots: a.slots.or(b.slots),
+        threads: a.threads.or(b.threads),
+        attention: a.attention.or(b.attention),
+        skill: a.skill.or(b.skill),
+    }
+}
+
+// ── The file of saved values ───────────────────────────────────────
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    answers: Answers,
+    engine: Engine,
+}
+
+/// Where the values are kept; None: there is no home to keep them in.
+fn file() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("APPDATA")?)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?
+    };
+    Some(base.join("cortiq").join("serve.json"))
+}
+
+fn read_all(file: &Path) -> BTreeMap<String, Saved> {
+    let Ok(bytes) = std::fs::read(file) else { return BTreeMap::new() };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        eprintln!("  note: {} is not read: {e}", file.display());
+        BTreeMap::new()
+    })
+}
+
+/// Change the entry of a model; an entry without values is dropped.
+fn update(file: &Path, model: &Path, change: impl FnOnce(&mut Saved)) -> Result<(), String> {
+    let id = cortiq_server::model_id_of(&model.to_string_lossy());
+    let mut all = read_all(file);
+    let mut one = all.remove(&id).unwrap_or_default();
+    change(&mut one);
+    if one != Saved::default() {
+        all.insert(id, one);
+    }
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let new = file.with_extension(format!("{}.tmp", std::process::id()));
+        private(&new, &serde_json::to_vec_pretty(&all)?)?;
+        std::fs::rename(&new, file)
+    };
+    write().map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// Write a file only its owner reads: it may hold an instruction's text.
+fn private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(path)?.write_all(bytes)
+}
+
+fn saved(model: &Path) -> Option<Saved> {
+    read_all(&file()?).remove(&cortiq_server::model_id_of(&model.to_string_lossy()))
+}
+
+/// The page's way to this module.
+pub struct Keeper;
+
+impl Host for Keeper {
+    fn save(&self, model: &Path, answers: &Answers) -> Result<(), String> {
+        let file = file().ok_or("no home directory to keep the settings in")?;
+        update(&file, model, |s| s.answers = answers.clone())
+    }
+
+    fn saved(&self, model: &Path) -> Option<Engine> {
+        saved(model).map(|s| s.engine).filter(|e| *e != Engine::default())
+    }
+
+    fn command(&self, plan: &Plan) -> String {
+        command_line(std::env::args_os().skip(1).collect(), plan, cfg!(windows))
+    }
+}
+
+/// The command that starts the server as it runs: this start's own arguments
+/// with the page's values in place of theirs.
+fn command_line(args: Vec<OsString>, plan: &Plan, windows: bool) -> String {
+    let quote = |s: &str| {
+        let safe = |c: char| c.is_alphanumeric() || "-_./:=,@%+\\".contains(c);
+        match (s.is_empty() || !s.chars().all(safe), windows) {
+            (false, _) => s.to_string(),
+            (true, true) => format!("'{}'", s.replace('\'', "''")),
+            (true, false) => format!("'{}'", s.replace('\'', "'\\''")),
+        }
+    };
+    let mut out: Vec<String> = environment(&plan.engine)
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| if windows { format!("$env:{k}='{v}';") } else { format!("{k}={}", quote(&v)) }))
+        .collect();
+    out.push("cortiq".into());
+    let mut args = args.into_iter().map(|a| a.to_string_lossy().into_owned());
+    // The model is the first word after `serve` that is not an option or its value.
+    let mut model = false;
+    while let Some(a) = args.next() {
+        let name = a.split('=').next().unwrap_or("").to_string();
+        if matches!(name.as_str(), "--skill" | "--o1") {
+            if !a.contains('=') {
+                args.next();
+            }
+        } else if a.ends_with(".cmf") && !model {
+            model = true;
+            out.push(quote(&plan.model.to_string_lossy()));
+        } else {
+            out.push(quote(&a));
+        }
+    }
+    for (flag, v) in [("--skill", &plan.engine.skill), ("--o1", &plan.engine.attention)] {
+        if let Some(v) = v {
+            out.push(flag.into());
+            out.push(quote(v));
+        }
+    }
+    out.join(" ")
+}
+
+// ── One start ──────────────────────────────────────────────────────
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Order {
+    plan: Plan,
+    trouble: Option<String>,
+}
+
+/// What a child leaves for its keeper.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Notes {
+    ready: bool,
+    error: Option<String>,
+    next: Option<Plan>,
+}
+
+pub struct Start {
+    pub plan: Plan,
+    pub answers: Answers,
+    pub trouble: Option<String>,
+    child: bool,
+    /// Names this start set for itself, not for the next one.
+    own: Vec<&'static str>,
+}
+
+/// Settle the settings of this start, before anything reads them: the page's
+/// when it asked for the start; else the command line's and, where it says
+/// nothing, the saved ones.
+pub fn prepare(model: &mut String, skill: &mut Option<String>, o1: &mut Option<String>, use_saved: bool) -> Start {
+    let order = (role().as_deref() == Some("child")).then(|| var(PLAN)).flatten().and_then(|p| serde_json::from_str::<Order>(&p).ok());
+    let own = ["CMF_EMBRYO_RESIDENT"].into_iter().filter(|k| std::env::var_os(k).is_none()).collect();
+    // SAFETY (the set_var of both arms): startup, before any pipeline or pool exists.
+    if let Some(Order { plan, trouble }) = order {
+        for (k, v) in environment(&plan.engine) {
+            match v {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+        *model = plan.model.to_string_lossy().into_owned();
+        *skill = plan.engine.skill.clone();
+        *o1 = plan.engine.attention.clone();
+        // The keeper holds the other end for as long as it lives.
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            std::process::exit(0);
+        });
+        let answers = saved(&plan.model).map(|s| s.answers).unwrap_or_default();
+        return Start { plan, answers, trouble, child: true, own };
+    }
+    let mut asked = given();
+    asked.skill = skill.clone();
+    asked.attention = o1.clone().or(asked.attention);
+    let kept = if use_saved { saved(Path::new(model)).unwrap_or_default() } else { Saved::default() };
+    let engine = over(asked.clone(), kept.engine.clone());
+    if engine != asked {
+        for ((k, v), (_, was)) in environment(&engine).into_iter().zip(environment(&asked)) {
+            if let Some(v) = v.filter(|v| was.as_ref() != Some(v)) {
+                unsafe { std::env::set_var(k, v) };
+            }
+        }
+        *skill = engine.skill.clone();
+        *o1 = o1.clone().or(if asked.attention.is_none() { engine.attention.clone() } else { None });
+    }
+    if kept != Saved::default()
+        && let Some(f) = file()
+    {
+        println!("  Settings saved on the web page: in force ({}; --no-saved leaves them out)", f.display());
+    }
+    Start { plan: Plan { model: PathBuf::from(&*model), engine }, answers: kept.answers, trouble: None, child: false, own }
+}
+
+impl Start {
+    /// The port is open: these settings work, and are kept when they came
+    /// from the page.
+    pub fn ready(&self) {
+        if !self.child {
+            return;
+        }
+        note(&Notes { ready: true, ..Notes::default() });
+        if let Some(f) = file()
+            && let Err(e) = update(&f, &self.plan.model, |s| s.engine = self.plan.engine.clone())
+        {
+            eprintln!("  note: the settings are not saved: {e}");
+        }
+    }
+
+    /// The start failed before the port was open.
+    pub fn failed(&self, e: &anyhow::Error) {
+        if self.child {
+            note(&Notes { error: Some(format!("{e:#}")), ..Notes::default() });
+        }
+    }
+
+    /// Close this process for one that runs `next`.
+    pub fn hand_over(self, next: Plan) -> anyhow::Error {
+        println!();
+        println!("  New settings from the web page: starting again");
+        if self.child {
+            note(&Notes { ready: true, next: Some(next), ..Notes::default() });
+            std::process::exit(AGAIN);
+        }
+        match self.become_keeper(next) {
+            Ok(never) => match never {},
+            Err(e) => anyhow::anyhow!("cannot start again: {e}"),
+        }
+    }
+
+    fn become_keeper(self, next: Plan) -> std::io::Result<std::convert::Infallible> {
+        let dir = std::env::temp_dir().join(format!("cortiq-serve-{}-{}", std::process::id(), uuid()));
+        std::fs::create_dir(&dir)?;
+        let notes = dir.join("notes.json");
+        private(&notes, &serde_json::to_vec(&[next, self.plan])?)?;
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.args(std::env::args_os().skip(1)).env(ROLE, "keeper").env(NOTES, &notes);
+        for k in self.own {
+            cmd.env_remove(k);
+        }
+        #[cfg(unix)]
+        {
+            close_on_exec();
+            Err(std::os::unix::process::CommandExt::exec(&mut cmd))
+        }
+        #[cfg(not(unix))]
+        {
+            cmd.spawn()?;
+            std::process::exit(0)
+        }
+    }
+}
+
+fn uuid() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default()
+}
+
+fn role() -> Option<String> {
+    var(ROLE)
+}
+
+fn note(n: &Notes) {
+    if let Some(p) = var(NOTES) {
+        let _ = private(Path::new(&p), &serde_json::to_vec(n).unwrap_or_default());
+    }
+}
+
+/// What the page can offer for this model on this machine.
+pub fn choices(model: &cortiq_core::CmfModel, pipe: &cortiq_engine::Pipeline, now: &Engine) -> Choices {
+    let mut device: Vec<String> = Vec::new();
+    if cfg!(feature = "cuda") {
+        device.push("cuda".into());
+    }
+    if cfg!(feature = "gpu") {
+        device.push("wgpu".into());
+    }
+    device.push("0".into());
+    let beside = |kind: &str| model.path.with_extension(format!("{kind}.cmf")).exists();
+    let mut drafts = Vec::new();
+    if beside("dflash") {
+        drafts.push("dflash".to_string());
+    }
+    if pipe.mtp.is_some() || beside("mtp") {
+        drafts.push("mtp".into());
+    }
+    if !drafts.is_empty() {
+        drafts.push("off".into());
+    }
+    let attention = if pipe.o1_refusal().is_none() { vec!["off".to_string(), "all".into()] } else { Vec::new() };
+    // A value of the command line the lists do not have stays choosable.
+    let with = |mut list: Vec<String>, now: &Option<String>| {
+        if let Some(v) = now.as_ref().filter(|v| !list.contains(v)) {
+            list.push(v.clone());
+        }
+        list
+    };
+    // Apple's Metal path shares the computer's memory and keeps no count.
+    let metal = cortiq_engine::gpu::backend_name() == "metal";
+    Choices {
+        device: with(device, &now.device),
+        drafts: with(drafts, &now.drafts),
+        attention: with(attention, &now.attention),
+        skill: model.header.skills.iter().map(|s| s.id.clone()).collect(),
+        memory: !metal && cortiq_engine::gpu::active_device_label().is_some(),
+        threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        ..Choices::default()
+    }
+}
+
+// ── The keeper ─────────────────────────────────────────────────────
+
+pub fn is_keeper() -> bool {
+    role().as_deref() == Some("keeper")
+}
+
+/// Run the server as a child, again and again, until it ends by itself.
+pub fn keep() -> anyhow::Result<()> {
+    let notes = PathBuf::from(var(NOTES).ok_or_else(|| anyhow::anyhow!("{NOTES} is not set"))?);
+    let [mut plan, good]: [Plan; 2] = serde_json::from_slice(&std::fs::read(&notes)?)?;
+    let mut good = Some(good);
+    let mut trouble = None;
+    loop {
+        let _ = std::fs::remove_file(&notes);
+        let order = serde_json::to_string(&Order { plan: plan.clone(), trouble: trouble.take() })?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .env(ROLE, "child")
+            .env(PLAN, order)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        // Held until the child ends: it closes when its keeper is gone.
+        let line = child.stdin.take();
+        let status = child.wait()?;
+        drop(line);
+        let left: Notes = std::fs::read(&notes).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        match after(status, left, &mut plan, &mut good) {
+            Next::Run(why) => trouble = why,
+            Next::End => {
+                if let Some(dir) = notes.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                std::process::exit(status.code().unwrap_or(1));
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// Start `plan`, with what went wrong before it.
+    Run(Option<String>),
+    End,
+}
+
+/// What to do once a child has ended: `plan` is what it ran, `good` the
+/// settings before them.
+fn after(status: ExitStatus, left: Notes, plan: &mut Plan, good: &mut Option<Plan>) -> Next {
+    if status.code() == Some(AGAIN)
+        && let Some(next) = left.next
+    {
+        *good = Some(std::mem::replace(plan, next));
+        return Next::Run(None);
+    }
+    if !left.ready
+        && let Some(back) = good.take()
+    {
+        let why = left.error.unwrap_or_else(|| match status.code() {
+            Some(c) => format!("the program ended with code {c}"),
+            None => "the system stopped the program: most likely there was not enough memory".into(),
+        });
+        eprintln!("  The new settings do not work: {why}");
+        eprintln!("  Going back to the ones before");
+        *plan = back;
+        return Next::Run(Some(why));
+    }
+    Next::End
+}
+
+/// Nothing of this process goes into the keeper: a driver's handle left open
+/// would keep its memory on the card for as long as the keeper lives.
+#[cfg(unix)]
+fn close_on_exec() {
+    let open: Vec<i32> = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in open {
+        // SAFETY: a flag on a descriptor number; a closed one is an error, ignored.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine() -> Engine {
+        Engine { context: Some(65536), device: Some("cuda".into()), drafts: Some("off".into()), ..Engine::default() }
+    }
+
+    fn plan(name: &str, engine: Engine) -> Plan {
+        Plan { model: name.into(), engine }
+    }
+
+    #[test]
+    fn what_the_command_line_gives_wins() {
+        let typed = Engine { context: Some(8192), ..Engine::default() };
+        let both = over(typed, Engine { skill: Some("1c".into()), ..engine() });
+        assert_eq!((both.context, both.device.as_deref(), both.skill.as_deref()), (Some(8192), Some("cuda"), Some("1c")));
+    }
+
+    #[test]
+    fn the_command_repeats_the_start() {
+        let words = |s: &str| s.split(' ').map(OsString::from).collect::<Vec<_>>();
+        let p = plan("/m/My model.cmf", Engine { skill: Some("1c".into()), attention: Some("all".into()), ..engine() });
+        let typed = words("serve old.cmf --port 9000 --skill x --o1=off --host 127.0.0.1");
+        assert_eq!(
+            command_line(typed.clone(), &p, false),
+            "CMF_MAX_SEQ=65536 CMF_GPU=cuda CMF_MTP=0 CMF_QWEN_MTP=0 CMF_DFLASH=0 cortiq serve '/m/My model.cmf' --port 9000 --host 127.0.0.1 --skill 1c --o1 all"
+        );
+        assert!(command_line(typed, &p, true).starts_with("$env:CMF_MAX_SEQ='65536'; $env:CMF_GPU='cuda';"));
+        assert_eq!(command_line(words("serve a.cmf"), &plan("a.cmf", Engine::default()), false), "cortiq serve a.cmf");
+    }
+
+    #[test]
+    fn values_are_kept_by_model() {
+        let dir = std::env::temp_dir().join(format!("cmf-serve-settings-{}", std::process::id()));
+        let file = dir.join("cortiq/serve.json");
+        let (a, b) = (Path::new("/x/a.cmf"), Path::new("b.cmf"));
+        update(&file, a, |s| s.engine = engine()).unwrap();
+        update(&file, b, |s| s.answers.temperature = Some(0.5)).unwrap();
+        update(&file, a, |s| s.answers.system = Some("Be brief".into())).unwrap();
+        let all = read_all(&file);
+        assert_eq!(all["a"], Saved { engine: engine(), answers: Answers { system: Some("Be brief".into()), ..Answers::default() } });
+        assert_eq!(all["b"].answers.temperature, Some(0.5));
+        // The last value gone, the model is gone.
+        update(&file, b, |s| *s = Saved::default()).unwrap();
+        assert_eq!(read_all(&file).keys().collect::<Vec<_>>(), ["a"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_that_do_not_work_give_way_to_the_ones_before() {
+        use std::os::unix::process::ExitStatusExt;
+        let (first, second) = (plan("a.cmf", Engine::default()), plan("a.cmf", engine()));
+        let code = |c: i32| ExitStatus::from_raw(c << 8);
+        let (mut now, mut good) = (first.clone(), None);
+        // The page asks for other settings.
+        let left = Notes { ready: true, next: Some(second.clone()), error: None };
+        assert_eq!(after(code(AGAIN), left, &mut now, &mut good), Next::Run(None));
+        assert_eq!((&now, good.as_ref()), (&second, Some(&first)));
+        // They fail to start: the ones before, with the reason.
+        let left = Notes { error: Some("no room".into()), ..Notes::default() };
+        assert_eq!(after(code(1), left, &mut now, &mut good), Next::Run(Some("no room".into())));
+        assert_eq!((&now, &good), (&first, &None));
+        // Those fail too: nothing to go back to.
+        assert_eq!(after(code(1), Notes::default(), &mut now, &mut good), Next::End);
+        // Killed for its memory while loading.
+        let (mut now, mut good) = (second.clone(), Some(first.clone()));
+        assert!(matches!(after(ExitStatus::from_raw(9), Notes::default(), &mut now, &mut good), Next::Run(Some(w)) if w.contains("memory")));
+        // A server that worked and was stopped stays stopped.
+        let (mut now, mut good) = (second, Some(first));
+        assert_eq!(after(code(0), Notes { ready: true, ..Notes::default() }, &mut now, &mut good), Next::End);
+    }
+}

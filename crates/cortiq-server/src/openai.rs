@@ -146,7 +146,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelsResponse>
 
 // ─── Shared types ────────────────────────────────────────
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Default, Deserialize, Serialize, Clone)]
 struct ChatMessage {
     role: String,
     /// Nullable: an assistant turn that made tool calls has
@@ -173,6 +173,12 @@ struct ChatMessage {
     task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wo_eos: Option<bool>,
+}
+
+impl ChatMessage {
+    fn system(text: &str) -> Self {
+        Self { role: "system".into(), content: Some(MessageContent::Text(text.into())), ..Self::default() }
+    }
 }
 
 /// `content` in the shape clients actually send it.
@@ -879,9 +885,10 @@ struct SamplerOptions {
 
 /// The sampler a request starts from: the engine defaults, overlaid with
 /// the file's own recommendation (`header.provenance.sampling`, written by
-/// `cortiq convert --sampling`).
+/// `cortiq convert --sampling`) and the Settings page over it.
 fn file_sampler(state: &AppState) -> SamplerConfig {
-    SamplerConfig::from_provenance(state.runtime.model().header.provenance.as_ref())
+    let file = SamplerConfig::from_provenance(state.runtime.model().header.provenance.as_ref());
+    state.settings.answers().over(file)
 }
 
 #[cfg(test)]
@@ -1042,6 +1049,20 @@ impl ChatCompletionsRequest {
         match self.tools.as_deref() {
             Some([]) | None => None,
             Some(ts) => Some(ts),
+        }
+    }
+
+    /// The Settings page's instruction and reasoning switch, where the
+    /// request says nothing of its own. An effort asks for reasoning.
+    fn fill(&mut self, set: &crate::settings::Answers) {
+        if self.thinking().is_none() && self.reasoning_effort.is_none() {
+            self.enable_thinking = set.thinking;
+        }
+        if let Some(text) = &set.system
+            && !self.messages.is_empty()
+            && !self.messages.iter().any(|m| m.role == "system" || m.role == "developer")
+        {
+            self.messages.insert(0, ChatMessage::system(text));
         }
     }
 
@@ -1336,8 +1357,9 @@ struct ChatChoice {
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     ticket: Option<axum::Extension<Ticket>>,
-    Json(req): Json<ChatCompletionsRequest>,
+    Json(mut req): Json<ChatCompletionsRequest>,
 ) -> Response {
+    req.fill(&state.settings.answers());
     let ticket = ticket.map(|t| t.0);
     let called = ticket.clone();
     if let Some(t) = &ticket {
@@ -1454,7 +1476,6 @@ async fn chat_completions(
     // (`context`); no key, `off`, or another target — the request goes on
     // as decided and nothing else changes.
     let lookup_mode = lookup_mode_of(&state);
-    let mut req = req;
     let mut pre_decision: Option<RouteDecision> = None;
     let mut lookup_outcome: Option<LookupOutcome> = None;
     match lookup_prepass(&state, route_text.as_ref(), user_turns.get(1..).unwrap_or(&[])).await {
@@ -3067,11 +3088,12 @@ pub(crate) fn default_budget(model: &cortiq_core::CmfModel) -> usize {
 }
 
 /// The completion budget of a request: the client's own number when it
-/// sent one, else the file's recommendation (`header.provenance.sampling.
+/// sent one, else the Settings page's, else the file's recommendation (`header.provenance.sampling.
 /// max_tokens`, written by `convert --sampling max_tokens=N` — a rewriter
 /// whose answers run past 256 tokens carries 2048), else 256.
 fn effective_max_tokens(state: &AppState, requested: Option<u32>) -> u32 {
     requested
+        .or_else(|| state.settings.answers().max_tokens)
         .or_else(|| {
             cortiq_engine::sampler::file_max_tokens(state.runtime.model().header.provenance.as_ref())
         })

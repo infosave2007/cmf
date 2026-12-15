@@ -68,6 +68,7 @@ mod s2vcmd;
 mod s2vpack;
 mod recall;
 mod requant;
+mod serve_settings;
 mod sign;
 mod skill;
 mod transcribe;
@@ -500,6 +501,15 @@ enum Commands {
         /// off)
         #[arg(long)]
         skill: Option<String>,
+        /// Leave out the values saved on the web page's Settings for this
+        /// model (they fill what the command line and CMF_* do not give)
+        #[arg(long)]
+        no_saved: bool,
+        /// Let the web page change the settings and the model from other
+        /// computers too, not from this one only. Anyone who reaches the
+        /// port can then do it: use it behind a proxy that asks who it is
+        #[arg(long)]
+        allow_settings: bool,
     },
     /// d1 decision models (Liquid AI's System One on LFM3): named questions
     /// over a state and its pictures, answered from one forward pass as
@@ -4923,7 +4933,13 @@ async fn cortiq_main() -> anyhow::Result<()> {
             route_include_quarantine,
             lookup_mode,
             skill,
+            no_saved,
+            allow_settings,
         } => {
+            if serve_settings::is_keeper() {
+                return serve_settings::keep();
+            }
+            let (mut model, mut skill, mut o1) = (model, skill, o1);
             // The language-model flags a decision file refuses (spec §4.2).
             let llm_given: Vec<&'static str> = [
                 ("--task", task.is_some()),
@@ -4952,6 +4968,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 shadow_timeout_s,
                 oracle,
             };
+            let start = serve_settings::prepare(&mut model, &mut skill, &mut o1, !no_saved);
             let o1 = O1Flags {
                 spec: o1,
                 m: o1_m,
@@ -4960,7 +4977,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 rect: None,
             };
             prefer_resident_gpu(&model);
-            cmd_serve(
+            let served = cmd_serve(
                 &model,
                 host.as_deref(),
                 port,
@@ -4977,8 +4994,18 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 route_include_quarantine,
                 lookup_mode.as_deref(),
                 skill.as_deref(),
+                &start,
+                allow_settings,
             )
-            .await
+            .await;
+            match served {
+                Ok(Some(next)) => Err(start.hand_over(next)),
+                Ok(None) => Ok(()),
+                Err(e) => {
+                    start.failed(&e);
+                    Err(e)
+                }
+            }
         }
         Commands::Decide(args) => decision::run_decide(&args),
         Commands::SystemOne { model, state, questions, images, audios } => {
@@ -8955,7 +8982,8 @@ pub(crate) fn cmd_teacher_data_generate(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Serve until the program is stopped (`None`) or the web page asks for a
+/// start with other settings.
 #[allow(clippy::too_many_arguments)]
 async fn cmd_serve(
     model_path: &str,
@@ -8974,7 +9002,9 @@ async fn cmd_serve(
     route_include_quarantine: bool,
     lookup_mode: Option<&str>,
     skill: Option<&str>,
-) -> anyhow::Result<()> {
+    start: &serve_settings::Start,
+    allow_settings: bool,
+) -> anyhow::Result<Option<cortiq_server::settings::Plan>> {
     println!();
     println!("  Cortiq {}", env!("CARGO_PKG_VERSION"));
     println!();
@@ -8989,7 +9019,7 @@ async fn cmd_serve(
     let host = decision::resolve_serve_host(host, is_decision);
     if is_decision {
         drop(model);
-        return decision::serve(model_path, host, port, decision_flags).await;
+        return decision::serve(model_path, host, port, decision_flags).await.map(|()| None);
     }
     // An EmbeddingGemma 2 file is an encoder: no Pipeline, no KV cache —
     // the embeddings server (POST /v1/embeddings) takes it.
@@ -8998,7 +9028,7 @@ async fn cmd_serve(
             .map_err(|e| anyhow::anyhow!("bind address {host}:{port}: {e}"))?
             .next()
             .ok_or_else(|| anyhow::anyhow!("bind address {host}:{port}: no address"))?;
-        return cortiq_server::embeddings::serve(model, model_path, addr).await;
+        return cortiq_server::embeddings::serve(model, model_path, addr).await.map(|()| None);
     }
     // A GigaAM file is a speech recognizer: the transcription server
     // (POST /v1/audio/transcriptions) takes it.
@@ -9007,7 +9037,7 @@ async fn cmd_serve(
             .map_err(|e| anyhow::anyhow!("bind address {host}:{port}: {e}"))?
             .next()
             .ok_or_else(|| anyhow::anyhow!("bind address {host}:{port}: no address"))?;
-        return cortiq_server::transcriptions::serve(model, model_path, addr).await;
+        return cortiq_server::transcriptions::serve(model, model_path, addr).await.map(|()| None);
     }
     let lookup_mode =
         cortiq_engine::lookup::LookupMode::resolve(lookup_mode).map_err(anyhow::Error::msg)?;
@@ -9272,6 +9302,11 @@ async fn cmd_serve(
     }
     let tokenizer = pipelines[0].tokenizer.clone();
     let info = cortiq_server::ServerInfo::new(&model, model_path, pipelines[0].kv_cache.max_seq_len);
+    let choices = serve_settings::choices(&model, &pipelines[0], &start.plan.engine);
+    let (mut control, again) =
+        cortiq_server::settings::Control::new(start.plan.clone(), choices, Box::new(serve_settings::Keeper));
+    control.open = allow_settings;
+    control.trouble = start.trouble.clone();
     let state = Arc::new(AppState {
         runtime,
         tokenizer,
@@ -9284,6 +9319,7 @@ async fn cmd_serve(
         routing,
         info: info.clone(),
         monitor: Default::default(),
+        settings: cortiq_server::settings::Settings::new(start.answers.clone(), Some(control)),
     });
     let model_id = state.model_id();
 
@@ -9302,9 +9338,29 @@ async fn cmd_serve(
     println!("  Press Ctrl+C to stop.");
     println!();
     tracing::info!("Server listening on {bound}");
-    axum::serve(listener, app).await?;
+    start.ready();
 
-    Ok(())
+    // A start with other settings waits for the answer being written, not for long.
+    let next = Arc::new(std::sync::Mutex::new(None));
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let (put, tell) = (next.clone(), asked.clone());
+    let stop = async move {
+        match again.await {
+            Ok(plan) => {
+                *put.lock().unwrap() = Some(plan);
+                tell.notify_one();
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let serving = axum::serve(listener, app).with_graceful_shutdown(stop);
+    tokio::select! {
+        r = async move { serving.await } => r?,
+        () = async { asked.notified().await; tokio::time::sleep(std::time::Duration::from_secs(2)).await } => {}
+    }
+    let next = next.lock().unwrap().take();
+    Ok(next)
 }
 
 /// Claim 14 end-to-end: route → top-2 → softmax(−E/T), T=0.4

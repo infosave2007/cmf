@@ -29,6 +29,10 @@ impl Drop for Server {
 }
 
 fn server(tag: &str) -> Server {
+    server_with(tag, Default::default())
+}
+
+fn server_with(tag: &str, settings: cortiq_server::settings::Settings) -> Server {
     // SAFETY: set before any pipeline of this test binary exists; every
     // test sets the same value.
     unsafe { std::env::set_var("CMF_GPU", "0") };
@@ -49,6 +53,7 @@ fn server(tag: &str) -> Server {
         routing: None,
         info: info.clone(),
         monitor: Default::default(),
+        settings,
     }));
     Server { app, info, dir }
 }
@@ -98,7 +103,10 @@ async fn every_printed_address_opens() {
         let want = if matches!(path, "/" | "/api-monitor") { "text/html" } else { "application/json" };
         assert!(kind.starts_with(want), "{url}: {kind}");
     }
-    for page in ["/dashboard", "/chat", "/connect", "/assets/app.js", "/assets/app.css", "/assets/i18n.json", "/favicon.ico"] {
+    for page in [
+        "/dashboard", "/chat", "/test", "/settings", "/connect", "/assets/app.js", "/assets/test.js",
+        "/assets/settings.js", "/assets/app.css", "/assets/i18n.json", "/favicon.ico",
+    ] {
         assert_eq!(s.get(page).await.0, 200, "{page}");
     }
 }
@@ -130,6 +138,36 @@ async fn the_settings_are_the_servers_own() {
     let (status, _, text) = s.get("/chat/completions").await;
     assert_eq!(status, 404);
     assert!(text.contains("/v1/chat/completions"), "{text}");
+}
+
+/// A server nobody started with a way to change it stays as it is, and its
+/// saved answers fill in what a request leaves out.
+#[tokio::test]
+async fn saved_answers_fill_a_request_and_strangers_change_nothing() {
+    let answers = serde_json::from_value(json!({"max_tokens": 3, "temperature": 0.0})).unwrap();
+    let s = server_with("answers", cortiq_server::settings::Settings::new(answers, None));
+    let ask = |extra: Value| {
+        let mut body = json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let tokens = |text: &str| serde_json::from_str::<Value>(text).unwrap()["usage"]["completion_tokens"].clone();
+    let (status, text) = s.chat(ask(json!({}))).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!(tokens(&text), 3);
+    assert_eq!(tokens(&s.chat(ask(json!({"max_tokens": 2}))).await.1), 2);
+
+    assert_eq!(s.json("/v1/cortiq/settings").await["answers"]["max_tokens"], 3);
+    for (path, body) in [("/v1/cortiq/settings", json!({"max_tokens": 9})), ("/v1/cortiq/restart", json!({}))] {
+        let req = Request::post(path)
+            .header("content-type", "application/json")
+            .header("host", "127.0.0.1:8080")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, _, text) = s.send(req).await;
+        assert!(status.is_client_error(), "{path}: {status} {text}");
+    }
+    assert_eq!(s.json("/v1/cortiq/settings").await["answers"]["max_tokens"], 3);
 }
 
 #[tokio::test]
