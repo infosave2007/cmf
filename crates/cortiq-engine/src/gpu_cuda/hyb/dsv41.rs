@@ -724,6 +724,17 @@ unsafe fn host_row(c: &Ctx, d: &Dev, h: &HostTier, es: &ExpertStream, li: usize,
     let (dim, inter, lim) = (h.dim, d.inter, es.layers[li].act.1);
     let pool = Some(host_pool());
     let (mut g, mut u) = (vec![0f32; inter], vec![0f32; inter]);
+    if stats() {
+        if let Ok(mut g) = HOST_SEEN.lock() {
+            let m = g.get_or_insert_with(Default::default);
+            for &(_, e) in picks {
+                *m.entry((li as u16, e as u16)).or_insert(0) += 1;
+                if es.ram.as_ref().is_none_or(|r| !r.at.contains_key(&(li, e))) {
+                    HOST_FILE.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
     for &(s, e) in picks {
         let w = host_bytes(es, li, e).ok_or("host tier: an expert outside the file")?;
         let (gi, _, di) = es.layers[li].experts[e];
@@ -818,6 +829,11 @@ fn stats() -> bool {
 static PICKS0: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static STAT_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The host's decode picks since the last report (`stats`): each expert's
+/// count, and the picks read from the file rather than the RAM tier.
+static HOST_SEEN: Mutex<Option<std::collections::HashMap<(u16, u16), u32>>> = Mutex::new(None);
+static HOST_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn picks_report(d: &Dev, rows: u64) {
     let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed);
     let mut line = format!("card 0 {} (+{} read in)", take(&PICKS0[0]), take(&PICKS0[1]));
@@ -827,6 +843,10 @@ fn picks_report(d: &Dev, rows: u64) {
     if let Some(h) = &d.host {
         let (n, ns) = (take(&h.picks), take(&h.ns));
         line += &format!(", host {n} ({:.3} ms each)", ns as f64 / 1e6 / n.max(1) as f64);
+        let seen = HOST_SEEN.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
+        let again: u32 = seen.values().map(|&c| c - 1).sum();
+        let hot = seen.values().filter(|&&c| c >= 4).count();
+        line += &format!(" [{} from the file, {} experts, {again} picks again, {hot} picked 4+ times]", take(&HOST_FILE), seen.len());
     }
     tracing::info!("deepseek_v41 CUDA picks of {rows} decode rows: {line}");
 }
