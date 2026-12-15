@@ -675,8 +675,8 @@ fn arch_major(c: &Ctx) -> u32 {
 }
 
 /// In a decode step or a verify window, the experts the arena does not hold are computed by the host's cores
-/// (the q4tp int8 kernels of the CPU path) while the card runs the ones it holds; only their inputs and outputs
-/// cross the bus, a few KB instead of 2.6 MB an expert, and the arena takes only the admissions of
+/// (the q4tp int8 kernels of the CPU path, NVFP4 by [`host_kind`]) while the card runs the ones it holds; only
+/// their inputs and outputs cross the bus, a few KB instead of 1.7-2.6 MB an expert, and the arena takes only the admissions of
 /// `CMF_QWEN_ADMIT`. On by default where the host has the fast kernel (AVX-512 VNNI) and eight threads or
 /// more; `CMF_QWEN_CPU_EXPERTS=1` forces it, `=0` keeps every miss an admission.
 fn cpu_experts() -> bool {
@@ -686,6 +686,13 @@ fn cpu_experts() -> bool {
         Some("0") => false,
         _ => QTensor::moe_expert_rows_fast_available() && std::thread::available_parallelism().map_or(1, |n| n.get()) >= 8,
     })
+}
+
+/// Whether the host's kernels take experts of this kind: q4tp (the int8 kernels of the CPU path) and NVFP4 (the
+/// kernel of Edge0's latent experts, the same SwiGLU). `CMF_QWEN_CPU_NV=0` keeps NVFP4 misses admissions.
+fn host_kind(gbits: usize) -> bool {
+    static NV: OnceLock<bool> = OnceLock::new();
+    gbits == 4 || (gbits == GB_NV && *NV.get_or_init(|| !std::env::var("CMF_QWEN_CPU_NV").is_ok_and(|v| v.trim() == "0")))
 }
 
 /// The host's expert workers: `CMF_QWEN_CPU_EXPERT_THREADS`, by default every core the process may use but one
@@ -759,17 +766,19 @@ fn cpu_expert_rows(moe: &MoeFfn, miss: &[usize], by_expert: &[Vec<usize>], kk: u
         return false;
     }
     let pool = Some(cpu_pool());
-    if cpu_fast() {
-        let experts: Vec<(&QTensor, &QTensor, &QTensor)> = miss
-            .iter()
-            .map(|&e| {
-                let x = &moe.experts[e];
-                (&x.gate_proj, &x.up_proj, &x.down_proj)
-            })
-            .collect();
-        if QTensor::moe_expert_rows_fast(&experts, &groups, xs, out, pool) {
-            return true;
-        }
+    let experts: Vec<(&QTensor, &QTensor, &QTensor)> = miss
+        .iter()
+        .map(|&e| {
+            let x = &moe.experts[e];
+            (&x.gate_proj, &x.up_proj, &x.down_proj)
+        })
+        .collect();
+    if moe.experts[first].gate_proj.is_nvfp4() {
+        // the kernel of Edge0's latent experts: the same SwiGLU, AVX-512 VNNI rows where the cores have them
+        return QTensor::nvfp4_latent_rows(&experts, &groups, xs, out, pool);
+    }
+    if cpu_fast() && QTensor::moe_expert_rows_fast(&experts, &groups, xs, out, pool) {
+        return true;
     }
     let pairs: Vec<(&QTensor, &QTensor)> = miss.iter().map(|&e| (&moe.experts[e].gate_proj, &moe.experts[e].up_proj)).collect();
     let inter = moe.experts[first].gate_proj.rows();
@@ -5109,7 +5118,7 @@ impl Seg {
         // `CMF_QWEN_HEAD_HOST=1`: the head keeps no slots of its own. Its experts take them by use, as the
         // backbone's do, and the host computes the absent ones: a small arena gets the head's share back
         // for the backbone, and a draft cell pays a trip to the host.
-        if std::env::var("CMF_QWEN_HEAD_HOST").is_ok_and(|v| v.trim() == "1") && cpu_experts() && d.gbits == 4 && !m.lw.moe.has_tubes {
+        if std::env::var("CMF_QWEN_HEAD_HOST").is_ok_and(|v| v.trim() == "1") && cpu_experts() && host_kind(d.gbits) && !m.lw.moe.has_tubes {
             arena.head_host = true;
             return Ok(0);
         }
@@ -7203,7 +7212,7 @@ impl Core {
                 // the host computes the misses: the route stays whole and the host path runs, with no table (a
                 // backbone held whole has none: its route stays on the card)
                 let whole = !head && whole_route() && arena.whole();
-                let cpu_on = small && !whole && cpu_experts() && (!head || arena.head_host) && d.gbits == 4 && !lw.has_tubes;
+                let cpu_on = small && !whole && cpu_experts() && (!head || arena.head_host) && host_kind(d.gbits) && !lw.has_tubes;
                 if !cpu_on {
                     arena.land();
                 }
