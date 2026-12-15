@@ -324,35 +324,19 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
     const int q0 = kw * gpr / KS, q1 = (kw + 1) * gpr / KS;
     const bool on = nv_tc_live(g, c0, c1);
     const float* xr = folded + (u64)un[(on ? (g / Q4_UR) * (2 + Q4_UR) + g % Q4_UR : 0) + 2] * hid;
-    // a step's words are on their way while the step before is on the tensor cores
-    uint4 wga = make_uint4(0u, 0u, 0u, 0u), wgb = wga, wua = wga, wub = wga;
-    u32 sga = 0u, sgb = 0u, sua = 0u, sub = 0u;
-    if (q0 < q1) {
-        const u64 at = (u64)ra * gpr + q0 + t, bt = (u64)rb * gpr + q0 + t;
-        wga = __ldcs((const uint4*)mg + at), wgb = __ldcs((const uint4*)mg + bt);
-        wua = __ldcs((const uint4*)mu + at), wub = __ldcs((const uint4*)mu + bt);
-        sga = ((const u16*)(mg + so))[at], sgb = ((const u16*)(mg + so))[bt];
-        sua = ((const u16*)(mu + so))[at], sub = ((const u16*)(mu + so))[bt];
-    }
     __syncthreads();
     float cg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int qb = q0; qb < q1; qb += 4) {
         const int gq = qb + t;
-        uint4 nga = wga, ngb = wgb, nua = wua, nub = wub;
-        u32 nsga = sga, nsgb = sgb, nsua = sua, nsub = sub;
-        if (qb + 4 < q1) {
-            const u64 at = (u64)ra * gpr + gq + 4, bt = (u64)rb * gpr + gq + 4;
-            nga = __ldcs((const uint4*)mg + at), ngb = __ldcs((const uint4*)mg + bt);
-            nua = __ldcs((const uint4*)mu + at), nub = __ldcs((const uint4*)mu + bt);
-            nsga = ((const u16*)(mg + so))[at], nsgb = ((const u16*)(mg + so))[bt];
-            nsua = ((const u16*)(mu + so))[at], nsub = ((const u16*)(mu + so))[bt];
-        }
+        const u64 at = (u64)ra * gpr + gq, bt = (u64)rb * gpr + gq;
+        const uint4 wga = __ldcs((const uint4*)mg + at), wgb = __ldcs((const uint4*)mg + bt);
+        const uint4 wua = __ldcs((const uint4*)mu + at), wub = __ldcs((const uint4*)mu + bt);
+        const u32 sga = ((const u16*)(mg + so))[at], sgb = ((const u16*)(mg + so))[bt];
+        const u32 sua = ((const u16*)(mu + so))[at], sub = ((const u16*)(mu + so))[bt];
         u32 xb[16];
         nv_tc_x(xb, xr, gq, on);
         nv_tc_step(cg, tab, wga, wgb, sga, sgb, xb);
         nv_tc_step(cu, tab, wua, wub, sua, sub, xb);
-        wga = nga, wgb = ngb, wua = nua, wub = nub;
-        sga = nsga, sgb = nsgb, sua = nsua, sub = nsub;
     }
 #pragma unroll
     for (int i = 0; i < 4; i++) {

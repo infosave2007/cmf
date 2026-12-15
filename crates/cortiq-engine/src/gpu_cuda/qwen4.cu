@@ -3660,6 +3660,221 @@ __device__ __forceinline__ void mvh_t(MvJob j0, MvJob j1, MvJob j2, MvJob j3, Mv
 #endif
     mvb_t<NB, false, false>(j0, j1, j2, j3, j4, njobs, x, xstride, cols);
 }
+// q4_hc_dqh<NB> / q4_hc_uqh4_<NB> (`CMF_QWEN_HC_TC=1`): the q8 hyper-connection mix of up to eight rows on the TF32
+// tensor cores, as q4_mvh does the trunk's matvecs. The down mix: grid (lr / 16 + (R > lr), nch), a block 16 q8 rows
+// over a chunk of cw columns, its 8 warps splitting the chunk's 64-column steps; the inject rows (R - lr, a wt plane)
+// are the last tile's, summed by FMA. The chunks meet in the last block of a tile (in order), which applies the
+// nonlinearity as hc_dqw_t does. The up mix: grid hid / 16, a block the 16 d's of its tile in the four streams (a
+// warp a stream and half of lr), the four sigmoids folded in stream order. A row's result does not depend on the
+// other rows of the launch.
+#if __CUDA_ARCH__ >= 800
+template <int NB>
+__device__ __forceinline__ void hc_dqh_t(const u8* __restrict__ Wq, const float* __restrict__ rs,
+                                         const float* __restrict__ col, const void* __restrict__ Wi,
+                                         const float* __restrict__ x, float* __restrict__ part, int R, int lr, int Wd,
+                                         int cw, int half, float* __restrict__ low, float* __restrict__ iw, u32* tick,
+                                         int hc)
+{
+    __shared__ float red[8][4][32];
+    __shared__ float ired[8][8];
+    __shared__ int last;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tile = blockIdx.x, ntq = lr >> 4;
+    const int c0 = blockIdx.y * cw, cn = min(cw, Wd - c0);
+    if (tile < ntq) {
+        const int g = lane >> 2, t = lane & 3;
+        const int nstep = cn >> 6;
+        const int s0 = nstep * warp / 8, s1 = nstep * (warp + 1) / 8;
+        const int ra = 16 * tile + g, rb = ra + 8;
+        const uint4* Wa = (const uint4*)(Wq + (u64)ra * Wd + c0 + 16 * t);
+        const uint4* Wb = (const uint4*)(Wq + (u64)rb * Wd + c0 + 16 * t);
+        const float4* cp = (const float4*)(col + c0 + 16 * t);
+        const float4* xp = (const float4*)(x + (u64)min(g, NB - 1) * Wd + c0 + 16 * t);
+        float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint4 wa[MH_D], wb[MH_D];
+#pragma unroll
+        for (int d = 0; d < MH_D; d++) {
+            if (s0 + d < s1) {
+                wa[d] = __ldcs(Wa + 4 * (s0 + d));
+                wb[d] = __ldcs(Wb + 4 * (s0 + d));
+            }
+        }
+        PDL_PRO();
+        for (int sb = s0; sb < s1; sb += MH_D) {
+#pragma unroll
+            for (int d = 0; d < MH_D; d++) {
+                const int st = sb + d;
+                if (st < s1) {
+                    float xb[16];
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const float4 cv = cp[16 * st + q];
+                        const float4 xv = g < NB ? xp[16 * st + q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        xb[4 * q] = xv.x * cv.x;
+                        xb[4 * q + 1] = xv.y * cv.y;
+                        xb[4 * q + 2] = xv.z * cv.z;
+                        xb[4 * q + 3] = xv.w * cv.w;
+                    }
+                    float fa[16], fb[16];
+                    q8_dec16(wa[d], fa);
+                    q8_dec16(wb[d], fb);
+                    if (st + MH_D < s1) {
+                        wa[d] = __ldcs(Wa + 4 * (st + MH_D));
+                        wb[d] = __ldcs(Wb + 4 * (st + MH_D));
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; j++)
+                        mma_tf32(c, __float_as_uint(fa[2 * j]), __float_as_uint(fb[2 * j]), __float_as_uint(fa[2 * j + 1]),
+                                 __float_as_uint(fb[2 * j + 1]), tf32_rna(xb[2 * j]), tf32_rna(xb[2 * j + 1]));
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) red[warp][i][lane] = c[i];
+        __syncthreads();
+        for (int o = tid; o < 16 * NB; o += blockDim.x) {
+            const int i = o / NB, n = o - i * NB;
+            const int ln = (i & 7) * 4 + (n >> 1), ri = (i >> 3) * 2 + (n & 1);
+            float a = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; k++) a += red[k][ri][ln];
+            part[((u64)blockIdx.y * NB + n) * R + 16 * tile + i] = a * rs[16 * tile + i];
+        }
+    } else {
+        // the inject rows: a warp a row (as far as 8), its lanes over the chunk's columns, the NB rows' sums
+        PDL_PRO();
+        const int ni = R - lr;
+        if (warp < ni) {
+            float acc[NB];
+#pragma unroll
+            for (int b = 0; b < NB; b++) acc[b] = 0.0f;
+            for (int cc = lane; cc < cn; cc += 32) {
+                const float w = ldf(Wi, (u64)warp * Wd + c0 + cc, half);
+#pragma unroll
+                for (int b = 0; b < NB; b++) acc[b] += w * x[(u64)b * Wd + c0 + cc];
+            }
+#pragma unroll
+            for (int b = 0; b < NB; b++) {
+                float a = acc[b];
+                for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+                if (lane == 0) part[((u64)blockIdx.y * NB + b) * R + lr + warp] = a;
+            }
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = (int)(atomicAdd(tick + tile, 1u) == gridDim.y - 1);
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (tid == 0) tick[tile] = 0u;
+    const int r0 = tile < ntq ? 16 * tile : lr, nr = tile < ntq ? 16 : R - lr;
+    for (int i = tid; i < NB * nr; i += blockDim.x) {
+        const int b = i / nr, rr = r0 + (i - b * nr);
+        float a = 0.0f;
+        for (int ch = 0; ch < (int)gridDim.y; ch++) a += __ldcg(part + ((u64)ch * NB + b) * R + rr);
+        const float v = a / (float)hc;
+        if (rr < lr) low[(u64)b * R + rr] = silu_f(v);
+        else iw[(u64)b * (R - lr) + (rr - lr)] = 2.0f * sigm(v);
+    }
+    (void)ired;
+}
+
+template <int NB>
+__device__ __forceinline__ void hc_uqh4_t(const u8* __restrict__ Wq, const float* __restrict__ rs,
+                                          const float* __restrict__ col, const float* __restrict__ low,
+                                          const float* __restrict__ normed, float* __restrict__ folded,
+                                          void* __restrict__ foldedh, int hid, int lr, int R, int half)
+{
+    __shared__ float red[8][4][32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int sm = warp & 3, kh = warp >> 2;
+    const int nstep = lr >> 6;
+    const int s0 = nstep * kh / 2, s1 = nstep * (kh + 1) / 2;
+    const int d0 = 16 * blockIdx.x;
+    const u64 ra = (u64)sm * hid + d0 + g, rb = ra + 8;
+    const uint4* Wa = (const uint4*)(Wq + ra * lr + 16 * t);
+    const uint4* Wb = (const uint4*)(Wq + rb * lr + 16 * t);
+    const float4* cp = (const float4*)(col + 16 * t);
+    const float4* xp = (const float4*)(low + (u64)min(g, NB - 1) * R + 16 * t);
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 wa[MH_D], wb[MH_D];
+#pragma unroll
+    for (int d = 0; d < MH_D; d++) {
+        if (s0 + d < s1) {
+            wa[d] = __ldcs(Wa + 4 * (s0 + d));
+            wb[d] = __ldcs(Wb + 4 * (s0 + d));
+        }
+    }
+    PDL_PRO();
+    for (int sb = s0; sb < s1; sb += MH_D) {
+#pragma unroll
+        for (int d = 0; d < MH_D; d++) {
+            const int st = sb + d;
+            if (st < s1) {
+                float xb[16];
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const float4 cv = cp[16 * st + q];
+                    const float4 xv = g < NB ? xp[16 * st + q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    xb[4 * q] = xv.x * cv.x;
+                    xb[4 * q + 1] = xv.y * cv.y;
+                    xb[4 * q + 2] = xv.z * cv.z;
+                    xb[4 * q + 3] = xv.w * cv.w;
+                }
+                float fa[16], fb[16];
+                q8_dec16(wa[d], fa);
+                q8_dec16(wb[d], fb);
+                if (st + MH_D < s1) {
+                    wa[d] = __ldcs(Wa + 4 * (st + MH_D));
+                    wb[d] = __ldcs(Wb + 4 * (st + MH_D));
+                }
+#pragma unroll
+                for (int j = 0; j < 8; j++)
+                    mma_tf32(c, __float_as_uint(fa[2 * j]), __float_as_uint(fb[2 * j]), __float_as_uint(fa[2 * j + 1]),
+                             __float_as_uint(fb[2 * j + 1]), tf32_rna(xb[2 * j]), tf32_rna(xb[2 * j + 1]));
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) red[warp][i][lane] = c[i];
+    __syncthreads();
+    for (int o = tid; o < 16 * NB; o += blockDim.x) {
+        const int i = o / NB, n = o - i * NB, d = d0 + i;
+        if (d < hid) {
+            const int ln = (i & 7) * 4 + (n >> 1), ri = (i >> 3) * 2 + (n & 1);
+            float f = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const float a = red[q][ri][ln] + red[q + 4][ri][ln];
+                f += sigm(a * rs[(u64)q * hid + d]) * normed[((u64)n * 4 + q) * hid + d] / 4.0f;
+            }
+            folded[(u64)n * hid + d] = f;
+            if (foldedh) stf(foldedh, (u64)n * hid + d, f, half);
+        }
+    }
+}
+#endif
+#define Q4_HCH(NB) \
+    extern "C" __global__ void __launch_bounds__(256) q4_hc_dqh##NB(const u8* __restrict__ Wq, const float* __restrict__ rs, \
+                                             const float* __restrict__ col, const void* __restrict__ Wi, \
+                                             const float* __restrict__ x, float* __restrict__ part, int R, int lr, \
+                                             int Wd, int cw, int half, float* __restrict__ low, \
+                                             float* __restrict__ iw, u32* tick, int hc) \
+    { HCH_BODY(hc_dqh_t<NB>(Wq, rs, col, Wi, x, part, R, lr, Wd, cw, half, low, iw, tick, hc)) } \
+    extern "C" __global__ void __launch_bounds__(256) q4_hc_uqh4_##NB(const u8* __restrict__ Wq, const float* __restrict__ rs, \
+                                               const float* __restrict__ col, const float* __restrict__ low, \
+                                               const float* __restrict__ normed, float* __restrict__ folded, \
+                                               void* __restrict__ foldedh, int hid, int lr, int R, int half) \
+    { HCH_BODY(hc_uqh4_t<NB>(Wq, rs, col, low, normed, folded, foldedh, hid, lr, R, half)) }
+#if __CUDA_ARCH__ >= 800
+#define HCH_BODY(call) call;
+#else
+#define HCH_BODY(call) PDL_PRO();
+#endif
+Q4_HCH(1) Q4_HCH(2) Q4_HCH(3) Q4_HCH(4) Q4_HCH(5) Q4_HCH(6) Q4_HCH(7) Q4_HCH(8)
+
 #define Q4_MVH(NB) \
     extern "C" __global__ void __launch_bounds__(256) q4_mvh##NB(MvJob j0, MvJob j1, MvJob j2, MvJob j3, MvJob j4, int njobs, \
                                           const float* __restrict__ x, int xstride, int cols) \

@@ -299,6 +299,9 @@ struct QSmall {
     /// Those two on grids of one wave (`hc_wave`).
     hc_dqw: Option<[cs::CUfunction; SMALL_ROWS]>,
     hc_uqw4: Option<[cs::CUfunction; SMALL_ROWS]>,
+    /// Those two on the TF32 tensor cores (`hc_tc`).
+    hc_dqh: Option<[cs::CUfunction; SMALL_ROWS]>,
+    hc_uqh4: Option<[cs::CUfunction; SMALL_ROWS]>,
     exp_gu: cs::CUfunction,
     /// The same for q2tp gate/up.
     exp_gu2: cs::CUfunction,
@@ -379,6 +382,7 @@ impl QSmall {
         let hc_max = family(&[hc_di.as_slice(), hc_up.as_slice(), hc_up4.as_slice(), hc_dw.as_slice(), hc_uw4.as_slice()].concat());
         let (hc_dq, hc_uq4) = if hc_q8() { (Some(set("hc_dq")?), Some(set("hc_uq4_")?)) } else { (None, None) };
         let (hc_dqw, hc_uqw4) = if hc_q8() { (Some(set("hc_dqw")?), Some(set("hc_uqw4_")?)) } else { (None, None) };
+        let (hc_dqh, hc_uqh4) = if hc_q8() && hc_tc() { (Some(set("hc_dqh")?), Some(set("hc_uqh4_")?)) } else { (None, None) };
         let hcq_max = match (&hc_dq, &hc_uq4, &hc_dqw, &hc_uqw4) {
             (Some(a), Some(b), Some(cq), Some(d)) => family(&[a.as_slice(), b.as_slice(), cq.as_slice(), d.as_slice()].concat()),
             _ => 0,
@@ -405,6 +409,8 @@ impl QSmall {
             hc_uq4,
             hc_dqw,
             hc_uqw4,
+            hc_dqh,
+            hc_uqh4,
             exp_gu,
             exp_gu2,
             exp_d,
@@ -612,6 +618,16 @@ fn mv_tc() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_MV_TC").is_ok_and(|v| v.trim() == "1"))
 }
+
+/// `CMF_QWEN_HC_TC=1` (with the q8 mix): the small path's hyper-connection mix on the TF32 tensor cores
+/// (`q4_hc_dqh*` / `q4_hc_uqh4_*`), as `mv_tc` does the trunk's matvecs.
+fn hc_tc() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_HC_TC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The column chunk of `q4_hc_dqh*`: a block's 16 rows over 1024 columns, its warps two 64-column steps each.
+const HC_TC_CW: usize = 1024;
 
 /// Rows a block of `q4_mvh*` takes of a q8_2f job: 16 rows a warp, the 8 warps of a block over 128 rows of a large
 /// matrix down to 16 rows (and the columns split 8 ways) of a small one, so that a launch has blocks for the card.
@@ -6959,6 +6975,75 @@ impl Core {
     /// copied after the down rows) for the GEMMs.
     fn hc_mix_q8(&self, hc: &Hc, down: &DevMat, up: &DevMat, inj: Option<&Buf>, n: usize) -> Res<()> {
         let (d, s) = (&self.d, &self.s);
+        if let (Some(dh), Some(uh)) = (&self.q.sm.hc_dqh, &self.q.sm.hc_uqh4)
+            && self.small(n)
+            && !self.c.is_volta()
+        {
+            let cw = HC_TC_CW.min(d.w);
+            let nch = d.w.div_ceil(cw);
+            let tiles = hc.lr / 16 + usize::from(hc.r > hc.lr);
+            let fits = d.hc == 4
+                && hc.lr.is_multiple_of(64)
+                && d.w.is_multiple_of(64)
+                && d.h.is_multiple_of(16)
+                && (hc.r == hc.lr || hc.r == hc.lr + d.hc)
+                && inj.is_some() == (hc.r > hc.lr)
+                && hc.r.is_multiple_of(4)
+                && nch <= 32
+                && tiles <= s.tick.bytes / 4
+                && n * hc.r <= s.low.bytes / 4
+                && nch * n * hc.r * 4 <= s.hcp.bytes;
+            if fits {
+                let ip = inj.map_or(0u64, |b| b.ptr);
+                unsafe {
+                    self.c.launch(
+                        dh[n - 1],
+                        (tiles as u32, nch as u32),
+                        256,
+                        0,
+                        kargs!(
+                            down.w.ptr,
+                            down.aux0(),
+                            down.aux1(),
+                            ip,
+                            s.normed.ptr,
+                            s.hcp.ptr,
+                            hc.r as i32,
+                            hc.lr as i32,
+                            d.w as i32,
+                            cw as i32,
+                            self.hi,
+                            s.low.ptr,
+                            s.iw.ptr,
+                            s.tick.ptr,
+                            d.hc as i32
+                        ),
+                    )
+                }?;
+                unsafe {
+                    self.c.launch(
+                        uh[n - 1],
+                        ((d.h / 16) as u32, 1),
+                        256,
+                        0,
+                        kargs!(
+                            up.w.ptr,
+                            up.aux0(),
+                            up.aux1(),
+                            s.low.ptr,
+                            s.normed.ptr,
+                            s.folded.ptr,
+                            s.folded_h.ptr,
+                            d.h as i32,
+                            hc.lr as i32,
+                            hc.r as i32,
+                            self.hi
+                        ),
+                    )
+                }?;
+                return Ok(());
+            }
+        }
         if let Some((cw, nch, dsh, ush)) = self.hcq_small(hc, inj.is_some(), n)
             && let (Some(dq), Some(uq4)) = (&self.q.sm.hc_dq, &self.q.sm.hc_uq4)
         {
