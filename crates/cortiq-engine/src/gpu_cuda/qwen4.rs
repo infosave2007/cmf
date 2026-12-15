@@ -279,6 +279,8 @@ struct QSmall {
     /// The f32 matvecs that also take q4tp (kind 13), for a launch with a q4tp trunk matrix in it: kernels of their
     /// own, so the decoder's registers do not count against the q8_2f ones.
     mvt: [cs::CUfunction; SMALL_ROWS],
+    /// The same launches with the q8_2f jobs on the TF32 tensor cores (`CMF_QWEN_MV_TC`, 256 threads).
+    mvh: [cs::CUfunction; SMALL_ROWS],
     /// Whether the matvec of b + 1 rows (f32 / int8 / with q4tp) can run 512 threads (its registers allow it).
     mv512: [bool; SMALL_ROWS],
     mvq512: [bool; SMALL_ROWS],
@@ -330,7 +332,7 @@ impl QSmall {
             }
             Ok(v)
         };
-        let (mvb, mvq, mvt) = (set("mvb")?, set("mvq")?, set("mvt")?);
+        let (mvb, mvq, mvt, mvh) = (set("mvb")?, set("mvq")?, set("mvt")?, set("mvh")?);
         let (hc_di, hc_up, hc_up4) = (set("hc_di")?, set("hc_up")?, set("hc_up4_")?);
         let (hc_dw, hc_uw4) = (set("hc_dw")?, set("hc_uw4_")?);
         let fits512 = |fs: &[cs::CUfunction; SMALL_ROWS]| -> [bool; SMALL_ROWS] {
@@ -367,7 +369,7 @@ impl QSmall {
             48 << 10
         };
         let (mvb_max, ex_max) =
-            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, exp_gu5, exp_d5, tube_gu, tube_d]));
+            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice(), mvh.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, exp_gu5, exp_d5, tube_gu, tube_d]));
         let hc_max = family(&[hc_di.as_slice(), hc_up.as_slice(), hc_up4.as_slice(), hc_dw.as_slice(), hc_uw4.as_slice()].concat());
         let (hc_dq, hc_uq4) = if hc_q8() { (Some(set("hc_dq")?), Some(set("hc_uq4_")?)) } else { (None, None) };
         let (hc_dqw, hc_uqw4) = if hc_q8() { (Some(set("hc_dqw")?), Some(set("hc_uqw4_")?)) } else { (None, None) };
@@ -384,6 +386,7 @@ impl QSmall {
             mvb,
             mvq,
             mvt,
+            mvh,
             mv512,
             mvq512,
             mvt512,
@@ -592,6 +595,25 @@ mod dflash;
 fn mv_int8() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_MV_INT8").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `CMF_QWEN_MV_TC=1`: the small path's q8_2f matvecs on the TF32 tensor cores (`q4_mvh*`, compute capability
+/// 8.0 and up, fast precision only; the vocabulary head keeps the f32 dot). A window of eight rows reads each weight
+/// once into one product where the f32 kernels were bound by their shared memory.
+fn mv_tc() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_MV_TC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Rows a block of `q4_mvh*` takes of a q8_2f job: 16 rows a warp, the 8 warps of a block over 128 rows of a large
+/// matrix down to 16 rows (and the columns split 8 ways) of a small one, so that a launch has blocks for the card.
+fn mvh_rpb(rows: usize) -> usize {
+    match rows {
+        r if r >= 16384 => 128,
+        r if r >= 8192 => 64,
+        r if r >= 4096 => 32,
+        _ => 16,
+    }
 }
 
 /// `CMF_QWEN_Q2_DP4A`: the q2tp gate/up kernel (`q4_exp_gu2`) on int8-quantized inputs and `__dp4a`, as the q4tp
@@ -4521,7 +4543,8 @@ impl Seg {
         };
         // an elastic arena (`elastic_on`) leaves the caches' growth no reserve: they take its slots when they need them
         let tubes_only = layers.iter().all(|l| l.moe.experts.iter().all(whole8));
-        let elastic = elastic_on() && !latent && !tubes_only && free0.is_some() && free1.is_some();
+        // (zero copy maps the experts outside the arena at load: one the arena gives up later has no mapping)
+        let elastic = elastic_on() && !zero_copy() && !latent && !tubes_only && free0.is_some() && free1.is_some();
         let arena_grow = if elastic { ELASTIC_RESERVE.min(grow) } else { grow };
         let room_for = |g: u64| match (free0, free1) {
             (Some(f0), Some(f1)) => left(f1, f0, g),
@@ -6484,6 +6507,44 @@ impl Core {
         };
         // kind 13 keeps its block's row ladders after the staged inputs
         let lad_max = if q4 { MV_RPB_MAX * MT_LAD * 4 } else { 0 };
+        // the tensor-core launches: q8_2f jobs need no staged rows, the others keep the f32 code and its staging
+        let tc = !exact && !q4 && !use_q && mv_tc() && cols.is_multiple_of(64) && xstride.is_multiple_of(4) && x.is_multiple_of(16)
+            && ops.iter().any(|o| o.kind == 7);
+        if tc {
+            let per = if all_q8 { 0 } else { per };
+            let cap = if all_q8 { SMALL_ROWS } else { (sm.mvb_max / per).min(SMALL_ROWS) };
+            if cap == 0 || ops.is_empty() || ops.len() > 5 {
+                return Err(format!("qwen4 cuda: a small matvec of {} jobs over {cols} columns", ops.len()));
+            }
+            let mut jobs = [MvJob { w: 0, aux0: 0, aux1: 0, y: 0, res: 0, rows: 0, kind: 0, blk0: 0, rpb: 1 }; 5];
+            let mut t0 = 0;
+            while t0 < n {
+                let nb = (n - t0).min(cap);
+                let mut blk = 0u32;
+                for (j, o) in jobs.iter_mut().zip(ops) {
+                    let rpb = if o.kind == 7 { mvh_rpb(o.rows) } else { rows_per_block(o.rows) };
+                    *j = MvJob {
+                        w: o.w,
+                        aux0: o.aux0,
+                        aux1: o.aux1,
+                        y: o.y + (t0 * o.rows * 4) as u64,
+                        res: 0,
+                        rows: o.rows as i32,
+                        kind: o.kind,
+                        blk0: blk as i32,
+                        rpb: rpb as i32,
+                    };
+                    blk += o.rows.div_ceil(rpb) as u32;
+                }
+                let (j0, j1, j2, j3, j4) = (jobs[0], jobs[1], jobs[2], jobs[3], jobs[4]);
+                let xp = x + (t0 * xstride * 4) as u64;
+                unsafe {
+                    self.c.launch(sm.mvh[nb - 1], (blk, 1), 256, nb * per, kargs!(j0, j1, j2, j3, j4, ops.len() as i32, xp, xstride as i32, cols as i32))
+                }?;
+                t0 += nb;
+            }
+            return Ok(());
+        }
         let cap = (sm.mvb_max.saturating_sub(lad_max) / per).min(SMALL_ROWS);
         if cap == 0 || ops.is_empty() || ops.len() > 5 {
             return Err(format!("qwen4 cuda: a small matvec of {} jobs over {cols} columns", ops.len()));
