@@ -2016,13 +2016,15 @@ struct Stagers {
 }
 
 impl Stagers {
-    fn start(c: &'static Ctx, slot: usize, sgu: usize) -> Option<Self> {
+    /// `n0` / `cap0`: the stagers and the queue when the variables are unset (zero copy with swaps runs two
+    /// stagers and lets a change of topic queue 256 experts).
+    fn start(c: &'static Ctx, slot: usize, sgu: usize, n0: usize, cap0: usize) -> Option<Self> {
         let env = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let n = env("CMF_QWEN_STAGERS").unwrap_or(0).min(8);
+        let n = env("CMF_QWEN_STAGERS").unwrap_or(n0).min(8);
         if n == 0 {
             return None;
         }
-        let cap = env("CMF_QWEN_STAGE_QUEUE").unwrap_or(64).max(1);
+        let cap = env("CMF_QWEN_STAGE_QUEUE").unwrap_or(cap0).max(1);
         let sh = Arc::new(StageShared {
             q: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
@@ -2689,6 +2691,8 @@ impl Arena {
         c.sync()?;
         go!(c, q.zero, (blocks(cells), 1), 256; up, cells as u64);
         go!(c, q.zero, (blocks(cells), 1), 256; mp, cells as u64);
+        // what the stagers have put on the card since the last round joins the arena (the table follows)
+        self.land();
         let pass = self.pass;
         let mut cand: Vec<(f32, usize, usize)> = Vec::new();
         for li in 0..main {
@@ -2701,7 +2705,8 @@ impl Arena {
                 }
                 let sc = &mut self.zc_score[i];
                 *sc = *sc * 0.75 + miss[i] as f32;
-                if *sc >= zc_min() && !self.map.contains_key(&(((li as u32) << 16) | e as u32)) {
+                let key = ((li as u32) << 16) | e as u32;
+                if *sc >= zc_min() && !self.map.contains_key(&key) && !self.inflight.contains(&key) {
                     cand.push((*sc, li, e));
                 }
             }
@@ -2723,7 +2728,13 @@ impl Arena {
             let li = cand[i].1;
             let order: Vec<usize> = cand[i..].iter().take_while(|x| x.1 == li).map(|x| x.2).collect();
             i += order.len();
-            self.admit_layer(li, &order, &layers[li].moe.experts, d, c, &mut slot_of)?;
+            // on the stagers' streams (a slot unused for `stage_age` passes, the expert read in place until it
+            // lands), else on the main stream ahead of the next window
+            if self.stagers.is_some() {
+                self.admit_bg(li, &order, &layers[li].moe.experts, d)?;
+            } else {
+                self.admit_layer(li, &order, &layers[li].moe.experts, d, c, &mut slot_of)?;
+            }
             for &e in &order {
                 self.zc_score[li * stride + e] = 0.0;
             }
@@ -4806,7 +4817,14 @@ impl Seg {
             mem[6] += em.held;
             m.embed = Some(em);
         }
-        let stagers = if cpu_experts() { Stagers::start(c, slot, d.sgu) } else { None };
+        // zero copy with swaps carries its swaps on the stagers' streams, beside the windows (`Arena::zc_adapt`)
+        let stagers = if cpu_experts() {
+            Stagers::start(c, slot, d.sgu, 0, 64)
+        } else if zc_swaps() {
+            Stagers::start(c, slot, d.sgu, 2, 256)
+        } else {
+            None
+        };
         let mut arena = Arena {
             stagers,
             buf,
@@ -9828,7 +9846,8 @@ impl Seg {
             && lat.is_none()
             && !super::KT_ON.load(Ordering::Relaxed)
             && std::env::var_os("CMF_QWEN_LEAN_CHECK").is_none()
-            && arena.inflight.is_empty()
+            // under zero copy with swaps an expert on its way is read in place until it lands, between passes
+            && (arena.inflight.is_empty() || (arena.zc_full && arena.zc_use.is_some()))
             // every expert outside the arena mapped for the card (zero copy, `zc_full`) routes as a whole arena
             // does: the units come from the address table, which is current before every capture and replay
             && (arena.zc_full || (arena.zc.is_empty() && arena.whole()))
