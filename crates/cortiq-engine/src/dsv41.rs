@@ -458,7 +458,13 @@ pub struct RawFp8Rows {
     scale_idx: usize,
     pub rows: usize,
     pub cols: usize,
+    /// E2M1 nibbles (two a byte, the even value low) under the same E8M0
+    /// scale per 32 instead of E4M3 bytes: half the table's bytes.
+    pub fp4: bool,
 }
+
+/// E2M1 magnitudes by their three low bits; bit 3 is the sign.
+const ENGRAM_FP4: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 
 impl RawFp8Rows {
     pub fn from_model(model: &Arc<CmfModel>, weight: &str, scale: &str) -> Result<Self, String> {
@@ -480,20 +486,27 @@ impl RawFp8Rows {
         if we.shape.len() != 2 || se.shape.len() != 2 {
             return Err("Engram rows must be two-dimensional".into());
         }
-        let (rows, cols) = (we.shape[0], we.shape[1]);
-        if cols == 0 || cols % 32 != 0 {
+        let rows = we.shape[0];
+        // the row width is the scales' times 32: the weight's bytes are that
+        // (E4M3) or half of it (E2M1 nibbles)
+        let cols = se.shape.get(1).copied().unwrap_or(0) * 32;
+        let fp4 = we.shape[1] * 2 == cols;
+        if cols == 0 || (we.shape[1] != cols && !fp4) {
             return Err(format!(
-                "Engram row width {cols} is not a positive multiple of 32"
+                "Engram rows of {} bytes do not match {} scales of 32 values",
+                we.shape[1],
+                cols / 32
             ));
         }
-        if se.shape != vec![rows, cols / 32] {
+        if se.shape[0] != rows {
             return Err(format!(
                 "Engram scale shape {:?}, expected [{rows}, {}]",
                 se.shape,
                 cols / 32
             ));
         }
-        if we.nbytes as usize != rows * cols || se.nbytes as usize != rows * cols / 32 {
+        let wbytes = if fp4 { rows * cols / 2 } else { rows * cols };
+        if we.nbytes as usize != wbytes || se.nbytes as usize != rows * cols / 32 {
             return Err(format!(
                 "Engram U8 payload size mismatch for {weight}/{scale}"
             ));
@@ -504,6 +517,7 @@ impl RawFp8Rows {
             scale_idx: si,
             rows,
             cols,
+            fp4,
         })
     }
 
@@ -513,7 +527,8 @@ impl RawFp8Rows {
         #[cfg(unix)]
         {
             let page = 4096usize;
-            for (idx, width) in [(self.weight_idx, self.cols), (self.scale_idx, self.cols / 32)] {
+            let wide = if self.fp4 { self.cols / 2 } else { self.cols };
+            for (idx, width) in [(self.weight_idx, wide), (self.scale_idx, self.cols / 32)] {
                 let b = self.model.entry_bytes(&self.model.tensors[idx]);
                 let mut at: Vec<usize> = rows.iter().map(|&r| (b.as_ptr() as usize + r.min(self.rows - 1) * width) & !(page - 1)).collect();
                 at.sort_unstable();
@@ -541,6 +556,16 @@ impl RawFp8Rows {
         for g in 0..self.cols / 32 {
             let scale = e8m0_scale(sb[row * (self.cols / 32) + g]);
             let scale = if scale.is_finite() { scale } else { 0.0 };
+            if self.fp4 {
+                let at = row * self.cols / 2 + g * 16;
+                for (k, &byte) in wb[at..at + 16].iter().enumerate() {
+                    for (j, code) in [byte & 0x0f, byte >> 4].into_iter().enumerate() {
+                        let mag = ENGRAM_FP4[(code & 0x07) as usize] * scale;
+                        dst[g * 32 + 2 * k + j] = if code & 0x08 != 0 { -mag } else { mag };
+                    }
+                }
+                continue;
+            }
             let src = &wb[row * self.cols + g * 32..row * self.cols + (g + 1) * 32];
             for (out, &byte) in dst[g * 32..(g + 1) * 32].iter_mut().zip(src) {
                 let v = fp8_e4m3(byte);
@@ -3666,6 +3691,12 @@ mod card {
         crate::gpu_cuda::selected()
     }
 
+    /// `CMF_DSV41_CARD_TRACE=1`: every call of the card on stderr.
+    fn trace() -> bool {
+        static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *T.get_or_init(|| std::env::var("CMF_DSV41_CARD_TRACE").is_ok_and(|v| v == "1"))
+    }
+
     fn selected() -> bool {
         #[cfg(feature = "cuda")]
         if on_cuda() {
@@ -3973,6 +4004,15 @@ mod card {
         all: bool,
         logits: &mut Vec<f32>,
     ) -> bool {
+        if trace() {
+            eprintln!(
+                "[dsv41-card] start {start} rows {} want {want} all {all} host {} on card {} selected {}",
+                ids.len(),
+                st.card.host,
+                st.card.tokens.len(),
+                selected()
+            );
+        }
         if st.card.host || ids.is_empty() || st.moe_capture.is_some() || !selected() {
             return false;
         }
@@ -4037,6 +4077,9 @@ mod card {
         if ran == Ran::Yes {
             st.pos = start + ids.len() - 1;
             return true;
+        }
+        if trace() {
+            eprintln!("[dsv41-card] start {start}: {ran:?}, the host goes on");
         }
         // the host reads what the card had, then goes on itself
         let seq = std::mem::take(&mut st.card);
