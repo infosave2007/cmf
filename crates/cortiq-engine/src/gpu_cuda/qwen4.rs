@@ -682,7 +682,7 @@ fn exp_tc() -> bool {
 }
 
 /// The 16-row tiles a block of `q4_exp_gu6` / `q4_exp_d6` takes (`CMF_QWEN_EXP_TC_TILES=<gu>,<down>`, each 1, 2,
-/// 4 or 8; default 2,4): fewer rows a block make more blocks for a window's few units, each warp a longer share
+/// 4 or 8; default 1,4): fewer rows a block make more blocks for a window's few units, each warp a longer share
 /// of the columns.
 fn exp_tc_tiles() -> (usize, usize) {
     static V: OnceLock<(usize, usize)> = OnceLock::new();
@@ -692,7 +692,9 @@ fn exp_tc_tiles() -> (usize, usize) {
             std::env::var("CMF_QWEN_EXP_TC_TILES").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
         match got[..] {
             [g, d] if ok(g) && ok(d) => (g, d),
-            _ => (2, 4),
+            // measured on Qwen4-35B-A3B (RTX PRO 6000, a conversation's 3-row windows): 1,4 took the experts 1.68 ms
+            // a window against 1.87 for 2,4 and 1.81 without the staged inputs
+            _ => (1, 4),
         }
     })
 }
