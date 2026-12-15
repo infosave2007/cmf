@@ -704,11 +704,13 @@ fn cpu_experts() -> bool {
     })
 }
 
-/// Whether the host's kernels take experts of this kind: q4tp (the int8 kernels of the CPU path) and NVFP4 (the
-/// kernel of Edge0's latent experts, the same SwiGLU). `CMF_QWEN_CPU_NV=0` keeps NVFP4 misses admissions.
+/// Whether the host's kernels take experts of this kind: q4tp (the int8 kernels of the CPU path), and NVFP4 with
+/// `CMF_QWEN_CPU_NV=1` (the kernel of Edge0's latent experts, the same SwiGLU). NVFP4 misses stay admissions by
+/// default: within 16 GB of an RTX PRO 6000 (PCIe 5, 48 EPYC threads) the host's took 154 / 207 / 183 tok/s
+/// (conversation / JSON / prose) against 223 / 359 / 214 for the copies.
 fn host_kind(gbits: usize) -> bool {
     static NV: OnceLock<bool> = OnceLock::new();
-    gbits == 4 || (gbits == GB_NV && *NV.get_or_init(|| !std::env::var("CMF_QWEN_CPU_NV").is_ok_and(|v| v.trim() == "0")))
+    gbits == 4 || (gbits == GB_NV && *NV.get_or_init(|| std::env::var("CMF_QWEN_CPU_NV").is_ok_and(|v| v.trim() == "1")))
 }
 
 /// The host's expert workers: `CMF_QWEN_CPU_EXPERT_THREADS`, by default every core the process may use but one
