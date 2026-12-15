@@ -262,7 +262,7 @@ macro_rules! qfuncs {
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_scan, gdn_scan_c, gdn_ctl, gdn_blk, gdn_tc, gdn_out, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_half, qsa_uni, qsa_uatt, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, expand_exp, expand_q8, expand_q4t, h16_f32, to_wt, zero, gather, act,
-    scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
+    scatter, shared_add, argmax, score, mtp_fuse, embed_q8, units, zc_note, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge,
     df_tap, df_norm, df_norm4, df_conv, df_qk, df_ctx, df_attn, df_attn4, df_glu, df_walk,
 );
 unsafe impl Send for QFuncs {}
@@ -622,6 +622,27 @@ fn mvh_rpb(rows: usize) -> usize {
         r if r >= 4096 => 32,
         _ => 16,
     }
+}
+
+/// `CMF_QWEN_ZC_SWAPS=1` (with `CMF_QWEN_ZERO_COPY=1`): the windows run on the lean path with the misses read in
+/// place, and between windows the experts they missed most are swapped into the arena for its coldest ones (which
+/// stay pinned, so the card still reads them in place): the arena follows the conversation with no host wait
+/// inside a window, and the windows run as graphs.
+fn zc_swaps() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| zero_copy() && std::env::var("CMF_QWEN_ZC_SWAPS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Experts a swap round may bring in (`CMF_QWEN_ZC_SWAP_N`, default 8), and the score a miss needs.
+fn zc_swap_n() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_ZC_SWAP_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
+}
+
+/// Passes between two swap rounds (`CMF_QWEN_ZC_EVERY`, default 2).
+fn zc_every() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_ZC_EVERY").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(2))
 }
 
 /// `CMF_QWEN_EXP_TC=1`: a decode step's and a verify window's NVFP4 experts on the BF16 tensor cores
@@ -2416,6 +2437,13 @@ struct Arena {
     zc_ready: Vec<bool>,
     /// Every backbone layer pinned and mapped: the route covers all experts through the table.
     zc_full: bool,
+    /// Zero copy with swaps (`zc_swaps`): the picks of each backbone layer counted on the card (`zc_use`) and
+    /// those read in place (`zc_miss`), `[layer][tbl_stride]` u32, read and cleared after a window; the misses'
+    /// decaying score on the host.
+    zc_use: Option<Buf>,
+    zc_miss: Option<Buf>,
+    zc_score: Vec<f32>,
+    zc_round: u64,
     /// Every expert of every backbone layer is in the arena (`whole`), as of the arena's epoch `whole_at`.
     whole: bool,
     whole_at: u64,
@@ -2614,6 +2642,68 @@ impl Arena {
             }
         }
         true
+    }
+
+    /// Zero copy with swaps: read the picks the windows since the last call counted (`q4_zc_note`), mark the
+    /// arena's experts they used as used now, add the misses to their decaying score, and swap up to
+    /// `zc_swap_n` of the hottest misses into the arena (`admit_layer`: the coldest evictable slots go). The
+    /// address table follows at the next pass's refresh.
+    fn zc_adapt(&mut self, c: &Ctx, layers: &[Layer], d: &Dims, q: &QFuncs) -> Res<()> {
+        let (Some(ub), Some(mb)) = (self.zc_use.as_ref(), self.zc_miss.as_ref()) else { return Ok(()) };
+        self.zc_round += 1;
+        if !self.zc_round.is_multiple_of(zc_every()) {
+            return Ok(());
+        }
+        let (stride, main) = (self.tbl_stride, self.main_layers().min(layers.len()));
+        let cells = main * stride;
+        let (mut used, mut miss) = (vec![0u32; cells], vec![0u32; cells]);
+        let (up, mp) = (ub.ptr, mb.ptr);
+        unsafe {
+            cu::memcpy_dtoh_async(&mut used, up, c.stream).map_err(derr)?;
+            cu::memcpy_dtoh_async(&mut miss, mp, c.stream).map_err(derr)?;
+        }
+        c.sync()?;
+        go!(c, q.zero, (blocks(cells), 1), 256; up, cells as u64);
+        go!(c, q.zero, (blocks(cells), 1), 256; mp, cells as u64);
+        let pass = self.pass;
+        let mut cand: Vec<(f32, usize, usize)> = Vec::new();
+        for li in 0..main {
+            for e in 0..stride.min(d.ne) {
+                let i = li * stride + e;
+                if used[i] > 0
+                    && let Some(&s) = self.map.get(&(((li as u32) << 16) | e as u32))
+                {
+                    self.last[s as usize] = pass;
+                }
+                let sc = &mut self.zc_score[i];
+                *sc = *sc * 0.75 + miss[i] as f32;
+                if *sc >= 1.5 && !self.map.contains_key(&(((li as u32) << 16) | e as u32)) {
+                    cand.push((*sc, li, e));
+                }
+            }
+        }
+        if std::env::var_os("CMF_QWEN_PROF").is_some() {
+            let (u, m) = (used.iter().map(|&x| x as u64).sum::<u64>(), miss.iter().map(|&x| x as u64).sum::<u64>());
+            eprintln!("qwen4 cuda: zero copy round {}: {m} of {u} picks read in place, {} candidates to swap in", self.zc_round, cand.len());
+        }
+        if cand.is_empty() {
+            return Ok(());
+        }
+        cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        cand.truncate(zc_swap_n());
+        cand.sort_unstable_by_key(|&(_, li, e)| (li, e));
+        let mut slot_of = vec![0u64; d.ne];
+        let mut i = 0;
+        while i < cand.len() {
+            let li = cand[i].1;
+            let order: Vec<usize> = cand[i..].iter().take_while(|x| x.1 == li).map(|x| x.2).collect();
+            i += order.len();
+            self.admit_layer(li, &order, &layers[li].moe.experts, d, c, &mut slot_of)?;
+            for &e in &order {
+                self.zc_score[li * stride + e] = 0.0;
+            }
+        }
+        Ok(())
     }
 
     /// An elastic arena gives the card back at least `want` bytes (whole chunks) from its last slots, whose
@@ -4742,6 +4832,10 @@ impl Seg {
             zc_dsc: None,
             zc_ready: Vec::new(),
             zc_full: false,
+            zc_use: None,
+            zc_miss: None,
+            zc_score: Vec::new(),
+            zc_round: 0,
             whole: false,
             whole_at: 0,
             cpu_rows: 0,
@@ -5594,7 +5688,8 @@ impl Seg {
                     let outside: usize = sel.iter().map(|v| v.iter().filter(|&&b| b).count()).sum();
                     let (avail, table) = (crate::qwen4_exp::mem_available(), crate::qwen4_exp::ple_table_bytes(layers));
                     let room = avail.saturating_sub(table + (8 << 30) + outside * slot_bytes(d)) / slot_bytes(d).max(1);
-                    let cap = std::env::var("CMF_QWEN_ZC_SPARE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                    // under swaps the arena's experts go out again: as many as the RAM holds stay readable in place
+                    let cap = std::env::var("CMF_QWEN_ZC_SPARE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(if zc_swaps() { usize::MAX } else { 0 });
                     let mut extra = 0usize;
                     let held: Vec<(usize, usize)> = ranked
                         .iter()
@@ -5704,6 +5799,16 @@ impl Seg {
                     arena.zc = zc;
                     // mapped now, so the first prompt's experts are read in place instead of evicting the arena's
                     arena.zc_poll();
+                    if zc_swaps() {
+                        let cells = arena.main_layers() * arena.tbl_stride;
+                        arena.zc_use = Buf::new(cells * 4).ok();
+                        arena.zc_miss = Buf::new(cells * 4).ok();
+                        for b in [&arena.zc_use, &arena.zc_miss].into_iter().flatten() {
+                            go!(c, k.q.zero, (blocks(cells), 1), 256; b.ptr, cells as u64);
+                        }
+                        arena.zc_score = vec![0.0; cells];
+                        eprintln!("qwen4 cuda: zero copy with swaps: the hottest misses of each window come into the arena between windows");
+                    }
                     if !arena.zc_full {
                         eprintln!("qwen4 cuda: zero copy: the route does not cover every expert; misses stay on the staging");
                     }
@@ -7628,6 +7733,14 @@ impl Core {
                 // the route is masked by the table in the backbone's layers; the head routes over all its experts
                 let mask_p = if head { 0u64 } else { tbl_p };
                 self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, self.tail, mask_p)?;
+                if !head
+                    && tbl_p != 0
+                    && arena.zc_full
+                    && let (Some(ub), Some(mb)) = (&arena.zc_use, &arena.zc_miss)
+                {
+                    let row = (li * arena.tbl_stride * 4) as u64;
+                    go!(c, q.zc_note, (1u32, 1), 128; s.picks.ptr, tbl_p, (n * topk) as i32, lw.ne as i32, ub.ptr + row, mb.ptr + row);
+                }
                 let mut lean_saved: Option<Vec<f32>> = None;
                 if small && self.lean_on() && !lw.has_tubes && tbl_p != 0 && ur == UNIT_ROWS && lw.ne <= arena.tbl_stride {
                     // every pick is in the arena: the units are built on the card and nothing waits for the host
@@ -7731,7 +7844,8 @@ impl Core {
                     }
                     held
                 } else {
-                    if !arena.resolve_layer(li, &cold, &mut slot_of) {
+                    // a prompt chunk reads each expert many times: under swaps its misses come in, as without zero copy
+                    if (zc_swaps() && !small) || !arena.resolve_layer(li, &cold, &mut slot_of) {
                         arena.admit_layer(li, &cold, &layer.moe.experts, d, c, &mut slot_of)?;
                     }
                     cold
@@ -9510,6 +9624,10 @@ impl Seg {
         }
         let _st = c.st.lock().unwrap();
         c.current()?;
+        // zero copy with swaps: the last window's hottest misses come into the arena before this pass
+        if arena.zc_full && arena.zc_use.is_some() {
+            arena.zc_adapt(c, layers, &k.d, &k.q)?;
+        }
         // An elastic arena makes the room this pass's attention caches grow into before it starts: a sequence from
         // position 0 gives the caches' cells back and the arena its slots, and a pass whose caches will not fit
         // beside `ELASTIC_MARGIN` takes the arena's last slots
@@ -9632,7 +9750,10 @@ impl Seg {
         if graph {
             // the address table is current before a capture: its refresh is a pageable upload
             arena.refresh_table(c)?;
-            gr.sig.push(arena.epoch);
+            // the units read the slots from the table at run time: under swaps the arena's changes need no new graph
+            if !(arena.zc_full && arena.zc_use.is_some()) {
+                gr.sig.push(arena.epoch);
+            }
             for (li, lw) in lws.iter().enumerate() {
                 let rows = lw.ple.as_ref().map(|_| ple(li)).filter(|r| !r.is_empty());
                 if rows.is_some() {

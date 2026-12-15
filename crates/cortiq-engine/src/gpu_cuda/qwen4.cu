@@ -5109,6 +5109,21 @@ extern "C" __global__ void q4_mtp_fuse(const float* __restrict__ hs, const float
 // (token, place), the row of the partial outputs it takes (`refs [n][K]`, -1 for none).
 // The shared expert's units (`nsh`, its slot `shared`) follow the experts'. The `umax`
 // units of the launch that are not used stay empty (slot 0): the kernels skip them.
+// The picks of a layer's route counted per expert (`used`), and those the address table names in place in host
+// memory (`miss`, bit 63 of the entry: zero copy). The host reads both after a window and swaps the hottest misses
+// into the arena (`Arena::zc_adapt`).
+extern "C" __global__ void q4_zc_note(const int* __restrict__ picks, const unsigned long long* __restrict__ tbl, int np, int ne,
+                                      u32* __restrict__ used, u32* __restrict__ miss)
+{ PDL_PRO();
+    for (int i = threadIdx.x; i < np; i += blockDim.x) {
+        const int e = picks[i];
+        if (e >= 0 && e < ne) {
+            atomicAdd(used + e, 1u);
+            if (tbl[e] >> 63) atomicAdd(miss + e, 1u);
+        }
+    }
+}
+
 extern "C" __global__ void q4_units(const int* __restrict__ picks, const unsigned long long* __restrict__ tbl,
                                     unsigned long long shared, u32* __restrict__ units, int* __restrict__ refs,
                                     int n, int topk, int K, int ne, int umax, int nsh)
