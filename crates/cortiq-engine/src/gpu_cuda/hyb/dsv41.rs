@@ -697,6 +697,31 @@ fn prof() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_DSV41_PROF").as_deref() == Ok("1"))
 }
 
+/// Where the decode rows' picks ran, every 64 rows, with no syncs added
+/// (`CMF_DSV41_STATS=1`; `CMF_DSV41_PROF=1` too).
+fn stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| prof() || std::env::var("CMF_DSV41_STATS").as_deref() == Ok("1"))
+}
+
+/// Decode picks the primary card ran from its slots, and the ones read into
+/// them for the row.
+static PICKS0: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static STAT_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn picks_report(d: &Dev, rows: u64) {
+    let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed);
+    let mut line = format!("card 0 {} (+{} read in)", take(&PICKS0[0]), take(&PICKS0[1]));
+    for r in &d.remotes {
+        line += &format!(", card {} {}", r.c.ordinal, take(&r.picks));
+    }
+    if let Some(h) = &d.host {
+        let (n, ns) = (take(&h.picks), take(&h.ns));
+        line += &format!(", host {n} ({:.3} ms each)", ns as f64 / 1e6 / n.max(1) as f64);
+    }
+    tracing::info!("deepseek_v41 CUDA picks of {rows} decode rows: {line}");
+}
+
 /// Closes stage `i` when profiling: syncs and adds its time.
 fn st(c: &Ctx, i: usize, t: &mut std::time::Instant) -> Res<()> {
     if prof() {
@@ -1774,6 +1799,12 @@ fn forward_(c: &Ctx, d: &mut Dev, cfg: &Cfg, call: &Call, want: Want, logits: &m
             }
         }
         c.sync()?;
+        if n == 1 && stats() && d.stream.is_some() {
+            let seen = STAT_ROWS.fetch_add(1, Ordering::Relaxed) + 1;
+            if seen % 64 == 0 {
+                picks_report(d, 64);
+            }
+        }
         if prof() {
             let seen = PROF_ROWS.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
             if n > 1 || seen % 32 == 0 {
@@ -2076,6 +2107,7 @@ unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: 
     let mut missing = Vec::new();
     for (s, j) in ga[..s_n - 1].iter().enumerate() {
         if j.w != 0 {
+            PICKS0[0].fetch_add(1, Ordering::Relaxed);
             if let Some(s) = es.slot_at(j.w) {
                 es.touch(s, es.tick);
                 es.hits += 1;
@@ -2105,6 +2137,7 @@ unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: 
         da[s].rows = 0;
     }
     if !missing.is_empty() {
+        PICKS0[1].fetch_add(missing.len() as u64, Ordering::Relaxed);
         stream_fetch(es, li, &missing);
         for (g, dn) in ga.iter_mut().zip(da.iter_mut()).take(s_n - 1).filter(|(g, _)| g.w == 0 && g.rows > 0) {
             let (gj, dj) = es.ensure(c, fx, li, (g.pad - 1) as usize)?;
