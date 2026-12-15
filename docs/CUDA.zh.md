@@ -625,31 +625,31 @@ token 读取，且不运行草稿回合。在第 12–27 层内被切分到多�
 
 DeepSeek-V4.1-Flash（`deepseek_v41`：40 层，384 个路由专家和 1 个共享专家，每个 token 用 6 个；带压缩器和索引器的
 稀疏注意力；四路超连接；第 1 层和第 14 层的 Engram n-gram 表；三级 DSpark 草稿器）从第一层到输出头都在显卡上运行。
-显卡保存注意力、路由器、共享专家和缓存。路由专家分为三部分：超出单次调用所需的显卡槽位长期固定每层同样比例的专家；
+显卡保存注意力、路由器、共享专家和缓存。路由专家分为三部分：超出单次调用所需的显卡槽位长期固定专家；
 主机锁页内存组成的 RAM 层保存其余专家（加载时打包一次，未命中只需一次 DMA 拷贝）；两处都没有的从文件读取。
 固定的专家和 RAM 层的专家按文件旁的路由画像（`<文件>.profile`，即 Qwen4 的 `CMF_QWEN_PROFILE` 读取的格式；
 `CMF_DSV41_PROFILE` 可指定其他文件）从最热的开始选；没有画像时每层平均分配。`CMF_DSV41_PIN=0` 让所有槽位作为
 最近所选专家的缓存。在 `CMF_GPU=wgpu`（Vulkan）下，同一套网络作为一条设备流水线运行。
 
 ```bash
-CMF_GPU=cuda cortiq serve dsv41-1214-code-q4tp.cmf --port 18080 --host 127.0.0.1
+CMF_GPU=cuda cortiq serve dsv41-1214-code-q2tp.cmf --port 18080 --host 127.0.0.1
 ```
 
 构建日志会写明各部分放在哪里：
 
 ```
-deepseek_v41 on CUDA: the drafter left out, its 7.7 GB hold experts instead (CMF_DSV41_SPEC=N loads it)
-deepseek_v41 on CUDA: 96.7 GB of experts through 5013 card slots of 18.9 MB (94.9 GB), 4720 of them pinned; host memory tier of 410 experts
-deepseek_v41 on CUDA: 40 layers of 128 experts, 98.9 GB on the card, 0.13 GB of caches for 32768 positions, prompt calls of 512 rows, built in 9.3 s
+deepseek_v41 on CUDA: the drafter left out, its 7.7 GB hold experts instead (CMF_DSV41_SPEC=N or auto loads it)
+deepseek_v41 on CUDA: 99.7 GB of experts through 7296 card slots of 13.0 MB (95.2 GB), 6896 of them pinned (hottest first by the routing profile); host memory tier of 813 experts
+deepseek_v41 on CUDA: 40 layers of 192 experts, 98.8 GB on the card, 0.13 GB of caches for 32768 positions, prompt calls of 512 rows, built in 10.9 s
 ```
 
 - **Engram 行**每个 token 48 行，在主机上从映射的文件读取，随调用一起送出。表可以保存 DeepSeek 发布的 E4M3 字节，
   也可以保存 E2M1 半字节，比例仍为原 E8M0 比例乘以 64：字节数减半（两张表 104 GB 而不是 203 GB），每行与源的
   余弦相似度为 0.994。
 - **草稿**：在能放下全部专家的显卡上，文件中的 DSpark 各级（7.7 GB）提出草稿 token，由 token 的调用验证。
-  流式加载专家的显卡只有在设置 `CMF_DSV41_SPEC=N` 时才加载草稿器：一轮的多行比单个 token 选中更多专家，未命中
+  流式加载专家的显卡只有在 `CMF_DSV41_SPEC` 要求时才加载草稿器：一轮的多行比单个 token 选中更多专家，未命中
   比 token 增长得更快（下文 RTX PRO 6000 上不用草稿 60.7 tok/s，用草稿 20.5 tok/s）。`CMF_DSV41_SPEC=N` 固定每次调用
-  N 个草稿，`0` 不加载草稿器。
+  N 个草稿，`auto` 按轮次计时选择（192 专家裁剪上 52.8 tok/s，不用草稿 63.7），`0` 不加载草稿器。
 - **速度取决于专家放在哪里。**每个 token 选 240 个专家（40 层每层 6 个）。显卡上的专家不额外花时间；RAM 层中的
   专家需要一次总线拷贝；两处都没有的专家要读文件。普通文本上路由的选择很分散，速度取决于显卡和 RAM 合起来
   容纳多大比例的专家，而不只是显卡。`cortiq bench` 使用合成提示词，选择更集中：它的生成速度是上限，不是对话的速度。

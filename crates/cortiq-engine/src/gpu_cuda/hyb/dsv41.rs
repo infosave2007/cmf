@@ -653,7 +653,7 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             plan.dense += need;
             graph_layers.extend(d.layers.iter().map(|l| (l, &d.cfg, false)));
         } else if streamed {
-            tracing::info!("deepseek_v41 on CUDA: the drafter left out, its {:.1} GB hold experts instead (CMF_DSV41_SPEC=N loads it)", need as f64 / 1e9);
+            tracing::info!("deepseek_v41 on CUDA: the drafter left out, its {:.1} GB hold experts instead (CMF_DSV41_SPEC=N or auto loads it)", need as f64 / 1e9);
             drafter = None;
         } else {
             tracing::info!("deepseek_v41 on CUDA: no room for the drafter ({:.1} GB)", need as f64 / 1e9);
