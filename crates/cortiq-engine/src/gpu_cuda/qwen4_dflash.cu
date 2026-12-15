@@ -80,6 +80,38 @@ extern "C" __global__ void q4_df_conv(const float* __restrict__ x, const float* 
     y[at] = add ? y[at] + acc : acc;
 }
 
+// Vectorized float4 `q4_df_conv` (`hs % 4 == 0`, `gs % 4 == 0`, `kn <= 8`): prefetches base filter before PDL_PRO().
+extern "C" __global__ void __launch_bounds__(64) q4_df_conv4(const float* __restrict__ x, const float* __restrict__ d,
+                                                             const float* __restrict__ base, float* __restrict__ y,
+                                                             int hs, int kn, int gs, int stage, int rows, int add)
+{
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    const int hs4 = hs >> 2;
+    if (i4 >= hs4 || r >= rows) return;
+    const int omax = min(kn, r + 1);
+    float4 bv[8];
+    for (int o = 0; o < omax; o++) {
+        bv[o] = ((const float4*)(base + (u64)(stage * kn + o) * hs))[i4];
+    }
+    const float4 y0 = add ? ((const float4*)(y + (u64)r * hs))[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    PDL_PRO();
+    const int groups = hs / gs, g = (i4 << 2) / gs, pr = 2 * kn * groups;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int o = 0; o < omax; o++) {
+        const int so = stage * kn + o;
+        const float dv = d[(u64)r * pr + so * groups + g];
+        const float4 xv = ((const float4*)(x + (u64)(r - o) * hs))[i4];
+        acc.x = fmaf(bv[o].x + dv, xv.x, acc.x);
+        acc.y = fmaf(bv[o].y + dv, xv.y, acc.y);
+        acc.z = fmaf(bv[o].z + dv, xv.z, acc.z);
+        acc.w = fmaf(bv[o].w + dv, xv.w, acc.w);
+    }
+    if (add) {
+        acc.x += y0.x; acc.y += y0.y; acc.z += y0.z; acc.w += y0.w;
+    }
+    ((float4*)(y + (u64)r * hs))[i4] = acc;
+}
+
 // v[0..hd) in shared memory: the RMS norm with weight w, then the NeoX rotation of position `pos` when `rotary`.
 __device__ __forceinline__ float df_rot(const float* p, const float* w, const float* inv, float* buf, float* red, int hd,
                                         int pos, int rotary, float eps)
@@ -103,8 +135,8 @@ __device__ __forceinline__ float df_rot(const float* p, const float* w, const fl
 }
 
 // The block's queries or keys [rows][heads][hd] in place, a block a (head, row), hd threads (hd <= 256).
-extern "C" __global__ void q4_df_qk(float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ inv,
-                                    int heads, int hd, int pos0, int rotary, float eps)
+__device__ __forceinline__ void df_qk_body(float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ inv,
+                                           int heads, int hd, int pos0, int rotary, float eps)
 { PDL_PRO();
     __shared__ float red[8];
     __shared__ float buf[256];
@@ -113,11 +145,23 @@ extern "C" __global__ void q4_df_qk(float* __restrict__ x, const float* __restri
     if ((int)threadIdx.x < hd) p[threadIdx.x] = v;
 }
 
+extern "C" __global__ void q4_df_qk(float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ inv,
+                                    int heads, int hd, int pos0, int rotary, float eps)
+{
+    df_qk_body(x, w, inv, heads, hd, pos0, rotary, eps);
+}
+
+extern "C" __global__ void q4_df_qk_g(float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ inv,
+                                      int heads, int hd, const int* __restrict__ meta, int rotary, float eps)
+{
+    df_qk_body(x, w, inv, heads, hd, meta[0], rotary, eps);
+}
+
 // Context rows of one layer into its rings: keys k [n][kv][hd] normed and rotated, values v as they are, position
 // pos0 + row at place (position % cap) of ck / cv [kv][cap][hd]. A block a (key head, row), hd threads.
-extern "C" __global__ void q4_df_ctx(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
-                                     const float* __restrict__ inv, float* __restrict__ ck, float* __restrict__ cv, int kv,
-                                     int hd, int cap, int pos0, int rotary, float eps)
+__device__ __forceinline__ void df_ctx_body(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
+                                            const float* __restrict__ inv, float* __restrict__ ck, float* __restrict__ cv, int kv,
+                                            int hd, int cap, int pos0, int rotary, float eps)
 { PDL_PRO();
     __shared__ float red[8];
     __shared__ float buf[256];
@@ -127,6 +171,20 @@ extern "C" __global__ void q4_df_ctx(const float* __restrict__ k, const float* _
     if ((int)threadIdx.x >= hd) return;
     ck[dst + threadIdx.x] = q;
     cv[dst + threadIdx.x] = v[src + threadIdx.x];
+}
+
+extern "C" __global__ void q4_df_ctx(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
+                                     const float* __restrict__ inv, float* __restrict__ ck, float* __restrict__ cv, int kv,
+                                     int hd, int cap, int pos0, int rotary, float eps)
+{
+    df_ctx_body(k, v, w, inv, ck, cv, kv, hd, cap, pos0, rotary, eps);
+}
+
+extern "C" __global__ void q4_df_ctx_g(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
+                                       const float* __restrict__ inv, float* __restrict__ ck, float* __restrict__ cv, int kv,
+                                       int hd, int cap, const int* __restrict__ meta, int rotary, float eps)
+{
+    df_ctx_body(k, v, w, inv, ck, cv, kv, hd, cap, meta[0], rotary, eps);
 }
 
 // y [rows][nh][hd]: the query of (head, row) over the context positions lo .. anchor - 1 of the layer's rings and over
@@ -193,10 +251,10 @@ extern "C" __global__ void q4_df_attn(const float* __restrict__ q, const float* 
 // is one float4 a lane, DF_KF rows of a warp in flight; a warp sums the values of the rows it scored, so the block meets
 // three times. Shared memory: the scores [anchor - lo + rows], then a sum [warps][hd].
 #define DF_KF 4
-extern "C" __global__ void q4_df_attn4(const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
-                                       const float* __restrict__ ck, const float* __restrict__ cv, float* __restrict__ y,
-                                       int rows, int nh, int kv, int hd, int lo, int anchor, int cap, int window, int causal,
-                                       float scale)
+__device__ __forceinline__ void df_attn4_body(const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
+                                              const float* __restrict__ ck, const float* __restrict__ cv, float* __restrict__ y,
+                                              int rows, int nh, int kv, int hd, int lo, int anchor, int sm_stride, int cap, int window,
+                                              int causal, float scale)
 { PDL_PRO();
     extern __shared__ float sm[];
     __shared__ float red[32];
@@ -258,7 +316,7 @@ extern "C" __global__ void q4_df_attn4(const float* __restrict__ q, const float*
             acc.w = fmaf(e, v[f].w, acc.w);
         }
     }
-    float4* part = (float4*)(sm + ((n + rows + 3) & ~3));
+    float4* part = (float4*)(sm + sm_stride);
     if (lane == 0) red[warp] = sum;
     if (on) part[warp * q4 + lane] = acc;
     __syncthreads();
@@ -275,6 +333,23 @@ extern "C" __global__ void q4_df_attn4(const float* __restrict__ q, const float*
     ((float4*)(y + ((u64)r * nh + h) * hd))[threadIdx.x] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
 }
 
+extern "C" __global__ void q4_df_attn4(const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
+                                       const float* __restrict__ ck, const float* __restrict__ cv, float* __restrict__ y,
+                                       int rows, int nh, int kv, int hd, int lo, int anchor, int cap, int window, int causal,
+                                       float scale)
+{
+    const int n = anchor - lo;
+    df_attn4_body(q, kb, vb, ck, cv, y, rows, nh, kv, hd, lo, anchor, (n + rows + 3) & ~3, cap, window, causal, scale);
+}
+
+extern "C" __global__ void q4_df_attn4_g(const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
+                                         const float* __restrict__ ck, const float* __restrict__ cv, float* __restrict__ y,
+                                         int rows, int nh, int kv, int hd, const int* __restrict__ meta, int li, int sm_stride,
+                                         int cap, int window, int causal, float scale)
+{
+    df_attn4_body(q, kb, vb, ck, cv, y, rows, nh, kv, hd, meta[2 + li], meta[0], sm_stride, cap, window, causal, scale);
+}
+
 // y = silu(g) * u, n values.
 extern "C" __global__ void q4_df_glu(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ y, u64 n)
 { PDL_PRO();
@@ -288,9 +363,9 @@ extern "C" __global__ void q4_df_glu(const float* __restrict__ g, const float* _
 // scored logit + sum over the rank of pred[previous][i] hp[r][i] succ[candidate][i], the best one is the row's draft
 // and the next row's `previous`; the first row's is `anchor`. ids [rows], and in conf [rows] the draft's share of the
 // softmax over its row's candidates. A warp a candidate.
-extern "C" __global__ void q4_df_walk(const u32* __restrict__ rec, const float* __restrict__ hp, const u16* __restrict__ pred,
-                                      const u16* __restrict__ succ, int* __restrict__ ids, float* __restrict__ conf, int anchor,
-                                      int rows, int k, int rank, int vocab)
+__device__ __forceinline__ void df_walk_body(const u32* __restrict__ rec, const float* __restrict__ hp, const u16* __restrict__ pred,
+                                             const u16* __restrict__ succ, int* __restrict__ ids, float* __restrict__ conf, int anchor,
+                                             int rows, int k, int rank, int vocab)
 { PDL_PRO();
     __shared__ float sc[32];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, NW = blockDim.x >> 5;
@@ -304,7 +379,20 @@ extern "C" __global__ void q4_df_walk(const u32* __restrict__ rec, const float* 
             float s = 0.0f;
             if (tok >= 0 && tok < vocab) {
                 const u16* sp = succ + (u64)tok * rank;
-                for (int i = lane; i < rank; i += 32) s = fmaf(h2f(pp[i]) * hp[(u64)r * rank + i], h2f(sp[i]), s);
+                if ((rank & 3) == 0) {
+                    const int r4 = rank >> 2;
+                    for (int i4 = lane; i4 < r4; i4 += 32) {
+                        const uint2 pv = ((const uint2*)pp)[i4];
+                        const uint2 sv = ((const uint2*)sp)[i4];
+                        const float4 hv = ((const float4*)(hp + (u64)r * rank))[i4];
+                        s = fmaf(h2f((u16)pv.x) * hv.x, h2f((u16)sv.x), s);
+                        s = fmaf(h2f((u16)(pv.x >> 16)) * hv.y, h2f((u16)(sv.x >> 16)), s);
+                        s = fmaf(h2f((u16)pv.y) * hv.z, h2f((u16)sv.y), s);
+                        s = fmaf(h2f((u16)(pv.y >> 16)) * hv.w, h2f((u16)(sv.y >> 16)), s);
+                    }
+                } else {
+                    for (int i = lane; i < rank; i += 32) s = fmaf(h2f(pp[i]) * hp[(u64)r * rank + i], h2f(sp[i]), s);
+                }
             }
             for (int q = 16; q > 0; q >>= 1) s += __shfl_xor_sync(0xffffffffu, s, q);
             if (lane == 0) sc[c] = tok >= 0 && tok < vocab ? __int_as_float((int)o[k + c]) + s : -INF;
@@ -322,4 +410,18 @@ extern "C" __global__ void q4_df_walk(const u32* __restrict__ rec, const float* 
         }
         __syncthreads();
     }
+}
+
+extern "C" __global__ void q4_df_walk(const u32* __restrict__ rec, const float* __restrict__ hp, const u16* __restrict__ pred,
+                                      const u16* __restrict__ succ, int* __restrict__ ids, float* __restrict__ conf, int anchor,
+                                      int rows, int k, int rank, int vocab)
+{
+    df_walk_body(rec, hp, pred, succ, ids, conf, anchor, rows, k, rank, vocab);
+}
+
+extern "C" __global__ void q4_df_walk_g(const u32* __restrict__ rec, const float* __restrict__ hp, const u16* __restrict__ pred,
+                                        const u16* __restrict__ succ, int* __restrict__ ids, float* __restrict__ conf, const int* __restrict__ meta,
+                                        int rows, int k, int rank, int vocab)
+{
+    df_walk_body(rec, hp, pred, succ, ids, conf, meta[1], rows, k, rank, vocab);
 }

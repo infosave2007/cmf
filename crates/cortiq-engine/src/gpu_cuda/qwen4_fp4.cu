@@ -229,6 +229,26 @@ __device__ __forceinline__ u32 bf16x2_of(float lo, float hi) {
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
 }
+__device__ __forceinline__ u32 f16x2_of(float lo, float hi) {
+    u32 r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+#ifndef NV_TC_F16
+#define NV_TC_F16 0
+#endif
+#ifndef EXP_ACT16
+#define EXP_ACT16 0
+#endif
+#ifndef EXP_X16
+#define EXP_X16 0
+#endif
+#ifndef NV_TC_OVL
+#define NV_TC_OVL 1
+#endif
+#ifndef NV_FAST_DEQ
+#define NV_FAST_DEQ 0
+#endif
 __device__ __forceinline__ u32 bf16x2_mul(u32 a, u32 b) {
     u32 r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(0x80008000u));
@@ -243,10 +263,47 @@ __device__ __forceinline__ u32 nv_byte(const uint4& w, int b) {
     const u32 v = b < 4 ? w.x : b < 8 ? w.y : b < 12 ? w.z : w.w;
     return (v >> (8 * (b & 3))) & 0xFFu;
 }
+#if NV_TC_F16 && NV_FAST_DEQ
+__device__ __forceinline__ void lat_h2_pair(u32 hw, u32& lo, u32& hi) {
+    const u32 hb = __byte_perm(0x3E3C3800u, 0x46444240u, hw & 0x7777u);
+    lo = __byte_perm(hb, 0u, 0x1404u) | ((hw & 0x0008u) << 12) | ((hw & 0x0080u) << 24);
+    hi = __byte_perm(hb, 0u, 0x3424u) | ((hw & 0x0800u) << 4)  | ((hw & 0x8000u) << 16);
+}
+__device__ __forceinline__ u32 lat_s2_fast(u32 b) {
+    b &= 0x7Fu;
+    const u32 h = (b >= 8u && b < 0x7Fu) ? ((b << 7) + 0x2000u) : (u32)f2h(lat_ue4m3(b));
+    return h | (h << 16);
+}
+#endif
 // One step of a warp over one matrix: the words of rows g (wa) and g + 8 (wb) with their scale pairs, the inputs xb
-// (16 BF16 pairs of the thread's group), into c.
+// (16 BF16 or f16 pairs of the thread's group), into c.
 __device__ __forceinline__ void nv_tc_step(float* c, const u32* tab, const uint4& wa, const uint4& wb, u32 sa, u32 sb, const u32* xb)
 {
+#if NV_TC_F16 && NV_FAST_DEQ
+    (void)tab;
+    const u32 ka0 = lat_s2_fast(sa & 0xFFu), ka1 = lat_s2_fast(sa >> 8), kb0 = lat_s2_fast(sb & 0xFFu), kb1 = lat_s2_fast(sb >> 8);
+    const u32 wa_u[4] = {wa.x, wa.y, wa.z, wa.w};
+    const u32 wb_u[4] = {wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const u32 ka = j < 4 ? ka0 : ka1, kb = j < 4 ? kb0 : kb1;
+        const u32 hwa = (j & 1) ? (wa_u[j >> 1] >> 16) : wa_u[j >> 1];
+        const u32 hwb = (j & 1) ? (wb_u[j >> 1] >> 16) : wb_u[j >> 1];
+        u32 a0, a2, a1, a3;
+        lat_h2_pair(hwa, a0, a2);
+        lat_h2_pair(hwb, a1, a3);
+        lat_mma(c, lat_hmul2(a0, ka), lat_hmul2(a1, kb), lat_hmul2(a2, ka), lat_hmul2(a3, kb), xb[2 * j], xb[2 * j + 1]);
+    }
+#elif NV_TC_F16
+    (void)tab;
+    const u32 ka0 = lat_s2(sa & 0xFFu), ka1 = lat_s2(sa >> 8), kb0 = lat_s2(sb & 0xFFu), kb1 = lat_s2(sb >> 8);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const u32 ka = j < 4 ? ka0 : ka1, kb = j < 4 ? kb0 : kb1;
+        lat_mma(c, lat_hmul2(lat_h2(nv_byte(wa, 2 * j)), ka), lat_hmul2(lat_h2(nv_byte(wb, 2 * j)), kb),
+                lat_hmul2(lat_h2(nv_byte(wa, 2 * j + 1)), ka), lat_hmul2(lat_h2(nv_byte(wb, 2 * j + 1)), kb), xb[2 * j], xb[2 * j + 1]);
+    }
+#else
     const float fa0 = lat_ue4m3(sa & 0xFFu), fa1 = lat_ue4m3(sa >> 8), fb0 = lat_ue4m3(sb & 0xFFu), fb1 = lat_ue4m3(sb >> 8);
     const u32 ka0 = bf16x2_of(fa0, fa0), ka1 = bf16x2_of(fa1, fa1), kb0 = bf16x2_of(fb0, fb0), kb1 = bf16x2_of(fb1, fb1);
 #pragma unroll
@@ -255,24 +312,64 @@ __device__ __forceinline__ void nv_tc_step(float* c, const u32* tab, const uint4
         mma_bf16(c, bf16x2_mul(tab[nv_byte(wa, 2 * j)], ka), bf16x2_mul(tab[nv_byte(wb, 2 * j)], kb),
                  bf16x2_mul(tab[nv_byte(wa, 2 * j + 1)], ka), bf16x2_mul(tab[nv_byte(wb, 2 * j + 1)], kb), xb[2 * j], xb[2 * j + 1]);
     }
+#endif
 }
-// The thread's 32 inputs of group gq of row xr (zeros past the unit's rows) as BF16 pairs.
-__device__ __forceinline__ void nv_tc_x(u32* xb, const float* xr, int gq, bool on) {
+// The thread's 32 inputs of group gq of row xr (zeros past the unit's rows) as BF16 or f16 pairs.
+__device__ __forceinline__ void nv_tc_x(u32* xb, const float* xr, int gq, bool on, float scale = 1.0f) {
 #pragma unroll
     for (int q = 0; q < 8; q++) {
         const float4 v = on ? ((const float4*)(xr + (u64)gq * 32))[q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#if NV_TC_F16
+        xb[2 * q] = f16x2_of(v.x * scale, v.y * scale);
+        xb[2 * q + 1] = f16x2_of(v.z * scale, v.w * scale);
+#else
+        (void)scale;
         xb[2 * q] = bf16x2_of(v.x, v.y);
         xb[2 * q + 1] = bf16x2_of(v.z, v.w);
+#endif
     }
 }
-// The unit's input rows as BF16 pairs in shared memory, once a block (`NV_TC_XS`): row r's pair p at r * cols / 2 + p.
-// The rows are fetched coalesced once instead of by every warp in every step.
-__device__ __forceinline__ void nv_tc_stage(u32* xs, const float* const* rows, int cnt, int cols) {
-    const int half = cols >> 1;
-    for (int i = threadIdx.x; i < cnt * half; i += blockDim.x) {
-        const int r = i / half, p = i - r * half;
-        const float2 v = ((const float2*)rows[r])[p];
-        xs[i] = bf16x2_of(v.x, v.y);
+#if NV_TC_F16 && (EXP_ACT16 || EXP_X16)
+__device__ __forceinline__ void nv_tc_x_h16(u32* xb, const u16* xr, int gq, bool on) {
+    if (!on) {
+#pragma unroll
+        for (int q = 0; q < 16; q++) xb[q] = 0u;
+        return;
+    }
+    const uint4* p = (const uint4*)(xr + (u64)gq * 32);
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        const uint4 v = p[q];
+        xb[4 * q] = v.x;
+        xb[4 * q + 1] = v.y;
+        xb[4 * q + 2] = v.z;
+        xb[4 * q + 3] = v.w;
+    }
+}
+__device__ __forceinline__ void nv_tc_stage_h16(u32* xs, const u16* const* rows, int cnt, int cols) {
+    const int q4 = cols >> 2;
+#pragma unroll 4
+    for (int i = threadIdx.x; i < cnt * q4; i += blockDim.x) {
+        const int r = i / q4, p = i - r * q4;
+        ((uint2*)xs)[i] = __ldcg((const uint2*)rows[r] + p);
+    }
+}
+#endif
+// The unit's input rows as BF16 or f16 pairs in shared memory, once a block (`NV_TC_XS`): row r's pair p at r * cols / 2 + p.
+// The rows are fetched coalesced once instead of by every warp in every step, four floats a load and four loads of a
+// thread in flight together (`cols` a multiple of 4).
+__device__ __forceinline__ void nv_tc_stage(u32* xs, const float* const* rows, int cnt, int cols, float scale = 1.0f) {
+    const int q4 = cols >> 2;
+#pragma unroll 4
+    for (int i = threadIdx.x; i < cnt * q4; i += blockDim.x) {
+        const int r = i / q4, p = i - r * q4;
+        const float4 v = __ldcg((const float4*)rows[r] + p);
+#if NV_TC_F16
+        ((uint2*)xs)[i] = make_uint2(f16x2_of(v.x * scale, v.y * scale), f16x2_of(v.z * scale, v.w * scale));
+#else
+        (void)scale;
+        ((uint2*)xs)[i] = make_uint2(bf16x2_of(v.x, v.y), bf16x2_of(v.z, v.w));
+#endif
     }
 }
 // The 16 BF16 pairs of group gq of staged row g (zeros past the rows).
@@ -304,10 +401,13 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
 {
 #if __CUDA_ARCH__ >= 800
     constexpr int KS = 8 / TILES;
-    __shared__ u32 tab[256];
-    __shared__ float red[8][2][4][32];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+#if NV_TC_F16
+    const u32* tab = nullptr;
+#else
+    __shared__ u32 tab[256];
     tab[tid] = bf16x2_of(lat_e2m1(tid & 15u), lat_e2m1(tid >> 4));
+#endif
     PDL_PRO();
     const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
     const u64 slot = (u64)un[0] | ((u64)un[1] << 32);
@@ -326,34 +426,69 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
     const int ra = min(r0 + g, inter - 1), rb = min(r0 + g + 8, inter - 1);
     const int q0 = kw * gpr / KS, q1 = (kw + 1) * gpr / KS;
     const bool on = g < cnt;
+#if NV_TC_F16 && EXP_X16
+    const u16* xr = (const u16*)folded + (u64)un[2 + (on ? g : 0)] * hid;
+#else
     const float* xr = folded + (u64)un[2 + (on ? g : 0)] * hid;
+#endif
 #if NV_TC_XS
     extern __shared__ u32 xs[];
     {
+#if NV_TC_F16 && EXP_X16
+        const u16* rows[Q4_UR];
+#pragma unroll
+        for (int r = 0; r < Q4_UR; r++) rows[r] = (const u16*)folded + (u64)un[2 + (r < cnt ? r : 0)] * hid;
+        nv_tc_stage_h16(xs, rows, cnt, hid);
+#else
         const float* rows[Q4_UR];
 #pragma unroll
         for (int r = 0; r < Q4_UR; r++) rows[r] = folded + (u64)un[2 + (r < cnt ? r : 0)] * hid;
         nv_tc_stage(xs, rows, cnt, hid);
+#endif
     }
 #endif
+#if !NV_TC_F16 || NV_TC_XS
     __syncthreads();
+#endif
     float cg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 wga = make_uint4(0u, 0u, 0u, 0u), wgb = wga;
+    u32 sga = 0u, sgb = 0u;
+    if (q0 < q1) {
+        const u64 at = (u64)ra * gpr + q0 + t, bt = (u64)rb * gpr + q0 + t;
+        wga = __ldcs((const uint4*)mg + at);
+        wgb = __ldcs((const uint4*)mg + bt);
+        sga = ((const u16*)(mg + so))[at];
+        sgb = ((const u16*)(mg + so))[bt];
+    }
     for (int qb = q0; qb < q1; qb += 4) {
         const int gq = qb + t;
         const u64 at = (u64)ra * gpr + gq, bt = (u64)rb * gpr + gq;
-        const uint4 wga = __ldcs((const uint4*)mg + at), wgb = __ldcs((const uint4*)mg + bt);
         const uint4 wua = __ldcs((const uint4*)mu + at), wub = __ldcs((const uint4*)mu + bt);
-        const u32 sga = ((const u16*)(mg + so))[at], sgb = ((const u16*)(mg + so))[bt];
         const u32 sua = ((const u16*)(mu + so))[at], sub = ((const u16*)(mu + so))[bt];
         u32 xb[16];
 #if NV_TC_XS
         nv_tc_xs(xb, xs, g, gq, on, hid);
+#elif NV_TC_F16 && EXP_X16
+        nv_tc_x_h16(xb, xr, gq, on);
 #else
         nv_tc_x(xb, xr, gq, on);
 #endif
         nv_tc_step(cg, tab, wga, wgb, sga, sgb, xb);
+        if (qb + 4 < q1) {
+            const u64 nat = (u64)ra * gpr + gq + 4, nbt = (u64)rb * gpr + gq + 4;
+            wga = __ldcs((const uint4*)mg + nat);
+            wgb = __ldcs((const uint4*)mg + nbt);
+            sga = ((const u16*)(mg + so))[nat];
+            sgb = ((const u16*)(mg + so))[nbt];
+        }
         nv_tc_step(cu, tab, wua, wub, sua, sub, xb);
     }
+#if NV_TC_XS && NV_TC_OVL
+    __syncthreads();
+    float (*red)[2][4][32] = (float (*)[2][4][32])xs;
+#else
+    __shared__ float red[8][2][4][32];
+#endif
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         red[warp][0][i][lane] = cg[i];
@@ -371,7 +506,12 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
                 a += red[tq * KS + k][0][ri][ln];
                 b += red[tq * KS + k][1][ri][ln];
             }
-            act[((u64)blockIdx.y * Q4_UR + n) * inter + r] = silu_f(a * gg) * (b * gu);
+            const float out_v = silu_f(a * gg) * (b * gu);
+#if NV_TC_F16 && (EXP_ACT16 || EXP_X16)
+            ((u16*)act)[((u64)blockIdx.y * Q4_UR + n) * inter + r] = f2h_sat(out_v * (1.0f / 16.0f));
+#else
+            act[((u64)blockIdx.y * Q4_UR + n) * inter + r] = out_v;
+#endif
         }
     }
 #endif
@@ -384,10 +524,15 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
 {
 #if __CUDA_ARCH__ >= 800
     constexpr int KS = 8 / TILES;
-    __shared__ u32 tab[256];
-    __shared__ float red[8][4][32];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+#if NV_TC_F16
+    const u32* tab = nullptr;
+    constexpr float act_inv = 1.0f / 16.0f, act_alpha = 16.0f;
+#else
+    __shared__ u32 tab[256];
     tab[tid] = bf16x2_of(lat_e2m1(tid & 15u), lat_e2m1(tid >> 4));
+    constexpr float act_inv = 1.0f, act_alpha = 1.0f;
+#endif
     const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
     const u64 slot = (u64)un[0] | ((u64)un[1] << 32);
     if (!slot) { PDL_PRO(); return; }
@@ -404,7 +549,11 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
     const int ra = min(r0 + g, hid - 1), rb = min(r0 + g + 8, hid - 1);
     const int q0 = kw * gpr / KS, q1 = (kw + 1) * gpr / KS;
     const bool on = g < cnt;
+#if NV_TC_F16 && EXP_ACT16
+    const u16* xr = (const u16*)act + ((u64)blockIdx.y * Q4_UR + (on ? g : 0)) * inter;
+#else
     const float* xr = act + ((u64)blockIdx.y * Q4_UR + (on ? g : 0)) * inter;
+#endif
     // the units are older than the kernel before this one: the first words are read before the wait for its output
     uint4 wa = make_uint4(0u, 0u, 0u, 0u), wb = wa;
     u32 sa = 0u, sb = 0u;
@@ -419,13 +568,22 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
 #if NV_TC_XS
     extern __shared__ u32 xs[];
     {
+#if NV_TC_F16 && EXP_ACT16
+        const u16* rows[Q4_UR];
+#pragma unroll
+        for (int r = 0; r < Q4_UR; r++) rows[r] = (const u16*)act + ((u64)blockIdx.y * Q4_UR + (r < cnt ? r : 0)) * inter;
+        nv_tc_stage_h16(xs, rows, cnt, inter);
+#else
         const float* rows[Q4_UR];
 #pragma unroll
         for (int r = 0; r < Q4_UR; r++) rows[r] = act + ((u64)blockIdx.y * Q4_UR + (r < cnt ? r : 0)) * inter;
-        nv_tc_stage(xs, rows, cnt, inter);
+        nv_tc_stage(xs, rows, cnt, inter, act_inv);
+#endif
     }
 #endif
+#if !NV_TC_F16 || NV_TC_XS
     __syncthreads();
+#endif
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int qb = q0; qb < q1; qb += 4) {
         const int gq = qb + t;
@@ -441,8 +599,10 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
         u32 xb[16];
 #if NV_TC_XS
         nv_tc_xs(xb, xs, g, gq, on, inter);
+#elif NV_TC_F16 && EXP_ACT16
+        nv_tc_x_h16(xb, xr, gq, on);
 #else
-        nv_tc_x(xb, xr, gq, on);
+        nv_tc_x(xb, xr, gq, on, act_inv);
 #endif
         nv_tc_step(c, tab, wa, wb, sa, sb, xb);
         wa = na;
@@ -450,10 +610,16 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
         sa = nsa;
         sb = nsb;
     }
+    const float glob = lat_glob(mat, hid, inter) * act_alpha;
+#if NV_TC_XS && NV_TC_OVL
+    __syncthreads();
+    float (*red)[4][32] = (float (*)[4][32])xs;
+#else
+    __shared__ float red[8][4][32];
+#endif
 #pragma unroll
     for (int i = 0; i < 4; i++) red[warp][i][lane] = c[i];
     __syncthreads();
-    const float glob = lat_glob(mat, hid, inter);
     for (int o = tid; o < TILES * 16 * cnt; o += blockDim.x) {
         const int tq = o / (16 * cnt), rem = o - tq * 16 * cnt, i = rem / cnt, n = rem - i * cnt;
         const int r = blockIdx.x * 16 * TILES + 16 * tq + i;
@@ -691,27 +857,37 @@ __device__ __forceinline__ int xf_first(float t) {
 #define XF_CAND 9
 #endif
 // 16 values times inv_g -> codes (two words) and the scale byte; v becomes what the rounding leaves.
-__device__ __forceinline__ u32 xf_enc16(float (&v)[16], uint2& w)
+__device__ __forceinline__ u32 xf_enc16(float (&v)[16], uint2& w, bool fast_cand = false)
 {
     float am = 0.0f;
 #pragma unroll
     for (int j = 0; j < 16; j++) am = fmaxf(am, fabsf(v[j]));
     w = make_uint2(0u, 0u);
     if (!(am > 0.0f)) return 0u;
-    const int c0 = xf_first(am * (0.9f / 6.0f));
-    int best = c0;
-    float eb = 3.0e38f;
-    for (int i = 0; i < XF_CAND; i++) {
-        const int c = c0 + i;
-        if (c > 0x7E) break;
-        const float s = lat_ue4m3((u32)c), is = 1.0f / s;
-        float e = 0.0f;
+    int best;
+#if XF_CAND <= 1
+    if (fast_cand) {
+        best = min(xf_first(am * (1.0f / 6.0f)) + 1, 0x7E);
+    } else
+#endif
+    {
+        constexpr int NC = XF_CAND <= 1 ? 9 : XF_CAND;
+        (void)fast_cand;
+        const int c0 = xf_first(am * (0.9f / 6.0f));
+        best = c0;
+        float eb = 3.0e38f;
+        for (int i = 0; i < NC; i++) {
+            const int c = c0 + i;
+            if (c > 0x7E) break;
+            const float s = lat_ue4m3((u32)c), is = 1.0f / s;
+            float e = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 16; j++) {
-            const float a = fabsf(v[j]), d = a - xf_near(a * is) * s;
-            e += d * d;
+            for (int j = 0; j < 16; j++) {
+                const float a = fabsf(v[j]), d = a - xf_near(a * is) * s;
+                e += d * d;
+            }
+            if (e < eb) { eb = e; best = c; }
         }
-        if (e < eb) { eb = e; best = c; }
     }
     const float s = lat_ue4m3((u32)best), is = 1.0f / s;
     u32 q[2] = {0u, 0u};
@@ -749,25 +925,48 @@ extern "C" __global__ void q4_xf_quant(const void* __restrict__ x, u8* __restric
         }
     };
     float v[16], am = 0.0f;
-    for (int b = lane; b < nb; b += 32) {
-        ld(b, v);
+    if (nb <= 32) {
+        if (lane < nb) {
+            ld(lane, v);
 #pragma unroll
-        for (int j = 0; j < 16; j++) am = fmaxf(am, fabsf(v[j]));
+            for (int j = 0; j < 16; j++) am = fmaxf(am, fabsf(v[j]));
+        }
+    } else {
+        for (int b = lane; b < nb; b += 32) {
+            ld(b, v);
+#pragma unroll
+            for (int j = 0; j < 16; j++) am = fmaxf(am, fabsf(v[j]));
+        }
     }
     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     // a row of zeros, or of values too small for a factor, quantizes to zeros
     const float g = am * (1.0f / (6.0f * 448.0f)), ig = g > 1.0e-30f ? 1.0f / g : 0.0f;
     if (lane == 0) gs[r] = g;
-    for (int b = lane; b < nb; b += 32) {
-        ld(b, v);
+    const bool fast_cand = (rows >= 256);
+    if (nb <= 32) {
+        if (lane < nb) {
 #pragma unroll
-        for (int j = 0; j < 16; j++) v[j] *= ig;
-        for (int t = 0; t < terms; t++) {
-            uint2 w;
-            const u32 s = xf_enc16(v, w);
-            const u64 row = ((u64)r * terms + t) * nb + b;
-            ((uint2*)codes)[row] = w;
-            scales[row] = (u8)s;
+            for (int j = 0; j < 16; j++) v[j] *= ig;
+            for (int t = 0; t < terms; t++) {
+                uint2 w;
+                const u32 s = xf_enc16(v, w, fast_cand);
+                const u64 row = ((u64)r * terms + t) * nb + lane;
+                ((uint2*)codes)[row] = w;
+                scales[row] = (u8)s;
+            }
+        }
+    } else {
+        for (int b = lane; b < nb; b += 32) {
+            ld(b, v);
+#pragma unroll
+            for (int j = 0; j < 16; j++) v[j] *= ig;
+            for (int t = 0; t < terms; t++) {
+                uint2 w;
+                const u32 s = xf_enc16(v, w, fast_cand);
+                const u64 row = ((u64)r * terms + t) * nb + b;
+                ((uint2*)codes)[row] = w;
+                scales[row] = (u8)s;
+            }
         }
     }
 }

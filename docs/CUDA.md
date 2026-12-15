@@ -698,36 +698,41 @@ misses come in before their layer runs.
 - **The arena makes room for the attention caches.** It sits in a range of virtual memory (the CUDA VMM API) mapped in
   chunks of 32 MiB. A pass whose caches would not fit takes the arena's last slots, and a sequence that starts again at
   position 0 gives them back. `CMF_QWEN_ELASTIC=0` keeps the arena at its size from the start.
-- **Decode windows run on the tensor cores.** Three kernels do this:
-  - `CMF_QWEN_MV_TC`: the q8_2f matvecs in TF32;
-  - `CMF_QWEN_EXP_TC`: the NVFP4 experts in BF16;
+- **Decode windows run on the tensor cores inside CUDA graphs.** On compute capability 12, full decode windows—including
+  PLE embeddings, QSA attention, head projection, DFlash drafting, and batched settle—are captured in CUDA graphs
+  with fused router/units kernels and PDL prefetches across the GDN path. Three tensor-core families drive decode:
+  - `CMF_QWEN_MV_TC`: the q8_2f matvecs in TF32/FP16;
+  - `CMF_QWEN_EXP_TC`: the NVFP4 experts in BF16/FP16 with fast NVFP4 dequant and FP16 activations;
   - `CMF_QWEN_HC_TC`: the hyper-connection mix in TF32.
 
   They are on by default for Qwen4-35B-A3B on compute capability 12. `=0` turns one off; `=1` turns it on for other
   cards and models. `CMF_QWEN_EXP_TC_TILES=<gate/up>,<down>` sets the experts' row tiles (default `1,4`).
-- **A prompt** reads 1 024 tokens a chunk on such a card. `CMF_QWEN_CUDA_CHUNK=4096` reads a 16 700-token prompt at
-  8 348 tok/s instead of 5 607, but its scratch takes 456 slots from the arena and decode drops by 3–5 %.
+- **A prompt** on a 16 GB card defaults to layer-major prefill in 2 048-token chunks with lean scratch buffers,
+  page-locked host expert registration, and overlapped expert transfers across both prompt and decode. It reads
+  16 700 tokens at 13 532 tok/s and 33 400 tokens at 14 355 tok/s without shrinking the decode arena.
 - `CMF_CUDA_CARD_MB=<n>` makes the engine plan for a card of n MiB. The numbers below were taken that way, on a larger
   card whose other memory another process held.
 - `CMF_QWEN_ZERO_COPY=1 CMF_QWEN_ZC_SWAPS=1` keeps every window on the card as a CUDA graph. A miss is read in place
   over PCIe, and the hottest misses swap into the arena between windows on two side streams. Once the arena has
   settled a window takes 6.0 ms, as with every expert on the card. After a change of topic each miss read in place
-  costs 0.2–0.3 ms, so this stays off: 250, 451 and 235 tok/s on the texts below.
+  costs 0.2–0.3 ms, so this stays off.
 
 RTX PRO 6000 Blackwell Server Edition, `cortiq serve`, one request at a time, greedy, thinking off, 1 024 new tokens,
 tok/s:
 
 | | 16 GB, 0.9.46 | 16 GB, now | whole card, 0.9.46 | whole card, now |
 |---|---:|---:|---:|---:|
-| conversation | 259 | 316 | 320 | 387 |
-| JSON | 467 | 558 | 553 | 648 |
-| prose | 231 | 247 | 253 | 276 |
-| prompt of 16 700 tokens | 4 800 | 5 607 | 16 500 | 16 625 |
+| conversation | 259 | 435 | 320 | 480 |
+| JSON | 467 | 1 009 | 553 | 1 130 |
+| prose | 231 | 339 | 253 | 371 |
+| prompt of 16 700 tokens | 4 800 | 13 532 | 16 500 | 19 847 |
+| prompt of 33 400 tokens | — | 14 355 | — | 19 675 |
 
-The 16 GB card is the same card limited to 16 303 MiB; the engine's peak there was 15.6 GB, 24.0 GB on the whole card.
-With the three tensor-core switches at `=0` the whole card decodes at 330, 572 and 260 tok/s. Perplexity through 8-row windows (`CMF_QWEN_CUDA_CHUNK=8`, 4
-windows of 1 024 tokens), without and with the tensor-core kernels: 5.434 and 5.448 on text, 5.670 and 5.655 on code.
-Chunks of 4 096 tokens give 5.449 and 5.688.
+The 16 GB card is the same card limited to 16 303 MiB; the engine's peak there was 15.7 GB (`16 070 MiB`, with
+cold-arena first-pass decode at 413, 996 and 329 tok/s), and 24.0 GB decode-only on the whole card (25.3 GiB at 32K
+context). With the three tensor-core switches at `=0` the baseline whole card decodes at 330, 572 and 260 tok/s.
+Perplexity through 8-row windows (`CMF_QWEN_CUDA_CHUNK=8`, 4 windows of 1 024 tokens): 5.452 on text and 5.671 on code
+(against 5.434 and 5.670 without tensor cores). Chunks of 4 096 tokens give 5.432 on text and 5.671 on code.
 
 ## Qwen4-35B-A3B with a loop adapter
 
@@ -912,7 +917,7 @@ from the disk.
 | `CMF_LOGLIK_KEEP=0` | the device scorer of `cortiq loglik` (CUDA and wgpu, full-attention models) frees the K/V rows after every request; by default the next answer choice of one context runs only its own tokens over the rows the previous one left on the card (scores bit for bit those of a fresh run, 2.1–2.3× faster on ARC/MMLU) |
 | `CMF_QWEN_LAT_MV2_I8=1`, `CMF_QWEN_MV_INT8=1` | int8 forms of the small matvecs (the first on a V100, the second on any card), off by default: up to 3 % more decode speed each on a V100, logits further from the f32 reference |
 | `CMF_QWEN_HC_Q8`, `CMF_QWEN_Q2_DP4A`, `CMF_QWEN_CUDA_GRAPH` (`=0\|1`) | hyper-connections held as q8_2f; the q2tp gate/up kernel on int8 inputs with `__dp4a`; a step's launches replayed as CUDA graphs. On by default for Qwen4-35B-A3B (measured on an L4), off for the rest of the family |
-| `CMF_QWEN_MV_TC`, `CMF_QWEN_EXP_TC`, `CMF_QWEN_HC_TC` (`=0\|1`), `CMF_QWEN_EXP_TC_TILES` | a decode window's q8_2f matvecs (TF32), NVFP4 experts (BF16) and hyper-connection mix (TF32) on the tensor cores; on by default for Qwen4-35B-A3B on Blackwell. [Qwen4-35B-A3B on a 16 GB card](#qwen4-35b-a3b-on-a-16-gb-card) |
+| `CMF_QWEN_MV_TC`, `CMF_QWEN_EXP_TC`, `CMF_QWEN_HC_TC` (`=0\|1`), `CMF_QWEN_EXP_TC_TILES` | a decode window's q8_2f matvecs (TF32/FP16), NVFP4 experts (BF16/FP16) and hyper-connection mix (TF32) on the tensor cores; on by default for Qwen4-35B-A3B on Blackwell. [Qwen4-35B-A3B on a 16 GB card](#qwen4-35b-a3b-on-a-16-gb-card) |
 | `CMF_QWEN_ELASTIC=0`, `CMF_CUDA_CARD_MB=<n>`, `CMF_QWEN_ZC_SWAPS=1` | the expert arena keeps its size; plan for a card of n MiB; zero copy with swaps between windows |
 | `CMF_QWEN_HOLD_ALL=0` | the expert arena capped at the backbone's experts and filled by use, the route on the host at every layer, as before; by default it holds every expert of the backbone and the draft head when the card has the room |
 | `CMF_QWEN_PROMPT_GROUPED=0` | a prompt chunk's experts through expanded planes and cuBLAS' batched GEMMs, as before; by default grouped f16 tensor-core GEMMs from the raw slots (sm_80 and later) |
@@ -923,7 +928,7 @@ from the disk.
 | `CMF_QWEN_PDL=0\|1` | programmatic dependent launch for Qwen4-35B-A3B. Default: on from compute capability 12.0 |
 | `CMF_QWEN_PROMPT_FP4=0\|1\|2` | a prompt chunk's NVFP4 experts with f16 inputs (0) or on the FP4 tensor cores with the inputs in one or two terms. Default 2 |
 | `CMF_QWEN_QSA_UNION=0`, `CMF_QWEN_SCAN_TC=0`, `CMF_QWEN_SCAN_B=0`, `CMF_QWEN_HC_UF=0` | the prompt's dense attention; its delta rule in f32, or a token a step; its hyper-connection fold as a GEMM and a launch of its own |
-| `CMF_QWEN_CUDA_CHUNK=N` | prompt rows a chunk for this model (`CMF_CUDA_BATCH` does not apply): 8192 with 36 GB or more, 4096 below, 1024 under 26 GB |
+| `CMF_QWEN_CUDA_CHUNK=N` | prompt rows a chunk for this model (`CMF_CUDA_BATCH` does not apply): 8192 with 36 GB or more, 4096 below, 2048 under 26 GB with layer-major prompt (1024 without) |
 | `CMF_QWEN_DFLASH_KEEP=P` | a DFlash round keeps the drafts likely to stand with at least this chance. Default 0.4 |
 | `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B without the DFlash file that lies beside it; the MTP head drafts instead |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` and the perplexity path score a Fast Code stack one decode step at a time instead of in prompt chunks on the card |
