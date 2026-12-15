@@ -8461,6 +8461,47 @@ pub(crate) fn tiledp_rows_host(
     }
 }
 
+/// `b` rows of activations (`xs`, `b * cols`) through a q4tp or q2tp payload
+/// held outside a `QTensor` into `out` (`b * rows`, a row's outputs together):
+/// the batched kernels a mapped tensor's `matmat` runs (int8 activations
+/// where they are on). The CUDA backend's host experts of a prompt call.
+/// False: another codec, or a payload shorter than the shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tiledp_matmat_host(
+    dtype: TensorDtype,
+    bytes: &[u8],
+    xs: &[f32],
+    b: usize,
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+    pool: Option<&Pool>,
+) -> bool {
+    if cols % GROUP_SIZE != 0 || xs.len() < b * cols || out.len() < b * rows {
+        return false;
+    }
+    let (xs, out) = (&xs[..b * cols], &mut out[..b * rows]);
+    match dtype {
+        TensorDtype::Q4TiledP => {
+            let (_, codes, stride) = cortiq_core::quant::q4tp_sections(rows, cols);
+            if bytes.len() < codes + rows * stride {
+                return false;
+            }
+            q4tp_matmat(bytes, xs, b, rows, cols, out, pool);
+            true
+        }
+        TensorDtype::Q2TiledP => {
+            let (_, codes, stride) = cortiq_core::quant::q2tp_sections(rows, cols);
+            if bytes.len() < codes + rows * stride {
+                return false;
+            }
+            q2tp_matmat(bytes, xs, b, rows, cols, out, pool);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Fused two-input q4tp matvec — the SwiGLU gate/up pair. Weights and the
 /// row ladder are read once and spent on both activation streams.
 #[allow(clippy::too_many_arguments)]
@@ -18143,6 +18184,19 @@ mod tests {
         eprintln!("host expert: int8 rows off the float ones by {rms:.2e} (relative RMS)");
         assert!(rms < 2e-2, "int8 rows off the float ones by {rms:.2e}");
         assert!(!tiledp_rows_host(TensorDtype::Q4TiledP, &g[..g.len() / 2], &x, inter, dim, &mut e1, None, true));
+        // a prompt call's rows of the expert together: as each row alone
+        let b = 5;
+        let xs: Vec<f32> = (0..b * dim).map(|i| ((i * 6151 % 1013) as f32 - 506.0) / 450.0).collect();
+        let mut all = vec![0f32; b * inter];
+        assert!(tiledp_matmat_host(TensorDtype::Q4TiledP, &g, &xs, b, inter, dim, &mut all, None));
+        for r in 0..b {
+            let mut one = vec![0f32; inter];
+            assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &g, &xs[r * dim..(r + 1) * dim], inter, dim, &mut one, None, false));
+            let (num, den) = one.iter().zip(&all[r * inter..(r + 1) * inter]).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*p as f64).powi(2)));
+            let rms = (num / den.max(1e-30)).sqrt();
+            assert!(rms < 5e-3, "row {r} of a batch off its matvec by {rms:.2e}");
+        }
+        assert!(!tiledp_matmat_host(TensorDtype::Q4TiledP, &g[..g.len() / 2], &xs, b, inter, dim, &mut all, None));
         let Some(threads) = std::env::var("CMF_HOST_EXPERT_BENCH").ok().and_then(|v| v.trim().parse::<usize>().ok()) else { return };
         let pool = Pool::with_spin(threads.max(1), 400_000);
         let n = 64;

@@ -3383,6 +3383,9 @@ extern "C" __global__ void hy_moe_group(const int* __restrict__ pidx, int nk, in
             d.blk0 = j * bpj_dn;
             d.xoff = r0 * inter_s;
             d.nr = nr;
+            // an expert not on this card (its table's marker, no weights): its
+            // rows are computed elsewhere into ys, its jobs here are empty
+            if (g.w == 0 || d.w == 0) g.rows = d.rows = 0;
             gu_a[j] = g;
             dn_a[j] = d;
         }
@@ -3484,6 +3487,9 @@ extern "C" __global__ void __launch_bounds__(1024) hy_moe_group2(const int* __re
             d.blk0 = j * bpj_dn;
             d.xoff = r0 * inter_s;
             d.nr = nr;
+            // an expert not on this card (its table's marker, no weights): its
+            // rows are computed elsewhere into ys, its jobs here are empty
+            if (g.w == 0 || d.w == 0) g.rows = d.rows = 0;
             gu_a[j] = g;
             dn_a[j] = d;
         }
