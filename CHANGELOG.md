@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the RAM tier holds the others (a fixed even share of them, filled at load, when it cannot hold them all): the
   card and the host memory no longer keep copies of the same experts, and a prompt that walks every layer's experts
   no longer evicts what the next window needs (`CMF_DSV41_PIN=0`: the slots and the tier caches of the last picks,
-  as before).
+  as before). Such a card leaves the DSpark drafter out unless `CMF_DSV41_SPEC=N` asks for it: on an RTX PRO 6000
+  with the 128-expert cut, 60.7 tok/s without it against 20.5 with it.
 - `cortiq quantize-moe --calib` takes a `.u32` file of token ids as they are.
 
 ### Fixed

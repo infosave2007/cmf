@@ -618,14 +618,20 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
     let free = super::super::card_free();
     let all = need_exp + need_exp / 256;
     let streamed = std::env::var("CMF_DSV41_STREAM").as_deref() == Ok("1") || plan.beside(cfg, ctx, rows.min(128)) + all > free;
-    // the drafter beside experts that all stay, or out of a streaming card's
-    // slots when they are many times its size
+    // the drafter beside experts that all stay; on a streaming card only when
+    // asked for (`CMF_DSV41_SPEC=N`): its room holds experts, and a round's
+    // rows pick more of them, so the misses grow faster than the tokens (an
+    // RTX PRO 6000 with the 128-expert cut: 60.7 tok/s without, 20.5 with)
     if let Some(d) = drafter {
         let need = draft_bytes(d, cfg, rows);
-        let fits = if streamed { need * 8 <= free } else { plan.beside(cfg, ctx, rows.min(128)) + all + need <= free };
+        let asked = std::env::var("CMF_DSV41_SPEC").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > 0);
+        let fits = if streamed { asked && need * 8 <= free } else { plan.beside(cfg, ctx, rows.min(128)) + all + need <= free };
         if fits {
             plan.dense += need;
             graph_layers.extend(d.layers.iter().map(|l| (l, &d.cfg, false)));
+        } else if streamed {
+            tracing::info!("deepseek_v41 on CUDA: the drafter left out, its {:.1} GB hold experts instead (CMF_DSV41_SPEC=N loads it)", need as f64 / 1e9);
+            drafter = None;
         } else {
             tracing::info!("deepseek_v41 on CUDA: no room for the drafter ({:.1} GB)", need as f64 / 1e9);
             drafter = None;
