@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
@@ -335,6 +335,8 @@ struct QSmall {
 
 impl QSmall {
     fn load(module: cs::CUmodule, c: &Ctx) -> Res<Self> {
+        // the tensor-core switches' default reads the card (`tc_switch`), the first of them below
+        TC_ARCH.store(arch_num(c), Ordering::Relaxed);
         let set = |pre: &str| -> Res<[cs::CUfunction; SMALL_ROWS]> {
             let mut v = [std::ptr::null_mut(); SMALL_ROWS];
             for (i, f) in v.iter_mut().enumerate() {
@@ -620,14 +622,30 @@ fn mv_int8() -> bool {
 /// once into one product where the f32 kernels were bound by their shared memory.
 fn mv_tc() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_MV_TC").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| tc_switch("CMF_QWEN_MV_TC"))
+}
+
+/// The compute capability of the last module built (`QSmall::load`), as 120 for 12.0.
+static TC_ARCH: AtomicU32 = AtomicU32::new(0);
+
+/// The tensor-core switches of the small path (`mv_tc`, `exp_tc`, `hc_tc`) in the fast precision: `=1` on, `=0`
+/// off, unset on where they were measured, Qwen4-35B-A3B on Blackwell (compute capability 12): an RTX PRO 6000
+/// decoded the three texts at 387, 648 and 276 tok/s with them against 330, 572 and 260 without, the perplexity
+/// through 8-row windows level (5.448 against 5.434 on text, 5.655 against 5.670 on code).
+fn tc_switch(env: &str) -> bool {
+    prec().0 == Gemm::Half
+        && match std::env::var(env).ok().as_deref().map(str::trim) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => crate::qwen4_exp::measured_default() && TC_ARCH.load(Ordering::Relaxed) / 10 == 12,
+        }
 }
 
 /// `CMF_QWEN_HC_TC=1` (with the q8 mix): the small path's hyper-connection mix on the TF32 tensor cores
 /// (`q4_hc_dqh*` / `q4_hc_uqh4_*`), as `mv_tc` does the trunk's matvecs.
 fn hc_tc() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_HC_TC").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| tc_switch("CMF_QWEN_HC_TC"))
 }
 
 /// The column chunk of `q4_hc_dqh*`: a block's 16 rows over 1024 columns, its warps two 64-column steps each.
@@ -678,7 +696,7 @@ fn zc_every() -> u64 {
 /// rounded to BF16 where the int8 kernels quantize them per group of 32.
 fn exp_tc() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_EXP_TC").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| tc_switch("CMF_QWEN_EXP_TC"))
 }
 
 /// The 16-row tiles a block of `q4_exp_gu6` / `q4_exp_d6` takes (`CMF_QWEN_EXP_TC_TILES=<gu>,<down>`, each 1, 2,
