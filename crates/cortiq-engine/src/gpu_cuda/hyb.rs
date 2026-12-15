@@ -34,6 +34,8 @@ const HYB_SRC: &str = include_str!("hyb.cu");
 /// The DFlash 2 block on the card, on this arm's kernels.
 pub(super) mod dflash;
 pub(super) mod dory;
+/// DeepSeek-V4.1 on this arm's kernels.
+pub(super) mod dsv41;
 /// Inkling-2-Mini on this arm's kernels.
 pub(super) mod inkling;
 /// Rows of the small path.
@@ -3059,6 +3061,10 @@ pub(super) struct ExpertStream {
     /// (`stream_stageable` stages the next ones when most were).
     sm_seen: u64,
     sm_built: u64,
+    /// Slots below this index never give way: experts pinned on the card
+    /// for good (DeepSeek-V4.1 splits its experts between the card and the
+    /// RAM tier this way); 0 for the other stacks.
+    pinned: usize,
 }
 
 /// A plan's routed experts stream through card slots (`experts_streamed`).
@@ -3162,6 +3168,14 @@ struct RamTier {
     /// card slot (`rel_job`) and the bytes to copy. Their next build is one
     /// DMA copy instead of a repack with its waits.
     packed: HashMap<usize, (HyJob, HyJob, usize)>,
+    /// Once full, it keeps what it holds and a miss past it reads the file:
+    /// a walk over more experts than it holds (a prompt through every layer)
+    /// then hits its share instead of nothing. Filled at load with an even
+    /// share of every layer (`ExpertStream::prepack`); DeepSeek-V4.1 sets it.
+    frozen: bool,
+    /// The experts of each layer a frozen tier is filled with, hottest first
+    /// by a routing profile; `None`: the even share by index.
+    rank: Option<Vec<Vec<usize>>>,
 }
 
 /// Whether a built expert's card layout goes back into its RAM tier slot
@@ -3213,7 +3227,7 @@ fn ram_tier(model: &CmfModel, experts: &[(usize, usize, usize)], cap: usize) -> 
         (n * slot) as f64 / 1e9,
         if arena.vmm.is_some() { "VMM" } else { "page-locked" }
     );
-    Some(RamTier { arena, slot, owner: vec![None; n], last: vec![0; n], at: HashMap::new(), hits: 0, fills: 0, packed: HashMap::new() })
+    Some(RamTier { arena, slot, owner: vec![None; n], last: vec![0; n], at: HashMap::new(), hits: 0, fills: 0, packed: HashMap::new(), frozen: false, rank: None })
 }
 
 /// The host threads that copy a layer's missing experts into the RAM tier
@@ -3264,6 +3278,9 @@ impl RamTier {
             let Some(s) = (0..self.owner.len()).filter(|&s| self.last[s] != tick).min_by_key(|&s| (self.owner[s].is_some(), self.last[s])) else {
                 break;
             };
+            if self.frozen && self.owner[s].is_some() {
+                break;
+            }
             if let Some(old) = self.owner[s].take() {
                 self.at.remove(&old);
             }
@@ -3310,6 +3327,9 @@ impl RamTier {
             None => {
                 // never a slot of this call: a queued copy may still read it
                 let s = (0..self.owner.len()).filter(|&s| self.last[s] != tick).min_by_key(|&s| (self.owner[s].is_some(), self.last[s]))?;
+                if self.frozen && self.owner[s].is_some() {
+                    return None;
+                }
                 if let Some(old) = self.owner[s].take() {
                     self.at.remove(&old);
                 }
@@ -3378,12 +3398,12 @@ impl ExpertStream {
         // `CMF_STREAM_LRU=0`: the walk over every slot (the A/B)
         static WALK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *WALK.get_or_init(|| std::env::var("CMF_STREAM_LRU").as_deref() == Ok("0")) {
-            return (0..self.slots()).filter(|&s| self.last[s] != self.tick).min_by_key(|&s| (self.owner[s].is_some(), self.last[s]));
+            return (self.pinned..self.slots()).filter(|&s| self.last[s] != self.tick).min_by_key(|&s| (self.owner[s].is_some(), self.last[s]));
         }
         let mut held = Vec::new();
         let found = loop {
             let Some(std::cmp::Reverse((own, t, s))) = self.lru.pop() else { break None };
-            if own != self.owner[s].is_some() || t != self.last[s] {
+            if s < self.pinned || own != self.owner[s].is_some() || t != self.last[s] {
                 continue;
             }
             if t == self.tick {
@@ -3406,15 +3426,23 @@ impl ExpertStream {
     fn prepack(&mut self, c: &Ctx, fx: &HFuncs) -> Res<()> {
         let total: usize = self.layers.iter().map(|l| l.fixed.iter().filter(|f| f.is_none()).count()).sum();
         let Some(r) = self.ram.as_ref() else { return Ok(()) };
-        if r.owner.len() < total || !tier_pack_on() || std::env::var("CMF_HYB_TIER_PREPACK").as_deref() == Ok("0") {
+        if (r.owner.len() < total && !r.frozen) || !tier_pack_on() || std::env::var("CMF_HYB_TIER_PREPACK").as_deref() == Ok("0") {
             return Ok(());
         }
+        // a frozen tier smaller than the experts: the ranked ones, else an even
+        // share of every layer
+        let share = if r.owner.len() < total { r.owner.len() / self.layers.len().max(1) } else { usize::MAX };
         let t = std::time::Instant::now();
         let fills = r.fills;
+        let rank = r.rank.clone();
         for li in 0..self.layers.len() {
             self.tick += 1;
-            let want: Vec<(usize, (usize, usize, usize))> =
-                self.layers[li].experts.iter().copied().enumerate().filter(|&(e, x)| self.layers[li].fixed[e].is_none() && x.0 != usize::MAX).collect();
+            let l = &self.layers[li];
+            let free = |&(e, x): &(usize, (usize, usize, usize))| l.fixed[e].is_none() && x.0 != usize::MAX;
+            let want: Vec<(usize, (usize, usize, usize))> = match rank.as_ref().and_then(|r| r.get(li)) {
+                Some(ids) => ids.iter().filter_map(|&e| l.experts.get(e).map(|&x| (e, x))).filter(free).collect(),
+                None => l.experts.iter().copied().enumerate().filter(free).take(share).collect(),
+            };
             let tick = self.tick;
             if let Some(r) = self.ram.as_mut() {
                 r.fill_many(&self.model, li, &want, tick);
@@ -3833,6 +3861,7 @@ pub(super) fn moe_row(
             ring_stream: 0,
             sm_seen: 0,
             sm_built: 0,
+            pinned: 0,
             hits: 0,
             load_ns: 0,
         };
@@ -6310,6 +6339,7 @@ fn build(
             ring_stream: 0,
             sm_seen: 0,
             sm_built: 0,
+            pinned: 0,
                 hits: 0,
                 load_ns: 0,
             };

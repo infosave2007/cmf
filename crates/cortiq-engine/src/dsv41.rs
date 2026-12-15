@@ -458,7 +458,13 @@ pub struct RawFp8Rows {
     scale_idx: usize,
     pub rows: usize,
     pub cols: usize,
+    /// E2M1 nibbles (two a byte, the even value low) under the same E8M0
+    /// scale per 32 instead of E4M3 bytes: half the table's bytes.
+    pub fp4: bool,
 }
+
+/// E2M1 magnitudes by their three low bits; bit 3 is the sign.
+const ENGRAM_FP4: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 
 impl RawFp8Rows {
     pub fn from_model(model: &Arc<CmfModel>, weight: &str, scale: &str) -> Result<Self, String> {
@@ -480,20 +486,27 @@ impl RawFp8Rows {
         if we.shape.len() != 2 || se.shape.len() != 2 {
             return Err("Engram rows must be two-dimensional".into());
         }
-        let (rows, cols) = (we.shape[0], we.shape[1]);
-        if cols == 0 || cols % 32 != 0 {
+        let rows = we.shape[0];
+        // the row width is the scales' times 32: the weight's bytes are that
+        // (E4M3) or half of it (E2M1 nibbles)
+        let cols = se.shape.get(1).copied().unwrap_or(0) * 32;
+        let fp4 = we.shape[1] * 2 == cols;
+        if cols == 0 || (we.shape[1] != cols && !fp4) {
             return Err(format!(
-                "Engram row width {cols} is not a positive multiple of 32"
+                "Engram rows of {} bytes do not match {} scales of 32 values",
+                we.shape[1],
+                cols / 32
             ));
         }
-        if se.shape != vec![rows, cols / 32] {
+        if se.shape[0] != rows {
             return Err(format!(
                 "Engram scale shape {:?}, expected [{rows}, {}]",
                 se.shape,
                 cols / 32
             ));
         }
-        if we.nbytes as usize != rows * cols || se.nbytes as usize != rows * cols / 32 {
+        let wbytes = if fp4 { rows * cols / 2 } else { rows * cols };
+        if we.nbytes as usize != wbytes || se.nbytes as usize != rows * cols / 32 {
             return Err(format!(
                 "Engram U8 payload size mismatch for {weight}/{scale}"
             ));
@@ -504,7 +517,31 @@ impl RawFp8Rows {
             scale_idx: si,
             rows,
             cols,
+            fp4,
         })
+    }
+
+    /// Asks for the pages of `rows` together: a table of 100 GB lies on the
+    /// disk, and one read after another waits for each of them.
+    pub fn will_need(&self, rows: &[usize]) {
+        #[cfg(unix)]
+        {
+            let page = 4096usize;
+            let wide = if self.fp4 { self.cols / 2 } else { self.cols };
+            for (idx, width) in [(self.weight_idx, wide), (self.scale_idx, self.cols / 32)] {
+                let b = self.model.entry_bytes(&self.model.tensors[idx]);
+                let mut at: Vec<usize> = rows.iter().map(|&r| (b.as_ptr() as usize + r.min(self.rows - 1) * width) & !(page - 1)).collect();
+                at.sort_unstable();
+                at.dedup();
+                for p in at {
+                    // SAFETY: a page of the model's mapping; the advice only
+                    // schedules a read
+                    unsafe { libc::madvise(p as *mut libc::c_void, 2 * page, libc::MADV_WILLNEED) };
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = rows;
     }
 
     /// Decode one row into `dst`.  Invalid NaN payloads are treated as zero
@@ -519,6 +556,16 @@ impl RawFp8Rows {
         for g in 0..self.cols / 32 {
             let scale = e8m0_scale(sb[row * (self.cols / 32) + g]);
             let scale = if scale.is_finite() { scale } else { 0.0 };
+            if self.fp4 {
+                let at = row * self.cols / 2 + g * 16;
+                for (k, &byte) in wb[at..at + 16].iter().enumerate() {
+                    for (j, code) in [byte & 0x0f, byte >> 4].into_iter().enumerate() {
+                        let mag = ENGRAM_FP4[(code & 0x07) as usize] * scale;
+                        dst[g * 32 + 2 * k + j] = if code & 0x08 != 0 { -mag } else { mag };
+                    }
+                }
+                continue;
+            }
             let src = &wb[row * self.cols + g * 32..row * self.cols + (g + 1) * 32];
             for (out, &byte) in dst[g * 32..(g + 1) * 32].iter_mut().zip(src) {
                 let v = fp8_e4m3(byte);
@@ -617,6 +664,11 @@ impl EngramHash {
 
     pub fn reset(&mut self) {
         self.history.clear();
+    }
+
+    /// Back to the sequence's first `n` tokens.
+    pub fn truncate(&mut self, n: usize) {
+        self.history.truncate(n);
     }
 
     /// Append one token and return one flattened hash column vector per
@@ -1102,6 +1154,67 @@ pub struct Dsv41Globals {
     pub head: QTensor,
     pub inv_freq_compress: Vec<f32>,
     pub inv_freq_window: Vec<f32>,
+    /// The file's own drafter (`model.mtp.*`); a card runs it, the host never.
+    pub draft: Option<Dsv41Draft>,
+}
+
+/// DSpark, the checkpoint's drafter: three window-only blocks over a block of
+/// `block` places (the last token, then noise), their context the mean stream
+/// of the target's `targets` layers through `main_proj`; the places' logits
+/// take a bias from the token before (a Markov head of low rank).
+pub struct Dsv41Draft {
+    pub cfg: Dsv41Cfg,
+    pub layers: Vec<Dsv41Layer>,
+    pub main_proj: QTensor,
+    pub main_norm: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub markov_embed: QTensor,
+    pub markov_head: QTensor,
+    /// `[hidden + rank]`: how sure the drafter is of a place.
+    pub confidence: Vec<f32>,
+    pub block: usize,
+    pub noise: u32,
+    pub targets: Vec<usize>,
+}
+
+impl Dsv41Draft {
+    /// The drafter of a file that carries it whole; `None` for one without,
+    /// or with `CMF_DSV41_SPEC=0`.
+    fn load(model: &Arc<CmfModel>, cfg: &Dsv41Cfg, n_layers: usize) -> Result<Option<Self>, String> {
+        if std::env::var("CMF_DSV41_SPEC").as_deref() == Ok("0") || model.tensor("model.mtp.0.main_proj.weight").is_none() {
+            return Ok(None);
+        }
+        let Some(source) = model.header.arch.deepseek_v41.as_ref() else { return Ok(None) };
+        let tc = source.get("text_config").unwrap_or(source);
+        let num = |k: &str| tc.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+        let stages = num("num_nextn_predict_layers").or_else(|| num("n_mtp_layers")).unwrap_or(0);
+        let targets: Vec<usize> = tc.get("dspark_target_layer_ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_u64().map(|v| v as usize)).collect()).unwrap_or_default();
+        let block = num("dspark_block_size").unwrap_or(0);
+        if stages == 0 || block == 0 || targets.is_empty() || targets.iter().any(|&t| t >= n_layers) {
+            return Ok(None);
+        }
+        let mut dc = cfg.clone();
+        dc.n_routed_experts = num("dspark_n_routed_experts").filter(|&n| n > 0).unwrap_or(cfg.n_routed_experts);
+        dc.top_k = num("dspark_num_experts_per_tok").or_else(|| num("dspark_n_activated_experts")).filter(|&n| n > 0).unwrap_or(cfg.top_k);
+        (dc.compress_ratios, dc.kv_sources, dc.index_sources, dc.engram_layers) = (vec![0; stages], Vec::new(), Vec::new(), Vec::new());
+        dc.candidate_source = None;
+        let last = format!("model.mtp.{}", stages - 1);
+        let q = |n: &str| QTensor::from_model(model, n);
+        let f = |n: String| f_any(model, &[n]);
+        Ok(Some(Self {
+            layers: (0..stages).map(|s| load_layer_at(model, &dc, &format!("model.mtp.{s}"), s)).collect::<Result<_, _>>()?,
+            main_proj: q("model.mtp.0.main_proj.weight")?,
+            main_norm: f("model.mtp.0.main_norm.weight".into())?,
+            norm: f(format!("{last}.norm.weight"))?,
+            markov_embed: q(&format!("{last}.markov_head.embed.weight"))?,
+            markov_head: q(&format!("{last}.markov_head.head.weight"))?,
+            confidence: f(format!("{last}.confidence_head.proj.weight"))?,
+            block,
+            noise: num("dspark_noise_token_id").unwrap_or(0) as u32,
+            targets,
+            cfg: dc,
+        }))
+    }
 }
 
 /// Sequence state. `compressed` and `index_k` are keyed by source index,
@@ -1140,6 +1253,9 @@ pub struct Dsv41State {
     /// GPTQ calibration capture (`cortiq quantize-moe`); `None` outside a
     /// capture. Survives [`Dsv41State::clear`]: [`capture_window`] owns it.
     pub moe_capture: Option<Dsv41MoeCapture>,
+    /// The sequence as a card has it (`card`); empty when the host runs it.
+    #[cfg(feature = "gpu")]
+    card: card::Seq,
 }
 
 /// What a GPTQ calibration window records at layers `lo..hi`: every
@@ -1197,6 +1313,8 @@ impl Dsv41State {
             #[cfg(feature = "gpu")]
             gpu_moe_calls: 0,
             moe_capture: None,
+            #[cfg(feature = "gpu")]
+            card: card::Seq::default(),
         }
     }
 
@@ -1210,6 +1328,13 @@ impl Dsv41State {
             self.gpu_moe_calls,
             self.gpu_pool.as_ref().map(|p| p.codec.label()),
         )
+    }
+
+    /// Rounds of drafts the card ran for this state, the drafts verified and
+    /// the ones that held.
+    #[cfg(feature = "gpu")]
+    pub fn draft_counts(&self) -> [u64; 3] {
+        self.card.draft_counts()
     }
 
     pub fn clear(&mut self) {
@@ -1232,6 +1357,8 @@ impl Dsv41State {
         if let Some(h) = &mut self.hash {
             h.reset();
         }
+        #[cfg(feature = "gpu")]
+        self.card.clear();
     }
 }
 
@@ -1396,7 +1523,11 @@ fn load_shared(model: &Arc<CmfModel>, p: &str) -> Result<Dsv41Expert, String> {
 /// by the V4.1 converter and the upstream `ffn.*` spelling, which keeps toy
 /// fixtures useful while the large source is converted in a separate job.
 pub fn load_layer(model: &Arc<CmfModel>, cfg: &Dsv41Cfg, li: usize) -> Result<Dsv41Layer, String> {
-    let p = format!("model.layers.{li}");
+    load_layer_at(model, cfg, &format!("model.layers.{li}"), li)
+}
+
+/// Layer `li` of `cfg`'s stack from the tensors under the prefix `p`.
+fn load_layer_at(model: &Arc<CmfModel>, cfg: &Dsv41Cfg, p: &str, li: usize) -> Result<Dsv41Layer, String> {
     let a = format!("{p}.self_attn");
     let q = |tail: &str| q_any(model, &[format!("{a}.{tail}"), format!("{p}.attn.{tail}")]);
     let attn_norm = f_any(
@@ -1423,12 +1554,12 @@ pub fn load_layer(model: &Arc<CmfModel>, cfg: &Dsv41Cfg, li: usize) -> Result<Ds
     )?;
     let wq_b = q("wq_b.weight")?;
     let wkv = q("wkv.weight")?;
-    let kv_norm = f_any(model, &[format!("{a}.kv_norm.weight")])?;
+    let kv_norm = f_any(model, &[format!("{a}.kv_norm.weight"), format!("{p}.attn.kv_norm.weight")])?;
     let wo_a = q("wo_a.weight")?;
     let wo_b = q("wo_b.weight")?;
     let attn_sink = f_any(
         model,
-        &[format!("{a}.attn_sink"), format!("{a}.attn_sink.weight")],
+        &[format!("{a}.attn_sink"), format!("{a}.attn_sink.weight"), format!("{p}.attn.attn_sink")],
     )?;
 
     let ratio = cfg.ratio(li);
@@ -1649,6 +1780,7 @@ pub fn load(
             cfg.beta_slow,
         ),
         inv_freq_window: crate::attention::rope_inv_freq(cfg.rope_head_dim, cfg.rope_theta),
+        draft: Dsv41Draft::load(model, cfg, n_layers)?,
     };
     let mut layers = Vec::with_capacity(n_layers);
     for li in 0..n_layers {
@@ -1962,6 +2094,12 @@ fn fp8_activation_inplace(v: &mut [f32]) {
 /// by default until a run on the released weights shows its effect. Both
 /// tails apply it: the CPU tail here, the device frame with its
 /// `fp8_act_quant32` kernel (bit-identical to `fp8_activation_inplace`).
+/// [`v41_o_fp8_enabled`] for the device stack.
+#[cfg(feature = "gpu")]
+pub(crate) fn o_fp8_enabled() -> bool {
+    v41_o_fp8_enabled()
+}
+
 fn v41_o_fp8_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_DSV41_O_FP8").is_ok_and(|value| value == "1"))
@@ -2686,7 +2824,7 @@ fn dsv41_cold_experts_cpu(
 /// fills faulting them in page by page (measured on an NVMe RAID that reads
 /// 7.7–12 GB/s directly: ~0.6 GB/s through faults). Advisory; resident pages
 /// cost a page-cache walk. `CMF_DSV41_WILLNEED=0` turns it off.
-fn will_need_experts(layer: &Dsv41Layer, picks: &[usize]) {
+pub(crate) fn will_need_experts(layer: &Dsv41Layer, picks: &[usize]) {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3179,6 +3317,23 @@ pub fn forward_token_masked_with_embedding(
     logits: &mut Vec<f32>,
     want_logits: bool,
 ) {
+    #[cfg(feature = "gpu")]
+    if card::forward(
+        globals,
+        layers,
+        cfg,
+        st,
+        &[token_id],
+        position,
+        |_| participates,
+        |_| embedding,
+        pool,
+        want_logits,
+        false,
+        logits,
+    ) {
+        return;
+    }
     forward_token_impl(
         globals,
         layers,
@@ -3379,6 +3534,10 @@ pub fn forward_chunk(
     pool: Option<&Pool>,
     logits: &mut Vec<f32>,
 ) {
+    #[cfg(feature = "gpu")]
+    if card::forward(globals, layers, cfg, st, ids, start, |_| true, |_| None, pool, true, false, logits) {
+        return;
+    }
     for (i, &id) in ids.iter().enumerate() {
         forward_token_masked_with_embedding(
             globals,
@@ -3413,6 +3572,23 @@ pub fn forward_chunk_masked_with_embeddings(
 ) {
     assert_eq!(ids.len(), embeddings.len());
     assert_eq!(ids.len(), participates.len());
+    #[cfg(feature = "gpu")]
+    if card::forward(
+        globals,
+        layers,
+        cfg,
+        st,
+        ids,
+        start,
+        |i| participates[i],
+        |i| embeddings[i].as_deref(),
+        pool,
+        true,
+        false,
+        logits,
+    ) {
+        return;
+    }
     for (i, &id) in ids.iter().enumerate() {
         forward_token_masked_with_embedding(
             globals,
@@ -3427,6 +3603,492 @@ pub fn forward_chunk_masked_with_embeddings(
             logits,
             i + 1 == ids.len(),
         );
+    }
+}
+
+/// Every row's logits of a fresh sequence, when a card runs the stack
+/// (`[ids][vocab]`); false leaves it to the caller token by token.
+#[allow(unused_variables)]
+pub fn forward_all(
+    globals: &Dsv41Globals,
+    layers: &[Dsv41Layer],
+    cfg: &Dsv41Cfg,
+    st: &mut Dsv41State,
+    ids: &[u32],
+    pool: Option<&Pool>,
+    logits: &mut Vec<f32>,
+) -> bool {
+    #[cfg(feature = "gpu")]
+    {
+        st.clear();
+        return card::forward(globals, layers, cfg, st, ids, 0, |_| true, |_| None, pool, true, true, logits);
+    }
+    #[cfg(not(feature = "gpu"))]
+    false
+}
+
+/// Prompt rows a call of this stack takes at best: the card's, else `host`.
+pub fn prompt_rows(host: usize) -> usize {
+    #[cfg(feature = "cuda")]
+    if crate::gpu_cuda::selected() {
+        return crate::gpu_cuda::dsv41_rows().max(host);
+    }
+    #[cfg(feature = "gpu")]
+    if crate::gpu_wgpu::dsv41_dev::wanted() {
+        return crate::gpu_wgpu::dsv41_dev::bmax().max(host);
+    }
+    host
+}
+
+/// What a device's stack is called with (`gpu_cuda::hyb::dsv41`,
+/// `gpu_wgpu::dsv41_dev`).
+#[cfg(feature = "gpu")]
+pub(crate) mod card_call {
+    /// `n` rows from `pos`: their embeddings, the n-gram memory's rows of every
+    /// layer that has one (bf16, `[n][cols]`) and which rows are an image's (1:
+    /// no n-gram memory, the router's other bias).
+    pub(crate) struct Call<'a> {
+        pub embeds: &'a [f32],
+        pub engram: &'a [Vec<u16>],
+        pub flags: &'a [i32],
+        pub pos: usize,
+    }
+
+    /// The logits a call leaves.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Want {
+        None,
+        Last,
+        /// Every row's, to the host.
+        All,
+        /// Every row's, on the card (`row`): a token and its drafts.
+        Keep,
+    }
+
+    /// What became of a call.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Ran {
+        Yes,
+        /// The card holds another sequence, or not this one up to `pos`: the
+        /// caller sends it from its start.
+        Restart,
+        /// The card does not run this model.
+        No,
+    }
+}
+
+/// The stack on a card (`gpu_cuda::hyb::dsv41`, `gpu_wgpu::dsv41_dev`): what
+/// the host keeps for it.
+#[cfg(feature = "gpu")]
+mod card {
+    use super::card_call::{Call, Ran, Want};
+    use super::*;
+    use crate::gpu_wgpu::dsv41_dev;
+    use std::time::Instant;
+
+    #[cfg(feature = "cuda")]
+    fn on_cuda() -> bool {
+        crate::gpu_cuda::selected()
+    }
+
+    /// `CMF_DSV41_CARD_TRACE=1`: every call of the card on stderr.
+    fn trace() -> bool {
+        static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *T.get_or_init(|| std::env::var("CMF_DSV41_CARD_TRACE").is_ok_and(|v| v == "1"))
+    }
+
+    fn selected() -> bool {
+        #[cfg(feature = "cuda")]
+        if on_cuda() {
+            return true;
+        }
+        dsv41_dev::wanted()
+    }
+
+    /// The kept row `r` of the last call.
+    fn row(id: u64, r: usize, logits: &mut Vec<f32>) -> bool {
+        #[cfg(feature = "cuda")]
+        if on_cuda() {
+            return crate::gpu_cuda::dsv41_row(id, r, logits);
+        }
+        dsv41_dev::row(id, r, logits)
+    }
+
+    /// A round of drafts after `anchor` at `pos`, and how sure the drafter is of each.
+    fn draft(id: u64, g: &Dsv41Globals, cfg: &Dsv41Cfg, anchor: u32, pos: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+        #[cfg(feature = "cuda")]
+        if on_cuda() {
+            return crate::gpu_cuda::dsv41_draft(id, g, cfg, anchor, pos);
+        }
+        dsv41_dev::draft(id, g, cfg, anchor, pos)
+    }
+
+    /// The running sequence's tokens, for the card to start over with (another
+    /// sequence took it) or the host to go on from (the card gave up).
+    #[derive(Default)]
+    pub struct Seq {
+        tokens: Vec<u32>,
+        live: Vec<bool>,
+        /// Image rows' embeddings by position.
+        embeds: std::collections::BTreeMap<usize, Vec<f32>>,
+        /// The host runs this sequence.
+        host: bool,
+        /// The last token's call went with drafts: their tokens are `tokens`' tail.
+        ahead: Option<Ahead>,
+        spec: Spec,
+    }
+
+    /// A call of a token and the drafts after it, every row's logits still on the card.
+    struct Ahead {
+        base: usize,
+        /// How sure the drafter was of each draft.
+        claim: Vec<f32>,
+        /// The drafts the sequence has shown to hold.
+        held: usize,
+    }
+
+    /// `CMF_DSV41_SPEC`: a number pins the drafts of a token's call (0: none,
+    /// and the drafter is not loaded); unset, [`Spec`] picks them.
+    fn pinned() -> Option<usize> {
+        static K: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *K.get_or_init(|| std::env::var("CMF_DSV41_SPEC").ok().and_then(|v| v.parse().ok()))
+    }
+
+    /// How many drafts a token's call verifies. Calls are timed by their rows
+    /// and drafts counted by what the drafter claimed for them; a round takes
+    /// the count that lands the most tokens a millisecond, and while rounds
+    /// lose to plain tokens the drafter rests.
+    struct Spec {
+        /// Milliseconds of a call of n rows; the first one records its graph
+        /// and is not counted.
+        call: [f32; 9],
+        seen: [u8; 9],
+        draft: f32,
+        drafted: u8,
+        /// How often a draft holds once reached, by its claim.
+        holds: [f32; 5],
+        gain: f32,
+        rest: u32,
+        rest_len: u32,
+        /// Rounds, drafts verified, drafts held.
+        count: [u64; 3],
+    }
+
+    impl Default for Spec {
+        fn default() -> Self {
+            Self { call: [0.0; 9], seen: [0; 9], draft: 0.0, drafted: 0, holds: [0.15, 0.4, 0.6, 0.75, 0.92], gain: 1.1, rest: 0, rest_len: 16, count: [0; 3] }
+        }
+    }
+
+    impl Spec {
+        fn bucket(p: f32) -> usize {
+            [0.4, 0.6, 0.8, 0.95].iter().take_while(|&&e| p >= e).count()
+        }
+
+        fn timed(slot: &mut f32, seen: &mut u8, ms: f32) {
+            match *seen {
+                0 => {}
+                1 => *slot = ms,
+                _ => *slot += 0.15 * (ms.min(*slot * 4.0) - *slot),
+            }
+            *seen = (*seen + 1).min(2);
+        }
+
+        fn ran(&mut self, rows: usize, ms: f32) {
+            Self::timed(&mut self.call[rows.min(8)], &mut self.seen[rows.min(8)], ms);
+        }
+
+        /// A call of `n` rows: its own time, or the nearest timed one's.
+        fn price(&self, n: usize) -> f32 {
+            let rel = |n: usize| 1.0 + 0.13 * (n as f32 - 1.0);
+            match (1..9usize).filter(|&j| self.seen[j] >= 2).min_by_key(|&j| j.abs_diff(n)) {
+                Some(j) => self.call[j] * rel(n) / rel(j),
+                None => rel(n),
+            }
+        }
+
+        /// Whether the next token's call is worth a round of drafts.
+        fn wants(&mut self) -> bool {
+            if let Some(k) = pinned() {
+                return k > 0;
+            }
+            if self.seen[1] < 2 {
+                return false;
+            }
+            if self.rest > 0 {
+                self.rest -= 1;
+                return false;
+            }
+            true
+        }
+
+        /// The drafts to verify of a round that took `ms` to draft.
+        fn keep(&mut self, claim: &[f32], ms: f32) -> usize {
+            Self::timed(&mut self.draft, &mut self.drafted, ms);
+            if let Some(k) = pinned() {
+                return k.min(claim.len());
+            }
+            let one = self.price(1);
+            let (mut best, mut rate) = (0usize, 1.0 / (self.draft + one));
+            let (mut reach, mut tokens) = (1f32, 1f32);
+            for (m, &p) in claim.iter().enumerate().take(7) {
+                reach *= self.holds[Self::bucket(p)];
+                tokens += reach;
+                let r = tokens / (self.draft + self.price(m + 2));
+                if r > rate {
+                    (best, rate) = (m + 1, r);
+                }
+            }
+            self.gain += 0.2 * (rate * one - self.gain);
+            if self.gain < 1.0 {
+                (self.rest, self.rest_len, self.gain) = (self.rest_len, (self.rest_len * 2).min(256), 1.0);
+            } else if self.gain > 1.1 {
+                self.rest_len = 16;
+            }
+            best
+        }
+
+        /// What became of the draft a token stood at.
+        fn met(&mut self, claim: f32, held: bool) {
+            let h = &mut self.holds[Self::bucket(claim)];
+            *h += 0.05 * (f32::from(held) - *h);
+            self.count[2] += u64::from(held);
+        }
+
+        fn round(&mut self, drafts: usize) {
+            self.count[0] += 1;
+            self.count[1] += drafts as u64;
+            if self.count[0] % 64 == 0 && std::env::var("CMF_DSV41_SPEC_STAT").is_ok() {
+                let [n, v, h] = self.count;
+                eprintln!(
+                    "dspark: {n} rounds, {:.2} drafts and {:.2} held a round; ms: draft {:.2}, calls of 1.. rows {:.2?}; holds by claim {:.2?}",
+                    v as f64 / n as f64,
+                    h as f64 / n as f64,
+                    self.draft,
+                    &self.call[1..7],
+                    self.holds
+                );
+            }
+        }
+    }
+
+    impl Seq {
+        pub fn clear(&mut self) {
+            // the times and the holds are the model's
+            *self = Self { spec: std::mem::take(&mut self.spec), ..Self::default() };
+        }
+
+        pub fn draft_counts(&self) -> [u64; 3] {
+            self.spec.count
+        }
+
+        /// The kept row of `id` at `start`, when the last call drafted it;
+        /// otherwise the call's drafts are done with.
+        fn drafted(&mut self, start: usize, id: Option<u32>) -> Option<usize> {
+            let a = self.ahead.as_mut()?;
+            let r = start.checked_sub(a.base).filter(|&r| r > 0 && r <= a.claim.len());
+            if let (Some(r), Some(id)) = (r, id) {
+                let hit = self.tokens.get(start) == Some(&id);
+                if r == a.held + 1 {
+                    self.spec.met(a.claim[r - 1], hit);
+                    a.held += usize::from(hit);
+                }
+                if hit {
+                    return Some(r);
+                }
+            }
+            self.ahead = None;
+            None
+        }
+
+        fn truncate(&mut self, n: usize) {
+            self.tokens.truncate(n);
+            self.live.truncate(n);
+            self.embeds.split_off(&n);
+        }
+    }
+
+    /// The table rows of every hash in bf16, `[rows][hashes x width]`: their
+    /// pages asked for together, then read.
+    fn lookup(e: &Dsv41Engram, hashes: &[usize], pool: Option<&Pool>) -> Vec<u16> {
+        let w = e.embed.cols;
+        e.embed.will_need(hashes);
+        let mut out = vec![0u16; hashes.len() * w];
+        let at = out.as_mut_ptr() as usize;
+        let one = |i: usize, buf: &mut [f32]| {
+            e.embed.row_into(hashes[i].min(e.embed.rows.saturating_sub(1)), buf);
+            // SAFETY: row i's own cells of `out`, which outlives the loop
+            let o = unsafe { std::slice::from_raw_parts_mut((at as *mut u16).add(i * w), w) };
+            for (o, v) in o.iter_mut().zip(buf.iter()) {
+                *o = (bf16_roundtrip(*v).to_bits() >> 16) as u16;
+            }
+        };
+        match pool.filter(|_| hashes.len() >= 256) {
+            Some(p) => {
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                p.run(&|_, _| {
+                    let mut buf = vec![0f32; w];
+                    loop {
+                        let i = next.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+                        if i >= hashes.len() {
+                            break;
+                        }
+                        for q in i..(i + 64).min(hashes.len()) {
+                            one(q, &mut buf);
+                        }
+                    }
+                });
+            }
+            None => {
+                let mut buf = vec![0f32; w];
+                for i in 0..hashes.len() {
+                    one(i, &mut buf);
+                }
+            }
+        }
+        out
+    }
+
+    /// Rows `from ..` of the sequence through the card.
+    #[allow(clippy::too_many_arguments)]
+    fn send(g: &Dsv41Globals, layers: &[Dsv41Layer], cfg: &Dsv41Cfg, st: &mut Dsv41State, from: usize, pool: Option<&Pool>, want: Want, logits: &mut Vec<f32>) -> Ran {
+        let Some(model) = layers.first().and_then(|l| l.wq_b.model_arc()) else { return Ran::No };
+        let n = st.card.tokens.len() - from;
+        let mut embeds = vec![0f32; n * cfg.dim];
+        let mut hashes: Vec<Vec<usize>> = vec![Vec::new(); cfg.engram_layers.len()];
+        if let Some(h) = &mut st.hash {
+            h.truncate(from);
+        }
+        for (r, e) in embeds.chunks_mut(cfg.dim).enumerate() {
+            let (id, live) = (st.card.tokens[from + r], st.card.live[from + r]);
+            match st.card.embeds.get(&(from + r)) {
+                Some(v) => e.copy_from_slice(v),
+                None => g.embed.row_f32((id as usize).min(g.embed.rows().saturating_sub(1)), e),
+            }
+            if let Some(h) = &mut st.hash {
+                for (all, row) in hashes.iter_mut().zip(h.push(id, live)) {
+                    all.extend(row);
+                }
+            }
+        }
+        let engram: Vec<Vec<u16>> = layers
+            .iter()
+            .enumerate()
+            .filter_map(|(li, l)| Some((l.engram.as_ref()?, cfg.engram_layers.iter().position(|&x| x == li)?)))
+            .map(|(e, ix)| lookup(e, &hashes[ix], pool))
+            .collect();
+        let flags: Vec<i32> = st.card.live[from..].iter().map(|&l| i32::from(!l)).collect();
+        let call = Call { embeds: &embeds, engram: &engram, flags: &flags, pos: from };
+        #[cfg(feature = "cuda")]
+        if on_cuda() {
+            return crate::gpu_cuda::dsv41_forward(st.gpu_kv_id, &model, g, layers, cfg, &call, want, logits);
+        }
+        dsv41_dev::forward(st.gpu_kv_id, &model, g, layers, cfg, &call, want, logits)
+    }
+
+    /// `ids` from `start` on the card: the last row's logits (`all`: every
+    /// row's) when `want`. False: the host goes on from `start`, its state
+    /// brought there when the card had held the sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward<'a>(
+        g: &Dsv41Globals,
+        layers: &[Dsv41Layer],
+        cfg: &Dsv41Cfg,
+        st: &mut Dsv41State,
+        ids: &[u32],
+        start: usize,
+        live: impl Fn(usize) -> bool,
+        embed: impl Fn(usize) -> Option<&'a [f32]>,
+        pool: Option<&Pool>,
+        want: bool,
+        all: bool,
+        logits: &mut Vec<f32>,
+    ) -> bool {
+        if trace() {
+            eprintln!(
+                "[dsv41-card] start {start} rows {} want {want} all {all} host {} on card {} selected {}",
+                ids.len(),
+                st.card.host,
+                st.card.tokens.len(),
+                selected()
+            );
+        }
+        if st.card.host || ids.is_empty() || st.moe_capture.is_some() || !selected() {
+            return false;
+        }
+        // a step back drops the tail; a gap was never on the card
+        if start > st.card.tokens.len() {
+            return false;
+        }
+        // a token on its own: drafted by the last call, or worth a round itself
+        let step = ids.len() == 1 && want && !all && live(0) && embed(0).is_none();
+        if let Some(r) = st.card.drafted(start, step.then(|| ids[0])) {
+            if row(st.gpu_kv_id, r, logits) {
+                st.pos = start;
+                return true;
+            }
+            st.card.ahead = None;
+        }
+        st.card.truncate(start);
+        for (i, &id) in ids.iter().enumerate() {
+            st.card.tokens.push(id);
+            st.card.live.push(live(i));
+            if let Some(e) = embed(i) {
+                st.card.embeds.insert(start + i, e.to_vec());
+            }
+        }
+        let mut claim = Vec::new();
+        if step && start > 0 && g.draft.is_some() && st.card.spec.wants() {
+            let t = Instant::now();
+            if let Some((drafts, mut p)) = draft(st.gpu_kv_id, g, cfg, ids[0], start) {
+                let k = st.card.spec.keep(&p, t.elapsed().as_secs_f32() * 1e3);
+                p.truncate(k);
+                st.card.tokens.extend_from_slice(&drafts[..k]);
+                st.card.live.resize(st.card.tokens.len(), true);
+                claim = p;
+            }
+        }
+        let kind = match (want, all) {
+            _ if !claim.is_empty() => Want::Keep,
+            (false, _) => Want::None,
+            (_, true) => Want::All,
+            _ => Want::Last,
+        };
+        let t = Instant::now();
+        let mut ran = send(g, layers, cfg, st, start, pool, kind, logits);
+        if kind == Want::Keep {
+            if ran == Ran::Yes && row(st.gpu_kv_id, 0, logits) {
+                st.card.spec.ran(claim.len() + 1, t.elapsed().as_secs_f32() * 1e3);
+                st.card.spec.round(claim.len());
+                st.card.ahead = Some(Ahead { base: start, claim, held: 0 });
+                st.pos = start;
+                return true;
+            }
+            st.card.truncate(start + 1);
+            if ran == Ran::Yes {
+                ran = Ran::Restart;
+            }
+        }
+        if ran == Ran::Restart && !all {
+            ran = send(g, layers, cfg, st, 0, pool, if want { Want::Last } else { Want::None }, logits);
+        } else if step && ran == Ran::Yes {
+            st.card.spec.ran(1, t.elapsed().as_secs_f32() * 1e3);
+        }
+        if ran == Ran::Yes {
+            st.pos = start + ids.len() - 1;
+            return true;
+        }
+        if trace() {
+            eprintln!("[dsv41-card] start {start}: {ran:?}, the host goes on");
+        }
+        // the host reads what the card had, then goes on itself
+        let seq = std::mem::take(&mut st.card);
+        st.clear();
+        st.card.host = true;
+        for p in 0..start {
+            forward_token_impl(g, layers, cfg, st, seq.tokens[p], p, seq.live[p], seq.embeds.get(&p).map(Vec::as_slice), pool, logits, false);
+        }
+        false
     }
 }
 
@@ -4561,6 +5223,7 @@ mod tests {
             head: q(rnd(cfg.vocab * d, 0.3), cfg.vocab, d),
             inv_freq_compress: vec![1.0, 0.01],
             inv_freq_window: vec![1.0, 0.01],
+            draft: None,
         };
         let mut layers = Vec::new();
         for _ in 0..n_layers {

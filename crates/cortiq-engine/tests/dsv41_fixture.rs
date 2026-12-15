@@ -301,3 +301,43 @@ fn moe_capture_early_stop_matches_full_forward() {
     }
     assert_ne!(full.x[1], full.x[2], "layers record their own inputs");
 }
+
+/// An Engram table rewritten as E2M1 nibbles under its E8M0 scales times 64
+/// (how the converter halves the 100 GB tables) reads back as each E4M3
+/// value rounded to E2M1 at that scale, saturating at 6.
+#[test]
+fn engram_fp4_table_reads_its_nibbles() {
+    cpu_only();
+    let mut fx = Fixture::build(RELEASE_COMPRESSED_VOCAB);
+    let levels = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let code = |v: f32| -> u8 {
+        let a = (v.abs() / 64.0).min(6.0);
+        let i = (0..8).min_by(|&x, &y| (levels[x] - a).abs().total_cmp(&(levels[y] - a).abs())).unwrap();
+        i as u8 | if v.is_sign_negative() && i > 0 { 8 } else { 0 }
+    };
+    let p = format!("model.layers.{ENGRAM_LAYER}");
+    let (fp8, sc) = (fx.engram_bytes.clone(), fx.engram_scales.clone());
+    for s in fx.specs.iter_mut() {
+        if s.name == format!("{p}.engram.embed.weight") {
+            s.data = fp8.chunks(2).map(|b| code(dsv41::fp8_e4m3(b[0])) | code(dsv41::fp8_e4m3(b[1])) << 4).collect();
+            s.shape = vec![ENGRAM_ROWS, ENGRAM_HEAD_DIM / 2];
+        } else if s.name == format!("{p}.engram.embed.scale") {
+            s.data = sc.iter().map(|&b| b + 6).collect();
+        }
+    }
+    let model = Arc::new(CmfModel::open(fx.write("engram-fp4")).unwrap());
+    let rows = dsv41::RawFp8Rows::from_model(&model, &format!("{p}.engram.embed.weight"), &format!("{p}.engram.embed.scale")).unwrap();
+    assert!(rows.fp4);
+    assert_eq!((rows.rows, rows.cols), (ENGRAM_ROWS, ENGRAM_HEAD_DIM));
+    let mut got = vec![0f32; ENGRAM_HEAD_DIM];
+    for r in 0..ENGRAM_ROWS {
+        rows.row_into(r, &mut got);
+        for (c, &g) in got.iter().enumerate() {
+            let i = r * ENGRAM_HEAD_DIM + c;
+            let v = dsv41::fp8_e4m3(fp8[i]);
+            let n = code(v);
+            let mag = levels[(n & 7) as usize] * 64.0 * dsv41::e8m0_scale(sc[i / 32]);
+            assert_eq!(g, if n & 8 != 0 { -mag } else { mag }, "row {r} col {c}");
+        }
+    }
+}

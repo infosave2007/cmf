@@ -4166,6 +4166,32 @@ pub fn dory_reset(id: u64) {
     hyb::dory::reset(id);
 }
 
+pub(crate) use hyb::dsv41::{draft as dsv41_draft, row as dsv41_row};
+use crate::dsv41::card_call::{Call as Dsv41Call, Ran as Dsv41Ran, Want as Dsv41Want};
+
+/// DeepSeek-V4.1's call on the card (`hyb::dsv41`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dsv41_forward(
+    id: u64,
+    model: &Arc<CmfModel>,
+    g: &crate::dsv41::Dsv41Globals,
+    layers: &[crate::dsv41::Dsv41Layer],
+    cfg: &crate::dsv41::Dsv41Cfg,
+    call: &Dsv41Call,
+    want: Dsv41Want,
+    logits: &mut Vec<f32>,
+) -> Dsv41Ran {
+    if !selected() {
+        return Dsv41Ran::No;
+    }
+    hyb::dsv41::forward(id, model, g, layers, cfg, call, want, logits)
+}
+
+/// Rows of a DeepSeek-V4.1 prompt call.
+pub fn dsv41_rows() -> usize {
+    hyb::dsv41::bmax()
+}
+
 /// Inkling-2-Mini's call on the card (`hyb::inkling`); `false` leaves the host to run it.
 #[allow(clippy::too_many_arguments)]
 pub fn inkling_forward(id: u64, g: &crate::inkling::Globals, layers: &[crate::inkling::Layer], cfg: &crate::inkling::Cfg, ids: &[u32], pos: usize, want: bool, all: bool, logits: &mut Vec<f32>) -> bool {

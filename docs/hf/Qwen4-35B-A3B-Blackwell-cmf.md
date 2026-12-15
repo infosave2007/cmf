@@ -50,7 +50,7 @@ For any other card, for a Mac or for a CPU take the files of
 ## Quick start
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --tag v0.9.45 cortiq-cli --features cuda
+cargo install cortiq-cli --features cuda
 hf download infosave/Qwen4-35B-A3B-Blackwell-cmf --include "*.cmf" "*.sha256" --local-dir .
 sha256sum -c qwen4-35b-a3b-nvfp4.cmf.sha256
 CMF_GPU=cuda cortiq run qwen4-35b-a3b-nvfp4.cmf --no-think --greedy --max-tokens 512 \
@@ -217,7 +217,7 @@ NVIDIA Blackwell. Эксперты лежат в NVFP4: этот 4-битный 
 ### Быстрый старт
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --tag v0.9.45 cortiq-cli --features cuda
+cargo install cortiq-cli --features cuda
 hf download infosave/Qwen4-35B-A3B-Blackwell-cmf --include "*.cmf" "*.sha256" --local-dir .
 sha256sum -c qwen4-35b-a3b-nvfp4.cmf.sha256
 CMF_GPU=cuda cortiq run qwen4-35b-a3b-nvfp4.cmf --no-think --greedy --max-tokens 512 \
@@ -340,7 +340,7 @@ MTP 头。运行于 `cortiq`，一个不依赖 Python 的 Rust 引擎。
 ### 快速开始
 
 ```bash
-cargo install --git https://github.com/infosave2007/cmf --tag v0.9.45 cortiq-cli --features cuda
+cargo install cortiq-cli --features cuda
 hf download infosave/Qwen4-35B-A3B-Blackwell-cmf --include "*.cmf" "*.sha256" --local-dir .
 sha256sum -c qwen4-35b-a3b-nvfp4.cmf.sha256
 CMF_GPU=cuda cortiq run qwen4-35b-a3b-nvfp4.cmf --no-think --greedy --max-tokens 512 \

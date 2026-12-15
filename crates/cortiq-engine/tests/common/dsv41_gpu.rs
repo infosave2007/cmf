@@ -40,6 +40,9 @@ pub fn select_wgpu() -> bool {
     // any backend or V4.1 code runs.
     unsafe {
         std::env::set_var("CMF_DSV41_PROF", "1");
+        // the stage-by-stage path is what these binaries check; the whole
+        // stack on the device has its own (`dsv41_fixture_dev.rs`)
+        std::env::set_var("CMF_DSV41_DEV", "0");
         // An adapter that reports no VRAM budget (Apple unified memory via
         // wgpu) sizes the V4.1 expert bank from u64::MAX: ~96 GiB of slots
         // on paper, ~18 s of device waits per token, and every MoE call

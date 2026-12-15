@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.46] — 2026-12-15
+
 ### Added
+- DeepSeek-V4.1-Flash on CUDA: every layer and the head on the card. What the card cannot hold of the routed experts
+  streams through slots of one expert each, a RAM tier of page-locked host memory and the file behind them. The
+  file's DSpark stages draft tokens when the card has room for them. Under `CMF_GPU=wgpu` (Vulkan) the same stack runs
+  as one device pipeline, drafts included. `CMF_DSV41_ROWS`, `CMF_DSV41_CTX`, `CMF_DSV41_SPEC`, `CMF_DSV41_PROF` and
+  `CMF_DSV41_CARD_TRACE` are in `docs/CUDA.md`.
+- DeepSeek-V4.1 Engram tables as E2M1 nibbles under their E8M0 scales: 104 GB instead of 203 for the two tables, a
+  row's cosine to the source 0.994. The loader tells the two layouts apart by the row width.
+- DeepSeek-V4.1 on a streaming card pins experts in the slots a call does not need, the hottest first by the routing
+  profile beside the file (`<file>.profile`, the layout of Qwen4's `CMF_QWEN_PROFILE`; `CMF_DSV41_PROFILE` names
+  another), and the RAM tier holds the next ones; without a profile every layer gets an even share. An RTX PRO 6000
+  runs the 128-expert cut at 60.7 tok/s instead of 11.5 and starts in 9 s instead of 1204; an A100 40 GB with 83 GB
+  RAM runs a 128-expert q2tp-v2 cut at 8.8 tok/s, 6.7 without the profile (`CMF_DSV41_PIN=0`: the slots a cache of
+  the last picks, as before). Such a card leaves the DSpark drafter out unless asked (`CMF_DSV41_SPEC=N`, or `auto`
+  for the count the timed rounds pick): with the 192-expert cut 63.7 tok/s without it, 52.8 with it.
+- `cortiq quantize-moe --calib` takes a `.u32` file of token ids as they are.
 - `cortiq serve`, the page `/test`: a test of the model on this computer. Writing speed on three texts, reading speed on
   texts of 1 000 to 64 000 tokens with a fact to find, ten tasks with known answers, the wait in everyday jobs; a picture
   of the result, a report to copy, the last ten runs.
@@ -18,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--allow-settings` lets other computers change them.
 - The chat takes text files, shows how much of the context the talk takes and saves it to a file.
 - `GET`/`POST /v1/cortiq/settings`, `POST /v1/cortiq/restart`.
+
+### Fixed
+- DeepSeek-V4.1-Flash-1214's chat encoding: a control token spelled inside a caller's text is ordinary text, as in
+  the 1214 reference; an assistant's own grounding marks and real images stay control tokens.
+- `moe-defrag` cuts DeepSeek-V4.1's routing bias for image rows (`expert_bias_vl`) together with the experts.
 
 ## [0.9.45] — 2026-12-14
 

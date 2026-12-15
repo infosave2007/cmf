@@ -209,6 +209,11 @@ pub(crate) fn calib_source_tokens(
         let (wins, _) = tdata_calib_windows(path, want, usize::MAX)?;
         return Ok(wins.into_iter().flatten().collect());
     }
+    if path.ends_with(".u32") {
+        // token ids as they are (u32, little-endian): a set rendered elsewhere
+        let raw = std::fs::read(path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+        return Ok(raw.chunks_exact(4).take(want).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+    }
     let mut budget = want.saturating_mul(8).max(4096);
     loop {
         let (text, exhausted) = read_calib_text_budget(path, budget)?;
