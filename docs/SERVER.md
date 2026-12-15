@@ -40,9 +40,36 @@ is kept for the next visit. The page loads nothing from other sites, so it works
 | page | what it shows |
 |---|---|
 | `/` | the speed of the answer and of reading the prompt, requests, memory of the card, the speed of the last 30 answers, the model's facts |
-| `/chat` | a conversation with the model: streamed, the reasoning apart from the answer, instructions, temperature and reply limit in Settings |
+| `/chat` | a conversation with the model: streamed, the reasoning apart from the answer, text files to ask about, how much of the context the talk takes, Save as a file |
+| `/test` | a test of the model on this computer: the speed of writing and of reading texts up to 64 000 tokens, ten tasks with known answers, the wait in everyday jobs; a picture to share and the history of the last ten runs |
+| `/settings` | the model, its instructions and sampling, the context window, the device and memory: see below |
 | `/api-monitor` | the last 200 requests: client, result, tokens, speed, time to the first token, errors |
 | `/connect` | the settings for an app with Copy buttons, a check of the connection, examples for curl, PowerShell, Python and JavaScript |
+
+## Settings
+
+Everything has a value of its own from the start: settings are only for what you want to be different. There are two ways
+to set the same things, and they work together.
+
+**On the page** `/settings`:
+
+- *Answers* apply to the next request without a restart: instructions, thinking, temperature, top-p, top-k, repetition
+  penalty, reply limit. They hold for every chat and app that does not send a value of its own.
+- *Engine* restarts the server with the new values and loads the model again: context window, answers at a time, device,
+  device memory, drafts, compact memory for long texts, processor threads, skill. The address and the process number
+  stay. If the model does not start with them, the values before come back, and the page says why.
+- *Model* starts another file of the same folder.
+
+The page shows the same start as a command line, with a Copy button. Values are kept for each model and come back with the
+next start: `~/.config/cortiq/serve.json`, on Windows `%APPDATA%\cortiq\serve.json`.
+
+**On the command line**, as before: flags and `CMF_*` variables. What is given there is stronger than what the page has
+saved, and the page shows it as fixed.
+
+| flag | what it does |
+|---|---|
+| `--no-saved` | starts without the values saved on the page |
+| `--allow-settings` | lets other computers of the network change the settings; without it only this computer can |
 
 ## Connecting an app
 
@@ -62,6 +89,9 @@ Set the app's reply limit (Max output tokens, `max_tokens`): a request without o
 | `GET /healthz` | 200 while the server is up |
 | `GET /v1/cortiq/overview` | what the overview page shows |
 | `GET /v1/cortiq/requests` | what the API monitor shows |
+| `GET /v1/cortiq/settings` | the settings, what can be chosen, the models of the folder |
+| `POST /v1/cortiq/settings` | new answer settings: `{"temperature": 0.3, "system": "..."}`; a missing field is the model's own value |
+| `POST /v1/cortiq/restart` | a start with `{"engine": {"context": 8192}}` or `{"model": "other.cmf"}` |
 | `GET /v1/cortiq/status` | the engine's state; waits for a running answer |
 
 An unknown address gets a 404 that names the likely one: a client whose base URL lacks `/v1` is told so.
@@ -71,7 +101,8 @@ The monitor keeps figures, never the texts of requests or answers. They live in 
 ## Who can reach it
 
 The default `--host` is `0.0.0.0`: every device of the network can open the page, the chat and the monitor, and the
-server checks no key. `--host 127.0.0.1` keeps it on this computer.
+server checks no key. `--host 127.0.0.1` keeps it on this computer. Settings are changed from this computer only, unless the
+server was started with `--allow-settings`.
 
 ## Other kinds of models
 

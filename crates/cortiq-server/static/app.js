@@ -1,6 +1,6 @@
 "use strict";
-// The page of `cortiq serve`: overview, chat, API monitor, connection
-// settings. No framework and no other host: the server may be offline.
+// The page of `cortiq serve`: overview, chat, API monitor, connection; the
+// model test and the settings are in test.js and settings.js. No framework and no other host: the server may be offline.
 
 const $ = (id) => document.getElementById(id);
 const store = (area, key, value) => {
@@ -75,8 +75,8 @@ function applyLang() {
 
 // ── Views ────────────────────────────────────────────────
 
-const VIEWS = { overview: "/", chat: "/chat", monitor: "/api-monitor", connect: "/connect" };
-const TITLES = { overview: "nav.overview", chat: "nav.chat", monitor: "nav.monitor", connect: "nav.connect" };
+const VIEWS = { overview: "/", chat: "/chat", test: "/test", tune: "/settings", monitor: "/api-monitor", connect: "/connect" };
+const TITLES = { overview: "nav.overview", chat: "nav.chat", test: "test.title", tune: "nav.tune", monitor: "nav.monitor", connect: "nav.connect" };
 let view = "overview";
 
 function viewOf(path) {
@@ -95,6 +95,7 @@ function show(next, push) {
   if (push) window.scrollTo(0, 0);
   drawn = {};
   render();
+  if (next === "tune") serverSettings.load();
   if (next === "chat") { toEnd(); $("input").focus({ preventScroll: true }); }
   poll();
 }
@@ -212,9 +213,9 @@ const isOpen = (r) => r.phase === "waiting" || r.phase === "writing";
 
 function renderTop() {
   const s = $("state");
-  const running = log ? log.running : 0;
-  s.className = "state " + (online === false ? "off" : running ? "busy" : online ? "ok" : "");
-  $("state-text").textContent =
+  const running = log ? log.running : 0, restarting = serverSettings.waiting();
+  s.className = "state " + (restarting ? "busy" : online === false ? "off" : running ? "busy" : online ? "ok" : "");
+  $("state-text").textContent = restarting ? t("state.restarting") :
     online === null ? t("state.connecting") : !online ? t("state.off") : running ? t("state.busy", { n: num(running) }) : t("state.ready");
   $("nav-running").hidden = !running;
   $("nav-running").textContent = running;
@@ -603,11 +604,72 @@ function drawChat() {
       el("button", { class: "btn idea", type: "button", onclick: () => ask(t(k)) }, t(k)));
     box.replaceChildren(el("div", { class: "start" }, el("h2", {}, t("chat.start")), el("p", { class: "muted" }, t("chat.startSub")), el("div", { class: "ideas" }, ...ideas)));
   } else {
-    box.replaceChildren(...chat.map((m) => (m.role === "user" ? el("div", { class: "msg user" }, m.content) : botNode(m, abort !== null && m === chat[chat.length - 1]))));
+    box.replaceChildren(...chat.map((m) => (m.role === "user" ? userNode(m) : botNode(m, abort !== null && m === chat[chat.length - 1]))));
   }
   $("send").hidden = abort !== null;
   $("stop").hidden = abort === null;
-  $("chat-new").disabled = !chat.length;
+  $("chat-new").disabled = $("chat-save").disabled = !chat.length;
+  drawFiles();
+  drawRoom();
+}
+
+/** A message with files shows their names; the model gets their text. */
+function userNode(m) {
+  return el("div", { class: "msg user" },
+    m.files && el("div", { class: "names" }, ...m.files.map((f) => el("span", { class: "tag" }, f))), m.shown ?? m.content);
+}
+
+// ── Files for the next message ───────────────────────────
+
+let files = [];        // {name, text}
+let fileTrouble = "";
+
+async function addFiles(list) {
+  fileTrouble = "";
+  for (const f of list) {
+    // A token is three characters or more; a longer file cannot fit.
+    const room = info ? info.connection.context_window * 4 : 1e6;
+    if (f.size > room * 2) { fileTrouble = t("chat.fileBig", { f: f.name }); continue; }
+    const text = await f.text();
+    if (text.includes("\u0000") || text.includes("\ufffd")) fileTrouble = t("chat.fileNotText", { f: f.name });
+    else if (text.length > room) fileTrouble = t("chat.fileBig", { f: f.name });
+    else files.push({ name: f.name, text });
+  }
+  drawFiles();
+  $("input").focus();
+}
+
+function drawFiles() {
+  $("files").hidden = !files.length && !fileTrouble;
+  $("files").replaceChildren(...files.map((f) => el("span", { class: "tag" }, f.name,
+    el("button", { type: "button", class: "link", "aria-label": `${t("chat.fileRemove")}: ${f.name}`, onclick: () => { files = files.filter((x) => x !== f); drawFiles(); } }, "×"))),
+    ...(fileTrouble ? [el("span", { class: "err" }, fileTrouble)] : []));
+}
+
+/** How much of the context the conversation takes: full, it loses its start. */
+function drawRoom() {
+  const last = chat.filter((m) => m.stats && m.stats.held).pop();
+  const all = info ? info.connection.context_window : 0;
+  $("room").hidden = !last || !all;
+  if ($("room").hidden) return;
+  const share = Math.min(1, last.stats.held / all);
+  $("room").classList.toggle("full", share > 0.8);
+  $("room-text").textContent = t(share > 0.8 ? "chat.roomFull" : "chat.room", { n: num(last.stats.held), all: num(all) });
+  $("room-bar").style.width = `${Math.max(1, share * 100)}%`;
+}
+
+function download(name, type, data) {
+  const a = el("a", { href: URL.createObjectURL(new Blob([data], { type })), download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+function exportChat() {
+  const who = { user: t("chat.you"), assistant: info ? info.model.id : "Cortiq" };
+  const text = chat.filter((m) => m.content).map((m) => `## ${who[m.role]}\n\n${m.content}`).join("\n\n");
+  download(`cortiq-chat-${new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-")}.md`, "text/markdown", text + "\n");
 }
 
 function saveChat() {
@@ -622,8 +684,13 @@ function again() {
 
 function ask(text) {
   text = text.trim();
-  if (!text || abort) return;
-  chat.push({ role: "user", content: text });
+  if ((!text && !files.length) || abort) return;
+  if (files.length) {
+    const held = files.map((f) => `File: ${f.name}\n\n${f.text}`).join("\n\n---\n\n");
+    chat.push({ role: "user", content: text ? `${held}\n\n---\n\n${text}` : held, shown: text, files: files.map((f) => f.name) });
+    files = [];
+  } else chat.push({ role: "user", content: text });
+  fileTrouble = "";
   $("input").value = "";
   fit();
   reply();
@@ -642,6 +709,33 @@ function requestBody() {
   const think = $("set-thinking").value;
   if (think) body.enable_thinking = think === "on";
   return body;
+}
+
+/** A streamed chat request: `each` gets every event of the answer. */
+async function streamChat(body, client, signal, each) {
+  const r = await fetch("/v1/chat/completions", {
+    method: "POST", signal, headers: { "Content-Type": "application/json", "x-cortiq-client": client }, body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const text = await r.text();
+    let why = text;
+    try { why = JSON.parse(text).error.message; } catch { /* not JSON */ }
+    throw new Error(why || `HTTP ${r.status}`);
+  }
+  poll();
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    rest += value;
+    const lines = rest.split("\n");
+    rest = lines.pop();
+    for (const l of lines) {
+      const data = l.startsWith("data:") ? l.slice(5).trim() : "";
+      if (data && data !== "[DONE]") each(JSON.parse(data));
+    }
+  }
 }
 
 async function reply() {
@@ -669,51 +763,27 @@ async function reply() {
   const t0 = performance.now();
   let first = 0, chunks = 0;
   try {
-    const r = await fetch("/v1/chat/completions", {
-      method: "POST", signal: abort.signal,
-      headers: { "Content-Type": "application/json", "x-cortiq-client": "Cortiq web chat" }, body: JSON.stringify(body),
-    });
-    if (!r.ok) {
-      const text = await r.text();
-      let why = text;
-      try { why = JSON.parse(text).error.message; } catch { /* not JSON */ }
-      throw new Error(why || `HTTP ${r.status}`);
-    }
-    poll();
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    let rest = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      rest += value;
-      const lines = rest.split("\n");
-      rest = lines.pop();
-      for (const l of lines) {
-        if (!l.startsWith("data:")) continue;
-        const data = l.slice(5).trim();
-        if (!data || data === "[DONE]") continue;
-        const j = JSON.parse(data);
-        const c = (j.choices || [])[0];
-        if (c) {
-          const d = c.delta || {};
-          if (d.content || d.reasoning_content) { if (!first) first = performance.now() - t0; chunks++; }
-          if (d.reasoning_content) m.reasoning += d.reasoning_content;
-          if (d.content) m.content += d.content;
-          // A model that always reasons does so when asked not to, and the
-          // server then sees an answer: the closing mark tells them apart.
-          const end = d.content ? m.content.indexOf("</think>") : -1;
-          if (end >= 0) {
-            m.reasoning += m.content.slice(0, end).replace("<think>", "");
-            m.content = m.content.slice(end + 8).trimStart();
-          }
-          if (c.finish_reason) m.stats.finish = c.finish_reason;
-          if (c.finish_reason === "error") m.error = t("chat.failed");
+    await streamChat(body, "Cortiq web chat", abort.signal, (j) => {
+      const c = (j.choices || [])[0];
+      if (c) {
+        const d = c.delta || {};
+        if (d.content || d.reasoning_content) { if (!first) first = performance.now() - t0; chunks++; }
+        if (d.reasoning_content) m.reasoning += d.reasoning_content;
+        if (d.content) m.content += d.content;
+        // A model that always reasons does so when asked not to, and the
+        // server then sees an answer: the closing mark tells them apart.
+        const end = d.content ? m.content.indexOf("</think>") : -1;
+        if (end >= 0) {
+          m.reasoning += m.content.slice(0, end).replace("<think>", "");
+          m.content = m.content.slice(end + 8).trimStart();
         }
-        if (j.usage) m.stats.tokens = j.usage.completion_tokens;
-        if (j.timings) m.stats.speed = j.timings.predicted_per_second;
+        if (c.finish_reason) m.stats.finish = c.finish_reason;
+        if (c.finish_reason === "error") m.error = t("chat.failed");
       }
+      if (j.usage) { m.stats.tokens = j.usage.completion_tokens; m.stats.held = j.usage.prompt_tokens + j.usage.completion_tokens; }
+      if (j.timings) m.stats.speed = j.timings.predicted_per_second;
       refresh();
-    }
+    });
   } catch (e) {
     if (e.name === "AbortError") { m.stopped = true; m.stats.tokens = m.stats.tokens || chunks; }
     // The browser's own words for a broken connection say nothing to a person.
@@ -742,10 +812,13 @@ function render() {
   renderTop();
   if (!info || !log) return;
   $("chat-model").textContent = info.model.id;
-  if (!$("set-max").placeholder) $("set-max").placeholder = info.connection.max_output_tokens;
+  $("set-max").placeholder = info.connection.max_output_tokens;
+  drawRoom();
   if (view === "overview") renderOverview();
   if (view === "monitor") renderMonitor();
   if (view === "connect") renderConnect();
+  if (view === "test") modelTest.render();
+  if (view === "tune") serverSettings.render();
 }
 
 function setTheme(next) {
@@ -775,6 +848,9 @@ function wire() {
   $("copy-all").addEventListener("click", (e) => info && copy(settings().map((s) => `${s.key}: ${s.value}`).join("\n"), e.currentTarget));
   $("check").addEventListener("click", () => info && check());
 
+  modelTest.wire();
+  serverSettings.wire();
+
   for (const id of ["set-system", "set-thinking", "set-temperature", "set-max"]) {
     $(id).value = keep(id) || "";
     $(id).addEventListener("change", (e) => keep(id, e.target.value || null));
@@ -799,6 +875,11 @@ function wire() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(e.target.value); }
   });
   $("stop").addEventListener("click", () => abort && abort.abort());
+  $("chat-save").addEventListener("click", exportChat);
+  $("attach").addEventListener("click", () => $("file").click());
+  $("file").addEventListener("change", (e) => { addFiles([...e.target.files]); e.target.value = ""; });
+  $("chat").addEventListener("dragover", (e) => e.preventDefault());
+  $("chat").addEventListener("drop", (e) => { e.preventDefault(); addFiles([...e.dataTransfer.files]); });
   window.addEventListener("pagehide", () => abort && abort.abort());
 }
 
