@@ -82,7 +82,7 @@ prompt eval time =    8334.96 ms / 20283 tokens (    0.41 ms per token,  2433.49
 
 Qwen3.5 系列的混合模型（`qwen3_5`：GDN 混合器与带门和 Q/K 归一化的全局注意力，稠密 FFN，一个 MTP
 块；Qwen3.8-27B）走后端的第二条分支，草稿及其验证也都在显卡上，见[混合模型](#qwen35-系列混合模型)。
-Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`）。Nemotron Labs Dory（`dory`，循环的 nGPT）连同 turbo 文件运行在混合分支的内核上，见 [Dory](#dory循环的-ngpt)。其余的（其他 MoE、夹层归一化、这些之外的
+Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`），DeepSeek-V4.1-Flash 也是（`gpu_cuda/hyb/dsv41.rs`，见 [DeepSeek-V4.1-Flash](#显存小于文件的显卡上的-deepseek-v41-flash)）。Nemotron Labs Dory（`dory`，循环的 nGPT）连同 turbo 文件运行在混合分支的内核上，见 [Dory](#dory循环的-ngpt)。其余的（其他 MoE、夹层归一化、这些之外的
 输出门）在改动任何状态之前被拒绝，模型走 CPU 路径；`CMF_CUDA_DEBUG=1` 打印原因。
 
 ## 工作方式
@@ -699,6 +699,15 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_QWEN_DFLASH_KEEP=P` | DFlash 一轮只保留成立概率不低于该值的草稿。默认 0.4 |
 | `CMF_DFLASH=0`、`CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B 不使用旁边的 DFlash 文件；由 MTP 头起草 |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
+| `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |
+| `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |
+| `CMF_DSV41_SPEC=N` | 固定 DeepSeek-V4.1 每次调用 N 个草稿；0：不加载草稿器。不设：取每毫秒落地 token 最多的数量（`CMF_DSV41_SPEC_STAT=1` 打印各轮） |
+| `CMF_DSV41_STREAM=1` | 即使全部能放进显卡，DeepSeek-V4.1 的路由专家也走槽位 |
+| `CMF_DSV41_PDL=0\|1` | DeepSeek-V4.1 的 programmatic dependent launch。默认从 compute capability 9.0 起开启 |
+| `CMF_DSV41_PROF=1` | DeepSeek-V4.1 在显卡上各阶段的计时，以及专家的命中和加载 |
+| `CMF_DSV41_CARD_TRACE=1` | DeepSeek-V4.1 每次调用向显卡要什么，以及调用为何转到主机 |
+| `CMF_DSV41_DEV=0` | `CMF_GPU=wgpu` 下的 DeepSeek-V4.1 不用设备流水线：像以前一样逐层运行 |
+| `CMF_HYB_RAM_TIER=0` | 不设锁页专家的 RAM 层：显卡上没有的从页缓存读取 |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | 提示的精度，见上 |
 | `CMF_CUDA_BATCH=N` | 每块的提示行数，默认 1024 |
 | `CMF_GPU_VRAM_MB=N` | 权重预算，代替显卡内存减 2 GB |
@@ -737,8 +746,8 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 
 ## 限制
 
-- 覆盖四类架构：Spark 类稠密堆栈（在 A40 上测量）、Qwen3.5 系列混合模型和 Dory（在 RTX 3090 上测量）以及
-  Fast Code 堆栈。Dory 的 q8_2f 文件走 CPU。其他 MoE 和 Gemma 类堆栈在 `CMF_GPU=cuda` 下走 CPU，而不是 wgpu。
+- 覆盖五类架构：Spark 类稠密堆栈（在 A40 上测量）、Qwen3.5 系列混合模型和 Dory（在 RTX 3090 上测量）、
+  Fast Code 堆栈以及 DeepSeek-V4.1-Flash（在 A100 上测量）。Dory 的 q8_2f 文件走 CPU。其他 MoE 和 Gemma 类堆栈在 `CMF_GPU=cuda` 下走 CPU，而不是 wgpu。
 - 稠密分支整段读取 turbo 提示：封口之前它的 K/V 行都在显卡上（64 000 词元时 8.2 GB，wgpu 路径为
   4.5 GB）。混合分支和 Dory 读提示都不超出封口时的内存。已封口对话的新一轮会把对话重新读一遍，wgpu
   路径也是如此。

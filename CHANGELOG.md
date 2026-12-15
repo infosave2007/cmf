@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- DeepSeek-V4.1-Flash on CUDA: every layer and the head on the card. What the card cannot hold of the routed experts
+  streams through slots of one expert each, a RAM tier of page-locked host memory and the file behind them. The
+  file's DSpark stages draft tokens when the card has room for them. Under `CMF_GPU=wgpu` (Vulkan) the same stack runs
+  as one device pipeline, drafts included. `CMF_DSV41_ROWS`, `CMF_DSV41_CTX`, `CMF_DSV41_SPEC`, `CMF_DSV41_PROF` and
+  `CMF_DSV41_CARD_TRACE` are in `docs/CUDA.md`.
+- DeepSeek-V4.1 Engram tables as E2M1 nibbles under their E8M0 scales: 104 GB instead of 203 for the two tables, a
+  row's cosine to the source 0.994. The loader tells the two layouts apart by the row width.
+- `cortiq quantize-moe --calib` takes a `.u32` file of token ids as they are.
+
+### Fixed
+- DeepSeek-V4.1-Flash-1214's chat encoding: a control token spelled inside a caller's text is ordinary text, as in
+  the 1214 reference; an assistant's own grounding marks and real images stay control tokens.
+- `moe-defrag` cuts DeepSeek-V4.1's routing bias for image rows (`expert_bias_vl`) together with the experts.
+
 ## [0.9.45] — 2026-12-14
 
 ### Added

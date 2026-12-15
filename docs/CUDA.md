@@ -92,7 +92,8 @@ and 40 on the same machine. Its 400-request ARC/MMLU/HellaSwag pilot scores in 6
 Hybrids of the Qwen3.5 family (`qwen3_5`: GDN mixers and gated full attention with Q/K norms, dense FFNs,
 an MTP block; Qwen3.8-27B) run on a second arm of the backend with drafts and their verify on the card,
 see [Hybrids](#hybrids-the-qwen35-family). The Fast Code stack (`qwen4_exp`) has its own path
-(`gpu_cuda/qwen4.rs`). Nemotron Labs Dory (`dory`, a looped nGPT) runs on the hybrid arm's kernels, its
+(`gpu_cuda/qwen4.rs`), and so does DeepSeek-V4.1-Flash (`gpu_cuda/hyb/dsv41.rs`, see
+[DeepSeek-V4.1-Flash](#deepseek-v41-flash-on-a-card-smaller-than-the-file)). Nemotron Labs Dory (`dory`, a looped nGPT) runs on the hybrid arm's kernels, its
 turbo files included, see [Dory](#dory-the-looped-ngpt). Anything else (other MoE stacks, sandwich norms, output gates other than these) is
 declined before any state changes, and the model runs on the CPU path; `CMF_CUDA_DEBUG=1` prints the
 reason.
@@ -824,6 +825,15 @@ from the disk.
 | `CMF_QWEN_DFLASH_KEEP=P` | a DFlash round keeps the drafts likely to stand with at least this chance. Default 0.4 |
 | `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B without the DFlash file that lies beside it; the MTP head drafts instead |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` and the perplexity path score a Fast Code stack one decode step at a time instead of in prompt chunks on the card |
+| `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 prompt rows a call: 512 by default on CUDA (at most 1024), 64 on wgpu (at most 256) |
+| `CMF_DSV41_CTX=N` | positions DeepSeek-V4.1's caches on the card are sized for, else `CMF_MAX_SEQ`, 32 768 by default |
+| `CMF_DSV41_SPEC=N` | DeepSeek-V4.1 drafts a call pinned to N; 0: the drafter is not loaded. Unset: the count that lands the most tokens a millisecond (`CMF_DSV41_SPEC_STAT=1` prints the rounds) |
+| `CMF_DSV41_STREAM=1` | DeepSeek-V4.1's routed experts through slots even when all of them fit the card |
+| `CMF_DSV41_PDL=0\|1` | programmatic dependent launch for DeepSeek-V4.1. Default: on from compute capability 9.0 |
+| `CMF_DSV41_PROF=1` | DeepSeek-V4.1's stage timers on the card, and its experts' hits and loads |
+| `CMF_DSV41_CARD_TRACE=1` | what each DeepSeek-V4.1 call asks of the card, and why a call goes to the host |
+| `CMF_DSV41_DEV=0` | DeepSeek-V4.1 under `CMF_GPU=wgpu` without the device pipeline: its layers one by one, as before |
+| `CMF_HYB_RAM_TIER=0` | no RAM tier of page-locked experts: what the card does not hold comes from the page cache |
 | `CMF_CUDA_PREC=fast\|tf32\|exact` | the prompt's precision, see above |
 | `CMF_CUDA_BATCH=N` | prompt rows per chunk, 1024 by default |
 | `CMF_GPU_VRAM_MB=N` | the weight budget instead of the card's memory less 2 GB |
@@ -865,8 +875,8 @@ from the disk.
 
 ## Limits
 
-- Four architecture classes are covered: dense Spark-class stacks (measured on an A40), Qwen3.5-family
-  hybrids and Dory (measured on an RTX 3090), and the Fast Code stack. Dory's q8_2f file runs on the CPU. Other MoE stacks and Gemma-style stacks run on
+- Five architecture classes are covered: dense Spark-class stacks (measured on an A40), Qwen3.5-family
+  hybrids and Dory (measured on an RTX 3090), the Fast Code stack, and DeepSeek-V4.1-Flash (measured on an A100). Dory's q8_2f file runs on the CPU. Other MoE stacks and Gemma-style stacks run on
   the CPU under `CMF_GPU=cuda`, not on wgpu.
 - The dense arm reads a turbo prompt whole: its K/V rows stay on the card until the seal (8.2 GB at 64 000
   tokens, 4.5 GB on the wgpu path). The hybrid arm's and Dory's prompts stay within the seal's memory. A new
