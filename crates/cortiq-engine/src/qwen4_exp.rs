@@ -3353,7 +3353,9 @@ fn shifted_token(history: &[u32], current: u32, shift: usize, eos: u32) -> u32 {
 /// tokens alone, and each is three pages of its own in a table the page cache does not hold.
 fn ple_ahead(layers: &[Layer], cfg: &Cfg, history: &[u32], ids: &[u32]) {
     let Some(ahead) = layers.first().and_then(|l| l.ahead.as_ref()) else { return };
-    let mut hist = history.to_vec();
+    let tail = &history[history.len().saturating_sub(cfg.ngram_size)..];
+    let mut hist: Vec<u32> = Vec::with_capacity(tail.len() + ids.len());
+    hist.extend_from_slice(tail);
     let mut spans = Vec::new();
     for &id in ids {
         for w in layers.iter().filter_map(|l| l.ple.as_ref()) {
@@ -3394,12 +3396,12 @@ fn ple_row(w: &PleWeights, id: i64, dst: &mut [f32]) {
     w.shards[shard].row_f32(local, dst);
 }
 
-/// The table rows a token's n-gram heads read, in head order.
-fn ple_row_ids(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32) -> Vec<i64> {
-    let shifted: Vec<i64> = (0..cfg.ngram_size)
-        .map(|s| shifted_token(history, token, s, cfg.eos) as i64)
-        .collect();
-    let mut ids = Vec::with_capacity((cfg.ngram_size - 1) * cfg.heads_per_ngram);
+/// Write a token's n-gram head row ids into caller-provided `shifted` (`ngram_size`) and `out` slices.
+fn ple_row_ids_into(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32, shifted: &mut [i64], out: &mut [i64]) {
+    for (s, dst) in shifted[..cfg.ngram_size].iter_mut().enumerate() {
+        *dst = shifted_token(history, token, s, cfg.eos) as i64;
+    }
+    let mut k = 0;
     for ngram in 2..=cfg.ngram_size {
         let mut mixed = shifted[0].wrapping_mul(w.multipliers[0]);
         for p in 1..ngram {
@@ -3407,9 +3409,18 @@ fn ple_row_ids(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32) -> Vec<i6
         }
         let h0 = (ngram - 2) * cfg.heads_per_ngram;
         for hi in h0..h0 + cfg.heads_per_ngram {
-            ids.push(mixed.rem_euclid(w.vocab_sizes[hi]) + w.offsets[hi]);
+            out[k] = mixed.rem_euclid(w.vocab_sizes[hi]) + w.offsets[hi];
+            k += 1;
         }
     }
+}
+
+/// The table rows a token's n-gram heads read, in head order.
+fn ple_row_ids(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32) -> Vec<i64> {
+    let n_heads = cfg.ngram_size.saturating_sub(1) * cfg.heads_per_ngram;
+    let mut shifted = vec![0i64; cfg.ngram_size];
+    let mut ids = vec![0i64; n_heads];
+    ple_row_ids_into(w, cfg, history, token, &mut shifted, &mut ids);
     ids
 }
 
@@ -3656,13 +3667,15 @@ fn ple_prefetch_min(layers: &[Layer], cfg: &Cfg, history: &[u32], ids: &[u32], m
         let t0 = std::time::Instant::now();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut model = None;
-        let mut hist: Vec<u32> = history.to_vec();
+        let tail = &history[history.len().saturating_sub(cfg.ngram_size)..];
+        let mut hist: Vec<u32> = Vec::with_capacity(tail.len() + ids.len());
+        hist.extend_from_slice(tail);
         for l in layers {
             let Some(pw) = l.ple.as_ref() else { continue };
             if model.is_none() {
                 model = pw.shards.first().and_then(|s| s.model_arc());
             }
-            hist.truncate(history.len());
+            hist.truncate(tail.len());
             for &id in ids {
                 for r in ple_row_ids(pw, cfg, &hist, id) {
                     let global = r as usize;
@@ -3751,6 +3764,18 @@ fn ple_frame_rows(
     ple_rows_of(layers, cfg, history, ids, pool, None)
 }
 
+#[inline]
+fn ple_host_pinned() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        crate::gpu_cuda::qwen4::PLE_HOST_PINNED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
+}
+
 /// `ple_frame_rows`, for layer `only` alone when given (the others empty).
 fn ple_rows_of(
     layers: &[Layer],
@@ -3761,48 +3786,54 @@ fn ple_rows_of(
     only: Option<usize>,
 ) -> Vec<Vec<Vec<f32>>> {
     let mut out: Vec<Vec<Vec<f32>>> = Vec::with_capacity(layers.len());
-    // (layer, token, head, row id), and the destination of each row
-    let mut jobs: Vec<(usize, usize, usize, i64)> = Vec::new();
-    let mut hist: Vec<u32> = history.to_vec();
+    let tail = &history[history.len().saturating_sub(cfg.ngram_size)..];
+    let tail_len = tail.len();
+    let mut hist: Vec<u32> = Vec::with_capacity(tail_len + ids.len());
+    hist.extend_from_slice(tail);
+    hist.extend_from_slice(ids);
+    let n_heads = cfg.ngram_size.saturating_sub(1) * cfg.heads_per_ngram;
+    let use_pool = pool.filter(|_| ids.len() > 1 && !(ids.len() <= 8 && ple_host_pinned()));
     for (li, l) in layers.iter().enumerate() {
         let Some(pw) = l.ple.as_ref().filter(|_| only.is_none_or(|o| o == li)) else {
             out.push(Vec::new());
             continue;
         };
-        hist.truncate(history.len());
-        let mut rows = Vec::with_capacity(ids.len());
-        for (t, &id) in ids.iter().enumerate() {
-            let rid = ple_row_ids(pw, cfg, &hist, id);
-            rows.push(vec![0.0f32; rid.len() * pw.row_dim]);
-            jobs.extend(rid.into_iter().enumerate().map(|(h, r)| (li, t, h, r)));
-            hist.push(id);
+        let row_len = n_heads * pw.row_dim;
+        let mut rows: Vec<Vec<f32>> = vec![Vec::new(); ids.len()];
+        let base = rows.as_mut_ptr() as usize;
+        let hist_ref = &hist;
+        let work = |s: usize, e: usize| {
+            let mut shifted_stack = [0i64; 16];
+            let mut rid_stack = [0i64; 32];
+            let mut shifted_heap = Vec::new();
+            let mut rid_heap = Vec::new();
+            let shifted: &mut [i64] = if cfg.ngram_size <= shifted_stack.len() {
+                &mut shifted_stack[..cfg.ngram_size]
+            } else {
+                shifted_heap.resize(cfg.ngram_size, 0);
+                &mut shifted_heap
+            };
+            let rid: &mut [i64] = if n_heads <= rid_stack.len() {
+                &mut rid_stack[..n_heads]
+            } else {
+                rid_heap.resize(n_heads, 0);
+                &mut rid_heap
+            };
+            for t in s..e {
+                ple_row_ids_into(pw, cfg, &hist_ref[..tail_len + t], ids[t], shifted, rid);
+                let mut row = vec![0.0f32; row_len];
+                for (h, &id) in rid.iter().enumerate() {
+                    ple_row(pw, id, &mut row[h * pw.row_dim..(h + 1) * pw.row_dim]);
+                }
+                // SAFETY: workers receive disjoint `[s, e)` ranges over `rows` and join before `rows` is read.
+                unsafe { *(base as *mut Vec<f32>).add(t) = row };
+            }
+        };
+        match use_pool {
+            Some(p) if !ids.is_empty() => p.run_rows(ids.len(), &work),
+            _ => work(0, ids.len()),
         }
         out.push(rows);
-    }
-    // the tables alone: a layer also holds host-side caches that are not Sync
-    let tables: Vec<Option<&PleWeights>> = layers.iter().map(|l| l.ple.as_ref()).collect();
-    let dst: Vec<crate::pool::SendMut> = jobs
-        .iter()
-        .map(|&(li, t, h, _)| {
-            let dim = tables[li].map_or(0, |w| w.row_dim);
-            crate::pool::SendMut::new(out[li][t][h * dim..].as_mut_ptr())
-        })
-        .collect();
-    let read = |s: usize, e: usize| {
-        for j in s..e {
-            let (li, _, _, id) = jobs[j];
-            let Some(w) = tables[li] else {
-                continue;
-            };
-            // SAFETY: every job owns a distinct `row_dim` slice of `out`,
-            // which outlives the dispatch.
-            let row = unsafe { std::slice::from_raw_parts_mut(dst[j].at(0), w.row_dim) };
-            ple_row(w, id, row);
-        }
-    };
-    match pool {
-        Some(p) if jobs.len() > 1 => p.run_rows(jobs.len(), &read),
-        _ => read(0, jobs.len()),
     }
     out
 }
@@ -5178,6 +5209,12 @@ fn vk_draft_keep(shallow: bool) -> f32 {
     })
 }
 
+#[cfg(feature = "cuda")]
+fn fast_settle_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_FAST_SETTLE").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// One speculation round on the CUDA card: the copy cursor drafts, the card
 /// verifies the window (or a frame of up to 255 drafts with
 /// `CMF_QWEN_COPY_FRAME`) in one pass and keeps the rows that stand.
@@ -5198,7 +5235,11 @@ fn cuda_spec_round(
     if state.cuda_off || next_pos == 0 || all_ids.len() != next_pos + 1 || state.pos != next_pos || state.token_history.len() != next_pos {
         return None;
     }
-    let sc = cuda_copy_cfg();
+    let sc = if std::env::var_os("CMF_QWEN_SUFFIX").is_none() && state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0) {
+        None
+    } else {
+        cuda_copy_cfg()
+    };
     let tape = match state.cuda.as_ref() {
         Some(d) if d.pos == next_pos => d.tape(),
         _ => return None,
@@ -5298,7 +5339,10 @@ fn cuda_spec_round(
     }
     ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ids: Vec<u32> = std::iter::once(all_ids[next_pos]).chain(drafts.iter().copied()).collect();
-    if !std::env::var_os("CMF_QWEN_NO_PLE").is_some() && std::env::var("CMF_QWEN_WINDOW_PREFETCH").map(|v| v.trim() != "0").unwrap_or(true) {
+    if !std::env::var_os("CMF_QWEN_NO_PLE").is_some()
+        && !ple_host_pinned()
+        && std::env::var("CMF_QWEN_WINDOW_PREFETCH").map(|v| v.trim() != "0").unwrap_or(true)
+    {
         // the window's n-gram rows are known now: their pages are asked for before the pass needs them
         ple_prefetch_min(layers, cfg, &state.token_history, &ids, 1);
     }
@@ -5348,11 +5392,19 @@ fn cuda_spec_round(
             while a < k && row_ids[a] == drafts[a] && !is_stop(drafts[a]) {
                 a += 1;
             }
+            if fast_settle_on() && !is_stop(row_ids[a]) {
+                bonus = Some(row_ids[a]);
+            }
         }
-        let settled = dev.settle(a + 1, &mut logits)?;
+        let settled = if bonus.is_some() && pick.is_none() {
+            dev.settle_fast(a + 1)?
+        } else {
+            dev.settle(a + 1, &mut logits)?
+        };
         let t_settle = t_settle.elapsed();
         if !settled {
             // too long a window to settle in part: the rows that stand run again
+            bonus = None;
             let part: Vec<Vec<Vec<f32>>> = if no_ple { Vec::new() } else { ple_frame_rows(layers, cfg, &state.token_history, &ids[..a + 1], pool) };
             dev.forward(layers, &emb[..(a + 1) * h], &part, next_pos, Some(&mut logits))?;
         }
@@ -5512,6 +5564,8 @@ pub fn prefill_chunk() -> usize {
                 14..=19 => 2048,
                 _ => 1024,
             }
+        } else if crate::gpu_cuda::qwen4::layer_major_prompt_on() {
+            2048
         } else {
             1024
         };
@@ -5573,8 +5627,13 @@ pub fn prefill_chunk() -> usize {
 /// The caller looks at its cancel flag between calls.
 pub fn prefill_call() -> usize {
     #[cfg(feature = "cuda")]
-    if crate::gpu_cuda::selected() && crate::gpu_cuda::qwen4::pipe_on() && crate::gpu_cuda::spread_ords().0.len() > 1 {
-        return prefill_chunk().saturating_mul(16);
+    if crate::gpu_cuda::selected() {
+        if crate::gpu_cuda::qwen4::pipe_on() && crate::gpu_cuda::spread_ords().0.len() > 1 {
+            return prefill_chunk().saturating_mul(16);
+        }
+        if crate::gpu_cuda::qwen4::layer_major_prompt_on() {
+            return prefill_chunk().max(32768);
+        }
     }
     prefill_chunk()
 }
@@ -5751,6 +5810,28 @@ impl Scored<'_> {
     }
 }
 
+#[cfg(feature = "cuda")]
+fn fill_embed_rows(embed: &QTensor, ids: &[u32], emb: &mut [f32], h: usize, pool: Option<&Pool>) {
+    let rows = embed.rows();
+    let do_range = |start: usize, end: usize, dst: &mut [f32]| {
+        for (row, &id) in dst.chunks_mut(h).zip(&ids[start..end]) {
+            if (id as usize) < rows {
+                embed.row_f32(id as usize, row);
+            }
+        }
+    };
+    if ids.len() >= 128 && let Some(pool) = pool {
+        let base = emb.as_mut_ptr() as usize;
+        // SAFETY: `pool.run_rows` hands disjoint `[start, end)` ranges across threads and joins before return.
+        pool.run_rows(ids.len(), &|start, end| {
+            let dst = unsafe { std::slice::from_raw_parts_mut((base as *mut f32).add(start * h), (end - start) * h) };
+            do_range(start, end, dst);
+        });
+    } else {
+        do_range(0, ids.len(), emb);
+    }
+}
+
 /// `cuda_run` without the teacher dump's ids. A scored walk (`score`) brings no logits back.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
@@ -5771,11 +5852,23 @@ fn cuda_run_chunks(
     let no_ple = std::env::var_os("CMF_QWEN_NO_PLE").is_some();
     let prof = std::env::var_os("CMF_QWEN_PROF").is_some();
     // a prompt's n-gram rows leave the disk while the first chunk runs
-    if !no_ple && ids.len() >= 64 {
+    if !no_ple && !ple_host_pinned() && ids.len() >= 64 {
         ple_prefetch(layers, cfg, history, ids);
     }
     // the history of a later chunk also holds the chunks before it
     let mut grown: Vec<u32> = Vec::new();
+    if score.is_none() && dev.can_layer_major(ids.len()) {
+        let t0 = std::time::Instant::now();
+        let mut emb = vec![0.0f32; ids.len() * h];
+        fill_embed_rows(&globals.embed, ids, &mut emb, h, pool);
+        let ple = if no_ple { Vec::new() } else { ple_frame_rows(layers, cfg, history, ids, pool) };
+        if prof {
+            eprintln!("qwen4 cuda: host rows of {} tokens {:.1} ms", ids.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
+        if dev.forward_layer_major(layers, &emb, &ple, pos0, logits.as_deref_mut())? {
+            return Ok(());
+        }
+    }
     // several chunks over several cards: a pipeline, every card on a chunk of its own (`Dev::forward_parts`),
     // this thread making a chunk's host rows while the cards run the ones before. Not for a scored walk: the
     // pipeline brings back the last chunk's logits alone, and every chunk of a score brings its rows' results,
@@ -5799,11 +5892,7 @@ fn cuda_run_chunks(
             let part = &ids[off..end];
             let t0 = std::time::Instant::now();
             let mut emb = vec![0.0f32; part.len() * h];
-            for (row, &id) in emb.chunks_mut(h).zip(part) {
-                if (id as usize) < globals.embed.rows() {
-                    globals.embed.row_f32(id as usize, row);
-                }
-            }
+            fill_embed_rows(&globals.embed, part, &mut emb, h, pool);
             let ple = if no_ple {
                 Vec::new()
             } else if off == 0 {
@@ -5830,11 +5919,7 @@ fn cuda_run_chunks(
         let part = &ids[off..end];
         let t0 = std::time::Instant::now();
         let mut emb = vec![0.0f32; part.len() * h];
-        for (row, &id) in emb.chunks_mut(h).zip(part) {
-            if (id as usize) < globals.embed.rows() {
-                globals.embed.row_f32(id as usize, row);
-            }
-        }
+        fill_embed_rows(&globals.embed, part, &mut emb, h, pool);
         // a decode step or a window asks for a layer's rows when the pass gets there
         let lazy = !no_ple && part.len() <= 8 && off == 0;
         let ple = if no_ple || lazy {

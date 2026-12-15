@@ -279,9 +279,224 @@ extern "C" __global__ void __launch_bounds__(256) q4_qsa_uatt(
     }
 }
 
+// Fused small-window QSA decode (n <= 8, groups <= 8, hd <= 256, hd % 32 == 0, kv % 4 == 0).
+// Grid (n * kvh, ks), 256 threads (8 warps, warp g handles query head g < groups).
+extern "C" __global__ void q4_qsa_dec_part(const float* __restrict__ qq, const float* __restrict__ keys,
+                                           const float* __restrict__ vals, const u32* __restrict__ maskb,
+                                           float* __restrict__ qo, float* __restrict__ part_ml,
+                                           float* __restrict__ part_o, int n, int kvh, int groups, int hd, int kv,
+                                           int pos0, int mask_p0, int mwords, int keep, int cr, float scale, int ks)
+{ PDL_PRO();
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int kh = blockIdx.x / n, t = blockIdx.x - kh * n, slice = blockIdx.y;
+    const int p = pos0 + t, npos = p + 1;
+    const int kper = (npos + ks - 1) / ks;
+    const int j0 = slice * kper, j1 = min(j0 + kper, npos);
+    const int d0 = 4 * lane, d1 = 128 + 4 * lane;
+    const int hd4 = hd >> 2, kv4 = kv >> 2, kh_off4 = (kh * hd) >> 2;
+    const u64 q_head = ((u64)kh * n + t) * groups + warp;
+    const bool act = warp < groups;
+    float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), q1 = q0;
+    if (act) {
+        const float* qp = qq + q_head * hd;
+        if (d0 < hd) q0 = ((const float4*)qp)[lane];
+        if (d1 < hd) q1 = ((const float4*)(qp + 128))[lane];
+    }
+    const int complete = npos / cr;
+    const bool idx = complete > keep;
+    const int tail = complete * cr;
+    const u32* mrow = idx ? maskb + (u64)(p - mask_p0) * mwords : (const u32*)0;
+    extern __shared__ float smem[];
+    float* sk = smem;
+    float* sv = sk + 16 * hd;
+    float m = -1e30f, lsum = 0.0f;
+    float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), o1 = o0;
+    for (int jb = j0; jb < j1; jb += 16) {
+        const int nb = min(16, j1 - jb);
+        u32 vis_bits = 0u;
+        for (int b = 0; b < nb; b++) {
+            const int j = jb + b;
+            bool vis = true;
+            if (idx && j < tail) { const int blk = j / cr; vis = (mrow[blk >> 5] >> (blk & 31)) & 1u; }
+            if (vis) vis_bits |= 1u << b;
+        }
+        if (!vis_bits) continue;
+        for (int i = tid; i < nb * hd4; i += 256) {
+            const int b = i / hd4, d4 = i - b * hd4;
+            if ((vis_bits >> b) & 1u) {
+                const u64 src4 = (u64)(jb + b) * kv4 + kh_off4 + d4;
+                ((float4*)sk)[i] = ((const float4*)keys)[src4];
+                ((float4*)sv)[i] = ((const float4*)vals)[src4];
+            }
+        }
+        __syncthreads();
+        if (act) {
+            for (u32 vb = vis_bits; vb; vb &= vb - 1u) {
+                const int b = __ffs((int)vb) - 1;
+                const float* kr = sk + b * hd;
+                const float* vr = sv + b * hd;
+                const float4 k0 = (d0 < hd) ? ((const float4*)kr)[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const float4 k1 = (d1 < hd) ? ((const float4*)(kr + 128))[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float s = q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w
+                        + q1.x * k1.x + q1.y * k1.y + q1.z * k1.z + q1.w * k1.w;
+                for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+                s *= scale;
+                const float m_new = fmaxf(m, s);
+                const float alpha = lsum > 0.0f ? expf(m - m_new) : 0.0f;
+                const float beta = expf(s - m_new);
+                lsum = lsum * alpha + beta;
+                m = m_new;
+                const float4 v0 = (d0 < hd) ? ((const float4*)vr)[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const float4 v1 = (d1 < hd) ? ((const float4*)(vr + 128))[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                o0.x = o0.x * alpha + beta * v0.x; o0.y = o0.y * alpha + beta * v0.y;
+                o0.z = o0.z * alpha + beta * v0.z; o0.w = o0.w * alpha + beta * v0.w;
+                o1.x = o1.x * alpha + beta * v1.x; o1.y = o1.y * alpha + beta * v1.y;
+                o1.z = o1.z * alpha + beta * v1.z; o1.w = o1.w * alpha + beta * v1.w;
+            }
+        }
+        __syncthreads();
+    }
+    if (!act) return;
+    if (ks == 1) {
+        const float inv = lsum > 0.0f ? (1.0f / lsum) : 0.0f;
+        float* op = qo + q_head * hd;
+        if (d0 < hd) ((float4*)op)[lane] = make_float4(o0.x * inv, o0.y * inv, o0.z * inv, o0.w * inv);
+        if (d1 < hd) ((float4*)(op + 128))[lane] = make_float4(o1.x * inv, o1.y * inv, o1.z * inv, o1.w * inv);
+    } else {
+        const u64 base = q_head * ks + slice;
+        if (lane == 0) {
+            part_ml[2 * base] = m;
+            part_ml[2 * base + 1] = lsum;
+        }
+        float* op = part_o + base * hd;
+        if (d0 < hd) ((float4*)op)[lane] = o0;
+        if (d1 < hd) ((float4*)(op + 128))[lane] = o1;
+    }
+}
+
+extern "C" __global__ void q4_qsa_dec_sum(const float* __restrict__ part_ml, const float* __restrict__ part_o,
+                                          float* __restrict__ qo, int n, int kvh, int groups, int hd, int ks)
+{ PDL_PRO();
+    const int head_idx = blockIdx.x;
+    const int hd4 = hd >> 2, d4 = threadIdx.x;
+    if (d4 >= hd4) return;
+    const u64 ml_base = (u64)head_idx * ks;
+    float m_max = -1e30f;
+    bool any = false;
+    for (int s = 0; s < ks; s++) {
+        const float ls = part_ml[2 * (ml_base + s) + 1];
+        if (ls > 0.0f) {
+            const float ms = part_ml[2 * (ml_base + s)];
+            m_max = any ? fmaxf(m_max, ms) : ms;
+            any = true;
+        }
+    }
+    float l_tot = 0.0f;
+    float4 o_tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (any) {
+        const float4* __restrict__ po4 = (const float4*)part_o;
+        for (int s = 0; s < ks; s++) {
+            const float ls = part_ml[2 * (ml_base + s) + 1];
+            if (ls > 0.0f) {
+                const float w = expf(part_ml[2 * (ml_base + s)] - m_max);
+                l_tot += ls * w;
+                const float4 vo = po4[(ml_base + s) * hd4 + d4];
+                o_tot.x += w * vo.x;
+                o_tot.y += w * vo.y;
+                o_tot.z += w * vo.z;
+                o_tot.w += w * vo.w;
+            }
+        }
+    }
+    const float inv = l_tot > 0.0f ? (1.0f / l_tot) : 0.0f;
+    ((float4*)qo)[(u64)head_idx * hd4 + d4] = make_float4(o_tot.x * inv, o_tot.y * inv, o_tot.z * inv, o_tot.w * inv);
+}
+
+extern "C" __global__ void q4_qsa_dec_part_g(const float* __restrict__ qq, const float* __restrict__ keys,
+                                             const float* __restrict__ vals, float* __restrict__ qo,
+                                             float* __restrict__ part_ml, float* __restrict__ part_o,
+                                             int n, int kvh, int groups, int hd, int kv,
+                                             const int* __restrict__ pos_p, float scale, int ks)
+{ PDL_PRO();
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int kh = blockIdx.x / n, t = blockIdx.x - kh * n, slice = blockIdx.y;
+    const int pos0 = pos_p[0], npos = pos0 + t + 1;
+    const int kper = (npos + ks - 1) / ks;
+    const int j0 = slice * kper, j1 = min(j0 + kper, npos);
+    const int d0 = 4 * lane, d1 = 128 + 4 * lane;
+    const int hd4 = hd >> 2, kv4 = kv >> 2, kh_off4 = (kh * hd) >> 2;
+    const u64 q_head = ((u64)kh * n + t) * groups + warp;
+    const bool act = warp < groups;
+    float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), q1 = q0;
+    if (act) {
+        const float* qp = qq + q_head * hd;
+        if (d0 < hd) q0 = ((const float4*)qp)[lane];
+        if (d1 < hd) q1 = ((const float4*)(qp + 128))[lane];
+    }
+    extern __shared__ float smem[];
+    float* sk = smem;
+    float* sv = sk + 8 * hd;
+    float m = -1e30f, lsum = 0.0f;
+    float4 o0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), o1 = o0;
+    for (int jb = j0; jb < j1; jb += 8) {
+        const int nb = min(8, j1 - jb);
+        for (int i = tid; i < nb * hd4; i += 256) {
+            const int b = i / hd4, d4 = i - b * hd4;
+            const u64 src4 = (u64)(jb + b) * kv4 + kh_off4 + d4;
+            ((float4*)sk)[i] = ((const float4*)keys)[src4];
+            ((float4*)sv)[i] = ((const float4*)vals)[src4];
+        }
+        __syncthreads();
+        if (act) {
+            for (int b = 0; b < nb; b++) {
+                const float* kr = sk + b * hd;
+                const float* vr = sv + b * hd;
+                const float4 k0 = (d0 < hd) ? ((const float4*)kr)[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const float4 k1 = (d1 < hd) ? ((const float4*)(kr + 128))[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float s = q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w
+                        + q1.x * k1.x + q1.y * k1.y + q1.z * k1.z + q1.w * k1.w;
+                for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+                s *= scale;
+                const bool first = lsum == 0.0f;
+                const float m_new = first ? s : fmaxf(m, s);
+                const float alpha = first ? 0.0f : expf(m - m_new);
+                const float beta = first ? 1.0f : expf(s - m_new);
+                lsum = lsum * alpha + beta;
+                m = m_new;
+                const float4 v0 = (d0 < hd) ? ((const float4*)vr)[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const float4 v1 = (d1 < hd) ? ((const float4*)(vr + 128))[lane] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                o0.x = o0.x * alpha + beta * v0.x; o0.y = o0.y * alpha + beta * v0.y;
+                o0.z = o0.z * alpha + beta * v0.z; o0.w = o0.w * alpha + beta * v0.w;
+                o1.x = o1.x * alpha + beta * v1.x; o1.y = o1.y * alpha + beta * v1.y;
+                o1.z = o1.z * alpha + beta * v1.z; o1.w = o1.w * alpha + beta * v1.w;
+            }
+        }
+        __syncthreads();
+    }
+    if (!act) return;
+    if (ks == 1) {
+        const float inv = lsum > 0.0f ? (1.0f / lsum) : 0.0f;
+        float* op = qo + q_head * hd;
+        if (d0 < hd) ((float4*)op)[lane] = make_float4(o0.x * inv, o0.y * inv, o0.z * inv, o0.w * inv);
+        if (d1 < hd) ((float4*)(op + 128))[lane] = make_float4(o1.x * inv, o1.y * inv, o1.z * inv, o1.w * inv);
+    } else {
+        const u64 base = q_head * ks + slice;
+        if (lane == 0) {
+            part_ml[2 * base] = m;
+            part_ml[2 * base + 1] = lsum;
+        }
+        float* op = part_o + base * hd;
+        if (d0 < hd) ((float4*)op)[lane] = o0;
+        if (d1 < hd) ((float4*)(op + 128))[lane] = o1;
+    }
+}
+
 #else
 // Before Ampere there is no such tensor-core form: the dense pass stays.
 extern "C" __global__ void q4_qsa_half() {}
 extern "C" __global__ void q4_qsa_uni() {}
 extern "C" __global__ void q4_qsa_uatt() {}
+extern "C" __global__ void q4_qsa_dec_part() {}
+extern "C" __global__ void q4_qsa_dec_part_g() {}
+extern "C" __global__ void q4_qsa_dec_sum() {}
 #endif

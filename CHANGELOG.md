@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Qwen4-35B-A3B CUDA decode, DFlash, and 16 GB prompt/DMA optimizations enabled by default on Blackwell: full-step CUDA
+  graph capture (including PLE, QSA, head, DFlash drafting, and batched settle), FP16 tensor-core matvecs and
+  FP16-activation NVFP4 experts with fast dequant, fused router/units kernels, and GDN PDL prefetches; plus layer-major
+  2 048-token prompt prefill, lean scratch, host expert registration, and overlapped prompt/decode transfers on 16 GB
+  cards. On an RTX PRO 6000 (zero tuning flags): whole-card decode reaches 480, 1 130 and 371 tok/s (up from 387, 648
+  and 276) with 16.7K/33.4K prompts at 19 847 / 19 675 tok/s; under `CMF_CUDA_CARD_MB=16303`, warm decode reaches
+  435, 1 009 and 339 tok/s (413, 996 and 329 cold, up from 316, 558 and 247) with 16.7K/33.4K prompts at
+  13 532 / 14 355 tok/s (up from 5 607) and 15.7 GB peak (`16 070 MiB`, 0 OOM). Perplexity (4×1 024 windows):
+  5.452 / 5.671 (`CHUNK=8`) and 5.432 / 5.671 (`CHUNK=4096`).
 - Qwen4-35B-A3B on a 16 GB CUDA card. The expert arena sits in virtual memory and gives slots to the attention caches
   as they grow (`CMF_QWEN_ELASTIC=0` keeps it whole). The routing profile beside the file chooses the experts the arena
   starts with. `CMF_CUDA_CARD_MB` plans for a smaller card than the one present. An RTX PRO 6000 held to 16 GB decodes
