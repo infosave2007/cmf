@@ -308,6 +308,9 @@ struct QSmall {
     /// Gate/up and down of NVFP4 experts.
     exp_gu5: cs::CUfunction,
     exp_d5: cs::CUfunction,
+    /// The same on the BF16 tensor cores (`CMF_QWEN_EXP_TC`).
+    exp_gu6: cs::CUfunction,
+    exp_d6: cs::CUfunction,
     /// The 8-bit tubes of a hot file (gate/up, down).
     tube_gu: cs::CUfunction,
     tube_d: cs::CUfunction,
@@ -347,6 +350,7 @@ impl QSmall {
         let (exp_gu, exp_gu2, exp_d) = (func(module, "q4_exp_gu")?, func(module, "q4_exp_gu2")?, func(module, "q4_exp_d")?);
         let exp_d4 = func(module, "q4_exp_d4")?;
         let (exp_gu5, exp_d5) = (func(module, "q4_exp_gu5")?, func(module, "q4_exp_d5")?);
+        let (exp_gu6, exp_d6) = (func(module, "q4_exp_gu6")?, func(module, "q4_exp_d6")?);
         let (tube_gu, tube_d) = (func(module, "q4_tube_gu")?, func(module, "q4_tube_d")?);
         // a block stages every row of the round: ask for all a block may have
         let family = |fs: &[cs::CUfunction]| -> usize {
@@ -407,6 +411,8 @@ impl QSmall {
             exp_d4,
             exp_gu5,
             exp_d5,
+            exp_gu6,
+            exp_d6,
             tube_gu,
             tube_d,
             exp_sum: func(module, "q4_exp_sum")?,
@@ -617,6 +623,18 @@ fn mvh_rpb(rows: usize) -> usize {
         _ => 16,
     }
 }
+
+/// `CMF_QWEN_EXP_TC=1`: a decode step's and a verify window's NVFP4 experts on the BF16 tensor cores
+/// (`q4_exp_gu6` / `q4_exp_d6`, compute capability 8.0 and up, fast precision only): the weights exact, the inputs
+/// rounded to BF16 where the int8 kernels quantize them per group of 32.
+fn exp_tc() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_EXP_TC").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Rows a block of `q4_exp_gu6` / `q4_exp_d6` takes (16 times their NV_TC_GT / NV_TC_DT).
+const EXP_TC_GROWS: usize = 32;
+const EXP_TC_DROWS: usize = 64;
 
 /// `CMF_QWEN_Q2_DP4A`: the q2tp gate/up kernel (`q4_exp_gu2`) on int8-quantized inputs and `__dp4a`, as the q4tp
 /// expert kernels run in the fast precision (EXP_DP4A2 of `qwen4.cu`). On by default for Qwen4-35B-A3B, where its
@@ -6921,9 +6939,58 @@ impl Core {
         }
     }
 
+    /// Whether this file's NVFP4 experts run on the tensor-core unit kernels (`exp_tc`): their warps split a
+    /// row's groups 4 / 2 ways in steps of 4, so the groups must divide by 16 and 8.
+    fn exp_tc_on(&self) -> bool {
+        let d = &self.d;
+        d.gbits == GB_NV
+            && exp_tc()
+            && !self.c.is_volta()
+            && d.h.is_multiple_of(32 * 16)
+            && d.inter.is_multiple_of(32 * 8)
+            && d.inter.is_multiple_of(EXP_TC_GROWS)
+            && d.h.is_multiple_of(EXP_TC_DROWS)
+    }
+
+    /// Gate and up of `nu` units (`s.folded` -> `s.g`).
+    fn exp_gate_up(&self, nu: usize, gsh: usize) -> Res<()> {
+        let (d, s, c, t) = (&self.d, &self.s, self.c, &self.tune);
+        if self.exp_tc_on() {
+            return unsafe {
+                c.launch(
+                    self.q.sm.exp_gu6,
+                    ((d.inter / EXP_TC_GROWS) as u32, nu as u32),
+                    256,
+                    0,
+                    kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, 0i32),
+                )
+            };
+        }
+        unsafe {
+            c.launch(
+                self.exp_gu(),
+                (d.inter.div_ceil(t.g_rb) as u32, nu as u32),
+                t.g_t as u32,
+                gsh,
+                kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, t.g_rb as i32),
+            )
+        }
+    }
+
     fn exp_down(&self, nu: usize, dsh: usize) -> Res<()> {
         let (d, s, c, sm, t) = (&self.d, &self.s, self.c, &self.q.sm, &self.tune);
         let gd = d.inter / 32;
+        if self.exp_tc_on() {
+            return unsafe {
+                c.launch(
+                    sm.exp_d6,
+                    ((d.h / EXP_TC_DROWS) as u32, nu as u32),
+                    256,
+                    0,
+                    kargs!(s.slots.ptr, s.g.ptr, s.d.ptr, d.inter as i32, d.h as i32, 0i32, d.sgu as u64),
+                )
+            };
+        }
         if d.gbits == GB_NV {
             // the rows staged as int8 groups of twelve words, or as floats in the exact precisions
             let (rb, sh) = (64usize, UNIT_ROWS * d.inter * 4);
@@ -7577,15 +7644,7 @@ impl Core {
                             s.picks.ptr, tbl_p, shared_at, s.slots.ptr, refs_at, n as i32, topk as i32, kk as i32, lw.ne as i32, nu as i32, nsh as i32);
                         let gsh = (UNIT_ROWS * (32 * (gg | 1) + gg) + 2 * t.g_rb * 32) * 4;
                         let dsh = (UNIT_ROWS * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
-                        unsafe {
-                            c.launch(
-                                self.exp_gu(),
-                                (d.inter.div_ceil(t.g_rb) as u32, nu as u32),
-                                t.g_t as u32,
-                                gsh,
-                                kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, t.g_rb as i32),
-                            )
-                        }?;
+                        self.exp_gate_up(nu, gsh)?;
                         self.exp_down(nu, dsh)?;
                         go!(c, sm.exp_sum, (blocks(n * d.h), 1), 256;
                             refs_at, s.d.ptr, s.wts.ptr, s.logits.ptr, s.blk.ptr,
@@ -7742,15 +7801,7 @@ impl Core {
                 let gsh = (cmax * (32 * (gg | 1) + gg) + 2 * t.g_rb * 32) * 4;
                 let dsh = (cmax * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
                 if nu_q > 0 {
-                    unsafe {
-                        c.launch(
-                            self.exp_gu(),
-                            (d.inter.div_ceil(t.g_rb) as u32, nu_q as u32),
-                            t.g_t as u32,
-                            gsh,
-                            kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, t.g_rb as i32),
-                        )
-                    }?;
+                    self.exp_gate_up(nu_q, gsh)?;
                     self.exp_down(nu_q, dsh)?;
                 }
                 if nu > nu_q {
