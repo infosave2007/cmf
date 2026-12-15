@@ -231,6 +231,10 @@ macro_rules! qfuncs {
                 if hc_q8() {
                     defs.push("-DHC_Q8=1".to_string());
                 }
+                // the row tiles of the tensor-core expert blocks (`exp_tc_tiles`)
+                let (gt, dt) = exp_tc_tiles();
+                defs.push(format!("-DNV_TC_GT={gt}"));
+                defs.push(format!("-DNV_TC_DT={dt}"));
                 if let Ok(v) = std::env::var("CMF_QWEN_DEFS") {
                     defs.extend(v.split_whitespace().map(str::to_string));
                 }
@@ -677,9 +681,29 @@ fn exp_tc() -> bool {
     *V.get_or_init(|| prec().0 == Gemm::Half && std::env::var("CMF_QWEN_EXP_TC").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Rows a block of `q4_exp_gu6` / `q4_exp_d6` takes (16 times their NV_TC_GT / NV_TC_DT).
-const EXP_TC_GROWS: usize = 32;
-const EXP_TC_DROWS: usize = 64;
+/// The 16-row tiles a block of `q4_exp_gu6` / `q4_exp_d6` takes (`CMF_QWEN_EXP_TC_TILES=<gu>,<down>`, each 1, 2,
+/// 4 or 8; default 2,4): fewer rows a block make more blocks for a window's few units, each warp a longer share
+/// of the columns.
+fn exp_tc_tiles() -> (usize, usize) {
+    static V: OnceLock<(usize, usize)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let ok = |v: usize| [1, 2, 4, 8].contains(&v);
+        let got: Vec<usize> =
+            std::env::var("CMF_QWEN_EXP_TC_TILES").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+        match got[..] {
+            [g, d] if ok(g) && ok(d) => (g, d),
+            _ => (2, 4),
+        }
+    })
+}
+
+/// Rows a block of `q4_exp_gu6` / `q4_exp_d6` takes.
+fn exp_tc_grows() -> usize {
+    16 * exp_tc_tiles().0
+}
+fn exp_tc_drows() -> usize {
+    16 * exp_tc_tiles().1
+}
 
 /// `CMF_QWEN_Q2_DP4A`: the q2tp gate/up kernel (`q4_exp_gu2`) on int8-quantized inputs and `__dp4a`, as the q4tp
 /// expert kernels run in the fast precision (EXP_DP4A2 of `qwen4.cu`). On by default for Qwen4-35B-A3B, where its
@@ -7163,10 +7187,13 @@ impl Core {
         d.gbits == GB_NV
             && exp_tc()
             && !self.c.is_volta()
-            && d.h.is_multiple_of(32 * 16)
-            && d.inter.is_multiple_of(32 * 8)
-            && d.inter.is_multiple_of(EXP_TC_GROWS)
-            && d.h.is_multiple_of(EXP_TC_DROWS)
+            // a warp's share of a row's groups of 32 is whole steps of 4 groups: 8 / tiles warps share a row
+            && d.h.is_multiple_of(32 * 4 * (8 / exp_tc_tiles().0))
+            && d.inter.is_multiple_of(32 * 4 * (8 / exp_tc_tiles().1))
+            && d.inter.is_multiple_of(exp_tc_grows())
+            && d.h.is_multiple_of(exp_tc_drows())
+            // the unit's inputs staged as BF16 within the default 48 KB of shared memory
+            && UNIT_ROWS * d.h.max(d.inter) * 2 <= 48 << 10
     }
 
     /// Gate and up of `nu` units (`s.folded` -> `s.g`).
@@ -7176,9 +7203,9 @@ impl Core {
             return unsafe {
                 c.launch(
                     self.q.sm.exp_gu6,
-                    ((d.inter / EXP_TC_GROWS) as u32, nu as u32),
+                    ((d.inter / exp_tc_grows()) as u32, nu as u32),
                     256,
-                    0,
+                    UNIT_ROWS * d.h * 2,
                     kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, 0i32),
                 )
             };
@@ -7201,9 +7228,9 @@ impl Core {
             return unsafe {
                 c.launch(
                     sm.exp_d6,
-                    ((d.h / EXP_TC_DROWS) as u32, nu as u32),
+                    ((d.h / exp_tc_drows()) as u32, nu as u32),
                     256,
-                    0,
+                    UNIT_ROWS * d.inter * 2,
                     kargs!(s.slots.ptr, s.g.ptr, s.d.ptr, d.inter as i32, d.h as i32, 0i32, d.sgu as u64),
                 )
             };

@@ -265,6 +265,36 @@ __device__ __forceinline__ void nv_tc_x(u32* xb, const float* xr, int gq, bool o
         xb[2 * q + 1] = bf16x2_of(v.z, v.w);
     }
 }
+// The unit's input rows as BF16 pairs in shared memory, once a block (`NV_TC_XS`): row r's pair p at r * cols / 2 + p.
+// The rows are fetched coalesced once instead of by every warp in every step.
+__device__ __forceinline__ void nv_tc_stage(u32* xs, const float* const* rows, int cnt, int cols) {
+    const int half = cols >> 1;
+    for (int i = threadIdx.x; i < cnt * half; i += blockDim.x) {
+        const int r = i / half, p = i - r * half;
+        const float2 v = ((const float2*)rows[r])[p];
+        xs[i] = bf16x2_of(v.x, v.y);
+    }
+}
+// The 16 BF16 pairs of group gq of staged row g (zeros past the rows).
+__device__ __forceinline__ void nv_tc_xs(u32* xb, const u32* xs, int g, int gq, bool on, int cols) {
+    if (!on) {
+#pragma unroll
+        for (int q = 0; q < 16; q++) xb[q] = 0u;
+        return;
+    }
+    const uint4* p = (const uint4*)(xs + (u64)g * (cols >> 1) + gq * 16);
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        const uint4 v = p[q];
+        xb[4 * q] = v.x;
+        xb[4 * q + 1] = v.y;
+        xb[4 * q + 2] = v.z;
+        xb[4 * q + 3] = v.w;
+    }
+}
+#ifndef NV_TC_XS
+#define NV_TC_XS 1
+#endif
 #endif
 
 // Gate and up, as q4_exp_gu5 (act = silu(gate x) * (up x)); grid (inter / (16 * TILES), U), 256 threads.
@@ -297,6 +327,15 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
     const int q0 = kw * gpr / KS, q1 = (kw + 1) * gpr / KS;
     const bool on = g < cnt;
     const float* xr = folded + (u64)un[2 + (on ? g : 0)] * hid;
+#if NV_TC_XS
+    extern __shared__ u32 xs[];
+    {
+        const float* rows[Q4_UR];
+#pragma unroll
+        for (int r = 0; r < Q4_UR; r++) rows[r] = folded + (u64)un[2 + (r < cnt ? r : 0)] * hid;
+        nv_tc_stage(xs, rows, cnt, hid);
+    }
+#endif
     __syncthreads();
     float cg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int qb = q0; qb < q1; qb += 4) {
@@ -307,7 +346,11 @@ __device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const fl
         const u32 sga = ((const u16*)(mg + so))[at], sgb = ((const u16*)(mg + so))[bt];
         const u32 sua = ((const u16*)(mu + so))[at], sub = ((const u16*)(mu + so))[bt];
         u32 xb[16];
+#if NV_TC_XS
+        nv_tc_xs(xb, xs, g, gq, on, hid);
+#else
         nv_tc_x(xb, xr, gq, on);
+#endif
         nv_tc_step(cg, tab, wga, wgb, sga, sgb, xb);
         nv_tc_step(cu, tab, wua, wub, sua, sub, xb);
     }
@@ -373,6 +416,15 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
         sb = ((const u16*)(mat + so))[bt];
     }
     PDL_PRO();
+#if NV_TC_XS
+    extern __shared__ u32 xs[];
+    {
+        const float* rows[Q4_UR];
+#pragma unroll
+        for (int r = 0; r < Q4_UR; r++) rows[r] = act + ((u64)blockIdx.y * Q4_UR + (r < cnt ? r : 0)) * inter;
+        nv_tc_stage(xs, rows, cnt, inter);
+    }
+#endif
     __syncthreads();
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int qb = q0; qb < q1; qb += 4) {
@@ -387,7 +439,11 @@ __device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const fl
             nsb = ((const u16*)(mat + so))[bt];
         }
         u32 xb[16];
+#if NV_TC_XS
+        nv_tc_xs(xb, xs, g, gq, on, inter);
+#else
         nv_tc_x(xb, xr, gq, on);
+#endif
         nv_tc_step(c, tab, wa, wb, sa, sb, xb);
         wa = na;
         wb = nb;
