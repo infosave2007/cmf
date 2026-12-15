@@ -1264,6 +1264,9 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
     unsafe { cu::ctx::set_current(cuctx) }.map_err(derr)?;
     let name = cu::device::get_name(dev).unwrap_or_default();
     let total_mem = unsafe { cu::device::total_mem(dev) }.map_err(derr)? as u64;
+    // `CMF_CUDA_CARD_MB=<n>`: plan as on a card of that size (an emulated smaller card, the rest held by another
+    // process): the budget and the lean settings follow it, the arena still the memory the driver reports free
+    let total_mem = std::env::var("CMF_CUDA_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(total_mem, |mb| (mb << 20).min(total_mem));
     let attr = |a| unsafe { cu::device::get_attribute(dev, a) }.unwrap_or(0);
     let major = attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
     let minor = attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);

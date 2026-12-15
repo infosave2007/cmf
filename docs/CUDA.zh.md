@@ -575,6 +575,32 @@ NVFP4 专家与块并集注意力的思路来自 NInfer（Apache-2.0）和 Basal
 
 两个版本的一轮草稿都用时 22 ms；开启思考时速度不同，是因为回答内容不同。使用 DFlash 2 草稿器并关闭思考时，L4 上三种文本为 88、152 和 73 tok/s，显存少用 1.5 GB。
 
+### 16 GB 显卡上的 Qwen4-35B-A3B
+
+`nvfp4` 文件的专家占 16.9 GiB。显卡放不下全部专家时，由文件旁的路由画像（`<文件>.profile`）挑出最热的专家放入显卡上的专家池，其余的留在锁页内存中。窗口的未命中专家在其所在层运行前调入。
+
+- **专家池为注意力缓存让出空间。** 它位于一段虚拟内存（CUDA VMM API）中，以 32 MiB 的块映射。若某次前向的缓存放不下，就取用专家池最后的槽位；从位置 0 重新开始的序列会把槽位还回去。`CMF_QWEN_ELASTIC=0` 让专家池保持启动时的大小。
+- **生成窗口在张量核心上运行。** 有三个内核：
+  - `CMF_QWEN_MV_TC`：q8_2f 矩阵向量乘，TF32；
+  - `CMF_QWEN_EXP_TC`：NVFP4 专家，BF16；
+  - `CMF_QWEN_HC_TC`：hyper-connection 混合，TF32。
+
+  对 compute capability 12 上的 Qwen4-35B-A3B 默认开启。`=0` 关闭某个内核，`=1` 在其他显卡和模型上开启。`CMF_QWEN_EXP_TC_TILES=<gate/up>,<down>` 设置专家内核的行分块（默认 `1,4`）。
+- **提示词**在这类显卡上按每块 1 024 token 读取。`CMF_QWEN_CUDA_CHUNK=4096` 让 16 700 token 的提示词以 8 348 tok/s 读取（原为 5 607），但其临时缓冲区从专家池占去 456 个槽位，生成慢 3–5%。
+- `CMF_CUDA_CARD_MB=<n>` 让引擎按 n MiB 的显卡规划显存。下面的数字就是这样在一张更大的显卡上测得的，其余显存由另一个进程占用。
+- `CMF_QWEN_ZERO_COPY=1 CMF_QWEN_ZC_SWAPS=1` 让每个窗口都作为 CUDA 图留在显卡上。未命中的专家经 PCIe 就地读取，窗口之间最热的未命中专家在两条旁路流上换入专家池。专家池稳定后，一个窗口用时 6.0 ms，与全部专家都在显卡上时相同。话题一变，每个就地读取的未命中要 0.2–0.3 ms，因此该模式默认关闭：下面三种文本为 250、451 和 235 tok/s。
+
+RTX PRO 6000 Blackwell Server Edition，`cortiq serve`，一次一个请求，贪心，关闭思考，生成 1 024 个新 token，tok/s：
+
+| | 16 GB，0.9.46 | 16 GB，现在 | 整卡，0.9.46 | 整卡，现在 |
+|---|---:|---:|---:|---:|
+| 对话 | 259 | 316 | 320 | 387 |
+| JSON | 467 | 558 | 553 | 648 |
+| 散文 | 231 | 247 | 253 | 276 |
+| 16 700 token 的提示词 | 4 800 | 5 607 | 16 500 | 16 625 |
+
+16 GB 显卡即同一张卡限制在 16 303 MiB；引擎在其上的峰值为 15.6 GB，整卡为 24.0 GB。三个张量核心开关均设为 `=0` 时，整卡生成速度为 330、572 和 260 tok/s。经 8 行窗口计算的困惑度（`CMF_QWEN_CUDA_CHUNK=8`，4 个 1 024 token 窗口），不用和使用张量核心内核：文本 5.434 与 5.448，代码 5.670 与 5.655。4 096 token 的分块为 5.449 与 5.688。
+
 ## 带循环适配器的 Qwen4-35B-A3B
 
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) 是一个适配器，让模型的中间层
@@ -738,6 +764,8 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_LOGLIK_KEEP=0` | `cortiq loglik` 的显卡打分（CUDA 和 wgpu，全注意力模型）在每个请求之后释放 K/V 行；默认情况下，同一上下文的下一个答案选项只在前一个选项留在显卡上的行之上运行自己的 token（分数与重新运行逐位一致，在 ARC/MMLU 上快 2.1–2.3 倍） |
 | `CMF_QWEN_LAT_MV2_I8=1`、`CMF_QWEN_MV_INT8=1` | 小矩阵向量乘的 int8 版本（前者用于 V100，后者任何显卡），默认关闭：在 V100 上各使解码最多快 3 %，logits 偏离 f32 参考更远 |
 | `CMF_QWEN_HC_Q8`、`CMF_QWEN_Q2_DP4A`、`CMF_QWEN_CUDA_GRAPH`（`=0\|1`） | 超连接以 q8_2f 存放；q2tp 的 gate/up 内核以 int8 输入和 `__dp4a` 运行；一步的启动以 CUDA 图重放。Qwen4-35B-A3B 默认开启（在 L4 上实测），该系列其余模型默认关闭 |
+| `CMF_QWEN_MV_TC`、`CMF_QWEN_EXP_TC`、`CMF_QWEN_HC_TC`（`=0\|1`）、`CMF_QWEN_EXP_TC_TILES` | 生成窗口的 q8_2f 矩阵向量乘（TF32）、NVFP4 专家（BF16）与 hyper-connection 混合（TF32）在张量核心上运行；对 Blackwell 上的 Qwen4-35B-A3B 默认开启。见 [16 GB 显卡上的 Qwen4-35B-A3B](#16-gb-显卡上的-qwen4-35b-a3b) |
+| `CMF_QWEN_ELASTIC=0`、`CMF_CUDA_CARD_MB=<n>`、`CMF_QWEN_ZC_SWAPS=1` | 专家池保持大小不变；按 n MiB 的显卡规划显存；带窗口间换入的零拷贝 |
 | `CMF_QWEN_HOLD_ALL=0` | 专家区以主模型的专家数为上限、按使用填充，每层在主机上路由，与以前相同；默认在显卡有空间时容纳主模型和草稿头的全部专家 |
 | `CMF_QWEN_PROMPT_GROUPED=0` | 提示块的专家走展开的平面和 cuBLAS 批量 GEMM，与以前相同；默认直接从原始槽位做分组 f16 张量核心 GEMM（sm_80 及更新） |
 | `CMF_QWEN_HOST_FALLBACK=0` | 显卡拒绝 Fast Code 栈时停止进程，而不是改在主机上运行 |

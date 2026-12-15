@@ -216,6 +216,276 @@ extern "C" __global__ void q4_exp_d5(const u32* __restrict__ units, const float*
     }
 }
 
+// The same units on the BF16 tensor cores (`CMF_QWEN_EXP_TC=1`, mma m16n8k16): a weight's E2M1 code times its UE4M3
+// scale is exact in BF16 (a few significant bits), the inputs are rounded to BF16, the sums are f32 and the f32 global
+// comes last. A block takes 16 * TILES rows of a unit's matrix (gate and up together in q4_exp_gu6), the 8 / TILES
+// warps of a row group split the row's groups of 32 and their sums meet in a fixed order. Thread (g, t) reads the
+// 16-byte word of group 4s + t of rows g and g + 8, and its mma j takes the codes 4j..4j+3 of that word as the k's
+// 2t, 2t+1, 2t+8, 2t+9 (the inputs in the same order): one 128-bit load a word and no shuffle. A byte of two codes
+// is a 32-bit BF16 pair from a table of 256 in shared memory.
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ u32 bf16x2_of(float lo, float hi) {
+    u32 r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+__device__ __forceinline__ u32 bf16x2_mul(u32 a, u32 b) {
+    u32 r;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(0x80008000u));
+    return r;
+}
+__device__ __forceinline__ void mma_bf16(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ u32 nv_byte(const uint4& w, int b) {
+    const u32 v = b < 4 ? w.x : b < 8 ? w.y : b < 12 ? w.z : w.w;
+    return (v >> (8 * (b & 3))) & 0xFFu;
+}
+// One step of a warp over one matrix: the words of rows g (wa) and g + 8 (wb) with their scale pairs, the inputs xb
+// (16 BF16 pairs of the thread's group), into c.
+__device__ __forceinline__ void nv_tc_step(float* c, const u32* tab, const uint4& wa, const uint4& wb, u32 sa, u32 sb, const u32* xb)
+{
+    const float fa0 = lat_ue4m3(sa & 0xFFu), fa1 = lat_ue4m3(sa >> 8), fb0 = lat_ue4m3(sb & 0xFFu), fb1 = lat_ue4m3(sb >> 8);
+    const u32 ka0 = bf16x2_of(fa0, fa0), ka1 = bf16x2_of(fa1, fa1), kb0 = bf16x2_of(fb0, fb0), kb1 = bf16x2_of(fb1, fb1);
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const u32 ka = j < 4 ? ka0 : ka1, kb = j < 4 ? kb0 : kb1;
+        mma_bf16(c, bf16x2_mul(tab[nv_byte(wa, 2 * j)], ka), bf16x2_mul(tab[nv_byte(wb, 2 * j)], kb),
+                 bf16x2_mul(tab[nv_byte(wa, 2 * j + 1)], ka), bf16x2_mul(tab[nv_byte(wb, 2 * j + 1)], kb), xb[2 * j], xb[2 * j + 1]);
+    }
+}
+// The thread's 32 inputs of group gq of row xr (zeros past the unit's rows) as BF16 pairs.
+__device__ __forceinline__ void nv_tc_x(u32* xb, const float* xr, int gq, bool on) {
+#pragma unroll
+    for (int q = 0; q < 8; q++) {
+        const float4 v = on ? ((const float4*)(xr + (u64)gq * 32))[q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        xb[2 * q] = bf16x2_of(v.x, v.y);
+        xb[2 * q + 1] = bf16x2_of(v.z, v.w);
+    }
+}
+// The unit's input rows as BF16 pairs in shared memory, once a block (`NV_TC_XS`): row r's pair p at r * cols / 2 + p.
+// The rows are fetched coalesced once instead of by every warp in every step.
+__device__ __forceinline__ void nv_tc_stage(u32* xs, const float* const* rows, int cnt, int cols) {
+    const int half = cols >> 1;
+    for (int i = threadIdx.x; i < cnt * half; i += blockDim.x) {
+        const int r = i / half, p = i - r * half;
+        const float2 v = ((const float2*)rows[r])[p];
+        xs[i] = bf16x2_of(v.x, v.y);
+    }
+}
+// The 16 BF16 pairs of group gq of staged row g (zeros past the rows).
+__device__ __forceinline__ void nv_tc_xs(u32* xb, const u32* xs, int g, int gq, bool on, int cols) {
+    if (!on) {
+#pragma unroll
+        for (int q = 0; q < 16; q++) xb[q] = 0u;
+        return;
+    }
+    const uint4* p = (const uint4*)(xs + (u64)g * (cols >> 1) + gq * 16);
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        const uint4 v = p[q];
+        xb[4 * q] = v.x;
+        xb[4 * q + 1] = v.y;
+        xb[4 * q + 2] = v.z;
+        xb[4 * q + 3] = v.w;
+    }
+}
+#ifndef NV_TC_XS
+#define NV_TC_XS 1
+#endif
+#endif
+
+// Gate and up, as q4_exp_gu5 (act = silu(gate x) * (up x)); grid (inter / (16 * TILES), U), 256 threads.
+template <int TILES>
+__device__ __forceinline__ void nv_tc_gu(const u32* __restrict__ units, const float* __restrict__ folded, float* __restrict__ act,
+                                         int inter, int hid)
+{
+#if __CUDA_ARCH__ >= 800
+    constexpr int KS = 8 / TILES;
+    __shared__ u32 tab[256];
+    __shared__ float red[8][2][4][32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    tab[tid] = bf16x2_of(lat_e2m1(tid & 15u), lat_e2m1(tid >> 4));
+    PDL_PRO();
+    const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
+    const u64 slot = (u64)un[0] | ((u64)un[1] << 32);
+    if (!slot) return;
+    int cnt = 0;
+    while (cnt < Q4_UR && (int)un[2 + cnt] >= 0) cnt++;
+    const int gpr = hid >> 5;
+    u64 pg, pu, pd;
+    unit_parts(slot, lat_pbytes(inter, hid), pg, pu, pd);
+    (void)pd;
+    const u64 so = (u64)inter * hid / 2;
+    const u8 *mg = (const u8*)pg, *mu = (const u8*)pu;
+    const int tile = warp / KS, kw = warp - tile * KS;
+    const int g = lane >> 2, t = lane & 3;
+    const int r0 = blockIdx.x * 16 * TILES + 16 * tile;
+    const int ra = min(r0 + g, inter - 1), rb = min(r0 + g + 8, inter - 1);
+    const int q0 = kw * gpr / KS, q1 = (kw + 1) * gpr / KS;
+    const bool on = g < cnt;
+    const float* xr = folded + (u64)un[2 + (on ? g : 0)] * hid;
+#if NV_TC_XS
+    extern __shared__ u32 xs[];
+    {
+        const float* rows[Q4_UR];
+#pragma unroll
+        for (int r = 0; r < Q4_UR; r++) rows[r] = folded + (u64)un[2 + (r < cnt ? r : 0)] * hid;
+        nv_tc_stage(xs, rows, cnt, hid);
+    }
+#endif
+    __syncthreads();
+    float cg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int qb = q0; qb < q1; qb += 4) {
+        const int gq = qb + t;
+        const u64 at = (u64)ra * gpr + gq, bt = (u64)rb * gpr + gq;
+        const uint4 wga = __ldcs((const uint4*)mg + at), wgb = __ldcs((const uint4*)mg + bt);
+        const uint4 wua = __ldcs((const uint4*)mu + at), wub = __ldcs((const uint4*)mu + bt);
+        const u32 sga = ((const u16*)(mg + so))[at], sgb = ((const u16*)(mg + so))[bt];
+        const u32 sua = ((const u16*)(mu + so))[at], sub = ((const u16*)(mu + so))[bt];
+        u32 xb[16];
+#if NV_TC_XS
+        nv_tc_xs(xb, xs, g, gq, on, hid);
+#else
+        nv_tc_x(xb, xr, gq, on);
+#endif
+        nv_tc_step(cg, tab, wga, wgb, sga, sgb, xb);
+        nv_tc_step(cu, tab, wua, wub, sua, sub, xb);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        red[warp][0][i][lane] = cg[i];
+        red[warp][1][i][lane] = cu[i];
+    }
+    __syncthreads();
+    const float gg = lat_glob(mg, inter, hid), gu = lat_glob(mu, inter, hid);
+    for (int o = tid; o < TILES * 16 * cnt; o += blockDim.x) {
+        const int tq = o / (16 * cnt), rem = o - tq * 16 * cnt, i = rem / cnt, n = rem - i * cnt;
+        const int r = blockIdx.x * 16 * TILES + 16 * tq + i;
+        if (r < inter) {
+            const int ln = (i & 7) * 4 + (n >> 1), ri = (i >> 3) * 2 + (n & 1);
+            float a = 0.0f, b = 0.0f;
+            for (int k = 0; k < KS; k++) {
+                a += red[tq * KS + k][0][ri][ln];
+                b += red[tq * KS + k][1][ri][ln];
+            }
+            act[((u64)blockIdx.y * Q4_UR + n) * inter + r] = silu_f(a * gg) * (b * gu);
+        }
+    }
+#endif
+}
+
+// Down, as q4_exp_d5 (part = down act); grid (hid / (16 * TILES), U), 256 threads.
+template <int TILES>
+__device__ __forceinline__ void nv_tc_dn(const u32* __restrict__ units, const float* __restrict__ act, float* __restrict__ part,
+                                         int inter, int hid, unsigned long long sgu)
+{
+#if __CUDA_ARCH__ >= 800
+    constexpr int KS = 8 / TILES;
+    __shared__ u32 tab[256];
+    __shared__ float red[8][4][32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    tab[tid] = bf16x2_of(lat_e2m1(tid & 15u), lat_e2m1(tid >> 4));
+    const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
+    const u64 slot = (u64)un[0] | ((u64)un[1] << 32);
+    if (!slot) { PDL_PRO(); return; }
+    int cnt = 0;
+    while (cnt < Q4_UR && (int)un[2 + cnt] >= 0) cnt++;
+    const int gpr = inter >> 5;
+    u64 pg, pu, pd;
+    unit_parts(slot, sgu, pg, pu, pd);
+    const u8* mat = (const u8*)pd;
+    const u64 so = (u64)hid * inter / 2;
+    const int tile = warp / KS, kw = warp - tile * KS;
+    const int g = lane >> 2, t = lane & 3;
+    const int r0 = blockIdx.x * 16 * TILES + 16 * tile;
+    const int ra = min(r0 + g, hid - 1), rb = min(r0 + g + 8, hid - 1);
+    const int q0 = kw * gpr / KS, q1 = (kw + 1) * gpr / KS;
+    const bool on = g < cnt;
+    const float* xr = act + ((u64)blockIdx.y * Q4_UR + (on ? g : 0)) * inter;
+    // the units are older than the kernel before this one: the first words are read before the wait for its output
+    uint4 wa = make_uint4(0u, 0u, 0u, 0u), wb = wa;
+    u32 sa = 0u, sb = 0u;
+    if (q0 < q1) {
+        const u64 at = (u64)ra * gpr + q0 + t, bt = (u64)rb * gpr + q0 + t;
+        wa = __ldcs((const uint4*)mat + at);
+        wb = __ldcs((const uint4*)mat + bt);
+        sa = ((const u16*)(mat + so))[at];
+        sb = ((const u16*)(mat + so))[bt];
+    }
+    PDL_PRO();
+#if NV_TC_XS
+    extern __shared__ u32 xs[];
+    {
+        const float* rows[Q4_UR];
+#pragma unroll
+        for (int r = 0; r < Q4_UR; r++) rows[r] = act + ((u64)blockIdx.y * Q4_UR + (r < cnt ? r : 0)) * inter;
+        nv_tc_stage(xs, rows, cnt, inter);
+    }
+#endif
+    __syncthreads();
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int qb = q0; qb < q1; qb += 4) {
+        const int gq = qb + t;
+        uint4 na = wa, nb = wb;
+        u32 nsa = sa, nsb = sb;
+        if (qb + 4 < q1) {
+            const u64 at = (u64)ra * gpr + gq + 4, bt = (u64)rb * gpr + gq + 4;
+            na = __ldcs((const uint4*)mat + at);
+            nb = __ldcs((const uint4*)mat + bt);
+            nsa = ((const u16*)(mat + so))[at];
+            nsb = ((const u16*)(mat + so))[bt];
+        }
+        u32 xb[16];
+#if NV_TC_XS
+        nv_tc_xs(xb, xs, g, gq, on, inter);
+#else
+        nv_tc_x(xb, xr, gq, on);
+#endif
+        nv_tc_step(c, tab, wa, wb, sa, sb, xb);
+        wa = na;
+        wb = nb;
+        sa = nsa;
+        sb = nsb;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) red[warp][i][lane] = c[i];
+    __syncthreads();
+    const float glob = lat_glob(mat, hid, inter);
+    for (int o = tid; o < TILES * 16 * cnt; o += blockDim.x) {
+        const int tq = o / (16 * cnt), rem = o - tq * 16 * cnt, i = rem / cnt, n = rem - i * cnt;
+        const int r = blockIdx.x * 16 * TILES + 16 * tq + i;
+        if (r < hid) {
+            const int ln = (i & 7) * 4 + (n >> 1), ri = (i >> 3) * 2 + (n & 1);
+            float a = 0.0f;
+            for (int k = 0; k < KS; k++) a += red[tq * KS + k][ri][ln];
+            part[((u64)blockIdx.y * Q4_UR + n) * hid + r] = a * glob;
+        }
+    }
+#endif
+}
+
+#ifndef NV_TC_GT
+#define NV_TC_GT 2
+#endif
+#ifndef NV_TC_DT
+#define NV_TC_DT 4
+#endif
+extern "C" __global__ void __launch_bounds__(256) q4_exp_gu6(const u32* __restrict__ units, const float* __restrict__ folded,
+                                                            float* __restrict__ act, int inter, int hid, int rb)
+{
+    (void)rb;
+    nv_tc_gu<NV_TC_GT>(units, folded, act, inter, hid);
+}
+extern "C" __global__ void __launch_bounds__(256) q4_exp_d6(const u32* __restrict__ units, const float* __restrict__ act,
+                                                           float* __restrict__ part, int inter, int hid, int rb, unsigned long long sgu)
+{
+    (void)rb;
+    nv_tc_dn<NV_TC_DT>(units, act, part, inter, hid, sgu);
+}
+
 // NVFP4 experts -> dense wt planes (the arguments and the grid of `q4_expand_exp`): a thread expands eight weights.
 extern "C" __global__ void q4_expand_nv(const u64* __restrict__ slots, void* __restrict__ Wg, void* __restrict__ Wu,
                                         void* __restrict__ Wd, int inter, int hid, int half, int gbits)

@@ -4576,6 +4576,30 @@ fn tap_compare(label: &str, host: &[f32], dev: &[f32]) {
 /// Routing hits per `(layer, expert)` observed by the device path, and the
 /// sidecar that carries them between runs (`CMF_QWEN_PROFILE`): a warm arena
 /// from the first token instead of a few hundred tokens of LRU learning.
+/// The routing profile a run warms its experts by: `CMF_QWEN_PROFILE`, else one beside the model, `<model>.profile`
+/// or the family's (`qwen4-35b-a3b-nvfp4.cmf` → `qwen4-35b-a3b.profile`, as the model pages ship it).
+/// `CMF_QWEN_PROFILE=` (empty) runs without one. Returns the profile and where it came from.
+#[cfg(feature = "gpu")]
+pub(crate) fn routing_profile(model: Option<&std::path::Path>, n_layers: usize, n_experts: usize) -> Option<(ExpertProfile, String)> {
+    if let Ok(path) = std::env::var("CMF_QWEN_PROFILE") {
+        let path = path.trim().to_string();
+        return if path.is_empty() { None } else { ExpertProfile::load(&path, n_layers, n_experts).map(|p| (p, path)) };
+    }
+    let model = model?;
+    let mut tries = vec![model.with_extension("profile")];
+    if let Some(stem) = model.file_stem().and_then(|s| s.to_str()) {
+        let mut name = stem;
+        while let Some((head, _)) = name.rsplit_once('-') {
+            tries.push(model.with_file_name(format!("{head}.profile")));
+            name = head;
+        }
+    }
+    tries.into_iter().find_map(|p| {
+        let path = p.to_string_lossy().into_owned();
+        ExpertProfile::load(&path, n_layers, n_experts).map(|pr| (pr, path))
+    })
+}
+
 #[cfg(feature = "gpu")]
 pub(crate) struct ExpertProfile {
     n_layers: usize,
@@ -6034,23 +6058,16 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
                 }
                 // `CMF_QWEN_PROFILE`: the experts earlier runs used most go in first
                 let ne = layers.first().map_or(0, |l| l.moe.experts.len());
-                let profile = std::env::var("CMF_QWEN_PROFILE").ok().and_then(|path| ExpertProfile::load(&path, layers.len(), ne));
+                let mpath = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc()).map(|m| m.path.clone());
+                let profile = routing_profile(mpath.as_deref(), layers.len(), ne).map(|(pr, from)| {
+                    eprintln!("qwen4 cuda: routing profile {from}");
+                    pr
+                });
                 let ranked = profile.as_ref().map(|pr| pr.ranked()).unwrap_or_default();
                 if layers.iter().any(|l| l.latent.is_some()) {
-                    // a latent model's experts go to its bank, the hottest first when the card holds a part: the
-                    // routing profile of `CMF_QWEN_PROFILE`, else the one beside the model (`<model>.profile`)
-                    let side = layers
-                        .first()
-                        .and_then(|l| l.moe.experts.first())
-                        .and_then(|f| f.gate_proj.model_arc())
-                        .map(|m| m.path.with_extension("profile"));
-                    let lp = match profile.as_ref() {
-                        Some(pr) => Some(pr.ranked()),
-                        None => side
-                            .as_ref()
-                            .and_then(|p| ExpertProfile::load(&p.to_string_lossy(), layers.len(), ne))
-                            .map(|pr| pr.ranked()),
-                    };
+                    // a latent model's experts go to its bank, the hottest first by the routing profile when the
+                    // card holds a part
+                    let lp = profile.as_ref().map(|pr| pr.ranked());
                     let t0 = std::time::Instant::now();
                     match d.lat_fill(layers, lp.as_deref().unwrap_or(&[])) {
                         Ok(n) => eprintln!(
@@ -7544,9 +7561,10 @@ fn forward_tokens_card(
                 );
             }
         }
-        let mut profile = std::env::var("CMF_QWEN_PROFILE")
-            .ok()
-            .and_then(|path| ExpertProfile::load(&path, layers.len(), n_experts));
+        let mut profile = routing_profile(Some(model.path.as_path()), layers.len(), n_experts).map(|(pr, from)| {
+            tracing::info!("qwen4 device: routing profile {from}");
+            pr
+        });
         let mut warm_order: Vec<(usize, usize)> = Vec::new();
         if let Some(pr) = profile.as_ref() {
             let ranked = pr.ranked();
