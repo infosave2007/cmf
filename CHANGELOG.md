@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Qwen4-35B-A3B on a 16 GB CUDA card. The expert arena sits in virtual memory and gives slots to the attention caches
+  as they grow (`CMF_QWEN_ELASTIC=0` keeps it whole). The routing profile beside the file chooses the experts the arena
+  starts with. `CMF_CUDA_CARD_MB` plans for a smaller card than the one present. An RTX PRO 6000 held to 16 GB decodes
+  the three test texts at 316, 558 and 247 tok/s, up from 259, 467 and 231, and reads a 16 700-token prompt at 5 607
+  tok/s, up from 4 800.
+- Decode windows on the tensor cores: q8_2f matvecs in TF32 (`CMF_QWEN_MV_TC`), NVFP4 experts in BF16
+  (`CMF_QWEN_EXP_TC`, `CMF_QWEN_EXP_TC_TILES`) and the hyper-connection mix in TF32 (`CMF_QWEN_HC_TC`). They are on by
+  default for Qwen4-35B-A3B on Blackwell. With every expert on the card: 387, 648 and 276 tok/s instead of 330, 572 and
+  260. Perplexity through 8-row windows: 5.448 against 5.434 on text, 5.655 against 5.670 on code.
+- `CMF_QWEN_ZERO_COPY=1 CMF_QWEN_ZC_SWAPS=1` (off by default): the windows stay on the card as CUDA graphs, misses are
+  read in place, and the hottest misses swap into the arena between windows on side streams.
+
 ## [0.9.46] — 2026-12-15
 
 ### Added
