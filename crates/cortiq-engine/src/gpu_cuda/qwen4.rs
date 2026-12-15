@@ -369,7 +369,9 @@ impl QSmall {
             48 << 10
         };
         let (mvb_max, ex_max) =
-            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice(), mvh.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, exp_gu5, exp_d5, tube_gu, tube_d]));
+            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, exp_gu5, exp_d5, tube_gu, tube_d]));
+        // its q8 launches take no dynamic shared memory; the 4 KB of its sums are static
+        family(&mvh);
         let hc_max = family(&[hc_di.as_slice(), hc_up.as_slice(), hc_up4.as_slice(), hc_dw.as_slice(), hc_uw4.as_slice()].concat());
         let (hc_dq, hc_uq4) = if hc_q8() { (Some(set("hc_dq")?), Some(set("hc_uq4_")?)) } else { (None, None) };
         let (hc_dqw, hc_uqw4) = if hc_q8() { (Some(set("hc_dqw")?), Some(set("hc_uqw4_")?)) } else { (None, None) };
@@ -6486,7 +6488,55 @@ impl Core {
     /// `mvb`; with `exact` (the vocabulary head) the f32 dot even in the fast precision.
     fn mvb_x(&self, ops: &[SOp], x: u64, xstride: usize, cols: usize, n: usize, exact: bool) -> Res<()> {
         let sm = &self.q.sm;
-        // a q4tp matrix in the launch: the kernels that take kind 13, all in f32
+        let q4 = ops.iter().any(|o| o.kind == 13);
+        let use_q = !exact && !q4 && mv_int8();
+        let all_q8 = ops.iter().all(|o| o.kind == 7);
+        // the tensor-core launches: the q8_2f jobs in one launch of their own (no staged rows), the others after it
+        // in the f32 code and its staging
+        let tc = !exact && !q4 && !use_q && mv_tc() && cols.is_multiple_of(64) && xstride.is_multiple_of(4) && x.is_multiple_of(16)
+            && ops.iter().any(|o| o.kind == 7);
+        if tc {
+            if ops.len() > 5 {
+                return Err(format!("qwen4 cuda: a small matvec of {} jobs over {cols} columns", ops.len()));
+            }
+            if !all_q8 {
+                let (q8, rest): (Vec<SOp>, Vec<SOp>) = ops.iter().partition(|o| o.kind == 7);
+                self.mvb_x(&q8, x, xstride, cols, n, exact)?;
+                return self.mvb_x_f32(&rest, x, xstride, cols, n, exact);
+            }
+            let mut jobs = [MvJob { w: 0, aux0: 0, aux1: 0, y: 0, res: 0, rows: 0, kind: 0, blk0: 0, rpb: 1 }; 5];
+            let mut t0 = 0;
+            while t0 < n {
+                let nb = (n - t0).min(SMALL_ROWS);
+                let mut blk = 0u32;
+                for (j, o) in jobs.iter_mut().zip(ops) {
+                    let rpb = mvh_rpb(o.rows);
+                    *j = MvJob {
+                        w: o.w,
+                        aux0: o.aux0,
+                        aux1: o.aux1,
+                        y: o.y + (t0 * o.rows * 4) as u64,
+                        res: 0,
+                        rows: o.rows as i32,
+                        kind: o.kind,
+                        blk0: blk as i32,
+                        rpb: rpb as i32,
+                    };
+                    blk += o.rows.div_ceil(rpb) as u32;
+                }
+                let (j0, j1, j2, j3, j4) = (jobs[0], jobs[1], jobs[2], jobs[3], jobs[4]);
+                let xp = x + (t0 * xstride * 4) as u64;
+                unsafe { self.c.launch(sm.mvh[nb - 1], (blk, 1), 256, 0, kargs!(j0, j1, j2, j3, j4, ops.len() as i32, xp, xstride as i32, cols as i32)) }?;
+                t0 += nb;
+            }
+            return Ok(());
+        }
+        self.mvb_x_f32(ops, x, xstride, cols, n, exact)
+    }
+
+    /// `mvb_x` on the f32 kernels (the int8-input and q4tp ones where those apply).
+    fn mvb_x_f32(&self, ops: &[SOp], x: u64, xstride: usize, cols: usize, n: usize, exact: bool) -> Res<()> {
+        let sm = &self.q.sm;
         let q4 = ops.iter().any(|o| o.kind == 13);
         let use_q = !exact && !q4 && mv_int8();
         let (fam, fam512) = if q4 {
@@ -6507,44 +6557,6 @@ impl Core {
         };
         // kind 13 keeps its block's row ladders after the staged inputs
         let lad_max = if q4 { MV_RPB_MAX * MT_LAD * 4 } else { 0 };
-        // the tensor-core launches: q8_2f jobs need no staged rows, the others keep the f32 code and its staging
-        let tc = !exact && !q4 && !use_q && mv_tc() && cols.is_multiple_of(64) && xstride.is_multiple_of(4) && x.is_multiple_of(16)
-            && ops.iter().any(|o| o.kind == 7);
-        if tc {
-            let per = if all_q8 { 0 } else { per };
-            let cap = if all_q8 { SMALL_ROWS } else { (sm.mvb_max / per).min(SMALL_ROWS) };
-            if cap == 0 || ops.is_empty() || ops.len() > 5 {
-                return Err(format!("qwen4 cuda: a small matvec of {} jobs over {cols} columns", ops.len()));
-            }
-            let mut jobs = [MvJob { w: 0, aux0: 0, aux1: 0, y: 0, res: 0, rows: 0, kind: 0, blk0: 0, rpb: 1 }; 5];
-            let mut t0 = 0;
-            while t0 < n {
-                let nb = (n - t0).min(cap);
-                let mut blk = 0u32;
-                for (j, o) in jobs.iter_mut().zip(ops) {
-                    let rpb = if o.kind == 7 { mvh_rpb(o.rows) } else { rows_per_block(o.rows) };
-                    *j = MvJob {
-                        w: o.w,
-                        aux0: o.aux0,
-                        aux1: o.aux1,
-                        y: o.y + (t0 * o.rows * 4) as u64,
-                        res: 0,
-                        rows: o.rows as i32,
-                        kind: o.kind,
-                        blk0: blk as i32,
-                        rpb: rpb as i32,
-                    };
-                    blk += o.rows.div_ceil(rpb) as u32;
-                }
-                let (j0, j1, j2, j3, j4) = (jobs[0], jobs[1], jobs[2], jobs[3], jobs[4]);
-                let xp = x + (t0 * xstride * 4) as u64;
-                unsafe {
-                    self.c.launch(sm.mvh[nb - 1], (blk, 1), 256, nb * per, kargs!(j0, j1, j2, j3, j4, ops.len() as i32, xp, xstride as i32, cols as i32))
-                }?;
-                t0 += nb;
-            }
-            return Ok(());
-        }
         let cap = (sm.mvb_max.saturating_sub(lad_max) / per).min(SMALL_ROWS);
         if cap == 0 || ops.is_empty() || ops.len() > 5 {
             return Err(format!("qwen4 cuda: a small matvec of {} jobs over {cols} columns", ops.len()));
