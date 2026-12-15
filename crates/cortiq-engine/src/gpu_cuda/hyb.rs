@@ -3065,6 +3065,23 @@ pub(super) struct ExpertStream {
     /// for good (DeepSeek-V4.1 splits its experts between the card and the
     /// RAM tier this way); 0 for the other stacks.
     pinned: usize,
+    /// Experts built for good on other cards (DeepSeek-V4.1's expert
+    /// cards): a build of one here is a copy of that card's slot, over
+    /// NVLink where the cards have it, not a read of the file.
+    peers: Vec<PeerSlots>,
+    /// The RAM tier keeps the file's bytes, never a built layout (no
+    /// packing): the host computes from them (DeepSeek-V4.1's host tier).
+    keep_raw: bool,
+}
+
+/// Another card's built experts a stream may copy from (`ExpertStream::peers`).
+struct PeerSlots {
+    c: &'static Ctx,
+    /// The first slot's address there, and a slot's bytes (the stream's own).
+    base: u64,
+    slot: usize,
+    /// (stream layer, expert): its slot there and its jobs relative to it.
+    at: HashMap<(usize, usize), (usize, HyJob, HyJob)>,
 }
 
 /// A plan's routed experts stream through card slots (`experts_streamed`).
@@ -3426,7 +3443,7 @@ impl ExpertStream {
     fn prepack(&mut self, c: &Ctx, fx: &HFuncs) -> Res<()> {
         let total: usize = self.layers.iter().map(|l| l.fixed.iter().filter(|f| f.is_none()).count()).sum();
         let Some(r) = self.ram.as_ref() else { return Ok(()) };
-        if (r.owner.len() < total && !r.frozen) || !tier_pack_on() || std::env::var("CMF_HYB_TIER_PREPACK").as_deref() == Ok("0") {
+        if self.keep_raw || (r.owner.len() < total && !r.frozen) || !tier_pack_on() || std::env::var("CMF_HYB_TIER_PREPACK").as_deref() == Ok("0") {
             return Ok(());
         }
         // a frozen tier smaller than the experts: the ranked ones, else an even
@@ -3500,6 +3517,11 @@ impl ExpertStream {
         self.jobs[s] = jobs;
         self.put_jobs(c, li, e, jobs.0, jobs.1)?;
         Ok(jobs)
+    }
+
+    /// Whether another card holds expert `e` of stream layer `li` (`peers`).
+    pub(super) fn on_peer(&self, li: usize, e: usize) -> bool {
+        self.peers.iter().any(|p| p.at.contains_key(&(li, e)))
     }
 
     /// The slot a weight pointer lies in.
@@ -3586,16 +3608,23 @@ impl ExpertStream {
         let t = std::time::Instant::now();
         let ids = self.layers[li].experts[e];
         let tick = self.tick;
+        // built on another card: its slot copied over (the source never changes)
+        let peer = self.peers.iter().find_map(|p| p.at.get(&(li, e)).map(|&(ps, g, d)| (p, p.base + (ps * p.slot) as u64, g, d)));
         let raw = match self.ram.as_mut() {
-            Some(r) => r.get(&self.model, li, e, ids, tick),
-            None => None,
+            Some(r) if peer.is_none() => r.get(&self.model, li, e, ids, tick),
+            _ => None,
         };
         let base = self.pool.ptr + (s * self.slot) as u64;
         // the tier slot holding it, and its built layout when copied back
-        let ts = self.ram.as_ref().filter(|_| raw.is_some() && tier_pack_on()).and_then(|r| r.at.get(&(li, e)).copied());
+        let ts = self.ram.as_ref().filter(|_| raw.is_some() && tier_pack_on() && !self.keep_raw).and_then(|r| r.at.get(&(li, e)).copied());
         let packed = ts.and_then(|t| self.ram.as_ref().and_then(|r| r.packed.get(&t).copied()));
-        let jobs = match (ts, packed) {
-            (Some(t), Some((jg, jd, used))) => {
+        let jobs = match (ts, packed, peer) {
+            (_, _, Some((p, src, jg, jd))) => {
+                c.copy_from(base, p.c, src, self.slot.min(p.slot))?;
+                self.packed += 1;
+                (at_job(jg, base), at_job(jd, base))
+            }
+            (Some(t), Some((jg, jd, used)), None) => {
                 let r = self.ram.as_ref().ok_or("expert stream: no RAM tier")?;
                 let src = r.arena.host_mut(t * r.slot, used).ok_or("expert stream: a packed tier slot past its block")?;
                 // page-locked: the copy queues behind the work so far, no wait
@@ -3862,6 +3891,8 @@ pub(super) fn moe_row(
             sm_seen: 0,
             sm_built: 0,
             pinned: 0,
+            peers: Vec::new(),
+            keep_raw: false,
             hits: 0,
             load_ns: 0,
         };
@@ -6340,6 +6371,8 @@ fn build(
             sm_seen: 0,
             sm_built: 0,
             pinned: 0,
+            peers: Vec::new(),
+            keep_raw: false,
                 hits: 0,
                 load_ns: 0,
             };

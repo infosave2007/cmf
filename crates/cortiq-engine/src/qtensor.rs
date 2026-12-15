@@ -8403,6 +8403,64 @@ fn q4tp_matvec(
     dispatch_rows(pool, rows, &run);
 }
 
+/// Rows of a q4tp or q2tp payload held outside a `QTensor` (`bytes`: the
+/// tensor's bytes as the file holds them, no prism, row scale or column
+/// field) times `x`, on the host: the row kernels a mapped tensor's `matvec`
+/// runs, the int8 activations where they are on, or with `exact` the float
+/// rows (q4tp). The CUDA backend's experts in host memory, computed beside
+/// the card. False: another codec, or a payload shorter than the shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tiledp_rows_host(
+    dtype: TensorDtype,
+    bytes: &[u8],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+    pool: Option<&Pool>,
+    exact: bool,
+) -> bool {
+    if cols % GROUP_SIZE != 0 || x.len() < cols || out.len() < rows {
+        return false;
+    }
+    let (x, out) = (&x[..cols], &mut out[..rows]);
+    match dtype {
+        TensorDtype::Q4TiledP => {
+            let (_, codes, stride) = cortiq_core::quant::q4tp_sections(rows, cols);
+            if bytes.len() < codes + rows * stride {
+                return false;
+            }
+            if !exact {
+                q4tp_matvec(bytes, x, rows, cols, out, pool);
+                return true;
+            }
+            let gpr = cols / GROUP_SIZE;
+            let v = Q4tpView::new(bytes, rows, cols);
+            let out_addr = SendMut(out.as_mut_ptr());
+            let run = |start: usize, end: usize| {
+                with_krow(gpr, |sc| {
+                    for r in start..end {
+                        v.scales_into(r, gpr, sc);
+                        // SAFETY: disjoint row ranges per worker.
+                        unsafe { *out_addr.at(r) = q4tp_row_exact(v.nib, r, gpr, x, sc) };
+                    }
+                })
+            };
+            dispatch_rows(pool, rows, &run);
+            true
+        }
+        TensorDtype::Q2TiledP => {
+            let (_, codes, stride) = cortiq_core::quant::q2tp_sections(rows, cols);
+            if bytes.len() < codes + rows * stride {
+                return false;
+            }
+            q2tp_matvec(bytes, x, rows, cols, out, pool);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Fused two-input q4tp matvec — the SwiGLU gate/up pair. Weights and the
 /// row ladder are read once and spent on both activation streams.
 #[allow(clippy::too_many_arguments)]
@@ -18064,6 +18122,52 @@ mod tests {
         });
         assert!(panic.is_err());
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    /// `tiledp_rows_host` on one DeepSeek-V4.1-Flash expert (gate and up
+    /// 2304x5120, down 5120x2304, q4tp): the float rows and the int8 ones
+    /// agree, and with `CMF_HOST_EXPERT_BENCH=<threads>` both are timed (64
+    /// experts' bytes, so the reads come from memory and not the cache).
+    #[test]
+    fn tiledp_rows_host_expert() {
+        let (dim, inter) = (5120usize, 2304usize);
+        let g = synth_q4tp(inter, dim);
+        let d = synth_q4tp(dim, inter);
+        let x: Vec<f32> = (0..dim).map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 500.0).collect();
+        let a: Vec<f32> = (0..inter).map(|i| ((i * 104729 % 997) as f32 - 498.0) / 400.0).collect();
+        let (mut e1, mut e2) = (vec![0f32; inter], vec![0f32; inter]);
+        assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &g, &x, inter, dim, &mut e1, None, true));
+        assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &g, &x, inter, dim, &mut e2, None, false));
+        let (num, den) = e1.iter().zip(&e2).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*p as f64).powi(2)));
+        let rms = (num / den.max(1e-30)).sqrt();
+        eprintln!("host expert: int8 rows off the float ones by {rms:.2e} (relative RMS)");
+        assert!(rms < 2e-2, "int8 rows off the float ones by {rms:.2e}");
+        assert!(!tiledp_rows_host(TensorDtype::Q4TiledP, &g[..g.len() / 2], &x, inter, dim, &mut e1, None, true));
+        let Some(threads) = std::env::var("CMF_HOST_EXPERT_BENCH").ok().and_then(|v| v.trim().parse::<usize>().ok()) else { return };
+        let pool = Pool::with_spin(threads.max(1), 400_000);
+        let n = 64;
+        let gs: Vec<Vec<u8>> = (0..n).map(|_| g.clone()).collect();
+        let us: Vec<Vec<u8>> = (0..n).map(|_| g.clone()).collect();
+        let ds: Vec<Vec<u8>> = (0..n).map(|_| d.clone()).collect();
+        let bytes = (g.len() * 2 + d.len()) as f64;
+        for exact in [true, false] {
+            let (mut go, mut uo, mut dn) = (vec![0f32; inter], vec![0f32; inter], vec![0f32; dim]);
+            for round in 0..3 {
+                let t = std::time::Instant::now();
+                for k in 0..n {
+                    tiledp_rows_host(TensorDtype::Q4TiledP, &gs[k], &x, inter, dim, &mut go, Some(&pool), exact);
+                    tiledp_rows_host(TensorDtype::Q4TiledP, &us[k], &x, inter, dim, &mut uo, Some(&pool), exact);
+                    tiledp_rows_host(TensorDtype::Q4TiledP, &ds[k], &a, dim, inter, &mut dn, Some(&pool), exact);
+                }
+                let s = t.elapsed().as_secs_f64() / n as f64;
+                eprintln!(
+                    "host expert ({}, {threads} threads, round {round}): {:.3} ms, {:.1} GB/s",
+                    if exact { "float" } else { "int8" },
+                    s * 1e3,
+                    bytes / s / 1e9
+                );
+            }
+        }
     }
 
     #[test]

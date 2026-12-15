@@ -38,9 +38,16 @@ struct HyJob {
 };
 
 __device__ __forceinline__ u16 f2bf(float f) {
+#if __CUDA_ARCH__ >= 800
     u16 h;
     asm("{ cvt.rn.bf16.f32 %0, %1; }" : "=h"(h) : "f"(f));
     return h;
+#else
+    // Volta and Turing have no bf16 conversion: nearest even by hand, a NaN kept a quiet NaN
+    const u32 b = __float_as_uint(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return (u16)((b >> 16) | 0x40u);
+    return (u16)((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+#endif
 }
 __device__ __forceinline__ float h2f(u16 h) {
     float f;

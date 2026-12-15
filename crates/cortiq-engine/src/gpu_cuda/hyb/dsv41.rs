@@ -214,6 +214,15 @@ struct Dev {
     ringlen: usize,
     big: Option<Big>,
     stream: Option<ExpertStream>,
+    /// The expert cards past the primary one (`Remote`).
+    remotes: Vec<Remote>,
+    /// Where a streamed expert is held for good: `home[layer * e + expert]` =
+    /// r + 1 on expert card r; 0 elsewhere (the primary card, the RAM tier,
+    /// the file).
+    home: Vec<u8>,
+    host: Option<HostTier>,
+    /// A decode row's picks and the shared expert (`k + 1`).
+    k1: usize,
     /// Positions of the running sequence the caches hold.
     end: usize,
     invf_w: Buf,
@@ -276,6 +285,378 @@ unsafe impl Send for Dev {}
 /// (model, sequence, the stack on the card)
 static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
 static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Whether the cards of `CMF_CUDA_DEVICES` past the first hold experts for
+/// good when the experts stream (`Remote`): on when it lists several,
+/// `CMF_DSV41_CARDS=0` keeps them out.
+fn cards_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_DSV41_CARDS").as_deref() != Ok("0"))
+}
+
+/// Whether a decode row's picks that no card holds are computed on the host's
+/// cores beside the cards (`HostTier`, `CMF_DSV41_HOST=1`) instead of built
+/// into the primary card's slots.
+fn host_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_DSV41_HOST").as_deref() == Ok("1"))
+}
+
+/// The host tier's threads (`CMF_DSV41_HOST_THREADS`, default the cores past
+/// one; on a host of 16 threads or more, half of them: the rows are read at the
+/// memory bus's speed, a core's second thread adds nothing) spinning between
+/// a token's layers (`CMF_DSV41_HOST_SPIN`, default 400 000).
+fn host_pool() -> &'static crate::pool::Pool {
+    static P: std::sync::OnceLock<crate::pool::Pool> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let n = std::env::var("CMF_DSV41_HOST_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| {
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+            if n >= 16 { n / 2 } else { n.saturating_sub(1) }
+        });
+        let spin = std::env::var("CMF_DSV41_HOST_SPIN").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(400_000);
+        crate::pool::Pool::with_spin(n.max(1), spin)
+    })
+}
+
+/// A card past the primary one that holds experts for good: a decode row's
+/// picks among them run there, on the row's input planes copied over, their
+/// down rows written straight into the primary card's `dns` (peer access);
+/// a prompt call copies them over into the primary card's slots
+/// (`ExpertStream::peers`). Its buffers are freed with its card current.
+struct Remote {
+    c: &'static Ctx,
+    hfx: Arc<HFuncs>,
+    es: Option<ExpertStream>,
+    bufs: Option<RemoteBufs>,
+    /// Page-locked job staging: a stream layer's gate/up jobs, then its down
+    /// jobs, `k + 1` of each.
+    jh: Option<HostArena>,
+    /// Recorded after a row's launches there; the primary card waits for it.
+    ev: cs::CUevent,
+    picks: std::sync::atomic::AtomicU64,
+}
+
+/// An expert card's row buffers: the input planes, the gate/up products'
+/// planes and the jobs.
+struct RemoteBufs {
+    xp: [Buf; 2],
+    qq: [Buf; 2],
+    ja: Buf,
+}
+
+// SAFETY: the event and the buffers are used under the device's lock, with
+// their card made current first (`CardGuard`).
+unsafe impl Send for Remote {}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        let _on = super::super::CardGuard::enter(self.c);
+        let _ = self.c.sync();
+        if prof() {
+            eprintln!("deepseek_v41 expert card {}: {} picks", self.c.ordinal, self.picks.load(Ordering::Relaxed));
+        }
+        self.es = None;
+        self.bufs = None;
+        self.jh = None;
+        // SAFETY: made on this card; its stream drained above
+        unsafe {
+            let _ = cu::event::destroy(self.ev);
+        }
+    }
+}
+
+impl Remote {
+    /// Card `rc`'s kernels, row buffers and a stream of as many slots as its
+    /// free memory holds past `CMF_DSV41_CARD_RESERVE_MB` (default 768).
+    fn new(rc: &'static Ctx, model: &Arc<CmfModel>, layers: &[StreamLayer], slot: usize, k: usize, dim: usize, inter: usize) -> Res<Self> {
+        let _on = super::super::CardGuard::enter(rc);
+        let hfx = Arc::new(load_funcs(rc, 1, 128)?);
+        let hj = std::mem::size_of::<HyJob>();
+        let bufs = RemoteBufs {
+            xp: [Buf::direct(dim * 2 + 64)?, Buf::direct(dim * 2 + 64)?],
+            qq: [Buf::direct((k + 1) * inter * 2 + 64)?, Buf::direct((k + 1) * inter * 2 + 64)?],
+            ja: Buf::direct(2 * (k + 1) * hj + 64)?,
+        };
+        let jh = HostArena::new(layers.len().max(1) * 2 * (k + 1) * hj)?;
+        let reserve = std::env::var("CMF_DSV41_CARD_RESERVE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(768) << 20;
+        let total: usize = layers.iter().map(|l| l.experts.len()).sum();
+        // `CMF_DSV41_CARD_SLOTS`: at most that many a card (a test's mix of homes)
+        let cap = std::env::var("CMF_DSV41_CARD_SLOTS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(usize::MAX);
+        let n = (super::super::card_free().saturating_sub(reserve + slot) / slot.max(1)).min(total).min(cap);
+        if n == 0 {
+            return Err(format!("room for no expert of {} MB", slot >> 20));
+        }
+        let pool = Buf::direct(n * slot)?;
+        rc.resident.fetch_add(pool.bytes as u64, Ordering::Relaxed);
+        let es = ExpertStream {
+            model: model.clone(),
+            pool,
+            stage: Buf::direct(slot)?,
+            slot,
+            owner: vec![None; n],
+            jobs: vec![(job_zero(), job_zero()); n],
+            last: vec![0; n],
+            lru: (0..n).map(|s| std::cmp::Reverse((false, 0, s))).collect(),
+            tick: 0,
+            index: HashMap::new(),
+            layers: layers
+                .iter()
+                .map(|l| StreamLayer {
+                    experts: l.experts.clone(),
+                    inter: l.inter,
+                    hidden: l.hidden,
+                    tables: Vec::new(),
+                    act: l.act,
+                    marker: (job_zero(), job_zero()),
+                    slot_of: vec![None; l.experts.len()],
+                    fixed: vec![None; l.experts.len()],
+                })
+                .collect(),
+            ram: None,
+            loads: 0,
+            hits: 0,
+            load_ns: 0,
+            packed: 0,
+            ring: None,
+            ring_at: 0,
+            pack_left: 0,
+            ring_stream: 0,
+            sm_seen: 0,
+            sm_built: 0,
+            pinned: 0,
+            peers: Vec::new(),
+            keep_raw: false,
+        };
+        let ev = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
+        Ok(Remote { c: rc, hfx, es: Some(es), bufs: Some(bufs), jh: Some(jh), ev, picks: std::sync::atomic::AtomicU64::new(0) })
+    }
+
+    fn slots(&self) -> usize {
+        self.es.as_ref().map_or(0, ExpertStream::slots)
+    }
+
+    /// The experts `list` built into the card's slots for good, from the file.
+    fn fill(&mut self, list: &[(usize, usize)]) -> Res<()> {
+        let _on = super::super::CardGuard::enter(self.c);
+        let es = self.es.as_mut().ok_or("expert card: no stream")?;
+        for &(li, x) in list {
+            es.tick += 1;
+            let jobs = es.ensure(self.c, &self.hfx, li, x)?;
+            es.layers[li].fixed[x] = Some(jobs);
+        }
+        es.pinned = es.slots();
+        self.c.sync()
+    }
+
+    /// What the primary card's stream copies from: the experts of `list`, their
+    /// slots and jobs relative to them.
+    fn peer_slots(&self, list: &[(usize, usize)]) -> Option<PeerSlots> {
+        let es = self.es.as_ref()?;
+        let at = list
+            .iter()
+            .filter_map(|&(li, x)| {
+                let s = es.layers[li].slot_of[x]?;
+                let base = es.pool.ptr + (s * es.slot) as u64;
+                let (g, d) = es.jobs[s];
+                Some(((li, x), (s, rel_job(g, base), rel_job(d, base))))
+            })
+            .collect();
+        Some(PeerSlots { c: self.c, base: es.pool.ptr, slot: es.slot, at })
+    }
+}
+
+/// The expert cards: every card of `CMF_CUDA_DEVICES` past the first that
+/// reaches the primary one directly (each card's memory open to the other).
+fn remote_cards(c: &Ctx, model: &Arc<CmfModel>, layers: &[StreamLayer], slot: usize, k: usize, dim: usize, inter: usize) -> Vec<Remote> {
+    let mut out = Vec::new();
+    for &o in super::super::device_list().iter().skip(1) {
+        if o == c.ordinal {
+            continue;
+        }
+        let rc = match super::super::ctx_at(o) {
+            Ok(rc) => rc,
+            Err(e) => {
+                tracing::warn!("deepseek_v41 on CUDA: card {o} left out of the experts: {e}");
+                continue;
+            }
+        };
+        let _ = c.current();
+        if !c.peer_with(rc) {
+            tracing::warn!("deepseek_v41 on CUDA: card {o} left out of the experts: no direct access between it and card {}", c.ordinal);
+            continue;
+        }
+        match Remote::new(rc, model, layers, slot, k, dim, inter) {
+            Ok(r) => out.push(r),
+            Err(e) => tracing::warn!("deepseek_v41 on CUDA: card {o} left out of the experts: {e}"),
+        }
+    }
+    let _ = c.current();
+    out
+}
+
+/// The host's share of a decode row's experts (`host_on`): the picks no card
+/// holds, computed on the host's cores from the RAM tier's raw bytes (the
+/// file's pages for the ones it lacks) while the cards run theirs, as the
+/// card computes them (float input, clamped SwiGLU, the down row unweighted);
+/// the rows queued into the primary card's `dns` from page-locked memory.
+struct HostTier {
+    /// A stream layer's `k + 1` rows of `dim` floats each.
+    out: HostArena,
+    rows_per_layer: usize,
+    dim: usize,
+    /// The float row kernels (`CMF_DSV41_HOST_EXACT=0`: the int8 ones).
+    exact: bool,
+    picks: std::sync::atomic::AtomicU64,
+    ns: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for HostTier {
+    fn drop(&mut self) {
+        if prof() {
+            let n = self.picks.load(Ordering::Relaxed);
+            eprintln!(
+                "deepseek_v41 host tier: {n} picks, {:.3} ms each",
+                self.ns.load(Ordering::Relaxed) as f64 / 1e6 / n.max(1) as f64
+            );
+        }
+    }
+}
+
+/// A decode row's picks the primary card's slots do not take: by expert card
+/// and on the host, each `(pick, expert)`; the row's input for the host.
+#[derive(Default)]
+struct Split {
+    cards: Vec<Vec<(usize, usize)>>,
+    host: Vec<(usize, usize)>,
+    x: Vec<f32>,
+}
+
+/// Expert `e` of stream layer `li`'s three payloads (gate, up, down) as the
+/// file holds them: from the RAM tier when it keeps them raw, else the file's
+/// pages.
+fn host_bytes(es: &ExpertStream, li: usize, e: usize) -> Option<[&[u8]; 3]> {
+    let (g, u, d) = es.layers[li].experts[e];
+    let m = &es.model;
+    let ids = [g, u, d];
+    if let Some(r) = es.ram.as_ref() {
+        if let Some(&t) = r.at.get(&(li, e)).filter(|t| !r.packed.contains_key(t)) {
+            let mut off = t * r.slot;
+            let mut out: [&[u8]; 3] = [&[]; 3];
+            let mut ok = true;
+            for (k, &i) in ids.iter().enumerate() {
+                let len = m.tensors.get(i)?.nbytes as usize;
+                match r.arena.host_mut(off, len) {
+                    Some(b) => out[k] = &*b,
+                    None => ok = false,
+                }
+                off += len.next_multiple_of(256);
+            }
+            if ok {
+                return Some(out);
+            }
+        }
+    }
+    Some([m.entry_bytes(m.tensors.get(g)?), m.entry_bytes(m.tensors.get(u)?), m.entry_bytes(m.tensors.get(d)?)])
+}
+
+/// A decode row's picks on expert card `r`: the input planes copied over, the
+/// jobs from its slots (their down rows into the primary card's `dns` at
+/// their picks), gate/up and down launched there, its event recorded.
+unsafe fn remote_row(c: &Ctx, d: &Dev, dim: usize, r: usize, li: usize, picks: &[(usize, usize)], px: &Planes) -> Res<()> {
+    let rm = d.remotes.get(r).ok_or("expert card: none such")?;
+    let (es, b, jh) = (rm.es.as_ref().ok_or("expert card: no stream")?, rm.bufs.as_ref().ok_or("expert card: no buffers")?, rm.jh.as_ref().ok_or("expert card: no staging")?);
+    let (inter, kk, sk) = (d.inter, picks.len(), d.k1);
+    let (bpg, bpd) = ((2 * inter).div_ceil(16), dim.div_ceil(16));
+    let hj = std::mem::size_of::<HyJob>();
+    let mut jobs = vec![job_zero(); 2 * kk];
+    for (i, &(s, e)) in picks.iter().enumerate() {
+        let slot = es.layers[li].slot_of[e].ok_or("expert card: a pick it does not hold")?;
+        let (mut g, mut dj) = es.jobs[slot];
+        (g.y, g.res, g.ystride, g.blk0, g.xoff) = (b.qq[0].ptr + (i * inter * 2) as u64, b.qq[1].ptr + (i * inter * 2) as u64, inter as i32, (i * bpg) as i32, 0);
+        (dj.y, dj.res, dj.ystride, dj.blk0, dj.xoff) = (d.dns.ptr + (s * dim * 4) as u64, 0, dim as i32, (i * bpd) as i32, (i * inter) as i32);
+        jobs[i] = g;
+        jobs[kk + i] = dj;
+    }
+    let stage = jh.host_mut(li * 2 * sk * hj, 2 * kk * hj).ok_or("expert card: staging past its block")?;
+    // SAFETY: HyJob is repr(C) plain data
+    stage.copy_from_slice(unsafe { std::slice::from_raw_parts(jobs.as_ptr().cast::<u8>(), 2 * kk * hj) });
+    let _on = super::super::CardGuard::enter(rm.c);
+    let rc = rm.c;
+    rc.copy_from(b.xp[0].ptr, c, px.p0, dim * 2)?;
+    rc.copy_from(b.xp[1].ptr, c, px.p1, dim * 2)?;
+    unsafe { put_async(b.ja.ptr, stage, rc.stream)? };
+    let (ga, da) = (b.ja.ptr, b.ja.ptr + (kk * hj) as u64);
+    let (n_i, hi, in_i, one) = (kk as i32, dim as i32, inter as i32, 1i32);
+    let (x0, x1, q0, q1) = (b.xp[0].ptr, b.xp[1].ptr, b.qq[0].ptr, b.qq[1].ptr);
+    let k = rm.hfx.mmp[0][0][1];
+    unsafe {
+        rc.launch(k, ((kk * bpg) as u32, 1), 32 * 16, 0, kargs!(ga, n_i, x0, x1, x1, hi, one, hi))?;
+        rc.launch(k, ((kk * bpd) as u32, 1), 32 * 16, 0, kargs!(da, n_i, q0, q1, q1, in_i, one, in_i))?;
+    }
+    rc.record_event(rm.ev)?;
+    rm.picks.fetch_add(kk as u64, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The RAM tier filled with its ranked experts' raw bytes, a layer at a time
+/// (the host tier reads them; no layout is built into it).
+fn host_fill(es: &mut ExpertStream) {
+    let t = std::time::Instant::now();
+    let Some(rank) = es.ram.as_ref().and_then(|r| r.rank.clone()) else { return };
+    for (li, ids) in rank.iter().enumerate().take(es.layers.len()) {
+        es.tick += 1;
+        let want: Vec<(usize, (usize, usize, usize))> = ids.iter().filter_map(|&x| es.layers[li].experts.get(x).map(|&ids| (x, ids))).collect();
+        let (model, tick) = (es.model.clone(), es.tick);
+        for part in want.chunks(64) {
+            if let Some(r) = es.ram.as_mut() {
+                r.fill_many(&model, li, part, tick);
+            }
+        }
+    }
+    tracing::info!(
+        "deepseek_v41 on CUDA: host memory tier filled with {} experts in {:.1} s",
+        es.ram.as_ref().map_or(0, |r| r.at.len()),
+        t.elapsed().as_secs_f64()
+    );
+}
+
+/// A decode row's picks on the host: each expert's gate and up rows, the
+/// clamped SwiGLU, its down row, queued into the primary card's `dns`.
+unsafe fn host_row(c: &Ctx, d: &Dev, h: &HostTier, es: &ExpertStream, li: usize, picks: &[(usize, usize)], x: &[f32]) -> Res<()> {
+    let t = std::time::Instant::now();
+    let (dim, inter, lim) = (h.dim, d.inter, es.layers[li].act.1);
+    let pool = Some(host_pool());
+    let (mut g, mut u) = (vec![0f32; inter], vec![0f32; inter]);
+    for &(s, e) in picks {
+        let w = host_bytes(es, li, e).ok_or("host tier: an expert outside the file")?;
+        let (gi, _, di) = es.layers[li].experts[e];
+        let dt = es.model.tensors[gi].dtype;
+        let dt2 = es.model.tensors[di].dtype;
+        let at = (li * h.rows_per_layer + s) * dim * 4;
+        let row = h.out.host_mut(at, dim * 4).ok_or("host tier: a row past its block")?.as_mut_ptr();
+        // SAFETY: page-locked bytes of this pick alone, 4-aligned (`at` a
+        // multiple of 4 in a page-aligned block)
+        let out = unsafe { std::slice::from_raw_parts_mut(row.cast::<f32>(), dim) };
+        let ok = crate::qtensor::tiledp_rows_host(dt, w[0], x, inter, dim, &mut g, pool, h.exact)
+            && crate::qtensor::tiledp_rows_host(dt, w[1], x, inter, dim, &mut u, pool, h.exact);
+        if !ok {
+            return Err(format!("host tier: an expert of {dt:?} outside the host's kernels"));
+        }
+        for (a, &b) in g.iter_mut().zip(&u) {
+            let (gv, uv) = if lim > 0.0 { (a.min(lim), b.clamp(-lim, lim)) } else { (*a, b) };
+            *a = gv / (1.0 + (-gv).exp()) * uv;
+        }
+        if !crate::qtensor::tiledp_rows_host(dt2, w[2], &g, dim, inter, out, pool, h.exact) {
+            return Err(format!("host tier: an expert of {dt2:?} outside the host's kernels"));
+        }
+        // SAFETY: the row written above; the next write of it is a token later,
+        // after the card's wait in `stream_row`
+        unsafe { put_async(d.dns.ptr + (s * dim * 4) as u64, std::slice::from_raw_parts(row, dim * 4), c.stream)? };
+    }
+    h.picks.fetch_add(picks.len() as u64, Ordering::Relaxed);
+    h.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    Ok(())
+}
 
 const STAGES: [&str; 12] = ["engram", "mixes in", "q/kv", "compress", "index", "attention", "out proj", "streams", "router", "stream fix", "gate/up", "down"];
 static STAGE_NS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
@@ -916,6 +1297,10 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         ringlen,
         big,
         stream: None,
+        remotes: Vec::new(),
+        home: Vec::new(),
+        host: None,
+        k1: k + 1,
         end: 0,
         invf_w: f32b(&g.inv_freq_window)?,
         invf_c: f32b(&g.inv_freq_compress)?,
@@ -991,7 +1376,52 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         let (ranked, profiled) = expert_rank(model, nl, e);
         let room = if pin_on() { n.saturating_sub(calls).min(total) } else { 0 };
         let pins: Vec<(usize, usize)> = ranked.iter().copied().filter(|&(l, x)| x < stream_layers[l].experts.len()).take(room).collect();
-        let tier_cap = need_exp / total.max(1) * total.saturating_sub(pins.len());
+        // the expert cards: the next hottest, each as many as its slots hold
+        let mut remotes = if cards_on() { remote_cards(c, model, &stream_layers, slot, k, dim, inter) } else { Vec::new() };
+        let mut taken = vec![false; nl * e];
+        for &(l, x) in &pins {
+            taken[l * e + x] = true;
+        }
+        let mut home = vec![0u8; nl * e];
+        let mut assign: Vec<Vec<(usize, usize)>> = vec![Vec::new(); remotes.len()];
+        {
+            let rest: Vec<(usize, usize)> = ranked.iter().copied().filter(|&(l, x)| x < stream_layers[l].experts.len() && !taken[l * e + x]).collect();
+            let mut at = 0;
+            for (r, rm) in remotes.iter().enumerate() {
+                for &(l, x) in rest.iter().skip(at).take(rm.slots()) {
+                    taken[l * e + x] = true;
+                    home[l * e + x] = r as u8 + 1;
+                    assign[r].push((l, x));
+                }
+                at += assign[r].len();
+            }
+        }
+        let on_cards = pins.len() + assign.iter().map(Vec::len).sum::<usize>();
+        // the host tier: every streamed expert of one codec its kernels take
+        let host = if host_on() {
+            let dt = stream_layers.iter().flat_map(|l| &l.experts).map(|&(g, u, dd)| [g, u, dd].map(|i| model.tensors.get(i).map(|t| t.dtype)));
+            let one = dt.flatten().collect::<Option<Vec<_>>>().is_some_and(|v| v.iter().all(|t| matches!(t, D::Q4TiledP | D::Q2TiledP)));
+            if one {
+                Some(HostTier {
+                    out: HostArena::new(nl * (k + 1) * dim * 4)?,
+                    rows_per_layer: k + 1,
+                    dim,
+                    exact: std::env::var("CMF_DSV41_HOST_EXACT").as_deref() != Ok("0"),
+                    picks: std::sync::atomic::AtomicU64::new(0),
+                    ns: std::sync::atomic::AtomicU64::new(0),
+                })
+            } else {
+                tracing::info!("deepseek_v41 on CUDA: no host tier (experts outside q4tp and q2tp)");
+                None
+            }
+        } else {
+            None
+        };
+        // the RAM tier: what the cards leave, or `CMF_DSV41_RAM_GB`
+        let tier_cap = match std::env::var("CMF_DSV41_RAM_GB").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+            Some(gb) => (gb * 1e9) as usize,
+            None => need_exp / total.max(1) * total.saturating_sub(on_cards),
+        };
         let mut es = ExpertStream {
             model: model.clone(),
             pool,
@@ -1016,20 +1446,55 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             sm_seen: 0,
             sm_built: 0,
             pinned: 0,
+            peers: Vec::new(),
+            keep_raw: host.is_some(),
         };
         // pinned first, into the lowest slots, read from the file (the tier
-        // is made after them and never holds them); then the tier
-        for &(li, x) in &pins {
-            es.tick += 1;
-            let jobs = es.ensure(c, &d.hfx, li, x)?;
-            es.layers[li].fixed[x] = Some(jobs);
-        }
+        // is made after them and never holds them), the expert cards' at once
+        // on their own threads; then the tier
+        let t_pin = std::time::Instant::now();
+        let built: Res<()> = std::thread::scope(|sc| {
+            let hs: Vec<_> = remotes.iter_mut().zip(&assign).map(|(rm, a)| sc.spawn(move || rm.fill(a))).collect();
+            let mut r0: Res<()> = Ok(());
+            for &(li, x) in &pins {
+                es.tick += 1;
+                match es.ensure(c, &d.hfx, li, x) {
+                    Ok(jobs) => es.layers[li].fixed[x] = Some(jobs),
+                    Err(err) => {
+                        r0 = Err(err);
+                        break;
+                    }
+                }
+            }
+            for h in hs {
+                let r = h.join().map_err(|_| "expert card: its builder panicked".to_string()).and_then(|r| r);
+                if r0.is_ok() {
+                    r0 = r;
+                }
+            }
+            r0
+        });
+        let _ = c.current();
+        built?;
         es.pinned = pins.len();
+        for (rm, a) in remotes.iter().zip(&assign) {
+            es.peers.extend(rm.peer_slots(a));
+            tracing::info!(
+                "deepseek_v41 on CUDA: card {} holds {} experts ({:.1} GB) for good, the hottest after card {}'s",
+                rm.c.ordinal,
+                a.len(),
+                (a.len() * slot) as f64 / 1e9,
+                c.ordinal
+            );
+        }
+        if !remotes.is_empty() {
+            tracing::info!("deepseek_v41 on CUDA: the cards' experts built in {:.1} s", t_pin.elapsed().as_secs_f64());
+        }
         es.ram = ram_tier(model, &kinds, tier_cap).map(|mut r| {
-            r.frozen = !pins.is_empty();
-            if r.frozen && profiled && r.owner.len() < total - pins.len() {
+            r.frozen = on_cards > 0;
+            if r.frozen && profiled && r.owner.len() < total - on_cards {
                 let mut rank = vec![Vec::new(); nl];
-                for &(l, x) in ranked[pins.len()..].iter().take(r.owner.len()) {
+                for &(l, x) in ranked.iter().filter(|&&(l, x)| x < e && !taken[l * e + x]).take(r.owner.len()) {
                     rank[l].push(x);
                 }
                 r.rank = Some(rank);
@@ -1054,8 +1519,21 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             if profiled { " (hottest first by the routing profile)" } else { "" },
             es.ram.as_ref().map_or("off".into(), |r| format!("of {} experts", r.owner.len()))
         );
-        es.prepack(c, &d.hfx)?;
+        if host.is_some() {
+            host_fill(&mut es);
+        } else {
+            es.prepack(c, &d.hfx)?;
+        }
+        tracing::info!(
+            "deepseek_v41 on CUDA: {} experts on the cards for good, {} in host memory; a decode row's others {}",
+            on_cards,
+            es.ram.as_ref().map_or(0, |r| r.owner.len()),
+            if host.is_some() { format!("on the host's cores ({} threads)", host_pool().n_workers()) } else { "built into the primary card's slots".into() }
+        );
         d.stream = Some(es);
+        d.remotes = remotes;
+        d.home = home;
+        d.host = host;
     }
     tracing::info!(
         "deepseek_v41 on CUDA: {} layers of {e} experts{}, {:.1} GB on the card, {:.2} GB of caches for {ctx} positions, prompt calls of {rows} rows, built in {:.1} s; {}",
@@ -1531,9 +2009,20 @@ unsafe fn moe1(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&m
             ),
         )?;
         st(c, 8, tp)?;
-        if let Some(es) = es {
-            stream_row(c, fx, es, li, d, s_n)?;
-            st(c, 9, tp)?;
+        let mut es = es;
+        let split = match es.as_deref_mut() {
+            Some(es) => {
+                let sp = stream_row(c, fx, es, li, d, s_n)?;
+                st(c, 9, tp)?;
+                sp
+            }
+            None => Split::default(),
+        };
+        // the expert cards' picks first: they run there while this card runs its own
+        for (r, picks) in split.cards.iter().enumerate() {
+            if !picks.is_empty() {
+                remote_row(c, d, dim, r, li, picks, px)?;
+            }
         }
         let go = |kd: Option<usize>, jobs: u64, p: (u64, u64), stride: i32, blocks: u32| -> Res<()> {
             let k = kd.map_or(fx.mmp[0][0][1], |q| fx.mmpk[0][0][1][q]);
@@ -1542,6 +2031,16 @@ unsafe fn moe1(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&m
         go(l.kd.0, d.gu_a.ptr, (px.p0, px.p1), hi, s_n as u32 * bpg)?;
         st(c, 10, tp)?;
         go(l.kd.1, d.dn_a.ptr, (d.qq[0].ptr, d.qq[1].ptr), in_i, s_n as u32 * bpd)?;
+        // the host's picks meanwhile; their rows queued behind this card's
+        if !split.host.is_empty() {
+            let (h, es) = (d.host.as_ref().ok_or("host tier: none")?, es.as_deref().ok_or("host tier: no stream")?);
+            host_row(c, d, h, es, li, &split.host, &split.x)?;
+        }
+        for (r, picks) in split.cards.iter().enumerate() {
+            if !picks.is_empty() {
+                c.wait_event(d.remotes[r].ev)?;
+            }
+        }
         st(c, 11, tp)
     }
 }
@@ -1558,18 +2057,24 @@ fn stream_fetch(es: &mut ExpertStream, li: usize, missing: &[usize]) {
     }
 }
 
-/// After a decode row's picks: the missing experts into slots, their jobs
-/// written over the call's.
-unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: &Dev, s_n: usize) -> Res<()> {
+/// After a decode row's picks: the ones an expert card holds and, with the
+/// host tier, the ones no card holds left to them (their jobs here emptied);
+/// the other missing experts into slots, their jobs written over the call's.
+unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: &Dev, s_n: usize) -> Res<Split> {
     let (mut ga, mut da) = (vec![job_zero(); s_n], vec![job_zero(); s_n]);
+    let mut sp = Split { cards: vec![Vec::new(); d.remotes.len()], ..Split::default() };
     unsafe {
         cu::memcpy_dtoh_async(&mut ga, d.gu_a.ptr, c.stream).map_err(derr)?;
         cu::memcpy_dtoh_async(&mut da, d.dn_a.ptr, c.stream).map_err(derr)?;
+        if d.host.is_some() {
+            sp.x = vec![0f32; d.host.as_ref().map_or(0, |h| h.dim)];
+            cu::memcpy_dtoh_async(&mut sp.x, d.x.ptr, c.stream).map_err(derr)?;
+        }
     }
     c.sync()?;
     es.tick += 1;
     let mut missing = Vec::new();
-    for j in &ga[..s_n - 1] {
+    for (s, j) in ga[..s_n - 1].iter().enumerate() {
         if j.w != 0 {
             if let Some(s) = es.slot_at(j.w) {
                 es.touch(s, es.tick);
@@ -1580,23 +2085,39 @@ unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: 
             if e >= es.layers[li].experts.len() {
                 return Err("expert stream: a pick past the layer's experts".into());
             }
-            missing.push(e);
+            match d.home.get(li * d.e + e).copied().unwrap_or(0) {
+                r @ 1.. if (r as usize) <= sp.cards.len() => sp.cards[r as usize - 1].push((s, e)),
+                _ if d.host.is_some() => sp.host.push((s, e)),
+                _ => missing.push(e),
+            }
         }
     }
-    if missing.is_empty() {
-        return Ok(());
+    if missing.is_empty() && sp.cards.iter().all(Vec::is_empty) && sp.host.is_empty() {
+        return Ok(sp);
     }
-    stream_fetch(es, li, &missing);
-    for (g, dn) in ga.iter_mut().zip(da.iter_mut()).take(s_n - 1).filter(|(g, _)| g.w == 0) {
-        let (gj, dj) = es.ensure(c, fx, li, (g.pad - 1) as usize)?;
-        for (j, s) in [(g, gj), (dn, dj)] {
-            (j.w, j.aux0, j.aux1, j.kind, j.lim, j.pad) = (s.w, s.aux0, s.aux1, s.kind, s.lim, 0);
+    if !sp.host.is_empty() {
+        let ids: Vec<usize> = sp.host.iter().map(|&(_, e)| e).collect();
+        stream_will_need(&es.model, &es.layers[li], &ids, es.ram.as_ref().map(|r| (r, li)));
+    }
+    // the picks run elsewhere: no blocks here, their rows written into `dns` there
+    for &(s, _) in sp.cards.iter().flatten().chain(&sp.host) {
+        ga[s].rows = 0;
+        da[s].rows = 0;
+    }
+    if !missing.is_empty() {
+        stream_fetch(es, li, &missing);
+        for (g, dn) in ga.iter_mut().zip(da.iter_mut()).take(s_n - 1).filter(|(g, _)| g.w == 0 && g.rows > 0) {
+            let (gj, dj) = es.ensure(c, fx, li, (g.pad - 1) as usize)?;
+            for (j, s) in [(g, gj), (dn, dj)] {
+                (j.w, j.aux0, j.aux1, j.kind, j.lim, j.pad) = (s.w, s.aux0, s.aux1, s.kind, s.lim, 0);
+            }
         }
     }
     unsafe {
         htod(d.gu_a.ptr, &ga)?;
-        htod(d.dn_a.ptr, &da)
+        htod(d.dn_a.ptr, &da)?;
     }
+    Ok(sp)
 }
 
 /// The experts of `n` rows, grouped by expert, into `y`: the router, every
@@ -1666,7 +2187,9 @@ unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d:
         }
     }
     if !missing.is_empty() {
-        stream_fetch(es, li, &missing);
+        // the expert cards' own come over from them, not from the file
+        let fetch: Vec<usize> = missing.iter().copied().filter(|&e| !es.on_peer(li, e)).collect();
+        stream_fetch(es, li, &fetch);
         for e in missing {
             es.ensure(c, fx, li, e)?;
         }

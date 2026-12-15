@@ -63,11 +63,31 @@ __device__ __forceinline__ void hdpl(const u16* p, float* o) {
 
 // bf16 planes of the tensor-core small path (see its section below).
 __device__ __forceinline__ u16 f2bf(float f) {
+#if __CUDA_ARCH__ >= 800
     u16 h;
     asm("{ cvt.rn.bf16.f32 %0, %1; }" : "=h"(h) : "f"(f));
     return h;
+#else
+    // Volta and Turing have no bf16 conversion: nearest even by hand, a NaN kept a quiet NaN
+    const u32 b = __float_as_uint(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return (u16)((b >> 16) | 0x40u);
+    return (u16)((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+#endif
 }
 __device__ __forceinline__ float bf2f(u16 h) { return __uint_as_float((u32)h << 16); }
+// fma.rn.bf16x2, half by half (sm_80 and later); Volta and Turing in f32 and rounded once to bf16, the same
+// value wherever the f32 product is exact, as in every use here (small integers and the constants that shift them)
+__device__ __forceinline__ u32 fma_bf16x2(u32 a, u32 b, u32 c) {
+#if __CUDA_ARCH__ >= 800
+    u32 d;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#else
+    const float lo = fmaf(bf2f((u16)(a & 0xFFFFu)), bf2f((u16)(b & 0xFFFFu)), bf2f((u16)(c & 0xFFFFu)));
+    const float hi = fmaf(bf2f((u16)(a >> 16)), bf2f((u16)(b >> 16)), bf2f((u16)(c >> 16)));
+    return (u32)f2bf(lo) | ((u32)f2bf(hi) << 16);
+#endif
+}
 
 // Planes an input row of the tensor-core path is split into: 2 bf16 parts
 // carry ~17 significant bits a value (a dot product of 5120 lands within
@@ -794,7 +814,7 @@ __device__ __forceinline__ u32 a_reg(u32 X, int m) {
     u32 h;
     asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(h) : "r"(X >> (4 * m)), "r"(0x000F000Fu), "r"(0x43004300u));
     u32 r;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(h), "r"(0x3F803F80u), "r"(0xC308C308u));
+    r = fma_bf16x2(h, 0x3F803F80u, 0xC308C308u);
     return r;
 }
 
@@ -825,7 +845,7 @@ __device__ __forceinline__ u32 a_q1(u32 D, int r) {
 __device__ __forceinline__ u32 a_q1t(u32 W, int r) {
     const u32 h = ((W >> (2 * r)) & 0x00030003u) | 0x43004300u;
     u32 v;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(h), "r"(0x3F803F80u), "r"(0xC301C301u));
+    v = fma_bf16x2(h, 0x3F803F80u, 0xC301C301u);
     return v;
 }
 
@@ -836,11 +856,11 @@ __device__ __forceinline__ u32 a_q2(u32 W, int r, bool aff) {
     const u32 h = ((W >> (2 * r)) & 0x00030003u) | 0x43004300u;
     u32 v;
     if (aff) {
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(h), "r"(0x3F803F80u), "r"(0xC301C301u));
+        v = fma_bf16x2(h, 0x3F803F80u, 0xC301C301u);
     } else {
         u32 c;
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(c) : "r"(h), "r"(0x3F803F80u), "r"(0xC300C300u));
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(c), "r"(0x40004000u), "r"(0xC040C040u));
+        c = fma_bf16x2(h, 0x3F803F80u, 0xC300C300u);
+        v = fma_bf16x2(c, 0x40004000u, 0xC040C040u);
     }
     return v;
 }
@@ -851,7 +871,7 @@ __device__ __forceinline__ u32 a_q4g(u32 W, int r) {
     const u32 t = W >> (8 * r);
     const u32 h = (t & 0xFu) | ((t & 0xF0u) << 12) | 0x43004300u;
     u32 v;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(h), "r"(0x3F803F80u), "r"(0xC308C308u));
+    v = fma_bf16x2(h, 0x3F803F80u, 0xC308C308u);
     return v;
 }
 
@@ -895,11 +915,45 @@ __device__ __forceinline__ u32 field_plane(u32 w0, u32 w1, float2 f, int pl) {
     return (u32)a | ((u32)b << 16);
 }
 
+#if __CUDA_ARCH__ < 800
+// c += four products of bf16 pairs: x, y one row's k (k, k + 1) and (k + 8, k + 9), u, v a column's same k
+__device__ __forceinline__ float dot4bf(u32 x, u32 y, u32 u, u32 v, float c) {
+    c = fmaf(__uint_as_float(x << 16), __uint_as_float(u << 16), c);
+    c = fmaf(__uint_as_float(x & 0xFFFF0000u), __uint_as_float(u & 0xFFFF0000u), c);
+    c = fmaf(__uint_as_float(y << 16), __uint_as_float(v << 16), c);
+    return fmaf(__uint_as_float(y & 0xFFFF0000u), __uint_as_float(v & 0xFFFF0000u), c);
+}
+#endif
+
 __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    // Volta and Turing have no bf16 tensor-core shape: the same product by the warp's lanes in f32 (a product of
+    // two bf16 is exact there). Lane (g, t) = (lane / 4, lane % 4) holds A's rows g, g + 8 at k 2t, 2t + 1 (a0, a1)
+    // and 2t + 8, 2t + 9 (a2, a3), B's column g at those k (b0, b1), and C's rows g, g + 8 at columns 2t, 2t + 1.
+    // Quarter q of k: row g's A from lane 4g + q, columns 2t and 2t + 1's B from lanes 8t + q and 8t + 4 + q.
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    float s0 = c[0], s1 = c[1], s2 = c[2], s3 = c[3];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        const u32 r0 = __shfl_sync(FULL, a0, 4 * g + q), r1 = __shfl_sync(FULL, a1, 4 * g + q);
+        const u32 r2 = __shfl_sync(FULL, a2, 4 * g + q), r3 = __shfl_sync(FULL, a3, 4 * g + q);
+        const u32 p0 = __shfl_sync(FULL, b0, 8 * t + q), p1 = __shfl_sync(FULL, b1, 8 * t + q);
+        const u32 q0 = __shfl_sync(FULL, b0, 8 * t + 4 + q), q1 = __shfl_sync(FULL, b1, 8 * t + 4 + q);
+        s0 = dot4bf(r0, r2, p0, p1, s0);
+        s1 = dot4bf(r0, r2, q0, q1, s1);
+        s2 = dot4bf(r1, r3, p0, p1, s2);
+        s3 = dot4bf(r1, r3, q0, q1, s3);
+    }
+    c[0] = s0;
+    c[1] = s1;
+    c[2] = s2;
+    c[3] = s3;
+#endif
 }
 
 // A block of 32 KS threads takes TB tiles; its KS warps take contiguous
