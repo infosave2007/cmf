@@ -281,6 +281,28 @@ const STAGES: [&str; 12] = ["engram", "mixes in", "q/kv", "compress", "index", "
 static STAGE_NS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static PROF_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The streamed experts hottest first, `(layer, expert)`: the routing profile
+/// of `CMF_DSV41_PROFILE`, else the one beside the file (`<file>.profile`, the
+/// layout `CMF_QWEN_PROFILE` reads), then every expert not named, the first of
+/// each layer before the second (an even share by index when there is no
+/// profile). The flag: a profile was read.
+fn expert_rank(model: &CmfModel, nl: usize, ne: usize) -> (Vec<(usize, usize)>, bool) {
+    let path = std::env::var("CMF_DSV41_PROFILE").unwrap_or_else(|_| model.path.with_extension("profile").to_string_lossy().into_owned());
+    let mut list = crate::qwen4_exp::ExpertProfile::load(&path, nl, ne).map(|p| p.ranked()).unwrap_or_default();
+    let profiled = !list.is_empty();
+    let mut chosen = vec![false; nl * ne];
+    list.retain(|&(l, x)| l < nl && x < ne && !std::mem::replace(&mut chosen[l * ne + x], true));
+    for x in 0..ne {
+        for l in 0..nl {
+            if !chosen[l * ne + x] {
+                chosen[l * ne + x] = true;
+                list.push((l, x));
+            }
+        }
+    }
+    (list, profiled)
+}
+
 /// Whether a streaming card pins experts for good in the slots a call does
 /// not need (`CMF_DSV41_PIN=0`: every slot a cache of the last picks, the
 /// RAM tier sized for all the experts).
@@ -624,7 +646,8 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
     // RTX PRO 6000 with the 128-expert cut: 60.7 tok/s without, 20.5 with)
     if let Some(d) = drafter {
         let need = draft_bytes(d, cfg, rows);
-        let asked = std::env::var("CMF_DSV41_SPEC").ok().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > 0);
+        // `CMF_DSV41_SPEC=auto` loads it and lets the timed rounds pick the drafts
+        let asked = std::env::var("CMF_DSV41_SPEC").is_ok_and(|v| v.trim() == "auto" || v.trim().parse::<usize>().is_ok_and(|n| n > 0));
         let fits = if streamed { asked && need * 8 <= free } else { plan.beside(cfg, ctx, rows.min(128)) + all + need <= free };
         if fits {
             plan.dense += need;
@@ -959,13 +982,16 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         let pool = Buf::direct(n * slot)?;
         c.resident.fetch_add(pool.bytes as u64, Ordering::Relaxed);
         let kinds = stream_layers[0].experts.clone();
-        // the slots past a call's picks pin experts for good, an even share of
-        // every layer; the RAM tier is sized for the others alone
+        // the slots past a call's picks pin experts for good, the hottest by
+        // the routing profile first (as Qwen4's bank fills); the RAM tier is
+        // sized for the others alone and holds the next hottest
         let nl = stream_layers.len().max(1);
         let total = stream_layers.iter().map(|l| l.experts.len()).sum::<usize>();
         let calls = 2 * e.min(rows * k).max(k) + 16;
-        let per = if pin_on() { (n.saturating_sub(calls) / nl).min(e) } else { 0 };
-        let tier_cap = need_exp / total.max(1) * total.saturating_sub(per * nl);
+        let (ranked, profiled) = expert_rank(model, nl, e);
+        let room = if pin_on() { n.saturating_sub(calls).min(total) } else { 0 };
+        let pins: Vec<(usize, usize)> = ranked.iter().copied().filter(|&(l, x)| x < stream_layers[l].experts.len()).take(room).collect();
+        let tier_cap = need_exp / total.max(1) * total.saturating_sub(pins.len());
         let mut es = ExpertStream {
             model: model.clone(),
             pool,
@@ -993,16 +1019,21 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         };
         // pinned first, into the lowest slots, read from the file (the tier
         // is made after them and never holds them); then the tier
-        for li in 0..es.layers.len() {
+        for &(li, x) in &pins {
             es.tick += 1;
-            for x in 0..per.min(es.layers[li].experts.len()) {
-                let jobs = es.ensure(c, &d.hfx, li, x)?;
-                es.layers[li].fixed[x] = Some(jobs);
-            }
+            let jobs = es.ensure(c, &d.hfx, li, x)?;
+            es.layers[li].fixed[x] = Some(jobs);
         }
-        es.pinned = per * nl;
+        es.pinned = pins.len();
         es.ram = ram_tier(model, &kinds, tier_cap).map(|mut r| {
-            r.frozen = per > 0;
+            r.frozen = !pins.is_empty();
+            if r.frozen && profiled && r.owner.len() < total - pins.len() {
+                let mut rank = vec![Vec::new(); nl];
+                for &(l, x) in ranked[pins.len()..].iter().take(r.owner.len()) {
+                    rank[l].push(x);
+                }
+                r.rank = Some(rank);
+            }
             r
         });
         // an expert of every layer brought in gives the layer's job shape, the
@@ -1015,11 +1046,12 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             es.register(li, d.layers[li].gu_t.ptr, d.layers[li].dn_t.ptr)?;
         }
         tracing::info!(
-            "deepseek_v41 on CUDA: {:.1} GB of experts through {n} card slots of {:.1} MB ({:.1} GB), {} of them pinned; host memory tier {}",
+            "deepseek_v41 on CUDA: {:.1} GB of experts through {n} card slots of {:.1} MB ({:.1} GB), {} of them pinned{}; host memory tier {}",
             need_exp as f64 / 1e9,
             slot as f64 / 1e6,
             (n * slot) as f64 / 1e9,
             es.pinned,
+            if profiled { " (hottest first by the routing profile)" } else { "" },
             es.ram.as_ref().map_or("off".into(), |r| format!("of {} experts", r.owner.len()))
         );
         es.prepack(c, &d.hfx)?;

@@ -621,6 +621,58 @@ token 读取，且不运行草稿回合。在第 12–27 层内被切分到多�
 目标的对数概率和 argmax（`q4_score`），logits 不离开显卡。上述 156 段文本（110 872 个 token）在 L4 上一遍用
 112 秒，两遍用 136 秒；逐步计算时为每秒 50 个 token（`CMF_NLL_SERIAL=1`）。
 
+## 显存小于文件的显卡上的 DeepSeek-V4.1-Flash
+
+DeepSeek-V4.1-Flash（`deepseek_v41`：40 层，384 个路由专家和 1 个共享专家，每个 token 用 6 个；带压缩器和索引器的
+稀疏注意力；四路超连接；第 1 层和第 14 层的 Engram n-gram 表；三级 DSpark 草稿器）从第一层到输出头都在显卡上运行。
+显卡保存注意力、路由器、共享专家和缓存。路由专家分为三部分：超出单次调用所需的显卡槽位长期固定每层同样比例的专家；
+主机锁页内存组成的 RAM 层保存其余专家（加载时打包一次，未命中只需一次 DMA 拷贝）；两处都没有的从文件读取。
+固定的专家和 RAM 层的专家按文件旁的路由画像（`<文件>.profile`，即 Qwen4 的 `CMF_QWEN_PROFILE` 读取的格式；
+`CMF_DSV41_PROFILE` 可指定其他文件）从最热的开始选；没有画像时每层平均分配。`CMF_DSV41_PIN=0` 让所有槽位作为
+最近所选专家的缓存。在 `CMF_GPU=wgpu`（Vulkan）下，同一套网络作为一条设备流水线运行。
+
+```bash
+CMF_GPU=cuda cortiq serve dsv41-1214-code-q4tp.cmf --port 18080 --host 127.0.0.1
+```
+
+构建日志会写明各部分放在哪里：
+
+```
+deepseek_v41 on CUDA: the drafter left out, its 7.7 GB hold experts instead (CMF_DSV41_SPEC=N loads it)
+deepseek_v41 on CUDA: 96.7 GB of experts through 5013 card slots of 18.9 MB (94.9 GB), 4720 of them pinned; host memory tier of 410 experts
+deepseek_v41 on CUDA: 40 layers of 128 experts, 98.9 GB on the card, 0.13 GB of caches for 32768 positions, prompt calls of 512 rows, built in 9.3 s
+```
+
+- **Engram 行**每个 token 48 行，在主机上从映射的文件读取，随调用一起送出。表可以保存 DeepSeek 发布的 E4M3 字节，
+  也可以保存 E2M1 半字节，比例仍为原 E8M0 比例乘以 64：字节数减半（两张表 104 GB 而不是 203 GB），每行与源的
+  余弦相似度为 0.994。
+- **草稿**：在能放下全部专家的显卡上，文件中的 DSpark 各级（7.7 GB）提出草稿 token，由 token 的调用验证。
+  流式加载专家的显卡只有在设置 `CMF_DSV41_SPEC=N` 时才加载草稿器：一轮的多行比单个 token 选中更多专家，未命中
+  比 token 增长得更快（下文 RTX PRO 6000 上不用草稿 60.7 tok/s，用草稿 20.5 tok/s）。`CMF_DSV41_SPEC=N` 固定每次调用
+  N 个草稿，`0` 不加载草稿器。
+- **速度取决于专家放在哪里。**每个 token 选 240 个专家（40 层每层 6 个）。显卡上的专家不额外花时间；RAM 层中的
+  专家需要一次总线拷贝；两处都没有的专家要读文件。普通文本上路由的选择很分散，速度取决于显卡和 RAM 合起来
+  容纳多大比例的专家，而不只是显卡。`cortiq bench` 使用合成提示词，选择更集中：它的生成速度是上限，不是对话的速度。
+
+测量条件：贪心解码，256 个 token 的代码回答（`cortiq run`），未注明者为 CUDA：
+
+| 文件 | 显卡，主机内存 | 生成 | 启动 |
+|---|---|---:|---:|
+| code-q2tp，每层 192 个专家 | RTX PRO 6000 96 GB，176 GB | 63.7–65.6 tok/s | 10 秒 |
+| 同上，服务器跑十个短任务 | | 15–51 tok/s | |
+| 同上，按轮次计时选择草稿（`CMF_DSV41_SPEC=auto`） | | 52.8 tok/s | 12 秒 |
+| code-q4tp，每层 128 个专家 | RTX PRO 6000 96 GB，176 GB | 60.7 tok/s | 9 秒 |
+| 同上，`CMF_DSV41_PIN=0` | | 11.5 tok/s | 1204 秒 |
+| 同上，加载草稿器 | | 20.5 tok/s | 11 秒 |
+| 同上，Vulkan | | 38.2 tok/s | 8 秒 |
+| code-q4tp | A100 40 GB，83 GB | 1.3 tok/s（`PIN=0` 时 0.6） | 255 秒 |
+| q2tp-v2，每层 128 个专家，带画像 | A100 40 GB，83 GB | 8.8 tok/s（无画像 6.7） | 131 秒 |
+
+在 RTX PRO 6000 上每个专家都在显卡或 RAM 层中，画像不起作用（63.7 对比无画像 65.6 tok/s）；在 A100 上它让 57%
+的路由落在显卡上，而不是 31%。短请求一开始用到的是上一个请求没用过的专家，所以服务器在不同任务上的速度低于单个长
+回答。困惑度（8 个 512 窗口）：192 专家 q2tp-v2、128 专家 q4tp、128 专家 q2tp-v2 三种裁剪的 wiki.test.raw 分别为
+12.96 / 22.95 / 29.36，代码为 4.25 / 5.06 / 5.16；192 专家的裁剪保留代码上 87% 的路由权重，128 专家的保留 74%。
+
 ## 多张显卡
 
 一张显卡放不下的层栈，会按层切分到交给进程的几张显卡上。每张卡保存自己那些层的权重、K/V 行和循环状态；
@@ -701,8 +753,9 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |
 | `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |
-| `CMF_DSV41_SPEC=N` | 固定 DeepSeek-V4.1 每次调用 N 个草稿；0：不加载草稿器。流式加载专家的显卡只有在给出 N 时才加载草稿器（其空间留给专家）。不设：取每毫秒落地 token 最多的数量（`CMF_DSV41_SPEC_STAT=1` 打印各轮） |
-| `CMF_DSV41_PIN=0` | 流式加载时显卡的槽位全部作为最近所选专家的缓存，RAM 层按全部专家估算；默认情况下调用用不到的槽位长期固定每层同样比例的专家，RAM 层保存其余专家，放不下时保存每层其余专家中固定的同样比例（加载时填好；提示词逐层走过时，最近所选专家的缓存一次也命中不了） |
+| `CMF_DSV41_SPEC=N` | 固定 DeepSeek-V4.1 每次调用 N 个草稿；0：不加载草稿器。流式加载专家的显卡只有在要求时才加载草稿器：给出 N，或 `auto` 按轮次计时选数量（否则其空间留给专家；RTX PRO 6000 上 192 专家裁剪用草稿 52.8 tok/s，不用 63.7）。不设：取每毫秒落地 token 最多的数量（`CMF_DSV41_SPEC_STAT=1` 打印各轮） |
+| `CMF_DSV41_PROFILE=<路径>` | DeepSeek-V4.1 固定专家和填充 RAM 层所依据的路由画像，最热的优先（`CMF_QWEN_PROFILE` 的格式）；默认为模型旁的 `<文件>.profile`，没有时每层平均分配 |
+| `CMF_DSV41_PIN=0` | 流式加载时显卡的槽位全部作为最近所选专家的缓存，RAM 层按全部专家估算；默认情况下调用用不到的槽位按路由画像从最热的开始长期固定专家，RAM 层保存其余专家，放不下时保存其次最热的（加载时填好；提示词逐层走过时，最近所选专家的缓存一次也命中不了） |
 | `CMF_DSV41_STREAM=1` | 即使全部能放进显卡，DeepSeek-V4.1 的路由专家也走槽位 |
 | `CMF_DSV41_PDL=0\|1` | DeepSeek-V4.1 的 programmatic dependent launch。默认从 compute capability 9.0 起开启 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1 在显卡上各阶段的计时，以及专家的命中和加载 |

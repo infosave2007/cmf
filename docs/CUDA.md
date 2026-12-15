@@ -741,6 +741,65 @@ row's target log-probability and argmax from the head's logits (`q4_score`), so 
 The 156 texts above (110 872 tokens) take 112 s at one pass and 136 s at two on the L4, against 50 tokens a
 second one step at a time (`CMF_NLL_SERIAL=1`).
 
+## DeepSeek-V4.1-Flash on a card smaller than the file
+
+DeepSeek-V4.1-Flash (`deepseek_v41`: 40 layers, 384 routed experts and a shared one, 6 of them a token, sparse
+attention with a compressor and an indexer, four hyper-connection streams, Engram n-gram tables at layers 1 and 14,
+a three-stage DSpark drafter) runs on the card from the first layer to the head. The card keeps the attention, the
+routers, the shared experts and the caches. The routed experts are split three ways: the card's slots past what one
+call needs pin an even share of every layer's experts for good, a RAM tier of page-locked host memory holds the
+others (packed once at load, a miss is one DMA copy), and what neither holds is read from the file.
+The pinned experts and the tier's are the hottest first by the routing profile beside the file (`<file>.profile`,
+the layout Qwen4's `CMF_QWEN_PROFILE` reads; `CMF_DSV41_PROFILE` names another); without one every layer gets an
+even share. `CMF_DSV41_PIN=0` makes every slot a cache of the last picks. Under `CMF_GPU=wgpu` (Vulkan) the same stack
+runs as one device pipeline.
+
+```bash
+CMF_GPU=cuda cortiq serve dsv41-1214-code-q4tp.cmf --port 18080 --host 127.0.0.1
+```
+
+The build says where everything went:
+
+```
+deepseek_v41 on CUDA: the drafter left out, its 7.7 GB hold experts instead (CMF_DSV41_SPEC=N loads it)
+deepseek_v41 on CUDA: 96.7 GB of experts through 5013 card slots of 18.9 MB (94.9 GB), 4720 of them pinned; host memory tier of 410 experts
+deepseek_v41 on CUDA: 40 layers of 128 experts, 98.9 GB on the card, 0.13 GB of caches for 32768 positions, prompt calls of 512 rows, built in 9.3 s
+```
+
+- **Engram** rows, 48 a token, are read on the host from the mapped file and go with the call. A table may hold
+  E4M3 bytes as DeepSeek ships it, or E2M1 nibbles under the same E8M0 scales times 64: half the bytes (104 GB
+  instead of 203 for both tables), a row's cosine to the source 0.994.
+- **Drafts**: the file's DSpark stages (7.7 GB) draft on a card that holds every expert; a token's call verifies
+  them. A card that streams experts leaves them out unless `CMF_DSV41_SPEC=N` asks: the rows of a round pick more
+  experts than one token does, and the misses grow faster than the tokens (60.7 tok/s without against 20.5 with on
+  the RTX PRO 6000 below). `CMF_DSV41_SPEC=N` pins N drafts a call, `0` leaves the drafter out.
+- **The speed is where the experts lie.** A token picks 240 experts, 6 in each of the 40 layers. A pick the card
+  holds costs nothing extra; one in the RAM tier is a copy over the bus; one in neither is a read of the file. On
+  ordinary text the router spreads its picks: the speed follows how much of the experts the card and the RAM hold,
+  not the card alone. `cortiq bench` feeds a synthetic prompt that keeps the picks together; its decode is a ceiling,
+  not the speed of a conversation.
+
+Measured with greedy decoding, 256 tokens of a coding answer (`cortiq run`), CUDA unless noted:
+
+| File | Card, host RAM | Decode | Start |
+|---|---|---:|---:|
+| code-q2tp, 192 experts a layer | RTX PRO 6000 96 GB, 176 GB | 63.7–65.6 tok/s | 10 s |
+| the same, the server over ten short tasks | | 15–51 tok/s | |
+| the same, drafts by the timed rounds (`CMF_DSV41_SPEC=auto`) | | 52.8 tok/s | 12 s |
+| code-q4tp, 128 experts a layer | RTX PRO 6000 96 GB, 176 GB | 60.7 tok/s | 9 s |
+| the same, `CMF_DSV41_PIN=0` | | 11.5 tok/s | 1204 s |
+| the same, the drafter loaded | | 20.5 tok/s | 11 s |
+| the same, Vulkan | | 38.2 tok/s | 8 s |
+| code-q4tp | A100 40 GB, 83 GB | 1.3 tok/s (0.6 with `PIN=0`) | 255 s |
+| q2tp-v2, 128 experts a layer, with its profile | A100 40 GB, 83 GB | 8.8 tok/s (6.7 without) | 131 s |
+
+On the RTX PRO 6000 every expert sits on the card or in the tier, and the profile changes nothing (63.7 against
+65.6 tok/s without); on the A100 it puts 57 % of the routing on the card instead of 31 %. A short request starts
+with experts the last one did not use, so the server's speed over different tasks is lower than one long answer's.
+Perplexity (8 windows of 512): wiki.test.raw 12.96 / 22.95 / 29.36 and code 4.25 / 5.06 / 5.16 for the 192-expert
+q2tp-v2, the 128-expert q4tp and the 128-expert q2tp-v2 cuts; the 192-expert cut keeps 87 % of the router's weight
+on code, the 128-expert ones 74 %.
+
 ## Several cards
 
 A stack that does not fit one card is cut by layers over the cards the process is given. A card holds its
@@ -827,8 +886,9 @@ from the disk.
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` and the perplexity path score a Fast Code stack one decode step at a time instead of in prompt chunks on the card |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 prompt rows a call: 512 by default on CUDA (at most 1024), 64 on wgpu (at most 256) |
 | `CMF_DSV41_CTX=N` | positions DeepSeek-V4.1's caches on the card are sized for, else `CMF_MAX_SEQ`, 32 768 by default |
-| `CMF_DSV41_SPEC=N` | DeepSeek-V4.1 drafts a call pinned to N; 0: the drafter is not loaded. A card that streams experts loads the drafter only when N is given (its room holds experts instead). Unset: the count that lands the most tokens a millisecond (`CMF_DSV41_SPEC_STAT=1` prints the rounds) |
-| `CMF_DSV41_PIN=0` | a streaming card's slots all a cache of the last picks, the RAM tier sized for every expert; by default the slots a call does not need pin an even share of every layer's experts for good and the tier holds the others, or a fixed even share of every layer's others when it cannot hold them all (filled at load; a cache of the last picks walked over every layer by a prompt hits nothing) |
+| `CMF_DSV41_SPEC=N` | DeepSeek-V4.1 drafts a call pinned to N; 0: the drafter is not loaded. A card that streams experts loads the drafter only when asked: N, or `auto` for the count the timed rounds pick (its room holds experts otherwise; on an RTX PRO 6000 with the 192-expert cut 52.8 tok/s with it against 63.7 without). Unset: the count that lands the most tokens a millisecond (`CMF_DSV41_SPEC_STAT=1` prints the rounds) |
+| `CMF_DSV41_PROFILE=<path>` | the routing profile DeepSeek-V4.1 pins and fills the RAM tier by, hottest first (the layout of `CMF_QWEN_PROFILE`); default `<file>.profile` beside the model, without one an even share of every layer |
+| `CMF_DSV41_PIN=0` | a streaming card's slots all a cache of the last picks, the RAM tier sized for every expert; by default the slots a call does not need pin experts for good, the hottest first by the routing profile, and the tier holds the others, or the next hottest when it cannot hold them all (filled at load; a cache of the last picks walked over every layer by a prompt hits nothing) |
 | `CMF_DSV41_STREAM=1` | DeepSeek-V4.1's routed experts through slots even when all of them fit the card |
 | `CMF_DSV41_PDL=0\|1` | programmatic dependent launch for DeepSeek-V4.1. Default: on from compute capability 9.0 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1's stage timers on the card, and its experts' hits and loads |

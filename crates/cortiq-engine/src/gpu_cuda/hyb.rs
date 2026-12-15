@@ -3173,6 +3173,9 @@ struct RamTier {
     /// then hits its share instead of nothing. Filled at load with an even
     /// share of every layer (`ExpertStream::prepack`); DeepSeek-V4.1 sets it.
     frozen: bool,
+    /// The experts of each layer a frozen tier is filled with, hottest first
+    /// by a routing profile; `None`: the even share by index.
+    rank: Option<Vec<Vec<usize>>>,
 }
 
 /// Whether a built expert's card layout goes back into its RAM tier slot
@@ -3224,7 +3227,7 @@ fn ram_tier(model: &CmfModel, experts: &[(usize, usize, usize)], cap: usize) -> 
         (n * slot) as f64 / 1e9,
         if arena.vmm.is_some() { "VMM" } else { "page-locked" }
     );
-    Some(RamTier { arena, slot, owner: vec![None; n], last: vec![0; n], at: HashMap::new(), hits: 0, fills: 0, packed: HashMap::new(), frozen: false })
+    Some(RamTier { arena, slot, owner: vec![None; n], last: vec![0; n], at: HashMap::new(), hits: 0, fills: 0, packed: HashMap::new(), frozen: false, rank: None })
 }
 
 /// The host threads that copy a layer's missing experts into the RAM tier
@@ -3426,14 +3429,20 @@ impl ExpertStream {
         if (r.owner.len() < total && !r.frozen) || !tier_pack_on() || std::env::var("CMF_HYB_TIER_PREPACK").as_deref() == Ok("0") {
             return Ok(());
         }
-        // a frozen tier smaller than the experts: an even share of every layer
+        // a frozen tier smaller than the experts: the ranked ones, else an even
+        // share of every layer
         let share = if r.owner.len() < total { r.owner.len() / self.layers.len().max(1) } else { usize::MAX };
         let t = std::time::Instant::now();
         let fills = r.fills;
+        let rank = r.rank.clone();
         for li in 0..self.layers.len() {
             self.tick += 1;
-            let want: Vec<(usize, (usize, usize, usize))> =
-                self.layers[li].experts.iter().copied().enumerate().filter(|&(e, x)| self.layers[li].fixed[e].is_none() && x.0 != usize::MAX).take(share).collect();
+            let l = &self.layers[li];
+            let free = |&(e, x): &(usize, (usize, usize, usize))| l.fixed[e].is_none() && x.0 != usize::MAX;
+            let want: Vec<(usize, (usize, usize, usize))> = match rank.as_ref().and_then(|r| r.get(li)) {
+                Some(ids) => ids.iter().filter_map(|&e| l.experts.get(e).map(|&x| (e, x))).filter(free).collect(),
+                None => l.experts.iter().copied().enumerate().filter(free).take(share).collect(),
+            };
             let tick = self.tick;
             if let Some(r) = self.ram.as_mut() {
                 r.fill_many(&self.model, li, &want, tick);

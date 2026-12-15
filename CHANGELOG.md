@@ -15,12 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CMF_DSV41_CARD_TRACE` are in `docs/CUDA.md`.
 - DeepSeek-V4.1 Engram tables as E2M1 nibbles under their E8M0 scales: 104 GB instead of 203 for the two tables, a
   row's cosine to the source 0.994. The loader tells the two layouts apart by the row width.
-- DeepSeek-V4.1 on a streaming card pins an even share of every layer's experts in the slots a call does not need,
-  and the RAM tier holds the others (a fixed even share of them, filled at load, when it cannot hold them all): the
-  card and the host memory no longer keep copies of the same experts, and a prompt that walks every layer's experts
-  no longer evicts what the next window needs (`CMF_DSV41_PIN=0`: the slots and the tier caches of the last picks,
-  as before). Such a card leaves the DSpark drafter out unless `CMF_DSV41_SPEC=N` asks for it: on an RTX PRO 6000
-  with the 128-expert cut, 60.7 tok/s without it against 20.5 with it.
+- DeepSeek-V4.1 on a streaming card pins experts in the slots a call does not need, the hottest first by the routing
+  profile beside the file (`<file>.profile`, the layout of Qwen4's `CMF_QWEN_PROFILE`; `CMF_DSV41_PROFILE` names
+  another), and the RAM tier holds the next ones; without a profile every layer gets an even share. An RTX PRO 6000
+  runs the 128-expert cut at 60.7 tok/s instead of 11.5 and starts in 9 s instead of 1204; an A100 40 GB with 83 GB
+  RAM runs a 128-expert q2tp-v2 cut at 8.8 tok/s, 6.7 without the profile (`CMF_DSV41_PIN=0`: the slots a cache of
+  the last picks, as before). Such a card leaves the DSpark drafter out unless asked (`CMF_DSV41_SPEC=N`, or `auto`
+  for the count the timed rounds pick): with the 192-expert cut 63.7 tok/s without it, 52.8 with it.
 - `cortiq quantize-moe --calib` takes a `.u32` file of token ids as they are.
 
 ### Fixed

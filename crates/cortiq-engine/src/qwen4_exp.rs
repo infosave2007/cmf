@@ -4577,7 +4577,7 @@ fn tap_compare(label: &str, host: &[f32], dev: &[f32]) {
 /// sidecar that carries them between runs (`CMF_QWEN_PROFILE`): a warm arena
 /// from the first token instead of a few hundred tokens of LRU learning.
 #[cfg(feature = "gpu")]
-struct ExpertProfile {
+pub(crate) struct ExpertProfile {
     n_layers: usize,
     n_experts: usize,
     counts: Vec<u32>,
@@ -4597,7 +4597,7 @@ impl ExpertProfile {
         }
     }
 
-    fn load(path: &str, n_layers: usize, n_experts: usize) -> Option<Self> {
+    pub(crate) fn load(path: &str, n_layers: usize, n_experts: usize) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         // Strata's expert profile (`STRP`, version 1): five u32 (version, layers, experts, slots wanted,
         // pairs) and the ranked (u16 layer, u16 expert) pairs, hottest first; the rank becomes a count
@@ -4661,7 +4661,7 @@ impl ExpertProfile {
     }
 
     /// `(layer, expert)` pairs, hottest first, zero counts left out.
-    fn ranked(&self) -> Vec<(usize, usize)> {
+    pub(crate) fn ranked(&self) -> Vec<(usize, usize)> {
         let mut v: Vec<(u32, usize, usize)> = self
             .counts
             .iter()
