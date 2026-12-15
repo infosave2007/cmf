@@ -633,16 +633,24 @@ fn zc_swaps() -> bool {
     *V.get_or_init(|| zero_copy() && std::env::var("CMF_QWEN_ZC_SWAPS").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Experts a swap round may bring in (`CMF_QWEN_ZC_SWAP_N`, default 8), and the score a miss needs.
+/// Experts a swap round may bring in (`CMF_QWEN_ZC_SWAP_N`, default 128). A copy into the arena is one DMA from
+/// pinned pages, where a read in place crosses the bus again in every window that picks the expert: on a change
+/// of topic the windows that read hundreds of experts in place took 40 ms against 6 once they were in.
 fn zc_swap_n() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("CMF_QWEN_ZC_SWAP_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
+    *V.get_or_init(|| std::env::var("CMF_QWEN_ZC_SWAP_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128))
 }
 
-/// Passes between two swap rounds (`CMF_QWEN_ZC_EVERY`, default 2).
+/// The decaying count of in-place reads an expert needs to be swapped in (`CMF_QWEN_ZC_MIN`, default 1: any miss).
+fn zc_min() -> f32 {
+    static V: OnceLock<f32> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_ZC_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1.0))
+}
+
+/// Passes between two swap rounds (`CMF_QWEN_ZC_EVERY`, default 1).
 fn zc_every() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("CMF_QWEN_ZC_EVERY").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(2))
+    *V.get_or_init(|| std::env::var("CMF_QWEN_ZC_EVERY").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(1))
 }
 
 /// `CMF_QWEN_EXP_TC=1`: a decode step's and a verify window's NVFP4 experts on the BF16 tensor cores
@@ -2677,12 +2685,13 @@ impl Arena {
                 }
                 let sc = &mut self.zc_score[i];
                 *sc = *sc * 0.75 + miss[i] as f32;
-                if *sc >= 1.5 && !self.map.contains_key(&(((li as u32) << 16) | e as u32)) {
+                if *sc >= zc_min() && !self.map.contains_key(&(((li as u32) << 16) | e as u32)) {
                     cand.push((*sc, li, e));
                 }
             }
         }
-        if std::env::var_os("CMF_QWEN_PROF").is_some() {
+        // `CMF_QWEN_ZC_LOG=1`: a line a round (`CMF_QWEN_PROF` would take the graphs off)
+        if std::env::var_os("CMF_QWEN_ZC_LOG").is_some() {
             let (u, m) = (used.iter().map(|&x| x as u64).sum::<u64>(), miss.iter().map(|&x| x as u64).sum::<u64>());
             eprintln!("qwen4 cuda: zero copy round {}: {m} of {u} picks read in place, {} candidates to swap in", self.zc_round, cand.len());
         }
