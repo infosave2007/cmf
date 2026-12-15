@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.47] — 2026-12-15
+
 ### Added
-- Qwen4-35B-A3B CUDA decode, DFlash, and 16 GB prompt/DMA optimizations enabled by default on Blackwell: full-step CUDA
+- Qwen4-35B-A3B CUDA decode, DFlash, and 16 GB prompt/DMA optimizations, on by default (measured on Blackwell; the FP16
+  tensor-core kernels from compute capability 8.0): full-step CUDA
   graph capture (including PLE, QSA, head, DFlash drafting, and batched settle), FP16 tensor-core matvecs and
   FP16-activation NVFP4 experts with fast dequant, fused router/units kernels, and GDN PDL prefetches; plus layer-major
   2 048-token prompt prefill, lean scratch, host expert registration, and overlapped prompt/decode transfers on 16 GB
