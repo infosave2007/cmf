@@ -61,6 +61,139 @@ fn qsa_grow_bytes(caches: usize, kv: usize, idim: usize, cr: usize, ctx: usize) 
     let per = |n: usize| (4 * (2 * n * kv + n * idim + (n / cr.max(1) + 1) * idim)) as u64;
     (per(ctx).saturating_sub(per(MAX_CHUNK))) * caches as u64 + (4 * ctx * kv) as u64
 }
+
+/// `CMF_QWEN_ELASTIC=0` keeps the arena in one allocation beside a reserve for the attention caches at the whole
+/// context window. By default a card that cannot hold every expert gives the arena all but `ELASTIC_RESERVE` of
+/// itself, as CUDA virtual memory mapped in chunks, and a pass whose attention caches need more takes chunks back
+/// from the arena's last slots (their experts leave it); a sequence that starts again from position 0 hands them
+/// back. Within 16 GB with a 40 960-token window that is 1.8 GB more of experts until a conversation needs it.
+fn elastic_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !std::env::var("CMF_QWEN_ELASTIC").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// What an elastic arena leaves free at load (the first passes' own allocations, cuBLAS, graphs), and what a pass
+/// keeps free beside the attention caches' growth before it starts.
+const ELASTIC_RESERVE: u64 = 512 << 20;
+const ELASTIC_MARGIN: u64 = 256 << 20;
+
+/// An address range of the card backed by chunks of physical memory from its start: `map_to` / `unmap_to` move
+/// its end (CUDA's virtual memory management). Kernels see one allocation at `ptr`.
+struct VmMem {
+    ptr: cs::CUdeviceptr,
+    size: usize,
+    chunk: usize,
+    handles: Vec<cs::CUmemGenericAllocationHandle>,
+    ordinal: i32,
+}
+
+impl VmMem {
+    fn prop(ordinal: i32) -> cs::CUmemAllocationProp {
+        // SAFETY: plain C data; zero is each enum's INVALID / NONE and every flag off
+        let mut p: cs::CUmemAllocationProp = unsafe { std::mem::zeroed() };
+        p.type_ = cs::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        p.location = cs::CUmemLocation { type_: cs::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, id: ordinal };
+        p
+    }
+
+    /// A range of `size` bytes with its first `bytes` mapped.
+    fn new(size: usize, bytes: usize, ordinal: i32) -> Res<Self> {
+        let prop = Self::prop(ordinal);
+        let mut gran = 0usize;
+        unsafe { cs::cuMemGetAllocationGranularity(&mut gran, &prop, cs::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM) }
+            .result()
+            .map_err(derr)?;
+        let chunk = (32usize << 20).next_multiple_of(gran.max(1));
+        let size = size.max(bytes).next_multiple_of(chunk);
+        let mut ptr: cs::CUdeviceptr = 0;
+        unsafe { cs::cuMemAddressReserve(&mut ptr, size, 0, 0, 0) }.result().map_err(derr)?;
+        let mut m = Self { ptr, size, chunk, handles: Vec::new(), ordinal };
+        m.map_to(bytes)?;
+        Ok(m)
+    }
+
+    fn mapped(&self) -> usize {
+        self.handles.len() * self.chunk
+    }
+
+    /// Back the range up to `bytes` (whole chunks); stops at the first chunk the card refuses.
+    fn map_to(&mut self, bytes: usize) -> Res<()> {
+        let want = bytes.div_ceil(self.chunk).min(self.size / self.chunk);
+        let prop = Self::prop(self.ordinal);
+        let desc = cs::CUmemAccessDesc {
+            location: cs::CUmemLocation { type_: cs::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, id: self.ordinal },
+            flags: cs::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+        };
+        while self.handles.len() < want {
+            let at = self.ptr + self.mapped() as u64;
+            let mut h: cs::CUmemGenericAllocationHandle = 0;
+            unsafe { cs::cuMemCreate(&mut h, self.chunk, &prop, 0) }.result().map_err(derr)?;
+            let mapped = unsafe { cs::cuMemMap(at, self.chunk, 0, h, 0) }.result();
+            if let Err(e) = mapped {
+                let _ = unsafe { cs::cuMemRelease(h) }.result();
+                return Err(derr(e));
+            }
+            if let Err(e) = unsafe { cs::cuMemSetAccess(at, self.chunk, &desc, 1) }.result() {
+                let _ = unsafe { cs::cuMemUnmap(at, self.chunk) }.result();
+                let _ = unsafe { cs::cuMemRelease(h) }.result();
+                return Err(derr(e));
+            }
+            self.handles.push(h);
+        }
+        Ok(())
+    }
+
+    /// Keep the chunks that cover the first `bytes`, give the rest back to the card.
+    fn unmap_to(&mut self, bytes: usize) {
+        let keep = bytes.div_ceil(self.chunk);
+        while self.handles.len() > keep {
+            let h = self.handles.pop().unwrap_or(0);
+            let at = self.ptr + self.mapped() as u64;
+            let _ = unsafe { cs::cuMemUnmap(at, self.chunk) }.result();
+            let _ = unsafe { cs::cuMemRelease(h) }.result();
+        }
+    }
+}
+
+impl Drop for VmMem {
+    fn drop(&mut self) {
+        self.unmap_to(0);
+        let _ = unsafe { cs::cuMemAddressFree(self.ptr, self.size) }.result();
+    }
+}
+
+/// The arena's memory: one allocation, or an elastic range (`elastic_on`).
+struct ArenaMem {
+    ptr: cs::CUdeviceptr,
+    _plain: Option<Buf>,
+    vm: Option<VmMem>,
+}
+
+/// Bytes the attention caches of `lws` (their extra passes' too) and the MTP head's grow by to hold the positions
+/// below `end` (`qsa_room`'s growth), with the largest new buffer that stands beside its old one meanwhile.
+fn kv_need(lws: &[LayerW], mtp: Option<&MtpW>, d: &Dims, end: usize) -> u64 {
+    let kv = d.kvh * d.hd;
+    let bytes = |cap: usize| (4 * (2 * cap * kv + cap * d.idim + (cap / d.cr + 1) * d.idim)) as u64;
+    let (mut sum, mut big) = (0u64, 0u64);
+    let mut one = |cap: usize| {
+        if end > cap {
+            let nc = end.max((cap + cap / 2).min(ctx_cap())).next_multiple_of(d.cr);
+            sum += bytes(nc).saturating_sub(bytes(cap));
+            big = big.max((4 * nc * kv) as u64);
+        }
+    };
+    for lw in lws.iter().chain(mtp.map(|m| &m.lw)) {
+        if let Mix::Qsa(a) = &lw.mix {
+            one(a.cap);
+        }
+        for set in &lw.alt {
+            if let MixS::Qsa { cap, .. } = set {
+                one(*cap);
+            }
+        }
+    }
+    sum + big
+}
 /// Token rows the small path takes: a decode step or a verify round.
 const SMALL_ROWS: usize = 8;
 /// The longest window whose rows' logits all stay on the card (`Dev::window_row`).
@@ -2158,10 +2291,12 @@ impl CopyPool {
 struct Arena {
     /// The background admissions' threads; dropped first, ahead of the arena's memory.
     stagers: Option<Stagers>,
-    buf: Buf,
+    buf: ArenaMem,
     slot: usize,
     n: usize,
     used: usize,
+    /// The slots the arena was made with (an elastic arena's `n` moves below it and back).
+    n0: usize,
     key: Vec<u32>,
     /// Pass of the slot's last use.
     last: Vec<u64>,
@@ -2437,6 +2572,68 @@ impl Arena {
             }
         }
         true
+    }
+
+    /// An elastic arena gives the card back at least `want` bytes (whole chunks) from its last slots, whose
+    /// experts leave it; it keeps a layer's experts at the least. Returns the bytes given back.
+    fn shrink(&mut self, c: &Ctx, want: u64) -> Res<u64> {
+        let Some(vm) = self.buf.vm.as_ref() else { return Ok(0) };
+        let (before, chunk) = (vm.mapped(), vm.chunk);
+        let keep = before.saturating_sub((want as usize).next_multiple_of(chunk));
+        let floor = self.hist_ne.max(256).min(self.n);
+        let new_n = (keep / self.slot).clamp(floor, self.n);
+        if new_n == self.n {
+            return Ok(0);
+        }
+        // nothing on the stream may still read or fill the slots that go
+        c.sync()?;
+        self.land();
+        if !self.inflight.is_empty() {
+            return Ok(0);
+        }
+        for s in new_n..self.n {
+            let key = self.key[s];
+            if key != u32::MAX {
+                self.map.remove(&key);
+                self.evicted += 1;
+            }
+        }
+        self.key.truncate(new_n);
+        self.last.truncate(new_n);
+        self.prot.truncate(new_n);
+        self.free.retain(|&s| (s as usize) < new_n);
+        self.spare.retain(|&(s, _, _)| (s as usize) < new_n);
+        self.bg_spare.retain(|&(s, _, _)| (s as usize) < new_n);
+        self.used = self.used.min(new_n);
+        self.n = new_n;
+        self.epoch += 1;
+        let vm = self.buf.vm.as_mut().ok_or("qwen4 cuda: the elastic arena lost its range")?;
+        vm.unmap_to(new_n * self.slot);
+        Ok(before.saturating_sub(vm.mapped()) as u64)
+    }
+
+    /// An elastic arena maps its slots back up to the count it was made with, as far as the card has room beside
+    /// `ELASTIC_RESERVE`; they come back empty. Returns the bytes taken.
+    fn regrow(&mut self) -> u64 {
+        let Some(vm) = self.buf.vm.as_mut() else { return 0 };
+        if self.n >= self.n0 {
+            return 0;
+        }
+        let before = vm.mapped();
+        let room = super::mem_free().unwrap_or(0).saturating_sub(ELASTIC_RESERVE) as usize;
+        let target = (self.n0 * self.slot).min(before + room / vm.chunk * vm.chunk);
+        // a chunk the card refuses ends the growth where it stands
+        let _ = vm.map_to(target);
+        let new_n = (vm.mapped() / self.slot).min(self.n0);
+        if new_n > self.n {
+            // the slots from the old count on are empty: `used` hands them out
+            self.key.resize(new_n, u32::MAX);
+            self.last.resize(new_n, 0);
+            self.prot.resize(new_n, false);
+            self.n = new_n;
+            self.epoch += 1;
+        }
+        vm.mapped().saturating_sub(before) as u64
     }
 
     /// The slot of expert `e` of layer `li` when the arena holds it (marked used this pass); None: a miss.
@@ -4315,17 +4512,22 @@ impl Seg {
         let free1 = super::mem_free();
         let vram_mb = std::env::var("CMF_GPU_VRAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         // what may still go on the card with `f` of it free (`f0` at the start)
-        let left = |f: u64, f0: u64| -> u64 {
+        let left = |f: u64, f0: u64, grow: u64| -> u64 {
             let spare = f.saturating_sub((96 << 20) + grow);
             match vram_mb {
                 Some(mb) => spare.min((mb << 20).saturating_sub(CTX_BYTES + (32 << 20) + res0 + f0.saturating_sub(f) + grow)),
                 None => spare,
             }
         };
-        let room = match (free0, free1) {
-            (Some(f0), Some(f1)) => left(f1, f0),
-            _ => vram_budget().saturating_sub(c.resident.load(std::sync::atomic::Ordering::Relaxed) + b.held + (512 << 20) + grow),
+        // an elastic arena (`elastic_on`) leaves the caches' growth no reserve: they take its slots when they need them
+        let tubes_only = layers.iter().all(|l| l.moe.experts.iter().all(whole8));
+        let elastic = elastic_on() && !latent && !tubes_only && free0.is_some() && free1.is_some();
+        let arena_grow = if elastic { ELASTIC_RESERVE.min(grow) } else { grow };
+        let room_for = |g: u64| match (free0, free1) {
+            (Some(f0), Some(f1)) => left(f1, f0, g),
+            _ => vram_budget().saturating_sub(c.resident.load(std::sync::atomic::Ordering::Relaxed) + b.held + (512 << 20) + g),
         };
+        let (room, room_plain) = (room_for(arena_grow), room_for(grow));
         let mut slots = (room / slot as u64) as usize;
         if let Some(mb) = std::env::var("CMF_QWEN_CUDA_ARENA_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
             slots = slots.min((mb << 20) / slot);
@@ -4333,7 +4535,6 @@ impl Seg {
         // every expert of these layers and the MTP head's beside them: the head keeps its experts for good
         // (`warm_mtp`), and under the backbone's count alone they pushed as many backbone experts out for good
         // (an 8-bit file's experts are tubes: its arena is a token one)
-        let tubes_only = layers.iter().all(|l| l.moe.experts.iter().all(whole8));
         let all = if tubes_only { head_ne.max(16) } else { ne * layers.len() + if hold_all() { head_ne } else { 0 } };
         slots = slots.min(all);
         if latent {
@@ -4355,7 +4556,22 @@ impl Seg {
         }
         let tbl = b.buf(tbl_rows * tbl_stride * 8)?;
         mem[8] += b.held - h0;
-        let buf = b.buf(slots * slot)?;
+        let buf = match elastic.then(|| VmMem::new(slots * slot, slots * slot, c.ordinal)) {
+            Some(Ok(vm)) => {
+                b.held += vm.mapped() as u64;
+                ArenaMem { ptr: vm.ptr, _plain: None, vm: Some(vm) }
+            }
+            other => {
+                if let Some(Err(e)) = other {
+                    // the reserve comes back: the caches will grow beside the arena
+                    eprintln!("qwen4 cuda: the elastic arena is refused ({e}); one allocation and the reserve instead");
+                    let cap = (room_plain / slot as u64) as usize;
+                    slots = slots.min(cap.max(least));
+                }
+                let one = b.buf(slots * slot)?;
+                ArenaMem { ptr: one.ptr, _plain: Some(one), vm: None }
+            }
+        };
         // the latent experts' bank: what the card has left after the arena, less what a session grows into
         let lat_bank = match lat_dims {
             Some((l, _, ff)) => {
@@ -4425,7 +4641,7 @@ impl Seg {
             && crate::qwen4_exp::measured_switch("CMF_QWEN_MTP_DEVICE_DRAFT")
             && lm.as_ref().is_some_and(|l| l.kind == 7)
             && let (Some(f0), Some(f2)) = (free0, super::mem_free())
-            && left(f2, f0) >= (globals.embed.rows() * (globals.embed.cols() + 4) + 4 * globals.embed.cols()) as u64 + (64 << 20)
+            && left(f2, f0, grow) >= (globals.embed.rows() * (globals.embed.cols() + 4) + 4 * globals.embed.cols()) as u64 + (64 << 20)
             && let Some(em) = draft_embed(globals)
         {
             b.held += em.held;
@@ -4438,6 +4654,7 @@ impl Seg {
             buf,
             slot,
             n: slots,
+            n0: slots,
             used: 0,
             key: vec![u32::MAX; slots],
             last: vec![0; slots],
@@ -4594,12 +4811,13 @@ impl Seg {
                 if route_warp(c.is_volta()) { "a warp a token" } else { "a block a token" },
             );
             eprintln!(
-                "qwen4 cuda: card free {:.0} MiB at the start, {:.0} before the arena, {:.0} now; arena {:.0} MiB, {:.0} MiB left to grow into; {}",
+                "qwen4 cuda: card free {:.0} MiB at the start, {:.0} before the arena, {:.0} now; arena {:.0} MiB{}, {:.0} MiB left to grow into; {}",
                 mib(free0.unwrap_or(0)),
                 mib(free1.unwrap_or(0)),
                 mib(super::mem_free().unwrap_or(0)),
                 mib((slots * slot) as u64),
-                mib(grow),
+                if arena.buf.vm.is_some() { " (elastic: the caches take its slots as they grow)" } else { "" },
+                mib(arena_grow),
                 slabs.report(),
             );
             // every state set counts: the layers' own and, under a loop, the extra passes'
@@ -6846,6 +7064,34 @@ impl Core {
             a.cap = cap;
         }
         Ok(grown)
+    }
+
+    /// The attention state of `a` back to a chunk's cells, empty (a sequence that starts again at position 0).
+    /// Returns the bytes given back.
+    fn qsa_shrink(&self, a: &mut QsaW) -> Res<u64> {
+        if a.cap <= MAX_CHUNK {
+            return Ok(0);
+        }
+        let (d, c, q) = (&self.d, self.c, self.q);
+        let (kv, cap) = (d.kvh * d.hd, MAX_CHUNK);
+        c.sync()?;
+        let old = (a.keys.bytes + a.vals.bytes + a.ikraw.bytes + a.bkey.bytes) as u64;
+        let fresh = |bytes: usize| -> Res<Buf> {
+            let nb = Buf::direct(bytes)?;
+            go!(c, q.zero, (blocks(bytes / 4), 1), 256; nb.ptr, (bytes / 4) as u64);
+            Ok(nb)
+        };
+        // the old buffers go first: the card may have no room for both
+        for b in [&mut a.keys, &mut a.vals, &mut a.ikraw, &mut a.bkey] {
+            *b = Buf { ptr: 0, bytes: 0, owned: false, slab: None };
+        }
+        a.keys = fresh(cap * kv * 4)?;
+        a.vals = fresh(cap * kv * 4)?;
+        a.ikraw = fresh(cap * d.idim * 4)?;
+        a.bkey = fresh((cap / d.cr + 1) * d.idim * 4)?;
+        a.cap = cap;
+        let new = (a.keys.bytes + a.vals.bytes + a.ikraw.bytes + a.bkey.bytes) as u64;
+        Ok(old.saturating_sub(new))
     }
 
     /// The key rows of `n` tokens at `pos0..` (normed and rotated) from their raw projections in `kraw`.
@@ -9140,6 +9386,41 @@ impl Seg {
         }
         let _st = c.st.lock().unwrap();
         c.current()?;
+        // An elastic arena makes the room this pass's attention caches grow into before it starts: a sequence from
+        // position 0 gives the caches' cells back and the arena its slots, and a pass whose caches will not fit
+        // beside `ELASTIC_MARGIN` takes the arena's last slots
+        if arena.buf.vm.is_some() && !hold {
+            if pos0 == 0 {
+                let mut back = 0u64;
+                for lw in lws.iter_mut().chain(mtp.as_mut().map(|m| &mut m.lw)) {
+                    if let Mix::Qsa(a) = &mut lw.mix {
+                        back += k.qsa_shrink(a)?;
+                    }
+                }
+                *held = held.saturating_sub(back);
+                c.resident.fetch_sub(back.min(c.resident.load(Ordering::Relaxed)), Ordering::Relaxed);
+                let got = arena.regrow();
+                *held += got;
+                c.resident.fetch_add(got, Ordering::Relaxed);
+            }
+            let need = kv_need(lws, mtp.as_ref(), &k.d, pos0 + n + 16) + ELASTIC_MARGIN;
+            let free = super::mem_free().unwrap_or(u64::MAX);
+            if free < need {
+                let n_was = arena.n;
+                let gave = arena.shrink(c, need - free)?;
+                if gave > 0 {
+                    *held = held.saturating_sub(gave);
+                    c.resident.fetch_sub(gave.min(c.resident.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    eprintln!(
+                        "qwen4 cuda: the attention caches take {} MiB of the arena for positions to {}: {} of its {} slots stay",
+                        gave >> 20,
+                        pos0 + n,
+                        arena.n,
+                        n_was
+                    );
+                }
+            }
+        }
         if pending.take().is_some() {
             // a window nobody settled: its results are void
             for lw in lws.iter_mut() {
