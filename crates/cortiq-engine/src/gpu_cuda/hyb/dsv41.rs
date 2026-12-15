@@ -562,7 +562,8 @@ fn host_bytes(es: &ExpertStream, li: usize, e: usize) -> Option<[&[u8]; 3]> {
 /// A decode row's picks on expert card `r`: the input planes copied over, the
 /// jobs from its slots (their down rows into the primary card's `dns` at
 /// their picks), gate/up and down launched there, its event recorded.
-unsafe fn remote_row(c: &Ctx, d: &Dev, dim: usize, r: usize, li: usize, picks: &[(usize, usize)], px: &Planes) -> Res<()> {
+#[allow(clippy::too_many_arguments)]
+unsafe fn remote_row(c: &Ctx, d: &Dev, dim: usize, r: usize, li: usize, picks: &[(usize, usize)], px: &Planes, kd: (Option<usize>, Option<usize>)) -> Res<()> {
     let rm = d.remotes.get(r).ok_or("expert card: none such")?;
     let (es, b, jh) = (rm.es.as_ref().ok_or("expert card: no stream")?, rm.bufs.as_ref().ok_or("expert card: no buffers")?, rm.jh.as_ref().ok_or("expert card: no staging")?);
     let (inter, kk, sk) = (d.inter, picks.len(), d.k1);
@@ -588,10 +589,12 @@ unsafe fn remote_row(c: &Ctx, d: &Dev, dim: usize, r: usize, li: usize, picks: &
     let (ga, da) = (b.ja.ptr, b.ja.ptr + (kk * hj) as u64);
     let (n_i, hi, in_i, one) = (kk as i32, dim as i32, inter as i32, 1i32);
     let (x0, x1, q0, q1) = (b.xp[0].ptr, b.xp[1].ptr, b.qq[0].ptr, b.qq[1].ptr);
-    let k = rm.hfx.mmp[0][0][1];
+    // the layer's one codec when it has one, as the primary card launches its own
+    let (k16, ks) = (moe_k16(), if moe_k16() == 1 { 16 } else { 8 });
+    let f = |q: Option<usize>| q.map_or(rm.hfx.mmp[0][0][k16], |q| rm.hfx.mmpk[0][0][k16][q]);
     unsafe {
-        rc.launch(k, ((kk * bpg) as u32, 1), 32 * 16, 0, kargs!(ga, n_i, x0, x1, x1, hi, one, hi))?;
-        rc.launch(k, ((kk * bpd) as u32, 1), 32 * 16, 0, kargs!(da, n_i, q0, q1, q1, in_i, one, in_i))?;
+        rc.launch(f(kd.0), ((kk * bpg) as u32, 1), 32 * ks, 0, kargs!(ga, n_i, x0, x1, x1, hi, one, hi))?;
+        rc.launch(f(kd.1), ((kk * bpd) as u32, 1), 32 * ks, 0, kargs!(da, n_i, q0, q1, q1, in_i, one, in_i))?;
     }
     rc.record_event(rm.ev)?;
     rm.picks.fetch_add(kk as u64, Ordering::Relaxed);
@@ -690,6 +693,16 @@ fn expert_rank(model: &CmfModel, nl: usize, ne: usize) -> (Vec<(usize, usize)>, 
 fn pin_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_DSV41_PIN").as_deref() != Ok("0"))
+}
+
+/// Warps a tile of a decode row's expert launches (`CMF_DSV41_KS=8|16`,
+/// 16 by default): the `k16` index of `mmpk`.
+fn moe_k16() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| match std::env::var("CMF_DSV41_KS").as_deref() {
+        Ok("8") => 0,
+        _ => 1,
+    })
 }
 
 fn prof() -> bool {
@@ -2052,12 +2065,13 @@ unsafe fn moe1(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&m
         // the expert cards' picks first: they run there while this card runs its own
         for (r, picks) in split.cards.iter().enumerate() {
             if !picks.is_empty() {
-                remote_row(c, d, dim, r, li, picks, px)?;
+                remote_row(c, d, dim, r, li, picks, px, l.kd)?;
             }
         }
+        let (k16, ks) = (moe_k16(), if moe_k16() == 1 { 16 } else { 8 });
         let go = |kd: Option<usize>, jobs: u64, p: (u64, u64), stride: i32, blocks: u32| -> Res<()> {
-            let k = kd.map_or(fx.mmp[0][0][1], |q| fx.mmpk[0][0][1][q]);
-            c.launch(k, (blocks, 1), 32 * 16, 0, kargs!(jobs, si, p.0, p.1, p.1, stride, one, stride))
+            let k = kd.map_or(fx.mmp[0][0][k16], |q| fx.mmpk[0][0][k16][q]);
+            c.launch(k, (blocks, 1), 32 * ks, 0, kargs!(jobs, si, p.0, p.1, p.1, stride, one, stride))
         };
         go(l.kd.0, d.gu_a.ptr, (px.p0, px.p1), hi, s_n as u32 * bpg)?;
         st(c, 10, tp)?;

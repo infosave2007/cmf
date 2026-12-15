@@ -356,7 +356,15 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
     // `CMF_HYB_PIPE=1` (a measurement): a decode row's q4tp matvec software-
     // pipelined (the next group's loads in flight; G4: 196.2 against 199.8 off)
     let pipe = (std::env::var("CMF_HYB_PIPE").as_deref() == Ok("1")) as i32;
-    let module = compile(HYB_SRC, vec![format!("-DHPK={hpk}"), format!("-DHD={hd}"), format!("-DMMP_UG={ug}"), format!("-DMMP_PF2={pf2}"), format!("-DMMP_PIPE={pipe}")], c.arch)?;
+    // `CMF_HYB_VDOT=0`: Volta and Turing (no bf16 tensor-core shape) run a
+    // call of up to four rows by the lanes' own k too, through the emulated mma
+    // (on by default below sm_80; a decode row's matvec read 2 of its 8 columns)
+    let vdot = (super::cc_major() < 8 && std::env::var("CMF_HYB_VDOT").as_deref() != Ok("0")) as i32;
+    let module = compile(
+        HYB_SRC,
+        vec![format!("-DHPK={hpk}"), format!("-DHD={hd}"), format!("-DMMP_UG={ug}"), format!("-DMMP_PF2={pf2}"), format!("-DMMP_PIPE={pipe}"), format!("-DMMP_VDOT={vdot}")],
+        c.arch,
+    )?;
     let mut mmp = [[[std::ptr::null_mut(); 2]; 2]; 3];
     for (ni, nt) in [1usize, 2, 4].into_iter().enumerate() {
         for tb in 1..=2usize {
