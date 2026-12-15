@@ -938,6 +938,16 @@ from the disk.
 | `CMF_DSV41_PROFILE=<path>` | the routing profile DeepSeek-V4.1 pins and fills the RAM tier by, hottest first (the layout of `CMF_QWEN_PROFILE`); default `<file>.profile` beside the model, without one an even share of every layer |
 | `CMF_DSV41_PIN=0` | a streaming card's slots all a cache of the last picks, the RAM tier sized for every expert; by default the slots a call does not need pin experts for good, the hottest first by the routing profile, and the tier holds the others, or the next hottest when it cannot hold them all (filled at load; a cache of the last picks walked over every layer by a prompt hits nothing) |
 | `CMF_DSV41_STREAM=1` | DeepSeek-V4.1's routed experts through slots even when all of them fit the card |
+| `CMF_DSV41_CARDS=0` | DeepSeek-V4.1 with several cards in `CMF_CUDA_DEVICES` and streamed experts: the cards past the first hold no experts. By default they hold the hottest after the first card's for good (`CMF_DSV41_CARD_RESERVE_MB`, 768 by default, left free on each) and run their picks there |
+| `CMF_DSV41_HOST=1` | DeepSeek-V4.1 picks no card holds are computed on the host's cores (from the RAM tier, else the file) instead of copied into the first card's slots: on 4x V100 a pick costs ~0.9 ms there against ~3 ms over the bus |
+| `CMF_DSV41_HOST_EXACT=0` | the host's decode picks through the int8 row kernels (activations quantized a row, large ones kept in float) instead of float ones: on a 14-core Xeon 0.56 against 1.46 ms a pick |
+| `CMF_DSV41_HOST_THREADS=N` | the host's threads for those picks; default the host's threads less one, half of them on a host of 16 threads or more |
+| `CMF_DSV41_SPREAD=0` | a DeepSeek-V4.1 call of several rows builds every pick into the first card's slots. By default an expert card's experts run on that card on the call's rows copied over; of the others, each layer's most picked (its share of the slots not pinned) and those past `CMF_DSV41_HOST_ROWS` rows (64) go into the first card's slots, which keep them for the answer, and the rest run on the host's cores |
+| `CMF_DSV41_CALL_SLOTS=N` | the first card's DeepSeek-V4.1 slots that a call builds into and that cache each layer's most picked experts of the prompt; default enough for a whole call's picks of a layer, twice over; the others are pinned by the routing profile |
+| `CMF_DSV41_RAM_GB=G` | the RAM tier of DeepSeek-V4.1's streamed experts at G GB; default half of the host's free memory, the rest left to the page cache |
+| `CMF_DSV41_KS=8\|16` | warps a tile of a decode row's expert launches; default 8 below compute capability 8.0, 16 from it |
+| `CMF_DSV41_STATS=1` | where DeepSeek-V4.1's decode picks ran (first card, each expert card, the host), every 64 rows |
+| `CMF_HYB_VDOT=0` | below compute capability 8.0 a decode row's expert tiles go through the emulated mma as before; by default each lane sums its own weights in f32 (V100: 307 against 613 µs for 34816x5120 q4tp) |
 | `CMF_DSV41_PDL=0\|1` | programmatic dependent launch for DeepSeek-V4.1. Default: on from compute capability 9.0 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1's stage timers on the card, and its experts' hits and loads |
 | `CMF_DSV41_CARD_TRACE=1` | what each DeepSeek-V4.1 call asks of the card, and why a call goes to the host |

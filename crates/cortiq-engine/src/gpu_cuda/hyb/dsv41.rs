@@ -306,10 +306,12 @@ fn host_on() -> bool {
 }
 
 /// Whether a prompt call's experts run where they are held (`CMF_DSV41_SPREAD`,
-/// on by default; `0` builds every pick into the primary card's slots): an
-/// expert card's on that card, on the call's gathered rows copied over; the
-/// host tier's with at most `CMF_DSV41_HOST_ROWS` (64) rows on the host's
-/// cores, the rest into the primary card's slots. A cold expert costs the
+/// on by default; `0` builds every pick into the primary card's slots): each
+/// layer's most picked (its share of the slots) into the primary card's
+/// slots, which keep them for the answer's rows, wherever they are held; of
+/// the others an expert card's on that card, on the call's gathered rows
+/// copied over, the host tier's with at most `CMF_DSV41_HOST_ROWS` (64) rows on
+/// the host's cores, the rest into the primary card's slots. A cold expert costs the
 /// same read from disk wherever it runs (4x V100, a 512-row call's experts:
 /// 58 s all on the primary card, 20 s at 64 rows, 26 s at 24 or 512).
 fn spread_on() -> bool {
@@ -1512,10 +1514,12 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             let dt = stream_layers.iter().flat_map(|l| &l.experts).map(|&(g, u, dd)| [g, u, dd].map(|i| model.tensors.get(i).map(|t| t.dtype)));
             dt.flatten().collect::<Option<Vec<_>>>().is_some_and(|v| v.iter().all(|t| matches!(t, D::Q4TiledP | D::Q2TiledP)))
         };
-        // a prompt call's experts this card builds: every pick, or with the host
-        // taking the light ones (`spread_on`) those past `host_rows` rows
-        let call_picks = if spread_on() && host_able { (rows * k / host_rows().max(1)).max(k) } else { rows * k };
-        let calls = 2 * e.min(call_picks).max(k) + 16;
+        // the slots a call builds into; with the experts spread they cache each
+        // layer's most picked of the prompt that no card holds, which the answer
+        // picks again (4x V100: 75 % of a decode row's picks on this card with
+        // them, 25 % with the slots pinned by the profile instead)
+        // `CMF_DSV41_CALL_SLOTS`: that many, the rest pinned by the profile
+        let calls = std::env::var("CMF_DSV41_CALL_SLOTS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(2 * e.min(rows * k).max(k) + 16, |v| v.max(2 * k + 16));
         let (ranked, profiled) = expert_rank(model, nl, e);
         let room = if pin_on() { n.saturating_sub(calls).min(total) } else { 0 };
         let pins: Vec<(usize, usize)> = ranked.iter().copied().filter(|&(l, x)| x < stream_layers[l].experts.len()).take(room).collect();
@@ -2376,17 +2380,28 @@ unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d:
     let spread = spread_on() && n > 1;
     let mut missing = Vec::new();
     let mut held = 0usize;
+    // the layer's share of the slots not pinned: its most picked experts (most first)
+    // into this card's slots, wherever they are held, where they stay for the
+    // answer's rows; the call's others run where they are
+    let keep = (es.slots().saturating_sub(es.pinned) / es.layers.len().max(1)).max(2);
+    let mut seen = 0usize;
+    let card_of = |e: usize| match d.home.get(li * d.e + e).copied().unwrap_or(0) {
+        r @ 1.. if (r as usize) <= d.remotes.len() && d.remotes[r as usize - 1].pb.is_some() => Some(r as usize - 1),
+        _ => None,
+    };
     for &e in &picked {
+        seen += 1;
         match es.layers[li].slot_of[e] {
             Some(s) => {
                 es.touch(s, es.tick);
                 es.hits += 1;
                 held += es.layers[li].fixed[e].is_none() as usize;
             }
-            None => match d.home.get(li * d.e + e).copied().unwrap_or(0) {
-                r @ 1.. if spread && (r as usize) <= sp.cards.len() && d.remotes[r as usize - 1].pb.is_some() => sp.cards[r as usize - 1].push(e),
-                _ if spread && px.is_some() && count[e] as usize <= host_rows() => sp.host.push((e, Vec::new())),
-                _ => missing.push(e),
+            None if !spread || seen <= keep => missing.push(e),
+            None => match card_of(e) {
+                Some(r) => sp.cards[r].push(e),
+                None if px.is_some() && count[e] as usize <= host_rows() => sp.host.push((e, Vec::new())),
+                None => missing.push(e),
             },
         }
     }
@@ -2396,7 +2411,10 @@ unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d:
         let room = es.slots().saturating_sub(es.pinned).saturating_sub(held);
         if missing.len() > room {
             for e in missing.split_off(room) {
-                sp.host.push((e, Vec::new()));
+                match card_of(e) {
+                    Some(r) => sp.cards[r].push(e),
+                    None => sp.host.push((e, Vec::new())),
+                }
             }
         }
     }

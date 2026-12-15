@@ -786,6 +786,16 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_DSV41_PROFILE=<路径>` | DeepSeek-V4.1 固定专家和填充 RAM 层所依据的路由画像，最热的优先（`CMF_QWEN_PROFILE` 的格式）；默认为模型旁的 `<文件>.profile`，没有时每层平均分配 |
 | `CMF_DSV41_PIN=0` | 流式加载时显卡的槽位全部作为最近所选专家的缓存，RAM 层按全部专家估算；默认情况下调用用不到的槽位按路由画像从最热的开始长期固定专家，RAM 层保存其余专家，放不下时保存其次最热的（加载时填好；提示词逐层走过时，最近所选专家的缓存一次也命中不了） |
 | `CMF_DSV41_STREAM=1` | 即使全部能放进显卡，DeepSeek-V4.1 的路由专家也走槽位 |
+| `CMF_DSV41_CARDS=0` | DeepSeek-V4.1 在 `CMF_CUDA_DEVICES` 列出多张卡且专家流式加载时：第一张之后的卡不存放专家。默认它们长期存放第一张卡之后最热的专家（每张卡留出 `CMF_DSV41_CARD_RESERVE_MB`，默认 768），并在本卡上计算自己的选择 |
+| `CMF_DSV41_HOST=1` | 没有任何卡持有的 DeepSeek-V4.1 选择在主机核心上计算（来自 RAM 层或文件），而不是复制到第一张卡的槽位：在 4x V100 上每次选择约 0.9 ms，经总线约 3 ms |
+| `CMF_DSV41_HOST_EXACT=0` | 主机的解码选择走 int8 行内核（激活按行量化，较大的保持 float），而不是 float 内核：14 核 Xeon 上每次选择 0.56 ms 对 1.46 ms |
+| `CMF_DSV41_HOST_THREADS=N` | 这些选择的主机线程数；默认主机线程数减一，16 线程及以上取一半 |
+| `CMF_DSV41_SPREAD=0` | 多行的 DeepSeek-V4.1 调用把所有选择都放进第一张卡的槽位。默认专家卡的专家在该卡上用复制过去的调用行计算；其余专家中，每层被选最多的（该层在未固定槽位中的份额）以及行数超过 `CMF_DSV41_HOST_ROWS`（64）的放进第一张卡的槽位并为回答保留，其他在主机核心上计算 |
+| `CMF_DSV41_CALL_SLOTS=N` | 第一张卡上 DeepSeek-V4.1 调用构建专家并缓存提示中每层被选最多的专家所用的槽位数；默认足以容纳一次调用中一层的全部选择的两倍；其余槽位按路由画像固定 |
+| `CMF_DSV41_RAM_GB=G` | DeepSeek-V4.1 流式专家的 RAM 层为 G GB；默认主机空闲内存的一半，其余留给页缓存 |
+| `CMF_DSV41_KS=8\|16` | 解码行专家启动中每个 tile 的 warp 数；计算能力 8.0 以下默认 8，8.0 起为 16 |
+| `CMF_DSV41_STATS=1` | 每 64 行报告一次 DeepSeek-V4.1 解码选择在哪里计算（第一张卡、各专家卡、主机） |
+| `CMF_HYB_VDOT=0` | 计算能力 8.0 以下，解码行的专家 tile 像以前一样走模拟的 mma；默认每个 lane 以 f32 累加自己的权重（V100：q4tp 34816x5120 为 307 µs 对 613 µs） |
 | `CMF_DSV41_PDL=0\|1` | DeepSeek-V4.1 的 programmatic dependent launch。默认从 compute capability 9.0 起开启 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1 在显卡上各阶段的计时，以及专家的命中和加载 |
 | `CMF_DSV41_CARD_TRACE=1` | DeepSeek-V4.1 每次调用向显卡要什么，以及调用为何转到主机 |
