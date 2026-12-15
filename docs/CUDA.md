@@ -719,13 +719,13 @@ tok/s:
 
 | | 16 GB, 0.9.46 | 16 GB, now | whole card, 0.9.46 | whole card, now |
 |---|---:|---:|---:|---:|
-| conversation | 259 | 316 | 330 | 387 |
-| JSON | 467 | 558 | 572 | 648 |
-| prose | 231 | 247 | 260 | 276 |
-| prompt of 16 700 tokens | 4 800 | 5 607 | 16 500 | 16 500 |
-| peak card memory, GB | 15.6 | 15.6 | 24.0 | 24.0 |
+| conversation | 259 | 316 | 320 | 387 |
+| JSON | 467 | 558 | 553 | 648 |
+| prose | 231 | 247 | 253 | 276 |
+| prompt of 16 700 tokens | 4 800 | 5 607 | 16 500 | 16 625 |
 
-The 16 GB card is the same card limited to 16 303 MiB. Perplexity through 8-row windows (`CMF_QWEN_CUDA_CHUNK=8`, 4
+The 16 GB card is the same card limited to 16 303 MiB; the engine's peak there was 15.6 GB, 24.0 GB on the whole card.
+With the three tensor-core switches at `=0` the whole card decodes at 330, 572 and 260 tok/s. Perplexity through 8-row windows (`CMF_QWEN_CUDA_CHUNK=8`, 4
 windows of 1 024 tokens), without and with the tensor-core kernels: 5.434 and 5.448 on text, 5.670 and 5.655 on code.
 Chunks of 4 096 tokens give 5.449 and 5.688.
 
