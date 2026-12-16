@@ -901,6 +901,45 @@ path, as cortiq 0.9.32 did on every card). On an RTX PRO 6000 (96 GB) `cortiq ru
 the CPU path gave 8.5, and at 208 tok/s with the draft head beside the file; the first request reads the experts
 from the disk.
 
+### DeepSeek-V4.1-Flash on four Tesla V100
+
+The same server (4x V100-SXM2 32 GB, NVLink between the cards, PCIe 3.0 x8, a 14-core Xeon E5-2690 v4 without
+AVX-512, 184 GB DDR4-2400) runs the full 400.5 GB `q4tp` file of DeepSeek-V4.1-Flash-1214. Its 290 GB of experts do not
+fit the 128 GB of the cards, so they are spread over four tiers:
+
+- the first card runs the whole stack. Its slots pin the hottest experts by the routing profile (`919` pinned with
+  `CMF_DSV41_CALL_SLOTS=256`), while each call keeps that layer's most picked experts in the call slots;
+- the other three cards hold the next hottest for good (`5 449` pinned across cards 1–3, weighted across cards by
+  `CMF_DSV41_DEAL`), taking `6 368` GPU experts in all (81.58 % of the routing profile): a decode row's input goes
+  over NVLink, and their rows come back into the first card's buffer;
+- the host's cores compute the picks no card holds (`CMF_DSV41_HOST=1`, strictly float `q4tp` under
+  `CMF_DSV41_HOST_EXACT=1`) from a page-locked RAM tier (`CMF_DSV41_RAM_GB=128`, `CMF_DSV41_RAM_RAW=1` keeping raw file
+  bytes for `6 948` RAM experts — `13 316` GPU+RAM experts total, covering 99.23 % of the routing profile), else from
+  the file;
+- a prompt call's experts that no card holds and that have at most `CMF_DSV41_HOST_ROWS` (64) rows run on the host
+  through its batched kernels; an expert card's run on that card.
+
+On compute capability 7.0 DeepSeek-V4.1's kernels run their bf16 paths in software, decode rows bypass the emulated
+tensor-core mma through `CMF_HYB_VDOT` / `CMF_HYB_VRAW`, host-input transfers overlap compute on a copy stream, and exact
+FP32 AVX2/FMA3 host kernels (`CMF_DSV41_HOST_AVX2`, `CMF_DSV41_HOST_FMA`) saturate 36.0 GB/s on the 14-core Xeon
+(`0.512 ms` per dispatched batch vs `1.405 ms` scalar, `7/7` parity tests pass).
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_DSV41_RAM_GB=128 \
+  CMF_DSV41_CALL_SLOTS=256 CMF_DSV41_DEAL=0.4 CMF_DSV41_UNIQUE=1 CMF_DSV41_HOT=2 \
+  CMF_DSV41_SPEC=auto cortiq serve dsv41-1214-q4tp.cmf --port 18080 --host 127.0.0.1
+```
+
+Measured on the full 400.5 GB `dsv41-1214-q4tp.cmf` (greedy 256 tokens, strictly float `q4tp`, `HOST_EXACT=1`, `SDOT=0`):
+
+| Configuration | Decode | GPU / RAM experts |
+|---|---:|---|
+| Baseline (`4x V100` multi-card + host tier) | 4.2 tok/s | 5 840 / 4 000 |
+| `+ HOST_AVX2 + UNIQUE=1` | 8.2 tok/s | 5 840 / 4 000 |
+| `+ RAM_RAW=1 + RAM_GB=105 + CALL_SLOTS=256 + DEAL=0.4` | 11.0 tok/s | 6 368 / 5 699 |
+| `+ HOST_FMA + RAM_GB=128 + CALL_SLOTS=256 + DEAL=0.4 + UNIQUE=1 + HOT=2` | 12.7 tok/s (13.6 warm) | 6 368 / 6 948 |
+| `+ DSpark CMF_DSV41_SPEC=auto` | 13.8 tok/s | 5 936 / 6 948 |
+
 ## Options
 
 | variable | meaning |
@@ -944,10 +983,16 @@ from the disk.
 | `CMF_DSV41_HOST_THREADS=N` | the host's threads for those picks; default the host's threads less one, half of them on a host of 16 threads or more |
 | `CMF_DSV41_SPREAD=0` | a DeepSeek-V4.1 call of several rows builds every pick into the first card's slots. By default an expert card's experts run on that card on the call's rows copied over; of the others, each layer's most picked (its share of the slots not pinned) and those past `CMF_DSV41_HOST_ROWS` rows (64) go into the first card's slots, which keep them for the answer, and the rest run on the host's cores |
 | `CMF_DSV41_CALL_SLOTS=N` | the first card's DeepSeek-V4.1 slots that a call builds into and that cache each layer's most picked experts of the prompt; default enough for a whole call's picks of a layer, twice over; the others are pinned by the routing profile |
-| `CMF_DSV41_RAM_GB=G` | the RAM tier of DeepSeek-V4.1's streamed experts at G GB; default half of the host's free memory, the rest left to the page cache |
+| `CMF_DSV41_DEAL=W` | deal profile-ranked experts across DeepSeek-V4.1 cards proportionally to their slot capacity raised to `W` (e.g. `0.4`) |
+| `CMF_DSV41_RAM_GB=G` | the RAM tier of DeepSeek-V4.1's streamed experts at G GB; setting it explicitly overrides the default cap of half the host's free memory |
+| `CMF_DSV41_RAM_RAW=1` | keep the host RAM tier in packed raw file bytes without expansion when `CMF_DSV41_HOST=1` (off by default) |
+| `CMF_DSV41_HOST_AVX2=0`, `CMF_DSV41_HOST_FMA=0`, `CMF_DSV41_HOST_BATCH=0` | exact FP32 AVX2/FMA3 host `q4tp` dot kernels and two-phase batched gate/up then down dispatch; all on by default when supported by the CPU |
+| `CMF_DSV41_UNIQUE=1` | deduplicate repeated host expert picks within a layer during a call (off by default) |
+| `CMF_DSV41_HOT=N` | asynchronously promote host experts picked `N+` times in a conversation into unpinned GPU slots (`CMF_DSV41_HOT_RAM_ONLY=0` allows disk picks too; `CMF_DSV41_HOT_CARD0=1` enables card 0 promotions; `CMF_DSV41_REMOTE_LRU=K` reserves `K` dynamic slots per remote card, `0` by default) |
 | `CMF_DSV41_KS=8\|16` | warps a tile of a decode row's expert launches; default 8 below compute capability 8.0, 16 from it |
+| `CMF_DSV41_STREAM_KD=0`, `CMF_DSV41_COMPACT0=0`, `CMF_DSV41_VERIFY_VDOT=0\|1` | uniform-codec streamed expert dispatch, card-0 pick compaction for small rows, and VDOT path for multi-row verify calls |
 | `CMF_DSV41_STATS=1` | where DeepSeek-V4.1's decode picks ran (first card, each expert card, the host), every 64 rows |
-| `CMF_HYB_VDOT=0` | below compute capability 8.0 a decode row's expert tiles go through the emulated mma as before; by default each lane sums its own weights in f32 (V100: 307 against 613 µs for 34816x5120 q4tp) |
+| `CMF_HYB_VDOT=0`, `CMF_HYB_VRAW=0` | below compute capability 8.0 a decode row's expert tiles go through the emulated mma (`VDOT=0`) or bypass the raw `q4tp` unpack path (`VRAW=0`); both on by default on sm_70/75 |
 | `CMF_DSV41_PDL=0\|1` | programmatic dependent launch for DeepSeek-V4.1. Default: on from compute capability 9.0 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1's stage timers on the card, and its experts' hits and loads |
 | `CMF_DSV41_CARD_TRACE=1` | what each DeepSeek-V4.1 call asks of the card, and why a call goes to the host |

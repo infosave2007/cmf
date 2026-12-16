@@ -749,6 +749,40 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 6000（96 GB）上，`cortiq run` 的解码速度为 127–131 词元/秒，CPU 路径为 8.5；文件旁有草稿头时为 208 词元/秒。
 第一次请求从磁盘读取专家。
 
+### 四张 Tesla V100 上的 DeepSeek-V4.1-Flash
+
+同一台服务器（4x V100-SXM2 32 GB，卡间 NVLink，PCIe 3.0 x8，14 核 Xeon E5-2690 v4，无 AVX-512，184 GB DDR4-2400）
+运行 DeepSeek-V4.1-Flash-1214 的完整 400.5 GB `q4tp` 文件。它的 290 GB 专家放不进显卡的 128 GB，因此分布在四处：
+
+- 第一张卡运行整个模型栈。其槽位按路由画像固定最热的专家（`CMF_DSV41_CALL_SLOTS=256` 时固定 `919` 个），
+  其余槽位按层缓存每次提示中被选最多的专家；
+- 另外三张卡长期存放其次最热的专家（卡 1–3 共固定 `5 449` 个，可按 `CMF_DSV41_DEAL` 按比例分配，GPU 共持有
+  `6 368` 个专家，覆盖路由画像的 81.58%）：解码行的输入经 NVLink 传过去，结果行写回第一张卡的缓冲区；
+- 没有任何卡持有的选择由主机核心计算（`CMF_DSV41_HOST=1`，严格按 `CMF_DSV41_HOST_EXACT=1` 走 float `q4tp`），
+  数据来自锁页主机内存的 RAM 层（`CMF_DSV41_RAM_GB=128` 与 `CMF_DSV41_RAM_RAW=1` 以原始字节存放 `6 948` 个 RAM 专家，
+  GPU+RAM 共持有 `13 316` 个专家，覆盖 99.23% 路由权重），否则从文件读取；
+- 提示调用中没有任何卡持有、且行数不超过 `CMF_DSV41_HOST_ROWS`（64）的专家，由主机批量内核计算；专家卡的专家在该卡上计算。
+
+在计算能力 7.0 上，DeepSeek-V4.1 内核以软件实现 bf16 路径，解码行通过 `CMF_HYB_VDOT` / `CMF_HYB_VRAW` 绕过模拟张量核
+`mma`，主机输入拷贝与计算在传输流上重叠，精确 FP32 AVX2/FMA3 主机内核（`CMF_DSV41_HOST_AVX2`、`CMF_DSV41_HOST_FMA`）
+在 14 核 Xeon 上跑满 36.0 GB/s DDR4-2400 带宽（每批调度 0.512 ms，对比标量 1.405 ms；7/7 数值一致性测试通过）。
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_DSV41_RAM_GB=128 \
+  CMF_DSV41_CALL_SLOTS=256 CMF_DSV41_DEAL=0.4 CMF_DSV41_UNIQUE=1 CMF_DSV41_HOT=2 \
+  CMF_DSV41_SPEC=auto cortiq serve dsv41-1214-q4tp.cmf --port 18080 --host 127.0.0.1
+```
+
+完整 400.5 GB `dsv41-1214-q4tp.cmf` 实测（贪心解码 256 token，严格 float `q4tp`，`HOST_EXACT=1`，`SDOT=0`）：
+
+| 配置 | 解码速度 | GPU / RAM 专家数 |
+|---|---:|---|
+| 基线（`4x V100` 多卡 + 主机层） | 4.2 tok/s | 5 840 / 4 000 |
+| `+ HOST_AVX2 + UNIQUE=1` | 8.2 tok/s | 5 840 / 4 000 |
+| `+ RAM_RAW=1 + RAM_GB=105 + CALL_SLOTS=256 + DEAL=0.4` | 11.0 tok/s | 6 368 / 5 699 |
+| `+ HOST_FMA + RAM_GB=128 + CALL_SLOTS=256 + DEAL=0.4 + UNIQUE=1 + HOT=2` | 12.7 tok/s（热尾 13.6） | 6 368 / 6 948 |
+| `+ DSpark CMF_DSV41_SPEC=auto` | 13.8 tok/s | 5 936 / 6 948 |
+
 ## 选项
 
 | 变量 | 含义 |
@@ -792,10 +826,16 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 | `CMF_DSV41_HOST_THREADS=N` | 这些选择的主机线程数；默认主机线程数减一，16 线程及以上取一半 |
 | `CMF_DSV41_SPREAD=0` | 多行的 DeepSeek-V4.1 调用把所有选择都放进第一张卡的槽位。默认专家卡的专家在该卡上用复制过去的调用行计算；其余专家中，每层被选最多的（该层在未固定槽位中的份额）以及行数超过 `CMF_DSV41_HOST_ROWS`（64）的放进第一张卡的槽位并为回答保留，其他在主机核心上计算 |
 | `CMF_DSV41_CALL_SLOTS=N` | 第一张卡上 DeepSeek-V4.1 调用构建专家并缓存提示中每层被选最多的专家所用的槽位数；默认足以容纳一次调用中一层的全部选择的两倍；其余槽位按路由画像固定 |
-| `CMF_DSV41_RAM_GB=G` | DeepSeek-V4.1 流式专家的 RAM 层为 G GB；默认主机空闲内存的一半，其余留给页缓存 |
+| `CMF_DSV41_DEAL=W` | 按路由画像热度，将 DeepSeek-V4.1 专家按各卡槽位容量的 `W` 次方比例（如 `0.4`）分配到多张卡 |
+| `CMF_DSV41_RAM_GB=G` | DeepSeek-V4.1 流式专家的 RAM 层为 G GB；显式指定时可覆盖默认的主机空闲内存一半上限 |
+| `CMF_DSV41_RAM_RAW=1` | 在 `CMF_DSV41_HOST=1` 时以原始文件字节保存主机 RAM 层而不解包（默认关闭） |
+| `CMF_DSV41_HOST_AVX2=0`、`CMF_DSV41_HOST_FMA=0`、`CMF_DSV41_HOST_BATCH=0` | 主机精确 FP32 AVX2/FMA3 `q4tp` 点积内核及两阶段批量 gate/up 与 down 调度；CPU 支持时默认全部开启 |
+| `CMF_DSV41_UNIQUE=1` | 在调用中按层对重复的主机专家选择去重（默认关闭） |
+| `CMF_DSV41_HOT=N` | 将对话中被选择 `N+` 次的主机专家异步提升至未固定的 GPU 槽位（`CMF_DSV41_HOT_RAM_ONLY=0` 允许提升磁盘专家；`CMF_DSV41_HOT_CARD0=1` 启用卡 0 提升；`CMF_DSV41_REMOTE_LRU=K` 为每张远端卡预留 `K` 个动态槽位，默认 `0`） |
 | `CMF_DSV41_KS=8\|16` | 解码行专家启动中每个 tile 的 warp 数；计算能力 8.0 以下默认 8，8.0 起为 16 |
+| `CMF_DSV41_STREAM_KD=0`、`CMF_DSV41_COMPACT0=0`、`CMF_DSV41_VERIFY_VDOT=0\|1` | 同编解码流式专家统一调度、小批次卡 0 选择压缩以及多行验证调用的 VDOT 路径 |
 | `CMF_DSV41_STATS=1` | 每 64 行报告一次 DeepSeek-V4.1 解码选择在哪里计算（第一张卡、各专家卡、主机） |
-| `CMF_HYB_VDOT=0` | 计算能力 8.0 以下，解码行的专家 tile 像以前一样走模拟的 mma；默认每个 lane 以 f32 累加自己的权重（V100：q4tp 34816x5120 为 307 µs 对 613 µs） |
+| `CMF_HYB_VDOT=0`、`CMF_HYB_VRAW=0` | 计算能力 8.0 以下，解码行专家 tile 回退到模拟 `mma`（`VDOT=0`）或绕过原始 `q4tp` 解包路径（`VRAW=0`）；sm_70/75 上默认均开启 |
 | `CMF_DSV41_PDL=0\|1` | DeepSeek-V4.1 的 programmatic dependent launch。默认从 compute capability 9.0 起开启 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1 在显卡上各阶段的计时，以及专家的命中和加载 |
 | `CMF_DSV41_CARD_TRACE=1` | DeepSeek-V4.1 每次调用向显卡要什么，以及调用为何转到主机 |
