@@ -1071,18 +1071,20 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
 #define MMP_VDOT 0
 #endif
 #if MMP_VDOT && __CUDA_ARCH__ < 800
-    // Volta / Turing (`CMF_HYB_VDOT`): a call of up to four rows by the lanes'
-    // own k, no tensor-core shape to emulate. Lane (gid, tig) holds rows gid,
-    // gid + 8 at k 2 tig + 8 q (+1) of a group: it sums those eight of every
-    // input row (both planes at once), scaled as the group's rows are; the
-    // four lanes of a row are added after the groups. 2 of the emulated mma's
-    // 8 columns were a decode row's, at 32 shuffles an mma.
-    const bool vdot = NT == 1 && !dual && !cf;
-    float vacc[TB][4][2];
+    // Volta / Turing (`CMF_HYB_VDOT`): a call of up to 4 (NT=1) or 8 (NT=2)
+    // rows by the lanes' own k, no tensor-core shape to emulate. Lane (gid, tig)
+    // holds rows gid, gid + 8 at k = 2*tig + 8*q (+1): it sums those 8 of every
+    // input row (both planes at once), unpacking each group's 4-bit weights once
+    // across all `nrows` in flight.
+    constexpr int VNT = (NT == 1 || NT == 2) ? NT : 1;
+    const bool vdot = (NT == 1 || NT == 2) && !dual && !cf;
+    float vacc[TB][VNT][4][2];
 #pragma unroll
     for (int b = 0; b < TB; b++)
 #pragma unroll
-        for (int j = 0; j < 4; j++) vacc[b][j][0] = vacc[b][j][1] = 0.0f;
+        for (int t = 0; t < VNT; t++)
+#pragma unroll
+            for (int jj = 0; jj < 4; jj++) vacc[b][t][jj][0] = vacc[b][t][jj][1] = 0.0f;
 #endif
     const uint2* T = (const uint2*)jb.w;
     const u8* Cc = (const u8*)jb.aux0;
@@ -1184,8 +1186,19 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                     const float2 pa = lad[b][0], pb = lad[b][1];
                     wx[u][b][0] = X.x;
                     wx[u][b][1] = X.y;
-                    wsa[u][b] = exp2f(fmaf((float)Cc[tg * 16 + gid], pa.y, pa.x));
-                    wsb[u][b] = exp2f(fmaf((float)Cc[tg * 16 + gid + 8], pb.y, pb.x));
+#ifndef MMP_VRAW
+#define MMP_VRAW 0
+#endif
+#if MMP_VDOT && MMP_VRAW && __CUDA_ARCH__ < 800
+                    // A code (0..31) exactly as a float by its bits. Keep exp2f's
+                    // rounding and subnormal handling for the ladder.
+                    const float fa = __fsub_rn(__uint_as_float(0x4B000000u | Cc[tg * 16 + gid]), 8388608.0f);
+                    const float fb = __fsub_rn(__uint_as_float(0x4B000000u | Cc[tg * 16 + gid + 8]), 8388608.0f);
+#else
+                    const float fa = (float)Cc[tg * 16 + gid], fb = (float)Cc[tg * 16 + gid + 8];
+#endif
+                    wsa[u][b] = exp2f(fmaf(fa, pa.y, pa.x));
+                    wsb[u][b] = exp2f(fmaf(fb, pb.y, pb.x));
                 }
             }
 #pragma unroll
@@ -1258,25 +1271,53 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                 }
 #if MMP_VDOT && __CUDA_ARCH__ < 800
                 if (vdot) {
-                    // k 2 tig + 8 q (+1): q 0, 1 the group's first half (a0x), 2, 3 its second (a1x)
+                    // k = 2*tig + 8*q (+1): q = 0,1 first half (a0x), 2,3 second (a1x)
                     const u32 ra[4] = {a00, a02, a10, a12}, rb[4] = {a01, a03, a11, a13};
-#pragma unroll
-                    for (int j = 0; j < 4; j++) {
-                        if (j >= nrows) break;
-                        const size_t xo = (size_t)jb.xoff + (size_t)j * xstride + k0;
-                        float da = 0.0f, db = 0.0f;
+                    // q4tp: unpack nibbles once per group across all 1..8 rows in flight.
+                    const bool raw4 = MMP_VRAW && !(q4g || q2 || q1t || q1 || i8);
+                    float wal[4], wah[4], wbl[4], wbh[4];
+                    if (raw4) {
 #pragma unroll
                         for (int q = 0; q < 4; q++) {
-                            const u32 p0 = *(const u32*)(x0 + xo + 8 * q), p1 = *(const u32*)(x1 + xo + 8 * q);
-                            const float xl = __fadd_rn(__uint_as_float(p0 << 16), __uint_as_float(p1 << 16));
-                            const float xh = __fadd_rn(__uint_as_float(p0 & 0xFFFF0000u), __uint_as_float(p1 & 0xFFFF0000u));
-                            da = fmaf(__uint_as_float(ra[q] << 16), xl, da);
-                            da = fmaf(__uint_as_float(ra[q] & 0xFFFF0000u), xh, da);
-                            db = fmaf(__uint_as_float(rb[q] << 16), xl, db);
-                            db = fmaf(__uint_as_float(rb[q] & 0xFFFF0000u), xh, db);
+                            const u32 X = W[q >> 1] >> (8 * (q & 1));
+                            u32 ha, hb;
+                            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(ha) : "r"(X), "r"(0x000F000Fu), "r"(0x43004300u));
+                            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(hb) : "r"(X >> 4), "r"(0x000F000Fu), "r"(0x43004300u));
+                            wal[q] = __fsub_rn(__uint_as_float(ha << 16), 136.0f);
+                            wah[q] = __fsub_rn(__uint_as_float(ha & 0xFFFF0000u), 136.0f);
+                            wbl[q] = __fsub_rn(__uint_as_float(hb << 16), 136.0f);
+                            wbh[q] = __fsub_rn(__uint_as_float(hb & 0xFFFF0000u), 136.0f);
                         }
-                        vacc[b][j][0] = fmaf(sa, da, vacc[b][j][0]);
-                        vacc[b][j][1] = fmaf(sb, db, vacc[b][j][1]);
+                    }
+#pragma unroll
+                    for (int t = 0; t < VNT; t++) {
+                        if (t * 4 >= nrows) break;
+#pragma unroll
+                        for (int jj = 0; jj < 4; jj++) {
+                            const int j = t * 4 + jj;
+                            if (j >= nrows) break;
+                            const size_t xo = (size_t)jb.xoff + (size_t)j * xstride + k0;
+                            float da = 0.0f, db = 0.0f;
+#pragma unroll
+                            for (int q = 0; q < 4; q++) {
+                                const u32 p0 = *(const u32*)(x0 + xo + 8 * q), p1 = *(const u32*)(x1 + xo + 8 * q);
+                                const float xl = __fadd_rn(__uint_as_float(p0 << 16), __uint_as_float(p1 << 16));
+                                const float xh = __fadd_rn(__uint_as_float(p0 & 0xFFFF0000u), __uint_as_float(p1 & 0xFFFF0000u));
+                                if (raw4) {
+                                    da = fmaf(wal[q], xl, da);
+                                    da = fmaf(wah[q], xh, da);
+                                    db = fmaf(wbl[q], xl, db);
+                                    db = fmaf(wbh[q], xh, db);
+                                } else {
+                                    da = fmaf(__uint_as_float(ra[q] << 16), xl, da);
+                                    da = fmaf(__uint_as_float(ra[q] & 0xFFFF0000u), xh, da);
+                                    db = fmaf(__uint_as_float(rb[q] << 16), xl, db);
+                                    db = fmaf(__uint_as_float(rb[q] & 0xFFFF0000u), xh, db);
+                                }
+                            }
+                            vacc[b][t][jj][0] = fmaf(sa, da, vacc[b][t][jj][0]);
+                            vacc[b][t][jj][1] = fmaf(sb, db, vacc[b][t][jj][1]);
+                        }
                     }
                     continue;
                 }
@@ -1307,16 +1348,18 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
 #pragma unroll
         for (int b = 0; b < TB; b++)
 #pragma unroll
-            for (int h = 0; h < 2; h++) {
-                float v[4];
+            for (int t = 0; t < VNT; t++)
 #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    v[j] = vacc[b][j][h];
-                    v[j] = __fadd_rn(v[j], __shfl_xor_sync(FULL, v[j], 1));
-                    v[j] = __fadd_rn(v[j], __shfl_xor_sync(FULL, v[j], 2));
+                for (int h = 0; h < 2; h++) {
+                    float v[4];
+#pragma unroll
+                    for (int jj = 0; jj < 4; jj++) {
+                        v[jj] = vacc[b][t][jj][h];
+                        v[jj] = __fadd_rn(v[jj], __shfl_xor_sync(FULL, v[jj], 1));
+                        v[jj] = __fadd_rn(v[jj], __shfl_xor_sync(FULL, v[jj], 2));
+                    }
+                    acc[b][t][h] = tig == 0 ? v[0] : tig == 1 ? v[1] : tig == 2 ? v[2] : v[3];
                 }
-                acc[b][0][h] = tig == 0 ? v[0] : tig == 1 ? v[1] : tig == 2 ? v[2] : v[3];
-            }
     }
 #endif
 #pragma unroll

@@ -360,9 +360,19 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
     // call of up to four rows by the lanes' own k too, through the emulated mma
     // (on by default below sm_80; a decode row's matvec read 2 of its 8 columns)
     let vdot = (super::cc_major() < 8 && std::env::var("CMF_HYB_VDOT").as_deref() != Ok("0")) as i32;
+    // `CMF_HYB_VRAW=0`: there, a q4tp code's value through the bf16 pair (an
+    // emulated fma below sm_80) instead of from the word's bits. Both paths
+    // scale with exp2f and subtract the zero point before accumulation.
+    let vraw = (vdot == 1 && std::env::var("CMF_HYB_VRAW").as_deref() != Ok("0")) as i32;
+    // tests: `CMF_HYB_SRC_FILE` compiles a kernel file from disk (a kernel's
+    // variants measured without a rebuild)
+    #[cfg(test)]
+    let src_file = std::env::var("CMF_HYB_SRC_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok());
+    #[cfg(not(test))]
+    let src_file: Option<String> = None;
     let module = compile(
-        HYB_SRC,
-        vec![format!("-DHPK={hpk}"), format!("-DHD={hd}"), format!("-DMMP_UG={ug}"), format!("-DMMP_PF2={pf2}"), format!("-DMMP_PIPE={pipe}"), format!("-DMMP_VDOT={vdot}")],
+        src_file.as_deref().unwrap_or(HYB_SRC),
+        vec![format!("-DHPK={hpk}"), format!("-DHD={hd}"), format!("-DMMP_UG={ug}"), format!("-DMMP_PF2={pf2}"), format!("-DMMP_PIPE={pipe}"), format!("-DMMP_VDOT={vdot}"), format!("-DMMP_VRAW={vraw}")],
         c.arch,
     )?;
     let mut mmp = [[[std::ptr::null_mut(); 2]; 2]; 3];
@@ -1469,6 +1479,12 @@ impl HostArena {
         ptr >= self.dev && ptr < self.dev + self.len as u64
     }
 
+    /// An initialized range with no concurrent writes (including DMA).
+    fn host_read(&self, off: usize, len: usize) -> Option<&[u8]> {
+        // SAFETY: readers of a raw tier share immutable expert payloads.
+        (off.checked_add(len)? <= self.len).then(|| unsafe { std::slice::from_raw_parts((self.host as *const u8).add(off), len) })
+    }
+
     /// The block's host side, `[off, off + len)` (callers keep ranges apart).
     #[allow(clippy::mut_from_ref)]
     fn host_mut(&self, off: usize, len: usize) -> Option<&mut [u8]> {
@@ -1742,11 +1758,16 @@ fn arena_take(a: &'static std::thread::LocalKey<std::cell::Cell<(u64, usize, usi
     })
 }
 
+/// Offsets of the code and ladder planes in `mat_planes`.
+fn plane_offsets(t_bytes: usize, cc_bytes: usize) -> (usize, usize) {
+    let cc = t_bytes.next_multiple_of(256);
+    (cc, (cc + cc_bytes).next_multiple_of(256))
+}
+
 /// The bytes `mat_planes` takes for a rows x cols q4tp matrix.
 fn planes_bytes(rows: usize, cols: usize) -> usize {
-    let (ntile, gpr) = (rows.div_ceil(16), cols / 32);
-    let cc_at = (ntile * gpr * 256).next_multiple_of(256);
-    let lad_at = (cc_at + ntile * gpr * 16).next_multiple_of(256);
+    let tiles = rows.div_ceil(16) * (cols / 32);
+    let (_, lad_at) = plane_offsets(tiles * 256, tiles * 16);
     (lad_at + rows * 8 + 64).next_multiple_of(256)
 }
 
@@ -1774,8 +1795,7 @@ fn arena_view(bytes: usize) -> Option<Buf> {
 /// allocation (the plan's arena when it has room): the tiles hold it, the
 /// other two are views into it.
 fn mat_planes(t_bytes: usize, cc_bytes: usize, lad: &[f32]) -> Res<(Buf, Buf, Buf)> {
-    let cc_at = t_bytes.next_multiple_of(256);
-    let lad_at = (cc_at + cc_bytes).next_multiple_of(256);
+    let (cc_at, lad_at) = plane_offsets(t_bytes, cc_bytes);
     let lad_bytes = std::mem::size_of_val(lad) + 64;
     let all = match arena_view(lad_at + lad_bytes) {
         Some(v) => v,
@@ -3181,7 +3201,7 @@ const JOB_RING: usize = 16384;
 /// speed instead of faulting the mapping's pages in through a pageable copy
 /// (`CMF_HYB_RAM_TIER=0` builds from the mapping).
 struct RamTier {
-    arena: HostArena,
+    arena: Arc<HostArena>,
     slot: usize,
     owner: Vec<Option<(usize, usize)>>,
     last: Vec<u64>,
@@ -3227,6 +3247,10 @@ fn at_job(j: HyJob, base: u64) -> HyJob {
 /// up to half of it, at most `cap` bytes, a slot the
 /// widest raw expert of `experts` (one layer's). None when off or too small.
 fn ram_tier(model: &CmfModel, experts: &[(usize, usize, usize)], cap: usize) -> Option<RamTier> {
+    ram_tier_sized(model, experts, cap, false)
+}
+
+fn ram_tier_sized(model: &CmfModel, experts: &[(usize, usize, usize)], cap: usize, raw_only: bool) -> Option<RamTier> {
     if std::env::var("CMF_HYB_RAM_TIER").as_deref() == Ok("0") {
         return None;
     }
@@ -3235,14 +3259,23 @@ fn ram_tier(model: &CmfModel, experts: &[(usize, usize, usize)], cap: usize) -> 
     // ladders in f32, the planes aligned): `packed`
     // absent experts (`usize::MAX`, a Hy4-flash cut) have no bytes
     let widest = experts.iter().filter(|x| x.0 != usize::MAX).map(|&(g, u, d)| raw(g) + raw(u) + raw(d)).max()?;
-    let slot = (widest + widest / 16 + 65536).next_multiple_of(4096);
+    // A raw-only tier is never written back from the GPU.
+    let slot = if raw_only { widest.max(1) } else { widest + widest / 16 + 65536 }.next_multiple_of(4096);
     // `cap` bytes of raw experts: as many slots as experts that size; all
     // of them when they fit three quarters of the room (the system-memory
     // banks' share under Vulkan: the mapping's pages of them are then never
     // read again), else half the room, the rest left to the page cache
     let want = if cap == usize::MAX { usize::MAX } else { cap.div_ceil(widest.max(1)) };
     let room = host_room();
-    let n = if want.saturating_mul(slot) <= room / 4 * 3 { want } else { (room / 2 / slot).min(want) };
+    let explicit_cap = cap != usize::MAX && std::env::var("CMF_DSV41_RAM_GB").is_ok();
+    let safe_limit = if explicit_cap { room.saturating_sub(24 << 30) } else { room / 4 * 3 };
+    let n = if want.saturating_mul(slot) <= safe_limit {
+        want
+    } else if explicit_cap {
+        (safe_limit / slot).min(want)
+    } else {
+        (room / 2 / slot).min(want)
+    };
     if n < 64 {
         return None;
     }
@@ -3252,7 +3285,7 @@ fn ram_tier(model: &CmfModel, experts: &[(usize, usize, usize)], cap: usize) -> 
         (n * slot) as f64 / 1e9,
         if arena.vmm.is_some() { "VMM" } else { "page-locked" }
     );
-    Some(RamTier { arena, slot, owner: vec![None; n], last: vec![0; n], at: HashMap::new(), hits: 0, fills: 0, packed: HashMap::new(), frozen: false, rank: None })
+    Some(RamTier { arena: Arc::new(arena), slot, owner: vec![None; n], last: vec![0; n], at: HashMap::new(), hits: 0, fills: 0, packed: HashMap::new(), frozen: false, rank: None })
 }
 
 /// The host threads that copy a layer's missing experts into the RAM tier
@@ -3556,7 +3589,7 @@ impl ExpertStream {
             let tier = |k: usize| -> Option<&[u8]> {
                 let (off, len) = raw?[k];
                 let r = self.ram.as_ref()?;
-                r.arena.host_mut(off, len).map(|m| &*m)
+                r.arena.host_read(off, len)
             };
             let pr = match (tier(0), tier(1)) {
                 (Some(a), Some(b)) => Some((a, b)),
@@ -3604,15 +3637,7 @@ impl ExpertStream {
             self.touch(s, self.tick);
             return Ok(self.jobs[s]);
         }
-        let s = self.victim().ok_or("expert stream: every slot holds an expert of this call")?;
-        if let Some((l2, e2)) = self.owner[s].take() {
-            let l = &mut self.layers[l2];
-            l.slot_of[e2] = None;
-            let (mut mg, mut md) = l.marker;
-            mg.pad = e2 as i32 + 1;
-            md.pad = e2 as i32 + 1;
-            self.put_jobs(c, l2, e2, mg, md)?;
-        }
+        let s = self.claim_slot(c)?;
         let t = std::time::Instant::now();
         let ids = self.layers[li].experts[e];
         let tick = self.tick;
@@ -3663,6 +3688,43 @@ impl ExpertStream {
         };
         self.load_ns += t.elapsed().as_nanos() as u64;
         self.loads += 1;
+        self.publish_slot(c, li, e, s, jobs)
+    }
+
+    /// Reserve an unpinned slot without touching plan tables (used by remote cards).
+    fn try_claim_slot_local(&mut self) -> Option<(usize, Option<(usize, usize)>)> {
+        let s = self.victim()?;
+        let evicted = self.owner[s].take();
+        if let Some((l2, e2)) = evicted {
+            self.layers[l2].slot_of[e2] = None;
+        }
+        Some((s, evicted))
+    }
+
+    /// Publish a local slot without writing plan job tables (used by remote cards).
+    fn publish_slot_local(&mut self, li: usize, e: usize, s: usize, jobs: (HyJob, HyJob)) {
+        self.owner[s] = Some((li, e));
+        self.jobs[s] = jobs;
+        self.touch(s, self.tick);
+        self.layers[li].slot_of[e] = Some(s);
+    }
+
+    /// Reserve an unpinned slot not used by this call, retiring the old jobs first.
+    fn claim_slot(&mut self, c: &Ctx) -> Res<usize> {
+        let s = self.victim().ok_or("expert stream: every slot holds an expert of this call")?;
+        if let Some((l2, e2)) = self.owner[s].take() {
+            let l = &mut self.layers[l2];
+            l.slot_of[e2] = None;
+            let (mut mg, mut md) = l.marker;
+            mg.pad = e2 as i32 + 1;
+            md.pad = e2 as i32 + 1;
+            self.put_jobs(c, l2, e2, mg, md)?;
+        }
+        Ok(s)
+    }
+
+    /// The weights must already be ready or queued on `c.stream` before this call.
+    fn publish_slot(&mut self, c: &Ctx, li: usize, e: usize, s: usize, jobs: (HyJob, HyJob)) -> Res<(HyJob, HyJob)> {
         self.owner[s] = Some((li, e));
         self.jobs[s] = jobs;
         self.touch(s, self.tick);
@@ -11024,7 +11086,18 @@ mod tests {
         c.current().unwrap();
         let fx = load_funcs(c, 4, 64).unwrap();
         let mut seed = 5u64;
-        for (rows, cols) in [(34816usize, 5120usize), (5120, 17408), (10240, 5120), (4096, 2048), (2048, 2048)] {
+        // `CMF_BENCH_SHAPES=4608x5120,5120x2304`: other shapes (a model's own);
+        // `CMF_BENCH_CODECS=q4tp`, `CMF_BENCH_N=1`: fewer codecs and rows
+        let shapes: Vec<(usize, usize)> = std::env::var("CMF_BENCH_SHAPES")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.split_once('x').and_then(|(r, c)| Some((r.trim().parse().ok()?, c.trim().parse().ok()?)))).collect())
+            .unwrap_or_else(|| vec![(34816, 5120), (5120, 17408), (10240, 5120), (4096, 2048), (2048, 2048)]);
+        let codecs = std::env::var("CMF_BENCH_CODECS").ok();
+        let ns: Vec<usize> = std::env::var("CMF_BENCH_N").ok().map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect()).unwrap_or_else(|| vec![1, 4, 8]);
+        assert!(!ns.is_empty() && ns.iter().all(|n| (1..=8).contains(n)), "CMF_BENCH_N must be in 1..=8");
+        assert!(!shapes.is_empty(), "no CMF_BENCH_SHAPES");
+        for (rows, cols) in shapes {
+            assert!(rows > 0 && rows % 16 == 0 && cols > 0 && cols % 32 == 0, "expected complete 16x32 tiles");
             let q1b: Vec<u8> = (0..rows * cols / 32)
                 .flat_map(|_| {
                     let mut v = f32_to_f16(0.002 + (lcg(&mut seed) % 1000) as f32 * 1e-5).to_le_bytes().to_vec();
@@ -11064,7 +11137,10 @@ mod tests {
                 15,
             );
             for (name, m) in [("q1", &m1), ("q4tp", &m4), ("q8_2f", &m8f), ("q8_row", &m8r), ("q8_2f-pair", &m8d)] {
-                for n in [1usize, 4, 8] {
+                if codecs.as_deref().is_some_and(|c| !c.split(',').any(|c| c == name)) {
+                    continue;
+                }
+                for &n in &ns {
                     for (ks16, tb1) in [(false, true), (true, true), (false, false), (true, false)] {
                         let mut set = mmaset(&[(m, y.ptr, 0, rows, rows)]).unwrap();
                         set.ks16 = ks16;

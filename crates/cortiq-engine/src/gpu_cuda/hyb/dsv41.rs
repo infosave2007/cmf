@@ -27,7 +27,10 @@ use super::*;
 use crate::dsv41::card_call::{Call, Ran, Want};
 use crate::dsv41::{Dsv41Cfg as Cfg, Dsv41Draft, Dsv41Expert, Dsv41Globals as Globals, Dsv41Layer as Layer};
 use crate::qtensor::QTensor;
+use cortiq_core::types::TensorDtype;
 use std::sync::Mutex;
+
+mod warm;
 
 const SRC: &str = include_str!("../dsv41.cu");
 /// Keys an attention tile takes (`KT` in `dsv41.cu`).
@@ -65,10 +68,13 @@ fn context() -> usize {
 }
 
 struct Fx {
-    input: cs::CUfunction,
+    ladder: cs::CUfunction,
+    in_dots: cs::CUfunction,
+    in_fold: cs::CUfunction,
     fold: cs::CUfunction,
     out: cs::CUfunction,
     fmv: cs::CUfunction,
+    fmv16: cs::CUfunction,
     qkv: cs::CUfunction,
     comp: cs::CUfunction,
     iscore: cs::CUfunction,
@@ -148,6 +154,8 @@ struct LayerD {
     dn_t: Buf,
     /// One codec for every job of a table: the one-codec kernels' index.
     kd: (Option<usize>, Option<usize>),
+    /// Expert `e` of each layer's gate/up and down jobs for the shared expert (`e`), used when compacting `moe_rows`.
+    shared_jobs: (HyJob, HyJob),
     _mats: Vec<Arc<DevMat>>,
 }
 
@@ -219,7 +227,7 @@ struct Dev {
     /// Where a streamed expert is held for good: `home[layer * e + expert]` =
     /// r + 1 on expert card r; 0 elsewhere (the primary card, the RAM tier,
     /// the file).
-    home: Vec<u8>,
+    home: Vec<std::sync::atomic::AtomicU8>,
     host: Option<HostTier>,
     /// A decode row's picks and the shared expert (`k + 1`).
     k1: usize,
@@ -280,10 +288,33 @@ struct Dev {
     e: usize,
     inter: usize,
     draft: Option<DraftD>,
+    /// Page-locked single-row staging for `stream_row` (`ga`, `da`, `x`) and overlapped `d.x` DtoH copy.
+    row_jobs: HostArena,
+    row_x: HostArena,
+    copy_x: cs::CUstream,
+    ev_x_ready: CardEvent,
+    ev_x_done: CardEvent,
+    /// Page-locked verify staging for `stream_rows` / `moe_rows` compaction.
+    verify_jobs: HostArena,
+    verify_ids: HostArena,
     /// Short calls, recorded, by their rows and the head's; `(0, 0)`: a round of drafts.
     graphs: std::collections::HashMap<(usize, usize), GraphRec>,
 }
 unsafe impl Send for Dev {}
+
+impl Drop for Dev {
+    fn drop(&mut self) {
+        self.host = None;
+        if let Some(c) = super::super::ctx() {
+            let _ = c.current();
+            let _ = c.sync();
+        }
+        unsafe {
+            let _ = cu::stream::synchronize(self.copy_x);
+            let _ = cu::stream::destroy(self.copy_x);
+        }
+    }
+}
 
 /// (model, sequence, the stack on the card)
 static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
@@ -343,6 +374,14 @@ impl Drop for CardEvent {
     }
 }
 
+/// A decode row's host picks in two dispatches of the host's pool, every
+/// gate and up then every down (`CMF_DSV41_HOST_BATCH=0`: three a pick),
+/// the same rows' sums as one at a time.
+fn host_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_DSV41_HOST_BATCH").as_deref() != Ok("0"))
+}
+
 /// The host tier's threads (`CMF_DSV41_HOST_THREADS`, default the cores past
 /// one; on a host of 16 threads or more, half of them: the rows are read at the
 /// memory bus's speed, a core's second thread adds nothing) spinning between
@@ -364,10 +403,30 @@ fn host_pool() -> &'static crate::pool::Pool {
 /// down rows written straight into the primary card's `dns` (peer access);
 /// a prompt call copies them over into the primary card's slots
 /// (`ExpertStream::peers`). Its buffers are freed with its card current.
+const LADDER_SRC: &str = r#"
+typedef unsigned short u16;
+__device__ __forceinline__ float h2f(u16 h) { float f; asm("{ cvt.f32.f16 %0, %1; }" : "=f"(f) : "h"(h)); return f; }
+extern "C" __global__ void hy_d4_ladder(const u16* a, const u16* b, float* dst, int rows, int pair) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int sr = pair ? (r >> 4) * 8 + (r & 7) : r;
+    const u16* src = pair && (r & 8) ? b : a;
+    dst[2 * r] = h2f(src[2 * sr]);
+    dst[2 * r + 1] = h2f(src[2 * sr + 1]);
+}
+"#;
+
+/// Dynamic LRU slots reserved per remote expert card (`CMF_DSV41_REMOTE_LRU`, default 0).
+fn remote_lru() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CMF_DSV41_REMOTE_LRU").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0))
+}
+
 struct Remote {
     c: &'static Ctx,
     hfx: Arc<HFuncs>,
-    es: Option<ExpertStream>,
+    ladder: cs::CUfunction,
+    es: Option<std::cell::RefCell<ExpertStream>>,
     bufs: Option<RemoteBufs>,
     /// Page-locked job staging: a stream layer's gate/up jobs, then its down
     /// jobs, `k + 1` of each.
@@ -425,6 +484,8 @@ impl Remote {
     fn new(rc: &'static Ctx, model: &Arc<CmfModel>, layers: &[StreamLayer], slot: usize, k: usize, dim: usize, inter: usize, rows: usize, e: usize) -> Res<Self> {
         let _on = super::super::CardGuard::enter(rc);
         let hfx = Arc::new(load_funcs(rc, 1, 128)?);
+        let ladder_mod = compile(LADDER_SRC, Vec::new(), rc.arch)?;
+        let ladder = func(ladder_mod, "hy_d4_ladder")?;
         let hj = std::mem::size_of::<HyJob>();
         let bufs = RemoteBufs {
             xp: [Buf::direct(dim * 2 + 64)?, Buf::direct(dim * 2 + 64)?],
@@ -498,7 +559,8 @@ impl Remote {
         Ok(Remote {
             c: rc,
             hfx,
-            es: Some(es),
+            ladder,
+            es: Some(std::cell::RefCell::new(es)),
             bufs: Some(bufs),
             jh: Some(jh),
             ev,
@@ -511,26 +573,62 @@ impl Remote {
     }
 
     fn slots(&self) -> usize {
-        self.es.as_ref().map_or(0, ExpertStream::slots)
+        self.es.as_ref().map_or(0, |es| es.borrow().slots())
+    }
+
+    fn dynamic_slots(&self) -> usize {
+        self.es.as_ref().map_or(0, |es| {
+            let es = es.borrow();
+            es.slots().saturating_sub(es.pinned)
+        })
+    }
+
+    /// Touch dynamic LRU timestamps for experts this card is about to execute.
+    fn touch_picks(&self, li: usize, picks: &[(usize, usize)]) {
+        if let Some(es) = &self.es {
+            let mut es = es.borrow_mut();
+            es.tick += 1;
+            let tick = es.tick;
+            for &(_, e) in picks {
+                if let Some(s) = es.layers[li].slot_of[e] {
+                    es.touch(s, tick);
+                }
+            }
+        }
+    }
+
+    /// Touch dynamic LRU timestamps for verified/prompt experts this card is about to execute.
+    fn touch_experts(&self, li: usize, experts: &[usize]) {
+        if let Some(es) = &self.es {
+            let mut es = es.borrow_mut();
+            es.tick += 1;
+            let tick = es.tick;
+            for &e in experts {
+                if let Some(s) = es.layers[li].slot_of[e] {
+                    es.touch(s, tick);
+                }
+            }
+        }
     }
 
     /// The experts `list` built into the card's slots for good, from the file.
     fn fill(&mut self, list: &[(usize, usize)]) -> Res<()> {
         let _on = super::super::CardGuard::enter(self.c);
-        let es = self.es.as_mut().ok_or("expert card: no stream")?;
+        let es_cell = self.es.as_mut().ok_or("expert card: no stream")?;
+        let mut es = es_cell.get_mut();
         for &(li, x) in list {
             es.tick += 1;
             let jobs = es.ensure(self.c, &self.hfx, li, x)?;
             es.layers[li].fixed[x] = Some(jobs);
         }
-        es.pinned = es.slots();
+        es.pinned = list.len().min(es.slots());
         self.c.sync()
     }
 
     /// What the primary card's stream copies from: the experts of `list`, their
     /// slots and jobs relative to them.
     fn peer_slots(&self, list: &[(usize, usize)]) -> Option<PeerSlots> {
-        let es = self.es.as_ref()?;
+        let es = self.es.as_ref()?.borrow();
         let at = list
             .iter()
             .filter_map(|&(li, x)| {
@@ -580,6 +678,7 @@ fn remote_cards(c: &Ctx, model: &Arc<CmfModel>, layers: &[StreamLayer], slot: us
 /// card computes them (float input, clamped SwiGLU, the down row unweighted);
 /// the rows queued into the primary card's `dns` from page-locked memory.
 struct HostTier {
+    warm: Option<std::cell::RefCell<warm::Cache>>,
     /// A stream layer's `k + 1` rows of `dim` floats each.
     out: HostArena,
     rows_per_layer: usize,
@@ -601,6 +700,9 @@ struct HostTier {
 impl Drop for HostTier {
     fn drop(&mut self) {
         if prof() {
+            if let Some(cache) = &self.warm {
+                eprintln!("deepseek_v41 host tier: {} async promotions since last report", cache.borrow_mut().take_count());
+            }
             let n = self.picks.load(Ordering::Relaxed);
             eprintln!(
                 "deepseek_v41 host tier: {n} picks, {:.3} ms each",
@@ -617,21 +719,37 @@ impl Drop for HostTier {
 }
 
 /// A decode row's picks the primary card's slots do not take: by expert card
-/// and on the host, each `(pick, expert)`; the row's input for the host.
+/// and on the host, each `(pick, expert)`; `n0` active jobs remaining on card 0
+/// after optional compaction.
 #[derive(Default)]
 struct Split {
     cards: Vec<Vec<(usize, usize)>>,
     host: Vec<(usize, usize)>,
-    x: Vec<f32>,
+    n0: usize,
+}
+
+fn compact0_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_DSV41_COMPACT0").as_deref() != Ok("0"))
+}
+
+fn verify_vdot_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("CMF_DSV41_VERIFY_VDOT").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => super::super::cc_major() < 8,
+    })
 }
 
 /// Expert `e` of stream layer `li`'s three payloads (gate, up, down) as the
 /// file holds them: from the RAM tier when it keeps them raw, else the file's
 /// pages.
-fn host_bytes(es: &ExpertStream, li: usize, e: usize) -> Option<[&[u8]; 3]> {
+fn host_bytes(es: &ExpertStream, li: usize, e: usize) -> Option<([&[u8]; 3], [TensorDtype; 3])> {
     let (g, u, d) = es.layers[li].experts[e];
     let m = &es.model;
     let ids = [g, u, d];
+    let dt = [m.tensors.get(g)?.dtype, m.tensors.get(u)?.dtype, m.tensors.get(d)?.dtype];
     if let Some(r) = es.ram.as_ref() {
         if let Some(&t) = r.at.get(&(li, e)).filter(|t| !r.packed.contains_key(t)) {
             let mut off = t * r.slot;
@@ -639,18 +757,18 @@ fn host_bytes(es: &ExpertStream, li: usize, e: usize) -> Option<[&[u8]; 3]> {
             let mut ok = true;
             for (k, &i) in ids.iter().enumerate() {
                 let len = m.tensors.get(i)?.nbytes as usize;
-                match r.arena.host_mut(off, len) {
-                    Some(b) => out[k] = &*b,
+                match r.arena.host_read(off, len) {
+                    Some(b) => out[k] = b,
                     None => ok = false,
                 }
                 off += len.next_multiple_of(256);
             }
             if ok {
-                return Some(out);
+                return Some((out, dt));
             }
         }
     }
-    Some([m.entry_bytes(m.tensors.get(g)?), m.entry_bytes(m.tensors.get(u)?), m.entry_bytes(m.tensors.get(d)?)])
+    Some(([m.entry_bytes(m.tensors.get(g)?), m.entry_bytes(m.tensors.get(u)?), m.entry_bytes(m.tensors.get(d)?)], dt))
 }
 
 /// A decode row's picks on expert card `r`: the input planes copied over, the
@@ -659,7 +777,8 @@ fn host_bytes(es: &ExpertStream, li: usize, e: usize) -> Option<[&[u8]; 3]> {
 #[allow(clippy::too_many_arguments)]
 unsafe fn remote_row(c: &Ctx, d: &Dev, dim: usize, r: usize, li: usize, picks: &[(usize, usize)], px: &Planes, kd: (Option<usize>, Option<usize>)) -> Res<()> {
     let rm = d.remotes.get(r).ok_or("expert card: none such")?;
-    let (es, b, jh) = (rm.es.as_ref().ok_or("expert card: no stream")?, rm.bufs.as_ref().ok_or("expert card: no buffers")?, rm.jh.as_ref().ok_or("expert card: no staging")?);
+    let (es_cell, b, jh) = (rm.es.as_ref().ok_or("expert card: no stream")?, rm.bufs.as_ref().ok_or("expert card: no buffers")?, rm.jh.as_ref().ok_or("expert card: no staging")?);
+    let es = es_cell.borrow();
     let (inter, kk, sk) = (d.inter, picks.len(), d.k1);
     let (bpg, bpd) = ((2 * inter).div_ceil(16), dim.div_ceil(16));
     let hj = std::mem::size_of::<HyJob>();
@@ -704,7 +823,8 @@ fn host_fill(es: &mut ExpertStream) {
         es.tick += 1;
         let want: Vec<(usize, (usize, usize, usize))> = ids.iter().filter_map(|&x| es.layers[li].experts.get(x).map(|&ids| (x, ids))).collect();
         let (model, tick) = (es.model.clone(), es.tick);
-        for part in want.chunks(64) {
+        let batch = es.ram.as_ref().map_or(1, |r| (r.owner.len() / 2).clamp(1, 64));
+        for part in want.chunks(batch) {
             if let Some(r) = es.ram.as_mut() {
                 r.fill_many(&model, li, part, tick);
             }
@@ -723,7 +843,7 @@ unsafe fn host_row(c: &Ctx, d: &Dev, h: &HostTier, es: &ExpertStream, li: usize,
     let t = std::time::Instant::now();
     let (dim, inter, lim) = (h.dim, d.inter, es.layers[li].act.1);
     let pool = Some(host_pool());
-    let (mut g, mut u) = (vec![0f32; inter], vec![0f32; inter]);
+    let _float = h.exact.then(crate::qtensor::enter_float_activations_scope);
     if stats() {
         if let Ok(mut g) = HOST_SEEN.lock() {
             let m = g.get_or_insert_with(Default::default);
@@ -735,18 +855,71 @@ unsafe fn host_row(c: &Ctx, d: &Dev, h: &HostTier, es: &ExpertStream, li: usize,
             }
         }
     }
+    // The exact batched kernel accepts only q4tp. Mixed codecs and
+    // platforms without int8 support retain the per-expert fallback.
+    let can_batch = if h.exact {
+        picks.iter().all(|&(_, e)| {
+            let (g, u, d) = es.layers[li].experts[e];
+            [g, u, d].iter().all(|&i| es.model.tensors[i].dtype == TensorDtype::Q4TiledP)
+        })
+    } else {
+        crate::qtensor::a8w8_enabled()
+    };
+    if host_batch() && can_batch {
+        // every pick's gate and up in one dispatch of the pool, then every down
+        let ws = picks.iter().map(|&(_, e)| host_bytes(es, li, e).ok_or("host tier: an expert outside the file")).collect::<Result<Vec<_>, _>>()?;
+        let n = picks.len();
+        let mut gu = vec![0f32; 2 * n * inter];
+        let (gs, us) = gu.split_at_mut(n * inter);
+        {
+            let mut sets: Vec<crate::qtensor::HostRows<'_>> = Vec::with_capacity(2 * n);
+            for ((w, dt), (gc, uc)) in ws.iter().zip(gs.chunks_mut(inter).zip(us.chunks_mut(inter))) {
+                sets.push(crate::qtensor::HostRows { dtype: dt[0], bytes: w[0], rows: inter, x: 0, out: gc });
+                sets.push(crate::qtensor::HostRows { dtype: dt[1], bytes: w[1], rows: inter, x: 0, out: uc });
+            }
+            if !crate::qtensor::tiledp_rows_host_many(&mut sets, &[x], dim, pool, h.exact) {
+                return Err("host tier: experts outside the host's batched kernels".into());
+            }
+        }
+        for (a, &b) in gs.iter_mut().zip(us.iter()) {
+            let (gv, uv) = if lim > 0.0 { (a.min(lim), b.clamp(-lim, lim)) } else { (*a, b) };
+            *a = gv / (1.0 + (-gv).exp()) * uv;
+        }
+        let mut ptrs = Vec::with_capacity(n);
+        {
+            let xs: Vec<&[f32]> = gs.chunks(inter).collect();
+            let mut sets: Vec<crate::qtensor::HostRows<'_>> = Vec::with_capacity(n);
+            for (i, (&(s, _), (w, dt))) in picks.iter().zip(&ws).enumerate() {
+                let at = (li * h.rows_per_layer + s) * dim * 4;
+                let row = h.out.host_mut(at, dim * 4).ok_or("host tier: a row past its block")?.as_mut_ptr();
+                ptrs.push((s, row));
+                // SAFETY: page-locked bytes of this pick alone (picks' places differ), 4-aligned
+                let out = unsafe { std::slice::from_raw_parts_mut(row.cast::<f32>(), dim) };
+                sets.push(crate::qtensor::HostRows { dtype: dt[2], bytes: w[2], rows: dim, x: i, out });
+            }
+            if !crate::qtensor::tiledp_rows_host_many(&mut sets, &xs, inter, pool, h.exact) {
+                return Err("host tier: experts outside the host's batched kernels".into());
+            }
+        }
+        for (s, row) in ptrs {
+            // SAFETY: the row written above; the next write of it is a token later,
+            // after the card's wait in `stream_row`
+            unsafe { put_async(d.dns.ptr + (s * dim * 4) as u64, std::slice::from_raw_parts(row, dim * 4), c.stream)? };
+        }
+        h.picks.fetch_add(n as u64, Ordering::Relaxed);
+        h.ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return Ok(());
+    }
+    let (mut g, mut u) = (vec![0f32; inter], vec![0f32; inter]);
     for &(s, e) in picks {
-        let w = host_bytes(es, li, e).ok_or("host tier: an expert outside the file")?;
-        let (gi, _, di) = es.layers[li].experts[e];
-        let dt = es.model.tensors[gi].dtype;
-        let dt2 = es.model.tensors[di].dtype;
+        let (w, [dt, dtu, dt2]) = host_bytes(es, li, e).ok_or("host tier: an expert outside the file")?;
         let at = (li * h.rows_per_layer + s) * dim * 4;
         let row = h.out.host_mut(at, dim * 4).ok_or("host tier: a row past its block")?.as_mut_ptr();
         // SAFETY: page-locked bytes of this pick alone, 4-aligned (`at` a
         // multiple of 4 in a page-aligned block)
         let out = unsafe { std::slice::from_raw_parts_mut(row.cast::<f32>(), dim) };
         let ok = crate::qtensor::tiledp_rows_host(dt, w[0], x, inter, dim, &mut g, pool, h.exact)
-            && crate::qtensor::tiledp_rows_host(dt, w[1], x, inter, dim, &mut u, pool, h.exact);
+            && crate::qtensor::tiledp_rows_host(dtu, w[1], x, inter, dim, &mut u, pool, h.exact);
         if !ok {
             return Err(format!("host tier: an expert of {dt:?} outside the host's kernels"));
         }
@@ -774,22 +947,56 @@ static PROF_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// of `CMF_DSV41_PROFILE`, else the one beside the file (`<file>.profile`, the
 /// layout `CMF_QWEN_PROFILE` reads), then every expert not named, the first of
 /// each layer before the second (an even share by index when there is no
-/// profile). The flag: a profile was read.
-fn expert_rank(model: &CmfModel, nl: usize, ne: usize) -> (Vec<(usize, usize)>, bool) {
+/// profile); each expert's count in the profile (0: not in it); whether a
+/// profile was read.
+fn expert_rank_counts(model: &CmfModel, nl: usize, ne: usize) -> (Vec<(usize, usize)>, Vec<u32>, bool) {
     let path = std::env::var("CMF_DSV41_PROFILE").unwrap_or_else(|_| model.path.with_extension("profile").to_string_lossy().into_owned());
-    let mut list = crate::qwen4_exp::ExpertProfile::load(&path, nl, ne).map(|p| p.ranked()).unwrap_or_default();
+    let prof = crate::qwen4_exp::ExpertProfile::load(&path, nl, ne);
+    let (mut list, counts) = prof.map(|p| (p.ranked(), p.ranked_counts())).unwrap_or_default();
     let profiled = !list.is_empty();
     let mut chosen = vec![false; nl * ne];
-    list.retain(|&(l, x)| l < nl && x < ne && !std::mem::replace(&mut chosen[l * ne + x], true));
+    let mut cnt = Vec::with_capacity(nl * ne);
+    let mut kept = Vec::with_capacity(nl * ne);
+    for (i, &(l, x)) in list.iter().enumerate() {
+        if l < nl && x < ne && !std::mem::replace(&mut chosen[l * ne + x], true) {
+            kept.push((l, x));
+            cnt.push(counts.get(i).copied().unwrap_or(0));
+        }
+    }
+    list = kept;
     for x in 0..ne {
         for l in 0..nl {
             if !chosen[l * ne + x] {
                 chosen[l * ne + x] = true;
                 list.push((l, x));
+                cnt.push(0);
             }
         }
     }
-    (list, profiled)
+    (list, cnt, profiled)
+}
+
+/// `CMF_DSV41_DEAL=w`: the profile's hottest experts dealt over the cards by
+/// their picks, this card taking w of an expert card's share (it also runs the
+/// dense layers and caches a call's picks); unset or 0, this card pins the
+/// hottest and the expert cards the next in turn.
+fn deal_weight() -> Option<f64> {
+    std::env::var("CMF_DSV41_DEAL").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|&w| w > 0.0 && w.is_finite())
+}
+
+/// The top of `ranked` dealt over cards of capacities `cap` (this card first)
+/// so that each card's picks over its weight `wt` stay even: each expert,
+/// hottest first, to the card lowest by that measure with room left.
+fn deal_cards(ranked: &[(usize, usize)], counts: &[u32], cap: &[usize], wt: &[f64]) -> Vec<Vec<(usize, usize)>> {
+    let mut got: Vec<Vec<(usize, usize)>> = cap.iter().map(|&c| Vec::with_capacity(c)).collect();
+    let mut load = vec![0f64; cap.len()];
+    let room: usize = cap.iter().sum();
+    for (i, &lx) in ranked.iter().enumerate().take(room) {
+        let Some(c) = (0..cap.len()).filter(|&c| got[c].len() < cap[c]).min_by(|&a, &b| (load[a] / wt[a]).total_cmp(&(load[b] / wt[b])).then(wt[b].total_cmp(&wt[a])).then(a.cmp(&b))) else { break };
+        got[c].push(lx);
+        load[c] += counts.get(i).copied().unwrap_or(0).max(1) as f64;
+    }
+    got
 }
 
 /// Whether a streaming card pins experts for good in the slots a call does
@@ -834,6 +1041,15 @@ static STAT_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static HOST_SEEN: Mutex<Option<std::collections::HashMap<(u16, u16), u32>>> = Mutex::new(None);
 static HOST_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(target_os = "linux")]
+static STORAGE_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Linux accounting for actual storage reads, not mmap accesses in the page cache.
+#[cfg(target_os = "linux")]
+fn read_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/io").ok()?.lines().find_map(|l| l.strip_prefix("read_bytes: ")?.parse().ok())
+}
+
 fn picks_report(d: &Dev, rows: u64) {
     let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed);
     let mut line = format!("card 0 {} (+{} read in)", take(&PICKS0[0]), take(&PICKS0[1]));
@@ -847,6 +1063,16 @@ fn picks_report(d: &Dev, rows: u64) {
         let again: u32 = seen.values().map(|&c| c - 1).sum();
         let hot = seen.values().filter(|&&c| c >= 4).count();
         line += &format!(" [{} from the file, {} experts, {again} picks again, {hot} picked 4+ times]", take(&HOST_FILE), seen.len());
+    }
+    if let Some(warm) = d.host.as_ref().and_then(|h| h.warm.as_ref()) {
+        line += &format!(", {} async promotions", warm.borrow_mut().take_count());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = take(&STORAGE_READ);
+        if bytes != u64::MAX {
+            line += &format!(", {:.2} MB storage read/row", bytes as f64 / (rows * 1_000_000) as f64);
+        }
     }
     tracing::info!("deepseek_v41 CUDA picks of {rows} decode rows: {line}");
 }
@@ -894,6 +1120,25 @@ fn rows_f32(t: &QTensor) -> Res<Buf> {
     f32b(&v)
 }
 
+fn f16b(v: &[f32]) -> Res<Buf> {
+    let h: Vec<u16> = v.iter().map(|&x| cortiq_core::quant::f32_to_f16(x)).collect();
+    Buf::from_slice(&h)
+}
+
+/// Every row of a matrix as f16 on the card.
+fn rows_f16(t: &QTensor) -> Res<Buf> {
+    let (r, n) = (t.rows(), t.cols());
+    let mut row = vec![0f32; n];
+    let mut v = vec![0u16; r * n];
+    for (i, o) in v.chunks_mut(n).enumerate() {
+        t.row_f32(i, &mut row);
+        for (dst, &val) in o.iter_mut().zip(&row) {
+            *dst = cortiq_core::quant::f32_to_f16(val);
+        }
+    }
+    Buf::from_slice(&v)
+}
+
 fn tiles(c: &Ctx, st: &mut State, t: &QTensor) -> Res<Arc<DevMat>> {
     let (model, gw) = gw_of(t).ok_or("a dense weight outside the arm's codecs")?;
     hmat(c, st, &model, &gw, t.rows(), t.cols())
@@ -911,6 +1156,20 @@ fn sub_rows(m: &DevMat, r0: usize, rows: usize) -> Res<DevMat> {
         k => return Err(format!("a grouped projection of tile kind {k}")),
     };
     Ok(DevMat { kind: m.kind, rows, cols: m.cols, w: Arc::new(at(&m.w, t * gpr * w)), aux0: m.aux0.as_ref().map(|b| at(b, a0)), aux1: m.aux1.as_ref().map(|b| at(b, a1)), held: 0 })
+}
+
+/// `y[r] = W x[r]` for a small f16 matrix: a launch for a few rows, cuBLAS past that.
+#[allow(clippy::too_many_arguments)]
+unsafe fn fmv_f16(c: &Ctx, f: &Fx, b: Option<&Big>, w: u64, rows: usize, cols: usize, x: u64, y: u64, n: usize) -> Res<()> {
+    unsafe {
+        if let Some(b) = b.filter(|_| n > NMAX) {
+            let tot = (n * cols) as u64;
+            c.launch(f.h16, ((n * cols).div_ceil(256) as u32, 1), 256, 0, kargs!(x, b.x16.ptr, tot, 0i32))?;
+            return c.gemm(true, false, rows, n, cols, 1.0, w, cols, b.x16.ptr, cols, 0.0, y, rows, Gemm::Half);
+        }
+        let (r_i, c_i) = (rows as i32, cols as i32);
+        c.launch(f.fmv16, (rows.div_ceil(8) as u32, n as u32), 256, 0, kargs!(w, r_i, c_i, x, c_i, y, r_i))
+    }
 }
 
 /// `y[r] = W x[r]` for a small f32 matrix: a launch for a few rows, cuBLAS past that.
@@ -1047,10 +1306,13 @@ fn funcs(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         c.arch,
     )?;
     Ok(Fx {
-        input: func(module, "hy_d4_in")?,
+        ladder: func(module, "hy_d4_ladder")?,
+        in_dots: func(module, "hy_d4_in_dots")?,
+        in_fold: func(module, "hy_d4_in_fold")?,
         fold: func(module, "hy_d4_fold")?,
         out: func(module, "hy_d4_out")?,
         fmv: func(module, "hy_d4_fmv")?,
+        fmv16: func(module, "hy_d4_fmv_f16")?,
         qkv: func(module, "hy_d4_qkv")?,
         comp: func(module, "hy_d4_comp")?,
         iscore: func(module, "hy_d4_iscore")?,
@@ -1089,8 +1351,8 @@ impl Plan {
                     + l.engram.as_ref().map_or(0, |e| whole(&e.wkv))
                     + l.compressor.as_ref().map_or(0, |_| 2 * cfg.head_dim * cfg.dim * 4)
                     + expert_bytes(&l.shared, cfg.moe_inter, cfg.dim)
-                    + 2 * nm * cfg.hc_mult * cfg.dim * 4
-                    + l.gate.rows() * cfg.dim * 4
+                    + 2 * nm * cfg.hc_mult * cfg.dim * 2
+                    + l.gate.rows() * cfg.dim * 2
                     + (256 << 10)
             })
             .sum::<usize>()
@@ -1181,9 +1443,10 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
     // RTX PRO 6000 with the 128-expert cut: 60.7 tok/s without, 20.5 with)
     if let Some(d) = drafter {
         let need = draft_bytes(d, cfg, rows);
-        // `CMF_DSV41_SPEC=auto` loads it and lets the timed rounds pick the drafts
+        // `CMF_DSV41_SPEC=auto` loads it and lets the timed rounds pick the drafts.
+        // Leave room for one call's picks plus pinned slots on the primary card.
         let asked = std::env::var("CMF_DSV41_SPEC").is_ok_and(|v| v.trim() == "auto" || v.trim().parse::<usize>().is_ok_and(|n| n > 0));
-        let fits = if streamed { asked && need * 8 <= free } else { plan.beside(cfg, ctx, rows.min(128)) + all + need <= free };
+        let fits = if streamed { asked && plan.beside(cfg, ctx, rows.min(128)) + need + (e.min(NMAX * k) + 64) * slot <= free } else { plan.beside(cfg, ctx, rows.min(128)) + all + need <= free };
         if fits {
             plan.dense += need;
             graph_layers.extend(d.layers.iter().map(|l| (l, &d.cfg, false)));
@@ -1338,10 +1601,16 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             }
         }
         table.push(one(st, &l.shared)?);
+        let shared_jobs = *table.last().ok_or("missing shared expert job")?;
         let (gu_t, dn_t): (Vec<HyJob>, Vec<HyJob>) = table.into_iter().unzip();
+        // a streamed layer's slots are built in the file's codec: the shared
+        // expert's when every routed one has it (`CMF_DSV41_STREAM_KD=0`: the
+        // all-codec kernels)
+        let dt = |x: &Dsv41Expert| [x.w1.model_dtype(), x.w3.model_dtype(), x.w2.model_dtype()];
+        let uniform = streamed && std::env::var("CMF_DSV41_STREAM_KD").as_deref() != Ok("0") && dt(&l.shared).iter().all(Option::is_some) && l.experts.iter().all(|x| dt(x) == dt(&l.shared));
         let one_kd = |t: &[HyJob]| {
             let d = t.last().and_then(|j| kd_of(j.kind & 0xFF))?;
-            (!streamed && t.iter().all(|j| kd_of(j.kind & 0xFF) == Some(d))).then_some(d)
+            (if streamed { uniform } else { t.iter().all(|j| kd_of(j.kind & 0xFF) == Some(d)) }).then_some(d)
         };
         let mut bias = l.gate_bias.clone();
         bias.extend_from_slice(l.gate_bias_vl.as_deref().unwrap_or(&l.gate_bias));
@@ -1359,7 +1628,7 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             q_norm: f32b(&l.q_norm)?,
             kv_norm: f32b(&l.kv_norm)?,
             sink: f32b(&l.attn_sink)?,
-            hc: [f32b(&l.hc_attn_fn)?, f32b(&l.hc_ffn_fn)?],
+            hc: [f16b(&l.hc_attn_fn)?, f16b(&l.hc_ffn_fn)?],
             hc_sb: [scale_base(&l.hc_attn_scale, &l.hc_attn_base)?, scale_base(&l.hc_ffn_scale, &l.hc_ffn_base)?],
             wq_a,
             wkv,
@@ -1374,11 +1643,12 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             comp,
             idx,
             eng,
-            router: rows_f32(&l.gate)?,
+            router: rows_f16(&l.gate)?,
             bias: f32b(&bias)?,
             kd: (one_kd(&gu_t), one_kd(&dn_t)),
             gu_t: Buf::from_slice(&gu_t)?,
             dn_t: Buf::from_slice(&dn_t)?,
+            shared_jobs,
             _mats: mats,
         });
     }
@@ -1464,7 +1734,7 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         first: f32b(&first)?,
         x: f4(rows * dim)?,
         p: [h2(rows * dim)?, h2(rows * dim)?],
-        dots: f4(rows * (nm + 1))?,
+        dots: f4(rows * nm * 4)?,
         cnt: zeroed(rows * 4)?,
         yqa,
         ykv,
@@ -1511,6 +1781,13 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         e,
         inter,
         draft,
+        row_jobs: HostArena::new(2 * (k + 1) * hj)?,
+        row_x: HostArena::new(dim * 4)?,
+        copy_x: cu::stream::create(cu::stream::StreamKind::NonBlocking).map_err(derr)?,
+        ev_x_ready: CardEvent::new()?,
+        ev_x_done: CardEvent::new()?,
+        verify_jobs: HostArena::new(2 * (GRAPH_ROWS * (k + 1) + 1) * hj)?,
+        verify_ids: HostArena::new(NMAX * (k + 1) * 4)?,
         graphs: std::collections::HashMap::new(),
     };
     c.sync()?;
@@ -1540,24 +1817,51 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         // them, 25 % with the slots pinned by the profile instead)
         // `CMF_DSV41_CALL_SLOTS`: that many, the rest pinned by the profile
         let calls = std::env::var("CMF_DSV41_CALL_SLOTS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(2 * e.min(rows * k).max(k) + 16, |v| v.max(2 * k + 16));
-        let (ranked, profiled) = expert_rank(model, nl, e);
+        let (ranked, counts, profiled) = expert_rank_counts(model, nl, e);
         let room = if pin_on() { n.saturating_sub(calls).min(total) } else { 0 };
-        let pins: Vec<(usize, usize)> = ranked.iter().copied().filter(|&(l, x)| x < stream_layers[l].experts.len()).take(room).collect();
+        let mut pins: Vec<(usize, usize)> = ranked.iter().copied().filter(|&(l, x)| x < stream_layers[l].experts.len()).take(room).collect();
         // the expert cards: the next hottest, each as many as its slots hold
-        let mut remotes = if cards_on() { remote_cards(c, model, &stream_layers, slot, k, dim, inter, rows, e) } else { Vec::new() };
+        let remotes = if cards_on() { remote_cards(c, model, &stream_layers, slot, k, dim, inter, rows, e) } else { Vec::new() };
         let mut taken = vec![false; nl * e];
+        let mut home: Vec<std::sync::atomic::AtomicU8> = (0..nl * e).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        let rlru = remote_lru();
+        let remote_caps: Vec<usize> = remotes.iter().map(|rm| rm.slots().saturating_sub(rlru.min(rm.slots() / 2))).collect();
+        let mut remotes = remotes;
+        let mut assign: Vec<Vec<(usize, usize)>> = vec![Vec::new(); remotes.len()];
+        if let Some(w0) = deal_weight().filter(|_| profiled && !remotes.is_empty()) {
+            let (list, cnt): (Vec<(usize, usize)>, Vec<u32>) = ranked.iter().zip(&counts).filter(|&(&(l, x), _)| x < stream_layers[l].experts.len()).map(|(&lx, &c)| (lx, c)).unzip();
+            let cap: Vec<usize> = std::iter::once(room).chain(remote_caps.iter().copied()).collect();
+            let wt: Vec<f64> = std::iter::once(w0).chain(remotes.iter().map(|_| 1.0)).collect();
+            let mut got = deal_cards(&list, &cnt, &cap, &wt).into_iter();
+            pins = got.next().unwrap_or_default();
+            for (r, g) in got.enumerate() {
+                assign[r] = g;
+            }
+            let share = |v: &[(usize, usize)]| v.iter().map(|&(l, x)| list.iter().position(|&y| y == (l, x)).map_or(0, |i| cnt[i] as u64)).sum::<u64>();
+            let all = cnt.iter().map(|&c| c as u64).sum::<u64>().max(1);
+            tracing::info!(
+                "deepseek_v41 on CUDA: the profile's experts dealt over the cards (this one at {w0} of a share): {:.1} % of picks here, {} on the expert cards (remote_lru={rlru})",
+                100.0 * share(&pins) as f64 / all as f64,
+                assign.iter().map(|a| format!("{:.1} %", 100.0 * share(a) as f64 / all as f64)).collect::<Vec<_>>().join(", ")
+            );
+        }
         for &(l, x) in &pins {
             taken[l * e + x] = true;
         }
-        let mut home = vec![0u8; nl * e];
-        let mut assign: Vec<Vec<(usize, usize)>> = vec![Vec::new(); remotes.len()];
-        {
+        if assign.iter().any(|a| !a.is_empty()) {
+            for (r, a) in assign.iter().enumerate() {
+                for &(l, x) in a {
+                    taken[l * e + x] = true;
+                    home[l * e + x].store(r as u8 + 1, Ordering::Relaxed);
+                }
+            }
+        } else {
             let rest: Vec<(usize, usize)> = ranked.iter().copied().filter(|&(l, x)| x < stream_layers[l].experts.len() && !taken[l * e + x]).collect();
             let mut at = 0;
-            for (r, rm) in remotes.iter().enumerate() {
-                for &(l, x) in rest.iter().skip(at).take(rm.slots()) {
+            for (r, &rcap) in remote_caps.iter().enumerate() {
+                for &(l, x) in rest.iter().skip(at).take(rcap) {
                     taken[l * e + x] = true;
-                    home[l * e + x] = r as u8 + 1;
+                    home[l * e + x].store(r as u8 + 1, Ordering::Relaxed);
                     assign[r].push((l, x));
                 }
                 at += assign[r].len();
@@ -1568,6 +1872,7 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             if host_able {
                 let prompt = spread_on() && rows > 1;
                 Some(HostTier {
+                    warm: None,
                     out: HostArena::new(nl * (k + 1) * dim * 4)?,
                     rows_per_layer: k + 1,
                     dim,
@@ -1650,19 +1955,23 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
         for (rm, a) in remotes.iter().zip(&assign) {
             es.peers.extend(rm.peer_slots(a));
             tracing::info!(
-                "deepseek_v41 on CUDA: card {} holds {} experts ({:.1} GB) for good, the hottest after card {}'s",
+                "deepseek_v41 on CUDA: card {} holds {} experts ({:.1} GB) for good (+{} dynamic LRU), the hottest after card {}'s",
                 rm.c.ordinal,
                 a.len(),
                 (a.len() * slot) as f64 / 1e9,
+                rm.dynamic_slots(),
                 c.ordinal
             );
         }
         if !remotes.is_empty() {
             tracing::info!("deepseek_v41 on CUDA: the cards' experts built in {:.1} s", t_pin.elapsed().as_secs_f64());
         }
-        es.ram = ram_tier(model, &kinds, tier_cap).map(|mut r| {
+        let raw_only = host.is_some() && std::env::var("CMF_DSV41_RAM_RAW").as_deref() == Ok("1");
+        es.ram = ram_tier_sized(model, &kinds, tier_cap, raw_only).map(|mut r| {
             r.frozen = on_cards > 0;
-            if r.frozen && profiled && r.owner.len() < total - on_cards {
+            // host_fill needs an explicit list even without a profile or if
+            // all remaining experts fit. The unprofiled rank is round-robin.
+            if host.is_some() || (r.frozen && profiled && r.owner.len() < total - on_cards) {
                 let mut rank = vec![Vec::new(); nl];
                 for &(l, x) in ranked.iter().filter(|&&(l, x)| x < e && !taken[l * e + x]).take(r.owner.len()) {
                     rank[l].push(x);
@@ -1671,6 +1980,11 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             }
             r
         });
+        // Fill before registering the tables: building the marker for
+        // expert zero must not displace ranked entries in a frozen tier.
+        if host.is_some() {
+            host_fill(&mut es);
+        }
         // an expert of every layer brought in gives the layer's job shape, the
         // marker of the ones not on the card
         for li in 0..es.layers.len() {
@@ -1689,9 +2003,11 @@ fn build(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, g: &Globals, layers: &[
             if profiled { " (hottest first by the routing profile)" } else { "" },
             es.ram.as_ref().map_or("off".into(), |r| format!("of {} experts", r.owner.len()))
         );
-        if host.is_some() {
-            host_fill(&mut es);
-        } else {
+        let mut host = host;
+        if let Some(ref mut h) = host {
+            h.warm = warm::Cache::new(c, slot, nl, e, &remotes, es.slots() > es.pinned).map(std::cell::RefCell::new);
+        }
+        if host.is_none() {
             es.prepack(c, &d.hfx)?;
         }
         tracing::info!(
@@ -1904,6 +2220,8 @@ fn forward_(c: &Ctx, d: &mut Dev, cfg: &Cfg, call: &Call, want: Want, logits: &m
     while at < total {
         let left = total - at;
         let n = if left > NMAX && d.big.is_some() { left.min(d.rows) } else { left.min(NMAX) };
+        #[cfg(target_os = "linux")]
+        let io_before = (n <= GRAPH_ROWS && stats() && d.stream.is_some()).then(read_bytes).flatten();
         let lrows = if matches!(want, Want::All | Want::Keep) { n } else { usize::from(want == Want::Last && at + n == total) };
         let mut h = vec![0f32; n * ns * dim];
         for (r, e) in call.embeds[at * dim..(at + n) * dim].chunks(dim).enumerate() {
@@ -1947,9 +2265,14 @@ fn forward_(c: &Ctx, d: &mut Dev, cfg: &Cfg, call: &Call, want: Want, logits: &m
             }
         }
         c.sync()?;
-        if n == 1 && stats() && d.stream.is_some() {
-            let seen = STAT_ROWS.fetch_add(1, Ordering::Relaxed) + 1;
-            if seen % 64 == 0 {
+        if (n <= GRAPH_ROWS) && stats() && d.stream.is_some() {
+            #[cfg(target_os = "linux")]
+            {
+                let bytes = io_before.zip(read_bytes()).map_or(u64::MAX, |(a, b)| b.saturating_sub(a));
+                let _ = STORAGE_READ.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(bytes)));
+            }
+            let seen = STAT_ROWS.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+            if seen / 64 > (seen - n as u64) / 64 {
                 picks_report(d, 64);
             }
         }
@@ -2023,12 +2346,13 @@ unsafe fn run(c: &Ctx, d: &Dev, cfg: &Cfg, mut es: Option<&mut ExpertStream>, n:
     // the coefficients a half's fold reads: the half before it
     let halves = |pre: u64, norm: &Buf, w: &Buf, sb: &Buf, coef: u64| -> Res<()> {
         unsafe {
+            c.launch(f.in_dots, ((nm * 4) as u32, nu), 256, 0, kargs!(d.h.ptr, w.ptr, d.dots.ptr))?;
             c.launch(
-                f.input,
-                (nm as u32 + 1, nu),
+                f.in_fold,
+                (nu, 1),
                 256,
                 0,
-                kargs!(d.h.ptr, pre, norm.ptr, w.ptr, sb.ptr, coef, d.x.ptr, d.p[0].ptr, d.p[1].ptr, d.dots.ptr, d.cnt.ptr, eps, heps, iters),
+                kargs!(d.h.ptr, pre, norm.ptr, sb.ptr, coef, d.x.ptr, d.p[0].ptr, d.p[1].ptr, d.dots.ptr, eps, heps, iters),
             )
         }
     };
@@ -2182,10 +2506,17 @@ unsafe fn moe1(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&m
     let (f, fx) = (&d.fx, &d.hfx);
     let (dim, inter) = (cfg.dim, d.inter);
     let s_n = l.k + 1;
-    let (e_i, k_i, si, in_i, hi, one, norm) = (l.e as i32, l.k as i32, s_n as i32, inter as i32, dim as i32, 1i32, cfg.norm_topk_prob as i32);
+    let (e_i, k_i, _si, in_i, hi, one, norm) = (l.e as i32, l.k as i32, s_n as i32, inter as i32, dim as i32, 1i32, cfg.norm_topk_prob as i32);
     let (bpg, bpd) = ((2 * inter).div_ceil(16) as u32, dim.div_ceil(16) as u32);
     let (bg, bd) = (bpg as i32, bpd as i32);
     unsafe {
+        if d.host.is_some() {
+            let x_buf = d.row_x.host_mut(0, dim * 4).ok_or("row_x overflow")?;
+            c.record_event(d.ev_x_ready.0)?;
+            cs::cuStreamWaitEvent(d.copy_x, d.ev_x_ready.0, 0).result().map_err(derr)?;
+            get_async(x_buf, d.x.ptr, d.copy_x)?;
+            cs::cuEventRecord(d.ev_x_done.0, d.copy_x).result().map_err(derr)?;
+        }
         c.launch(
             f.route1,
             (l.e as u32, 1),
@@ -2200,11 +2531,11 @@ unsafe fn moe1(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&m
         let mut es = es;
         let split = match es.as_deref_mut() {
             Some(es) => {
-                let sp = stream_row(c, fx, es, li, d, s_n)?;
+                let sp = stream_row(c, fx, es, li, d, s_n, dim, inter, bpg as usize, bpd as usize)?;
                 st(c, 9, tp)?;
                 sp
             }
-            None => Split::default(),
+            None => Split { n0: s_n, ..Split::default() },
         };
         // the expert cards' picks first: they run there while this card runs its own
         for (r, picks) in split.cards.iter().enumerate() {
@@ -2212,18 +2543,30 @@ unsafe fn moe1(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&m
                 remote_row(c, d, dim, r, li, picks, px, l.kd)?;
             }
         }
+        let n0 = split.n0;
         let (k16, ks) = (moe_k16(), if moe_k16() == 1 { 16 } else { 8 });
         let go = |kd: Option<usize>, jobs: u64, p: (u64, u64), stride: i32, blocks: u32| -> Res<()> {
+            if blocks == 0 {
+                return Ok(());
+            }
             let k = kd.map_or(fx.mmp[0][0][k16], |q| fx.mmpk[0][0][k16][q]);
-            c.launch(k, (blocks, 1), 32 * ks, 0, kargs!(jobs, si, p.0, p.1, p.1, stride, one, stride))
+            c.launch(k, (blocks, 1), 32 * ks, 0, kargs!(jobs, n0 as i32, p.0, p.1, p.1, stride, one, stride))
         };
-        go(l.kd.0, d.gu_a.ptr, (px.p0, px.p1), hi, s_n as u32 * bpg)?;
+        go(l.kd.0, d.gu_a.ptr, (px.p0, px.p1), hi, n0 as u32 * bpg)?;
         st(c, 10, tp)?;
-        go(l.kd.1, d.dn_a.ptr, (d.qq[0].ptr, d.qq[1].ptr), in_i, s_n as u32 * bpd)?;
+        go(l.kd.1, d.dn_a.ptr, (d.qq[0].ptr, d.qq[1].ptr), in_i, n0 as u32 * bpd)?;
         // the host's picks meanwhile; their rows queued behind this card's
         if !split.host.is_empty() {
             let (h, es) = (d.host.as_ref().ok_or("host tier: none")?, es.as_deref().ok_or("host tier: no stream")?);
-            host_row(c, d, h, es, li, &split.host, &split.x)?;
+            let ids: Vec<usize> = split.host.iter().map(|&(_, e)| e).collect();
+            stream_will_need(&es.model, &es.layers[li], &ids, es.ram.as_ref().map(|r| (r, li)));
+            cs::cuEventSynchronize(d.ev_x_done.0).result().map_err(derr)?;
+            let x_buf = d.row_x.host_mut(0, dim * 4).ok_or("row_x overflow")?;
+            let x_slice = std::slice::from_raw_parts(x_buf.as_ptr().cast::<f32>(), dim);
+            host_row(c, d, h, es, li, &split.host, x_slice)?;
+            if let Some(warm) = &h.warm {
+                warm.borrow_mut().offer(c, d, es, li, &ids)?;
+            }
         }
         for (r, picks) in split.cards.iter().enumerate() {
             if !picks.is_empty() {
@@ -2249,18 +2592,21 @@ fn stream_fetch(es: &mut ExpertStream, li: usize, missing: &[usize]) {
 /// After a decode row's picks: the ones an expert card holds and, with the
 /// host tier, the ones no card holds left to them (their jobs here emptied);
 /// the other missing experts into slots, their jobs written over the call's.
-unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: &Dev, s_n: usize) -> Res<Split> {
-    let (mut ga, mut da) = (vec![job_zero(); s_n], vec![job_zero(); s_n]);
-    let mut sp = Split { cards: vec![Vec::new(); d.remotes.len()], ..Split::default() };
+#[allow(clippy::too_many_arguments)]
+unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: &Dev, s_n: usize, dim: usize, inter: usize, bpg: usize, bpd: usize) -> Res<Split> {
+    let hj = std::mem::size_of::<HyJob>();
+    let jbytes = s_n * hj;
+    let mut sp = Split { cards: vec![Vec::new(); d.remotes.len()], n0: s_n, ..Split::default() };
+    let ga_buf = d.row_jobs.host_mut(0, jbytes).ok_or("row_jobs ga overflow")?;
+    let da_buf = d.row_jobs.host_mut(jbytes, jbytes).ok_or("row_jobs da overflow")?;
     unsafe {
-        cu::memcpy_dtoh_async(&mut ga, d.gu_a.ptr, c.stream).map_err(derr)?;
-        cu::memcpy_dtoh_async(&mut da, d.dn_a.ptr, c.stream).map_err(derr)?;
-        if d.host.is_some() {
-            sp.x = vec![0f32; d.host.as_ref().map_or(0, |h| h.dim)];
-            cu::memcpy_dtoh_async(&mut sp.x, d.x.ptr, c.stream).map_err(derr)?;
-        }
+        get_async(ga_buf, d.gu_a.ptr, c.stream)?;
+        get_async(da_buf, d.dn_a.ptr, c.stream)?;
     }
     c.sync()?;
+    // SAFETY: `ga_buf` and `da_buf` are 8-aligned page-locked buffers of `s_n` `HyJob`s.
+    let ga = unsafe { std::slice::from_raw_parts_mut(ga_buf.as_mut_ptr().cast::<HyJob>(), s_n) };
+    let da = unsafe { std::slice::from_raw_parts_mut(da_buf.as_mut_ptr().cast::<HyJob>(), s_n) };
     es.tick += 1;
     let mut missing = Vec::new();
     for (s, j) in ga[..s_n - 1].iter().enumerate() {
@@ -2275,19 +2621,26 @@ unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: 
             if e >= es.layers[li].experts.len() {
                 return Err("expert stream: a pick past the layer's experts".into());
             }
-            match d.home.get(li * d.e + e).copied().unwrap_or(0) {
+            match d.home.get(li * d.e + e).map_or(0, |h| h.load(Ordering::Relaxed)) {
                 r @ 1.. if (r as usize) <= sp.cards.len() => sp.cards[r as usize - 1].push((s, e)),
                 _ if d.host.is_some() => sp.host.push((s, e)),
                 _ => missing.push(e),
             }
         }
     }
+    for (r, picks) in sp.cards.iter().enumerate() {
+        if !picks.is_empty() {
+            d.remotes[r].touch_picks(li, picks);
+        }
+    }
+    // Only after every job of this row (local & remote) has touched its slot:
+    // no eviction can overwrite a weight this row is about to read.
+    if let Some(warm) = d.host.as_ref().and_then(|h| h.warm.as_ref()) {
+        warm.borrow_mut().publish(c, d, es)?;
+    }
+    let compact = compact0_on() && (!sp.cards.iter().all(Vec::is_empty) || !sp.host.is_empty());
     if missing.is_empty() && sp.cards.iter().all(Vec::is_empty) && sp.host.is_empty() {
         return Ok(sp);
-    }
-    if !sp.host.is_empty() {
-        let ids: Vec<usize> = sp.host.iter().map(|&(_, e)| e).collect();
-        stream_will_need(&es.model, &es.layers[li], &ids, es.ram.as_ref().map(|r| (r, li)));
     }
     // the picks run elsewhere: no blocks here, their rows written into `dns` there
     for &(s, _) in sp.cards.iter().flatten().chain(&sp.host) {
@@ -2304,10 +2657,38 @@ unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: 
             }
         }
     }
-    unsafe {
-        htod(d.gu_a.ptr, &ga)?;
-        htod(d.dn_a.ptr, &da)?;
+    if compact {
+        let mut n0 = 0usize;
+        for s in 0..s_n {
+            if ga[s].rows > 0 {
+                let mut g = ga[s];
+                let mut dn = da[s];
+                g.blk0 = (n0 * bpg) as i32;
+                g.y = d.qq[0].ptr + (n0 * inter * 2) as u64;
+                g.res = d.qq[1].ptr + (n0 * inter * 2) as u64;
+                dn.blk0 = (n0 * bpd) as i32;
+                dn.xoff = (n0 * inter) as i32;
+                // Keep dn.y at original d.dns + s * dim * 4 so `f.out` sums exact slot weights.
+                ga[n0] = g;
+                da[n0] = dn;
+                n0 += 1;
+            }
+        }
+        sp.n0 = n0;
+        if n0 > 0 {
+            let bytes = n0 * hj;
+            unsafe {
+                put_async(d.gu_a.ptr, std::slice::from_raw_parts(ga.as_ptr().cast::<u8>(), bytes), c.stream)?;
+                put_async(d.dn_a.ptr, std::slice::from_raw_parts(da.as_ptr().cast::<u8>(), bytes), c.stream)?;
+            }
+        }
+    } else {
+        unsafe {
+            put_async(d.gu_a.ptr, std::slice::from_raw_parts(ga.as_ptr().cast::<u8>(), jbytes), c.stream)?;
+            put_async(d.dn_a.ptr, std::slice::from_raw_parts(da.as_ptr().cast::<u8>(), jbytes), c.stream)?;
+        }
     }
+    let _ = dim;
     Ok(sp)
 }
 
@@ -2318,7 +2699,14 @@ unsafe fn stream_row(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: 
 unsafe fn moe_rows(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Option<&mut ExpertStream>, n: usize, tp: &mut std::time::Instant) -> Res<()> {
     let (f, fx) = (&d.fx, &d.hfx);
     let (dim, inter, e, kk) = (cfg.dim, d.inter, l.e, l.k + 1);
-    let (nk, rmax) = (n * kk, 64usize);
+    let use_vdot = n <= GRAPH_ROWS && verify_vdot_on();
+    let (nt_idx, rmax) = if use_vdot {
+        let ni = usize::from(n > 4);
+        (ni, if ni == 0 { 4usize } else { 8usize })
+    } else {
+        (0usize, 64usize)
+    };
+    let nk = n * kk;
     // an expert of a short call takes one job
     let jmax = if n <= rmax { (e + 1).min(nk) } else { e + 1 + nk.div_ceil(rmax) + 1 };
     let (n_i, e_i, e1_i, k_i, kk_i, nk_i) = (n as i32, e as i32, e as i32 + 1, l.k as i32, kk as i32, nk as i32);
@@ -2327,9 +2715,10 @@ unsafe fn moe_rows(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Optio
     let (bg, bd) = (bpg as i32, bpd as i32);
     let (nul, zero) = (0u64, 0i32);
     unsafe {
-        fmv(c, f, l.router.ptr, e, dim, d.x.ptr, d.logits_e.ptr, n)?;
+        fmv_f16(c, f, d.big.as_ref(), l.router.ptr, e, dim, d.x.ptr, d.logits_e.ptr, n)?;
         c.launch(f.topk, (n.div_ceil(8) as u32, 1), 256, 0, kargs!(d.logits_e.ptr, l.bias.ptr, d.flag.ptr, n_i, e_i, k_i, cfg.route_scale, norm, d.pidx.ptr, d.pwt.ptr))?;
         st(c, 8, tp)?;
+        let has_es = es.is_some();
         let mut es = es;
         let sp = match es.as_deref_mut() {
             Some(es) => {
@@ -2353,15 +2742,72 @@ unsafe fn moe_rows(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Optio
         if !used.is_empty() {
             c.record_event(d.ev0.as_ref().ok_or("expert card: no event of the primary card")?.0)?;
             for &r in &used {
-                remote_rows(c, d, li, r, &sp, nk, dim)?;
+                remote_rows(c, d, li, r, &sp, nk, dim, rmax, l.kd, use_vdot.then_some(nt_idx))?;
             }
         }
-        c.launch(fx.mmp_g[1], (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(d.gu_a.ptr, jmax_i, d.xg[0].ptr, d.xg[1].ptr, d.xg[1].ptr, hi, rmax_i, hi))?;
-        st(c, 10, tp)?;
-        c.launch(fx.mmp_g[1], (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(d.dn_a.ptr, jmax_i, d.qq[0].ptr, d.qq[1].ptr, d.qq[1].ptr, in_i, rmax_i, in_i))?;
+        if use_vdot {
+            let (k16, ks) = (moe_k16(), if moe_k16() == 1 { 16 } else { 8 });
+            let fn_of = |q: Option<usize>| q.map_or(fx.mmp[nt_idx][0][k16], |q| fx.mmpk[nt_idx][0][k16][q]);
+            let mut launch_j = jmax;
+            if has_es && compact0_on() {
+                let hj = std::mem::size_of::<HyJob>();
+                let es_ref = es.as_deref().ok_or("expert stream: none")?;
+                let (mut gj0, mut dj0) = (Vec::new(), Vec::new());
+                for &exp in &sp.card0 {
+                    let slot = es_ref.layers[li].slot_of[exp].ok_or("card 0: a pick it does not hold")?;
+                    let (g0, d0) = es_ref.jobs[slot];
+                    let c_e = sp.cnt[exp] as usize;
+                    let r0 = sp.off[exp];
+                    let (mut g, mut dn) = (g0, d0);
+                    let j = gj0.len();
+                    (g.y, g.res, g.ystride, g.blk0, g.xoff, g.nr) = (d.qq[0].ptr + (r0 * inter * 2) as u64, d.qq[1].ptr + (r0 * inter * 2) as u64, inter as i32, (j * bpg as usize) as i32, (r0 * dim) as i32, c_e as i32);
+                    (dn.y, dn.res, dn.ystride, dn.blk0, dn.xoff, dn.nr) = (d.ys.ptr + (r0 * dim * 4) as u64, 0, dim as i32, (j * bpd as usize) as i32, (r0 * inter) as i32, c_e as i32);
+                    gj0.push(g);
+                    dj0.push(dn);
+                }
+                // Shared expert e sits at sp.off[e] with count n (<= rmax = 4 or 8).
+                if let Some(&r0) = sp.off.get(e) {
+                    let (mut g, mut dn) = l.shared_jobs;
+                    let j = gj0.len();
+                    (g.y, g.res, g.ystride, g.blk0, g.xoff, g.nr) = (d.qq[0].ptr + (r0 * inter * 2) as u64, d.qq[1].ptr + (r0 * inter * 2) as u64, inter as i32, (j * bpg as usize) as i32, (r0 * dim) as i32, n as i32);
+                    (dn.y, dn.res, dn.ystride, dn.blk0, dn.xoff, dn.nr) = (d.ys.ptr + (r0 * dim * 4) as u64, 0, dim as i32, (j * bpd as usize) as i32, (r0 * inter) as i32, n as i32);
+                    gj0.push(g);
+                    dj0.push(dn);
+                }
+                let n0 = gj0.len();
+                launch_j = n0;
+                if n0 > 0 {
+                    let bytes = n0 * hj;
+                    let g_stage = d.verify_jobs.host_mut(0, bytes).ok_or("verify_jobs g overflow")?;
+                    g_stage.copy_from_slice(std::slice::from_raw_parts(gj0.as_ptr().cast::<u8>(), bytes));
+                    let d_stage = d.verify_jobs.host_mut(bytes, bytes).ok_or("verify_jobs d overflow")?;
+                    d_stage.copy_from_slice(std::slice::from_raw_parts(dj0.as_ptr().cast::<u8>(), bytes));
+                    put_async(d.gu_a.ptr, g_stage, c.stream)?;
+                    put_async(d.dn_a.ptr, d_stage, c.stream)?;
+                }
+            }
+            if launch_j > 0 {
+                c.launch(fn_of(l.kd.0), (launch_j as u32 * bpg, 1), 32 * ks, 0, kargs!(d.gu_a.ptr, launch_j as i32, d.xg[0].ptr, d.xg[1].ptr, d.xg[1].ptr, hi, rmax_i, hi))?;
+            }
+            st(c, 10, tp)?;
+            if launch_j > 0 {
+                c.launch(fn_of(l.kd.1), (launch_j as u32 * bpd, 1), 32 * ks, 0, kargs!(d.dn_a.ptr, launch_j as i32, d.qq[0].ptr, d.qq[1].ptr, d.qq[1].ptr, in_i, rmax_i, in_i))?;
+            }
+        } else {
+            c.launch(fx.mmp_g[1], (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(d.gu_a.ptr, jmax_i, d.xg[0].ptr, d.xg[1].ptr, d.xg[1].ptr, hi, rmax_i, hi))?;
+            st(c, 10, tp)?;
+            c.launch(fx.mmp_g[1], (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(d.dn_a.ptr, jmax_i, d.qq[0].ptr, d.qq[1].ptr, d.qq[1].ptr, in_i, rmax_i, in_i))?;
+        }
         // the host's meanwhile, its rows queued behind this card's
         if !sp.host.is_empty() {
-            host_rows_call(c, d, es.as_deref().ok_or("host tier: no stream")?, li, &sp)?;
+            let (h, es_ref) = (d.host.as_ref().ok_or("host tier: none")?, es.as_deref().ok_or("host tier: no stream")?);
+            host_rows_call(c, d, es_ref, li, &sp, n)?;
+            if n <= GRAPH_ROWS {
+                if let Some(warm) = &h.warm {
+                    let host_ids: Vec<usize> = sp.host.iter().map(|&(e, _)| e).collect();
+                    warm.borrow_mut().offer(c, d, es_ref, li, &host_ids)?;
+                }
+            }
         }
         for &r in &used {
             c.wait_event(d.remotes[r].ev)?;
@@ -2372,29 +2818,59 @@ unsafe fn moe_rows(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, li: usize, es: Optio
     }
 }
 
+fn unique_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_DSV41_UNIQUE").as_deref() == Ok("1"))
+}
+
+/// Sort a call's picks by frequency, keeping the host-only set first
+/// when slots should not duplicate a permanent home. Ties retain expert order.
+fn prompt_slots(count: &[u32], keep: usize, resident: impl Fn(usize) -> bool) -> (Vec<usize>, usize) {
+    let mut picked: Vec<usize> = (0..count.len()).filter(|&e| count[e] > 0).collect();
+    picked.sort_by_key(|&e| (resident(e), std::cmp::Reverse(count[e])));
+    let admit = picked.iter().take(keep).take_while(|&&e| !resident(e)).count();
+    (picked, admit)
+}
+
 /// A prompt call's streamed layer after its picks: every picked expert on the
 /// card, the ones the call reads most kept for the tokens after it.
 unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d: &Dev, nk: usize, kk: usize) -> Res<PSplit> {
-    let mut ids = vec![0i32; nk];
     let n = nk / kk.max(1);
-    // the host's share needs the call's input rows: read back with the picks
-    let px = d.host.as_ref().and_then(|h| h.px.as_ref()).filter(|_| spread_on());
-    unsafe {
-        cu::memcpy_dtoh_async(&mut ids, d.pidx.ptr, c.stream).map_err(derr)?;
-        if let Some(px) = px {
-            let dst = px.host_mut(0, n * d.host.as_ref().map_or(0, |h| h.dim) * 4).ok_or("host tier: a call past its input rows")?;
-            get_async(dst, d.x.ptr, c.stream)?;
+    let mut ids_vec;
+    let ids: &[i32] = if n <= NMAX {
+        let id_bytes = nk * 4;
+        let id_buf = d.verify_ids.host_mut(0, id_bytes).ok_or("verify_ids overflow")?;
+        // the host's share needs the call's input rows: read back with the picks
+        let px = d.host.as_ref().and_then(|h| h.px.as_ref()).filter(|_| spread_on());
+        unsafe {
+            get_async(id_buf, d.pidx.ptr, c.stream)?;
+            if let Some(px) = px {
+                let dst = px.host_mut(0, n * d.host.as_ref().map_or(0, |h| h.dim) * 4).ok_or("host tier: a call past its input rows")?;
+                get_async(dst, d.x.ptr, c.stream)?;
+            }
         }
-    }
-    c.sync()?;
+        c.sync()?;
+        unsafe { std::slice::from_raw_parts(id_buf.as_ptr().cast::<i32>(), nk) }
+    } else {
+        ids_vec = vec![0i32; nk];
+        let px = d.host.as_ref().and_then(|h| h.px.as_ref()).filter(|_| spread_on());
+        unsafe {
+            cu::memcpy_dtoh_async(&mut ids_vec, d.pidx.ptr, c.stream).map_err(derr)?;
+            if let Some(px) = px {
+                let dst = px.host_mut(0, n * d.host.as_ref().map_or(0, |h| h.dim) * 4).ok_or("host tier: a call past its input rows")?;
+                get_async(dst, d.x.ptr, c.stream)?;
+            }
+        }
+        c.sync()?;
+        &ids_vec
+    };
+    let px = d.host.as_ref().and_then(|h| h.px.as_ref()).filter(|_| spread_on());
     let mut count = vec![0u32; d.e];
     for r in ids.chunks(kk) {
         for &e in &r[..kk - 1] {
             *count.get_mut(e as usize).ok_or("expert stream: a pick past the layer's experts")? += 1;
         }
     }
-    let mut picked: Vec<usize> = (0..d.e).filter(|&e| count[e] > 0).collect();
-    picked.sort_by_key(|&e| std::cmp::Reverse(count[e]));
     es.tick += 1;
     let mut sp = PSplit { cards: vec![Vec::new(); d.remotes.len()], ..PSplit::default() };
     let spread = spread_on() && n > 1;
@@ -2404,25 +2880,63 @@ unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d:
     // into this card's slots, wherever they are held, where they stay for the
     // answer's rows; the call's others run where they are
     let keep = (es.slots().saturating_sub(es.pinned) / es.layers.len().max(1)).max(2);
-    let mut seen = 0usize;
-    let card_of = |e: usize| match d.home.get(li * d.e + e).copied().unwrap_or(0) {
+    // Do not spend prompt slots on pinned or peer-resident experts.
+    // A short draft verification must never become synchronous promotion.
+    let unique = spread && px.is_some() && unique_slots();
+    let verify = unique && d.draft.is_some() && n <= NMAX;
+    let keep = if verify { 0 } else { keep };
+    let card_of = |e: usize| match d.home.get(li * d.e + e).map_or(0, |h| h.load(Ordering::Relaxed)) {
         r @ 1.. if (r as usize) <= d.remotes.len() && d.remotes[r as usize - 1].pb.is_some() => Some(r as usize - 1),
         _ => None,
     };
-    for &e in &picked {
-        seen += 1;
+    let (picked, admit) = prompt_slots(&count, keep, |e| unique && (es.layers[li].fixed[e].is_some() || card_of(e).is_some()));
+    let record_stats = verify && n <= GRAPH_ROWS && stats();
+    for (rank, &e) in picked.iter().enumerate() {
+        let ce = count[e] as u64;
         match es.layers[li].slot_of[e] {
             Some(s) => {
                 es.touch(s, es.tick);
                 es.hits += 1;
                 held += es.layers[li].fixed[e].is_none() as usize;
+                if n <= GRAPH_ROWS {
+                    sp.card0.push(e);
+                }
+                if record_stats {
+                    PICKS0[0].fetch_add(ce, Ordering::Relaxed);
+                }
             }
-            None if !spread || seen <= keep => missing.push(e),
+            None if !spread || rank < admit => missing.push(e),
             None => match card_of(e) {
-                Some(r) => sp.cards[r].push(e),
-                None if px.is_some() && count[e] as usize <= host_rows() => sp.host.push((e, Vec::new())),
+                Some(r) => {
+                    sp.cards[r].push(e);
+                    if record_stats {
+                        d.remotes[r].picks.fetch_add(ce, Ordering::Relaxed);
+                    }
+                }
+                None if px.is_some() && (verify || count[e] as usize <= host_rows()) => {
+                    sp.host.push((e, Vec::new()));
+                    if record_stats {
+                        if let Ok(mut g) = HOST_SEEN.lock() {
+                            let m = g.get_or_insert_with(Default::default);
+                            *m.entry((li as u16, e as u16)).or_insert(0) += ce as u32;
+                        }
+                        if es.ram.as_ref().is_none_or(|r| !r.at.contains_key(&(li, e))) {
+                            HOST_FILE.fetch_add(ce, Ordering::Relaxed);
+                        }
+                    }
+                }
                 None => missing.push(e),
             },
+        }
+    }
+    for (r, card_exps) in sp.cards.iter().enumerate() {
+        if !card_exps.is_empty() {
+            d.remotes[r].touch_experts(li, card_exps);
+        }
+    }
+    if n <= GRAPH_ROWS {
+        if let Some(warm) = d.host.as_ref().and_then(|h| h.warm.as_ref()) {
+            warm.borrow_mut().publish(c, d, es)?;
         }
     }
     // the slots this call can build into: the ones it holds no pick of; the
@@ -2438,7 +2952,7 @@ unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d:
             }
         }
     }
-    if sp.any() {
+    if sp.any() || n <= GRAPH_ROWS {
         // the places `hy_moe_group` gives the rows: by expert, a row's entries in row order
         let mut off = vec![0usize; d.e + 1];
         for e in 0..d.e {
@@ -2466,10 +2980,13 @@ unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d:
         stream_fetch(es, li, &fetch);
         for e in missing {
             es.ensure(c, fx, li, e)?;
+            if n <= GRAPH_ROWS {
+                sp.card0.push(e);
+            }
         }
     }
     // a layer keeps its share of the slots; what it picked past that gives way first
-    let share = (es.slots() / es.layers.len().max(1)).max(16);
+    let share = if verify { picked.len() } else if unique { admit } else { (es.slots() / es.layers.len().max(1)).max(16) };
     for &e in picked.iter().skip(share) {
         if let Some(s) = es.layers[li].slot_of[e] {
             es.touch(s, 1);
@@ -2479,10 +2996,11 @@ unsafe fn stream_rows(c: &Ctx, fx: &HFuncs, es: &mut ExpertStream, li: usize, d:
 }
 
 /// A prompt call's experts run off the primary card (`spread_on`): by expert
-/// card, the host's with their rows (row order), and each expert's rows'
-/// first place and count in the expert-sorted order.
+/// card, card 0's resident experts (when compacting `n <= GRAPH_ROWS`), the host's
+/// with their rows (row order), and each expert's rows' first place and count.
 #[derive(Default)]
 struct PSplit {
+    card0: Vec<usize>,
     cards: Vec<Vec<usize>>,
     host: Vec<(usize, Vec<u32>)>,
     off: Vec<usize>,
@@ -2500,12 +3018,13 @@ impl PSplit {
 /// its slot, gate/up and down launched there, the down rows written straight
 /// into the primary card's `ys` at their places; its event recorded.
 #[allow(clippy::too_many_arguments)]
-unsafe fn remote_rows(c: &Ctx, d: &Dev, li: usize, r: usize, sp: &PSplit, nk: usize, dim: usize) -> Res<()> {
+unsafe fn remote_rows(c: &Ctx, d: &Dev, li: usize, r: usize, sp: &PSplit, nk: usize, dim: usize, rmax: usize, kd: (Option<usize>, Option<usize>), nt_vdot: Option<usize>) -> Res<()> {
     let rm = d.remotes.get(r).ok_or("expert card: none such")?;
-    let (es, pb, pjh) = (rm.es.as_ref().ok_or("expert card: no stream")?, rm.pb.as_ref().ok_or("expert card: no prompt buffers")?, rm.pjh.as_ref().ok_or("expert card: no prompt staging")?);
+    let (es_cell, pb, pjh) = (rm.es.as_ref().ok_or("expert card: no stream")?, rm.pb.as_ref().ok_or("expert card: no prompt buffers")?, rm.pjh.as_ref().ok_or("expert card: no prompt staging")?);
+    let es = es_cell.borrow();
     let ev0 = d.ev0.as_ref().ok_or("expert card: no event of the primary card")?;
     let inter = d.inter;
-    let (bpg, bpd, rmax) = ((2 * inter).div_ceil(16), dim.div_ceil(16), 64usize);
+    let (bpg, bpd) = ((2 * inter).div_ceil(16), dim.div_ceil(16));
     let hj = std::mem::size_of::<HyJob>();
     let (mut gj, mut dj) = (Vec::new(), Vec::new());
     for &e in &sp.cards[r] {
@@ -2540,37 +3059,134 @@ unsafe fn remote_rows(c: &Ctx, d: &Dev, li: usize, r: usize, sp: &PSplit, nk: us
     unsafe { put_async(pb.ja.ptr, stage, rc.stream)? };
     let (ga, da) = (pb.ja.ptr, pb.ja.ptr + (nj * hj) as u64);
     let (nj_i, hi, in_i, rmax_i) = (nj as i32, dim as i32, inter as i32, rmax as i32);
-    // the grouped launches the primary card runs its own with
-    let f = rm.hfx.mmp_g[1];
-    unsafe {
-        rc.launch(f, ((nj * bpg) as u32, 1), 32 * 8, 0, kargs!(ga, nj_i, pb.xp[0].ptr, pb.xp[1].ptr, pb.xp[1].ptr, hi, rmax_i, hi))?;
-        rc.launch(f, ((nj * bpd) as u32, 1), 32 * 8, 0, kargs!(da, nj_i, pb.qq[0].ptr, pb.qq[1].ptr, pb.qq[1].ptr, in_i, rmax_i, in_i))?;
+    if let Some(nt_idx) = nt_vdot {
+        let (k16, ks) = (moe_k16(), if moe_k16() == 1 { 16 } else { 8 });
+        let fn_of = |q: Option<usize>| q.map_or(rm.hfx.mmp[nt_idx][0][k16], |q| rm.hfx.mmpk[nt_idx][0][k16][q]);
+        unsafe {
+            rc.launch(fn_of(kd.0), ((nj * bpg) as u32, 1), 32 * ks, 0, kargs!(ga, nj_i, pb.xp[0].ptr, pb.xp[1].ptr, pb.xp[1].ptr, hi, rmax_i, hi))?;
+            rc.launch(fn_of(kd.1), ((nj * bpd) as u32, 1), 32 * ks, 0, kargs!(da, nj_i, pb.qq[0].ptr, pb.qq[1].ptr, pb.qq[1].ptr, in_i, rmax_i, in_i))?;
+        }
+    } else {
+        // the grouped launches the primary card runs its own with
+        let f = rm.hfx.mmp_g[1];
+        unsafe {
+            rc.launch(f, ((nj * bpg) as u32, 1), 32 * 8, 0, kargs!(ga, nj_i, pb.xp[0].ptr, pb.xp[1].ptr, pb.xp[1].ptr, hi, rmax_i, hi))?;
+            rc.launch(f, ((nj * bpd) as u32, 1), 32 * 8, 0, kargs!(da, nj_i, pb.qq[0].ptr, pb.qq[1].ptr, pb.qq[1].ptr, in_i, rmax_i, in_i))?;
+        }
     }
     rc.record_event(rm.ev)?;
     rm.pexp.fetch_add(sp.cards[r].len() as u64, Ordering::Relaxed);
     Ok(())
 }
 
-/// The host's experts of a prompt call (`PSplit::host`): each one's rows of
+/// The host's experts of a prompt/verify call (`PSplit::host`): each one's rows of
 /// the call's input (read back with the picks) through gate/up, the clamped
 /// SwiGLU and down on the host's cores, out at their places of the primary
 /// card's `ys`, queued behind its launches.
-unsafe fn host_rows_call(c: &Ctx, d: &Dev, es: &ExpertStream, li: usize, sp: &PSplit) -> Res<()> {
+unsafe fn host_rows_call(c: &Ctx, d: &Dev, es: &ExpertStream, li: usize, sp: &PSplit, n: usize) -> Res<()> {
     let h = d.host.as_ref().ok_or("host tier: none")?;
+    // Prompt and draft verification must honor HOST_EXACT just like decode.
+    let _float = h.exact.then(crate::qtensor::enter_float_activations_scope);
     let (px, py) = (h.px.as_ref().ok_or("host tier: no prompt rows")?, h.py.as_ref().ok_or("host tier: no prompt rows")?);
     let t = std::time::Instant::now();
     let (dim, inter, lim) = (h.dim, d.inter, es.layers[li].act.1);
     let pool = Some(host_pool());
-    let (mut xs, mut g, mut u) = (Vec::new(), Vec::new(), Vec::new());
     let mut rows_done = 0u64;
-    for (e, rows) in &sp.host {
+    let active: Vec<(usize, &[u32])> = sp.host.iter().filter(|(_, rows)| !rows.is_empty()).map(|(e, rows)| (*e, rows.as_slice())).collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+    let batch_all = host_batch() && h.exact && n <= NMAX && dim.is_multiple_of(256) && inter.is_multiple_of(256);
+    if batch_all {
+        let ws = active.iter().map(|&(e, _)| host_bytes(es, li, e).ok_or("host tier: an expert outside the file")).collect::<Result<Vec<_>, _>>()?;
+        if ws.iter().all(|(_, dt)| *dt == [TensorDtype::Q4TiledP; 3]) {
+            let total_rows: usize = active.iter().map(|(_, r)| r.len()).sum();
+            let xs_all: Vec<&[f32]> = (0..n)
+                .map(|r| {
+                    let src = px.host_mut(r * dim * 4, dim * 4).ok_or("host tier: a row past the call")?;
+                    Ok(unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), dim) })
+                })
+                .collect::<Res<_>>()?;
+            let x_offs: Vec<Vec<usize>> = active.iter().map(|(_, rows)| rows.iter().map(|&r| r as usize).collect()).collect();
+            let mut gu = vec![0f32; 2 * total_rows * inter];
+            let (gs, us) = gu.split_at_mut(total_rows * inter);
+            {
+                let mut g_slices = Vec::with_capacity(active.len());
+                let mut u_slices = Vec::with_capacity(active.len());
+                let (mut grem, mut urem) = (&mut *gs, &mut *us);
+                for (_, rows) in &active {
+                    let span = rows.len() * inter;
+                    let (ga, gb) = grem.split_at_mut(span);
+                    let (ua, ub) = urem.split_at_mut(span);
+                    g_slices.push(ga);
+                    u_slices.push(ua);
+                    (grem, urem) = (gb, ub);
+                }
+                let mut batches = Vec::with_capacity(2 * active.len());
+                for (i, ((w, dt), offs)) in ws.iter().zip(&x_offs).enumerate() {
+                    let (ga, ua) = (std::mem::take(&mut g_slices[i]), std::mem::take(&mut u_slices[i]));
+                    batches.push(crate::qtensor::HostBatch { dtype: dt[0], bytes: w[0], rows: inter, x_offs: offs, out: ga });
+                    batches.push(crate::qtensor::HostBatch { dtype: dt[1], bytes: w[1], rows: inter, x_offs: offs, out: ua });
+                }
+                if !crate::qtensor::tiledp_matmat_host_many(&mut batches, &xs_all, dim, pool, true) {
+                    return Err("host tier: verify experts outside multi-row host kernels".into());
+                }
+            }
+            for (a, &bv) in gs.iter_mut().zip(us.iter()) {
+                let (gv, uv) = if lim > 0.0 { (a.min(lim), bv.clamp(-lim, lim)) } else { (*a, bv) };
+                *a = gv / (1.0 + (-gv).exp()) * uv;
+            }
+            let dn_xs: Vec<&[f32]> = gs.chunks_exact(inter).collect();
+            let mut dn_seq_offs = Vec::with_capacity(active.len());
+            let mut dn_ptrs = Vec::with_capacity(active.len());
+            let mut off_i = 0usize;
+            {
+                let mut batches = Vec::with_capacity(active.len());
+                let mut seq_all: Vec<usize> = Vec::with_capacity(total_rows);
+                for (i, &(e, rows)) in active.iter().enumerate() {
+                    let b = rows.len();
+                    let range = off_i..off_i + b;
+                    dn_seq_offs.push((range, e, b));
+                    seq_all.extend(off_i..off_i + b);
+                    off_i += b;
+                    let _ = i;
+                }
+                let mut base = 0usize;
+                let mut out_slices = Vec::with_capacity(active.len());
+                for (_, e, b) in &dn_seq_offs {
+                    let at = sp.off[*e] * dim * 4;
+                    let dst = py.host_mut(at, *b * dim * 4).ok_or("host tier: rows past the call")?;
+                    dn_ptrs.push((at, *b, dst.as_ptr()));
+                    let out = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f32>(), *b * dim) };
+                    out_slices.push(out);
+                }
+                for (i, ((w, dt), (range, _, _))) in ws.iter().zip(&dn_seq_offs).enumerate() {
+                    let offs = &seq_all[base..base + range.len()];
+                    base += range.len();
+                    let out = std::mem::take(&mut out_slices[i]);
+                    batches.push(crate::qtensor::HostBatch { dtype: dt[2], bytes: w[2], rows: dim, x_offs: offs, out });
+                }
+                if !crate::qtensor::tiledp_matmat_host_many(&mut batches, &dn_xs, inter, pool, true) {
+                    return Err("host tier: verify down experts outside multi-row host kernels".into());
+                }
+            }
+            for (at, b, ptr) in dn_ptrs {
+                unsafe { put_async(d.ys.ptr + at as u64, std::slice::from_raw_parts(ptr, b * dim * 4), c.stream)? };
+                rows_done += b as u64;
+            }
+            h.pexp.fetch_add(active.len() as u64, Ordering::Relaxed);
+            h.prows.fetch_add(rows_done, Ordering::Relaxed);
+            h.pns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+    }
+    let (mut xs, mut g, mut u) = (Vec::new(), Vec::new(), Vec::new());
+    for (e, rows) in sp.host.iter() {
         let (e, b) = (*e, rows.len());
         if b == 0 {
             continue;
         }
-        let w = host_bytes(es, li, e).ok_or("host tier: an expert outside the file")?;
-        let (gi, _, di) = es.layers[li].experts[e];
-        let (dt, dt2) = (es.model.tensors[gi].dtype, es.model.tensors[di].dtype);
+        let (w, [dt, dtu, dt2]) = host_bytes(es, li, e).ok_or("host tier: an expert outside the file")?;
         xs.clear();
         for &r in rows {
             let src = px.host_mut(r as usize * dim * 4, dim * 4).ok_or("host tier: a row past the call")?;
@@ -2579,7 +3195,7 @@ unsafe fn host_rows_call(c: &Ctx, d: &Dev, es: &ExpertStream, li: usize, sp: &PS
         }
         g.resize(b * inter, 0.0);
         u.resize(b * inter, 0.0);
-        let ok = crate::qtensor::tiledp_matmat_host(dt, w[0], &xs, b, inter, dim, &mut g, pool) && crate::qtensor::tiledp_matmat_host(dt, w[1], &xs, b, inter, dim, &mut u, pool);
+        let ok = crate::qtensor::tiledp_matmat_host(dt, w[0], &xs, b, inter, dim, &mut g, pool) && crate::qtensor::tiledp_matmat_host(dtu, w[1], &xs, b, inter, dim, &mut u, pool);
         if !ok {
             return Err(format!("host tier: an expert of {dt:?} outside the host's kernels"));
         }
@@ -2602,4 +3218,42 @@ unsafe fn host_rows_call(c: &Ctx, d: &Dev, es: &ExpertStream, li: usize, sp: &PS
     h.prows.fetch_add(rows_done, Ordering::Relaxed);
     h.pns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{deal_cards, prompt_slots};
+
+    #[test]
+    fn prompt_cache_counts_only_host_candidates() {
+        let count = [9, 1, 8, 3, 3, 0];
+        let resident = |e| e == 0 || e == 2;
+        assert_eq!(prompt_slots(&count, 2, resident), (vec![3, 4, 1, 0, 2], 2));
+        assert_eq!(prompt_slots(&count, 8, resident).1, 3);
+        assert_eq!(prompt_slots(&count, 0, resident).1, 0);
+        assert_eq!(prompt_slots(&count, 2, |_| true).1, 0);
+        assert_eq!(prompt_slots(&count, 2, |_| false), (vec![0, 2, 3, 4, 1], 2));
+    }
+
+    /// The dealt cards' picks over their weights stay even, every card full.
+    #[test]
+    fn deal_cards_balances_picks() {
+        // a steep profile: count of rank i ~ 1e6 / (i + 10)
+        let ranked: Vec<(usize, usize)> = (0..4000).map(|i| (i / 100, i % 100)).collect();
+        let counts: Vec<u32> = (0..4000u32).map(|i| 1_000_000 / (i + 10)).collect();
+        let (cap, wt) = ([600usize, 1000, 1000, 1000], [0.4f64, 1.0, 1.0, 1.0]);
+        let got = deal_cards(&ranked, &counts, &cap, &wt);
+        assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), cap);
+        let pos = |lx: &(usize, usize)| lx.0 * 100 + lx.1;
+        let load: Vec<f64> = got.iter().map(|g| g.iter().map(|lx| counts[pos(lx)] as f64).sum()).collect();
+        let r: Vec<f64> = load.iter().zip(wt).map(|(l, w)| l / w).collect();
+        let (lo, hi) = (r.iter().copied().fold(f64::MAX, f64::min), r.iter().copied().fold(0.0, f64::max));
+        // within a tenth: this card's room fills last, with the coldest
+        assert!(hi / lo < 1.1, "picks over weights {r:?}");
+        assert!((r[1] - r[3]).abs() / r[1] < 0.01, "the expert cards apart: {r:?}");
+        // the hottest go out once each, the top of the ranking only
+        let mut all: Vec<usize> = got.iter().flatten().map(pos).collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..3600).collect::<Vec<_>>());
+    }
 }
