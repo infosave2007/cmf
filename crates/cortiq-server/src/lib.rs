@@ -106,6 +106,10 @@ impl PipelinePool {
         self.slots.len().saturating_sub(self.sem.available_permits())
     }
 
+    pub fn replica_devices(&self) -> &[usize] {
+        &self.devices
+    }
+
     /// Snapshot each lane's cache and recurrent-state allocation.  The
     /// locks are intentionally taken only for diagnostics; generation keeps
     /// its lane lock for the full request, so a snapshot waits for in-flight
@@ -253,11 +257,12 @@ impl AppState {
 /// What the loaded model takes beside text.
 fn capabilities(st: &AppState) -> serde_json::Value {
     let dsv41 = st.runtime.model().arch().deepseek_v41.is_some();
+    let qwen4_vis = cortiq_engine::qwen4_vision::has_vision(st.runtime.model());
     let template = |word: &str| st.tokenizer.chat_template.as_deref().is_some_and(|t| t.contains(word));
     let tools = dsv41 || template("tool");
     serde_json::json!({
         "tools": tools,
-        "vision": dsv41,
+        "vision": dsv41 || qwen4_vis,
         "reasoning_effort": dsv41,
         // `enable_thinking: false` is an answer at once, not a reasoning
         // model with its first word taken away.
@@ -266,9 +271,9 @@ fn capabilities(st: &AppState) -> serde_json::Value {
     })
 }
 
-/// What the model runs on, for `/health` and the overview: the card and its
-/// API with the memory it uses, or the processor and its threads.
-fn device(status: &cortiq_engine::runtime::RuntimeStatus) -> serde_json::Value {
+/// What the model runs on, for `/health` and the overview: the card(s) and
+/// API with the memory used, or the processor and its threads.
+pub(crate) fn device(st: &AppState, status: &cortiq_engine::runtime::RuntimeStatus) -> serde_json::Value {
     let Some(label) = cortiq_engine::gpu::active_device_label() else {
         return serde_json::json!({"kind": "cpu", "threads": cortiq_engine::pool::Pool::effective_threads()});
     };
@@ -278,6 +283,26 @@ fn device(status: &cortiq_engine::runtime::RuntimeStatus) -> serde_json::Value {
     if let cortiq_core::types::ExecutionMode::Gpu { budget_mb, .. } = &status.execution_mode {
         v["memory_used_mb"] = serde_json::json!(status.performance.vram_used_mb);
         v["memory_limit_mb"] = serde_json::json!(budget_mb);
+    }
+    let inv = cortiq_engine::gpu::cards_info(st.runtime.model().arch().num_layers, st.slots.replica_devices());
+    if !inv.cards.is_empty() {
+        let active: Vec<&cortiq_engine::gpu::GpuCardInfo> = inv.cards.iter().filter(|c| c.active).collect();
+        let active_count = active.len();
+        v["cards"] = serde_json::json!(inv.cards);
+        v["mode"] = serde_json::json!(inv.mode);
+        v["peer_p2p"] = serde_json::json!(inv.peer_p2p);
+        v["active_count"] = serde_json::json!(active_count);
+        if active_count > 1 {
+            let used_sum: u64 = active.iter().filter_map(|c| c.memory_used_mb).sum();
+            let used_cnt = active.iter().filter(|c| c.memory_used_mb.is_some()).count();
+            if used_cnt == active_count && used_sum > 0 {
+                v["memory_used_mb"] = serde_json::json!(used_sum);
+            }
+            let limit_sum: u64 = active.iter().filter_map(|c| c.memory_limit_mb.or(c.memory_total_mb)).sum();
+            if limit_sum > 0 {
+                v["memory_limit_mb"] = serde_json::json!(limit_sum);
+            }
+        }
     }
     v
 }
@@ -303,7 +328,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "model": st.model_id(),
         "context_window": st.info.context_window,
-        "device": device(&status),
+        "device": device(&st, &status),
         "uptime_seconds": status.performance.uptime_seconds,
         "slots": {"total": st.slots.n_slots(), "busy": st.slots.busy()},
         "requests": {"running": totals.running, "total": totals.totals.requests, "failed": totals.totals.failed},

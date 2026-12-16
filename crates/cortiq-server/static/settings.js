@@ -173,10 +173,33 @@ const serverSettings = (() => {
     const threads = [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128].filter((n) => n < c.threads).concat(c.threads))].map((n) => [String(n), num(n)]);
     const gb = [2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32, 40, 48, 64, 80, 96].map((n) => [String(n * 1024), `${num(n)} ${t("unit.gb")}`]);
     const gpus = { ...DEVICES, wgpu: /Mac/.test(navigator.userAgent) && info.device.api === "Metal" ? "Metal (wgpu)" : "Vulkan" };
+    const cardChoices = c.cards || [];
+    let cardsField = null;
+    if (cardChoices.length > 1) {
+      const selected = (engine.cards || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 0);
+      const activeIds = (info.device.cards || []).filter((x) => x.active).map((x) => x.index);
+      const current = selected.length ? selected : (activeIds.length ? activeIds : cardChoices.map((x) => x.index));
+      const toggle = (idx) => {
+        const next = current.includes(idx) ? current.filter((x) => x !== idx) : [...current, idx].sort((a, b) => a - b);
+        if (!next.length) return;
+        set("cards", next.join(","));
+      };
+      const chips = el("div", { class: "gpu-picks" }, ...cardChoices.map((card) =>
+        el("button", {
+          type: "button",
+          class: "mask",
+          "aria-pressed": String(current.includes(card.index)),
+          disabled: locked(),
+          onclick: () => toggle(card.index),
+        }, el("b", {}, `GPU ${card.index}`), el("small", {}, `${card.name} · ${num(card.memory_total_mb / 1024, 0)} ${t("unit.gb")}`))));
+      cardsField = field(t("tune.cards"), t("tune.cardsHelp"), engine.cards !== undefined, () => set("cards", ""), chips);
+      cardsField.classList.add("wide");
+    }
     return [el("div", { class: "fields" },
       one("context", t("tune.context"), t("tune.contextHelp", { n: num(now.model_context) }), contexts, num(now.context), Number),
       one("slots", t("tune.slots"), t("tune.slotsHelp"), [1, 2, 3, 4, 6, 8].map((n) => [String(n), num(n)]), num(now.slots), Number),
       one("device", t("tile.device"), t("tune.deviceHelp"), named(c.device, gpus), info.device.kind === "gpu" ? info.device.api : t("device.cpu")),
+      cardsField,
       c.memory || engine.memory_mb ? one("memory_mb", t("tune.memory"), t("tune.memoryHelp"), gb,
         info.device.memory_limit_mb ? `${num(info.device.memory_limit_mb / 1024, 1)} ${t("unit.gb")}` : "", Number) : null,
       c.drafts.length ? one("drafts", t("tune.drafts"), t("tune.draftsHelp"), named(c.drafts, DRAFTS), "") : null,

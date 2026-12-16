@@ -6102,6 +6102,7 @@ fn host_fallback_or_exit(why: &str) {
 fn flash_beside(layers: &[Layer]) -> bool {
     std::env::var("CMF_DFLASH").as_deref() != Ok("0")
         && std::env::var("CMF_DFLASH_PICK").as_deref() != Ok("mtp")
+        && (crate::gpu_cuda::spread_ords().0.len() <= 1 || crate::gpu_cuda::qwen4::multi_dflash_on())
         && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
 }
 

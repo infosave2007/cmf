@@ -1168,9 +1168,7 @@ extern "C" __global__ void q4_norm_rope(const float* __restrict__ src, float* __
 }
 #endif
 
-__device__ __forceinline__ float norm_rope_elem(float v, int hd, const float* __restrict__ w, const float* __restrict__ invf,
-                                              int rot, int nfreq, int pos, float* sv, acc64* red, double eps,
-                                              const int* __restrict__ mpos, int msec)
+__device__ __forceinline__ void rms_zero_head_sv(float v, int hd, const float* __restrict__ w, float* sv, acc64* red, double eps)
 {
     const int d = threadIdx.x;
 #if !F64OPS
@@ -1198,6 +1196,14 @@ __device__ __forceinline__ float norm_rope_elem(float v, int hd, const float* __
         if (d < hd) sv[d] = v * (inv * (1.0f + w[d]));
         __syncthreads();
     }
+}
+
+__device__ __forceinline__ float norm_rope_elem(float v, int hd, const float* __restrict__ w, const float* __restrict__ invf,
+                                              int rot, int nfreq, int pos, float* sv, acc64* red, double eps,
+                                              const int* __restrict__ mpos, int msec)
+{
+    const int d = threadIdx.x;
+    rms_zero_head_sv(v, hd, w, sv, red, eps);
     if (d >= hd) return 0.0f;
     int rd = rot < hd ? rot : hd;
     if (rd > 2 * nfreq) rd = 2 * nfreq;
@@ -2343,6 +2349,49 @@ extern "C" __global__ void q4_expand_q8(const u32* __restrict__ body, const floa
     stf(W, idx * 4 + 1, (float)((int)(w << 16) >> 24) * s * c[1], half);
     stf(W, idx * 4 + 2, (float)((int)(w << 8) >> 24) * s * c[2], half);
     stf(W, idx * 4 + 3, (float)((int)w >> 24) * s * c[3], half);
+}
+
+// Batched vectorized expansion of up to b hot q8_2f tubes (`dscs[j]` = descriptor address, 0 to skip)
+// into dense wt planes `wg`/`wu` (`[inter][hid]`) and `wd` (`[hid][inter]`). Grid (ceil(inter*hid/8 / 256), 3*b).
+extern "C" __global__ void q4_expand_tubes(const u64* __restrict__ dscs, void* __restrict__ wg,
+                                           void* __restrict__ wu, void* __restrict__ wd,
+                                           int inter, int hid, int half)
+{ PDL_PRO();
+    const int j = (int)blockIdx.y / 3, m = (int)blockIdx.y - 3 * j;
+    const u64* dsc = (const u64*)dscs[j];
+    if (!dsc) return;
+    const u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    const int rows = m == 2 ? hid : inter, cols = m == 2 ? inter : hid;
+    const int q8 = cols >> 3;
+    if (idx >= (u64)rows * q8) return;
+    const signed char* body = (const signed char*)dsc[3 * m];
+    const float* rs = (const float*)dsc[3 * m + 1];
+    const float* col = (const float*)dsc[3 * m + 2];
+    void* dst = m == 0 ? wg : (m == 1 ? wu : wd);
+    const int r = (int)(idx / q8), q = (int)(idx - (u64)r * q8);
+    const uint2 w = ((const uint2*)body)[idx];
+    const float s = rs[r];
+    const float4 c0 = ((const float4*)col)[(u64)q * 2];
+    const float4 c1 = ((const float4*)col)[(u64)q * 2 + 1];
+    const float v0 = (float)((int)(w.x << 24) >> 24) * s * c0.x;
+    const float v1 = (float)((int)(w.x << 16) >> 24) * s * c0.y;
+    const float v2 = (float)((int)(w.x << 8) >> 24) * s * c0.z;
+    const float v3 = (float)((int)w.x >> 24) * s * c0.w;
+    const float v4 = (float)((int)(w.y << 24) >> 24) * s * c1.x;
+    const float v5 = (float)((int)(w.y << 16) >> 24) * s * c1.y;
+    const float v6 = (float)((int)(w.y << 8) >> 24) * s * c1.z;
+    const float v7 = (float)((int)w.y >> 24) * s * c1.w;
+    const u64 base = ((u64)j * inter * hid) >> 3;
+    if (half) {
+        const u32 p0 = (u32)f2h_sat(v0) | ((u32)f2h_sat(v1) << 16);
+        const u32 p1 = (u32)f2h_sat(v2) | ((u32)f2h_sat(v3) << 16);
+        const u32 p2 = (u32)f2h_sat(v4) | ((u32)f2h_sat(v5) << 16);
+        const u32 p3 = (u32)f2h_sat(v6) | ((u32)f2h_sat(v7) << 16);
+        ((uint4*)dst)[base + idx] = make_uint4(p0, p1, p2, p3);
+    } else {
+        ((float4*)dst)[(base + idx) * 2] = make_float4(v0, v1, v2, v3);
+        ((float4*)dst)[(base + idx) * 2 + 1] = make_float4(v4, v5, v6, v7);
+    }
 }
 
 // f32 -> wt.
@@ -4672,6 +4721,27 @@ __device__ __forceinline__ void hc_dqw_t(const u8* __restrict__ Wq, const float*
         if (r < lr) sc = rs[r];
     }
     PDL_PRO();
+#if Q4_V100 && EXP_DP4A
+    int4* xq = (int4*)sh;
+    float* xs = (float*)(xq + (size_t)NB * nl);
+    {
+        const int c4 = cn >> 2, tot = NB * c4;
+        for (int t = tid; t < tot; t += T) {
+            const unsigned am = __activemask();
+            const int b = t / c4, q = t - b * c4;
+            const float4 xv = ((const float4*)(x + (u64)b * Wd + c0))[q];
+            const float4 cv = ((const float4*)(col + c0))[q];
+            const float v0 = xv.x * cv.x, v1 = xv.y * cv.y, v2 = xv.z * cv.z, v3 = xv.w * cv.w;
+            float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            mx = fmaxf(mx, __shfl_xor_sync(am, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(am, mx, 2));
+            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+            ((int*)(xq + (size_t)b * nl + (q >> 2)))[q & 3] = pack4(
+                __float2int_rn(v0 * inv), __float2int_rn(v1 * inv), __float2int_rn(v2 * inv), __float2int_rn(v3 * inv));
+            if ((q & 3) == 0) xs[(size_t)b * nl + (q >> 2)] = mx > 0.0f ? mx * (1.0f / 127.0f) : 0.0f;
+        }
+    }
+#else
     // the inputs times the column field, four at a time, every load of a thread in flight before its stores
     {
         const int c4 = cn >> 2, tot = NB * c4;
@@ -4699,6 +4769,7 @@ __device__ __forceinline__ void hc_dqw_t(const u8* __restrict__ Wq, const float*
             }
         }
     }
+#endif
     __syncthreads();
     float acc[NB];
     for (int b = 0; b < NB; b++) acc[b] = 0.0f;
@@ -4716,6 +4787,25 @@ __device__ __forceinline__ void hc_dqw_t(const u8* __restrict__ Wq, const float*
             if (rdn == 0) scn = rn < lr ? rs[rn] : 1.0f;
         }
         if (qrow) {
+#if Q4_V100 && EXP_DP4A
+#pragma unroll
+            for (int j = 0; j < HC_WW; j++) {
+                const int c = lane + 32 * (HC_WW * rd + j);
+                if (c < nl) {
+                    const uint4 w = wc[j];
+#pragma unroll
+                    for (int b = 0; b < NB; b++) {
+                        const int4 q = xq[(size_t)b * nl + c];
+                        const float s = xs[(size_t)b * nl + c];
+                        int si = __dp4a((int)w.x, q.x, 0);
+                        si = __dp4a((int)w.y, q.y, si);
+                        si = __dp4a((int)w.z, q.z, si);
+                        si = __dp4a((int)w.w, q.w, si);
+                        acc[b] += s * (float)si;
+                    }
+                }
+            }
+#else
 #pragma unroll
             for (int j = 0; j < HC_WW; j++) {
                 const int c = lane + 32 * (HC_WW * rd + j);
@@ -4725,6 +4815,7 @@ __device__ __forceinline__ void hc_dqw_t(const u8* __restrict__ Wq, const float*
                     for (int b = 0; b < NB; b++) acc[b] += q8_acc(wf, sh + b * XS + c, CP);
                 }
             }
+#endif
         } else {
 #pragma unroll
             for (int j = 0; j < HC_WW; j++) {
@@ -4820,10 +4911,32 @@ __device__ __forceinline__ void hc_uqw4_t(const u8* __restrict__ Wq, const float
         nv[b] = d < d1 ? normed[((u64)b * 4 + s) * hid + d] : 0.0f;
         nvn[b] = 0.0f;
     }
+#if Q4_V100 && EXP_DP4A
+    int4* lq = (int4*)sh;
+    float* ls = (float*)(lq + (size_t)NB * nl);
+    {
+        const int c4 = lr >> 2, tot = NB * c4;
+        for (int t = tid; t < tot; t += T) {
+            const unsigned am = __activemask();
+            const int b = t / c4, q = t - b * c4, c0 = q * 4;
+            const float* lp = low + (u64)b * R + c0;
+            const float4 cv = ((const float4*)col)[q];
+            const float v0 = lp[0] * cv.x, v1 = lp[1] * cv.y, v2 = lp[2] * cv.z, v3 = lp[3] * cv.w;
+            float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            mx = fmaxf(mx, __shfl_xor_sync(am, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(am, mx, 2));
+            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+            ((int*)(lq + (size_t)b * nl + (q >> 2)))[q & 3] = pack4(
+                __float2int_rn(v0 * inv), __float2int_rn(v1 * inv), __float2int_rn(v2 * inv), __float2int_rn(v3 * inv));
+            if ((q & 3) == 0) ls[(size_t)b * nl + (q >> 2)] = mx > 0.0f ? mx * (1.0f / 127.0f) : 0.0f;
+        }
+    }
+#else
     for (int i = tid; i < NB * lr; i += T) {
         const int b = i / lr, c = i - b * lr;
         sh[b * XS + (c & 15) * CP + (c >> 4)] = low[(u64)b * R + c] * col[c];
     }
+#endif
     __syncthreads();
     float acc[NB];
     for (int b = 0; b < NB; b++) acc[b] = 0.0f;
@@ -4842,6 +4955,25 @@ __device__ __forceinline__ void hc_uqw4_t(const u8* __restrict__ Wq, const float
                 for (int b = 0; b < NB; b++) nvn[b] = normed[((u64)b * 4 + s) * hid + dn];
             }
         }
+#if Q4_V100 && EXP_DP4A
+#pragma unroll
+        for (int j = 0; j < HC_UW; j++) {
+            const int c = l8 + 8 * (HC_UW * rd + j);
+            if (c < nl) {
+                const uint4 w = wc[j];
+#pragma unroll
+                for (int b = 0; b < NB; b++) {
+                    const int4 q = lq[(size_t)b * nl + c];
+                    const float sc_q = ls[(size_t)b * nl + c];
+                    int si = __dp4a((int)w.x, q.x, 0);
+                    si = __dp4a((int)w.y, q.y, si);
+                    si = __dp4a((int)w.z, q.z, si);
+                    si = __dp4a((int)w.w, q.w, si);
+                    acc[b] += sc_q * (float)si;
+                }
+            }
+        }
+#else
 #pragma unroll
         for (int j = 0; j < HC_UW; j++) {
             const int c = l8 + 8 * (HC_UW * rd + j);
@@ -4851,6 +4983,7 @@ __device__ __forceinline__ void hc_uqw4_t(const u8* __restrict__ Wq, const float
                 for (int b = 0; b < NB; b++) acc[b] += q8_acc(wf, sh + b * XS + c, CP);
             }
         }
+#endif
         if (rdn == 0) {
             for (int b = 0; b < NB; b++) {
                 float a = acc[b];
@@ -6561,6 +6694,235 @@ extern "C" __global__ void q4_tube_d(const u32* __restrict__ units, const float*
             for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
             if (lane == 0) part[((u64)(ub + blockIdx.y) * Q4_UR + j) * hid + r] = a * drs[r];
         }
+    }
+}
+
+__device__ __forceinline__ int tube_pack4(int a, int b, int c, int d) {
+    return (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((d & 0xff) << 24);
+}
+
+template <int CNT>
+__device__ __forceinline__ void tube_gu_dp4a_body(const signed char* __restrict__ gw, const float* __restrict__ grs,
+                                                  const signed char* __restrict__ uw, const float* __restrict__ urs,
+                                                  const int4* __restrict__ xg_q, const float* __restrict__ xg_s,
+                                                  const int4* __restrict__ xu_q, const float* __restrict__ xu_s,
+                                                  float* __restrict__ act, int inter, int hid, int rb, int ub, int cnt)
+{
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
+    const int nch = hid >> 4;
+    const int r0 = (int)blockIdx.x * rb, r1 = min(r0 + rb, inter);
+    const int nj = CNT > 0 ? CNT : cnt;
+    for (int r = r0 + warp; r < r1; r += 2 * NW) {
+        const int r2 = r + NW;
+        const bool has2 = r2 < r1;
+        const uint4* Wg0 = (const uint4*)(gw + (u64)r * hid);
+        const uint4* Wu0 = (const uint4*)(uw + (u64)r * hid);
+        const uint4* Wg1 = has2 ? (const uint4*)(gw + (u64)r2 * hid) : nullptr;
+        const uint4* Wu1 = has2 ? (const uint4*)(uw + (u64)r2 * hid) : nullptr;
+        float ag0[CNT > 0 ? CNT : 8], au0[CNT > 0 ? CNT : 8];
+        float ag1[CNT > 0 ? CNT : 8], au1[CNT > 0 ? CNT : 8];
+        for (int j = 0; j < nj; j++) { ag0[j] = 0.0f; au0[j] = 0.0f; ag1[j] = 0.0f; au1[j] = 0.0f; }
+        for (int c = lane; c < nch; c += 32) {
+            const uint4 wg0 = Wg0[c];
+            const uint4 wu0 = Wu0[c];
+            const uint4 wg1 = has2 ? Wg1[c] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 wu1 = has2 ? Wu1[c] : make_uint4(0u, 0u, 0u, 0u);
+            for (int j = 0; j < nj; j++) {
+                const int4 qg = xg_q[(size_t)j * nch + c];
+                const float sg = xg_s[(size_t)j * nch + c];
+                const int4 qu = xu_q[(size_t)j * nch + c];
+                const float su = xu_s[(size_t)j * nch + c];
+
+                int sg0 = __dp4a((int)wg0.x, qg.x, 0);
+                sg0 = __dp4a((int)wg0.y, qg.y, sg0);
+                sg0 = __dp4a((int)wg0.z, qg.z, sg0);
+                sg0 = __dp4a((int)wg0.w, qg.w, sg0);
+                ag0[j] += sg * (float)sg0;
+
+                int su0 = __dp4a((int)wu0.x, qu.x, 0);
+                su0 = __dp4a((int)wu0.y, qu.y, su0);
+                su0 = __dp4a((int)wu0.z, qu.z, su0);
+                su0 = __dp4a((int)wu0.w, qu.w, su0);
+                au0[j] += su * (float)su0;
+
+                if (has2) {
+                    int sg1 = __dp4a((int)wg1.x, qg.x, 0);
+                    sg1 = __dp4a((int)wg1.y, qg.y, sg1);
+                    sg1 = __dp4a((int)wg1.z, qg.z, sg1);
+                    sg1 = __dp4a((int)wg1.w, qg.w, sg1);
+                    ag1[j] += sg * (float)sg1;
+
+                    int su1 = __dp4a((int)wu1.x, qu.x, 0);
+                    su1 = __dp4a((int)wu1.y, qu.y, su1);
+                    su1 = __dp4a((int)wu1.z, qu.z, su1);
+                    su1 = __dp4a((int)wu1.w, qu.w, su1);
+                    au1[j] += su * (float)su1;
+                }
+            }
+        }
+        for (int j = 0; j < nj; j++) {
+            float a0 = ag0[j], b0 = au0[j], a1 = ag1[j], b1 = au1[j];
+            for (int o = 16; o > 0; o >>= 1) {
+                a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+                b0 += __shfl_xor_sync(0xffffffffu, b0, o);
+                if (has2) {
+                    a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+                    b1 += __shfl_xor_sync(0xffffffffu, b1, o);
+                }
+            }
+            if (lane == 0) {
+                act[((u64)(ub + blockIdx.y) * Q4_UR + j) * inter + r] = silu_f(a0 * grs[r]) * (b0 * urs[r]);
+                if (has2) act[((u64)(ub + blockIdx.y) * Q4_UR + j) * inter + r2] = silu_f(a1 * grs[r2]) * (b1 * urs[r2]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q4_tube_gu_dp4a(const u32* __restrict__ units, const float* __restrict__ folded,
+                                           float* __restrict__ act, int inter, int hid, int rb, int ub)
+{ PDL_PRO();
+    extern __shared__ __align__(16) unsigned char sh_raw[];
+    const int tid = threadIdx.x, T = blockDim.x;
+    const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
+    const u64* dsc = (const u64*)((u64)un[0] | ((u64)un[1] << 32));
+    if (!dsc) return;
+    int cnt = 0;
+    while (cnt < Q4_UR && (int)un[2 + cnt] >= 0) cnt++;
+    if (cnt == 0) return;
+    const signed char* gw = (const signed char*)dsc[0];
+    const float* grs = (const float*)dsc[1];
+    const float* gcol = (const float*)dsc[2];
+    const signed char* uw = (const signed char*)dsc[3];
+    const float* urs = (const float*)dsc[4];
+    const float* ucol = (const float*)dsc[5];
+    const int nch = hid >> 4, c4 = hid >> 2;
+    int4* xg_q = (int4*)sh_raw;
+    int4* xu_q = xg_q + (size_t)cnt * nch;
+    float* xg_s = (float*)(xu_q + (size_t)cnt * nch);
+    float* xu_s = xg_s + (size_t)cnt * nch;
+    for (int t = tid; t < cnt * c4; t += T) {
+        const unsigned am = __activemask();
+        const int j = t / c4, m = t - j * c4;
+        const float4 xv = ((const float4*)(folded + (u64)un[2 + j] * hid))[m];
+        const float4 gc = ((const float4*)gcol)[m];
+        const float4 uc = ((const float4*)ucol)[m];
+        const float vg0 = xv.x * gc.x, vg1 = xv.y * gc.y, vg2 = xv.z * gc.z, vg3 = xv.w * gc.w;
+        float mxg = fmaxf(fmaxf(fabsf(vg0), fabsf(vg1)), fmaxf(fabsf(vg2), fabsf(vg3)));
+        mxg = fmaxf(mxg, __shfl_xor_sync(am, mxg, 1));
+        mxg = fmaxf(mxg, __shfl_xor_sync(am, mxg, 2));
+        const float invg = mxg > 0.0f ? 127.0f / mxg : 0.0f;
+        ((int*)(xg_q + (size_t)j * nch + (m >> 2)))[m & 3] = tube_pack4(
+            __float2int_rn(vg0 * invg), __float2int_rn(vg1 * invg), __float2int_rn(vg2 * invg), __float2int_rn(vg3 * invg));
+        if ((m & 3) == 0) xg_s[(size_t)j * nch + (m >> 2)] = mxg > 0.0f ? mxg * (1.0f / 127.0f) : 0.0f;
+
+        const float vu0 = xv.x * uc.x, vu1 = xv.y * uc.y, vu2 = xv.z * uc.z, vu3 = xv.w * uc.w;
+        float mxu = fmaxf(fmaxf(fabsf(vu0), fabsf(vu1)), fmaxf(fabsf(vu2), fabsf(vu3)));
+        mxu = fmaxf(mxu, __shfl_xor_sync(am, mxu, 1));
+        mxu = fmaxf(mxu, __shfl_xor_sync(am, mxu, 2));
+        const float invu = mxu > 0.0f ? 127.0f / mxu : 0.0f;
+        ((int*)(xu_q + (size_t)j * nch + (m >> 2)))[m & 3] = tube_pack4(
+            __float2int_rn(vu0 * invu), __float2int_rn(vu1 * invu), __float2int_rn(vu2 * invu), __float2int_rn(vu3 * invu));
+        if ((m & 3) == 0) xu_s[(size_t)j * nch + (m >> 2)] = mxu > 0.0f ? mxu * (1.0f / 127.0f) : 0.0f;
+    }
+    __syncthreads();
+    switch (cnt) {
+        case 1: tube_gu_dp4a_body<1>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 1); break;
+        case 2: tube_gu_dp4a_body<2>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 2); break;
+        case 3: tube_gu_dp4a_body<3>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 3); break;
+        case 4: tube_gu_dp4a_body<4>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 4); break;
+        default: tube_gu_dp4a_body<0>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, cnt); break;
+    }
+}
+
+template <int CNT>
+__device__ __forceinline__ void tube_d_dp4a_body(const signed char* __restrict__ dw, const float* __restrict__ drs,
+                                                 const int4* __restrict__ xa_q, const float* __restrict__ xa_s,
+                                                 float* __restrict__ part, int inter, int hid, int rb, int ub, int cnt)
+{
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
+    const int nch = inter >> 4;
+    const int r0 = (int)blockIdx.x * rb, r1 = min(r0 + rb, hid);
+    const int nj = CNT > 0 ? CNT : cnt;
+    for (int r = r0 + warp; r < r1; r += 2 * NW) {
+        const int r2 = r + NW;
+        const bool has2 = r2 < r1;
+        const uint4* W0 = (const uint4*)(dw + (u64)r * inter);
+        const uint4* W1 = has2 ? (const uint4*)(dw + (u64)r2 * inter) : nullptr;
+        float acc0[CNT > 0 ? CNT : 8], acc1[CNT > 0 ? CNT : 8];
+        for (int j = 0; j < nj; j++) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
+        for (int c = lane; c < nch; c += 32) {
+            const uint4 w0 = W0[c];
+            const uint4 w1 = has2 ? W1[c] : make_uint4(0u, 0u, 0u, 0u);
+            for (int j = 0; j < nj; j++) {
+                const int4 qa = xa_q[(size_t)j * nch + c];
+                const float sa = xa_s[(size_t)j * nch + c];
+                int si0 = __dp4a((int)w0.x, qa.x, 0);
+                si0 = __dp4a((int)w0.y, qa.y, si0);
+                si0 = __dp4a((int)w0.z, qa.z, si0);
+                si0 = __dp4a((int)w0.w, qa.w, si0);
+                acc0[j] += sa * (float)si0;
+
+                if (has2) {
+                    int si1 = __dp4a((int)w1.x, qa.x, 0);
+                    si1 = __dp4a((int)w1.y, qa.y, si1);
+                    si1 = __dp4a((int)w1.z, qa.z, si1);
+                    si1 = __dp4a((int)w1.w, qa.w, si1);
+                    acc1[j] += sa * (float)si1;
+                }
+            }
+        }
+        for (int j = 0; j < nj; j++) {
+            float a0 = acc0[j], a1 = acc1[j];
+            for (int o = 16; o > 0; o >>= 1) {
+                a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+                if (has2) a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+            }
+            if (lane == 0) {
+                part[((u64)(ub + blockIdx.y) * Q4_UR + j) * hid + r] = a0 * drs[r];
+                if (has2) part[((u64)(ub + blockIdx.y) * Q4_UR + j) * hid + r2] = a1 * drs[r2];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q4_tube_d_dp4a(const u32* __restrict__ units, const float* __restrict__ act,
+                                          float* __restrict__ part, int inter, int hid, int rb, int ub)
+{ PDL_PRO();
+    extern __shared__ __align__(16) unsigned char sh_raw[];
+    const int tid = threadIdx.x, T = blockDim.x;
+    const u32* un = units + (u64)blockIdx.y * (2 + Q4_UR);
+    const u64* dsc = (const u64*)((u64)un[0] | ((u64)un[1] << 32));
+    if (!dsc) return;
+    int cnt = 0;
+    while (cnt < Q4_UR && (int)un[2 + cnt] >= 0) cnt++;
+    if (cnt == 0) return;
+    const signed char* dw = (const signed char*)dsc[6];
+    const float* drs = (const float*)dsc[7];
+    const float* dcol = (const float*)dsc[8];
+    const int nch = inter >> 4, c4 = inter >> 2;
+    int4* xa_q = (int4*)sh_raw;
+    float* xa_s = (float*)(xa_q + (size_t)cnt * nch);
+    for (int t = tid; t < cnt * c4; t += T) {
+        const unsigned am = __activemask();
+        const int j = t / c4, m = t - j * c4;
+        const float4 av = ((const float4*)(act + ((u64)(ub + blockIdx.y) * Q4_UR + j) * inter))[m];
+        const float4 dc = ((const float4*)dcol)[m];
+        const float v0 = av.x * dc.x, v1 = av.y * dc.y, v2 = av.z * dc.z, v3 = av.w * dc.w;
+        float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        mx = fmaxf(mx, __shfl_xor_sync(am, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(am, mx, 2));
+        const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+        ((int*)(xa_q + (size_t)j * nch + (m >> 2)))[m & 3] = tube_pack4(
+            __float2int_rn(v0 * inv), __float2int_rn(v1 * inv), __float2int_rn(v2 * inv), __float2int_rn(v3 * inv));
+        if ((m & 3) == 0) xa_s[(size_t)j * nch + (m >> 2)] = mx > 0.0f ? mx * (1.0f / 127.0f) : 0.0f;
+    }
+    __syncthreads();
+    switch (cnt) {
+        case 1: tube_d_dp4a_body<1>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 1); break;
+        case 2: tube_d_dp4a_body<2>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 2); break;
+        case 3: tube_d_dp4a_body<3>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 3); break;
+        case 4: tube_d_dp4a_body<4>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 4); break;
+        default: tube_d_dp4a_body<0>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, cnt); break;
     }
 }
 

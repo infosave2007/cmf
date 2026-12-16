@@ -13,6 +13,20 @@ extern "C" __global__ void q4_df_tap(const float* __restrict__ x, u16* __restric
     taps[(u64)r * tw + (u64)slot * h + j] = f2h_sat(x[i]);
 }
 
+// Scatter `k_local` contiguous f16 channels from `src [m][k_local * h]` into `dst [m][tw]` according to `slots [k_local]`.
+extern "C" __global__ void q4_df_tap_scatter(const u16* __restrict__ src, u16* __restrict__ dst,
+                                             const int* __restrict__ slots, int m, int h, int k_local, int tw)
+{ PDL_PRO();
+    const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    const u64 row_w = (u64)k_local * h;
+    if (i >= (u64)m * row_w) return;
+    const int r = (int)(i / row_w);
+    const int rem = (int)(i - (u64)r * row_w);
+    const int ls = rem / h;
+    const int j = rem - ls * h;
+    dst[(u64)r * tw + (u64)slots[ls] * h + j] = src[i];
+}
+
 // y [n][h] = x / rms(x) * w, a block a row; the f16 copy into yh unless it is null.
 extern "C" __global__ void q4_df_norm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
                                       u16* __restrict__ yh, int h, float eps)

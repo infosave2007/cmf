@@ -1799,6 +1799,94 @@ pub fn resident_bytes() -> u64 {
     0
 }
 
+/// Per-card inventory and telemetry entry for server health/dashboard reporting.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GpuCardInfo {
+    pub index: usize,
+    pub name: String,
+    pub api: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_used_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_total_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_limit_mb: Option<u64>,
+    pub resident_mb: u64,
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<[usize; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utilization_pct: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_w: Option<f32>,
+}
+
+/// Multi-GPU cluster inventory for the active execution backend.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GpuInventory {
+    pub cards: Vec<GpuCardInfo>,
+    pub mode: String,
+    pub peer_p2p: bool,
+}
+
+/// Enumerate all visible GPUs along with role, layer split, memory, and live utilization.
+pub fn cards_info(num_layers: usize, replica_devices: &[usize]) -> GpuInventory {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::cards_info(num_layers, replica_devices);
+    }
+    if let Some(label) = active_device_label() {
+        let (name, api) = label.rsplit_once(" / ").unwrap_or((&label, ""));
+        let budget = vram_budget();
+        let limit = (budget != u64::MAX && budget > 0).then_some(budget / (1024 * 1024));
+        let used = device_bytes_in_use().map(|b| b / (1024 * 1024));
+        return GpuInventory {
+            cards: vec![GpuCardInfo {
+                index: 0,
+                name: name.to_string(),
+                api: api.to_string(),
+                arch: None,
+                memory_used_mb: used,
+                memory_total_mb: limit,
+                memory_limit_mb: limit,
+                resident_mb: resident_bytes() / (1024 * 1024),
+                active: true,
+                layers: (num_layers > 0).then_some([0, num_layers]),
+                role: Some("single".into()),
+                tags: Vec::new(),
+                peer_link: None,
+                utilization_pct: None,
+                temperature_c: None,
+                power_w: None,
+            }],
+            mode: "single".into(),
+            peer_p2p: false,
+        };
+    }
+    let _ = (num_layers, replica_devices);
+    GpuInventory { cards: Vec::new(), mode: "cpu".into(), peer_p2p: false }
+}
+
+/// Context-free list of visible CUDA cards `(ordinal, name, total_mb)` for Settings choices.
+pub fn cuda_card_choices() -> Vec<(usize, String, u64)> {
+    #[cfg(feature = "cuda")]
+    {
+        return crate::gpu_cuda::cuda_card_choices();
+    }
+    #[cfg(not(feature = "cuda"))]
+    Vec::new()
+}
+
 /// Sealed O(1) device mirror count and logical bytes for one pipeline id.
 /// Zero is returned when wgpu is unavailable or the sequence has not reached
 /// an O(1) seal yet.

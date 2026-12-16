@@ -65,6 +65,33 @@ textarea { resize: vertical; }
 .big.text { font-size: 19px; line-height: 1.35; padding: 7px 0; }
 .bar { height: 6px; border-radius: 3px; background: var(--raised); margin: 6px 0; overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+.bar.warn i { background: var(--warn); }
+.bar.bad i { background: var(--bad); }
+
+.gpus { display: grid; grid-template-columns: repeat(auto-fit, minmax(245px, 1fr)); gap: 12px; }
+.gpu-card { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--surface); display: grid; gap: 9px; align-content: start; }
+.gpu-card.idle { opacity: .66; background: var(--bg); }
+.gpu-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.gpu-id { display: inline-flex; align-items: center; gap: 7px; font-weight: 650; font-size: 14px; }
+.gpu-id i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-2); flex: none; }
+.gpu-card:not(.idle) .gpu-id i { background: var(--good); }
+.gpu-tags { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.gpu-tags .tag { font-size: 11.5px; padding: 1px 7px; border-radius: 6px; }
+.gpu-tags .tag.role { background: var(--accent-soft); color: var(--accent); }
+.gpu-tags .tag.draft { background: var(--good-soft); color: var(--good); }
+.gpu-name { color: var(--ink-2); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gpu-layers { display: grid; gap: 4px; }
+.gpu-layers-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.layer-track { position: relative; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; }
+.layer-span { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: var(--series-2); }
+.gpu-vram { display: grid; gap: 2px; }
+.gpu-vram .bar { margin: 3px 0 0; }
+.gpu-vram-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.gpu-vram-row b { font-weight: 600; }
+.gpu-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.gpu-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 8px; }
+.gpu-picks .mask { padding: 8px 11px; }
+.field.wide { grid-column: 1 / -1; }
 .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
 .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 16px; margin-bottom: 12px; flex-wrap: wrap; }
 .card-head a { font-size: 13.5px; }

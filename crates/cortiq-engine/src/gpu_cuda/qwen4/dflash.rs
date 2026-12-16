@@ -105,6 +105,43 @@ pub(super) struct Flash {
     keep_graphs: HashMap<usize, Graph>,
 }
 
+/// Local tap staging on an earlier card in a multi-GPU stack (`CMF_QWEN_MULTI_DFLASH=1`).
+pub(super) struct TapRelay {
+    pub(super) local_slot_of: Vec<Option<usize>>,
+    pub(super) global_slots: Vec<i32>,
+    pub(super) tw_local: usize,
+    pub(super) stride_bytes: usize,
+    pub(super) stage: Buf,
+    pub(super) ack_ev: cs::CUevent,
+    pub(super) ack_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+unsafe impl Send for TapRelay {}
+
+/// Upstream tap receiver bound on the last card (holds DFlash).
+pub(super) struct TapRecv {
+    pub(super) src_ctx: cs::CUcontext,
+    pub(super) src_ptr: u64,
+    pub(super) src_stride_bytes: usize,
+    pub(super) done_ev: cs::CUevent,
+    pub(super) k_local: usize,
+    pub(super) tw_local: usize,
+    pub(super) dst: Buf,
+    pub(super) slots_dev: Buf,
+    pub(super) ack_ev: cs::CUevent,
+    pub(super) ack_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+unsafe impl Send for TapRecv {}
+
+impl Drop for TapRecv {
+    fn drop(&mut self) {
+        if !self.ack_ev.is_null() {
+            let _ = unsafe { cu::event::destroy(self.ack_ev) };
+        }
+    }
+}
+
 impl Build {
     /// The drafter's weights, rings and scratch on the card; `mask`: the target's embedding row of the mask token.
     pub(super) fn flash(&mut self, p: &Parts, d: &Dims, n_layers: usize, mask: &[f32]) -> Res<Flash> {
@@ -236,6 +273,45 @@ impl Build {
         );
         Ok(f)
     }
+
+    /// Build a tap relay on an earlier card (`lo..hi`) if any DFlash tap target layer lies inside it.
+    pub(super) fn flash_relay(&mut self, p: &Parts, d: &Dims, n_layers: usize, lo: usize, hi: usize, ring_slots: usize) -> Res<Option<TapRelay>> {
+        let g = &p.g;
+        if !self.half
+            || !small_on()
+            || g.hidden != d.h
+            || g.vocab != d.vocab
+            || g.block > SMALL_ROWS
+            || g.taps.iter().any(|&t| t + 1 >= n_layers)
+        {
+            return Ok(None);
+        }
+        let n_seg = hi.saturating_sub(lo);
+        let mut local_slot_of = vec![None; n_seg];
+        let mut global_slots = Vec::new();
+        for (j, &t) in g.taps.iter().enumerate() {
+            let gl = t + 1;
+            if gl >= lo && gl < hi {
+                local_slot_of[gl - lo] = Some(global_slots.len());
+                global_slots.push(j as i32);
+            }
+        }
+        if global_slots.is_empty() {
+            return Ok(None);
+        }
+        let tw_local = global_slots.len() * d.h;
+        let stride_bytes = TAP_ROWS * tw_local * 2;
+        let stage = self.buf(ring_slots.max(1) * stride_bytes)?;
+        Ok(Some(TapRelay {
+            local_slot_of,
+            global_slots,
+            tw_local,
+            stride_bytes,
+            stage,
+            ack_ev: std::ptr::null_mut(),
+            ack_armed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }))
+    }
 }
 
 impl DW {
@@ -275,6 +351,43 @@ impl Core {
         let d = &self.d;
         go!(self.c, self.q.df_tap, (blocks(m * d.h), 1), 256;
             src, f.taps.ptr + (dst_off * f.tw * 2) as u64, m as i32, d.h as i32, f.tw as i32, slot as i32);
+        Ok(())
+    }
+
+    /// Capture local tap rows from `s.folded` on an earlier card into `TapRelay` (`slot_idx` in `0..ring_slots`).
+    pub(super) fn flash_tap_relay(&self, r: &TapRelay, li: usize, n: usize, slot_idx: usize) -> Res<()> {
+        let Some(slot) = r.local_slot_of.get(li).copied().flatten() else { return Ok(()) };
+        let m = Flash::kept(n);
+        let d = &self.d;
+        let src = self.s.folded.ptr + ((n - m) * d.h * 4) as u64;
+        let dst = r.stage.ptr + (slot_idx * r.stride_bytes) as u64;
+        go!(self.c, self.q.df_tap, (blocks(m * d.h), 1), 256;
+            src, dst, m as i32, d.h as i32, r.tw_local as i32, slot as i32);
+        Ok(())
+    }
+
+    /// Gather upstream cards' tapped f16 channels over NVLink/Peer into `f.taps` on the last card before `flash_keep`.
+    pub(super) fn flash_recv_taps(&self, f: &Flash, rx: &[TapRecv], n: usize, slot_idx: usize, wait_done_ev: bool) -> Res<()> {
+        if rx.is_empty() {
+            return Ok(());
+        }
+        let m = Flash::kept(n);
+        let c = self.c;
+        let h = self.d.h;
+        for r in rx {
+            if wait_done_ev {
+                unsafe { cs::cuStreamWaitEvent(c.stream, r.done_ev, 0) }.result().map_err(derr)?;
+            }
+            let bytes = m * r.tw_local * 2;
+            let src = r.src_ptr + (slot_idx * r.src_stride_bytes) as u64;
+            unsafe { cs::cuMemcpyPeerAsync(r.dst.ptr, c.cuctx, src, r.src_ctx, bytes, c.stream) }.result().map_err(derr)?;
+            go!(c, self.q.df_tap_scatter, (blocks(m * r.tw_local), 1), 256;
+                r.dst.ptr, f.taps.ptr, r.slots_dev.ptr, m as i32, h as i32, r.k_local as i32, f.tw as i32);
+            if wait_done_ev {
+                unsafe { cs::cuEventRecord(r.ack_ev, c.stream) }.result().map_err(derr)?;
+                r.ack_armed.store(true, Ordering::Release);
+            }
+        }
         Ok(())
     }
 

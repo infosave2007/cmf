@@ -8,7 +8,7 @@
 //! that worked when the new ones do not. A server nobody restarts from the
 //! page stays the one process it was.
 
-use cortiq_server::settings::{Answers, Choices, Engine, Host, Plan};
+use cortiq_server::settings::{Answers, CardChoice, Choices, Engine, Host, Plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -43,6 +43,7 @@ fn given() -> Engine {
         context: var("CMF_MAX_SEQ").and_then(|v| v.parse().ok()),
         device: var("CMF_GPU").map(|v| if v == "off" { "0".into() } else { v }),
         memory_mb: var("CMF_GPU_VRAM_MB").and_then(|v| v.parse().ok()),
+        cards: var("CMF_CUDA_DEVICES"),
         drafts: drafts.map(str::to_string),
         slots: var("CMF_SERVE_SLOTS").and_then(|v| v.parse().ok()),
         threads: var("CMF_THREADS").and_then(|v| v.parse().ok()),
@@ -66,6 +67,7 @@ fn environment(e: &Engine) -> Vec<(&'static str, Option<String>)> {
         ("CMF_MAX_SEQ", text(e.context)),
         ("CMF_GPU", e.device.clone()),
         ("CMF_GPU_VRAM_MB", e.memory_mb.map(|n| n.to_string())),
+        ("CMF_CUDA_DEVICES", e.cards.clone()),
         ("CMF_MTP", mtp.clone()),
         ("CMF_QWEN_MTP", mtp),
         ("CMF_DFLASH", flash),
@@ -82,6 +84,7 @@ fn over(a: Engine, b: Engine) -> Engine {
         context: a.context.or(b.context),
         device: a.device.or(b.device),
         memory_mb: a.memory_mb.or(b.memory_mb),
+        cards: a.cards.or(b.cards),
         drafts: a.drafts.or(b.drafts),
         slots: a.slots.or(b.slots),
         threads: a.threads.or(b.threads),
@@ -390,8 +393,17 @@ pub fn choices(model: &cortiq_core::CmfModel, pipe: &cortiq_engine::Pipeline, no
     };
     // Apple's Metal path shares the computer's memory and keeps no count.
     let metal = cortiq_engine::gpu::backend_name() == "metal";
+    let cards: Vec<CardChoice> = if cfg!(feature = "cuda") {
+        cortiq_engine::gpu::cuda_card_choices()
+            .into_iter()
+            .map(|(index, name, memory_total_mb)| CardChoice { index, name, memory_total_mb })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Choices {
         device: with(device, &now.device),
+        cards,
         drafts: with(drafts, &now.drafts),
         attention: with(attention, &now.attention),
         skill: model.header.skills.iter().map(|s| s.id.clone()).collect(),

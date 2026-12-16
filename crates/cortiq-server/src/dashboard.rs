@@ -72,7 +72,7 @@ async fn overview(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
         "connection": i.connection(&state),
         "capabilities": crate::capabilities(&state),
         "slots": {"total": state.slots.n_slots(), "busy": state.slots.busy()},
-        "device": crate::device(&status),
+        "device": crate::device(&state, &status),
         "performance": status.performance,
         "active_task": status.active_task,
         "monitor": {"running": state.monitor.running()},

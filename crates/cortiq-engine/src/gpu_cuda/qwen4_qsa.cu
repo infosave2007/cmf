@@ -279,6 +279,13 @@ extern "C" __global__ void __launch_bounds__(256) q4_qsa_uatt(
     }
 }
 
+#else
+// Before Ampere there is no such tensor-core form: the dense pass stays.
+extern "C" __global__ void q4_qsa_half() {}
+extern "C" __global__ void q4_qsa_uni() {}
+extern "C" __global__ void q4_qsa_uatt() {}
+#endif
+
 // Fused small-window QSA decode (n <= 8, groups <= 8, hd <= 256, hd % 32 == 0, kv % 4 == 0).
 // Grid (n * kvh, ks), 256 threads (8 warps, warp g handles query head g < groups).
 extern "C" __global__ void q4_qsa_dec_part(const float* __restrict__ qq, const float* __restrict__ keys,
@@ -490,13 +497,3 @@ extern "C" __global__ void q4_qsa_dec_part_g(const float* __restrict__ qq, const
         if (d1 < hd) ((float4*)(op + 128))[lane] = o1;
     }
 }
-
-#else
-// Before Ampere there is no such tensor-core form: the dense pass stays.
-extern "C" __global__ void q4_qsa_half() {}
-extern "C" __global__ void q4_qsa_uni() {}
-extern "C" __global__ void q4_qsa_uatt() {}
-extern "C" __global__ void q4_qsa_dec_part() {}
-extern "C" __global__ void q4_qsa_dec_part_g() {}
-extern "C" __global__ void q4_qsa_dec_sum() {}
-#endif
