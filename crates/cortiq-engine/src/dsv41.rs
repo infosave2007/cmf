@@ -3789,22 +3789,42 @@ mod card {
             match *seen {
                 0 => {}
                 1 => *slot = ms,
-                _ => *slot += 0.15 * (ms.min(*slot * 4.0) - *slot),
+                _ => {
+                    // Recover quickly from early cold-disk spikes while damping new outliers.
+                    let clamped = ms.min(*slot * 2.5);
+                    let alpha = if clamped < *slot { 0.30 } else { 0.15 };
+                    *slot += alpha * (clamped - *slot);
+                }
             }
             *seen = (*seen + 1).min(2);
         }
 
         fn ran(&mut self, rows: usize, ms: f32) {
-            Self::timed(&mut self.call[rows.min(8)], &mut self.seen[rows.min(8)], ms);
+            let idx = rows.min(8);
+            let adj = if rows > 1 && self.seen[idx] == 1 && self.seen[1] >= 2 {
+                ms.min(self.call[1] * (rows as f32) * 1.5)
+            } else {
+                ms
+            };
+            Self::timed(&mut self.call[idx], &mut self.seen[idx], adj);
         }
 
         /// A call of `n` rows: its own time, or the nearest timed one's.
         fn price(&self, n: usize) -> f32 {
             let rel = |n: usize| 1.0 + 0.13 * (n as f32 - 1.0);
-            match (1..9usize).filter(|&j| self.seen[j] >= 2).min_by_key(|&j| j.abs_diff(n)) {
-                Some(j) => self.call[j] * rel(n) / rel(j),
-                None => rel(n),
-            }
+            let idx = n.min(8);
+            let est = if self.seen[idx] >= 2 {
+                self.call[idx]
+            } else {
+                match (1..9usize).filter(|&j| self.seen[j] >= 2).min_by_key(|&j| j.abs_diff(n)) {
+                    Some(j) => self.call[j] * rel(n) / rel(j),
+                    None => rel(n),
+                }
+            };
+            // Never price `n` rows higher than an actually-timed larger batch.
+            (idx + 1..9usize)
+                .filter(|&k| self.seen[k] >= 2)
+                .fold(est, |acc, k| acc.min(self.call[k]))
         }
 
         /// Whether the next token's call is worth a round of drafts.

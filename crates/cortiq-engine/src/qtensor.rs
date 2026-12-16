@@ -8320,6 +8320,348 @@ unsafe fn q4tp_row_float_avx2(nib: &[u8], r: usize, gpr: usize, x: &[f32], scale
     }
 }
 
+/// The prompt and decode host paths must use the same device gate. The
+/// single-row reference stays available for A/B via CMF_DSV41_HOST_AVX2=0.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn q4tp_host_groups_enabled(cols: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cols != 0 && cols % (8 * GROUP_SIZE) == 0 && *ON.get_or_init(|| {
+        avx2_enabled() && std::env::var("CMF_DSV41_HOST_AVX2").map(|v| v != "0").unwrap_or(true)
+    })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn q4tp_host_groups_enabled(_cols: usize) -> bool {
+    false
+}
+
+/// The exact host path computes eight adjacent groups at once. Transpose
+/// the activations once per input, not once per weight row. A 256-bit load
+/// spans two groups, so a lane-local transpose of four loads puts the even
+/// groups in the low half and the odd ones in the high half.
+#[cfg(target_arch = "x86_64")]
+fn q4tp_float_groups_input(x: &[f32]) -> Vec<f32> {
+    debug_assert_eq!(x.len() % (8 * GROUP_SIZE), 0);
+    let mut packed = Vec::with_capacity(x.len());
+    for block in x.chunks_exact(8 * GROUP_SIZE) {
+        for k in 0..GROUP_SIZE {
+            for g in [0, 2, 4, 6, 1, 3, 5, 7] {
+                packed.push(block[g * GROUP_SIZE + k]);
+            }
+        }
+    }
+    packed
+}
+
+/// Keep the scalar sequence of 16 pair sums *within* each group, but run
+/// that dependency chain across eight groups in parallel. Only the final
+/// sum of scaled groups is serial. No FMA, activation quantization or weight repacking.
+///
+/// # Safety
+/// AVX2; a complete q4tp row, a multiple of eight groups, and its scales.
+/// `xp` is the result of `q4tp_float_groups_input` for this input.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn q4tp_row_float_groups_avx2(
+    nib: &[u8],
+    r: usize,
+    gpr: usize,
+    xp: &[f32],
+    scales: &[f32],
+) -> f32 {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(gpr % 8, 0);
+    debug_assert!(nib.len() >= (r + 1) * gpr * Q4TP_NIB);
+    debug_assert!(xp.len() >= gpr * GROUP_SIZE && scales.len() >= gpr);
+    let mut acc = 0.0f32;
+    // SAFETY: each iteration reads 8 complete 16-byte groups, 8 scales
+    // and 32 vectors of 8 activations. No load requires alignment.
+    unsafe {
+        for gi in (0..gpr).step_by(8) {
+            let w = nib.as_ptr().add((r * gpr + gi) * Q4TP_NIB);
+            let a = _mm256_loadu_si256(w.cast());
+            let b = _mm256_loadu_si256(w.add(32).cast());
+            let c = _mm256_loadu_si256(w.add(64).cast());
+            let d = _mm256_loadu_si256(w.add(96).cast());
+            let ab0 = _mm256_unpacklo_epi32(a, b);
+            let ab1 = _mm256_unpackhi_epi32(a, b);
+            let cd0 = _mm256_unpacklo_epi32(c, d);
+            let cd1 = _mm256_unpackhi_epi32(c, d);
+            let words = [
+                _mm256_unpacklo_epi64(ab0, cd0),
+                _mm256_unpackhi_epi64(ab0, cd0),
+                _mm256_unpacklo_epi64(ab1, cd1),
+                _mm256_unpackhi_epi64(ab1, cd1),
+            ];
+            let mut ga = _mm256_setzero_ps();
+            for (k, word) in words.into_iter().enumerate() {
+                let x = xp.as_ptr().add(gi * GROUP_SIZE + k * 64);
+                // Toggle each sign bit to map 0..15 to -8..7, then
+                // sign-extend each nibble at a fixed shift.
+                let signed = _mm256_xor_si256(word, _mm256_set1_epi8(0x88u8 as i8));
+                macro_rules! pair {
+                    ($i:literal) => {{
+                        let lo = _mm256_srai_epi32::<28>(_mm256_slli_epi32::<{28 - 8 * $i}>(signed));
+                        let hi = _mm256_srai_epi32::<28>(_mm256_slli_epi32::<{24 - 8 * $i}>(signed));
+                        let u = _mm256_mul_ps(_mm256_cvtepi32_ps(lo), _mm256_loadu_ps(x.add(16 * $i)));
+                        let v = _mm256_mul_ps(_mm256_cvtepi32_ps(hi), _mm256_loadu_ps(x.add(16 * $i + 8)));
+                        ga = _mm256_add_ps(ga, _mm256_add_ps(u, v));
+                    }};
+                }
+                pair!(0);
+                pair!(1);
+                pair!(2);
+                pair!(3);
+            }
+            let ordered = _mm256_permutevar8x32_ps(ga, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            let scaled = _mm256_mul_ps(ordered, _mm256_loadu_ps(scales.as_ptr().add(gi)));
+            let mut terms = [0.0; 8];
+            _mm256_storeu_ps(terms.as_mut_ptr(), scaled);
+            for t in terms {
+                acc += t;
+            }
+        }
+    }
+    acc
+}
+
+/// Whether the AVX2+FMA FP32 multi-accumulator host kernel is active.
+/// Disable via `CMF_DSV41_HOST_FMA=0` for clean A/B comparisons.
+#[cfg(target_arch = "x86_64")]
+fn q4tp_host_fma_enabled(cols: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    q4tp_host_groups_enabled(cols)
+        && *ON.get_or_init(|| {
+            std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma")
+                && std::env::var("CMF_DSV41_HOST_FMA").as_deref() != Ok("0")
+        })
+}
+
+/// Share q4tp weight unpacking and scales across B packed inputs. FMA
+/// accumulates even and odd products separately; the ordered variant must
+/// instead round both products and sum each pair before adding it to ga.
+/// The arithmetic choice is compile-time, not a branch in the dot loop.
+///
+/// # Safety
+/// Caller must ensure `avx2` + `fma`, `gpr % 8 == 0`, valid `nib` row `r`, valid `scales[..gpr]`,
+/// and `B` packed inputs of length >= `gpr * GROUP_SIZE`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q4tp_rows_float_multi_avx2<const B: usize, const FMA: bool>(
+    nib: &[u8],
+    r: usize,
+    gpr: usize,
+    xps: [&[f32]; B],
+    scales: &[f32],
+    out: &mut [f32; B],
+) {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(gpr % 8, 0);
+    debug_assert!(nib.len() >= (r + 1) * gpr * Q4TP_NIB);
+    debug_assert!(scales.len() >= gpr);
+    let mut acc = [0.0f32; B];
+    unsafe {
+        let base_w = nib.as_ptr().add(r * gpr * Q4TP_NIB);
+        for gi in (0..gpr).step_by(8) {
+            let w = base_w.add(gi * Q4TP_NIB);
+            if gi + 16 < gpr {
+                _mm_prefetch::<_MM_HINT_T0>(w.add(256).cast());
+                _mm_prefetch::<_MM_HINT_T0>(w.add(320).cast());
+            }
+            let a = _mm256_loadu_si256(w.cast());
+            let b = _mm256_loadu_si256(w.add(32).cast());
+            let c = _mm256_loadu_si256(w.add(64).cast());
+            let d = _mm256_loadu_si256(w.add(96).cast());
+            let ab0 = _mm256_unpacklo_epi32(a, b);
+            let ab1 = _mm256_unpackhi_epi32(a, b);
+            let cd0 = _mm256_unpacklo_epi32(c, d);
+            let cd1 = _mm256_unpackhi_epi32(c, d);
+            let words = [
+                _mm256_unpacklo_epi64(ab0, cd0),
+                _mm256_unpackhi_epi64(ab0, cd0),
+                _mm256_unpacklo_epi64(ab1, cd1),
+                _mm256_unpackhi_epi64(ab1, cd1),
+            ];
+            let xor88 = _mm256_set1_epi8(0x88u8 as i8);
+            let mut ga = [_mm256_setzero_ps(); B];
+            let mut gb = [_mm256_setzero_ps(); B];
+            for (k, word) in words.into_iter().enumerate() {
+                let xoff = gi * GROUP_SIZE + k * 64;
+                let signed = _mm256_xor_si256(word, xor88);
+                macro_rules! pair_b {
+                    ($i:literal) => {{
+                        let fl = _mm256_cvtepi32_ps(_mm256_srai_epi32::<28>(_mm256_slli_epi32::<{28 - 8 * $i}>(signed)));
+                        let fh = _mm256_cvtepi32_ps(_mm256_srai_epi32::<28>(_mm256_slli_epi32::<{24 - 8 * $i}>(signed)));
+                        for bi in 0..B {
+                            let x = xps[bi].as_ptr().add(xoff + 16 * $i);
+                            if FMA {
+                                ga[bi] = _mm256_fmadd_ps(fl, _mm256_loadu_ps(x), ga[bi]);
+                                gb[bi] = _mm256_fmadd_ps(fh, _mm256_loadu_ps(x.add(8)), gb[bi]);
+                            } else {
+                                let lo = _mm256_mul_ps(fl, _mm256_loadu_ps(x));
+                                let hi = _mm256_mul_ps(fh, _mm256_loadu_ps(x.add(8)));
+                                ga[bi] = _mm256_add_ps(ga[bi], _mm256_add_ps(lo, hi));
+                            }
+                        }
+                    }};
+                }
+                pair_b!(0);
+                pair_b!(1);
+                pair_b!(2);
+                pair_b!(3);
+            }
+            let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            let scv = _mm256_loadu_ps(scales.as_ptr().add(gi));
+            for bi in 0..B {
+                let sum = if FMA { _mm256_add_ps(ga[bi], gb[bi]) } else { ga[bi] };
+                let ordered = _mm256_permutevar8x32_ps(sum, perm);
+                let scaled = _mm256_mul_ps(ordered, scv);
+                let mut terms = [0.0f32; 8];
+                _mm256_storeu_ps(terms.as_mut_ptr(), scaled);
+                for t in terms {
+                    acc[bi] += t;
+                }
+            }
+        }
+    }
+    *out = acc;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn q4tp_host_float_chunk<const B: usize, const FMA: bool>(
+    v: &Q4tpView<'_>,
+    start: usize,
+    end: usize,
+    xps: [&[f32]; B],
+    cols: usize,
+    rows: usize,
+    out_off: usize,
+    out: SendMut,
+) {
+    let gpr = cols / GROUP_SIZE;
+    with_krow(4 * gpr, |sc| {
+        for r in (start..end).step_by(4) {
+            let n = (end - r).min(4);
+            let ids = [r, r + 1, r + 2, r + 3];
+            unsafe {
+                q4tp_scales_lanes(&[v; 4][..n], &ids[..n], gpr, sc);
+                for i in 0..n {
+                    let mut vals = [0.0f32; B];
+                    q4tp_rows_float_multi_avx2::<B, FMA>(
+                        v.nib,
+                        r + i,
+                        gpr,
+                        xps,
+                        &sc[i * gpr..(i + 1) * gpr],
+                        &mut vals,
+                    );
+                    for bi in 0..B {
+                        *out.at((out_off + bi) * rows + r + i) = vals[bi];
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Up to five ordered inputs (a short DSpark verify) or six FMA inputs
+/// share a pass over the weights. Keep the original ordered single-row path.
+///
+/// # Safety
+/// Same invariants as `q4tp_rows_float_multi_avx2`. The worker owns the
+/// range start..end in each output row of stride rows.
+#[cfg(target_arch = "x86_64")]
+unsafe fn q4tp_host_float_multi_dispatch<const FMA: bool>(
+    v: &Q4tpView<'_>,
+    start: usize,
+    end: usize,
+    xps: &[&[f32]],
+    cols: usize,
+    rows: usize,
+    out: SendMut,
+) {
+    let mut at = 0usize;
+    while at < xps.len() {
+        let left = (xps.len() - at).min(if FMA { 6 } else { 5 });
+        // SAFETY: q4tp_host_groups_enabled checks AVX2 + FMA capability
+        // and block alignment. Callers validated all input/output extents.
+        unsafe {
+            match left {
+                1 if !FMA => {
+                    let dst = SendMut(out.at(at * rows));
+                    q4tp_host_float_groups(v, start, end, xps[at], cols, rows, dst);
+                    at += 1;
+                }
+                1 => {
+                    q4tp_host_float_chunk::<1, FMA>(v, start, end, [xps[at]], cols, rows, at, out);
+                    at += 1;
+                }
+                2 => {
+                    q4tp_host_float_chunk::<2, FMA>(v, start, end, [xps[at], xps[at + 1]], cols, rows, at, out);
+                    at += 2;
+                }
+                3 => {
+                    q4tp_host_float_chunk::<3, FMA>(v, start, end, [xps[at], xps[at + 1], xps[at + 2]], cols, rows, at, out);
+                    at += 3;
+                }
+                4 => {
+                    q4tp_host_float_chunk::<4, FMA>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3]], cols, rows, at, out);
+                    at += 4;
+                }
+                5 => {
+                    q4tp_host_float_chunk::<5, FMA>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3], xps[at + 4]], cols, rows, at, out);
+                    at += 5;
+                }
+                _ => {
+                    q4tp_host_float_chunk::<6, FMA>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3], xps[at + 4], xps[at + 5]], cols, rows, at, out);
+                    at += 6;
+                }
+            }
+        }
+    }
+}
+
+/// # Safety
+/// AVX2 and complete q4tp rows. Each input in `xp` holds `cols` floats in
+/// whole eight-group blocks. The worker owns `out[bi*rows + start..bi*rows
+/// + end]` for every input bi.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn q4tp_host_float_groups(
+    v: &Q4tpView<'_>,
+    start: usize,
+    end: usize,
+    xp: &[f32],
+    cols: usize,
+    rows: usize,
+    out: SendMut,
+) {
+    debug_assert_eq!(xp.len() % cols, 0);
+    debug_assert!(end <= rows);
+    let gpr = cols / GROUP_SIZE;
+    with_krow(4 * gpr, |sc| {
+        for r in (start..end).step_by(4) {
+            let n = (end - r).min(4);
+            let ids = [r, r + 1, r + 2, r + 3];
+            // SAFETY: the four-row ladder also handles a short final chunk.
+            // Share scales across inputs; reuse each packed activation for
+            // the four rows before advancing to the next prompt token.
+            unsafe {
+                q4tp_scales_lanes(&[v; 4][..n], &ids[..n], gpr, sc);
+                for (bi, x) in xp.chunks_exact(cols).enumerate() {
+                    for i in 0..n {
+                        *out.at(bi * rows + r + i) = q4tp_row_float_groups_avx2(
+                            v.nib, r + i, gpr, x, &sc[i * gpr..(i + 1) * gpr],
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Single weight of a q4tp tensor — the a8w8 outlier path, which restores
 /// activation outliers at full precision after the int8 pass.
 #[inline]
@@ -8401,6 +8743,381 @@ fn q4tp_matvec(
         })
     };
     dispatch_rows(pool, rows, &run);
+}
+
+/// Rows of a q4tp or q2tp payload held outside a `QTensor` (`bytes`: the
+/// tensor's bytes as the file holds them, no prism, row scale or column
+/// field) times `x`, on the host: the row kernels a mapped tensor's `matvec`
+/// runs, the int8 activations where they are on, or with `exact` the float
+/// rows (q4tp). The CUDA backend's experts in host memory, computed beside
+/// the card. False: another codec, or a payload shorter than the shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tiledp_rows_host(
+    dtype: TensorDtype,
+    bytes: &[u8],
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+    pool: Option<&Pool>,
+    exact: bool,
+) -> bool {
+    if cols % GROUP_SIZE != 0 || x.len() < cols || out.len() < rows {
+        return false;
+    }
+    let (x, out) = (&x[..cols], &mut out[..rows]);
+    match dtype {
+        TensorDtype::Q4TiledP => {
+            let (_, codes, stride) = cortiq_core::quant::q4tp_sections(rows, cols);
+            if bytes.len() < codes + rows * stride {
+                return false;
+            }
+            if !exact {
+                q4tp_matvec(bytes, x, rows, cols, out, pool);
+                return true;
+            }
+            let gpr = cols / GROUP_SIZE;
+            let v = Q4tpView::new(bytes, rows, cols);
+            let out_addr = SendMut(out.as_mut_ptr());
+            #[cfg(target_arch = "x86_64")]
+            if q4tp_host_fma_enabled(cols) {
+                let xp = q4tp_float_groups_input(x);
+                let run = |start: usize, end: usize| {
+                    // SAFETY: `q4tp_host_fma_enabled` verified AVX2 + FMA and 8-group alignment.
+                    unsafe { q4tp_host_float_multi_dispatch::<true>(&v, start, end, &[&xp[..]], cols, rows, out_addr) };
+                };
+                dispatch_rows(pool, rows, &run);
+                return true;
+            }
+            let run = |start: usize, end: usize| {
+                with_krow(gpr, |sc| {
+                    for r in start..end {
+                        v.scales_into(r, gpr, sc);
+                        // SAFETY: disjoint row ranges per worker.
+                        unsafe { *out_addr.at(r) = q4tp_row_exact(v.nib, r, gpr, x, sc) };
+                    }
+                })
+            };
+            dispatch_rows(pool, rows, &run);
+            true
+        }
+        TensorDtype::Q2TiledP => {
+            let (_, codes, stride) = cortiq_core::quant::q2tp_sections(rows, cols);
+            if bytes.len() < codes + rows * stride {
+                return false;
+            }
+            q2tp_matvec(bytes, x, rows, cols, out, pool);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One payload of `tiledp_rows_host_many`: a q4tp or q2tp payload's `rows`
+/// against input `x` (an index into the call's inputs), into `out`.
+pub(crate) struct HostRows<'a> {
+    pub dtype: TensorDtype,
+    pub bytes: &'a [u8],
+    pub rows: usize,
+    pub x: usize,
+    pub out: &'a mut [f32],
+}
+
+/// Several q4tp / q2tp payloads' rows, each against one of `xs` (all `cols`
+/// wide), in one dispatch of the pool: a decode row's host experts, every
+/// gate and up of a layer at once, then every down. The kernels of
+/// `tiledp_rows_host`, row for row the same sums: with `exact` the float rows
+/// (q4tp), else the int8 ones, an input quantized once however many payloads
+/// take it. False, nothing written: int8 rows off, or a codec or shape
+/// outside them.
+pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], cols: usize, pool: Option<&Pool>, exact: bool) -> bool {
+    if cols % GROUP_SIZE != 0 || xs.iter().any(|x| x.len() < cols) {
+        return false;
+    }
+    if exact {
+        let gpr = cols / GROUP_SIZE;
+        let mut views = Vec::with_capacity(sets.len());
+        for s in sets.iter() {
+            let (_, codes, stride) = cortiq_core::quant::q4tp_sections(s.rows, cols);
+            if s.dtype != TensorDtype::Q4TiledP || s.out.len() < s.rows || s.x >= xs.len() || s.bytes.len() < codes + s.rows * stride {
+                return false;
+            }
+            views.push(Q4tpView::new(s.bytes, s.rows, cols));
+        }
+        let mut first = vec![0usize; sets.len() + 1];
+        for (i, s) in sets.iter().enumerate() {
+            first[i + 1] = first[i] + s.rows;
+        }
+        let xi: Vec<usize> = sets.iter().map(|s| s.x).collect();
+        let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
+        #[cfg(target_arch = "x86_64")]
+        let packed = q4tp_host_groups_enabled(cols)
+            .then(|| xs.iter().map(|x| q4tp_float_groups_input(&x[..cols])).collect::<Vec<_>>());
+        #[cfg(target_arch = "x86_64")]
+        let use_fma = q4tp_host_fma_enabled(cols);
+        let (views, first, xi, outs) = (&views, &first, &xi, &outs);
+        let run = move |start: usize, end: usize| {
+            let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
+            while i + 1 < first.len() && first[i] < end {
+                let (a, b) = (start.max(first[i]) - first[i], end.min(first[i + 1]) - first[i]);
+                let (v, x, out) = (&views[i], &xs[xi[i]][..cols], outs[i]);
+                #[cfg(target_arch = "x86_64")]
+                if let Some(inputs) = &packed {
+                    // SAFETY: input packing checked AVX2 and whole blocks;
+                    // this worker owns just the validated rows a..b.
+                    let rows = first[i + 1] - first[i];
+                    if use_fma {
+                        unsafe { q4tp_host_float_multi_dispatch::<true>(v, a, b, &[&inputs[xi[i]][..]], cols, rows, out) };
+                    } else {
+                        unsafe { q4tp_host_float_groups(v, a, b, &inputs[xi[i]], cols, rows, out) };
+                    }
+                    i += 1;
+                    continue;
+                }
+                with_krow(gpr, |sc| {
+                    for r in a..b {
+                        v.scales_into(r, gpr, sc);
+                        // SAFETY: disjoint rows per worker, inside the payload's `out`
+                        unsafe { *out.at(r) = q4tp_row_exact(v.nib, r, gpr, x, sc) };
+                    }
+                });
+                i += 1;
+            }
+        };
+        dispatch_rows(pool, first[sets.len()], &run);
+        return true;
+    }
+    if !a8w8_enabled() {
+        return false;
+    }
+    let gpr = cols / GROUP_SIZE;
+    let mut views = Vec::with_capacity(sets.len());
+    for s in sets.iter() {
+        if s.out.len() < s.rows || s.x >= xs.len() {
+            return false;
+        }
+        let (q2, (_, codes, stride)) = match s.dtype {
+            TensorDtype::Q4TiledP => (false, cortiq_core::quant::q4tp_sections(s.rows, cols)),
+            TensorDtype::Q2TiledP => (true, cortiq_core::quant::q2tp_sections(s.rows, cols)),
+            _ => return false,
+        };
+        if s.bytes.len() < codes + s.rows * stride {
+            return false;
+        }
+        views.push((if q2 { Q4tpView::new_q2(s.bytes, s.rows, cols) } else { Q4tpView::new(s.bytes, s.rows, cols) }, q2));
+    }
+    let acts: Vec<SplitAct> = xs.iter().map(|x| split_act(&x[..cols])).collect();
+    let q2acts: Vec<Option<Q2Act<'_>>> = acts.iter().enumerate().map(|(i, a)| sets.iter().any(|s| s.x == i && s.dtype == TensorDtype::Q2TiledP).then(|| Q2Act::new(&a.xq, gpr))).collect();
+    let mut first = vec![0usize; sets.len() + 1];
+    for (i, s) in sets.iter().enumerate() {
+        first[i + 1] = first[i] + s.rows;
+    }
+    let xi: Vec<usize> = sets.iter().map(|s| s.x).collect();
+    let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
+    #[cfg(target_arch = "x86_64")]
+    let lanes = q4tp_lanes();
+    let (views, acts, q2acts, first, xi, outs) = (&views, &acts, &q2acts, &first, &xi, &outs);
+    let run = move |start: usize, end: usize| {
+        // the payloads whose rows meet [start, end), each its share
+        let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
+        while i + 1 < first.len() && first[i] < end {
+            let (a, b) = (start.max(first[i]) - first[i], end.min(first[i + 1]) - first[i]);
+            let ((v, q2), act, out) = (&views[i], &acts[xi[i]], outs[i]);
+            i += 1;
+            if a >= b {
+                continue;
+            }
+            if *q2 {
+                let Some(q2a) = q2acts[xi[i - 1]].as_ref() else { continue };
+                with_krow(gpr, |sc| {
+                    for r in a..b {
+                        v.scales_into(r, gpr, sc);
+                        let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, q2a, sc) * act.sx;
+                        for &(j, xv) in &act.outliers {
+                            let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
+                            acc += w * s * xv;
+                        }
+                        // SAFETY: disjoint rows per worker, inside the payload's `out`
+                        unsafe { *out.at(r) = acc };
+                    }
+                });
+                continue;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if lanes > 1 && act.xg8.len() == gpr {
+                with_krow(gpr * lanes, |sc| {
+                    // SAFETY: a8w8 implies AVX2; disjoint row ranges
+                    unsafe {
+                        match lanes {
+                            2 => q4tp_matvec_lanes::<2>(v, a, b, gpr, &act.xq, &act.xg8, act.sx, &act.outliers, sc, out),
+                            8 => q4tp_matvec_lanes::<8>(v, a, b, gpr, &act.xq, &act.xg8, act.sx, &act.outliers, sc, out),
+                            _ => q4tp_matvec_lanes::<4>(v, a, b, gpr, &act.xq, &act.xg8, act.sx, &act.outliers, sc, out),
+                        }
+                    }
+                });
+                continue;
+            }
+            with_krow(gpr, |sc| {
+                for r in a..b {
+                    v.scales_into(r, gpr, sc);
+                    let mut acc = dot_q4tp_row_i8(v.nib, r, gpr, act, sc) * act.sx;
+                    for &(j, xv) in &act.outliers {
+                        let (w, s) = q4tp_outlier(v.nib, r, gpr, j, sc);
+                        acc += w * s * xv;
+                    }
+                    // SAFETY: disjoint rows per worker, inside the payload's `out`
+                    unsafe { *out.at(r) = acc };
+                }
+            });
+        }
+    };
+    dispatch_rows(pool, first[sets.len()], &run);
+    true
+}
+
+/// Multi-row payload for `tiledp_matmat_host_many`: a q4tp payload's `rows`
+/// against one or more inputs (`xs[i]` for `i in x_offs`), into `out`
+/// (`[x_offs.len()][rows]`).
+pub(crate) struct HostBatch<'a> {
+    pub dtype: TensorDtype,
+    pub bytes: &'a [u8],
+    pub rows: usize,
+    pub x_offs: &'a [usize],
+    pub out: &'a mut [f32],
+}
+
+/// Batched multi-row host GEMM for several exact q4tp experts in a single pool
+/// dispatch. Every expert's weights are streamed once across its `x_offs`
+/// inputs, cutting DDR4 traffic by `B` during draft verification.
+pub(crate) fn tiledp_matmat_host_many(
+    sets: &mut [HostBatch<'_>],
+    xs: &[&[f32]],
+    cols: usize,
+    pool: Option<&Pool>,
+    exact: bool,
+) -> bool {
+    if !exact || !float_activations_active() || cols % GROUP_SIZE != 0 || xs.iter().any(|x| x.len() < cols) {
+        return false;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (sets, pool);
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !q4tp_host_groups_enabled(cols) {
+            return false;
+        }
+        let mut views = Vec::with_capacity(sets.len());
+        for s in sets.iter() {
+            if s.x_offs.is_empty() || s.x_offs.iter().any(|&xi| xi >= xs.len()) || s.out.len() < s.x_offs.len() * s.rows {
+                return false;
+            }
+            let (_, codes, stride) = cortiq_core::quant::q4tp_sections(s.rows, cols);
+            if s.dtype != TensorDtype::Q4TiledP || s.bytes.len() < codes + s.rows * stride {
+                return false;
+            }
+            views.push(Q4tpView::new(s.bytes, s.rows, cols));
+        }
+        if sets.is_empty() {
+            return true;
+        }
+        let packed: Vec<Vec<f32>> = xs.iter().map(|x| q4tp_float_groups_input(&x[..cols])).collect();
+        let mut first = vec![0usize; sets.len() + 1];
+        for (i, s) in sets.iter().enumerate() {
+            first[i + 1] = first[i] + s.rows;
+        }
+        // Build each expert's input list once, not on every pool grain.
+        let inputs: Vec<Vec<&[f32]>> = sets.iter()
+            .map(|s| s.x_offs.iter().map(|&xi| packed[xi].as_slice()).collect())
+            .collect();
+        let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
+        let use_fma = q4tp_host_fma_enabled(cols);
+        let run = |start: usize, end: usize| {
+            let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
+            while i + 1 < first.len() && first[i] < end {
+                let (a, b) = (start.max(first[i]) - first[i], end.min(first[i + 1]) - first[i]);
+                let rows = first[i + 1] - first[i];
+                let (v, xps, out) = (&views[i], &inputs[i], outs[i]);
+                // SAFETY: validated full group blocks, payloads and outputs;
+                // each worker owns a..b for every token in this expert.
+                unsafe {
+                    if use_fma {
+                        q4tp_host_float_multi_dispatch::<true>(v, a, b, xps, cols, rows, out);
+                    } else {
+                        q4tp_host_float_multi_dispatch::<false>(v, a, b, xps, cols, rows, out);
+                    }
+                }
+                i += 1;
+            }
+        };
+        dispatch_rows(pool, first[sets.len()], &run);
+        true
+    }
+}
+
+/// `b` rows of activations (`xs`, `b * cols`) through a q4tp or q2tp payload
+/// held outside a `QTensor` into `out` (`b * rows`, a row's outputs together):
+/// the batched kernels a mapped tensor's `matmat` runs (int8 activations
+/// where they are on). The CUDA backend's host experts of a prompt call.
+/// False: another codec, or a payload shorter than the shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tiledp_matmat_host(
+    dtype: TensorDtype,
+    bytes: &[u8],
+    xs: &[f32],
+    b: usize,
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+    pool: Option<&Pool>,
+) -> bool {
+    if cols % GROUP_SIZE != 0 || xs.len() < b * cols || out.len() < b * rows {
+        return false;
+    }
+    let (xs, out) = (&xs[..b * cols], &mut out[..b * rows]);
+    match dtype {
+        TensorDtype::Q4TiledP => {
+            let (_, codes, stride) = cortiq_core::quant::q4tp_sections(rows, cols);
+            if bytes.len() < codes + rows * stride {
+                return false;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if float_activations_active() && q4tp_host_groups_enabled(cols) {
+                let v = Q4tpView::new(bytes, rows, cols);
+                // Every token ends at an eight-group boundary, so one
+                // transpose of the whole batch preserves its row layout.
+                let xp = q4tp_float_groups_input(xs);
+                let dst = SendMut(out.as_mut_ptr());
+                let xps: Vec<&[f32]> = xp.chunks_exact(cols).collect();
+                let use_fma = q4tp_host_fma_enabled(cols);
+                dispatch_rows(pool, rows, &|start, end| {
+                    // SAFETY: AVX2+FMA, group width and payload sizes checked;
+                    // the worker owns this row range for every input.
+                    unsafe {
+                        if use_fma {
+                            q4tp_host_float_multi_dispatch::<true>(&v, start, end, &xps, cols, rows, dst);
+                        } else {
+                            q4tp_host_float_multi_dispatch::<false>(&v, start, end, &xps, cols, rows, dst);
+                        }
+                    }
+                });
+                return true;
+            }
+            q4tp_matmat(bytes, xs, b, rows, cols, out, pool);
+            true
+        }
+        TensorDtype::Q2TiledP => {
+            let (_, codes, stride) = cortiq_core::quant::q2tp_sections(rows, cols);
+            if bytes.len() < codes + rows * stride {
+                return false;
+            }
+            q2tp_matmat(bytes, xs, b, rows, cols, out, pool);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Fused two-input q4tp matvec — the SwiGLU gate/up pair. Weights and the
@@ -18066,13 +18783,295 @@ mod tests {
         assert_eq!(active.load(Ordering::Acquire), 0);
     }
 
+    /// The host's prompt and draft verification use the same ordered float
+    /// sums as separate exact decode rows, including worker and group tails.
+    #[test]
+    fn tiledp_matmat_host_float_is_exact() {
+        let pool = Pool::with_spin(3, 4000);
+        let dt = TensorDtype::Q4TiledP;
+        for (rows, cols) in [(19, 5120), (17, 2304), (269, 256), (267, 288)] {
+            let bytes = synth_q4tp(rows, cols);
+            for b in [0, 1, 3, 8, 13] {
+                let xs: Vec<f32> = (0..b * cols)
+                    .map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 500.0)
+                    .collect();
+                let mut got = vec![f32::NAN; b * rows + 1];
+                assert!(float_activations_scope(|| {
+                    tiledp_matmat_host(dt, &bytes, &xs, b, rows, cols, &mut got, Some(&pool))
+                }));
+                assert!(got[b * rows].is_nan());
+                let mut one = vec![0.0; rows];
+                for (bi, x) in xs.chunks_exact(cols).enumerate() {
+                    assert!(tiledp_rows_host(dt, &bytes, x, rows, cols, &mut one, None, true));
+                    for (r, expected) in one.iter().enumerate() {
+                        assert_eq!(
+                            got[bi * rows + r].to_bits(),
+                            expected.to_bits(),
+                            "cols={cols} b={b} input={bi} row={r}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `tiledp_rows_host` on one DeepSeek-V4.1-Flash expert (gate and up
+    /// 2304x5120, down 5120x2304, q4tp): the float rows and the int8 ones
+    /// agree, and with `CMF_HOST_EXPERT_BENCH=<threads>` both are timed (64
+    /// experts' bytes, so the reads come from memory and not the cache).
+    #[test]
+    fn tiledp_rows_host_expert() {
+        let (dim, inter) = (5120usize, 2304usize);
+        let g = synth_q4tp(inter, dim);
+        let d = synth_q4tp(dim, inter);
+        let x: Vec<f32> = (0..dim).map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 500.0).collect();
+        let a: Vec<f32> = (0..inter).map(|i| ((i * 104729 % 997) as f32 - 498.0) / 400.0).collect();
+        let (mut e1, mut e2) = (vec![0f32; inter], vec![0f32; inter]);
+        assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &g, &x, inter, dim, &mut e1, None, true));
+        assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &g, &x, inter, dim, &mut e2, None, false));
+        let (num, den) = e1.iter().zip(&e2).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*p as f64).powi(2)));
+        let rms = (num / den.max(1e-30)).sqrt();
+        eprintln!("host expert: int8 rows off the float ones by {rms:.2e} (relative RMS)");
+        assert!(rms < 2e-2, "int8 rows off the float ones by {rms:.2e}");
+        assert!(!tiledp_rows_host(TensorDtype::Q4TiledP, &g[..g.len() / 2], &x, inter, dim, &mut e1, None, true));
+        // a prompt call's rows of the expert together: as each row alone
+        let b = 5;
+        let xs: Vec<f32> = (0..b * dim).map(|i| ((i * 6151 % 1013) as f32 - 506.0) / 450.0).collect();
+        let mut all = vec![0f32; b * inter];
+        assert!(tiledp_matmat_host(TensorDtype::Q4TiledP, &g, &xs, b, inter, dim, &mut all, None));
+        for r in 0..b {
+            let mut one = vec![0f32; inter];
+            assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &g, &xs[r * dim..(r + 1) * dim], inter, dim, &mut one, None, false));
+            let (num, den) = one.iter().zip(&all[r * inter..(r + 1) * inter]).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*p as f64).powi(2)));
+            let rms = (num / den.max(1e-30)).sqrt();
+            assert!(rms < 5e-3, "row {r} of a batch off its matvec by {rms:.2e}");
+        }
+        assert!(!tiledp_matmat_host(TensorDtype::Q4TiledP, &g[..g.len() / 2], &xs, b, inter, dim, &mut all, None));
+        // several payloads in one dispatch (q2tp gate/up, q4tp down, as the
+        // CUDA backend's cold tier holds them): each as it alone, bit for bit
+        let g2 = synth_q2tp(inter, dim);
+        let pool2 = Pool::with_spin(4, 400_000);
+        let mut solo = vec![vec![0f32; inter]; 3];
+        assert!(tiledp_rows_host(TensorDtype::Q2TiledP, &g2, &x, inter, dim, &mut solo[0], Some(&pool2), false));
+        assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &g, &x, inter, dim, &mut solo[1], Some(&pool2), false));
+        assert!(tiledp_rows_host(TensorDtype::Q2TiledP, &g2, &x, inter, dim, &mut solo[2], Some(&pool2), false));
+        let mut many = vec![vec![0f32; inter]; 3];
+        {
+            let mut it = many.iter_mut();
+            let (m0, m1, m2) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+            let mut sets = vec![
+                HostRows { dtype: TensorDtype::Q2TiledP, bytes: &g2, rows: inter, x: 0, out: m0 },
+                HostRows { dtype: TensorDtype::Q4TiledP, bytes: &g, rows: inter, x: 0, out: m1 },
+                HostRows { dtype: TensorDtype::Q2TiledP, bytes: &g2, rows: inter, x: 0, out: m2 },
+            ];
+            assert!(tiledp_rows_host_many(&mut sets, &[&x], dim, Some(&pool2), false) || !a8w8_enabled());
+        }
+        if a8w8_enabled() {
+            assert_eq!(solo, many, "a payload of a batch off its own call");
+            let mut dn1 = vec![0f32; dim];
+            assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &d, &a, dim, inter, &mut dn1, Some(&pool2), false));
+            let mut dn2 = vec![0f32; 2 * dim];
+            let (p, q) = dn2.split_at_mut(dim);
+            let a2: Vec<f32> = a.iter().map(|v| -v).collect();
+            let mut sets = vec![HostRows { dtype: TensorDtype::Q4TiledP, bytes: &d, rows: dim, x: 1, out: q }, HostRows { dtype: TensorDtype::Q4TiledP, bytes: &d, rows: dim, x: 0, out: p }];
+            assert!(tiledp_rows_host_many(&mut sets, &[&a, &a2], inter, Some(&pool2), false));
+            assert_eq!(dn1, dn2[..dim], "a down of a batch off its own call");
+        }
+        // the float rows: each payload of a batch as its own exact call, bit for bit
+        {
+            let (mut e1, mut e2) = (vec![0f32; inter], vec![0f32; dim]);
+            assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &g, &x, inter, dim, &mut e1, Some(&pool2), true));
+            assert!(tiledp_rows_host(TensorDtype::Q4TiledP, &d, &a, dim, inter, &mut e2, Some(&pool2), true));
+            let (mut f1, mut f2) = (vec![0f32; 2 * inter], vec![0f32; dim]);
+            let (p, q) = f1.split_at_mut(inter);
+            let mut sets = vec![HostRows { dtype: TensorDtype::Q4TiledP, bytes: &g, rows: inter, x: 0, out: p }, HostRows { dtype: TensorDtype::Q4TiledP, bytes: &g, rows: inter, x: 0, out: q }];
+            assert!(tiledp_rows_host_many(&mut sets, &[&x], dim, Some(&pool2), true));
+            assert_eq!(e1, f1[..inter], "an exact gate of a batch off its own call");
+            assert_eq!(e1, f1[inter..], "an exact up of a batch off its own call");
+            let mut sets = vec![HostRows { dtype: TensorDtype::Q4TiledP, bytes: &d, rows: dim, x: 0, out: &mut f2 }];
+            assert!(tiledp_rows_host_many(&mut sets, &[&a], inter, Some(&pool2), true));
+            assert_eq!(e2, f2, "an exact down of a batch off its own call");
+            let mut sets = vec![HostRows { dtype: TensorDtype::Q2TiledP, bytes: &g2, rows: inter, x: 0, out: &mut e1 }];
+            assert!(!tiledp_rows_host_many(&mut sets, &[&x], dim, Some(&pool2), true), "exact rows of a q2tp payload");
+        }
+        let Some(threads) = std::env::var("CMF_HOST_EXPERT_BENCH").ok().and_then(|v| v.trim().parse::<usize>().ok()) else { return };
+        let pool = Pool::with_spin(threads.max(1), 400_000);
+        let n = 64;
+        let gs_: Vec<Vec<u8>> = (0..n).map(|_| g.clone()).collect();
+        let us: Vec<Vec<u8>> = (0..n).map(|_| g.clone()).collect();
+        let ds: Vec<Vec<u8>> = (0..n).map(|_| d.clone()).collect();
+        let bytes = (g.len() * 2 + d.len()) as f64;
+        for exact in [true, false] {
+            let (mut go, mut uo, mut dn) = (vec![0f32; inter], vec![0f32; inter], vec![0f32; dim]);
+            for round in 0..3 {
+                let t = std::time::Instant::now();
+                for k in 0..n {
+                    tiledp_rows_host(TensorDtype::Q4TiledP, &gs_[k], &x, inter, dim, &mut go, Some(&pool), exact);
+                    tiledp_rows_host(TensorDtype::Q4TiledP, &us[k], &x, inter, dim, &mut uo, Some(&pool), exact);
+                    tiledp_rows_host(TensorDtype::Q4TiledP, &ds[k], &a, dim, inter, &mut dn, Some(&pool), exact);
+                }
+                let s = t.elapsed().as_secs_f64() / n as f64;
+                eprintln!(
+                    "host expert ({}, {threads} threads, round {round}): {:.3} ms, {:.1} GB/s",
+                    if exact { "float" } else { "int8" },
+                    s * 1e3,
+                    bytes / s / 1e9
+                );
+            }
+        }
+        // a layer's picks batched (two dispatches), q4tp, float and int8 rows
+        for exact in [true, false] {
+            for per in [1usize, 2, 4] {
+                let mut gu = vec![0f32; 2 * per * inter];
+                let mut dn = vec![0f32; per * dim];
+                for round in 0..3 {
+                    let t = std::time::Instant::now();
+                    for k in (0..n).step_by(per) {
+                        let (gs, us2) = gu.split_at_mut(per * inter);
+                        let mut sets: Vec<HostRows<'_>> = Vec::new();
+                        for (j, (gc, uc)) in gs.chunks_mut(inter).zip(us2.chunks_mut(inter)).enumerate() {
+                            sets.push(HostRows { dtype: TensorDtype::Q4TiledP, bytes: &gs_[(k + j) % n], rows: inter, x: 0, out: gc });
+                            sets.push(HostRows { dtype: TensorDtype::Q4TiledP, bytes: &us[(k + j) % n], rows: inter, x: 0, out: uc });
+                        }
+                        tiledp_rows_host_many(&mut sets, &[&x], dim, Some(&pool), exact);
+                        let xs: Vec<&[f32]> = (0..per).map(|_| &a[..]).collect();
+                        let mut sets: Vec<HostRows<'_>> = dn.chunks_mut(dim).enumerate().map(|(j, o)| HostRows { dtype: TensorDtype::Q4TiledP, bytes: &ds[(k + j) % n], rows: dim, x: j, out: o }).collect();
+                        tiledp_rows_host_many(&mut sets, &xs, inter, Some(&pool), exact);
+                    }
+                    let s = t.elapsed().as_secs_f64() / n as f64;
+                    eprintln!(
+                        "host expert ({}, {per} a dispatch, {threads} threads, round {round}): {:.3} ms, {:.1} GB/s",
+                        if exact { "float" } else { "int8" },
+                        s * 1e3,
+                        bytes / s / 1e9
+                    );
+                }
+            }
+        }
+    }
+
+    fn synth_q2tp(rows: usize, cols: usize) -> Vec<u8> {
+        use cortiq_core::quant::{f32_to_f16, q2tp_sections, q4tp_code_stride, q4tp_put_code, Q2TP_CHUNK};
+        let gpr = cols / GROUP_SIZE;
+        let stride = q4tp_code_stride(gpr);
+        let (params_off, codes_off, _) = q2tp_sections(rows, cols);
+        let mut b = vec![0u8; codes_off + rows * stride];
+        for (i, v) in b[..params_off].iter_mut().enumerate() {
+            *v = ((i / Q2TP_CHUNK * 31 + i % Q2TP_CHUNK * 13) % 251) as u8;
+        }
+        for r in 0..rows {
+            let lo = -6.0 - 0.03 * (r % 17) as f32;
+            let step = 0.01 + 0.004 * (r % 11) as f32;
+            let p = params_off + r * 4;
+            b[p..p + 2].copy_from_slice(&f32_to_f16(lo).to_le_bytes());
+            b[p + 2..p + 4].copy_from_slice(&f32_to_f16(step).to_le_bytes());
+            let crow = &mut b[codes_off + r * stride..codes_off + (r + 1) * stride];
+            for g in 0..gpr {
+                q4tp_put_code(crow, g, (r * 5 + g * 3) % 32);
+            }
+        }
+        b
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q4tp_float_ordered_multi_is_bitwise_scalar() {
+        if !avx2_enabled() {
+            return;
+        }
+        let rows = 9;
+        for cols in [256, 2304, 5120] {
+            let gpr = cols / GROUP_SIZE;
+            let mut bytes = synth_q4tp(rows, cols);
+            bytes[..Q4TP_NIB].fill(0x99); // +1 for all weights of group 0
+            let v = Q4tpView::new(&bytes, rows, cols);
+            let mut sc = vec![0.0; gpr];
+            for b in [2, 3, 4, 5, 6, 9, 11] {
+                let mut xs: Vec<f32> = (0..b * cols)
+                    .map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 400.0)
+                    .collect();
+                // Pairwise accumulation gives 1 before scaling; separate
+                // even/odd accumulators would give 2.
+                xs[..cols].fill(0.0);
+                xs[..4].copy_from_slice(&[16777216.0, 1.0, -16777216.0, 1.0]);
+                let packed = q4tp_float_groups_input(&xs);
+                let xps: Vec<&[f32]> = packed.chunks_exact(cols).collect();
+                let mut got = vec![f32::NAN; b * rows + 1];
+                let dst = SendMut(got.as_mut_ptr());
+                // SAFETY: AVX2 + FMA checked above. Complete groups and
+                // disjoint ranges with a short tail and a nonzero start.
+                unsafe {
+                    q4tp_host_float_multi_dispatch::<false>(&v, 0, 3, &xps, cols, rows, dst);
+                    q4tp_host_float_multi_dispatch::<false>(&v, 3, rows, &xps, cols, rows, dst);
+                }
+                assert!(got[b * rows].is_nan());
+                for r in 0..rows {
+                    v.scales_into(r, gpr, &mut sc);
+                    for (bi, x) in xs.chunks_exact(cols).enumerate() {
+                        let want = q4tp_row_float_scalar(v.nib, r, gpr, x, &sc);
+                        assert_eq!(got[bi * rows + r].to_bits(), want.to_bits(),
+                            "cols={cols} b={b} token={bi} row={r}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q4tp_float_fma_matches_scalar() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let (rows, cols) = (17usize, 512usize);
+        let bytes = synth_q4tp(rows, cols);
+        let v = Q4tpView::new(&bytes, rows, cols);
+        let gpr = cols / GROUP_SIZE;
+        let mut sc = vec![0.0f32; gpr];
+        for b in [1usize, 2, 3, 4, 5, 6, 8] {
+            let xs: Vec<f32> = (0..b * cols).map(|i| (((i * 7919 + 31) % 1009) as f32 - 504.0) / 400.0).collect();
+            let packed: Vec<Vec<f32>> = xs.chunks_exact(cols).map(q4tp_float_groups_input).collect();
+            let xps: Vec<&[f32]> = packed.iter().map(Vec::as_slice).collect();
+            let mut got = vec![0.0f32; b * rows];
+            unsafe { q4tp_host_float_multi_dispatch::<true>(&v, 0, rows, &xps, cols, rows, SendMut(got.as_mut_ptr())) };
+            let mut expected = vec![0.0f32; b * rows];
+            for (bi, x) in xs.chunks_exact(cols).enumerate() {
+                for r in 0..rows {
+                    v.scales_into(r, gpr, &mut sc);
+                    expected[bi * rows + r] = q4tp_row_float_scalar(v.nib, r, gpr, x, &sc);
+                }
+            }
+            let (num, den) = expected.iter().zip(&got).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*p as f64).powi(2)));
+            let rms = (num / den.max(1e-30)).sqrt();
+            assert!(rms < 1e-5, "FMA multi-row b={b} rms={rms:.2e}");
+        }
+        let mut out_a = vec![0.0f32; 5 * rows];
+        let mut out_b = vec![0.0f32; 3 * rows];
+        let xs_5: Vec<f32> = (0..5 * cols).map(|i| ((i * 6151 % 1013) as f32 - 506.0) / 450.0).collect();
+        let x_refs: Vec<&[f32]> = xs_5.chunks_exact(cols).collect();
+        let mut single_a = vec![0.0f32; 5 * rows];
+        float_activations_scope(|| {
+            assert!(tiledp_matmat_host(TensorDtype::Q4TiledP, &bytes, &xs_5, 5, rows, cols, &mut single_a, None));
+            let mut batches = vec![
+                HostBatch { dtype: TensorDtype::Q4TiledP, bytes: &bytes, rows, x_offs: &[0, 1, 2, 3, 4], out: &mut out_a },
+                HostBatch { dtype: TensorDtype::Q4TiledP, bytes: &bytes, rows, x_offs: &[1, 3, 4], out: &mut out_b },
+            ];
+            assert!(tiledp_matmat_host_many(&mut batches, &x_refs, cols, None, true));
+        });
+        let (num, den) = single_a.iter().zip(&out_a).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*p as f64).powi(2)));
+        assert!((num / den.max(1e-30)).sqrt() < 1e-6);
+        for (k, &xi) in [1usize, 3, 4].iter().enumerate() {
+            assert_eq!(&out_b[k * rows..(k + 1) * rows], &out_a[xi * rows..(xi + 1) * rows]);
+        }
+    }
+
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn q4tp_float_avx2_is_bitwise_scalar() {
         if !avx2_enabled() {
             return;
         }
-        for cols in [32, 64, 96, 2048, 4096] {
+        for cols in [32, 64, 96, 256, 2048, 2304, 4096, 5120] {
             let rows = 9;
             let bytes = synth_q4tp(rows, cols);
             let v = Q4tpView::new(&bytes, rows, cols);
@@ -18082,10 +19081,29 @@ mod tests {
                 let xs: Vec<f32> = (0..cols)
                     .map(|i| (((i * 104729 + seed * 8191) % 100003) as f32 - 50001.0) / 7919.0)
                     .collect();
+                let mut groups = vec![f32::NAN; rows];
+                if gpr % 8 == 0 {
+                    let xp = q4tp_float_groups_input(&xs);
+                    let dst = SendMut(groups.as_mut_ptr());
+                    // SAFETY: checked AVX2, complete groups and disjoint
+                    // ranges with a non-zero start and short final chunks.
+                    unsafe {
+                        q4tp_host_float_groups(&v, 0, 3, &xp, cols, rows, dst);
+                        assert!(groups[3].is_nan());
+                        q4tp_host_float_groups(&v, 3, rows, &xp, cols, rows, dst);
+                    }
+                }
                 for r in 0..rows {
                     v.scales_into(r, gpr, &mut sc);
                     let scalar = q4tp_row_float_scalar(v.nib, r, gpr, &xs, &sc);
                     let vector = unsafe { q4tp_row_float_avx2(v.nib, r, gpr, &xs, &sc) };
+                    if gpr % 8 == 0 {
+                        assert_eq!(
+                            scalar.to_bits(),
+                            groups[r].to_bits(),
+                            "eight groups: cols={cols} row={r} seed={seed}"
+                        );
+                    }
                     assert_eq!(
                         scalar.to_bits(),
                         vector.to_bits(),

@@ -38,9 +38,16 @@ struct HyJob {
 };
 
 __device__ __forceinline__ u16 f2bf(float f) {
+#if __CUDA_ARCH__ >= 800
     u16 h;
     asm("{ cvt.rn.bf16.f32 %0, %1; }" : "=h"(h) : "f"(f));
     return h;
+#else
+    // Volta and Turing have no bf16 conversion: nearest even by hand, a NaN kept a quiet NaN
+    const u32 b = __float_as_uint(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return (u16)((b >> 16) | 0x40u);
+    return (u16)((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+#endif
 }
 __device__ __forceinline__ float h2f(u16 h) {
     float f;
@@ -949,6 +956,31 @@ extern "C" __global__ void hy_d4_topk(const float* __restrict__ logits, const fl
     }
 }
 
+// Short streamed verification: the host builds the compact jobs, so only
+// the stable expert order and gathered planes are needed. One block per
+// pick (including shared); each warp ranks it by (expert, pick index).
+// fold_norm already made the same two bf16 planes as hy_moe_gather.
+extern "C" __global__ void hy_d4_verify_gather(const int* __restrict__ ids, int nk, int kk,
+                                               const uint4* __restrict__ x0, const uint4* __restrict__ x1,
+                                               int* __restrict__ pos, uint4* __restrict__ y0, uint4* __restrict__ y1)
+{
+    PDL_PRO();
+    const int i = blockIdx.x, e = ids[i], lane = threadIdx.x & 31;
+    int q = 0;
+    for (int base = 0; base < nk; base += 32) {
+        const int j = base + lane;
+        const bool before = j < nk && (ids[j] < e || (ids[j] == e && j < i));
+        q += __popc(__ballot_sync(FULL, before));
+    }
+    if (threadIdx.x == 0) pos[i] = q;
+    // H is a multiple of 64; a uint4 holds eight bf16 values.
+    const int src = (i / kk) * (H / 8), dst = q * (H / 8);
+    for (int k = threadIdx.x; k < H / 8; k += blockDim.x) {
+        y0[dst + k] = x0[src + k];
+        y1[dst + k] = x1[src + k];
+    }
+}
+
 // The n-gram memory onto the streams: y[r] = [key [NS][H], value [H]] as bf16;
 // h[s] = bf16(h[s] + σ(±√|d|) · value), d the normed product of stream and key
 // under their weights. A block a stream and row; rows under `flag` stay.
@@ -1133,4 +1165,16 @@ extern "C" __global__ void hy_d4_conf(const float* __restrict__ h, const float* 
     for (int i = tid; i < R; i += blockDim.x) a = fmaf(h2f(E16[(size_t)ids[r] * R + i]), W[H + i], a);
     a = block_sum(a, sh);
     if (tid == 0) out[r] = sigm(a);
+}
+
+// Expand the f16 q4tp row parameters in the same order as repack_on_card.
+// Gate and up alternate in groups of eight; down keeps its original order.
+extern "C" __global__ void hy_d4_ladder(const u16* a, const u16* b, float* dst, int rows, int pair) {
+    PDL_PRO();
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int sr = pair ? (r >> 4) * 8 + (r & 7) : r;
+    const u16* src = pair && (r & 8) ? b : a;
+    dst[2 * r] = h2f(src[2 * sr]);
+    dst[2 * r + 1] = h2f(src[2 * sr + 1]);
 }

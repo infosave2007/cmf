@@ -63,11 +63,31 @@ __device__ __forceinline__ void hdpl(const u16* p, float* o) {
 
 // bf16 planes of the tensor-core small path (see its section below).
 __device__ __forceinline__ u16 f2bf(float f) {
+#if __CUDA_ARCH__ >= 800
     u16 h;
     asm("{ cvt.rn.bf16.f32 %0, %1; }" : "=h"(h) : "f"(f));
     return h;
+#else
+    // Volta and Turing have no bf16 conversion: nearest even by hand, a NaN kept a quiet NaN
+    const u32 b = __float_as_uint(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) return (u16)((b >> 16) | 0x40u);
+    return (u16)((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+#endif
 }
 __device__ __forceinline__ float bf2f(u16 h) { return __uint_as_float((u32)h << 16); }
+// fma.rn.bf16x2, half by half (sm_80 and later); Volta and Turing in f32 and rounded once to bf16, the same
+// value wherever the f32 product is exact, as in every use here (small integers and the constants that shift them)
+__device__ __forceinline__ u32 fma_bf16x2(u32 a, u32 b, u32 c) {
+#if __CUDA_ARCH__ >= 800
+    u32 d;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#else
+    const float lo = fmaf(bf2f((u16)(a & 0xFFFFu)), bf2f((u16)(b & 0xFFFFu)), bf2f((u16)(c & 0xFFFFu)));
+    const float hi = fmaf(bf2f((u16)(a >> 16)), bf2f((u16)(b >> 16)), bf2f((u16)(c >> 16)));
+    return (u32)f2bf(lo) | ((u32)f2bf(hi) << 16);
+#endif
+}
 
 // Planes an input row of the tensor-core path is split into: 2 bf16 parts
 // carry ~17 significant bits a value (a dot product of 5120 lands within
@@ -794,7 +814,7 @@ __device__ __forceinline__ u32 a_reg(u32 X, int m) {
     u32 h;
     asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(h) : "r"(X >> (4 * m)), "r"(0x000F000Fu), "r"(0x43004300u));
     u32 r;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(h), "r"(0x3F803F80u), "r"(0xC308C308u));
+    r = fma_bf16x2(h, 0x3F803F80u, 0xC308C308u);
     return r;
 }
 
@@ -825,7 +845,7 @@ __device__ __forceinline__ u32 a_q1(u32 D, int r) {
 __device__ __forceinline__ u32 a_q1t(u32 W, int r) {
     const u32 h = ((W >> (2 * r)) & 0x00030003u) | 0x43004300u;
     u32 v;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(h), "r"(0x3F803F80u), "r"(0xC301C301u));
+    v = fma_bf16x2(h, 0x3F803F80u, 0xC301C301u);
     return v;
 }
 
@@ -836,11 +856,11 @@ __device__ __forceinline__ u32 a_q2(u32 W, int r, bool aff) {
     const u32 h = ((W >> (2 * r)) & 0x00030003u) | 0x43004300u;
     u32 v;
     if (aff) {
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(h), "r"(0x3F803F80u), "r"(0xC301C301u));
+        v = fma_bf16x2(h, 0x3F803F80u, 0xC301C301u);
     } else {
         u32 c;
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(c) : "r"(h), "r"(0x3F803F80u), "r"(0xC300C300u));
-        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(c), "r"(0x40004000u), "r"(0xC040C040u));
+        c = fma_bf16x2(h, 0x3F803F80u, 0xC300C300u);
+        v = fma_bf16x2(c, 0x40004000u, 0xC040C040u);
     }
     return v;
 }
@@ -851,7 +871,7 @@ __device__ __forceinline__ u32 a_q4g(u32 W, int r) {
     const u32 t = W >> (8 * r);
     const u32 h = (t & 0xFu) | ((t & 0xF0u) << 12) | 0x43004300u;
     u32 v;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(h), "r"(0x3F803F80u), "r"(0xC308C308u));
+    v = fma_bf16x2(h, 0x3F803F80u, 0xC308C308u);
     return v;
 }
 
@@ -895,11 +915,45 @@ __device__ __forceinline__ u32 field_plane(u32 w0, u32 w1, float2 f, int pl) {
     return (u32)a | ((u32)b << 16);
 }
 
+#if __CUDA_ARCH__ < 800
+// c += four products of bf16 pairs: x, y one row's k (k, k + 1) and (k + 8, k + 9), u, v a column's same k
+__device__ __forceinline__ float dot4bf(u32 x, u32 y, u32 u, u32 v, float c) {
+    c = fmaf(__uint_as_float(x << 16), __uint_as_float(u << 16), c);
+    c = fmaf(__uint_as_float(x & 0xFFFF0000u), __uint_as_float(u & 0xFFFF0000u), c);
+    c = fmaf(__uint_as_float(y << 16), __uint_as_float(v << 16), c);
+    return fmaf(__uint_as_float(y & 0xFFFF0000u), __uint_as_float(v & 0xFFFF0000u), c);
+}
+#endif
+
 __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    // Volta and Turing have no bf16 tensor-core shape: the same product by the warp's lanes in f32 (a product of
+    // two bf16 is exact there). Lane (g, t) = (lane / 4, lane % 4) holds A's rows g, g + 8 at k 2t, 2t + 1 (a0, a1)
+    // and 2t + 8, 2t + 9 (a2, a3), B's column g at those k (b0, b1), and C's rows g, g + 8 at columns 2t, 2t + 1.
+    // Quarter q of k: row g's A from lane 4g + q, columns 2t and 2t + 1's B from lanes 8t + q and 8t + 4 + q.
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    float s0 = c[0], s1 = c[1], s2 = c[2], s3 = c[3];
+#pragma unroll
+    for (int q = 0; q < 4; q++) {
+        const u32 r0 = __shfl_sync(FULL, a0, 4 * g + q), r1 = __shfl_sync(FULL, a1, 4 * g + q);
+        const u32 r2 = __shfl_sync(FULL, a2, 4 * g + q), r3 = __shfl_sync(FULL, a3, 4 * g + q);
+        const u32 p0 = __shfl_sync(FULL, b0, 8 * t + q), p1 = __shfl_sync(FULL, b1, 8 * t + q);
+        const u32 q0 = __shfl_sync(FULL, b0, 8 * t + 4 + q), q1 = __shfl_sync(FULL, b1, 8 * t + 4 + q);
+        s0 = dot4bf(r0, r2, p0, p1, s0);
+        s1 = dot4bf(r0, r2, q0, q1, s1);
+        s2 = dot4bf(r1, r3, p0, p1, s2);
+        s3 = dot4bf(r1, r3, q0, q1, s3);
+    }
+    c[0] = s0;
+    c[1] = s1;
+    c[2] = s2;
+    c[3] = s3;
+#endif
 }
 
 // A block of 32 KS threads takes TB tiles; its KS warps take contiguous
@@ -1013,6 +1067,25 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
     for (int b = 0; b < TB; b++)
 #pragma unroll
         for (int t = 0; t < NT; t++) acc[b][t][0] = acc[b][t][1] = 0.0f;
+#ifndef MMP_VDOT
+#define MMP_VDOT 0
+#endif
+#if MMP_VDOT && __CUDA_ARCH__ < 800
+    // Volta / Turing (`CMF_HYB_VDOT`): a call of up to 4 (NT=1) or 8 (NT=2)
+    // rows by the lanes' own k, no tensor-core shape to emulate. Lane (gid, tig)
+    // holds rows gid, gid + 8 at k = 2*tig + 8*q (+1): it sums those 8 of every
+    // input row (both planes at once), unpacking each group's 4-bit weights once
+    // across all `nrows` in flight.
+    constexpr int VNT = (NT == 1 || NT == 2) ? NT : 1;
+    const bool vdot = (NT == 1 || NT == 2) && !dual && !cf;
+    float vacc[TB][VNT][4][2];
+#pragma unroll
+    for (int b = 0; b < TB; b++)
+#pragma unroll
+        for (int t = 0; t < VNT; t++)
+#pragma unroll
+            for (int jj = 0; jj < 4; jj++) vacc[b][t][jj][0] = vacc[b][t][jj][1] = 0.0f;
+#endif
     const uint2* T = (const uint2*)jb.w;
     const u8* Cc = (const u8*)jb.aux0;
     // UG groups' weight words and scales are read before any of them is
@@ -1113,8 +1186,19 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                     const float2 pa = lad[b][0], pb = lad[b][1];
                     wx[u][b][0] = X.x;
                     wx[u][b][1] = X.y;
-                    wsa[u][b] = exp2f(fmaf((float)Cc[tg * 16 + gid], pa.y, pa.x));
-                    wsb[u][b] = exp2f(fmaf((float)Cc[tg * 16 + gid + 8], pb.y, pb.x));
+#ifndef MMP_VRAW
+#define MMP_VRAW 0
+#endif
+#if MMP_VDOT && MMP_VRAW && __CUDA_ARCH__ < 800
+                    // A code (0..31) exactly as a float by its bits. Keep exp2f's
+                    // rounding and subnormal handling for the ladder.
+                    const float fa = __fsub_rn(__uint_as_float(0x4B000000u | Cc[tg * 16 + gid]), 8388608.0f);
+                    const float fb = __fsub_rn(__uint_as_float(0x4B000000u | Cc[tg * 16 + gid + 8]), 8388608.0f);
+#else
+                    const float fa = (float)Cc[tg * 16 + gid], fb = (float)Cc[tg * 16 + gid + 8];
+#endif
+                    wsa[u][b] = exp2f(fmaf(fa, pa.y, pa.x));
+                    wsb[u][b] = exp2f(fmaf(fb, pb.y, pb.x));
                 }
             }
 #pragma unroll
@@ -1128,6 +1212,13 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
 #pragma unroll
             for (int t = 0; t < NT; t++) {
                 const int j = t * 4 + (gid >> 1);
+#if MMP_VDOT && __CUDA_ARCH__ < 800
+                if (vdot) {
+#pragma unroll
+                    for (int q = 0; q < 4; q++) bx[t][q] = bx2[t][q] = 0u;
+                    continue;
+                }
+#endif
                 if (j < nrows) {
                     const size_t xo = (size_t)jb.xoff + (size_t)j * xstride + k0;
                     if (!cf) {
@@ -1178,6 +1269,59 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                     a00 = a_reg(W[0], 0), a01 = a_reg(W[0], 1), a02 = a_reg(W[0], 2), a03 = a_reg(W[0], 3);
                     a10 = a_reg(W[1], 0), a11 = a_reg(W[1], 1), a12 = a_reg(W[1], 2), a13 = a_reg(W[1], 3);
                 }
+#if MMP_VDOT && __CUDA_ARCH__ < 800
+                if (vdot) {
+                    // k = 2*tig + 8*q (+1): q = 0,1 first half (a0x), 2,3 second (a1x)
+                    const u32 ra[4] = {a00, a02, a10, a12}, rb[4] = {a01, a03, a11, a13};
+                    // q4tp: unpack nibbles once per group across all 1..8 rows in flight.
+                    const bool raw4 = MMP_VRAW && !(q4g || q2 || q1t || q1 || i8);
+                    float wal[4], wah[4], wbl[4], wbh[4];
+                    if (raw4) {
+#pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            const u32 X = W[q >> 1] >> (8 * (q & 1));
+                            u32 ha, hb;
+                            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(ha) : "r"(X), "r"(0x000F000Fu), "r"(0x43004300u));
+                            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(hb) : "r"(X >> 4), "r"(0x000F000Fu), "r"(0x43004300u));
+                            wal[q] = __fsub_rn(__uint_as_float(ha << 16), 136.0f);
+                            wah[q] = __fsub_rn(__uint_as_float(ha & 0xFFFF0000u), 136.0f);
+                            wbl[q] = __fsub_rn(__uint_as_float(hb << 16), 136.0f);
+                            wbh[q] = __fsub_rn(__uint_as_float(hb & 0xFFFF0000u), 136.0f);
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < VNT; t++) {
+                        if (t * 4 >= nrows) break;
+#pragma unroll
+                        for (int jj = 0; jj < 4; jj++) {
+                            const int j = t * 4 + jj;
+                            if (j >= nrows) break;
+                            const size_t xo = (size_t)jb.xoff + (size_t)j * xstride + k0;
+                            float da = 0.0f, db = 0.0f;
+#pragma unroll
+                            for (int q = 0; q < 4; q++) {
+                                const u32 p0 = *(const u32*)(x0 + xo + 8 * q), p1 = *(const u32*)(x1 + xo + 8 * q);
+                                const float xl = __fadd_rn(__uint_as_float(p0 << 16), __uint_as_float(p1 << 16));
+                                const float xh = __fadd_rn(__uint_as_float(p0 & 0xFFFF0000u), __uint_as_float(p1 & 0xFFFF0000u));
+                                if (raw4) {
+                                    da = fmaf(wal[q], xl, da);
+                                    da = fmaf(wah[q], xh, da);
+                                    db = fmaf(wbl[q], xl, db);
+                                    db = fmaf(wbh[q], xh, db);
+                                } else {
+                                    da = fmaf(__uint_as_float(ra[q] << 16), xl, da);
+                                    da = fmaf(__uint_as_float(ra[q] & 0xFFFF0000u), xh, da);
+                                    db = fmaf(__uint_as_float(rb[q] << 16), xl, db);
+                                    db = fmaf(__uint_as_float(rb[q] & 0xFFFF0000u), xh, db);
+                                }
+                            }
+                            vacc[b][t][jj][0] = fmaf(sa, da, vacc[b][t][jj][0]);
+                            vacc[b][t][jj][1] = fmaf(sb, db, vacc[b][t][jj][1]);
+                        }
+                    }
+                    continue;
+                }
+#endif
 #pragma unroll
                 for (int t = 0; t < NT; t++) {
                     if (t * 4 >= nrows) break;
@@ -1199,6 +1343,25 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
             }
         }
     }
+#if MMP_VDOT && __CUDA_ARCH__ < 800
+    if (vdot) {
+#pragma unroll
+        for (int b = 0; b < TB; b++)
+#pragma unroll
+            for (int t = 0; t < VNT; t++)
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    float v[4];
+#pragma unroll
+                    for (int jj = 0; jj < 4; jj++) {
+                        v[jj] = vacc[b][t][jj][h];
+                        v[jj] = __fadd_rn(v[jj], __shfl_xor_sync(FULL, v[jj], 1));
+                        v[jj] = __fadd_rn(v[jj], __shfl_xor_sync(FULL, v[jj], 2));
+                    }
+                    acc[b][t][h] = tig == 0 ? v[0] : tig == 1 ? v[1] : tig == 2 ? v[2] : v[3];
+                }
+    }
+#endif
 #pragma unroll
     for (int b = 0; b < TB; b++)
 #pragma unroll
@@ -3263,6 +3426,9 @@ extern "C" __global__ void hy_moe_group(const int* __restrict__ pidx, int nk, in
             d.blk0 = j * bpj_dn;
             d.xoff = r0 * inter_s;
             d.nr = nr;
+            // an expert not on this card (its table's marker, no weights): its
+            // rows are computed elsewhere into ys, its jobs here are empty
+            if (g.w == 0 || d.w == 0) g.rows = d.rows = 0;
             gu_a[j] = g;
             dn_a[j] = d;
         }
@@ -3364,6 +3530,9 @@ extern "C" __global__ void __launch_bounds__(1024) hy_moe_group2(const int* __re
             d.blk0 = j * bpj_dn;
             d.xoff = r0 * inter_s;
             d.nr = nr;
+            // an expert not on this card (its table's marker, no weights): its
+            // rows are computed elsewhere into ys, its jobs here are empty
+            if (g.w == 0 || d.w == 0) g.rows = d.rows = 0;
             gu_a[j] = g;
             dn_a[j] = d;
         }

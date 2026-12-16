@@ -4716,6 +4716,13 @@ impl ExpertProfile {
     }
 
     /// `(layer, expert)` pairs, hottest first, zero counts left out.
+    /// Every picked expert's count, as `ranked` orders them.
+    pub(crate) fn ranked_counts(&self) -> Vec<u32> {
+        let mut c: Vec<u32> = self.counts.iter().copied().filter(|&c| c > 0).collect();
+        c.sort_unstable_by(|a, b| b.cmp(a));
+        c
+    }
+
     pub(crate) fn ranked(&self) -> Vec<(usize, usize)> {
         let mut v: Vec<(u32, usize, usize)> = self
             .counts
