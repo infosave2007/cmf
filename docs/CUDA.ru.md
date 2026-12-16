@@ -921,7 +921,7 @@ cortiq 0.9.32 на любой карте). На RTX PRO 6000 (96 ГБ) `cortiq r
 ```bash
 CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_DSV41_RAM_GB=128 \
   CMF_DSV41_CALL_SLOTS=256 CMF_DSV41_DEAL=0.4 CMF_DSV41_UNIQUE=1 CMF_DSV41_HOT=2 \
-  CMF_DSV41_SPEC=auto cortiq serve dsv41-1214-q4tp.cmf --port 18080 --host 127.0.0.1
+  CMF_DSV41_TAIL_WARM_GB=14 CMF_DSV41_SPEC=auto cortiq serve dsv41-1214-q4tp.cmf --port 18080 --host 127.0.0.1
 ```
 
 Замеры на полном файле 400,5 ГБ `dsv41-1214-q4tp.cmf` (жадный выбор, 256 токенов, строго float `q4tp`, `HOST_EXACT=1`, `SDOT=0`):
@@ -933,6 +933,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `+ RAM_RAW=1 + RAM_GB=105 + CALL_SLOTS=256 + DEAL=0.4` | 11,0 ток/с | 6 368 / 5 699 |
 | `+ HOST_FMA + RAM_GB=128 + CALL_SLOTS=256 + DEAL=0.4 + UNIQUE=1 + HOT=2` | 12,7 ток/с (13,6 тёплый) | 6 368 / 6 948 |
 | `+ DSpark CMF_DSV41_SPEC=auto` | 13,8 ток/с | 5 936 / 6 948 |
+| `+ загрузка по смещениям файла + прогрев хвоста в page cache` | 16,4 ток/с | 5 936 / 6 948 |
+| `+ вытеснение загруженных страниц + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19,2 ток/с (TTFT 298,3 с) | 5 936 / 6 900 |
+| `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19,5 ток/с (21,6–23,3 тёплые чанки) | 5 936 / 6 948 |
 
 ## Параметры
 
@@ -980,6 +983,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `CMF_DSV41_DEAL=W` | распределять экспертов по профилю между картами DeepSeek-V4.1 пропорционально числу их слотов в степени `W` (например, `0.4`) |
 | `CMF_DSV41_RAM_GB=G` | ярус RAM для подгружаемых экспертов DeepSeek-V4.1 в G ГБ; явное задание снимает ограничение по умолчанию в половину свободной памяти хоста |
 | `CMF_DSV41_RAM_RAW=1` | хранить ярус RAM в сырых байтах файла без распаковки при `CMF_DSV41_HOST=1` (по умолчанию выключено) |
+| `CMF_DSV41_TAIL_WARM_GB=G` | после заполнения RAM-яруса последовательно прогреть до `G` ГБ самых горячих оставшихся дисковых экспертов в page cache ОС с порогом `MemAvailable >= 20 GiB` (`0` по умолчанию выключено) |
+| `CMF_DSV41_EVICT_LOADED=0\|1` | освобождать из page cache ОС уже скопированные в GPU VRAM или замороженный RAM-ярус страницы файла; по умолчанию включено при `TAIL_WARM_GB > 0` или `RAM_RAW=1` |
+| `CMF_DSV41_DISK_PREFAULT=0\|1` | параллельный `mincore` + `pread` и проводка PTE для холодных дисковых экспертов перед расчётом на хосте; по умолчанию включено |
 | `CMF_DSV41_HOST_AVX2=0`, `CMF_DSV41_HOST_FMA=0`, `CMF_DSV41_HOST_BATCH=0` | точные FP32 AVX2/FMA3 `q4tp`-ядра хоста и двухфазный пакетный запуск `gate/up` затем `down`; по умолчанию включены при поддержке CPU |
 | `CMF_DSV41_UNIQUE=1` | дедупликация повторных выборов хоста внутри слоя за вызов (по умолчанию выключена) |
 | `CMF_DSV41_HOT=N` | асинхронно переносить экспертов хоста, выбранных `N+` раз за диалог, в незакреплённые слоты GPU (`CMF_DSV41_HOT_RAM_ONLY=0` разрешает также дисковых экспертов; `CMF_DSV41_HOT_CARD0=1` включает промоцию на карту 0; `CMF_DSV41_REMOTE_LRU=K` резервирует `K` динамических слотов на каждой удалённой карте, по умолчанию `0`) |

@@ -12,16 +12,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   emulated/bypassed decode-row mma (`CMF_HYB_VDOT`, `CMF_HYB_VRAW`), peer expert cards with weighted dealing
   (`CMF_DSV41_DEAL`), prompt calls running experts where held (`CMF_DSV41_SPREAD`), per-pick telemetry
   (`CMF_DSV41_STATS`), exact FP32 AVX2/FMA3 host tier kernels (`CMF_DSV41_HOST`, `CMF_DSV41_HOST_AVX2`,
-  `CMF_DSV41_HOST_FMA`, `CMF_DSV41_HOST_BATCH`), explicit `CMF_DSV41_RAM_GB` / `CMF_DSV41_RAM_RAW` /
-  `CMF_DSV41_UNIQUE`, overlapped host-input DtoH transfer, and async conversation promotion cache (`CMF_DSV41_HOT`,
-  opt-in `CMF_DSV41_REMOTE_LRU`).
+  `CMF_DSV41_HOST_FMA`, `CMF_DSV41_HOST_BATCH`) plus bitwise-ordered multi-row AVX2 for `HOST_FMA=0`, explicit
+  `CMF_DSV41_RAM_GB` / `CMF_DSV41_RAM_RAW` / `CMF_DSV41_UNIQUE`, overlapped host-input DtoH transfer, async
+  conversation promotion cache (`CMF_DSV41_HOT`, opt-in `CMF_DSV41_REMOTE_LRU`), file-order GPU/RAM loading with
+  page-cache eviction (`CMF_DSV41_EVICT_LOADED`), sequential OS tail warming (`CMF_DSV41_TAIL_WARM_GB`), parallel
+  cold-disk pre-faulting (`CMF_DSV41_DISK_PREFAULT`), and spike-resistant `DSpark` adaptive pricing.
 
 ### Performance
 - DeepSeek-V4.1-Flash-1214 (full 400.5 GB `q4tp` float, `CMF_DSV41_HOST_EXACT=1`, `CMF_SDOT=0`, greedy 256 tokens) on
   4x Tesla V100-SXM2 32 GB + 14-core Xeon E5-2690 v4 (184 GB DDR4-2400): `4.2 tok/s` baseline → `8.2 tok/s` (AVX2 +
   `UNIQUE`) → `11.0 tok/s` (`RAM_RAW + RAM_GB=105 + CALL_SLOTS=256 + DEAL=0.4`) → `12.7 tok/s` (`13.6` warm,
-  `HOST_FMA + RAM_GB=128 + HOT=2`) → `13.8 tok/s` (×3.29 with `DSpark` `CMF_DSV41_SPEC=auto`); on Xeon, exact FP32
-  `q4tp` host dispatch improves from `1.405 ms` to `0.512 ms` (`36.0 GB/s` DDR4 saturation).
+  `HOST_FMA + RAM_GB=128 + HOT=2`) → `13.8 tok/s` (`DSpark` `CMF_DSV41_SPEC=auto`) → `16.4 tok/s` (file-order load +
+  tail map) → `19.2 tok/s` (`TTFT 298.3 s`, `TAIL_WARM_GB=14`, `DISK_PREFAULT=0`) → **`19.5 tok/s`** (`21.6–23.3` warm
+  chunks, **4.64×**, with `CMF_DSV41_TAIL_WARM_GB=14` + `CMF_DSV41_DISK_PREFAULT=1`); on Xeon, exact FP32 `q4tp` host
+  dispatch improves from `1.405 ms` to `0.512 ms` (`36.0 GB/s` DDR4 saturation).
 
 ## [0.9.47] — 2026-12-15
 

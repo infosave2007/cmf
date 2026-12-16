@@ -927,7 +927,7 @@ FP32 AVX2/FMA3 host kernels (`CMF_DSV41_HOST_AVX2`, `CMF_DSV41_HOST_FMA`) satura
 ```bash
 CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_DSV41_RAM_GB=128 \
   CMF_DSV41_CALL_SLOTS=256 CMF_DSV41_DEAL=0.4 CMF_DSV41_UNIQUE=1 CMF_DSV41_HOT=2 \
-  CMF_DSV41_SPEC=auto cortiq serve dsv41-1214-q4tp.cmf --port 18080 --host 127.0.0.1
+  CMF_DSV41_TAIL_WARM_GB=14 CMF_DSV41_SPEC=auto cortiq serve dsv41-1214-q4tp.cmf --port 18080 --host 127.0.0.1
 ```
 
 Measured on the full 400.5 GB `dsv41-1214-q4tp.cmf` (greedy 256 tokens, strictly float `q4tp`, `HOST_EXACT=1`, `SDOT=0`):
@@ -939,6 +939,9 @@ Measured on the full 400.5 GB `dsv41-1214-q4tp.cmf` (greedy 256 tokens, strictly
 | `+ RAM_RAW=1 + RAM_GB=105 + CALL_SLOTS=256 + DEAL=0.4` | 11.0 tok/s | 6 368 / 5 699 |
 | `+ HOST_FMA + RAM_GB=128 + CALL_SLOTS=256 + DEAL=0.4 + UNIQUE=1 + HOT=2` | 12.7 tok/s (13.6 warm) | 6 368 / 6 948 |
 | `+ DSpark CMF_DSV41_SPEC=auto` | 13.8 tok/s | 5 936 / 6 948 |
+| `+ file-order load + OS tail map` | 16.4 tok/s | 5 936 / 6 948 |
+| `+ evict loaded pages + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19.2 tok/s (TTFT 298.3 s) | 5 936 / 6 900 |
+| `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19.5 tok/s (21.6–23.3 warm chunks) | 5 936 / 6 948 |
 
 ## Options
 
@@ -986,6 +989,9 @@ Measured on the full 400.5 GB `dsv41-1214-q4tp.cmf` (greedy 256 tokens, strictly
 | `CMF_DSV41_DEAL=W` | deal profile-ranked experts across DeepSeek-V4.1 cards proportionally to their slot capacity raised to `W` (e.g. `0.4`) |
 | `CMF_DSV41_RAM_GB=G` | the RAM tier of DeepSeek-V4.1's streamed experts at G GB; setting it explicitly overrides the default cap of half the host's free memory |
 | `CMF_DSV41_RAM_RAW=1` | keep the host RAM tier in packed raw file bytes without expansion when `CMF_DSV41_HOST=1` (off by default) |
+| `CMF_DSV41_TAIL_WARM_GB=G` | sequentially warm up to `G` GB of hottest remaining disk-only experts into OS page cache after RAM-tier load while keeping `MemAvailable >= 20 GiB` (`0` off by default) |
+| `CMF_DSV41_EVICT_LOADED=0\|1` | advise OS page cache to drop clean file pages already copied into GPU VRAM or frozen RAM tier; default on when `TAIL_WARM_GB > 0` or `RAM_RAW=1` |
+| `CMF_DSV41_DISK_PREFAULT=0\|1` | parallel `mincore` + `pread` + PTE touch for non-RAM cold disk experts before host matvec; on by default |
 | `CMF_DSV41_HOST_AVX2=0`, `CMF_DSV41_HOST_FMA=0`, `CMF_DSV41_HOST_BATCH=0` | exact FP32 AVX2/FMA3 host `q4tp` dot kernels and two-phase batched gate/up then down dispatch; all on by default when supported by the CPU |
 | `CMF_DSV41_UNIQUE=1` | deduplicate repeated host expert picks within a layer during a call (off by default) |
 | `CMF_DSV41_HOT=N` | asynchronously promote host experts picked `N+` times in a conversation into unpinned GPU slots (`CMF_DSV41_HOT_RAM_ONLY=0` allows disk picks too; `CMF_DSV41_HOT_CARD0=1` enables card 0 promotions; `CMF_DSV41_REMOTE_LRU=K` reserves `K` dynamic slots per remote card, `0` by default) |

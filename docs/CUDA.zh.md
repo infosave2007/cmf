@@ -770,7 +770,7 @@ E5-2690 v4，184 GB，驱动 580.178，CUDA 12.4 库。文件 110 GB：48 层，
 ```bash
 CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_DSV41_RAM_GB=128 \
   CMF_DSV41_CALL_SLOTS=256 CMF_DSV41_DEAL=0.4 CMF_DSV41_UNIQUE=1 CMF_DSV41_HOT=2 \
-  CMF_DSV41_SPEC=auto cortiq serve dsv41-1214-q4tp.cmf --port 18080 --host 127.0.0.1
+  CMF_DSV41_TAIL_WARM_GB=14 CMF_DSV41_SPEC=auto cortiq serve dsv41-1214-q4tp.cmf --port 18080 --host 127.0.0.1
 ```
 
 完整 400.5 GB `dsv41-1214-q4tp.cmf` 实测（贪心解码 256 token，严格 float `q4tp`，`HOST_EXACT=1`，`SDOT=0`）：
@@ -782,6 +782,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `+ RAM_RAW=1 + RAM_GB=105 + CALL_SLOTS=256 + DEAL=0.4` | 11.0 tok/s | 6 368 / 5 699 |
 | `+ HOST_FMA + RAM_GB=128 + CALL_SLOTS=256 + DEAL=0.4 + UNIQUE=1 + HOT=2` | 12.7 tok/s（热尾 13.6） | 6 368 / 6 948 |
 | `+ DSpark CMF_DSV41_SPEC=auto` | 13.8 tok/s | 5 936 / 6 948 |
+| `+ 按文件顺序加载 + 尾部页缓存预热` | 16.4 tok/s | 5 936 / 6 948 |
+| `+ 释放已加载页缓存 + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19.2 tok/s（TTFT 298.3 s） | 5 936 / 6 900 |
+| `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19.5 tok/s（热段 21.6–23.3） | 5 936 / 6 948 |
 
 ## 选项
 
@@ -829,6 +832,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `CMF_DSV41_DEAL=W` | 按路由画像热度，将 DeepSeek-V4.1 专家按各卡槽位容量的 `W` 次方比例（如 `0.4`）分配到多张卡 |
 | `CMF_DSV41_RAM_GB=G` | DeepSeek-V4.1 流式专家的 RAM 层为 G GB；显式指定时可覆盖默认的主机空闲内存一半上限 |
 | `CMF_DSV41_RAM_RAW=1` | 在 `CMF_DSV41_HOST=1` 时以原始文件字节保存主机 RAM 层而不解包（默认关闭） |
+| `CMF_DSV41_TAIL_WARM_GB=G` | 在填充 RAM 层后按文件偏移顺序将最多 `G` GB 最热的剩余磁盘专家预热至 OS 页缓存，同时保持 `MemAvailable >= 20 GiB`（默认 `0` 关闭） |
+| `CMF_DSV41_EVICT_LOADED=0\|1` | 通知 OS 页缓存释放已复制到 GPU 显存或冻结 RAM 层的文件页；启用 `TAIL_WARM_GB > 0` 或 `RAM_RAW=1` 时默认开启 |
+| `CMF_DSV41_DISK_PREFAULT=0\|1` | 在主机矩阵向量乘之前对非 RAM 冷磁盘专家并发执行 `mincore` + `pread` 与 PTE 预接触；默认开启 |
 | `CMF_DSV41_HOST_AVX2=0`、`CMF_DSV41_HOST_FMA=0`、`CMF_DSV41_HOST_BATCH=0` | 主机精确 FP32 AVX2/FMA3 `q4tp` 点积内核及两阶段批量 gate/up 与 down 调度；CPU 支持时默认全部开启 |
 | `CMF_DSV41_UNIQUE=1` | 在调用中按层对重复的主机专家选择去重（默认关闭） |
 | `CMF_DSV41_HOT=N` | 将对话中被选择 `N+` 次的主机专家异步提升至未固定的 GPU 槽位（`CMF_DSV41_HOT_RAM_ONLY=0` 允许提升磁盘专家；`CMF_DSV41_HOT_CARD0=1` 启用卡 0 提升；`CMF_DSV41_REMOTE_LRU=K` 为每张远端卡预留 `K` 个动态槽位，默认 `0`） |
