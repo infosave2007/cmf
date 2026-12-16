@@ -1368,6 +1368,9 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
     })
 }
 
+static MORE_CTXS: Mutex<Vec<&'static Ctx>> = Mutex::new(Vec::new());
+static PRIMARY_CTX: OnceLock<Result<Ctx, String>> = OnceLock::new();
+
 /// The context of card `ordinal`: the primary card's, or one made on first use and kept for the process.
 /// It is left current on the calling thread.
 fn ctx_at(ordinal: i32) -> Res<&'static Ctx> {
@@ -1376,8 +1379,7 @@ fn ctx_at(ordinal: i32) -> Res<&'static Ctx> {
         first.current()?;
         return Ok(first);
     }
-    static MORE: Mutex<Vec<&'static Ctx>> = Mutex::new(Vec::new());
-    let mut more = MORE.lock().unwrap();
+    let mut more = MORE_CTXS.lock().unwrap();
     if let Some(c) = more.iter().find(|c| c.ordinal == ordinal) {
         c.current()?;
         return Ok(c);
@@ -1387,9 +1389,21 @@ fn ctx_at(ordinal: i32) -> Res<&'static Ctx> {
     Ok(c)
 }
 
+fn open_ctxs() -> Vec<&'static Ctx> {
+    let mut out = Vec::new();
+    if CTX_BUILT.load(Ordering::Relaxed)
+        && let Some(Ok(p)) = PRIMARY_CTX.get()
+    {
+        out.push(p);
+    }
+    if let Ok(more) = MORE_CTXS.lock() {
+        out.extend(more.iter().copied());
+    }
+    out
+}
+
 fn ctx_or_reason() -> &'static Result<Ctx, String> {
-    static CTX: OnceLock<Result<Ctx, String>> = OnceLock::new();
-    CTX.get_or_init(|| {
+    PRIMARY_CTX.get_or_init(|| {
         CTX_BUILT.store(true, Ordering::Relaxed);
         init_at(device_list()[0]).inspect_err(|e| {
             tracing::warn!("cuda backend unavailable — CPU fallback: {e}");
@@ -1539,6 +1553,22 @@ impl Spread {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ActiveSpread {
+    ords: Vec<i32>,
+    cut: Vec<usize>,
+    direct_p2p: bool,
+    drafter: Option<&'static str>,
+}
+
+static ACTIVE_SPREAD: Mutex<Option<ActiveSpread>> = Mutex::new(None);
+
+pub(crate) fn set_active_spread(ords: Vec<i32>, cut: Vec<usize>, direct_p2p: bool, drafter: Option<&'static str>) {
+    if let Ok(mut g) = ACTIVE_SPREAD.lock() {
+        *g = Some(ActiveSpread { ords, cut, direct_p2p, drafter });
+    }
+}
+
 #[derive(Default)]
 struct Spreads {
     /// By model (its mapping's address): `None` = it stays on one card.
@@ -1630,6 +1660,14 @@ fn spread_of(model: &Arc<CmfModel>, kv_id: u64) -> Option<Arc<Spread>> {
             }
             let _ = first.current();
             let cut = layer_cut(nl, n);
+            let p2p = (1..cards.len()).all(|i| {
+                let (Ok(da), Ok(db)) = (cu::device::get(cards[i - 1].ordinal), cu::device::get(cards[i].ordinal)) else {
+                    return false;
+                };
+                let mut can = 0i32;
+                unsafe { cs::cuDeviceCanAccessPeer(&mut can, db, da).result().is_ok() && can != 0 }
+            });
+            set_active_spread(ords[..n].to_vec(), cut.clone(), p2p, None);
             tracing::info!("cuda: {nl} layers over {n} cards {:?}, cut at {:?}; the rows pass through the host", &ords[..n], &cut[1..cut.len() - 1]);
             Some(Arc::new(Spread { cards, cut }))
         })
@@ -4554,9 +4592,203 @@ pub fn device_bytes_in_use() -> Option<u64> {
     mem_free().map(|free| c.total_mem.saturating_sub(free))
 }
 
-/// The card's name, for reports.
+/// The cards' name, for reports.
 pub fn device_name() -> Option<String> {
     ctx().map(|c| c.name.clone())
+}
+
+#[derive(Clone, Copy)]
+struct NvSmiSample {
+    mem_used_mb: Option<u64>,
+    mem_total_mb: Option<u64>,
+    util_pct: Option<u32>,
+    temp_c: Option<u32>,
+    power_w: Option<f32>,
+}
+
+fn nvidia_smi_telemetry() -> HashMap<usize, NvSmiSample> {
+    static CACHE: Mutex<Option<(std::time::Instant, HashMap<usize, NvSmiSample>)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock()
+        && let Some((at, map)) = &*g
+        && at.elapsed() < std::time::Duration::from_millis(1500)
+    {
+        return map.clone();
+    }
+    let mut map = HashMap::new();
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let p: Vec<&str> = line.split(',').map(str::trim).collect();
+            if p.len() >= 6
+                && let Ok(idx) = p[0].parse::<usize>()
+            {
+                map.insert(
+                    idx,
+                    NvSmiSample {
+                        mem_used_mb: p[1].parse::<u64>().ok(),
+                        mem_total_mb: p[2].parse::<u64>().ok(),
+                        util_pct: p[3].parse::<u32>().ok(),
+                        temp_c: p[4].parse::<u32>().ok(),
+                        power_w: p[5].parse::<f32>().ok(),
+                    },
+                );
+            }
+        }
+    }
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((std::time::Instant::now(), map.clone()));
+    }
+    map
+}
+
+fn cuda_card_meta(ordinal: i32) -> Option<(String, u64, String)> {
+    if !unsafe { cs::is_culib_present() } || cu::init().is_err() {
+        return None;
+    }
+    let dev = cu::device::get(ordinal).ok()?;
+    let name = cu::device::get_name(dev).unwrap_or_else(|_| format!("CUDA GPU {ordinal}"));
+    let total_bytes = unsafe { cu::device::total_mem(dev) }.ok().unwrap_or(0) as u64;
+    let major = unsafe { cu::device::get_attribute(dev, cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR) }.unwrap_or(0);
+    let minor = unsafe { cu::device::get_attribute(dev, cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR) }.unwrap_or(0);
+    let arch = if major > 0 { format!("sm_{major}{minor}") } else { String::new() };
+    Some((name, total_bytes, arch))
+}
+
+/// Context-free enumeration of visible CUDA GPUs `(ordinal, name, total_mb)`.
+pub fn cuda_card_choices() -> Vec<(usize, String, u64)> {
+    let n = device_count();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if let Some((name, total_bytes, _)) = cuda_card_meta(i as i32) {
+            out.push((i, name, total_bytes / (1024 * 1024)));
+        }
+    }
+    out
+}
+
+/// Context-free multi-GPU inventory combining driver metadata, active layer splits, open contexts, and nvidia-smi.
+pub fn cards_info(num_layers: usize, replica_devices: &[usize]) -> crate::gpu::GpuInventory {
+    let _ = unsafe { cs::is_culib_present() }.then(cu::init);
+    let n = device_count();
+    let smi = nvidia_smi_telemetry();
+    let open = open_ctxs();
+    let cap_mb = std::env::var("CMF_GPU_VRAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let active_sp = ACTIVE_SPREAD.lock().ok().and_then(|g| g.clone());
+    let distinct_replicas: std::collections::BTreeSet<usize> = replica_devices.iter().copied().collect();
+    let replica_mode = distinct_replicas.len() > 1;
+
+    let (sp_ords, sp_cut, peer_p2p, drafter) = if let Some(sp) = &active_sp {
+        (sp.ords.clone(), sp.cut.clone(), sp.direct_p2p, sp.drafter)
+    } else if !replica_mode {
+        let (ords, _) = spread_ords();
+        let cut = if num_layers > 0 && ords.len() > 1 {
+            layer_cut(num_layers, ords.len().min(num_layers))
+        } else {
+            vec![0, num_layers]
+        };
+        let p2p = ords.len() > 1
+            && (1..ords.len()).all(|i| {
+                let (Ok(da), Ok(db)) = (cu::device::get(ords[i - 1]), cu::device::get(ords[i])) else {
+                    return false;
+                };
+                let mut can = 0i32;
+                unsafe { cs::cuDeviceCanAccessPeer(&mut can, db, da).result().is_ok() && can != 0 }
+            });
+        (ords, cut, p2p, None)
+    } else {
+        (Vec::new(), Vec::new(), false, None)
+    };
+
+    let mut cards = Vec::with_capacity(n);
+    let mut active_count = 0usize;
+    for i in 0..n {
+        let ord = i as i32;
+        let meta = cuda_card_meta(ord);
+        let sample = smi.get(&i).copied();
+        let open_c = open.iter().find(|c| c.ordinal == ord).copied();
+        let name = meta
+            .as_ref()
+            .map(|m| m.0.clone())
+            .or_else(|| open_c.map(|c| c.name.clone()))
+            .unwrap_or_else(|| format!("CUDA GPU {i}"));
+        let total_mb = meta
+            .as_ref()
+            .map(|m| m.1 / (1024 * 1024))
+            .filter(|&mb| mb > 0)
+            .or_else(|| sample.and_then(|s| s.mem_total_mb));
+        let limit_mb = cap_mb.or(total_mb);
+        let arch = meta.as_ref().map(|m| m.2.clone()).filter(|s| !s.is_empty());
+        let resident_mb = open_c.map_or(0, |c| c.resident.load(Ordering::Relaxed) / (1024 * 1024));
+
+        let mut active = false;
+        let mut role = Some("idle".to_string());
+        let mut layers = None;
+        let mut tags: Vec<String> = Vec::new();
+        let mut peer_link = None;
+
+        if replica_mode {
+            if distinct_replicas.contains(&i) {
+                active = true;
+                active_count += 1;
+                role = Some("replica".to_string());
+                if num_layers > 0 {
+                    layers = Some([0, num_layers]);
+                }
+                let n_slots = replica_devices.iter().filter(|&&d| d == i).count();
+                if n_slots > 1 {
+                    tags.push(format!("{n_slots}x"));
+                }
+            }
+        } else if let Some(pos) = sp_ords.iter().position(|&o| o == ord) {
+            active = true;
+            active_count += 1;
+            role = Some(if sp_ords.len() > 1 { "pipeline" } else { "single" }.to_string());
+            if pos + 1 < sp_cut.len() && sp_cut[pos] < sp_cut[pos + 1] {
+                layers = Some([sp_cut[pos], sp_cut[pos + 1]]);
+            }
+            if pos + 1 == sp_ords.len() {
+                tags.push("head".to_string());
+                if let Some(d) = drafter {
+                    tags.push(d.to_string());
+                }
+            }
+            if sp_ords.len() > 1 {
+                peer_link = Some(if peer_p2p { "p2p" } else { "host" }.to_string());
+            }
+        }
+
+        cards.push(crate::gpu::GpuCardInfo {
+            index: i,
+            name,
+            api: "CUDA".to_string(),
+            arch,
+            memory_used_mb: sample.and_then(|s| s.mem_used_mb),
+            memory_total_mb: total_mb,
+            memory_limit_mb: limit_mb,
+            resident_mb,
+            active,
+            layers,
+            role,
+            tags,
+            peer_link,
+            utilization_pct: sample.and_then(|s| s.util_pct),
+            temperature_c: sample.and_then(|s| s.temp_c),
+            power_w: sample.and_then(|s| s.power_w),
+        });
+    }
+
+    let mode = if replica_mode {
+        "replica".to_string()
+    } else if active_count > 1 || sp_ords.len() > 1 {
+        "pipeline".to_string()
+    } else {
+        "single".to_string()
+    };
+    crate::gpu::GpuInventory { cards, mode, peer_p2p }
 }
 
 /// `CMF_CUDA_PROF=1`: where the time went, on stderr.

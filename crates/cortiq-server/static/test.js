@@ -145,7 +145,11 @@ const modelTest = (() => {
     stop = new AbortController();
     now = {
       at: Date.now(), mode, version: info.version, model: info.model.id, weights: info.model.weights,
-      device: device().gpu ? `${info.device.name} · ${info.device.api}` : null, threads: info.device.threads,
+      device: device().gpu
+        ? ((info.device.active_count || 1) > 1
+          ? `${info.device.active_count} × ${info.device.name} · ${info.device.api}`
+          : `${info.device.name} · ${info.device.api}`)
+        : null, threads: info.device.threads,
       context: room, write: [], read: [], skills: [], first: null, words: null, others: log.running > 0, byClock: false,
     };
     let limit = 64;

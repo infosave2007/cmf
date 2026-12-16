@@ -322,9 +322,9 @@ macro_rules! qfuncs {
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, hist_batch, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_conv_prep4, gdn_scan, gdn_scan_c, gdn_settle_p, gdn_ctl, gdn_blk, gdn_tc, gdn_out, gdn_out4, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_q8, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, argmax_p, argmax_m, score, mtp_fuse, embed_q8, units, zc_note, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
-    df_tap, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g,
+    df_tap, df_tap_scatter, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g,
 );
 unsafe impl Send for QFuncs {}
 unsafe impl Sync for QFuncs {}
@@ -375,9 +375,11 @@ struct QSmall {
     /// The same on the BF16 tensor cores (`CMF_QWEN_EXP_TC`).
     exp_gu6: cs::CUfunction,
     exp_d6: cs::CUfunction,
-    /// The 8-bit tubes of a hot file (gate/up, down).
+    /// The 8-bit tubes of a hot file (gate/up, down), plus __dp4a low-SMEM variants.
     tube_gu: cs::CUfunction,
     tube_d: cs::CUfunction,
+    tube_gu_dp4a: cs::CUfunction,
+    tube_d_dp4a: cs::CUfunction,
     exp_sum: cs::CUfunction,
     exp_sum4: cs::CUfunction,
     router_f16_4r: [cs::CUfunction; SMALL_ROWS],
@@ -422,6 +424,7 @@ impl QSmall {
         let (exp_gu5, exp_d5) = (func(module, "q4_exp_gu5")?, func(module, "q4_exp_d5")?);
         let (exp_gu6, exp_d6) = (func(module, "q4_exp_gu6")?, func(module, "q4_exp_d6")?);
         let (tube_gu, tube_d) = (func(module, "q4_tube_gu")?, func(module, "q4_tube_d")?);
+        let (tube_gu_dp4a, tube_d_dp4a) = (func(module, "q4_tube_gu_dp4a")?, func(module, "q4_tube_d_dp4a")?);
         // a block stages every row of the round: ask for all a block may have
         let family = |fs: &[cs::CUfunction]| -> usize {
             // the opt-in limit of a block is 227 KB on a datacenter part and 99 KB on a consumer Blackwell
@@ -443,7 +446,7 @@ impl QSmall {
             48 << 10
         };
         let (mvb_max, ex_max) =
-            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, exp_gu5, exp_d5, tube_gu, tube_d]));
+            (family(&[mvb.as_slice(), mvq.as_slice(), mvt.as_slice()].concat()), family(&[exp_gu, exp_gu2, exp_d, exp_d4, exp_gu5, exp_d5, tube_gu, tube_d, tube_gu_dp4a, tube_d_dp4a]));
         // its q8 launches take no dynamic shared memory; the 4 KB of its sums are static
         family(&mvh);
         let hc_max = family(&[hc_di.as_slice(), hc_up.as_slice(), hc_up4.as_slice(), hc_dw.as_slice(), hc_uw4.as_slice()].concat());
@@ -488,6 +491,8 @@ impl QSmall {
             exp_d6,
             tube_gu,
             tube_d,
+            tube_gu_dp4a,
+            tube_d_dp4a,
             exp_sum: func(module, "q4_exp_sum")?,
             exp_sum4: func(module, "q4_exp_sum4")?,
             router_f16_4r,
@@ -1008,13 +1013,14 @@ fn small_on() -> bool {
 /// Compute capability 7.0 builds a `q4_route` of its own (a warp form whose sum tree and masked picks differ), so
 /// there the default is off and `=1` turns it on.
 fn route_warp(volta: bool) -> bool {
+    let _ = volta;
     static V: OnceLock<Option<bool>> = OnceLock::new();
     let set = *V.get_or_init(|| match std::env::var("CMF_QWEN_ROUTE_WARP").as_deref().map(str::trim) {
         Ok("0") => Some(false),
         Ok("1") => Some(true),
         _ => None,
     });
-    set.unwrap_or(!volta)
+    set.unwrap_or(true)
 }
 
 /// Shared memory a q4_mvb* block takes per input row: the side-by-side layout (MV_CONTIG, columns up to MV_CMAX)
@@ -1147,7 +1153,27 @@ fn fast_argmax_on() -> bool {
 
 fn qsa_graph_on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| cc80_default_on("CMF_QWEN_QSA_GRAPH"))
+    *V.get_or_init(|| prec().0 == Gemm::Half && env_default_on("CMF_QWEN_QSA_GRAPH"))
+}
+
+/// `CMF_QWEN_MULTI_DFLASH=0`: keep DFlash 2 limited to single-GPU stacks (multi-GPU stacks fall back to MTP).
+pub(crate) fn multi_dflash_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_MULTI_DFLASH"))
+}
+
+/// `CMF_QWEN_TUBE_LEAN=0`: keep `tubes_only` (`q8_2f`) on the host-picked expert path. When on (default), layers
+/// whose experts are all 8-bit tubes keep their route and unit building on the card via `tube_tbl` and run
+/// `q4_tube_gu`/`q4_tube_d` without a host round-trip, allowing full-step CUDA graphs.
+fn tube_lean_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_TUBE_LEAN"))
+}
+
+/// `CMF_QWEN_TUBE_DP4A=0`: keep FP32 `q4_tube_gu`/`q4_tube_d` instead of low-SMEM `__dp4a` int8 tube kernels.
+fn tube_dp4a_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| prec().0 == Gemm::Half && env_default_on("CMF_QWEN_TUBE_DP4A"))
 }
 
 fn qsa_ks() -> usize {
@@ -1682,6 +1708,7 @@ struct MoeW {
     tubes: Vec<i32>,
     shared_tube: i32,
     has_tubes: bool,
+    all_tubes: bool,
 }
 
 /// The sequence state of a core layer for one extra pass of a looped stack (`qwen4_loop`, the per-loop cache):
@@ -3768,7 +3795,6 @@ impl Build {
             && f16_small()
             && read16
             && small_on()
-            && !self.c.is_volta()
             && rows < 65536
             && cols.is_multiple_of(64)
             && d.len() == rows * cols
@@ -4208,6 +4234,7 @@ impl Build {
             None => -1,
         };
         let has_tubes = shared_tube >= 0 || tubes.iter().any(|&t| t >= 0);
+        let all_tubes = ne > 0 && tubes.iter().all(|&t| t >= 0) && (m.shared.is_none() || shared_tube >= 0);
         let mut ts = vec![&m.router];
         let (shared, gcol) = match &m.shared {
             Some((ffn, gate)) => {
@@ -4238,7 +4265,7 @@ impl Build {
         // the small path's router matvec runs with its unit kernels, which want these widths (`Core::moe`'s `fits`)
         let read16 = d.inter.is_multiple_of(32) && d.sgu.is_multiple_of(16);
         let router = self.small_plane(&host_rows(&ts), r, d.h, read16, mv_f16_tc() || router_f16_on())?;
-        Ok(MoeW { router, shared, gcol, r, topk: m.top_k.min(ne), ne, tubes, shared_tube, has_tubes })
+        Ok(MoeW { router, shared, gcol, r, topk: m.top_k.min(ne), ne, tubes, shared_tube, has_tubes, all_tubes })
     }
 
     /// A latent layer: every routed expert goes to the card whole, NVFP4 as the file has it, each matrix
@@ -4322,7 +4349,7 @@ impl Build {
         };
         // the placeholder of the layer's MoeW: nothing of it is read
         let router = SmallPlane { buf: self.buf(16)?, rows: 0, cols: 0, kind: 4 };
-        let ph = MoeW { router, shared: None, gcol: -1, r, topk, ne, tubes: vec![-1; ne], shared_tube: -1, has_tubes: false };
+        let ph = MoeW { router, shared: None, gcol: -1, r, topk, ne, tubes: vec![-1; ne], shared_tube: -1, has_tubes: false, all_tubes: false };
         Ok((lw, ph))
     }
 }
@@ -4471,6 +4498,9 @@ struct Core {
     /// Address of the tubes' descriptors (nine words each) on the card, and their copy on the host.
     tube_desc: u64,
     tube_host: Vec<u64>,
+    /// Per-layer device table `[layers (+ mtp)][tube_tbl_stride]` of 8-bit tube descriptor pointers for device-side routing.
+    tube_tbl: Option<Buf>,
+    tube_tbl_stride: usize,
     /// 0: never, 1: always, 2: every other round (`CMF_QWEN_CUDA_LEAN_ROUTE=alt`: both ways in one process, for A/B timing).
     lean_mode: u8,
     lean_flip: std::sync::atomic::AtomicBool,
@@ -4748,8 +4778,14 @@ struct Seg {
     launch_ms: f64,
     /// The MTP draft head (`CMF_QWEN_MTP=0` leaves it out).
     mtp: Option<MtpW>,
-    /// The DFlash 2 block drafter of the sidecar beside the file (a stack on one card).
+    /// Global index of this segment's first layer.
+    l0: usize,
+    /// The DFlash 2 block drafter of the sidecar beside the file (last card).
     flash: Option<dflash::Flash>,
+    /// Tap staging on earlier cards when DFlash runs across multiple cards.
+    tap_tx: Option<dflash::TapRelay>,
+    /// Upstream tap receivers on the last card when DFlash runs across multiple cards.
+    tap_rx: Vec<dflash::TapRecv>,
     /// Keep the stage rows of each chunk's last token (check mode).
     want_trace: bool,
     trace: Vec<(std::borrow::Cow<'static, str>, usize, Vec<f32>)>,
@@ -4790,7 +4826,7 @@ impl Seg {
     /// Place `layers` (a run of the model's layers, the first of them layer `l0` of the stack) on the card of
     /// `c`; with `last`, the head and the MTP head too. An `Err` leaves the model on the host path.
     #[allow(clippy::too_many_arguments)]
-    fn new(c: &'static Ctx, globals: &Globals, layers: &[Layer], l0: usize, cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>, flash: Option<&FlashParts>, last: bool) -> Res<Self> {
+    fn new(c: &'static Ctx, globals: &Globals, layers: &[Layer], l0: usize, total_layers: usize, cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>, flash: Option<&FlashParts>, ring_slots: usize, last: bool) -> Res<Self> {
         // one user of the card at a time: the generic entry points take the same lock
         let _st = c.st.lock().unwrap();
         c.current()?;
@@ -5037,13 +5073,28 @@ impl Seg {
             None => None,
         };
         // the block drafter, where the sidecar is one this stack takes
-        let flash_w = flash.filter(|_| last && l0 == 0 && looped.is_none()).and_then(|(p, mask)| {
+        let flash_w = flash.filter(|_| last && looped.is_none()).and_then(|(p, mask)| {
             let held = b.held;
-            b.flash(p, &d, layers.len(), mask).map_err(|e| eprintln!("qwen4 cuda: the DFlash drafter stays off: {e}")).ok().or_else(|| {
+            b.flash(p, &d, total_layers, mask).map_err(|e| eprintln!("qwen4 cuda: the DFlash drafter stays off: {e}")).ok().or_else(|| {
                 b.held = held;
                 None
             })
         });
+        let tap_tx = if !last && looped.is_none() {
+            flash.and_then(|(p, _)| {
+                let held = b.held;
+                b.flash_relay(p, &d, total_layers, l0, l0 + layers.len(), ring_slots)
+                    .map_err(|e| eprintln!("qwen4 cuda: the DFlash tap relay stays off: {e}"))
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        b.held = held;
+                        None
+                    })
+            })
+        } else {
+            None
+        };
         mem[6] += b.held - h0;
         let topk = topk.max(mtp_w.as_ref().map_or(1, |m| m.lw.moe.topk));
         // the 8-bit tubes of a hot file: the descriptors the units point at
@@ -5222,6 +5273,30 @@ impl Seg {
             tbl_ne.push(head_ne);
         }
         let tbl = b.buf(tbl_rows * tbl_stride * 8)?;
+        let tube_tbl = if let Some(tb) = &tube_buf
+            && tube_lean_on()
+            && (lws.iter().any(|l| l.moe.all_tubes) || mtp_w.as_ref().is_some_and(|m| m.lw.moe.all_tubes))
+        {
+            let mut host_tbl = vec![0u64; tbl_rows * tbl_stride];
+            for (li, lw) in lws.iter().enumerate() {
+                for (e, &t) in lw.moe.tubes.iter().enumerate() {
+                    if t >= 0 {
+                        host_tbl[li * tbl_stride + e] = tb.ptr + t as u64 * 72;
+                    }
+                }
+            }
+            if let Some(m) = &mtp_w {
+                for (e, &t) in m.lw.moe.tubes.iter().enumerate() {
+                    if t >= 0 && m.li < tbl_rows {
+                        host_tbl[m.li * tbl_stride + e] = tb.ptr + t as u64 * 72;
+                    }
+                }
+            }
+            Some(b.f32buf_u64(&host_tbl)?)
+        } else {
+            None
+        };
+        let tube_tbl_stride = if tube_tbl.is_some() { tbl_stride } else { 0 };
         mem[8] += b.held - h0;
         let buf = match elastic.then(|| VmMem::new(slots * slot, slots * slot, c.ordinal)) {
             Some(Ok(vm)) => {
@@ -5563,6 +5638,8 @@ impl Seg {
                 tune,
                 tube_desc: tube_buf.as_ref().map_or(0, |t| t.ptr),
                 tube_host,
+                tube_tbl,
+                tube_tbl_stride,
                 lean_mode: match std::env::var("CMF_QWEN_CUDA_LEAN_ROUTE").ok().as_deref().map(str::trim) {
                     Some("0") => 0,
                     Some("alt") => 2,
@@ -5600,7 +5677,10 @@ impl Seg {
             pending: None,
             launch_ms: 0.0,
             mtp: mtp_w,
+            l0,
             flash: flash_w,
+            tap_tx,
+            tap_rx: Vec::new(),
             want_trace: false,
             trace: Vec::new(),
             lat: lat_bank,
@@ -6478,10 +6558,13 @@ impl Dev {
             let through = cut.windows(2).find(|r| r[0] < a.core().1 && a.core().0 < r[1]).map_or((0, layers.len()), |r| (r[0], r[1]));
             return Err(loop_cut_err(a, through.0, through.1));
         }
-        if flash.is_some() && ords.len() > 1 {
-            eprintln!("qwen4 cuda: the DFlash drafter stays off: it runs beside a stack on one card");
+        let multi_flash = ords.len() == 1 || multi_dflash_on();
+        if flash.is_some() && !multi_flash {
+            eprintln!("qwen4 cuda: the DFlash drafter stays off: disabled for multi-card stack (CMF_QWEN_MULTI_DFLASH=0)");
         }
-        let flash = flash.filter(|_| ords.len() == 1);
+        let flash = flash.filter(|_| multi_flash);
+        let total_layers = layers.len();
+        let ring_slots = if ords.len() > 1 { ords.len() + 2 } else { 1 };
         let mut segs: Vec<Seg> = Vec::with_capacity(ords.len());
         for (i, &o) in ords.iter().enumerate() {
             let c = super::ctx_at(o).map_err(|e| format!("qwen4 cuda: card {o}: {e}"))?;
@@ -6490,10 +6573,58 @@ impl Dev {
             // (`vram_budget`, a dense matrix's upload) then gets this one. Without it a thread the engine had
             // pinned (a server slot) was switched to its own card in the middle of another card's build, and the
             // rest of that build's buffers went there: three runs' scratch on card 0, out of memory at 30 GB.
-            segs.push(super::on_card(c, || Seg::new(c, globals, &layers[cut[i]..cut[i + 1]], cut[i], cfg, inv_freq, n_cap, if last { mtp } else { None }, flash, last))?);
+            segs.push(super::on_card(c, || Seg::new(c, globals, &layers[cut[i]..cut[i + 1]], cut[i], total_layers, cfg, inv_freq, n_cap, if last { mtp } else { None }, flash, ring_slots, last))?);
         }
         if segs.len() > 1 {
-            let mut direct = true;
+            if !segs.last().is_some_and(|s| s.flash.is_some()) {
+                for s in &mut segs[..ords.len() - 1] {
+                    s.tap_tx = None;
+                }
+            } else {
+                let c_last = segs.last().unwrap().k.c;
+                let mut rx = Vec::new();
+                for s in &mut segs[..ords.len() - 1] {
+                    if let Some(tr) = s.tap_tx.as_mut() {
+                        let c_src = s.k.c;
+                        let src_ptr = tr.stage.ptr;
+                        let src_stride_bytes = tr.stride_bytes;
+                        let done_ev = s.done_ev;
+                        let k_local = tr.global_slots.len();
+                        let tw_local = tr.tw_local;
+                        let global_slots = tr.global_slots.clone();
+                        let ack_armed = tr.ack_armed.clone();
+                        let item = super::on_card(c_last, || -> Res<(dflash::TapRecv, cs::CUevent)> {
+                            let _st = c_last.st.lock().unwrap();
+                            c_last.current()?;
+                            let dst = Buf::new(dflash::TAP_ROWS * tw_local * 2)?;
+                            let slots_dev = Buf::from_slice(&global_slots)?;
+                            let ack_ev = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
+                            Ok((
+                                dflash::TapRecv {
+                                    src_ctx: c_src.cuctx,
+                                    src_ptr,
+                                    src_stride_bytes,
+                                    done_ev,
+                                    k_local,
+                                    tw_local,
+                                    dst,
+                                    slots_dev,
+                                    ack_ev,
+                                    ack_armed,
+                                },
+                                ack_ev,
+                            ))
+                        })?;
+                        tr.ack_ev = item.1;
+                        rx.push(item.0);
+                    }
+                }
+                segs.last_mut().unwrap().tap_rx = rx;
+            }
+        }
+        let mut direct = false;
+        if segs.len() > 1 {
+            direct = true;
             for i in 1..segs.len() {
                 direct &= segs[i].k.c.peer_with(segs[i - 1].k.c);
             }
@@ -6506,6 +6637,14 @@ impl Dev {
                 if direct { "card to card" } else { "through the host (the cards cannot reach each other)" }
             );
         }
+        let drafter = if segs.last().is_some_and(|s| s.flash.is_some()) {
+            Some("dflash")
+        } else if segs.last().is_some_and(|s| s.mtp.is_some()) {
+            Some("mtp")
+        } else {
+            None
+        };
+        super::set_active_spread(ords.clone(), cut.clone(), direct, drafter);
         Ok(Self { segs, cut, pos: 0, launch_ms: 0.0, want_trace: false, trace: Vec::new(), mrope_key: 0 })
     }
 
@@ -6646,14 +6785,20 @@ impl Dev {
 
     /// Leave the block drafter out from now on.
     pub(crate) fn flash_off(&mut self) {
-        let seg = self.last_mut();
-        super::on_card(seg.k.c, || {
-            let _ = seg.k.c.current();
-            let _ = seg.k.c.sync();
-            // a recorded step copies the taps into the drafter's buffers
-            seg.graphs.clear();
-            seg.flash = None;
-        });
+        let last_idx = self.segs.len().saturating_sub(1);
+        for (i, seg) in self.segs.iter_mut().enumerate() {
+            super::on_card(seg.k.c, || {
+                let _ = seg.k.c.current();
+                let _ = seg.k.c.sync();
+                // a recorded step copies the taps into the drafter's buffers
+                seg.graphs.clear();
+                seg.tap_tx = None;
+                if i == last_idx {
+                    seg.flash = None;
+                    seg.tap_rx.clear();
+                }
+            });
+        }
     }
 
     /// Fill every card's arena with the experts of its layers a profile ranks hottest (`ranked`:
@@ -6675,87 +6820,6 @@ impl Dev {
         }
         self.pos = 0;
         Ok(())
-    }
-
-    /// The interleaved MRoPE positions of a prompt with images (`qwen4_vision::Media`), or none: the rotary
-    /// kernels of every card turn position p by `table[p]` while p is inside it, by p itself past it. The table's
-    /// tail sits at the plain positions (`sensenova::mrope_positions`), so decode needs nothing; a sequence without
-    /// images clears it. `sections` is the model's `[t, h, w]`; the kernels hold Qwen4's.
-    pub(crate) fn set_mrope(&mut self, key: usize, table: Option<(&[[i64; 3]], [usize; 3])>) -> Res<()> {
-        use std::sync::atomic::Ordering;
-        let key = if table.is_some() { key.max(1) } else { 0 };
-        if key == self.mrope_key {
-            return Ok(());
-        }
-        // a table half-written stays unknown: the next call writes it again
-        self.mrope_key = usize::MAX;
-        for seg in &self.segs {
-            let k = &seg.k;
-            match table {
-                None if !k.mpos_live.load(Ordering::Relaxed) => {}
-                None => {
-                    let zero = [0i32];
-                    super::on_card(k.c, || unsafe {
-                        cu::memcpy_htod_async(k.mpos.ptr, &zero, k.c.stream).map_err(derr)?;
-                        k.c.sync()
-                    })?;
-                    k.mpos_live.store(false, Ordering::Relaxed);
-                }
-                Some((pos, sections)) => {
-                    if sections != MROPE_SECTIONS {
-                        return Err(format!("qwen4 cuda: MRoPE sections {sections:?}, the kernels hold {MROPE_SECTIONS:?}"));
-                    }
-                    if 3 * pos.len() + 1 > k.mpos.bytes / 4 {
-                        return Err(format!("qwen4 cuda: a prompt of {} positions past the context ({})", pos.len(), ctx_cap()));
-                    }
-                    let mut flat = Vec::with_capacity(3 * pos.len() + 1);
-                    flat.push(pos.len() as i32);
-                    for p in pos {
-                        for &v in p {
-                            flat.push(i32::try_from(v).map_err(|_| "qwen4 cuda: an MRoPE position past i32".to_string())?);
-                        }
-                    }
-                    super::on_card(k.c, || unsafe {
-                        cu::memcpy_htod_async(k.mpos.ptr, &flat, k.c.stream).map_err(derr)?;
-                        k.c.sync()
-                    })?;
-                    k.mpos_live.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-        self.mrope_key = key;
-        Ok(())
-    }
-
-    /// Room for a vision tower beside the model: the elastic arena of the card the tower runs on (`ordinal`) gives
-    /// up its last slots until `need` bytes are free; the next sequence from position 0 maps them back (they come
-    /// back empty). Returns the bytes given and whether the arena is elastic (a card that cannot hold every expert:
-    /// the tower's own buffers then leave the card after it, `gpu::vision_release`).
-    pub(crate) fn make_room(&mut self, ordinal: i32, need: u64) -> Res<(u64, u64)> {
-        let mut gave = 0u64;
-        let mut free_after = u64::MAX;
-        for seg in &mut self.segs {
-            if seg.k.c.ordinal != ordinal {
-                continue;
-            }
-            let c = seg.k.c;
-            let (arena, held) = (&mut seg.arena, &mut seg.held);
-            gave += super::on_card(c, || -> Res<u64> {
-                let free = super::mem_free().unwrap_or(0);
-                if free >= need {
-                    return Ok(0);
-                }
-                let g = arena.shrink(c, need - free)?;
-                *held = held.saturating_sub(g);
-                c.resident.fetch_sub(g.min(c.resident.load(Ordering::Relaxed)), Ordering::Relaxed);
-                Ok(g)
-            })?;
-            free_after = free_after.min(super::on_card(c, || super::mem_free().unwrap_or(0)));
-        }
-        if gave > 0 {
-            eprintln!("qwen4 cuda: the vision tower takes {} MiB of the arena; it comes back with the prompt", gave >> 20);
-        }
-        Ok((gave, if free_after == u64::MAX { 0 } else { free_after }))
     }
 
     /// One pass through the runs in order: the first takes the embedding rows, each next one the hyper
@@ -6784,7 +6848,7 @@ impl Dev {
             if timed {
                 seg.profiler_range(true);
             }
-            super::on_card(seg.k.c, || seg.run(&layers[lo..hi], input, &own, pos0, hold, o, None))?;
+            super::on_card(seg.k.c, || seg.run(&layers[lo..hi], input, &own, pos0, hold, o, None, 0))?;
             if timed {
                 seg.profiler_range(false);
             }
@@ -6870,7 +6934,7 @@ impl Dev {
                                     let _ = t.send(());
                                 }
                             };
-                            seg.run(own_layers, input, &own, at, false, oj, Some(&taken))?;
+                            seg.run(own_layers, input, &own, at, false, oj, Some(&taken), j % (ns + 2))?;
                             ms += seg.launch_ms;
                             if last {
                                 if let Some(d) = &done_tx {
@@ -6977,6 +7041,87 @@ impl Dev {
             self.pos = seg.pos;
         }
         Ok(ok)
+    }
+
+    /// The interleaved MRoPE positions of a prompt with images (`qwen4_vision::Media`), or none: the rotary
+    /// kernels of every card turn position p by `table[p]` while p is inside it, by p itself past it. The table's
+    /// tail sits at the plain positions (`sensenova::mrope_positions`), so decode needs nothing; a sequence without
+    /// images clears it. `sections` is the model's `[t, h, w]`; the kernels hold Qwen4's.
+    pub(crate) fn set_mrope(&mut self, key: usize, table: Option<(&[[i64; 3]], [usize; 3])>) -> Res<()> {
+        use std::sync::atomic::Ordering;
+        let key = if table.is_some() { key.max(1) } else { 0 };
+        if key == self.mrope_key {
+            return Ok(());
+        }
+        // a table half-written stays unknown: the next call writes it again
+        self.mrope_key = usize::MAX;
+        for seg in &self.segs {
+            let k = &seg.k;
+            match table {
+                None if !k.mpos_live.load(Ordering::Relaxed) => {}
+                None => {
+                    let zero = [0i32];
+                    super::on_card(k.c, || unsafe {
+                        cu::memcpy_htod_async(k.mpos.ptr, &zero, k.c.stream).map_err(derr)?;
+                        k.c.sync()
+                    })?;
+                    k.mpos_live.store(false, Ordering::Relaxed);
+                }
+                Some((pos, sections)) => {
+                    if sections != MROPE_SECTIONS {
+                        return Err(format!("qwen4 cuda: MRoPE sections {sections:?}, the kernels hold {MROPE_SECTIONS:?}"));
+                    }
+                    if 3 * pos.len() + 1 > k.mpos.bytes / 4 {
+                        return Err(format!("qwen4 cuda: a prompt of {} positions past the context ({})", pos.len(), ctx_cap()));
+                    }
+                    let mut flat = Vec::with_capacity(3 * pos.len() + 1);
+                    flat.push(pos.len() as i32);
+                    for p in pos {
+                        for &v in p {
+                            flat.push(i32::try_from(v).map_err(|_| "qwen4 cuda: an MRoPE position past i32".to_string())?);
+                        }
+                    }
+                    super::on_card(k.c, || unsafe {
+                        cu::memcpy_htod_async(k.mpos.ptr, &flat, k.c.stream).map_err(derr)?;
+                        k.c.sync()
+                    })?;
+                    k.mpos_live.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        self.mrope_key = key;
+        Ok(())
+    }
+
+    /// Room for a vision tower beside the model: the elastic arena of the card the tower runs on (`ordinal`) gives
+    /// up its last slots until `need` bytes are free; the next sequence from position 0 maps them back (they come
+    /// back empty). Returns the bytes given and whether the arena is elastic (a card that cannot hold every expert:
+    /// the tower's own buffers then leave the card after it, `gpu::vision_release`).
+    pub(crate) fn make_room(&mut self, ordinal: i32, need: u64) -> Res<(u64, u64)> {
+        let mut gave = 0u64;
+        let mut free_after = u64::MAX;
+        for seg in &mut self.segs {
+            if seg.k.c.ordinal != ordinal {
+                continue;
+            }
+            let c = seg.k.c;
+            let (arena, held) = (&mut seg.arena, &mut seg.held);
+            gave += super::on_card(c, || -> Res<u64> {
+                let free = super::mem_free().unwrap_or(0);
+                if free >= need {
+                    return Ok(0);
+                }
+                let g = arena.shrink(c, need - free)?;
+                *held = held.saturating_sub(g);
+                c.resident.fetch_sub(g.min(c.resident.load(Ordering::Relaxed)), Ordering::Relaxed);
+                Ok(g)
+            })?;
+            free_after = free_after.min(super::on_card(c, || super::mem_free().unwrap_or(0)));
+        }
+        if gave > 0 {
+            eprintln!("qwen4 cuda: the vision tower takes {} MiB of the arena; it comes back with the prompt", gave >> 20);
+        }
+        Ok((gave, if free_after == u64::MAX { 0 } else { free_after }))
     }
 
     /// Run `n` tokens (their embedding rows `[n][h]`) at positions `pos0..`.
@@ -7691,7 +7836,11 @@ impl Core {
         let cw = hcq_cw(t).min(d.w);
         let nch = d.w.div_ceil(cw);
         let nl = hc.lr / 16;
-        let (dsh, ush) = (n * 16 * ((cw / 16) | 1) * 4, n * 16 * (nl | 1) * 4);
+        let (dsh, ush) = if self.c.is_volta() && prec().0 == Gemm::Half && hc_wave() {
+            (n * (cw / 16) * 20, n * nl * 20)
+        } else {
+            (n * 16 * ((cw / 16) | 1) * 4, n * 16 * (nl | 1) * 4)
+        };
         let fits = d.w.is_multiple_of(16)
             && cw.is_multiple_of(16)
             && hc.lr.is_multiple_of(16)
@@ -8685,18 +8834,32 @@ impl Core {
                 if !cpu_on {
                     arena.land();
                 }
-                let tbl_p = if cpu_on { 0 } else { arena.tbl_ptr(c, li, topk, head)? };
-                // the route is masked by the table in the backbone's layers; the head routes over all its experts
-                let mask_p = if head { 0u64 } else { tbl_p };
+                let use_tube_lean = lw.all_tubes && tube_lean_on() && self.tube_tbl.is_some();
+                let tbl_p = if cpu_on {
+                    0
+                } else if use_tube_lean {
+                    self.tube_tbl.as_ref().unwrap().ptr + (li * self.tube_tbl_stride * 8) as u64
+                } else {
+                    arena.tbl_ptr(c, li, topk, head)?
+                };
+                // the route is masked by the table in the backbone's layers; the head (and all-tube layers) routes over all its experts
+                let mask_p = if head || use_tube_lean { 0u64 } else { tbl_p };
                 let nsh = if lw.shared.is_some() { n.div_ceil(unit_rows()) } else { 0 };
                 let nu = n * topk + nsh;
                 let refs_at = s.slots.ptr + (nu * unit_words() * 4) as u64;
+                let (tsh_gu, tsh_d) = if tube_dp4a_on() {
+                    (2 * unit_rows() * (d.h / 16) * 20, unit_rows() * (d.inter / 16) * 20)
+                } else {
+                    (2 * unit_rows() * 16 * ((d.h / 16) | 1) * 4, unit_rows() * 16 * ((d.inter / 16) | 1) * 4)
+                };
+                let tbl_cap = if use_tube_lean { self.tube_tbl_stride } else { arena.tbl_stride };
                 let lean_ok = small
                     && self.lean_on()
-                    && !lw.has_tubes
+                    && (!lw.has_tubes || use_tube_lean)
+                    && (!use_tube_lean || (d.inter.is_multiple_of(16) && d.h.is_multiple_of(16) && tsh_gu <= sm.ex_max && tsh_d <= sm.ex_max))
                     && tbl_p != 0
                     && ur == unit_rows()
-                    && lw.ne <= arena.tbl_stride
+                    && lw.ne <= tbl_cap
                     && refs_at + (n * kk * 4) as u64 <= s.slots.ptr + s.slots.bytes as u64
                     && nu * unit_rows() * d.inter * 4 <= s.g.bytes
                     && nu * unit_rows() * d.h * 4 <= s.d.bytes;
@@ -8706,7 +8869,11 @@ impl Core {
                     && (1..=32).contains(&topk)
                     && topk <= lw.ne
                     && lw.ne <= 256;
-                let shared_at = lw.shared.as_ref().map_or(0u64, |b| b.ptr);
+                let shared_at = if use_tube_lean && lw.shared_tube >= 0 {
+                    self.tube_desc + lw.shared_tube as u64 * 72
+                } else {
+                    lw.shared.as_ref().map_or(0u64, |b| b.ptr)
+                };
                 if small && router_units_on() && lw.router.kind == 17 && d.h.is_multiple_of(8) {
                     if fused_route && s.tick.bytes >= 4 {
                         unsafe {
@@ -8779,6 +8946,7 @@ impl Core {
                     }
                 }
                 if !head
+                    && !use_tube_lean
                     && tbl_p != 0
                     && arena.zc_full
                     && let (Some(ub), Some(mb)) = (&arena.zc_use, &arena.zc_miss)
@@ -8788,15 +8956,39 @@ impl Core {
                 }
                 let mut lean_saved: Option<Vec<f32>> = None;
                 if lean_ok {
-                    // every pick is in the arena: the units are built on the card and nothing waits for the host
+                    // every pick is in the arena (or in the all-tube descriptor table): the units are built on the card and nothing waits for the host
                     if !fused_route {
                         go!(c, q.units, (1u32, 1), 256;
                             s.picks.ptr, tbl_p, shared_at, s.slots.ptr, refs_at, n as i32, topk as i32, kk as i32, lw.ne as i32, nu as i32, nsh as i32, s.units_meta.ptr);
                     }
-                    let gsh = (unit_rows() * (32 * (gg | 1) + gg) + 2 * t.g_rb * 32) * 4;
-                    let dsh = (unit_rows() * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
-                    self.exp_gate_up(nu, gsh, s.units_meta.ptr)?;
-                    self.exp_down(nu, dsh, s.units_meta.ptr)?;
+                    if use_tube_lean {
+                        let dp4a = tube_dp4a_on();
+                        let (rb_gu, rb_d) = (16usize, if dp4a && d.h.is_multiple_of(32) { 32usize } else { 16usize });
+                        let (k_gu, k_d) = if dp4a { (sm.tube_gu_dp4a, sm.tube_d_dp4a) } else { (sm.tube_gu, sm.tube_d) };
+                        unsafe {
+                            c.launch(
+                                k_gu,
+                                (d.inter.div_ceil(rb_gu) as u32, nu as u32),
+                                256,
+                                tsh_gu,
+                                kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, rb_gu as i32, 0i32),
+                            )
+                        }?;
+                        unsafe {
+                            c.launch(
+                                k_d,
+                                (d.h.div_ceil(rb_d) as u32, nu as u32),
+                                256,
+                                tsh_d,
+                                kargs!(s.slots.ptr, s.g.ptr, s.d.ptr, d.inter as i32, d.h as i32, rb_d as i32, 0i32),
+                            )
+                        }?;
+                    } else {
+                        let gsh = (unit_rows() * (32 * (gg | 1) + gg) + 2 * t.g_rb * 32) * 4;
+                        let dsh = (unit_rows() * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
+                        self.exp_gate_up(nu, gsh, s.units_meta.ptr)?;
+                        self.exp_down(nu, dsh, s.units_meta.ptr)?;
+                    }
                     if exp_sum4_on() && d.h.is_multiple_of(4) {
                         go!(c, sm.exp_sum4, (blocks(n * (d.h / 4)), 1), 256;
                             refs_at, s.d.ptr, s.wts.ptr, s.logits.ptr, s.blk.ptr,
@@ -9056,25 +9248,43 @@ impl Core {
                 }
                 if nu > nu_q {
                     // the tubes: 16 rows a block, both matrices staged for every row of a unit
-                    let (rb, tu) = (16usize, s.slots.ptr + (nu_q * unit_words() * 4) as u64);
-                    let tsh_gu = 2 * unit_rows() * 16 * ((d.h / 16) | 1) * 4;
-                    let tsh_d = unit_rows() * 16 * ((d.inter / 16) | 1) * 4;
+                    let dp4a = tube_dp4a_on();
+                    let (rb_gu, rb_d, tu) = (
+                        16usize,
+                        if dp4a && d.h.is_multiple_of(32) { 32usize } else { 16usize },
+                        s.slots.ptr + (nu_q * unit_words() * 4) as u64,
+                    );
+                    let (tsh_gu, tsh_d, k_gu, k_d) = if dp4a {
+                        (
+                            2 * unit_rows() * (d.h / 16) * 20,
+                            unit_rows() * (d.inter / 16) * 20,
+                            sm.tube_gu_dp4a,
+                            sm.tube_d_dp4a,
+                        )
+                    } else {
+                        (
+                            2 * unit_rows() * 16 * ((d.h / 16) | 1) * 4,
+                            unit_rows() * 16 * ((d.inter / 16) | 1) * 4,
+                            sm.tube_gu,
+                            sm.tube_d,
+                        )
+                    };
                     unsafe {
                         c.launch(
-                            sm.tube_gu,
-                            (d.inter.div_ceil(rb) as u32, (nu - nu_q) as u32),
+                            k_gu,
+                            (d.inter.div_ceil(rb_gu) as u32, (nu - nu_q) as u32),
                             256,
                             tsh_gu,
-                            kargs!(tu, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, rb as i32, nu_q as i32),
+                            kargs!(tu, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, rb_gu as i32, nu_q as i32),
                         )
                     }?;
                     unsafe {
                         c.launch(
-                            sm.tube_d,
-                            (d.h.div_ceil(rb) as u32, (nu - nu_q) as u32),
+                            k_d,
+                            (d.h.div_ceil(rb_d) as u32, (nu - nu_q) as u32),
                             256,
                             tsh_d,
-                            kargs!(tu, s.g.ptr, s.d.ptr, d.inter as i32, d.h as i32, rb as i32, nu_q as i32),
+                            kargs!(tu, s.g.ptr, s.d.ptr, d.inter as i32, d.h as i32, rb_d as i32, nu_q as i32),
                         )
                     }?;
                 }
@@ -9236,25 +9446,46 @@ impl Core {
             }
             let rows = b * ne_max;
             let mut slots = vec![0u64; b];
+            let mut tube_dscs = vec![0u64; b];
+            let mut has_cold = false;
+            let mut has_tubes = false;
             let mut rowtok = vec![-1i32; rows];
             let mut tokrow = vec![-1i32; n * topk];
             for j in 0..b {
                 let e = order[i + j];
                 slots[j] = slot_of[e];
+                if slots[j] != 0 {
+                    has_cold = true;
+                }
+                let t = lw.tubes[e];
+                if t >= 0 {
+                    tube_dscs[j] = self.tube_desc + t as u64 * 72;
+                    has_tubes = true;
+                }
                 for (r, &entry) in lists[e].iter().enumerate() {
                     rowtok[j * ne_max + r] = (entry as usize / topk) as i32;
                     tokrow[entry as usize] = (j * ne_max + r) as i32;
                 }
             }
-            self.put(s.slots.ptr, &slots)?;
-            self.put(s.rowtok.ptr, &rowtok)?;
-            self.put(s.tokrow.ptr, &tokrow)?;
-            go!(c, if d.gbits == GB_NV { q.expand_nv } else { q.expand_exp }, (blocks(d.inter * d.h / 8), (3 * b) as u32), 256;
-                s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi, d.gbits as i32);
-            for j in 0..b {
-                let t = lw.tubes[order[i + j]];
-                if t >= 0 {
-                    self.expand_tube(t as usize, j)?;
+            self.put_pin(s.rowtok.ptr, &rowtok)?;
+            self.put_pin(s.tokrow.ptr, &tokrow)?;
+            if has_cold {
+                self.put_pin(s.slots.ptr, &slots)?;
+                go!(c, if d.gbits == GB_NV { q.expand_nv } else { q.expand_exp }, (blocks(d.inter * d.h / 8), (3 * b) as u32), 256;
+                    s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi, d.gbits as i32);
+            }
+            if has_tubes {
+                if d.inter.is_multiple_of(8) && d.h.is_multiple_of(8) {
+                    self.put_pin(s.slots.ptr, &tube_dscs)?;
+                    go!(c, q.expand_tubes, (blocks(d.inter * d.h / 8), (3 * b) as u32), 256;
+                        s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi);
+                } else {
+                    for j in 0..b {
+                        let t = lw.tubes[order[i + j]];
+                        if t >= 0 {
+                            self.expand_tube(t as usize, j)?;
+                        }
+                    }
                 }
             }
             go!(c, q.gather, (blocks(rows * d.h), 1), 256; s.folded_h.ptr, s.rowtok.ptr, s.xg.ptr, rows as i32, d.h as i32, self.hi);
@@ -10848,7 +11079,7 @@ impl Seg {
     /// Run a long prompt layer-major over all `n` tokens, borrowing temporary workspace from the tail of `arena` so each
     /// spilled expert is admitted at most once per layer instead of once per chunk.
     fn forward_layer_major(&mut self, layers: &[Layer], emb: &[f32], ple: &[Vec<Vec<f32>>], pos0: usize, logits: Option<&mut Vec<f32>>) -> Res<bool> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, flash, logits_pin, .. } = self;
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, l0, flash, logits_pin, .. } = self;
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
         let n = emb.len() / d.h;
@@ -10973,7 +11204,7 @@ impl Seg {
                         && t1 > tap0
                     {
                         let s0 = t0.max(tap0);
-                        k.flash_tap_slice(f, li, s.folded.ptr + ((s0 - t0) * d.h * 4) as u64, t1 - s0, s0 - tap0)?;
+                        k.flash_tap_slice(f, *l0 + li, s.folded.ptr + ((s0 - t0) * d.h * 4) as u64, t1 - s0, s0 - tap0)?;
                     }
                     match &mut lw.mix {
                         Mix::Gdn(g) => k.gdn(g, nt, false)?,
@@ -11078,8 +11309,8 @@ impl Seg {
     /// `taken`: called once the input is on this card (a peer copy that has finished): the card before may
     /// then go on with its next part.
     #[allow(clippy::too_many_arguments)]
-    fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>) -> Res<()> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, flash, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
+    fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>, tap_slot: usize) -> Res<()> {
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
             self;
         let t_run = Instant::now();
         let k = &*k;
@@ -11115,6 +11346,12 @@ impl Seg {
         }
         let _st = c.st.lock().unwrap();
         c.current()?;
+        if tap_slot == 0
+            && let Some(tr) = tap_tx.as_ref()
+            && tr.ack_armed.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            unsafe { cs::cuStreamWaitEvent(c.stream, tr.ack_ev, 0) }.result().map_err(derr)?;
+        }
         // zero copy with swaps: the last window's hottest misses come into the arena before this pass
         if arena.zc_full && arena.zc_use.is_some() {
             arena.zc_adapt(c, layers, &k.d, &k.q)?;
@@ -11195,7 +11432,9 @@ impl Seg {
         let fuse = !tr && std::env::var("CMF_QWEN_FUSE_INJ").map(|v| v != "0").unwrap_or(true);
         // `CMF_QWEN_CUDA_GRAPH=1`: the step's runs of launches as graphs, when nothing in them waits for the host
         // (every MoE layer on the lean route the last time these rows ran without them) or reads a host pointer
+        let tubes_lean = tube_lean_on() && k.tube_tbl.is_some() && lws.iter().all(|l| l.moe.all_tubes);
         let graph = graph_on()
+            && tap_slot == 0
             && k.small(n)
             && !tr
             && !k.range
@@ -11206,19 +11445,20 @@ impl Seg {
             && std::env::var_os("CMF_QWEN_LEAN_CHECK").is_none()
             // under zero copy with swaps an expert on its way is read in place until it lands, between passes
             && (arena.inflight.is_empty() || (arena.zc_full && arena.zc_use.is_some()))
-            // every expert outside the arena mapped for the card (zero copy, `zc_full`) routes as a whole arena
-            // does: the units come from the address table, which is current before every capture and replay
-            && (arena.zc_full || (arena.zc.is_empty() && arena.whole()))
-            && whole_route()
+            // every expert outside the arena mapped for the card (zero copy, `zc_full`) or held in 8-bit tubes
+            // routes as a whole arena does: the units come from the address table, current before every capture and replay
+            && (arena.zc_full || tubes_lean || (arena.zc.is_empty() && arena.whole()))
+            && (whole_route() || tubes_lean)
             && lean_rows.contains(&(n, hold))
             && lws.iter().all(|l| {
-                l.lat.is_none() && !l.moe.has_tubes && !matches!(&l.mix, Mix::Gdn(g) if g.qkv.q8().is_none() || g.z.q8().is_none() || g.out.q8().is_none())
+                l.lat.is_none()
+                    && (!l.moe.has_tubes || tubes_lean)
+                    && !matches!(&l.mix, Mix::Gdn(g) if g.qkv.q8().is_none() || g.z.q8().is_none() || g.out.q8().is_none())
             });
         let qsa_fast = k.small(n)
             && !tr
             && !k.range
             && qsa_graph_on()
-            && !c.is_volta()
             && d.groups <= 8
             && d.hd <= 256
             && d.hd.is_multiple_of(32)
@@ -11289,6 +11529,7 @@ impl Seg {
                 gr.sig.push((1u64 << 62) | ((l.last_loop as u64) << 32) | l.passes as u64);
             }
         }
+        let wait_done_ev = matches!(input, In::Peer { ev: Some(_), .. });
         match input {
             In::Emb(emb) => {
                 k.put_rows(s.emb.ptr, emb)?;
@@ -11411,7 +11652,9 @@ impl Seg {
             if gr.go(graphs)? {
                 k.hc_mix_inj(&lw.attn, s.hyper.ptr, n, pend)?;
                 if let Some(f) = flash.as_ref() {
-                    k.flash_tap(f, li, n)?;
+                    k.flash_tap(f, *l0 + li, n)?;
+                } else if let Some(tr) = tap_tx.as_ref() {
+                    k.flash_tap_relay(tr, li, n, tap_slot)?;
                 }
             }
             pend = false;
@@ -11583,6 +11826,7 @@ impl Seg {
         }
         // the block drafter's context: a window's rows before it is known which of them stand
         if let Some(f) = flash.as_mut() {
+            k.flash_recv_taps(f, tap_rx, n, tap_slot, wait_done_ev)?;
             k.flash_keep(f, pos0, n)?;
         }
         if let Some(ids) = deferred_ids {

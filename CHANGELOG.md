@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.48] — 2026-12-16
+
 ### Added
+- Qwen4-35B-A3B reads pictures (#262): `qwen4-35b-a3b.vision.cmf`, the model's Qwen3-VL vision encoder (27 blocks, f16),
+  is found beside the model (`CMF_QWEN_VISION` names another path) and is written by
+  `cortiq convert --vision-sidecar`. `cortiq run --image` and `cortiq serve` (OpenAI `image_url` parts: `data:` URL,
+  `http(s)://` link or a server path) take pictures on CUDA and on the CPU; a Vulkan/Metal run refuses them.
+  Pictures are resized as Qwen's processor does it (`CMF_QWEN_IMAGE_MAX_PIXELS`, 1 048 576 by default) and placed with
+  interleaved M-RoPE positions (a per-card position table read by the CUDA rope kernels, CUDA graphs stay on). On a
+  card the experts fill, the encoder borrows about 2 GB of the expert arena and gives it back with the prompt
+  (`CMF_QWEN_VISION_KEEP`). Checked against transformers in f32: encoder output cosine 1.000000, positions identical to
+  `get_rope_index`. On an RTX PRO 6000: a 1600×1200 picture in 0.48 s (0.79 s held to 16 GB), decode after it as fast
+  as after text.
+- Qwen4-35B-A3B on several CUDA cards with DFlash 2 (#263): the drafter's taps travel between the cards
+  (`CMF_QWEN_MULTI_DFLASH=0` keeps multi-card stacks on MTP); `CMF_DFLASH_ANY_TRUNK=1` lets a DFlash sidecar converted
+  for another file of the same model draft for this one.
+- Web UI (#263): the cards of a multi-GPU pipeline (architecture, layers, resident memory, P2P/NVLink, load,
+  temperature, power), card choice in Settings, and `capabilities.vision` for Qwen4 with its vision encoder; EN/RU/ZH.
 - DeepSeek-V4.1-Flash on compute capability 7.0 (`Tesla V100`) and across several CUDA cards: software bf16 paths,
   emulated/bypassed decode-row mma (`CMF_HYB_VDOT`, `CMF_HYB_VRAW`), peer expert cards with weighted dealing
   (`CMF_DSV41_DEAL`), prompt calls running experts where held (`CMF_DSV41_SPREAD`), per-pick telemetry
@@ -19,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cold-disk pre-faulting (`CMF_DSV41_DISK_PREFAULT`), and spike-resistant `DSpark` adaptive pricing.
 
 ### Performance
+- Qwen4-35B-A3B `q8_2f` on Tesla V100 (compute capability 7.0, #263): the QSA decode kernels and full-step CUDA graphs
+  run on Volta; layers whose experts are all 8-bit tubes keep routing on the card (`CMF_QWEN_TUBE_LEAN`, on by
+  default on every card) through low-shared-memory `__dp4a` tube kernels (`CMF_QWEN_TUBE_DP4A`); `__dp4a`
+  hyper-connection kernels and batched prompt tube expansion on Volta. On 4× Tesla V100-SXM2 32 GB (512 greedy
+  tokens, 16K-token prompt; conversation / JSON / prose): plain decode 89.4 → 95.4 tok/s and prompt 4 841 → 5 783
+  tok/s, MTP 133.6 / 161.9 / 124.7 → 141.4 / 175.8 / 143.4 tok/s, DFlash 2 145.6 / 269.8 / 131.3 tok/s; on 2 cards
+  DFlash 2 151.6 / 290.6 / 139.9 tok/s. Perplexity unchanged (prose 5.367 vs 5.375, code 5.631 vs 5.649).
 - DeepSeek-V4.1-Flash-1214 (full 400.5 GB `q4tp` float, `CMF_DSV41_HOST_EXACT=1`, `CMF_SDOT=0`, greedy 256 tokens) on
   4x Tesla V100-SXM2 32 GB + 14-core Xeon E5-2690 v4 (184 GB DDR4-2400): `4.2 tok/s` baseline → `8.2 tok/s` (AVX2 +
   `UNIQUE`) → `11.0 tok/s` (`RAM_RAW + RAM_GB=105 + CALL_SLOTS=256 + DEAL=0.4`) → `12.7 tok/s` (`13.6` warm,

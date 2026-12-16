@@ -83,6 +83,9 @@ pub struct Engine {
     /// The ceiling on the card's memory (`CMF_GPU_VRAM_MB`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
+    /// Selected CUDA card ordinals (`CMF_CUDA_DEVICES`, e.g. `"0,1,2,3"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cards: Option<String>,
     /// Drafted tokens: dflash, mtp or off (`CMF_DFLASH`, `CMF_MTP`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drafts: Option<String>,
@@ -107,11 +110,20 @@ pub struct Plan {
     pub engine: Engine,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CardChoice {
+    pub index: usize,
+    pub name: String,
+    pub memory_total_mb: u64,
+}
+
 /// What this start can offer for a value of [`Engine`]; an empty list hides
 /// the field.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Choices {
     pub device: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<CardChoice>,
     pub drafts: Vec<String>,
     pub attention: Vec<String>,
     pub skill: Vec<String>,
@@ -333,6 +345,20 @@ async fn restart(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer
     }
     if e.device.as_ref().is_some_and(|d| !c.choices.device.contains(d)) {
         return refuse(StatusCode::BAD_REQUEST, &format!("device: one of {:?}", c.choices.device));
+    }
+    if let Some(cards) = &e.cards {
+        let mut seen = Vec::new();
+        for p in cards.split(',').map(str::trim) {
+            let Ok(idx) = p.parse::<usize>() else {
+                return refuse(StatusCode::BAD_REQUEST, "cards: comma-separated GPU indices");
+            };
+            if !seen.contains(&idx) {
+                seen.push(idx);
+            }
+        }
+        if seen.is_empty() {
+            return refuse(StatusCode::BAD_REQUEST, "cards: select at least one GPU");
+        }
     }
     let Some(tx) = c.restart.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return refuse(StatusCode::CONFLICT, "the server is already restarting");

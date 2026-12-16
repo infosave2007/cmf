@@ -224,9 +224,13 @@ function renderTop() {
 
 function renderOverview() {
   const m = info.model, d = device(), done = answered();
+  const cards = Array.isArray(d.cards) ? d.cards : [];
+  const activeCards = cards.filter((c) => c.active);
+  const activeCount = d.active_count || activeCards.length;
+  const multiGpu = d.gpu && activeCount > 1;
   $("ov-model").textContent = m.id;
   $("ov-facts").textContent = [
-    d.gpu ? `${d.name} · ${d.api}` : t("device.cpu"),
+    d.gpu ? (multiGpu ? `${activeCount} × ${d.name} · ${d.api}` : `${d.name} · ${d.api}`) : t("device.cpu"),
     t("fact.context", { n: num(info.connection.context_window) }),
     info.slots.total > 1 ? t("fact.slots", { n: num(info.slots.total) }) : null,
   ].filter(Boolean).join(" · ");
@@ -251,14 +255,30 @@ function renderOverview() {
   // computer's, and a processor has its threads.
   const counted = d.gpu && d.memory_used_mb !== undefined, limit = d.memory_limit_mb;
   $("t-device-title").textContent = counted ? t("tile.vram") : t("tile.device");
-  $("t-device").textContent = counted ? num(d.memory_used_mb / 1024, 1) : d.gpu ? d.name : t("device.cpu");
+  $("t-device").textContent = counted ? num(d.memory_used_mb / 1024, 1) : d.gpu ? (multiGpu ? `${activeCount} × ${d.name}` : d.name) : t("device.cpu");
   $("t-device").parentElement.classList.toggle("text", !counted);
   $("t-device-unit").textContent = counted ? t("unit.gb") : "";
   $("t-device-bar").hidden = !(counted && limit > 0);
   if (counted && limit > 0) $("t-device-bar").firstElementChild.style.width = `${Math.min(100, (d.memory_used_mb / limit) * 100)}%`;
   $("t-device-sub").textContent = counted
-    ? (limit > 0 ? t("tile.vramOf", { n: num(limit / 1024, 1) }) : d.name)
+    ? (limit > 0
+      ? (multiGpu ? t("tile.vramCards", { n: num(limit / 1024, 1), c: num(activeCount) }) : t("tile.vramOf", { n: num(limit / 1024, 1) }))
+      : d.name)
     : d.gpu ? t("tile.shared", { api: d.api }) : t("tile.threads", { n: num(d.threads) });
+
+  const showGpus = cards.length > 1;
+  $("gpus-card").hidden = !showGpus;
+  if (showGpus) {
+    const modeKey = d.mode === "replica" ? "gpus.modeReplica" : d.mode === "pipeline" ? "gpus.modePipeline" : "gpus.modeSingle";
+    const linkKey = d.peer_p2p ? "gpus.linkP2p" : "gpus.linkHost";
+    $("gpus-sub").textContent = t("gpus.summary", {
+      active: num(activeCount),
+      total: num(cards.length),
+      mode: t(modeKey),
+      link: d.mode === "pipeline" ? t(linkKey) : "CUDA",
+    });
+    draw("gpus", [lang, cards, m.layers], () => cards.map((c) => renderGpuCard(c, m.layers)));
+  }
 
   drawChart(done.slice(0, 30).reverse());
   draw("quick", [lang, info.connection, origin()], () =>
@@ -267,11 +287,13 @@ function renderOverview() {
   const newest = log.requests.slice(0, 5);
   draw("recent", [lang, newest], () => (newest.length ? requestTable(newest, true) : emptyRequests()));
 
+  const linkLabel = d.mode === "pipeline" ? t(d.peer_p2p ? "gpus.linkP2p" : "gpus.linkHost") : null;
   const facts = [
     [t("fact.file"), m.file],
     [t("fact.arch"), `${m.architecture} · ${t("fact.layers", { n: num(m.layers) })}`],
     [t("fact.params"), m.params >= 1e9 ? t("fact.billion", { n: num(m.params / 1e9, 1) }) : t("fact.million", { n: num(m.params / 1e6) })],
     [t("fact.quant"), m.weights.map((w) => `${w.format} ${num(w.share * 100)} %`).join(", ")],
+    multiGpu ? [t("gpus.title"), [`${num(activeCount)} × ${d.name}`, linkLabel].filter(Boolean).join(" · ")] : null,
     [t("fact.tools"), info.capabilities.tools ? t("yes") : t("no")],
     m.skills.length ? [t("fact.skills"), m.skills.join(", ")] : null,
     [t("fact.uptime"), span(info.performance.uptime_seconds)],
@@ -283,6 +305,61 @@ function renderOverview() {
   draw("masks", [lang, masks, info.active_task], () => masks.map((k) =>
     el("button", { type: "button", class: "mask", "aria-pressed": String(k.name === info.active_task), onclick: () => switchMask(k.name) },
       el("b", {}, k.name), el("small", {}, t("masks.off", { n: num(k.sparsity * 100) })))));
+}
+
+function renderGpuCard(c, totalLayers) {
+  const cap = c.memory_limit_mb || c.memory_total_mb || 0;
+  const used = c.memory_used_mb !== undefined ? c.memory_used_mb : c.resident_mb;
+  const pct = cap > 0 && used !== undefined ? Math.min(100, (used / cap) * 100) : 0;
+  const barCls = pct >= 92 ? "bar bad" : pct >= 78 ? "bar warn" : "bar";
+  const tagName = (tag) => tag === "head" ? t("gpus.head") : tag === "dflash" ? "DFlash" : tag === "mtp" ? "MTP" : tag;
+  const tags = [
+    el("span", { class: `tag ${c.active ? "done" : ""}` }, t(c.active ? "gpus.active" : "gpus.idle")),
+    ...(c.tags || []).map((tg) => el("span", { class: `tag ${tg === "dflash" || tg === "mtp" ? "draft" : "role"}` }, tagName(tg))),
+  ];
+  const head = el("div", { class: "gpu-head" },
+    el("span", { class: "gpu-id" }, el("i"), t("gpus.card", { n: num(c.index) })),
+    el("div", { class: "gpu-tags" }, ...tags));
+  const subName = [c.name, c.arch].filter(Boolean).join(" · ");
+
+  let layersBox = null;
+  if (c.layers && totalLayers > 0) {
+    const [a, b] = c.layers;
+    const spanEl = el("span", { class: "layer-span" });
+    spanEl.style.left = `${(a / totalLayers) * 100}%`;
+    spanEl.style.width = `${Math.max(4, ((b - a) / totalLayers) * 100)}%`;
+    layersBox = el("div", { class: "gpu-layers" },
+      el("div", { class: "gpu-layers-row" },
+        el("span", {}, t("gpus.layers", { a: num(a), b: num(b - 1) })),
+        c.resident_mb > 0 ? el("span", {}, t("gpus.resident", { n: num(c.resident_mb / 1024, 1) })) : null),
+      el("div", { class: "layer-track" }, spanEl));
+  }
+
+  let vramBox = null;
+  if (used !== undefined && cap > 0) {
+    const fill = el("i");
+    fill.style.width = `${pct}%`;
+    vramBox = el("div", { class: "gpu-vram" },
+      el("div", { class: "gpu-vram-row" },
+        el("b", {}, t("gpus.vramOf", { u: num(used / 1024, 1), t: num(cap / 1024, 1) })),
+        el("span", { class: "muted" }, `${num(pct)} %`)),
+      el("div", { class: barCls }, fill));
+  }
+
+  const metaItems = [
+    c.utilization_pct !== undefined ? t("gpus.load", { n: num(c.utilization_pct) }) : null,
+    c.temperature_c !== undefined ? `${num(c.temperature_c)} °C` : null,
+    c.power_w !== undefined ? `${num(c.power_w)} W` : null,
+    c.memory_limit_mb && c.memory_total_mb && c.memory_limit_mb < c.memory_total_mb
+      ? t("gpus.vramLimit", { n: num(c.memory_limit_mb / 1024, 1) }) : null,
+  ].filter(Boolean);
+
+  return el("article", { class: `gpu-card${c.active ? "" : " idle"}` },
+    head,
+    el("div", { class: "gpu-name", title: subName }, subName),
+    layersBox,
+    vramBox,
+    metaItems.length ? el("div", { class: "gpu-meta" }, ...metaItems.map((txt) => el("span", {}, txt))) : null);
 }
 
 async function switchMask(task) {

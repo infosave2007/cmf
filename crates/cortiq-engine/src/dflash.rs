@@ -467,6 +467,15 @@ fn bound(side: &CmfModel, g: &Geometry, main: &CmfModel) -> Result<(), String> {
     let want = side.header.provenance.as_ref().and_then(|p| p["base_binding"]["trunk_hash64"].as_str().map(str::to_string));
     let have = format!("{:016x}", main.trunk_hash());
     if want.as_deref() != Some(have.as_str()) {
+        let want_arch = side.header.provenance.as_ref().and_then(|p| p["base_binding"]["arch_name"].as_str());
+        if want_arch == Some(a.arch_name.as_str()) && std::env::var("CMF_DFLASH_ANY_TRUNK").as_deref() == Ok("1") {
+            eprintln!(
+                "qwen4 cuda: DFlash sidecar trunk {} differs from {have} (same arch {} and geometry); continuing via CMF_DFLASH_ANY_TRUNK=1",
+                want.as_deref().unwrap_or("?"),
+                a.arch_name
+            );
+            return Ok(());
+        }
         return Err(format!("it was converted for the trunk {}, this one is {have}", want.as_deref().unwrap_or("?")));
     }
     Ok(())
