@@ -426,7 +426,7 @@ fn processor(model: &CmfModel) -> Result<SnProcessor, String> {
 }
 
 /// Replace image parts with `{"type": "image"}` and collect the sources.
-fn normalize(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>), String> {
+pub(crate) fn normalize(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>), String> {
     let mut messages = messages.to_vec();
     let mut items = Vec::new();
     for message in &mut messages {

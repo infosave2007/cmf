@@ -61,7 +61,7 @@ mod sam3;
 pub use sam3::{sam3_attn_core, sam3_attn_sep, sam3_conv2d, sam3_convt2x2, sam3_mm, sam3_text, sam3_trunk};
 #[path = "vit.rs"]
 mod vit;
-pub use vit::{sam_encode, vit_encode};
+pub use vit::{sam_encode, vit_encode, vit_release};
 #[path = "lfm_vis.rs"]
 mod lfm_vis;
 pub use lfm_vis::lfm3_vis_encode;
@@ -2376,6 +2376,21 @@ pub fn h3_release() {
     let mut st = c.st.lock().unwrap();
     let _ = c.sync();
     st.h3.release();
+}
+
+/// A vision tower is done on a card that has no room to keep it: its encoder's weights, the weights `h3_gemm_nt`
+/// kept for its patch embedding and merger, and the working buffers leave the card.
+pub fn vision_release() {
+    vit_release();
+    let Some(c) = ctx() else { return };
+    if c.current().is_err() {
+        return;
+    }
+    let mut st = c.st.lock().unwrap();
+    let _ = c.sync();
+    st.h3.nt_w.clear();
+    st.h3.nt_w_bytes = 0;
+    st.h3.bufs.clear();
 }
 
 /// Bytes of chain weights resident on the card (in their codec).

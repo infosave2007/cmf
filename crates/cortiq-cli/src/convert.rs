@@ -6270,6 +6270,131 @@ pub fn write_mimo_mtp_sidecar(
     Ok(out)
 }
 
+// ── Qwen4-35B-A3B vision sidecar (`qwen4-35b-a3b.vision.cmf`) ───────────
+//
+// The checkpoint's Qwen3-VL style tower (`model.visual.*`: 27 blocks at 1152, a 2x2 merger to the text model's
+// 2048, no deepstack) as `vis.*` for `qwen3vis`, f16, with `vis.config_json`, the image processor settings and the
+// image token ids in the provenance. One tower serves every quant of the model: the runtime finds it beside the
+// model file (`qwen4_vision::sidecar_path`).
+
+/// Write the vision sidecar of a Qwen4 MoE checkpoint directory to `output`.
+pub fn write_qwen4_vision_sidecar(model_dir: &Path, output: &Path) -> anyhow::Result<PathBuf> {
+    let read_json = |name: &str| -> anyhow::Result<serde_json::Value> {
+        let p = model_dir.join(name);
+        Ok(serde_json::from_str(&fs::read_to_string(&p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?)?)
+    };
+    let config = read_json("config.json")?;
+    let model_type = config.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
+    anyhow::ensure!(is_qwen4_family(model_type), "vision sidecar: a Qwen4 checkpoint is needed (model_type {model_type})");
+    let processor = read_json("preprocessor_config.json")?;
+    let mut vision_cfg = config.get("vision_config").cloned().ok_or_else(|| anyhow::anyhow!("vision sidecar: config.json has no vision_config"))?;
+    if let Some(obj) = vision_cfg.as_object_mut() {
+        obj.entry("deepstack_visual_indexes").or_insert_with(|| serde_json::json!([]));
+    }
+    anyhow::ensure!(
+        vision_cfg["deepstack_visual_indexes"].as_array().is_some_and(|a| a.is_empty()),
+        "vision sidecar: a tower with deepstack mergers is not this model's"
+    );
+    let tc = config.get("text_config").unwrap_or(&config);
+    let text_hidden = tc.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(0);
+    anyhow::ensure!(
+        vision_cfg.get("out_hidden_size").and_then(|v| v.as_u64()) == Some(text_hidden),
+        "vision sidecar: the merger's width differs from the text model's {text_hidden}"
+    );
+    let rope = tc.get("rope_parameters").or_else(|| tc.get("rope_scaling"));
+    let sections = rope
+        .and_then(|r| r.get("mrope_section"))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("vision sidecar: the text model states no mrope_section"))?;
+    anyhow::ensure!(
+        rope.and_then(|r| r.get("mrope_interleaved")).and_then(|v| v.as_bool()) == Some(true),
+        "vision sidecar: only the interleaved MRoPE layout is implemented"
+    );
+    let ids = |k: &str| config.get(k).and_then(|v| v.as_u64()).ok_or_else(|| anyhow::anyhow!("vision sidecar: config.json has no {k}"));
+    let token_ids = serde_json::json!({
+        "image_token_id": ids("image_token_id")?,
+        "video_token_id": ids("video_token_id")?,
+        "vision_start_token_id": ids("vision_start_token_id")?,
+        "vision_end_token_id": ids("vision_end_token_id")?,
+    });
+
+    let mut files: Vec<String> = Vec::new();
+    let idx_path = model_dir.join("model.safetensors.index.json");
+    if idx_path.exists() {
+        let idx: serde_json::Value = serde_json::from_str(&fs::read_to_string(&idx_path)?)?;
+        if let Some(map) = idx.get("weight_map").and_then(|m| m.as_object()) {
+            for (name, file) in map {
+                if let (true, Some(f)) = (name.starts_with("model.visual."), file.as_str()) {
+                    if !files.iter().any(|x| x == f) {
+                        files.push(f.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        files.push("model.safetensors".into());
+    }
+    files.sort();
+    let sources: Vec<SafeTensors> = files.iter().map(|f| open_safetensors(&model_dir.join(f))).collect::<anyhow::Result<_>>()?;
+    let mut tensors: Vec<TensorSpec> = Vec::new();
+    for src in &sources {
+        for m in &src.tensors {
+            let Some(rest) = m.name.strip_prefix("model.visual.") else { continue };
+            let name = match rest.strip_prefix("patch_embed.proj.") {
+                Some(r) => format!("vis.patch_embed.{r}"),
+                None => format!("vis.{rest}"),
+            };
+            let vals = to_f32(&m.dtype, src.bytes(m)).map_err(|e| anyhow::anyhow!("{}: {e}", m.name))?;
+            anyhow::ensure!(vals.iter().all(|v| v.is_finite()), "vision sidecar: {} holds a value that is not finite", m.name);
+            tensors.push(TensorSpec { name, dtype: TensorDtype::F16, shape: m.shape.clone(), data: encode_f16(&vals) });
+        }
+    }
+    let depth = vision_cfg.get("depth").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    // 12 a block, the merger's 6, the patch embedding's 2 and the position table
+    let want = depth * 12 + 9;
+    anyhow::ensure!(tensors.len() == want, "vision sidecar: {} vision tensors in {files:?}, {want} expected", tensors.len());
+    tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    let cfg_bytes = serde_json::to_vec(&vision_cfg)?;
+    tensors.push(TensorSpec { name: "vis.config_json".into(), dtype: TensorDtype::U8, shape: vec![cfg_bytes.len()], data: cfg_bytes });
+    let header = CmfHeader {
+        format: "cmf".into(),
+        version: CMF_VERSION,
+        arch: build_arch(&config)?,
+        quant_type: QuantType::F16,
+        provenance: Some(serde_json::json!({
+            "kind": "qwen4_vision_sidecar",
+            "source": model_dir.display().to_string(),
+            "source_files": files,
+            "qwen4_vision": {
+                "processor": processor,
+                "config": token_ids,
+                "mrope_section": sections,
+                "mrope_interleaved": true,
+            },
+            "names": "vis.{patch_embed,pos_embed,blocks.N.{norm1,attn.qkv,attn.proj,norm2,mlp.linear_fc1,mlp.linear_fc2},merger.{norm,linear_fc1,linear_fc2}}",
+            "converter": format!("cortiq {}", env!("CARGO_PKG_VERSION")),
+        })),
+        tokenizer_config: None,
+        section_hashes: None,
+        skills: Vec::new(),
+        shard: None,
+        calibration: None,
+        routing: None,
+        genome: None,
+        lineage: Vec::new(),
+        router: None,
+        segments: Vec::new(),
+    };
+    if let Some(dir) = output.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    cortiq_core::CmfModel::write(output, &header, &tensors, None, None)?;
+    Ok(output.to_path_buf())
+}
+
 // ── MiniCPM-V 4.7 DSpark sidecar (`<stem>.dspark.cmf`) ──────────────────
 //
 // DSpark is Qwen3 DFlash, not the MTP architecture carried by some CMF

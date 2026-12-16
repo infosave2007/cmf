@@ -1048,6 +1048,18 @@ extern "C" __global__ void __launch_bounds__(128) q4_gdn_conv_prep4(
 
 // ---------------------------------------------------------------- QSA
 
+// The position a rotary frequency `i` turns by at sequence position `pos`. A prompt with images carries a table of
+// interleaved MRoPE positions (Qwen3-VL `apply_interleaved_mrope`): `mpos[0]` positions are covered, position p's
+// (t, h, w) at `mpos[1 + 3p ..]`; frequency i reads h at 1, 4, ... below 3*sec_h, w at 2, 5, ... below 3*sec_w,
+// t elsewhere (`msec` = sec_h | sec_w << 8). Without a table, and past its end, the position is `pos` itself.
+__device__ __forceinline__ int q4_mrope_pos(const int* __restrict__ mpos, int msec, int pos, int i)
+{
+    if (mpos == nullptr || pos < 0 || pos >= mpos[0]) return pos;
+    const int sh = msec & 255, sw = (msec >> 8) & 255;
+    const int axis = (i % 3 == 1 && i < 3 * sh) ? 1 : ((i % 3 == 2 && i < 3 * sw) ? 2 : 0);
+    return mpos[1 + 3 * pos + axis];
+}
+
 #if Q4_V100
 // Head-wise zero-centred RMS norm, then rotary, a block per (item, head).
 // The value is the mean of `nsum` consecutive source rows (1 = the row
@@ -1060,7 +1072,7 @@ extern "C" __global__ void q4_norm_rope(const float* __restrict__ src, float* __
                                         const float* __restrict__ w, const float* __restrict__ invf,
                                         int heads, int hd, u64 sstride, u64 shead, u64 dstride, u64 dhead,
                                         int dgroup, u64 dgstride, int rot, int nfreq, int pos0, int pstep,
-                                        int nsum, double eps)
+                                        int nsum, double eps, const int* __restrict__ mpos, int msec)
 { PDL_PRO();
     __shared__ float sv[256];
     __shared__ acc64 red[256];
@@ -1103,7 +1115,7 @@ extern "C" __global__ void q4_norm_rope(const float* __restrict__ src, float* __
     float out = sv[d];
     if (d < rd) {
         const int i = d < hf ? d : d - hf;
-        const float ang = (float)(pos0 + (int)item * pstep) * invf[i];
+        const float ang = (float)q4_mrope_pos(mpos, msec, pos0 + (int)item * pstep, i) * invf[i];
         const float a = cosf(ang), b = sinf(ang);
         out = d < hf ? sv[d] * a - sv[d + hf] * b : sv[d] * a + sv[d - hf] * b;
     }
@@ -1121,7 +1133,7 @@ extern "C" __global__ void q4_norm_rope(const float* __restrict__ src, float* __
                                         const float* __restrict__ w, const float* __restrict__ invf,
                                         int heads, int hd, u64 sstride, u64 shead, u64 dstride, u64 dhead,
                                         int dgroup, u64 dgstride, int rot, int nfreq, int pos0, int pstep,
-                                        int nsum, double eps)
+                                        int nsum, double eps, const int* __restrict__ mpos, int msec)
 { PDL_PRO();
     __shared__ float sv[256];
     __shared__ acc64 red[256];
@@ -1148,7 +1160,7 @@ extern "C" __global__ void q4_norm_rope(const float* __restrict__ src, float* __
     float out = sv[d];
     if (d < rd) {
         const int i = d < hf ? d : d - hf;
-        const float ang = (float)(pos0 + (int)item * pstep) * invf[i];
+        const float ang = (float)q4_mrope_pos(mpos, msec, pos0 + (int)item * pstep, i) * invf[i];
         const float a = cosf(ang), b = sinf(ang);
         out = d < hf ? sv[d] * a - sv[d + hf] * b : sv[d] * a + sv[d - hf] * b;
     }
@@ -1157,7 +1169,8 @@ extern "C" __global__ void q4_norm_rope(const float* __restrict__ src, float* __
 #endif
 
 __device__ __forceinline__ float norm_rope_elem(float v, int hd, const float* __restrict__ w, const float* __restrict__ invf,
-                                              int rot, int nfreq, int pos, float* sv, acc64* red, double eps)
+                                              int rot, int nfreq, int pos, float* sv, acc64* red, double eps,
+                                              const int* __restrict__ mpos, int msec)
 {
     const int d = threadIdx.x;
 #if !F64OPS
@@ -1192,7 +1205,7 @@ __device__ __forceinline__ float norm_rope_elem(float v, int hd, const float* __
     float out = sv[d];
     if (d < rd) {
         const int i = d < hf ? d : d - hf;
-        const float ang = (float)pos * invf[i];
+        const float ang = (float)q4_mrope_pos(mpos, msec, pos, i) * invf[i];
         const float a = cosf(ang), b = sinf(ang);
         out = d < hf ? sv[d] * a - sv[d + hf] * b : sv[d] * a + sv[d - hf] * b;
     }
@@ -1215,7 +1228,8 @@ extern "C" __global__ void q4_norm_rope_g(const float* __restrict__ src, float* 
                                           const float* __restrict__ w, const float* __restrict__ invf,
                                           int heads, int hd, u64 sstride, u64 shead, u64 dstride, u64 dhead,
                                           int dgroup, u64 dgstride, int rot, int nfreq, const int* __restrict__ pos_p,
-                                          u64 dst_pos_stride, int pstep, int nsum, double eps)
+                                          u64 dst_pos_stride, int pstep, int nsum, double eps,
+                                          const int* __restrict__ mpos, int msec)
 { PDL_PRO();
     __shared__ float sv[256];
     __shared__ acc64 red[256];
@@ -1227,7 +1241,7 @@ extern "C" __global__ void q4_norm_rope_g(const float* __restrict__ src, float* 
     if (d < hd) {
         for (int j = 0; j < nsum; j++) v += src[(item * nsum + j) * sstride + (u64)head * shead + d] / (float)nsum;
     }
-    const float out = norm_rope_elem(v, hd, w, invf, rot, nfreq, pos0 + (int)item * pstep, sv, red, eps);
+    const float out = norm_rope_elem(v, hd, w, invf, rot, nfreq, pos0 + (int)item * pstep, sv, red, eps, mpos, msec);
     if (d < hd) {
         dst[(u64)pos0 * dst_pos_stride + item * dstride + (u64)(head / dgroup) * dgstride + (u64)(head % dgroup) * dhead + d] = out;
     }
@@ -1236,7 +1250,7 @@ extern "C" __global__ void q4_norm_rope_g(const float* __restrict__ src, float* 
 extern "C" __global__ void q4_qsa_bkey_g(const float* __restrict__ ikraw, float* __restrict__ bkey,
                                          const float* __restrict__ w, const float* __restrict__ invf,
                                          int idim, int rot, int nfreq, const int* __restrict__ pos_p,
-                                         int n, int cr, double eps)
+                                         int n, int cr, double eps, const int* __restrict__ mpos, int msec)
 { PDL_PRO();
     __shared__ float sv[256];
     __shared__ acc64 red[256];
@@ -1247,7 +1261,7 @@ extern "C" __global__ void q4_qsa_bkey_g(const float* __restrict__ ikraw, float*
     if (d < idim) {
         for (int j = 0; j < cr; j++) v += ikraw[((u64)blk * cr + j) * idim + d] / (float)cr;
     }
-    const float out = norm_rope_elem(v, idim, w, invf, rot, nfreq, blk * cr, sv, red, eps);
+    const float out = norm_rope_elem(v, idim, w, invf, rot, nfreq, blk * cr, sv, red, eps, mpos, msec);
     if (d < idim) bkey[(u64)blk * idim + d] = out;
 }
 

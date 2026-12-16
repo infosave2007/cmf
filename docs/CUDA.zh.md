@@ -602,6 +602,37 @@ RTX PRO 6000 Blackwell Server Edition，`cortiq serve`，一次一个请求，�
 
 16 GB 显卡即同一张卡限制在 16 303 MiB；引擎在其上的峰值为 15.7 GB（`16 070 MiB`，冷专家池首轮生成为 413、996 和 329 tok/s），整卡仅解码为 24.0 GB（32K 上下文为 25.3 GiB）。三个张量核心开关均设为 `=0` 时，基线整卡生成速度为 330、572 和 260 tok/s。经 8 行窗口计算的困惑度（`CMF_QWEN_CUDA_CHUNK=8`，4 个 1 024 token 窗口）：文本 5.452，代码 5.671（不用张量核心内核时为 5.434 与 5.670）。4 096 token 的分块为文本 5.432 与代码 5.671。
 
+### 带图片的 Qwen4-35B-A3B
+
+Qwen4-35B-A3B 通过其视觉编码器读取图片：一个 27 个块、0.45 B 参数的 ViT，单独存放在模型旁边的文件中：
+
+```bash
+python3 tools/qwen4_mtp_fetch.py --repo Qwen/Qwen4-35B-A3B --prefix model.visual. --out qwen4-vision
+cortiq convert --model qwen4-vision --output qwen4-35b-a3b.vision.cmf --vision-sidecar
+CMF_GPU=cuda cortiq run qwen4-35b-a3b-nvfp4.cmf --image photo.jpg --no-think --prompt "图片里有什么？"
+```
+
+- **文件**在模型旁边按 `<模型>.vision.cmf`、`<模型>.vis.cmf` 或系列名查找：`qwen4-35b-a3b.vision.cmf` 同时服务于 `qwen4-35b-a3b-nvfp4.cmf` 和 `qwen4-35b-a3b-q4tp.cmf`。`CMF_QWEN_VISION=路径` 指定其他文件，`CMF_QWEN_VISION=` 关闭图片。
+- **图片**按 Qwen 处理器的方式缩放：边长为 32 的倍数，像素数不超过 `CMF_QWEN_IMAGE_MAX_PIXELS`（默认 1 048 576，即 1 024 个图片 token；单次运行可用 `--image-max-pixels`）。
+- **位置。** 图片 token 采用 interleaved MRoPE（分段 11/11/10）：提示词每个位置的 (t, h, w) 表放在显卡上、与 CUDA 图并存，由注意力和 QSA 索引内核读取。图片之后的文本从其普通序号继续。
+- **显存。** 在专家池占满的显卡上，专家池暂时为视觉塔让出空间，并在提示词时收回；显卡仍有余量时，视觉塔留在显卡上供下一张图片使用。
+- 图片可在 CUDA 路径和 CPU（`CMF_GPU=0`）上运行；Vulkan 或 Metal 运行会拒绝图片。
+- `cortiq serve` 接受 OpenAI 的 `image_url` 部分：`data:` URL、`http(s)://` 链接或本地路径。
+
+视觉塔的输出行在相同 patch 上与 transformers 的 Qwen3-VL 视觉模型（f32）一致（余弦 1.000000，相对误差 1.7e-4），位置与 transformers 的 `get_rope_index` 逐 token 一致。RTX PRO 6000 Blackwell Server Edition，`nvfp4` 文件，贪心解码，关闭思考；16 GB 一列为同一显卡限制到 16 303 MiB：
+
+| | 整卡 | 16 GB |
+|---|---:|---:|
+| 视觉塔，640×480 图片（300 个图片 token），秒 | 0.07 | 0.14 |
+| 视觉塔，1600×1200 图片（1152×864，972 个图片 token），秒 | 0.25 | 0.32 |
+| `cortiq serve` 请求，640×480 图片，36 token 回答，秒 | 0.19 | 0.40 |
+| `cortiq serve` 请求，1600×1200 图片，49 token 回答，秒 | 0.48 | 0.79 |
+| 1600×1200 图片之后生成 512 token，tok/s | 452 | 396 |
+| 以文本提出相同问题后生成 512 token，tok/s | 408 | 386 |
+| 显卡峰值显存，MiB | — | 16 064 |
+
+进程读取的第一张图片会从文件加载视觉塔（1.7 秒），任何类型的第一个请求都会把模型放到显卡上（此处 3.4 秒）。
+
 ## 带循环适配器的 Qwen4-35B-A3B
 
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) 是一个适配器，让模型的中间层
@@ -803,6 +834,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `CMF_QWEN_LAT_MV2_I8=1`、`CMF_QWEN_MV_INT8=1` | 小矩阵向量乘的 int8 版本（前者用于 V100，后者任何显卡），默认关闭：在 V100 上各使解码最多快 3 %，logits 偏离 f32 参考更远 |
 | `CMF_QWEN_HC_Q8`、`CMF_QWEN_Q2_DP4A`、`CMF_QWEN_CUDA_GRAPH`（`=0\|1`） | 超连接以 q8_2f 存放；q2tp 的 gate/up 内核以 int8 输入和 `__dp4a` 运行；一步的启动以 CUDA 图重放。Qwen4-35B-A3B 默认开启（在 L4 上实测），该系列其余模型默认关闭 |
 | `CMF_QWEN_MV_TC`、`CMF_QWEN_EXP_TC`、`CMF_QWEN_HC_TC`（`=0\|1`）、`CMF_QWEN_EXP_TC_TILES` | 生成窗口的 q8_2f 矩阵向量乘（TF32/FP16）、NVFP4 专家（BF16/FP16）与 hyper-connection 混合（TF32）在张量核心上运行；对 Blackwell 上的 Qwen4-35B-A3B 默认开启。见 [16 GB 显卡上的 Qwen4-35B-A3B](#16-gb-显卡上的-qwen4-35b-a3b) |
+| `CMF_QWEN_VISION=路径`、`CMF_QWEN_IMAGE_MAX_PIXELS=N`、`CMF_QWEN_VISION_KEEP=0\|1` | Qwen4-35B-A3B 图片：另一个视觉文件（为空则关闭图片）、缩放后图片的最大像素数（默认 1 048 576）、图片之后视觉塔是否留在显卡上（默认：专家池未让出空间且另有 4 GiB 空闲时保留）。[带图片的 Qwen4-35B-A3B](#带图片的-qwen4-35b-a3b) |
 | `CMF_QWEN_ELASTIC=0`、`CMF_CUDA_CARD_MB=<n>`、`CMF_QWEN_ZC_SWAPS=1` | 专家池保持大小不变；按 n MiB 的显卡规划显存；带窗口间换入的零拷贝 |
 | `CMF_QWEN_HOLD_ALL=0` | 专家区以主模型的专家数为上限、按使用填充，每层在主机上路由，与以前相同；默认在显卡有空间时容纳主模型和草稿头的全部专家 |
 | `CMF_QWEN_PROMPT_GROUPED=0` | 提示块的专家走展开的平面和 cuBLAS 批量 GEMM，与以前相同；默认直接从原始槽位做分组 f16 张量核心 GEMM（sm_80 及更新） |
