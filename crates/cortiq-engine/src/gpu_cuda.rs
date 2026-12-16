@@ -1041,7 +1041,7 @@ pub mod nvgt;
 /// under a memory ceiling; declared after `kargs!`, which it uses.
 mod h3;
 pub use h3::{
-    h3_attention, h3_chain, h3_conv1d, h3_conv_chain, h3_gemm_nt, h3_matmat, h3_music3_ffn, h3_plane_fits, h3_plane_ready, h3_planes_grow, h3_prof_report, h3_release, h3_resident_bytes,
+    h3_attention, h3_chain, h3_conv1d, h3_conv_chain, h3_gemm_nt, h3_matmat, h3_music3_ffn, h3_plane_fits, h3_plane_ready, h3_planes_grow, h3_prof_report, h3_release, h3_resident_bytes, vision_release,
     flux_vae_chain, h3_te_chain, h3_vae_conv2d, lumina_block, lumina_blocks, ltx_chain, ltx_vae_chain, moss_chain, primal_vae_run, qi21_prefill, qi21_release,
     ksr_prepare, qi21_release_key, qi21_step, qi21_vae_decode, qwen_image_chain, s2v_prepare, s2v_vae_decode, s2v_vae_encode, s2v_vae_release, sam3_attn_core, sam3_attn_sep, sam3_conv2d, sam3_convt2x2, sam3_mm, sam3_text, sam3_trunk, sam_encode, vit_encode, lfm3_vis_encode, gigaam_encode, gigaam_encode_feats, gigaam_vad, zimage_prepare, zimage_release, zimage_step, h3_lfm_set_forward};
 
@@ -1409,6 +1409,11 @@ thread_local! {
     /// The card this thread's entry points use while a span of a stack that lies over several cards runs
     /// (`on_card`); unset, the primary card.
     static SEL: std::cell::Cell<Option<&'static Ctx>> = const { std::cell::Cell::new(None) };
+}
+
+/// The ordinal of the card this thread's entry points use (`ctx`).
+pub(crate) fn ctx_ordinal() -> Option<i32> {
+    ctx().map(|c| c.ordinal)
 }
 
 fn ctx() -> Option<&'static Ctx> {

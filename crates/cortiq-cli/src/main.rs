@@ -659,6 +659,12 @@ enum Commands {
         /// itself. The adapter's tensors stay F32; --quant does not apply.
         #[arg(long, conflicts_with_all = ["mtp_sidecar", "dspark_sidecar", "dflash_sidecar"])]
         loop_sidecar: bool,
+        /// Qwen4-35B-A3B's vision tower: --model is a directory with `config.json`,
+        /// `preprocessor_config.json` and the `model.visual.*` tensors (`tools/qwen4_mtp_fetch.py --prefix
+        /// model.visual.`); --output names the sidecar (`qwen4-35b-a3b.vision.cmf`), which every quant of the
+        /// model finds beside its file. Its matrices stay f16; --quant does not apply.
+        #[arg(long, conflicts_with_all = ["mtp_sidecar", "dspark_sidecar", "dflash_sidecar", "loop_sidecar"])]
+        vision_sidecar: bool,
         /// MiMo-V2 towers: `text` (default) drops them; `mm-only` writes the
         /// companion `<stem>.mm.cmf` (vision, audio encoder, speech
         /// embeddings, audio tokenizer encoder — no text tensors; `auto`
@@ -5032,6 +5038,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             dspark_sidecar,
             dflash_sidecar,
             loop_sidecar,
+            vision_sidecar,
             mimo_towers,
             sampling,
             blr_bpw,
@@ -5204,6 +5211,11 @@ async fn cortiq_main() -> anyhow::Result<()> {
                     q,
                 )?;
                 println!("✓ wrote DSpark sidecar {}", path.display());
+                return Ok(());
+            }
+            if vision_sidecar {
+                let path = convert::write_qwen4_vision_sidecar(std::path::Path::new(&model), std::path::Path::new(&output))?;
+                println!("✓ wrote vision sidecar {}", path.display());
                 return Ok(());
             }
             let towers = convert::parse_mimo_towers(&mimo_towers)?;
@@ -11158,11 +11170,13 @@ async fn cmd_run(
     let ov2_media = cortiq_engine::onevision2::has_vision(&model) && !images.is_empty();
     // SenseNova-Loop: images through the Qwen3-VL tower, MRoPE rows.
     let sn_media = cortiq_engine::sensenova::has_vision(&model) && !images.is_empty();
+    // Qwen4-35B-A3B: images through its vision sidecar's Qwen3-VL tower on the CUDA path.
+    let q4_media = cortiq_engine::qwen4_vision::has_vision(&model) && !images.is_empty();
     // MiniCPM-OCR: images through the SigLIP tower.
     let ocr_media = cortiq_engine::minicpm_ocr::has_vision(&model) && !images.is_empty();
     // Unlimited-OCR: images and an optional instruction, no chat template.
     let uocr_media = cortiq_engine::uocr::is_uocr(&model) && !images.is_empty();
-    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media;
+    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media;
     // A text answer from a speech model: no speech or mixed turn.
     if lfm3_audio {
         let ids = cortiq_engine::lfm3_audio::text_only_suppress(&pipeline.tokenizer);
@@ -11184,7 +11198,7 @@ async fn cmd_run(
         "--reasoning-effort requires DeepSeek-V4.1 or a chat template that reads `reasoning_effort`"
     );
     anyhow::ensure!(is_dsv41 || is_mimo || lfm3_media || ov2_media_or_sn || images.is_empty(),
-        "--image requires DeepSeek-V4.1, MiMo, an LFM3-VL, Mage-VL, SenseNova-Loop, MiniCPM-OCR or Unlimited-OCR file");
+        "--image requires DeepSeek-V4.1, MiMo, an LFM3-VL, Mage-VL, SenseNova-Loop, MiniCPM-OCR, Unlimited-OCR file or Qwen4-35B-A3B with its vision sidecar");
     anyhow::ensure!(!ov2_media_or_sn || (!raw && state.is_none() && peer.is_none() && gpus.is_none()
         && std::env::var_os("CMF_PROMPT_IDS").is_none()),
         "these images require a fresh local chat prompt (no --raw/--state/--peer/--gpus/CMF_PROMPT_IDS)");
@@ -11394,6 +11408,8 @@ async fn cmd_run(
     }
 
     let noninteractive_generate = prompt.is_some();
+    // Qwen4 images of the next generation (`qwen4_vision::prepare`), taken by it.
+    let q4_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>> = Default::default();
     let mut generate_and_print = |pipeline: &mut Pipeline,
                                   ids: &[u32],
                                   vl_inputs: Option<&PreparedVlInputs>,
@@ -11489,9 +11505,10 @@ async fn cmd_run(
                 Some(inputs) => {
                     pipeline.generate_from_vl(inputs, max_tokens, mask.as_ref(), Some(cb))
                 }
-                None => match mimo_rows {
-                    Some(rows) => pipeline.generate_from_embeds(ids, rows, max_tokens, mask.as_ref(), Some(cb)),
-                    None => pipeline.generate_from_ids(ids, max_tokens, mask.as_ref(), Some(cb)),
+                None => match (q4_media_next.borrow_mut().take(), mimo_rows) {
+                    (Some(media), _) => pipeline.generate_qwen4_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
+                    (None, Some(rows)) => pipeline.generate_from_embeds(ids, rows, max_tokens, mask.as_ref(), Some(cb)),
+                    (None, None) => pipeline.generate_from_ids(ids, max_tokens, mask.as_ref(), Some(cb)),
                 },
             },
         };
@@ -11843,9 +11860,26 @@ async fn cmd_run(
             pipeline.prompt_mrope = prepared.mrope.clone();
             Some(prepared)
         } else { None };
+        let q4_inputs = if q4_media {
+            let mut content: Vec<serde_json::Value> = images.iter()
+                .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}}))
+                .collect();
+            content.push(serde_json::json!({"type":"text", "text":p}));
+            let mut messages: Vec<serde_json::Value> = system
+                .map(|s| serde_json::json!({"role":"system", "content":s}))
+                .into_iter()
+                .collect();
+            messages.push(serde_json::json!({"role":"user", "content":content}));
+            let prepared = cortiq_engine::qwen4_vision::prepare_for_pipeline(&mut pipeline, &messages, None, thinking,
+                media_options.image_max_pixels)
+                .map_err(anyhow::Error::msg)?;
+            *q4_media_next.borrow_mut() = prepared.media.clone();
+            Some(prepared)
+        } else { None };
         let mut ids = vl_inputs
             .as_ref()
             .map(|inputs| inputs.token_ids.clone())
+            .or_else(|| q4_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| ov2_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| sn_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| ocr_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))

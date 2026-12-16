@@ -6790,6 +6790,15 @@ pub fn stage_done(model: &CmfModel) {
     }
 }
 
+/// A vision tower run beside a model that needs the card's memory back (Qwen4 on a card that cannot hold every
+/// expert): the tower's resident weights and working buffers leave the card. Only CUDA keeps them apart.
+pub fn vision_release() {
+    #[cfg(feature = "cuda")]
+    if matches!(backend(), Backend::Cuda) {
+        crate::gpu_cuda::vision_release();
+    }
+}
+
 /// The resident chain's stage times, when the backend keeps them.
 pub fn h3_prof_report() -> Option<String> {
     match backend() {

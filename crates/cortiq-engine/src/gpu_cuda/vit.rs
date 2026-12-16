@@ -228,6 +228,17 @@ unsafe fn vit_run(c: &Ctx, s: &mut VtState, a: &crate::gpu::VitArgs, x: &mut [f3
     Ok(())
 }
 
+/// The resident tower weights leave the card (`gpu::vision_release`).
+pub fn vit_release() {
+    let Some(c) = ctx() else { return };
+    if c.current().is_err() {
+        return;
+    }
+    let _st = c.st.lock().unwrap();
+    let _ = c.sync();
+    STATE.lock().unwrap().vit = None;
+}
+
 /// SAM's blocks, neck and strided convs over the embedded grid `x`
 /// (`[g², d]`); `out` the final channels. `false` = declined.
 pub fn sam_encode(a: &crate::gpu::SamArgs, x: &[f32], out: &mut Vec<f32>) -> bool {

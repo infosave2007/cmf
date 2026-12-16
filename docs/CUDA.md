@@ -734,6 +734,47 @@ context). With the three tensor-core switches at `=0` the baseline whole card de
 Perplexity through 8-row windows (`CMF_QWEN_CUDA_CHUNK=8`, 4 windows of 1 024 tokens): 5.452 on text and 5.671 on code
 (against 5.434 and 5.670 without tensor cores). Chunks of 4 096 tokens give 5.432 on text and 5.671 on code.
 
+### Qwen4-35B-A3B with images
+
+Qwen4-35B-A3B reads pictures through its vision encoder, a 27-block ViT of 0.45 B parameters kept in a file of its own
+beside the model:
+
+```bash
+python3 tools/qwen4_mtp_fetch.py --repo Qwen/Qwen4-35B-A3B --prefix model.visual. --out qwen4-vision
+cortiq convert --model qwen4-vision --output qwen4-35b-a3b.vision.cmf --vision-sidecar
+CMF_GPU=cuda cortiq run qwen4-35b-a3b-nvfp4.cmf --image photo.jpg --no-think --prompt "What is in this picture?"
+```
+
+- **The file** is found beside the model as `<model>.vision.cmf`, `<model>.vis.cmf` or by the family name:
+  `qwen4-35b-a3b.vision.cmf` serves `qwen4-35b-a3b-nvfp4.cmf` and `qwen4-35b-a3b-q4tp.cmf`. `CMF_QWEN_VISION=PATH` names
+  another one, `CMF_QWEN_VISION=` turns pictures off.
+- **A picture** is resized as Qwen's processor does it, to sides that are multiples of 32 and at most
+  `CMF_QWEN_IMAGE_MAX_PIXELS` pixels (1 048 576 by default, 1 024 image tokens; `--image-max-pixels` for one run).
+- **Positions.** The image tokens turn by interleaved MRoPE (sections 11/11/10): a table of every prompt position's
+  (t, h, w) stays on the card beside the CUDA graphs, and the attention and QSA index kernels read it. The text after a
+  picture goes on from its plain index.
+- **Memory.** On a card the expert arena fills, the arena gives the tower its room for the moment and takes it back with
+  the prompt. On a card with room left the tower stays for the next picture.
+- Pictures run on the CUDA path and on the CPU (`CMF_GPU=0`); a Vulkan or Metal run refuses them.
+- `cortiq serve` takes OpenAI `image_url` parts: a `data:` URL, an `http(s)://` link or a local path.
+
+The tower's rows match transformers' Qwen3-VL vision model in f32 on the same patches (cosine 1.000000, relative error
+1.7e-4), and the positions match transformers' `get_rope_index` token for token. RTX PRO 6000 Blackwell Server Edition,
+the `nvfp4` file, greedy, thinking off; the 16 GB column is the same card limited to 16 303 MiB:
+
+| | whole card | 16 GB |
+|---|---:|---:|
+| tower, a 640×480 picture (300 image tokens), s | 0.07 | 0.14 |
+| tower, a 1600×1200 picture (1152×864, 972 image tokens), s | 0.25 | 0.32 |
+| `cortiq serve` request, 640×480 picture, 36-token answer, s | 0.19 | 0.40 |
+| `cortiq serve` request, 1600×1200 picture, 49-token answer, s | 0.48 | 0.79 |
+| decode of 512 tokens after the 1600×1200 picture, tok/s | 452 | 396 |
+| decode of 512 tokens after a text prompt asking the same, tok/s | 408 | 386 |
+| peak card memory, MiB | — | 16 064 |
+
+The first picture a process reads loads the tower from its file (1.7 s), and the first request of any kind puts the
+model on the card (3.4 s here).
+
 ## Qwen4-35B-A3B with a loop adapter
 
 [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) is an adapter that lets the
@@ -918,6 +959,7 @@ from the disk.
 | `CMF_QWEN_LAT_MV2_I8=1`, `CMF_QWEN_MV_INT8=1` | int8 forms of the small matvecs (the first on a V100, the second on any card), off by default: up to 3 % more decode speed each on a V100, logits further from the f32 reference |
 | `CMF_QWEN_HC_Q8`, `CMF_QWEN_Q2_DP4A`, `CMF_QWEN_CUDA_GRAPH` (`=0\|1`) | hyper-connections held as q8_2f; the q2tp gate/up kernel on int8 inputs with `__dp4a`; a step's launches replayed as CUDA graphs. On by default for Qwen4-35B-A3B (measured on an L4), off for the rest of the family |
 | `CMF_QWEN_MV_TC`, `CMF_QWEN_EXP_TC`, `CMF_QWEN_HC_TC` (`=0\|1`), `CMF_QWEN_EXP_TC_TILES` | a decode window's q8_2f matvecs (TF32/FP16), NVFP4 experts (BF16/FP16) and hyper-connection mix (TF32) on the tensor cores; on by default for Qwen4-35B-A3B on Blackwell. [Qwen4-35B-A3B on a 16 GB card](#qwen4-35b-a3b-on-a-16-gb-card) |
+| `CMF_QWEN_VISION=PATH`, `CMF_QWEN_IMAGE_MAX_PIXELS=N`, `CMF_QWEN_VISION_KEEP=0\|1` | Qwen4-35B-A3B pictures: another vision file (empty: none), the largest picture after resizing (default 1 048 576), whether the tower stays on the card after a picture (default: when the arena did not give way and 4 GiB more are free). [Qwen4-35B-A3B with images](#qwen4-35b-a3b-with-images) |
 | `CMF_QWEN_ELASTIC=0`, `CMF_CUDA_CARD_MB=<n>`, `CMF_QWEN_ZC_SWAPS=1` | the expert arena keeps its size; plan for a card of n MiB; zero copy with swaps between windows |
 | `CMF_QWEN_HOLD_ALL=0` | the expert arena capped at the backbone's experts and filled by use, the route on the host at every layer, as before; by default it holds every expert of the backbone and the draft head when the card has the room |
 | `CMF_QWEN_PROMPT_GROUPED=0` | a prompt chunk's experts through expanded planes and cuBLAS' batched GEMMs, as before; by default grouped f16 tensor-core GEMMs from the raw slots (sm_80 and later) |

@@ -681,9 +681,11 @@ unsafe fn qsa_mask(c: &'static Ctx, s: &mut BkState, rk: &[cs::CUfunction; 4], i
     unsafe {
         c.gemm(true, false, w, n, hsz, 1.0, wix, hsz, x, hsz, 0.0, ixo, w, Gemm::F32)?;
         // the index queries at their positions; a block's key is the mean of its raw keys, at its first position
-        c.launch(norm_rope, ((n * ih) as u32, 1), bi, 0, kargs!(ixo, iq, qn, invf, ih_i, idim_i, w_u, idim_u, qi_u, idim_u, ih_i, zero_u, rot_i, nf_i, zero_i, one_i, one_i, eps))?;
+        // no MRoPE table: a record is text
+        let (no_mpos, no_msec) = (0u64, 0i32);
+        c.launch(norm_rope, ((n * ih) as u32, 1), bi, 0, kargs!(ixo, iq, qn, invf, ih_i, idim_i, w_u, idim_u, qi_u, idim_u, ih_i, zero_u, rot_i, nf_i, zero_i, one_i, one_i, eps, no_mpos, no_msec))?;
         let (kraw, one_u) = (ixo + (qi * 4) as u64, 1i32);
-        c.launch(norm_rope, (nb as u32, 1), bi, 0, kargs!(kraw, bkey, kn, invf, one_u, idim_i, w_u, zero_u, idim_u, idim_u, one_u, zero_u, rot_i, nf_i, zero_i, cr_i, cr_i, eps))?;
+        c.launch(norm_rope, (nb as u32, 1), bi, 0, kargs!(kraw, bkey, kn, invf, one_u, idim_i, w_u, zero_u, idim_u, idim_u, one_u, zero_u, rot_i, nf_i, zero_i, cr_i, cr_i, eps, no_mpos, no_msec))?;
         let mut row = 0usize;
         while row < nact {
             let r = rmax.min(nact - row);

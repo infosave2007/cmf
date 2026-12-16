@@ -310,6 +310,20 @@ impl VisionTower {
         Ok(t)
     }
 
+    /// What the device takes for `n` patches: the encoder's resident f32 weights, the matrices the device GEMM
+    /// keeps (patch embedding, merger), the activations and one head's scores (`gpu_cuda::vit`), and the GEMM's
+    /// panels. A model beside it on a full card makes this much room first (`qwen4_vision`).
+    pub fn device_bytes(&self, n: usize) -> u64 {
+        let mat = |p: &Proj| (p.rows() * p.cols()) as u64;
+        let blocks: u64 = self.blocks.iter().map(|b| mat(&b.qkv) + mat(&b.proj) + mat(&b.fc1) + mat(&b.fc2) + 8 * self.hidden as u64).sum();
+        let kept = mat(&self.patch) + mat(&self.merger.fc1) + mat(&self.merger.fc2);
+        let (d, inter, hd) = (self.hidden as u64, self.blocks.first().map_or(0, |b| b.fc1.rows()) as u64, self.head_dim as u64);
+        let n = n as u64;
+        let acts = n * (6 * d + (3 * d).max(inter) + 2 * hd) + n * n;
+        let panels = n * (self.patch.cols() as u64 + d) + 2 * (n / 4).max(1) * self.merger.fc1.cols() as u64;
+        4 * (blocks + kept + acts + panels)
+    }
+
     /// `y = x · Wᵀ` on the device GEMM when this tower runs there.
     fn mm(&self, p: &Proj, x: &[f32], n: usize, out: &mut [f32], pool: Option<&Pool>) {
         if self.device && crate::gpu::enabled_here() {

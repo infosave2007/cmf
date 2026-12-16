@@ -162,6 +162,9 @@ pub struct Pipeline {
     /// the prefill ends.
     pub mrope_sections: Option<[usize; 3]>,
     pub prompt_mrope: Option<Vec<[i64; 3]>>,
+    /// Qwen4-35B-A3B's images of the request in flight (`generate_qwen4_media`): the stack's own prefill takes
+    /// their rows and positions (`qwen4_exp::set_media`).
+    qwen4_media: Option<std::sync::Arc<crate::qwen4_vision::Media>>,
     pub vocab_size: usize,
     pub rms_eps: f64,
     pub rope_base: f32,
@@ -5008,6 +5011,7 @@ impl Pipeline {
             mhc_rows_in: Vec::new(),
             mrope_sections: None,
             prompt_mrope: None,
+            qwen4_media: None,
             vocab_size,
             rms_eps,
             rope_base,
@@ -6876,6 +6880,43 @@ impl Pipeline {
         out
     }
 
+    /// The vision sidecar of a Qwen4-35B-A3B file (`qwen4_vision::for_model`), when this pipeline runs that stack.
+    pub fn qwen4_vision(&self) -> Option<std::sync::Arc<crate::qwen4_vision::Vision>> {
+        self.qwen4_exp.as_ref()?;
+        crate::qwen4_vision::for_model(self.model.as_deref()?)
+    }
+
+    /// Room for the vision tower on the card beside the Qwen4 stack (`qwen4_exp::vision_room`): whether the tower's
+    /// buffers should leave the card after it.
+    pub fn qwen4_vision_room(&mut self, need: u64) -> Result<bool, String> {
+        let pool = self.pool.clone();
+        let b = self.qwen4_exp.as_mut().ok_or("not a Qwen4 MoE pipeline")?;
+        crate::qwen4_exp::vision_room(&b.0, &b.1, &b.2, &mut b.3, &self.inv_freq, pool.as_deref(), need)
+    }
+
+    /// Generate from a Qwen4 prompt with images (`qwen4_vision::prepare`): the pads' embeddings are the tower's
+    /// rows and the prompt's positions its MRoPE table. Token-only cache reuse is off into and out of it: two
+    /// pictures of one size give the same ids.
+    pub fn generate_qwen4_media(
+        &mut self,
+        input_ids: &[u32],
+        media: std::sync::Arc<crate::qwen4_vision::Media>,
+        max_tokens: usize,
+        task_mask: Option<&TaskMask>,
+        on_token: Option<TokenCallback>,
+    ) -> Result<GenerateResult, String> {
+        if self.qwen4_exp.is_none() {
+            return Err("images of a Qwen4 prompt on a pipeline without the Qwen4 stack".into());
+        }
+        if self.gpu_plan.is_some() || self.dyn_router.is_some() {
+            return Err("Qwen4 images run on the stack's own CUDA path, without a GPU split or dynamic routing".into());
+        }
+        self.qwen4_media = Some(media);
+        let out = self.generate_with_prompt_rows(input_ids, None, max_tokens, task_mask, on_token);
+        self.qwen4_media = None;
+        out
+    }
+
     fn generate_with_prompt_rows(
         &mut self,
         input_ids: &[u32],
@@ -6942,6 +6983,7 @@ impl Pipeline {
             let on = !std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0");
             if on
                 && prompt_rows.is_none()
+                && self.qwen4_media.is_none()
                 && task_mask.is_none()
                 && self.mtp.is_none()
                 && !(self.mimo_mtp.is_some() && self.speculative)
@@ -6963,7 +7005,7 @@ impl Pipeline {
         // card took there; the attention mirrors rewind with it. The rows
         // before it are prompt rows no decode wrote, so this is exact after
         // any speculative round, and the draft head reads from there on.
-        if reuse_from == 0 && prompt_rows.is_none() && task_mask.is_none() {
+        if reuse_from == 0 && prompt_rows.is_none() && self.qwen4_media.is_none() && task_mask.is_none() {
             let n = self.gdn_snap_reuse(input_ids);
             if n > 0 {
                 reuse_from = n;
@@ -7674,6 +7716,10 @@ impl Pipeline {
             pos += 1;
             hidden.fill(0.0);
         }
+        // a prompt with images (or of text: none) — the stack keeps its rows and positions for this sequence
+        if let Some(b) = &mut self.qwen4_exp {
+            crate::qwen4_exp::set_media(&mut b.3, self.qwen4_media.clone());
+        }
         while self.qwen4_exp.is_some()
             && mtp.is_none()
             && pos < input_ids.len()
@@ -7704,6 +7750,11 @@ impl Pipeline {
             }
             pos = end;
             hidden.fill(0.0);
+        }
+        if self.qwen4_exp.as_ref().is_some_and(|b| crate::qwen4_exp::media_lost(&b.3)) {
+            self.finish_generation(&mut mtp, &mut router, true);
+            self.clear_history();
+            return Err("Qwen4 images need the CUDA path, and the prompt ran without it".into());
         }
         while self.dsv4.is_some()
             && mtp.is_none()
@@ -9878,6 +9929,7 @@ impl Pipeline {
         } else if cancelled
             || mimo_spec
             || prompt_rows.is_some()
+            || self.qwen4_media.is_some()
             || self.qwen4_exp.as_ref().is_some_and(|b| crate::qwen4_exp::position(&b.3) != forwarded)
         {
             self.clear_history();

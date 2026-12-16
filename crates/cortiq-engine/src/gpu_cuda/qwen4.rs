@@ -46,6 +46,9 @@ const DS_BUDGET: usize = 256 << 20;
 /// Largest chunk of tokens a call takes.
 pub(crate) const MAX_CHUNK: usize = 8192;
 
+/// Qwen4's interleaved MRoPE sections `[t, h, w]` over its 32 rotary frequencies (`rope_parameters.mrope_section`).
+pub(crate) const MROPE_SECTIONS: [usize; 3] = [11, 11, 10];
+
 /// The context window the attention caches grow to: the pipeline's (`CMF_MAX_SEQ`, default 32 768), at least a
 /// chunk. The caches grow by half at a time up to it, and the arena leaves the room they take there.
 fn ctx_cap() -> usize {
@@ -3718,6 +3721,12 @@ impl Build {
         Ok(b)
     }
 
+    fn i32buf(&mut self, d: &[i32]) -> Res<Buf> {
+        let b = Buf::from_slice(d)?;
+        self.held += b.bytes as u64;
+        Ok(b)
+    }
+
     /// The range report of a plane `[rows][cols]`.
     fn wstat(&self, name: &str, d: &[f32], cols: usize) {
         if !self.range || d.is_empty() || cols == 0 {
@@ -4433,6 +4442,13 @@ struct Core {
     n_cap: usize,
     s: Scratch,
     invf: Buf,
+    /// The prompt's interleaved MRoPE positions (`q4_mrope_pos`): `[n, (t, h, w) of positions 0..n]`, room for
+    /// `ctx_cap()` positions, `n` 0 without images. Allocated once, so a captured graph keeps a live pointer.
+    mpos: Buf,
+    /// Whether `mpos` holds a table (`n` > 0).
+    mpos_live: std::sync::atomic::AtomicBool,
+    /// The MRoPE sections the kernels read: h | w << 8 (Qwen4: t 11, h 11, w 10).
+    msec: i32,
     prof: Option<Mutex<Prof>>,
     /// `CMF_QWEN_CUDA_RANGE`: report the range of the GEMM operands.
     range: bool,
@@ -5002,6 +5018,7 @@ impl Seg {
             Some(m)
         };
         let invf = b.f32buf(inv_freq)?;
+        let mpos = b.i32buf(&vec![0i32; 3 * ctx_cap() + 1])?;
         let h0 = b.held;
         // the MTP draft head, if the file carries one that fits this path
         let mtp_w = match mtp {
@@ -5537,6 +5554,9 @@ impl Seg {
                 n_cap: n,
                 s,
                 invf,
+                mpos,
+                mpos_live: std::sync::atomic::AtomicBool::new(false),
+                msec: MROPE_SECTIONS[1] as i32 | (MROPE_SECTIONS[2] as i32) << 8,
                 prof,
                 range,
                 small: small_on(),
@@ -6427,6 +6447,8 @@ pub(crate) struct Dev {
     /// Keep the stage rows of each chunk's last token (check mode).
     pub(crate) want_trace: bool,
     pub(crate) trace: Vec<(std::borrow::Cow<'static, str>, usize, Vec<f32>)>,
+    /// Which MRoPE table the cards hold (`set_mrope`): the caller's key, 0 for none.
+    mrope_key: usize,
 }
 
 impl Drop for Dev {
@@ -6484,7 +6506,7 @@ impl Dev {
                 if direct { "card to card" } else { "through the host (the cards cannot reach each other)" }
             );
         }
-        Ok(Self { segs, cut, pos: 0, launch_ms: 0.0, want_trace: false, trace: Vec::new() })
+        Ok(Self { segs, cut, pos: 0, launch_ms: 0.0, want_trace: false, trace: Vec::new(), mrope_key: 0 })
     }
 
     fn last(&self) -> &Seg {
@@ -6655,6 +6677,87 @@ impl Dev {
         Ok(())
     }
 
+    /// The interleaved MRoPE positions of a prompt with images (`qwen4_vision::Media`), or none: the rotary
+    /// kernels of every card turn position p by `table[p]` while p is inside it, by p itself past it. The table's
+    /// tail sits at the plain positions (`sensenova::mrope_positions`), so decode needs nothing; a sequence without
+    /// images clears it. `sections` is the model's `[t, h, w]`; the kernels hold Qwen4's.
+    pub(crate) fn set_mrope(&mut self, key: usize, table: Option<(&[[i64; 3]], [usize; 3])>) -> Res<()> {
+        use std::sync::atomic::Ordering;
+        let key = if table.is_some() { key.max(1) } else { 0 };
+        if key == self.mrope_key {
+            return Ok(());
+        }
+        // a table half-written stays unknown: the next call writes it again
+        self.mrope_key = usize::MAX;
+        for seg in &self.segs {
+            let k = &seg.k;
+            match table {
+                None if !k.mpos_live.load(Ordering::Relaxed) => {}
+                None => {
+                    let zero = [0i32];
+                    super::on_card(k.c, || unsafe {
+                        cu::memcpy_htod_async(k.mpos.ptr, &zero, k.c.stream).map_err(derr)?;
+                        k.c.sync()
+                    })?;
+                    k.mpos_live.store(false, Ordering::Relaxed);
+                }
+                Some((pos, sections)) => {
+                    if sections != MROPE_SECTIONS {
+                        return Err(format!("qwen4 cuda: MRoPE sections {sections:?}, the kernels hold {MROPE_SECTIONS:?}"));
+                    }
+                    if 3 * pos.len() + 1 > k.mpos.bytes / 4 {
+                        return Err(format!("qwen4 cuda: a prompt of {} positions past the context ({})", pos.len(), ctx_cap()));
+                    }
+                    let mut flat = Vec::with_capacity(3 * pos.len() + 1);
+                    flat.push(pos.len() as i32);
+                    for p in pos {
+                        for &v in p {
+                            flat.push(i32::try_from(v).map_err(|_| "qwen4 cuda: an MRoPE position past i32".to_string())?);
+                        }
+                    }
+                    super::on_card(k.c, || unsafe {
+                        cu::memcpy_htod_async(k.mpos.ptr, &flat, k.c.stream).map_err(derr)?;
+                        k.c.sync()
+                    })?;
+                    k.mpos_live.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        self.mrope_key = key;
+        Ok(())
+    }
+
+    /// Room for a vision tower beside the model: the elastic arena of the card the tower runs on (`ordinal`) gives
+    /// up its last slots until `need` bytes are free; the next sequence from position 0 maps them back (they come
+    /// back empty). Returns the bytes given and whether the arena is elastic (a card that cannot hold every expert:
+    /// the tower's own buffers then leave the card after it, `gpu::vision_release`).
+    pub(crate) fn make_room(&mut self, ordinal: i32, need: u64) -> Res<(u64, u64)> {
+        let mut gave = 0u64;
+        let mut free_after = u64::MAX;
+        for seg in &mut self.segs {
+            if seg.k.c.ordinal != ordinal {
+                continue;
+            }
+            let c = seg.k.c;
+            let (arena, held) = (&mut seg.arena, &mut seg.held);
+            gave += super::on_card(c, || -> Res<u64> {
+                let free = super::mem_free().unwrap_or(0);
+                if free >= need {
+                    return Ok(0);
+                }
+                let g = arena.shrink(c, need - free)?;
+                *held = held.saturating_sub(g);
+                c.resident.fetch_sub(g.min(c.resident.load(Ordering::Relaxed)), Ordering::Relaxed);
+                Ok(g)
+            })?;
+            free_after = free_after.min(super::on_card(c, || super::mem_free().unwrap_or(0)));
+        }
+        if gave > 0 {
+            eprintln!("qwen4 cuda: the vision tower takes {} MiB of the arena; it comes back with the prompt", gave >> 20);
+        }
+        Ok((gave, if free_after == u64::MAX { 0 } else { free_after }))
+    }
+
     /// One pass through the runs in order: the first takes the embedding rows, each next one the hyper
     /// state the one before left (its stream waited for), the last gives `out`.
     fn pass(&mut self, layers: &[Layer], emb: &[f32], ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out) -> Res<()> {
@@ -6662,7 +6765,7 @@ impl Dev {
         if layers.len() != self.cut[ns] {
             return Err(format!("qwen4 cuda: {} layers for a device of {}", layers.len(), self.cut[ns]));
         }
-        let Self { segs, cut, pos, launch_ms, want_trace, trace } = self;
+        let Self { segs, cut, pos, launch_ms, want_trace, trace, .. } = self;
         trace.clear();
         *launch_ms = 0.0;
         let mut prev: Option<(&'static Ctx, u64, cs::CUevent, usize)> = None;
@@ -8123,7 +8226,7 @@ impl Core {
         go!(c, q.norm_rope, ((n * d.kvh) as u32, 1), d.hd.next_power_of_two() as u32;
             s.kraw.ptr, a.keys.ptr + (pos0 * kv * 4) as u64, a.k_norm.ptr, self.invf.ptr, d.kvh as i32, d.hd as i32,
             kv as u64, d.hd as u64, kv as u64, d.hd as u64, d.kvh as i32, 0u64,
-            d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps);
+            d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
         Ok(())
     }
 
@@ -8135,7 +8238,7 @@ impl Core {
             go!(c, q.norm_rope, ((b1 - b0) as u32, 1), d.idim.next_power_of_two() as u32;
                 a.ikraw.ptr + (b0 * d.cr * d.idim * 4) as u64, a.bkey.ptr + (b0 * d.idim * 4) as u64, a.ik_norm.ptr,
                 self.invf.ptr, 1i32, d.idim as i32, d.idim as u64, 0u64, d.idim as u64, d.idim as u64, 1i32, 0u64,
-                d.rot as i32, d.nfreq as i32, (b0 * d.cr) as i32, d.cr as i32, d.cr as i32, d.eps);
+                d.rot as i32, d.nfreq as i32, (b0 * d.cr) as i32, d.cr as i32, d.cr as i32, d.eps, self.mpos.ptr, self.msec);
         }
         Ok(())
     }
@@ -8199,14 +8302,14 @@ impl Core {
         go!(c, q.norm_rope, ((n * d.nh) as u32, 1), bq;
             s.s1.ptr, s.qq.ptr, a.q_norm.ptr, self.invf.ptr, d.nh as i32, d.hd as i32,
             (d.nh * 2 * d.hd) as u64, (2 * d.hd) as u64, (d.groups * d.hd) as u64, d.hd as u64, d.groups as i32,
-            (n * d.groups * d.hd) as u64, d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps);
+            (n * d.groups * d.hd) as u64, d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
         // key heads -> the key rows of these positions
         self.qsa_key_rows(a, pos0, n)?;
         // indexer queries
         go!(c, q.norm_rope, ((n * d.ih) as u32, 1), bi;
             s.mix.ptr, s.iq.ptr, a.iq_norm.ptr, self.invf.ptr, d.ih as i32, d.idim as i32,
             qi as u64, d.idim as u64, qi as u64, d.idim as u64, d.ih as i32, 0u64,
-            d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps);
+            d.rot as i32, d.nfreq as i32, pos0 as i32, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
         // keys of the blocks this chunk completes
         self.qsa_block_keys(a, pos0, n)?;
         // the indexer, for the tokens that see more complete blocks than the
@@ -8419,14 +8522,14 @@ impl Core {
         go!(c, q.norm_rope_g, ((n * d.nh) as u32, 1), d.hd.next_power_of_two() as u32;
             s.s1.ptr, s.qq.ptr, a.q_norm.ptr, self.invf.ptr, d.nh as i32, d.hd as i32,
             (d.nh * 2 * d.hd) as u64, (2 * d.hd) as u64, (d.groups * d.hd) as u64, d.hd as u64, d.groups as i32,
-            (n * d.groups * d.hd) as u64, d.rot as i32, d.nfreq as i32, s.qsa_pos.ptr, 0u64, 1i32, 1i32, d.eps);
+            (n * d.groups * d.hd) as u64, d.rot as i32, d.nfreq as i32, s.qsa_pos.ptr, 0u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
         go!(c, q.norm_rope_g, ((n * d.kvh) as u32, 1), d.hd.next_power_of_two() as u32;
             s.kraw.ptr, a.keys.ptr, a.k_norm.ptr, self.invf.ptr, d.kvh as i32, d.hd as i32,
             kv as u64, d.hd as u64, kv as u64, d.hd as u64, d.kvh as i32, 0u64,
-            d.rot as i32, d.nfreq as i32, s.qsa_pos.ptr, kv as u64, 1i32, 1i32, d.eps);
+            d.rot as i32, d.nfreq as i32, s.qsa_pos.ptr, kv as u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
         go!(c, q.qsa_bkey_g, ((n / d.cr + 1) as u32, 1), d.idim.next_power_of_two() as u32;
             a.ikraw.ptr, a.bkey.ptr, a.ik_norm.ptr, self.invf.ptr, d.idim as i32, d.rot as i32, d.nfreq as i32,
-            s.qsa_pos.ptr, n as i32, d.cr as i32, d.eps);
+            s.qsa_pos.ptr, n as i32, d.cr as i32, d.eps, self.mpos.ptr, self.msec);
         let mut ks = qsa_ks();
         while ks > 1 {
             let ml_b = (d.kvh * n * d.groups * ks * 8).next_multiple_of(64);

@@ -331,6 +331,12 @@ pub struct State {
     cuda: Option<crate::gpu_cuda::qwen4::Dev>,
     /// The CUDA path refused (setup or mid-sequence); stay off it.
     cuda_off: bool,
+    /// The images of the prompt this sequence started with (`qwen4_vision`): their rows replace the pads'
+    /// embeddings and the prompt's positions turn by interleaved MRoPE, while the sequence holds that prompt
+    /// (`Media::covers`). Kept through `reset`: a replay from position 0 sees them again.
+    media: Option<std::sync::Arc<crate::qwen4_vision::Media>>,
+    /// A prompt with images ran (part of) its positions on a path without them (only the CUDA path has them).
+    media_lost: bool,
     /// How deep the MTP head drafts on the CUDA path, from what its drafts have been worth (`DraftDepth`).
     cuda_draft: DraftDepth,
     /// How deep the MTP head drafts on the Vulkan/wgpu path (`DraftDepth`).
@@ -719,6 +725,8 @@ impl State {
             #[cfg(feature = "cuda")]
             cuda: None,
             cuda_off: false,
+            media: None,
+            media_lost: false,
             cuda_draft: DraftDepth::default(),
             vk_draft: DraftDepth::default(),
             #[cfg(feature = "cuda")]
@@ -3111,12 +3119,48 @@ fn rms_zero_head(v: &mut [f32], weight: &[f32], head_dim: usize, eps: f64) {
     }
 }
 
+thread_local! {
+    /// The images of the prompt the host path is running on this thread (`host_media`): `rope` turns a position of
+    /// the prompt by its interleaved MRoPE table and an image pad's embedding is the tower's row. The host path runs
+    /// a sequence's attention on the thread that called it.
+    static HOST_MEDIA: std::cell::RefCell<Option<std::sync::Arc<crate::qwen4_vision::Media>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Puts the previous host images back when dropped.
+struct HostMedia(Option<std::sync::Arc<crate::qwen4_vision::Media>>);
+
+impl Drop for HostMedia {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        HOST_MEDIA.with(|m| *m.borrow_mut() = prev);
+    }
+}
+
+/// The host path runs with `media` (or without images) until the guard drops.
+fn host_media(media: Option<std::sync::Arc<crate::qwen4_vision::Media>>) -> HostMedia {
+    HostMedia(HOST_MEDIA.with(|m| m.replace(media)))
+}
+
+/// The tower's row of position `pos` when the host path runs a prompt with images and `pos` is an image pad.
+fn host_media_row(pos: usize, dst: &mut [f32]) {
+    HOST_MEDIA.with(|m| {
+        if let Some(r) = m.borrow().as_ref().and_then(|m| m.row(pos)) {
+            dst.copy_from_slice(r);
+        }
+    });
+}
+
 fn rope(v: &mut [f32], pos: usize, inv_freq: &[f32], rotary_dim: usize) {
     let rd = rotary_dim.min(v.len()).min(inv_freq.len() * 2);
     let half = rd / 2;
+    let p3 = HOST_MEDIA.with(|m| m.borrow().as_ref().and_then(|m| m.mrope.get(pos).map(|p| (*p, m.sections))));
     for i in 0..half {
-        let a = (pos as f32 * inv_freq[i]).cos();
-        let b = (pos as f32 * inv_freq[i]).sin();
+        let at = match p3 {
+            Some((p, sec)) => p[crate::sensenova::mrope_axis(i, sec)] as f32,
+            None => pos as f32,
+        };
+        let a = (at * inv_freq[i]).cos();
+        let b = (at * inv_freq[i]).sin();
         let x1 = v[i];
         let x2 = v[i + half];
         v[i] = x1 * a - x2 * b;
@@ -4343,6 +4387,8 @@ pub fn forward_token(
     if cuda_forward(globals, layers, cfg, state, &[token_id], position, inv_freq, pool, logits, want_logits) {
         return;
     }
+    // a sequence of a prompt with images (a replay of its history included) on the host path
+    let _media = host_media(state.media.clone().filter(|m| m.covers(&state.token_history, &[token_id], position)));
     #[cfg(feature = "gpu")]
     if forward_token_device(
         globals,
@@ -4428,6 +4474,7 @@ pub fn forward_token(
     if (token_id as usize) < globals.embed.rows() {
         globals.embed.row_f32(token_id as usize, &mut emb);
     }
+    host_media_row(position, &mut emb);
     observe("embedding", 0, position, &emb);
     state.hyper.clear();
     state.hyper.reserve(cfg.hc * cfg.hidden);
@@ -5730,9 +5777,15 @@ fn cuda_run(
     pool: Option<&Pool>,
     logits: Option<&mut Vec<f32>>,
     score: Option<&mut Scored>,
+    media: Option<&crate::qwen4_vision::Media>,
 ) -> Result<(), String> {
+    // a sequence of the prompt with images turns its positions by the prompt's table; any other by its own
+    let media = media.filter(|m| m.covers(history, ids, pos0));
+    // `CMF_QWEN_MROPE=0`: the image rows at plain positions (a check of what the table does, not a mode to run)
+    let table = media.filter(|_| std::env::var("CMF_QWEN_MROPE").as_deref() != Ok("0"));
+    dev.set_mrope(table.map_or(0, |m| std::ptr::from_ref(m) as usize), table.map(|m| (&m.mrope[..], m.sections)))?;
     dev.teacher_ids(pos0, ids);
-    let r = cuda_run_chunks(globals, layers, cfg, dev, history, ids, pos0, pool, logits, score);
+    let r = cuda_run_chunks(globals, layers, cfg, dev, history, ids, pos0, pool, logits, score, media);
     dev.teacher_ids(0, &[]);
     r
 }
@@ -5846,6 +5899,7 @@ fn cuda_run_chunks(
     pool: Option<&Pool>,
     mut logits: Option<&mut Vec<f32>>,
     mut score: Option<&mut Scored>,
+    media: Option<&crate::qwen4_vision::Media>,
 ) -> Result<(), String> {
     let h = cfg.hidden;
     let chunk = dev.chunk().max(1);
@@ -5861,6 +5915,9 @@ fn cuda_run_chunks(
         let t0 = std::time::Instant::now();
         let mut emb = vec![0.0f32; ids.len() * h];
         fill_embed_rows(&globals.embed, ids, &mut emb, h, pool);
+        if let Some(m) = media {
+            m.apply(pos0, &mut emb);
+        }
         let ple = if no_ple { Vec::new() } else { ple_frame_rows(layers, cfg, history, ids, pool) };
         if prof {
             eprintln!("qwen4 cuda: host rows of {} tokens {:.1} ms", ids.len(), t0.elapsed().as_secs_f64() * 1e3);
@@ -5893,6 +5950,9 @@ fn cuda_run_chunks(
             let t0 = std::time::Instant::now();
             let mut emb = vec![0.0f32; part.len() * h];
             fill_embed_rows(&globals.embed, part, &mut emb, h, pool);
+            if let Some(m) = media {
+                m.apply(pos0 + off, &mut emb);
+            }
             let ple = if no_ple {
                 Vec::new()
             } else if off == 0 {
@@ -5920,6 +5980,9 @@ fn cuda_run_chunks(
         let t0 = std::time::Instant::now();
         let mut emb = vec![0.0f32; part.len() * h];
         fill_embed_rows(&globals.embed, part, &mut emb, h, pool);
+        if let Some(m) = media {
+            m.apply(pos0 + off, &mut emb);
+        }
         // a decode step or a window asks for a layer's rows when the pass gets there
         let lazy = !no_ple && part.len() <= 8 && off == 0;
         let ple = if no_ple || lazy {
@@ -6251,7 +6314,7 @@ fn cuda_forward(
                 return Ok(false);
             }
             dev.reset()?;
-            cuda_run(globals, layers, cfg, &mut dev, &[], &state.token_history, 0, pool, None, None)?;
+            cuda_run(globals, layers, cfg, &mut dev, &[], &state.token_history, 0, pool, None, None, state.media.as_deref())?;
         }
         cuda_run(
             globals,
@@ -6264,6 +6327,7 @@ fn cuda_forward(
             pool,
             if want_logits { Some(&mut *logits) } else { None },
             None,
+            state.media.as_deref(),
         )?;
         Ok(true)
     })();
@@ -6340,7 +6404,7 @@ fn cuda_score(
     let mut pos = 0;
     while run.is_ok() && pos < n {
         let end = (pos + call).min(n);
-        run = cuda_run(globals, layers, cfg, &mut dev, &state.token_history, &ids[pos..end], pos, pool, None, Some(&mut sc));
+        run = cuda_run(globals, layers, cfg, &mut dev, &state.token_history, &ids[pos..end], pos, pool, None, Some(&mut sc), None);
         if run.is_ok() {
             state.token_history.extend_from_slice(&ids[pos..end]);
             state.pos = end;
@@ -6409,6 +6473,8 @@ fn cuda_check(
     }
     let mut host_logits = Vec::new();
     let mut tap = Vec::new();
+    // the reference turns the same image rows and positions (`forward_token` finds them in `host.media`)
+    host.media = state.media.clone();
     for (i, &id) in ids.iter().enumerate() {
         let last = i + 1 == ids.len();
         if last {
@@ -6532,6 +6598,64 @@ pub fn score_ids(
     }
 }
 
+/// The images of the next prompt (`qwen4_vision::prepare`), or none for a prompt of text.
+pub fn set_media(state: &mut State, media: Option<std::sync::Arc<crate::qwen4_vision::Media>>) {
+    state.media = media;
+    state.media_lost = false;
+}
+
+/// Whether a prompt with images ran on a path without them (only the CUDA path has them): its answer is not the
+/// model's.
+pub fn media_lost(state: &State) -> bool {
+    state.media_lost
+}
+
+/// The card is about to run the vision tower beside this stack: open the CUDA path and free `need` bytes on the
+/// tower's card. Returns whether the tower's buffers should leave the card after it (the arena gave way to them,
+/// or the card has little room left beside them). Without CUDA the images run on the host path
+/// (false); a wgpu or Metal device path has no MRoPE table and refuses them.
+#[allow(clippy::too_many_arguments)]
+pub fn vision_room(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    need: u64,
+) -> Result<bool, String> {
+    #[cfg(feature = "cuda")]
+    {
+        if !cuda_open(globals, layers, cfg, state, inv_freq, pool) {
+            if crate::gpu::enabled_here() && !state.device_off {
+                return Err("Qwen4 images run on the CUDA path or the CPU (CMF_GPU=0), not on this device path".into());
+            }
+            return Ok(false);
+        }
+        let ordinal = crate::gpu_cuda::ctx_ordinal().ok_or("Qwen4 images: no CUDA card for the vision tower")?;
+        let Some(dev) = state.cuda.as_mut() else {
+            return Ok(true);
+        };
+        // the tower stays on the card for the next picture when the card has room for it and a prompt beside it
+        // (4 GiB over its own); it leaves when the arena gave way or the card is tight. `CMF_QWEN_VISION_KEEP`
+        // 0/1 says so instead.
+        let (gave, free) = dev.make_room(ordinal, need)?;
+        Ok(match std::env::var("CMF_QWEN_VISION_KEEP").as_deref() {
+            Ok("0") => true,
+            Ok("1") => false,
+            _ => gave > 0 || free < need + (4 << 30),
+        })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (globals, layers, cfg, inv_freq, pool, need);
+        if crate::gpu::enabled_here() && !state.device_off {
+            return Err("Qwen4 images run on the CUDA path or the CPU (CMF_GPU=0), not on this device path".into());
+        }
+        Ok(false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn forward_tokens(
     globals: &Globals,
@@ -6550,6 +6674,12 @@ pub fn forward_tokens(
     if cuda_forward(globals, layers, cfg, state, ids, pos0, inv_freq, pool, logits, want_logits) {
         return;
     }
+    // the images of the prompt: the host path takes them, a wgpu/Metal device path has no MRoPE table
+    let media = state.media.clone().filter(|m| m.covers(&state.token_history, ids, pos0));
+    if media.is_some() && crate::gpu::enabled_here() && !state.device_off {
+        state.media_lost = true;
+    }
+    let _media = host_media(media);
     #[cfg(feature = "gpu")]
     if ids.len() > 1 && state.masked {
         state.masked = false;
@@ -6801,10 +6931,11 @@ fn prompt_host(
     let (b, n) = (ids.len(), cfg.hc * cfg.hidden);
     // the hyper state of every token, one after another
     let mut hypers = vec![0.0f32; b * n];
-    for (&id, h) in ids.iter().zip(hypers.chunks_mut(n)) {
+    for (t, (&id, h)) in ids.iter().zip(hypers.chunks_mut(n)).enumerate() {
         if (id as usize) < globals.embed.rows() {
             let (first, rest) = h.split_at_mut(cfg.hidden);
             globals.embed.row_f32(id as usize, first);
+            host_media_row(pos0 + t, first);
             rest.chunks_mut(cfg.hidden).for_each(|c| c.copy_from_slice(first));
         }
     }
@@ -11409,6 +11540,61 @@ mod tests {
                 })
                 .collect()
         })
+    }
+
+    // ── a prompt with an image on the host path (`qwen4_vision::Media`) ──
+
+    /// The fixture's prompt with a 2×2 image (four tokens) at positions 2..6, its rows `rows` (the ids' own
+    /// embeddings when None) and its positions from `mrope_positions` (or the plain ones when `plain`).
+    fn image_prompt(fx: &LoopStack, rows: Option<Vec<f32>>, plain: bool) -> std::sync::Arc<crate::qwen4_vision::Media> {
+        let h = fx.cfg.hidden;
+        let rows = rows.unwrap_or_else(|| {
+            let mut r = vec![0f32; 4 * h];
+            for (row, &id) in r.chunks_mut(h).zip(&LOOP_IDS[2..6]) {
+                fx.globals.embed.row_f32(id as usize, row);
+            }
+            r
+        });
+        let n = LOOP_IDS.len();
+        let mrope = if plain { (0..n as i64).map(|p| [p; 3]).collect() } else { crate::sensenova::mrope_positions(n, &[(2, 1, 2, 2)]) };
+        // two rotary frequencies: the first turns by t, the second by h
+        std::sync::Arc::new(crate::qwen4_vision::Media::for_test(LOOP_IDS.to_vec(), h, vec![(2, 4)], rows, mrope, [1, 1, 0]))
+    }
+
+    /// The last logits of the prompt through `forward_tokens` (the host's batched prompt) and through
+    /// `forward_token` one token at a time.
+    fn image_logits(fx: &LoopStack, media: Option<std::sync::Arc<crate::qwen4_vision::Media>>) -> (Vec<f32>, Vec<f32>) {
+        crate::gpu::cpu_scope(|| {
+            let mut st = State::new(LOOP_LAYERS);
+            st.media = media.clone();
+            let mut batch = Vec::new();
+            forward_tokens(&fx.globals, &fx.layers, &fx.cfg, &mut st, &LOOP_IDS, 0, &fx.inv_freq, None, &mut batch, true);
+            let mut st = State::new(LOOP_LAYERS);
+            st.media = media;
+            let rows = loop_run(fx, &mut st, &LOOP_IDS, 0);
+            (batch, rows.last().cloned().unwrap_or_default())
+        })
+    }
+
+    #[test]
+    fn qwen4_image_rows_and_positions_reach_the_host_path() {
+        let fx = loop_stack(None);
+        let close = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-4 * (1.0 + x.abs()));
+        let (text, text_tok) = image_logits(&fx, None);
+        assert!(close(&text, &text_tok));
+        // the ids' own rows at their plain positions: the text's logits, bit for bit
+        let (same, same_tok) = image_logits(&fx, Some(image_prompt(&fx, None, true)));
+        assert_eq!(loop_bits(&[same, same_tok]), loop_bits(&[text.clone(), text_tok]));
+        // the tower's rows, then their 2-D positions too: each changes the answer, and the batched prompt
+        // agrees with the token-by-token one
+        let mut rng = Rng(0x1A6E);
+        let rows = rng.vec(4 * fx.cfg.hidden, 1.0);
+        let (img, img_tok) = image_logits(&fx, Some(image_prompt(&fx, Some(rows.clone()), true)));
+        assert!(close(&img, &img_tok));
+        assert!(!close(&img, &text));
+        let (pos, pos_tok) = image_logits(&fx, Some(image_prompt(&fx, Some(rows), false)));
+        assert!(close(&pos, &pos_tok));
+        assert!(!close(&pos, &img));
     }
 
     #[test]
