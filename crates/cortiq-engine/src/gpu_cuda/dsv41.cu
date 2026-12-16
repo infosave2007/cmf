@@ -150,96 +150,99 @@ __device__ __forceinline__ void fold_norm(const float* __restrict__ hr, const fl
     }
 }
 
-// Split half-block mix + fold kernels so `dots` fans out across NM * 4 blocks
-// while only 1 fold block computes the RMS norm + Sinkhorn mix coefficients.
-extern "C" __global__ void hy_d4_in_dots(const float* __restrict__ h, const u16* __restrict__ W16, float* __restrict__ dots_part)
-{
-    PDL_PRO();
-    __shared__ float sh[32];
-    const int b = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
-    const int row = b >> 2, part = b & 3;
-    const int n4 = NS * H / 4;
-    const int chunk = n4 / 4;
-    const int start = part * chunk, end = start + chunk;
-    const float4* h4 = (const float4*)(h + (size_t)r * NS * H);
-    const uint2* w2 = (const uint2*)(W16 + (size_t)row * NS * H);
-    float a = 0.0f;
-    for (int i = start + tid; i < end; i += blockDim.x) {
-        const uint2 p = w2[i];
-        const float4 v = h4[i];
-        a = fmaf(h2f((u16)(p.x & 0xffffu)), v.x, a);
-        a = fmaf(h2f((u16)(p.x >> 16)), v.y, a);
-        a = fmaf(h2f((u16)(p.y & 0xffffu)), v.z, a);
-        a = fmaf(h2f((u16)(p.y >> 16)), v.w, a);
-    }
-    a = block_sum(a, sh);
-    if (tid == 0) dots_part[((size_t)r * NM + row) * 4 + part] = a;
-}
-
-extern "C" __global__ void hy_d4_in_fold(const float* __restrict__ h, const float* __restrict__ pre, const float* __restrict__ nw,
-                                          const float* __restrict__ sb, float* __restrict__ coef, float* __restrict__ x,
-                                          u16* __restrict__ p0, u16* __restrict__ p1, const float* __restrict__ dots_part,
-                                          float eps, float heps, int iters)
+// A half block's input (grid (NM + 1, n), 256 threads): blocks 0..NM the mix
+// logits' dots of the flattened streams, block NM the fold under the previous
+// half's `pre`, normed; the block that finishes last turns the logits into
+// this half's coefficients: coef[r] = pre [NS], post [NS], comb [NS][NS].
+extern "C" __global__ void hy_d4_in(const float* __restrict__ h, const float* __restrict__ pre, const float* __restrict__ nw,
+                                    const float* __restrict__ W, const float* __restrict__ sb, float* __restrict__ coef,
+                                    float* __restrict__ x, u16* __restrict__ p0, u16* __restrict__ p1, float* __restrict__ dots,
+                                    u32* __restrict__ cnt, float eps, float heps, int iters)
 {
     PDL_PRO();
     __shared__ float sh[32];
     __shared__ float val[H];
+    __shared__ int last;
     __shared__ float ms[NS * NS];
-    const int r = blockIdx.x, tid = threadIdx.x;
+    const int b = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
     const float* hr = h + (size_t)r * NS * H;
-    fold_norm(hr, pre + (size_t)r * NM, nw, eps, x + (size_t)r * H, p0 + (size_t)r * H, p1 + (size_t)r * H, val, sh);
-    const float4* h4 = (const float4*)hr;
-    float a = 0.0f;
-    for (int i = tid; i < NS * H / 4; i += blockDim.x) {
-        const float4 v = h4[i];
-        a += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    float* dr = dots + (size_t)r * (NM + 1);
+    if (b < NM) {
+        const float4* w4 = (const float4*)(W + (size_t)b * NS * H);
+        const float4* h4 = (const float4*)hr;
+        float a = 0.0f;
+        for (int i = tid; i < NS * H / 4; i += blockDim.x) {
+            const float4 u = w4[i], v = h4[i];
+            a = fmaf(u.x, v.x, a);
+            a = fmaf(u.y, v.y, a);
+            a = fmaf(u.z, v.z, a);
+            a = fmaf(u.w, v.w, a);
+        }
+        a = block_sum(a, sh);
+        if (tid == 0) dr[b] = a;
+    } else {
+        fold_norm(hr, pre + (size_t)r * NM, nw, eps, x + (size_t)r * H, p0 + (size_t)r * H, p1 + (size_t)r * H, val, sh);
+        const float4* h4 = (const float4*)hr;
+        float a = 0.0f;
+        for (int i = tid; i < NS * H / 4; i += blockDim.x) {
+            const float4 v = h4[i];
+            a += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        a = block_sum(a, sh);
+        if (tid == 0) dr[NM] = a;
     }
-    const float rs = rsqrtf(block_sum(a, sh) / (float)(NS * H) + eps);
-    if (tid >= 32) return;
-    float dot = 0.0f;
-    if (tid < NM) {
-        const float* dp = dots_part + ((size_t)r * NM + tid) * 4;
-        dot = dp[0] + dp[1] + dp[2] + dp[3];
+    if (tid == 0) {
+        __threadfence();
+        last = atomicAdd(cnt + r, 1u) == NM;
+        if (last) {
+            __threadfence();
+            cnt[r] = 0u;
+        }
     }
+    __syncthreads();
+    if (!last || tid >= 32) return;
     float* cf = coef + (size_t)r * NM;
-    if (tid < NS) cf[tid] = sigm(dot * rs * sb[0] + sb[3 + tid]) + heps;
-    if (tid >= NS && tid < 2 * NS) cf[tid] = 2.0f * sigm(dot * rs * sb[1] + sb[3 + tid]);
-    const bool cell = tid >= 2 * NS && tid < NM;
-    const int cidx = tid - 2 * NS;
-    const int i = cidx / NS, j = cidx - i * NS;
-    if (cell) ms[cidx] = dot * rs * sb[2] + sb[3 + tid];
+    const float rs = rsqrtf(__ldcg(dr + NM) / (float)(NS * H) + eps);
+    if (tid < NS) {
+        cf[tid] = sigm(__ldcg(dr + tid) * rs * sb[0] + sb[3 + tid]) + heps;
+        cf[NS + tid] = 2.0f * sigm(__ldcg(dr + NS + tid) * rs * sb[1] + sb[3 + NS + tid]);
+    }
+    // the mix a thread a cell (i, j), all of them in warp 0 (`hy_mhc_route_v4`)
+    const bool cell = tid < NS * NS;
+    const int i = tid / NS, j = tid - i * NS;
+    if (cell) ms[tid] = __ldcg(dr + 2 * NS + tid) * rs * sb[2] + sb[3 + 2 * NS + tid];
     __syncwarp();
     float v = 0.0f;
     if (cell) {
         float mx = NEG, se = 0.0f;
         for (int q = 0; q < NS; q++) mx = fmaxf(mx, ms[i * NS + q]);
         for (int q = 0; q < NS; q++) se += expf(ms[i * NS + q] - mx);
-        v = expf(ms[cidx] - mx) / se + heps;
+        v = expf(ms[tid] - mx) / se + heps;
     }
     __syncwarp();
-    if (cell) ms[cidx] = v;
+    if (cell) ms[tid] = v;
     __syncwarp();
     for (int it = 0; it < iters; it++) {
         if (it > 0) {
             if (cell) {
                 float se = 0.0f;
                 for (int q = 0; q < NS; q++) se += ms[i * NS + q];
-                v = ms[cidx] / (se + heps);
+                v = ms[tid] / (se + heps);
             }
             __syncwarp();
-            if (cell) ms[cidx] = v;
+            if (cell) ms[tid] = v;
             __syncwarp();
         }
         if (cell) {
             float se = heps;
             for (int q = 0; q < NS; q++) se += ms[q * NS + j];
-            v = ms[cidx] / se;
+            v = ms[tid] / se;
         }
         __syncwarp();
-        if (cell) ms[cidx] = v;
+        if (cell) ms[tid] = v;
         __syncwarp();
     }
-    if (cell) cf[tid] = ms[cidx];
+    if (cell) cf[2 * NS + tid] = ms[tid];
 }
 
 // The last fold before the head, normed (grid n).
@@ -283,27 +286,6 @@ extern "C" __global__ void hy_d4_out(float* __restrict__ h, const float* __restr
     }
 #pragma unroll
     for (int j = 0; j < NS; j++) hr[(size_t)j * H + i] = bfr(o[j]);
-}
-
-extern "C" __global__ void hy_d4_fmv_f16(const u16* __restrict__ W, int rows, int cols, const float* __restrict__ x,
-                                          int xstride, float* __restrict__ y, int ystride)
-{
-    PDL_PRO();
-    const int m = blockIdx.x * 8 + (threadIdx.x >> 5), r = blockIdx.y, lane = threadIdx.x & 31;
-    if (m >= rows) return;
-    const uint2* w2 = (const uint2*)(W + (size_t)m * cols);
-    const float4* x4 = (const float4*)(x + (size_t)r * xstride);
-    float a = 0.0f;
-    for (int i = lane; i < cols / 4; i += 32) {
-        const uint2 p = w2[i];
-        const float4 v = x4[i];
-        a = fmaf(h2f((u16)(p.x & 0xffffu)), v.x, a);
-        a = fmaf(h2f((u16)(p.x >> 16)), v.y, a);
-        a = fmaf(h2f((u16)(p.y & 0xffffu)), v.z, a);
-        a = fmaf(h2f((u16)(p.y >> 16)), v.w, a);
-    }
-    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(FULL, a, o);
-    if (lane == 0) y[(size_t)r * ystride + m] = a;
 }
 
 // y[r][m] = W[m] · x[r], f32, 8 rows of W a block (a warp a row).
@@ -807,7 +789,7 @@ extern "C" __global__ void hy_d4_merge(const float* __restrict__ part, int nt, c
 // last to finish ranks sqrt(softplus(l)) + bias, weighs the picks by their own
 // scores over their sum, and lays out k slots and the shared expert's (table
 // entry E, weight 1) as `hy_moe_route1` does. Grid E, 128 threads.
-extern "C" __global__ void __launch_bounds__(256) hy_d4_route1(const float* __restrict__ x, const u16* __restrict__ Wr, float* __restrict__ logits, int E,
+extern "C" __global__ void __launch_bounds__(256) hy_d4_route1(const float* __restrict__ x, const float* __restrict__ Wr, float* __restrict__ logits, int E,
                                         const float* __restrict__ bias, const int* __restrict__ flag, int k, float route_scale, int norm,
                                         const HyJob* __restrict__ gu_t, const HyJob* __restrict__ dn_t, HyJob* __restrict__ gu_a,
                                         HyJob* __restrict__ dn_a, float* __restrict__ wsel, u64 qq0, u64 qq1, int pstride, u64 dnS,
@@ -819,16 +801,15 @@ extern "C" __global__ void __launch_bounds__(256) hy_d4_route1(const float* __re
     __shared__ int pick[33];
     const int e = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
     {
-        const uint2* w2 = (const uint2*)(Wr + (size_t)e * H);
+        const float4* w4 = (const float4*)(Wr + (size_t)e * H);
         const float4* x4 = (const float4*)x;
         float a = 0.0f;
         for (int i = tid; i < H / 4; i += blockDim.x) {
-            const uint2 p = w2[i];
-            const float4 v = x4[i];
-            a = fmaf(h2f((u16)(p.x & 0xffffu)), v.x, a);
-            a = fmaf(h2f((u16)(p.x >> 16)), v.y, a);
-            a = fmaf(h2f((u16)(p.y & 0xffffu)), v.z, a);
-            a = fmaf(h2f((u16)(p.y >> 16)), v.w, a);
+            const float4 u = w4[i], v = x4[i];
+            a = fmaf(u.x, v.x, a);
+            a = fmaf(u.y, v.y, a);
+            a = fmaf(u.z, v.z, a);
+            a = fmaf(u.w, v.w, a);
         }
         a = block_sum(a, sh);
         if (tid == 0) logits[e] = a;
@@ -972,6 +953,31 @@ extern "C" __global__ void hy_d4_topk(const float* __restrict__ logits, const fl
         for (int j = 0; j < k; j++) pw[j] = pw[j] / dn * route_scale;
         pi[k] = E;
         pw[k] = 1.0f;
+    }
+}
+
+// Short streamed verification: the host builds the compact jobs, so only
+// the stable expert order and gathered planes are needed. One block per
+// pick (including shared); each warp ranks it by (expert, pick index).
+// fold_norm already made the same two bf16 planes as hy_moe_gather.
+extern "C" __global__ void hy_d4_verify_gather(const int* __restrict__ ids, int nk, int kk,
+                                               const uint4* __restrict__ x0, const uint4* __restrict__ x1,
+                                               int* __restrict__ pos, uint4* __restrict__ y0, uint4* __restrict__ y1)
+{
+    PDL_PRO();
+    const int i = blockIdx.x, e = ids[i], lane = threadIdx.x & 31;
+    int q = 0;
+    for (int base = 0; base < nk; base += 32) {
+        const int j = base + lane;
+        const bool before = j < nk && (ids[j] < e || (ids[j] == e && j < i));
+        q += __popc(__ballot_sync(FULL, before));
+    }
+    if (threadIdx.x == 0) pos[i] = q;
+    // H is a multiple of 64; a uint4 holds eight bf16 values.
+    const int src = (i / kk) * (H / 8), dst = q * (H / 8);
+    for (int k = threadIdx.x; k < H / 8; k += blockDim.x) {
+        y0[dst + k] = x0[src + k];
+        y1[dst + k] = x1[src + k];
     }
 }
 
