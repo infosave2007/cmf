@@ -12,6 +12,7 @@ pub mod embeddings;
 pub mod monitor;
 pub mod ood;
 pub mod openai;
+pub mod responses;
 pub mod route;
 pub mod settings;
 pub mod streaming;
@@ -262,6 +263,7 @@ fn capabilities(st: &AppState) -> serde_json::Value {
     let tools = dsv41 || template("tool");
     serde_json::json!({
         "tools": tools,
+        "responses": true,
         "vision": dsv41 || qwen4_vis,
         "reasoning_effort": dsv41,
         // `enable_thinking: false` is an answer at once, not a reasoning
@@ -341,7 +343,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
 async fn no_such_address(uri: axum::http::Uri) -> axum::response::Response {
     use axum::response::IntoResponse;
     let path = uri.path();
-    let known = ["/chat/completions", "/completions", "/models"];
+    let known = ["/chat/completions", "/completions", "/responses", "/conversations", "/models"];
     let hint = match known.iter().find(|k| path.ends_with(*k)) {
         Some(k) => format!("; did you mean /v1{k}? The client's base URL ends in /v1"),
         None => String::new(),
@@ -359,6 +361,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/health", get(health))
         .merge(openai::routes())
+        .merge(responses::routes())
         .merge(api::routes())
         .merge(dashboard::routes())
         .merge(settings::routes())

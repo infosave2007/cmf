@@ -190,7 +190,8 @@ function settings() {
   const c = info.connection;
   return [
     { name: t("conn.baseUrl"), key: "Base URL", value: baseUrl() },
-    { name: t("conn.format"), key: "API format", value: "Chat completions", note: "POST /chat/completions" },
+    { name: t("conn.responses"), key: "Responses API", value: baseUrl() + "/responses" },
+    { name: t("conn.format"), key: "API format", value: "Chat completions / Responses API", note: "POST /chat/completions · POST /responses" },
     { name: t("conn.key"), key: "API key", value: c.api_key, note: t("conn.keyNote") },
     { name: t("conn.model"), key: "Model ID", value: c.model_id },
     { name: t("conn.context"), key: "Context window", value: String(c.context_window) },
@@ -282,7 +283,7 @@ function renderOverview() {
 
   drawChart(done.slice(0, 30).reverse());
   draw("quick", [lang, info.connection, origin()], () =>
-    settings().filter((s) => ["Base URL", "API key", "Model ID"].includes(s.key))
+    settings().filter((s) => ["Base URL", "Responses API", "API key", "Model ID"].includes(s.key))
       .map((s) => row(s.name, s.value, { mono: true, copied: s.value })));
   const newest = log.requests.slice(0, 5);
   draw("recent", [lang, newest], () => (newest.length ? requestTable(newest, true) : emptyRequests()));
@@ -495,8 +496,10 @@ function sampleText() {
   const url = baseUrl(), c = info.connection, hi = t("sample.hello");
   const body = { model: c.model_id, messages: [{ role: "user", content: hi }], max_tokens: 512 };
   const one = JSON.stringify(body);
+  const respOne = JSON.stringify({ model: c.model_id, input: hi, max_output_tokens: 512 });
   return {
     curl: `curl ${url}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${c.api_key}" \\\n  -d '${one.replace(/'/g, "'\\''")}'`,
+    responses: `# curl\ncurl ${url}/responses \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${c.api_key}" \\\n  -d '${respOne.replace(/'/g, "'\\''")}'\n\n# Python (OpenAI SDK)\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="${url}", api_key="${c.api_key}")\nresp = client.responses.create(\n    model="${c.model_id}",\n    input=${JSON.stringify(hi)},\n    max_output_tokens=512,\n)\nprint(resp.output_text)`,
     powershell: `$body = '${one.replace(/'/g, "''")}'\n$bytes = [Text.Encoding]::UTF8.GetBytes($body)\n$r = Invoke-RestMethod -Uri "${url}/chat/completions" -Method Post -ContentType "application/json" -Body $bytes\n$r.choices[0].message.content`,
     python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${url}", api_key="${c.api_key}")\nreply = client.chat.completions.create(\n    model="${c.model_id}",\n    messages=[{"role": "user", "content": ${JSON.stringify(hi)}}],\n    max_tokens=512,\n)\nprint(reply.choices[0].message.content)`,
     js: `const r = await fetch("${url}/chat/completions", {\n  method: "POST",\n  headers: { "Content-Type": "application/json" },\n  body: JSON.stringify(${JSON.stringify(body, null, 2).replace(/\n/g, "\n  ")}),\n});\nconsole.log((await r.json()).choices[0].message.content);`,
@@ -513,8 +516,13 @@ function renderConnect() {
   const code = sampleText();
   if ($("sample").textContent !== code) $("sample").textContent = code;
   draw("addresses", [lang, origin()], () => [
-    [t("addr.web"), "/"], [t("addr.monitor"), "/api-monitor"], [t("addr.models"), "/v1/models"], [t("addr.health"), "/health"],
-  ].map(([name, path]) => row(name, origin() + path, { mono: true, copied: origin() + path, link: path })));
+    [t("addr.web"), "/", true],
+    [t("addr.monitor"), "/api-monitor", true],
+    [t("addr.models"), "/v1/models", true],
+    [t("addr.chat"), "/v1/chat/completions", false],
+    [t("addr.responses"), "/v1/responses", false],
+    [t("addr.health"), "/health", true],
+  ].map(([name, path, isLink]) => row(name, origin() + path, { mono: true, copied: origin() + path, link: isLink ? path : null })));
 }
 
 async function check() {
@@ -536,6 +544,14 @@ async function check() {
     const j = await r.json();
     if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
     lines.push(line(true, t("check.answered", { s: secs(performance.now() - t0) })));
+    const t1 = performance.now();
+    const rr = await fetch("/v1/responses", {
+      method: "POST", headers: { ...own, "Content-Type": "application/json", Authorization: `Bearer ${info.connection.api_key}` },
+      body: JSON.stringify({ model: info.connection.model_id, input: "Hi", max_output_tokens: 4, store: false }),
+    });
+    const rj = await rr.json();
+    if (!rr.ok) throw new Error((rj.error && rj.error.message) || `HTTP ${rr.status}`);
+    lines.push(line(true, t("check.responses", { s: secs(performance.now() - t1) })));
   } catch (e) {
     lines.push(line(false, e.message));
   }
