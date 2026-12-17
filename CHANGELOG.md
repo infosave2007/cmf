@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.49] — 2026-12-17
+
+### Added
+- `cortiq serve`: the OpenAI Responses and Conversations APIs (#264). `POST /v1/responses` runs on the same pipeline as
+  `/v1/chat/completions` (chat template, tools, router and lookup, pictures): plain JSON, SSE streaming with ordered
+  `sequence_number` events, `background: true` with `POST /v1/responses/{id}/cancel`, `previous_response_id` and
+  `conversation` chaining, `instructions`, `tools` / `tool_choice` with `function_call` / `function_call_output`
+  items, `text.format` (`json_object`, `json_schema`), `reasoning` and `input_image`. Also
+  `POST /v1/responses/input_tokens`, `GET`/`DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, and
+  `POST /v1/conversations`, `GET`/`DELETE /v1/conversations/{id}`, `GET /v1/conversations/{id}/items`. Stored
+  responses and conversations live in memory, the newest 1 024 and 256 (`store: false` keeps a reply out).
+  `/health` reports `capabilities.responses`; the web UI shows the `/v1/responses` address and a Responses API example
+  (EN/RU/ZH).
+
 ## [0.9.48] — 2026-12-16
 
 ### Added
