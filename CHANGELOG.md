@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `cortiq serve` Responses API: the stored responses and conversations are bounded by memory as well as by count,
+  each kind within 128 MiB by default (`CMF_RESPONSES_STORE_MB`), oldest first. A picture sent as a `data:` URL was
+  kept whole, and every response of a `previous_response_id` chain kept the chain's history again, so 1 024 stored
+  responses could hold gigabytes. The explanatory comments `openai.rs` lost when #264 moved the chat preparation
+  into `prepare_chat` are back. `docs/SERVER.md` lists the Responses and Conversations endpoints (EN/RU/ZH).
+
 ## [0.9.49] — 2026-12-17
 
 ### Added

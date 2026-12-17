@@ -33,6 +33,20 @@ use tokio::sync::mpsc;
 
 const STORE_CAPACITY: usize = 1024;
 const CONV_CAPACITY: usize = 256;
+/// Default memory budget of each store (responses, conversations), MiB; `CMF_RESPONSES_STORE_MB` sets it.
+const STORE_MB_DEFAULT: usize = 128;
+
+/// The memory budget of each store in bytes: `CMF_RESPONSES_STORE_MB` (MiB), else [`STORE_MB_DEFAULT`].
+fn store_budget() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let mb = std::env::var("CMF_RESPONSES_STORE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(STORE_MB_DEFAULT);
+        mb.saturating_mul(1 << 20)
+    })
+}
 
 /// Register OpenAI Responses & Conversations API routes with isolated per-router stores.
 pub fn routes() -> Router<Arc<AppState>> {
@@ -54,47 +68,97 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 // ─── Bounded in-memory stores ────────────────────────────
 
-struct BoundedMap<T> {
-    cap: usize,
-    order: VecDeque<String>,
-    items: HashMap<String, T>,
+/// A stored entry's approximate memory: the length of its JSON form. An `input_image` sent as a `data:` URL is
+/// stored whole, and every response of a `previous_response_id` chain keeps the chain's history again, so a count
+/// alone does not bound the stores.
+trait Weigh {
+    fn bytes(&self) -> usize;
 }
 
-impl<T> BoundedMap<T> {
-    fn new(cap: usize) -> Self {
+/// The length of `v` serialized as JSON, without building the text.
+fn json_len<V: Serialize + ?Sized>(v: &V) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    let _ = serde_json::to_writer(&mut c, v);
+    c.0
+}
+
+/// Oldest-first eviction by count (`cap`) and by memory (`budget` bytes). The entry just written is never the one
+/// evicted, so one entry larger than the budget stays alone until the next write.
+struct BoundedMap<T> {
+    cap: usize,
+    budget: usize,
+    bytes: usize,
+    order: VecDeque<String>,
+    items: HashMap<String, (T, usize)>,
+}
+
+impl<T: Weigh> BoundedMap<T> {
+    fn new(cap: usize, budget: usize) -> Self {
         Self {
             cap,
+            budget,
+            bytes: 0,
             order: VecDeque::new(),
             items: HashMap::new(),
         }
     }
 
     fn insert(&mut self, id: String, entry: T) {
-        if !self.items.contains_key(&id) {
-            if self.items.len() >= self.cap
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.items.remove(&oldest);
-            }
+        let size = entry.bytes();
+        if let Some((_, old)) = self.items.insert(id.clone(), (entry, size)) {
+            self.bytes -= old;
+        } else {
             self.order.push_back(id.clone());
         }
-        self.items.insert(id, entry);
+        self.bytes += size;
+        self.evict(&id);
+    }
+
+    /// Drop the oldest entries other than `keep` while the map is over its count or its budget.
+    fn evict(&mut self, keep: &str) {
+        while self.items.len() > self.cap || self.bytes > self.budget {
+            let Some(pos) = self.order.iter().position(|k| k != keep) else { break };
+            let Some(oldest) = self.order.remove(pos) else { break };
+            if let Some((_, size)) = self.items.remove(&oldest) {
+                self.bytes -= size;
+            }
+        }
     }
 
     fn get(&self, id: &str) -> Option<&T> {
-        self.items.get(id)
+        self.items.get(id).map(|(t, _)| t)
     }
 
-    fn get_mut(&mut self, id: &str) -> Option<&mut T> {
-        self.items.get_mut(id)
+    /// Change an entry in place; its size is measured again and the map evicted back within its budget.
+    fn update(&mut self, id: &str, f: impl FnOnce(&mut T)) -> bool {
+        let Some((entry, size)) = self.items.get_mut(id) else {
+            return false;
+        };
+        f(entry);
+        let now = entry.bytes();
+        self.bytes = self.bytes - *size + now;
+        *size = now;
+        self.evict(id);
+        true
     }
 
     fn delete(&mut self, id: &str) -> bool {
-        let removed = self.items.remove(id).is_some();
-        if removed {
-            self.order.retain(|x| x != id);
-        }
-        removed
+        let Some((_, size)) = self.items.remove(id) else {
+            return false;
+        };
+        self.bytes -= size;
+        self.order.retain(|x| x != id);
+        true
     }
 }
 
@@ -116,6 +180,18 @@ pub(crate) struct StoredConversation {
     pub(crate) items: Vec<Value>,
 }
 
+impl Weigh for StoredResponse {
+    fn bytes(&self) -> usize {
+        json_len(&self.response) + json_len(&self.messages) + json_len(&self.input_items)
+    }
+}
+
+impl Weigh for StoredConversation {
+    fn bytes(&self) -> usize {
+        json_len(&self.metadata) + json_len(&self.messages) + json_len(&self.items)
+    }
+}
+
 impl StoredConversation {
     fn to_json(&self) -> Value {
         json!({
@@ -134,9 +210,15 @@ struct StoreInner {
 
 impl Default for StoreInner {
     fn default() -> Self {
+        Self::with_budget(store_budget())
+    }
+}
+
+impl StoreInner {
+    fn with_budget(budget: usize) -> Self {
         Self {
-            responses: BoundedMap::new(STORE_CAPACITY),
-            conversations: BoundedMap::new(CONV_CAPACITY),
+            responses: BoundedMap::new(STORE_CAPACITY, budget),
+            conversations: BoundedMap::new(CONV_CAPACITY, budget),
         }
     }
 }
@@ -147,6 +229,12 @@ pub(crate) struct ResponseStore {
 }
 
 impl ResponseStore {
+    /// A store whose responses and conversations each keep within `budget` bytes.
+    #[cfg(test)]
+    fn with_budget(budget: usize) -> Self {
+        Self { inner: Mutex::new(StoreInner::with_budget(budget)) }
+    }
+
     pub(crate) fn insert(&self, id: String, entry: StoredResponse) {
         self.inner
             .lock()
@@ -165,12 +253,11 @@ impl ResponseStore {
     }
 
     pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut StoredResponse)) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = g.responses.get_mut(id) else {
-            return false;
-        };
-        f(entry);
-        true
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .responses
+            .update(id, f)
     }
 
     pub(crate) fn delete(&self, id: &str) -> bool {
@@ -199,12 +286,11 @@ impl ResponseStore {
     }
 
     pub(crate) fn update_conversation(&self, id: &str, f: impl FnOnce(&mut StoredConversation)) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(conv) = g.conversations.get_mut(id) else {
-            return false;
-        };
-        f(conv);
-        true
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .conversations
+            .update(id, f)
     }
 
     pub(crate) fn delete_conversation(&self, id: &str) -> bool {
@@ -2528,6 +2614,72 @@ mod tests {
         assert!(store.get_conversation("conv_0").is_none());
         assert!(store.get_conversation(&format!("conv_{CONV_CAPACITY}")).is_some());
         assert!(store.delete_conversation(&format!("conv_{CONV_CAPACITY}")));
+    }
+
+    fn sized_response(id: &str, payload: usize) -> StoredResponse {
+        StoredResponse {
+            response: json!({"id": id}),
+            messages: Vec::new(),
+            had_instructions: false,
+            input_items: vec![json!({"type": "input_image", "image_url": "x".repeat(payload)})],
+            cancel: None,
+        }
+    }
+
+    #[test]
+    fn stores_evict_the_oldest_by_memory_and_keep_the_newest() {
+        let one = sized_response("r", 10_000).bytes();
+        // Room for three such entries, not four.
+        let store = ResponseStore::with_budget(one * 3 + one / 2);
+        for i in 0..4 {
+            store.insert(format!("resp_{i}"), sized_response(&format!("resp_{i}"), 10_000));
+        }
+        assert!(store.get("resp_0").is_none(), "the oldest leaves when the fourth does not fit");
+        for i in 1..4 {
+            assert!(store.get(&format!("resp_{i}")).is_some());
+        }
+
+        // An update that grows an entry is measured again: the older ones make room for it.
+        assert!(store.update("resp_3", |e| e.input_items.push(json!("y".repeat(20_000)))));
+        assert!(store.get("resp_1").is_none() && store.get("resp_2").is_none());
+        assert!(store.get("resp_3").is_some());
+
+        // One entry larger than the whole budget stays alone (it is the one just written).
+        store.insert("big".into(), sized_response("big", one * 4));
+        assert!(store.get("big").is_some());
+        assert!(store.get("resp_3").is_none());
+        let g = store.inner.lock().unwrap();
+        assert_eq!(g.responses.items.len(), 1);
+        assert_eq!(g.responses.bytes, g.responses.items["big"].1);
+        drop(g);
+
+        // Deleting returns its bytes; a rewrite of the same id is not counted twice.
+        assert!(store.delete("big"));
+        store.insert("a".into(), sized_response("a", 100));
+        store.insert("a".into(), sized_response("a", 100));
+        let g = store.inner.lock().unwrap();
+        assert_eq!(g.responses.order.len(), 1);
+        assert_eq!(g.responses.bytes, g.responses.items["a"].1);
+    }
+
+    #[test]
+    fn conversations_keep_within_their_budget() {
+        let conv = |i: usize, n: usize| StoredConversation {
+            id: format!("conv_{i}"),
+            created_at: 1,
+            metadata: json!({}),
+            messages: Vec::new(),
+            items: vec![json!("z".repeat(n))],
+        };
+        let one = conv(0, 5_000).bytes();
+        let store = ResponseStore::with_budget(one * 2 + 10);
+        for i in 0..3 {
+            store.insert_conversation(conv(i, 5_000));
+        }
+        assert!(store.get_conversation("conv_0").is_none());
+        assert!(store.get_conversation("conv_2").is_some());
+        assert!(store.update_conversation("conv_2", |c| c.items.push(json!("w".repeat(5_000)))));
+        assert!(store.get_conversation("conv_1").is_none());
     }
 
     #[test]

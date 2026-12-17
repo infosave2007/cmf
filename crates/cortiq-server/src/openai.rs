@@ -1424,9 +1424,15 @@ pub(crate) async fn prepare_chat(
 
     let minimax_m3 = state.runtime.model().arch().arch_name == "minimax_m3_vl";
     let template_effort = if minimax_m3 {
+        // Unlike an ordinary text model, M3's wire grammar and adaptive
+        // thinking are defined by its bundled Jinja template.  Running its
+        // text backbone in generic ChatML is a different protocol, not a
+        // recoverable approximation.
         if let Err(error) = require_minimax_m3_native_template(&state.tokenizer) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, error));
         }
+        // Do this before routing/lookup: an image or malformed effort must
+        // never receive an unrelated table answer from a text-only package.
         if let Err(error) = minimax_m3_messages(&req.messages) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, error));
         }
@@ -1438,6 +1444,8 @@ pub(crate) async fn prepare_chat(
         template_reasoning_effort(&state.tokenizer, req)
     };
 
+    // Resolve task selection into request-local state. Mutating the runtime's
+    // global active task here made concurrent requests use each other's mask.
     let (task_used, request_mask) =
         if let Some(task) = req.cortiq.as_ref().and_then(|c| c.task.as_deref()) {
             let Some(mask) = state.runtime.masks().get(task).cloned() else {
@@ -1469,12 +1477,17 @@ pub(crate) async fn prepare_chat(
         let think_tokens = state.tokenizer.encode("<think>");
         sampler_config.suppress_tokens.extend(think_tokens);
     }
+    // A speech model answers in text here: no speech or mixed turn.
     if cortiq_engine::lfm3_audio::has_audio(state.runtime.model()) {
         sampler_config
             .suppress_tokens
             .extend(cortiq_engine::lfm3_audio::text_only_suppress(&state.tokenizer));
     }
 
+    // Router v2 routes a chat on its LAST user message; the lane generates
+    // in the tokenizer's chat frame (its template, or the ChatML fallback).
+    // The earlier user turns (up to MEMORY_TURNS in all) feed only the
+    // lookup pre-pass's conversation memory.
     let chat_frame = cortiq_engine::router::chat_frame(&state.tokenizer);
     let user_turns: Vec<String> = match state.routing.as_ref() {
         Some(_) => crate::route::recent_user_texts(
@@ -1492,6 +1505,7 @@ pub(crate) async fn prepare_chat(
         None => Vec::new(),
     };
     let route_text = user_turns.first().map(|t| (t.clone(), chat_frame));
+    // `router.phi.system`: φ also reads the leading system turn.
     let route_system: Option<String> = state.routing.as_ref().and_then(|_| {
         crate::route::leading_system_text(req.messages.iter().map(|m| {
             (
@@ -1504,6 +1518,11 @@ pub(crate) async fn prepare_chat(
         }))
     });
 
+    // The lookup pre-pass (spec §9.5.2): on a file with a lookup record the
+    // decision is made BEFORE the prompt is rendered. A hit answers from
+    // the table (`answer`) or prepends the card to the last user message
+    // (`context`); no key, `off`, or another target — the request goes on
+    // as decided and nothing else changes.
     let lookup_mode = lookup_mode_of(state);
     let mut pre_decision: Option<RouteDecision> = None;
     let mut lookup_outcome: Option<LookupOutcome> = None;
@@ -1536,8 +1555,14 @@ pub(crate) async fn prepare_chat(
     let mut mimo_rows = None;
     let mut sn_mrope: Option<Vec<[i64; 3]>> = None;
     let mut q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>> = None;
+    // MiniMax's native template deliberately has adaptive thinking and only
+    // consumes the explicit `reasoning_effort` variable.  Do not smuggle the
+    // server's generic `thinking=false` -> `reasoning_effort=low` convention
+    // into that template.
     let template_thinking = if minimax_m3 { None } else { req.thinking() };
 
+    // An LFM3-VL file with image parts in the request: the messages as JSON,
+    // content parts intact (the text path below flattens them).
     let lfm3_vl_messages = if cortiq_engine::lfm3_vl::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::lfm3_vl::has_media(&messages) {
@@ -1548,6 +1573,7 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
+    // A SenseNova-Loop file with image parts in the request.
     let sn_messages = if cortiq_engine::sensenova::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::sensenova::has_media(&messages) {
@@ -1558,6 +1584,7 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
+    // A Qwen4-35B-A3B file with its vision sidecar beside it and image parts in the request.
     let q4_messages = if cortiq_engine::qwen4_vision::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::qwen4_vision::has_media(&messages) {
@@ -1568,6 +1595,7 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
+    // A Mage-VL file with image parts in the request.
     let ov2_messages = if cortiq_engine::onevision2::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::onevision2::has_media(&messages) {
@@ -1578,8 +1606,10 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
+    // Unlimited-OCR: images and an instruction, always (no chat template).
     let uocr_messages = cortiq_engine::uocr::is_uocr(state.runtime.model())
         .then(|| req.messages.iter().map(message_to_json).collect::<Vec<_>>());
+    // A MiniCPM-OCR file with image parts in the request.
     let ocr_messages = if cortiq_engine::minicpm_ocr::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::minicpm_ocr::has_media(&messages) {
@@ -1590,6 +1620,7 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
+    // An LFM3-Audio file with audio parts (`input_audio`, `audio`).
     let lfm3_audio_messages = if cortiq_engine::lfm3_audio::has_audio(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         cortiq_engine::lfm3_audio::has_audio_parts(&messages).then_some(messages)
@@ -1597,6 +1628,7 @@ pub(crate) async fn prepare_chat(
         None
     };
 
+    // Chat template → prompt ids (uses real special tokens).
     let (prompt_ids, prompt_ingress) = if let Some(source) =
         state.runtime.model().arch().deepseek_v41.as_ref()
     {
@@ -1630,6 +1662,10 @@ pub(crate) async fn prepare_chat(
             if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
                 bail_prep!(error_response(StatusCode::BAD_REQUEST, "MiMo media cannot use a network split or cortiq.class_tokens"));
             }
+            // Decode and run towers before opening the SSE stream so malformed
+            // media and placeholder mismatches are HTTP 400, never silent text.
+            // The slot pins the proper replica device and bounds concurrent
+            // tower work. Its text-only fast path above never loads towers.
             let slot = state.slots.acquire().await;
             let tools = req.effective_tools().map(|t| t.to_vec());
             let thinking = req.thinking();
@@ -1656,6 +1692,8 @@ pub(crate) async fn prepare_chat(
         };
         (ids, None)
     } else if let Some(messages) = lfm3_vl_messages {
+        // LFM3-VL with images: run the tower before the stream opens, so a
+        // bad image is an HTTP 400. Text-only requests take the path below.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, "LFM3-VL images cannot use a network split or cortiq.class_tokens"));
         }
@@ -1678,6 +1716,8 @@ pub(crate) async fn prepare_chat(
         mimo_rows = prepared.rows;
         (prepared.token_ids, None)
     } else if let Some(messages) = sn_messages {
+        // SenseNova-Loop with images: the tower runs before the stream
+        // opens, so a bad image is an HTTP 400.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, "SenseNova-Loop images cannot use a network split or cortiq.class_tokens"));
         }
@@ -1700,6 +1740,8 @@ pub(crate) async fn prepare_chat(
         sn_mrope = prepared.mrope;
         (prepared.token_ids, None)
     } else if let Some(messages) = q4_messages {
+        // Qwen4 with images: the tower runs before the stream opens (a bad image is an HTTP 400), on the card the
+        // model's expert arena makes room on; the prompt then runs with the image rows on the CUDA path.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, "Qwen4 images cannot use a network split or cortiq.class_tokens"));
         }
@@ -1721,6 +1763,8 @@ pub(crate) async fn prepare_chat(
         q4_media = prepared.media;
         (prepared.token_ids, None)
     } else if let Some(messages) = ov2_messages {
+        // Mage-VL with images: the tower runs before the stream opens, so a
+        // bad image is an HTTP 400. Text-only requests take the path below.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, "Mage-VL images cannot use a network split or cortiq.class_tokens"));
         }
@@ -1743,6 +1787,8 @@ pub(crate) async fn prepare_chat(
         mimo_rows = prepared.rows;
         (prepared.token_ids, None)
     } else if let Some(messages) = uocr_messages {
+        // Unlimited-OCR: the tower runs before the stream opens, so a bad image
+        // is an HTTP 400.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, "Unlimited-OCR cannot use a network split or cortiq.class_tokens"));
         }
@@ -1766,6 +1812,8 @@ pub(crate) async fn prepare_chat(
         mimo_rows = Some(prepared.rows);
         (prepared.token_ids, None)
     } else if let Some(messages) = ocr_messages {
+        // MiniCPM-OCR with images: the tower runs before the stream opens, so
+        // a bad image is an HTTP 400. Text-only requests take the path below.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, "MiniCPM-OCR images cannot use a network split or cortiq.class_tokens"));
         }
@@ -1787,6 +1835,8 @@ pub(crate) async fn prepare_chat(
         mimo_rows = prepared.rows;
         (prepared.token_ids, None)
     } else if let Some(messages) = lfm3_audio_messages {
+        // LFM3-Audio clips: the encoder runs before the stream opens, so a
+        // bad clip is an HTTP 400.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
             bail_prep!(error_response(StatusCode::BAD_REQUEST, "LFM3-Audio clips cannot use a network split or cortiq.class_tokens"));
         }
@@ -1821,6 +1871,12 @@ pub(crate) async fn prepare_chat(
                         "content": m.content.as_ref().map(|c| c.text()).unwrap_or_default(),
                     });
                     if let Some(tc) = &m.tool_calls {
+                        // OpenAI sends function.arguments as a STRING of
+                        // JSON; some templates (Nanbeige's XML history
+                        // branch) iterate it as an object. Normalise:
+                        // parseable strings become objects, everything else
+                        // passes through untouched. Qwen-style templates
+                        // tojson the object back to the identical text.
                         let mut tc = tc.clone();
                         if let Some(arr) = tc.as_array_mut() {
                             for call in arr {
@@ -1850,11 +1906,22 @@ pub(crate) async fn prepare_chat(
                     o
                 }).collect()
             };
+            // Hard thinking suppression: when enable_thinking=false, inject a
+            // system-level directive so even models that ignore the empty
+            //  block still produce direct answers.
+            // Not with tools: "output ONLY the final answer" talks a model
+            // out of calling them (Spark-X2.5 answered 4 of 6 tool requests
+            // with invented results under it, and called the tool in all
+            // 6 without it). Nor in place of a system prompt the template
+            // writes itself when there is none: CherryPit-1.2's identity
+            // prompt went, and "Who are you?" came back as "a MiniCPM
+            // series model".
             eprintln!("[serve] thinking={:?}", req.thinking());
             if !minimax_m3 && req.thinking() == Some(false) && req.effective_tools().is_none() {
                 let has_system = msgs.iter().any(|m| m["role"] == "system");
                 let directive = "Answer directly and concisely. Do NOT reason, think step-by-step, or explain your process. Output ONLY the final answer.";
                 if has_system {
+                    // Prepend to existing system message
                     if let Some(m) = msgs.iter_mut().find(|m| m["role"] == "system") {
                         let cur = m["content"].as_str().unwrap_or_default();
                         m["content"] = serde_json::json!(format!("{directive}\n\n{cur}"));
@@ -1879,6 +1946,9 @@ pub(crate) async fn prepare_chat(
                 });
             }
             match req.effective_tools() {
+                // With tools a failed render is an ERROR: the ChatML
+                // fallback has no place for them, and the model would
+                // answer as if no functions were offered — silently.
                 Some(tools) => match state
                     .tokenizer
                     .try_apply_chat_template_json_with_reasoning_effort(
@@ -1900,6 +1970,9 @@ pub(crate) async fn prepare_chat(
                         ));
                     }
                 },
+                // M3's template is mandatory and its history syntax is
+                // protocol-bearing (`reasoning_content`, namespaced calls).
+                // A Jinja failure must not quietly fall back to ChatML.
                 None if minimax_m3 => match state
                     .tokenizer
                     .try_apply_chat_template_json_with_reasoning_effort(
@@ -1934,6 +2007,7 @@ pub(crate) async fn prepare_chat(
         (prompt_ids, None)
     };
 
+    // Runtime integration consumes this payload for V4.1 image-aware prefill.
     let vl_inputs = prompt_ingress.map(|ingress| dsv41_vision::PreparedVlInputs {
         token_ids: ingress.token_ids,
         token_types: ingress.token_types,
@@ -1946,6 +2020,10 @@ pub(crate) async fn prepare_chat(
     let dsv41_thinking = dsv41
         && req.thinking() != Some(false)
         && (req.thinking() == Some(true) || req.reasoning_effort.is_some());
+    // A template that opens the reasoning block itself (Spark-X2.5: the
+    // generation prompt ends in `<think>`) leaves the reply holding only
+    // the closing tag. The opener is put back, so the reply has the same
+    // `<think>…</think>answer` shape as the other thinking models.
     let think_prefilled = prompt_ends_in_think(&state.tokenizer, &prompt_ids);
     let think_opened = !dsv41 && req.thinking() != Some(false) && think_prefilled;
     let tools_owned: Option<Vec<serde_json::Value>> = req.effective_tools().map(|t| t.to_vec());
@@ -1995,12 +2073,18 @@ pub(crate) fn finalize_nonstream_output(
     let (mut plain, mut calls, reasoning_content) = if prep.dsv41 {
         extract_dsv41_result(result, prep.dsv41_thinking, &state.tokenizer)
     } else if prep.minimax_m3 {
+        // M3's adaptive reasoning and namespaced XML tool grammar are
+        // distinct from the generic `<think>` / `<tool_call>` families.
+        // Parse them before generic thinking suppression can expose its
+        // internal markers as user-visible content.
         extract_minimax_m3_response(&result.text, prep.tools_owned.as_deref())
     } else if prep.thinking == Some(false) {
         let content = strip_think_block(&result.text);
         let (plain, calls) = extract_tool_calls(&content, prep.tools_owned.as_deref());
         (plain, calls, None)
     } else if prep.reasoning_inline {
+        // `reasoning_format: "none"`: the thinking stays inline in
+        // `content`, with a template-opened block's opener put back.
         let text = if prep.think_opened {
             format!("<think>{}", result.text)
         } else {
@@ -2009,6 +2093,8 @@ pub(crate) fn finalize_nonstream_output(
         let (plain, calls) = extract_tool_calls(&text, prep.tools_owned.as_deref());
         (plain, calls, None)
     } else if prep.think_opened {
+        // A template that opened the block itself: put the opener
+        // back, then route like any other thinking reply.
         let text = format!("<think>{}", result.text);
         split_think_reply(&text, prep.tools_owned.as_deref())
     } else {

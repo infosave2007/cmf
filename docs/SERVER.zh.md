@@ -79,6 +79,9 @@ ZCode、Cline、Open WebUI 以及任何支持 OpenAI 兼容地址的程序都需
 |---|---|
 | `POST /v1/chat/completions` | 一轮对话；`stream: true` 会边生成边发送 |
 | `POST /v1/completions` | 续写 `prompt` |
+| `POST /v1/responses` | 同一推理流程上的 OpenAI Responses API：`stream`、`background`、`previous_response_id`、`conversation`、工具、`text.format`、`input_image` |
+| `GET` / `DELETE /v1/responses/{id}`、`GET /v1/responses/{id}/input_items`、`POST /v1/responses/{id}/cancel`、`POST /v1/responses/input_tokens` | 已保存的回答、它的输入、停止后台回答、统计请求的 token 数 |
+| `POST /v1/conversations`、`GET` / `DELETE /v1/conversations/{id}`、`GET /v1/conversations/{id}/items` | 用于 `conversation` 续接的对话 |
 | `GET /v1/models` | 模型、上下文窗口和推荐的回复上限 |
 | `GET /health` | 状态：模型、设备、运行时间、正在处理的请求 |
 | `GET /healthz` | 服务器运行时返回 200 |
@@ -92,6 +95,11 @@ ZCode、Cline、Open WebUI 以及任何支持 OpenAI 兼容地址的程序都需
 访问未知地址会返回 404，并指出可能的正确地址：如果客户端的地址缺少 `/v1`，会直接提示。
 
 监控只保存指标，从不保存请求和回答的文本。这些数据保存在内存中，服务器停止后即消失。
+
+Responses API 会保存文本，用于 `previous_response_id` 和 `conversation`：已保存的回答（连同输入，包括以 `data:` URL
+发送的图片）和对话保存在内存中，最多最近 1 024 个回答和 256 个对话，每类不超过 128 MiB（`CMF_RESPONSES_STORE_MB=N`
+设为 N MiB）；最旧的先被移除。`store: false` 的回答不会保存（`background` 回答总会保存，`conversation` 仍会记录这一轮）。
+服务器停止后即消失。
 
 ## 谁可以访问
 
