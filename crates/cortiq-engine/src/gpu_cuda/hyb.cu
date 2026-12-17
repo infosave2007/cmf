@@ -853,16 +853,12 @@ __device__ __forceinline__ u32 a_q1t(u32 W, int r) {
 // 16 + 2r as bf16x2 2c - 3 (the mid-rise (c - 1.5) s with the half in the
 // scale) or, `aff`, c - 1; both exact.
 __device__ __forceinline__ u32 a_q2(u32 W, int r, bool aff) {
-    const u32 h = ((W >> (2 * r)) & 0x00030003u) | 0x43004300u;
-    u32 v;
     if (aff) {
-        v = fma_bf16x2(h, 0x3F803F80u, 0xC301C301u);
-    } else {
-        u32 c;
-        c = fma_bf16x2(h, 0x3F803F80u, 0xC300C300u);
-        v = fma_bf16x2(c, 0x40004000u, 0xC040C040u);
+        const u32 h = ((W >> (2 * r)) & 0x00030003u) | 0x43004300u;
+        return fma_bf16x2(h, 0x3F803F80u, 0xC301C301u);
     }
-    return v;
+    const u32 h = (((W >> (2 * r)) & 0x00030003u) << 1) | 0x43004300u;
+    return fma_bf16x2(h, 0x3F803F80u, 0xC303C303u);
 }
 
 // The A register r (0..3 of a word) of a q4_tiled tile lane: nibbles at bits
