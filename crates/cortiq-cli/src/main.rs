@@ -8995,6 +8995,65 @@ pub(crate) fn cmd_teacher_data_generate(
     Ok(())
 }
 
+/// Clamp concurrent serve slots to 1 when the loaded model shares a single
+/// device-resident stack or splits layers across multiple `CMF_CUDA_DEVICES`.
+fn clamp_serve_slots(
+    slots: usize,
+    arch: &str,
+    replica_mode: bool,
+    peer: bool,
+    cuda_devices_env: Option<&str>,
+) -> (usize, Option<&'static str>) {
+    if peer && slots != 1 {
+        // One worker holds ONE KV session; more slots would interleave
+        // sequences into it. Loud, not silent.
+        return (
+            1,
+            Some("note: --peer forces 1 slot (the worker holds one KV session)"),
+        );
+    }
+    if slots <= 1 {
+        return (slots, None);
+    }
+    if arch == "deepseek_v41" {
+        // Every slot's pipeline builds its own expert slot map, but the
+        // GPU expert bank is one per model: two maps over the same
+        // physical slots would let one slot compute with an expert the
+        // other has just overwritten. One slot until the pool is shared.
+        return (
+            1,
+            Some("note: deepseek_v41 serves with 1 slot (one GPU expert bank per model)"),
+        );
+    }
+    if arch == "maxwell_moe" {
+        // A pipeline of this stack keeps its own tables (routers, hyper-connections,
+        // the block indexer: 0.7 GB), and the 8-bit file's experts already fill the
+        // host's memory beside one of them.
+        return (1, Some("note: maxwell_moe serves with 1 slot"));
+    }
+    if arch == "inkling2_loop" {
+        // the card holds one sequence's 48 caches at a time
+        return (1, Some("note: inkling2_loop serves with 1 slot"));
+    }
+    if !replica_mode && arch == "qwen4_moe" {
+        // Qwen4 CUDA backend places one shared GPU pipeline stack per model;
+        // a second host slot fails GPU admission and silently runs on CPU.
+        return (
+            1,
+            Some("note: qwen4_moe serves with 1 slot (one GPU stack per model; use --gpus N for replicas)"),
+        );
+    }
+    let multi_cuda = cuda_devices_env
+        .is_some_and(|v| v.split(',').filter(|s| !s.trim().is_empty()).count() > 1);
+    if !replica_mode && multi_cuda {
+        return (
+            1,
+            Some("note: multi-GPU pipeline split (CMF_CUDA_DEVICES) serves with 1 slot"),
+        );
+    }
+    (slots, None)
+}
+
 /// Serve until the program is stopped (`None`) or the web page asks for a
 /// start with other settings.
 #[allow(clippy::too_many_arguments)]
@@ -9133,32 +9192,18 @@ async fn cmd_serve(
             );
         }
     }
-    if peer.is_some() && slots != 1 {
-        // One worker holds ONE KV session; more slots would interleave
-        // sequences into it. Loud, not silent.
-        println!("    note: --peer forces 1 slot (the worker holds one KV session)");
-        slots = 1;
+    let cuda_devices_env = std::env::var("CMF_CUDA_DEVICES").ok();
+    let (clamped_slots, slot_note) = clamp_serve_slots(
+        slots,
+        &model.arch().arch_name,
+        !devices.is_empty(),
+        peer.is_some(),
+        cuda_devices_env.as_deref(),
+    );
+    if let Some(note) = slot_note {
+        println!("    {note}");
     }
-    if slots != 1 && model.arch().arch_name == "deepseek_v41" {
-        // Every slot's pipeline builds its own expert slot map, but the
-        // GPU expert bank is one per model: two maps over the same
-        // physical slots would let one slot compute with an expert the
-        // other has just overwritten. One slot until the pool is shared.
-        println!("    note: deepseek_v41 serves with 1 slot (one GPU expert bank per model)");
-        slots = 1;
-    }
-    if slots != 1 && model.arch().arch_name == "maxwell_moe" {
-        // A pipeline of this stack keeps its own tables (routers, hyper-connections,
-        // the block indexer: 0.7 GB), and the 8-bit file's experts already fill the
-        // host's memory beside one of them.
-        println!("    note: maxwell_moe serves with 1 slot");
-        slots = 1;
-    }
-    if slots != 1 && model.arch().arch_name == "inkling2_loop" {
-        // the card holds one sequence's 48 caches at a time
-        println!("    note: inkling2_loop serves with 1 slot");
-        slots = 1;
-    }
+    slots = clamped_slots;
     if slots > 1 && std::env::var("CMF_THREADS").is_err() {
         // Split the cores between slots instead of oversubscribing
         // N pools × (cores−1) workers. Explicit CMF_THREADS wins. One
@@ -15010,6 +15055,32 @@ fn run_system_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_serve_slots_guards_shared_gpu_and_pipeline_splits() {
+        assert_eq!(
+            clamp_serve_slots(4, "qwen4_moe", false, false, None),
+            (
+                1,
+                Some("note: qwen4_moe serves with 1 slot (one GPU stack per model; use --gpus N for replicas)")
+            )
+        );
+        assert_eq!(clamp_serve_slots(4, "qwen4_moe", true, false, None), (4, None));
+        assert_eq!(
+            clamp_serve_slots(4, "qwen3", false, false, Some("0,1,2,3")),
+            (1, Some("note: multi-GPU pipeline split (CMF_CUDA_DEVICES) serves with 1 slot"))
+        );
+        assert_eq!(clamp_serve_slots(4, "qwen3", true, false, Some("0,1,2,3")), (4, None));
+        assert_eq!(clamp_serve_slots(4, "qwen3", false, false, Some("0")), (4, None));
+        assert_eq!(
+            clamp_serve_slots(4, "deepseek_v41", false, false, None),
+            (1, Some("note: deepseek_v41 serves with 1 slot (one GPU expert bank per model)"))
+        );
+        assert_eq!(
+            clamp_serve_slots(4, "qwen3", false, true, None),
+            (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))
+        );
+    }
 
     #[test]
     fn moss_layout_prompt_is_validated_but_not_reformatted() {
