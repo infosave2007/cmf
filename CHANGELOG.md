@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- [Embryo-340M Tool Lab](spaces/embryo-340m/README.md): editable table probes with separate tool and answer checks,
+  a fixed-feature FCD field-selection replay, and [documented benchmarks](docs/hf/Embryo-340M-cmf.md).
+
 ## [0.9.49] — 2026-12-17
 
 ### Added

@@ -1,0 +1,351 @@
+"""Small gateway of the Embryo-340M Space. The public CMF runs in `cortiq serve`.
+
+/api/probe runs an editable table question through that same CMF.
+/api/roles returns a cached, independent CPU evaluation of two FCD heads on fixed inputs.
+
+/api/chat  forwards a dialog to the engine's chat endpoint.
+/api/test  runs one case of tests.json in the same prompt format as the measured runs and grades it here:
+           agent tasks loop over lookup / terminal, and the engine itself answers calc and table calls.
+"""
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+from functools import lru_cache
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import checks
+from probes import build_probe, grade_probe
+from roles.roles import load_demo
+
+ROOT = Path(__file__).resolve().parent
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/lab.js": ("lab.js", "text/javascript; charset=utf-8"),
+    "/lab.css": ("lab.css", "text/css; charset=utf-8"),
+    "/probe_results.json": ("probe_results.json", "application/json; charset=utf-8"),
+    "/benchmarks.json": ("benchmarks.json", "application/json; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/tests.json": ("tests.public.json", "application/json; charset=utf-8"),
+}
+MAX_BODY = 32768
+MAX_MESSAGES = 16
+MAX_TEXT = 1500
+MAX_TOKENS = 320
+INFLIGHT = threading.BoundedSemaphore(2)
+ENGINE_PORT = int(os.environ.get("CORTIQ_PORT", "18080"))
+ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
+ASSISTANT = "<|im_start|>assistant\n"
+TESTS = json.loads((ROOT / "tests.json").read_text(encoding="utf-8"))
+CASES = {(s["id"], c["id"]): (s["kind"], c) for s in TESTS["sets"] for c in s["cases"]}
+
+
+@lru_cache(maxsize=1)
+def role_report():
+    rows = load_demo()
+    return {
+        "rows": rows,
+        "correct": sum(r["predicted"] == r["expected"] for r in rows),
+        "agree": sum(r["seeds"][0] == r["seeds"][1] for r in rows),
+    }
+
+
+def validate(value):
+    """The request the engine sees: user text and history, nothing else."""
+    if not isinstance(value, dict):
+        raise ValueError("Expected a JSON object.")
+    messages = value.get("messages")
+    if not isinstance(messages, list) or not 1 <= len(messages) <= MAX_MESSAGES:
+        raise ValueError(f"Send 1 to {MAX_MESSAGES} messages.")
+    clean = []
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
+            raise ValueError("Each message needs the role user or assistant.")
+        text = m.get("content")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Enter a message first.")
+        clean.append({"role": m["role"], "content": text.strip()[:MAX_TEXT]})
+    if clean[-1]["role"] != "user":
+        raise ValueError("The last message must come from the user.")
+    tokens = value.get("max_tokens", 256)
+    if not isinstance(tokens, int) or isinstance(tokens, bool):
+        raise ValueError("max_tokens must be a number.")
+    return {
+        "model": "embryo-340m",
+        "messages": clean,
+        "max_tokens": max(1, min(tokens, MAX_TOKENS)),
+        "temperature": 0,
+        "stream": value.get("stream") is True,
+    }
+
+
+class Engine:
+    def __init__(self, binary, model):
+        self.binary, self.model = binary, model
+        self.process = None
+        self.ready = False
+        self.lock = threading.Lock()
+        self.stopping = False
+
+    def start(self):
+        # Two vCPUs: one slot, so a request gets both cores (cortiq 0.9.28 runs the batched prefill and the
+        # pool on both).
+        env = dict(os.environ, CMF_GPU="0", CMF_SERVE_SLOTS="1", RUST_LOG="warn")
+        self.process = subprocess.Popen(
+            [self.binary, "serve", self.model, "--port", str(ENGINE_PORT), "--host", "127.0.0.1"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+        )
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        while True:
+            alive = self.process.poll() is None
+            ok = False
+            if alive:
+                try:
+                    with urlopen(f"{ENGINE}/healthz", timeout=3) as r:
+                        ok = r.status == 200
+                except (URLError, OSError):
+                    ok = False
+            self.ready = ok
+            if not alive:
+                with self.lock:
+                    if not self.stopping:
+                        self.start()
+                return
+            time.sleep(2 if ok else 0.5)
+
+    def stop(self):
+        with self.lock:
+            self.stopping = True
+            if self.process and self.process.poll() is None:
+                self.process.terminate()
+
+
+ENGINE_PROC = Engine(os.environ.get("CORTIQ_BIN", "cortiq"), os.environ.get("CMF_MODEL", "model.cmf"))
+
+
+def complete(prompt, max_tokens, builtin=False, stop=None):
+    """One raw completion; `builtin`: the engine answers calc / table calls itself and generates on."""
+    body = {"model": "embryo-340m", "prompt": prompt, "max_tokens": max_tokens, "temperature": 0}
+    if builtin:
+        body["builtin_tools"] = True
+    if stop:
+        body["stop"] = stop
+    req = Request(f"{ENGINE}/v1/completions", data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=300) as r:
+        return json.load(r)
+
+
+def usage_of(r):
+    u = r.get("usage") or {}
+    return u.get("completion_tokens", 0)
+
+
+def run_agent(case):
+    """The lookup loop of the measured runs: lookup gets the task's reference cards, terminal ends the task,
+    calc / table go to the engine. At most three lookups."""
+    prompt, steps, tokens = case["prompt"], [], 0
+    answer, finish = "", "no_answer"
+    for _ in range(4):
+        r = complete(prompt, 200, builtin=True)
+        tokens += usage_of(r)
+        text = r["choices"][0]["text"]
+        done = r.get("x_cortiq_tools")
+        if done:
+            for th in checks.THINK_RE.findall(done["transcript"]):
+                steps.append({"kind": "think", "text": th.strip()})
+            for call in done["calls"]:
+                steps.append({"kind": "engine", "name": call["name"], "arguments": call["arguments"], "result": call["result"]})
+            prompt += done["transcript"]
+        think, _ = checks.split_think(text)
+        calls = checks.TOOL_CALL_RE.findall(text)
+        if think:
+            steps.append({"kind": "think", "text": think})
+        if not calls:
+            answer, finish = checks.plain_answer(text), "plain"
+            steps.append({"kind": "answer", "text": answer})
+            break
+        parsed = []
+        for c in calls:
+            try:
+                o = json.loads(c)
+                args = o.get("arguments", {}) if isinstance(o, dict) else None
+                parsed.append((o.get("name"), args) if isinstance(args, dict) else (None, {}))
+            except ValueError:
+                parsed.append((None, {}))
+        term = next((a for n, a in parsed if n == "terminal"), None)
+        if term is not None:
+            answer, finish = str(term.get("command", "")).strip(), "terminal"
+            steps.append({"kind": "call", "name": "terminal", "arguments": term})
+            break
+        if any(n != "lookup" for n, _ in parsed):
+            finish = "malformed"
+            steps.append({"kind": "answer", "text": text.strip()})
+            break
+        prompt += text.strip() + "<|im_end|>\n"
+        for _, a in parsed:
+            body = case["cards"] if (case["cards"] and str(a.get("query", "")).strip()) else "No cards found."
+            steps.append({"kind": "call", "name": "lookup", "arguments": a})
+            steps.append({"kind": "cards", "text": body})
+            prompt += "<|im_start|>tool\n<tool_response>\n" + body + "\n</tool_response><|im_end|>\n"
+        prompt += ASSISTANT
+    return {"ok": checks.grade_agent(case, answer), "answer": answer, "finish": finish, "steps": steps, "tokens": tokens}
+
+
+def run_bfcl(case):
+    r = complete(case["prompt"], case["max_tokens"], stop=["<|im_end|>", "<|endoftext|>"])
+    think, visible = checks.split_think(r["choices"][0]["text"])
+    ok, calls = checks.grade_bfcl(case, visible)
+    return {"ok": ok, "think": think, "answer": visible, "calls": calls, "tokens": usage_of(r)}
+
+
+def run_ifeval(case):
+    r = complete(case["prompt"], case["max_tokens"], stop=["<|im_end|>", "<|endoftext|>"])
+    think, visible = checks.split_think(r["choices"][0]["text"])
+    ok, each = checks.grade_ifeval(case, visible)
+    return {"ok": ok, "think": think, "answer": visible, "each": each, "tokens": usage_of(r)}
+
+
+RUNNERS = {"agent": run_agent, "bfcl": run_bfcl, "ifeval": run_ifeval}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "embryo-space"
+    sys_version = ""
+
+    def log_message(self, *_):
+        # User text never reaches a log; the access line carries nothing useful either.
+        pass
+
+    def send_json(self, code, value):
+        body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/api/health":
+            self.send_json(200, {"ready": ENGINE_PROC.ready, "cpus": os.cpu_count()})
+            return
+        if path == "/api/roles":
+            self.send_json(200, role_report())
+            return
+        entry = STATIC.get(path)
+        if entry is None:
+            self.send_json(404, {"error": "Not found."})
+            return
+        body = (ROOT / entry[0]).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", entry[1])
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= MAX_BODY:
+            raise ValueError("The request is too long.")
+        return json.loads(self.rfile.read(length))
+
+    def do_POST(self):
+        if self.path not in ("/api/chat", "/api/test", "/api/probe"):
+            self.send_json(404, {"error": "Not found."})
+            return
+        try:
+            value = self.read_json()
+            if self.path == "/api/chat":
+                request = validate(value)
+            elif self.path == "/api/probe":
+                kind, case = "probe", build_probe(value)
+            else:
+                key = (str(value.get("set")), str(value.get("id")))
+                if key not in CASES:
+                    raise ValueError("No such test.")
+                kind, case = CASES[key]
+        except (ValueError, json.JSONDecodeError, AttributeError) as e:
+            self.send_json(400, {"error": str(e)})
+            return
+        if not ENGINE_PROC.ready:
+            self.send_json(503, {"error": "The model is still loading."})
+            return
+        if not INFLIGHT.acquire(timeout=120):
+            self.send_json(503, {"error": "The Space is busy, try again in a moment."})
+            return
+        try:
+            if self.path == "/api/chat":
+                self.forward(request)
+            else:
+                t0 = time.time()
+                try:
+                    result = grade_probe(case, run_agent(case)) if kind == "probe" else RUNNERS[kind](case)
+                except (HTTPError, URLError, OSError):
+                    self.send_json(502, {"error": "The engine did not answer."})
+                    return
+                result["seconds"] = round(time.time() - t0, 3)
+                self.send_json(200, result)
+        finally:
+            INFLIGHT.release()
+
+    def forward(self, request):
+        req = Request(
+            f"{ENGINE}/v1/chat/completions",
+            data=json.dumps(request).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            upstream = urlopen(req, timeout=300)
+        except HTTPError as e:
+            self.send_json(502, {"error": f"The engine answered {e.code}."})
+            return
+        except (URLError, OSError):
+            self.send_json(502, {"error": "The engine did not answer."})
+            return
+        with upstream:
+            if not request["stream"]:
+                self.send_json(200, json.load(upstream))
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            try:
+                for line in upstream:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+
+def main():
+    ENGINE_PROC.start()
+    host = os.environ.get("HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", "7860"))
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.daemon_threads = True
+
+    def stop(*_):
+        ENGINE_PROC.stop()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
