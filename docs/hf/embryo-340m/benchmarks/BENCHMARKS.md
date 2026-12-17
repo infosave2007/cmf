@@ -1,3 +1,5 @@
+[English](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md) · [Русский](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.ru.md) · [简体中文](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.zh.md)
+
 # Embryo-340M · Benchmark evidence
 
 **Two different experiments.** MetaTool measures ranking and abstention, not execution. The Hermes experiments measure a complete, permission-gated research system on synthetic tables, not the weights on their own or a hosted demo.
@@ -45,10 +47,10 @@ The operator vetoed 7 and 8 proposals respectively on the 80 transfers. In each 
 
 ## Check the arithmetic offline
 
-Keep these files together and run `python3 verify.py` (standard library only). The verifier checks CSV hashes and recomputes the counters in [benchmarks.json](benchmarks.json):
+Keep these files together and run `python3 verify.py` (standard library only). The verifier checks CSV hashes and recomputes the counters in [benchmarks.json](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/benchmarks.json):
 
-- [Paired tool groups](metatool_groups.csv): five questions per anonymous tool. Bootstrap 199 groups with replacement 10,000 times (seed 75), preserving paired outcomes. Use the 250th and 9,750th sorted percentages. Intervals apply only to Embryo, not between-model differences.
-- [S2 list groups](metatool_panels.csv): questions grouped by their number of lists of each size. Each list counts once.
-- [Lab families](hermes_groups.csv): one row per anonymous family. Observed model-call counts were one for an unresolved transfer, two for card use and four for help. Calls are not latency measurements.
+- [Paired tool groups](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/metatool_groups.csv): five questions per anonymous tool. Bootstrap 199 groups with replacement 10,000 times (seed 75), preserving paired outcomes. Use the 250th and 9,750th sorted percentages. Intervals apply only to Embryo, not between-model differences.
+- [S2 list groups](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/metatool_panels.csv): questions grouped by their number of lists of each size. Each list counts once.
+- [Lab families](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/hermes_groups.csv): one row per anonymous family. Observed model-call counts were one for an unresolved transfer, two for card use and four for help. Calls are not latency measurements.
 
 These are aggregate cross-checks. They cannot re-run inference, validate external model scores, replay individual cases or verify the separate 730-route and illustration logs. No prompt text, proprietary traces or raw benchmark examples are bundled.

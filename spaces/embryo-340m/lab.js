@@ -2,6 +2,11 @@
 
 // Space UI, in the same script scope as app.js. All remote text goes through textContent.
 const COPY = {
+  constrained: ["Constrained", "С ограничениями", "约束生成"],
+  unconstrained: ["Unconstrained", "Без ограничений", "无约束生成"],
+  seed: ["seed", "зерно", "种子"],
+  table: ["Table", "таблица", "表"],
+  filter: ["Filter", "Фильтр", "筛选"],
   lab: ["Live demo","Демо","现场演示"],
   charts: ["Benchmarks","Бенчмарки","评测"],
   fields: ["FCD explorer","Модули FCD","FCD 实验"],
@@ -250,12 +255,12 @@ function drawCharts() {
       $("runProbe").focus();
     };
     actions.append(choose, open);
-    check.append(actions, linkTo("JSON · seed " + lab.checks.seed + " ↗", "probe_results.json"));
+    check.append(actions, linkTo("JSON · " + L("seed") + " " + lab.checks.seed + " ↗", "probe_results.json"));
   }
   const meta = panel("02  /  MetaTool · EN", "Embryo + φ7  ×  Qwen3  ×  Granite", L("meta"));
   scoreGrid(meta, [L("pick"), L("decline")], [
     ["Embryo-340M", pct(m.s1.pct), pct(m.s3.pct), "φ7 · Q8_2f"],
-    ...m.references.map(r => [r.model, pct(r.s1_pct), pct(r.s3_pct), r.mode])
+    ...m.references.map(r => [r.model, pct(r.s1_pct), pct(r.s3_pct), L(r.mode)])
   ]);
   const facts = el("div", "facts");
   for (const [tag, n, d] of [["paired", m.both.correct, m.both.n], ["recall", m.s2.top3, m.s2.n], ["choice", m.s2.correct, m.s2.n]]) {
@@ -263,18 +268,24 @@ function drawCharts() {
     cell.append(el("small", "", L(tag)), el("b", "", n + "/" + d + " · " + (100*n/d).toFixed(2) + "%"));
     facts.append(cell);
   }
-  meta.append(facts, linkTo("Lee · Table 3 ↗", m.sources.s1), linkTo("Lee · Table 4 ↗", m.sources.s3));
+  meta.append(facts, linkTo("Lee · " + L("table") + " 3 ↗", m.sources.s1), linkTo("Lee · " + L("table") + " 4 ↗", m.sources.s3));
   const labPanel = panel("03  /  Hermes · RU + EN", "R95  /  R97 · " + L("calls"), L("labNote"));
   for (const [key, row] of [["R95", h.r95], ["R97", h.r97]]) {
     labPanel.append(el("strong", "caption", key + " · " + row.solved + "/" + row.n + " " + L("solved") +
       " · " + row.used + "/" + row.n + " " + L("via")));
     scoreGrid(labPanel, [L("before"), L("after")], [[key, [100, row.without_calls], [100*row.calls/row.without_calls, row.calls]]]);
   }
-  labPanel.append(linkTo(L("details"), "https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md"),
+  labPanel.append(linkTo(L("details"), docURL("benchmarks/BENCHMARKS")),
                   linkTo("JSON ↗", "benchmarks.json"));
 }
 
+function docURL(stem) {
+  return "https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/" + stem + (lang === "en" ? "" : "." + lang) + ".md";
+}
+
 function updateLab() {
+  document.querySelector('[data-l="getRoles"]').href = docURL("roles/README");
+  $("roleFilter").setAttribute("aria-label", L("filter"));
   document.querySelectorAll("[data-l]").forEach(e => { e.textContent = L(e.dataset.l); });
   showProbe();
   drawRoles();

@@ -1,3 +1,5 @@
+[English](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.md) · [Русский](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.ru.md) · [简体中文](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.zh.md)
+
 # Embryo-340M · FCD quantity heads (R96 field)
 
 Which quantity does a request mention? For a lighthouse, **lamps** (`a`),

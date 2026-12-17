@@ -4,7 +4,7 @@ FROM ubuntu:26.04
 ARG CORTIQ_VERSION=v0.9.39
 ARG CORTIQ_SHA256=ac516997fd4119210a97c7b0439b43fd5529b7e4b0bdff452bbbc34d17cd9c88
 ARG MODEL_FILE=embryo-340m-alpha-tools-q8_2f.cmf
-ARG MODEL_REVISION=dc57083c8b4742cd586b0197011ab89f1eadc0de
+ARG MODEL_REVISION=fadc5fdec4ea78d014a811175ec3938e5cbbb7ea
 ARG MODEL_SHA256=7dd42a572539e1fb2ca6be3708088972d3f6c3a8a93e06a2f3b7c85a10f06af1
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv \

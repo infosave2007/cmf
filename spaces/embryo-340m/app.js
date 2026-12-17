@@ -254,6 +254,8 @@ function storedLang() {
   try { return localStorage.getItem("embryo340-lang"); } catch (e) { return null; }
 }
 function detectLang() {
+  const requested = new URLSearchParams(location.search).get("lang");
+  if (["ru", "zh", "en"].includes(requested)) return requested;
   const saved = storedLang();
   if (T[saved]) return saved;
   const n = (navigator.language || "en").slice(0, 2);
@@ -604,6 +606,8 @@ function fillTable(id, rows, numFrom) {
 
 function applyLang() {
   document.documentElement.lang = lang;
+  const section = {en: "", ru: "#русский", zh: "#中文"}[lang];
+  document.querySelector('[data-t="linkModel"]').href = "https://huggingface.co/infosave/Embryo-340M-cmf" + section;
   document.querySelectorAll("[data-t]").forEach((e) => { e.textContent = t(e.dataset.t); });
   document.querySelectorAll("[data-t-placeholder]").forEach((e) => { e.placeholder = t(e.dataset.tPlaceholder); });
   document.querySelectorAll("[data-lang]").forEach((b) => b.classList.toggle("on", b.dataset.lang === lang));
@@ -671,6 +675,9 @@ async function init() {
   document.querySelectorAll("[data-lang]").forEach((b) => {
     b.onclick = () => {
       lang = b.dataset.lang;
+      const url = new URL(location.href);
+      url.searchParams.set("lang", lang);
+      history.replaceState(null, "", url);
       try { localStorage.setItem("embryo340-lang", lang); } catch (e) { /* the choice lives for this page only */ }
       applyLang();
     };
