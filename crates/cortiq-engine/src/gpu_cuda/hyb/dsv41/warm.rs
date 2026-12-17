@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::gpu_cuda::CardGuard;
-use cortiq_core::quant::q4tp_sections;
+use cortiq_core::quant::{q2tp_sections, q4tp_sections};
 use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, Default)]
@@ -88,7 +88,11 @@ pub(super) struct Cache {
 
 impl Cache {
     pub(super) fn new(_c: &Ctx, slot: usize, nl: usize, e: usize, remotes: &[Remote], has_card0_lru: bool) -> Option<Self> {
-        let threshold = std::env::var("CMF_DSV41_HOT").ok()?.parse::<u32>().ok().filter(|&n| n > 0)?;
+        let threshold = match std::env::var("CMF_DSV41_HOT") {
+            Ok(v) => v.parse::<u32>().ok().filter(|&n| n > 0)?,
+            Err(_) if super::super::super::card_total() <= (24 << 30) => 2,
+            Err(_) => return None,
+        };
         let ram_only = std::env::var("CMF_DSV41_HOT_RAM_ONLY").as_deref() != Ok("0");
         let card0_too = std::env::var("CMF_DSV41_HOT_CARD0").as_deref() == Ok("1");
         let make = || -> Res<Self> {
@@ -118,7 +122,7 @@ impl Cache {
         match make() {
             Ok(cache) => {
                 tracing::info!(
-                    "deepseek_v41 on CUDA: async q4tp admission after {threshold} host picks across {} pump(s)",
+                    "deepseek_v41 on CUDA: async admission after {threshold} host picks across {} pump(s)",
                     cache.pumps.len()
                 );
                 Some(cache)
@@ -154,7 +158,9 @@ impl Cache {
         let layer = &es.layers[li];
         let (inter, dim) = (layer.inter, layer.hidden);
         let (gu, dn) = layer.marker;
-        if gu.kind & 255 != 6 || dn.kind & 255 != 6 || inter % 32 != 0 || dim % 32 != 0 {
+        let is_q4_marker = gu.kind & 255 == 6 && dn.kind & 255 == 6;
+        let is_q2_marker = matches!(gu.kind & 255, 1 | 9) && matches!(dn.kind & 255, 1 | 9);
+        if (!is_q4_marker && !is_q2_marker) || inter % 32 != 0 || dim % 32 != 0 {
             return Ok(());
         }
         let ram_only = std::env::var("CMF_DSV41_HOT_RAM_ONLY").as_deref() != Ok("0");
@@ -174,23 +180,26 @@ impl Cache {
             let Some(pump_idx) = pump_idx else { break };
 
             let (src, dt) = host_bytes(es, li, e).ok_or("hot cache: invalid expert")?;
-            if dt != [TensorDtype::Q4TiledP; 3] {
+            let is_q2 = is_q2_marker && dt == [TensorDtype::Q2TiledP; 3];
+            let is_q4 = is_q4_marker && dt == [TensorDtype::Q4TiledP; 3];
+            if !is_q2 && !is_q4 {
                 continue;
             }
             let (g, u, down) = layer.experts[e];
             let mut offsets = [0usize; 3];
             let mut size = 0;
             for (i, (idx, rows, cols)) in [(g, inter, dim), (u, inter, dim), (down, dim, inter)].into_iter().enumerate() {
-                let (_, codes, stride) = q4tp_sections(rows, cols);
+                let (_, codes, stride) = if is_q2 { q2tp_sections(rows, cols) } else { q4tp_sections(rows, cols) };
                 let shape = &es.model.tensors[idx].shape;
                 if shape.first() != Some(&rows) || shape.get(1) != Some(&cols) || src[i].len() < codes + rows * stride {
-                    return Err("hot cache: invalid q4tp shape or payload".into());
+                    return Err("hot cache: invalid tiledp shape or payload".into());
                 }
                 offsets[i] = size;
                 size += src[i].len().next_multiple_of(256);
             }
-            let pair_bytes = planes_bytes(2 * inter, dim);
-            if size > es.slot || pair_bytes + planes_bytes(dim, inter) > es.slot {
+            let pair_bytes = if is_q2 { q2_bytes(2 * inter, dim) } else { planes_bytes(2 * inter, dim) };
+            let down_bytes = if is_q2 { q2_bytes(dim, inter) } else { planes_bytes(dim, inter) };
+            if size > es.slot || pair_bytes + down_bytes > es.slot {
                 continue;
             }
             let in_ram = es.ram.as_ref().is_some_and(|r| r.at.contains_key(&(li, e)));
@@ -238,9 +247,14 @@ impl Cache {
             let raw_ptr = pump.packed.ptr;
             let pack = |a: u64, b: u64, rows: usize, cols: usize, dst: u64, marker: HyJob| -> Res<HyJob> {
                 let pair = i32::from(a != b);
-                let (params, codes, stride) = q4tp_sections(if pair != 0 { rows / 2 } else { rows }, cols);
+                let (params, codes, stride) = if is_q2 {
+                    q2tp_sections(if pair != 0 { rows / 2 } else { rows }, cols)
+                } else {
+                    q4tp_sections(if pair != 0 { rows / 2 } else { rows }, cols)
+                };
                 let tiles = rows.div_ceil(16) * (cols / 32);
-                let (cc, ld) = plane_offsets(tiles * 256, tiles * 16);
+                let t_bytes = tiles * if is_q2 { 128 } else { 256 };
+                let (cc, ld) = plane_offsets(t_bytes, tiles * 16);
                 let job = HyJob {
                     w: dst,
                     aux0: dst + cc as u64,
@@ -250,11 +264,12 @@ impl Cache {
                 let (m, k, st) = (rows as i32, cols as i32, stride as i32);
                 let (ca, cb) = (a + codes as u64, b + codes as u64);
                 let (pa, pb) = (a + params as u64, b + params as u64);
-                // SAFETY: same checked q4tp extents and plane offsets as repack_on_card.
+                let repack_fn = if is_q2 { hfx.repack2 } else { hfx.repack };
+                // SAFETY: same checked tiledp extents and plane offsets as repack_on_card / repack2_on_card.
                 unsafe {
                     launch_ctx.launch_on(
                         copy_stream,
-                        hfx.repack,
+                        repack_fn,
                         ((tiles * 32).div_ceil(256) as u32, 1),
                         256,
                         0,

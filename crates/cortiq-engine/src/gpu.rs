@@ -6164,6 +6164,79 @@ pub fn vit_encode(a: &VitArgs, x: &mut [f32]) -> bool {
     }
 }
 
+/// One dense linear projection (`w`: `[rows, cols]`, optional bias `[rows]`) for [`dsv41_vit_encode`].
+pub struct Dsv41VitLinear<'a> {
+    pub w: std::borrow::Cow<'a, [f32]>,
+    pub b: Option<&'a [f32]>,
+}
+
+/// One pre-norm DeepSeek-V4.1 ViT block for [`dsv41_vit_encode`].
+pub struct Dsv41VitBlock<'a> {
+    pub norm1: &'a [f32],
+    pub wqkv: Dsv41VitLinear<'a>,
+    pub wo: Dsv41VitLinear<'a>,
+    pub norm2: &'a [f32],
+    pub w1: Dsv41VitLinear<'a>,
+    pub w2: Dsv41VitLinear<'a>,
+}
+
+/// Complete DeepSeek-V4.1 vision tower + aligner weights for [`dsv41_vit_encode`].
+pub struct Dsv41VitWeights<'a> {
+    pub patch_embed: Dsv41VitLinear<'a>,
+    pub blocks: Vec<Dsv41VitBlock<'a>>,
+    pub norm: &'a [f32],
+    pub aligner_w1: Dsv41VitLinear<'a>,
+    pub aligner_w2: Dsv41VitLinear<'a>,
+}
+
+/// Complete DeepSeek-V4.1 vision tower + aligner inputs for [`dsv41_vit_encode`].
+pub struct Dsv41VitArgs<'a> {
+    pub key: u64,
+    pub n_vit_h: usize,
+    pub n_vit_w: usize,
+    pub d: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub ratio: usize,
+    pub text_dim: usize,
+    pub eps: f32,
+    pub patches: &'a [f32],
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+    pub weights: Option<Dsv41VitWeights<'a>>,
+    pub prof: bool,
+}
+
+/// Whether the DeepSeek-V4.1 vision tower identified by `key` is already resident on the device.
+#[allow(unused_variables)]
+pub fn dsv41_vit_cached(key: u64) -> bool {
+    if std::env::var("CMF_DSV41_VIT_CUDA").as_deref() == Ok("0") {
+        return false;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::dsv41_vit_cached(key),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// Encode a DeepSeek-V4.1 vision image on the device (`out`: `[out_h * out_w, text_dim]`).
+/// Returns `false` when declined so the caller keeps the portable fallback.
+#[allow(unused_variables)]
+pub fn dsv41_vit_encode(a: &Dsv41VitArgs<'_>, out: &mut [f32]) -> bool {
+    if std::env::var("CMF_DSV41_VIT_CUDA").as_deref() == Ok("0") {
+        return false;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::dsv41_vit_encode(a, out),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
 /// A weight of the GigaAM encoder as floats, for a device that keeps its
 /// own copy: asked once a weight, when the device cache misses.
 pub trait GaWeight: Sync {

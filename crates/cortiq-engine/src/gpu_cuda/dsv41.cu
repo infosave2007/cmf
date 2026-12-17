@@ -793,7 +793,7 @@ extern "C" __global__ void __launch_bounds__(256) hy_d4_route1(const float* __re
                                         const float* __restrict__ bias, const int* __restrict__ flag, int k, float route_scale, int norm,
                                         const HyJob* __restrict__ gu_t, const HyJob* __restrict__ dn_t, HyJob* __restrict__ gu_a,
                                         HyJob* __restrict__ dn_a, float* __restrict__ wsel, u64 qq0, u64 qq1, int pstride, u64 dnS,
-                                        int bpj_gu, int bpj_dn, u32* __restrict__ counter)
+                                        int bpj_gu, int bpj_dn, u32* __restrict__ counter, u32* __restrict__ zc_hits)
 {
     PDL_PRO();
     __shared__ float sh[32];
@@ -875,6 +875,9 @@ extern "C" __global__ void __launch_bounds__(256) hy_d4_route1(const float* __re
         }
     }
     __syncthreads();
+    if (zc_hits) {
+        for (int s = tid; s < k; s += blockDim.x) atomicAdd(zc_hits + pick[s], 1u);
+    }
     for (int s = tid; s <= k; s += blockDim.x) {
         HyJob g = gu_t[pick[s]];
         HyJob d = dn_t[pick[s]];
