@@ -579,6 +579,22 @@ async fn lookup_answer_response(
     .into_response()
 }
 
+/// Cooperative cancellation guard: if the request handler future is dropped
+/// (e.g., client disconnected mid-prefill or mid-decode) before `spawn_blocking`
+/// completes, signal the pipeline to abort instead of finishing orphaned work.
+struct CancelOnDrop {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// Run one generation on the shared pipeline (blocking thread).
 /// Returns the result, wall-clock milliseconds and the router-v2 decision
 /// (`route_text` = the text a router-v2 file routes on: the last user
@@ -647,6 +663,9 @@ pub(crate) async fn run_generation(
     } else {
         state.remote.clone()
     };
+    let cancel = std::sync::Arc::clone(&slot.pipe.cancel);
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut cancel_guard = CancelOnDrop { cancel, armed: true };
     let outcome = tokio::task::spawn_blocking(move || {
         if ood_on {
             let text = ood_state.tokenizer.decode(&prompt_ids);
@@ -752,6 +771,7 @@ pub(crate) async fn run_generation(
         })
     })
     .await;
+    cancel_guard.armed = false;
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     match outcome {
@@ -806,6 +826,9 @@ async fn run_classification(
     }
     let started = std::time::Instant::now();
     let mut slot = state.slots.acquire().await;
+    let cancel = std::sync::Arc::clone(&slot.pipe.cancel);
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut cancel_guard = CancelOnDrop { cancel, armed: true };
     let outcome = tokio::task::spawn_blocking(move || {
         cortiq_engine::gpu::set_current_device(slot.device);
         // generation's batched prompt path; the per-position walk if it declines
@@ -857,6 +880,7 @@ async fn run_classification(
         }
     })
     .await;
+    cancel_guard.armed = false;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     match outcome {
         Ok(classification) => Ok((classification, elapsed_ms)),
@@ -3586,5 +3610,26 @@ mod tests {
         .unwrap();
         assert_eq!(req.messages[0].content.as_ref().unwrap().text(), "sys");
         assert_eq!(req.messages[1].content.as_ref().unwrap().text(), "hi");
+    }
+
+    #[test]
+    fn cancel_on_drop_sets_flag_only_while_armed() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut guard = CancelOnDrop {
+                cancel: std::sync::Arc::clone(&flag),
+                armed: true,
+            };
+            guard.armed = false;
+        }
+        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+
+        {
+            let _guard = CancelOnDrop {
+                cancel: std::sync::Arc::clone(&flag),
+                armed: true,
+            };
+        }
+        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
