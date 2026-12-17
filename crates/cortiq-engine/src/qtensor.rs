@@ -8929,18 +8929,7 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
             }
             if *q2 {
                 let Some(q2a) = q2acts[xi[i - 1]].as_ref() else { continue };
-                with_krow(gpr, |sc| {
-                    for r in a..b {
-                        v.scales_into(r, gpr, sc);
-                        let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, q2a, sc) * act.sx;
-                        for &(j, xv) in &act.outliers {
-                            let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
-                            acc += w * s * xv;
-                        }
-                        // SAFETY: disjoint rows per worker, inside the payload's `out`
-                        unsafe { *out.at(r) = acc };
-                    }
-                });
+                q2tp_i8_range(v, a, b, gpr, act, q2a, out);
                 continue;
             }
             #[cfg(target_arch = "x86_64")]
@@ -8996,7 +8985,76 @@ pub(crate) fn tiledp_matmat_host_many(
     pool: Option<&Pool>,
     exact: bool,
 ) -> bool {
-    if !exact || !float_activations_active() || cols % GROUP_SIZE != 0 || xs.iter().any(|x| x.len() < cols) {
+    if cols % GROUP_SIZE != 0 || xs.iter().any(|x| x.len() < cols) {
+        return false;
+    }
+    if sets.is_empty() {
+        return true;
+    }
+    if !exact {
+        if !a8w8_enabled()
+            || sets.iter().any(|s| {
+                s.dtype != TensorDtype::Q2TiledP || s.x_offs.is_empty() || s.x_offs.iter().any(|&xi| xi >= xs.len()) || s.out.len() < s.x_offs.len() * s.rows
+            })
+        {
+            return false;
+        }
+        let gpr = cols / GROUP_SIZE;
+        let mut views = Vec::with_capacity(sets.len());
+        for s in sets.iter() {
+            let (_, codes, stride) = cortiq_core::quant::q2tp_sections(s.rows, cols);
+            if s.bytes.len() < codes + s.rows * stride {
+                return false;
+            }
+            views.push(Q4tpView::new_q2(s.bytes, s.rows, cols));
+        }
+        let acts: Vec<SplitAct> = split_columns(&|i| &xs[i][..cols], xs.len(), pool);
+        let q2s: Vec<Q2Act<'_>> = acts.iter().map(|a| Q2Act::new(&a.xq, gpr)).collect();
+        let mut first = vec![0usize; sets.len() + 1];
+        for (i, s) in sets.iter().enumerate() {
+            first[i + 1] = first[i] + s.rows;
+        }
+        let x_offs: Vec<&[usize]> = sets.iter().map(|s| s.x_offs).collect();
+        let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
+        let run = |start: usize, end: usize| {
+            with_krow(gpr, |sc| {
+                let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
+                while i + 1 < first.len() && first[i] < end {
+                    let (a, b) = (start.max(first[i]) - first[i], end.min(first[i + 1]) - first[i]);
+                    let rows = first[i + 1] - first[i];
+                    let (v, xis, out) = (&views[i], x_offs[i], outs[i]);
+                    let bx = xis.len();
+                    for r in a..b {
+                        v.scales_into(r, gpr, sc);
+                        let put = |bi: usize, raw_acc: f32| {
+                            let act = &acts[xis[bi]];
+                            let mut acc = raw_acc * act.sx;
+                            for &(j, xv) in &act.outliers {
+                                let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
+                                acc += w * s * xv;
+                            }
+                            // SAFETY: disjoint row range `a..b` per worker, inside `out`.
+                            unsafe { *out.at(bi * rows + r) = acc };
+                        };
+                        let mut bi = 0;
+                        while bi + 4 <= bx {
+                            let four = [&q2s[xis[bi]], &q2s[xis[bi + 1]], &q2s[xis[bi + 2]], &q2s[xis[bi + 3]]];
+                            let accs = dot_q2tp_rows_i8(v.nib, r, gpr, four, sc);
+                            accs.into_iter().enumerate().for_each(|(k, acc)| put(bi + k, acc));
+                            bi += 4;
+                        }
+                        for bi in bi..bx {
+                            put(bi, dot_q2tp_row_i8(v.nib, r, gpr, &q2s[xis[bi]], sc));
+                        }
+                    }
+                    i += 1;
+                }
+            });
+        };
+        dispatch_rows(pool, first[sets.len()], &run);
+        return true;
+    }
+    if !float_activations_active() {
         return false;
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -9160,47 +9218,191 @@ fn q2tp_outlier(chunks: &[u8], r: usize, gpr: usize, j: usize, scales: &[f32]) -
     (c as f32 - 1.5, scales[gi])
 }
 
+/// Unpack 8 packed q2tp bytes (32 2-bit codes) in registers with zero table lookups.
 #[cfg(target_arch = "x86_64")]
-const Q2TP_DECODE_U32: [u32; 256] = {
-    let mut tab = [0u32; 256];
-    let mut b = 0usize;
-    while b < 256 {
-        tab[b] = ((b as u32) & 3)
-            | ((((b as u32) >> 2) & 3) << 8)
-            | ((((b as u32) >> 4) & 3) << 16)
-            | ((((b as u32) >> 6) & 3) << 24);
-        b += 1;
-    }
-    tab
-};
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn q2tp_unpack_avx2(ch: *const u8) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    // SAFETY: caller ensures `ch` holds at least 8 bytes (`Q2TP_CHUNK`).
+    let raw = unsafe { _mm_loadl_epi64(ch.cast()) };
+    let v = _mm256_cvtepu8_epi32(raw);
+    let t0 = _mm256_and_si256(v, _mm256_set1_epi32(0x03));
+    let t1 = _mm256_and_si256(_mm256_slli_epi32(v, 6), _mm256_set1_epi32(0x0300));
+    let t2 = _mm256_and_si256(_mm256_slli_epi32(v, 12), _mm256_set1_epi32(0x0300_00));
+    let t3 = _mm256_and_si256(_mm256_slli_epi32(v, 18), _mm256_set1_epi32(0x0300_0000u32 as i32));
+    _mm256_or_si256(_mm256_or_si256(t0, t1), _mm256_or_si256(t2, t3))
+}
 
-/// Eight packed q2tp bytes against 32 signed activation bytes. `maddubs`
-/// exactly computes unsigned 2-bit code × signed i8; its pair sums cannot
-/// saturate (2 × 3 × 127 < i16::MAX), and the second madd widens to i32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_epi32_avx2(quad: core::arch::x86_64::__m256i) -> i32 {
+    use core::arch::x86_64::*;
+    let sum128 = _mm_add_epi32(_mm256_castsi256_si128(quad), _mm256_extracti128_si256(quad, 1));
+    let sum64 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0b01_00_11_10));
+    _mm_cvtsi128_si32(_mm_add_epi32(sum64, _mm_shuffle_epi32(sum64, 0b10_11_00_01)))
+}
+
+/// Eight packed q2tp bytes against 32 signed activation bytes using register unpacking.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn q2tp_code_dot_avx2(ch: &[u8], x: &[i8]) -> i32 {
     use core::arch::x86_64::*;
     debug_assert!(ch.len() >= Q2TP_CHUNK && x.len() >= GROUP_SIZE);
-    let codes = _mm256_setr_epi32(
-        Q2TP_DECODE_U32[ch[0] as usize] as i32,
-        Q2TP_DECODE_U32[ch[1] as usize] as i32,
-        Q2TP_DECODE_U32[ch[2] as usize] as i32,
-        Q2TP_DECODE_U32[ch[3] as usize] as i32,
-        Q2TP_DECODE_U32[ch[4] as usize] as i32,
-        Q2TP_DECODE_U32[ch[5] as usize] as i32,
-        Q2TP_DECODE_U32[ch[6] as usize] as i32,
-        Q2TP_DECODE_U32[ch[7] as usize] as i32,
-    );
+    let codes = unsafe { q2tp_unpack_avx2(ch.as_ptr()) };
     let xv = unsafe { _mm256_loadu_si256(x.as_ptr().cast()) };
     let pair = _mm256_maddubs_epi16(codes, xv);
     let quad = _mm256_madd_epi16(pair, _mm256_set1_epi16(1));
-    let sum128 = _mm_add_epi32(
-        _mm256_castsi256_si128(quad),
-        _mm256_extracti128_si256(quad, 1),
-    );
-    let sum64 = _mm_hadd_epi32(sum128, sum128);
-    _mm_cvtsi128_si32(_mm_hadd_epi32(sum64, sum64))
+    unsafe { hsum_epi32_avx2(quad) }
+}
+
+/// One row unpacked once against `K` pre-quantized activation vectors.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q2tp_rows_avx2<const K: usize>(
+    chunks: &[u8],
+    r: usize,
+    gpr: usize,
+    acts: [&Q2Act; K],
+    scales: &[f32],
+) -> [f32; K] {
+    use core::arch::x86_64::*;
+    let mut acc = [0.0f32; K];
+    let base = r * gpr * Q2TP_CHUNK;
+    let ones = _mm256_set1_epi16(1);
+    for gi in 0..gpr {
+        // SAFETY: `chunks` has `gpr * Q2TP_CHUNK` bytes per row and `acts[m].xq` has `gpr * GROUP_SIZE`.
+        let codes = unsafe { q2tp_unpack_avx2(chunks.as_ptr().add(base + gi * Q2TP_CHUNK)) };
+        let sc = scales[gi];
+        for m in 0..K {
+            let xv = unsafe { _mm256_loadu_si256(acts[m].xq.as_ptr().add(gi * GROUP_SIZE).cast()) };
+            let pair = _mm256_maddubs_epi16(codes, xv);
+            let dot = unsafe { hsum_epi32_avx2(_mm256_madd_epi16(pair, ones)) };
+            acc[m] += sc * (dot as f32 - 1.5 * acts[m].sums[gi] as f32);
+        }
+    }
+    acc
+}
+
+/// Add one group's `[f32; 4]` partial dot products (`q0..q3`, each 8×`i32`)
+/// into `acc_v` across 4 consecutive rows in parallel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn q2tp_reduce_4rows_avx2(
+    q0: core::arch::x86_64::__m256i,
+    q1: core::arch::x86_64::__m256i,
+    q2: core::arch::x86_64::__m256i,
+    q3: core::arch::x86_64::__m256i,
+    sc: core::arch::x86_64::__m128,
+    hv: core::arch::x86_64::__m128,
+    acc_v: core::arch::x86_64::__m128,
+) -> core::arch::x86_64::__m128 {
+    use core::arch::x86_64::*;
+    let s01 = _mm256_hadd_epi32(q0, q1);
+    let s23 = _mm256_hadd_epi32(q2, q3);
+    let s0123 = _mm256_hadd_epi32(s01, s23);
+    let dots = _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256::<1>(s0123));
+    _mm_add_ps(acc_v, _mm_mul_ps(sc, _mm_add_ps(_mm_cvtepi32_ps(dots), hv)))
+}
+
+/// Four consecutive rows against one activation vector: loads `xv` once per group.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn q2tp_4rows_avx2(
+    chunks: &[u8],
+    r0: usize,
+    gpr: usize,
+    q2a: &Q2Act<'_>,
+    sc4: &[f32],
+) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    let row_bytes = gpr * Q2TP_CHUNK;
+    let p0 = unsafe { chunks.as_ptr().add(r0 * row_bytes) };
+    let p1 = unsafe { p0.add(row_bytes) };
+    let p2 = unsafe { p1.add(row_bytes) };
+    let p3 = unsafe { p2.add(row_bytes) };
+    let ones = _mm256_set1_epi16(1);
+    let mut acc_v = _mm_setzero_ps();
+    for gi in 0..gpr {
+        let off = gi * Q2TP_CHUNK;
+        let xv = unsafe { _mm256_loadu_si256(q2a.xq.as_ptr().add(gi * GROUP_SIZE).cast()) };
+        let q0 = _mm256_madd_epi16(_mm256_maddubs_epi16(unsafe { q2tp_unpack_avx2(p0.add(off)) }, xv), ones);
+        let q1 = _mm256_madd_epi16(_mm256_maddubs_epi16(unsafe { q2tp_unpack_avx2(p1.add(off)) }, xv), ones);
+        let q2 = _mm256_madd_epi16(_mm256_maddubs_epi16(unsafe { q2tp_unpack_avx2(p2.add(off)) }, xv), ones);
+        let q3 = _mm256_madd_epi16(_mm256_maddubs_epi16(unsafe { q2tp_unpack_avx2(p3.add(off)) }, xv), ones);
+        let sc = _mm_set_ps(sc4[3 * gpr + gi], sc4[2 * gpr + gi], sc4[gpr + gi], sc4[gi]);
+        let hv = _mm_set1_ps(-1.5 * q2a.sums[gi] as f32);
+        acc_v = unsafe { q2tp_reduce_4rows_avx2(q0, q1, q2, q3, sc, hv, acc_v) };
+    }
+    let mut acc = [0.0f32; 4];
+    unsafe { _mm_storeu_ps(acc.as_mut_ptr(), acc_v) };
+    acc
+}
+
+/// One row unpacked once against `K` pre-quantized activation vectors using
+/// 256-bit YMM AVX-512 VNNI (`vpdpbusd`) to avoid 512-bit ZMM downclocking.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512vl,avx512vnni")]
+unsafe fn dot_q2tp_rows_avx512vnni<const K: usize>(
+    chunks: &[u8],
+    r: usize,
+    gpr: usize,
+    acts: [&Q2Act; K],
+    scales: &[f32],
+) -> [f32; K] {
+    use core::arch::x86_64::*;
+    let mut acc = [0.0f32; K];
+    let base = r * gpr * Q2TP_CHUNK;
+    let zero256 = _mm256_setzero_si256();
+    for gi in 0..gpr {
+        // SAFETY: `chunks` has `gpr * Q2TP_CHUNK` bytes per row and `acts[m].xq` has `gpr * GROUP_SIZE`.
+        let codes = unsafe { q2tp_unpack_avx2(chunks.as_ptr().add(base + gi * Q2TP_CHUNK)) };
+        let sc = scales[gi];
+        for m in 0..K {
+            let xv = unsafe { _mm256_loadu_si256(acts[m].xq.as_ptr().add(gi * GROUP_SIZE).cast()) };
+            let quad = _mm256_dpbusd_epi32(zero256, codes, xv);
+            let dot = unsafe { hsum_epi32_avx2(quad) };
+            acc[m] += sc * (dot as f32 - 1.5 * acts[m].sums[gi] as f32);
+        }
+    }
+    acc
+}
+
+/// Four consecutive rows against one activation vector using 256-bit YMM VNNI
+/// (`vpdpbusd`), avoiding 512-bit ZMM downclocking while vectorizing all 4 sums.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512vl,avx512vnni")]
+unsafe fn q2tp_4rows_avx512vnni(
+    chunks: &[u8],
+    r0: usize,
+    gpr: usize,
+    q2a: &Q2Act<'_>,
+    sc4: &[f32],
+) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    let row_bytes = gpr * Q2TP_CHUNK;
+    let p0 = unsafe { chunks.as_ptr().add(r0 * row_bytes) };
+    let p1 = unsafe { p0.add(row_bytes) };
+    let p2 = unsafe { p1.add(row_bytes) };
+    let p3 = unsafe { p2.add(row_bytes) };
+    let zero256 = _mm256_setzero_si256();
+    let mut acc_v = _mm_setzero_ps();
+    for gi in 0..gpr {
+        let off = gi * Q2TP_CHUNK;
+        let xv = unsafe { _mm256_loadu_si256(q2a.xq.as_ptr().add(gi * GROUP_SIZE).cast()) };
+        let q0 = _mm256_dpbusd_epi32(zero256, unsafe { q2tp_unpack_avx2(p0.add(off)) }, xv);
+        let q1 = _mm256_dpbusd_epi32(zero256, unsafe { q2tp_unpack_avx2(p1.add(off)) }, xv);
+        let q2 = _mm256_dpbusd_epi32(zero256, unsafe { q2tp_unpack_avx2(p2.add(off)) }, xv);
+        let q3 = _mm256_dpbusd_epi32(zero256, unsafe { q2tp_unpack_avx2(p3.add(off)) }, xv);
+        let sc = _mm_set_ps(sc4[3 * gpr + gi], sc4[2 * gpr + gi], sc4[gpr + gi], sc4[gi]);
+        let hv = _mm_set1_ps(-1.5 * q2a.sums[gi] as f32);
+        acc_v = unsafe { q2tp_reduce_4rows_avx2(q0, q1, q2, q3, sc, hv, acc_v) };
+    }
+    let mut acc = [0.0f32; 4];
+    unsafe { _mm_storeu_ps(acc.as_mut_ptr(), acc_v) };
+    acc
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -9208,6 +9410,21 @@ unsafe fn q2tp_code_dot_avx2(ch: &[u8], x: &[i8]) -> i32 {
 fn q2tp_avx2_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+/// Opt-in via `CMF_Q2TP_AVX512=1`: on Intel Xeon Cascade Lake even 256-bit
+/// `vpdpbusd` throttled to ~1.86 tok/s vs 3.93 tok/s for vectorized 4-row AVX2.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn q2tp_avx512vnni_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("CMF_Q2TP_AVX512").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("CMF_AVX512").as_deref() != Some(std::ffi::OsStr::new("0"))
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+    })
 }
 
 /// Quantized activations as the q2tp rows read them: the group sums the
@@ -9268,7 +9485,19 @@ fn dot_q2tp_rows_i8<const K: usize>(
         }
         acc
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if q2tp_avx512vnni_enabled() {
+            // SAFETY: AVX-512F/BW/VNNI checked; `chunks` and `acts` carry `gpr` full groups per row.
+            return unsafe { dot_q2tp_rows_avx512vnni(chunks, r, gpr, acts, scales) };
+        }
+        if q2tp_avx2_enabled() {
+            // SAFETY: AVX2 checked; `chunks` and `acts` carry `gpr` full groups per row.
+            return unsafe { dot_q2tp_rows_avx2(chunks, r, gpr, acts, scales) };
+        }
+        acts.map(|a| dot_q2tp_row_i8(chunks, r, gpr, a, scales))
+    }
+    #[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
     {
         acts.map(|a| dot_q2tp_row_i8(chunks, r, gpr, a, scales))
     }
@@ -9358,6 +9587,10 @@ fn dot_q2tp_row_i8(
 ) -> f32 {
     #[cfg(target_arch = "aarch64")]
     return dot_q2tp_rows_i8(chunks, r, gpr, [act], scales)[0];
+    #[cfg(target_arch = "x86_64")]
+    if q2tp_avx512vnni_enabled() {
+        return dot_q2tp_rows_i8(chunks, r, gpr, [act], scales)[0];
+    }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let (xq, gsum) = (act.xq, &act.sums);
@@ -9473,6 +9706,64 @@ fn q2tp_affine_matvec(
     q2tp_matvec_mode(bytes, x, rows, cols, out, pool, true);
 }
 
+/// Shared i8 q2tp range runner used by `q2tp_matvec_mode` and `tiledp_rows_host_many`.
+fn q2tp_i8_range(v: &Q4tpView<'_>, start: usize, end: usize, gpr: usize, act: &SplitAct, q2: &Q2Act<'_>, out_addr: SendMut) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let vnni512 = q2tp_avx512vnni_enabled();
+        if (vnni512 || q2tp_avx2_enabled()) && end - start >= 4 {
+            with_krow(gpr * 4, |sc4| {
+                let mut r = start;
+                while r + 4 <= end {
+                    for i in 0..4 {
+                        v.scales_into(r + i, gpr, &mut sc4[i * gpr..(i + 1) * gpr]);
+                    }
+                    // SAFETY: SIMD feature runtime-checked and 4 rows guaranteed inside `r..end`.
+                    let mut accs = if vnni512 {
+                        unsafe { q2tp_4rows_avx512vnni(v.nib, r, gpr, q2, sc4) }
+                    } else {
+                        unsafe { q2tp_4rows_avx2(v.nib, r, gpr, q2, sc4) }
+                    };
+                for i in 0..4 {
+                    accs[i] *= act.sx;
+                    let sc = &sc4[i * gpr..(i + 1) * gpr];
+                    for &(j, xv) in &act.outliers {
+                        let (w, s) = q2tp_outlier(v.nib, r + i, gpr, j, sc);
+                        accs[i] += w * s * xv;
+                    }
+                    // SAFETY: disjoint row range per worker.
+                    unsafe { *out_addr.at(r + i) = accs[i] };
+                }
+                r += 4;
+            }
+            for r in r..end {
+                v.scales_into(r, gpr, &mut sc4[..gpr]);
+                let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, q2, &sc4[..gpr]) * act.sx;
+                for &(j, xv) in &act.outliers {
+                    let (w, s) = q2tp_outlier(v.nib, r, gpr, j, &sc4[..gpr]);
+                    acc += w * s * xv;
+                }
+                // SAFETY: disjoint row range per worker.
+                unsafe { *out_addr.at(r) = acc };
+            }
+        });
+        return;
+        }
+    }
+    with_krow(gpr, |sc| {
+        for r in start..end {
+            v.scales_into(r, gpr, sc);
+            let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, q2, sc) * act.sx;
+            for &(j, xv) in &act.outliers {
+                let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
+                acc += w * s * xv;
+            }
+            // SAFETY: disjoint row ranges per worker.
+            unsafe { *out_addr.at(r) = acc };
+        }
+    });
+}
+
 fn q2tp_matvec_mode(
     bytes: &[u8],
     x: &[f32],
@@ -9494,20 +9785,7 @@ fn q2tp_matvec_mode(
         let act = split_act(x);
         let q2 = Q2Act::new(&act.xq, gpr);
         let (act, q2) = (&act, &q2);
-        let run = move |start: usize, end: usize| {
-            with_krow(gpr, |sc| {
-                for r in start..end {
-                    v.scales_into(r, gpr, sc);
-                    let mut acc = dot_q2tp_row_i8(v.nib, r, gpr, q2, sc) * act.sx;
-                    for &(j, xv) in &act.outliers {
-                        let (w, s) = q2tp_outlier(v.nib, r, gpr, j, sc);
-                        acc += w * s * xv;
-                    }
-                    // SAFETY: disjoint row ranges per worker.
-                    unsafe { *out_addr.at(r) = acc };
-                }
-            })
-        };
+        let run = move |start: usize, end: usize| q2tp_i8_range(&v, start, end, gpr, act, q2, out_addr);
         dispatch_rows(pool, rows, &run);
         return;
     }
@@ -16625,6 +16903,46 @@ mod tests {
         assert_eq!(raw, vec![-24.0]);
         assert_eq!(affine, vec![-8.0]);
         assert!((affine[0] - (raw[0] + 0.5 * cols as f32)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn q2tp_host_many_matches_per_row_matmat() {
+        let (rows, cols, b) = (9usize, 64usize, 7usize);
+        let (lad_off, codes, stride) = cortiq_core::quant::q2tp_sections(rows, cols);
+        let mut bytes = vec![0u8; codes + rows * stride];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = ((i * 73 + 19) % 251) as u8;
+        }
+        // Force valid non-zero f16 ladders at `lad_off..codes` and valid rung codes in `1..=30`.
+        let gpr = cols / GROUP_SIZE;
+        for r in 0..rows {
+            let rung = cortiq_core::quant::f32_to_f16(0.25 + r as f32 * 0.05).to_le_bytes();
+            let lo = lad_off + r * 4;
+            bytes[lo..lo + 2].copy_from_slice(&rung);
+            bytes[lo + 2..lo + 4].copy_from_slice(&cortiq_core::quant::f32_to_f16(0.01).to_le_bytes());
+            let c0 = codes + r * stride;
+            bytes[c0..c0 + gpr].fill(1);
+        }
+        let xs: Vec<Vec<f32>> = (0..b).map(|t| (0..cols).map(|c| ((t * 17 + c * 13) % 29) as f32 * 0.12 - 1.5).collect()).collect();
+        let xrefs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let x_offs: Vec<usize> = (0..b).collect();
+        let mut out_many = vec![0.0f32; b * rows];
+        let mut batches = vec![HostBatch {
+            dtype: TensorDtype::Q2TiledP,
+            bytes: &bytes,
+            rows,
+            x_offs: &x_offs,
+            out: &mut out_many,
+        }];
+        let pool = Pool::new(2);
+        assert!(tiledp_matmat_host_many(&mut batches, &xrefs, cols, Some(&pool), false));
+        for (t, x) in xs.iter().enumerate() {
+            let mut single = vec![0.0f32; rows];
+            assert!(tiledp_rows_host(TensorDtype::Q2TiledP, &bytes, x, rows, cols, &mut single, None, false));
+            for r in 0..rows {
+                assert_eq!(out_many[t * rows + r].to_bits(), single[r].to_bits(), "token {t} row {r}");
+            }
+        }
     }
 
     /// Under exact float activations (an Embryo file's default) the batched

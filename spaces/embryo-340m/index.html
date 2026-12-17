@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embryo-340M · Tool lab</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="lab.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-row">
+    <div class="brand">
+      <svg aria-hidden="true" viewBox="0 0 40 40" width="38" height="38"><rect x="0" y="0" width="40" height="40" rx="12" fill="#3556e8"/><path d="M11 26 C7 15,25 4,30 13 C35 22,14 32,11 26 M10 15 C15 7,34 20,29 27 C23 35,7 23,10 15" fill="none" stroke="#e2edff" stroke-width="2"/><circle cx="20" cy="20" r="3.7" fill="#a2ffd5"/></svg>
+      <h1>Embryo-340M<span class="alpha" data-t="alpha"></span></h1>
+
+    </div>
+    <div class="top-side">
+      <div class="seg" role="group" aria-label="Language">
+        <button data-lang="en">EN</button><button data-lang="ru">RU</button><button data-lang="zh">中文</button>
+      </div>
+      <a class="link" href="https://huggingface.co/infosave/Embryo-340M-cmf" target="_blank" rel="noopener" data-t="linkModel"></a>
+      <a class="link" href="https://github.com/infosave2007/cmf" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+  <div class="wrap">
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="lab" data-l="lab"></button>
+      <button role="tab" data-tab="measured" data-l="charts"></button>
+      <button role="tab" data-tab="roles" data-l="fields"></button>
+      <button role="tab" data-tab="tests" data-l="tests"></button>
+      <button role="tab" data-tab="chat" data-t="tabChat"></button>
+      <button role="tab" data-tab="how" data-t="tabHow"></button>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <div id="loading" class="banner" hidden><span class="spin"></span><span data-t="loading"></span></div>
+
+  <section id="lab" class="panel" hidden>
+    <div class="intro">
+      <div class="eyebrow"><span id="status"></span> &nbsp; / &nbsp; TOOLS Q8 · CPU</div>
+      <h2 data-l="title"></h2>
+      <p data-l="lead"></p>
+    </div>
+    <div class="workbench">
+      <form id="probeForm" class="paper">
+        <div id="modes" class="seg">
+          <button type="button" data-probe="sum" data-l="sum"></button>
+          <button type="button" data-probe="max" data-l="max"></button>
+          <button type="button" data-probe="count" data-l="count"></button>
+        </div>
+        <h3 id="question"></h3>
+        <div class="values">
+          <label>db.log <input type="number" min="1" max="9999" step="1" required inputmode="numeric" value="542"></label>
+          <label>debug.log <input type="number" min="1" max="9999" step="1" required inputmode="numeric" value="391"></label>
+          <label>mail.log <input type="number" min="1" max="9999" step="1" required inputmode="numeric" value="272"></label>
+          <label>boot.log <input type="number" min="1" max="9999" step="1" required inputmode="numeric" value="220"></label>
+        </div>
+        <div class="controls">
+          <button id="runProbe" type="submit" class="primary" disabled></button>
+          <button id="shuffle" type="button" data-l="shuffle"></button>
+        </div>
+        <small data-l="rules"></small>
+      </form>
+      <div class="console" aria-live="polite">
+        <div class="console-top"><span data-l="trace"></span><span id="latency"></span></div>
+        <div id="trace"></div>
+        <details id="raw" hidden><summary data-l="raw"></summary><pre id="rawText"></pre></details>
+      </div>
+    </div>
+    <div class="quick-links">
+      <a href="#measured"><span data-l="qa"></span><strong>39 / 40</strong><small data-l="tables"></small></a>
+      <a href="#how"><span data-l="state"></span><strong>20.1 MB</strong><small data-l="bounded"></small></a>
+      <a href="#roles"><span data-l="field"></span><strong>64 / 80</strong><small data-l="topic"></small></a>
+    </div>
+  </section>
+  <section id="roles" class="panel" hidden>
+    <div class="intro">
+      <div class="eyebrow">FCD · 2 × 30 KB &nbsp; / &nbsp; CPU</div>
+      <h2 data-l="rtitle"></h2><p data-l="rlead"></p>
+    </div>
+    <div id="roleBoard" class="paper">
+      <div class="role-head">
+        <strong id="roleStats" aria-live="polite"></strong>
+        <select id="roleFilter" aria-label="Filter">
+          <option value="all" data-t="filterAll"></option><option value="miss" data-t="filterMissed"></option>
+          <option value="split" data-l="split"></option><option value="ru">RU</option><option value="en">EN</option>
+        </select>
+      </div>
+      <div id="tiles"></div>
+      <div id="roleDetail" aria-live="polite"></div>
+      <p class="muted" data-l="roleNote"></p>
+      <a class="link" href="https://huggingface.co/infosave/Embryo-340M-cmf/tree/main/roles" target="_blank" rel="noopener" data-l="getRoles"></a>
+    </div>
+  </section>
+  <section id="tests" class="panel" hidden>
+    <p class="muted" data-l="selected"></p>
+    <div class="toolbar">
+      <button id="runAll" class="primary" data-t="runAll"></button>
+      <button id="stop" hidden data-t="stop"></button>
+      <div class="progress" id="progress" hidden><div id="progressBar"></div></div>
+      <span id="progressText" class="muted"></span>
+      <span class="grow"></span>
+      <button id="download" disabled data-t="download"></button>
+    </div>
+    <div id="sets" class="sets"></div>
+    <div id="stats" class="stats" hidden></div>
+    <div id="resultsHead" class="results-head" hidden>
+      <h2 id="resultsTitle"></h2>
+      <div class="seg" role="group">
+        <button data-filter="all" data-t="filterAll"></button><button data-filter="missed" data-t="filterMissed"></button>
+      </div>
+    </div>
+    <div id="results"></div>
+    <p class="muted foot" data-t="testsFoot"></p>
+  </section>
+
+  <section id="chat" class="panel" hidden>
+    <div class="examples" id="examples"></div>
+    <div id="log" class="log" aria-live="polite"></div>
+    <form id="form" class="ask">
+      <textarea id="input" rows="2" aria-describedby="chatWarning" data-t-placeholder="placeholder"></textarea>
+      <div class="ask-side">
+        <button type="submit" class="primary" id="send" data-t="send"></button>
+        <button type="button" id="reset" data-t="reset"></button>
+      </div>
+    </form>
+    <div id="chatWarning" class="chat-error" role="status"></div>
+    <p class="muted foot" data-t="chatFoot"></p>
+  </section>
+
+  <section id="how" class="panel" hidden>
+    <p data-t="tagline"></p>
+    <p class="note" data-t="note"></p>
+    <div class="feats" id="feats"></div>
+    <figure><img loading="lazy" id="figDemo" alt=""><figcaption data-t="capDemo"></figcaption></figure>
+    <figure><img loading="lazy" id="figMemory" alt=""><figcaption data-t="capMemory"></figcaption></figure>
+    <figure><img loading="lazy" id="figTools" alt=""><figcaption data-t="capTools"></figcaption></figure>
+    <figure><img loading="lazy" id="figArch" alt=""><figcaption data-t="capArch"></figcaption></figure>
+  </section>
+
+  <section id="measured" class="panel" hidden>
+    <div class="intro">
+      <div class="eyebrow">EMBRYO-340M &nbsp; / &nbsp; EVALUATION</div>
+      <h2 data-l="btitle"></h2><p data-l="blead"></p>
+    </div>
+    <div id="charts"></div>
+    <figure><img loading="lazy" id="figQuality" alt=""></figure>
+    <h2 data-t="mSpeed"></h2>
+    <div class="scroll"><table class="data">
+      <thead><tr><th data-t="mFile"></th><th class="num" data-t="mSize"></th><th class="num" data-t="mGpu"></th><th class="num" data-t="mCpu"></th><th class="num" data-t="mQual"></th></tr></thead>
+      <tbody id="speed"></tbody>
+    </table></div>
+    <p class="muted" data-t="mSpeedNote"></p>
+
+    <h2 data-t="mQuality"></h2>
+    <div class="scroll"><table class="data">
+      <thead><tr><th data-t="mCheck"></th><th class="num" data-t="mBase"></th><th class="num" data-t="mAlpha"></th></tr></thead>
+      <tbody id="quality"></tbody>
+    </table></div>
+    <p class="muted" data-t="mQualityNote"></p>
+
+    <h2 data-t="mVs"></h2>
+    <div class="scroll"><table class="data">
+      <thead><tr><th data-t="mCheck"></th><th class="num">Embryo-340M</th><th class="num">SmolLM2-360M</th></tr></thead>
+      <tbody id="vs"></tbody>
+    </table></div>
+    <p class="muted" data-t="mVsNote"></p>
+
+    <h2 data-t="mPatents"></h2>
+    <div class="scroll"><table class="data">
+      <thead><tr><th data-t="mMethod"></th><th data-t="mWhat"></th><th data-t="mApp"></th><th data-t="mFiled"></th></tr></thead>
+      <tbody id="patents"></tbody>
+    </table></div>
+    <p class="muted" data-t="mLimits"></p>
+  </section>
+</main>
+
+<footer class="wrap muted foot" data-t="footer"></footer>
+<script src="lab.js"></script>
+<script src="chat.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

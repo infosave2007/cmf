@@ -7,12 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.50] — 2026-12-17
+
+### Added
+- DeepSeek-V4.1-Flash reads pictures on CUDA (#266): the vision tower and aligner run on the card in bf16 (f16 on
+  compute capability 7.0) with tiled flash attention and a chunked MLP; on cards of 24 GiB or less the weights stream
+  through pinned buffers and leave the card after the picture. On an L4 held to 16 303 MiB a picture takes 0.59–0.63 s
+  instead of 63.7 s on the CPU. `CMF_DSV41_VIT_CUDA=0` keeps the CPU encoder.
+- [Embryo-340M Tool Lab](spaces/embryo-340m/README.md) (#268): editable table probes with separate tool and answer
+  checks, a fixed-feature FCD field-selection replay, and [documented benchmarks](docs/hf/Embryo-340M-cmf.md).
+
+### Performance
+- DeepSeek-V4.1-Flash on cards of 24 GiB or less (#266): 64 call slots, wave prefill, the CPU host tier for decode
+  misses and asynchronous q2tp hot promotion by default (`CMF_DSV41_HOST=1`, `CMF_DSV41_RAM_RAW=1`,
+  `CMF_DSV41_HOST_EXACT=0`, `CMF_DSV41_HOT=2`, `CMF_DSV41_HOST_ROWS=8`; each variable still overrides). On an L4 held
+  to 16 303 MiB with `dsv41-1214-code-q2tp.cmf`: 786–796 experts pinned instead of 418, a 41-token prompt 1.68 → 4.25
+  tok/s, decode 2.23 → 3.93 tok/s. Opt-in zero copy: `CMF_DSV41_ZERO_COPY=1`. `CMF_CUDA_CARD_MB` caps the card size
+  used for placement.
+- q2tp on x86 CPUs (#266): AVX2 unpacks the 2-bit codes in registers and takes four rows per activation load; batched
+  q2tp prompt products on the host. A 256-bit AVX-512 VNNI path is opt-in (`CMF_Q2TP_AVX512=1`): slower than AVX2 on
+  a Cascade Lake Xeon.
+
 ### Fixed
-- `cortiq serve` Responses API: the stored responses and conversations are bounded by memory as well as by count,
-  each kind within 128 MiB by default (`CMF_RESPONSES_STORE_MB`), oldest first. A picture sent as a `data:` URL was
-  kept whole, and every response of a `previous_response_id` chain kept the chain's history again, so 1 024 stored
-  responses could hold gigabytes. The explanatory comments `openai.rs` lost when #264 moved the chat preparation
-  into `prepare_chat` are back. `docs/SERVER.md` lists the Responses and Conversations endpoints (EN/RU/ZH).
+- `cortiq serve` with a Qwen4 MoE file or layers split across several CUDA cards keeps one slot (#265): further slots
+  could not fit a second copy of the experts and fell back to the CPU. A client that disconnects now cancels its
+  prompt or decode at once.
+- `cortiq serve` Responses API (#267): the stored responses and conversations are bounded by memory as well as by
+  count, each kind within 128 MiB by default (`CMF_RESPONSES_STORE_MB`), oldest first. A picture sent as a `data:` URL
+  was kept whole, and every response of a `previous_response_id` chain kept the chain's history again, so 1 024
+  stored responses could hold gigabytes. The explanatory comments `openai.rs` lost when #264 moved the chat
+  preparation into `prepare_chat` are back. `docs/SERVER.md` lists the Responses and Conversations endpoints
+  (EN/RU/ZH).
 
 ## [0.9.49] — 2026-12-17
 

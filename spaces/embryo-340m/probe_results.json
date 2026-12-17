@@ -1,0 +1,367 @@
+{
+  "seed": 3402026,
+  "n": 24,
+  "correct": 23,
+  "rows": [
+    {
+      "lang": "en",
+      "probe": "sum",
+      "values": [
+        6979,
+        9694,
+        4125,
+        8143
+      ],
+      "expected": 17837,
+      "answer": "17837",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "sum",
+      "values": [
+        7202,
+        3445,
+        281,
+        1011
+      ],
+      "expected": 4456,
+      "answer": "4456",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "sum",
+      "values": [
+        9489,
+        9997,
+        4117,
+        579
+      ],
+      "expected": 10576,
+      "answer": "10576",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "sum",
+      "values": [
+        2272,
+        644,
+        7202,
+        7349
+      ],
+      "expected": 7993,
+      "answer": "error: no row named bug.log",
+      "tool_ok": false,
+      "answer_ok": false,
+      "ok": false
+    },
+    {
+      "lang": "en",
+      "probe": "sum",
+      "values": [
+        1199,
+        4386,
+        1809,
+        1128
+      ],
+      "expected": 5514,
+      "answer": "5514",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "sum",
+      "values": [
+        6044,
+        7752,
+        1482,
+        1020
+      ],
+      "expected": 8772,
+      "answer": "8772",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "sum",
+      "values": [
+        4187,
+        6777,
+        782,
+        8748
+      ],
+      "expected": 15525,
+      "answer": "15525",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "sum",
+      "values": [
+        9576,
+        1796,
+        555,
+        5093
+      ],
+      "expected": 6889,
+      "answer": "6889",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "max",
+      "values": [
+        2321,
+        1120,
+        1763,
+        1032
+      ],
+      "expected": "db.log",
+      "answer": "db.log",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "max",
+      "values": [
+        3181,
+        3315,
+        8797,
+        9133
+      ],
+      "expected": "boot.log",
+      "answer": "boot.log",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "max",
+      "values": [
+        1212,
+        9538,
+        7469,
+        5385
+      ],
+      "expected": "debug.log",
+      "answer": "debug.log",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "max",
+      "values": [
+        6760,
+        3149,
+        6540,
+        1092
+      ],
+      "expected": "db.log",
+      "answer": "db.log",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "max",
+      "values": [
+        915,
+        1712,
+        8424,
+        8392
+      ],
+      "expected": "mail.log",
+      "answer": "mail.log",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "max",
+      "values": [
+        4663,
+        1250,
+        8920,
+        9981
+      ],
+      "expected": "boot.log",
+      "answer": "boot.log",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "max",
+      "values": [
+        5758,
+        2881,
+        3365,
+        9504
+      ],
+      "expected": "boot.log",
+      "answer": "boot.log",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "max",
+      "values": [
+        2227,
+        4126,
+        5888,
+        6118
+      ],
+      "expected": "boot.log",
+      "answer": "boot.log",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "count",
+      "values": [
+        2692,
+        8719,
+        9938,
+        7523
+      ],
+      "expected": 3,
+      "answer": "3",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "count",
+      "values": [
+        5,
+        2692,
+        7631,
+        5574
+      ],
+      "expected": 2,
+      "answer": "2",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "count",
+      "values": [
+        283,
+        6102,
+        2692,
+        4812
+      ],
+      "expected": 2,
+      "answer": "2",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "count",
+      "values": [
+        1501,
+        95,
+        7622,
+        2692
+      ],
+      "expected": 1,
+      "answer": "1",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "count",
+      "values": [
+        4985,
+        3112,
+        2691,
+        4208
+      ],
+      "expected": 3,
+      "answer": "3",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "count",
+      "values": [
+        3511,
+        4881,
+        6894,
+        921
+      ],
+      "expected": 3,
+      "answer": "3",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "count",
+      "values": [
+        3458,
+        7089,
+        3382,
+        3487
+      ],
+      "expected": 4,
+      "answer": "4",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    },
+    {
+      "lang": "en",
+      "probe": "count",
+      "values": [
+        776,
+        4770,
+        6631,
+        8446
+      ],
+      "expected": 3,
+      "answer": "3",
+      "tool_ok": true,
+      "answer_ok": true,
+      "ok": true
+    }
+  ]
+}

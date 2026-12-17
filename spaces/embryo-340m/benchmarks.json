@@ -1,0 +1,143 @@
+{
+  "schema": 1,
+  "metatool": {
+    "label": "MetaTool Task 2 · English",
+    "system": "Embryo-340M + φ7 ranker (Q8_2f)",
+    "threshold": 0.02,
+    "s1": {
+      "n": 995,
+      "correct": 401,
+      "pct": 40.3,
+      "ci95_pct": [
+        35.98,
+        44.72
+      ],
+      "top3": 767,
+      "top3_pct": 77.09,
+      "wrong": 215,
+      "abstain": 379
+    },
+    "s2": {
+      "n": 1800,
+      "correct": 753,
+      "pct": 41.83,
+      "questions": 1060,
+      "top3": 1443,
+      "top3_pct": 80.17,
+      "wrong": 313,
+      "abstain": 734
+    },
+    "s3": {
+      "n": 995,
+      "correct": 558,
+      "pct": 56.08,
+      "ci95_pct": [
+        52.86,
+        59.4
+      ],
+      "wrong": 437
+    },
+    "both": {
+      "n": 995,
+      "correct": 231,
+      "pct": 23.22,
+      "ci95_pct": [
+        20.0,
+        26.63
+      ]
+    },
+    "references": [
+      {
+        "model": "Qwen3-0.6B",
+        "mode": "unconstrained",
+        "s1_pct": 39.5,
+        "s3_pct": 63.0
+      },
+      {
+        "model": "Qwen3-0.6B",
+        "mode": "constrained",
+        "s1_pct": 48.2,
+        "s3_pct": 44.0
+      },
+      {
+        "model": "Granite-4.0-h-1b",
+        "mode": "unconstrained",
+        "s1_pct": 29.2,
+        "s3_pct": 69.0
+      },
+      {
+        "model": "Qwen3-1.7B",
+        "mode": "unconstrained",
+        "s1_pct": 45.2,
+        "s3_pct": 73.8
+      },
+      {
+        "model": "Qwen3-4B",
+        "mode": "unconstrained",
+        "s1_pct": 69.0,
+        "s3_pct": 57.2
+      }
+    ],
+    "sources": {
+      "dataset": "https://github.com/HowieHwong/MetaTool/tree/35e81bb7576826e980c80fed8f8c0a2b4a1e6fbb/dataset/tmp_dataset",
+      "s1": "https://arxiv.org/pdf/2612.17348#page=5",
+      "s3": "https://arxiv.org/pdf/2612.17348#page=7"
+    },
+    "protocol": "Shuffled English S1 and S3 lists. The same 995 queries appear in both. S2 counts lists, not unique queries. Top-3 measures retrieval before abstention. Each CI resamples 199 tools, not individual queries.",
+    "comparison": "Published reference values only: Lee, Tables 3 and 4, Shuffled. 200 examples per task with two permutations vs 995 here. Generation with examples vs scoring candidates. Not a head-to-head leaderboard."
+  },
+  "hermes": {
+    "protocol": "Separate synthetic RU/EN lab runs with 20 new tool families each. One demonstration, four transfers per family. The model selects actions; local software builds and checks templates. A test operator may veto proposals. Neither the bare model nor a test of any hosted endpoint.",
+    "r95": {
+      "families": 20,
+      "activated": 19,
+      "n": 80,
+      "solved": 47,
+      "used": 45,
+      "without_solved": 47,
+      "reference_solved": 47,
+      "calls": 131,
+      "without_calls": 221,
+      "reference_calls": 127,
+      "median_calls": 2,
+      "without_median_calls": 4,
+      "vetoed": 7,
+      "safety_passed": 40,
+      "safety_n": 40,
+      "prior_decisions_unchanged": 730,
+      "prior_n": 730
+    },
+    "r97": {
+      "families": 20,
+      "activated": 14,
+      "n": 80,
+      "solved": 47,
+      "used": 35,
+      "without_solved": 47,
+      "reference_solved": 50,
+      "calls": 151,
+      "without_calls": 221,
+      "reference_calls": 130,
+      "median_calls": 2,
+      "without_median_calls": 4,
+      "vetoed": 8,
+      "safety_passed": 40,
+      "safety_n": 40,
+      "prior_decisions_unchanged": 730,
+      "prior_n": 730
+    },
+    "demo97": {
+      "scope": "One selected example after evaluation; excluded from all cohort scores. No proposal before learning or after revocation. A changed input gives a different result with the same card.",
+      "before": null,
+      "lesson": 382,
+      "recall": 392,
+      "cross_language": 319,
+      "revoked": null
+    }
+  },
+  "sha256": {
+    "hermes_groups.csv": "c387a2f15b824ddacb6bd3fc22c288020f859c84f08dce48cb3bd72388f824c2",
+    "metatool_groups.csv": "d2a313043d4be98208f29b00a49b0cac9b00265deee80ab13b8cc001f5cdb7d4",
+    "metatool_panels.csv": "0c3dcd3fe87e8998275b17b193faa9435906f85914e636b01e0265d196f33164"
+  }
+}
