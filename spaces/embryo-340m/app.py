@@ -32,6 +32,7 @@ STATIC = {
     "/lab.css": ("lab.css", "text/css; charset=utf-8"),
     "/probe_results.json": ("probe_results.json", "application/json; charset=utf-8"),
     "/benchmarks.json": ("benchmarks.json", "application/json; charset=utf-8"),
+    "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/tests.json": ("tests.public.json", "application/json; charset=utf-8"),
 }
@@ -71,7 +72,9 @@ def validate(value):
         text = m.get("content")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Enter a message first.")
-        clean.append({"role": m["role"], "content": text.strip()[:MAX_TEXT]})
+        if len(text.strip()) > MAX_TEXT:
+            raise ValueError(f"Each message must fit in {MAX_TEXT} characters.")
+        clean.append({"role": m["role"], "content": text.strip()})
     if clean[-1]["role"] != "user":
         raise ValueError("The last message must come from the user.")
     tokens = value.get("max_tokens", 256)

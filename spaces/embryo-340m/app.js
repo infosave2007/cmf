@@ -39,7 +39,7 @@ const T = {
     testsFoot: "Every case runs here and now, in the prompt format of the measured runs, greedy, and is graded on the server by the same checkers: the call matcher of BFCL, Google's IFEval checker, the agent loop of Set R with the engine's own calc and table. The cases are examples the model solves in the measured runs; the totals over the full sets are on the Benchmarks tab. This Space runs on a free 2-core CPU: speed here is not the speed of a GPU.",
     placeholder: "Ask in English or Russian: a question, some code, a JSON answer…",
     send: "Send", reset: "New dialog",
-    chatFoot: "English and Russian (Russian answers are short and less reliable): the alpha was trained for agent work, and free chat is its weakest side. Greedy decoding, up to 320 tokens; the text in grey is the model's reasoning. Check facts.",
+    chatFoot: "Examples and typed prompts use the same model. Up to 7 recent completed exchanges fit in one request. New dialog clears the history. This alpha may still miss context. English and Russian · 320 tokens per reply.",
     chatEmpty: "Ask something, or start with an example above.",
     capDemo: "Embryo-340M with an O(1) state against SmolLM2-360M with a KV cache: 8K context, MacBook Air M4 24 GB, q8_2f, real answers streamed as recorded locally with cortiq. 20.1 MB per sequence against 336 MB (16.7× less), 293 against 93 tok/s (3.1× faster: 4,688 against 1,488 tokens in 16 s).",
     capMemory: "Memory and speed against the context length, measured on a fanless MacBook Air M4. The KV-cache line is calculated.",
@@ -111,7 +111,7 @@ const T = {
     testsFoot: "Каждый случай выполняется здесь и сейчас, в формате промптов измеренных прогонов, жадно, и проверяется на сервере теми же проверщиками: сравнение вызовов BFCL, проверщик IFEval от Google, цикл агента Set R со встроенными calc и table движка. Здесь собраны примеры, которые модель решает в измеренных прогонах; итоги по полным наборам — на вкладке «Бенчмарки». Space работает на бесплатном CPU с 2 ядрами: скорость здесь не скорость GPU.",
     placeholder: "Спросите по-английски или по-русски: вопрос, код, ответ в JSON…",
     send: "Отправить", reset: "Новый диалог",
-    chatFoot: "По-английски и по-русски (русские ответы короче и менее надёжны): альфа обучена для работы агента, свободный чат — её самая слабая сторона. Жадное декодирование, до 320 токенов; серым — рассуждение модели. Факты проверяйте.",
+    chatFoot: "Кнопки и ручной ввод используют одну модель. В запрос входит до 7 последних завершённых пар реплик. «Новый диалог» очищает историю. Модель может ошибаться даже с контекстом. Английский и русский · до 320 токенов на ответ.",
     chatEmpty: "Задайте вопрос или начните с примера выше.",
     capDemo: "Embryo-340M с состоянием O(1) против SmolLM2-360M с KV-кэшем: контекст 8K, MacBook Air M4 24 ГБ, q8_2f, потоковый вывод реальных ответов, снятых локально через cortiq. 20,1 МБ на последовательность против 336 МБ (в 16,7 раза меньше), 293 против 93 ток/с (в 3,1 раза быстрее: 4 688 против 1 488 токенов за 16 с).",
     capMemory: "Память и скорость против длины контекста, измерено на MacBook Air M4 без вентилятора. Линия KV-кэша — расчёт.",
@@ -183,7 +183,7 @@ const T = {
     testsFoot: "每个用例都在此时此地运行，使用实测时的提示格式和贪心解码，并在服务器上用相同的检查器评分：BFCL 的调用匹配、Google 的 IFEval 检查器、Set R 智能体循环及引擎自带的 calc 和 table。这里是模型在实测中能解决的示例；完整数据集的总分见“评测”页。本 Space 运行在免费的 2 核 CPU 上：这里的速度不是 GPU 的速度。",
     placeholder: "请用英文或俄文提问：问题、代码或 JSON 回答……",
     send: "发送", reset: "新对话",
-    chatFoot: "英文和俄文（俄文回答较短、可靠性较低）：alpha 版为智能体工作而训练，自由对话是它最弱的一面。贪心解码，最多 320 个 token；灰色文字是模型的推理。请核实事实。",
+    chatFoot: "示例与手动输入使用同一模型。每次最多携带最近 7 轮完整问答。新对话会清除历史。即使有上下文，模型也可能出错。支持英语和俄语，每次回复最多 320 词元。",
     chatEmpty: "提一个问题，或从上面的示例开始。",
     capDemo: "Embryo-340M（O(1) 状态）对比 SmolLM2-360M（KV 缓存）：8K 上下文，MacBook Air M4 24 GB，q8_2f，流式播放用 cortiq 在本地录制的真实回答。每条序列 20.1 MB 对比 336 MB（小 16.7 倍），293 对比 93 tok/s（快 3.1 倍：16 秒内 4,688 对比 1,488 个 token）。",
     capMemory: "内存和速度与上下文长度的关系，在无风扇的 MacBook Air M4 上实测。KV 缓存线为计算值。",
@@ -507,91 +507,6 @@ function downloadResults() {
   URL.revokeObjectURL(url);
 }
 
-// ---- chat
-
-const dialog = [];
-
-function drawEmptyLog() {
-  if (!dialog.length) $("log").replaceChildren(el("div", "empty", t("chatEmpty")));
-}
-
-// The model writes "<think> … </think>" before the answer: show the reasoning apart, in grey.
-function splitThink(text) {
-  const s = text.replace(/^\s+/, "");
-  if (!s.startsWith("<think>")) return ["", text];
-  const end = s.indexOf("</think>");
-  if (end < 0) return [s.slice(7).trim(), ""];
-  return [s.slice(7, end).trim(), s.slice(end + 8).trim()];
-}
-
-function paint(box, text) {
-  const [think, answer] = splitThink(text);
-  box.replaceChildren();
-  if (think) box.appendChild(el("div", "reasoning", think));
-  box.appendChild(el("span", "", answer || (think ? "…" : text)));
-}
-
-async function sendChat(text) {
-  if (!text.trim()) return;
-  if (!dialog.length) $("log").replaceChildren();
-  dialog.push({ role: "user", content: text.trim() });
-  $("log").appendChild(el("div", "msg user", text.trim()));
-  const box = el("div", "msg bot");
-  const body = el("div", "", "…");
-  box.appendChild(body);
-  $("log").appendChild(box);
-  $("send").disabled = true;
-  box.scrollIntoView({ block: "nearest" });
-  const t0 = performance.now();
-  try {
-    const res = await fetch("api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: dialog.slice(-12), stream: true, max_tokens: 320 }),
-    });
-    if (!res.ok) {
-      const d = await res.json().catch(() => ({}));
-      throw new Error(d.error || t("failed"));
-    }
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "", text2 = "", tokens = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, i).trim();
-        buf = buf.slice(i + 1);
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (payload === "[DONE]") continue;
-        const j = JSON.parse(payload);
-        if (j.usage) tokens = j.usage.completion_tokens || tokens;
-        const delta = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
-        if (delta) {
-          text2 += delta;
-          tokens = Math.max(tokens, 0);
-          paint(body, text2);
-        }
-      }
-    }
-    const answer = splitThink(text2)[1] || text2;
-    dialog.push({ role: "assistant", content: answer || "…" });
-    const ms = performance.now() - t0;
-    const meta = el("div", "meta");
-    meta.appendChild(el("span", "", tokens > 1 ? `${fmtMs(ms)} · ${Math.round((tokens * 1000) / ms)} tok/s` : fmtMs(ms)));
-    box.appendChild(meta);
-  } catch (e) {
-    dialog.pop();
-    body.textContent = `${t("failed")}: ${e.message}`;
-  } finally {
-    $("send").disabled = false;
-    box.scrollIntoView({ block: "nearest" });
-  }
-}
-
 // ---- static parts
 
 function fillTable(id, rows, numFrom) {
@@ -661,7 +576,7 @@ async function pollHealth() {
     state.ready = h.ready;
     showProbe();
     $("runAll").disabled = !h.ready || state.running;
-    $("send").disabled = !h.ready;
+    chatControls();
     drawSets();
     if (h.ready) return;
   } catch (e) {
@@ -686,19 +601,7 @@ async function init() {
   $("runAll").onclick = () => runSets(state.sets);
   $("stop").onclick = () => { state.stopAsked = true; };
   $("download").onclick = downloadResults;
-  $("form").onsubmit = (e) => {
-    e.preventDefault();
-    const v = $("input").value;
-    $("input").value = "";
-    sendChat(v);
-  };
-  $("input").onkeydown = (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      $("form").requestSubmit();
-    }
-  };
-  $("reset").onclick = () => { dialog.length = 0; $("log").replaceChildren(); drawEmptyLog(); };
+  initChat();
   try {
     state.sets = (await (await fetch("tests.json")).json()).sets;
   } catch (e) {

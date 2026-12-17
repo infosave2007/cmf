@@ -121,12 +121,13 @@
     <div class="examples" id="examples"></div>
     <div id="log" class="log" aria-live="polite"></div>
     <form id="form" class="ask">
-      <textarea id="input" rows="2" maxlength="1500" data-t-placeholder="placeholder"></textarea>
+      <textarea id="input" rows="2" aria-describedby="chatWarning" data-t-placeholder="placeholder"></textarea>
       <div class="ask-side">
         <button type="submit" class="primary" id="send" data-t="send"></button>
         <button type="button" id="reset" data-t="reset"></button>
       </div>
     </form>
+    <div id="chatWarning" class="chat-error" role="status"></div>
     <p class="muted foot" data-t="chatFoot"></p>
   </section>
 
@@ -179,6 +180,7 @@
 
 <footer class="wrap muted foot" data-t="footer"></footer>
 <script src="lab.js"></script>
+<script src="chat.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -35,6 +35,6 @@ COPY --chown=user:user app.py checks.py probes.py test_probes.py evaluate_probes
 COPY --chown=user:user roles ./roles
 COPY --chown=user:user ifeval_pkg ./ifeval_pkg
 RUN python sync_assets.py && python -m unittest test_probes && (cd roles && sha256sum -c SHA256SUMS && python -m unittest test_roles)
-COPY --chown=user:user index.html style.css app.js lab.css lab.js benchmarks.json ./
+COPY --chown=user:user index.html style.css app.js chat.js lab.css lab.js benchmarks.json ./
 EXPOSE 7860
 CMD ["python", "app.py"]

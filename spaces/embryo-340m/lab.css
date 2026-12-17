@@ -140,3 +140,5 @@ body { background: radial-gradient(ellipse at top right, color-mix(in srgb,var(-
   #modes button { font-size:13px; }
 }
 .role-head select { min-width:0; max-width:100%; }
+.chat-error { color:var(--bad); font-size:14px; }
+.chat-error:not(:empty) { margin-top:8px; }
