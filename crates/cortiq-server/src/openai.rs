@@ -147,36 +147,36 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelsResponse>
 // ─── Shared types ────────────────────────────────────────
 
 #[derive(Default, Deserialize, Serialize, Clone)]
-struct ChatMessage {
-    role: String,
+pub(crate) struct ChatMessage {
+    pub(crate) role: String,
     /// Nullable: an assistant turn that made tool calls has
     /// `content: null` in the OpenAI shape, and a required field here
     /// 422'd the whole conversation on the SECOND request of every
     /// agent loop — the one that carries the history.
     #[serde(default)]
-    content: Option<MessageContent>,
+    pub(crate) content: Option<MessageContent>,
     /// Assistant history: the calls it made, echoed back by the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<serde_json::Value>,
+    pub(crate) tool_calls: Option<serde_json::Value>,
     /// `role: "tool"` results reference the call they answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<String>,
+    pub(crate) tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     /// Harmony/V4.1 assistant history carries reasoning separately from its
     /// user-visible summary. Preserve it across the next request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning_content: Option<String>,
+    pub(crate) reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    response_format: Option<serde_json::Value>,
+    pub(crate) response_format: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    task: Option<String>,
+    pub(crate) task: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    wo_eos: Option<bool>,
+    pub(crate) wo_eos: Option<bool>,
 }
 
 impl ChatMessage {
-    fn system(text: &str) -> Self {
+    pub(crate) fn system(text: &str) -> Self {
         Self { role: "system".into(), content: Some(MessageContent::Text(text.into())), ..Self::default() }
     }
 }
@@ -193,7 +193,7 @@ impl ChatMessage {
 /// Untagged: serde tries the string first, then the block list.
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(untagged)]
-enum MessageContent {
+pub(crate) enum MessageContent {
     Text(String),
     Blocks(Vec<ContentBlock>),
 }
@@ -202,22 +202,22 @@ enum MessageContent {
 /// every field optional, unknown fields ignored — so a new block type from
 /// some future client degrades to "no text" instead of a 422.
 #[derive(Deserialize, Serialize, Clone)]
-struct ContentBlock {
+pub(crate) struct ContentBlock {
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
+    pub(crate) text: Option<String>,
     /// Image URL/source and future content block fields survive the initial
     /// deserialization; the V4.1 encoder consumes these records verbatim.
     #[serde(flatten)]
-    extra: serde_json::Map<String, serde_json::Value>,
+    pub(crate) extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl MessageContent {
     /// Flatten to the plain prompt text the pipeline consumes. Text blocks
     /// join with newlines, in order; non-text blocks (images and friends)
     /// contribute nothing rather than failing the turn.
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         match self {
             Self::Text(s) => s.clone(),
             Self::Blocks(bs) => bs
@@ -228,7 +228,7 @@ impl MessageContent {
         }
     }
 
-    fn to_value(&self) -> serde_json::Value {
+    pub(crate) fn to_value(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or_else(|_| serde_json::Value::String(self.text()))
     }
 }
@@ -240,13 +240,13 @@ impl From<String> for MessageContent {
 }
 
 #[derive(Deserialize)]
-struct CortiqExtension {
-    task: Option<String>,
+pub(crate) struct CortiqExtension {
+    pub(crate) task: Option<String>,
     /// Cortiq classifier mode: score these single-token labels at the next
     /// position and normalize only across them. This is the exact confidence
     /// used by binary/multiclass skills; no sampled generation is involved.
     #[serde(default)]
-    class_tokens: Option<Vec<String>>,
+    pub(crate) class_tokens: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -322,7 +322,7 @@ struct ApiErrorBody {
     r#type: String,
 }
 
-fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     (
         status,
         Json(ApiError {
@@ -413,7 +413,7 @@ async fn route_request(
 
 /// The lookup mode the server runs under (`serve --lookup-mode`,
 /// `CMF_LOOKUP_MODE`; `answer` without a router).
-fn lookup_mode_of(state: &AppState) -> LookupMode {
+pub(crate) fn lookup_mode_of(state: &AppState) -> LookupMode {
     state
         .routing
         .as_ref()
@@ -424,7 +424,7 @@ fn lookup_mode_of(state: &AppState) -> LookupMode {
 /// `x_cortiq_route`: the decision's summary, plus the lookup fields
 /// (`lookup_hit`, `lookup_key`, `field`, `lookup_lang`, `lookup_mode`)
 /// when the request took the lookup pre-pass.
-fn route_json(
+pub(crate) fn route_json(
     decision: Option<&RouteDecision>,
     lookup: Option<&LookupOutcome>,
     mode: LookupMode,
@@ -586,7 +586,7 @@ async fn lookup_answer_response(
 /// made, when the file carries a lookup record). Multimodal requests
 /// (V4.1 image prompts, MiMo media rows) never route.
 #[allow(clippy::too_many_arguments)]
-async fn run_generation(
+pub(crate) async fn run_generation(
     state: Arc<AppState>,
     prompt_ids: Vec<u32>,
     vl_inputs: Option<dsv41_vision::PreparedVlInputs>,
@@ -877,22 +877,22 @@ async fn run_classification(
 /// penalized rows on the plain path: a 1.1 penalty measured 2 of 16
 /// drafts accepted).
 #[derive(Default, Clone, Copy)]
-struct SamplerOptions {
-    temperature: Option<f32>,
-    top_p: Option<f32>,
+pub(crate) struct SamplerOptions {
+    pub(crate) temperature: Option<f32>,
+    pub(crate) top_p: Option<f32>,
     /// vLLM / llama.cpp extras: top-k (0 or negative = off) and the
     /// min-p floor (0 = off).
-    top_k: Option<i64>,
-    min_p: Option<f32>,
-    seed: Option<u64>,
-    repetition_penalty: Option<f32>,
-    presence_penalty: Option<f32>,
+    pub(crate) top_k: Option<i64>,
+    pub(crate) min_p: Option<f32>,
+    pub(crate) seed: Option<u64>,
+    pub(crate) repetition_penalty: Option<f32>,
+    pub(crate) presence_penalty: Option<f32>,
 }
 
 /// The sampler a request starts from: the engine defaults, overlaid with
 /// the file's own recommendation (`header.provenance.sampling`, written by
 /// `cortiq convert --sampling`) and the Settings page over it.
-fn file_sampler(state: &AppState) -> SamplerConfig {
+pub(crate) fn file_sampler(state: &AppState) -> SamplerConfig {
     let file = SamplerConfig::from_provenance(state.runtime.model().header.provenance.as_ref());
     state.settings.answers().over(file)
 }
@@ -902,7 +902,7 @@ fn request_sampler(opts: SamplerOptions) -> Result<SamplerConfig, Response> {
     request_sampler_from(SamplerConfig::default(), opts)
 }
 
-fn request_sampler_from(
+pub(crate) fn request_sampler_from(
     base: SamplerConfig,
     opts: SamplerOptions,
 ) -> Result<SamplerConfig, Response> {
@@ -973,79 +973,79 @@ fn request_sampler_from(
 
 // ─── Chat Completions ────────────────────────────────────
 
-#[derive(Deserialize)]
-struct ChatCompletionsRequest {
-    model: String,
-    messages: Vec<ChatMessage>,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    seed: Option<u64>,
+#[derive(Default, Deserialize)]
+pub(crate) struct ChatCompletionsRequest {
+    pub(crate) model: String,
+    pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) temperature: Option<f32>,
+    pub(crate) top_p: Option<f32>,
+    pub(crate) seed: Option<u64>,
     /// vLLM / llama.cpp extras: top-k (0 or negative = off) and the min-p
     /// floor (0 = off). Absent = the file's sampling defaults, else the
     /// engine's (top-k 40, min-p 0.05).
     #[serde(default)]
-    top_k: Option<i64>,
+    pub(crate) top_k: Option<i64>,
     #[serde(default)]
-    min_p: Option<f32>,
+    pub(crate) min_p: Option<f32>,
     /// vLLM-style extras: multiplicative repetition penalty (the engine
     /// default is 1.1; `temperature: 0` alone makes it 1.0) and a flat
     /// presence penalty on every seen token. llama.cpp's spelling
     /// `repeat_penalty` is accepted too.
     #[serde(default, alias = "repeat_penalty")]
-    repetition_penalty: Option<f32>,
+    pub(crate) repetition_penalty: Option<f32>,
     #[serde(default)]
-    presence_penalty: Option<f32>,
+    pub(crate) presence_penalty: Option<f32>,
     /// Absent (and no `max_completion_tokens`): the file's own default
     /// (`convert --sampling max_tokens=N`), else [`default_max_tokens`].
     #[serde(default)]
-    max_tokens: Option<u32>,
+    pub(crate) max_tokens: Option<u32>,
     /// OpenAI's newer spelling; wins over `max_tokens` when both are sent.
     #[serde(default)]
-    max_completion_tokens: Option<u32>,
+    pub(crate) max_completion_tokens: Option<u32>,
     #[serde(default)]
-    stream: bool,
+    pub(crate) stream: bool,
     /// Reasoning-model switch: `false` renders the chat template with
     /// `enable_thinking=false` (e.g. Qwen3/3.5 prefill an empty <think> block,
     /// so the model answers directly). Absent = the template's default.
     #[serde(default)]
-    enable_thinking: Option<bool>,
+    pub(crate) enable_thinking: Option<bool>,
     /// DeepSeek-V4.1 accepts an integer budget 1..=100 or low/high/max; a
     /// chat template that reads `reasoning_effort` (MiniMax M3, Minico-M1)
     /// gets a string verbatim. Keep JSON at the protocol edge so numeric
     /// values remain integers.
     #[serde(default)]
-    reasoning_effort: Option<serde_json::Value>,
+    pub(crate) reasoning_effort: Option<serde_json::Value>,
     /// vLLM-style alternative: {"enable_thinking": false} — the explicit
     /// top-level field above wins when both are present.
     #[serde(default)]
-    chat_template_kwargs: Option<serde_json::Value>,
+    pub(crate) chat_template_kwargs: Option<serde_json::Value>,
     /// llama.cpp's switch for where the generic `<think>` dialect's
     /// reasoning goes: `"none"` keeps it inline in `content` as
     /// `<think>…</think>` (the server's behaviour before
     /// `reasoning_content`); anything else or absent ships it as
     /// `reasoning_content`.
     #[serde(default)]
-    reasoning_format: Option<String>,
+    pub(crate) reasoning_format: Option<String>,
     /// Cortiq extension: task routing
     #[serde(default)]
-    cortiq: Option<CortiqExtension>,
+    pub(crate) cortiq: Option<CortiqExtension>,
     /// OpenAI function calling. Passed through to the FILE's chat
     /// template, whose `{%- if tools %}` branch has been waiting for
     /// them since the first Qwen-family convert.
     #[serde(default)]
-    tools: Option<Vec<serde_json::Value>>,
+    pub(crate) tools: Option<Vec<serde_json::Value>>,
     /// "none" suppresses the tool prompt; "auto"/absent lets the model
     /// decide. A forced {"function": {...}} is honoured as "auto" —
     /// grammar-constrained forcing is not implemented, and pretending
     /// otherwise would be worse than saying so.
     #[serde(default)]
-    tool_choice: Option<serde_json::Value>,
+    pub(crate) tool_choice: Option<serde_json::Value>,
 }
 
 impl ChatCompletionsRequest {
     /// Tools the template should see: none when absent, empty, or
     /// explicitly refused via tool_choice: "none".
-    fn effective_tools(&self) -> Option<&[serde_json::Value]> {
+    pub(crate) fn effective_tools(&self) -> Option<&[serde_json::Value]> {
         if matches!(
             self.tool_choice.as_ref().and_then(|v| v.as_str()),
             Some("none")
@@ -1060,7 +1060,7 @@ impl ChatCompletionsRequest {
 
     /// The Settings page's instruction and reasoning switch, where the
     /// request says nothing of its own. An effort asks for reasoning.
-    fn fill(&mut self, set: &crate::settings::Answers) {
+    pub(crate) fn fill(&mut self, set: &crate::settings::Answers) {
         if self.thinking().is_none() && self.reasoning_effort.is_none() {
             self.enable_thinking = set.thinking;
         }
@@ -1074,13 +1074,13 @@ impl ChatCompletionsRequest {
 
     /// `reasoning_format: "none"`: the generic dialect's thinking stays
     /// inline in `content` instead of `reasoning_content`.
-    fn reasoning_inline(&self) -> bool {
+    pub(crate) fn reasoning_inline(&self) -> bool {
         self.reasoning_format.as_deref() == Some("none")
     }
 
     /// Effective enable_thinking: top-level field, else chat_template_kwargs, else OpenAI's
     /// `reasoning_effort: "none"` (a client that asks for no reasoning that way gets none).
-    fn thinking(&self) -> Option<bool> {
+    pub(crate) fn thinking(&self) -> Option<bool> {
         self.enable_thinking
             .or_else(|| {
                 self.chat_template_kwargs
@@ -1360,63 +1360,98 @@ struct ChatChoice {
     finish_reason: String,
 }
 
-async fn chat_completions(
-    State(state): State<Arc<AppState>>,
-    ticket: Option<axum::Extension<Ticket>>,
-    Json(mut req): Json<ChatCompletionsRequest>,
-) -> Response {
+pub(crate) struct PreparedChat {
+    pub(crate) prompt_ids: Vec<u32>,
+    pub(crate) vl_inputs: Option<dsv41_vision::PreparedVlInputs>,
+    pub(crate) mimo_rows: Option<Vec<f32>>,
+    pub(crate) sn_mrope: Option<Vec<[i64; 3]>>,
+    pub(crate) q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
+    pub(crate) max_tokens: usize,
+    pub(crate) request_mask: Option<TaskMask>,
+    pub(crate) sampler_config: SamplerConfig,
+    pub(crate) route_text: Option<(String, PromptFrame)>,
+    pub(crate) route_system: Option<String>,
+    pub(crate) pre_decision: Option<RouteDecision>,
+    pub(crate) lookup_outcome: Option<LookupOutcome>,
+    pub(crate) lookup_mode: LookupMode,
+    pub(crate) minimax_m3: bool,
+    pub(crate) dsv41: bool,
+    pub(crate) dsv41_thinking: bool,
+    pub(crate) think_opened: bool,
+    pub(crate) think_prefilled: bool,
+    pub(crate) tools_owned: Option<Vec<serde_json::Value>>,
+    pub(crate) tool_names: Vec<String>,
+    pub(crate) tools_active: bool,
+    pub(crate) thinking: Option<bool>,
+    pub(crate) reasoning_inline: bool,
+    pub(crate) task_used: String,
+}
+
+pub(crate) enum ChatPrepOutcome {
+    Ready(PreparedChat),
+    LookupAnswer {
+        answer: LookupAnswer,
+        decision: RouteDecision,
+        outcome: LookupOutcome,
+        lookup_mode: LookupMode,
+        prompt_tokens: u32,
+    },
+    Error(Response),
+}
+
+pub(crate) async fn prepare_chat(
+    state: &Arc<AppState>,
+    req: &mut ChatCompletionsRequest,
+    ticket: Option<&Ticket>,
+) -> ChatPrepOutcome {
+    macro_rules! bail_prep {
+        ($resp:expr) => {
+            return ChatPrepOutcome::Error($resp)
+        };
+    }
+
     req.fill(&state.settings.answers());
-    let ticket = ticket.map(|t| t.0);
-    let called = ticket.clone();
-    if let Some(t) = &ticket {
-        let limit = effective_max_tokens(&state, req.max_completion_tokens.or(req.max_tokens)) as usize;
+    if let Some(t) = ticket {
+        let limit = effective_max_tokens(state, req.max_completion_tokens.or(req.max_tokens)) as usize;
         t.asked(req.stream, Some(req.messages.len()), req.tools.as_ref().map(Vec::len), limit);
     }
     if route_profile() {
         eprintln!("route-profile: chat request in");
     }
     if req.messages.is_empty() {
-        return error_response(StatusCode::BAD_REQUEST, "messages must not be empty");
+        bail_prep!(error_response(StatusCode::BAD_REQUEST, "messages must not be empty"));
     }
 
     let minimax_m3 = state.runtime.model().arch().arch_name == "minimax_m3_vl";
     let template_effort = if minimax_m3 {
-        // Unlike an ordinary text model, M3's wire grammar and adaptive
-        // thinking are defined by its bundled Jinja template.  Running its
-        // text backbone in generic ChatML is a different protocol, not a
-        // recoverable approximation.
         if let Err(error) = require_minimax_m3_native_template(&state.tokenizer) {
-            return error_response(StatusCode::BAD_REQUEST, error);
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, error));
         }
-        // Do this before routing/lookup: an image or malformed effort must
-        // never receive an unrelated table answer from a text-only package.
         if let Err(error) = minimax_m3_messages(&req.messages) {
-            return error_response(StatusCode::BAD_REQUEST, error);
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, error));
         }
         match minimax_m3_reasoning_effort(req.reasoning_effort.as_ref()) {
             Ok(effort) => effort,
-            Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+            Err(error) => bail_prep!(error_response(StatusCode::BAD_REQUEST, error)),
         }
     } else {
-        template_reasoning_effort(&state.tokenizer, &req)
+        template_reasoning_effort(&state.tokenizer, req)
     };
 
-    // Resolve task selection into request-local state. Mutating the runtime's
-    // global active task here made concurrent requests use each other's mask.
     let (task_used, request_mask) =
         if let Some(task) = req.cortiq.as_ref().and_then(|c| c.task.as_deref()) {
             let Some(mask) = state.runtime.masks().get(task).cloned() else {
-                return error_response(
+                bail_prep!(error_response(
                     StatusCode::NOT_FOUND,
                     format!("Task mask '{task}' not found"),
-                );
+                ));
             };
             (task.to_string(), Some(mask))
         } else {
             state.runtime.active_selection().await
         };
     let mut sampler_config = match request_sampler_from(
-        file_sampler(&state),
+        file_sampler(state),
         SamplerOptions {
             temperature: req.temperature,
             top_p: req.top_p,
@@ -1428,23 +1463,18 @@ async fn chat_completions(
         },
     ) {
         Ok(config) => config,
-        Err(response) => return response,
+        Err(response) => bail_prep!(response),
     };
     if !minimax_m3 && req.thinking() == Some(false) {
         let think_tokens = state.tokenizer.encode("<think>");
         sampler_config.suppress_tokens.extend(think_tokens);
     }
-    // A speech model answers in text here: no speech or mixed turn.
     if cortiq_engine::lfm3_audio::has_audio(state.runtime.model()) {
         sampler_config
             .suppress_tokens
             .extend(cortiq_engine::lfm3_audio::text_only_suppress(&state.tokenizer));
     }
 
-    // Router v2 routes a chat on its LAST user message; the lane generates
-    // in the tokenizer's chat frame (its template, or the ChatML fallback).
-    // The earlier user turns (up to MEMORY_TURNS in all) feed only the
-    // lookup pre-pass's conversation memory.
     let chat_frame = cortiq_engine::router::chat_frame(&state.tokenizer);
     let user_turns: Vec<String> = match state.routing.as_ref() {
         Some(_) => crate::route::recent_user_texts(
@@ -1462,7 +1492,6 @@ async fn chat_completions(
         None => Vec::new(),
     };
     let route_text = user_turns.first().map(|t| (t.clone(), chat_frame));
-    // `router.phi.system`: φ also reads the leading system turn.
     let route_system: Option<String> = state.routing.as_ref().and_then(|_| {
         crate::route::leading_system_text(req.messages.iter().map(|m| {
             (
@@ -1474,18 +1503,12 @@ async fn chat_completions(
             )
         }))
     });
-    let request_id = format!("cmf-{}", uuid::Uuid::new_v4());
-    let created = chrono::Utc::now().timestamp() as u64;
-    // The lookup pre-pass (spec §9.5.2): on a file with a lookup record the
-    // decision is made BEFORE the prompt is rendered. A hit answers from
-    // the table (`answer`) or prepends the card to the last user message
-    // (`context`); no key, `off`, or another target — the request goes on
-    // as decided and nothing else changes.
-    let lookup_mode = lookup_mode_of(&state);
+
+    let lookup_mode = lookup_mode_of(state);
     let mut pre_decision: Option<RouteDecision> = None;
     let mut lookup_outcome: Option<LookupOutcome> = None;
-    match lookup_prepass(&state, route_text.as_ref(), user_turns.get(1..).unwrap_or(&[])).await {
-        Err(resp) => return resp,
+    match lookup_prepass(state, route_text.as_ref(), user_turns.get(1..).unwrap_or(&[])).await {
+        Err(resp) => bail_prep!(resp),
         Ok(None) => {}
         Ok(Some((d, outcome))) => {
             match &outcome {
@@ -1494,9 +1517,13 @@ async fn chat_completions(
                         .as_ref()
                         .map(|(t, _)| state.tokenizer.encode(t).len() as u32)
                         .unwrap_or(0);
-                    let route = route_json(Some(&d), Some(&outcome), lookup_mode);
-                    return lookup_answer_response(&req, request_id, created, route, a, prompt_tokens)
-                        .await;
+                    return ChatPrepOutcome::LookupAnswer {
+                        answer: a.clone(),
+                        decision: d,
+                        outcome,
+                        lookup_mode,
+                        prompt_tokens,
+                    };
                 }
                 LookupOutcome::Context(a) => prepend_card_to_last_user(&mut req.messages, &a.card),
                 _ => {}
@@ -1509,88 +1536,77 @@ async fn chat_completions(
     let mut mimo_rows = None;
     let mut sn_mrope: Option<Vec<[i64; 3]>> = None;
     let mut q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>> = None;
-    // MiniMax's native template deliberately has adaptive thinking and only
-    // consumes the explicit `reasoning_effort` variable.  Do not smuggle the
-    // server's generic `thinking=false` -> `reasoning_effort=low` convention
-    // into that template.
     let template_thinking = if minimax_m3 { None } else { req.thinking() };
-    // An LFM3-VL file with image parts in the request: the messages as JSON,
-    // content parts intact (the text path below flattens them).
+
     let lfm3_vl_messages = if cortiq_engine::lfm3_vl::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::lfm3_vl::has_media(&messages) {
             Ok(true) => Some(messages),
             Ok(false) => None,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
         }
     } else {
         None
     };
-    // A SenseNova-Loop file with image parts in the request.
     let sn_messages = if cortiq_engine::sensenova::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::sensenova::has_media(&messages) {
             Ok(true) => Some(messages),
             Ok(false) => None,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
         }
     } else {
         None
     };
-    // A Qwen4-35B-A3B file with its vision sidecar beside it and image parts in the request.
     let q4_messages = if cortiq_engine::qwen4_vision::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::qwen4_vision::has_media(&messages) {
             Ok(true) => Some(messages),
             Ok(false) => None,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
         }
     } else {
         None
     };
-    // A Mage-VL file with image parts in the request.
     let ov2_messages = if cortiq_engine::onevision2::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::onevision2::has_media(&messages) {
             Ok(true) => Some(messages),
             Ok(false) => None,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
         }
     } else {
         None
     };
-    // Unlimited-OCR: images and an instruction, always (no chat template).
     let uocr_messages = cortiq_engine::uocr::is_uocr(state.runtime.model())
         .then(|| req.messages.iter().map(message_to_json).collect::<Vec<_>>());
-    // A MiniCPM-OCR file with image parts in the request.
     let ocr_messages = if cortiq_engine::minicpm_ocr::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::minicpm_ocr::has_media(&messages) {
             Ok(true) => Some(messages),
             Ok(false) => None,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
         }
     } else {
         None
     };
-    // An LFM3-Audio file with audio parts (`input_audio`, `audio`).
     let lfm3_audio_messages = if cortiq_engine::lfm3_audio::has_audio(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         cortiq_engine::lfm3_audio::has_audio_parts(&messages).then_some(messages)
     } else {
         None
     };
-    // Chat template → prompt ids (uses real special tokens).
+
     let (prompt_ids, prompt_ingress) = if let Some(source) =
         state.runtime.model().arch().deepseek_v41.as_ref()
     {
         let config = match VisionConfig::from_source(source) {
             Ok(config) => config,
-            Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+            Err(error) => bail_prep!(error_response(StatusCode::BAD_REQUEST, error)),
         };
         let messages = match request_messages_json(&req.messages, true) {
             Ok(messages) => messages,
-            Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+            Err(error) => bail_prep!(error_response(StatusCode::BAD_REQUEST, error)),
         };
         let ingress = match encode_dsv41_messages(
             &messages,
@@ -1601,23 +1617,19 @@ async fn chat_completions(
             &config,
         ) {
             Ok(ingress) => ingress,
-            Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+            Err(error) => bail_prep!(error_response(StatusCode::BAD_REQUEST, error)),
         };
         (ingress.token_ids.clone(), Some(ingress))
     } else if state.runtime.model().arch().arch_name == "mimo_v2" {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         let media = match cortiq_engine::mimo_ingress::has_media(&messages) {
             Ok(v) => v,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
         };
         let ids = if media {
             if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-                return error_response(StatusCode::BAD_REQUEST, "MiMo media cannot use a network split or cortiq.class_tokens");
+                bail_prep!(error_response(StatusCode::BAD_REQUEST, "MiMo media cannot use a network split or cortiq.class_tokens"));
             }
-            // Decode and run towers before opening the SSE stream so malformed
-            // media and placeholder mismatches are HTTP 400, never silent text.
-            // The slot pins the proper replica device and bounds concurrent
-            // tower work. Its text-only fast path above never loads towers.
             let slot = state.slots.acquire().await;
             let tools = req.effective_tools().map(|t| t.to_vec());
             let thinking = req.thinking();
@@ -1628,10 +1640,10 @@ async fn chat_completions(
             }).await;
             let prepared = match prepared {
                 Ok(Ok(p)) => p,
-                Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, e),
+                Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
                 Err(e) => {
                     tracing::error!("MiMo media preparation failed: {e}");
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "MiMo media preparation failed");
+                    bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "MiMo media preparation failed"));
                 }
             };
             mimo_rows = prepared.rows;
@@ -1639,15 +1651,13 @@ async fn chat_completions(
         } else {
             match cortiq_engine::mimo_ingress::text_ids(&state.tokenizer, &messages, req.effective_tools(), req.thinking()) {
                 Ok(ids) => ids,
-                Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+                Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             }
         };
         (ids, None)
     } else if let Some(messages) = lfm3_vl_messages {
-        // LFM3-VL with images: run the tower before the stream opens, so a
-        // bad image is an HTTP 400. Text-only requests take the path below.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            return error_response(StatusCode::BAD_REQUEST, "LFM3-VL images cannot use a network split or cortiq.class_tokens");
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "LFM3-VL images cannot use a network split or cortiq.class_tokens"));
         }
         let slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
@@ -1659,19 +1669,17 @@ async fn chat_completions(
         }).await;
         let prepared = match prepared {
             Ok(Ok(p)) => p,
-            Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, e),
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
                 tracing::error!("LFM3-VL image preparation failed: {e}");
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "LFM3-VL image preparation failed");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "LFM3-VL image preparation failed"));
             }
         };
         mimo_rows = prepared.rows;
         (prepared.token_ids, None)
     } else if let Some(messages) = sn_messages {
-        // SenseNova-Loop with images: the tower runs before the stream
-        // opens, so a bad image is an HTTP 400.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            return error_response(StatusCode::BAD_REQUEST, "SenseNova-Loop images cannot use a network split or cortiq.class_tokens");
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "SenseNova-Loop images cannot use a network split or cortiq.class_tokens"));
         }
         let slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
@@ -1682,20 +1690,18 @@ async fn chat_completions(
         }).await;
         let prepared = match prepared {
             Ok(Ok(p)) => p,
-            Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, e),
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
                 tracing::error!("SenseNova-Loop image preparation failed: {e}");
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "SenseNova-Loop image preparation failed");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "SenseNova-Loop image preparation failed"));
             }
         };
         mimo_rows = prepared.rows;
         sn_mrope = prepared.mrope;
         (prepared.token_ids, None)
     } else if let Some(messages) = q4_messages {
-        // Qwen4 with images: the tower runs before the stream opens (a bad image is an HTTP 400), on the card the
-        // model's expert arena makes room on; the prompt then runs with the image rows on the CUDA path.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            return error_response(StatusCode::BAD_REQUEST, "Qwen4 images cannot use a network split or cortiq.class_tokens");
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "Qwen4 images cannot use a network split or cortiq.class_tokens"));
         }
         let mut slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
@@ -1706,19 +1712,17 @@ async fn chat_completions(
         }).await;
         let prepared = match prepared {
             Ok(Ok(p)) => p,
-            Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, e),
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
                 tracing::error!("Qwen4 image preparation failed: {e}");
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Qwen4 image preparation failed");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "Qwen4 image preparation failed"));
             }
         };
         q4_media = prepared.media;
         (prepared.token_ids, None)
     } else if let Some(messages) = ov2_messages {
-        // Mage-VL with images: the tower runs before the stream opens, so a
-        // bad image is an HTTP 400. Text-only requests take the path below.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            return error_response(StatusCode::BAD_REQUEST, "Mage-VL images cannot use a network split or cortiq.class_tokens");
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "Mage-VL images cannot use a network split or cortiq.class_tokens"));
         }
         let slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
@@ -1730,23 +1734,21 @@ async fn chat_completions(
         }).await;
         let prepared = match prepared {
             Ok(Ok(p)) => p,
-            Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, e),
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
                 tracing::error!("Mage-VL image preparation failed: {e}");
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Mage-VL image preparation failed");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "Mage-VL image preparation failed"));
             }
         };
         mimo_rows = prepared.rows;
         (prepared.token_ids, None)
     } else if let Some(messages) = uocr_messages {
-        // Unlimited-OCR: the tower runs before the stream opens, so a bad image
-        // is an HTTP 400.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            return error_response(StatusCode::BAD_REQUEST, "Unlimited-OCR cannot use a network split or cortiq.class_tokens");
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "Unlimited-OCR cannot use a network split or cortiq.class_tokens"));
         }
         let (sources, text) = match cortiq_engine::uocr::request_parts(&messages) {
             Ok(parts) => parts,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
         };
         let slot = state.slots.acquire().await;
         let prepared = tokio::task::spawn_blocking(move || {
@@ -1755,19 +1757,17 @@ async fn chat_completions(
         }).await;
         let prepared = match prepared {
             Ok(Ok(p)) => p,
-            Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, e),
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
                 tracing::error!("Unlimited-OCR image preparation failed: {e}");
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Unlimited-OCR image preparation failed");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "Unlimited-OCR image preparation failed"));
             }
         };
         mimo_rows = Some(prepared.rows);
         (prepared.token_ids, None)
     } else if let Some(messages) = ocr_messages {
-        // MiniCPM-OCR with images: the tower runs before the stream opens, so
-        // a bad image is an HTTP 400. Text-only requests take the path below.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            return error_response(StatusCode::BAD_REQUEST, "MiniCPM-OCR images cannot use a network split or cortiq.class_tokens");
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "MiniCPM-OCR images cannot use a network split or cortiq.class_tokens"));
         }
         let slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
@@ -1778,19 +1778,17 @@ async fn chat_completions(
         }).await;
         let prepared = match prepared {
             Ok(Ok(p)) => p,
-            Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, e),
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
                 tracing::error!("MiniCPM-OCR image preparation failed: {e}");
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "MiniCPM-OCR image preparation failed");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "MiniCPM-OCR image preparation failed"));
             }
         };
         mimo_rows = prepared.rows;
         (prepared.token_ids, None)
     } else if let Some(messages) = lfm3_audio_messages {
-        // LFM3-Audio clips: the encoder runs before the stream opens, so a
-        // bad clip is an HTTP 400.
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            return error_response(StatusCode::BAD_REQUEST, "LFM3-Audio clips cannot use a network split or cortiq.class_tokens");
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "LFM3-Audio clips cannot use a network split or cortiq.class_tokens"));
         }
         let slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
@@ -1801,10 +1799,10 @@ async fn chat_completions(
         }).await;
         let prepared = match prepared {
             Ok(Ok(p)) => p,
-            Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, e),
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
                 tracing::error!("LFM3-Audio clip preparation failed: {e}");
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, "LFM3-Audio clip preparation failed");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "LFM3-Audio clip preparation failed"));
             }
         };
         mimo_rows = prepared.rows;
@@ -1814,7 +1812,7 @@ async fn chat_completions(
             let mut msgs: Vec<serde_json::Value> = if minimax_m3 {
                 match minimax_m3_messages(&req.messages) {
                     Ok(messages) => messages,
-                    Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+                    Err(error) => bail_prep!(error_response(StatusCode::BAD_REQUEST, error)),
                 }
             } else {
                 req.messages.iter().map(|m| {
@@ -1823,12 +1821,6 @@ async fn chat_completions(
                         "content": m.content.as_ref().map(|c| c.text()).unwrap_or_default(),
                     });
                     if let Some(tc) = &m.tool_calls {
-                        // OpenAI sends function.arguments as a STRING of
-                        // JSON; some templates (Nanbeige's XML history
-                        // branch) iterate it as an object. Normalise:
-                        // parseable strings become objects, everything else
-                        // passes through untouched. Qwen-style templates
-                        // tojson the object back to the identical text.
                         let mut tc = tc.clone();
                         if let Some(arr) = tc.as_array_mut() {
                             for call in arr {
@@ -1858,22 +1850,11 @@ async fn chat_completions(
                     o
                 }).collect()
             };
-            // Hard thinking suppression: when enable_thinking=false, inject a
-            // system-level directive so even models that ignore the empty
-            //  block still produce direct answers.
-            // Not with tools: "output ONLY the final answer" talks a model
-            // out of calling them (Spark-X2.5 answered 4 of 6 tool requests
-            // with invented results under it, and called the tool in all
-            // 6 without it). Nor in place of a system prompt the template
-            // writes itself when there is none: CherryPit-1.2's identity
-            // prompt went, and "Who are you?" came back as "a MiniCPM
-            // series model".
             eprintln!("[serve] thinking={:?}", req.thinking());
             if !minimax_m3 && req.thinking() == Some(false) && req.effective_tools().is_none() {
                 let has_system = msgs.iter().any(|m| m["role"] == "system");
                 let directive = "Answer directly and concisely. Do NOT reason, think step-by-step, or explain your process. Output ONLY the final answer.";
                 if has_system {
-                    // Prepend to existing system message
                     if let Some(m) = msgs.iter_mut().find(|m| m["role"] == "system") {
                         let cur = m["content"].as_str().unwrap_or_default();
                         m["content"] = serde_json::json!(format!("{directive}\n\n{cur}"));
@@ -1898,9 +1879,6 @@ async fn chat_completions(
                 });
             }
             match req.effective_tools() {
-                // With tools a failed render is an ERROR: the ChatML
-                // fallback has no place for them, and the model would
-                // answer as if no functions were offered — silently.
                 Some(tools) => match state
                     .tokenizer
                     .try_apply_chat_template_json_with_reasoning_effort(
@@ -1913,18 +1891,15 @@ async fn chat_completions(
                     Ok(ids) => ids,
                     Err(e) => {
                         tracing::error!("chat template render failed with tools: {e}");
-                        return error_response(
+                        bail_prep!(error_response(
                             StatusCode::BAD_REQUEST,
                             format!(
                                 "the model's chat template failed to render this request with tools ({e}); \
                                  refusing to run it without them"
                             ),
-                        );
+                        ));
                     }
                 },
-                // M3's template is mandatory and its history syntax is
-                // protocol-bearing (`reasoning_content`, namespaced calls).
-                // A Jinja failure must not quietly fall back to ChatML.
                 None if minimax_m3 => match state
                     .tokenizer
                     .try_apply_chat_template_json_with_reasoning_effort(
@@ -1937,13 +1912,13 @@ async fn chat_completions(
                     Ok(ids) => ids,
                     Err(e) => {
                         tracing::error!("MiniMax M3 chat template render failed: {e}");
-                        return error_response(
+                        bail_prep!(error_response(
                             StatusCode::BAD_REQUEST,
                             format!(
                                 "the MiniMax M3 chat template failed to render this request ({e}); \
                                  refusing generic ChatML fallback"
                             ),
-                        );
+                        ));
                     }
                 },
                 None => state
@@ -1959,7 +1934,6 @@ async fn chat_completions(
         (prompt_ids, None)
     };
 
-    // Runtime integration consumes this payload for V4.1 image-aware prefill.
     let vl_inputs = prompt_ingress.map(|ingress| dsv41_vision::PreparedVlInputs {
         token_ids: ingress.token_ids,
         token_types: ingress.token_types,
@@ -1968,16 +1942,140 @@ async fn chat_completions(
     let dsv41 = vl_inputs.is_some();
 
     let max_tokens =
-        effective_max_tokens(&state, req.max_completion_tokens.or(req.max_tokens)) as usize;
+        effective_max_tokens(state, req.max_completion_tokens.or(req.max_tokens)) as usize;
     let dsv41_thinking = dsv41
         && req.thinking() != Some(false)
         && (req.thinking() == Some(true) || req.reasoning_effort.is_some());
-    // A template that opens the reasoning block itself (Spark-X2.5: the
-    // generation prompt ends in `<think>`) leaves the reply holding only
-    // the closing tag. The opener is put back, so the reply has the same
-    // `<think>…</think>answer` shape as the other thinking models.
     let think_prefilled = prompt_ends_in_think(&state.tokenizer, &prompt_ids);
     let think_opened = !dsv41 && req.thinking() != Some(false) && think_prefilled;
+    let tools_owned: Option<Vec<serde_json::Value>> = req.effective_tools().map(|t| t.to_vec());
+    let tool_names: Vec<String> = tools_owned
+        .as_deref()
+        .map(|ts| {
+            ts.iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tools_active = tools_owned.is_some();
+
+    ChatPrepOutcome::Ready(PreparedChat {
+        prompt_ids,
+        vl_inputs,
+        mimo_rows,
+        sn_mrope,
+        q4_media,
+        max_tokens,
+        request_mask,
+        sampler_config,
+        route_text,
+        route_system,
+        pre_decision,
+        lookup_outcome,
+        lookup_mode,
+        minimax_m3,
+        dsv41,
+        dsv41_thinking,
+        think_opened,
+        think_prefilled,
+        tools_owned,
+        tool_names,
+        tools_active,
+        thinking: req.thinking(),
+        reasoning_inline: req.reasoning_inline(),
+        task_used,
+    })
+}
+
+pub(crate) fn finalize_nonstream_output(
+    state: &AppState,
+    prep: &PreparedChat,
+    result: &GenerateResult,
+) -> (String, Vec<serde_json::Value>, Option<String>) {
+    let (mut plain, mut calls, reasoning_content) = if prep.dsv41 {
+        extract_dsv41_result(result, prep.dsv41_thinking, &state.tokenizer)
+    } else if prep.minimax_m3 {
+        extract_minimax_m3_response(&result.text, prep.tools_owned.as_deref())
+    } else if prep.thinking == Some(false) {
+        let content = strip_think_block(&result.text);
+        let (plain, calls) = extract_tool_calls(&content, prep.tools_owned.as_deref());
+        (plain, calls, None)
+    } else if prep.reasoning_inline {
+        let text = if prep.think_opened {
+            format!("<think>{}", result.text)
+        } else {
+            result.text.clone()
+        };
+        let (plain, calls) = extract_tool_calls(&text, prep.tools_owned.as_deref());
+        (plain, calls, None)
+    } else if prep.think_opened {
+        let text = format!("<think>{}", result.text);
+        split_think_reply(&text, prep.tools_owned.as_deref())
+    } else {
+        split_think_reply(&result.text, prep.tools_owned.as_deref())
+    };
+    if calls.is_empty()
+        && !prep.minimax_m3
+        && let Some(c) = bare_call_fallback(&plain, &prep.tool_names)
+    {
+        calls = vec![c];
+        plain = String::new();
+    }
+    (plain, calls, reasoning_content)
+}
+
+async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    ticket: Option<axum::Extension<Ticket>>,
+    Json(mut req): Json<ChatCompletionsRequest>,
+) -> Response {
+    let ticket = ticket.map(|t| t.0);
+    let called = ticket.clone();
+    let request_id = format!("cmf-{}", uuid::Uuid::new_v4());
+    let created = chrono::Utc::now().timestamp() as u64;
+
+    let prep = match prepare_chat(&state, &mut req, ticket.as_ref()).await {
+        ChatPrepOutcome::Ready(prep) => prep,
+        ChatPrepOutcome::LookupAnswer {
+            answer,
+            decision,
+            outcome,
+            lookup_mode,
+            prompt_tokens,
+        } => {
+            let route = route_json(Some(&decision), Some(&outcome), lookup_mode);
+            return lookup_answer_response(&req, request_id, created, route, &answer, prompt_tokens)
+                .await;
+        }
+        ChatPrepOutcome::Error(resp) => return resp,
+    };
+
+    let PreparedChat {
+        prompt_ids,
+        vl_inputs,
+        mimo_rows,
+        sn_mrope,
+        q4_media,
+        max_tokens,
+        request_mask,
+        sampler_config,
+        route_text,
+        route_system,
+        pre_decision,
+        lookup_outcome,
+        lookup_mode,
+        minimax_m3,
+        dsv41,
+        dsv41_thinking,
+        think_opened,
+        think_prefilled,
+        tools_owned,
+        tool_names,
+        tools_active,
+        thinking: prep_thinking,
+        reasoning_inline: prep_reasoning_inline,
+        task_used,
+    } = prep;
 
     if let Some(class_tokens) = req
         .cortiq
@@ -2073,19 +2171,12 @@ async fn chat_completions(
     }
 
     if req.stream {
-        let tool_names: Vec<String> = req
-            .effective_tools()
-            .map(|ts| {
-                ts.iter()
-                    .filter_map(|t| t["function"]["name"].as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let tools_owned: Option<Vec<serde_json::Value>> = req.effective_tools().map(|t| t.to_vec());
         let (tx, stream) = ChatStream::new(64);
         let model = req.model.clone();
         let id = request_id.clone();
         let state2 = state.clone();
+        let thinking = req.thinking();
+        let reasoning_inline = req.reasoning_inline();
 
         tokio::spawn(async move {
             // Role prelude chunk.
@@ -2135,10 +2226,10 @@ async fn chat_completions(
             // while the answer streams as it decodes.
             // `reasoning_format: "none"` keeps the thinking inline in
             // `content`, with a template-opened block's opener put back.
-            let think_stream = if req.thinking() != Some(false) && req.reasoning_inline() {
+            let think_stream = if thinking != Some(false) && reasoning_inline {
                 ThinkStream::inline(think_opened)
             } else {
-                ThinkStream::new(req.thinking() != Some(false), think_prefilled)
+                ThinkStream::new(thinking != Some(false), think_prefilled)
             };
             let think = std::sync::Arc::new(std::sync::Mutex::new(think_stream));
             // Tool-call holdback: once the model opens a call (any grammar
@@ -2146,7 +2237,6 @@ async fn chat_completions(
             // calls are parsed whole at the end and shipped as a
             // tool_calls delta; text that turns out not to be a call is
             // flushed then, never dropped.
-            let tools_active = req.effective_tools().is_some();
             let holdback = std::sync::Arc::new(std::sync::Mutex::new(ToolHoldback::new()));
             let holdback_cb = holdback.clone();
 
@@ -2367,6 +2457,32 @@ async fn chat_completions(
 
         stream.into_sse().into_response()
     } else {
+        let prep_for_final = PreparedChat {
+            prompt_ids: prompt_ids.clone(),
+            vl_inputs: None,
+            mimo_rows: None,
+            sn_mrope: None,
+            q4_media: None,
+            max_tokens,
+            request_mask: None,
+            sampler_config: sampler_config.clone(),
+            route_text: None,
+            route_system: None,
+            pre_decision: None,
+            lookup_outcome: None,
+            lookup_mode,
+            minimax_m3,
+            dsv41,
+            dsv41_thinking,
+            think_opened,
+            think_prefilled,
+            tools_owned,
+            tool_names,
+            tools_active,
+            thinking: prep_thinking,
+            reasoning_inline: prep_reasoning_inline,
+            task_used: task_used.clone(),
+        };
         let (result, elapsed_ms, decision, timings) = match run_generation(
             state.clone(),
             prompt_ids,
@@ -2407,50 +2523,8 @@ async fn chat_completions(
             classification: None,
         });
 
-        let (mut plain, mut calls, reasoning_content) = if dsv41 {
-            extract_dsv41_result(&result, dsv41_thinking, &state.tokenizer)
-        } else if minimax_m3 {
-            // M3's adaptive reasoning and namespaced XML tool grammar are
-            // distinct from the generic `<think>` / `<tool_call>` families.
-            // Parse them before generic thinking suppression can expose its
-            // internal markers as user-visible content.
-            extract_minimax_m3_response(&result.text, req.effective_tools())
-        } else if req.thinking() == Some(false) {
-            let content = strip_think_block(&result.text);
-            let (plain, calls) = extract_tool_calls(&content, req.effective_tools());
-            (plain, calls, None)
-        } else if req.reasoning_inline() {
-            // `reasoning_format: "none"`: the thinking stays inline in
-            // `content`, with a template-opened block's opener put back.
-            let text = if think_opened {
-                format!("<think>{}", result.text)
-            } else {
-                result.text.clone()
-            };
-            let (plain, calls) = extract_tool_calls(&text, req.effective_tools());
-            (plain, calls, None)
-        } else if think_opened {
-            // A template that opened the block itself: put the opener
-            // back, then route like any other thinking reply.
-            let text = format!("<think>{}", result.text);
-            let (plain, calls, reasoning) = split_think_reply(&text, req.effective_tools());
-            (plain, calls, reasoning)
-        } else {
-            let (plain, calls, reasoning) = split_think_reply(&result.text, req.effective_tools());
-            (plain, calls, reasoning)
-        };
-        if calls.is_empty() && !minimax_m3 {
-            if let Some(names) = req.effective_tools().map(|ts| {
-                ts.iter()
-                    .filter_map(|t| t["function"]["name"].as_str().map(String::from))
-                    .collect::<Vec<_>>()
-            }) {
-                if let Some(c) = bare_call_fallback(&plain, &names) {
-                    calls = vec![c];
-                    plain = String::new();
-                }
-            }
-        }
+        let (plain, calls, reasoning_content) =
+            finalize_nonstream_output(&state, &prep_for_final, &result);
         let made_calls = !calls.is_empty();
         Json(ChatCompletionsResponse {
             id: request_id,
@@ -2505,7 +2579,7 @@ async fn chat_completions(
 /// Conditions are strict on purpose: tools were requested, the text
 /// parses as a single object, `name` is a string matching a declared
 /// tool, and `arguments` (when present) is an object.
-fn bare_call_fallback(text: &str, allowed: &[String]) -> Option<serde_json::Value> {
+pub(crate) fn bare_call_fallback(text: &str, allowed: &[String]) -> Option<serde_json::Value> {
     let t = text.trim();
     if !t.starts_with('{') || !t.ends_with('}') {
         return None;
@@ -2579,7 +2653,7 @@ fn extract_dsv41_completion(
     (content, calls, reasoning)
 }
 
-fn extract_dsv41_result(
+pub(crate) fn extract_dsv41_result(
     result: &GenerateResult,
     thinking: bool,
     tokenizer: &cortiq_engine::tokenizer::Tokenizer,
@@ -2607,7 +2681,7 @@ fn may_open_think(buf: &str) -> bool {
     t.is_empty() || "<think>".starts_with(t) || t.starts_with("<think>")
 }
 
-fn strip_think_block(s: &str) -> String {
+pub(crate) fn strip_think_block(s: &str) -> String {
     let mut rest = s;
     if let Some(pos) = rest.find("</think>") {
         rest = &rest[pos + "</think>".len()..];
@@ -2621,9 +2695,9 @@ fn strip_think_block(s: &str) -> String {
 /// to `reasoning_content`, the answer to `content`, either or both (one
 /// step may carry the block closer together with the first answer text).
 #[derive(Debug, Default, PartialEq)]
-struct ThinkRelease {
-    reasoning: Option<String>,
-    content: Option<String>,
+pub(crate) struct ThinkRelease {
+    pub(crate) reasoning: Option<String>,
+    pub(crate) content: Option<String>,
 }
 
 /// Incremental router for the generic `<think>` / `</think>` dialect, the
@@ -2631,7 +2705,7 @@ struct ThinkRelease {
 /// pass-through filter: thinking is released as `reasoning_content` deltas
 /// — never as user content — while the answer streams as it decodes.
 /// A marker split across decoded tokens can never leak into a delta.
-struct ThinkStream {
+pub(crate) struct ThinkStream {
     phase: ThinkPhase,
     /// Text held back while a marker decision or a closer is pending.
     pending: String,
@@ -2666,7 +2740,7 @@ enum ThinkPhase {
 }
 
 impl ThinkStream {
-    fn new(thinking_on: bool, opener_prefilled: bool) -> Self {
+    pub(crate) fn new(thinking_on: bool, opener_prefilled: bool) -> Self {
         let phase = if !thinking_on {
             ThinkPhase::Stripping
         } else if opener_prefilled {
@@ -2686,7 +2760,7 @@ impl ThinkStream {
     /// The inline router for `reasoning_format: "none"`: thinking stays in
     /// `content` as `<think>…</think>`; `opener` puts back the opener a
     /// template wrote into the prompt.
-    fn inline(opener: bool) -> Self {
+    pub(crate) fn inline(opener: bool) -> Self {
         Self {
             phase: ThinkPhase::Inline,
             pending: if opener { "<think>".to_string() } else { String::new() },
@@ -2696,7 +2770,7 @@ impl ThinkStream {
         }
     }
 
-    fn push(&mut self, token: &str) -> ThinkRelease {
+    pub(crate) fn push(&mut self, token: &str) -> ThinkRelease {
         match self.phase {
             ThinkPhase::Answer if self.trim_answer_lead => {
                 let text = token.trim_start_matches('\n');
@@ -2733,7 +2807,7 @@ impl ThinkStream {
     /// that never opened a block IS the answer; a stripping buffer that
     /// did open one stays private; an unterminated reasoning block ships
     /// as `reasoning_content` — private thinking, never user content.
-    fn finish(&mut self) -> ThinkRelease {
+    pub(crate) fn finish(&mut self) -> ThinkRelease {
         let pending = std::mem::take(&mut self.pending);
         match self.phase {
             ThinkPhase::Reasoning if !pending.is_empty() => {
@@ -2840,7 +2914,7 @@ impl ThinkStream {
 /// non-streaming path, mirroring `ThinkStream`: a reply opening with the
 /// block releases the body as `reasoning_content`; a block that never
 /// closes is all reasoning; anything else stays ordinary content.
-fn split_think_reply(
+pub(crate) fn split_think_reply(
     text: &str,
     tools: Option<&[serde_json::Value]>,
 ) -> (String, Vec<serde_json::Value>, Option<String>) {
@@ -3136,7 +3210,7 @@ pub(crate) fn default_budget(model: &cortiq_core::CmfModel) -> usize {
 /// sent one, else the Settings page's, else the file's recommendation (`header.provenance.sampling.
 /// max_tokens`, written by `convert --sampling max_tokens=N` — a rewriter
 /// whose answers run past 256 tokens carries 2048), else 256.
-fn effective_max_tokens(state: &AppState, requested: Option<u32>) -> u32 {
+pub(crate) fn effective_max_tokens(state: &AppState, requested: Option<u32>) -> u32 {
     requested
         .or_else(|| state.settings.answers().max_tokens)
         .or_else(|| {
