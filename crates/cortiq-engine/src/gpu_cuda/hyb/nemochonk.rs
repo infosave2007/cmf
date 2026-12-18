@@ -313,8 +313,10 @@ struct Fx {
     wide_read_norm2: cs::CUfunction,
     wide_readout_norm: cs::CUfunction,
     wide_write: cs::CUfunction,
+    wide_write_read_norm: cs::CUfunction,
     to_planes: cs::CUfunction,
     clamped_relu2: cs::CUfunction,
+    moe_relu2: cs::CUfunction,
     fmv: cs::CUfunction,
     fmv2: cs::CUfunction,
     gdp_conv_silu: cs::CUfunction,
@@ -330,7 +332,6 @@ struct Fx {
     moe_group: cs::CUfunction,
     moe_gather_planes: cs::CUfunction,
     moe_combine_norm: cs::CUfunction,
-    add: cs::CUfunction,
     copy_rows_2d: cs::CUfunction,
 }
 
@@ -856,9 +857,9 @@ fn host_pin_budget(hroom: usize) -> usize {
 
 /// Drop clean mmap pagecache pages for tensors already uploaded to device VRAM
 /// (or GPU-streamed `HostArena`) so host RAM stays free for Tier-3 `CpuPool`.
-fn drop_mmap_pages(model: &CmfModel, qt: &QTensor) {
+fn drop_mmap_idx(model: &CmfModel, idx: usize) {
     #[cfg(target_os = "linux")]
-    if let Some(idx) = qt.model_idx() {
+    {
         let bytes = model.entry_bytes(&model.tensors[idx]);
         let page = 4096usize;
         let base = bytes.as_ptr() as usize;
@@ -871,7 +872,13 @@ fn drop_mmap_pages(model: &CmfModel, qt: &QTensor) {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (model, qt);
+    let _ = (model, idx);
+}
+
+fn drop_mmap_pages(model: &CmfModel, qt: &QTensor) {
+    if let Some(idx) = qt.model_idx() {
+        drop_mmap_idx(model, idx);
+    }
 }
 
 fn p2p_zerocopy() -> bool {
@@ -1558,8 +1565,10 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         wide_read_norm2: func(module, "nc_wide_read_norm2")?,
         wide_readout_norm: func(module, "nc_wide_readout_norm")?,
         wide_write: func(module, "nc_wide_write")?,
+        wide_write_read_norm: func(module, "nc_wide_write_read_norm")?,
         to_planes: func(module, "nc_to_planes")?,
         clamped_relu2: func(module, "nc_clamped_relu2_planes")?,
+        moe_relu2: func(module, "nc_moe_relu2_planes")?,
         fmv: func(module, "nc_fmv")?,
         fmv2: func(module, "nc_fmv2")?,
         gdp_conv_silu: func(module, "nc_gdp_conv_silu")?,
@@ -1575,7 +1584,6 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         moe_group: func(module, "nc_moe_group")?,
         moe_gather_planes: func(module, "nc_moe_gather_planes")?,
         moe_combine_norm: func(module, "nc_moe_combine_norm")?,
-        add: func(module, "nc_add")?,
         copy_rows_2d: func(module, "nc_copy_rows_2d")?,
     })
 }
@@ -3632,6 +3640,8 @@ fn promote_into_slot(
         htod(w1_tab_ptr + (new_e * hj) as u64, &[j1])?;
         htod(w2_tab_ptr + (new_e * hj) as u64, &[j2])?;
     }
+    drop_mmap_pages(&d.model, ew1);
+    drop_mmap_pages(&d.model, ew2);
     drop(_arena_guard);
     drop(guard);
 
@@ -3918,6 +3928,8 @@ fn repack_q4tp_on_stream(
     };
     let j1 = make_one(task.ew1_idx, task.ew1_rows, task.ew1_cols, task.exp_dim)?;
     let j2 = make_one(task.ew2_idx, task.ew2_rows, task.ew2_cols, task.lat_dim)?;
+    drop_mmap_idx(model, task.ew1_idx);
+    drop_mmap_idx(model, task.ew2_idx);
     Ok((j1, j2))
 }
 
@@ -4417,11 +4429,11 @@ fn update_cache_prefill(
     freq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     let nslots = cache.slots.len();
     if let Some(promoter) = &d.promoter {
-        let max_promos = cache.free_count.min(32);
+        let max_promos = cache.free_count.min(96);
         let slot_bytes = cache.slot_bytes;
         let mut queued = 0usize;
-        for (e, cnt) in freq {
-            if queued >= max_promos || cache.free_count == 0 || cnt < 2 {
+        for (e, _cnt) in freq {
+            if queued >= max_promos || cache.free_count == 0 {
                 break;
             }
             if e >= cache.homes.len() || cache.exp_to_slot[e].is_some() || cache.inflight_exps[e] {
@@ -4439,7 +4451,7 @@ fn update_cache_prefill(
             for step in 0..nslots {
                 let sidx = (cache.next_rr + step) % nslots;
                 let s = &cache.slots[sidx];
-                if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, 24) {
+                if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, 48) {
                     cache.next_rr = (sidx + 1) % nslots;
                     found = Some(sidx);
                     break;
@@ -4646,7 +4658,6 @@ unsafe fn launch_peer_moe_decode(
     let one_i = 1i32;
     let rtot = (nk * exp_dim) as u64;
     let zc = p2p_zerocopy();
-    let nul = 0u64;
     let _restore = RestorePrimary(c);
     for rm in &d.remotes {
         let Some(rl) = &rm.layers[li] else { continue };
@@ -4703,17 +4714,17 @@ unsafe fn launch_peer_moe_decode(
                 ),
             )?;
             rm.c.launch(
-                rm.fx.clamped_relu2,
+                rm.fx.moe_relu2,
                 (rtot.div_ceil(256) as u32, 1),
                 256,
                 0,
                 kargs!(
                     rm.y1.ptr,
                     cfg.clamp_scale,
-                    nul,
+                    rm.w1_act.ptr,
+                    exp_i,
                     rm.qp[0].ptr,
                     rm.qp[1].ptr,
-                    nul,
                     rtot
                 ),
             )?;
@@ -4756,7 +4767,7 @@ unsafe fn launch_primary_moe_decode(
     let nk = n * cfg.top_k;
     let lat_dim = cfg.latent_dim;
     let exp_dim = cfg.exp_hidden_dim;
-    let (lat_i, exp_i, one_i, nul) = (lat_dim as i32, exp_dim as i32, 1i32, 0u64);
+    let (lat_i, exp_i, one_i) = (lat_dim as i32, exp_dim as i32, 1i32);
     let k16_1 = moe_k16(exp_dim);
     let ks1 = if k16_1 == 1 { 16 } else { 8 };
     let f1 = ov
@@ -4788,17 +4799,17 @@ unsafe fn launch_primary_moe_decode(
             ),
         )?;
         c.launch(
-            f.clamped_relu2,
+            f.moe_relu2,
             (rtot.div_ceil(256) as u32, 1),
             256,
             0,
             kargs!(
                 d.y1.ptr,
                 cfg.clamp_scale,
-                nul,
+                d.w1_act.ptr,
+                exp_i,
                 d.qp[0].ptr,
                 d.qp[1].ptr,
-                nul,
                 rtot
             ),
         )?;
@@ -5450,38 +5461,20 @@ unsafe fn run_step(
             }
         }
 
-        // Write mixer update to wide residual streams
-        unsafe {
-            let wt = (n * nr * dim) as u64;
-            c.launch(
-                f.wide_write,
-                (wt.div_ceil(256) as u32, 1),
-                256,
-                0,
-                kargs!(
-                    d.streams.ptr,
-                    d.mix_out.ptr,
-                    l.attn_wr.write.ptr,
-                    l.attn_wr.ret.ptr,
-                    cfg.max_forget,
-                    n_i,
-                    dim_i,
-                    nr_i
-                ),
-            )?;
-        }
-        st(c, 0, is_big, &mut tp)?;
-
-        // FFN block
+        // FFN block (fuses post-mixer wide write with post-attention wide read+norm when present)
         if let (Some(ffn_wr), Some(post_norm)) = (&l.ffn_wr, &l.post_norm) {
             unsafe {
                 c.launch(
-                    f.wide_read_norm,
+                    f.wide_write_read_norm,
                     (n as u32, 1),
                     256,
                     0,
                     kargs!(
                         d.streams.ptr,
+                        d.mix_out.ptr,
+                        l.attn_wr.write.ptr,
+                        l.attn_wr.ret.ptr,
+                        cfg.max_forget,
                         ffn_wr.read.ptr,
                         post_norm.ptr,
                         eps,
@@ -5495,6 +5488,7 @@ unsafe fn run_step(
                     ),
                 )?;
             }
+            st(c, 0, is_big, &mut tp)?;
 
             match (&l.ffn, &l_cpu.ffn) {
                 (FfnD::None, _) => {}
@@ -5541,14 +5535,6 @@ unsafe fn run_step(
                         if !(ov.run_cpu_dec || ov.has_peers) {
                             launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
                         }
-                        let add_tot = (n * dim) as u64;
-                        c.launch(
-                            f.add,
-                            (add_tot.div_ceil(256) as u32, 1),
-                            256,
-                            0,
-                            kargs!(d.ffn_out.ptr, d.sh_out.ptr, add_tot),
-                        )?;
                     }
                     st(c, 7, is_big, &mut tp)?;
                 }
@@ -5982,20 +5968,16 @@ unsafe fn run_step(
                                 m.shared1.run(c, hfx, &sh_pl, exp_dim, n)?;
                             }
                         }
-                        let add_tot = (n * dim) as u64;
-                        c.launch(
-                            f.add,
-                            (add_tot.div_ceil(256) as u32, 1),
-                            256,
-                            0,
-                            kargs!(d.ffn_out.ptr, d.sh_out.ptr, add_tot),
-                        )?;
                     }
                     st(c, 7, is_big, &mut tp)?;
                 }
                 _ => unreachable!(),
             }
 
+            let ffn_extra = match &l.ffn {
+                FfnD::Moe(_) => d.sh_out.ptr,
+                _ => nul,
+            };
             unsafe {
                 let wt = (n * nr * dim) as u64;
                 c.launch(
@@ -6006,8 +5988,31 @@ unsafe fn run_step(
                     kargs!(
                         d.streams.ptr,
                         d.ffn_out.ptr,
+                        ffn_extra,
                         ffn_wr.write.ptr,
                         ffn_wr.ret.ptr,
+                        cfg.max_forget,
+                        n_i,
+                        dim_i,
+                        nr_i
+                    ),
+                )?;
+            }
+            st(c, 0, is_big, &mut tp)?;
+        } else {
+            unsafe {
+                let wt = (n * nr * dim) as u64;
+                c.launch(
+                    f.wide_write,
+                    (wt.div_ceil(256) as u32, 1),
+                    256,
+                    0,
+                    kargs!(
+                        d.streams.ptr,
+                        d.mix_out.ptr,
+                        nul,
+                        l.attn_wr.write.ptr,
+                        l.attn_wr.ret.ptr,
                         cfg.max_forget,
                         n_i,
                         dim_i,

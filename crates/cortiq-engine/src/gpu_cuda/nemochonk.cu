@@ -108,11 +108,13 @@ extern "C" __global__ void nc_wide_read_norm(const float* __restrict__ streams, 
     __syncthreads();
 
     const float* st = streams + (size_t)t * nr * dim;
+    float vals[24];
     float ss = 0.0f;
-    for (int d = tid; d < dim; d += blockDim.x) {
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         float acc = 0.0f;
         for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
         out_f32[(size_t)t * dim + d] = acc;
+        if (k < 24) vals[k] = acc;
         ss += acc * acc;
     }
     ss = warp_sum(ss);
@@ -125,9 +127,10 @@ extern "C" __global__ void nc_wide_read_norm(const float* __restrict__ streams, 
     }
     __syncthreads();
     const float inv = red[0];
-    for (int d = tid; d < dim; d += blockDim.x) {
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         const size_t at = (size_t)t * dim + d;
-        const float y = out_f32[at] * inv * norm_w[d];
+        const float raw = (k < 24) ? vals[k] : out_f32[at];
+        const float y = raw * inv * norm_w[d];
         out_f32[at] = y;
         if (p0) put2(p0, p1, at, y);
         if (f16_out) f16_out[at] = f2h(y);
@@ -161,11 +164,13 @@ extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
     __syncthreads();
 
     const float* st = streams + (size_t)t * nr * dim;
+    float vals[24];
     float ss = 0.0f;
-    for (int d = tid; d < dim; d += blockDim.x) {
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         float acc = 0.0f;
         for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
         out[(size_t)t * dim + d] = acc;
+        if (k < 24) vals[k] = acc;
         ss += acc * acc;
     }
     ss = warp_sum(ss);
@@ -178,9 +183,10 @@ extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
     }
     __syncthreads();
     const float inv = red[0];
-    for (int d = tid; d < dim; d += blockDim.x) {
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         const size_t at = (size_t)t * dim + d;
-        const float y = out[at] * inv * nw_w[d];
+        const float raw = (k < 24) ? vals[k] : out[at];
+        const float y = raw * inv * nw_w[d];
         out[at] = y;
         if (p0) put2(p0, p1, at, y);
         if (f16) f16[at] = f2h(y);
@@ -203,11 +209,13 @@ extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ stream
     __syncthreads();
 
     const float* st = streams + (size_t)row_idx * nr * dim;
+    float vals[24];
     float ss = 0.0f;
-    for (int d = tid; d < dim; d += blockDim.x) {
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         float acc = 0.0f;
         for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
         out_f32[d] = acc;
+        if (k < 24) vals[k] = acc;
         ss += acc * acc;
     }
     ss = warp_sum(ss);
@@ -220,17 +228,19 @@ extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ stream
     }
     __syncthreads();
     const float inv = red[0];
-    for (int d = tid; d < dim; d += blockDim.x) {
-        const float y = out_f32[d] * inv * norm_w[d];
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const float raw = (k < 24) ? vals[k] : out_f32[d];
+        const float y = raw * inv * norm_w[d];
         out_f32[d] = y;
         if (p0) put2(p0, p1, d, y);
         if (f16_out) f16_out[d] = f2h(y);
     }
 }
 
-// Wide residual write across `nr` streams:
-// stream[s] = stream[s] * (1 - max_forget * sigmoid(-ret_logit[s])) + update * (2 * sigmoid(write_logit[s])).
+// Wide residual write across `nr` streams (with optional `extra_add` summed into `update`):
+// stream[s] = stream[s] * (1 - max_forget * sigmoid(-ret_logit[s])) + (update + extra_add) * (2 * sigmoid(write_logit[s])).
 extern "C" __global__ void nc_wide_write(float* __restrict__ streams, const float* __restrict__ update,
+                                         const float* __restrict__ extra_add,
                                          const float* __restrict__ write_logit, const float* __restrict__ ret_logit,
                                          float max_forget, int n, int dim, int nr)
 {
@@ -243,7 +253,71 @@ extern "C" __global__ void nc_wide_write(float* __restrict__ streams, const floa
     const int t = (int)(sd / nr);
     const float ww = 2.0f * sigmoidf(write_logit[s]);
     const float ret = 1.0f - max_forget * sigmoidf(-ret_logit[s]);
-    streams[idx] = streams[idx] * ret + update[(size_t)t * dim + d] * ww;
+    const size_t uoff = (size_t)t * dim + d;
+    const float u = update[uoff] + (extra_add ? extra_add[uoff] : 0.0f);
+    streams[idx] = streams[idx] * ret + u * ww;
+}
+
+// Fused post-mixer wide write + post-attention wide read + RMSNorm -> planes/f16.
+// Grid: (n, 1), Block: 256.
+extern "C" __global__ void nc_wide_write_read_norm(float* __restrict__ streams, const float* __restrict__ update,
+                                                   const float* __restrict__ write_logit, const float* __restrict__ ret_logit,
+                                                   float max_forget,
+                                                   const float* __restrict__ read_logit, const float* __restrict__ norm_w, float eps,
+                                                   float* __restrict__ out_f32, u16* __restrict__ p0,
+                                                   u16* __restrict__ p1, u16* __restrict__ f16_out,
+                                                   int n, int dim, int nr)
+{
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    __shared__ float sw_w[8];
+    __shared__ float sw_ret[8];
+    __shared__ float sw_r[8];
+    __shared__ float red[8];
+    if (tid < nr) {
+        sw_w[tid] = 2.0f * sigmoidf(write_logit[tid]);
+        sw_ret[tid] = 1.0f - max_forget * sigmoidf(-ret_logit[tid]);
+        sw_r[tid] = sigmoidf(read_logit[tid]);
+    }
+    __syncthreads();
+
+    float* st = streams + (size_t)t * nr * dim;
+    const float* upd = update + (size_t)t * dim;
+    float vals[24];
+    float ss = 0.0f;
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const float u = upd[d];
+        float acc = 0.0f;
+        for (int s = 0; s < nr; s++) {
+            const size_t idx = (size_t)s * dim + d;
+            const float nv = st[idx] * sw_ret[s] + u * sw_w[s];
+            st[idx] = nv;
+            acc += sw_r[s] * nv;
+        }
+        out_f32[(size_t)t * dim + d] = acc;
+        if (k < 24) vals[k] = acc;
+        ss += acc * acc;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? red[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) red[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const size_t at = (size_t)t * dim + d;
+        const float raw = (k < 24) ? vals[k] : out_f32[at];
+        const float y = raw * inv * norm_w[d];
+        out_f32[at] = y;
+        if (p0) put2(p0, p1, at, y);
+        if (f16_out) f16_out[at] = f2h(y);
+    }
 }
 
 extern "C" __global__ void nc_to_planes(const float* __restrict__ src, u16* __restrict__ p0,
@@ -269,6 +343,20 @@ extern "C" __global__ void nc_clamped_relu2_planes(const float* __restrict__ src
     if (out_f32) out_f32[idx] = y;
     if (p0) put2(p0, p1, idx, y);
     if (f16_out) f16_out[idx] = f2h(y);
+}
+
+// Clamped squared ReLU for decode MoE jobs: exits early on inactive slots (`w1_act[job].rows <= 0`).
+extern "C" __global__ void nc_moe_relu2_planes(const float* __restrict__ src, float clamp_scale,
+                                               const HyJob* __restrict__ w1_act, int exp_dim,
+                                               u16* __restrict__ p0, u16* __restrict__ p1, size_t total)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    if (w1_act[(int)(idx / (size_t)exp_dim)].rows <= 0) return;
+    const float x = src[idx];
+    const float c = clamp_scale * tanhf(x / clamp_scale);
+    const float y = c > 0.0f ? c * c : 0.0f;
+    put2(p0, p1, idx, y);
 }
 
 // Warp-per-row FP32 matrix multiply: y[t, r] = dot(W[r, :], x[t, :]) * scale.
@@ -828,7 +916,8 @@ extern "C" __global__ void nc_dsa_indexer_select(const float* __restrict__ score
     if (tid == 0) sel_cnt[t] = topk;
 }
 
-// Sparse or dense causal MQA attention (NoPE, FP16 KV cache, FP32 accumulation).
+// Warp-parallel Flash-Decoding MQA attention (NoPE, FP16 KV cache, FP32 accumulation).
+// Zero __syncthreads() across KV loop: 8 warps split positions and merge once at the end.
 // Compile define: -DMQA_HD=...
 // Grid: (nh, n), Block: 256 (8 warps).
 extern "C" __global__ void nc_dsa_attn(const float* __restrict__ q, const u16* __restrict__ k_cache,
@@ -842,7 +931,7 @@ extern "C" __global__ void nc_dsa_attn(const float* __restrict__ q, const u16* _
     const int h = blockIdx.x, t = blockIdx.y;
     if (h >= nh || t >= n) return;
     const int tid = threadIdx.x;
-    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    const int warp = tid >> 5, lane = tid & 31;
     const int g_size = nh / max(kvh, 1);
     const int kv_h = h / g_size;
     const int kv_stride = kvh * MQA_HD;
@@ -853,54 +942,145 @@ extern "C" __global__ void nc_dsa_attn(const float* __restrict__ q, const u16* _
     const int len = (count > 0) ? count : (pos0 + t + 1);
     const int* pos_ptr = (count > 0) ? (sel_pos + (size_t)t * topk) : nullptr;
 
-    __shared__ float red[8];
-    __shared__ float sm_alpha, sm_w;
+    __shared__ float sm_acc[8 * MQA_HD];
+    __shared__ float sm_m[8], sm_l[8];
 
-    const int d = tid;
-    const bool active_d = (d < MQA_HD);
-    const float qv = active_d ? qh[d] * scale : 0.0f;
-    float acc = 0.0f;
-    float m = -1e38f;
-    float l = 0.0f;
+#if MQA_HD == 256
+    const int d0 = lane * 8;
+    const float4 q4a = *(const float4*)(qh + d0);
+    const float4 q4b = *(const float4*)(qh + d0 + 4);
+    const float qv[8] = {
+        q4a.x * scale, q4a.y * scale, q4a.z * scale, q4a.w * scale,
+        q4b.x * scale, q4b.y * scale, q4b.z * scale, q4b.w * scale
+    };
+    float acc_w[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float m_w = -1e38f;
+    float l_w = 0.0f;
 
-    for (int i = 0; i < len; i++) {
+    for (int i = warp; i < len; i += 8) {
         const int p = pos_ptr ? pos_ptr[i] : i;
-        const size_t kv_off = (size_t)p * kv_stride + (size_t)kv_h * MQA_HD;
-        const float kv = active_d ? h2f(k_cache[kv_off + d]) : 0.0f;
-        float partial = qv * kv;
-        partial = warp_sum(partial);
-        if (lane == 0) red[warp] = partial;
-        __syncthreads();
-        if (warp == 0) {
-            float dot = (lane < nw) ? red[lane] : 0.0f;
-            dot = warp_sum(dot);
-            if (lane == 0) {
-                const float m_new = fmaxf(m, dot);
-                const float alpha = (i == 0) ? 0.0f : expf(m - m_new);
-                const float w = expf(dot - m_new);
-                m = m_new;
-                l = l * alpha + w;
-                sm_alpha = alpha;
-                sm_w = w;
-            }
-        }
-        __syncthreads();
-        if (active_d) {
-            const float vv = h2f(v_cache[kv_off + d]);
-            acc = acc * sm_alpha + sm_w * vv;
-        }
-        __syncthreads();
+        const size_t kv_off = (size_t)p * kv_stride + (size_t)kv_h * 256;
+        const uint4 uk = *(const uint4*)(k_cache + kv_off + d0);
+        float dot = qv[0] * h2f((u16)(uk.x & 0xFFFFu)) + qv[1] * h2f((u16)(uk.x >> 16));
+        dot = fmaf(qv[2], h2f((u16)(uk.y & 0xFFFFu)), dot);
+        dot = fmaf(qv[3], h2f((u16)(uk.y >> 16)), dot);
+        dot = fmaf(qv[4], h2f((u16)(uk.z & 0xFFFFu)), dot);
+        dot = fmaf(qv[5], h2f((u16)(uk.z >> 16)), dot);
+        dot = fmaf(qv[6], h2f((u16)(uk.w & 0xFFFFu)), dot);
+        dot = fmaf(qv[7], h2f((u16)(uk.w >> 16)), dot);
+        dot = warp_sum(dot);
+
+        const float m_new = fmaxf(m_w, dot);
+        const float alpha = (l_w == 0.0f) ? 0.0f : expf(m_w - m_new);
+        const float w = expf(dot - m_new);
+        m_w = m_new;
+        l_w = l_w * alpha + w;
+
+        const uint4 uv = *(const uint4*)(v_cache + kv_off + d0);
+        acc_w[0] = fmaf(w, h2f((u16)(uv.x & 0xFFFFu)), acc_w[0] * alpha);
+        acc_w[1] = fmaf(w, h2f((u16)(uv.x >> 16)),     acc_w[1] * alpha);
+        acc_w[2] = fmaf(w, h2f((u16)(uv.y & 0xFFFFu)), acc_w[2] * alpha);
+        acc_w[3] = fmaf(w, h2f((u16)(uv.y >> 16)),     acc_w[3] * alpha);
+        acc_w[4] = fmaf(w, h2f((u16)(uv.z & 0xFFFFu)), acc_w[4] * alpha);
+        acc_w[5] = fmaf(w, h2f((u16)(uv.z >> 16)),     acc_w[5] * alpha);
+        acc_w[6] = fmaf(w, h2f((u16)(uv.w & 0xFFFFu)), acc_w[6] * alpha);
+        acc_w[7] = fmaf(w, h2f((u16)(uv.w >> 16)),     acc_w[7] * alpha);
     }
 
-    if (warp == 0 && lane == 0) sm_alpha = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    if (lane == 0) {
+        sm_m[warp] = m_w;
+        sm_l[warp] = l_w;
+    }
+#pragma unroll
+    for (int c = 0; c < 8; c++) sm_acc[(size_t)warp * 256 + d0 + c] = acc_w[c];
     __syncthreads();
-    if (active_d) {
-        const float o = acc * sm_alpha;
+
+    float m_all = -1e38f;
+    for (int w = 0; w < 8; w++) {
+        if (sm_l[w] > 0.0f) m_all = fmaxf(m_all, sm_m[w]);
+    }
+    float l_all = 0.0f;
+    float num = 0.0f;
+    for (int w = 0; w < 8; w++) {
+        if (sm_l[w] > 0.0f) {
+            const float sc = expf(sm_m[w] - m_all);
+            l_all = fmaf(sm_l[w], sc, l_all);
+            num = fmaf(sm_acc[(size_t)w * 256 + tid], sc, num);
+        }
+    }
+    const float o = (l_all > 0.0f) ? (num / l_all) : 0.0f;
+    const size_t at = ((size_t)t * nh + h) * 256 + tid;
+    if (out_f32) out_f32[at] = o;
+    if (p0) put2(p0, p1, at, o);
+    if (f16_out) f16_out[at] = f2h(o);
+#else
+    constexpr int ELEMS = (MQA_HD + 31) / 32;
+    float qv[ELEMS];
+    float acc_w[ELEMS];
+#pragma unroll
+    for (int c = 0; c < ELEMS; c++) {
+        const int d = lane + c * 32;
+        qv[c] = (d < MQA_HD) ? (qh[d] * scale) : 0.0f;
+        acc_w[c] = 0.0f;
+    }
+    float m_w = -1e38f;
+    float l_w = 0.0f;
+
+    for (int i = warp; i < len; i += 8) {
+        const int p = pos_ptr ? pos_ptr[i] : i;
+        const size_t kv_off = (size_t)p * kv_stride + (size_t)kv_h * MQA_HD;
+        float dot = 0.0f;
+#pragma unroll
+        for (int c = 0; c < ELEMS; c++) {
+            const int d = lane + c * 32;
+            if (d < MQA_HD) dot = fmaf(qv[c], h2f(k_cache[kv_off + d]), dot);
+        }
+        dot = warp_sum(dot);
+
+        const float m_new = fmaxf(m_w, dot);
+        const float alpha = (l_w == 0.0f) ? 0.0f : expf(m_w - m_new);
+        const float w = expf(dot - m_new);
+        m_w = m_new;
+        l_w = l_w * alpha + w;
+#pragma unroll
+        for (int c = 0; c < ELEMS; c++) {
+            const int d = lane + c * 32;
+            if (d < MQA_HD) acc_w[c] = fmaf(w, h2f(v_cache[kv_off + d]), acc_w[c] * alpha);
+        }
+    }
+
+    if (lane == 0) {
+        sm_m[warp] = m_w;
+        sm_l[warp] = l_w;
+    }
+#pragma unroll
+    for (int c = 0; c < ELEMS; c++) {
+        const int d = lane + c * 32;
+        if (d < MQA_HD) sm_acc[(size_t)warp * MQA_HD + d] = acc_w[c];
+    }
+    __syncthreads();
+
+    float m_all = -1e38f;
+    for (int w = 0; w < 8; w++) {
+        if (sm_l[w] > 0.0f) m_all = fmaxf(m_all, sm_m[w]);
+    }
+    float l_all = 0.0f;
+    for (int w = 0; w < 8; w++) {
+        if (sm_l[w] > 0.0f) l_all = fmaf(sm_l[w], expf(sm_m[w] - m_all), l_all);
+    }
+    const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    for (int d = tid; d < MQA_HD; d += blockDim.x) {
+        float num = 0.0f;
+        for (int w = 0; w < 8; w++) {
+            if (sm_l[w] > 0.0f) num = fmaf(sm_acc[(size_t)w * MQA_HD + d], expf(sm_m[w] - m_all), num);
+        }
+        const float o = num * inv_l;
         const size_t at = ((size_t)t * nh + h) * MQA_HD + d;
         if (out_f32) out_f32[at] = o;
         if (p0) put2(p0, p1, at, o);
         if (f16_out) f16_out[at] = f2h(o);
     }
+#endif
 }
 
 // Sigmoid router + bias (logit or score space) + top-k + normalize * routed_scale.
