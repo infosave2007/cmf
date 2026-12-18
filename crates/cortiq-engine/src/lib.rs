@@ -106,6 +106,7 @@ pub mod pipeline;
 #[cfg(feature = "phonon")]
 pub mod phonon;
 pub mod pool;
+pub mod portable;
 pub mod primal_vae;
 pub mod prism;
 pub mod qtensor;

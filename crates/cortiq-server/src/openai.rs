@@ -501,6 +501,39 @@ fn prepend_card_to_last_user(messages: &mut [ChatMessage], card: &str) {
     }
 }
 
+enum DirectReply<'a> {
+    Text(&'a str),
+    Proposal(serde_json::Value),
+}
+
+// The file can supply text or a proposed call, never an implementation. Only
+// consider the current, plain user turn (never a tool result or a past turn).
+fn portable_reply<'a>(
+    memory: &'a cortiq_engine::portable::Memory,
+    req: &ChatCompletionsRequest,
+) -> Option<DirectReply<'a>> {
+    let last = req.messages.last()?;
+    if last.role != "user" || last.tool_calls.is_some() || req.cortiq.is_some() {
+        return None;
+    }
+    let MessageContent::Text(text) = last.content.as_ref()? else {
+        return None;
+    };
+    if !matches!(req.tool_choice.as_ref(), None | Some(serde_json::Value::String(_)))
+        || !matches!(req.tool_choice.as_ref().and_then(|v| v.as_str()), None | Some("none" | "auto"))
+    {
+        return None;
+    }
+    if let Some(answer) = memory.answer(text) {
+        return Some(DirectReply::Text(answer));
+    }
+    let (tool, args) = memory.proposal(text)?;
+    tool.accepts(req.effective_tools()?).then(|| DirectReply::Proposal(serde_json::json!({
+        "type":"function", "id":format!("call_{}",uuid::Uuid::new_v4().simple()),
+        "function":{"name":tool.name, "arguments":args.to_string()}
+    })))
+}
+
 /// `answer` mode: the table's text is the assistant message — nothing is
 /// generated. Streams as the four-chunk SSE shape (role, content, usage
 /// with `x_cortiq_route`, finish) when the client asked to stream.
@@ -509,9 +542,13 @@ async fn lookup_answer_response(
     request_id: String,
     created: u64,
     route: Option<serde_json::Value>,
-    answer: &LookupAnswer,
+    answer: DirectReply<'_>,
     prompt_tokens: u32,
 ) -> Response {
+    let finish = match answer {
+        DirectReply::Text(_) => "stop",
+        DirectReply::Proposal(_) => "tool_calls",
+    };
     if req.stream {
         let (tx, stream) = ChatStream::new(8);
         let _ = tx
@@ -535,14 +572,19 @@ async fn lookup_answer_response(
                 timings: None,
             })
             .await;
-        let _ = tx
-            .send(streaming::token_chunk(&request_id, &req.model, &answer.text, created))
-            .await;
+        let delta = match answer {
+            DirectReply::Text(text) => streaming::token_chunk(&request_id, &req.model, text, created),
+            DirectReply::Proposal(mut call) => {
+                call["index"] = serde_json::json!(0);
+                streaming::tool_calls_chunk(&request_id, &req.model, serde_json::json!([call]), created)
+            }
+        };
+        let _ = tx.send(delta).await;
         let mut usage = streaming::usage_chunk(&request_id, &req.model, created, prompt_tokens, 0);
         usage.x_cortiq_route = route;
         let _ = tx.send(usage).await;
         let _ = tx
-            .send(streaming::finish_chunk(&request_id, &req.model, "stop", created))
+            .send(streaming::finish_chunk(&request_id, &req.model, finish, created))
             .await;
         drop(tx);
         return stream.into_sse().into_response();
@@ -556,8 +598,14 @@ async fn lookup_answer_response(
             index: 0,
             message: ChatMessage {
                 role: "assistant".to_string(),
-                content: Some(answer.text.clone().into()),
-                tool_calls: None,
+                content: match answer {
+                    DirectReply::Text(text) => Some(text.to_string().into()),
+                    DirectReply::Proposal(_) => None,
+                },
+                tool_calls: match answer {
+                    DirectReply::Text(_) => None,
+                    DirectReply::Proposal(call) => Some(serde_json::json!([call])),
+                },
                 tool_call_id: None,
                 name: None,
                 reasoning_content: None,
@@ -565,7 +613,7 @@ async fn lookup_answer_response(
                 task: None,
                 wo_eos: None,
             },
-            finish_reason: "stop".to_string(),
+            finish_reason: finish.to_string(),
         }],
         usage: Usage {
             prompt_tokens,
@@ -2154,11 +2202,30 @@ async fn chat_completions(
             prompt_tokens,
         } => {
             let route = route_json(Some(&decision), Some(&outcome), lookup_mode);
-            return lookup_answer_response(&req, request_id, created, route, &answer, prompt_tokens)
-                .await;
+            return lookup_answer_response(
+                &req, request_id, created, route, DirectReply::Text(&answer.text), prompt_tokens,
+            ).await;
         }
         ChatPrepOutcome::Error(resp) => return resp,
     };
+
+    // Respect the usual request validation and native lookup first.
+    if prep.lookup_mode == LookupMode::Answer
+        && let Some(memory) = state.routing.as_ref().and_then(|r| r.portable.as_ref())
+        && let Some(answer) = portable_reply(memory, &req)
+    {
+        let kind = match answer {
+            DirectReply::Text(_) => "portable_card",
+            DirectReply::Proposal(_) => "portable_proposal",
+        };
+        if let Some(t) = &called {
+            t.finish(kind);
+        }
+        let route = Some(serde_json::json!({"target":kind, "generated":false}));
+        return lookup_answer_response(
+            &req, request_id, created, route, answer, prep.prompt_ids.len() as u32,
+        ).await;
+    }
 
     let PreparedChat {
         prompt_ids,

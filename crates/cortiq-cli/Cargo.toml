@@ -62,9 +62,10 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 sha2 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 
-[dev-dependencies]
-# Decision CLI tests: scratch model and state directories.
+# Atomic no-clobber CMF copies, and scratch directories in tests.
 tempfile = "3"
+
+[dev-dependencies]
 # Router v2 parity (R7): the runtime tokenizes a user message exactly as
 # the trainer's BPE does (`Bpe::encode`, no special-token matching).
 cortiq-embryo = { path = "../cortiq-embryo" }

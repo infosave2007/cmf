@@ -36,6 +36,7 @@ pub struct SkillRouter {
     /// backbone slots run (with the card prepended in `context` mode).
     lookups: LookupTables,
     lookup_mode: LookupMode,
+    pub(crate) portable: Option<cortiq_engine::portable::Memory>,
 }
 
 impl SkillRouter {
@@ -59,6 +60,7 @@ impl SkillRouter {
             factory,
             opts: RouteOptions { include_quarantine },
             lookup_mode: LookupMode::default(),
+            portable: None,
         }
     }
 
@@ -67,6 +69,18 @@ impl SkillRouter {
     pub fn with_lookup_mode(mut self, mode: LookupMode) -> Self {
         self.lookup_mode = mode;
         self
+    }
+
+    /// Validate portable cards once, never on individual HTTP requests.
+    pub fn with_portable_memory(mut self) -> Result<Self, String> {
+        if self.lookup_mode == LookupMode::Answer {
+            self.portable = cortiq_engine::portable::Memory::read(&self.model.header)
+                .map_err(|e| format!("invalid portable memory: {e}"))?;
+            if self.portable.is_some() && !self.model.verify().is_empty() {
+                return Err("portable CMF integrity check failed".into());
+            }
+        }
+        Ok(self)
     }
 
     pub fn lookup_mode(&self) -> LookupMode {

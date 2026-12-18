@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- [Portable CMF cards](docs/hf/embryo-340m/ONE.md) for Embryo ONE: opt-in exact
+  recall and client tool proposals, private copy-on-write authoring, a local
+  calculator/table loop and self-test with embedded FCD reference vectors.
+
 ## [0.9.50] — 2026-12-17
 
 ### Added
