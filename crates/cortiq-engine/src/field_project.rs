@@ -123,7 +123,7 @@ fn unit(mut row: Vec<f64>, minimum: f64) -> Result<Vec<f64>> {
     Ok(row)
 }
 
-fn frame(words: &[Vec<f32>], center: &[f32], limit: usize) -> Result<Frame> {
+pub(crate) fn frame(words: &[Vec<f32>], center: &[f32], limit: usize) -> Result<Frame> {
     ensure!(
         (1..=limit).contains(&words.len()),
         "invalid field word count"

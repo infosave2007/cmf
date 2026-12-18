@@ -37,6 +37,16 @@ pub struct SkillRouter {
     lookups: LookupTables,
     lookup_mode: LookupMode,
     pub(crate) portable: Option<cortiq_engine::portable::Memory>,
+    field: Option<FieldState>,
+}
+
+/// The opt-in table field of one project. The model is immutable while it is
+/// served, so the topic word vectors are computed once at start.
+struct FieldState {
+    project: String,
+    field: cortiq_engine::field::Field,
+    book: cortiq_engine::field::Book,
+    words: cortiq_engine::field::Encoded,
 }
 
 impl SkillRouter {
@@ -61,6 +71,7 @@ impl SkillRouter {
             opts: RouteOptions { include_quarantine },
             lookup_mode: LookupMode::default(),
             portable: None,
+            field: None,
         }
     }
 
@@ -80,7 +91,41 @@ impl SkillRouter {
                 return Err("portable CMF integrity check failed".into());
             }
         }
+        if let Ok(project) = std::env::var("CMF_FIELD_PROJECT") {
+            if self.portable.is_none() {
+                return Err("CMF_FIELD_PROJECT requires portable memory in answer mode".into());
+            }
+            let bundle = &self.model.header.provenance.as_ref().ok_or("missing provenance")?[cortiq_engine::portable::KEY];
+            let field = cortiq_engine::field::Field::load(bundle).map_err(|e| e.to_string())?;
+            let book = cortiq_engine::field::Book::read(bundle).map_err(|e| e.to_string())?;
+            if !book.has_project(&project) {
+                return Err("unknown or empty CMF_FIELD_PROJECT".into());
+            }
+            let words = {
+                let mut p = self.probe.lock().map_err(|_| "field unavailable")?;
+                book.encode(&mut p, &project).map_err(|e| e.to_string())?
+            };
+            self.field = Some(FieldState { project, field, book, words });
+        }
         Ok(self)
+    }
+
+    pub(crate) fn field_project(&self) -> Option<&str> {
+        self.field.as_ref().map(|f| f.project.as_str())
+    }
+
+    pub(crate) fn field_request(&self, question: &str, inline: Option<(&str, Option<&str>, &str)>) -> anyhow::Result<Option<serde_json::Value>> {
+        let Some(FieldState { project, field, book, words }) = &self.field else { return Ok(None) };
+        let mut p = self.probe.lock().map_err(|_| anyhow::anyhow!("field unavailable"))?;
+        let index = book.open(field, words)?;
+        if let Some((scope, topic, csv)) = inline {
+            anyhow::ensure!(scope == project, "wrong project");
+            return match topic {
+                Some(t) => index.recall_in(&mut p, t, question, csv),
+                None => index.recall(&mut p, question, csv),
+            }.map(Some);
+        }
+        index.proposal(&mut p, question)
     }
 
     pub fn lookup_mode(&self) -> LookupMode {

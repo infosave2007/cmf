@@ -8,7 +8,7 @@ const LAYER: usize = 7;
 
 // Byte ranges of Python's \w+(?:[.-]\w+)*. Do not lowercase or normalize:
 // the BPE offsets refer to exactly the same UTF-8 string.
-fn spans(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn spans(text: &str) -> Vec<(usize, usize)> {
     let word = |c: char| c == '_' || c.is_letter() || c.is_number();
     let mut chars = text.char_indices().peekable();
     let mut out = Vec::new();

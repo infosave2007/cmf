@@ -2,6 +2,9 @@
 //! pipeline. Generation runs in `spawn_blocking` behind a Mutex — a
 //! panic inside the pipeline becomes a 500, never a dead process.
 
+#[path = "field_chat.rs"]
+mod field_chat;
+
 use crate::AppState;
 use crate::monitor::Ticket;
 use crate::streaming::{self, ChatStream};
@@ -2210,6 +2213,24 @@ async fn chat_completions(
     };
 
     // Respect the usual request validation and native lookup first.
+    if prep.lookup_mode == LookupMode::Answer && let Some(router) = &state.routing {
+        match field_chat::route(router, &req).await {
+            Ok(Some(reply)) => {
+                let (kind, answer) = match &reply {
+                    field_chat::Reply::Text(kind, text) => (*kind, DirectReply::Text(text)),
+                    field_chat::Reply::Proposal(call) => ("field_proposal", DirectReply::Proposal(call.clone())),
+                };
+                if let Some(t) = &called { t.finish(kind); }
+                let route = Some(serde_json::json!({"target":kind,"generated":false}));
+                return lookup_answer_response(
+                    &req, request_id, created, route, answer, prep.prompt_ids.len() as u32,
+                ).await;
+            }
+            Ok(None) => {}
+            Err(_) => return error_response(StatusCode::BAD_REQUEST, "invalid field request or tool result"),
+        }
+    }
+
     if prep.lookup_mode == LookupMode::Answer
         && let Some(memory) = state.routing.as_ref().and_then(|r| r.portable.as_ref())
         && let Some(answer) = portable_reply(memory, &req)

@@ -76,7 +76,7 @@ pub(crate) enum Action {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Remove one method from the new active header. Not secure erasure of ancestry.
+    /// Remove one method in a new copy. The file it was made from still has it.
     Revoke {
         model: PathBuf,
         #[arg(long)]
@@ -89,6 +89,18 @@ pub(crate) enum Action {
         role: String,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Execute one approved table method locally. Reads CSV only from stdin.
+    Apply {
+        model: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        topic: String,
+        #[arg(long)]
+        op: String,
+        #[arg(long)]
+        column: String,
     },
     /// Print the registered question aliases, methods and client function schemas.
     List { model: PathBuf },
@@ -117,8 +129,41 @@ fn checked(path: &Path) -> Result<CmfModel> {
     Ok(model)
 }
 
+/// Leave the current header alone at the end of the file: a copy does not grow
+/// with every edit, and nothing an edit removed stays readable in it.
+fn one_header(path: &Path) -> Result<()> {
+    let (before, after) = CmfModel::trim_header_tail(path)?;
+    if before == after {
+        // Too little room in front of the header to move it there in place;
+        // after one more copy of the same header there is enough.
+        CmfModel::update_header_append(path, |_| {})?;
+        CmfModel::trim_header_tail(path)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn edit(action: Action) -> Result<()> {
     let (path, out) = match &action {
+        Action::Apply {
+            model,
+            project,
+            topic,
+            op,
+            column,
+        } => {
+            let model = checked(model)?;
+            load(&model)?;
+            let bundle = &model.header.provenance.as_ref().context("no provenance")?[KEY];
+            validate_field(bundle)?;
+            let mut csv = String::new();
+            std::io::stdin()
+                .take(128 * 1024 + 1)
+                .read_to_string(&mut csv)?;
+            let call =
+                field::Book::read(bundle)?.execute_approved(project, topic, op, column, &csv)?;
+            println!("{}", json!({"result":call["result"]}));
+            return Ok(());
+        }
         Action::List { model } => {
             let model = checked(model)?;
             let memory = load(&model)?;
@@ -175,15 +220,26 @@ pub(crate) fn edit(action: Action) -> Result<()> {
         }
 
         Action::InstallField { data, .. } => {
-            ensure!(bundle.get("field").is_none(), "field already present");
+            // Complete a file made before the word bank or the role skill;
+            // never replace a part.
+            let missing = |b: &Value, key: &str| b["field"].get(key).is_none();
+            ensure!(
+                missing(&bundle, "plain.bin") || missing(&bundle, "role.dtg"),
+                "field already present"
+            );
             for key in [
+                "role.dtg",
+                "plain.bin",
                 "center.bin",
                 "contract17-0.fcd",
                 "contract18-0.fcd",
                 "contrast17.fcd",
                 "contrast18.fcd",
             ] {
-                bundle["field"][key] = Value::String(STANDARD.encode(read_small(&data.join(key))?));
+                if missing(&bundle, key) {
+                    bundle["field"][key] =
+                        Value::String(STANDARD.encode(read_small(&data.join(key))?));
+                }
             }
             load(&model)?
         }
@@ -200,6 +256,9 @@ pub(crate) fn edit(action: Action) -> Result<()> {
             let method = field
                 .topic(&mut p, &schema)?
                 .learn(&mut p, prompt, table, confirm)?;
+            if !method.words().is_empty() {
+                eprintln!("accepted for this topic: {}", method.words().join(", "));
+            }
             let mut book = field::Book::read(&bundle)?;
             book.add(method)?;
             bundle["methods"] = serde_json::to_value(book)?;
@@ -239,7 +298,7 @@ pub(crate) fn edit(action: Action) -> Result<()> {
             });
             m
         }
-        Action::List { .. } => unreachable!(),
+        Action::List { .. } | Action::Apply { .. } => unreachable!(),
     };
     memory.validate()?;
     if let Some(roles) = bundle.get("roles") {
@@ -252,6 +311,7 @@ pub(crate) fn edit(action: Action) -> Result<()> {
     CmfModel::update_header_append(temp.path(), |h| {
         h.provenance.get_or_insert_with(|| json!({}))[KEY] = bundle;
     })?;
+    one_header(temp.path())?;
     let reopened = checked(temp.path())?;
     ensure!(load(&reopened)? == memory, "memory readback failed");
     ensure!(

@@ -1,9 +1,11 @@
 //! Project-scoped field inference. Only the backbone and six FCDs see the
 //! question. Table values and approval data are not classifier inputs.
 use crate::{
-    Pipeline,
+    Pipeline, field_guard as guard,
     field_joint::Joint,
+    field_plain::Plain,
     field_project::{affinity, contrast, decode, margins, project},
+    field_role::{self, RoleSkill, RoleVote},
     field_words::packet,
     portable_roles::{Pair, asset, operations, roles, votes},
     tools,
@@ -11,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashSet, fmt::Write};
+use std::{borrow::Cow, collections::HashSet, fmt::Write};
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +58,9 @@ impl Labels {
 }
 
 impl Schema {
+    fn glossary(&self, p: &mut Pipeline) -> Result<Glossary> {
+        Ok([self.ru.encode(p)?, self.en.encode(p)?])
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             [&self.project, &self.topic, &self.a, &self.b]
@@ -98,26 +103,54 @@ type Votes = [Option<&'static str>; 3];
 pub struct Decision {
     pub op: Votes,
     pub role: Votes,
+    /// The DTG-MA role skill, when the file carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill: Option<RoleVote>,
 }
+
+/// The skill alone decides the quantity from this share on; below it the
+/// heads must say the same.
+const SURE: f32 = 0.95;
+/// From this share of "none of them" on, a question is not answered. Most
+/// conditions already stop at an unexplained word, so this only has to catch
+/// the clear cases; at 0.5 it also refused plain questions.
+const OTHER: f32 = 0.9;
+
 impl Decision {
     fn agreed(&self) -> Option<(&'static str, &'static str)> {
         let agree =
             |v: Votes| v[0].filter(|x| *x != "other" && v[1] == Some(*x) && v[2] == Some(*x));
-        Some((agree(self.op)?, agree(self.role)?))
+        let role = match self.skill {
+            Some(s) if s.p >= SURE => Some(s.role),
+            Some(s) => agree(self.role).filter(|r| *r == s.role),
+            None => agree(self.role),
+        };
+        Some((agree(self.op)?, role?))
+    }
+    /// The skill reads more in the question than the table can answer.
+    fn asks_more(&self) -> bool {
+        self.skill.is_some_and(|s| s.other >= OTHER)
     }
 }
 
 pub struct Field {
     joint: Joint,
+    /// Absent in files made before the word check; they keep the older rules.
+    plain: Option<Plain>,
+    /// Absent in files made before the role skill; the heads decide alone.
+    skill: Option<RoleSkill>,
     center: Vec<f32>,
     op: Pair,
     role: Pair,
 }
 
+/// Word vectors of one schema: RU then EN, entity / a / b / mul.
+type Glossary = [[Vec<Vec<f32>>; 4]; 2];
+
 pub struct Topic<'a> {
     field: &'a Field,
     schema: &'a Schema,
-    labels: [[Vec<Vec<f32>>; 4]; 2],
+    labels: Cow<'a, Glossary>,
 }
 
 impl Field {
@@ -150,12 +183,37 @@ impl Field {
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
+        let plain = match data.get("plain.bin") {
+            None => None,
+            Some(_) => Some(Plain::read(&asset(
+                data,
+                "plain.bin",
+                205352,
+                "7ae3b89033d63dca28391de23671f0e04ff28069676ec1aa949d325c209cc371",
+            )?)?),
+        };
+        let skill = match data.get("role.dtg") {
+            None => None,
+            Some(_) => Some(RoleSkill::read(&asset(
+                data,
+                "role.dtg",
+                field_role::BYTES,
+                "5e155b945859177e538e7569329519438cba3eee604c94f3de15752dcfcf0694",
+            )?)?),
+        };
         Ok(Self {
             joint,
+            plain,
+            skill,
             center,
             op: operations(data)?,
             role: roles(&bundle["roles"])?,
         })
+    }
+
+    /// Whether this file can tell an extra condition from a plain question.
+    pub fn checks_words(&self) -> bool {
+        self.plain.is_some()
     }
 
     pub fn topic<'a>(&'a self, p: &mut Pipeline, schema: &'a Schema) -> Result<Topic<'a>> {
@@ -163,7 +221,7 @@ impl Field {
         Ok(Topic {
             field: self,
             schema,
-            labels: [schema.ru.encode(p)?, schema.en.encode(p)?],
+            labels: Cow::Owned(schema.glossary(p)?),
         })
     }
 }
@@ -171,7 +229,21 @@ impl Field {
 impl Topic<'_> {
     pub fn predict(&self, p: &mut Pipeline, question: &str) -> Result<Decision> {
         let input = packet(p, question)?;
-        self.classify(&input, &decode(&input)?)
+        self.decide(p, question, &input, &decode(&input)?)
+    }
+    /// The heads on the question's words, then the role skill.
+    fn decide(
+        &self,
+        p: &mut Pipeline,
+        question: &str,
+        input: &[u8],
+        words: &[Vec<f32>],
+    ) -> Result<Decision> {
+        let mut vote = self.classify(input, words)?;
+        if let Some(skill) = &self.field.skill {
+            vote.skill = skill.vote(p, self.schema, question)?;
+        }
+        Ok(vote)
     }
     fn classify(&self, input: &[u8], words: &[Vec<f32>]) -> Result<Decision> {
         let f = self.field;
@@ -182,7 +254,35 @@ impl Topic<'_> {
         Ok(Decision {
             op: votes(&f.op, &bytes(op), true)?,
             role: votes(&f.role, &bytes(role), false)?,
+            skill: None,
         })
+    }
+
+    /// Words neither the schema, the confirmed lessons of this topic nor a
+    /// plain question explains. Empty for files without the word bank.
+    fn unexplained(
+        &self,
+        question: &str,
+        rows: &[Vec<f32>],
+        book: Option<&Book>,
+    ) -> Result<Vec<String>> {
+        let Some(plain) = &self.field.plain else {
+            return Ok(Vec::new());
+        };
+        let lessons = book
+            .iter()
+            .flat_map(|b| &b.0)
+            .filter(|m| m.schema == *self.schema)
+            .flat_map(|m| m.words.iter());
+        // Stems drop words of one or two letters ("by"): keep those whole.
+        let known = [&self.schema.ru, &self.schema.en]
+            .into_iter()
+            .flat_map(Labels::fields)
+            .chain(lessons.clone().map(String::as_str))
+            .flat_map(guard::tokens)
+            .chain(lessons.cloned())
+            .collect();
+        plain.unexplained(question, rows, &self.labels, &self.field.center, &known)
     }
 
     /// Derive a candidate only from a successful local action. The confirmation
@@ -194,8 +294,18 @@ impl Topic<'_> {
         csv: &str,
         confirmation: &str,
     ) -> Result<Method> {
-        let vote = self.predict(p, question)?;
+        ensure!(
+            guard::supported(question),
+            "unsupported question; not learned"
+        );
+        let input = packet(p, question)?;
+        let rows = decode(&input)?;
+        let vote = self.decide(p, question, &input, &rows)?;
         let (op, role) = vote.agreed().context("no FCD consensus; not learned")?;
+        ensure!(
+            guard::compatible(question, self.schema, role),
+            "conflicting quantity; not learned"
+        );
         let call = execute(self.schema, op, role, csv)?;
         ensure!(
             format!(
@@ -208,6 +318,8 @@ impl Topic<'_> {
             schema: self.schema.clone(),
             op: op.into(),
             role: role.into(),
+            // The confirmed answer covers these words too ("caught").
+            words: self.unexplained(question, &rows, None)?,
         })
     }
 
@@ -222,13 +334,38 @@ impl Topic<'_> {
         csv: &str,
         book: Option<&Book>,
     ) -> Result<Value> {
-        self.apply(self.predict(p, question)?, csv, book)
+        if !guard::supported(question) {
+            return Ok(block("unsupported_question", None));
+        }
+        let input = packet(p, question)?;
+        let rows = decode(&input)?;
+        let vote = self.decide(p, question, &input, &rows)?;
+        let new = self.unexplained(question, &rows, book)?;
+        self.apply(vote, &new, question, csv, book)
     }
 
-    fn apply(&self, vote: Decision, csv: &str, book: Option<&Book>) -> Result<Value> {
+    fn apply(
+        &self,
+        vote: Decision,
+        new: &[String],
+        question: &str,
+        csv: &str,
+        book: Option<&Book>,
+    ) -> Result<Value> {
+        if book.is_some() && !new.is_empty() {
+            let mut out = block("unexplained_words", Some(vote));
+            out["words"] = json!(new);
+            return Ok(out);
+        }
+        if book.is_some() && vote.asks_more() {
+            return Ok(block("more_than_the_table", Some(vote)));
+        }
         let Some((op, role)) = vote.agreed() else {
             return Ok(block("no_consensus", Some(vote)));
         };
+        if !guard::compatible(question, self.schema, role) {
+            return Ok(block("conflicting_quantity", Some(vote)));
+        }
         if let Some(b) = book
             && !b
                 .0
@@ -238,9 +375,12 @@ impl Topic<'_> {
             return Ok(block("absent_method", Some(vote)));
         }
         let call = execute(self.schema, op, role, csv)?;
-        Ok(
-            json!({"route":if book.is_some(){"field_card"}else{"field_preview"},"decision":vote,"answer":call["result"],"calls":[call],"blocked":false,"finish":"stop"}),
-        )
+        let mut out = json!({"route":if book.is_some(){"field_card"}else{"field_preview"},"decision":vote,"answer":call["result"],"calls":[call],"blocked":false,"finish":"stop"});
+        // A preview shows what a confirmed lesson would accept as plain.
+        if !new.is_empty() {
+            out["new_words"] = json!(new);
+        }
+        Ok(out)
     }
 }
 
@@ -296,6 +436,15 @@ pub struct Method {
     schema: Schema,
     op: String,
     role: String,
+    /// Words of the confirmed lesson that only this topic accepts as plain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    words: Vec<String>,
+}
+
+impl Method {
+    pub fn words(&self) -> &[String] {
+        &self.words
+    }
 }
 
 #[derive(Serialize, Default, PartialEq, Debug)]
@@ -317,6 +466,13 @@ impl Book {
                 && matches!(m.op.as_str(), "sum" | "min" | "max" | "argmin" | "argmax")
                 && matches!(m.role.as_str(), "a" | "b" | "mul"),
             "invalid method or full book"
+        );
+        ensure!(
+            m.words.len() <= 64
+                && m.words.iter().all(|w| w.len() <= 256
+                    && !w.is_empty()
+                    && !w.chars().any(|c| c.is_whitespace() || c.is_control())),
+            "invalid lesson words"
         );
         for c in &self.0 {
             if c.schema.project == m.schema.project && c.schema.topic == m.schema.topic {
@@ -341,6 +497,68 @@ impl Book {
             .context("unknown method")?;
         self.0.remove(i);
         Ok(())
+    }
+
+    /// Local host execution. The caller supplies the active book and its own
+    /// project, never accept a schema or executable from a proposed tool call.
+    pub fn execute_approved(
+        &self,
+        project: &str,
+        topic: &str,
+        op: &str,
+        column: &str,
+        csv: &str,
+    ) -> Result<Value> {
+        let m = self
+            .0
+            .iter()
+            .find(|m| {
+                m.schema.project == project
+                    && m.schema.topic == topic
+                    && m.op == op
+                    && m.role == column
+            })
+            .context("unapproved table method")?;
+        execute(&m.schema, &m.op, &m.role, csv)
+    }
+
+    pub fn has_project(&self, project: &str) -> bool {
+        self.0.iter().any(|m| m.schema.project == project)
+    }
+
+    /// The word vectors of every topic in one project. They depend only on
+    /// the model and the schemas: a long-running host computes them once and
+    /// reopens the index per request with `open`.
+    pub fn encode(&self, p: &mut Pipeline, project: &str) -> Result<Encoded> {
+        let mut names = HashSet::new();
+        let mut topics = Vec::new();
+        for m in &self.0 {
+            if m.schema.project == project && names.insert(&m.schema.topic) {
+                topics.push((m.schema.clone(), m.schema.glossary(p)?));
+            }
+        }
+        Ok(Encoded(topics))
+    }
+
+    /// Reopen an index without running the model. Refuses word vectors that
+    /// belong to another book: every schema must still be an active one.
+    pub fn open<'a>(&'a self, field: &'a Field, words: &'a Encoded) -> Result<Index<'a>> {
+        let topics = words
+            .0
+            .iter()
+            .map(|(schema, labels)| {
+                ensure!(
+                    self.0.iter().any(|m| m.schema == *schema),
+                    "stale topic index"
+                );
+                Ok(Topic {
+                    field,
+                    schema,
+                    labels: Cow::Borrowed(labels),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Index { book: self, topics })
     }
 
     /// Build once per project and verified model. No table or test question
@@ -382,6 +600,9 @@ impl Book {
     }
 }
 
+/// Topic word vectors of one project, see [`Book::encode`].
+pub struct Encoded(Vec<(Schema, Glossary)>);
+
 /// An opt-in, read-only topic search over active methods in ONE project.
 /// Scores are uncalibrated similarities, not probabilities or permissions.
 pub struct Index<'a> {
@@ -407,9 +628,14 @@ fn select(scores: &[(f64, f64)]) -> Option<usize> {
 }
 
 impl Index<'_> {
-    pub fn recall(&self, p: &mut Pipeline, question: &str, csv: &str) -> Result<Value> {
+    /// Decide from the raw question alone, before seeing table values.
+    fn resolve(
+        &self,
+        p: &mut Pipeline,
+        question: &str,
+    ) -> Result<Option<(usize, Decision, Vec<String>)>> {
         if self.topics.is_empty() {
-            return Ok(block("absent_topic", None));
+            return Ok(None);
         }
         let input = packet(p, question)?;
         let words = decode(&input)?;
@@ -418,13 +644,83 @@ impl Index<'_> {
             .iter()
             .map(|t| affinity(&words, &t.labels, &t.field.center))
             .collect::<Result<Vec<_>>>()?;
-        let Some(i) = select(&scores) else {
-            return Ok(block("uncertain_topic", None));
+        let semantic = select(&scores);
+        let i = match guard::entity(question, self.topics.iter().map(|t| t.schema), semantic) {
+            guard::Entity::Unique(i) if scores[i].0 >= 0.30 && scores[i].1 >= 0.30 => i,
+            guard::Entity::Semantic => match semantic {
+                Some(i) => i,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let t = &self.topics[i];
+        Ok(Some((
+            i,
+            t.decide(p, question, &input, &words)?,
+            t.unexplained(question, &words, Some(self.book))?,
+        )))
+    }
+
+    /// Only registered methods can be proposed. This does not execute them.
+    pub fn proposal(&self, p: &mut Pipeline, question: &str) -> Result<Option<Value>> {
+        if !guard::supported(question) {
+            return Ok(None);
+        }
+        let Some((i, vote, new)) = self.resolve(p, question)? else {
+            return Ok(None);
+        };
+        if !new.is_empty() || vote.asks_more() {
+            return Ok(None);
+        }
+        let Some((op, column)) = vote.agreed() else {
+            return Ok(None);
+        };
+        let schema = self.topics[i].schema;
+        if !guard::compatible(question, schema, column) {
+            return Ok(None);
+        }
+        Ok(self
+            .book
+            .0
+            .iter()
+            .any(|m| &m.schema == schema && m.op == op && m.role == column)
+            .then(
+                || json!({"project":schema.project,"topic":schema.topic,"op":op,"column":column}),
+            ))
+    }
+
+    /// The same as `recall` when the caller names the topic.
+    pub fn recall_in(
+        &self,
+        p: &mut Pipeline,
+        topic: &str,
+        question: &str,
+        csv: &str,
+    ) -> Result<Value> {
+        match self.topics.iter().find(|t| t.schema.topic == topic) {
+            Some(t) => t.run(p, question, csv, Some(self.book)),
+            None => Ok(block("absent_topic", None)),
+        }
+    }
+
+    pub fn recall(&self, p: &mut Pipeline, question: &str, csv: &str) -> Result<Value> {
+        if !guard::supported(question) {
+            return Ok(block("unsupported_question", None));
+        }
+        let Some((i, vote, new)) = self.resolve(p, question)? else {
+            return Ok(block(
+                if self.topics.is_empty() {
+                    "absent_topic"
+                } else {
+                    "uncertain_topic"
+                },
+                None,
+            ));
         };
         // Never try a runner-up if the winning topic lacks a method, the
         // question is unsupported or the CSV doesn't match that topic.
         let t = &self.topics[i];
-        let mut result = t.apply(t.classify(&input, &words)?, csv, Some(self.book))?;
+        let mut result = t.apply(vote, &new, question, csv, Some(self.book))?;
         result["inferred_topic"] = json!(t.schema.topic);
         Ok(result)
     }
@@ -455,6 +751,7 @@ mod tests {
             schema: schema(),
             op: "max".into(),
             role: "a".into(),
+            words: vec![],
         }
     }
     #[test]
@@ -466,6 +763,19 @@ mod tests {
         assert_eq!(select(&[(1., 0.8), (0.96, 0.75)]), None);
         assert_eq!(select(&[(1., 0.8), (0.65, 0.9)]), None);
         assert_eq!(select(&[(0.65, 0.62), (1., 0.8)]), Some(1));
+    }
+    #[test]
+    fn host_checks_the_entire_address() {
+        let mut b = Book::default();
+        b.add(method()).unwrap();
+        let run = |proj, topic, op, col| {
+            b.execute_approved(proj, topic, op, col, "id,pews,capacity\nA,17,3")
+        };
+        assert_eq!(run("work", "building", "max", "a").unwrap()["result"], "17");
+        assert!(run("else", "building", "max", "a").is_err());
+        assert!(run("work", "other", "max", "a").is_err());
+        assert!(run("work", "building", "sum", "a").is_err());
+        assert!(run("work", "building", "max", "b").is_err());
     }
     #[test]
     fn changed_columns_and_derived_quantity() {
@@ -528,6 +838,7 @@ mod tests {
         let mut d = Decision {
             op: [Some("max"); 3],
             role: [Some("a"); 3],
+            skill: None,
         };
         assert_eq!(d.agreed(), Some(("max", "a")));
         d.role[2] = Some("b");
@@ -537,5 +848,32 @@ mod tests {
         d.role = [Some("a"); 3];
         d.op[1] = None;
         assert!(d.agreed().is_none());
+    }
+
+    #[test]
+    fn a_sure_skill_decides_and_an_unsure_one_needs_the_heads() {
+        let skill = |role, p, other| Some(RoleVote { role, p, other });
+        let mut d = Decision {
+            op: [Some("max"); 3],
+            role: [Some("a"); 3],
+            skill: skill("mul", 0.99, 0.01),
+        };
+        assert_eq!(d.agreed(), Some(("max", "mul")));
+        assert!(!d.asks_more());
+        d.skill = skill("mul", 0.6, 0.01);
+        assert!(d.agreed().is_none());
+        d.skill = skill("a", 0.6, 0.01);
+        assert_eq!(d.agreed(), Some(("max", "a")));
+        // Heads that do not agree with each other cannot back an unsure skill.
+        d.role[1] = Some("b");
+        assert!(d.agreed().is_none());
+        // The operation still comes from the heads alone.
+        d.skill = skill("a", 0.99, 0.01);
+        d.op[0] = Some("min");
+        assert!(d.agreed().is_none());
+        d.skill = skill("a", 0.99, 0.7);
+        assert!(!d.asks_more());
+        d.skill = skill("a", 0.99, 0.95);
+        assert!(d.asks_more());
     }
 }

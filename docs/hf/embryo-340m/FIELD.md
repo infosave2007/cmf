@@ -69,6 +69,64 @@ Do not put secrets in command lines.
 不会尝试其他卡片。一致判断也可能出错。此功能不提供自由对话、系统命令或文件访问。
 项目范围不是访问权限。撤销仅改变新文件的活动头，不会擦除历史字节。勿在命令行输入机密。
 
+## Лишние условия / Extra conditions / 附加条件
+
+**RU.** Инструмент считает всю таблицу. Вопрос с условием («электрических
+фургонов», «в первых двух магазинах») он выполнить не может, поэтому каждое
+слово вопроса должно быть объяснено: схемой темы, словами подтверждённых
+уроков этой темы или набором обычных слов вопроса, который сравнивается по
+активациям слоя 7. Иначе ответ `unexplained_words` со списком таких слов.
+Незнакомый пересказ тоже отклоняется. Чтобы тема приняла новое слово,
+подтвердите урок с ним: предпросмотр показывает такие слова в `new_words`.
+
+**EN.** The tool always computes over the whole table and cannot apply a
+condition ("electric vans", "in the first two shops"). So every word of the
+question must be explained by the topic's schema, by a confirmed lesson of that
+topic, or by a bank of plain question words compared as layer 7 activations.
+Otherwise the result is `unexplained_words` with those words listed. An unknown
+paraphrase is refused too. To let a topic accept a word, confirm a lesson that
+uses it: the preview lists such words in `new_words`.
+
+**中文。** 该工具总是计算整张表，无法处理附加条件（如“电动货车”“前两家店”）。
+因此问题中的每个词都必须能由主题结构、该主题已确认的课程用词，或普通问句词库
+（按第 7 层激活值比较）来解释；否则返回 `unexplained_words` 并列出这些词。
+陌生的改写同样会被拒绝。若要让主题接受某个词，请确认一条使用该词的课程；
+预览会在 `new_words` 中显示这些词。
+
+The bank is the optional asset `plain.bin`. Files without it keep working but
+do not run this check; `memory install-field` adds it to such a file.
+
+## Какая величина / Which quantity / 哪个量
+
+**RU.** «Сколько рядов», «сколько мест в ряду» и «сколько мест всего» это три
+разные величины. Их различает навык DTG-MA: мягкая маска на нейроны всех
+16 слоёв, по одному числу от 0 до 1 на нейрон, 245 КБ. Веса модели не меняются
+и не копируются. Маска накладывается на время одного вопроса, модель читает
+названия из схемы и вопрос и отвечает одной буквой. Таблицу навык не видит.
+Если он уверен не меньше чем на 95 %, величину выбирает он, иначе с ним должны
+согласиться три прежних голоса. Операцию по-прежнему выбирают только они.
+Когда навык видит, что вопрос о другом, ответ `more_than_the_table`.
+
+**EN.** "How many rows", "how many seats per row" and "how many seats in all"
+ask about three different quantities. The DTG-MA skill tells them apart: a soft
+mask over the neurons of all 16 layers, one number between 0 and 1 per neuron,
+245 KB. The weights are neither changed nor copied. The mask is on for one
+question only; the model reads the schema's labels and the question and answers
+with one letter. The skill never sees the table. At 95 % confidence or more it
+picks the quantity; below that the three earlier votes must agree with it. The
+operation is still picked by those votes alone. When the skill reads a question
+about something else, the result is `more_than_the_table`.
+
+**中文。** “多少排”“每排多少座”“总共多少座”是三个不同的量。DTG-MA 技能负责区分它们：
+它是覆盖全部 16 层神经元的软掩码，每个神经元一个 0 到 1 之间的数，共 245 KB。
+模型权重既不改变也不复制。掩码只在处理一个问题时生效；模型读取主题结构中的名称和
+问题，用一个字母作答。该技能看不到表格。置信度达到 95 % 时由它决定量，否则原有的
+三个投票必须与它一致。运算仍只由这三个投票决定。若技能判断问题问的是别的内容，
+则返回 `more_than_the_table`。
+
+The skill is the optional asset `role.dtg`. Without it the three votes pick the
+quantity alone, as before; `memory install-field` adds it.
+
 ## Формат / Contract / 格式
 
 - CSV: `id`, `a` (group count), `b` (per group), any order. Use the two
@@ -78,8 +136,10 @@ Do not put secrets in command lines.
   integer values from 0 to 1,000,000. Maximum 128 methods.
 - `sum|min|max|argmin|argmax` × `a|b|mul`. Tied extrema return all matching
   IDs in row order for `argmin` and `argmax`. Only the built-in table tool.
-- Base layer 7 → word packets → R61 margins → R95 operation + R96 quantity.
-  Both seeds must agree on both axes. Topic search compares centered,
+- Base layer 7 → word packets → R61 margins → R95 operation + R96 quantity;
+  the `role.dtg` mask, when present, reads the quantity from the whole model.
+  Both seeds must agree on the operation, and on the quantity too when the mask
+  is absent or unsure. Topic search compares centered,
   normalized word activations against the RU/EN fields of active methods.
   Its heuristic thresholds are not probabilities. Use only trusted CMFs.
 - `cortiq selftest` verifies assets, fixed replay and original live probes.
@@ -92,5 +152,7 @@ Do not put secrets in command lines.
   for inferred-topic, read-only recall. Neither mode accepts reference answers.
 - Authoring only: `cortiq memory install-field ONE.cmf --data ASSETS --out field.cmf`
   requires `center.bin`, `contract17-0.fcd`, `contract18-0.fcd`,
-  `contrast17.fcd`, `contrast18.fcd`. Their digests are pinned in the engine.
+  `contrast17.fcd`, `contrast18.fcd`, `plain.bin`, `role.dtg`. On a file that lacks
+  only `plain.bin` or `role.dtg` it reads and adds just those. Their digests are
+  pinned in the engine.
   This is not a claim that the additional assets are included in the public ONE.
