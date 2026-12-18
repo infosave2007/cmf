@@ -93,6 +93,40 @@ int32_t cortiq_chat_messages(void *handle, const char *messages_json,
  * routed. Valid until the next JSON getter on this thread. */
 const char *cortiq_last_route(void *handle);
 
+/* The memory a file carries: approved cards, tables it was taught to read, and
+ * new lessons. Without further calls cortiq_chat and cortiq_chat_messages
+ * answer a person's message from a card when it is exactly one of the card's
+ * questions; after {"do":"project","name":"..."} also a pasted table (a header
+ * "id,a,b" and its rows) of a topic of that project. Such an answer comes
+ * through cb as one piece, the call returns 0 and cortiq_last_route gives
+ *   {"target":"portable_card"|"field_card"|"field_blocked","generated":false,
+ *    "table":{...}}
+ * where "table" (tables only) has "answer", "blocked", "reason", and for
+ * unknown words "words" and "reading": what to show when offering a lesson.
+ *
+ * One call is one JSON object, "do" names it:
+ *   {"do":"info"}         project, projects, tables, methods, cards, tools, system
+ *   {"do":"project","name":"home"}    answer the tables of this project; null = none.
+ *                         A new name is allowed: its first lesson opens it.
+ *   {"do":"ask","question":"...","table":"id,a,b\n...","topic":"halls"}   topic optional
+ *   {"do":"preview","schema":{...},"question":"...","table":"..."}
+ *                         how it would be read; "confirm" is what learn expects
+ *   {"do":"learn","schema":{...},"question":"...","table":"...","confirm":"max:b:21"}
+ *                         only after the person agreed with the answer of preview
+ *   {"do":"revoke","project":"home","topic":"halls","op":"max","column":"b"}
+ *   {"do":"remember","keys":["Wi-Fi"],"answer":"On the shelf"}
+ *   {"do":"forget","key":"Wi-Fi"}
+ *   {"do":"save"}         write the memory into the open file ("path": a copy of it)
+ * schema: {"project":"home","topic":"halls","a":"rows","b":"seats",
+ *   "en":{"entity":"hall","a":"rows","b":"seats in one row","mul":"seats"},
+ *   "ru":{"entity":"зал","a":"ряды","b":"места в одном ряду","mul":"места"}}
+ *
+ * Changes count at once and are lost on cortiq_free unless saved. A save does
+ * not move the tensors; cut short, it leaves the earlier memory.
+ * Returns the reply as JSON, valid until the next JSON getter on this thread,
+ * or NULL with cortiq_last_error. */
+const char *cortiq_memory(void *handle, const char *request_json);
+
 /* Partial sampler options as JSON — absent keys keep their current
  * values; applies to every later generate on this handle. Keys:
  * temperature, top_p, top_k, repetition_penalty, min_p, seed,

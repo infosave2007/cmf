@@ -18,6 +18,7 @@ const MEM = {
   sum: ["Sum", "Сумма", "求和"], min: ["Smallest", "Наименьшее", "最小"], max: ["Largest", "Наибольшее", "最大"],
   argmin: ["Which has the least", "Где меньше всего", "哪一行最少"], argmax: ["Which has the most", "Где больше всего", "哪一行最多"],
   unexplained_words: ["These words are new to this topic, and the table cannot apply them as a condition:", "Эти слова теме незнакомы, а условие по ним таблица применить не может:", "该主题不认识这些词，表格也无法据此筛选："],
+  unnamed_quantity: ["The question does not say what to count. This table has:", "В вопросе не сказано, что считать. В этой таблице есть:", "问题没有说明要数什么。这张表包含："],
   more_than_the_table: ["The question is about something these columns do not hold.", "Вопрос о том, чего в этих колонках нет.", "问题涉及这些列中没有的内容。"],
   no_consensus: ["The model is not sure which operation or column you mean. Try other words.", "Модель не уверена, какую операцию или колонку вы имеете в виду. Спросите другими словами.", "模型不确定你指的是哪种运算或哪一列，请换种说法。"],
   conflicting_quantity: ["The wording points to another column than the one the model picked. Name it as in the column headings.", "Слова вопроса указывают не на ту колонку, которую выбрала модель. Назовите её так же, как в заголовке.", "问题的措辞指向另一列，与模型所选的列不符。请使用列标题中的名称。"],
@@ -121,10 +122,16 @@ function offer(host, r) {
   host.append(b);
 }
 
+// Why a question got no answer, with the words or the columns it is about.
+function why(r) {
+  const list = r.reason === "unnamed_quantity" ? r.columns : r.words;
+  return M(r.reason) + (list.length ? " " + list.join(", ") : "");
+}
+
 function reply(host, r, heads, ms, asked) {
   if (asked) host.append(el("p", "asked", "“" + asked + "”"));
   if (r.blocked) {
-    host.append(el("b", "fail-tag", M("refused")), el("p", "why", M(r.reason) + (r.words.length ? " " + r.words.join(", ") : "")));
+    host.append(el("b", "fail-tag", M("refused")), el("p", "why", why(r)));
     return;
   }
   host.append(el("small", "", M("answer")), el("strong", "big", shown(r)));
@@ -240,7 +247,7 @@ function drawTeach() {
   out.replaceChildren();
   if (T.error) out.append(el("p", "chat-error", T.error));
   if (T.preview) {
-    if (T.preview.blocked) out.append(el("b", "miss", M("refused")), el("p", "", M(T.preview.reason) + (T.preview.words.length ? " " + T.preview.words.join(", ") : "")));
+    if (T.preview.blocked) out.append(el("b", "miss", M("refused")), el("p", "", why(T.preview)));
     else out.append(el("small", "muted", M("understood")), el("strong", "", M(T.preview.op) + " · " + heads[{a: 1, b: 2, mul: 3}[T.preview.column]] + " = " + shown(T.preview)));
   }
   mark($("teachTable"), T.preview);

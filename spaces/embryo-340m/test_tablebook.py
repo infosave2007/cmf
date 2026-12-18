@@ -36,6 +36,9 @@ class Tablebook(unittest.TestCase):
         refused = tablebook.slim({"blocked": True, "reason": "unexplained_words", "words": ["kids"],
                                   "reading": {"op": "argmax", "column": "mul"}, "calls": []})
         self.assertEqual((refused["answer"], refused["words"], refused["reading"]["op"]), (None, ["kids"], "argmax"))
+        unnamed = tablebook.slim({"blocked": True, "reason": "unnamed_quantity", "words": ["largest"],
+                                  "columns": ["classes", "pupils per class", "pupils"], "calls": []})
+        self.assertEqual((unnamed["columns"][0], refused["columns"]), ("classes", []))
 
     def test_failed_lesson_leaves_no_file(self):
         with tempfile.TemporaryDirectory() as d:

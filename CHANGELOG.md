@@ -9,7 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.9.52] — 2026-12-18
 
+### Added
+- The one-file memory behind the C ABI: `cortiq_chat` and `cortiq_chat_messages` answer from the file's cards and from
+  the tables of an open project, and `cortiq_memory` lists, teaches, revokes and saves them, so that a phone app can use
+  the file as `cortiq serve` does ([guide](crates/cortiq-ffi/README.md#memory)). The same calls for Rust:
+  `cortiq_engine::chat_memory::ChatMemory`.
+- The quantity skill runs on F16 weights too: a mapped F16 matrix takes one factor per column for the length of a question.
+
+### Changed
+- Embryo on Metal, Vulkan and CUDA keeps one copy of its weights per card, whatever the number of slots and probes, reads
+  it straight from the mapped file and frees it with the last pipeline. Each pipeline had its own copy on the host and on
+  the card, and it stayed there after `cortiq_free`. `cortiq serve` on an M4 after a chat and a tool request: 3.3 → 1.3 GB
+  with the Q8 file, 5.8 → 1.9 GB with F16, the same answers.
+
 ### Fixed
+- Table memory answered questions about properties the table does not hold: "Which hotel has the cheapest rooms?" returned
+  the hotel with the fewest. A superlative or comparative of a property, the size of the counted things ("the largest
+  apples") and a look-alike of a column ("pears" for "apples") are now refused as `unexplained_words`. A question that does
+  not say what to count ("Which school is the largest?") gets the new `unnamed_quantity` with the table's columns.
 - Table memory: a preview, a lesson and an answer now read the question through one check. `cortiq memory learn` stored a
   question with a condition the table cannot apply ("... if it rains"), and that very question was then refused.
 - A confirmed lesson for a method the topic already has adds its new words to it, and the earlier words stay. Before, the

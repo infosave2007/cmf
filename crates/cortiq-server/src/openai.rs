@@ -2237,7 +2237,7 @@ async fn chat_completions(
     }
 
     if prep.lookup_mode == LookupMode::Answer
-        && let Some(memory) = state.routing.as_ref().and_then(|r| r.portable.as_ref())
+        && let Some(memory) = state.routing.as_ref().and_then(|r| r.cards())
         && let Some(answer) = portable_reply(memory, &req)
     {
         let kind = match answer {

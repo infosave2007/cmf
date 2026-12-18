@@ -297,15 +297,11 @@ impl Topic<'_> {
     }
 
     /// Words neither the schema, the confirmed lessons of this topic nor a
-    /// plain question explains. Empty for files without the word bank.
-    fn unexplained(
-        &self,
-        question: &str,
-        rows: &[Vec<f32>],
-        book: Option<&Book>,
-    ) -> Result<Vec<String>> {
+    /// plain question explains, and whether only the counted column is missing.
+    /// Empty for files without the word bank.
+    fn unexplained(&self, question: &str, rows: &[Vec<f32>], book: Option<&Book>) -> Result<New> {
         let Some(plain) = &self.field.plain else {
-            return Ok(Vec::new());
+            return Ok(New::default());
         };
         let lessons = book
             .iter()
@@ -313,14 +309,35 @@ impl Topic<'_> {
             .filter(|m| m.schema == *self.schema)
             .flat_map(|m| m.words.iter());
         // Stems drop words of one or two letters ("by"): keep those whole.
-        let known = [&self.schema.ru, &self.schema.en]
+        let known: HashSet<String> = [&self.schema.ru, &self.schema.en]
             .into_iter()
             .flat_map(Labels::fields)
             .chain(lessons.clone().map(String::as_str))
             .flat_map(guard::tokens)
-            .chain(lessons.cloned())
+            .chain(lessons.clone().cloned())
             .collect();
-        plain.unexplained(question, rows, &self.labels, &self.field.center, &known)
+        let whole = guard::whole(self.schema);
+        let (mut words, column) = plain.unexplained(
+            question,
+            rows,
+            &self.labels,
+            &self.field.center,
+            &known,
+            &whole,
+        )?;
+        for w in guard::sizes(question, self.schema) {
+            let taught = known.contains(&w) || guard::tokens(&w).iter().all(|s| known.contains(s));
+            if !taught && !words.contains(&w) {
+                words.push(w);
+            }
+        }
+        let taught = lessons.map(String::as_str).collect();
+        let unnamed =
+            words.is_empty() && !column && !guard::names_column(question, self.schema, &taught);
+        if unnamed {
+            words.extend(guard::pivot(question));
+        }
+        Ok(New { words, unnamed })
     }
 
     /// Derive a candidate only from a successful local action. The confirmation
@@ -354,7 +371,7 @@ impl Topic<'_> {
             op: op.into(),
             role: role.into(),
             // The confirmed answer covers these words too ("caught").
-            words: self.unexplained(question, &rows, None)?,
+            words: self.unexplained(question, &rows, None)?.words,
         })
     }
 
@@ -382,17 +399,31 @@ impl Topic<'_> {
     fn apply(
         &self,
         vote: Decision,
-        new: &[String],
+        new: &New,
         question: &str,
         csv: &str,
         book: Option<&Book>,
     ) -> Result<Value> {
         let reading = self.reading(&vote, question);
-        if book.is_some() && !new.is_empty() {
+        if book.is_some() && !new.words.is_empty() {
             // Nothing is computed. A client can show how the question was read
             // and let the user confirm a lesson with these words.
-            let mut out = block("unexplained_words", Some(vote));
-            out["words"] = json!(new);
+            let mut out = if new.unnamed {
+                let mut out = block("unnamed_quantity", Some(vote));
+                let russian = question
+                    .chars()
+                    .any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё'));
+                let l = if russian {
+                    &self.schema.ru
+                } else {
+                    &self.schema.en
+                };
+                out["columns"] = json!([l.a, l.b, l.mul]);
+                out
+            } else {
+                block("unexplained_words", Some(vote))
+            };
+            out["words"] = json!(new.words);
             if let Ok((op, column)) = reading {
                 out["reading"] = json!({"op": op, "column": column});
             }
@@ -413,11 +444,19 @@ impl Topic<'_> {
         let call = execute(self.schema, op, role, csv)?;
         let mut out = json!({"route":if book.is_some(){"field_card"}else{"field_preview"},"decision":vote,"answer":call["result"],"calls":[call],"blocked":false,"finish":"stop"});
         // A preview shows what a confirmed lesson would accept as plain.
-        if !new.is_empty() {
-            out["new_words"] = json!(new);
+        if !new.words.is_empty() {
+            out["new_words"] = json!(new.words);
         }
         Ok(out)
     }
+}
+
+/// What a question holds that the topic cannot account for.
+#[derive(Default)]
+struct New {
+    words: Vec<String>,
+    /// No word names a counted column: `words` is the one a lesson would teach.
+    unnamed: bool,
 }
 
 fn block(reason: &str, vote: Option<Decision>) -> Value {
@@ -596,6 +635,16 @@ impl Book {
         !with_columns(schemas.filter(|s| s.project == project), csv).is_empty()
     }
 
+    /// Every project with a lesson, each once.
+    pub fn projects(&self) -> Vec<&str> {
+        let mut seen = HashSet::new();
+        self.0
+            .iter()
+            .map(|m| m.schema.project.as_str())
+            .filter(|p| seen.insert(*p))
+            .collect()
+    }
+
     /// The topics of one project, each once.
     fn topics(&self, project: &str) -> Vec<&Schema> {
         let mut names = HashSet::new();
@@ -621,7 +670,8 @@ impl Book {
         })
     }
 
-    fn current(&self, words: &Encoded) -> bool {
+    /// Do these word vectors still cover the topics of their project?
+    pub(crate) fn current(&self, words: &Encoded) -> bool {
         let encoded = words.topics.iter().map(|(schema, _)| schema);
         self.topics(&words.project).into_iter().eq(encoded)
     }
@@ -686,6 +736,16 @@ pub struct Encoded {
     topics: Vec<(Schema, Glossary)>,
 }
 
+impl Encoded {
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+    /// How many topics the project has.
+    pub fn topics(&self) -> usize {
+        self.topics.len()
+    }
+}
+
 /// An opt-in, read-only topic search over active methods in ONE project.
 /// Scores are uncalibrated similarities, not probabilities or permissions.
 pub struct Index<'a> {
@@ -737,7 +797,7 @@ impl Index<'_> {
         p: &mut Pipeline,
         question: &str,
         csv: Option<&str>,
-    ) -> Result<Option<(usize, Decision, Vec<String>)>> {
+    ) -> Result<Option<(usize, Decision, New)>> {
         if self.topics.is_empty() {
             return Ok(None);
         }
@@ -789,7 +849,7 @@ impl Index<'_> {
             return Ok(None);
         };
         let t = &self.topics[i];
-        let (Ok((op, column)), true) = (t.reading(&vote, question), new.is_empty()) else {
+        let (Ok((op, column)), true) = (t.reading(&vote, question), new.words.is_empty()) else {
             return Ok(None);
         };
         let schema = t.schema;

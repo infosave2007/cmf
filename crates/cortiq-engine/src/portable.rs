@@ -1,12 +1,79 @@
 //! Data-only portable cards in a CMF header. No code, paths, regex or implicit
 //! side effects. Exact matches only: no guessing from substrings or history.
-use anyhow::{Result, ensure};
-use cortiq_core::CmfHeader;
+use anyhow::{Context, Result, ensure};
+use cortiq_core::{CmfHeader, CmfModel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 
 pub const KEY: &str = "cortiq_portable_v1";
+
+/// The memory of a file as it is stored, when it has one.
+pub fn bundle(model: &CmfModel) -> Option<&Value> {
+    model.header.provenance.as_ref()?.get(KEY)
+}
+
+/// Put a memory into the file at `path`, in place. The tensors do not move: the
+/// new header is written whole behind them and the file is pointed to it last,
+/// so a save that is cut short leaves the earlier memory. A pipeline that has
+/// the file open goes on working, except on Windows, where a mapped file cannot
+/// be shortened: store into a copy there.
+pub fn store(path: &Path, next: &Value) -> Result<()> {
+    let old = bundle(&CmfModel::open(path)?)
+        .is_some()
+        .then(|| header_at(path))
+        .transpose()?;
+    CmfModel::update_header_append(path, |h| {
+        h.provenance.get_or_insert_with(|| json!({}))[KEY] = next.clone();
+    })?;
+    one_header(path)?;
+    if let Some(old) = old {
+        blank_old_header(path, old)?;
+    }
+    ensure!(
+        bundle(&CmfModel::open(path)?) == Some(next),
+        "memory readback failed"
+    );
+    Ok(())
+}
+
+/// Where the current header stands: offset and length.
+fn header_at(path: &Path) -> Result<(u64, u64)> {
+    let mut envelope = [0; 0x20];
+    File::open(path)?.read_exact(&mut envelope)?;
+    let word = |at: usize| u64::from_le_bytes(envelope[at..at + 8].try_into().unwrap());
+    Ok((word(0x10), word(0x18)))
+}
+
+/// A header in front of the tensors is not cut off by [`one_header`]. Blank it
+/// when it held a memory, or what an edit removed would stay readable there.
+fn blank_old_header(path: &Path, (at, len): (u64, u64)) -> Result<()> {
+    if at < header_at(path)?.0 {
+        let mut file = File::options().write(true).open(path)?;
+        file.seek(SeekFrom::Start(at))?;
+        std::io::copy(&mut std::io::repeat(b' ').take(len), &mut file)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Leave the current header alone at the end of the file: the file does not
+/// grow with every edit, and no earlier appended header stays readable in it.
+fn one_header(path: &Path) -> Result<()> {
+    let (before, after) = CmfModel::trim_header_tail(path)?;
+    if before == after {
+        // Too little room in front of the header to move it there in place;
+        // after one more copy of the same header there is enough.
+        CmfModel::update_header_append(path, |_| {})?;
+        CmfModel::trim_header_tail(path)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +132,8 @@ impl Memory {
         let Some(data) = header.provenance.as_ref().and_then(|v| v.get(KEY)) else {
             return Ok(None);
         };
-        let memory: Self = Self::deserialize(&data["memory"])?;
+        let memory = data.get("memory").context("an incomplete memory")?;
+        let memory = Self::deserialize(memory)?;
         memory.validate()?;
         Ok(Some(memory))
     }
@@ -123,14 +191,18 @@ impl Memory {
     }
 
     pub fn answer(&self, text: &str) -> Option<&str> {
+        Some(&self.cards[self.position(text)?].text)
+    }
+
+    /// The card that answers `text`.
+    pub(crate) fn position(&self, text: &str) -> Option<usize> {
         if text.len() > 300 {
             return None;
         }
         let q = key(text);
         self.cards
             .iter()
-            .find(|c| c.keys.iter().any(|k| key(k) == q))
-            .map(|c| c.text.as_str())
+            .position(|c| c.keys.iter().any(|k| key(k) == q))
     }
 
     /// Propose, never execute. The caller must also check the client's schema.

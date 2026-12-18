@@ -79,6 +79,7 @@ def slim(result):
     args = call.get("arguments") or {}
     out = {"blocked": bool(result.get("blocked")), "answer": result.get("answer"), "reason": result.get("reason"),
            "words": result.get("words") or [], "new_words": result.get("new_words") or [],
+           "columns": result.get("columns") or [],
            "reading": result.get("reading"),
            "op": args.get("op"), "column": args.get("column"), "topic": result.get("inferred_topic")}
     skill = (result.get("decision") or {}).get("skill")

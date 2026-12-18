@@ -2,6 +2,7 @@
 //! not an alternate op/column classifier. A method must still pass FCD,
 //! project scoping, schema and tool checks. Not a security boundary.
 use crate::field::{Labels, Schema};
+use std::collections::HashSet;
 
 fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
@@ -118,21 +119,180 @@ fn superlative(word: &str) -> bool {
     ) || ["наибол", "наимен", "максим", "миним"]
         .iter()
         .any(|stem| word.starts_with(stem))
-        || word.strip_prefix("сам").is_some_and(|e| {
-            matches!(
-                e,
-                "ый" | "ая"
-                    | "ое"
-                    | "ые"
-                    | "ого"
-                    | "ой"
-                    | "ому"
-                    | "ом"
-                    | "ую"
-                    | "ых"
-                    | "ым"
-            )
+        || samyj(word)
+}
+
+/// "Самый" and its forms: the adjective comes next.
+fn samyj(word: &str) -> bool {
+    word.strip_prefix("сам").is_some_and(|e| {
+        matches!(
+            e,
+            "ый" | "ая" | "ое" | "ые" | "ого" | "ой" | "ому" | "ом" | "ую" | "ых" | "ым"
+        )
+    })
+}
+
+/// A degree of a property: "oldest", "better", "старейший", "лучше". The word
+/// bank takes it for a plain word, since layer 7 puts it beside "largest". The
+/// superlatives of number are a closed class, so any other one asks for what
+/// no column holds, unless the schema or a lesson names it.
+pub(crate) fn property(word: &str) -> bool {
+    (word.ends_with("est")
+        || ["worst", "better", "worse"].contains(&word)
+        || ["ейш", "айш"].iter().any(|s| word.contains(s))
+        || ["лучш", "худш", "хуже"].iter().any(|s| word.starts_with(s)))
+        && !superlative(word)
+        && !word.starts_with("крупнейш")
+}
+
+/// "By number of pupils", "по числу учеников": the question says what decides,
+/// so a property word before it ("the fullest") adds no condition.
+pub(crate) fn criterion(q: &str) -> bool {
+    let terms = words(q);
+    let terms: Vec<_> = terms.iter().filter(|w| *w != "the").collect();
+    terms.windows(3).any(|w| {
+        w[0] == "by" && matches!(w[1].as_str(), "number" | "count" | "amount") && w[2] == "of"
+    }) || terms
+        .windows(2)
+        .any(|w| w[0] == "по" && matches!(w[1].as_str(), "числу" | "количеству"))
+}
+
+/// What the columns count: the words of each label before its preposition, so
+/// "rowers in the club" counts rowers and the club stays the row's own word.
+fn counted(schema: &Schema) -> HashSet<String> {
+    let place = |w: &String| {
+        matches!(
+            w.as_str(),
+            "in" | "on"
+                | "at"
+                | "per"
+                | "for"
+                | "from"
+                | "by"
+                | "to"
+                | "with"
+                | "inside"
+                | "в"
+                | "во"
+                | "на"
+                | "за"
+                | "по"
+                | "у"
+                | "из"
+                | "от"
+                | "для"
+                | "к"
+                | "с"
+        )
+    };
+    let article = |w: &String| matches!(w.as_str(), "the" | "all" | "of" | "and" | "each" | "и");
+    [&schema.ru, &schema.en]
+        .into_iter()
+        .flat_map(|l| [&l.a, &l.b, &l.mul])
+        .flat_map(|label| words(label).into_iter().take_while(|w| !place(w)))
+        .filter(|w| !article(w))
+        .collect()
+}
+
+/// Stems of the entity's name.
+pub(crate) fn whole(schema: &Schema) -> HashSet<String> {
+    let names = [&schema.ru, &schema.en];
+    names.iter().flat_map(|l| tokens(&l.entity)).collect()
+}
+
+/// The words of `text` with every full name of the entity blanked: "яхт" of
+/// "в самом большом яхт-клубе" names the club, not the yachts.
+fn beside(text: &str, schema: &Schema) -> Vec<String> {
+    let mut terms = words(text);
+    for label in [&schema.ru, &schema.en] {
+        let name: Vec<_> = words(&label.entity).iter().map(|w| root(w)).collect();
+        let n = name.len().max(1);
+        for i in 0..(terms.len() + 1).saturating_sub(n) {
+            if terms[i..i + n]
+                .iter()
+                .map(|w| root(w))
+                .eq(name.iter().cloned())
+            {
+                terms[i..i + n].fill(String::new());
+            }
+        }
+    }
+    terms
+}
+
+/// Adjectives on a counted thing: "the largest rooms", "cheaper apples" and
+/// "самые крупные яблоки" ask how each one is, the table holds how many there are.
+pub(crate) fn sizes(q: &str, schema: &Schema) -> Vec<String> {
+    let exact = counted(schema);
+    let stems = exact.iter().map(|w| root(w)).collect();
+    // A comma parts the two: "самый тонкий, страниц меньше всего".
+    q.split([',', '.', ':', '(', ')', '—'])
+        .flat_map(|clause| sized(&beside(clause, schema), &exact, &stems))
+        .collect()
+}
+
+fn sized(terms: &[String], exact: &HashSet<String>, stems: &HashSet<String>) -> Vec<String> {
+    let at = |i: usize| terms.get(i).map_or("", String::as_str);
+    let unit = |i: usize| stems.contains(&root(at(i)));
+    let count = |w: &str| {
+        matches!(
+            w,
+            "count" | "counts" | "number" | "total" | "amount" | "figure"
+        )
+    };
+    let other = |w: &str| {
+        matches!(
+            w,
+            "fewer"
+                | "number"
+                | "other"
+                | "another"
+                | "per"
+                | "over"
+                | "under"
+                | "after"
+                | "either"
+                | "together"
+                | "ever"
+                | "whether"
+        )
+    };
+    let degree = |w: &str| {
+        matches!(
+            w,
+            "largest" | "biggest" | "greatest" | "highest" | "smallest" | "lowest"
+        ) || w.is_ascii() && w.ends_with("er") && !other(w)
+    };
+    let sup = |w: &str| {
+        let stems = ["наибольш", "наименьш", "крупнейш"];
+        stems.iter().any(|s| w.starts_with(s))
+    };
+    (0..terms.len())
+        .filter_map(|i| match at(i) {
+            w if degree(w) && exact.contains(at(i + 1)) && !count(at(i + 2)) => Some(w),
+            w if samyj(w) && unit(i + 2) => Some(at(i + 1)),
+            w if sup(w) && unit(i + 1) => Some(w),
+            _ => None,
         })
+        .map(String::from)
+        .collect()
+}
+
+/// Whether the question names a counted column, or a word a lesson taught.
+pub(crate) fn names_column(q: &str, schema: &Schema, taught: &HashSet<&str>) -> bool {
+    let stems: HashSet<_> = counted(schema).iter().map(|w| root(w)).collect();
+    beside(q, schema).iter().any(|w| stems.contains(&root(w)))
+        || words(q).iter().any(|w| taught.contains(w.as_str()))
+}
+
+/// The word a lesson has to teach when the question names no column: "Which
+/// school is the largest?" — the largest by what?
+pub(crate) fn pivot(q: &str) -> Option<String> {
+    let terms = words(q);
+    let i = terms.iter().position(|w| superlative(w));
+    i.and_then(|i| terms.get(if samyj(&terms[i]) { i + 1 } else { i }))
+        .or(terms.last())
+        .cloned()
 }
 
 pub(crate) fn conditional(q: &str) -> bool {
@@ -265,6 +425,21 @@ fn root(s: &str) -> String {
         }
     }
     s.to_owned()
+}
+
+/// Two stems of one word which the suffixes alone do not join: "яиц" and
+/// "яйца", "посылок" and "посылки" with its fleeting vowel.
+pub(crate) fn kin(a: &str, b: &str) -> bool {
+    let full = |s: &str| s.replace('й', "и");
+    let short = |s: &str| {
+        let mut s: Vec<_> = full(s).chars().collect();
+        let at = s.len().wrapping_sub(2);
+        if matches!(s.get(at), Some('о' | 'е')) {
+            s.remove(at);
+        }
+        s.into_iter().collect::<String>()
+    };
+    full(a) == full(b) || short(a) == full(b) || full(a) == short(b)
 }
 
 pub(crate) fn tokens(s: &str) -> Vec<String> {
@@ -448,6 +623,105 @@ mod tests {
         let total = "Сколько плодов в самом крупном зимнем саду?";
         assert!(compatible(total, &s, "max", "mul") && !compatible(total, &s, "sum", "mul"));
         assert!(compatible("Сколько всего плодов?", &s, "sum", "mul"));
+        for w in [
+            "oldest",
+            "cheapest",
+            "best",
+            "worst",
+            "better",
+            "fullest",
+            "лучше",
+            "старейшая",
+            "высочайшие",
+        ] {
+            assert!(property(w), "{w}");
+        }
+        for w in [
+            "most",
+            "least",
+            "fewest",
+            "largest",
+            "lowest",
+            "fewer",
+            "trees",
+            "самые",
+            "крупнейшая",
+        ] {
+            assert!(!property(w), "{w}");
+        }
+        for (q, word) in [
+            ("Which winter garden has the largest fruits?", "largest"),
+            ("Which winter garden has the smallest trees?", "smallest"),
+            ("Which winter garden has cheaper fruits?", "cheaper"),
+            ("В каком зимнем саду самые крупные плоды?", "крупные"),
+            ("В каком зимнем саду наибольшие деревья?", "наибольшие"),
+        ] {
+            assert_eq!(sizes(q, &s), [word], "{q}");
+        }
+        for q in [
+            "Which winter garden has the largest number of fruits?",
+            "Which winter garden has the largest fruits total?",
+            "Which winter garden has fewer trees?",
+            "Какой зимний сад самый тенистый, деревьев больше всего?",
+            "Which is the largest winter garden by fruits?",
+            "В каком зимнем саду самое большое число плодов?",
+            "Какой зимний сад самый большой по числу деревьев?",
+        ] {
+            assert!(
+                sizes(q, &s).is_empty() && names_column(q, &s, &HashSet::new()),
+                "{q}"
+            );
+        }
+        assert!(criterion(
+            "Which garden is the fullest by the number of trees?"
+        ));
+        assert!(criterion("Какой сад богаче по числу деревьев?"));
+        assert!(!criterion("Which garden is the fullest?"));
+        for (a, b) in [("яиц", "яйца"), ("посылок", "посылки"), ("лодок", "лодки")]
+        {
+            assert!(kin(&root(a), &root(b)) && root(a) != root(b), "{a} {b}");
+        }
+        assert!(!kin("pear", "apple") && !kin("груш", "груз"));
+        let mut club = garden();
+        club.ru.entity = "яхт-клуб".into();
+        club.ru.mul = "яхты".into();
+        let none = HashSet::new();
+        assert!(names_column(
+            "Сколько яхт в самом большом яхт-клубе?",
+            &club,
+            &none
+        ));
+        assert!(!names_column("Какой яхт-клуб самый большой?", &club, &none));
+        // "Bikes" are counted and name the rental; "fleet" only places them.
+        club.en.entity = "bike rental".into();
+        club.en.mul = "bikes in the fleet".into();
+        assert!(names_column(
+            "Which bike rental has the most bikes?",
+            &club,
+            &none
+        ));
+        assert!(!names_column(
+            "Which bike rental has the largest fleet?",
+            &club,
+            &none
+        ));
+        assert!(!names_column(
+            "Which of the bike rentals is the largest?",
+            &club,
+            &none
+        ));
+        let big = "Which bike rental has the biggest bikes in the fleet?";
+        assert_eq!(sizes(big, &club), ["biggest"]);
+        assert!(sizes("Which is the biggest bike rental by bikes?", &club).is_empty());
+        for (q, word) in [
+            ("Which winter garden is the largest?", "largest"),
+            ("Какой зимний сад самый большой?", "большой"),
+            ("How many in total?", "total"),
+        ] {
+            assert!(!names_column(q, &s, &HashSet::new()), "{q}");
+            assert_eq!(pivot(q).unwrap(), word);
+            assert!(names_column(q, &s, &HashSet::from([word])), "{q}");
+        }
         for q in [
             "Total for plots under ten acres",
             "Highest output over 50 hectares",

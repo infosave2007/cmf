@@ -124,6 +124,12 @@ was made from still has it. Do not put secrets in command lines.
 оно не сужает таблицу: после урока «старых лоз» тема посчитает все лозы, а не только старые. Вопрос, который сам был бы
 отклонён, уроком не станет: предпросмотр, урок и ответ проходят одну проверку.
 
+Колонки хранят только количества. Вопрос о свойстве («самые дешёвые номера»,
+«какой сад старше») или о размере самих предметов («самые крупные яблоки»)
+отклоняется так же, `unexplained_words`. Если вопрос не говорит, что считать
+(«какая школа самая большая?»), ответ `unnamed_quantity` и список колонок в
+`columns`. Урок с таким вопросом закрепит за темой ваше понимание этого слова.
+
 **EN.** The tool always computes over the whole table and cannot apply a
 condition ("electric vans", "in the first two shops"). So every word of the
 question must be explained by the topic's schema, by a confirmed lesson of that
@@ -138,6 +144,13 @@ such a lesson adds its new words and the earlier ones stay. Confirm a word only 
 does not narrow the table: after a lesson with "old vines" the topic counts all vines, not only the old ones. A question that would
 be refused cannot be taught: preview, lesson and answer share one check.
 
+The columns hold counts only. A question about a property ("the cheapest
+rooms", "which orchard is older") or about the size of the things themselves
+("the largest apples") is refused the same way, as `unexplained_words`. A
+question that does not say what to count ("which school is the largest?") gets
+`unnamed_quantity` with the columns listed in `columns`. A lesson with such a
+question settles what the word means for the topic.
+
 **中文。** 该工具总是计算整张表，无法处理附加条件（如“电动货车”“前两家店”）。
 因此问题中的每个词都必须能由主题结构、该主题已确认的课程用词，或连接词词库（按第 7 层激活值比较）来解释。
 词库取自两种语言的 1,800 个自然问句，只收录出现在三个及以上主题中的词；否则返回 `unexplained_words` 并列出这些词。
@@ -146,12 +159,16 @@ be refused cannot be taught: preview, lesson and answer share one check.
 （运算和列），可展示给用户并通过一条课程确认。若该主题已有此方法，这条课程会为它添加新词，
 原有的词保持不变。只有当某个词不会缩小表格范围时才应确认：若用“老葡萄藤”授课，该主题之后会统计所有葡萄藤，而不只是老的。会被拒绝的问题无法作为课程：预览、课程和回答使用同一检查。
 
+各列只保存数量。询问属性（如“最便宜的房间”“哪个果园更老”）或物品本身大小（如“最大的苹果”）的问题
+同样以 `unexplained_words` 拒绝。没有说明要数什么的问题（如“哪所学校最大？”）返回 `unnamed_quantity`，
+并在 `columns` 中列出各列。用这样的问题授课，就为该主题确定了这个词的含义。
+
 **Предел / Limit / 限制.** Лучше всего читаются обычные формулировки. На 120
-вопросах, которые независимый автор написал вольно, файл верно ответил на 27,
+вопросах, которые независимый автор написал вольно, файл верно ответил на 26,
 на остальные отказался отвечать, неверных вызовов не было. / Plain wording reads
 best. Of 120 questions an independent author wrote in free wording, the file
-answered 27 right and declined the rest, with no wrong call. / 常规问法效果最好。
-对独立作者随意撰写的 120 个问题，文件答对 27 个，其余拒绝作答，没有错误调用。
+answered 26 right and declined the rest, with no wrong call. / 常规问法效果最好。
+对独立作者随意撰写的 120 个问题，文件答对 26 个，其余拒绝作答，没有错误调用。
 
 The bank is the optional asset `plain.bin`. Files without it keep working but
 do not run this check; `memory install-field` adds it to such a file.

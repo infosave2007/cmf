@@ -487,6 +487,15 @@ unsafe fn run(
     unsafe { run_on(c, s, f, model, kv_id, rows, n, position, logits, probe) }
 }
 
+fn packed(data: &crate::gpu::Packed) -> Res<Buf> {
+    // 64 spare bytes, as `Buf::from_slice` leaves.
+    let b = Buf::new(data.len() + 64)?;
+    for (off, bytes) in data.parts() {
+        unsafe { htod(b.ptr + off as u64, bytes) }?;
+    }
+    Ok(b)
+}
+
 /// The packed model on the device and the sequence `(model.id, kv_id)`
 /// (state, anchor KV and scratch allocated; a new sequence starts cold).
 fn ensure_seq(c: &Ctx, s: &mut EwState, model: &crate::gpu::EmbryoGraphModel, kv_id: u64) -> Res<()> {
@@ -505,10 +514,10 @@ fn ensure_seq(c: &Ctx, s: &mut EwState, model: &crate::gpu::EmbryoGraphModel, kv
         let dm = DevModel {
             weights: Buf::from_slice(&weights_host)?,
             meta: Buf::from_slice(&meta_host)?,
-            head: Buf::from_slice(&model.lm_head_packed)?,
+            head: packed(&model.lm_head_packed)?,
             clusters: Buf::from_slice(&model.clusters)?,
             final_norm: Buf::from_slice(&model.final_norm)?,
-            mats: Buf::from_slice(&model.mats)?,
+            mats: packed(&model.mats)?,
         };
         s.models.insert(model.id, dm);
     }
@@ -1109,6 +1118,24 @@ pub fn embryo_device_next_position(kv_id: u64) -> Option<usize> {
         .iter()
         .find(|((_, id), _)| *id == kv_id)
         .and_then(|(_, q)| q.initialized.then_some(q.next_position))
+}
+
+/// Free the device copy of a model no pipeline holds, with what hangs on it.
+pub fn embryo_graph_model_drop(id: u64) {
+    let held = |s: &EwState| s.models.contains_key(&id);
+    if !STATE.lock().is_ok_and(|g| g.as_ref().is_some_and(held)) {
+        return;
+    }
+    let Some(c) = ctx().filter(|c| c.current().is_ok()) else { return };
+    let Ok(_st) = c.st.lock() else { return };
+    if let Ok(mut g) = STATE.lock()
+        && let Some(s) = g.as_mut()
+    {
+        let _ = c.sync();
+        s.seqs.retain(|(m, _), _| *m != id);
+        s.head.take_if(|h| h.model == id);
+        s.models.remove(&id);
+    }
 }
 
 pub fn embryo_graph_reset(kv_id: u64) {

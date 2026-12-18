@@ -112,6 +112,23 @@ def main():
                 assert not result["blocked"] and result["answer"] == "56", result
             lesson(out, out.with_name("again.cmf"), question, "sum:a:41", reject=True)
         check(ask(out, other[0], fresh), "a", 29)
+        # What no column holds is refused; "the largest" by what is settled by a lesson.
+        for question, word in (("Which theatre has the cheapest seats?", "cheapest"),
+                               ("Which theatre has the largest seats?", "largest"),
+                               ("В каком театре самые удобные места?", "удобные")):
+            refused = ask(out, question, fresh)
+            blocked(refused, "unexplained_words")
+            assert word in refused["words"], refused
+        question, taught = "Which theatre is the largest?", out.with_name("largest.cmf")
+        refused = ask(out, question, fresh)
+        blocked(refused, "unnamed_quantity")
+        assert refused["words"] == ["largest"] and len(refused["columns"]) == 3, refused
+        seen = ask(out, question, csv, "--preview", schema)
+        assert not seen["blocked"] and seen["new_words"] == ["largest"], seen
+        picked = seen["calls"][0]["arguments"]
+        lesson(out, taught, question, f"{picked['op']}:{picked['column']}:{seen['answer']}")
+        result = ask(taught, question, fresh)
+        assert not result["blocked"] and result["calls"][0]["arguments"] == picked, result
         print("Two words added to a stored method, nothing forgotten; a condition is never taught", flush=True)
 
     before = sha(model)
