@@ -41,9 +41,12 @@ def measure(url, i):
                     if first is None:
                         first = (time.perf_counter() - start) * 1000
                     content.append(txt)
+    wall = (time.perf_counter() - start) * 1000
     if not done or not timing or first is None or timing["predicted_n"] < 16:
         raise RuntimeError((done, first, timing, content[:4]))
-    return {"visible_ms": round(first, 2), "prompt_ms": round(timing["prompt_ms"], 2), "decode_tps": round(timing["predicted_per_second"], 2),
+    return {"visible_ms": round(first, 2), "wall_ms": round(wall, 2),
+            "prompt_ms": round(timing["prompt_ms"], 2),
+            "decode_tps": round(timing["predicted_per_second"], 2),
             "tokens": timing["predicted_n"] + 1, "cache": timing["cache_n"],
             "hash": hashlib.sha256("".join(content).encode()).hexdigest()[:12]}
 
@@ -73,7 +76,8 @@ def main():
             raise RuntimeError("server not ready")
         measure(url, 0)
         results = [measure(url, i) for i in range(1, 6)]
-        summary = {k: stats.median(r[k] for r in results) for k in ("visible_ms", "prompt_ms", "decode_tps")}
+        metrics = ("visible_ms", "wall_ms", "prompt_ms", "decode_tps")
+        summary = {k: stats.median(r[k] for r in results) for k in metrics}
         print(json.dumps(dict(summary, samples=results)))
     finally:
         if server.poll() is None:
