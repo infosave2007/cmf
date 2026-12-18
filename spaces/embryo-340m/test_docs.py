@@ -20,12 +20,14 @@ class TestDocumentation(unittest.TestCase):
         for lang, text in sections(DOCS / "Embryo-340M-cmf.md").items():
             with self.subTest(lang=lang):
                 tag = "" if lang == "en" else "." + lang
-                self.assertEqual(len(re.findall(r"^#{3,4} ", text, re.M)), 16)
+                self.assertEqual(len(re.findall(r"^#{3,4} ", text, re.M)), 17)
                 self.assertEqual(len(re.findall(r"^\|:?-{3,}:?\|", text, re.M)), 9)
-                self.assertEqual(text.count("```"), 10)
+                self.assertEqual(text.count("```"), 12)
                 self.assertIn("/benchmarks/BENCHMARKS" + tag + ".md", text)
                 self.assertIn("/roles/README" + tag + ".md", text)
-                for marker in ("401/995", "558/995", "231/995", "64/80", "47/80",
+                for marker in ("embryo-340m-one-q8_2f.cmf", "cortiq selftest ONE.cmf",
+                               "cortiq memory remember", "CMF_GPU=cuda", "CMF_GPU=wgpu",
+                               "CMF_GPU=1", "CMF_GPU=0", "401/995", "558/995", "231/995", "64/80", "47/80",
                                "R97", "SmolLM2", "Qwen3", "Granite", "verify.py", "roles.py"):
                     self.assertTrue(marker in text, marker)
                 images = re.findall(r"^!\[[^\]]+\]\([^\n]+/assets/([^/)]+)\)", text, re.M)
