@@ -20,6 +20,9 @@ QUESTION = "В театре сколько максимум мест в одно
 TABLE = "capacity,id,rows\n18,Gamma,19\n7,Delta,29\n23,Epsilon,8"
 METHOD = {"topic": "theatre", "project": "origin", "op": "max", "column": "b"}
 TOOLS = [{"type": "function", "function": SCHEMA}]
+OTHER = [{"type": "function", "function": {
+    "name": "set_volume", "description": "Set the speaker volume",
+    "parameters": {"type": "object", "properties": {"volume": {"type": "integer"}}, "required": ["volume"]}}}]
 
 
 @contextmanager
@@ -107,7 +110,12 @@ def test(port):
         assert (route, finish, calls) == ("field_card", "stop", []) and json.loads(content)["answer"] == "23"
         chat(port, [{"role": "user", "content": direct.replace("origin", "different")}], stream, fail=True)
         for plain in (QUESTION + "\n\n```\n" + TABLE + "\n```", TABLE.replace(",", "\t") + "\n\n" + QUESTION):
-            assert chat(port, [{"role": "user", "content": plain}], stream) == ("field_card", "stop", [], "23")
+            for extra in ({}, {"tools": OTHER}):  # an agent offers its own functions with every message
+                assert chat(port, [{"role": "user", "content": plain}], stream, **extra) == ("field_card", "stop", [], "23")
+        route, finish, calls, _ = chat(port, [{"role": "user", "content": "Set the volume to 70"}], stream, tools=OTHER)
+        call, = calls
+        assert (route, finish, call["function"]["name"]) == ("tools", "tool_calls", "set_volume"), route
+        assert json.loads(call["function"]["arguments"]) == {"volume": 70}
     for q in ["What is the maximum number of seats per row in the theatre excluding the first row?",
               "Сколько рядов в театре с наибольшим количеством рядов?", "Who won the race?"]:
         route, finish, calls, content = chat(port, [{"role": "user", "content": q}], tools=TOOLS)
@@ -122,7 +130,7 @@ def test(port):
     chat(port, turns, fail=True, tools=TOOLS, tool_choice="none")
     chat(port, turns, fail=True, tools=TOOLS * 2)
     chat(port, turns, fail=True, tools=[{"type": "function", "function": {"name": NAME}}])
-    print("PASS: JSON/SSE, inline, pasted and damaged tables, tool receipt, wrong scope, changed arguments, abstentions, policy")
+    print("PASS: JSON/SSE, inline, other functions, pasted and damaged tables, tool receipt, wrong scope, changed arguments, abstentions, policy")
 
 
 if __name__ == "__main__":

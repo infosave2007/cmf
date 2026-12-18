@@ -23,7 +23,7 @@ cortiq run ONE.cmf -p 'Embryo guide'
 cortiq run ONE.cmf
 ```
 
-Expected SHA-256: `751967ca59b3d6ce533ccb9e8a05bfec1da23c21a03d6f3b16210a0debca8e6f`.
+Expected SHA-256: `f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538`.
 Check this before opening. The diagnostic checks integrity, not authenticity.
 Use trusted files only. The CLI chat keeps the last seven complete pairs
 within the context budget, not unfinished replies or proposed tool calls.
@@ -35,8 +35,9 @@ CMF_BUILTIN_HELP=0 CMF_SERVE_SLOTS=1 cortiq serve ONE.cmf --host 127.0.0.1 --por
 ```
 
 Point an OpenAI-compatible chat client at `http://127.0.0.1:8000/v1`.
-Use the model ID from `GET /v1/models`. Start with tools disabled, then
-allow only functions implemented and validated by the client. Chat is not a
+Use the model ID from `GET /v1/models`. Functions go in the standard `tools`
+field; the file's chat template writes them the way the model was trained.
+Allow only functions implemented and validated by the client. Chat is not a
 terminal. Chat cards require unpinned router v2, lookup mode `answer` (default)
 and plain text in the final user message. A hit is identified by
 `x_cortiq_route.target=portable_card` and `generated=false` in JSON or SSE.
@@ -124,6 +125,15 @@ leaving it in the file.
 
 The table memory is added to this file with `cortiq memory install-field`, and
 every `demo` method with one `cortiq memory learn`, see [FIELD.md](FIELD.md).
+The last step gives the file a [chat template](chat_template.jinja) that writes
+offered functions, calls and their results; the original one left them out. The
+template is part of the genome's hash, so this is generation 1 of the genome
+with every tensor byte-identical:
+
+```sh
+cargo run --release -p cortiq-core --example set_chat_template -- \
+  built.cmf docs/hf/embryo-340m/chat_template.jinja published.cmf
+```
 
 `CmfModel::update_header_append` stores a bounded declarative memory
 description at `provenance.cortiq_portable_v1.memory` and optionally

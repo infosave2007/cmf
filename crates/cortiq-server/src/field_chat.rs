@@ -207,8 +207,10 @@ fn contract(req: &ChatCompletionsRequest) -> Result<()> {
     Ok(())
 }
 
-/// Do not intercept ordinary chat or other tools. Once the reserved tool
-/// is selected, errors/abstention must not fall through to free generation.
+/// Do not intercept ordinary chat. A pasted table this project was taught is
+/// answered even beside the client's own functions (an agent sends them with
+/// every message), unless it demands a call. Once the reserved tool is
+/// selected, errors/abstention must not fall through to free generation.
 pub(super) async fn route(
     router: &Arc<SkillRouter>,
     req: &ChatCompletionsRequest,
@@ -239,7 +241,10 @@ pub(super) async fn route(
         // A person's plain message with a table this project was taught.
         let plain = last.role == "user"
             && req.cortiq.is_none()
-            && req.tools.as_ref().is_none_or(Vec::is_empty);
+            && req
+                .tool_choice
+                .as_ref()
+                .is_none_or(|v| v == "auto" || v == "none");
         let Some((question, csv)) = text(last).ok().filter(|_| plain).and_then(pasted) else {
             return Ok(None);
         };

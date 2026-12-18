@@ -328,6 +328,29 @@ fn chat_frame_gates_the_skill_contract() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A chat request sends its functions in `tools`: φ reads the system turn
+/// the file's template writes with them, beside or without a system message.
+#[test]
+fn offered_functions_reach_the_routed_system_turn() {
+    use cortiq_server::route::system_text_with_tools;
+    let mut tok = cortiq_engine::tokenizer::Tokenizer::byte_level();
+    let tools = [serde_json::json!({"type": "function", "function": {"name": "set_volume"}})];
+    let own = Some("Be brief.".to_string());
+    let chat = "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}\
+                {% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    // A template without a place for functions: the message's own text.
+    tok.chat_template = Some(chat.to_string());
+    assert_eq!(system_text_with_tools(&tok, own.clone(), &tools), own);
+    assert_eq!(system_text_with_tools(&tok, None, &tools), None);
+    // One that writes them: the rendered turn.
+    let head = "{% if tools %}<|im_start|>system\n{% if messages[0]['role'] == 'system' %}{{ messages[0]['content'] }} {% endif %}\
+                {% for t in tools %}{{ t['function']['name'] }}{% endfor %}<|im_end|>\n{% endif %}";
+    let rest = chat.replace("{% for m in messages %}", "{% for m in messages if m['role'] != 'system' %}");
+    tok.chat_template = Some(format!("{head}{rest}"));
+    assert_eq!(system_text_with_tools(&tok, own, &tools).as_deref(), Some("Be brief. set_volume"));
+    assert_eq!(system_text_with_tools(&tok, None, &tools).as_deref(), Some("set_volume"));
+}
+
 /// `/v1/completions` under `router.phi.system`: a prompt of exactly one
 /// system turn + one user turn is routed (φ on both, as the chat route);
 /// a file whose φ does not read the system turn runs the same prompt on

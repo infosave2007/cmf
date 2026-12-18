@@ -363,6 +363,28 @@ pub fn leading_system_text<'a>(
         .map(|(_, text)| text)
 }
 
+/// The system turn of a chat request that offers functions, as the file's
+/// template writes it: a client sends the list in `tools`, not in a message,
+/// and a tool-calling task routes on that list. A template that leaves the
+/// list out (or is not cmf-im-v1) keeps the message's own text.
+pub fn system_text_with_tools(
+    tokenizer: &cortiq_engine::tokenizer::Tokenizer,
+    leading: Option<String>,
+    tools: &[serde_json::Value],
+) -> Option<String> {
+    let mut messages = Vec::with_capacity(2);
+    if let Some(text) = &leading {
+        messages.push(serde_json::json!({"role": "system", "content": text}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": "x"}));
+    tokenizer
+        .render_chat_json(&messages, Some(tools), None)
+        .as_deref()
+        .and_then(router::cmf_im_v1_system_user_turn)
+        .map(|(system, _)| system.to_owned())
+        .or(leading)
+}
+
 /// The last `max` `user` messages of a chat, the LAST one first (the
 /// lookup pre-pass routes on `[0]` and remembers the key of an earlier
 /// turn: `lookup::MEMORY_TURNS`).

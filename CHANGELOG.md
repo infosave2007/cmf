@@ -27,7 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cortiq serve` answers such questions over `/v1/chat/completions` when `CMF_FIELD_PROJECT` names a project of the
   file: as plain text for a message with a question and a pasted table (commas or tabs), or as a proposal of the single
   function `embryo_table`. `scripts/hermes_field.py`
-  connects it to Hermes.
+  connects it to Hermes. The pasted table is also answered when the client offers its own functions, as an agent does
+  with every message.
+
+### Fixed
+- Task router: functions offered in the standard `tools` field are now part of the system text a request is routed on, as
+  the file's chat template writes them. Before, only a list typed into the system message reached the function-calling
+  task; with `tools` the backbone answered (Embryo-340M: 34 of 34 sample requests now give the benchmark's own calls).
 
 ## [0.9.50] — 2026-12-17
 

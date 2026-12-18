@@ -1580,9 +1580,10 @@ pub(crate) async fn prepare_chat(
         None => Vec::new(),
     };
     let route_text = user_turns.first().map(|t| (t.clone(), chat_frame));
-    // `router.phi.system`: φ also reads the leading system turn.
-    let route_system: Option<String> = state.routing.as_ref().and_then(|_| {
-        crate::route::leading_system_text(req.messages.iter().map(|m| {
+    // `router.phi.system`: φ also reads the leading system turn, with the
+    // functions the chat template writes into it.
+    let route_system: Option<String> = state.routing.as_ref().and_then(|r| {
+        let leading = crate::route::leading_system_text(req.messages.iter().map(|m| {
             (
                 m.role.as_str(),
                 m.content
@@ -1590,7 +1591,11 @@ pub(crate) async fn prepare_chat(
                     .map(MessageContent::text)
                     .unwrap_or_default(),
             )
-        }))
+        }));
+        match req.effective_tools().filter(|_| r.reads_system()) {
+            Some(tools) => crate::route::system_text_with_tools(&state.tokenizer, leading, tools),
+            None => leading,
+        }
     });
 
     // The lookup pre-pass (spec §9.5.2): on a file with a lookup record the

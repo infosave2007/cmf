@@ -92,6 +92,19 @@ def check_server(exe, model, tools):
                 server.wait()
 
 
+def same_genome(exe, model, child):
+    """A lesson replaces the old header, so genome-verify reports a different prefix and exits with 1 when the
+    model already had an appended one. Everything before that header, and every tensor, must be the same."""
+    with open(model, "rb") as f:
+        header = int.from_bytes(f.read(0x18)[0x10:], "little")
+    p = subprocess.run([exe, "genome-verify", model, child], env=ENV, timeout=180,
+                       capture_output=True, encoding="utf-8")
+    report = json.loads(p.stdout)
+    assert report["equal"] and report["all_entries_equal"], report
+    assert report["trunk_entries"] == report["trunk_entries_f1"] == report["trunk_entries_equal"], report
+    assert report["prefix_bytes_equal"] or report["prefix_first_diff"] >= header, (header, report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cortiq")
@@ -120,7 +133,7 @@ def main():
         run(*remember, "--key", "New key", reject="already exists")
         assert digest(child) == original
         run("verify", child)
-        run("genome-verify", args.model, child)
+        same_genome(args.cortiq, args.model, child)
         assert run("run", child, "-p", KEY.lower()).strip().splitlines()[-1] == ANSWER
         listing = json.loads(run("memory", "list", child))
         assert [KEY, ALIAS] in listing["keys"]
