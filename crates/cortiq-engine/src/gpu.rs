@@ -6220,6 +6220,73 @@ pub struct NcVitArgs<'a> {
     pub gelu_tanh: bool,
 }
 
+/// Raw F16-mmap Pixtral ViT descriptor for zero-copy CUDA upload via [`nemochonk_vit_preload`].
+pub struct NcVitRawLayer<'a> {
+    pub attn_norm: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub wq_f16: &'a [u8],
+    pub wk_f16: &'a [u8],
+    pub wv_f16: &'a [u8],
+    pub wo_f16: &'a [u8],
+    pub w1_f16: &'a [u8],
+    pub w2_f16: &'a [u8],
+    pub w3_f16: &'a [u8],
+}
+
+/// Raw F16-mmap Pixtral ViT weights for [`nemochonk_vit_preload`].
+pub struct NcVitRawArgs<'a> {
+    pub key: u64,
+    pub patch_conv_f16: &'a [u8],
+    pub ln_pre: &'a [f32],
+    pub blocks: Vec<NcVitRawLayer<'a>>,
+    pub pre_mm_norm: Option<&'a [f32]>,
+    pub merging_layer_f16: &'a [u8],
+    pub adapter_in_f16: &'a [u8],
+    pub adapter_out_f16: &'a [u8],
+    pub hidden: usize,
+    pub out_hidden: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub patch_in: usize,
+    pub merge: usize,
+    pub eps: f64,
+    pub gelu_tanh: bool,
+}
+
+/// Preload raw F16 `.vision.cmf` mmap weights directly onto the CUDA card with highest free VRAM.
+#[allow(unused_variables)]
+pub fn nemochonk_vit_preload(a: &NcVitRawArgs<'_>) -> bool {
+    if std::env::var("CMF_VIT_RESIDENT").as_deref() == Ok("0") {
+        return false;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::nemochonk_vit_preload(a),
+        _ => false,
+    }
+}
+
+/// Run an already-preloaded resident CUDA Pixtral ViT pass by `key`. `None` = not resident / fallback.
+#[allow(unused_variables)]
+pub fn nemochonk_vit_run(
+    key: u64,
+    patches: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    h_p: usize,
+    w_p: usize,
+) -> Option<Vec<f32>> {
+    if std::env::var("CMF_VIT_RESIDENT").as_deref() == Ok("0") {
+        return None;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::nemochonk_vit_run(key, patches, cos, sin, h_p, w_p),
+        _ => None,
+    }
+}
+
 /// Resident FP16 Tensor-Core Pixtral ViT forward pass on device. `None` = declined/fallback.
 /// `CMF_VIT_RESIDENT=0` disables resident execution.
 #[allow(unused_variables)]

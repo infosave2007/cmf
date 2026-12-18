@@ -4276,6 +4276,27 @@ pub fn nemochonk_vit_forward(a: &crate::gpu::NcVitArgs<'_>) -> Option<Vec<f32>> 
     if selected() { nemochonk_vit::forward(a) } else { None }
 }
 
+/// Preload raw F16 `.vision.cmf` mmap weights directly onto the CUDA card with highest free VRAM.
+pub fn nemochonk_vit_preload(a: &crate::gpu::NcVitRawArgs<'_>) -> bool {
+    selected() && nemochonk_vit::preload(a)
+}
+
+/// Run an already-preloaded resident CUDA Pixtral ViT pass by `key`.
+pub fn nemochonk_vit_run(
+    key: u64,
+    patches: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    h_p: usize,
+    w_p: usize,
+) -> Option<Vec<f32>> {
+    if selected() {
+        nemochonk_vit::run_key(key, patches, cos, sin, h_p, w_p)
+    } else {
+        None
+    }
+}
+
 /// Inkling's DSpark drafter: up to `k` drafts from `anchor` at `pos`.
 pub fn inkling_draft(id: u64, g: &crate::inkling::Globals, cfg: &crate::inkling::Cfg, anchor: u32, pos: usize, k: usize) -> Option<Vec<u32>> {
     if !selected() {

@@ -10,7 +10,7 @@
 
 use crate::dit::Proj;
 use crate::pool::Pool;
-use cortiq_core::CmfModel;
+use cortiq_core::{CmfModel, TensorDtype};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -188,6 +188,7 @@ pub struct VisionTower {
     pub out_hidden: usize,
     heads: usize,
     head_dim: usize,
+    inter: usize,
     pub patch_size: usize,
     pub merge: usize,
     rope_theta: f32,
@@ -195,6 +196,7 @@ pub struct VisionTower {
     gelu_tanh: bool,
     device: bool,
     uid: u64,
+    model: Option<Arc<CmfModel>>,
 }
 
 fn rms_norm_vec(x: &[f32], w: &[f32], eps: f64, dst: &mut [f32]) {
@@ -239,27 +241,154 @@ fn softmax_inplace(v: &mut [f32]) {
     }
 }
 
+struct TowerCfg {
+    hidden: usize,
+    heads: usize,
+    head_dim: usize,
+    n_layers: usize,
+    patch_size: usize,
+    merge: usize,
+    out_hidden: usize,
+    rope_theta: f32,
+    eps: f64,
+    gelu_tanh: bool,
+}
+
+fn parse_tower_cfg(model: &CmfModel) -> Result<TowerCfg, String> {
+    let cfg_raw = model
+        .tensor_bytes("vis.config_json")
+        .map_err(|e| format!("vision sidecar: missing vis.config_json: {e}"))?;
+    let cfg: Value = serde_json::from_slice(cfg_raw).map_err(|e| format!("vis.config_json: {e}"))?;
+    let u = |k: &str, d: usize| cfg.get(k).and_then(Value::as_u64).map(|x| x as usize).unwrap_or(d);
+    let hidden = u("hidden_size", 2048);
+    let heads = u("num_attention_heads", 16);
+    let head_dim = hidden / heads.max(1);
+    Ok(TowerCfg {
+        hidden,
+        heads,
+        head_dim,
+        n_layers: u("num_hidden_layers", 30),
+        patch_size: u("patch_size", 14),
+        merge: u("spatial_merge_size", 2),
+        out_hidden: u("text_dim", 5632),
+        rope_theta: cfg.get("rope_theta").and_then(Value::as_f64).unwrap_or(10000.0) as f32,
+        eps: cfg.get("norm_eps").and_then(Value::as_f64).unwrap_or(1e-5),
+        gelu_tanh: cfg.get("projector_gelu_tanh_approximate").and_then(Value::as_bool).unwrap_or(true),
+    })
+}
+
+fn try_preload_cuda_f16(model: &Arc<CmfModel>, tc: &TowerCfg) -> Option<VisionTower> {
+    if !crate::gpu::enabled_here() || tc.head_dim % 2 != 0 || tc.n_layers == 0 {
+        return None;
+    }
+    let f16_bytes = |name: &str| -> Option<&[u8]> {
+        let entry = model.tensor(name)?;
+        if entry.dtype != TensorDtype::F16 {
+            return None;
+        }
+        model.tensor_bytes(name).ok()
+    };
+    let inter = model
+        .tensor("vis.layers.0.feed_forward.w1.weight")
+        .and_then(|e| e.shape.first().copied())?;
+    let patch_conv_f16 = f16_bytes("vis.patch_conv.weight")?;
+    let merging_layer_f16 = f16_bytes("vis.patch_merger.merging_layer.weight")?;
+    let adapter_in_f16 = f16_bytes("vis.adapter.w_in.weight")?;
+    let adapter_out_f16 = f16_bytes("vis.adapter.w_out.weight")?;
+    let ln_pre = crate::dit::cmf_f32(model, "vis.ln_pre.weight").ok()?;
+    let pre_mm_norm = if model.tensor("vis.pre_mm_projector_norm.weight").is_some() {
+        Some(crate::dit::cmf_f32(model, "vis.pre_mm_projector_norm.weight").ok()?)
+    } else {
+        None
+    };
+
+    let mut norm_pairs = Vec::with_capacity(tc.n_layers);
+    let mut raw_slices = Vec::with_capacity(tc.n_layers);
+    for i in 0..tc.n_layers {
+        let p = format!("vis.layers.{i}");
+        norm_pairs.push((
+            crate::dit::cmf_f32(model, &format!("{p}.attention_norm.weight")).ok()?,
+            crate::dit::cmf_f32(model, &format!("{p}.ffn_norm.weight")).ok()?,
+        ));
+        raw_slices.push((
+            f16_bytes(&format!("{p}.attention.wq.weight"))?,
+            f16_bytes(&format!("{p}.attention.wk.weight"))?,
+            f16_bytes(&format!("{p}.attention.wv.weight"))?,
+            f16_bytes(&format!("{p}.attention.wo.weight"))?,
+            f16_bytes(&format!("{p}.feed_forward.w1.weight"))?,
+            f16_bytes(&format!("{p}.feed_forward.w2.weight"))?,
+            f16_bytes(&format!("{p}.feed_forward.w3.weight"))?,
+        ));
+    }
+    let blocks: Vec<crate::gpu::NcVitRawLayer<'_>> = norm_pairs
+        .iter()
+        .zip(&raw_slices)
+        .map(|((an, fn_), (wq, wk, wv, wo, w1, w2, w3))| crate::gpu::NcVitRawLayer {
+            attn_norm: an,
+            ffn_norm: fn_,
+            wq_f16: wq,
+            wk_f16: wk,
+            wv_f16: wv,
+            wo_f16: wo,
+            w1_f16: w1,
+            w2_f16: w2,
+            w3_f16: w3,
+        })
+        .collect();
+    let patch_in = 3 * tc.patch_size * tc.patch_size;
+    let raw_args = crate::gpu::NcVitRawArgs {
+        key: model.uid(),
+        patch_conv_f16,
+        ln_pre: &ln_pre,
+        blocks,
+        pre_mm_norm: pre_mm_norm.as_deref(),
+        merging_layer_f16,
+        adapter_in_f16,
+        adapter_out_f16,
+        hidden: tc.hidden,
+        out_hidden: tc.out_hidden,
+        heads: tc.heads,
+        head_dim: tc.head_dim,
+        inter,
+        patch_in,
+        merge: tc.merge,
+        eps: tc.eps,
+        gelu_tanh: tc.gelu_tanh,
+    };
+    if !crate::gpu::nemochonk_vit_preload(&raw_args) {
+        return None;
+    }
+    Some(VisionTower {
+        patch_conv: Proj::f32(Vec::new(), patch_in),
+        ln_pre,
+        blocks: Vec::new(),
+        pre_mm_norm,
+        merging_layer: Proj::f32(Vec::new(), tc.hidden * tc.merge * tc.merge),
+        adapter_in: Proj::f32(Vec::new(), tc.hidden),
+        adapter_out: Proj::f32(Vec::new(), tc.out_hidden),
+        pool: Pool::from_env(),
+        hidden: tc.hidden,
+        out_hidden: tc.out_hidden,
+        heads: tc.heads,
+        head_dim: tc.head_dim,
+        inter,
+        patch_size: tc.patch_size,
+        merge: tc.merge,
+        rope_theta: tc.rope_theta,
+        eps: tc.eps,
+        gelu_tanh: tc.gelu_tanh,
+        device: true,
+        uid: model.uid(),
+        model: Some(model.clone()),
+    })
+}
+
 impl VisionTower {
     pub fn from_cmf(model: &Arc<CmfModel>) -> Result<Self, String> {
-        let cfg_raw = model
-            .tensor_bytes("vis.config_json")
-            .map_err(|e| format!("vision sidecar: missing vis.config_json: {e}"))?;
-        let cfg: Value = serde_json::from_slice(cfg_raw).map_err(|e| format!("vis.config_json: {e}"))?;
-        let u = |k: &str, d: usize| cfg.get(k).and_then(Value::as_u64).map(|x| x as usize).unwrap_or(d);
-        let hidden = u("hidden_size", 2048);
-        let heads = u("num_attention_heads", 16);
-        let head_dim = hidden / heads.max(1);
-        let n_layers = u("num_hidden_layers", 30);
-        let patch_size = u("patch_size", 14);
-        let merge = u("spatial_merge_size", 2);
-        let out_hidden = u("text_dim", 5632);
-        let rope_theta = cfg.get("rope_theta").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
-        let eps = cfg.get("norm_eps").and_then(Value::as_f64).unwrap_or(1e-5);
-        let gelu_tanh = cfg.get("projector_gelu_tanh_approximate").and_then(Value::as_bool).unwrap_or(true);
-
+        let tc = parse_tower_cfg(model)?;
         let fvec = |name: &str| crate::dit::cmf_f32(model, name);
-        let mut blocks = Vec::with_capacity(n_layers);
-        for i in 0..n_layers {
+        let mut blocks = Vec::with_capacity(tc.n_layers);
+        for i in 0..tc.n_layers {
             let p = format!("vis.layers.{i}");
             blocks.push(ViTBlock {
                 attn_norm: fvec(&format!("{p}.attention_norm.weight"))?,
@@ -278,8 +407,9 @@ impl VisionTower {
         } else {
             None
         };
+        let inter = blocks.first().map_or(0, |b| b.w1.rows());
         Ok(Self {
-            patch_conv: Proj::f32(fvec("vis.patch_conv.weight")?, 3 * patch_size * patch_size),
+            patch_conv: Proj::f32(fvec("vis.patch_conv.weight")?, 3 * tc.patch_size * tc.patch_size),
             ln_pre: fvec("vis.ln_pre.weight")?,
             blocks,
             pre_mm_norm,
@@ -287,21 +417,23 @@ impl VisionTower {
             adapter_in: Proj::from_model(model, "vis.adapter.w_in.weight")?,
             adapter_out: Proj::from_model(model, "vis.adapter.w_out.weight")?,
             pool: Pool::from_env(),
-            hidden,
-            out_hidden,
-            heads,
-            head_dim,
-            patch_size,
-            merge,
-            rope_theta,
-            eps,
-            gelu_tanh,
+            hidden: tc.hidden,
+            out_hidden: tc.out_hidden,
+            heads: tc.heads,
+            head_dim: tc.head_dim,
+            inter,
+            patch_size: tc.patch_size,
+            merge: tc.merge,
+            rope_theta: tc.rope_theta,
+            eps: tc.eps,
+            gelu_tanh: tc.gelu_tanh,
             device: false,
             uid: 0,
+            model: None,
         })
     }
 
-    pub fn from_cmf_device(model: &Arc<CmfModel>) -> Result<Self, String> {
+    fn from_cmf_f32_device(model: &Arc<CmfModel>) -> Result<Self, String> {
         let mut t = Self::from_cmf(model)?;
         let f32p = |name: &str, p: &Proj| -> Result<Proj, String> {
             Ok(Proj::f32(crate::dit::cmf_f32(model, name)?, p.cols()))
@@ -322,6 +454,14 @@ impl VisionTower {
         t.device = true;
         t.uid = model.uid();
         Ok(t)
+    }
+
+    pub fn from_cmf_device(model: &Arc<CmfModel>) -> Result<Self, String> {
+        let tc = parse_tower_cfg(model)?;
+        if let Some(t) = try_preload_cuda_f16(model, &tc) {
+            return Ok(t);
+        }
+        Self::from_cmf_f32_device(model)
     }
 
     fn mm(&self, p: &Proj, x: &[f32], n: usize, out: &mut [f32]) {
@@ -437,83 +577,91 @@ impl VisionTower {
     /// Encode flattened image patches `[h_p * w_p, 3 * patch_size * patch_size]` into
     /// `(h_p / merge) * (w_p / merge)` text-space embeddings `[merged_tokens, out_hidden]`.
     pub fn forward(&self, patches: &[f32], h_p: usize, w_p: usize) -> Vec<f32> {
-        if self.device
-            && self.uid != 0
-            && crate::gpu::enabled_here()
-            && let Proj::F32 { w: patch_conv, .. } = &self.patch_conv
-            && let Proj::F32 { w: merging_layer, .. } = &self.merging_layer
-            && let Proj::F32 { w: adapter_in, .. } = &self.adapter_in
-            && let Proj::F32 { w: adapter_out, .. } = &self.adapter_out
-            && !self.blocks.is_empty()
-        {
-            fn proj_f32(p: &Proj) -> Option<&[f32]> {
-                match p {
-                    Proj::F32 { w, .. } => Some(w.as_slice()),
-                    Proj::Q(_) => None,
-                }
+        if self.device && self.uid != 0 && crate::gpu::enabled_here() {
+            let angles = self.rope_angles_2d(h_p, w_p);
+            let mut cos = Vec::with_capacity(angles.len());
+            let mut sin = Vec::with_capacity(angles.len());
+            for &a in &angles {
+                let (s, c) = a.sin_cos();
+                cos.push(c);
+                sin.push(s);
             }
-            let mut blks = Vec::with_capacity(self.blocks.len());
-            let mut all_f32 = true;
-            for b in &self.blocks {
-                if let (Some(wq), Some(wk), Some(wv), Some(wo), Some(w1), Some(w2), Some(w3)) = (
-                    proj_f32(&b.wq),
-                    proj_f32(&b.wk),
-                    proj_f32(&b.wv),
-                    proj_f32(&b.wo),
-                    proj_f32(&b.w1),
-                    proj_f32(&b.w2),
-                    proj_f32(&b.w3),
-                ) {
-                    blks.push(crate::gpu::NcVitLayer {
-                        attn_norm: &b.attn_norm,
-                        ffn_norm: &b.ffn_norm,
-                        wq,
-                        wk,
-                        wv,
-                        wo,
-                        w1,
-                        w2,
-                        w3,
-                    });
-                } else {
-                    all_f32 = false;
-                    break;
-                }
+            if let Some(out) = crate::gpu::nemochonk_vit_run(self.uid, patches, &cos, &sin, h_p, w_p) {
+                return out;
             }
-            if all_f32 {
-                let angles = self.rope_angles_2d(h_p, w_p);
-                let mut cos = Vec::with_capacity(angles.len());
-                let mut sin = Vec::with_capacity(angles.len());
-                for &a in &angles {
-                    let (s, c) = a.sin_cos();
-                    cos.push(c);
-                    sin.push(s);
+            if self.blocks.is_empty()
+                && let Some(ref model) = self.model
+                && let Ok(fb) = Self::from_cmf_f32_device(model)
+            {
+                return fb.forward(patches, h_p, w_p);
+            }
+            if let Proj::F32 { w: patch_conv, .. } = &self.patch_conv
+                && let Proj::F32 { w: merging_layer, .. } = &self.merging_layer
+                && let Proj::F32 { w: adapter_in, .. } = &self.adapter_in
+                && let Proj::F32 { w: adapter_out, .. } = &self.adapter_out
+                && !self.blocks.is_empty()
+            {
+                fn proj_f32(p: &Proj) -> Option<&[f32]> {
+                    match p {
+                        Proj::F32 { w, .. } => Some(w.as_slice()),
+                        Proj::Q(_) => None,
+                    }
                 }
-                let args = crate::gpu::NcVitArgs {
-                    key: self.uid,
-                    patch_conv,
-                    ln_pre: &self.ln_pre,
-                    blocks: blks,
-                    pre_mm_norm: self.pre_mm_norm.as_deref(),
-                    merging_layer,
-                    adapter_in,
-                    adapter_out,
-                    patches,
-                    cos: &cos,
-                    sin: &sin,
-                    h_p,
-                    w_p,
-                    hidden: self.hidden,
-                    out_hidden: self.out_hidden,
-                    heads: self.heads,
-                    head_dim: self.head_dim,
-                    inter: self.blocks[0].w1.rows(),
-                    merge: self.merge,
-                    eps: self.eps,
-                    gelu_tanh: self.gelu_tanh,
-                };
-                if let Some(out) = crate::gpu::nemochonk_vit_forward(&args) {
-                    return out;
+                let mut blks = Vec::with_capacity(self.blocks.len());
+                let mut all_f32 = true;
+                for b in &self.blocks {
+                    if let (Some(wq), Some(wk), Some(wv), Some(wo), Some(w1), Some(w2), Some(w3)) = (
+                        proj_f32(&b.wq),
+                        proj_f32(&b.wk),
+                        proj_f32(&b.wv),
+                        proj_f32(&b.wo),
+                        proj_f32(&b.w1),
+                        proj_f32(&b.w2),
+                        proj_f32(&b.w3),
+                    ) {
+                        blks.push(crate::gpu::NcVitLayer {
+                            attn_norm: &b.attn_norm,
+                            ffn_norm: &b.ffn_norm,
+                            wq,
+                            wk,
+                            wv,
+                            wo,
+                            w1,
+                            w2,
+                            w3,
+                        });
+                    } else {
+                        all_f32 = false;
+                        break;
+                    }
+                }
+                if all_f32 {
+                    let args = crate::gpu::NcVitArgs {
+                        key: self.uid,
+                        patch_conv,
+                        ln_pre: &self.ln_pre,
+                        blocks: blks,
+                        pre_mm_norm: self.pre_mm_norm.as_deref(),
+                        merging_layer,
+                        adapter_in,
+                        adapter_out,
+                        patches,
+                        cos: &cos,
+                        sin: &sin,
+                        h_p,
+                        w_p,
+                        hidden: self.hidden,
+                        out_hidden: self.out_hidden,
+                        heads: self.heads,
+                        head_dim: self.head_dim,
+                        inter: self.inter,
+                        merge: self.merge,
+                        eps: self.eps,
+                        gelu_tanh: self.gelu_tanh,
+                    };
+                    if let Some(out) = crate::gpu::nemochonk_vit_forward(&args) {
+                        return out;
+                    }
                 }
             }
         }
@@ -907,6 +1055,7 @@ mod tests {
             out_hidden: text_dim,
             heads: 2,
             head_dim: 4,
+            inter: 16,
             patch_size: p,
             merge: m,
             rope_theta: 10000.0,
@@ -914,6 +1063,7 @@ mod tests {
             gelu_tanh: true,
             device: false,
             uid: 0,
+            model: None,
         };
         let ang = tower.rope_angles_2d(2, 2);
         // patch (r=1, c=1) at index 3: half=2, freqs[0]=1.0, freqs[1]=1/100=0.01
@@ -964,6 +1114,7 @@ mod tests {
             out_hidden: text_dim,
             heads: 2,
             head_dim: 8,
+            inter,
             patch_size: p,
             merge: m,
             rope_theta: 10000.0,
@@ -971,6 +1122,7 @@ mod tests {
             gelu_tanh: true,
             device: false,
             uid: 0,
+            model: None,
         };
         let patches = pat(16 * 3 * p * p, 99);
         let cpu = tower.forward(&patches, 4, 4);

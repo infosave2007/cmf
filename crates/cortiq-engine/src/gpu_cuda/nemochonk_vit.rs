@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use super::{
     bl, card_free, compile, cs, cu, ctx_at, derr, device_list, func, htod, Buf, CardGuard, Ctx, Gemm, Res,
 };
-use crate::gpu::NcVitArgs;
+use crate::gpu::{NcVitArgs, NcVitRawArgs};
 
 const SRC: &str = include_str!("nemochonk_vit.cu");
 const MARGIN_BYTES: usize = 512 << 20;
@@ -258,6 +258,32 @@ unsafe fn gemm_batched_f16(
     Ok(())
 }
 
+unsafe fn upload_f16_bytes(raw: &[u8]) -> Res<Buf> {
+    let dst = Buf::direct(raw.len() + 64)?;
+    if !raw.is_empty() {
+        unsafe { htod(dst.ptr, raw)? };
+    }
+    Ok(dst)
+}
+
+fn pick_best_card(need: usize) -> Res<&'static Ctx> {
+    let list = device_list();
+    let mut best: Option<(&'static Ctx, usize)> = None;
+    for &ord in &list {
+        let Ok(rc) = ctx_at(ord) else { continue };
+        let free = {
+            let _on = CardGuard::enter(rc);
+            card_free()
+        };
+        // Break ties toward later cards so GPU 0 retains maximum room for LLM dense trunk.
+        if free >= need && best.as_ref().is_none_or(|&(_, b)| free >= b) {
+            best = Some((rc, free));
+        }
+    }
+    best.map(|(c, _)| c)
+        .ok_or_else(|| format!("nemochonk ViT needs {:.2} GiB free VRAM", need as f64 / 1e9))
+}
+
 impl ResidentVit {
     fn weights_bytes(a: &NcVitArgs<'_>) -> usize {
         let mut f16_elems = a.patch_conv.len()
@@ -278,22 +304,82 @@ impl ResidentVit {
         f16_elems * 2 + f32_elems * 4
     }
 
+    fn raw_weights_bytes(a: &NcVitRawArgs<'_>) -> usize {
+        let mut f16_bytes = a.patch_conv_f16.len()
+            + a.merging_layer_f16.len()
+            + a.adapter_in_f16.len()
+            + a.adapter_out_f16.len();
+        let mut f32_elems = a.ln_pre.len() + a.pre_mm_norm.map_or(0, |s| s.len());
+        for blk in &a.blocks {
+            f32_elems += blk.attn_norm.len() + blk.ffn_norm.len();
+            f16_bytes += blk.wq_f16.len()
+                + blk.wk_f16.len()
+                + blk.wv_f16.len()
+                + blk.wo_f16.len()
+                + blk.w1_f16.len()
+                + blk.w2_f16.len()
+                + blk.w3_f16.len();
+        }
+        f16_bytes + f32_elems * 4
+    }
+
+    fn load_f16(a: &NcVitRawArgs<'_>) -> Res<Self> {
+        let need = Self::raw_weights_bytes(a) + MARGIN_BYTES;
+        let c = pick_best_card(need)?;
+        let _on = CardGuard::enter(c);
+        let fx = funcs_for(c)?;
+
+        let patch_conv = unsafe { upload_f16_bytes(a.patch_conv_f16)? };
+        let ln_pre = Buf::from_slice(a.ln_pre)?;
+        let mut layers = Vec::with_capacity(a.blocks.len());
+        for blk in &a.blocks {
+            layers.push(DevLayer {
+                attn_norm: Buf::from_slice(blk.attn_norm)?,
+                ffn_norm: Buf::from_slice(blk.ffn_norm)?,
+                wq: unsafe { upload_f16_bytes(blk.wq_f16)? },
+                wk: unsafe { upload_f16_bytes(blk.wk_f16)? },
+                wv: unsafe { upload_f16_bytes(blk.wv_f16)? },
+                wo: unsafe { upload_f16_bytes(blk.wo_f16)? },
+                w1: unsafe { upload_f16_bytes(blk.w1_f16)? },
+                w2: unsafe { upload_f16_bytes(blk.w2_f16)? },
+                w3: unsafe { upload_f16_bytes(blk.w3_f16)? },
+            });
+        }
+        let pre_mm_norm = match a.pre_mm_norm {
+            Some(v) => Some(Buf::from_slice(v)?),
+            None => None,
+        };
+        let merging_layer = unsafe { upload_f16_bytes(a.merging_layer_f16)? };
+        let adapter_in = unsafe { upload_f16_bytes(a.adapter_in_f16)? };
+        let adapter_out = unsafe { upload_f16_bytes(a.adapter_out_f16)? };
+        c.sync()?;
+
+        Ok(Self {
+            c,
+            fx,
+            hidden: a.hidden,
+            out_hidden: a.out_hidden,
+            heads: a.heads,
+            head_dim: a.head_dim,
+            inter: a.inter,
+            patch_in: a.patch_in,
+            merge: a.merge,
+            eps: a.eps as f32,
+            gelu_tanh: a.gelu_tanh,
+            patch_conv,
+            ln_pre,
+            layers,
+            pre_mm_norm,
+            merging_layer,
+            adapter_in,
+            adapter_out,
+            scratch: Mutex::new(Scratch::default()),
+        })
+    }
+
     fn load(a: &NcVitArgs<'_>) -> Res<Self> {
         let need = Self::weights_bytes(a) + MARGIN_BYTES;
-        let list = device_list();
-        let mut best: Option<(&'static Ctx, usize)> = None;
-        for &ord in &list {
-            let Ok(rc) = ctx_at(ord) else { continue };
-            let free = {
-                let _on = CardGuard::enter(rc);
-                card_free()
-            };
-            // Break ties toward later cards so GPU 0 retains maximum room for LLM dense trunk.
-            if free >= need && best.as_ref().is_none_or(|&(_, b)| free >= b) {
-                best = Some((rc, free));
-            }
-        }
-        let (c, _) = best.ok_or_else(|| format!("nemochonk ViT needs {:.2} GiB free VRAM", need as f64 / 1e9))?;
+        let c = pick_best_card(need)?;
         let _on = CardGuard::enter(c);
         let fx = funcs_for(c)?;
 
@@ -348,9 +434,7 @@ impl ResidentVit {
         })
     }
 
-    fn run(&self, a: &NcVitArgs<'_>) -> Res<Vec<f32>> {
-        let h_p = a.h_p;
-        let w_p = a.w_p;
+    fn run(&self, patches: &[f32], cos: &[f32], sin: &[f32], h_p: usize, w_p: usize) -> Res<Vec<f32>> {
         let n = h_p * w_p;
         let m = self.merge;
         let h_m = h_p / m;
@@ -362,14 +446,14 @@ impl ResidentVit {
         let inner = nh * hd;
         let half = hd / 2;
         let merge_in = d * m * m;
-        if n == 0 || n_merged == 0 || a.patches.len() != n * self.patch_in || a.cos.len() < n * half || a.sin.len() < n * half {
+        if n == 0 || n_merged == 0 || patches.len() != n * self.patch_in || cos.len() < n * half || sin.len() < n * half {
             return Err("invalid ViT dimensions".into());
         }
 
         let _on = CardGuard::enter(self.c);
         let mut sc = self.scratch.lock().unwrap();
-        let up_ptr = ensure_buf(&mut sc.upload_f32, a.patches.len() * 4)?;
-        let patches_f16 = ensure_buf(&mut sc.patches_f16, a.patches.len() * 2)?;
+        let up_ptr = ensure_buf(&mut sc.upload_f32, patches.len() * 4)?;
+        let patches_f16 = ensure_buf(&mut sc.patches_f16, patches.len() * 2)?;
         let x_a = ensure_buf(&mut sc.x_a, n * d * 4)?;
         let x_b = ensure_buf(&mut sc.x_b, n * d * 4)?;
         let xn_f16 = ensure_buf(&mut sc.xn_f16, n * d * 2)?;
@@ -395,10 +479,10 @@ impl ResidentVit {
         let c = self.c;
         let fx = &self.fx;
         unsafe {
-            cu::memcpy_htod_async(up_ptr, a.patches, c.stream).map_err(derr)?;
-            cu::memcpy_htod_async(cos_f32, &a.cos[..n * half], c.stream).map_err(derr)?;
-            cu::memcpy_htod_async(sin_f32, &a.sin[..n * half], c.stream).map_err(derr)?;
-            let np = a.patches.len();
+            cu::memcpy_htod_async(up_ptr, patches, c.stream).map_err(derr)?;
+            cu::memcpy_htod_async(cos_f32, &cos[..n * half], c.stream).map_err(derr)?;
+            cu::memcpy_htod_async(sin_f32, &sin[..n * half], c.stream).map_err(derr)?;
+            let np = patches.len();
             c.launch(fx.f32_to_f16, (np.div_ceil(256) as u32, 1), 256, 0, kargs!(up_ptr, patches_f16, np))?;
 
             let (n_i, d_i, nh_i, hd_i) = (n as i32, d as i32, nh as i32, hd as i32);
@@ -456,6 +540,45 @@ impl ResidentVit {
     }
 }
 
+pub(crate) fn preload(a: &NcVitRawArgs<'_>) -> bool {
+    if a.key == 0 || a.blocks.is_empty() || a.head_dim % 2 != 0 {
+        return false;
+    }
+    if cache().lock().unwrap().contains_key(&a.key) {
+        return true;
+    }
+    let loaded = match ResidentVit::load_f16(a) {
+        Ok(v) => Arc::new(v),
+        Err(e) => {
+            tracing::warn!("nemochonk ViT direct F16 CUDA preload declined ({e}); falling back");
+            return false;
+        }
+    };
+    cache().lock().unwrap().entry(a.key).or_insert(loaded);
+    true
+}
+
+pub(crate) fn run_key(
+    key: u64,
+    patches: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    h_p: usize,
+    w_p: usize,
+) -> Option<Vec<f32>> {
+    if key == 0 {
+        return None;
+    }
+    let vit = cache().lock().unwrap().get(&key).cloned()?;
+    match vit.run(patches, cos, sin, h_p, w_p) {
+        Ok(out) => Some(out),
+        Err(e) => {
+            tracing::warn!("nemochonk ViT resident CUDA failed ({e}); falling back");
+            None
+        }
+    }
+}
+
 pub(crate) fn forward(a: &NcVitArgs<'_>) -> Option<Vec<f32>> {
     if a.key == 0 || a.blocks.is_empty() || a.head_dim % 2 != 0 {
         return None;
@@ -478,7 +601,7 @@ pub(crate) fn forward(a: &NcVitArgs<'_>) -> Option<Vec<f32>> {
             map.entry(a.key).or_insert_with(|| loaded.clone()).clone()
         }
     };
-    match vit.run(a) {
+    match vit.run(a.patches, a.cos, a.sin, a.h_p, a.w_p) {
         Ok(out) => Some(out),
         Err(e) => {
             tracing::warn!("nemochonk ViT resident CUDA failed ({e}); falling back");

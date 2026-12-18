@@ -444,6 +444,7 @@ struct Dev {
     layers: Vec<LayerD>,
     remotes: Vec<RemoteNc>,
     ev_route: cs::CUevent,
+    ev_cpu: cs::CUevent,
     head: MmaSet,
     head_mat: Arc<DevMat>,
     norm: Buf,
@@ -1002,6 +1003,7 @@ impl Drop for Dev {
         self.remotes.clear();
         unsafe {
             let _ = cu::event::destroy(self.ev_route);
+            let _ = cu::event::destroy(self.ev_cpu);
         }
     }
 }
@@ -1559,14 +1561,15 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         rows
     );
 
-    let cpu_stage_bytes = (NMAX * top_k * 4).next_multiple_of(256) * 2
-        + (NMAX * lat_dim * 4).next_multiple_of(256) * 2;
+    let cpu_stage_bytes = (rows * top_k * 4).next_multiple_of(256) * 2
+        + (rows * lat_dim * 4).next_multiple_of(256) * 2;
     let cpu_stage = if has_cpu_overflow || has_vram_overflow {
         HostArena::new(cpu_stage_bytes).ok()
     } else {
         None
     };
     let ev_route = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
+    let ev_cpu = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
     let _ = placement.primary_exp_bytes;
     let _ = placement.host_cap;
     let _ = placement.use_host_arena;
@@ -1578,6 +1581,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         layers: layer_ds,
         remotes,
         ev_route,
+        ev_cpu,
         head,
         head_mat,
         norm,
@@ -1744,9 +1748,9 @@ unsafe fn wmul(
     Ok(())
 }
 
-fn cpu_stage_offsets(cfg: &Cfg) -> (usize, usize, usize, usize) {
-    let nk_bytes = (NMAX * cfg.top_k * 4).next_multiple_of(256);
-    let lat_bytes = (NMAX * cfg.latent_dim * 4).next_multiple_of(256);
+fn cpu_stage_offsets(rows: usize, cfg: &Cfg) -> (usize, usize, usize, usize) {
+    let nk_bytes = (rows * cfg.top_k * 4).next_multiple_of(256);
+    let lat_bytes = (rows * cfg.latent_dim * 4).next_multiple_of(256);
     let pidx_off = 0usize;
     let pwt_off = pidx_off + nk_bytes;
     let lat_off = pwt_off + nk_bytes;
@@ -1754,33 +1758,60 @@ fn cpu_stage_offsets(cfg: &Cfg) -> (usize, usize, usize, usize) {
     (pidx_off, pwt_off, lat_off, extra_off)
 }
 
-/// Fetch router picks and latent input into reusable scratch, then sync.
-fn fetch_cpu_overflow_inputs(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize, scr: &mut CpuOverflowScratch) -> Res<()> {
+/// Queue async DtoH copies of router picks and latent input into pinned `cpu_stage` and record `ev_cpu`.
+fn enqueue_cpu_overflow_inputs(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize) -> Res<bool> {
+    if n <= d.rows
+        && let Some(st) = &d.cpu_stage
+    {
+        let nk = n * cfg.top_k;
+        let lat_dim = cfg.latent_dim;
+        let (pidx_off, pwt_off, lat_off, _) = cpu_stage_offsets(d.rows, cfg);
+        unsafe {
+            let p_buf = st.host_mut(pidx_off, nk * 4).ok_or("cpu_stage pidx")?;
+            let w_buf = st.host_mut(pwt_off, nk * 4).ok_or("cpu_stage pwt")?;
+            let l_buf = st.host_mut(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat")?;
+            get_async(p_buf, d.pidx.ptr, c.stream)?;
+            get_async(w_buf, d.pwt.ptr, c.stream)?;
+            get_async(l_buf, d.lat_f.ptr, c.stream)?;
+        }
+        c.record_event(d.ev_cpu)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Wait for `ev_cpu` (when staged async) or fall back to stream sync, then copy into `scr`.
+fn finish_cpu_overflow_inputs(
+    c: &Ctx,
+    d: &Dev,
+    cfg: &Cfg,
+    n: usize,
+    staged: bool,
+    scr: &mut CpuOverflowScratch,
+) -> Res<()> {
     let nk = n * cfg.top_k;
     let lat_dim = cfg.latent_dim;
     scr.pidx.resize(nk, 0);
     scr.pwt.resize(nk, 0.0);
     scr.lat.resize(n * lat_dim, 0.0);
-    if n <= NMAX {
-        if let Some(st) = &d.cpu_stage {
-            let (pidx_off, pwt_off, lat_off, _) = cpu_stage_offsets(cfg);
-            unsafe {
-                let p_buf = st.host_mut(pidx_off, nk * 4).ok_or("cpu_stage pidx")?;
-                let w_buf = st.host_mut(pwt_off, nk * 4).ok_or("cpu_stage pwt")?;
-                let l_buf = st.host_mut(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat")?;
-                get_async(p_buf, d.pidx.ptr, c.stream)?;
-                get_async(w_buf, d.pwt.ptr, c.stream)?;
-                get_async(l_buf, d.lat_f.ptr, c.stream)?;
-                c.sync()?;
-                let p_src = std::slice::from_raw_parts(p_buf.as_ptr().cast::<i32>(), nk);
-                let w_src = std::slice::from_raw_parts(w_buf.as_ptr().cast::<f32>(), nk);
-                let l_src = std::slice::from_raw_parts(l_buf.as_ptr().cast::<f32>(), n * lat_dim);
-                scr.pidx.copy_from_slice(p_src);
-                scr.pwt.copy_from_slice(w_src);
-                scr.lat.copy_from_slice(l_src);
-            }
-            return Ok(());
+    if staged
+        && n <= d.rows
+        && let Some(st) = &d.cpu_stage
+    {
+        unsafe { cu::event::synchronize(d.ev_cpu) }.map_err(derr)?;
+        let (pidx_off, pwt_off, lat_off, _) = cpu_stage_offsets(d.rows, cfg);
+        let p_buf = st.host_read(pidx_off, nk * 4).ok_or("cpu_stage pidx read")?;
+        let w_buf = st.host_read(pwt_off, nk * 4).ok_or("cpu_stage pwt read")?;
+        let l_buf = st.host_read(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat read")?;
+        unsafe {
+            let p_src = std::slice::from_raw_parts(p_buf.as_ptr().cast::<i32>(), nk);
+            let w_src = std::slice::from_raw_parts(w_buf.as_ptr().cast::<f32>(), nk);
+            let l_src = std::slice::from_raw_parts(l_buf.as_ptr().cast::<f32>(), n * lat_dim);
+            scr.pidx.copy_from_slice(p_src);
+            scr.pwt.copy_from_slice(w_src);
+            scr.lat.copy_from_slice(l_src);
         }
+        return Ok(());
     }
     unsafe {
         cu::memcpy_dtoh_async(&mut scr.pidx, d.pidx.ptr, c.stream).map_err(derr)?;
@@ -1927,30 +1958,82 @@ fn eval_cpu_overflow_moe(
         }
     }
     if any {
+        let mut active: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tot_rows = 0usize;
         for (e, list) in scr.by_exp[..cfg.num_experts].iter().enumerate() {
-            if list.is_empty() {
-                continue;
+            if !list.is_empty() {
+                active.push((e, tot_rows, list.len()));
+                tot_rows += list.len();
             }
-            let b = list.len();
-            let [w1, w2] = &m_cpu.experts[e];
-            scr.x_e.resize(b * lat_dim, 0.0);
-            for (j, &(t, _)) in list.iter().enumerate() {
-                scr.x_e[j * lat_dim..(j + 1) * lat_dim]
-                    .copy_from_slice(&scr.lat[t * lat_dim..(t + 1) * lat_dim]);
+        }
+        if active.len() >= 4 {
+            #[derive(Clone, Copy)]
+            struct MutPtr(*mut f32);
+            unsafe impl Send for MutPtr {}
+            unsafe impl Sync for MutPtr {}
+
+            scr.y_e.resize(tot_rows * lat_dim, 0.0);
+            let y_ptr = MutPtr(scr.y_e.as_mut_ptr());
+            let by_exp = &scr.by_exp;
+            let lat = &scr.lat;
+            pool.run_rows(active.len(), &|lo, hi| {
+                let y_dst = y_ptr;
+                let max_b = active[lo..hi].iter().map(|&(_, _, b)| b).max().unwrap_or(1);
+                let mut x_e = vec![0.0f32; max_b * lat_dim];
+                let mut h_e = Vec::new();
+                for &(e, row_off, b) in &active[lo..hi] {
+                    let list = &by_exp[e];
+                    let [w1, w2] = &m_cpu.experts[e];
+                    for (j, &(t, _)) in list.iter().enumerate() {
+                        x_e[j * lat_dim..(j + 1) * lat_dim]
+                            .copy_from_slice(&lat[t * lat_dim..(t + 1) * lat_dim]);
+                    }
+                    let inter = w1.rows();
+                    if h_e.len() < b * inter {
+                        h_e.resize(b * inter, 0.0);
+                    }
+                    w1.matmat(&x_e[..b * lat_dim], b, &mut h_e[..b * inter], None);
+                    for v in &mut h_e[..b * inter] {
+                        *v = clamped_relu2(*v, cfg.clamp_scale);
+                    }
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts_mut(y_dst.0.add(row_off * lat_dim), b * lat_dim)
+                    };
+                    w2.matmat(&h_e[..b * inter], b, out_slice, None);
+                }
+            });
+            for &(e, row_off, _) in &active {
+                for (j, &(t, w)) in by_exp[e].iter().enumerate() {
+                    let dst = &mut scr.extra[t * lat_dim..(t + 1) * lat_dim];
+                    let src = &scr.y_e[(row_off + j) * lat_dim..(row_off + j + 1) * lat_dim];
+                    for (a, &v) in dst.iter_mut().zip(src) {
+                        *a += w * v;
+                    }
+                }
             }
-            let inter = w1.rows();
-            scr.h_e.resize(b * inter, 0.0);
-            w1.matmat(&scr.x_e[..b * lat_dim], b, &mut scr.h_e[..b * inter], Some(pool));
-            for v in &mut scr.h_e[..b * inter] {
-                *v = clamped_relu2(*v, cfg.clamp_scale);
-            }
-            scr.y_e.resize(b * lat_dim, 0.0);
-            w2.matmat(&scr.h_e[..b * inter], b, &mut scr.y_e[..b * lat_dim], Some(pool));
-            for (j, &(t, w)) in list.iter().enumerate() {
-                let dst = &mut scr.extra[t * lat_dim..(t + 1) * lat_dim];
-                let src = &scr.y_e[j * lat_dim..(j + 1) * lat_dim];
-                for (a, &v) in dst.iter_mut().zip(src) {
-                    *a += w * v;
+        } else {
+            for &(e, _, b) in &active {
+                let list = &scr.by_exp[e];
+                let [w1, w2] = &m_cpu.experts[e];
+                scr.x_e.resize(b * lat_dim, 0.0);
+                for (j, &(t, _)) in list.iter().enumerate() {
+                    scr.x_e[j * lat_dim..(j + 1) * lat_dim]
+                        .copy_from_slice(&scr.lat[t * lat_dim..(t + 1) * lat_dim]);
+                }
+                let inter = w1.rows();
+                scr.h_e.resize(b * inter, 0.0);
+                w1.matmat(&scr.x_e[..b * lat_dim], b, &mut scr.h_e[..b * inter], Some(pool));
+                for v in &mut scr.h_e[..b * inter] {
+                    *v = clamped_relu2(*v, cfg.clamp_scale);
+                }
+                scr.y_e.resize(b * lat_dim, 0.0);
+                w2.matmat(&scr.h_e[..b * inter], b, &mut scr.y_e[..b * lat_dim], Some(pool));
+                for (j, &(t, w)) in list.iter().enumerate() {
+                    let dst = &mut scr.extra[t * lat_dim..(t + 1) * lat_dim];
+                    let src = &scr.y_e[j * lat_dim..(j + 1) * lat_dim];
+                    for (a, &v) in dst.iter_mut().zip(src) {
+                        *a += w * v;
+                    }
                 }
             }
         }
@@ -1959,17 +2042,17 @@ fn eval_cpu_overflow_moe(
 
 fn push_extra_acc(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize, extra: &[f32]) -> Res<()> {
     let bytes = n * cfg.latent_dim * 4;
-    if n <= NMAX {
-        if let Some(st) = &d.cpu_stage {
-            let (_, _, _, extra_off) = cpu_stage_offsets(cfg);
-            let dst = st.host_mut(extra_off, bytes).ok_or("cpu_stage extra")?;
-            unsafe {
-                let f_dst = std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f32>(), n * cfg.latent_dim);
-                f_dst.copy_from_slice(&extra[..n * cfg.latent_dim]);
-                put_async(d.extra_acc.ptr, dst, c.stream)?;
-            }
-            return Ok(());
+    if n <= d.rows
+        && let Some(st) = &d.cpu_stage
+    {
+        let (_, _, _, extra_off) = cpu_stage_offsets(d.rows, cfg);
+        let dst = st.host_mut(extra_off, bytes).ok_or("cpu_stage extra")?;
+        unsafe {
+            let f_dst = std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f32>(), n * cfg.latent_dim);
+            f_dst.copy_from_slice(&extra[..n * cfg.latent_dim]);
+            put_async(d.extra_acc.ptr, dst, c.stream)?;
         }
+        return Ok(());
     }
     unsafe { htod(d.extra_acc.ptr, &extra[..n * cfg.latent_dim]) }
 }
@@ -1984,8 +2067,9 @@ fn run_cpu_overflow_moe(
     cfg: &Cfg,
     n: usize,
 ) -> Res<()> {
+    let staged = enqueue_cpu_overflow_inputs(c, d, cfg, n)?;
     let mut scr = d.cpu_scr.lock().unwrap();
-    fetch_cpu_overflow_inputs(c, d, cfg, n, &mut scr)?;
+    finish_cpu_overflow_inputs(c, d, cfg, n, staged, &mut scr)?;
     eval_cpu_overflow_moe(&d.model, m_cpu, homes, true, cfg, n, &mut scr);
     push_extra_acc(c, d, cfg, n, &scr.extra)?;
     Ok(())
@@ -2597,12 +2681,10 @@ unsafe fn run_step(
                             if has_peers {
                                 c.record_event(d.ev_route)?;
                             }
-                            let mut cpu_guard = if cpu_overflow {
-                                let mut scr = d.cpu_scr.lock().unwrap();
-                                fetch_cpu_overflow_inputs(c, d, cfg, n, &mut scr)?;
-                                Some(scr)
+                            let cpu_staged = if cpu_overflow {
+                                enqueue_cpu_overflow_inputs(c, d, cfg, n)?
                             } else {
-                                None
+                                false
                             };
                             if has_peers {
                                 let gtot = (nk * lat_dim) as u64;
@@ -2794,7 +2876,7 @@ unsafe fn run_step(
                                     exp_i
                                 ),
                             )?;
-                            if cpu_guard.is_some() || has_peers {
+                            if cpu_overflow || has_peers {
                                 // Overlap shared expert on GPU 0 while peers / CPU evaluate routed experts.
                                 wmul(c, hfx, b, &m.mats[2], b.x16.ptr, d.sh_h.ptr, n)?;
                                 let stot = (n * exp_dim) as u64;
@@ -2808,8 +2890,10 @@ unsafe fn run_step(
                                 wmul(c, hfx, b, &m.mats[3], b.m16.ptr, d.sh_out.ptr, n)?;
                                 shared_done = true;
                             }
-                            if let Some(ref mut scr) = cpu_guard {
-                                eval_cpu_overflow_moe(&d.model, m_cpu, &m.homes, true, cfg, n, scr);
+                            if cpu_overflow {
+                                let mut scr = d.cpu_scr.lock().unwrap();
+                                finish_cpu_overflow_inputs(c, d, cfg, n, cpu_staged, &mut scr)?;
+                                eval_cpu_overflow_moe(&d.model, m_cpu, &m.homes, true, cfg, n, &mut scr);
                                 push_extra_acc(c, d, cfg, n, &scr.extra)?;
                             }
                             if has_peers {
@@ -2891,12 +2975,10 @@ unsafe fn run_step(
                             if has_peers {
                                 c.record_event(d.ev_route)?;
                             }
-                            let mut cpu_guard = if run_cpu_dec {
-                                let mut scr = d.cpu_scr.lock().unwrap();
-                                fetch_cpu_overflow_inputs(c, d, cfg, n, &mut scr)?;
-                                Some(scr)
+                            let cpu_staged = if run_cpu_dec {
+                                enqueue_cpu_overflow_inputs(c, d, cfg, n)?
                             } else {
-                                None
+                                false
                             };
 
                             if has_peers {
@@ -3089,8 +3171,10 @@ unsafe fn run_step(
                                 shared_done = true;
                             }
 
-                            if let Some(ref mut scr) = cpu_guard {
-                                eval_cpu_overflow_moe(&d.model, m_cpu, &m.homes, false, cfg, n, scr);
+                            if run_cpu_dec {
+                                let mut scr = d.cpu_scr.lock().unwrap();
+                                finish_cpu_overflow_inputs(c, d, cfg, n, cpu_staged, &mut scr)?;
+                                eval_cpu_overflow_moe(&d.model, m_cpu, &m.homes, false, cfg, n, &mut scr);
                                 push_extra_acc(c, d, cfg, n, &scr.extra)?;
                             }
 
