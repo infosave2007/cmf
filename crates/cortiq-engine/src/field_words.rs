@@ -77,6 +77,18 @@ fn pack(rows: &mut [f32], tokens: &[(usize, usize)], words: &[(usize, usize)]) -
     Ok(out)
 }
 
+/// Longest question the field reads.
+const MAX_BYTES: usize = 2048;
+const MAX_WORDS: usize = 64;
+const MAX_TOKENS: usize = 240;
+
+/// Whether the question is short enough for [`packet`].
+pub fn fits(p: &crate::Pipeline, text: &str) -> bool {
+    text.len() <= MAX_BYTES
+        && spans(text).len() <= MAX_WORDS
+        && p.tokenizer.encode_plain(text).len() <= MAX_TOKENS
+}
+
 /// Extract one R97 packet: count (u32 LE), then gain (f32 LE) and 768
 /// signed bytes per word. Run on a dedicated base pipeline: like a φ probe,
 /// this starts at position zero and discards sequence state after use.
@@ -86,13 +98,19 @@ pub fn packet(p: &mut crate::Pipeline, text: &str) -> Result<Vec<u8>> {
         "field needs the unoverlaid Embryo-340M backbone"
     );
     ensure!(
-        text.len() <= 2048 && !text.contains(['<', '>', '\r', '\n', '\0']),
+        text.len() <= MAX_BYTES && !text.contains(['<', '>', '\r', '\n', '\0']),
         "expected a single plain-text field query"
     );
     let words = spans(text);
-    ensure!((1..=64).contains(&words.len()), "expected 1..64 words");
+    ensure!(
+        (1..=MAX_WORDS).contains(&words.len()),
+        "expected 1..{MAX_WORDS} words"
+    );
     let q = p.tokenizer.encode_plain(text);
-    ensure!((1..=240).contains(&q.len()), "expected 1..240 tokens");
+    ensure!(
+        (1..=MAX_TOKENS).contains(&q.len()),
+        "expected 1..{MAX_TOKENS} tokens"
+    );
     let mut offsets = Vec::with_capacity(q.len());
     let mut pos = 0;
     for &id in &q {

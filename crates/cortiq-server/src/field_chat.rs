@@ -157,6 +157,10 @@ fn sentence(reply: &Result<Value>, question: &str) -> String {
             "No answer: the question is about something this table does not hold.",
             "Ответа нет: вопрос о том, чего в этой таблице нет.",
         ),
+        Some("question_too_long") => pick(
+            "No answer: the question is too long. Ask it in one short sentence.",
+            "Ответа нет: вопрос слишком длинный. Задайте его одним коротким предложением.",
+        ),
         _ => pick(
             "No answer: the question could not be read with confidence. Try other words.",
             "Ответа нет: вопрос не удалось уверенно прочитать. Спросите другими словами.",
@@ -463,6 +467,9 @@ mod tests {
         let refused = json!({"answer":null,"blocked":true,"reason":"unexplained_words","words":["kids","red"]});
         assert!(say(refused.clone(), "Which?").ends_with("condition: kids, red"));
         assert!(say(refused, "Какая?").starts_with("Ответа нет"));
+        let long = json!({"answer":null,"blocked":true,"reason":"question_too_long"});
+        assert!(say(long.clone(), "Which?").contains("too long"));
+        assert!(say(long, "Какая?").contains("слишком длинный"));
         assert!(sentence(&Err(anyhow::anyhow!("x")), "Which?").contains("whole numbers"));
     }
 

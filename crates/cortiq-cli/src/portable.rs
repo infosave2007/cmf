@@ -276,11 +276,11 @@ pub(crate) fn edit(action: Action) -> Result<()> {
             let method = field
                 .topic(&mut p, &schema)?
                 .learn(&mut p, prompt, table, confirm)?;
-            if !method.words().is_empty() {
-                eprintln!("accepted for this topic: {}", method.words().join(", "));
-            }
             let mut book = field::Book::read(&bundle)?;
-            book.add(method)?;
+            let words = book.teach(method)?;
+            if !words.is_empty() {
+                eprintln!("accepted for this topic: {}", words.join(", "));
+            }
             bundle["methods"] = serde_json::to_value(book)?;
             load(&model)?
         }

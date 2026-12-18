@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.52] — 2026-12-18
+
+### Fixed
+- Table memory: a preview, a lesson and an answer now read the question through one check. `cortiq memory learn` stored a
+  question with a condition the table cannot apply ("... if it rains"), and that very question was then refused.
+- A confirmed lesson for a method the topic already has adds its new words to it, and the earlier words stay. Before, the
+  refusal offered to confirm the unknown word, and the lesson failed with `method already exists`.
+- `Book::open` refuses word vectors made before a topic was taught. It only noticed removed topics, so a new one was
+  reported as `absent_topic`. `cortiq serve` was not affected: it reads the file once.
+- A question too long for the quantity skill (128 tokens with the column names) is refused with `question_too_long`.
+  Before, the skill was left out without a word; a question over 64 words ended in an error instead of an answer.
+
 ## [0.9.51] — 2026-12-18
 
 ### Added

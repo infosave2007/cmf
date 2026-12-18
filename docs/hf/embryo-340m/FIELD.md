@@ -43,6 +43,16 @@ question needs its table. **中文。** 通过服务器使用时，把问题和�
 CMF_FIELD_PROJECT=demo cortiq serve "$M" --host 127.0.0.1 --port 8000
 ```
 
+**RU.** Так же отвечает сервер агенту, который прислал свои функции в `tools`:
+таблицу знакомой темы он либо считает, либо отказывается отвечать. Чтобы такая
+таблица попала в функцию клиента («сохрани эту таблицу»), передайте
+`"tool_choice": "required"` или имя функции. **EN.** An agent that offers its own
+functions in `tools` gets the same: a table of a taught topic is either computed
+or declined. To pass such a table to a client function ("save this table"), send
+`"tool_choice": "required"` or name the function. **中文。** 若智能体在 `tools`
+中提供了自己的函数，行为相同：已学主题的表格要么被计算，要么被拒答。如需把这样的表格交给客户端函数
+（“保存这张表”），请传入 `"tool_choice": "required"` 或指定函数名。
+
 ## Пример / Walkthrough / 示例
 
 ```bash
@@ -109,7 +119,10 @@ was made from still has it. Do not put secrets in command lines.
 Числа словами («второй», «двух») отклоняются, как и цифры. Чтобы тема приняла новое слово,
 подтвердите урок с ним: предпросмотр показывает такие слова в `new_words`. Если
 вопрос всё же удалось прочитать, отказ содержит `reading`: операцию и колонку,
-которые можно показать человеку и подтвердить уроком.
+которые можно показать человеку и подтвердить уроком. Если метод у темы уже есть,
+такой урок добавит к нему новые слова, прежние останутся. Подтверждайте слово, только если
+оно не сужает таблицу: после урока «старых лоз» тема посчитает все лозы, а не только старые. Вопрос, который сам был бы
+отклонён, уроком не станет: предпросмотр, урок и ответ проходят одну проверку.
 
 **EN.** The tool always computes over the whole table and cannot apply a
 condition ("electric vans", "in the first two shops"). So every word of the
@@ -120,14 +133,25 @@ used in three or more topics. Otherwise the result is `unexplained_words` with t
 written as words ("second", "two") are refused like digits. To let a topic accept a word, confirm a lesson that
 uses it: the preview lists such words in `new_words`. If the question could be
 read all the same, the refusal has `reading`, the operation and column to show
-to the user and to confirm with a lesson.
+to the user and to confirm with a lesson. When the topic already has the method,
+such a lesson adds its new words and the earlier ones stay. Confirm a word only if it
+does not narrow the table: after a lesson with "old vines" the topic counts all vines, not only the old ones. A question that would
+be refused cannot be taught: preview, lesson and answer share one check.
 
 **中文。** 该工具总是计算整张表，无法处理附加条件（如“电动货车”“前两家店”）。
 因此问题中的每个词都必须能由主题结构、该主题已确认的课程用词，或连接词词库（按第 7 层激活值比较）来解释。
 词库取自两种语言的 1,800 个自然问句，只收录出现在三个及以上主题中的词；否则返回 `unexplained_words` 并列出这些词。
 用文字写出的数字（如“第二”“两家”）与阿拉伯数字一样会被拒绝。若要让主题接受某个词，请确认一条使用该词的课程；
 预览会在 `new_words` 中显示这些词。如果问题仍可读懂，拒绝结果会包含 `reading`
-（运算和列），可展示给用户并通过一条课程确认。
+（运算和列），可展示给用户并通过一条课程确认。若该主题已有此方法，这条课程会为它添加新词，
+原有的词保持不变。只有当某个词不会缩小表格范围时才应确认：若用“老葡萄藤”授课，该主题之后会统计所有葡萄藤，而不只是老的。会被拒绝的问题无法作为课程：预览、课程和回答使用同一检查。
+
+**Предел / Limit / 限制.** Лучше всего читаются обычные формулировки. На 120
+вопросах, которые независимый автор написал вольно, файл верно ответил на 27,
+на остальные отказался отвечать, неверных вызовов не было. / Plain wording reads
+best. Of 120 questions an independent author wrote in free wording, the file
+answered 27 right and declined the rest, with no wrong call. / 常规问法效果最好。
+对独立作者随意撰写的 120 个问题，文件答对 27 个，其余拒绝作答，没有错误调用。
 
 The bank is the optional asset `plain.bin`. Files without it keep working but
 do not run this check; `memory install-field` adds it to such a file.
@@ -141,7 +165,8 @@ do not run this check; `memory install-field` adds it to such a file.
 названия из схемы и вопрос и отвечает одной буквой. Таблицу навык не видит.
 Если он уверен не меньше чем на 99 %, величину выбирает он, иначе с ним должны
 согласиться три прежних голоса. Операцию по-прежнему выбирают только они.
-Когда навык видит, что вопрос о другом, ответ `more_than_the_table`.
+Когда навык видит, что вопрос о другом, ответ `more_than_the_table`. Вопрос, который
+навык не может прочитать целиком (примерно от 100 токенов), отклоняется: `question_too_long`.
 
 **EN.** "How many rows", "how many seats per row" and "how many seats in all"
 ask about three different quantities. The DTG-MA skill tells them apart: a soft
@@ -151,14 +176,15 @@ question only; the model reads the schema's labels and the question and answers
 with one letter. The skill never sees the table. At 99 % confidence or more it
 picks the quantity; below that the three earlier votes must agree with it. The
 operation is still picked by those votes alone. When the skill reads a question
-about something else, the result is `more_than_the_table`.
+about something else, the result is `more_than_the_table`. A question the skill
+cannot read whole (from about 100 tokens) is refused: `question_too_long`.
 
 **中文。** “多少排”“每排多少座”“总共多少座”是三个不同的量。DTG-MA 技能负责区分它们：
 它是覆盖全部 16 层神经元的软掩码，每个神经元一个 0 到 1 之间的数，共 245 KB。
 模型权重既不改变也不复制。掩码只在处理一个问题时生效；模型读取主题结构中的名称和
 问题，用一个字母作答。该技能看不到表格。置信度达到 99 % 时由它决定量，否则原有的
 三个投票必须与它一致。运算仍只由这三个投票决定。若技能判断问题问的是别的内容，
-则返回 `more_than_the_table`。
+则返回 `more_than_the_table`。技能无法完整读取的问题（约 100 个 token 以上）会被拒绝：`question_too_long`。
 
 The skill is the optional asset `role.dtg`. Without it the three votes pick the
 quantity alone, as before; `memory install-field` adds it.
