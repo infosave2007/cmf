@@ -10,7 +10,7 @@ use cortiq_engine::{
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -129,8 +129,28 @@ fn checked(path: &Path) -> Result<CmfModel> {
     Ok(model)
 }
 
+/// Where the current header stands: offset and length.
+fn header_at(path: &Path) -> Result<(u64, u64)> {
+    let mut envelope = [0; 0x20];
+    File::open(path)?.read_exact(&mut envelope)?;
+    let word = |at: usize| u64::from_le_bytes(envelope[at..at + 8].try_into().unwrap());
+    Ok((word(0x10), word(0x18)))
+}
+
+/// A header in front of the tensors is not cut off by [`one_header`]. Blank it
+/// when it held a memory, or what an edit removed would stay readable there.
+fn blank_old_header(path: &Path, (at, len): (u64, u64)) -> Result<()> {
+    if at < header_at(path)?.0 {
+        let mut file = File::options().write(true).open(path)?;
+        file.seek(SeekFrom::Start(at))?;
+        std::io::copy(&mut std::io::repeat(b' ').take(len), &mut file)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Leave the current header alone at the end of the file: a copy does not grow
-/// with every edit, and nothing an edit removed stays readable in it.
+/// with every edit, and no earlier appended header stays readable in it.
 fn one_header(path: &Path) -> Result<()> {
     let (before, after) = CmfModel::trim_header_tail(path)?;
     if before == after {
@@ -307,11 +327,18 @@ pub(crate) fn edit(action: Action) -> Result<()> {
     bundle["memory"] = serde_json::to_value(&memory)?;
     validate_field(&bundle)?;
     let expected = bundle.clone();
+    let old = prov
+        .is_some_and(|p| p.get(KEY).is_some())
+        .then(|| header_at(temp.path()))
+        .transpose()?;
     drop(model);
     CmfModel::update_header_append(temp.path(), |h| {
         h.provenance.get_or_insert_with(|| json!({}))[KEY] = bundle;
     })?;
     one_header(temp.path())?;
+    if let Some(old) = old {
+        blank_old_header(temp.path(), old)?;
+    }
     let reopened = checked(temp.path())?;
     ensure!(load(&reopened)? == memory, "memory readback failed");
     ensure!(
@@ -324,6 +351,9 @@ pub(crate) fn edit(action: Action) -> Result<()> {
         "bundle readback failed"
     );
     drop(reopened);
+    // A temporary file is readable by its owner only; the copy is as open as the source.
+    temp.as_file()
+        .set_permissions(std::fs::metadata(path)?.permissions())?;
     temp.persist_noclobber(out)?;
     println!(
         "{} cards, {} tool schemas -> {}",

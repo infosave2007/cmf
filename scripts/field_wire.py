@@ -125,6 +125,16 @@ def test(port):
     for damaged in (TABLE.replace("29", "2 9"), TABLE + "\nZeta", TABLE.split("\n")[0]):
         route, _, _, content = chat(port, [{"role": "user", "content": QUESTION + "\n" + damaged}])
         assert route == "field_blocked" and "1000000" in content, content
+    # A blank spreadsheet cell beside "1,200", and a bare name under the table: never a shorter or shifted table.
+    tabs = TABLE.replace(",", "\t")
+    for damaged in (tabs.replace("7\tDelta\t29", "1,200\tDelta\t"), tabs.replace("7\tDelta\t29", "Delta\t21,5"), tabs + "\nZeta\t\t"):
+        for message in (QUESTION + "\n" + damaged, damaged + "\n" + QUESTION, damaged + "\n\n" + QUESTION):
+            route, _, _, content = chat(port, [{"role": "user", "content": message}])
+            assert route == "field_blocked" and "1000000" in content, (message, content)
+    route, _, _, content = chat(port, [{"role": "user", "content": TABLE + "\nZeta\n" + QUESTION}])
+    assert route == "field_blocked" and "1000000" in content, content
+    # Two commas in the question do not make it a row of the table.
+    assert chat(port, [{"role": "user", "content": TABLE + "\nWhich, please, theatre?"}])[0] == "field_blocked"
     other = "id,price,weight\nA,1,2\nB,3,4"  # columns of no taught topic: ordinary chat
     assert not chat(port, [{"role": "user", "content": QUESTION + "\n" + other}])[0].startswith("field")
     chat(port, turns, fail=True, tools=TOOLS, tool_choice="none")

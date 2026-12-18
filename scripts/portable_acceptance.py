@@ -130,6 +130,7 @@ def main():
         assert not child.exists()
         run(*remember, "--key", KEY, "--key", ALIAS)
         original = digest(child)
+        assert child.stat().st_mode == args.model.stat().st_mode
         run(*remember, "--key", "New key", reject="already exists")
         assert digest(child) == original
         run("verify", child)

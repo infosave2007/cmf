@@ -32,38 +32,88 @@ fn text(m: &ChatMessage) -> Result<&str> {
 /// A message with one question and one pasted table (commas or tabs, the
 /// table first or last, with or without a code fence): the question and the
 /// table as the engine reads it. Rows are not checked here: the engine must
-/// refuse a damaged table, not leave it to ordinary chat.
+/// refuse a damaged table, not leave it to ordinary chat. So a row that does
+/// not line up with the header is passed on in a form it refuses, and a cell
+/// never moves into another column.
 fn pasted(message: &str) -> Option<(String, String)> {
-    let lines: Vec<_> = message
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("```"))
-        .collect();
     fn cells(line: &str, mark: char) -> Vec<&str> {
         line.split(mark).map(str::trim).collect()
     }
+    // The header: the three names stand together, and only empty cells (a
+    // spreadsheet selection wider than the table) may stand around them.
     let header = |line: &str, mark: char| {
-        let names = cells(line, mark);
-        names.len() == 3
-            && names.contains(&"id")
+        let all = cells(line, mark);
+        let at = all.iter().position(|n| !n.is_empty())?;
+        let names = all.get(at..at + 3)?;
+        let named = names.contains(&"id")
             && names.iter().all(|n| !n.is_empty() && !n.contains(' '))
+            && all[at + 3..].iter().all(|n| n.is_empty());
+        named.then_some((at, all.len()))
     };
-    let (start, mark) = lines.iter().enumerate().find_map(|(i, l)| {
-        let mark = [',', '\t'].into_iter().find(|&m| header(l, m))?;
-        Some((i, mark))
-    })?;
-    let end = if start > 0 {
-        lines.len()
-    } else {
-        let rows = lines.iter().take_while(|l| cells(l, mark).len() == 3);
-        rows.count()
-    };
-    let question = [&lines[..start], &lines[end..]].concat().join(" ");
-    let table: Vec<_> = lines[start..end]
-        .iter()
-        .map(|l| cells(l, mark).join(","))
+    // `None`: a blank line or a code fence, the end of a paragraph.
+    let lines: Vec<_> = message
+        .lines()
+        .map(|l| (!l.trim().is_empty() && !l.trim().starts_with("```")).then_some(l))
         .collect();
-    (!question.is_empty()).then(|| (question, table.join("\n")))
+    let (start, mark, at, width) = lines.iter().enumerate().find_map(|(i, l)| {
+        [',', '\t']
+            .into_iter()
+            .find_map(|m| header((*l)?, m).map(|(at, width)| (i, m, at, width)))
+    })?;
+    let written = |part: &[Option<&str>]| {
+        part.iter()
+            .flatten()
+            .map(|l| l.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let (mut question, mut rows) = (written(&lines[..start]), &lines[start + 1..]);
+    if question.is_empty() {
+        // Table first: the question is the next paragraph, or the last line.
+        let last = rows.iter().rposition(Option::is_some)?;
+        let cut = rows[..last]
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(last);
+        let number = |c: &&str| {
+            c.starts_with(|c: char| c.is_ascii_digit()) && !c.contains(char::is_alphabetic)
+        };
+        if cut == last
+            && cells(rows[last]?, mark)
+                .iter()
+                .filter(|&c| number(c))
+                .count()
+                > 1
+        {
+            return None; // one more row: a table without a question
+        }
+        question = written(&rows[cut..]);
+        rows = &rows[..cut];
+    }
+    let row = |line: &str| {
+        // In a table with tabs a comma belongs to the cell: "1,200".
+        let all: Vec<_> = cells(line, mark)
+            .iter()
+            .map(|c| c.replace(',', ";"))
+            .collect();
+        let fits = (at + 3..=width).contains(&all.len())
+            && all
+                .iter()
+                .enumerate()
+                .all(|(i, c)| (at..at + 3).contains(&i) || c.is_empty());
+        if fits {
+            all[at..at + 3].join(",")
+        } else {
+            all.join(";")
+        }
+    };
+    let table: Vec<_> = lines[start..=start]
+        .iter()
+        .chain(rows)
+        .flatten()
+        .map(|l| row(l))
+        .collect();
+    Some((question, table.join("\n")))
 }
 
 /// The engine's reply to a pasted table as a sentence for the person.
@@ -361,18 +411,48 @@ mod tests {
             assert_eq!(pasted(s), None, "{s}");
         }
         // Damaged rows stay in the table for the engine to refuse.
-        let table = |s| pasted(s).unwrap().1;
+        let table = |s: &str| pasted(s).unwrap().1;
         assert_eq!(
             table("Which?\nid,rows,seats\nA,1 200,2"),
             "id,rows,seats\nA,1 200,2"
         );
         assert_eq!(
             table("Which?\nid,rows,seats\nA,1\nB,3,4"),
-            "id,rows,seats\nA,1\nB,3,4"
+            "id,rows,seats\nA;1\nB,3,4"
         );
+        // A comma inside a cell and a blank cell never make up a whole row.
+        for (row, want) in [
+            ("A\t1,200\t2", "A,1;200,2"),
+            ("A\t1,200\t", "A,1;200,"),
+            ("A\t21,5", "A;21;5"),
+            ("A\t1\t2\t3", "A;1;2;3"),
+            ("\t1\t2", ",1,2"),
+        ] {
+            let want = format!("id,rows,seats\n{want}");
+            assert_eq!(table(&format!("Which?\nid\trows\tseats\n{row}")), want);
+            assert_eq!(table(&format!("id\trows\tseats\n{row}\nWhich?")), want);
+        }
+        // A wider selection: the empty columns around the table are dropped.
         assert_eq!(
-            table("id\trows\tseats\nA\t1,200\t2\nWhich?"),
-            "id,rows,seats\nA,1,200,2"
+            table("Which?\n\tid\trows\tseats\t\n\tA\t1\t2\t\n\tB\t3\t4\nC\t5\t6\t7\t"),
+            "id,rows,seats\nA,1,2\nB,3,4\nC;5;6;7;"
+        );
+        // Table first: a damaged row stays in it, commas in the question are fine.
+        let both = |s: &str| pasted(s).unwrap();
+        for gap in ["\n", "\n\n", "\n```\n"] {
+            assert_eq!(
+                both(&format!(
+                    "id,rows,seats\nA,1,2\nVega{gap}Which, of all, is it?"
+                )),
+                (
+                    "Which, of all, is it?".into(),
+                    "id,rows,seats\nA,1,2\nVega".into()
+                )
+            );
+        }
+        assert_eq!(
+            both("id,rows,seats\nA,1,2\n\nOne more.\nWhich?\n").0,
+            "One more. Which?"
         );
     }
 

@@ -78,7 +78,7 @@ def main():
 
     before = sha(model)
     baseline = data("selftest", model)
-    assert baseline["field_assets_verified"] and all(x["pass"] for x in baseline["live"])
+    assert baseline["field_assets_verified"] and baseline["live"] and all(x["pass"] for x in baseline["live"])
     assert not data("memory", "list", model)["methods"]
     blocked(ask(model, other[1], fresh), "absent_topic")
     for q, role, answer in zip(prompts, ["a", "b", "mul"], [21, 17, 165]):
