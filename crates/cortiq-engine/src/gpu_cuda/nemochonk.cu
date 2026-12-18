@@ -103,18 +103,18 @@ extern "C" __global__ void nc_wide_read_norm(const float* __restrict__ streams, 
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
     __shared__ float sw[8];
-    __shared__ float red[8];
+    __shared__ float red[32];
     if (tid < nr) sw[tid] = sigmoidf(read_logit[tid]);
     __syncthreads();
 
     const float* st = streams + (size_t)t * nr * dim;
-    float vals[24];
+    float vals[8];
     float ss = 0.0f;
     for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         float acc = 0.0f;
         for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
         out_f32[(size_t)t * dim + d] = acc;
-        if (k < 24) vals[k] = acc;
+        if (k < 8) vals[k] = acc;
         ss += acc * acc;
     }
     ss = warp_sum(ss);
@@ -129,7 +129,7 @@ extern "C" __global__ void nc_wide_read_norm(const float* __restrict__ streams, 
     const float inv = red[0];
     for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         const size_t at = (size_t)t * dim + d;
-        const float raw = (k < 24) ? vals[k] : out_f32[at];
+        const float raw = (k < 8) ? vals[k] : out_f32[at];
         const float y = raw * inv * norm_w[d];
         out_f32[at] = y;
         if (p0) put2(p0, p1, at, y);
@@ -139,7 +139,7 @@ extern "C" __global__ void nc_wide_read_norm(const float* __restrict__ streams, 
 
 // Dual wide-read + RMSNorm in one launch: computes both `attn_in` (slot 0) and
 // `shortcut_in` (slot 1, reading pre-mixer streams) on MoE layers.
-// Grid: (n, 2), Block: 256.
+// Grid: (n, 2), Block: 1024.
 extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
                                               const float* __restrict__ rl0, const float* __restrict__ nw0,
                                               float* __restrict__ out0, u16* __restrict__ p0_0, u16* __restrict__ p1_0, u16* __restrict__ f16_0,
@@ -159,18 +159,18 @@ extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
     __shared__ float sw[8];
-    __shared__ float red[8];
+    __shared__ float red[32];
     if (tid < nr) sw[tid] = sigmoidf(rl[tid]);
     __syncthreads();
 
     const float* st = streams + (size_t)t * nr * dim;
-    float vals[24];
+    float vals[8];
     float ss = 0.0f;
     for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         float acc = 0.0f;
         for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
         out[(size_t)t * dim + d] = acc;
-        if (k < 24) vals[k] = acc;
+        if (k < 8) vals[k] = acc;
         ss += acc * acc;
     }
     ss = warp_sum(ss);
@@ -185,7 +185,7 @@ extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
     const float inv = red[0];
     for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         const size_t at = (size_t)t * dim + d;
-        const float raw = (k < 24) ? vals[k] : out[at];
+        const float raw = (k < 8) ? vals[k] : out[at];
         const float y = raw * inv * nw_w[d];
         out[at] = y;
         if (p0) put2(p0, p1, at, y);
@@ -194,7 +194,7 @@ extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
 }
 
 // Wide read (no RMSNorm) for final readout, followed by RMSNorm -> planes/f16.
-// Grid: (1, 1), Block: 256 (reads row `row_idx` of `streams`).
+// Grid: (1, 1), Block: 1024 (reads row `row_idx` of `streams`).
 extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ streams, const float* __restrict__ read_logit,
                                                 const float* __restrict__ norm_w, float eps,
                                                 float* __restrict__ out_f32, u16* __restrict__ p0,
@@ -204,18 +204,18 @@ extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ stream
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
     __shared__ float sw[8];
-    __shared__ float red[8];
+    __shared__ float red[32];
     if (tid < nr) sw[tid] = sigmoidf(read_logit[tid]);
     __syncthreads();
 
     const float* st = streams + (size_t)row_idx * nr * dim;
-    float vals[24];
+    float vals[8];
     float ss = 0.0f;
     for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         float acc = 0.0f;
         for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
         out_f32[d] = acc;
-        if (k < 24) vals[k] = acc;
+        if (k < 8) vals[k] = acc;
         ss += acc * acc;
     }
     ss = warp_sum(ss);
@@ -229,7 +229,7 @@ extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ stream
     __syncthreads();
     const float inv = red[0];
     for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
-        const float raw = (k < 24) ? vals[k] : out_f32[d];
+        const float raw = (k < 8) ? vals[k] : out_f32[d];
         const float y = raw * inv * norm_w[d];
         out_f32[d] = y;
         if (p0) put2(p0, p1, d, y);
@@ -244,6 +244,28 @@ extern "C" __global__ void nc_wide_write(float* __restrict__ streams, const floa
                                          const float* __restrict__ write_logit, const float* __restrict__ ret_logit,
                                          float max_forget, int n, int dim, int nr)
 {
+    if ((dim & 3) == 0) {
+        const int dim4 = dim >> 2;
+        const size_t idx4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t total4 = (size_t)n * nr * dim4;
+        if (idx4 >= total4) return;
+        const int d4 = (int)(idx4 % dim4);
+        const size_t sd = idx4 / dim4;
+        const int s = (int)(sd % nr);
+        const int t = (int)(sd / nr);
+        const float ww = 2.0f * sigmoidf(write_logit[s]);
+        const float ret = 1.0f - max_forget * sigmoidf(-ret_logit[s]);
+        const size_t uoff4 = (size_t)t * dim4 + d4;
+        const float4 u4 = ((const float4*)update)[uoff4];
+        const float4 e4 = extra_add ? ((const float4*)extra_add)[uoff4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 st4 = ((float4*)streams)[idx4];
+        st4.x = st4.x * ret + (u4.x + e4.x) * ww;
+        st4.y = st4.y * ret + (u4.y + e4.y) * ww;
+        st4.z = st4.z * ret + (u4.z + e4.z) * ww;
+        st4.w = st4.w * ret + (u4.w + e4.w) * ww;
+        ((float4*)streams)[idx4] = st4;
+        return;
+    }
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t)n * nr * dim;
     if (idx >= total) return;
@@ -259,7 +281,7 @@ extern "C" __global__ void nc_wide_write(float* __restrict__ streams, const floa
 }
 
 // Fused post-mixer wide write + post-attention wide read + RMSNorm -> planes/f16.
-// Grid: (n, 1), Block: 256.
+// Grid: (n, 1), Block: 1024.
 extern "C" __global__ void nc_wide_write_read_norm(float* __restrict__ streams, const float* __restrict__ update,
                                                    const float* __restrict__ write_logit, const float* __restrict__ ret_logit,
                                                    float max_forget,
@@ -275,7 +297,7 @@ extern "C" __global__ void nc_wide_write_read_norm(float* __restrict__ streams, 
     __shared__ float sw_w[8];
     __shared__ float sw_ret[8];
     __shared__ float sw_r[8];
-    __shared__ float red[8];
+    __shared__ float red[32];
     if (tid < nr) {
         sw_w[tid] = 2.0f * sigmoidf(write_logit[tid]);
         sw_ret[tid] = 1.0f - max_forget * sigmoidf(-ret_logit[tid]);
@@ -285,7 +307,7 @@ extern "C" __global__ void nc_wide_write_read_norm(float* __restrict__ streams, 
 
     float* st = streams + (size_t)t * nr * dim;
     const float* upd = update + (size_t)t * dim;
-    float vals[24];
+    float vals[8];
     float ss = 0.0f;
     for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         const float u = upd[d];
@@ -297,7 +319,7 @@ extern "C" __global__ void nc_wide_write_read_norm(float* __restrict__ streams, 
             acc += sw_r[s] * nv;
         }
         out_f32[(size_t)t * dim + d] = acc;
-        if (k < 24) vals[k] = acc;
+        if (k < 8) vals[k] = acc;
         ss += acc * acc;
     }
     ss = warp_sum(ss);
@@ -312,7 +334,7 @@ extern "C" __global__ void nc_wide_write_read_norm(float* __restrict__ streams, 
     const float inv = red[0];
     for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
         const size_t at = (size_t)t * dim + d;
-        const float raw = (k < 24) ? vals[k] : out_f32[at];
+        const float raw = (k < 8) ? vals[k] : out_f32[at];
         const float y = raw * inv * norm_w[d];
         out_f32[at] = y;
         if (p0) put2(p0, p1, at, y);
@@ -1320,13 +1342,15 @@ extern "C" __global__ void nc_moe_combine_norm(const float* __restrict__ ys, con
     }
     __syncthreads();
 
+    float vals[8];
     float ss = 0.0f;
-    for (int d = tid; d < lat_dim; d += blockDim.x) {
+    for (int d = tid, k = 0; d < lat_dim; d += blockDim.x, k++) {
         float acc = extra_acc ? extra_acc[(size_t)t * lat_dim + d] : 0.0f;
         for (int p = 0; p < top_k; p++) {
             acc = fmaf(s_wt[p], ys[(size_t)s_pos[p] * lat_dim + d], acc);
         }
         out_f32[(size_t)t * lat_dim + d] = acc;
+        if (k < 8) vals[k] = acc;
         ss += acc * acc;
     }
     ss = warp_sum(ss);
@@ -1339,9 +1363,10 @@ extern "C" __global__ void nc_moe_combine_norm(const float* __restrict__ ys, con
     }
     __syncthreads();
     const float inv = red[0];
-    for (int d = tid; d < lat_dim; d += blockDim.x) {
+    for (int d = tid, k = 0; d < lat_dim; d += blockDim.x, k++) {
         const size_t at = (size_t)t * lat_dim + d;
-        const float y = out_f32[at] * inv * norm_w[d];
+        const float raw = (k < 8) ? vals[k] : out_f32[at];
+        const float y = raw * inv * norm_w[d];
         out_f32[at] = y;
         if (p0) put2(p0, p1, at, y);
         if (f16_out) f16_out[at] = f2h(y);

@@ -5073,7 +5073,7 @@ unsafe fn run_step(
                     c.launch(
                         f.wide_read_norm2,
                         (n as u32, 2),
-                        256,
+                        1024,
                         0,
                         kargs!(
                             d.streams.ptr,
@@ -5100,7 +5100,7 @@ unsafe fn run_step(
                     c.launch(
                         f.wide_read_norm,
                         (n as u32, 1),
-                        256,
+                        1024,
                         0,
                         kargs!(
                             d.streams.ptr,
@@ -5273,41 +5273,44 @@ unsafe fn run_step(
                 ov_state = unsafe { maybe_start_moe_overlap(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)? };
 
                 unsafe {
+                    let run_sparse = ds.use_sparse && ds.indexer.is_some() && dsa_key_grid > cfg.ix_topk;
                     let (ix_hd_i, has_ix_i, ik_ptr, ik_cache_ptr) = match &ds.indexer {
                         Some(ix) => {
-                            let (qp0, qp1, qf16) = if is_big {
-                                (0u64, 0u64, big.unwrap().m16.ptr)
-                            } else {
-                                (d.q_in_p[0].ptr, d.q_in_p[1].ptr, 0u64)
-                            };
-                            c.launch(
-                                f.layernorm,
-                                (n as u32, 1),
-                                256,
-                                0,
-                                kargs!(
-                                    d.x.ptr,
-                                    ix.q_in_norm_w.ptr,
-                                    ix.q_in_norm_b.ptr,
-                                    ix_eps,
-                                    d.q_in_f.ptr,
-                                    qp0,
-                                    qp1,
-                                    qf16,
-                                    n_i,
-                                    dim_i
-                                ),
-                            )?;
-                            if let Some(b) = big {
-                                wmul(c, hfx, b, &ix.wq_b_mat, b.m16.ptr, d.iq_f.ptr, n)?;
-                            } else {
-                                let q_pl = Planes {
-                                    p0: d.q_in_p[0].ptr,
-                                    p1: d.q_in_p[1].ptr,
-                                    p2: d.q_in_p[1].ptr,
-                                    stride: dim,
+                            if run_sparse {
+                                let (qp0, qp1, qf16) = if is_big {
+                                    (0u64, 0u64, big.unwrap().m16.ptr)
+                                } else {
+                                    (d.q_in_p[0].ptr, d.q_in_p[1].ptr, 0u64)
                                 };
-                                ix.wq_b.run(c, hfx, &q_pl, dim, n)?;
+                                c.launch(
+                                    f.layernorm,
+                                    (n as u32, 1),
+                                    256,
+                                    0,
+                                    kargs!(
+                                        d.x.ptr,
+                                        ix.q_in_norm_w.ptr,
+                                        ix.q_in_norm_b.ptr,
+                                        ix_eps,
+                                        d.q_in_f.ptr,
+                                        qp0,
+                                        qp1,
+                                        qf16,
+                                        n_i,
+                                        dim_i
+                                    ),
+                                )?;
+                                if let Some(b) = big {
+                                    wmul(c, hfx, b, &ix.wq_b_mat, b.m16.ptr, d.iq_f.ptr, n)?;
+                                } else {
+                                    let q_pl = Planes {
+                                        p0: d.q_in_p[0].ptr,
+                                        p1: d.q_in_p[1].ptr,
+                                        p2: d.q_in_p[1].ptr,
+                                        stride: dim,
+                                    };
+                                    ix.wq_b.run(c, hfx, &q_pl, dim, n)?;
+                                }
                             }
                             let (id_i, one_f) = (cfg.ix_hd as i32, 1.0f32);
                             c.launch(
@@ -5362,7 +5365,6 @@ unsafe fn run_step(
                         ),
                     )?;
 
-                    let run_sparse = ds.use_sparse && ds.indexer.is_some();
                     if let Some(ix) = &ds.indexer {
                         if run_sparse {
                             let w_scale = ((cfg.ix_nh * cfg.ix_hd) as f32).sqrt().recip();
@@ -5467,7 +5469,7 @@ unsafe fn run_step(
                 c.launch(
                     f.wide_write_read_norm,
                     (n as u32, 1),
-                    256,
+                    1024,
                     0,
                     kargs!(
                         d.streams.ptr,
@@ -5979,7 +5981,11 @@ unsafe fn run_step(
                 _ => nul,
             };
             unsafe {
-                let wt = (n * nr * dim) as u64;
+                let wt = if (dim & 3) == 0 {
+                    (n * nr * (dim >> 2)) as u64
+                } else {
+                    (n * nr * dim) as u64
+                };
                 c.launch(
                     f.wide_write,
                     (wt.div_ceil(256) as u32, 1),
@@ -6001,7 +6007,11 @@ unsafe fn run_step(
             st(c, 0, is_big, &mut tp)?;
         } else {
             unsafe {
-                let wt = (n * nr * dim) as u64;
+                let wt = if (dim & 3) == 0 {
+                    (n * nr * (dim >> 2)) as u64
+                } else {
+                    (n * nr * dim) as u64
+                };
                 c.launch(
                     f.wide_write,
                     (wt.div_ceil(256) as u32, 1),
@@ -6030,7 +6040,7 @@ unsafe fn run_step(
             c.launch(
                 f.wide_readout_norm,
                 (1, 1),
-                256,
+                1024,
                 0,
                 kargs!(
                     d.streams.ptr,
