@@ -305,6 +305,16 @@ pub struct Pipeline {
             crate::maxwell::State,
         )>,
     >,
+    /// Mistral 5 / NemoChonk owns 3 wide residual streams, GDP, DSA MQA, and
+    /// Shortcut Latent MoE.
+    pub nemochonk: Option<
+        Box<(
+            crate::nemochonk::Globals,
+            Vec<crate::nemochonk::Layer>,
+            crate::nemochonk::Cfg,
+            crate::nemochonk::State,
+        )>,
+    >,
     /// Inkling-2-Mini owns its looped stack: block attention residuals,
     /// short convolutions, per-pass caches.
     pub inkling: Option<
@@ -2531,6 +2541,7 @@ impl Pipeline {
             && self.glm5_next.is_none()
             && self.hy4.is_none()
             && self.maxwell.is_none()
+            && self.nemochonk.is_none()
             && self.inkling.is_none()
             && self.weights.layers.iter().all(|lw| {
                 // LFM2/LFM3's short-conv mixer is two projection GEMMs and
@@ -2787,6 +2798,9 @@ impl Pipeline {
         self.dflash_lean = 0.0;
         if let Some(b) = &mut self.dsv41 {
             b.3.clear();
+        }
+        if let Some(b) = &mut self.nemochonk {
+            b.3.clear(&b.1, &b.2);
         }
         if let Some(b) = &mut self.dory {
             b.1.clear();
@@ -5040,6 +5054,7 @@ impl Pipeline {
             glm5_next: None,
             hy4: None,
             maxwell: None,
+            nemochonk: None,
             inkling: None,
             clover: None,
             clover_stats: clover::CloverStats::default(),
@@ -5452,6 +5467,7 @@ impl Pipeline {
             && self.glm5_next.is_none()
             && self.hy4.is_none()
             && self.maxwell.is_none()
+            && self.nemochonk.is_none()
             && self.inkling.is_none()
             && std::env::var("CMF_KV_REUSE").as_deref() != Ok("0")
     }
@@ -7676,6 +7692,38 @@ impl Pipeline {
             let mut lg = Vec::new();
             if let Some(b) = &mut self.maxwell {
                 crate::maxwell::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits);
+            }
+            if want_logits {
+                self.graph_logits = Some(lg);
+            }
+            pos += 1;
+            hidden.fill(0.0);
+        }
+        // Mistral 5 / NemoChonk: Wide Residual, GDP, DSA Sparse MQA, Shortcut Latent MoE.
+        if mtp.is_none() && pos + 1 < input_ids.len() {
+            let mut lg = Vec::new();
+            let taken = match &mut self.nemochonk {
+                Some(b) => crate::nemochonk::forward_prompt(&b.0, &b.1, &b.2, &mut b.3, &input_ids[pos..], pos, self.pool.as_deref(), &mut lg),
+                None => 0,
+            };
+            if taken > 0 {
+                pos += taken;
+                if pos == input_ids.len() {
+                    self.graph_logits = Some(lg);
+                }
+                hidden.fill(0.0);
+            }
+        }
+        while self.nemochonk.is_some()
+            && mtp.is_none()
+            && pos < input_ids.len()
+            && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let token_id = input_ids[pos];
+            let want_logits = pos + 1 == input_ids.len();
+            let mut lg = Vec::new();
+            if let Some(b) = &mut self.nemochonk {
+                crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits);
             }
             if want_logits {
                 self.graph_logits = Some(lg);
@@ -15194,6 +15242,7 @@ impl Pipeline {
         if self.dory.is_some()
             || self.hy4.is_some()
             || self.maxwell.is_some()
+            || self.nemochonk.is_some()
             || self.inkling.is_some()
             || self.dash.is_some()
             || self.dsv41.is_some()
@@ -17198,7 +17247,7 @@ impl Pipeline {
         // DeepSeek-V4's hash layers route by TOKEN ID, so the id has to
         // reach the forward. It rides in slot 0 (the forward re-reads the
         // real embedding itself from the table).
-        if self.dsv4.is_some() || self.dsv41.is_some() || self.dory.is_some() || self.qwen4_exp.is_some() || self.glm5_next.is_some() || self.hy4.is_some() || self.maxwell.is_some() || self.inkling.is_some() {
+        if self.dsv4.is_some() || self.dsv41.is_some() || self.dory.is_some() || self.qwen4_exp.is_some() || self.glm5_next.is_some() || self.hy4.is_some() || self.maxwell.is_some() || self.nemochonk.is_some() || self.inkling.is_some() {
             let mut v = vec![0.0f32; self.hidden_size.max(1)];
             v[0] = id as f32;
             return v;
@@ -18635,6 +18684,9 @@ impl Pipeline {
         }
         if self.maxwell.is_some() {
             return Err("network split: the Maxwell mHC stack is not splittable yet".into());
+        }
+        if self.nemochonk.is_some() {
+            return Err("network split: the NemoChonk stack is not splittable yet".into());
         }
         if self.inkling.is_some() {
             return Err("network split: the Inkling looped stack is not splittable yet".into());
@@ -21469,6 +21521,7 @@ impl Pipeline {
             || self.glm5_next.is_some()
             || self.hy4.is_some()
             || self.maxwell.is_some()
+            || self.nemochonk.is_some()
             || self.inkling.is_some()
             || self.per_token_stack()
         {
@@ -23046,6 +23099,7 @@ impl Pipeline {
             || self.glm5_next.is_some()
             || self.hy4.is_some()
             || self.maxwell.is_some()
+            || self.nemochonk.is_some()
             || self.inkling.is_some()
             // Dynamic routing swaps FFN weights mid-sequence under the
             // packed graph; a blend has no single overlay. A STATIC skill
@@ -23942,6 +23996,7 @@ impl Pipeline {
                     && self.glm5_next.is_none()
                     && self.hy4.is_none()
                     && self.maxwell.is_none()
+                    && self.nemochonk.is_none()
                     && self.inkling.is_none()
                     && !self.per_token_stack())
         );
@@ -23976,6 +24031,14 @@ impl Pipeline {
             let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
             let mut logits = Vec::new();
             crate::maxwell::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true);
+            self.graph_logits = Some(logits);
+            return vec![0.0; self.hidden_size];
+        }
+        if let Some(b) = &mut self.nemochonk {
+            let _ = (task_mask, upto);
+            let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
+            let mut logits = Vec::new();
+            crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true);
             self.graph_logits = Some(logits);
             return vec![0.0; self.hidden_size];
         }

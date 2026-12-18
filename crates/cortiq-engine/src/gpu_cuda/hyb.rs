@@ -38,6 +38,8 @@ pub(super) mod dory;
 pub(super) mod dsv41;
 /// Inkling-2-Mini on this arm's kernels.
 pub(super) mod inkling;
+/// Mistral 5 / NemoChonk (`mistral_large5`) on this arm's kernels.
+pub(super) mod nemochonk;
 /// Rows of the small path.
 pub(super) const NMAX: usize = 16;
 /// Rows of a prompt chunk read past a seal (`big` over sealed layers): the far

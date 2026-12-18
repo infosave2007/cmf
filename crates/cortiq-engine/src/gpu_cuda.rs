@@ -4249,6 +4249,26 @@ pub fn inkling_reset(id: u64) {
     hyb::inkling::reset(id);
 }
 
+/// Mistral 5 / NemoChonk (`mistral_large5`) call on the card (`hyb::nemochonk`); `false` leaves the host to run it.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_forward(
+    g: &crate::nemochonk::Globals,
+    layers: &[crate::nemochonk::Layer],
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    ids: &[u32],
+    pos: usize,
+    want: bool,
+    logits: &mut Vec<f32>,
+) -> bool {
+    selected() && hyb::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits)
+}
+
+/// A new NemoChonk sequence on the card.
+pub fn nemochonk_reset(id: u64) {
+    hyb::nemochonk::reset(id);
+}
+
 /// Inkling's DSpark drafter: up to `k` drafts from `anchor` at `pos`.
 pub fn inkling_draft(id: u64, g: &crate::inkling::Globals, cfg: &crate::inkling::Cfg, anchor: u32, pos: usize, k: usize) -> Option<Vec<u32>> {
     if !selected() {

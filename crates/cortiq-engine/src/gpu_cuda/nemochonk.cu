@@ -1,0 +1,1166 @@
+// Mistral 5 / NemoChonk (`mistral_large5`) kernels on CUDA:
+// - Wide Residual (read+RMSNorm+planes, write with max_forget retention)
+// - Gated Delta Product (`num_householder = 3`, causal conv1d k=4 + SiLU,
+//   register-resident state S across tokens, RMSNormGated(norm_before_gate=false))
+// - DSA Sparse MQA (NoPE, LayerNorm indexer, ReLU-dot scoring, order-keyed bisection top-k)
+// - Shortcut Latent MoE (sigmoid router with logit/score bias, top-k HyJob builder,
+//   grouped prefill HyJob builder, clamped squared ReLU -> dual bf16 planes)
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+#define FULL 0xFFFFFFFFu
+
+struct HyJob {
+    u64 w;
+    u64 aux0;
+    u64 aux1;
+    u64 y;
+    u64 res;
+    int rows;
+    int kind;
+    int blk0;
+    int ystride;
+    int xoff;
+    int nr;
+    float lim;
+    int pad0;
+    u64 ocf;
+};
+
+__device__ __forceinline__ float sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float siluf(float x) {
+    return x * sigmoidf(x);
+}
+
+__device__ __forceinline__ float softplusf(float x) {
+    return x <= 20.0f ? log1pf(expf(x)) : x;
+}
+
+__device__ __forceinline__ u16 f2h(float f) {
+    u16 h;
+    asm("{ cvt.rn.f16.f32 %0, %1; }" : "=h"(h) : "f"(f));
+    return h;
+}
+
+__device__ __forceinline__ float h2f(u16 h) {
+    float f;
+    asm("{ cvt.f32.f16 %0, %1; }" : "=f"(f) : "h"(h));
+    return f;
+}
+
+__device__ __forceinline__ u16 f2bf(float f) {
+    u32 b = __float_as_uint(f);
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) return (u16)((b >> 16) | 0x0040u);
+    b += 0x7FFFu + ((b >> 16) & 1u);
+    return (u16)(b >> 16);
+}
+
+__device__ __forceinline__ void put2(u16* p0, u16* p1, size_t at, float v) {
+    const u16 hi = f2bf(v);
+    p0[at] = hi;
+    if (p1) {
+        const float r = v - __uint_as_float((u32)hi << 16);
+        p1[at] = f2bf(r);
+    }
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(FULL, v, o);
+    }
+    return v;
+}
+
+// Initialize `nr` wide residual streams from `[n, dim]` embeddings.
+extern "C" __global__ void nc_wide_init(const float* __restrict__ emb, float* __restrict__ streams,
+                                        int n, int dim, int nr)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)n * nr * dim;
+    if (idx >= total) return;
+    const int d = (int)(idx % dim);
+    const int t = (int)(idx / ((size_t)nr * dim));
+    streams[idx] = emb[(size_t)t * dim + d];
+}
+
+// Wide read across `nr` streams + RMSNorm + optional dual bf16 planes and/or f16 copy.
+// Grid: (n, 1), Block: 256.
+extern "C" __global__ void nc_wide_read_norm(const float* __restrict__ streams, const float* __restrict__ read_logit,
+                                             const float* __restrict__ norm_w, float eps,
+                                             float* __restrict__ out_f32, u16* __restrict__ p0,
+                                             u16* __restrict__ p1, u16* __restrict__ f16_out,
+                                             int n, int dim, int nr)
+{
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    __shared__ float sw[8];
+    __shared__ float red[8];
+    if (tid < nr) sw[tid] = sigmoidf(read_logit[tid]);
+    __syncthreads();
+
+    const float* st = streams + (size_t)t * nr * dim;
+    float ss = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
+        out_f32[(size_t)t * dim + d] = acc;
+        ss += acc * acc;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? red[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) red[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = tid; d < dim; d += blockDim.x) {
+        const size_t at = (size_t)t * dim + d;
+        const float y = out_f32[at] * inv * norm_w[d];
+        out_f32[at] = y;
+        if (p0) put2(p0, p1, at, y);
+        if (f16_out) f16_out[at] = f2h(y);
+    }
+}
+
+// Dual wide-read + RMSNorm in one launch: computes both `attn_in` (slot 0) and
+// `shortcut_in` (slot 1, reading pre-mixer streams) on MoE layers.
+// Grid: (n, 2), Block: 256.
+extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
+                                              const float* __restrict__ rl0, const float* __restrict__ nw0,
+                                              float* __restrict__ out0, u16* __restrict__ p0_0, u16* __restrict__ p1_0, u16* __restrict__ f16_0,
+                                              const float* __restrict__ rl1, const float* __restrict__ nw1,
+                                              float* __restrict__ out1, u16* __restrict__ p0_1, u16* __restrict__ p1_1, u16* __restrict__ f16_1,
+                                              float eps, int n, int dim, int nr)
+{
+    const int t = blockIdx.x, which = blockIdx.y;
+    if (t >= n) return;
+    const float* rl = which ? rl1 : rl0;
+    const float* nw_w = which ? nw1 : nw0;
+    float* out = which ? out1 : out0;
+    u16* p0 = which ? p0_1 : p0_0;
+    u16* p1 = which ? p1_1 : p1_0;
+    u16* f16 = which ? f16_1 : f16_0;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    __shared__ float sw[8];
+    __shared__ float red[8];
+    if (tid < nr) sw[tid] = sigmoidf(rl[tid]);
+    __syncthreads();
+
+    const float* st = streams + (size_t)t * nr * dim;
+    float ss = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
+        out[(size_t)t * dim + d] = acc;
+        ss += acc * acc;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? red[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) red[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = tid; d < dim; d += blockDim.x) {
+        const size_t at = (size_t)t * dim + d;
+        const float y = out[at] * inv * nw_w[d];
+        out[at] = y;
+        if (p0) put2(p0, p1, at, y);
+        if (f16) f16[at] = f2h(y);
+    }
+}
+
+// Wide read (no RMSNorm) for final readout, followed by RMSNorm -> planes/f16.
+// Grid: (1, 1), Block: 256 (reads row `row_idx` of `streams`).
+extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ streams, const float* __restrict__ read_logit,
+                                                const float* __restrict__ norm_w, float eps,
+                                                float* __restrict__ out_f32, u16* __restrict__ p0,
+                                                u16* __restrict__ p1, u16* __restrict__ f16_out,
+                                                int row_idx, int dim, int nr)
+{
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    __shared__ float sw[8];
+    __shared__ float red[8];
+    if (tid < nr) sw[tid] = sigmoidf(read_logit[tid]);
+    __syncthreads();
+
+    const float* st = streams + (size_t)row_idx * nr * dim;
+    float ss = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
+        out_f32[d] = acc;
+        ss += acc * acc;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? red[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) red[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = tid; d < dim; d += blockDim.x) {
+        const float y = out_f32[d] * inv * norm_w[d];
+        out_f32[d] = y;
+        if (p0) put2(p0, p1, d, y);
+        if (f16_out) f16_out[d] = f2h(y);
+    }
+}
+
+// Wide residual write across `nr` streams:
+// stream[s] = stream[s] * (1 - max_forget * sigmoid(-ret_logit[s])) + update * (2 * sigmoid(write_logit[s])).
+extern "C" __global__ void nc_wide_write(float* __restrict__ streams, const float* __restrict__ update,
+                                         const float* __restrict__ write_logit, const float* __restrict__ ret_logit,
+                                         float max_forget, int n, int dim, int nr)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)n * nr * dim;
+    if (idx >= total) return;
+    const int d = (int)(idx % dim);
+    const size_t sd = idx / dim;
+    const int s = (int)(sd % nr);
+    const int t = (int)(sd / nr);
+    const float ww = 2.0f * sigmoidf(write_logit[s]);
+    const float ret = 1.0f - max_forget * sigmoidf(-ret_logit[s]);
+    streams[idx] = streams[idx] * ret + update[(size_t)t * dim + d] * ww;
+}
+
+extern "C" __global__ void nc_to_planes(const float* __restrict__ src, u16* __restrict__ p0,
+                                        u16* __restrict__ p1, u16* __restrict__ f16_out, size_t total)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const float v = src[idx];
+    if (p0) put2(p0, p1, idx, v);
+    if (f16_out) f16_out[idx] = f2h(v);
+}
+
+// Clamped squared ReLU: c = clamp_scale * tanh(x / clamp_scale); y = c > 0 ? c*c : 0
+extern "C" __global__ void nc_clamped_relu2_planes(const float* __restrict__ src, float clamp_scale,
+                                                   float* __restrict__ out_f32, u16* __restrict__ p0,
+                                                   u16* __restrict__ p1, u16* __restrict__ f16_out, size_t total)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const float x = src[idx];
+    const float c = clamp_scale * tanhf(x / clamp_scale);
+    const float y = c > 0.0f ? c * c : 0.0f;
+    if (out_f32) out_f32[idx] = y;
+    if (p0) put2(p0, p1, idx, y);
+    if (f16_out) f16_out[idx] = f2h(y);
+}
+
+// Warp-per-row FP32 matrix multiply: y[t, r] = dot(W[r, :], x[t, :]) * scale.
+// Grid: (rows.div_ceil(8), n), Block: 256 (8 warps).
+extern "C" __global__ void nc_fmv(const float* __restrict__ W, int rows, int cols,
+                                  const float* __restrict__ x, float* __restrict__ y,
+                                  float scale, int n)
+{
+    const int t = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (t >= n || r >= rows) return;
+    const float* wr = W + (size_t)r * cols;
+    const float* xt = x + (size_t)t * cols;
+    float acc = 0.0f;
+    for (int c = lane; c < cols; c += 32) {
+        acc = fmaf(wr[c], xt[c], acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t)t * rows + r] = acc * scale;
+}
+
+// Fused two-matrix warp-per-row FP32 matvec (e.g. w_decay + w_beta sharing input `x`).
+// Grid: ((r0 + r1).div_ceil(8), n), Block: 256 (8 warps).
+extern "C" __global__ void nc_fmv2(const float* __restrict__ W0, int r0,
+                                   const float* __restrict__ W1, int r1,
+                                   int cols, const float* __restrict__ x,
+                                   float* __restrict__ y0, float* __restrict__ y1,
+                                   int n)
+{
+    const int t = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int idx = blockIdx.x * 8 + warp;
+    if (t >= n || idx >= r0 + r1) return;
+    const bool is1 = idx >= r0;
+    const int r = is1 ? (idx - r0) : idx;
+    const float* wr = (is1 ? W1 : W0) + (size_t)r * cols;
+    const float* xt = x + (size_t)t * cols;
+    float acc = 0.0f;
+    for (int c = lane; c < cols; c += 32) {
+        acc = fmaf(wr[c], xt[c], acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) {
+        float* y = is1 ? y1 : y0;
+        const int rows = is1 ? r1 : r0;
+        y[(size_t)t * rows + r] = acc;
+    }
+}
+
+// Depthwise causal conv1d + SiLU updating persistent ring `conv_state` [dim * (conv_k - 1)].
+extern "C" __global__ void nc_gdp_conv_silu(const float* __restrict__ x_in, const float* __restrict__ conv_w,
+                                            float* __restrict__ conv_state, float* __restrict__ out,
+                                            int n, int dim, int conv_k)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= dim) return;
+    const int hist = conv_k - 1;
+    const float* wc = conv_w + (size_t)c * conv_k;
+    float* rc = conv_state + (size_t)c * hist;
+
+    float r[7];
+    for (int j = 0; j < hist; j++) r[j] = rc[j];
+    float w[8];
+    for (int j = 0; j < conv_k; j++) w[j] = wc[j];
+
+    for (int t = 0; t < n; t++) {
+        const float xv = x_in[(size_t)t * dim + c];
+        float acc = xv * w[hist];
+        for (int j = 0; j < hist; j++) acc += r[j] * w[j];
+        for (int j = 0; j < hist - 1; j++) r[j] = r[j + 1];
+        if (hist > 0) r[hist - 1] = xv;
+        out[(size_t)t * dim + c] = siluf(acc);
+    }
+    for (int j = 0; j < hist; j++) rc[j] = r[j];
+}
+
+// Fused Q/K/V depthwise causal conv1d + SiLU into one launch per GDP layer.
+// Grid: ((qd + kd + vd).div_ceil(256), 1), Block: 256.
+extern "C" __global__ void nc_gdp_conv_silu_qkv(
+    const float* __restrict__ q_in, const float* __restrict__ qw, float* __restrict__ cq, float* __restrict__ q_out, int qd,
+    const float* __restrict__ k_in, const float* __restrict__ kw, float* __restrict__ ck, float* __restrict__ k_out, int kd,
+    const float* __restrict__ v_in, const float* __restrict__ vw, float* __restrict__ cv, float* __restrict__ v_out, int vd,
+    int n, int conv_k)
+{
+    const int g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= qd + kd + vd) return;
+    const float* xin;
+    const float* cw;
+    float* cs;
+    float* out;
+    int c, dim;
+    if (g < qd) {
+        c = g; dim = qd; xin = q_in; cw = qw; cs = cq; out = q_out;
+    } else if (g < qd + kd) {
+        c = g - qd; dim = kd; xin = k_in; cw = kw; cs = ck; out = k_out;
+    } else {
+        c = g - qd - kd; dim = vd; xin = v_in; cw = vw; cs = cv; out = v_out;
+    }
+    const int hist = conv_k - 1;
+    const float* wc = cw + (size_t)c * conv_k;
+    float* rc = cs + (size_t)c * hist;
+
+    float r[7];
+    for (int j = 0; j < hist; j++) r[j] = rc[j];
+    float w[8];
+    for (int j = 0; j < conv_k; j++) w[j] = wc[j];
+
+    for (int t = 0; t < n; t++) {
+        const float xv = xin[(size_t)t * dim + c];
+        float acc = xv * w[hist];
+        for (int j = 0; j < hist; j++) acc += r[j] * w[j];
+        for (int j = 0; j < hist - 1; j++) r[j] = r[j + 1];
+        if (hist > 0) r[hist - 1] = xv;
+        out[(size_t)t * dim + c] = siluf(acc);
+    }
+    for (int j = 0; j < hist; j++) rc[j] = r[j];
+}
+
+// Gated Delta Product scan (`num_householder = nh`, bounded softplus decay, L2 norm q/k,
+// RMSNormGated(norm_before_gate=false, group_size=v_hd)).
+// Compile defines: -DQK_HD=... -DV_HD=...
+// Grid: (v_heads, 1), Block: 256 (8 warps x 32 lanes).
+extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float* __restrict__ k,
+                                       const float* __restrict__ v, const float* __restrict__ gate,
+                                       const float* __restrict__ decay_raw, const float* __restrict__ beta_raw,
+                                       const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                                       const float* __restrict__ o_norm, float* __restrict__ S_state,
+                                       float* __restrict__ o_out, u16* __restrict__ p0,
+                                       u16* __restrict__ p1, u16* __restrict__ f16_out,
+                                       int n, int qk_heads, int v_heads, int nh,
+                                       float eps, int has_lb, float lb)
+{
+    const int h = blockIdx.x;
+    if (h >= v_heads) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int kh = h % qk_heads;
+    const int q_stride = qk_heads * QK_HD;
+    const int k_stride = qk_heads * nh * QK_HD;
+    const int v_stride = v_heads * nh * V_HD;
+    const int g_stride = v_heads * V_HD;
+    const float q_scale = rsqrtf((float)QK_HD);
+    const float a_exp = expf(a_log[h]);
+    const float dtb = dt_bias[h];
+
+    __shared__ float sk[QK_HD];
+    __shared__ float sq[QK_HD];
+    __shared__ float sv[V_HD];
+    __shared__ float sgated[V_HD];
+    __shared__ float s_scalar[2];
+
+    constexpr int NV = (V_HD + 7) / 8;
+    constexpr int NK = (QK_HD + 31) / 32;
+    float* S_h = S_state + (size_t)h * V_HD * QK_HD;
+
+    float sr[NV][NK];
+#pragma unroll
+    for (int ri = 0; ri < NV; ri++) {
+        const int dv = warp + ri * 8;
+#pragma unroll
+        for (int ci = 0; ci < NK; ci++) {
+            const int dk = lane + ci * 32;
+            sr[ri][ci] = (dv < V_HD && dk < QK_HD) ? S_h[(size_t)dv * QK_HD + dk] : 0.0f;
+        }
+    }
+
+    for (int t = 0; t < n; t++) {
+        if (tid == 0) {
+            const float sp = softplusf(decay_raw[(size_t)t * v_heads + h] + dtb);
+            float log_d = -a_exp * sp;
+            if (has_lb) log_d = fmaxf(log_d, lb);
+            s_scalar[0] = expf(log_d);
+        }
+        __syncthreads();
+        const float d_fac = s_scalar[0];
+#pragma unroll
+        for (int ri = 0; ri < NV; ri++) {
+#pragma unroll
+            for (int ci = 0; ci < NK; ci++) sr[ri][ci] *= d_fac;
+        }
+
+        for (int j = 0; j < nh; j++) {
+            if (warp == 0) {
+                float kvals[NK];
+                float kss = 0.0f;
+                const float* k_src = k + (size_t)t * k_stride + (size_t)(kh * nh + j) * QK_HD;
+#pragma unroll
+                for (int ci = 0; ci < NK; ci++) {
+                    const int dk = lane + ci * 32;
+                    float kv = (dk < QK_HD) ? k_src[dk] : 0.0f;
+                    kvals[ci] = kv;
+                    kss += kv * kv;
+                }
+                const float k_inv = rsqrtf(warp_sum(kss) + 1e-6f);
+#pragma unroll
+                for (int ci = 0; ci < NK; ci++) {
+                    const int dk = lane + ci * 32;
+                    if (dk < QK_HD) sk[dk] = kvals[ci] * k_inv;
+                }
+            }
+            if (warp == 1) {
+                const float* v_src = v + (size_t)t * v_stride + (size_t)(h * nh + j) * V_HD;
+                for (int dv = lane; dv < V_HD; dv += 32) sv[dv] = v_src[dv];
+                if (lane == 0) s_scalar[1] = sigmoidf(beta_raw[(size_t)t * v_heads * nh + h * nh + j]);
+            }
+            __syncthreads();
+
+            const float b = s_scalar[1];
+            float kv_local[NK];
+#pragma unroll
+            for (int ci = 0; ci < NK; ci++) {
+                const int dk = lane + ci * 32;
+                kv_local[ci] = (dk < QK_HD) ? sk[dk] : 0.0f;
+            }
+#pragma unroll
+            for (int ri = 0; ri < NV; ri++) {
+                const int dv = warp + ri * 8;
+                float pred = 0.0f;
+#pragma unroll
+                for (int ci = 0; ci < NK; ci++) pred = fmaf(sr[ri][ci], kv_local[ci], pred);
+                pred = warp_sum(pred);
+                const float v_t = (dv < V_HD) ? sv[dv] : 0.0f;
+                const float delta = b * (v_t - pred);
+#pragma unroll
+                for (int ci = 0; ci < NK; ci++) sr[ri][ci] = fmaf(delta, kv_local[ci], sr[ri][ci]);
+            }
+            __syncthreads();
+        }
+
+        if (warp == 0) {
+            float qvals[NK];
+            float qss = 0.0f;
+            const float* q_src = q + (size_t)t * q_stride + (size_t)kh * QK_HD;
+#pragma unroll
+            for (int ci = 0; ci < NK; ci++) {
+                const int dk = lane + ci * 32;
+                float qv = (dk < QK_HD) ? q_src[dk] : 0.0f;
+                qvals[ci] = qv;
+                qss += qv * qv;
+            }
+            const float q_inv = rsqrtf(warp_sum(qss) + 1e-6f) * q_scale;
+#pragma unroll
+            for (int ci = 0; ci < NK; ci++) {
+                const int dk = lane + ci * 32;
+                if (dk < QK_HD) sq[dk] = qvals[ci] * q_inv;
+            }
+        }
+        __syncthreads();
+
+        float qv_local[NK];
+#pragma unroll
+        for (int ci = 0; ci < NK; ci++) {
+            const int dk = lane + ci * 32;
+            qv_local[ci] = (dk < QK_HD) ? sq[dk] : 0.0f;
+        }
+        const float* g_src = gate + (size_t)t * g_stride + (size_t)h * V_HD;
+#pragma unroll
+        for (int ri = 0; ri < NV; ri++) {
+            const int dv = warp + ri * 8;
+            float dot = 0.0f;
+#pragma unroll
+            for (int ci = 0; ci < NK; ci++) dot = fmaf(sr[ri][ci], qv_local[ci], dot);
+            dot = warp_sum(dot);
+            if (lane == 0 && dv < V_HD) {
+                sgated[dv] = dot * siluf(g_src[dv]);
+            }
+        }
+        __syncthreads();
+
+        // RMSNormGated(norm_before_gate=false, group_size=V_HD)
+        if (warp == 0) {
+            float ss = 0.0f;
+            for (int dv = lane; dv < V_HD; dv += 32) {
+                const float gdv = sgated[dv];
+                ss += gdv * gdv;
+            }
+            ss = warp_sum(ss);
+            if (lane == 0) s_scalar[0] = rsqrtf(ss / (float)V_HD + eps);
+        }
+        __syncthreads();
+        const float norm_inv = s_scalar[0];
+        const size_t base_out = (size_t)t * g_stride + (size_t)h * V_HD;
+        for (int dv = tid; dv < V_HD; dv += blockDim.x) {
+            const float y = sgated[dv] * norm_inv * o_norm[(size_t)h * V_HD + dv];
+            const size_t at = base_out + dv;
+            if (o_out) o_out[at] = y;
+            if (p0) put2(p0, p1, at, y);
+            if (f16_out) f16_out[at] = f2h(y);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int ri = 0; ri < NV; ri++) {
+        const int dv = warp + ri * 8;
+#pragma unroll
+        for (int ci = 0; ci < NK; ci++) {
+            const int dk = lane + ci * 32;
+            if (dv < V_HD && dk < QK_HD) S_h[(size_t)dv * QK_HD + dk] = sr[ri][ci];
+        }
+    }
+}
+
+// Standard LayerNorm across `dim` per row: y = ((x - mean) * rsqrt(var + eps)) * w + b.
+// Grid: (n, 1), Block: 256.
+extern "C" __global__ void nc_layernorm(const float* __restrict__ x, const float* __restrict__ w,
+                                        const float* __restrict__ b, float eps,
+                                        float* __restrict__ out_f32, u16* __restrict__ p0,
+                                        u16* __restrict__ p1, u16* __restrict__ f16_out,
+                                        int n, int dim)
+{
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    __shared__ float rmean[8], rvar[8];
+    const float* xt = x + (size_t)t * dim;
+    float s1 = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) s1 += xt[d];
+    s1 = warp_sum(s1);
+    if (lane == 0) rmean[warp] = s1;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < nw) ? rmean[lane] : 0.0f;
+        m = warp_sum(m);
+        if (lane == 0) rmean[0] = m / (float)dim;
+    }
+    __syncthreads();
+    const float mean = rmean[0];
+    float s2 = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) {
+        const float dv = xt[d] - mean;
+        s2 += dv * dv;
+    }
+    s2 = warp_sum(s2);
+    if (lane == 0) rvar[warp] = s2;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nw) ? rvar[lane] : 0.0f;
+        v = warp_sum(v);
+        if (lane == 0) rvar[0] = rsqrtf(v / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = rvar[0];
+    for (int d = tid; d < dim; d += blockDim.x) {
+        const size_t at = (size_t)t * dim + d;
+        const float y = (xt[d] - mean) * inv * w[d] + b[d];
+        if (out_f32) out_f32[at] = y;
+        if (p0) put2(p0, p1, at, y);
+        if (f16_out) f16_out[at] = f2h(y);
+    }
+}
+
+// Store K, V, and optional indexer K as FP16 in position caches `[cap, stride]`.
+extern "C" __global__ void nc_dsa_kv_put(const float* __restrict__ k_in, const float* __restrict__ v_in,
+                                         const float* __restrict__ ik_in,
+                                         u16* __restrict__ k_cache, u16* __restrict__ v_cache,
+                                         u16* __restrict__ ik_cache,
+                                         const int* __restrict__ cr, int n, int kv_stride, int ix_hd, int has_ix)
+{
+    const int pos0 = cr[0];
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t kv_tot = (size_t)n * kv_stride;
+    if (idx < kv_tot) {
+        const int t = (int)(idx / kv_stride);
+        const int d = (int)(idx % kv_stride);
+        const size_t c_at = (size_t)(pos0 + t) * kv_stride + d;
+        k_cache[c_at] = f2h(k_in[idx]);
+        v_cache[c_at] = f2h(v_in[idx]);
+    }
+    if (has_ix) {
+        const size_t ix_tot = (size_t)n * ix_hd;
+        if (idx < ix_tot) {
+            const int t = (int)(idx / ix_hd);
+            const int d = (int)(idx % ix_hd);
+            ik_cache[(size_t)(pos0 + t) * ix_hd + d] = f2h(ik_in[idx]);
+        }
+    }
+}
+
+// Score causal indexer keys `0..=(pos0+t)` for each query row `t`.
+// Each block handles up to 8 keys (1 warp per key) for query token `t = blockIdx.y`.
+// Grid: ((pos0 + n).div_ceil(8), n), Block: 256 (8 warps).
+extern "C" __global__ void nc_dsa_indexer_score(const float* __restrict__ iq, const float* __restrict__ iw,
+                                                const u16* __restrict__ ik_cache, float* __restrict__ scores,
+                                                const int* __restrict__ cr, int n, int cap, int ix_nh, int ix_hd)
+{
+    const int pos0 = cr[0];
+    const int t = blockIdx.y;
+    if (t >= n) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int p = blockIdx.x * 8 + warp;
+    const int pos = pos0 + t;
+    if (p > pos) return;
+
+    const float* iqt = iq + (size_t)t * ix_nh * ix_hd;
+    const float* iwt = iw + (size_t)t * ix_nh;
+    const u16* ikp = ik_cache + (size_t)p * ix_hd;
+
+    // ix_hd <= 128 -> up to 4 floats per lane held in registers so ik_cache[p] is read once
+    float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int nchunks = (ix_hd + 31) / 32;
+    for (int c = 0; c < nchunks && c < 4; c++) {
+        const int d = lane + c * 32;
+        if (d < ix_hd) kv[c] = h2f(ikp[d]);
+    }
+    float total = 0.0f;
+    for (int h = 0; h < ix_nh; h++) {
+        const float* qh = iqt + (size_t)h * ix_hd;
+        float dot = 0.0f;
+        for (int c = 0; c < nchunks && c < 4; c++) {
+            const int d = lane + c * 32;
+            if (d < ix_hd) dot = fmaf(qh[d], kv[c], dot);
+        }
+        dot = warp_sum(dot);
+        if (dot > 0.0f) total = fmaf(iwt[h], dot, total);
+    }
+    if (lane == 0) scores[(size_t)t * cap + p] = total;
+}
+
+__device__ __forceinline__ u32 dsa_order_key(float f) {
+    const u32 b = __float_as_uint(f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// Top-k selection per token `t` via order-keyed bisection (ties go to lower `p`).
+// Sets `sel_cnt[t] = 0` when `pos + 1 <= topk` (meaning dense causal over `0..=pos`).
+// Grid: (n, 1), Block: 256.
+extern "C" __global__ void nc_dsa_indexer_select(const float* __restrict__ scores,
+                                                 int* __restrict__ sel_pos, int* __restrict__ sel_cnt,
+                                                 const int* __restrict__ cr, int n, int cap, int topk)
+{
+    const int pos0 = cr[0];
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x, NT = blockDim.x;
+    const int npos = pos0 + t + 1;
+    if (npos <= topk) {
+        if (tid == 0) sel_cnt[t] = 0;
+        return;
+    }
+    const float* sc = scores + (size_t)t * cap;
+    int* out = sel_pos + (size_t)t * topk;
+
+    __shared__ u32 cnt[2];
+    __shared__ int pre[256];
+
+    u32 lo = 0u, hi = 0xFFFFFFFFu;
+    while (lo < hi) {
+        const u32 mid = lo + ((hi - lo) >> 1) + 1u;
+        if (tid == 0) cnt[0] = 0;
+        __syncthreads();
+        u32 c = 0;
+        for (int p = tid; p < npos; p += NT) c += dsa_order_key(sc[p]) >= mid;
+        atomicAdd(&cnt[0], c);
+        __syncthreads();
+        if (cnt[0] >= (u32)topk) lo = mid; else hi = mid - 1u;
+    }
+    const u32 thresh = lo;
+    if (tid == 0) cnt[1] = 0;
+    __syncthreads();
+    u32 g = 0;
+    for (int p = tid; p < npos; p += NT) g += dsa_order_key(sc[p]) > thresh;
+    atomicAdd(&cnt[1], g);
+    __syncthreads();
+    const int need_eq = topk - (int)cnt[1];
+
+    const int per = (npos + NT - 1) / NT;
+    const int a = tid * per, b = min(npos, a + per);
+    int gt = 0, eq = 0;
+    for (int p = a; p < b; p++) {
+        const u32 k = dsa_order_key(sc[p]);
+        gt += k > thresh;
+        eq += k == thresh;
+    }
+    pre[tid] = eq;
+    __syncthreads();
+    for (int o = 1; o < NT; o <<= 1) {
+        const int v = (tid >= o) ? pre[tid - o] : 0;
+        __syncthreads();
+        pre[tid] += v;
+        __syncthreads();
+    }
+    const int eq_before = pre[tid] - eq;
+    __syncthreads();
+    const int mine = gt + max(0, min(eq, need_eq - eq_before));
+    pre[tid] = mine;
+    __syncthreads();
+    for (int o = 1; o < NT; o <<= 1) {
+        const int v = (tid >= o) ? pre[tid - o] : 0;
+        __syncthreads();
+        pre[tid] += v;
+        __syncthreads();
+    }
+    int at = pre[tid] - mine;
+    int eq_seen = eq_before;
+    for (int p = a; p < b; p++) {
+        const u32 k = dsa_order_key(sc[p]);
+        bool take = (k > thresh);
+        if (!take && k == thresh) {
+            take = eq_seen < need_eq;
+            eq_seen++;
+        }
+        if (take && at < topk) out[at++] = p;
+    }
+    if (tid == 0) sel_cnt[t] = topk;
+}
+
+// Sparse or dense causal MQA attention (NoPE, FP16 KV cache, FP32 accumulation).
+// Compile define: -DMQA_HD=...
+// Grid: (nh, n), Block: 256 (8 warps).
+extern "C" __global__ void nc_dsa_attn(const float* __restrict__ q, const u16* __restrict__ k_cache,
+                                       const u16* __restrict__ v_cache, const int* __restrict__ sel_pos,
+                                       const int* __restrict__ sel_cnt,
+                                       float* __restrict__ out_f32, u16* __restrict__ p0,
+                                       u16* __restrict__ p1, u16* __restrict__ f16_out,
+                                       const int* __restrict__ cr, int n, int nh, int kvh, int topk, int has_ix)
+{
+    const int pos0 = cr[0];
+    const int h = blockIdx.x, t = blockIdx.y;
+    if (h >= nh || t >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    const int g_size = nh / max(kvh, 1);
+    const int kv_h = h / g_size;
+    const int kv_stride = kvh * MQA_HD;
+    const float scale = rsqrtf((float)MQA_HD);
+
+    const float* qh = q + ((size_t)t * nh + h) * MQA_HD;
+    const int count = has_ix ? sel_cnt[t] : 0;
+    const int len = (count > 0) ? count : (pos0 + t + 1);
+    const int* pos_ptr = (count > 0) ? (sel_pos + (size_t)t * topk) : nullptr;
+
+    __shared__ float red[8];
+    __shared__ float sm_alpha, sm_w;
+
+    const int d = tid;
+    const bool active_d = (d < MQA_HD);
+    const float qv = active_d ? qh[d] * scale : 0.0f;
+    float acc = 0.0f;
+    float m = -1e38f;
+    float l = 0.0f;
+
+    for (int i = 0; i < len; i++) {
+        const int p = pos_ptr ? pos_ptr[i] : i;
+        const size_t kv_off = (size_t)p * kv_stride + (size_t)kv_h * MQA_HD;
+        const float kv = active_d ? h2f(k_cache[kv_off + d]) : 0.0f;
+        float partial = qv * kv;
+        partial = warp_sum(partial);
+        if (lane == 0) red[warp] = partial;
+        __syncthreads();
+        if (warp == 0) {
+            float dot = (lane < nw) ? red[lane] : 0.0f;
+            dot = warp_sum(dot);
+            if (lane == 0) {
+                const float m_new = fmaxf(m, dot);
+                const float alpha = (i == 0) ? 0.0f : expf(m - m_new);
+                const float w = expf(dot - m_new);
+                m = m_new;
+                l = l * alpha + w;
+                sm_alpha = alpha;
+                sm_w = w;
+            }
+        }
+        __syncthreads();
+        if (active_d) {
+            const float vv = h2f(v_cache[kv_off + d]);
+            acc = acc * sm_alpha + sm_w * vv;
+        }
+        __syncthreads();
+    }
+
+    if (warp == 0 && lane == 0) sm_alpha = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    __syncthreads();
+    if (active_d) {
+        const float o = acc * sm_alpha;
+        const size_t at = ((size_t)t * nh + h) * MQA_HD + d;
+        if (out_f32) out_f32[at] = o;
+        if (p0) put2(p0, p1, at, o);
+        if (f16_out) f16_out[at] = f2h(o);
+    }
+}
+
+// Sigmoid router + bias (logit or score space) + top-k + normalize * routed_scale.
+// Optionally populates decode `w1_act` and `w2_act` HyJob tables (when `w1_act != 0`).
+// Grid: (n, 1), Block: 256.
+extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits, const float* __restrict__ bias,
+                                               const HyJob* __restrict__ w1_tab, const HyJob* __restrict__ w2_tab,
+                                               int* __restrict__ pidx, float* __restrict__ pwt,
+                                               HyJob* __restrict__ w1_act, HyJob* __restrict__ w2_act,
+                                               u64 y1_base, u64 y2_base,
+                                               int n, int E, int top_k, float routed_scale,
+                                               int bias_in_score, int lat_dim, int exp_dim,
+                                               int bpj_w1, int bpj_w2)
+{
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+
+    const float* lg = logits + (size_t)t * E;
+    __shared__ float sig_v[1024];
+    __shared__ float sel_v[1024];
+    __shared__ float w_best[8];
+    __shared__ int e_best[8];
+    __shared__ int chosen_e[16];
+    __shared__ float chosen_w[16];
+
+    for (int e = tid; e < E; e += blockDim.x) {
+        const float l = lg[e];
+        const float s = sigmoidf(l);
+        sig_v[e] = s;
+        sel_v[e] = bias_in_score ? (s + bias[e]) : (l + bias[e]);
+    }
+    __syncthreads();
+
+    for (int p = 0; p < top_k; p++) {
+        int best_e = 0x7fffffff;
+        float best_sel = -1e38f;
+        for (int e = tid; e < E; e += blockDim.x) {
+            const float sv = sel_v[e];
+            if (sv > best_sel || (sv == best_sel && e < best_e)) {
+                best_sel = sv;
+                best_e = e;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(FULL, best_sel, o);
+            const int oe = __shfl_xor_sync(FULL, best_e, o);
+            if (ov > best_sel || (ov == best_sel && oe < best_e)) {
+                best_sel = ov;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            w_best[warp] = best_sel;
+            e_best[warp] = best_e;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float bv = (lane < nw) ? w_best[lane] : -1e38f;
+            int be = (lane < nw) ? e_best[lane] : 0x7fffffff;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(FULL, bv, o);
+                const int oe = __shfl_xor_sync(FULL, be, o);
+                if (ov > bv || (ov == bv && oe < be)) {
+                    bv = ov;
+                    be = oe;
+                }
+            }
+            if (lane == 0) {
+                chosen_e[p] = be;
+                chosen_w[p] = sig_v[be];
+                sel_v[be] = -1e38f;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < top_k) {
+        float wsum = 0.0f;
+        for (int p = 0; p < top_k; p++) wsum += chosen_w[p];
+        const float inv = (1.0f / fmaxf(wsum, 1e-20f)) * routed_scale;
+        const int idx = t * top_k + tid;
+        const int e = chosen_e[tid];
+        pidx[idx] = e;
+        pwt[idx] = chosen_w[tid] * inv;
+
+        if (w1_act) {
+            HyJob j1 = w1_tab[e];
+            j1.blk0 = idx * bpj_w1;
+            if (j1.rows > 0) {
+                j1.y = y1_base + (u64)idx * exp_dim * 4;
+                j1.res = 0;
+                j1.ystride = exp_dim;
+                j1.xoff = t * lat_dim;
+                j1.nr = 1;
+            }
+            w1_act[idx] = j1;
+
+            HyJob j2 = w2_tab[e];
+            j2.blk0 = idx * bpj_w2;
+            if (j2.rows > 0) {
+                j2.y = y2_base + (u64)idx * lat_dim * 4;
+                j2.res = 0;
+                j2.ystride = lat_dim;
+                j2.xoff = idx * exp_dim;
+                j2.nr = 1;
+            }
+            w2_act[idx] = j2;
+        }
+    }
+}
+
+// Group `nk = n * top_k` expert picks by expert ID (chunked up to `rmax` rows per job)
+// for NemoChonk prefill MoE (`w1` linear -> clamped_relu2 -> `w2` linear).
+// Grid: (1, 1), Block: 1024 (supports E <= 1024).
+extern "C" __global__ void __launch_bounds__(1024) nc_moe_group(
+    const int* __restrict__ pidx, int nk, int k, int E, int rmax, int jmax,
+    const HyJob* __restrict__ w1_tab, const HyJob* __restrict__ w2_tab,
+    HyJob* __restrict__ w1_act, HyJob* __restrict__ w2_act,
+    int* __restrict__ pos, int* __restrict__ src,
+    u64 y1_base, u64 ys_base, int lat_dim, int exp_dim, int bpj_w1, int bpj_w2)
+{
+    __shared__ int cnt[1024], off[1024], jb0[1024];
+    __shared__ int njobs;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
+    for (int e = warp; e < E; e += NW) {
+        int c = 0;
+        for (int base = 0; base < nk; base += 32) {
+            const int i = base + lane;
+            c += __popc(__ballot_sync(FULL, i < nk && pidx[i] == e));
+        }
+        if (lane == 0) cnt[e] = c;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int o = 0, j = 0;
+        for (int e = 0; e < E; e++) {
+            off[e] = o;
+            jb0[e] = j;
+            o += cnt[e];
+            j += (cnt[e] + rmax - 1) / rmax;
+        }
+        njobs = min(j, jmax);
+    }
+    __syncthreads();
+    for (int e = warp; e < E; e += NW) {
+        int p = off[e];
+        for (int base = 0; base < nk; base += 32) {
+            const int i = base + lane;
+            const bool m = i < nk && pidx[i] == e;
+            const unsigned b = __ballot_sync(FULL, m);
+            if (m) {
+                const int q = p + __popc(b & ((1u << lane) - 1u));
+                pos[i] = q;
+                src[q] = i / k;
+            }
+            p += __popc(b);
+        }
+    }
+    for (int e = tid; e < E; e += blockDim.x) {
+        const int c = cnt[e];
+        for (int ps = 0; ps * rmax < c; ps++) {
+            const int j = jb0[e] + ps;
+            if (j >= jmax) break;
+            const int r0 = off[e] + ps * rmax, nr = min(rmax, c - ps * rmax);
+            HyJob j1 = w1_tab[e];
+            j1.blk0 = j * bpj_w1;
+            if (j1.rows > 0) {
+                j1.y = y1_base + (u64)r0 * exp_dim * 4;
+                j1.res = 0;
+                j1.ystride = exp_dim;
+                j1.xoff = r0 * lat_dim;
+                j1.nr = nr;
+            }
+            HyJob j2 = w2_tab[e];
+            j2.blk0 = j * bpj_w2;
+            if (j2.rows > 0) {
+                j2.y = ys_base + (u64)r0 * lat_dim * 4;
+                j2.res = 0;
+                j2.ystride = lat_dim;
+                j2.xoff = r0 * exp_dim;
+                j2.nr = nr;
+            }
+            w1_act[j] = j1;
+            w2_act[j] = j2;
+        }
+    }
+    for (int j = njobs + tid; j < jmax; j += blockDim.x) {
+        HyJob j1 = w1_tab[0], j2 = w2_tab[0];
+        j1.rows = 0;
+        j2.rows = 0;
+        j1.blk0 = j * bpj_w1;
+        j2.blk0 = j * bpj_w2;
+        j1.nr = 0;
+        j2.nr = 0;
+        w1_act[j] = j1;
+        w2_act[j] = j2;
+    }
+}
+
+// Gather `[n, lat_dim]` floats (converting to dual bf16 planes `[nk, lat_dim]`) in grouped order `src[q]`.
+extern "C" __global__ void nc_moe_gather_planes(const float* __restrict__ lat, const int* __restrict__ src,
+                                                u16* __restrict__ p0, u16* __restrict__ p1,
+                                                int nk, int lat_dim)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)nk * lat_dim) return;
+    const int q = (int)(idx / lat_dim), d = (int)(idx % lat_dim);
+    const int t = src[q];
+    put2(p0, p1, idx, lat[(size_t)t * lat_dim + d]);
+}
+
+// Combine expert outputs (`ys[pos[t*k+p]] * pwt[t*k+p]`, or sequential when `pos == 0`) + optional
+// `extra_acc[t, lat_dim]` (for Tier-3 CPU overflow), then apply `routed_expert_norm` and write
+// planes/f16 for `m.up`.
+// Grid: (n, 1), Block: 256.
+extern "C" __global__ void nc_moe_combine_norm(const float* __restrict__ ys, const int* __restrict__ pos,
+                                               const float* __restrict__ pwt, const float* __restrict__ extra_acc,
+                                               const float* __restrict__ norm_w, float eps,
+                                               float* __restrict__ out_f32, u16* __restrict__ p0,
+                                               u16* __restrict__ p1, u16* __restrict__ f16_out,
+                                               int n, int top_k, int lat_dim)
+{
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    __shared__ int s_pos[16];
+    __shared__ float s_wt[16];
+    __shared__ float red[8];
+    if (tid < top_k) {
+        const int idx = t * top_k + tid;
+        s_pos[tid] = pos ? pos[idx] : idx;
+        s_wt[tid] = pwt[idx];
+    }
+    __syncthreads();
+
+    float ss = 0.0f;
+    for (int d = tid; d < lat_dim; d += blockDim.x) {
+        float acc = extra_acc ? extra_acc[(size_t)t * lat_dim + d] : 0.0f;
+        for (int p = 0; p < top_k; p++) {
+            acc = fmaf(s_wt[p], ys[(size_t)s_pos[p] * lat_dim + d], acc);
+        }
+        out_f32[(size_t)t * lat_dim + d] = acc;
+        ss += acc * acc;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? red[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) red[0] = rsqrtf(tot / (float)lat_dim + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = tid; d < lat_dim; d += blockDim.x) {
+        const size_t at = (size_t)t * lat_dim + d;
+        const float y = out_f32[at] * inv * norm_w[d];
+        out_f32[at] = y;
+        if (p0) put2(p0, p1, at, y);
+        if (f16_out) f16_out[at] = f2h(y);
+    }
+}
+
+extern "C" __global__ void nc_add(float* __restrict__ dst, const float* __restrict__ src, size_t total)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) dst[idx] += src[idx];
+}
+
+// Build `w1_act` and `w2_act` HyJob tables on a remote peer GPU from `pidx`.
+// `y2_base` points to primary GPU `d.y2` (direct P2P write over NVLink/PCIe).
+// Grid: (n, 1), Block: 32.
+extern "C" __global__ void nc_remote_decode_jobs(const int* __restrict__ pidx,
+                                                 const HyJob* __restrict__ w1_tab,
+                                                 const HyJob* __restrict__ w2_tab,
+                                                 HyJob* __restrict__ w1_act,
+                                                 HyJob* __restrict__ w2_act,
+                                                 u64 y1_base, u64 y2_base,
+                                                 int n, int top_k, int lat_dim, int exp_dim,
+                                                 int bpj_w1, int bpj_w2)
+{
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= n || tid >= top_k) return;
+    const int idx = t * top_k + tid;
+    const int e = pidx[idx];
+
+    HyJob j1 = w1_tab[e];
+    j1.blk0 = idx * bpj_w1;
+    if (j1.rows > 0) {
+        j1.y = y1_base + (u64)idx * exp_dim * 4;
+        j1.res = 0;
+        j1.ystride = exp_dim;
+        j1.xoff = t * lat_dim;
+        j1.nr = 1;
+    }
+    w1_act[idx] = j1;
+
+    HyJob j2 = w2_tab[e];
+    j2.blk0 = idx * bpj_w2;
+    if (j2.rows > 0) {
+        j2.y = y2_base + (u64)idx * lat_dim * 4;
+        j2.res = 0;
+        j2.ystride = lat_dim;
+        j2.xoff = idx * exp_dim;
+        j2.nr = 1;
+    }
+    w2_act[idx] = j2;
+}

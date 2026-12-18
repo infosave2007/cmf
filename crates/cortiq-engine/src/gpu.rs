@@ -3295,6 +3295,43 @@ pub fn inkling_forward(
     false
 }
 
+/// Mistral 5 / NemoChonk (`mistral_large5`) call on CUDA or wgpu/Vulkan; `false` leaves the host to run it.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_forward(
+    g: &crate::nemochonk::Globals,
+    layers: &[crate::nemochonk::Layer],
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    ids: &[u32],
+    pos: usize,
+    want: bool,
+    logits: &mut Vec<f32>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_forward(g, layers, cfg, id, ids, pos, want, logits);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits);
+    }
+    let _ = (g, layers, cfg, id, ids, pos, want, logits);
+    false
+}
+
+/// Reset NemoChonk sequence state on CUDA or wgpu/Vulkan.
+pub fn nemochonk_reset(id: u64) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        crate::gpu_cuda::nemochonk_reset(id);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        crate::gpu_wgpu::nemochonk::reset(id);
+    }
+    let _ = id;
+}
+
 /// A new Inkling sequence on the device.
 pub fn inkling_reset(id: u64) {
     #[cfg(target_os = "macos")]

@@ -1,0 +1,3363 @@
+//! Mistral 5 / NemoChonk (`mistral_large5`) on CUDA, beside the hybrid arm whose
+//! quantized matvecs, grouped MoE kernels, and repacked card layouts it borrows
+//! (`crate::nemochonk` defines the exact semantics).
+//!
+//! Architecture:
+//! * Wide Residual (`num_residuals = 3`): `nc_wide_read_norm`, `nc_wide_read_norm2`, `nc_wide_write`.
+//! * Gated Delta Product (`num_householder = 3`): depthwise causal conv1d + SiLU (`nc_gdp_conv_silu`),
+//!   register-resident recurrence `S[Dv, Dk]` + bounded decay + fused `RMSNormGated(norm_before_gate=false)`
+//!   (`nc_gdp_scan`).
+//! * DSA Sparse MQA (`n_kv_heads = 1`, `NoPE`): FP16 K/V/IK caches (`nc_dsa_kv_put`),
+//!   LayerNorm indexer (`nc_layernorm`, `nc_dsa_indexer_score`, `nc_dsa_indexer_select`),
+//!   sparse/dense causal attention (`nc_dsa_attn`).
+//! * Shortcut Latent MoE + Clamped ReLU²: sigmoid router + bias (`logit` or `score` space),
+//!   CUDA-graph-friendly decode job build (`nc_router_topk_jobs`), grouped prefill (`nc_moe_group`),
+//!   and 3-tier expert placement (VRAM arena -> mapped pinned/VMM `HostArena` -> optional CPU `Pool`).
+
+use super::super::htod;
+use super::*;
+use crate::nemochonk::{Cfg, FfnBlock, Globals, Layer, Mixer, clamped_relu2};
+use crate::pool::Pool;
+use crate::qtensor::QTensor;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+
+const SRC: &str = include_str!("../nemochonk.cu");
+
+fn bmax() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let by_card = match super::super::card_total() >> 30 {
+            g if g >= 40 => 512,
+            _ => 256,
+        };
+        std::env::var("CMF_NC_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(by_card, |n| n.clamp(NMAX, 2048))
+    })
+}
+
+fn context() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        ["CMF_NC_CTX", "CMF_MAX_SEQ"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok()?.trim().parse::<usize>().ok())
+            .map_or(16384, |n| n.clamp(256, 1 << 20))
+    })
+}
+
+fn nc_graphs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CMF_NC_GRAPH").as_deref() != Ok("0")
+            && std::env::var("CMF_CUDA_GRAPH").as_deref() != Ok("0")
+            && !prof()
+    })
+}
+
+fn prof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_PROF").as_deref() == Ok("1"))
+}
+
+fn host_cpu_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_HOST_CPU").as_deref() == Ok("1"))
+}
+
+fn host_gpu_decode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_HOST_GPU").as_deref() == Ok("1"))
+}
+
+fn host_pool() -> &'static Pool {
+    static P: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = if n >= 16 { n / 2 } else { n.saturating_sub(1) };
+        Pool::with_spin(workers.max(1), 400_000)
+    })
+}
+
+fn cards_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_CARDS").as_deref() != Ok("0"))
+}
+
+fn spread_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_SPREAD").as_deref() == Ok("all"))
+}
+
+fn moe_k16(rows: usize) -> usize {
+    let auto = (super::super::cc_major() >= 8 && rows < 4096) as usize;
+    match std::env::var("CMF_NC_KS").as_deref() {
+        Ok("8") => 0,
+        Ok("16") => 1,
+        _ => auto,
+    }
+}
+
+fn buf_direct_slice<T: Copy>(v: &[T]) -> Res<Buf> {
+    let bytes = std::mem::size_of_val(v);
+    let b = Buf::direct(bytes.max(64))?;
+    if !v.is_empty() {
+        unsafe { htod(b.ptr, v)? };
+    }
+    Ok(b)
+}
+
+const STAGES: [&str; 10] = [
+    "wide",
+    "gdp_proj",
+    "gdp_core",
+    "dsa_proj",
+    "dsa_core",
+    "moe_route",
+    "moe_routed",
+    "moe_shared",
+    "dense_ffn",
+    "head",
+];
+static DEC_NS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static DEC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BIG_NS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+fn st(c: &Ctx, i: usize, is_big: bool, t: &mut std::time::Instant) -> Res<()> {
+    if prof() {
+        c.sync()?;
+        let arr = if is_big { &BIG_NS } else { &DEC_NS };
+        arr[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        *t = std::time::Instant::now();
+    }
+    Ok(())
+}
+
+fn prof_report_dec() {
+    let calls = DEC_CALLS.load(Ordering::Relaxed).max(1);
+    let tot: u64 = DEC_NS.iter().map(|v| v.load(Ordering::Relaxed)).sum();
+    let row: Vec<String> = STAGES
+        .iter()
+        .zip(&DEC_NS)
+        .filter(|(_, v)| v.load(Ordering::Relaxed) > 0)
+        .map(|(n, v)| format!("{n} {:.3}", v.load(Ordering::Relaxed) as f64 / 1e6 / calls as f64))
+        .collect();
+    tracing::info!(
+        "mistral_large5 CUDA decode ({calls} tok, {:.2} ms/tok, {:.1} tok/s): {}",
+        tot as f64 / 1e6 / calls as f64,
+        1e9 * calls as f64 / tot.max(1) as f64,
+        row.join(" | ")
+    );
+}
+
+fn prof_report_big(n: usize) {
+    let tot: u64 = BIG_NS.iter().map(|v| v.load(Ordering::Relaxed)).sum();
+    let row: Vec<String> = STAGES
+        .iter()
+        .zip(&BIG_NS)
+        .filter(|(_, v)| v.load(Ordering::Relaxed) > 0)
+        .map(|(name, v)| format!("{name} {:.2}", v.swap(0, Ordering::Relaxed) as f64 / 1e6))
+        .collect();
+    tracing::info!(
+        "mistral_large5 CUDA prompt ({n} tok, {:.2} ms, {:.1} tok/s): {}",
+        tot as f64 / 1e6,
+        1e9 * n as f64 / tot.max(1) as f64,
+        row.join(" | ")
+    );
+}
+
+struct Fx {
+    wide_init: cs::CUfunction,
+    wide_read_norm: cs::CUfunction,
+    wide_read_norm2: cs::CUfunction,
+    wide_readout_norm: cs::CUfunction,
+    wide_write: cs::CUfunction,
+    to_planes: cs::CUfunction,
+    clamped_relu2: cs::CUfunction,
+    fmv: cs::CUfunction,
+    fmv2: cs::CUfunction,
+    gdp_conv_silu: cs::CUfunction,
+    gdp_conv_silu_qkv: cs::CUfunction,
+    gdp_scan: cs::CUfunction,
+    layernorm: cs::CUfunction,
+    dsa_kv_put: cs::CUfunction,
+    dsa_indexer_score: cs::CUfunction,
+    dsa_indexer_select: cs::CUfunction,
+    dsa_attn: cs::CUfunction,
+    router_topk_jobs: cs::CUfunction,
+    remote_decode_jobs: cs::CUfunction,
+    moe_group: cs::CUfunction,
+    moe_gather_planes: cs::CUfunction,
+    moe_combine_norm: cs::CUfunction,
+    add: cs::CUfunction,
+}
+
+fn gw_of(t: &QTensor) -> Option<(Arc<CmfModel>, GraphW<'static>)> {
+    let (model, idx, kind, _) = t.graph_weight()?;
+    if !matches!(kind, 0 | 6 | 7 | 9) {
+        return None;
+    }
+    Some((
+        model.clone(),
+        GraphW {
+            idx,
+            kind,
+            row_scale: &[],
+            data: &[],
+            prism: crate::gpu::GraphPrismOp::None,
+            affine: false,
+        },
+    ))
+}
+
+fn mat(c: &Ctx, st: &mut State, t: &QTensor) -> Res<Arc<DevMat>> {
+    let (model, gw) = gw_of(t).ok_or("mistral_large5 matrix outside Q4TiledP / Q2TiledP / Q8_2f")?;
+    hmat(c, st, &model, &gw, t.rows(), t.cols())
+}
+
+fn dev_bytes(t: &QTensor) -> usize {
+    match gw_of(t) {
+        Some((model, gw)) => card_bytes(&model, gw.idx, t.rows(), t.cols()),
+        None => 0,
+    }
+}
+
+fn f32b(v: &[f32]) -> Res<Buf> {
+    Buf::from_slice(v)
+}
+
+fn zeroed(bytes: usize, stream: cs::CUstream) -> Res<Buf> {
+    let b = Buf::new(bytes.max(64))?;
+    unsafe { cu::memset_d8_async(b.ptr, 0, b.bytes, stream).map_err(derr)? };
+    Ok(b)
+}
+
+fn job_zero() -> HyJob {
+    HyJob {
+        w: 0,
+        aux0: 0,
+        aux1: 0,
+        y: 0,
+        res: 0,
+        rows: 0,
+        kind: 0,
+        blk0: 0,
+        ystride: 0,
+        xoff: 0,
+        nr: 0,
+        lim: 0.0,
+        pad: 0,
+        ocf: 0,
+    }
+}
+
+fn job(m: &DevMat, rows: usize) -> HyJob {
+    HyJob {
+        w: m.w.ptr,
+        aux0: m.aux0(),
+        aux1: m.aux1(),
+        rows: rows as i32,
+        kind: m.kind as i32,
+        ..job_zero()
+    }
+}
+
+struct WideD {
+    read: Buf,
+    write: Buf,
+    ret: Buf,
+}
+
+struct GdpD {
+    proj: MmaSet,
+    wo: MmaSet,
+    mats: [Arc<DevMat>; 5], // wq, wk, wv, wo_gate, wo
+    w_decay: Buf,
+    w_beta: Buf,
+    q_conv: Buf,
+    k_conv: Buf,
+    v_conv: Buf,
+    o_norm: Buf,
+    a_log: Buf,
+    dt_bias: Buf,
+    // Persistent recurrent state
+    conv_q: Buf,
+    conv_k: Buf,
+    conv_v: Buf,
+    s: Buf,
+}
+
+struct IndexerD {
+    wq_b: MmaSet,
+    wq_b_mat: Arc<DevMat>,
+    wk: Buf,
+    weights_proj: Buf,
+    q_in_norm_w: Buf,
+    q_in_norm_b: Buf,
+    k_norm_w: Buf,
+    k_norm_b: Buf,
+    ik_cache: Buf,
+}
+
+struct DsaD {
+    qkv: MmaSet,
+    wo: MmaSet,
+    mats: [Arc<DevMat>; 4], // wq, wk, wv, wo
+    indexer: Option<IndexerD>,
+    use_sparse: bool,
+    k_cache: Buf,
+    v_cache: Buf,
+}
+
+enum MixerD {
+    Gdp(Box<GdpD>),
+    Dsa(Box<DsaD>),
+}
+
+struct MoeD {
+    shortcut_read: Buf,
+    shortcut_norm: Buf,
+    gate: Buf,
+    bias: Buf,
+    norm: Buf,
+    down: MmaSet,
+    up: MmaSet,
+    shared0: MmaSet,
+    shared1: MmaSet,
+    mats: [Arc<DevMat>; 4], // down, up, shared0, shared1
+    w1_tab: Buf,
+    w2_tab: Buf,
+    w1_tab_dev: Buf,
+    w2_tab_dev: Buf,
+    kd: (Option<usize>, Option<usize>),
+    kd_dev: (Option<usize>, Option<usize>),
+    homes: Vec<ExpHome>,
+    has_cpu_big: bool,
+    has_cpu_dec: bool,
+    _exp_mats: Vec<Arc<DevMat>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpHome {
+    PrimaryVram,
+    Peer(usize),
+    HostArena,
+    CpuPool,
+}
+
+enum FfnD {
+    None,
+    Dense {
+        w1: MmaSet,
+        w2: MmaSet,
+        mats: [Arc<DevMat>; 2],
+    },
+    Moe(Box<MoeD>),
+}
+
+struct LayerD {
+    attn_wr: WideD,
+    input_norm: Buf,
+    mixer: MixerD,
+    ffn_wr: Option<WideD>,
+    post_norm: Option<Buf>,
+    ffn: FfnD,
+}
+
+struct Big {
+    x16: Buf,
+    m16: Buf,
+    wd: Buf,
+    wd_elems: usize,
+    pos: Buf,
+    src: Buf,
+    xg: [Buf; 2],
+    w1_act: Buf,
+    w2_act: Buf,
+    jmax: usize,
+    nk_max: usize,
+}
+
+struct CpuOverflowScratch {
+    pidx: Vec<i32>,
+    pwt: Vec<f32>,
+    lat: Vec<f32>,
+    extra: Vec<f32>,
+    x_e: Vec<f32>,
+    h_e: Vec<f32>,
+    y_e: Vec<f32>,
+    by_exp: Vec<Vec<(usize, f32)>>,
+    picks_cpu: Vec<(usize, f32)>,
+}
+
+struct RemoteLayerTab {
+    w1_tab: Buf,
+    w2_tab: Buf,
+    kd: (Option<usize>, Option<usize>),
+    has_exps: bool,
+    _mats: Vec<Arc<DevMat>>,
+}
+
+struct RemoteNc {
+    c: &'static Ctx,
+    fx: Fx,
+    hfx: Arc<HFuncs>,
+    arena: Buf,
+    layers: Vec<Option<RemoteLayerTab>>,
+    pidx: Buf,
+    w1_act: Buf,
+    w2_act: Buf,
+    lat_p: [Buf; 2],
+    y1: Buf,
+    qp: [Buf; 2],
+    lat_f: Option<Buf>,
+    pos: Option<Buf>,
+    src: Option<Buf>,
+    xg: Option<[Buf; 2]>,
+    ev: cs::CUevent,
+    big_on: bool,
+}
+
+unsafe impl Send for RemoteNc {}
+
+impl Drop for RemoteNc {
+    fn drop(&mut self) {
+        let _on = super::super::CardGuard::enter(self.c);
+        let _ = self.c.sync();
+        self.c.resident.fetch_sub(self.arena.bytes as u64, Ordering::Relaxed);
+        self.layers.clear();
+        unsafe {
+            let _ = cu::event::destroy(self.ev);
+        }
+    }
+}
+
+struct Dev {
+    model: Arc<CmfModel>,
+    fx: Fx,
+    hfx: Arc<HFuncs>,
+    layers: Vec<LayerD>,
+    remotes: Vec<RemoteNc>,
+    ev_route: cs::CUevent,
+    head: MmaSet,
+    head_mat: Arc<DevMat>,
+    norm: Buf,
+    wide_readout: Buf,
+    rows: usize,
+    cap: usize,
+    big: Option<Big>,
+    has_cpu_overflow: bool,
+    has_vram_overflow: bool,
+    cpu_scr: Mutex<CpuOverflowScratch>,
+    cpu_stage: Option<HostArena>,
+    // Shared scratch buffers
+    emb: Buf,
+    streams: Buf,
+    x: Buf,
+    xp: [Buf; 2],
+    sc_x: Buf,
+    sc_xp: [Buf; 2],
+    mix_out: Buf,
+    ffn_out: Buf,
+    // GDP scratch
+    q_f: Buf,
+    k_f: Buf,
+    v_f: Buf,
+    gate_f: Buf,
+    decay_raw: Buf,
+    beta_raw: Buf,
+    qc_f: Buf,
+    kc_f: Buf,
+    vc_f: Buf,
+    gdp_o: Buf,
+    gdp_op: [Buf; 2],
+    // DSA scratch
+    mq_f: Buf,
+    mk_f: Buf,
+    mv_f: Buf,
+    q_in_f: Buf,
+    q_in_p: [Buf; 2],
+    iq_f: Buf,
+    ik_f: Buf,
+    ik_n_f: Buf,
+    iw_f: Buf,
+    ix_scores: Buf,
+    sel_pos: Buf,
+    sel_cnt: Buf,
+    dsa_o: Buf,
+    dsa_op: [Buf; 2],
+    // FFN / MoE scratch
+    dh: Buf,
+    dh_p: [Buf; 2],
+    lat_f: Buf,
+    lat_p: [Buf; 2],
+    lg: Buf,
+    pidx: Buf,
+    pwt: Buf,
+    w1_act: Buf,
+    w2_act: Buf,
+    y1: Buf,
+    qp: [Buf; 2],
+    y2: Buf,
+    acc_norm: Buf,
+    acc_p: [Buf; 2],
+    sh_h: Buf,
+    sh_p: [Buf; 2],
+    sh_out: Buf,
+    extra_acc: Buf,
+    // Output
+    fin: Buf,
+    fin_p: [Buf; 2],
+    logits: Buf,
+    cr: Buf,
+    vocab: usize,
+    graphs: HashMap<(usize, usize, usize), GraphRec>,
+}
+unsafe impl Send for Dev {}
+
+static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
+static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
+    let ok_geom = cfg.dim % 32 == 0
+        && cfg.gdp_qk_hd % 32 == 0
+        && cfg.gdp_v_hd % 8 == 0
+        && cfg.gdp_v_hd <= 256
+        && cfg.gdp_conv_k <= 8
+        && cfg.mqa_hd % 32 == 0
+        && cfg.mqa_hd <= 256
+        && cfg.ix_hd <= 128
+        && cfg.num_residuals <= 8
+        && cfg.num_experts <= 1024
+        && cfg.top_k <= 16
+        && cfg.latent_dim % 32 == 0
+        && cfg.exp_hidden_dim % 32 == 0
+        && cfg.hidden_dim % 32 == 0;
+    if !ok_geom {
+        return Err("geometry outside mistral_large5 CUDA limits".into());
+    }
+    let chk = |t: &QTensor, what: &str| {
+        if t.cols() % 32 == 0 && gw_of(t).is_some() {
+            Ok(())
+        } else {
+            Err(format!("{what} ({}x{}) unsupported on CUDA", t.rows(), t.cols()))
+        }
+    };
+    chk(&g.lm_head, "lm_head")?;
+    for (li, l) in layers.iter().enumerate() {
+        match &l.mixer {
+            Mixer::Gdp(gdp) => {
+                chk(&gdp.wq, &format!("layer {li} gdp.wq"))?;
+                chk(&gdp.wk, &format!("layer {li} gdp.wk"))?;
+                chk(&gdp.wv, &format!("layer {li} gdp.wv"))?;
+                chk(&gdp.wo_gate, &format!("layer {li} gdp.wo_gate"))?;
+                chk(&gdp.wo, &format!("layer {li} gdp.wo"))?;
+            }
+            Mixer::Dsa(d) => {
+                chk(&d.wq, &format!("layer {li} self_attn.wq"))?;
+                chk(&d.wk, &format!("layer {li} self_attn.wk"))?;
+                chk(&d.wv, &format!("layer {li} self_attn.wv"))?;
+                chk(&d.wo, &format!("layer {li} self_attn.wo"))?;
+                if let Some(ix) = &d.indexer {
+                    chk(&ix.wq_b, &format!("layer {li} indexer.wq_b"))?;
+                }
+            }
+        }
+        match &l.ffn {
+            FfnBlock::None => {}
+            FfnBlock::Dense { w1, w2 } => {
+                chk(w1, &format!("layer {li} mlp.w1"))?;
+                chk(w2, &format!("layer {li} mlp.w2"))?;
+            }
+            FfnBlock::Moe(m) => {
+                chk(&m.down, &format!("layer {li} mlp.down"))?;
+                chk(&m.up, &format!("layer {li} mlp.up"))?;
+                chk(&m.shared[0], &format!("layer {li} mlp.shared.w1"))?;
+                chk(&m.shared[1], &format!("layer {li} mlp.shared.w2"))?;
+                for (e, [w1, w2]) in m.experts.iter().enumerate() {
+                    chk(w1, &format!("layer {li} exp {e} w1"))?;
+                    chk(w2, &format!("layer {li} exp {e} w2"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct PeerPlan {
+    c: &'static Ctx,
+    exp_bytes: usize,
+    layer_exps: Vec<Vec<usize>>,
+}
+
+struct Placement {
+    use_arenas: bool,
+    primary_exp_bytes: usize,
+    host_cap: usize,
+    use_host_arena: bool,
+    exp_home: Vec<Vec<ExpHome>>,
+    peers: Vec<PeerPlan>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_placement(
+    c: &Ctx,
+    st: &mut State,
+    g: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    rows: usize,
+    cap: usize,
+    big_on: bool,
+) -> Res<Placement> {
+    let mut dense = dev_bytes(&g.lm_head);
+    let mut max_dense_stage = dense;
+    let mut exp_bytes = vec![0usize; layers.len()];
+    let mut nmat = 4usize;
+
+    for (li, l) in layers.iter().enumerate() {
+        match &l.mixer {
+            Mixer::Gdp(gdp) => {
+                for t in [&gdp.wq, &gdp.wk, &gdp.wv, &gdp.wo_gate, &gdp.wo] {
+                    let b = dev_bytes(t);
+                    dense += b;
+                    max_dense_stage = max_dense_stage.max(b);
+                }
+                nmat += 5;
+            }
+            Mixer::Dsa(d) => {
+                for t in [&d.wq, &d.wk, &d.wv, &d.wo] {
+                    let b = dev_bytes(t);
+                    dense += b;
+                    max_dense_stage = max_dense_stage.max(b);
+                }
+                nmat += 4;
+                if let Some(ix) = &d.indexer {
+                    let b = dev_bytes(&ix.wq_b);
+                    dense += b;
+                    max_dense_stage = max_dense_stage.max(b);
+                    nmat += 1;
+                }
+            }
+        }
+        match &l.ffn {
+            FfnBlock::None => {}
+            FfnBlock::Dense { w1, w2 } => {
+                for t in [w1, w2] {
+                    let b = dev_bytes(t);
+                    dense += b;
+                    max_dense_stage = max_dense_stage.max(b);
+                }
+                nmat += 2;
+            }
+            FfnBlock::Moe(m) => {
+                for t in [&m.down, &m.up, &m.shared[0], &m.shared[1]] {
+                    let b = dev_bytes(t);
+                    dense += b;
+                    max_dense_stage = max_dense_stage.max(b);
+                }
+                nmat += 4 + 2 * m.experts.len();
+                exp_bytes[li] = m
+                    .experts
+                    .iter()
+                    .map(|[w1, w2]| dev_bytes(w1) + dev_bytes(w2) + 512)
+                    .sum();
+            }
+        }
+    }
+
+    // KV + GDP states
+    let q_dim = cfg.gdp_qk_heads * cfg.gdp_qk_hd;
+    let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
+    let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
+    let hist = cfg.gdp_conv_k.saturating_sub(1);
+    let mut kv_and_state = 0usize;
+    for l in layers {
+        match &l.mixer {
+            Mixer::Gdp(_) => {
+                kv_and_state += 4
+                    * ((q_dim + k_dim + v_dim) * hist
+                        + cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd);
+            }
+            Mixer::Dsa(d) => {
+                kv_and_state += 2 * cap * cfg.mqa_kv_heads * cfg.mqa_hd * 2;
+                if d.indexer.is_some() {
+                    kv_and_state += cap * cfg.ix_hd * 2;
+                }
+            }
+        }
+    }
+    let wd_cap_bytes = if big_on { 64 << 20 } else { 0 };
+    // Include temporary repack8 staging (`lm_head` raw int8 upload) + logits buffer so
+    // `head_mat` and scratch allocations never OOM when VRAM is partially occupied.
+    let scratch_est = max_dense_stage
+        + NMAX * g.lm_head.rows() * 4
+        + rows * cfg.dim * 64
+        + rows * cfg.exp_hidden_dim * 16
+        + (if big_on { rows * cap * 4 } else { cap * 4 })
+        + wd_cap_bytes
+        + (576 << 20);
+    let reserve = match std::env::var("CMF_HYB_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(mb) => mb << 20,
+        None => scratch_est,
+    };
+
+    let all_exp: usize = exp_bytes.iter().sum();
+    let free = super::super::card_free();
+    let room = free.saturating_sub(kv_and_state + reserve);
+
+    let mut peer_ctxs: Vec<(&'static Ctx, usize)> = Vec::new();
+    let has_moe = all_exp > 0;
+    if has_moe && cards_on() && (dense + all_exp > room || spread_all()) {
+        let nk_buf = if big_on { rows * cfg.top_k } else { NMAX * cfg.top_k };
+        let jmax = if big_on {
+            (cfg.num_experts + nk_buf.div_ceil(64) + 1).max(NMAX * cfg.top_k)
+        } else {
+            NMAX * cfg.top_k
+        };
+        let hj = std::mem::size_of::<HyJob>();
+        let peer_scratch = nk_buf * 4
+            + jmax * hj * 2
+            + NMAX * cfg.latent_dim * 4
+            + nk_buf * cfg.exp_hidden_dim * 8
+            + if big_on {
+                rows * cfg.latent_dim * 4 + nk_buf * 8 + nk_buf * cfg.latent_dim * 4
+            } else {
+                0
+            }
+            + (512 << 20);
+        for &o in super::super::device_list().iter().skip(1) {
+            if o == c.ordinal {
+                continue;
+            }
+            let rc = match super::super::ctx_at(o) {
+                Ok(rc) => rc,
+                Err(e) => {
+                    tracing::warn!("mistral_large5 on CUDA: card {o} unavailable ({e})");
+                    continue;
+                }
+            };
+            let _ = c.current();
+            if !c.peer_with(rc) {
+                tracing::warn!(
+                    "mistral_large5 on CUDA: card {o} left out (no P2P access with card {})",
+                    c.ordinal
+                );
+                continue;
+            }
+            let free_r = {
+                let _on = super::super::CardGuard::enter(rc);
+                super::super::card_free()
+            };
+            let room_r = free_r.saturating_sub(peer_scratch);
+            if room_r >= (64 << 20) {
+                peer_ctxs.push((rc, room_r));
+            }
+        }
+        let _ = c.current();
+    }
+
+    if dense + all_exp <= room && peer_ctxs.is_empty() {
+        let exp_home = layers
+            .iter()
+            .map(|l| match &l.ffn {
+                FfnBlock::Moe(m) => vec![ExpHome::PrimaryVram; m.experts.len()],
+                _ => Vec::new(),
+            })
+            .collect();
+        return Ok(Placement {
+            use_arenas: false,
+            primary_exp_bytes: all_exp,
+            host_cap: 0,
+            use_host_arena: false,
+            exp_home,
+            peers: Vec::new(),
+        });
+    }
+
+    if dense > room {
+        return Err(format!(
+            "mistral_large5 CUDA: {:.2} GB dense trunk exceeds {:.2} GB free card room beside {:.2} GB caches",
+            dense as f64 / 1e9,
+            room as f64 / 1e9,
+            kv_and_state as f64 / 1e9
+        ));
+    }
+
+    let primary_left = room - dense;
+    let mut caps = Vec::with_capacity(1 + peer_ctxs.len());
+    caps.push(primary_left);
+    for &(_, r) in &peer_ctxs {
+        caps.push(r);
+    }
+
+    let mut assigned = vec![0usize; caps.len()];
+    let mut card_layer_exps = vec![vec![Vec::<usize>::new(); layers.len()]; caps.len()];
+    let mut exp_home: Vec<Vec<ExpHome>> = Vec::with_capacity(layers.len());
+    let mut host_need = 0usize;
+    for (li, l) in layers.iter().enumerate() {
+        let FfnBlock::Moe(m) = &l.ffn else {
+            exp_home.push(Vec::new());
+            continue;
+        };
+        let mut lh = Vec::with_capacity(m.experts.len());
+        for (e, [ew1, ew2]) in m.experts.iter().enumerate() {
+            let need_e = dev_bytes(ew1) + dev_bytes(ew2) + 512;
+            let best = (0..caps.len())
+                .filter(|&k| assigned[k] + need_e <= caps[k])
+                .min_by(|&a, &b| {
+                    let fa = assigned[a] as f64 / caps[a].max(1) as f64;
+                    let fb = assigned[b] as f64 / caps[b].max(1) as f64;
+                    fa.total_cmp(&fb).then(a.cmp(&b))
+                });
+            if let Some(k) = best {
+                assigned[k] += need_e;
+                card_layer_exps[k][li].push(e);
+                lh.push(if k == 0 { ExpHome::PrimaryVram } else { ExpHome::Peer(k - 1) });
+            } else {
+                host_need += need_e;
+                lh.push(ExpHome::CpuPool);
+            }
+        }
+        exp_home.push(lh);
+    }
+
+    let hroom = host_room();
+    let host_cap = if host_need > 0 {
+        host_need + host_need / 64 + (64 << 20)
+    } else {
+        0
+    };
+    let use_host_arena = host_need > 0 && !host_cpu_only() && host_cap <= hroom / 4 * 3;
+    if use_host_arena {
+        for lh in &mut exp_home {
+            for h in lh {
+                if *h == ExpHome::CpuPool {
+                    *h = ExpHome::HostArena;
+                }
+            }
+        }
+    }
+
+    let dev_cap = dense + assigned[0] + nmat * 256;
+    let a = Buf::new(dev_cap)?;
+    ARENA.with(|x| x.set((a.ptr, dev_cap, 0)));
+    st.hyb.arenas.push(a);
+
+    if use_host_arena {
+        let h = HostArena::big(host_cap)?;
+        ARENA_HOST.with(|x| x.set((h.dev, host_cap, 0)));
+        st.hyb.host_arenas.push(h);
+    }
+
+    let mut peers = Vec::with_capacity(peer_ctxs.len());
+    let mut peer_summary = Vec::new();
+    for (pi, &(rc, _)) in peer_ctxs.iter().enumerate() {
+        let pe = assigned[1 + pi];
+        let cnt: usize = card_layer_exps[1 + pi].iter().map(Vec::len).sum();
+        if cnt > 0 {
+            peer_summary.push(format!("card {}: {} experts ({:.2} GB)", rc.ordinal, cnt, pe as f64 / 1e9));
+            peers.push(PeerPlan {
+                c: rc,
+                exp_bytes: pe,
+                layer_exps: std::mem::take(&mut card_layer_exps[1 + pi]),
+            });
+        }
+    }
+
+    let on_cards: usize = assigned.iter().sum();
+    let p_cnt: usize = card_layer_exps[0].iter().map(Vec::len).sum();
+    tracing::info!(
+        "mistral_large5 on CUDA: {:.2} GB primary card {} ({:.2} GB dense + {:.2} GB / {} experts){}, {:.1}% experts across {} GPU(s), {:.2} GB experts {}, {:.2} GB caches",
+        (dense + assigned[0]) as f64 / 1e9,
+        c.ordinal,
+        dense as f64 / 1e9,
+        assigned[0] as f64 / 1e9,
+        p_cnt,
+        if peer_summary.is_empty() {
+            String::new()
+        } else {
+            format!(" + [{}]", peer_summary.join(", "))
+        },
+        100.0 * on_cards as f64 / all_exp.max(1) as f64,
+        1 + peers.len(),
+        host_need as f64 / 1e9,
+        if use_host_arena {
+            "in mapped host memory (HostArena)"
+        } else if host_need == 0 {
+            "none"
+        } else {
+            "on CPU mmap Pool (Tier-3)"
+        },
+        kv_and_state as f64 / 1e9
+    );
+
+    Ok(Placement {
+        use_arenas: true,
+        primary_exp_bytes: assigned[0],
+        host_cap,
+        use_host_arena,
+        exp_home,
+        peers,
+    })
+}
+
+fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
+    let module = compile(
+        SRC,
+        vec![
+            format!("-DQK_HD={}", cfg.gdp_qk_hd),
+            format!("-DV_HD={}", cfg.gdp_v_hd),
+            format!("-DMQA_HD={}", cfg.mqa_hd),
+        ],
+        c.arch,
+    )?;
+    Ok(Fx {
+        wide_init: func(module, "nc_wide_init")?,
+        wide_read_norm: func(module, "nc_wide_read_norm")?,
+        wide_read_norm2: func(module, "nc_wide_read_norm2")?,
+        wide_readout_norm: func(module, "nc_wide_readout_norm")?,
+        wide_write: func(module, "nc_wide_write")?,
+        to_planes: func(module, "nc_to_planes")?,
+        clamped_relu2: func(module, "nc_clamped_relu2_planes")?,
+        fmv: func(module, "nc_fmv")?,
+        fmv2: func(module, "nc_fmv2")?,
+        gdp_conv_silu: func(module, "nc_gdp_conv_silu")?,
+        gdp_conv_silu_qkv: func(module, "nc_gdp_conv_silu_qkv")?,
+        gdp_scan: func(module, "nc_gdp_scan")?,
+        layernorm: func(module, "nc_layernorm")?,
+        dsa_kv_put: func(module, "nc_dsa_kv_put")?,
+        dsa_indexer_score: func(module, "nc_dsa_indexer_score")?,
+        dsa_indexer_select: func(module, "nc_dsa_indexer_select")?,
+        dsa_attn: func(module, "nc_dsa_attn")?,
+        router_topk_jobs: func(module, "nc_router_topk_jobs")?,
+        remote_decode_jobs: func(module, "nc_remote_decode_jobs")?,
+        moe_group: func(module, "nc_moe_group")?,
+        moe_gather_planes: func(module, "nc_moe_gather_planes")?,
+        moe_combine_norm: func(module, "nc_moe_combine_norm")?,
+        add: func(module, "nc_add")?,
+    })
+}
+
+impl Drop for Dev {
+    fn drop(&mut self) {
+        if let Some(c) = super::super::ctx() {
+            let _ = c.current();
+            let _ = c.sync();
+        }
+        self.remotes.clear();
+        unsafe {
+            let _ = cu::event::destroy(self.ev_route);
+        }
+    }
+}
+
+impl RemoteNc {
+    fn build(
+        plan: &PeerPlan,
+        model: &Arc<CmfModel>,
+        layers: &[Layer],
+        cfg: &Cfg,
+        rows: usize,
+        big_on: bool,
+    ) -> Res<Self> {
+        let rc = plan.c;
+        let _on = super::super::CardGuard::enter(rc);
+        let hfx = {
+            let mut r_st = rc.st.lock().unwrap();
+            match r_st.hyb.funcs.values().next() {
+                Some(f) => f.clone(),
+                None => {
+                    let f = Arc::new(load_funcs(rc, 1, 128)?);
+                    r_st.hyb.funcs.insert((1, 128), f.clone());
+                    f
+                }
+            }
+        };
+        let fx = compile_fx(rc, cfg)?;
+
+        let lat_dim = cfg.latent_dim;
+        let exp_dim = cfg.exp_hidden_dim;
+        let top_k = cfg.top_k;
+        let hj = std::mem::size_of::<HyJob>();
+        let nk_buf = if big_on { rows * top_k } else { NMAX * top_k };
+        let jmax = if big_on {
+            (cfg.num_experts + nk_buf.div_ceil(64) + 1).max(NMAX * top_k)
+        } else {
+            NMAX * top_k
+        };
+
+        let peer_cap = (plan.exp_bytes + plan.layer_exps.iter().map(Vec::len).sum::<usize>() * 512).max(4096);
+        let arena = Buf::direct(peer_cap)?;
+        rc.resident.fetch_add(arena.bytes as u64, Ordering::Relaxed);
+
+        struct PeerArenaEnd;
+        impl Drop for PeerArenaEnd {
+            fn drop(&mut self) {
+                ARENA.with(|x| x.set((0, 0, 0)));
+                ARENA_HOST.with(|x| x.set((0, 0, 0)));
+                ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+                EXPERT_MAT.with(|x| x.set(false));
+            }
+        }
+        let _arena_end = PeerArenaEnd;
+        ARENA.with(|x| x.set((arena.ptr, peer_cap, 0)));
+        ARENA_HOST.with(|x| x.set((0, 0, 0)));
+        ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+        EXPERT_MAT.with(|x| x.set(false));
+
+        let one_kd = |tab: &[HyJob]| {
+            let active: Vec<&HyJob> = tab.iter().filter(|j| j.rows > 0).collect();
+            let d = active.first().and_then(|j| kd_of(j.kind & 0xFF))?;
+            active
+                .iter()
+                .all(|j| kd_of(j.kind & 0xFF) == Some(d))
+                .then_some(d)
+        };
+
+        let mut peer_layers = Vec::with_capacity(layers.len());
+        for (li, l) in layers.iter().enumerate() {
+            let FfnBlock::Moe(m) = &l.ffn else {
+                peer_layers.push(None);
+                continue;
+            };
+            let mine = &plan.layer_exps[li];
+            if mine.is_empty() {
+                peer_layers.push(None);
+                continue;
+            }
+            let mut is_mine = vec![false; m.experts.len()];
+            for &e in mine {
+                is_mine[e] = true;
+            }
+            let mut w1_jobs = vec![job_zero(); m.experts.len()];
+            let mut w2_jobs = vec![job_zero(); m.experts.len()];
+            let mut mats = Vec::with_capacity(mine.len() * 2);
+            for (e, [ew1, ew2]) in m.experts.iter().enumerate() {
+                if !is_mine[e] {
+                    continue;
+                }
+                let (_, g1) = gw_of(ew1).ok_or("peer expert w1 unsupported")?;
+                let (_, g2) = gw_of(ew2).ok_or("peer expert w2 unsupported")?;
+                let m1 = Arc::new(one_dev(rc, &hfx, model, &g1, ew1.rows(), ew1.cols(), None)?);
+                let m2 = Arc::new(one_dev(rc, &hfx, model, &g2, ew2.rows(), ew2.cols(), None)?);
+                w1_jobs[e] = job(&m1, exp_dim);
+                w2_jobs[e] = job(&m2, lat_dim);
+                mats.push(m1);
+                mats.push(m2);
+            }
+            let kd = (one_kd(&w1_jobs), one_kd(&w2_jobs));
+            peer_layers.push(Some(RemoteLayerTab {
+                w1_tab: buf_direct_slice(&w1_jobs)?,
+                w2_tab: buf_direct_slice(&w2_jobs)?,
+                kd,
+                has_exps: true,
+                _mats: mats,
+            }));
+        }
+
+        let pidx = Buf::direct(nk_buf * 4 + 64)?;
+        let w1_act = Buf::direct(jmax * hj + 64)?;
+        let w2_act = Buf::direct(jmax * hj + 64)?;
+        let lat_p = [Buf::direct(NMAX * lat_dim * 2 + 64)?, Buf::direct(NMAX * lat_dim * 2 + 64)?];
+        let y1 = Buf::direct(nk_buf * exp_dim * 4 + 64)?;
+        let qp = [Buf::direct(nk_buf * exp_dim * 2 + 64)?, Buf::direct(nk_buf * exp_dim * 2 + 64)?];
+        let (lat_f, pos, src, xg) = if big_on {
+            (
+                Some(Buf::direct(rows * lat_dim * 4 + 64)?),
+                Some(Buf::direct(nk_buf * 4 + 64)?),
+                Some(Buf::direct(nk_buf * 4 + 64)?),
+                Some([Buf::direct(nk_buf * lat_dim * 2 + 64)?, Buf::direct(nk_buf * lat_dim * 2 + 64)?]),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        let ev = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
+        rc.sync()?;
+
+        Ok(Self {
+            c: rc,
+            fx,
+            hfx,
+            arena,
+            layers: peer_layers,
+            pidx,
+            w1_act,
+            w2_act,
+            lat_p,
+            y1,
+            qp,
+            lat_f,
+            pos,
+            src,
+            xg,
+            ev,
+            big_on,
+        })
+    }
+}
+
+fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
+    admits(g, layers, cfg)?;
+    let slabs = super::super::SlabScope::enter();
+    let hfx = match st.hyb.funcs.values().next() {
+        Some(f) => f.clone(),
+        None => {
+            let f = Arc::new(load_funcs(c, 1, 128)?);
+            st.hyb.funcs.insert((1, 128), f.clone());
+            f
+        }
+    };
+    let fx = compile_fx(c, cfg)?;
+
+    let big_on = bmax() > NMAX && prec().0 == Gemm::Half;
+    let rows = if big_on { bmax() } else { NMAX };
+    let cap = context().min(cfg.max_pos).max(16);
+
+    struct ArenaEnd;
+    impl Drop for ArenaEnd {
+        fn drop(&mut self) {
+            ARENA.with(|x| x.set((0, 0, 0)));
+            ARENA_HOST.with(|x| x.set((0, 0, 0)));
+            ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+            EXPERT_MAT.with(|x| x.set(false));
+        }
+    }
+    let _arena_end = ArenaEnd;
+    let placement = plan_placement(c, st, g, layers, cfg, rows, cap, big_on)?;
+
+    let remotes: Vec<RemoteNc> = if placement.peers.is_empty() {
+        Vec::new()
+    } else {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = placement
+                .peers
+                .iter()
+                .map(|pp| sc.spawn(|| RemoteNc::build(pp, &g.model, layers, cfg, rows, big_on)))
+                .collect();
+            let mut out = Vec::with_capacity(hs.len());
+            for h in hs {
+                out.push(h.join().map_err(|_| "peer builder panicked".to_string())??);
+            }
+            Ok::<Vec<RemoteNc>, String>(out)
+        })?
+    };
+    let _ = c.current();
+
+    let dim = cfg.dim;
+    let vocab = g.lm_head.rows();
+    let q_dim = cfg.gdp_qk_heads * cfg.gdp_qk_hd;
+    let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
+    let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
+    let o_dim = cfg.gdp_v_heads * cfg.gdp_v_hd;
+    let mqa_q_dim = cfg.mqa_heads * cfg.mqa_hd;
+    let mqa_kv_dim = cfg.mqa_kv_heads * cfg.mqa_hd;
+    let ix_q_dim = cfg.ix_nh * cfg.ix_hd;
+    let lat_dim = cfg.latent_dim;
+    let exp_dim = cfg.exp_hidden_dim;
+    let top_k = cfg.top_k;
+    let num_experts = cfg.num_experts;
+    let hist = cfg.gdp_conv_k.saturating_sub(1);
+    let max_ffn = cfg.hidden_dim.max(exp_dim);
+
+    let f4 = |n: usize| Buf::new(n.max(16) * 4);
+    let h2 = |n: usize| Buf::new(n.max(16) * 2 + 64);
+
+    let emb = f4(rows * dim)?;
+    let streams = f4(rows * cfg.num_residuals * dim)?;
+    let x = f4(rows * dim)?;
+    let xp = [h2(rows * dim)?, h2(rows * dim)?];
+    let sc_x = f4(rows * dim)?;
+    let sc_xp = [h2(rows * dim)?, h2(rows * dim)?];
+    let mix_out = f4(rows * dim)?;
+    let ffn_out = f4(rows * dim)?;
+
+    // GDP scratch
+    let q_f = f4(rows * q_dim)?;
+    let k_f = f4(rows * k_dim)?;
+    let v_f = f4(rows * v_dim)?;
+    let gate_f = f4(rows * o_dim)?;
+    let decay_raw = f4(rows * cfg.gdp_v_heads)?;
+    let beta_raw = f4(rows * cfg.gdp_v_heads * cfg.gdp_nh)?;
+    let qc_f = f4(rows * q_dim)?;
+    let kc_f = f4(rows * k_dim)?;
+    let vc_f = f4(rows * v_dim)?;
+    let gdp_o = f4(rows * o_dim)?;
+    let gdp_op = [h2(rows * o_dim)?, h2(rows * o_dim)?];
+
+    // DSA scratch
+    let mq_f = f4(rows * mqa_q_dim)?;
+    let mk_f = f4(rows * mqa_kv_dim)?;
+    let mv_f = f4(rows * mqa_kv_dim)?;
+    let q_in_f = f4(rows * dim)?;
+    let q_in_p = [h2(rows * dim)?, h2(rows * dim)?];
+    let iq_f = f4(rows * ix_q_dim)?;
+    let ik_f = f4(rows * cfg.ix_hd)?;
+    let ik_n_f = f4(rows * cfg.ix_hd)?;
+    let iw_f = f4(rows * cfg.ix_nh)?;
+    let ix_scores = f4(rows * cap)?;
+    let sel_pos = f4(rows * cfg.ix_topk)?;
+    let sel_cnt = f4(rows)?;
+    let dsa_o = f4(rows * mqa_q_dim)?;
+    let dsa_op = [h2(rows * mqa_q_dim)?, h2(rows * mqa_q_dim)?];
+
+    // FFN / MoE scratch
+    let dh = f4(rows * max_ffn)?;
+    let dh_p = [h2(rows * max_ffn)?, h2(rows * max_ffn)?];
+    let lat_f = f4(rows * lat_dim)?;
+    let lat_p = [h2(rows * lat_dim)?, h2(rows * lat_dim)?];
+    let lg = f4(rows * num_experts)?;
+    let dec_nk = NMAX * top_k;
+    let hj = std::mem::size_of::<HyJob>();
+    let pidx = f4(rows * top_k)?;
+    let pwt = f4(rows * top_k)?;
+    let w1_act = Buf::new(dec_nk.max(1) * hj + 64)?;
+    let w2_act = Buf::new(dec_nk.max(1) * hj + 64)?;
+    let nk_buf = if big_on { rows * top_k } else { dec_nk };
+    let y1 = f4(nk_buf * exp_dim)?;
+    let qp = [h2(nk_buf * exp_dim)?, h2(nk_buf * exp_dim)?];
+    let y2 = f4(nk_buf * lat_dim)?;
+    let acc_norm = f4(rows * lat_dim)?;
+    let acc_p = [h2(rows * lat_dim)?, h2(rows * lat_dim)?];
+    let sh_h = f4(rows * exp_dim)?;
+    let sh_p = [h2(rows * exp_dim)?, h2(rows * exp_dim)?];
+    let sh_out = f4(rows * dim)?;
+    let extra_acc = f4(rows * lat_dim)?;
+
+    let fin = f4(rows * dim)?;
+    let fin_p = [h2(rows * dim)?, h2(rows * dim)?];
+    let logits = f4(NMAX * vocab)?;
+    let cr = f4(4)?;
+
+    let head_mat = mat(c, st, &g.lm_head)?;
+    let head = mmaset(&[(&head_mat, logits.ptr, 0, vocab, vocab)])?;
+    let norm = f32b(&g.norm)?;
+    let wide_readout = f32b(&g.wide_readout_logit)?;
+
+    let big = if big_on {
+        let wd_elems = (64usize << 20) / 2;
+        let jmax = num_experts + nk_buf.div_ceil(64) + 1;
+        Some(Big {
+            x16: h2(rows * dim)?,
+            m16: h2(rows * max_ffn.max(mqa_q_dim).max(o_dim).max(lat_dim))?,
+            wd: Buf::new(wd_elems * 2 + 64)?,
+            wd_elems,
+            pos: f4(nk_buf)?,
+            src: f4(nk_buf)?,
+            xg: [h2(nk_buf * lat_dim)?, h2(nk_buf * lat_dim)?],
+            w1_act: Buf::new(jmax * hj + 64)?,
+            w2_act: Buf::new(jmax * hj + 64)?,
+            jmax,
+            nk_max: nk_buf,
+        })
+    } else {
+        None
+    };
+
+    let mut has_cpu_overflow = false;
+    let mut has_vram_overflow = false;
+    let mut layer_ds = Vec::with_capacity(layers.len());
+    for (li, l) in layers.iter().enumerate() {
+        let attn_wr = WideD {
+            read: f32b(&l.attn_wr.read_logit)?,
+            write: f32b(&l.attn_wr.write_logit)?,
+            ret: f32b(&l.attn_wr.retention_logit)?,
+        };
+        let input_norm = f32b(&l.input_norm)?;
+        let mixer = match &l.mixer {
+            Mixer::Gdp(gdp) => {
+                let wq = mat(c, st, &gdp.wq)?;
+                let wk = mat(c, st, &gdp.wk)?;
+                let wv = mat(c, st, &gdp.wv)?;
+                let wg = mat(c, st, &gdp.wo_gate)?;
+                let wo = mat(c, st, &gdp.wo)?;
+                let proj = mmaset(&[
+                    (&wq, q_f.ptr, 0, q_dim, q_dim),
+                    (&wk, k_f.ptr, 0, k_dim, k_dim),
+                    (&wv, v_f.ptr, 0, v_dim, v_dim),
+                    (&wg, gate_f.ptr, 0, o_dim, o_dim),
+                ])?;
+                let wo_set = mmaset(&[(&wo, mix_out.ptr, 0, dim, dim)])?;
+                MixerD::Gdp(Box::new(GdpD {
+                    proj,
+                    wo: wo_set,
+                    mats: [wq, wk, wv, wg, wo],
+                    w_decay: f32b(&gdp.w_decay)?,
+                    w_beta: f32b(&gdp.w_beta)?,
+                    q_conv: f32b(&gdp.q_conv)?,
+                    k_conv: f32b(&gdp.k_conv)?,
+                    v_conv: f32b(&gdp.v_conv)?,
+                    o_norm: f32b(&gdp.o_norm)?,
+                    a_log: f32b(&gdp.a_log)?,
+                    dt_bias: f32b(&gdp.dt_bias)?,
+                    conv_q: zeroed(q_dim * hist * 4, c.stream)?,
+                    conv_k: zeroed(k_dim * hist * 4, c.stream)?,
+                    conv_v: zeroed(v_dim * hist * 4, c.stream)?,
+                    s: zeroed(cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
+                }))
+            }
+            Mixer::Dsa(d) => {
+                let wq = mat(c, st, &d.wq)?;
+                let wk = mat(c, st, &d.wk)?;
+                let wv = mat(c, st, &d.wv)?;
+                let wo = mat(c, st, &d.wo)?;
+                let qkv = mmaset(&[
+                    (&wq, mq_f.ptr, 0, mqa_q_dim, mqa_q_dim),
+                    (&wk, mk_f.ptr, 0, mqa_kv_dim, mqa_kv_dim),
+                    (&wv, mv_f.ptr, 0, mqa_kv_dim, mqa_kv_dim),
+                ])?;
+                let wo_set = mmaset(&[(&wo, mix_out.ptr, 0, dim, dim)])?;
+                let indexer = match &d.indexer {
+                    Some(ix) => {
+                        let wqb = mat(c, st, &ix.wq_b)?;
+                        let wqb_set = mmaset(&[(&wqb, iq_f.ptr, 0, ix_q_dim, ix_q_dim)])?;
+                        let ik_cache = Buf::new(cap * cfg.ix_hd * 2 + 64)?;
+                        c.kv_bytes.fetch_add(ik_cache.bytes as u64, Ordering::Relaxed);
+                        Some(IndexerD {
+                            wq_b: wqb_set,
+                            wq_b_mat: wqb,
+                            wk: f32b(&ix.wk)?,
+                            weights_proj: f32b(&ix.weights_proj)?,
+                            q_in_norm_w: f32b(&ix.q_in_norm_w)?,
+                            q_in_norm_b: f32b(&ix.q_in_norm_b)?,
+                            k_norm_w: f32b(&ix.k_norm_w)?,
+                            k_norm_b: f32b(&ix.k_norm_b)?,
+                            ik_cache,
+                        })
+                    }
+                    None => None,
+                };
+                let k_cache = Buf::new(cap * mqa_kv_dim * 2 + 64)?;
+                let v_cache = Buf::new(cap * mqa_kv_dim * 2 + 64)?;
+                c.kv_bytes
+                    .fetch_add((k_cache.bytes + v_cache.bytes) as u64, Ordering::Relaxed);
+                MixerD::Dsa(Box::new(DsaD {
+                    qkv,
+                    wo: wo_set,
+                    mats: [wq, wk, wv, wo],
+                    indexer,
+                    use_sparse: d.use_sparse,
+                    k_cache,
+                    v_cache,
+                }))
+            }
+        };
+
+        let ffn_wr = l
+            .ffn_wr
+            .as_ref()
+            .map(|wr| -> Res<WideD> {
+                Ok(WideD {
+                    read: f32b(&wr.read_logit)?,
+                    write: f32b(&wr.write_logit)?,
+                    ret: f32b(&wr.retention_logit)?,
+                })
+            })
+            .transpose()?;
+        let post_norm = l.post_norm.as_ref().map(|v| f32b(v)).transpose()?;
+
+        let ffn = match &l.ffn {
+            FfnBlock::None => FfnD::None,
+            FfnBlock::Dense { w1, w2 } => {
+                let m1 = mat(c, st, w1)?;
+                let m2 = mat(c, st, w2)?;
+                let s1 = mmaset(&[(&m1, dh.ptr, 0, cfg.hidden_dim, cfg.hidden_dim)])?;
+                let s2 = mmaset(&[(&m2, ffn_out.ptr, 0, dim, dim)])?;
+                FfnD::Dense {
+                    w1: s1,
+                    w2: s2,
+                    mats: [m1, m2],
+                }
+            }
+            FfnBlock::Moe(m) => {
+                let md = mat(c, st, &m.down)?;
+                let mu = mat(c, st, &m.up)?;
+                let ms0 = mat(c, st, &m.shared[0])?;
+                let ms1 = mat(c, st, &m.shared[1])?;
+                let down = mmaset(&[(&md, lat_f.ptr, 0, lat_dim, lat_dim)])?;
+                let up = mmaset(&[(&mu, ffn_out.ptr, 0, dim, dim)])?;
+                let shared0 = mmaset(&[(&ms0, sh_h.ptr, 0, exp_dim, exp_dim)])?;
+                let shared1 = mmaset(&[(&ms1, sh_out.ptr, 0, dim, dim)])?;
+
+                let mut w1_jobs = Vec::with_capacity(m.experts.len());
+                let mut w2_jobs = Vec::with_capacity(m.experts.len());
+                let mut w1_jobs_dev = Vec::with_capacity(m.experts.len());
+                let mut w2_jobs_dev = Vec::with_capacity(m.experts.len());
+                let mut exp_mats = Vec::new();
+                let homes = &placement.exp_home[li];
+                let mut has_cpu_big = false;
+                let mut has_cpu_dec = false;
+
+                for ([ew1, ew2], &home) in m.experts.iter().zip(homes) {
+                    match home {
+                        ExpHome::PrimaryVram => {
+                            EXPERT_MAT.with(|x| x.set(false));
+                            ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+                            let m1 = mat(c, st, ew1)?;
+                            let m2 = mat(c, st, ew2)?;
+                            let j1 = job(&m1, exp_dim);
+                            let j2 = job(&m2, lat_dim);
+                            w1_jobs.push(j1);
+                            w2_jobs.push(j2);
+                            w1_jobs_dev.push(j1);
+                            w2_jobs_dev.push(j2);
+                            exp_mats.push(m1);
+                            exp_mats.push(m2);
+                        }
+                        ExpHome::HostArena => {
+                            EXPERT_MAT.with(|x| x.set(true));
+                            ARENA_EXP_DEV.with(|x| x.set(0));
+                            let m1 = mat(c, st, ew1)?;
+                            let m2 = mat(c, st, ew2)?;
+                            let in_vram = !st
+                                .hyb
+                                .host_arenas
+                                .iter()
+                                .any(|h| h.holds(m1.w.ptr) || h.holds(m2.w.ptr));
+                            let j1 = job(&m1, exp_dim);
+                            let j2 = job(&m2, lat_dim);
+                            w1_jobs.push(j1);
+                            w2_jobs.push(j2);
+                            if in_vram {
+                                w1_jobs_dev.push(j1);
+                                w2_jobs_dev.push(j2);
+                            } else {
+                                has_vram_overflow = true;
+                                has_cpu_dec = true;
+                                w1_jobs_dev.push(job_zero());
+                                w2_jobs_dev.push(job_zero());
+                            }
+                            exp_mats.push(m1);
+                            exp_mats.push(m2);
+                        }
+                        ExpHome::Peer(_) => {
+                            w1_jobs.push(job_zero());
+                            w2_jobs.push(job_zero());
+                            w1_jobs_dev.push(job_zero());
+                            w2_jobs_dev.push(job_zero());
+                        }
+                        ExpHome::CpuPool => {
+                            has_cpu_overflow = true;
+                            has_vram_overflow = true;
+                            has_cpu_big = true;
+                            has_cpu_dec = true;
+                            w1_jobs.push(job_zero());
+                            w2_jobs.push(job_zero());
+                            w1_jobs_dev.push(job_zero());
+                            w2_jobs_dev.push(job_zero());
+                        }
+                    }
+                }
+                EXPERT_MAT.with(|x| x.set(false));
+                ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+
+                let one_kd = |tab: &[HyJob]| {
+                    let active: Vec<&HyJob> = tab.iter().filter(|j| j.rows > 0).collect();
+                    let d = active.first().and_then(|j| kd_of(j.kind & 0xFF))?;
+                    active
+                        .iter()
+                        .all(|j| kd_of(j.kind & 0xFF) == Some(d))
+                        .then_some(d)
+                };
+                let kd = (one_kd(&w1_jobs), one_kd(&w2_jobs));
+                let kd_dev = (one_kd(&w1_jobs_dev), one_kd(&w2_jobs_dev));
+
+                FfnD::Moe(Box::new(MoeD {
+                    shortcut_read: f32b(&m.shortcut_read_logit)?,
+                    shortcut_norm: f32b(&m.shortcut_norm)?,
+                    gate: f32b(&m.gate)?,
+                    bias: f32b(&m.router_biases)?,
+                    norm: f32b(&m.norm)?,
+                    down,
+                    up,
+                    shared0,
+                    shared1,
+                    mats: [md, mu, ms0, ms1],
+                    w1_tab: Buf::from_slice(&w1_jobs)?,
+                    w2_tab: Buf::from_slice(&w2_jobs)?,
+                    w1_tab_dev: Buf::from_slice(&w1_jobs_dev)?,
+                    w2_tab_dev: Buf::from_slice(&w2_jobs_dev)?,
+                    kd,
+                    kd_dev,
+                    homes: homes.clone(),
+                    has_cpu_big,
+                    has_cpu_dec: has_cpu_dec && !host_gpu_decode(),
+                    _exp_mats: exp_mats,
+                }))
+            }
+        };
+
+        layer_ds.push(LayerD {
+            attn_wr,
+            input_norm,
+            mixer,
+            ffn_wr,
+            post_norm,
+            ffn,
+        });
+    }
+
+    tracing::debug!(
+        "mistral_large5 on CUDA built in {}; {} layers, ctx={}, rows={}",
+        slabs.report(),
+        layer_ds.len(),
+        cap,
+        rows
+    );
+
+    let cpu_stage_bytes = (NMAX * top_k * 4).next_multiple_of(256) * 2
+        + (NMAX * lat_dim * 4).next_multiple_of(256) * 2;
+    let cpu_stage = if has_cpu_overflow || has_vram_overflow {
+        HostArena::new(cpu_stage_bytes).ok()
+    } else {
+        None
+    };
+    let ev_route = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
+    let _ = placement.primary_exp_bytes;
+    let _ = placement.host_cap;
+    let _ = placement.use_host_arena;
+
+    Ok(Dev {
+        model: g.model.clone(),
+        fx,
+        hfx,
+        layers: layer_ds,
+        remotes,
+        ev_route,
+        head,
+        head_mat,
+        norm,
+        wide_readout,
+        rows,
+        cap,
+        big,
+        has_cpu_overflow,
+        has_vram_overflow,
+        cpu_scr: Mutex::new(CpuOverflowScratch {
+            pidx: Vec::new(),
+            pwt: Vec::new(),
+            lat: Vec::new(),
+            extra: Vec::new(),
+            x_e: Vec::new(),
+            h_e: Vec::new(),
+            y_e: Vec::new(),
+            by_exp: Vec::new(),
+            picks_cpu: Vec::new(),
+        }),
+        cpu_stage,
+        emb,
+        streams,
+        x,
+        xp,
+        sc_x,
+        sc_xp,
+        mix_out,
+        ffn_out,
+        q_f,
+        k_f,
+        v_f,
+        gate_f,
+        decay_raw,
+        beta_raw,
+        qc_f,
+        kc_f,
+        vc_f,
+        gdp_o,
+        gdp_op,
+        mq_f,
+        mk_f,
+        mv_f,
+        q_in_f,
+        q_in_p,
+        iq_f,
+        ik_f,
+        ik_n_f,
+        iw_f,
+        ix_scores,
+        sel_pos,
+        sel_cnt,
+        dsa_o,
+        dsa_op,
+        dh,
+        dh_p,
+        lat_f,
+        lat_p,
+        lg,
+        pidx,
+        pwt,
+        w1_act,
+        w2_act,
+        y1,
+        qp,
+        y2,
+        acc_norm,
+        acc_p,
+        sh_h,
+        sh_p,
+        sh_out,
+        extra_acc,
+        fin,
+        fin_p,
+        logits,
+        cr,
+        vocab,
+        graphs: HashMap::new(),
+    })
+}
+
+impl Dev {
+    fn zero_state(&mut self, c: &Ctx) -> Res<()> {
+        for l in &self.layers {
+            if let MixerD::Gdp(g) = &l.mixer {
+                unsafe {
+                    cu::memset_d8_async(g.conv_q.ptr, 0, g.conv_q.bytes, c.stream).map_err(derr)?;
+                    cu::memset_d8_async(g.conv_k.ptr, 0, g.conv_k.bytes, c.stream).map_err(derr)?;
+                    cu::memset_d8_async(g.conv_v.ptr, 0, g.conv_v.bytes, c.stream).map_err(derr)?;
+                    cu::memset_d8_async(g.s.ptr, 0, g.s.bytes, c.stream).map_err(derr)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn wmul(
+    c: &Ctx,
+    fx: &HFuncs,
+    b: &Big,
+    m: &DevMat,
+    x_f16: u64,
+    y_f32: u64,
+    n: usize,
+) -> Res<()> {
+    let (rows_i, cols_i, wd) = (m.rows as i32, m.cols as i32, b.wd.ptr);
+    let ntile = m.rows.div_ceil(16);
+    let band = (b.wd_elems / m.cols / 16).max(1);
+    let mut t0 = 0usize;
+    unsafe {
+        while t0 < ntile {
+            let nt = band.min(ntile - t0);
+            let (r0, nr) = (t0 * 16, (nt * 16).min(m.rows - t0 * 16));
+            let threads = (nt * (m.cols / 32) * 32) as u64;
+            let (t0_i, nt_i) = (t0 as i32, nt as i32);
+            if m.kind == 5 || m.kind == 15 {
+                let dual_i = (m.kind == 15) as i32;
+                c.launch(
+                    fx.expand_i8,
+                    (threads.div_ceil(256) as u32, 1),
+                    256,
+                    0,
+                    kargs!(m.w.ptr, m.aux1(), m.aux0(), wd, rows_i, cols_i, t0_i, nt_i, dual_i),
+                )?;
+            } else if m.kind == 1 || m.kind == 9 {
+                let aff_i = (m.kind == 9) as i32;
+                c.launch(
+                    fx.expand_q2,
+                    (threads.div_ceil(256) as u32, 1),
+                    256,
+                    0,
+                    kargs!(m.w.ptr, m.aux0(), m.aux1(), wd, rows_i, cols_i, t0_i, nt_i, aff_i),
+                )?;
+            } else {
+                c.launch(
+                    fx.expand_pr,
+                    (threads.div_ceil(256) as u32, 1),
+                    256,
+                    0,
+                    kargs!(m.w.ptr, m.aux0(), m.aux1(), wd, rows_i, cols_i, t0_i, nt_i),
+                )?;
+            }
+            c.gemm(
+                true,
+                false,
+                nr,
+                n,
+                m.cols,
+                1.0,
+                wd,
+                m.cols,
+                x_f16,
+                m.cols,
+                0.0,
+                y_f32 + (r0 * 4) as u64,
+                m.rows,
+                Gemm::Half,
+            )?;
+            t0 += nt;
+        }
+    }
+    Ok(())
+}
+
+fn cpu_stage_offsets(cfg: &Cfg) -> (usize, usize, usize, usize) {
+    let nk_bytes = (NMAX * cfg.top_k * 4).next_multiple_of(256);
+    let lat_bytes = (NMAX * cfg.latent_dim * 4).next_multiple_of(256);
+    let pidx_off = 0usize;
+    let pwt_off = pidx_off + nk_bytes;
+    let lat_off = pwt_off + nk_bytes;
+    let extra_off = lat_off + lat_bytes;
+    (pidx_off, pwt_off, lat_off, extra_off)
+}
+
+/// Fetch router picks and latent input into reusable scratch, then sync.
+fn fetch_cpu_overflow_inputs(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize, scr: &mut CpuOverflowScratch) -> Res<()> {
+    let nk = n * cfg.top_k;
+    let lat_dim = cfg.latent_dim;
+    scr.pidx.resize(nk, 0);
+    scr.pwt.resize(nk, 0.0);
+    scr.lat.resize(n * lat_dim, 0.0);
+    if n <= NMAX {
+        if let Some(st) = &d.cpu_stage {
+            let (pidx_off, pwt_off, lat_off, _) = cpu_stage_offsets(cfg);
+            unsafe {
+                let p_buf = st.host_mut(pidx_off, nk * 4).ok_or("cpu_stage pidx")?;
+                let w_buf = st.host_mut(pwt_off, nk * 4).ok_or("cpu_stage pwt")?;
+                let l_buf = st.host_mut(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat")?;
+                get_async(p_buf, d.pidx.ptr, c.stream)?;
+                get_async(w_buf, d.pwt.ptr, c.stream)?;
+                get_async(l_buf, d.lat_f.ptr, c.stream)?;
+                c.sync()?;
+                let p_src = std::slice::from_raw_parts(p_buf.as_ptr().cast::<i32>(), nk);
+                let w_src = std::slice::from_raw_parts(w_buf.as_ptr().cast::<f32>(), nk);
+                let l_src = std::slice::from_raw_parts(l_buf.as_ptr().cast::<f32>(), n * lat_dim);
+                scr.pidx.copy_from_slice(p_src);
+                scr.pwt.copy_from_slice(w_src);
+                scr.lat.copy_from_slice(l_src);
+            }
+            return Ok(());
+        }
+    }
+    unsafe {
+        cu::memcpy_dtoh_async(&mut scr.pidx, d.pidx.ptr, c.stream).map_err(derr)?;
+        cu::memcpy_dtoh_async(&mut scr.pwt, d.pwt.ptr, c.stream).map_err(derr)?;
+        cu::memcpy_dtoh_async(&mut scr.lat, d.lat_f.ptr, c.stream).map_err(derr)?;
+    }
+    c.sync()?;
+    Ok(())
+}
+
+/// Evaluate CPU overflow experts (`cpu_pred(home[e]) == true`) using reusable scratch.
+fn eval_cpu_overflow_moe(
+    model: &CmfModel,
+    m_cpu: &crate::nemochonk::MoeLayer,
+    homes: &[ExpHome],
+    for_big: bool,
+    cfg: &Cfg,
+    n: usize,
+    scr: &mut CpuOverflowScratch,
+) {
+    let is_cpu = |h: ExpHome| -> bool {
+        if for_big {
+            h == ExpHome::CpuPool
+        } else {
+            matches!(h, ExpHome::HostArena | ExpHome::CpuPool)
+        }
+    };
+    let lat_dim = cfg.latent_dim;
+    let extra_len = n * lat_dim;
+    scr.extra.resize(extra_len, 0.0);
+    scr.extra[..extra_len].fill(0.0);
+    let pool = host_pool();
+
+    if n == 1 {
+        scr.picks_cpu.clear();
+        for p in 0..cfg.top_k {
+            let e = scr.pidx[p] as usize;
+            if e < homes.len() && is_cpu(homes[e]) {
+                scr.picks_cpu.push((e, scr.pwt[p]));
+            }
+        }
+        if scr.picks_cpu.is_empty() {
+            return;
+        }
+        let m = scr.picks_cpu.len();
+        let inter = m_cpu.experts[scr.picks_cpu[0].0][0].rows();
+        let can_batch = m > 1
+            && crate::qtensor::a8w8_enabled()
+            && scr.picks_cpu.iter().all(|&(e, _)| {
+                let [w1, w2] = &m_cpu.experts[e];
+                w1.model_idx().is_some()
+                    && w2.model_idx().is_some()
+                    && matches!(
+                        w1.model_dtype(),
+                        Some(cortiq_core::TensorDtype::Q4TiledP | cortiq_core::TensorDtype::Q2TiledP)
+                    )
+                    && matches!(
+                        w2.model_dtype(),
+                        Some(cortiq_core::TensorDtype::Q4TiledP | cortiq_core::TensorDtype::Q2TiledP)
+                    )
+            });
+
+        if can_batch {
+            scr.h_e.resize(m * inter, 0.0);
+            scr.y_e.resize(m * lat_dim, 0.0);
+            let lat = &scr.lat[..lat_dim];
+            let mut ok = {
+                let mut sets: Vec<crate::qtensor::HostRows<'_>> = Vec::with_capacity(m);
+                for (&(e, _), out) in scr.picks_cpu.iter().zip(scr.h_e.chunks_mut(inter)) {
+                    let w1 = &m_cpu.experts[e][0];
+                    let dt = w1.model_dtype().unwrap();
+                    let idx = w1.model_idx().unwrap();
+                    sets.push(crate::qtensor::HostRows {
+                        dtype: dt,
+                        bytes: model.entry_bytes(&model.tensors[idx]),
+                        rows: inter,
+                        x: 0,
+                        out,
+                    });
+                }
+                crate::qtensor::tiledp_rows_host_many(&mut sets, &[lat], lat_dim, Some(pool), false)
+            };
+            if ok {
+                for v in &mut scr.h_e[..m * inter] {
+                    *v = clamped_relu2(*v, cfg.clamp_scale);
+                }
+                let xs: Vec<&[f32]> = scr.h_e[..m * inter].chunks(inter).collect();
+                let mut sets: Vec<crate::qtensor::HostRows<'_>> = Vec::with_capacity(m);
+                for (i, (&(e, _), out)) in scr.picks_cpu.iter().zip(scr.y_e.chunks_mut(lat_dim)).enumerate() {
+                    let w2 = &m_cpu.experts[e][1];
+                    let dt = w2.model_dtype().unwrap();
+                    let idx = w2.model_idx().unwrap();
+                    sets.push(crate::qtensor::HostRows {
+                        dtype: dt,
+                        bytes: model.entry_bytes(&model.tensors[idx]),
+                        rows: lat_dim,
+                        x: i,
+                        out,
+                    });
+                }
+                ok = crate::qtensor::tiledp_rows_host_many(&mut sets, &xs, inter, Some(pool), false);
+            }
+            if ok {
+                for (&(_, w), y) in scr.picks_cpu.iter().zip(scr.y_e.chunks(lat_dim)) {
+                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(y) {
+                        *a += w * v;
+                    }
+                }
+                return;
+            }
+        }
+
+        let lat = &scr.lat[..lat_dim];
+        scr.h_e.resize(inter, 0.0);
+        scr.y_e.resize(lat_dim, 0.0);
+        for &(e, w) in &scr.picks_cpu {
+            let [w1, w2] = &m_cpu.experts[e];
+            w1.matvec(lat, &mut scr.h_e[..inter], Some(pool));
+            for v in &mut scr.h_e[..inter] {
+                *v = clamped_relu2(*v, cfg.clamp_scale);
+            }
+            w2.matvec(&scr.h_e[..inter], &mut scr.y_e[..lat_dim], Some(pool));
+            for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(&scr.y_e[..lat_dim]) {
+                *a += w * v;
+            }
+        }
+        return;
+    }
+
+    if scr.by_exp.len() < cfg.num_experts {
+        scr.by_exp.resize_with(cfg.num_experts, Vec::new);
+    }
+    for v in &mut scr.by_exp[..cfg.num_experts] {
+        v.clear();
+    }
+    let mut any = false;
+    for t in 0..n {
+        for p in 0..cfg.top_k {
+            let e = scr.pidx[t * cfg.top_k + p] as usize;
+            if e < homes.len() && is_cpu(homes[e]) {
+                scr.by_exp[e].push((t, scr.pwt[t * cfg.top_k + p]));
+                any = true;
+            }
+        }
+    }
+    if any {
+        for (e, list) in scr.by_exp[..cfg.num_experts].iter().enumerate() {
+            if list.is_empty() {
+                continue;
+            }
+            let b = list.len();
+            let [w1, w2] = &m_cpu.experts[e];
+            scr.x_e.resize(b * lat_dim, 0.0);
+            for (j, &(t, _)) in list.iter().enumerate() {
+                scr.x_e[j * lat_dim..(j + 1) * lat_dim]
+                    .copy_from_slice(&scr.lat[t * lat_dim..(t + 1) * lat_dim]);
+            }
+            let inter = w1.rows();
+            scr.h_e.resize(b * inter, 0.0);
+            w1.matmat(&scr.x_e[..b * lat_dim], b, &mut scr.h_e[..b * inter], Some(pool));
+            for v in &mut scr.h_e[..b * inter] {
+                *v = clamped_relu2(*v, cfg.clamp_scale);
+            }
+            scr.y_e.resize(b * lat_dim, 0.0);
+            w2.matmat(&scr.h_e[..b * inter], b, &mut scr.y_e[..b * lat_dim], Some(pool));
+            for (j, &(t, w)) in list.iter().enumerate() {
+                let dst = &mut scr.extra[t * lat_dim..(t + 1) * lat_dim];
+                let src = &scr.y_e[j * lat_dim..(j + 1) * lat_dim];
+                for (a, &v) in dst.iter_mut().zip(src) {
+                    *a += w * v;
+                }
+            }
+        }
+    }
+}
+
+fn push_extra_acc(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize, extra: &[f32]) -> Res<()> {
+    let bytes = n * cfg.latent_dim * 4;
+    if n <= NMAX {
+        if let Some(st) = &d.cpu_stage {
+            let (_, _, _, extra_off) = cpu_stage_offsets(cfg);
+            let dst = st.host_mut(extra_off, bytes).ok_or("cpu_stage extra")?;
+            unsafe {
+                let f_dst = std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f32>(), n * cfg.latent_dim);
+                f_dst.copy_from_slice(&extra[..n * cfg.latent_dim]);
+                put_async(d.extra_acc.ptr, dst, c.stream)?;
+            }
+            return Ok(());
+        }
+    }
+    unsafe { htod(d.extra_acc.ptr, &extra[..n * cfg.latent_dim]) }
+}
+
+/// CPU fallback for Tier-3 overflow routed experts.
+#[allow(clippy::too_many_arguments)]
+fn run_cpu_overflow_moe(
+    c: &Ctx,
+    d: &Dev,
+    m_cpu: &crate::nemochonk::MoeLayer,
+    homes: &[ExpHome],
+    cfg: &Cfg,
+    n: usize,
+) -> Res<()> {
+    let mut scr = d.cpu_scr.lock().unwrap();
+    fetch_cpu_overflow_inputs(c, d, cfg, n, &mut scr)?;
+    eval_cpu_overflow_moe(&d.model, m_cpu, homes, true, cfg, n, &mut scr);
+    push_extra_acc(c, d, cfg, n, &scr.extra)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+unsafe fn run_step(
+    c: &Ctx,
+    d: &Dev,
+    layers_cpu: &[Layer],
+    cfg: &Cfg,
+    dsa_key_grid: usize,
+    n: usize,
+    want_logits: bool,
+) -> Res<()> {
+    let f = &d.fx;
+    let hfx = &d.hfx;
+    let big = d.big.as_ref().filter(|_| n > NMAX);
+    let is_big = big.is_some();
+
+    let dim = cfg.dim;
+    let nr = cfg.num_residuals;
+    let eps = cfg.eps as f32;
+    let ix_eps = cfg.ix_eps as f32;
+    let (n_i, dim_i, nr_i) = (n as i32, dim as i32, nr as i32);
+    let cap_i = d.cap as i32;
+    let nul = 0u64;
+
+    let mut tp = std::time::Instant::now();
+    unsafe {
+        let init_tot = (n * nr * dim) as u64;
+        c.launch(
+            f.wide_init,
+            (init_tot.div_ceil(256) as u32, 1),
+            256,
+            0,
+            kargs!(d.emb.ptr, d.streams.ptr, n_i, dim_i, nr_i),
+        )?;
+    }
+    st(c, 0, is_big, &mut tp)?;
+
+    for (li, (l, l_cpu)) in d.layers.iter().zip(layers_cpu).enumerate() {
+        let (xp0, xp1, xf16) = if is_big {
+            (0u64, 0u64, big.unwrap().x16.ptr)
+        } else {
+            (d.xp[0].ptr, d.xp[1].ptr, 0u64)
+        };
+        let x_planes = Planes { p0: d.xp[0].ptr, p1: d.xp[1].ptr, p2: d.xp[1].ptr, stride: dim };
+        let sc_planes = Planes { p0: d.sc_xp[0].ptr, p1: d.sc_xp[1].ptr, p2: d.sc_xp[1].ptr, stride: dim };
+
+        unsafe {
+            match &l.ffn {
+                FfnD::Moe(m) => {
+                    // MoE shortcut reads pre-mixer streams in one fused launch with attn_in
+                    let (sp0, sp1) = (d.sc_xp[0].ptr, d.sc_xp[1].ptr);
+                    c.launch(
+                        f.wide_read_norm2,
+                        (n as u32, 2),
+                        256,
+                        0,
+                        kargs!(
+                            d.streams.ptr,
+                            l.attn_wr.read.ptr,
+                            l.input_norm.ptr,
+                            d.x.ptr,
+                            xp0,
+                            xp1,
+                            xf16,
+                            m.shortcut_read.ptr,
+                            m.shortcut_norm.ptr,
+                            d.sc_x.ptr,
+                            sp0,
+                            sp1,
+                            nul,
+                            eps,
+                            n_i,
+                            dim_i,
+                            nr_i
+                        ),
+                    )?;
+                }
+                _ => {
+                    c.launch(
+                        f.wide_read_norm,
+                        (n as u32, 1),
+                        256,
+                        0,
+                        kargs!(
+                            d.streams.ptr,
+                            l.attn_wr.read.ptr,
+                            l.input_norm.ptr,
+                            eps,
+                            d.x.ptr,
+                            xp0,
+                            xp1,
+                            xf16,
+                            n_i,
+                            dim_i,
+                            nr_i
+                        ),
+                    )?;
+                }
+            }
+        }
+        st(c, 0, is_big, &mut tp)?;
+
+        // Mixer
+        match &l.mixer {
+            MixerD::Gdp(g) => {
+                let q_dim = cfg.gdp_qk_heads * cfg.gdp_qk_hd;
+                let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
+                let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
+                let o_dim = cfg.gdp_v_heads * cfg.gdp_v_hd;
+                unsafe {
+                    if let Some(b) = big {
+                        wmul(c, hfx, b, &g.mats[0], b.x16.ptr, d.q_f.ptr, n)?;
+                        wmul(c, hfx, b, &g.mats[1], b.x16.ptr, d.k_f.ptr, n)?;
+                        wmul(c, hfx, b, &g.mats[2], b.x16.ptr, d.v_f.ptr, n)?;
+                        wmul(c, hfx, b, &g.mats[3], b.x16.ptr, d.gate_f.ptr, n)?;
+                    } else {
+                        g.proj.run(c, hfx, &x_planes, dim, n)?;
+                    }
+                    let (vh_i, bnh_i) = (
+                        cfg.gdp_v_heads as i32,
+                        (cfg.gdp_v_heads * cfg.gdp_nh) as i32,
+                    );
+                    c.launch(
+                        f.fmv2,
+                        ((cfg.gdp_v_heads + cfg.gdp_v_heads * cfg.gdp_nh).div_ceil(8) as u32, n as u32),
+                        256,
+                        0,
+                        kargs!(
+                            g.w_decay.ptr,
+                            vh_i,
+                            g.w_beta.ptr,
+                            bnh_i,
+                            dim_i,
+                            d.x.ptr,
+                            d.decay_raw.ptr,
+                            d.beta_raw.ptr,
+                            n_i
+                        ),
+                    )?;
+                }
+                st(c, 1, is_big, &mut tp)?;
+
+                unsafe {
+                    let ck_i = cfg.gdp_conv_k as i32;
+                    let (qd_i, kd_i, vd_i) = (q_dim as i32, k_dim as i32, v_dim as i32);
+                    let qkv_tot = (q_dim + k_dim + v_dim) as u64;
+                    c.launch(
+                        f.gdp_conv_silu_qkv,
+                        (qkv_tot.div_ceil(256) as u32, 1),
+                        256,
+                        0,
+                        kargs!(
+                            d.q_f.ptr,
+                            g.q_conv.ptr,
+                            g.conv_q.ptr,
+                            d.qc_f.ptr,
+                            qd_i,
+                            d.k_f.ptr,
+                            g.k_conv.ptr,
+                            g.conv_k.ptr,
+                            d.kc_f.ptr,
+                            kd_i,
+                            d.v_f.ptr,
+                            g.v_conv.ptr,
+                            g.conv_v.ptr,
+                            d.vc_f.ptr,
+                            vd_i,
+                            n_i,
+                            ck_i
+                        ),
+                    )?;
+
+                    let (op0, op1, of16) = if is_big {
+                        (0u64, 0u64, big.unwrap().m16.ptr)
+                    } else {
+                        (d.gdp_op[0].ptr, d.gdp_op[1].ptr, 0u64)
+                    };
+                    let (has_lb, lb) = match cfg.decay_lower_bound {
+                        Some(v) => (1i32, v),
+                        None => (0i32, 0.0f32),
+                    };
+                    let (qkh_i, vh_i, nh_i) = (
+                        cfg.gdp_qk_heads as i32,
+                        cfg.gdp_v_heads as i32,
+                        cfg.gdp_nh as i32,
+                    );
+                    c.launch(
+                        f.gdp_scan,
+                        (cfg.gdp_v_heads as u32, 1),
+                        256,
+                        0,
+                        kargs!(
+                            d.qc_f.ptr,
+                            d.kc_f.ptr,
+                            d.vc_f.ptr,
+                            d.gate_f.ptr,
+                            d.decay_raw.ptr,
+                            d.beta_raw.ptr,
+                            g.a_log.ptr,
+                            g.dt_bias.ptr,
+                            g.o_norm.ptr,
+                            g.s.ptr,
+                            d.gdp_o.ptr,
+                            op0,
+                            op1,
+                            of16,
+                            n_i,
+                            qkh_i,
+                            vh_i,
+                            nh_i,
+                            eps,
+                            has_lb,
+                            lb
+                        ),
+                    )?;
+                    if let Some(b) = big {
+                        wmul(c, hfx, b, &g.mats[4], b.m16.ptr, d.mix_out.ptr, n)?;
+                    } else {
+                        let o_pl = Planes {
+                            p0: d.gdp_op[0].ptr,
+                            p1: d.gdp_op[1].ptr,
+                            p2: d.gdp_op[1].ptr,
+                            stride: o_dim,
+                        };
+                        g.wo.run(c, hfx, &o_pl, o_dim, n)?;
+                    }
+                }
+                st(c, 2, is_big, &mut tp)?;
+            }
+            MixerD::Dsa(ds) => {
+                let mqa_q_dim = cfg.mqa_heads * cfg.mqa_hd;
+                let mqa_kv_dim = cfg.mqa_kv_heads * cfg.mqa_hd;
+                unsafe {
+                    if let Some(b) = big {
+                        wmul(c, hfx, b, &ds.mats[0], b.x16.ptr, d.mq_f.ptr, n)?;
+                        wmul(c, hfx, b, &ds.mats[1], b.x16.ptr, d.mk_f.ptr, n)?;
+                        wmul(c, hfx, b, &ds.mats[2], b.x16.ptr, d.mv_f.ptr, n)?;
+                    } else {
+                        ds.qkv.run(c, hfx, &x_planes, dim, n)?;
+                    }
+                }
+                st(c, 3, is_big, &mut tp)?;
+
+                unsafe {
+                    let (ix_hd_i, has_ix_i, ik_ptr, ik_cache_ptr) = match &ds.indexer {
+                        Some(ix) => {
+                            let (qp0, qp1, qf16) = if is_big {
+                                (0u64, 0u64, big.unwrap().m16.ptr)
+                            } else {
+                                (d.q_in_p[0].ptr, d.q_in_p[1].ptr, 0u64)
+                            };
+                            c.launch(
+                                f.layernorm,
+                                (n as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.x.ptr,
+                                    ix.q_in_norm_w.ptr,
+                                    ix.q_in_norm_b.ptr,
+                                    ix_eps,
+                                    d.q_in_f.ptr,
+                                    qp0,
+                                    qp1,
+                                    qf16,
+                                    n_i,
+                                    dim_i
+                                ),
+                            )?;
+                            if let Some(b) = big {
+                                wmul(c, hfx, b, &ix.wq_b_mat, b.m16.ptr, d.iq_f.ptr, n)?;
+                            } else {
+                                let q_pl = Planes {
+                                    p0: d.q_in_p[0].ptr,
+                                    p1: d.q_in_p[1].ptr,
+                                    p2: d.q_in_p[1].ptr,
+                                    stride: dim,
+                                };
+                                ix.wq_b.run(c, hfx, &q_pl, dim, n)?;
+                            }
+                            let (id_i, one_f) = (cfg.ix_hd as i32, 1.0f32);
+                            c.launch(
+                                f.fmv,
+                                (cfg.ix_hd.div_ceil(8) as u32, n as u32),
+                                256,
+                                0,
+                                kargs!(ix.wk.ptr, id_i, dim_i, d.x.ptr, d.ik_f.ptr, one_f, n_i),
+                            )?;
+                            c.launch(
+                                f.layernorm,
+                                (n as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.ik_f.ptr,
+                                    ix.k_norm_w.ptr,
+                                    ix.k_norm_b.ptr,
+                                    ix_eps,
+                                    d.ik_n_f.ptr,
+                                    nul,
+                                    nul,
+                                    nul,
+                                    n_i,
+                                    id_i
+                                ),
+                            )?;
+                            (cfg.ix_hd as i32, 1i32, d.ik_n_f.ptr, ix.ik_cache.ptr)
+                        }
+                        None => (0i32, 0i32, nul, nul),
+                    };
+
+                    let kv_tot = ((n * mqa_kv_dim).max(n * cfg.ix_hd)) as u64;
+                    let kvs_i = mqa_kv_dim as i32;
+                    c.launch(
+                        f.dsa_kv_put,
+                        (kv_tot.div_ceil(256) as u32, 1),
+                        256,
+                        0,
+                        kargs!(
+                            d.mk_f.ptr,
+                            d.mv_f.ptr,
+                            ik_ptr,
+                            ds.k_cache.ptr,
+                            ds.v_cache.ptr,
+                            ik_cache_ptr,
+                            d.cr.ptr,
+                            n_i,
+                            kvs_i,
+                            ix_hd_i,
+                            has_ix_i
+                        ),
+                    )?;
+
+                    let run_sparse = ds.use_sparse && ds.indexer.is_some();
+                    if let Some(ix) = &ds.indexer {
+                        if run_sparse {
+                            let w_scale = ((cfg.ix_nh * cfg.ix_hd) as f32).sqrt().recip();
+                            let ih_i = cfg.ix_nh as i32;
+                            c.launch(
+                                f.fmv,
+                                (cfg.ix_nh.div_ceil(8) as u32, n as u32),
+                                256,
+                                0,
+                                kargs!(ix.weights_proj.ptr, ih_i, dim_i, d.x.ptr, d.iw_f.ptr, w_scale, n_i),
+                            )?;
+                            c.launch(
+                                f.dsa_indexer_score,
+                                (dsa_key_grid.div_ceil(8) as u32, n as u32),
+                                256,
+                                0,
+                                kargs!(
+                                    d.iq_f.ptr,
+                                    d.iw_f.ptr,
+                                    ix.ik_cache.ptr,
+                                    d.ix_scores.ptr,
+                                    d.cr.ptr,
+                                    n_i,
+                                    cap_i,
+                                    ih_i,
+                                    ix_hd_i
+                                ),
+                            )?;
+                            let topk_i = cfg.ix_topk as i32;
+                            c.launch(
+                                f.dsa_indexer_select,
+                                (n as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.ix_scores.ptr,
+                                    d.sel_pos.ptr,
+                                    d.sel_cnt.ptr,
+                                    d.cr.ptr,
+                                    n_i,
+                                    cap_i,
+                                    topk_i
+                                ),
+                            )?;
+                        }
+                    }
+
+                    let (dp0, dp1, df16) = if is_big {
+                        (0u64, 0u64, big.unwrap().m16.ptr)
+                    } else {
+                        (d.dsa_op[0].ptr, d.dsa_op[1].ptr, 0u64)
+                    };
+                    let (nh_i, kvh_i, topk_i, sparse_i) = (
+                        cfg.mqa_heads as i32,
+                        cfg.mqa_kv_heads as i32,
+                        cfg.ix_topk as i32,
+                        run_sparse as i32,
+                    );
+                    c.launch(
+                        f.dsa_attn,
+                        (cfg.mqa_heads as u32, n as u32),
+                        256,
+                        0,
+                        kargs!(
+                            d.mq_f.ptr,
+                            ds.k_cache.ptr,
+                            ds.v_cache.ptr,
+                            d.sel_pos.ptr,
+                            d.sel_cnt.ptr,
+                            d.dsa_o.ptr,
+                            dp0,
+                            dp1,
+                            df16,
+                            d.cr.ptr,
+                            n_i,
+                            nh_i,
+                            kvh_i,
+                            topk_i,
+                            sparse_i
+                        ),
+                    )?;
+
+                    if let Some(b) = big {
+                        wmul(c, hfx, b, &ds.mats[3], b.m16.ptr, d.mix_out.ptr, n)?;
+                    } else {
+                        let o_pl = Planes {
+                            p0: d.dsa_op[0].ptr,
+                            p1: d.dsa_op[1].ptr,
+                            p2: d.dsa_op[1].ptr,
+                            stride: mqa_q_dim,
+                        };
+                        ds.wo.run(c, hfx, &o_pl, mqa_q_dim, n)?;
+                    }
+                }
+                st(c, 4, is_big, &mut tp)?;
+            }
+        }
+
+        // Write mixer update to wide residual streams
+        unsafe {
+            let wt = (n * nr * dim) as u64;
+            c.launch(
+                f.wide_write,
+                (wt.div_ceil(256) as u32, 1),
+                256,
+                0,
+                kargs!(
+                    d.streams.ptr,
+                    d.mix_out.ptr,
+                    l.attn_wr.write.ptr,
+                    l.attn_wr.ret.ptr,
+                    cfg.max_forget,
+                    n_i,
+                    dim_i,
+                    nr_i
+                ),
+            )?;
+        }
+        st(c, 0, is_big, &mut tp)?;
+
+        // FFN block
+        if let (Some(ffn_wr), Some(post_norm)) = (&l.ffn_wr, &l.post_norm) {
+            unsafe {
+                c.launch(
+                    f.wide_read_norm,
+                    (n as u32, 1),
+                    256,
+                    0,
+                    kargs!(
+                        d.streams.ptr,
+                        ffn_wr.read.ptr,
+                        post_norm.ptr,
+                        eps,
+                        d.x.ptr,
+                        xp0,
+                        xp1,
+                        xf16,
+                        n_i,
+                        dim_i,
+                        nr_i
+                    ),
+                )?;
+            }
+
+            match (&l.ffn, &l_cpu.ffn) {
+                (FfnD::None, _) => {}
+                (FfnD::Dense { w1, w2, mats }, _) => {
+                    let inter = cfg.hidden_dim;
+                    unsafe {
+                        if let Some(b) = big {
+                            wmul(c, hfx, b, &mats[0], b.x16.ptr, d.dh.ptr, n)?;
+                            let tot = (n * inter) as u64;
+                            c.launch(
+                                f.clamped_relu2,
+                                (tot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(d.dh.ptr, cfg.clamp_scale, nul, nul, nul, b.m16.ptr, tot),
+                            )?;
+                            wmul(c, hfx, b, &mats[1], b.m16.ptr, d.ffn_out.ptr, n)?;
+                        } else {
+                            w1.run(c, hfx, &x_planes, dim, n)?;
+                            let tot = (n * inter) as u64;
+                            let (p0, p1) = (d.dh_p[0].ptr, d.dh_p[1].ptr);
+                            c.launch(
+                                f.clamped_relu2,
+                                (tot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(d.dh.ptr, cfg.clamp_scale, nul, p0, p1, nul, tot),
+                            )?;
+                            let h_pl = Planes { p0, p1, p2: p1, stride: inter };
+                            w2.run(c, hfx, &h_pl, inter, n)?;
+                        }
+                    }
+                    st(c, 8, is_big, &mut tp)?;
+                }
+                (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) => {
+                    let e_cnt = cfg.num_experts;
+                    let top_k = cfg.top_k;
+                    let lat_dim = cfg.latent_dim;
+                    let exp_dim = cfg.exp_hidden_dim;
+                    let bias_in_score = cfg.router_bias_in_score_space as i32;
+                    let bpj_w1 = exp_dim.div_ceil(16) as i32;
+                    let bpj_w2 = lat_dim.div_ceil(16) as i32;
+
+                    unsafe {
+                        // Router logits over pre-mixer `sc_x`
+                        let (e_i, one_f) = (e_cnt as i32, 1.0f32);
+                        c.launch(
+                            f.fmv,
+                            (e_cnt.div_ceil(8) as u32, n as u32),
+                            256,
+                            0,
+                            kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
+                        )?;
+                        // Latent down projection of `sc_x`
+                        if let Some(b) = big {
+                            let tot = (n * dim) as u64;
+                            c.launch(
+                                f.to_planes,
+                                (tot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(d.sc_x.ptr, nul, nul, b.m16.ptr, tot),
+                            )?;
+                            wmul(c, hfx, b, &m.mats[0], b.m16.ptr, d.lat_f.ptr, n)?;
+                        } else {
+                            m.down.run(c, hfx, &sc_planes, dim, n)?;
+                            let tot = (n * lat_dim) as u64;
+                            c.launch(
+                                f.to_planes,
+                                (tot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(d.lat_f.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr, nul, tot),
+                            )?;
+                        }
+                    }
+                    st(c, 5, is_big, &mut tp)?;
+
+                    let mut shared_done = false;
+                    let has_peers = d.remotes.iter().any(|r| r.layers[li].is_some());
+                    if let Some(b) = big {
+                        // Grouped prefill MoE using `hy_mmp_16_1_8` (rmax = 64)
+                        let nk = n * top_k;
+                        let rmax = 64usize;
+                        let jmax = b.jmax.min(e_cnt + nk.div_ceil(rmax) + 1);
+                        let (nk_i, e_i, k_i, rmax_i, jmax_i, lat_i, exp_i) = (
+                            nk as i32,
+                            e_cnt as i32,
+                            top_k as i32,
+                            rmax as i32,
+                            jmax as i32,
+                            lat_dim as i32,
+                            exp_dim as i32,
+                        );
+                        let cpu_overflow = m.has_cpu_big;
+                        unsafe {
+                            c.launch(
+                                f.router_topk_jobs,
+                                (n as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.lg.ptr,
+                                    m.bias.ptr,
+                                    m.w1_tab.ptr,
+                                    m.w2_tab.ptr,
+                                    d.pidx.ptr,
+                                    d.pwt.ptr,
+                                    nul,
+                                    nul,
+                                    nul,
+                                    nul,
+                                    n_i,
+                                    e_i,
+                                    k_i,
+                                    cfg.routed_scale,
+                                    bias_in_score,
+                                    lat_i,
+                                    exp_i,
+                                    bpj_w1,
+                                    bpj_w2
+                                ),
+                            )?;
+                            if cpu_overflow {
+                                cu::memset_d8_async(d.y2.ptr, 0, nk * lat_dim * 4, c.stream).map_err(derr)?;
+                            }
+                            if has_peers {
+                                c.record_event(d.ev_route)?;
+                            }
+                            let mut cpu_guard = if cpu_overflow {
+                                let mut scr = d.cpu_scr.lock().unwrap();
+                                fetch_cpu_overflow_inputs(c, d, cfg, n, &mut scr)?;
+                                Some(scr)
+                            } else {
+                                None
+                            };
+                            if has_peers {
+                                let gtot = (nk * lat_dim) as u64;
+                                let rtot = (nk * exp_dim) as u64;
+                                for rm in &d.remotes {
+                                    let Some(rl) = &rm.layers[li] else { continue };
+                                    if !rm.big_on {
+                                        continue;
+                                    }
+                                    let _on = super::super::CardGuard::enter(rm.c);
+                                    rm.c.wait_event(d.ev_route)?;
+                                    let r_lat = rm.lat_f.as_ref().unwrap().ptr;
+                                    let r_pos = rm.pos.as_ref().unwrap().ptr;
+                                    let r_src = rm.src.as_ref().unwrap().ptr;
+                                    let r_xg = rm.xg.as_ref().unwrap();
+                                    rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                                    rm.c.copy_from(r_lat, c, d.lat_f.ptr, n * lat_dim * 4)?;
+                                    rm.c.launch(
+                                        rm.fx.moe_group,
+                                        (1, 1),
+                                        1024,
+                                        0,
+                                        kargs!(
+                                            rm.pidx.ptr,
+                                            nk_i,
+                                            k_i,
+                                            e_i,
+                                            rmax_i,
+                                            jmax_i,
+                                            rl.w1_tab.ptr,
+                                            rl.w2_tab.ptr,
+                                            rm.w1_act.ptr,
+                                            rm.w2_act.ptr,
+                                            r_pos,
+                                            r_src,
+                                            rm.y1.ptr,
+                                            d.y2.ptr,
+                                            lat_i,
+                                            exp_i,
+                                            bpj_w1,
+                                            bpj_w2
+                                        ),
+                                    )?;
+                                    rm.c.launch(
+                                        rm.fx.moe_gather_planes,
+                                        (gtot.div_ceil(256) as u32, 1),
+                                        256,
+                                        0,
+                                        kargs!(r_lat, r_src, r_xg[0].ptr, r_xg[1].ptr, nk_i, lat_i),
+                                    )?;
+                                    let fg_r = rm.hfx.mmp_g[1];
+                                    rm.c.launch(
+                                        fg_r,
+                                        (jmax as u32 * bpj_w1 as u32, 1),
+                                        32 * 8,
+                                        0,
+                                        kargs!(
+                                            rm.w1_act.ptr,
+                                            jmax_i,
+                                            r_xg[0].ptr,
+                                            r_xg[1].ptr,
+                                            r_xg[1].ptr,
+                                            lat_i,
+                                            rmax_i,
+                                            lat_i
+                                        ),
+                                    )?;
+                                    rm.c.launch(
+                                        rm.fx.clamped_relu2,
+                                        (rtot.div_ceil(256) as u32, 1),
+                                        256,
+                                        0,
+                                        kargs!(
+                                            rm.y1.ptr,
+                                            cfg.clamp_scale,
+                                            nul,
+                                            rm.qp[0].ptr,
+                                            rm.qp[1].ptr,
+                                            nul,
+                                            rtot
+                                        ),
+                                    )?;
+                                    rm.c.launch(
+                                        fg_r,
+                                        (jmax as u32 * bpj_w2 as u32, 1),
+                                        32 * 8,
+                                        0,
+                                        kargs!(
+                                            rm.w2_act.ptr,
+                                            jmax_i,
+                                            rm.qp[0].ptr,
+                                            rm.qp[1].ptr,
+                                            rm.qp[1].ptr,
+                                            exp_i,
+                                            rmax_i,
+                                            exp_i
+                                        ),
+                                    )?;
+                                    rm.c.record_event(rm.ev)?;
+                                }
+                                c.current()?;
+                            }
+                            c.launch(
+                                f.moe_group,
+                                (1, 1),
+                                1024,
+                                0,
+                                kargs!(
+                                    d.pidx.ptr,
+                                    nk_i,
+                                    k_i,
+                                    e_i,
+                                    rmax_i,
+                                    jmax_i,
+                                    m.w1_tab.ptr,
+                                    m.w2_tab.ptr,
+                                    b.w1_act.ptr,
+                                    b.w2_act.ptr,
+                                    b.pos.ptr,
+                                    b.src.ptr,
+                                    d.y1.ptr,
+                                    d.y2.ptr,
+                                    lat_i,
+                                    exp_i,
+                                    bpj_w1,
+                                    bpj_w2
+                                ),
+                            )?;
+                            let gtot = (nk * lat_dim) as u64;
+                            c.launch(
+                                f.moe_gather_planes,
+                                (gtot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(d.lat_f.ptr, b.src.ptr, b.xg[0].ptr, b.xg[1].ptr, nk_i, lat_i),
+                            )?;
+                            let fg = hfx.mmp_g[1];
+                            c.launch(
+                                fg,
+                                (jmax as u32 * bpj_w1 as u32, 1),
+                                32 * 8,
+                                0,
+                                kargs!(
+                                    b.w1_act.ptr,
+                                    jmax_i,
+                                    b.xg[0].ptr,
+                                    b.xg[1].ptr,
+                                    b.xg[1].ptr,
+                                    lat_i,
+                                    rmax_i,
+                                    lat_i
+                                ),
+                            )?;
+                            let rtot = (nk * exp_dim) as u64;
+                            c.launch(
+                                f.clamped_relu2,
+                                (rtot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.y1.ptr,
+                                    cfg.clamp_scale,
+                                    nul,
+                                    d.qp[0].ptr,
+                                    d.qp[1].ptr,
+                                    nul,
+                                    rtot
+                                ),
+                            )?;
+                            c.launch(
+                                fg,
+                                (jmax as u32 * bpj_w2 as u32, 1),
+                                32 * 8,
+                                0,
+                                kargs!(
+                                    b.w2_act.ptr,
+                                    jmax_i,
+                                    d.qp[0].ptr,
+                                    d.qp[1].ptr,
+                                    d.qp[1].ptr,
+                                    exp_i,
+                                    rmax_i,
+                                    exp_i
+                                ),
+                            )?;
+                            if let Some(ref mut scr) = cpu_guard {
+                                // Overlap shared expert on GPU while CPU evaluates overflow experts.
+                                wmul(c, hfx, b, &m.mats[2], b.x16.ptr, d.sh_h.ptr, n)?;
+                                let stot = (n * exp_dim) as u64;
+                                c.launch(
+                                    f.clamped_relu2,
+                                    (stot.div_ceil(256) as u32, 1),
+                                    256,
+                                    0,
+                                    kargs!(d.sh_h.ptr, cfg.clamp_scale, nul, nul, nul, b.m16.ptr, stot),
+                                )?;
+                                wmul(c, hfx, b, &m.mats[3], b.m16.ptr, d.sh_out.ptr, n)?;
+                                shared_done = true;
+
+                                eval_cpu_overflow_moe(&d.model, m_cpu, &m.homes, true, cfg, n, scr);
+                                push_extra_acc(c, d, cfg, n, &scr.extra)?;
+                            }
+                            if has_peers {
+                                for rm in &d.remotes {
+                                    if rm.layers[li].is_some() && rm.big_on {
+                                        c.wait_event(rm.ev)?;
+                                    }
+                                }
+                            }
+                            let extra_ptr = if cpu_overflow { d.extra_acc.ptr } else { 0u64 };
+                            c.launch(
+                                f.moe_combine_norm,
+                                (n as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.y2.ptr,
+                                    b.pos.ptr,
+                                    d.pwt.ptr,
+                                    extra_ptr,
+                                    m.norm.ptr,
+                                    eps,
+                                    d.acc_norm.ptr,
+                                    nul,
+                                    nul,
+                                    b.m16.ptr,
+                                    n_i,
+                                    k_i,
+                                    lat_i
+                                ),
+                            )?;
+                            wmul(c, hfx, b, &m.mats[1], b.m16.ptr, d.ffn_out.ptr, n)?;
+                        }
+                    } else {
+                        // Small / Decode MoE path (n <= NMAX):
+                        // Distributed across Primary + Peer GPUs (NVLink P2P direct writes to d.y2)
+                        // and CPU `Pool` (`tiledp_rows_host_many` + pinned `HostArena` staging) when needed.
+                        let nk = n * top_k;
+                        let (e_i, k_i, lat_i, exp_i) =
+                            (e_cnt as i32, top_k as i32, lat_dim as i32, exp_dim as i32);
+                        let run_cpu_dec = m.has_cpu_dec;
+                        let (w1_tab_ptr, w2_tab_ptr, kd_use) = if run_cpu_dec {
+                            (m.w1_tab_dev.ptr, m.w2_tab_dev.ptr, m.kd_dev)
+                        } else {
+                            (m.w1_tab.ptr, m.w2_tab.ptr, m.kd)
+                        };
+                        unsafe {
+                            c.launch(
+                                f.router_topk_jobs,
+                                (n as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.lg.ptr,
+                                    m.bias.ptr,
+                                    w1_tab_ptr,
+                                    w2_tab_ptr,
+                                    d.pidx.ptr,
+                                    d.pwt.ptr,
+                                    d.w1_act.ptr,
+                                    d.w2_act.ptr,
+                                    d.y1.ptr,
+                                    d.y2.ptr,
+                                    n_i,
+                                    e_i,
+                                    k_i,
+                                    cfg.routed_scale,
+                                    bias_in_score,
+                                    lat_i,
+                                    exp_i,
+                                    bpj_w1,
+                                    bpj_w2
+                                ),
+                            )?;
+                            if run_cpu_dec {
+                                // Zero `d.y2` before recording `ev_route` so peer P2P writes never race with memset.
+                                cu::memset_d8_async(d.y2.ptr, 0, nk * lat_dim * 4, c.stream).map_err(derr)?;
+                            }
+                            if has_peers {
+                                c.record_event(d.ev_route)?;
+                            }
+                            let mut cpu_guard = if run_cpu_dec {
+                                let mut scr = d.cpu_scr.lock().unwrap();
+                                fetch_cpu_overflow_inputs(c, d, cfg, n, &mut scr)?;
+                                Some(scr)
+                            } else {
+                                None
+                            };
+
+                            if has_peers {
+                                let k16_1 = moe_k16(exp_dim);
+                                let ks1 = if k16_1 == 1 { 16 } else { 8 };
+                                let k16_2 = moe_k16(lat_dim);
+                                let ks2 = if k16_2 == 1 { 16 } else { 8 };
+                                let one_i = 1i32;
+                                let rtot = (nk * exp_dim) as u64;
+                                for rm in &d.remotes {
+                                    let Some(rl) = &rm.layers[li] else { continue };
+                                    let _on = super::super::CardGuard::enter(rm.c);
+                                    rm.c.wait_event(d.ev_route)?;
+                                    rm.c.copy_from(rm.lat_p[0].ptr, c, d.lat_p[0].ptr, n * lat_dim * 2)?;
+                                    rm.c.copy_from(rm.lat_p[1].ptr, c, d.lat_p[1].ptr, n * lat_dim * 2)?;
+                                    rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                                    rm.c.launch(
+                                        rm.fx.remote_decode_jobs,
+                                        (n as u32, 1),
+                                        32,
+                                        0,
+                                        kargs!(
+                                            rm.pidx.ptr,
+                                            rl.w1_tab.ptr,
+                                            rl.w2_tab.ptr,
+                                            rm.w1_act.ptr,
+                                            rm.w2_act.ptr,
+                                            rm.y1.ptr,
+                                            d.y2.ptr,
+                                            n_i,
+                                            k_i,
+                                            lat_i,
+                                            exp_i,
+                                            bpj_w1,
+                                            bpj_w2
+                                        ),
+                                    )?;
+                                    let f1_r = rl
+                                        .kd
+                                        .0
+                                        .map_or(rm.hfx.mmp[0][0][k16_1], |kd| rm.hfx.mmpk[0][0][k16_1][kd]);
+                                    rm.c.launch(
+                                        f1_r,
+                                        ((nk * bpj_w1 as usize) as u32, 1),
+                                        (32 * ks1) as u32,
+                                        0,
+                                        kargs!(
+                                            rm.w1_act.ptr,
+                                            nk as i32,
+                                            rm.lat_p[0].ptr,
+                                            rm.lat_p[1].ptr,
+                                            rm.lat_p[1].ptr,
+                                            lat_i,
+                                            one_i,
+                                            lat_i
+                                        ),
+                                    )?;
+                                    rm.c.launch(
+                                        rm.fx.clamped_relu2,
+                                        (rtot.div_ceil(256) as u32, 1),
+                                        256,
+                                        0,
+                                        kargs!(
+                                            rm.y1.ptr,
+                                            cfg.clamp_scale,
+                                            nul,
+                                            rm.qp[0].ptr,
+                                            rm.qp[1].ptr,
+                                            nul,
+                                            rtot
+                                        ),
+                                    )?;
+                                    let f2_r = rl
+                                        .kd
+                                        .1
+                                        .map_or(rm.hfx.mmp[0][0][k16_2], |kd| rm.hfx.mmpk[0][0][k16_2][kd]);
+                                    rm.c.launch(
+                                        f2_r,
+                                        ((nk * bpj_w2 as usize) as u32, 1),
+                                        (32 * ks2) as u32,
+                                        0,
+                                        kargs!(
+                                            rm.w2_act.ptr,
+                                            nk as i32,
+                                            rm.qp[0].ptr,
+                                            rm.qp[1].ptr,
+                                            rm.qp[1].ptr,
+                                            exp_i,
+                                            one_i,
+                                            exp_i
+                                        ),
+                                    )?;
+                                    rm.c.record_event(rm.ev)?;
+                                }
+                                c.current()?;
+                            }
+
+                            let k16_1 = moe_k16(exp_dim);
+                            let ks1 = if k16_1 == 1 { 16 } else { 8 };
+                            let f1 = kd_use
+                                .0
+                                .map_or(hfx.mmp[0][0][k16_1], |kd| hfx.mmpk[0][0][k16_1][kd]);
+                            let one_i = 1i32;
+                            c.launch(
+                                f1,
+                                ((nk * bpj_w1 as usize) as u32, 1),
+                                (32 * ks1) as u32,
+                                0,
+                                kargs!(
+                                    d.w1_act.ptr,
+                                    nk as i32,
+                                    d.lat_p[0].ptr,
+                                    d.lat_p[1].ptr,
+                                    d.lat_p[1].ptr,
+                                    lat_i,
+                                    one_i,
+                                    lat_i
+                                ),
+                            )?;
+                            let rtot = (nk * exp_dim) as u64;
+                            c.launch(
+                                f.clamped_relu2,
+                                (rtot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.y1.ptr,
+                                    cfg.clamp_scale,
+                                    nul,
+                                    d.qp[0].ptr,
+                                    d.qp[1].ptr,
+                                    nul,
+                                    rtot
+                                ),
+                            )?;
+                            let k16_2 = moe_k16(lat_dim);
+                            let ks2 = if k16_2 == 1 { 16 } else { 8 };
+                            let f2 = kd_use
+                                .1
+                                .map_or(hfx.mmp[0][0][k16_2], |kd| hfx.mmpk[0][0][k16_2][kd]);
+                            c.launch(
+                                f2,
+                                ((nk * bpj_w2 as usize) as u32, 1),
+                                (32 * ks2) as u32,
+                                0,
+                                kargs!(
+                                    d.w2_act.ptr,
+                                    nk as i32,
+                                    d.qp[0].ptr,
+                                    d.qp[1].ptr,
+                                    d.qp[1].ptr,
+                                    exp_i,
+                                    one_i,
+                                    exp_i
+                                ),
+                            )?;
+
+                            if run_cpu_dec || has_peers {
+                                // Overlap shared expert on GPU with CPU / peer execution.
+                                m.shared0.run(c, hfx, &x_planes, dim, n)?;
+                                let stot = (n * exp_dim) as u64;
+                                c.launch(
+                                    f.clamped_relu2,
+                                    (stot.div_ceil(256) as u32, 1),
+                                    256,
+                                    0,
+                                    kargs!(
+                                        d.sh_h.ptr,
+                                        cfg.clamp_scale,
+                                        nul,
+                                        d.sh_p[0].ptr,
+                                        d.sh_p[1].ptr,
+                                        nul,
+                                        stot
+                                    ),
+                                )?;
+                                let sh_pl = Planes {
+                                    p0: d.sh_p[0].ptr,
+                                    p1: d.sh_p[1].ptr,
+                                    p2: d.sh_p[1].ptr,
+                                    stride: exp_dim,
+                                };
+                                m.shared1.run(c, hfx, &sh_pl, exp_dim, n)?;
+                                shared_done = true;
+                            }
+
+                            if let Some(ref mut scr) = cpu_guard {
+                                eval_cpu_overflow_moe(&d.model, m_cpu, &m.homes, false, cfg, n, scr);
+                                push_extra_acc(c, d, cfg, n, &scr.extra)?;
+                            }
+
+                            if has_peers {
+                                for rm in &d.remotes {
+                                    if rm.layers[li].is_some() {
+                                        c.wait_event(rm.ev)?;
+                                    }
+                                }
+                            }
+
+                            let extra_ptr = if run_cpu_dec { d.extra_acc.ptr } else { 0u64 };
+                            c.launch(
+                                f.moe_combine_norm,
+                                (n as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.y2.ptr,
+                                    nul,
+                                    d.pwt.ptr,
+                                    extra_ptr,
+                                    m.norm.ptr,
+                                    eps,
+                                    d.acc_norm.ptr,
+                                    d.acc_p[0].ptr,
+                                    d.acc_p[1].ptr,
+                                    nul,
+                                    n_i,
+                                    k_i,
+                                    lat_i
+                                ),
+                            )?;
+                            let acc_pl = Planes {
+                                p0: d.acc_p[0].ptr,
+                                p1: d.acc_p[1].ptr,
+                                p2: d.acc_p[1].ptr,
+                                stride: lat_dim,
+                            };
+                            m.up.run(c, hfx, &acc_pl, lat_dim, n)?;
+                        }
+                    }
+                    st(c, 6, is_big, &mut tp)?;
+
+                    // Shared expert + add to `ffn_out`
+                    unsafe {
+                        if let Some(b) = big {
+                            wmul(c, hfx, b, &m.mats[2], b.x16.ptr, d.sh_h.ptr, n)?;
+                            let stot = (n * exp_dim) as u64;
+                            c.launch(
+                                f.clamped_relu2,
+                                (stot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(d.sh_h.ptr, cfg.clamp_scale, nul, nul, nul, b.m16.ptr, stot),
+                            )?;
+                            wmul(c, hfx, b, &m.mats[3], b.m16.ptr, d.sh_out.ptr, n)?;
+                        } else if !shared_done {
+                            m.shared0.run(c, hfx, &x_planes, dim, n)?;
+                            let stot = (n * exp_dim) as u64;
+                            c.launch(
+                                f.clamped_relu2,
+                                (stot.div_ceil(256) as u32, 1),
+                                256,
+                                0,
+                                kargs!(
+                                    d.sh_h.ptr,
+                                    cfg.clamp_scale,
+                                    nul,
+                                    d.sh_p[0].ptr,
+                                    d.sh_p[1].ptr,
+                                    nul,
+                                    stot
+                                ),
+                            )?;
+                            let sh_pl = Planes {
+                                p0: d.sh_p[0].ptr,
+                                p1: d.sh_p[1].ptr,
+                                p2: d.sh_p[1].ptr,
+                                stride: exp_dim,
+                            };
+                            m.shared1.run(c, hfx, &sh_pl, exp_dim, n)?;
+                        }
+                        let add_tot = (n * dim) as u64;
+                        c.launch(
+                            f.add,
+                            (add_tot.div_ceil(256) as u32, 1),
+                            256,
+                            0,
+                            kargs!(d.ffn_out.ptr, d.sh_out.ptr, add_tot),
+                        )?;
+                    }
+                    st(c, 7, is_big, &mut tp)?;
+                }
+                _ => unreachable!(),
+            }
+
+            unsafe {
+                let wt = (n * nr * dim) as u64;
+                c.launch(
+                    f.wide_write,
+                    (wt.div_ceil(256) as u32, 1),
+                    256,
+                    0,
+                    kargs!(
+                        d.streams.ptr,
+                        d.ffn_out.ptr,
+                        ffn_wr.write.ptr,
+                        ffn_wr.ret.ptr,
+                        cfg.max_forget,
+                        n_i,
+                        dim_i,
+                        nr_i
+                    ),
+                )?;
+            }
+            st(c, 0, is_big, &mut tp)?;
+        }
+    }
+
+    if want_logits {
+        unsafe {
+            let last_row = (n - 1) as i32;
+            c.launch(
+                f.wide_readout_norm,
+                (1, 1),
+                256,
+                0,
+                kargs!(
+                    d.streams.ptr,
+                    d.wide_readout.ptr,
+                    d.norm.ptr,
+                    eps,
+                    d.fin.ptr,
+                    d.fin_p[0].ptr,
+                    d.fin_p[1].ptr,
+                    nul,
+                    last_row,
+                    dim_i,
+                    nr_i
+                ),
+            )?;
+            let f_pl = Planes {
+                p0: d.fin_p[0].ptr,
+                p1: d.fin_p[1].ptr,
+                p2: d.fin_p[1].ptr,
+                stride: dim,
+            };
+            d.head.run(c, hfx, &f_pl, dim, 1)?;
+        }
+        st(c, 9, is_big, &mut tp)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_(
+    c: &Ctx,
+    d: &mut Dev,
+    g: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    ids: &[u32],
+    pos0: usize,
+    want: bool,
+    logits: &mut Vec<f32>,
+) -> Res<()> {
+    let dim = cfg.dim;
+    let mut at = 0usize;
+    let mut emb_row = vec![0f32; dim];
+    let mut emb_batch = Vec::<f32>::new();
+    let mut cr_host = [0i32; 2];
+
+    while at < ids.len() {
+        let big = d.big.is_some() && (ids.len() - at) > NMAX;
+        let n = (ids.len() - at).min(if big { d.rows } else { NMAX });
+        let last = at + n == ids.len();
+        let want_last = want && last;
+
+        emb_batch.resize(n * dim, 0.0);
+        for (i, &id) in ids[at..at + n].iter().enumerate() {
+            emb_row.fill(0.0);
+            if (id as usize) < g.embed.rows() {
+                g.embed.row_f32(id as usize, &mut emb_row);
+            }
+            emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
+        }
+        let cur_pos = pos0 + at;
+        cr_host = [cur_pos as i32, n as i32];
+        unsafe {
+            cu::memcpy_htod_async(d.emb.ptr, &emb_batch[..n * dim], c.stream).map_err(derr)?;
+            cu::memcpy_htod_async(d.cr.ptr, &cr_host, c.stream).map_err(derr)?;
+        }
+
+        let has_dsa = d.layers.iter().any(|l| matches!(l.mixer, MixerD::Dsa(_)));
+        let has_cpu_dec_path = d
+            .layers
+            .iter()
+            .any(|l| matches!(&l.ffn, FfnD::Moe(m) if m.has_cpu_dec));
+        let can_graph =
+            !big && n == 1 && !has_cpu_dec_path && d.remotes.is_empty() && nc_graphs_on();
+        let dsa_grid = if !has_dsa {
+            0
+        } else if can_graph {
+            (cur_pos + n).next_power_of_two().clamp(8, d.cap)
+        } else {
+            cur_pos + n
+        };
+        if can_graph {
+            let key = (n, want_last as usize, dsa_grid);
+            if !d.graphs.contains_key(&key) {
+                let dd: &Dev = d;
+                let exec = unsafe { capture(c, || run_step(c, dd, layers, cfg, dsa_grid, n, want_last))? };
+                d.graphs.insert(
+                    key,
+                    GraphRec {
+                        exec,
+                        sig: vec![n as u64, want_last as u64, dsa_grid as u64],
+                    },
+                );
+            }
+            unsafe { curesult(cs::cuGraphLaunch(d.graphs[&key].exec, c.stream), "graph launch")? };
+        } else {
+            unsafe { run_step(c, d, layers, cfg, dsa_grid, n, want_last)? };
+        }
+
+        if want_last {
+            logits.resize(d.vocab, 0.0);
+            unsafe { cu::memcpy_dtoh_async(logits, d.logits.ptr, c.stream).map_err(derr)? };
+            c.sync()?;
+        } else if !last {
+            // Drain `c.stream` before the next chunk overwrites `d.emb`/`d.cr` and host staging buffers.
+            c.sync()?;
+        }
+
+        if prof() && big {
+            prof_report_big(n);
+        } else if prof() && n == 1 {
+            let k = DEC_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if k % 64 == 0 {
+                prof_report_dec();
+            }
+        }
+        at += n;
+    }
+
+    if !want {
+        c.sync()?;
+    }
+    Ok(())
+}
+
+/// Forward `ids` starting at `pos0` on CUDA. Returns `false` if CUDA declined or failed
+/// (caller falls back to CPU cleanly).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gpu_cuda) fn forward(
+    g: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    seq_id: u64,
+    ids: &[u32],
+    pos0: usize,
+    want: bool,
+    logits: &mut Vec<f32>,
+) -> bool {
+    if ids.is_empty() || !super::super::enabled() {
+        return false;
+    }
+    if DECLINED.lock().unwrap().contains(&seq_id) {
+        return false;
+    }
+    let Some(c) = super::super::ctx() else { return false };
+    if c.current().is_err() {
+        return false;
+    }
+    let uid = g.model.uid();
+    let mut guard = DEVICES.lock().unwrap();
+    let need_rebuild = guard.as_ref().is_none_or(|(m_uid, _, _)| *m_uid != uid);
+    if need_rebuild {
+        *guard = None;
+        let built = {
+            let mut st = c.st.lock().unwrap();
+            build(c, &mut st, g, layers, cfg)
+        };
+        match built {
+            Ok(d) => *guard = Some((uid, seq_id, d)),
+            Err(e) => {
+                if std::env::var("CMF_NC_DEBUG").is_ok() {
+                    eprintln!("[nemochonk-cuda] build declined: {e}");
+                }
+                tracing::warn!("mistral_large5 on CUDA declined: {e}; CPU fallback");
+                DECLINED.lock().unwrap().push(seq_id);
+                return false;
+            }
+        }
+    }
+    let (_, holder_seq, d) = guard.as_mut().unwrap();
+    if *holder_seq != seq_id || pos0 == 0 {
+        if d.zero_state(c).is_err() {
+            return false;
+        }
+        *holder_seq = seq_id;
+    }
+    if pos0 + ids.len() > d.cap {
+        tracing::warn!(
+            "mistral_large5 on CUDA: position {} exceeds cache capacity {}",
+            pos0 + ids.len(),
+            d.cap
+        );
+        return false;
+    }
+    match forward_(c, d, g, layers, cfg, ids, pos0, want, logits) {
+        Ok(()) => true,
+        Err(e) => {
+            if std::env::var("CMF_NC_DEBUG").is_ok() {
+                eprintln!("[nemochonk-cuda] forward error: {e}");
+            }
+            tracing::error!("mistral_large5 on CUDA forward error: {e}");
+            false
+        }
+    }
+}
+
+pub(in crate::gpu_cuda) fn reset(seq_id: u64) {
+    DECLINED.lock().unwrap().retain(|&x| x != seq_id);
+    if prof() && DEC_CALLS.load(Ordering::Relaxed) > 0 {
+        prof_report_dec();
+    }
+}

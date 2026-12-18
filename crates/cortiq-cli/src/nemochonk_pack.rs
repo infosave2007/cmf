@@ -1,0 +1,1231 @@
+//! Pack Mistral 5 / NemoChonk (`mistral_large5`: Flash 422B-A24B & Nano 95B-A7B)
+//! checkpoints (`params.json` + `consolidated-*.safetensors` + `tekken.json`) into `.cmf`.
+//!
+//! Supports:
+//! * `q4tp` (`auto` default): routed experts `w1`/`w2` in `q4tp`; dense trunk,
+//!   embeddings and `lm_head` in `q8_2f`.
+//! * `q2tp` (`q2tp-v2` profile): routed experts `w1` in `q2tp` (`encode_q2tp_v2`),
+//!   routed experts `w2` in `q4tp`, dense trunk (GDP, DSA MQA, shared experts,
+//!   dense FFN, latent down/up) in `q4tp`, embeddings and `lm_head` in `q8_2f`.
+//!   Pass `--tensor-quant "*.experts.*.w2=q2tp"` for full 2-bit routed experts.
+//! * `mxfp4`: routed experts repacked losslessly as native `mxfp4`, dense trunk
+//!   and embeddings in `q8_2f`.
+//! * `q8_2f`: all linear matrices in `q8_2f`.
+//!
+//! Small / precision-critical weights (norms, wide residual logits, GDP
+//! `w_decay`/`w_beta`/`conv1d`/`A_log`/`dt_bias`, indexer `wk`/`weights_proj`,
+//! MoE `gate`/`router_biases`) are always kept in exact `f32`.
+
+use crate::convert::{
+    Quant, open_safetensors, quantize_2d, tensor_quant_override, to_f32, unpack_mxfp4,
+    SafeTensors, TensorMeta,
+};
+use cortiq_core::format::{CmfHeader, CmfStreamWriter, TokenizerBundle};
+use cortiq_core::mxfp4;
+use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+pub const ARCH_NAME: &str = "mistral_large5";
+
+/// Detect a Mistral 5 / NemoChonk checkpoint directory (`params.json` with
+/// `hybrid_layer_pattern`, `gdp`, and `residual.wide_residual`).
+pub fn detect_dir(dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(dir.join("params.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    v.get("hybrid_layer_pattern").and_then(|x| x.as_str()).is_some()
+        && v.get("gdp").is_some()
+        && v.get("residual").and_then(|r| r.get("wide_residual")).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    Q8,
+    Q4,
+    Q2,
+    Mxfp4,
+}
+
+fn parse_profile(s: &str) -> anyhow::Result<Profile> {
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
+        "q8_2f" | "q82f" | "q8" => Profile::Q8,
+        "auto" | "q4tp" | "q4" => Profile::Q4,
+        "q2tp" | "q2tp-v2" | "q2tp_v2" | "q2" => Profile::Q2,
+        "mxfp4" | "fp4" => Profile::Mxfp4,
+        other => anyhow::bail!(
+            "mistral_large5: unknown --quant '{other}' (q4tp | q2tp | mxfp4 | q8_2f | auto)"
+        ),
+    })
+}
+
+fn profile_name(p: Profile) -> &'static str {
+    match p {
+        Profile::Q8 => "q8_2f",
+        Profile::Q4 => "q4tp",
+        Profile::Q2 => "q2tp",
+        Profile::Mxfp4 => "mxfp4",
+    }
+}
+
+/// Target codec for a canonical 2-D matrix name under `profile`.
+fn matrix_codec(name: &str, profile: Profile) -> Quant {
+    if let Some(q) = tensor_quant_override(name) {
+        return q;
+    }
+    if name.contains(".experts.") {
+        return match profile {
+            Profile::Q8 => Quant::Q8_2f,
+            Profile::Q4 => Quant::Q4TiledP,
+            Profile::Q2 if name.ends_with(".w2.weight") => Quant::Q4TiledP,
+            Profile::Q2 => Quant::Q2TiledP,
+            Profile::Mxfp4 => Quant::Mxfp4,
+        };
+    }
+    if profile == Profile::Q2 && !(name == "model.embed_tokens.weight" || name == "lm_head.weight") {
+        return Quant::Q4TiledP;
+    }
+    Quant::Q8_2f
+}
+
+/// Precision-critical or small 2-D weights kept exact in `f32`.
+fn keep_f32(name: &str) -> bool {
+    name.ends_with(".mlp.gate.weight")
+        || name.ends_with(".gdp.w_decay.weight")
+        || name.ends_with(".gdp.w_beta.weight")
+        || name.ends_with(".indexer.wk.weight")
+        || name.ends_with(".indexer.weights_proj.weight")
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct BlockSpec {
+    block_idx: usize,
+    raw_mixer_idx: usize,
+    raw_ffn_idx: Option<usize>,
+    mixer_type: &'static str, // "gdp" | "dsa"
+    ffn_type: &'static str,   // "none" | "dense" | "moe"
+    use_sparse: bool,
+    has_indexer: bool,
+}
+
+fn parse_blocks(pattern: &str, sharing: Option<&str>) -> anyhow::Result<Vec<BlockSpec>> {
+    let sharing_vec: Vec<&str> = sharing
+        .map(|s| s.split(',').map(str::trim).collect())
+        .unwrap_or_default();
+    if !sharing_vec.is_empty() {
+        anyhow::ensure!(
+            sharing_vec.len() == pattern.len(),
+            "mistral_large5: dsa.sharing len {} != hybrid_layer_pattern len {}",
+            sharing_vec.len(),
+            pattern.len()
+        );
+    }
+
+    let mut blocks: Vec<BlockSpec> = Vec::new();
+    for (raw_idx, ch) in pattern.chars().enumerate() {
+        match ch {
+            'M' | '*' => {
+                let mixer_type = if ch == 'M' { "gdp" } else { "dsa" };
+                let (use_sparse, has_indexer) = if ch != '*' {
+                    (false, false)
+                } else if sharing_vec.is_empty() {
+                    (true, true)
+                } else {
+                    match sharing_vec[raw_idx] {
+                        "full" => (true, true),
+                        "shared" => (true, false),
+                        "off" => (false, false),
+                        other => anyhow::bail!(
+                            "mistral_large5: unknown dsa.sharing mode '{other}' at {raw_idx}"
+                        ),
+                    }
+                };
+                let block_idx = blocks.len();
+                blocks.push(BlockSpec {
+                    block_idx,
+                    raw_mixer_idx: raw_idx,
+                    raw_ffn_idx: None,
+                    mixer_type,
+                    ffn_type: "none",
+                    use_sparse,
+                    has_indexer,
+                });
+            }
+            '-' | 'E' => {
+                let last = blocks.last_mut().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "mistral_large5: FFN '{ch}' at {raw_idx} without preceding mixer"
+                    )
+                })?;
+                anyhow::ensure!(
+                    last.ffn_type == "none",
+                    "mistral_large5: unexpected '{ch}' at {raw_idx} after FFN '{}'",
+                    last.ffn_type
+                );
+                if ch == '-' {
+                    last.ffn_type = "dense";
+                    last.raw_ffn_idx = Some(raw_idx);
+                } else {
+                    last.ffn_type = "moe";
+                    // Shortcut-MoE weights live under the preceding mixer's raw index.
+                    last.raw_ffn_idx = Some(last.raw_mixer_idx);
+                }
+            }
+            other => {
+                anyhow::bail!(
+                    "mistral_large5: unexpected symbol '{other}' at {raw_idx} in hybrid_layer_pattern"
+                );
+            }
+        }
+    }
+    anyhow::ensure!(!blocks.is_empty(), "mistral_large5: empty hybrid_layer_pattern");
+    Ok(blocks)
+}
+
+struct Sources {
+    files: Vec<SafeTensors>,
+    by_name: HashMap<String, (usize, usize)>,
+}
+
+impl Sources {
+    fn open(dir: &Path) -> anyhow::Result<Self> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+            .collect();
+        names.sort();
+        anyhow::ensure!(!names.is_empty(), "{}: no .safetensors files", dir.display());
+        let mut files = Vec::with_capacity(names.len());
+        let mut by_name = HashMap::new();
+        for p in names {
+            let st = open_safetensors(&p)?;
+            let fi = files.len();
+            for (ti, m) in st.tensors.iter().enumerate() {
+                by_name.insert(m.name.clone(), (fi, ti));
+            }
+            files.push(st);
+        }
+        Ok(Self { files, by_name })
+    }
+}
+
+trait TensorLookup: Sync {
+    fn get(&self, name: &str) -> Option<(&SafeTensors, &TensorMeta)>;
+}
+
+impl TensorLookup for Sources {
+    fn get(&self, name: &str) -> Option<(&SafeTensors, &TensorMeta)> {
+        self.by_name
+            .get(name)
+            .map(|&(f, t)| (&self.files[f], &self.files[f].tensors[t]))
+    }
+}
+
+struct SingleShard {
+    st: SafeTensors,
+    by_name: HashMap<String, usize>,
+}
+
+impl SingleShard {
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        let st = open_safetensors(path)?;
+        let by_name = st
+            .tensors
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.name.clone(), i))
+            .collect();
+        Ok(Self { st, by_name })
+    }
+}
+
+impl TensorLookup for SingleShard {
+    fn get(&self, name: &str) -> Option<(&SafeTensors, &TensorMeta)> {
+        self.by_name.get(name).map(|&ti| (&self.st, &self.st.tensors[ti]))
+    }
+}
+
+struct PlanItem {
+    group: &'static str,
+    src_w: String,
+    src_s: Option<String>,
+    dst_name: String,
+    is_matrix: bool,
+    quant: Quant,
+    parallel: bool,
+}
+
+struct EncodedTensor {
+    group: &'static str,
+    dst_name: String,
+    dtype: TensorDtype,
+    shape: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+fn encode_item(src: &dyn TensorLookup, item: &PlanItem) -> anyhow::Result<EncodedTensor> {
+    let (wf, wm) = src
+        .get(&item.src_w)
+        .ok_or_else(|| anyhow::anyhow!("mistral_large5: tensor {} missing", item.src_w))?;
+    if !item.is_matrix || keep_f32(&item.dst_name) || matches!(item.quant, Quant::F16) {
+        let v = to_f32(&wm.dtype, wf.bytes(wm))?;
+        let mut b = Vec::with_capacity(v.len() * 4);
+        for x in &v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        return Ok(EncodedTensor {
+            group: item.group,
+            dst_name: item.dst_name.clone(),
+            dtype: TensorDtype::F32,
+            shape: wm.shape.clone(),
+            bytes: b,
+        });
+    }
+    anyhow::ensure!(
+        wm.shape.len() == 2,
+        "{}: expected 2-D, got {:?}",
+        item.src_w,
+        wm.shape
+    );
+    if wm.dtype == "U8" {
+        let src_s = item
+            .src_s
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("{}: missing weight_scale name", item.src_w))?;
+        let (sf, sm) = src
+            .get(src_s)
+            .ok_or_else(|| anyhow::anyhow!("mistral_large5: tensor {src_s} missing"))?;
+        let rows = wm.shape[0];
+        let cols_packed = wm.shape[1];
+        let cols = cols_packed * 2;
+        anyhow::ensure!(
+            sm.dtype == "U8" && sm.shape == [rows, cols / 32],
+            "{src_s}: scale shape {:?} vs weight {:?}",
+            sm.shape,
+            wm.shape
+        );
+        if matches!(item.quant, Quant::Mxfp4) {
+            let packed = mxfp4::repack(wf.bytes(wm), sf.bytes(sm), rows, cols)
+                .map_err(|er| anyhow::anyhow!("{}: {er}", item.src_w))?;
+            return Ok(EncodedTensor {
+                group: item.group,
+                dst_name: item.dst_name.clone(),
+                dtype: TensorDtype::Mxfp4,
+                shape: vec![rows, cols],
+                bytes: packed,
+            });
+        }
+        let vals = unpack_mxfp4(wf.bytes(wm), sf.bytes(sm), rows, cols_packed)?;
+        let (dt, bytes) = quantize_2d(item.quant, &vals, rows, cols);
+        return Ok(EncodedTensor {
+            group: item.group,
+            dst_name: item.dst_name.clone(),
+            dtype: dt,
+            shape: vec![rows, cols],
+            bytes,
+        });
+    }
+    let vals = to_f32(&wm.dtype, wf.bytes(wm))?;
+    let (rows, cols) = (wm.shape[0], wm.shape[1]);
+    if matches!(item.quant, Quant::Mxfp4) {
+        anyhow::ensure!(
+            cols % mxfp4::GROUP == 0,
+            "{}: mxfp4 requires cols % 32 == 0, got {cols}",
+            item.dst_name
+        );
+        let bytes = mxfp4::quantize(&vals, rows, cols);
+        return Ok(EncodedTensor {
+            group: item.group,
+            dst_name: item.dst_name.clone(),
+            dtype: TensorDtype::Mxfp4,
+            shape: vec![rows, cols],
+            bytes,
+        });
+    }
+    let (dt, bytes) = quantize_2d(item.quant, &vals, rows, cols);
+    Ok(EncodedTensor {
+        group: item.group,
+        dst_name: item.dst_name.clone(),
+        dtype: dt,
+        shape: vec![rows, cols],
+        bytes,
+    })
+}
+
+fn ensure_shard(dir: &Path, shard: &str) -> anyhow::Result<(std::path::PathBuf, bool)> {
+    let local = dir.join(shard);
+    if local.exists() {
+        return Ok((local, false));
+    }
+    let repo = std::env::var("CMF_NC_HF_REPO").map_err(|_| {
+        anyhow::anyhow!(
+            "mistral_large5: shard {} missing and CMF_NC_HF_REPO not set",
+            local.display()
+        )
+    })?;
+    let tmp_dir = std::env::var_os("CMF_NC_TMP_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.join(".hf_tmp"));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let t_dl = std::time::Instant::now();
+    eprintln!("  downloading {shard} from {repo}...");
+    let py = std::env::var("CMF_NC_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let status = std::process::Command::new(&py)
+        .env("HF_XET_HIGH_PERFORMANCE", "1")
+        .env("HF_HUB_ENABLE_HF_TRANSFER", "1")
+        .args([
+            "-c",
+            "import sys; from huggingface_hub import hf_hub_download; hf_hub_download(sys.argv[1], sys.argv[2], local_dir=sys.argv[3])",
+            &repo,
+            shard,
+            tmp_dir
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-utf8 path"))?,
+        ])
+        .status()?;
+    anyhow::ensure!(status.success(), "hf_hub_download failed for {repo}/{shard}");
+    let downloaded = tmp_dir.join(shard);
+    anyhow::ensure!(
+        downloaded.exists(),
+        "downloaded shard {} missing",
+        downloaded.display()
+    );
+    eprintln!(
+        "  downloaded {shard} in {:.1}s",
+        t_dl.elapsed().as_secs_f64()
+    );
+    Ok((downloaded, true))
+}
+
+struct Out {
+    w: CmfStreamWriter,
+    census: std::collections::BTreeMap<&'static str, (usize, u64, u64)>,
+    t0: std::time::Instant,
+    n: usize,
+}
+
+impl Out {
+    fn push(
+        &mut self,
+        group: &'static str,
+        name: &str,
+        dt: TensorDtype,
+        shape: &[usize],
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
+        self.w
+            .push(name, dt, shape, bytes)
+            .map_err(|e| anyhow::anyhow!("write {name}: {e}"))?;
+        let e = self.census.entry(group).or_default();
+        e.0 += 1;
+        e.1 += shape.iter().product::<usize>() as u64;
+        e.2 += bytes.len() as u64;
+        self.n += 1;
+        if self.n % 2000 == 0 {
+            eprintln!("  {} tensors, {:.0}s", self.n, self.t0.elapsed().as_secs_f64());
+        }
+        Ok(())
+    }
+}
+
+fn process_items(
+    src: &dyn TensorLookup,
+    items: &[&PlanItem],
+    out: &mut Out,
+) -> anyhow::Result<()> {
+    let par_items: Vec<&PlanItem> = items.iter().copied().filter(|it| it.parallel).collect();
+    let seq_items: Vec<&PlanItem> = items.iter().copied().filter(|it| !it.parallel).collect();
+    for it in seq_items {
+        let enc = encode_item(src, it)?;
+        out.push(enc.group, &enc.dst_name, enc.dtype, &enc.shape, &enc.bytes)?;
+    }
+    if par_items.is_empty() {
+        return Ok(());
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 64);
+    for chunk in par_items.chunks((threads * 4).max(64)) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<anyhow::Result<EncodedTensor>>>> =
+            (0..chunk.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(chunk.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= chunk.len() {
+                        break;
+                    }
+                    let res = encode_item(src, chunk[i]);
+                    *results[i].lock().unwrap() = Some(res);
+                });
+            }
+        });
+        for slot in results {
+            let enc = slot.into_inner().unwrap().unwrap()?;
+            out.push(enc.group, &enc.dst_name, enc.dtype, &enc.shape, &enc.bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn should_ignore_source(name: &str) -> bool {
+    name.starts_with("mtp")
+        || name.starts_with("vision_encoder.")
+        || name.starts_with("patch_merger.")
+        || name.starts_with("pre_mm_projector_norm.")
+        || name.starts_with("vision_language_adapter.")
+        || name.ends_with(".qscale_weight")
+}
+
+/// Convert a Mistral 5 / NemoChonk checkpoint directory `dir` to `output` with `--quant quant`.
+pub fn convert(dir: &Path, quant: &str, output: &str) -> anyhow::Result<()> {
+    let profile = parse_profile(quant)?;
+    let t0 = std::time::Instant::now();
+    let params_bytes = std::fs::read(dir.join("params.json"))
+        .map_err(|e| anyhow::anyhow!("{}: params.json: {e}", dir.display()))?;
+    let params: serde_json::Value = serde_json::from_slice(&params_bytes)?;
+
+    let g = |obj: &serde_json::Value, k: &str| -> anyhow::Result<usize> {
+        obj.get(k)
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .ok_or_else(|| anyhow::anyhow!("mistral_large5: params.json missing {k}"))
+    };
+    let dim = g(&params, "dim")?;
+    let hidden_dim = g(&params, "hidden_dim")?;
+    let n_heads = g(&params, "n_heads")?;
+    let n_kv_heads = g(&params, "n_kv_heads")?;
+    let head_dim = g(&params, "head_dim")?;
+    let vocab_size = g(&params, "vocab_size")?;
+    let max_pos = g(&params, "max_position_embeddings")?;
+    let norm_eps = params
+        .get("norm_eps")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1e-5);
+    let rope_theta = params
+        .get("rope_theta")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(10000.0);
+    let pattern = params
+        .get("hybrid_layer_pattern")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("mistral_large5: missing hybrid_layer_pattern"))?;
+    let sharing = params
+        .get("dsa")
+        .and_then(|d| d.get("sharing"))
+        .and_then(|v| v.as_str());
+    let blocks = parse_blocks(pattern, sharing)?;
+
+    let moe = params
+        .get("moe")
+        .ok_or_else(|| anyhow::anyhow!("mistral_large5: missing moe"))?;
+    let num_experts = g(moe, "num_experts")?;
+    let top_k = g(moe, "num_experts_per_tok")?;
+    let expert_hidden_dim = g(moe, "expert_hidden_dim")?;
+    let num_shared = g(moe, "num_shared_experts")?;
+    let latent_dim = g(moe, "expert_latent_dim")?;
+    let routed_scale = moe
+        .get("routed_scale")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0);
+    let router_bias_space = moe
+        .get("router_bias_space")
+        .and_then(|v| v.as_str())
+        .unwrap_or("logit");
+
+    let gdp = params
+        .get("gdp")
+        .ok_or_else(|| anyhow::anyhow!("mistral_large5: missing gdp"))?;
+    let _gdp_qk_heads = g(gdp, "n_qk_heads")?;
+    let _gdp_v_heads = g(gdp, "n_v_heads")?;
+    let _gdp_conv = g(gdp, "conv_kernel_size")?;
+
+    let num_moe_blocks = blocks.iter().filter(|b| b.ffn_type == "moe").count();
+    let n_out_estimate = num_moe_blocks * (2 * num_experts + 24) + blocks.len() * 24 + 32;
+    let gap = CmfStreamWriter::head_reserve_for(n_out_estimate, 64);
+
+    let mut plan: Vec<PlanItem> = Vec::with_capacity(n_out_estimate);
+    let push_f32 = |plan: &mut Vec<PlanItem>, src_w: String, dst_name: String| {
+        plan.push(PlanItem {
+            group: "skeleton",
+            src_w,
+            src_s: None,
+            dst_name,
+            is_matrix: false,
+            quant: Quant::Q8_2f,
+            parallel: false,
+        });
+    };
+    let push_mat = |plan: &mut Vec<PlanItem>,
+                    group: &'static str,
+                    src_w: String,
+                    src_s: Option<String>,
+                    dst_name: String,
+                    parallel: bool| {
+        let q = matrix_codec(&dst_name, profile);
+        plan.push(PlanItem {
+            group,
+            src_w,
+            src_s,
+            dst_name,
+            is_matrix: true,
+            quant: q,
+            parallel,
+        });
+    };
+
+    // ---- Globals
+    for (srcn, dst) in [
+        ("tok_embeddings.weight", "model.embed_tokens.weight"),
+        ("output.weight", "lm_head.weight"),
+    ] {
+        push_mat(&mut plan, "skeleton", srcn.to_string(), None, dst.to_string(), false);
+    }
+    for (srcn, dst) in [
+        ("norm.weight", "model.norm.weight"),
+        (
+            "wide_residual_readout.read_logit",
+            "model.wide_residual_readout.read_logit",
+        ),
+    ] {
+        push_f32(&mut plan, srcn.to_string(), dst.to_string());
+    }
+
+    // ---- Decoder blocks
+    for blk in &blocks {
+        let b = blk.block_idx;
+        let rm = blk.raw_mixer_idx;
+        let rp = format!("layers.{rm}.");
+        let dp = format!("model.layers.{b}.");
+
+        for (srcn, dst) in [
+            ("attention_connection.reader.read_logit", "attn_wr.read_logit"),
+            ("attention_connection.writer.write_logit", "attn_wr.write_logit"),
+            (
+                "attention_connection.writer.discount.retention_logit",
+                "attn_wr.retention_logit",
+            ),
+            ("attention_norm.weight", "input_layernorm.weight"),
+        ] {
+            push_f32(&mut plan, format!("{rp}{srcn}"), format!("{dp}{dst}"));
+        }
+
+        if blk.mixer_type == "gdp" {
+            for proj in ["wq", "wk", "wv", "wo", "wo_gate"] {
+                push_mat(
+                    &mut plan,
+                    "skeleton",
+                    format!("{rp}attention.{proj}.weight"),
+                    None,
+                    format!("{dp}gdp.{proj}.weight"),
+                    false,
+                );
+            }
+            for (srcn, dst) in [
+                ("attention.w_decay.weight", "gdp.w_decay.weight"),
+                ("attention.w_beta.weight", "gdp.w_beta.weight"),
+                ("attention.q_conv1d.weight", "gdp.q_conv1d.weight"),
+                ("attention.k_conv1d.weight", "gdp.k_conv1d.weight"),
+                ("attention.v_conv1d.weight", "gdp.v_conv1d.weight"),
+                ("attention.o_norm.weight", "gdp.o_norm.weight"),
+                ("attention.decay.A_log", "gdp.A_log"),
+                ("attention.decay.dt_bias", "gdp.dt_bias"),
+            ] {
+                push_f32(&mut plan, format!("{rp}{srcn}"), format!("{dp}{dst}"));
+            }
+        } else {
+            for proj in ["wq", "wk", "wv", "wo"] {
+                push_mat(
+                    &mut plan,
+                    "skeleton",
+                    format!("{rp}attention.{proj}.weight"),
+                    None,
+                    format!("{dp}self_attn.{proj}.weight"),
+                    false,
+                );
+            }
+            if blk.has_indexer {
+                push_mat(
+                    &mut plan,
+                    "skeleton",
+                    format!("{rp}attention.indexer.wq_b.weight"),
+                    None,
+                    format!("{dp}self_attn.indexer.wq_b.weight"),
+                    false,
+                );
+                for (srcn, dst) in [
+                    ("attention.indexer.wk.weight", "self_attn.indexer.wk.weight"),
+                    (
+                        "attention.indexer.weights_proj.weight",
+                        "self_attn.indexer.weights_proj.weight",
+                    ),
+                    (
+                        "attention.indexer.q_input_norm.weight",
+                        "self_attn.indexer.q_input_norm.weight",
+                    ),
+                    (
+                        "attention.indexer.q_input_norm.bias",
+                        "self_attn.indexer.q_input_norm.bias",
+                    ),
+                    ("attention.indexer.k_norm.weight", "self_attn.indexer.k_norm.weight"),
+                    ("attention.indexer.k_norm.bias", "self_attn.indexer.k_norm.bias"),
+                ] {
+                    push_f32(&mut plan, format!("{rp}{srcn}"), format!("{dp}{dst}"));
+                }
+            }
+        }
+
+        if blk.ffn_type == "none" {
+            continue;
+        }
+        let rf = blk.raw_ffn_idx.expect("raw_ffn_idx set");
+        let fp = format!("layers.{rf}.");
+        for (srcn, dst) in [
+            ("ffn_connection.reader.read_logit", "ffn_wr.read_logit"),
+            ("ffn_connection.writer.write_logit", "ffn_wr.write_logit"),
+            (
+                "ffn_connection.writer.discount.retention_logit",
+                "ffn_wr.retention_logit",
+            ),
+            ("ffn_norm.weight", "post_attention_layernorm.weight"),
+        ] {
+            push_f32(&mut plan, format!("{fp}{srcn}"), format!("{dp}{dst}"));
+        }
+
+        if blk.ffn_type == "dense" {
+            for wname in ["w1", "w2"] {
+                push_mat(
+                    &mut plan,
+                    "skeleton",
+                    format!("{fp}ffn.ffn.{wname}.weight"),
+                    None,
+                    format!("{dp}mlp.{wname}.weight"),
+                    false,
+                );
+            }
+            continue;
+        }
+
+        for (srcn, dst) in [
+            ("shortcut_moe_reader.read_logit", "mlp.shortcut_read_logit"),
+            ("shortcut_moe_pre_norm.weight", "mlp.shortcut_norm.weight"),
+            ("gate.weight", "mlp.gate.weight"),
+            ("router_biases", "mlp.router_biases"),
+            ("routed_expert_norm.weight", "mlp.routed_expert_norm.weight"),
+        ] {
+            push_f32(&mut plan, format!("{fp}{srcn}"), format!("{dp}{dst}"));
+        }
+        for (srcn, dst) in [
+            ("routed_expert_down_proj.weight", "mlp.routed_expert_down_proj.weight"),
+            ("routed_expert_up_proj.weight", "mlp.routed_expert_up_proj.weight"),
+            ("shared_experts.w1.weight", "mlp.shared_experts.w1.weight"),
+            ("shared_experts.w2.weight", "mlp.shared_experts.w2.weight"),
+        ] {
+            push_mat(
+                &mut plan,
+                "skeleton",
+                format!("{fp}{srcn}"),
+                None,
+                format!("{dp}{dst}"),
+                false,
+            );
+        }
+        for e in 0..num_experts {
+            for wname in ["w1", "w2"] {
+                let src_w = format!("{fp}experts.{e}.{wname}.weight");
+                let src_s = format!("{fp}experts.{e}.{wname}.weight_scale");
+                let dst_w = format!("{dp}mlp.experts.{e}.{wname}.weight");
+                push_mat(&mut plan, "experts", src_w, Some(src_s), dst_w, true);
+            }
+        }
+    }
+
+    let vocab = std::fs::read(dir.join("tekken.json"))
+        .map_err(|e| anyhow::anyhow!("{}: tekken.json: {e}", dir.display()))?;
+
+    let tmp = format!("{output}.part");
+    let w = CmfStreamWriter::new(&tmp, gap).map_err(|e| anyhow::anyhow!("create {tmp}: {e}"))?;
+    let mut out = Out {
+        w,
+        census: Default::default(),
+        t0,
+        n: 0,
+    };
+
+    let idx_path = dir.join("consolidated.safetensors.index.json");
+    if idx_path.exists() {
+        #[derive(serde::Deserialize)]
+        struct StIndex {
+            weight_map: HashMap<String, String>,
+        }
+        let idx_bytes = std::fs::read(&idx_path)?;
+        let st_idx: StIndex = serde_json::from_slice(&idx_bytes)?;
+        let mut consumed: HashSet<String> = HashSet::with_capacity(plan.len() * 2);
+        let mut by_shard: std::collections::BTreeMap<String, Vec<&PlanItem>> = Default::default();
+        for it in &plan {
+            let shard = st_idx
+                .weight_map
+                .get(&it.src_w)
+                .ok_or_else(|| anyhow::anyhow!("mistral_large5: tensor {} missing from index", it.src_w))?;
+            consumed.insert(it.src_w.clone());
+            if let Some(ref sname) = it.src_s {
+                if let Some(s_shard) = st_idx.weight_map.get(sname) {
+                    anyhow::ensure!(
+                        s_shard == shard,
+                        "mistral_large5: split scale {sname} ({s_shard}) vs weight {} ({shard})",
+                        it.src_w
+                    );
+                    consumed.insert(sname.clone());
+                }
+            }
+            by_shard.entry(shard.clone()).or_default().push(it);
+        }
+        let mut left: Vec<&String> = st_idx
+            .weight_map
+            .keys()
+            .filter(|k| !consumed.contains(*k) && !should_ignore_source(k))
+            .collect();
+        left.sort();
+        anyhow::ensure!(
+            left.is_empty(),
+            "mistral_large5: source tensors left unpacked: {:?}",
+            &left[..left.len().min(20)]
+        );
+        let total_shards = by_shard.len();
+        for (si, (shard_name, items)) in by_shard.into_iter().enumerate() {
+            let (shard_path, is_tmp) = ensure_shard(dir, &shard_name)?;
+            {
+                let shard = SingleShard::open(&shard_path)?;
+                process_items(&shard, &items, &mut out)?;
+            }
+            if is_tmp {
+                let _ = std::fs::remove_file(&shard_path);
+                if let Some(custom) = std::env::var_os("CMF_NC_TMP_DIR") {
+                    let _ = std::fs::remove_dir_all(std::path::PathBuf::from(custom).join(".cache"));
+                } else {
+                    let _ = std::fs::remove_dir_all(dir.join(".hf_tmp"));
+                }
+            }
+            eprintln!(
+                "  shard {}/{} ({shard_name}) done, {:.0}s",
+                si + 1,
+                total_shards,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    } else {
+        let src = Sources::open(dir)?;
+        let mut consumed: HashSet<String> = HashSet::with_capacity(plan.len() * 2);
+        for it in &plan {
+            anyhow::ensure!(
+                src.by_name.contains_key(&it.src_w),
+                "mistral_large5: tensor {} missing",
+                it.src_w
+            );
+            consumed.insert(it.src_w.clone());
+            if let Some(ref sname) = it.src_s {
+                if src.by_name.contains_key(sname) {
+                    consumed.insert(sname.clone());
+                }
+            }
+        }
+        let mut left: Vec<&String> = src
+            .by_name
+            .keys()
+            .filter(|k| !consumed.contains(*k) && !should_ignore_source(k))
+            .collect();
+        left.sort();
+        anyhow::ensure!(
+            left.is_empty(),
+            "mistral_large5: source tensors left unpacked: {:?}",
+            &left[..left.len().min(20)]
+        );
+        let refs: Vec<&PlanItem> = plan.iter().collect();
+        process_items(&src, &refs, &mut out)?;
+    }
+
+    for (grp, (n, wts, b)) in &out.census {
+        eprintln!(
+            "  {grp}: {n} tensors, {:.2} B weights -> {:.2} GB",
+            *wts as f64 / 1e9,
+            *b as f64 / 1e9
+        );
+    }
+
+    let arch: ModelArch = serde_json::from_value(serde_json::json!({
+        "arch_name": ARCH_NAME,
+        "hidden_size": dim,
+        "intermediate_size": hidden_dim,
+        "num_layers": blocks.len(),
+        "num_attention_heads": n_heads,
+        "num_kv_heads": n_kv_heads,
+        "head_dim": head_dim,
+        "vocab_size": vocab_size,
+        "layer_types": vec!["FullAttention"; blocks.len()],
+        "rms_norm_eps": norm_eps,
+        "rope_theta": rope_theta,
+        "tie_word_embeddings": params.get("tied_embeddings").and_then(|v| v.as_bool()).unwrap_or(false),
+        "max_position_embeddings": max_pos,
+        "linear_conv_kernel_dim": null,
+        "linear_num_key_heads": null,
+        "linear_num_value_heads": null,
+        "moe": {
+            "num_experts": num_experts,
+            "top_k": top_k,
+            "moe_intermediate_size": expert_hidden_dim,
+            "norm_topk_prob": true,
+            "shared_expert_intermediate_size": expert_hidden_dim * num_shared,
+            "router_sigmoid": true,
+            "routed_scaling_factor": routed_scale,
+            "latent_dim": latent_dim,
+        },
+    }))?;
+
+    let provenance = serde_json::json!({
+        "source": dir.display().to_string(),
+        "base_model": "mistralai/NemoChonk",
+        "quant": profile_name(profile),
+        "router_bias_space": router_bias_space,
+        "mistral_large5": {
+            "params": params,
+            "blocks": blocks,
+        },
+    });
+    let bundle = TokenizerBundle {
+        chat_template: None,
+        eos_token_ids: vec![2],
+        bos_token_id: Some(1),
+        pad_token_id: Some(11),
+    };
+    let header = CmfHeader {
+        format: "cmf".into(),
+        version: cortiq_core::CMF_VERSION,
+        arch,
+        quant_type: match profile {
+            Profile::Q8 => QuantType::Q8_2f,
+            Profile::Q4 | Profile::Q2 | Profile::Mxfp4 => QuantType::Q4Block,
+        },
+        provenance: Some(provenance),
+        tokenizer_config: Some(bundle),
+        section_hashes: None,
+        skills: Vec::new(),
+        shard: None,
+        calibration: None,
+        routing: None,
+        genome: None,
+        lineage: Vec::new(),
+        router: None,
+        segments: Vec::new(),
+    };
+    let count = out.w.tensor_count();
+    out.w
+        .finish(&header, None, Some(&vocab))
+        .map_err(|e| anyhow::anyhow!("finish {tmp}: {e}"))?;
+    std::fs::rename(&tmp, output)?;
+    let size = std::fs::metadata(output)?.len();
+    eprintln!(
+        "{output}: {count} tensors, {:.2} GB ({}) in {:.0}s",
+        size as f64 / 1e9,
+        profile_name(profile),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flash_and_nano_hybrid_patterns() {
+        let flash = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+        let fb = parse_blocks(flash, None).unwrap();
+        assert_eq!(fb.len(), 52);
+        assert_eq!(fb.iter().filter(|b| b.mixer_type == "gdp").count(), 40);
+        assert_eq!(fb.iter().filter(|b| b.mixer_type == "dsa").count(), 12);
+        assert_eq!(fb.iter().filter(|b| b.ffn_type == "moe").count(), 36);
+        assert_eq!(fb.iter().filter(|b| b.ffn_type == "dense").count(), 4);
+        assert_eq!(fb[0].raw_mixer_idx, 0);
+        assert_eq!(fb[0].raw_ffn_idx, Some(1));
+        assert_eq!(fb[3].raw_mixer_idx, 5);
+        assert_eq!(fb[3].ffn_type, "moe");
+        assert_eq!(fb[3].raw_ffn_idx, Some(5));
+
+        let nano = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+        let nb = parse_blocks(nano, None).unwrap();
+        assert_eq!(nb.len(), 40);
+        assert_eq!(nb.iter().filter(|b| b.mixer_type == "gdp").count(), 32);
+        assert_eq!(nb.iter().filter(|b| b.mixer_type == "dsa").count(), 8);
+        assert_eq!(nb.iter().filter(|b| b.ffn_type == "moe").count(), 28);
+        assert_eq!(nb.iter().filter(|b| b.ffn_type == "dense").count(), 4);
+    }
+
+    #[test]
+    fn nemochonk_profile_codecs() {
+        let _env = crate::convert::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::convert::set_tensor_quant_overrides(&[]).unwrap();
+        let w1 = "model.layers.3.mlp.experts.7.w1.weight";
+        let w2 = "model.layers.3.mlp.experts.7.w2.weight";
+        assert_eq!(matrix_codec(w1, Profile::Q4), Quant::Q4TiledP);
+        assert_eq!(matrix_codec(w2, Profile::Q4), Quant::Q4TiledP);
+        assert_eq!(matrix_codec(w1, Profile::Q2), Quant::Q2TiledP);
+        assert_eq!(matrix_codec(w2, Profile::Q2), Quant::Q4TiledP);
+        assert_eq!(matrix_codec(w1, Profile::Mxfp4), Quant::Mxfp4);
+        assert_eq!(
+            matrix_codec("model.layers.3.gdp.wq.weight", Profile::Q2),
+            Quant::Q4TiledP
+        );
+        assert_eq!(
+            matrix_codec("model.layers.3.gdp.wq.weight", Profile::Q4),
+            Quant::Q8_2f
+        );
+        assert_eq!(matrix_codec("lm_head.weight", Profile::Q2), Quant::Q8_2f);
+        assert!(keep_f32("model.layers.3.mlp.gate.weight"));
+        assert!(keep_f32("model.layers.3.gdp.w_decay.weight"));
+        assert!(keep_f32("model.layers.3.gdp.w_beta.weight"));
+    }
+
+    #[test]
+    fn convert_synthetic_safetensors_q4tp_and_q2tp_v2_and_run_pipeline() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("cmf_nc_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dim = 64usize;
+        let hd_dense = 128usize;
+        let vocab = 280usize;
+        let nr = 3usize;
+        let qkh = 4usize;
+        let vh = 4usize;
+        let qk_hd = 32usize;
+        let v_hd = 16usize;
+        let nh = 3usize;
+        let conv_k = 4usize;
+        let mqa_h = 4usize;
+        let mqa_kvh = 1usize;
+        let mqa_hd = 32usize;
+        let ix_nh = 2usize;
+        let ix_hd = 32usize;
+        let ne = 4usize;
+        let lat = 32usize;
+        let exp_hd = 64usize;
+
+        let params = serde_json::json!({
+            "dim": dim, "n_layers": 5, "head_dim": mqa_hd, "hidden_dim": hd_dense,
+            "n_heads": mqa_h, "n_kv_heads": mqa_kvh, "rope_theta": 10000.0,
+            "norm_eps": 1e-5, "vocab_size": vocab, "tied_embeddings": false,
+            "max_position_embeddings": 1024,
+            "dsa": {"topk": 4, "n_heads": ix_nh, "head_dim": ix_hd, "norm_eps": 1e-6, "sharing": "off,off,full,off,off"},
+            "moe": {"num_experts": ne, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": exp_hd, "num_shared_experts": 1, "expert_latent_dim": lat, "router_bias_space": "score"},
+            "hybrid_layer_pattern": "M-*EM",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "gdp": {"n_qk_heads": qkh, "n_v_heads": vh, "qk_head_dim": qk_hd, "v_head_dim": v_hd, "conv_kernel_size": conv_k, "decay": {"activation": "softplus", "lower_bound": null}, "num_householder": nh},
+            "residual": {"wide_residual": {"num_residuals": nr, "retention": {"max_forget": 0.1}}}
+        });
+        std::fs::write(dir.join("params.json"), serde_json::to_vec(&params).unwrap()).unwrap();
+
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let tekken = serde_json::json!({
+            "config": {"pattern": "\\S+|\\s+", "num_vocab_tokens": vocab, "default_num_special_tokens": 16, "version": "v15"},
+            "vocab": (0..vocab - 16).map(|r| serde_json::json!({"rank": r, "token_bytes": b64(&[(r & 0xFF) as u8])})).collect::<Vec<_>>(),
+            "special_tokens": [{"rank": 0, "token_str": "<unk>", "is_control": true}, {"rank": 1, "token_str": "<s>", "is_control": true}, {"rank": 2, "token_str": "</s>", "is_control": true}]
+        });
+        std::fs::write(dir.join("tekken.json"), serde_json::to_vec(&tekken).unwrap()).unwrap();
+
+        let mut seed = 0x123456789ABCDEF0u64;
+        let mut rvec = |n: usize, sc: f32| -> Vec<f32> {
+            (0..n).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0) * sc
+            }).collect()
+        };
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let mut blobs: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let add_bf16 = |blobs: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>, n: String, sh: Vec<usize>, v: Vec<f32>| {
+            blobs.push((n, "BF16", sh, bf16_bytes(&v)));
+        };
+        add_bf16(&mut blobs, "tok_embeddings.weight".into(), vec![vocab, dim], rvec(vocab * dim, 0.2));
+        add_bf16(&mut blobs, "output.weight".into(), vec![vocab, dim], rvec(vocab * dim, 0.05));
+        add_bf16(&mut blobs, "norm.weight".into(), vec![dim], vec![1.0; dim]);
+        add_bf16(&mut blobs, "wide_residual_readout.read_logit".into(), vec![nr], rvec(nr, 0.2));
+        // Ignored tensors that Nano/Flash carry:
+        add_bf16(&mut blobs, "mtp_linear.weight".into(), vec![dim, dim * 2], vec![0.0; dim * dim * 2]);
+        blobs.push(("layers.1.ffn.ffn.w1.qscale_weight".into(), "F32", vec![hd_dense, dim / 32], f32_bytes(&vec![1.0; hd_dense * (dim / 32)])));
+
+        // Block 0 (raw mixer 0 = M, raw ffn 1 = -):
+        for (l, is_gdp, is_dense, is_moe) in [(0usize, true, false, false), (1, false, true, false), (2, false, false, true), (4, true, false, false)] {
+            if is_gdp || l == 2 {
+                add_bf16(&mut blobs, format!("layers.{l}.attention_connection.reader.read_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.attention_connection.writer.write_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.attention_connection.writer.discount.retention_logit"), vec![nr], rvec(nr, 0.5));
+                add_bf16(&mut blobs, format!("layers.{l}.attention_norm.weight"), vec![dim], vec![1.0; dim]);
+            }
+            if is_gdp {
+                let (qd, kd, vd, od) = (qkh * qk_hd, qkh * nh * qk_hd, vh * nh * v_hd, vh * v_hd);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wq.weight"), vec![qd, dim], rvec(qd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wk.weight"), vec![kd, dim], rvec(kd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wv.weight"), vec![vd, dim], rvec(vd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wo.weight"), vec![dim, od], rvec(dim * od, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wo_gate.weight"), vec![od, dim], rvec(od * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.w_decay.weight"), vec![vh, dim], rvec(vh * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.w_beta.weight"), vec![vh * nh, dim], rvec(vh * nh * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.q_conv1d.weight"), vec![qd, conv_k], rvec(qd * conv_k, 0.1));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.k_conv1d.weight"), vec![kd, conv_k], rvec(kd * conv_k, 0.1));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.v_conv1d.weight"), vec![vd, conv_k], rvec(vd * conv_k, 0.1));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.o_norm.weight"), vec![od], vec![1.0; od]);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.decay.A_log"), vec![vh], rvec(vh, 0.2));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.decay.dt_bias"), vec![vh], rvec(vh, 0.2));
+            } else if l == 2 {
+                let (qd, kvd, iqd) = (mqa_h * mqa_hd, mqa_kvh * mqa_hd, ix_nh * ix_hd);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wq.weight"), vec![qd, dim], rvec(qd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wk.weight"), vec![kvd, dim], rvec(kvd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wv.weight"), vec![kvd, dim], rvec(kvd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wo.weight"), vec![dim, qd], rvec(dim * qd, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.wq_b.weight"), vec![iqd, dim], rvec(iqd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.wk.weight"), vec![ix_hd, dim], rvec(ix_hd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.weights_proj.weight"), vec![ix_nh, dim], rvec(ix_nh * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.q_input_norm.weight"), vec![dim], vec![1.0; dim]);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.q_input_norm.bias"), vec![dim], vec![0.0; dim]);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.k_norm.weight"), vec![ix_hd], vec![1.0; ix_hd]);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.k_norm.bias"), vec![ix_hd], vec![0.0; ix_hd]);
+            }
+            if is_dense || is_moe {
+                add_bf16(&mut blobs, format!("layers.{l}.ffn_connection.reader.read_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.ffn_connection.writer.write_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.ffn_connection.writer.discount.retention_logit"), vec![nr], rvec(nr, 0.5));
+                add_bf16(&mut blobs, format!("layers.{l}.ffn_norm.weight"), vec![dim], vec![1.0; dim]);
+            }
+            if is_dense {
+                add_bf16(&mut blobs, format!("layers.{l}.ffn.ffn.w1.weight"), vec![hd_dense, dim], rvec(hd_dense * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.ffn.ffn.w2.weight"), vec![dim, hd_dense], rvec(dim * hd_dense, 0.05));
+            }
+            if is_moe {
+                add_bf16(&mut blobs, format!("layers.{l}.shortcut_moe_reader.read_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.shortcut_moe_pre_norm.weight"), vec![dim], vec![1.0; dim]);
+                add_bf16(&mut blobs, format!("layers.{l}.gate.weight"), vec![ne, dim], rvec(ne * dim, 0.1));
+                blobs.push((format!("layers.{l}.router_biases"), "F32", vec![ne], f32_bytes(&rvec(ne, 0.1))));
+                add_bf16(&mut blobs, format!("layers.{l}.routed_expert_norm.weight"), vec![lat], vec![1.0; lat]);
+                add_bf16(&mut blobs, format!("layers.{l}.routed_expert_down_proj.weight"), vec![lat, dim], rvec(lat * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.routed_expert_up_proj.weight"), vec![dim, lat], rvec(dim * lat, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.shared_experts.w1.weight"), vec![exp_hd, dim], rvec(exp_hd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.shared_experts.w2.weight"), vec![dim, exp_hd], rvec(dim * exp_hd, 0.05));
+                for e in 0..ne {
+                    for (wn, rows, cols) in [("w1", exp_hd, lat), ("w2", lat, exp_hd)] {
+                        let packed = mxfp4::quantize(&rvec(rows * cols, 0.08), rows, cols);
+                        let (codes, scales) = mxfp4::planes(&packed, rows, cols);
+                        blobs.push((format!("layers.{l}.experts.{e}.{wn}.weight"), "U8", vec![rows, cols / 2], codes.to_vec()));
+                        blobs.push((format!("layers.{l}.experts.{e}.{wn}.weight_scale"), "U8", vec![rows, cols / 32], scales.to_vec()));
+                    }
+                }
+            }
+        }
+
+        // Write valid single-shard safetensors
+        let mut data_buf = Vec::new();
+        let mut hdr = serde_json::Map::new();
+        for (name, dtype, shape, bytes) in blobs {
+            let start = data_buf.len();
+            data_buf.extend_from_slice(&bytes);
+            let end = data_buf.len();
+            hdr.insert(name, serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}));
+        }
+        let mut hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+        while hdr_bytes.len() % 8 != 0 { hdr_bytes.push(b' '); }
+        let mut st_file = Vec::with_capacity(8 + hdr_bytes.len() + data_buf.len());
+        st_file.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        st_file.extend_from_slice(&hdr_bytes);
+        st_file.extend_from_slice(&data_buf);
+        std::fs::write(dir.join("consolidated-00001-of-00001.safetensors"), &st_file).unwrap();
+
+        assert!(detect_dir(&dir));
+        let _env = crate::convert::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::convert::set_tensor_quant_overrides(&[]).unwrap();
+
+        let mut prev_logits: Option<Vec<f32>> = None;
+        let sample_tokens: Vec<u32> = (0..22u32).map(|i| 16 + (i * 11) % 240).collect();
+        for quant in ["q8_2f", "q4tp", "q2tp-v2"] {
+            let out_cmf = dir.join(format!("out_{quant}.cmf"));
+            convert(&dir, quant, out_cmf.to_str().unwrap()).unwrap();
+            let model = std::sync::Arc::new(cortiq_core::CmfModel::open(&out_cmf).unwrap());
+            let mut pipe = cortiq_engine::Pipeline::from_model(&model, cortiq_engine::SamplerConfig::default()).unwrap();
+            let logits = pipe.prefill_next_logits(&[3, 17, 25, 42, 70, 99], None);
+            assert_eq!(logits.len(), vocab);
+            assert!(logits.iter().all(|v| v.is_finite()), "{quant}: non-finite logits");
+
+            if matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda" | "wgpu"))
+                && cortiq_engine::gpu::enabled()
+            {
+                let (g, layers, cfg, _) = cortiq_engine::nemochonk::load(&model, model.arch()).unwrap();
+                let mut st_cpu = cortiq_engine::nemochonk::State::new(&layers, &cfg);
+                let mut cpu_tok = Vec::new();
+                for (p, &tid) in sample_tokens.iter().enumerate() {
+                    cortiq_engine::nemochonk::forward_token_cpu(
+                        &g, &layers, &cfg, &mut st_cpu, tid, p, None, &mut cpu_tok, p + 1 == sample_tokens.len(),
+                    );
+                }
+                let st_gpu = cortiq_engine::nemochonk::State::new(&layers, &cfg);
+                let mut gpu_tok = Vec::new();
+                for (p, &tid) in sample_tokens.iter().enumerate() {
+                    let ok = cortiq_engine::gpu::nemochonk_forward(
+                        &g,
+                        &layers,
+                        &cfg,
+                        st_gpu.sequence_id,
+                        &[tid],
+                        p,
+                        p + 1 == sample_tokens.len(),
+                        &mut gpu_tok,
+                    );
+                    assert!(ok, "{quant}: GPU forward_token declined/failed at pos {p}");
+                }
+                let tok_diff = cpu_tok.iter().zip(&gpu_tok).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(tok_diff < 2e-3, "{quant}: GPU token vs CPU diff={tok_diff}");
+
+                let mut st_cpu_p = cortiq_engine::nemochonk::State::new(&layers, &cfg);
+                let mut cpu_p = Vec::new();
+                cortiq_engine::nemochonk::forward_prompt_cpu(&g, &layers, &cfg, &mut st_cpu_p, &sample_tokens, 0, None, &mut cpu_p);
+                let st_gpu_p = cortiq_engine::nemochonk::State::new(&layers, &cfg);
+                let mut gpu_p = Vec::new();
+                let ok_p = cortiq_engine::gpu::nemochonk_forward(
+                    &g,
+                    &layers,
+                    &cfg,
+                    st_gpu_p.sequence_id,
+                    &sample_tokens,
+                    0,
+                    true,
+                    &mut gpu_p,
+                );
+                assert!(ok_p, "{quant}: GPU forward_prompt declined/failed");
+                let p_diff = cpu_p.iter().zip(&gpu_p).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(p_diff < 2e-3, "{quant}: GPU big-prompt vs CPU diff={p_diff}");
+                eprintln!("[GPU PASS] {quant}: tok_diff={tok_diff:.6}, prompt_diff={p_diff:.6}");
+            }
+
+            if let Some(ref base) = prev_logits {
+                let dot: f64 = logits.iter().zip(base).map(|(&a, &b)| a as f64 * b as f64).sum();
+                let na = logits.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+                let nb = base.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+                let cos = dot / (na * nb).max(1e-12);
+                assert!(cos > 0.90, "{quant}: cosine similarity vs q8_2f too low: {cos}");
+            } else {
+                prev_logits = Some(logits);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
