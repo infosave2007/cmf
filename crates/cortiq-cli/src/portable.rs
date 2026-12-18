@@ -3,9 +3,9 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cortiq_core::CmfModel;
 use cortiq_engine::{
-    Pipeline, SamplerConfig,
+    Pipeline, SamplerConfig, field,
     portable::{Card, KEY, Memory, Tool},
-    router, tools,
+    portable_roles, router, tools,
 };
 use serde_json::{Value, json};
 use std::{
@@ -50,7 +50,47 @@ pub(crate) enum Action {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Print the registered question aliases and client function schemas.
+
+    /// Add pinned R61/R95 heads and projection center to an existing ONE.
+    InstallField {
+        model: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Recompute a local table action; store its method only on exact approval.
+    Learn {
+        model: PathBuf,
+        /// Inline JSON with project, topic, a/b column names and ru/en glossaries.
+        #[arg(long)]
+        schema: String,
+        #[arg(short, long)]
+        prompt: String,
+        /// Inline three-column CSV, never a path.
+        #[arg(long)]
+        table: String,
+        /// Explicit confirmation of the observed op:role:answer, e.g. max:b:9.
+        #[arg(long)]
+        confirm: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Remove one method from the new active header. Not secure erasure of ancestry.
+    Revoke {
+        model: PathBuf,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        topic: String,
+        #[arg(long)]
+        op: String,
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print the registered question aliases, methods and client function schemas.
     List { model: PathBuf },
 }
 
@@ -80,17 +120,24 @@ fn checked(path: &Path) -> Result<CmfModel> {
 pub(crate) fn edit(action: Action) -> Result<()> {
     let (path, out) = match &action {
         Action::List { model } => {
-            let memory = load(&checked(model)?)?;
+            let model = checked(model)?;
+            let memory = load(&model)?;
+            let methods = field::Book::read(
+                &model.header.provenance.as_ref().context("no provenance")?[KEY],
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "keys":memory.cards.iter().map(|c| &c.keys).collect::<Vec<_>>(),
+                    "methods":methods,"keys":memory.cards.iter().map(|c| &c.keys).collect::<Vec<_>>(),
                     "tools":memory.tools.iter().map(Tool::schema).collect::<Vec<_>>()
                 }))?
             );
             return Ok(());
         }
         Action::Pack { model, out, .. }
+        | Action::InstallField { model, out, .. }
+        | Action::Learn { model, out, .. }
+        | Action::Revoke { model, out, .. }
         | Action::Remember { model, out, .. }
         | Action::Tool { model, out, .. } => (model, out),
     };
@@ -102,10 +149,11 @@ pub(crate) fn edit(action: Action) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(out.parent().unwrap_or_else(|| Path::new(".")))?;
     std::io::copy(&mut File::open(path)?, temp.as_file_mut())?;
     temp.as_file().sync_all()?;
-    let model = checked(temp.path())?;
+    let model = Arc::new(checked(temp.path())?);
     let prov = model.header.provenance.as_ref();
     ensure!(prov.is_none_or(Value::is_object), "incompatible provenance");
     let mut bundle = prov.and_then(|p| p.get(KEY)).cloned().unwrap_or(json!({}));
+    ensure!(bundle.is_object(), "invalid portable bundle");
     let memory = match &action {
         Action::Pack { data, roles, .. } => {
             ensure!(
@@ -124,6 +172,50 @@ pub(crate) fn edit(action: Action) -> Result<()> {
                 }
             }
             serde_json::from_slice::<Memory>(&read_small(data)?)?
+        }
+
+        Action::InstallField { data, .. } => {
+            ensure!(bundle.get("field").is_none(), "field already present");
+            for key in [
+                "center.bin",
+                "contract17-0.fcd",
+                "contract18-0.fcd",
+                "contrast17.fcd",
+                "contrast18.fcd",
+            ] {
+                bundle["field"][key] = Value::String(STANDARD.encode(read_small(&data.join(key))?));
+            }
+            load(&model)?
+        }
+        Action::Learn {
+            schema,
+            prompt,
+            table,
+            confirm,
+            ..
+        } => {
+            let field = field::Field::load(&bundle)?;
+            let mut p = backbone(&model)?;
+            let schema = serde_json::from_str(schema)?;
+            let method = field
+                .topic(&mut p, &schema)?
+                .learn(&mut p, prompt, table, confirm)?;
+            let mut book = field::Book::read(&bundle)?;
+            book.add(method)?;
+            bundle["methods"] = serde_json::to_value(book)?;
+            load(&model)?
+        }
+        Action::Revoke {
+            project,
+            topic,
+            op,
+            role,
+            ..
+        } => {
+            let mut book = field::Book::read(&bundle)?;
+            book.revoke(project, topic, op, role)?;
+            bundle["methods"] = serde_json::to_value(book)?;
+            load(&model)?
         }
         Action::Remember { key, answer, .. } => {
             let mut m = load(&model)?;
@@ -151,15 +243,26 @@ pub(crate) fn edit(action: Action) -> Result<()> {
     };
     memory.validate()?;
     if let Some(roles) = bundle.get("roles") {
-        crate::portable_roles::replay(roles)?;
+        portable_roles::replay(roles)?;
     }
     bundle["memory"] = serde_json::to_value(&memory)?;
+    validate_field(&bundle)?;
+    let expected = bundle.clone();
     drop(model);
     CmfModel::update_header_append(temp.path(), |h| {
         h.provenance.get_or_insert_with(|| json!({}))[KEY] = bundle;
     })?;
     let reopened = checked(temp.path())?;
     ensure!(load(&reopened)? == memory, "memory readback failed");
+    ensure!(
+        reopened
+            .header
+            .provenance
+            .as_ref()
+            .context("no provenance")?[KEY]
+            == expected,
+        "bundle readback failed"
+    );
     drop(reopened);
     temp.persist_noclobber(out)?;
     println!(
@@ -305,10 +408,64 @@ impl<'a> Session<'a> {
     }
 }
 
-pub(crate) fn agent(path: &str, prompt: &str) -> Result<()> {
+fn validate_field(bundle: &Value) -> Result<()> {
+    if bundle.get("field").is_some() || bundle.get("methods").is_some() {
+        field::Field::load(bundle)?;
+        field::Book::read(bundle)?;
+    }
+    Ok(())
+}
+fn backbone(model: &Arc<CmfModel>) -> Result<Pipeline> {
+    Pipeline::from_model(
+        model,
+        SamplerConfig::from_provenance(model.header.provenance.as_ref()),
+    )
+    .map_err(Into::into)
+}
+
+#[derive(clap::Args)]
+pub(crate) struct FieldArgs {
+    /// Explicit local CSV (inline, id + two nonnegative integer columns).
+    #[arg(long, requires = "project")]
+    table: Option<String>,
+    /// Method scope. No fallback to generation on an unknown scope.
+    #[arg(long, requires = "table")]
+    project: Option<String>,
+    /// Pin an approved topic; omit to infer one from this project's approved methods.
+    #[arg(long, requires = "table")]
+    topic: Option<String>,
+    /// Preview only: inline schema JSON instead of an approved method.
+    #[arg(long, requires = "table", requires = "topic")]
+    preview: Option<String>,
+}
+
+pub(crate) fn agent(path: &str, prompt: &str, args: FieldArgs) -> Result<()> {
     let model = Arc::new(checked(Path::new(path))?);
     let m = load(&model)?;
-    if let Some(text) = direct(&m, prompt) {
+    if let Some(csv) = args.table {
+        let bundle = &model.header.provenance.as_ref().context("no provenance")?[KEY];
+        let field = field::Field::load(bundle)?;
+        let project = args.project.context("missing project")?;
+        let mut p = backbone(&model)?;
+        let result = if let Some(data) = args.preview {
+            let topic = args.topic.context("missing preview topic")?;
+            let schema: field::Schema = serde_json::from_str(&data)?;
+            ensure!(
+                schema.project == project && schema.topic == topic,
+                "preview scope mismatch"
+            );
+            field
+                .topic(&mut p, &schema)?
+                .preview(&mut p, prompt, &csv)?
+        } else if let Some(topic) = args.topic {
+            field::Book::read(bundle)?.recall(&field, &mut p, &project, &topic, prompt, &csv)?
+        } else {
+            field::Book::read(bundle)?
+                .index(&field, &mut p, &project)?
+                .recall(&mut p, prompt, &csv)?
+        };
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else if let Some(text) = direct(&m, prompt) {
         println!("{text}");
     } else {
         println!(
@@ -338,7 +495,12 @@ pub(crate) fn selftest(path: &str) -> Result<()> {
         .as_ref()
         .and_then(|p| p[KEY].get("roles"))
     {
-        report["roles"] = crate::portable_roles::replay(roles)?;
+        report["roles"] = portable_roles::replay(roles)?;
+    }
+    let bundle = &model.header.provenance.as_ref().context("no provenance")?[KEY];
+    validate_field(bundle)?;
+    if bundle.get("field").is_some() {
+        report["field_assets_verified"] = json!(true);
     }
     let mut ok = true;
     let mut live = vec![];

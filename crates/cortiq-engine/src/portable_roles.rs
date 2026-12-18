@@ -1,6 +1,5 @@
-//! Reproduce the R96 quantity-head diagnostic in roles/test_roles.py.
-//! This is a fixed, topic-given panel, not a text encoder or a tool router.
-//! Pin the *inputs* and the original 240 decisions independently of the CMF.
+//! Quantity and operation heads for live text inference and fixed replay.
+//! The live path never accesses examples or archived feature packets.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -10,9 +9,9 @@ const N: usize = 864;
 const ROW_BYTES: usize = 2 * N;
 const ROWS: usize = 80;
 const DECISIONS: &str = "d8cf8c50f48633268952a2b005e6a984f3b95fd353114d36b08e9a7629b78dbc";
-type Weights = [[f32; N]; 4];
+pub(crate) type Weights = Box<[[f32; N]; 10]>;
 
-fn asset(value: &Value, key: &str, len: usize, digest: &str) -> Result<Vec<u8>> {
+pub(crate) fn asset(value: &Value, key: &str, len: usize, digest: &str) -> Result<Vec<u8>> {
     let encoded = value
         .get(key)
         .and_then(Value::as_str)
@@ -50,17 +49,17 @@ fn weights(data: &[u8]) -> Result<Weights> {
     let (v, rest) = rest.split_at(8 * N);
     let (s, task) = rest.split_at(8 * 8 * 8);
 
-    // Materialise rows 6..10 of U @ (S contracted with task) @ V.
+    // Materialise all rows of U @ (S contracted with task) @ V.
     // Keep scalar f32 reduction order identical to the reference.
     let m: [f32; 64] = std::array::from_fn(|i| (0..8).map(|j| s[8 * i + j] * task[j]).sum());
-    Ok(std::array::from_fn(|row| {
+    Ok(Box::new(std::array::from_fn(|row| {
         let proj: [f32; 8] =
-            std::array::from_fn(|b| (0..8).map(|a| u[(row + 6) * 8 + a] * m[a * 8 + b]).sum());
+            std::array::from_fn(|b| (0..8).map(|a| u[row * 8 + a] * m[a * 8 + b]).sum());
         std::array::from_fn(|col| (0..8).map(|b| proj[b] * v[b * N + col]).sum())
-    }))
+    })))
 }
 
-fn logits(w: &Weights, packet: &[u8]) -> Result<[f32; 4]> {
+fn logits(w: &Weights, packet: &[u8]) -> Result<[f32; 10]> {
     ensure!(packet.len() == ROW_BYTES, "bad feature row length");
     let q: [i16; N] =
         std::array::from_fn(|i| i16::from_le_bytes([packet[2 * i], packet[2 * i + 1]]));
@@ -74,17 +73,15 @@ fn logits(w: &Weights, packet: &[u8]) -> Result<[f32; 4]> {
     }))
 }
 
-fn choose(scores: [f64; 4]) -> Option<&'static str> {
+fn winner<const K: usize>(scores: [f64; K], labels: [&'static str; K]) -> Option<&'static str> {
     let best = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut winners = ["a", "b", "mul", "other"]
-        .into_iter()
-        .zip(scores)
-        .filter(|(_, x)| *x == best);
+    let mut winners = labels.into_iter().zip(scores).filter(|(_, x)| *x == best);
     let (winner, _) = winners.next()?;
     winners.next().is_none().then_some(winner)
 }
 
-pub(crate) fn replay(value: &Value) -> Result<Value> {
+pub(crate) type Pair = [Weights; 2];
+pub(crate) fn roles(value: &Value) -> Result<Pair> {
     let w17 = weights(&asset(
         value,
         "unit17-0.fcd",
@@ -97,6 +94,49 @@ pub(crate) fn replay(value: &Value) -> Result<Value> {
         30293,
         "72da41a6181f1d77f58f85d2e8f2ac4f461c6cb23d4ccebfbf5cbe7c888ecfdf",
     )?)?;
+
+    Ok([w17, w18])
+}
+
+pub(crate) fn operations(value: &Value) -> Result<Pair> {
+    Ok([
+        weights(&asset(
+            value,
+            "contrast17.fcd",
+            30293,
+            "a22a09e19b7bc2a750ec10e199982266d343ea919bc5fba774af0bf7ad5358a5",
+        )?)?,
+        weights(&asset(
+            value,
+            "contrast18.fcd",
+            30293,
+            "8b36a92e1b180cbad7c7dce1a87887201bc02e4736f4d80baddd6dd867258f5f",
+        )?)?,
+    ])
+}
+
+pub(crate) fn votes(pair: &Pair, packet: &[u8], op: bool) -> Result<[Option<&'static str>; 3]> {
+    let a = logits(&pair[0], packet)?.map(f64::from);
+    let b = logits(&pair[1], packet)?.map(f64::from);
+    let joint = std::array::from_fn(|i| a[i] + b[i]);
+    let choose = |s: [f64; 10]| {
+        if op {
+            winner(
+                std::array::from_fn(|i| s[i]),
+                ["sum", "min", "max", "argmin", "argmax", "other"],
+            )
+        } else {
+            winner(
+                std::array::from_fn(|i| s[i + 6]),
+                ["a", "b", "mul", "other"],
+            )
+        }
+    };
+    Ok([choose(joint), choose(a), choose(b)])
+}
+
+pub fn replay(value: &Value) -> Result<Value> {
+    let heads = roles(value)?;
     let inputs = asset(
         value,
         "features.q12",
@@ -105,10 +145,7 @@ pub(crate) fn replay(value: &Value) -> Result<Value> {
     )?;
     let mut votes = Vec::with_capacity(ROWS);
     for row in inputs.chunks_exact(ROW_BYTES) {
-        let a = logits(&w17, row)?.map(f64::from);
-        let b = logits(&w18, row)?.map(f64::from);
-        let joint = std::array::from_fn(|i| a[i] + b[i]);
-        votes.push([choose(joint), choose(a), choose(b)]);
+        votes.push(self::votes(&heads, row, false)?);
     }
     let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&votes)?));
     ensure!(digest == DECISIONS, "quantity decisions diverged: {digest}");
@@ -149,12 +186,13 @@ mod tests {
 
     #[test]
     fn invalid_packet_and_ties() {
-        let w = [[0f32; N]; 4];
+        let w = Box::new([[0f32; N]; 10]);
+        let choose = |s| winner(s, ["a", "b", "mul", "other"]);
         let mut row = [0u8; ROW_BYTES];
         assert!(logits(&w, &[]).is_err());
         assert!(logits(&w, &row).is_err());
         row[..2].copy_from_slice(&4096i16.to_le_bytes());
-        assert_eq!(choose(logits(&w, &row).unwrap().map(f64::from)), None);
+        assert_eq!(logits(&w, &row).unwrap(), [0.; 10]);
         row[2..4].copy_from_slice(&i16::MIN.to_le_bytes());
         assert!(logits(&w, &row).is_err());
         assert_eq!(choose([2., 3., 4., 1.]), Some("mul"));

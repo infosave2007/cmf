@@ -56,7 +56,6 @@ mod npy;
 mod phononpack;
 mod pointer_decision;
 mod portable;
-mod portable_roles;
 mod torchpt;
 mod voxtream_cli;
 mod voxtreampack;
@@ -3278,7 +3277,7 @@ enum Commands {
     /// chosen, and its limits. Answers "is the card visible at all?"
     /// without inferring it from a missing log line.
     Gpu,
-    /// Manage exact cards in a NEW single-file CMF; no background writes.
+    /// Manage facts and confirmed methods in a NEW CMF; no background writes.
     Memory {
         #[command(subcommand)]
         cmd: portable::Action,
@@ -3290,6 +3289,8 @@ enum Commands {
         model: String,
         #[arg(short, long)]
         prompt: String,
+        #[command(flatten)]
+        field: portable::FieldArgs,
     },
     /// Verify file integrity: envelope, sections, per-tensor hashes
     Verify {
@@ -7769,7 +7770,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Memory { cmd } => portable::edit(cmd),
-        Commands::Agent { model, prompt } => portable::agent(&model, &prompt),
+        Commands::Agent { model, prompt, field } => portable::agent(&model, &prompt, field),
         Commands::Selftest { model } => portable::selftest(&model),
         Commands::Verify { model } => cmd_verify(&model).await,
         Commands::MigrateEmbryoBits { files, dry_run } => cmd_migrate_embryo_bits(&files, dry_run),

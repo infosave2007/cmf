@@ -1,5 +1,7 @@
 # A portable CMF with exact cards and a local tool loop
 
+See [ONE Field · RU / EN / 中文](FIELD.md) for the separate experimental live heads and confirmed table methods.
+
 This is a data-only, opt-in experiment, not a new tensor format. The public
 [Embryo ONE file](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf)
 is a Tools Q8 model with one additional CMF v2 header. No model-side script,
