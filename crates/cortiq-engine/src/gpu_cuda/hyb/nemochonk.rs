@@ -3198,6 +3198,7 @@ fn forward_(
     pos0: usize,
     want: bool,
     logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) -> Res<()> {
     let dim = cfg.dim;
     let mut at = 0usize;
@@ -3210,16 +3211,20 @@ fn forward_(
         let n = (ids.len() - at).min(if big { d.rows } else { NMAX });
         let last = at + n == ids.len();
         let want_last = want && last;
+        let cur_pos = pos0 + at;
 
         emb_batch.resize(n * dim, 0.0);
         for (i, &id) in ids[at..at + n].iter().enumerate() {
-            emb_row.fill(0.0);
-            if (id as usize) < g.embed.rows() {
-                g.embed.row_f32(id as usize, &mut emb_row);
+            if let Some(row) = media.and_then(|m| m.row(cur_pos + i)) {
+                emb_batch[i * dim..(i + 1) * dim].copy_from_slice(row);
+            } else {
+                emb_row.fill(0.0);
+                if (id as usize) < g.embed.rows() {
+                    g.embed.row_f32(id as usize, &mut emb_row);
+                }
+                emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
             }
-            emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
         }
-        let cur_pos = pos0 + at;
         cr_host = [cur_pos as i32, n as i32];
         unsafe {
             cu::memcpy_htod_async(d.emb.ptr, &emb_batch[..n * dim], c.stream).map_err(derr)?;
@@ -3296,6 +3301,7 @@ pub(in crate::gpu_cuda) fn forward(
     pos0: usize,
     want: bool,
     logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) -> bool {
     if ids.is_empty() || !super::super::enabled() {
         return false;
@@ -3343,7 +3349,7 @@ pub(in crate::gpu_cuda) fn forward(
         );
         return false;
     }
-    match forward_(c, d, g, layers, cfg, ids, pos0, want, logits) {
+    match forward_(c, d, g, layers, cfg, ids, pos0, want, logits, media) {
         Ok(()) => true,
         Err(e) => {
             if std::env::var("CMF_NC_DEBUG").is_ok() {

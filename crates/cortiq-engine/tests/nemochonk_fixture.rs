@@ -603,7 +603,7 @@ fn verify_case(name: &str, geom: SynthGeom, tokens: &[u32], tol: f32) {
     let (g, layers, cfg, mut st) = load(&model, model.arch()).unwrap();
     let mut tok_logits = Vec::new();
     for (p, &tid) in tokens.iter().enumerate() {
-        forward_token(&g, &layers, &cfg, &mut st, tid, p, None, &mut tok_logits, p + 1 == tokens.len());
+        forward_token(&g, &layers, &cfg, &mut st, tid, p, None, &mut tok_logits, p + 1 == tokens.len(), None);
     }
     let max_diff = tok_logits
         .iter()
@@ -622,7 +622,7 @@ fn verify_case(name: &str, geom: SynthGeom, tokens: &[u32], tol: f32) {
     // 2. Direct engine prompt vs token parity
     let mut st_p = cortiq_engine::nemochonk::State::new(&layers, &cfg);
     let mut prompt_logits = Vec::new();
-    let taken = forward_prompt(&g, &layers, &cfg, &mut st_p, tokens, 0, None, &mut prompt_logits);
+    let taken = forward_prompt(&g, &layers, &cfg, &mut st_p, tokens, 0, None, &mut prompt_logits, None);
     assert_eq!(taken, tokens.len(), "{name}: forward_prompt taken");
     let pt_diff = prompt_logits
         .iter()
@@ -795,6 +795,7 @@ fn gpu_matches_cpu_q8_2f() {
                     p,
                     true,
                     &mut gpu_tok,
+                    None,
                 );
                 assert!(ok, "{name}: GPU forward_token declined/failed at pos {p}");
                 let sd = c_step.iter().zip(&gpu_tok).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -811,6 +812,7 @@ fn gpu_matches_cpu_q8_2f() {
                     p,
                     p + 1 == tokens.len(),
                     &mut gpu_tok,
+                    None,
                 );
                 assert!(ok, "{name}: GPU forward_token declined/failed at pos {p}");
             }
@@ -833,6 +835,7 @@ fn gpu_matches_cpu_q8_2f() {
             0,
             true,
             &mut gpu_prompt,
+            None,
         );
         assert!(ok_p, "{name}: GPU forward_prompt declined/failed");
         let prompt_diff = cpu_prompt.iter().zip(&gpu_prompt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);

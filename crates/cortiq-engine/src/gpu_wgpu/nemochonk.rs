@@ -1430,6 +1430,7 @@ fn forward_(
     pos0: usize,
     want: bool,
     logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) -> Res<()> {
     let dim = cfg.dim;
     let dim4 = dim / 4;
@@ -1463,11 +1464,15 @@ fn forward_(
 
             emb_batch.resize(n * dim, 0.0);
             for (i, &id) in ids[at..at + n].iter().enumerate() {
-                emb_row.fill(0.0);
-                if (id as usize) < g.embed.rows() {
-                    g.embed.row_f32(id as usize, &mut emb_row);
+                if let Some(row) = media.and_then(|m| m.row(cur_pos + i)) {
+                    emb_batch[i * dim..(i + 1) * dim].copy_from_slice(row);
+                } else {
+                    emb_row.fill(0.0);
+                    if (id as usize) < g.embed.rows() {
+                        g.embed.row_f32(id as usize, &mut emb_row);
+                    }
+                    emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
                 }
-                emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
             }
             c.queue
                 .write_buffer(&d.a, d.pl.emb as u64 * 16, bytemuck::cast_slice(&emb_batch[..n * dim]));
@@ -1936,6 +1941,7 @@ fn forward_(
     run_res
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn forward(
     g: &Globals,
     layers: &[Layer],
@@ -1945,6 +1951,7 @@ pub fn forward(
     pos0: usize,
     want: bool,
     logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) -> bool {
     if ids.is_empty() {
         return false;
@@ -2001,7 +2008,7 @@ pub fn forward(
         );
         return false;
     }
-    match forward_(c, d, g, cfg, ids, pos0, want, logits) {
+    match forward_(c, d, g, cfg, ids, pos0, want, logits, media) {
         Ok(()) => true,
         Err(e) => {
             if std::env::var("CMF_NC_DEBUG").is_ok() {

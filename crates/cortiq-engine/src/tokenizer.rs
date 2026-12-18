@@ -1732,17 +1732,54 @@ impl Tokenizer {
         enable_thinking: Option<bool>,
         reasoning_effort: Option<&str>,
     ) -> Result<Vec<u32>, String> {
+        let text = self.render_chat_or_tekken_json(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+        )?;
+        Ok(if self.chat_template.is_some() {
+            self.with_bos(self.encode(&text))
+        } else {
+            self.encode(&text)
+        })
+    }
+
+    /// Render JSON messages (with optional tools / thinking / reasoning effort)
+    /// into template-rendered text (Jinja `chat_template`, Tekken `[INST]`, or ChatML).
+    pub fn render_chat_or_tekken_json(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<String, String> {
         if let Some(tpl) = &self.chat_template {
             return self
                 .render_template_json(tpl, messages, tools, enable_thinking, reasoning_effort)
-                .map(|text| self.with_bos(self.encode(&text)))
                 .map_err(|e| format!("{e:#}"));
         }
         if self.is_tekken() && self.token_to_id("[INST]").is_some() {
-            let text = self.render_tekken_chat_json(messages, tools, enable_thinking, reasoning_effort);
-            return Ok(self.encode(&text));
+            return Ok(self.render_tekken_chat_json(messages, tools, enable_thinking, reasoning_effort));
         }
-        Ok(self.chatml_json_fallback(messages, enable_thinking))
+        let pairs: Vec<(String, String)> = messages
+            .iter()
+            .map(|m| {
+                (
+                    m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string(),
+                    m.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        let mut out = String::new();
+        for (role, content) in &pairs {
+            out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+        }
+        out.push_str("<|im_start|>assistant\n");
+        if matches!(enable_thinking, Some(false)) {
+            out.push_str("<think>\n\n</think>\n\n");
+        }
+        Ok(out)
     }
 
     fn render_tekken_chat_json(

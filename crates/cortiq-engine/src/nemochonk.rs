@@ -913,6 +913,7 @@ fn host_token(
     pool: Option<&Pool>,
     logits: &mut Vec<f32>,
     want_logits: bool,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) {
     if position == 0 {
         state.reset(layers, cfg);
@@ -920,7 +921,9 @@ fn host_token(
     state.tokens.push(token_id);
     let dim = cfg.dim;
     let mut emb = vec![0.0f32; dim];
-    if (token_id as usize) < globals.embed.rows() {
+    if let Some(row) = media.and_then(|m| m.row(position)) {
+        emb.copy_from_slice(row);
+    } else if (token_id as usize) < globals.embed.rows() {
         globals.embed.row_f32(token_id as usize, &mut emb);
     }
     let mut streams = Vec::with_capacity(cfg.num_residuals * dim);
@@ -981,6 +984,7 @@ fn host_prompt(
     start: usize,
     pool: Option<&Pool>,
     logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) -> usize {
     if ids.is_empty() {
         return 0;
@@ -997,7 +1001,9 @@ fn host_prompt(
     let mut streams = vec![0.0f32; n_tok * nr * dim];
     for (t, &tok) in ids.iter().enumerate() {
         let mut emb = vec![0.0f32; dim];
-        if (tok as usize) < globals.embed.rows() {
+        if let Some(row) = media.and_then(|m| m.row(start + t)) {
+            emb.copy_from_slice(row);
+        } else if (tok as usize) < globals.embed.rows() {
             globals.embed.row_f32(tok as usize, &mut emb);
         }
         for s in 0..nr {
@@ -1330,6 +1336,7 @@ fn host_prompt(
     n_tok
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn forward_token_cpu(
     globals: &Globals,
     layers: &[Layer],
@@ -1341,9 +1348,10 @@ pub fn forward_token_cpu(
     logits: &mut Vec<f32>,
     want_logits: bool,
 ) {
-    host_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits);
+    host_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn forward_prompt_cpu(
     globals: &Globals,
     layers: &[Layer],
@@ -1357,9 +1365,10 @@ pub fn forward_prompt_cpu(
     if ids.len() < 2 {
         return 0;
     }
-    host_prompt(globals, layers, cfg, state, ids, start, pool, logits)
+    host_prompt(globals, layers, cfg, state, ids, start, pool, logits, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn forward_token(
     globals: &Globals,
     layers: &[Layer],
@@ -1370,6 +1379,7 @@ pub fn forward_token(
     pool: Option<&Pool>,
     logits: &mut Vec<f32>,
     want_logits: bool,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) {
     if crate::gpu::enabled()
         && crate::gpu::nemochonk_forward(
@@ -1381,6 +1391,7 @@ pub fn forward_token(
             position,
             want_logits,
             logits,
+            media,
         )
     {
         if position == 0 {
@@ -1390,9 +1401,10 @@ pub fn forward_token(
         state.tokens.push(token_id);
         return;
     }
-    host_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits);
+    host_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits, media);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn forward_prompt(
     globals: &Globals,
     layers: &[Layer],
@@ -1402,6 +1414,7 @@ pub fn forward_prompt(
     start: usize,
     pool: Option<&Pool>,
     logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) -> usize {
     if ids.len() < 2 {
         return 0;
@@ -1416,6 +1429,7 @@ pub fn forward_prompt(
             start,
             true,
             logits,
+            media,
         )
     {
         if start == 0 {
@@ -1425,5 +1439,5 @@ pub fn forward_prompt(
         state.tokens.extend_from_slice(ids);
         return ids.len();
     }
-    host_prompt(globals, layers, cfg, state, ids, start, pool, logits)
+    host_prompt(globals, layers, cfg, state, ids, start, pool, logits, media)
 }

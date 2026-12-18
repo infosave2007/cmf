@@ -611,6 +611,7 @@ pub(crate) async fn run_generation(
     mrope: Option<Vec<[i64; 3]>>,
     // Qwen4-35B-A3B image prompt: the tower's rows of its pads and the prompt's MRoPE positions.
     q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
+    nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>,
     max_tokens: usize,
     mask: Option<TaskMask>,
     sampler_config: SamplerConfig,
@@ -644,7 +645,7 @@ pub(crate) async fn run_generation(
     // Router v2: decide on the dedicated probe pipeline, then run on the
     // chosen lane (a skill lane is a pool of pipelines loaded with the
     // skill; the backbone lane is `slots`). No slot ever switches skills.
-    let (route_text, pre_decision) = if vl_inputs.is_none() && mimo_rows.is_none() && q4_media.is_none() {
+    let (route_text, pre_decision) = if vl_inputs.is_none() && mimo_rows.is_none() && q4_media.is_none() && nc_media.is_none() {
         (route_text, pre_decision)
     } else {
         (None, None)
@@ -694,7 +695,7 @@ pub(crate) async fn run_generation(
         p.last_prefill_tokens = usize::MAX;
         let out = match remote {
             Some(rm) => {
-                if vl_inputs.is_some() || mimo_rows.is_some() || q4_media.is_some() {
+                if vl_inputs.is_some() || mimo_rows.is_some() || q4_media.is_some() || nc_media.is_some() {
                     return Err(
                         "V4.1 multimodal generation is not supported with a network-split pipeline"
                             .to_string(),
@@ -734,6 +735,10 @@ pub(crate) async fn run_generation(
                 None if q4_media.is_some() => {
                     let media = q4_media.clone().expect("checked");
                     p.generate_qwen4_media(&prompt_ids, media, max_tokens, mask.as_ref(), on_token)
+                }
+                None if nc_media.is_some() => {
+                    let media = nc_media.clone().expect("checked");
+                    p.generate_nemochonk_media(&prompt_ids, media, max_tokens, mask.as_ref(), on_token)
                 }
                 None => match mimo_rows.as_deref() {
                     Some(rows) => {
@@ -1390,6 +1395,7 @@ pub(crate) struct PreparedChat {
     pub(crate) mimo_rows: Option<Vec<f32>>,
     pub(crate) sn_mrope: Option<Vec<[i64; 3]>>,
     pub(crate) q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
+    pub(crate) nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>,
     pub(crate) max_tokens: usize,
     pub(crate) request_mask: Option<TaskMask>,
     pub(crate) sampler_config: SamplerConfig,
@@ -1560,6 +1566,7 @@ pub(crate) async fn prepare_chat(
     let mut mimo_rows = None;
     let mut sn_mrope: Option<Vec<[i64; 3]>> = None;
     let mut q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>> = None;
+    let mut nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>> = None;
     let template_thinking = if minimax_m3 { None } else { req.thinking() };
 
     let lfm3_vl_messages = if cortiq_engine::lfm3_vl::has_vision(state.runtime.model()) {
@@ -1585,6 +1592,16 @@ pub(crate) async fn prepare_chat(
     let q4_messages = if cortiq_engine::qwen4_vision::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::qwen4_vision::has_media(&messages) {
+            Ok(true) => Some(messages),
+            Ok(false) => None,
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+        }
+    } else {
+        None
+    };
+    let nc_messages = if cortiq_engine::nemochonk_vision::has_vision(state.runtime.model()) {
+        let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
+        match cortiq_engine::nemochonk_vision::has_media(&messages) {
             Ok(true) => Some(messages),
             Ok(false) => None,
             Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
@@ -1743,6 +1760,27 @@ pub(crate) async fn prepare_chat(
             }
         };
         q4_media = prepared.media;
+        (prepared.token_ids, None)
+    } else if let Some(messages) = nc_messages {
+        if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "NemoChonk images cannot use a network split or cortiq.class_tokens"));
+        }
+        let mut slot = state.slots.acquire().await;
+        let tools = req.effective_tools().map(|t| t.to_vec());
+        let thinking = template_thinking;
+        let prepared = tokio::task::spawn_blocking(move || {
+            cortiq_engine::gpu::set_current_device(slot.device);
+            cortiq_engine::nemochonk_vision::prepare_for_pipeline(&mut slot.pipe, &messages, tools.as_deref(), thinking, None)
+        }).await;
+        let prepared = match prepared {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+            Err(e) => {
+                tracing::error!("NemoChonk image preparation failed: {e}");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "NemoChonk image preparation failed"));
+            }
+        };
+        nc_media = prepared.media;
         (prepared.token_ids, None)
     } else if let Some(messages) = ov2_messages {
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
@@ -1989,6 +2027,7 @@ pub(crate) async fn prepare_chat(
         mimo_rows,
         sn_mrope,
         q4_media,
+        nc_media,
         max_tokens,
         request_mask,
         sampler_config,
@@ -2080,6 +2119,7 @@ async fn chat_completions(
         mimo_rows,
         sn_mrope,
         q4_media,
+        nc_media,
         max_tokens,
         request_mask,
         sampler_config,
@@ -2308,6 +2348,7 @@ async fn chat_completions(
                 mimo_rows,
                 sn_mrope,
                 q4_media,
+                nc_media,
                 max_tokens,
                 request_mask,
                 sampler_config,
@@ -2487,6 +2528,7 @@ async fn chat_completions(
             mimo_rows: None,
             sn_mrope: None,
             q4_media: None,
+            nc_media: None,
             max_tokens,
             request_mask: None,
             sampler_config: sampler_config.clone(),
@@ -2514,6 +2556,7 @@ async fn chat_completions(
             mimo_rows,
             sn_mrope,
             q4_media,
+            nc_media,
             max_tokens,
             request_mask,
             sampler_config,
@@ -3128,6 +3171,7 @@ async fn completions(
         None,
         None,
         None,
+        None,
         max_new,
         request_mask.clone(),
         sampler_config.clone(),
@@ -3163,6 +3207,7 @@ async fn completions(
             let (r, ms, _, t) = match run_generation(
                 state.clone(),
                 ids,
+                None,
                 None,
                 None,
                 None,

@@ -938,6 +938,367 @@ pub fn convert(dir: &Path, quant: &str, output: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn hf_token() -> Option<String> {
+    if let Some(t) = crate::convert::hf_token_from_env() {
+        return Some(t);
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    let tok = std::fs::read_to_string(home.join(".cache/huggingface/token")).ok()?;
+    let trimmed = tok.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn http_get_range(
+    agent: &ureq::Agent,
+    url: &str,
+    token: Option<&str>,
+    start: u64,
+    end: u64,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let range_hdr = format!("bytes={}-{}", start, end - 1);
+    for attempt in 0..5u32 {
+        let mut req = agent.get(url).set("Range", &range_hdr);
+        if let Some(tok) = token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        match req.call() {
+            Ok(resp) => {
+                let mut buf = Vec::with_capacity((end - start) as usize);
+                resp.into_reader().read_to_end(&mut buf)?;
+                anyhow::ensure!(
+                    buf.len() as u64 == end - start,
+                    "short range read {start}..{end}: got {} bytes",
+                    buf.len()
+                );
+                return Ok(buf);
+            }
+            Err(e) if attempt < 4 => {
+                eprintln!("  range {start}..{end} retry {}: {e}", attempt + 1);
+                std::thread::sleep(std::time::Duration::from_millis(500 * (1u64 << attempt)));
+            }
+            Err(e) => return Err(anyhow::anyhow!("HTTP range {start}..{end} {url}: {e}")),
+        }
+    }
+    unreachable!()
+}
+
+fn is_vision_source(name: &str) -> bool {
+    name.starts_with("vision_encoder.")
+        || name.starts_with("patch_merger.")
+        || name.starts_with("pre_mm_projector_norm.")
+        || name.starts_with("vision_language_adapter.")
+}
+
+fn map_vision_tensor_name(src_name: &str) -> Option<(String, bool)> {
+    // Returns `(canonical_dst_name, keep_f32)`.
+    if src_name == "vision_encoder.patch_conv.weight" {
+        return Some(("vis.patch_conv.weight".into(), false));
+    }
+    if src_name == "vision_encoder.ln_pre.weight" {
+        return Some(("vis.ln_pre.weight".into(), true));
+    }
+    if src_name == "pre_mm_projector_norm.weight" {
+        return Some(("vis.pre_mm_projector_norm.weight".into(), true));
+    }
+    if src_name == "patch_merger.merging_layer.weight" {
+        return Some(("vis.patch_merger.merging_layer.weight".into(), false));
+    }
+    if let Some(rest) = src_name.strip_prefix("vision_encoder.transformer.layers.") {
+        let keep_f32 = rest.ends_with(".attention_norm.weight") || rest.ends_with(".ffn_norm.weight");
+        return Some((format!("vis.layers.{rest}"), keep_f32));
+    }
+    if let Some(rest) = src_name.strip_prefix("vision_language_adapter.") {
+        return Some((format!("vis.adapter.{rest}"), false));
+    }
+    None
+}
+
+struct VisionSpan<'a> {
+    name: &'a str,
+    dtype: String,
+    shape: Vec<usize>,
+    off0: u64,
+    off1: u64,
+}
+
+fn fetch_vision_shard_range(
+    repo: &str,
+    shard: &str,
+    wanted: &[&str],
+) -> anyhow::Result<Vec<(String, String, Vec<usize>, Vec<u8>)>> {
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{shard}");
+    let tok = hf_token();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(30))
+        .timeout_read(std::time::Duration::from_secs(180))
+        .build();
+    let hdr_len_bytes = http_get_range(&agent, &url, tok.as_deref(), 0, 8)?;
+    let hdr_len = u64::from_le_bytes(hdr_len_bytes[..8].try_into()?);
+    anyhow::ensure!(
+        hdr_len > 0 && hdr_len < 128 * 1024 * 1024,
+        "unexpected safetensors header len {hdr_len} in {shard}"
+    );
+    let hdr_raw = http_get_range(&agent, &url, tok.as_deref(), 8, 8 + hdr_len)?;
+    let hdr: serde_json::Value = serde_json::from_slice(&hdr_raw)?;
+    let obj = hdr
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("invalid safetensors header object in {shard}"))?;
+    let base = 8 + hdr_len;
+    let wanted_set: HashSet<&str> = wanted.iter().copied().collect();
+    let mut spans: Vec<VisionSpan<'_>> = Vec::with_capacity(wanted.len());
+    for (name, val) in obj {
+        if !wanted_set.contains(name.as_str()) {
+            continue;
+        }
+        let dtype = val
+            .get("dtype")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing dtype for {name}"))?
+            .to_string();
+        let shape: Vec<usize> = val
+            .get("shape")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow::anyhow!("missing shape for {name}"))?
+            .iter()
+            .filter_map(|x| x.as_u64().map(|u| u as usize))
+            .collect();
+        let offs = val
+            .get("data_offsets")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow::anyhow!("missing data_offsets for {name}"))?;
+        let off0 = offs.first().and_then(|v| v.as_u64()).unwrap_or(0) + base;
+        let off1 = offs.get(1).and_then(|v| v.as_u64()).unwrap_or(0) + base;
+        spans.push(VisionSpan { name: name.as_str(), dtype, shape, off0, off1 });
+    }
+    anyhow::ensure!(
+        spans.len() == wanted_set.len(),
+        "{shard}: expected {} vision tensors, header had {}",
+        wanted_set.len(),
+        spans.len()
+    );
+    spans.sort_by_key(|s| s.off0);
+
+    // Coalesce nearby/adjacent byte ranges into <= 64 MiB HTTP range requests.
+    const MAX_GAP: u64 = 1024 * 1024;
+    const MAX_CHUNK: u64 = 64 * 1024 * 1024;
+    let mut groups: Vec<(u64, u64, Vec<usize>)> = Vec::new();
+    for (idx, sp) in spans.iter().enumerate() {
+        if let Some(last) = groups.last_mut() {
+            let new_end = last.1.max(sp.off1);
+            if sp.off0 <= last.1 + MAX_GAP && new_end - last.0 <= MAX_CHUNK {
+                last.1 = new_end;
+                last.2.push(idx);
+                continue;
+            }
+        }
+        groups.push((sp.off0, sp.off1, vec![idx]));
+    }
+    let total_bytes: u64 = groups.iter().map(|g| g.1 - g.0).sum();
+    eprintln!(
+        "  streaming {} vision tensors from {repo}/{shard} ({:.2} GB in {} range requests)...",
+        spans.len(),
+        total_bytes as f64 / 1e9,
+        groups.len()
+    );
+    let mut fetched = 0u64;
+    let mut out = Vec::with_capacity(spans.len());
+    for (gi, (g0, g1, idxs)) in groups.iter().enumerate() {
+        let buf = http_get_range(&agent, &url, tok.as_deref(), *g0, *g1)?;
+        fetched += buf.len() as u64;
+        if gi % 8 == 0 || gi + 1 == groups.len() {
+            eprintln!("  vision fetch: {:.2}/{:.2} GB", fetched as f64 / 1e9, total_bytes as f64 / 1e9);
+        }
+        for &idx in idxs {
+            let sp = &spans[idx];
+            let rel0 = (sp.off0 - g0) as usize;
+            let rel1 = (sp.off1 - g0) as usize;
+            out.push((sp.name.to_string(), sp.dtype.clone(), sp.shape.clone(), buf[rel0..rel1].to_vec()));
+        }
+    }
+    Ok(out)
+}
+
+/// Write the Mistral 5 / NemoChonk Pixtral vision sidecar (`.vision.cmf`) from a checkpoint directory.
+/// If source safetensors shards are absent locally and `CMF_NC_HF_REPO` is set, only the vision byte
+/// spans are fetched via HTTP Range requests (~3.4 GB instead of full shards).
+pub fn write_vision_sidecar(dir: &Path, output: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let t0 = std::time::Instant::now();
+    let params_bytes = std::fs::read(dir.join("params.json"))
+        .map_err(|e| anyhow::anyhow!("{}: params.json: {e}", dir.display()))?;
+    let params: serde_json::Value = serde_json::from_slice(&params_bytes)?;
+    let vis = params
+        .get("vision_encoder")
+        .ok_or_else(|| anyhow::anyhow!("mistral_large5: params.json missing vision_encoder"))?;
+    let text_dim = params
+        .get("dim")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("mistral_large5: params.json missing dim"))? as usize;
+    let norm_eps = params.get("norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-5);
+
+    let idx_path = dir.join("consolidated.safetensors.index.json");
+    let mut shard_tensors: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    let single = dir.join("consolidated-00001-of-00001.safetensors");
+    if idx_path.exists() {
+        let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(&idx_path)?)?;
+        let wm = idx
+            .get("weight_map")
+            .and_then(|m| m.as_object())
+            .ok_or_else(|| anyhow::anyhow!("consolidated.safetensors.index.json missing weight_map"))?;
+        for (name, file) in wm {
+            if is_vision_source(name) {
+                let f = file
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-string shard name for {name}"))?;
+                shard_tensors.entry(f.to_string()).or_default().push(name.clone());
+            }
+        }
+    } else if single.exists() {
+        let st = open_safetensors(&single)?;
+        let names: Vec<String> = st
+            .tensors
+            .iter()
+            .filter(|m| is_vision_source(&m.name))
+            .map(|m| m.name.clone())
+            .collect();
+        shard_tensors.insert("consolidated-00001-of-00001.safetensors".into(), names);
+    } else {
+        anyhow::bail!("mistral_large5 vision: neither index nor single shard in {}", dir.display());
+    }
+    anyhow::ensure!(
+        !shard_tensors.is_empty(),
+        "mistral_large5 vision: no vision tensors found in {}",
+        dir.display()
+    );
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = output.with_file_name(format!(
+        "{}.part",
+        output.file_name().and_then(|s| s.to_str()).unwrap_or("vision.cmf")
+    ));
+    let n_vis_est: usize = shard_tensors.values().map(Vec::len).sum::<usize>() + 4;
+    let gap = CmfStreamWriter::head_reserve_for(n_vis_est, 64);
+    let mut writer = CmfStreamWriter::new(&tmp, gap).map_err(|e| anyhow::anyhow!("create {}: {e}", tmp.display()))?;
+    let mut entries: Vec<(String, TensorDtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    let repo_opt = std::env::var("CMF_NC_HF_REPO").ok().filter(|s| !s.trim().is_empty());
+
+    for (shard, names) in &shard_tensors {
+        let local = dir.join(shard);
+        if local.exists() {
+            let st = open_safetensors(&local)?;
+            for name in names {
+                let meta = st
+                    .tensors
+                    .iter()
+                    .find(|t| t.name == *name)
+                    .ok_or_else(|| anyhow::anyhow!("{shard}: missing {name}"))?;
+                let (dst_name, keep_f32) = map_vision_tensor_name(name)
+                    .ok_or_else(|| anyhow::anyhow!("unrecognized vision tensor {name}"))?;
+                let vals = to_f32(&meta.dtype, st.bytes(meta))?;
+                anyhow::ensure!(vals.iter().all(|v| v.is_finite()), "vision tensor {name} has non-finite values");
+                let (dt, bytes) = if keep_f32 {
+                    (TensorDtype::F32, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+                } else {
+                    (TensorDtype::F16, crate::convert::encode_f16(&vals))
+                };
+                entries.push((dst_name, dt, meta.shape.clone(), bytes));
+            }
+        } else if let Some(ref repo) = repo_opt {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let raw_list = fetch_vision_shard_range(repo, shard, &refs)?;
+            for (name, dtype, shape, raw) in raw_list {
+                let (dst_name, keep_f32) = map_vision_tensor_name(&name)
+                    .ok_or_else(|| anyhow::anyhow!("unrecognized vision tensor {name}"))?;
+                let vals = to_f32(&dtype, &raw)?;
+                anyhow::ensure!(vals.iter().all(|v| v.is_finite()), "vision tensor {name} has non-finite values");
+                let (dt, bytes) = if keep_f32 {
+                    (TensorDtype::F32, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+                } else {
+                    (TensorDtype::F16, crate::convert::encode_f16(&vals))
+                };
+                entries.push((dst_name, dt, shape, bytes));
+            }
+        } else {
+            anyhow::bail!("mistral_large5 vision: shard {shard} missing and CMF_NC_HF_REPO not set");
+        }
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let n_vis = entries.len();
+    for (name, dt, shape, bytes) in entries {
+        writer.push(&name, dt, &shape, &bytes).map_err(|e| anyhow::anyhow!("write {name}: {e}"))?;
+    }
+
+    let mut cfg_val = vis.clone();
+    if let Some(obj) = cfg_val.as_object_mut() {
+        obj.insert("text_dim".into(), serde_json::json!(text_dim));
+        obj.insert("norm_eps".into(), serde_json::json!(norm_eps));
+        obj.entry("image_mean").or_insert_with(|| serde_json::json!([0.48145466, 0.4578275, 0.40821073]));
+        obj.entry("image_std").or_insert_with(|| serde_json::json!([0.26862954, 0.26130258, 0.27577711]));
+        obj.entry("rescale_factor").or_insert_with(|| serde_json::json!(1.0 / 255.0));
+    }
+    let cfg_bytes = serde_json::to_vec(&cfg_val)?;
+    writer
+        .push("vis.config_json", TensorDtype::U8, &[cfg_bytes.len()], &cfg_bytes)
+        .map_err(|e| anyhow::anyhow!("write vis.config_json: {e}"))?;
+
+    let arch: ModelArch = serde_json::from_value(serde_json::json!({
+        "arch_name": ARCH_NAME,
+        "hidden_size": vis.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(2048),
+        "intermediate_size": vis.get("intermediate_size").and_then(|v| v.as_u64()).unwrap_or(6144),
+        "num_layers": vis.get("num_hidden_layers").and_then(|v| v.as_u64()).unwrap_or(30),
+        "num_attention_heads": vis.get("num_attention_heads").and_then(|v| v.as_u64()).unwrap_or(16),
+        "num_kv_heads": vis.get("num_attention_heads").and_then(|v| v.as_u64()).unwrap_or(16),
+        "head_dim": vis.get("hidden_size").and_then(|v| v.as_u64()).unwrap_or(2048)
+            / vis.get("num_attention_heads").and_then(|v| v.as_u64()).unwrap_or(16).max(1),
+        "vocab_size": params.get("vocab_size").and_then(|v| v.as_u64()).unwrap_or(262144),
+        "layer_types": Vec::<String>::new(),
+        "rms_norm_eps": norm_eps,
+        "rope_theta": vis.get("rope_theta").and_then(|v| v.as_f64()).unwrap_or(10000.0),
+        "tie_word_embeddings": false,
+        "max_position_embeddings": params.get("max_position_embeddings").and_then(|v| v.as_u64()).unwrap_or(131072),
+    }))?;
+    let source_shards: Vec<String> = shard_tensors.keys().cloned().collect();
+    let provenance = serde_json::json!({
+        "kind": "nemochonk_vision_sidecar",
+        "source": repo_opt.unwrap_or_else(|| dir.display().to_string()),
+        "source_files": source_shards,
+        "nemochonk_vision": cfg_val,
+        "converter": format!("cortiq {}", env!("CARGO_PKG_VERSION")),
+    });
+    let header = CmfHeader {
+        format: "cmf".into(),
+        version: cortiq_core::CMF_VERSION,
+        arch,
+        quant_type: QuantType::F16,
+        provenance: Some(provenance),
+        tokenizer_config: None,
+        section_hashes: None,
+        skills: Vec::new(),
+        shard: None,
+        calibration: None,
+        routing: None,
+        genome: None,
+        lineage: Vec::new(),
+        router: None,
+        segments: Vec::new(),
+    };
+    writer.finish(&header, None, None).map_err(|e| anyhow::anyhow!("finish {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, output)?;
+    let size = std::fs::metadata(output)?.len();
+    eprintln!(
+        "{}: {n_vis} vision tensors + config, {:.2} GB (F16) in {:.1}s",
+        output.display(),
+        size as f64 / 1e9,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(output.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,6 +1550,7 @@ mod tests {
                         p,
                         p + 1 == sample_tokens.len(),
                         &mut gpu_tok,
+                        None,
                     );
                     assert!(ok, "{quant}: GPU forward_token declined/failed at pos {p}");
                 }
@@ -1209,6 +1571,7 @@ mod tests {
                     0,
                     true,
                     &mut gpu_p,
+                    None,
                 );
                 assert!(ok_p, "{quant}: GPU forward_prompt declined/failed");
                 let p_diff = cpu_p.iter().zip(&gpu_p).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -1226,6 +1589,263 @@ mod tests {
                 prev_logits = Some(logits);
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_vision_sidecar_and_run_pipeline() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("cmf_nc_vis_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (dim, hd_dense, vocab, nr) = (64usize, 128usize, 280usize, 3usize);
+        let (qkh, vh, qk_hd, v_hd, nh, conv_k) = (4usize, 4usize, 32usize, 16usize, 3usize, 4usize);
+        let (mqa_h, mqa_kvh, mqa_hd, ix_nh, ix_hd) = (4usize, 1usize, 32usize, 2usize, 32usize);
+        let (ne, lat, exp_hd) = (4usize, 32usize, 64usize);
+        // Tiny Pixtral ViT: 1 layer, hidden=32, 2 heads (hd=16), inter=64, patch_size=14, merge=2
+        let (vhid, vheads, vinter, vpatch, vmerge) = (32usize, 2usize, 64usize, 14usize, 2usize);
+
+        let params = serde_json::json!({
+            "dim": dim, "n_layers": 5, "head_dim": mqa_hd, "hidden_dim": hd_dense,
+            "n_heads": mqa_h, "n_kv_heads": mqa_kvh, "rope_theta": 10000.0,
+            "norm_eps": 1e-5, "vocab_size": vocab, "tied_embeddings": false,
+            "max_position_embeddings": 1024,
+            "dsa": {"topk": 4, "n_heads": ix_nh, "head_dim": ix_hd, "norm_eps": 1e-6, "sharing": "off,off,full,off,off"},
+            "moe": {"num_experts": ne, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": exp_hd, "num_shared_experts": 1, "expert_latent_dim": lat, "router_bias_space": "score"},
+            "hybrid_layer_pattern": "M-*EM",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "gdp": {"n_qk_heads": qkh, "n_v_heads": vh, "qk_head_dim": qk_hd, "v_head_dim": v_hd, "conv_kernel_size": conv_k, "decay": {"activation": "softplus", "lower_bound": null}, "num_householder": nh},
+            "residual": {"wide_residual": {"num_residuals": nr, "retention": {"max_forget": 0.1}}},
+            "vision_encoder": {
+                "image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13,
+                "intermediate_size": vinter, "num_hidden_layers": 1, "num_attention_heads": vheads,
+                "mm_projector_id": "patch_merge", "spatial_merge_size": vmerge,
+                "hidden_size": vhid, "num_channels": 3, "image_size": 280, "max_image_size": 280,
+                "patch_size": vpatch, "rope_theta": 10000.0,
+                "add_pre_mm_projector_layer_norm": true, "adapter_bias": false,
+                "projector_gelu_tanh_approximate": true
+            }
+        });
+        std::fs::write(dir.join("params.json"), serde_json::to_vec(&params).unwrap()).unwrap();
+
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let tekken = serde_json::json!({
+            "config": {"pattern": "\\S+|\\s+", "num_vocab_tokens": vocab, "default_num_special_tokens": 16, "version": "v15"},
+            "vocab": (0..vocab - 16).map(|r| serde_json::json!({"rank": r, "token_bytes": b64(&[(r & 0xFF) as u8])})).collect::<Vec<_>>(),
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>", "is_control": true},
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 3, "token_str": "[INST]", "is_control": true},
+                {"rank": 4, "token_str": "[/INST]", "is_control": true},
+                {"rank": 10, "token_str": "[IMG]", "is_control": true},
+                {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+                {"rank": 13, "token_str": "[IMG_END]", "is_control": true}
+            ]
+        });
+        std::fs::write(dir.join("tekken.json"), serde_json::to_vec(&tekken).unwrap()).unwrap();
+
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rvec = |n: usize, sc: f32| -> Vec<f32> {
+            (0..n).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0) * sc
+            }).collect()
+        };
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let mut blobs: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+        let add_bf16 = |blobs: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>, n: String, sh: Vec<usize>, v: Vec<f32>| {
+            blobs.push((n, "BF16", sh, bf16_bytes(&v)));
+        };
+        add_bf16(&mut blobs, "tok_embeddings.weight".into(), vec![vocab, dim], rvec(vocab * dim, 0.2));
+        add_bf16(&mut blobs, "output.weight".into(), vec![vocab, dim], rvec(vocab * dim, 0.05));
+        add_bf16(&mut blobs, "norm.weight".into(), vec![dim], vec![1.0; dim]);
+        add_bf16(&mut blobs, "wide_residual_readout.read_logit".into(), vec![nr], rvec(nr, 0.2));
+        for (l, is_gdp, is_dense, is_moe) in [(0usize, true, false, false), (1, false, true, false), (2, false, false, true), (4, true, false, false)] {
+            if is_gdp || l == 2 {
+                add_bf16(&mut blobs, format!("layers.{l}.attention_connection.reader.read_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.attention_connection.writer.write_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.attention_connection.writer.discount.retention_logit"), vec![nr], rvec(nr, 0.5));
+                add_bf16(&mut blobs, format!("layers.{l}.attention_norm.weight"), vec![dim], vec![1.0; dim]);
+            }
+            if is_gdp {
+                let (qd, kd, vd, od) = (qkh * qk_hd, qkh * nh * qk_hd, vh * nh * v_hd, vh * v_hd);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wq.weight"), vec![qd, dim], rvec(qd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wk.weight"), vec![kd, dim], rvec(kd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wv.weight"), vec![vd, dim], rvec(vd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wo.weight"), vec![dim, od], rvec(dim * od, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wo_gate.weight"), vec![od, dim], rvec(od * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.w_decay.weight"), vec![vh, dim], rvec(vh * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.w_beta.weight"), vec![vh * nh, dim], rvec(vh * nh * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.q_conv1d.weight"), vec![qd, conv_k], rvec(qd * conv_k, 0.1));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.k_conv1d.weight"), vec![kd, conv_k], rvec(kd * conv_k, 0.1));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.v_conv1d.weight"), vec![vd, conv_k], rvec(vd * conv_k, 0.1));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.o_norm.weight"), vec![od], vec![1.0; od]);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.decay.A_log"), vec![vh], rvec(vh, 0.2));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.decay.dt_bias"), vec![vh], rvec(vh, 0.2));
+            } else if l == 2 {
+                let (qd, kvd, iqd) = (mqa_h * mqa_hd, mqa_kvh * mqa_hd, ix_nh * ix_hd);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wq.weight"), vec![qd, dim], rvec(qd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wk.weight"), vec![kvd, dim], rvec(kvd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wv.weight"), vec![kvd, dim], rvec(kvd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.wo.weight"), vec![dim, qd], rvec(dim * qd, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.wq_b.weight"), vec![iqd, dim], rvec(iqd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.wk.weight"), vec![ix_hd, dim], rvec(ix_hd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.weights_proj.weight"), vec![ix_nh, dim], rvec(ix_nh * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.q_input_norm.weight"), vec![dim], vec![1.0; dim]);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.q_input_norm.bias"), vec![dim], vec![0.0; dim]);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.k_norm.weight"), vec![ix_hd], vec![1.0; ix_hd]);
+                add_bf16(&mut blobs, format!("layers.{l}.attention.indexer.k_norm.bias"), vec![ix_hd], vec![0.0; ix_hd]);
+            }
+            if is_dense || is_moe {
+                add_bf16(&mut blobs, format!("layers.{l}.ffn_connection.reader.read_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.ffn_connection.writer.write_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.ffn_connection.writer.discount.retention_logit"), vec![nr], rvec(nr, 0.5));
+                add_bf16(&mut blobs, format!("layers.{l}.ffn_norm.weight"), vec![dim], vec![1.0; dim]);
+            }
+            if is_dense {
+                add_bf16(&mut blobs, format!("layers.{l}.ffn.ffn.w1.weight"), vec![hd_dense, dim], rvec(hd_dense * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.ffn.ffn.w2.weight"), vec![dim, hd_dense], rvec(dim * hd_dense, 0.05));
+            }
+            if is_moe {
+                add_bf16(&mut blobs, format!("layers.{l}.shortcut_moe_reader.read_logit"), vec![nr], rvec(nr, 0.3));
+                add_bf16(&mut blobs, format!("layers.{l}.shortcut_moe_pre_norm.weight"), vec![dim], vec![1.0; dim]);
+                add_bf16(&mut blobs, format!("layers.{l}.gate.weight"), vec![ne, dim], rvec(ne * dim, 0.1));
+                blobs.push((format!("layers.{l}.router_biases"), "F32", vec![ne], f32_bytes(&rvec(ne, 0.1))));
+                add_bf16(&mut blobs, format!("layers.{l}.routed_expert_norm.weight"), vec![lat], vec![1.0; lat]);
+                add_bf16(&mut blobs, format!("layers.{l}.routed_expert_down_proj.weight"), vec![lat, dim], rvec(lat * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.routed_expert_up_proj.weight"), vec![dim, lat], rvec(dim * lat, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.shared_experts.w1.weight"), vec![exp_hd, dim], rvec(exp_hd * dim, 0.05));
+                add_bf16(&mut blobs, format!("layers.{l}.shared_experts.w2.weight"), vec![dim, exp_hd], rvec(dim * exp_hd, 0.05));
+                for e in 0..ne {
+                    for (wn, rows, cols) in [("w1", exp_hd, lat), ("w2", lat, exp_hd)] {
+                        let packed = mxfp4::quantize(&rvec(rows * cols, 0.08), rows, cols);
+                        let (codes, scales) = mxfp4::planes(&packed, rows, cols);
+                        blobs.push((format!("layers.{l}.experts.{e}.{wn}.weight"), "U8", vec![rows, cols / 2], codes.to_vec()));
+                        blobs.push((format!("layers.{l}.experts.{e}.{wn}.weight_scale"), "U8", vec![rows, cols / 32], scales.to_vec()));
+                    }
+                }
+            }
+        }
+        // Vision encoder tensors
+        add_bf16(&mut blobs, "vision_encoder.patch_conv.weight".into(), vec![vhid, 3, vpatch, vpatch], rvec(vhid * 3 * vpatch * vpatch, 0.05));
+        add_bf16(&mut blobs, "vision_encoder.ln_pre.weight".into(), vec![vhid], vec![1.0; vhid]);
+        add_bf16(&mut blobs, "vision_encoder.transformer.layers.0.attention_norm.weight".into(), vec![vhid], vec![1.0; vhid]);
+        add_bf16(&mut blobs, "vision_encoder.transformer.layers.0.ffn_norm.weight".into(), vec![vhid], vec![1.0; vhid]);
+        for k in ["wq", "wk", "wv", "wo"] {
+            add_bf16(&mut blobs, format!("vision_encoder.transformer.layers.0.attention.{k}.weight"), vec![vhid, vhid], rvec(vhid * vhid, 0.05));
+        }
+        add_bf16(&mut blobs, "vision_encoder.transformer.layers.0.feed_forward.w1.weight".into(), vec![vinter, vhid], rvec(vinter * vhid, 0.05));
+        add_bf16(&mut blobs, "vision_encoder.transformer.layers.0.feed_forward.w2.weight".into(), vec![vhid, vinter], rvec(vhid * vinter, 0.05));
+        add_bf16(&mut blobs, "vision_encoder.transformer.layers.0.feed_forward.w3.weight".into(), vec![vinter, vhid], rvec(vinter * vhid, 0.05));
+        add_bf16(&mut blobs, "pre_mm_projector_norm.weight".into(), vec![vhid], vec![1.0; vhid]);
+        add_bf16(&mut blobs, "patch_merger.merging_layer.weight".into(), vec![vhid, vhid * vmerge * vmerge], rvec(vhid * vhid * vmerge * vmerge, 0.05));
+        add_bf16(&mut blobs, "vision_language_adapter.w_in.weight".into(), vec![dim, vhid], rvec(dim * vhid, 0.05));
+        add_bf16(&mut blobs, "vision_language_adapter.w_out.weight".into(), vec![dim, dim], rvec(dim * dim, 0.05));
+
+        let mut data_buf = Vec::new();
+        let mut hdr = serde_json::Map::new();
+        for (name, dtype, shape, bytes) in blobs {
+            let start = data_buf.len();
+            data_buf.extend_from_slice(&bytes);
+            let end = data_buf.len();
+            hdr.insert(name, serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}));
+        }
+        let mut hdr_bytes = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+        while hdr_bytes.len() % 8 != 0 { hdr_bytes.push(b' '); }
+        let mut st_file = Vec::with_capacity(8 + hdr_bytes.len() + data_buf.len());
+        st_file.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        st_file.extend_from_slice(&hdr_bytes);
+        st_file.extend_from_slice(&data_buf);
+        std::fs::write(dir.join("consolidated-00001-of-00001.safetensors"), &st_file).unwrap();
+
+        let _env = crate::convert::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::convert::set_tensor_quant_overrides(&[]).unwrap();
+
+        let out_cmf = dir.join("nc-q4tp.cmf");
+        convert(&dir, "q4tp", out_cmf.to_str().unwrap()).unwrap();
+        let out_vis = dir.join("nc.vision.cmf");
+        write_vision_sidecar(&dir, &out_vis).unwrap();
+
+        let png_path = dir.join("img.png");
+        let (w, h) = (28u32, 28u32);
+        let mut raw_scan = Vec::with_capacity((h as usize) * (1 + (w as usize) * 3));
+        for y in 0..h {
+            raw_scan.push(0u8); // filter=None
+            for x in 0..w {
+                raw_scan.push((x * 9) as u8);
+                raw_scan.push((y * 9) as u8);
+                raw_scan.push(128u8);
+            }
+        }
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut c = 0xffff_ffffu32;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        let adler32 = |data: &[u8]| -> u32 {
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in data {
+                s1 = (s1 + b as u32) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            (s2 << 16) | s1
+        };
+        let mut z = vec![0x78u8, 0x01, 0x01];
+        let zlen = raw_scan.len() as u16;
+        z.extend_from_slice(&zlen.to_le_bytes());
+        z.extend_from_slice(&(!zlen).to_le_bytes());
+        z.extend_from_slice(&raw_scan);
+        z.extend_from_slice(&adler32(&raw_scan).to_be_bytes());
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut push_chunk = |tag: &[u8; 4], payload: &[u8]| {
+            png.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.extend_from_slice(tag);
+            body.extend_from_slice(payload);
+            let c = crc32(&body);
+            png.extend_from_slice(&body);
+            png.extend_from_slice(&c.to_be_bytes());
+        };
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        push_chunk(b"IHDR", &ihdr);
+        push_chunk(b"IDAT", &z);
+        push_chunk(b"IEND", &[]);
+        std::fs::write(&png_path, &png).unwrap();
+
+        let model = std::sync::Arc::new(cortiq_core::CmfModel::open(&out_cmf).unwrap());
+        let mut pipe = cortiq_engine::Pipeline::from_model(&model, cortiq_engine::SamplerConfig::default()).unwrap();
+        assert!(pipe.nemochonk_vision().is_some());
+
+        let msgs = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": png_path.to_string_lossy()}},
+                {"type": "text", "text": "Hi"}
+            ]
+        })];
+        let prep = cortiq_engine::nemochonk_vision::prepare_for_pipeline(&mut pipe, &msgs, None, None, None).unwrap();
+        let media = prep.media.expect("media");
+        assert_eq!(media.tokens(), 1);
+        assert!(prep.token_ids.contains(&10));
+        assert!(prep.token_ids.contains(&13));
+        let res = pipe.generate_nemochonk_media(&prep.token_ids, media, 2, None, None).unwrap();
+        assert_eq!(res.tokens_generated, 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

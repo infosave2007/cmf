@@ -4260,8 +4260,9 @@ pub fn nemochonk_forward(
     pos: usize,
     want: bool,
     logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) -> bool {
-    selected() && hyb::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits)
+    selected() && hyb::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media)
 }
 
 /// A new NemoChonk sequence on the card.

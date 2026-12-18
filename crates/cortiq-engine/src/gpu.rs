@@ -3306,16 +3306,17 @@ pub fn nemochonk_forward(
     pos: usize,
     want: bool,
     logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
 ) -> bool {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
-        return crate::gpu_cuda::nemochonk_forward(g, layers, cfg, id, ids, pos, want, logits);
+        return crate::gpu_cuda::nemochonk_forward(g, layers, cfg, id, ids, pos, want, logits, media);
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits);
+        return crate::gpu_wgpu::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media);
     }
-    let _ = (g, layers, cfg, id, ids, pos, want, logits);
+    let _ = (g, layers, cfg, id, ids, pos, want, logits, media);
     false
 }
 

@@ -5215,7 +5215,13 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 return Ok(());
             }
             if vision_sidecar {
-                let path = convert::write_qwen4_vision_sidecar(std::path::Path::new(&model), std::path::Path::new(&output))?;
+                let model_path = std::path::Path::new(&model);
+                let out_path = std::path::Path::new(&output);
+                let path = if nemochonk_pack::detect_dir(model_path) {
+                    nemochonk_pack::write_vision_sidecar(model_path, out_path)?
+                } else {
+                    convert::write_qwen4_vision_sidecar(model_path, out_path)?
+                };
                 println!("✓ wrote vision sidecar {}", path.display());
                 return Ok(());
             }
@@ -11218,11 +11224,13 @@ async fn cmd_run(
     let sn_media = cortiq_engine::sensenova::has_vision(&model) && !images.is_empty();
     // Qwen4-35B-A3B: images through its vision sidecar's Qwen3-VL tower on the CUDA path.
     let q4_media = cortiq_engine::qwen4_vision::has_vision(&model) && !images.is_empty();
+    // Mistral 5 / NemoChonk: images through its Pixtral `.vision.cmf` sidecar.
+    let nc_media = cortiq_engine::nemochonk_vision::has_vision(&model) && !images.is_empty();
     // MiniCPM-OCR: images through the SigLIP tower.
     let ocr_media = cortiq_engine::minicpm_ocr::has_vision(&model) && !images.is_empty();
     // Unlimited-OCR: images and an optional instruction, no chat template.
     let uocr_media = cortiq_engine::uocr::is_uocr(&model) && !images.is_empty();
-    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media;
+    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media || nc_media;
     // A text answer from a speech model: no speech or mixed turn.
     if lfm3_audio {
         let ids = cortiq_engine::lfm3_audio::text_only_suppress(&pipeline.tokenizer);
@@ -11456,6 +11464,7 @@ async fn cmd_run(
     let noninteractive_generate = prompt.is_some();
     // Qwen4 images of the next generation (`qwen4_vision::prepare`), taken by it.
     let q4_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>> = Default::default();
+    let nc_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>> = Default::default();
     let mut generate_and_print = |pipeline: &mut Pipeline,
                                   ids: &[u32],
                                   vl_inputs: Option<&PreparedVlInputs>,
@@ -11551,10 +11560,11 @@ async fn cmd_run(
                 Some(inputs) => {
                     pipeline.generate_from_vl(inputs, max_tokens, mask.as_ref(), Some(cb))
                 }
-                None => match (q4_media_next.borrow_mut().take(), mimo_rows) {
-                    (Some(media), _) => pipeline.generate_qwen4_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
-                    (None, Some(rows)) => pipeline.generate_from_embeds(ids, rows, max_tokens, mask.as_ref(), Some(cb)),
-                    (None, None) => pipeline.generate_from_ids(ids, max_tokens, mask.as_ref(), Some(cb)),
+                None => match (q4_media_next.borrow_mut().take(), nc_media_next.borrow_mut().take(), mimo_rows) {
+                    (Some(media), _, _) => pipeline.generate_qwen4_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
+                    (None, Some(media), _) => pipeline.generate_nemochonk_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
+                    (None, None, Some(rows)) => pipeline.generate_from_embeds(ids, rows, max_tokens, mask.as_ref(), Some(cb)),
+                    (None, None, None) => pipeline.generate_from_ids(ids, max_tokens, mask.as_ref(), Some(cb)),
                 },
             },
         };
@@ -11922,10 +11932,32 @@ async fn cmd_run(
             *q4_media_next.borrow_mut() = prepared.media.clone();
             Some(prepared)
         } else { None };
+        let nc_inputs = if nc_media {
+            let mut content: Vec<serde_json::Value> = images.iter()
+                .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}}))
+                .collect();
+            content.push(serde_json::json!({"type":"text", "text":p}));
+            let mut messages: Vec<serde_json::Value> = system
+                .map(|s| serde_json::json!({"role":"system", "content":s}))
+                .into_iter()
+                .collect();
+            messages.push(serde_json::json!({"role":"user", "content":content}));
+            let prepared = cortiq_engine::nemochonk_vision::prepare_for_pipeline(
+                &mut pipeline,
+                &messages,
+                None,
+                thinking,
+                media_options.image_max_pixels,
+            )
+            .map_err(anyhow::Error::msg)?;
+            *nc_media_next.borrow_mut() = prepared.media.clone();
+            Some(prepared)
+        } else { None };
         let mut ids = vl_inputs
             .as_ref()
             .map(|inputs| inputs.token_ids.clone())
             .or_else(|| q4_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
+            .or_else(|| nc_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| ov2_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| sn_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| ocr_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))

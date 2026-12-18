@@ -165,6 +165,7 @@ pub struct Pipeline {
     /// Qwen4-35B-A3B's images of the request in flight (`generate_qwen4_media`): the stack's own prefill takes
     /// their rows and positions (`qwen4_exp::set_media`).
     qwen4_media: Option<std::sync::Arc<crate::qwen4_vision::Media>>,
+    nemochonk_media: Option<std::sync::Arc<crate::nemochonk_vision::Media>>,
     pub vocab_size: usize,
     pub rms_eps: f64,
     pub rope_base: f32,
@@ -5026,6 +5027,7 @@ impl Pipeline {
             mrope_sections: None,
             prompt_mrope: None,
             qwen4_media: None,
+            nemochonk_media: None,
             vocab_size,
             rms_eps,
             rope_base,
@@ -6933,6 +6935,30 @@ impl Pipeline {
         out
     }
 
+    /// The vision sidecar of a Mistral 5 / NemoChonk file (`nemochonk_vision::for_model`), when present.
+    pub fn nemochonk_vision(&self) -> Option<std::sync::Arc<crate::nemochonk_vision::Vision>> {
+        self.nemochonk.as_ref()?;
+        crate::nemochonk_vision::for_model(self.model.as_deref()?)
+    }
+
+    /// Generate from a Mistral 5 / NemoChonk prompt with images (`nemochonk_vision::prepare`).
+    pub fn generate_nemochonk_media(
+        &mut self,
+        input_ids: &[u32],
+        media: std::sync::Arc<crate::nemochonk_vision::Media>,
+        max_tokens: usize,
+        task_mask: Option<&TaskMask>,
+        on_token: Option<TokenCallback>,
+    ) -> Result<GenerateResult, String> {
+        if self.nemochonk.is_none() {
+            return Err("images of a NemoChonk prompt on a pipeline without the mistral_large5 stack".into());
+        }
+        self.nemochonk_media = Some(media);
+        let out = self.generate_with_prompt_rows(input_ids, None, max_tokens, task_mask, on_token);
+        self.nemochonk_media = None;
+        out
+    }
+
     fn generate_with_prompt_rows(
         &mut self,
         input_ids: &[u32],
@@ -7000,6 +7026,7 @@ impl Pipeline {
             if on
                 && prompt_rows.is_none()
                 && self.qwen4_media.is_none()
+                && self.nemochonk_media.is_none()
                 && task_mask.is_none()
                 && self.mtp.is_none()
                 && !(self.mimo_mtp.is_some() && self.speculative)
@@ -7021,7 +7048,7 @@ impl Pipeline {
         // card took there; the attention mirrors rewind with it. The rows
         // before it are prompt rows no decode wrote, so this is exact after
         // any speculative round, and the draft head reads from there on.
-        if reuse_from == 0 && prompt_rows.is_none() && self.qwen4_media.is_none() && task_mask.is_none() {
+        if reuse_from == 0 && prompt_rows.is_none() && self.qwen4_media.is_none() && self.nemochonk_media.is_none() && task_mask.is_none() {
             let n = self.gdn_snap_reuse(input_ids);
             if n > 0 {
                 reuse_from = n;
@@ -7702,8 +7729,9 @@ impl Pipeline {
         // Mistral 5 / NemoChonk: Wide Residual, GDP, DSA Sparse MQA, Shortcut Latent MoE.
         if mtp.is_none() && pos + 1 < input_ids.len() {
             let mut lg = Vec::new();
+            let nc_media = self.nemochonk_media.as_deref();
             let taken = match &mut self.nemochonk {
-                Some(b) => crate::nemochonk::forward_prompt(&b.0, &b.1, &b.2, &mut b.3, &input_ids[pos..], pos, self.pool.as_deref(), &mut lg),
+                Some(b) => crate::nemochonk::forward_prompt(&b.0, &b.1, &b.2, &mut b.3, &input_ids[pos..], pos, self.pool.as_deref(), &mut lg, nc_media),
                 None => 0,
             };
             if taken > 0 {
@@ -7722,8 +7750,9 @@ impl Pipeline {
             let token_id = input_ids[pos];
             let want_logits = pos + 1 == input_ids.len();
             let mut lg = Vec::new();
+            let nc_media = self.nemochonk_media.as_deref();
             if let Some(b) = &mut self.nemochonk {
-                crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits);
+                crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits, nc_media);
             }
             if want_logits {
                 self.graph_logits = Some(lg);
@@ -9978,6 +10007,7 @@ impl Pipeline {
             || mimo_spec
             || prompt_rows.is_some()
             || self.qwen4_media.is_some()
+            || self.nemochonk_media.is_some()
             || self.qwen4_exp.as_ref().is_some_and(|b| crate::qwen4_exp::position(&b.3) != forwarded)
         {
             self.clear_history();
@@ -24038,7 +24068,8 @@ impl Pipeline {
             let _ = (task_mask, upto);
             let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
             let mut logits = Vec::new();
-            crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true);
+            let nc_media = self.nemochonk_media.as_deref();
+            crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true, nc_media);
             self.graph_logits = Some(logits);
             return vec![0.0; self.hidden_size];
         }
