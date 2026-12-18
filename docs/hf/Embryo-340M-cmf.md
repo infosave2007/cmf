@@ -11,60 +11,70 @@ tags: [cmf, cortiq, embryo, small-model, function-calling, tool-use, constant-me
 
 ## English
 
-### ONE · Run from one model file
+**Ask your tables in plain words, in English or Russian.** One 675 MB file reads the question and picks the operation and the column; the **cortiq** engine does the arithmetic. Show it one example for a new table, and it answers other questions of that kind, with other numbers, rows and in the other language. What it learned is saved inside the model file. Function calls, exact cards and chat work from the same file.
 
-[**Download ONE · 676 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) · [Setup, tests and format](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md)
+[**Try it in the browser**](https://infosave-embryo-340m.hf.space/?lang=en) · [**Download · 675 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [Table memory](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [Setup, server and format](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
 
-**One model download after building Cortiq.** ONE contains the existing Tools Q8 weights, tokenizer, router, 22 reference cards, a sample tool schema, the agent prompt, three live checks and both FCD heads with their test inputs. No Python, separate model assets or network at runtime. This is a new package, not retraining.
+| | |
+|---|---:|
+| New questions about tables, after one example per method | **204 of 234 right**, 30 declined, none wrong |
+| Questions with a condition the table cannot apply | **86 of 86 declined** |
+| Function calls, BFCL v4, 1,298 tasks | **37.7%** |
+| State of one dialogue, 512 to 131,072 tokens | **20.1 MB** |
+| Generation, RTX 3060 · M4 GPU · M4 CPU | **768 · 342 · 225 tok/s** |
 
-**Use the pinned preview build below** (recent stable Rust/Cargo, a C/C++ toolchain, curl and tar; shell example for macOS/Linux, fresh directory). The released Cortiq 0.9.39 can verify the file but does **not** provide ONE commands. Compare the SHA-256 before use.
+![A question about a table: the model picks the operation and the column, the engine computes](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/table_en.png)
 
-SHA-256: `b361131639ba97fdee52812f05f8373ac279b81a5fd5613533364383b8b34e37`
+### Start
 
 ```bash
-curl -fL -o cortiq-src.tar.gz https://github.com/infosave2007/cmf/archive/a1955a31544587d75766a13317d6bd76905ac32a.tar.gz
-tar -xzf cortiq-src.tar.gz
-cd cmf-a1955a31544587d75766a13317d6bd76905ac32a
-CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --locked --release -p cortiq-cli
-export PATH="$PWD/target/release:$PATH"
-curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf
-shasum -a 256 ONE.cmf
-CMF_GPU=0 cortiq selftest ONE.cmf
-cortiq run ONE.cmf -p 'Embryo guide'
-cortiq memory remember ONE.cmf --key 'Atlas backup' --answer 'Friday' --out personal.cmf
-cortiq run personal.cmf -p 'Atlas backup?'
-CMF_BUILTIN_HELP=0 CMF_SERVE_SLOTS=1 cortiq serve ONE.cmf --host 127.0.0.1 --port 8000
+cargo install cortiq-cli --version 0.9.51 --features gpu
+curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
+shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
+CMF_GPU=0 cortiq selftest embryo.cmf   # the whole file is checked: weights, cards, live questions
+
+cortiq agent embryo.cmf --project demo -p 'Which school has the most pupils in total?' \
+  --table $'id,classes,pupils_per_class\nNorth,24,22\nRiver,18,27\nHill,30,19'   # answer: Hill
+
+cortiq run embryo.cmf      # chat in the terminal
+CMF_FIELD_PROJECT=demo cortiq serve embryo.cmf --host 127.0.0.1 --port 8000   # OpenAI-compatible server
 ```
 
-**Try it.** `cortiq run ONE.cmf` starts chat; the terminal keeps up to seven completed pairs. `cortiq agent ONE.cmf -p '…'` uses the model to propose steps on supplied data. Only local calculations and reference lookups can run, never shell commands. `/weather Paris` demonstrates a proposal, not a weather service. For Hermes use Chat Completions at `http://127.0.0.1:8000/v1`, send history and start with tools disabled.
+Ready Linux, macOS and Windows binaries: [releases](https://github.com/infosave2007/cmf/releases). Python, extra files and a network are not needed at run time. Use the file with cortiq, not with a Transformers loader. Output is greedy by default; a `<think>` block comes back separately as `reasoning_content`.
 
-**What is stored?** Personal copies use explicit, exact question aliases, not semantic learning. Use a new output name each time. The file and command line contain plaintext: keep personal copies private. The FCD replay uses saved features (64/80), not live routing. The R97 laboratory agent is separate. The Space and older commands below still use the original Tools Q8.
+**In a chat client.** Point Hermes or any OpenAI-compatible client at `http://127.0.0.1:8000/v1`, paste the question and the table (CSV or copied from a spreadsheet) into one message and read the answer. The `demo` project in the file knows theatres, schools, hotels and orchards.
 
-**Acceleration.** For generation, put the settings before the same server command. Apple Metal: `CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`. Linux Vulkan: `CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`. NVIDIA CUDA: rebuild with `--features cuda` and use `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`. Check the active device in the log. CPU fallback: `CMF_GPU=0`.
+**On a GPU.** Put these before the same command. Apple: `CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`. Vulkan: `CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`. NVIDIA CUDA: install with `--features cuda`, then `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`. Any machine: `CMF_GPU=0` runs on the CPU.
 
-**Measured decode** · [method and samples](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md). RTX 3060: **776 tok/s CUDA**, 445 Vulkan. M4: 312 Metal, 240 CPU. i9-11900K: 149 CPU (7 threads). Medians of five warm 80-token streams, not time to first token. No card hits.
+### Teach it your own table
 
-**Original files and online demo**
+```bash
+schema='{"project":"mine","topic":"bakery","a":"trays","b":"buns_per_tray","en":{"entity":"bakery","a":"trays","b":"buns per tray","mul":"buns"},"ru":{"entity":"пекарня","a":"противни","b":"булочки на одном противне","mul":"булочки"}}'
+q='How many buns are there in all the bakeries together?'
+csv=$'id,trays,buns_per_tray\nAnna,12,24\nBella,20,16\nCarlo,9,30'
 
-[**Try the live model**](https://huggingface.co/spaces/infosave/embryo-340m) · [Benchmarks](https://infosave-embryo-340m.hf.space/?lang=en#measured) · [Try the role head](https://infosave-embryo-340m.hf.space/?lang=en#roles) · [Data and methods](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md)
+# 1. Show one example. Nothing is written yet; check op=sum, column=mul, answer=878.
+cortiq agent embryo.cmf --project mine --topic bakery --preview "$schema" -p "$q" --table "$csv"
+# 2. Confirm it. The method goes into a new file.
+cortiq memory learn embryo.cmf --schema "$schema" -p "$q" --table "$csv" --confirm sum:mul:878 --out mine.cmf
+# 3. A new process, another language, other rows.
+cortiq agent mine.cmf --project mine -p 'Сколько всего булочек во всех пекарнях?' \
+  --table $'buns_per_tray,id,trays\n12,Dora,10\n36,Emil,6'   # answer: 336
+```
 
-Try the live demo: change four line counts and ask for the total of two files. The model picks the rows and the operation. The **cortiq** runtime adds the numbers. You can inspect the call before trusting the result.
+The file grows by about 300 bytes. It stores the names and the method, not your table or the answer. Methods: sum, smallest, largest, which has the least, which has the most, over groups, units per group or their product. `cortiq memory revoke` removes one. The file is plain text inside: do not publish a copy with private names.
 
-**The Space uses [Tools Q8 · 672 MB](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf).** The four original files are unchanged. The previous release added a small, optional [FCD role head](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.md) and [checkable benchmark results](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md), not a new language model.
+**When it does not answer.** The engine always takes the whole table, so a question with a condition ("red seats", "in the first two schools") is declined. A word the topic does not know is named in the reply, and when the rest could be read, the reply carries the reading for you to confirm.
 
-| What you can try | What to look for |
-|---|---|
-| **Live · Tools Q8** | Inspect the proposed function and its JSON arguments. A proposed terminal command is text, not permission to run it. |
-| **Offline · two FCD files** | With a topic already supplied, identify which quantity a question asks for. Reproduce the **64/80** correct selections with Python alone. |
-| **Lab · verified cards** | On 80 new tables, the R97 system needed **151 instead of 221** model calls. It solved **47/80** either way. This is a separate Hermes experiment, not a feature of the hosted checkpoint. |
+**The quantity skill (DTG-MA).** "How many rows", "how many seats per row" and "how many seats in all" are three different quantities. A soft mask over the neurons of all 16 layers, 245 KB, tells them apart. It is on for one question; the weights are neither changed nor copied. On 80 questions about topics it was not trained on: 63 right, 4 wrong, 13 declined.
 
-Embryo is an **alpha** designed by Oleg Kirichenko. Its core has 340M parameters, about 170M active per token, trained from scratch on 38.1B tokens. The Tools files also store a separately trained path for function calls. The strengths are structured output and tool selection in a narrow setting, not factual chat or autonomous operation.
+**Exact cards and tools.** `cortiq memory remember` saves a question with its answer, `cortiq memory tool` registers a function. A tool call is a proposal; nothing in the file can run a command. [Commands](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md).
 
-**Try a failure, too.** On a local macOS CPU the Space checkpoint passed [23/24 numeric variations](https://huggingface.co/spaces/infosave/embryo-340m/blob/86f2cf7c2f02a71a12e37b2d05c6d3ba48e2fa11/probe_results.json). We changed only the numbers in three fixed English questions, eight times each. Both the executed table call and the final answer had to match. The miss used `bug.log` instead of `debug.log`. Open it from Benchmarks to try again. This is not an accuracy estimate on new questions.
+Embryo is an **alpha** designed by Oleg Kirichenko. Its core has 340M parameters, about 170M active per token, trained from scratch on 38.1B tokens; a separately trained path handles function calls. It is strong at structured output and tool selection, weak at factual chat.
 
 ### Results at a glance
 
-In the author’s comparison below, Embryo solved **137/362** Set R tasks vs **11/362** for SmolLM2-360M-Instruct. This protocol favors Embryo’s tool format. SmolLM2 led on IFEval and knowledge. At 8,192 tokens the measured state per sequence was **20.1 MB vs 336 MB**, not total RAM. [Check the release files](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/SHA256SUMS).
+In the author’s comparison below, Embryo solved **139/362** Set R tasks vs **11/362** for SmolLM2-360M-Instruct. This protocol favors Embryo’s tool format. SmolLM2 led on IFEval and knowledge. At 8,192 tokens the measured state per sequence was **20.1 MB vs 336 MB**, not total RAM. [Check the release files](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/SHA256SUMS).
 
 ![MetaTool tool selection and abstention: ranking vs published generation scores](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/benchmarks-v2.png)
 
@@ -100,50 +110,32 @@ In the **R97 Hermes lab**, a model could propose saving a verified call. Softwar
 
 [Methods, confidence intervals and R95 controls](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md) · [Aggregate data](https://huggingface.co/infosave/Embryo-340M-cmf/tree/main/benchmarks) · [Verifier](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/verify.py)
 
-#### Reproduce the role test with Python alone
-
-Does “flashes **per lamp**” mean the number of lamps, the rate, or their product? The [R96 pack](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.md) addresses just that choice, with the topic given. Two small classification heads (`unit17-0.fcd` and `unit18-0.fcd`) score four classes: group count, amount per group, product or other. The scorer sums their scores. It accepts a **frozen 864-dimensional Q12 feature vector**, not a text prompt. The encoder is not in this pack. The inputs come from the 20 R97 synthetic families and use the correct topic’s glossary.
+#### Check the records with Python
 
 ```bash
-hf download infosave/Embryo-340M-cmf --include 'roles/*' 'benchmarks/*' --local-dir embryo-check
-python3 embryo-check/roles/roles.py
+hf download infosave/Embryo-340M-cmf --include 'benchmarks/*' --local-dir embryo-check
 python3 embryo-check/benchmarks/verify.py
 ```
 
-The [scorer](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/roles.py) uses the Python 3.9+ standard library. **64/80** field selections are correct: **32/40 RU** and **32/40 EN**. On the subset selected by the original topic gate, **51/65** are correct. The individual heads scored 62/80 and 65/80; the pair did not beat the stronger single head here. These are not end-to-end tool calls. The second script checks aggregate counts and intervals, not model inference. Neither command needs the CMF weights.
+The verifier recomputes the counters and intervals above without running the model. An earlier, smaller study of the quantity choice with two FCD heads on stored features (64/80) is in [roles](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.md).
 
 ### CMF files
 
-| File | Size | BFCL v4 subset, % | M4 GPU, tok/s | M4 CPU, tok/s | Perplexity |
+| file | size | BFCL v4 subset, % | M4 GPU, tok/s | M4 CPU, tok/s | perplexity |
 |---|---|---|---|---|---|
-| [embryo-340m-one-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) | 676 MB | — | — | — | — |
-| [embryo-340m-alpha-tools-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | 672 MB | 37.7 | 323 | 225 | 22.95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1,322 MB | **37.8** | 245 | 174 | 22.89 |
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · start here | 675 MB | 37.7 | **342** | **225** | 22.95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1,322 MB | 37.8 | 245 | 174 | 22.89 |
 | [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 MB | 33.1 | 324 | 192 | 22.95 |
 | [embryo-340m-alpha-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-f16.cmf) | 685 MB | 34.4 | 234 | 137 | 22.89 |
 
-Choose a `tools` file for the core, tool path and router (cortiq 0.9.39 or newer). For the core alone, choose one of the two smaller files. Q8 is about half the size of the corresponding F16 file.
+The first file has everything described above. `embryo-340m-one-q8_2f.cmf` is the same file under its earlier name. The weights are unchanged, so older versions from cortiq 0.9.39 on open it for chat; table memory and the `tools` field need 0.9.51. The F16 file holds the same model at full precision, the two files without `tools` hold the core alone. These three have no table memory and do not read the `tools` field.
 
-**Original measurements, not a new speed test.** Short-prompt decode on earlier weights of the same shape: MacBook Air 15″ (M4, 24 GB), GPU with `CMF_EMBRYO_RESIDENT=1`, CPU with `CMF_GPU=0`. Median of three runs with a 45-second pause before each. Tools used cortiq 0.9.39, core-only files 0.9.27. Perplexity uses the same 4,096 tokens of English technical text throughout. BFCL here is the author’s 1,298-call evaluation, not the full leaderboard.
-
-### Original Tools Q8 · without ONE
-
-Install the Hugging Face CLI (`hf`) and Rust’s Cargo first. The CMF file includes its tokenizer and chat template; use cortiq rather than a Transformers loader.
-
-```bash
-cargo install cortiq-cli --version 0.9.39 --features gpu
-hf download infosave/Embryo-340M-cmf embryo-340m-alpha-tools-q8_2f.cmf --local-dir .
-CMF_EMBRYO_RESIDENT=1 cortiq run embryo-340m-alpha-tools-q8_2f.cmf -p "Return a JSON object with the fields city and country for Paris."
-```
-
-Tools Q8 SHA-256: `7dd42a572539e1fb2ca6be3708088972d3f6c3a8a93e06a2f3b7c85a10f06af1`.
-
-The default is greedy decoding. The model supports English and Russian. Its Russian answers tend to be shorter and less reliable. If present, a `<think>` block is returned separately by the server as `reasoning_content`.
+Speed of the first file: `cortiq serve`, 80 tokens, median of 15 requests, cortiq 0.9.51 ([all devices and samples](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)): RTX 3060 768 tok/s on CUDA and 440 on Vulkan, i9-11900K 137. The other rows: a short prompt on cortiq 0.9.39 (F16 tools) and 0.9.27, MacBook Air 15″, M4, 24 GB. Perplexity: the same 4,096 tokens of English technical text. BFCL: the author's run of 1,298 calls, not the full leaderboard.
 
 ### Server
 
 ```bash
-CMF_EMBRYO_RESIDENT=1 cortiq serve embryo-340m-alpha-tools-q8_2f.cmf --port 8000   # OpenAI-compatible API
+CMF_EMBRYO_RESIDENT=1 cortiq serve embryo.cmf --port 8000   # OpenAI-compatible API
 ```
 
 ```bash
@@ -152,14 +144,14 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   "messages": [{"role": "user", "content": "Write a Python function that reverses a string."}]}'
 ```
 
-**Function calls.** Put each tool on a separate line in the system message as shown below. Inspect `x_cortiq_route` to see which path answered and `tool_calls` to see any proposed calls. An application must validate the function name and arguments before acting.
+**Function calls.** Offer functions in the standard `tools` field. The proposed call comes back in `tool_calls`; send its result as a `tool` message and the model writes the answer. The server runs nothing: your application checks the name and the arguments first. `x_cortiq_route` shows which path answered.
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "embryo", "temperature": 0,
-  "messages": [
-    {"role": "system", "content": "You have access to the following tools. To call a tool, reply with a JSON object inside <tool_call></tool_call> tags: {\"name\": <tool name>, \"arguments\": <arguments object>}.\nIf none of the provided tools can solve the user'"'"'s request, reply directly in plain text without calling a tool.\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"set_volume\", \"description\": \"Set the speaker volume\", \"parameters\": {\"type\": \"object\", \"properties\": {\"volume\": {\"type\": \"integer\"}}, \"required\": [\"volume\"]}}}\n</tools>"},
-    {"role": "user", "content": "Set the volume to 70"}]}'
+  "tools": [{"type": "function", "function": {"name": "set_volume", "description": "Set the speaker volume",
+    "parameters": {"type": "object", "properties": {"volume": {"type": "integer"}}, "required": ["volume"]}}}],
+  "messages": [{"role": "user", "content": "Set the volume to 70"}]}'
 # → "tool_calls": [{"type": "function", "function": {"name": "set_volume", "arguments": "{\"volume\":70}"}}]
 ```
 
@@ -169,7 +161,7 @@ Endpoints: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/healthz`.
 
 ### Example outputs
 
-These are selected greedy outputs from the original Tools Q8 evaluation. The host supplies reference cards and handles any `lookup` or `terminal` requests. The Space displays proposed shell commands without executing them. An example of `NONE` is not a guarantee that the model will always decline.
+These are selected greedy outputs of this model. The host supplies reference cards and handles any `lookup` or `terminal` requests. The Space displays proposed shell commands without executing them. An example of `NONE` is not a guarantee that the model will always decline.
 
 ![The engine computes, the model decides](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/tools_en.png)
 
@@ -187,9 +179,9 @@ These are selected greedy outputs from the original Tools Q8 evaluation. The hos
 
 A plain answer in the basketball example means only that the stock tool was not called. It does not mean the answer was factually correct.
 
-### Original model measurements
+### Model measurements
 
-These tables are from the author’s original evaluation, separate from the MetaTool, R96 and Hermes experiments above. They are not recomputed by `benchmarks/verify.py`.
+The author's own runs, separate from the MetaTool and Hermes experiments above and not covered by `benchmarks/verify.py`.
 
 #### State size and throughput
 
@@ -211,16 +203,16 @@ These tables are from the author’s original evaluation, separate from the Meta
 
 | Check · greedy (% unless shown as counts) | Base | Alpha |
 |---|---|---|
-| IFEval, prompt-level strict | 7.95 | **24.77** |
-| IFEval, instruction-level strict | 11.51 | **38.61** |
-| BFCL v4, 1,298 calls | 25.65 | **37.75** |
+| IFEval, prompt-level strict | 7.95 | **26.99** |
+| IFEval, instruction-level strict | 11.51 | **40.53** |
+| BFCL v4, 1,298 calls | 25.65 | **37.67** |
 | BFCL v4, live simple | 12.79 | **27.91** |
-| BFCL v4, irrelevance (no tool fits) | 2.08 | **73.75** |
-| BFCL v4, simple Python | **47.50** | 43.75 |
-| Set R · 362 agent tasks with cards and engine tools | 123/362 | **137/362** |
+| BFCL v4, irrelevance (no tool fits) | 2.08 | **74.58** |
+| BFCL v4, simple Python | **47.50** | 44.00 |
+| Set R · 362 agent tasks with cards and engine tools | 123/362 | **139/362** |
 | Set R, questions about command output (table) | 40 of 40 | 39 of 40 |
 
-Base was pretrained on 37.5B tokens. Alpha adds continued pretraining, instruction and tool training, reinforcement and a separate tools path. The alpha results here use F16 with server routing, **not** the Q8 Space. The table subset (39/40) is part of Set R, not a score for all agent tasks.
+Base was pretrained on 37.5B tokens. Alpha adds continued pretraining, instruction and tool training, reinforcement and a separate tools path. The alpha column is the published Q8 file with server routing, cortiq 0.9.51, RTX 3060; all 1,298 BFCL answers are the same through the standard `tools` field. The table subset (39/40) is part of Set R, not a score for all agent tasks.
 
 Some training dialogues used the same instruction types as IFEval. On 541 translated Russian prompts the author measured 23.8% prompt-level strict. On Russian MGSM, 250/250 refers to the language of the `<think>` block, **not** correct solutions.
 
@@ -235,17 +227,17 @@ Some training dialogues used the same instruction types as IFEval. On 541 transl
 | Whole process, 512 → 8,192 tokens | 1.12 → 1.12 GB | 0.34 → 2.52 GB |
 | Decode at 512 tokens, tok/s | 321 | 146 |
 | Decode at 8,192 tokens, tok/s | 293 | 93 |
-| BFCL v4, 1,298 calls | 37.8 | 12.6 |
-| BFCL v4, simple Python | 43.8 | 1.8 |
+| BFCL v4, 1,298 calls | 37.7 | 12.6 |
+| BFCL v4, simple Python | 44.0 | 1.8 |
 | BFCL v4, live simple | 27.9 | 0.4 |
-| Set R, 362 agent tasks with cards and engine tools | 137 | 11 |
-| IFEval, prompt and instruction strict | 31.7 | 38.5 |
+| Set R, 362 agent tasks with cards and engine tools | 139 | 11 |
+| IFEval, prompt and instruction strict | 33.8 | 38.5 |
 | ARC-Easy, acc_norm | 38.6 | 49.1 |
 | ARC-Challenge, acc_norm | 24.2 | 34.0 |
 | MMLU, acc_norm | 26.8 | 32.0 |
 | HellaSwag, acc_norm | 31.9 | 56.7 |
 
-These are **author measurements in one setup**, not published leaderboard scores. Speed and memory: cortiq 0.9.27, Q8_2f, M4 GPU, median of three. BFCL uses Embryo F16 and SmolLM2 Q8_2f with the same prompt format and checker. Set R, IFEval and knowledge tests use F16 in one harness with Google’s IFEval checker and cloze scoring (acc_norm). Here the IFEval row combines prompt and instruction strict scores; it is not prompt-only accuracy.
+These are **author measurements in one setup**, not published leaderboard scores. Speed and memory: cortiq 0.9.27, Q8_2f, M4 GPU, median of three. BFCL, Set R and IFEval: Embryo is the published Q8 file; SmolLM2 is Q8_2f on BFCL and F16 on the other two, with the same prompts and checkers (Google’s for IFEval). Knowledge tests: both F16, cloze scoring (acc_norm). Here the IFEval row combines prompt and instruction strict scores; it is not prompt-only accuracy.
 
 The format matters: Set R tests the agent protocol Embryo was trained for. SmolLM2 did better on IFEval and the knowledge tests.
 
@@ -277,7 +269,9 @@ Pre-training data: FineWeb-edu, Cosmopedia v2, Russian text, code and technical 
 
 This is not a general-purpose or autonomous assistant. The original agent tests found **1/19** successful command repairs and **1/27** successful two-command chains. MGSM accuracy was only **1–3%** in either language; GPQA and MMLU-Pro were near chance. Commands, numbers and explanations may be wrong even when well formatted.
 
-For an agent integration, allowlist tools, validate arguments and card contents, and require approval for side effects. Do not send untrusted model output directly to a shell. The checkpoint alone does not implement the lab’s memory service, approvals or revocation.
+For an agent integration, allowlist tools, validate arguments and card contents, and require approval for side effects. Do not send untrusted model output directly to a shell. The file does not include the lab’s approval service.
+
+Table memory reads plain wording best. On questions an independent author wrote in free wording it declined most and gave no wrong answer. It covers three-column tables of groups, with whole numbers; a confident reading can still be wrong, so check the operation and the column.
 
 ### Attribution and license
 
@@ -289,60 +283,70 @@ Apache-2.0. U.S. patent applications filed with the USPTO: No. 19/452,440 (Janua
 
 [English](#english) · **[Русский](#русский)** · [简体中文](#中文)
 
-### ONE · Запуск из одного файла модели
+**Спрашивайте свои таблицы обычными словами, по-русски или по-английски.** Один файл, 675 МБ. Модель читает вопрос и выбирает операцию и колонку, а считает движок **cortiq**. Покажите один пример для новой таблицы, и она ответит на другие такие же вопросы: с другими числами, строками и на другом языке. Выученное хранится в самом файле модели. Из него же работают вызовы функций, точные карточки и чат.
 
-[**Скачать ONE · 676 МБ**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) · [Установка, тесты и формат](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md)
+[**Попробовать в браузере**](https://infosave-embryo-340m.hf.space/?lang=ru) · [**Скачать · 675 МБ**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [Память таблиц](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [Установка, сервер и формат](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
 
-**После сборки Cortiq нужен один файл модели.** В ONE входят исходные веса Tools Q8, токенизатор, маршрутизатор, 22 справочные карточки, пример схемы инструмента, инструкция агента, три живых теста и обе головы FCD с тестовыми данными. При запуске не нужны Python, дополнительные файлы модели или интернет. Это новая упаковка, а не переобучение.
+| | |
+|---|---:|
+| Новые вопросы к таблицам после одного примера на действие | **204 из 234 верно**, 30 без ответа, неверных нет |
+| Вопросы с условием, которое таблица применить не может | **86 из 86 отклонено** |
+| Вызовы функций, BFCL v4, 1 298 задач | **37,7 %** |
+| Состояние одного диалога, от 512 до 131 072 токенов | **20,1 МБ** |
+| Генерация, RTX 3060 · M4 GPU · M4 CPU | **768 · 342 · 225 ток/с** |
 
-**Нужна именно предварительная сборка по указанной ниже ревизии** (свежий стабильный Rust/Cargo, компилятор C/C++, curl и tar; команды для пустой папки в macOS/Linux). Выпущенный Cortiq 0.9.39 проверяет целостность файла, но **не поддерживает команды ONE**. Перед запуском сверьте SHA-256.
+![Вопрос к таблице: модель выбирает операцию и колонку, движок считает](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/table_ru.png)
 
-SHA-256: `b361131639ba97fdee52812f05f8373ac279b81a5fd5613533364383b8b34e37`
+### Запуск
 
 ```bash
-curl -fL -o cortiq-src.tar.gz https://github.com/infosave2007/cmf/archive/a1955a31544587d75766a13317d6bd76905ac32a.tar.gz
-tar -xzf cortiq-src.tar.gz
-cd cmf-a1955a31544587d75766a13317d6bd76905ac32a
-CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --locked --release -p cortiq-cli
-export PATH="$PWD/target/release:$PATH"
-curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf
-shasum -a 256 ONE.cmf
-CMF_GPU=0 cortiq selftest ONE.cmf
-cortiq run ONE.cmf -p 'Справка Эмбрио'
-cortiq memory remember ONE.cmf --key 'Когда бэкап Atlas' --answer 'Каждую пятницу' --out personal.cmf
-cortiq run personal.cmf -p 'Когда бэкап Atlas?'
-CMF_BUILTIN_HELP=0 CMF_SERVE_SLOTS=1 cortiq serve ONE.cmf --host 127.0.0.1 --port 8000
+cargo install cortiq-cli --version 0.9.51 --features gpu
+curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
+shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
+CMF_GPU=0 cortiq selftest embryo.cmf   # проверка всего файла: веса, карточки, живые вопросы
+
+cortiq agent embryo.cmf --project demo -p 'В какой школе больше всего учеников?' \
+  --table $'id,classes,pupils_per_class\nNorth,24,22\nRiver,18,27\nHill,30,19'   # ответ: Hill
+
+cortiq run embryo.cmf      # чат в терминале
+CMF_FIELD_PROJECT=demo cortiq serve embryo.cmf --host 127.0.0.1 --port 8000   # сервер, совместимый с OpenAI
 ```
 
-**Попробуйте.** `cortiq run ONE.cmf` открывает чат с историей до семи завершённых пар реплик. В `cortiq agent ONE.cmf -p '…'` модель выбирает действия по переданным данным. Доступны локальные вычисления и поиск по справочнику, но не выполнение команд ОС. `/weather Paris` показывает предложение вызова, не прогноз погоды. В Hermes укажите Chat Completions, `http://127.0.0.1:8000/v1`, передавайте историю и начните с отключёнными инструментами.
+Готовые сборки для Linux, macOS и Windows: [релизы](https://github.com/infosave2007/cmf/releases). Для работы не нужны Python, другие файлы и сеть. Открывайте файл через cortiq, а не через загрузчик Transformers. По умолчанию декодирование жадное, блок `<think>` возвращается отдельно в поле `reasoning_content`.
 
-**Что сохраняется?** Личные карточки создаются явно и ищутся по точным вариантам вопроса, без смыслового дообучения. Каждый раз задавайте новое имя файла. В файле и командной строке открытый текст: не публикуйте личную копию. Проверка FCD идёт на сохранённых признаках (64/80), а не на новых репликах. Лабораторный агент R97 остаётся отдельным. Space и старые команды ниже используют исходный Tools Q8.
+**В чат-клиенте.** Укажите в Hermes или любом клиенте, совместимом с OpenAI, адрес `http://127.0.0.1:8000/v1`. Вставьте в одно сообщение вопрос и таблицу (CSV или скопированную из Excel), придёт ответ. Проект `demo` в файле знает театры, школы, отели и сады.
 
-**Ускорение.** Добавьте переменные перед той же командой сервера. Apple Metal: `CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`. Vulkan в Linux: `CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`. Для NVIDIA пересоберите с `--features cuda`, затем укажите `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`. Проверьте активное устройство в журнале. Режим CPU: `CMF_GPU=0`.
+**На видеокарте.** Добавьте перед той же командой. Apple: `CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`. Vulkan: `CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`. NVIDIA CUDA: установка с `--features cuda`, затем `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`. На любом компьютере `CMF_GPU=0` включает CPU.
 
-**Скорость генерации** · [методика и замеры](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md). RTX 3060: **776 ток/с CUDA**, 445 Vulkan. M4: 312 Metal, 240 CPU. i9-11900K: 149 CPU (7 потоков). Медианы пяти запросов по 80 токенов после прогрева, не время до первого токена. Без ответов из карточек.
+### Научите своей таблице
 
-**Исходные файлы и онлайн-демо**
+```bash
+schema='{"project":"mine","topic":"bakery","a":"trays","b":"buns_per_tray","en":{"entity":"bakery","a":"trays","b":"buns per tray","mul":"buns"},"ru":{"entity":"пекарня","a":"противни","b":"булочки на одном противне","mul":"булочки"}}'
+q='How many buns are there in all the bakeries together?'
+csv=$'id,trays,buns_per_tray\nAnna,12,24\nBella,20,16\nCarlo,9,30'
 
-[**Попробовать модель**](https://infosave-embryo-340m.hf.space/?lang=ru) · [Сравнить результаты](https://infosave-embryo-340m.hf.space/?lang=ru#measured) · [Проверить выбор поля](https://infosave-embryo-340m.hf.space/?lang=ru#roles) · [Данные и методика](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.ru.md)
+# 1. Покажите один пример. Пока ничего не записано; сверьте op=sum, column=mul, answer=878.
+cortiq agent embryo.cmf --project mine --topic bakery --preview "$schema" -p "$q" --table "$csv"
+# 2. Подтвердите. Действие попадёт в новый файл.
+cortiq memory learn embryo.cmf --schema "$schema" -p "$q" --table "$csv" --confirm sum:mul:878 --out mine.cmf
+# 3. Новый процесс, другой язык, другие строки.
+cortiq agent mine.cmf --project mine -p 'Сколько всего булочек во всех пекарнях?' \
+  --table $'buns_per_tray,id,trays\n12,Dora,10\n36,Emil,6'   # ответ: 336
+```
 
-В демо измените количество строк в четырёх файлах и попросите посчитать сумму для двух из них. Модель выберет нужные строки таблицы и операцию. Числа сложит движок **cortiq**. Прежде чем доверять ответу, посмотрите, какие аргументы модель передала инструменту.
+Файл вырастает примерно на 300 байт. В нём хранятся названия и действие, но не таблица и не ответ. Действия: сумма, наименьшее, наибольшее, где меньше всего, где больше всего; по числу групп, единицам на группу или их произведению. Убрать действие можно командой `cortiq memory revoke`. Данные в файле не шифруются, копию с личными названиями не публикуйте.
 
-**В Space используется [Tools Q8 · 672 МБ](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf).** Четыре исходных файла CMF не менялись. В прошлом выпуске — отдельный [модуль выбора поля FCD](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.ru.md) и [результаты тестов, которые можно проверить](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.ru.md). Сама языковая модель не менялась.
+**Когда ответа нет.** Движок всегда берёт всю таблицу, поэтому вопрос с условием («красных мест», «в первых двух школах») отклоняется. Слово, которого тема не знает, названо в ответе. Если остальное удалось прочитать, там же указано, как понят вопрос, и это можно подтвердить.
 
-| Что попробовать | На что обратить внимание |
-|---|---|
-| **В браузере · Tools Q8** | Проверьте предложенную функцию и её аргументы в формате JSON. Предложение команды для терминала не даёт разрешения её выполнять. |
-| **Локально · два файла FCD** | При заданной теме определить, о какой величине идёт речь. Для проверки результата **64/80** достаточно Python. |
-| **В лаборатории · проверенные карточки** | На 80 новых таблицах системе R97 потребовалось **151 обращение к модели вместо 221**. В обоих режимах решено **47/80** задач. Это отдельный эксперимент с Hermes, а не функция модели в Space. |
+**Навык «какая величина» (DTG-MA).** «Сколько рядов», «сколько мест в ряду» и «сколько мест всего» это три разные величины. Их различает мягкая маска на нейроны всех 16 слоёв, 245 КБ. Она накладывается на время одного вопроса, веса не меняются и не копируются. На 80 вопросах по темам, которых не было в обучении: 63 верно, 4 неверно, 13 без ответа.
 
-Embryo — **альфа-версия** модели Олега Кириченко. В ядре 340 млн параметров, на токен активны около 170 млн. Ядро обучено с нуля на 38,1 млрд токенов. Файлы Tools содержат также отдельно обученную ветку для вызова функций. Сильные стороны — структурированные ответы и выбор инструмента в узких задачах. Для ответов на вопросы о фактах и автономной работы модель подходит хуже.
+**Точные карточки и инструменты.** `cortiq memory remember` сохраняет вопрос с ответом, `cortiq memory tool` регистрирует функцию. Вызов инструмента это предложение: ничего в файле не может выполнить команду. [Команды](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md).
 
-**Можно повторить и ошибку.** На локальном CPU под macOS версия из Space прошла [23 из 24 проверок](https://huggingface.co/spaces/infosave/embryo-340m/blob/86f2cf7c2f02a71a12e37b2d05c6d3ba48e2fa11/probe_results.json). В трёх фиксированных английских вопросах по восемь раз меняли только числа. Проверяли и фактический вызов инструмента, и ответ. В одном случае модель указала `bug.log` вместо `debug.log`. Этот пример можно открыть на вкладке «Бенчмарки». Результат не показывает точность на новых вопросах.
+Embryo это **альфа-версия** модели Олега Кириченко. В ядре 340 млн параметров, на токен активны около 170 млн, ядро обучено с нуля на 38,1 млрд токенов. Для вызова функций есть отдельно обученная ветка. Сильные стороны: структурированные ответы и выбор инструмента. Вопросы о фактах даются ей хуже.
 
 ### Коротко о результатах
 
-В сравнении автора на наборе R Embryo решила **137/362** задачи, а SmolLM2-360M-Instruct — **11/362**. Протокол даёт преимущество Embryo: ей знаком этот формат инструментов. В IFEval и тестах знаний впереди SmolLM2. При 8 192 токенах состояние одной последовательности занимало **20,1 МБ против 336 МБ**. Это не полная память процесса. [Сверить контрольные суммы файлов](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/SHA256SUMS).
+В сравнении автора на наборе R Embryo решила **139/362** задачи, а SmolLM2-360M-Instruct — **11/362**. Протокол даёт преимущество Embryo: ей знаком этот формат инструментов. В IFEval и тестах знаний впереди SmolLM2. При 8 192 токенах состояние одной последовательности занимало **20,1 МБ против 336 МБ**. Это не полная память процесса. [Сверить контрольные суммы файлов](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/SHA256SUMS).
 
 ![MetaTool: выбор инструмента и отказ. Сопоставление результатов ранжирования с опубликованными результатами генерации](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/benchmarks-v2_ru.png)
 
@@ -378,50 +382,32 @@ Embryo — **альфа-версия** модели Олега Кириченк�
 
 [Методика, доверительные интервалы и контрольные проверки R95](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.ru.md) · [Сводные данные](https://huggingface.co/infosave/Embryo-340M-cmf/tree/main/benchmarks) · [Скрипт проверки](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/verify.py)
 
-#### Как проверить выбор поля с помощью Python
-
-«Число вспышек **на одну лампу**» — это количество ламп, число вспышек каждой лампы или их произведение? [Модуль R96](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.ru.md) решает только эту задачу, когда тема уже известна. Две небольшие классификационные головы (`unit17-0.fcd` и `unit18-0.fcd`) оценивают четыре класса: число групп, величина на группу, произведение и «другое». Программа складывает их оценки. На вход поступает **заранее вычисленный вектор из 864 признаков Q12**, а не текст запроса. Кодировщик в комплект не входит. Векторы подготовлены на 20 синтетических семействах R97 со словарём заведомо правильной темы.
+#### Как проверить записи на Python
 
 ```bash
-hf download infosave/Embryo-340M-cmf --include 'roles/*' 'benchmarks/*' --local-dir embryo-check
-python3 embryo-check/roles/roles.py
+hf download infosave/Embryo-340M-cmf --include 'benchmarks/*' --local-dir embryo-check
 python3 embryo-check/benchmarks/verify.py
 ```
 
-[Программа оценки](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/roles.py) использует только стандартную библиотеку Python 3.9+. Поле выбрано верно в **64/80** случаях: **32/40 на русском** и **32/40 на английском**. Для примеров, прошедших исходный фильтр тем, результат — **51/65**. По отдельности головы набрали 62/80 и 65/80: вместе они не превзошли лучшую из них. Это не число успешно выполненных вызовов. Второй скрипт проверяет сводные показатели и интервалы, а не запускает модель. Для обоих скриптов веса CMF не нужны.
+Скрипт пересчитывает показатели и интервалы, приведённые выше, модель при этом не запускается. Более ранний опыт с выбором величины (две головы FCD на сохранённых признаках, 64/80) лежит в папке [roles](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.ru.md).
 
 ### Файлы CMF
 
 | Файл | Размер | Поднабор BFCL v4, % | M4 GPU, ток/с | M4 CPU, ток/с | Перплексия |
 |---|---|---|---|---|---|
-| [embryo-340m-one-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) | 676 МБ | — | — | — | — |
-| [embryo-340m-alpha-tools-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | 672 МБ | 37,7 | 323 | 225 | 22,95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1 322 МБ | **37,8** | 245 | 174 | 22,89 |
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · начните с него | 675 МБ | 37,7 | **342** | **225** | 22,95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1 322 МБ | 37,8 | 245 | 174 | 22,89 |
 | [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 МБ | 33,1 | 324 | 192 | 22,95 |
 | [embryo-340m-alpha-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-f16.cmf) | 685 МБ | 34,4 | 234 | 137 | 22,89 |
 
-Если нужны ядро, ветка инструментов и маршрутизатор, выберите файл с `tools` в имени (cortiq 0.9.39 или новее). Для работы только с ядром подойдёт один из двух файлов без `tools`. Файл Q8 примерно вдвое меньше соответствующего F16.
+В первом файле есть всё, что описано выше. `embryo-340m-one-q8_2f.cmf` это тот же файл под прежним именем. Веса не изменились, поэтому для чата его открывает и cortiq 0.9.39; памяти таблиц и полю `tools` нужен 0.9.51. F16 хранит ту же модель в полной точности, два файла без `tools` содержат только ядро. В этих трёх нет памяти таблиц, и поле `tools` они не читают.
 
-**Исходные измерения, а не новый тест скорости.** Скорость генерации на коротком запросе измерена на прежних весах той же формы. MacBook Air 15″ (M4, 24 ГБ): для GPU задано `CMF_EMBRYO_RESIDENT=1`, для CPU — `CMF_GPU=0`. Указана медиана трёх запусков с паузой 45 секунд перед каждым. Для Tools использован cortiq 0.9.39, для файлов только с ядром — 0.9.27. Перплексия во всех случаях измерялась на одних и тех же 4 096 токенах английского технического текста. BFCL здесь — авторский тест на 1 298 вызовах, а не полный рейтинг.
-
-### Исходный Tools Q8 · без ONE
-
-Сначала установите клиент Hugging Face (`hf`) и Cargo для Rust. Токенизатор и шаблон чата уже в файле CMF. Запускайте модель через cortiq, а не через загрузчик Transformers.
-
-```bash
-cargo install cortiq-cli --version 0.9.39 --features gpu
-hf download infosave/Embryo-340M-cmf embryo-340m-alpha-tools-q8_2f.cmf --local-dir .
-CMF_EMBRYO_RESIDENT=1 cortiq run embryo-340m-alpha-tools-q8_2f.cmf -p "Return a JSON object with the fields city and country for Paris."
-```
-
-SHA-256 файла Tools Q8: `7dd42a572539e1fb2ca6be3708088972d3f6c3a8a93e06a2f3b7c85a10f06af1`.
-
-По умолчанию используется жадное декодирование. Модель поддерживает английский и русский языки. На русском ответы обычно короче и менее надёжны. Если в ответе есть блок `<think>`, сервер возвращает его отдельно в поле `reasoning_content`.
+Скорость первого файла: `cortiq serve`, 80 токенов, медиана 15 запросов, cortiq 0.9.51 ([все устройства и замеры](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)): RTX 3060 768 ток/с на CUDA и 440 на Vulkan, i9-11900K 137. Остальные строки: короткий запрос на cortiq 0.9.39 (F16 tools) и 0.9.27, MacBook Air 15″, M4, 24 ГБ. Перплексия: одни и те же 4 096 токенов английского технического текста. BFCL: авторский прогон 1 298 вызовов, а не полный рейтинг.
 
 ### Сервер
 
 ```bash
-CMF_EMBRYO_RESIDENT=1 cortiq serve embryo-340m-alpha-tools-q8_2f.cmf --port 8000   # API, совместимый с OpenAI
+CMF_EMBRYO_RESIDENT=1 cortiq serve embryo.cmf --port 8000   # API, совместимый с OpenAI
 ```
 
 ```bash
@@ -430,14 +416,14 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   "messages": [{"role": "user", "content": "Write a Python function that reverses a string."}]}'
 ```
 
-**Вызов функций.** В системном сообщении опишите каждый инструмент отдельной строкой, как в примере ниже. Поле `x_cortiq_route` показывает, какая ветка ответила, а `tool_calls` — предложенные вызовы. До выполнения приложение должно проверить имя функции и её аргументы.
+**Вызов функций.** Передавайте функции в стандартном поле `tools`. Предложенный вызов придёт в `tool_calls`; верните его результат сообщением с ролью `tool`, и модель напишет ответ. Сервер ничего не выполняет: имя и аргументы сначала проверяет ваше приложение. Поле `x_cortiq_route` показывает, какая ветка ответила.
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "embryo", "temperature": 0,
-  "messages": [
-    {"role": "system", "content": "You have access to the following tools. To call a tool, reply with a JSON object inside <tool_call></tool_call> tags: {\"name\": <tool name>, \"arguments\": <arguments object>}.\nIf none of the provided tools can solve the user'"'"'s request, reply directly in plain text without calling a tool.\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"set_volume\", \"description\": \"Set the speaker volume\", \"parameters\": {\"type\": \"object\", \"properties\": {\"volume\": {\"type\": \"integer\"}}, \"required\": [\"volume\"]}}}\n</tools>"},
-    {"role": "user", "content": "Set the volume to 70"}]}'
+  "tools": [{"type": "function", "function": {"name": "set_volume", "description": "Set the speaker volume",
+    "parameters": {"type": "object", "properties": {"volume": {"type": "integer"}}, "required": ["volume"]}}}],
+  "messages": [{"role": "user", "content": "Set the volume to 70"}]}'
 # → "tool_calls": [{"type": "function", "function": {"name": "set_volume", "arguments": "{\"volume\":70}"}}]
 ```
 
@@ -447,7 +433,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 
 ### Примеры ответов
 
-Ниже — избранные ответы из исходного теста Tools Q8 с жадным декодированием. Запросы переведены с английского для удобства, фактические вызовы оставлены без перевода. Внешнее приложение предоставляет справочные карточки и обрабатывает запросы `lookup` и `terminal`. В Space команды оболочки только показываются и не выполняются. Пример ответа `NONE` не гарантирует, что модель всегда откажется при отсутствии подходящей карточки.
+Ниже — избранные ответы этой модели с жадным декодированием. Запросы переведены с английского для удобства, фактические вызовы оставлены без перевода. Внешнее приложение предоставляет справочные карточки и обрабатывает запросы `lookup` и `terminal`. В Space команды оболочки только показываются и не выполняются. Пример ответа `NONE` не гарантирует, что модель всегда откажется при отсутствии подходящей карточки.
 
 ![Модель выбирает действие, движок выполняет вычисление](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/tools_ru.png)
 
@@ -465,9 +451,9 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 
 В примере с баскетболом текстовый ответ означает только, что модель не вызвала инструмент для биржевых данных. Это не означает, что ответ верен по существу.
 
-### Исходные измерения модели
+### Измерения модели
 
-В таблицах — результаты первоначальной оценки автора. Это отдельные измерения, не связанные с экспериментами MetaTool, R96 и Hermes выше. Скрипт `benchmarks/verify.py` их не пересчитывает.
+Собственные прогоны автора, не связанные с опытами MetaTool и Hermes выше. Скрипт `benchmarks/verify.py` их не пересчитывает.
 
 #### Размер состояния и скорость
 
@@ -489,16 +475,16 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 
 | Тест · жадное декодирование (% или число успешных задач) | База | Альфа |
 |---|---|---|
-| IFEval, строгая оценка всего запроса | 7,95 | **24,77** |
-| IFEval, строгая оценка отдельных инструкций | 11,51 | **38,61** |
-| BFCL v4, 1 298 вызовов | 25,65 | **37,75** |
+| IFEval, строгая оценка всего запроса | 7,95 | **26,99** |
+| IFEval, строгая оценка отдельных инструкций | 11,51 | **40,53** |
+| BFCL v4, 1 298 вызовов | 25,65 | **37,67** |
 | BFCL v4, простые запросы к реальным API (live simple) | 12,79 | **27,91** |
-| BFCL v4, ни один инструмент не подходит (irrelevance) | 2,08 | **73,75** |
-| BFCL v4, простые вызовы Python | **47,50** | 43,75 |
-| Набор R · 362 агентские задачи с карточками и инструментами движка | 123/362 | **137/362** |
+| BFCL v4, ни один инструмент не подходит (irrelevance) | 2,08 | **74,58** |
+| BFCL v4, простые вызовы Python | **47,50** | 44,00 |
+| Набор R · 362 агентские задачи с карточками и инструментами движка | 123/362 | **139/362** |
 | Набор R, вопросы по выводу команд (table) | 40 из 40 | 39 из 40 |
 
-Базовая модель прошла предобучение на 37,5 млрд токенов. Для альфа-версии предобучение продолжили, затем обучили модель следовать инструкциям и вызывать инструменты, провели обучение с подкреплением и добавили отдельную ветку инструментов. Здесь приведены результаты альфа-версии F16 с серверной маршрутизацией, **не** Q8 из Space. Вопросы по выводу команд (39/40) — лишь часть набора R.
+Базовая модель прошла предобучение на 37,5 млрд токенов. Для альфа-версии предобучение продолжили, затем обучили модель следовать инструкциям и вызывать инструменты, провели обучение с подкреплением и добавили отдельную ветку инструментов. Столбец «Альфа» это опубликованный файл Q8 с серверной маршрутизацией, cortiq 0.9.51, RTX 3060; через стандартное поле `tools` все 1 298 ответов BFCL те же. Вопросы по выводу команд (39/40) — лишь часть набора R.
 
 В части обучающих диалогов встречались те же типы инструкций, что и в IFEval. На 541 запросе в переводе на русский автор получил 23,8 % при строгой оценке всего запроса. На русском MGSM показатель 250/250 относится к языку блока `<think>`, **не** к числу правильных решений.
 
@@ -513,17 +499,17 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 | Весь процесс, 512 → 8192 токенов | 1,12 → 1,12 ГБ | 0,34 → 2,52 ГБ |
 | Генерация на 512 токенах, ток/с | 321 | 146 |
 | Генерация на 8192 токенах, ток/с | 293 | 93 |
-| BFCL v4, 1298 вызовов | 37,8 | 12,6 |
-| BFCL v4, простой Python | 43,8 | 1,8 |
+| BFCL v4, 1298 вызовов | 37,7 | 12,6 |
+| BFCL v4, простой Python | 44,0 | 1,8 |
 | BFCL v4, простые запросы к реальным API (live simple) | 27,9 | 0,4 |
-| Набор R, 362 агентские задачи с карточками и инструментами движка | 137 | 11 |
-| IFEval, строгая оценка запросов и инструкций | 31,7 | 38,5 |
+| Набор R, 362 агентские задачи с карточками и инструментами движка | 139 | 11 |
+| IFEval, строгая оценка запросов и инструкций | 33,8 | 38,5 |
 | ARC-Easy, acc_norm | 38,6 | 49,1 |
 | ARC-Challenge, acc_norm | 24,2 | 34,0 |
 | MMLU, acc_norm | 26,8 | 32,0 |
 | HellaSwag, acc_norm | 31,9 | 56,7 |
 
-Это **результаты автора при заданных условиях**, а не баллы из опубликованного рейтинга. Скорость и память: cortiq 0.9.27, Q8_2f, GPU M4, медиана трёх запусков. В BFCL для Embryo F16 и SmolLM2 Q8_2f использованы один формат запроса и одна процедура проверки. Для набора R, IFEval и тестов знаний обе модели запускались в F16 в одной среде оценки. Использованы проверка Google для IFEval и задания с пропусками (acc_norm) для тестов знаний. Здесь в строке IFEval объединены строгие оценки всего запроса и отдельных инструкций, а не только запроса.
+Это **результаты автора при заданных условиях**, а не баллы из опубликованного рейтинга. Скорость и память: cortiq 0.9.27, Q8_2f, GPU M4, медиана трёх запусков. BFCL, набор R и IFEval: Embryo это опубликованный файл Q8, SmolLM2 в BFCL идёт в Q8_2f, в двух других в F16; запросы и проверка одинаковые (для IFEval проверка Google). Тесты знаний: обе модели в F16, задания с пропусками (acc_norm). Здесь в строке IFEval объединены строгие оценки всего запроса и отдельных инструкций, а не только запроса.
 
 Формат имеет значение: набор R проверяет тот протокол работы агента, которому обучали Embryo. В IFEval и тестах знаний результат SmolLM2 выше.
 
@@ -555,7 +541,9 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 
 Это не универсальный и не автономный помощник. В исходных агентских тестах модель исправила команду в **1 из 19** случаев и составила цепочку из двух команд в **1 из 27**. В MGSM точность составила всего **1–3 %** на каждом языке. В GPQA и MMLU-Pro результат близок к случайному выбору. Даже правильно оформленные команды, числа и объяснения могут быть ошибочными.
 
-При интеграции с агентом задайте список разрешённых инструментов, проверяйте аргументы и содержимое карточек, требуйте подтверждения действий, меняющих состояние системы. Не передавайте непроверенный ответ модели напрямую в командную оболочку. Служба памяти, подтверждения и отзыв доступа из лабораторного эксперимента не входят в файл модели.
+При интеграции с агентом задайте список разрешённых инструментов, проверяйте аргументы и содержимое карточек, требуйте подтверждения действий, меняющих состояние системы. Не передавайте непроверенный ответ модели напрямую в командную оболочку. Служба подтверждений из лабораторного эксперимента не входит в файл модели.
+
+Память таблиц лучше всего читает обычные формулировки. На вопросы, которые независимый автор написал вольно, она чаще отказывалась отвечать, но ни разу не ошиблась. Подходят таблицы из трёх колонок с группами и целыми числами. Уверенное прочтение тоже может быть неверным, поэтому смотрите на операцию и колонку.
 
 ### Авторство и лицензия
 
@@ -567,60 +555,70 @@ Apache-2.0. Заявки на патенты США, поданные в USPTO: 
 
 [English](#english) · [Русский](#русский) · **[简体中文](#中文)**
 
-### ONE · 使用单个模型文件运行
+**用日常语言（英语或俄语）询问你的表格。** 只需一个 675 MB 的文件：模型读懂问题并选择运算和列，由 **cortiq** 引擎完成计算。为新表格给出一个示例，它就能回答同类的其他问题，数字、行和语言都可以不同。学到的内容保存在模型文件内。函数调用、精确卡片和对话也使用同一个文件。
 
-[**下载 ONE · 676 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) · [安装、测试与格式](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md)
+[**在浏览器中试用**](https://infosave-embryo-340m.hf.space/?lang=zh) · [**下载 · 675 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [表格记忆](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [安装、服务器与格式](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
 
-**编译 Cortiq 后只需下载一个模型文件。** ONE 包含原有 Tools Q8 权重、分词器、路由器、22 张参考卡片、一个工具接口示例、智能体提示词、三项真实推理测试，以及两个 FCD 头和测试输入。运行时无需 Python、额外模型文件或网络。这是重新封装，不是重新训练。
+| | |
+|---|---:|
+| 每种方法只给一个示例后，关于表格的新问题 | **234 题中答对 204 题**，30 题未作答，无错误答案 |
+| 带有表格无法处理的条件的问题 | **86 题全部拒绝** |
+| 函数调用，BFCL v4，1,298 题 | **37.7%** |
+| 单个对话的状态，512 至 131,072 个 token | **20.1 MB** |
+| 生成速度，RTX 3060 · M4 GPU · M4 CPU | **768 · 342 · 225 token/秒** |
 
-**请使用下面指定提交的预览版**（新版稳定 Rust/Cargo、C/C++ 编译器、curl 和 tar；在 macOS/Linux 空目录中运行）。已发行的 Cortiq 0.9.39 可验证文件，但**不支持 ONE 命令**。使用前请核对 SHA-256。
+![关于表格的问题：模型选择运算和列，引擎负责计算](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/table_zh.png)
 
-SHA-256: `b361131639ba97fdee52812f05f8373ac279b81a5fd5613533364383b8b34e37`
+### 开始使用
 
 ```bash
-curl -fL -o cortiq-src.tar.gz https://github.com/infosave2007/cmf/archive/a1955a31544587d75766a13317d6bd76905ac32a.tar.gz
-tar -xzf cortiq-src.tar.gz
-cd cmf-a1955a31544587d75766a13317d6bd76905ac32a
-CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --locked --release -p cortiq-cli
-export PATH="$PWD/target/release:$PATH"
-curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf
-shasum -a 256 ONE.cmf
-CMF_GPU=0 cortiq selftest ONE.cmf
-cortiq run ONE.cmf -p 'Embryo 指南'
-cortiq memory remember ONE.cmf --key 'Atlas 备份日期' --answer '每周五' --out personal.cmf
-cortiq run personal.cmf -p 'Atlas 备份日期?'
-CMF_BUILTIN_HELP=0 CMF_SERVE_SLOTS=1 cortiq serve ONE.cmf --host 127.0.0.1 --port 8000
+cargo install cortiq-cli --version 0.9.51 --features gpu
+curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
+shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
+CMF_GPU=0 cortiq selftest embryo.cmf   # 检查整个文件：权重、卡片、实时问题
+
+cortiq agent embryo.cmf --project demo -p 'Which school has the most pupils in total?' \
+  --table $'id,classes,pupils_per_class\nNorth,24,22\nRiver,18,27\nHill,30,19'   # 答案：Hill
+
+cortiq run embryo.cmf      # 终端对话
+CMF_FIELD_PROJECT=demo cortiq serve embryo.cmf --host 127.0.0.1 --port 8000   # 兼容 OpenAI 的服务器
 ```
 
-**开始使用。** `cortiq run ONE.cmf` 打开终端对话，最多保留七轮完整问答。`cortiq agent ONE.cmf -p '…'` 让模型根据输入选择操作。仅支持本地计算和参考卡片查找，不执行系统命令。`/weather Paris` 只展示调用建议，不查询天气。Hermes 可使用 Chat Completions 地址 `http://127.0.0.1:8000/v1`，请传入对话历史并先禁用工具。
+Linux、macOS 和 Windows 的现成程序见 [releases](https://github.com/infosave2007/cmf/releases)。运行时不需要 Python、其他文件或网络。请用 cortiq 打开文件，不要用 Transformers 加载器。默认采用贪心解码；`<think>` 块会单独放在 `reasoning_content` 字段中返回。
 
-**保存什么？** 个人卡片由用户明确添加，按问题别名精确匹配，不进行语义学习。每次请使用新文件名。文件和命令行均为明文，请勿公开私人副本。FCD 用已保存的特征复测（64/80），不参与新输入的实时路由。R97 是独立的实验室智能体。Space 和下方旧版命令仍使用原始 Tools Q8。
+**在聊天客户端中。** 在 Hermes 或任何兼容 OpenAI 的客户端中填写 `http://127.0.0.1:8000/v1`，把问题和表格（CSV 或从电子表格复制）放进同一条消息即可得到答案。文件中的 `demo` 项目认识剧院、学校、酒店和果园。
 
-**加速。** 在同一条服务器命令前设置变量。Apple Metal：`CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`。Linux Vulkan：`CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`。NVIDIA CUDA：使用 `--features cuda` 重新编译，并设置 `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`。请在日志中核对实际设备。CPU：`CMF_GPU=0`。
+**使用显卡。** 在同一条命令前加上变量。Apple：`CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`。Vulkan：`CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`。NVIDIA CUDA：安装时加 `--features cuda`，再设置 `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`。任何机器都可用 `CMF_GPU=0` 在 CPU 上运行。
 
-**解码速度** · [方法与样本](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md)。RTX 3060：**CUDA 776 词元/秒**，Vulkan 445。M4：Metal 312，CPU 240。i9-11900K：CPU 149（7 线程）。预热后五次 80 词元流式请求的中位数，不是首词元延迟，不含卡片命中。
+### 教它你自己的表格
 
-**原始文件与在线演示**
+```bash
+schema='{"project":"mine","topic":"bakery","a":"trays","b":"buns_per_tray","en":{"entity":"bakery","a":"trays","b":"buns per tray","mul":"buns"},"ru":{"entity":"пекарня","a":"противни","b":"булочки на одном противне","mul":"булочки"}}'
+q='How many buns are there in all the bakeries together?'
+csv=$'id,trays,buns_per_tray\nAnna,12,24\nBella,20,16\nCarlo,9,30'
 
-[**在线试用**](https://infosave-embryo-340m.hf.space/?lang=zh) · [比较评测结果](https://infosave-embryo-340m.hf.space/?lang=zh#measured) · [测试字段选择](https://infosave-embryo-340m.hf.space/?lang=zh#roles) · [方法与数据](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.zh.md)
+# 1. 给出一个示例。此时不写入任何内容；请核对 op=sum、column=mul、answer=878。
+cortiq agent embryo.cmf --project mine --topic bakery --preview "$schema" -p "$q" --table "$csv"
+# 2. 确认后，方法写入新文件。
+cortiq memory learn embryo.cmf --schema "$schema" -p "$q" --table "$csv" --confirm sum:mul:878 --out mine.cmf
+# 3. 新进程、另一种语言、不同的行。
+cortiq agent mine.cmf --project mine -p 'Сколько всего булочек во всех пекарнях?' \
+  --table $'buns_per_tray,id,trays\n12,Dora,10\n36,Emil,6'   # 答案：336
+```
 
-试试在线演示：修改四个文件各自的行数，再问其中两个文件一共有多少行。模型选择表格中的行和运算方式，由 **cortiq** 引擎完成加法。查看调用参数，就能判断模型是否选对了数据。
+文件约增大 300 字节。其中保存名称和方法，不保存表格或答案。可用方法：求和、最小、最大、哪一行最少、哪一行最多，对象为组数、每组数量或两者之积。`cortiq memory revoke` 可移除某个方法。文件内容未加密，请勿公开含有私人名称的副本。
 
-**Space 使用 [Tools Q8 · 672 MB](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf)。** 原有四个 CMF 文件均未改动。上一版新增的是可选的 [FCD 字段选择模块](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.zh.md)和[可核查的评测结果](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.zh.md)，并非新的语言模型。
+**何时不作答。** 引擎总是计算整张表，因此带条件的问题（如“红色座位”“前两所学校”）会被拒绝。主题不认识的词会在回复中列出；若其余部分能读懂，回复还会给出对问题的理解，供你确认。
 
-| 可以尝试什么 | 看点 |
-|---|---|
-| **在线 · Tools Q8** | 查看模型建议调用的函数及其 JSON 参数。生成一条终端命令并不代表获得了执行许可。 |
-| **离线 · 两个 FCD 文件** | 给定主题后，判断问题指的是哪个量。仅用 Python 即可复现 **64/80** 的正确选择。 |
-| **实验室 · 已验证的卡片** | 在 80 张新表上，R97 系统将模型调用次数从 **221 次减至 151 次**，两种情况下均解决 **47/80** 个问题。这是独立的 Hermes 实验，并非在线模型文件的内置功能。 |
+**“哪个量”技能（DTG-MA）。** “多少排”“每排多少座”“总共多少座”是三个不同的量。覆盖全部 16 层神经元的软掩码（245 KB）负责区分它们。掩码只在处理一个问题时生效，权重既不改变也不复制。在 80 个主题未用于训练的问题上：63 个正确，4 个错误，13 个未作答。
 
-Embryo 是 Oleg Kirichenko 设计的 **alpha 版**模型。核心有 3.4 亿参数，每个 token 约激活 1.7 亿个参数，使用 381 亿个 token 从零开始训练。Tools 文件还包含一个单独训练的函数调用分支。该模型擅长生成结构化输出和在特定范围内选择工具，不擅长事实问答或自主操作。
+**精确卡片与工具。** `cortiq memory remember` 保存问题及其答案，`cortiq memory tool` 登记函数。工具调用只是建议，文件中的任何内容都不能执行命令。[命令说明](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)。
 
-**也可以复现失败案例。** Space 使用的模型在本地 macOS CPU 上通过了 [24 组数字中的 23 组](https://huggingface.co/spaces/infosave/embryo-340m/blob/86f2cf7c2f02a71a12e37b2d05c6d3ba48e2fa11/probe_results.json)。三个固定英文问题各改动八次数值，只在实际的表格工具调用与最终答案均正确时才算通过。唯一一次错误把 `debug.log` 写成了 `bug.log`，可在评测页打开并重试。这不是对新问题准确率的估计。
+Embryo 是 Oleg Kirichenko 设计的 **alpha 版**模型。核心有 3.4 亿参数，每个 token 约激活 1.7 亿个，使用 381 亿个 token 从零训练；函数调用由单独训练的分支处理。它擅长结构化输出和工具选择，不擅长事实问答。
 
 ### 结果概览
 
-在下文的作者对比实验中，Embryo 解决了 R 集的 **137/362** 个任务，SmolLM2-360M-Instruct 则为 **11/362**。这套测试采用了 Embryo 熟悉的工具格式，对它较有利。SmolLM2 在 IFEval 和知识测试中领先。在 8,192 个 token 时，两者每条序列的状态分别占 **20.1 MB 和 336 MB**，不是进程总内存。[校验发布文件](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/SHA256SUMS)。
+在下文的作者对比实验中，Embryo 解决了 R 集的 **139/362** 个任务，SmolLM2-360M-Instruct 则为 **11/362**。这套测试采用了 Embryo 熟悉的工具格式，对它较有利。SmolLM2 在 IFEval 和知识测试中领先。在 8,192 个 token 时，两者每条序列的状态分别占 **20.1 MB 和 336 MB**，不是进程总内存。[校验发布文件](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/SHA256SUMS)。
 
 ![MetaTool 工具选择与拒绝：候选排序结果与论文中生成式模型得分的对照](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/benchmarks-v2_zh.png)
 
@@ -656,50 +654,32 @@ Embryo 是 Oleg Kirichenko 设计的 **alpha 版**模型。核心有 3.4 亿参�
 
 [方法、置信区间与 R95 对照测试](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.zh.md) · [汇总数据](https://huggingface.co/infosave/Embryo-340M-cmf/tree/main/benchmarks) · [校验脚本](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/verify.py)
 
-#### 只用 Python 复现字段选择测试
-
-“**每盏灯**的闪烁次数”指的是灯的数量、每盏灯的闪烁次数，还是两者的乘积？[R96 模块](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.zh.md)只负责在已知主题时做出这个选择。两个小型分类头（`unit17-0.fcd` 和 `unit18-0.fcd`）分别对四类打分：组数、每组的量、乘积或其他。评分程序将两组得分相加。输入必须是**预先计算的 864 维 Q12 特征向量**，不能直接输入文本。包内不含编码器。输入来自 R97 的 20 类合成案例，构造特征时使用了正确主题的词汇表。
+#### 用 Python 核对记录
 
 ```bash
-hf download infosave/Embryo-340M-cmf --include 'roles/*' 'benchmarks/*' --local-dir embryo-check
-python3 embryo-check/roles/roles.py
+hf download infosave/Embryo-340M-cmf --include 'benchmarks/*' --local-dir embryo-check
 python3 embryo-check/benchmarks/verify.py
 ```
 
-[评分程序](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/roles.py)只使用 Python 3.9+ 标准库。字段选择正确 **64/80**，其中**俄语 32/40**、**英语 32/40**。在原主题筛选器放行的样本中，正确 **51/65**。两个分类头单独得分为 62/80 和 65/80；在这里，合并后没有超过较好的那个。这些不是端到端工具调用的成功次数。第二个脚本校验汇总计数和区间，不重跑模型推理。两个脚本都不需要 CMF 权重。
+该脚本重新计算上述计数和区间，不运行模型。早期关于选择“哪个量”的小型实验（两个 FCD 头，使用已保存的特征，64/80）见 [roles](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.zh.md)。
 
 ### CMF 文件
 
 | 文件 | 大小 | BFCL v4 子集，% | M4 GPU，token/秒 | M4 CPU，token/秒 | 困惑度 |
 |---|---|---|---|---|---|
-| [embryo-340m-one-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) | 676 MB | — | — | — | — |
-| [embryo-340m-alpha-tools-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | 672 MB | 37.7 | 323 | 225 | 22.95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1,322 MB | **37.8** | 245 | 174 | 22.89 |
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · 从这里开始 | 675 MB | 37.7 | **342** | **225** | 22.95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1,322 MB | 37.8 | 245 | 174 | 22.89 |
 | [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 MB | 33.1 | 324 | 192 | 22.95 |
 | [embryo-340m-alpha-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-f16.cmf) | 685 MB | 34.4 | 234 | 137 | 22.89 |
 
-如果需要核心、工具分支和路由器，请选择文件名中带 `tools` 的版本（cortiq 0.9.39 或更新版本）。如果只需要核心，可选不带 `tools` 的两个文件之一。Q8 的体积约为相应 F16 文件的一半。
+第一个文件包含上述全部功能。`embryo-340m-one-q8_2f.cmf` 是同一文件的旧名称。权重未变，因此 cortiq 0.9.39 也能打开它进行对话；表格记忆和 `tools` 字段需要 0.9.51。F16 文件是同一模型的全精度版本，两个不带 `tools` 的文件只含核心。这三个文件没有表格记忆，也不读取 `tools` 字段。
 
-**这是原始测量数据，并非本次重新测速。** 在形状相同的早期权重上测试短提示的解码速度。设备为 MacBook Air 15 英寸（M4，24 GB），GPU 设置 `CMF_EMBRYO_RESIDENT=1`，CPU 设置 `CMF_GPU=0`。每次运行前暂停 45 秒，取三次的中位数。Tools 使用 cortiq 0.9.39，仅含核心的文件使用 0.9.27。困惑度均在同一段 4,096 个 token 的英文技术文本上测量。这里的 BFCL 是作者对 1,298 次调用的评测，不是完整榜单。
-
-### 原始 Tools Q8 · 不含 ONE
-
-请先安装 Hugging Face 命令行工具（`hf`）和 Rust 的 Cargo。CMF 文件内含分词器和聊天模板，请用 cortiq 加载，不要用 Transformers 加载器。
-
-```bash
-cargo install cortiq-cli --version 0.9.39 --features gpu
-hf download infosave/Embryo-340M-cmf embryo-340m-alpha-tools-q8_2f.cmf --local-dir .
-CMF_EMBRYO_RESIDENT=1 cortiq run embryo-340m-alpha-tools-q8_2f.cmf -p "Return a JSON object with the fields city and country for Paris."
-```
-
-Tools Q8 的 SHA-256：`7dd42a572539e1fb2ca6be3708088972d3f6c3a8a93e06a2f3b7c85a10f06af1`。
-
-默认采用贪心解码。模型支持英语和俄语，俄语回答通常较短，可靠性也较低。如果输出中包含 `<think>` 块，服务器会将其单独放到 `reasoning_content` 字段中返回。
+第一个文件的速度：`cortiq serve`，80 个 token，15 次请求的中位数，cortiq 0.9.51（[全部设备与样本](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)）：RTX 3060 在 CUDA 上 768 token/秒，Vulkan 440，i9-11900K 137。其余各行：短提示，cortiq 0.9.39（F16 tools）与 0.9.27，MacBook Air 15 英寸，M4，24 GB。困惑度均在同一段 4,096 个 token 的英文技术文本上测得。BFCL 为作者对 1,298 次调用的评测，不是完整榜单。
 
 ### 服务器
 
 ```bash
-CMF_EMBRYO_RESIDENT=1 cortiq serve embryo-340m-alpha-tools-q8_2f.cmf --port 8000   # 兼容 OpenAI 的 API
+CMF_EMBRYO_RESIDENT=1 cortiq serve embryo.cmf --port 8000   # 兼容 OpenAI 的 API
 ```
 
 ```bash
@@ -708,14 +688,14 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   "messages": [{"role": "user", "content": "Write a Python function that reverses a string."}]}'
 ```
 
-**函数调用。** 如下所示，在系统消息中每行描述一个工具。通过 `x_cortiq_route` 查看由哪个分支作答，`tool_calls` 列出建议的调用。应用程序必须在执行前验证函数名称和参数。
+**函数调用。** 在标准的 `tools` 字段中提供函数。模型建议的调用在 `tool_calls` 中返回；将结果以 `tool` 角色的消息发回，模型就会写出回答。服务器不执行任何操作：函数名和参数须先由你的应用程序核对。`x_cortiq_route` 显示由哪个分支作答。
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "embryo", "temperature": 0,
-  "messages": [
-    {"role": "system", "content": "You have access to the following tools. To call a tool, reply with a JSON object inside <tool_call></tool_call> tags: {\"name\": <tool name>, \"arguments\": <arguments object>}.\nIf none of the provided tools can solve the user'"'"'s request, reply directly in plain text without calling a tool.\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"set_volume\", \"description\": \"Set the speaker volume\", \"parameters\": {\"type\": \"object\", \"properties\": {\"volume\": {\"type\": \"integer\"}}, \"required\": [\"volume\"]}}}\n</tools>"},
-    {"role": "user", "content": "Set the volume to 70"}]}'
+  "tools": [{"type": "function", "function": {"name": "set_volume", "description": "Set the speaker volume",
+    "parameters": {"type": "object", "properties": {"volume": {"type": "integer"}}, "required": ["volume"]}}}],
+  "messages": [{"role": "user", "content": "Set the volume to 70"}]}'
 # → "tool_calls": [{"type": "function", "function": {"name": "set_volume", "arguments": "{\"volume\":70}"}}]
 ```
 
@@ -725,7 +705,7 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 
 ### 输出示例
 
-以下示例选自 Tools Q8 原始评测，采用贪心解码。为方便阅读，问题译成了中文，实际调用保留原文。宿主应用提供参考卡片，并处理 `lookup` 或 `terminal` 请求。Space 只显示建议的命令，不执行它们。示例中的 `NONE` 不保证模型在所有不适用的情形下都会拒绝。
+以下示例选自本模型的输出，采用贪心解码。为方便阅读，问题译成了中文，实际调用保留原文。宿主应用提供参考卡片，并处理 `lookup` 或 `terminal` 请求。Space 只显示建议的命令，不执行它们。示例中的 `NONE` 不保证模型在所有不适用的情形下都会拒绝。
 
 ![模型选择操作，引擎负责计算](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/tools_zh.png)
 
@@ -743,9 +723,9 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 
 在篮球比赛的例子中，文本回答只表明模型没有调用股票工具，并不意味着答案符合事实。
 
-### 模型原始测量
+### 模型测量
 
-以下各表来自作者的原始评测，与前述 MetaTool、R96 和 Hermes 实验分开。`benchmarks/verify.py` 不会重新计算这些表格。
+以下为作者自己的评测，与前述 MetaTool 和 Hermes 实验分开，`benchmarks/verify.py` 不会重新计算这些表格。
 
 #### 状态大小与吞吐量
 
@@ -767,16 +747,16 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 
 | 测试 · 贪心解码（未标明次数时为百分比） | 基座 | Alpha |
 |---|---|---|
-| IFEval，提示级严格评分 | 7.95 | **24.77** |
-| IFEval，指令级严格评分 | 11.51 | **38.61** |
-| BFCL v4，1,298 次调用 | 25.65 | **37.75** |
+| IFEval，提示级严格评分 | 7.95 | **26.99** |
+| IFEval，指令级严格评分 | 11.51 | **40.53** |
+| BFCL v4，1,298 次调用 | 25.65 | **37.67** |
 | BFCL v4，简单真实请求（live simple） | 12.79 | **27.91** |
-| BFCL v4，无适用工具（irrelevance） | 2.08 | **73.75** |
-| BFCL v4，简单 Python 调用 | **47.50** | 43.75 |
-| R 集 · 362 个使用卡片与引擎工具的智能体任务 | 123/362 | **137/362** |
+| BFCL v4，无适用工具（irrelevance） | 2.08 | **74.58** |
+| BFCL v4，简单 Python 调用 | **47.50** | 44.00 |
+| R 集 · 362 个使用卡片与引擎工具的智能体任务 | 123/362 | **139/362** |
 | R 集，关于命令输出的问题（table） | 40/40 | 39/40 |
 
-基座模型在 375 亿个 token 上完成预训练。Alpha 版又进行了继续预训练、指令与工具训练和强化学习，并增加了独立的工具分支。这里的 alpha 结果使用 F16 与服务器路由，**不是** Space 中的 Q8。命令输出问题（39/40）只是 R 集的一部分，不代表所有智能体任务的成绩。
+基座模型在 375 亿个 token 上完成预训练。Alpha 版又进行了继续预训练、指令与工具训练和强化学习，并增加了独立的工具分支。alpha 一列为已发布的 Q8 文件，使用服务器路由，cortiq 0.9.51，RTX 3060；通过标准 `tools` 字段得到的 1,298 个 BFCL 回答完全相同。命令输出问题（39/40）只是 R 集的一部分，不代表所有智能体任务的成绩。
 
 一些训练对话采用了与 IFEval 相同类型的指令。在 541 条译成俄语的提示上，作者测得提示级严格得分为 23.8%。俄语 MGSM 的 250/250 指 `<think>` 块使用了俄语，**不是**答对的题数。
 
@@ -791,17 +771,17 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 | 整个进程，512 → 8,192 token | 1.12 → 1.12 GB | 0.34 → 2.52 GB |
 | 512 token 时解码，token/秒 | 321 | 146 |
 | 8,192 token 时解码，token/秒 | 293 | 93 |
-| BFCL v4，1,298 次调用 | 37.8 | 12.6 |
-| BFCL v4，简单 Python | 43.8 | 1.8 |
+| BFCL v4，1,298 次调用 | 37.7 | 12.6 |
+| BFCL v4，简单 Python | 44.0 | 1.8 |
 | BFCL v4，简单真实请求（live simple） | 27.9 | 0.4 |
-| R 集，362 个带卡片与引擎工具的智能体任务 | 137 | 11 |
-| IFEval，提示级与指令级严格 | 31.7 | 38.5 |
+| R 集，362 个带卡片与引擎工具的智能体任务 | 139 | 11 |
+| IFEval，提示级与指令级严格 | 33.8 | 38.5 |
 | ARC-Easy，acc_norm | 38.6 | 49.1 |
 | ARC-Challenge，acc_norm | 24.2 | 34.0 |
 | MMLU，acc_norm | 26.8 | 32.0 |
 | HellaSwag，acc_norm | 31.9 | 56.7 |
 
-这是**作者在同一套环境中的测量**，不是公开排行榜得分。速度与内存：cortiq 0.9.27、Q8_2f、M4 GPU，三次取中位数。BFCL 对 Embryo F16 和 SmolLM2 Q8_2f 使用相同的提示格式与判定器。R 集、IFEval 和知识测试都在同一评测框架中使用 F16。IFEval 使用 Google 的判定器，知识测试使用完形填空评分（acc_norm）。这里的 IFEval 行综合了提示级和指令级严格得分，并非仅提示级准确率。
+这是**作者在同一套环境中的测量**，不是公开排行榜得分。速度与内存：cortiq 0.9.27、Q8_2f、M4 GPU，三次取中位数。BFCL、R 集和 IFEval：Embryo 为已发布的 Q8 文件；SmolLM2 在 BFCL 中为 Q8_2f，另两项为 F16，提示与判定器相同（IFEval 使用 Google 的判定器）。知识测试：两者均为 F16，采用完形填空评分（acc_norm）。这里的 IFEval 行综合了提示级和指令级严格得分，并非仅提示级准确率。
 
 测试格式会影响结果：R 集使用了 Embryo 训练时接触过的智能体协议。SmolLM2 在 IFEval 和知识测试中表现更好。
 
@@ -833,7 +813,9 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 
 这不是通用或自主运行的助手。在原始智能体测试中，修复失败命令的成功次数为 **1/19**，连续执行两条命令的成功次数为 **1/27**。两种语言的 MGSM 准确率都只有 **1–3%**。GPQA 和 MMLU-Pro 的成绩接近随机猜测。即使格式正确，命令、数字和解释也可能出错。
 
-接入智能体时，应设置工具白名单，验证参数与卡片内容，并要求对会改变系统状态的操作进行审批。不要将未经验证的模型输出直接送入命令行解释器。模型文件本身不包含实验室中的记忆服务、审批或撤销机制。
+接入智能体时，应设置工具白名单，验证参数与卡片内容，并要求对会改变系统状态的操作进行审批。不要将未经验证的模型输出直接送入命令行解释器。模型文件不包含实验室中的审批服务。
+
+表格记忆最适合常规问法。对于独立作者随意撰写的问题，它多数选择不作答，但没有给出错误答案。适用于由分组和整数构成的三列表格。自信的理解仍可能有误，请核对运算和列。
 
 ### 署名与许可
 

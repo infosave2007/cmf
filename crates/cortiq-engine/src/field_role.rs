@@ -5,7 +5,8 @@
 //! `down_proj`, and the q8_2f format already keeps one factor per column, so
 //! the skill runs on the backbone's own codes: no second copy of the weights,
 //! nothing to load per request. The factors are put back after every question;
-//! the backbone itself never changes.
+//! the backbone itself never changes. An f16 matrix has no such factor, so a
+//! mapped one takes it beside its weights for the length of a question.
 //!
 //! The skill reads the schema's labels and the question and answers with one
 //! letter. It never sees table values.
@@ -170,15 +171,19 @@ impl RoleSkill {
         ensure!(
             downs
                 .iter()
-                .all(|d| d.columns().is_some_and(|c| c.len() == INTER)),
-            "the role skill needs q8_2f feed-forward weights"
+                .all(|d| d.cols() == INTER && d.columns().is_some()),
+            "the role skill needs q8_2f or mapped f16 feed-forward weights"
         );
         Ok(downs
             .into_iter()
             .zip(self.gains.as_chunks::<INTER>().0)
             .map(|(d, g)| {
                 let old = d.columns().unwrap_or_default().to_vec();
-                d.set_columns(old.iter().zip(g).map(|(c, g)| c * g).collect());
+                // f16 weights have no factors of their own: the skill's alone.
+                d.set_columns(match old.is_empty() {
+                    true => g.to_vec(),
+                    false => old.iter().zip(g).map(|(c, g)| c * g).collect(),
+                });
                 old
             })
             .collect())

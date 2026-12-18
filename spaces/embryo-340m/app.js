@@ -2,22 +2,21 @@
 const ASSETS = "https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/";
 const DEMO = "https://huggingface.co/spaces/infosave/embryo-340m/resolve/main/assets/embryo_o1_demo_";
 
-// Measured on the release files (tools files cortiq 0.9.39, alpha files 0.9.27; speed on the previous weights of the same
-// shape, perplexity and quality on the 11.12 weights): file, size, M4 GPU decode, M4 CPU decode, perplexity on one text.
+// The first file: cortiq 0.9.51, 18.12. The others: tools f16 cortiq 0.9.39, alpha files 0.9.27. Columns: file, size, M4 GPU decode, M4 CPU decode, perplexity on one text.
 const FILES = [
+  ["embryo-340m-alpha-tools-q8_2f.cmf", "675 MB", "342", "225", "22.95"],
   ["embryo-340m-alpha-tools-f16.cmf", "1,322 MB", "245", "174", "22.89"],
-  ["embryo-340m-alpha-tools-q8_2f.cmf", "672 MB", "323", "225", "22.95"],
   ["embryo-340m-alpha-f16.cmf", "685 MB", "234", "137", "22.89"],
   ["embryo-340m-alpha-q8_2f.cmf", "348 MB", "324", "192", "22.95"],
 ];
 const QUALITY = [
-  ["IFEval, prompt strict", "7.95", "24.77"],
-  ["IFEval, instruction strict", "11.51", "38.61"],
-  ["BFCL v4, 1298 calls", "25.65", "37.75"],
+  ["IFEval, prompt strict", "7.95", "26.99"],
+  ["IFEval, instruction strict", "11.51", "40.53"],
+  ["BFCL v4, 1298 calls", "25.65", "37.67"],
   ["BFCL v4, live", "12.79", "27.91"],
-  ["BFCL v4, irrelevance", "2.08", "73.75"],
-  ["BFCL v4, simple Python", "47.50", "43.75"],
-  ["Set R, 362 agent tasks", "123", "137"],
+  ["BFCL v4, irrelevance", "2.08", "74.58"],
+  ["BFCL v4, simple Python", "47.50", "44.00"],
+  ["Set R, 362 agent tasks", "123", "139"],
   ["Set R, table tasks", "40 / 40", "39 / 40"],
 ];
 
@@ -29,8 +28,9 @@ const T = {
     feats: [
       ["Memory does not grow", "20.1 MB of state per sequence at any context length; the whole process grows by 6 MB from 512 to 131,072 tokens."],
       ["The engine computes", "calc and table run inside cortiq; the model only says what to compute. 39 of 40 table tasks."],
+      ["Table memory", "One example teaches a question about a table; after that, other numbers, rows and the other language. 204 of 234 new questions answered right, 30 declined, none wrong."],
       ["Quick-access cards", "lookup fetches a reference card, the model fills its template and proposes a command; NONE when no card fits."],
-      ["Function calls", "OpenAI-format tool calls: BFCL v4 37.8 %, and a plain answer when no tool fits; a router sends tool requests to a task trained over the frozen core."],
+      ["Function calls", "OpenAI-format tool calls: BFCL v4 37.7 %, and a plain answer when no tool fits; a router sends tool requests to a task trained over the frozen core."],
     ],
     linkModel: "Model", tabTests: "Tests", tabChat: "Chat", tabHow: "How it works", tabMeasured: "Measured",
     loading: "The model is loading, it takes a few seconds.",
@@ -41,16 +41,17 @@ const T = {
     send: "Send", reset: "New dialog",
     chatFoot: "Examples and typed prompts use the same model. Up to 7 recent completed exchanges fit in one request. New dialog clears the history. This alpha may still miss context. English and Russian · 320 tokens per reply.",
     chatEmpty: "Ask something, or start with an example above.",
+    capTable: "The model reads the question and picks the operation and the column; the engine computes over the whole table.",
     capDemo: "Embryo-340M with an O(1) state against SmolLM2-360M with a KV cache: 8K context, MacBook Air M4 24 GB, q8_2f, real answers streamed as recorded locally with cortiq. 20.1 MB per sequence against 336 MB (16.7× less), 293 against 93 tok/s (3.1× faster: 4,688 against 1,488 tokens in 16 s).",
     capMemory: "Memory and speed against the context length, measured on a fanless MacBook Air M4. The KV-cache line is calculated.",
     capTools: "The engine computes, the model decides: exact numbers come from calc and table, commands from reference cards.",
     capArch: "One token through the network: 12 gated-delta mixers, 4 bounded anchors, one of 4 experts chosen by resonance in every layer.",
     mSpeed: "Files and speed", mFile: "File", mSize: "Size", mGpu: "M4 GPU, tok/s", mCpu: "M4 CPU, tok/s", mQual: "Perplexity",
-    mSpeedNote: "Decode on a short prompt, MacBook Air 15″ (Apple M4, 24 GB, fanless); GPU with CMF_EMBRYO_RESIDENT=1, CPU with CMF_GPU=0; tools files with cortiq 0.9.39, alpha files with 0.9.27. The tools files carry the core and the tools task with its router; the alpha files are the core alone. Speed was measured on the previous weights of the same shape. Perplexity: the same 4,096 tokens of English text for every file. This Space runs the tools q8_2f file; the quality numbers below are measured on the tools f16 file.",
+    mSpeedNote: "Decode on a short prompt, MacBook Air 15″ (Apple M4, 24 GB, fanless); GPU with CMF_EMBRYO_RESIDENT=1, CPU with CMF_GPU=0. The first file has everything: the core, function calls, cards and table memory; cortiq 0.9.51. It is the file this Space runs, and the quality numbers below are measured on it. The f16 file (0.9.39) is the same model at full precision, the alpha files (0.9.27) are the core alone; they have no table memory. Perplexity: the same 4,096 tokens of English text for every file.",
     mQuality: "Quality, greedy decoding", mCheck: "Check", mBase: "Base", mAlpha: "Alpha",
     mQualityNote: "Base: the same network after 37.5 B tokens of pre-training. Alpha: + 0.56 B tokens of continued pre-training with more Russian text, full-model instruction and tool training and one round of reinforcement on its own verified answers. Part of the IFEval gain comes from training dialogues of the same instruction types. GPQA and MMLU-Pro stay at chance level: knowledge is not the strength of a 340M model.",
     mVs: "Next to SmolLM2-360M-Instruct",
-    mVsNote: "Speed and memory: cortiq 0.9.27, both q8_2f files, MacBook Air 15″ (Apple M4, 24 GB, fanless), GPU, median of three. BFCL: SmolLM2's q8_2f file through the same prompt format and checker (its f16 file does no better on the first 110 tasks). Set R, IFEval and the knowledge tests: both f16 files in one harness; IFEval with Google's checker (SmolLM2's card gives 41.0 from lighteval), knowledge tests as cloze (acc_norm). SmolLM2 is ahead on knowledge and IFEval: it read 105 times more text.",
+    mVsNote: "Speed and memory: cortiq 0.9.27, both q8_2f files, MacBook Air 15″ (Apple M4, 24 GB, fanless), GPU, median of three. BFCL: SmolLM2's q8_2f file through the same prompt format and checker (its f16 file does no better on the first 110 tasks). Embryo on BFCL, Set R and IFEval: the published q8_2f file, cortiq 0.9.51. SmolLM2 on Set R and IFEval, and both models on the knowledge tests: f16 files in the same harness; IFEval with Google's checker (SmolLM2's card gives 41.0 from lighteval), knowledge tests as cloze (acc_norm). SmolLM2 is ahead on knowledge and IFEval: it read 105 times more text.",
     vs: [
       ["Parameters", "340 M (170 M active)", "362 M"],
       ["Pre-training text, tokens", "38.1 B", "4 T"],
@@ -59,11 +60,11 @@ const T = {
       ["Whole process, 512 → 8,192 tokens", "1.12 → 1.12 GB", "0.34 → 2.52 GB"],
       ["Decode at 512 tokens, tok/s", "321", "146"],
       ["Decode at 8,192 tokens, tok/s", "293", "93"],
-      ["BFCL v4, 1,298 calls", "37.8", "12.6"],
-      ["BFCL v4, simple Python", "43.8", "1.8"],
+      ["BFCL v4, 1,298 calls", "37.7", "12.6"],
+      ["BFCL v4, simple Python", "44.0", "1.8"],
       ["BFCL v4, live simple", "27.9", "0.4"],
-      ["Set R, 362 agent tasks with cards and engine tools", "137", "11"],
-      ["IFEval, prompt and instruction strict", "31.7", "38.5"],
+      ["Set R, 362 agent tasks with cards and engine tools", "139", "11"],
+      ["IFEval, prompt and instruction strict", "33.8", "38.5"],
       ["ARC-Easy, acc_norm", "38.6", "49.1"],
       ["ARC-Challenge, acc_norm", "24.2", "34.0"],
       ["MMLU, acc_norm", "26.8", "32.0"],
@@ -101,8 +102,9 @@ const T = {
     feats: [
       ["Память не растёт", "20,1 МБ состояния на последовательность при любой длине контекста; весь процесс прибавляет 6 МБ от 512 до 131 072 токенов."],
       ["Считает движок", "calc и table выполняются внутри cortiq, модель только говорит, что посчитать. 39 из 40 табличных задач."],
+      ["Память таблиц", "Вопросу к таблице учит один пример, дальше меняются числа, строки и язык. Из 234 новых вопросов 204 отвечены верно, 30 без ответа, неверных нет."],
       ["Карточки быстрого доступа", "lookup приносит справочную карточку, модель заполняет шаблон и предлагает команду; NONE, если карточки нет."],
-      ["Вызовы функций", "Вызовы в формате OpenAI: BFCL v4 37,8 %, и обычный ответ, если инструмента нет; роутер отправляет запросы с инструментами в задачу, обученную поверх замороженного ядра."],
+      ["Вызовы функций", "Вызовы в формате OpenAI: BFCL v4 37,7 %, и обычный ответ, если инструмента нет; роутер отправляет запросы с инструментами в задачу, обученную поверх замороженного ядра."],
     ],
     linkModel: "Модель", tabTests: "Тесты", tabChat: "Чат", tabHow: "Как устроена", tabMeasured: "Измерения",
     loading: "Модель загружается, это займёт несколько секунд.",
@@ -113,16 +115,17 @@ const T = {
     send: "Отправить", reset: "Новый диалог",
     chatFoot: "Кнопки и ручной ввод используют одну модель. В запрос входит до 7 последних завершённых пар реплик. «Новый диалог» очищает историю. Модель может ошибаться даже с контекстом. Английский и русский · до 320 токенов на ответ.",
     chatEmpty: "Задайте вопрос или начните с примера выше.",
+    capTable: "Модель читает вопрос и выбирает операцию и колонку, движок считает по всей таблице.",
     capDemo: "Embryo-340M с состоянием O(1) против SmolLM2-360M с KV-кэшем: контекст 8K, MacBook Air M4 24 ГБ, q8_2f, потоковый вывод реальных ответов, снятых локально через cortiq. 20,1 МБ на последовательность против 336 МБ (в 16,7 раза меньше), 293 против 93 ток/с (в 3,1 раза быстрее: 4 688 против 1 488 токенов за 16 с).",
     capMemory: "Память и скорость против длины контекста, измерено на MacBook Air M4 без вентилятора. Линия KV-кэша — расчёт.",
     capTools: "Считает движок, решает модель: точные числа дают calc и table, команды — справочные карточки.",
     capArch: "Один токен через сеть: 12 миксеров с дельта-правилом, 4 ограниченных якоря, в каждом слое один из 4 экспертов выбран резонансом.",
     mSpeed: "Файлы и скорость", mFile: "Файл", mSize: "Размер", mGpu: "GPU M4, ток/с", mCpu: "CPU M4, ток/с", mQual: "Перплексия",
-    mSpeedNote: "Декод на коротком промпте, MacBook Air 15″ (Apple M4, 24 ГБ, без вентилятора); GPU с CMF_EMBRYO_RESIDENT=1, CPU с CMF_GPU=0; файлы tools — cortiq 0.9.39, файлы alpha — 0.9.27. Файлы tools несут ядро и задачу tools с роутером, файлы alpha — только ядро. Скорость измерена на прежних весах той же формы. Перплексия — на одних и тех же 4096 токенах английского текста для всех файлов. Этот Space работает на файле tools q8_2f; числа качества ниже измерены на файле tools f16.",
+    mSpeedNote: "Декод на коротком промпте, MacBook Air 15″ (Apple M4, 24 ГБ, без вентилятора); GPU с CMF_EMBRYO_RESIDENT=1, CPU с CMF_GPU=0. В первом файле есть всё: ядро, вызовы функций, карточки и память таблиц; cortiq 0.9.51. На нём работает этот Space, и числа качества ниже измерены на нём. Файл f16 (0.9.39) это та же модель в полной точности, файлы alpha (0.9.27) содержат только ядро; памяти таблиц в них нет. Перплексия: одни и те же 4096 токенов английского текста для всех файлов.",
     mQuality: "Качество, жадное декодирование", mCheck: "Проверка", mBase: "База", mAlpha: "Альфа",
     mQualityNote: "База — та же сеть после 37,5 млрд токенов предобучения. Альфа — плюс 0,56 млрд токенов дообучения с бо́льшим количеством русского текста, полное обучение инструкциям и инструментам и один раунд подкрепления на собственных проверенных ответах. Часть прироста IFEval дают обучающие диалоги тех же типов инструкций. GPQA и MMLU-Pro остаются на уровне случайного выбора: знания — не сильная сторона модели на 340M.",
     mVs: "Рядом со SmolLM2-360M-Instruct",
-    mVsNote: "Скорость и память: cortiq 0.9.27, оба файла q8_2f, MacBook Air 15″ (Apple M4, 24 ГБ, без вентилятора), GPU, медиана трёх. BFCL: файл q8_2f модели SmolLM2 через тот же формат промпта и ту же проверку (её f16 на первых 110 задачах не лучше). Набор R, IFEval и тесты знаний: оба файла f16 в одном харнессе; IFEval — проверщиком Google (в карточке SmolLM2 — 41,0 по lighteval), тесты знаний — cloze (acc_norm). В знаниях и IFEval впереди SmolLM2: она прочитала в 105 раз больше текста.",
+    mVsNote: "Скорость и память: cortiq 0.9.27, оба файла q8_2f, MacBook Air 15″ (Apple M4, 24 ГБ, без вентилятора), GPU, медиана трёх. BFCL: файл q8_2f модели SmolLM2 через тот же формат промпта и ту же проверку (её f16 на первых 110 задачах не лучше). Embryo в BFCL, наборе R и IFEval: опубликованный файл q8_2f, cortiq 0.9.51. SmolLM2 в наборе R и IFEval и обе модели в тестах знаний: файлы f16 в той же среде; IFEval — проверщиком Google (в карточке SmolLM2 — 41,0 по lighteval), тесты знаний — cloze (acc_norm). В знаниях и IFEval впереди SmolLM2: она прочитала в 105 раз больше текста.",
     vs: [
       ["Параметры", "340 млн (170 млн активных)", "362 млн"],
       ["Текст предобучения, токенов", "38,1 млрд", "4 трлн"],
@@ -131,11 +134,11 @@ const T = {
       ["Весь процесс, 512 → 8192 токенов", "1,12 → 1,12 ГБ", "0,34 → 2,52 ГБ"],
       ["Декод на 512 токенах, ток/с", "321", "146"],
       ["Декод на 8192 токенах, ток/с", "293", "93"],
-      ["BFCL v4, 1298 вызовов", "37,8", "12,6"],
-      ["BFCL v4, простой Python", "43,8", "1,8"],
+      ["BFCL v4, 1298 вызовов", "37,7", "12,6"],
+      ["BFCL v4, простой Python", "44,0", "1,8"],
       ["BFCL v4, живые простые", "27,9", "0,4"],
-      ["Набор R, 362 агентские задачи с карточками и инструментами движка", "137", "11"],
-      ["IFEval, строгая по промптам и инструкциям", "31,7", "38,5"],
+      ["Набор R, 362 агентские задачи с карточками и инструментами движка", "139", "11"],
+      ["IFEval, строгая по промптам и инструкциям", "33,8", "38,5"],
       ["ARC-Easy, acc_norm", "38,6", "49,1"],
       ["ARC-Challenge, acc_norm", "24,2", "34,0"],
       ["MMLU, acc_norm", "26,8", "32,0"],
@@ -173,8 +176,9 @@ const T = {
     feats: [
       ["内存不增长", "每个序列 20.1 MB 状态，与上下文长度无关；从 512 到 131072 个 token，整个进程只增加 6 MB。"],
       ["引擎负责计算", "calc 和 table 在 cortiq 内部执行，模型只说明要算什么。40 道表格题答对 39 道。"],
+      ["表格记忆", "一个示例教会一种表格问题，之后数字、行和语言都可以不同。234 个新问题中答对 204 个，30 个未作答，没有错误答案。"],
       ["快速参考卡片", "lookup 取回参考卡片，模型填写模板并建议命令；没有合适卡片时回答 NONE。"],
-      ["函数调用", "OpenAI 格式的工具调用：BFCL v4 37.8%，没有合适工具时直接回答；路由器把工具请求交给在冻结核心之上训练的任务。"],
+      ["函数调用", "OpenAI 格式的工具调用：BFCL v4 37.7%，没有合适工具时直接回答；路由器把工具请求交给在冻结核心之上训练的任务。"],
     ],
     linkModel: "模型", tabTests: "测试", tabChat: "对话", tabHow: "工作原理", tabMeasured: "实测",
     loading: "模型正在加载，需要几秒钟。",
@@ -185,16 +189,17 @@ const T = {
     send: "发送", reset: "新对话",
     chatFoot: "示例与手动输入使用同一模型。每次最多携带最近 7 轮完整问答。新对话会清除历史。即使有上下文，模型也可能出错。支持英语和俄语，每次回复最多 320 词元。",
     chatEmpty: "提一个问题，或从上面的示例开始。",
+    capTable: "模型读懂问题并选择运算和列，引擎对整张表进行计算。",
     capDemo: "Embryo-340M（O(1) 状态）对比 SmolLM2-360M（KV 缓存）：8K 上下文，MacBook Air M4 24 GB，q8_2f，流式播放用 cortiq 在本地录制的真实回答。每条序列 20.1 MB 对比 336 MB（小 16.7 倍），293 对比 93 tok/s（快 3.1 倍：16 秒内 4,688 对比 1,488 个 token）。",
     capMemory: "内存和速度与上下文长度的关系，在无风扇的 MacBook Air M4 上实测。KV 缓存线为计算值。",
     capTools: "引擎负责计算，模型负责决策：精确数字来自 calc 和 table，命令来自参考卡片。",
     capArch: "一个 token 穿过网络：12 个门控 delta 混合层、4 个有界锚点层，每层由共振从 4 个专家中选一个。",
     mSpeed: "文件与速度", mFile: "文件", mSize: "大小", mGpu: "M4 GPU，tok/s", mCpu: "M4 CPU，tok/s", mQual: "困惑度",
-    mSpeedNote: "短提示下的解码速度，MacBook Air 15″（Apple M4，24 GB，无风扇）；GPU 使用 CMF_EMBRYO_RESIDENT=1，CPU 使用 CMF_GPU=0；tools 文件用 cortiq 0.9.39，alpha 文件用 0.9.27。tools 文件包含核心以及带路由器的 tools 任务；alpha 文件只有核心。速度在形状相同的先前权重上测得。困惑度：所有文件使用相同的 4096 个英文 token。本 Space 运行 tools q8_2f 文件；下面的质量数字在 tools f16 文件上测得。",
+    mSpeedNote: "短提示下的解码速度，MacBook Air 15″（Apple M4，24 GB，无风扇）；GPU 使用 CMF_EMBRYO_RESIDENT=1，CPU 使用 CMF_GPU=0。第一个文件包含全部功能：核心、函数调用、卡片和表格记忆；cortiq 0.9.51。本 Space 运行的就是它，下面的质量数字也在它上面测得。f16 文件（0.9.39）是同一模型的全精度版本，alpha 文件（0.9.27）只有核心；它们没有表格记忆。困惑度：所有文件使用相同的 4096 个英文 token。",
     mQuality: "质量，贪心解码", mCheck: "检查", mBase: "基座", mAlpha: "Alpha",
     mQualityNote: "基座：同一网络在 375 亿 token 预训练之后。Alpha：再加上 5.6 亿 token 的继续预训练（更多俄文文本）、全模型指令与工具训练，以及在自身已验证答案上的一轮强化。IFEval 的部分提升来自同类指令的训练对话。GPQA 和 MMLU-Pro 仍处于随机水平：知识不是 340M 模型的强项。",
     mVs: "与 SmolLM2-360M-Instruct 对比",
-    mVsNote: "速度与内存：cortiq 0.9.27，两者均为 q8_2f 文件，MacBook Air 15″（Apple M4，24 GB，无风扇），GPU，三次取中位数。BFCL：SmolLM2 的 q8_2f 文件使用相同的提示格式和判定器（其 f16 文件在前 110 个任务上并不更好）。R 集、IFEval 与知识测试：两者均为 f16 文件，同一评测框架；IFEval 用 Google 的检查器（SmolLM2 模型卡中 lighteval 给出 41.0），知识测试为 cloze（acc_norm）。SmolLM2 在知识与 IFEval 上领先：它读过的文本多 105 倍。",
+    mVsNote: "速度与内存：cortiq 0.9.27，两者均为 q8_2f 文件，MacBook Air 15″（Apple M4，24 GB，无风扇），GPU，三次取中位数。BFCL：SmolLM2 的 q8_2f 文件使用相同的提示格式和判定器（其 f16 文件在前 110 个任务上并不更好）。Embryo 在 BFCL、R 集和 IFEval 上：已发布的 q8_2f 文件，cortiq 0.9.51。SmolLM2 在 R 集和 IFEval 上，以及两个模型的知识测试：f16 文件，同一评测框架；IFEval 用 Google 的检查器（SmolLM2 模型卡中 lighteval 给出 41.0），知识测试为 cloze（acc_norm）。SmolLM2 在知识与 IFEval 上领先：它读过的文本多 105 倍。",
     vs: [
       ["参数", "3.4 亿（激活 1.7 亿）", "3.62 亿"],
       ["预训练文本，token", "381 亿", "4 万亿"],
@@ -203,11 +208,11 @@ const T = {
       ["整个进程，512 → 8,192 token", "1.12 → 1.12 GB", "0.34 → 2.52 GB"],
       ["512 token 时解码，tok/s", "321", "146"],
       ["8,192 token 时解码，tok/s", "293", "93"],
-      ["BFCL v4，1,298 次调用", "37.8", "12.6"],
-      ["BFCL v4，简单 Python", "43.8", "1.8"],
+      ["BFCL v4，1,298 次调用", "37.7", "12.6"],
+      ["BFCL v4，简单 Python", "44.0", "1.8"],
       ["BFCL v4，live simple", "27.9", "0.4"],
-      ["R 集，362 个带卡片与引擎工具的智能体任务", "137", "11"],
-      ["IFEval，提示级与指令级严格", "31.7", "38.5"],
+      ["R 集，362 个带卡片与引擎工具的智能体任务", "139", "11"],
+      ["IFEval，提示级与指令级严格", "33.8", "38.5"],
       ["ARC-Easy，acc_norm", "38.6", "49.1"],
       ["ARC-Challenge，acc_norm", "24.2", "34.0"],
       ["MMLU，acc_norm", "26.8", "32.0"],
@@ -526,7 +531,7 @@ function applyLang() {
   document.querySelectorAll("[data-t]").forEach((e) => { e.textContent = t(e.dataset.t); });
   document.querySelectorAll("[data-t-placeholder]").forEach((e) => { e.placeholder = t(e.dataset.tPlaceholder); });
   document.querySelectorAll("[data-lang]").forEach((b) => b.classList.toggle("on", b.dataset.lang === lang));
-  for (const [img, name, cap] of [["figMemory", "memory", "capMemory"], ["figTools", "tools", "capTools"], ["figArch", "architecture", "capArch"], ["figQuality", "quality", "mQuality"]]) {
+  for (const [img, name, cap] of [["figTable", "table", "capTable"], ["figMemory", "memory", "capMemory"], ["figTools", "tools", "capTools"], ["figArch", "architecture", "capArch"], ["figQuality", "quality", "mQuality"]]) {
     $(img).src = `${ASSETS}${name}_${lang}.png`;
     $(img).alt = t(cap);
   }
@@ -575,6 +580,8 @@ async function pollHealth() {
     $("loading").hidden = h.ready;
     state.ready = h.ready;
     showProbe();
+    drawAsk();
+    drawTeach();
     $("runAll").disabled = !h.ready || state.running;
     chatControls();
     drawSets();

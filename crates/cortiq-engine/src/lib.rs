@@ -107,6 +107,7 @@ pub mod pipeline;
 pub mod phonon;
 pub mod pool;
 pub mod portable;
+pub mod chat_memory;
 pub mod field;
 mod field_guard;
 mod field_joint;

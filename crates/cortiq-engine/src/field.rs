@@ -6,11 +6,11 @@ use crate::{
     field_plain::Plain,
     field_project::{affinity, contrast, decode, margins, project},
     field_role::{self, RoleSkill, RoleVote},
-    field_words::packet,
+    field_words::{fits, packet},
     portable_roles::{Pair, asset, operations, roles, votes},
     tools,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet, fmt::Write};
@@ -222,6 +222,17 @@ impl Field {
         guard::supported(question) && (self.checks_words() || !guard::conditional(question))
     }
 
+    /// Why a question is not read at all.
+    fn unread(&self, p: &Pipeline, question: &str) -> Option<&'static str> {
+        if !self.supports(question) {
+            Some("unsupported_question")
+        } else if !fits(p, question) {
+            Some("question_too_long")
+        } else {
+            None
+        }
+    }
+
     pub fn topic<'a>(&'a self, p: &mut Pipeline, schema: &'a Schema) -> Result<Topic<'a>> {
         schema.validate()?;
         Ok(Topic {
@@ -264,16 +275,33 @@ impl Topic<'_> {
         })
     }
 
-    /// Words neither the schema, the confirmed lessons of this topic nor a
-    /// plain question explains. Empty for files without the word bank.
-    fn unexplained(
+    /// The operation and the column a question asks for, or why the table does
+    /// not answer it. A preview, a lesson and a recall all read through here, so
+    /// that no lesson is stored which its own question would be refused with.
+    fn reading(
         &self,
+        vote: &Decision,
         question: &str,
-        rows: &[Vec<f32>],
-        book: Option<&Book>,
-    ) -> Result<Vec<String>> {
+    ) -> std::result::Result<(&'static str, &'static str), &'static str> {
+        if self.field.skill.is_some() && vote.skill.is_none() {
+            return Err("question_too_long");
+        }
+        if vote.asks_more() {
+            return Err("more_than_the_table");
+        }
+        let (op, role) = vote.agreed().ok_or("no_consensus")?;
+        if !guard::compatible(question, self.schema, op, role) {
+            return Err("conflicting_quantity");
+        }
+        Ok((op, role))
+    }
+
+    /// Words neither the schema, the confirmed lessons of this topic nor a
+    /// plain question explains, and whether only the counted column is missing.
+    /// Empty for files without the word bank.
+    fn unexplained(&self, question: &str, rows: &[Vec<f32>], book: Option<&Book>) -> Result<New> {
         let Some(plain) = &self.field.plain else {
-            return Ok(Vec::new());
+            return Ok(New::default());
         };
         let lessons = book
             .iter()
@@ -281,14 +309,35 @@ impl Topic<'_> {
             .filter(|m| m.schema == *self.schema)
             .flat_map(|m| m.words.iter());
         // Stems drop words of one or two letters ("by"): keep those whole.
-        let known = [&self.schema.ru, &self.schema.en]
+        let known: HashSet<String> = [&self.schema.ru, &self.schema.en]
             .into_iter()
             .flat_map(Labels::fields)
             .chain(lessons.clone().map(String::as_str))
             .flat_map(guard::tokens)
-            .chain(lessons.cloned())
+            .chain(lessons.clone().cloned())
             .collect();
-        plain.unexplained(question, rows, &self.labels, &self.field.center, &known)
+        let whole = guard::whole(self.schema);
+        let (mut words, column) = plain.unexplained(
+            question,
+            rows,
+            &self.labels,
+            &self.field.center,
+            &known,
+            &whole,
+        )?;
+        for w in guard::sizes(question, self.schema) {
+            let taught = known.contains(&w) || guard::tokens(&w).iter().all(|s| known.contains(s));
+            if !taught && !words.contains(&w) {
+                words.push(w);
+            }
+        }
+        let taught = lessons.map(String::as_str).collect();
+        let unnamed =
+            words.is_empty() && !column && !guard::names_column(question, self.schema, &taught);
+        if unnamed {
+            words.extend(guard::pivot(question));
+        }
+        Ok(New { words, unnamed })
     }
 
     /// Derive a candidate only from a successful local action. The confirmation
@@ -300,18 +349,15 @@ impl Topic<'_> {
         csv: &str,
         confirmation: &str,
     ) -> Result<Method> {
-        ensure!(
-            self.field.supports(question),
-            "unsupported question; not learned"
-        );
+        if let Some(why) = self.field.unread(p, question) {
+            bail!("{why}; not learned");
+        }
         let input = packet(p, question)?;
         let rows = decode(&input)?;
         let vote = self.decide(p, question, &input, &rows)?;
-        let (op, role) = vote.agreed().context("no FCD consensus; not learned")?;
-        ensure!(
-            guard::compatible(question, self.schema, op, role),
-            "conflicting quantity; not learned"
-        );
+        let (op, role) = self
+            .reading(&vote, question)
+            .map_err(|why| anyhow!("{why}; not learned"))?;
         let call = execute(self.schema, op, role, csv)?;
         ensure!(
             format!(
@@ -325,7 +371,7 @@ impl Topic<'_> {
             op: op.into(),
             role: role.into(),
             // The confirmed answer covers these words too ("caught").
-            words: self.unexplained(question, &rows, None)?,
+            words: self.unexplained(question, &rows, None)?.words,
         })
     }
 
@@ -340,8 +386,8 @@ impl Topic<'_> {
         csv: &str,
         book: Option<&Book>,
     ) -> Result<Value> {
-        if !self.field.supports(question) {
-            return Ok(block("unsupported_question", None));
+        if let Some(why) = self.field.unread(p, question) {
+            return Ok(block(why, None));
         }
         let input = packet(p, question)?;
         let rows = decode(&input)?;
@@ -353,35 +399,40 @@ impl Topic<'_> {
     fn apply(
         &self,
         vote: Decision,
-        new: &[String],
+        new: &New,
         question: &str,
         csv: &str,
         book: Option<&Book>,
     ) -> Result<Value> {
-        if book.is_some() && !new.is_empty() {
+        let reading = self.reading(&vote, question);
+        if book.is_some() && !new.words.is_empty() {
             // Nothing is computed. A client can show how the question was read
             // and let the user confirm a lesson with these words.
-            let reading = vote
-                .agreed()
-                .filter(|_| !vote.asks_more())
-                .filter(|(op, role)| guard::compatible(question, self.schema, op, role))
-                .map(|(op, column)| json!({"op": op, "column": column}));
-            let mut out = block("unexplained_words", Some(vote));
-            out["words"] = json!(new);
-            if let Some(reading) = reading {
-                out["reading"] = reading;
+            let mut out = if new.unnamed {
+                let mut out = block("unnamed_quantity", Some(vote));
+                let russian = question
+                    .chars()
+                    .any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё'));
+                let l = if russian {
+                    &self.schema.ru
+                } else {
+                    &self.schema.en
+                };
+                out["columns"] = json!([l.a, l.b, l.mul]);
+                out
+            } else {
+                block("unexplained_words", Some(vote))
+            };
+            out["words"] = json!(new.words);
+            if let Ok((op, column)) = reading {
+                out["reading"] = json!({"op": op, "column": column});
             }
             return Ok(out);
         }
-        if book.is_some() && vote.asks_more() {
-            return Ok(block("more_than_the_table", Some(vote)));
-        }
-        let Some((op, role)) = vote.agreed() else {
-            return Ok(block("no_consensus", Some(vote)));
+        let (op, role) = match reading {
+            Ok(call) => call,
+            Err(why) => return Ok(block(why, Some(vote))),
         };
-        if !guard::compatible(question, self.schema, op, role) {
-            return Ok(block("conflicting_quantity", Some(vote)));
-        }
         if let Some(b) = book
             && !b
                 .0
@@ -393,11 +444,19 @@ impl Topic<'_> {
         let call = execute(self.schema, op, role, csv)?;
         let mut out = json!({"route":if book.is_some(){"field_card"}else{"field_preview"},"decision":vote,"answer":call["result"],"calls":[call],"blocked":false,"finish":"stop"});
         // A preview shows what a confirmed lesson would accept as plain.
-        if !new.is_empty() {
-            out["new_words"] = json!(new);
+        if !new.words.is_empty() {
+            out["new_words"] = json!(new.words);
         }
         Ok(out)
     }
+}
+
+/// What a question holds that the topic cannot account for.
+#[derive(Default)]
+struct New {
+    words: Vec<String>,
+    /// No word names a counted column: `words` is the one a lesson would teach.
+    unnamed: bool,
 }
 
 fn block(reason: &str, vote: Option<Decision>) -> Value {
@@ -461,6 +520,25 @@ impl Method {
     pub fn words(&self) -> &[String] {
         &self.words
     }
+
+    fn validate(&self) -> Result<()> {
+        self.schema.validate()?;
+        ensure!(
+            matches!(
+                self.op.as_str(),
+                "sum" | "min" | "max" | "argmin" | "argmax"
+            ) && matches!(self.role.as_str(), "a" | "b" | "mul"),
+            "invalid method"
+        );
+        ensure!(
+            self.words.len() <= 64
+                && self.words.iter().all(|w| w.len() <= 256
+                    && !w.is_empty()
+                    && !w.chars().any(|c| c.is_whitespace() || c.is_control())),
+            "invalid lesson words"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Default, PartialEq, Debug)]
@@ -476,20 +554,8 @@ impl Book {
         Ok(book)
     }
     pub fn add(&mut self, m: Method) -> Result<()> {
-        m.schema.validate()?;
-        ensure!(
-            self.0.len() < 128
-                && matches!(m.op.as_str(), "sum" | "min" | "max" | "argmin" | "argmax")
-                && matches!(m.role.as_str(), "a" | "b" | "mul"),
-            "invalid method or full book"
-        );
-        ensure!(
-            m.words.len() <= 64
-                && m.words.iter().all(|w| w.len() <= 256
-                    && !w.is_empty()
-                    && !w.chars().any(|c| c.is_whitespace() || c.is_control())),
-            "invalid lesson words"
-        );
+        m.validate()?;
+        ensure!(self.0.len() < 128, "full book");
         for c in &self.0 {
             if c.schema.project == m.schema.project && c.schema.topic == m.schema.topic {
                 ensure!(c.schema == m.schema, "conflicting topic schema");
@@ -498,6 +564,27 @@ impl Book {
         }
         self.0.push(m);
         Ok(())
+    }
+
+    /// Store a confirmed lesson. When the topic already has the method, the
+    /// lesson adds its new words to it and the earlier ones stay; a lesson with
+    /// nothing new is refused. Returns the words accepted now.
+    pub fn teach(&mut self, mut m: Method) -> Result<Vec<String>> {
+        let same = |c: &Method| c.schema == m.schema && c.op == m.op && c.role == m.role;
+        let Some(i) = self.0.iter().position(same) else {
+            let words = m.words.clone();
+            self.add(m)?;
+            return Ok(words);
+        };
+        // A word of any lesson already counts for the whole topic.
+        let topic = || self.0.iter().filter(|c| c.schema == m.schema);
+        let mut new = m.words.clone();
+        new.retain(|w| !topic().any(|c| c.words.contains(w)));
+        ensure!(!new.is_empty(), "method already exists");
+        m.words = [&self.0[i].words[..], &new].concat();
+        m.validate()?;
+        self.0[i] = m;
+        Ok(new)
     }
 
     pub fn revoke(&mut self, project: &str, topic: &str, op: &str, role: &str) -> Result<()> {
@@ -548,38 +635,61 @@ impl Book {
         !with_columns(schemas.filter(|s| s.project == project), csv).is_empty()
     }
 
+    /// Every project with a lesson, each once.
+    pub fn projects(&self) -> Vec<&str> {
+        let mut seen = HashSet::new();
+        self.0
+            .iter()
+            .map(|m| m.schema.project.as_str())
+            .filter(|p| seen.insert(*p))
+            .collect()
+    }
+
+    /// The topics of one project, each once.
+    fn topics(&self, project: &str) -> Vec<&Schema> {
+        let mut names = HashSet::new();
+        self.0
+            .iter()
+            .map(|m| &m.schema)
+            .filter(|s| s.project == project && names.insert(&s.topic))
+            .collect()
+    }
+
     /// The word vectors of every topic in one project. They depend only on
     /// the model and the schemas: a long-running host computes them once and
     /// reopens the index per request with `open`.
     pub fn encode(&self, p: &mut Pipeline, project: &str) -> Result<Encoded> {
-        let mut names = HashSet::new();
-        let mut topics = Vec::new();
-        for m in &self.0 {
-            if m.schema.project == project && names.insert(&m.schema.topic) {
-                topics.push((m.schema.clone(), m.schema.glossary(p)?));
-            }
-        }
-        Ok(Encoded(topics))
+        let topics = self
+            .topics(project)
+            .into_iter()
+            .map(|s| Ok((s.clone(), s.glossary(p)?)))
+            .collect::<Result<_>>()?;
+        Ok(Encoded {
+            project: project.into(),
+            topics,
+        })
+    }
+
+    /// Do these word vectors still cover the topics of their project?
+    pub(crate) fn current(&self, words: &Encoded) -> bool {
+        let encoded = words.topics.iter().map(|(schema, _)| schema);
+        self.topics(&words.project).into_iter().eq(encoded)
     }
 
     /// Reopen an index without running the model. Refuses word vectors that
-    /// belong to another book: every schema must still be an active one.
+    /// belong to another book: the project must have the same topics, so that
+    /// a topic taught or revoked since then is never missed.
     pub fn open<'a>(&'a self, field: &'a Field, words: &'a Encoded) -> Result<Index<'a>> {
+        ensure!(self.current(words), "stale topic index");
         let topics = words
-            .0
+            .topics
             .iter()
-            .map(|(schema, labels)| {
-                ensure!(
-                    self.0.iter().any(|m| m.schema == *schema),
-                    "stale topic index"
-                );
-                Ok(Topic {
-                    field,
-                    schema,
-                    labels: Cow::Borrowed(labels),
-                })
+            .map(|(schema, labels)| Topic {
+                field,
+                schema,
+                labels: Cow::Borrowed(labels),
             })
-            .collect::<Result<_>>()?;
+            .collect();
         Ok(Index { book: self, topics })
     }
 
@@ -592,13 +702,11 @@ impl Book {
         p: &mut Pipeline,
         project: &str,
     ) -> Result<Index<'a>> {
-        let mut names = HashSet::new();
-        let mut topics = Vec::new();
-        for m in &self.0 {
-            if m.schema.project == project && names.insert(&m.schema.topic) {
-                topics.push(field.topic(p, &m.schema)?);
-            }
-        }
+        let topics = self
+            .topics(project)
+            .into_iter()
+            .map(|s| field.topic(p, s))
+            .collect::<Result<_>>()?;
         Ok(Index { book: self, topics })
     }
 
@@ -623,7 +731,20 @@ impl Book {
 }
 
 /// Topic word vectors of one project, see [`Book::encode`].
-pub struct Encoded(Vec<(Schema, Glossary)>);
+pub struct Encoded {
+    project: String,
+    topics: Vec<(Schema, Glossary)>,
+}
+
+impl Encoded {
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+    /// How many topics the project has.
+    pub fn topics(&self) -> usize {
+        self.topics.len()
+    }
+}
 
 /// An opt-in, read-only topic search over active methods in ONE project.
 /// Scores are uncalibrated similarities, not probabilities or permissions.
@@ -665,10 +786,8 @@ impl Index<'_> {
         self.topics.iter().map(|t| t.schema)
     }
 
-    fn supports(&self, question: &str) -> bool {
-        self.topics
-            .first()
-            .is_none_or(|t| t.field.supports(question))
+    fn unread(&self, p: &Pipeline, question: &str) -> Option<&'static str> {
+        self.topics.first()?.field.unread(p, question)
     }
 
     /// Decide from the question and, if there is a table, its column names,
@@ -678,7 +797,7 @@ impl Index<'_> {
         p: &mut Pipeline,
         question: &str,
         csv: Option<&str>,
-    ) -> Result<Option<(usize, Decision, Vec<String>)>> {
+    ) -> Result<Option<(usize, Decision, New)>> {
         if self.topics.is_empty() {
             return Ok(None);
         }
@@ -723,22 +842,17 @@ impl Index<'_> {
 
     /// Only registered methods can be proposed. This does not execute them.
     pub fn proposal(&self, p: &mut Pipeline, question: &str) -> Result<Option<Value>> {
-        if !self.supports(question) {
+        if self.unread(p, question).is_some() {
             return Ok(None);
         }
         let Some((i, vote, new)) = self.resolve(p, question, None)? else {
             return Ok(None);
         };
-        if !new.is_empty() || vote.asks_more() {
-            return Ok(None);
-        }
-        let Some((op, column)) = vote.agreed() else {
+        let t = &self.topics[i];
+        let (Ok((op, column)), true) = (t.reading(&vote, question), new.words.is_empty()) else {
             return Ok(None);
         };
-        let schema = self.topics[i].schema;
-        if !guard::compatible(question, schema, op, column) {
-            return Ok(None);
-        }
+        let schema = t.schema;
         Ok(self
             .book
             .0
@@ -764,8 +878,8 @@ impl Index<'_> {
     }
 
     pub fn recall(&self, p: &mut Pipeline, question: &str, csv: &str) -> Result<Value> {
-        if !self.supports(question) {
-            return Ok(block("unsupported_question", None));
+        if let Some(why) = self.unread(p, question) {
+            return Ok(block(why, None));
         }
         let Some((i, vote, new)) = self.resolve(p, question, Some(csv))? else {
             return Ok(block(
@@ -906,6 +1020,69 @@ mod tests {
         let mut injected = bundle;
         injected["methods"][0]["cmd"] = json!("echo");
         assert!(Book::read(&injected).is_err());
+    }
+    #[test]
+    fn a_lesson_adds_words_to_a_stored_method() {
+        let lesson = |role: &str, words: &[&str]| Method {
+            role: role.into(),
+            words: words.iter().map(|w| w.to_string()).collect(),
+            ..method()
+        };
+        let mut b = Book::default();
+        assert_eq!(b.teach(lesson("a", &["own"])).unwrap(), ["own"]);
+        assert_eq!(b.teach(lesson("a", &["own", "hold"])).unwrap(), ["hold"]);
+        assert_eq!(
+            (b.0.len(), b.0[0].words()),
+            (1, lesson("a", &["own", "hold"]).words())
+        );
+        // Nothing new, also when another method of the topic brought the word.
+        assert!(b.teach(lesson("a", &["hold"])).is_err());
+        assert!(b.teach(lesson("a", &[])).is_err());
+        b.teach(lesson("b", &["fill"])).unwrap();
+        assert!(b.teach(lesson("a", &["fill"])).is_err());
+        // Bad or too many words leave the stored method as it was.
+        let many: Vec<_> = (0..63).map(|i| format!("w{i}")).collect();
+        let many: Vec<_> = many.iter().map(String::as_str).collect();
+        assert!(b.teach(lesson("a", &many)).is_err());
+        assert!(b.teach(lesson("a", &["two words"])).is_err());
+        assert_eq!(b.0[0].words(), ["own", "hold"]);
+        // A stored file may still not name one method twice.
+        assert!(b.add(lesson("a", &["new"])).is_err());
+        assert_eq!(Book::read(&json!({"methods": b})).unwrap(), b);
+    }
+    #[test]
+    fn an_index_of_other_topics_is_stale() {
+        let words = |topics: &[&Schema]| Encoded {
+            project: "work".into(),
+            topics: topics
+                .iter()
+                .map(|&s| (s.clone(), Glossary::default()))
+                .collect(),
+        };
+        let (one, mut two) = (schema(), method());
+        two.schema.topic = "hall".into();
+        let mut b = Book::default();
+        b.add(method()).unwrap();
+        let before = words(&[&one]);
+        assert!(b.current(&before) && !b.current(&words(&[])));
+        // Another method or word of a known topic needs no new index.
+        b.teach(Method {
+            role: "b".into(),
+            words: vec!["own".into()],
+            ..method()
+        })
+        .unwrap();
+        assert!(b.current(&before));
+        let hall = two.schema.clone();
+        b.teach(two).unwrap();
+        assert!(!b.current(&before) && b.current(&words(&[&one, &hall])));
+        b.revoke("work", "hall", "max", "a").unwrap();
+        assert!(b.current(&before) && !b.current(&words(&[&one, &hall])));
+        // A topic of another project does not matter.
+        let mut home = method();
+        home.schema.project = "home".into();
+        b.add(home).unwrap();
+        assert!(b.current(&before));
     }
     #[test]
     fn disagreement_other_or_tie_never_executes() {

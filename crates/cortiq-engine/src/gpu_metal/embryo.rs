@@ -177,6 +177,15 @@ fn buf_from_slice<T: Copy>(c: &Ctx, data: &[T]) -> Buffer {
     b
 }
 
+fn packed(c: &Ctx, data: &crate::gpu::Packed) -> Buffer {
+    let b = buf_alloc(c, data.len());
+    for (off, bytes) in data.parts() {
+        // SAFETY: the buffer is `data.len()` bytes and every part lies in it.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (b.contents() as *mut u8).add(off), bytes.len()) };
+    }
+    b
+}
+
 fn zero_buf(b: &Buffer, bytes: usize) {
     if bytes > 0 {
         unsafe {
@@ -788,10 +797,10 @@ fn ensure_seq(c: &Ctx, s: &mut EwState, model: &crate::gpu::EmbryoGraphModel, kv
         let dm = DevModel {
             weights: buf_from_slice(c, &weights_host),
             meta: buf_from_slice(c, &meta_host),
-            head: buf_from_slice(c, &model.lm_head_packed),
+            head: packed(c, &model.lm_head_packed),
             clusters: buf_from_slice(c, &model.clusters),
             final_norm: buf_from_slice(c, &model.final_norm),
-            mats: buf_from_slice(c, &model.mats),
+            mats: packed(c, &model.mats),
         };
         s.models.insert(model.id, dm);
     }
@@ -1182,6 +1191,24 @@ pub fn embryo_device_next_position(kv_id: u64) -> Option<usize> {
         .iter()
         .find(|((_, id), _)| *id == kv_id)
         .and_then(|(_, q)| q.initialized.then_some(q.next_position))
+}
+
+/// Free the device copy of a model no pipeline holds, with what hangs on it
+/// (every submit was waited for, so nothing reads it).
+pub fn embryo_graph_model_drop(id: u64) {
+    if let Ok(mut g) = STATE.lock()
+        && let Some(s) = g.as_mut()
+    {
+        s.seqs.retain(|(m, _), _| *m != id);
+        s.head.take_if(|h| h.model == id);
+        s.models.remove(&id);
+    }
+}
+
+/// How many models the device holds.
+#[doc(hidden)]
+pub fn embryo_device_models() -> usize {
+    STATE.lock().map_or(0, |g| g.as_ref().map_or(0, |s| s.models.len()))
 }
 
 pub fn embryo_graph_reset(kv_id: u64) {

@@ -9,7 +9,7 @@ const COPY = {
   filter: ["Filter", "Фильтр", "筛选"],
   lab: ["Live demo","Демо","现场演示"],
   charts: ["Benchmarks","Бенчмарки","评测"],
-  fields: ["FCD explorer","Модули FCD","FCD 实验"],
+  fields: ["Which quantity","Какая величина","哪个量"],
   tests: ["83 tests","83 теста","83 个测试"],
   selected: ["Selected examples the model solved in earlier runs, not a random sample. The server grades fresh output. Terminal commands are never executed.","Здесь примеры, которые модель уже решала, а не случайная выборка. Сервер проверит новые ответы. Команды терминала не выполняются.","这些是以前答对过的精选示例，不是随机样本。服务器会检查本次输出。不会执行终端命令。"],
   title: ["Can a small model pick the right tool?","Как маленькая модель выбирает инструмент?","小模型会选对工具吗？"],
@@ -36,25 +36,25 @@ const COPY = {
   bad: ["Check the trace","Есть ошибка","查看错误"],
   answer: ["Answer","Ответ","答案"],
   rtitle: ["Which quantity does the question ask for?","О какой величине спрашивают?","问题问的是哪个量？"],
-  rlead: ["Two tiny trained heads choose a field: groups, units per group or their product. Inspect all 80 decisions, including mistakes.","Два небольших обученных модуля выбирают поле: число групп, единицы на группу или произведение. Откройте любое из 80 решений, включая ошибки.","两个小型训练模块选择字段：组数、每组数量或乘积。可查看所有 80 个判断，包括错误。"],
-  split: ["Disagreements","Разногласия","结果不一致"],
+  rlead: ["One skill inside the file reads the names of the columns and the question, and picks the column: groups, units per group or their product. When it is not sure, there is no answer. Open any of the 80 recorded decisions.","Один навык внутри файла читает названия колонок и вопрос и выбирает колонку: число групп, единицы на группу или произведение. Если он не уверен, ответа нет. Откройте любое из 80 записанных решений.","文件中的一个技能读取列名和问题，然后选择列：组数、每组数量或两者之积。不确定时不作答。可查看 80 条记录中的任意一条。"],
+  split: ["Not answered","Без ответа","未作答"],
   correct: ["Correct","Верно","正确"],
   review: ["Load into demo →","Открыть в демо →","加载到演示 →"],
   variations: ["24 number changes · 3 fixed questions","24 набора чисел · 3 фиксированных вопроса","24 组数字 · 3 种固定问题"],
   control: ["Local macOS CPU, Tools Q8. Only the numbers changed. A pass requires the right table call and final answer. This does not test new wording. Pick a case to rerun on the Space CPU; results can differ.","Локально, CPU macOS, Tools Q8. Меняли только числа. Нужны и правильный вызов table, и верный ответ. Новые формулировки не проверялись. Выберите пример и запустите на CPU в Space. Ответ может отличаться.","本地 macOS CPU 上的 Tools Q8，仅改变数字。工具调用与最终答案都对才算通过。未测试新措辞。可选择样例在 Space CPU 上重跑，结果可能不同。"],
-  agree: ["Heads agree","Модули согласны","两者一致"],
-  roleNote: ["The CPU scores fixed Q12 vectors once per server process. The topic is given. Questions are display labels, not live text input. This is field selection, not tool execution.","При первом запросе сервер считает результаты на CPU по готовым векторам Q12. Тема дана. Вопросы — подписи к векторам, не свободный ввод. Это выбор поля, не выполнение инструмента.","服务器首次请求时用 CPU 对固定 Q12 向量打分，主题已知。问题只是展示标签，不是实时文本输入。这只是字段选择，不执行工具。"],
-  getRoles: ["Download the heads and replay locally ↗","Скачать веса и повторить локально ↗","下载权重并本地复现 ↗"],
+  agree: ["Wrong","Неверно","错误"],
+  roleNote: ["Recorded on the published file, CPU. Twenty topics by another author, none of them used for training. The skill is a soft mask over the neurons of all 16 layers (DTG-MA), 245 KB; the weights do not change. Try your own wording in the first tab.","Записано на опубликованном файле, CPU. Двадцать тем другого автора, ни одна не использовалась в обучении. Навык это мягкая маска на нейроны всех 16 слоёв (DTG-MA), 245 КБ; веса не меняются. Свою формулировку можно проверить на первой вкладке.","在已发布的文件上用 CPU 记录。20 个主题由其他作者编写，均未用于训练。该技能是覆盖全部 16 层神经元的软掩码（DTG-MA），245 KB；权重不变。可在第一个标签页中尝试自己的说法。"],
+  getRoles: ["How the skill works ↗","Как устроен навык ↗","技能原理 ↗"],
   btitle: ["Tools, memory and the trade-offs","Инструменты, память и ограничения","工具、内存与取舍"],
   blead: ["Recorded measurements, separate from this live demo. Each panel shows the system and protocol behind its numbers.","Архивные измерения, а не результаты этого запуска. Для каждого сравнения указан состав системы и способ проверки.","以下是存档数据，不是此次演示的实时结果。每组数据均注明系统和评测方法。"],
-  qa: ["Set R · F16","Set R · F16","Set R · F16"],
-  tables: ["Table tasks · 137/362 overall","Задачи по таблицам · Всего 137/362","表格任务 · 总计 137/362"],
+  qa: ["Set R · Q8","Set R · Q8","Set R · Q8"],
+  tables: ["Table tasks · 139/362 overall","Задачи по таблицам · Всего 139/362","表格任务 · 总计 139/362"],
   state: ["Sequence state","На последовательность","单序列状态"],
   bounded: ["512 → 131,072 tokens · not total RAM","512 → 131 072 токена · не вся RAM","512 → 131,072 词元 · 非总内存"],
-  field: ["FCD · RU + EN","FCD · RU + EN","FCD · RU + EN"],
-  topic: ["Field choice with topic given","Выбор поля при заданной теме","已知主题下的字段选择"],
+  field: ["DTG-MA · RU + EN","DTG-MA · RU + EN","DTG-MA · RU + EN"],
+  topic: ["Right column on new topics · 13 of 80 not answered","Верная колонка в новых темах · 13 из 80 без ответа","新主题下选对列 · 80 题中 13 题未作答"],
   local: ["Author measurements","Измерения автора","作者测量"],
-  trade: ["Set R uses Embryo’s agent format. SmolLM2 leads on instructions and knowledge. F16 except SmolLM2 BFCL (Q8); IFEval averages strict prompt and instruction scores.","Set R использует формат агента Embryo. В инструкциях и знаниях лидирует SmolLM2. F16, кроме BFCL у SmolLM2 (Q8). IFEval — среднее строгих оценок по запросам и инструкциям.","Set R 使用 Embryo 的智能体格式，SmolLM2 在指令和知识上更好。除 SmolLM2 的 BFCL 为 Q8 外均为 F16。IFEval 取严格提示和指令分的平均。"],
+  trade: ["Set R uses Embryo’s agent format. SmolLM2 leads on instructions and knowledge. Embryo: the published Q8 file; SmolLM2: F16, Q8 on BFCL; MMLU: both F16. IFEval averages strict prompt and instruction scores.","Set R использует формат агента Embryo. В инструкциях и знаниях лидирует SmolLM2. Embryo: опубликованный файл Q8; SmolLM2: F16, в BFCL Q8; MMLU: обе в F16. IFEval — среднее строгих оценок по запросам и инструкциям.","Set R 使用 Embryo 的智能体格式，SmolLM2 在指令和知识上更好。Embryo 为已发布的 Q8 文件；SmolLM2 为 F16（BFCL 为 Q8）；MMLU 两者均为 F16。IFEval 取严格提示和指令分的平均。"],
   speed: ["Sequence state at 8,192 tokens · Q8 / M4, lower is better","Состояние при 8192 токенах · Q8 / M4, меньше лучше","8192 词元的序列状态 · Q8 / M4，越低越好"],
   pick: ["S1 · select","S1 · выбор","S1 · 选择"], decline: ["S3 · decline","S3 · отказ","S3 · 拒绝"],
   meta: ["Published context, not a leaderboard. Embryo + φ7 ranked 10 tools on 995 English questions. Lee tested generation on 200 examples per task with two shuffles. Other models were not rerun.","Ориентир, не рейтинг. Embryo + φ7 ранжирует 10 инструментов на 995 английских вопросах. В статье Lee — генерация на 200 примерах на задачу с двумя перестановками. Чужие модели здесь не перезапускались.","仅供参考，并非排名。Embryo + φ7 在 995 个英文问题上给 10 个工具排序。Lee 在每项 200 个示例、两次打乱下测试生成。未重跑其他模型。"],
@@ -150,22 +150,21 @@ async function runProbe(e) {
 
 function drawRoles() {
   if (!lab.report) return;
-  const {rows, correct, agree} = lab.report;
+  const {rows} = lab.report;
+  const kind = r => r.predicted === null ? "none" : r.predicted === r.expected ? "right" : "wrong";
+  const count = k => rows.filter(r => kind(r) === k).length;
   const mode = $("roleFilter").value;
-  const selected = rows.filter(r => mode === "all" || mode === r.lang ||
-    (mode === "miss" && r.predicted !== r.expected) ||
-    (mode === "split" && r.seeds[0] !== r.seeds[1]));
+  const selected = rows.filter(r => mode === "all" || mode === r.lang || (mode === "miss" && kind(r) === "wrong") || (mode === "split" && kind(r) === "none"));
   const r = selected.find(item => item.id === lab.row) || selected[0];
-  $("roleStats").textContent = L("correct") + ": " + correct + "/" + rows.length + "   ·   " + L("agree") + ": " + agree + "/" + rows.length;
+  $("roleStats").textContent = L("correct") + ": " + count("right") + "/" + rows.length + "   ·   " + L("split") + ": " + count("none") + "   ·   " + L("agree") + ": " + count("wrong");
   $("tiles").replaceChildren();
   $("roleDetail").replaceChildren();
   if (!r) return;
   lab.row = r.id;
   for (const item of selected) {
-    const ok = item.expected === item.predicted;
-    const b = el("button", ok ? "match" : "mismatch", String(item.id));
+    const k = kind(item), b = el("button", {right: "match", wrong: "mismatch", none: "unsure"}[k], String(item.id));
     b.title = item.question;
-    b.setAttribute("aria-label", item.id + " · " + t(ok ? "pass" : "miss") + " · " + item.question);
+    b.setAttribute("aria-label", item.id + " · " + L({right: "correct", wrong: "agree", none: "split"}[k]) + " · " + item.question);
     b.setAttribute("aria-pressed", r.id === item.id);
     b.onclick = () => {
       lab.row = item.id;
@@ -174,12 +173,12 @@ function drawRoles() {
     };
     $("tiles").append(b);
   }
-  const label = key => r.quantities[key] || key || "—";
-  const correctField = r.predicted === r.expected;
+  const label = key => r.quantities[key] || "—", k = kind(r);
   $("roleDetail").append(el("span", "eyebrow", "#" + r.id + "  /  " + r.lang + "  /  " + r.topic),
-    el("h3", "", r.question), el("strong", correctField ? "right" : "wrong",
-      (correctField ? "✓ " : "× ") + L("given") + ": " + label(r.predicted) + "  ·  " + L("gold") + ": " + label(r.expected)),
-    el("p", "mono", "FCD 17 → " + label(r.seeds[0]) + "     /     FCD 18 → " + label(r.seeds[1])));
+    el("h3", "", r.question), el("strong", k === "right" ? "right" : k === "wrong" ? "wrong" : "",
+      k === "none" ? L("split") + "  ·  " + L("gold") + ": " + label(r.expected) :
+      (k === "right" ? "✓ " : "× ") + L("given") + ": " + label(r.predicted) + "  ·  " + L("gold") + ": " + label(r.expected)),
+    el("p", "mono", M("sure") + ": " + (100 * r.p).toFixed(1) + " %"));
 }
 
 function linkTo(label, target) {
@@ -225,9 +224,9 @@ function drawCharts() {
   const names = ["Embryo", "SmolLM2"];
   const pct = n => [n, n + "%"];
   scoreGrid(author, names, [
-    ["BFCL v4", pct(37.8), pct(12.6)],
-    ["Set R", [137/362*100, "137/362"], [11/362*100, "11/362"]],
-    ["IFEval", pct(31.7), pct(38.5)],
+    ["BFCL v4", pct(37.7), pct(12.6)],
+    ["Set R", [139/362*100, "139/362"], [11/362*100, "11/362"]],
+    ["IFEval", pct(33.8), pct(38.5)],
     ["MMLU", pct(26.8), pct(32)]
   ]);
   author.append(el("b", "caption", L("speed")));
@@ -284,15 +283,17 @@ function docURL(stem) {
 }
 
 function updateLab() {
-  document.querySelector('[data-l="getRoles"]').href = docURL("roles/README");
+  document.querySelector('[data-l="getRoles"]').href = "https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md";
   $("roleFilter").setAttribute("aria-label", L("filter"));
   document.querySelectorAll("[data-l]").forEach(e => { e.textContent = L(e.dataset.l); });
   showProbe();
+  updateMemory();
   drawRoles();
   drawCharts();
 }
 
 function initLab() {
+  initMemory();
   $("probeForm").onsubmit = runProbe;
   inputs().forEach(i => { i.oninput = clearProbe; });
   $("shuffle").onclick = () => {
@@ -321,14 +322,14 @@ function initLab() {
     lab.checks = data;
     drawCharts();
   }).catch(e => { console.warn(e.message); });
-  jsonFrom("api/roles").then(data => {
+  jsonFrom("quantity80.json").then(data => {
     lab.report = data;
     lab.row = data.rows.find(r => r.lang === lang)?.id || 1;
     drawRoles();
   }).catch(e => { $("roleStats").textContent = e.message; });
   const tabs = [...document.querySelectorAll("[data-tab]")];
   function followHash() {
-    selectTab(tabs.find(b => b.dataset.tab === location.hash.slice(1))?.dataset.tab || "lab");
+    selectTab(tabs.find(b => b.dataset.tab === location.hash.slice(1))?.dataset.tab || "memory");
   }
   function go(name) {
     history.replaceState(null, "", "#" + name);

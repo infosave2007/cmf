@@ -20,6 +20,12 @@ def sha(path):
     return h.hexdigest()
 
 
+# Every file must refuse these two the same way at the preview, at the lesson and after it.
+RAIN = "Сколько всего рядов во всех театрах, если пойдёт дождь?"
+LONG = ("Пожалуйста, внимательно пересчитайте и обязательно перепроверьте: сколько всего рядов насчитывается во всех "
+        "перечисленных театрах, " + "включая государственные, муниципальные, экспериментальные, " * 7 + "вместе взятых?")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Do not disable test assertions")
@@ -76,9 +82,59 @@ def main():
         assert result["blocked"] and result["reason"] == reason, result
         assert not result["calls"] and result["answer"] is None, result
 
+    def lesson(src, dst, question, confirmation, reject=False):
+        call("memory", "learn", src, "--schema", schema, "-p", question, "--table", csv,
+             "--confirm", confirmation, "--out", dst, reject=reject)
+        assert dst.exists() != reject
+
+    def grow(src, out):
+        """Words join a stored method one lesson at a time; what a recall refuses cannot be taught."""
+        for question, reason in ((RAIN, "more_than_the_table"), (LONG, "question_too_long"), (LONG * 4, "question_too_long")):
+            blocked(ask(src, question, csv, "--preview", schema), reason)
+            lesson(src, out, question, "sum:a:41", reject=True)
+        plain, steps = "How many rows are there in all the theatres?", []
+        lesson(src, out, plain, "sum:a:41")
+        for question, word in (("How many rows do the theatres own altogether?", "own"),
+                               ("How many rows did we rent in all the theatres?", "rent")):
+            refused = ask(out, question, fresh)
+            blocked(refused, "unexplained_words")
+            assert refused["words"] == [word] and refused["reading"] == {"op": "sum", "column": "a"}, refused
+            count = len(data("memory", "list", out)["methods"])
+            more = out.with_name(word + ".cmf")
+            lesson(out, more, question, "sum:a:41")
+            out.unlink()
+            out = more
+            steps.append((question, word))
+            methods = data("memory", "list", out)["methods"]
+            assert len(methods) == count and methods[-1]["words"] == [w for _, w in steps], methods
+            for q in (plain, *(q for q, _ in steps)):
+                result = ask(out, q, fresh)
+                assert not result["blocked"] and result["answer"] == "56", result
+            lesson(out, out.with_name("again.cmf"), question, "sum:a:41", reject=True)
+        check(ask(out, other[0], fresh), "a", 29)
+        # What no column holds is refused; "the largest" by what is settled by a lesson.
+        for question, word in (("Which theatre has the cheapest seats?", "cheapest"),
+                               ("Which theatre has the largest seats?", "largest"),
+                               ("В каком театре самые удобные места?", "удобные")):
+            refused = ask(out, question, fresh)
+            blocked(refused, "unexplained_words")
+            assert word in refused["words"], refused
+        question, taught = "Which theatre is the largest?", out.with_name("largest.cmf")
+        refused = ask(out, question, fresh)
+        blocked(refused, "unnamed_quantity")
+        assert refused["words"] == ["largest"] and len(refused["columns"]) == 3, refused
+        seen = ask(out, question, csv, "--preview", schema)
+        assert not seen["blocked"] and seen["new_words"] == ["largest"], seen
+        picked = seen["calls"][0]["arguments"]
+        lesson(out, taught, question, f"{picked['op']}:{picked['column']}:{seen['answer']}")
+        result = ask(taught, question, fresh)
+        assert not result["blocked"] and result["calls"][0]["arguments"] == picked, result
+        print("Two words added to a stored method, nothing forgotten; a condition is never taught", flush=True)
+
     before = sha(model)
     baseline = data("selftest", model)
-    assert baseline["field_assets_verified"] and baseline["live"] and all(x["pass"] for x in baseline["live"])
+    assert baseline["field_assets_verified"] and baseline["live"]
+    assert all(x["pass"] for x in baseline["live"])
     assert not data("memory", "list", model)["methods"]
     blocked(ask(model, other[1], fresh), "absent_topic")
     for q, role, answer in zip(prompts, ["a", "b", "mul"], [21, 17, 165]):
@@ -124,10 +180,11 @@ def main():
         blocked(ask(c, other[0], fresh), "absent_method")
         check(ask(c, other[1], fresh), "b", 23)
         check(ask(b, other[0], fresh), "a", 29)
+        grow(b, Path(td, "grown.cmf"))
         after = data("selftest", c)
         assert after == baseline, (after, baseline)
     assert sha(model) == before
-    print("PASS: wrong approvals, isolation, schema drift, revoke, retention and source SHA")
+    print("PASS: wrong approvals, isolation, schema drift, new words, conditions, revoke, retention and source SHA")
 
 
 if __name__ == "__main__":

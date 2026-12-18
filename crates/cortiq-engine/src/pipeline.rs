@@ -721,8 +721,9 @@ impl Drop for Pipeline {
         // the async replay writes into `kv_cache` Vecs about to be freed
         let _ = crate::gpu_metal::wait_replay();
         crate::gpu::kv_mirror_drop(self.graph_kv_id);
+        // before its card plan: the resident graph's sequence goes too
+        crate::gpu::graph_kv_reset(self.graph_kv_id);
         if self.gpu_plan.is_some() {
-            crate::gpu::graph_kv_reset(self.graph_kv_id);
             crate::gpu::card_plan_set(self.graph_kv_id, None);
         }
     }
@@ -733,7 +734,8 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         // The wgpu resident Embryo graph owns recurrent/KV buffers keyed by
         // this pipeline's sequence id.  Release that sequence image when a
-        // pooled pipeline is dropped; model weights stay cached for reuse.
+        // pooled pipeline is dropped; the weights go with their last pipeline
+        // (`EmbryoGraphModel`).
         crate::gpu::graph_kv_reset(self.graph_kv_id);
         crate::gpu::card_plan_set(self.graph_kv_id, None);
     }
@@ -23531,7 +23533,7 @@ impl Pipeline {
                 /// The wide token path: matrices in their packed form in `mats`.
                 wide: bool,
                 q8: bool,
-                mats: Vec<u8>,
+                mats: crate::gpu::Packed,
                 /// q8_2f: (codes, row scales, column field) of each matrix; its
                 /// word in the layer record is its index in the meta after the layers.
                 table: Vec<u32>,
@@ -23557,35 +23559,30 @@ impl Pipeline {
                         return self.put(&Pipeline::embryo_qtensor_f32(t));
                     }
                     if self.q8 {
-                        let Some((q, rows, cols)) = t.q8_2f_codes() else {
+                        let Some((_, rows, cols)) = t.q8_2f_codes() else {
                             self.refused = true;
                             return 0;
                         };
-                        self.mats.resize(self.mats.len().next_multiple_of(16), 0);
-                        let off = self.mats.len() as u32;
-                        self.mats.extend_from_slice(&q[..t.rows() * t.cols()]);
+                        let off = self.mats.tensor(t, t.rows() * t.cols()).expect("q8_2f is mapped") as u32;
                         let (rs, cs) = (self.put(rows), self.put(cols));
                         let e = self.table_base + self.table.len() as u32;
                         self.table.extend_from_slice(&[off, rs, cs]);
                         return e;
                     }
-                    self.mats.resize(self.mats.len().next_multiple_of(16), 0);
-                    let off = self.mats.len() / 2;
                     if t.mapped_dtype() == Some(cortiq_core::TensorDtype::F16) {
-                        let nb = t.rows() * t.cols() * 2;
-                        self.mats.extend_from_slice(&t.mapped_raw_bytes()[..nb]);
-                        return off as u32;
+                        return (self.mats.tensor(t, t.rows() * t.cols() * 2).expect("mapped") / 2) as u32;
                     }
                     let f16_cast = std::env::var("CMF_EMBRYO_CUDA_F16").as_deref() == Ok("1")
                         || std::env::var("CMF_EMBRYO_GPU_F16").as_deref() == Ok("1");
+                    let mut own = Vec::with_capacity(t.rows() * t.cols() * 2);
                     for v in Pipeline::embryo_qtensor_f32(t) {
                         let h = cortiq_core::quant::f32_to_f16(v);
                         if !f16_cast {
                             self.refused |= cortiq_core::quant::f16_to_f32(h).to_bits() != v.to_bits();
                         }
-                        self.mats.extend_from_slice(&h.to_le_bytes());
+                        own.extend_from_slice(&h.to_le_bytes());
                     }
-                    off as u32
+                    (self.mats.own(own) / 2) as u32
                 }
             }
             // The mixer family of the file: vmf_phase geometry fills the
@@ -23600,7 +23597,7 @@ impl Pipeline {
                 data: Vec::new(),
                 wide,
                 q8,
-                mats: Vec::new(),
+                mats: Default::default(),
                 table: Vec::new(),
                 table_base: (HEADER + self.num_layers * REC) as u32,
                 refused: false,
@@ -23842,11 +23839,11 @@ impl Pipeline {
                 return None;
             }
             let mut lm_head = Vec::new();
-            let mut lm_head_packed = Vec::new();
+            let mut lm_head_packed = crate::gpu::Packed::default();
             if wide && q8 {
                 let parts = self.weights.lm_head.q8_2f_codes();
-                if let Some((q, rows, cols)) = parts {
-                    lm_head_packed = q[..self.weights.lm_head.rows() * self.weights.lm_head.cols()].to_vec();
+                if let Some((_, rows, cols)) = parts {
+                    lm_head_packed.tensor(&self.weights.lm_head, self.weights.lm_head.rows() * self.weights.lm_head.cols());
                     let (rs, cs) = (pack.put(rows), pack.put(cols));
                     meta[30] = pack.table_base + pack.table.len() as u32;
                     pack.table.extend_from_slice(&[0, rs, cs]);
@@ -23854,18 +23851,19 @@ impl Pipeline {
                 meta.extend_from_slice(&pack.table);
             } else if wide {
                 if self.weights.lm_head.mapped_dtype() == Some(cortiq_core::TensorDtype::F16) {
-                    let nb = self.weights.lm_head.rows() * self.weights.lm_head.cols() * 2;
-                    lm_head_packed.extend_from_slice(&self.weights.lm_head.mapped_raw_bytes()[..nb]);
+                    lm_head_packed.tensor(&self.weights.lm_head, self.weights.lm_head.rows() * self.weights.lm_head.cols() * 2);
                 } else {
                     let f16_cast = std::env::var("CMF_EMBRYO_CUDA_F16").as_deref() == Ok("1")
                         || std::env::var("CMF_EMBRYO_GPU_F16").as_deref() == Ok("1");
+                    let mut own = Vec::new();
                     for v in Self::embryo_qtensor_f32(&self.weights.lm_head) {
                         let h = cortiq_core::quant::f32_to_f16(v);
                         if !f16_cast {
                             pack.refused |= cortiq_core::quant::f16_to_f32(h).to_bits() != v.to_bits();
                         }
-                        lm_head_packed.extend_from_slice(&h.to_le_bytes());
+                        own.extend_from_slice(&h.to_le_bytes());
                     }
+                    lm_head_packed.own(own);
                 }
             } else {
                 lm_head = Self::embryo_qtensor_f32(&self.weights.lm_head);
@@ -23880,6 +23878,7 @@ impl Pipeline {
             };
             let model = crate::gpu::EmbryoGraphModel {
                 id,
+                device: crate::gpu::pinned_device(),
                 hidden: self.hidden_size,
                 intermediate: self.intermediate_size,
                 vocab: self.vocab_size,
@@ -23928,7 +23927,7 @@ impl Pipeline {
                 gdn_kk: gdn.map(|g| g.conv_kernel).unwrap_or(0),
                 ring: self.bounded_rope.as_ref().map(|r| r.ring).unwrap_or_default(),
             };
-            self.embryo_graph = Some(std::sync::Arc::new(model));
+            self.embryo_graph = Some(model.shared());
         }
         self.embryo_graph.clone()
     }

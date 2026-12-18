@@ -15,6 +15,7 @@
 
 use crate::PipelinePool;
 use cortiq_core::CmfModel;
+use cortiq_engine::chat_memory::ChatMemory;
 use cortiq_engine::{Pipeline, ProbePrefix};
 use cortiq_engine::lookup::{self, LookupMode, LookupOutcome, LookupTable, LookupTables};
 use cortiq_engine::router::{self, RouteDecision, RouteOptions, RouteTarget};
@@ -36,17 +37,9 @@ pub struct SkillRouter {
     /// backbone slots run (with the card prepended in `context` mode).
     lookups: LookupTables,
     lookup_mode: LookupMode,
-    pub(crate) portable: Option<cortiq_engine::portable::Memory>,
-    field: Option<FieldState>,
-}
-
-/// The opt-in table field of one project. The model is immutable while it is
-/// served, so the topic word vectors are computed once at start.
-struct FieldState {
-    project: String,
-    field: cortiq_engine::field::Field,
-    book: cortiq_engine::field::Book,
-    words: cortiq_engine::field::Encoded,
+    /// The file's cards and, with `CMF_FIELD_PROJECT`, its table memory. The
+    /// model is immutable while it is served.
+    memory: Option<ChatMemory>,
 }
 
 impl SkillRouter {
@@ -70,8 +63,7 @@ impl SkillRouter {
             factory,
             opts: RouteOptions { include_quarantine },
             lookup_mode: LookupMode::default(),
-            portable: None,
-            field: None,
+            memory: None,
         }
     }
 
@@ -85,51 +77,46 @@ impl SkillRouter {
     /// Validate portable cards once, never on individual HTTP requests.
     pub fn with_portable_memory(mut self) -> Result<Self, String> {
         if self.lookup_mode == LookupMode::Answer {
-            self.portable = cortiq_engine::portable::Memory::read(&self.model.header)
+            self.memory = ChatMemory::open(&self.model)
                 .map_err(|e| format!("invalid portable memory: {e}"))?;
-            if self.portable.is_some() && !self.model.verify().is_empty() {
+            if self.memory.is_some() && !self.model.verify().is_empty() {
                 return Err("portable CMF integrity check failed".into());
             }
         }
         if let Ok(project) = std::env::var("CMF_FIELD_PROJECT") {
-            if self.portable.is_none() {
+            let Some(memory) = &mut self.memory else {
                 return Err("CMF_FIELD_PROJECT requires portable memory in answer mode".into());
-            }
-            let bundle = &self.model.header.provenance.as_ref().ok_or("missing provenance")?[cortiq_engine::portable::KEY];
-            let field = cortiq_engine::field::Field::load(bundle).map_err(|e| e.to_string())?;
-            let book = cortiq_engine::field::Book::read(bundle).map_err(|e| e.to_string())?;
-            if !book.has_project(&project) {
+            };
+            let mut p = self.probe.lock().map_err(|_| "field unavailable")?;
+            memory.set_project(&mut p, Some(&project)).map_err(|e| e.to_string())?;
+            if !memory.book().has_project(&project) {
                 return Err("unknown or empty CMF_FIELD_PROJECT".into());
             }
-            let words = {
-                let mut p = self.probe.lock().map_err(|_| "field unavailable")?;
-                book.encode(&mut p, &project).map_err(|e| e.to_string())?
-            };
-            self.field = Some(FieldState { project, field, book, words });
         }
         Ok(self)
     }
 
+    /// The approved cards and tool proposals of the file.
+    pub(crate) fn cards(&self) -> Option<&cortiq_engine::portable::Memory> {
+        Some(self.memory.as_ref()?.cards())
+    }
+
     pub(crate) fn field_project(&self) -> Option<&str> {
-        self.field.as_ref().map(|f| f.project.as_str())
+        self.memory.as_ref()?.project()
     }
 
     pub(crate) fn field_knows(&self, csv: &str) -> bool {
-        self.field.as_ref().is_some_and(|f| f.book.knows_columns(&f.project, csv))
+        self.memory.as_ref().is_some_and(|m| m.knows(csv))
     }
 
-    pub(crate) fn field_request(&self, question: &str, inline: Option<(&str, Option<&str>, &str)>) -> anyhow::Result<Option<serde_json::Value>> {
-        let Some(FieldState { project, field, book, words }) = &self.field else { return Ok(None) };
+    /// Ask a table of the served project, or without one propose the call.
+    pub(crate) fn field_request(&self, question: &str, table: Option<(Option<&str>, &str)>) -> anyhow::Result<Option<serde_json::Value>> {
+        let Some(memory) = self.memory.as_ref().filter(|m| m.project().is_some()) else { return Ok(None) };
         let mut p = self.probe.lock().map_err(|_| anyhow::anyhow!("field unavailable"))?;
-        let index = book.open(field, words)?;
-        if let Some((scope, topic, csv)) = inline {
-            anyhow::ensure!(scope == project, "wrong project");
-            return match topic {
-                Some(t) => index.recall_in(&mut p, t, question, csv),
-                None => index.recall(&mut p, question, csv),
-            }.map(Some);
+        match table {
+            Some((topic, csv)) => memory.ask(&mut p, topic, question, csv).map(Some),
+            None => memory.proposal(&mut p, question),
         }
-        index.proposal(&mut p, question)
     }
 
     pub fn lookup_mode(&self) -> LookupMode {

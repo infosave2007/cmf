@@ -558,6 +558,14 @@ impl QTensor {
         }
     }
 
+    /// The file and the directory index of a mapped tensor.
+    pub(crate) fn mapped(&self) -> Option<(&Arc<CmfModel>, usize)> {
+        match self {
+            Self::Mapped { model, idx, .. } => Some((model, *idx)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn mapped_raw_bytes(&self) -> &[u8] {
         self.quant_bytes()
     }
@@ -821,16 +829,22 @@ impl QTensor {
         }
     }
 
-    /// The per-column factors of a q8_2f tensor (`field_role`).
+    /// The per-column factors of a tensor that can take others for a while
+    /// (`field_role`): q8_2f always has them, a mapped f16 matrix has none
+    /// until they are set (empty = all 1).
     pub(crate) fn columns(&self) -> Option<&[f32]> {
-        self.q8_2f_parts().map(|(_, _, _, _, col)| col)
+        match self {
+            Self::Mapped { dtype: TensorDtype::Q8_2f | TensorDtype::F16, col_field, .. } => Some(col_field),
+            _ => None,
+        }
     }
 
-    /// Replace the per-column factors of a q8_2f tensor; the codes stay as
-    /// they are. The caller checked the kind and the length with `columns`.
+    /// Replace the per-column factors; the codes stay as they are. The caller
+    /// checked the kind and the length with `columns`. Only the host kernels
+    /// read them from an f16 matrix.
     pub(crate) fn set_columns(&mut self, new: Vec<f32>) {
-        if let Self::Mapped { dtype: TensorDtype::Q8_2f, col_field, .. } = self {
-            debug_assert_eq!(col_field.len(), new.len());
+        if let Self::Mapped { dtype: TensorDtype::Q8_2f | TensorDtype::F16, col_field, cols, .. } = self {
+            debug_assert!(new.len() == *cols || new.is_empty());
             *col_field = new;
         }
     }
@@ -1458,6 +1472,7 @@ impl QTensor {
             } => {
                 let q = self.quant_bytes();
                 if *dtype == TensorDtype::F16 {
+                    let w = w * col_field.get(c).unwrap_or(&1.0);
                     for (k, o) in out.iter_mut().enumerate() {
                         let i = 2 * (k * inter + c);
                         *o += w * f16_to_f32(u16::from_le_bytes([q[i], q[i + 1]]));
@@ -1816,7 +1831,7 @@ impl QTensor {
                     return;
                 }
                 if *dtype == TensorDtype::F16 {
-                    f16_matvec(self.quant_bytes(), x, *rows, *cols, out, pool);
+                    f16_matvec(self.quant_bytes(), &f16_input(x, col_field), *rows, *cols, out, pool);
                     return;
                 }
                 if *dtype == TensorDtype::Q4Block {
@@ -2269,7 +2284,8 @@ impl QTensor {
                     return;
                 }
                 if *dtype == TensorDtype::F16 {
-                    f16_matvec2(self.quant_bytes(), x1, x2, *rows, *cols, o1, o2, pool);
+                    let (x1, x2) = (f16_input(x1, col_field), f16_input(x2, col_field));
+                    f16_matvec2(self.quant_bytes(), &x1, &x2, *rows, *cols, o1, o2, pool);
                     return;
                 }
                 if *dtype == TensorDtype::Mxfp4 {
@@ -2649,7 +2665,7 @@ impl QTensor {
                     return;
                 }
                 if *dtype == TensorDtype::F16 {
-                    f16_matmat(self.quant_bytes(), xs_all, b, rows, cols, out, pool);
+                    f16_matmat(self.quant_bytes(), &f16_input(xs_all, col_field), b, rows, cols, out, pool);
                     return;
                 }
                 if *dtype == TensorDtype::Q4Block {
@@ -14461,6 +14477,15 @@ thread_local! {
     static PRESCALE_BUF2: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The input of an f16 matrix with the column factors set for a while, see
+/// [`QTensor::set_columns`]; as it is when there are none.
+fn f16_input<'a>(xs: &'a [f32], col_field: &[f32]) -> std::borrow::Cow<'a, [f32]> {
+    if col_field.is_empty() {
+        return std::borrow::Cow::Borrowed(xs);
+    }
+    xs.chunks(col_field.len()).flat_map(|x| x.iter().zip(col_field).map(|(a, c)| a * c)).collect()
+}
+
 pub(crate) fn prescale<'a>(
     x: &'a [f32],
     col_field: &[f32],
@@ -17579,6 +17604,59 @@ mod tests {
                 mb / ma
             );
         }
+    }
+
+    /// Column factors set on a mapped f16 matrix act as scaled weights on every
+    /// host path, and taking them off leaves the matrix as it was.
+    #[test]
+    fn f16_column_factors_scale_the_weights() {
+        use crate::pool::Pool;
+        use cortiq_core::{CmfHeader, CmfModel, TensorSpec, quant::f32_to_f16};
+        let (rows, cols) = (48usize, 64usize);
+        // Factors and weights whose products are exact in f16.
+        let factor: Vec<f32> = (0..cols).map(|c| [1.0, 0.5, 0.0, 0.25][c % 4]).collect();
+        let weight = |i: usize| ((i * 37 % 101) as f32 - 50.0) / 16.0;
+        let data = |f: &dyn Fn(usize) -> f32| (0..rows * cols).flat_map(|i| f32_to_f16(f(i)).to_le_bytes()).collect::<Vec<u8>>();
+        let header: CmfHeader = serde_json::from_value(serde_json::json!({
+            "format": "cmf", "version": cortiq_core::CMF_VERSION,
+            "arch": {"arch_name": "tiny-f16", "hidden_size": rows,
+                "intermediate_size": cols, "num_layers": 1, "num_attention_heads": 2,
+                "num_kv_heads": 1, "head_dim": 24, "vocab_size": rows,
+                "layer_types": ["FullAttention"], "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 8},
+            "quant_type": "F16"
+        }))
+        .unwrap();
+        let spec = |name: &str, data: Vec<u8>| TensorSpec { name: name.into(), dtype: TensorDtype::F16, shape: vec![rows, cols], data };
+        let specs = [spec("plain", data(&weight)), spec("scaled", data(&|i| weight(i) * factor[i % cols]))];
+        let dir = std::env::temp_dir().join(format!("cmf-f16-columns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.cmf");
+        CmfModel::write(&path, &header, &specs, None, None).unwrap();
+        let model = Arc::new(CmfModel::open(&path).unwrap());
+        let t = |n: &str| QTensor::from_model_f16_mapped(&model, n).unwrap();
+        let (mut plain, scaled) = (t("plain"), t("scaled"));
+        assert_eq!(plain.columns(), Some(&[][..]));
+        let (pool, b) = (Pool::new(3), 5);
+        let xs: Vec<f32> = (0..b * cols).map(|i| ((i * 29 % 67) as f32 - 33.0) / 32.0).collect();
+        let run = |q: &QTensor| {
+            let (mut one, mut many, mut col) = (vec![0f32; rows], vec![0f32; b * rows], vec![1f32; rows]);
+            let (mut o1, mut o2) = (vec![0f32; rows], vec![0f32; rows]);
+            q.matvec(&xs[..cols], &mut one, Some(&pool));
+            q.matvec2(&xs[..cols], &xs[cols..2 * cols], &mut o1, &mut o2, Some(&pool));
+            q.matmat(&xs, b, &mut many, Some(&pool));
+            q.add_col_scaled(5, 2.0, &mut col);
+            [one, o1, o2, many, col].concat()
+        };
+        let (before, want) = (run(&plain), run(&scaled));
+        assert_ne!(before, want);
+        plain.set_columns(factor.clone());
+        for (a, b) in run(&plain).iter().zip(&want) {
+            assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "{a} {b}");
+        }
+        plain.set_columns(Vec::new());
+        assert_eq!(run(&plain), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The mapped QTensor paths a real Bonsai q1g file takes — matvec, the

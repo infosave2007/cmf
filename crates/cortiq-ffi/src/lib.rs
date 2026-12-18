@@ -16,6 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use cortiq_core::CmfModel;
+use cortiq_engine::chat_memory::{ChatMemory, Reply};
 use cortiq_engine::lookup::{self, LookupMode, LookupOutcome, LookupTables};
 use cortiq_engine::router::{self, RouteDecision, RouteOptions, RouteTarget};
 use cortiq_engine::{Pipeline, SamplerConfig};
@@ -90,6 +91,41 @@ impl LookupRouter {
     }
 }
 
+/// The file's own memory: approved cards, taught tables and lessons. It reads
+/// questions on a backbone pipeline of its own, built on first use: on the
+/// generation pipeline it would throw away the conversation's KV prefix. The
+/// weights are the one mapped file.
+struct MemoryHost {
+    memory: ChatMemory,
+    probe: Option<Pipeline>,
+    /// The file `cortiq_load` opened, where `save` writes by default.
+    path: String,
+}
+
+impl MemoryHost {
+    fn run<T>(
+        &mut self,
+        model: &Arc<CmfModel>,
+        f: impl FnOnce(&mut ChatMemory, &mut Pipeline) -> T,
+    ) -> Result<T, String> {
+        if self.probe.is_none() {
+            let probe = Pipeline::from_model(model, SamplerConfig::default())
+                .map_err(|e| format!("memory probe: {e}"))?;
+            self.probe = Some(probe);
+        }
+        let probe = self.probe.as_mut().expect("just built");
+        Ok(f(&mut self.memory, probe))
+    }
+
+    /// The memory's answer to a person's message, when it has one.
+    fn reply(&mut self, model: &Arc<CmfModel>, message: &str) -> Result<Option<Reply>, String> {
+        if self.memory.project().is_none() {
+            return Ok(self.memory.card(message));
+        }
+        self.run(model, |memory, p| memory.reply(p, message))
+    }
+}
+
 struct Ctx {
     /// Kept so the network split can prove identity (`dir_hash`) and
     /// geometry to a peer without reopening the file.
@@ -105,6 +141,8 @@ struct Ctx {
     enable_thinking: Mutex<Option<bool>>,
     /// Set for a file with lookup records.
     router: Option<LookupRouter>,
+    /// Set for a file with a memory of its own (`cortiq_memory`).
+    memory: Option<Mutex<MemoryHost>>,
     /// The decision of the last generate as JSON (`cortiq_last_route`).
     last_route: Mutex<String>,
 }
@@ -190,8 +228,22 @@ pub extern "C" fn cortiq_load(path: *const c_char) -> *mut c_void {
                 return std::ptr::null_mut();
             }
         };
+        let memory = match ChatMemory::open(&model) {
+            Ok(m) => m.map(|memory| {
+                Mutex::new(MemoryHost {
+                    memory,
+                    probe: None,
+                    path: path.to_string(),
+                })
+            }),
+            Err(e) => {
+                set_error(&format!("memory: {e}"));
+                return std::ptr::null_mut();
+            }
+        };
         Box::into_raw(Box::new(Ctx {
             model,
+            memory,
             cancel: pipeline.cancel.clone(),
             pipeline: Mutex::new(pipeline),
             enable_thinking: Mutex::new(None),
@@ -382,12 +434,81 @@ fn route_chat(ctx: &Ctx, input: &GenInput) -> Result<Option<String>, String> {
     })
 }
 
+/// The file's own memory, after the lookup records and before the model, as in
+/// `cortiq serve`: an approved card, or a pasted table of the project chosen
+/// through [`cortiq_memory`]. Only the message a person has just sent counts.
+fn recall(ctx: &Ctx, input: &GenInput) -> Result<Option<String>, String> {
+    let message = match input {
+        GenInput::Chat(prompt) => prompt,
+        GenInput::History(history) => match history.last() {
+            Some((role, text)) if role == "user" => text,
+            _ => return Ok(None),
+        },
+        GenInput::Raw(_) => return Ok(None),
+    };
+    let Some(host) = ctx.memory.as_ref().filter(|_| !peer_configured()) else {
+        return Ok(None);
+    };
+    let reply = host
+        .lock()
+        .map_err(|_| "memory mutex poisoned")?
+        .reply(&ctx.model, message)?;
+    Ok(reply.map(|r| {
+        let mut route = serde_json::json!({"target": r.kind, "generated": false});
+        if let Some(table) = r.table {
+            route["table"] = table;
+        }
+        if let Ok(mut g) = ctx.last_route.lock() {
+            *g = route.to_string();
+        }
+        r.text
+    }))
+}
+
+/// The memory a file carries: approved cards, tables it was taught to read and
+/// new lessons. `request_json` is one call of
+/// `cortiq_engine::chat_memory::ChatMemory::request`, see `cortiq.h`; `save`
+/// without a `path` writes into the file that `cortiq_load` opened. Returns the
+/// reply as JSON, valid until the next JSON getter on this thread, or NULL
+/// (`cortiq_last_error`).
+#[unsafe(no_mangle)]
+pub extern "C" fn cortiq_memory(handle: *mut c_void, request_json: *const c_char) -> *const c_char {
+    let reply = catch_unwind(AssertUnwindSafe(|| -> Result<serde_json::Value, String> {
+        if handle.is_null() || request_json.is_null() {
+            return Err("handle or request is NULL".into());
+        }
+        let json = unsafe { CStr::from_ptr(request_json) }
+            .to_str()
+            .map_err(|_| "request is not valid UTF-8")?;
+        let mut request: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("request: {e}"))?;
+        let ctx = unsafe { &*(handle as *const Ctx) };
+        let host = ctx.memory.as_ref().ok_or("this file has no memory")?;
+        let mut host = host.lock().map_err(|_| "memory mutex poisoned")?;
+        if request["do"] == "save" && request.get("path").is_none() {
+            request["path"] = serde_json::json!(host.path);
+        }
+        host.run(&ctx.model, |memory, p| memory.request(p, &request))?
+            .map_err(|e| format!("{e:#}"))
+    }))
+    .unwrap_or_else(|_| Err("panic during memory".into()));
+    match reply {
+        Ok(v) => set_last_json(&v.to_string()),
+        Err(e) => {
+            set_error(&e);
+            std::ptr::null()
+        }
+    }
+}
+
 /// The routing decision of the last generate on this handle, as JSON: the
 /// object `cortiq serve` returns as `x_cortiq_route`. `target` is the record
 /// id or `"backbone"`; when `lookup_hit` is true the answer came from that
 /// record word for word (`lookup_key`, `field`, `lookup_lang`, `lookup_turn`,
-/// `decided_by`, `reason`). `{}` when the generate was not routed. The string
-/// is valid until the next JSON getter on this thread.
+/// `decided_by`, `reason`). An answer from the file's memory has `target`
+/// `portable_card`, `field_card` or `field_blocked` and, for a table, the
+/// decision in `table`. `{}` when the generate was not routed. The string is
+/// valid until the next JSON getter on this thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn cortiq_last_route(handle: *mut c_void) -> *const c_char {
     if handle.is_null() {
@@ -408,7 +529,13 @@ fn run_generate_ids(
     user: *mut c_void,
 ) -> i32 {
     let ctx = unsafe { &*(handle as *const Ctx) };
-    match route_chat(ctx, &input) {
+    let ready = route_chat(ctx, &input)
+        .map_err(|e| format!("lookup: {e}"))
+        .and_then(|answer| match answer {
+            Some(text) => Ok(Some(text)),
+            None => recall(ctx, &input).map_err(|e| format!("memory: {e}")),
+        });
+    match ready {
         Ok(Some(answer)) => {
             if let (Some(f), Ok(c)) = (cb, CString::new(answer.replace('\0', " "))) {
                 f(c.as_ptr(), user);
@@ -420,7 +547,7 @@ fn run_generate_ids(
         }
         Ok(None) => {}
         Err(e) => {
-            set_error(&format!("lookup: {e}"));
+            set_error(&e);
             return -1;
         }
     }
