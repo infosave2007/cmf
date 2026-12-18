@@ -77,6 +77,7 @@ body { background: radial-gradient(ellipse at top right, color-mix(in srgb,var(-
 #tiles button { font-size:13px; padding:7px 0; border:1px solid transparent; font-variant-numeric:tabular-nums; }
 #tiles .match { background:var(--good-bg); color:var(--good); }
 #tiles .mismatch { background:var(--bad-bg); color:var(--bad); text-decoration:underline; }
+#tiles .unsure { background:var(--sunken); color:var(--ink2); border-style:dashed; border-color:var(--line-strong); }
 #tiles button[aria-pressed="true"] { outline:2px solid var(--accent-ink); outline-offset:1px; }
 #roleDetail { border-radius:12px; margin-top:25px; padding:19px; background:var(--sunken); }
 #roleDetail .right { color:var(--good); }

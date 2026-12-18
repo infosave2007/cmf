@@ -1,0 +1,1205 @@
+{
+ "rule": "skill, 0.99, 0.9",
+ "rows": [
+  {
+   "id": 1,
+   "lang": "ru",
+   "topic": "toll plaza",
+   "question": "Назовёте пункт с самым малым количеством полос для оплаты проезда?",
+   "quantities": {
+    "a": "toll lanes",
+    "b": "cars per lane",
+    "mul": "cars at the toll plaza"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.543,
+   "other": 0.0099
+  },
+  {
+   "id": 2,
+   "lang": "en",
+   "topic": "lighthouse",
+   "question": "What is the lowest number of flashes per lamp recorded at any lighthouse during the observation period?",
+   "quantities": {
+    "a": "lamps",
+    "b": "flashes per lamp",
+    "mul": "light flashes"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9987,
+   "other": 0.8175
+  },
+  {
+   "id": 3,
+   "lang": "en",
+   "topic": "planetarium",
+   "question": "Can you identify the planetarium whose schedule includes the largest number of star shows?",
+   "quantities": {
+    "a": "star shows",
+    "b": "visitors per show",
+    "mul": "visits to star shows"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9997,
+   "other": 0.0023
+  },
+  {
+   "id": 4,
+   "lang": "en",
+   "topic": "cactus nursery",
+   "question": "If I pick a single cactus from each nursery, how many spines will those plants have altogether?",
+   "quantities": {
+    "a": "cacti",
+    "b": "spines per cactus",
+    "mul": "cactus spines"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.0004
+  },
+  {
+   "id": 5,
+   "lang": "en",
+   "topic": "silk farm",
+   "question": "At what silk farm would I find the most silkworm cocoons on a single tray?",
+   "quantities": {
+    "a": "silkworm trays",
+    "b": "cocoons per tray",
+    "mul": "silkworm cocoons"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9999,
+   "other": 0.0014
+  },
+  {
+   "id": 6,
+   "lang": "en",
+   "topic": "bell tower",
+   "question": "Looking across all the bell towers, what is the lowest bell count?",
+   "quantities": {
+    "a": "bells",
+    "b": "chimes per bell",
+    "mul": "bell chimes"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9953,
+   "other": 0.0
+  },
+  {
+   "id": 7,
+   "lang": "en",
+   "topic": "coral reef",
+   "question": "Counting clownfish across all sea anemones on each reef, what is the smallest reef total?",
+   "quantities": {
+    "a": "sea anemones",
+    "b": "clownfish per anemone",
+    "mul": "clownfish"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.999,
+   "other": 0.0005
+  },
+  {
+   "id": 8,
+   "lang": "ru",
+   "topic": "fencing club",
+   "question": "Какой клуб фехтования выдаёт каждому спортсмену наибольшее количество рапир?",
+   "quantities": {
+    "a": "fencers",
+    "b": "foils per fencer",
+    "mul": "fencing foils"
+   },
+   "expected": "b",
+   "predicted": "mul",
+   "p": 0.9999,
+   "other": 0.0011
+  },
+  {
+   "id": 9,
+   "lang": "en",
+   "topic": "waterfall",
+   "question": "What is the smallest total drop in meters among the waterfalls?",
+   "quantities": {
+    "a": "cascades",
+    "b": "meters of drop per cascade",
+    "mul": "total drop in meters"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9987,
+   "other": 0.022
+  },
+  {
+   "id": 10,
+   "lang": "en",
+   "topic": "dictionary",
+   "question": "Which dictionary has more entries across all its pages than any other dictionary?",
+   "quantities": {
+    "a": "pages",
+    "b": "entries per page",
+    "mul": "dictionary entries"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9995,
+   "other": 0.0006
+  },
+  {
+   "id": 11,
+   "lang": "en",
+   "topic": "mechanical clock",
+   "question": "If we count every gear in every mechanical clock, what total do we get?",
+   "quantities": {
+    "a": "gears",
+    "b": "teeth per gear",
+    "mul": "gear teeth"
+   },
+   "expected": "a",
+   "predicted": "mul",
+   "p": 0.9792,
+   "other": 0.0093
+  },
+  {
+   "id": 12,
+   "lang": "ru",
+   "topic": "coral reef",
+   "question": "Сколько всего рыб-клоунов обитает на коралловом рифе, где их меньше всего?",
+   "quantities": {
+    "a": "sea anemones",
+    "b": "clownfish per anemone",
+    "mul": "clownfish"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9996,
+   "other": 0.0869
+  },
+  {
+   "id": 13,
+   "lang": "ru",
+   "topic": "cactus nursery",
+   "question": "Сколько всего колючек мы насчитаем, проверив в каждом питомнике ровно один кактус?",
+   "quantities": {
+    "a": "cacti",
+    "b": "spines per cactus",
+    "mul": "cactus spines"
+   },
+   "expected": "b",
+   "predicted": null,
+   "p": 0.5289,
+   "other": 0.0003
+  },
+  {
+   "id": 14,
+   "lang": "ru",
+   "topic": "noodle bar",
+   "question": "В какой лапшичной в одну миску с лапшой кладут меньше всего пельменей?",
+   "quantities": {
+    "a": "noodle bowls",
+    "b": "dumplings per bowl",
+    "mul": "dumplings in noodle bowls"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9996,
+   "other": 0.0013
+  },
+  {
+   "id": 15,
+   "lang": "en",
+   "topic": "toll plaza",
+   "question": "Can you name the toll plaza with the smallest number of lanes for collecting tolls?",
+   "quantities": {
+    "a": "toll lanes",
+    "b": "cars per lane",
+    "mul": "cars at the toll plaza"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 1.0,
+   "other": 0.0001
+  },
+  {
+   "id": 16,
+   "lang": "ru",
+   "topic": "fencing club",
+   "question": "Где на одного фехтовальщика приходится больше всего рапир, если сравнить все клубы?",
+   "quantities": {
+    "a": "fencers",
+    "b": "foils per fencer",
+    "mul": "fencing foils"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9997,
+   "other": 0.005
+  },
+  {
+   "id": 17,
+   "lang": "en",
+   "topic": "shopping mall",
+   "question": "Can you identify the mall with the smallest number of floors devoted to shopping?",
+   "quantities": {
+    "a": "retail floors",
+    "b": "stores per floor",
+    "mul": "stores"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 1.0,
+   "other": 0.0001
+  },
+  {
+   "id": 18,
+   "lang": "ru",
+   "topic": "mechanical clock",
+   "question": "Если разобрать все механические часы, сколько шестерёнок наберётся в общей сложности?",
+   "quantities": {
+    "a": "gears",
+    "b": "teeth per gear",
+    "mul": "gear teeth"
+   },
+   "expected": "a",
+   "predicted": null,
+   "p": 0.9168,
+   "other": 0.025
+  },
+  {
+   "id": 19,
+   "lang": "en",
+   "topic": "fencing club",
+   "question": "Where does an individual fencer get the largest number of foils among the fencing clubs?",
+   "quantities": {
+    "a": "fencers",
+    "b": "foils per fencer",
+    "mul": "fencing foils"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9999,
+   "other": 0.0004
+  },
+  {
+   "id": 20,
+   "lang": "ru",
+   "topic": "planetarium",
+   "question": "Какой из планетариев лидирует по количеству звёздных сеансов?",
+   "quantities": {
+    "a": "star shows",
+    "b": "visitors per show",
+    "mul": "visits to star shows"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9958,
+   "other": 0.0
+  },
+  {
+   "id": 21,
+   "lang": "ru",
+   "topic": "shopping mall",
+   "question": "В каком торговом центре под торговлю отведено наименьшее число этажей?",
+   "quantities": {
+    "a": "retail floors",
+    "b": "stores per floor",
+    "mul": "stores"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 1.0,
+   "other": 0.0016
+  },
+  {
+   "id": 22,
+   "lang": "en",
+   "topic": "lighthouse",
+   "question": "Over the same time span, how many times did the least active individual lighthouse lamp flash?",
+   "quantities": {
+    "a": "lamps",
+    "b": "flashes per lamp",
+    "mul": "light flashes"
+   },
+   "expected": "b",
+   "predicted": null,
+   "p": 0.791,
+   "other": 0.9999
+  },
+  {
+   "id": 23,
+   "lang": "ru",
+   "topic": "boardwalk",
+   "question": "Сколько планок ушло на изготовление скамеек для всех набережных вместе?",
+   "quantities": {
+    "a": "benches",
+    "b": "slats per bench",
+    "mul": "bench slats"
+   },
+   "expected": "mul",
+   "predicted": null,
+   "p": 0.9146,
+   "other": 0.9678
+  },
+  {
+   "id": 24,
+   "lang": "ru",
+   "topic": "drum circle",
+   "question": "Если сравнить круги барабанщиков по числу барабанов у каждого участника, каков рекорд?",
+   "quantities": {
+    "a": "drummers",
+    "b": "drums per drummer",
+    "mul": "drums"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.6874,
+   "other": 0.0362
+  },
+  {
+   "id": 25,
+   "lang": "ru",
+   "topic": "coral reef",
+   "question": "Если учесть все актинии каждого кораллового рифа, каково наименьшее число рыб-клоунов на одном рифе?",
+   "quantities": {
+    "a": "sea anemones",
+    "b": "clownfish per anemone",
+    "mul": "clownfish"
+   },
+   "expected": "mul",
+   "predicted": "b",
+   "p": 0.571,
+   "other": 0.0002
+  },
+  {
+   "id": 26,
+   "lang": "ru",
+   "topic": "dictionary",
+   "question": "В каком словаре больше всего статей на всех страницах вместе?",
+   "quantities": {
+    "a": "pages",
+    "b": "entries per page",
+    "mul": "dictionary entries"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9982,
+   "other": 0.0039
+  },
+  {
+   "id": 27,
+   "lang": "en",
+   "topic": "drum circle",
+   "question": "Across all the drum circles, what is the largest number of drums played by a single drummer?",
+   "quantities": {
+    "a": "drummers",
+    "b": "drums per drummer",
+    "mul": "drums"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9745,
+   "other": 0.1594
+  },
+  {
+   "id": 28,
+   "lang": "ru",
+   "topic": "glacier",
+   "question": "Какое максимальное число ледяных пещер нашли в одном леднике?",
+   "quantities": {
+    "a": "ice caves",
+    "b": "icicles per cave",
+    "mul": "icicles in ice caves"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 1.0,
+   "other": 0.0001
+  },
+  {
+   "id": 29,
+   "lang": "en",
+   "topic": "noodle bar",
+   "question": "At which noodle bar would a single noodle bowl come with the smallest number of dumplings?",
+   "quantities": {
+    "a": "noodle bowls",
+    "b": "dumplings per bowl",
+    "mul": "dumplings in noodle bowls"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9798,
+   "other": 0.0007
+  },
+  {
+   "id": 30,
+   "lang": "ru",
+   "topic": "boardwalk",
+   "question": "Если на каждой прогулочной набережной пересчитать планки всех скамеек, какой получится общий итог?",
+   "quantities": {
+    "a": "benches",
+    "b": "slats per bench",
+    "mul": "bench slats"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9999,
+   "other": 0.0034
+  },
+  {
+   "id": 31,
+   "lang": "ru",
+   "topic": "noodle bar",
+   "question": "Какая лапшичная кладёт в каждую миску лапши меньше пельменей, чем остальные?",
+   "quantities": {
+    "a": "noodle bowls",
+    "b": "dumplings per bowl",
+    "mul": "dumplings in noodle bowls"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9973,
+   "other": 0.0018
+  },
+  {
+   "id": 32,
+   "lang": "ru",
+   "topic": "toll plaza",
+   "question": "Какой пункт оплаты проезда уступает всем остальным по числу полос оплаты?",
+   "quantities": {
+    "a": "toll lanes",
+    "b": "cars per lane",
+    "mul": "cars at the toll plaza"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.8932,
+   "other": 0.0094
+  },
+  {
+   "id": 33,
+   "lang": "en",
+   "topic": "darts club",
+   "question": "Which darts club has the fewest darts among all its players combined?",
+   "quantities": {
+    "a": "darts players",
+    "b": "darts per player",
+    "mul": "darts"
+   },
+   "expected": "mul",
+   "predicted": null,
+   "p": 0.5498,
+   "other": 0.0028
+  },
+  {
+   "id": 34,
+   "lang": "en",
+   "topic": "drum circle",
+   "question": "How many drums does each drummer play in the drum circle with the most drums per person?",
+   "quantities": {
+    "a": "drummers",
+    "b": "drums per drummer",
+    "mul": "drums"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9997,
+   "other": 0.0695
+  },
+  {
+   "id": 35,
+   "lang": "ru",
+   "topic": "shopping mall",
+   "question": "Какой торговый центр имеет меньше всего торговых этажей?",
+   "quantities": {
+    "a": "retail floors",
+    "b": "stores per floor",
+    "mul": "stores"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 1.0,
+   "other": 0.0034
+  },
+  {
+   "id": 36,
+   "lang": "en",
+   "topic": "toll plaza",
+   "question": "Which toll plaza has the fewest toll lanes?",
+   "quantities": {
+    "a": "toll lanes",
+    "b": "cars per lane",
+    "mul": "cars at the toll plaza"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 1.0,
+   "other": 0.0001
+  },
+  {
+   "id": 37,
+   "lang": "en",
+   "topic": "umbrella factory",
+   "question": "Counting every umbrella made at every factory, how many ribs are there altogether?",
+   "quantities": {
+    "a": "umbrellas",
+    "b": "ribs per umbrella",
+    "mul": "umbrella ribs"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 1.0,
+   "other": 0.0023
+  },
+  {
+   "id": 38,
+   "lang": "en",
+   "topic": "silk farm",
+   "question": "Which silk farm has the highest number of cocoons per silkworm tray?",
+   "quantities": {
+    "a": "silkworm trays",
+    "b": "cocoons per tray",
+    "mul": "silkworm cocoons"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.0123
+  },
+  {
+   "id": 39,
+   "lang": "ru",
+   "topic": "drum circle",
+   "question": "Какое наибольшее количество барабанов приходится на одного музыканта среди всех кругов барабанщиков?",
+   "quantities": {
+    "a": "drummers",
+    "b": "drums per drummer",
+    "mul": "drums"
+   },
+   "expected": "b",
+   "predicted": null,
+   "p": 0.7241,
+   "other": 0.81
+  },
+  {
+   "id": 40,
+   "lang": "en",
+   "topic": "shopping mall",
+   "question": "Of all the shopping malls, which one has the fewest levels with shops?",
+   "quantities": {
+    "a": "retail floors",
+    "b": "stores per floor",
+    "mul": "stores"
+   },
+   "expected": "a",
+   "predicted": null,
+   "p": 0.5809,
+   "other": 0.8068
+  },
+  {
+   "id": 41,
+   "lang": "en",
+   "topic": "coral reef",
+   "question": "How many clownfish live on the coral reef with the fewest of them?",
+   "quantities": {
+    "a": "sea anemones",
+    "b": "clownfish per anemone",
+    "mul": "clownfish"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9979,
+   "other": 0.7473
+  },
+  {
+   "id": 42,
+   "lang": "ru",
+   "topic": "silk farm",
+   "question": "На какой ферме в каждый лоток помещают больше всего коконов шелкопряда?",
+   "quantities": {
+    "a": "silkworm trays",
+    "b": "cocoons per tray",
+    "mul": "silkworm cocoons"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.0001
+  },
+  {
+   "id": 43,
+   "lang": "en",
+   "topic": "submarine",
+   "question": "How many hatches does a single compartment have at most across the submarines?",
+   "quantities": {
+    "a": "compartments",
+    "b": "hatches per compartment",
+    "mul": "submarine hatches"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.0001
+  },
+  {
+   "id": 44,
+   "lang": "ru",
+   "topic": "cactus nursery",
+   "question": "Если взять по одному кактусу из каждого питомника, сколько колючек у них будет вместе?",
+   "quantities": {
+    "a": "cacti",
+    "b": "spines per cactus",
+    "mul": "cactus spines"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9999,
+   "other": 0.0003
+  },
+  {
+   "id": 45,
+   "lang": "ru",
+   "topic": "knitting circle",
+   "question": "В каком кружке вязания у всех вязальщиц вместе получилось наименьшее число шарфов?",
+   "quantities": {
+    "a": "knitters",
+    "b": "scarves per knitter",
+    "mul": "knitted scarves"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 1.0,
+   "other": 0.0
+  },
+  {
+   "id": 46,
+   "lang": "ru",
+   "topic": "submarine",
+   "question": "Сколько люков в отсеке той подводной лодки, где на каждый отсек приходится больше всего люков?",
+   "quantities": {
+    "a": "compartments",
+    "b": "hatches per compartment",
+    "mul": "submarine hatches"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.0004
+  },
+  {
+   "id": 47,
+   "lang": "ru",
+   "topic": "umbrella factory",
+   "question": "Сколько спиц понадобилось на все зонты, выпущенные всеми фабриками?",
+   "quantities": {
+    "a": "umbrellas",
+    "b": "ribs per umbrella",
+    "mul": "umbrella ribs"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 1.0,
+   "other": 0.0035
+  },
+  {
+   "id": 48,
+   "lang": "ru",
+   "topic": "waterfall",
+   "question": "Какова наименьшая общая высота водопада в метрах с учётом всех его каскадов?",
+   "quantities": {
+    "a": "cascades",
+    "b": "meters of drop per cascade",
+    "mul": "total drop in meters"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9999,
+   "other": 0.0012
+  },
+  {
+   "id": 49,
+   "lang": "ru",
+   "topic": "bell tower",
+   "question": "Каково самое малое число колоколов на одной колокольне?",
+   "quantities": {
+    "a": "bells",
+    "b": "chimes per bell",
+    "mul": "bell chimes"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9832,
+   "other": 0.0581
+  },
+  {
+   "id": 50,
+   "lang": "ru",
+   "topic": "umbrella factory",
+   "question": "Сколько всего спиц ушло на изготовление зонтов на всех фабриках вместе?",
+   "quantities": {
+    "a": "umbrellas",
+    "b": "ribs per umbrella",
+    "mul": "umbrella ribs"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 1.0,
+   "other": 0.1286
+  },
+  {
+   "id": 51,
+   "lang": "en",
+   "topic": "knitting circle",
+   "question": "In which knitting circle did the knitters finish the fewest scarves between them?",
+   "quantities": {
+    "a": "knitters",
+    "b": "scarves per knitter",
+    "mul": "knitted scarves"
+   },
+   "expected": "mul",
+   "predicted": "b",
+   "p": 0.9963,
+   "other": 0.0295
+  },
+  {
+   "id": 52,
+   "lang": "en",
+   "topic": "noodle bar",
+   "question": "Comparing noodle bars, where do I get the fewest dumplings in one bowl?",
+   "quantities": {
+    "a": "noodle bowls",
+    "b": "dumplings per bowl",
+    "mul": "dumplings in noodle bowls"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.0002
+  },
+  {
+   "id": 53,
+   "lang": "en",
+   "topic": "dictionary",
+   "question": "Counting entries on every page of each dictionary, which dictionary comes out on top?",
+   "quantities": {
+    "a": "pages",
+    "b": "entries per page",
+    "mul": "dictionary entries"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9757,
+   "other": 0.0656
+  },
+  {
+   "id": 54,
+   "lang": "ru",
+   "topic": "darts club",
+   "question": "Какой клуб дартса занимает последнее место по общему запасу дротиков у игроков?",
+   "quantities": {
+    "a": "darts players",
+    "b": "darts per player",
+    "mul": "darts"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9615,
+   "other": 0.0024
+  },
+  {
+   "id": 55,
+   "lang": "en",
+   "topic": "glacier",
+   "question": "Across the glaciers, what is the highest count of ice caves in a single glacier?",
+   "quantities": {
+    "a": "ice caves",
+    "b": "icicles per cave",
+    "mul": "icicles in ice caves"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9995,
+   "other": 0.0031
+  },
+  {
+   "id": 56,
+   "lang": "en",
+   "topic": "bell tower",
+   "question": "How many bells does the tower with the fewest bells contain?",
+   "quantities": {
+    "a": "bells",
+    "b": "chimes per bell",
+    "mul": "bell chimes"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 1.0,
+   "other": 0.0001
+  },
+  {
+   "id": 57,
+   "lang": "en",
+   "topic": "boardwalk",
+   "question": "What is the combined slat count for every bench on every boardwalk?",
+   "quantities": {
+    "a": "benches",
+    "b": "slats per bench",
+    "mul": "bench slats"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.996,
+   "other": 0.0003
+  },
+  {
+   "id": 58,
+   "lang": "ru",
+   "topic": "glacier",
+   "question": "Сколько ледяных пещер у ледника, который по их числу обошёл все остальные?",
+   "quantities": {
+    "a": "ice caves",
+    "b": "icicles per cave",
+    "mul": "icicles in ice caves"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9999,
+   "other": 0.003
+  },
+  {
+   "id": 59,
+   "lang": "en",
+   "topic": "darts club",
+   "question": "In which darts club do the players own the smallest total number of darts?",
+   "quantities": {
+    "a": "darts players",
+    "b": "darts per player",
+    "mul": "darts"
+   },
+   "expected": "mul",
+   "predicted": null,
+   "p": 0.923,
+   "other": 0.0009
+  },
+  {
+   "id": 60,
+   "lang": "en",
+   "topic": "submarine",
+   "question": "Among the submarines, what is the highest hatch count for one compartment?",
+   "quantities": {
+    "a": "compartments",
+    "b": "hatches per compartment",
+    "mul": "submarine hatches"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9999,
+   "other": 0.0028
+  },
+  {
+   "id": 61,
+   "lang": "ru",
+   "topic": "bell tower",
+   "question": "Сколько колоколов на колокольне, где их меньше всего?",
+   "quantities": {
+    "a": "bells",
+    "b": "chimes per bell",
+    "mul": "bell chimes"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9999,
+   "other": 0.0009
+  },
+  {
+   "id": 62,
+   "lang": "ru",
+   "topic": "waterfall",
+   "question": "Сколько метров от вершины до подножия у самого невысокого из водопадов?",
+   "quantities": {
+    "a": "cascades",
+    "b": "meters of drop per cascade",
+    "mul": "total drop in meters"
+   },
+   "expected": "mul",
+   "predicted": null,
+   "p": 0.7414,
+   "other": 1.0
+  },
+  {
+   "id": 63,
+   "lang": "en",
+   "topic": "glacier",
+   "question": "How many ice caves does the glacier with the most caves contain?",
+   "quantities": {
+    "a": "ice caves",
+    "b": "icicles per cave",
+    "mul": "icicles in ice caves"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 1.0,
+   "other": 0.0003
+  },
+  {
+   "id": 64,
+   "lang": "en",
+   "topic": "cactus nursery",
+   "question": "What is the combined spine count for one representative cactus from each nursery?",
+   "quantities": {
+    "a": "cacti",
+    "b": "spines per cactus",
+    "mul": "cactus spines"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.7865,
+   "other": 0.021
+  },
+  {
+   "id": 65,
+   "lang": "ru",
+   "topic": "lighthouse",
+   "question": "Сколько раз за период наблюдения вспыхнула одна лампа на маяке с наименьшим числом вспышек на лампу?",
+   "quantities": {
+    "a": "lamps",
+    "b": "flashes per lamp",
+    "mul": "light flashes"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.1438
+  },
+  {
+   "id": 66,
+   "lang": "en",
+   "topic": "planetarium",
+   "question": "Which planetarium puts on the most star shows?",
+   "quantities": {
+    "a": "star shows",
+    "b": "visitors per show",
+    "mul": "visits to star shows"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9997,
+   "other": 0.0268
+  },
+  {
+   "id": 67,
+   "lang": "ru",
+   "topic": "lighthouse",
+   "question": "Если сравнить маяки по вспышкам на одну лампу за одинаковое время, каков минимальный результат?",
+   "quantities": {
+    "a": "lamps",
+    "b": "flashes per lamp",
+    "mul": "light flashes"
+   },
+   "expected": "b",
+   "predicted": null,
+   "p": 0.5985,
+   "other": 0.9292
+  },
+  {
+   "id": 68,
+   "lang": "ru",
+   "topic": "silk farm",
+   "question": "Где больше всего коконов на лоток, если сравнить все шелководческие фермы?",
+   "quantities": {
+    "a": "silkworm trays",
+    "b": "cocoons per tray",
+    "mul": "silkworm cocoons"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 0.9993,
+   "other": 0.0003
+  },
+  {
+   "id": 69,
+   "lang": "en",
+   "topic": "knitting circle",
+   "question": "Adding up the scarves made by its members, which knitting circle made the smallest batch?",
+   "quantities": {
+    "a": "knitters",
+    "b": "scarves per knitter",
+    "mul": "knitted scarves"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9969,
+   "other": 0.0093
+  },
+  {
+   "id": 70,
+   "lang": "en",
+   "topic": "umbrella factory",
+   "question": "What is the combined number of ribs fitted to umbrellas across all factories?",
+   "quantities": {
+    "a": "umbrellas",
+    "b": "ribs per umbrella",
+    "mul": "umbrella ribs"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9976,
+   "other": 0.0039
+  },
+  {
+   "id": 71,
+   "lang": "en",
+   "topic": "waterfall",
+   "question": "In meters, how far does the shortest waterfall drop from top to bottom across all its cascades?",
+   "quantities": {
+    "a": "cascades",
+    "b": "meters of drop per cascade",
+    "mul": "total drop in meters"
+   },
+   "expected": "mul",
+   "predicted": null,
+   "p": 0.8156,
+   "other": 0.8593
+  },
+  {
+   "id": 72,
+   "lang": "en",
+   "topic": "boardwalk",
+   "question": "How many bench slats are there across all the boardwalks?",
+   "quantities": {
+    "a": "benches",
+    "b": "slats per bench",
+    "mul": "bench slats"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9419,
+   "other": 0.0006
+  },
+  {
+   "id": 73,
+   "lang": "en",
+   "topic": "fencing club",
+   "question": "Which fencing club provides the most foils per fencer?",
+   "quantities": {
+    "a": "fencers",
+    "b": "foils per fencer",
+    "mul": "fencing foils"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.0001
+  },
+  {
+   "id": 74,
+   "lang": "ru",
+   "topic": "darts club",
+   "question": "Если собрать дротики всех участников каждого клуба дартса, в каком клубе их окажется меньше всего?",
+   "quantities": {
+    "a": "darts players",
+    "b": "darts per player",
+    "mul": "darts"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9995,
+   "other": 0.0007
+  },
+  {
+   "id": 75,
+   "lang": "ru",
+   "topic": "dictionary",
+   "question": "Какой из словарей лидирует по общему количеству словарных статей?",
+   "quantities": {
+    "a": "pages",
+    "b": "entries per page",
+    "mul": "dictionary entries"
+   },
+   "expected": "mul",
+   "predicted": "mul",
+   "p": 0.9999,
+   "other": 0.0002
+  },
+  {
+   "id": 76,
+   "lang": "ru",
+   "topic": "planetarium",
+   "question": "В каком планетарии число показов звёздного неба оказалось наибольшим?",
+   "quantities": {
+    "a": "star shows",
+    "b": "visitors per show",
+    "mul": "visits to star shows"
+   },
+   "expected": "a",
+   "predicted": null,
+   "p": 0.6183,
+   "other": 0.9947
+  },
+  {
+   "id": 77,
+   "lang": "ru",
+   "topic": "mechanical clock",
+   "question": "Сколько шестерёнок получится, если собрать их из всех механических часов?",
+   "quantities": {
+    "a": "gears",
+    "b": "teeth per gear",
+    "mul": "gear teeth"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9922,
+   "other": 0.0824
+  },
+  {
+   "id": 78,
+   "lang": "ru",
+   "topic": "knitting circle",
+   "question": "Какой кружок вязания связал меньше всего шарфов?",
+   "quantities": {
+    "a": "knitters",
+    "b": "scarves per knitter",
+    "mul": "knitted scarves"
+   },
+   "expected": "mul",
+   "predicted": null,
+   "p": 0.9821,
+   "other": 0.0004
+  },
+  {
+   "id": 79,
+   "lang": "en",
+   "topic": "mechanical clock",
+   "question": "How many gears are there in all the mechanical clocks put together?",
+   "quantities": {
+    "a": "gears",
+    "b": "teeth per gear",
+    "mul": "gear teeth"
+   },
+   "expected": "a",
+   "predicted": "a",
+   "p": 0.9999,
+   "other": 0.0051
+  },
+  {
+   "id": 80,
+   "lang": "ru",
+   "topic": "submarine",
+   "question": "Какое наибольшее число люков приходится на один отсек подводной лодки?",
+   "quantities": {
+    "a": "compartments",
+    "b": "hatches per compartment",
+    "mul": "submarine hatches"
+   },
+   "expected": "b",
+   "predicted": "b",
+   "p": 1.0,
+   "other": 0.0001
+  }
+ ]
+}

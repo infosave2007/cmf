@@ -6,6 +6,7 @@
 <title>Embryo-340M · Tool lab</title>
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="lab.css">
+<link rel="stylesheet" href="memory.css">
 </head>
 <body>
 <header class="top">
@@ -25,6 +26,7 @@
   </div>
   <div class="wrap">
     <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="memory" data-m="tab"></button>
       <button role="tab" data-tab="lab" data-l="lab"></button>
       <button role="tab" data-tab="measured" data-l="charts"></button>
       <button role="tab" data-tab="roles" data-l="fields"></button>
@@ -37,6 +39,62 @@
 
 <main class="wrap">
   <div id="loading" class="banner" hidden><span class="spin"></span><span data-t="loading"></span></div>
+
+  <section id="memory" class="panel" hidden>
+    <div class="intro">
+      <div class="eyebrow"><span id="memStatus"></span> &nbsp; / &nbsp; ONE FILE · CPU</div>
+      <h2 data-m="title"></h2>
+      <p data-m="lead"></p>
+    </div>
+    <div class="workbench">
+      <form id="askForm" class="paper">
+        <div id="askTopics" class="seg modes"></div>
+        <div class="scroll"><table id="askTable" class="sheet"></table></div>
+        <label class="field-name" for="askText" data-m="question"></label>
+        <textarea id="askText" rows="2" maxlength="300" required></textarea>
+        <div class="controls">
+          <button id="askRun" type="submit" class="primary" disabled></button>
+          <button id="askShuffle" type="button" data-m="shuffle"></button>
+        </div>
+        <div id="askChips" class="chips"></div>
+        <small id="askTaught" class="muted"></small>
+      </form>
+      <div class="console" aria-live="polite">
+        <div class="console-top"><span data-m="answer"></span><span id="askTime"></span></div>
+        <div id="askOut"></div>
+      </div>
+    </div>
+    <div id="teach" class="paper">
+      <h3 data-m="ttitle"></h3>
+      <p class="muted" data-m="tlead"></p>
+      <div class="teach-pick"><span class="muted" data-m="presets"></span><div id="teachPresets" class="seg"></div></div>
+      <div class="teach-grid">
+        <form id="teachForm">
+          <h4 data-m="s1"></h4>
+          <div id="teachNames" class="names"></div>
+          <div class="scroll"><table id="teachTable" class="sheet"></table></div>
+          <label class="field-name" for="teachAsk" data-m="question"></label>
+          <textarea id="teachAsk" rows="2" maxlength="300" required></textarea>
+          <div class="controls"><button id="teachCheck" type="submit" class="primary" disabled></button></div>
+        </form>
+        <div>
+          <h4 data-m="s2"></h4>
+          <div id="teachOut" class="teach-out" aria-live="polite"></div>
+          <button id="teachLearn" type="button" class="primary" hidden></button>
+          <p id="teachStored" class="stored" role="status"></p>
+          <div id="teachLast">
+            <h4 data-m="s3"></h4>
+            <div class="scroll"><table id="teachFresh" class="sheet"></table></div>
+            <label class="field-name" for="teachAgain" data-m="question"></label>
+            <textarea id="teachAgain" rows="2" maxlength="300"></textarea>
+            <div class="controls"><button id="teachRun" type="button" class="primary" disabled></button></div>
+            <div id="teachReply" class="teach-out" aria-live="polite"></div>
+          </div>
+        </div>
+      </div>
+      <small class="muted" data-m="temp"></small>
+    </div>
+  </section>
 
   <section id="lab" class="panel" hidden>
     <div class="intro">
@@ -73,12 +131,12 @@
     <div class="quick-links">
       <a href="#measured"><span data-l="qa"></span><strong>39 / 40</strong><small data-l="tables"></small></a>
       <a href="#how"><span data-l="state"></span><strong>20.1 MB</strong><small data-l="bounded"></small></a>
-      <a href="#roles"><span data-l="field"></span><strong>64 / 80</strong><small data-l="topic"></small></a>
+      <a href="#roles"><span data-l="field"></span><strong>63 / 67</strong><small data-l="topic"></small></a>
     </div>
   </section>
   <section id="roles" class="panel" hidden>
     <div class="intro">
-      <div class="eyebrow">FCD · 2 × 30 KB &nbsp; / &nbsp; CPU</div>
+      <div class="eyebrow">DTG-MA · 245 KB &nbsp; / &nbsp; CPU</div>
       <h2 data-l="rtitle"></h2><p data-l="rlead"></p>
     </div>
     <div id="roleBoard" class="paper">
@@ -92,7 +150,7 @@
       <div id="tiles"></div>
       <div id="roleDetail" aria-live="polite"></div>
       <p class="muted" data-l="roleNote"></p>
-      <a class="link" href="https://huggingface.co/infosave/Embryo-340M-cmf/tree/main/roles" target="_blank" rel="noopener" data-l="getRoles"></a>
+      <a class="link" href="https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md" target="_blank" rel="noopener" data-l="getRoles"></a>
     </div>
   </section>
   <section id="tests" class="panel" hidden>
@@ -135,6 +193,7 @@
     <p data-t="tagline"></p>
     <p class="note" data-t="note"></p>
     <div class="feats" id="feats"></div>
+    <figure><img loading="lazy" id="figTable" alt=""><figcaption data-t="capTable"></figcaption></figure>
     <figure><img loading="lazy" id="figDemo" alt=""><figcaption data-t="capDemo"></figcaption></figure>
     <figure><img loading="lazy" id="figMemory" alt=""><figcaption data-t="capMemory"></figcaption></figure>
     <figure><img loading="lazy" id="figTools" alt=""><figcaption data-t="capTools"></figcaption></figure>
@@ -179,6 +238,7 @@
 </main>
 
 <footer class="wrap muted foot" data-t="footer"></footer>
+<script src="memory.js"></script>
 <script src="lab.js"></script>
 <script src="chat.js"></script>
 <script src="app.js"></script>

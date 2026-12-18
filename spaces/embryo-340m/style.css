@@ -168,7 +168,7 @@ table.data thead th { border-top: 0; color: var(--ink2); font-weight: 500; font-
 }
 
 .alpha { display: inline-block; margin-left: 10px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; vertical-align: middle; background: var(--warm); color: #fff; letter-spacing: .02em; }
-.feats { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin: 10px 0 4px; }
+.feats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 10px 0 4px; }
 .feat { padding: 10px 14px; background: var(--sunken); border-radius: var(--radius); }
 .feat b { display: block; font-size: 15px; }
 .feat span { color: var(--ink2); font-size: 13px; }

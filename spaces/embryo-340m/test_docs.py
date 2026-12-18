@@ -25,15 +25,25 @@ class TestDocumentation(unittest.TestCase):
                 self.assertEqual(text.count("```"), 12)
                 self.assertIn("/benchmarks/BENCHMARKS" + tag + ".md", text)
                 self.assertIn("/roles/README" + tag + ".md", text)
-                for marker in ("embryo-340m-one-q8_2f.cmf", "cortiq selftest ONE.cmf",
+                for marker in ("embryo-340m-one-q8_2f.cmf", "cortiq selftest embryo.cmf", "cortiq memory learn", "/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf",
+
                                "cortiq memory remember", "CMF_GPU=cuda", "CMF_GPU=wgpu",
                                "CMF_GPU=1", "CMF_GPU=0", "401/995", "558/995", "231/995", "64/80", "47/80",
-                               "R97", "SmolLM2", "Qwen3", "Granite", "verify.py", "roles.py"):
+                               "R97", "SmolLM2", "Qwen3", "Granite", "verify.py", "0.9.51", "139/362"):
                     self.assertTrue(marker in text, marker)
                 images = re.findall(r"^!\[[^\]]+\]\([^\n]+/assets/([^/)]+)\)", text, re.M)
                 expected = ["benchmarks-v2" + ("" if lang == "en" else "_" + lang) + ".png"]
-                expected += [f"{stem}_{lang}.png" for stem in ("tools", "memory", "quality", "architecture")]
+                expected += [f"{stem}_{lang}.png" for stem in ("table", "tools", "memory", "quality", "architecture")]
                 self.assertCountEqual(images, expected)
+
+    def test_every_refusal_has_a_text(self):
+        engine = (SPACE.parents[1] / "crates/cortiq-engine/src/field.rs").read_text(encoding="utf-8").split("mod tests")[0]
+        reasons = set(re.findall(r'(?:block|Err|ok_or|Some)\(\s*"([a-z]+(?:_[a-z]+)+)"', engine))
+        reasons |= set(re.findall(r'"((?:absent|uncertain)_[a-z]+)"', engine))
+        self.assertGreaterEqual(len(reasons), 9)
+        page = (SPACE / "memory.js").read_text(encoding="utf-8")
+        for reason in reasons:
+            self.assertRegex(page, rf'(?m)^  {reason}: \["[^"]+", "[^"]+", "[^"]+"\],$')
 
     def test_space_and_appendices(self):
         for lang, text in sections(SPACE / "README.md").items():
@@ -41,13 +51,12 @@ class TestDocumentation(unittest.TestCase):
                 tag = "" if lang == "en" else "." + lang
                 self.assertIn("embryo_o1_demo_" + lang + ".gif", text)
                 self.assertIn("benchmarks-v2" + ("" if lang == "en" else "_" + lang) + ".png", text)
-                for marker in ("sync_assets.py", "evaluate_probes.py", "/api/probe", "3402026"):
+                for marker in ("sync_assets.py", "evaluate_probes.py", "/api/probe", "/api/table", "3402026", "63", "675"):
                     self.assertIn(marker, text)
-                for stem, directory in (("README", SPACE / "roles"),
-                                         ("BENCHMARKS", DOCS / "embryo-340m" / "benchmarks")):
-                    name = stem + tag + ".md"
-                    self.assertIn("/" + name, text)
-                    self.assertTrue((directory / name).is_file(), name)
+                name = "BENCHMARKS" + tag + ".md"
+                self.assertIn("/" + name, text)
+                self.assertTrue((DOCS / "embryo-340m" / "benchmarks" / name).is_file(), name)
+                self.assertTrue((SPACE / "roles" / ("README" + tag + ".md")).is_file())
 
 
 if __name__ == "__main__":

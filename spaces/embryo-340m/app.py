@@ -1,7 +1,8 @@
 """Small gateway of the Embryo-340M Space. The public CMF runs in `cortiq serve`.
 
-/api/probe runs an editable table question through that same CMF.
-/api/roles returns a cached, independent CPU evaluation of two FCD heads on fixed inputs.
+/api/table  asks the ready table memory of the file a free-text question.
+/api/teach  teaches a visitor's own topic into a temporary copy of the file and asks it in a new process.
+/api/probe  runs an editable table question through that same CMF.
 
 /api/chat  forwards a dialog to the engine's chat endpoint.
 /api/test  runs one case of tests.json in the same prompt format as the measured runs and grades it here:
@@ -13,7 +14,6 @@ import signal
 import subprocess
 import threading
 import time
-from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -21,13 +21,17 @@ from urllib.request import Request, urlopen
 
 import checks
 from probes import build_probe, grade_probe
-from roles.roles import load_demo
+import tablebook
 
 ROOT = Path(__file__).resolve().parent
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/memory.js": ("memory.js", "text/javascript; charset=utf-8"),
+    "/quantity80.json": ("quantity80.json", "application/json; charset=utf-8"),
+    "/memory.css": ("memory.css", "text/css; charset=utf-8"),
+    "/topics.json": ("topics.json", "application/json; charset=utf-8"),
     "/lab.js": ("lab.js", "text/javascript; charset=utf-8"),
     "/lab.css": ("lab.css", "text/css; charset=utf-8"),
     "/probe_results.json": ("probe_results.json", "application/json; charset=utf-8"),
@@ -46,16 +50,6 @@ ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
 ASSISTANT = "<|im_start|>assistant\n"
 TESTS = json.loads((ROOT / "tests.json").read_text(encoding="utf-8"))
 CASES = {(s["id"], c["id"]): (s["kind"], c) for s in TESTS["sets"] for c in s["cases"]}
-
-
-@lru_cache(maxsize=1)
-def role_report():
-    rows = load_demo()
-    return {
-        "rows": rows,
-        "correct": sum(r["predicted"] == r["expected"] for r in rows),
-        "agree": sum(r["seeds"][0] == r["seeds"][1] for r in rows),
-    }
 
 
 def validate(value):
@@ -100,7 +94,7 @@ class Engine:
     def start(self):
         # Two vCPUs: one slot, so a request gets both cores (cortiq 0.9.28 runs the batched prefill and the
         # pool on both).
-        env = dict(os.environ, CMF_GPU="0", CMF_SERVE_SLOTS="1", RUST_LOG="warn")
+        env = dict(os.environ, CMF_GPU="0", CMF_SERVE_SLOTS="1", RUST_LOG="warn", CMF_FIELD_PROJECT=tablebook.PROJECT)
         self.process = subprocess.Popen(
             [self.binary, "serve", self.model, "--port", str(ENGINE_PORT), "--host", "127.0.0.1"],
             env=env,
@@ -134,6 +128,8 @@ class Engine:
 
 
 ENGINE_PROC = Engine(os.environ.get("CORTIQ_BIN", "cortiq"), os.environ.get("CMF_MODEL", "model.cmf"))
+WORKSHOP = tablebook.Workshop(ENGINE_PROC.binary, Path(ENGINE_PROC.model).resolve(), os.environ.get("TEACH_DIR", "/tmp/embryo-teach"))
+TEACH = {"preview": WORKSHOP.preview, "learn": WORKSHOP.learn, "ask": WORKSHOP.recall}
 
 
 def complete(prompt, max_tokens, builtin=False, stop=None):
@@ -218,7 +214,10 @@ def run_ifeval(case):
     return {"ok": ok, "think": think, "answer": visible, "each": each, "tokens": usage_of(r)}
 
 
-RUNNERS = {"agent": run_agent, "bfcl": run_bfcl, "ifeval": run_ifeval}
+RUNNERS = {"agent": run_agent, "bfcl": run_bfcl, "ifeval": run_ifeval,
+           "probe": lambda case: grade_probe(case, run_agent(case)),
+           "table": lambda case: tablebook.ask(ENGINE, case),
+           "teach": lambda case: TEACH[case["step"]](case)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -243,9 +242,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self.send_json(200, {"ready": ENGINE_PROC.ready, "cpus": os.cpu_count()})
             return
-        if path == "/api/roles":
-            self.send_json(200, role_report())
-            return
         entry = STATIC.get(path)
         if entry is None:
             self.send_json(404, {"error": "Not found."})
@@ -265,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length))
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/test", "/api/probe"):
+        if self.path not in ("/api/chat", "/api/test", "/api/probe", "/api/table", "/api/teach"):
             self.send_json(404, {"error": "Not found."})
             return
         try:
@@ -274,6 +270,13 @@ class Handler(BaseHTTPRequestHandler):
                 request = validate(value)
             elif self.path == "/api/probe":
                 kind, case = "probe", build_probe(value)
+            elif self.path == "/api/table":
+                kind, case = "table", value
+                tablebook.clean_question(value.get("question"))
+            elif self.path == "/api/teach":
+                kind, case = "teach", value
+                if value.get("step") not in TEACH:
+                    raise ValueError("Unknown step.")
             else:
                 key = (str(value.get("set")), str(value.get("id")))
                 if key not in CASES:
@@ -294,8 +297,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 t0 = time.time()
                 try:
-                    result = grade_probe(case, run_agent(case)) if kind == "probe" else RUNNERS[kind](case)
-                except (HTTPError, URLError, OSError):
+                    result = RUNNERS[kind](case)
+                except ValueError as e:
+                    self.send_json(400, {"error": str(e)})
+                    return
+                except (HTTPError, URLError, OSError, subprocess.TimeoutExpired):
                     self.send_json(502, {"error": "The engine did not answer."})
                     return
                 result["seconds"] = round(time.time() - t0, 3)
