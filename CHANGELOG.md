@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Embryo on Metal and CUDA: with two pipelines of one file that both keep a probe's head (`Pipeline::set_probe_keep`), one
   could start from the head of the other and return its vector. 0.9.52 gave them one model on the card, and the kept head
-  was told apart by the model only; now it belongs to the pipeline that made it. `cortiq serve`, `cortiq memory agent` and
-  the C ABI keep at most one head for a file and were not affected.
+  was told apart by the model only; now it belongs to the pipeline that made it. A server with one such file was not
+  affected; a server that held two copies of the same weights (a file and its taught copy) with a router in each was.
 - A pasted table: a row glued to a code fence (three backticks and `River,18,27` on one line) disappeared with the fence,
   and the rest of the table was added up. Only a fence alone on its line is skipped now; every other line reaches the
   engine, which refuses a damaged row.

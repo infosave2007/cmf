@@ -7,6 +7,8 @@ tags: [cmf, cortiq, embryo, small-model, function-calling, tool-use, constant-me
 
 # Embryo-340M · CMF
 
+[![Downloads of all our models](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Finfosave2007%2Fcmf%2Fbadges%2Fmodel-downloads.json&label=downloads%2C%20all%20our%20models)](https://huggingface.co/infosave) [![cortiq-core downloads](https://img.shields.io/crates/d/cortiq-core?label=cortiq-core%20downloads&color=2ea44f&logo=rust)](https://crates.io/crates/cortiq-core)
+
 **[English](#english)　·　[Русский](#русский)　·　[简体中文](#中文)**
 
 ## English
