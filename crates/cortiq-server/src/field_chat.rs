@@ -29,6 +29,91 @@ fn text(m: &ChatMessage) -> Result<&str> {
     }
 }
 
+/// A message with one question and one pasted table (commas or tabs, the
+/// table first or last, with or without a code fence): the question and the
+/// table as the engine reads it. Rows are not checked here: the engine must
+/// refuse a damaged table, not leave it to ordinary chat.
+fn pasted(message: &str) -> Option<(String, String)> {
+    let lines: Vec<_> = message
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .collect();
+    fn cells(line: &str, mark: char) -> Vec<&str> {
+        line.split(mark).map(str::trim).collect()
+    }
+    let header = |line: &str, mark: char| {
+        let names = cells(line, mark);
+        names.len() == 3
+            && names.contains(&"id")
+            && names.iter().all(|n| !n.is_empty() && !n.contains(' '))
+    };
+    let (start, mark) = lines.iter().enumerate().find_map(|(i, l)| {
+        let mark = [',', '\t'].into_iter().find(|&m| header(l, m))?;
+        Some((i, mark))
+    })?;
+    let end = if start > 0 {
+        lines.len()
+    } else {
+        let rows = lines.iter().take_while(|l| cells(l, mark).len() == 3);
+        rows.count()
+    };
+    let question = [&lines[..start], &lines[end..]].concat().join(" ");
+    let table: Vec<_> = lines[start..end]
+        .iter()
+        .map(|l| cells(l, mark).join(","))
+        .collect();
+    (!question.is_empty()).then(|| (question, table.join("\n")))
+}
+
+/// The engine's reply to a pasted table as a sentence for the person.
+fn sentence(reply: &Result<Value>, question: &str) -> String {
+    let russian = question
+        .chars()
+        .any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё'));
+    let pick = |en: &str, ru: &str| if russian { ru } else { en }.to_owned();
+    let Ok(r) = reply else {
+        return pick(
+            "No answer: send one question and one table; every row needs its own name in Latin letters and whole numbers from 0 to 1000000.",
+            "Ответа нет: пришлите один вопрос и одну таблицу; в каждой строке нужны своё имя латиницей и целые числа от 0 до 1000000.",
+        );
+    };
+    if let Some(answer) = r["answer"].as_str() {
+        return answer.to_owned();
+    }
+    let words: Vec<_> = r["words"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !words.is_empty() {
+        let intro = pick(
+            "No answer: these words are new to the topic and cannot be applied as a condition: ",
+            "Ответа нет: этих слов тема не знает, а применить их как условие нельзя: ",
+        );
+        return intro + &words.join(", ");
+    }
+    match r["reason"].as_str() {
+        Some("unsupported_question") => pick(
+            "No answer: conditions, averages and comparisons are not supported, the whole table is always used.",
+            "Ответа нет: условия, средние и сравнения не поддерживаются, всегда берётся вся таблица.",
+        ),
+        Some("absent_method") => pick(
+            "No answer: this operation has not been taught for the topic.",
+            "Ответа нет: этому действию тему ещё не учили.",
+        ),
+        Some("more_than_the_table") => pick(
+            "No answer: the question is about something this table does not hold.",
+            "Ответа нет: вопрос о том, чего в этой таблице нет.",
+        ),
+        _ => pick(
+            "No answer: the question could not be read with confidence. Try other words.",
+            "Ответа нет: вопрос не удалось уверенно прочитать. Спросите другими словами.",
+        ),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
@@ -151,7 +236,31 @@ pub(super) async fn route(
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|c| c["function"]["name"] == NAME));
     if !(requested || inline || echoed) {
-        return Ok(None);
+        // A person's plain message with a table this project was taught.
+        let plain = last.role == "user"
+            && req.cortiq.is_none()
+            && req.tools.as_ref().is_none_or(Vec::is_empty);
+        let Some((question, csv)) = text(last).ok().filter(|_| plain).and_then(pasted) else {
+            return Ok(None);
+        };
+        if !router.field_knows(&csv) {
+            return Ok(None);
+        }
+        let (router, project) = (router.clone(), scope.to_owned());
+        return tokio::task::spawn_blocking(move || {
+            let reply = router
+                .field_request(&question, Some((&project, None, &csv)))
+                .and_then(|r| r.context("missing field"));
+            let answered = reply.as_ref().is_ok_and(|r| r["blocked"] == false);
+            let kind = if answered {
+                "field_card"
+            } else {
+                "field_blocked"
+            };
+            Some(Reply::Text(kind, sentence(&reply, &question)))
+        })
+        .await
+        .map_err(Into::into);
     }
     if inline {
         ensure!(
@@ -223,6 +332,55 @@ pub(super) async fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_pasted_table_is_recognised() {
+        let want = Some((
+            "Which?".to_owned(),
+            "id,rows,seats\nA,1,2\nB,3,4".to_owned(),
+        ));
+        for s in [
+            "Which?\nid,rows,seats\nA,1,2\nB,3,4",
+            "Which?\n\n```csv\nid, rows, seats\nA, 1, 2\nB, 3, 4\n```\n",
+            "id\trows\tseats\r\nA\t1\t2\r\nB\t3\t4\r\n\r\nWhich?",
+        ] {
+            assert_eq!(pasted(s), want, "{s}");
+        }
+        for s in [
+            "",
+            "Which?",
+            "id,rows,seats\nA,1,2",
+            "Pick one, two, three\nA,1,2",
+            "Which?\nname,rows,seats\nA,1,2",
+            "Which?\nid,rows,seats,x\nA,1,2,3",
+        ] {
+            assert_eq!(pasted(s), None, "{s}");
+        }
+        // Damaged rows stay in the table for the engine to refuse.
+        let table = |s| pasted(s).unwrap().1;
+        assert_eq!(
+            table("Which?\nid,rows,seats\nA,1 200,2"),
+            "id,rows,seats\nA,1 200,2"
+        );
+        assert_eq!(
+            table("Which?\nid,rows,seats\nA,1\nB,3,4"),
+            "id,rows,seats\nA,1\nB,3,4"
+        );
+        assert_eq!(
+            table("id\trows\tseats\nA\t1,200\t2\nWhich?"),
+            "id,rows,seats\nA,1,200,2"
+        );
+    }
+
+    #[test]
+    fn a_reply_is_a_sentence() {
+        let say = |r: Value, q| sentence(&Ok(r), q);
+        assert_eq!(say(json!({"answer":"Hill","blocked":false}), "?"), "Hill");
+        let refused = json!({"answer":null,"blocked":true,"reason":"unexplained_words","words":["kids","red"]});
+        assert!(say(refused.clone(), "Which?").ends_with("condition: kids, red"));
+        assert!(say(refused, "Какая?").starts_with("Ответа нет"));
+        assert!(sentence(&Err(anyhow::anyhow!("x")), "Which?").contains("whole numbers"));
+    }
+
     #[test]
     fn receipt_data_only() {
         let names = json!({"op":"argmin"});

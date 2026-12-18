@@ -31,6 +31,18 @@ cortiq agent "$M" --project demo -p 'В какой школе больше вс�
   --table $'id,classes,pupils_per_class\nNorth,24,22\nRiver,18,27\nHill,30,19'
 ```
 
+**RU.** Через сервер достаточно вставить в сообщение вопрос и таблицу из Excel
+или CSV: если её колонки знакомы проекту, ответит движок, а не свободная
+генерация. Таблица нужна в каждом сообщении. **EN.** Over the server, paste the
+question and the table (CSV or copied from a spreadsheet) into one message: if
+the project knows its columns, the engine answers, not free generation. Every
+question needs its table. **中文。** 通过服务器使用时，把问题和表格（CSV
+或从电子表格复制）放在同一条消息中：若项目认识这些列，则由引擎作答，而非自由生成。每个问题都要附上表格。
+
+```bash
+CMF_FIELD_PROJECT=demo cortiq serve "$M" --host 127.0.0.1 --port 8000
+```
+
 ## Пример / Walkthrough / 示例
 
 ```bash

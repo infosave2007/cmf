@@ -106,14 +106,23 @@ def test(port):
         route, finish, calls, content = chat(port, [{"role": "user", "content": direct}], stream)
         assert (route, finish, calls) == ("field_card", "stop", []) and json.loads(content)["answer"] == "23"
         chat(port, [{"role": "user", "content": direct.replace("origin", "different")}], stream, fail=True)
+        for plain in (QUESTION + "\n\n```\n" + TABLE + "\n```", TABLE.replace(",", "\t") + "\n\n" + QUESTION):
+            assert chat(port, [{"role": "user", "content": plain}], stream) == ("field_card", "stop", [], "23")
     for q in ["What is the maximum number of seats per row in the theatre excluding the first row?",
               "Сколько рядов в театре с наибольшим количеством рядов?", "Who won the race?"]:
         route, finish, calls, content = chat(port, [{"role": "user", "content": q}], tools=TOOLS)
         assert (route, finish, calls) == ("field_blocked", "stop", []) and json.loads(content)["blocked"]
+        route, finish, calls, content = chat(port, [{"role": "user", "content": q + "\n" + TABLE}])
+        assert (route, finish, calls) == ("field_blocked", "stop", []) and content.startswith(("No answer", "Ответа нет")), content
+    for damaged in (TABLE.replace("29", "2 9"), TABLE + "\nZeta", TABLE.split("\n")[0]):
+        route, _, _, content = chat(port, [{"role": "user", "content": QUESTION + "\n" + damaged}])
+        assert route == "field_blocked" and "1000000" in content, content
+    other = "id,price,weight\nA,1,2\nB,3,4"  # columns of no taught topic: ordinary chat
+    assert not chat(port, [{"role": "user", "content": QUESTION + "\n" + other}])[0].startswith("field")
     chat(port, turns, fail=True, tools=TOOLS, tool_choice="none")
     chat(port, turns, fail=True, tools=TOOLS * 2)
     chat(port, turns, fail=True, tools=[{"type": "function", "function": {"name": NAME}}])
-    print("PASS: JSON/SSE, inline, tool receipt, wrong scope, changed arguments, abstentions, policy")
+    print("PASS: JSON/SSE, inline, pasted and damaged tables, tool receipt, wrong scope, changed arguments, abstentions, policy")
 
 
 if __name__ == "__main__":

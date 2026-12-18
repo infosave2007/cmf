@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per group" and "how many in all" apart. The weights are neither changed nor copied; the mask is on for one question.
   On the 80 published questions it answers 63 right and 4 wrong and refuses 13; the earlier heads alone gave 61 and 13.
 - `cortiq serve` answers such questions over `/v1/chat/completions` when `CMF_FIELD_PROJECT` names a project of the
-  file: as text for a pasted table, or as a proposal of the single function `embryo_table`. `scripts/hermes_field.py`
+  file: as plain text for a message with a question and a pasted table (commas or tabs), or as a proposal of the single
+  function `embryo_table`. `scripts/hermes_field.py`
   connects it to Hermes.
 
 ## [0.9.50] — 2026-12-17

@@ -114,6 +114,10 @@ impl SkillRouter {
         self.field.as_ref().map(|f| f.project.as_str())
     }
 
+    pub(crate) fn field_knows(&self, csv: &str) -> bool {
+        self.field.as_ref().is_some_and(|f| f.book.knows_columns(&f.project, csv))
+    }
+
     pub(crate) fn field_request(&self, question: &str, inline: Option<(&str, Option<&str>, &str)>) -> anyhow::Result<Option<serde_json::Value>> {
         let Some(FieldState { project, field, book, words }) = &self.field else { return Ok(None) };
         let mut p = self.probe.lock().map_err(|_| anyhow::anyhow!("field unavailable"))?;

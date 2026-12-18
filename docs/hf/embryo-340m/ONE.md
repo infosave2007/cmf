@@ -139,30 +139,32 @@ The three live checks are smoke tests, not a held-out benchmark.
 
 ## Performance check · 2026-12-18
 
-The same weights in the [first one-file package](https://huggingface.co/infosave/Embryo-340M-cmf/commit/c7b0248e9ee2ce917cc68d97de353049d0950fc5),
-Cortiq preview `a1955a31` (0.9.50 source with ONE). Release build with
-LTO off, 16 codegen units and default features; add `--features cuda`
-on the NVIDIA host. The active resident graph was checked in the logs.
-The following numbers are **not** from the older model-card speed test.
+The published file, Cortiq 0.9.51, default features; `--features cuda` for
+CUDA. The active resident graph was checked in the logs.
 
 | Hardware | Backend | Decode tok/s | Server to first token, ms | First visible text, ms | Complete stream, ms |
 |---|---|---:|---:|---:|---:|
-| RTX 3060 12 GB | CUDA | 775.65 | 10.96 | 56.21 | 120.78 |
-| RTX 3060 12 GB | Vulkan | 445.03 | 54.98 | 146.69 | 259.52 |
-| i9-11900K | CPU default | 115.85 | 36.87 | 297.67 | 746.11 |
-| i9-11900K | CPU 4 threads | 149.27 | 43.31 | 269.47 | 605.44 |
-| i9-11900K | CPU 7 threads | 149.04 | 36.64 | 257.48 | 594.15 |
-| Apple M4 | CPU default | 239.60 | 47.49 | 201.51 | 405.25 |
-| Apple M4 | Metal | 311.96 | 39.10 | 153.92 | 313.52 |
+| RTX 3060 12 GB | CUDA | 768 | 11.6 | 58 | 124 |
+| RTX 3060 12 GB | Vulkan | 440 | 55.5 | 162 | 276 |
+| i9-11900K | CPU default | 126 | 43.9 | 312 | 713 |
+| i9-11900K | CPU 4 threads | 137 | 49.3 | 304 | 670 |
+| i9-11900K | CPU 7 threads | 137 | 43.5 | 296 | 666 |
+| Apple M4 | CPU default | 225 | 45.8 | 203 | 426 |
+| Apple M4 | Metal | 342 | 34.4 | 139 | 285 |
 
 Warm loopback `/v1/chat/completions`, one slot, one client, temperature
-zero. One warm-up then medians of five requests, each with a different
-number prefixed to the same question, capped at 80 tokens. All five output
-hashes matched across profiles **per request**. Not a correctness score.
+zero. Each profile ran three times, interleaved with the others: one warm-up,
+then five requests, each with a different number prefixed to the same question,
+capped at 80 tokens. The table has the medians of the 15 requests. The output
+hashes matched across all profiles **per request**. Not a correctness score.
 The server columns come from `timings` (decode excludes the first token).
 Client timings include streaming and buffering; first visible text is not
 the first internal or reasoning token. The router may share work with
 prefill. No card hits included. See [sample data](one-speed.json).
+
+A table question (`/field demo`, topic found by the model) takes 88 ms on the
+i9, the median of 116 questions.
+
 Reproduce the workload with the [probe](../../../scripts/portable_speed.py):
 
 ```sh
@@ -173,8 +175,8 @@ CMF_GPU=0 CMF_THREADS=7 python3 scripts/portable_speed.py cortiq ONE.cmf
 ```
 
 For interactive use, keep `cortiq serve` warm with the same environment.
-On this i9, seven CPU threads had lower total latency than four despite
-near-equal throughput. Do not extrapolate the thread count to the M4.
+On this i9, four and seven CPU threads are equally fast and faster than the
+default. Do not extrapolate the thread count to the M4.
 
 **Local tool loop, not chat throughput.** The initial implementation
 rebuilt a pipeline for each smoke test and cleared it after each call.
@@ -194,7 +196,7 @@ after a tool result. No cache crosses a skill boundary. Whole-process
 Four CPU threads on the i9 host for this separate test. All reports
 matched SHA-256 `28a21a30e2cf45503e911307be2c1130dc4a77d87d8d4013bf563fc06519f213`.
 These are local observations, not promised speedups.
-The original Q8 and ONE both passed 23/24 numeric variations on M4 CPU
+The original Q8 and the published file both passed 23/24 numeric variations on M4 CPU
 using the Space's `evaluate_probes.py` panel (seed 3402026); the identical
 failure referred to `bug.log` rather than `debug.log`. Hermes testing
 covered an isolated AIAgent provider exchange with a card and tools off,

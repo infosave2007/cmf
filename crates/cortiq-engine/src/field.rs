@@ -542,6 +542,12 @@ impl Book {
         self.0.iter().any(|m| m.schema.project == project)
     }
 
+    /// Does a taught topic of the project use the two columns of this table?
+    pub fn knows_columns(&self, project: &str, csv: &str) -> bool {
+        let schemas = self.0.iter().map(|m| &m.schema);
+        !with_columns(schemas.filter(|s| s.project == project), csv).is_empty()
+    }
+
     /// The word vectors of every topic in one project. They depend only on
     /// the model and the schemas: a long-running host computes them once and
     /// reopens the index per request with `open`.
@@ -816,6 +822,11 @@ mod tests {
         assert_eq!(fit("capacity,id,pews\n1,a,2"), [0]);
         assert_eq!(fit("id,pews,organs"), [1]);
         assert!(fit("id,pews,seats").is_empty() && fit("").is_empty());
+        let mut b = Book::default();
+        b.add(method()).unwrap();
+        assert!(b.knows_columns("work", "id,capacity,pews\nA,1,2"));
+        assert!(!b.knows_columns("home", "id,capacity,pews\nA,1,2"));
+        assert!(!b.knows_columns("work", "id,capacity,organs\nA,1,2"));
     }
     #[test]
     fn reject_weak_ambiguous_and_conflicting_matches() {
