@@ -327,8 +327,8 @@ impl Topic<'_> {
         )?;
         for w in guard::sizes(question, self.schema) {
             let taught = known.contains(&w) || guard::tokens(&w).iter().all(|s| known.contains(s));
-            if !taught && !words.contains(&w) {
-                words.push(w);
+            if !taught {
+                guard::add(&mut words, w);
             }
         }
         let taught = lessons.map(String::as_str).collect();

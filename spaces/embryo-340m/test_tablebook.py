@@ -40,6 +40,10 @@ class Tablebook(unittest.TestCase):
                                   "columns": ["classes", "pupils per class", "pupils"], "calls": []})
         self.assertEqual((unnamed["columns"][0], refused["columns"]), ("classes", []))
 
+    def test_word_is_named_once(self):
+        self.assertEqual(tablebook.once(["дешёвые", "дешевые", "red"]), ["дешёвые", "red"])
+        self.assertEqual(tablebook.once(None), [])
+
     def test_failed_lesson_leaves_no_file(self):
         with tempfile.TemporaryDirectory() as d:
             shop = tablebook.Workshop("cortiq", "model.cmf", d)

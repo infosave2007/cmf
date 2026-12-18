@@ -13,6 +13,14 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Adds a word of [`words`] to a list that keeps the spelling of the question:
+/// "дешевые" is there already when the question says "дешёвые".
+pub(crate) fn add(list: &mut Vec<String>, word: String) {
+    if !list.iter().any(|w| w.replace('ё', "е") == word) {
+        list.push(word);
+    }
+}
+
 /// Numbers written as words, "one" aside: ranks and subsets such as "the second
 /// largest" or "two shops" need rows the table method does not select.
 fn number(word: &str) -> bool {
@@ -575,6 +583,14 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn a_word_is_listed_once_in_the_spelling_of_the_question() {
+        let mut list = vec!["дешёвые".to_string()];
+        add(&mut list, "дешевые".into());
+        add(&mut list, "старые".into());
+        assert_eq!(list, ["дешёвые", "старые"]);
+    }
+
     #[test]
     fn scope_and_columns() {
         let s = garden();
