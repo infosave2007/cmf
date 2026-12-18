@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Table memory: an unknown Russian word with "ё" was named twice in a refusal, the second time with "е".
+
 ## [0.9.53] — 2026-12-18
 
 ### Added

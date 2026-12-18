@@ -1,10 +1,10 @@
 # The cortiq Linux release is built on a current Ubuntu and needs glibc 2.43.
 FROM ubuntu:26.04
 
-ARG CORTIQ_VERSION=v0.9.51
-ARG CORTIQ_SHA256=4f74799604c9443e4f9ebef7c1b995853a9c348788299981dc71ee3d8a141495
+ARG CORTIQ_VERSION=v0.9.53
+ARG CORTIQ_SHA256=5671f99ff2623077031af722c3ce8142d2e9798280452a7eeac3c40e663b56ae
 ARG MODEL_FILE=embryo-340m-alpha-tools-q8_2f.cmf
-ARG MODEL_REVISION=847c1c0157bf1eb656cc7a8bd6c281d267f545e1
+ARG MODEL_REVISION=0ac333d4554ffaa104cf43c140735e5cf0eea9c9
 ARG MODEL_SHA256=f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv \

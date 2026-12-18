@@ -73,12 +73,20 @@ def clean_schema(value):
     return schema
 
 
+def once(words):
+    """Cortiq 0.9.53 names a word with "ё" twice, the second time with "е"."""
+    seen = {}
+    for w in words or []:
+        seen.setdefault(w.replace("ё", "е"), w)
+    return list(seen.values())
+
+
 def slim(result):
     """What the page needs of the engine's reply."""
     call = (result.get("calls") or [{}])[0]
     args = call.get("arguments") or {}
     out = {"blocked": bool(result.get("blocked")), "answer": result.get("answer"), "reason": result.get("reason"),
-           "words": result.get("words") or [], "new_words": result.get("new_words") or [],
+           "words": once(result.get("words")), "new_words": result.get("new_words") or [],
            "columns": result.get("columns") or [],
            "reading": result.get("reading"),
            "op": args.get("op"), "column": args.get("column"), "topic": result.get("inferred_topic")}
