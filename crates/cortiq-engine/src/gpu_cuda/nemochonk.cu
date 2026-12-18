@@ -284,8 +284,22 @@ extern "C" __global__ void nc_fmv(const float* __restrict__ W, int rows, int col
     const float* wr = W + (size_t)r * cols;
     const float* xt = x + (size_t)t * cols;
     float acc = 0.0f;
-    for (int c = lane; c < cols; c += 32) {
-        acc = fmaf(wr[c], xt[c], acc);
+    if ((cols & 3) == 0) {
+        const float4* wr4 = reinterpret_cast<const float4*>(wr);
+        const float4* xt4 = reinterpret_cast<const float4*>(xt);
+        const int cols4 = cols >> 2;
+        for (int c4 = lane; c4 < cols4; c4 += 32) {
+            const float4 a = wr4[c4];
+            const float4 b = xt4[c4];
+            acc = fmaf(a.x, b.x, acc);
+            acc = fmaf(a.y, b.y, acc);
+            acc = fmaf(a.z, b.z, acc);
+            acc = fmaf(a.w, b.w, acc);
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            acc = fmaf(wr[c], xt[c], acc);
+        }
     }
     acc = warp_sum(acc);
     if (lane == 0) y[(size_t)t * rows + r] = acc * scale;
@@ -308,8 +322,22 @@ extern "C" __global__ void nc_fmv2(const float* __restrict__ W0, int r0,
     const float* wr = (is1 ? W1 : W0) + (size_t)r * cols;
     const float* xt = x + (size_t)t * cols;
     float acc = 0.0f;
-    for (int c = lane; c < cols; c += 32) {
-        acc = fmaf(wr[c], xt[c], acc);
+    if ((cols & 3) == 0) {
+        const float4* wr4 = reinterpret_cast<const float4*>(wr);
+        const float4* xt4 = reinterpret_cast<const float4*>(xt);
+        const int cols4 = cols >> 2;
+        for (int c4 = lane; c4 < cols4; c4 += 32) {
+            const float4 a = wr4[c4];
+            const float4 b = xt4[c4];
+            acc = fmaf(a.x, b.x, acc);
+            acc = fmaf(a.y, b.y, acc);
+            acc = fmaf(a.z, b.z, acc);
+            acc = fmaf(a.w, b.w, acc);
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) {
+            acc = fmaf(wr[c], xt[c], acc);
+        }
     }
     acc = warp_sum(acc);
     if (lane == 0) {
