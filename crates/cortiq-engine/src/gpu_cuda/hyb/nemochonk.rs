@@ -589,6 +589,34 @@ fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
     Ok(())
 }
 
+fn mem_available_bytes() -> Option<usize> {
+    let mi = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = mi
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u64>()
+        .ok()?;
+    Some((kb << 10).min(usize::MAX as u64) as usize)
+}
+
+fn host_pin_budget(hroom: usize) -> usize {
+    if let Some(mb) = std::env::var("CMF_HYB_PIN_MAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        return (mb << 20).min(hroom);
+    }
+    let half_avail = mem_available_bytes().map_or(hroom / 2, |m| m / 2);
+    half_avail.min(hroom / 4 * 3)
+}
+
+fn p2p_zerocopy() -> bool {
+    static ZC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ZC.get_or_init(|| std::env::var("CMF_NC_P2P_ZEROCOPY").as_deref() != Ok("0"))
+}
+
 struct PeerPlan {
     c: &'static Ctx,
     exp_bytes: usize,
@@ -831,12 +859,13 @@ fn plan_placement(
     }
 
     let hroom = host_room();
+    let pin_budget = host_pin_budget(hroom);
     let host_cap = if host_need > 0 {
         host_need + host_need / 64 + (64 << 20)
     } else {
         0
     };
-    let use_host_arena = host_need > 0 && !host_cpu_only() && host_cap <= hroom / 4 * 3;
+    let mut use_host_arena = host_need > 0 && !host_cpu_only() && host_cap <= pin_budget;
     if use_host_arena {
         for lh in &mut exp_home {
             for h in lh {
@@ -853,9 +882,26 @@ fn plan_placement(
     st.hyb.arenas.push(a);
 
     if use_host_arena {
-        let h = HostArena::big(host_cap)?;
-        ARENA_HOST.with(|x| x.set((h.dev, host_cap, 0)));
-        st.hyb.host_arenas.push(h);
+        match HostArena::big(host_cap) {
+            Ok(h) => {
+                ARENA_HOST.with(|x| x.set((h.dev, host_cap, 0)));
+                st.hyb.host_arenas.push(h);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "mistral_large5 HostArena({} MB) declined ({e}); falling back to CPU pool",
+                    host_cap >> 20
+                );
+                use_host_arena = false;
+                for lh in &mut exp_home {
+                    for h in lh {
+                        if *h == ExpHome::HostArena {
+                            *h = ExpHome::CpuPool;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut peers = Vec::with_capacity(peer_ctxs.len());
@@ -2134,7 +2180,7 @@ unsafe fn run_step(
                     c.launch(
                         f.gdp_scan,
                         (cfg.gdp_v_heads as u32, 1),
-                        256,
+                        512,
                         0,
                         kargs!(
                             d.qc_f.ptr,
@@ -2561,6 +2607,7 @@ unsafe fn run_step(
                             if has_peers {
                                 let gtot = (nk * lat_dim) as u64;
                                 let rtot = (nk * exp_dim) as u64;
+                                let zc = p2p_zerocopy();
                                 for rm in &d.remotes {
                                     let Some(rl) = &rm.layers[li] else { continue };
                                     if !rm.big_on {
@@ -2568,19 +2615,24 @@ unsafe fn run_step(
                                     }
                                     let _on = super::super::CardGuard::enter(rm.c);
                                     rm.c.wait_event(d.ev_route)?;
-                                    let r_lat = rm.lat_f.as_ref().unwrap().ptr;
                                     let r_pos = rm.pos.as_ref().unwrap().ptr;
                                     let r_src = rm.src.as_ref().unwrap().ptr;
                                     let r_xg = rm.xg.as_ref().unwrap();
-                                    rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
-                                    rm.c.copy_from(r_lat, c, d.lat_f.ptr, n * lat_dim * 4)?;
+                                    let (pidx_ptr, r_lat) = if zc {
+                                        (d.pidx.ptr, d.lat_f.ptr)
+                                    } else {
+                                        let r_lat = rm.lat_f.as_ref().unwrap().ptr;
+                                        rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                                        rm.c.copy_from(r_lat, c, d.lat_f.ptr, n * lat_dim * 4)?;
+                                        (rm.pidx.ptr, r_lat)
+                                    };
                                     rm.c.launch(
                                         rm.fx.moe_group,
                                         (1, 1),
                                         1024,
                                         0,
                                         kargs!(
-                                            rm.pidx.ptr,
+                                            pidx_ptr,
                                             nk_i,
                                             k_i,
                                             e_i,
@@ -2742,8 +2794,8 @@ unsafe fn run_step(
                                     exp_i
                                 ),
                             )?;
-                            if let Some(ref mut scr) = cpu_guard {
-                                // Overlap shared expert on GPU while CPU evaluates overflow experts.
+                            if cpu_guard.is_some() || has_peers {
+                                // Overlap shared expert on GPU 0 while peers / CPU evaluate routed experts.
                                 wmul(c, hfx, b, &m.mats[2], b.x16.ptr, d.sh_h.ptr, n)?;
                                 let stot = (n * exp_dim) as u64;
                                 c.launch(
@@ -2755,7 +2807,8 @@ unsafe fn run_step(
                                 )?;
                                 wmul(c, hfx, b, &m.mats[3], b.m16.ptr, d.sh_out.ptr, n)?;
                                 shared_done = true;
-
+                            }
+                            if let Some(ref mut scr) = cpu_guard {
                                 eval_cpu_overflow_moe(&d.model, m_cpu, &m.homes, true, cfg, n, scr);
                                 push_extra_acc(c, d, cfg, n, &scr.extra)?;
                             }
@@ -2853,20 +2906,26 @@ unsafe fn run_step(
                                 let ks2 = if k16_2 == 1 { 16 } else { 8 };
                                 let one_i = 1i32;
                                 let rtot = (nk * exp_dim) as u64;
+                                let zc = p2p_zerocopy();
                                 for rm in &d.remotes {
                                     let Some(rl) = &rm.layers[li] else { continue };
                                     let _on = super::super::CardGuard::enter(rm.c);
                                     rm.c.wait_event(d.ev_route)?;
-                                    rm.c.copy_from(rm.lat_p[0].ptr, c, d.lat_p[0].ptr, n * lat_dim * 2)?;
-                                    rm.c.copy_from(rm.lat_p[1].ptr, c, d.lat_p[1].ptr, n * lat_dim * 2)?;
-                                    rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                                    let (pidx_ptr, lp0, lp1) = if zc {
+                                        (d.pidx.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr)
+                                    } else {
+                                        rm.c.copy_from(rm.lat_p[0].ptr, c, d.lat_p[0].ptr, n * lat_dim * 2)?;
+                                        rm.c.copy_from(rm.lat_p[1].ptr, c, d.lat_p[1].ptr, n * lat_dim * 2)?;
+                                        rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                                        (rm.pidx.ptr, rm.lat_p[0].ptr, rm.lat_p[1].ptr)
+                                    };
                                     rm.c.launch(
                                         rm.fx.remote_decode_jobs,
                                         (n as u32, 1),
                                         32,
                                         0,
                                         kargs!(
-                                            rm.pidx.ptr,
+                                            pidx_ptr,
                                             rl.w1_tab.ptr,
                                             rl.w2_tab.ptr,
                                             rm.w1_act.ptr,
@@ -2893,9 +2952,9 @@ unsafe fn run_step(
                                         kargs!(
                                             rm.w1_act.ptr,
                                             nk as i32,
-                                            rm.lat_p[0].ptr,
-                                            rm.lat_p[1].ptr,
-                                            rm.lat_p[1].ptr,
+                                            lp0,
+                                            lp1,
+                                            lp1,
                                             lat_i,
                                             one_i,
                                             lat_i
@@ -3078,42 +3137,44 @@ unsafe fn run_step(
 
                     // Shared expert + add to `ffn_out`
                     unsafe {
-                        if let Some(b) = big {
-                            wmul(c, hfx, b, &m.mats[2], b.x16.ptr, d.sh_h.ptr, n)?;
-                            let stot = (n * exp_dim) as u64;
-                            c.launch(
-                                f.clamped_relu2,
-                                (stot.div_ceil(256) as u32, 1),
-                                256,
-                                0,
-                                kargs!(d.sh_h.ptr, cfg.clamp_scale, nul, nul, nul, b.m16.ptr, stot),
-                            )?;
-                            wmul(c, hfx, b, &m.mats[3], b.m16.ptr, d.sh_out.ptr, n)?;
-                        } else if !shared_done {
-                            m.shared0.run(c, hfx, &x_planes, dim, n)?;
-                            let stot = (n * exp_dim) as u64;
-                            c.launch(
-                                f.clamped_relu2,
-                                (stot.div_ceil(256) as u32, 1),
-                                256,
-                                0,
-                                kargs!(
-                                    d.sh_h.ptr,
-                                    cfg.clamp_scale,
-                                    nul,
-                                    d.sh_p[0].ptr,
-                                    d.sh_p[1].ptr,
-                                    nul,
-                                    stot
-                                ),
-                            )?;
-                            let sh_pl = Planes {
-                                p0: d.sh_p[0].ptr,
-                                p1: d.sh_p[1].ptr,
-                                p2: d.sh_p[1].ptr,
-                                stride: exp_dim,
-                            };
-                            m.shared1.run(c, hfx, &sh_pl, exp_dim, n)?;
+                        if !shared_done {
+                            if let Some(b) = big {
+                                wmul(c, hfx, b, &m.mats[2], b.x16.ptr, d.sh_h.ptr, n)?;
+                                let stot = (n * exp_dim) as u64;
+                                c.launch(
+                                    f.clamped_relu2,
+                                    (stot.div_ceil(256) as u32, 1),
+                                    256,
+                                    0,
+                                    kargs!(d.sh_h.ptr, cfg.clamp_scale, nul, nul, nul, b.m16.ptr, stot),
+                                )?;
+                                wmul(c, hfx, b, &m.mats[3], b.m16.ptr, d.sh_out.ptr, n)?;
+                            } else {
+                                m.shared0.run(c, hfx, &x_planes, dim, n)?;
+                                let stot = (n * exp_dim) as u64;
+                                c.launch(
+                                    f.clamped_relu2,
+                                    (stot.div_ceil(256) as u32, 1),
+                                    256,
+                                    0,
+                                    kargs!(
+                                        d.sh_h.ptr,
+                                        cfg.clamp_scale,
+                                        nul,
+                                        d.sh_p[0].ptr,
+                                        d.sh_p[1].ptr,
+                                        nul,
+                                        stot
+                                    ),
+                                )?;
+                                let sh_pl = Planes {
+                                    p0: d.sh_p[0].ptr,
+                                    p1: d.sh_p[1].ptr,
+                                    p2: d.sh_p[1].ptr,
+                                    stride: exp_dim,
+                                };
+                                m.shared1.run(c, hfx, &sh_pl, exp_dim, n)?;
+                            }
                         }
                         let add_tot = (n * dim) as u64;
                         c.launch(

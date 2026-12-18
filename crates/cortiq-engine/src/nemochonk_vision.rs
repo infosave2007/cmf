@@ -194,6 +194,7 @@ pub struct VisionTower {
     eps: f64,
     gelu_tanh: bool,
     device: bool,
+    uid: u64,
 }
 
 fn rms_norm_vec(x: &[f32], w: &[f32], eps: f64, dst: &mut [f32]) {
@@ -296,6 +297,7 @@ impl VisionTower {
             eps,
             gelu_tanh,
             device: false,
+            uid: 0,
         })
     }
 
@@ -318,6 +320,7 @@ impl VisionTower {
         t.adapter_in = f32p("vis.adapter.w_in.weight", &t.adapter_in)?;
         t.adapter_out = f32p("vis.adapter.w_out.weight", &t.adapter_out)?;
         t.device = true;
+        t.uid = model.uid();
         Ok(t)
     }
 
@@ -434,6 +437,87 @@ impl VisionTower {
     /// Encode flattened image patches `[h_p * w_p, 3 * patch_size * patch_size]` into
     /// `(h_p / merge) * (w_p / merge)` text-space embeddings `[merged_tokens, out_hidden]`.
     pub fn forward(&self, patches: &[f32], h_p: usize, w_p: usize) -> Vec<f32> {
+        if self.device
+            && self.uid != 0
+            && crate::gpu::enabled_here()
+            && let Proj::F32 { w: patch_conv, .. } = &self.patch_conv
+            && let Proj::F32 { w: merging_layer, .. } = &self.merging_layer
+            && let Proj::F32 { w: adapter_in, .. } = &self.adapter_in
+            && let Proj::F32 { w: adapter_out, .. } = &self.adapter_out
+            && !self.blocks.is_empty()
+        {
+            fn proj_f32(p: &Proj) -> Option<&[f32]> {
+                match p {
+                    Proj::F32 { w, .. } => Some(w.as_slice()),
+                    Proj::Q(_) => None,
+                }
+            }
+            let mut blks = Vec::with_capacity(self.blocks.len());
+            let mut all_f32 = true;
+            for b in &self.blocks {
+                if let (Some(wq), Some(wk), Some(wv), Some(wo), Some(w1), Some(w2), Some(w3)) = (
+                    proj_f32(&b.wq),
+                    proj_f32(&b.wk),
+                    proj_f32(&b.wv),
+                    proj_f32(&b.wo),
+                    proj_f32(&b.w1),
+                    proj_f32(&b.w2),
+                    proj_f32(&b.w3),
+                ) {
+                    blks.push(crate::gpu::NcVitLayer {
+                        attn_norm: &b.attn_norm,
+                        ffn_norm: &b.ffn_norm,
+                        wq,
+                        wk,
+                        wv,
+                        wo,
+                        w1,
+                        w2,
+                        w3,
+                    });
+                } else {
+                    all_f32 = false;
+                    break;
+                }
+            }
+            if all_f32 {
+                let angles = self.rope_angles_2d(h_p, w_p);
+                let mut cos = Vec::with_capacity(angles.len());
+                let mut sin = Vec::with_capacity(angles.len());
+                for &a in &angles {
+                    let (s, c) = a.sin_cos();
+                    cos.push(c);
+                    sin.push(s);
+                }
+                let args = crate::gpu::NcVitArgs {
+                    key: self.uid,
+                    patch_conv,
+                    ln_pre: &self.ln_pre,
+                    blocks: blks,
+                    pre_mm_norm: self.pre_mm_norm.as_deref(),
+                    merging_layer,
+                    adapter_in,
+                    adapter_out,
+                    patches,
+                    cos: &cos,
+                    sin: &sin,
+                    h_p,
+                    w_p,
+                    hidden: self.hidden,
+                    out_hidden: self.out_hidden,
+                    heads: self.heads,
+                    head_dim: self.head_dim,
+                    inter: self.blocks[0].w1.rows(),
+                    merge: self.merge,
+                    eps: self.eps,
+                    gelu_tanh: self.gelu_tanh,
+                };
+                if let Some(out) = crate::gpu::nemochonk_vit_forward(&args) {
+                    return out;
+                }
+            }
+        }
+
         let n = h_p * w_p;
         let d = self.hidden;
         let pool = self.pool.as_deref();
@@ -829,6 +913,7 @@ mod tests {
             eps: 1e-5,
             gelu_tanh: true,
             device: false,
+            uid: 0,
         };
         let ang = tower.rope_angles_2d(2, 2);
         // patch (r=1, c=1) at index 3: half=2, freqs[0]=1.0, freqs[1]=1/100=0.01
@@ -839,5 +924,66 @@ mod tests {
         let out = tower.forward(&patches, 2, 2);
         assert_eq!(out.len(), text_dim);
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn synthetic_pixtral_tower_cuda_resident_parity() {
+        let p = 2usize;
+        let m = 2usize;
+        let d = 16usize;
+        let inter = 32usize;
+        let text_dim = 16usize;
+        let pat = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((((i + seed).wrapping_mul(2654435761)) >> 16) & 0xff) as f32 - 128.0) / 1024.0)
+                .collect()
+        };
+        let mut tower = VisionTower {
+            patch_conv: Proj::f32(pat(d * 3 * p * p, 1), 3 * p * p),
+            ln_pre: vec![1.0; d],
+            blocks: (0..2)
+                .map(|l| ViTBlock {
+                    attn_norm: vec![1.0; d],
+                    ffn_norm: vec![1.0; d],
+                    wq: Proj::f32(pat(d * d, 10 + l * 7), d),
+                    wk: Proj::f32(pat(d * d, 11 + l * 7), d),
+                    wv: Proj::f32(pat(d * d, 12 + l * 7), d),
+                    wo: Proj::f32(pat(d * d, 13 + l * 7), d),
+                    w1: Proj::f32(pat(inter * d, 14 + l * 7), d),
+                    w2: Proj::f32(pat(d * inter, 15 + l * 7), inter),
+                    w3: Proj::f32(pat(inter * d, 16 + l * 7), d),
+                })
+                .collect(),
+            pre_mm_norm: Some(vec![1.0; d]),
+            merging_layer: Proj::f32(pat(d * d * m * m, 50), d * m * m),
+            adapter_in: Proj::f32(pat(text_dim * d, 51), d),
+            adapter_out: Proj::f32(pat(text_dim * text_dim, 52), text_dim),
+            pool: None,
+            hidden: d,
+            out_hidden: text_dim,
+            heads: 2,
+            head_dim: 8,
+            patch_size: p,
+            merge: m,
+            rope_theta: 10000.0,
+            eps: 1e-5,
+            gelu_tanh: true,
+            device: false,
+            uid: 0,
+        };
+        let patches = pat(16 * 3 * p * p, 99);
+        let cpu = tower.forward(&patches, 4, 4);
+        tower.device = true;
+        tower.uid = 0x517_DEAD_BEEF;
+        let gpu = tower.forward(&patches, 4, 4);
+        assert_eq!(cpu.len(), gpu.len());
+        let max_diff = cpu.iter().zip(&gpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let dot: f64 = cpu.iter().zip(&gpu).map(|(&a, &b)| a as f64 * b as f64).sum();
+        let na: f64 = cpu.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = gpu.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+        let cos = dot / (na * nb).max(1e-12);
+        assert!(max_diff < 5e-2, "max_diff={max_diff} >= 5e-2");
+        assert!(cos > 0.9999, "cos={cos} <= 0.9999");
     }
 }

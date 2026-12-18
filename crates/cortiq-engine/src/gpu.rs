@@ -6182,6 +6182,58 @@ pub struct VitArgs<'a> {
     pub prof: bool,
 }
 
+/// One block's F32 weights for [`nemochonk_vit_forward`].
+pub struct NcVitLayer<'a> {
+    pub attn_norm: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub wq: &'a [f32],
+    pub wk: &'a [f32],
+    pub wv: &'a [f32],
+    pub wo: &'a [f32],
+    pub w1: &'a [f32],
+    pub w2: &'a [f32],
+    pub w3: &'a [f32],
+}
+
+/// Pixtral ViT + patch merger + adapter arguments for [`nemochonk_vit_forward`].
+pub struct NcVitArgs<'a> {
+    pub key: u64,
+    pub patch_conv: &'a [f32],
+    pub ln_pre: &'a [f32],
+    pub blocks: Vec<NcVitLayer<'a>>,
+    pub pre_mm_norm: Option<&'a [f32]>,
+    pub merging_layer: &'a [f32],
+    pub adapter_in: &'a [f32],
+    pub adapter_out: &'a [f32],
+    pub patches: &'a [f32],
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+    pub h_p: usize,
+    pub w_p: usize,
+    pub hidden: usize,
+    pub out_hidden: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub merge: usize,
+    pub eps: f64,
+    pub gelu_tanh: bool,
+}
+
+/// Resident FP16 Tensor-Core Pixtral ViT forward pass on device. `None` = declined/fallback.
+/// `CMF_VIT_RESIDENT=0` disables resident execution.
+#[allow(unused_variables)]
+pub fn nemochonk_vit_forward(a: &NcVitArgs<'_>) -> Option<Vec<f32>> {
+    if std::env::var("CMF_VIT_RESIDENT").as_deref() == Ok("0") {
+        return None;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::nemochonk_vit_forward(a),
+        _ => None,
+    }
+}
+
 /// The encoder layers of a vision tower resident on the device, `x`
 /// (`[n, d]`) in place. `false` = refused; the caller runs its per-op
 /// path. `CMF_VIT_RESIDENT=0` declines.

@@ -421,14 +421,15 @@ extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float*
     __shared__ float sgated[V_HD];
     __shared__ float s_scalar[2];
 
-    constexpr int NV = (V_HD + 7) / 8;
+    constexpr int NW = 16; // 512 threads/block halves register state vs 256 (NV=8 on V_HD=128)
+    constexpr int NV = (V_HD + NW - 1) / NW;
     constexpr int NK = (QK_HD + 31) / 32;
     float* S_h = S_state + (size_t)h * V_HD * QK_HD;
 
     float sr[NV][NK];
 #pragma unroll
     for (int ri = 0; ri < NV; ri++) {
-        const int dv = warp + ri * 8;
+        const int dv = warp + ri * NW;
 #pragma unroll
         for (int ci = 0; ci < NK; ci++) {
             const int dk = lane + ci * 32;
@@ -437,69 +438,29 @@ extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float*
     }
 
     for (int t = 0; t < n; t++) {
-        if (tid == 0) {
-            const float sp = softplusf(decay_raw[(size_t)t * v_heads + h] + dtb);
-            float log_d = -a_exp * sp;
-            if (has_lb) log_d = fmaxf(log_d, lb);
-            s_scalar[0] = expf(log_d);
-        }
-        __syncthreads();
-        const float d_fac = s_scalar[0];
-#pragma unroll
-        for (int ri = 0; ri < NV; ri++) {
-#pragma unroll
-            for (int ci = 0; ci < NK; ci++) sr[ri][ci] *= d_fac;
-        }
-
-        for (int j = 0; j < nh; j++) {
-            if (warp == 0) {
-                float kvals[NK];
-                float kss = 0.0f;
-                const float* k_src = k + (size_t)t * k_stride + (size_t)(kh * nh + j) * QK_HD;
-#pragma unroll
-                for (int ci = 0; ci < NK; ci++) {
-                    const int dk = lane + ci * 32;
-                    float kv = (dk < QK_HD) ? k_src[dk] : 0.0f;
-                    kvals[ci] = kv;
-                    kss += kv * kv;
-                }
-                const float k_inv = rsqrtf(warp_sum(kss) + 1e-6f);
-#pragma unroll
-                for (int ci = 0; ci < NK; ci++) {
-                    const int dk = lane + ci * 32;
-                    if (dk < QK_HD) sk[dk] = kvals[ci] * k_inv;
-                }
-            }
-            if (warp == 1) {
-                const float* v_src = v + (size_t)t * v_stride + (size_t)(h * nh + j) * V_HD;
-                for (int dv = lane; dv < V_HD; dv += 32) sv[dv] = v_src[dv];
-                if (lane == 0) s_scalar[1] = sigmoidf(beta_raw[(size_t)t * v_heads * nh + h * nh + j]);
-            }
-            __syncthreads();
-
-            const float b = s_scalar[1];
-            float kv_local[NK];
+        // Overlap j=0 (k, v, beta), q norm, and decay load across 4 independent warps.
+        if (warp == 0 && nh > 0) {
+            float kvals[NK];
+            float kss = 0.0f;
+            const float* k_src = k + (size_t)t * k_stride + (size_t)(kh * nh) * QK_HD;
 #pragma unroll
             for (int ci = 0; ci < NK; ci++) {
                 const int dk = lane + ci * 32;
-                kv_local[ci] = (dk < QK_HD) ? sk[dk] : 0.0f;
+                float kv = (dk < QK_HD) ? k_src[dk] : 0.0f;
+                kvals[ci] = kv;
+                kss += kv * kv;
             }
+            const float k_inv = rsqrtf(warp_sum(kss) + 1e-6f);
 #pragma unroll
-            for (int ri = 0; ri < NV; ri++) {
-                const int dv = warp + ri * 8;
-                float pred = 0.0f;
-#pragma unroll
-                for (int ci = 0; ci < NK; ci++) pred = fmaf(sr[ri][ci], kv_local[ci], pred);
-                pred = warp_sum(pred);
-                const float v_t = (dv < V_HD) ? sv[dv] : 0.0f;
-                const float delta = b * (v_t - pred);
-#pragma unroll
-                for (int ci = 0; ci < NK; ci++) sr[ri][ci] = fmaf(delta, kv_local[ci], sr[ri][ci]);
+            for (int ci = 0; ci < NK; ci++) {
+                const int dk = lane + ci * 32;
+                if (dk < QK_HD) sk[dk] = kvals[ci] * k_inv;
             }
-            __syncthreads();
-        }
-
-        if (warp == 0) {
+        } else if (warp == 1 && nh > 0) {
+            const float* v_src = v + (size_t)t * v_stride + (size_t)(h * nh) * V_HD;
+            for (int dv = lane; dv < V_HD; dv += 32) sv[dv] = v_src[dv];
+            if (lane == 0) s_scalar[1] = sigmoidf(beta_raw[(size_t)t * v_heads * nh + h * nh]);
+        } else if (warp == 2) {
             float qvals[NK];
             float qss = 0.0f;
             const float* q_src = q + (size_t)t * q_stride + (size_t)kh * QK_HD;
@@ -516,8 +477,69 @@ extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float*
                 const int dk = lane + ci * 32;
                 if (dk < QK_HD) sq[dk] = qvals[ci] * q_inv;
             }
+        } else if (warp == 3 && lane == 0) {
+            const float sp = softplusf(decay_raw[(size_t)t * v_heads + h] + dtb);
+            float log_d = -a_exp * sp;
+            if (has_lb) log_d = fmaxf(log_d, lb);
+            s_scalar[0] = expf(log_d);
         }
         __syncthreads();
+
+        const float d_fac = s_scalar[0];
+#pragma unroll
+        for (int ri = 0; ri < NV; ri++) {
+#pragma unroll
+            for (int ci = 0; ci < NK; ci++) sr[ri][ci] *= d_fac;
+        }
+
+        for (int j = 0; j < nh; j++) {
+            if (j > 0) {
+                if (warp == 0) {
+                    float kvals[NK];
+                    float kss = 0.0f;
+                    const float* k_src = k + (size_t)t * k_stride + (size_t)(kh * nh + j) * QK_HD;
+#pragma unroll
+                    for (int ci = 0; ci < NK; ci++) {
+                        const int dk = lane + ci * 32;
+                        float kv = (dk < QK_HD) ? k_src[dk] : 0.0f;
+                        kvals[ci] = kv;
+                        kss += kv * kv;
+                    }
+                    const float k_inv = rsqrtf(warp_sum(kss) + 1e-6f);
+#pragma unroll
+                    for (int ci = 0; ci < NK; ci++) {
+                        const int dk = lane + ci * 32;
+                        if (dk < QK_HD) sk[dk] = kvals[ci] * k_inv;
+                    }
+                } else if (warp == 1) {
+                    const float* v_src = v + (size_t)t * v_stride + (size_t)(h * nh + j) * V_HD;
+                    for (int dv = lane; dv < V_HD; dv += 32) sv[dv] = v_src[dv];
+                    if (lane == 0) s_scalar[1] = sigmoidf(beta_raw[(size_t)t * v_heads * nh + h * nh + j]);
+                }
+                __syncthreads();
+            }
+
+            const float b = s_scalar[1];
+            float kv_local[NK];
+#pragma unroll
+            for (int ci = 0; ci < NK; ci++) {
+                const int dk = lane + ci * 32;
+                kv_local[ci] = (dk < QK_HD) ? sk[dk] : 0.0f;
+            }
+#pragma unroll
+            for (int ri = 0; ri < NV; ri++) {
+                const int dv = warp + ri * NW;
+                float pred = 0.0f;
+#pragma unroll
+                for (int ci = 0; ci < NK; ci++) pred = fmaf(sr[ri][ci], kv_local[ci], pred);
+                pred = warp_sum(pred);
+                const float v_t = (dv < V_HD) ? sv[dv] : 0.0f;
+                const float delta = b * (v_t - pred);
+#pragma unroll
+                for (int ci = 0; ci < NK; ci++) sr[ri][ci] = fmaf(delta, kv_local[ci], sr[ri][ci]);
+            }
+            if (j + 1 < nh) __syncthreads();
+        }
 
         float qv_local[NK];
 #pragma unroll
@@ -528,7 +550,7 @@ extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float*
         const float* g_src = gate + (size_t)t * g_stride + (size_t)h * V_HD;
 #pragma unroll
         for (int ri = 0; ri < NV; ri++) {
-            const int dv = warp + ri * 8;
+            const int dv = warp + ri * NW;
             float dot = 0.0f;
 #pragma unroll
             for (int ci = 0; ci < NK; ci++) dot = fmaf(sr[ri][ci], qv_local[ci], dot);
@@ -559,12 +581,12 @@ extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float*
             if (p0) put2(p0, p1, at, y);
             if (f16_out) f16_out[at] = f2h(y);
         }
-        __syncthreads();
+        if (t + 1 < n) __syncthreads();
     }
 
 #pragma unroll
     for (int ri = 0; ri < NV; ri++) {
-        const int dv = warp + ri * 8;
+        const int dv = warp + ri * NW;
 #pragma unroll
         for (int ci = 0; ci < NK; ci++) {
             const int dk = lane + ci * 32;

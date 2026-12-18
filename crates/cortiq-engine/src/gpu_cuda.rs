@@ -1007,6 +1007,7 @@ pub fn hy4_capture_take() -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
 /// The resident Embryo graph (GDN mixers, bounded anchors, the resonance
 /// router, the hierarchical head); declared after `kargs!`, which it uses.
 mod embryo;
+mod nemochonk_vit;
 pub use embryo::{
     adopt_embryo_graph_rows, embryo_device_next_position, embryo_device_state_bytes, embryo_graph_reset, embryo_wide_ready,
     forward_embryo_graph, forward_embryo_graph_chunk, keep_embryo_graph_head, park_embryo_graph_seq,
@@ -4268,6 +4269,11 @@ pub fn nemochonk_forward(
 /// A new NemoChonk sequence on the card.
 pub fn nemochonk_reset(id: u64) {
     hyb::nemochonk::reset(id);
+}
+
+/// Resident FP16 Tensor-Core Pixtral ViT forward pass on the card with highest free VRAM.
+pub fn nemochonk_vit_forward(a: &crate::gpu::NcVitArgs<'_>) -> Option<Vec<f32>> {
+    if selected() { nemochonk_vit::forward(a) } else { None }
 }
 
 /// Inkling's DSpark drafter: up to `k` drafts from `anchor` at `pos`.
