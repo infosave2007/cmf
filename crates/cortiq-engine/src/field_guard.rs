@@ -12,6 +12,133 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Numbers written as words, "one" aside: ranks and subsets such as "the second
+/// largest" or "two shops" need rows the table method does not select.
+fn number(word: &str) -> bool {
+    const ENDINGS: [&str; 22] = [
+        "ой", "ый", "ий", "ая", "ья", "ое", "ье", "ого", "ьего", "ому", "ьему", "ом", "ьем", "ую",
+        "ью", "ые", "ьи", "ых", "ьих", "ьей", "ым", "ьим",
+    ];
+    matches!(
+        word,
+        "two"
+            | "three"
+            | "four"
+            | "five"
+            | "six"
+            | "seven"
+            | "eight"
+            | "nine"
+            | "ten"
+            | "eleven"
+            | "twelve"
+            | "twenty"
+            | "hundred"
+            | "thousand"
+            | "dozen"
+            | "half"
+            | "twice"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "sixth"
+            | "seventh"
+            | "eighth"
+            | "ninth"
+            | "tenth"
+            | "два"
+            | "две"
+            | "двух"
+            | "двум"
+            | "двумя"
+            | "три"
+            | "трех"
+            | "трем"
+            | "четыре"
+            | "четырех"
+            | "пять"
+            | "пяти"
+            | "шесть"
+            | "шести"
+            | "семь"
+            | "семи"
+            | "восемь"
+            | "восьми"
+            | "девять"
+            | "девяти"
+            | "десять"
+            | "десяти"
+            | "двадцать"
+            | "сто"
+            | "тысяча"
+            | "дюжина"
+            | "половина"
+            | "половину"
+            | "оба"
+            | "обе"
+            | "обоих"
+            | "обеих"
+            | "вдвое"
+            | "втрое"
+    ) || [
+        "втор",
+        "трет",
+        "четверт",
+        "пят",
+        "шест",
+        "седьм",
+        "восьм",
+        "девят",
+        "десят",
+    ]
+    .iter()
+    .any(|stem| {
+        word.strip_prefix(stem)
+            .is_some_and(|e| ENDINGS.contains(&e))
+    })
+}
+
+/// Forms that always pick one row. "Больше всего" is not here: it also opens
+/// other phrases.
+fn superlative(word: &str) -> bool {
+    matches!(
+        word,
+        "most"
+            | "fewest"
+            | "least"
+            | "largest"
+            | "biggest"
+            | "greatest"
+            | "highest"
+            | "smallest"
+            | "lowest"
+            | "maximum"
+            | "minimum"
+    ) || ["наибол", "наимен", "максим", "миним"]
+        .iter()
+        .any(|stem| word.starts_with(stem))
+        || word.strip_prefix("сам").is_some_and(|e| {
+            matches!(
+                e,
+                "ый" | "ая"
+                    | "ое"
+                    | "ые"
+                    | "ого"
+                    | "ой"
+                    | "ому"
+                    | "ом"
+                    | "ую"
+                    | "ых"
+                    | "ым"
+            )
+        })
+}
+
+pub(crate) fn conditional(q: &str) -> bool {
+    words(q).iter().any(|w| w == "if" || w == "если")
+}
+
 pub(crate) fn supported(q: &str) -> bool {
     // No row filters, edits, hypothetical arithmetic, percentiles or means.
     if q.contains([';', '=', '<', '>', '%', '|', '\n', '\r']) {
@@ -22,7 +149,7 @@ pub(crate) fn supported(q: &str) -> bool {
     // numerical thresholds must not turn into an unfiltered aggregate.
     if terms
         .iter()
-        .any(|w| w.chars().any(char::is_numeric) && w != "1")
+        .any(|w| w.chars().any(char::is_numeric) && w != "1" || number(w))
         || terms.windows(2).any(|pair| match pair[0].as_str() {
             "over" => !matches!(pair[1].as_str(), "all" | "every" | "each" | "the" | "these"),
             "at" => pair[1] == "least",
@@ -40,7 +167,6 @@ pub(crate) fn supported(q: &str) -> bool {
                 | "except"
                 | "ignore"
                 | "without"
-                | "if"
                 | "unless"
                 | "only"
                 | "skip"
@@ -70,7 +196,6 @@ pub(crate) fn supported(q: &str) -> bool {
                 | "percent"
                 | "percentile"
                 | "difference"
-                | "если"
                 | "без"
                 | "кроме"
                 | "только"
@@ -193,10 +318,14 @@ pub(crate) fn entity<'a>(
 }
 
 /// Reject a contradictory *unambiguous* reference, including "units in
-/// one <entity>" vs "units per <group>". Do not silently swap columns.
-pub(crate) fn compatible(q: &str, schema: &Schema, role: &str) -> bool {
+/// one <entity>" vs "units per <group>" and the sum of "the largest" row.
+/// Do not silently swap columns.
+pub(crate) fn compatible(q: &str, schema: &Schema, op: &str, role: &str) -> bool {
     let query = tokens(q);
     let terms = words(q);
+    if op == "sum" && terms.iter().any(|w| superlative(w)) {
+        return false;
+    }
     // "in one carton" is a rate, "in one poultry farm" is a total.
     let whole: Vec<_> = [&schema.ru, &schema.en]
         .iter()
@@ -282,17 +411,28 @@ mod tests {
             entity("winter gardens", [&s].into_iter(), None),
             Entity::Unique(0)
         ));
-        assert!(!compatible("How many trees in the winter garden?", &s, "b"));
-        assert!(!compatible("Сколько всего плодов?", &s, "a"));
-        assert!(compatible("How many fruits per tree?", &s, "b"));
+        assert!(!compatible(
+            "How many trees in the winter garden?",
+            &s,
+            "max",
+            "b"
+        ));
+        assert!(!compatible("Сколько всего плодов?", &s, "max", "a"));
+        assert!(compatible("How many fruits per tree?", &s, "max", "b"));
         // One group is a rate, one entity is a total.
-        assert!(compatible("Most fruits in one tree?", &s, "b"));
+        assert!(compatible("Most fruits in one tree?", &s, "max", "b"));
         assert!(compatible(
             "Сколько максимум плодов на одном дереве?",
             &s,
+            "max",
             "b"
         ));
-        assert!(!compatible("Most fruits in one winter garden?", &s, "b"));
+        assert!(!compatible(
+            "Most fruits in one winter garden?",
+            &s,
+            "max",
+            "b"
+        ));
         for (a, b) in [
             ("company", "companies"),
             ("box", "boxes"),
@@ -303,12 +443,19 @@ mod tests {
             assert_eq!(root(a), root(b), "{a} {b}");
         }
         assert!(supported("What is the largest number of trees?"));
+        assert!(supported("How many trees if we add up one by one?"));
+        assert!(conditional("Сколько, если сложить?") && !conditional("Сколько всего?"));
+        let total = "Сколько плодов в самом крупном зимнем саду?";
+        assert!(compatible(total, &s, "max", "mul") && !compatible(total, &s, "sum", "mul"));
+        assert!(compatible("Сколько всего плодов?", &s, "sum", "mul"));
         for q in [
             "Total for plots under ten acres",
             "Highest output over 50 hectares",
             "Сколько суммарно для участков до десяти гектаров?",
             "Total except the last row",
-            "How many if it rains?",
+            "Which farm is second by trees?",
+            "Какая ферма третья по числу деревьев?",
+            "Сколько деревьев на двух фермах?",
             "удали строки",
             "среднее количество",
             "Count where size > 1",

@@ -16,11 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([guide](docs/hf/embryo-340m/ONE.md)).
 - Table memory (#269): show one question with its table and confirm the result, and the method is stored in a new copy
   of the file (`cortiq memory learn`). Later questions in English or Russian, with other rows and column order, find
-  the method by the model's own activations and the engine computes the answer
-  ([guide](docs/hf/embryo-340m/FIELD.md)). On three blind panels with 78 taught methods: 170 of 234 new questions
-  answered right, 64 refused, no wrong call; all 86 questions with an extra condition refused.
+  the method by the table's columns and the model's own activations, and the engine computes the answer
+  ([guide](docs/hf/embryo-340m/FIELD.md)). On three panels with 78 taught methods: 204 of 234 new questions answered
+  right, 30 refused, no wrong call; all 86 questions with an extra condition refused.
+- A question with a word the file does not know is refused with that word and, when it could be read, with the operation
+  and column (`words`, `reading`), so that a client can ask the user to confirm it.
 - The DTG-MA quantity skill: a soft mask of 245 KB over the neurons of all 16 layers tells "how many groups", "how many
   per group" and "how many in all" apart. The weights are neither changed nor copied; the mask is on for one question.
+  On the 80 published questions it answers 63 right and 4 wrong and refuses 13; the earlier heads alone gave 61 and 13.
 - `cortiq serve` answers such questions over `/v1/chat/completions` when `CMF_FIELD_PROJECT` names a project of the
   file: as text for a pasted table, or as a proposal of the single function `embryo_table`. `scripts/hermes_field.py`
   connects it to Hermes.

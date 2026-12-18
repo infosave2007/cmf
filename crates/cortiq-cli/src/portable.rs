@@ -109,9 +109,9 @@ pub(crate) enum Action {
 fn read_small(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(1024 * 1024 + 1)
+        .take(2 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1024 * 1024, "oversize input");
+    ensure!(bytes.len() <= 2 * 1024 * 1024, "oversize input");
     Ok(bytes)
 }
 

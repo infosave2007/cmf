@@ -110,7 +110,7 @@ pub struct Decision {
 
 /// The skill alone decides the quantity from this share on; below it the
 /// heads must say the same.
-const SURE: f32 = 0.95;
+const SURE: f32 = 0.99;
 /// From this share of "none of them" on, a question is not answered. Most
 /// conditions already stop at an unexplained word, so this only has to catch
 /// the clear cases; at 0.5 it also refused plain questions.
@@ -188,8 +188,8 @@ impl Field {
             Some(_) => Some(Plain::read(&asset(
                 data,
                 "plain.bin",
-                205352,
-                "7ae3b89033d63dca28391de23671f0e04ff28069676ec1aa949d325c209cc371",
+                1174984,
+                "cda11d6fe8385221b0195b80f5982ee0b15ac17eb765bfb769d07046f3c12f84",
             )?)?),
         };
         let skill = match data.get("role.dtg") {
@@ -198,7 +198,7 @@ impl Field {
                 data,
                 "role.dtg",
                 field_role::BYTES,
-                "5e155b945859177e538e7569329519438cba3eee604c94f3de15752dcfcf0694",
+                "2a4101ad2ead4bc66340d923e55b2e54a69c9a60c04b8dafb4c121158d8d7ad7",
             )?)?),
         };
         Ok(Self {
@@ -214,6 +214,12 @@ impl Field {
     /// Whether this file can tell an extra condition from a plain question.
     pub fn checks_words(&self) -> bool {
         self.plain.is_some()
+    }
+
+    /// "If we add up every row" is plain, "if it rains" is not: the word bank
+    /// tells them apart, a file without it refuses both.
+    fn supports(&self, question: &str) -> bool {
+        guard::supported(question) && (self.checks_words() || !guard::conditional(question))
     }
 
     pub fn topic<'a>(&'a self, p: &mut Pipeline, schema: &'a Schema) -> Result<Topic<'a>> {
@@ -295,7 +301,7 @@ impl Topic<'_> {
         confirmation: &str,
     ) -> Result<Method> {
         ensure!(
-            guard::supported(question),
+            self.field.supports(question),
             "unsupported question; not learned"
         );
         let input = packet(p, question)?;
@@ -303,7 +309,7 @@ impl Topic<'_> {
         let vote = self.decide(p, question, &input, &rows)?;
         let (op, role) = vote.agreed().context("no FCD consensus; not learned")?;
         ensure!(
-            guard::compatible(question, self.schema, role),
+            guard::compatible(question, self.schema, op, role),
             "conflicting quantity; not learned"
         );
         let call = execute(self.schema, op, role, csv)?;
@@ -334,7 +340,7 @@ impl Topic<'_> {
         csv: &str,
         book: Option<&Book>,
     ) -> Result<Value> {
-        if !guard::supported(question) {
+        if !self.field.supports(question) {
             return Ok(block("unsupported_question", None));
         }
         let input = packet(p, question)?;
@@ -353,8 +359,18 @@ impl Topic<'_> {
         book: Option<&Book>,
     ) -> Result<Value> {
         if book.is_some() && !new.is_empty() {
+            // Nothing is computed. A client can show how the question was read
+            // and let the user confirm a lesson with these words.
+            let reading = vote
+                .agreed()
+                .filter(|_| !vote.asks_more())
+                .filter(|(op, role)| guard::compatible(question, self.schema, op, role))
+                .map(|(op, column)| json!({"op": op, "column": column}));
             let mut out = block("unexplained_words", Some(vote));
             out["words"] = json!(new);
+            if let Some(reading) = reading {
+                out["reading"] = reading;
+            }
             return Ok(out);
         }
         if book.is_some() && vote.asks_more() {
@@ -363,7 +379,7 @@ impl Topic<'_> {
         let Some((op, role)) = vote.agreed() else {
             return Ok(block("no_consensus", Some(vote)));
         };
-        if !guard::compatible(question, self.schema, role) {
+        if !guard::compatible(question, self.schema, op, role) {
             return Ok(block("conflicting_quantity", Some(vote)));
         }
         if let Some(b) = book
@@ -627,32 +643,70 @@ fn select(scores: &[(f64, f64)]) -> Option<usize> {
     Some(i)
 }
 
+/// Topics whose two columns the table has. The tool needs these columns, so
+/// any other topic could not answer from this table.
+fn with_columns<'a>(schemas: impl Iterator<Item = &'a Schema>, csv: &str) -> Vec<usize> {
+    let header: Vec<_> = csv.lines().next().unwrap_or("").split(',').collect();
+    schemas
+        .enumerate()
+        .filter(|(_, s)| header.contains(&s.a.as_str()) && header.contains(&s.b.as_str()))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 impl Index<'_> {
-    /// Decide from the raw question alone, before seeing table values.
+    fn schemas(&self) -> impl Iterator<Item = &Schema> {
+        self.topics.iter().map(|t| t.schema)
+    }
+
+    fn supports(&self, question: &str) -> bool {
+        self.topics
+            .first()
+            .is_none_or(|t| t.field.supports(question))
+    }
+
+    /// Decide from the question and, if there is a table, its column names,
+    /// before seeing table values.
     fn resolve(
         &self,
         p: &mut Pipeline,
         question: &str,
+        csv: Option<&str>,
     ) -> Result<Option<(usize, Decision, Vec<String>)>> {
         if self.topics.is_empty() {
             return Ok(None);
         }
+        let mut fit = csv.map_or(Vec::new(), |csv| with_columns(self.schemas(), csv));
+        let by_table = fit.len() == 1;
+        if fit.is_empty() {
+            fit = (0..self.topics.len()).collect();
+        }
         let input = packet(p, question)?;
         let words = decode(&input)?;
-        let scores = self
-            .topics
+        let scores = fit
             .iter()
+            .map(|&i| &self.topics[i])
             .map(|t| affinity(&words, &t.labels, &t.field.center))
             .collect::<Result<Vec<_>>>()?;
-        let semantic = select(&scores);
-        let i = match guard::entity(question, self.topics.iter().map(|t| t.schema), semantic) {
-            guard::Entity::Unique(i) if scores[i].0 >= 0.30 && scores[i].1 >= 0.30 => i,
-            guard::Entity::Semantic => match semantic {
-                Some(i) => i,
-                None => return Ok(None),
-            },
-            _ => return Ok(None),
+        let best = if by_table {
+            None
+        } else {
+            select(&scores).map(|k| fit[k])
         };
+        let named = match guard::entity(question, self.schemas(), best) {
+            guard::Entity::Unique(i) => Some(i),
+            guard::Entity::Semantic if by_table => Some(fit[0]),
+            guard::Entity::Semantic => best,
+            guard::Entity::Ambiguous => None,
+        };
+        // A question that names another topic than the table's is not answered.
+        let Some(k) = named.and_then(|i| fit.iter().position(|&j| i == j)) else {
+            return Ok(None);
+        };
+        if scores[k].0 < 0.30 || scores[k].1 < 0.30 {
+            return Ok(None);
+        }
+        let i = fit[k];
         let t = &self.topics[i];
         Ok(Some((
             i,
@@ -663,10 +717,10 @@ impl Index<'_> {
 
     /// Only registered methods can be proposed. This does not execute them.
     pub fn proposal(&self, p: &mut Pipeline, question: &str) -> Result<Option<Value>> {
-        if !guard::supported(question) {
+        if !self.supports(question) {
             return Ok(None);
         }
-        let Some((i, vote, new)) = self.resolve(p, question)? else {
+        let Some((i, vote, new)) = self.resolve(p, question, None)? else {
             return Ok(None);
         };
         if !new.is_empty() || vote.asks_more() {
@@ -676,7 +730,7 @@ impl Index<'_> {
             return Ok(None);
         };
         let schema = self.topics[i].schema;
-        if !guard::compatible(question, schema, column) {
+        if !guard::compatible(question, schema, op, column) {
             return Ok(None);
         }
         Ok(self
@@ -704,10 +758,10 @@ impl Index<'_> {
     }
 
     pub fn recall(&self, p: &mut Pipeline, question: &str, csv: &str) -> Result<Value> {
-        if !guard::supported(question) {
+        if !self.supports(question) {
             return Ok(block("unsupported_question", None));
         }
-        let Some((i, vote, new)) = self.resolve(p, question)? else {
+        let Some((i, vote, new)) = self.resolve(p, question, Some(csv))? else {
             return Ok(block(
                 if self.topics.is_empty() {
                     "absent_topic"
@@ -753,6 +807,15 @@ mod tests {
             role: "a".into(),
             words: vec![],
         }
+    }
+    #[test]
+    fn the_table_header_names_the_topic() {
+        let (one, mut two) = (schema(), schema());
+        two.b = "organs".into();
+        let fit = |csv| with_columns([&one, &two].into_iter(), csv);
+        assert_eq!(fit("capacity,id,pews\n1,a,2"), [0]);
+        assert_eq!(fit("id,pews,organs"), [1]);
+        assert!(fit("id,pews,seats").is_empty() && fit("").is_empty());
     }
     #[test]
     fn reject_weak_ambiguous_and_conflicting_matches() {

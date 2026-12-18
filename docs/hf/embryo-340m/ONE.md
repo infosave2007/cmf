@@ -1,27 +1,29 @@
 # A portable CMF with exact cards and a local tool loop
 
-See [ONE Field · RU / EN / 中文](FIELD.md) for the separate experimental live heads and confirmed table methods.
+For questions about tables see [Table memory · RU / EN / 中文](FIELD.md).
 
-This is a data-only, opt-in experiment, not a new tensor format. The public
-[Embryo ONE file](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf)
-is a Tools Q8 model with one additional CMF v2 header. No model-side script,
-extraction, remote feature server or sidecar is needed. Use Cortiq built from
-this revision; older readers can still use the original weights but won't see
+This is an opt-in extension of the CMF header, data only, not a new tensor
+format. The public
+[alpha file](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf)
+carries it: the Tools Q8 weights, 22 reference cards, a sample tool schema, the
+agent prompt, live checks and the table memory with a ready `demo` project.
+`embryo-340m-one-q8_2f.cmf` is the same file under its earlier name. No
+model-side script, extraction, remote feature server or sidecar is needed. Use
+Cortiq 0.9.51 or newer; older readers can still use the weights but won't see
 the new commands. No key in a CMF grants permission to execute host code.
 
 ## Use
 
 ```sh
-cargo build --locked --release -p cortiq-cli
-export PATH="$PWD/target/release:$PATH"
-curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf
+cargo install cortiq-cli --version 0.9.51 --features gpu
+curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
 shasum -a 256 ONE.cmf
 CMF_GPU=0 cortiq selftest ONE.cmf
 cortiq run ONE.cmf -p 'Embryo guide'
 cortiq run ONE.cmf
 ```
 
-Expected SHA-256: `b361131639ba97fdee52812f05f8373ac279b81a5fd5613533364383b8b34e37`.
+Expected SHA-256: `751967ca59b3d6ce533ccb9e8a05bfec1da23c21a03d6f3b16210a0debca8e6f`.
 Check this before opening. The diagnostic checks integrity, not authenticity.
 Use trusted files only. The CLI chat keeps the last seven complete pairs
 within the context budget, not unfinished replies or proposed tool calls.
@@ -58,10 +60,10 @@ are exact aliases, ignoring case, outer whitespace and trailing question,
 exclamation or full stop punctuation. No semantic match or automatic
 conflict resolution. **All readers of the file or server can access its
 cards.** Never share a private copy, send it to a hub or store secrets in
-command lines. Updates append a header to a new copy and verify it before
-publishing it without overwriting an existing file. Allow space for another
-full file. Old headers remain in the copy; to revoke information start again
-from a clean ancestor, do not edit the JSON in place.
+command lines. Every update writes a new copy with one header and verifies it
+before publishing it without overwriting an existing file. Allow space for
+another full file. The file an update was made from still has the old content:
+delete it if the information must go, do not edit the JSON in place.
 
 `/name value` produces a proposal for a single string argument. To get an
 OpenAI `tool_calls` proposal the client must include the matching function
@@ -116,20 +118,28 @@ python3 scripts/portable_acceptance.py cortiq built.cmf
 python3 scripts/portable_speed.py cortiq built.cmf
 ```
 
+`genome-verify` must report `equal` and `all_entries_equal`. Its
+`prefix_bytes_equal` is false: an edit replaces the old header instead of
+leaving it in the file.
+
+The table memory is added to this file with `cortiq memory install-field`, and
+every `demo` method with one `cortiq memory learn`, see [FIELD.md](FIELD.md).
+
 `CmfModel::update_header_append` stores a bounded declarative memory
 description at `provenance.cortiq_portable_v1.memory` and optionally
 a fixed reference set at `.roles` (base64). This experimental extension
 is not a router class, a new skill record or a claim of standard CMF
 support. No changes to the directory, payloads, genome, φ or Tools gate.
-One header append costs about 4 MB on this model. The R96 replay verifies
+The header holds the tokenizer too, about 5 MB on this model; a further lesson
+adds a few hundred bytes. The R96 replay verifies
 four asset digests and all 240 decisions. It scores **64/80** with known
-topic and stored features, not free text. It is not connected to the live
-router. No R97 research agent or automatic long-term learning is included.
+topic and stored features, not free text. It is kept as a fixed diagnostic; live
+questions are read by the table memory. No R97 research agent or automatic long-term learning is included.
 The three live checks are smoke tests, not a held-out benchmark.
 
 ## Performance check · 2026-12-18
 
-Same [published file](https://huggingface.co/infosave/Embryo-340M-cmf/commit/c7b0248e9ee2ce917cc68d97de353049d0950fc5),
+The same weights in the [first one-file package](https://huggingface.co/infosave/Embryo-340M-cmf/commit/c7b0248e9ee2ce917cc68d97de353049d0950fc5),
 Cortiq preview `a1955a31` (0.9.50 source with ONE). Release build with
 LTO off, 16 codegen units and default features; add `--features cuda`
 on the NVIDIA host. The active resident graph was checked in the logs.

@@ -1,27 +1,41 @@
-# ONE Field · RU / EN / 中文
+# Table memory · RU / EN / 中文
 
-**RU.** Экспериментальная функция CLI для таблиц, не обновление файлов на HF.
-Нужен **один CMF с секцией field**. Обычный ONE без неё по-прежнему
-работает, но новые операции отклоняются. Для сборки файла автору нужны
-дополнительные обученные головы; это не файлы для запуска пользователя.
-Не путайте выбор по активациям модели с поиском точной фразы.
+**RU.** Покажите модели один вопрос к таблице и подтвердите ответ: действие
+запишется в новую копию файла. После этого она отвечает на такие вопросы
+по-русски и по-английски, с другими числами, строками и порядком колонок,
+в новом процессе. Вопрос читает модель, считает движок. Всё лежит в **одном
+файле CMF**; файлы без этой части работают как раньше, а новые команды
+отклоняют. Поиск идёт по активациям модели, а не по точной фразе.
 
-**EN.** Experimental CLI for tables. This does not change the public HF
-artifacts. Inference takes **one field-enabled CMF**. Legacy ONE files keep
-their original behavior but reject field commands. Only authors need the
-additional trained heads at pack time. Matching uses model activations,
-not exact question aliases.
+**EN.** Show the model one question about a table and confirm the answer: the
+method is written into a new copy of the file. From then on it answers such
+questions in English and Russian, with other numbers, rows and column order, in
+a new process. The model reads the question, the engine does the arithmetic.
+Everything is in **one CMF file**; files without this part keep their behavior
+but reject the new commands. Matching uses model activations, not exact phrases.
 
-**中文。** 这是用于表格的实验性命令行功能，并未更新 HF 上的模型。
-推理只需**一个含 field 的 CMF**。旧版 ONE 仍可使用原有功能，但会拒绝新命令。
-只有打包时才需要额外的已训练分类头。匹配依据模型激活值，不依赖问题的精确文本。
+**中文。** 给模型看一个关于表格的问题并确认答案，该方法就会写入文件的新副本。
+此后它能用英语和俄语回答同类问题，数字、行和列顺序都可以不同，也可以在新进程中运行。
+模型负责理解问题，引擎负责计算。一切都在**一个 CMF 文件**中；不含此部分的文件行为不变，
+但会拒绝新命令。匹配依据模型激活值，而非精确短语。
+
+## Готовые темы / Ready topics / 现成主题
+
+The [alpha file](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf)
+has a project `demo` with four topics (theatre, school, hotel, orchard). Each
+of its methods was taught with one English question; no Russian question was used.
+
+```bash
+M=embryo-340m-alpha-tools-q8_2f.cmf
+cortiq agent "$M" --project demo -p 'В какой школе больше всего учеников?' \
+  --table $'id,classes,pupils_per_class\nNorth,24,22\nRiver,18,27\nHill,30,19'
+```
 
 ## Пример / Walkthrough / 示例
 
 ```bash
-cargo build --locked --release -p cortiq-cli
-export PATH="$PWD/target/release:$PATH" CMF_GPU=0
-M=field.cmf
+cargo install cortiq-cli --version 0.9.51
+export CMF_GPU=0
 schema='{"project":"stage","topic":"theatre","a":"rows","b":"capacity","en":{"entity":"theatre","a":"rows","b":"seats per row","mul":"seats"},"ru":{"entity":"театр","a":"ряды","b":"места в одном ряду","mul":"места"}}'
 q='What is the largest number of seats per row among all the theatres?'
 csv=$'id,rows,capacity\nBelle,21,4\nLuna,9,17\nVega,11,15'
@@ -47,51 +61,61 @@ cortiq memory list revoked.cmf
 **RU.** Предпросмотр вычисляет результат, но ничего не записывает. Сверьте
 операцию, колонку и число; команда `learn` повторит вычисление и проверит
 совпадение. Карточка содержит двуязычную схему и метод, а не ответ и не CSV.
-Чтобы назвать тему явно, добавьте `--topic theatre`. Иначе модель ищет
-среди тем проекта. Слабое совпадение, неоднозначность или отсутствие
+Чтобы назвать тему явно, добавьте `--topic theatre`. Иначе тему определяют
+колонки таблицы, а если они подходят нескольким темам, модель выбирает среди них
+по вопросу. Вопрос о другой теме отклоняется. Слабое совпадение, неоднозначность или отсутствие
 метода приводят к отказу без перебора остальных карточек. Согласие моделей
 не исключает ошибок. Это не свободный чат и не право исполнять команды.
-Проекты разделяют поиск, не доступ к файлу. Отзыв меняет активный заголовок
-новой копии, не стирает старые данные. Не вводите секреты в командную строку.
+Проекты разделяют поиск, не доступ к файлу. Отзыв убирает действие из новой
+копии; в исходном файле оно остаётся. Не вводите секреты в командную строку.
 
 **EN.** Preview computes locally without writing. Check operation, column and
 value; `learn` recomputes and checks all three. A method stores the bilingual
 schema and action, not the result or CSV. Add `--topic theatre` to pin the
-topic. Otherwise the engine searches this project's topics; weak matches,
+topic. Otherwise the table's columns name it; if several topics share them, the
+model picks one by the question. A question about another topic is refused; weak matches,
 ambiguity and missing methods stop without retrying a different card. Agreement
 can be wrong. No free chat, shell or filesystem tools here. Project scoping is
-not access control. Revocation changes the new active header, not old bytes.
-Do not put secrets in command lines.
+not access control. Revocation removes the method from the new copy; the file it
+was made from still has it. Do not put secrets in command lines.
 
 **中文。** 预览只在本地计算，不写入。请核对操作、列和值；`learn` 会重新计算并
 核验三项。卡片保存双语结构和操作，不保存答案或 CSV。可用 `--topic theatre`
-指定主题，否则只在该项目中检索。匹配不足、存在歧义或缺少已授权的方法时停止，
+指定主题，否则由表格的列名确定主题；若多个主题列名相同，则由模型根据问题选择。
+涉及其他主题的问题会被拒绝。匹配不足、存在歧义或缺少已授权的方法时停止，
 不会尝试其他卡片。一致判断也可能出错。此功能不提供自由对话、系统命令或文件访问。
-项目范围不是访问权限。撤销仅改变新文件的活动头，不会擦除历史字节。勿在命令行输入机密。
+项目范围不是访问权限。撤销会从新副本中移除该方法，原文件中仍然保留。勿在命令行输入机密。
 
 ## Лишние условия / Extra conditions / 附加条件
 
 **RU.** Инструмент считает всю таблицу. Вопрос с условием («электрических
 фургонов», «в первых двух магазинах») он выполнить не может, поэтому каждое
 слово вопроса должно быть объяснено: схемой темы, словами подтверждённых
-уроков этой темы или набором обычных слов вопроса, который сравнивается по
-активациям слоя 7. Иначе ответ `unexplained_words` со списком таких слов.
-Незнакомый пересказ тоже отклоняется. Чтобы тема приняла новое слово,
-подтвердите урок с ним: предпросмотр показывает такие слова в `new_words`.
+уроков этой темы или набором слов-связок, который сравнивается по активациям
+слоя 7. Набор собран из 1 800 живых вопросов на двух языках: в него попали
+только слова, которые встречаются в трёх и более темах. Иначе ответ `unexplained_words` со списком таких слов.
+Числа словами («второй», «двух») отклоняются, как и цифры. Чтобы тема приняла новое слово,
+подтвердите урок с ним: предпросмотр показывает такие слова в `new_words`. Если
+вопрос всё же удалось прочитать, отказ содержит `reading`: операцию и колонку,
+которые можно показать человеку и подтвердить уроком.
 
 **EN.** The tool always computes over the whole table and cannot apply a
 condition ("electric vans", "in the first two shops"). So every word of the
 question must be explained by the topic's schema, by a confirmed lesson of that
-topic, or by a bank of plain question words compared as layer 7 activations.
-Otherwise the result is `unexplained_words` with those words listed. An unknown
-paraphrase is refused too. To let a topic accept a word, confirm a lesson that
-uses it: the preview lists such words in `new_words`.
+topic, or by a bank of connecting words compared as layer 7 activations. The
+bank comes from 1,800 natural questions in both languages and holds only words
+used in three or more topics. Otherwise the result is `unexplained_words` with those words listed. Numbers
+written as words ("second", "two") are refused like digits. To let a topic accept a word, confirm a lesson that
+uses it: the preview lists such words in `new_words`. If the question could be
+read all the same, the refusal has `reading`, the operation and column to show
+to the user and to confirm with a lesson.
 
 **中文。** 该工具总是计算整张表，无法处理附加条件（如“电动货车”“前两家店”）。
-因此问题中的每个词都必须能由主题结构、该主题已确认的课程用词，或普通问句词库
-（按第 7 层激活值比较）来解释；否则返回 `unexplained_words` 并列出这些词。
-陌生的改写同样会被拒绝。若要让主题接受某个词，请确认一条使用该词的课程；
-预览会在 `new_words` 中显示这些词。
+因此问题中的每个词都必须能由主题结构、该主题已确认的课程用词，或连接词词库（按第 7 层激活值比较）来解释。
+词库取自两种语言的 1,800 个自然问句，只收录出现在三个及以上主题中的词；否则返回 `unexplained_words` 并列出这些词。
+用文字写出的数字（如“第二”“两家”）与阿拉伯数字一样会被拒绝。若要让主题接受某个词，请确认一条使用该词的课程；
+预览会在 `new_words` 中显示这些词。如果问题仍可读懂，拒绝结果会包含 `reading`
+（运算和列），可展示给用户并通过一条课程确认。
 
 The bank is the optional asset `plain.bin`. Files without it keep working but
 do not run this check; `memory install-field` adds it to such a file.
@@ -103,7 +127,7 @@ do not run this check; `memory install-field` adds it to such a file.
 16 слоёв, по одному числу от 0 до 1 на нейрон, 245 КБ. Веса модели не меняются
 и не копируются. Маска накладывается на время одного вопроса, модель читает
 названия из схемы и вопрос и отвечает одной буквой. Таблицу навык не видит.
-Если он уверен не меньше чем на 95 %, величину выбирает он, иначе с ним должны
+Если он уверен не меньше чем на 99 %, величину выбирает он, иначе с ним должны
 согласиться три прежних голоса. Операцию по-прежнему выбирают только они.
 Когда навык видит, что вопрос о другом, ответ `more_than_the_table`.
 
@@ -112,7 +136,7 @@ ask about three different quantities. The DTG-MA skill tells them apart: a soft
 mask over the neurons of all 16 layers, one number between 0 and 1 per neuron,
 245 KB. The weights are neither changed nor copied. The mask is on for one
 question only; the model reads the schema's labels and the question and answers
-with one letter. The skill never sees the table. At 95 % confidence or more it
+with one letter. The skill never sees the table. At 99 % confidence or more it
 picks the quantity; below that the three earlier votes must agree with it. The
 operation is still picked by those votes alone. When the skill reads a question
 about something else, the result is `more_than_the_table`.
@@ -120,7 +144,7 @@ about something else, the result is `more_than_the_table`.
 **中文。** “多少排”“每排多少座”“总共多少座”是三个不同的量。DTG-MA 技能负责区分它们：
 它是覆盖全部 16 层神经元的软掩码，每个神经元一个 0 到 1 之间的数，共 245 KB。
 模型权重既不改变也不复制。掩码只在处理一个问题时生效；模型读取主题结构中的名称和
-问题，用一个字母作答。该技能看不到表格。置信度达到 95 % 时由它决定量，否则原有的
+问题，用一个字母作答。该技能看不到表格。置信度达到 99 % 时由它决定量，否则原有的
 三个投票必须与它一致。运算仍只由这三个投票决定。若技能判断问题问的是别的内容，
 则返回 `more_than_the_table`。
 
@@ -154,5 +178,4 @@ quantity alone, as before; `memory install-field` adds it.
   requires `center.bin`, `contract17-0.fcd`, `contract18-0.fcd`,
   `contrast17.fcd`, `contrast18.fcd`, `plain.bin`, `role.dtg`. On a file that lacks
   only `plain.bin` or `role.dtg` it reads and adds just those. Their digests are
-  pinned in the engine.
-  This is not a claim that the additional assets are included in the public ONE.
+  pinned in the engine. The public alpha file already carries all seven.
