@@ -1186,3 +1186,17 @@ extern "C" __global__ void nc_remote_decode_jobs(const int* __restrict__ pidx,
     }
     w2_act[idx] = j2;
 }
+
+extern "C" __global__ void nc_copy_rows_2d(const float* __restrict__ src,
+                                           float* __restrict__ dst,
+                                           int nr,
+                                           int dst_stride,
+                                           int n)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t tot = (size_t)n * (size_t)nr;
+    if (idx >= tot) return;
+    const int t = (int)(idx / (size_t)nr);
+    const int r = (int)(idx % (size_t)nr);
+    dst[(size_t)t * (size_t)dst_stride + (size_t)r] = src[idx];
+}

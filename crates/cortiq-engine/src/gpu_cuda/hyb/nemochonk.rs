@@ -88,6 +88,16 @@ fn cache_admit_hits() -> u32 {
     })
 }
 
+fn tp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_TP").as_deref() != Ok("0"))
+}
+
+fn async_promo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_ASYNC_PROMO").as_deref() != Ok("0"))
+}
+
 fn host_pool() -> &'static Pool {
     static P: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
     P.get_or_init(|| {
@@ -308,6 +318,7 @@ struct Fx {
     moe_gather_planes: cs::CUfunction,
     moe_combine_norm: cs::CUfunction,
     add: cs::CUfunction,
+    copy_rows_2d: cs::CUfunction,
 }
 
 fn gw_of(t: &QTensor) -> Option<(Arc<CmfModel>, GraphW<'static>)> {
@@ -386,10 +397,30 @@ struct WideD {
     ret: Buf,
 }
 
+struct TpShard {
+    card: usize,
+    rc: Option<&'static Ctx>,
+    set: std::mem::ManuallyDrop<MmaSet>,
+    slices: std::mem::ManuallyDrop<Vec<(Arc<DevMat>, u64, usize, usize)>>,
+}
+
+impl Drop for TpShard {
+    fn drop(&mut self) {
+        let _on = self.rc.map(super::super::CardGuard::enter);
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.set);
+            std::mem::ManuallyDrop::drop(&mut self.slices);
+        }
+    }
+}
+
+struct Tp4Set {
+    shards: Vec<TpShard>,
+}
+
 struct GdpD {
-    proj: MmaSet,
-    wo: MmaSet,
-    mats: [Arc<DevMat>; 5], // wq, wk, wv, wo_gate, wo
+    proj: Tp4Set,
+    wo: Tp4Set,
     w_decay: Buf,
     w_beta: Buf,
     q_conv: Buf,
@@ -418,9 +449,8 @@ struct IndexerD {
 }
 
 struct DsaD {
-    qkv: MmaSet,
-    wo: MmaSet,
-    mats: [Arc<DevMat>; 4], // wq, wk, wv, wo
+    qkv: Tp4Set,
+    wo: Tp4Set,
     indexer: Option<IndexerD>,
     use_sparse: bool,
     k_cache: Buf,
@@ -437,6 +467,7 @@ struct CacheSlot {
     base_ptr: u64,
     resident: Option<usize>,
     last_used: u64,
+    promoting: bool,
 }
 
 /// Per-MoE-layer dynamic hot-expert LRU cache spanning primary and peer GPUs.
@@ -445,6 +476,7 @@ struct LayerExpCache {
     homes: Vec<ExpHome>,
     exp_to_slot: Vec<Option<usize>>,
     hit_count: Vec<u32>,
+    inflight_exps: Vec<bool>,
     slots: Vec<CacheSlot>,
     tick: u64,
     free_count: usize,
@@ -491,9 +523,8 @@ enum ExpHome {
 enum FfnD {
     None,
     Dense {
-        w1: MmaSet,
-        w2: MmaSet,
-        mats: [Arc<DevMat>; 2],
+        w1: Tp4Set,
+        w2: Tp4Set,
     },
     Moe(Box<MoeD>),
 }
@@ -559,6 +590,10 @@ struct RemoteNc {
     pos: Option<Buf>,
     src: Option<Buf>,
     xg: Option<[Buf; 2]>,
+    tp_wd: Option<Buf>,
+    tp_wd_elems: usize,
+    tp_x16: Option<Buf>,
+    tp_y: Option<Buf>,
     ev: cs::CUevent,
     big_on: bool,
 }
@@ -572,13 +607,60 @@ impl Drop for RemoteNc {
         self.c.resident.fetch_sub(self.arena.bytes as u64, Ordering::Relaxed);
         self.layers.clear();
         self.stage = None;
+        self.tp_wd = None;
+        self.tp_x16 = None;
+        self.tp_y = None;
         unsafe {
             let _ = cu::event::destroy(self.ev);
         }
     }
 }
 
+struct PromoTask {
+    li: usize,
+    slot_idx: usize,
+    new_e: usize,
+    card: usize,
+    base_ptr: u64,
+    slot_bytes: usize,
+    ew1_idx: usize,
+    ew1_rows: usize,
+    ew1_cols: usize,
+    ew2_idx: usize,
+    ew2_rows: usize,
+    ew2_cols: usize,
+    exp_dim: usize,
+    lat_dim: usize,
+}
+
+struct ReadyPromo {
+    ok: bool,
+    li: usize,
+    card: usize,
+    slot_idx: usize,
+    new_e: usize,
+    j1: HyJob,
+    j2: HyJob,
+}
+
+struct AsyncPromoter {
+    tx: Vec<std::sync::mpsc::Sender<PromoTask>>,
+    inflight: Vec<Arc<std::sync::atomic::AtomicUsize>>,
+    ready: Arc<Mutex<Vec<ReadyPromo>>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for AsyncPromoter {
+    fn drop(&mut self) {
+        self.tx.clear();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 struct Dev {
+    promoter: Option<AsyncPromoter>,
     model: Arc<CmfModel>,
     fx: Fx,
     hfx: Arc<HFuncs>,
@@ -588,8 +670,8 @@ struct Dev {
     cache_stage: Option<Buf>,
     ev_route: cs::CUevent,
     ev_cpu: cs::CUevent,
-    head: MmaSet,
-    head_mat: Arc<DevMat>,
+    ev_tp: cs::CUevent,
+    head: Tp4Set,
     norm: Buf,
     wide_readout: Buf,
     rows: usize,
@@ -788,6 +870,8 @@ struct PeerPlan {
     layer_slots: Vec<usize>,
     slot_bytes: usize,
     stage_bytes: usize,
+    tp_max_rows: usize,
+    tp_big: bool,
 }
 
 struct Placement {
@@ -799,6 +883,10 @@ struct Placement {
     primary_layer_slots: Vec<usize>,
     host_cap: usize,
     use_host_arena: bool,
+    use_tp: bool,
+    tp_dense_bytes: usize,
+    non_tp_dense_bytes: usize,
+    tp_per_card_bytes: usize,
     exp_home: Vec<Vec<ExpHome>>,
     peers: Vec<PeerPlan>,
 }
@@ -825,31 +913,71 @@ fn plan_placement(
     cap: usize,
     big_on: bool,
 ) -> Res<Placement> {
-    let mut dense = dev_bytes(&g.lm_head);
-    let mut max_dense_stage = dense;
+    let mut dense = 0usize;
+    let mut tp_dense = 0usize;
+    let mut non_tp_dense = 0usize;
+    let mut tp_group_max_rows: Vec<usize> = Vec::new();
+    let mut max_dense_stage = 0usize;
     let mut exp_bytes = vec![0usize; layers.len()];
     let mut nmat = 4usize;
+
+    let tp_group_stats = |tensors: &[&QTensor]| -> (usize, usize, usize, bool) {
+        let mut group_bytes = 0usize;
+        let mut group_max = 0usize;
+        let mut group_rows = 0usize;
+        let mut eligible = true;
+        for &t in tensors {
+            let b = dev_bytes(t);
+            group_bytes += b;
+            group_max = group_max.max(b);
+            let ok_dt = t.model_dtype().is_some_and(|dt| {
+                matches!(
+                    dt,
+                    cortiq_core::TensorDtype::Q4TiledP
+                        | cortiq_core::TensorDtype::Q8_2f
+                        | cortiq_core::TensorDtype::Q8Row
+                )
+            });
+            if !ok_dt || t.rows() < 16 {
+                eligible = false;
+            }
+            group_rows += t.rows();
+        }
+        (group_bytes, group_max, group_rows, eligible && group_rows >= 256)
+    };
+
+    macro_rules! rec_group {
+        ($tensors:expr) => {{
+            let (gb, gm, gr, tp_ok) = tp_group_stats($tensors);
+            dense += gb;
+            max_dense_stage = max_dense_stage.max(gm);
+            if tp_ok {
+                tp_dense += gb;
+                tp_group_max_rows.push(gr);
+            } else {
+                non_tp_dense += gb;
+            }
+        }};
+    }
+
+    // `lm_head` runs with `n = 1`, always eligible for TP=4 sharding if >= 256 rows.
+    rec_group!(&[&g.lm_head]);
 
     for (li, l) in layers.iter().enumerate() {
         match &l.mixer {
             Mixer::Gdp(gdp) => {
-                for t in [&gdp.wq, &gdp.wk, &gdp.wv, &gdp.wo_gate, &gdp.wo] {
-                    let b = dev_bytes(t);
-                    dense += b;
-                    max_dense_stage = max_dense_stage.max(b);
-                }
+                rec_group!(&[&gdp.wq, &gdp.wk, &gdp.wv, &gdp.wo_gate]);
+                rec_group!(&[&gdp.wo]);
                 nmat += 5;
             }
             Mixer::Dsa(d) => {
-                for t in [&d.wq, &d.wk, &d.wv, &d.wo] {
-                    let b = dev_bytes(t);
-                    dense += b;
-                    max_dense_stage = max_dense_stage.max(b);
-                }
+                rec_group!(&[&d.wq, &d.wk, &d.wv]);
+                rec_group!(&[&d.wo]);
                 nmat += 4;
                 if let Some(ix) = &d.indexer {
                     let b = dev_bytes(&ix.wq_b);
                     dense += b;
+                    non_tp_dense += b;
                     max_dense_stage = max_dense_stage.max(b);
                     nmat += 1;
                 }
@@ -858,17 +986,15 @@ fn plan_placement(
         match &l.ffn {
             FfnBlock::None => {}
             FfnBlock::Dense { w1, w2 } => {
-                for t in [w1, w2] {
-                    let b = dev_bytes(t);
-                    dense += b;
-                    max_dense_stage = max_dense_stage.max(b);
-                }
+                rec_group!(&[w1]);
+                rec_group!(&[w2]);
                 nmat += 2;
             }
             FfnBlock::Moe(m) => {
                 for t in [&m.down, &m.up, &m.shared[0], &m.shared[1]] {
                     let b = dev_bytes(t);
                     dense += b;
+                    non_tp_dense += b;
                     max_dense_stage = max_dense_stage.max(b);
                 }
                 nmat += 4 + 2 * m.experts.len();
@@ -992,21 +1118,66 @@ fn plan_placement(
             primary_layer_slots: Vec::new(),
             host_cap: 0,
             use_host_arena: false,
+            use_tp: false,
+            tp_dense_bytes: 0,
+            non_tp_dense_bytes: dense,
+            tp_per_card_bytes: 0,
             exp_home,
             peers: Vec::new(),
         });
     }
 
-    if dense > room {
+    let n_cards = 1 + peer_ctxs.len();
+    let head_rows = g.lm_head.rows();
+    let mut tp_max_rows = 64usize;
+    for &gr in &tp_group_max_rows {
+        if gr != head_rows {
+            let shard_r = gr.div_ceil(n_cards).div_ceil(16) * 16;
+            tp_max_rows = tp_max_rows.max(shard_r);
+        }
+    }
+    let tp_big_scratch = if big_on {
+        (16usize << 20)
+            + (rows * cfg.dim.max(cfg.hidden_dim) * 2 + 64)
+            + (rows * tp_max_rows * 4 + 64)
+            + (8usize << 20)
+    } else {
+        0
+    };
+    let tp_align_pad = 192usize << 20;
+    let tp_per_card = if n_cards > 1 && tp_dense > 0 {
+        tp_dense.div_ceil(n_cards) + tp_align_pad.min(tp_dense)
+    } else {
+        0
+    };
+    let use_tp = tp_on()
+        && !peer_ctxs.is_empty()
+        && p2p_zerocopy()
+        && tp_dense > 0
+        && room >= non_tp_dense + tp_per_card
+        && peer_ctxs
+            .iter()
+            .all(|&(_, r)| r >= tp_per_card + tp_big_scratch + (64 << 20));
+
+    let (primary_dense_use, tp_per_card_bytes) = if use_tp {
+        for &mut (_, ref mut r) in &mut peer_ctxs {
+            *r = r.saturating_sub(tp_per_card + tp_big_scratch);
+        }
+        (non_tp_dense + tp_per_card, tp_per_card)
+    } else {
+        (dense, 0)
+    };
+
+    if primary_dense_use > room {
         return Err(format!(
             "mistral_large5 CUDA: {:.2} GB dense trunk exceeds {:.2} GB free card room beside {:.2} GB caches",
-            dense as f64 / 1e9,
+            primary_dense_use as f64 / 1e9,
             room as f64 / 1e9,
             kv_and_state as f64 / 1e9
         ));
     }
 
-    let primary_left = room - dense;
+    let primary_left = room - primary_dense_use;
     let mut caps = Vec::with_capacity(1 + peer_ctxs.len());
     caps.push(primary_left);
     for &(_, r) in &peer_ctxs {
@@ -1052,9 +1223,14 @@ fn plan_placement(
         && !host_cpu_only();
 
     if can_cache_slots {
+        let stage_res = if async_promo_on() {
+            cache_stage_bytes * 2
+        } else {
+            cache_stage_bytes
+        };
         let mut card_slots = vec![0usize; caps.len()];
         for (k, &cap_k) in caps.iter().enumerate() {
-            let avail = cap_k.saturating_sub(cache_stage_bytes);
+            let avail = cap_k.saturating_sub(stage_res);
             card_slots[k] = avail / cache_slot_bytes;
         }
         let tot_slots: usize = card_slots.iter().sum();
@@ -1070,7 +1246,11 @@ fn plan_placement(
 
             let primary_slots = card_slots[0];
             let primary_exp_bytes = primary_slots * cache_slot_bytes;
-            let dev_cap = dense + nmat * 256;
+            let dev_cap = if use_tp {
+                non_tp_dense + nmat * 256
+            } else {
+                dense + nmat * 256
+            };
             let a = Buf::new(dev_cap)?;
             ARENA.with(|x| x.set((a.ptr, dev_cap, 0)));
             st.hyb.arenas.push(a);
@@ -1088,7 +1268,7 @@ fn plan_placement(
             for (pi, &(rc, _)) in peer_ctxs.iter().enumerate() {
                 let ps = card_slots[1 + pi];
                 let pe = ps * cache_slot_bytes;
-                if ps > 0 {
+                if ps > 0 || use_tp {
                     peer_summary.push(format!("card {}: {} slots ({:.2} GB)", rc.ordinal, ps, pe as f64 / 1e9));
                     peers.push(PeerPlan {
                         c: rc,
@@ -1097,16 +1277,24 @@ fn plan_placement(
                         layer_slots: std::mem::take(&mut layer_card_slots[1 + pi]),
                         slot_bytes: cache_slot_bytes,
                         stage_bytes: cache_stage_bytes,
+                        tp_max_rows,
+                        tp_big: use_tp && big_on,
                     });
                 }
             }
 
             let tot_vram_gb = (dense + tot_slots * cache_slot_bytes) as f64 / 1e9;
+            let tp_desc = if use_tp {
+                format!("TP={} ({:.2} GB/card)", 1 + peers.len(), tp_dense as f64 / (1 + peers.len()) as f64 / 1e9)
+            } else {
+                "TP=1".to_string()
+            };
             tracing::info!(
-                "mistral_large5 on CUDA: {:.2} GB primary card {} ({:.2} GB dense + {:.2} GB / {} cache slots){}, dynamic LRU VRAM cache: {} slots ({:.1}/layer, {:.1}% capacity, {:.2} GB total), {:.2} GB experts on CPU mmap Pool (Tier-3), {:.2} GB caches",
-                (dense + primary_exp_bytes) as f64 / 1e9,
+                "mistral_large5 on CUDA: {:.2} GB primary card {} ({:.2} GB dense, {} + {:.2} GB / {} cache slots){}, dynamic LRU VRAM cache: {} slots ({:.1}/layer, {:.1}% capacity, {:.2} GB total), {:.2} GB experts on CPU mmap Pool (Tier-3), {:.2} GB caches",
+                (primary_dense_use + primary_exp_bytes) as f64 / 1e9,
                 c.ordinal,
-                dense as f64 / 1e9,
+                primary_dense_use as f64 / 1e9,
+                tp_desc,
                 primary_exp_bytes as f64 / 1e9,
                 primary_slots,
                 if peer_summary.is_empty() {
@@ -1131,6 +1319,10 @@ fn plan_placement(
                 primary_layer_slots: std::mem::take(&mut layer_card_slots[0]),
                 host_cap: 0,
                 use_host_arena: false,
+                use_tp,
+                tp_dense_bytes: tp_dense,
+                non_tp_dense_bytes: non_tp_dense,
+                tp_per_card_bytes,
                 exp_home,
                 peers,
             });
@@ -1226,7 +1418,11 @@ fn plan_placement(
         0
     };
 
-    let dev_cap = dense + assigned[0] + nmat * 256;
+    let dev_cap = if use_tp {
+        non_tp_dense + assigned[0] + nmat * 256
+    } else {
+        dense + assigned[0] + nmat * 256
+    };
     let a = Buf::new(dev_cap)?;
     ARENA.with(|x| x.set((a.ptr, dev_cap, 0)));
     st.hyb.arenas.push(a);
@@ -1260,7 +1456,7 @@ fn plan_placement(
     for (pi, &(rc, _)) in peer_ctxs.iter().enumerate() {
         let pe = assigned[1 + pi];
         let cnt: usize = card_layer_exps[1 + pi].iter().map(Vec::len).sum();
-        if cnt > 0 {
+        if cnt > 0 || use_tp {
             peer_summary.push(format!("card {}: {} experts ({:.2} GB)", rc.ordinal, cnt, pe as f64 / 1e9));
             peers.push(PeerPlan {
                 c: rc,
@@ -1269,6 +1465,8 @@ fn plan_placement(
                 layer_slots: Vec::new(),
                 slot_bytes: 0,
                 stage_bytes: 0,
+                tp_max_rows,
+                tp_big: use_tp && big_on,
             });
         }
     }
@@ -1288,9 +1486,9 @@ fn plan_placement(
     };
     tracing::info!(
         "mistral_large5 on CUDA: {:.2} GB primary card {} ({:.2} GB dense + {:.2} GB / {} experts){}, {:.1}% experts across {} GPU(s), {}, {:.2} GB caches",
-        (dense + assigned[0]) as f64 / 1e9,
+        (primary_dense_use + assigned[0]) as f64 / 1e9,
         c.ordinal,
-        dense as f64 / 1e9,
+        primary_dense_use as f64 / 1e9,
         assigned[0] as f64 / 1e9,
         p_cnt,
         if peer_summary.is_empty() {
@@ -1313,6 +1511,10 @@ fn plan_placement(
         primary_layer_slots: Vec::new(),
         host_cap,
         use_host_arena,
+        use_tp,
+        tp_dense_bytes: tp_dense,
+        non_tp_dense_bytes: non_tp_dense,
+        tp_per_card_bytes,
         exp_home,
         peers,
     })
@@ -1352,11 +1554,13 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         moe_gather_planes: func(module, "nc_moe_gather_planes")?,
         moe_combine_norm: func(module, "nc_moe_combine_norm")?,
         add: func(module, "nc_add")?,
+        copy_rows_2d: func(module, "nc_copy_rows_2d")?,
     })
 }
 
 impl Drop for Dev {
     fn drop(&mut self) {
+        self.promoter = None;
         if let Some(c) = super::super::ctx() {
             let _ = c.current();
             let _ = c.sync();
@@ -1365,6 +1569,7 @@ impl Drop for Dev {
         unsafe {
             let _ = cu::event::destroy(self.ev_route);
             let _ = cu::event::destroy(self.ev_cpu);
+            let _ = cu::event::destroy(self.ev_tp);
         }
     }
 }
@@ -1525,6 +1730,17 @@ impl RemoteNc {
         } else {
             (None, None, None, None)
         };
+        let (tp_wd, tp_wd_elems, tp_x16, tp_y) = if plan.tp_big {
+            let wd_elems = (16usize << 20) / 2;
+            (
+                Some(Buf::direct(wd_elems * 2 + 64)?),
+                wd_elems,
+                Some(Buf::direct(rows * cfg.dim.max(cfg.hidden_dim) * 2 + 64)?),
+                Some(Buf::direct(rows * plan.tp_max_rows.max(64) * 4 + 64)?),
+            )
+        } else {
+            (None, 0, None, None)
+        };
         let ev = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
         rc.sync()?;
 
@@ -1545,6 +1761,10 @@ impl RemoteNc {
             pos,
             src,
             xg,
+            tp_wd,
+            tp_wd_elems,
+            tp_x16,
+            tp_y,
             ev,
             big_on,
         })
@@ -1694,9 +1914,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let logits = f4(NMAX * vocab)?;
     let cr = f4(4)?;
 
-    let head_mat = mat(c, st, &g.lm_head)?;
-    drop_mmap_pages(&g.model, &g.lm_head);
-    let head = mmaset(&[(&head_mat, logits.ptr, 0, vocab, vocab)])?;
+    let head_spec = [(&g.lm_head, logits.ptr, vocab)];
+    let head = Tp4Set::build(c, st, &hfx, &remotes, &g.model, &head_spec, false, placement.use_tp)?;
     let norm = f32b(&g.norm)?;
     let wide_readout = f32b(&g.wide_readout_logit)?;
 
@@ -1732,25 +1951,34 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         let input_norm = f32b(&l.input_norm)?;
         let mixer = match &l.mixer {
             Mixer::Gdp(gdp) => {
-                let wq = mat(c, st, &gdp.wq)?;
-                let wk = mat(c, st, &gdp.wk)?;
-                let wv = mat(c, st, &gdp.wv)?;
-                let wg = mat(c, st, &gdp.wo_gate)?;
-                let wo = mat(c, st, &gdp.wo)?;
-                for t in [&gdp.wq, &gdp.wk, &gdp.wv, &gdp.wo_gate, &gdp.wo] {
-                    drop_mmap_pages(&g.model, t);
-                }
-                let proj = mmaset(&[
-                    (&wq, q_f.ptr, 0, q_dim, q_dim),
-                    (&wk, k_f.ptr, 0, k_dim, k_dim),
-                    (&wv, v_f.ptr, 0, v_dim, v_dim),
-                    (&wg, gate_f.ptr, 0, o_dim, o_dim),
-                ])?;
-                let wo_set = mmaset(&[(&wo, mix_out.ptr, 0, dim, dim)])?;
+                let proj = Tp4Set::build(
+                    c,
+                    st,
+                    &hfx,
+                    &remotes,
+                    &g.model,
+                    &[
+                        (&gdp.wq, q_f.ptr, q_dim),
+                        (&gdp.wk, k_f.ptr, k_dim),
+                        (&gdp.wv, v_f.ptr, v_dim),
+                        (&gdp.wo_gate, gate_f.ptr, o_dim),
+                    ],
+                    big_on,
+                    placement.use_tp,
+                )?;
+                let wo_set = Tp4Set::build(
+                    c,
+                    st,
+                    &hfx,
+                    &remotes,
+                    &g.model,
+                    &[(&gdp.wo, mix_out.ptr, dim)],
+                    big_on,
+                    placement.use_tp,
+                )?;
                 MixerD::Gdp(Box::new(GdpD {
                     proj,
                     wo: wo_set,
-                    mats: [wq, wk, wv, wg, wo],
                     w_decay: f32b(&gdp.w_decay)?,
                     w_beta: f32b(&gdp.w_beta)?,
                     q_conv: f32b(&gdp.q_conv)?,
@@ -1766,19 +1994,30 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 }))
             }
             Mixer::Dsa(d) => {
-                let wq = mat(c, st, &d.wq)?;
-                let wk = mat(c, st, &d.wk)?;
-                let wv = mat(c, st, &d.wv)?;
-                let wo = mat(c, st, &d.wo)?;
-                for t in [&d.wq, &d.wk, &d.wv, &d.wo] {
-                    drop_mmap_pages(&g.model, t);
-                }
-                let qkv = mmaset(&[
-                    (&wq, mq_f.ptr, 0, mqa_q_dim, mqa_q_dim),
-                    (&wk, mk_f.ptr, 0, mqa_kv_dim, mqa_kv_dim),
-                    (&wv, mv_f.ptr, 0, mqa_kv_dim, mqa_kv_dim),
-                ])?;
-                let wo_set = mmaset(&[(&wo, mix_out.ptr, 0, dim, dim)])?;
+                let qkv = Tp4Set::build(
+                    c,
+                    st,
+                    &hfx,
+                    &remotes,
+                    &g.model,
+                    &[
+                        (&d.wq, mq_f.ptr, mqa_q_dim),
+                        (&d.wk, mk_f.ptr, mqa_kv_dim),
+                        (&d.wv, mv_f.ptr, mqa_kv_dim),
+                    ],
+                    big_on,
+                    placement.use_tp,
+                )?;
+                let wo_set = Tp4Set::build(
+                    c,
+                    st,
+                    &hfx,
+                    &remotes,
+                    &g.model,
+                    &[(&d.wo, mix_out.ptr, dim)],
+                    big_on,
+                    placement.use_tp,
+                )?;
                 let indexer = match &d.indexer {
                     Some(ix) => {
                         let wqb = mat(c, st, &ix.wq_b)?;
@@ -1807,7 +2046,6 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 MixerD::Dsa(Box::new(DsaD {
                     qkv,
                     wo: wo_set,
-                    mats: [wq, wk, wv, wo],
                     indexer,
                     use_sparse: d.use_sparse,
                     k_cache,
@@ -1832,16 +2070,29 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         let ffn = match &l.ffn {
             FfnBlock::None => FfnD::None,
             FfnBlock::Dense { w1, w2 } => {
-                let m1 = mat(c, st, w1)?;
-                let m2 = mat(c, st, w2)?;
-                drop_mmap_pages(&g.model, w1);
-                drop_mmap_pages(&g.model, w2);
-                let s1 = mmaset(&[(&m1, dh.ptr, 0, cfg.hidden_dim, cfg.hidden_dim)])?;
-                let s2 = mmaset(&[(&m2, ffn_out.ptr, 0, dim, dim)])?;
+                let s1 = Tp4Set::build(
+                    c,
+                    st,
+                    &hfx,
+                    &remotes,
+                    &g.model,
+                    &[(w1, dh.ptr, cfg.hidden_dim)],
+                    big_on,
+                    placement.use_tp,
+                )?;
+                let s2 = Tp4Set::build(
+                    c,
+                    st,
+                    &hfx,
+                    &remotes,
+                    &g.model,
+                    &[(w2, ffn_out.ptr, dim)],
+                    big_on,
+                    placement.use_tp,
+                )?;
                 FfnD::Dense {
                     w1: s1,
                     w2: s2,
-                    mats: [m1, m2],
                 }
             }
             FfnBlock::Moe(m) => {
@@ -1902,6 +2153,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                                     base_ptr,
                                     resident: None,
                                     last_used: 0,
+                                    promoting: false,
                                 });
                             }
                         }
@@ -1912,6 +2164,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         homes: homes.clone(),
                         exp_to_slot: vec![None; m.experts.len()],
                         hit_count: vec![0u32; m.experts.len()],
+                        inflight_exps: vec![false; m.experts.len()],
                         slots,
                         tick: 0,
                         free_count,
@@ -2068,11 +2321,21 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     };
     let ev_route = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
     let ev_cpu = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
+    let ev_tp = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
     let _ = placement.primary_exp_bytes;
     let _ = placement.host_cap;
     let _ = placement.use_host_arena;
+    let _ = placement.tp_dense_bytes;
+    let _ = placement.non_tp_dense_bytes;
+    let _ = placement.tp_per_card_bytes;
+    let promoter = if placement.use_exp_cache && async_promo_on() {
+        Some(AsyncPromoter::new(&g.model, &hfx, &remotes, placement.cache_stage_bytes)?)
+    } else {
+        None
+    };
 
     Ok(Dev {
+        promoter,
         model: g.model.clone(),
         fx,
         hfx,
@@ -2082,8 +2345,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         cache_stage,
         ev_route,
         ev_cpu,
+        ev_tp,
         head,
-        head_mat,
         norm,
         wide_readout,
         rows,
@@ -2180,18 +2443,20 @@ impl Dev {
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn wmul(
+unsafe fn wmul_ldc_raw(
     c: &Ctx,
     fx: &HFuncs,
-    b: &Big,
+    wd_ptr: u64,
+    wd_elems: usize,
     m: &DevMat,
     x_f16: u64,
     y_f32: u64,
+    ldc: usize,
     n: usize,
 ) -> Res<()> {
-    let (rows_i, cols_i, wd) = (m.rows as i32, m.cols as i32, b.wd.ptr);
+    let (rows_i, cols_i, wd) = (m.rows as i32, m.cols as i32, wd_ptr);
     let ntile = m.rows.div_ceil(16);
-    let band = (b.wd_elems / m.cols / 16).max(1);
+    let band = (wd_elems / m.cols / 16).max(1);
     let mut t0 = 0usize;
     unsafe {
         while t0 < ntile {
@@ -2239,13 +2504,399 @@ unsafe fn wmul(
                 m.cols,
                 0.0,
                 y_f32 + (r0 * 4) as u64,
-                m.rows,
+                ldc,
                 Gemm::Half,
             )?;
             t0 += nt;
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn wmul(
+    c: &Ctx,
+    fx: &HFuncs,
+    b: &Big,
+    m: &DevMat,
+    x_f16: u64,
+    y_f32: u64,
+    n: usize,
+) -> Res<()> {
+    unsafe { wmul_ldc_raw(c, fx, b.wd.ptr, b.wd_elems, m, x_f16, y_f32, m.rows, n) }
+}
+
+/// Upload and repack row slice `[r0..r0+nr]` of a `Q4TiledP` / `Q8_2f` / `Q8Row` matrix onto the current card.
+fn one_dev_rows(
+    c: &Ctx,
+    fx: &HFuncs,
+    model: &CmfModel,
+    gw: &GraphW,
+    total_rows: usize,
+    r0: usize,
+    nr: usize,
+    cols: usize,
+) -> Res<DevMat> {
+    use cortiq_core::TensorDtype;
+    use cortiq_core::quant::q4tp_sections;
+    if r0 % 16 != 0 || nr == 0 || r0 + nr > total_rows || (nr % 16 != 0 && r0 + nr != total_rows) {
+        return Err(format!("one_dev_rows invalid slice [{r0}..+{nr}] of {total_rows}"));
+    }
+    let entry = model.tensors.get(gw.idx).ok_or("tensor index out of range")?;
+    let bytes = model.entry_bytes(entry);
+    let _arena_guard = CacheArenaGuard::enter();
+    ARENA.with(|x| x.set((0, 0, 0)));
+    ARENA_HOST.with(|x| x.set((0, 0, 0)));
+    ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+    EXPERT_MAT.with(|x| x.set(false));
+
+    match entry.dtype {
+        TensorDtype::Q4TiledP => {
+            let gpr = cols / 32;
+            let (params_off, codes_off, stride) = q4tp_sections(total_rows, cols);
+            let nib = &bytes[r0 * gpr * 16..(r0 + nr) * gpr * 16];
+            let params = &bytes[params_off + r0 * 4..params_off + (r0 + nr) * 4];
+            let codes = &bytes[codes_off + r0 * stride..codes_off + (r0 + nr) * stride];
+            let (t, cc, ld) = repack_rows_on_card(c, fx, nib, params, codes, stride, nr, cols)?;
+            Ok(DevMat {
+                kind: 6,
+                rows: nr,
+                cols,
+                w: Arc::new(t),
+                aux0: Some(cc),
+                aux1: Some(ld),
+                held: (nr * gpr * 16 + nr * 4 + nr * stride) as u64,
+            })
+        }
+        TensorDtype::Q8_2f | TensorDtype::Q8Row => {
+            let (body, rs, cf) = q8_parts(entry.dtype, bytes, total_rows, cols)?;
+            let body_s = &body[r0 * cols..(r0 + nr) * cols];
+            let rs_s = &rs[r0 * 2..(r0 + nr) * 2];
+            let (w, rs_b, cf_b) = repack8_on_card(c, fx, &[(body_s, rs_s, cf)], nr, cols)?;
+            Ok(DevMat {
+                kind: 5,
+                rows: nr,
+                cols,
+                held: w.bytes as u64,
+                w: Arc::new(w),
+                aux0: cf_b,
+                aux1: Some(rs_b),
+            })
+        }
+        other => Err(format!("one_dev_rows unsupported dtype {other:?}")),
+    }
+}
+
+impl Tp4Set {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        c: &Ctx,
+        st: &mut State,
+        hfx: &Arc<HFuncs>,
+        remotes: &[RemoteNc],
+        model: &Arc<CmfModel>,
+        specs: &[(&QTensor, u64, usize)],
+        _need_big: bool,
+        use_tp: bool,
+    ) -> Res<Self> {
+        let total_rows: usize = specs.iter().map(|&(t, _, _)| t.rows()).sum();
+        let all_sliceable = specs.iter().all(|&(t, _, _)| {
+            t.rows() >= 16
+                && gw_of(t).is_some()
+                && t.model_dtype().is_some_and(|dt| {
+                    matches!(
+                        dt,
+                        cortiq_core::TensorDtype::Q4TiledP
+                            | cortiq_core::TensorDtype::Q8_2f
+                            | cortiq_core::TensorDtype::Q8Row
+                    )
+                })
+        });
+        if !use_tp || remotes.is_empty() || total_rows < 256 || !all_sliceable {
+            let mut slices = Vec::with_capacity(specs.len());
+            let mut mats_keep = Vec::with_capacity(specs.len());
+            for &(t, y_base, tot_rows) in specs {
+                let dm = mat(c, st, t)?;
+                drop_mmap_pages(model, t);
+                slices.push((dm.clone(), y_base, 0usize, tot_rows));
+                mats_keep.push(dm);
+            }
+            let job_specs: Vec<JobSpec> = slices
+                .iter()
+                .map(|(dm, y_base, r0, tot_rows)| (&**dm, *y_base + (*r0 * 4) as u64, 0u64, *tot_rows, dm.rows))
+                .collect();
+            let set = mmaset(&job_specs)?;
+            return Ok(Self {
+                shards: vec![TpShard {
+                    card: 0,
+                    rc: None,
+                    set: std::mem::ManuallyDrop::new(set),
+                    slices: std::mem::ManuallyDrop::new(slices),
+                }],
+            });
+        }
+
+        let n_cards = 1 + remotes.len();
+        let target = total_rows.div_ceil(n_cards).div_ceil(16) * 16;
+        let mut cur_spec = 0usize;
+        let mut cur_row = 0usize;
+        let mut card_ranges: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n_cards];
+        for (card, ranges) in card_ranges.iter_mut().enumerate() {
+            let mut need = if card + 1 == n_cards { usize::MAX } else { target };
+            while need > 0 && cur_spec < specs.len() {
+                let mat_rows = specs[cur_spec].0.rows();
+                let rem = mat_rows - cur_row;
+                if rem == 0 {
+                    cur_spec += 1;
+                    cur_row = 0;
+                    continue;
+                }
+                let take = if rem <= need {
+                    rem
+                } else {
+                    let aligned = (need / 16) * 16;
+                    if aligned > 0 { aligned } else { rem.min(16) }
+                };
+                ranges.push((cur_spec, cur_row, take));
+                cur_row += take;
+                need = need.saturating_sub(take);
+                if cur_row == mat_rows {
+                    cur_spec += 1;
+                    cur_row = 0;
+                }
+            }
+        }
+
+        struct SpecMeta {
+            model: Arc<CmfModel>,
+            gw: GraphW<'static>,
+            mat_rows: usize,
+            cols: usize,
+            y_base: u64,
+            tot_rows: usize,
+        }
+        let mut metas = Vec::with_capacity(specs.len());
+        for &(t, y_base, tot_rows) in specs {
+            let (m_ref, gw) = gw_of(t).ok_or("tp shard matrix unsupported")?;
+            metas.push(SpecMeta {
+                model: m_ref,
+                gw,
+                mat_rows: t.rows(),
+                cols: t.cols(),
+                y_base,
+                tot_rows,
+            });
+        }
+        let peer_infos: Vec<(&'static Ctx, Arc<HFuncs>)> =
+            remotes.iter().map(|rm| (rm.c, rm.hfx.clone())).collect();
+        let build_card_shard = |card: usize,
+                                card_ctx: &Ctx,
+                                card_hfx: &HFuncs,
+                                rc_opt: Option<&'static Ctx>,
+                                ranges: Vec<(usize, usize, usize)>|
+         -> Res<TpShard> {
+            let _on = rc_opt.map(super::super::CardGuard::enter);
+            let mut slices = Vec::with_capacity(ranges.len());
+            for (sidx, r0, nr) in ranges {
+                let sm = &metas[sidx];
+                let dm = Arc::new(one_dev_rows(
+                    card_ctx,
+                    card_hfx,
+                    &sm.model,
+                    &sm.gw,
+                    sm.mat_rows,
+                    r0,
+                    nr,
+                    sm.cols,
+                )?);
+                slices.push((dm, sm.y_base, r0, sm.tot_rows));
+            }
+            let job_specs: Vec<JobSpec> = slices
+                .iter()
+                .map(|(dm, y_base, r0, tot_rows)| {
+                    (&**dm, *y_base + (*r0 * 4) as u64, 0u64, *tot_rows, dm.rows)
+                })
+                .collect();
+            let set = mmaset(&job_specs)?;
+            Ok(TpShard {
+                card,
+                rc: rc_opt,
+                set: std::mem::ManuallyDrop::new(set),
+                slices: std::mem::ManuallyDrop::new(slices),
+            })
+        };
+
+        let mut iter = card_ranges.into_iter().enumerate();
+        let card0_ranges = iter.next().map(|(_, r)| r).unwrap_or_default();
+        let peer_ranges: Vec<(usize, Vec<(usize, usize, usize)>)> =
+            iter.filter(|(_, r)| !r.is_empty()).collect();
+
+        let mut shards = std::thread::scope(|sc| -> Res<Vec<TpShard>> {
+            let mut handles = Vec::with_capacity(peer_ranges.len());
+            let work = &build_card_shard;
+            for (card, ranges) in peer_ranges {
+                let (rc, rhfx) = &peer_infos[card - 1];
+                let rc = *rc;
+                let rhfx = rhfx.clone();
+                handles.push(sc.spawn(move || work(card, rc, &rhfx, Some(rc), ranges)));
+            }
+            let mut out = Vec::with_capacity(1 + handles.len());
+            if !card0_ranges.is_empty() {
+                out.push(build_card_shard(0, c, hfx, None, card0_ranges)?);
+            }
+            for h in handles {
+                out.push(h.join().map_err(|_| "tp shard builder panicked".to_string())??);
+            }
+            Ok(out)
+        })?;
+        shards.sort_unstable_by_key(|s| s.card);
+        c.current()?;
+        for &(t, _, _) in specs {
+            drop_mmap_pages(model, t);
+        }
+        Ok(Self { shards })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run(
+        &self,
+        c: &Ctx,
+        hfx: &HFuncs,
+        remotes: &[RemoteNc],
+        ev_tp: cs::CUevent,
+        planes: &Planes,
+        cols: usize,
+        n: usize,
+    ) -> Res<()> {
+        if self.shards.len() == 1 {
+            return unsafe { self.shards[0].set.run(c, hfx, planes, cols, n) };
+        }
+        c.record_event(ev_tp)?;
+        for sh in &self.shards {
+            if sh.card == 0 {
+                continue;
+            }
+            let rm = &remotes[sh.card - 1];
+            let _on = super::super::CardGuard::enter(rm.c);
+            rm.c.wait_event(ev_tp)?;
+            unsafe { sh.set.run(rm.c, &rm.hfx, planes, cols, n)? };
+            rm.c.record_event(rm.ev)?;
+        }
+        for sh in &self.shards {
+            if sh.card == 0 {
+                unsafe { sh.set.run(c, hfx, planes, cols, n)? };
+            }
+        }
+        for sh in &self.shards {
+            if sh.card > 0 {
+                c.wait_event(remotes[sh.card - 1].ev)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_big(
+        &self,
+        c: &Ctx,
+        hfx: &HFuncs,
+        b: &Big,
+        remotes: &[RemoteNc],
+        ev_tp: cs::CUevent,
+        x_f16: u64,
+        cols: usize,
+        n: usize,
+    ) -> Res<()> {
+        if self.shards.len() == 1 {
+            for (mat, y_base, r0, tot_rows) in &*self.shards[0].slices {
+                unsafe {
+                    wmul_ldc_raw(
+                        c,
+                        hfx,
+                        b.wd.ptr,
+                        b.wd_elems,
+                        mat,
+                        x_f16,
+                        *y_base + (*r0 * 4) as u64,
+                        *tot_rows,
+                        n,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        c.record_event(ev_tp)?;
+        for sh in &self.shards {
+            if sh.card == 0 {
+                continue;
+            }
+            let rm = &remotes[sh.card - 1];
+            let _on = super::super::CardGuard::enter(rm.c);
+            rm.c.wait_event(ev_tp)?;
+            let tp_wd = rm.tp_wd.as_ref().ok_or("peer tp_wd missing")?;
+            let tp_x16 = rm.tp_x16.as_ref().ok_or("peer tp_x16 missing")?;
+            let tp_y = rm.tp_y.as_ref().ok_or("peer tp_y missing")?;
+            rm.c.copy_from(tp_x16.ptr, c, x_f16, n * cols * 2)?;
+            for (mat, y_base, r0, tot_rows) in &*sh.slices {
+                if n * mat.rows * 4 > tp_y.bytes {
+                    return Err(format!("peer tp_y overflow: {} rows * {n}", mat.rows));
+                }
+                unsafe {
+                    wmul_ldc_raw(
+                        rm.c,
+                        &rm.hfx,
+                        tp_wd.ptr,
+                        rm.tp_wd_elems,
+                        mat,
+                        tp_x16.ptr,
+                        tp_y.ptr,
+                        mat.rows,
+                        n,
+                    )?;
+                    let tot = (n * mat.rows) as u64;
+                    rm.c.launch(
+                        rm.fx.copy_rows_2d,
+                        (tot.div_ceil(256) as u32, 1),
+                        256,
+                        0,
+                        kargs!(
+                            tp_y.ptr,
+                            *y_base + (*r0 * 4) as u64,
+                            mat.rows as i32,
+                            *tot_rows as i32,
+                            n as i32
+                        ),
+                    )?;
+                }
+            }
+            rm.c.record_event(rm.ev)?;
+        }
+        for sh in &self.shards {
+            if sh.card == 0 {
+                for (mat, y_base, r0, tot_rows) in &*sh.slices {
+                    unsafe {
+                        wmul_ldc_raw(
+                            c,
+                            hfx,
+                            b.wd.ptr,
+                            b.wd_elems,
+                            mat,
+                            x_f16,
+                            *y_base + (*r0 * 4) as u64,
+                            *tot_rows,
+                            n,
+                        )?;
+                    }
+                }
+            }
+        }
+        for sh in &self.shards {
+            if sh.card > 0 {
+                c.wait_event(remotes[sh.card - 1].ev)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn cpu_stage_offsets(rows: usize, cfg: &Cfg) -> (usize, usize, usize, usize) {
@@ -3035,6 +3686,289 @@ fn promote_batch_parallel(
     Ok(())
 }
 
+fn repack_q4tp_on_stream(
+    card_ctx: &Ctx,
+    card_hfx: &HFuncs,
+    promo_stream: cs::CUstream,
+    stage_ptr: u64,
+    stage_bytes: usize,
+    model: &CmfModel,
+    task: &PromoTask,
+) -> Res<(HyJob, HyJob)> {
+    use cortiq_core::quant::{GROUP_SIZE, f16_to_f32, q4tp_sections};
+    let mut used = 0usize;
+    let mut make_one = |idx: usize, rows: usize, cols: usize, y_rows: usize| -> Res<HyJob> {
+        if cols % GROUP_SIZE != 0 {
+            return Err("repack_q4tp_on_stream: cols not multiple of 32".into());
+        }
+        let gpr = cols / GROUP_SIZE;
+        let (params_off, codes_off, stride) = q4tp_sections(rows, cols);
+        let entry = model.tensors.get(idx).ok_or("promo tensor idx")?;
+        let bytes = model.entry_bytes(entry);
+        if bytes.len() < codes_off + rows * stride {
+            return Err("promo q4tp payload short".into());
+        }
+        let nib = &bytes[..params_off];
+        let params = &bytes[params_off..codes_off];
+        let codes = &bytes[codes_off..codes_off + rows * stride];
+
+        let mut lad = vec![0f32; rows * 2];
+        for r in 0..rows {
+            let p = &params[r * 4..r * 4 + 4];
+            lad[r * 2] = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+            lad[r * 2 + 1] = f16_to_f32(u16::from_le_bytes([p[2], p[3]]));
+        }
+
+        let ntile = rows.div_ceil(16);
+        let t_bytes = ntile * gpr * 64 * 4;
+        let cc_bytes = ntile * gpr * 16;
+        let (cc_at, lad_at) = plane_offsets(t_bytes, cc_bytes);
+        let lad_bytes = std::mem::size_of_val(lad.as_slice()) + 64;
+        let mat_bytes = (lad_at + lad_bytes).next_multiple_of(256);
+        if used + mat_bytes > task.slot_bytes {
+            return Err("promo slot overflow".into());
+        }
+        let cur_ptr = task.base_ptr + used as u64;
+        used += mat_bytes;
+
+        let t_ptr = cur_ptr;
+        let cc_ptr = cur_ptr + cc_at as u64;
+        let ld_ptr = cur_ptr + lad_at as u64;
+        let nib_need = (nib.len() + 64).next_multiple_of(256);
+        let code_need = (codes.len() + 64).next_multiple_of(256);
+        if nib_need + code_need > stage_bytes {
+            return Err("promo stage overflow".into());
+        }
+        let na_ptr = stage_ptr;
+        let ca_ptr = stage_ptr + nib_need as u64;
+
+        unsafe {
+            cu::memcpy_htod_async(na_ptr, nib, promo_stream).map_err(derr)?;
+            cu::memcpy_htod_async(ca_ptr, codes, promo_stream).map_err(derr)?;
+            cu::memcpy_htod_async(ld_ptr, &lad, promo_stream).map_err(derr)?;
+            let (stride_i, pair_i, rows_i, cols_i) = (stride as i32, 0i32, rows as i32, cols as i32);
+            let threads = (ntile * gpr * 32) as u64;
+            card_ctx.launch_on(
+                promo_stream,
+                card_hfx.repack,
+                (threads.div_ceil(256) as u32, 1),
+                256,
+                0,
+                kargs!(na_ptr, ca_ptr, na_ptr, ca_ptr, stride_i, pair_i, t_ptr, cc_ptr, rows_i, cols_i),
+            )?;
+            cu::stream::synchronize(promo_stream).map_err(derr)?;
+        }
+        Ok(HyJob {
+            w: t_ptr,
+            aux0: cc_ptr,
+            aux1: ld_ptr,
+            rows: y_rows as i32,
+            kind: 6,
+            ..job_zero()
+        })
+    };
+    let j1 = make_one(task.ew1_idx, task.ew1_rows, task.ew1_cols, task.exp_dim)?;
+    let j2 = make_one(task.ew2_idx, task.ew2_rows, task.ew2_cols, task.lat_dim)?;
+    Ok((j1, j2))
+}
+
+impl AsyncPromoter {
+    fn new(
+        model: &Arc<CmfModel>,
+        hfx0: &Arc<HFuncs>,
+        remotes: &[RemoteNc],
+        stage_bytes: usize,
+    ) -> Res<Self> {
+        let c0 = super::super::ctx().ok_or("async promoter primary ctx missing")?;
+        let n_cards = 1 + remotes.len();
+        let ready = Arc::new(Mutex::new(Vec::<ReadyPromo>::new()));
+        let mut txs = Vec::with_capacity(n_cards);
+        let mut inflight = Vec::with_capacity(n_cards);
+        let mut handles = Vec::with_capacity(n_cards);
+
+        for card in 0..n_cards {
+            let (card_ctx, card_hfx) = if card == 0 {
+                (c0, hfx0.clone())
+            } else {
+                let rm = &remotes[card - 1];
+                (rm.c, rm.hfx.clone())
+            };
+            let (tx, rx) = std::sync::mpsc::channel::<PromoTask>();
+            let inf = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let inf_w = inf.clone();
+            let ready_w = ready.clone();
+            let model_w = model.clone();
+            let h = std::thread::Builder::new()
+                .name(format!("nc-promo-{card}"))
+                .spawn(move || {
+                    let _guard = super::super::CardGuard::enter(card_ctx);
+                    let Ok(promo_stream) =
+                        cu::stream::create(cu::stream::StreamKind::NonBlocking)
+                    else {
+                        while rx.recv().is_ok() {
+                            inf_w.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        return;
+                    };
+                    let Ok(promo_stage) = Buf::direct(stage_bytes) else {
+                        unsafe {
+                            let _ = cu::stream::destroy(promo_stream);
+                        }
+                        while rx.recv().is_ok() {
+                            inf_w.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        return;
+                    };
+                    while let Ok(task) = rx.recv() {
+                        let res = repack_q4tp_on_stream(
+                            card_ctx,
+                            &card_hfx,
+                            promo_stream,
+                            promo_stage.ptr,
+                            promo_stage.bytes,
+                            &model_w,
+                            &task,
+                        );
+                        let rp = match res {
+                            Ok((j1, j2)) => ReadyPromo {
+                                ok: true,
+                                li: task.li,
+                                card: task.card,
+                                slot_idx: task.slot_idx,
+                                new_e: task.new_e,
+                                j1,
+                                j2,
+                            },
+                            Err(_) => ReadyPromo {
+                                ok: false,
+                                li: task.li,
+                                card: task.card,
+                                slot_idx: task.slot_idx,
+                                new_e: task.new_e,
+                                j1: job_zero(),
+                                j2: job_zero(),
+                            },
+                        };
+                        ready_w.lock().unwrap().push(rp);
+                        inf_w.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    drop(promo_stage);
+                    unsafe {
+                        let _ = cu::stream::destroy(promo_stream);
+                    }
+                })
+                .map_err(|e| format!("spawn promo worker {card}: {e}"))?;
+            txs.push(tx);
+            inflight.push(inf);
+            handles.push(h);
+        }
+        Ok(Self {
+            tx: txs,
+            inflight,
+            ready,
+            handles,
+        })
+    }
+
+    fn can_accept(&self, card: usize, max_inflight: usize) -> bool {
+        card < self.inflight.len()
+            && self.inflight[card].load(Ordering::Relaxed) < max_inflight
+    }
+
+    fn enqueue(&self, task: PromoTask) -> bool {
+        let card = task.card;
+        if card >= self.tx.len() {
+            return false;
+        }
+        self.inflight[card].fetch_add(1, Ordering::Relaxed);
+        if self.tx[card].send(task).is_err() {
+            self.inflight[card].fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+}
+
+fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
+    let Some(promoter) = &d.promoter else {
+        return Ok(());
+    };
+    let mut ready = {
+        let mut q = promoter.ready.lock().unwrap();
+        if q.is_empty() {
+            return Ok(());
+        }
+        std::mem::take(&mut *q)
+    };
+    ready.sort_unstable_by_key(|r| (r.card, r.li));
+    let hj = std::mem::size_of::<HyJob>();
+    let mut cur_card = usize::MAX;
+    let mut _guard: Option<super::super::CardGuard> = None;
+    for rp in ready {
+        if rp.card != cur_card {
+            drop(_guard.take());
+            if rp.card == 0 {
+                c.current()?;
+            } else if rp.card - 1 < d.remotes.len() {
+                _guard = Some(super::super::CardGuard::enter(d.remotes[rp.card - 1].c));
+            }
+            cur_card = rp.card;
+        }
+        let Some(layer) = d.layers.get(rp.li) else {
+            continue;
+        };
+        let FfnD::Moe(m) = &layer.ffn else {
+            continue;
+        };
+        let Some(cache_mtx) = &m.cache else {
+            continue;
+        };
+        if rp.ok {
+            let (w1p, w2p) = if rp.card == 0 {
+                (m.w1_tab.ptr, m.w2_tab.ptr)
+            } else if let Some(rl) = d.remotes.get(rp.card - 1).and_then(|rm| rm.layers[rp.li].as_ref()) {
+                (rl.w1_tab.ptr, rl.w2_tab.ptr)
+            } else {
+                continue;
+            };
+            unsafe {
+                htod(w1p + (rp.new_e * hj) as u64, &[rp.j1])?;
+                htod(w2p + (rp.new_e * hj) as u64, &[rp.j2])?;
+            }
+        }
+        let mut cache = cache_mtx.lock().unwrap();
+        if rp.slot_idx < cache.slots.len() {
+            cache.slots[rp.slot_idx].promoting = false;
+        }
+        if rp.new_e < cache.inflight_exps.len() {
+            cache.inflight_exps[rp.new_e] = false;
+        }
+        if rp.ok {
+            let new_home = if rp.card == 0 {
+                ExpHome::PrimaryVram
+            } else {
+                ExpHome::Peer(rp.card - 1)
+            };
+            cache.slots[rp.slot_idx].resident = Some(rp.new_e);
+            cache.slots[rp.slot_idx].last_used = cache.tick;
+            cache.homes[rp.new_e] = new_home;
+            cache.exp_to_slot[rp.new_e] = Some(rp.slot_idx);
+            cache.promotions += 1;
+            if prof() {
+                CACHE_PROMOS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            if rp.slot_idx < cache.slots.len() {
+                cache.slots[rp.slot_idx].resident = None;
+            }
+            cache.free_count += 1;
+        }
+    }
+    drop(_guard);
+    c.current()?;
+    Ok(())
+}
+
 /// Update decode LRU timestamps and promote missing hot experts into VRAM cache slots.
 #[allow(clippy::too_many_arguments)]
 fn update_cache_decode(
@@ -3069,7 +4003,7 @@ fn update_cache_decode(
         } else {
             cache.misses += 1;
             misses_tok += 1;
-            if !misses.contains(&e) {
+            if !misses.contains(&e) && !cache.inflight_exps[e] {
                 misses.push(e);
             }
         }
@@ -3083,8 +4017,143 @@ fn update_cache_decode(
     }
 
     misses.sort_unstable_by(|&a, &b| cache.hit_count[b].cmp(&cache.hit_count[a]));
-    let admit = cache_admit_hits();
     let nslots = cache.slots.len();
+    if let Some(promoter) = &d.promoter {
+        let q4_only = misses.iter().all(|&e| {
+            let [ew1, ew2] = &m_cpu.experts[e];
+            ew1.model_dtype() == Some(cortiq_core::TensorDtype::Q4TiledP)
+                && ew2.model_dtype() == Some(cortiq_core::TensorDtype::Q4TiledP)
+                && ew1.model_idx().is_some()
+                && ew2.model_idx().is_some()
+        });
+        if q4_only {
+            let slot_bytes = cache.slot_bytes;
+            let mut queued = 0usize;
+            for new_e in misses {
+                if cache.free_count > 0 {
+                    if queued >= 4 {
+                        break;
+                    }
+                    let mut found = None;
+                    for step in 0..nslots {
+                        let sidx = (cache.next_rr + step) % nslots;
+                        let s = &cache.slots[sidx];
+                        if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, 32) {
+                            cache.next_rr = (sidx + 1) % nslots;
+                            found = Some(sidx);
+                            break;
+                        }
+                    }
+                    if let Some(sidx) = found {
+                        let card = cache.slots[sidx].card;
+                        let base_ptr = cache.slots[sidx].base_ptr;
+                        let [ew1, ew2] = &m_cpu.experts[new_e];
+                        let task = PromoTask {
+                            li,
+                            slot_idx: sidx,
+                            new_e,
+                            card,
+                            base_ptr,
+                            slot_bytes,
+                            ew1_idx: ew1.model_idx().unwrap(),
+                            ew1_rows: ew1.rows(),
+                            ew1_cols: ew1.cols(),
+                            ew2_idx: ew2.model_idx().unwrap(),
+                            ew2_rows: ew2.rows(),
+                            ew2_cols: ew2.cols(),
+                            exp_dim: cfg.exp_hidden_dim,
+                            lat_dim: cfg.latent_dim,
+                        };
+                        cache.free_count -= 1;
+                        cache.slots[sidx].promoting = true;
+                        cache.inflight_exps[new_e] = true;
+                        if !promoter.enqueue(task) {
+                            cache.free_count += 1;
+                            cache.slots[sidx].promoting = false;
+                            cache.inflight_exps[new_e] = false;
+                        } else {
+                            queued += 1;
+                        }
+                    }
+                } else {
+                    if queued >= 1 || cache.hit_count[new_e] < 2 {
+                        break;
+                    }
+                    let victim = cache
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| {
+                            !s.promoting
+                                && s.last_used + 2 <= tick
+                                && promoter.can_accept(s.card, 32)
+                                && s.resident
+                                    .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
+                        })
+                        .min_by_key(|(_, s)| s.last_used)
+                        .map(|(i, _)| i);
+                    if let Some(sidx) = victim {
+                        let prev = cache.slots[sidx].resident.unwrap();
+                        let card = cache.slots[sidx].card;
+                        let base_ptr = cache.slots[sidx].base_ptr;
+                        let hj = std::mem::size_of::<HyJob>();
+                        {
+                            let _guard = if card > 0 {
+                                Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
+                            } else {
+                                None
+                            };
+                            let stream = if card == 0 { c.stream } else { d.remotes[card - 1].c.stream };
+                            let (w1p, w2p) = if card == 0 {
+                                (m.w1_tab.ptr, m.w2_tab.ptr)
+                            } else {
+                                let rl = d.remotes[card - 1].layers[li].as_ref().unwrap();
+                                (rl.w1_tab.ptr, rl.w2_tab.ptr)
+                            };
+                            unsafe {
+                                cu::memset_d8_async(w1p + (prev * hj) as u64, 0, hj, stream)
+                                    .map_err(derr)?;
+                                cu::memset_d8_async(w2p + (prev * hj) as u64, 0, hj, stream)
+                                    .map_err(derr)?;
+                            }
+                        }
+                        cache.homes[prev] = ExpHome::CpuPool;
+                        cache.exp_to_slot[prev] = None;
+                        cache.hit_count[prev] /= 2;
+                        cache.slots[sidx].resident = None;
+                        cache.slots[sidx].promoting = true;
+                        cache.inflight_exps[new_e] = true;
+                        let [ew1, ew2] = &m_cpu.experts[new_e];
+                        let task = PromoTask {
+                            li,
+                            slot_idx: sidx,
+                            new_e,
+                            card,
+                            base_ptr,
+                            slot_bytes,
+                            ew1_idx: ew1.model_idx().unwrap(),
+                            ew1_rows: ew1.rows(),
+                            ew1_cols: ew1.cols(),
+                            ew2_idx: ew2.model_idx().unwrap(),
+                            ew2_rows: ew2.rows(),
+                            ew2_cols: ew2.cols(),
+                            exp_dim: cfg.exp_hidden_dim,
+                            lat_dim: cfg.latent_dim,
+                        };
+                        if !promoter.enqueue(task) {
+                            cache.free_count += 1;
+                            cache.slots[sidx].promoting = false;
+                            cache.inflight_exps[new_e] = false;
+                        }
+                    }
+                    break;
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let admit = cache_admit_hits();
     let mut avail_free = cache.free_count;
     let mut jobs: Vec<(usize, usize)> = Vec::new();
     for new_e in misses {
@@ -3095,7 +4164,9 @@ fn update_cache_decode(
             let mut found = None;
             for step in 0..nslots {
                 let sidx = (cache.next_rr + step) % nslots;
-                if cache.slots[sidx].resident.is_none()
+                let s = &cache.slots[sidx];
+                if s.resident.is_none()
+                    && !s.promoting
                     && !jobs.iter().any(|&(s, _)| s == sidx)
                 {
                     cache.next_rr = (sidx + 1) % nslots;
@@ -3116,8 +4187,9 @@ fn update_cache_decode(
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| {
-                    s.resident
-                        .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
+                    !s.promoting
+                        && s.resident
+                            .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
                 })
                 .min_by_key(|(_, s)| s.last_used)
                 .map(|(i, _)| i);
@@ -3158,19 +4230,83 @@ fn update_cache_prefill(
     }
     freq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     let nslots = cache.slots.len();
+    if let Some(promoter) = &d.promoter {
+        let max_promos = cache.free_count.min(64);
+        let slot_bytes = cache.slot_bytes;
+        let mut queued = 0usize;
+        for (e, _) in freq {
+            if queued >= max_promos || cache.free_count == 0 {
+                break;
+            }
+            if e >= cache.homes.len() || cache.exp_to_slot[e].is_some() || cache.inflight_exps[e] {
+                continue;
+            }
+            let [ew1, ew2] = &m_cpu.experts[e];
+            if ew1.model_dtype() != Some(cortiq_core::TensorDtype::Q4TiledP)
+                || ew2.model_dtype() != Some(cortiq_core::TensorDtype::Q4TiledP)
+                || ew1.model_idx().is_none()
+                || ew2.model_idx().is_none()
+            {
+                continue;
+            }
+            let mut found = None;
+            for step in 0..nslots {
+                let sidx = (cache.next_rr + step) % nslots;
+                let s = &cache.slots[sidx];
+                if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, 128) {
+                    cache.next_rr = (sidx + 1) % nslots;
+                    found = Some(sidx);
+                    break;
+                }
+            }
+            if let Some(sidx) = found {
+                let card = cache.slots[sidx].card;
+                let base_ptr = cache.slots[sidx].base_ptr;
+                let task = PromoTask {
+                    li,
+                    slot_idx: sidx,
+                    new_e: e,
+                    card,
+                    base_ptr,
+                    slot_bytes,
+                    ew1_idx: ew1.model_idx().unwrap(),
+                    ew1_rows: ew1.rows(),
+                    ew1_cols: ew1.cols(),
+                    ew2_idx: ew2.model_idx().unwrap(),
+                    ew2_rows: ew2.rows(),
+                    ew2_cols: ew2.cols(),
+                    exp_dim: cfg.exp_hidden_dim,
+                    lat_dim: cfg.latent_dim,
+                };
+                cache.free_count -= 1;
+                cache.slots[sidx].promoting = true;
+                cache.inflight_exps[e] = true;
+                if !promoter.enqueue(task) {
+                    cache.free_count += 1;
+                    cache.slots[sidx].promoting = false;
+                    cache.inflight_exps[e] = false;
+                } else {
+                    queued += 1;
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let max_promos = cache.free_count.min(48);
     let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(max_promos);
     for (e, cnt) in freq {
         if jobs.len() >= max_promos || cnt < 2 {
             break;
         }
-        if e >= cache.homes.len() || cache.exp_to_slot[e].is_some() {
+        if e >= cache.homes.len() || cache.exp_to_slot[e].is_some() || cache.inflight_exps[e] {
             continue;
         }
         let mut found = None;
         for step in 0..nslots {
             let sidx = (cache.next_rr + step) % nslots;
-            if cache.slots[sidx].resident.is_none() && !jobs.iter().any(|&(s, _)| s == sidx) {
+            let s = &cache.slots[sidx];
+            if s.resident.is_none() && !s.promoting && !jobs.iter().any(|&(s, _)| s == sidx) {
                 cache.next_rr = (sidx + 1) % nslots;
                 found = Some(sidx);
                 break;
@@ -3294,12 +4430,9 @@ unsafe fn run_step(
                 let o_dim = cfg.gdp_v_heads * cfg.gdp_v_hd;
                 unsafe {
                     if let Some(b) = big {
-                        wmul(c, hfx, b, &g.mats[0], b.x16.ptr, d.q_f.ptr, n)?;
-                        wmul(c, hfx, b, &g.mats[1], b.x16.ptr, d.k_f.ptr, n)?;
-                        wmul(c, hfx, b, &g.mats[2], b.x16.ptr, d.v_f.ptr, n)?;
-                        wmul(c, hfx, b, &g.mats[3], b.x16.ptr, d.gate_f.ptr, n)?;
+                        g.proj.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.x16.ptr, dim, n)?;
                     } else {
-                        g.proj.run(c, hfx, &x_planes, dim, n)?;
+                        g.proj.run(c, hfx, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
                     }
                     let (vh_i, bnh_i) = (
                         cfg.gdp_v_heads as i32,
@@ -3399,7 +4532,7 @@ unsafe fn run_step(
                         ),
                     )?;
                     if let Some(b) = big {
-                        wmul(c, hfx, b, &g.mats[4], b.m16.ptr, d.mix_out.ptr, n)?;
+                        g.wo.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.m16.ptr, o_dim, n)?;
                     } else {
                         let o_pl = Planes {
                             p0: d.gdp_op[0].ptr,
@@ -3407,7 +4540,7 @@ unsafe fn run_step(
                             p2: d.gdp_op[1].ptr,
                             stride: o_dim,
                         };
-                        g.wo.run(c, hfx, &o_pl, o_dim, n)?;
+                        g.wo.run(c, hfx, &d.remotes, d.ev_tp, &o_pl, o_dim, n)?;
                     }
                 }
                 st(c, 2, is_big, &mut tp)?;
@@ -3417,11 +4550,9 @@ unsafe fn run_step(
                 let mqa_kv_dim = cfg.mqa_kv_heads * cfg.mqa_hd;
                 unsafe {
                     if let Some(b) = big {
-                        wmul(c, hfx, b, &ds.mats[0], b.x16.ptr, d.mq_f.ptr, n)?;
-                        wmul(c, hfx, b, &ds.mats[1], b.x16.ptr, d.mk_f.ptr, n)?;
-                        wmul(c, hfx, b, &ds.mats[2], b.x16.ptr, d.mv_f.ptr, n)?;
+                        ds.qkv.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.x16.ptr, dim, n)?;
                     } else {
-                        ds.qkv.run(c, hfx, &x_planes, dim, n)?;
+                        ds.qkv.run(c, hfx, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
                     }
                 }
                 st(c, 3, is_big, &mut tp)?;
@@ -3600,7 +4731,7 @@ unsafe fn run_step(
                     )?;
 
                     if let Some(b) = big {
-                        wmul(c, hfx, b, &ds.mats[3], b.m16.ptr, d.mix_out.ptr, n)?;
+                        ds.wo.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.m16.ptr, mqa_q_dim, n)?;
                     } else {
                         let o_pl = Planes {
                             p0: d.dsa_op[0].ptr,
@@ -3608,7 +4739,7 @@ unsafe fn run_step(
                             p2: d.dsa_op[1].ptr,
                             stride: mqa_q_dim,
                         };
-                        ds.wo.run(c, hfx, &o_pl, mqa_q_dim, n)?;
+                        ds.wo.run(c, hfx, &d.remotes, d.ev_tp, &o_pl, mqa_q_dim, n)?;
                     }
                 }
                 st(c, 4, is_big, &mut tp)?;
@@ -3663,11 +4794,11 @@ unsafe fn run_step(
 
             match (&l.ffn, &l_cpu.ffn) {
                 (FfnD::None, _) => {}
-                (FfnD::Dense { w1, w2, mats }, _) => {
+                (FfnD::Dense { w1, w2 }, _) => {
                     let inter = cfg.hidden_dim;
                     unsafe {
                         if let Some(b) = big {
-                            wmul(c, hfx, b, &mats[0], b.x16.ptr, d.dh.ptr, n)?;
+                            w1.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.x16.ptr, dim, n)?;
                             let tot = (n * inter) as u64;
                             c.launch(
                                 f.clamped_relu2,
@@ -3676,9 +4807,9 @@ unsafe fn run_step(
                                 0,
                                 kargs!(d.dh.ptr, cfg.clamp_scale, nul, nul, nul, b.m16.ptr, tot),
                             )?;
-                            wmul(c, hfx, b, &mats[1], b.m16.ptr, d.ffn_out.ptr, n)?;
+                            w2.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.m16.ptr, inter, n)?;
                         } else {
-                            w1.run(c, hfx, &x_planes, dim, n)?;
+                            w1.run(c, hfx, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
                             let tot = (n * inter) as u64;
                             let (p0, p1) = (d.dh_p[0].ptr, d.dh_p[1].ptr);
                             c.launch(
@@ -3689,7 +4820,7 @@ unsafe fn run_step(
                                 kargs!(d.dh.ptr, cfg.clamp_scale, nul, p0, p1, nul, tot),
                             )?;
                             let h_pl = Planes { p0, p1, p2: p1, stride: inter };
-                            w2.run(c, hfx, &h_pl, inter, n)?;
+                            w2.run(c, hfx, &d.remotes, d.ev_tp, &h_pl, inter, n)?;
                         }
                     }
                     st(c, 8, is_big, &mut tp)?;
@@ -4483,7 +5614,7 @@ unsafe fn run_step(
                 p2: d.fin_p[1].ptr,
                 stride: dim,
             };
-            d.head.run(c, hfx, &f_pl, dim, 1)?;
+            d.head.run(c, hfx, &d.remotes, d.ev_tp, &f_pl, dim, 1)?;
         }
         st(c, 9, is_big, &mut tp)?;
     }
@@ -4548,6 +5679,9 @@ fn forward_(
         } else {
             cur_pos + n
         };
+        if d.promoter.is_some() {
+            drain_ready_promos(c, d)?;
+        }
         if can_graph {
             let key = (n, want_last as usize, dsa_grid);
             if !d.graphs.contains_key(&key) {
