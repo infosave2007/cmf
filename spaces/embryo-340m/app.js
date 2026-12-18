@@ -2,12 +2,10 @@
 const ASSETS = "https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/assets/";
 const DEMO = "https://huggingface.co/spaces/infosave/embryo-340m/resolve/main/assets/embryo_o1_demo_";
 
-// The first file: cortiq 0.9.51, 18.12. The others: tools f16 cortiq 0.9.39, alpha files 0.9.27. Columns: file, size, M4 GPU decode, M4 CPU decode, perplexity on one text.
+// Columns: file, size, M4 GPU decode, M4 CPU decode, perplexity on one text. 18.12, cortiq 0.9.51 (Q8) and 0.9.52 (F16).
 const FILES = [
   ["embryo-340m-alpha-tools-q8_2f.cmf", "675 MB", "342", "225", "22.95"],
-  ["embryo-340m-alpha-tools-f16.cmf", "1,322 MB", "245", "174", "22.89"],
-  ["embryo-340m-alpha-f16.cmf", "685 MB", "234", "137", "22.89"],
-  ["embryo-340m-alpha-q8_2f.cmf", "348 MB", "324", "192", "22.95"],
+  ["embryo-340m-alpha-tools-f16.cmf", "1,325 MB", "199", "177", "22.89"],
 ];
 const QUALITY = [
   ["IFEval, prompt strict", "7.95", "26.99"],
@@ -47,7 +45,7 @@ const T = {
     capTools: "The engine computes, the model decides: exact numbers come from calc and table, commands from reference cards.",
     capArch: "One token through the network: 12 gated-delta mixers, 4 bounded anchors, one of 4 experts chosen by resonance in every layer.",
     mSpeed: "Files and speed", mFile: "File", mSize: "Size", mGpu: "M4 GPU, tok/s", mCpu: "M4 CPU, tok/s", mQual: "Perplexity",
-    mSpeedNote: "Decode on a short prompt, MacBook Air 15″ (Apple M4, 24 GB, fanless); GPU with CMF_EMBRYO_RESIDENT=1, CPU with CMF_GPU=0. The first file has everything: the core, function calls, cards and table memory; cortiq 0.9.51. It is the file this Space runs, and the quality numbers below are measured on it. The f16 file (0.9.39) is the same model at full precision, the alpha files (0.9.27) are the core alone; they have no table memory. Perplexity: the same 4,096 tokens of English text for every file.",
+    mSpeedNote: "cortiq serve, 80 tokens, median of 15 requests, MacBook Air 15″ (Apple M4, 24 GB, fanless); GPU with CMF_EMBRYO_RESIDENT=1, CPU with CMF_GPU=0. Take the first file to use the model: this Space runs it, and the quality numbers below are measured on it. F16 is the same model with the same abilities at full precision, for conversion and research; it solves tasks no better. Perplexity: the same 4,096 tokens of English text for both files.",
     mQuality: "Quality, greedy decoding", mCheck: "Check", mBase: "Base", mAlpha: "Alpha",
     mQualityNote: "Base: the same network after 37.5 B tokens of pre-training. Alpha: + 0.56 B tokens of continued pre-training with more Russian text, full-model instruction and tool training and one round of reinforcement on its own verified answers. Part of the IFEval gain comes from training dialogues of the same instruction types. GPQA and MMLU-Pro stay at chance level: knowledge is not the strength of a 340M model.",
     mVs: "Next to SmolLM2-360M-Instruct",
@@ -121,7 +119,7 @@ const T = {
     capTools: "Считает движок, решает модель: точные числа дают calc и table, команды — справочные карточки.",
     capArch: "Один токен через сеть: 12 миксеров с дельта-правилом, 4 ограниченных якоря, в каждом слое один из 4 экспертов выбран резонансом.",
     mSpeed: "Файлы и скорость", mFile: "Файл", mSize: "Размер", mGpu: "GPU M4, ток/с", mCpu: "CPU M4, ток/с", mQual: "Перплексия",
-    mSpeedNote: "Декод на коротком промпте, MacBook Air 15″ (Apple M4, 24 ГБ, без вентилятора); GPU с CMF_EMBRYO_RESIDENT=1, CPU с CMF_GPU=0. В первом файле есть всё: ядро, вызовы функций, карточки и память таблиц; cortiq 0.9.51. На нём работает этот Space, и числа качества ниже измерены на нём. Файл f16 (0.9.39) это та же модель в полной точности, файлы alpha (0.9.27) содержат только ядро; памяти таблиц в них нет. Перплексия: одни и те же 4096 токенов английского текста для всех файлов.",
+    mSpeedNote: "cortiq serve, 80 токенов, медиана 15 запросов, MacBook Air 15″ (Apple M4, 24 ГБ, без вентилятора); GPU с CMF_EMBRYO_RESIDENT=1, CPU с CMF_GPU=0. Чтобы пользоваться моделью, берите первый файл: на нём работает этот Space и измерены числа качества ниже. F16 это та же модель с теми же умениями в полной точности, для конвертации и исследований; задачи она решает не лучше. Перплексия: одни и те же 4096 токенов английского текста для обоих файлов.",
     mQuality: "Качество, жадное декодирование", mCheck: "Проверка", mBase: "База", mAlpha: "Альфа",
     mQualityNote: "База — та же сеть после 37,5 млрд токенов предобучения. Альфа — плюс 0,56 млрд токенов дообучения с бо́льшим количеством русского текста, полное обучение инструкциям и инструментам и один раунд подкрепления на собственных проверенных ответах. Часть прироста IFEval дают обучающие диалоги тех же типов инструкций. GPQA и MMLU-Pro остаются на уровне случайного выбора: знания — не сильная сторона модели на 340M.",
     mVs: "Рядом со SmolLM2-360M-Instruct",
@@ -195,7 +193,7 @@ const T = {
     capTools: "引擎负责计算，模型负责决策：精确数字来自 calc 和 table，命令来自参考卡片。",
     capArch: "一个 token 穿过网络：12 个门控 delta 混合层、4 个有界锚点层，每层由共振从 4 个专家中选一个。",
     mSpeed: "文件与速度", mFile: "文件", mSize: "大小", mGpu: "M4 GPU，tok/s", mCpu: "M4 CPU，tok/s", mQual: "困惑度",
-    mSpeedNote: "短提示下的解码速度，MacBook Air 15″（Apple M4，24 GB，无风扇）；GPU 使用 CMF_EMBRYO_RESIDENT=1，CPU 使用 CMF_GPU=0。第一个文件包含全部功能：核心、函数调用、卡片和表格记忆；cortiq 0.9.51。本 Space 运行的就是它，下面的质量数字也在它上面测得。f16 文件（0.9.39）是同一模型的全精度版本，alpha 文件（0.9.27）只有核心；它们没有表格记忆。困惑度：所有文件使用相同的 4096 个英文 token。",
+    mSpeedNote: "cortiq serve，80 个 token，15 次请求的中位数，MacBook Air 15″（Apple M4，24 GB，无风扇）；GPU 使用 CMF_EMBRYO_RESIDENT=1，CPU 使用 CMF_GPU=0。使用模型请选第一个文件：本 Space 运行的就是它，下面的质量数字也在它上面测得。F16 是同一模型的全精度版本，功能相同，用于格式转换和研究，完成任务的能力并不更强。困惑度：两个文件使用相同的 4096 个英文 token。",
     mQuality: "质量，贪心解码", mCheck: "检查", mBase: "基座", mAlpha: "Alpha",
     mQualityNote: "基座：同一网络在 375 亿 token 预训练之后。Alpha：再加上 5.6 亿 token 的继续预训练（更多俄文文本）、全模型指令与工具训练，以及在自身已验证答案上的一轮强化。IFEval 的部分提升来自同类指令的训练对话。GPQA 和 MMLU-Pro 仍处于随机水平：知识不是 340M 模型的强项。",
     mVs: "与 SmolLM2-360M-Instruct 对比",

@@ -1,0 +1,43 @@
+name: Badges
+
+# The badge "model downloads" in the README and in the model cards: the
+# downloads of all models of the project on Hugging Face, added up once a day.
+# shields.io reads one number but cannot add several, so the sum stands in a
+# small JSON file on the branch `badges`: one commit, replaced every time.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: badges
+
+jobs:
+  downloads:
+    if: github.repository == 'infosave2007/cmf'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add up the downloads
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 5 --retry-all-errors \
+            'https://huggingface.co/api/models?author=infosave&limit=1000&expand=downloadsAllTime' |
+            jq -e '
+              map(.downloadsAllTime) | if length < 1 or any(type != "number") then error("no numbers") else add end
+              | if . >= 1000000 then "\(. / 100000 | floor / 10)M" elif . >= 1000 then "\(. / 1000 | floor)k" else tostring end
+              | {schemaVersion: 1, label: "model downloads", message: ., color: "ff9d00", namedLogo: "huggingface"}
+            ' > model-downloads.json
+          cat model-downloads.json
+      - name: Replace the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q -b badges
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add model-downloads.json
+          git commit -qm 'Downloads of the models'
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" badges

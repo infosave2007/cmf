@@ -7,15 +7,17 @@ format. The public
 [alpha file](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf)
 carries it: the Tools Q8 weights, 22 reference cards, a sample tool schema, the
 agent prompt, live checks and the table memory with a ready `demo` project.
-`embryo-340m-one-q8_2f.cmf` is the same file under its earlier name. No
-model-side script, extraction, remote feature server or sidecar is needed. Use
-Cortiq 0.9.51 or newer; older readers can still use the weights but won't see
-the new commands. No key in a CMF grants permission to execute host code.
+[embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf)
+is the same at full precision, for conversion and research. No model-side
+script, extraction, remote feature server or sidecar is needed. Use Cortiq
+0.9.52 or newer (0.9.51 runs the Q8 file); older readers can still use the
+weights but won't see the new commands. No key in a CMF grants permission to
+execute host code.
 
 ## Use
 
 ```sh
-cargo install cortiq-cli --version 0.9.51 --features gpu
+cargo install cortiq-cli --version 0.9.53 --features gpu
 curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
 shasum -a 256 ONE.cmf
 CMF_GPU=0 cortiq selftest ONE.cmf
@@ -23,7 +25,8 @@ cortiq run ONE.cmf -p 'Embryo guide'
 cortiq run ONE.cmf
 ```
 
-Expected SHA-256: `f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538`.
+Expected SHA-256: `f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538`
+(F16: `baf4abdffb3b314037029cc3b3e33739621279873a78583fa43c27c046eb92cb`).
 Check this before opening. The diagnostic checks integrity, not authenticity.
 Use trusted files only. The CLI chat keeps the last seven complete pairs
 within the context budget, not unfinished replies or proposed tool calls.
@@ -140,12 +143,15 @@ description at `provenance.cortiq_portable_v1.memory` and optionally
 a fixed reference set at `.roles` (base64). This experimental extension
 is not a router class, a new skill record or a claim of standard CMF
 support. No changes to the directory, payloads, genome, φ or Tools gate.
-The header holds the tokenizer too, about 5 MB on this model; a further lesson
+The header holds the tokenizer too, about 6 MB on this model; a further lesson
 adds a few hundred bytes. The R96 replay verifies
 four asset digests and all 240 decisions. It scores **64/80** with known
 topic and stored features, not free text. It is kept as a fixed diagnostic; live
 questions are read by the table memory. No R97 research agent or automatic long-term learning is included.
-The three live checks are smoke tests, not a held-out benchmark.
+The three live checks are smoke tests, not a held-out benchmark. In the F16
+file the first one names the two logs in the other order: in the Q8 file's
+order F16 writes `bug.log` for `boot.log`. Of 24 random questions of this
+kind both files answer 24.
 
 ## Performance check · 2026-12-18
 
@@ -171,6 +177,18 @@ The server columns come from `timings` (decode excludes the first token).
 Client timings include streaming and buffering; first visible text is not
 the first internal or reasoning token. The router may share work with
 prefill. No card hits included. See [sample data](one-speed.json).
+
+The F16 file, Cortiq 0.9.52, same probe:
+
+| Hardware | Backend | Decode tok/s | Server to first token, ms | First visible text, ms | Complete stream, ms |
+|---|---|---:|---:|---:|---:|
+| RTX 3060 12 GB | CUDA | 638 | 9.4 | 60 | 138 |
+| Apple M4 | CPU default | 177 | 37.7 | 231 | 511 |
+| Apple M4 | Metal | 199 | 46.8 | 220 | 473 |
+
+From 0.9.52 a server keeps one copy of the weights per card. After a chat and a
+tool request it takes 1,232 MiB of the RTX 3060 with Q8 (0.9.51: 2,578) and
+1,874 MiB with F16 (4,500); the whole process on the M4 takes 1.3 and 1.9 GB.
 
 A table question (`/field demo`, topic found by the model) takes 88 ms on the
 i9, the median of 116 questions.

@@ -1,21 +1,22 @@
 //! Data-only portable cards in a CMF header. No code, paths, regex or implicit
 //! side effects. Exact matches only: no guessing from substrings or history.
 use anyhow::{Context, Result, ensure};
-use cortiq_core::{CmfHeader, CmfModel};
+use cortiq_core::{CmfError, CmfHeader, CmfModel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Mutex,
 };
 
 pub const KEY: &str = "cortiq_portable_v1";
 
 /// The memory of a file as it is stored, when it has one.
 pub fn bundle(model: &CmfModel) -> Option<&Value> {
-    model.header.provenance.as_ref()?.get(KEY)
+    held(&model.header)
 }
 
 /// Put a memory into the file at `path`, in place. The tensors do not move: the
@@ -24,22 +25,85 @@ pub fn bundle(model: &CmfModel) -> Option<&Value> {
 /// the file open goes on working, except on Windows, where a mapped file cannot
 /// be shortened: store into a copy there.
 pub fn store(path: &Path, next: &Value) -> Result<()> {
-    let old = bundle(&CmfModel::open(path)?)
-        .is_some()
-        .then(|| header_at(path))
-        .transpose()?;
-    CmfModel::update_header_append(path, |h| {
+    write(path, next, |_| true)
+}
+
+/// [`store`] for a host that read the file earlier: only into the file that
+/// still holds the memory `old` and the weights `trunk`. The file is compared
+/// and written under one lock, so of two hosts that save at the same time the
+/// second is refused and no edit is lost. Between processes the lock is
+/// `flock`; on Windows only the hosts of one process wait for each other.
+pub(crate) fn replace(path: &Path, trunk: Option<&str>, old: &Value, next: &Value) -> Result<()> {
+    write(path, next, |h| {
+        held(h) == Some(old) && h.genome.as_ref().map(|g| g.trunk_hash.as_str()) == trunk
+    })
+}
+
+fn held(header: &CmfHeader) -> Option<&Value> {
+    header.provenance.as_ref()?.get(KEY)
+}
+
+fn write(path: &Path, next: &Value, expected: impl FnOnce(&CmfHeader) -> bool) -> Result<()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = OldHeader::read(path)?;
+    let mut changed = false;
+    let written = CmfModel::try_update_header_append(path, |h| {
+        changed = !expected(h);
+        if changed {
+            return Err(CmfError::Parse(CHANGED.into()));
+        }
         h.provenance.get_or_insert_with(|| json!({}))[KEY] = next.clone();
-    })?;
-    one_header(path)?;
-    if let Some(old) = old {
-        blank_old_header(path, old)?;
+        Ok(())
+    });
+    ensure!(!changed, CHANGED);
+    written?;
+    // The memory is in the file from here on, read back by the append itself.
+    one_header(path)
+        .and_then(|()| before.blank(path))
+        .context("the memory is saved, but an earlier copy of it stays in the file")
+}
+
+const CHANGED: &str = "the file has changed since it was opened";
+
+/// The header an edit replaces, when it held a memory. In front of the tensors
+/// [`one_header`] does not cut it off, and what the edit removed would stay
+/// readable there.
+struct OldHeader {
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+impl OldHeader {
+    fn read(path: &Path) -> Result<Self> {
+        let model = CmfModel::open(path)?;
+        let (at, len) = header_at(path)?;
+        let mut bytes = Vec::new();
+        if bundle(&model).is_some() {
+            let mut file = File::open(path)?;
+            file.seek(SeekFrom::Start(at))?;
+            file.take(len).read_to_end(&mut bytes)?;
+        }
+        Ok(Self { at, bytes })
     }
-    ensure!(
-        bundle(&CmfModel::open(path)?) == Some(next),
-        "memory readback failed"
-    );
-    Ok(())
+
+    /// Only the very bytes that were read, and only where no header is now.
+    fn blank(&self, path: &Path) -> Result<()> {
+        if self.bytes.is_empty() || self.at >= header_at(path)?.0 {
+            return Ok(());
+        }
+        let mut file = File::options().read(true).write(true).open(path)?;
+        let mut now = vec![0; self.bytes.len()];
+        file.seek(SeekFrom::Start(self.at))?;
+        file.read_exact(&mut now)?;
+        if now == self.bytes {
+            now.fill(b' ');
+            file.seek(SeekFrom::Start(self.at))?;
+            file.write_all(&now)?;
+            file.sync_all()?;
+        }
+        Ok(())
+    }
 }
 
 /// Where the current header stands: offset and length.
@@ -48,18 +112,6 @@ fn header_at(path: &Path) -> Result<(u64, u64)> {
     File::open(path)?.read_exact(&mut envelope)?;
     let word = |at: usize| u64::from_le_bytes(envelope[at..at + 8].try_into().unwrap());
     Ok((word(0x10), word(0x18)))
-}
-
-/// A header in front of the tensors is not cut off by [`one_header`]. Blank it
-/// when it held a memory, or what an edit removed would stay readable there.
-fn blank_old_header(path: &Path, (at, len): (u64, u64)) -> Result<()> {
-    if at < header_at(path)?.0 {
-        let mut file = File::options().write(true).open(path)?;
-        file.seek(SeekFrom::Start(at))?;
-        std::io::copy(&mut std::io::repeat(b' ').take(len), &mut file)?;
-        file.sync_all()?;
-    }
-    Ok(())
 }
 
 /// Leave the current header alone at the end of the file: the file does not

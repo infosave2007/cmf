@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.53] — 2026-12-18
+
+### Added
+- `CmfModel::try_update_header_append`: a header edit that looks at the current header under the writers' lock and may
+  refuse, without a byte written.
+
+### Fixed
+- Embryo on Metal and CUDA: with two pipelines of one file that both keep a probe's head (`Pipeline::set_probe_keep`), one
+  could start from the head of the other and return its vector. 0.9.52 gave them one model on the card, and the kept head
+  was told apart by the model only; now it belongs to the pipeline that made it. `cortiq serve`, `cortiq memory agent` and
+  the C ABI keep at most one head for a file and were not affected.
+- A pasted table: a row glued to a code fence (three backticks and `River,18,27` on one line) disappeared with the fence,
+  and the rest of the table was added up. Only a fence alone on its line is skipped now; every other line reaches the
+  engine, which refuses a damaged row.
+- Two hosts that save the memory of one file at the same moment: both reported success and one edit was lost. The file is
+  now compared and written under one lock, and the second host is told that the file has changed. Between processes this
+  holds on Linux, Android, macOS and iOS; on Windows within one process.
+
 ## [0.9.52] — 2026-12-18
 
 ### Added

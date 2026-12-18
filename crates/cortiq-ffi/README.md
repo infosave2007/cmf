@@ -76,7 +76,7 @@ request and the schema.
 
 - **Saving.** The weights are not moved, and a save that is cut short leaves the earlier memory. The file's checksum
   changes. Windows does not let a mapped file shrink: pass `"path"` with a copy of the model there. A file that another
-  program has changed since the load is refused.
+  program has changed since the load is refused: load it again and repeat the edit.
 - **Cost** on an M4 CPU: about 70 ms for a question with its table, 0.2 s for a lesson and for a save. The first such
   question opens a second pipeline on the same mapped weights.
 - **Integrity.** `cortiq_load` does not hash the weights. Check the downloaded file against the published SHA-256 once.

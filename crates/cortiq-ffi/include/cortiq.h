@@ -102,7 +102,8 @@ const char *cortiq_last_route(void *handle);
  *   {"target":"portable_card"|"field_card"|"field_blocked","generated":false,
  *    "table":{...}}
  * where "table" (tables only) has "answer", "blocked", "reason", and for
- * unknown words "words" and "reading": what to show when offering a lesson.
+ * unknown words "words" and "reading": what to show when offering a lesson;
+ * for a question that does not say what to count, "columns".
  *
  * One call is one JSON object, "do" names it:
  *   {"do":"info"}         project, projects, tables, methods, cards, tools, system

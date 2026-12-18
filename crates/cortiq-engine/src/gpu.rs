@@ -354,7 +354,7 @@ pub fn keep_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> bool
 }
 
 /// Start the resident Embryo sequence `kv_id` from the kept head; its end
-/// position comes back. None = no head kept for `model`.
+/// position comes back. None = the kept head is not this sequence's own.
 pub fn restore_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> Option<usize> {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {

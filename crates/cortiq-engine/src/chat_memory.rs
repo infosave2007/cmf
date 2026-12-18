@@ -7,7 +7,7 @@ use crate::{
     field::{Book, Encoded, Field, Schema},
     portable::{self, Card, Memory, Tool},
 };
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use cortiq_core::CmfModel;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -275,21 +275,15 @@ impl ChatMemory {
 
     /// Put the memory into the file it was opened from, or into a copy of it,
     /// see [`portable::store`]. Refused when that file holds another memory:
-    /// somebody else has changed it since.
+    /// somebody else has changed it since. Then open the file again and repeat
+    /// the edit.
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let file = CmfModel::open(path)?;
-        ensure!(
-            trunk(&file) == self.trunk && portable::bundle(&file) == Some(&self.stored),
-            "the file has changed since it was opened"
-        );
-        drop(file);
         let mut next = self.stored.clone();
         next["memory"] = serde_json::to_value(&self.cards)?;
         if self.field.is_ok() {
             next["methods"] = serde_json::to_value(&self.book)?;
         }
-        portable::store(path, &next)?;
+        portable::replace(path.as_ref(), self.trunk.as_deref(), &self.stored, &next)?;
         self.stored = next;
         Ok(())
     }
@@ -376,6 +370,26 @@ fn trunk(model: &CmfModel) -> Option<String> {
     model.header.genome.as_ref().map(|g| g.trunk_hash.clone())
 }
 
+/// A code fence alone on its line. With anything else glued to it the line is
+/// a row or a part of the question, and must not disappear with the fence.
+fn fence(line: &str) -> bool {
+    let line = line.trim();
+    let name = line.trim_start_matches('`');
+    let names = [
+        "",
+        "csv",
+        "tsv",
+        "text",
+        "txt",
+        "plaintext",
+        "table",
+        "data",
+        "markdown",
+        "md",
+    ];
+    line.len() - name.len() >= 3 && names.contains(&name.to_ascii_lowercase().as_str())
+}
+
 /// A message with one question and one pasted table (commas or tabs, the
 /// table first or last, with or without a code fence): the question and the
 /// table as the engine reads it. Rows are not checked here: the engine must
@@ -400,7 +414,7 @@ pub fn pasted(message: &str) -> Option<(String, String)> {
     // `None`: a blank line or a code fence, the end of a paragraph.
     let lines: Vec<_> = message
         .lines()
-        .map(|l| (!l.trim().is_empty() && !l.trim().starts_with("```")).then_some(l))
+        .map(|l| (!l.trim().is_empty() && !fence(l)).then_some(l))
         .collect();
     let (start, mark, at, width) = lines.iter().enumerate().find_map(|(i, l)| {
         [',', '\t']
@@ -586,6 +600,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Hosts that save at the same moment: every card that was reported as
+    /// saved is in the file, and a refused host can read the file and try again.
+    #[test]
+    fn hosts_that_save_together_lose_no_card() {
+        const HOSTS: usize = 8;
+        let dir = std::env::temp_dir().join(format!("cmf-chat-memory-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir);
+        let open = || {
+            ChatMemory::open(&CmfModel::open(&path).unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        for round in 0..6 {
+            let start = std::sync::Barrier::new(HOSTS);
+            let first = std::thread::scope(|s| {
+                let hosts: Vec<_> = (0..HOSTS)
+                    .map(|i| {
+                        let (start, open, path) = (&start, &open, &path);
+                        s.spawn(move || {
+                            let key = format!("card {round}-{i}");
+                            let mut tries = 0;
+                            let mut memory = open();
+                            start.wait();
+                            loop {
+                                memory.remember(vec![key.clone()], "x".into()).unwrap();
+                                tries += 1;
+                                match memory.save(path) {
+                                    Ok(()) => return tries,
+                                    Err(e) => {
+                                        assert!(e.to_string().contains("has changed"), "{e:#}")
+                                    }
+                                }
+                                memory = open();
+                            }
+                        })
+                    })
+                    .collect();
+                hosts
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .filter(|&t| t == 1)
+                    .count()
+            });
+            assert_eq!(
+                first, 1,
+                "one of the hosts that read the same file saves at once"
+            );
+            let memory = open();
+            let lost: Vec<_> = (0..=round)
+                .flat_map(|r| (0..HOSTS).map(move |i| format!("card {r}-{i}")))
+                .filter(|k| memory.card(k).is_none())
+                .collect();
+            assert!(lost.is_empty(), "lost after they were saved: {lost:?}");
+        }
+        assert!(CmfModel::open(&path).unwrap().verify().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_request_names_every_key() {
         let read = |v: Value| Request::deserialize(v);
@@ -670,6 +743,64 @@ mod tests {
             both("id,rows,seats\nA,1,2\n\nOne more.\nWhich?\n").0,
             "One more. Which?"
         );
+    }
+
+    /// Whatever stands where in a message, its rows reach the engine: in the
+    /// table, or in the question, where a number is never passed over.
+    #[test]
+    fn no_line_of_a_message_disappears() {
+        let chars = |s: &str| -> Vec<char> {
+            let mut c: Vec<_> = s.chars().filter(|c| c.is_alphanumeric()).collect();
+            c.sort_unstable();
+            c
+        };
+        let (rows, ask) = (["id,rows,seats", "A,1,2", "B,3,4"], "Which?");
+        let table = rows.join("\n");
+        let mut messages = Vec::new();
+        for odd in [
+            "```C,5,6",
+            "```C,5",
+            "``` C,5,6",
+            "````C,5,6",
+            "```C 5 6",
+            "```C\t5\t6",
+            "```7",
+            "```C,5,6```",
+            "C,5,6```",
+            "~~~C,5,6",
+            "C,5",
+            "C 5 6",
+            "5,6",
+            "| C | 5 | 6 |",
+        ] {
+            messages.extend([
+                format!("{ask}\n{table}\n{odd}"),
+                format!("{ask}\n```csv\n{table}\n{odd}\n```"),
+                format!("{ask}\n{}\n{odd}\n{}\n{}", rows[0], rows[1], rows[2]),
+                format!("{ask}\n{odd}\n{table}"),
+                format!("{table}\n{odd}\n{ask}"),
+                format!("{table}\n{odd}\n\n{ask}"),
+                format!("{table}\n\n{odd}\n{ask}"),
+                format!("```\n{table}\n{odd}\n```\n{ask}"),
+                format!("```\n{table}\n```\n{odd}\n{ask}"),
+            ]);
+        }
+        for m in messages {
+            let (question, csv) = pasted(&m).unwrap();
+            assert_eq!(
+                chars(&(question + &csv)),
+                chars(&m.replace("```csv\n", "")),
+                "{m}"
+            );
+        }
+        // A fence is not a word of the question.
+        for m in [
+            format!("{ask}\n```csv\n{table}\n```"),
+            format!("```text\n{table}\n```\n{ask}"),
+            format!("````\n{table}\n````\n\n{ask}"),
+        ] {
+            assert_eq!(pasted(&m), Some((ask.into(), table.clone())), "{m}");
+        }
     }
 
     #[test]
