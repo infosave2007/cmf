@@ -2071,6 +2071,19 @@ pub struct KvPrefix {
     device: bool,
 }
 
+/// The host caches after a fixed prefix of a prompt (`Pipeline::host_prefix`).
+pub(crate) struct HostPrefix {
+    ids: Vec<u32>,
+    layers: Vec<crate::kv_cache::LayerKvCache>,
+    key: KvPrefix,
+}
+
+impl HostPrefix {
+    pub(crate) fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+}
+
 impl KvPrefix {
     #[inline]
     fn fold(mut h: u64, ids: &[u32]) -> u64 {
@@ -25399,6 +25412,35 @@ impl Pipeline {
         self.want_first_logits = true;
         self.first_logits = None;
         let out = self.generate_from_ids(ids, 1, task_mask, None);
+        self.want_first_logits = false;
+        out?;
+        self.first_logits.take().ok_or_else(|| "generation produced no first-step logits".to_string())
+    }
+
+    /// The host state after `ids`, to continue from later (`next_logits_after`).
+    /// Run it inside `gpu::cpu_scope`: a device keeps its own state, which is
+    /// not copied. `None` when this model's host state cannot be continued.
+    pub(crate) fn host_prefix(&mut self, ids: &[u32]) -> Result<Option<HostPrefix>, String> {
+        self.clear_sequence_state();
+        self.generate_from_ids(ids, 1, None, None)?;
+        if !self.bounded_native() || self.kv_prefix.on_device() || self.kv_prefix.len() != ids.len() {
+            return Ok(None);
+        }
+        Ok(Some(HostPrefix { ids: ids.to_vec(), layers: self.kv_cache.layers.clone(), key: self.kv_prefix.clone() }))
+    }
+
+    /// [`Self::prompt_next_logits`] for `ids` that start with a kept prefix:
+    /// only the rest is computed, by the same extension path a chat turn uses.
+    pub(crate) fn next_logits_after(&mut self, prefix: &HostPrefix, ids: &[u32]) -> Result<Vec<f32>, String> {
+        if ids.len() <= prefix.ids.len() || !ids.starts_with(&prefix.ids) {
+            return Err("the prompt does not start with the kept prefix".into());
+        }
+        self.clear_sequence_state();
+        self.kv_cache.layers.clone_from(&prefix.layers);
+        self.kv_prefix = prefix.key.clone();
+        self.want_first_logits = true;
+        self.first_logits = None;
+        let out = self.generate_from_ids(ids, 1, None, None);
         self.want_first_logits = false;
         out?;
         self.first_logits.take().ok_or_else(|| "generation produced no first-step logits".to_string())

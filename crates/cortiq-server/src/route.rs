@@ -36,6 +36,17 @@ pub struct SkillRouter {
     /// backbone slots run (with the card prepended in `context` mode).
     lookups: LookupTables,
     lookup_mode: LookupMode,
+    pub(crate) portable: Option<cortiq_engine::portable::Memory>,
+    field: Option<FieldState>,
+}
+
+/// The opt-in table field of one project. The model is immutable while it is
+/// served, so the topic word vectors are computed once at start.
+struct FieldState {
+    project: String,
+    field: cortiq_engine::field::Field,
+    book: cortiq_engine::field::Book,
+    words: cortiq_engine::field::Encoded,
 }
 
 impl SkillRouter {
@@ -59,6 +70,8 @@ impl SkillRouter {
             factory,
             opts: RouteOptions { include_quarantine },
             lookup_mode: LookupMode::default(),
+            portable: None,
+            field: None,
         }
     }
 
@@ -67,6 +80,56 @@ impl SkillRouter {
     pub fn with_lookup_mode(mut self, mode: LookupMode) -> Self {
         self.lookup_mode = mode;
         self
+    }
+
+    /// Validate portable cards once, never on individual HTTP requests.
+    pub fn with_portable_memory(mut self) -> Result<Self, String> {
+        if self.lookup_mode == LookupMode::Answer {
+            self.portable = cortiq_engine::portable::Memory::read(&self.model.header)
+                .map_err(|e| format!("invalid portable memory: {e}"))?;
+            if self.portable.is_some() && !self.model.verify().is_empty() {
+                return Err("portable CMF integrity check failed".into());
+            }
+        }
+        if let Ok(project) = std::env::var("CMF_FIELD_PROJECT") {
+            if self.portable.is_none() {
+                return Err("CMF_FIELD_PROJECT requires portable memory in answer mode".into());
+            }
+            let bundle = &self.model.header.provenance.as_ref().ok_or("missing provenance")?[cortiq_engine::portable::KEY];
+            let field = cortiq_engine::field::Field::load(bundle).map_err(|e| e.to_string())?;
+            let book = cortiq_engine::field::Book::read(bundle).map_err(|e| e.to_string())?;
+            if !book.has_project(&project) {
+                return Err("unknown or empty CMF_FIELD_PROJECT".into());
+            }
+            let words = {
+                let mut p = self.probe.lock().map_err(|_| "field unavailable")?;
+                book.encode(&mut p, &project).map_err(|e| e.to_string())?
+            };
+            self.field = Some(FieldState { project, field, book, words });
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn field_project(&self) -> Option<&str> {
+        self.field.as_ref().map(|f| f.project.as_str())
+    }
+
+    pub(crate) fn field_knows(&self, csv: &str) -> bool {
+        self.field.as_ref().is_some_and(|f| f.book.knows_columns(&f.project, csv))
+    }
+
+    pub(crate) fn field_request(&self, question: &str, inline: Option<(&str, Option<&str>, &str)>) -> anyhow::Result<Option<serde_json::Value>> {
+        let Some(FieldState { project, field, book, words }) = &self.field else { return Ok(None) };
+        let mut p = self.probe.lock().map_err(|_| anyhow::anyhow!("field unavailable"))?;
+        let index = book.open(field, words)?;
+        if let Some((scope, topic, csv)) = inline {
+            anyhow::ensure!(scope == project, "wrong project");
+            return match topic {
+                Some(t) => index.recall_in(&mut p, t, question, csv),
+                None => index.recall(&mut p, question, csv),
+            }.map(Some);
+        }
+        index.proposal(&mut p, question)
     }
 
     pub fn lookup_mode(&self) -> LookupMode {
@@ -298,6 +361,28 @@ pub fn leading_system_text<'a>(
         .next()
         .filter(|(role, text)| *role == "system" && !text.is_empty())
         .map(|(_, text)| text)
+}
+
+/// The system turn of a chat request that offers functions, as the file's
+/// template writes it: a client sends the list in `tools`, not in a message,
+/// and a tool-calling task routes on that list. A template that leaves the
+/// list out (or is not cmf-im-v1) keeps the message's own text.
+pub fn system_text_with_tools(
+    tokenizer: &cortiq_engine::tokenizer::Tokenizer,
+    leading: Option<String>,
+    tools: &[serde_json::Value],
+) -> Option<String> {
+    let mut messages = Vec::with_capacity(2);
+    if let Some(text) = &leading {
+        messages.push(serde_json::json!({"role": "system", "content": text}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": "x"}));
+    tokenizer
+        .render_chat_json(&messages, Some(tools), None)
+        .as_deref()
+        .and_then(router::cmf_im_v1_system_user_turn)
+        .map(|(system, _)| system.to_owned())
+        .or(leading)
 }
 
 /// The last `max` `user` messages of a chat, the LAST one first (the

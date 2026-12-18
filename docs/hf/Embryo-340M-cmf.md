@@ -11,13 +11,46 @@ tags: [cmf, cortiq, embryo, small-model, function-calling, tool-use, constant-me
 
 ## English
 
-**A small model for tool calls**
+### ONE · Run from one model file
+
+[**Download ONE · 676 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) · [Setup, tests and format](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md)
+
+**One model download after building Cortiq.** ONE contains the existing Tools Q8 weights, tokenizer, router, 22 reference cards, a sample tool schema, the agent prompt, three live checks and both FCD heads with their test inputs. No Python, separate model assets or network at runtime. This is a new package, not retraining.
+
+**Use the pinned preview build below** (recent stable Rust/Cargo, a C/C++ toolchain, curl and tar; shell example for macOS/Linux, fresh directory). The released Cortiq 0.9.39 can verify the file but does **not** provide ONE commands. Compare the SHA-256 before use.
+
+SHA-256: `b361131639ba97fdee52812f05f8373ac279b81a5fd5613533364383b8b34e37`
+
+```bash
+curl -fL -o cortiq-src.tar.gz https://github.com/infosave2007/cmf/archive/a1955a31544587d75766a13317d6bd76905ac32a.tar.gz
+tar -xzf cortiq-src.tar.gz
+cd cmf-a1955a31544587d75766a13317d6bd76905ac32a
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --locked --release -p cortiq-cli
+export PATH="$PWD/target/release:$PATH"
+curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf
+shasum -a 256 ONE.cmf
+CMF_GPU=0 cortiq selftest ONE.cmf
+cortiq run ONE.cmf -p 'Embryo guide'
+cortiq memory remember ONE.cmf --key 'Atlas backup' --answer 'Friday' --out personal.cmf
+cortiq run personal.cmf -p 'Atlas backup?'
+CMF_BUILTIN_HELP=0 CMF_SERVE_SLOTS=1 cortiq serve ONE.cmf --host 127.0.0.1 --port 8000
+```
+
+**Try it.** `cortiq run ONE.cmf` starts chat; the terminal keeps up to seven completed pairs. `cortiq agent ONE.cmf -p '…'` uses the model to propose steps on supplied data. Only local calculations and reference lookups can run, never shell commands. `/weather Paris` demonstrates a proposal, not a weather service. For Hermes use Chat Completions at `http://127.0.0.1:8000/v1`, send history and start with tools disabled.
+
+**What is stored?** Personal copies use explicit, exact question aliases, not semantic learning. Use a new output name each time. The file and command line contain plaintext: keep personal copies private. The FCD replay uses saved features (64/80), not live routing. The R97 laboratory agent is separate. The Space and older commands below still use the original Tools Q8.
+
+**Acceleration.** For generation, put the settings before the same server command. Apple Metal: `CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`. Linux Vulkan: `CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`. NVIDIA CUDA: rebuild with `--features cuda` and use `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`. Check the active device in the log. CPU fallback: `CMF_GPU=0`.
+
+**Measured decode** · [method and samples](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md). RTX 3060: **776 tok/s CUDA**, 445 Vulkan. M4: 312 Metal, 240 CPU. i9-11900K: 149 CPU (7 threads). Medians of five warm 80-token streams, not time to first token. No card hits.
+
+**Original files and online demo**
 
 [**Try the live model**](https://huggingface.co/spaces/infosave/embryo-340m) · [Benchmarks](https://infosave-embryo-340m.hf.space/?lang=en#measured) · [Try the role head](https://infosave-embryo-340m.hf.space/?lang=en#roles) · [Data and methods](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md)
 
 Try the live demo: change four line counts and ask for the total of two files. The model picks the rows and the operation. The **cortiq** runtime adds the numbers. You can inspect the call before trusting the result.
 
-**Start with [Tools Q8 · 672 MB](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf).** The Space uses this same checkpoint. All four CMF files are unchanged. This release adds a small, optional [FCD role head](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.md) and [checkable benchmark results](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md), not a new language model.
+**The Space uses [Tools Q8 · 672 MB](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf).** The four original files are unchanged. The previous release added a small, optional [FCD role head](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.md) and [checkable benchmark results](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md), not a new language model.
 
 | What you can try | What to look for |
 |---|---|
@@ -83,6 +116,7 @@ The [scorer](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/rol
 
 | File | Size | BFCL v4 subset, % | M4 GPU, tok/s | M4 CPU, tok/s | Perplexity |
 |---|---|---|---|---|---|
+| [embryo-340m-one-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) | 676 MB | — | — | — | — |
 | [embryo-340m-alpha-tools-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | 672 MB | 37.7 | 323 | 225 | 22.95 |
 | [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1,322 MB | **37.8** | 245 | 174 | 22.89 |
 | [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 MB | 33.1 | 324 | 192 | 22.95 |
@@ -92,7 +126,7 @@ Choose a `tools` file for the core, tool path and router (cortiq 0.9.39 or newer
 
 **Original measurements, not a new speed test.** Short-prompt decode on earlier weights of the same shape: MacBook Air 15″ (M4, 24 GB), GPU with `CMF_EMBRYO_RESIDENT=1`, CPU with `CMF_GPU=0`. Median of three runs with a 45-second pause before each. Tools used cortiq 0.9.39, core-only files 0.9.27. Perplexity uses the same 4,096 tokens of English technical text throughout. BFCL here is the author’s 1,298-call evaluation, not the full leaderboard.
 
-### Quick start
+### Original Tools Q8 · without ONE
 
 Install the Hugging Face CLI (`hf`) and Rust’s Cargo first. The CMF file includes its tokenizer and chat template; use cortiq rather than a Transformers loader.
 
@@ -255,13 +289,46 @@ Apache-2.0. U.S. patent applications filed with the USPTO: No. 19/452,440 (Janua
 
 [English](#english) · **[Русский](#русский)** · [简体中文](#中文)
 
-**Небольшая модель для вызова инструментов**
+### ONE · Запуск из одного файла модели
+
+[**Скачать ONE · 676 МБ**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) · [Установка, тесты и формат](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md)
+
+**После сборки Cortiq нужен один файл модели.** В ONE входят исходные веса Tools Q8, токенизатор, маршрутизатор, 22 справочные карточки, пример схемы инструмента, инструкция агента, три живых теста и обе головы FCD с тестовыми данными. При запуске не нужны Python, дополнительные файлы модели или интернет. Это новая упаковка, а не переобучение.
+
+**Нужна именно предварительная сборка по указанной ниже ревизии** (свежий стабильный Rust/Cargo, компилятор C/C++, curl и tar; команды для пустой папки в macOS/Linux). Выпущенный Cortiq 0.9.39 проверяет целостность файла, но **не поддерживает команды ONE**. Перед запуском сверьте SHA-256.
+
+SHA-256: `b361131639ba97fdee52812f05f8373ac279b81a5fd5613533364383b8b34e37`
+
+```bash
+curl -fL -o cortiq-src.tar.gz https://github.com/infosave2007/cmf/archive/a1955a31544587d75766a13317d6bd76905ac32a.tar.gz
+tar -xzf cortiq-src.tar.gz
+cd cmf-a1955a31544587d75766a13317d6bd76905ac32a
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --locked --release -p cortiq-cli
+export PATH="$PWD/target/release:$PATH"
+curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf
+shasum -a 256 ONE.cmf
+CMF_GPU=0 cortiq selftest ONE.cmf
+cortiq run ONE.cmf -p 'Справка Эмбрио'
+cortiq memory remember ONE.cmf --key 'Когда бэкап Atlas' --answer 'Каждую пятницу' --out personal.cmf
+cortiq run personal.cmf -p 'Когда бэкап Atlas?'
+CMF_BUILTIN_HELP=0 CMF_SERVE_SLOTS=1 cortiq serve ONE.cmf --host 127.0.0.1 --port 8000
+```
+
+**Попробуйте.** `cortiq run ONE.cmf` открывает чат с историей до семи завершённых пар реплик. В `cortiq agent ONE.cmf -p '…'` модель выбирает действия по переданным данным. Доступны локальные вычисления и поиск по справочнику, но не выполнение команд ОС. `/weather Paris` показывает предложение вызова, не прогноз погоды. В Hermes укажите Chat Completions, `http://127.0.0.1:8000/v1`, передавайте историю и начните с отключёнными инструментами.
+
+**Что сохраняется?** Личные карточки создаются явно и ищутся по точным вариантам вопроса, без смыслового дообучения. Каждый раз задавайте новое имя файла. В файле и командной строке открытый текст: не публикуйте личную копию. Проверка FCD идёт на сохранённых признаках (64/80), а не на новых репликах. Лабораторный агент R97 остаётся отдельным. Space и старые команды ниже используют исходный Tools Q8.
+
+**Ускорение.** Добавьте переменные перед той же командой сервера. Apple Metal: `CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`. Vulkan в Linux: `CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`. Для NVIDIA пересоберите с `--features cuda`, затем укажите `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`. Проверьте активное устройство в журнале. Режим CPU: `CMF_GPU=0`.
+
+**Скорость генерации** · [методика и замеры](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md). RTX 3060: **776 ток/с CUDA**, 445 Vulkan. M4: 312 Metal, 240 CPU. i9-11900K: 149 CPU (7 потоков). Медианы пяти запросов по 80 токенов после прогрева, не время до первого токена. Без ответов из карточек.
+
+**Исходные файлы и онлайн-демо**
 
 [**Попробовать модель**](https://infosave-embryo-340m.hf.space/?lang=ru) · [Сравнить результаты](https://infosave-embryo-340m.hf.space/?lang=ru#measured) · [Проверить выбор поля](https://infosave-embryo-340m.hf.space/?lang=ru#roles) · [Данные и методика](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.ru.md)
 
 В демо измените количество строк в четырёх файлах и попросите посчитать сумму для двух из них. Модель выберет нужные строки таблицы и операцию. Числа сложит движок **cortiq**. Прежде чем доверять ответу, посмотрите, какие аргументы модель передала инструменту.
 
-**Для начала скачайте [Tools Q8 · 672 МБ](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf).** Этот же файл используется в Space. Все четыре файла CMF остались прежними. Новое в этом выпуске — отдельный [модуль выбора поля FCD](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.ru.md) и [результаты тестов, которые можно проверить](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.ru.md). Сама языковая модель не менялась.
+**В Space используется [Tools Q8 · 672 МБ](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf).** Четыре исходных файла CMF не менялись. В прошлом выпуске — отдельный [модуль выбора поля FCD](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.ru.md) и [результаты тестов, которые можно проверить](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.ru.md). Сама языковая модель не менялась.
 
 | Что попробовать | На что обратить внимание |
 |---|---|
@@ -327,6 +394,7 @@ python3 embryo-check/benchmarks/verify.py
 
 | Файл | Размер | Поднабор BFCL v4, % | M4 GPU, ток/с | M4 CPU, ток/с | Перплексия |
 |---|---|---|---|---|---|
+| [embryo-340m-one-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) | 676 МБ | — | — | — | — |
 | [embryo-340m-alpha-tools-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | 672 МБ | 37,7 | 323 | 225 | 22,95 |
 | [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1 322 МБ | **37,8** | 245 | 174 | 22,89 |
 | [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 МБ | 33,1 | 324 | 192 | 22,95 |
@@ -336,7 +404,7 @@ python3 embryo-check/benchmarks/verify.py
 
 **Исходные измерения, а не новый тест скорости.** Скорость генерации на коротком запросе измерена на прежних весах той же формы. MacBook Air 15″ (M4, 24 ГБ): для GPU задано `CMF_EMBRYO_RESIDENT=1`, для CPU — `CMF_GPU=0`. Указана медиана трёх запусков с паузой 45 секунд перед каждым. Для Tools использован cortiq 0.9.39, для файлов только с ядром — 0.9.27. Перплексия во всех случаях измерялась на одних и тех же 4 096 токенах английского технического текста. BFCL здесь — авторский тест на 1 298 вызовах, а не полный рейтинг.
 
-### Быстрый старт
+### Исходный Tools Q8 · без ONE
 
 Сначала установите клиент Hugging Face (`hf`) и Cargo для Rust. Токенизатор и шаблон чата уже в файле CMF. Запускайте модель через cortiq, а не через загрузчик Transformers.
 
@@ -499,13 +567,46 @@ Apache-2.0. Заявки на патенты США, поданные в USPTO: 
 
 [English](#english) · [Русский](#русский) · **[简体中文](#中文)**
 
-**面向工具调用的小型语言模型**
+### ONE · 使用单个模型文件运行
+
+[**下载 ONE · 676 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) · [安装、测试与格式](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md)
+
+**编译 Cortiq 后只需下载一个模型文件。** ONE 包含原有 Tools Q8 权重、分词器、路由器、22 张参考卡片、一个工具接口示例、智能体提示词、三项真实推理测试，以及两个 FCD 头和测试输入。运行时无需 Python、额外模型文件或网络。这是重新封装，不是重新训练。
+
+**请使用下面指定提交的预览版**（新版稳定 Rust/Cargo、C/C++ 编译器、curl 和 tar；在 macOS/Linux 空目录中运行）。已发行的 Cortiq 0.9.39 可验证文件，但**不支持 ONE 命令**。使用前请核对 SHA-256。
+
+SHA-256: `b361131639ba97fdee52812f05f8373ac279b81a5fd5613533364383b8b34e37`
+
+```bash
+curl -fL -o cortiq-src.tar.gz https://github.com/infosave2007/cmf/archive/a1955a31544587d75766a13317d6bd76905ac32a.tar.gz
+tar -xzf cortiq-src.tar.gz
+cd cmf-a1955a31544587d75766a13317d6bd76905ac32a
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --locked --release -p cortiq-cli
+export PATH="$PWD/target/release:$PATH"
+curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf
+shasum -a 256 ONE.cmf
+CMF_GPU=0 cortiq selftest ONE.cmf
+cortiq run ONE.cmf -p 'Embryo 指南'
+cortiq memory remember ONE.cmf --key 'Atlas 备份日期' --answer '每周五' --out personal.cmf
+cortiq run personal.cmf -p 'Atlas 备份日期?'
+CMF_BUILTIN_HELP=0 CMF_SERVE_SLOTS=1 cortiq serve ONE.cmf --host 127.0.0.1 --port 8000
+```
+
+**开始使用。** `cortiq run ONE.cmf` 打开终端对话，最多保留七轮完整问答。`cortiq agent ONE.cmf -p '…'` 让模型根据输入选择操作。仅支持本地计算和参考卡片查找，不执行系统命令。`/weather Paris` 只展示调用建议，不查询天气。Hermes 可使用 Chat Completions 地址 `http://127.0.0.1:8000/v1`，请传入对话历史并先禁用工具。
+
+**保存什么？** 个人卡片由用户明确添加，按问题别名精确匹配，不进行语义学习。每次请使用新文件名。文件和命令行均为明文，请勿公开私人副本。FCD 用已保存的特征复测（64/80），不参与新输入的实时路由。R97 是独立的实验室智能体。Space 和下方旧版命令仍使用原始 Tools Q8。
+
+**加速。** 在同一条服务器命令前设置变量。Apple Metal：`CMF_GPU=1 CMF_EMBRYO_RESIDENT=1`。Linux Vulkan：`CMF_GPU=wgpu CMF_EMBRYO_RESIDENT=1`。NVIDIA CUDA：使用 `--features cuda` 重新编译，并设置 `CMF_GPU=cuda CMF_EMBRYO_RESIDENT=1`。请在日志中核对实际设备。CPU：`CMF_GPU=0`。
+
+**解码速度** · [方法与样本](https://github.com/infosave2007/cmf/blob/48a1ad8f9639540fbf254bcf177cacd5ffa752ef/docs/hf/embryo-340m/ONE.md)。RTX 3060：**CUDA 776 词元/秒**，Vulkan 445。M4：Metal 312，CPU 240。i9-11900K：CPU 149（7 线程）。预热后五次 80 词元流式请求的中位数，不是首词元延迟，不含卡片命中。
+
+**原始文件与在线演示**
 
 [**在线试用**](https://infosave-embryo-340m.hf.space/?lang=zh) · [比较评测结果](https://infosave-embryo-340m.hf.space/?lang=zh#measured) · [测试字段选择](https://infosave-embryo-340m.hf.space/?lang=zh#roles) · [方法与数据](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.zh.md)
 
 试试在线演示：修改四个文件各自的行数，再问其中两个文件一共有多少行。模型选择表格中的行和运算方式，由 **cortiq** 引擎完成加法。查看调用参数，就能判断模型是否选对了数据。
 
-**建议从 [Tools Q8 · 672 MB](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) 开始。** Space 使用同一个模型文件。原有四个 CMF 文件均未改动。本次新增的是可选的 [FCD 字段选择模块](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.zh.md)和[可核查的评测结果](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.zh.md)，并非新的语言模型。
+**Space 使用 [Tools Q8 · 672 MB](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf)。** 原有四个 CMF 文件均未改动。上一版新增的是可选的 [FCD 字段选择模块](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.zh.md)和[可核查的评测结果](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.zh.md)，并非新的语言模型。
 
 | 可以尝试什么 | 看点 |
 |---|---|
@@ -571,6 +672,7 @@ python3 embryo-check/benchmarks/verify.py
 
 | 文件 | 大小 | BFCL v4 子集，% | M4 GPU，token/秒 | M4 CPU，token/秒 | 困惑度 |
 |---|---|---|---|---|---|
+| [embryo-340m-one-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-one-q8_2f.cmf) | 676 MB | — | — | — | — |
 | [embryo-340m-alpha-tools-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | 672 MB | 37.7 | 323 | 225 | 22.95 |
 | [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1,322 MB | **37.8** | 245 | 174 | 22.89 |
 | [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 MB | 33.1 | 324 | 192 | 22.95 |
@@ -580,7 +682,7 @@ python3 embryo-check/benchmarks/verify.py
 
 **这是原始测量数据，并非本次重新测速。** 在形状相同的早期权重上测试短提示的解码速度。设备为 MacBook Air 15 英寸（M4，24 GB），GPU 设置 `CMF_EMBRYO_RESIDENT=1`，CPU 设置 `CMF_GPU=0`。每次运行前暂停 45 秒，取三次的中位数。Tools 使用 cortiq 0.9.39，仅含核心的文件使用 0.9.27。困惑度均在同一段 4,096 个 token 的英文技术文本上测量。这里的 BFCL 是作者对 1,298 次调用的评测，不是完整榜单。
 
-### 快速开始
+### 原始 Tools Q8 · 不含 ONE
 
 请先安装 Hugging Face 命令行工具（`hf`）和 Rust 的 Cargo。CMF 文件内含分词器和聊天模板，请用 cortiq 加载，不要用 Transformers 加载器。
 

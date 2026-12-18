@@ -821,6 +821,20 @@ impl QTensor {
         }
     }
 
+    /// The per-column factors of a q8_2f tensor (`field_role`).
+    pub(crate) fn columns(&self) -> Option<&[f32]> {
+        self.q8_2f_parts().map(|(_, _, _, _, col)| col)
+    }
+
+    /// Replace the per-column factors of a q8_2f tensor; the codes stay as
+    /// they are. The caller checked the kind and the length with `columns`.
+    pub(crate) fn set_columns(&mut self, new: Vec<f32>) {
+        if let Self::Mapped { dtype: TensorDtype::Q8_2f, col_field, .. } = self {
+            debug_assert_eq!(col_field.len(), new.len());
+            *col_field = new;
+        }
+    }
+
     /// The layout this tensor is stored in, when it is mapped from a model.
     /// The frames branch on it — a q2tp gate against a q4tp down is a real
     /// combination in the 2-bit profile and needs a different kernel.

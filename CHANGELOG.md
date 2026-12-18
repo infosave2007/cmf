@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.51] — 2026-12-18
+
+### Added
+- One-file Embryo (#269): an opt-in extension of the CMF header holds exact cards, client tool schemas, the agent
+  prompt and live checks beside the unchanged weights. `cortiq memory pack/remember/tool/list`, `cortiq agent` and
+  `cortiq selftest` work on that one file; a tool call is a proposal and never runs a command
+  ([guide](docs/hf/embryo-340m/ONE.md)).
+- Table memory (#269): show one question with its table and confirm the result, and the method is stored in a new copy
+  of the file (`cortiq memory learn`). Later questions in English or Russian, with other rows and column order, find
+  the method by the table's columns and the model's own activations, and the engine computes the answer
+  ([guide](docs/hf/embryo-340m/FIELD.md)). On three panels with 78 taught methods: 204 of 234 new questions answered
+  right, 30 refused, no wrong call; all 86 questions with an extra condition refused.
+- A question with a word the file does not know is refused with that word and, when it could be read, with the operation
+  and column (`words`, `reading`), so that a client can ask the user to confirm it.
+- The DTG-MA quantity skill: a soft mask of 245 KB over the neurons of all 16 layers tells "how many groups", "how many
+  per group" and "how many in all" apart. The weights are neither changed nor copied; the mask is on for one question.
+  On the 80 published questions it answers 63 right and 4 wrong and refuses 13; the earlier heads alone gave 61 and 13.
+- `cortiq serve` answers such questions over `/v1/chat/completions` when `CMF_FIELD_PROJECT` names a project of the
+  file: as plain text for a message with a question and a pasted table (commas or tabs), or as a proposal of the single
+  function `embryo_table`. `scripts/hermes_field.py`
+  connects it to Hermes. The pasted table is also answered when the client offers its own functions, as an agent does
+  with every message.
+
+### Fixed
+- Task router: functions offered in the standard `tools` field are now part of the system text a request is routed on, as
+  the file's chat template writes them. Before, only a list typed into the system message reached the function-calling
+  task; with `tools` the backbone answered (Embryo-340M: 34 of 34 sample requests now give the benchmark's own calls).
+
 ## [0.9.50] — 2026-12-17
 
 ### Added
