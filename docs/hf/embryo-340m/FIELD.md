@@ -56,7 +56,7 @@ or declined. To pass such a table to a client function ("save this table"), send
 ## Пример / Walkthrough / 示例
 
 ```bash
-cargo install cortiq-cli --version 0.9.51
+cargo install cortiq-cli --version 0.9.53
 export CMF_GPU=0
 schema='{"project":"stage","topic":"theatre","a":"rows","b":"capacity","en":{"entity":"theatre","a":"rows","b":"seats per row","mul":"seats"},"ru":{"entity":"театр","a":"ряды","b":"места в одном ряду","mul":"места"}}'
 q='What is the largest number of seats per row among all the theatres?'

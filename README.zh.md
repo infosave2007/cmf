@@ -2,13 +2,15 @@ English: [README.md](README.md) · Русский: [README.ru.md](README.ru.md)
 
 # CMF — Cortiq Model Format
 
-CMF 是可审计的模型容器：一个文件可以保存权重、分词器、聊天元数据、任务掩码
-和技能覆盖层，并在不依赖大型 ML 框架的情况下运行推理。
-
+[![cortiq-core downloads](https://img.shields.io/crates/d/cortiq-core?label=cortiq-core%20downloads&color=2ea44f&logo=rust)](https://crates.io/crates/cortiq-core)
+[![Model downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Finfosave2007%2Fcmf%2Fbadges%2Fmodel-downloads.json)](https://huggingface.co/infosave)
 [![CI](https://github.com/infosave2007/cmf/actions/workflows/ci.yml/badge.svg)](https://github.com/infosave2007/cmf/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/cortiq-core.svg)](https://crates.io/crates/cortiq-core)
 [![docs.rs](https://img.shields.io/docsrs/cortiq-core)](https://docs.rs/cortiq-core)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+CMF 是可审计的模型容器：一个文件可以保存权重、分词器、聊天元数据、任务掩码
+和技能覆盖层，并在不依赖大型 ML 框架的情况下运行推理。
 
 ## CMF 与其他格式对比
 

@@ -7,6 +7,8 @@ tags: [cmf, cortiq, embryo, small-model, function-calling, tool-use, constant-me
 
 # Embryo-340M · CMF
 
+[![Downloads of all our models](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Finfosave2007%2Fcmf%2Fbadges%2Fmodel-downloads.json&label=downloads%2C%20all%20our%20models)](https://huggingface.co/infosave) [![cortiq-core downloads](https://img.shields.io/crates/d/cortiq-core?label=cortiq-core%20downloads&color=2ea44f&logo=rust)](https://crates.io/crates/cortiq-core)
+
 **[English](#english)　·　[Русский](#русский)　·　[简体中文](#中文)**
 
 ## English
@@ -28,7 +30,7 @@ tags: [cmf, cortiq, embryo, small-model, function-calling, tool-use, constant-me
 ### Start
 
 ```bash
-cargo install cortiq-cli --version 0.9.51 --features gpu
+cargo install cortiq-cli --version 0.9.53 --features gpu
 curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
 shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
 CMF_GPU=0 cortiq selftest embryo.cmf   # the whole file is checked: weights, cards, live questions
@@ -119,18 +121,16 @@ python3 embryo-check/benchmarks/verify.py
 
 The verifier recomputes the counters and intervals above without running the model. An earlier, smaller study of the quantity choice with two FCD heads on stored features (64/80) is in [roles](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.md).
 
-### CMF files
+### Which file to take
 
-| file | size | BFCL v4 subset, % | M4 GPU, tok/s | M4 CPU, tok/s | perplexity |
-|---|---|---|---|---|---|
-| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · start here | 675 MB | 37.7 | **342** | **225** | 22.95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1,322 MB | 37.8 | 245 | 174 | 22.89 |
-| [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 MB | 33.1 | 324 | 192 | 22.95 |
-| [embryo-340m-alpha-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-f16.cmf) | 685 MB | 34.4 | 234 | 137 | 22.89 |
+| file | take it | size | new table questions | BFCL v4 subset, % | RTX 3060 · M4 GPU · M4 CPU, tok/s | perplexity |
+|---|---|---|---|---|---|---|
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **to use the model**: computer, server, phone | 675 MB | **204 of 234** | 37.7 | **768 · 342 · 225** | 22.95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | to convert or study the full-precision weights | 1,325 MB | 200 of 234 | 37.8 | 638 · 199 · 177 | 22.89 |
 
-The first file has everything described above. `embryo-340m-one-q8_2f.cmf` is the same file under its earlier name. The weights are unchanged, so older versions from cortiq 0.9.39 on open it for chat; table memory and the `tools` field need 0.9.51. The F16 file holds the same model at full precision, the two files without `tools` hold the core alone. These three have no table memory and do not read the `tools` field.
+Both files hold the same model and everything described above. F16 is twice the size and slower, and it solves tasks no better. Its table memory needs cortiq 0.9.52, the Q8 file works from 0.9.51.
 
-Speed of the first file: `cortiq serve`, 80 tokens, median of 15 requests, cortiq 0.9.51 ([all devices and samples](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)): RTX 3060 768 tok/s on CUDA and 440 on Vulkan, i9-11900K 137. The other rows: a short prompt on cortiq 0.9.39 (F16 tools) and 0.9.27, MacBook Air 15″, M4, 24 GB. Perplexity: the same 4,096 tokens of English technical text. BFCL: the author's run of 1,298 calls, not the full leaderboard.
+Speed: `cortiq serve`, 80 tokens, median of 15 requests ([all devices and samples](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)); the Q8 file also gives 440 tok/s on the RTX 3060 through Vulkan and 137 on an i9-11900K. M4: MacBook Air 15″, 24 GB. Perplexity: the same 4,096 tokens of English technical text. BFCL: the author's run of 1,298 calls, not the full leaderboard.
 
 ### Server
 
@@ -300,7 +300,7 @@ Apache-2.0. U.S. patent applications filed with the USPTO: No. 19/452,440 (Janua
 ### Запуск
 
 ```bash
-cargo install cortiq-cli --version 0.9.51 --features gpu
+cargo install cortiq-cli --version 0.9.53 --features gpu
 curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
 shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
 CMF_GPU=0 cortiq selftest embryo.cmf   # проверка всего файла: веса, карточки, живые вопросы
@@ -391,18 +391,16 @@ python3 embryo-check/benchmarks/verify.py
 
 Скрипт пересчитывает показатели и интервалы, приведённые выше, модель при этом не запускается. Более ранний опыт с выбором величины (две головы FCD на сохранённых признаках, 64/80) лежит в папке [roles](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.ru.md).
 
-### Файлы CMF
+### Какой файл взять
 
-| Файл | Размер | Поднабор BFCL v4, % | M4 GPU, ток/с | M4 CPU, ток/с | Перплексия |
-|---|---|---|---|---|---|
-| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · начните с него | 675 МБ | 37,7 | **342** | **225** | 22,95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1 322 МБ | 37,8 | 245 | 174 | 22,89 |
-| [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 МБ | 33,1 | 324 | 192 | 22,95 |
-| [embryo-340m-alpha-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-f16.cmf) | 685 МБ | 34,4 | 234 | 137 | 22,89 |
+| файл | для чего | размер | новые вопросы по таблицам | подмножество BFCL v4, % | RTX 3060 · GPU M4 · CPU M4, ток/с | перплексия |
+|---|---|---|---|---|---|---|
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **пользоваться моделью**: компьютер, сервер, телефон | 675 МБ | **204 из 234** | 37,7 | **768 · 342 · 225** | 22,95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | перевести в другой формат или изучать веса в полной точности | 1 325 МБ | 200 из 234 | 37,8 | 638 · 199 · 177 | 22,89 |
 
-В первом файле есть всё, что описано выше. `embryo-340m-one-q8_2f.cmf` это тот же файл под прежним именем. Веса не изменились, поэтому для чата его открывает и cortiq 0.9.39; памяти таблиц и полю `tools` нужен 0.9.51. F16 хранит ту же модель в полной точности, два файла без `tools` содержат только ядро. В этих трёх нет памяти таблиц, и поле `tools` они не читают.
+В обоих файлах одна и та же модель и всё, что описано выше. F16 вдвое больше и медленнее, а задачи решает не лучше. Памяти таблиц в F16 нужен cortiq 0.9.52, файл Q8 работает с 0.9.51.
 
-Скорость первого файла: `cortiq serve`, 80 токенов, медиана 15 запросов, cortiq 0.9.51 ([все устройства и замеры](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)): RTX 3060 768 ток/с на CUDA и 440 на Vulkan, i9-11900K 137. Остальные строки: короткий запрос на cortiq 0.9.39 (F16 tools) и 0.9.27, MacBook Air 15″, M4, 24 ГБ. Перплексия: одни и те же 4 096 токенов английского технического текста. BFCL: авторский прогон 1 298 вызовов, а не полный рейтинг.
+Скорость: `cortiq serve`, 80 токенов, медиана 15 запросов ([все устройства и замеры](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)); файл Q8 даёт ещё 440 ток/с на RTX 3060 через Vulkan и 137 на i9-11900K. M4: MacBook Air 15″, 24 ГБ. Перплексия: одни и те же 4 096 токенов английского технического текста. BFCL: авторский прогон 1 298 вызовов, а не полный рейтинг.
 
 ### Сервер
 
@@ -572,7 +570,7 @@ Apache-2.0. Заявки на патенты США, поданные в USPTO: 
 ### 开始使用
 
 ```bash
-cargo install cortiq-cli --version 0.9.51 --features gpu
+cargo install cortiq-cli --version 0.9.53 --features gpu
 curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
 shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
 CMF_GPU=0 cortiq selftest embryo.cmf   # 检查整个文件：权重、卡片、实时问题
@@ -663,18 +661,16 @@ python3 embryo-check/benchmarks/verify.py
 
 该脚本重新计算上述计数和区间，不运行模型。早期关于选择“哪个量”的小型实验（两个 FCD 头，使用已保存的特征，64/80）见 [roles](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/roles/README.zh.md)。
 
-### CMF 文件
+### 选哪个文件
 
-| 文件 | 大小 | BFCL v4 子集，% | M4 GPU，token/秒 | M4 CPU，token/秒 | 困惑度 |
-|---|---|---|---|---|---|
-| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · 从这里开始 | 675 MB | 37.7 | **342** | **225** | 22.95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 1,322 MB | 37.8 | 245 | 174 | 22.89 |
-| [embryo-340m-alpha-q8_2f.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-q8_2f.cmf) | 348 MB | 33.1 | 324 | 192 | 22.95 |
-| [embryo-340m-alpha-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-f16.cmf) | 685 MB | 34.4 | 234 | 137 | 22.89 |
+| 文件 | 用途 | 大小 | 新的表格问题 | BFCL v4 子集，% | RTX 3060 · M4 GPU · M4 CPU，token/秒 | 困惑度 |
+|---|---|---|---|---|---|---|
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **使用模型**：电脑、服务器、手机 | 675 MB | **204 / 234** | 37.7 | **768 · 342 · 225** | 22.95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 转换格式或研究全精度权重 | 1,325 MB | 200 / 234 | 37.8 | 638 · 199 · 177 | 22.89 |
 
-第一个文件包含上述全部功能。`embryo-340m-one-q8_2f.cmf` 是同一文件的旧名称。权重未变，因此 cortiq 0.9.39 也能打开它进行对话；表格记忆和 `tools` 字段需要 0.9.51。F16 文件是同一模型的全精度版本，两个不带 `tools` 的文件只含核心。这三个文件没有表格记忆，也不读取 `tools` 字段。
+两个文件是同一个模型，都包含上述全部功能。F16 大一倍、更慢，完成任务的能力并不更强。F16 的表格记忆需要 cortiq 0.9.52，Q8 文件从 0.9.51 起即可使用。
 
-第一个文件的速度：`cortiq serve`，80 个 token，15 次请求的中位数，cortiq 0.9.51（[全部设备与样本](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)）：RTX 3060 在 CUDA 上 768 token/秒，Vulkan 440，i9-11900K 137。其余各行：短提示，cortiq 0.9.39（F16 tools）与 0.9.27，MacBook Air 15 英寸，M4，24 GB。困惑度均在同一段 4,096 个 token 的英文技术文本上测得。BFCL 为作者对 1,298 次调用的评测，不是完整榜单。
+速度：`cortiq serve`，80 个 token，15 次请求的中位数（[全部设备与样本](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)）；Q8 文件在 RTX 3060 上通过 Vulkan 为 440 token/秒，在 i9-11900K 上为 137。M4：MacBook Air 15 英寸，24 GB。困惑度均在同一段 4,096 个 token 的英文技术文本上测得。BFCL 为作者对 1,298 次调用的评测，不是完整榜单。
 
 ### 服务器
 

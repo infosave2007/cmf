@@ -25,12 +25,14 @@ class TestDocumentation(unittest.TestCase):
                 self.assertEqual(text.count("```"), 12)
                 self.assertIn("/benchmarks/BENCHMARKS" + tag + ".md", text)
                 self.assertIn("/roles/README" + tag + ".md", text)
-                for marker in ("embryo-340m-one-q8_2f.cmf", "cortiq selftest embryo.cmf", "cortiq memory learn", "/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf",
+                for marker in ("/resolve/main/embryo-340m-alpha-tools-f16.cmf", "cortiq selftest embryo.cmf", "cortiq memory learn", "/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf",
 
                                "cortiq memory remember", "CMF_GPU=cuda", "CMF_GPU=wgpu",
                                "CMF_GPU=1", "CMF_GPU=0", "401/995", "558/995", "231/995", "64/80", "47/80",
-                               "R97", "SmolLM2", "Qwen3", "Granite", "verify.py", "0.9.51", "139/362"):
+                               "R97", "SmolLM2", "Qwen3", "Granite", "verify.py", "0.9.53", "139/362"):
                     self.assertTrue(marker in text, marker)
+                # One file per quantization; the earlier ones are gone.
+                self.assertEqual(len(set(re.findall(r"embryo-340m-[a-z0-9_-]+\.cmf", text))), 2)
                 images = re.findall(r"^!\[[^\]]+\]\([^\n]+/assets/([^/)]+)\)", text, re.M)
                 expected = ["benchmarks-v2" + ("" if lang == "en" else "_" + lang) + ".png"]
                 expected += [f"{stem}_{lang}.png" for stem in ("table", "tools", "memory", "quality", "architecture")]

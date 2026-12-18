@@ -2,14 +2,16 @@ English: [README.md](README.md) · 中文: [README.zh.md](README.zh.md)
 
 # CMF — Cortiq Model Format
 
-CMF — проверяемый контейнер моделей: один файл может хранить веса, токенизатор,
-метаданные чата, маски задач и накладки навыков для инференса без тяжёлого
-ML-фреймворка.
-
+[![cortiq-core downloads](https://img.shields.io/crates/d/cortiq-core?label=cortiq-core%20downloads&color=2ea44f&logo=rust)](https://crates.io/crates/cortiq-core)
+[![Model downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Finfosave2007%2Fcmf%2Fbadges%2Fmodel-downloads.json)](https://huggingface.co/infosave)
 [![CI](https://github.com/infosave2007/cmf/actions/workflows/ci.yml/badge.svg)](https://github.com/infosave2007/cmf/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/cortiq-core.svg)](https://crates.io/crates/cortiq-core)
 [![docs.rs](https://img.shields.io/docsrs/cortiq-core)](https://docs.rs/cortiq-core)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+CMF — проверяемый контейнер моделей: один файл может хранить веса, токенизатор,
+метаданные чата, маски задач и накладки навыков для инференса без тяжёлого
+ML-фреймворка.
 
 ## CMF против других форматов
 
