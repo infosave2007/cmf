@@ -53,6 +53,18 @@ pub fn sidecar_path(main: &Path) -> PathBuf {
     main.with_file_name(format!("{stem}.dflash.cmf"))
 }
 
+/// Whether a drafter lies beside `main` and the selected card holds both of them whole, with a gigabyte for the K/V:
+/// a drafter that pushes the trunk's layers off the card costs more than its drafts save.
+pub fn fits_beside(main: &CmfModel) -> bool {
+    let Ok(side) = std::fs::metadata(sidecar_path(&main.path)) else { return false };
+    if cfg!(target_os = "macos") || !crate::gpu::enabled() {
+        return false;
+    }
+    // the embedding table stays with the host
+    let trunk: u64 = main.tensors.iter().filter(|t| !t.name.contains("embed_tokens")).map(|t| t.nbytes as u64).sum();
+    trunk + side.len() + (1 << 30) <= crate::gpu::vram_budget()
+}
+
 /// What a DFlash 2 checkpoint's config fixes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Geometry {
@@ -1294,7 +1306,7 @@ impl Drafter {
     /// before it, starting from the anchor. The logits may cover only the
     /// head's first rows (a shortlist of the vocabulary). Returns the chosen
     /// tokens and, for reference, every row's own top token.
-    pub fn select(&self, hidden: &[f32], logits: &[f32], anchor: u32) -> (Vec<u32>, Vec<u32>) {
+    pub fn select(&self, hidden: &[f32], logits: &[f32], anchor: u32) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
         let n = hidden.len() / self.g.hidden;
         let hp = self.sel.apply(hidden, n, None);
         self.select_with(&hp, logits, anchor, n)
@@ -1302,12 +1314,16 @@ impl Drafter {
 
     /// `select` with the selector's projection of the rows already made
     /// (`hp`, `n` rows of `selector_rank`).
-    pub fn select_with(&self, hp: &[f32], logits: &[f32], anchor: u32, n: usize) -> (Vec<u32>, Vec<u32>) {
+    ///
+    /// The third list is each chosen token's share among its row's candidates (a softmax of their scores): how sure the
+    /// selector is of it, given the one before.
+    pub fn select_with(&self, hp: &[f32], logits: &[f32], anchor: u32, n: usize) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
         let (rank, top, vocab) = (self.g.selector_rank, self.g.selector_top, self.g.vocab);
         let width = logits.len() / n.max(1);
         assert!(logits.len() == n * width && (top..=vocab).contains(&width), "dflash: logits of {n} rows over the head's rows");
         assert!(hp.len() >= n * rank, "dflash: the selector's rows");
-        let (mut prev, mut chosen, mut plain) = (anchor, Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut prev, mut chosen, mut plain, mut shares) = (anchor, Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut scores = Vec::with_capacity(top);
         let (mut pc, mut sc) = (vec![0f32; rank], vec![0f32; rank]);
         for j in 0..n {
             let cand = top_k(&logits[j * width..(j + 1) * width], top);
@@ -1315,18 +1331,32 @@ impl Drafter {
             self.book_row(0, prev, &mut pc);
             pc.iter_mut().zip(&hp[j * rank..(j + 1) * rank]).for_each(|(p, h)| *p *= h);
             let mut best = (f32::NEG_INFINITY, cand[0].1);
+            scores.clear();
             for &(unary, tok) in &cand {
                 self.book_row(1, tok, &mut sc);
                 let s = unary + pc.iter().zip(&sc).map(|(a, b)| a * b).sum::<f32>();
+                scores.push(s);
                 if s > best.0 {
                     best = (s, tok);
                 }
             }
             prev = best.1;
             chosen.push(prev);
+            shares.push(1.0 / scores.iter().map(|s| (s - best.0).exp()).sum::<f32>());
         }
-        (chosen, plain)
+        (chosen, plain, shares)
     }
+}
+
+/// How many of a block's drafts are worth a verify row each: those whose chance to stand with all before them, the
+/// product of their `shares`, is at least `keep`; one at the least.
+pub fn worth(shares: &[f32], keep: f32) -> usize {
+    let mut p = 1f32;
+    let sure = shares.iter().take_while(|&&s| {
+        p *= s;
+        p >= keep
+    });
+    sure.count().max(1).min(shares.len())
 }
 
 /// The `k` largest of `x` with their indices, largest first.
@@ -1352,6 +1382,16 @@ mod tests {
         let x = [0.5, 2.0, -1.0, 2.0, 3.5, 0.0];
         assert_eq!(top_k(&x, 3), vec![(3.5, 4), (2.0, 1), (2.0, 3)]);
         assert_eq!(top_k(&x, 1), vec![(3.5, 4)]);
+    }
+
+    #[test]
+    fn drafts_worth_a_row() {
+        let s = [0.9, 0.8, 0.5, 0.9, 0.4];
+        assert_eq!(worth(&s, 0.3), 4); // 0.9, 0.72, 0.36, 0.324, 0.13
+        assert_eq!(worth(&s, 0.5), 2);
+        assert_eq!(worth(&s, 0.0), 5);
+        assert_eq!(worth(&[0.1, 0.9], 0.3), 1);
+        assert_eq!(worth(&[], 0.3), 0);
     }
 
     #[test]

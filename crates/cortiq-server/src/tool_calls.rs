@@ -760,6 +760,7 @@ fn extract_hermes(text: &str, tools: &[Value], open: &str, close: &str) -> (Stri
         let parsed = serde_json::from_str::<Value>(body)
             .ok()
             .or_else(|| parse_nanbeige_function(body))
+            .or_else(|| parse_atem_call(body, tools))
             .or_else(|| parse_arg_key_call(body, tools));
         match parsed {
             Some(v) if v.get("name").map(|n| n.is_string()) == Some(true) => {
@@ -835,6 +836,37 @@ fn parse_arg_key_call(body: &str, tools: &[Value]) -> Option<Value> {
         return None;
     }
     Some(serde_json::json!({"name": name, "arguments": args}))
+}
+
+/// Muse Glimmer's call, normalised to the JSON shape:
+/// `<atem:invoke name="NAME"><atem:parameter name="K">V</atem:parameter>…</atem:invoke>`
+/// inside `<atem:function_calls>`. Names are attribute-escaped; a value is the
+/// text as it stands (its spaces are part of it) and takes the type the tool
+/// declares.
+fn parse_atem_call(body: &str, tools: &[Value]) -> Option<Value> {
+    let unescape = |s: &str| s.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    let attr = |s: &str, tag: &str| -> Option<(String, usize)> {
+        let at = s.find(tag)? + tag.len();
+        let end = s[at..].find("\">")? + at;
+        Some((unescape(&s[at..end]), end + 2))
+    };
+    let (name, at) = attr(body, "<atem:invoke name=\"")?;
+    let mut rest = &body[at..];
+    rest = &rest[..rest.rfind("</atem:invoke>")?];
+    let props = tools
+        .iter()
+        .filter_map(|tool| tool.get("function").or(Some(tool)))
+        .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+        .and_then(|f| f.get("parameters"))
+        .and_then(|p| p.get("properties"));
+    let mut args = Map::new();
+    while let Some((key, at)) = attr(rest, "<atem:parameter name=\"") {
+        let end = rest[at..].find("</atem:parameter>")? + at;
+        let declared = props.and_then(|p| p.get(&key)).and_then(|p| p.get("type"));
+        args.insert(key, typed_value(rest[at..end].to_string(), declared));
+        rest = &rest[end + "</atem:parameter>".len()..];
+    }
+    (!name.is_empty()).then(|| serde_json::json!({"name": name, "arguments": args}))
 }
 
 /// Nanbeige's XML tool grammar, normalised to the JSON shape:
@@ -1918,6 +1950,26 @@ mod tests {
         );
         assert_eq!(calls.len(), 1);
         assert_eq!(args(&calls[0])["city"], "New\nYork");
+    }
+
+    /// Muse Glimmer: each call its own block, values typed by the schema,
+    /// strings kept as written.
+    #[test]
+    fn atem_calls_inside_tool_call() {
+        let tools = vec![serde_json::json!({"type": "function", "function": {"name": "book", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "days": {"type": "integer"}, "tags": {"type": "array"}, "code": {"type": "string"}}}}})];
+        let one = |p: &str| format!("<tool_call><atem:function_calls>\n<atem:invoke name=\"book\">\n{p}</atem:invoke>\n</atem:function_calls></tool_call>");
+        let text = format!(
+            "On it.\n\n{}{}",
+            one("<atem:parameter name=\"city\">New\nYork </atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n"),
+            one("<atem:parameter name=\"tags\">[\"a\", 1]</atem:parameter>\n<atem:parameter name=\"code\">42</atem:parameter>\n")
+        );
+        let (plain, calls) = extract_tool_calls(&text, Some(&tools));
+        assert_eq!(plain, "On it.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "book");
+        assert_eq!(args(&calls[0]), serde_json::json!({"city": "New\nYork ", "days": 3}));
+        assert_eq!(args(&calls[1]), serde_json::json!({"tags": ["a", 1], "code": "42"}));
     }
 
     // ── MiniCPM5 ──

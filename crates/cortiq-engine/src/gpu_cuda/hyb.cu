@@ -529,6 +529,15 @@ extern "C" __global__ void hy_qk(const float* __restrict__ qraw, int qstride, co
 // A block of a routed row's bit set (Maxwell's block route, `hy_route_sel`).
 __device__ __forceinline__ bool routed(const u32* bm, int blk) { return (bm[blk >> 5] >> (blk & 31)) & 1u; }
 
+// The first key block of a row with a key inside its sliding window (an exact
+// mirror's record carries the window in word 7): the blocks before it weigh
+// nothing, and the decode attention leaves them out.
+__device__ __forceinline__ int first_blk(const int* ci, int n, int rb)
+{
+    const int win = ci && ci[5] == 0 ? ci[7] : 0;
+    return win > 0 ? max(0, n - win) / rb : 0;
+}
+
 // Decode attention of B rows at once, row b seeing the mirror's rows
 // [r0, r0 + n0 + b + 1) (the rows before the call, the call's rows up to its
 // own). S [B][nh][ncap], Mx [B][nh][nbcap], P [B][nbcap][nh][HD],
@@ -559,8 +568,10 @@ extern "C" __global__ void hy_scores(const float* __restrict__ qg, const u16* __
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
     const int n = n0 + b + 1;
     if (blk * rb >= n) return;
-    // keys left of the window take no weight
+    // keys left of the window take no weight, and a block of none but them
+    // leaves at once: no reader of S or Mx looks at it (`first_blk`)
     const int lo = win > 0 ? max(0, n - win) : 0;
+    if ((blk + 1) * rb <= lo) return;
     float qv[HPK][DPL];
 #pragma unroll
     for (int j = 0; j < HPK; j++)
@@ -614,7 +625,9 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
                                             u16* __restrict__ p1, u16* __restrict__ p2, int pstride,
                                             const float* __restrict__ ocf)
 {
-    __shared__ float sp[8][HD];
+    // the warps' sums of `SPJ` heads at a time: two barriers for them all
+    enum { SPJ = HPK < 4 ? HPK : 4 };
+    __shared__ float sp[8][SPJ][HD];
     // `extra`: a far field's block after the near ones (ci[5])
     int extra = 0;
     if (ci) {
@@ -628,14 +641,14 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
     const int g = blockIdx.y, blk = blockIdx.x, b = blockIdx.z, nh = nkv * HPK;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
     const int n = n0 + b + 1;
-    const int nblk = (n + rb - 1) / rb;
-    if (blk >= nblk) return;
+    const int nblk = (n + rb - 1) / rb, q0 = first_blk(ci, n, rb);
+    if (blk >= nblk || blk < q0) return;
     const float* Sb = S + (size_t)b * nh * ncap;
     float mx[HPK];
 #pragma unroll
     for (int j = 0; j < HPK; j++) {
         float m = -INF;
-        for (int q = lane; q < nblk + extra; q += 32) m = fmaxf(m, Mx[((size_t)b * nh + g * HPK + j) * nbcap + q]);
+        for (int q = q0 + lane; q < nblk + extra; q += 32) m = fmaxf(m, Mx[((size_t)b * nh + g * HPK + j) * nbcap + q]);
         for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(FULL, m, o));
         // a learned sink logit joins the max (and, block 0, the weights) with no value
         if (sink) m = fmaxf(m, sink[g * HPK + j]);
@@ -670,15 +683,19 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
     if (lane == 0)
         for (int j = 0; j < HPK; j++) se[warp][j] = es[j];
 #pragma unroll
-    for (int j = 0; j < HPK; j++) {
+    for (int j0 = 0; j0 < HPK; j0 += SPJ) {
         __syncthreads();
 #pragma unroll
-        for (int t = 0; t < DPL; t++) sp[warp][lane * DPL + t] = acc[j][t];
+        for (int j = 0; j < SPJ; j++)
+            if (j0 + j < HPK)
+#pragma unroll
+                for (int t = 0; t < DPL; t++) sp[warp][j][lane * DPL + t] = acc[j0 + j][t];
         __syncthreads();
-        for (int d = tid; d < HD; d += blockDim.x) {
+        for (int o = tid; o < min((int)SPJ, HPK - j0) * HD; o += blockDim.x) {
+            const int j = o / HD, d = o % HD;
             float s = 0.0f;
-            for (int w = 0; w < NW; w++) s = __fadd_rn(s, sp[w][d]);
-            Pb[((size_t)blk * nh + g * HPK + j) * HD + d] = s;
+            for (int w = 0; w < NW; w++) s = __fadd_rn(s, sp[w][j][d]);
+            Pb[((size_t)blk * nh + g * HPK + j0 + j) * HD + d] = s;
         }
     }
     if (tid < HPK) {
@@ -699,7 +716,7 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
         __threadfence();
         if (tid == 0) {
             int* c = cnt + b * nkv + g;
-            last = atomicAdd(c, 1) == nblk - 1;
+            last = atomicAdd(c, 1) == nblk - q0 - 1;
             if (last) atomicExch(c, 0);
         }
         __syncthreads();
@@ -708,8 +725,8 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
         for (int o = tid; o < HPK * HD; o += blockDim.x) {
             const int h = g * HPK + o / HD, d = o % HD;
             float tot = 0.0f, s = 0.0f;
-            for (int q = 0; q < nblk; q++) tot = __fadd_rn(tot, Eb[(size_t)q * nh + h]);
-            for (int q = 0; q < nblk; q++) s = __fadd_rn(s, Pb[((size_t)q * nh + h) * HD + d]);
+            for (int q = q0; q < nblk; q++) tot = __fadd_rn(tot, Eb[(size_t)q * nh + h]);
+            for (int q = q0; q < nblk; q++) s = __fadd_rn(s, Pb[((size_t)q * nh + h) * HD + d]);
             float a = tot > 0.0f ? __fdiv_rn(s, tot) : s;
             if (gate) a = __fmul_rn(a, sigm(gate[((size_t)b * nh + h) * HD + d]));
             const size_t at = (size_t)b * pstride + (size_t)h * HD + d;
@@ -759,14 +776,14 @@ extern "C" __global__ void hy_finish(const float* __restrict__ P, const float* _
     }
     const int h = blockIdx.x, b = blockIdx.y;
     const int n = n0 + b + 1;
-    const int nblk = (n + rb - 1) / rb + extra;
+    const int nblk = (n + rb - 1) / rb + extra, q0 = first_blk(ci, n, rb);
     const float* Pb = P + (size_t)b * nbcap * nh * HD;
     const float* Eb = E + (size_t)b * nbcap * nh;
     float tot = 0.0f;
-    for (int q = 0; q < nblk; q++) tot = __fadd_rn(tot, Eb[(size_t)q * nh + h]);
+    for (int q = q0; q < nblk; q++) tot = __fadd_rn(tot, Eb[(size_t)q * nh + h]);
     for (int d = threadIdx.x; d < HD; d += blockDim.x) {
         float s = 0.0f;
-        for (int q = 0; q < nblk; q++) s = __fadd_rn(s, Pb[((size_t)q * nh + h) * HD + d]);
+        for (int q = q0; q < nblk; q++) s = __fadd_rn(s, Pb[((size_t)q * nh + h) * HD + d]);
         float a = tot > 0.0f ? __fdiv_rn(s, tot) : s;
         if (gate) a = __fmul_rn(a, sigm(gate[((size_t)b * nh + h) * HD + d]));
         const size_t at = (size_t)b * pstride + (size_t)h * HD + d;
@@ -3596,6 +3613,36 @@ extern "C" __global__ void hy_norm_add(float* __restrict__ h, const float* __res
     const float inv = 1.0f / (float)sqrt(tot / (double)hidden + (double)eps);
     float* hr = h + (size_t)r * hidden;
     for (int i = tid; i < hidden; i += blockDim.x)
+        hr[i] = __fadd_rn(hr[i], __fmul_rn(__fmul_rn(yr[i], inv), gemma ? 1.0f + w[i] : w[i]));
+}
+
+// `hy_norm_add` spread over the card as `hy_rmsnorm2` is: block (chunk, r)
+// sums the squares of the whole row and adds its 1024 columns.
+extern "C" __global__ void hy_norm_add2(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ w,
+                                        int hidden, float eps, int gemma)
+{
+    PDL_PRO();
+    __shared__ float red[32];
+    const int chunk = blockIdx.x, r = blockIdx.y;
+    const int T = blockDim.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = T >> 5;
+    const float* yr = y + (size_t)r * hidden;
+    float s = 0.0f;
+    for (int i = tid * 4; i < hidden; i += T * 4) {
+        const float4 v = *(const float4*)(yr + i);
+        s = fmaf(v.x, v.x, s);
+        s = fmaf(v.y, v.y, s);
+        s = fmaf(v.z, v.z, s);
+        s = fmaf(v.w, v.w, s);
+    }
+    for (int k = 16; k > 0; k >>= 1) s = __fadd_rn(s, __shfl_xor_sync(FULL, s, k));
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    double tot = 0.0;
+    for (int k = 0; k < NW; k++) tot += (double)red[k];
+    const float inv = 1.0f / (float)sqrt(tot / (double)hidden + (double)eps);
+    float* hr = h + (size_t)r * hidden;
+    const int c1 = min(hidden, (chunk + 1) * 1024);
+    for (int i = chunk * 1024 + tid; i < c1; i += T)
         hr[i] = __fadd_rn(hr[i], __fmul_rn(__fmul_rn(yr[i], inv), gemma ? 1.0f + w[i] : w[i]));
 }
 

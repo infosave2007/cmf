@@ -469,9 +469,16 @@ pub struct Pipeline {
     /// plain token's become context at the next round, a verify's are taken
     /// by the round that ran it.
     dflash_taps: std::sync::Mutex<Vec<(usize, Vec<f32>)>>,
+    /// The layers a calibration pass is walking (`calib_forward_from`).
+    calib_span: Option<(usize, usize)>,
     /// The sidecar's block is the trunk's only drafter (the model has no MTP
     /// block): the wgpu graphs keep its rows without being asked to.
     pub(crate) dflash_solo: bool,
+    /// The sidecar's rounds are as deep as its selector is sure of the drafts: those whose chance to hold with all
+    /// before them reaches this. None: the depth follows the last round's.
+    pub(crate) solo_keep: Option<f32>,
+    /// Rounds of that depth have won a judging window on this model: a losing stretch then rests them briefly.
+    solo_won: bool,
     /// The first position whose tapped rows a DFlash drafter can still
     /// read once the prompt is in (its layers' widest window back from the
     /// prompt's end): the prompt's chunks before it keep none.
@@ -592,6 +599,10 @@ pub struct Pipeline {
     graph_refused: std::sync::atomic::AtomicBool,
     /// Token embeddings are multiplied by this at input (Gemma: √hidden).
     pub embed_multiplier: f32,
+    /// What each row of the embedding table was divided by when the file was
+    /// written (Muse Glimmer stores its weightless input norm in the table).
+    /// Only the DFlash block undoes it. None = rows as the checkpoint has them.
+    pub embed_row_rms: Option<Vec<f32>>,
     /// Attention score scale (1/√head_dim unless the arch overrides —
     /// Gemma's query_pre_attn_scalar).
     pub attn_scale: f32,
@@ -611,6 +622,11 @@ pub struct Pipeline {
     /// the per-layer-geometry kernels because one of them slides. Set at
     /// load for Aion (`CMF_MIXED_GEOM=0` turns it off).
     pub uniform_full_layers: bool,
+    /// Plain x·w sandwich norms beside an output gate and sliding layers ride
+    /// the wgpu batch graph's plain tails, as Ripple's do. Set at load for
+    /// Muse Glimmer; other stacks with such norms keep the path they were
+    /// measured on.
+    pub sandwich_batch: bool,
     /// Prompt end of the current turn: the tail trim keeps every row a
     /// rollback to it still reads (`LayerKvCache::trim_window_anchored`),
     /// so the next chat turn can drop this turn's answer.
@@ -1831,6 +1847,8 @@ struct SoloRound {
     drafted: usize,
     hidden: Vec<f32>,
     logits: Vec<f32>,
+    /// A sampled round: the token drawn where the first draft did not hold.
+    forced: Option<u32>,
 }
 
 /// The decode loop's account of those rounds: how deep the next one drafts,
@@ -1882,6 +1900,10 @@ const SOLO_TRIAL: u32 = 6;
 const SOLO_JUDGE: u32 = 3;
 #[cfg(feature = "gpu")]
 const SOLO_REST: u32 = 32;
+/// The first wait of a drafter that has won a window on this model: text it reads badly comes in short stretches
+/// (Muse Glimmer's reasoning between two runs of code), and 32 plain tokens outlast them.
+#[cfg(feature = "gpu")]
+const SOLO_REST_WON: u32 = 8;
 #[cfg(feature = "gpu")]
 const SOLO_REST_MOST: u32 = 512;
 
@@ -2483,9 +2505,14 @@ impl Pipeline {
 
     /// The backend's automatic capacity split for a mapped transformer.
     /// Kept as a method so prefill and decode use the exact same boundary.
+    ///
+    /// A calibration pass walks `calib_span` alone and its weights leave the
+    /// card after it, so the split is taken over those layers: over the whole
+    /// stack it sent a 30B's layers 38–51 to the host, 23 s a window against 8.
     fn automatic_gpu_prefix(&self) -> Option<usize> {
         let (model, _, _, _) = self.weights.embed_tokens.graph_weight()?;
-        crate::gpu::automatic_layer_prefix(&model, self.num_layers, self.physical_layers)
+        let (from, upto) = self.calib_span.unwrap_or((0, self.num_layers));
+        crate::gpu::automatic_layer_prefix(&model, upto - from, self.physical_layers).map(|n| from + n)
     }
 
     /// Positions per batched pass of the layer-stack prefill for THIS
@@ -4912,9 +4939,7 @@ impl Pipeline {
             graph.read_logits(&mut lg);
             crate::gpu::hostprof_total(_mt0);
             lg.resize(self.vocab_size, 0.0);
-            if let Some(c) = self.final_softcap {
-                softcap_in_place(&mut lg, c, self.pool.as_deref());
-            }
+            self.finish_head_row(&mut lg);
             self.graph_logits = Some(lg);
         }
         graph.read_h(h);
@@ -5118,7 +5143,10 @@ impl Pipeline {
             dflash: None,
             dflash_rows: None,
             dflash_taps: std::sync::Mutex::new(Vec::new()),
+            calib_span: None,
             dflash_solo: false,
+            solo_keep: None,
+            solo_won: false,
             dflash_tap_from: 0,
             #[cfg(target_os = "macos")]
             metal_verify: None,
@@ -5150,10 +5178,12 @@ impl Pipeline {
             want_first_logits: false,
             first_logits: None,
             embed_multiplier: 1.0,
+            embed_row_rms: None,
             attn_scale: 1.0 / (head_dim as f32).sqrt(),
             swa: None,
             swa_trim: None,
             uniform_full_layers: false,
+            sandwich_batch: false,
             swa_trim_anchor: usize::MAX,
             chunk_min_rows: 32,
             o1_chunk_prefix: false,
@@ -7080,6 +7110,7 @@ impl Pipeline {
             self.graph_logits = None;
         }
         self.swa_trim_anchor = input_ids.len();
+        self.tokenizer.begin_reply(input_ids);
         self.dflash_tap_from = match &self.dflash {
             Some(d) if (0..d.g.layers).all(|l| d.g.window_of(l) > 0) => {
                 let w = (0..d.g.layers).map(|l| d.g.window_of(l)).max().unwrap_or(0);
@@ -7321,8 +7352,10 @@ impl Pipeline {
             && spec_wanted;
         // A trunk without a draft block of its own (Ripple): a DFlash sidecar
         // drafts a round in one block and the batch graph verifies it, the
-        // rows of drafts that did not hold let go. Plain greedy only, so the
-        // text is the plain path's. `CMF_GRAPH_SPEC=0` keeps plain tokens.
+        // rows of drafts that did not hold let go. The text is the plain
+        // path's: greedy by argmax, anything else by the plain sampler's own
+        // draw over each verified row (`solo_sample_on`). `CMF_GRAPH_SPEC=0`
+        // keeps plain tokens.
         #[cfg(feature = "gpu")]
         let solo_spec = self.speculative
             && graph_on
@@ -7331,16 +7364,20 @@ impl Pipeline {
             && task_mask.is_none()
             && self.dyn_router.is_none()
             && (!self.o1_active() || self.o1_spec())
-            && self.sampler_config.temperature < 1e-6
-            && !penalized
+            && ((self.sampler_config.temperature < 1e-6 && !penalized)
+                || (solo_sample_on() && self.clover.is_none() && self.dash.as_ref().is_none_or(|d| d.guard.is_none())))
             && spec_env.as_deref() != Some("0")
             && (self.dflash.is_some() || solo_script().is_some());
         #[cfg(feature = "gpu")]
         let solo_pin: Option<usize> =
             std::env::var("CMF_GRAPH_SPEC_K").ok().and_then(|v| v.parse().ok()).filter(|k| (1..=SOLO_K_MOST).contains(k));
         #[cfg(feature = "gpu")]
+        if solo_pin.is_some() {
+            self.solo_keep = None;
+        }
+        #[cfg(feature = "gpu")]
         let mut solo =
-            SoloSpec { k: solo_pin.unwrap_or(4), rest: 3, back: SOLO_REST, plain_ms: 0.0, plain_n: 0, round_ms: 0.0, rounds: 0, win_ms: 0.0, win_tok: 0, last: None, first: true };
+            SoloSpec { k: solo_pin.unwrap_or(if self.solo_keep.is_some() { SOLO_K_MOST } else { 4 }), rest: 3, back: if self.solo_won { SOLO_REST_WON } else { SOLO_REST }, plain_ms: 0.0, plain_n: 0, round_ms: 0.0, rounds: 0, win_ms: 0.0, win_tok: 0, last: None, first: true };
         // The host fused pair is an optimization, not a verifier. On real
         // q4tp Qwen3.5 a near-tied row produced a different greedy argmax
         // from two serial target forwards. That makes a seemingly accepted
@@ -9198,6 +9235,10 @@ impl Pipeline {
                                 solo.win_tok = 0;
                             } else if solo.rounds >= SOLO_TRIAL {
                                 // a winning window starts over, so the verdict follows the text
+                                if self.solo_keep.is_some() {
+                                    self.solo_won = true;
+                                    solo.back = SOLO_REST_WON;
+                                }
                                 solo.rounds = 0;
                                 solo.win_ms = 0.0;
                                 solo.win_tok = 0;
@@ -9207,11 +9248,11 @@ impl Pipeline {
                 }
                 if solo.rest == 0 && generated + 1 < max_tokens {
                     let k = solo.k.min(max_tokens - generated);
-                    match self.solo_spec_round(t_next, next_pos, &all_ids, k) {
+                    match self.solo_spec_round(t_next, next_pos, &all_ids, (penalty_from, bounded_native), k) {
                         Some(r) => {
                             drafted += r.drafted;
                             accepted += r.accepted.len();
-                            if solo_pin.is_none() {
+                            if solo_pin.is_none() && self.solo_keep.is_none() {
                                 // two past what held: a round that held all of its drafts goes deeper
                                 solo.k = (r.accepted.len() + 2).clamp(2, SOLO_K_AUTO);
                             }
@@ -9241,6 +9282,7 @@ impl Pipeline {
                             }
                             next_pos += r.accepted.len() + 1;
                             hidden = r.hidden;
+                            self.spec_forced = r.forced;
                             self.graph_logits = Some(r.logits);
                             continue 'decode;
                         }
@@ -11602,14 +11644,14 @@ impl Pipeline {
         // the loop top takes the last verified id as `spec_forced`, which
         // is exactly what its argmax of the row would give. The full rows
         // stay for anything that reads them: sampling, penalties,
-        // confidence, the verify oracle, the logit dump.
+        // confidence, the verify oracle, the logit dump. A final soft cap
+        // (c·tanh(l/c)) is monotone: the argmax is the raw row's.
         // `CMF_METAL_DEV_ARGMAX=0` keeps the host path.
         #[cfg(target_os = "macos")]
         let greedy_dev = metal_native
             && !sampling
             && !greedy_pen
             && !self.confidence_on
-            && self.final_softcap.is_none()
             // The host acceptance argmax scans the WHOLE head row
             // (`lm_rows`), the sampler's own row only `vocab_size`: they
             // coincide exactly when the head has no padding rows, and
@@ -11627,7 +11669,6 @@ impl Pipeline {
             && !sampling
             && !greedy_pen
             && !self.confidence_on
-            && self.final_softcap.is_none()
             && self.vocab_size == lm_rows
             && std::env::var_os("CMF_LOGIT_DUMP").is_none()
             && std::env::var("CMF_CUDA_DEV_ARGMAX").as_deref() != Ok("0");
@@ -12311,11 +12352,7 @@ impl Pipeline {
         } else {
             let mut row = logits[a * lm_rows..(a + 1) * lm_rows].to_vec();
             row.resize(self.vocab_size, 0.0);
-            if let Some(c) = self.final_softcap {
-                for l in row.iter_mut() {
-                    *l = c * (*l / c).tanh();
-                }
-            }
+            self.finish_head_row(&mut row);
             self.graph_logits = Some(row);
         }
         let new_hidden = hiddens[a * self.hidden_size..(a + 1) * self.hidden_size].to_vec();
@@ -12454,6 +12491,15 @@ impl Pipeline {
         Some((drafts[..a].to_vec(), next_pos + a + 1, new_hidden))
     }
 
+    /// How many of a block's first `k` drafts a round verifies.
+    fn solo_depth(&self, shares: &[f32], k: usize) -> usize {
+        let shares = &shares[..k.min(shares.len())];
+        if self.dflash_solo && spec_time_level() > 0 {
+            eprintln!("solo-draft: shares {}", shares.iter().map(|s| format!("{s:.3}")).collect::<Vec<_>>().join(" "));
+        }
+        self.solo_keep.map_or(k, |keep| crate::dflash::worth(shares, keep))
+    }
+
     /// A round's drafts from the DFlash drafter: the block behind the anchor
     /// `t_next` at `next_pos`, its first `k` tokens. The block reads the
     /// context the trunk's rows before `next_pos` left; the tokens come from
@@ -12476,6 +12522,14 @@ impl Pipeline {
             let inv = 1.0 / self.embed_multiplier;
             h.iter_mut().for_each(|v| *v *= inv);
         }
+        // The same for a trunk that normalizes them (Muse Glimmer).
+        if let Some(rms) = self.embed_row_rms.as_ref().filter(|_| std::env::var("CMF_DFLASH_EMBED").as_deref() != Ok("scaled")) {
+            for (r, row) in h.chunks_exact_mut(hs).enumerate() {
+                let id = if r == 0 { t_next } else { d.g.mask_token };
+                let k = rms.get(id as usize).copied().unwrap_or(1.0);
+                row.iter_mut().for_each(|v| *v *= k);
+            }
+        }
         let pool = self.pool.as_deref();
         let t0 = std::time::Instant::now();
         d.settle(pool);
@@ -12488,8 +12542,8 @@ impl Pipeline {
             spec_stamp("d.block");
             let t_block = t0.elapsed();
             let n = k.min(rows - 1);
-            let (mut ids, _) = d.select_with(&hp, &logits, t_next, n);
-            ids.truncate(k);
+            let (mut ids, _, shares) = d.select_with(&hp, &logits, t_next, n);
+            ids.truncate(self.solo_depth(&shares, k));
             // `CMF_DFLASH_DEV_CHECK=1`: the host block on the same rows, and
             // how far the device's logits, selector rows and drafts are from it
             if std::env::var_os("CMF_DFLASH_DEV_CHECK").is_some() {
@@ -12500,7 +12554,7 @@ impl Pipeline {
                 // the device may score only the head's first rows (CUDA: the shortlist)
                 let width = logits.len() / n.max(1);
                 let hl: Vec<f32> = (0..n).flat_map(|j| hl[j * head.rows()..j * head.rows() + width].to_vec()).collect();
-                let (hids, _) = d.select(&out[hs..(n + 1) * hs], &hl, t_next);
+                let (hids, ..) = d.select(&out[hs..(n + 1) * hs], &hl, t_next);
                 let (mut dmax, mut ref_max, mut dsum, mut cnt) = (0f32, 0f32, 0f64, 0usize);
                 for (a, b) in logits.iter().zip(&hl) {
                     dmax = dmax.max((a - b).abs());
@@ -12552,8 +12606,8 @@ impl Pipeline {
         }
         spec_stamp("d.head");
         let t_head = t0.elapsed();
-        let (mut ids, _) = d.select(&out[hs..], &logits, t_next);
-        ids.truncate(k);
+        let (mut ids, _, shares) = d.select(&out[hs..], &logits, t_next);
+        ids.truncate(self.solo_depth(&shares, k));
         if self.dflash_solo && spec_time_level() > 0 {
             eprintln!(
                 "solo-draft: context {:.1} ms | block {:.1} ms | head {:.1} ms | selector {:.1} ms",
@@ -12577,7 +12631,7 @@ impl Pipeline {
     /// that held and of the tip. None: no round was made (plain greedy goes
     /// on), or the graph failed after admission (`graph_failed` is set).
     #[cfg(feature = "gpu")]
-    fn solo_spec_round(&mut self, t_next: u32, next_pos: usize, all_ids: &[u32], k: usize) -> Option<SoloRound> {
+    fn solo_spec_round(&mut self, t_next: u32, next_pos: usize, all_ids: &[u32], (penalty_from, bounded_native): (usize, bool), k: usize) -> Option<SoloRound> {
         self.dflash_taps_absorb();
         let t0 = std::time::Instant::now();
         let drafts: Vec<u32> = match solo_script() {
@@ -12629,12 +12683,49 @@ impl Pipeline {
             }
         }
         let t_verify = t0.elapsed();
-        // row i's argmax is the trunk's token after input i
-        let ids: Vec<u32> = (0..b).map(|i| sampler::argmax(&logits[i * lm_rows..(i + 1) * lm_rows])).collect();
-        let mut a = 0usize;
-        while a < drafts.len() && ids[a] == drafts[a] {
-            a += 1;
-        }
+        let cfg = self.sampler_config.clone();
+        let pen = cfg.repetition_penalty != 1.0 || cfg.presence_penalty != 0.0;
+        let (mut a, mut forced) = (0usize, None);
+        let ids: Vec<u32> = if cfg.temperature < 1e-6 && !pen && cfg.suppress_tokens.is_empty() {
+            // row i's argmax is the trunk's token after input i
+            let ids: Vec<u32> = (0..b).map(|i| sampler::argmax(&logits[i * lm_rows..(i + 1) * lm_rows])).collect();
+            while a < drafts.len() && ids[a] == drafts[a] {
+                a += 1;
+            }
+            ids
+        } else {
+            // the plain loop's draw over row i; a draft holds while the draw
+            // is it, and the first that is not takes the draft's place
+            let (mut ids, mut past) = (Vec::with_capacity(b), Vec::new());
+            while a < drafts.len() && forced.is_none() {
+                let mut row = logits[a * lm_rows..(a + 1) * lm_rows].to_vec();
+                row.resize(self.vocab_size, 0.0);
+                self.finish_head_row(&mut row);
+                let hist: &[u32] = if pen && a > 0 {
+                    past.clear();
+                    past.extend_from_slice(&all_ids[penalty_from..]);
+                    past.extend_from_slice(&drafts[..a]);
+                    &past
+                } else {
+                    &all_ids[penalty_from..]
+                };
+                let t = sampler::sample_with_scratch_pool(
+                    &row,
+                    &cfg,
+                    cfg.penalty_past(hist, bounded_native),
+                    &mut self.rng,
+                    &mut self.sampler_scratch,
+                    self.pool.as_deref(),
+                );
+                ids.push(t);
+                if t == drafts[a] {
+                    a += 1;
+                } else {
+                    forced = Some(t);
+                }
+            }
+            ids
+        };
         if std::env::var_os("CMF_SPEC_DBG").is_some() {
             eprintln!(
                 "solo-dbg: tip {t_next} at {next_pos} | context {:?} | drafts {drafts:?} | the trunk's {ids:?} | kept {a}",
@@ -12668,11 +12759,7 @@ impl Pipeline {
         }
         let mut row = logits[a * lm_rows..(a + 1) * lm_rows].to_vec();
         row.resize(self.vocab_size, 0.0);
-        if let Some(c) = self.final_softcap {
-            for l in row.iter_mut() {
-                *l = c * (*l / c).tanh();
-            }
-        }
+        self.finish_head_row(&mut row);
         if spec_time_level() > 0 {
             eprintln!(
                 "solo-round: draft {:.1} ms | verify {:.1} ms | commit {:.1} ms | kept {a} of {}",
@@ -12682,7 +12769,7 @@ impl Pipeline {
                 drafts.len()
             );
         }
-        Some(SoloRound { accepted: drafts[..a].to_vec(), drafted: drafts.len(), hidden: hiddens[a * hs..(a + 1) * hs].to_vec(), logits: row })
+        Some(SoloRound { accepted: drafts[..a].to_vec(), drafted: drafts.len(), hidden: hiddens[a * hs..(a + 1) * hs].to_vec(), logits: row, forced })
     }
 
     /// Micro-benchmark: two single-position forwards vs one fused pair
@@ -13477,6 +13564,53 @@ impl Pipeline {
             }
             Ok(())
         })();
+        self.nll_end();
+        result
+    }
+
+    /// Whether a calibration pass may start at a layer above the first one
+    /// ([`Self::calib_forward_from`]): every layer runs once, batched, and
+    /// reads nothing but the hidden state of the layer below.
+    pub fn layers_stream(&self) -> bool {
+        self.can_prefill_batched() && self.layer_map.is_none() && self.num_layers == self.physical_layers && self.value_blend.is_none()
+    }
+
+    /// [`Self::calib_forward`] on one window from the states an earlier pass
+    /// left: layers `from..upto` run on `input` (the window's hidden states
+    /// entering layer `from`; `None` = its token embeddings) with the capture
+    /// hooks, and the states entering layer `upto` are returned for the pass
+    /// after. The steps are those of a pass from the embeddings, so the
+    /// captured rows are too.
+    pub fn calib_forward_from(&mut self, ids: &[u32], input: Option<&[f32]>, from: usize, upto: usize, chunk: usize) -> Result<Vec<f32>, String> {
+        if !self.layers_stream() {
+            return Err("calibration span: this architecture has no pass above its first layer".into());
+        }
+        let hs = self.hidden_size;
+        if upto <= from || input.is_some_and(|h| h.len() != ids.len() * hs) || (input.is_none() && from != 0) {
+            return Err(format!("calibration span: layers {from}..{upto} on {} positions do not fit the kept states", ids.len()));
+        }
+        self.nll_begin()?;
+        self.calib_span = Some((from, upto));
+        let result: Result<Vec<f32>, String> = (|| {
+            let mut out = Vec::with_capacity(ids.len() * hs);
+            let mut pos = 0usize;
+            while pos < ids.len() {
+                let end = (pos + chunk.max(1)).min(ids.len());
+                let inp = match input {
+                    Some(h) => PrefillIn::Hidden(&h[pos * hs..end * hs]),
+                    None => PrefillIn::Ids(&ids[pos..end]),
+                };
+                out.extend_from_slice(&self.prefill_batch_span(inp, pos, None, from, upto));
+                self.nll_check_graph("calibration prefill", pos)?;
+                pos = end;
+            }
+            if crate::gptq_capture::capturing() {
+                let layers = &self.kv_cache.layers;
+                crate::gptq_capture::close_values(|l| layers.get(l).map(|c| c.attention_mass()));
+            }
+            Ok(out)
+        })();
+        self.calib_span = None;
         self.nll_end();
         result
     }
@@ -18024,6 +18158,7 @@ impl Pipeline {
         let lfm = self.short_conv_cfg.is_some() && self.weights.layers.iter().any(|lw| matches!(lw.attn, AttnKind::ShortConv(_)));
         if self.value_blend.is_none()
             && !lfm
+            && !self.sandwich_batch
             && !crate::gpu::cuda_active()
             && self
                 .weights
@@ -21752,6 +21887,9 @@ impl Pipeline {
         layers_run: Option<&mut usize>,
     ) -> crate::gpu::BatchGraphOutcome {
         crate::gpu::graph_kv16_note(self.graph_kv_id, self.kv16_allowed());
+        // Muse Glimmer's two-bit gate and up in a prompt chunk: the matrix
+        // units, as its four-bit matrices (`gpu_wgpu::q2_batch`).
+        let _q2_units = self.sandwich_batch.then(crate::gpu::enter_batch_q2_units);
         // SenseNova-Loop: the mHC kernels take two streams (the
         // CMF_MHC_GRAPH=0 knob keeps the host); MRoPE prompt rows ride the
         // per-row attention loop with their own angle tables.
@@ -22162,7 +22300,7 @@ impl Pipeline {
                 // graph none.
                 let g4 = self.global_attn.is_some() || self.attn_v_norm;
                 let lfm = self.short_conv_cfg.is_some();
-                let sandwich = g4 || self.value_blend.is_some() || lfm || crate::gpu::cuda_active();
+                let sandwich = g4 || self.value_blend.is_some() || lfm || self.sandwich_batch || crate::gpu::cuda_active();
                 layers.push(crate::gpu::GraphLayer {
                     engram: None,
                     mhc: crate::sensenova::graph_mhc(self.mhc.as_deref(), self.phys_layer(li)),
@@ -24312,9 +24450,7 @@ impl Pipeline {
                         // Graph produced logits (final-norm + lm_head folded in) —
                         // pad/cap to vocab and hand them to the sampler directly.
                         lg.resize(self.vocab_size, 0.0);
-                        if let Some(c) = self.final_softcap {
-                            softcap_in_place(&mut lg, c, self.pool.as_deref());
-                        }
+                        self.finish_head_row(&mut lg);
                         self.graph_logits = Some(lg);
                     }
                     return hh;
@@ -24399,9 +24535,7 @@ impl Pipeline {
                 if gl == upto_excl - from {
                     if !lg.is_empty() {
                         lg.resize(self.vocab_size, 0.0);
-                        if let Some(c) = self.final_softcap {
-                            softcap_in_place(&mut lg, c, self.pool.as_deref());
-                        }
+                        self.finish_head_row(&mut lg);
                         self.graph_logits = Some(lg);
                     }
                     crate::gpu::set_layer(-1);
@@ -25365,6 +25499,17 @@ impl Pipeline {
             self.hierarchical_head_logprobs(hidden, cm, &mut logits);
         }
         logits
+    }
+
+    /// A head row as a device graph returns it → the model's logits: the
+    /// multiplier first, then the soft cap, as `lm_head_forward` applies them.
+    fn finish_head_row(&self, row: &mut [f32]) {
+        if let Some(m) = self.logit_multiplier {
+            row.iter_mut().for_each(|l| *l *= m);
+        }
+        if let Some(c) = self.final_softcap {
+            softcap_in_place(row, c, self.pool.as_deref());
+        }
     }
 
     /// Two-level head (Cortiq Embryo): in place, logits[v] ← log p(v) =
@@ -27950,6 +28095,13 @@ fn metal_moe_graph_parts(m: &MoeFfn, hidden: usize) -> Option<crate::gpu::GpuMoe
 fn qwen4_mtp_sample_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_QWEN_MTP_SAMPLE").as_deref() != Ok("0"))
+}
+
+/// Sampled configs through the rounds of a DFlash sidecar on a trunk without a
+/// draft block of its own: `CMF_DFLASH_SAMPLE=0` keeps them on the plain path.
+#[cfg(feature = "gpu")]
+fn solo_sample_on() -> bool {
+    std::env::var("CMF_DFLASH_SAMPLE").as_deref() != Ok("0")
 }
 
 /// `CMF_FORCE_IDS=<file>` (diagnostics): decode step n commits the n-th
@@ -31593,6 +31745,40 @@ mod tests {
         assert!(FFN_PROBE.with(|probe| probe.borrow().is_none()));
         assert!(p.kv_history.is_empty());
         assert!(!p.graph_failed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// A row a device graph hands back ends as the host head's does: the
+    /// multiplier, then the soft cap. Capped before it is scaled, a row of
+    /// large logits is all ties and loses its argmax.
+    #[test]
+    fn device_head_row_matches_the_host_head() {
+        let mut p = create_test_pipeline(8, 16, 2, 1, 4, 1, 64);
+        let hidden: Vec<f32> = (0..8).map(|i| (i as f32 - 3.5) * 900.0).collect();
+        let mut raw = p.lm_head_forward(&hidden);
+        assert!(raw.iter().any(|v| v.abs() > 200.0), "rows past the cap");
+        p.logit_multiplier = Some(0.196_116_14);
+        p.final_softcap = Some(20.0);
+        let host = p.lm_head_forward(&hidden);
+        p.finish_head_row(&mut raw);
+        assert_eq!(raw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), host.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+
+    /// A calibration pass that goes on from the states of the pass before
+    /// hands on what a pass from the embeddings does.
+    #[test]
+    fn calibration_states_carry_over_layer_passes() {
+        let ids: Vec<u32> = (0..13).map(|i| (i * 5 % 16) as u32).collect();
+        let mut p = create_test_pipeline(8, 16, 2, 1, 4, 5, 64);
+        assert!(p.layers_stream());
+        let bits = |h: &[f32]| h.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let two = p.calib_forward_from(&ids, None, 0, 2, 4).unwrap();
+        assert_eq!(two.len(), ids.len() * 8);
+        let four = p.calib_forward_from(&ids, Some(&two), 2, 4, 4).unwrap();
+        assert_eq!(bits(&four), bits(&p.calib_forward_from(&ids, None, 0, 4, 4).unwrap()));
+        let five = p.calib_forward_from(&ids, Some(&four), 4, 5, 4).unwrap();
+        assert_eq!(bits(&five), bits(&p.calib_forward_from(&ids, None, 0, 5, 4).unwrap()));
+        assert!(p.calib_forward_from(&ids, Some(&four[1..]), 4, 5, 4).is_err());
+        assert!(p.calib_forward_from(&ids, None, 2, 4, 4).is_err());
     }
 
     #[test]

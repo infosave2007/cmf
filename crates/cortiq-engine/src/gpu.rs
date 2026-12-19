@@ -4717,6 +4717,31 @@ pub fn prefill_fast_gemm() -> bool {
     PREFILL_FAST_GEMM.with(|c| c.get())
 }
 
+thread_local! {
+    static BATCH_Q2_UNITS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Restores the previous flag on drop.
+pub struct BatchQ2UnitsGuard(bool);
+
+impl Drop for BatchQ2UnitsGuard {
+    fn drop(&mut self) {
+        BATCH_Q2_UNITS.with(|c| c.set(self.0));
+    }
+}
+
+/// Let this thread's batch graphs run two-bit prompt GEMMs on the matrix
+/// units for the guard's lifetime (f16 operands, as the four-bit ones; see
+/// `gpu_wgpu::q2_batch`).
+pub fn enter_batch_q2_units() -> BatchQ2UnitsGuard {
+    BatchQ2UnitsGuard(BATCH_Q2_UNITS.with(|c| c.replace(true)))
+}
+
+/// Whether `enter_batch_q2_units` is in force on this thread.
+pub fn batch_q2_units() -> bool {
+    BATCH_Q2_UNITS.with(|c| c.get())
+}
+
 /// The largest finite f16. An operand the matrix-unit attention casts to
 /// f16 must stay within it, or the cast overflows to inf.
 pub const F16_MAX: f32 = 65504.0;

@@ -727,6 +727,16 @@ mod tests {
         assert_eq!(py_str_repr("a\nb'\"\\"), r#"'a\nb\'"\\'"#);
     }
 
+    /// Jinja2 takes a bare `a if b else c` as a keyword argument; minijinja
+    /// before 2.24 wanted it in parentheses and refused the whole template
+    /// (Muse Glimmer names its tool results that way).
+    #[test]
+    fn keyword_argument_takes_a_bare_conditional() {
+        let tpl = "{%- set ns = namespace(name=id if id else '') -%}[{{ ns.name }}]";
+        assert_eq!(render(tpl, serde_json::json!({"id": "c1"})).unwrap(), "[c1]");
+        assert_eq!(render(tpl, serde_json::json!({"id": null})).unwrap(), "[]");
+    }
+
     #[test]
     fn strftime_utc_matches_python() {
         // 2026-11-20 10:53:30 UTC, a Friday.

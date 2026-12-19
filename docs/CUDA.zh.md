@@ -82,7 +82,7 @@ prompt eval time =    8334.96 ms / 20283 tokens (    0.41 ms per token,  2433.49
 
 Qwen3.5 系列的混合模型（`qwen3_5`：GDN 混合器与带门和 Q/K 归一化的全局注意力，稠密 FFN，一个 MTP
 块；Qwen3.8-27B）走后端的第二条分支，草稿及其验证也都在显卡上，见[混合模型](#qwen35-系列混合模型)。
-Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`），DeepSeek-V4.1-Flash 也是（`gpu_cuda/hyb/dsv41.rs`，见 [DeepSeek-V4.1-Flash](#显存小于文件的显卡上的-deepseek-v41-flash)）。Nemotron Labs Dory（`dory`，循环的 nGPT）连同 turbo 文件运行在混合分支的内核上，见 [Dory](#dory循环的-ngpt)。其余的（其他 MoE、夹层归一化、这些之外的
+Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`），DeepSeek-V4.1-Flash 也是（`gpu_cuda/hyb/dsv41.rs`，见 [DeepSeek-V4.1-Flash](#显存小于文件的显卡上的-deepseek-v41-flash)）。Nemotron Labs Dory（`dory`，循环的 nGPT）连同 turbo 文件运行在混合分支的内核上，见 [Dory](#dory循环的-ngpt)。Muse Glimmer 1.5 30B（`muse_glimmer`：夹层归一化、输出门、每三个滑动窗口层接一个全局层）也在这里运行，文件旁附 DFlash-2 草稿器。其余的（其他 MoE、夹层归一化、这些之外的
 输出门）在改动任何状态之前被拒绝，模型走 CPU 路径；`CMF_CUDA_DEBUG=1` 打印原因。
 
 ## 工作方式
@@ -895,7 +895,11 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `CMF_HYB_ATT_ROWS=N` | 提示块每次注意力 GEMM 处理的行数，默认 128 |
 | `CMF_HYB_KT=N` | 混合模型第 N 个词元的内核时间 |
 | `CMF_KV_REUSE=0` | 聊天的每一轮都从头读取 |
-| `CMF_DFLASH=1` | 文件旁的 DFlash 边车为它赢得的轮次写草稿（`CMF_DFLASH_PICK=dflash\|mtp` 固定其中一个） |
+| `CMF_DFLASH=1` | 文件旁的 DFlash 边车为它赢得的轮次写草稿（`CMF_DFLASH_PICK=dflash\|mtp` 固定其中一个）。显卡装得下两个文件时，Muse Glimmer 会自动使用它；`CMF_DFLASH=0` 关闭 |
+| `CMF_DFLASH_KEEP=P` | Muse Glimmer：只要一个草稿连同它之前的全部草稿成立的概率不低于 `P`，就为它验证一行（CUDA 默认 0.25，Vulkan 默认 0.4；0 表示验证整块） |
+| `CMF_HYB_HEAD_TC=0\|1` | `q8_2f` 输出头在张量核心上计算：一次验证的所有行只读取一遍权重，并与 DFlash 草稿器共用显卡上的同一份副本（Muse Glimmer 默认开启） |
+| `CMF_HYB_NORM_SPREAD=0\|1` | 解码行的 sandwich norm 分散到多个 block（Muse Glimmer 默认开启） |
+| `CMF_BATCH_Q2=0\|1` | Vulkan：提示词中的两位矩阵在矩阵单元上计算，验证时每四行只读取一遍权重（Muse Glimmer 默认开启） |
 | `CMF_CUDA_DEBUG=1` | 图被拒绝的原因，以及退出时的解码和提示汇总 |
 | `CMF_DORY_CUDA=0` | 在 `CMF_GPU=cuda` 下让 Dory 走 CPU |
 | `CMF_DORY_BIG=0` | Dory 的提示走张量核矩阵向量乘，每次 16 行 |

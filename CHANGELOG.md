@@ -7,7 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Muse Glimmer 1.5 30B (text): `cortiq convert` folds its normalized embedding, sandwich norms and output gate into the
+  file, and the CPU, CUDA and Vulkan graphs run it. Its replies decode as `<think>` and `<tool_call>`, so `cortiq run`
+  and `cortiq serve` give reasoning, text and tool calls apart. Its DFlash-2 drafter goes beside the file
+  (`--dflash-sidecar`) and drafts without being asked to when the card holds both files whole (`CMF_DFLASH=0` leaves
+  it out).
+  A round verifies as many drafts as the drafter's own scores make worth a row (`CMF_DFLASH_KEEP`). On CUDA its `q8_2f`
+  head runs on the tensor cores, read once for all rows of a verify (`CMF_HYB_HEAD_TC=0|1`). On Vulkan its two-bit gate
+  and up run on the matrix units in a prompt, as the four-bit matrices do, and read their weights once for four rows of
+  a verify (`CMF_BATCH_Q2=0|1`).
+- A DFlash drafter on a trunk without a draft head also drafts sampled answers: every verified row is drawn by the plain
+  sampler and a draft holds while the draw is it. `CMF_DFLASH_SAMPLE=0` keeps the plain path.
+- `cortiq quantize-gptq --calib-chunk-layers N`: a pass goes on from the layer states the pass before left instead of
+  running the model again from its embeddings, so every layer runs once whatever the number of passes
+  (`CMF_GPTQ_STREAM=0`: as before). The files are the same.
+- `cortiq quantize-gptq --codec q4tp --also-output q2tp=PATH`: the q2tp file of the same calibration, for the price of
+  one more sweep of its gate and up projections.
+
 ### Fixed
+- Chat templates that pass a bare `a if b else c` as a keyword argument (`namespace(name=id if id else '')`,
+  Muse Glimmer) were refused whole and the prompt fell back to ChatML. minijinja 2.24 reads them.
+- Logits read back from a GPU graph were soft-capped without the model's logit multiplier, and models with a multiplier
+  alone (Granite) were sampled from unscaled logits there. Greedy answers of those models were not affected.
+- `cortiq quantize-gptq` on a GPU: the calibration model's weights leave the card before the folds. Those of a 30B had
+  filled 24 GB by the sixth pass, and the widest matrices were inverted on the host for minutes each.
+- The same calibration with `--calib-chunk-layers`: the layers past the card's budget ran on the host although a pass
+  holds only its own few. On an L4 (24 GB) the last 14 layers of a 30B take 9 s a window instead of 23 and more.
 - Table memory: an unknown Russian word with "ё" was named twice in a refusal, the second time with "е".
 
 ## [0.9.53] — 2026-12-18

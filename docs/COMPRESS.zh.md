@@ -319,6 +319,10 @@ cortiq quantize-gptq model-f16.cmf --codec q4tp --calib-model model-q8_2f.cmf \
 
 窗口在记录内部构建，从不把两个提示拼接在一起。
 
+一次运行可以写出两个小文件：在 `--codec q4tp` 旁加上 `--also-output q2tp=model-q2tp.cmf`，`gate` 和 `up` 会在已有的
+Hessian 上再以 2 位量化一遍。模型大于显存时，`--calib-chunk-layers N` 每次只保留 `N` 层的 Hessian；每一层仍然只计算
+一次，从上一遍留在内存中的状态继续。
+
 ## 4. 延伸阅读
 
 - [面向任务压缩语言模型](research/TASK_COMPRESSION_ARTICLE.zh.md)：方法以及在
