@@ -37,6 +37,9 @@ pub const TOOL_MARKUP_TOKENS: &[&str] = &[
     "</function>",
     "<param",
     "</param>",
+    "[TOOL_CALLS]",
+    "[CALL_ID]",
+    "[ARGS]",
 ];
 
 /// Thinking markers that decode as TEXT even when the vocabulary marks them
@@ -48,7 +51,7 @@ pub const TOOL_MARKUP_TOKENS: &[&str] = &[
 /// closer was dropped and the whole reply, the answer included, was filed
 /// under the reasoning with an empty `content`. This list gives every
 /// vocabulary the non-special behaviour.
-pub const THINK_MARKUP_TOKENS: &[&str] = &["<think>", "</think>"];
+pub const THINK_MARKUP_TOKENS: &[&str] = &["<think>", "</think>", "[THINK]", "[/THINK]"];
 
 /// Inkling 2's turn markers: a model turn is `<|message_model|>` (a tool
 /// call's name after it), then `<|content_thinking|>`, `<|content_text|>` or
@@ -899,7 +902,7 @@ impl Tokenizer {
         })
     }
 
-    fn is_tekken(&self) -> bool {
+    pub fn is_tekken(&self) -> bool {
         !self.tekken_ranks.is_empty()
     }
 
@@ -1869,6 +1872,12 @@ impl Tokenizer {
                     out.push_str(content);
                 }
             }
+        }
+        if matches!(enable_thinking, Some(false))
+            && self.token_to_id("[THINK]").is_some()
+            && self.token_to_id("[/THINK]").is_some()
+        {
+            out.push_str("[THINK][/THINK]");
         }
         out
     }

@@ -133,7 +133,11 @@ const modelTest = (() => {
     // An answer without a visible word still took the reading.
     r.first = r.first || r.readMs || total;
     // A model that reasons though asked not to: the answer is what follows.
-    r.text = r.text.slice(r.text.lastIndexOf("</think>") + 1 ? r.text.lastIndexOf("</think>") + 8 : 0).trim();
+    const closeTag = ["</think>", "[/THINK]"]
+      .map((tag) => [r.text.lastIndexOf(tag), tag.length])
+      .filter(([idx]) => idx >= 0)
+      .sort((a, b) => b[0] - a[0])[0];
+    r.text = (closeTag ? r.text.slice(closeTag[0] + closeTag[1]) : r.text).trim();
     return r;
   }
 
