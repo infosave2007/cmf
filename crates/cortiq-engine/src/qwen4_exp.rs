@@ -12196,6 +12196,15 @@ mod tests {
         /// What separates the card's f32 sums from the host path on this stack (measured: 2e-6 on Metal).
         const CARD_TOL: f32 = 1e-4;
 
+        /// The same against the host on this card. Matrix units take f16 operands in prompt frames, about 1e-4 of
+        /// the logits here, and that can turn a close choice (the experts, the blocks the QSA index keeps): on an L4
+        /// 3.3e-3 in one row of two prompts, 2e-6 with `CMF_COOP=0`. The host alone moves by up to 0.3 when the
+        /// embeddings' last f16 bits change. The bound is the one of these kernels' own test (`pair_coop_matches_scalar`);
+        /// a loop that went wrong is off by `moved`, half the logits.
+        fn card_tol() -> f32 {
+            if crate::gpu_wgpu::coop_matrix_active() { 3e-2 } else { CARD_TOL }
+        }
+
         /// One pass through the unrolled path (the slot map of a one-pass adapter is the identity, and the loop
         /// has no act): the stock frames' logits, bit for bit. Two streams and four: with four the mixes are the
         /// HC v3 kernels where the adapter builds them.
@@ -12266,14 +12275,14 @@ mod tests {
                 let stock_host = rows(&fx, None, &ids, prompt, false);
                 let base = apart(&rows(&fx, None, &ids, prompt, true), &stock_host);
                 eprintln!("qwen4 loop card: stock stack, a prompt of {prompt}: card vs host {base:.3e}");
-                assert!(base <= CARD_TOL, "the stock stack on the card: {base}");
+                assert!(base <= card_tol(), "the stock stack on the card: {base}");
                 for passes in [2, 3] {
                     let card = rows(&fx, Some(loop_adapter(&fx, passes, 0.3)), &ids, prompt, true);
                     let host = rows(&fx, Some(loop_adapter(&fx, passes, 0.3)), &ids, prompt, false);
                     let (d, moved) = (apart(&card, &host), apart(&host, &stock_host));
                     eprintln!("qwen4 loop card: T={passes}, a prompt of {prompt}: card vs host {d:.3e}, looped vs stock {moved:.3e}");
                     assert!(moved >= 0.05, "T={passes}: the loop moves the logits ({moved})");
-                    assert!(d <= CARD_TOL, "T={passes}, a prompt of {prompt}: {d}");
+                    assert!(d <= card_tol(), "T={passes}, a prompt of {prompt}: {d}");
                 }
             }
         }
@@ -12291,6 +12300,9 @@ mod tests {
             let prompt = crate::gpu_wgpu::qwen4::TROWS + 44;
             let ids = ids(prompt + 4);
             let stock_host = rows(&fx, None, &ids, prompt, false);
+            let base = apart(&rows(&fx, None, &ids, prompt, true), &stock_host);
+            eprintln!("qwen4 loop card: stock stack, a prompt of {prompt}: card vs host {base:.3e}");
+            assert!(base <= card_tol(), "the stock stack on the card: {base}");
             for passes in [2, 3] {
                 let before = super::super::LOOP_STREAMED.load(std::sync::atomic::Ordering::Relaxed);
                 let card = rows(&fx, Some(loop_adapter(&fx, passes, 0.3)), &ids, prompt, true);
@@ -12299,7 +12311,7 @@ mod tests {
                 let (d, moved) = (apart(&card, &host), apart(&host, &stock_host));
                 eprintln!("qwen4 loop card: T={passes}, a prompt of {prompt} ({streamed} tokens streamed): card vs host {d:.3e}, looped vs stock {moved:.3e}");
                 assert!(moved >= 0.05, "T={passes}: the loop moves the logits ({moved})");
-                assert!(d <= CARD_TOL, "T={passes}, a prompt of {prompt}: {d}");
+                assert!(d <= card_tol(), "T={passes}, a prompt of {prompt}: {d}");
             }
         }
 
@@ -12325,7 +12337,7 @@ mod tests {
                 got.extend(ids[8..].iter().map(|id| run.feed(std::slice::from_ref(id), true)));
                 let d = apart(&got, &host);
                 eprintln!("qwen4 loop card: T={passes}, a window of four with two rows taken back: card vs host {d:.3e}");
-                assert!(d <= CARD_TOL, "T={passes}: {d}");
+                assert!(d <= card_tol(), "T={passes}: {d}");
                 // the same window with nothing taken back leaves other rows behind it: the drafts were seen
                 let mut kept = Run::new(&fx, Some(loop_adapter(&fx, passes, 0.3)));
                 kept.feed(&ids[..6], true);

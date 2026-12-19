@@ -945,6 +945,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_HYB_HEAD_TC=0\|1` | `q8_2f` 输出头在张量核心上计算：一次验证的所有行只读取一遍权重，并与 DFlash 草稿器共用显卡上的同一份副本（Muse Glimmer 默认开启） |
 | `CMF_HYB_NORM_SPREAD=0\|1` | 解码行的 sandwich norm 分散到多个 block（Muse Glimmer 默认开启） |
 | `CMF_BATCH_Q2=0\|1` | Vulkan：提示词中的两位矩阵在矩阵单元上计算，验证时每四行只读取一遍权重（Muse Glimmer 默认开启） |
+| `CMF_BATCH_DEC=0\|1` | Vulkan：验证各行的注意力使用与普通 token 相同的内核并行计算（Muse Glimmer 默认开启） |
 | `CMF_CUDA_DEBUG=1` | 图被拒绝的原因，以及退出时的解码和提示汇总 |
 | `CMF_DORY_CUDA=0` | 在 `CMF_GPU=cuda` 下让 Dory 走 CPU |
 | `CMF_DORY_BIG=0` | Dory 的提示走张量核矩阵向量乘，每次 16 行 |

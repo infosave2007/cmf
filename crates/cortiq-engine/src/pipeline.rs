@@ -1911,6 +1911,11 @@ const SOLO_TRIAL: u32 = 6;
 const SOLO_JUDGE: u32 = 3;
 #[cfg(feature = "gpu")]
 const SOLO_REST: u32 = 32;
+/// The same for a drafter whose scores choose a round's depth (`solo_keep`), judged over SOLO_TRIAL rounds: such rounds
+/// differ more (one token or eight), and three of them sent Muse Glimmer to rest on an L4 through Vulkan where rounds were
+/// paying: 13.5 tok/s after 16384 tokens against 16.9 with three drafts in every round.
+#[cfg(feature = "gpu")]
+const SOLO_REST_KEEP: u32 = 16;
 /// The first wait of a drafter that has won a window on this model: text it reads badly comes in short stretches
 /// (Muse Glimmer's reasoning between two runs of code), and 32 plain tokens outlast them.
 #[cfg(feature = "gpu")]
@@ -7431,7 +7436,7 @@ impl Pipeline {
         }
         #[cfg(feature = "gpu")]
         let mut solo =
-            SoloSpec { k: solo_pin.unwrap_or(if self.solo_keep.is_some() { SOLO_K_MOST } else { 4 }), rest: 3, back: if self.solo_won { SOLO_REST_WON } else { SOLO_REST }, plain_ms: 0.0, plain_n: 0, round_ms: 0.0, rounds: 0, win_ms: 0.0, win_tok: 0, last: None, first: true };
+            SoloSpec { k: solo_pin.unwrap_or(if self.solo_keep.is_some() { SOLO_K_MOST } else { 4 }), rest: 3, back: if self.solo_won { SOLO_REST_WON } else if self.solo_keep.is_some() { SOLO_REST_KEEP } else { SOLO_REST }, plain_ms: 0.0, plain_n: 0, round_ms: 0.0, rounds: 0, win_ms: 0.0, win_tok: 0, last: None, first: true };
         // The host fused pair is an optimization, not a verifier. On real
         // q4tp Qwen3.5 a near-tied row produced a different greedy argmax
         // from two serial target forwards. That makes a seemingly accepted
@@ -9314,7 +9319,8 @@ impl Pipeline {
                         // round that kept nothing weighs only its share of the sum.
                         solo.win_ms += ms;
                         solo.win_tok += tokens as u32;
-                        if solo_pin.is_none() && solo.plain_ms > 0.0 && solo.rounds >= SOLO_JUDGE {
+                        let judge = if self.solo_keep.is_some() { SOLO_TRIAL } else { SOLO_JUDGE };
+                        if solo_pin.is_none() && solo.plain_ms > 0.0 && solo.rounds >= judge {
                             if solo.win_ms / solo.win_tok.max(1) as f32 > solo.plain_ms {
                                 solo.rest = solo.back;
                                 solo.back = (solo.back * 2).min(SOLO_REST_MOST);
@@ -22064,9 +22070,9 @@ impl Pipeline {
         layers_run: Option<&mut usize>,
     ) -> crate::gpu::BatchGraphOutcome {
         crate::gpu::graph_kv16_note(self.graph_kv_id, self.kv16_allowed());
-        // Muse Glimmer's two-bit gate and up in a prompt chunk: the matrix
-        // units, as its four-bit matrices (`gpu_wgpu::q2_batch`).
-        let _q2_units = self.sandwich_batch.then(crate::gpu::enter_batch_q2_units);
+        // Muse Glimmer: its two-bit prompt GEMMs on the matrix units, a
+        // verify's attention by the plain token's kernels.
+        let _tuned = self.sandwich_batch.then(crate::gpu::enter_batch_tuned);
         // SenseNova-Loop: the mHC kernels take two streams (the
         // CMF_MHC_GRAPH=0 knob keeps the host); MRoPE prompt rows ride the
         // per-row attention loop with their own angle tables.

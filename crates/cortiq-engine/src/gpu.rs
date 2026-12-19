@@ -4847,28 +4847,29 @@ pub fn prefill_fast_gemm() -> bool {
 }
 
 thread_local! {
-    static BATCH_Q2_UNITS: Cell<bool> = const { Cell::new(false) };
+    static BATCH_TUNED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Restores the previous flag on drop.
-pub struct BatchQ2UnitsGuard(bool);
+pub struct BatchTunedGuard(bool);
 
-impl Drop for BatchQ2UnitsGuard {
+impl Drop for BatchTunedGuard {
     fn drop(&mut self) {
-        BATCH_Q2_UNITS.with(|c| c.set(self.0));
+        BATCH_TUNED.with(|c| c.set(self.0));
     }
 }
 
-/// Let this thread's batch graphs run two-bit prompt GEMMs on the matrix
-/// units for the guard's lifetime (f16 operands, as the four-bit ones; see
-/// `gpu_wgpu::q2_batch`).
-pub fn enter_batch_q2_units() -> BatchQ2UnitsGuard {
-    BatchQ2UnitsGuard(BATCH_Q2_UNITS.with(|c| c.replace(true)))
+/// Let this thread's batch graphs run, for the guard's lifetime, the launches
+/// measured on Muse Glimmer: two-bit prompt GEMMs on the matrix units
+/// (`gpu_wgpu::q2_batch`), a verify's rows through the plain token's attention
+/// (`gpu_wgpu::few_rows`).
+pub fn enter_batch_tuned() -> BatchTunedGuard {
+    BatchTunedGuard(BATCH_TUNED.with(|c| c.replace(true)))
 }
 
-/// Whether `enter_batch_q2_units` is in force on this thread.
-pub fn batch_q2_units() -> bool {
-    BATCH_Q2_UNITS.with(|c| c.get())
+/// Whether `enter_batch_tuned` is in force on this thread.
+pub fn batch_tuned() -> bool {
+    BATCH_TUNED.with(|c| c.get())
 }
 
 /// The largest finite f16. An operand the matrix-unit attention casts to
