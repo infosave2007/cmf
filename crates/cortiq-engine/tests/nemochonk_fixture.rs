@@ -841,7 +841,119 @@ fn gpu_matches_cpu_q8_2f() {
         let prompt_diff = cpu_prompt.iter().zip(&gpu_prompt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(prompt_diff < 2e-3, "{name}: GPU big-prompt vs CPU diff={prompt_diff}");
 
+        // Speculative multi-row verify + partial GDP rollback parity
+        let prefix = &tokens[..10];
+        let spec_batch = &tokens[10..14]; // 4 tokens
+        let tail = &tokens[14..16]; // 2 tokens after keeping 2 of spec_batch
+        let mut st_cpu_sp = State::new(&layers, &cfg);
+        let mut cpu_rows: Vec<Vec<f32>> = Vec::new();
+        let mut tmp_l = Vec::new();
+        for (p, &tid) in prefix.iter().enumerate() {
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_sp, tid, p, None, &mut tmp_l, false);
+        }
+        for (i, &tid) in spec_batch.iter().enumerate() {
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_sp, tid, prefix.len() + i, None, &mut tmp_l, true);
+            cpu_rows.push(tmp_l.clone());
+        }
+        let mut st_cpu_rb = State::new(&layers, &cfg);
+        for (p, &tid) in tokens[..12].iter().enumerate() {
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, p, None, &mut tmp_l, false);
+        }
+        let mut cpu_after_rb = Vec::new();
+        for (i, &tid) in tail.iter().enumerate() {
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, 12 + i, None, &mut cpu_after_rb, i + 1 == tail.len());
+        }
+
+        let st_gpu_sp = State::new(&layers, &cfg);
+        let ok_pref = cortiq_engine::gpu::nemochonk_forward(
+            &g,
+            &layers,
+            &cfg,
+            st_gpu_sp.sequence_id,
+            prefix,
+            0,
+            false,
+            &mut tmp_l,
+            None,
+        );
+        assert!(ok_pref, "{name}: GPU spec prefix failed");
+        let mut dev_ids = Vec::new();
+        let mut spec_logits = Vec::new();
+        let ok_sv = cortiq_engine::gpu::nemochonk_spec_verify(
+            &g,
+            &layers,
+            &cfg,
+            st_gpu_sp.sequence_id,
+            spec_batch,
+            prefix.len(),
+            false,
+            &mut dev_ids,
+            &mut spec_logits,
+            None,
+        );
+        assert!(ok_sv, "{name}: GPU spec_verify failed");
+        let vocab = g.lm_head.rows();
+        let mut spec_max = 0.0f32;
+        for (i, c_row) in cpu_rows.iter().enumerate() {
+            let g_row = &spec_logits[i * vocab..(i + 1) * vocab];
+            let d = c_row.iter().zip(g_row).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            spec_max = spec_max.max(d);
+        }
+        assert!(spec_max < 2e-2, "{name}: GPU spec_verify vs CPU diff={spec_max}");
+
+        // Restore to keep=0 (pos 10) before running greedy verify so both start from the exact same prefix state.
+        let ok_rb0 = cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 0);
+        assert!(ok_rb0, "{name}: GPU spec_restore(0) failed");
+
+        // Check greedy argmax kernel matches host argmax of spec_logits
+        let ok_sv_g = cortiq_engine::gpu::nemochonk_spec_verify(
+            &g,
+            &layers,
+            &cfg,
+            st_gpu_sp.sequence_id,
+            spec_batch,
+            prefix.len(),
+            true,
+            &mut dev_ids,
+            &mut tmp_l,
+            None,
+        );
+        assert!(ok_sv_g, "{name}: GPU spec_verify greedy failed");
+        for i in 0..spec_batch.len() {
+            let g_row = &spec_logits[i * vocab..(i + 1) * vocab];
+            let host_best = g_row
+                .iter()
+                .enumerate()
+                .fold((f32::NEG_INFINITY, 0usize), |(bv, bi), (idx, &v)| {
+                    if v > bv || (v == bv && idx < bi) { (v, idx) } else { (bv, bi) }
+                })
+                .1 as u32;
+            assert_eq!(dev_ids[i], host_best, "{name}: nc_argmax_rows mismatch at row {i}");
+        }
+
+        // Wait — restore to keep=2 (pos 10..12) from the snapshot taken before spec_batch!
+        // Note: the second greedy verify above ran at the same pos0=10, so its snapshot is identical.
+        let ok_rb = cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 2);
+        assert!(ok_rb, "{name}: GPU spec_restore failed");
+        let mut gpu_after_rb = Vec::new();
+        for (i, &tid) in tail.iter().enumerate() {
+            let ok_t = cortiq_engine::gpu::nemochonk_forward(
+                &g,
+                &layers,
+                &cfg,
+                st_gpu_sp.sequence_id,
+                &[tid],
+                12 + i,
+                i + 1 == tail.len(),
+                &mut gpu_after_rb,
+                None,
+            );
+            assert!(ok_t, "{name}: GPU forward after rollback failed at {i}");
+        }
+        let rb_diff = cpu_after_rb.iter().zip(&gpu_after_rb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(rb_diff < 2e-2, "{name}: GPU post-rollback vs CPU diff={rb_diff}");
+
         let _ = std::fs::remove_dir_all(&dir_path);
-        eprintln!("[PASS] {name}: cuda_tok_diff={tok_diff:.6}, cuda_prompt_diff={prompt_diff:.6}");
+        eprintln!("[PASS] {name}: cuda_tok_diff={tok_diff:.6}, cuda_prompt_diff={prompt_diff:.6}, spec_diff={spec_max:.6}, rb_diff={rb_diff:.6}");
     }
 }

@@ -4267,6 +4267,26 @@ pub fn nemochonk_forward(
 }
 
 /// A new NemoChonk sequence on the card.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_spec_verify(
+    g: &crate::nemochonk::Globals,
+    layers: &[crate::nemochonk::Layer],
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    ids: &[u32],
+    pos: usize,
+    greedy_only: bool,
+    out_ids: &mut Vec<u32>,
+    out_logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
+) -> bool {
+    selected() && hyb::nemochonk::spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media)
+}
+
+pub fn nemochonk_spec_restore(cfg: &crate::nemochonk::Cfg, id: u64, keep: usize) -> bool {
+    selected() && hyb::nemochonk::spec_restore(cfg, id, keep)
+}
+
 pub fn nemochonk_reset(id: u64) {
     hyb::nemochonk::reset(id);
 }

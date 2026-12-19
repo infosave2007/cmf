@@ -24,6 +24,12 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 const SRC: &str = include_str!("../nemochonk.cu");
+const SPEC_MAX: usize = 8;
+
+pub(crate) fn spec_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_SPEC").as_deref() != Ok("0"))
+}
 
 fn bmax() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -367,8 +373,10 @@ struct Fx {
     router_topk_jobs: cs::CUfunction,
     remote_decode_jobs: cs::CUfunction,
     moe_group: cs::CUfunction,
+    moe_group_relu2: cs::CUfunction,
     moe_gather_planes: cs::CUfunction,
     moe_combine_norm: cs::CUfunction,
+    argmax_rows: cs::CUfunction,
     copy_rows_2d: cs::CUfunction,
 }
 
@@ -469,6 +477,18 @@ struct Tp4Set {
     shards: Vec<TpShard>,
 }
 
+struct GdpSpecBufs {
+    s_snap: Buf,
+    conv_q_snap: Buf,
+    conv_k_snap: Buf,
+    conv_v_snap: Buf,
+    tape_q: Buf,
+    tape_k: Buf,
+    tape_v: Buf,
+    tape_decay: Buf,
+    tape_beta: Buf,
+}
+
 struct GdpD {
     proj: Tp4Set,
     wo: Tp4Set,
@@ -485,6 +505,7 @@ struct GdpD {
     conv_k: Buf,
     conv_v: Buf,
     s: Buf,
+    spec: Option<GdpSpecBufs>,
 }
 
 struct IndexerD {
@@ -614,6 +635,7 @@ struct CpuOverflowScratch {
     by_exp: Vec<Vec<(usize, f32)>>,
     picks_cpu: Vec<(usize, f32)>,
     homes_snap: Vec<ExpHome>,
+    active_buf: Vec<(usize, usize, usize)>,
 }
 
 struct RemoteLayerTab {
@@ -638,6 +660,10 @@ struct RemoteNc {
     lat_p: [Buf; 2],
     y1: Buf,
     qp: [Buf; 2],
+    dec_pos: Buf,
+    dec_src: Buf,
+    dec_xg: [Buf; 2],
+    dec_lat_f: Buf,
     lat_f: Option<Buf>,
     pos: Option<Buf>,
     src: Option<Buf>,
@@ -793,6 +819,10 @@ struct Dev {
     sh_p: [Buf; 2],
     sh_out: Buf,
     extra_acc: Buf,
+    dec_pos: Buf,
+    dec_src: Buf,
+    dec_xg: [Buf; 2],
+    argmax_ids: Buf,
     // Output
     fin: Buf,
     fin_p: [Buf; 2],
@@ -1076,12 +1106,19 @@ fn plan_placement(
     let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
     let hist = cfg.gdp_conv_k.saturating_sub(1);
     let mut kv_and_state = 0usize;
+    let use_spec = spec_on();
     for l in layers {
         match &l.mixer {
             Mixer::Gdp(_) => {
                 kv_and_state += 4
                     * ((q_dim + k_dim + v_dim) * hist
                         + cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd);
+                if use_spec {
+                    kv_and_state += 4
+                        * (cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd
+                            + (q_dim + k_dim + v_dim) * (hist + SPEC_MAX)
+                            + (cfg.gdp_v_heads + cfg.gdp_v_heads * cfg.gdp_nh) * SPEC_MAX);
+                }
             }
             Mixer::Dsa(d) => {
                 kv_and_state += 2 * cap * cfg.mqa_kv_heads * cfg.mqa_hd * 2;
@@ -1094,10 +1131,12 @@ fn plan_placement(
     let wd_cap_bytes = if big_on { 64 << 20 } else { 0 };
     // Include temporary repack8 staging (`lm_head` raw int8 upload) + logits buffer so
     // `head_mat` and scratch allocations never OOM when VRAM is partially occupied.
+    let dec_grp_bytes = NMAX * cfg.top_k * 8 + NMAX * cfg.top_k * cfg.latent_dim * 4 + NMAX * 4;
     let scratch_est = max_dense_stage
         + NMAX * g.lm_head.rows() * 4
         + rows * cfg.dim * 64
         + rows * cfg.exp_hidden_dim * 16
+        + dec_grp_bytes
         + (if big_on { rows * cap * 4 } else { cap * 4 })
         + wd_cap_bytes
         + (576 << 20);
@@ -1125,6 +1164,9 @@ fn plan_placement(
         let hj = std::mem::size_of::<HyJob>();
         let peer_scratch = nk_buf * 4
             + jmax * hj * 2
+            + NMAX * cfg.latent_dim * 4
+            + NMAX * cfg.top_k * 8
+            + NMAX * cfg.top_k * cfg.latent_dim * 4
             + NMAX * cfg.latent_dim * 4
             + nk_buf * cfg.exp_hidden_dim * 8
             + if big_on {
@@ -1615,8 +1657,10 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         router_topk_jobs: func(module, "nc_router_topk_jobs")?,
         remote_decode_jobs: func(module, "nc_remote_decode_jobs")?,
         moe_group: func(module, "nc_moe_group")?,
+        moe_group_relu2: func(module, "nc_moe_group_relu2")?,
         moe_gather_planes: func(module, "nc_moe_gather_planes")?,
         moe_combine_norm: func(module, "nc_moe_combine_norm")?,
+        argmax_rows: func(module, "nc_argmax_rows")?,
         copy_rows_2d: func(module, "nc_copy_rows_2d")?,
     })
 }
@@ -1783,6 +1827,14 @@ impl RemoteNc {
         let lat_p = [Buf::direct(NMAX * lat_dim * 2 + 64)?, Buf::direct(NMAX * lat_dim * 2 + 64)?];
         let y1 = Buf::direct(nk_buf * exp_dim * 4 + 64)?;
         let qp = [Buf::direct(nk_buf * exp_dim * 2 + 64)?, Buf::direct(nk_buf * exp_dim * 2 + 64)?];
+        let dec_nk = NMAX * top_k;
+        let dec_pos = Buf::direct(dec_nk * 4 + 64)?;
+        let dec_src = Buf::direct(dec_nk * 4 + 64)?;
+        let dec_xg = [
+            Buf::direct(dec_nk * lat_dim * 2 + 64)?,
+            Buf::direct(dec_nk * lat_dim * 2 + 64)?,
+        ];
+        let dec_lat_f = Buf::direct(NMAX * lat_dim * 4 + 64)?;
         let (lat_f, pos, src, xg) = if big_on {
             (
                 Some(Buf::direct(rows * lat_dim * 4 + 64)?),
@@ -1820,6 +1872,10 @@ impl RemoteNc {
             lat_p,
             y1,
             qp,
+            dec_pos,
+            dec_src,
+            dec_xg,
+            dec_lat_f,
             lat_f,
             pos,
             src,
@@ -1971,6 +2027,10 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let sh_p = [h2(rows * exp_dim)?, h2(rows * exp_dim)?];
     let sh_out = f4(rows * dim)?;
     let extra_acc = f4(rows * lat_dim)?;
+    let dec_pos = f4(dec_nk)?;
+    let dec_src = f4(dec_nk)?;
+    let dec_xg = [h2(dec_nk * lat_dim)?, h2(dec_nk * lat_dim)?];
+    let argmax_ids = f4(NMAX)?;
 
     let fin = f4(rows * dim)?;
     let fin_p = [h2(rows * dim)?, h2(rows * dim)?];
@@ -1978,7 +2038,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let cr = f4(4)?;
 
     let head_spec = [(&g.lm_head, logits.ptr, vocab)];
-    let head = Tp4Set::build(c, st, &hfx, &remotes, &g.model, &head_spec, false, placement.use_tp)?;
+    let head = Tp4Set::build(c, st, &hfx, &remotes, &g.model, &head_spec, false, placement.use_tp, None)?;
     let norm = f32b(&g.norm)?;
     let wide_readout = f32b(&g.wide_readout_logit)?;
 
@@ -2028,6 +2088,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     ],
                     big_on,
                     placement.use_tp,
+                    None,
                 )?;
                 let wo_set = Tp4Set::build(
                     c,
@@ -2038,7 +2099,23 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     &[(&gdp.wo, mix_out.ptr, dim)],
                     big_on,
                     false,
+                    None,
                 )?;
+                let spec = if spec_on() {
+                    Some(GdpSpecBufs {
+                        s_snap: zeroed(cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
+                        conv_q_snap: zeroed(q_dim * hist * 4, c.stream)?,
+                        conv_k_snap: zeroed(k_dim * hist * 4, c.stream)?,
+                        conv_v_snap: zeroed(v_dim * hist * 4, c.stream)?,
+                        tape_q: f4(SPEC_MAX * q_dim)?,
+                        tape_k: f4(SPEC_MAX * k_dim)?,
+                        tape_v: f4(SPEC_MAX * v_dim)?,
+                        tape_decay: f4(SPEC_MAX * cfg.gdp_v_heads)?,
+                        tape_beta: f4(SPEC_MAX * cfg.gdp_v_heads * cfg.gdp_nh)?,
+                    })
+                } else {
+                    None
+                };
                 MixerD::Gdp(Box::new(GdpD {
                     proj,
                     wo: wo_set,
@@ -2054,6 +2131,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     conv_k: zeroed(k_dim * hist * 4, c.stream)?,
                     conv_v: zeroed(v_dim * hist * 4, c.stream)?,
                     s: zeroed(cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
+                    spec,
                 }))
             }
             Mixer::Dsa(d) => {
@@ -2070,6 +2148,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     ],
                     big_on,
                     placement.use_tp,
+                    None,
                 )?;
                 let wo_set = Tp4Set::build(
                     c,
@@ -2080,6 +2159,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     &[(&d.wo, mix_out.ptr, dim)],
                     big_on,
                     false,
+                    None,
                 )?;
                 let indexer = match &d.indexer {
                     Some(ix) => {
@@ -2142,6 +2222,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     &[(w1, dh.ptr, cfg.hidden_dim)],
                     big_on,
                     placement.use_tp,
+                    Some((dh_p[0].ptr, dh_p[1].ptr, cfg.clamp_scale)),
                 )?;
                 let s2 = Tp4Set::build(
                     c,
@@ -2152,6 +2233,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     &[(w2, ffn_out.ptr, dim)],
                     big_on,
                     placement.use_tp,
+                    None,
                 )?;
                 FfnD::Dense {
                     w1: s1,
@@ -2168,7 +2250,11 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 }
                 let down = mmaset(&[(&md, lat_f.ptr, 0, lat_dim, lat_dim)])?;
                 let up = mmaset(&[(&mu, ffn_out.ptr, 0, dim, dim)])?;
-                let shared0 = mmaset(&[(&ms0, sh_h.ptr, 0, exp_dim, exp_dim)])?;
+                let shared0 = mmaset_kind_lim(
+                    &[(&ms0, sh_p[0].ptr, sh_p[1].ptr, exp_dim, exp_dim)],
+                    6 | 0x8000,
+                    cfg.clamp_scale,
+                )?;
                 let shared1 = mmaset(&[(&ms1, sh_out.ptr, 0, dim, dim)])?;
 
                 let mut w1_jobs = Vec::with_capacity(m.experts.len());
@@ -2429,6 +2515,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             by_exp: Vec::new(),
             picks_cpu: Vec::new(),
             homes_snap: Vec::new(),
+            active_buf: Vec::new(),
         }),
         cpu_stage,
         emb,
@@ -2482,6 +2569,10 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         sh_p,
         sh_out,
         extra_acc,
+        dec_pos,
+        dec_src,
+        dec_xg,
+        argmax_ids,
         fin,
         fin_p,
         logits,
@@ -2663,6 +2754,7 @@ impl Tp4Set {
         specs: &[(&QTensor, u64, usize)],
         _need_big: bool,
         use_tp: bool,
+        relu2: Option<(u64, u64, f32)>,
     ) -> Res<Self> {
         let total_rows: usize = specs.iter().map(|&(t, _, _)| t.rows()).sum();
         let all_sliceable = specs.iter().all(|&(t, _, _)| {
@@ -2686,11 +2778,21 @@ impl Tp4Set {
                 slices.push((dm.clone(), y_base, 0usize, tot_rows));
                 mats_keep.push(dm);
             }
-            let job_specs: Vec<JobSpec> = slices
-                .iter()
-                .map(|(dm, y_base, r0, tot_rows)| (&**dm, *y_base + (*r0 * 4) as u64, 0u64, *tot_rows, dm.rows))
-                .collect();
-            let set = mmaset(&job_specs)?;
+            let set = if let Some((p0_base, p1_base, clamp_scale)) = relu2 {
+                let job_specs: Vec<JobSpec> = slices
+                    .iter()
+                    .map(|(dm, _, r0, tot_rows)| {
+                        (&**dm, p0_base + (*r0 * 2) as u64, p1_base + (*r0 * 2) as u64, *tot_rows, dm.rows)
+                    })
+                    .collect();
+                mmaset_kind_lim(&job_specs, 6 | 0x8000, clamp_scale)?
+            } else {
+                let job_specs: Vec<JobSpec> = slices
+                    .iter()
+                    .map(|(dm, y_base, r0, tot_rows)| (&**dm, *y_base + (*r0 * 4) as u64, 0u64, *tot_rows, dm.rows))
+                    .collect();
+                mmaset(&job_specs)?
+            };
             return Ok(Self {
                 shards: vec![TpShard {
                     card: 0,
@@ -2776,13 +2878,23 @@ impl Tp4Set {
                 )?);
                 slices.push((dm, sm.y_base, r0, sm.tot_rows));
             }
-            let job_specs: Vec<JobSpec> = slices
-                .iter()
-                .map(|(dm, y_base, r0, tot_rows)| {
-                    (&**dm, *y_base + (*r0 * 4) as u64, 0u64, *tot_rows, dm.rows)
-                })
-                .collect();
-            let set = mmaset(&job_specs)?;
+            let set = if let Some((p0_base, p1_base, clamp_scale)) = relu2 {
+                let job_specs: Vec<JobSpec> = slices
+                    .iter()
+                    .map(|(dm, _, r0, tot_rows)| {
+                        (&**dm, p0_base + (*r0 * 2) as u64, p1_base + (*r0 * 2) as u64, *tot_rows, dm.rows)
+                    })
+                    .collect();
+                mmaset_kind_lim(&job_specs, 6 | 0x8000, clamp_scale)?
+            } else {
+                let job_specs: Vec<JobSpec> = slices
+                    .iter()
+                    .map(|(dm, y_base, r0, tot_rows)| {
+                        (&**dm, *y_base + (*r0 * 4) as u64, 0u64, *tot_rows, dm.rows)
+                    })
+                    .collect();
+                mmaset(&job_specs)?
+            };
             Ok(TpShard {
                 card,
                 rc: rc_opt,
@@ -3550,7 +3662,8 @@ fn eval_cpu_overflow_moe(
     scr.extra[..extra_len].fill(0.0);
     let pool = host_pool();
     {
-        let mut active: Vec<(usize, usize, usize)> = Vec::new();
+        let mut active = std::mem::take(&mut scr.active_buf);
+        active.clear();
         let mut tot_rows = 0usize;
         for (e, list) in scr.by_exp[..cfg.num_experts].iter().enumerate() {
             if !list.is_empty() {
@@ -3558,7 +3671,7 @@ fn eval_cpu_overflow_moe(
                 tot_rows += list.len();
             }
         }
-        if file.is_some() && prefault_on(false) && !active.is_empty() {
+        if file.is_some() && prefault_on(n <= NMAX) && !active.is_empty() {
             let exps: Vec<usize> = active.iter().map(|&(e, _, _)| e).collect();
             prefault_cold_experts(model, file, m_cpu, &exps);
         }
@@ -3576,37 +3689,45 @@ fn eval_cpu_overflow_moe(
             let active_ref = &active;
             let next = std::sync::atomic::AtomicUsize::new(0);
             pool.run(&|_, _| {
-                let y_dst = y_ptr;
-                let mut x_e = Vec::new();
-                let mut h_e = Vec::new();
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= active_ref.len() {
-                        break;
-                    }
-                    let (e, row_off, b) = active_ref[i];
-                    let list = &by_exp[e];
-                    let [w1, w2] = &m_cpu.experts[e];
-                    if x_e.len() < b * lat_dim {
-                        x_e.resize(b * lat_dim, 0.0);
-                    }
-                    for (j, &(t, _)) in list.iter().enumerate() {
-                        x_e[j * lat_dim..(j + 1) * lat_dim]
-                            .copy_from_slice(&lat[t * lat_dim..(t + 1) * lat_dim]);
-                    }
-                    let inter = w1.rows();
-                    if h_e.len() < b * inter {
-                        h_e.resize(b * inter, 0.0);
-                    }
-                    eval_host_matmat(model, w1, &x_e[..b * lat_dim], b, &mut h_e[..b * inter], None);
-                    for v in &mut h_e[..b * inter] {
-                        *v = clamped_relu2(*v, cfg.clamp_scale);
-                    }
-                    let out_slice = unsafe {
-                        std::slice::from_raw_parts_mut(y_dst.0.add(row_off * lat_dim), b * lat_dim)
-                    };
-                    eval_host_matmat(model, w2, &h_e[..b * inter], b, out_slice, None);
+                thread_local! {
+                    static XE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+                    static HE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
+                let y_dst = y_ptr;
+                XE.with(|xe_cell| {
+                    HE.with(|he_cell| {
+                        let mut x_e = xe_cell.borrow_mut();
+                        let mut h_e = he_cell.borrow_mut();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= active_ref.len() {
+                                break;
+                            }
+                            let (e, row_off, b) = active_ref[i];
+                            let list = &by_exp[e];
+                            let [w1, w2] = &m_cpu.experts[e];
+                            if x_e.len() < b * lat_dim {
+                                x_e.resize(b * lat_dim, 0.0);
+                            }
+                            for (j, &(t, _)) in list.iter().enumerate() {
+                                x_e[j * lat_dim..(j + 1) * lat_dim]
+                                    .copy_from_slice(&lat[t * lat_dim..(t + 1) * lat_dim]);
+                            }
+                            let inter = w1.rows();
+                            if h_e.len() < b * inter {
+                                h_e.resize(b * inter, 0.0);
+                            }
+                            eval_host_matmat(model, w1, &x_e[..b * lat_dim], b, &mut h_e[..b * inter], None);
+                            for v in &mut h_e[..b * inter] {
+                                *v = clamped_relu2(*v, cfg.clamp_scale);
+                            }
+                            let out_slice = unsafe {
+                                std::slice::from_raw_parts_mut(y_dst.0.add(row_off * lat_dim), b * lat_dim)
+                            };
+                            eval_host_matmat(model, w2, &h_e[..b * inter], b, out_slice, None);
+                        }
+                    });
+                });
             });
             for &(e, row_off, _) in &active {
                 for (j, &(t, w)) in by_exp[e].iter().enumerate() {
@@ -3643,6 +3764,7 @@ fn eval_cpu_overflow_moe(
                 }
             }
         }
+        scr.active_buf = active;
     }
     true
 }
@@ -4343,6 +4465,7 @@ fn update_cache_decode(
     m_cpu: &crate::nemochonk::MoeLayer,
     cfg: &Cfg,
     picks: &[i32],
+    n: usize,
     cache_mtx: &Mutex<LayerExpCache>,
 ) -> Res<()> {
     let mut cache = cache_mtx.lock().unwrap();
@@ -4351,7 +4474,7 @@ fn update_cache_decode(
     }
     cache.tick += 1;
     let tick = cache.tick;
-    let mut misses_arr = [0usize; 32];
+    let mut misses_arr = [0usize; 128];
     let mut misses_len = 0usize;
     let mut hits_tok = 0u64;
     let mut misses_tok = 0u64;
@@ -4398,17 +4521,20 @@ fn update_cache_decode(
         });
         if q4_only {
             let slot_bytes = cache.slot_bytes;
+            let max_free = (4 * n).min(32);
+            let max_evict = n.min(4);
+            let pq = if n > 1 { promo_q_prefill() } else { promo_q_decode() };
             let mut queued = 0usize;
             for &new_e in misses.iter() {
                 if cache.free_count > 0 {
-                    if queued >= 4 {
+                    if queued >= max_free {
                         break;
                     }
                     let mut found = None;
                     for step in 0..nslots {
                         let sidx = (cache.next_rr + step) % nslots;
                         let s = &cache.slots[sidx];
-                        if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, promo_q_decode()) {
+                        if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, pq) {
                             cache.next_rr = (sidx + 1) % nslots;
                             found = Some(sidx);
                             break;
@@ -4446,7 +4572,7 @@ fn update_cache_decode(
                         }
                     }
                 } else {
-                    if queued >= 1 || cache.hit_count[new_e] < 2 {
+                    if queued >= max_evict || cache.hit_count[new_e] < 2 {
                         break;
                     }
                     let victim = cache
@@ -4456,7 +4582,7 @@ fn update_cache_decode(
                         .filter(|(_, s)| {
                             !s.promoting
                                 && s.last_used + 2 <= tick
-                                && promoter.can_accept(s.card, promo_q_decode())
+                                && promoter.can_accept(s.card, pq)
                                 && s.resident
                                     .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
                         })
@@ -4514,9 +4640,15 @@ fn update_cache_decode(
                             cache.free_count += 1;
                             cache.slots[sidx].promoting = false;
                             cache.inflight_exps[new_e] = false;
+                        } else {
+                            queued += 1;
                         }
+                    } else {
+                        break;
                     }
-                    break;
+                    if queued >= max_evict {
+                        break;
+                    }
                 }
             }
             return Ok(());
@@ -4756,6 +4888,11 @@ unsafe fn launch_moe_route_decode(
             0,
             kargs!(d.lat_f.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr, nul, tot),
         )?;
+        let (w1_act_ptr, w2_act_ptr, qp0_ptr, qp1_ptr, y2_ptr) = if n == 1 {
+            (d.w1_act.ptr, d.w2_act.ptr, d.qp[0].ptr, d.qp[1].ptr, d.y2.ptr)
+        } else {
+            (nul, nul, nul, nul, nul)
+        };
         c.launch(
             f.router_topk_jobs,
             (n as u32, 1),
@@ -4768,11 +4905,11 @@ unsafe fn launch_moe_route_decode(
                 w2_tab_ptr,
                 d.pidx.ptr,
                 d.pwt.ptr,
-                d.w1_act.ptr,
-                d.w2_act.ptr,
-                d.qp[0].ptr,
-                d.qp[1].ptr,
-                d.y2.ptr,
+                w1_act_ptr,
+                w2_act_ptr,
+                qp0_ptr,
+                qp1_ptr,
+                y2_ptr,
                 n_i,
                 e_i,
                 k_i,
@@ -4821,10 +4958,17 @@ unsafe fn launch_peer_moe_decode(
     bpj_w2: i32,
 ) -> Res<()> {
     let top_k = cfg.top_k;
+    let e_cnt = cfg.num_experts;
     let lat_dim = cfg.latent_dim;
     let exp_dim = cfg.exp_hidden_dim;
     let nk = n * top_k;
-    let (n_i, k_i, lat_i, exp_i) = (n as i32, top_k as i32, lat_dim as i32, exp_dim as i32);
+    let (n_i, k_i, e_i, lat_i, exp_i) = (
+        n as i32,
+        top_k as i32,
+        e_cnt as i32,
+        lat_dim as i32,
+        exp_dim as i32,
+    );
     let k16_1 = moe_k16(exp_dim);
     let ks1 = if k16_1 == 1 { 16 } else { 8 };
     let k16_2 = moe_k16(lat_dim);
@@ -4836,88 +4980,190 @@ unsafe fn launch_peer_moe_decode(
         let Some(rl) = &rm.layers[li] else { continue };
         rm.c.current()?;
         rm.c.wait_event(d.ev_route)?;
-        let (pidx_ptr, lp0, lp1) = if zc {
-            (d.pidx.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr)
+        if n == 1 {
+            let (pidx_ptr, lp0, lp1) = if zc {
+                (d.pidx.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr)
+            } else {
+                rm.c.copy_from(rm.lat_p[0].ptr, c, d.lat_p[0].ptr, n * lat_dim * 2)?;
+                rm.c.copy_from(rm.lat_p[1].ptr, c, d.lat_p[1].ptr, n * lat_dim * 2)?;
+                rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                (rm.pidx.ptr, rm.lat_p[0].ptr, rm.lat_p[1].ptr)
+            };
+            unsafe {
+                rm.c.launch(
+                    rm.fx.remote_decode_jobs,
+                    (n as u32, 1),
+                    32,
+                    0,
+                    kargs!(
+                        pidx_ptr,
+                        rl.w1_tab.ptr,
+                        rl.w2_tab.ptr,
+                        rm.w1_act.ptr,
+                        rm.w2_act.ptr,
+                        rm.qp[0].ptr,
+                        rm.qp[1].ptr,
+                        d.y2.ptr,
+                        n_i,
+                        k_i,
+                        lat_i,
+                        exp_i,
+                        bpj_w1,
+                        bpj_w2,
+                        cfg.clamp_scale
+                    ),
+                )?;
+                let f1_r = match rl.kd.0 {
+                    Some(kd) if kd < 2 && pf_on() => rm.hfx.mmpkp[k16_1][kd],
+                    Some(kd) => rm.hfx.mmpk[0][0][k16_1][kd],
+                    None => rm.hfx.mmp[0][0][k16_1],
+                };
+                rm.c.launch(
+                    f1_r,
+                    ((nk * bpj_w1 as usize) as u32, 1),
+                    (32 * ks1) as u32,
+                    0,
+                    kargs!(
+                        rm.w1_act.ptr,
+                        nk as i32,
+                        lp0,
+                        lp1,
+                        lp1,
+                        lat_i,
+                        one_i,
+                        lat_i
+                    ),
+                )?;
+                let f2_r = match rl.kd.1 {
+                    Some(kd) if kd < 2 && pf_on() => rm.hfx.mmpkp[k16_2][kd],
+                    Some(kd) => rm.hfx.mmpk[0][0][k16_2][kd],
+                    None => rm.hfx.mmp[0][0][k16_2],
+                };
+                rm.c.launch(
+                    f2_r,
+                    ((nk * bpj_w2 as usize) as u32, 1),
+                    (32 * ks2) as u32,
+                    0,
+                    kargs!(
+                        rm.w2_act.ptr,
+                        nk as i32,
+                        rm.qp[0].ptr,
+                        rm.qp[1].ptr,
+                        rm.qp[1].ptr,
+                        exp_i,
+                        one_i,
+                        exp_i
+                    ),
+                )?;
+                rm.c.record_event(rm.ev)?;
+            }
         } else {
-            rm.c.copy_from(rm.lat_p[0].ptr, c, d.lat_p[0].ptr, n * lat_dim * 2)?;
-            rm.c.copy_from(rm.lat_p[1].ptr, c, d.lat_p[1].ptr, n * lat_dim * 2)?;
-            rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
-            (rm.pidx.ptr, rm.lat_p[0].ptr, rm.lat_p[1].ptr)
-        };
-        unsafe {
-            rm.c.launch(
-                rm.fx.remote_decode_jobs,
-                (n as u32, 1),
-                32,
-                0,
-                kargs!(
-                    pidx_ptr,
-                    rl.w1_tab.ptr,
-                    rl.w2_tab.ptr,
-                    rm.w1_act.ptr,
-                    rm.w2_act.ptr,
-                    rm.qp[0].ptr,
-                    rm.qp[1].ptr,
-                    d.y2.ptr,
-                    n_i,
-                    k_i,
-                    lat_i,
-                    exp_i,
-                    bpj_w1,
-                    bpj_w2,
-                    cfg.clamp_scale
-                ),
-            )?;
-            let f1_r = rl
-                .kd
-                .0
-                .map_or(rm.hfx.mmp[0][0][k16_1], |kd| rm.hfx.mmpk[0][0][k16_1][kd]);
-            rm.c.launch(
-                f1_r,
-                ((nk * bpj_w1 as usize) as u32, 1),
-                (32 * ks1) as u32,
-                0,
-                kargs!(
-                    rm.w1_act.ptr,
-                    nk as i32,
-                    lp0,
-                    lp1,
-                    lp1,
-                    lat_i,
-                    one_i,
-                    lat_i
-                ),
-            )?;
-            let f2_r = rl
-                .kd
-                .1
-                .map_or(rm.hfx.mmp[0][0][k16_2], |kd| rm.hfx.mmpk[0][0][k16_2][kd]);
-            rm.c.launch(
-                f2_r,
-                ((nk * bpj_w2 as usize) as u32, 1),
-                (32 * ks2) as u32,
-                0,
-                kargs!(
-                    rm.w2_act.ptr,
-                    nk as i32,
-                    rm.qp[0].ptr,
-                    rm.qp[1].ptr,
-                    rm.qp[1].ptr,
-                    exp_i,
-                    one_i,
-                    exp_i
-                ),
-            )?;
-            rm.c.record_event(rm.ev)?;
+            let rmax = if n <= 4 { 4 } else if n <= 8 { 8 } else { 16 };
+            let nt = nt_of(n);
+            let jmax = nk;
+            let (pidx_ptr, lat_f_ptr) = if zc {
+                (d.pidx.ptr, d.lat_f.ptr)
+            } else {
+                rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                rm.c.copy_from(rm.dec_lat_f.ptr, c, d.lat_f.ptr, n * lat_dim * 4)?;
+                (rm.pidx.ptr, rm.dec_lat_f.ptr)
+            };
+            let gtot = (nk * lat_dim) as u64;
+            unsafe {
+                rm.c.launch(
+                    rm.fx.moe_group_relu2,
+                    (1, 1),
+                    1024,
+                    0,
+                    kargs!(
+                        pidx_ptr,
+                        nk as i32,
+                        k_i,
+                        e_i,
+                        rmax as i32,
+                        jmax as i32,
+                        rl.w1_tab.ptr,
+                        rl.w2_tab.ptr,
+                        rm.w1_act.ptr,
+                        rm.w2_act.ptr,
+                        rm.dec_pos.ptr,
+                        rm.dec_src.ptr,
+                        rm.qp[0].ptr,
+                        rm.qp[1].ptr,
+                        d.y2.ptr,
+                        lat_i,
+                        exp_i,
+                        bpj_w1,
+                        bpj_w2,
+                        cfg.clamp_scale
+                    ),
+                )?;
+                rm.c.launch(
+                    rm.fx.moe_gather_planes,
+                    (gtot.div_ceil(256) as u32, 1),
+                    256,
+                    0,
+                    kargs!(
+                        lat_f_ptr,
+                        rm.dec_src.ptr,
+                        rm.dec_xg[0].ptr,
+                        rm.dec_xg[1].ptr,
+                        nk as i32,
+                        lat_i
+                    ),
+                )?;
+                let f1_r = rl
+                    .kd
+                    .0
+                    .map_or(rm.hfx.mmp[nt][0][k16_1], |kd| rm.hfx.mmpk[nt][0][k16_1][kd]);
+                rm.c.launch(
+                    f1_r,
+                    ((jmax * bpj_w1 as usize) as u32, 1),
+                    (32 * ks1) as u32,
+                    0,
+                    kargs!(
+                        rm.w1_act.ptr,
+                        jmax as i32,
+                        rm.dec_xg[0].ptr,
+                        rm.dec_xg[1].ptr,
+                        rm.dec_xg[1].ptr,
+                        lat_i,
+                        rmax as i32,
+                        lat_i
+                    ),
+                )?;
+                let f2_r = rl
+                    .kd
+                    .1
+                    .map_or(rm.hfx.mmp[nt][0][k16_2], |kd| rm.hfx.mmpk[nt][0][k16_2][kd]);
+                rm.c.launch(
+                    f2_r,
+                    ((jmax * bpj_w2 as usize) as u32, 1),
+                    (32 * ks2) as u32,
+                    0,
+                    kargs!(
+                        rm.w2_act.ptr,
+                        jmax as i32,
+                        rm.qp[0].ptr,
+                        rm.qp[1].ptr,
+                        rm.qp[1].ptr,
+                        exp_i,
+                        rmax as i32,
+                        exp_i
+                    ),
+                )?;
+                rm.c.record_event(rm.ev)?;
+            }
         }
     }
     Ok(())
 }
 
-/// Launch primary GPU routed MoE decode (`w1 -> clamped_relu2 -> w2`).
+/// Launch primary GPU routed MoE decode (`w1 -> clamped_relu2 -> w2`), grouped for `n > 1`.
 unsafe fn launch_primary_moe_decode(
     c: &Ctx,
     d: &Dev,
+    m: &MoeD,
     cfg: &Cfg,
     n: usize,
     ov: &OvMoeState,
@@ -4929,46 +5175,144 @@ unsafe fn launch_primary_moe_decode(
     let (lat_i, exp_i, one_i) = (lat_dim as i32, exp_dim as i32, 1i32);
     let k16_1 = moe_k16(exp_dim);
     let ks1 = if k16_1 == 1 { 16 } else { 8 };
+    let k16_2 = moe_k16(lat_dim);
+    let ks2 = if k16_2 == 1 { 16 } else { 8 };
+    if n == 1 {
+        let f1 = match ov.kd_use.0 {
+            Some(kd) if kd < 2 && pf_on() => hfx.mmpkp[k16_1][kd],
+            Some(kd) => hfx.mmpk[0][0][k16_1][kd],
+            None => hfx.mmp[0][0][k16_1],
+        };
+        let f2 = match ov.kd_use.1 {
+            Some(kd) if kd < 2 && pf_on() => hfx.mmpkp[k16_2][kd],
+            Some(kd) => hfx.mmpk[0][0][k16_2][kd],
+            None => hfx.mmp[0][0][k16_2],
+        };
+        unsafe {
+            c.launch(
+                f1,
+                ((nk * ov.bpj_w1 as usize) as u32, 1),
+                (32 * ks1) as u32,
+                0,
+                kargs!(
+                    d.w1_act.ptr,
+                    nk as i32,
+                    d.lat_p[0].ptr,
+                    d.lat_p[1].ptr,
+                    d.lat_p[1].ptr,
+                    lat_i,
+                    one_i,
+                    lat_i
+                ),
+            )?;
+            c.launch(
+                f2,
+                ((nk * ov.bpj_w2 as usize) as u32, 1),
+                (32 * ks2) as u32,
+                0,
+                kargs!(
+                    d.w2_act.ptr,
+                    nk as i32,
+                    d.qp[0].ptr,
+                    d.qp[1].ptr,
+                    d.qp[1].ptr,
+                    exp_i,
+                    one_i,
+                    exp_i
+                ),
+            )?;
+        }
+        return Ok(());
+    }
+    let (w1_tab_ptr, w2_tab_ptr) = if ov.gpu_runs_host || !m.has_host_arena {
+        (m.w1_tab.ptr, m.w2_tab.ptr)
+    } else {
+        (m.w1_tab_dev.ptr, m.w2_tab_dev.ptr)
+    };
+    let rmax = if n <= 4 { 4 } else if n <= 8 { 8 } else { 16 };
+    let nt = nt_of(n);
+    let jmax = nk;
+    let gtot = (nk * lat_dim) as u64;
     let f1 = ov
         .kd_use
         .0
-        .map_or(hfx.mmp[0][0][k16_1], |kd| hfx.mmpk[0][0][k16_1][kd]);
-    let k16_2 = moe_k16(lat_dim);
-    let ks2 = if k16_2 == 1 { 16 } else { 8 };
+        .map_or(hfx.mmp[nt][0][k16_1], |kd| hfx.mmpk[nt][0][k16_1][kd]);
     let f2 = ov
         .kd_use
         .1
-        .map_or(hfx.mmp[0][0][k16_2], |kd| hfx.mmpk[0][0][k16_2][kd]);
+        .map_or(hfx.mmp[nt][0][k16_2], |kd| hfx.mmpk[nt][0][k16_2][kd]);
     unsafe {
         c.launch(
+            d.fx.moe_group_relu2,
+            (1, 1),
+            1024,
+            0,
+            kargs!(
+                d.pidx.ptr,
+                nk as i32,
+                cfg.top_k as i32,
+                cfg.num_experts as i32,
+                rmax as i32,
+                jmax as i32,
+                w1_tab_ptr,
+                w2_tab_ptr,
+                d.w1_act.ptr,
+                d.w2_act.ptr,
+                d.dec_pos.ptr,
+                d.dec_src.ptr,
+                d.qp[0].ptr,
+                d.qp[1].ptr,
+                d.y2.ptr,
+                lat_i,
+                exp_i,
+                ov.bpj_w1,
+                ov.bpj_w2,
+                cfg.clamp_scale
+            ),
+        )?;
+        c.launch(
+            d.fx.moe_gather_planes,
+            (gtot.div_ceil(256) as u32, 1),
+            256,
+            0,
+            kargs!(
+                d.lat_f.ptr,
+                d.dec_src.ptr,
+                d.dec_xg[0].ptr,
+                d.dec_xg[1].ptr,
+                nk as i32,
+                lat_i
+            ),
+        )?;
+        c.launch(
             f1,
-            ((nk * ov.bpj_w1 as usize) as u32, 1),
+            ((jmax * ov.bpj_w1 as usize) as u32, 1),
             (32 * ks1) as u32,
             0,
             kargs!(
                 d.w1_act.ptr,
-                nk as i32,
-                d.lat_p[0].ptr,
-                d.lat_p[1].ptr,
-                d.lat_p[1].ptr,
+                jmax as i32,
+                d.dec_xg[0].ptr,
+                d.dec_xg[1].ptr,
+                d.dec_xg[1].ptr,
                 lat_i,
-                one_i,
+                rmax as i32,
                 lat_i
             ),
         )?;
         c.launch(
             f2,
-            ((nk * ov.bpj_w2 as usize) as u32, 1),
+            ((jmax * ov.bpj_w2 as usize) as u32, 1),
             (32 * ks2) as u32,
             0,
             kargs!(
                 d.w2_act.ptr,
-                nk as i32,
+                jmax as i32,
                 d.qp[0].ptr,
                 d.qp[1].ptr,
                 d.qp[1].ptr,
                 exp_i,
-                one_i,
+                rmax as i32,
                 exp_i
             ),
         )?;
@@ -4976,7 +5320,7 @@ unsafe fn launch_primary_moe_decode(
     Ok(())
 }
 
-/// Launch shared MoE decode path (`shared0 -> clamped_relu2 -> shared1`) into `d.sh_out`.
+/// Launch shared MoE decode path (`shared0 [fused 0x8000 relu2] -> shared1`) into `d.sh_out`.
 unsafe fn launch_shared_decode(
     c: &Ctx,
     d: &Dev,
@@ -4987,25 +5331,8 @@ unsafe fn launch_shared_decode(
 ) -> Res<()> {
     let dim = cfg.dim;
     let exp_dim = cfg.exp_hidden_dim;
-    let stot = (n * exp_dim) as u64;
-    let nul = 0u64;
     unsafe {
         m.shared0.run(c, &d.hfx, x_planes, dim, n)?;
-        c.launch(
-            d.fx.clamped_relu2,
-            (stot.div_ceil(256) as u32, 1),
-            256,
-            0,
-            kargs!(
-                d.sh_h.ptr,
-                cfg.clamp_scale,
-                nul,
-                d.sh_p[0].ptr,
-                d.sh_p[1].ptr,
-                nul,
-                stot
-            ),
-        )?;
         let sh_pl = Planes {
             p0: d.sh_p[0].ptr,
             p1: d.sh_p[1].ptr,
@@ -5036,6 +5363,8 @@ unsafe fn finish_moe_cpu_and_combine_decode(
     let nul = 0u64;
     let mut dec_picks = [0i32; 32];
     let mut dec_picks_len = 0usize;
+    let mut batch_picks = [0i32; 160];
+    let mut batch_picks_len = 0usize;
     let mut had_cpu_work = false;
     if ov.run_cpu_dec {
         let mut scr = d.cpu_scr.lock().unwrap();
@@ -5066,6 +5395,11 @@ unsafe fn finish_moe_cpu_and_combine_decode(
             has_cpu
         } else {
             finish_cpu_overflow_inputs(c, d, cfg, n, ov.cpu_staged, &mut scr)?;
+            if m.cache.is_some() {
+                let nk_copy = (n * top_k).min(batch_picks.len());
+                batch_picks[..nk_copy].copy_from_slice(&scr.pidx[..nk_copy]);
+                batch_picks_len = nk_copy;
+            }
             true
         };
         if n == 1 && prof() && dec_picks_len > 0 {
@@ -5098,6 +5432,7 @@ unsafe fn finish_moe_cpu_and_combine_decode(
         }
     }
     let extra_ptr = if had_cpu_work { d.extra_acc.ptr } else { 0u64 };
+    let pos_ptr = if n > 1 { d.dec_pos.ptr } else { nul };
     unsafe {
         c.launch(
             d.fx.moe_combine_norm,
@@ -5106,7 +5441,7 @@ unsafe fn finish_moe_cpu_and_combine_decode(
             0,
             kargs!(
                 d.y2.ptr,
-                nul,
+                pos_ptr,
                 d.pwt.ptr,
                 extra_ptr,
                 m.norm.ptr,
@@ -5132,7 +5467,11 @@ unsafe fn finish_moe_cpu_and_combine_decode(
         && let Some(cache_mtx) = &m.cache
         && dec_picks_len > 0
     {
-        update_cache_decode(c, d, li, m, m_cpu, cfg, &dec_picks[..dec_picks_len], cache_mtx)?;
+        update_cache_decode(c, d, li, m, m_cpu, cfg, &dec_picks[..dec_picks_len], 1, cache_mtx)?;
+    } else if let Some(cache_mtx) = &m.cache
+        && batch_picks_len > 0
+    {
+        update_cache_decode(c, d, li, m, m_cpu, cfg, &batch_picks[..batch_picks_len], n, cache_mtx)?;
     }
     Ok(())
 }
@@ -5173,6 +5512,8 @@ unsafe fn run_step(
     dsa_key_grid: usize,
     n: usize,
     want_logits: bool,
+    all_logits: bool,
+    record_tape: bool,
 ) -> Res<()> {
     let f = &d.fx;
     let hfx = &d.hfx;
@@ -5314,6 +5655,17 @@ unsafe fn run_step(
                     }
                 }
                 st(c, 1, is_big, &mut tp)?;
+                if record_tape
+                    && let Some(sp) = &g.spec
+                {
+                    unsafe {
+                        cu::memcpy_dtod_async(sp.tape_q.ptr, d.q_f.ptr, n * q_dim * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(sp.tape_k.ptr, d.k_f.ptr, n * k_dim * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(sp.tape_v.ptr, d.v_f.ptr, n * v_dim * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(sp.tape_decay.ptr, d.decay_raw.ptr, n * cfg.gdp_v_heads * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(sp.tape_beta.ptr, d.beta_raw.ptr, n * cfg.gdp_v_heads * cfg.gdp_nh * 4, c.stream).map_err(derr)?;
+                    }
+                }
                 ov_state = unsafe { maybe_start_moe_overlap(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)? };
 
                 unsafe {
@@ -5654,16 +6006,7 @@ unsafe fn run_step(
                             w2.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.m16.ptr, inter, n)?;
                         } else {
                             w1.run(c, hfx, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
-                            let tot = (n * inter) as u64;
-                            let (p0, p1) = (d.dh_p[0].ptr, d.dh_p[1].ptr);
-                            c.launch(
-                                f.clamped_relu2,
-                                (tot.div_ceil(256) as u32, 1),
-                                256,
-                                0,
-                                kargs!(d.dh.ptr, cfg.clamp_scale, nul, p0, p1, nul, tot),
-                            )?;
-                            let h_pl = Planes { p0, p1, p2: p1, stride: inter };
+                            let h_pl = Planes { p0: d.dh_p[0].ptr, p1: d.dh_p[1].ptr, p2: d.dh_p[1].ptr, stride: inter };
                             w2.run(c, hfx, &d.remotes, d.ev_tp, &h_pl, inter, n)?;
                         }
                     }
@@ -5672,7 +6015,7 @@ unsafe fn run_step(
                 (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) if ov_state.is_some() => {
                     let ov = ov_state.as_ref().unwrap();
                     unsafe {
-                        launch_primary_moe_decode(c, d, cfg, n, ov)?;
+                        launch_primary_moe_decode(c, d, m, cfg, n, ov)?;
                         if ov.run_cpu_dec || ov.has_peers {
                             launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
                         }
@@ -6066,7 +6409,7 @@ unsafe fn run_step(
                         }
                         st(c, 5, is_big, &mut tp)?;
                         unsafe {
-                            launch_primary_moe_decode(c, d, cfg, n, &ov)?;
+                            launch_primary_moe_decode(c, d, m, cfg, n, &ov)?;
                             if ov.run_cpu_dec || ov.has_peers {
                                 launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
                                 shared_done = true;
@@ -6092,22 +6435,6 @@ unsafe fn run_step(
                                 wmul(c, hfx, b, &m.mats[3], b.m16.ptr, d.sh_out.ptr, n)?;
                             } else {
                                 m.shared0.run(c, hfx, &x_planes, dim, n)?;
-                                let stot = (n * exp_dim) as u64;
-                                c.launch(
-                                    f.clamped_relu2,
-                                    (stot.div_ceil(256) as u32, 1),
-                                    256,
-                                    0,
-                                    kargs!(
-                                        d.sh_h.ptr,
-                                        cfg.clamp_scale,
-                                        nul,
-                                        d.sh_p[0].ptr,
-                                        d.sh_p[1].ptr,
-                                        nul,
-                                        stot
-                                    ),
-                                )?;
                                 let sh_pl = Planes {
                                     p0: d.sh_p[0].ptr,
                                     p1: d.sh_p[1].ptr,
@@ -6183,10 +6510,10 @@ unsafe fn run_step(
 
     if want_logits {
         unsafe {
-            let last_row = (n - 1) as i32;
+            let (out_n, row0) = if all_logits { (n, 0i32) } else { (1, (n - 1) as i32) };
             c.launch(
                 f.wide_readout_norm,
-                (1, 1),
+                (out_n as u32, 1),
                 1024,
                 0,
                 kargs!(
@@ -6198,7 +6525,7 @@ unsafe fn run_step(
                     d.fin_p[0].ptr,
                     d.fin_p[1].ptr,
                     nul,
-                    last_row,
+                    row0,
                     dim_i,
                     nr_i
                 ),
@@ -6209,9 +6536,114 @@ unsafe fn run_step(
                 p2: d.fin_p[1].ptr,
                 stride: dim,
             };
-            d.head.run(c, hfx, &d.remotes, d.ev_tp, &f_pl, dim, 1)?;
+            d.head.run(c, hfx, &d.remotes, d.ev_tp, &f_pl, dim, out_n)?;
         }
         st(c, 9, is_big, &mut tp)?;
+    }
+    Ok(())
+}
+
+unsafe fn snapshot_gdp_state(c: &Ctx, d: &Dev) -> Res<()> {
+    for l in &d.layers {
+        if let MixerD::Gdp(g) = &l.mixer
+            && let Some(sp) = &g.spec
+        {
+            unsafe {
+                cu::memcpy_dtod_async(sp.s_snap.ptr, g.s.ptr, g.s.bytes, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(sp.conv_q_snap.ptr, g.conv_q.ptr, g.conv_q.bytes, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(sp.conv_k_snap.ptr, g.conv_k.ptr, g.conv_k.bytes, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(sp.conv_v_snap.ptr, g.conv_v.ptr, g.conv_v.bytes, c.stream).map_err(derr)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, keep: usize) -> Res<()> {
+    let f = &d.fx;
+    let q_dim = cfg.gdp_qk_heads * cfg.gdp_qk_hd;
+    let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
+    let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
+    let (qd_i, kd_i, vd_i) = (q_dim as i32, k_dim as i32, v_dim as i32);
+    let qkv_tot = (q_dim + k_dim + v_dim) as u64;
+    let (qkh_i, vh_i, nh_i) = (
+        cfg.gdp_qk_heads as i32,
+        cfg.gdp_v_heads as i32,
+        cfg.gdp_nh as i32,
+    );
+    let (ck_i, keep_i) = (cfg.gdp_conv_k as i32, keep as i32);
+    let eps = cfg.eps as f32;
+    let (has_lb, lb) = match cfg.decay_lower_bound {
+        Some(v) => (1i32, v),
+        None => (0i32, 0.0f32),
+    };
+    let nul = 0u64;
+    for l in &d.layers {
+        if let MixerD::Gdp(g) = &l.mixer {
+            let sp = g.spec.as_ref().ok_or("GDP spec buffers missing")?;
+            unsafe {
+                cu::memcpy_dtod_async(g.s.ptr, sp.s_snap.ptr, g.s.bytes, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(g.conv_q.ptr, sp.conv_q_snap.ptr, g.conv_q.bytes, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(g.conv_k.ptr, sp.conv_k_snap.ptr, g.conv_k.bytes, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(g.conv_v.ptr, sp.conv_v_snap.ptr, g.conv_v.bytes, c.stream).map_err(derr)?;
+                if keep > 0 {
+                    c.launch(
+                        f.gdp_conv_silu_qkv,
+                        (qkv_tot.div_ceil(256) as u32, 1),
+                        256,
+                        0,
+                        kargs!(
+                            sp.tape_q.ptr,
+                            g.q_conv.ptr,
+                            g.conv_q.ptr,
+                            d.qc_f.ptr,
+                            qd_i,
+                            sp.tape_k.ptr,
+                            g.k_conv.ptr,
+                            g.conv_k.ptr,
+                            d.kc_f.ptr,
+                            kd_i,
+                            sp.tape_v.ptr,
+                            g.v_conv.ptr,
+                            g.conv_v.ptr,
+                            d.vc_f.ptr,
+                            vd_i,
+                            keep_i,
+                            ck_i
+                        ),
+                    )?;
+                    c.launch(
+                        f.gdp_scan,
+                        (cfg.gdp_v_heads as u32, 1),
+                        512,
+                        0,
+                        kargs!(
+                            nul,
+                            d.kc_f.ptr,
+                            d.vc_f.ptr,
+                            nul,
+                            sp.tape_decay.ptr,
+                            sp.tape_beta.ptr,
+                            g.a_log.ptr,
+                            g.dt_bias.ptr,
+                            g.o_norm.ptr,
+                            g.s.ptr,
+                            nul,
+                            nul,
+                            nul,
+                            nul,
+                            keep_i,
+                            qkh_i,
+                            vh_i,
+                            nh_i,
+                            eps,
+                            has_lb,
+                            lb
+                        ),
+                    )?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -6281,7 +6713,7 @@ fn forward_(
             let key = (n, want_last as usize, dsa_grid);
             if !d.graphs.contains_key(&key) {
                 let dd: &Dev = d;
-                let exec = unsafe { capture(c, || run_step(c, dd, layers, cfg, dsa_grid, n, want_last))? };
+                let exec = unsafe { capture(c, || run_step(c, dd, layers, cfg, dsa_grid, n, want_last, false, false))? };
                 d.graphs.insert(
                     key,
                     GraphRec {
@@ -6292,7 +6724,7 @@ fn forward_(
             }
             unsafe { curesult(cs::cuGraphLaunch(d.graphs[&key].exec, c.stream), "graph launch")? };
         } else {
-            unsafe { run_step(c, d, layers, cfg, dsa_grid, n, want_last)? };
+            unsafe { run_step(c, d, layers, cfg, dsa_grid, n, want_last, false, false)? };
         }
 
         if want_last {
@@ -6388,6 +6820,126 @@ pub(in crate::gpu_cuda) fn forward(
                 eprintln!("[nemochonk-cuda] forward error: {e}");
             }
             tracing::error!("mistral_large5 on CUDA forward error: {e}");
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::gpu_cuda) fn spec_verify(
+    g: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    seq_id: u64,
+    ids: &[u32],
+    pos0: usize,
+    greedy_only: bool,
+    out_ids: &mut Vec<u32>,
+    out_logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
+) -> bool {
+    let n = ids.len();
+    if n < 2 || n > SPEC_MAX || pos0 == 0 || !super::super::enabled() || !spec_on() {
+        return false;
+    }
+    let Some(c) = super::super::ctx() else { return false };
+    if c.current().is_err() {
+        return false;
+    }
+    let uid = g.model.uid();
+    let mut guard = DEVICES.lock().unwrap();
+    let Some((m_uid, holder_seq, d)) = guard.as_mut() else { return false };
+    if *m_uid != uid || *holder_seq != seq_id || pos0 + n > d.cap {
+        return false;
+    }
+    let has_gdp_spec = d
+        .layers
+        .iter()
+        .all(|l| !matches!(&l.mixer, MixerD::Gdp(gd) if gd.spec.is_none()));
+    if !has_gdp_spec {
+        return false;
+    }
+    let dim = cfg.dim;
+    let mut emb_batch = vec![0f32; n * dim];
+    let mut emb_row = vec![0f32; dim];
+    for (i, &id) in ids.iter().enumerate() {
+        if let Some(row) = media.and_then(|m| m.row(pos0 + i)) {
+            emb_batch[i * dim..(i + 1) * dim].copy_from_slice(row);
+        } else {
+            emb_row.fill(0.0);
+            if (id as usize) < g.embed.rows() {
+                g.embed.row_f32(id as usize, &mut emb_row);
+            }
+            emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
+        }
+    }
+    let cr_host = [pos0 as i32, n as i32];
+    let res = (|| -> Res<()> {
+        if d.promoter.is_some() {
+            drain_ready_promos(c, d)?;
+        }
+        unsafe {
+            cu::memcpy_htod_async(d.emb.ptr, &emb_batch, c.stream).map_err(derr)?;
+            cu::memcpy_htod_async(d.cr.ptr, &cr_host, c.stream).map_err(derr)?;
+            snapshot_gdp_state(c, d)?;
+            let has_dsa = d.layers.iter().any(|l| matches!(l.mixer, MixerD::Dsa(_)));
+            let dsa_grid = if has_dsa { pos0 + n } else { 0 };
+            run_step(c, d, layers, cfg, dsa_grid, n, true, true, true)?;
+            if greedy_only {
+                out_ids.resize(n, 0);
+                c.launch(
+                    d.fx.argmax_rows,
+                    (n as u32, 1),
+                    1024,
+                    0,
+                    kargs!(d.logits.ptr, d.argmax_ids.ptr, n as i32, d.vocab as i32),
+                )?;
+                cu::memcpy_dtoh_async(&mut out_ids[..n], d.argmax_ids.ptr, c.stream).map_err(derr)?;
+            } else {
+                out_logits.resize(n * d.vocab, 0.0);
+                cu::memcpy_dtoh_async(&mut out_logits[..n * d.vocab], d.logits.ptr, c.stream).map_err(derr)?;
+            }
+        }
+        c.sync()?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => true,
+        Err(e) => {
+            if std::env::var("CMF_NC_DEBUG").is_ok() {
+                eprintln!("[nemochonk-cuda] spec_verify error: {e}");
+            }
+            tracing::error!("mistral_large5 on CUDA spec_verify error: {e}");
+            false
+        }
+    }
+}
+
+pub(in crate::gpu_cuda) fn spec_restore(cfg: &Cfg, seq_id: u64, keep: usize) -> bool {
+    if keep > SPEC_MAX || !super::super::enabled() {
+        return false;
+    }
+    let Some(c) = super::super::ctx() else { return false };
+    if c.current().is_err() {
+        return false;
+    }
+    let guard = DEVICES.lock().unwrap();
+    let Some((_, holder_seq, d)) = guard.as_ref() else { return false };
+    if *holder_seq != seq_id {
+        return false;
+    }
+    let res = (|| -> Res<()> {
+        unsafe { restore_gdp_prefix(c, d, cfg, keep)? };
+        c.sync()?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => true,
+        Err(e) => {
+            if std::env::var("CMF_NC_DEBUG").is_ok() {
+                eprintln!("[nemochonk-cuda] spec_restore error: {e}");
+            }
+            tracing::error!("mistral_large5 on CUDA spec_restore error: {e}");
             false
         }
     }

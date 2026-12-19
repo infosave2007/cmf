@@ -9421,6 +9421,89 @@ impl Pipeline {
                     continue 'decode;
                 }
             }
+            // ── NemoChonk self-speculative prompt-lookup verify ──
+            #[cfg(feature = "gpu")]
+            if self.speculative
+                && self.nemochonk.is_some()
+                && task_mask.is_none()
+                && self.clover.is_none()
+                && self.dash.as_ref().is_none_or(|d| d.guard.is_none())
+                && generated + 1 < max_tokens
+                && next_pos > 0
+                && std::env::var("CMF_NC_SPEC").as_deref() != Ok("0")
+                && std::env::var_os("CMF_LOGIT_DUMP").is_none()
+                && std::env::var_os("CMF_LOGIT_DUMP_ALL").is_none()
+            {
+                let ignore_eos = self.ignore_eos;
+                let tok = &self.tokenizer;
+                let pool = self.pool.as_deref();
+                let (scfg, rng, scratch) = (&self.sampler_config, &mut self.rng, &mut self.sampler_scratch);
+                let nc_pick = scfg.temperature >= 1e-6
+                    || scfg.repetition_penalty != 1.0
+                    || scfg.presence_penalty != 0.0
+                    || !scfg.suppress_tokens.is_empty();
+                let committed = &all_ids[penalty_from..];
+                let mut past: Vec<u32> = Vec::new();
+                let pen = scfg.repetition_penalty != 1.0 || scfg.presence_penalty != 0.0;
+                let mut draw = |row: &[f32], held: &[u32]| -> u32 {
+                    let hist = if pen && !held.is_empty() {
+                        past.clear();
+                        past.extend_from_slice(committed);
+                        past.extend_from_slice(held);
+                        &past[..]
+                    } else {
+                        committed
+                    };
+                    sampler::sample_with_scratch_pool(
+                        row,
+                        scfg,
+                        scfg.penalty_past(hist, bounded_native),
+                        rng,
+                        scratch,
+                        pool,
+                    )
+                };
+                let barred = &scfg.suppress_tokens;
+                let is_stop = |id: u32| (!ignore_eos && tok.is_eos(id)) || barred.contains(&id);
+                let nc_media = self.nemochonk_media.as_deref();
+                let r = match &mut self.nemochonk {
+                    Some(b) => crate::nemochonk::spec_round(
+                        &b.0,
+                        &b.1,
+                        &b.2,
+                        &mut b.3,
+                        next_pos,
+                        &all_ids,
+                        max_tokens - generated - 1,
+                        nc_media,
+                        &is_stop,
+                        if nc_pick { Some(&mut draw) } else { None },
+                    ),
+                    None => None,
+                };
+                if let Some(r) = r {
+                    drafted += r.drafted;
+                    accepted += r.accepted.len();
+                    let mut stopped = false;
+                    for &id in &r.accepted {
+                        if self.confidence_on {
+                            confidence.push(0.0);
+                        }
+                        if !commit!(id) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break 'decode;
+                    }
+                    next_pos += r.accepted.len() + 1;
+                    hidden.fill(0.0);
+                    self.spec_forced = r.bonus;
+                    self.graph_logits = Some(r.logits);
+                    continue 'decode;
+                }
+            }
             match &mut mtp {
                 // ── Graph speculation: chain-draft, batch-verify on device ──
                 #[cfg(feature = "gpu")]

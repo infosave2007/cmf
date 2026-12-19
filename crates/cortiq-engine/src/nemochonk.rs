@@ -273,6 +273,9 @@ pub struct State {
     pub layers: Vec<LayerState>,
     pub sequence_id: u64,
     pub graph: Option<bool>,
+    pub spec_wide: bool,
+    pub spec_gain: f32,
+    pub spec_rest: u32,
 }
 
 impl State {
@@ -283,6 +286,9 @@ impl State {
             layers: Vec::new(),
             sequence_id: SEQ_ID_SEQ.fetch_add(1, Ordering::Relaxed),
             graph: None,
+            spec_wide: false,
+            spec_gain: 1.5,
+            spec_rest: 0,
         };
         st.reset(layers, cfg);
         st
@@ -300,6 +306,9 @@ impl State {
         self.pos = 0;
         self.tokens.clear();
         self.graph = None;
+        self.spec_wide = false;
+        self.spec_gain = 1.5;
+        self.spec_rest = 0;
         #[cfg(feature = "gpu")]
         crate::gpu::graph_kv_reset(self.sequence_id);
         crate::gpu::nemochonk_reset(self.sequence_id);
@@ -1440,4 +1449,153 @@ pub fn forward_prompt(
         return ids.len();
     }
     host_prompt(globals, layers, cfg, state, ids, start, pool, logits, media)
+}
+
+pub struct SpecRound {
+    pub drafted: usize,
+    pub accepted: Vec<u32>,
+    pub logits: Vec<f32>,
+    pub bonus: Option<u32>,
+}
+
+pub type SpecPick<'a> = &'a mut dyn FnMut(&[f32], &[u32]) -> u32;
+
+fn nc_lookup_continuation(seq: &[u32], min_len: usize, want: usize) -> Vec<u32> {
+    const CAP: usize = 32;
+    let n = seq.len();
+    if want == 0 || min_len == 0 || n <= min_len {
+        return Vec::new();
+    }
+    let last = seq[n - 1];
+    let mut best = (0usize, 0usize);
+    for p in (0..n - 1).rev() {
+        if seq[p] != last {
+            continue;
+        }
+        let mut l = 1;
+        while l < CAP && l <= p && seq[p - l] == seq[n - 1 - l] {
+            l += 1;
+        }
+        if l > best.0 {
+            best = (l, p);
+            if l == CAP {
+                break;
+            }
+        }
+    }
+    if best.0 < min_len {
+        return Vec::new();
+    }
+    let from = best.1 + 1;
+    seq[from..(from + want).min(n)].to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spec_round(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    next_pos: usize,
+    all_ids: &[u32],
+    budget: usize,
+    media: Option<&crate::nemochonk_vision::Media>,
+    is_stop: &dyn Fn(u32) -> bool,
+    mut pick: Option<SpecPick<'_>>,
+) -> Option<SpecRound> {
+    if !crate::gpu::cuda_active()
+        || std::env::var("CMF_NC_SPEC").as_deref() == Ok("0")
+        || next_pos == 0
+        || all_ids.len() != next_pos + 1
+        || budget == 0
+    {
+        return None;
+    }
+    let min_len = std::env::var("CMF_NC_SPEC_MIN")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(if state.spec_rest > 0 { 3 } else { 2 }, |m| m.max(1));
+    let want = std::env::var("CMF_NC_SPEC_K")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(if state.spec_wide { 7 } else { 3 }, |k| k.clamp(1, 7))
+        .min(budget)
+        .min(7);
+    let drafts = nc_lookup_continuation(all_ids, min_len, want);
+    if drafts.is_empty() {
+        return None;
+    }
+    let k = drafts.len();
+    let mut ids = Vec::with_capacity(k + 1);
+    ids.push(all_ids[next_pos]);
+    ids.extend_from_slice(&drafts);
+
+    let greedy_only = pick.is_none();
+    let mut dev_ids = Vec::new();
+    let mut all_logits = Vec::new();
+    let t0 = std::time::Instant::now();
+    if !crate::gpu::nemochonk_spec_verify(
+        globals,
+        layers,
+        cfg,
+        state.sequence_id,
+        &ids,
+        next_pos,
+        greedy_only,
+        &mut dev_ids,
+        &mut all_logits,
+        media,
+    ) {
+        return None;
+    }
+    let vocab = globals.lm_head.rows();
+    let mut accepted = Vec::with_capacity(k);
+    let mut bonus = 0u32;
+    for i in 0..=k {
+        let tok = if let Some(draw) = pick.as_mut() {
+            draw(&all_logits[i * vocab..(i + 1) * vocab], &accepted)
+        } else {
+            dev_ids[i]
+        };
+        if i < k && tok == drafts[i] && !is_stop(tok) {
+            accepted.push(tok);
+        } else {
+            bonus = tok;
+            break;
+        }
+    }
+    let a = accepted.len();
+    if a < k && !crate::gpu::nemochonk_spec_restore(cfg, state.sequence_id, a + 1) {
+        tracing::error!("mistral_large5 spec_restore failed at keep={}", a + 1);
+        return None;
+    }
+    state.pos = next_pos + a + 1;
+    state.tokens.push(all_ids[next_pos]);
+    state.tokens.extend_from_slice(&accepted);
+
+    state.spec_wide = a == k && k >= 3;
+    state.spec_gain = 0.8 * state.spec_gain + 0.2 * (a as f32);
+    if a == 0 && state.spec_gain < 0.35 {
+        state.spec_rest = 8;
+    } else if a >= 2 {
+        state.spec_rest = 0;
+    } else {
+        state.spec_rest = state.spec_rest.saturating_sub(1);
+    }
+
+    if std::env::var("CMF_NC_SPEC_PROF").as_deref() == Ok("1") {
+        let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "[nc-spec] pos={next_pos} k={k} accepted={a} ({:.1} ms, eff={:.1} tok/s)",
+            dt_ms,
+            1e3 * (a + 1) as f64 / dt_ms.max(1e-3)
+        );
+    }
+
+    Some(SpecRound {
+        drafted: k,
+        accepted,
+        logits: Vec::new(),
+        bonus: Some(bonus),
+    })
 }
