@@ -406,7 +406,7 @@ pub fn choices(model: &cortiq_core::CmfModel, pipe: &cortiq_engine::Pipeline, no
         drafts.push("off".into());
     }
     let draft_depth = if nc_mtp {
-        let mut d = vec![1, 2, 3];
+        let mut d = vec![1, 2, 3, 4, 5];
         if let Some(k) = now.draft_depth
             && !d.contains(&k)
         {

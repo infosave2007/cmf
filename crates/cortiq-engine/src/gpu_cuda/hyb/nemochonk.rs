@@ -97,6 +97,16 @@ fn cache_admit_hits() -> u32 {
     })
 }
 
+fn cache_policy_tinylfu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("CMF_NC_CACHE_POLICY").as_deref(), Ok("lru")))
+}
+
+fn wmma_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_WMMA").as_deref() != Ok("0"))
+}
+
 fn tp_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_NC_TP").as_deref() != Ok("0"))
@@ -253,6 +263,7 @@ static ROUTER_SKEW: Mutex<Option<RouterSkew>> = Mutex::new(None);
 static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CACHE_PROMOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_ADMIT_REJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn record_router_skew(li: usize, pidx: &[i32], homes: &[ExpHome]) {
     let mut guard = ROUTER_SKEW.lock().unwrap();
@@ -331,9 +342,11 @@ fn prof_report_dec() {
     let cm = CACHE_MISSES.load(Ordering::Relaxed);
     if ch + cm > 0 {
         tracing::info!(
-            "mistral_large5 exp_cache ({calls} tok): hit_rate={:.1}% (hits={ch}, misses={cm}, promos={})",
+            "mistral_large5 exp_cache ({calls} tok): hit_rate={:.1}% (hits={ch}, misses={cm}, promos={}, rejects={}, policy={})",
             100.0 * ch as f64 / (ch + cm) as f64,
-            CACHE_PROMOS.load(Ordering::Relaxed)
+            CACHE_PROMOS.load(Ordering::Relaxed),
+            CACHE_ADMIT_REJECTS.load(Ordering::Relaxed),
+            if cache_policy_tinylfu() { "tinylfu" } else { "lru" },
         );
     }
 }
@@ -385,6 +398,7 @@ struct Fx {
     moe_combine_norm: cs::CUfunction,
     argmax_rows: cs::CUfunction,
     copy_rows_2d: cs::CUfunction,
+    q4tp_wmma: cs::CUfunction,
 }
 
 fn gw_of(t: &QTensor) -> Option<(Arc<CmfModel>, GraphW<'static>)> {
@@ -549,12 +563,15 @@ struct CacheSlot {
     promoting: bool,
 }
 
-/// Per-MoE-layer dynamic hot-expert LRU cache spanning primary and peer GPUs.
+/// Per-MoE-layer dynamic hot-expert TinyLFU/LRU cache spanning primary and peer GPUs.
 struct LayerExpCache {
     slot_bytes: usize,
     homes: Vec<ExpHome>,
     exp_to_slot: Vec<Option<usize>>,
     hit_count: Vec<u32>,
+    freq: Vec<u16>,
+    age_ops: u32,
+    admit_rejects: u64,
     inflight_exps: Vec<bool>,
     slots: Vec<CacheSlot>,
     tick: u64,
@@ -563,6 +580,20 @@ struct LayerExpCache {
     hits: u64,
     misses: u64,
     promotions: u64,
+}
+
+impl LayerExpCache {
+    fn record_access(&mut self, e: usize) {
+        self.freq[e] = self.freq[e].saturating_add(1);
+        self.age_ops += 1;
+        let period = (self.slots.len() as u32 * 8).max(512);
+        if self.age_ops >= period {
+            for f in &mut self.freq {
+                *f >>= 1;
+            }
+            self.age_ops = 0;
+        }
+    }
 }
 
 struct MoeD {
@@ -1749,6 +1780,7 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         moe_combine_norm: func(module, "nc_moe_combine_norm")?,
         argmax_rows: func(module, "nc_argmax_rows")?,
         copy_rows_2d: func(module, "nc_copy_rows_2d")?,
+        q4tp_wmma: func(module, "nc_q4tp_wmma_8")?,
     })
 }
 
@@ -2402,6 +2434,9 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         homes: homes.clone(),
                         exp_to_slot: vec![None; m.experts.len()],
                         hit_count: vec![0u32; m.experts.len()],
+                        freq: vec![0u16; m.experts.len()],
+                        age_ops: 0,
+                        admit_rejects: 0,
                         inflight_exps: vec![false; m.experts.len()],
                         slots,
                         tick: 0,
@@ -3118,6 +3153,45 @@ fn one_dev_rows(
     }
 }
 
+unsafe fn run_mmaset_nc(
+    c: &Ctx,
+    hfx: &HFuncs,
+    fx: &Fx,
+    set: &MmaSet,
+    planes: &Planes,
+    cols: usize,
+    n: usize,
+) -> Res<()> {
+    if wmma_on()
+        && c.is_volta()
+        && (2..=8).contains(&n)
+        && set.kd == Some(0)
+        && set.pre.is_none()
+        && set.blr.is_none()
+        && set.blocks[0] > 0
+    {
+        return unsafe {
+            c.launch(
+                fx.q4tp_wmma,
+                (set.blocks[0], 1),
+                256,
+                0,
+                kargs!(
+                    set.bufs[0].ptr,
+                    set.n,
+                    planes.p0,
+                    planes.p1,
+                    planes.p2,
+                    planes.stride as i32,
+                    n as i32,
+                    cols as i32
+                ),
+            )
+        };
+    }
+    unsafe { set.run(c, hfx, planes, cols, n) }
+}
+
 impl Tp4Set {
     #[allow(clippy::too_many_arguments)]
     fn build(
@@ -3314,6 +3388,7 @@ impl Tp4Set {
         &self,
         c: &Ctx,
         hfx: &HFuncs,
+        fx: &Fx,
         remotes: &[RemoteNc],
         ev_tp: cs::CUevent,
         planes: &Planes,
@@ -3325,7 +3400,7 @@ impl Tp4Set {
         F: FnOnce() -> Res<()>,
     {
         if self.shards.len() == 1 {
-            unsafe { self.shards[0].set.run(c, hfx, planes, cols, n)? };
+            unsafe { run_mmaset_nc(c, hfx, fx, &self.shards[0].set, planes, cols, n)? };
             return local_tail();
         }
         c.record_event(ev_tp)?;
@@ -3338,13 +3413,13 @@ impl Tp4Set {
                 let rm = &remotes[sh.card - 1];
                 rm.c.current()?;
                 rm.c.wait_event(ev_tp)?;
-                unsafe { sh.set.run(rm.c, &rm.hfx, planes, cols, n)? };
+                unsafe { run_mmaset_nc(rm.c, &rm.hfx, &rm.fx, &sh.set, planes, cols, n)? };
                 rm.c.record_event(rm.ev)?;
             }
         }
         for sh in &self.shards {
             if sh.card == 0 {
-                unsafe { sh.set.run(c, hfx, planes, cols, n)? };
+                unsafe { run_mmaset_nc(c, hfx, fx, &sh.set, planes, cols, n)? };
             }
         }
         local_tail()?;
@@ -3361,13 +3436,14 @@ impl Tp4Set {
         &self,
         c: &Ctx,
         hfx: &HFuncs,
+        fx: &Fx,
         remotes: &[RemoteNc],
         ev_tp: cs::CUevent,
         planes: &Planes,
         cols: usize,
         n: usize,
     ) -> Res<()> {
-        unsafe { self.run_with_local_tail(c, hfx, remotes, ev_tp, planes, cols, n, || Ok(())) }
+        unsafe { self.run_with_local_tail(c, hfx, fx, remotes, ev_tp, planes, cols, n, || Ok(())) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4901,6 +4977,7 @@ fn update_cache_decode(
             continue;
         }
         cache.hit_count[e] = cache.hit_count[e].saturating_add(1);
+        cache.record_access(e);
         if let Some(sidx) = cache.exp_to_slot[e] {
             cache.slots[sidx].last_used = tick;
             cache.hits += 1;
@@ -4925,8 +5002,14 @@ fn update_cache_decode(
         return Ok(());
     }
 
+    let use_tinylfu = cache_policy_tinylfu();
+    let admit = cache_admit_hits().max(1);
     let misses = &mut misses_arr[..misses_len];
-    misses.sort_unstable_by(|&a, &b| cache.hit_count[b].cmp(&cache.hit_count[a]));
+    if use_tinylfu {
+        misses.sort_unstable_by(|&a, &b| cache.freq[b].cmp(&cache.freq[a]));
+    } else {
+        misses.sort_unstable_by(|&a, &b| cache.hit_count[b].cmp(&cache.hit_count[a]));
+    }
     let nslots = cache.slots.len();
     if let Some(promoter) = &d.promoter {
         let q4_only = misses.iter().all(|&e| {
@@ -4989,24 +5072,60 @@ fn update_cache_decode(
                         }
                     }
                 } else {
-                    if queued >= max_evict || cache.hit_count[new_e] < 2 {
+                    if queued >= max_evict {
                         break;
                     }
-                    let victim = cache
-                        .slots
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| {
-                            !s.promoting
-                                && s.last_used + 2 <= tick
-                                && promoter.can_accept(s.card, pq)
-                                && s.resident
-                                    .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
-                        })
-                        .min_by_key(|(_, s)| s.last_used)
-                        .map(|(i, _)| i);
+                    let hot_ok = if use_tinylfu {
+                        cache.freq[new_e] >= admit as u16
+                    } else {
+                        cache.hit_count[new_e] >= admit
+                    };
+                    if !hot_ok {
+                        break;
+                    }
+                    let victim = if use_tinylfu {
+                        cache
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| {
+                                !s.promoting
+                                    && s.last_used + 2 <= tick
+                                    && promoter.can_accept(s.card, pq)
+                                    && s.resident
+                                        .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
+                            })
+                            .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.last_used))
+                            .map(|(i, _)| i)
+                    } else {
+                        cache
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| {
+                                !s.promoting
+                                    && s.last_used + 2 <= tick
+                                    && promoter.can_accept(s.card, pq)
+                                    && s.resident
+                                        .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
+                            })
+                            .min_by_key(|(_, s)| s.last_used)
+                            .map(|(i, _)| i)
+                    };
                     if let Some(sidx) = victim {
                         let prev = cache.slots[sidx].resident.unwrap();
+                        if use_tinylfu {
+                            let fn_new = cache.freq[new_e];
+                            let fn_prev = cache.freq[prev];
+                            let stale = tick.saturating_sub(cache.slots[sidx].last_used) >= 16;
+                            if !(fn_new > fn_prev || (fn_new == fn_prev && stale)) {
+                                cache.admit_rejects += 1;
+                                if prof() {
+                                    CACHE_ADMIT_REJECTS.fetch_add(1, Ordering::Relaxed);
+                                }
+                                break;
+                            }
+                        }
                         let card = cache.slots[sidx].card;
                         let base_ptr = cache.slots[sidx].base_ptr;
                         let hj = std::mem::size_of::<HyJob>();
@@ -5032,7 +5151,9 @@ fn update_cache_decode(
                         }
                         cache.homes[prev] = ExpHome::CpuPool;
                         cache.exp_to_slot[prev] = None;
-                        cache.hit_count[prev] /= 2;
+                        if !use_tinylfu {
+                            cache.hit_count[prev] /= 2;
+                        }
                         cache.slots[sidx].resident = None;
                         cache.slots[sidx].promoting = true;
                         cache.inflight_exps[new_e] = true;
@@ -5072,12 +5193,16 @@ fn update_cache_decode(
         }
     }
 
-    let admit = cache_admit_hits();
     let mut avail_free = cache.free_count;
     let mut jobs: Vec<(usize, usize)> = Vec::new();
     for &new_e in misses.iter() {
         if avail_free > 0 {
-            if jobs.len() >= 4 || cache.hit_count[new_e] < admit {
+            let hot_ok = if use_tinylfu {
+                cache.freq[new_e] >= admit as u16
+            } else {
+                cache.hit_count[new_e] >= admit
+            };
+            if jobs.len() >= 4 || !hot_ok {
                 break;
             }
             let mut found = None;
@@ -5098,21 +5223,54 @@ fn update_cache_decode(
                 jobs.push((sidx, new_e));
             }
         } else {
-            if !jobs.is_empty() || cache.hit_count[new_e] < admit + 1 {
+            let hot_ok = if use_tinylfu {
+                cache.freq[new_e] >= admit as u16
+            } else {
+                cache.hit_count[new_e] >= admit + 1
+            };
+            if !jobs.is_empty() || !hot_ok {
                 break;
             }
-            let victim = cache
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| {
-                    !s.promoting
-                        && s.resident
-                            .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
-                })
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(i, _)| i);
+            let victim = if use_tinylfu {
+                cache
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        !s.promoting
+                            && s.last_used + 2 <= tick
+                            && s.resident
+                                .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
+                    })
+                    .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.last_used))
+                    .map(|(i, _)| i)
+            } else {
+                cache
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        !s.promoting
+                            && s.resident
+                                .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
+                    })
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(i, _)| i)
+            };
             if let Some(sidx) = victim {
+                if use_tinylfu {
+                    let prev = cache.slots[sidx].resident.unwrap();
+                    let fn_new = cache.freq[new_e];
+                    let fn_prev = cache.freq[prev];
+                    let stale = tick.saturating_sub(cache.slots[sidx].last_used) >= 16;
+                    if !(fn_new > fn_prev || (fn_new == fn_prev && stale)) {
+                        cache.admit_rejects += 1;
+                        if prof() {
+                            CACHE_ADMIT_REJECTS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                }
                 jobs.push((sidx, new_e));
             }
             break;
@@ -5134,7 +5292,11 @@ fn update_cache_prefill(
     cache_mtx: &Mutex<LayerExpCache>,
 ) -> Res<()> {
     let mut cache = cache_mtx.lock().unwrap();
-    if cache.free_count == 0 || freq.is_empty() {
+    if freq.is_empty() {
+        return Ok(());
+    }
+    let use_tinylfu = cache_policy_tinylfu();
+    if cache.free_count == 0 && !use_tinylfu {
         return Ok(());
     }
     cache.tick += 1;
@@ -5142,6 +5304,8 @@ fn update_cache_prefill(
     for &(e, cnt) in &freq {
         if e < cache.hit_count.len() {
             cache.hit_count[e] = cache.hit_count[e].saturating_add(cnt as u32);
+            let capped = cnt.min(8) as u16;
+            cache.freq[e] = cache.freq[e].saturating_add(capped);
         }
         if let Some(sidx) = cache.exp_to_slot[e] {
             cache.slots[sidx].last_used = tick;
@@ -5150,8 +5314,104 @@ fn update_cache_prefill(
     freq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     let nslots = cache.slots.len();
     if let Some(promoter) = &d.promoter {
-        let max_promos = cache.free_count.min(96);
         let slot_bytes = cache.slot_bytes;
+        if cache.free_count == 0 {
+            let max_evict = 4usize;
+            let mut queued = 0usize;
+            for (e, _cnt) in freq {
+                if queued >= max_evict {
+                    break;
+                }
+                if e >= cache.homes.len() || cache.exp_to_slot[e].is_some() || cache.inflight_exps[e] {
+                    continue;
+                }
+                let [ew1, ew2] = &m_cpu.experts[e];
+                if ew1.model_dtype() != Some(cortiq_core::TensorDtype::Q4TiledP)
+                    || ew2.model_dtype() != Some(cortiq_core::TensorDtype::Q4TiledP)
+                    || ew1.model_idx().is_none()
+                    || ew2.model_idx().is_none()
+                {
+                    continue;
+                }
+                let victim = cache
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        !s.promoting
+                            && s.last_used + 2 <= tick
+                            && promoter.can_accept(s.card, promo_q_prefill())
+                            && s.resident.is_some()
+                    })
+                    .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.last_used))
+                    .map(|(i, _)| i);
+                if let Some(sidx) = victim {
+                    let prev = cache.slots[sidx].resident.unwrap();
+                    if cache.freq[e] <= cache.freq[prev] {
+                        cache.admit_rejects += 1;
+                        if prof() {
+                            CACHE_ADMIT_REJECTS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    let card = cache.slots[sidx].card;
+                    let base_ptr = cache.slots[sidx].base_ptr;
+                    let hj = std::mem::size_of::<HyJob>();
+                    {
+                        let _guard = if card > 0 {
+                            Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
+                        } else {
+                            None
+                        };
+                        let stream = if card == 0 { c.stream } else { d.remotes[card - 1].c.stream };
+                        let (w1p, w2p) = if card == 0 {
+                            (m.w1_tab.ptr, m.w2_tab.ptr)
+                        } else {
+                            let rl = d.remotes[card - 1].layers[li].as_ref().unwrap();
+                            (rl.w1_tab.ptr, rl.w2_tab.ptr)
+                        };
+                        unsafe {
+                            cu::memset_d8_async(w1p + (prev * hj) as u64, 0, hj, stream)
+                                .map_err(derr)?;
+                            cu::memset_d8_async(w2p + (prev * hj) as u64, 0, hj, stream)
+                                .map_err(derr)?;
+                        }
+                    }
+                    cache.homes[prev] = ExpHome::CpuPool;
+                    cache.exp_to_slot[prev] = None;
+                    cache.slots[sidx].resident = None;
+                    cache.slots[sidx].promoting = true;
+                    cache.inflight_exps[e] = true;
+                    let task = PromoTask {
+                        li,
+                        slot_idx: sidx,
+                        new_e: e,
+                        card,
+                        base_ptr,
+                        slot_bytes,
+                        ew1_idx: ew1.model_idx().unwrap(),
+                        ew1_rows: ew1.rows(),
+                        ew1_cols: ew1.cols(),
+                        ew2_idx: ew2.model_idx().unwrap(),
+                        ew2_rows: ew2.rows(),
+                        ew2_cols: ew2.cols(),
+                        exp_dim: cfg.exp_hidden_dim,
+                        lat_dim: cfg.latent_dim,
+                    };
+                    if !promoter.enqueue(task) {
+                        cache.free_count += 1;
+                        cache.slots[sidx].promoting = false;
+                        cache.inflight_exps[e] = false;
+                    } else {
+                        queued += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let max_promos = cache.free_count.min(96);
         let mut queued = 0usize;
         for (e, _cnt) in freq {
             if queued >= max_promos || cache.free_count == 0 {
@@ -5296,7 +5556,7 @@ unsafe fn launch_moe_route_decode(
             0,
             kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
         )?;
-        m.down.run(c, hfx, sc_planes, dim, n)?;
+        run_mmaset_nc(c, hfx, f, &m.down, sc_planes, dim, n)?;
         let tot = (n * lat_dim) as u64;
         c.launch(
             f.to_planes,
@@ -5529,14 +5789,20 @@ unsafe fn launch_peer_moe_decode(
                         lat_i
                     ),
                 )?;
-                let f1_r = rl
-                    .kd
-                    .0
-                    .map_or(rm.hfx.mmp[nt][0][k16_1], |kd| rm.hfx.mmpk[nt][0][k16_1][kd]);
+                let (f1_r, t1_r) = if wmma_on() && rm.c.is_volta() && rmax <= 8 && rl.kd.0 == Some(0) {
+                    (rm.fx.q4tp_wmma, 256u32)
+                } else {
+                    (
+                        rl.kd
+                            .0
+                            .map_or(rm.hfx.mmp[nt][0][k16_1], |kd| rm.hfx.mmpk[nt][0][k16_1][kd]),
+                        (32 * ks1) as u32,
+                    )
+                };
                 rm.c.launch(
                     f1_r,
                     ((jmax * bpj_w1 as usize) as u32, 1),
-                    (32 * ks1) as u32,
+                    t1_r,
                     0,
                     kargs!(
                         rm.w1_act.ptr,
@@ -5549,14 +5815,20 @@ unsafe fn launch_peer_moe_decode(
                         lat_i
                     ),
                 )?;
-                let f2_r = rl
-                    .kd
-                    .1
-                    .map_or(rm.hfx.mmp[nt][0][k16_2], |kd| rm.hfx.mmpk[nt][0][k16_2][kd]);
+                let (f2_r, t2_r) = if wmma_on() && rm.c.is_volta() && rmax <= 8 && rl.kd.1 == Some(0) {
+                    (rm.fx.q4tp_wmma, 256u32)
+                } else {
+                    (
+                        rl.kd
+                            .1
+                            .map_or(rm.hfx.mmp[nt][0][k16_2], |kd| rm.hfx.mmpk[nt][0][k16_2][kd]),
+                        (32 * ks2) as u32,
+                    )
+                };
                 rm.c.launch(
                     f2_r,
                     ((jmax * bpj_w2 as usize) as u32, 1),
-                    (32 * ks2) as u32,
+                    t2_r,
                     0,
                     kargs!(
                         rm.w2_act.ptr,
@@ -5650,14 +5922,26 @@ unsafe fn launch_primary_moe_decode(
     let nt = nt_of(n);
     let jmax = nk;
     let gtot = (nk * lat_dim) as u64;
-    let f1 = ov
-        .kd_use
-        .0
-        .map_or(hfx.mmp[nt][0][k16_1], |kd| hfx.mmpk[nt][0][k16_1][kd]);
-    let f2 = ov
-        .kd_use
-        .1
-        .map_or(hfx.mmp[nt][0][k16_2], |kd| hfx.mmpk[nt][0][k16_2][kd]);
+    let (f1, t1) = if wmma_on() && c.is_volta() && rmax <= 8 && ov.kd_use.0 == Some(0) {
+        (d.fx.q4tp_wmma, 256u32)
+    } else {
+        (
+            ov.kd_use
+                .0
+                .map_or(hfx.mmp[nt][0][k16_1], |kd| hfx.mmpk[nt][0][k16_1][kd]),
+            (32 * ks1) as u32,
+        )
+    };
+    let (f2, t2) = if wmma_on() && c.is_volta() && rmax <= 8 && ov.kd_use.1 == Some(0) {
+        (d.fx.q4tp_wmma, 256u32)
+    } else {
+        (
+            ov.kd_use
+                .1
+                .map_or(hfx.mmp[nt][0][k16_2], |kd| hfx.mmpk[nt][0][k16_2][kd]),
+            (32 * ks2) as u32,
+        )
+    };
     unsafe {
         c.launch(
             d.fx.moe_group_relu2,
@@ -5704,7 +5988,7 @@ unsafe fn launch_primary_moe_decode(
         c.launch(
             f1,
             ((jmax * ov.bpj_w1 as usize) as u32, 1),
-            (32 * ks1) as u32,
+            t1,
             0,
             kargs!(
                 d.w1_act.ptr,
@@ -5720,7 +6004,7 @@ unsafe fn launch_primary_moe_decode(
         c.launch(
             f2,
             ((jmax * ov.bpj_w2 as usize) as u32, 1),
-            (32 * ks2) as u32,
+            t2,
             0,
             kargs!(
                 d.w2_act.ptr,
@@ -5749,14 +6033,14 @@ unsafe fn launch_shared_decode(
     let dim = cfg.dim;
     let exp_dim = cfg.exp_hidden_dim;
     unsafe {
-        m.shared0.run(c, &d.hfx, x_planes, dim, n)?;
+        run_mmaset_nc(c, &d.hfx, &d.fx, &m.shared0, x_planes, dim, n)?;
         let sh_pl = Planes {
             p0: d.sh_p[0].ptr,
             p1: d.sh_p[1].ptr,
             p2: d.sh_p[1].ptr,
             stride: exp_dim,
         };
-        m.shared1.run(c, &d.hfx, &sh_pl, exp_dim, n)?;
+        run_mmaset_nc(c, &d.hfx, &d.fx, &m.shared1, &sh_pl, exp_dim, n)?;
     }
     Ok(())
 }
@@ -5887,7 +6171,7 @@ unsafe fn finish_moe_cpu_and_combine_decode(
             p2: d.acc_p[1].ptr,
             stride: lat_dim,
         };
-        m.up.run(c, &d.hfx, &acc_pl, lat_dim, n)?;
+        run_mmaset_nc(c, &d.hfx, &d.fx, &m.up, &acc_pl, lat_dim, n)?;
     }
     if n == 1
         && let Some(cache_mtx) = &m.cache
@@ -6071,6 +6355,7 @@ unsafe fn run_step(
                         g.proj.run_with_local_tail(
                             c,
                             hfx,
+                            f,
                             &d.remotes,
                             d.ev_tp,
                             &x_planes,
@@ -6176,7 +6461,7 @@ unsafe fn run_step(
                             p2: d.gdp_op[1].ptr,
                             stride: o_dim,
                         };
-                        g.wo.run(c, hfx, &d.remotes, d.ev_tp, &o_pl, o_dim, n)?;
+                        g.wo.run(c, hfx, f, &d.remotes, d.ev_tp, &o_pl, o_dim, n)?;
                     }
                 }
                 st(c, 2, is_big, &mut tp)?;
@@ -6188,7 +6473,7 @@ unsafe fn run_step(
                     if let Some(b) = big {
                         ds.qkv.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.x16.ptr, dim, n)?;
                     } else {
-                        ds.qkv.run(c, hfx, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
+                        ds.qkv.run(c, hfx, f, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
                     }
                 }
                 st(c, 3, is_big, &mut tp)?;
@@ -6231,7 +6516,7 @@ unsafe fn run_step(
                                         p2: d.q_in_p[1].ptr,
                                         stride: dim,
                                     };
-                                    ix.wq_b.run(c, hfx, &q_pl, dim, n)?;
+                                    run_mmaset_nc(c, hfx, f, &ix.wq_b, &q_pl, dim, n)?;
                                 }
                             }
                             let (id_i, one_f) = (cfg.ix_hd as i32, 1.0f32);
@@ -6378,7 +6663,7 @@ unsafe fn run_step(
                             p2: d.dsa_op[1].ptr,
                             stride: mqa_q_dim,
                         };
-                        ds.wo.run(c, hfx, &d.remotes, d.ev_tp, &o_pl, mqa_q_dim, n)?;
+                        ds.wo.run(c, hfx, f, &d.remotes, d.ev_tp, &o_pl, mqa_q_dim, n)?;
                     }
                 }
                 st(c, 4, is_big, &mut tp)?;
@@ -6431,9 +6716,9 @@ unsafe fn run_step(
                             )?;
                             w2.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.m16.ptr, inter, n)?;
                         } else {
-                            w1.run(c, hfx, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
+                            w1.run(c, hfx, f, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
                             let h_pl = Planes { p0: d.dh_p[0].ptr, p1: d.dh_p[1].ptr, p2: d.dh_p[1].ptr, stride: inter };
-                            w2.run(c, hfx, &d.remotes, d.ev_tp, &h_pl, inter, n)?;
+                            w2.run(c, hfx, f, &d.remotes, d.ev_tp, &h_pl, inter, n)?;
                         }
                     }
                     st(c, 8, is_big, &mut tp)?;
@@ -6860,14 +7145,14 @@ unsafe fn run_step(
                                 )?;
                                 wmul(c, hfx, b, &m.mats[3], b.m16.ptr, d.sh_out.ptr, n)?;
                             } else {
-                                m.shared0.run(c, hfx, &x_planes, dim, n)?;
+                                run_mmaset_nc(c, hfx, f, &m.shared0, &x_planes, dim, n)?;
                                 let sh_pl = Planes {
                                     p0: d.sh_p[0].ptr,
                                     p1: d.sh_p[1].ptr,
                                     p2: d.sh_p[1].ptr,
                                     stride: exp_dim,
                                 };
-                                m.shared1.run(c, hfx, &sh_pl, exp_dim, n)?;
+                                run_mmaset_nc(c, hfx, f, &m.shared1, &sh_pl, exp_dim, n)?;
                             }
                         }
                     }
@@ -6974,7 +7259,7 @@ unsafe fn run_step(
                 p2: d.fin_p[1].ptr,
                 stride: dim,
             };
-            d.head.run(c, hfx, &d.remotes, d.ev_tp, &f_pl, dim, out_n)?;
+            d.head.run(c, hfx, f, &d.remotes, d.ev_tp, &f_pl, dim, out_n)?;
         }
         st(c, 9, is_big, &mut tp)?;
     }
@@ -7047,7 +7332,7 @@ unsafe fn run_mtp_step(
             p2: mtp.cat_p[1].ptr,
             stride: 2 * dim,
         };
-        mtp.linear.run(c, hfx, &cat_pl, 2 * dim, n)?;
+        run_mmaset_nc(c, hfx, f, &mtp.linear, &cat_pl, 2 * dim, n)?;
 
         // 2. Attention RMSNorm -> DSA MQA
         c.launch(
@@ -7069,7 +7354,7 @@ unsafe fn run_mtp_step(
         )?;
         let x_pl = Planes { p0: d.xp[0].ptr, p1: d.xp[1].ptr, p2: d.xp[1].ptr, stride: dim };
         let ds = &mtp.dsa;
-        ds.qkv.run(c, hfx, &[], d.ev_tp, &x_pl, dim, n)?;
+        ds.qkv.run(c, hfx, f, &[], d.ev_tp, &x_pl, dim, n)?;
 
         let run_sparse = ds.use_sparse && ds.indexer.is_some() && dsa_grid > cfg.ix_topk;
         let (ix_hd_i, has_ix_i, ik_ptr, ik_cache_ptr) = match &ds.indexer {
@@ -7094,7 +7379,7 @@ unsafe fn run_mtp_step(
                         ),
                     )?;
                     let q_pl = Planes { p0: d.q_in_p[0].ptr, p1: d.q_in_p[1].ptr, p2: d.q_in_p[1].ptr, stride: dim };
-                    ix.wq_b.run(c, hfx, &q_pl, dim, n)?;
+                    run_mmaset_nc(c, hfx, f, &ix.wq_b, &q_pl, dim, n)?;
                 }
                 let id_i = cfg.ix_hd as i32;
                 c.launch(
@@ -7223,7 +7508,7 @@ unsafe fn run_mtp_step(
             ),
         )?;
         let o_pl = Planes { p0: d.dsa_op[0].ptr, p1: d.dsa_op[1].ptr, p2: d.dsa_op[1].ptr, stride: mqa_q_dim };
-        ds.wo.run(c, hfx, &[], d.ev_tp, &o_pl, mqa_q_dim, n)?;
+        ds.wo.run(c, hfx, f, &[], d.ev_tp, &o_pl, mqa_q_dim, n)?;
 
         // 3. Residual add + FFN RMSNorm -> MoE (4-GPU parallel, 0 CPU overflow)
         c.launch(
@@ -7254,7 +7539,7 @@ unsafe fn run_mtp_step(
             0,
             kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
         )?;
-        m.down.run(c, hfx, &sc_pl, dim, n)?;
+        run_mmaset_nc(c, hfx, f, &m.down, &sc_pl, dim, n)?;
         let ltot = (n * lat_dim) as u64;
         c.launch(
             f.to_planes,
@@ -7413,19 +7698,27 @@ unsafe fn run_mtp_step(
                         0,
                         kargs!(lat_f_ptr, rm.dec_src.ptr, rm.dec_xg[0].ptr, rm.dec_xg[1].ptr, nk as i32, lat_i),
                     )?;
-                    let f1_r = rl.kd.0.map_or(rm.hfx.mmp[nt][0][k16_1], |kd| rm.hfx.mmpk[nt][0][k16_1][kd]);
+                    let (f1_r, t1_r) = if wmma_on() && rm.c.is_volta() && rmax <= 8 && rl.kd.0 == Some(0) {
+                        (rm.fx.q4tp_wmma, 256u32)
+                    } else {
+                        (rl.kd.0.map_or(rm.hfx.mmp[nt][0][k16_1], |kd| rm.hfx.mmpk[nt][0][k16_1][kd]), (32 * ks1) as u32)
+                    };
                     rm.c.launch(
                         f1_r,
                         ((jmax * bpj_w1 as usize) as u32, 1),
-                        (32 * ks1) as u32,
+                        t1_r,
                         0,
                         kargs!(rm.w1_act.ptr, jmax as i32, rm.dec_xg[0].ptr, rm.dec_xg[1].ptr, rm.dec_xg[1].ptr, lat_i, rmax as i32, lat_i),
                     )?;
-                    let f2_r = rl.kd.1.map_or(rm.hfx.mmp[nt][0][k16_2], |kd| rm.hfx.mmpk[nt][0][k16_2][kd]);
+                    let (f2_r, t2_r) = if wmma_on() && rm.c.is_volta() && rmax <= 8 && rl.kd.1 == Some(0) {
+                        (rm.fx.q4tp_wmma, 256u32)
+                    } else {
+                        (rl.kd.1.map_or(rm.hfx.mmp[nt][0][k16_2], |kd| rm.hfx.mmpk[nt][0][k16_2][kd]), (32 * ks2) as u32)
+                    };
                     rm.c.launch(
                         f2_r,
                         ((jmax * bpj_w2 as usize) as u32, 1),
-                        (32 * ks2) as u32,
+                        t2_r,
                         0,
                         kargs!(rm.w2_act.ptr, jmax as i32, rm.qp[0].ptr, rm.qp[1].ptr, rm.qp[1].ptr, exp_i, rmax as i32, exp_i),
                     )?;
@@ -7474,7 +7767,7 @@ unsafe fn run_mtp_step(
             ),
         )?;
         let acc_pl = Planes { p0: d.acc_p[0].ptr, p1: d.acc_p[1].ptr, p2: d.acc_p[1].ptr, stride: lat_dim };
-        m.up.run(c, hfx, &acc_pl, lat_dim, n)?;
+        run_mmaset_nc(c, hfx, f, &m.up, &acc_pl, lat_dim, n)?;
 
         // 4. Residual add (routed + shared) + optional mtp_norm -> lm_head
         if want_logits {
@@ -7498,7 +7791,7 @@ unsafe fn run_mtp_step(
                 ),
             )?;
             let f_pl = Planes { p0: d.fin_p[0].ptr, p1: d.fin_p[1].ptr, p2: d.fin_p[1].ptr, stride: dim };
-            d.head.run(c, hfx, &d.remotes, d.ev_tp, &f_pl, dim, n)?;
+            d.head.run(c, hfx, f, &d.remotes, d.ev_tp, &f_pl, dim, n)?;
         } else {
             c.launch(
                 f.add_rmsnorm_planes,
@@ -8066,7 +8359,10 @@ pub(in crate::gpu_cuda) fn mtp_draft(
     if d.mtp.is_none() {
         return false;
     }
-    let k = if std::env::var("CMF_NC_MTP_K").is_err() && d.has_cpu_overflow {
+    let k = if d.has_cpu_overflow
+        && std::env::var("CMF_NC_MTP_K").is_err()
+        && std::env::var("CMF_NC_MTP_ADAPT").as_deref() != Ok("1")
+    {
         k.min(1)
     } else {
         k

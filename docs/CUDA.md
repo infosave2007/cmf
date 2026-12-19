@@ -1008,6 +1008,11 @@ Decode of the full Flash `q4tp` file on the server above, 200 tokens (80 with th
 | code edit | 9.4 | 12.3 |
 | image | 4.6 | 8.9 |
 
+With TinyLFU/2-hit expert cache admission (`CMF_NC_CACHE_POLICY=tinylfu`, default) and the Volta `m8n8k4` FP16 Tensor
+Core kernel (`CMF_NC_WMMA=1`, default), 160-token greedy A/B on the same 4× V100 server (`K=1` under CPU Tier-3
+overflow): Rust code `5.8 → 12.9` (TinyLFU) `→ 14.2 tok/s` (TinyLFU + WMMA, `avg_ver` `127.1 → 117.4 ms`), prose
+`8.6 → 11.6 tok/s`, and `bench --ctx 128 --tokens 128 --core` `52.7 tok/s` (`110/110 = 100%`).
+
 - **One conversation at a time.** The card keeps the caches of one, so `serve` takes one slot for this model whatever
   `CMF_SERVE_SLOTS` or `--gpus` ask for; the other requests wait their turn.
 - **The window is 16 384 positions.** The card's caches and the server's window are both this long; `CMF_NC_CTX` or

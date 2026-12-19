@@ -1734,3 +1734,194 @@ extern "C" __global__ void nc_copy_rows_2d(const float* __restrict__ src,
     const int r = (int)(idx % (size_t)nr);
     dst[(size_t)t * (size_t)dst_stride + (size_t)r] = src[idx];
 }
+
+// Volta/Turing (sm_70, sm_75) FP16 Tensor Core kernel for batched Q4TP matmuls (`nrows = 1..=8`,
+// `TB = 1` = 16 output rows per block, `KS = 8` warps = 256 threads). Exact drop-in for `hy_mmpk`
+// on `kd == 0` jobs including the `0x8000` (clamped ReLU^2 -> dual bf16 planes) and `0x4000` epilogues.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+#define NC84_ROW(lane, i) ((((lane) & 1) | (((lane) >> 4) << 2)) + (((i) & 2) ? 2 : 0))
+#define NC84_COL(lane, i) (((lane) & 2) + ((i) & 1) + (((i) & 4) ? 4 : 0))
+__device__ __forceinline__ void nc_mma84(float* c, u32 a0, u32 a1, u32 b0, u32 b1) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float nc_bf2f(u16 h) {
+    return __uint_as_float((u32)h << 16);
+}
+// Two q4tp nibbles (at bits 4m and 4m+16) -> exact (nibble - 8) as half2:
+// 1024.0 in fp16 is 0x6400; -1032.0 in fp16 is 0xE408.
+__device__ __forceinline__ u32 nc_a_reg_h2(u32 X, int m) {
+    u32 h, r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(h) : "r"(X >> (4 * m)), "r"(0x000F000Fu), "r"(0x64006400u));
+    asm("add.f16x2 %0, %1, %2;" : "=r"(r) : "r"(h), "r"(0xE408E408u));
+    return r;
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256) nc_q4tp_wmma_8(
+    const HyJob* __restrict__ jobs, int njobs,
+    const u16* __restrict__ x0, const u16* __restrict__ x1, const u16* __restrict__ x2,
+    int xstride, int nrows_in, int cols)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+    (void)x2;
+    const int bid = (int)blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int jx = 0;
+    if (njobs <= 32) {
+        const int b0 = lane < njobs ? jobs[lane].blk0 : 0x7fffffff;
+        const unsigned m = __ballot_sync(FULL, b0 <= bid);
+        jx = m ? 31 - __clz(m) : 0;
+    } else {
+        int jhi = njobs - 1;
+        while (jx < jhi) {
+            const int mid = (jx + jhi + 1) >> 1;
+            if (bid >= jobs[mid].blk0) jx = mid;
+            else jhi = mid - 1;
+        }
+    }
+    const HyJob jb = jobs[jx];
+    if (jb.rows <= 0) return;
+    const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in;
+    if (nrows <= 0) return;
+    const int tile = bid - jb.blk0;
+    const int rows = jb.rows;
+    const int ntile = (rows + 15) >> 4;
+    if (tile >= ntile) return;
+
+    const int gpr = cols >> 5;
+    const int g0 = (gpr * warp) >> 3;
+    const int g1 = (gpr * (warp + 1)) >> 3;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int qp = (lane >> 2) & 3;
+    const int hf = qp & 1;
+    const int kh = qp >> 1;
+    const int qm = (lane & 3) | ((lane >> 4) << 2);
+
+    const uint2* T = (const uint2*)jb.w;
+    const u8* Cc = (const u8*)jb.aux0;
+    const float2* lad = (const float2*)jb.aux1;
+    const int r_a = min(tile * 16 + gid, rows - 1);
+    const int r_b = min(tile * 16 + gid + 8, rows - 1);
+    const float2 pa = lad[r_a];
+    const float2 pb = lad[r_b];
+
+    __shared__ union {
+        struct {
+            u32 w[8][16][17];
+            u32 x[8][8][17];
+            float sc[8][16];
+        } stage;
+        float part[8][16][8];
+    } sm;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int g = g0; g < g1; g++) {
+        const size_t tg = (size_t)tile * gpr + g;
+        const uint2 X = T[tg * 32 + lane];
+        if (tig == 0) {
+            sm.stage.sc[warp][gid] = exp2f(fmaf((float)Cc[tg * 16 + gid], pa.y, pa.x));
+            sm.stage.sc[warp][gid + 8] = exp2f(fmaf((float)Cc[tg * 16 + gid + 8], pb.y, pb.x));
+        }
+        sm.stage.w[warp][gid][tig]          = nc_a_reg_h2(X.x, 0);
+        sm.stage.w[warp][gid + 8][tig]      = nc_a_reg_h2(X.x, 1);
+        sm.stage.w[warp][gid][tig + 4]      = nc_a_reg_h2(X.x, 2);
+        sm.stage.w[warp][gid + 8][tig + 4]  = nc_a_reg_h2(X.x, 3);
+        sm.stage.w[warp][gid][tig + 8]      = nc_a_reg_h2(X.y, 0);
+        sm.stage.w[warp][gid + 8][tig + 8]  = nc_a_reg_h2(X.y, 1);
+        sm.stage.w[warp][gid][tig + 12]     = nc_a_reg_h2(X.y, 2);
+        sm.stage.w[warp][gid + 8][tig + 12] = nc_a_reg_h2(X.y, 3);
+
+        const int xj = gid;
+        if (xj < nrows) {
+            const size_t xo_base = (size_t)jb.xoff + (size_t)xj * xstride + (size_t)g * 32 + (size_t)(2 * tig);
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const size_t xo = xo_base + (size_t)(8 * q);
+                const u32 w0 = *(const u32*)(x0 + xo);
+                const u32 w1 = *(const u32*)(x1 + xo);
+                const float f0 = __fadd_rn(nc_bf2f((u16)(w0 & 0xFFFFu)), nc_bf2f((u16)(w1 & 0xFFFFu)));
+                const float f1 = __fadd_rn(nc_bf2f((u16)(w0 >> 16)), nc_bf2f((u16)(w1 >> 16)));
+                sm.stage.x[warp][xj][tig + 4 * q] = (u32)f2h(f0) | ((u32)f2h(f1) << 16);
+            }
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                sm.stage.x[warp][xj][tig + 4 * q] = 0u;
+            }
+        }
+        __syncwarp();
+
+        float tmp[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const int arow = hf * 8 + qm;
+        const int kpair0 = kh * 8;
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            const int kp = kpair0 + 2 * s;
+            const u32 a0 = sm.stage.w[warp][arow][kp];
+            const u32 a1 = sm.stage.w[warp][arow][kp + 1];
+            const u32 b0 = sm.stage.x[warp][qm][kp];
+            const u32 b1 = sm.stage.x[warp][qm][kp + 1];
+            nc_mma84(tmp, a0, a1, b0, b1);
+        }
+        const float sa0 = sm.stage.sc[warp][hf * 8 + NC84_ROW(lane, 0)];
+        const float sa2 = sm.stage.sc[warp][hf * 8 + NC84_ROW(lane, 2)];
+        acc[0] = fmaf(sa0, tmp[0], acc[0]);
+        acc[1] = fmaf(sa0, tmp[1], acc[1]);
+        acc[4] = fmaf(sa0, tmp[4], acc[4]);
+        acc[5] = fmaf(sa0, tmp[5], acc[5]);
+        acc[2] = fmaf(sa2, tmp[2], acc[2]);
+        acc[3] = fmaf(sa2, tmp[3], acc[3]);
+        acc[6] = fmaf(sa2, tmp[6], acc[6]);
+        acc[7] = fmaf(sa2, tmp[7], acc[7]);
+        __syncwarp();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        acc[i] = __fadd_rn(acc[i], __shfl_xor_sync(FULL, acc[i], 8));
+    }
+    __syncthreads();
+    if (kh == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            sm.part[warp][hf * 8 + NC84_ROW(lane, i)][NC84_COL(lane, i)] = acc[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const int r_loc = tid >> 3;
+        const int j = tid & 7;
+        const int r = tile * 16 + r_loc;
+        if (j < nrows && r < rows) {
+            float v = sm.part[0][r_loc][j];
+#pragma unroll
+            for (int k = 1; k < 8; k++) {
+                v = __fadd_rn(v, sm.part[k][r_loc][j]);
+            }
+            const size_t at = (size_t)j * jb.ystride + r;
+            if (jb.kind & 0x4000) {
+                ((u16*)jb.y)[at] = f2bf(v);
+            } else if (jb.kind & 0x8000) {
+                const float c = jb.lim * tanhf(v / jb.lim);
+                const float yv = c > 0.0f ? c * c : 0.0f;
+                const u16 hi = f2bf(yv);
+                const u16 lo = f2bf(__fsub_rn(yv, nc_bf2f(hi)));
+                ((u16*)jb.y)[at] = hi;
+                ((u16*)jb.res)[at] = lo;
+            } else {
+                float* y = (float*)jb.y;
+                const float* res = (const float*)jb.res;
+                y[at] = res ? __fadd_rn(res[at], v) : v;
+            }
+        }
+    }
+#else
+    (void)jobs; (void)njobs; (void)x0; (void)x1; (void)x2;
+    (void)xstride; (void)nrows_in; (void)cols;
+#endif
+}

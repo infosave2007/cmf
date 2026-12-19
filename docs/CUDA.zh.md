@@ -840,6 +840,8 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | 代码修改 | 9.4 | 12.3 |
 | 图片 | 4.6 | 8.9 |
 
+启用 TinyLFU/2-hit 专家缓存准入（`CMF_NC_CACHE_POLICY=tinylfu`，默认）与 Volta `m8n8k4` FP16 Tensor Core 内核（`CMF_NC_WMMA=1`，默认）后，在同一台 4× V100 服务器上 160 词元 A/B 实测（CPU Tier-3 溢出时自动 `K=1`）：Rust 代码 `5.8 → 12.9`（TinyLFU）`→ 14.2 tok/s`（TinyLFU + WMMA，`avg_ver` `127.1 → 117.4 ms`），散文 `8.6 → 11.6 tok/s`，`bench --ctx 128 --tokens 128 --core` `52.7 tok/s`（`110/110 = 100%`）。
+
 - **一次一个对话。** 显卡只保留一个对话的缓存，因此无论 `CMF_SERVE_SLOTS` 或 `--gpus` 要求多少，`serve` 对该模型只用一个槽位；
   其他请求排队等待。
 - **窗口为 16 384 个位置。** 显卡的缓存和服务器的窗口都是这个长度；`CMF_NC_CTX` 或 `CMF_MAX_SEQ` 同时改变两者，窗口越长，留给专家的

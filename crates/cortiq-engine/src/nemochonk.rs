@@ -423,6 +423,10 @@ pub struct State {
     pub spec_wide: bool,
     pub spec_gain: f32,
     pub spec_rest: u32,
+    pub mtp_k: usize,
+    pub mtp_ema: f32,
+    pub mtp_hi_streak: u32,
+    pub mtp_lo_streak: u32,
 }
 
 impl State {
@@ -437,6 +441,10 @@ impl State {
             spec_wide: false,
             spec_gain: 1.5,
             spec_rest: 0,
+            mtp_k: 0,
+            mtp_ema: 0.60,
+            mtp_hi_streak: 0,
+            mtp_lo_streak: 0,
         };
         st.reset(layers, cfg);
         st
@@ -458,6 +466,10 @@ impl State {
         self.spec_wide = false;
         self.spec_gain = 1.5;
         self.spec_rest = 0;
+        self.mtp_k = 0;
+        self.mtp_ema = 0.60;
+        self.mtp_hi_streak = 0;
+        self.mtp_lo_streak = 0;
         #[cfg(feature = "gpu")]
         crate::gpu::graph_kv_reset(self.sequence_id);
         crate::gpu::nemochonk_reset(self.sequence_id);
@@ -1773,16 +1785,37 @@ pub fn spec_round(
         .min(7);
     let t_round0 = std::time::Instant::now();
     let mut drafts = nc_lookup_continuation(all_ids, min_len, want_lookup);
+    let fixed_mtp_k = std::env::var("CMF_NC_MTP_K")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|k| k.clamp(1, 7));
+    let mtp_adapt = fixed_mtp_k.is_none()
+        && std::env::var("CMF_NC_MTP_ADAPT").as_deref() != Ok("0");
+    let max_k = std::env::var("CMF_NC_MTP_MAX_K")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(5, |k| k.clamp(1, 7));
+    if let Some(mtp) = &globals.mtp
+        && state.mtp_k == 0
+    {
+        state.mtp_k = mtp.depth.clamp(1, max_k);
+    }
+    if has_mtp && drafts.len() == 1 && !state.spec_wide && state.mtp_k >= 2 {
+        drafts.clear();
+    }
     let mut drafted_by_mtp = false;
     if drafts.is_empty()
         && let Some(mtp) = &globals.mtp
     {
-        let k_mtp = std::env::var("CMF_NC_MTP_K")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(mtp.depth, |k| k.clamp(1, 7))
-            .min(budget)
-            .min(7);
+        let k_mtp = if let Some(k) = fixed_mtp_k {
+            k
+        } else if mtp_adapt {
+            state.mtp_k.max(1)
+        } else {
+            mtp.depth
+        }
+        .min(budget)
+        .min(7);
         if crate::gpu::nemochonk_mtp_draft(
             globals,
             cfg,
@@ -1863,7 +1896,37 @@ pub fn spec_round(
     state.tokens.push(all_ids[next_pos]);
     state.tokens.extend_from_slice(&accepted);
 
-    if !drafted_by_mtp {
+    if drafted_by_mtp {
+        if mtp_adapt
+            && let Some(mtp) = &globals.mtp
+        {
+            let rate = a as f32 / k.max(1) as f32;
+            state.mtp_ema = 0.70 * state.mtp_ema + 0.30 * rate;
+            if a == k {
+                state.mtp_hi_streak += 1;
+                state.mtp_lo_streak = 0;
+                if state.mtp_hi_streak >= 2 && state.mtp_k < max_k {
+                    state.mtp_k += 1;
+                    state.mtp_hi_streak = 0;
+                }
+            } else if a == 0 {
+                state.mtp_lo_streak += 1;
+                state.mtp_hi_streak = 0;
+                if (state.mtp_lo_streak >= 2 || state.mtp_ema < 0.28) && state.mtp_k > 1 {
+                    state.mtp_k -= 1;
+                    state.mtp_lo_streak = 0;
+                }
+            } else {
+                state.mtp_hi_streak = 0;
+                state.mtp_lo_streak = 0;
+                if state.mtp_ema < 0.25 && state.mtp_k > 1 {
+                    state.mtp_k -= 1;
+                } else if state.mtp_ema > 0.72 && state.mtp_k < mtp.depth.min(max_k) {
+                    state.mtp_k += 1;
+                }
+            }
+        }
+    } else {
         state.spec_wide = a == k && k >= 3;
         state.spec_gain = 0.8 * state.spec_gain + 0.2 * (a as f32);
         if a == 0 && state.spec_gain < 0.35 {
