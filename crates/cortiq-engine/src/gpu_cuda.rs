@@ -4289,6 +4289,11 @@ pub fn nemochonk_spec_restore(cfg: &crate::nemochonk::Cfg, id: u64, keep: usize)
     selected() && hyb::nemochonk::spec_restore(cfg, id, keep)
 }
 
+#[doc(hidden)]
+pub fn nemochonk_cache_stats() -> (u64, u64, u64, u64) {
+    if selected() { hyb::nemochonk::cache_stats() } else { (0, 0, 0, 0) }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_mtp_draft(
     g: &crate::nemochonk::Globals,

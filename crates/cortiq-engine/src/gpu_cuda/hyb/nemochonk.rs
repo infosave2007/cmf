@@ -144,7 +144,7 @@ fn prefetch_m() -> usize {
         std::env::var("CMF_NC_PREFETCH_M")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(10)
+            .unwrap_or(16)
             .clamp(1, 32)
     })
 }
@@ -166,8 +166,97 @@ fn prefetch_min_layer() -> usize {
         std::env::var("CMF_NC_PREFETCH_MIN_LAYER")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
+            .unwrap_or(16)
     })
+}
+
+fn cache_slots_override() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_NC_CACHE_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    })
+}
+
+fn dynamic_slots_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_DYNAMIC_SLOTS").as_deref() != Ok("0"))
+}
+
+fn nc_profile_load_path(model_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("CMF_NC_PROFILE") {
+        let p = p.trim();
+        if p.is_empty() || p == "0" {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(p));
+    }
+    let mut auto = model_path.as_os_str().to_os_string();
+    auto.push(".nc_profile");
+    let pb = std::path::PathBuf::from(auto);
+    pb.exists().then_some(pb)
+}
+
+fn nc_profile_save_path() -> Option<std::path::PathBuf> {
+    std::env::var("CMF_NC_PROFILE_SAVE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "0")
+        .map(std::path::PathBuf::from)
+}
+
+fn load_nc_profile(path: &std::path::Path, n_layers: usize, n_experts: usize) -> Option<Vec<Vec<u64>>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut counts = vec![vec![0u64; n_experts]; n_layers];
+    let mut total = 0u64;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(li_s), Some(e_s), Some(c_s)) = (it.next(), it.next(), it.next()) else { continue };
+        let (Ok(li), Ok(e), Ok(cnt)) = (li_s.parse::<usize>(), e_s.parse::<usize>(), c_s.parse::<u64>()) else { continue };
+        if li < n_layers && e < n_experts && cnt > 0 {
+            counts[li][e] = counts[li][e].saturating_add(cnt);
+            total = total.saturating_add(cnt);
+        }
+    }
+    if total == 0 {
+        None
+    } else {
+        tracing::info!("mistral_large5: loaded routing profile {} ({total} picks)", path.display());
+        Some(counts)
+    }
+}
+
+fn save_nc_profile(path: &std::path::Path, layers: &[LayerD]) -> std::io::Result<()> {
+    use std::fmt::Write as _;
+    let mut out = String::from("# nc_profile v1\n");
+    let mut total = 0u64;
+    for (li, ld) in layers.iter().enumerate() {
+        if let FfnD::Moe(m) = &ld.ffn
+            && let Some(cmtx) = &m.cache
+        {
+            let cache = cmtx.lock().unwrap();
+            for (e, &cnt) in cache.prof_counts.iter().enumerate() {
+                if cnt > 0 {
+                    let _ = writeln!(out, "{li}\t{e}\t{cnt}");
+                    total = total.saturating_add(cnt);
+                }
+            }
+        }
+    }
+    if total == 0 {
+        return Ok(());
+    }
+    let tmp = path.with_extension("nc_profile.tmp");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, path)?;
+    tracing::info!("mistral_large5: saved routing profile {} ({total} picks)", path.display());
+    Ok(())
 }
 
 fn prefetch_q() -> usize {
@@ -204,7 +293,21 @@ fn host_pool() -> &'static Pool {
 
 fn cpu_exact_decode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CMF_NC_CPU_EXACT").as_deref() == Ok("1"))
+    *ON.get_or_init(|| match std::env::var("CMF_NC_CPU_EXACT").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        }
+    })
 }
 
 fn cpu_fused_decode() -> bool {
@@ -646,6 +749,7 @@ struct LayerExpCache {
     exp_to_slot: Vec<Option<usize>>,
     hit_count: Vec<u32>,
     freq: Vec<u16>,
+    prof_counts: Vec<u64>,
     age_ops: u32,
     admit_rejects: u64,
     inflight_exps: Vec<bool>,
@@ -661,6 +765,9 @@ struct LayerExpCache {
 impl LayerExpCache {
     fn record_access(&mut self, e: usize) {
         self.freq[e] = self.freq[e].saturating_add(1);
+        if let Some(p) = self.prof_counts.get_mut(e) {
+            *p = p.saturating_add(1);
+        }
         self.age_ops += 1;
         let period = (self.slots.len() as u32 * 8).max(512);
         if self.age_ops >= period {
@@ -984,6 +1091,7 @@ struct Dev {
     cr: Buf,
     vocab: usize,
     graphs: HashMap<(usize, usize, usize), GraphRec>,
+    prof_step: u64,
 }
 unsafe impl Send for Dev {}
 
@@ -1402,7 +1510,7 @@ fn plan_placement(
         p.1 = p.1.saturating_sub(mr);
     }
 
-    if dense + all_exp <= room && peer_ctxs.is_empty() {
+    if dense + all_exp <= room && peer_ctxs.is_empty() && cache_slots_override().is_none() {
         let exp_home = layers
             .iter()
             .map(|l| match &l.ffn {
@@ -1516,9 +1624,10 @@ fn plan_placement(
 
     let cache_slot_bytes = max_exp_pair;
     let cache_stage_bytes = (cache_slot_bytes * 2).max(256 << 10);
+    let force_slots = cache_slots_override();
     let can_cache_slots = !moe_layers.is_empty()
         && all_tiledp_exps
-        && all_exp > total_vram_room
+        && (all_exp > total_vram_room || force_slots.is_some())
         && exp_cache_on()
         && !host_gpu_decode()
         && !host_cpu_only();
@@ -1534,14 +1643,103 @@ fn plan_placement(
             let avail = cap_k.saturating_sub(stage_res);
             card_slots[k] = avail / cache_slot_bytes;
         }
+        if let Some(fs) = force_slots {
+            let want_tot = fs.saturating_mul(moe_layers.len());
+            let mut left = want_tot;
+            for cs in &mut card_slots {
+                let take = (*cs).min(left);
+                *cs = take;
+                left -= take;
+            }
+        }
         let tot_slots: usize = card_slots.iter().sum();
         if tot_slots >= moe_layers.len() {
             let mut layer_card_slots = vec![vec![0usize; layers.len()]; caps.len()];
+            // Optional demand-weighted per-layer slot allocation when a routing profile is loaded.
+            let loaded_prof = nc_profile_load_path(&g.model.path)
+                .and_then(|p| load_nc_profile(&p, layers.len(), cfg.num_experts));
+            let weights: Option<Vec<f64>> = loaded_prof.as_ref().filter(|_| dynamic_slots_on() && force_slots.is_none()).map(|prof| {
+                // Higher Shannon entropy => flatter routing => needs more cache slots to cover the same miss mass.
+                moe_layers
+                    .iter()
+                    .map(|&li| {
+                        let row = &prof[li];
+                        let sum: u64 = row.iter().sum();
+                        if sum == 0 {
+                            return 1.0;
+                        }
+                        let inv = 1.0 / sum as f64;
+                        let ent: f64 = row
+                            .iter()
+                            .filter(|&&v| v > 0)
+                            .map(|&v| {
+                                let p = v as f64 * inv;
+                                -p * p.ln()
+                            })
+                            .sum();
+                        // Blend baseline 1.0 with normalized entropy so low-entropy layers keep a healthy floor.
+                        let max_ent = (row.len().max(2) as f64).ln();
+                        0.5 + (ent / max_ent).clamp(0.0, 1.0)
+                    })
+                    .collect()
+            });
             for (k, &ns) in card_slots.iter().enumerate() {
-                let base = ns / moe_layers.len();
-                let rem = ns % moe_layers.len();
-                for (mi, &li) in moe_layers.iter().enumerate() {
-                    layer_card_slots[k][li] = base + usize::from(mi < rem);
+                if ns == 0 {
+                    continue;
+                }
+                if let Some(ws) = &weights {
+                    let wsum: f64 = ws.iter().sum();
+                    let min_per = (ns / moe_layers.len() / 2).max(usize::from(ns >= moe_layers.len()));
+                    let max_per = cfg.num_experts;
+                    let mut alloc: Vec<usize> = ws
+                        .iter()
+                        .map(|&w| ((w / wsum) * ns as f64).round() as usize)
+                        .map(|v| v.clamp(min_per, max_per))
+                        .collect();
+                    let mut cur: usize = alloc.iter().sum();
+                    let mut order: Vec<usize> = (0..moe_layers.len()).collect();
+                    order.sort_by(|&a, &b| ws[b].total_cmp(&ws[a]));
+                    while cur > ns {
+                        let mut changed = false;
+                        for &mi in order.iter().rev() {
+                            if cur == ns {
+                                break;
+                            }
+                            if alloc[mi] > min_per {
+                                alloc[mi] -= 1;
+                                cur -= 1;
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                    while cur < ns {
+                        let mut changed = false;
+                        for &mi in &order {
+                            if cur == ns {
+                                break;
+                            }
+                            if alloc[mi] < max_per {
+                                alloc[mi] += 1;
+                                cur += 1;
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                    for (mi, &li) in moe_layers.iter().enumerate() {
+                        layer_card_slots[k][li] = alloc[mi];
+                    }
+                } else {
+                    let base = ns / moe_layers.len();
+                    let rem = ns % moe_layers.len();
+                    for (mi, &li) in moe_layers.iter().enumerate() {
+                        layer_card_slots[k][li] = base + usize::from(mi < rem);
+                    }
                 }
             }
 
@@ -1591,7 +1789,7 @@ fn plan_placement(
                 "TP=1".to_string()
             };
             tracing::info!(
-                "mistral_large5 on CUDA: {:.2} GB primary card {} ({:.2} GB dense, {} + {:.2} GB / {} cache slots){}, dynamic LRU VRAM cache: {} slots ({:.1}/layer, {:.1}% capacity, {:.2} GB total), {:.2} GB experts on CPU mmap Pool (Tier-3), {:.2} GB caches",
+                "mistral_large5 on CUDA: {:.2} GB primary card {} ({:.2} GB dense, {} + {:.2} GB / {} cache slots){}, dynamic {} VRAM cache: {} slots ({:.1}/layer, {:.1}% capacity, {:.2} GB total), {:.2} GB experts on CPU mmap Pool (Tier-3), {:.2} GB caches",
                 (primary_dense_use + primary_exp_bytes) as f64 / 1e9,
                 c.ordinal,
                 primary_dense_use as f64 / 1e9,
@@ -1603,6 +1801,7 @@ fn plan_placement(
                 } else {
                     format!(" + [{}]", peer_summary.join(", "))
                 },
+                if cache_policy_tinylfu() { "TinyLFU" } else { "LRU" },
                 tot_slots,
                 tot_slots as f64 / moe_layers.len() as f64,
                 100.0 * (tot_slots * cache_slot_bytes) as f64 / all_exp.max(1) as f64,
@@ -1869,6 +2068,9 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
 impl Drop for Dev {
     fn drop(&mut self) {
         self.promoter = None;
+        if let Some(save_path) = nc_profile_save_path() {
+            let _ = save_nc_profile(&save_path, &self.layers);
+        }
         if let Some(c) = super::super::ctx() {
             let _ = c.current();
             let _ = c.sync();
@@ -2518,6 +2720,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         exp_to_slot: vec![None; m.experts.len()],
                         hit_count: vec![0u32; m.experts.len()],
                         freq: vec![0u16; m.experts.len()],
+                        prof_counts: vec![0u64; m.experts.len()],
                         age_ops: 0,
                         admit_rejects: 0,
                         inflight_exps: vec![false; m.experts.len()],
@@ -3001,7 +3204,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         None
     };
 
-    Ok(Dev {
+    let dev = Dev {
         promoter,
         model: g.model.clone(),
         file: std::fs::File::open(&g.model.path).ok(),
@@ -3102,7 +3305,66 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         cr,
         vocab,
         graphs: HashMap::new(),
-    })
+        prof_step: 0,
+    };
+    if placement.use_exp_cache
+        && let Some(pp) = nc_profile_load_path(&g.model.path)
+        && let Some(prof) = load_nc_profile(&pp, layers.len(), cfg.num_experts)
+    {
+        let t0 = std::time::Instant::now();
+        let mut warmed = 0usize;
+        for (li, ld) in dev.layers.iter().enumerate() {
+            let (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) = (&ld.ffn, &layers[li].ffn) else { continue };
+            let Some(cmtx) = &m.cache else { continue };
+            let mut cache = cmtx.lock().unwrap();
+            let row = &prof[li];
+            let mut order: Vec<usize> = (0..m_cpu.experts.len().min(row.len()))
+                .filter(|&e| row[e] > 0)
+                .collect();
+            order.sort_unstable_by(|&a, &b| row[b].cmp(&row[a]));
+            let max_c = row.iter().copied().max().unwrap_or(1).max(1);
+            for (e, &cnt) in row.iter().enumerate() {
+                if e < cache.prof_counts.len() {
+                    cache.prof_counts[e] = cnt;
+                    if cnt > 0 {
+                        // Seed TinyLFU frequency in [1, 64] so hot-core experts start protected.
+                        let scaled = ((cnt as f64 / max_c as f64) * 63.0).round() as u16 + 1;
+                        cache.freq[e] = scaled;
+                    }
+                }
+            }
+            let nslots = cache.slots.len();
+            let mut sidx = 0usize;
+            let mut batch: Vec<(usize, usize)> = Vec::new();
+            for &e in &order {
+                while sidx < nslots && cache.slots[sidx].resident.is_some() {
+                    sidx += 1;
+                }
+                if sidx >= nslots {
+                    break;
+                }
+                batch.push((sidx, e));
+                sidx += 1;
+            }
+            let batch_sz = ((1 + dev.remotes.len()) * 4).max(1);
+            for chunk in batch.chunks(batch_sz) {
+                if promote_batch_parallel(c, &dev, li, m, m_cpu, cfg, chunk, &mut cache).is_ok() {
+                    warmed += chunk.len();
+                }
+            }
+        }
+        for rm in &dev.remotes {
+            let _on = super::super::CardGuard::enter(rm.c);
+            let _ = rm.c.sync();
+        }
+        let _ = c.current();
+        let _ = c.sync();
+        tracing::info!(
+            "mistral_large5: pre-warmed {warmed} cache slots from routing profile in {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    Ok(dev)
 }
 
 impl Dev {
@@ -5972,9 +6234,7 @@ fn enqueue_lookahead_prefetch(
             }
         } else {
             queued += 1;
-            if prof() {
-                PREFETCH_SENT.fetch_add(1, Ordering::Relaxed);
-            }
+            PREFETCH_SENT.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(())
@@ -8572,7 +8832,10 @@ pub(in crate::gpu_cuda) fn forward(
         return false;
     }
     match forward_(c, d, g, layers, cfg, ids, pos0, want, logits, media) {
-        Ok(()) => true,
+        Ok(()) => {
+            maybe_save_profile(d, ids.len());
+            true
+        }
         Err(e) => {
             if std::env::var("CMF_NC_DEBUG").is_ok() {
                 eprintln!("[nemochonk-cuda] forward error: {e}");
@@ -8663,7 +8926,10 @@ pub(in crate::gpu_cuda) fn spec_verify(
         Ok(())
     })();
     match res {
-        Ok(()) => true,
+        Ok(()) => {
+            maybe_save_profile(d, n);
+            true
+        }
         Err(e) => {
             if std::env::var("CMF_NC_DEBUG").is_ok() {
                 eprintln!("[nemochonk-cuda] spec_verify error: {e}");
@@ -8673,6 +8939,33 @@ pub(in crate::gpu_cuda) fn spec_verify(
             false
         }
     }
+}
+
+fn maybe_save_profile(d: &mut Dev, n_toks: usize) {
+    let Some(save_path) = nc_profile_save_path() else { return };
+    let prev = d.prof_step;
+    d.prof_step = d.prof_step.saturating_add(n_toks as u64);
+    if prev == 0 || d.prof_step / 32 > prev / 32 {
+        let _ = save_nc_profile(&save_path, &d.layers);
+    }
+}
+
+pub(in crate::gpu_cuda) fn cache_stats() -> (u64, u64, u64, u64) {
+    let guard = DEVICES.lock().unwrap();
+    let (mut hits, mut misses, mut promos) = (0u64, 0u64, 0u64);
+    if let Some((_, _, d)) = guard.as_ref() {
+        for ld in &d.layers {
+            if let FfnD::Moe(m) = &ld.ffn
+                && let Some(cmtx) = &m.cache
+            {
+                let cache = cmtx.lock().unwrap();
+                hits += cache.hits;
+                misses += cache.misses;
+                promos += cache.promotions;
+            }
+        }
+    }
+    (hits, misses, promos, PREFETCH_SENT.load(Ordering::Relaxed))
 }
 
 pub(in crate::gpu_cuda) fn spec_restore(cfg: &Cfg, seq_id: u64, keep: usize) -> bool {

@@ -840,7 +840,13 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | 代码修改 | 9.4 | 12.3 |
 | 图片 | 4.6 | 8.9 |
 
-启用 TinyLFU/2-hit 专家缓存准入（`CMF_NC_CACHE_POLICY=tinylfu`，默认）与 Volta `m8n8k4` FP16 Tensor Core 内核（`CMF_NC_WMMA=1`，默认）后，在同一台 4× V100 服务器上 160 词元 A/B 实测（CPU Tier-3 溢出时自动 `K=1`）：Rust 代码 `5.8 → 12.9`（TinyLFU）`→ 14.2 tok/s`（TinyLFU + WMMA，`avg_ver` `127.1 → 117.4 ms`），散文 `8.6 → 11.6 tok/s`，`bench --ctx 128 --tokens 128 --core` `52.7 tok/s`（`110/110 = 100%`）。
+启用 TinyLFU/2-hit 专家缓存准入（`CMF_NC_CACHE_POLICY=tinylfu`，默认）与 Volta `m8n8k4` FP16 Tensor Core 内核（`CMF_NC_WMMA=1`，默认，带每组动态 FP16 `amax` 缩放）后，在同一台 4× V100 服务器上 160 词元 A/B 实测（CPU Tier-3 溢出时自动 `K=1`）：Rust 代码 `5.8 → 12.9`（TinyLFU）`→ 14.2 tok/s`（TinyLFU + WMMA，`avg_ver` `127.1 → 117.4 ms`），散文 `8.6 → 11.6 tok/s`，`bench --ctx 128 --tokens 128 --core` `52.7 tok/s`（`110/110 = 100%`）。
+
+后续 4× V100 审计 A/B（128 贪心词元，`CMF_MAX_SEQ=65536`，`CMF_NC_CACHE_POLICY=tinylfu`，所有配置输出 `sha256` 逐字节一致）：
+
+- 精确 AVX2+FMA CPU 解码 + 零样本前瞻预取（冷缓存，`K=1`，`M=16, min_layer=16`）：`CPU_EXACT=0, PREFETCH=0` `7.3 tok/s` → `CPU_EXACT=0, PREFETCH=1` `8.0 tok/s` → `CPU_EXACT=1, PREFETCH=0` `11.6 tok/s` → `CPU_EXACT=1, PREFETCH=1` `12.4 tok/s`（+69.9%，全部 `sha256=30b26ab6d6996a65`）。
+- 热 page cache 一致性与路由画像预热（`CMF_NC_PROFILE` / `CMF_NC_PROFILE_SAVE`，`CMF_NC_DYNAMIC_SLOTS`，Rust LRU 提示，全部 `sha256=03d4b1f335fb1bf5`）：冷启动 `WMMA=1` `13.8 tok/s`，冷启动 `WMMA=0` `13.8 tok/s`，画像预热（均匀槽位）`25.7 tok/s`，画像预热 + `DYNAMIC_SLOTS=1`（`K=1`）**`28.3 tok/s`**（`K=2`：`23.8 tok/s`；`SPEC=0`：`26.6 tok/s`）。
+- CUDA 侧新增 `cuda_q4tp_cache_wmma_prefetch_spec_parity` 测试（`Q4TiledP` 夹具覆盖 `ExpCache`、TinyLFU、异步晋升、前瞻预取、Volta WMMA、`spec_verify` 与回滚）。
 
 - **一次一个对话。** 显卡只保留一个对话的缓存，因此无论 `CMF_SERVE_SLOTS` 或 `--gpus` 要求多少，`serve` 对该模型只用一个槽位；
   其他请求排队等待。
@@ -883,6 +889,10 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NC_CTX=N` | NemoChonk 的窗口，显卡和服务器共用：否则用 `CMF_MAX_SEQ`，默认 16 384 |
 | `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk 不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
 | `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7：默认等于该头的深度，有专家在主机上时为 1 |
+| `CMF_NC_CPU_EXACT=0\|1` | NemoChonk `q4tp` 未命中时的精确 AVX2+FMA float CPU 解码（在支持 AVX2+FMA 的 x86_64 上默认开启） |
+| `CMF_NC_PREFETCH=0\|1` | NemoChonk 零样本前瞻专家预取（默认开启，`CMF_NC_PREFETCH_M=16`，`CMF_NC_PREFETCH_MIN_LAYER=16`） |
+| `CMF_NC_PROFILE=<路径>`、`CMF_NC_PROFILE_SAVE=<路径>` | 加载/保存 NemoChonk 路由画像以预热显存缓存槽位（自动加载 `<model>.nc_profile`；`0` 关闭） |
+| `CMF_NC_DYNAMIC_SLOTS=0\|1` | 加载路由画像时按层熵加权分配显存缓存槽位（默认开启） |
 | `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |
 | `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |

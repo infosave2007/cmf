@@ -98,7 +98,56 @@ struct SynthGeom {
     exp_hidden_dim: usize,
     router_bias_space: &'static str,
     use_mxfp4_experts: bool,
+    use_q4tp_experts: bool,
     quantize_q8: bool,
+}
+
+fn encode_q4tp_synth(vals: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    use cortiq_core::quant::{f32_to_f16, q4tp_ladder, q4tp_put_code, q4tp_sections, GROUP_SIZE, Q4TP_NIB};
+    assert_eq!(cols % GROUP_SIZE, 0);
+    let gpr = cols / GROUP_SIZE;
+    let (params_off, codes_off, stride) = q4tp_sections(rows, cols);
+    let mut out = vec![0u8; codes_off + rows * stride];
+    for r in 0..rows {
+        let mut g_scales = vec![0.0f32; gpr];
+        let (mut lo_l, mut hi_l) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (g, gs) in g_scales.iter_mut().enumerate() {
+            let base = r * cols + g * GROUP_SIZE;
+            let amax = vals[base..base + GROUP_SIZE].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let s = (amax / 7.0).max(1e-6);
+            *gs = s;
+            let lv = s.log2();
+            lo_l = lo_l.min(lv);
+            hi_l = hi_l.max(lv);
+        }
+        let step = ((hi_l - lo_l) / 31.0).max(1e-4);
+        let lo_h = f32_to_f16(lo_l);
+        let st_h = f32_to_f16(step);
+        out[params_off + r * 4..params_off + r * 4 + 2].copy_from_slice(&lo_h.to_le_bytes());
+        out[params_off + r * 4 + 2..params_off + r * 4 + 4].copy_from_slice(&st_h.to_le_bytes());
+        let tab = q4tp_ladder(&out[params_off..params_off + rows * 4], r);
+        for (g, &gs) in g_scales.iter().enumerate() {
+            let mut best_c = 0usize;
+            let mut best_d = f32::INFINITY;
+            for (c, &ts) in tab.iter().enumerate() {
+                let d = (ts - gs).abs();
+                if d < best_d {
+                    best_d = d;
+                    best_c = c;
+                }
+            }
+            let s = tab[best_c].max(1e-12);
+            q4tp_put_code(&mut out[codes_off + r * stride..codes_off + (r + 1) * stride], g, best_c);
+            let base = r * cols + g * GROUP_SIZE;
+            let tile = &mut out[(r * gpr + g) * Q4TP_NIB..(r * gpr + g + 1) * Q4TP_NIB];
+            for k in 0..16 {
+                let q0 = ((vals[base + k * 2] / s).round() + 8.0).clamp(0.0, 15.0) as u8;
+                let q1 = ((vals[base + k * 2 + 1] / s).round() + 8.0).clamp(0.0, 15.0) as u8;
+                tile[k] = q0 | (q1 << 4);
+            }
+        }
+    }
+    out
 }
 
 fn build_synthetic_cmf(
@@ -125,7 +174,13 @@ fn build_synthetic_cmf(
                     cols: usize,
                     vals: Vec<f32>,
                     is_expert: bool| {
-        if is_expert && g.use_mxfp4_experts {
+        if is_expert && g.use_q4tp_experts && cols % 32 == 0 {
+            let packed = encode_q4tp_synth(&vals, rows, cols);
+            let mut deq = vec![0.0f32; rows * cols];
+            cortiq_core::quant::dequant_q4tp(&packed, rows, cols, &mut deq);
+            w.push(name, TensorDtype::Q4TiledP, &[rows, cols], &packed).unwrap();
+            raw.insert(name.to_string(), (deq, vec![rows, cols]));
+        } else if is_expert && g.use_mxfp4_experts {
             let packed = mxfp4::quantize(&vals, rows, cols);
             let mut deq = vec![0.0f32; rows * cols];
             mxfp4::dequant(&packed, rows, cols, &mut deq);
@@ -694,6 +749,7 @@ fn nemochonk_f32_flash_and_nano_reference_parity() {
             exp_hidden_dim: 64,
             router_bias_space: "logit",
             use_mxfp4_experts: false,
+            use_q4tp_experts: false,
             quantize_q8: false,
         },
         &tokens,
@@ -728,6 +784,7 @@ fn nemochonk_f32_flash_and_nano_reference_parity() {
             exp_hidden_dim: 64,
             router_bias_space: "score",
             use_mxfp4_experts: true,
+            use_q4tp_experts: false,
             quantize_q8: true,
         },
         &tokens,
@@ -775,6 +832,7 @@ fn card_geom(router_bias_space: &'static str, decay_lb: Option<f32>) -> SynthGeo
         exp_hidden_dim: 64,
         router_bias_space,
         use_mxfp4_experts: false,
+        use_q4tp_experts: false,
         quantize_q8: true,
     }
 }
@@ -1095,4 +1153,139 @@ fn an_answer_ends_at_the_window() {
     let out = pipe.generate_from_ids(&ids, 50, None, None).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!((out.tokens_generated, out.finish_reason.as_str()), (10, "max_tokens"));
+}
+
+/// Exercises the production `Q4TiledP` expert cache path (`ExpCache` + `TinyLFU` +
+/// `AsyncPromoter` + `Zero-Shot Lookahead Prefetch` + Volta `m8n8k4` WMMA + `spec_verify`)
+/// against CPU reference logits. Run with `CMF_NC_CACHE_SLOTS=2 CMF_NC_WMMA=1 CMF_NC_PREFETCH=1`
+/// (and separately with `CMF_NC_WMMA=0`) to verify both WMMA and scalar paths on Q4TP experts.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_q4tp_cache_wmma_prefetch_spec_parity() {
+    use cortiq_engine::nemochonk::State;
+    let Some(_turn) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("cmf_nc_q4tp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut geom = card_geom("logit", Some(-20.0));
+    geom.use_q4tp_experts = true;
+    geom.use_mxfp4_experts = false;
+    geom.num_experts = 8;
+    geom.top_k = 2;
+    let (model, _) = build_synthetic_cmf(&dir.join("model.cmf"), &geom);
+    let (g, layers, cfg, _) = load(&model, model.arch()).unwrap();
+
+    let tokens: Vec<u32> = (0..18u32).map(|i| 16 + (i * 5) % 220).collect();
+    let mut st_cpu = State::new(&layers, &cfg);
+    let mut cpu_logits = Vec::new();
+    for (p, &tid) in tokens.iter().enumerate() {
+        forward_token_cpu(&g, &layers, &cfg, &mut st_cpu, tid, p, &mut cpu_logits, p + 1 == tokens.len());
+    }
+
+    let st_gpu = State::new(&layers, &cfg);
+    let mut gpu_logits = Vec::new();
+    for (p, &tid) in tokens.iter().enumerate() {
+        let ok = cortiq_engine::gpu::nemochonk_forward(
+            &g,
+            &layers,
+            &cfg,
+            st_gpu.sequence_id,
+            &[tid],
+            p,
+            p + 1 == tokens.len(),
+            &mut gpu_logits,
+            None,
+        );
+        assert!(ok, "q4tp cache GPU forward failed at pos {p}");
+    }
+    let tok_diff = max_diff(&cpu_logits, &gpu_logits);
+    assert!(tok_diff < 5e-2, "q4tp cache tok_diff={tok_diff}");
+
+    // Spec verify batch (n = 4) + rollback parity against CPU token-by-token.
+    let prefix = &tokens[..10];
+    let spec_batch = &tokens[10..14];
+    let tail = &tokens[12..16];
+
+    let mut st_cpu_sp = State::new(&layers, &cfg);
+    let mut cpu_rows: Vec<Vec<f32>> = Vec::new();
+    let mut tmp = Vec::new();
+    for (p, &tid) in prefix.iter().enumerate() {
+        forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_sp, tid, p, &mut tmp, false);
+    }
+    for (i, &tid) in spec_batch.iter().enumerate() {
+        forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_sp, tid, prefix.len() + i, &mut tmp, true);
+        cpu_rows.push(tmp.clone());
+    }
+    let mut st_cpu_rb = State::new(&layers, &cfg);
+    for (p, &tid) in tokens[..12].iter().enumerate() {
+        forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, p, &mut tmp, false);
+    }
+    let mut cpu_after_rb = Vec::new();
+    for (i, &tid) in tail.iter().enumerate() {
+        forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, 12 + i, &mut cpu_after_rb, i + 1 == tail.len());
+    }
+
+    let st_gpu_sp = State::new(&layers, &cfg);
+    assert!(cortiq_engine::gpu::nemochonk_forward(
+        &g,
+        &layers,
+        &cfg,
+        st_gpu_sp.sequence_id,
+        prefix,
+        0,
+        false,
+        &mut tmp,
+        None,
+    ));
+    let mut dev_ids = Vec::new();
+    let mut spec_logits = Vec::new();
+    assert!(cortiq_engine::gpu::nemochonk_spec_verify(
+        &g,
+        &layers,
+        &cfg,
+        st_gpu_sp.sequence_id,
+        spec_batch,
+        prefix.len(),
+        false,
+        &mut dev_ids,
+        &mut spec_logits,
+        None,
+    ));
+    let vocab = g.lm_head.rows();
+    let mut spec_max = 0.0f32;
+    for (i, c_row) in cpu_rows.iter().enumerate() {
+        let g_row = &spec_logits[i * vocab..(i + 1) * vocab];
+        spec_max = spec_max.max(max_diff(c_row, g_row));
+    }
+    assert!(spec_max < 5e-2, "q4tp cache spec_diff={spec_max}");
+
+    assert!(cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 2));
+    let mut gpu_after_rb = Vec::new();
+    for (i, &tid) in tail.iter().enumerate() {
+        assert!(cortiq_engine::gpu::nemochonk_forward(
+            &g,
+            &layers,
+            &cfg,
+            st_gpu_sp.sequence_id,
+            &[tid],
+            12 + i,
+            i + 1 == tail.len(),
+            &mut gpu_after_rb,
+            None,
+        ));
+    }
+    let rb_diff = max_diff(&cpu_after_rb, &gpu_after_rb);
+    assert!(rb_diff < 5e-2, "q4tp cache rb_diff={rb_diff}");
+
+    let (hits, misses, promos, pf_sent) = cortiq_engine::gpu::nemochonk_cache_stats();
+    if std::env::var("CMF_NC_CACHE_SLOTS").is_ok() {
+        assert!(
+            hits + misses > 0 && promos > 0,
+            "ExpCache was NOT exercised! hits={hits} misses={misses} promos={promos} pf_sent={pf_sent}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!(
+        "[PASS] q4tp_cache_wmma_prefetch_spec_parity: tok_diff={tok_diff:.6} spec_diff={spec_max:.6} rb_diff={rb_diff:.6} cache=(hits={hits},misses={misses},promos={promos},pf_sent={pf_sent})"
+    );
 }

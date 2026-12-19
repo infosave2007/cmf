@@ -1002,9 +1002,23 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | картинка | 4,6 | 8,9 |
 
 С допуском экспертов TinyLFU/2-hit (`CMF_NC_CACHE_POLICY=tinylfu`, по умолчанию) и ядром Volta `m8n8k4` FP16 Tensor Core
-(`CMF_NC_WMMA=1`, по умолчанию), контрольный замер A/B на 160 токенов на том же сервере 4× V100 (`K=1` при переливе
-в CPU Tier-3): код на Rust `5,8 → 12,9` (TinyLFU) `→ 14,2 tok/s` (TinyLFU + WMMA, `avg_ver` `127,1 → 117,4 мс`), проза
-`8,6 → 11,6 tok/s`, `bench --ctx 128 --tokens 128 --core` `52,7 tok/s` (`110/110 = 100%`).
+(`CMF_NC_WMMA=1`, по умолчанию, с динамическим FP16 `amax`-масштабированием по группам), контрольный замер A/B на
+160 токенов на том же сервере 4× V100 (`K=1` при переливе в CPU Tier-3): код на Rust `5,8 → 12,9` (TinyLFU) `→ 14,2 tok/s`
+(TinyLFU + WMMA, `avg_ver` `127,1 → 117,4 мс`), проза `8,6 → 11,6 tok/s`, `bench --ctx 128 --tokens 128 --core`
+`52,7 tok/s` (`110/110 = 100%`).
+
+Дополнительный A/B-замер аудита на 4× V100 (128 жадных токенов, `CMF_MAX_SEQ=65536`, `CMF_NC_CACHE_POLICY=tinylfu`,
+побайтно идентичный `sha256` во всех конфигурациях):
+
+- Точный AVX2+FMA CPU-декод + упреждающая подгрузка (холодный кэш, `K=1`, `M=16, min_layer=16`):
+  `CPU_EXACT=0, PREFETCH=0` `7,3 tok/s` → `CPU_EXACT=0, PREFETCH=1` `8,0 tok/s` → `CPU_EXACT=1, PREFETCH=0`
+  `11,6 tok/s` → `CPU_EXACT=1, PREFETCH=1` `12,4 tok/s` (+69,9 %, везде `sha256=30b26ab6d6996a65`).
+- Паритет на тёплом page cache и профиль маршрутизации (`CMF_NC_PROFILE` / `CMF_NC_PROFILE_SAVE`,
+  `CMF_NC_DYNAMIC_SLOTS`, запрос Rust LRU, везде `sha256=03d4b1f335fb1bf5`): холодный `WMMA=1` `13,8 tok/s`,
+  холодный `WMMA=0` `13,8 tok/s`, прогрев по профилю с равными слотами `25,7 tok/s`, прогрев по профилю +
+  `DYNAMIC_SLOTS=1` (`K=1`) **`28,3 tok/s`** (`K=2`: `23,8 tok/s`; `SPEC=0`: `26,6 tok/s`).
+- Покрыто CUDA-тестом `cuda_q4tp_cache_wmma_prefetch_spec_parity` (фикстура `Q4TiledP`: `ExpCache`, TinyLFU, асинхронный
+  промоутер, упреждающая подгрузка, Volta WMMA, `spec_verify` и откат).
 
 - **Один диалог за раз.** Карта держит кэши одного, поэтому `serve` берёт для этой модели один слот, что бы ни просили
   `CMF_SERVE_SLOTS` и `--gpus`; остальные запросы ждут своей очереди.
@@ -1048,6 +1062,10 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NC_CTX=N` | окно NemoChonk, и на карте, и у сервера: иначе `CMF_MAX_SEQ`, по умолчанию 16 384 |
 | `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk без черновиков; только с поиском по запросу. `CMF_NC_MTP=<путь>` задаёт файл черновиков |
 | `CMF_NC_MTP_K=N` | сколько черновиков за раунд даёт голова MTP у NemoChonk, от 1 до 7: по умолчанию по глубине головы и 1, если часть экспертов на хосте |
+| `CMF_NC_CPU_EXACT=0\|1` | точный AVX2+FMA float CPU-декод для промахов `q4tp` у NemoChonk (по умолчанию включён на x86_64 с AVX2+FMA) |
+| `CMF_NC_PREFETCH=0\|1` | упреждающая подгрузка экспертов для NemoChonk (по умолчанию включена, `CMF_NC_PREFETCH_M=16`, `CMF_NC_PREFETCH_MIN_LAYER=16`) |
+| `CMF_NC_PROFILE=<путь>`, `CMF_NC_PROFILE_SAVE=<путь>` | загрузка/сохранение профиля маршрутизации NemoChonk для прогрева слотов VRAM (автозагрузка `<model>.nc_profile`; `0` выключает) |
+| `CMF_NC_DYNAMIC_SLOTS=0\|1` | распределение слотов кэша VRAM по энтропии слоёв при загруженном профиле (по умолчанию включено) |
 | `CMF_NEMOCHONK_VISION=<путь>` | файл картинок NemoChonk, если он лежит не рядом с моделью; `0` выключает картинки |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | самая длинная сторона картинки в пикселях, по умолчанию 1024 |
 | `CMF_DSV41_CTX=N` | на сколько позиций рассчитаны кэши DeepSeek-V4.1 на карте, иначе `CMF_MAX_SEQ`, по умолчанию 32 768 |

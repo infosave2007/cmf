@@ -1736,8 +1736,13 @@ extern "C" __global__ void nc_copy_rows_2d(const float* __restrict__ src,
 }
 
 // Volta/Turing (sm_70, sm_75) FP16 Tensor Core kernel for batched Q4TP matmuls (`nrows = 1..=8`,
-// `TB = 1` = 16 output rows per block, `KS = 8` warps = 256 threads). Exact drop-in for `hy_mmpk`
-// on `kd == 0` jobs including the `0x8000` (clamped ReLU^2 -> dual bf16 planes) and `0x4000` epilogues.
+// `TB = 1` = 16 output rows per block, `KS = 8` warps = 256 threads). Supports the `0x8000`
+// (clamped ReLU^2 -> dual bf16 planes) and `0x4000` epilogues.
+// Note: weights `(nibble - 8)` are exact in FP16; inputs are reconstructed from the dual bf16
+// planes in FP32, dynamically scaled per `(row xj, 32-col group g)` into FP16 (preventing
+// overflow/underflow), multiplied with FP32 accumulation, and rescaled by both the weight group
+// scale and input group scale. Because of the per-group FP16 input rounding, outputs are close
+// to (not bit-identical to) the FP32 `hy_mmpk` path.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
 #define NC84_ROW(lane, i) ((((lane) & 1) | (((lane) >> 4) << 2)) + (((i) & 2) ? 2 : 0))
 #define NC84_COL(lane, i) (((lane) & 2) + ((i) & 1) + (((i) & 4) ? 4 : 0))
@@ -1813,6 +1818,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_q4tp_wmma_8(
             u32 w[8][16][17];
             u32 x[8][8][17];
             float sc[8][16];
+            float xsc[8][8];
         } stage;
         float part[8][16][8];
     } sm;
@@ -1836,6 +1842,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_q4tp_wmma_8(
         sm.stage.w[warp][gid + 8][tig + 12] = nc_a_reg_h2(X.y, 3);
 
         const int xj = gid;
+        float f0v[4] = {0.f, 0.f, 0.f, 0.f}, f1v[4] = {0.f, 0.f, 0.f, 0.f};
+        float mx = 0.f;
         if (xj < nrows) {
             const size_t xo_base = (size_t)jb.xoff + (size_t)xj * xstride + (size_t)g * 32 + (size_t)(2 * tig);
 #pragma unroll
@@ -1843,11 +1851,26 @@ extern "C" __global__ void __launch_bounds__(256) nc_q4tp_wmma_8(
                 const size_t xo = xo_base + (size_t)(8 * q);
                 const u32 w0 = *(const u32*)(x0 + xo);
                 const u32 w1 = *(const u32*)(x1 + xo);
-                const float f0 = __fadd_rn(nc_bf2f((u16)(w0 & 0xFFFFu)), nc_bf2f((u16)(w1 & 0xFFFFu)));
-                const float f1 = __fadd_rn(nc_bf2f((u16)(w0 >> 16)), nc_bf2f((u16)(w1 >> 16)));
-                sm.stage.x[warp][xj][tig + 4 * q] = (u32)f2h(f0) | ((u32)f2h(f1) << 16);
+                f0v[q] = __fadd_rn(nc_bf2f((u16)(w0 & 0xFFFFu)), nc_bf2f((u16)(w1 & 0xFFFFu)));
+                f1v[q] = __fadd_rn(nc_bf2f((u16)(w0 >> 16)), nc_bf2f((u16)(w1 >> 16)));
+                mx = fmaxf(mx, fmaxf(fabsf(f0v[q]), fabsf(f1v[q])));
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 2));
+        if (xj < nrows) {
+            const float inv_x = mx > 0.f ? (32768.0f / mx) : 0.f;
+            if (tig == 0) {
+                sm.stage.xsc[warp][xj] = mx > 0.f ? (mx * (1.0f / 32768.0f)) : 0.f;
+            }
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                sm.stage.x[warp][xj][tig + 4 * q] = (u32)f2h(f0v[q] * inv_x) | ((u32)f2h(f1v[q] * inv_x) << 16);
             }
         } else {
+            if (tig == 0) {
+                sm.stage.xsc[warp][xj] = 0.f;
+            }
 #pragma unroll
             for (int q = 0; q < 4; q++) {
                 sm.stage.x[warp][xj][tig + 4 * q] = 0u;
@@ -1869,14 +1892,19 @@ extern "C" __global__ void __launch_bounds__(256) nc_q4tp_wmma_8(
         }
         const float sa0 = sm.stage.sc[warp][hf * 8 + NC84_ROW(lane, 0)];
         const float sa2 = sm.stage.sc[warp][hf * 8 + NC84_ROW(lane, 2)];
-        acc[0] = fmaf(sa0, tmp[0], acc[0]);
-        acc[1] = fmaf(sa0, tmp[1], acc[1]);
-        acc[4] = fmaf(sa0, tmp[4], acc[4]);
-        acc[5] = fmaf(sa0, tmp[5], acc[5]);
-        acc[2] = fmaf(sa2, tmp[2], acc[2]);
-        acc[3] = fmaf(sa2, tmp[3], acc[3]);
-        acc[6] = fmaf(sa2, tmp[6], acc[6]);
-        acc[7] = fmaf(sa2, tmp[7], acc[7]);
+        const int cb = lane & 2;
+        const float xs0 = sm.stage.xsc[warp][cb];
+        const float xs1 = sm.stage.xsc[warp][cb + 1];
+        const float xs4 = sm.stage.xsc[warp][cb + 4];
+        const float xs5 = sm.stage.xsc[warp][cb + 5];
+        acc[0] = fmaf(sa0 * xs0, tmp[0], acc[0]);
+        acc[1] = fmaf(sa0 * xs1, tmp[1], acc[1]);
+        acc[4] = fmaf(sa0 * xs4, tmp[4], acc[4]);
+        acc[5] = fmaf(sa0 * xs5, tmp[5], acc[5]);
+        acc[2] = fmaf(sa2 * xs0, tmp[2], acc[2]);
+        acc[3] = fmaf(sa2 * xs1, tmp[3], acc[3]);
+        acc[6] = fmaf(sa2 * xs4, tmp[6], acc[6]);
+        acc[7] = fmaf(sa2 * xs5, tmp[7], acc[7]);
         __syncwarp();
     }
 

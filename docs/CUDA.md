@@ -1009,9 +1009,23 @@ Decode of the full Flash `q4tp` file on the server above, 200 tokens (80 with th
 | image | 4.6 | 8.9 |
 
 With TinyLFU/2-hit expert cache admission (`CMF_NC_CACHE_POLICY=tinylfu`, default) and the Volta `m8n8k4` FP16 Tensor
-Core kernel (`CMF_NC_WMMA=1`, default), 160-token greedy A/B on the same 4× V100 server (`K=1` under CPU Tier-3
-overflow): Rust code `5.8 → 12.9` (TinyLFU) `→ 14.2 tok/s` (TinyLFU + WMMA, `avg_ver` `127.1 → 117.4 ms`), prose
-`8.6 → 11.6 tok/s`, and `bench --ctx 128 --tokens 128 --core` `52.7 tok/s` (`110/110 = 100%`).
+Core kernel (`CMF_NC_WMMA=1`, default, with dynamic per-group FP16 `amax` scaling), 160-token greedy A/B on the same
+4× V100 server (`K=1` under CPU Tier-3 overflow): Rust code `5.8 → 12.9` (TinyLFU) `→ 14.2 tok/s` (TinyLFU + WMMA,
+`avg_ver` `127.1 → 117.4 ms`), prose `8.6 → 11.6 tok/s`, and `bench --ctx 128 --tokens 128 --core` `52.7 tok/s`
+(`110/110 = 100%`).
+
+Follow-up 4× V100 audit A/B (128 greedy tokens, `CMF_MAX_SEQ=65536`, `CMF_NC_CACHE_POLICY=tinylfu`, `sha256` identical
+across every run):
+
+- Exact AVX2+FMA CPU decode + zero-shot lookahead prefetch (cold cache, `K=1`, `M=16, min_layer=16`):
+  `CPU_EXACT=0, PREFETCH=0` `7.3 tok/s` → `CPU_EXACT=0, PREFETCH=1` `8.0 tok/s` → `CPU_EXACT=1, PREFETCH=0`
+  `11.6 tok/s` → `CPU_EXACT=1, PREFETCH=1` `12.4 tok/s` (+69.9%, all `sha256=30b26ab6d6996a65`).
+- Warm-page-cache parity & routing profile (`CMF_NC_PROFILE` / `CMF_NC_PROFILE_SAVE`, `CMF_NC_DYNAMIC_SLOTS`, Rust LRU
+  prompt, all `sha256=03d4b1f335fb1bf5`): cold `WMMA=1` `13.8 tok/s`, cold `WMMA=0` `13.8 tok/s`, warm profile +
+  uniform slots `25.7 tok/s`, warm profile + `DYNAMIC_SLOTS=1` (`K=1`) **`28.3 tok/s`** (`K=2`: `23.8 tok/s`; `SPEC=0`:
+  `26.6 tok/s`).
+- Covered on CUDA by `cuda_q4tp_cache_wmma_prefetch_spec_parity` (`Q4TiledP` fixture exercising `ExpCache`, TinyLFU,
+  async promoter, lookahead prefetch, Volta WMMA, `spec_verify`, and rollback).
 
 - **One conversation at a time.** The card keeps the caches of one, so `serve` takes one slot for this model whatever
   `CMF_SERVE_SLOTS` or `--gpus` ask for; the other requests wait their turn.
@@ -1055,6 +1069,10 @@ overflow): Rust code `5.8 → 12.9` (TinyLFU) `→ 14.2 tok/s` (TinyLFU + WMMA, 
 | `CMF_NC_CTX=N` | NemoChonk's window, on the card and in the server: else `CMF_MAX_SEQ`, 16 384 by default |
 | `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk without drafts; with prompt lookup only. `CMF_NC_MTP=<path>` names the draft file |
 | `CMF_NC_MTP_K=N` | drafts a round from NemoChonk's MTP head, 1 to 7: by default as deep as the head, and 1 when some experts are on the host |
+| `CMF_NC_CPU_EXACT=0\|1` | exact AVX2+FMA float CPU decode for NemoChonk `q4tp` misses (default: on on x86_64 with AVX2+FMA) |
+| `CMF_NC_PREFETCH=0\|1` | zero-shot lookahead expert prefetch for NemoChonk (default: on, `CMF_NC_PREFETCH_M=16`, `CMF_NC_PREFETCH_MIN_LAYER=16`) |
+| `CMF_NC_PROFILE=<path>`, `CMF_NC_PROFILE_SAVE=<path>` | load/save NemoChonk's persistent routing profile to pre-warm VRAM cache slots (auto-loads `<model>.nc_profile`; `0` disables) |
+| `CMF_NC_DYNAMIC_SLOTS=0\|1` | entropy-weighted per-layer VRAM cache slot allocation when a routing profile is loaded (default: on) |
 | `CMF_NEMOCHONK_VISION=<path>` | NemoChonk's image file when it does not lie beside the model; `0` turns images off |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | the longest side of an image in pixels, 1024 by default |
 | `CMF_DSV41_CTX=N` | positions DeepSeek-V4.1's caches on the card are sized for, else `CMF_MAX_SEQ`, 32 768 by default |
