@@ -86,9 +86,15 @@ pub struct Engine {
     /// Selected CUDA card ordinals (`CMF_CUDA_DEVICES`, e.g. `"0,1,2,3"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cards: Option<String>,
-    /// Drafted tokens: dflash, mtp or off (`CMF_DFLASH`, `CMF_MTP`).
+    /// Drafted tokens: dflash, mtp, lookup or off (`CMF_DFLASH`, `CMF_MTP`, `CMF_NC_SPEC`, `CMF_NC_MTP`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drafts: Option<String>,
+    /// MTP draft tokens proposed per round (`CMF_NC_MTP_K`, 1..=7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_depth: Option<usize>,
+    /// Vision sidecar (`CMF_NEMOCHONK_VISION`): on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
     /// Requests answered at once (`CMF_SERVE_SLOTS`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slots: Option<usize>,
@@ -125,6 +131,10 @@ pub struct Choices {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<CardChoice>,
     pub drafts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub draft_depth: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vision: Vec<String>,
     pub attention: Vec<String>,
     pub skill: Vec<String>,
     /// The card's memory is counted, so a ceiling means something.
@@ -332,6 +342,12 @@ async fn restart(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer
         let here = Engine { device: plan.engine.device.take(), memory_mb: plan.engine.memory_mb, ..Engine::default() };
         plan.engine = c.host.saved(&plan.model).unwrap_or(here);
     }
+    if plan.engine.cards.is_some()
+        && plan.engine.device.is_none()
+        && c.choices.device.iter().any(|d| d == "cuda")
+    {
+        plan.engine.device = Some("cuda".into());
+    }
     let e = &plan.engine;
     let limit = if same { st.info.model_context } else { usize::MAX };
     if e.context.is_some_and(|n| n < 256 || n > limit) {
@@ -345,6 +361,18 @@ async fn restart(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer
     }
     if e.device.as_ref().is_some_and(|d| !c.choices.device.contains(d)) {
         return refuse(StatusCode::BAD_REQUEST, &format!("device: one of {:?}", c.choices.device));
+    }
+    if same
+        && !c.choices.drafts.is_empty()
+        && e.drafts.as_ref().is_some_and(|d| !c.choices.drafts.contains(d))
+    {
+        return refuse(StatusCode::BAD_REQUEST, &format!("drafts: one of {:?}", c.choices.drafts));
+    }
+    if e.draft_depth.is_some_and(|n| !(1..=7).contains(&n)) {
+        return refuse(StatusCode::BAD_REQUEST, "draft_depth: from 1 to 7");
+    }
+    if e.vision.as_deref().is_some_and(|v| !matches!(v, "on" | "off")) {
+        return refuse(StatusCode::BAD_REQUEST, "vision: on or off");
     }
     if let Some(cards) = &e.cards {
         let mut seen = Vec::new();
@@ -413,8 +441,8 @@ pub fn models_beside(path: &Path) -> Vec<ModelFile> {
     for (file, len) in &files {
         let id = crate::model_id_of(file);
         let whole = file.strip_suffix(".cmf").unwrap_or(file);
-        // `model.dflash.cmf`, `model.mtp.cmf`, … go with `model.cmf`.
-        let sidecar = ["skill", "dflash", "mtp", "loop", "dspark"].iter().any(|s| whole.ends_with(&format!(".{s}")));
+        // `model.dflash.cmf`, `model.mtp.cmf`, `model.vision.cmf`, … go with `model.cmf`.
+        let sidecar = ["skill", "dflash", "mtp", "loop", "dspark", "vision", "vis"].iter().any(|s| whole.ends_with(&format!(".{s}")));
         let shards: Vec<&(String, u64)> = files.iter().filter(|(n, _)| id != whole && n != file && crate::model_id_of(n) == id && n.contains("-of-")).collect();
         if sidecar || (id != whole && !whole.contains("-00001-of-")) {
             continue;

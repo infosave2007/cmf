@@ -44,13 +44,9 @@ pub struct Vision {
     pub end_id: u32,
 }
 
-/// Locate a NemoChonk `.vision.cmf` sidecar: `CMF_NEMOCHONK_VISION` (empty disables), else beside
-/// `model` as `<model>.vision.cmf`, `<model>.vis.cmf`, or `<prefix>.vision.cmf` walking `-` suffixes.
-pub fn sidecar_path(model: &Path) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("CMF_NEMOCHONK_VISION") {
-        let p = p.trim();
-        return (!p.is_empty()).then(|| PathBuf::from(p));
-    }
+/// Locate a NemoChonk `.vision.cmf` sidecar beside `model` as `<model>.vision.cmf`, `<model>.vis.cmf`,
+/// or `<prefix>.vision.cmf` walking `-` suffixes, ignoring environment overrides.
+pub fn sidecar_beside(model: &Path) -> Option<PathBuf> {
     let mut tries = vec![model.with_extension("vision.cmf"), model.with_extension("vis.cmf")];
     if let Some(stem) = model.file_stem().and_then(|s| s.to_str()) {
         let mut name = stem;
@@ -60,6 +56,19 @@ pub fn sidecar_path(model: &Path) -> Option<PathBuf> {
         }
     }
     tries.into_iter().find(|p| p.is_file())
+}
+
+/// Locate a NemoChonk `.vision.cmf` sidecar: `CMF_NEMOCHONK_VISION` (`"0"`, `"off"`, or empty disables;
+/// else explicit path), otherwise beside `model` via [`sidecar_beside`].
+pub fn sidecar_path(model: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("CMF_NEMOCHONK_VISION") {
+        let p = p.trim();
+        if p.is_empty() || p == "0" || p.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(PathBuf::from(p));
+    }
+    sidecar_beside(model)
 }
 
 /// Maximum image edge length (`CMF_NC_IMAGE_MAX_SIZE`, default `1024`, capped by `vision.max_image_size`).

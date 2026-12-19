@@ -5251,6 +5251,9 @@ impl Pipeline {
 
     /// Why an O(1) override is refused on this pipeline, if it is.
     pub fn o1_refusal(&self) -> Option<String> {
+        if self.nemochonk.is_some() {
+            return Some("--o1 / CMF_O1 is not used by mistral_large5 (native DSA/GDP)".into());
+        }
         self.anchor_core.as_ref().map(|ac| {
             format!(
                 "--o1 / CMF_O1 refused: the anchor is native bounded \

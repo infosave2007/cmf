@@ -148,16 +148,9 @@ pub struct MtpHead {
     pub moe: MoeLayer,
 }
 
-/// Locate a NemoChonk `.mtp.cmf` sidecar: `CMF_NC_MTP` (`"0"` or empty disables; else explicit path),
-/// otherwise beside `model` as `<model>.mtp.cmf` or `<prefix>.mtp.cmf` walking `-` suffixes.
-pub fn mtp_sidecar_path(model: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("CMF_NC_MTP") {
-        let p = p.trim();
-        if p.is_empty() || p == "0" {
-            return None;
-        }
-        return Some(std::path::PathBuf::from(p));
-    }
+/// Locate a NemoChonk `.mtp.cmf` sidecar beside `model` as `<model>.mtp.cmf` or `<prefix>.mtp.cmf`
+/// walking `-` suffixes, ignoring environment overrides.
+pub fn mtp_sidecar_beside(model: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut tries = vec![model.with_extension("mtp.cmf")];
     if let Some(stem) = model.file_stem().and_then(|s| s.to_str()) {
         let mut name = stem;
@@ -167,6 +160,22 @@ pub fn mtp_sidecar_path(model: &std::path::Path) -> Option<std::path::PathBuf> {
         }
     }
     tries.into_iter().find(|p| p.is_file())
+}
+
+/// Locate a NemoChonk `.mtp.cmf` sidecar: `CMF_NC_MTP` (`"0"`, `"off"`, or empty disables; else explicit path),
+/// or `CMF_MTP=0` disables; otherwise beside `model` via [`mtp_sidecar_beside`].
+pub fn mtp_sidecar_path(model: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("CMF_NC_MTP") {
+        let p = p.trim();
+        if p.is_empty() || p == "0" || p.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(p));
+    }
+    if std::env::var("CMF_MTP").as_deref() == Ok("0") {
+        return None;
+    }
+    mtp_sidecar_beside(model)
 }
 
 impl MtpHead {
@@ -1693,6 +1702,7 @@ pub fn spec_round(
 ) -> Option<SpecRound> {
     if !crate::gpu::cuda_active()
         || std::env::var("CMF_NC_SPEC").as_deref() == Ok("0")
+        || std::env::var("CMF_MTP").as_deref() == Ok("0")
         || next_pos == 0
         || all_ids.len() != next_pos + 1
         || budget == 0

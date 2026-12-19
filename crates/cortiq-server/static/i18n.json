@@ -348,7 +348,14 @@
   "gpus.vramLimit": "limit {n} GB",
   "gpus.load": "Load {n}%",
   "tune.cards": "Graphics cards",
-  "tune.cardsHelp": "Select one or more GPUs to run this model."
+  "tune.cardsHelp": "Select one or more GPUs to run this model.",
+  "tune.draftsLookup": "Prompt lookup (no MTP)",
+  "tune.draftDepth": "MTP draft depth",
+  "tune.draftDepthHelp": "Tokens proposed per step by MTP (1–3). Higher can be faster when acceptance is high.",
+  "tune.vision": "Vision",
+  "tune.visionHelp": "Image understanding via the model's vision sidecar.",
+  "tune.on": "On",
+  "tune.off": "Off"
  },
  "ru": {
   "nav.label": "Разделы",
@@ -699,7 +706,14 @@
   "gpus.vramLimit": "лимит {n} ГБ",
   "gpus.load": "Нагрузка {n}%",
   "tune.cards": "Видеокарты",
-  "tune.cardsHelp": "Выберите одну или несколько видеокарт для распределения модели."
+  "tune.cardsHelp": "Выберите одну или несколько видеокарт для распределения модели.",
+  "tune.draftsLookup": "Поиск по контексту (без MTP)",
+  "tune.draftDepth": "Глубина черновика MTP",
+  "tune.draftDepthHelp": "Сколько токенов MTP предлагает за шаг (1–3). Больше — быстрее при высокой точности.",
+  "tune.vision": "Зрение (Vision)",
+  "tune.visionHelp": "Понимание изображений через vision-модуль рядом с моделью.",
+  "tune.on": "Включено",
+  "tune.off": "Выключено"
  },
  "zh": {
   "nav.label": "栏目",
@@ -1050,6 +1064,13 @@
   "gpus.vramLimit": "上限 {n} GB",
   "gpus.load": "负载 {n}%",
   "tune.cards": "显卡选择",
-  "tune.cardsHelp": "选择一张或多张显卡以运行此模型。"
+  "tune.cardsHelp": "选择一张或多张显卡以运行此模型。",
+  "tune.draftsLookup": "上下文匹配（无 MTP）",
+  "tune.draftDepth": "MTP 草稿深度",
+  "tune.draftDepthHelp": "MTP 每步预测的词元数（1–3），接受率高时更快。",
+  "tune.vision": "视觉（Vision）",
+  "tune.visionHelp": "通过模型配套的视觉模块理解图像。",
+  "tune.on": "开启",
+  "tune.off": "关闭"
  }
 }

@@ -28,7 +28,10 @@ const SPEC_MAX: usize = 8;
 
 pub(crate) fn spec_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CMF_NC_SPEC").as_deref() != Ok("0"))
+    *ON.get_or_init(|| {
+        std::env::var("CMF_NC_SPEC").as_deref() != Ok("0")
+            && std::env::var("CMF_MTP").as_deref() != Ok("0")
+    })
 }
 
 fn mtp_h_post() -> bool {
