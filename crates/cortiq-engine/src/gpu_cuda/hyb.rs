@@ -38,6 +38,8 @@ pub(super) mod dory;
 pub(super) mod dsv41;
 /// Inkling-2-Mini on this arm's kernels.
 pub(super) mod inkling;
+/// Mistral 5 / NemoChonk (`mistral_large5`) on this arm's kernels.
+pub(super) mod nemochonk;
 /// Rows of the small path.
 pub(super) const NMAX: usize = 16;
 /// Rows of a prompt chunk read past a seal (`big` over sealed layers): the far
@@ -1069,11 +1071,15 @@ fn ks32_on() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_HYB_KS32").as_deref() != Ok("0"))
 }
 
-/// `CMF_HYB_PF=0`: a decode row's matrix-set matvec without its weights
-/// prefetched ahead of the dependent-launch wait.
+/// `CMF_HYB_PF=0|1`: a decode row's matrix-set matvec with its weights
+/// prefetched ahead of the dependent-launch wait (default ON on Ampere+).
 fn pf_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CMF_HYB_PF").as_deref() != Ok("0"))
+    *ON.get_or_init(|| match std::env::var("CMF_HYB_PF").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => super::cc_major() >= 8,
+    })
 }
 
 /// The tile launch of a window of `n` rows (at most 16): n tiles of 4 rows.

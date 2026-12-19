@@ -662,6 +662,7 @@ pub(crate) async fn run_generation(
     mrope: Option<Vec<[i64; 3]>>,
     // Qwen4-35B-A3B image prompt: the tower's rows of its pads and the prompt's MRoPE positions.
     q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
+    nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>,
     max_tokens: usize,
     mask: Option<TaskMask>,
     sampler_config: SamplerConfig,
@@ -695,7 +696,7 @@ pub(crate) async fn run_generation(
     // Router v2: decide on the dedicated probe pipeline, then run on the
     // chosen lane (a skill lane is a pool of pipelines loaded with the
     // skill; the backbone lane is `slots`). No slot ever switches skills.
-    let (route_text, pre_decision) = if vl_inputs.is_none() && mimo_rows.is_none() && q4_media.is_none() {
+    let (route_text, pre_decision) = if vl_inputs.is_none() && mimo_rows.is_none() && q4_media.is_none() && nc_media.is_none() {
         (route_text, pre_decision)
     } else {
         (None, None)
@@ -745,7 +746,7 @@ pub(crate) async fn run_generation(
         p.last_prefill_tokens = usize::MAX;
         let out = match remote {
             Some(rm) => {
-                if vl_inputs.is_some() || mimo_rows.is_some() || q4_media.is_some() {
+                if vl_inputs.is_some() || mimo_rows.is_some() || q4_media.is_some() || nc_media.is_some() {
                     return Err(
                         "V4.1 multimodal generation is not supported with a network-split pipeline"
                             .to_string(),
@@ -785,6 +786,10 @@ pub(crate) async fn run_generation(
                 None if q4_media.is_some() => {
                     let media = q4_media.clone().expect("checked");
                     p.generate_qwen4_media(&prompt_ids, media, max_tokens, mask.as_ref(), on_token)
+                }
+                None if nc_media.is_some() => {
+                    let media = nc_media.clone().expect("checked");
+                    p.generate_nemochonk_media(&prompt_ids, media, max_tokens, mask.as_ref(), on_token)
                 }
                 None => match mimo_rows.as_deref() {
                     Some(rows) => {
@@ -1441,6 +1446,7 @@ pub(crate) struct PreparedChat {
     pub(crate) mimo_rows: Option<Vec<f32>>,
     pub(crate) sn_mrope: Option<Vec<[i64; 3]>>,
     pub(crate) q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
+    pub(crate) nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>,
     pub(crate) max_tokens: usize,
     pub(crate) request_mask: Option<TaskMask>,
     pub(crate) sampler_config: SamplerConfig,
@@ -1635,6 +1641,7 @@ pub(crate) async fn prepare_chat(
     let mut mimo_rows = None;
     let mut sn_mrope: Option<Vec<[i64; 3]>> = None;
     let mut q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>> = None;
+    let mut nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>> = None;
     // MiniMax's native template deliberately has adaptive thinking and only
     // consumes the explicit `reasoning_effort` variable.  Do not smuggle the
     // server's generic `thinking=false` -> `reasoning_effort=low` convention
@@ -1668,6 +1675,17 @@ pub(crate) async fn prepare_chat(
     let q4_messages = if cortiq_engine::qwen4_vision::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::qwen4_vision::has_media(&messages) {
+            Ok(true) => Some(messages),
+            Ok(false) => None,
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+        }
+    } else {
+        None
+    };
+    // A NemoChonk file with its vision sidecar beside it and image parts in the request.
+    let nc_messages = if cortiq_engine::nemochonk_vision::has_vision(state.runtime.model()) {
+        let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
+        match cortiq_engine::nemochonk_vision::has_media(&messages) {
             Ok(true) => Some(messages),
             Ok(false) => None,
             Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
@@ -1841,6 +1859,27 @@ pub(crate) async fn prepare_chat(
             }
         };
         q4_media = prepared.media;
+        (prepared.token_ids, None)
+    } else if let Some(messages) = nc_messages {
+        if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "NemoChonk images cannot use a network split or cortiq.class_tokens"));
+        }
+        let mut slot = state.slots.acquire().await;
+        let tools = req.effective_tools().map(|t| t.to_vec());
+        let thinking = template_thinking;
+        let prepared = tokio::task::spawn_blocking(move || {
+            cortiq_engine::gpu::set_current_device(slot.device);
+            cortiq_engine::nemochonk_vision::prepare_for_pipeline(&mut slot.pipe, &messages, tools.as_deref(), thinking, None)
+        }).await;
+        let prepared = match prepared {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+            Err(e) => {
+                tracing::error!("NemoChonk image preparation failed: {e}");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "NemoChonk image preparation failed"));
+            }
+        };
+        nc_media = prepared.media;
         (prepared.token_ids, None)
     } else if let Some(messages) = ov2_messages {
         // Mage-VL with images: the tower runs before the stream opens, so a
@@ -2123,6 +2162,7 @@ pub(crate) async fn prepare_chat(
         mimo_rows,
         sn_mrope,
         q4_media,
+        nc_media,
         max_tokens,
         request_mask,
         sampler_config,
@@ -2259,6 +2299,7 @@ async fn chat_completions(
         mimo_rows,
         sn_mrope,
         q4_media,
+        nc_media,
         max_tokens,
         request_mask,
         sampler_config,
@@ -2487,6 +2528,7 @@ async fn chat_completions(
                 mimo_rows,
                 sn_mrope,
                 q4_media,
+                nc_media,
                 max_tokens,
                 request_mask,
                 sampler_config,
@@ -2666,6 +2708,7 @@ async fn chat_completions(
             mimo_rows: None,
             sn_mrope: None,
             q4_media: None,
+            nc_media: None,
             max_tokens,
             request_mask: None,
             sampler_config: sampler_config.clone(),
@@ -2693,6 +2736,7 @@ async fn chat_completions(
             mimo_rows,
             sn_mrope,
             q4_media,
+            nc_media,
             max_tokens,
             request_mask,
             sampler_config,
@@ -2871,30 +2915,58 @@ pub(crate) fn extract_dsv41_result(
     extract_dsv41_completion(&result.text, thinking)
 }
 
-/// Whether the rendered prompt ends in an opened `<think>` block.
+const THINK_PAIRS: &[(&str, &str)] = &[("<think>", "</think>"), ("[THINK]", "[/THINK]")];
+
+fn find_first_tag(text: &str, tags: &[&str]) -> Option<(usize, &'static str)> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for &tag in tags {
+        if let Some(p) = text.find(tag) {
+            let static_tag = THINK_PAIRS
+                .iter()
+                .flat_map(|&(o, c)| [o, c])
+                .find(|&t| t == tag)
+                .unwrap_or("");
+            if best.is_none_or(|(bp, _)| p < bp) {
+                best = Some((p, static_tag));
+            }
+        }
+    }
+    best
+}
+
+fn find_first_closer(text: &str, close_tag: Option<&'static str>) -> Option<(usize, &'static str)> {
+    match close_tag {
+        Some(tag) => text.find(tag).map(|p| (p, tag)),
+        None => find_first_tag(text, &["</think>", "[/THINK]"]),
+    }
+}
+
+/// Whether the rendered prompt ends in an opened `<think>` or `[THINK]` block.
 fn prompt_ends_in_think(tok: &cortiq_engine::tokenizer::Tokenizer, ids: &[u32]) -> bool {
     let tail = &ids[ids.len().saturating_sub(4)..];
-    tok.decode_for_protocol(tail).trim_end().ends_with("<think>")
+    let text = tok.decode_for_protocol(tail);
+    let trimmed = text.trim_end();
+    THINK_PAIRS.iter().any(|&(open, _)| trimmed.ends_with(open))
 }
 
 /// Whether the first text of a reply can still turn out to be an opening
-/// `<think>` tag: nothing but whitespace yet, a prefix of the tag, or the tag.
+/// `<think>` or `[THINK]` tag: nothing but whitespace yet, a prefix of a tag, or a tag.
 fn may_open_think(buf: &str) -> bool {
     let t = buf.trim_start();
-    t.is_empty() || "<think>".starts_with(t) || t.starts_with("<think>")
+    t.is_empty() || THINK_PAIRS.iter().any(|&(open, _)| open.starts_with(t) || t.starts_with(open))
 }
 
 pub(crate) fn strip_think_block(s: &str) -> String {
     let mut rest = s;
-    if let Some(pos) = rest.find("</think>") {
-        rest = &rest[pos + "</think>".len()..];
-    } else if rest.starts_with("<think>") {
+    if let Some((pos, close)) = find_first_closer(rest, None) {
+        rest = &rest[pos + close.len()..];
+    } else if THINK_PAIRS.iter().any(|&(open, _)| rest.trim_start().starts_with(open)) {
         return String::new();
     }
     rest.trim_start_matches('\n').to_string()
 }
 
-/// What one step of the generic `<think>` router releases: thinking goes
+/// What one step of the generic `<think>` / `[THINK]` router releases: thinking goes
 /// to `reasoning_content`, the answer to `content`, either or both (one
 /// step may carry the block closer together with the first answer text).
 #[derive(Debug, Default, PartialEq)]
@@ -2903,7 +2975,7 @@ pub(crate) struct ThinkRelease {
     pub(crate) content: Option<String>,
 }
 
-/// Incremental router for the generic `<think>` / `</think>` dialect, the
+/// Incremental router for `<think>`/`</think>` and `[THINK]`/`[/THINK]`, the
 /// same families `strip_think_block` handles whole. It replaces the old
 /// pass-through filter: thinking is released as `reasoning_content` deltas
 /// — never as user content — while the answer streams as it decodes.
@@ -2912,6 +2984,8 @@ pub(crate) struct ThinkStream {
     phase: ThinkPhase,
     /// Text held back while a marker decision or a closer is pending.
     pending: String,
+    /// Matched closing tag once an opener is seen (`None` matches either closer).
+    close_tag: Option<&'static str>,
     /// A prompt ending inside an opened block (the template prefilled the
     /// opener): the reply is thinking from its first token.
     opener_prefilled: bool,
@@ -2954,6 +3028,7 @@ impl ThinkStream {
         Self {
             phase,
             pending: String::new(),
+            close_tag: None,
             opener_prefilled,
             reasoning_opened: false,
             trim_answer_lead: false,
@@ -2967,6 +3042,7 @@ impl ThinkStream {
         Self {
             phase: ThinkPhase::Inline,
             pending: if opener { "<think>".to_string() } else { String::new() },
+            close_tag: None,
             opener_prefilled: opener,
             reasoning_opened: false,
             trim_answer_lead: false,
@@ -3016,7 +3092,11 @@ impl ThinkStream {
             ThinkPhase::Reasoning if !pending.is_empty() => {
                 ThinkRelease { reasoning: Some(pending), content: None }
             }
-            ThinkPhase::Stripping if pending.contains("<think>") => ThinkRelease::default(),
+            ThinkPhase::Stripping
+                if THINK_PAIRS.iter().any(|&(open, _)| pending.contains(open)) =>
+            {
+                ThinkRelease::default()
+            }
             ThinkPhase::Deciding | ThinkPhase::Stripping if !pending.is_empty() => {
                 ThinkRelease { reasoning: None, content: Some(pending) }
             }
@@ -3029,10 +3109,14 @@ impl ThinkStream {
     /// it; a marker elsewhere in the text never counts.
     fn take_opener(&mut self) -> bool {
         let lead = self.pending.len() - self.pending.trim_start().len();
-        if !self.pending[lead..].starts_with("<think>") {
+        let Some(&(open, close)) = THINK_PAIRS
+            .iter()
+            .find(|&&(open, _)| self.pending[lead..].starts_with(open))
+        else {
             return false;
-        }
-        self.pending = self.pending[lead + "<think>".len()..].to_string();
+        };
+        self.pending = self.pending[lead + open.len()..].to_string();
+        self.close_tag = Some(close);
         self.phase = ThinkPhase::Reasoning;
         true
     }
@@ -3040,9 +3124,11 @@ impl ThinkStream {
     /// A Deciding buffer that cannot open a block any more is the answer,
     /// in full, at once — a marker elsewhere in the text never counts.
     fn decide_or_hold(&mut self) -> ThinkRelease {
-        let decided = (self.pending.len() > 100 && !self.pending.contains("<think>"))
+        let has_open = THINK_PAIRS.iter().any(|&(open, _)| self.pending.contains(open));
+        let has_close = THINK_PAIRS.iter().any(|&(_, close)| self.pending.contains(close));
+        let decided = (self.pending.len() > 100 && !has_open)
             || (!self.opener_prefilled && !may_open_think(&self.pending))
-            || self.pending.contains("</think>");
+            || has_close;
         if !decided {
             return ThinkRelease::default();
         }
@@ -3068,19 +3154,24 @@ impl ThinkStream {
     /// first answer text.
     fn reasoning_step(&mut self, token: &str) -> ThinkRelease {
         self.pending.push_str(token);
-        if let Some(pos) = self.pending.find("</think>") {
+        if let Some((pos, close)) = find_first_closer(&self.pending, self.close_tag) {
             let whole = std::mem::take(&mut self.pending);
             let head = self.ship_reasoning(whole[..pos].to_string());
-            let tail = whole[pos + "</think>".len()..].trim_start_matches('\n').to_string();
+            let tail = whole[pos + close.len()..].trim_start_matches('\n').to_string();
             self.phase = ThinkPhase::Answer;
             self.trim_answer_lead = tail.is_empty();
             return ThinkRelease { reasoning: head, content: (!tail.is_empty()).then_some(tail) };
         }
-        // Hold back the longest suffix that is still a prefix of the
+        // Hold back the longest suffix that is still a prefix of any active
         // closer, so a marker split across tokens stays whole.
         let mut hold = self.pending.len();
         for (i, _) in self.pending.char_indices() {
-            if "</think>".starts_with(&self.pending[i..]) {
+            let suffix = &self.pending[i..];
+            let matches_prefix = match self.close_tag {
+                Some(close) => close.starts_with(suffix),
+                None => THINK_PAIRS.iter().any(|&(_, close)| close.starts_with(suffix)),
+            };
+            if matches_prefix {
                 hold = i;
                 break;
             }
@@ -3095,14 +3186,15 @@ impl ThinkStream {
     /// that cannot open one goes out at once, an unterminated block stays
     /// private.
     fn strip_step(&mut self) -> ThinkRelease {
-        if let Some(pos) = self.pending.find("</think>") {
-            let tail = self.pending[pos + "</think>".len()..].trim_start_matches('\n').to_string();
+        if let Some((pos, close)) = find_first_closer(&self.pending, self.close_tag) {
+            let tail = self.pending[pos + close.len()..].trim_start_matches('\n').to_string();
             self.pending.clear();
             self.phase = ThinkPhase::Answer;
             self.trim_answer_lead = tail.is_empty();
             return ThinkRelease { reasoning: None, content: (!tail.is_empty()).then_some(tail) };
         }
-        let decided = (self.pending.len() > 100 && !self.pending.contains("<think>"))
+        let has_open = THINK_PAIRS.iter().any(|&(open, _)| self.pending.contains(open));
+        let decided = (self.pending.len() > 100 && !has_open)
             || (!self.opener_prefilled && !may_open_think(&self.pending));
         if !decided {
             return ThinkRelease::default();
@@ -3113,7 +3205,7 @@ impl ThinkStream {
     }
 }
 
-/// Whole-reply routing for the generic `<think>` dialect on the
+/// Whole-reply routing for `<think>` and `[THINK]` dialects on the
 /// non-streaming path, mirroring `ThinkStream`: a reply opening with the
 /// block releases the body as `reasoning_content`; a block that never
 /// closes is all reasoning; anything else stays ordinary content.
@@ -3122,16 +3214,19 @@ pub(crate) fn split_think_reply(
     tools: Option<&[serde_json::Value]>,
 ) -> (String, Vec<serde_json::Value>, Option<String>) {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with("<think>") {
+    let Some(&(open, close)) = THINK_PAIRS
+        .iter()
+        .find(|&&(open, _)| trimmed.starts_with(open))
+    else {
         let (plain, calls) = extract_tool_calls(text, tools);
         return (plain, calls, None);
-    }
-    let body = &trimmed["<think>".len()..];
-    let Some(pos) = body.find("</think>") else {
+    };
+    let body = &trimmed[open.len()..];
+    let Some(pos) = body.find(close) else {
         return (String::new(), Vec::new(), Some(body.to_string()));
     };
     let reasoning = body[..pos].trim_start_matches('\n').to_string();
-    let plain = body[pos + "</think>".len()..].trim_start_matches('\n').to_string();
+    let plain = body[pos + close.len()..].trim_start_matches('\n').to_string();
     let (plain, calls) = extract_tool_calls(&plain, tools);
     (plain, calls, (!reasoning.is_empty()).then_some(reasoning))
 }
@@ -3307,6 +3402,7 @@ async fn completions(
         None,
         None,
         None,
+        None,
         max_new,
         request_mask.clone(),
         sampler_config.clone(),
@@ -3342,6 +3438,7 @@ async fn completions(
             let (r, ms, _, t) = match run_generation(
                 state.clone(),
                 ids,
+                None,
                 None,
                 None,
                 None,
@@ -3550,6 +3647,42 @@ mod tests {
         let (plain, _, reasoning) = split_think_reply("Just an answer.", None);
         assert_eq!(plain, "Just an answer.");
         assert_eq!(reasoning, None);
+
+        let (plain, calls, reasoning) = split_think_reply(
+            "[THINK]check weather[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}",
+            None,
+        );
+        assert_eq!(reasoning.as_deref(), Some("check weather"));
+        assert_eq!(plain, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+    }
+
+    #[test]
+    fn think_stream_handles_tekken_split_tokens() {
+        let mut s = ThinkStream::new(true, false);
+        let mut r = String::new();
+        let mut c = String::new();
+        for tok in ["[TH", "INK]plan ", "it[/TH", "INK]Apple\n", "Banana"] {
+            let rel = s.push(tok);
+            if let Some(x) = rel.reasoning { r.push_str(&x); }
+            if let Some(x) = rel.content { c.push_str(&x); }
+        }
+        let end = s.finish();
+        if let Some(x) = end.reasoning { r.push_str(&x); }
+        if let Some(x) = end.content { c.push_str(&x); }
+        assert_eq!(r, "plan it");
+        assert_eq!(c, "Apple\nBanana");
+
+        let mut st = ThinkStream::new(false, false);
+        let mut out = String::new();
+        for tok in ["[TH", "INK]secret[/TH", "INK]{\"city\":\"Lisbon\"}"] {
+            let rel = st.push(tok);
+            assert!(rel.reasoning.is_none());
+            if let Some(x) = rel.content { out.push_str(&x); }
+        }
+        if let Some(x) = st.finish().content { out.push_str(&x); }
+        assert_eq!(out, "{\"city\":\"Lisbon\"}");
     }
 
     #[test]

@@ -3429,6 +3429,135 @@ pub fn inkling_forward(
     false
 }
 
+/// Mistral 5 / NemoChonk (`mistral_large5`) call on CUDA or wgpu/Vulkan; `false` leaves the host to run it.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_forward(
+    g: &crate::nemochonk::Globals,
+    layers: &[crate::nemochonk::Layer],
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    ids: &[u32],
+    pos: usize,
+    want: bool,
+    logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_forward(g, layers, cfg, id, ids, pos, want, logits, media);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media);
+    }
+    let _ = (g, layers, cfg, id, ids, pos, want, logits, media);
+    false
+}
+
+/// Does the card still hold this NemoChonk conversation's caches?
+pub fn nemochonk_holds(id: u64) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_holds(id);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::holds(id);
+    }
+    let _ = id;
+    false
+}
+
+/// A draft verify on the card: every row's greedy pick, or every row's logits.
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_spec_verify(
+    g: &crate::nemochonk::Globals,
+    layers: &[crate::nemochonk::Layer],
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    ids: &[u32],
+    pos: usize,
+    greedy_only: bool,
+    out_ids: &mut Vec<u32>,
+    out_logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
+    }
+    let _ = (g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
+    false
+}
+
+pub fn nemochonk_spec_restore(cfg: &crate::nemochonk::Cfg, id: u64, keep: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_spec_restore(cfg, id, keep);
+    }
+    let _ = (cfg, id, keep);
+    false
+}
+
+#[doc(hidden)]
+pub fn nemochonk_cache_stats() -> (u64, u64, u64, u64) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_cache_stats();
+    }
+    (0, 0, 0, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft(
+    g: &crate::nemochonk::Globals,
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    anchor_tok: u32,
+    next_pos: usize,
+    k: usize,
+    out_drafts: &mut Vec<u32>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_mtp_draft(g, cfg, id, anchor_tok, next_pos, k, out_drafts);
+    }
+    let _ = (g, cfg, id, anchor_tok, next_pos, k, out_drafts);
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_commit(
+    g: &crate::nemochonk::Globals,
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    pos0: usize,
+    ids: &[u32],
+    a: usize,
+    drafted_by_mtp: bool,
+    media: Option<&crate::nemochonk_vision::Media>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_mtp_commit(g, cfg, id, pos0, ids, a, drafted_by_mtp, media);
+    }
+    let _ = (g, cfg, id, pos0, ids, a, drafted_by_mtp, media);
+    false
+}
+
+/// Reset NemoChonk sequence state on CUDA or wgpu/Vulkan.
+pub fn nemochonk_reset(id: u64) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        crate::gpu_cuda::nemochonk_reset(id);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        crate::gpu_wgpu::nemochonk::reset(id);
+    }
+    let _ = id;
+}
+
 /// A new Inkling sequence on the device.
 pub fn inkling_reset(id: u64) {
     #[cfg(target_os = "macos")]
@@ -6276,6 +6405,125 @@ pub struct VitArgs<'a> {
     pub cos: &'a [f32],
     pub sin: &'a [f32],
     pub prof: bool,
+}
+
+/// One block's F32 weights for [`nemochonk_vit_forward`].
+pub struct NcVitLayer<'a> {
+    pub attn_norm: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub wq: &'a [f32],
+    pub wk: &'a [f32],
+    pub wv: &'a [f32],
+    pub wo: &'a [f32],
+    pub w1: &'a [f32],
+    pub w2: &'a [f32],
+    pub w3: &'a [f32],
+}
+
+/// Pixtral ViT + patch merger + adapter arguments for [`nemochonk_vit_forward`].
+pub struct NcVitArgs<'a> {
+    pub key: u64,
+    pub patch_conv: &'a [f32],
+    pub ln_pre: &'a [f32],
+    pub blocks: Vec<NcVitLayer<'a>>,
+    pub pre_mm_norm: Option<&'a [f32]>,
+    pub merging_layer: &'a [f32],
+    pub adapter_in: &'a [f32],
+    pub adapter_out: &'a [f32],
+    pub patches: &'a [f32],
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+    pub h_p: usize,
+    pub w_p: usize,
+    pub hidden: usize,
+    pub out_hidden: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub merge: usize,
+    pub eps: f64,
+    pub gelu_tanh: bool,
+}
+
+/// Raw F16-mmap Pixtral ViT descriptor for zero-copy CUDA upload via [`nemochonk_vit_preload`].
+pub struct NcVitRawLayer<'a> {
+    pub attn_norm: &'a [f32],
+    pub ffn_norm: &'a [f32],
+    pub wq_f16: &'a [u8],
+    pub wk_f16: &'a [u8],
+    pub wv_f16: &'a [u8],
+    pub wo_f16: &'a [u8],
+    pub w1_f16: &'a [u8],
+    pub w2_f16: &'a [u8],
+    pub w3_f16: &'a [u8],
+}
+
+/// Raw F16-mmap Pixtral ViT weights for [`nemochonk_vit_preload`].
+pub struct NcVitRawArgs<'a> {
+    pub key: u64,
+    pub patch_conv_f16: &'a [u8],
+    pub ln_pre: &'a [f32],
+    pub blocks: Vec<NcVitRawLayer<'a>>,
+    pub pre_mm_norm: Option<&'a [f32]>,
+    pub merging_layer_f16: &'a [u8],
+    pub adapter_in_f16: &'a [u8],
+    pub adapter_out_f16: &'a [u8],
+    pub hidden: usize,
+    pub out_hidden: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub patch_in: usize,
+    pub merge: usize,
+    pub eps: f64,
+    pub gelu_tanh: bool,
+}
+
+/// Preload raw F16 `.vision.cmf` mmap weights directly onto the CUDA card with highest free VRAM.
+#[allow(unused_variables)]
+pub fn nemochonk_vit_preload(a: &NcVitRawArgs<'_>) -> bool {
+    if std::env::var("CMF_VIT_RESIDENT").as_deref() == Ok("0") {
+        return false;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::nemochonk_vit_preload(a),
+        _ => false,
+    }
+}
+
+/// Run an already-preloaded resident CUDA Pixtral ViT pass by `key`. `None` = not resident / fallback.
+#[allow(unused_variables)]
+pub fn nemochonk_vit_run(
+    key: u64,
+    patches: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    h_p: usize,
+    w_p: usize,
+) -> Option<Vec<f32>> {
+    if std::env::var("CMF_VIT_RESIDENT").as_deref() == Ok("0") {
+        return None;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::nemochonk_vit_run(key, patches, cos, sin, h_p, w_p),
+        _ => None,
+    }
+}
+
+/// Resident FP16 Tensor-Core Pixtral ViT forward pass on device. `None` = declined/fallback.
+/// `CMF_VIT_RESIDENT=0` disables resident execution.
+#[allow(unused_variables)]
+pub fn nemochonk_vit_forward(a: &NcVitArgs<'_>) -> Option<Vec<f32>> {
+    if std::env::var("CMF_VIT_RESIDENT").as_deref() == Ok("0") {
+        return None;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::nemochonk_vit_forward(a),
+        _ => None,
+    }
 }
 
 /// The encoder layers of a vision tower resident on the device, `x`

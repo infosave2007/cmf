@@ -12,6 +12,7 @@ mod dialog;
 mod egemma2pack;
 mod nemotron_pack;
 mod hy4pack;
+mod nemochonk_pack;
 mod maxwellpack;
 mod inklingpack;
 mod embed;
@@ -5230,7 +5231,13 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 return Ok(());
             }
             if vision_sidecar {
-                let path = convert::write_qwen4_vision_sidecar(std::path::Path::new(&model), std::path::Path::new(&output))?;
+                let model_path = std::path::Path::new(&model);
+                let out_path = std::path::Path::new(&output);
+                let path = if nemochonk_pack::detect_dir(model_path) {
+                    nemochonk_pack::write_vision_sidecar(model_path, out_path)?
+                } else {
+                    convert::write_qwen4_vision_sidecar(model_path, out_path)?
+                };
                 println!("✓ wrote vision sidecar {}", path.display());
                 return Ok(());
             }
@@ -5263,14 +5270,26 @@ async fn cortiq_main() -> anyhow::Result<()> {
                     exclude_tensors.is_empty(),
                     "--exclude-tensors cannot be combined with --mtp-sidecar (the sidecar is a fixed tensor set)"
                 );
+                let model_path = std::path::Path::new(&model);
+                let out_path = std::path::Path::new(&output);
+                if nemochonk_pack::detect_dir(model_path) {
+                    let q = match quant.as_deref() {
+                        None => "q4tp",
+                        Some(q) if q.eq_ignore_ascii_case(convert::AUTO_QUANT) => "q4tp",
+                        Some(q) => q,
+                    };
+                    let path = nemochonk_pack::write_mtp_sidecar(model_path, q, out_path)?;
+                    println!("✓ wrote MTP sidecar {}", path.display());
+                    return Ok(());
+                }
                 let q = match quant.as_deref() {
                     None => "q8_2f",
                     Some(q) if q.eq_ignore_ascii_case(convert::AUTO_QUANT) => "q8_2f",
                     Some(q) => q,
                 };
                 let path = convert::write_mimo_mtp_sidecar(
-                    std::path::Path::new(&model),
-                    std::path::Path::new(&output),
+                    model_path,
+                    out_path,
                     q,
                 )?;
                 println!("✓ wrote MTP sidecar {}", path.display());
@@ -9054,6 +9073,14 @@ fn clamp_serve_slots(
         // the card holds one sequence's 48 caches at a time
         return (1, Some("note: inkling2_loop serves with 1 slot"));
     }
+    if arch == "mistral_large5" {
+        // One set of caches per process: two conversations at a time would take it from each other and read
+        // everything again at every token.
+        return (
+            1,
+            Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"),
+        );
+    }
     if !replica_mode && arch == "qwen4_moe" {
         // Qwen4 CUDA backend places one shared GPU pipeline stack per model;
         // a second host slot fails GPU admission and silently runs on CPU.
@@ -9223,6 +9250,8 @@ async fn cmd_serve(
         println!("    {note}");
     }
     slots = clamped_slots;
+    // One device per slot: a model that takes one slot takes one of the cards asked for.
+    devices.truncate(slots);
     if slots > 1 && std::env::var("CMF_THREADS").is_err() {
         // Split the cores between slots instead of oversubscribing
         // N pools × (cores−1) workers. Explicit CMF_THREADS wins. One
@@ -11277,11 +11306,13 @@ async fn cmd_run(
     let sn_media = cortiq_engine::sensenova::has_vision(&model) && !images.is_empty();
     // Qwen4-35B-A3B: images through its vision sidecar's Qwen3-VL tower on the CUDA path.
     let q4_media = cortiq_engine::qwen4_vision::has_vision(&model) && !images.is_empty();
+    // Mistral 5 / NemoChonk: images through its Pixtral `.vision.cmf` sidecar.
+    let nc_media = cortiq_engine::nemochonk_vision::has_vision(&model) && !images.is_empty();
     // MiniCPM-OCR: images through the SigLIP tower.
     let ocr_media = cortiq_engine::minicpm_ocr::has_vision(&model) && !images.is_empty();
     // Unlimited-OCR: images and an optional instruction, no chat template.
     let uocr_media = cortiq_engine::uocr::is_uocr(&model) && !images.is_empty();
-    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media;
+    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media || nc_media;
     // A text answer from a speech model: no speech or mixed turn.
     if lfm3_audio {
         let ids = cortiq_engine::lfm3_audio::text_only_suppress(&pipeline.tokenizer);
@@ -11516,6 +11547,7 @@ async fn cmd_run(
     let noninteractive_generate = prompt.is_some();
     // Qwen4 images of the next generation (`qwen4_vision::prepare`), taken by it.
     let q4_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>> = Default::default();
+    let nc_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>> = Default::default();
     let mut generate_and_print = |pipeline: &mut Pipeline,
                                   ids: &[u32],
                                   vl_inputs: Option<&PreparedVlInputs>,
@@ -11611,10 +11643,11 @@ async fn cmd_run(
                 Some(inputs) => {
                     pipeline.generate_from_vl(inputs, max_tokens, mask.as_ref(), Some(cb))
                 }
-                None => match (q4_media_next.borrow_mut().take(), mimo_rows) {
-                    (Some(media), _) => pipeline.generate_qwen4_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
-                    (None, Some(rows)) => pipeline.generate_from_embeds(ids, rows, max_tokens, mask.as_ref(), Some(cb)),
-                    (None, None) => pipeline.generate_from_ids(ids, max_tokens, mask.as_ref(), Some(cb)),
+                None => match (q4_media_next.borrow_mut().take(), nc_media_next.borrow_mut().take(), mimo_rows) {
+                    (Some(media), _, _) => pipeline.generate_qwen4_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
+                    (None, Some(media), _) => pipeline.generate_nemochonk_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
+                    (None, None, Some(rows)) => pipeline.generate_from_embeds(ids, rows, max_tokens, mask.as_ref(), Some(cb)),
+                    (None, None, None) => pipeline.generate_from_ids(ids, max_tokens, mask.as_ref(), Some(cb)),
                 },
             },
         };
@@ -11989,10 +12022,32 @@ async fn cmd_run(
             *q4_media_next.borrow_mut() = prepared.media.clone();
             Some(prepared)
         } else { None };
+        let nc_inputs = if nc_media {
+            let mut content: Vec<serde_json::Value> = images.iter()
+                .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}}))
+                .collect();
+            content.push(serde_json::json!({"type":"text", "text":p}));
+            let mut messages: Vec<serde_json::Value> = system
+                .map(|s| serde_json::json!({"role":"system", "content":s}))
+                .into_iter()
+                .collect();
+            messages.push(serde_json::json!({"role":"user", "content":content}));
+            let prepared = cortiq_engine::nemochonk_vision::prepare_for_pipeline(
+                &mut pipeline,
+                &messages,
+                None,
+                thinking,
+                media_options.image_max_pixels,
+            )
+            .map_err(anyhow::Error::msg)?;
+            *nc_media_next.borrow_mut() = prepared.media.clone();
+            Some(prepared)
+        } else { None };
         let mut ids = vl_inputs
             .as_ref()
             .map(|inputs| inputs.token_ids.clone())
             .or_else(|| q4_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
+            .or_else(|| nc_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| ov2_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| sn_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| ocr_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
@@ -15172,6 +15227,12 @@ mod tests {
             clamp_serve_slots(4, "deepseek_v41", false, false, None),
             (1, Some("note: deepseek_v41 serves with 1 slot (one GPU expert bank per model)"))
         );
+        for (replicas, cards) in [(false, None), (false, Some("0")), (false, Some("all")), (true, None)] {
+            assert_eq!(
+                clamp_serve_slots(4, "mistral_large5", replicas, false, cards),
+                (1, Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"))
+            );
+        }
         assert_eq!(
             clamp_serve_slots(4, "qwen3", false, true, None),
             (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))

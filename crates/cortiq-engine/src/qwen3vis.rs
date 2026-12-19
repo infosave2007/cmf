@@ -96,12 +96,12 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], dst: &mut [f32]) {
 }
 
 /// `x·Φ(x)` with the error function — what `F.gelu` does by default.
-fn gelu_exact(v: f32) -> f32 {
+pub(crate) fn gelu_exact(v: f32) -> f32 {
     0.5 * v * (1.0 + erf(v as f64 / std::f64::consts::SQRT_2) as f32)
 }
 
 /// The tanh approximation — what the per-block MLP asks for by name.
-fn gelu_tanh(v: f32) -> f32 {
+pub(crate) fn gelu_tanh(v: f32) -> f32 {
     const C: f32 = 0.797_884_6; // √(2/π)
     0.5 * v * (1.0 + (C * (v + 0.044715 * v * v * v)).tanh())
 }
