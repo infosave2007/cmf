@@ -1022,10 +1022,11 @@ struct VisionSpan<'a> {
     off1: u64,
 }
 
-fn fetch_vision_shard_range(
+fn fetch_shard_range(
     repo: &str,
     shard: &str,
     wanted: &[&str],
+    label: &str,
 ) -> anyhow::Result<Vec<(String, String, Vec<usize>, Vec<u8>)>> {
     let url = format!("https://huggingface.co/{repo}/resolve/main/{shard}");
     let tok = hf_token();
@@ -1073,7 +1074,7 @@ fn fetch_vision_shard_range(
     }
     anyhow::ensure!(
         spans.len() == wanted_set.len(),
-        "{shard}: expected {} vision tensors, header had {}",
+        "{shard}: expected {} {label} tensors, header had {}",
         wanted_set.len(),
         spans.len()
     );
@@ -1096,7 +1097,7 @@ fn fetch_vision_shard_range(
     }
     let total_bytes: u64 = groups.iter().map(|g| g.1 - g.0).sum();
     eprintln!(
-        "  streaming {} vision tensors from {repo}/{shard} ({:.2} GB in {} range requests)...",
+        "  streaming {} {label} tensors from {repo}/{shard} ({:.2} GB in {} range requests)...",
         spans.len(),
         total_bytes as f64 / 1e9,
         groups.len()
@@ -1107,7 +1108,7 @@ fn fetch_vision_shard_range(
         let buf = http_get_range(&agent, &url, tok.as_deref(), *g0, *g1)?;
         fetched += buf.len() as u64;
         if gi % 8 == 0 || gi + 1 == groups.len() {
-            eprintln!("  vision fetch: {:.2}/{:.2} GB", fetched as f64 / 1e9, total_bytes as f64 / 1e9);
+            eprintln!("  {label} fetch: {:.2}/{:.2} GB", fetched as f64 / 1e9, total_bytes as f64 / 1e9);
         }
         for &idx in idxs {
             let sp = &spans[idx];
@@ -1209,7 +1210,7 @@ pub fn write_vision_sidecar(dir: &Path, output: &Path) -> anyhow::Result<std::pa
             }
         } else if let Some(ref repo) = repo_opt {
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let raw_list = fetch_vision_shard_range(repo, shard, &refs)?;
+            let raw_list = fetch_shard_range(repo, shard, &refs, "vision")?;
             for (name, dtype, shape, raw) in raw_list {
                 let (dst_name, keep_f32) = map_vision_tensor_name(&name)
                     .ok_or_else(|| anyhow::anyhow!("unrecognized vision tensor {name}"))?;
@@ -1294,6 +1295,318 @@ pub fn write_vision_sidecar(dir: &Path, output: &Path) -> anyhow::Result<std::pa
         "{}: {n_vis} vision tensors + config, {:.2} GB (F16) in {:.1}s",
         output.display(),
         size as f64 / 1e9,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(output.to_path_buf())
+}
+
+fn is_mtp_source(name: &str) -> bool {
+    name.starts_with("mtp_layers.0.")
+        || matches!(
+            name,
+            "mtp_linear.weight" | "mtp_norm.weight" | "mtp_norm_e.weight" | "mtp_norm_h.weight"
+        )
+}
+
+/// Returns `(canonical_name, is_matrix)` for a NemoChonk MTP source tensor, or `None` for sidecar
+/// companion tensors (`*.weight_scale`, `*.qscale_weight`).
+fn map_mtp_tensor_name(name: &str) -> Option<(String, bool)> {
+    if name.ends_with(".weight_scale") || name.ends_with(".qscale_weight") {
+        return None;
+    }
+    match name {
+        "mtp_linear.weight" => return Some(("mtp.linear.weight".into(), true)),
+        "mtp_norm.weight" => return Some(("mtp.norm.weight".into(), false)),
+        "mtp_norm_e.weight" => return Some(("mtp.norm_e.weight".into(), false)),
+        "mtp_norm_h.weight" => return Some(("mtp.norm_h.weight".into(), false)),
+        _ => {}
+    }
+    let rest = name.strip_prefix("mtp_layers.0.")?;
+    match rest {
+        "attention_norm.weight" => Some(("mtp.0.attention_norm.weight".into(), false)),
+        "ffn_norm.weight" => Some(("mtp.0.ffn_norm.weight".into(), false)),
+        "gate.weight" => Some(("mtp.0.mlp.gate.weight".into(), false)),
+        "router_biases" => Some(("mtp.0.mlp.router_biases".into(), false)),
+        "routed_expert_norm.weight" => Some(("mtp.0.mlp.routed_expert_norm.weight".into(), false)),
+        "routed_expert_down_proj.weight" => Some(("mtp.0.mlp.routed_expert_down_proj.weight".into(), true)),
+        "routed_expert_up_proj.weight" => Some(("mtp.0.mlp.routed_expert_up_proj.weight".into(), true)),
+        "shared_experts.w1.weight" => Some(("mtp.0.mlp.shared_experts.w1.weight".into(), true)),
+        "shared_experts.w2.weight" => Some(("mtp.0.mlp.shared_experts.w2.weight".into(), true)),
+        "attention.wq.weight" => Some(("mtp.0.self_attn.wq.weight".into(), true)),
+        "attention.wk.weight" => Some(("mtp.0.self_attn.wk.weight".into(), true)),
+        "attention.wv.weight" => Some(("mtp.0.self_attn.wv.weight".into(), true)),
+        "attention.wo.weight" => Some(("mtp.0.self_attn.wo.weight".into(), true)),
+        "attention.indexer.wq_b.weight" => Some(("mtp.0.self_attn.indexer.wq_b.weight".into(), true)),
+        "attention.indexer.wk.weight" => Some(("mtp.0.self_attn.indexer.wk.weight".into(), false)),
+        "attention.indexer.weights_proj.weight" => Some(("mtp.0.self_attn.indexer.weights_proj.weight".into(), false)),
+        "attention.indexer.q_input_norm.weight" => Some(("mtp.0.self_attn.indexer.q_input_norm.weight".into(), false)),
+        "attention.indexer.q_input_norm.bias" => Some(("mtp.0.self_attn.indexer.q_input_norm.bias".into(), false)),
+        "attention.indexer.k_norm.weight" => Some(("mtp.0.self_attn.indexer.k_norm.weight".into(), false)),
+        "attention.indexer.k_norm.bias" => Some(("mtp.0.self_attn.indexer.k_norm.bias".into(), false)),
+        other if other.starts_with("experts.") => Some((format!("mtp.0.mlp.{other}"), true)),
+        _ => None,
+    }
+}
+
+/// Write the Mistral 5 / NemoChonk native depth-3 MTP sidecar (`.mtp.cmf`).
+/// If source safetensors shards are absent locally and `CMF_NC_HF_REPO` is set, only the MTP byte
+/// spans are fetched via HTTP Range requests (~6.52 GB instead of full shards).
+pub fn write_mtp_sidecar(dir: &Path, quant: &str, output: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let t0 = std::time::Instant::now();
+    let profile = parse_profile(quant)?;
+    let params_bytes = std::fs::read(dir.join("params.json"))
+        .map_err(|e| anyhow::anyhow!("{}: params.json: {e}", dir.display()))?;
+    let params: serde_json::Value = serde_json::from_slice(&params_bytes)?;
+    let mtp_cfg = params
+        .get("mtp")
+        .ok_or_else(|| anyhow::anyhow!("mistral_large5: params.json missing mtp section"))?;
+    let dim = params
+        .get("dim")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("mistral_large5: params.json missing dim"))? as usize;
+    let norm_eps = params.get("norm_eps").and_then(|v| v.as_f64()).unwrap_or(1e-5);
+    let depth = mtp_cfg.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+
+    let idx_path = dir.join("consolidated.safetensors.index.json");
+    let mut shard_tensors: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    let single = dir.join("consolidated-00001-of-00001.safetensors");
+    if idx_path.exists() {
+        let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(&idx_path)?)?;
+        let wm = idx
+            .get("weight_map")
+            .and_then(|m| m.as_object())
+            .ok_or_else(|| anyhow::anyhow!("consolidated.safetensors.index.json missing weight_map"))?;
+        for (name, file) in wm {
+            if is_mtp_source(name) {
+                let f = file
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-string shard name for {name}"))?;
+                shard_tensors.entry(f.to_string()).or_default().push(name.clone());
+            }
+        }
+    } else if single.exists() {
+        let st = open_safetensors(&single)?;
+        let names: Vec<String> = st
+            .tensors
+            .iter()
+            .filter(|m| is_mtp_source(&m.name))
+            .map(|m| m.name.clone())
+            .collect();
+        shard_tensors.insert("consolidated-00001-of-00001.safetensors".into(), names);
+    } else {
+        anyhow::bail!("mistral_large5 mtp: neither index nor single shard in {}", dir.display());
+    }
+    anyhow::ensure!(
+        !shard_tensors.is_empty(),
+        "mistral_large5 mtp: no mtp tensors found in {}",
+        dir.display()
+    );
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = output.with_file_name(format!(
+        "{}.part",
+        output.file_name().and_then(|s| s.to_str()).unwrap_or("mtp.cmf")
+    ));
+
+    let repo_opt = std::env::var("CMF_NC_HF_REPO").ok().filter(|s| !s.trim().is_empty());
+    let mut raw_map: HashMap<String, (String, Vec<usize>, Vec<u8>)> = HashMap::new();
+    for (shard, names) in &shard_tensors {
+        let local = dir.join(shard);
+        if local.exists() {
+            let st = open_safetensors(&local)?;
+            for name in names {
+                let meta = st
+                    .tensors
+                    .iter()
+                    .find(|t| t.name == *name)
+                    .ok_or_else(|| anyhow::anyhow!("{shard}: missing {name}"))?;
+                raw_map.insert(
+                    name.clone(),
+                    (meta.dtype.clone(), meta.shape.clone(), st.bytes(meta).to_vec()),
+                );
+            }
+        } else if let Some(ref repo) = repo_opt {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let raw_list = fetch_shard_range(repo, shard, &refs, "mtp")?;
+            for (name, dtype, shape, raw) in raw_list {
+                raw_map.insert(name, (dtype, shape, raw));
+            }
+        } else {
+            anyhow::bail!("mistral_large5 mtp: shard {shard} missing and CMF_NC_HF_REPO not set");
+        }
+    }
+
+    let mut targets: Vec<(String, String, bool)> = Vec::new();
+    for src_name in raw_map.keys() {
+        if let Some((dst_name, is_mat)) = map_mtp_tensor_name(src_name) {
+            targets.push((src_name.clone(), dst_name, is_mat));
+        }
+    }
+    targets.sort_by(|a, b| a.1.cmp(&b.1));
+    anyhow::ensure!(!targets.is_empty(), "mistral_large5 mtp: no mapped tensors");
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(targets.len())
+        .max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next;
+    let raw_ref = &raw_map;
+    let targets_ref = &targets;
+    let out_slots: Vec<std::sync::Mutex<Option<anyhow::Result<EncodedTensor>>>> =
+        (0..targets.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let out_ref = &out_slots;
+    std::thread::scope(|sc| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            handles.push(sc.spawn(move || {
+                loop {
+                    let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= targets_ref.len() {
+                        break;
+                    }
+                    let (src_name, dst_name, is_mat) = &targets_ref[i];
+                    let res = (|| -> anyhow::Result<EncodedTensor> {
+                        let (dtype, shape, raw) = raw_ref
+                            .get(src_name)
+                            .ok_or_else(|| anyhow::anyhow!("missing raw tensor {src_name}"))?;
+                        if *is_mat {
+                            anyhow::ensure!(shape.len() == 2, "expected 2D matrix {src_name}, got {shape:?}");
+                            let q = matrix_codec(dst_name, profile);
+                            let (rows, cols, vals) = if dtype == "U8" && src_name.contains(".experts.") {
+                                let sc_name = src_name.replace(".weight", ".weight_scale");
+                                let (_, _, sc_raw) = raw_ref
+                                    .get(&sc_name)
+                                    .ok_or_else(|| anyhow::anyhow!("missing MXFP4 scale {sc_name}"))?;
+                                let rows = shape[0];
+                                let cols_packed = shape[1];
+                                let vals = unpack_mxfp4(raw, sc_raw, rows, cols_packed)?;
+                                (rows, cols_packed * 2, vals)
+                            } else {
+                                (shape[0], shape[1], to_f32(dtype, raw)?)
+                            };
+                            anyhow::ensure!(
+                                vals.iter().all(|v| v.is_finite()),
+                                "mtp tensor {src_name} has non-finite values"
+                            );
+                            let (dt, bytes) = quantize_2d(q, &vals, rows, cols);
+                            Ok(EncodedTensor {
+                                group: "mtp",
+                                dst_name: dst_name.clone(),
+                                dtype: dt,
+                                shape: vec![rows, cols],
+                                bytes,
+                            })
+                        } else {
+                            let vals = to_f32(dtype, raw)?;
+                            anyhow::ensure!(
+                                vals.iter().all(|v| v.is_finite()),
+                                "mtp tensor {src_name} has non-finite values"
+                            );
+                            let bytes = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                            Ok(EncodedTensor {
+                                group: "mtp",
+                                dst_name: dst_name.clone(),
+                                dtype: TensorDtype::F32,
+                                shape: shape.clone(),
+                                bytes,
+                            })
+                        }
+                    })();
+                    *out_ref[i].lock().unwrap() = Some(res);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("mtp encode worker panicked");
+        }
+    });
+    let encoded_results: Vec<anyhow::Result<EncodedTensor>> = out_slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().unwrap())
+        .collect();
+
+    drop(raw_map);
+    let gap = CmfStreamWriter::head_reserve_for(targets.len() + 4, 64);
+    let mut writer = CmfStreamWriter::new(&tmp, gap).map_err(|e| anyhow::anyhow!("create {}: {e}", tmp.display()))?;
+    let mut n_written = 0usize;
+    for res in encoded_results {
+        let enc = res?;
+        writer
+            .push(&enc.dst_name, enc.dtype, &enc.shape, &enc.bytes)
+            .map_err(|e| anyhow::anyhow!("write {}: {e}", enc.dst_name))?;
+        n_written += 1;
+    }
+
+    let mut cfg_val = mtp_cfg.clone();
+    if let Some(obj) = cfg_val.as_object_mut() {
+        obj.insert("dim".into(), serde_json::json!(dim));
+        obj.insert("norm_eps".into(), serde_json::json!(norm_eps));
+        obj.insert("depth".into(), serde_json::json!(depth));
+        obj.insert("profile".into(), serde_json::json!(profile_name(profile)));
+    }
+    let cfg_bytes = serde_json::to_vec(&cfg_val)?;
+    writer
+        .push("mtp.config_json", TensorDtype::U8, &[cfg_bytes.len()], &cfg_bytes)
+        .map_err(|e| anyhow::anyhow!("write mtp.config_json: {e}"))?;
+
+    let arch: ModelArch = serde_json::from_value(serde_json::json!({
+        "arch_name": ARCH_NAME,
+        "hidden_size": dim,
+        "intermediate_size": params.get("hidden_dim").and_then(|v| v.as_u64()).unwrap_or(22528),
+        "num_layers": 1,
+        "num_attention_heads": params.get("n_heads").and_then(|v| v.as_u64()).unwrap_or(32),
+        "num_kv_heads": params.get("n_kv_heads").and_then(|v| v.as_u64()).unwrap_or(1),
+        "head_dim": params.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(256),
+        "vocab_size": params.get("vocab_size").and_then(|v| v.as_u64()).unwrap_or(262144),
+        "layer_types": Vec::<String>::new(),
+        "rms_norm_eps": norm_eps,
+        "rope_theta": params.get("rope_theta").and_then(|v| v.as_f64()).unwrap_or(10000.0),
+        "tie_word_embeddings": false,
+        "max_position_embeddings": params.get("max_position_embeddings").and_then(|v| v.as_u64()).unwrap_or(131072),
+    }))?;
+    let source_shards: Vec<String> = shard_tensors.keys().cloned().collect();
+    let provenance = serde_json::json!({
+        "kind": "nemochonk_mtp_sidecar",
+        "source": repo_opt.unwrap_or_else(|| dir.display().to_string()),
+        "source_files": source_shards,
+        "nemochonk_mtp": cfg_val,
+        "converter": format!("cortiq {}", env!("CARGO_PKG_VERSION")),
+    });
+    let quant_type = match profile {
+        Profile::Q8 => QuantType::Q8_2f,
+        Profile::Q4 | Profile::Q2 | Profile::Mxfp4 => QuantType::Q4Block,
+    };
+    let header = CmfHeader {
+        format: "cmf".into(),
+        version: cortiq_core::CMF_VERSION,
+        arch,
+        quant_type,
+        provenance: Some(provenance),
+        tokenizer_config: None,
+        section_hashes: None,
+        skills: Vec::new(),
+        shard: None,
+        calibration: None,
+        routing: None,
+        genome: None,
+        lineage: Vec::new(),
+        router: None,
+        segments: Vec::new(),
+    };
+    writer.finish(&header, None, None).map_err(|e| anyhow::anyhow!("finish {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, output)?;
+    let size = std::fs::metadata(output)?.len();
+    eprintln!(
+        "{}: {n_written} mtp tensors + config, {:.2} GB ({}) in {:.1}s",
+        output.display(),
+        size as f64 / 1e9,
+        profile_name(profile),
         t0.elapsed().as_secs_f64()
     );
     Ok(output.to_path_buf())

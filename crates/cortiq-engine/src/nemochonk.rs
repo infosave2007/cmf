@@ -135,12 +135,148 @@ pub struct Cfg {
     pub router_bias_in_score_space: bool,
 }
 
+pub struct MtpHead {
+    pub file: Arc<CmfModel>,
+    pub depth: usize,
+    pub norm_e: Vec<f32>,
+    pub norm_h: Vec<f32>,
+    pub linear: QTensor,
+    pub norm: Vec<f32>,
+    pub attn_norm: Vec<f32>,
+    pub dsa: DsaLayer,
+    pub ffn_norm: Vec<f32>,
+    pub moe: MoeLayer,
+}
+
+/// Locate a NemoChonk `.mtp.cmf` sidecar: `CMF_NC_MTP` (`"0"` or empty disables; else explicit path),
+/// otherwise beside `model` as `<model>.mtp.cmf` or `<prefix>.mtp.cmf` walking `-` suffixes.
+pub fn mtp_sidecar_path(model: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("CMF_NC_MTP") {
+        let p = p.trim();
+        if p.is_empty() || p == "0" {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(p));
+    }
+    let mut tries = vec![model.with_extension("mtp.cmf")];
+    if let Some(stem) = model.file_stem().and_then(|s| s.to_str()) {
+        let mut name = stem;
+        while let Some((head, _)) = name.rsplit_once('-') {
+            tries.push(model.with_file_name(format!("{head}.mtp.cmf")));
+            name = head;
+        }
+    }
+    tries.into_iter().find(|p| p.is_file())
+}
+
+impl MtpHead {
+    pub fn load(model_path: &std::path::Path, cfg: &Cfg) -> Option<Arc<Self>> {
+        let path = mtp_sidecar_path(model_path)?;
+        let file = match CmfModel::open(&path) {
+            Ok(m) => Arc::new(m),
+            Err(e) => {
+                tracing::warn!("mistral_large5 MTP sidecar {}: open failed: {e}", path.display());
+                return None;
+            }
+        };
+        let load_inner = || -> Result<Self, CmfError> {
+            let v = file
+                .header
+                .provenance
+                .as_ref()
+                .and_then(|p| p.get("nemochonk_mtp"))
+                .cloned()
+                .or_else(|| {
+                    file.tensor_bytes("mtp.config_json")
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+                })
+                .ok_or_else(|| err(format!("{}: not a NemoChonk MTP sidecar", path.display())))?;
+            let depth = v.get("depth").and_then(|x| x.as_u64()).unwrap_or(3).max(1) as usize;
+            let sp = "mtp.0.self_attn.";
+            let has_ix = file.tensor(&format!("{sp}indexer.wq_b.weight")).is_some();
+            let indexer = if has_ix {
+                let ip = format!("{sp}indexer.");
+                Some(Indexer {
+                    wq_b: mat_load(&file, &format!("{ip}wq_b.weight"))?,
+                    wk: f32_load(&file, &format!("{ip}wk.weight"))?,
+                    weights_proj: f32_load(&file, &format!("{ip}weights_proj.weight"))?,
+                    q_in_norm_w: f32_load(&file, &format!("{ip}q_input_norm.weight"))?,
+                    q_in_norm_b: f32_load(&file, &format!("{ip}q_input_norm.bias"))?,
+                    k_norm_w: f32_load(&file, &format!("{ip}k_norm.weight"))?,
+                    k_norm_b: f32_load(&file, &format!("{ip}k_norm.bias"))?,
+                })
+            } else {
+                None
+            };
+            let dsa = DsaLayer {
+                wq: mat_load(&file, &format!("{sp}wq.weight"))?,
+                wk: mat_load(&file, &format!("{sp}wk.weight"))?,
+                wv: mat_load(&file, &format!("{sp}wv.weight"))?,
+                wo: mat_load(&file, &format!("{sp}wo.weight"))?,
+                indexer,
+                use_sparse: has_ix,
+            };
+            let mp = "mtp.0.mlp.";
+            let mut experts = Vec::with_capacity(cfg.num_experts);
+            for e in 0..cfg.num_experts {
+                experts.push([
+                    mat_load(&file, &format!("{mp}experts.{e}.w1.weight"))?,
+                    mat_load(&file, &format!("{mp}experts.{e}.w2.weight"))?,
+                ]);
+            }
+            let moe = MoeLayer {
+                shortcut_read_logit: Vec::new(),
+                shortcut_norm: Vec::new(),
+                gate: f32_load(&file, &format!("{mp}gate.weight"))?,
+                router_biases: f32_load(&file, &format!("{mp}router_biases"))?,
+                down: mat_load(&file, &format!("{mp}routed_expert_down_proj.weight"))?,
+                norm: f32_load(&file, &format!("{mp}routed_expert_norm.weight"))?,
+                up: mat_load(&file, &format!("{mp}routed_expert_up_proj.weight"))?,
+                shared: [
+                    mat_load(&file, &format!("{mp}shared_experts.w1.weight"))?,
+                    mat_load(&file, &format!("{mp}shared_experts.w2.weight"))?,
+                ],
+                experts,
+            };
+            Ok(Self {
+                file: file.clone(),
+                depth,
+                norm_e: f32_load(&file, "mtp.norm_e.weight")?,
+                norm_h: f32_load(&file, "mtp.norm_h.weight")?,
+                linear: mat_load(&file, "mtp.linear.weight")?,
+                norm: f32_load(&file, "mtp.norm.weight")?,
+                attn_norm: f32_load(&file, "mtp.0.attention_norm.weight")?,
+                dsa,
+                ffn_norm: f32_load(&file, "mtp.0.ffn_norm.weight")?,
+                moe,
+            })
+        };
+        match load_inner() {
+            Ok(h) => {
+                tracing::info!(
+                    "mistral_large5 MTP sidecar loaded: {} (depth={}, experts={})",
+                    path.display(),
+                    h.depth,
+                    h.moe.experts.len()
+                );
+                Some(Arc::new(h))
+            }
+            Err(e) => {
+                tracing::warn!("mistral_large5 MTP sidecar {} declined: {e}", path.display());
+                None
+            }
+        }
+    }
+}
+
 pub struct Globals {
     pub model: Arc<CmfModel>,
     pub embed: QTensor,
     pub lm_head: QTensor,
     pub norm: Vec<f32>,
     pub wide_readout_logit: Vec<f32>,
+    pub mtp: Option<Arc<MtpHead>>,
 }
 
 pub struct WideConn {
@@ -410,12 +546,14 @@ pub fn load(
             == "score",
     };
 
+    let mtp = MtpHead::load(&model.path, &cfg);
     let globals = Globals {
         model: model.clone(),
         embed: mat_load(model, "model.embed_tokens.weight")?,
         lm_head: mat_load(model, "lm_head.weight")?,
         norm: f32_load(model, "model.norm.weight")?,
         wide_readout_logit: f32_load(model, "model.wide_residual_readout.read_logit")?,
+        mtp,
     };
 
     let load_wr = |prefix: &str| -> Result<WideConn, CmfError> {
@@ -1490,6 +1628,56 @@ fn nc_lookup_continuation(seq: &[u32], min_len: usize, want: usize) -> Vec<u32> 
     seq[from..(from + want).min(n)].to_vec()
 }
 
+/// CPU reference for a single NemoChonk MTP step (used by parity tests).
+/// Returns `(new_h, logits)`.
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_step_cpu(
+    g: &Globals,
+    mtp: &MtpHead,
+    cfg: &Cfg,
+    dsa_state: &mut DsaState,
+    h_in: &[f32],
+    emb: &[f32],
+    pos: usize,
+    pool: Option<&Pool>,
+    want_logits: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let dim = cfg.dim;
+    let h_first = std::env::var("CMF_NC_MTP_ORDER").as_deref() == Ok("he");
+    let ne = rms_norm(emb, &mtp.norm_e, cfg.eps, NormStyle::Qwen);
+    let nh = rms_norm(h_in, &mtp.norm_h, cfg.eps, NormStyle::Qwen);
+    let mut cat = Vec::with_capacity(2 * dim);
+    if h_first {
+        cat.extend_from_slice(&nh);
+        cat.extend_from_slice(&ne);
+    } else {
+        cat.extend_from_slice(&ne);
+        cat.extend_from_slice(&nh);
+    }
+    let mut x = vec![0.0f32; dim];
+    mtp.linear.matvec(&cat, &mut x, pool);
+
+    let ax = rms_norm(&x, &mtp.attn_norm, cfg.eps, NormStyle::Qwen);
+    let ao = dsa_step(&mtp.dsa, dsa_state, &ax, pos, cfg, pool);
+    for (xv, &av) in x.iter_mut().zip(&ao) {
+        *xv += av;
+    }
+
+    let fx = rms_norm(&x, &mtp.ffn_norm, cfg.eps, NormStyle::Qwen);
+    let fo = moe_step_single(&mtp.moe, &fx, &fx, cfg, pool);
+    for (xv, &fv) in x.iter_mut().zip(&fo) {
+        *xv += fv;
+    }
+
+    let mut logits = Vec::new();
+    if want_logits {
+        let on = rms_norm(&x, &mtp.norm, cfg.eps, NormStyle::Qwen);
+        logits.resize(g.lm_head.rows(), 0.0);
+        g.lm_head.matvec(&on, &mut logits, pool);
+    }
+    (x, logits)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spec_round(
     globals: &Globals,
@@ -1511,20 +1699,55 @@ pub fn spec_round(
     {
         return None;
     }
+    let has_mtp = globals.mtp.is_some();
     let min_len = std::env::var("CMF_NC_SPEC_MIN")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .map_or(if state.spec_rest > 0 { 3 } else { 2 }, |m| m.max(1));
-    let want = std::env::var("CMF_NC_SPEC_K")
+        .map_or(
+            if has_mtp {
+                3
+            } else if state.spec_rest > 0 {
+                3
+            } else {
+                2
+            },
+            |m| m.max(1),
+        );
+    let want_lookup = std::env::var("CMF_NC_SPEC_K")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map_or(if state.spec_wide { 7 } else { 3 }, |k| k.clamp(1, 7))
         .min(budget)
         .min(7);
-    let drafts = nc_lookup_continuation(all_ids, min_len, want);
+    let t_round0 = std::time::Instant::now();
+    let mut drafts = nc_lookup_continuation(all_ids, min_len, want_lookup);
+    let mut drafted_by_mtp = false;
+    if drafts.is_empty()
+        && let Some(mtp) = &globals.mtp
+    {
+        let k_mtp = std::env::var("CMF_NC_MTP_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(mtp.depth, |k| k.clamp(1, 7))
+            .min(budget)
+            .min(7);
+        if crate::gpu::nemochonk_mtp_draft(
+            globals,
+            cfg,
+            state.sequence_id,
+            all_ids[next_pos],
+            next_pos,
+            k_mtp,
+            &mut drafts,
+        ) && !drafts.is_empty()
+        {
+            drafted_by_mtp = true;
+        }
+    }
     if drafts.is_empty() {
         return None;
     }
+    let t_draft_ms = t_round0.elapsed().as_secs_f64() * 1e3;
     let k = drafts.len();
     let mut ids = Vec::with_capacity(k + 1);
     ids.push(all_ids[next_pos]);
@@ -1533,7 +1756,7 @@ pub fn spec_round(
     let greedy_only = pick.is_none();
     let mut dev_ids = Vec::new();
     let mut all_logits = Vec::new();
-    let t0 = std::time::Instant::now();
+    let t_ver0 = std::time::Instant::now();
     if !crate::gpu::nemochonk_spec_verify(
         globals,
         layers,
@@ -1569,26 +1792,44 @@ pub fn spec_round(
         tracing::error!("mistral_large5 spec_restore failed at keep={}", a + 1);
         return None;
     }
+    if has_mtp
+        && !crate::gpu::nemochonk_mtp_commit(
+            globals,
+            cfg,
+            state.sequence_id,
+            next_pos,
+            &ids,
+            a,
+            drafted_by_mtp,
+            media,
+        )
+    {
+        tracing::error!("mistral_large5 mtp_commit failed at pos={next_pos} a={a}");
+        return None;
+    }
     state.pos = next_pos + a + 1;
     state.tokens.push(all_ids[next_pos]);
     state.tokens.extend_from_slice(&accepted);
 
-    state.spec_wide = a == k && k >= 3;
-    state.spec_gain = 0.8 * state.spec_gain + 0.2 * (a as f32);
-    if a == 0 && state.spec_gain < 0.35 {
-        state.spec_rest = 8;
-    } else if a >= 2 {
-        state.spec_rest = 0;
-    } else {
-        state.spec_rest = state.spec_rest.saturating_sub(1);
+    if !drafted_by_mtp {
+        state.spec_wide = a == k && k >= 3;
+        state.spec_gain = 0.8 * state.spec_gain + 0.2 * (a as f32);
+        if a == 0 && state.spec_gain < 0.35 {
+            state.spec_rest = 8;
+        } else if a >= 2 {
+            state.spec_rest = 0;
+        } else {
+            state.spec_rest = state.spec_rest.saturating_sub(1);
+        }
     }
 
     if std::env::var("CMF_NC_SPEC_PROF").as_deref() == Ok("1") {
-        let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let tot_ms = t_round0.elapsed().as_secs_f64() * 1e3;
+        let ver_ms = t_ver0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "[nc-spec] pos={next_pos} k={k} accepted={a} ({:.1} ms, eff={:.1} tok/s)",
-            dt_ms,
-            1e3 * (a + 1) as f64 / dt_ms.max(1e-3)
+            "[nc-spec] src={} pos={next_pos} k={k} accepted={a} (draft={t_draft_ms:.1} ms, ver={ver_ms:.1} ms, tot={tot_ms:.1} ms, eff={:.1} tok/s)",
+            if drafted_by_mtp { "mtp" } else { "lookup" },
+            1e3 * (a + 1) as f64 / tot_ms.max(1e-3)
         );
     }
 

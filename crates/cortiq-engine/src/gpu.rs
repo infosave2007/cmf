@@ -3351,6 +3351,43 @@ pub fn nemochonk_spec_restore(cfg: &crate::nemochonk::Cfg, id: u64, keep: usize)
     false
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_draft(
+    g: &crate::nemochonk::Globals,
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    anchor_tok: u32,
+    next_pos: usize,
+    k: usize,
+    out_drafts: &mut Vec<u32>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_mtp_draft(g, cfg, id, anchor_tok, next_pos, k, out_drafts);
+    }
+    let _ = (g, cfg, id, anchor_tok, next_pos, k, out_drafts);
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn nemochonk_mtp_commit(
+    g: &crate::nemochonk::Globals,
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    pos0: usize,
+    ids: &[u32],
+    a: usize,
+    drafted_by_mtp: bool,
+    media: Option<&crate::nemochonk_vision::Media>,
+) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_mtp_commit(g, cfg, id, pos0, ids, a, drafted_by_mtp, media);
+    }
+    let _ = (g, cfg, id, pos0, ids, a, drafted_by_mtp, media);
+    false
+}
+
 pub fn nemochonk_reset(id: u64) {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {

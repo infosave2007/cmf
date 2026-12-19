@@ -31,6 +31,16 @@ pub(crate) fn spec_on() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_NC_SPEC").as_deref() != Ok("0"))
 }
 
+fn mtp_h_post() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("CMF_NC_MTP_H").as_deref(), Ok("pre")))
+}
+
+fn mtp_h_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_MTP_ORDER").as_deref() == Ok("he"))
+}
+
 fn bmax() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -355,7 +365,11 @@ struct Fx {
     wide_init: cs::CUfunction,
     wide_read_norm: cs::CUfunction,
     wide_read_norm2: cs::CUfunction,
+    wide_read_all: cs::CUfunction,
     wide_readout_norm: cs::CUfunction,
+    mtp_cat_norm: cs::CUfunction,
+    rmsnorm_planes: cs::CUfunction,
+    add_rmsnorm_planes: cs::CUfunction,
     wide_write: cs::CUfunction,
     wide_write_read_norm: cs::CUfunction,
     to_planes: cs::CUfunction,
@@ -636,6 +650,7 @@ struct CpuOverflowScratch {
     picks_cpu: Vec<(usize, f32)>,
     homes_snap: Vec<ExpHome>,
     active_buf: Vec<(usize, usize, usize)>,
+    prefault_exps: Vec<usize>,
 }
 
 struct RemoteLayerTab {
@@ -654,6 +669,8 @@ struct RemoteNc {
     arena: Buf,
     stage: Option<Buf>,
     layers: Vec<Option<RemoteLayerTab>>,
+    mtp: Option<RemoteLayerTab>,
+    mtp_arena: Option<Buf>,
     pidx: Buf,
     w1_act: Buf,
     w2_act: Buf,
@@ -684,6 +701,10 @@ impl Drop for RemoteNc {
         let _ = self.c.sync();
         self.c.resident.fetch_sub(self.arena.bytes as u64, Ordering::Relaxed);
         self.layers.clear();
+        self.mtp = None;
+        if let Some(a) = self.mtp_arena.take() {
+            self.c.resident.fetch_sub(a.bytes as u64, Ordering::Relaxed);
+        }
         self.stage = None;
         self.tp_wd = None;
         self.tp_x16 = None;
@@ -741,6 +762,32 @@ impl Drop for AsyncPromoter {
     }
 }
 
+const MTP_LAZY_CAP: usize = 256;
+
+struct MtpD {
+    depth: usize,
+    norm_e: Buf,
+    norm_h: Buf,
+    linear: MmaSet,
+    _linear_mat: Arc<DevMat>,
+    norm: Buf,
+    attn_norm: Buf,
+    dsa: DsaD,
+    ffn_norm: Buf,
+    moe: MoeD,
+    _exp_arena: Option<Buf>,
+    h_last: Buf,
+    h_cur: Buf,
+    h_batch: Buf,
+    cat_p: [Buf; 2],
+    fin_raw: Buf,
+    emb_mtp: Buf,
+    lazy_h: Buf,
+    lazy_e: Buf,
+    lazy_pos0: usize,
+    lazy_len: usize,
+}
+
 struct Dev {
     promoter: Option<AsyncPromoter>,
     model: Arc<CmfModel>,
@@ -748,6 +795,7 @@ struct Dev {
     fx: Fx,
     hfx: Arc<HFuncs>,
     layers: Vec<LayerD>,
+    mtp: Option<MtpD>,
     remotes: Vec<RemoteNc>,
     cache_arena: Option<Buf>,
     cache_stage: Option<Buf>,
@@ -1206,6 +1254,46 @@ fn plan_placement(
         let _ = c.current();
     }
 
+    // Reserve VRAM for native depth-3 MTP sidecar across all cards (100% resident, 0 CPU misses).
+    // Only reserve/allocate when speculative decoding is enabled (`CMF_NC_SPEC != 0`).
+    let mtp_cfg = g.mtp.as_ref().filter(|_| spec_on());
+    let (mtp_primary_reserve, mtp_peer_reserve) = if let Some(mtp) = mtp_cfg {
+        let nc = 1 + peer_ctxs.len();
+        let mqa_kv_dim = cfg.mqa_kv_heads * cfg.mqa_hd;
+        let mtp_kv = 2 * cap * mqa_kv_dim * 2
+            + if mtp.dsa.indexer.is_some() { cap * cfg.ix_hd * 2 } else { 0 };
+        let mut mtp_dense = dev_bytes(&mtp.linear)
+            + dev_bytes(&mtp.dsa.wq)
+            + dev_bytes(&mtp.dsa.wk)
+            + dev_bytes(&mtp.dsa.wv)
+            + dev_bytes(&mtp.dsa.wo)
+            + mtp.dsa.indexer.as_ref().map_or(0, |ix| dev_bytes(&ix.wq_b))
+            + dev_bytes(&mtp.moe.down)
+            + dev_bytes(&mtp.moe.up)
+            + dev_bytes(&mtp.moe.shared[0])
+            + dev_bytes(&mtp.moe.shared[1])
+            + (rows * cfg.dim * 12)
+            + (2 * MTP_LAZY_CAP * cfg.dim * 4)
+            + NMAX * 2 * cfg.dim * 4
+            + (64 << 20);
+        let mut mtp_exp_card = vec![0usize; nc];
+        for (e, [w1, w2]) in mtp.moe.experts.iter().enumerate() {
+            mtp_exp_card[e % nc] += dev_bytes(w1) + dev_bytes(w2) + 512;
+        }
+        mtp_dense += mtp_kv + mtp_exp_card[0];
+        let mut peer_res = vec![0usize; peer_ctxs.len()];
+        for (pi, slot) in peer_res.iter_mut().enumerate() {
+            *slot = mtp_exp_card[pi + 1] + (8 << 20);
+        }
+        (mtp_dense, peer_res)
+    } else {
+        (0, vec![0usize; peer_ctxs.len()])
+    };
+    let room = room.saturating_sub(mtp_primary_reserve);
+    for (p, &mr) in peer_ctxs.iter_mut().zip(&mtp_peer_reserve) {
+        p.1 = p.1.saturating_sub(mr);
+    }
+
     if dense + all_exp <= room && peer_ctxs.is_empty() {
         let exp_home = layers
             .iter()
@@ -1639,7 +1727,11 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         wide_init: func(module, "nc_wide_init")?,
         wide_read_norm: func(module, "nc_wide_read_norm")?,
         wide_read_norm2: func(module, "nc_wide_read_norm2")?,
+        wide_read_all: func(module, "nc_wide_read_all")?,
         wide_readout_norm: func(module, "nc_wide_readout_norm")?,
+        mtp_cat_norm: func(module, "nc_mtp_cat_norm")?,
+        rmsnorm_planes: func(module, "nc_rmsnorm_planes")?,
+        add_rmsnorm_planes: func(module, "nc_add_rmsnorm_planes")?,
         wide_write: func(module, "nc_wide_write")?,
         wide_write_read_norm: func(module, "nc_wide_write_read_norm")?,
         to_planes: func(module, "nc_to_planes")?,
@@ -1866,6 +1958,8 @@ impl RemoteNc {
             arena,
             stage,
             layers: peer_layers,
+            mtp: None,
+            mtp_arena: None,
             pidx,
             w1_act,
             w2_act,
@@ -1919,7 +2013,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let _arena_end = ArenaEnd;
     let placement = plan_placement(c, st, g, layers, cfg, rows, cap, big_on)?;
 
-    let remotes: Vec<RemoteNc> = if placement.peers.is_empty() {
+    let mut remotes: Vec<RemoteNc> = if placement.peers.is_empty() {
         Vec::new()
     } else {
         std::thread::scope(|sc| {
@@ -2483,6 +2577,286 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         None
     };
 
+    // Build optional 4-GPU VRAM-resident native depth-3 MTP drafter (`has_cpu_dec = false`).
+    let mtp_d = if let Some(mtp) = g.mtp.as_ref().filter(|_| spec_on()) {
+        ARENA.with(|x| x.set((0, 0, 0)));
+        ARENA_HOST.with(|x| x.set((0, 0, 0)));
+        ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+        EXPERT_MAT.with(|x| x.set(false));
+
+        let n_cards = 1 + remotes.len();
+        let h_last = zeroed(dim * 4, c.stream)?;
+        let h_cur = zeroed(rows * dim * 4, c.stream)?;
+        let h_batch = zeroed(NMAX * dim * 4, c.stream)?;
+        let cat_p = [h2(NMAX * 2 * dim)?, h2(NMAX * 2 * dim)?];
+        let fin_raw = zeroed(rows * dim * 4, c.stream)?;
+        let emb_mtp = zeroed(rows * dim * 4, c.stream)?;
+        let lazy_h = zeroed(MTP_LAZY_CAP * dim * 4, c.stream)?;
+        let lazy_e = zeroed(MTP_LAZY_CAP * dim * 4, c.stream)?;
+
+        let lin_mat = mat(c, st, &mtp.linear)?;
+        drop_mmap_pages(&mtp.file, &mtp.linear);
+        let linear = mmaset(&[(&lin_mat, h_cur.ptr, 0, dim, dim)])?;
+
+        let dsa_qkv = Tp4Set::build(
+            c,
+            st,
+            &hfx,
+            &[],
+            &mtp.file,
+            &[
+                (&mtp.dsa.wq, mq_f.ptr, mqa_q_dim),
+                (&mtp.dsa.wk, mk_f.ptr, mqa_kv_dim),
+                (&mtp.dsa.wv, mv_f.ptr, mqa_kv_dim),
+            ],
+            false,
+            false,
+            None,
+        )?;
+        let dsa_wo = Tp4Set::build(
+            c,
+            st,
+            &hfx,
+            &[],
+            &mtp.file,
+            &[(&mtp.dsa.wo, mix_out.ptr, dim)],
+            false,
+            false,
+            None,
+        )?;
+        let dsa_ix = match &mtp.dsa.indexer {
+            Some(ix) => {
+                let wqb = mat(c, st, &ix.wq_b)?;
+                drop_mmap_pages(&mtp.file, &ix.wq_b);
+                let wqb_set = mmaset(&[(&wqb, iq_f.ptr, 0, ix_q_dim, ix_q_dim)])?;
+                let ik_cache = Buf::new(cap * cfg.ix_hd * 2 + 64)?;
+                c.kv_bytes.fetch_add(ik_cache.bytes as u64, Ordering::Relaxed);
+                Some(IndexerD {
+                    wq_b: wqb_set,
+                    wq_b_mat: wqb,
+                    wk: f32b(&ix.wk)?,
+                    weights_proj: f32b(&ix.weights_proj)?,
+                    q_in_norm_w: f32b(&ix.q_in_norm_w)?,
+                    q_in_norm_b: f32b(&ix.q_in_norm_b)?,
+                    k_norm_w: f32b(&ix.k_norm_w)?,
+                    k_norm_b: f32b(&ix.k_norm_b)?,
+                    ik_cache,
+                })
+            }
+            None => None,
+        };
+        let mtp_k_cache = Buf::new(cap * mqa_kv_dim * 2 + 64)?;
+        let mtp_v_cache = Buf::new(cap * mqa_kv_dim * 2 + 64)?;
+        c.kv_bytes
+            .fetch_add((mtp_k_cache.bytes + mtp_v_cache.bytes) as u64, Ordering::Relaxed);
+        let dsa = DsaD {
+            qkv: dsa_qkv,
+            wo: dsa_wo,
+            indexer: dsa_ix,
+            use_sparse: mtp.dsa.use_sparse,
+            k_cache: mtp_k_cache,
+            v_cache: mtp_v_cache,
+        };
+
+        let md = mat(c, st, &mtp.moe.down)?;
+        let mu = mat(c, st, &mtp.moe.up)?;
+        let ms0 = mat(c, st, &mtp.moe.shared[0])?;
+        let ms1 = mat(c, st, &mtp.moe.shared[1])?;
+        for t in [&mtp.moe.down, &mtp.moe.up, &mtp.moe.shared[0], &mtp.moe.shared[1]] {
+            drop_mmap_pages(&mtp.file, t);
+        }
+        let down = mmaset(&[(&md, lat_f.ptr, 0, lat_dim, lat_dim)])?;
+        let up = mmaset(&[(&mu, ffn_out.ptr, 0, dim, dim)])?;
+        let shared0 = mmaset_kind_lim(
+            &[(&ms0, sh_p[0].ptr, sh_p[1].ptr, exp_dim, exp_dim)],
+            6 | 0x8000,
+            cfg.clamp_scale,
+        )?;
+        let shared1 = mmaset(&[(&ms1, sh_out.ptr, 0, dim, dim)])?;
+
+        let one_kd = |tab: &[HyJob]| {
+            let active: Vec<&HyJob> = tab.iter().filter(|j| j.rows > 0).collect();
+            let d = active.first().and_then(|j| kd_of(j.kind & 0xFF))?;
+            active
+                .iter()
+                .all(|j| kd_of(j.kind & 0xFF) == Some(d))
+                .then_some(d)
+        };
+
+        // Primary card experts (`e % n_cards == 0`).
+        let mut c0_bytes = 0usize;
+        for (e, [w1, w2]) in mtp.moe.experts.iter().enumerate() {
+            if e % n_cards == 0 {
+                c0_bytes += dev_bytes(w1) + dev_bytes(w2) + 512;
+            }
+        }
+        let mtp_exp_arena = if c0_bytes > 0 {
+            let ab = Buf::direct(c0_bytes.max(4096))?;
+            ARENA.with(|x| x.set((ab.ptr, ab.bytes, 0)));
+            Some(ab)
+        } else {
+            None
+        };
+        let mut w1_jobs = Vec::with_capacity(mtp.moe.experts.len());
+        let mut w2_jobs = Vec::with_capacity(mtp.moe.experts.len());
+        let mut exp_mats = Vec::new();
+        let mut homes = Vec::with_capacity(mtp.moe.experts.len());
+        for (e, [ew1, ew2]) in mtp.moe.experts.iter().enumerate() {
+            let card = e % n_cards;
+            if card == 0 {
+                let m1 = mat(c, st, ew1)?;
+                let m2 = mat(c, st, ew2)?;
+                drop_mmap_pages(&mtp.file, ew1);
+                drop_mmap_pages(&mtp.file, ew2);
+                w1_jobs.push(job(&m1, exp_dim));
+                w2_jobs.push(job(&m2, lat_dim));
+                exp_mats.push(m1);
+                exp_mats.push(m2);
+                homes.push(ExpHome::PrimaryVram);
+            } else {
+                w1_jobs.push(job_zero());
+                w2_jobs.push(job_zero());
+                homes.push(ExpHome::Peer(card - 1));
+            }
+        }
+        ARENA.with(|x| x.set((0, 0, 0)));
+
+        // Peer card experts (`e % n_cards == pi + 1`), built in parallel across peers.
+        std::thread::scope(|sc| -> Res<()> {
+            let mut handles = Vec::with_capacity(remotes.len());
+            for (pi, rm) in remotes.iter_mut().enumerate() {
+                let target_card = pi + 1;
+                let mtp_ref = mtp;
+                let cfg_ref = cfg;
+                handles.push(sc.spawn(move || -> Res<()> {
+                    let _on = super::super::CardGuard::enter(rm.c);
+                    let mut p_bytes = 0usize;
+                    for (e, [w1, w2]) in mtp_ref.moe.experts.iter().enumerate() {
+                        if e % n_cards == target_card {
+                            p_bytes += dev_bytes(w1) + dev_bytes(w2) + 512;
+                        }
+                    }
+                    if p_bytes == 0 {
+                        return Ok(());
+                    }
+                    let arena = Buf::direct(p_bytes.max(4096))?;
+                    rm.c.resident.fetch_add(arena.bytes as u64, Ordering::Relaxed);
+                    struct PAEnd;
+                    impl Drop for PAEnd {
+                        fn drop(&mut self) {
+                            ARENA.with(|x| x.set((0, 0, 0)));
+                            ARENA_HOST.with(|x| x.set((0, 0, 0)));
+                            ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+                            EXPERT_MAT.with(|x| x.set(false));
+                        }
+                    }
+                    let _end = PAEnd;
+                    ARENA.with(|x| x.set((arena.ptr, arena.bytes, 0)));
+                    ARENA_HOST.with(|x| x.set((0, 0, 0)));
+                    ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+                    EXPERT_MAT.with(|x| x.set(false));
+
+                    let mut pw1 = vec![job_zero(); mtp_ref.moe.experts.len()];
+                    let mut pw2 = vec![job_zero(); mtp_ref.moe.experts.len()];
+                    let mut pmats = Vec::new();
+                    let mut r_st = rm.c.st.lock().unwrap();
+                    for (e, [ew1, ew2]) in mtp_ref.moe.experts.iter().enumerate() {
+                        if e % n_cards != target_card {
+                            continue;
+                        }
+                        let m1 = mat(rm.c, &mut r_st, ew1)?;
+                        let m2 = mat(rm.c, &mut r_st, ew2)?;
+                        drop_mmap_pages(&mtp_ref.file, ew1);
+                        drop_mmap_pages(&mtp_ref.file, ew2);
+                        pw1[e] = job(&m1, cfg_ref.exp_hidden_dim);
+                        pw2[e] = job(&m2, cfg_ref.latent_dim);
+                        pmats.push(m1);
+                        pmats.push(m2);
+                    }
+                    drop(r_st);
+                    let kd = (one_kd(&pw1), one_kd(&pw2));
+                    rm.mtp = Some(RemoteLayerTab {
+                        w1_tab: buf_direct_slice(&pw1)?,
+                        w2_tab: buf_direct_slice(&pw2)?,
+                        kd,
+                        has_exps: true,
+                        slot_bases: Vec::new(),
+                        _mats: pmats,
+                    });
+                    rm.mtp_arena = Some(arena);
+                    rm.c.sync()?;
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().map_err(|_| "mtp peer builder panicked".to_string())??;
+            }
+            Ok(())
+        })?;
+        c.current()?;
+
+        let kd = (one_kd(&w1_jobs), one_kd(&w2_jobs));
+        let w1_tab = Buf::from_slice(&w1_jobs)?;
+        let w2_tab = Buf::from_slice(&w2_jobs)?;
+        let w1_tab_dev = Buf::from_slice(&w1_jobs)?;
+        let w2_tab_dev = Buf::from_slice(&w2_jobs)?;
+        let moe = MoeD {
+            shortcut_read: zeroed(16, c.stream)?,
+            shortcut_norm: zeroed(16, c.stream)?,
+            gate: f32b(&mtp.moe.gate)?,
+            bias: f32b(&mtp.moe.router_biases)?,
+            norm: f32b(&mtp.moe.norm)?,
+            down,
+            up,
+            shared0,
+            shared1,
+            mats: [md, mu, ms0, ms1],
+            w1_tab,
+            w2_tab,
+            w1_tab_dev,
+            w2_tab_dev,
+            kd,
+            kd_dev: kd,
+            homes,
+            cache: None,
+            has_host_arena: false,
+            has_cpu_pool: false,
+            has_cpu_big: false,
+            has_cpu_dec: false,
+            _exp_mats: exp_mats,
+        };
+        tracing::info!(
+            "mistral_large5 MTP on CUDA: depth={}, {} experts resident across {n_cards} card(s) (0 CPU overflow)",
+            mtp.depth,
+            mtp.moe.experts.len()
+        );
+        Some(MtpD {
+            depth: mtp.depth,
+            norm_e: f32b(&mtp.norm_e)?,
+            norm_h: f32b(&mtp.norm_h)?,
+            linear,
+            _linear_mat: lin_mat,
+            norm: f32b(&mtp.norm)?,
+            attn_norm: f32b(&mtp.attn_norm)?,
+            dsa,
+            ffn_norm: f32b(&mtp.ffn_norm)?,
+            moe,
+            _exp_arena: mtp_exp_arena,
+            h_last,
+            h_cur,
+            h_batch,
+            cat_p,
+            fin_raw,
+            emb_mtp,
+            lazy_h,
+            lazy_e,
+            lazy_pos0: 0,
+            lazy_len: 0,
+        })
+    } else {
+        None
+    };
+
     Ok(Dev {
         promoter,
         model: g.model.clone(),
@@ -2490,6 +2864,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         fx,
         hfx,
         layers: layer_ds,
+        mtp: mtp_d,
         remotes,
         cache_arena,
         cache_stage,
@@ -2516,6 +2891,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             picks_cpu: Vec::new(),
             homes_snap: Vec::new(),
             active_buf: Vec::new(),
+            prefault_exps: Vec::new(),
         }),
         cpu_stage,
         emb,
@@ -2593,6 +2969,10 @@ impl Dev {
                     cu::memset_d8_async(g.s.ptr, 0, g.s.bytes, c.stream).map_err(derr)?;
                 }
             }
+        }
+        if let Some(m) = &mut self.mtp {
+            m.lazy_pos0 = 0;
+            m.lazy_len = 0;
         }
         Ok(())
     }
@@ -3672,9 +4052,11 @@ fn eval_cpu_overflow_moe(
             }
         }
         if file.is_some() && prefault_on(n <= NMAX) && !active.is_empty() {
-            let exps: Vec<usize> = active.iter().map(|&(e, _, _)| e).collect();
-            prefault_cold_experts(model, file, m_cpu, &exps);
+            scr.prefault_exps.clear();
+            scr.prefault_exps.extend(active.iter().map(|&(e, _, _)| e));
+            prefault_cold_experts(model, file, m_cpu, &scr.prefault_exps);
         }
+        let exact = cpu_exact_decode();
         if active.len() >= 4 {
             #[derive(Clone, Copy)]
             struct MutPtr(*mut f32);
@@ -3706,6 +4088,53 @@ fn eval_cpu_overflow_moe(
                             let (e, row_off, b) = active_ref[i];
                             let list = &by_exp[e];
                             let [w1, w2] = &m_cpu.experts[e];
+                            let inter = w1.rows();
+                            if h_e.len() < b * inter {
+                                h_e.resize(b * inter, 0.0);
+                            }
+                            let out_slice = unsafe {
+                                std::slice::from_raw_parts_mut(y_dst.0.add(row_off * lat_dim), b * lat_dim)
+                            };
+                            if b == 1
+                                && let (
+                                    Some(idx1),
+                                    Some(dt1 @ (cortiq_core::TensorDtype::Q4TiledP | cortiq_core::TensorDtype::Q2TiledP)),
+                                    Some(idx2),
+                                    Some(dt2 @ (cortiq_core::TensorDtype::Q4TiledP | cortiq_core::TensorDtype::Q2TiledP)),
+                                ) = (w1.model_idx(), w1.model_dtype(), w2.model_idx(), w2.model_dtype())
+                                && (!exact
+                                    || (dt1 == cortiq_core::TensorDtype::Q4TiledP
+                                        && dt2 == cortiq_core::TensorDtype::Q4TiledP))
+                            {
+                                let t = list[0].0;
+                                let x_row = &lat[t * lat_dim..(t + 1) * lat_dim];
+                                if crate::qtensor::tiledp_rows_host(
+                                    dt1,
+                                    model.entry_bytes(&model.tensors[idx1]),
+                                    x_row,
+                                    inter,
+                                    lat_dim,
+                                    &mut h_e[..inter],
+                                    None,
+                                    exact,
+                                ) {
+                                    for v in &mut h_e[..inter] {
+                                        *v = clamped_relu2(*v, cfg.clamp_scale);
+                                    }
+                                    if crate::qtensor::tiledp_rows_host(
+                                        dt2,
+                                        model.entry_bytes(&model.tensors[idx2]),
+                                        &h_e[..inter],
+                                        lat_dim,
+                                        inter,
+                                        out_slice,
+                                        None,
+                                        exact,
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                            }
                             if x_e.len() < b * lat_dim {
                                 x_e.resize(b * lat_dim, 0.0);
                             }
@@ -3713,17 +4142,10 @@ fn eval_cpu_overflow_moe(
                                 x_e[j * lat_dim..(j + 1) * lat_dim]
                                     .copy_from_slice(&lat[t * lat_dim..(t + 1) * lat_dim]);
                             }
-                            let inter = w1.rows();
-                            if h_e.len() < b * inter {
-                                h_e.resize(b * inter, 0.0);
-                            }
                             eval_host_matmat(model, w1, &x_e[..b * lat_dim], b, &mut h_e[..b * inter], None);
                             for v in &mut h_e[..b * inter] {
                                 *v = clamped_relu2(*v, cfg.clamp_scale);
                             }
-                            let out_slice = unsafe {
-                                std::slice::from_raw_parts_mut(y_dst.0.add(row_off * lat_dim), b * lat_dim)
-                            };
                             eval_host_matmat(model, w2, &h_e[..b * inter], b, out_slice, None);
                         }
                     });
@@ -5400,7 +5822,16 @@ unsafe fn finish_moe_cpu_and_combine_decode(
                 batch_picks[..nk_copy].copy_from_slice(&scr.pidx[..nk_copy]);
                 batch_picks_len = nk_copy;
             }
-            true
+            let is_cpu = |h: ExpHome| -> bool {
+                if ov.gpu_runs_host {
+                    h == ExpHome::CpuPool
+                } else {
+                    matches!(h, ExpHome::HostArena | ExpHome::CpuPool)
+                }
+            };
+            scr.pidx[..n * top_k]
+                .iter()
+                .any(|&p| (p as usize) < homes_ref.len() && is_cpu(homes_ref[p as usize]))
         };
         if n == 1 && prof() && dec_picks_len > 0 {
             record_router_skew(li, &dec_picks[..dec_picks_len], homes_ref);
@@ -6511,6 +6942,11 @@ unsafe fn run_step(
     if want_logits {
         unsafe {
             let (out_n, row0) = if all_logits { (n, 0i32) } else { (1, (n - 1) as i32) };
+            let out_raw = d
+                .mtp
+                .as_ref()
+                .filter(|_| !mtp_h_post())
+                .map_or(nul, |m| m.fin_raw.ptr);
             c.launch(
                 f.wide_readout_norm,
                 (out_n as u32, 1),
@@ -6522,6 +6958,7 @@ unsafe fn run_step(
                     d.norm.ptr,
                     eps,
                     d.fin.ptr,
+                    out_raw,
                     d.fin_p[0].ptr,
                     d.fin_p[1].ptr,
                     nul,
@@ -6530,6 +6967,12 @@ unsafe fn run_step(
                     nr_i
                 ),
             )?;
+            if mtp_h_post()
+                && let Some(m) = &d.mtp
+            {
+                cu::memcpy_dtod_async(m.fin_raw.ptr, d.fin.ptr, out_n * dim * 4, c.stream)
+                    .map_err(derr)?;
+            }
             let f_pl = Planes {
                 p0: d.fin_p[0].ptr,
                 p1: d.fin_p[1].ptr,
@@ -6539,6 +6982,653 @@ unsafe fn run_step(
             d.head.run(c, hfx, &d.remotes, d.ev_tp, &f_pl, dim, out_n)?;
         }
         st(c, 9, is_big, &mut tp)?;
+    }
+    Ok(())
+}
+
+/// Run one native NemoChonk MTP step (`n <= NMAX`) at KV position `mtp_pos` with
+/// inputs `h_in_ptr[n, dim]` and `emb_ptr[n, dim]`. Updates `mtp.h_cur[0..n]` in place.
+/// All MTP experts reside permanently in VRAM across 1..N cards (zero CPU overflow).
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_mtp_step(
+    c: &Ctx,
+    d: &Dev,
+    mtp: &MtpD,
+    cfg: &Cfg,
+    mtp_pos: usize,
+    n: usize,
+    h_in_ptr: u64,
+    emb_ptr: u64,
+    want_logits: bool,
+) -> Res<()> {
+    debug_assert!(n >= 1 && n <= NMAX);
+    let f = &d.fx;
+    let hfx = &d.hfx;
+    let dim = cfg.dim;
+    let eps = cfg.eps as f32;
+    let ix_eps = cfg.ix_eps as f32;
+    let mqa_q_dim = cfg.mqa_heads * cfg.mqa_hd;
+    let mqa_kv_dim = cfg.mqa_kv_heads * cfg.mqa_hd;
+    let e_cnt = cfg.num_experts;
+    let top_k = cfg.top_k;
+    let lat_dim = cfg.latent_dim;
+    let exp_dim = cfg.exp_hidden_dim;
+    let nk = n * top_k;
+    let (n_i, dim_i, cap_i) = (n as i32, dim as i32, d.cap as i32);
+    let (e_i, k_i, lat_i, exp_i) = (e_cnt as i32, top_k as i32, lat_dim as i32, exp_dim as i32);
+    let bpj_w1 = exp_dim.div_ceil(16) as i32;
+    let bpj_w2 = lat_dim.div_ceil(16) as i32;
+    let bias_in_score = cfg.router_bias_in_score_space as i32;
+    let h_first_i = mtp_h_first() as i32;
+    let (one_f, one_i, nul) = (1.0f32, 1i32, 0u64);
+    let cr_host = [mtp_pos as i32, n as i32];
+    let dsa_grid = mtp_pos + n;
+
+    unsafe {
+        cu::memcpy_htod_async(d.cr.ptr, &cr_host, c.stream).map_err(derr)?;
+        // 1. Concat + dual RMSNorm -> mtp.linear -> mtp.h_cur
+        c.launch(
+            f.mtp_cat_norm,
+            (n as u32, 2),
+            1024,
+            0,
+            kargs!(
+                emb_ptr,
+                h_in_ptr,
+                mtp.norm_e.ptr,
+                mtp.norm_h.ptr,
+                eps,
+                mtp.cat_p[0].ptr,
+                mtp.cat_p[1].ptr,
+                nul,
+                n_i,
+                dim_i,
+                h_first_i
+            ),
+        )?;
+        let cat_pl = Planes {
+            p0: mtp.cat_p[0].ptr,
+            p1: mtp.cat_p[1].ptr,
+            p2: mtp.cat_p[1].ptr,
+            stride: 2 * dim,
+        };
+        mtp.linear.run(c, hfx, &cat_pl, 2 * dim, n)?;
+
+        // 2. Attention RMSNorm -> DSA MQA
+        c.launch(
+            f.rmsnorm_planes,
+            (n as u32, 1),
+            1024,
+            0,
+            kargs!(
+                mtp.h_cur.ptr,
+                mtp.attn_norm.ptr,
+                eps,
+                d.x.ptr,
+                d.xp[0].ptr,
+                d.xp[1].ptr,
+                nul,
+                n_i,
+                dim_i
+            ),
+        )?;
+        let x_pl = Planes { p0: d.xp[0].ptr, p1: d.xp[1].ptr, p2: d.xp[1].ptr, stride: dim };
+        let ds = &mtp.dsa;
+        ds.qkv.run(c, hfx, &[], d.ev_tp, &x_pl, dim, n)?;
+
+        let run_sparse = ds.use_sparse && ds.indexer.is_some() && dsa_grid > cfg.ix_topk;
+        let (ix_hd_i, has_ix_i, ik_ptr, ik_cache_ptr) = match &ds.indexer {
+            Some(ix) => {
+                if run_sparse {
+                    c.launch(
+                        f.layernorm,
+                        (n as u32, 1),
+                        256,
+                        0,
+                        kargs!(
+                            d.x.ptr,
+                            ix.q_in_norm_w.ptr,
+                            ix.q_in_norm_b.ptr,
+                            ix_eps,
+                            d.q_in_f.ptr,
+                            d.q_in_p[0].ptr,
+                            d.q_in_p[1].ptr,
+                            nul,
+                            n_i,
+                            dim_i
+                        ),
+                    )?;
+                    let q_pl = Planes { p0: d.q_in_p[0].ptr, p1: d.q_in_p[1].ptr, p2: d.q_in_p[1].ptr, stride: dim };
+                    ix.wq_b.run(c, hfx, &q_pl, dim, n)?;
+                }
+                let id_i = cfg.ix_hd as i32;
+                c.launch(
+                    f.fmv,
+                    (cfg.ix_hd.div_ceil(8) as u32, n as u32),
+                    256,
+                    0,
+                    kargs!(ix.wk.ptr, id_i, dim_i, d.x.ptr, d.ik_f.ptr, one_f, n_i),
+                )?;
+                c.launch(
+                    f.layernorm,
+                    (n as u32, 1),
+                    256,
+                    0,
+                    kargs!(
+                        d.ik_f.ptr,
+                        ix.k_norm_w.ptr,
+                        ix.k_norm_b.ptr,
+                        ix_eps,
+                        d.ik_n_f.ptr,
+                        nul,
+                        nul,
+                        nul,
+                        n_i,
+                        id_i
+                    ),
+                )?;
+                (id_i, 1i32, d.ik_n_f.ptr, ix.ik_cache.ptr)
+            }
+            None => (0i32, 0i32, nul, nul),
+        };
+        let kv_tot = ((n * mqa_kv_dim).max(n * cfg.ix_hd)) as u64;
+        let kvs_i = mqa_kv_dim as i32;
+        c.launch(
+            f.dsa_kv_put,
+            (kv_tot.div_ceil(256) as u32, 1),
+            256,
+            0,
+            kargs!(
+                d.mk_f.ptr,
+                d.mv_f.ptr,
+                ik_ptr,
+                ds.k_cache.ptr,
+                ds.v_cache.ptr,
+                ik_cache_ptr,
+                d.cr.ptr,
+                n_i,
+                kvs_i,
+                ix_hd_i,
+                has_ix_i
+            ),
+        )?;
+        if let Some(ix) = &ds.indexer
+            && run_sparse
+        {
+            let w_scale = ((cfg.ix_nh * cfg.ix_hd) as f32).sqrt().recip();
+            let ih_i = cfg.ix_nh as i32;
+            c.launch(
+                f.fmv,
+                (cfg.ix_nh.div_ceil(8) as u32, n as u32),
+                256,
+                0,
+                kargs!(ix.weights_proj.ptr, ih_i, dim_i, d.x.ptr, d.iw_f.ptr, w_scale, n_i),
+            )?;
+            c.launch(
+                f.dsa_indexer_score,
+                (dsa_grid.div_ceil(8) as u32, n as u32),
+                256,
+                0,
+                kargs!(
+                    d.iq_f.ptr,
+                    d.iw_f.ptr,
+                    ix.ik_cache.ptr,
+                    d.ix_scores.ptr,
+                    d.cr.ptr,
+                    n_i,
+                    cap_i,
+                    ih_i,
+                    ix_hd_i
+                ),
+            )?;
+            let topk_i = cfg.ix_topk as i32;
+            c.launch(
+                f.dsa_indexer_select,
+                (n as u32, 1),
+                256,
+                0,
+                kargs!(
+                    d.ix_scores.ptr,
+                    d.sel_pos.ptr,
+                    d.sel_cnt.ptr,
+                    d.cr.ptr,
+                    n_i,
+                    cap_i,
+                    topk_i
+                ),
+            )?;
+        }
+        let (nh_i, kvh_i, topk_i, sparse_i) = (
+            cfg.mqa_heads as i32,
+            cfg.mqa_kv_heads as i32,
+            cfg.ix_topk as i32,
+            run_sparse as i32,
+        );
+        c.launch(
+            f.dsa_attn,
+            (cfg.mqa_heads as u32, n as u32),
+            256,
+            0,
+            kargs!(
+                d.mq_f.ptr,
+                ds.k_cache.ptr,
+                ds.v_cache.ptr,
+                d.sel_pos.ptr,
+                d.sel_cnt.ptr,
+                d.dsa_o.ptr,
+                d.dsa_op[0].ptr,
+                d.dsa_op[1].ptr,
+                nul,
+                d.cr.ptr,
+                n_i,
+                nh_i,
+                kvh_i,
+                topk_i,
+                sparse_i
+            ),
+        )?;
+        let o_pl = Planes { p0: d.dsa_op[0].ptr, p1: d.dsa_op[1].ptr, p2: d.dsa_op[1].ptr, stride: mqa_q_dim };
+        ds.wo.run(c, hfx, &[], d.ev_tp, &o_pl, mqa_q_dim, n)?;
+
+        // 3. Residual add + FFN RMSNorm -> MoE (4-GPU parallel, 0 CPU overflow)
+        c.launch(
+            f.add_rmsnorm_planes,
+            (n as u32, 1),
+            1024,
+            0,
+            kargs!(
+                mtp.h_cur.ptr,
+                d.mix_out.ptr,
+                nul,
+                mtp.ffn_norm.ptr,
+                eps,
+                d.sc_x.ptr,
+                d.sc_xp[0].ptr,
+                d.sc_xp[1].ptr,
+                nul,
+                n_i,
+                dim_i
+            ),
+        )?;
+        let sc_pl = Planes { p0: d.sc_xp[0].ptr, p1: d.sc_xp[1].ptr, p2: d.sc_xp[1].ptr, stride: dim };
+        let m = &mtp.moe;
+        c.launch(
+            f.fmv,
+            (e_cnt.div_ceil(8) as u32, n as u32),
+            256,
+            0,
+            kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
+        )?;
+        m.down.run(c, hfx, &sc_pl, dim, n)?;
+        let ltot = (n * lat_dim) as u64;
+        c.launch(
+            f.to_planes,
+            (ltot.div_ceil(256) as u32, 1),
+            256,
+            0,
+            kargs!(d.lat_f.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr, nul, ltot),
+        )?;
+        let (w1_act_ptr, w2_act_ptr, qp0_ptr, qp1_ptr, y2_ptr) = if n == 1 {
+            (d.w1_act.ptr, d.w2_act.ptr, d.qp[0].ptr, d.qp[1].ptr, d.y2.ptr)
+        } else {
+            (nul, nul, nul, nul, nul)
+        };
+        c.launch(
+            f.router_topk_jobs,
+            (n as u32, 1),
+            256,
+            0,
+            kargs!(
+                d.lg.ptr,
+                m.bias.ptr,
+                m.w1_tab.ptr,
+                m.w2_tab.ptr,
+                d.pidx.ptr,
+                d.pwt.ptr,
+                w1_act_ptr,
+                w2_act_ptr,
+                qp0_ptr,
+                qp1_ptr,
+                y2_ptr,
+                n_i,
+                e_i,
+                k_i,
+                cfg.routed_scale,
+                bias_in_score,
+                lat_i,
+                exp_i,
+                bpj_w1,
+                bpj_w2,
+                cfg.clamp_scale
+            ),
+        )?;
+        let has_peers = d.remotes.iter().any(|r| r.mtp.is_some());
+        if has_peers {
+            c.record_event(d.ev_route)?;
+            let k16_1 = moe_k16(exp_dim);
+            let ks1 = if k16_1 == 1 { 16 } else { 8 };
+            let k16_2 = moe_k16(lat_dim);
+            let ks2 = if k16_2 == 1 { 16 } else { 8 };
+            let zc = p2p_zerocopy();
+            let _restore = RestorePrimary(c);
+            for rm in &d.remotes {
+                let Some(rl) = &rm.mtp else { continue };
+                rm.c.current()?;
+                rm.c.wait_event(d.ev_route)?;
+                if n == 1 {
+                    let (pidx_ptr, lp0, lp1) = if zc {
+                        (d.pidx.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr)
+                    } else {
+                        rm.c.copy_from(rm.lat_p[0].ptr, c, d.lat_p[0].ptr, lat_dim * 2)?;
+                        rm.c.copy_from(rm.lat_p[1].ptr, c, d.lat_p[1].ptr, lat_dim * 2)?;
+                        rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                        (rm.pidx.ptr, rm.lat_p[0].ptr, rm.lat_p[1].ptr)
+                    };
+                    rm.c.launch(
+                        rm.fx.remote_decode_jobs,
+                        (1, 1),
+                        32,
+                        0,
+                        kargs!(
+                            pidx_ptr,
+                            rl.w1_tab.ptr,
+                            rl.w2_tab.ptr,
+                            rm.w1_act.ptr,
+                            rm.w2_act.ptr,
+                            rm.qp[0].ptr,
+                            rm.qp[1].ptr,
+                            d.y2.ptr,
+                            n_i,
+                            k_i,
+                            lat_i,
+                            exp_i,
+                            bpj_w1,
+                            bpj_w2,
+                            cfg.clamp_scale
+                        ),
+                    )?;
+                    let f1_r = match rl.kd.0 {
+                        Some(kd) if kd < 2 && pf_on() => rm.hfx.mmpkp[k16_1][kd],
+                        Some(kd) => rm.hfx.mmpk[0][0][k16_1][kd],
+                        None => rm.hfx.mmp[0][0][k16_1],
+                    };
+                    rm.c.launch(
+                        f1_r,
+                        ((nk * bpj_w1 as usize) as u32, 1),
+                        (32 * ks1) as u32,
+                        0,
+                        kargs!(rm.w1_act.ptr, nk as i32, lp0, lp1, lp1, lat_i, one_i, lat_i),
+                    )?;
+                    let f2_r = match rl.kd.1 {
+                        Some(kd) if kd < 2 && pf_on() => rm.hfx.mmpkp[k16_2][kd],
+                        Some(kd) => rm.hfx.mmpk[0][0][k16_2][kd],
+                        None => rm.hfx.mmp[0][0][k16_2],
+                    };
+                    rm.c.launch(
+                        f2_r,
+                        ((nk * bpj_w2 as usize) as u32, 1),
+                        (32 * ks2) as u32,
+                        0,
+                        kargs!(rm.w2_act.ptr, nk as i32, rm.qp[0].ptr, rm.qp[1].ptr, rm.qp[1].ptr, exp_i, one_i, exp_i),
+                    )?;
+                } else {
+                    let rmax = if n <= 4 { 4 } else if n <= 8 { 8 } else { 16 };
+                    let nt = nt_of(n);
+                    let jmax = nk;
+                    let (pidx_ptr, lat_f_ptr) = if zc {
+                        (d.pidx.ptr, d.lat_f.ptr)
+                    } else {
+                        rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                        rm.c.copy_from(rm.dec_lat_f.ptr, c, d.lat_f.ptr, n * lat_dim * 4)?;
+                        (rm.pidx.ptr, rm.dec_lat_f.ptr)
+                    };
+                    let gtot = (nk * lat_dim) as u64;
+                    rm.c.launch(
+                        rm.fx.moe_group_relu2,
+                        (1, 1),
+                        1024,
+                        0,
+                        kargs!(
+                            pidx_ptr,
+                            nk as i32,
+                            k_i,
+                            e_i,
+                            rmax as i32,
+                            jmax as i32,
+                            rl.w1_tab.ptr,
+                            rl.w2_tab.ptr,
+                            rm.w1_act.ptr,
+                            rm.w2_act.ptr,
+                            rm.dec_pos.ptr,
+                            rm.dec_src.ptr,
+                            rm.qp[0].ptr,
+                            rm.qp[1].ptr,
+                            d.y2.ptr,
+                            lat_i,
+                            exp_i,
+                            bpj_w1,
+                            bpj_w2,
+                            cfg.clamp_scale
+                        ),
+                    )?;
+                    rm.c.launch(
+                        rm.fx.moe_gather_planes,
+                        (gtot.div_ceil(256) as u32, 1),
+                        256,
+                        0,
+                        kargs!(lat_f_ptr, rm.dec_src.ptr, rm.dec_xg[0].ptr, rm.dec_xg[1].ptr, nk as i32, lat_i),
+                    )?;
+                    let f1_r = rl.kd.0.map_or(rm.hfx.mmp[nt][0][k16_1], |kd| rm.hfx.mmpk[nt][0][k16_1][kd]);
+                    rm.c.launch(
+                        f1_r,
+                        ((jmax * bpj_w1 as usize) as u32, 1),
+                        (32 * ks1) as u32,
+                        0,
+                        kargs!(rm.w1_act.ptr, jmax as i32, rm.dec_xg[0].ptr, rm.dec_xg[1].ptr, rm.dec_xg[1].ptr, lat_i, rmax as i32, lat_i),
+                    )?;
+                    let f2_r = rl.kd.1.map_or(rm.hfx.mmp[nt][0][k16_2], |kd| rm.hfx.mmpk[nt][0][k16_2][kd]);
+                    rm.c.launch(
+                        f2_r,
+                        ((jmax * bpj_w2 as usize) as u32, 1),
+                        (32 * ks2) as u32,
+                        0,
+                        kargs!(rm.w2_act.ptr, jmax as i32, rm.qp[0].ptr, rm.qp[1].ptr, rm.qp[1].ptr, exp_i, rmax as i32, exp_i),
+                    )?;
+                }
+                rm.c.record_event(rm.ev)?;
+            }
+        }
+        let ov_mtp = OvMoeState {
+            cpu_staged: false,
+            run_cpu_dec: false,
+            gpu_runs_host: true,
+            has_peers,
+            bpj_w1,
+            bpj_w2,
+            kd_use: m.kd,
+        };
+        launch_primary_moe_decode(c, d, m, cfg, n, &ov_mtp)?;
+        launch_shared_decode(c, d, m, cfg, &sc_pl, n)?;
+        if has_peers {
+            for rm in &d.remotes {
+                if rm.mtp.is_some() {
+                    c.wait_event(rm.ev)?;
+                }
+            }
+        }
+        let pos_ptr = if n > 1 { d.dec_pos.ptr } else { nul };
+        c.launch(
+            f.moe_combine_norm,
+            (n as u32, 1),
+            256,
+            0,
+            kargs!(
+                d.y2.ptr,
+                pos_ptr,
+                d.pwt.ptr,
+                nul,
+                m.norm.ptr,
+                eps,
+                d.acc_norm.ptr,
+                d.acc_p[0].ptr,
+                d.acc_p[1].ptr,
+                nul,
+                n_i,
+                k_i,
+                lat_i
+            ),
+        )?;
+        let acc_pl = Planes { p0: d.acc_p[0].ptr, p1: d.acc_p[1].ptr, p2: d.acc_p[1].ptr, stride: lat_dim };
+        m.up.run(c, hfx, &acc_pl, lat_dim, n)?;
+
+        // 4. Residual add (routed + shared) + optional mtp_norm -> lm_head
+        if want_logits {
+            c.launch(
+                f.add_rmsnorm_planes,
+                (n as u32, 1),
+                1024,
+                0,
+                kargs!(
+                    mtp.h_cur.ptr,
+                    d.ffn_out.ptr,
+                    d.sh_out.ptr,
+                    mtp.norm.ptr,
+                    eps,
+                    d.fin.ptr,
+                    d.fin_p[0].ptr,
+                    d.fin_p[1].ptr,
+                    nul,
+                    n_i,
+                    dim_i
+                ),
+            )?;
+            let f_pl = Planes { p0: d.fin_p[0].ptr, p1: d.fin_p[1].ptr, p2: d.fin_p[1].ptr, stride: dim };
+            d.head.run(c, hfx, &d.remotes, d.ev_tp, &f_pl, dim, n)?;
+        } else {
+            c.launch(
+                f.add_rmsnorm_planes,
+                (n as u32, 1),
+                1024,
+                0,
+                kargs!(
+                    mtp.h_cur.ptr,
+                    d.ffn_out.ptr,
+                    d.sh_out.ptr,
+                    mtp.norm.ptr,
+                    eps,
+                    nul,
+                    nul,
+                    nul,
+                    nul,
+                    n_i,
+                    dim_i
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Drain any deferred prompt-lookup `(h, e)` pairs queued in `mtp.lazy_h` / `mtp.lazy_e`.
+unsafe fn flush_lazy_mtp(c: &Ctx, d: &mut Dev, cfg: &Cfg) -> Res<()> {
+    let (p0, len) = match d.mtp.as_mut() {
+        Some(m) if m.lazy_len > 0 => {
+            let t = (m.lazy_pos0, m.lazy_len);
+            m.lazy_len = 0;
+            t
+        }
+        _ => return Ok(()),
+    };
+    let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
+    let dim = cfg.dim;
+    let mut done = 0usize;
+    while done < len {
+        let chunk = (len - done).min(4);
+        let h_ptr = mtp.lazy_h.ptr + (done * dim * 4) as u64;
+        let e_ptr = mtp.lazy_e.ptr + (done * dim * 4) as u64;
+        unsafe { run_mtp_step(c, d, mtp, cfg, p0 + done, chunk, h_ptr, e_ptr, false)? };
+        done += chunk;
+    }
+    Ok(())
+}
+
+/// Warm the native MTP KV cache after a trunk `forward_` chunk `[cur_pos .. cur_pos + n]`.
+/// Reads embeddings directly from `d.emb` (read-only on GPU) with zero extra HtoD copies or syncs.
+/// Keeps `mtp.h_last` set to trunk hidden at `cur_pos + n - 1`.
+unsafe fn warm_mtp_after_trunk(
+    c: &Ctx,
+    d: &mut Dev,
+    cfg: &Cfg,
+    cur_pos: usize,
+    n: usize,
+    want_last: bool,
+) -> Res<()> {
+    unsafe { flush_lazy_mtp(c, d, cfg)? };
+    let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
+    let dim = cfg.dim;
+    let nr = cfg.num_residuals;
+    let eps = cfg.eps as f32;
+    let nul = 0u64;
+    unsafe {
+        if mtp_h_post() {
+            if n == 1 && want_last {
+                // `d.fin` already holds normalized hidden state for the single row.
+                cu::memcpy_dtod_async(mtp.fin_raw.ptr, d.fin.ptr, dim * 4, c.stream).map_err(derr)?;
+            } else {
+                c.launch(
+                    d.fx.wide_readout_norm,
+                    (n as u32, 1),
+                    1024,
+                    0,
+                    kargs!(
+                        d.streams.ptr,
+                        d.wide_readout.ptr,
+                        d.norm.ptr,
+                        eps,
+                        mtp.fin_raw.ptr,
+                        nul,
+                        nul,
+                        nul,
+                        nul,
+                        0i32,
+                        dim as i32,
+                        nr as i32
+                    ),
+                )?;
+            }
+        } else if !(n == 1 && want_last) {
+            let tot = (n * dim) as u64;
+            c.launch(
+                d.fx.wide_read_all,
+                (tot.div_ceil(256) as u32, 1),
+                256,
+                0,
+                kargs!(d.streams.ptr, d.wide_readout.ptr, mtp.fin_raw.ptr, n as i32, dim as i32, nr as i32),
+            )?;
+        }
+
+        // First pair across chunk boundary: `(mtp.h_last, d.emb[0])` at `cur_pos - 1`.
+        if cur_pos > 0 {
+            run_mtp_step(c, d, mtp, cfg, cur_pos - 1, 1, mtp.h_last.ptr, d.emb.ptr, false)?;
+        }
+        // Remaining pairs inside the chunk: `(fin_raw[i], d.emb[i + 1])` at `cur_pos + i`.
+        let mut done = 0usize;
+        let total_pairs = n.saturating_sub(1);
+        while done < total_pairs {
+            let chunk = (total_pairs - done).min(4);
+            let h_ptr = mtp.fin_raw.ptr + (done * dim * 4) as u64;
+            let e_ptr = d.emb.ptr + ((done + 1) * dim * 4) as u64;
+            run_mtp_step(c, d, mtp, cfg, cur_pos + done, chunk, h_ptr, e_ptr, false)?;
+            done += chunk;
+        }
+        // Save last trunk hidden for the next step.
+        cu::memcpy_dtod_async(
+            mtp.h_last.ptr,
+            mtp.fin_raw.ptr + ((n - 1) * dim * 4) as u64,
+            dim * 4,
+            c.stream,
+        )
+        .map_err(derr)?;
     }
     Ok(())
 }
@@ -6725,6 +7815,10 @@ fn forward_(
             unsafe { curesult(cs::cuGraphLaunch(d.graphs[&key].exec, c.stream), "graph launch")? };
         } else {
             unsafe { run_step(c, d, layers, cfg, dsa_grid, n, want_last, false, false)? };
+        }
+
+        if d.mtp.is_some() {
+            unsafe { warm_mtp_after_trunk(c, d, cfg, cur_pos, n, want_last)? };
         }
 
         if want_last {
@@ -6930,7 +8024,6 @@ pub(in crate::gpu_cuda) fn spec_restore(cfg: &Cfg, seq_id: u64, keep: usize) -> 
     }
     let res = (|| -> Res<()> {
         unsafe { restore_gdp_prefix(c, d, cfg, keep)? };
-        c.sync()?;
         Ok(())
     })();
     match res {
@@ -6940,6 +8033,191 @@ pub(in crate::gpu_cuda) fn spec_restore(cfg: &Cfg, seq_id: u64, keep: usize) -> 
                 eprintln!("[nemochonk-cuda] spec_restore error: {e}");
             }
             tracing::error!("mistral_large5 on CUDA spec_restore error: {e}");
+            false
+        }
+    }
+}
+
+pub(in crate::gpu_cuda) fn mtp_draft(
+    g: &Globals,
+    cfg: &Cfg,
+    seq_id: u64,
+    anchor_tok: u32,
+    next_pos: usize,
+    k: usize,
+    out_drafts: &mut Vec<u32>,
+) -> bool {
+    if k == 0 || next_pos == 0 || !super::super::enabled() || !spec_on() {
+        return false;
+    }
+    let Some(c) = super::super::ctx() else { return false };
+    if c.current().is_err() {
+        return false;
+    }
+    let uid = g.model.uid();
+    let mut guard = DEVICES.lock().unwrap();
+    let Some((m_uid, holder_seq, d)) = guard.as_mut() else { return false };
+    if *m_uid != uid || *holder_seq != seq_id || next_pos - 1 + k > d.cap {
+        return false;
+    }
+    if d.mtp.is_none() {
+        return false;
+    }
+    let k = if std::env::var("CMF_NC_MTP_K").is_err() && d.has_cpu_overflow {
+        k.min(1)
+    } else {
+        k
+    };
+    let dim = cfg.dim;
+    let mut emb_row = vec![0f32; dim];
+    let mut tok_buf = [0u32; 1];
+    let mut cur_tok = anchor_tok;
+    out_drafts.clear();
+    let res = (|| -> Res<()> {
+        unsafe { flush_lazy_mtp(c, d, cfg)? };
+        let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
+        for j in 0..k {
+            emb_row.fill(0.0);
+            if (cur_tok as usize) < g.embed.rows() {
+                g.embed.row_f32(cur_tok as usize, &mut emb_row);
+            }
+            let h_in = if j == 0 { mtp.h_last.ptr } else { mtp.h_cur.ptr };
+            unsafe {
+                cu::memcpy_htod_async(mtp.emb_mtp.ptr, &emb_row, c.stream).map_err(derr)?;
+                run_mtp_step(c, d, mtp, cfg, next_pos - 1 + j, 1, h_in, mtp.emb_mtp.ptr, true)?;
+                c.launch(
+                    d.fx.argmax_rows,
+                    (1, 1),
+                    1024,
+                    0,
+                    kargs!(d.logits.ptr, d.argmax_ids.ptr, 1i32, d.vocab as i32),
+                )?;
+                cu::memcpy_dtoh_async(&mut tok_buf, d.argmax_ids.ptr, c.stream).map_err(derr)?;
+            }
+            c.sync()?;
+            cur_tok = tok_buf[0];
+            out_drafts.push(cur_tok);
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => true,
+        Err(e) => {
+            if std::env::var("CMF_NC_DEBUG").is_ok() {
+                eprintln!("[nemochonk-cuda] mtp_draft error: {e}");
+            }
+            tracing::error!("mistral_large5 MTP draft error: {e}");
+            out_drafts.clear();
+            false
+        }
+    }
+}
+
+pub(in crate::gpu_cuda) fn mtp_commit(
+    g: &Globals,
+    cfg: &Cfg,
+    seq_id: u64,
+    pos0: usize,
+    ids: &[u32],
+    a: usize,
+    drafted_by_mtp: bool,
+    _media: Option<&crate::nemochonk_vision::Media>,
+) -> bool {
+    if pos0 == 0 || ids.len() <= a || !super::super::enabled() {
+        return false;
+    }
+    let Some(c) = super::super::ctx() else { return false };
+    if c.current().is_err() {
+        return false;
+    }
+    let uid = g.model.uid();
+    let mut guard = DEVICES.lock().unwrap();
+    let Some((m_uid, holder_seq, d)) = guard.as_mut() else { return false };
+    if *m_uid != uid || *holder_seq != seq_id || pos0 + a > d.cap {
+        return false;
+    }
+    if d.mtp.is_none() {
+        return true;
+    }
+    let dim = cfg.dim;
+    let res = (|| -> Res<()> {
+        if drafted_by_mtp {
+            let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
+            debug_assert_eq!(mtp.lazy_len, 0);
+            // Position `pos0 - 1` was already evaluated by `mtp_draft` step 0.
+            // `d.emb` already holds `emb(ids[0..=k])` on GPU from `spec_verify`.
+            if a >= 1 {
+                unsafe {
+                    run_mtp_step(c, d, mtp, cfg, pos0, a, mtp.fin_raw.ptr, d.emb.ptr + (dim * 4) as u64, false)?;
+                }
+            }
+            unsafe {
+                cu::memcpy_dtod_async(
+                    mtp.h_last.ptr,
+                    mtp.fin_raw.ptr + (a * dim * 4) as u64,
+                    dim * 4,
+                    c.stream,
+                )
+                .map_err(derr)?;
+            }
+        } else {
+            // Prompt-lookup round: defer MTP KV catch-up lazily via async DtoD into `lazy_h`/`lazy_e`.
+            let total = a + 1;
+            let need_flush = d.mtp.as_ref().is_some_and(|m| {
+                m.lazy_len > 0
+                    && (m.lazy_pos0 + m.lazy_len != pos0 - 1 || m.lazy_len + total > MTP_LAZY_CAP)
+            });
+            if need_flush {
+                unsafe { flush_lazy_mtp(c, d, cfg)? };
+            }
+            let Some(mtp) = d.mtp.as_mut() else { return Ok(()) };
+            if mtp.lazy_len == 0 {
+                mtp.lazy_pos0 = pos0 - 1;
+            }
+            let off = mtp.lazy_len;
+            unsafe {
+                cu::memcpy_dtod_async(
+                    mtp.lazy_h.ptr + (off * dim * 4) as u64,
+                    mtp.h_last.ptr,
+                    dim * 4,
+                    c.stream,
+                )
+                .map_err(derr)?;
+                if a >= 1 {
+                    cu::memcpy_dtod_async(
+                        mtp.lazy_h.ptr + ((off + 1) * dim * 4) as u64,
+                        mtp.fin_raw.ptr,
+                        a * dim * 4,
+                        c.stream,
+                    )
+                    .map_err(derr)?;
+                }
+                cu::memcpy_dtod_async(
+                    mtp.lazy_e.ptr + (off * dim * 4) as u64,
+                    d.emb.ptr,
+                    total * dim * 4,
+                    c.stream,
+                )
+                .map_err(derr)?;
+                mtp.lazy_len += total;
+                cu::memcpy_dtod_async(
+                    mtp.h_last.ptr,
+                    mtp.fin_raw.ptr + (a * dim * 4) as u64,
+                    dim * 4,
+                    c.stream,
+                )
+                .map_err(derr)?;
+            }
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => true,
+        Err(e) => {
+            if std::env::var("CMF_NC_DEBUG").is_ok() {
+                eprintln!("[nemochonk-cuda] mtp_commit error: {e}");
+            }
+            tracing::error!("mistral_large5 MTP commit error: {e}");
             false
         }
     }

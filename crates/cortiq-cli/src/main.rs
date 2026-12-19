@@ -5254,14 +5254,26 @@ async fn cortiq_main() -> anyhow::Result<()> {
                     exclude_tensors.is_empty(),
                     "--exclude-tensors cannot be combined with --mtp-sidecar (the sidecar is a fixed tensor set)"
                 );
+                let model_path = std::path::Path::new(&model);
+                let out_path = std::path::Path::new(&output);
+                if nemochonk_pack::detect_dir(model_path) {
+                    let q = match quant.as_deref() {
+                        None => "q4tp",
+                        Some(q) if q.eq_ignore_ascii_case(convert::AUTO_QUANT) => "q4tp",
+                        Some(q) => q,
+                    };
+                    let path = nemochonk_pack::write_mtp_sidecar(model_path, q, out_path)?;
+                    println!("✓ wrote MTP sidecar {}", path.display());
+                    return Ok(());
+                }
                 let q = match quant.as_deref() {
                     None => "q8_2f",
                     Some(q) if q.eq_ignore_ascii_case(convert::AUTO_QUANT) => "q8_2f",
                     Some(q) => q,
                 };
                 let path = convert::write_mimo_mtp_sidecar(
-                    std::path::Path::new(&model),
-                    std::path::Path::new(&output),
+                    model_path,
+                    out_path,
                     q,
                 )?;
                 println!("✓ wrote MTP sidecar {}", path.display());

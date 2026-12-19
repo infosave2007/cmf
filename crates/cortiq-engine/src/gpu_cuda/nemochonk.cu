@@ -193,11 +193,31 @@ extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
     }
 }
 
+// Wide read (no RMSNorm) for all `n` rows -> `out_raw[n, dim]`.
+// Grid: ((n * dim).div_ceil(256), 1), Block: 256.
+extern "C" __global__ void nc_wide_read_all(const float* __restrict__ streams,
+                                            const float* __restrict__ read_logit,
+                                            float* __restrict__ out_raw,
+                                            int n, int dim, int nr)
+{
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t tot = (size_t)n * (size_t)dim;
+    if (idx >= tot) return;
+    const int t = (int)(idx / (size_t)dim);
+    const int d = (int)(idx % (size_t)dim);
+    const float* st = streams + (size_t)t * nr * dim;
+    float acc = 0.0f;
+    for (int s = 0; s < nr; s++) acc += sigmoidf(read_logit[s]) * st[(size_t)s * dim + d];
+    out_raw[idx] = acc;
+}
+
 // Wide read (no RMSNorm) for final readout, followed by RMSNorm -> planes/f16.
+// If `out_raw != nullptr`, writes pre-norm wide readout into `out_raw[t * dim + d]`.
 // Grid: (n_out, 1), Block: 1024 (reads rows `row_idx..row_idx + n_out` of `streams`).
 extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ streams, const float* __restrict__ read_logit,
                                                 const float* __restrict__ norm_w, float eps,
-                                                float* __restrict__ out_f32, u16* __restrict__ p0,
+                                                float* __restrict__ out_f32, float* __restrict__ out_raw,
+                                                u16* __restrict__ p0,
                                                 u16* __restrict__ p1, u16* __restrict__ f16_out,
                                                 int row_idx, int dim, int nr)
 {
@@ -218,6 +238,7 @@ extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ stream
         float acc = 0.0f;
         for (int s = 0; s < nr; s++) acc += sw[s] * st[(size_t)s * dim + d];
         out_f32[row_off + d] = acc;
+        if (out_raw) out_raw[row_off + d] = acc;
         if (k < 8) vals[k] = acc;
         ss += acc * acc;
     }
@@ -236,6 +257,134 @@ extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ stream
         const float raw = (k < 8) ? vals[k] : out_f32[at];
         const float y = raw * inv * norm_w[d];
         out_f32[at] = y;
+        if (p0) put2(p0, p1, at, y);
+        if (f16_out) f16_out[at] = f2h(y);
+    }
+}
+
+// MTP input concat + dual RMSNorm -> dual bf16 planes / f16 (row stride = 2 * dim).
+// Grid: (n, 2), Block: 1024 (blockIdx.y == 0: emb w/ norm_e; == 1: h w/ norm_h).
+extern "C" __global__ void __launch_bounds__(1024) nc_mtp_cat_norm(
+    const float* __restrict__ emb, const float* __restrict__ h,
+    const float* __restrict__ norm_e, const float* __restrict__ norm_h, float eps,
+    u16* __restrict__ p0, u16* __restrict__ p1, u16* __restrict__ f16_out,
+    int n, int dim, int h_first)
+{
+    const int t = blockIdx.x;
+    const int part = blockIdx.y;
+    if (t >= n || part >= 2) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    const float* src = (part == 0 ? emb : h) + (size_t)t * dim;
+    const float* nw_p = (part == 0) ? norm_e : norm_h;
+    const size_t dst_off = (size_t)t * (2 * (size_t)dim) + (size_t)(h_first ? (1 - part) : part) * dim;
+
+    __shared__ float red[32];
+    float vals[8];
+    float ss = 0.0f;
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const float v = src[d];
+        if (k < 8) vals[k] = v;
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? red[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) red[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const float v = (k < 8) ? vals[k] : src[d];
+        const float y = v * inv * nw_p[d];
+        const size_t at = dst_off + d;
+        if (p0) put2(p0, p1, at, y);
+        if (f16_out) f16_out[at] = f2h(y);
+    }
+}
+
+// Standalone RMSNorm -> f32 / dual bf16 planes / f16.
+// Grid: (n, 1), Block: 1024.
+extern "C" __global__ void __launch_bounds__(1024) nc_rmsnorm_planes(
+    const float* __restrict__ x, const float* __restrict__ norm_w, float eps,
+    float* __restrict__ out_f32, u16* __restrict__ p0, u16* __restrict__ p1,
+    u16* __restrict__ f16_out, int n, int dim)
+{
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    const size_t row_off = (size_t)t * dim;
+    __shared__ float red[32];
+    float vals[8];
+    float ss = 0.0f;
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const float v = x[row_off + d];
+        if (k < 8) vals[k] = v;
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? red[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) red[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const size_t at = row_off + d;
+        const float v = (k < 8) ? vals[k] : x[at];
+        const float y = v * inv * norm_w[d];
+        if (out_f32) out_f32[at] = y;
+        if (p0) put2(p0, p1, at, y);
+        if (f16_out) f16_out[at] = f2h(y);
+    }
+}
+
+// In-place residual add (`x += add1 + (add2 ? add2 : 0)`) followed by RMSNorm -> f32 / planes / f16.
+// Grid: (n, 1), Block: 1024.
+extern "C" __global__ void __launch_bounds__(1024) nc_add_rmsnorm_planes(
+    float* __restrict__ x, const float* __restrict__ add1, const float* __restrict__ add2,
+    const float* __restrict__ norm_w, float eps,
+    float* __restrict__ out_f32, u16* __restrict__ p0, u16* __restrict__ p1,
+    u16* __restrict__ f16_out, int n, int dim)
+{
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    const size_t row_off = (size_t)t * dim;
+    __shared__ float red[32];
+    float vals[8];
+    float ss = 0.0f;
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const size_t at = row_off + d;
+        float v = x[at] + add1[at];
+        if (add2) v += add2[at];
+        x[at] = v;
+        if (k < 8) vals[k] = v;
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < nw) ? red[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) red[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int d = tid, k = 0; d < dim; d += blockDim.x, k++) {
+        const size_t at = row_off + d;
+        const float v = (k < 8) ? vals[k] : x[at];
+        const float y = v * inv * norm_w[d];
+        if (out_f32) out_f32[at] = y;
         if (p0) put2(p0, p1, at, y);
         if (f16_out) f16_out[at] = f2h(y);
     }
