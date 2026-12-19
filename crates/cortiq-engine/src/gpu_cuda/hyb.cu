@@ -1442,6 +1442,13 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
             ((u16*)jb.y)[at] = f2bf(v);
             continue;
         }
+        // kind bit 0x8000: clamped squared ReLU -> dual bf16 planes (y = p0, res = p1, lim = clamp_scale)
+        if (jb.kind & 0x8000) {
+            const float c = jb.lim * tanhf(v / jb.lim);
+            const float yv = c > 0.0f ? c * c : 0.0f;
+            put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, yv);
+            continue;
+        }
         y[at] = res ? __fadd_rn(res[at], v) : v;
     }
 }

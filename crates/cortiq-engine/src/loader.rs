@@ -1879,6 +1879,7 @@ impl Pipeline {
             || arch.glm5_next.is_some()
             || arch.arch_name == crate::hy4::ARCH_NAME
             || arch.arch_name == crate::maxwell::ARCH_NAME
+            || arch.arch_name == crate::nemochonk::ARCH_NAME
             || arch.arch_name == crate::inkling::ARCH_NAME;
         for li in 0..(if owns_its_layers { 0 } else { arch.num_layers }) {
             let prefix = format!("model.layers.{li}.");
@@ -2054,6 +2055,8 @@ impl Pipeline {
             } else {
                 32_768
             });
+        // NemoChonk's caches on the card have their own length: the window is that long.
+        let cap = if arch.arch_name == "mistral_large5" { crate::nemochonk::context() } else { cap };
         let max_seq_len = arch.max_position_embeddings.min(cap);
 
         // Looped Transformer: total virtual layers = physical × num_loops.
@@ -2398,6 +2401,10 @@ impl Pipeline {
         if arch.arch_name == crate::maxwell::ARCH_NAME {
             let (globals, layers, cfg, state) = crate::maxwell::load(model, &arch)?;
             pipeline.maxwell = Some(Box::new((globals, layers, cfg, state)));
+        }
+        if arch.arch_name == crate::nemochonk::ARCH_NAME {
+            let (globals, layers, cfg, state) = crate::nemochonk::load(model, &arch)?;
+            pipeline.nemochonk = Some(Box::new((globals, layers, cfg, state)));
         }
         if arch.arch_name == crate::inkling::ARCH_NAME {
             let (globals, layers, cfg, state) = crate::inkling::load(model, &arch)?;

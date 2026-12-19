@@ -165,6 +165,7 @@ pub struct Pipeline {
     /// Qwen4-35B-A3B's images of the request in flight (`generate_qwen4_media`): the stack's own prefill takes
     /// their rows and positions (`qwen4_exp::set_media`).
     qwen4_media: Option<std::sync::Arc<crate::qwen4_vision::Media>>,
+    nemochonk_media: Option<std::sync::Arc<crate::nemochonk_vision::Media>>,
     pub vocab_size: usize,
     pub rms_eps: f64,
     pub rope_base: f32,
@@ -303,6 +304,16 @@ pub struct Pipeline {
             Vec<crate::maxwell::Layer>,
             crate::maxwell::Cfg,
             crate::maxwell::State,
+        )>,
+    >,
+    /// Mistral 5 / NemoChonk owns 3 wide residual streams, GDP, DSA MQA, and
+    /// Shortcut Latent MoE.
+    pub nemochonk: Option<
+        Box<(
+            crate::nemochonk::Globals,
+            Vec<crate::nemochonk::Layer>,
+            crate::nemochonk::Cfg,
+            crate::nemochonk::State,
         )>,
     >,
     /// Inkling-2-Mini owns its looped stack: block attention residuals,
@@ -2573,6 +2584,7 @@ impl Pipeline {
             && self.glm5_next.is_none()
             && self.hy4.is_none()
             && self.maxwell.is_none()
+            && self.nemochonk.is_none()
             && self.inkling.is_none()
             && self.weights.layers.iter().all(|lw| {
                 // LFM2/LFM3's short-conv mixer is two projection GEMMs and
@@ -2829,6 +2841,9 @@ impl Pipeline {
         self.dflash_lean = 0.0;
         if let Some(b) = &mut self.dsv41 {
             b.3.clear();
+        }
+        if let Some(b) = &mut self.nemochonk {
+            b.3.clear(&b.1, &b.2);
         }
         if let Some(b) = &mut self.dory {
             b.1.clear();
@@ -5052,6 +5067,7 @@ impl Pipeline {
             mrope_sections: None,
             prompt_mrope: None,
             qwen4_media: None,
+            nemochonk_media: None,
             vocab_size,
             rms_eps,
             rope_base,
@@ -5080,6 +5096,7 @@ impl Pipeline {
             glm5_next: None,
             hy4: None,
             maxwell: None,
+            nemochonk: None,
             inkling: None,
             clover: None,
             clover_stats: clover::CloverStats::default(),
@@ -5264,6 +5281,9 @@ impl Pipeline {
 
     /// Why an O(1) override is refused on this pipeline, if it is.
     pub fn o1_refusal(&self) -> Option<String> {
+        if self.nemochonk.is_some() {
+            return Some("--o1 / CMF_O1 is not used by mistral_large5 (native DSA/GDP)".into());
+        }
         self.anchor_core.as_ref().map(|ac| {
             format!(
                 "--o1 / CMF_O1 refused: the anchor is native bounded \
@@ -5497,6 +5517,7 @@ impl Pipeline {
             && self.glm5_next.is_none()
             && self.hy4.is_none()
             && self.maxwell.is_none()
+            && self.nemochonk.is_none()
             && self.inkling.is_none()
             && std::env::var("CMF_KV_REUSE").as_deref() != Ok("0")
     }
@@ -6962,6 +6983,30 @@ impl Pipeline {
         out
     }
 
+    /// The vision sidecar of a Mistral 5 / NemoChonk file (`nemochonk_vision::for_model`), when present.
+    pub fn nemochonk_vision(&self) -> Option<std::sync::Arc<crate::nemochonk_vision::Vision>> {
+        self.nemochonk.as_ref()?;
+        crate::nemochonk_vision::for_model(self.model.as_deref()?)
+    }
+
+    /// Generate from a Mistral 5 / NemoChonk prompt with images (`nemochonk_vision::prepare`).
+    pub fn generate_nemochonk_media(
+        &mut self,
+        input_ids: &[u32],
+        media: std::sync::Arc<crate::nemochonk_vision::Media>,
+        max_tokens: usize,
+        task_mask: Option<&TaskMask>,
+        on_token: Option<TokenCallback>,
+    ) -> Result<GenerateResult, String> {
+        if self.nemochonk.is_none() {
+            return Err("images of a NemoChonk prompt on a pipeline without the mistral_large5 stack".into());
+        }
+        self.nemochonk_media = Some(media);
+        let out = self.generate_with_prompt_rows(input_ids, None, max_tokens, task_mask, on_token);
+        self.nemochonk_media = None;
+        out
+    }
+
     fn generate_with_prompt_rows(
         &mut self,
         input_ids: &[u32],
@@ -7012,6 +7057,14 @@ impl Pipeline {
             }
             return self.clover_generate(input_ids, max_tokens, on_token);
         }
+        // NemoChonk on a card: the answer ends where the card's caches do. Past
+        // them the host would read the whole conversation again.
+        let window = self.kv_cache.max_seq_len;
+        let max_tokens = if self.nemochonk.is_some() && crate::gpu::enabled() && input_ids.len() < window {
+            max_tokens.min(window - input_ids.len())
+        } else {
+            max_tokens
+        };
 
         // Cross-turn KV reuse: a chat app resends the whole history
         // every turn; when the new ids strictly EXTEND what the cache
@@ -7029,6 +7082,7 @@ impl Pipeline {
             if on
                 && prompt_rows.is_none()
                 && self.qwen4_media.is_none()
+                && self.nemochonk_media.is_none()
                 && task_mask.is_none()
                 && self.mtp.is_none()
                 && !(self.mimo_mtp.is_some() && self.speculative)
@@ -7050,7 +7104,7 @@ impl Pipeline {
         // card took there; the attention mirrors rewind with it. The rows
         // before it are prompt rows no decode wrote, so this is exact after
         // any speculative round, and the draft head reads from there on.
-        if reuse_from == 0 && prompt_rows.is_none() && self.qwen4_media.is_none() && task_mask.is_none() {
+        if reuse_from == 0 && prompt_rows.is_none() && self.qwen4_media.is_none() && self.nemochonk_media.is_none() && task_mask.is_none() {
             let n = self.gdn_snap_reuse(input_ids);
             if n > 0 {
                 reuse_from = n;
@@ -7728,6 +7782,40 @@ impl Pipeline {
             let mut lg = Vec::new();
             if let Some(b) = &mut self.maxwell {
                 crate::maxwell::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits);
+            }
+            if want_logits {
+                self.graph_logits = Some(lg);
+            }
+            pos += 1;
+            hidden.fill(0.0);
+        }
+        // Mistral 5 / NemoChonk: Wide Residual, GDP, DSA Sparse MQA, Shortcut Latent MoE.
+        if mtp.is_none() && pos + 1 < input_ids.len() {
+            let mut lg = Vec::new();
+            let nc_media = self.nemochonk_media.as_deref();
+            let taken = match &mut self.nemochonk {
+                Some(b) => crate::nemochonk::forward_prompt(&b.0, &b.1, &b.2, &mut b.3, &input_ids[pos..], pos, self.pool.as_deref(), &mut lg, nc_media),
+                None => 0,
+            };
+            if taken > 0 {
+                pos += taken;
+                if pos == input_ids.len() {
+                    self.graph_logits = Some(lg);
+                }
+                hidden.fill(0.0);
+            }
+        }
+        while self.nemochonk.is_some()
+            && mtp.is_none()
+            && pos < input_ids.len()
+            && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let token_id = input_ids[pos];
+            let want_logits = pos + 1 == input_ids.len();
+            let mut lg = Vec::new();
+            let nc_media = self.nemochonk_media.as_deref();
+            if let Some(b) = &mut self.nemochonk {
+                crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits, nc_media);
             }
             if want_logits {
                 self.graph_logits = Some(lg);
@@ -9401,6 +9489,89 @@ impl Pipeline {
                     continue 'decode;
                 }
             }
+            // ── NemoChonk self-speculative prompt-lookup verify ──
+            #[cfg(feature = "gpu")]
+            if self.speculative
+                && self.nemochonk.is_some()
+                && task_mask.is_none()
+                && self.clover.is_none()
+                && self.dash.as_ref().is_none_or(|d| d.guard.is_none())
+                && generated + 1 < max_tokens
+                && next_pos > 0
+                && std::env::var("CMF_NC_SPEC").as_deref() != Ok("0")
+                && std::env::var_os("CMF_LOGIT_DUMP").is_none()
+                && std::env::var_os("CMF_LOGIT_DUMP_ALL").is_none()
+            {
+                let ignore_eos = self.ignore_eos;
+                let tok = &self.tokenizer;
+                let pool = self.pool.as_deref();
+                let (scfg, rng, scratch) = (&self.sampler_config, &mut self.rng, &mut self.sampler_scratch);
+                let nc_pick = scfg.temperature >= 1e-6
+                    || scfg.repetition_penalty != 1.0
+                    || scfg.presence_penalty != 0.0
+                    || !scfg.suppress_tokens.is_empty();
+                let committed = &all_ids[penalty_from..];
+                let mut past: Vec<u32> = Vec::new();
+                let pen = scfg.repetition_penalty != 1.0 || scfg.presence_penalty != 0.0;
+                let mut draw = |row: &[f32], held: &[u32]| -> u32 {
+                    let hist = if pen && !held.is_empty() {
+                        past.clear();
+                        past.extend_from_slice(committed);
+                        past.extend_from_slice(held);
+                        &past[..]
+                    } else {
+                        committed
+                    };
+                    sampler::sample_with_scratch_pool(
+                        row,
+                        scfg,
+                        scfg.penalty_past(hist, bounded_native),
+                        rng,
+                        scratch,
+                        pool,
+                    )
+                };
+                let barred = &scfg.suppress_tokens;
+                let is_stop = |id: u32| (!ignore_eos && tok.is_eos(id)) || barred.contains(&id);
+                let nc_media = self.nemochonk_media.as_deref();
+                let r = match &mut self.nemochonk {
+                    Some(b) => crate::nemochonk::spec_round(
+                        &b.0,
+                        &b.1,
+                        &b.2,
+                        &mut b.3,
+                        next_pos,
+                        &all_ids,
+                        max_tokens - generated - 1,
+                        nc_media,
+                        &is_stop,
+                        if nc_pick { Some(&mut draw) } else { None },
+                    ),
+                    None => None,
+                };
+                if let Some(r) = r {
+                    drafted += r.drafted;
+                    accepted += r.accepted.len();
+                    let mut stopped = false;
+                    for &id in &r.accepted {
+                        if self.confidence_on {
+                            confidence.push(0.0);
+                        }
+                        if !commit!(id) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break 'decode;
+                    }
+                    next_pos += r.accepted.len() + 1;
+                    hidden.fill(0.0);
+                    self.spec_forced = r.bonus;
+                    self.graph_logits = Some(r.logits);
+                    continue 'decode;
+                }
+            }
             match &mut mtp {
                 // ── Graph speculation: chain-draft, batch-verify on device ──
                 #[cfg(feature = "gpu")]
@@ -9987,6 +10158,7 @@ impl Pipeline {
             || mimo_spec
             || prompt_rows.is_some()
             || self.qwen4_media.is_some()
+            || self.nemochonk_media.is_some()
             || self.qwen4_exp.as_ref().is_some_and(|b| crate::qwen4_exp::position(&b.3) != forwarded)
         {
             self.clear_history();
@@ -15343,6 +15515,7 @@ impl Pipeline {
         if self.dory.is_some()
             || self.hy4.is_some()
             || self.maxwell.is_some()
+            || self.nemochonk.is_some()
             || self.inkling.is_some()
             || self.dash.is_some()
             || self.dsv41.is_some()
@@ -17347,7 +17520,7 @@ impl Pipeline {
         // DeepSeek-V4's hash layers route by TOKEN ID, so the id has to
         // reach the forward. It rides in slot 0 (the forward re-reads the
         // real embedding itself from the table).
-        if self.dsv4.is_some() || self.dsv41.is_some() || self.dory.is_some() || self.qwen4_exp.is_some() || self.glm5_next.is_some() || self.hy4.is_some() || self.maxwell.is_some() || self.inkling.is_some() {
+        if self.dsv4.is_some() || self.dsv41.is_some() || self.dory.is_some() || self.qwen4_exp.is_some() || self.glm5_next.is_some() || self.hy4.is_some() || self.maxwell.is_some() || self.nemochonk.is_some() || self.inkling.is_some() {
             let mut v = vec![0.0f32; self.hidden_size.max(1)];
             v[0] = id as f32;
             return v;
@@ -18785,6 +18958,9 @@ impl Pipeline {
         }
         if self.maxwell.is_some() {
             return Err("network split: the Maxwell mHC stack is not splittable yet".into());
+        }
+        if self.nemochonk.is_some() {
+            return Err("network split: the NemoChonk stack is not splittable yet".into());
         }
         if self.inkling.is_some() {
             return Err("network split: the Inkling looped stack is not splittable yet".into());
@@ -21619,6 +21795,7 @@ impl Pipeline {
             || self.glm5_next.is_some()
             || self.hy4.is_some()
             || self.maxwell.is_some()
+            || self.nemochonk.is_some()
             || self.inkling.is_some()
             || self.per_token_stack()
         {
@@ -23199,6 +23376,7 @@ impl Pipeline {
             || self.glm5_next.is_some()
             || self.hy4.is_some()
             || self.maxwell.is_some()
+            || self.nemochonk.is_some()
             || self.inkling.is_some()
             // Dynamic routing swaps FFN weights mid-sequence under the
             // packed graph; a blend has no single overlay. A STATIC skill
@@ -24092,6 +24270,7 @@ impl Pipeline {
                     && self.glm5_next.is_none()
                     && self.hy4.is_none()
                     && self.maxwell.is_none()
+                    && self.nemochonk.is_none()
                     && self.inkling.is_none()
                     && !self.per_token_stack())
         );
@@ -24126,6 +24305,15 @@ impl Pipeline {
             let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
             let mut logits = Vec::new();
             crate::maxwell::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true);
+            self.graph_logits = Some(logits);
+            return vec![0.0; self.hidden_size];
+        }
+        if let Some(b) = &mut self.nemochonk {
+            let _ = (task_mask, upto);
+            let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
+            let mut logits = Vec::new();
+            let nc_media = self.nemochonk_media.as_deref();
+            crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true, nc_media);
             self.graph_logits = Some(logits);
             return vec![0.0; self.hidden_size];
         }

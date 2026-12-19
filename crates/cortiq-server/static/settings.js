@@ -7,7 +7,8 @@
 const serverSettings = (() => {
   const CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
   const DEVICES = { cuda: "NVIDIA CUDA", 0: "tune.cpu" };
-  const DRAFTS = { dflash: "DFlash", mtp: "MTP", off: "tune.draftsOff" };
+  const DRAFTS = { dflash: "DFlash", mtp: "MTP", lookup: "tune.draftsLookup", off: "tune.draftsOff" };
+  const VISION = { on: "tune.on", off: "tune.off" };
   const ATTENTION = { off: "tune.attentionExact", all: "tune.attentionAll" };
 
   let data = null;        // GET /v1/cortiq/settings
@@ -171,18 +172,29 @@ const serverSettings = (() => {
     const named = (list, names) => list.map((v) => [v, (names[v] || "").startsWith("tune.") ? t(names[v]) : names[v] || v]);
     const contexts = [...new Set([...CONTEXTS.filter((n) => n < now.model_context), now.model_context])].map((n) => [String(n), t("tune.tokens", { n: num(n) })]);
     const threads = [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128].filter((n) => n < c.threads).concat(c.threads))].map((n) => [String(n), num(n)]);
-    const gb = [2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32, 40, 48, 64, 80, 96].map((n) => [String(n * 1024), `${num(n)} ${t("unit.gb")}`]);
     const gpus = { ...DEVICES, wgpu: /Mac/.test(navigator.userAgent) && info.device.api === "Metal" ? "Metal (wgpu)" : "Vulkan" };
     const cardChoices = c.cards || [];
+    const selected = (engine.cards || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 0);
+    const activeIds = (info.device.cards || []).filter((x) => x.active).map((x) => x.index);
+    const current = selected.length ? selected : (activeIds.length ? activeIds : cardChoices.map((x) => x.index));
+    const selectedCards = cardChoices.filter((x) => current.includes(x.index));
+    const totalGb = Math.ceil(selectedCards.reduce((s, x) => s + (x.memory_total_mb || 0), 0) / 1024)
+      || Math.ceil((info.device.memory_limit_mb || 0) / 1024);
+    const gbVals = [...new Set([
+      ...[2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32, 40, 48, 64, 80, 96, 112, 128, 160, 192, 256, 320, 384, 512]
+        .filter((n) => n <= Math.max(96, totalGb)),
+      ...(totalGb > 0 ? [totalGb] : []),
+    ])].sort((a, b) => a - b);
+    const gb = gbVals.map((n) => [String(n * 1024), `${num(n)} ${t("unit.gb")}`]);
     let cardsField = null;
     if (cardChoices.length > 1) {
-      const selected = (engine.cards || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 0);
-      const activeIds = (info.device.cards || []).filter((x) => x.active).map((x) => x.index);
-      const current = selected.length ? selected : (activeIds.length ? activeIds : cardChoices.map((x) => x.index));
       const toggle = (idx) => {
         const next = current.includes(idx) ? current.filter((x) => x !== idx) : [...current, idx].sort((a, b) => a - b);
         if (!next.length) return;
-        set("cards", next.join(","));
+        const patch = { cards: next.join(",") };
+        if (c.device.includes("cuda") && engine.device !== "cuda") patch.device = "cuda";
+        engine = { ...engine, ...patch };
+        render();
       };
       const chips = el("div", { class: "gpu-picks" }, ...cardChoices.map((card) =>
         el("button", {
@@ -195,6 +207,9 @@ const serverSettings = (() => {
       cardsField = field(t("tune.cards"), t("tune.cardsHelp"), engine.cards !== undefined, () => set("cards", ""), chips);
       cardsField.classList.add("wide");
     }
+    const draftHint = c.drafts.includes("mtp") && was.drafts === undefined ? "MTP" : "";
+    const depthChoices = c.draft_depth || [];
+    const visionChoices = c.vision || [];
     return [el("div", { class: "fields" },
       one("context", t("tune.context"), t("tune.contextHelp", { n: num(now.model_context) }), contexts, num(now.context), Number),
       one("slots", t("tune.slots"), t("tune.slotsHelp"), [1, 2, 3, 4, 6, 8].map((n) => [String(n), num(n)]), num(now.slots), Number),
@@ -202,7 +217,11 @@ const serverSettings = (() => {
       cardsField,
       c.memory || engine.memory_mb ? one("memory_mb", t("tune.memory"), t("tune.memoryHelp"), gb,
         info.device.memory_limit_mb ? `${num(info.device.memory_limit_mb / 1024, 1)} ${t("unit.gb")}` : "", Number) : null,
-      c.drafts.length ? one("drafts", t("tune.drafts"), t("tune.draftsHelp"), named(c.drafts, DRAFTS), "") : null,
+      c.drafts.length ? one("drafts", t("tune.drafts"), t("tune.draftsHelp"), named(c.drafts, DRAFTS), draftHint) : null,
+      depthChoices.length && engine.drafts !== "off" && engine.drafts !== "lookup"
+        ? one("draft_depth", t("tune.draftDepth"), t("tune.draftDepthHelp"), depthChoices.map((n) => [String(n), num(n)]), "3", Number) : null,
+      visionChoices.length ? one("vision", t("tune.vision"), t("tune.visionHelp"), named(visionChoices, VISION),
+        info.capabilities.vision ? t("tune.on") : t("tune.off")) : null,
       c.attention.length ? one("attention", t("tune.attention"), t("tune.attentionHelp"), named(c.attention, ATTENTION), "") : null,
       c.skill.length ? one("skill", t("tune.skill"), t("tune.skillHelp"), c.skill.map((s) => [s, s]), "") : null,
       one("threads", t("tune.threads"), t("tune.threadsHelp"), threads, num(now.threads), Number))];

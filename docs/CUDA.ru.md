@@ -978,6 +978,55 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `+ вытеснение загруженных страниц + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19,2 ток/с (TTFT 298,3 с) | 5 936 / 6 900 |
 | `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19,5 ток/с (21,6–23,3 тёплые чанки) | 5 936 / 6 948 |
 
+### NemoChonk на четырёх Tesla V100
+
+NemoChonk (`mistral_large5`: Flash 422B-A24B и Nano 95B-A7B) работает на процессоре, на CUDA и на Vulkan. Эксперты
+разложены по картам из `CMF_CUDA_DEVICES`; те, что не помещаются, проходят через кэш последних выборов, а промахи
+считают ядра хоста. Картинки и черновики лежат в двух файлах рядом с моделью, `.vision.cmf` и `.mtp.cmf`, и находятся
+по имени.
+
+```bash
+export CMF_NC_HF_REPO=mistralai/NemoChonk-Flash-422B-A24B-Preview   # шарды, которых нет на диске, читаются по диапазонам байт
+cortiq convert --model NemoChonk-Flash --quant q4tp --output nemochonk-q4tp.cmf
+cortiq convert --model NemoChonk-Flash --mtp-sidecar --output nemochonk-q4tp.mtp.cmf
+cortiq convert --model NemoChonk-Flash --vision-sidecar --output nemochonk-q4tp.vision.cmf
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 18080 --host 127.0.0.1
+```
+
+Генерация полного файла Flash `q4tp` на том же сервере, 200 токенов (80 с картинкой), ток/с:
+
+| запрос | без черновиков | с черновиками (MTP и поиск по запросу) |
+|---|---:|---:|
+| проза, прогретая | 12,3 | 15,3 |
+| проза | 8,8 | 11,4 |
+| правка кода | 9,4 | 12,3 |
+| картинка | 4,6 | 8,9 |
+
+С допуском экспертов TinyLFU/2-hit (`CMF_NC_CACHE_POLICY=tinylfu`, по умолчанию) и ядром Volta `m8n8k4` FP16 Tensor Core
+(`CMF_NC_WMMA=1`, по умолчанию, с динамическим FP16 `amax`-масштабированием по группам), контрольный замер A/B на
+160 токенов на том же сервере 4× V100 (`K=1` при переливе в CPU Tier-3): код на Rust `5,8 → 12,9` (TinyLFU) `→ 14,2 tok/s`
+(TinyLFU + WMMA, `avg_ver` `127,1 → 117,4 мс`), проза `8,6 → 11,6 tok/s`, `bench --ctx 128 --tokens 128 --core`
+`52,7 tok/s` (`110/110 = 100%`).
+
+Дополнительный A/B-замер аудита на 4× V100 (128 жадных токенов, `CMF_MAX_SEQ=65536`, `CMF_NC_CACHE_POLICY=tinylfu`,
+побайтно идентичный `sha256` во всех конфигурациях):
+
+- Точный AVX2+FMA CPU-декод + упреждающая подгрузка (холодный кэш, `K=1`, `M=16, min_layer=16`):
+  `CPU_EXACT=0, PREFETCH=0` `7,3 tok/s` → `CPU_EXACT=0, PREFETCH=1` `8,0 tok/s` → `CPU_EXACT=1, PREFETCH=0`
+  `11,6 tok/s` → `CPU_EXACT=1, PREFETCH=1` `12,4 tok/s` (+69,9 %, везде `sha256=30b26ab6d6996a65`).
+- Паритет на тёплом page cache и профиль маршрутизации (`CMF_NC_PROFILE` / `CMF_NC_PROFILE_SAVE`,
+  `CMF_NC_DYNAMIC_SLOTS`, запрос Rust LRU, везде `sha256=03d4b1f335fb1bf5`): холодный `WMMA=1` `13,8 tok/s`,
+  холодный `WMMA=0` `13,8 tok/s`, прогрев по профилю с равными слотами `25,7 tok/s`, прогрев по профилю +
+  `DYNAMIC_SLOTS=1` (`K=1`) **`28,3 tok/s`** (`K=2`: `23,8 tok/s`; `SPEC=0`: `26,6 tok/s`).
+- Покрыто CUDA-тестом `cuda_q4tp_cache_wmma_prefetch_spec_parity` (фикстура `Q4TiledP`: `ExpCache`, TinyLFU, асинхронный
+  промоутер, упреждающая подгрузка, Volta WMMA, `spec_verify` и откат).
+
+- **Один диалог за раз.** Карта держит кэши одного, поэтому `serve` берёт для этой модели один слот, что бы ни просили
+  `CMF_SERVE_SLOTS` и `--gpus`; остальные запросы ждут своей очереди.
+- **Окно 16 384 позиции.** Такой длины и кэши карты, и окно сервера; `CMF_NC_CTX` или `CMF_MAX_SEQ` меняет оба сразу, а
+  более длинное окно оставляет меньше места экспертам. Ответ на карте заканчивается на этой границе с
+  `finish_reason: "length"`. Более длинный запрос читает процессор, это медленно.
+
 ## Параметры
 
 | переменная | смысл |
@@ -1011,6 +1060,15 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B без лежащего рядом файла DFlash; черновики пишет голова MTP |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` и путь перплексии оценивают стек Fast Code по одному шагу генерации, а не чанками промпта на карте |
 | `CMF_DSV41_ROWS=N` | строк промпта DeepSeek-V4.1 на вызов: по умолчанию 512 на CUDA (не больше 1024), 64 на wgpu (не больше 256) |
+| `CMF_NC_CTX=N` | окно NemoChonk, и на карте, и у сервера: иначе `CMF_MAX_SEQ`, по умолчанию 16 384 |
+| `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk без черновиков; только с поиском по запросу. `CMF_NC_MTP=<путь>` задаёт файл черновиков |
+| `CMF_NC_MTP_K=N` | сколько черновиков за раунд даёт голова MTP у NemoChonk, от 1 до 7: по умолчанию по глубине головы и 1, если часть экспертов на хосте |
+| `CMF_NC_CPU_EXACT=0\|1` | точный AVX2+FMA float CPU-декод для промахов `q4tp` у NemoChonk (по умолчанию включён на x86_64 с AVX2+FMA) |
+| `CMF_NC_PREFETCH=0\|1` | упреждающая подгрузка экспертов для NemoChonk (по умолчанию включена, `CMF_NC_PREFETCH_M=16`, `CMF_NC_PREFETCH_MIN_LAYER=16`) |
+| `CMF_NC_PROFILE=<путь>`, `CMF_NC_PROFILE_SAVE=<путь>` | загрузка/сохранение профиля маршрутизации NemoChonk для прогрева слотов VRAM (автозагрузка `<model>.nc_profile`; `0` выключает) |
+| `CMF_NC_DYNAMIC_SLOTS=0\|1` | распределение слотов кэша VRAM по энтропии слоёв при загруженном профиле (по умолчанию включено) |
+| `CMF_NEMOCHONK_VISION=<путь>` | файл картинок NemoChonk, если он лежит не рядом с моделью; `0` выключает картинки |
+| `CMF_NC_IMAGE_MAX_SIZE=N` | самая длинная сторона картинки в пикселях, по умолчанию 1024 |
 | `CMF_DSV41_CTX=N` | на сколько позиций рассчитаны кэши DeepSeek-V4.1 на карте, иначе `CMF_MAX_SEQ`, по умолчанию 32 768 |
 | `CMF_DSV41_SPEC=N` | закрепить N черновиков DeepSeek-V4.1 на вызов; 0: черновик не загружается. Карта с подгрузкой экспертов загружает черновик, только когда его просят: N или `auto` — число по замерам раундов (иначе его место занимают эксперты; на RTX PRO 6000 с урезкой на 192 эксперта 52,8 ток/с с ним против 63,7 без). Без значения берётся число, дающее больше всего токенов в миллисекунду (`CMF_DSV41_SPEC_STAT=1` печатает раунды) |
 | `CMF_DSV41_PROFILE=<путь>` | профиль маршрутизации, по которому DeepSeek-V4.1 закрепляет экспертов и заполняет ярус RAM, самых горячих первыми (формат `CMF_QWEN_PROFILE`); по умолчанию `<файл>.profile` рядом с моделью, без него — равная доля каждого слоя |

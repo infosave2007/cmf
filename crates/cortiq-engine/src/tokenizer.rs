@@ -37,6 +37,9 @@ pub const TOOL_MARKUP_TOKENS: &[&str] = &[
     "</function>",
     "<param",
     "</param>",
+    "[TOOL_CALLS]",
+    "[CALL_ID]",
+    "[ARGS]",
 ];
 
 /// Thinking markers that decode as TEXT even when the vocabulary marks them
@@ -48,7 +51,7 @@ pub const TOOL_MARKUP_TOKENS: &[&str] = &[
 /// closer was dropped and the whole reply, the answer included, was filed
 /// under the reasoning with an empty `content`. This list gives every
 /// vocabulary the non-special behaviour.
-pub const THINK_MARKUP_TOKENS: &[&str] = &["<think>", "</think>"];
+pub const THINK_MARKUP_TOKENS: &[&str] = &["<think>", "</think>", "[THINK]", "[/THINK]"];
 
 /// Inkling 2's turn markers: a model turn is `<|message_model|>` (a tool
 /// call's name after it), then `<|content_thinking|>`, `<|content_text|>` or
@@ -125,6 +128,9 @@ pub struct Tokenizer {
     id_to_token: Vec<String>,
     /// BPE merge ranks: (left, right) → rank (lower merges first)
     ranks: HashMap<(String, String), u32>,
+    /// Mistral Tekken raw-byte BPE table: token bytes → rank (token id = num_special + rank)
+    tekken_num_special: usize,
+    tekken_ranks: HashMap<Vec<u8>, u32>,
     /// The SentencePiece merges over token ids (built on first use; `None`
     /// when a merge names a string outside the vocabulary — the string
     /// path then runs)
@@ -269,6 +275,37 @@ struct HfAddedToken {
     id: u32,
     content: String,
     special: bool,
+}
+
+#[derive(Deserialize)]
+struct TekkenJson {
+    config: TekkenConfig,
+    vocab: Vec<TekkenVocabEntry>,
+    #[serde(default)]
+    special_tokens: Vec<TekkenSpecialToken>,
+}
+
+#[derive(Deserialize)]
+struct TekkenConfig {
+    pattern: String,
+    #[serde(default)]
+    num_vocab_tokens: usize,
+    #[serde(default)]
+    default_num_special_tokens: usize,
+}
+
+#[derive(Deserialize)]
+struct TekkenVocabEntry {
+    rank: u32,
+    token_bytes: String,
+}
+
+#[derive(Deserialize)]
+struct TekkenSpecialToken {
+    rank: u32,
+    token_str: String,
+    #[serde(default)]
+    is_control: bool,
 }
 
 /// Collect EVERY Split regex from a pre_tokenizer subtree, in order.
@@ -499,10 +536,23 @@ impl Tokenizer {
         Self::from_json(s)
     }
 
-    /// Load tokenizer from JSON string.
+    /// Load tokenizer from JSON string (HF tokenizer.json or Mistral Tekken tekken.json).
     pub fn from_json(json: &str) -> Result<Self, TokenizerError> {
-        let hf: HfTokenizerJson =
-            serde_json::from_str(json).map_err(|e| TokenizerError::Parse(e.to_string()))?;
+        let trimmed = json.trim_start();
+        if trimmed.contains("\"default_num_special_tokens\"") && trimmed.contains("\"token_bytes\"") {
+            if let Ok(tok) = Self::from_tekken_json(json) {
+                return Ok(tok);
+            }
+        }
+        let hf: HfTokenizerJson = match serde_json::from_str(json) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(tok) = Self::from_tekken_json(json) {
+                    return Ok(tok);
+                }
+                return Err(TokenizerError::Parse(e.to_string()));
+            }
+        };
 
         let mut vocab = hf.model.vocab;
         let mut ranks = HashMap::new();
@@ -723,6 +773,8 @@ impl Tokenizer {
             vocab,
             id_to_token,
             ranks,
+            tekken_num_special: 0,
+            tekken_ranks: HashMap::new(),
             sp_ids: OnceLock::new(),
             added,
             added_ids,
@@ -768,6 +820,8 @@ impl Tokenizer {
             vocab,
             id_to_token,
             ranks: HashMap::new(),
+            tekken_num_special: 0,
+            tekken_ranks: HashMap::new(),
             sp_ids: OnceLock::new(),
             added: Vec::new(),
             added_ids: HashSet::new(),
@@ -793,6 +847,119 @@ impl Tokenizer {
             extra_eos: HashSet::new(),
             add_bos: false,
         }
+    }
+
+    fn from_tekken_json(json: &str) -> Result<Self, TokenizerError> {
+        use base64::Engine;
+        let tk: TekkenJson =
+            serde_json::from_str(json).map_err(|e| TokenizerError::Parse(e.to_string()))?;
+        let num_special = tk.config.default_num_special_tokens;
+        let (byte_to_char, char_to_byte) = bytes_to_unicode();
+        let total_cap = tk
+            .config
+            .num_vocab_tokens
+            .max(num_special + tk.vocab.len())
+            .max(1);
+        let mut vocab = HashMap::with_capacity(total_cap);
+        let mut id_to_token = vec![String::new(); total_cap];
+        let mut tekken_ranks = HashMap::with_capacity(tk.vocab.len());
+        let mut added = Vec::new();
+        let mut added_ids = HashSet::new();
+        let mut special_ids = HashSet::new();
+        let mut bos_token_id = None;
+        let mut eos_token_id = None;
+        let mut pad_token_id = None;
+
+        for st in &tk.special_tokens {
+            let id = st.rank;
+            if (id as usize) >= id_to_token.len() {
+                id_to_token.resize(id as usize + 1, String::new());
+            }
+            id_to_token[id as usize] = st.token_str.clone();
+            vocab.insert(st.token_str.clone(), id);
+            added_ids.insert(id);
+            if !st.token_str.starts_with("<SPECIAL_") {
+                added.push((st.token_str.clone(), id));
+            }
+            let markup = TOOL_MARKUP_TOKENS.contains(&st.token_str.as_str())
+                || THINK_MARKUP_TOKENS.contains(&st.token_str.as_str());
+            if st.is_control && !markup {
+                special_ids.insert(id);
+            }
+            match st.token_str.as_str() {
+                "<s>" | "[BOS]" => bos_token_id = Some(id),
+                "</s>" | "[EOS]" => eos_token_id = Some(id),
+                "<pad>" => pad_token_id = Some(id),
+                _ => {}
+            }
+        }
+        added.sort_by_key(|(c, _)| std::cmp::Reverse(c.len()));
+
+        for entry in &tk.vocab {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&entry.token_bytes)
+                .map_err(|e| TokenizerError::Parse(format!("tekken token_bytes base64: {e}")))?;
+            let id = num_special as u32 + entry.rank;
+            let tok_str: String = bytes.iter().map(|&b| byte_to_char[b as usize]).collect();
+            if (id as usize) >= id_to_token.len() {
+                id_to_token.resize(id as usize + 1, String::new());
+            }
+            id_to_token[id as usize] = tok_str.clone();
+            vocab.insert(tok_str, id);
+            tekken_ranks.insert(bytes, entry.rank);
+        }
+
+        let split_re = fancy_regex::Regex::new(&tk.config.pattern)
+            .map_err(|e| TokenizerError::Parse(format!("tekken regex: {e}")))?;
+
+        tracing::info!(
+            "Tekken tokenizer loaded: {} vocab ({} special + {} bpe), {} added, eos={:?}",
+            id_to_token.len(),
+            num_special,
+            tekken_ranks.len(),
+            added.len(),
+            eos_token_id
+        );
+
+        Ok(Self {
+            ink: OnceLock::new(),
+            ink_state: std::sync::atomic::AtomicU8::new(0),
+            vocab,
+            id_to_token,
+            ranks: HashMap::new(),
+            tekken_num_special: num_special,
+            tekken_ranks,
+            sp_ids: OnceLock::new(),
+            added,
+            added_ids,
+            special_ids,
+            split_res: vec![split_re],
+            split_drop_gap: vec![false],
+            ignore_merges: false,
+            eow_suffix: None,
+            lowercase: false,
+            collapse_ws: false,
+            metaspace: false,
+            sp_prepend: false,
+            sp_prepend_first: false,
+            nfc: false,
+            byte_to_char,
+            char_to_byte,
+            bos_token_id,
+            eos_token_id,
+            pad_token_id,
+            im_start_id: None,
+            im_end_id: None,
+            chat_template: None,
+            extra_eos: HashSet::new(),
+            add_bos: false,
+            muse: OnceLock::new(),
+            muse_part: Default::default(),
+        })
+    }
+
+    pub fn is_tekken(&self) -> bool {
+        !self.tekken_ranks.is_empty()
     }
 
     /// Encode text to token IDs.
@@ -1070,6 +1237,10 @@ impl Tokenizer {
         if piece.is_empty() {
             return;
         }
+        if self.is_tekken() {
+            self.bpe_piece_tekken(piece, out);
+            return;
+        }
         let mapped: Vec<String> = piece
             .bytes()
             .map(|b| self.byte_to_char[b as usize].to_string())
@@ -1137,6 +1308,54 @@ impl Tokenizer {
                 if !ok {
                     tracing::error!("tokenizer: no id for symbol {s:?} — dropped");
                 }
+            }
+        }
+    }
+
+    /// Tekken / tiktoken raw-byte BPE over one pre-token piece.
+    fn bpe_piece_tekken(&self, piece: &str, out: &mut Vec<u32>) {
+        let bytes = piece.as_bytes();
+        if let Some(&rank) = self.tekken_ranks.get(bytes) {
+            out.push(self.tekken_num_special as u32 + rank);
+            return;
+        }
+        let mut parts: Vec<(usize, usize)> = (0..bytes.len()).map(|i| (i, i + 1)).collect();
+        while parts.len() > 1 {
+            let mut best: Option<(u32, usize, usize, usize)> = None;
+            for i in 0..parts.len() - 1 {
+                let s = parts[i].0;
+                let e = parts[i + 1].1;
+                if let Some(&r) = self.tekken_ranks.get(&bytes[s..e]) {
+                    if best.map(|(br, _, _, _)| r < br).unwrap_or(true) {
+                        let ls = parts[i].0;
+                        let le = parts[i].1;
+                        best = Some((r, i, le - ls, e - parts[i + 1].0));
+                    }
+                }
+            }
+            let Some((_, idx, _, _)) = best else { break };
+            let target = &bytes[parts[idx].0..parts[idx + 1].1];
+            let target_left = &bytes[parts[idx].0..parts[idx].1];
+            let target_right = &bytes[parts[idx + 1].0..parts[idx + 1].1];
+            let _ = target;
+            let l_bytes = target_left.to_vec();
+            let r_bytes = target_right.to_vec();
+            let mut j = 0;
+            while j + 1 < parts.len() {
+                if &bytes[parts[j].0..parts[j].1] == l_bytes.as_slice()
+                    && &bytes[parts[j + 1].0..parts[j + 1].1] == r_bytes.as_slice()
+                {
+                    parts[j].1 = parts[j + 1].1;
+                    parts.remove(j + 1);
+                }
+                j += 1;
+            }
+        }
+        for (s, e) in parts {
+            if let Some(&rank) = self.tekken_ranks.get(&bytes[s..e]) {
+                out.push(self.tekken_num_special as u32 + rank);
+            } else {
+                tracing::error!("tekken: no id for byte slice {:?}", &bytes[s..e]);
             }
         }
     }
@@ -1654,13 +1873,151 @@ impl Tokenizer {
         enable_thinking: Option<bool>,
         reasoning_effort: Option<&str>,
     ) -> Result<Vec<u32>, String> {
+        let text = self.render_chat_or_tekken_json(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+        )?;
+        Ok(if self.chat_template.is_some() {
+            self.with_bos(self.encode(&text))
+        } else {
+            self.encode(&text)
+        })
+    }
+
+    /// Render JSON messages (with optional tools / thinking / reasoning effort)
+    /// into template-rendered text (Jinja `chat_template`, Tekken `[INST]`, or ChatML).
+    pub fn render_chat_or_tekken_json(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<String, String> {
         if let Some(tpl) = &self.chat_template {
             return self
                 .render_template_json(tpl, messages, tools, enable_thinking, reasoning_effort)
-                .map(|text| self.with_bos(self.encode(&text)))
                 .map_err(|e| format!("{e:#}"));
         }
-        Ok(self.chatml_json_fallback(messages, enable_thinking))
+        if self.is_tekken() && self.token_to_id("[INST]").is_some() {
+            return Ok(self.render_tekken_chat_json(messages, tools, enable_thinking, reasoning_effort));
+        }
+        let pairs: Vec<(String, String)> = messages
+            .iter()
+            .map(|m| {
+                (
+                    m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string(),
+                    m.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        let mut out = String::new();
+        for (role, content) in &pairs {
+            out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+        }
+        out.push_str("<|im_start|>assistant\n");
+        if matches!(enable_thinking, Some(false)) {
+            out.push_str("<think>\n\n</think>\n\n");
+        }
+        Ok(out)
+    }
+
+    fn render_tekken_chat_json(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> String {
+        let mut out = String::from("<s>");
+        let effort = reasoning_effort.or(match enable_thinking {
+            Some(false) => Some("low"),
+            Some(true) => Some("high"),
+            None => None,
+        });
+        if let Some(eff) = effort {
+            if self.token_to_id("[MODEL_SETTINGS]").is_some() {
+                out.push_str(&format!(
+                    "[MODEL_SETTINGS]{{\"reasoning_effort\":\"{eff}\"}}[/MODEL_SETTINGS]"
+                ));
+            }
+        }
+        let sys: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("system"))
+            .filter_map(|m| m.get("content").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !sys.is_empty() {
+            out.push_str("[SYSTEM_PROMPT]");
+            out.push_str(&sys.join("\n\n"));
+            out.push_str("[/SYSTEM_PROMPT]");
+        }
+        if let Some(ts) = tools {
+            if !ts.is_empty() {
+                let tools_json = serde_json::to_string(ts).unwrap_or_else(|_| "[]".to_string());
+                out.push_str("[AVAILABLE_TOOLS]");
+                out.push_str(&tools_json);
+                out.push_str("[/AVAILABLE_TOOLS]");
+            }
+        }
+        for m in messages {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            match role {
+                "system" => {}
+                "user" => {
+                    out.push_str("[INST]");
+                    out.push_str(content);
+                    out.push_str("[/INST]");
+                }
+                "assistant" => {
+                    out.push_str(content);
+                    if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                        for tc in tcs {
+                            let name = tc
+                                .get("function")
+                                .and_then(|f| f.get("name"))
+                                .or_else(|| tc.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let args = tc
+                                .get("function")
+                                .and_then(|f| f.get("arguments"))
+                                .or_else(|| tc.get("arguments"))
+                                .map(|v| match v {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
+                                .unwrap_or_else(|| "{}".to_string());
+                            let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0");
+                            out.push_str(&format!("[TOOL_CALLS]{name}[CALL_ID]{id}[ARGS]{args}"));
+                        }
+                    }
+                    out.push_str("</s>");
+                }
+                "tool" => {
+                    out.push_str("[TOOL_RESULTS]");
+                    if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
+                        out.push_str(&format!("[CALL_ID]{id}[TOOL_CONTENT]{content}"));
+                    } else {
+                        out.push_str(content);
+                    }
+                    out.push_str("[/TOOL_RESULTS]");
+                }
+                _ => {
+                    out.push_str(content);
+                }
+            }
+        }
+        if matches!(enable_thinking, Some(false))
+            && self.token_to_id("[THINK]").is_some()
+            && self.token_to_id("[/THINK]").is_some()
+        {
+            out.push_str("[THINK][/THINK]");
+        }
+        out
     }
 
     fn chatml_json_fallback(
@@ -1827,6 +2184,14 @@ impl Tokenizer {
                     tracing::error!("chat template render failed ({e}); ChatML fallback");
                 }
             }
+        }
+        if self.is_tekken() && self.token_to_id("[INST]").is_some() {
+            let json_msgs: Vec<serde_json::Value> = messages
+                .iter()
+                .map(|(r, c)| serde_json::json!({"role": r, "content": c}))
+                .collect();
+            let text = self.render_tekken_chat_json(&json_msgs, None, enable_thinking, None);
+            return self.encode(&text);
         }
         self.with_bos(self.chatml_fallback_opts(messages, enable_thinking))
     }
@@ -2828,6 +3193,68 @@ mod ink_tests {
         let mut pending = Vec::new();
         let streamed: String = [2u32, 3, 0, 5, 2, 4, 1, 5, 7].iter().map(|&i| t.decode_token_stream(i, &mut pending)).collect();
         assert_eq!(streamed, "<think>a</think>\n\nb");
+    }
+
+    #[test]
+    fn tekken_v15_bpe_special_utf8_stream_and_chat() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let mut vocab_entries = Vec::new();
+        for byte in 0..=255u8 {
+            vocab_entries.push(serde_json::json!({
+                "rank": byte,
+                "token_bytes": b64(&[byte]),
+            }));
+        }
+        // Merge 'h'+'e' -> 256, "he"+'l' -> 257, "П" UTF-8 [0xD0, 0x9F] -> 258
+        vocab_entries.push(serde_json::json!({"rank": 256, "token_bytes": b64(b"he")}));
+        vocab_entries.push(serde_json::json!({"rank": 257, "token_bytes": b64(b"hel")}));
+        vocab_entries.push(serde_json::json!({"rank": 258, "token_bytes": b64("П".as_bytes())}));
+        let tk = serde_json::json!({
+            "config": {
+                "pattern": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+|\\s+",
+                "num_vocab_tokens": 270,
+                "default_num_special_tokens": 10,
+                "version": "v15"
+            },
+            "vocab": vocab_entries,
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>", "is_control": true},
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 3, "token_str": "[INST]", "is_control": true},
+                {"rank": 4, "token_str": "[/INST]", "is_control": true},
+                {"rank": 5, "token_str": "[THINK]", "is_control": false},
+                {"rank": 6, "token_str": "[/THINK]", "is_control": false},
+                {"rank": 7, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
+                {"rank": 8, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
+                {"rank": 9, "token_str": "<SPECIAL_9>", "is_control": true}
+            ]
+        });
+        let t = Tokenizer::from_json(&tk.to_string()).unwrap();
+        assert_eq!(t.bos_token_id, Some(1));
+        assert_eq!(t.eos_token_id, Some(2));
+        // "hel" merges to rank 257 -> id 267; 'l' (108)->118, 'o'(111)->121
+        assert_eq!(t.encode("hello"), vec![267, 118, 121]);
+        assert_eq!(t.decode(&[267, 118, 121]), "hello");
+        // [THINK] and [/THINK] are is_control=false, so decode keeps them; <s>, [INST], </s> are stripped
+        let seq = t.encode("<s>[INST]hello[/INST][THINK]П[/THINK]</s>");
+        assert_eq!(seq, vec![1, 3, 267, 118, 121, 4, 5, 268, 6, 2]);
+        assert_eq!(t.decode(&seq), "hello[THINK]П[/THINK]");
+        // Split Russian UTF-8 bytes across two byte tokens
+        let mut pending = Vec::new();
+        let mut s = String::new();
+        for id in [10 + 0xD0u32, 10 + 0x9Fu32] {
+            s.push_str(&t.decode_token_stream(id, &mut pending));
+        }
+        assert_eq!(s, "П");
+        // Chat template produces <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][INST]...[/INST]
+        let chat_ids = t.apply_chat_template(&[
+            ("system".into(), "Be concise".into()),
+            ("user".into(), "hello".into()),
+        ]);
+        assert_eq!(chat_ids[0], 1);
+        assert!(chat_ids.contains(&7) && chat_ids.contains(&8) && chat_ids.contains(&3) && chat_ids.contains(&4));
     }
 }
 

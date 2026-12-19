@@ -7,7 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.54] — 2026-12-19
+
 ### Added
+- NemoChonk (`mistral_large5`, Flash 422B-A24B and Nano 95B-A7B): conversion to `q4tp`, `q2tp`, `mxfp4` and `q8_2f`, the
+  engine on the processor, CUDA (one card or several) and Vulkan, images from a `.vision.cmf` file and drafts from a
+  `.mtp.cmf` file beside the model, prompt-lookup drafts, TinyLFU expert cache admission, exact AVX2+FMA CPU decode
+  (`CMF_NC_CPU_EXACT`), zero-shot lookahead prefetch (`CMF_NC_PREFETCH`, `M=16, min_layer=16`), persistent routing
+  profile pre-warming (`CMF_NC_PROFILE` / `CMF_NC_PROFILE_SAVE`), entropy-weighted dynamic VRAM slots
+  (`CMF_NC_DYNAMIC_SLOTS`), adaptive MTP depth (auto-clamped to `K=1` under CPU Tier-3 overflow), Volta `m8n8k4` FP16
+  Tensor Core `spec_verify` (`nc_q4tp_wmma_8` with dynamic per-group FP16 `amax` scaling), and a `Q4TiledP` CUDA
+  fixture test (`cuda_q4tp_cache_wmma_prefetch_spec_parity`). Full Flash `q4tp` on four Tesla V100: `5.0–5.8 → 14.2 tok/s`
+  on code (LRU → TinyLFU + WMMA), `7.3 → 11.6` (`CPU_EXACT=1`) `→ 12.4 tok/s` (+`PREFETCH=1`), and `13.8` (cold)
+  `→ 25.7` (warm profile, uniform slots) `→ 28.3 tok/s` (warm profile + `DYNAMIC_SLOTS=1`, `K=1`; byte-identical
+  greedy output across `WMMA=1/0`, `SPEC=1/0`, `K=1/2`, and warm/cold profiles); `52.7 tok/s` on `bench --core`.
+- Mistral's Tekken tokenizer (`tekken.json`); the server reads its `[THINK]` blocks as reasoning and its `[TOOL_CALLS]`
+  as tool calls, streamed or not.
+- The server's settings page: drafts by prompt lookup, draft depth, images on or off, the choice of cards.
 - Muse Glimmer 1.5 30B (text): `cortiq convert` folds its normalized embedding, sandwich norms and output gate into the
   file, and the CPU, CUDA and Vulkan graphs run it. Its replies decode as `<think>` and `<tool_call>`, so `cortiq run`
   and `cortiq serve` give reasoning, text and tool calls apart. Its DFlash-2 drafter goes beside the file
@@ -24,6 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`CMF_GPTQ_STREAM=0`: as before). The files are the same.
 - `cortiq quantize-gptq --codec q4tp --also-output q2tp=PATH`: the q2tp file of the same calibration, for the price of
   one more sweep of its gate and up projections.
+- Qwen4-35B-A3B on CUDA: an 8-bit (`q8_2f`) file whose experts do not fit the card keeps them in a cache there instead of
+  going to the host: on a Tesla V100 32 GB 2.3 → 74.0 tok/s, 101.4 with drafts (`CMF_QWEN_TUBE_ARENA=1` forces it). On
+  Volta the `q8_2f` matrices of a verify run on the tensor cores (`CMF_QWEN_MV_TC=0|1`): four cards 120.1 → 150.7 tok/s
+  with drafts.
+
+### Changed
+- CUDA cards before Ampere: the prefetch of `hyb` kernels is off by default, for every model.
 
 ### Fixed
 - Chat templates that pass a bare `a if b else c` as a keyword argument (`namespace(name=id if id else '')`,

@@ -32,19 +32,27 @@ fn given() -> Engine {
     let is = |k: &str, want: &str| var(k).as_deref() == Some(want);
     let drafts = if is("CMF_DFLASH", "1") {
         Some("dflash")
-    } else if is("CMF_MTP", "0") || is("CMF_QWEN_MTP", "0") {
+    } else if is("CMF_NC_SPEC", "0") || is("CMF_MTP", "0") || is("CMF_QWEN_MTP", "0") {
         Some("off")
-    } else if is("CMF_DFLASH", "0") || is("CMF_DFLASH_PICK", "mtp") {
+    } else if is("CMF_NC_MTP", "0") && is("CMF_NC_SPEC", "1") {
+        Some("lookup")
+    } else if is("CMF_DFLASH", "0") || is("CMF_DFLASH_PICK", "mtp") || is("CMF_NC_SPEC", "1") {
         Some("mtp")
     } else {
         None
     };
+    let vision = std::env::var("CMF_NEMOCHONK_VISION").ok().and_then(|v| {
+        let t = v.trim();
+        (t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off")).then(|| "off".to_string())
+    });
     Engine {
         context: var("CMF_MAX_SEQ").and_then(|v| v.parse().ok()),
         device: var("CMF_GPU").map(|v| if v == "off" { "0".into() } else { v }),
         memory_mb: var("CMF_GPU_VRAM_MB").and_then(|v| v.parse().ok()),
         cards: var("CMF_CUDA_DEVICES"),
         drafts: drafts.map(str::to_string),
+        draft_depth: var("CMF_NC_MTP_K").and_then(|v| v.parse().ok()),
+        vision,
         slots: var("CMF_SERVE_SLOTS").and_then(|v| v.parse().ok()),
         threads: var("CMF_THREADS").and_then(|v| v.parse().ok()),
         attention: var("CMF_O1"),
@@ -57,11 +65,13 @@ fn given() -> Engine {
 fn environment(e: &Engine) -> Vec<(&'static str, Option<String>)> {
     let text = |n: Option<usize>| n.map(|n| n.to_string());
     let zero = || Some("0".to_string());
-    let (mtp, flash) = match e.drafts.as_deref() {
-        Some("off") => (zero(), zero()),
-        Some("mtp") => (None, zero()),
-        Some("dflash") => (None, Some("1".to_string())),
-        _ => (None, None),
+    let one = || Some("1".to_string());
+    let (mtp, flash, nc_spec, nc_mtp) = match e.drafts.as_deref() {
+        Some("off") => (zero(), zero(), None, None),
+        Some("lookup") => (None, zero(), one(), zero()),
+        Some("mtp") => (None, zero(), None, None),
+        Some("dflash") => (None, one(), None, None),
+        _ => (None, None, None, None),
     };
     vec![
         ("CMF_MAX_SEQ", text(e.context)),
@@ -72,6 +82,10 @@ fn environment(e: &Engine) -> Vec<(&'static str, Option<String>)> {
         ("CMF_QWEN_MTP", mtp),
         ("CMF_DFLASH", flash),
         ("CMF_DFLASH_PICK", None),
+        ("CMF_NC_SPEC", nc_spec),
+        ("CMF_NC_MTP", nc_mtp),
+        ("CMF_NC_MTP_K", text(e.draft_depth)),
+        ("CMF_NEMOCHONK_VISION", (e.vision.as_deref() == Some("off")).then(|| "0".to_string())),
         ("CMF_SERVE_SLOTS", text(e.slots)),
         ("CMF_THREADS", text(e.threads)),
         ("CMF_O1", None),
@@ -86,6 +100,8 @@ fn over(a: Engine, b: Engine) -> Engine {
         memory_mb: a.memory_mb.or(b.memory_mb),
         cards: a.cards.or(b.cards),
         drafts: a.drafts.or(b.drafts),
+        draft_depth: a.draft_depth.or(b.draft_depth),
+        vision: a.vision.or(b.vision),
         slots: a.slots.or(b.slots),
         threads: a.threads.or(b.threads),
         attention: a.attention.or(b.attention),
@@ -373,16 +389,35 @@ pub fn choices(model: &cortiq_core::CmfModel, pipe: &cortiq_engine::Pipeline, no
     }
     device.push("0".into());
     let beside = |kind: &str| model.path.with_extension(format!("{kind}.cmf")).exists();
+    let is_nc = pipe.nemochonk.is_some();
+    let nc_mtp = is_nc && cortiq_engine::nemochonk::mtp_sidecar_beside(&model.path).is_some();
+    let nc_vis = is_nc && cortiq_engine::nemochonk_vision::sidecar_beside(&model.path).is_some();
     let mut drafts = Vec::new();
     if beside("dflash") {
         drafts.push("dflash".to_string());
     }
-    if pipe.mtp.is_some() || beside("mtp") {
+    if pipe.mtp.is_some() || beside("mtp") || nc_mtp {
         drafts.push("mtp".into());
+    }
+    if is_nc {
+        drafts.push("lookup".into());
     }
     if !drafts.is_empty() {
         drafts.push("off".into());
     }
+    let draft_depth = if nc_mtp {
+        let mut d = vec![1, 2, 3, 4, 5];
+        if let Some(k) = now.draft_depth
+            && !d.contains(&k)
+        {
+            d.push(k);
+            d.sort();
+        }
+        d
+    } else {
+        Vec::new()
+    };
+    let vision = if nc_vis { vec!["on".to_string(), "off".into()] } else { Vec::new() };
     let attention = if pipe.o1_refusal().is_none() { vec!["off".to_string(), "all".into()] } else { Vec::new() };
     // A value of the command line the lists do not have stays choosable.
     let with = |mut list: Vec<String>, now: &Option<String>| {
@@ -405,6 +440,8 @@ pub fn choices(model: &cortiq_core::CmfModel, pipe: &cortiq_engine::Pipeline, no
         device: with(device, &now.device),
         cards,
         drafts: with(drafts, &now.drafts),
+        draft_depth,
+        vision: with(vision, &now.vision),
         attention: with(attention, &now.attention),
         skill: model.header.skills.iter().map(|s| s.id.clone()).collect(),
         memory: !metal && cortiq_engine::gpu::active_device_label().is_some(),
@@ -529,6 +566,28 @@ mod tests {
         );
         assert!(command_line(typed, &p, true).starts_with("$env:CMF_MAX_SEQ='65536'; $env:CMF_GPU='cuda';"));
         assert_eq!(command_line(words("serve a.cmf"), &plan("a.cmf", Engine::default()), false), "cortiq serve a.cmf");
+    }
+
+    #[test]
+    fn nemochonk_settings_map_to_env_and_command_line() {
+        let words = |s: &str| s.split(' ').map(OsString::from).collect::<Vec<_>>();
+        let e = Engine {
+            drafts: Some("lookup".into()),
+            draft_depth: Some(3),
+            vision: Some("off".into()),
+            ..Engine::default()
+        };
+        let env = environment(&e);
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).and_then(|(_, v)| v.as_deref());
+        assert_eq!(get("CMF_DFLASH"), Some("0"));
+        assert_eq!(get("CMF_NC_SPEC"), Some("1"));
+        assert_eq!(get("CMF_NC_MTP"), Some("0"));
+        assert_eq!(get("CMF_NC_MTP_K"), Some("3"));
+        assert_eq!(get("CMF_NEMOCHONK_VISION"), Some("0"));
+        assert_eq!(
+            command_line(words("serve nc.cmf"), &plan("nc.cmf", e), false),
+            "CMF_DFLASH=0 CMF_NC_SPEC=1 CMF_NC_MTP=0 CMF_NC_MTP_K=3 CMF_NEMOCHONK_VISION=0 cortiq serve nc.cmf"
+        );
     }
 
     #[test]

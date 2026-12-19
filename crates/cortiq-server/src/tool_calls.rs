@@ -34,6 +34,11 @@ use serde_json::{Map, Value};
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
+const TEKKEN_THINK_OPEN: &str = "[THINK]";
+const TEKKEN_THINK_CLOSE: &str = "[/THINK]";
+const TEKKEN_TOOL_CALLS: &str = "[TOOL_CALLS]";
+const TEKKEN_CALL_ID: &str = "[CALL_ID]";
+const TEKKEN_ARGS: &str = "[ARGS]";
 
 // MiniMax-M3 deliberately uses a separate, namespaced wire grammar.  Its
 // namespace is ordinary decoded text (rather than a tokenizer special token),
@@ -698,6 +703,8 @@ pub fn extract_tool_calls(text: &str, tools: Option<&[Value]>) -> (String, Vec<V
     calls.extend(minicpm);
     let (plain_mid, lfm) = extract_lfm(&plain_mid, tools.unwrap_or(&[]));
     calls.extend(lfm);
+    let (plain_mid, tekken) = extract_tekken_tool_calls(&plain_mid);
+    calls.extend(tekken);
     let mut plain = String::with_capacity(text.len());
     plain.push_str(&text[..start]);
     plain.push_str(&plain_mid);
@@ -706,13 +713,21 @@ pub fn extract_tool_calls(text: &str, tools: Option<&[Value]>) -> (String, Vec<V
 }
 
 /// Byte range of `text` that is answer rather than reasoning: after the
-/// first `</think>` when there is one (the opening tag may have been in
-/// the prompt), before an unterminated `<think>` otherwise.
+/// first `</think>` / `[/THINK]` when there is one (the opening tag may have
+/// been in the prompt), before an unterminated `<think>` / `[THINK]` otherwise.
 fn content_region(text: &str) -> (usize, usize) {
-    if let Some(p) = text.find(THINK_CLOSE) {
-        return (p + THINK_CLOSE.len(), text.len());
+    if let Some((p, len)) = [THINK_CLOSE, TEKKEN_THINK_CLOSE]
+        .iter()
+        .filter_map(|tag| text.find(tag).map(|p| (p, tag.len())))
+        .min_by_key(|&(p, _)| p)
+    {
+        return (p + len, text.len());
     }
-    if let Some(p) = text.find(THINK_OPEN) {
+    if let Some(p) = [THINK_OPEN, TEKKEN_THINK_OPEN]
+        .iter()
+        .filter_map(|tag| text.find(tag))
+        .min()
+    {
         return (0, p);
     }
     (0, text.len())
@@ -733,6 +748,93 @@ fn openai_call(name: &str, args: &Value) -> Value {
             "arguments": serde_json::to_string(args).unwrap_or_else(|_| "{}".into()),
         }
     })
+}
+
+fn openai_call_with_id(id: Option<&str>, name: &str, args: &Value) -> Value {
+    match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => serde_json::json!({
+            "id": explicit,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": serde_json::to_string(args).unwrap_or_else(|_| "{}".into()),
+            }
+        }),
+        None => openai_call(name, args),
+    }
+}
+
+/// Mistral / Tekken `[TOOL_CALLS]` grammar:
+/// * JSON array or object: `[TOOL_CALLS][{"name": "...", "arguments": {...}}]`
+/// * Tekken v15 native: `[TOOL_CALLS]<name>[CALL_ID]<id>[ARGS]<json>` or
+///   `[TOOL_CALLS]<name>[ARGS]<json>`.
+/// Any unparseable `[TOOL_CALLS]` marker stays verbatim in text.
+fn extract_tekken_tool_calls(text: &str) -> (String, Vec<Value>) {
+    let mut rest = text;
+    let mut plain = String::new();
+    let mut calls = Vec::new();
+    while let Some(i) = rest.find(TEKKEN_TOOL_CALLS) {
+        plain.push_str(&rest[..i]);
+        let after = &rest[i + TEKKEN_TOOL_CALLS.len()..];
+        let trimmed = after.trim_start();
+        let lead_ws = after.len() - trimmed.len();
+        if trimmed.starts_with('[') || trimmed.starts_with('{') {
+            let mut de = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+            if let Some(Ok(val)) = de.next() {
+                let consumed = lead_ws + de.byte_offset();
+                let mut extracted = Vec::new();
+                let push_obj = |obj: &Value, out: &mut Vec<Value>| -> bool {
+                    let Some(name) = obj.get("name").and_then(|n| n.as_str()).filter(|s| !s.is_empty()) else {
+                        return false;
+                    };
+                    let id = obj.get("id").and_then(|v| v.as_str());
+                    let args = call_arguments(obj);
+                    out.push(openai_call_with_id(id, name, &args));
+                    true
+                };
+                let ok = match &val {
+                    Value::Array(arr) if !arr.is_empty() => arr.iter().all(|v| push_obj(v, &mut extracted)),
+                    Value::Object(_) => push_obj(&val, &mut extracted),
+                    _ => false,
+                };
+                if ok && !extracted.is_empty() {
+                    calls.extend(extracted);
+                    rest = &after[consumed..];
+                    continue;
+                }
+            }
+            plain.push_str(TEKKEN_TOOL_CALLS);
+            rest = after;
+            continue;
+        }
+        let next_marker = after.find(TEKKEN_TOOL_CALLS).unwrap_or(after.len());
+        let seg = &after[..next_marker];
+        if let Some(args_pos) = seg.find(TEKKEN_ARGS) {
+            let header = &seg[..args_pos];
+            let (raw_name, raw_id) = match header.split_once(TEKKEN_CALL_ID) {
+                Some((n, id)) => (n.trim(), Some(id.trim())),
+                None => (header.trim(), None),
+            };
+            let after_args = &after[args_pos + TEKKEN_ARGS.len()..];
+            let args_trim = after_args.trim_start();
+            let args_ws = after_args.len() - args_trim.len();
+            if !raw_name.is_empty() && args_trim.starts_with('{') {
+                let mut de = serde_json::Deserializer::from_str(args_trim).into_iter::<Value>();
+                if let Some(Ok(args_val)) = de.next()
+                    && args_val.is_object()
+                {
+                    calls.push(openai_call_with_id(raw_id, raw_name, &args_val));
+                    let consumed = args_pos + TEKKEN_ARGS.len() + args_ws + de.byte_offset();
+                    rest = &after[consumed..];
+                    continue;
+                }
+            }
+        }
+        plain.push_str(TEKKEN_TOOL_CALLS);
+        rest = after;
+    }
+    plain.push_str(rest);
+    (plain, calls)
 }
 
 // ─── Hermes / Qwen ───────────────────────────────────────────────────
@@ -1381,7 +1483,15 @@ pub struct ToolHoldback {
     in_think: bool,
 }
 
-const MARKERS: &[&str] = &["<tool_call>", "<function ", "<function\n", "<function\t", LFM_OPEN, AION_OPEN];
+const MARKERS: &[&str] = &[
+    "<tool_call>",
+    "<function ",
+    "<function\n",
+    "<function\t",
+    LFM_OPEN,
+    AION_OPEN,
+    TEKKEN_TOOL_CALLS,
+];
 
 impl ToolHoldback {
     pub fn new() -> Self {
@@ -1398,9 +1508,15 @@ impl ToolHoldback {
         let mut out = String::new();
         loop {
             let think = if self.in_think {
-                self.tail.find(THINK_CLOSE).map(|p| (p, THINK_CLOSE.len()))
+                [THINK_CLOSE, TEKKEN_THINK_CLOSE]
+                    .iter()
+                    .filter_map(|tag| self.tail.find(tag).map(|p| (p, tag.len())))
+                    .min_by_key(|&(p, _)| p)
             } else {
-                self.tail.find(THINK_OPEN).map(|p| (p, THINK_OPEN.len()))
+                [THINK_OPEN, TEKKEN_THINK_OPEN]
+                    .iter()
+                    .filter_map(|tag| self.tail.find(tag).map(|p| (p, tag.len())))
+                    .min_by_key(|&(p, _)| p)
             };
             let marker = if self.in_think {
                 None
@@ -1423,7 +1539,15 @@ impl ToolHoldback {
         // Keep a marker's worth of tail (minus one byte) unsent.
         let keep = MARKERS
             .iter()
-            .chain([THINK_OPEN, THINK_CLOSE].iter())
+            .chain(
+                [
+                    THINK_OPEN,
+                    THINK_CLOSE,
+                    TEKKEN_THINK_OPEN,
+                    TEKKEN_THINK_CLOSE,
+                ]
+                .iter(),
+            )
             .map(|m| m.len())
             .max()
             .unwrap()
@@ -2184,5 +2308,59 @@ mod tests {
         let (content, calls) = stream(&["Привет, ", "мир — ", "tools?"], &tools);
         assert!(calls.is_empty());
         assert_eq!(content, "Привет, мир — tools?");
+    }
+
+    #[test]
+    fn tekken_tool_calls_native_and_json_array() {
+        let (plain, calls) = extract_tool_calls(
+            "[THINK]need weather[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+            None,
+        );
+        assert_eq!(plain, "[THINK]need weather[/THINK]");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["city"], "Paris");
+
+        let (plain, calls) = extract_tool_calls(
+            "[TOOL_CALLS]get_weather[CALL_ID]id1[ARGS]{\"city\":\"Paris\"}[TOOL_CALLS]get_time[ARGS]{\"tz\":\"UTC\"}",
+            None,
+        );
+        assert_eq!(plain, "");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "id1");
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[1]["function"]["name"], "get_time");
+
+        let (plain, calls) = extract_tool_calls(
+            "[TOOL_CALLS][{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}]",
+            None,
+        );
+        assert_eq!(plain, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+
+        // Unparseable marker stays verbatim as text.
+        let (plain, calls) = extract_tool_calls("oops [TOOL_CALLS]broken", None);
+        assert!(calls.is_empty());
+        assert_eq!(plain, "oops [TOOL_CALLS]broken");
+    }
+
+    #[test]
+    fn holdback_streams_tekken_think_and_tool_call() {
+        let tools = weather_tools();
+        let (content, calls) = stream(
+            &[
+                "[THI",
+                "NK]plan[/TH",
+                "INK][TOOL_",
+                "CALLS]get_weather[AR",
+                "GS]{\"city\":\"Paris\"}",
+            ],
+            &tools,
+        );
+        assert_eq!(content, "[THINK]plan[/THINK]");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
     }
 }

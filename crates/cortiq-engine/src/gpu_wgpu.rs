@@ -101,6 +101,8 @@ pub(crate) mod gigaam;
 pub(crate) mod dory;
 /// Inkling-2-Mini's resident stack.
 pub(crate) mod inkling;
+/// Mistral 5 / NemoChonk (`mistral_large5`) stack.
+pub(crate) mod nemochonk;
 pub(crate) mod uocr;
 pub(crate) mod broute;
 #[cfg(target_os = "macos")]
