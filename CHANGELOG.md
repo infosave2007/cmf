@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- NemoChonk (`mistral_large5`, Flash 422B-A24B and Nano 95B-A7B): conversion to `q4tp`, `q2tp`, `mxfp4` and `q8_2f`, the
+  engine on the processor, CUDA (one card or several) and Vulkan, images from a `.vision.cmf` file and drafts from a
+  `.mtp.cmf` file beside the model, prompt-lookup drafts. Full Flash `q4tp` on four Tesla V100: prose at 8.8–12.3 tok/s,
+  11.4–15.3 with drafts.
+- Mistral's Tekken tokenizer (`tekken.json`); the server reads its `[THINK]` blocks as reasoning and its `[TOOL_CALLS]`
+  as tool calls, streamed or not.
+- The server's settings page: drafts by prompt lookup, draft depth, images on or off, the choice of cards.
+
+### Changed
+- CUDA cards before Ampere: the prefetch of `hyb` kernels is off by default, for every model.
+
 ### Fixed
 - Table memory: an unknown Russian word with "ё" was named twice in a refusal, the second time with "е".
 

@@ -15,7 +15,14 @@ use cortiq_core::CmfModel;
 use cortiq_engine::nemochonk::{forward_prompt, forward_token, load, ARCH_NAME};
 use cortiq_engine::Pipeline;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// The card holds one model's conversation at a time: the tests take turns.
+static CARD: Mutex<()> = Mutex::new(());
+
+fn card_turn() -> MutexGuard<'static, ()> {
+    CARD.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 struct Rng(u64);
 impl Rng {
@@ -638,6 +645,11 @@ fn verify_case(name: &str, geom: SynthGeom, tokens: &[u32], tol: f32) {
     )
     .unwrap();
     assert!(pipe.nemochonk.is_some());
+    // What a server promises is what the card keeps.
+    assert_eq!(
+        pipe.kv_cache.max_seq_len,
+        cortiq_engine::nemochonk::context().min(model.arch().max_position_embeddings)
+    );
     let pipe_logits = pipe.prefill_next_logits(tokens, None);
     let pipe_diff = pipe_logits
         .iter()
@@ -651,6 +663,7 @@ fn verify_case(name: &str, geom: SynthGeom, tokens: &[u32], tol: f32) {
 
 #[test]
 fn nemochonk_f32_flash_and_nano_reference_parity() {
+    let _turn = card_turn();
     let tokens = [3u32, 17, 42, 19, 88, 5, 12]; // 7 tokens (> topk=4 so sparse indexer triggers)
     verify_case(
         "f32_flash_logit_lb",
@@ -722,15 +735,79 @@ fn nemochonk_f32_flash_and_nano_reference_parity() {
     );
 }
 
+/// The card and its turn, or `None` without `CMF_GPU=cuda|wgpu`.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+fn card() -> Option<MutexGuard<'static, ()>> {
+    let want = matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda" | "wgpu"));
+    if !want || !cortiq_engine::gpu::enabled() {
+        eprintln!("gpu: set CMF_GPU=cuda or CMF_GPU=wgpu to run the nemochonk card tests");
+        return None;
+    }
+    Some(card_turn())
+}
+
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+fn card_geom(router_bias_space: &'static str, decay_lb: Option<f32>) -> SynthGeom {
+    SynthGeom {
+        dim: 64,
+        hidden_dim: 128,
+        vocab: 280,
+        num_residuals: 3,
+        max_forget: 0.1,
+        clamp_scale: 16.0,
+        gdp_qk_heads: 4,
+        gdp_v_heads: 4,
+        gdp_qk_hd: 32,
+        gdp_v_hd: 16,
+        gdp_conv_k: 4,
+        gdp_nh: 3,
+        decay_lb,
+        mqa_heads: 4,
+        mqa_kv_heads: 1,
+        mqa_hd: 32,
+        ix_nh: 2,
+        ix_hd: 32,
+        ix_topk: 4,
+        num_experts: 8,
+        top_k: 2,
+        routed_scale: 3.16,
+        latent_dim: 32,
+        exp_hidden_dim: 64,
+        router_bias_space,
+        use_mxfp4_experts: false,
+        quantize_q8: true,
+    }
+}
+
+/// The processor with float activations, as the card computes: its int8 split alone is 0.02 off on ARM.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+#[allow(clippy::too_many_arguments)]
+fn forward_token_cpu(
+    g: &cortiq_engine::nemochonk::Globals,
+    layers: &[cortiq_engine::nemochonk::Layer],
+    cfg: &cortiq_engine::nemochonk::Cfg,
+    state: &mut cortiq_engine::nemochonk::State,
+    token: u32,
+    position: usize,
+    logits: &mut Vec<f32>,
+    want: bool,
+) {
+    cortiq_engine::qtensor::with_float_activations(|| {
+        cortiq_engine::nemochonk::forward_token_cpu(g, layers, cfg, state, token, position, None, logits, want)
+    })
+}
+
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+}
+
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 #[test]
 fn gpu_matches_cpu_q8_2f() {
-    use cortiq_engine::nemochonk::{forward_prompt_cpu, forward_token_cpu, State};
-    let want_gpu = matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda" | "wgpu"));
-    if !want_gpu || !cortiq_engine::gpu::enabled() {
-        eprintln!("gpu: set CMF_GPU=cuda or CMF_GPU=wgpu to run nemochonk GPU parity");
-        return;
-    }
+    use cortiq_engine::nemochonk::State;
+    let Some(_turn) = card() else { return };
     let tokens: Vec<u32> = (0..22u32).map(|i| 16 + (i * 7) % 240).collect(); // > 16 triggers big prefill path too
     for (name, bias_space, decay_lb) in [
         ("cuda_q8_logit_lb", "logit", Some(-20.0)),
@@ -740,35 +817,7 @@ fn gpu_matches_cpu_q8_2f() {
         let _ = std::fs::remove_dir_all(&dir_path);
         std::fs::create_dir_all(&dir_path).unwrap();
         let cmf_path = dir_path.join("model.cmf");
-        let geom = SynthGeom {
-            dim: 64,
-            hidden_dim: 128,
-            vocab: 280,
-            num_residuals: 3,
-            max_forget: 0.1,
-            clamp_scale: 16.0,
-            gdp_qk_heads: 4,
-            gdp_v_heads: 4,
-            gdp_qk_hd: 32,
-            gdp_v_hd: 16,
-            gdp_conv_k: 4,
-            gdp_nh: 3,
-            decay_lb,
-            mqa_heads: 4,
-            mqa_kv_heads: 1,
-            mqa_hd: 32,
-            ix_nh: 2,
-            ix_hd: 32,
-            ix_topk: 4,
-            num_experts: 8,
-            top_k: 2,
-            routed_scale: 3.16,
-            latent_dim: 32,
-            exp_hidden_dim: 64,
-            router_bias_space: bias_space,
-            use_mxfp4_experts: false,
-            quantize_q8: true,
-        };
+        let geom = card_geom(bias_space, decay_lb);
         let (model, _) = build_synthetic_cmf(&cmf_path, &geom);
         let (g, layers, cfg, _) = load(&model, model.arch()).unwrap();
 
@@ -776,7 +825,7 @@ fn gpu_matches_cpu_q8_2f() {
         let mut st_cpu = State::new(&layers, &cfg);
         let mut cpu_tok = Vec::new();
         for (p, &tid) in tokens.iter().enumerate() {
-            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu, tid, p, None, &mut cpu_tok, dbg || p + 1 == tokens.len());
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu, tid, p, &mut cpu_tok, dbg || p + 1 == tokens.len());
         }
 
         let st_gpu_tok = State::new(&layers, &cfg);
@@ -785,7 +834,7 @@ fn gpu_matches_cpu_q8_2f() {
             let mut st_cpu_step = State::new(&layers, &cfg);
             let mut c_step = Vec::new();
             for (p, &tid) in tokens.iter().enumerate() {
-                forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_step, tid, p, None, &mut c_step, true);
+                forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_step, tid, p, &mut c_step, true);
                 let ok = cortiq_engine::gpu::nemochonk_forward(
                     &g,
                     &layers,
@@ -822,7 +871,9 @@ fn gpu_matches_cpu_q8_2f() {
 
         let mut st_cpu_p = State::new(&layers, &cfg);
         let mut cpu_prompt = Vec::new();
-        forward_prompt_cpu(&g, &layers, &cfg, &mut st_cpu_p, &tokens, 0, None, &mut cpu_prompt);
+        cortiq_engine::qtensor::with_float_activations(|| {
+            cortiq_engine::nemochonk::forward_prompt_cpu(&g, &layers, &cfg, &mut st_cpu_p, &tokens, 0, None, &mut cpu_prompt)
+        });
 
         let st_gpu_p = State::new(&layers, &cfg);
         let mut gpu_prompt = Vec::new();
@@ -841,6 +892,12 @@ fn gpu_matches_cpu_q8_2f() {
         let prompt_diff = cpu_prompt.iter().zip(&gpu_prompt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(prompt_diff < 2e-3, "{name}: GPU big-prompt vs CPU diff={prompt_diff}");
 
+        if !cortiq_engine::gpu::cuda_active() {
+            let _ = std::fs::remove_dir_all(&dir_path);
+            eprintln!("[PASS] {name}: tok_diff={tok_diff:.6}, prompt_diff={prompt_diff:.6} (drafts are verified on CUDA only)");
+            continue;
+        }
+
         // Speculative multi-row verify + partial GDP rollback parity
         let prefix = &tokens[..10];
         let spec_batch = &tokens[10..14]; // 4 tokens
@@ -849,19 +906,19 @@ fn gpu_matches_cpu_q8_2f() {
         let mut cpu_rows: Vec<Vec<f32>> = Vec::new();
         let mut tmp_l = Vec::new();
         for (p, &tid) in prefix.iter().enumerate() {
-            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_sp, tid, p, None, &mut tmp_l, false);
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_sp, tid, p, &mut tmp_l, false);
         }
         for (i, &tid) in spec_batch.iter().enumerate() {
-            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_sp, tid, prefix.len() + i, None, &mut tmp_l, true);
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_sp, tid, prefix.len() + i, &mut tmp_l, true);
             cpu_rows.push(tmp_l.clone());
         }
         let mut st_cpu_rb = State::new(&layers, &cfg);
         for (p, &tid) in tokens[..12].iter().enumerate() {
-            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, p, None, &mut tmp_l, false);
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, p, &mut tmp_l, false);
         }
         let mut cpu_after_rb = Vec::new();
         for (i, &tid) in tail.iter().enumerate() {
-            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, 12 + i, None, &mut cpu_after_rb, i + 1 == tail.len());
+            forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, 12 + i, &mut cpu_after_rb, i + 1 == tail.len());
         }
 
         let st_gpu_sp = State::new(&layers, &cfg);
@@ -956,4 +1013,86 @@ fn gpu_matches_cpu_q8_2f() {
         let _ = std::fs::remove_dir_all(&dir_path);
         eprintln!("[PASS] {name}: cuda_tok_diff={tok_diff:.6}, cuda_prompt_diff={prompt_diff:.6}, spec_diff={spec_max:.6}, rb_diff={rb_diff:.6}");
     }
+}
+
+/// Two conversations in turn, a token each: the one that comes back to the card finds the other's caches there.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+#[test]
+fn two_conversations_share_the_card() {
+    use cortiq_engine::nemochonk::State;
+    let Some(_turn) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("cmf_nc_two_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, _) = build_synthetic_cmf(&dir.join("model.cmf"), &card_geom("logit", Some(-20.0)));
+    let (g, layers, cfg, _) = load(&model, model.arch()).unwrap();
+    let talks: [Vec<u32>; 2] = [
+        (0..24u32).map(|i| 16 + (i * 7) % 240).collect(),
+        (0..24u32).map(|i| 16 + (i * 11 + 5) % 240).collect(),
+    ];
+    let alone: Vec<Vec<f32>> = talks
+        .iter()
+        .map(|ids| {
+            let (mut st, mut lg) = (State::new(&layers, &cfg), Vec::new());
+            for (p, &t) in ids.iter().enumerate() {
+                forward_token(&g, &layers, &cfg, &mut st, t, p, None, &mut lg, true, None);
+            }
+            lg
+        })
+        .collect();
+    let mut states = [State::new(&layers, &cfg), State::new(&layers, &cfg)];
+    let mut logits = [Vec::new(), Vec::new()];
+    for p in 0..24 {
+        for k in 0..2 {
+            forward_token(&g, &layers, &cfg, &mut states[k], talks[k][p], p, None, &mut logits[k], true, None);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    for k in 0..2 {
+        assert!(!states[k].on_host, "conversation {k} left the card");
+        let d = max_diff(&logits[k], &alone[k]);
+        assert!(d < 2e-3, "conversation {k} beside another one is {d} off");
+    }
+}
+
+/// A conversation longer than the card's caches goes on on the processor with all of its past.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+#[test]
+fn a_conversation_outgrows_the_card() {
+    use cortiq_engine::nemochonk::State;
+    let Some(_turn) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("cmf_nc_long_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, _) = build_synthetic_cmf(&dir.join("model.cmf"), &card_geom("logit", Some(-20.0)));
+    let (g, layers, mut cfg, _) = load(&model, model.arch()).unwrap();
+    cfg.max_pos = 64;
+    let (mut st, mut st_cpu) = (State::new(&layers, &cfg), State::new(&layers, &cfg));
+    let (mut lg, mut lg_cpu) = (Vec::new(), Vec::new());
+    for p in 0..70usize {
+        let t = 16 + (p as u32 * 7) % 240;
+        cortiq_engine::qtensor::with_float_activations(|| {
+            forward_token(&g, &layers, &cfg, &mut st, t, p, None, &mut lg, true, None)
+        });
+        forward_token_cpu(&g, &layers, &cfg, &mut st_cpu, t, p, &mut lg_cpu, true);
+        assert_eq!(st.on_host, p >= 64, "position {p}");
+        let d = max_diff(&lg, &lg_cpu);
+        assert!(d < 2e-3, "position {p}: {d} off");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On a card the answer ends where the caches do, as at a token limit.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+#[test]
+fn an_answer_ends_at_the_window() {
+    let Some(_turn) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("cmf_nc_window_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (model, _) = build_synthetic_cmf(&dir.join("model.cmf"), &card_geom("logit", Some(-20.0)));
+    let mut pipe = Pipeline::from_model(&model, cortiq_engine::sampler::SamplerConfig::default()).unwrap();
+    pipe.ignore_eos = true;
+    pipe.kv_cache.max_seq_len = 40;
+    let ids: Vec<u32> = (0..30u32).map(|i| 16 + (i * 7) % 240).collect();
+    let out = pipe.generate_from_ids(&ids, 50, None, None).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((out.tokens_generated, out.finish_reason.as_str()), (10, "max_tokens"));
 }

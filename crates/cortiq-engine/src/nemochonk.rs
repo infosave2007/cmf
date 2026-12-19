@@ -417,6 +417,8 @@ pub struct State {
     pub tokens: Vec<u32>,
     pub layers: Vec<LayerState>,
     pub sequence_id: u64,
+    /// The host's caches hold `tokens`: this conversation runs on the processor until its next start.
+    pub on_host: bool,
     pub graph: Option<bool>,
     pub spec_wide: bool,
     pub spec_gain: f32,
@@ -430,6 +432,7 @@ impl State {
             tokens: Vec::new(),
             layers: Vec::new(),
             sequence_id: SEQ_ID_SEQ.fetch_add(1, Ordering::Relaxed),
+            on_host: false,
             graph: None,
             spec_wide: false,
             spec_gain: 1.5,
@@ -450,6 +453,7 @@ impl State {
     pub fn reset(&mut self, layers: &[Layer], cfg: &Cfg) {
         self.pos = 0;
         self.tokens.clear();
+        self.on_host = false;
         self.graph = None;
         self.spec_wide = false;
         self.spec_gain = 1.5;
@@ -1073,6 +1077,7 @@ fn host_token(
 ) {
     if position == 0 {
         state.reset(layers, cfg);
+        state.on_host = true;
     }
     state.tokens.push(token_id);
     let dim = cfg.dim;
@@ -1147,6 +1152,7 @@ fn host_prompt(
     }
     if start == 0 || state.pos != start {
         state.reset(layers, cfg);
+        state.on_host = true;
     }
     let n_tok = ids.len();
     let dim = cfg.dim;
@@ -1524,6 +1530,74 @@ pub fn forward_prompt_cpu(
     host_prompt(globals, layers, cfg, state, ids, start, pool, logits, None)
 }
 
+/// The positions one conversation may take: `CMF_NC_CTX`, else `CMF_MAX_SEQ`, 16 384 by default. The caches on the
+/// card and the pipeline's window are both this long, so a server never promises more than the card keeps.
+pub fn context() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        ["CMF_NC_CTX", "CMF_MAX_SEQ"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok()?.trim().parse::<usize>().ok())
+            .map_or(16_384, |n| n.clamp(256, 1 << 20))
+    })
+}
+
+/// Run `ids` at `start` on the card; `false` leaves them to the host. The card keeps the caches of one conversation:
+/// when another one has taken them, or a failed call has left them half-written, this one's tokens are read again first.
+#[allow(clippy::too_many_arguments)]
+fn card_run(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    ids: &[u32],
+    start: usize,
+    want_logits: bool,
+    logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
+) -> bool {
+    if start == 0 {
+        state.on_host = false;
+        state.tokens.clear();
+    }
+    if state.on_host || state.tokens.len() < start || !crate::gpu::enabled() {
+        return false;
+    }
+    let id = state.sequence_id;
+    if start > 0 && !(state.pos == start && crate::gpu::nemochonk_holds(id)) {
+        state.tokens.truncate(start);
+        tracing::debug!("mistral_large5: the card has lost this conversation, its {start} tokens are read again");
+        if !crate::gpu::nemochonk_forward(globals, layers, cfg, id, &state.tokens, 0, false, logits, media) {
+            return false;
+        }
+    }
+    if !crate::gpu::nemochonk_forward(globals, layers, cfg, id, ids, start, want_logits, logits, media) {
+        return false;
+    }
+    state.tokens.truncate(start);
+    state.tokens.extend_from_slice(ids);
+    state.pos = start + ids.len();
+    true
+}
+
+/// Fill the host's caches up to `start`: they are empty when the card has run this conversation so far.
+fn host_catch_up(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    start: usize,
+    pool: Option<&Pool>,
+    media: Option<&crate::nemochonk_vision::Media>,
+) {
+    if start == 0 || (state.on_host && state.pos == start) || state.tokens.len() < start {
+        return;
+    }
+    tracing::warn!("mistral_large5: the card stops at position {start}; the processor reads the conversation again and goes on");
+    let past = state.tokens[..start].to_vec();
+    host_prompt(globals, layers, cfg, state, &past, 0, pool, &mut Vec::new(), media);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn forward_token(
     globals: &Globals,
@@ -1537,26 +1611,10 @@ pub fn forward_token(
     want_logits: bool,
     media: Option<&crate::nemochonk_vision::Media>,
 ) {
-    if crate::gpu::enabled()
-        && crate::gpu::nemochonk_forward(
-            globals,
-            layers,
-            cfg,
-            state.sequence_id,
-            &[token_id],
-            position,
-            want_logits,
-            logits,
-            media,
-        )
-    {
-        if position == 0 {
-            state.tokens.clear();
-        }
-        state.pos = position + 1;
-        state.tokens.push(token_id);
+    if card_run(globals, layers, cfg, state, &[token_id], position, want_logits, logits, media) {
         return;
     }
+    host_catch_up(globals, layers, cfg, state, position, pool, media);
     host_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits, media);
 }
 
@@ -1575,26 +1633,10 @@ pub fn forward_prompt(
     if ids.len() < 2 {
         return 0;
     }
-    if crate::gpu::enabled()
-        && crate::gpu::nemochonk_forward(
-            globals,
-            layers,
-            cfg,
-            state.sequence_id,
-            ids,
-            start,
-            true,
-            logits,
-            media,
-        )
-    {
-        if start == 0 {
-            state.tokens.clear();
-        }
-        state.pos = start + ids.len();
-        state.tokens.extend_from_slice(ids);
+    if card_run(globals, layers, cfg, state, ids, start, true, logits, media) {
         return ids.len();
     }
+    host_catch_up(globals, layers, cfg, state, start, pool, media);
     host_prompt(globals, layers, cfg, state, ids, start, pool, logits, media)
 }
 

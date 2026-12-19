@@ -2055,6 +2055,8 @@ impl Pipeline {
             } else {
                 32_768
             });
+        // NemoChonk's caches on the card have their own length: the window is that long.
+        let cap = if arch.arch_name == "mistral_large5" { crate::nemochonk::context() } else { cap };
         let max_seq_len = arch.max_position_embeddings.min(cap);
 
         // Looped Transformer: total virtual layers = physical × num_loops.

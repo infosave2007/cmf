@@ -817,6 +817,34 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `+ 释放已加载页缓存 + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19.2 tok/s（TTFT 298.3 s） | 5 936 / 6 900 |
 | `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19.5 tok/s（热段 21.6–23.3） | 5 936 / 6 948 |
 
+### 四张 Tesla V100 上的 NemoChonk
+
+NemoChonk（`mistral_large5`：Flash 422B-A24B 和 Nano 95B-A7B）可在处理器、CUDA 和 Vulkan 上运行。专家分布在
+`CMF_CUDA_DEVICES` 指定的显卡上；放不下的专家经由最近选用的缓存，未命中的由主机的核心计算。图片和草稿在模型旁边的两个文件里，
+`.vision.cmf` 和 `.mtp.cmf`，按文件名自动找到。
+
+```bash
+export CMF_NC_HF_REPO=mistralai/NemoChonk-Flash-422B-A24B-Preview   # 磁盘上没有的分片按字节范围读取
+cortiq convert --model NemoChonk-Flash --quant q4tp --output nemochonk-q4tp.cmf
+cortiq convert --model NemoChonk-Flash --mtp-sidecar --output nemochonk-q4tp.mtp.cmf
+cortiq convert --model NemoChonk-Flash --vision-sidecar --output nemochonk-q4tp.vision.cmf
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 18080 --host 127.0.0.1
+```
+
+同一台服务器上完整的 Flash `q4tp` 文件的生成速度，200 个词元（带图片时 80 个），单位 tok/s：
+
+| 请求 | 无草稿 | 有草稿（MTP 和提示词查找） |
+|---|---:|---:|
+| 散文，已预热 | 12.3 | 15.3 |
+| 散文 | 8.8 | 11.4 |
+| 代码修改 | 9.4 | 12.3 |
+| 图片 | 4.6 | 8.9 |
+
+- **一次一个对话。** 显卡只保留一个对话的缓存，因此无论 `CMF_SERVE_SLOTS` 或 `--gpus` 要求多少，`serve` 对该模型只用一个槽位；
+  其他请求排队等待。
+- **窗口为 16 384 个位置。** 显卡的缓存和服务器的窗口都是这个长度；`CMF_NC_CTX` 或 `CMF_MAX_SEQ` 同时改变两者，窗口越长，留给专家的
+  空间越少。显卡上的回答到此结束，返回 `finish_reason: "length"`。更长的提示词由处理器读取，速度很慢。
+
 ## 选项
 
 | 变量 | 含义 |
@@ -850,6 +878,11 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `CMF_DFLASH=0`、`CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B 不使用旁边的 DFlash 文件；由 MTP 头起草 |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |
+| `CMF_NC_CTX=N` | NemoChonk 的窗口，显卡和服务器共用：否则用 `CMF_MAX_SEQ`，默认 16 384 |
+| `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk 不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
+| `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7：默认等于该头的深度，有专家在主机上时为 1 |
+| `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
+| `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |
 | `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |
 | `CMF_DSV41_SPEC=N` | 固定 DeepSeek-V4.1 每次调用 N 个草稿；0：不加载草稿器。流式加载专家的显卡只有在要求时才加载草稿器：给出 N，或 `auto` 按轮次计时选数量（否则其空间留给专家；RTX PRO 6000 上 192 专家裁剪用草稿 52.8 tok/s，不用 63.7）。不设：取每毫秒落地 token 最多的数量（`CMF_DSV41_SPEC_STAT=1` 打印各轮） |
 | `CMF_DSV41_PROFILE=<路径>` | DeepSeek-V4.1 固定专家和填充 RAM 层所依据的路由画像，最热的优先（`CMF_QWEN_PROFILE` 的格式）；默认为模型旁的 `<文件>.profile`，没有时每层平均分配 |

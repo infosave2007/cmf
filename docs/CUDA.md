@@ -984,6 +984,36 @@ Measured on the full 400.5 GB `dsv41-1214-q4tp.cmf` (greedy 256 tokens, strictly
 | `+ evict loaded pages + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19.2 tok/s (TTFT 298.3 s) | 5 936 / 6 900 |
 | `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19.5 tok/s (21.6–23.3 warm chunks) | 5 936 / 6 948 |
 
+### NemoChonk on four Tesla V100
+
+NemoChonk (`mistral_large5`: Flash 422B-A24B and Nano 95B-A7B) runs on the processor, on CUDA and on Vulkan. Its experts
+are spread over the cards of `CMF_CUDA_DEVICES`; those that do not fit go through a cache of the last picks, and the
+host's cores compute the ones it misses. Images and drafts live in two files beside the model, `.vision.cmf` and
+`.mtp.cmf`, and are found by name.
+
+```bash
+export CMF_NC_HF_REPO=mistralai/NemoChonk-Flash-422B-A24B-Preview   # shards that are not on the disk are read by byte range
+cortiq convert --model NemoChonk-Flash --quant q4tp --output nemochonk-q4tp.cmf
+cortiq convert --model NemoChonk-Flash --mtp-sidecar --output nemochonk-q4tp.mtp.cmf
+cortiq convert --model NemoChonk-Flash --vision-sidecar --output nemochonk-q4tp.vision.cmf
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 18080 --host 127.0.0.1
+```
+
+Decode of the full Flash `q4tp` file on the server above, 200 tokens (80 with the image), in tok/s:
+
+| prompt | no drafts | drafts (MTP and prompt lookup) |
+|---|---:|---:|
+| prose, warm | 12.3 | 15.3 |
+| prose | 8.8 | 11.4 |
+| code edit | 9.4 | 12.3 |
+| image | 4.6 | 8.9 |
+
+- **One conversation at a time.** The card keeps the caches of one, so `serve` takes one slot for this model whatever
+  `CMF_SERVE_SLOTS` or `--gpus` ask for; the other requests wait their turn.
+- **The window is 16 384 positions.** The card's caches and the server's window are both this long; `CMF_NC_CTX` or
+  `CMF_MAX_SEQ` changes both, and a longer one leaves less room for experts. An answer on a card ends there with
+  `finish_reason: "length"`. A longer prompt is read by the processor, which is slow.
+
 ## Options
 
 | variable | meaning |
@@ -1017,6 +1047,11 @@ Measured on the full 400.5 GB `dsv41-1214-q4tp.cmf` (greedy 256 tokens, strictly
 | `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B without the DFlash file that lies beside it; the MTP head drafts instead |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` and the perplexity path score a Fast Code stack one decode step at a time instead of in prompt chunks on the card |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 prompt rows a call: 512 by default on CUDA (at most 1024), 64 on wgpu (at most 256) |
+| `CMF_NC_CTX=N` | NemoChonk's window, on the card and in the server: else `CMF_MAX_SEQ`, 16 384 by default |
+| `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk without drafts; with prompt lookup only. `CMF_NC_MTP=<path>` names the draft file |
+| `CMF_NC_MTP_K=N` | drafts a round from NemoChonk's MTP head, 1 to 7: by default as deep as the head, and 1 when some experts are on the host |
+| `CMF_NEMOCHONK_VISION=<path>` | NemoChonk's image file when it does not lie beside the model; `0` turns images off |
+| `CMF_NC_IMAGE_MAX_SIZE=N` | the longest side of an image in pixels, 1024 by default |
 | `CMF_DSV41_CTX=N` | positions DeepSeek-V4.1's caches on the card are sized for, else `CMF_MAX_SEQ`, 32 768 by default |
 | `CMF_DSV41_SPEC=N` | DeepSeek-V4.1 drafts a call pinned to N; 0: the drafter is not loaded. A card that streams experts loads the drafter only when asked: N, or `auto` for the count the timed rounds pick (its room holds experts otherwise; on an RTX PRO 6000 with the 192-expert cut 52.8 tok/s with it against 63.7 without). Unset: the count that lands the most tokens a millisecond (`CMF_DSV41_SPEC_STAT=1` prints the rounds) |
 | `CMF_DSV41_PROFILE=<path>` | the routing profile DeepSeek-V4.1 pins and fills the RAM tier by, hottest first (the layout of `CMF_QWEN_PROFILE`); default `<file>.profile` beside the model, without one an even share of every layer |

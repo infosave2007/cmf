@@ -7027,6 +7027,14 @@ impl Pipeline {
             }
             return self.clover_generate(input_ids, max_tokens, on_token);
         }
+        // NemoChonk on a card: the answer ends where the card's caches do. Past
+        // them the host would read the whole conversation again.
+        let window = self.kv_cache.max_seq_len;
+        let max_tokens = if self.nemochonk.is_some() && crate::gpu::enabled() && input_ids.len() < window {
+            max_tokens.min(window - input_ids.len())
+        } else {
+            max_tokens
+        };
 
         // Cross-turn KV reuse: a chat app resends the whole history
         // every turn; when the new ids strictly EXTEND what the cache

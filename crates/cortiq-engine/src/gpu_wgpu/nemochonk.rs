@@ -73,16 +73,6 @@ fn bmax() -> usize {
     })
 }
 
-fn context() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        ["CMF_NC_CTX", "CMF_MAX_SEQ"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok()?.trim().parse::<usize>().ok())
-            .map_or(16384, |n| n.clamp(256, 1 << 20))
-    })
-}
-
 fn prof_on() -> bool {
     std::env::var("CMF_NC_PROF").as_deref() == Ok("1")
 }
@@ -668,6 +658,8 @@ fn mv_jobs(jobs: &[Mv], n: usize, scale: f32) -> Job {
 
 static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
 static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// The holder after a failed call: the caches belong to no conversation.
+const NOBODY: u64 = u64::MAX;
 
 fn source(cfg: &Cfg, segs: usize, array: bool, has_sg: bool) -> String {
     let mut s = String::new();
@@ -877,7 +869,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
 
     let dim = cfg.dim;
     let rows = bmax();
-    let ctx = context().min(cfg.max_pos).max(16);
+    let ctx = crate::nemochonk::context().min(cfg.max_pos).max(16);
     let mut lay = Lay {
         cap,
         seg: 0,
@@ -1962,6 +1954,10 @@ pub fn forward(
     let Some(c) = super::ctx() else { return false };
     let uid = g.model.uid();
     let mut guard = DEVICES.lock().unwrap();
+    // Caches of another conversation are no start for the middle of this one.
+    if pos0 > 0 && !guard.as_ref().is_some_and(|(m, holder, _)| *m == uid && *holder == seq_id) {
+        return false;
+    }
     if guard.as_ref().is_none_or(|(m_uid, _, _)| *m_uid != uid) {
         *guard = None;
         match build(c, &g.model, g, layers, cfg) {
@@ -1977,7 +1973,7 @@ pub fn forward(
         }
     }
     let (_, holder_seq, d) = guard.as_mut().unwrap();
-    if *holder_seq != seq_id || pos0 == 0 {
+    if pos0 == 0 {
         // Clear persistent GDP state in S (KV caches overwrite by position)
         let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("nc-zero"),
@@ -2015,9 +2011,14 @@ pub fn forward(
                 eprintln!("[nemochonk-wgpu] forward error: {e}");
             }
             tracing::error!("mistral_large5 on wgpu error: {e}");
+            *holder_seq = NOBODY;
             false
         }
     }
+}
+
+pub fn holds(seq_id: u64) -> bool {
+    DEVICES.lock().unwrap().as_ref().is_some_and(|(_, holder, _)| *holder == seq_id)
 }
 
 pub fn reset(seq_id: u64) {

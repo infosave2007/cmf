@@ -9073,6 +9073,14 @@ fn clamp_serve_slots(
         // the card holds one sequence's 48 caches at a time
         return (1, Some("note: inkling2_loop serves with 1 slot"));
     }
+    if arch == "mistral_large5" {
+        // One set of caches per process: two conversations at a time would take it from each other and read
+        // everything again at every token.
+        return (
+            1,
+            Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"),
+        );
+    }
     if !replica_mode && arch == "qwen4_moe" {
         // Qwen4 CUDA backend places one shared GPU pipeline stack per model;
         // a second host slot fails GPU admission and silently runs on CPU.
@@ -9242,6 +9250,8 @@ async fn cmd_serve(
         println!("    {note}");
     }
     slots = clamped_slots;
+    // One device per slot: a model that takes one slot takes one of the cards asked for.
+    devices.truncate(slots);
     if slots > 1 && std::env::var("CMF_THREADS").is_err() {
         // Split the cores between slots instead of oversubscribing
         // N pools × (cores−1) workers. Explicit CMF_THREADS wins. One
@@ -15217,6 +15227,12 @@ mod tests {
             clamp_serve_slots(4, "deepseek_v41", false, false, None),
             (1, Some("note: deepseek_v41 serves with 1 slot (one GPU expert bank per model)"))
         );
+        for (replicas, cards) in [(false, None), (false, Some("0")), (false, Some("all")), (true, None)] {
+            assert_eq!(
+                clamp_serve_slots(4, "mistral_large5", replicas, false, cards),
+                (1, Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"))
+            );
+        }
         assert_eq!(
             clamp_serve_slots(4, "qwen3", false, true, None),
             (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))

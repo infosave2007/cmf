@@ -3454,7 +3454,21 @@ pub fn nemochonk_forward(
     false
 }
 
-/// Reset NemoChonk sequence state on CUDA or wgpu/Vulkan.
+/// Does the card still hold this NemoChonk conversation's caches?
+pub fn nemochonk_holds(id: u64) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_holds(id);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::holds(id);
+    }
+    let _ = id;
+    false
+}
+
+/// A draft verify on the card: every row's greedy pick, or every row's logits.
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_spec_verify(
     g: &crate::nemochonk::Globals,
@@ -3522,6 +3536,7 @@ pub fn nemochonk_mtp_commit(
     false
 }
 
+/// Reset NemoChonk sequence state on CUDA or wgpu/Vulkan.
 pub fn nemochonk_reset(id: u64) {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {

@@ -58,16 +58,6 @@ fn bmax() -> usize {
     })
 }
 
-fn context() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        ["CMF_NC_CTX", "CMF_MAX_SEQ"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok()?.trim().parse::<usize>().ok())
-            .map_or(16384, |n| n.clamp(256, 1 << 20))
-    })
-}
-
 fn nc_graphs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -886,6 +876,8 @@ unsafe impl Send for Dev {}
 
 static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
 static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// The holder after a failed call: the caches belong to no conversation.
+const NOBODY: u64 = u64::MAX;
 
 fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
     let ok_geom = cfg.dim % 32 == 0
@@ -2002,7 +1994,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
 
     let big_on = bmax() > NMAX && prec().0 == Gemm::Half;
     let rows = if big_on { bmax() } else { NMAX };
-    let cap = context().min(cfg.max_pos).max(16);
+    let cap = crate::nemochonk::context().min(cfg.max_pos).max(16);
 
     struct ArenaEnd;
     impl Drop for ArenaEnd {
@@ -7876,6 +7868,10 @@ pub(in crate::gpu_cuda) fn forward(
     }
     let uid = g.model.uid();
     let mut guard = DEVICES.lock().unwrap();
+    // Caches of another conversation are no start for the middle of this one.
+    if pos0 > 0 && !guard.as_ref().is_some_and(|(m, holder, _)| *m == uid && *holder == seq_id) {
+        return false;
+    }
     let need_rebuild = guard.as_ref().is_none_or(|(m_uid, _, _)| *m_uid != uid);
     if need_rebuild {
         *guard = None;
@@ -7896,7 +7892,8 @@ pub(in crate::gpu_cuda) fn forward(
         }
     }
     let (_, holder_seq, d) = guard.as_mut().unwrap();
-    if *holder_seq != seq_id || pos0 == 0 {
+    if pos0 == 0 {
+        *holder_seq = NOBODY;
         if d.zero_state(c).is_err() {
             return false;
         }
@@ -7917,6 +7914,7 @@ pub(in crate::gpu_cuda) fn forward(
                 eprintln!("[nemochonk-cuda] forward error: {e}");
             }
             tracing::error!("mistral_large5 on CUDA forward error: {e}");
+            *holder_seq = NOBODY;
             false
         }
     }
@@ -8007,6 +8005,7 @@ pub(in crate::gpu_cuda) fn spec_verify(
                 eprintln!("[nemochonk-cuda] spec_verify error: {e}");
             }
             tracing::error!("mistral_large5 on CUDA spec_verify error: {e}");
+            *holder_seq = NOBODY;
             false
         }
     }
@@ -8020,8 +8019,8 @@ pub(in crate::gpu_cuda) fn spec_restore(cfg: &Cfg, seq_id: u64, keep: usize) -> 
     if c.current().is_err() {
         return false;
     }
-    let guard = DEVICES.lock().unwrap();
-    let Some((_, holder_seq, d)) = guard.as_ref() else { return false };
+    let mut guard = DEVICES.lock().unwrap();
+    let Some((_, holder_seq, d)) = guard.as_mut() else { return false };
     if *holder_seq != seq_id {
         return false;
     }
@@ -8036,6 +8035,7 @@ pub(in crate::gpu_cuda) fn spec_restore(cfg: &Cfg, seq_id: u64, keep: usize) -> 
                 eprintln!("[nemochonk-cuda] spec_restore error: {e}");
             }
             tracing::error!("mistral_large5 on CUDA spec_restore error: {e}");
+            *holder_seq = NOBODY;
             false
         }
     }
@@ -8221,9 +8221,14 @@ pub(in crate::gpu_cuda) fn mtp_commit(
                 eprintln!("[nemochonk-cuda] mtp_commit error: {e}");
             }
             tracing::error!("mistral_large5 MTP commit error: {e}");
+            *holder_seq = NOBODY;
             false
         }
     }
+}
+
+pub(in crate::gpu_cuda) fn holds(seq_id: u64) -> bool {
+    DEVICES.lock().unwrap().as_ref().is_some_and(|(_, holder, _)| *holder == seq_id)
 }
 
 pub(in crate::gpu_cuda) fn reset(seq_id: u64) {

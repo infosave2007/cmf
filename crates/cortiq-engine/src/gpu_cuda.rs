@@ -4268,7 +4268,7 @@ pub fn nemochonk_forward(
     selected() && hyb::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media)
 }
 
-/// A new NemoChonk sequence on the card.
+/// A NemoChonk draft verify on the card.
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_spec_verify(
     g: &crate::nemochonk::Globals,
@@ -4316,6 +4316,12 @@ pub fn nemochonk_mtp_commit(
     selected() && hyb::nemochonk::mtp_commit(g, cfg, id, pos0, ids, a, drafted_by_mtp, media)
 }
 
+/// Does the card hold this NemoChonk conversation's caches?
+pub fn nemochonk_holds(id: u64) -> bool {
+    selected() && hyb::nemochonk::holds(id)
+}
+
+/// A new NemoChonk sequence on the card.
 pub fn nemochonk_reset(id: u64) {
     hyb::nemochonk::reset(id);
 }
