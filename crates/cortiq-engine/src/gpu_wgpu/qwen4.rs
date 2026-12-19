@@ -29,6 +29,7 @@ use cortiq_core::{CmfModel, TensorDtype};
 use std::sync::Arc;
 
 /// Latent MoE layers (Edge0).
+pub(crate) mod dflash;
 pub(crate) mod lat;
 
 /// WGSL for the kernels this stack adds on top of the main module.
@@ -3193,7 +3194,7 @@ struct QcsP { n: u32, nslots: u32, _a: u32, _b: u32 };
 // every kernel names all five bindings (the auto layout keeps only the used ones, and
 // the four share one bind group); the branch never runs
 fn qcs_touch() {
-    if (qcs_p._a == 0xFFFFFFFFu) {
+    if (qcs_p._b == 0xFFFFFFFFu) {
         qcs_ord[0] = qcs_sel[0] + atomicLoad(&qcs_cnt[0]);
         qcs_seg[0] = vec4<u32>(0u);
     }
@@ -3215,15 +3216,17 @@ var<workgroup> qcs_sc: array<u32, 1024>;
 fn q4g_cs_scan(@builtin(local_invocation_index) lid: u32) {
     qcs_touch();
     let ns = qcs_p.nslots;
+    let sp = qcs_p._a;
     let per = (ns + 1023u) / 1024u;
     let a = lid * per;
-    // this lane's bins: their winners (low 16 bits) and how many hold any (high 16)
+    // this lane's bins: their winners (low 16 bits) and how many segments they emit (high 16)
     var mine = 0u;
     for (var j = 0u; j < per; j = j + 1u) {
         let sl = a + j;
         if (sl < ns) {
             let c = atomicLoad(&qcs_cnt[sl]);
-            mine = mine + c + (select(0u, 1u, c > 0u) << 16u);
+            let segs = select(select(0u, 1u, c > 0u), (c + sp - 1u) / sp, sp > 0u && c > 0u);
+            mine = mine + c + (segs << 16u);
         }
     }
     qcs_sc[lid] = mine;
@@ -3243,14 +3246,22 @@ fn q4g_cs_scan(@builtin(local_invocation_index) lid: u32) {
         if (sl < ns) {
             let c = atomicLoad(&qcs_cnt[sl]);
             if (c > 0u) {
-                qcs_seg[sid] = vec4<u32>(sl, st, c, 0u);
-                sid = sid + 1u;
+                var rem = c;
+                var cur = st;
+                let chunk = select(c, sp, sp > 0u);
+                while (rem > 0u) {
+                    let take = min(rem, chunk);
+                    if (sid < 4096u) { qcs_seg[sid] = vec4<u32>(sl, cur, take, 0u); }
+                    sid = sid + 1u;
+                    cur = cur + take;
+                    rem = rem - take;
+                }
             }
             atomicStore(&qcs_cnt[sl], st);
             st = st + c;
         }
     }
-    if (lid == 1023u) { qcs_seg[4096] = vec4<u32>(qcs_sc[1023] >> 16u, 0u, 0u, 0u); }
+    if (lid == 1023u) { qcs_seg[4096] = vec4<u32>(min(qcs_sc[1023] >> 16u, 4096u), 0u, 0u, 0u); }
 }
 @compute @workgroup_size(256)
 fn q4g_cs_scatter(@builtin(global_invocation_id) g: vec3<u32>) {
@@ -6646,6 +6657,9 @@ pub(crate) struct Pipes {
     t_ple_gate: wgpu::ComputePipeline,
     t_ple_conv: wgpu::ComputePipeline,
     t_f16_pair: wgpu::ComputePipeline,
+    /// `q4t_f16_pair_sg{nt}` for `PAIR_SG_NT` (32-lane subgroup butterfly, Apple Metal default ON;
+    /// `CMF_QWEN_PAIR_SG=0` keeps `q4t_f16_pair` / `q4_f16_matvec2`).
+    t_f16_pair_sg: [Option<wgpu::ComputePipeline>; 5],
     t_hc_upfold: wgpu::ComputePipeline,
     t_q82_matvec: wgpu::ComputePipeline,
     t_q82_matvec_sg: Option<wgpu::ComputePipeline>,
@@ -6873,13 +6887,13 @@ fn q82_mvn_wgsl(nt: usize, r: usize) -> String {
         s,
         "fn q4t_q82_mvn{nt}r{r}(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{"
     );
-    s += "    let rows = tq_p.rows;\n    let ngrp = tq_p.ngrp;\n    let xs4 = tq_p.xs4;\n    let qbytes = rows * tq_p.cols;\n";
+    s += "    let rows = tq_p.rows;\n    let lim_rows = select(rows, min(tq_p.lim, rows), tq_p.lim > 0u);\n    let ngrp = tq_p.ngrp;\n    let xs4 = tq_p.xs4;\n    let qbytes = rows * tq_p.cols;\n";
     s += "    let rs0 = qbytes >> 2u;\n    let cs0h = (qbytes >> 1u) + rows;\n    let nlive = max(tq_p.nt, 1u);\n";
     s += "    let l = lid & 31u;\n    let g = lid >> 5u;\n";
     for t in 0..nt {
         let _ = writeln!(s, "    let xo{t} = min({t}u, nlive - 1u) * xs4;");
     }
-    let _ = writeln!(s, "    let blocks = (rows + {}u) / {rows_wg}u;", rows_wg - 1);
+    let _ = writeln!(s, "    let blocks = (lim_rows + {}u) / {rows_wg}u;", rows_wg - 1);
     s += "    var wb = wid.x;\n    loop {\n        if (wb >= blocks) { break; }\n";
     let _ = writeln!(s, "        let row0 = wb * {rows_wg}u + g * {r}u;");
     for k in 0..r {
@@ -6943,14 +6957,143 @@ fn q82_mvn_wgsl(nt: usize, r: usize) -> String {
     let low = (1usize << (5 - lv)) - 1;
     let _ = writeln!(s, "        let idx = l >> {}u;", 5 - lv);
     let _ = writeln!(s, "        let kr = idx / {nt}u;\n        let t = idx % {nt}u;\n        let row = row0 + kr;");
-    let _ = writeln!(s, "        if ((l & {low}u) == 0u && idx < {}u && row < rows && t < nlive) {{", r * nt);
+    let _ = writeln!(s, "        if ((l & {low}u) == 0u && idx < {}u && row < lim_rows && t < nlive) {{", r * nt);
     s += "            let rw = unpack2x16float(tq_w[rs0 + (row >> 1u)]);\n            var sc = rw.x;\n";
     s += "            if ((row & 1u) == 1u) { sc = rw.y; }\n            tq_y[t * tq_p.ys + row] = fin * sc;\n        }\n";
     s += "        wb = wb + nwg.x;\n    }\n}\n";
     s
 }
 
-/// Every `q4t_q82_mvn*` entry point (`Q82MVN_NT` by rows a group 2 and 4), appended to the subgroup module.
+/// Token counts built for `q4t_f16_pair_sg*`: a call with `nt` tokens picks the smallest entry >= `nt`.
+const PAIR_SG_NT: [usize; 5] = [1, 2, 3, 4, 8];
+
+/// Rows a 32-lane subgroup handles in `q4t_f16_pair_sg{nt}` (`r * nt <= 8` keeps accumulators register-resident).
+fn pair_sg_r(nt: usize) -> usize {
+    if nt <= 4 { 2 } else { 1 }
+}
+
+/// `q4t_f16_pair_sg{nt}`: subgroup-accelerated f16 pair matvec (same bindings & `TpP` uniform as `q4t_f16_pair`).
+/// Shares `x` loads across `r` rows, reads only the live `nt` tokens, and reduces via `subgroupShuffleXor`
+/// with zero `workgroupBarrier()`s.
+fn pair_sg_wgsl(nt: usize) -> String {
+    use std::fmt::Write as _;
+    let r = pair_sg_r(nt);
+    let v = (r * nt).next_power_of_two();
+    assert!(v <= 32 && nt >= 1 && r >= 1);
+    let lv = v.trailing_zeros() as usize;
+    let rows_wg = 8 * r;
+    let mut s = String::new();
+    let _ = writeln!(s, "@compute @workgroup_size(256)");
+    let _ = writeln!(
+        s,
+        "fn q4t_f16_pair_sg{nt}(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{"
+    );
+    s += "    let cols = tp_p.cols;\n    let cols2 = cols >> 1u;\n";
+    s += "    let ra = tp_p.rows_a;\n    let total = ra + tp_p.rows_b;\n";
+    s += "    let xs = tp_p.xs;\n    let nlive = max(tp_p.nt, 1u);\n";
+    s += "    let l = lid & 31u;\n    let g = lid >> 5u;\n";
+    let _ = writeln!(s, "    let row0 = wid.x * {rows_wg}u + g * {r}u;");
+    for t in 0..nt {
+        let _ = writeln!(s, "    let xo{t} = min({t}u, nlive - 1u) * xs;");
+    }
+    for k in 0..r {
+        let _ = writeln!(s, "    let rw{k} = row0 + {k}u;");
+        let _ = writeln!(s, "    let ib{k} = rw{k} >= ra;");
+        let _ = writeln!(s, "    let ri{k} = min(select(rw{k}, rw{k} - ra, ib{k}), select(ra - 1u, max(tp_p.rows_b, 1u) - 1u, ib{k}));");
+        let _ = writeln!(s, "    let rb{k} = ri{k} * cols2;");
+    }
+    for k in 0..r {
+        for t in 0..nt {
+            let _ = writeln!(s, "    var a{k}_{t} = 0.0;");
+        }
+    }
+    s += "    var i = l;\n    loop {\n        if (i + 32u >= cols2) { break; }\n";
+    for t in 0..nt {
+        let _ = writeln!(
+            s,
+            "        let x{t}a = vec2<f32>(tp_x[xo{t} + i * 2u], tp_x[xo{t} + i * 2u + 1u]);\n\
+                     let x{t}b = vec2<f32>(tp_x[xo{t} + (i + 32u) * 2u], tp_x[xo{t} + (i + 32u) * 2u + 1u]);"
+        );
+    }
+    for k in 0..r {
+        let _ = writeln!(
+            s,
+            "        var u{k}a = 0u;\n        var u{k}b = 0u;\n\
+                     if (ib{k}) {{ u{k}a = tp_b[rb{k} + i]; u{k}b = tp_b[rb{k} + i + 32u]; }}\n\
+                     else {{ u{k}a = tp_a[rb{k} + i]; u{k}b = tp_a[rb{k} + i + 32u]; }}\n\
+                     let w{k}a = unpack2x16float(u{k}a);\n\
+                     let w{k}b = unpack2x16float(u{k}b);"
+        );
+        for t in 0..nt {
+            let _ = writeln!(s, "        a{k}_{t} = a{k}_{t} + dot(w{k}a, x{t}a) + dot(w{k}b, x{t}b);");
+        }
+    }
+    s += "        i = i + 64u;\n    }\n    loop {\n        if (i >= cols2) { break; }\n";
+    for t in 0..nt {
+        let _ = writeln!(s, "        let x{t}a = vec2<f32>(tp_x[xo{t} + i * 2u], tp_x[xo{t} + i * 2u + 1u]);");
+    }
+    for k in 0..r {
+        let _ = writeln!(
+            s,
+            "        var u{k}a = 0u;\n\
+                     if (ib{k}) {{ u{k}a = tp_b[rb{k} + i]; }} else {{ u{k}a = tp_a[rb{k} + i]; }}\n\
+                     let w{k}a = unpack2x16float(u{k}a);"
+        );
+        for t in 0..nt {
+            let _ = writeln!(s, "        a{k}_{t} = a{k}_{t} + dot(w{k}a, x{t}a);");
+        }
+    }
+    s += "        i = i + 32u;\n    }\n";
+    let mut cur: Vec<String> =
+        (0..v).map(|j| if j < r * nt { format!("a{}_{}", j / nt, j % nt) } else { "0.0".to_string() }).collect();
+    let mut mask = 16usize;
+    let mut step = 0usize;
+    while cur.len() > 1 {
+        let h = cur.len() / 2;
+        let _ = writeln!(s, "    let up{step} = (l & {mask}u) != 0u;");
+        let mut next = Vec::with_capacity(h);
+        for j in 0..h {
+            let (lo, hi) = (&cur[j], &cur[h + j]);
+            let _ = writeln!(
+                s,
+                "    let m{step}_{j} = select({lo}, {hi}, up{step}) + subgroupShuffleXor(select({hi}, {lo}, up{step}), {mask}u);"
+            );
+            next.push(format!("m{step}_{j}"));
+        }
+        cur = next;
+        mask >>= 1;
+        step += 1;
+    }
+    let _ = writeln!(s, "    var fin = {};", cur[0]);
+    while mask >= 1 {
+        let _ = writeln!(s, "    fin = fin + subgroupShuffleXor(fin, {mask}u);");
+        mask >>= 1;
+    }
+    let low = (1usize << (5 - lv)) - 1;
+    let _ = writeln!(s, "    let idx = l >> {}u;", 5 - lv);
+    let _ = writeln!(s, "    let kr = idx / {nt}u;\n    let t = idx % {nt}u;\n    let row = row0 + kr;");
+    let _ = writeln!(s, "    if ((l & {low}u) == 0u && idx < {}u && row < total && t < nlive) {{", r * nt);
+    s += "        if (row >= ra) {\n            var ov = fin;\n";
+    s += "            if ((tp_p.act & 2u) != 0u) { ov = 1.0 / (1.0 + exp(-ov)); }\n";
+    s += "            tp_yb[t * tp_p.ybs + tp_p.yb_off + (row - ra)] = ov;\n        } else {\n            var ov = fin;\n";
+    s += "            if ((tp_p.act & 1u) != 0u) { let z = ov * tp_p.inv; ov = z / (1.0 + exp(-z)); }\n";
+    s += "            tp_ya[t * tp_p.yas + row] = ov;\n        }\n    }\n}\n";
+    s
+}
+
+/// Every `q4t_f16_pair_sg*` entry point, appended to the subgroup module.
+fn pair_sg_src() -> &'static str {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut s = String::new();
+        for nt in PAIR_SG_NT {
+            s += &pair_sg_wgsl(nt);
+        }
+        s
+    })
+}
+
+/// Every `q4t_q82_mvn*` entry point (`Q82MVN_NT` by rows a group 2 and 4, plus `r=1` at `nt=8`), appended to the subgroup module.
 fn q82_mvn_src() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
@@ -6960,6 +7103,7 @@ fn q82_mvn_src() -> &'static str {
                 s += &q82_mvn_wgsl(nt, r);
             }
         }
+        s += &q82_mvn_wgsl(8, 1);
         s
     })
 }
@@ -6975,6 +7119,23 @@ fn q82_mvn_r() -> usize {
         Some("4") => 4,
         _ => 2,
     })
+}
+
+/// Rows a 32-lane group for `q4t_q82_mvn{nt}*`: honors `CMF_QWEN_Q82MVN_R8=1` at `nt == 8` (halves per-lane
+/// accumulators from 16 to 8 for DFlash 2 / 8-token verify windows).
+fn q82_mvn_r_for(nt: usize) -> usize {
+    static R8: OnceLock<Option<usize>> = OnceLock::new();
+    if nt == 8
+        && let Some(r) = *R8.get_or_init(|| match std::env::var("CMF_QWEN_Q82MVN_R8").ok().as_deref().map(str::trim) {
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some("4") => Some(4),
+            _ => None,
+        })
+    {
+        return r;
+    }
+    q82_mvn_r()
 }
 
 /// `q82_mm_c8`: the q8_2f prompt GEMM y[nt][rows] = x[nt][cols]·Wᵀ on Apple's 8×8 f32 simdgroup matrices —
@@ -8205,6 +8366,14 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         t_ple_gate: pipe("q4t_ple_gate"),
         t_ple_conv: pipe("q4t_ple_conv"),
         t_f16_pair: pipe("q4t_f16_pair"),
+        t_f16_pair_sg: {
+            let on = match std::env::var("CMF_QWEN_PAIR_SG").ok().as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple"),
+            };
+            PAIR_SG_NT.map(|nt| if on { build_sg_auto(c, &sgm, &format!("q4t_f16_pair_sg{nt}"), "CMF_QWEN_PAIR_SG", opts()) } else { None })
+        },
         t_hc_upfold: pipe("q4t_hc_upfold"),
         t_q82_matvec: pipe("q4t_q82_matvec"),
         t_q82_matvec_sg: if volta_default(c, "CMF_QWEN_Q82T_SG") { build_sg_auto(c, &sgm, "q4t_q82_matvec_sg", "CMF_QWEN_Q82T_SG", opts()) } else { None },
@@ -8214,8 +8383,10 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
                 Some("1") => true,
                 _ => c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple"),
             };
-            let r = q82_mvn_r();
-            Q82MVN_NT.map(|nt| if on { build_sg_auto(c, &sgm, &format!("q4t_q82_mvn{nt}r{r}"), "CMF_QWEN_Q82MVN", opts()) } else { None })
+            Q82MVN_NT.map(|nt| {
+                let r = q82_mvn_r_for(nt);
+                if on { build_sg_auto(c, &sgm, &format!("q4t_q82_mvn{nt}r{r}"), "CMF_QWEN_Q82MVN", opts()) } else { None }
+            })
         },
         t_q4_mvn: build_q4mvn(c),
         t_inject: pipe("q4t_inject"),
@@ -8350,7 +8521,7 @@ fn sg_module<'a>(c: &Ctx, m: &'a SgModule) -> Option<&'a wgpu::ShaderModule> {
         let module = qwen_module(
             c,
             "qwen4-sg",
-            &format!("{QWEN4_WGSL}{QWEN4T_WGSL}{QWEN4_SG_WGSL}{}", q82_mvn_src()),
+            &format!("{QWEN4_WGSL}{QWEN4T_WGSL}{QWEN4_SG_WGSL}{}{}", q82_mvn_src(), pair_sg_src()),
         );
         let ev = pollster::block_on(sv.pop());
         let ei = pollster::block_on(si.pop());
@@ -8383,6 +8554,11 @@ fn volta_default(c: &Ctx, env: &str) -> bool {
 /// Is the current device a V100 (see `volta_adapter`)?
 pub(crate) fn volta() -> bool {
     super::ctx().is_some_and(volta_adapter)
+}
+
+/// Is the current device an Apple Silicon Metal GPU?
+pub(crate) fn apple_metal() -> bool {
+    super::ctx().is_some_and(|c| c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple"))
 }
 
 /// One entry point of the subgroup module on an automatic layout; None when
@@ -8760,6 +8936,8 @@ pub(crate) struct Dev {
     phys: Vec<usize>,
     /// A looped stack's rows and adapter planes (`set_loop`); None: a stock stack.
     looped: Option<LoopDev>,
+    /// The DFlash 2 block drafter resident on the device, if loaded.
+    pub(crate) dflash: Option<dflash::Flash>,
 }
 
 /// Indirect-argument slots per layer row (16 bytes each).
@@ -9617,7 +9795,25 @@ impl Dev {
             cache_only: false,
             phys: Vec::new(),
             looped: None,
+            dflash: None,
         })
+    }
+
+    /// True if a DFlash 2 block drafter is attached to this device.
+    pub(crate) fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    /// Extra device bytes held directly by the attached DFlash 2 drafter.
+    pub(crate) fn dflash_own_bytes(&self) -> u64 {
+        self.dflash.as_ref().map_or(0, dflash::Flash::own_bytes)
+    }
+
+    /// Mark DFlash 2 ring buffers valid only up to `pos` (after verify rollback/accept).
+    pub(crate) fn dflash_stand(&mut self, pos: usize) {
+        if let Some(f) = self.dflash.as_mut() {
+            f.stand(pos);
+        }
     }
 
     /// Start a new sequence: zero the recurrent GDN state and the PLE
@@ -9625,6 +9821,9 @@ impl Dev {
     pub(crate) fn reset(&mut self) -> bool {
         let Some(c) = ctx() else { return false };
         self.o1_reset();
+        if let Some(f) = self.dflash.as_mut() {
+            f.forget();
+        }
         let mut enc = c
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -10238,8 +10437,8 @@ impl Bc<'_> {
 
     /// The uniform-slot key of this section: layer and token slot.
     fn key(&self) -> usize {
-        // token slots up to TW + TROWS + 2 * TMAX per layer
-        self.li.wrapping_mul(1024) + self.tok
+        // token slots up to TW + TROWS + 2 * TMAX per layer (and 512 + nt for PLE)
+        self.li.wrapping_mul(2048) + self.tok
     }
 
     /// Record the dispatch size in the layer's template row and dispatch
@@ -11222,6 +11421,54 @@ fn pair_w(
         }
         return Some(());
     }
+    if a.rows > 0
+        && a.cols % 2 == 0
+        && let Some((j, &psg_nt)) = PAIR_SG_NT.iter().enumerate().find(|&(_, &n)| n >= nt)
+        && let Some(psg) = p.t_f16_pair_sg[j].as_ref()
+    {
+        let r = pair_sg_r(psg_nt) as u32;
+        let rows_wg = 8 * r;
+        dispatch(
+            c,
+            pass,
+            psg,
+            bc,
+            step,
+            "qwen4t-pair-sg",
+            || {
+                vec![
+                    a.buf.clone(),
+                    bbuf,
+                    x.clone(),
+                    ya.clone(),
+                    yb.clone(),
+                    uniform_u32x16(
+                        c,
+                        [
+                            a.cols as u32,
+                            a.rows as u32,
+                            rows_b as u32,
+                            act,
+                            inv.to_bits(),
+                            yb_off as u32,
+                            nt as u32,
+                            xs,
+                            yas,
+                            ybs,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    ),
+                ]
+            },
+            ((total as u32).div_ceil(rows_wg), 1, 1),
+        );
+        return Some(());
+    }
     if nt == 1 && pair1_env() {
         // one token: the single-row pair kernel (row t = 0 of q4t_f16_pair
         // is its arithmetic bit for bit); the bind group is cached apart
@@ -11534,16 +11781,18 @@ fn q82_t_lim(
         );
         return Some(w.rows);
     }
-    if let Some((j, _)) = Q82MVN_NT.iter().enumerate().find(|&(_, &n)| n >= nt)
+    if let Some((j, &mvn_nt)) = Q82MVN_NT.iter().enumerate().find(|&(_, &n)| n >= nt)
         && let Some(mvn) = p.t_q82_mvn[j].as_ref()
     {
-        let r = q82_mvn_r() as u32;
+        let r = q82_mvn_r_for(mvn_nt) as u32;
+        let lim_run = if lim > 0 && lim < w.rows { lim } else { 0 };
+        let rows_out = if lim_run > 0 { lim_run } else { w.rows };
         dispatch(
             c,
             pass,
             mvn,
             bc,
-            step,
+            if lim_run > 0 { step + 1 } else { step },
             "qwen4t-q82-mvn",
             || {
                 vec![
@@ -11552,13 +11801,13 @@ fn q82_t_lim(
                     y.clone(),
                     uniform_u32x8(
                         c,
-                        [(w.cols / 4) as u32, w.rows as u32, w.cols as u32, nt as u32, xs / 4, ys, 0, 0],
+                        [(w.cols / 4) as u32, w.rows as u32, w.cols as u32, nt as u32, xs / 4, ys, lim_run as u32, 0],
                     ),
                 ]
             },
-            ((w.rows as u32).div_ceil(8 * r).min(MAX_WG), 1, 1),
+            ((rows_out as u32).div_ceil(8 * r).min(MAX_WG), 1, 1),
         );
-        return Some(w.rows);
+        return Some(rows_out);
     }
     let q82_wg = if p.t_q82_matvec_sg.is_some() {
         (w.rows as u32).div_ceil(8).min(MAX_WG)
@@ -12939,8 +13188,14 @@ pub(crate) fn submit_chain(
 /// driver finishes the frame it encodes ahead right away, while the card
 /// still runs the previous one, instead of on the critical path between
 /// that frame's fence and this frame's submit.
-pub(crate) fn finish_frame(enc: wgpu::CommandEncoder) -> wgpu::CommandBuffer {
-    finish_enc(enc)
+/// One frame's ordered command buffers (deferred Metal 4 CBs + final wgpu CB).
+pub(crate) struct FrameBatch(pub(crate) Vec<wgpu::CommandBuffer>);
+
+/// Replay a frame's encoder into a `FrameBatch` (draining any deferred Metal 4 CBs).
+pub(crate) fn finish_frame(enc: wgpu::CommandEncoder) -> FrameBatch {
+    let mut cbs = super::metal4::take_deferred();
+    cbs.push(finish_enc(enc));
+    FrameBatch(cbs)
 }
 
 /// Submit a finished frame (after `pre`, the staged expert copies, in the
@@ -12948,7 +13203,7 @@ pub(crate) fn finish_frame(enc: wgpu::CommandEncoder) -> wgpu::CommandBuffer {
 pub(crate) fn submit_frame(
     dev: &mut Dev,
     pre: Option<wgpu::CommandBuffer>,
-    cb: wgpu::CommandBuffer,
+    cb: FrameBatch,
     total: u64,
 ) -> Option<Pending> {
     let c = ctx()?;
@@ -12964,7 +13219,7 @@ pub(crate) fn submit_frame(
         return None;
     }
     note_submit(c);
-    c.queue.submit(pre.into_iter().chain(std::iter::once(cb)));
+    c.queue.submit(pre.into_iter().chain(cb.0));
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d2 = done.clone();
     stage
@@ -13113,6 +13368,365 @@ pub(crate) fn cold_stride(g: &Geom) -> usize {
 /// (the GDN conv ring and S, the PLE history, the QSA caches). The MoE
 /// output waits in `mo` for the next frame's inject (see `encode_pending`).
 #[allow(clippy::too_many_arguments)]
+fn m4_mask() -> u32 {
+    static M: OnceLock<u32> = OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("CMF_QWEN_M4_MASK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0x3F)
+    })
+}
+
+#[inline]
+fn m4_stage(bit: u32) -> bool {
+    (m4_mask() & bit) != 0
+}
+
+/// Helper: run a Metal 4 dense HC mix (`gn_t` in wgpu -> `down [+ inj_w]` + `up` on Metal 4 -> `t_hc_fold_t` in wgpu).
+/// Returns `true` when encoded via Metal 4, `false` to fall through to the existing wgpu HC path.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn encode_hc_m4(
+    c: &Ctx,
+    p: &Pipes,
+    enc: &mut wgpu::CommandEncoder,
+    model: &Arc<CmfModel>,
+    g: &Geom,
+    hc: &HcW,
+    hyper: &wgpu::Buffer,
+    x: &wgpu::Buffer,
+    inj: Option<&wgpu::Buffer>,
+    pre: Option<&PreInject>,
+    nt: usize,
+    bc: Bc,
+    base: u16,
+) -> bool {
+    use super::metal4::{self, DenseCodec, DenseJob};
+    if !metal4::active(c) || nt <= TMAX {
+        return false;
+    }
+    let hh = g.hc * g.hidden;
+    let use_q8 = hc_q8() && hcq_tensor(model, hc.down) && hcq_tensor(model, hc.up);
+    let (Some(down), Some(up)) = (
+        if use_q8 { hcq_weight(c, model, hc.down) } else { weight(c, model, hc.down) },
+        if use_q8 { hcq_weight(c, model, hc.up) } else { weight(c, model, hc.up) },
+    ) else {
+        return false;
+    };
+    let inj_w = match hc.inject.filter(|_| inj.is_some()) {
+        Some(i) => match weight(c, model, i) {
+            Some(w) if w.dtype == TensorDtype::F16 && w.cols == hh => Some(w),
+            _ => return false,
+        },
+        None => None,
+    };
+    let down_codec = if use_q8 && down.dtype == TensorDtype::Q8_2f {
+        DenseCodec::Hcq
+    } else if !use_q8 && down.dtype == TensorDtype::F16 {
+        DenseCodec::F16
+    } else {
+        return false;
+    };
+    let up_codec = if use_q8 && up.dtype == TensorDtype::Q8_2f {
+        DenseCodec::Hcq
+    } else if !use_q8 && up.dtype == TensorDtype::F16 {
+        DenseCodec::F16
+    } else {
+        return false;
+    };
+    if up.cols != down.rows || up.rows != hh || down.cols != hh || down.cols % 32 != 0 || up.cols % 32 != 0 || hc.norm.len() < hh {
+        return false;
+    }
+    let nw = const_buf(c, bytemuck::cast_slice(&hc.norm[..hh]));
+    let normed = tbuf(c, T_NORMED, hh * 4, false);
+    let low = tbuf(c, T_LOW, down.rows * 4, false);
+    let up_y = tbuf_exact(c, T_HCUP, hh * 4, false);
+    let zero = zero_buf(c);
+    let injb = inj.cloned().unwrap_or_else(|| zero.clone());
+    let mut check = vec![&down.buf, &up.buf, &normed, &low, &up_y];
+    if let Some(iw) = &inj_w {
+        check.push(&iw.buf);
+        check.push(&injb);
+    }
+    if !metal4::all_registered(&check) {
+        return false;
+    }
+    {
+        let mut pass = begin_pass(enc);
+        if let Some(q) = pre {
+            inject_pre(c, p, &mut pass, g, hyper, q, nt, bc);
+        }
+        gn_t(c, p, &mut pass, hyper, es(hh * 4), &nw, &normed, es(hh * 4), g.hc, g.hidden, g.eps, nt, bc, base);
+    }
+    flush_pass(&*enc);
+    let inv = 1.0 / g.hc as f32;
+    let ok = metal4::submit(c, enc, |mp, dev, sc, ce| {
+        let mut jobs = Vec::with_capacity(3);
+        jobs.push(DenseJob {
+            codec: down_codec,
+            w: &down.buf,
+            rows: down.rows,
+            cols: down.cols,
+            x: &normed,
+            ldx: es(hh * 4) as usize,
+            y: &low,
+            ldy: es(down.rows * 4) as usize,
+            y_off: 0,
+            nb: nt,
+            act: 1,
+            inv,
+            reuse_x: false,
+        });
+        if let Some(iw) = &inj_w {
+            jobs.push(DenseJob {
+                codec: DenseCodec::F16,
+                w: &iw.buf,
+                rows: iw.rows,
+                cols: iw.cols,
+                x: &normed,
+                ldx: es(hh * 4) as usize,
+                y: &injb,
+                ldy: es(g.hc * 4) as usize,
+                y_off: 0,
+                nb: nt,
+                act: 0,
+                inv: 1.0,
+                reuse_x: matches!(down_codec, DenseCodec::F16),
+            });
+        }
+        jobs.push(DenseJob {
+            codec: up_codec,
+            w: &up.buf,
+            rows: up.rows,
+            cols: up.cols,
+            x: &low,
+            ldx: es(down.rows * 4) as usize,
+            y: &up_y,
+            ldy: hh,
+            y_off: 0,
+            nb: nt,
+            act: 0,
+            inv: 1.0,
+            reuse_x: false,
+        });
+        metal4::encode_dense_jobs(mp, dev, sc, ce, &jobs)
+    })
+    .is_some();
+    if !ok {
+        return false;
+    }
+    let inv_bits = inv.to_bits();
+    let mut pass = begin_pass(enc);
+    dispatch(
+        c,
+        &mut pass,
+        &p.t_hc_fold_t,
+        bc,
+        base + 4,
+        "qwen4t-hc-fold",
+        || {
+            vec![
+                up_y.clone(),
+                normed.clone(),
+                x.clone(),
+                uniform_u32x8(
+                    c,
+                    [
+                        g.hc as u32,
+                        g.hidden as u32,
+                        nt as u32,
+                        inv_bits,
+                        hh as u32,
+                        es(hh * 4),
+                        es(g.hidden * 4),
+                        0,
+                    ],
+                ),
+            ]
+        },
+        ((g.hidden as u32).div_ceil(256), nt as u32, 1),
+    );
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn encode_hc_m4(
+    _c: &Ctx,
+    _p: &Pipes,
+    _enc: &mut wgpu::CommandEncoder,
+    _model: &Arc<CmfModel>,
+    _g: &Geom,
+    _hc: &HcW,
+    _hyper: &wgpu::Buffer,
+    _x: &wgpu::Buffer,
+    _inj: Option<&wgpu::Buffer>,
+    _pre: Option<&PreInject>,
+    _nt: usize,
+    _bc: Bc,
+    _base: u16,
+) -> bool {
+    false
+}
+
+/// Submit a batch of dense q8_2f/f16/q4tp GEMMs on Metal 4 when `nt > TMAX` and every buffer is registered.
+#[cfg(target_os = "macos")]
+fn m4_try_dense(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    model: &Arc<CmfModel>,
+    specs: &[(usize, &wgpu::Buffer, u32, &wgpu::Buffer, u32, usize, u32, f32)],
+    nt: usize,
+) -> bool {
+    use super::metal4::{self, DenseCodec, DenseJob};
+    if !metal4::active(c) || nt <= TMAX || specs.is_empty() {
+        return false;
+    }
+    let mut ws = Vec::with_capacity(specs.len());
+    for &(idx, x, _xs, y, _ys, _y_off, _act, _inv) in specs {
+        let Some(w) = weight(c, model, idx) else { return false };
+        let codec = match w.dtype {
+            TensorDtype::Q8_2f => DenseCodec::Q8_2f,
+            TensorDtype::F16 => DenseCodec::F16,
+            TensorDtype::Q4TiledP if metal4::dense_q4_active(c) => DenseCodec::Q4tp,
+            _ => return false,
+        };
+        if w.cols % 32 != 0 || !metal4::all_registered(&[&w.buf, x, y]) {
+            return false;
+        }
+        ws.push((w, codec));
+    }
+    flush_pass(&*enc);
+    metal4::submit(c, enc, |mp, dev, sc, ce| {
+        let mut jobs = Vec::with_capacity(specs.len());
+        let mut prev_key: Option<(&wgpu::Buffer, u32, usize, u8)> = None;
+        for ((w, codec), &(_, x, xs, y, ys, y_off, act, inv)) in ws.iter().zip(specs) {
+            let ck = match codec {
+                DenseCodec::Q8_2f => 0,
+                DenseCodec::Hcq => 1,
+                DenseCodec::F16 => 2,
+                DenseCodec::Q4tp => 3,
+            };
+            let reuse_x = matches!(codec, DenseCodec::F16 | DenseCodec::Q4tp)
+                && prev_key == Some((x, xs, w.cols, ck));
+            prev_key = Some((x, xs, w.cols, ck));
+            jobs.push(DenseJob {
+                codec: *codec,
+                w: &w.buf,
+                rows: w.rows,
+                cols: w.cols,
+                x,
+                ldx: xs as usize,
+                y,
+                ldy: ys as usize,
+                y_off,
+                nb: nt,
+                act,
+                inv,
+                reuse_x,
+            });
+        }
+        metal4::encode_dense_jobs(mp, dev, sc, ce, &jobs)
+    })
+    .is_some()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn m4_try_dense(
+    _c: &Ctx,
+    _enc: &mut wgpu::CommandEncoder,
+    _model: &Arc<CmfModel>,
+    _specs: &[(usize, &wgpu::Buffer, u32, &wgpu::Buffer, u32, usize, u32, f32)],
+    _nt: usize,
+) -> bool {
+    false
+}
+
+/// Dispatch sorted `q4tp` MoE experts via Metal 4 `uint4b_format` `matmul2d`.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn m4_try_moe(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    global: &Dsv4GlobalMoeBufs,
+    x2: &wgpu::Buffer,
+    ldx: usize,
+    mwt: &wgpu::Buffer,
+    part: &wgpu::Buffer,
+    ord: &wgpu::Buffer,
+    segb: &wgpu::Buffer,
+    nw: usize,
+    nseg: u32,
+    hidden: usize,
+    inter: usize,
+    slots: usize,
+    mat_gu_bytes: usize,
+    mat_dn_bytes: usize,
+) -> bool {
+    use super::metal4;
+    if !metal4::moe_active(c) || global.segments > 8 || global.gu_q2 || global.fp4 {
+        return false;
+    }
+    if !metal4::all_registered(&[x2, mwt, part, ord, segb])
+        || !global.gate.iter().all(|b| metal4::lookup(b).is_some())
+        || !global.up.iter().all(|b| metal4::lookup(b).is_some())
+        || !global.down.iter().all(|b| metal4::lookup(b).is_some())
+    {
+        return false;
+    }
+    flush_pass(&*enc);
+    metal4::submit(c, enc, |mp, dev, sc, ce| {
+        metal4::encode_moe_sorted(
+            mp,
+            dev,
+            sc,
+            ce,
+            &global.gate,
+            &global.up,
+            &global.down,
+            x2,
+            ldx,
+            mwt,
+            part,
+            ord,
+            segb,
+            nw,
+            nseg,
+            hidden,
+            inter,
+            slots,
+            mat_gu_bytes,
+            mat_dn_bytes,
+            global.segment_slots,
+        )
+    })
+    .is_some()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn m4_try_moe(
+    _c: &Ctx,
+    _enc: &mut wgpu::CommandEncoder,
+    _global: &Dsv4GlobalMoeBufs,
+    _x2: &wgpu::Buffer,
+    _ldx: usize,
+    _mwt: &wgpu::Buffer,
+    _part: &wgpu::Buffer,
+    _ord: &wgpu::Buffer,
+    _segb: &wgpu::Buffer,
+    _nw: usize,
+    _nseg: u32,
+    _hidden: usize,
+    _inter: usize,
+    _slots: usize,
+    _mat_gu_bytes: usize,
+    _mat_dn_bytes: usize,
+) -> bool {
+    false
+}
+
 pub(crate) fn encode_layer(
     enc: &mut wgpu::CommandEncoder,
     dev: &mut Dev,
@@ -13278,15 +13892,26 @@ pub(crate) fn encode_layer(
             let gated = tbuf(c, T_GATED, hh * 4, false);
             let pnorm = tbuf(c, T_PNORM, hh * 4, false);
             let (se, sh, shh) = (es(elen * 4), es(hidden * 4), es(hh * 4));
+            let mut flat: Vec<f32> = Vec::with_capacity(nt * elen);
+            for r in &ple_rows[..nt] {
+                flat.extend_from_slice(r);
+            }
+            c.queue.write_buffer(&emb, 0, bytemuck::cast_slice(&flat));
+            let ple_m4 = m4_stage(1) && m4_try_dense(
+                c,
+                enc,
+                model,
+                &[
+                    (pw.key_proj, &emb, se, &keyraw, shh, 0, 0, 1.0),
+                    (pw.value_proj, &emb, se, &val, sh, 0, 0, 1.0),
+                ],
+                nt,
+            );
             let mut pass = begin_pass(enc);
-            if mv_t(c, p, &mut pass, model, pw.key_proj, &emb, se, &keyraw, shh, nt, bp, 10).is_some()
-                && mv_t(c, p, &mut pass, model, pw.value_proj, &emb, se, &val, sh, nt, bp, 11).is_some()
+            if ple_m4
+                || (mv_t(c, p, &mut pass, model, pw.key_proj, &emb, se, &keyraw, shh, nt, bp, 10).is_some()
+                    && mv_t(c, p, &mut pass, model, pw.value_proj, &emb, se, &val, sh, nt, bp, 11).is_some())
             {
-                let mut flat: Vec<f32> = Vec::with_capacity(nt * elen);
-                for r in &ple_rows[..nt] {
-                    flat.extend_from_slice(r);
-                }
-                c.queue.write_buffer(&emb, 0, bytemuck::cast_slice(&flat));
                 gn_t(c, p, &mut pass, &keyraw, shh, &nk, &keyn, shh, hc, hidden, g.eps, nt, bp, 12);
                 // the query norm reads the frame's hyper rows
                 gn_t(c, p, &mut pass, hyper, shh, &nq, &qn, shh, hc, hidden, g.eps, nt, bp, 13);
@@ -13493,8 +14118,6 @@ pub(crate) fn encode_layer(
     }
 
     // ── attention half ──
-    let mut pass = begin_pass(enc);
-    ts_pass(&mut pass, 2);
     let pre_attn = defer_inject.then_some(PreInject {
         blk: &mo,
         bs: hs,
@@ -13502,7 +14125,13 @@ pub(crate) fn encode_layer(
         gs: is,
         step: 2,
     });
-    if !skip("hc") {
+    let attn_hc_m4 = !skip("hc")
+        && !d.gated
+        && m4_stage(2)
+        && encode_hc_m4(c, p, enc, model, g, &w.attn_hc, hyper, &x, Some(&inj_attn), pre_attn.as_ref(), nt, bc, 100);
+    let mut pass = begin_pass(enc);
+    ts_pass(&mut pass, 2);
+    if !skip("hc") && !attn_hc_m4 {
         encode_hc_t(
             c,
             p,
@@ -13518,8 +14147,11 @@ pub(crate) fn encode_layer(
             bc,
             100,
         )?;
-    } else if let Some(q) = &pre_attn {
+    } else if skip("hc") && let Some(q) = &pre_attn {
         inject_pre(c, p, &mut pass, g, hyper, q, nt, bc);
+    }
+    if let Some(f) = d.dflash.as_ref() {
+        f.encode_tap(c, &mut pass, li, &x, hs / 4, nt);
     }
     ts_pass(&mut pass, 3);
     match &w.mixer {
@@ -13578,11 +14210,30 @@ pub(crate) fn encode_layer(
                     let (wq, wz) = (weight(c, model, *qkv)?, weight(c, model, *z)?);
                     q4tp_rows(c, &mut pass, &[(&wq, Rng::all(&qkvb)), (&wz, Rng::all(&zb))], &Rng::all(&x), bc, 400)
                 };
-                if !conv_done && !q4tp_done {
+                let gdn_m4 = if nt > TMAX && !d.gated && m4_stage(4) {
+                    drop(pass);
+                    let ok = m4_try_dense(
+                        c,
+                        enc,
+                        model,
+                        &[
+                            (*qkv, &x, hs, &qkvb, qs, 0, 0, 1.0),
+                            (*z, &x, hs, &zb, zs, 0, 0, 1.0),
+                            (*a, &x, hs, &ab, abs_, 0, 0, 1.0),
+                            (*b, &x, hs, &bb, abs_, 0, 0, 1.0),
+                        ],
+                        nt,
+                    );
+                    pass = begin_pass(enc);
+                    ok
+                } else {
+                    false
+                };
+                if !gdn_m4 && !conv_done && !q4tp_done {
                     mv_t(c, p, &mut pass, model, *qkv, &x, hs, &qkvb, qs, nt, bc, 400)?;
                     mv_t(c, p, &mut pass, model, *z, &x, hs, &zb, zs, nt, bc, 401)?;
                 }
-                if pair_t(
+                if !gdn_m4 && pair_t(
                     c,
                     p,
                     &mut pass,
@@ -13851,9 +14502,19 @@ pub(crate) fn encode_layer(
                     (gd.nv as u32, nt as u32, 1),
                 );
                 ts_pass(&mut pass, 10);
-                mv_t(
-                    c, p, &mut pass, model, *out, &gdo, gs, &blk, hs, nt, bc, 407,
-                )?;
+                let gdn_out_m4 = if nt > TMAX && !d.gated && m4_stage(4) {
+                    drop(pass);
+                    let ok = m4_try_dense(c, enc, model, &[(*out, &gdo, gs, &blk, hs, 0, 0, 1.0)], nt);
+                    pass = begin_pass(enc);
+                    ok
+                } else {
+                    false
+                };
+                if !gdn_out_m4 {
+                    mv_t(
+                        c, p, &mut pass, model, *out, &gdo, gs, &blk, hs, nt, bc, 407,
+                    )?;
+                }
             }
         }
         MixerW::Qsa {
@@ -13931,7 +14592,26 @@ pub(crate) fn encode_layer(
                         )
                         && q4tp_rows(c, &mut pass, &[(&ws[3], Rng::all(&vb))], &Rng::all(&x), bc, 503)
                 };
-                if !fused && !q4tp_done {
+                let qsa_m4 = if nt > TMAX && !d.gated && m4_stage(8) {
+                    drop(pass);
+                    let ok = m4_try_dense(
+                        c,
+                        enc,
+                        model,
+                        &[
+                            (*index_qk, &x, hs, &iqk, es(iqk_len), 0, 0, 1.0),
+                            (*q, &x, hs, &qg, es(nh * hd * 2 * 4), 0, 0, 1.0),
+                            (*k, &x, hs, &kb, es(nkv * hd * 4), 0, 0, 1.0),
+                            (*v, &x, hs, &vb, es(nkv * hd * 4), 0, 0, 1.0),
+                        ],
+                        nt,
+                    );
+                    pass = begin_pass(enc);
+                    ok
+                } else {
+                    false
+                };
+                if !qsa_m4 && !fused && !q4tp_done {
                     mv_t(
                         c,
                         p,
@@ -14833,20 +15513,30 @@ pub(crate) fn encode_layer(
                         );
                     }
                 }
-                mv_t(
-                    c,
-                    p,
-                    &mut pass,
-                    model,
-                    *o,
-                    &att,
-                    es(nh * hd * 4),
-                    &blk,
-                    hs,
-                    nt,
-                    bc,
-                    512,
-                )?;
+                let qsa_o_m4 = if nt > TMAX && !d.gated && m4_stage(8) {
+                    drop(pass);
+                    let ok = m4_try_dense(c, enc, model, &[(*o, &att, es(nh * hd * 4), &blk, hs, 0, 0, 1.0)], nt);
+                    pass = begin_pass(enc);
+                    ok
+                } else {
+                    false
+                };
+                if !qsa_o_m4 {
+                    mv_t(
+                        c,
+                        p,
+                        &mut pass,
+                        model,
+                        *o,
+                        &att,
+                        es(nh * hd * 4),
+                        &blk,
+                        hs,
+                        nt,
+                        bc,
+                        512,
+                    )?;
+                }
             }
         }
     }
@@ -14881,21 +15571,45 @@ pub(crate) fn encode_layer(
 
     // ── MoE half ──
     if !skip("hc") {
-        encode_hc_t(
-            c,
-            p,
-            &mut pass,
-            model,
-            g,
-            &w.mlp_hc,
-            hyper,
-            &x2,
-            Some(&inj_mlp),
-            fuse_attn.then_some(attn_blk),
-            nt,
-            bc,
-            200,
-        )?;
+        let mlp_hc_m4 = if nt > TMAX && !d.gated && m4_stage(2) {
+            drop(pass);
+            let ok = encode_hc_m4(
+                c,
+                p,
+                enc,
+                model,
+                g,
+                &w.mlp_hc,
+                hyper,
+                &x2,
+                Some(&inj_mlp),
+                fuse_attn.then_some(&attn_blk),
+                nt,
+                bc,
+                200,
+            );
+            pass = begin_pass(enc);
+            ok
+        } else {
+            false
+        };
+        if !mlp_hc_m4 {
+            encode_hc_t(
+                c,
+                p,
+                &mut pass,
+                model,
+                g,
+                &w.mlp_hc,
+                hyper,
+                &x2,
+                Some(&inj_mlp),
+                fuse_attn.then_some(attn_blk),
+                nt,
+                bc,
+                200,
+            )?;
+        }
     }
     ts_pass(&mut pass, 5);
     if let Some(Some(lt)) = d.lat.get(d.phys(li)) {
@@ -14925,26 +15639,40 @@ pub(crate) fn encode_layer(
     let cold = tbuf(c, T_COLD, 4 * g.top_k * 4, false);
     if !skip("route") {
         // router logits and the shared expert's gate in one dispatch
-        pair_t(
-            c,
-            p,
-            &mut pass,
-            model,
-            w.router,
-            w.shared_gate,
-            &x2,
-            hs,
-            &logits,
-            es(g.n_experts * 4),
-            &forced,
-            slots as u32,
-            2,
-            1.0,
-            g.top_k,
-            nt,
-            bc,
-            708,
-        )?;
+        let route_m4 = if nt > TMAX && !d.gated && m4_stage(16) {
+            drop(pass);
+            let mut specs = vec![(w.router, &x2, hs, &logits, es(g.n_experts * 4), 0usize, 0u32, 1.0f32)];
+            if let Some(sg) = w.shared_gate {
+                specs.push((sg, &x2, hs, &forced, slots as u32, g.top_k, 2u32, 1.0f32));
+            }
+            let ok = m4_try_dense(c, enc, model, &specs, nt);
+            pass = begin_pass(enc);
+            ok
+        } else {
+            false
+        };
+        if !route_m4 {
+            pair_t(
+                c,
+                p,
+                &mut pass,
+                model,
+                w.router,
+                w.shared_gate,
+                &x2,
+                hs,
+                &logits,
+                es(g.n_experts * 4),
+                &forced,
+                slots as u32,
+                2,
+                1.0,
+                g.top_k,
+                nt,
+                bc,
+                708,
+            )?;
+        }
         ts_pass(&mut pass, 11);
         // route on the card: Qwen ranking + softmax over the chosen ten, the
         // arena's remap turns winners into slots or hands them back cold
@@ -15045,12 +15773,13 @@ pub(crate) fn encode_layer(
         );
         // q2tp gate/up banks take the sorted path only on the matrix units
         let mm_ok = p.mm.is_some() && g.inter % 64 == 0 && hidden % 64 == 0 && (!g.gu_q2 || p.mm_gu_q2.is_some());
+        let m4_moe_want = !d.gated && nt > TMAX && m4_stage(32) && !g.gu_q2 && !global.fp4 && global.segments <= 8 && super::metal4::moe_active(c);
         if blocked_experts(g, global.segments)
             && nt > TMAX
             && (!g.gu_q2 || mm_ok)
             && sorted_experts()
             && hidden % 16 == 0
-            && (nt * slots <= 4096 || mm_ok)
+            && (nt * slots <= 4096 || mm_ok || m4_moe_want)
         {
             // a prompt frame past eight tokens: the winners sorted by arena
             // slot, so one expert's weights are read by back-to-back
@@ -15058,7 +15787,94 @@ pub(crate) fn encode_layer(
             let nw = nt * slots;
             let ord = tbuf_exact(c, T_ORD, slots * 4, false);
             let part = frame_buf_t(c, T_EPART, 0, TROWS * slots * hidden * 4, false);
-            if let Some((mm_gu4, mm_dn)) = p.mm.as_ref().filter(|_| mm_ok) {
+            let mut m4_moe_done = false;
+            if m4_moe_want && hidden % 32 == 0 && g.inter % 32 == 0 {
+                let segb = frame_buf_t(c, T_ESEG, 0, 4097 * 16, false);
+                if nw <= 4096 {
+                    dispatch(
+                        c,
+                        &mut pass,
+                        &p.g_sort,
+                        bc,
+                        715,
+                        "qwen4g-sort",
+                        || vec![msel.clone(), ord.clone(), uniform_u32x4(c, [nw as u32, 0, 0, 0])],
+                        (1, 1, 1),
+                    );
+                    dispatch(
+                        c,
+                        &mut pass,
+                        &p.g_segs,
+                        bc,
+                        734,
+                        "qwen4g-segs",
+                        || vec![msel.clone(), ord.clone(), segb.clone(), uniform_u32x4(c, [nw as u32, seg_split() as u32, 0, 0])],
+                        (1, 1, 1),
+                    );
+                } else {
+                    let nslots = global.capacity;
+                    let cnt = frame_buf_t(c, T_CSCNT, 0, nslots * 4, false);
+                    let u = || uniform_u32x4(c, [nw as u32, nslots as u32, seg_split() as u32, 0]);
+                    let groups = |n: usize| ((n as u32).div_ceil(256), 1, 1);
+                    for (i, (step, grid)) in [(751u16, groups(nslots)), (752, groups(nw)), (753, (1, 1, 1)), (754, groups(nw))]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        dispatch(
+                            c,
+                            &mut pass,
+                            &p.g_cs[i],
+                            bc,
+                            step,
+                            "qwen4g-cs",
+                            || vec![msel.clone(), cnt.clone(), ord.clone(), segb.clone(), u()],
+                            grid,
+                        );
+                    }
+                }
+                let split = seg_split();
+                let nseg = match split {
+                    0 => nw.min(g.n_experts + 1),
+                    s => (nw.min(g.n_experts + 1) + nw / s).min(nw),
+                } as u32;
+                let mat_gu_bytes = stride16(g.inter, hidden, false) as usize * 2;
+                let mat_dn_bytes = stride16(hidden, g.inter, false) as usize * 2;
+                drop(pass);
+                m4_moe_done = m4_try_moe(
+                    c,
+                    enc,
+                    &global,
+                    &x2,
+                    hs as usize,
+                    &mwt,
+                    &part,
+                    &ord,
+                    &segb,
+                    nw,
+                    nseg,
+                    hidden,
+                    g.inter,
+                    slots,
+                    mat_gu_bytes,
+                    mat_dn_bytes,
+                );
+                pass = begin_pass(enc);
+                if m4_moe_done {
+                    dispatch(
+                        c,
+                        &mut pass,
+                        &p.g_sum,
+                        bc,
+                        727,
+                        "qwen4g-sum",
+                        || vec![part.clone(), msel.clone(), mo.clone(), uniform_u32x4(c, [hidden as u32, slots as u32, nt as u32, es(hidden * 4)])],
+                        ((hidden as u32).div_ceil(256), nt as u32, 1),
+                    );
+                }
+            }
+            if m4_moe_done {
+                // handled above on Metal 4 matmul2d
+            } else if let Some((mm_gu4, mm_dn)) = p.mm.as_ref().filter(|_| mm_ok) {
                 let mm_gu = if g.gu_q2 { p.mm_gu_q2.as_ref().unwrap_or(mm_gu4) } else { mm_gu4 };
                 // the matrix units: one workgroup per (64-row tile, expert segment)
                 let segb = frame_buf_t(c, T_ESEG, 0, 4097 * 16, false);
@@ -15087,9 +15903,9 @@ pub(crate) fn encode_layer(
                     // past 4096 winners: the counting sort by arena slot
                     let nslots = global.capacity;
                     let cnt = frame_buf_t(c, T_CSCNT, 0, nslots * 4, false);
-                    let u = || uniform_u32x4(c, [nw as u32, nslots as u32, 0, 0]);
+                    let u = || uniform_u32x4(c, [nw as u32, nslots as u32, seg_split() as u32, 0]);
                     let groups = |n: usize| ((n as u32).div_ceil(256), 1, 1);
-                    for (i, (step, grid)) in [(739u16, groups(nslots)), (740, groups(nw)), (741, (1, 1, 1)), (742, groups(nw))]
+                    for (i, (step, grid)) in [(751u16, groups(nslots)), (752, groups(nw)), (753, (1, 1, 1)), (754, groups(nw))]
                         .into_iter()
                         .enumerate()
                     {
@@ -15107,7 +15923,7 @@ pub(crate) fn encode_layer(
                 }
                 // a segment per expert of the layer and one for its shared expert; cut into
                 // tiles (`seg_split`), a run of n winners is at most n / split + 1 segments
-                let split = if nw <= 4096 { seg_split() } else { 0 };
+                let split = seg_split();
                 let nseg = match split {
                     0 => nw.min(g.n_experts + 1),
                     s => (nw.min(g.n_experts + 1) + nw / s).min(nw),
@@ -16624,10 +17440,10 @@ pub(crate) fn whole(b: &wgpu::Buffer) -> Rng {
 
 /// Submit `pre` (staged expert uploads) and `cb` in one queue submission; the index to
 /// wait on.
-pub(crate) fn submit_indexed(pre: Option<wgpu::CommandBuffer>, cb: wgpu::CommandBuffer) -> Option<wgpu::SubmissionIndex> {
+pub(crate) fn submit_indexed(pre: Option<wgpu::CommandBuffer>, cb: FrameBatch) -> Option<wgpu::SubmissionIndex> {
     let c = ctx()?;
     note_submit(c);
-    Some(c.queue.submit(pre.into_iter().chain(std::iter::once(cb))))
+    Some(c.queue.submit(pre.into_iter().chain(cb.0)))
 }
 
 /// Block until submission `idx` has run on the card.
@@ -17321,6 +18137,7 @@ pub(crate) fn frame_salt(j: usize) -> FrameSalt {
 
 pub(crate) fn new_encoder(label: &'static str) -> Option<wgpu::CommandEncoder> {
     let c = ctx()?;
+    super::metal4::clear_deferred();
     Some(
         c.device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) }),
@@ -17356,7 +18173,7 @@ mod shader_tests {
     /// The subgroup module as the device builds it (the qwen4 sources first).
     #[test]
     fn qwen4_sg_module_validates() {
-        let src = format!("{}{}{}", super::QWEN4_WGSL, super::QWEN4T_WGSL, super::QWEN4_SG_WGSL);
+        let src = format!("{}{}{}{}{}", super::QWEN4_WGSL, super::QWEN4T_WGSL, super::QWEN4_SG_WGSL, super::q82_mvn_src(), super::pair_sg_src());
         let module = wgpu::naga::front::wgsl::parse_str(&src)
             .unwrap_or_else(|e| panic!("qwen4 subgroup WGSL must parse: {}", e.emit_to_string(&src)));
         wgpu::naga::valid::Validator::new(

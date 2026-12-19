@@ -4826,13 +4826,13 @@ fn note_route_weights(pairs: &[u32]) {
 }
 
 /// Vocabulary rows the device draft chain's head projects
-/// (`CMF_QWEN_DRAFT_VOCAB`, 0 = the whole vocabulary): by default 65 536 on a V100 and for a `shallow` head
-/// (`MtpHead::shallow`), where it was measured, and the whole vocabulary otherwise.
+/// (`CMF_QWEN_DRAFT_VOCAB`, 0 = the whole vocabulary): by default 65 536 on a V100, Apple Metal, and for a
+/// `shallow` head (`MtpHead::shallow`), where it was measured, and the whole vocabulary otherwise.
 #[cfg(feature = "gpu")]
 fn draft_vocab_rows(shallow: bool) -> usize {
     static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_VOCAB").ok().and_then(|v| v.trim().parse().ok()))
-        .unwrap_or_else(|| if crate::gpu_wgpu::qwen4::volta() || shallow { 65536 } else { 0 })
+        .unwrap_or_else(|| if crate::gpu_wgpu::qwen4::volta() || crate::gpu_wgpu::qwen4::apple_metal() || shallow { 65536 } else { 0 })
 }
 
 /// The draft chain on the card, with the embedding table there (`CMF_QWEN_MTP_DEVICE_DRAFT`): by default on a
@@ -6107,9 +6107,17 @@ fn flash_beside(layers: &[Layer]) -> bool {
 }
 
 /// The model file the layers' experts are mapped from.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 fn model_of(layers: &[Layer]) -> Option<Arc<CmfModel>> {
     layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
+}
+
+/// Whether the wgpu path should load `<stem>.dflash.cmf` beside the target file.
+#[cfg(feature = "gpu")]
+fn wgpu_flash_beside(layers: &[Layer]) -> bool {
+    std::env::var("CMF_DFLASH").as_deref() != Ok("0")
+        && std::env::var("CMF_DFLASH_PICK").as_deref() != Ok("mtp")
+        && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
 }
 
 /// The DFlash 2 sidecar's tensors and the target's embedding row of its mask token.
@@ -6135,7 +6143,7 @@ fn flash_parts(globals: &Globals, layers: &[Layer]) -> Option<crate::gpu_cuda::q
 
 /// How many of a block's drafts a round verifies: those whose chance to stand with all before them (the product of the
 /// selector's shares) is at least `CMF_QWEN_DFLASH_KEEP`, one at the least.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "gpu"))]
 fn flash_keep(conf: &[f32]) -> usize {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     let keep = *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.4));
@@ -7591,25 +7599,50 @@ fn forward_tokens_card(
     if state.gpu_pool.is_none() {
         // The draft head's skeleton and its 512-expert bank come first, so
         // the main arena is sized from what is left. A looped stack that runs no draft round
-        // (`loop_drafts`) leaves the head in the file.
+        // (`loop_drafts`) leaves the head in the file. When a DFlash 2 sidecar lies beside the
+        // model (single card, non-looped), load it instead of `.mtp.cmf`.
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
-            state.mtp = if looped.is_none_or(loop_drafts) { MtpHead::load(&model, model.arch()) } else { None };
-            let prewarm_embed = device_draft(state.mtp.as_ref().is_some_and(|h| h.shallow))
-                .then_some(globals.embed_idx)
-                .flatten()
-                .map(|idx| (&model, idx));
-            if let Some(head) = state.mtp.as_mut()
-                && let Err(why) = head.setup(&device_geom(cfg, &head.layer.moe, gu_q2), gu_q2, prewarm_embed)
-            {
-                tracing::warn!("qwen4 MTP off: {why}");
-                state.mtp = None;
+            let mut dflash_on = false;
+            if looped.is_none() && state.split_cards.len() < 2 && wgpu_flash_beside(layers) {
+                match crate::dflash::Parts::for_target(&*model) {
+                    Some(Ok(parts)) => {
+                        let mut mask = vec![0f32; globals.embed.cols()];
+                        if (parts.g.mask_token as usize) < globals.embed.rows() {
+                            globals.embed.row_f32(parts.g.mask_token as usize, &mut mask);
+                        }
+                        match q4::dflash::Flash::new(&parts, cfg.hidden, globals.lm_head.rows(), layers.len(), &mask) {
+                            Ok(df) => {
+                                if let Some(dev) = state.dev.as_mut() {
+                                    dev.dflash = Some(df);
+                                    dflash_on = true;
+                                }
+                            }
+                            Err(e) => eprintln!("qwen4 wgpu: DFlash drafter left out: {e}"),
+                        }
+                    }
+                    Some(Err(e)) => eprintln!("qwen4 wgpu: DFlash sidecar left out: {e}"),
+                    None => {}
+                }
+            }
+            if !dflash_on {
+                state.mtp = if looped.is_none_or(loop_drafts) { MtpHead::load(&model, model.arch()) } else { None };
+                let prewarm_embed = device_draft(state.mtp.as_ref().is_some_and(|h| h.shallow))
+                    .then_some(globals.embed_idx)
+                    .flatten()
+                    .map(|idx| (&model, idx));
+                if let Some(head) = state.mtp.as_mut()
+                    && let Err(why) = head.setup(&device_geom(cfg, &head.layer.moe, gu_q2), gu_q2, prewarm_embed)
+                {
+                    tracing::warn!("qwen4 MTP off: {why}");
+                    state.mtp = None;
+                }
             }
         }
         let Some(budget) = q4::vram_budget() else {
             return off(state, "no VRAM budget");
         };
-        let resident = q4::resident_bytes();
+        let resident = q4::resident_bytes() + state.dev.as_ref().map_or(0, |d| d.dflash_own_bytes());
         let Some(per) = QwenGpuPool::per_expert_bytes(g.inter, g.hidden, gu_q2) else {
             return off(state, "expert geometry");
         };
@@ -8178,7 +8211,7 @@ fn forward_tokens_card(
     // It is finished into a command buffer right there: wgpu records the
     // real commands at finish, and doing it after the fence would put that
     // replay between one frame's fence and the next frame's submit.
-    let mut prepared: Option<(wgpu::CommandBuffer, u64, Option<usize>, usize)> = None;
+    let mut prepared: Option<(q4::FrameBatch, u64, Option<usize>, usize)> = None;
     let dump_hyper = std::env::var("CMF_QWEN_DUMP_HYPER").ok();
     let mut t_fence: Option<std::time::Instant> = None;
     // the row stride of the head's logits in the stage (bytes)
@@ -8237,6 +8270,9 @@ fn forward_tokens_card(
                         return Err("settle frame declined");
                     }
                     dev.keep_r(&mut enc, ntok - 1);
+                    if let Some(df) = dev.dflash.as_mut() {
+                        df.encode_keep(&mut enc, pos0, ntok);
+                    }
                     continue;
                 }
                 if f == n {
@@ -8265,6 +8301,9 @@ fn forward_tokens_card(
                     // layers' chain). Taken before it, the first draft of every round after
                     // a fully accepted one saw a state without the last layer's MLP branch.
                     dev.keep_r(&mut enc, ntok - 1);
+                    if let Some(df) = dev.dflash.as_mut() {
+                        df.encode_keep(&mut enc, pos0, ntok);
+                    }
                     *vocab_out = vocab;
                     if greedy {
                         let idb = q4::encode_greedy_id(&mut enc, dev, &lb, vocab).ok_or("greedy argmax")?;
@@ -10543,7 +10582,8 @@ fn spec_round_card(
     if state.device_off || state.dev.is_none() || next_pos == 0 || all_ids.len() != next_pos + 1 {
         return None;
     }
-    if state.mtp.is_none() && !state.mtp_tried {
+    let has_dflash = state.dev.as_ref().is_some_and(|d| d.has_dflash());
+    if !has_dflash && state.mtp.is_none() && !state.mtp_tried {
         state.mtp_tried = true;
         let model = layers.first()?.moe.experts.first()?.gate_proj.model_arc()?;
         state.mtp = MtpHead::load(&model, model.arch());
@@ -10575,7 +10615,7 @@ fn spec_round_card(
         .and_then(|(most, factor)| copy_frame_drafts(most, factor, state.copy_run, state.draft_budget))
         // a copy frame brings back the last row's logits alone: a sampled round draws from every row
         .filter(|_| pick.is_none());
-    let copy = sfx.filter(|s| s.strong > 0 && state.mtp.is_some()).and_then(|s| {
+    let copy = sfx.filter(|s| s.strong > 0 && (state.mtp.is_some() || has_dflash)).and_then(|s| {
         let (m, cont) = suffix_draft(all_ids, s.strong, frame_k.unwrap_or(s.max));
         (m > 0).then_some((m, cont))
     });
@@ -10586,6 +10626,44 @@ fn spec_round_card(
     let (k, drafts, conf) = if let Some((m, cont)) = copy {
         sfx_note = format!(" sfx={}:{m}", if framed { "frame" } else { "copy" });
         (cont.len(), cont, Vec::new())
+    } else if has_dflash {
+        let main_model = e0.gate_proj.model_arc()?;
+        let lm_head = globals.lm_head_idx?;
+        let anchor = all_ids[next_pos];
+        let mut emb = vec![0.0f32; cfg.hidden];
+        if (anchor as usize) < globals.embed.rows() {
+            globals.embed.row_f32(anchor as usize, &mut emb);
+        }
+        let draft_rows = {
+            let cut = {
+                static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                *V.get_or_init(|| {
+                    std::env::var("CMF_QWEN_DRAFT_VOCAB")
+                        .ok()
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(65536)
+                })
+            };
+            let top = globals.embed.rows().saturating_sub(1024);
+            let tail = &all_ids[all_ids.len().saturating_sub(64)..];
+            let out = tail.iter().filter(|&&t| (cut..top).contains(&(t as usize))).count();
+            if cut > 0 && tail.len() >= 16 && out * 10 <= tail.len() { cut } else { 0 }
+        };
+        let kmax = state.draft_budget.min(q4::dflash::MAX_BLOCK - 1);
+        let mut drafts = Vec::with_capacity(kmax);
+        let mut conf = Vec::with_capacity(kmax);
+        let ok = state
+            .dev
+            .as_mut()?
+            .dflash
+            .as_mut()?
+            .draft(&main_model, lm_head, anchor, &emb, next_pos, kmax, draft_rows, &mut drafts, &mut conf)?;
+        if !ok || drafts.is_empty() {
+            return None;
+        }
+        let kept = flash_keep(&conf);
+        drafts.truncate(kept);
+        (drafts.len(), drafts, conf)
     } else {
         let head = state.mtp.as_mut()?;
         // The draft head routes over its own expert set: a backbone cut to
@@ -10824,22 +10902,51 @@ fn spec_round_card(
                     lm_head,
                     false,
                     1,
-                    0,
+                    draft_rows,
                 )?;
-                if !q4::copy_to_stage(&mut enc, mdev, &lb, 0, 0, (vocab * 4) as u64) {
-                    return None;
-                }
-                drop(merge);
-                let bytes = q4::submit_chain(mdev, enc, (vocab * 4) as u64)?.wait()?;
-                let mut best = (0usize, f32::NEG_INFINITY);
-                for (i, ch) in bytes[..vocab * 4].chunks_exact(4).enumerate() {
-                    let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-                    if v > best.1 {
-                        best = (i, v);
+                let got = if report
+                    && let Some(cb) = &conf_buf
+                    && let Some(ids_buf) = q4::draft_ids(tok_in)
+                {
+                    q4::encode_argmax(&mut enc, mdev, &lb, vocab, &ids_buf, j + 1, draft_rows > 0)?;
+                    q4::encode_draft_conf(&mut enc, mdev, &lb, vocab, &ids_buf, cb, j + 1, draft_rows > 0)?;
+                    if !q4::copy_to_stage(&mut enc, mdev, &ids_buf, ((j + 1) * 4) as u64, 0, 4)
+                        || !q4::copy_to_stage(&mut enc, mdev, cb, ((j + 1) * 4) as u64, 16, 4)
+                    {
+                        return None;
                     }
+                    drop(merge);
+                    let bytes = q4::submit_chain(mdev, enc, 20)?.wait()?;
+                    let id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let p = f32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+                    (id, Some(p))
+                } else if let Some(idb) = q4::encode_greedy_id(&mut enc, mdev, &lb, vocab) {
+                    if !q4::copy_to_stage(&mut enc, mdev, &idb, 0, 0, 4) {
+                        return None;
+                    }
+                    drop(merge);
+                    let bytes = q4::submit_chain(mdev, enc, 4)?.wait()?;
+                    (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), None)
+                } else {
+                    if !q4::copy_to_stage(&mut enc, mdev, &lb, 0, 0, (vocab * 4) as u64) {
+                        return None;
+                    }
+                    drop(merge);
+                    let bytes = q4::submit_chain(mdev, enc, (vocab * 4) as u64)?.wait()?;
+                    let mut best = (0usize, f32::NEG_INFINITY);
+                    for (i, ch) in bytes[..vocab * 4].chunks_exact(4).enumerate() {
+                        let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        if v > best.1 {
+                            best = (i, v);
+                        }
+                    }
+                    (best.0 as u32, None)
+                };
+                drafts.push(got.0);
+                if let Some(p) = got.1 {
+                    conf.push(p);
                 }
-                drafts.push(best.0 as u32);
-                tok_in = best.0 as u32;
+                tok_in = got.0;
             }
         }
         // The chain's first cell wrote position `next_pos - 1` from the backbone's R: that
@@ -11011,7 +11118,13 @@ fn spec_round_card(
             }
         }
         // the accepted rows into the draft head's context, over the chain states' entries
-        mtp_settle(globals, cfg, state, gu_q2, inv_freq, next_pos, &ids, a);
+        if has_dflash {
+            if let Some(dev) = state.dev.as_mut() {
+                dev.dflash_stand(next_pos + a + 1);
+            }
+        } else {
+            mtp_settle(globals, cfg, state, gu_q2, inv_freq, next_pos, &ids, a);
+        }
         (a, logits, t_accept)
     };
     // how long the copy has held: the next frame's size
@@ -11025,7 +11138,27 @@ fn spec_round_card(
             d.seal(&g, state.pos);
         }
     }
-    if let Some(head) = state.mtp.as_mut() {
+    if has_dflash && !copied {
+        if let Some(df) = state.dev.as_mut().and_then(|d| d.dflash.as_mut()) {
+            df.rounds += 1;
+            df.drafted += k as u64;
+            df.accepted += a as u64;
+            if prof {
+                eprintln!(
+                    "qwen4-dflash round={} drafted={k} accepted={a} draft={:.1}ms total={:.1}ms accept={:.2}ms gap={:.2}ms (acceptance {:.1}%) ids={:?} conf={:?} tok={}",
+                    df.rounds,
+                    t_draft.as_secs_f64() * 1e3,
+                    t_round.elapsed().as_secs_f64() * 1e3,
+                    t_accept.as_secs_f64() * 1e3,
+                    t_gap.as_secs_f64() * 1e3,
+                    df.accepted as f64 * 100.0 / df.drafted.max(1) as f64,
+                    drafts,
+                    conf.iter().map(|p| (p * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
+                    all_ids[next_pos]
+                );
+            }
+        }
+    } else if let Some(head) = state.mtp.as_mut() {
         head.rounds += 1;
         head.drafted += k as u64;
         head.accepted += a as u64;

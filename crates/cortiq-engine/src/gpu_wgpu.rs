@@ -107,6 +107,8 @@ pub(crate) mod uocr;
 pub(crate) mod broute;
 #[cfg(target_os = "macos")]
 pub(crate) mod nocopy;
+/// Zero-copy Metal 4 `matmul2d` bridge for Apple9/Apple10 (M5) prompt GEMMs.
+pub(crate) mod metal4;
 // Kimi-Linear's KDA and MLA mixers on the token and batch graphs.
 pub(crate) mod kimi;
 // q4_tiled MoE experts in a split layout with row-blocked kernels.
@@ -25863,7 +25865,9 @@ fn weight_buffer_l(
         // at least as large as the requested payload; upgrade shorter cache
         // entries instead of returning a buffer whose tail does not exist.
         let old = e.bytes;
-        map.remove(&key);
+        if let Some(removed) = map.remove(&key) {
+            metal4::forget_buffer(&removed.buf);
+        }
         c.resident.fetch_sub(old, Ordering::Relaxed);
         crate::gpu::probe_note_cold();
     }
@@ -25945,7 +25949,9 @@ fn weight_buffer_l(
             };
             let worst = pick(false).or_else(|| pick(true));
             let Some((k, bytes)) = worst else { break };
-            map.remove(&k);
+            if let Some(removed) = map.remove(&k) {
+                metal4::forget_buffer(&removed.buf);
+            }
             RES_EVICTS.fetch_add(1, Ordering::Relaxed);
             freed += bytes;
         }
@@ -25969,7 +25975,7 @@ fn weight_buffer_l(
                                    // PCIe (~25 GB/s) every token. A plain create_buffer + staged write_buffer
                                    // lets the allocator pick DEVICE_LOCAL VRAM (~1 TB/s on a 4090). This is
                                    // THE discrete-GPU decode fix; on UMA it's a wash.
-    let buf = c.device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = metal4::create_buffer(c, &wgpu::BufferDescriptor {
         label: Some("q1-weights"),
         // Rounded up: write_buffer refuses a size that is not a multiple of
         // four, and a small q4tp payload need not be one. This only ever
@@ -73485,7 +73491,7 @@ fn dsv4_global_moe_create_inner(
     let mk = |label: &'static str, plen: usize| -> Vec<wgpu::Buffer> {
         (0..segments)
             .map(|_| {
-                c.device.create_buffer(&wgpu::BufferDescriptor {
+                metal4::create_buffer(c, &wgpu::BufferDescriptor {
                     label: Some(label),
                     size: (segment_slots * plen) as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -80453,7 +80459,7 @@ fn frame_buf_t(c: &Ctx, tag: u8, tok: usize, len_bytes: usize, upload: bool) -> 
     if upload {
         usage |= wgpu::BufferUsages::COPY_DST;
     }
-    let b = c.device.create_buffer(&wgpu::BufferDescriptor {
+    let b = metal4::create_buffer(c, &wgpu::BufferDescriptor {
         label: Some("dsv4-frame"),
         size: len_bytes.max(4) as u64,
         usage,
