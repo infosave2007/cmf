@@ -1112,10 +1112,10 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
                                                const HyJob* __restrict__ w1_tab, const HyJob* __restrict__ w2_tab,
                                                int* __restrict__ pidx, float* __restrict__ pwt,
                                                HyJob* __restrict__ w1_act, HyJob* __restrict__ w2_act,
-                                               u64 y1_base, u64 y2_base,
+                                               u64 qp0_base, u64 qp1_base, u64 y2_base,
                                                int n, int E, int top_k, float routed_scale,
                                                int bias_in_score, int lat_dim, int exp_dim,
-                                               int bpj_w1, int bpj_w2)
+                                               int bpj_w1, int bpj_w2, float clamp_scale)
 {
     const int t = blockIdx.x;
     if (t >= n) return;
@@ -1195,8 +1195,10 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
             HyJob j1 = w1_tab[e];
             j1.blk0 = idx * bpj_w1;
             if (j1.rows > 0) {
-                j1.y = y1_base + (u64)idx * exp_dim * 4;
-                j1.res = 0;
+                j1.kind |= 0x8000;
+                j1.lim = clamp_scale;
+                j1.y = qp0_base + (u64)idx * exp_dim * 2;
+                j1.res = qp1_base + (u64)idx * exp_dim * 2;
                 j1.ystride = exp_dim;
                 j1.xoff = t * lat_dim;
                 j1.nr = 1;
@@ -1387,9 +1389,9 @@ extern "C" __global__ void nc_remote_decode_jobs(const int* __restrict__ pidx,
                                                  const HyJob* __restrict__ w2_tab,
                                                  HyJob* __restrict__ w1_act,
                                                  HyJob* __restrict__ w2_act,
-                                                 u64 y1_base, u64 y2_base,
+                                                 u64 qp0_base, u64 qp1_base, u64 y2_base,
                                                  int n, int top_k, int lat_dim, int exp_dim,
-                                                 int bpj_w1, int bpj_w2)
+                                                 int bpj_w1, int bpj_w2, float clamp_scale)
 {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1400,8 +1402,10 @@ extern "C" __global__ void nc_remote_decode_jobs(const int* __restrict__ pidx,
     HyJob j1 = w1_tab[e];
     j1.blk0 = idx * bpj_w1;
     if (j1.rows > 0) {
-        j1.y = y1_base + (u64)idx * exp_dim * 4;
-        j1.res = 0;
+        j1.kind |= 0x8000;
+        j1.lim = clamp_scale;
+        j1.y = qp0_base + (u64)idx * exp_dim * 2;
+        j1.res = qp1_base + (u64)idx * exp_dim * 2;
         j1.ystride = exp_dim;
         j1.xoff = t * lat_dim;
         j1.nr = 1;

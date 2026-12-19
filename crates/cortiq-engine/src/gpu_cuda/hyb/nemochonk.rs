@@ -150,12 +150,50 @@ fn spread_all() -> bool {
 }
 
 fn moe_k16(rows: usize) -> usize {
-    let auto = (super::super::cc_major() >= 8 && rows < 4096) as usize;
+    let _ = rows;
+    let auto = (super::super::cc_major() >= 7) as usize;
     match std::env::var("CMF_NC_KS").as_deref() {
         Ok("8") => 0,
         Ok("16") => 1,
         _ => auto,
     }
+}
+
+fn promo_q_decode() -> usize {
+    static Q: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| {
+        std::env::var("CMF_NC_PROMO_Q")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(8)
+    })
+}
+
+fn promo_q_prefill() -> usize {
+    static Q: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| {
+        std::env::var("CMF_NC_PROMO_PREFILL_Q")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(48)
+    })
+}
+
+fn evict_fadvise_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_EVICT_FADVISE").as_deref() == Ok("1"))
+}
+
+fn prefault_on(is_decode: bool) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("CMF_NC_PREFAULT").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    mode.unwrap_or(!is_decode)
 }
 
 fn buf_direct_slice<T: Copy>(v: &[T]) -> Res<Buf> {
@@ -316,7 +354,6 @@ struct Fx {
     wide_write_read_norm: cs::CUfunction,
     to_planes: cs::CUfunction,
     clamped_relu2: cs::CUfunction,
-    moe_relu2: cs::CUfunction,
     fmv: cs::CUfunction,
     fmv2: cs::CUfunction,
     gdp_conv_silu: cs::CUfunction,
@@ -654,6 +691,8 @@ struct ReadyPromo {
     card: usize,
     slot_idx: usize,
     new_e: usize,
+    ew1_idx: usize,
+    ew2_idx: usize,
     j1: HyJob,
     j2: HyJob,
 }
@@ -679,6 +718,7 @@ impl Drop for AsyncPromoter {
 struct Dev {
     promoter: Option<AsyncPromoter>,
     model: Arc<CmfModel>,
+    file: Option<std::fs::File>,
     fx: Fx,
     hfx: Arc<HFuncs>,
     layers: Vec<LayerD>,
@@ -855,21 +895,15 @@ fn host_pin_budget(hroom: usize) -> usize {
     half_avail.min(hroom / 4 * 3)
 }
 
-/// Drop clean mmap pagecache pages for tensors already uploaded to device VRAM
-/// (or GPU-streamed `HostArena`) so host RAM stays free for Tier-3 `CpuPool`.
+/// Drop clean OS pagecache pages for tensors already uploaded to device VRAM
+/// via `evict_ranges` (`madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)`).
 fn drop_mmap_idx(model: &CmfModel, idx: usize) {
     #[cfg(target_os = "linux")]
+    if evict_fadvise_on()
+        && let Some(entry) = model.tensors.get(idx)
+        && let Some(abs) = model.entry_abs_offset(entry)
     {
-        let bytes = model.entry_bytes(&model.tensors[idx]);
-        let page = 4096usize;
-        let base = bytes.as_ptr() as usize;
-        let start = base.next_multiple_of(page);
-        let end = (base + bytes.len()) & !(page - 1);
-        if end > start {
-            unsafe {
-                libc::madvise(start as *mut std::ffi::c_void, end - start, libc::MADV_DONTNEED);
-            }
-        }
+        model.evict_ranges(&[(abs, entry.nbytes as usize)]);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (model, idx);
@@ -1568,7 +1602,6 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         wide_write_read_norm: func(module, "nc_wide_write_read_norm")?,
         to_planes: func(module, "nc_to_planes")?,
         clamped_relu2: func(module, "nc_clamped_relu2_planes")?,
-        moe_relu2: func(module, "nc_moe_relu2_planes")?,
         fmv: func(module, "nc_fmv")?,
         fmv2: func(module, "nc_fmv2")?,
         gdp_conv_silu: func(module, "nc_gdp_conv_silu")?,
@@ -2367,6 +2400,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     Ok(Dev {
         promoter,
         model: g.model.clone(),
+        file: std::fs::File::open(&g.model.path).ok(),
         fx,
         hfx,
         layers: layer_ds,
@@ -3132,10 +3166,120 @@ fn eval_host_matmat(
     crate::gpu::cpu_scope(|| w.matmat(x, b, out, pool));
 }
 
+/// Pre-fault non-resident cold-disk expert pages concurrently across `host_pool()`
+/// via `mincore` + coalesced `pread`, avoiding serialized 4 KiB mmap faults.
+fn prefault_cold_experts(
+    model: &CmfModel,
+    file: Option<&std::fs::File>,
+    m_cpu: &crate::nemochonk::MoeLayer,
+    experts: &[usize],
+) {
+    if experts.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileExt;
+        let Some(file) = file else { return };
+        let mut tensors: Vec<(usize, usize, usize)> = Vec::with_capacity(experts.len() * 2);
+        for &e in experts {
+            let Some([w1, w2]) = m_cpu.experts.get(e) else {
+                continue;
+            };
+            for w in [w1, w2] {
+                if let Some(idx) = w.model_idx()
+                    && let Some(entry) = model.tensors.get(idx)
+                    && let Some(abs) = model.entry_abs_offset(entry)
+                {
+                    tensors.push((abs, entry.nbytes as usize, idx));
+                }
+            }
+        }
+        if tensors.is_empty() {
+            return;
+        }
+        tensors.sort_unstable_by_key(|&(abs, _, _)| abs);
+        let run = |i: usize| {
+            let (abs, len, idx) = tensors[i];
+            let b = model.entry_bytes(&model.tensors[idx]);
+            if b.is_empty() {
+                return;
+            }
+            const PAGE: usize = 4096;
+            let ptr = b.as_ptr() as usize;
+            let page_start = ptr & !(PAGE - 1);
+            let span = (ptr + b.len()).div_ceil(PAGE) * PAGE - page_start;
+            let n_pages = span / PAGE;
+            let mut state = vec![0u8; n_pages];
+            // SAFETY: aligned page span inside the read-only mmap.
+            let known = unsafe {
+                libc::mincore(
+                    page_start as *mut std::ffi::c_void,
+                    span,
+                    state.as_mut_ptr().cast(),
+                )
+            } == 0;
+            if known && state.iter().any(|&s| (s & 1) == 0) {
+                thread_local! {
+                    static PREFAULT_SCR: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                PREFAULT_SCR.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    if scratch.len() < (2 << 20) {
+                        scratch.resize(2 << 20, 0);
+                    }
+                    let mut pi = 0usize;
+                    while pi < n_pages {
+                        if (state[pi] & 1) != 0 {
+                            pi += 1;
+                            continue;
+                        }
+                        let mut end = pi + 1;
+                        while end < n_pages {
+                            if (state[end] & 1) == 0 {
+                                end += 1;
+                            } else if let Some(rel) = (end + 1..n_pages.min(end + 16))
+                                .position(|q| (state[q] & 1) == 0)
+                            {
+                                end += 1 + rel + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let byte_s = (pi * PAGE).saturating_sub(ptr - page_start);
+                        let byte_e = (end * PAGE).saturating_sub(ptr - page_start).min(len);
+                        let mut pos = byte_s;
+                        while pos < byte_e {
+                            let n = (byte_e - pos).min(scratch.len());
+                            let _ = file.read_exact_at(&mut scratch[..n], (abs + pos) as u64);
+                            pos += n;
+                        }
+                        pi = end;
+                    }
+                });
+                let mut p = 0usize;
+                while p < b.len() {
+                    let _ = unsafe { std::ptr::read_volatile(b.as_ptr().add(p)) };
+                    p += PAGE;
+                }
+            }
+        };
+        if tensors.len() == 1 {
+            run(0);
+        } else {
+            host_pool().run_rows(tensors.len(), &|a, b| (a..b).for_each(run));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (model, file, m_cpu, experts);
+}
+
 /// Evaluate CPU overflow experts (`cpu_pred(home[e]) == true`) using reusable scratch.
 /// Returns `true` if any expert ran on CPU and `scr.extra` holds nonzero contributions.
+#[allow(clippy::too_many_arguments)]
 fn eval_cpu_overflow_moe(
     model: &CmfModel,
+    file: Option<&std::fs::File>,
     m_cpu: &crate::nemochonk::MoeLayer,
     homes: &[ExpHome],
     for_big: bool,
@@ -3162,6 +3306,14 @@ fn eval_cpu_overflow_moe(
         }
         if scr.picks_cpu.is_empty() {
             return false;
+        }
+        if file.is_some() && prefault_on(true) {
+            let mut exps = [0usize; 32];
+            let k = scr.picks_cpu.len().min(exps.len());
+            for (dst, &(e, _)) in exps[..k].iter_mut().zip(&scr.picks_cpu[..k]) {
+                *dst = e;
+            }
+            prefault_cold_experts(model, file, m_cpu, &exps[..k]);
         }
         scr.extra.resize(lat_dim, 0.0);
         scr.extra[..lat_dim].fill(0.0);
@@ -3406,6 +3558,10 @@ fn eval_cpu_overflow_moe(
                 tot_rows += list.len();
             }
         }
+        if file.is_some() && prefault_on(false) && !active.is_empty() {
+            let exps: Vec<usize> = active.iter().map(|&(e, _, _)| e).collect();
+            prefault_cold_experts(model, file, m_cpu, &exps);
+        }
         if active.len() >= 4 {
             #[derive(Clone, Copy)]
             struct MutPtr(*mut f32);
@@ -3521,7 +3677,7 @@ fn run_cpu_overflow_moe(
     let staged = enqueue_cpu_overflow_inputs(c, d, cfg, n)?;
     let mut scr = d.cpu_scr.lock().unwrap();
     finish_cpu_overflow_inputs(c, d, cfg, n, staged, &mut scr)?;
-    if eval_cpu_overflow_moe(&d.model, m_cpu, homes, true, cfg, n, &mut scr) {
+    if eval_cpu_overflow_moe(&d.model, d.file.as_ref(), m_cpu, homes, true, cfg, n, &mut scr) {
         push_extra_acc(c, d, cfg, n, &scr.extra)?;
     } else {
         unsafe {
@@ -3928,8 +4084,6 @@ fn repack_q4tp_on_stream(
     };
     let j1 = make_one(task.ew1_idx, task.ew1_rows, task.ew1_cols, task.exp_dim)?;
     let j2 = make_one(task.ew2_idx, task.ew2_rows, task.ew2_cols, task.lat_dim)?;
-    drop_mmap_idx(model, task.ew1_idx);
-    drop_mmap_idx(model, task.ew2_idx);
     Ok((j1, j2))
 }
 
@@ -4000,6 +4154,8 @@ impl AsyncPromoter {
                                 card: task.card,
                                 slot_idx: task.slot_idx,
                                 new_e: task.new_e,
+                                ew1_idx: task.ew1_idx,
+                                ew2_idx: task.ew2_idx,
                                 j1,
                                 j2,
                             },
@@ -4009,6 +4165,8 @@ impl AsyncPromoter {
                                 card: task.card,
                                 slot_idx: task.slot_idx,
                                 new_e: task.new_e,
+                                ew1_idx: usize::MAX,
+                                ew2_idx: usize::MAX,
                                 j1: job_zero(),
                                 j2: job_zero(),
                             },
@@ -4073,6 +4231,7 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
     let _restore = RestorePrimary(c);
     let mut cur_card = usize::MAX;
     let mut cur_stream = c.stream;
+    let mut evict_batch: Vec<(usize, usize)> = Vec::new();
     for rp in ready {
         if rp.card != cur_card {
             if rp.card == 0 {
@@ -4138,6 +4297,16 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
             cache.inflight_exps[rp.new_e] = false;
         }
         if rp.ok {
+            #[cfg(target_os = "linux")]
+            if evict_fadvise_on() {
+                for idx in [rp.ew1_idx, rp.ew2_idx] {
+                    if let Some(entry) = d.model.tensors.get(idx)
+                        && let Some(abs) = d.model.entry_abs_offset(entry)
+                    {
+                        evict_batch.push((abs, entry.nbytes as usize));
+                    }
+                }
+            }
             let new_home = if rp.card == 0 {
                 ExpHome::PrimaryVram
             } else {
@@ -4157,6 +4326,9 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
             }
             cache.free_count += 1;
         }
+    }
+    if !evict_batch.is_empty() {
+        d.model.evict_ranges(&evict_batch);
     }
     Ok(())
 }
@@ -4236,7 +4408,7 @@ fn update_cache_decode(
                     for step in 0..nslots {
                         let sidx = (cache.next_rr + step) % nslots;
                         let s = &cache.slots[sidx];
-                        if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, 8) {
+                        if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, promo_q_decode()) {
                             cache.next_rr = (sidx + 1) % nslots;
                             found = Some(sidx);
                             break;
@@ -4284,7 +4456,7 @@ fn update_cache_decode(
                         .filter(|(_, s)| {
                             !s.promoting
                                 && s.last_used + 2 <= tick
-                                && promoter.can_accept(s.card, 8)
+                                && promoter.can_accept(s.card, promo_q_decode())
                                 && s.resident
                                     .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
                         })
@@ -4451,7 +4623,7 @@ fn update_cache_prefill(
             for step in 0..nslots {
                 let sidx = (cache.next_rr + step) % nslots;
                 let s = &cache.slots[sidx];
-                if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, 48) {
+                if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, promo_q_prefill()) {
                     cache.next_rr = (sidx + 1) % nslots;
                     found = Some(sidx);
                     break;
@@ -4598,7 +4770,8 @@ unsafe fn launch_moe_route_decode(
                 d.pwt.ptr,
                 d.w1_act.ptr,
                 d.w2_act.ptr,
-                d.y1.ptr,
+                d.qp[0].ptr,
+                d.qp[1].ptr,
                 d.y2.ptr,
                 n_i,
                 e_i,
@@ -4608,7 +4781,8 @@ unsafe fn launch_moe_route_decode(
                 lat_i,
                 exp_i,
                 bpj_w1,
-                bpj_w2
+                bpj_w2,
+                cfg.clamp_scale
             ),
         )?;
         if run_cpu_dec {
@@ -4656,7 +4830,6 @@ unsafe fn launch_peer_moe_decode(
     let k16_2 = moe_k16(lat_dim);
     let ks2 = if k16_2 == 1 { 16 } else { 8 };
     let one_i = 1i32;
-    let rtot = (nk * exp_dim) as u64;
     let zc = p2p_zerocopy();
     let _restore = RestorePrimary(c);
     for rm in &d.remotes {
@@ -4683,14 +4856,16 @@ unsafe fn launch_peer_moe_decode(
                     rl.w2_tab.ptr,
                     rm.w1_act.ptr,
                     rm.w2_act.ptr,
-                    rm.y1.ptr,
+                    rm.qp[0].ptr,
+                    rm.qp[1].ptr,
                     d.y2.ptr,
                     n_i,
                     k_i,
                     lat_i,
                     exp_i,
                     bpj_w1,
-                    bpj_w2
+                    bpj_w2,
+                    cfg.clamp_scale
                 ),
             )?;
             let f1_r = rl
@@ -4711,21 +4886,6 @@ unsafe fn launch_peer_moe_decode(
                     lat_i,
                     one_i,
                     lat_i
-                ),
-            )?;
-            rm.c.launch(
-                rm.fx.moe_relu2,
-                (rtot.div_ceil(256) as u32, 1),
-                256,
-                0,
-                kargs!(
-                    rm.y1.ptr,
-                    cfg.clamp_scale,
-                    rm.w1_act.ptr,
-                    exp_i,
-                    rm.qp[0].ptr,
-                    rm.qp[1].ptr,
-                    rtot
                 ),
             )?;
             let f2_r = rl
@@ -4762,7 +4922,6 @@ unsafe fn launch_primary_moe_decode(
     n: usize,
     ov: &OvMoeState,
 ) -> Res<()> {
-    let f = &d.fx;
     let hfx = &d.hfx;
     let nk = n * cfg.top_k;
     let lat_dim = cfg.latent_dim;
@@ -4780,7 +4939,6 @@ unsafe fn launch_primary_moe_decode(
         .kd_use
         .1
         .map_or(hfx.mmp[0][0][k16_2], |kd| hfx.mmpk[0][0][k16_2][kd]);
-    let rtot = (nk * exp_dim) as u64;
     unsafe {
         c.launch(
             f1,
@@ -4796,21 +4954,6 @@ unsafe fn launch_primary_moe_decode(
                 lat_i,
                 one_i,
                 lat_i
-            ),
-        )?;
-        c.launch(
-            f.moe_relu2,
-            (rtot.div_ceil(256) as u32, 1),
-            256,
-            0,
-            kargs!(
-                d.y1.ptr,
-                cfg.clamp_scale,
-                d.w1_act.ptr,
-                exp_i,
-                d.qp[0].ptr,
-                d.qp[1].ptr,
-                rtot
             ),
         )?;
         c.launch(
@@ -4931,6 +5074,7 @@ unsafe fn finish_moe_cpu_and_combine_decode(
         if has_cpu {
             had_cpu_work = eval_cpu_overflow_moe(
                 &d.model,
+                d.file.as_ref(),
                 m_cpu,
                 homes_ref,
                 ov.gpu_runs_host,
@@ -5605,6 +5749,7 @@ unsafe fn run_step(
                                     nul,
                                     nul,
                                     nul,
+                                    nul,
                                     n_i,
                                     e_i,
                                     k_i,
@@ -5613,7 +5758,8 @@ unsafe fn run_step(
                                     lat_i,
                                     exp_i,
                                     bpj_w1,
-                                    bpj_w2
+                                    bpj_w2,
+                                    cfg.clamp_scale
                                 ),
                             )?;
                             if cpu_overflow {
@@ -5850,6 +5996,7 @@ unsafe fn run_step(
                                 finish_cpu_overflow_inputs(c, d, cfg, n, cpu_staged, &mut scr)?;
                                 had_cpu_work = eval_cpu_overflow_moe(
                                     &d.model,
+                                    d.file.as_ref(),
                                     m_cpu,
                                     homes_ref,
                                     true,
