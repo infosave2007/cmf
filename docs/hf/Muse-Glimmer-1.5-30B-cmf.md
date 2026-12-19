@@ -53,7 +53,7 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
   --prompt "Write a Python function merge_intervals(intervals) that merges overlapping intervals."
 ```
 
-Use cortiq 0.9.54 or newer. The drafter (`.dflash.cmf`) is loaded when it lies beside the model and the card holds
+Use cortiq 0.9.55 or newer. The drafter (`.dflash.cmf`) is loaded when it lies beside the model and the card holds
 both. The model always reasons before it answers; `--reasoning-effort` takes `low`, `medium`, `high` or `xhigh`, the
 default. Without sampling flags an answer is sampled as the release recommends: temperature 1.0, top-p 0.95, top-k 64.
 
@@ -136,11 +136,11 @@ Mean negative log-likelihood per token, lower is better, on 15 sequences of 2 04
 | Chinese | 2.202 | 2.222 | 2.423 |
 | all | 1.845 | 1.857 | 1.986 |
 
-Ten small tasks through the server (code that is then run, SQL, JSON, arithmetic, a Russian question, a web page), greedy, low reasoning: `q4tp` 10 of 10, `q2tp` 10 of 10.
+Ten small tasks through the server (code that is then run, SQL, JSON, arithmetic, a Russian question, a web page), greedy, low reasoning: `q4tp` 10 of 10, `q2tp` 10 of 10 on CUDA; on Vulkan with the drafter: `q4tp` 9 of 10, `q2tp` 9 of 10.
 
 ## Performance
 
-cortiq 0.9.54, `cortiq serve` with one slot: a function to write after N tokens of code, 256 tokens, greedy. Two runs, their mean; the runs differ by at most 20.6 % in decode. Peak card memory is `nvidia-smi`'s.
+cortiq 0.9.54 (CUDA) and 0.9.55 (Vulkan), `cortiq serve` with one slot: a function to write after N tokens of code, 256 tokens, greedy. Two runs, their mean; the runs differ by at most 20.6 % in decode. Peak card memory is `nvidia-smi`'s.
 
 ### CUDA · NVIDIA L4
 
@@ -167,20 +167,28 @@ The drafter saves most on code and least on free text. `cortiq run`, greedy, 400
 
 ### Vulkan · NVIDIA L4
 
-NVIDIA L4 (24 GB), 12 vCPU, 52 GB RAM, Google Colab, `CMF_GPU=1 CMF_DFLASH=0`.
+NVIDIA L4 (24 GB), 12 vCPU, 52 GB RAM, Google Colab, `CMF_GPU=1`.
 
 ![Both files on Vulkan](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/files_vulkan_en.png)
 
-| prompt, tokens | first token, s (`q4tp`) | first token, s (`q2tp`) | decode, tok/s (`q4tp`) | decode, tok/s (`q2tp`) |
-|---:|---:|---:|---:|---:|
-| 208 | 0.75 | 0.97 | 13.7 | 15.6 |
-| 1 161 | 2.82 | 3.77 | 13.5 | 15.4 |
-| 4 007 | 9.55 | 12.6 | 13.3 | 15.2 |
-| 14 994 | 40.7 | 52.9 | 12.9 | 14.6 |
+| prompt, tokens | first token, s (`q4tp`) | first token, s (`q2tp`) | decode, tok/s (`q4tp`) | decode, tok/s (`q2tp`) | without the drafter (`q4tp`) | without the drafter (`q2tp`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 210 | 0.79 | 1.01 | 27.1 | 23.4 | 13.7 | 15.6 |
+| 1 160 | 3.16 | 4.12 | 23.4 | 21.8 | 13.5 | 15.4 |
+| 4 007 | 10.2 | 13.2 | 20.6 | 21.0 | 13.3 | 15.2 |
+| 14 993 | 41.5 | 53.5 | 22.6 | 17.9 | 12.9 | 14.6 |
 
-Peak card memory: 16.7 GB for `q4tp`, 13.5 GB for `q2tp`, the drafter left out.
+Peak card memory: 19.4 GB for `q4tp`, 15.9 GB for `q2tp`, the drafter included.
 
-These figures are without the drafter. After a short prompt the drafter takes code to 19.4 tok/s (`q4tp`) and 19.7 (`q2tp`); for long prompts and free text leave it out on Vulkan: `CMF_DFLASH=0`.
+The drafter saves most on code and least on free text. `cortiq run`, greedy, 400 tokens after a short prompt, decode in tok/s:
+
+| text | with the drafter (`q4tp`) | without (`q4tp`) | with the drafter (`q2tp`) | without (`q2tp`) |
+|---|---:|---:|---:|---:|
+| code | 21.9 | 13.5 | 23.2 | 15.4 |
+| English prose | 16.3 | 13.5 | 15.5 | 15.4 |
+| Russian | 15.6 | 13.4 | 14.5 | 15.3 |
+
+On Vulkan the answer with the drafter can differ from the one without it where two words are almost equally likely; `CMF_DFLASH=0` leaves the drafter out.
 
 ## Limits
 
@@ -223,7 +231,7 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
   --prompt "Напиши на Python функцию merge_intervals(intervals), которая объединяет пересекающиеся интервалы."
 ```
 
-Нужен cortiq 0.9.54 или новее. Черновая модель (`.dflash.cmf`) подключается сама, если лежит рядом с основной и обе
+Нужен cortiq 0.9.55 или новее. Черновая модель (`.dflash.cmf`) подключается сама, если лежит рядом с основной и обе
 помещаются на карту. Модель всегда рассуждает перед ответом; `--reasoning-effort` принимает `low`, `medium`, `high` и
 `xhigh` (по умолчанию). Если не задавать сэмплирование, действуют значения, которые рекомендует релиз: температура 1,0,
 top-p 0,95, top-k 64.
@@ -297,11 +305,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | китайский | 2,202 | 2,222 | 2,423 |
 | всё вместе | 1,845 | 1,857 | 1,986 |
 
-Десять небольших задач через сервер (код, который затем запускается, SQL, JSON, арифметика, вопрос по-русски, веб-страница), greedy, рассуждение low: `q4tp` — 10 из 10, `q2tp` — 10 из 10.
+Десять небольших задач через сервер (код, который затем запускается, SQL, JSON, арифметика, вопрос по-русски, веб-страница), greedy, рассуждение low: `q4tp` — 10 из 10, `q2tp` — 10 из 10 на CUDA; на Vulkan с черновой моделью: `q4tp` — 9 из 10, `q2tp` — 9 из 10.
 
 ### Скорость
 
-cortiq 0.9.54, `cortiq serve` с одним слотом: написать функцию после N токенов кода, 256 токенов, greedy. Среднее двух прогонов, разброс генерации не больше 20,6 %. Пик памяти карты — по `nvidia-smi`.
+cortiq 0.9.54 (CUDA) и 0.9.55 (Vulkan), `cortiq serve` с одним слотом: написать функцию после N токенов кода, 256 токенов, greedy. Среднее двух прогонов, разброс генерации не больше 20,6 %. Пик памяти карты — по `nvidia-smi`.
 
 #### CUDA · NVIDIA L4
 
@@ -328,20 +336,28 @@ NVIDIA L4 (24 ГБ), 12 vCPU, 52 ГБ ОЗУ, Google Colab, `CMF_GPU=cuda`.
 
 #### Vulkan · NVIDIA L4
 
-NVIDIA L4 (24 ГБ), 12 vCPU, 52 ГБ ОЗУ, Google Colab, `CMF_GPU=1 CMF_DFLASH=0`.
+NVIDIA L4 (24 ГБ), 12 vCPU, 52 ГБ ОЗУ, Google Colab, `CMF_GPU=1`.
 
 ![Оба файла на Vulkan](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/files_vulkan_ru.png)
 
-| промпт, токенов | первый токен, с (`q4tp`) | первый токен, с (`q2tp`) | генерация, ток/с (`q4tp`) | генерация, ток/с (`q2tp`) |
-|---:|---:|---:|---:|---:|
-| 208 | 0,75 | 0,97 | 13,7 | 15,6 |
-| 1 161 | 2,82 | 3,77 | 13,5 | 15,4 |
-| 4 007 | 9,55 | 12,6 | 13,3 | 15,2 |
-| 14 994 | 40,7 | 52,9 | 12,9 | 14,6 |
+| промпт, токенов | первый токен, с (`q4tp`) | первый токен, с (`q2tp`) | генерация, ток/с (`q4tp`) | генерация, ток/с (`q2tp`) | без черновой модели (`q4tp`) | без черновой модели (`q2tp`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 210 | 0,79 | 1,01 | 27,1 | 23,4 | 13,7 | 15,6 |
+| 1 160 | 3,16 | 4,12 | 23,4 | 21,8 | 13,5 | 15,4 |
+| 4 007 | 10,2 | 13,2 | 20,6 | 21,0 | 13,3 | 15,2 |
+| 14 993 | 41,5 | 53,5 | 22,6 | 17,9 | 12,9 | 14,6 |
 
-Пик памяти карты: 16,7 ГБ у `q4tp`, 13,5 ГБ у `q2tp`, без черновой модели.
+Пик памяти карты: 19,4 ГБ у `q4tp`, 15,9 ГБ у `q2tp`, вместе с черновой моделью.
 
-Эти цифры — без черновой модели. После короткого промпта она ускоряет код до 19,4 ток/с (`q4tp`) и 19,7 (`q2tp`); для длинных промптов и свободного текста на Vulkan отключайте её: `CMF_DFLASH=0`.
+Больше всего черновая модель экономит на коде, меньше всего — на свободном тексте. `cortiq run`, greedy, 400 токенов после короткого промпта, генерация в ток/с:
+
+| текст | с черновой моделью (`q4tp`) | без неё (`q4tp`) | с черновой моделью (`q2tp`) | без неё (`q2tp`) |
+|---|---:|---:|---:|---:|
+| код | 21,9 | 13,5 | 23,2 | 15,4 |
+| английская проза | 16,3 | 13,5 | 15,5 | 15,4 |
+| русский текст | 15,6 | 13,4 | 14,5 | 15,3 |
+
+На Vulkan ответ с черновой моделью может отличаться от ответа без неё там, где два слова почти равновероятны; `CMF_DFLASH=0` отключает черновую модель.
 
 ### Ограничения и лицензия
 
@@ -381,7 +397,7 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
   --prompt "用 Python 写一个函数 merge_intervals(intervals)，合并重叠的区间。"
 ```
 
-需要 cortiq 0.9.54 或更新版本。草稿模型（`.dflash.cmf`）放在主模型旁边、且显卡装得下两者时自动加载。模型在回答前总会先推理；
+需要 cortiq 0.9.55 或更新版本。草稿模型（`.dflash.cmf`）放在主模型旁边、且显卡装得下两者时自动加载。模型在回答前总会先推理；
 `--reasoning-effort` 可取 `low`、`medium`、`high` 或 `xhigh`（默认）。不指定采样参数时采用发布方推荐值：温度 1.0，top-p 0.95，
 top-k 64。
 
@@ -454,11 +470,11 @@ SHA-256 校验和见英文表格。每个文件都包含源版本
 | 中文 | 2.202 | 2.222 | 2.423 |
 | 合计 | 1.845 | 1.857 | 1.986 |
 
-通过服务器完成的十个小任务（会实际运行的代码、SQL、JSON、算术、一个俄语问题、一个网页），贪心解码，推理深度 low：`q4tp` 10/10，`q2tp` 10/10。
+通过服务器完成的十个小任务（会实际运行的代码、SQL、JSON、算术、一个俄语问题、一个网页），贪心解码，推理深度 low：`q4tp` 10/10，`q2tp` 10/10（CUDA）；在 Vulkan 上使用草稿模型时：`q4tp` 9/10，`q2tp` 9/10。
 
 ### 速度
 
-cortiq 0.9.54，`cortiq serve`，单槽位：在 N 个 token 的代码之后写一个函数，生成 256 个 token，贪心解码。取两次运行的平均值，生成速度相差不超过 20.6 %。显存峰值取自 `nvidia-smi`。
+cortiq 0.9.54 (CUDA) 和 0.9.55 (Vulkan)，`cortiq serve`，单槽位：在 N 个 token 的代码之后写一个函数，生成 256 个 token，贪心解码。取两次运行的平均值，生成速度相差不超过 20.6 %。显存峰值取自 `nvidia-smi`。
 
 #### CUDA · NVIDIA L4
 
@@ -485,20 +501,28 @@ NVIDIA L4（24 GB），12 vCPU，52 GB 内存，Google Colab，`CMF_GPU=cuda`。
 
 #### Vulkan · NVIDIA L4
 
-NVIDIA L4（24 GB），12 vCPU，52 GB 内存，Google Colab，`CMF_GPU=1 CMF_DFLASH=0`。
+NVIDIA L4（24 GB），12 vCPU，52 GB 内存，Google Colab，`CMF_GPU=1`。
 
 ![Vulkan 上的两个文件](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/files_vulkan_zh.png)
 
-| 提示词 token 数 | 首个 token，秒 (`q4tp`) | 首个 token，秒 (`q2tp`) | 生成，tok/s (`q4tp`) | 生成，tok/s (`q2tp`) |
-|---:|---:|---:|---:|---:|
-| 208 | 0.75 | 0.97 | 13.7 | 15.6 |
-| 1 161 | 2.82 | 3.77 | 13.5 | 15.4 |
-| 4 007 | 9.55 | 12.6 | 13.3 | 15.2 |
-| 14 994 | 40.7 | 52.9 | 12.9 | 14.6 |
+| 提示词 token 数 | 首个 token，秒 (`q4tp`) | 首个 token，秒 (`q2tp`) | 生成，tok/s (`q4tp`) | 生成，tok/s (`q2tp`) | 不用草稿模型 (`q4tp`) | 不用草稿模型 (`q2tp`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 210 | 0.79 | 1.01 | 27.1 | 23.4 | 13.7 | 15.6 |
+| 1 160 | 3.16 | 4.12 | 23.4 | 21.8 | 13.5 | 15.4 |
+| 4 007 | 10.2 | 13.2 | 20.6 | 21.0 | 13.3 | 15.2 |
+| 14 993 | 41.5 | 53.5 | 22.6 | 17.9 | 12.9 | 14.6 |
 
-显存峰值（不含草稿模型）：`q4tp` 16.7 GB，`q2tp` 13.5 GB。
+显存峰值（含草稿模型）：`q4tp` 19.4 GB，`q2tp` 15.9 GB。
 
-以上数据未使用草稿模型。短提示词后，草稿模型可将代码生成提高到 19.4 tok/s（`q4tp`）和 19.7 tok/s（`q2tp`）；在 Vulkan 上处理长提示词和自由文本时，请用 `CMF_DFLASH=0` 将其关闭。
+草稿模型在代码上收益最大，在自由文本上最小。`cortiq run`，贪心解码，短提示词后生成 400 个 token，单位 tok/s：
+
+| 文本 | 使用草稿模型 (`q4tp`) | 不使用 (`q4tp`) | 使用草稿模型 (`q2tp`) | 不使用 (`q2tp`) |
+|---|---:|---:|---:|---:|
+| 代码 | 21.9 | 13.5 | 23.2 | 15.4 |
+| 英文散文 | 16.3 | 13.5 | 15.5 | 15.4 |
+| 俄文 | 15.6 | 13.4 | 14.5 | 15.3 |
+
+在 Vulkan 上，当两个词的概率几乎相同时，使用草稿模型的回答可能与不使用时不同；`CMF_DFLASH=0` 可关闭草稿模型。
 
 ### 限制与许可
 
