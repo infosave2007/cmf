@@ -37,6 +37,7 @@ libloading = "0.8"
 minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 base64 = { workspace = true }
+sha2 = "0.10"
 rustfft = { workspace = true }
 # EmbeddingGemma 2's f32 GEMMs where Accelerate is not (Linux, Windows):
 # packed AVX/FMA/AVX-512 and NEON kernels, pure Rust.

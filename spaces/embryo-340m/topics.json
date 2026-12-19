@@ -1,0 +1,470 @@
+{
+ "project": "demo",
+ "topics": [
+  {
+   "id": "theatre",
+   "columns": [
+    "rows",
+    "seats_per_row"
+   ],
+   "taught": "Which theatre has the most seats in total?",
+   "en": [
+    "Theatres",
+    "rows",
+    "seats per row",
+    "seats in all"
+   ],
+   "ru": [
+    "Театры",
+    "ряды",
+    "мест в ряду",
+    "всего мест"
+   ],
+   "zh": [
+    "剧院",
+    "排数",
+    "每排座位",
+    "座位总数"
+   ],
+   "rows": [
+    [
+     "Apollo",
+     12,
+     18
+    ],
+    [
+     "Belle",
+     21,
+     14
+    ],
+    [
+     "Luna",
+     9,
+     26
+    ],
+    [
+     "Vega",
+     16,
+     20
+    ]
+   ],
+   "ask": [
+    [
+     "en",
+     "Which theatre has the most seats in total?",
+     "argmax:mul"
+    ],
+    [
+     "ru",
+     "Сколько всего мест во всех театрах?",
+     "sum:mul"
+    ],
+    [
+     "en",
+     "What is the largest number of seats per row?",
+     "max:b"
+    ],
+    [
+     "ru",
+     "В каком театре меньше всего рядов?",
+     "argmin:a"
+    ],
+    [
+     "en",
+     "How many red seats are there in all the theatres?",
+     null
+    ],
+    [
+     "ru",
+     "Сколько билетов продали театры?",
+     null
+    ]
+   ],
+   "plain": {
+    "en": {
+     "sum:a": "How many rows are there in all the theatres together?",
+     "sum:b": "What is the sum of the seats per row over all the theatres?",
+     "sum:mul": "How many seats are there in all the theatres together?",
+     "max:a": "What is the largest number of rows in one theatre?",
+     "max:b": "What is the largest number of seats per row among all the theatres?",
+     "max:mul": "What is the largest total number of seats in one theatre?",
+     "min:a": "What is the smallest number of rows in one theatre?",
+     "min:b": "What is the smallest number of seats per row among all the theatres?",
+     "min:mul": "What is the smallest total number of seats in one theatre?",
+     "argmax:a": "Which theatre has the most rows?",
+     "argmax:b": "Which theatre has the most seats per row?",
+     "argmax:mul": "Which theatre has the most seats in total?",
+     "argmin:a": "Which theatre has the fewest rows?",
+     "argmin:b": "Which theatre has the fewest seats per row?",
+     "argmin:mul": "Which theatre has the fewest seats in total?"
+    },
+    "ru": {
+     "sum:a": "Сколько всего рядов во всех театрах?",
+     "sum:mul": "Сколько всего мест во всех театрах?",
+     "max:a": "Какое наибольшее число рядов в одном театре?",
+     "max:b": "Какое наибольшее число мест в одном ряду?",
+     "max:mul": "Какое наибольшее общее число мест в одном театре?",
+     "min:a": "Какое наименьшее число рядов в одном театре?",
+     "min:b": "Какое наименьшее число мест в одном ряду?",
+     "min:mul": "Какое наименьшее общее число мест в одном театре?",
+     "argmax:a": "В каком театре больше всего рядов?",
+     "argmax:b": "В каком театре больше всего мест в одном ряду?",
+     "argmax:mul": "В каком театре больше всего мест в сумме?",
+     "argmin:a": "В каком театре меньше всего рядов?",
+     "argmin:b": "В каком театре меньше всего мест в одном ряду?",
+     "argmin:mul": "В каком театре меньше всего мест в сумме?"
+    }
+   }
+  },
+  {
+   "id": "school",
+   "columns": [
+    "classes",
+    "pupils_per_class"
+   ],
+   "taught": "Which school has the most classes?",
+   "en": [
+    "Schools",
+    "classes",
+    "pupils per class",
+    "pupils in all"
+   ],
+   "ru": [
+    "Школы",
+    "классы",
+    "учеников в классе",
+    "всего учеников"
+   ],
+   "zh": [
+    "学校",
+    "班级数",
+    "每班学生",
+    "学生总数"
+   ],
+   "rows": [
+    [
+     "North",
+     24,
+     22
+    ],
+    [
+     "River",
+     18,
+     27
+    ],
+    [
+     "Hill",
+     30,
+     19
+    ],
+    [
+     "Park",
+     15,
+     25
+    ]
+   ],
+   "ask": [
+    [
+     "en",
+     "How many pupils are there in all the schools together?",
+     "sum:mul"
+    ],
+    [
+     "ru",
+     "В какой школе больше всего классов?",
+     "argmax:a"
+    ],
+    [
+     "en",
+     "Which school has the fewest pupils per class?",
+     "argmin:b"
+    ],
+    [
+     "ru",
+     "Какое наибольшее число учеников в одном классе?",
+     "max:b"
+    ],
+    [
+     "en",
+     "How many pupils are older than ten?",
+     null
+    ],
+    [
+     "ru",
+     "Сколько учителей в школах?",
+     null
+    ],
+    [
+     "en",
+     "Which school teaches the most kids altogether?",
+     null
+    ]
+   ],
+   "plain": {
+    "en": {
+     "sum:a": "How many classes are there in all the schools together?",
+     "sum:b": "What is the sum of the pupils per class over all the schools?",
+     "sum:mul": "How many pupils are there in all the schools together?",
+     "max:a": "What is the largest number of classes in one school?",
+     "max:b": "What is the largest number of pupils per class among all the schools?",
+     "max:mul": "What is the largest total number of pupils in one school?",
+     "min:a": "What is the smallest number of classes in one school?",
+     "min:b": "What is the smallest number of pupils per class among all the schools?",
+     "min:mul": "What is the smallest total number of pupils in one school?",
+     "argmax:a": "Which school has the most classes?",
+     "argmax:b": "Which school has the most pupils per class?",
+     "argmax:mul": "Which school has the most pupils in total?",
+     "argmin:a": "Which school has the fewest classes?",
+     "argmin:b": "Which school has the fewest pupils per class?",
+     "argmin:mul": "Which school has the fewest pupils in total?"
+    },
+    "ru": {
+     "sum:a": "Сколько всего классов во всех школах?",
+     "sum:mul": "Сколько всего учеников во всех школах?",
+     "max:a": "Какое наибольшее число классов в одной школе?",
+     "max:b": "Какое наибольшее число учеников в одном классе?",
+     "max:mul": "Какое наибольшее общее число учеников в одной школе?",
+     "min:a": "Какое наименьшее число классов в одной школе?",
+     "min:b": "Какое наименьшее число учеников в одном классе?",
+     "min:mul": "Какое наименьшее общее число учеников в одной школе?",
+     "argmax:a": "В какой школе больше всего классов?",
+     "argmax:b": "В какой школе больше всего учеников в одном классе?",
+     "argmax:mul": "В какой школе больше всего учеников в сумме?",
+     "argmin:a": "В какой школе меньше всего классов?",
+     "argmin:b": "В какой школе меньше всего учеников в одном классе?",
+     "argmin:mul": "В какой школе меньше всего учеников в сумме?"
+    }
+   }
+  },
+  {
+   "id": "hotel",
+   "columns": [
+    "floors",
+    "rooms_per_floor"
+   ],
+   "taught": "Which hotel has the fewest rooms in total?",
+   "en": [
+    "Hotels",
+    "floors",
+    "rooms per floor",
+    "rooms in all"
+   ],
+   "ru": [
+    "Отели",
+    "этажи",
+    "номеров на этаже",
+    "всего номеров"
+   ],
+   "zh": [
+    "酒店",
+    "楼层数",
+    "每层客房",
+    "客房总数"
+   ],
+   "rows": [
+    [
+     "Aurora",
+     7,
+     24
+    ],
+    [
+     "Baltic",
+     12,
+     16
+    ],
+    [
+     "Corona",
+     5,
+     31
+    ],
+    [
+     "Delta",
+     9,
+     18
+    ]
+   ],
+   "ask": [
+    [
+     "en",
+     "Which hotel has the most rooms in total?",
+     "argmax:mul"
+    ],
+    [
+     "ru",
+     "Сколько этажей во всех отелях вместе?",
+     "sum:a"
+    ],
+    [
+     "en",
+     "What is the smallest number of floors in one hotel?",
+     "min:a"
+    ],
+    [
+     "ru",
+     "В каком отеле меньше всего номеров на одном этаже?",
+     "argmin:b"
+    ],
+    [
+     "en",
+     "How many rooms with a sea view are there?",
+     null
+    ],
+    [
+     "ru",
+     "Какое среднее число номеров в отелях?",
+     null
+    ]
+   ],
+   "plain": {
+    "en": {
+     "sum:a": "How many floors are there in all the hotels together?",
+     "sum:b": "What is the sum of the rooms per floor over all the hotels?",
+     "sum:mul": "How many rooms are there in all the hotels together?",
+     "max:a": "What is the largest number of floors in one hotel?",
+     "max:b": "What is the largest number of rooms per floor among all the hotels?",
+     "max:mul": "What is the largest total number of rooms in one hotel?",
+     "min:a": "What is the smallest number of floors in one hotel?",
+     "min:b": "What is the smallest number of rooms per floor among all the hotels?",
+     "min:mul": "What is the smallest total number of rooms in one hotel?",
+     "argmax:a": "Which hotel has the most floors?",
+     "argmax:b": "Which hotel has the most rooms per floor?",
+     "argmax:mul": "Which hotel has the most rooms in total?",
+     "argmin:a": "Which hotel has the fewest floors?",
+     "argmin:b": "Which hotel has the fewest rooms per floor?",
+     "argmin:mul": "Which hotel has the fewest rooms in total?"
+    },
+    "ru": {
+     "sum:a": "Сколько всего этажей во всех отелях?",
+     "sum:mul": "Сколько всего номеров во всех отелях?",
+     "max:a": "Какое наибольшее число этажей в одном отеле?",
+     "max:b": "Какое наибольшее число номеров на одном этаже?",
+     "max:mul": "Какое наибольшее общее число номеров в одном отеле?",
+     "min:a": "Какое наименьшее число этажей в одном отеле?",
+     "min:b": "Какое наименьшее число номеров на одном этаже?",
+     "min:mul": "Какое наименьшее общее число номеров в одном отеле?",
+     "argmax:a": "В каком отеле больше всего этажей?",
+     "argmax:b": "В каком отеле больше всего номеров на одном этаже?",
+     "argmax:mul": "В каком отеле больше всего номеров в сумме?",
+     "argmin:a": "В каком отеле меньше всего этажей?",
+     "argmin:b": "В каком отеле меньше всего номеров на одном этаже?",
+     "argmin:mul": "В каком отеле меньше всего номеров в сумме?"
+    }
+   }
+  },
+  {
+   "id": "orchard",
+   "columns": [
+    "trees",
+    "apples_per_tree"
+   ],
+   "taught": "Which orchard has the most apples in total?",
+   "en": [
+    "Orchards",
+    "trees",
+    "apples per tree",
+    "apples in all"
+   ],
+   "ru": [
+    "Сады",
+    "деревья",
+    "яблок на дереве",
+    "всего яблок"
+   ],
+   "zh": [
+    "果园",
+    "果树数",
+    "每树苹果",
+    "苹果总数"
+   ],
+   "rows": [
+    [
+     "East",
+     140,
+     95
+    ],
+    [
+     "West",
+     90,
+     130
+    ],
+    [
+     "Lake",
+     175,
+     70
+    ],
+    [
+     "Mill",
+     110,
+     120
+    ]
+   ],
+   "ask": [
+    [
+     "en",
+     "Which orchard has the most apples in total?",
+     "argmax:mul"
+    ],
+    [
+     "ru",
+     "Сколько яблок во всех садах вместе?",
+     "sum:mul"
+    ],
+    [
+     "en",
+     "What is the largest number of apples per tree?",
+     "max:b"
+    ],
+    [
+     "ru",
+     "В каком саду меньше всего деревьев?",
+     "argmin:a"
+    ],
+    [
+     "en",
+     "How many apples were eaten by birds?",
+     null
+    ],
+    [
+     "ru",
+     "Сколько груш во всех садах?",
+     null
+    ]
+   ],
+   "plain": {
+    "en": {
+     "sum:a": "How many trees are there in all the orchards together?",
+     "sum:b": "What is the sum of the apples per tree over all the orchards?",
+     "sum:mul": "How many apples are there in all the orchards together?",
+     "max:a": "What is the largest number of trees in one orchard?",
+     "max:b": "What is the largest number of apples per tree among all the orchards?",
+     "max:mul": "What is the largest total number of apples in one orchard?",
+     "min:a": "What is the smallest number of trees in one orchard?",
+     "min:b": "What is the smallest number of apples per tree among all the orchards?",
+     "min:mul": "What is the smallest total number of apples in one orchard?",
+     "argmax:a": "Which orchard has the most trees?",
+     "argmax:b": "Which orchard has the most apples per tree?",
+     "argmax:mul": "Which orchard has the most apples in total?",
+     "argmin:a": "Which orchard has the fewest trees?",
+     "argmin:b": "Which orchard has the fewest apples per tree?",
+     "argmin:mul": "Which orchard has the fewest apples in total?"
+    },
+    "ru": {
+     "sum:a": "Сколько всего деревьев во всех садах?",
+     "sum:mul": "Сколько всего яблок во всех садах?",
+     "max:a": "Какое наибольшее число деревьев в одном саду?",
+     "max:b": "Какое наибольшее число яблок на одном дереве?",
+     "max:mul": "Какое наибольшее общее число яблок в одном саду?",
+     "min:a": "Какое наименьшее число деревьев в одном саду?",
+     "min:b": "Какое наименьшее число яблок на одном дереве?",
+     "min:mul": "Какое наименьшее общее число яблок в одном саду?",
+     "argmax:a": "В каком саду больше всего деревьев?",
+     "argmax:b": "В каком саду больше всего яблок на одном дереве?",
+     "argmax:mul": "В каком саду больше всего яблок в сумме?",
+     "argmin:a": "В каком саду меньше всего деревьев?",
+     "argmin:b": "В каком саду меньше всего яблок на одном дереве?",
+     "argmin:mul": "В каком саду меньше всего яблок в сумме?"
+    }
+   }
+  }
+ ]
+}

@@ -530,17 +530,36 @@ impl CmfModel {
         Self::prepare_update_header_append(path, f)?.commit()
     }
 
+    /// [`Self::update_header_append`] for an edit that depends on what the
+    /// file holds: `f` sees the current header under the writers' lock, and
+    /// its error leaves the file as it is, without a byte written.
+    pub fn try_update_header_append(
+        path: impl AsRef<Path>,
+        f: impl FnOnce(&mut CmfHeader) -> Result<(), CmfError>,
+    ) -> Result<AppendReport, CmfError> {
+        Self::prepare_header_append(path.as_ref(), f)?.commit()
+    }
+
     /// Phase 1 of [`Self::update_header_append`] (see
     /// [`Self::prepare_append_skill`]).
     pub fn prepare_update_header_append(
         path: impl AsRef<Path>,
         f: impl FnOnce(&mut CmfHeader),
     ) -> Result<PendingAppend, CmfError> {
-        let path = path.as_ref();
+        Self::prepare_header_append(path.as_ref(), |h| {
+            f(h);
+            Ok(())
+        })
+    }
+
+    fn prepare_header_append(
+        path: &Path,
+        f: impl FnOnce(&mut CmfHeader) -> Result<(), CmfError>,
+    ) -> Result<PendingAppend, CmfError> {
         let (mut file, model, file_len) = open_for_append(path)?;
         let env = model.envelope;
         let mut header = model.header.clone();
-        f(&mut header);
+        f(&mut header)?;
         header.section_hashes = model.header.section_hashes.clone();
         header.segments = model.header.segments.clone();
         if header.shard.is_some() {

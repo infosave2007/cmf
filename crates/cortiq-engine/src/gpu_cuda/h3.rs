@@ -2382,6 +2382,7 @@ pub fn h3_release() {
 /// kept for its patch embedding and merger, and the working buffers leave the card.
 pub fn vision_release() {
     vit_release();
+    super::dsv41_vit::release();
     let Some(c) = ctx() else { return };
     if c.current().is_err() {
         return;

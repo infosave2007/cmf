@@ -84,6 +84,9 @@ Set the app's reply limit (Max output tokens, `max_tokens`): a request without o
 |---|---|
 | `POST /v1/chat/completions` | a chat turn; `stream: true` sends the answer as it is decoded |
 | `POST /v1/completions` | the continuation of a `prompt` |
+| `POST /v1/responses` | OpenAI's Responses API on the same pipeline: `stream`, `background`, `previous_response_id`, `conversation`, tools, `text.format`, `input_image` |
+| `GET` / `DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel`, `POST /v1/responses/input_tokens` | a stored response, its input, stopping a background one, counting a request's tokens |
+| `POST /v1/conversations`, `GET` / `DELETE /v1/conversations/{id}`, `GET /v1/conversations/{id}/items` | conversations for `conversation` chaining |
 | `GET /v1/models` | the model, its context window and the recommended reply limit |
 | `GET /health` | the state: model, device, uptime, requests running now |
 | `GET /healthz` | 200 while the server is up |
@@ -97,6 +100,12 @@ Set the app's reply limit (Max output tokens, `max_tokens`): a request without o
 An unknown address gets a 404 that names the likely one: a client whose base URL lacks `/v1` is told so.
 
 The monitor keeps figures, never the texts of requests or answers. They live in memory until the server stops.
+
+The Responses API does keep texts, for `previous_response_id` and `conversation`: stored responses (with their input,
+pictures sent as `data:` URLs included) and conversations live in memory, the newest 1 024 responses and 256
+conversations, each kind within 128 MiB (`CMF_RESPONSES_STORE_MB=N` sets N MiB); the oldest leave first. A response
+with `store: false` is not kept (a `background` one always is, and a `conversation` still gets its turns). They are
+gone when the server stops.
 
 ## Who can reach it
 

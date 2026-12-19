@@ -274,13 +274,13 @@ pub(crate) fn experts_streamed() -> bool {
     hyb::STREAMED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The card's size for placement: the driver's total, or `CMF_GPU_VRAM_MB`.
+/// The card's size for placement: the driver's total, or `CMF_CUDA_CARD_MB` / `CMF_GPU_VRAM_MB`.
 pub(crate) fn card_total() -> usize {
     let (_, total) = cu::mem_get_info().unwrap_or((0, 0));
-    match std::env::var("CMF_GPU_VRAM_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
-        Some(mb) => total.min(mb << 20),
-        None => total,
-    }
+    ["CMF_CUDA_CARD_MB", "CMF_GPU_VRAM_MB"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok()?.trim().parse::<usize>().ok())
+        .map_or(total, |mb| total.min(mb << 20))
 }
 
 /// The card's free bytes for placement: the driver's figure, and under
@@ -1009,7 +1009,7 @@ pub fn hy4_capture_take() -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
 mod embryo;
 mod nemochonk_vit;
 pub use embryo::{
-    adopt_embryo_graph_rows, embryo_device_next_position, embryo_device_state_bytes, embryo_graph_reset, embryo_wide_ready,
+    adopt_embryo_graph_rows, embryo_device_next_position, embryo_device_state_bytes, embryo_graph_model_drop, embryo_graph_reset, embryo_wide_ready,
     forward_embryo_graph, forward_embryo_graph_chunk, keep_embryo_graph_head, park_embryo_graph_seq,
     probe_embryo_graph_rows, restore_embryo_graph_head, INTER_MAX as EMBRYO_INTER_MAX,
 };
@@ -1040,6 +1040,8 @@ pub mod nvgt;
 
 /// MiniMax-H3 stacks (the DiT, the VAE's ViT decoder) as resident chains
 /// under a memory ceiling; declared after `kargs!`, which it uses.
+mod dsv41_vit;
+pub use dsv41_vit::{dsv41_vit_cached, dsv41_vit_encode};
 mod h3;
 pub use h3::{
     h3_attention, h3_chain, h3_conv1d, h3_conv_chain, h3_gemm_nt, h3_matmat, h3_music3_ffn, h3_plane_fits, h3_plane_ready, h3_planes_grow, h3_prof_report, h3_release, h3_resident_bytes, vision_release,

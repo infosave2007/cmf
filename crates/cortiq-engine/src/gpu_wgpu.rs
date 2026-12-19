@@ -43268,14 +43268,21 @@ pub fn gdn_spec_restore(kv_id: u64, slot: usize, base_pos: usize, expected_layer
     true
 }
 
-fn embryo_buffer_bytes(c: &Ctx, data: &[u8], label: &str) -> wgpu::Buffer {
-    use wgpu::util::DeviceExt;
-    let word = [0u8; 16];
-    c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+fn embryo_buffer_packed(c: &Ctx, data: &crate::gpu::Packed, label: &str) -> wgpu::Buffer {
+    let b = c.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        contents: if data.is_empty() { &word } else { data },
+        size: (data.len().max(16) as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
         usage: wgpu::BufferUsages::STORAGE,
-    })
+        mapped_at_creation: true,
+    });
+    {
+        let mut view = b.get_mapped_range_mut(..).expect("mapped at creation");
+        for (off, bytes) in data.parts() {
+            view.slice(off..off + bytes.len()).copy_from_slice(bytes);
+        }
+    }
+    b.unmap();
+    b
 }
 
 fn embryo_buffer_f32(
@@ -44153,11 +44160,11 @@ fn forward_embryo_graph_rows(
             ),
             meta: embryo_buffer_u32(c, &model.meta, "embryo-meta", wgpu::BufferUsages::STORAGE),
             lm_head: if model.wide {
-                embryo_buffer_bytes(c, &model.lm_head_packed, "embryo-lm-head-packed")
+                embryo_buffer_packed(c, &model.lm_head_packed, "embryo-lm-head-packed")
             } else {
                 embryo_buffer_f32(c, &model.lm_head, "embryo-lm-head", wgpu::BufferUsages::STORAGE)
             },
-            mats: embryo_buffer_bytes(c, &model.mats, "embryo-mats"),
+            mats: embryo_buffer_packed(c, &model.mats, "embryo-mats"),
             clusters: embryo_buffer_f32(
                 c,
                 &model.clusters,
@@ -45288,6 +45295,17 @@ pub fn embryo_device_next_position(kv_id: u64) -> Option<usize> {
         .iter()
         .find(|((_, id), _)| *id == kv_id)
         .and_then(|(_, seq)| seq.initialized.then_some(seq.next_position))
+}
+
+/// Free the device copy of a model no pipeline holds, with its sequences.
+pub fn embryo_graph_model_drop(id: u64) {
+    if let Some(slot) = EMBRYO_RUNTIME.get()
+        && let Ok(mut guard) = slot.lock()
+        && let Some(rt) = guard.as_mut()
+    {
+        rt.sequences.retain(|(m, _), _| *m != id);
+        rt.models.remove(&id);
+    }
 }
 
 /// Drop resident Embryo state for a sequence.  Model buffers remain cached so

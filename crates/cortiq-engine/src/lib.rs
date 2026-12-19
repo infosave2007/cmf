@@ -108,6 +108,16 @@ pub mod pipeline;
 #[cfg(feature = "phonon")]
 pub mod phonon;
 pub mod pool;
+pub mod portable;
+pub mod chat_memory;
+pub mod field;
+mod field_guard;
+mod field_joint;
+mod field_plain;
+mod field_role;
+mod field_project;
+mod field_words;
+pub mod portable_roles;
 pub mod primal_vae;
 pub mod prism;
 pub mod qtensor;

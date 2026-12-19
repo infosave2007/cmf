@@ -1994,11 +1994,162 @@ fn repack1x_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, rows:
 }
 
 /// The bytes `repack2_on_card` takes for a rows x cols q2tp matrix.
-fn q2_bytes(rows: usize, cols: usize) -> usize {
+pub(super) fn q2_bytes(rows: usize, cols: usize) -> usize {
     let tg = rows.div_ceil(16) * (cols / 32);
     let cc_at = (tg * 128).next_multiple_of(256);
     let lad_at = (cc_at + tg * 16).next_multiple_of(256);
     (lad_at + rows * 8 + 64).next_multiple_of(256)
+}
+
+/// CPU byte-exact equivalent of `repack2_on_card` (`hy_repack2` + f16->f32 ladders).
+/// Writes the packed `(T, Cc, lad)` planes directly into `dst[..q2_bytes(rows, cols)]`
+/// and returns `(cc_at, lad_at, total_bytes)`.
+pub(super) fn repack2_host_into(srcs: &[&[u8]], src_rows: usize, rows: usize, cols: usize, dst: &mut [u8]) -> Res<(usize, usize, usize)> {
+    use cortiq_core::quant::{f16_to_f32, q2tp_sections};
+    if cols % 32 != 0 || srcs.is_empty() || srcs.len() > 2 {
+        return Err("repack: a q2tp payload (or a pair) 32 columns wide".into());
+    }
+    let pair = srcs.len() == 2;
+    let gpr = cols / 32;
+    let (params_off, codes_off, stride) = q2tp_sections(src_rows, cols);
+    if srcs.iter().any(|b| b.len() < codes_off + src_rows * stride) {
+        return Err("q2tp payload shorter than its planes".into());
+    }
+    let ntile = rows.div_ceil(16);
+    let tg = ntile * gpr;
+    let cc_at = (tg * 128).next_multiple_of(256);
+    let lad_at = (cc_at + tg * 16).next_multiple_of(256);
+    let total = (lad_at + rows * 8 + 64).next_multiple_of(256);
+    if dst.len() < total {
+        return Err("repack2_host_into: destination slice smaller than q2_bytes".into());
+    }
+    let (t_bytes, rest) = dst.split_at_mut(cc_at);
+    let (cc_bytes, lad_bytes) = rest.split_at_mut(lad_at - cc_at);
+    let row_chunk_bytes = gpr * 8;
+
+    for tile in 0..ntile {
+        for g in 0..gpr {
+            let tg_idx = tile * gpr + g;
+            let t_off = tg_idx * 128;
+            let cc_off = tg_idx * 16;
+            for gid in 0..8 {
+                let r_a = tile * 16 + gid;
+                let r_b = r_a + 8;
+                let load_u64 = |r: usize| -> u64 {
+                    if r >= rows {
+                        return 0;
+                    }
+                    let (i, sr) = if pair { (((r & 15) >= 8) as usize, (r >> 4) * 8 + (r & 7)) } else { (0, r) };
+                    let off = sr * row_chunk_bytes + g * 8;
+                    u64::from_le_bytes(srcs[i][off..off + 8].try_into().unwrap())
+                };
+                let va = load_u64(r_a);
+                let vb = load_u64(r_b);
+                for tig in 0..4 {
+                    let mut w = 0u32;
+                    for s in 0..2 {
+                        for m in 0..4 {
+                            let c = 16 * s + 8 * (m >> 1) + 2 * tig;
+                            let v = if (m & 1) == 0 { va } else { vb };
+                            let pair2 = ((v >> (2 * c)) & 0xF) as u32;
+                            let lo = pair2 & 3;
+                            let hi = (pair2 >> 2) & 3;
+                            let reg = s * 4 + m;
+                            w |= (lo << (2 * reg)) | (hi << (16 + 2 * reg));
+                        }
+                    }
+                    let lane = gid * 4 + tig;
+                    let w_off = t_off + lane * 4;
+                    t_bytes[w_off..w_off + 4].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            for lane in 0..16 {
+                let r = tile * 16 + lane;
+                let code = if r < rows {
+                    let (i, sr) = if pair { (((r & 15) >= 8) as usize, (r >> 4) * 8 + (r & 7)) } else { (0, r) };
+                    let cr = &srcs[i][codes_off + sr * stride..];
+                    let bit = g * 5;
+                    let b = bit >> 3;
+                    let sh = bit & 7;
+                    let mut v = cr[b] as u32;
+                    if sh > 3 {
+                        v |= (cr[b + 1] as u32) << 8;
+                    }
+                    ((v >> sh) & 31) as u8
+                } else {
+                    0
+                };
+                cc_bytes[cc_off + lane] = code;
+            }
+        }
+    }
+    for r in 0..rows {
+        let (i, sr) = if pair { (((r & 15) >= 8) as usize, (r >> 4) * 8 + (r & 7)) } else { (0, r) };
+        let p = &srcs[i][params_off + sr * 4..params_off + sr * 4 + 4];
+        let l0 = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+        let l1 = f16_to_f32(u16::from_le_bytes([p[2], p[3]]));
+        let lo = r * 8;
+        lad_bytes[lo..lo + 4].copy_from_slice(&l0.to_le_bytes());
+        lad_bytes[lo + 4..lo + 8].copy_from_slice(&l1.to_le_bytes());
+    }
+    Ok((cc_at, lad_at, total))
+}
+
+/// Pack a single Q2TiledP expert `(gate, up, down)` into `dst` (relative to base 0),
+/// returning `(rel_gu_job, rel_dn_job, total_used_bytes)`.
+pub(super) fn pack_q2_expert_into(model: &CmfModel, layer: &StreamLayer, e: usize, dst: &mut [u8]) -> Res<(HyJob, HyJob, usize)> {
+    let (g, u, d) = layer.experts[e];
+    let (ge, ue, de) = (
+        model.tensors.get(g).ok_or("expert gate out of range")?,
+        model.tensors.get(u).ok_or("expert up out of range")?,
+        model.tensors.get(d).ok_or("expert down out of range")?,
+    );
+    if [ge.dtype, ue.dtype, de.dtype] != [cortiq_core::TensorDtype::Q2TiledP; 3] {
+        return Err("pack_q2_expert_into: non-q2tp expert".into());
+    }
+    let (inter, cols) = (layer.inter, layer.hidden);
+    let pair_bytes = q2_bytes(2 * inter, cols);
+    let down_bytes = q2_bytes(cols, inter);
+    let total = pair_bytes + down_bytes;
+    if dst.len() < total {
+        return Err("pack_q2_expert_into: destination overflow".into());
+    }
+    let (gb, ub, db) = (model.entry_bytes(ge), model.entry_bytes(ue), model.entry_bytes(de));
+    let (gu_cc, gu_ld, _) = repack2_host_into(&[gb, ub], inter, 2 * inter, cols, &mut dst[..pair_bytes])?;
+    let (dn_cc, dn_ld, _) = repack2_host_into(&[db], cols, cols, inter, &mut dst[pair_bytes..total])?;
+    let gu = HyJob {
+        w: 0,
+        aux0: gu_cc as u64,
+        aux1: gu_ld as u64,
+        y: 0,
+        res: 0,
+        rows: (2 * inter) as i32,
+        kind: 1 | 0x100 | layer.act.0,
+        blk0: 0,
+        ystride: 0,
+        xoff: 0,
+        nr: 0,
+        lim: layer.act.1,
+        pad: 0,
+        ocf: 0,
+    };
+    let dn = HyJob {
+        w: pair_bytes as u64,
+        aux0: (pair_bytes + dn_cc) as u64,
+        aux1: (pair_bytes + dn_ld) as u64,
+        y: 0,
+        res: 0,
+        rows: cols as i32,
+        kind: 1,
+        blk0: 0,
+        ystride: 0,
+        xoff: 0,
+        nr: 0,
+        lim: 0.0,
+        pad: 0,
+        ocf: 0,
+    };
+    Ok((gu, dn, total))
 }
 
 /// A q2tp matrix (one payload, or a gate/up pair laid out as `hy_repack`
@@ -3493,12 +3644,92 @@ impl ExpertStream {
         if self.keep_raw || (r.owner.len() < total && !r.frozen) || !tier_pack_on() || std::env::var("CMF_HYB_TIER_PREPACK").as_deref() == Ok("0") {
             return Ok(());
         }
-        // a frozen tier smaller than the experts: the ranked ones, else an even
-        // share of every layer
+        // Fast parallel CPU path when every ranked/target expert is Q2TiledP:
+        // packs directly into RamTier slots without GPU roundtrips or syncs.
         let share = if r.owner.len() < total { r.owner.len() / self.layers.len().max(1) } else { usize::MAX };
         let t = std::time::Instant::now();
         let fills = r.fills;
         let rank = r.rank.clone();
+        let mut cpu_jobs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut all_q2 = true;
+        for li in 0..self.layers.len() {
+            let l = &self.layers[li];
+            let free = |&(e, x): &(usize, (usize, usize, usize))| l.fixed[e].is_none() && x.0 != usize::MAX;
+            let want: Vec<(usize, (usize, usize, usize))> = match rank.as_ref().and_then(|r| r.get(li)) {
+                Some(ids) => ids.iter().filter_map(|&e| l.experts.get(e).map(|&x| (e, x))).filter(free).collect(),
+                None => l.experts.iter().copied().enumerate().filter(free).take(share).collect(),
+            };
+            for &(e, x) in &want {
+                let is_q2 = [x.0, x.1, x.2].iter().all(|&id| self.model.tensors.get(id).is_some_and(|t| t.dtype == cortiq_core::TensorDtype::Q2TiledP));
+                if !is_q2 {
+                    all_q2 = false;
+                    break;
+                }
+                cpu_jobs.push((li, e, 0));
+            }
+            if !all_q2 {
+                break;
+            }
+        }
+        if all_q2 && !cpu_jobs.is_empty() {
+            let r = self.ram.as_mut().unwrap();
+            let mut assigned = Vec::with_capacity(cpu_jobs.len());
+            for (li, e, _) in cpu_jobs {
+                self.tick += 1;
+                if let Some(&s) = r.at.get(&(li, e)) {
+                    if r.packed.contains_key(&s) {
+                        r.last[s] = self.tick;
+                        continue;
+                    }
+                    assigned.push((li, e, s));
+                    r.last[s] = self.tick;
+                    continue;
+                }
+                let Some(s) = (0..r.owner.len()).filter(|&s| r.last[s] != self.tick).min_by_key(|&s| (r.owner[s].is_some(), r.last[s])) else {
+                    break;
+                };
+                if r.frozen && r.owner[s].is_some() {
+                    break;
+                }
+                if let Some(old) = r.owner[s].take() {
+                    r.at.remove(&old);
+                }
+                r.packed.remove(&s);
+                r.owner[s] = Some((li, e));
+                r.at.insert((li, e), s);
+                r.last[s] = self.tick;
+                r.fills += 1;
+                assigned.push((li, e, s));
+            }
+            let r_slot = r.slot;
+            let base_ptr = r.arena.host_mut(0, r.owner.len() * r_slot).ok_or("prepack: ram arena")?.as_mut_ptr() as usize;
+            let results: Vec<Res<(HyJob, HyJob, usize)>> = (0..assigned.len()).map(|_| Ok((job_zero(), job_zero(), 0))).collect();
+            let res_ptr = crate::pool::SendMutT::new(results.as_ptr() as *mut Res<(HyJob, HyJob, usize)>);
+            let model = &self.model;
+            let layers = &self.layers;
+            fill_pool().run_rows(assigned.len(), &|a, b| {
+                for i in a..b {
+                    let (li, e, s) = assigned[i];
+                    // SAFETY: each `s` is unique in `assigned` and owns `s * r_slot .. (s + 1) * r_slot`.
+                    let dst = unsafe { std::slice::from_raw_parts_mut((base_ptr + s * r_slot) as *mut u8, r_slot) };
+                    let out = pack_q2_expert_into(model, &layers[li], e, dst);
+                    // SAFETY: each worker writes disjoint index `i`.
+                    unsafe { std::ptr::write(res_ptr.at(i), out) };
+                }
+            });
+            for ((_, _, s), res) in assigned.iter().zip(results) {
+                let (jg, jd, used) = res?;
+                r.packed.insert(*s, (jg, jd, used));
+            }
+            let (packed, filled) = (r.packed.len(), r.fills - fills);
+            r.hits = 0;
+            (self.loads, self.load_ns, self.packed) = (0, 0, 0);
+            tracing::info!(
+                "cuda hybrid: RAM tier prepacked {packed} of {total} q2tp experts on CPU ({filled} read) in {:.1} s",
+                t.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
         for li in 0..self.layers.len() {
             self.tick += 1;
             let l = &self.layers[li];
@@ -11807,6 +12038,51 @@ mod tests {
     /// `blr` (NVG) as binary tile chains against the host's dense rows: one
     /// and two paths, a rank off a word (40) and one on it (64), 1 / 3 / 11
     /// rows of x, and a gate/up pair's act(gate) * up.
+    #[test]
+    fn host_q2_repack_matches_card_repack() {
+        let Some(c) = super::super::ctx() else { return };
+        c.current().unwrap();
+        let fx = load_funcs(c, 1, 128).unwrap();
+        let mut seed = 1337u64;
+        for &(src_rows, rows, cols, pair) in &[(32usize, 32usize, 64usize, false), (24usize, 48usize, 128usize, true)] {
+            let mut make = || {
+                let (_, codes, stride) = cortiq_core::quant::q2tp_sections(src_rows, cols);
+                let mut b = vec![0u8; codes + src_rows * stride];
+                for x in &mut b {
+                    *x = (lcg(&mut seed) & 0xFF) as u8;
+                }
+                let (po, _, _) = cortiq_core::quant::q2tp_sections(src_rows, cols);
+                for r in 0..src_rows {
+                    let lo = cortiq_core::quant::f32_to_f16(-0.5 + (r % 5) as f32 * 0.1).to_le_bytes();
+                    let st = cortiq_core::quant::f32_to_f16(0.25).to_le_bytes();
+                    b[po + r * 4..po + r * 4 + 2].copy_from_slice(&lo);
+                    b[po + r * 4 + 2..po + r * 4 + 4].copy_from_slice(&st);
+                }
+                b
+            };
+            let a = make();
+            let b = if pair { Some(make()) } else { None };
+            let srcs: Vec<&[u8]> = if let Some(ref b) = b { vec![&a, b] } else { vec![&a] };
+            let (t, cc, ld) = repack2_on_card(c, &fx, &srcs, src_rows, rows, cols).unwrap();
+            let total = q2_bytes(rows, cols);
+            let mut gpu_all = vec![0u8; total];
+            let tg = rows.div_ceil(16) * (cols / 32);
+            let cc_at = (tg * 128).next_multiple_of(256);
+            let lad_at = (cc_at + tg * 16).next_multiple_of(256);
+            unsafe {
+                cu::memcpy_dtoh_sync(&mut gpu_all[..tg * 128], t.ptr).unwrap();
+                cu::memcpy_dtoh_sync(&mut gpu_all[cc_at..cc_at + tg * 16], cc.ptr).unwrap();
+                cu::memcpy_dtoh_sync(&mut gpu_all[lad_at..lad_at + rows * 8], ld.ptr).unwrap();
+            }
+            let mut host_all = vec![0u8; total];
+            let (h_cc, h_ld, h_tot) = repack2_host_into(&srcs, src_rows, rows, cols, &mut host_all).unwrap();
+            assert_eq!((h_cc, h_ld, h_tot), (cc_at, lad_at, total));
+            assert_eq!(&host_all[..tg * 128], &gpu_all[..tg * 128]);
+            assert_eq!(&host_all[cc_at..cc_at + tg * 16], &gpu_all[cc_at..cc_at + tg * 16]);
+            assert_eq!(&host_all[lad_at..lad_at + rows * 8], &gpu_all[lad_at..lad_at + rows * 8]);
+        }
+    }
+
     #[test]
     fn card_blr_matches_the_host() {
         use cortiq_core::blr::{BlrPathIn, dequant_blr, encode_blr};

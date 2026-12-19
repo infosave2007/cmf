@@ -822,14 +822,95 @@ impl VisionModel {
                 n * patch_dim
             ));
         }
-        let mut x = vec![0.0f32; n * self.config.vision_dim];
-        self.patch_embed.apply_many(&image.patches, n, &mut x, pool);
         let (cos, sin) = get_vision_cos_sin(
             image.n_vit_h,
             image.n_vit_w,
             self.config.rope_dim(),
             self.config.vision_rope_theta,
         );
+        if crate::gpu::dsv41_vit_cached(self as *const Self as usize as u64) {
+            let ratio = self.config.vision_downsample_ratio;
+            let (out_h, out_w) = (image.n_vit_h.div_ceil(ratio), image.n_vit_w.div_ceil(ratio));
+            let mut out = vec![0.0f32; out_h * out_w * self.config.text_dim];
+            let args = crate::gpu::Dsv41VitArgs {
+                key: self as *const Self as usize as u64,
+                n_vit_h: image.n_vit_h,
+                n_vit_w: image.n_vit_w,
+                d: self.config.vision_dim,
+                heads: self.config.vision_n_heads,
+                head_dim: self.config.head_dim(),
+                inter: self.config.vision_inter_dim,
+                ratio,
+                text_dim: self.config.text_dim,
+                eps: 1e-6,
+                patches: &image.patches,
+                cos: &cos,
+                sin: &sin,
+                weights: None,
+                prof: std::env::var("CMF_SN_PROF").as_deref() == Ok("1"),
+            };
+            if crate::gpu::dsv41_vit_encode(&args, &mut out) {
+                return Ok(out);
+            }
+        }
+        if crate::gpu::enabled_here() {
+            fn vit_lin(l: &VisionLinear) -> crate::gpu::Dsv41VitLinear<'_> {
+                let w = match l.weight.as_f32() {
+                    Some(s) => std::borrow::Cow::Borrowed(s),
+                    None => {
+                        let (rows, cols) = (l.weight.rows(), l.weight.cols());
+                        let mut v = vec![0.0f32; rows * cols];
+                        for r in 0..rows {
+                            l.weight.row_f32(r, &mut v[r * cols..(r + 1) * cols]);
+                        }
+                        std::borrow::Cow::Owned(v)
+                    }
+                };
+                crate::gpu::Dsv41VitLinear { w, b: l.bias.as_deref() }
+            }
+            let ratio = self.config.vision_downsample_ratio;
+            let (out_h, out_w) = (image.n_vit_h.div_ceil(ratio), image.n_vit_w.div_ceil(ratio));
+            let mut out = vec![0.0f32; out_h * out_w * self.config.text_dim];
+            let args = crate::gpu::Dsv41VitArgs {
+                key: self as *const Self as usize as u64,
+                n_vit_h: image.n_vit_h,
+                n_vit_w: image.n_vit_w,
+                d: self.config.vision_dim,
+                heads: self.config.vision_n_heads,
+                head_dim: self.config.head_dim(),
+                inter: self.config.vision_inter_dim,
+                ratio,
+                text_dim: self.config.text_dim,
+                eps: 1e-6,
+                patches: &image.patches,
+                cos: &cos,
+                sin: &sin,
+                weights: Some(crate::gpu::Dsv41VitWeights {
+                    patch_embed: vit_lin(&self.patch_embed),
+                    blocks: self
+                        .blocks
+                        .iter()
+                        .map(|b| crate::gpu::Dsv41VitBlock {
+                            norm1: &b.norm1,
+                            wqkv: vit_lin(&b.attn.wqkv),
+                            wo: vit_lin(&b.attn.wo),
+                            norm2: &b.norm2,
+                            w1: vit_lin(&b.mlp.w1),
+                            w2: vit_lin(&b.mlp.w2),
+                        })
+                        .collect(),
+                    norm: &self.norm,
+                    aligner_w1: vit_lin(&self.aligner_w1),
+                    aligner_w2: vit_lin(&self.aligner_w2),
+                }),
+                prof: std::env::var("CMF_SN_PROF").as_deref() == Ok("1"),
+            };
+            if crate::gpu::dsv41_vit_encode(&args, &mut out) {
+                return Ok(out);
+            }
+        }
+        let mut x = vec![0.0f32; n * self.config.vision_dim];
+        self.patch_embed.apply_many(&image.patches, n, &mut x, pool);
         for block in &self.blocks {
             let mut normed = vec![0.0f32; x.len()];
             for (src, dst) in x

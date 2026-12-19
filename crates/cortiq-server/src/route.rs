@@ -15,6 +15,7 @@
 
 use crate::PipelinePool;
 use cortiq_core::CmfModel;
+use cortiq_engine::chat_memory::ChatMemory;
 use cortiq_engine::{Pipeline, ProbePrefix};
 use cortiq_engine::lookup::{self, LookupMode, LookupOutcome, LookupTable, LookupTables};
 use cortiq_engine::router::{self, RouteDecision, RouteOptions, RouteTarget};
@@ -36,6 +37,9 @@ pub struct SkillRouter {
     /// backbone slots run (with the card prepended in `context` mode).
     lookups: LookupTables,
     lookup_mode: LookupMode,
+    /// The file's cards and, with `CMF_FIELD_PROJECT`, its table memory. The
+    /// model is immutable while it is served.
+    memory: Option<ChatMemory>,
 }
 
 impl SkillRouter {
@@ -59,6 +63,7 @@ impl SkillRouter {
             factory,
             opts: RouteOptions { include_quarantine },
             lookup_mode: LookupMode::default(),
+            memory: None,
         }
     }
 
@@ -67,6 +72,51 @@ impl SkillRouter {
     pub fn with_lookup_mode(mut self, mode: LookupMode) -> Self {
         self.lookup_mode = mode;
         self
+    }
+
+    /// Validate portable cards once, never on individual HTTP requests.
+    pub fn with_portable_memory(mut self) -> Result<Self, String> {
+        if self.lookup_mode == LookupMode::Answer {
+            self.memory = ChatMemory::open(&self.model)
+                .map_err(|e| format!("invalid portable memory: {e}"))?;
+            if self.memory.is_some() && !self.model.verify().is_empty() {
+                return Err("portable CMF integrity check failed".into());
+            }
+        }
+        if let Ok(project) = std::env::var("CMF_FIELD_PROJECT") {
+            let Some(memory) = &mut self.memory else {
+                return Err("CMF_FIELD_PROJECT requires portable memory in answer mode".into());
+            };
+            let mut p = self.probe.lock().map_err(|_| "field unavailable")?;
+            memory.set_project(&mut p, Some(&project)).map_err(|e| e.to_string())?;
+            if !memory.book().has_project(&project) {
+                return Err("unknown or empty CMF_FIELD_PROJECT".into());
+            }
+        }
+        Ok(self)
+    }
+
+    /// The approved cards and tool proposals of the file.
+    pub(crate) fn cards(&self) -> Option<&cortiq_engine::portable::Memory> {
+        Some(self.memory.as_ref()?.cards())
+    }
+
+    pub(crate) fn field_project(&self) -> Option<&str> {
+        self.memory.as_ref()?.project()
+    }
+
+    pub(crate) fn field_knows(&self, csv: &str) -> bool {
+        self.memory.as_ref().is_some_and(|m| m.knows(csv))
+    }
+
+    /// Ask a table of the served project, or without one propose the call.
+    pub(crate) fn field_request(&self, question: &str, table: Option<(Option<&str>, &str)>) -> anyhow::Result<Option<serde_json::Value>> {
+        let Some(memory) = self.memory.as_ref().filter(|m| m.project().is_some()) else { return Ok(None) };
+        let mut p = self.probe.lock().map_err(|_| anyhow::anyhow!("field unavailable"))?;
+        match table {
+            Some((topic, csv)) => memory.ask(&mut p, topic, question, csv).map(Some),
+            None => memory.proposal(&mut p, question),
+        }
     }
 
     pub fn lookup_mode(&self) -> LookupMode {
@@ -298,6 +348,28 @@ pub fn leading_system_text<'a>(
         .next()
         .filter(|(role, text)| *role == "system" && !text.is_empty())
         .map(|(_, text)| text)
+}
+
+/// The system turn of a chat request that offers functions, as the file's
+/// template writes it: a client sends the list in `tools`, not in a message,
+/// and a tool-calling task routes on that list. A template that leaves the
+/// list out (or is not cmf-im-v1) keeps the message's own text.
+pub fn system_text_with_tools(
+    tokenizer: &cortiq_engine::tokenizer::Tokenizer,
+    leading: Option<String>,
+    tools: &[serde_json::Value],
+) -> Option<String> {
+    let mut messages = Vec::with_capacity(2);
+    if let Some(text) = &leading {
+        messages.push(serde_json::json!({"role": "system", "content": text}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": "x"}));
+    tokenizer
+        .render_chat_json(&messages, Some(tools), None)
+        .as_deref()
+        .and_then(router::cmf_im_v1_system_user_turn)
+        .map(|(system, _)| system.to_owned())
+        .or(leading)
 }
 
 /// The last `max` `user` messages of a chat, the LAST one first (the

@@ -7,6 +7,116 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Table memory: an unknown Russian word with "ё" was named twice in a refusal, the second time with "е".
+
+## [0.9.53] — 2026-12-18
+
+### Added
+- `CmfModel::try_update_header_append`: a header edit that looks at the current header under the writers' lock and may
+  refuse, without a byte written.
+
+### Fixed
+- Embryo on Metal and CUDA: with two pipelines of one file that both keep a probe's head (`Pipeline::set_probe_keep`), one
+  could start from the head of the other and return its vector. 0.9.52 gave them one model on the card, and the kept head
+  was told apart by the model only; now it belongs to the pipeline that made it. A server with one such file was not
+  affected; a server that held two copies of the same weights (a file and its taught copy) with a router in each was.
+- A pasted table: a row glued to a code fence (three backticks and `River,18,27` on one line) disappeared with the fence,
+  and the rest of the table was added up. Only a fence alone on its line is skipped now; every other line reaches the
+  engine, which refuses a damaged row.
+- Two hosts that save the memory of one file at the same moment: both reported success and one edit was lost. The file is
+  now compared and written under one lock, and the second host is told that the file has changed. Between processes this
+  holds on Linux, Android, macOS and iOS; on Windows within one process.
+
+## [0.9.52] — 2026-12-18
+
+### Added
+- The one-file memory behind the C ABI: `cortiq_chat` and `cortiq_chat_messages` answer from the file's cards and from
+  the tables of an open project, and `cortiq_memory` lists, teaches, revokes and saves them, so that a phone app can use
+  the file as `cortiq serve` does ([guide](crates/cortiq-ffi/README.md#memory)). The same calls for Rust:
+  `cortiq_engine::chat_memory::ChatMemory`.
+- The quantity skill runs on F16 weights too: a mapped F16 matrix takes one factor per column for the length of a question.
+
+### Changed
+- Embryo on Metal, Vulkan and CUDA keeps one copy of its weights per card, whatever the number of slots and probes, reads
+  it straight from the mapped file and frees it with the last pipeline. Each pipeline had its own copy on the host and on
+  the card, and it stayed there after `cortiq_free`. `cortiq serve` on an M4 after a chat and a tool request: 3.3 → 1.3 GB
+  with the Q8 file, 5.8 → 1.9 GB with F16, the same answers.
+
+### Fixed
+- Table memory answered questions about properties the table does not hold: "Which hotel has the cheapest rooms?" returned
+  the hotel with the fewest. A superlative or comparative of a property, the size of the counted things ("the largest
+  apples") and a look-alike of a column ("pears" for "apples") are now refused as `unexplained_words`. A question that does
+  not say what to count ("Which school is the largest?") gets the new `unnamed_quantity` with the table's columns.
+- Table memory: a preview, a lesson and an answer now read the question through one check. `cortiq memory learn` stored a
+  question with a condition the table cannot apply ("... if it rains"), and that very question was then refused.
+- A confirmed lesson for a method the topic already has adds its new words to it, and the earlier words stay. Before, the
+  refusal offered to confirm the unknown word, and the lesson failed with `method already exists`.
+- `Book::open` refuses word vectors made before a topic was taught. It only noticed removed topics, so a new one was
+  reported as `absent_topic`. `cortiq serve` was not affected: it reads the file once.
+- A question too long for the quantity skill (128 tokens with the column names) is refused with `question_too_long`.
+  Before, the skill was left out without a word; a question over 64 words ended in an error instead of an answer.
+
+## [0.9.51] — 2026-12-18
+
+### Added
+- One-file Embryo (#269): an opt-in extension of the CMF header holds exact cards, client tool schemas, the agent
+  prompt and live checks beside the unchanged weights. `cortiq memory pack/remember/tool/list`, `cortiq agent` and
+  `cortiq selftest` work on that one file; a tool call is a proposal and never runs a command
+  ([guide](docs/hf/embryo-340m/ONE.md)).
+- Table memory (#269): show one question with its table and confirm the result, and the method is stored in a new copy
+  of the file (`cortiq memory learn`). Later questions in English or Russian, with other rows and column order, find
+  the method by the table's columns and the model's own activations, and the engine computes the answer
+  ([guide](docs/hf/embryo-340m/FIELD.md)). On three panels with 78 taught methods: 204 of 234 new questions answered
+  right, 30 refused, no wrong call; all 86 questions with an extra condition refused.
+- A question with a word the file does not know is refused with that word and, when it could be read, with the operation
+  and column (`words`, `reading`), so that a client can ask the user to confirm it.
+- The DTG-MA quantity skill: a soft mask of 245 KB over the neurons of all 16 layers tells "how many groups", "how many
+  per group" and "how many in all" apart. The weights are neither changed nor copied; the mask is on for one question.
+  On the 80 published questions it answers 63 right and 4 wrong and refuses 13; the earlier heads alone gave 61 and 13.
+- `cortiq serve` answers such questions over `/v1/chat/completions` when `CMF_FIELD_PROJECT` names a project of the
+  file: as plain text for a message with a question and a pasted table (commas or tabs), or as a proposal of the single
+  function `embryo_table`. `scripts/hermes_field.py`
+  connects it to Hermes. The pasted table is also answered when the client offers its own functions, as an agent does
+  with every message.
+
+### Fixed
+- Task router: functions offered in the standard `tools` field are now part of the system text a request is routed on, as
+  the file's chat template writes them. Before, only a list typed into the system message reached the function-calling
+  task; with `tools` the backbone answered (Embryo-340M: 34 of 34 sample requests now give the benchmark's own calls).
+
+## [0.9.50] — 2026-12-17
+
+### Added
+- DeepSeek-V4.1-Flash reads pictures on CUDA (#266): the vision tower and aligner run on the card in bf16 (f16 on
+  compute capability 7.0) with tiled flash attention and a chunked MLP; on cards of 24 GiB or less the weights stream
+  through pinned buffers and leave the card after the picture. On an L4 held to 16 303 MiB a picture takes 0.59–0.63 s
+  instead of 63.7 s on the CPU. `CMF_DSV41_VIT_CUDA=0` keeps the CPU encoder.
+- [Embryo-340M Tool Lab](spaces/embryo-340m/README.md) (#268): editable table probes with separate tool and answer
+  checks, a fixed-feature FCD field-selection replay, and [documented benchmarks](docs/hf/Embryo-340M-cmf.md).
+
+### Performance
+- DeepSeek-V4.1-Flash on cards of 24 GiB or less (#266): 64 call slots, wave prefill, the CPU host tier for decode
+  misses and asynchronous q2tp hot promotion by default (`CMF_DSV41_HOST=1`, `CMF_DSV41_RAM_RAW=1`,
+  `CMF_DSV41_HOST_EXACT=0`, `CMF_DSV41_HOT=2`, `CMF_DSV41_HOST_ROWS=8`; each variable still overrides). On an L4 held
+  to 16 303 MiB with `dsv41-1214-code-q2tp.cmf`: 786–796 experts pinned instead of 418, a 41-token prompt 1.68 → 4.25
+  tok/s, decode 2.23 → 3.93 tok/s. Opt-in zero copy: `CMF_DSV41_ZERO_COPY=1`. `CMF_CUDA_CARD_MB` caps the card size
+  used for placement.
+- q2tp on x86 CPUs (#266): AVX2 unpacks the 2-bit codes in registers and takes four rows per activation load; batched
+  q2tp prompt products on the host. A 256-bit AVX-512 VNNI path is opt-in (`CMF_Q2TP_AVX512=1`): slower than AVX2 on
+  a Cascade Lake Xeon.
+
+### Fixed
+- `cortiq serve` with a Qwen4 MoE file or layers split across several CUDA cards keeps one slot (#265): further slots
+  could not fit a second copy of the experts and fell back to the CPU. A client that disconnects now cancels its
+  prompt or decode at once.
+- `cortiq serve` Responses API (#267): the stored responses and conversations are bounded by memory as well as by
+  count, each kind within 128 MiB by default (`CMF_RESPONSES_STORE_MB`), oldest first. A picture sent as a `data:` URL
+  was kept whole, and every response of a `previous_response_id` chain kept the chain's history again, so 1 024
+  stored responses could hold gigabytes. The explanatory comments `openai.rs` lost when #264 moved the chat
+  preparation into `prepare_chat` are back. `docs/SERVER.md` lists the Responses and Conversations endpoints
+  (EN/RU/ZH).
+
 ## [0.9.49] — 2026-12-17
 
 ### Added

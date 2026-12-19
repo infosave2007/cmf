@@ -84,6 +84,9 @@ ZCode, Cline, Open WebUI и любая другая программа, кото
 |---|---|
 | `POST /v1/chat/completions` | реплика чата; `stream: true` отдаёт ответ по мере генерации |
 | `POST /v1/completions` | продолжение текста `prompt` |
+| `POST /v1/responses` | Responses API OpenAI на том же конвейере: `stream`, `background`, `previous_response_id`, `conversation`, инструменты, `text.format`, `input_image` |
+| `GET` / `DELETE /v1/responses/{id}`, `GET /v1/responses/{id}/input_items`, `POST /v1/responses/{id}/cancel`, `POST /v1/responses/input_tokens` | сохранённый ответ, его вход, остановка фонового ответа, подсчёт токенов запроса |
+| `POST /v1/conversations`, `GET` / `DELETE /v1/conversations/{id}`, `GET /v1/conversations/{id}/items` | диалоги для продолжения через `conversation` |
 | `GET /v1/models` | модель, её контекст и рекомендуемый предел ответа |
 | `GET /health` | состояние: модель, устройство, время работы, запросы в работе |
 | `GET /healthz` | 200, пока сервер работает |
@@ -97,6 +100,12 @@ ZCode, Cline, Open WebUI и любая другая программа, кото
 На неизвестный адрес сервер отвечает 404 и называет вероятный: клиенту, в адресе которого нет `/v1`, так и сказано.
 
 Монитор хранит показатели и никогда не хранит тексты запросов и ответов. Они лежат в памяти, пока сервер работает.
+
+Responses API тексты хранит — для `previous_response_id` и `conversation`: сохранённые ответы (вместе со входом, включая
+картинки, присланные как `data:` URL) и диалоги лежат в памяти, последние 1 024 ответа и 256 диалогов, каждый вид в
+пределах 128 МиБ (`CMF_RESPONSES_STORE_MB=N` задаёт N МиБ); первыми уходят самые старые. Ответ с `store: false` не
+сохраняется (фоновый `background` сохраняется всегда, а в `conversation` его реплики всё равно попадают). После
+остановки сервера их нет.
 
 ## Кому доступен сервер
 

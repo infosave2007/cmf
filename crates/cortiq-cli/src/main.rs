@@ -56,6 +56,7 @@ mod npy;
 #[cfg(feature = "phonon")]
 mod phononpack;
 mod pointer_decision;
+mod portable;
 mod torchpt;
 mod voxtream_cli;
 mod voxtreampack;
@@ -3277,6 +3278,21 @@ enum Commands {
     /// chosen, and its limits. Answers "is the card visible at all?"
     /// without inferring it from a missing log line.
     Gpu,
+    /// Manage facts and confirmed methods in a NEW CMF; no background writes.
+    Memory {
+        #[command(subcommand)]
+        cmd: portable::Action,
+    },
+    /// Verify the portable bundle, replay its diagnostics and run live probes.
+    Selftest { model: String },
+    /// Run the embedded agent frame; only calc and table may execute.
+    Agent {
+        model: String,
+        #[arg(short, long)]
+        prompt: String,
+        #[command(flatten)]
+        field: portable::FieldArgs,
+    },
     /// Verify file integrity: envelope, sections, per-tensor hashes
     Verify {
         /// Path to .cmf model file
@@ -7772,6 +7788,9 @@ async fn cortiq_main() -> anyhow::Result<()> {
             println!("  built without the `gpu` feature — CPU only");
             Ok(())
         }
+        Commands::Memory { cmd } => portable::edit(cmd),
+        Commands::Agent { model, prompt, field } => portable::agent(&model, &prompt, field),
+        Commands::Selftest { model } => portable::selftest(&model),
         Commands::Verify { model } => cmd_verify(&model).await,
         Commands::MigrateEmbryoBits { files, dry_run } => cmd_migrate_embryo_bits(&files, dry_run),
         Commands::Sign { model, key } => sign::cmd_sign(&model, &key),
@@ -9342,7 +9361,8 @@ async fn cmd_serve(
             factory,
             route_include_quarantine,
         )
-        .with_lookup_mode(lookup_mode);
+        .with_lookup_mode(lookup_mode)
+        .with_portable_memory().map_err(anyhow::Error::msg)?;
         println!(
             "    Router v2: backbone_gated per request · routable skills {:?}{} · a skill lane \
              loads on its first request",
@@ -10765,6 +10785,26 @@ fn chat_mode(has_template: bool, raw: bool, resuming: bool) -> bool {
     has_template && !raw && !resuming
 }
 
+/// Portable interactive chat carries visible, completed text only. A proposed
+/// tool call is not a completed exchange and has no tool result in this mode.
+fn portable_reply<'a>(text: &'a str, finish: &str) -> Option<&'a str> {
+    let reply = text.rsplit_once("</think>").map_or(text, |(_, tail)| tail).trim();
+    (finish == "stop"
+        && !reply.is_empty()
+        && reply != "…"
+        && !reply.contains("<think>")
+        && !reply.contains("<tool_call>")
+        && !reply.contains("</tool_call>")
+        && reply.chars().count() <= 1500)
+        .then_some(reply)
+}
+
+/// At this point the terminal loop has only complete (user, assistant) pairs.
+fn trim_portable_chat(history: &mut Vec<(String, String)>) {
+    let excess = history.len().saturating_sub(2 * 7);
+    history.drain(..excess);
+}
+
 /// The frame `run` generates a prompt in ([`chat_mode`] decides): the
 /// file's chat template — cmf-im-v1 when it spells the `<|im_start|>` /
 /// `<|im_end|>` frame, another template otherwise — or a raw completion.
@@ -10965,6 +11005,26 @@ async fn cmd_run(
     let lookup_mode = LookupMode::resolve(lookup_mode).map_err(anyhow::Error::msg)?;
     println!("Loading model: {}", model_path);
     let model = Arc::new(CmfModel::open_sharded(model_path)?);
+    let memory = if !raw && state.is_none() && blend.is_none() && !route_dynamic
+        && system.is_none() && task == "general" && peer.is_none() && speech_out.is_none()
+        && !trace && !trace_json && !confidence
+        && matches!(skill, None | Some("auto")) && lookup_mode == LookupMode::Answer
+        && images.is_empty() && videos.is_empty() && audios.is_empty()
+    {
+        cortiq_engine::portable::Memory::read(&model.header)?
+    } else {
+        None
+    };
+    let portable_chat = memory.is_some();
+    if portable_chat && !model.verify().is_empty() {
+        anyhow::bail!("portable CMF integrity check failed");
+    }
+    if let (Some(m), Some(text)) = (&memory, prompt)
+        && let Some(answer) = portable::direct(m, text)
+    {
+        println!("{answer}");
+        return Ok(());
+    }
     let mut skill = skill.map(str::to_string);
 
     // B2: resume a frozen session — replay its token prefix, carry its
@@ -11463,6 +11523,7 @@ async fn cmd_run(
     // ChatML when there is none, which is NOT what a base model wants.
     let has_tpl = pipeline.tokenizer.chat_template.is_some();
     let use_template = chat_mode(has_tpl, raw, state.is_some());
+    let portable_chat = portable_chat && use_template && prompt.is_none();
     // `None` leaves enable_thinking undefined → the template's own default,
     // exactly as the server does (openai.rs: apply_chat_template_opts).
     let thinking: Option<bool> = if no_think { Some(false) } else { None };
@@ -11742,6 +11803,13 @@ async fn cmd_run(
                 // `text` is the generated slice only (prompt excluded,
                 // specials stripped) — exactly the assistant turn to carry
                 // into the next render.
+                if portable_chat {
+                    let reply = portable_reply(&r.text, &r.finish_reason);
+                    if reply.is_none() {
+                        eprintln!("note: no complete text answer — turn not added to context");
+                    }
+                    return Ok(reply.map(str::to_owned));
+                }
                 return Ok(Some(r.text));
             }
             Err(e) if noninteractive_generate => {
@@ -12083,10 +12151,27 @@ async fn cmd_run(
             if text.is_empty() {
                 continue;
             }
+            if portable_chat {
+                if text.chars().count() > 1500 {
+                    eprintln!("note: message exceeds 1500 characters — not sent");
+                    continue;
+                }
+                trim_portable_chat(&mut history);
+            }
             // A pinned lookup record: the turn is looked up first. `answer`
             // — the table's text is the reply, nothing is generated;
             // `context` — the backbone gets the card prepended; no key —
             // the plain turn runs.
+            if let Some(m) = &memory
+                && let Some(answer) = portable::direct(m, text)
+            {
+                println!("{answer}\n");
+                if m.answer(text).is_some() && let Some(reply) = portable_reply(&answer, "stop") {
+                    history.push(("user".to_string(), text.to_string()));
+                    history.push(("assistant".to_string(), reply.to_string()));
+                }
+                continue;
+            }
             let mut turn_text = text.to_string();
             if let Some(t) = &lookup_pinned {
                 match t.answer(text).map_err(anyhow::Error::msg)? {
@@ -12118,6 +12203,9 @@ async fn cmd_run(
             // chat would prefill past the RoPE range. Drop the oldest
             // exchanges — never a system turn — leaving room to decode.
             let budget = pipeline.kv_cache.max_seq_len / 2;
+            // A long question may temporarily exclude pairs from this render,
+            // but must not destroy them for the next, shorter question.
+            let uncut = (portable_chat && ids.len() > budget).then(|| history.clone());
             while use_template && ids.len() > budget && history.len() > 1 {
                 let Some(i) = history.iter().position(|(r, _)| r != "system") else {
                     break;
@@ -12135,6 +12223,14 @@ async fn cmd_run(
                     .as_ref()
                     .map(|inputs| inputs.token_ids.clone())
                     .unwrap_or_else(|| build_ids(&pipeline, &history, text));
+            }
+            if let Some(uncut) = uncut {
+                history = uncut;
+                if ids.len() >= pipeline.kv_cache.max_seq_len {
+                    eprintln!("note: the current message exceeds context — not sent");
+                    history.pop();
+                    continue;
+                }
             }
             // The terminal already echoed the user's line after "> ".
             if use_template {
@@ -15541,6 +15637,32 @@ mod tests {
             paths.scheduler,
             Some(std::path::PathBuf::from("/tmp/override-scheduler.json"))
         );
+    }
+
+    #[test]
+    fn portable_chat_only_keeps_completed_text() {
+        assert_eq!(portable_reply("<think>x</think>  готово ", "stop"), Some("готово"));
+        for reason in ["max_tokens", "loop", "cancelled", "tool_calls"] {
+            assert_eq!(portable_reply("partial", reason), None);
+        }
+        for text in ["  ", "…", "<think>unfinished", "<tool_call>{}</tool_call>"] {
+            assert_eq!(portable_reply(text, "stop"), None);
+        }
+        assert!(portable_reply(&"好".repeat(1500), "stop").is_some());
+        assert!(portable_reply(&"好".repeat(1501), "stop").is_none());
+    }
+
+    #[test]
+    fn portable_chat_keeps_last_seven_pairs() {
+        let mut turns = Vec::new();
+        for i in 0..10 {
+            turns.push(("user".to_string(), i.to_string()));
+            turns.push(("assistant".to_string(), i.to_string()));
+            trim_portable_chat(&mut turns);
+        }
+        assert_eq!(turns.len(), 14);
+        assert_eq!(turns[0], ("user".to_string(), "3".to_string()));
+        assert_eq!(turns[13], ("assistant".to_string(), "9".to_string()));
     }
 
     #[test]

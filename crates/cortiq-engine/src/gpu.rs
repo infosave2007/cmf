@@ -25,6 +25,8 @@ use std::sync::{Arc, OnceLock};
 /// architecture-specific weight types are visible.
 pub struct EmbryoGraphModel {
     pub id: u64,
+    /// The card the packing thread was pinned to: its copy lives there.
+    pub device: Option<usize>,
     pub hidden: usize,
     pub intermediate: usize,
     pub vocab: usize,
@@ -54,8 +56,8 @@ pub struct EmbryoGraphModel {
     /// by `gpu_wgpu/embryo_wide.wgsl`. `weights` then holds only the small tensors.
     pub wide: bool,
     pub wide_q8: bool,
-    pub mats: Vec<u8>,
-    pub lm_head_packed: Vec<u8>,
+    pub mats: Packed,
+    pub lm_head_packed: Packed,
     pub clusters: Vec<f32>,
     pub final_norm: Vec<f32>,
     pub inv_freq: Vec<f32>,
@@ -89,7 +91,139 @@ pub struct EmbryoGraphModel {
     pub ring: crate::bounded::RingMode,
 }
 
+/// The bytes of one device buffer, gathered at the upload: a mapped file's
+/// matrices are read from the mapping then and never copied on the host.
+#[derive(Default)]
+pub struct Packed {
+    len: usize,
+    parts: Vec<(usize, Piece)>,
+}
+
+enum Piece {
+    Own(Vec<u8>),
+    /// The first bytes of a tensor of the file.
+    Mapped(Arc<CmfModel>, usize, usize),
+}
+
+impl Piece {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Own(b) => b,
+            Self::Mapped(m, idx, n) => &m.entry_bytes(&m.tensors[*idx])[..*n],
+        }
+    }
+}
+
+impl Packed {
+    /// Put a piece at the next multiple of 16 bytes; its offset comes back.
+    fn add(&mut self, piece: Piece) -> usize {
+        let off = self.len.next_multiple_of(16);
+        self.len = off + piece.bytes().len();
+        self.parts.push((off, piece));
+        off
+    }
+
+    pub fn own(&mut self, bytes: Vec<u8>) -> usize {
+        self.add(Piece::Own(bytes))
+    }
+
+    /// The first `n` bytes of a mapped tensor (`None`: it owns its values).
+    pub fn tensor(&mut self, t: &crate::qtensor::QTensor, n: usize) -> Option<usize> {
+        let (model, idx) = t.mapped()?;
+        Some(self.add(Piece::Mapped(model.clone(), idx, n)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The pieces and their offsets; the bytes between them mean nothing.
+    pub fn parts(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        self.parts.iter().map(|(off, p)| (*off, p.bytes()))
+    }
+
+    fn same_as(&self, o: &Self) -> bool {
+        self.len == o.len
+            && self.parts.len() == o.parts.len()
+            && self.parts().zip(o.parts()).all(|((i, a), (j, b))| i == j && a.len() == b.len() && (a.as_ptr() == b.as_ptr() || a == b))
+    }
+}
+
+static EMBRYO_MODELS: std::sync::Mutex<Vec<std::sync::Weak<EmbryoGraphModel>>> = std::sync::Mutex::new(Vec::new());
+
+/// The device copy goes with its last pipeline.
+impl Drop for EmbryoGraphModel {
+    fn drop(&mut self) {
+        let pin = CUR_DEV.with(|c| c.replace(self.device));
+        #[cfg(feature = "cuda")]
+        crate::gpu_cuda::embryo_graph_model_drop(self.id);
+        #[cfg(target_os = "macos")]
+        crate::gpu_metal::embryo::embryo_graph_model_drop(self.id);
+        #[cfg(feature = "gpu")]
+        crate::gpu_wgpu::embryo_graph_model_drop(self.id);
+        CUR_DEV.with(|c| c.set(pin));
+    }
+}
+
 impl EmbryoGraphModel {
+    /// This model, or the same one a live pipeline already holds: the slots of
+    /// a server, its router probe and the memory's probe then read one copy of
+    /// the weights on the card.
+    pub fn shared(self) -> Arc<Self> {
+        let mut live = EMBRYO_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|w| w.strong_count() > 0);
+        if let Some(m) = live.iter().filter_map(|w| w.upgrade()).find(|m| m.same_as(&self)) {
+            return m;
+        }
+        let m = Arc::new(self);
+        live.push(Arc::downgrade(&m));
+        m
+    }
+
+    /// Every field but the id, floats by their bits.
+    fn same_as(&self, o: &Self) -> bool {
+        fn bits(a: &[f32], b: &[f32]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        // Named in full: a new field has to be placed here to compile.
+        let Self {
+            id: _, device, hidden, intermediate, vocab, layers, phase_heads, nphase, phase_dv, anchor_q_heads, anchor_kv_heads,
+            anchor_head_dim, rotary_dim, rope_freq, max_seq, cluster_count, cluster_size, phase_state_len, state_stride,
+            kv_stride, norm_gemma, phase_mass, weights, meta, lm_head, wide, wide_q8, mats, lm_head_packed, clusters,
+            final_norm, inv_freq, bounded, kv_layers, state_layers, anchor_window, anchor_sink, phase_layers, gdn_layers,
+            gdn_heads, gdn_k_heads, gdn_dk, gdn_dv, gdn_kk, ring,
+        } = self;
+        let sizes = [
+            (hidden, &o.hidden), (intermediate, &o.intermediate), (vocab, &o.vocab), (layers, &o.layers),
+            (phase_heads, &o.phase_heads), (nphase, &o.nphase), (phase_dv, &o.phase_dv),
+            (anchor_q_heads, &o.anchor_q_heads), (anchor_kv_heads, &o.anchor_kv_heads),
+            (anchor_head_dim, &o.anchor_head_dim), (rotary_dim, &o.rotary_dim), (max_seq, &o.max_seq),
+            (cluster_count, &o.cluster_count), (cluster_size, &o.cluster_size), (phase_state_len, &o.phase_state_len),
+            (state_stride, &o.state_stride), (kv_stride, &o.kv_stride), (kv_layers, &o.kv_layers),
+            (state_layers, &o.state_layers), (anchor_window, &o.anchor_window), (anchor_sink, &o.anchor_sink),
+            (phase_layers, &o.phase_layers), (gdn_layers, &o.gdn_layers), (gdn_heads, &o.gdn_heads),
+            (gdn_k_heads, &o.gdn_k_heads), (gdn_dk, &o.gdn_dk), (gdn_dv, &o.gdn_dv), (gdn_kk, &o.gdn_kk),
+        ];
+        let flags = [(norm_gemma, &o.norm_gemma), (wide, &o.wide), (wide_q8, &o.wide_q8), (bounded, &o.bounded)];
+        let floats = [
+            (rope_freq, &o.rope_freq), (final_norm, &o.final_norm), (inv_freq, &o.inv_freq), (clusters, &o.clusters),
+            (weights, &o.weights), (lm_head, &o.lm_head),
+        ];
+        *device == o.device
+            && *ring == o.ring
+            && sizes.iter().all(|(a, b)| a == b)
+            && flags.iter().all(|(a, b)| a == b)
+            && phase_mass.to_bits() == o.phase_mass.to_bits()
+            && *meta == o.meta
+            && floats.iter().all(|(a, b)| bits(a, b))
+            && mats.same_as(&o.mats)
+            && lm_head_packed.same_as(&o.lm_head_packed)
+    }
+
     /// Fused q/k/v projection width of the GDN mixer (`2·nk·dk + nv·dv`).
     pub fn gdn_c_dim(&self) -> usize {
         2 * self.gdn_k_heads * self.gdn_dk + self.gdn_heads * self.gdn_dv
@@ -220,7 +354,7 @@ pub fn keep_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> bool
 }
 
 /// Start the resident Embryo sequence `kv_id` from the kept head; its end
-/// position comes back. None = no head kept for `model`.
+/// position comes back. None = the kept head is not this sequence's own.
 pub fn restore_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> Option<usize> {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
@@ -6383,6 +6517,79 @@ pub fn vit_encode(a: &VitArgs, x: &mut [f32]) -> bool {
         Backend::Wgpu => crate::gpu_wgpu::vit::encode(a, x),
         #[cfg(feature = "cuda")]
         Backend::Cuda => crate::gpu_cuda::vit_encode(a, x),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// One dense linear projection (`w`: `[rows, cols]`, optional bias `[rows]`) for [`dsv41_vit_encode`].
+pub struct Dsv41VitLinear<'a> {
+    pub w: std::borrow::Cow<'a, [f32]>,
+    pub b: Option<&'a [f32]>,
+}
+
+/// One pre-norm DeepSeek-V4.1 ViT block for [`dsv41_vit_encode`].
+pub struct Dsv41VitBlock<'a> {
+    pub norm1: &'a [f32],
+    pub wqkv: Dsv41VitLinear<'a>,
+    pub wo: Dsv41VitLinear<'a>,
+    pub norm2: &'a [f32],
+    pub w1: Dsv41VitLinear<'a>,
+    pub w2: Dsv41VitLinear<'a>,
+}
+
+/// Complete DeepSeek-V4.1 vision tower + aligner weights for [`dsv41_vit_encode`].
+pub struct Dsv41VitWeights<'a> {
+    pub patch_embed: Dsv41VitLinear<'a>,
+    pub blocks: Vec<Dsv41VitBlock<'a>>,
+    pub norm: &'a [f32],
+    pub aligner_w1: Dsv41VitLinear<'a>,
+    pub aligner_w2: Dsv41VitLinear<'a>,
+}
+
+/// Complete DeepSeek-V4.1 vision tower + aligner inputs for [`dsv41_vit_encode`].
+pub struct Dsv41VitArgs<'a> {
+    pub key: u64,
+    pub n_vit_h: usize,
+    pub n_vit_w: usize,
+    pub d: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub ratio: usize,
+    pub text_dim: usize,
+    pub eps: f32,
+    pub patches: &'a [f32],
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+    pub weights: Option<Dsv41VitWeights<'a>>,
+    pub prof: bool,
+}
+
+/// Whether the DeepSeek-V4.1 vision tower identified by `key` is already resident on the device.
+#[allow(unused_variables)]
+pub fn dsv41_vit_cached(key: u64) -> bool {
+    if std::env::var("CMF_DSV41_VIT_CUDA").as_deref() == Ok("0") {
+        return false;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::dsv41_vit_cached(key),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// Encode a DeepSeek-V4.1 vision image on the device (`out`: `[out_h * out_w, text_dim]`).
+/// Returns `false` when declined so the caller keeps the portable fallback.
+#[allow(unused_variables)]
+pub fn dsv41_vit_encode(a: &Dsv41VitArgs<'_>, out: &mut [f32]) -> bool {
+    if std::env::var("CMF_DSV41_VIT_CUDA").as_deref() == Ok("0") {
+        return false;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::dsv41_vit_encode(a, out),
         #[allow(unreachable_patterns)]
         _ => false,
     }

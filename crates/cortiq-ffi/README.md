@@ -13,6 +13,7 @@ The surface — see [`include/cortiq.h`](include/cortiq.h):
 | `cortiq_chat_messages(h, json, max, cb, user)` | multi-turn: `[{"role","content"},…]` through the template |
 | `cortiq_complete(h, prompt, max, cb, user)` | raw completion, no template |
 | `cortiq_last_route(h)` | the decision of the last generate as JSON: `target`, `lookup_hit`, `lookup_key`, `reason`… |
+| `cortiq_memory(h, json)` | the memory a file carries: its cards, the tables it can read, new lessons ([below](#memory)) |
 | `cortiq_set_options(h, json)` | sampler options, partial JSON: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `min_p`, `seed`, `greedy` |
 | `cortiq_free(h)` | release |
 | `cortiq_last_error()` / `cortiq_version()` | diagnostics |
@@ -37,6 +38,48 @@ serve` does: its router decides on the last user message, and a hit is the
 record's text, delivered through the callback as one piece with nothing
 generated, so the call returns 0. `cortiq_last_route` names the record.
 Other files generate as before, and so does `cortiq_complete`.
+
+## Memory
+
+The [Embryo-340M alpha](https://huggingface.co/infosave/Embryo-340M-cmf) carries approved answers and methods for tables
+beside its weights. One call, one JSON object, the same on a phone and on a desktop:
+
+```c
+cortiq_memory(h, "{\"do\": \"info\"}");      // NULL + cortiq_last_error: this file has no memory
+cortiq_memory(h, "{\"do\": \"project\", \"name\": \"demo\"}");
+cortiq_chat(h, "In which school are there the most pupils?\n\n"
+               "id,classes,pupils_per_class\nNorth,24,22\nRiver,18,27", 256, cb, user);   // North, returns 0
+```
+
+A message that is exactly a card's question is answered from the card as soon as the file is loaded. Tables are answered
+after the host opened a project, when the message is a question, an empty line and the table (commas or tabs, the first
+row names the columns). Both come through the callback as one piece with nothing generated, so the call returns 0, and
+`cortiq_last_route` says what happened:
+
+| `target` | meaning | `table` |
+|---|---|---|
+| `portable_card` | a card's answer, word for word | absent |
+| `field_card` | a table's answer, computed by the engine | `answer`, `inferred_topic`, `calls[0].arguments` with `op` and `column` |
+| `field_blocked` | the question is not answered; the text says why | `reason`; `words` and `reading` for unknown words; `columns` when the question does not say what to count |
+
+Everything else is generated as before. A lesson takes three calls, and the person decides between the first two:
+
+```c
+// {"do":"preview","schema":{…},"question":"Which greenhouse has the most plants in total?","table":"id,beds,plants\n…"}
+//   → {"answer":"North","confirm":"argmax:mul:North", …}   show the answer, ask whether it is right
+// the same object with "do":"learn" and "confirm":"argmax:mul:North"   counts at once
+// {"do":"save"}   writes it into the open file; without it the lesson is gone after cortiq_free
+```
+
+`remember` and `forget` do the same for cards, `revoke` takes a method back. The comment in `cortiq.h` lists every
+request and the schema.
+
+- **Saving.** The weights are not moved, and a save that is cut short leaves the earlier memory. The file's checksum
+  changes. Windows does not let a mapped file shrink: pass `"path"` with a copy of the model there. A file that another
+  program has changed since the load is refused: load it again and repeat the edit.
+- **Cost** on an M4 CPU: about 70 ms for a question with its table, 0.2 s for a lesson and for a save. The first such
+  question opens a second pipeline on the same mapped weights.
+- **Integrity.** `cortiq_load` does not hash the weights. Check the downloaded file against the published SHA-256 once.
 
 ## Android (JNI)
 
@@ -152,7 +195,8 @@ Cortiq.free(h)
 Notes for phones:
 - keep the `.cmf` on storage — it is memory-mapped, RSS stays near the
   file size and load is instant;
-- q4_tiled is the best size/speed point for mobile;
+- q4_tiled is the best size/speed point for mobile; for Embryo-340M take the Q8 file (675 MB), its lower-bit builds lose
+  tasks;
 - the engine picks its cores from the kernel's capacity table: on real
   big.LITTLE it takes the big cluster, on clock-binned same-µarch parts
   (JLQ JR510: 8×A55 as 4×2.0 + 4×1.5 GHz) it takes ALL of them —

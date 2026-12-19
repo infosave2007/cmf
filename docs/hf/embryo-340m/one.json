@@ -1,0 +1,167 @@
+{
+  "cards": [
+    {
+      "text": "Embryo ONE · Cortiq\nAsk: Embryo memory / Embryo tools / Embryo checks. Run: cortiq selftest ONE.cmf. Replace ONE.cmf with your file name. Exact cards come from the file, not the decoder.",
+      "keys": [
+        "Embryo guide",
+        "Embryo ONE guide"
+      ]
+    },
+    {
+      "text": "Embryo ONE · Cortiq\nСпросите: «Память Эмбрио», «Инструменты Эмбрио», «Проверка Эмбрио». Проверка: cortiq selftest ONE.cmf (подставьте имя своего файла). Точные ответы карточек читает движок, а не генерирует модель.",
+      "keys": [
+        "Справка Эмбрио",
+        "Справка Embryo"
+      ]
+    },
+    {
+      "text": "Embryo ONE · Cortiq\n试试：Embryo 记忆、Embryo 工具、Embryo 测试。运行 cortiq selftest ONE.cmf，请替换文件名。精确匹配时，答案直接来自卡片，不由模型生成。",
+      "keys": [
+        "Embryo 指南",
+        "Embryo 帮助"
+      ]
+    },
+    {
+      "text": "Save a confirmed fact to a private NEW file: cortiq memory remember ONE.cmf --key 'Atlas backup' --answer 'Friday' --out personal.cmf\nReopen: cortiq run personal.cmf -p 'Atlas backup'. Repeat --key for aliases. No implicit writes; local cards are plaintext.",
+      "keys": [
+        "Embryo memory"
+      ]
+    },
+    {
+      "text": "Запись только в НОВЫЙ личный файл: cortiq memory remember ONE.cmf --key 'Бэкап Atlas' --answer 'Каждую пятницу' --out personal.cmf\nПроверка: cortiq run personal.cmf -p 'Бэкап Atlas'. Можно повторить --key для синонимов. Данные не шифруются.",
+      "keys": [
+        "Память Эмбрио",
+        "Память Embryo"
+      ]
+    },
+    {
+      "text": "将确认的信息写入新文件：cortiq memory remember ONE.cmf --key '备份日期' --answer '每周五' --out personal.cmf\n验证：cortiq run personal.cmf -p '备份日期'。重复 --key 可添加别名。卡片以明文保存。",
+      "keys": [
+        "Embryo 记忆"
+      ]
+    },
+    {
+      "text": "cortiq agent ONE.cmf -p '…' shows the model's tool trace. Only calc and table can compute locally. No shell. /weather London proposes a call, never fetches data. See client schemas: cortiq memory list ONE.cmf.",
+      "keys": [
+        "Embryo tools"
+      ]
+    },
+    {
+      "text": "cortiq agent ONE.cmf -p '…' показывает вызовы модели. Локально вычисляют только calc и table. Команды ОС не исполняются. /weather Москва — предложение вызова, без запроса к сети. Схемы: cortiq memory list ONE.cmf.",
+      "keys": [
+        "Инструменты Эмбрио",
+        "Инструменты Embryo"
+      ]
+    },
+    {
+      "text": "cortiq agent ONE.cmf -p '…' 显示模型的工具调用。仅 calc 和 table 在本地计算，不执行系统命令。/weather 上海 只提议调用，不联网。查看接口：cortiq memory list ONE.cmf。",
+      "keys": [
+        "Embryo 工具"
+      ]
+    },
+    {
+      "text": "cortiq selftest ONE.cmf checks tensors and cards, replays the two FCD heads on saved features and generates answers to three table tasks. Not a benchmark of new questions.",
+      "keys": [
+        "Embryo checks"
+      ]
+    },
+    {
+      "text": "cortiq selftest ONE.cmf проверяет тензоры, карточки, две головы FCD на сохранённых признаках и запускает модель на трёх задачах с таблицами. Это не оценка качества на новых вопросах.",
+      "keys": [
+        "Проверка Эмбрио",
+        "Проверка Embryo"
+      ]
+    },
+    {
+      "text": "cortiq selftest ONE.cmf 检查张量、卡片，在已保存的特征上运行两个 FCD 头，并实际生成三个表格问题的答案。这不是新问题的基准测试。",
+      "keys": [
+        "Embryo 测试"
+      ]
+    },
+    {
+      "text": "wc -l file.txt — count newline characters; the last unterminated line is not counted.",
+      "keys": [
+        "manual wc"
+      ]
+    },
+    {
+      "text": "df -h /data — show space on the file system containing /data. Read the Avail column, not Use%.",
+      "keys": [
+        "manual df"
+      ]
+    },
+    {
+      "text": "du -sk directory — estimate the disk space occupied by a directory, in KiB.",
+      "keys": [
+        "manual du"
+      ]
+    },
+    {
+      "text": "ls -l directory — list entries with permissions, owner and size; dotfiles are omitted by default.",
+      "keys": [
+        "manual ls"
+      ]
+    },
+    {
+      "text": "head -n 10 file.txt — show the first ten lines.",
+      "keys": [
+        "manual head"
+      ]
+    },
+    {
+      "text": "tail -n 20 file.txt — show the last twenty lines.",
+      "keys": [
+        "manual tail"
+      ]
+    },
+    {
+      "text": "sort -n file.txt — sort lines by leading number, without modifying the input file.",
+      "keys": [
+        "manual sort"
+      ]
+    },
+    {
+      "text": "uniq -c file.txt — count consecutive identical lines. Sort first for a global frequency count.",
+      "keys": [
+        "manual uniq"
+      ]
+    },
+    {
+      "text": "pwd — show the current working directory.",
+      "keys": [
+        "manual pwd"
+      ]
+    },
+    {
+      "text": "date -u — display the current date and time in UTC.",
+      "keys": [
+        "manual date"
+      ]
+    }
+  ],
+  "system": "You are the command core of an agent. Work from reference cards, not from memory: if the card for a command is not in the conversation, fetch it with lookup. Run commands with terminal. If no card can do the task, answer NONE.\n\nYou have access to the following tools. To call a tool, reply with a JSON object inside <tool_call></tool_call> tags: {\"name\": <tool name>, \"arguments\": <arguments object>}.\n<tools>\n{\"name\": \"lookup\", \"description\": \"Fetch reference cards from the local reference store. The query is a command name or a few words about what is needed.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"required\": [\"query\"]}}\n{\"name\": \"terminal\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}}, \"required\": [\"command\"]}}\n{\"name\": \"calc\", \"description\": \"Exact arithmetic on integers and decimals: + - * / % ^ and parentheses, sum(), min(), max(), mean(), abs(), round(). Returns the exact result.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expression\": {\"type\": \"string\"}}, \"required\": [\"expression\"]}}\n{\"name\": \"table\", \"description\": \"Computes over the last command output read as a table: one row a line, columns split by spaces, a header line names the columns, a row's name is its last column, a total line is left out. op: count, sum, min, max, mean, get (one cell), argmax or argmin (the name of the row), diff (the first of two rows minus the second).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"op\": {\"type\": \"string\", \"enum\": [\"count\", \"sum\", \"min\", \"max\", \"mean\", \"get\", \"argmax\", \"argmin\", \"diff\"]}, \"column\": {\"description\": \"the column: its header name or its number from 1\"}, \"rows\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"description\": \"only the rows with these names\"}, \"where\": {\"type\": \"object\", \"properties\": {\"column\": {}, \"op\": {\"type\": \"string\", \"enum\": [\"=\", \"!=\", \">\", \"<\", \">=\", \"<=\", \"contains\"]}, \"value\": {}}, \"description\": \"only the rows whose cell passes the test\"}}, \"required\": [\"op\"]}}\n</tools>",
+  "tools": [
+    {
+      "name": "weather",
+      "argument": "city",
+      "description": "Ask the host for the current weather in one city. No implementation in the model."
+    }
+  ],
+  "checks": [
+    {
+      "task": "Output of `wc -l *.log`:\n  542 db.log\n  391 debug.log\n  272 mail.log\n  220 boot.log\n 1425 total\n\nQuestion: How many lines do boot.log and debug.log have together?\nAnswer with a number.",
+      "tool": "table",
+      "expected": "611"
+    },
+    {
+      "task": "Output of `ls -l /var/log/app`:\n-rw-r--r-- 1 user user  8345 Jan 15 10:00 error.log\n-rw-r--r-- 1 user user   602 Jan 15 10:00 debug.log\n-rw-r--r-- 1 user user  7369 Jan 15 10:00 cron.log\n-rw-r--r-- 1 user user  4072 Jan 15 10:00 mail.log\n-rw-r--r-- 1 user user  7243 Jan 15 10:00 db.log\n-rw-r--r-- 1 user user  2719 Jan 15 10:00 boot.log\n\nQuestion: How many of these files are larger than 2692 bytes?\nAnswer with a number.",
+      "tool": "table",
+      "expected": "5"
+    },
+    {
+      "task": "Output of `wc -l *.log`:\n  542 db.log\n  391 debug.log\n  272 mail.log\n  220 boot.log\n 1425 total\n\nQuestion: Which file has the most lines?\nAnswer with the file name.",
+      "tool": "table",
+      "expected": "db.log"
+    }
+  ]
+}
