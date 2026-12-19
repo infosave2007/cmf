@@ -330,6 +330,8 @@ pub(super) struct HFuncs {
     moe_gather: cs::CUfunction,
     moe_gcombine: cs::CUfunction,
     norm_add: cs::CUfunction,
+    /// `hy_norm_add` with a row's columns over several blocks.
+    norm_add2: cs::CUfunction,
     scale: cs::CUfunction,
     sconv: cs::CUfunction,
     head_gate: cs::CUfunction,
@@ -512,6 +514,7 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
         rows_gather: func(module, "hy_rows_gather")?,
         moe_combine_c: func(module, "hy_moe_combine_c")?,
         norm_add: func(module, "hy_norm_add")?,
+        norm_add2: func(module, "hy_norm_add2")?,
         scale: func(module, "hy_scale")?,
         sconv: func(module, "hy_sconv")?,
         head_gate: func(module, "hy_head_gate")?,
@@ -1545,9 +1548,10 @@ fn route_mirror_bytes(layers: &[GraphLayer], rows: usize) -> usize {
 /// Whether the sliding layers of a model's plan keep only their window of K/V
 /// rows on the card (`AttnL::win_mirror`): measured for Aion's 21 window
 /// layers, and for Flint's 35 (window 513), whose whole history took 71 % of
-/// the K/V for rows no query reads.
+/// the K/V for rows no query reads. Muse Glimmer's 39 (window 2048) beside 13
+/// full ones.
 fn win_mirror_arch(model: &CmfModel) -> bool {
-    matches!(model.header.arch.arch_name.as_str(), "aion_instruct" | "flint")
+    matches!(model.header.arch.arch_name.as_str(), "aion_instruct" | "flint" | "muse_glimmer")
 }
 
 /// The K/V mirrors of a plain stack (full attention layers without a block
@@ -2297,6 +2301,16 @@ static REPACK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static UPLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HMAT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SETS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the launches tuned for a window of a few rows run for `model`:
+/// the switch `env` (`0|1`), by default Muse Glimmer, where they were measured.
+fn few_rows(model: &CmfModel, env: &str) -> bool {
+    match std::env::var(env).as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => model.arch().arch_name == "muse_glimmer",
+    }
+}
 
 /// A graph weight resolved for this arm: q4tp repacked for the tensor-core
 /// kernels (cached here, apart from the dense arm's layout), f32 as the
@@ -4656,6 +4670,8 @@ struct MoeBufs {
 
 /// A hybrid stack resolved for the card.
 pub(super) struct HPlan {
+    /// The sandwich norms of a few rows by `hy_norm_add2` (`few_rows`).
+    norm_spread: bool,
     /// Unique among the plans of the process (graph keys hold it).
     id: u64,
     /// The call records of the attention layers (8 words each).
@@ -6607,7 +6623,11 @@ fn build(
                 model.tensors.get(gw.idx).map(|e| e.dtype),
                 Some(cortiq_core::TensorDtype::Q1 | cortiq_core::TensorDtype::Q1T | cortiq_core::TensorDtype::Q2TiledP | cortiq_core::TensorDtype::Q4Tiled)
             );
-            let head = if gw.kind == 6 || head_q1 {
+            // a q8_2f head: the dense arm's matvec reads all of it once a row,
+            // the tiles once for a verify's rows (and the drafter's head is the
+            // same tiles: one copy on the card, not two)
+            let q8 = matches!(model.tensors.get(gw.idx).map(|e| e.dtype), Some(cortiq_core::TensorDtype::Q8_2f | cortiq_core::TensorDtype::Q8Row));
+            let head = if gw.kind == 6 || head_q1 || (q8 && few_rows(model, "CMF_HYB_HEAD_TC")) {
                 let m = hmat(c, st, model, gw, rows_of(model, gw).ok_or("an f32 head")?, hidden)?;
                 if rows == 0 || rows > m.rows {
                     return Err(format!("head of {rows} rows over a {}-row matrix", m.rows));
@@ -6774,6 +6794,7 @@ fn build(
         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
     let has_vres = out.iter().any(|l| matches!(&l.mix, Mix::Attn(a) if a.vres.is_some()));
     Ok(HPlan {
+        norm_spread: few_rows(model, "CMF_HYB_NORM_SPREAD"),
         id: PLAN_ID.fetch_add(1, Ordering::Relaxed),
         ci: Buf::new(n_attn.max(1) * 8 * 4)?,
         fold_cnt,
@@ -8570,6 +8591,9 @@ unsafe fn mhc_in(c: &Ctx, fx: &HFuncs, hidden: usize, m: &MhcL, mp: &MhcPlan, ro
 unsafe fn sandwich_add(c: &Ctx, fx: &HFuncs, plan: &HPlan, w: Option<&Buf>, n: usize) -> Res<()> {
     let Some(w) = w else { return Ok(()) };
     let (hi, gi) = (plan.hidden as i32, plan.gemma as i32);
+    if plan.norm_spread {
+        return unsafe { c.launch(fx.norm_add2, (plan.hidden.div_ceil(1024) as u32, n as u32), 256, 0, kargs!(plan.h.ptr, plan.yo.ptr, w.ptr, hi, plan.eps, gi)) };
+    }
     unsafe { c.launch(fx.norm_add, (n as u32, 1), 256, 0, kargs!(plan.h.ptr, plan.yo.ptr, w.ptr, hi, plan.eps, gi)) }
 }
 

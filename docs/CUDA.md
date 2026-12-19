@@ -94,7 +94,8 @@ an MTP block; Qwen3.8-27B) run on a second arm of the backend with drafts and th
 see [Hybrids](#hybrids-the-qwen35-family). The Fast Code stack (`qwen4_exp`) has its own path
 (`gpu_cuda/qwen4.rs`), and so does DeepSeek-V4.1-Flash (`gpu_cuda/hyb/dsv41.rs`, see
 [DeepSeek-V4.1-Flash](#deepseek-v41-flash-on-a-card-smaller-than-the-file)). Nemotron Labs Dory (`dory`, a looped nGPT) runs on the hybrid arm's kernels, its
-turbo files included, see [Dory](#dory-the-looped-ngpt). Anything else (other MoE stacks, sandwich norms, output gates other than these) is
+turbo files included, see [Dory](#dory-the-looped-ngpt). Muse Glimmer 1.5 30B (`muse_glimmer`: sandwich norms, an
+output gate, three sliding layers to a full one) runs there too, its DFlash-2 drafter beside the file. Anything else (other MoE stacks, sandwich norms, output gates other than these) is
 declined before any state changes, and the model runs on the CPU path; `CMF_CUDA_DEBUG=1` prints the
 reason.
 
@@ -1123,7 +1124,11 @@ across every run):
 | `CMF_HYB_ATT_ROWS=N` | a prompt chunk's rows per attention GEMM pass, 128 by default |
 | `CMF_HYB_KT=N` | kernel times of the hybrid's N-th token |
 | `CMF_KV_REUSE=0` | every chat turn read from the start |
-| `CMF_DFLASH=1` | the DFlash sidecar beside the file drafts the rounds it wins (`CMF_DFLASH_PICK=dflash\|mtp` pins one) |
+| `CMF_DFLASH=1` | the DFlash sidecar beside the file drafts the rounds it wins (`CMF_DFLASH_PICK=dflash\|mtp` pins one). Muse Glimmer takes it unasked when the card holds both files; `CMF_DFLASH=0` leaves it out |
+| `CMF_DFLASH_KEEP=P` | Muse Glimmer: a draft gets a verify row while the chance that it holds with all before it is at least `P` (0.25 on CUDA, 0.4 on Vulkan; 0 verifies the whole block) |
+| `CMF_HYB_HEAD_TC=0\|1` | a `q8_2f` output head on the tensor cores: read once for all rows of a verify, and one copy on the card with the DFlash drafter instead of two (on for Muse Glimmer) |
+| `CMF_HYB_NORM_SPREAD=0\|1` | a decode row's sandwich norm over several blocks (on for Muse Glimmer) |
+| `CMF_BATCH_Q2=0\|1` | Vulkan: two-bit matrices of a prompt on the matrix units, of a verify read once for four rows (on for Muse Glimmer) |
 | `CMF_CUDA_DEBUG=1` | why a graph declined, and a decode / prompt summary at exit |
 | `CMF_DORY_CUDA=0` | Dory on the CPU under `CMF_GPU=cuda` |
 | `CMF_DORY_BIG=0` | a Dory prompt by the tensor-core matvec, 16 rows at a time |

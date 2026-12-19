@@ -1284,6 +1284,7 @@ fn s5_quant(run: &Run) -> Result<()> {
                 channel_scale_qkv: false,
                 channel_refit: false,
                 refine_q4tp: false,
+                also_q2tp: None,
             };
             crate::gptq::run_quantize_gptq_tiled(&opts)?;
         }

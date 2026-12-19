@@ -326,21 +326,21 @@ impl Dev {
                     let off = ((at + done) * row * 4) as u64;
                     cu::memcpy_dtod_async(l.ctx_k.ptr + off, self.kc.ptr, m * row * 4, c.stream).map_err(derr)?;
                     cu::memcpy_dtod_async(l.ctx_v.ptr + off, self.vc.ptr, m * row * 4, c.stream).map_err(derr)?;
-                    let st_k = self.kvall.ptr + (((li * 2) * SETTLE_MAX + done) * row * 4) as u64;
-                    let st_v = self.kvall.ptr + (((li * 2 + 1) * SETTLE_MAX + done) * row * 4) as u64;
+                    let st_k = self.kvall.ptr + (((li * 2) * n + done) * row * 4) as u64;
+                    let st_v = self.kvall.ptr + (((li * 2 + 1) * n + done) * row * 4) as u64;
                     cu::memcpy_dtod_async(st_k, self.kc.ptr, m * row * 4, c.stream).map_err(derr)?;
                     cu::memcpy_dtod_async(st_v, self.vc.ptr, m * row * 4, c.stream).map_err(derr)?;
                     done += m;
                 }
             }
         }
-        // every layer's keys and values back at once
-        let mut all = vec![0f32; self.layers.len() * 2 * SETTLE_MAX * row];
+        // every layer's keys and values back at once, the call's rows and no more
+        let mut all = vec![0f32; self.layers.len() * 2 * n * row];
         unsafe { cu::memcpy_dtoh_async(all.as_mut_slice(), self.kvall.ptr, c.stream).map_err(derr)? };
         c.sync()?;
         for (li, (k, v)) in out.iter_mut().enumerate() {
-            k.copy_from_slice(&all[(li * 2) * SETTLE_MAX * row..][..n * row]);
-            v.copy_from_slice(&all[(li * 2 + 1) * SETTLE_MAX * row..][..n * row]);
+            k.copy_from_slice(&all[(li * 2) * n * row..][..n * row]);
+            v.copy_from_slice(&all[(li * 2 + 1) * n * row..][..n * row]);
         }
         if debug() {
             eprintln!("dflash settle: {n} rows at {at} in {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);

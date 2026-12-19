@@ -49,6 +49,7 @@ mod ltxcmd;
 mod ltxpack;
 mod mimo_towers;
 mod minimax_m3;
+mod muse_glimmer;
 mod moedefrag;
 mod music;
 mod mossimagepack;
@@ -1698,6 +1699,10 @@ enum Commands {
         /// the fold: Qwen3.8-27B's 64 layers take ~50 GB, one pass
         #[arg(long, default_value = "0")]
         calib_chunk_layers: usize,
+        /// q4tp: also write the q2tp file of the same calibration, as
+        /// q2tp=PATH. It differs in gate/up only, so it costs their sweep
+        #[arg(long, value_name = "q2tp=PATH")]
+        also_output: Option<String>,
         /// q2tp: how group scales are placed — `placed` (default: ladder at
         /// the H-weighted MSE-optimal scales, full 31-rung search) or
         /// `cortiq` (the q4tp rule on the 4-level grid: converter ladder,
@@ -6034,6 +6039,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             act_order,
             hessians,
             calib_chunk_layers,
+            also_output,
             q2tp_rule,
             q2tp_rule_tensor,
             q2tp_debias,
@@ -6064,6 +6070,11 @@ async fn cortiq_main() -> anyhow::Result<()> {
                         "--q2tp-rule / --q2tp-rule-tensor / --q2tp-debias apply to --codec q2tp"
                     );
                     convert::set_tensor_quant_overrides(&tensor_quant)?;
+                    let also_q2tp = match also_output.as_deref().map(|s| s.split_once('=')) {
+                        None => None,
+                        Some(Some((q, path))) if q.eq_ignore_ascii_case("q2tp") && !path.is_empty() => Some(path.to_string()),
+                        Some(_) => anyhow::bail!("--also-output: expected q2tp=PATH"),
+                    };
                     let threads = threads.unwrap_or_else(|| {
                         std::thread::available_parallelism()
                             .map(|n| n.get())
@@ -6098,6 +6109,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                         channel_scale_qkv,
                         channel_refit,
                         refine_q4tp,
+                        also_q2tp: also_q2tp.as_deref(),
                     };
                     gptq::run_quantize_gptq_tiled(&opts)?;
                     println!("✓ wrote {output}");
@@ -6111,6 +6123,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                             && !q2tp_flags
                             && !tiled_flags
                             && !q4tp_debias
+                            && also_output.is_none()
                             && calib_chunk_layers == 0,
                         "--calib-model / --tensor-quant / --calib-chunk-layers / --q2tp-* / --q4tp-debias apply to --codec q4tp|q2tp"
                     );

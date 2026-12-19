@@ -2283,8 +2283,18 @@ impl Pipeline {
         // Flint serializes the no-RoPE schedule explicitly.  Do not infer it
         // from a layer class: a later variant may combine a full window with
         // RoPE, and changing it changes every attention score.
-        if arch.arch_name == "flint" || arch.arch_name == "ricursive" {
+        if matches!(arch.arch_name.as_str(), "flint" | "ricursive" | "muse_glimmer") {
             pipeline.no_rope_layers = arch.no_rope_layers.clone();
+        }
+        // Muse Glimmer's table holds RMS-normalized rows; what each was divided
+        // by rides beside it for the DFlash block, which reads the raw rows.
+        let row_rms = "model.embed_tokens.row_rms";
+        if model.tensor(row_rms).is_some() {
+            let r = load_f32(model, row_rms, ov).map_err(err)?;
+            if r.len() != pipeline.weights.embed_tokens.rows() {
+                return Err(CmfError::Parse(format!("{row_rms}: {} values for {} rows", r.len(), pipeline.weights.embed_tokens.rows())));
+            }
+            pipeline.embed_row_rms = Some(r);
         }
         // Ripple's value residual, by tensor presence: one scalar a layer,
         // `model.layers.N.self_attn.value_res_lambda`; V reads
@@ -2823,7 +2833,12 @@ impl Pipeline {
         fold_yarn_scale_into_qk_norms(&mut pipeline, arch.arch_name == "aion_instruct");
         // A DFlash block drafter beside the file drafts the rounds when asked to.
         // A Qwen4 stack takes its sidecar into its own device (`qwen4_exp::flash_parts`).
-        if std::env::var("CMF_DFLASH").as_deref() == Ok("1") && pipeline.qwen4_exp.is_none() {
+        // Muse Glimmer takes it unasked when the card holds both files (`CMF_DFLASH=0` leaves it out).
+        let flash = match std::env::var("CMF_DFLASH").as_deref() {
+            Ok(v) => v == "1",
+            Err(_) => arch.arch_name == "muse_glimmer" && crate::dflash::fits_beside(model),
+        };
+        if flash && pipeline.qwen4_exp.is_none() {
             match crate::dflash::Drafter::for_target(model) {
                 Some(Ok(d)) => {
                     tracing::info!("DFlash drafter: {} layers on the trunk's layers {:?}, blocks of {}", d.g.layers, d.g.taps, d.g.block);
@@ -2831,6 +2846,11 @@ impl Pipeline {
                     let _ = d.dev_ready();
                     pipeline.dflash = Some(Box::new(d));
                     pipeline.dflash_solo = pipeline.mtp.is_none();
+                    // `CMF_DFLASH_KEEP=P`: the chance from which a draft gets a verify row (0: every draft of the block).
+                    let keep = std::env::var("CMF_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok());
+                    // A row more costs a verify 2-3 ms of 69 on an L4 through CUDA, 10 of 89 through Vulkan.
+                    let worth = if crate::gpu::cuda_active() { 0.25 } else { 0.4 };
+                    pipeline.solo_keep = keep.or((arch.arch_name == "muse_glimmer").then_some(worth));
                 }
                 Some(Err(e)) => tracing::warn!("DFlash sidecar ignored: {e}"),
                 None => tracing::warn!("CMF_DFLASH=1, and {} is not there", crate::dflash::sidecar_path(&model.path).display()),
@@ -2850,14 +2870,17 @@ impl Pipeline {
         // = position). CMF_SWA_TRIM=0 turns it off for an A/B.
         // Aion-2.3B (21 of 28 layers, window 2048): at 16 384 tokens the host
         // held 3.77 GB of rows on a MacBook Air, 2.9 GB of them past any window.
-        pipeline.swa_trim = (matches!(arch.arch_name.as_str(), "spark2_5" | "lfm3" | "aion_instruct")
+        // Muse Glimmer (39 of 52 layers, window 2048) the same, without its drafter.
+        pipeline.swa_trim = (matches!(arch.arch_name.as_str(), "spark2_5" | "lfm3" | "aion_instruct" | "muse_glimmer")
             && pipeline.swa.is_some()
+            && pipeline.dflash.is_none()
             && pipeline.mtp.is_none()
             && pipeline.mimo_mtp.is_none()
             && pipeline.dsv4_mtp.is_empty()
             && std::env::var_os("CMF_ATTN_DUMP").is_none()
             && std::env::var("CMF_SWA_TRIM").as_deref() != Ok("0"))
             .then_some((64, 64));
+        pipeline.sandwich_batch = arch.arch_name == "muse_glimmer";
         // Aion on the wgpu graphs: its 7 full layers on the uniform arms.
         pipeline.uniform_full_layers = arch.arch_name == "aion_instruct"
             && std::env::var("CMF_MIXED_GEOM").as_deref() != Ok("0");

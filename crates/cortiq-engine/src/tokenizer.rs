@@ -65,8 +65,58 @@ struct InkMarks {
     tool: u32,
 }
 
+/// Muse Glimmer's turn markers. A turn is a run of messages
+/// `<|start|>assistant to=RECIPIENT<|message|>…`, each closed by `<|eom|>`, the
+/// last by `<|eot|>`: `self` is the thinking, `user` the answer, `commentary`
+/// text shown on the way, anything else the tool being called.
+#[derive(Clone, Copy)]
+struct MuseMarks {
+    start: u32,
+    message: u32,
+    eom: u32,
+    eot: u32,
+}
+
+/// Where in a Muse Glimmer turn a decode stands.
+#[derive(Clone, Default, PartialEq, Debug)]
+enum MusePart {
+    /// Outside a message: tokens are text as they are.
+    #[default]
+    None,
+    /// Between `<|start|>` and `<|message|>`: the header read so far.
+    Header(String),
+    Think,
+    Text,
+    Tool,
+}
+
+impl MusePart {
+    /// The part a header opens, and what its opening is spelled as.
+    fn open(header: &str) -> (Self, &'static str) {
+        match header.split_once("to=").map(|(_, r)| r.split_whitespace().next().unwrap_or("")) {
+            Some("self") => (Self::Think, "<think>"),
+            None | Some("" | "user" | "commentary") => (Self::Text, ""),
+            Some(_) => (Self::Tool, "<tool_call>"),
+        }
+    }
+
+    /// What its end is spelled as; `turn` when the turn ends with it.
+    fn close(&self, turn: bool) -> &'static str {
+        match self {
+            Self::Think => "</think>\n\n",
+            Self::Tool => "</tool_call>",
+            Self::Text if !turn => "\n\n",
+            _ => "",
+        }
+    }
+}
+
 /// A loaded BPE tokenizer.
 pub struct Tokenizer {
+    /// Muse Glimmer's turn markers, when the vocabulary has them (`muse_marks`).
+    muse: OnceLock<Option<MuseMarks>>,
+    /// The streamed decode's place in a Muse Glimmer turn (`begin_reply`).
+    muse_part: std::sync::Mutex<MusePart>,
     /// Inkling 2's turn markers, when the vocabulary has them (`ink_marks`).
     ink: OnceLock<Option<InkMarks>>,
     /// `decode_token`'s place in an Inkling turn (0 none, 1 thinking, 2 text,
@@ -716,6 +766,8 @@ impl Tokenizer {
         );
 
         Ok(Self {
+            muse: OnceLock::new(),
+            muse_part: Default::default(),
             ink: OnceLock::new(),
             ink_state: std::sync::atomic::AtomicU8::new(0),
             vocab,
@@ -761,6 +813,8 @@ impl Tokenizer {
         }
         let (byte_to_char, char_to_byte) = bytes_to_unicode();
         Self {
+            muse: OnceLock::new(),
+            muse_part: Default::default(),
             ink: OnceLock::new(),
             ink_state: std::sync::atomic::AtomicU8::new(0),
             vocab,
@@ -899,6 +953,8 @@ impl Tokenizer {
             chat_template: None,
             extra_eos: HashSet::new(),
             add_bos: false,
+            muse: OnceLock::new(),
+            muse_part: Default::default(),
         })
     }
 
@@ -1321,6 +1377,81 @@ impl Tokenizer {
         })
     }
 
+    /// Muse Glimmer's markers, when this vocabulary has them.
+    fn muse_marks(&self) -> Option<MuseMarks> {
+        *self.muse.get_or_init(|| {
+            let id = |t: &str| self.vocab.get(t).copied().or_else(|| self.added.iter().find(|(s, _)| s == t).map(|&(_, i)| i));
+            Some(MuseMarks { eom: id("<|eom|>")?, eot: id("<|eot|>")?, start: id("<|start|>")?, message: id("<|message|>")? })
+        })
+    }
+
+    /// Tells the streamed decode what the reply follows: a Muse Glimmer prompt
+    /// ends in an open header (`<|start|>assistant`), so the reply's first
+    /// tokens are the rest of it, not text. Any other prompt starts clean.
+    pub fn begin_reply(&self, prompt: &[u32]) {
+        let Some(m) = self.muse_marks() else { return };
+        let open = prompt.iter().rposition(|&i| [m.start, m.message, m.eom, m.eot].contains(&i)).filter(|&p| prompt[p] == m.start);
+        *self.muse_part.lock().unwrap() = match open {
+            Some(p) => MusePart::Header(self.decode_plain(&prompt[p + 1..])),
+            None => MusePart::None,
+        };
+    }
+
+    /// One token of a Muse Glimmer turn: `Some` of a marker's spelling, or of
+    /// nothing for a header's token; `None` for a token that is text.
+    fn muse_token(&self, id: u32) -> Option<String> {
+        let m = self.muse_marks()?;
+        let mut part = self.muse_part.lock().unwrap();
+        self.muse_step(m, &mut part, id)
+    }
+
+    fn muse_step(&self, m: MuseMarks, part: &mut MusePart, id: u32) -> Option<String> {
+        if id == m.start {
+            *part = MusePart::Header(String::new());
+            return Some(String::new());
+        }
+        if id == m.message {
+            let (next, open) = match &*part {
+                MusePart::Header(h) => MusePart::open(h),
+                _ => (MusePart::Text, ""),
+            };
+            *part = next;
+            return Some(open.into());
+        }
+        if id == m.eom || id == m.eot {
+            return Some(std::mem::take(part).close(id == m.eot).into());
+        }
+        if let MusePart::Header(h) = part {
+            h.push_str(&self.decode_plain_token(id));
+            return Some(String::new());
+        }
+        None
+    }
+
+    /// A Muse Glimmer turn in the `<think>` / `<tool_call>` spelling the rest of
+    /// the engine reads. `ids` may start inside a header, as a reply does.
+    fn muse_decode(&self, m: MuseMarks, ids: &[u32]) -> String {
+        let first = ids.iter().find(|&&i| i == m.start || i == m.message);
+        let mut part = if first == Some(&m.message) { MusePart::Header(String::new()) } else { MusePart::None };
+        let (mut out, mut run) = (String::new(), Vec::new());
+        for &id in ids {
+            match self.muse_step(m, &mut part, id) {
+                None => run.push(id),
+                Some(mark) => {
+                    if !run.is_empty() {
+                        out.push_str(&self.decode_plain(&run));
+                        run.clear();
+                    }
+                    out.push_str(&mark);
+                }
+            }
+        }
+        if !run.is_empty() {
+            out.push_str(&self.decode_plain(&run));
+        }
+        out
+    }
+
     /// An Inkling turn in the `<think>` / `<tool_call>` spelling the rest of
     /// the engine reads: a thinking part becomes `<think>…</think>`, a tool
     /// call `<tool_call>{"name", "arguments"}</tool_call>`, a text part its
@@ -1385,6 +1516,9 @@ impl Tokenizer {
             && ids.iter().any(|&i| i == m.model || i == m.think || i == m.text || i == m.end || i == m.tool)
         {
             return self.ink_decode(m, ids);
+        }
+        if let Some(m) = self.muse_marks().filter(|m| ids.contains(&m.message)) {
+            return self.muse_decode(m, ids);
         }
         self.decode_plain(ids)
     }
@@ -1488,9 +1622,13 @@ impl Tokenizer {
     }
 
     pub fn decode_token(&self, id: u32) -> String {
-        if let Some(t) = self.ink_token(id) {
+        if let Some(t) = self.ink_token(id).or_else(|| self.muse_token(id)) {
             return t;
         }
+        self.decode_plain_token(id)
+    }
+
+    fn decode_plain_token(&self, id: u32) -> String {
         if self.special_ids.contains(&id) {
             return String::new();
         }
@@ -1533,7 +1671,7 @@ impl Tokenizer {
     /// The incomplete tail waits in `pending` (one per stream) and comes out
     /// with the token that completes it; invalid bytes still decode lossily.
     pub fn decode_token_stream(&self, id: u32, pending: &mut Vec<u8>) -> String {
-        if let Some(t) = self.ink_token(id) {
+        if let Some(t) = self.ink_token(id).or_else(|| self.muse_token(id)) {
             return t;
         }
         if self.special_ids.contains(&id) {
@@ -3117,6 +3255,80 @@ mod ink_tests {
         ]);
         assert_eq!(chat_ids[0], 1);
         assert!(chat_ids.contains(&7) && chat_ids.contains(&8) && chat_ids.contains(&3) && chat_ids.contains(&4));
+    }
+}
+
+#[cfg(test)]
+mod muse_turns {
+    use super::Tokenizer;
+
+    fn tok() -> Tokenizer {
+        // 0..: a, b, " to", "=self", "=user", "=f", "assistant", "=commentary"
+        Tokenizer::from_json(
+            r#"{"model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "\u0120to": 2, "=self": 3, "=user": 4, "=f": 5, "assistant": 6, "=commentary": 7}, "merges": []},
+               "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+               "added_tokens": [
+                 {"id": 8, "content": "<|start|>", "special": true},
+                 {"id": 9, "content": "<|message|>", "special": true},
+                 {"id": 10, "content": "<|eom|>", "special": true},
+                 {"id": 11, "content": "<|eot|>", "special": true}]}"#,
+        )
+        .unwrap()
+    }
+
+    /// The reply follows `<|start|>assistant`, so it opens inside a header.
+    #[test]
+    fn whole_and_streamed_agree() {
+        let t = tok();
+        let prompt = [8, 4, 9, 0, 11, 8, 6];
+        for (reply, want) in [
+            (&[2u32, 3, 9, 0, 10, 8, 6, 2, 4, 9, 1, 11][..], "<think>a</think>\n\nb"),
+            (&[2, 4, 9, 1, 0, 11], "ba"),
+            (&[2, 7, 9, 0, 10, 8, 6, 2, 5, 9, 1, 10, 8, 6, 2, 5, 9, 0, 11], "a\n\n<tool_call>b</tool_call><tool_call>a</tool_call>"),
+            // cut short inside the thinking
+            (&[2, 3, 9, 0, 1], "<think>ab"),
+        ] {
+            assert_eq!(t.decode(reply), want);
+            t.begin_reply(&prompt);
+            assert_eq!(reply.iter().map(|&i| t.decode_token(i)).collect::<String>(), want);
+            t.begin_reply(&prompt);
+            let mut pending = Vec::new();
+            assert_eq!(reply.iter().map(|&i| t.decode_token_stream(i, &mut pending)).collect::<String>(), want);
+        }
+        // a raw completion: " to" and "=self" are words of the text
+        t.begin_reply(&[0, 1]);
+        assert_eq!([2, 3].iter().map(|&i| t.decode_token(i)).collect::<String>(), " to=self");
+        assert_eq!(t.decode(&[0, 2, 3]), "a to=self");
+    }
+
+    /// The release's own template beside transformers' renders of it:
+    /// `CMF_MUSE_TEMPLATE` is a folder with `chat_template.jinja` and
+    /// `tpl_*.json` (`case` = messages, tools, reasoning_effort; `want` = the text).
+    #[test]
+    fn release_template_renders_like_transformers_when_available() {
+        let Ok(dir) = std::env::var("CMF_MUSE_TEMPLATE") else {
+            return;
+        };
+        let mut t = Tokenizer::byte_level();
+        t.chat_template = Some(std::fs::read_to_string(format!("{dir}/chat_template.jinja")).unwrap());
+        let tpl = t.chat_template.clone().unwrap();
+        let mut seen = 0;
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("tpl_") || !name.ends_with(".json") {
+                continue;
+            }
+            let j: serde_json::Value = serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+            let c = &j["case"];
+            let got = t
+                .render_template_json(&tpl, c["messages"].as_array().unwrap(), c["tools"].as_array().map(Vec::as_slice), None, c["reasoning_effort"].as_str())
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            // this tokenizer has no BOS text to hand the template
+            let want = j["want"].as_str().unwrap();
+            assert_eq!(got, want.strip_prefix("<|begin_of_text|>").unwrap_or(want), "{name}");
+            seen += 1;
+        }
+        assert!(seen > 0, "no tpl_*.json in {dir}");
     }
 }
 

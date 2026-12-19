@@ -957,6 +957,11 @@ pub(crate) struct GptqTiledOpts<'a> {
     /// Capture this many layers per calibration pass (0 = all at once):
     /// bounds the Hessian RAM at the price of one forward per pass.
     pub chunk_layers: usize,
+    /// `--also-output q2tp=PATH` of a q4tp run: the q2tp file from the same
+    /// calibration. Its gate/up are swept in q2tp on the Hessians of this run
+    /// (placed ladder, debias as `q2tp_debias` says); every other tensor is the
+    /// q4tp file's.
+    pub also_q2tp: Option<&'a str>,
     /// `--channel-scale ALPHA` (0 = off): fold a per-input-channel scale
     /// `t_j = σ_j^α / rms_j^(1−α)` (σ_j the column RMS of the stacked
     /// weights, rms_j the calibration RMS of the input) into the gate/up
@@ -1005,12 +1010,18 @@ struct CalibRun {
     /// The runtime with its capture hook, unless the trainer forward runs it
     /// (then built only if the trainer's pass cannot run).
     pipe: Option<cortiq_engine::Pipeline>,
+    /// The runtime's file: its weights leave the card between passes.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    model: Option<std::sync::Arc<cortiq_core::format::CmfModel>>,
     cal_path: String,
     #[cfg(feature = "gpu")]
     trainer: Option<TrainerCalib>,
     windows: Vec<Vec<u32>>,
     /// (file, share, tokens actually read) per source, for the provenance.
     used: Vec<(String, f64, usize)>,
+    /// Layer-chunked runs: the layer the last pass stopped before, and every
+    /// window's hidden states entering it, where the next pass goes on.
+    kept: Option<(usize, Vec<Vec<f32>>)>,
 }
 
 /// GPTQ calibration on the trainer's forward of the f16 input: every
@@ -1145,11 +1156,12 @@ impl CalibRun {
         #[cfg(not(feature = "gpu"))]
         let on_trainer = false;
         let cal_path = o.calib_model.unwrap_or(o.input).to_string();
-        let pipe = if on_trainer {
+        let (pipe, model) = if on_trainer {
             eprintln!("calibration forward: the trainer on {} (f16 on the card, one forward a window)", o.input);
-            None
+            (None, None)
         } else {
-            Some(Self::runtime(&cal_path)?)
+            let (p, m) = Self::runtime(&cal_path)?;
+            (Some(p), Some(m))
         };
         let window = o.window.max(2);
         let budgets = split_calib_budget(&o.calib, o.tokens.max(2));
@@ -1181,29 +1193,35 @@ impl CalibRun {
         );
         Ok(Self {
             pipe,
+            model,
             cal_path,
             #[cfg(feature = "gpu")]
             trainer,
             windows,
             used,
+            kept: None,
         })
     }
 
-    fn runtime(cal_path: &str) -> anyhow::Result<cortiq_engine::Pipeline> {
+    fn runtime(cal_path: &str) -> anyhow::Result<(cortiq_engine::Pipeline, std::sync::Arc<cortiq_core::format::CmfModel>)> {
         use cortiq_core::format::CmfModel;
         use cortiq_engine::{Pipeline, SamplerConfig};
         eprintln!("calibration model {cal_path} …");
         let cmodel = std::sync::Arc::new(CmfModel::open_sharded(cal_path)?);
         let mut pipe = Pipeline::from_model(&cmodel, SamplerConfig::default()).map_err(|e| anyhow::anyhow!("{e}"))?;
         pipe.set_confidence(false);
-        Ok(pipe)
+        Ok((pipe, cmodel))
     }
 
     /// One forward over every window, layers `0..upto` only, with only
-    /// `names` captured.
+    /// `names` captured. They all sit at layer `lo` or above: where the model
+    /// allows it, a pass goes on from the states the one before left, and every
+    /// layer runs once a calibration (`CMF_GPTQ_STREAM=0`: every pass starts at
+    /// the embeddings).
     fn capture(
         &mut self,
         names: std::collections::HashSet<String>,
+        lo: usize,
         upto: usize,
         lazy: bool,
         t0: std::time::Instant,
@@ -1221,7 +1239,8 @@ impl CalibRun {
             }
         }
         if self.pipe.is_none() {
-            self.pipe = Some(Self::runtime(&self.cal_path)?);
+            let (p, m) = Self::runtime(&self.cal_path)?;
+            (self.pipe, self.model) = (Some(p), Some(m));
         }
         let pipe = self.pipe.as_mut().unwrap();
         let upto = calib_upto_visit(pipe, upto);
@@ -1236,8 +1255,27 @@ impl CalibRun {
             .unwrap_or(512);
         let n_win = self.windows.len();
         let t_pass = std::time::Instant::now();
+        let n_pos: usize = self.windows.iter().map(Vec::len).sum();
+        // The states of a pass against an eighth of the machine's RAM.
+        let stream = (lo > 0 || upto < pipe.num_layers)
+            && pipe.layers_stream()
+            && std::env::var("CMF_GPTQ_STREAM").as_deref() != Ok("0")
+            && cortiq_engine::fcd::physical_total_bytes().is_none_or(|t| n_pos as u64 * pipe.hidden_size as u64 * 4 <= t as u64 / 8);
+        let (from, mut states) = match self.kept.take().filter(|_| stream) {
+            Some((at, s)) if at <= lo => (at, s),
+            _ => (0, Vec::new()),
+        };
         for (k, win) in self.windows.iter().enumerate() {
-            if let Err(e) = pipe.calib_forward(win, upto, chunk) {
+            let pass = if stream {
+                let input = states.get(k).map(Vec::as_slice);
+                pipe.calib_forward_from(win, input, from, upto, chunk).map(|h| match states.get_mut(k) {
+                    Some(s) => *s = h,
+                    None => states.push(h),
+                })
+            } else {
+                pipe.calib_forward(win, upto, chunk)
+            };
+            if let Err(e) = pass {
                 let _ = cortiq_engine::gptq_capture::end_shared();
                 cortiq_engine::gptq_capture::set_value_mass(false);
                 anyhow::bail!("calibration window {k}: {e}");
@@ -1251,8 +1289,14 @@ impl CalibRun {
         }
         eprintln!();
         cortiq_engine::gptq_capture::set_value_mass(false);
-        let n_tok: usize = self.windows.iter().map(Vec::len).sum();
-        cortiq_engine::cpuprof::report("calibration pass", n_tok);
+        self.kept = stream.then_some((upto, states));
+        cortiq_engine::cpuprof::report("calibration pass", n_pos);
+        // The folds come next and need the card: a 30B's weights had filled it by
+        // the sixth pass, and each 19968-wide fold went to the host for minutes.
+        #[cfg(feature = "gpu")]
+        if let Some(m) = self.model.as_ref().filter(|_| lazy) {
+            cortiq_engine::gpu_wgpu::release_model_buffers(m);
+        }
         Ok(if lazy {
             cortiq_engine::gptq_capture::end_shared_lazy()
         } else {
@@ -1615,6 +1659,10 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
         .filter(|s| !s.is_empty())
         .collect();
     let quant_of = |name: &str| crate::convert::effective_quant(&arch, o.profile, name);
+    anyhow::ensure!(
+        o.also_q2tp.is_none() || (o.profile == Quant::Q4TiledP && !o.act_order && o.channel_scale == 0.0 && o.refine_iters == 0),
+        "--also-output q2tp=PATH goes with a plain --codec q4tp run (no --act-order, --channel-scale or --refine)"
+    );
 
     // GPTQ candidates vs tensors left to the converter's policy.
     let (mut cand, mut rtn) = (Vec::new(), Vec::new());
@@ -1654,6 +1702,9 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
     let mut no_hessian: Vec<usize> = Vec::new();
     let ram_total = cortiq_engine::fcd::physical_total_bytes().map(|b| b as f64);
     let results = std::sync::Mutex::new(Vec::<(usize, TensorDtype, Vec<u8>)>::new());
+    // The tensors `also_q2tp` holds in another codec than this file.
+    let in_q2tp = |name: &str| o.also_q2tp.is_some() && crate::convert::effective_quant(&arch, Quant::Q2TiledP, name) == Quant::Q2TiledP;
+    let also_results = std::sync::Mutex::new(Vec::<(usize, TensorDtype, Vec<u8>)>::new());
     let n_gptq = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::<String>::new());
     // Norm tensor name → the channel scale folded into its gain.
@@ -1709,7 +1760,7 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
                 // Device Hessians stay on the card until their fold reads
                 // them, unless a cache file wants them all on the host.
                 let lazy = cache.is_none();
-                let cap = calib.as_mut().unwrap().capture(names, hi.saturating_add(1), lazy, t0)?;
+                let cap = calib.as_mut().unwrap().capture(names, *lo, hi.saturating_add(1), lazy, t0)?;
                 anyhow::ensure!(
                     cap.broken.is_empty() || std::env::var("CMF_GPTQ_ALLOW_RTN").as_deref() == Ok("1"),
                     "calibration capture invalid for {:?} (CMF_GPTQ_ALLOW_RTN=1 encodes them by the converter)",
@@ -1873,7 +1924,8 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
                             preload = ws;
                         }
                         let hdiag: Vec<f32> = (0..n).map(|i| h[i * n + i] as f32).collect();
-                        let keep_h = (((o.q2tp_debias || o.refine_iters > 0) && quants.contains(&Quant::Q2TiledP))
+                        let also: Vec<bool> = grp.slots.iter().map(|&s| in_q2tp(&model.tensors[s].name)).collect();
+                        let keep_h = (((o.q2tp_debias || o.refine_iters > 0) && (quants.contains(&Quant::Q2TiledP) || also.contains(&true)))
                             || ((o.q4tp_debias || (o.refine_q4tp && o.refine_iters > 0)) && quants.contains(&Quant::Q4TiledP)))
                         .then(|| h.clone());
                         let n_pre = preload.len();
@@ -1927,6 +1979,15 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
                                 }
                                 w
                             };
+                            if also[si] {
+                                let mut b = gptq_quantize_q2tp(&w, rows, cols, &u, &dead, &hdiag, Q2tpRule::Placed, None, inner);
+                                if o.q2tp_debias
+                                    && let Some(h) = &keep_h
+                                {
+                                    q2tp_debias_gemm(&mut b, &w, rows, cols, h, inner);
+                                }
+                                also_results.lock().unwrap().push((slot, TensorDtype::Q2TiledP, b));
+                            }
                             let out = match (q, &perm) {
                                 (Quant::Q4TiledP, _) => {
                                     let mut b = match &perm {
@@ -2052,7 +2113,8 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
                             grp.slots.iter().map(|&s| quant_of(&model.tensors[s].name)).collect();
                         // q2tp debias reads the Hessian itself: take a host
                         // copy before the fold frees it.
-                        let keep_h = if o.q2tp_debias && quants.contains(&Quant::Q2TiledP) {
+                        let also: Vec<bool> = grp.slots.iter().map(|&s| in_q2tp(&model.tensors[s].name)).collect();
+                        let keep_h = if o.q2tp_debias && (quants.contains(&Quant::Q2TiledP) || also.contains(&true)) {
                             cortiq_engine::gpu::gram_read(hid)
                         } else {
                             None
@@ -2066,7 +2128,7 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
                             continue;
                         };
                         let (dead, hdiag, _lam) = cortiq_engine::gpu::gptq_fold_info(fid).unwrap_or_default();
-                        for (&slot, &q) in grp.slots.iter().zip(&quants) {
+                        for ((&slot, &q), &also) in grp.slots.iter().zip(&quants).zip(&also) {
                             let entry = &model.tensors[slot];
                             let (rows, cols) = (entry.shape[0], entry.shape[1]);
                             let mut w = vec![0f32; rows * cols];
@@ -2074,13 +2136,25 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
                                 failed.lock().unwrap().push(format!("{}: {e}", entry.name));
                                 continue;
                             }
-                            let out = if q == Quant::Q2TiledP {
+                            let in_2_bits = || {
                                 gptq_quantize_q2tp_dev(&w, rows, cols, fid, &dead, &hdiag, o.threads).map(|mut b| {
                                     if let Some(h) = &keep_h {
                                         q2tp_debias_gemm(&mut b, &w, rows, cols, h, o.threads.max(1));
                                     }
                                     (TensorDtype::Q2TiledP, b)
                                 })
+                            };
+                            if also {
+                                match in_2_bits() {
+                                    Some((dt, b)) => also_results.lock().unwrap().push((slot, dt, b)),
+                                    None => {
+                                        failed.lock().unwrap().push(format!("{}: device sweep failed (q2tp)", entry.name));
+                                        continue;
+                                    }
+                                }
+                            }
+                            let out = if q == Quant::Q2TiledP {
+                                in_2_bits()
                             } else {
                                 gptq_quantize_q4tp_dev(&w, rows, cols, fid, &dead).map(|b| (TensorDtype::Q4TiledP, b))
                             };
@@ -2287,6 +2361,28 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
     header.provenance = Some(prov);
     CmfModel::write(o.output, &header, &specs, None, model.vocab.as_deref())
         .map_err(|e| anyhow::anyhow!("write {}: {e}", o.output))?;
+    if let Some(path) = o.also_q2tp {
+        let mut specs = specs;
+        for (slot, dtype, data) in also_results.into_inner().unwrap() {
+            (specs[slot].dtype, specs[slot].data) = (dtype, data);
+        }
+        // what had no Hessian is the converter's in either profile
+        for &slot in &rtn {
+            let e = &model.tensors[slot];
+            if in_q2tp(&e.name) && specs[slot].dtype == TensorDtype::Q4TiledP {
+                let mut w = vec![0f32; e.shape[0] * e.shape[1]];
+                dequant_tensor(e, model.entry_bytes(e), &mut w).map_err(|x| anyhow::anyhow!("{}: {x}", e.name))?;
+                (specs[slot].dtype, specs[slot].data) = crate::convert::quantize_2d(Quant::Q2TiledP, &w, e.shape[0], e.shape[1]);
+            }
+        }
+        let prov = header.provenance.as_mut().expect("set above");
+        prov["weight_quant"] = serde_json::json!("q2tp");
+        prov["gptq"]["codec"] = serde_json::json!("q2tp");
+        prov["gptq"]["q2tp_rule"] = serde_json::json!(Q2tpRule::Placed.name());
+        prov["gptq"]["q2tp_debias"] = serde_json::json!(o.q2tp_debias);
+        CmfModel::write(path, &header, &specs, None, model.vocab.as_deref()).map_err(|e| anyhow::anyhow!("write {path}: {e}"))?;
+        eprintln!("wrote {path} from the same calibration");
+    }
     eprintln!("done in {:.0}s", t0.elapsed().as_secs_f64());
     Ok(())
 }
@@ -5320,7 +5416,7 @@ mod tests {
         .unwrap();
         crate::convert::set_tensor_quant_overrides(&["model.layers.0.mlp.up_proj.weight=q4tp".to_string()])
             .unwrap();
-        let run = |out: &str, threads: usize, chunk: usize| {
+        let run = |out: &str, threads: usize, chunk: usize, profile: Quant, also: Option<&str>| {
             let (input, output, hess) = (p("in.cmf"), p(out), p("h.hess"));
             run_quantize_gptq_tiled(&GptqTiledOpts {
                 input: &input,
@@ -5333,7 +5429,7 @@ mod tests {
                 threads,
                 act_order: false,
                 hessians: Some(&hess),
-                profile: Quant::Q2TiledP,
+                profile,
                 q2tp_rule: Q2tpRule::Placed,
                 q2tp_rule_overrides: Vec::new(),
                 q2tp_debias: false,
@@ -5345,16 +5441,25 @@ mod tests {
                 channel_scale_qkv: false,
                 channel_refit: false,
                 refine_q4tp: false,
+                also_q2tp: also.map(|f| p(f)).as_deref(),
             })
             .unwrap();
             std::fs::read(&output).unwrap()
         };
-        let (a, b) = (run("a.cmf", 1, 0), run("b.cmf", 4, 0));
-        let _ = run("c.cmf", 3, 1);
+        let q2 = Quant::Q2TiledP;
+        let (a, b) = (run("a.cmf", 1, 0, q2, None), run("b.cmf", 4, 0, q2, None));
+        let _ = run("c.cmf", 3, 1, q2, None);
+        // the q4tp run writes the same q2tp file beside its own
+        let _ = run("q4.cmf", 2, 0, Quant::Q4TiledP, Some("d.cmf"));
         crate::convert::set_tensor_quant_overrides(&[]).unwrap();
         assert_eq!(a, b, "output depends on the thread count");
         let m = CmfModel::open(&p("a.cmf")).unwrap();
         let mc = CmfModel::open(&p("c.cmf")).unwrap();
+        let md = CmfModel::open(&p("d.cmf")).unwrap();
+        for (x, y) in m.tensors.iter().zip(&md.tensors) {
+            assert_eq!((&x.name, x.dtype), (&y.name, y.dtype));
+            assert_eq!(m.entry_bytes(x), md.entry_bytes(y), "{}", x.name);
+        }
         fn by<'a>(m: &'a CmfModel, n: &str) -> &'a cortiq_core::format::TensorEntry {
             m.tensors.iter().find(|t| t.name == n).unwrap()
         }

@@ -67,6 +67,8 @@ pub(crate) mod dsa;
 pub(crate) mod clover;
 /// q8_2f MoE experts on the token graph (decode) and batch graph (prefill).
 pub(crate) mod moe_q82;
+/// Two-bit prompt GEMMs on the matrix units.
+mod q2_batch;
 /// Token-axis batch kernels of the dense GDN hybrids (gated attention).
 pub(crate) mod dense_batch;
 /// Sealed O(1) layers on the batch graph: the whole prompt chunk at once.
@@ -39183,6 +39185,16 @@ pub fn forward_batch_graph_at(
             // on the resident single-token matvec.  Passing the generic
             // q4 helper here used zero for every source and silently applied
             // the ordinary `(code-1.5)·s` center.
+            9 if k >= 128
+                && m.prism == crate::gpu::GraphPrismOp::None
+                && q2_batch::on()
+                && batch_coop_on(c)
+                && batch_mm_zi_on()
+                && encode_batch_zi_gemm_of(c, enc, &m.buf, Some(m.affine), xs, y, rows, cols, k) => {}
+            9 if (2..=q2_batch::FEW).contains(&k)
+                && m.prism == crate::gpu::GraphPrismOp::None
+                && q2_batch::on()
+                && q2_batch::encode_rows(c, enc, &m.buf, m.affine, xs, y, rows, cols, k) => {}
             9 => {
                 // The coop arm is only for a validated Prism forward
                 // activation_f16 boundary.  Ordinary Q2TP and non-Prism
@@ -46756,6 +46768,23 @@ fn encode_batch_zi_gemm(
     cols: usize,
     k: usize,
 ) -> bool {
+    encode_batch_zi_gemm_of(c, enc, weight, None, xs, y, rows, cols, k)
+}
+
+/// `encode_batch_zi_gemm` of a q4tp weight (`q2` None) or a q2tp one (its
+/// center bit; `q2_batch`).
+#[allow(clippy::too_many_arguments)]
+fn encode_batch_zi_gemm_of(
+    c: &Ctx,
+    enc: &mut wgpu::CommandEncoder,
+    weight: &wgpu::Buffer,
+    q2: Option<bool>,
+    xs: &wgpu::Buffer,
+    y: &wgpu::Buffer,
+    rows: usize,
+    cols: usize,
+    k: usize,
+) -> bool {
     let can_dev_scale =
         (c.act_amax_part.is_some() && c.act_amax_fold.is_some()) || c.act_absmax.is_some();
     if k < 128
@@ -46777,8 +46806,15 @@ fn encode_batch_zi_gemm(
         return false;
     }
     // The q4tp tensor straight into the tile (`MmCfg::q4`): no f16 plane.
+    let unpack2 = match q2 {
+        Some(_) => match q2_batch::pipe(c) {
+            Some(p) => Some(p),
+            None => return false,
+        },
+        None => None,
+    };
     let q4 = zi_q4_pipe(c).filter(|(_, g)| {
-        km % g.bm as usize == 0 && rows % g.bn as usize == 0 && cols % g.bk as usize == 0
+        q2.is_none() && km % g.bm as usize == 0 && rows % g.bn as usize == 0 && cols % g.bk as usize == 0
     });
     let (mm, cfg) = match &q4 {
         Some((p, g)) => (p.clone(), *g),
@@ -46797,6 +46833,9 @@ fn encode_batch_zi_gemm(
         );
         let (plane, bind_dq) = if q4.is_some() {
             (None, None)
+        } else if q2.is_some() {
+            let plane = Scratch::ensure(&c.device, &mut sc.dqw, plane_bytes, wgpu::BufferUsages::STORAGE, "q4tp-dq-plane");
+            (Some(plane), None)
         } else {
             let Some((plane, bind_dq)) = dq_f16_plane(c, &mut sc, weight, rows, cols) else {
                 return false;
@@ -46814,7 +46853,7 @@ fn encode_batch_zi_gemm(
     };
     // The group-per-thread dequant's own group (its auto layout).
     let dq_g_bind = match (plane.as_ref(), c.q4tp_dq_f16_g.as_ref()) {
-        (Some(plane), Some(pg)) => {
+        (Some(plane), Some(pg)) if q2.is_none() => {
             let u = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytemuck::cast_slice(&[cols as u32, rows as u32, 0u32, 0u32]),
@@ -46831,6 +46870,9 @@ fn encode_batch_zi_gemm(
     // CMF_ZI_SKIP=dq,amax,cast,post,mm — TIMING ONLY, the answer is
     // garbage: drops that pass of every prompt GEMM to measure its share.
     let skip = std::env::var("CMF_ZI_SKIP").unwrap_or_default();
+    if let (Some(p), Some(affine), Some(plane)) = (unpack2.as_ref(), q2, plane.as_ref()) {
+        q2_batch::encode_unpack(c, enc, p, weight, plane, rows, cols, affine);
+    }
     if let Some(bind_dq) = bind_dq.as_ref().filter(|_| !skip.contains("dq")) {
         let mut pass = begin_pass_with(enc, Some("zi-dq"), None);
         match (c.q4tp_dq_f16_g.as_ref(), dq_g_bind.as_ref()) {

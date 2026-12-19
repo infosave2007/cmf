@@ -358,6 +358,10 @@ cortiq quantize-gptq model-f16.cmf --codec q4tp --calib-model model-q8_2f.cmf \
 
 Windows are built inside records and never join two prompts.
 
+One run can write both small files: `--also-output q2tp=model-q2tp.cmf` beside `--codec q4tp` sweeps `gate` and `up` a
+second time, in 2 bits, on the Hessians already there. On a model larger than the card, `--calib-chunk-layers N` holds
+the Hessians of `N` layers at a time; every layer still runs once, from the states the pass before left in RAM.
+
 ## 4. Further reading
 
 - [Compressing a language model for a task](research/TASK_COMPRESSION_ARTICLE.md):

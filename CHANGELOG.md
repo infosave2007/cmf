@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.54] — 2026-12-19
+
 ### Added
 - NemoChonk (`mistral_large5`, Flash 422B-A24B and Nano 95B-A7B): conversion to `q4tp`, `q2tp`, `mxfp4` and `q8_2f`, the
   engine on the processor, CUDA (one card or several) and Vulkan, images from a `.vision.cmf` file and drafts from a
@@ -22,11 +24,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Mistral's Tekken tokenizer (`tekken.json`); the server reads its `[THINK]` blocks as reasoning and its `[TOOL_CALLS]`
   as tool calls, streamed or not.
 - The server's settings page: drafts by prompt lookup, draft depth, images on or off, the choice of cards.
+- Muse Glimmer 1.5 30B (text): `cortiq convert` folds its normalized embedding, sandwich norms and output gate into the
+  file, and the CPU, CUDA and Vulkan graphs run it. Its replies decode as `<think>` and `<tool_call>`, so `cortiq run`
+  and `cortiq serve` give reasoning, text and tool calls apart. Its DFlash-2 drafter goes beside the file
+  (`--dflash-sidecar`) and drafts without being asked to when the card holds both files whole (`CMF_DFLASH=0` leaves
+  it out).
+  A round verifies as many drafts as the drafter's own scores make worth a row (`CMF_DFLASH_KEEP`). On CUDA its `q8_2f`
+  head runs on the tensor cores, read once for all rows of a verify (`CMF_HYB_HEAD_TC=0|1`). On Vulkan its two-bit gate
+  and up run on the matrix units in a prompt, as the four-bit matrices do, and read their weights once for four rows of
+  a verify (`CMF_BATCH_Q2=0|1`).
+- A DFlash drafter on a trunk without a draft head also drafts sampled answers: every verified row is drawn by the plain
+  sampler and a draft holds while the draw is it. `CMF_DFLASH_SAMPLE=0` keeps the plain path.
+- `cortiq quantize-gptq --calib-chunk-layers N`: a pass goes on from the layer states the pass before left instead of
+  running the model again from its embeddings, so every layer runs once whatever the number of passes
+  (`CMF_GPTQ_STREAM=0`: as before). The files are the same.
+- `cortiq quantize-gptq --codec q4tp --also-output q2tp=PATH`: the q2tp file of the same calibration, for the price of
+  one more sweep of its gate and up projections.
+- Qwen4-35B-A3B on CUDA: an 8-bit (`q8_2f`) file whose experts do not fit the card keeps them in a cache there instead of
+  going to the host: on a Tesla V100 32 GB 2.3 → 74.0 tok/s, 101.4 with drafts (`CMF_QWEN_TUBE_ARENA=1` forces it). On
+  Volta the `q8_2f` matrices of a verify run on the tensor cores (`CMF_QWEN_MV_TC=0|1`): four cards 120.1 → 150.7 tok/s
+  with drafts.
 
 ### Changed
 - CUDA cards before Ampere: the prefetch of `hyb` kernels is off by default, for every model.
 
 ### Fixed
+- Chat templates that pass a bare `a if b else c` as a keyword argument (`namespace(name=id if id else '')`,
+  Muse Glimmer) were refused whole and the prompt fell back to ChatML. minijinja 2.24 reads them.
+- Logits read back from a GPU graph were soft-capped without the model's logit multiplier, and models with a multiplier
+  alone (Granite) were sampled from unscaled logits there. Greedy answers of those models were not affected.
+- `cortiq quantize-gptq` on a GPU: the calibration model's weights leave the card before the folds. Those of a 30B had
+  filled 24 GB by the sixth pass, and the widest matrices were inverted on the host for minutes each.
+- The same calibration with `--calib-chunk-layers`: the layers past the card's budget ran on the host although a pass
+  holds only its own few. On an L4 (24 GB) the last 14 layers of a 30B take 9 s a window instead of 23 and more.
 - Table memory: an unknown Russian word with "ё" was named twice in a refusal, the second time with "е".
 
 ## [0.9.53] — 2026-12-18

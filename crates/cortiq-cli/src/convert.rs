@@ -790,6 +790,9 @@ fn canon_name_for_arch(arch: &ModelArch, raw: &str, towers: MimoTowers) -> Optio
     if arch.arch_name == "lfm3" {
         return lfm3_canon(raw);
     }
+    if arch.arch_name == crate::muse_glimmer::ARCH {
+        return crate::muse_glimmer::canon(raw);
+    }
     // Haru (`HaruForConditionalGeneration`): the Qwen3.5 text model under
     // `lm.`; the audio projectors, the MeanFlow head, the VibeVoice codec and
     // the latent scale ride along as `haru.*` (`haru`).
@@ -1524,6 +1527,10 @@ fn quant_for_tensor(arch: &ModelArch, name: &str, base: Quant) -> Quant {
     // projection, and its output table is untied: both edges at q8_2f cost 0.5 GB
     // of a 34 GB q4tp file (wikitext-2 top-1 agreement with bf16 88.6 → 90.0 %).
     if arch.arch_name.eq_ignore_ascii_case("ricursive") && vocabulary_edges {
+        return Quant::Q8_2f;
+    }
+    // Muse Glimmer, untied and gated like Ripple: the same two tables at q8_2f.
+    if arch.arch_name == crate::muse_glimmer::ARCH && vocabulary_edges {
         return Quant::Q8_2f;
     }
     // MiMo-V2 and Mellum are routed-MoE models whose expert banks dominate
@@ -8246,6 +8253,7 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
     // partial rotary, sliding θ 1e4 rotating the whole head).
     let is_lfm3 = model_type.eq_ignore_ascii_case("lfm3") || tc_model_type.eq_ignore_ascii_case("lfm3");
     let is_laguna_config = is_laguna_config || is_lfm3;
+    let is_muse_glimmer = crate::muse_glimmer::is_config(&model_type, tc_model_type);
     let is_mellum_config = model_type.eq_ignore_ascii_case("mellum");
     // Microsoft Aion Instruct: dense GQA with per-head q/k RMSNorm (Qwen3
     // order: norm, then RoPE), sliding-window layers on plain RoPE and
@@ -8626,6 +8634,8 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
         ((multiplier - 1.0).abs() > f32::EPSILON).then_some(multiplier)
     } else if is_minicpm3 {
         cfg_usize(tc, "dim_model_base").map(|d| d as f32 / hidden as f32)
+    } else if is_muse_glimmer {
+        tc.get("output_multiplier").and_then(|v| v.as_f64()).map(|m| m as f32)
     } else {
         None
     };
@@ -8725,7 +8735,13 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
     let mut arch = ModelArch {
         // LFM3-VL's text model is plain LFM3; its vision tower rides along
         // under `vision_tower.*` with the checkpoint config in provenance.
-        arch_name: if is_lfm3 { "lfm3".to_string() } else { model_type.clone() },
+        arch_name: if is_lfm3 {
+            "lfm3".to_string()
+        } else if is_muse_glimmer {
+            crate::muse_glimmer::ARCH.to_string()
+        } else {
+            model_type.clone()
+        },
         hidden_size: hidden,
         intermediate_size: cfg_usize(tc, "intermediate_size")
             .or_else(|| {
@@ -8906,6 +8922,7 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
                 // Recursive Flint: 35 sliding-window layers, 14 full.
                 || mt == "flint"
                 || is_ricursive
+                || is_muse_glimmer
                 || tc.get("sliding_window_pattern").is_some()
                 || g4_pattern.is_some()
         }),
@@ -8933,6 +8950,8 @@ fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
         // carries a learned per-head attention sink (`softmax_offset`).
         no_rope_layers: if ricursive_no_rope.is_some() {
             ricursive_no_rope
+        } else if is_muse_glimmer {
+            Some(crate::muse_glimmer::no_rope_layers(tc, n_layers)?)
         } else {
             (model_type == "flint").then(|| {
                 let idx: Vec<usize> = tc
@@ -11129,11 +11148,14 @@ pub fn run_convert_multi_excluding(
             // output before o_proj) rides in q_proj the way Qwen3.5 stores its gate: per head,
             // the head's Q rows and then its gate rows. Every path that runs a gated Qwen3.5
             // layer then runs this one.
-            if arch.arch_name == "ricursive" && name.ends_with(".self_attn.g_proj.weight") {
+            let is_muse = arch.arch_name == crate::muse_glimmer::ARCH;
+            let gate_in_q = arch.arch_name == "ricursive" || is_muse;
+            if gate_in_q && name.ends_with(".self_attn.g_proj.weight") {
                 continue;
             }
-            if arch.arch_name == "ricursive" && name.ends_with(".self_attn.q_proj.weight") {
-                let g_name = m.name.replace(".q_proj.", ".g_proj.");
+            if gate_in_q && name.ends_with(".self_attn.q_proj.weight") {
+                // Muse Glimmer names its gate `gate_proj`.
+                let g_name = m.name.replace(".q_proj.", if is_muse { ".gate_proj." } else { ".g_proj." });
                 let gate = files.iter().find_map(|source| {
                     source
                         .tensors
@@ -11172,12 +11194,22 @@ pub fn run_convert_multi_excluding(
                     continue;
                 }
                 anyhow::ensure!(
-                    !config
-                        .get("use_gated_attention")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true),
+                    !is_muse
+                        && !config
+                            .get("use_gated_attention")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
                     "{name}: its gate {g_name} is not among the open shards; convert from a local directory"
                 );
+            }
+            // Muse Glimmer's norms, embedding table and branch outputs (`muse_glimmer`).
+            if let Some(f) = crate::muse_glimmer::fold(&arch, &config, &name, &m.dtype, &m.shape, file.bytes(m))? {
+                let mode = if f.exact { EmitMode::F32 } else { EmitMode::Auto };
+                emit_profiled_tensor(batches, profiles, active, &arch, &name, &m.shape, &f.vals, mode);
+                for (n, v) in &f.beside {
+                    emit_profiled_tensor(batches, profiles, active, &arch, n, &[v.len()], v, EmitMode::F32);
+                }
+                continue;
             }
             // Ripple's value residual: V reads `lerp(embedding, normed, sigmoid(lambda))`. The
             // scalar stays as stored; the loader turns it into the blend.
@@ -12345,12 +12377,15 @@ pub fn run_convert_multi_excluding(
             }
             e
         },
+        // Muse Glimmer states both on the nested text model only.
         bos_token_id: config
             .get("bos_token_id")
+            .or_else(|| config.get("text_config").filter(|_| arch.arch_name == crate::muse_glimmer::ARCH)?.get("bos_token_id"))
             .and_then(|v| v.as_u64())
             .map(|n| n as u32),
         pad_token_id: config
             .get("pad_token_id")
+            .or_else(|| config.get("text_config").filter(|_| arch.arch_name == crate::muse_glimmer::ARCH)?.get("pad_token_id"))
             .and_then(|v| v.as_u64())
             .map(|n| n as u32),
     };
@@ -12650,6 +12685,10 @@ pub fn run_convert_multi_excluding(
             p["source_revision"] = serde_json::json!(revision);
         }
         p["sampling"] = crate::flint::flint_sampling();
+        p
+    } else if let Some(v) = (arch.arch_name == crate::muse_glimmer::ARCH).then(|| crate::muse_glimmer::sampling(&gen_cfg)).flatten() {
+        let mut p = provenance;
+        p["sampling"] = v;
         p
     } else {
         provenance
@@ -15586,6 +15625,50 @@ pub(crate) mod tests {
         let mut bad = cfg.clone();
         bad["rope_parameters"]["full_attention"]["rope_type"] = serde_json::json!("yarn");
         assert!(build_arch(&bad).is_err(), "a scaled profile must be refused");
+    }
+
+    /// Muse Glimmer 1.5: the schedule (window and no rotation are two lists),
+    /// the logit multiplier before the cap, and refusal of what is not folded.
+    #[test]
+    fn muse_glimmer_header() {
+        let cfg: serde_json::Value = serde_json::from_str(
+            r#"{
+            "model_type": "muse_glimmer", "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "text_config": {
+                "model_type": "muse_glimmer_text", "hidden_size": 64, "num_hidden_layers": 4, "head_dim": 16,
+                "num_attention_heads": 4, "num_key_value_heads": 2, "intermediate_size": 96, "vocab_size": 128,
+                "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8, "qk_scale_factor": 3.87, "hidden_activation": "silu",
+                "layer_types": ["sliding_attention","sliding_attention","sliding_attention","full_attention"],
+                "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0], "sliding_window": 8,
+                "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+                "output_multiplier": 0.19611613513818404, "final_logit_softcapping": 20.0,
+                "max_position_embeddings": 1048576, "tie_word_embeddings": false, "attention_bias": false
+            }
+        }"#,
+        )
+        .unwrap();
+        let arch = build_arch(&cfg).unwrap();
+        assert_eq!(arch.arch_name, "muse_glimmer");
+        assert_eq!(arch.no_rope_layers.as_deref(), Some(&[false, false, false, true][..]));
+        assert_eq!(arch.sliding_window, Some(8));
+        assert!(arch.sliding_window_pattern.is_none());
+        assert_eq!(arch.rope_theta, 500_000.0);
+        assert!(arch.rope_local_base_freq.is_none());
+        assert_eq!(arch.norm_style, NormStyle::Qwen, "the gains are stored final");
+        assert_eq!(arch.rms_norm_eps, 1e-5);
+        assert_eq!(arch.logit_multiplier, Some(0.196_116_14));
+        assert_eq!(arch.final_logit_softcapping, Some(20.0));
+        assert!(!arch.tie_word_embeddings);
+        assert_eq!(effective_quant(&arch, Quant::Q4TiledP, "lm_head.weight"), Quant::Q8_2f);
+        for (k, v) in [
+            ("layer_rope_theta", serde_json::json!([10000.0, 500000.0, 500000.0, 0])),
+            ("attention_bias", serde_json::json!(true)),
+            ("post_norm_eps", serde_json::json!(null)),
+        ] {
+            let mut bad = cfg.clone();
+            bad["text_config"][k] = v;
+            assert!(build_arch(&bad).is_err(), "{k} must be refused");
+        }
     }
 
     /// The 8B-A1B build is the same mixer schedule with a routed FFN.

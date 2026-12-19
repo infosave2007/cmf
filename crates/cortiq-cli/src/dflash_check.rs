@@ -144,7 +144,7 @@ pub fn run(model: &str, kit: &str, host: bool, limit: usize, head_rows: usize) -
                     head.matmat(&out[hs..], drafts, &mut logits, pool);
                 }
             }
-            let (chosen, plain) = d.select(&out[hs..], &logits, ids[a]);
+            let (chosen, plain, _) = d.select(&out[hs..], &logits, ids[a]);
             let bad = |x: &[f32]| x.iter().filter(|v| !v.is_finite()).count();
             if bad(&out) + bad(&logits) > 0 {
                 let rows_bad: Vec<usize> = (0..g.block).filter(|r| bad(&out[r * hs..][..hs]) > 0).collect();

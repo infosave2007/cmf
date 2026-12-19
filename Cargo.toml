@@ -19,7 +19,7 @@ lto = "thin"
 codegen-units = 1
 
 [workspace.package]
-version = "0.9.53"
+version = "0.9.54"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -52,8 +52,8 @@ unicode-normalization = "0.1"
 # json: the `tojson` filter every tools-capable chat template calls
 # on its function declarations — without it the tools branch errors and
 # the renderer silently fell back to a toolless prompt.
-minijinja = { version = "2", features = ["loop_controls", "json", "preserve_order"] }
-minijinja-contrib = { version = "2", features = ["pycompat"] }
+minijinja = { version = "2.24", features = ["loop_controls", "json", "preserve_order"] }
+minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 # CPU STFT for Whisper log-mel features.
 rustfft = "6"
 base64 = "0.22"
