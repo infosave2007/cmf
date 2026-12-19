@@ -865,10 +865,15 @@ async function reply() {
         if (d.content) m.content += d.content;
         // A model that always reasons does so when asked not to, and the
         // server then sees an answer: the closing mark tells them apart.
-        const end = d.content ? m.content.indexOf("</think>") : -1;
-        if (end >= 0) {
-          m.reasoning += m.content.slice(0, end).replace("<think>", "");
-          m.content = m.content.slice(end + 8).trimStart();
+        if (d.content) {
+          for (const [open, close] of [["<think>", "</think>"], ["[THINK]", "[/THINK]"]]) {
+            const end = m.content.indexOf(close);
+            if (end >= 0) {
+              m.reasoning += m.content.slice(0, end).replace(open, "");
+              m.content = m.content.slice(end + close.length).trimStart();
+              break;
+            }
+          }
         }
         if (c.finish_reason) m.stats.finish = c.finish_reason;
         if (c.finish_reason === "error") m.error = t("chat.failed");

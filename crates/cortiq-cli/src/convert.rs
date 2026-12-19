@@ -10253,6 +10253,22 @@ pub fn run_convert_multi_excluding(
         progress(1.0);
         return Ok(());
     }
+    // Mistral 5 / NemoChonk (params.json + consolidated-*.safetensors + tekken.json).
+    if let Some(dir) = Some(Path::new(model)).filter(|d| crate::nemochonk_pack::detect_dir(d)) {
+        anyhow::ensure!(
+            defrag.is_none()
+                && o1_hint.is_none()
+                && !resume
+                && towers == MimoTowers::TextOnly
+                && exclusion.is_empty(),
+            "mistral_large5: --defrag, --o1, --resume, --mimo-towers and --exclude-tensors do not apply"
+        );
+        for (q, path) in outputs {
+            crate::nemochonk_pack::convert(dir, q, path)?;
+        }
+        progress(1.0);
+        return Ok(());
+    }
     // Hy4-flash: identity hyper-connections, latent MoE, Engram tables.
     if let Some(dir) = Some(Path::new(model)).filter(|d| {
         fs::read(d.join("config.json"))

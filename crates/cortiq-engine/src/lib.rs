@@ -36,6 +36,8 @@ pub mod glm5_next;
 pub mod host_gemm;
 pub mod hy4;
 pub mod maxwell;
+pub mod nemochonk;
+pub mod nemochonk_vision;
 pub mod inkling;
 pub mod ideogram;
 pub mod ideogramgen;

@@ -259,16 +259,22 @@ impl AppState {
 fn capabilities(st: &AppState) -> serde_json::Value {
     let dsv41 = st.runtime.model().arch().deepseek_v41.is_some();
     let qwen4_vis = cortiq_engine::qwen4_vision::has_vision(st.runtime.model());
+    let nc_vis = cortiq_engine::nemochonk_vision::has_vision(st.runtime.model());
     let template = |word: &str| st.tokenizer.chat_template.as_deref().is_some_and(|t| t.contains(word));
-    let tools = dsv41 || template("tool");
+    let tekken_chat = st.tokenizer.is_tekken() && st.tokenizer.token_to_id("[INST]").is_some();
+    let tekken_tools = tekken_chat && st.tokenizer.token_to_id("[TOOL_CALLS]").is_some();
+    let tekken_think = tekken_chat
+        && st.tokenizer.token_to_id("[THINK]").is_some()
+        && st.tokenizer.token_to_id("[/THINK]").is_some();
+    let tools = dsv41 || tekken_tools || template("tool");
     serde_json::json!({
         "tools": tools,
         "responses": true,
-        "vision": dsv41 || qwen4_vis,
+        "vision": dsv41 || qwen4_vis || nc_vis,
         "reasoning_effort": dsv41,
         // `enable_thinking: false` is an answer at once, not a reasoning
         // model with its first word taken away.
-        "thinking_switch": dsv41 || template("enable_thinking"),
+        "thinking_switch": dsv41 || tekken_think || template("enable_thinking"),
         "dsml": dsv41
     })
 }

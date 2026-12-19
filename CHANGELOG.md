@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- NemoChonk (`mistral_large5`, Flash 422B-A24B and Nano 95B-A7B): conversion to `q4tp`, `q2tp`, `mxfp4` and `q8_2f`, the
+  engine on the processor, CUDA (one card or several) and Vulkan, images from a `.vision.cmf` file and drafts from a
+  `.mtp.cmf` file beside the model, prompt-lookup drafts, TinyLFU expert cache admission, exact AVX2+FMA CPU decode
+  (`CMF_NC_CPU_EXACT`), zero-shot lookahead prefetch (`CMF_NC_PREFETCH`, `M=16, min_layer=16`), persistent routing
+  profile pre-warming (`CMF_NC_PROFILE` / `CMF_NC_PROFILE_SAVE`), entropy-weighted dynamic VRAM slots
+  (`CMF_NC_DYNAMIC_SLOTS`), adaptive MTP depth (auto-clamped to `K=1` under CPU Tier-3 overflow), Volta `m8n8k4` FP16
+  Tensor Core `spec_verify` (`nc_q4tp_wmma_8` with dynamic per-group FP16 `amax` scaling), and a `Q4TiledP` CUDA
+  fixture test (`cuda_q4tp_cache_wmma_prefetch_spec_parity`). Full Flash `q4tp` on four Tesla V100: `5.0–5.8 → 14.2 tok/s`
+  on code (LRU → TinyLFU + WMMA), `7.3 → 11.6` (`CPU_EXACT=1`) `→ 12.4 tok/s` (+`PREFETCH=1`), and `13.8` (cold)
+  `→ 25.7` (warm profile, uniform slots) `→ 28.3 tok/s` (warm profile + `DYNAMIC_SLOTS=1`, `K=1`; byte-identical
+  greedy output across `WMMA=1/0`, `SPEC=1/0`, `K=1/2`, and warm/cold profiles); `52.7 tok/s` on `bench --core`.
+- Mistral's Tekken tokenizer (`tekken.json`); the server reads its `[THINK]` blocks as reasoning and its `[TOOL_CALLS]`
+  as tool calls, streamed or not.
+- The server's settings page: drafts by prompt lookup, draft depth, images on or off, the choice of cards.
+
+### Changed
+- CUDA cards before Ampere: the prefetch of `hyb` kernels is off by default, for every model.
+
 ### Fixed
 - Table memory: an unknown Russian word with "ё" was named twice in a refusal, the second time with "е".
 

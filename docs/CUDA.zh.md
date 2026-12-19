@@ -817,6 +817,42 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `+ 释放已加载页缓存 + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19.2 tok/s（TTFT 298.3 s） | 5 936 / 6 900 |
 | `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19.5 tok/s（热段 21.6–23.3） | 5 936 / 6 948 |
 
+### 四张 Tesla V100 上的 NemoChonk
+
+NemoChonk（`mistral_large5`：Flash 422B-A24B 和 Nano 95B-A7B）可在处理器、CUDA 和 Vulkan 上运行。专家分布在
+`CMF_CUDA_DEVICES` 指定的显卡上；放不下的专家经由最近选用的缓存，未命中的由主机的核心计算。图片和草稿在模型旁边的两个文件里，
+`.vision.cmf` 和 `.mtp.cmf`，按文件名自动找到。
+
+```bash
+export CMF_NC_HF_REPO=mistralai/NemoChonk-Flash-422B-A24B-Preview   # 磁盘上没有的分片按字节范围读取
+cortiq convert --model NemoChonk-Flash --quant q4tp --output nemochonk-q4tp.cmf
+cortiq convert --model NemoChonk-Flash --mtp-sidecar --output nemochonk-q4tp.mtp.cmf
+cortiq convert --model NemoChonk-Flash --vision-sidecar --output nemochonk-q4tp.vision.cmf
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 18080 --host 127.0.0.1
+```
+
+同一台服务器上完整的 Flash `q4tp` 文件的生成速度，200 个词元（带图片时 80 个），单位 tok/s：
+
+| 请求 | 无草稿 | 有草稿（MTP 和提示词查找） |
+|---|---:|---:|
+| 散文，已预热 | 12.3 | 15.3 |
+| 散文 | 8.8 | 11.4 |
+| 代码修改 | 9.4 | 12.3 |
+| 图片 | 4.6 | 8.9 |
+
+启用 TinyLFU/2-hit 专家缓存准入（`CMF_NC_CACHE_POLICY=tinylfu`，默认）与 Volta `m8n8k4` FP16 Tensor Core 内核（`CMF_NC_WMMA=1`，默认，带每组动态 FP16 `amax` 缩放）后，在同一台 4× V100 服务器上 160 词元 A/B 实测（CPU Tier-3 溢出时自动 `K=1`）：Rust 代码 `5.8 → 12.9`（TinyLFU）`→ 14.2 tok/s`（TinyLFU + WMMA，`avg_ver` `127.1 → 117.4 ms`），散文 `8.6 → 11.6 tok/s`，`bench --ctx 128 --tokens 128 --core` `52.7 tok/s`（`110/110 = 100%`）。
+
+后续 4× V100 审计 A/B（128 贪心词元，`CMF_MAX_SEQ=65536`，`CMF_NC_CACHE_POLICY=tinylfu`，所有配置输出 `sha256` 逐字节一致）：
+
+- 精确 AVX2+FMA CPU 解码 + 零样本前瞻预取（冷缓存，`K=1`，`M=16, min_layer=16`）：`CPU_EXACT=0, PREFETCH=0` `7.3 tok/s` → `CPU_EXACT=0, PREFETCH=1` `8.0 tok/s` → `CPU_EXACT=1, PREFETCH=0` `11.6 tok/s` → `CPU_EXACT=1, PREFETCH=1` `12.4 tok/s`（+69.9%，全部 `sha256=30b26ab6d6996a65`）。
+- 热 page cache 一致性与路由画像预热（`CMF_NC_PROFILE` / `CMF_NC_PROFILE_SAVE`，`CMF_NC_DYNAMIC_SLOTS`，Rust LRU 提示，全部 `sha256=03d4b1f335fb1bf5`）：冷启动 `WMMA=1` `13.8 tok/s`，冷启动 `WMMA=0` `13.8 tok/s`，画像预热（均匀槽位）`25.7 tok/s`，画像预热 + `DYNAMIC_SLOTS=1`（`K=1`）**`28.3 tok/s`**（`K=2`：`23.8 tok/s`；`SPEC=0`：`26.6 tok/s`）。
+- CUDA 侧新增 `cuda_q4tp_cache_wmma_prefetch_spec_parity` 测试（`Q4TiledP` 夹具覆盖 `ExpCache`、TinyLFU、异步晋升、前瞻预取、Volta WMMA、`spec_verify` 与回滚）。
+
+- **一次一个对话。** 显卡只保留一个对话的缓存，因此无论 `CMF_SERVE_SLOTS` 或 `--gpus` 要求多少，`serve` 对该模型只用一个槽位；
+  其他请求排队等待。
+- **窗口为 16 384 个位置。** 显卡的缓存和服务器的窗口都是这个长度；`CMF_NC_CTX` 或 `CMF_MAX_SEQ` 同时改变两者，窗口越长，留给专家的
+  空间越少。显卡上的回答到此结束，返回 `finish_reason: "length"`。更长的提示词由处理器读取，速度很慢。
+
 ## 选项
 
 | 变量 | 含义 |
@@ -850,6 +886,15 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `CMF_DFLASH=0`、`CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B 不使用旁边的 DFlash 文件；由 MTP 头起草 |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |
+| `CMF_NC_CTX=N` | NemoChonk 的窗口，显卡和服务器共用：否则用 `CMF_MAX_SEQ`，默认 16 384 |
+| `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk 不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
+| `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7：默认等于该头的深度，有专家在主机上时为 1 |
+| `CMF_NC_CPU_EXACT=0\|1` | NemoChonk `q4tp` 未命中时的精确 AVX2+FMA float CPU 解码（在支持 AVX2+FMA 的 x86_64 上默认开启） |
+| `CMF_NC_PREFETCH=0\|1` | NemoChonk 零样本前瞻专家预取（默认开启，`CMF_NC_PREFETCH_M=16`，`CMF_NC_PREFETCH_MIN_LAYER=16`） |
+| `CMF_NC_PROFILE=<路径>`、`CMF_NC_PROFILE_SAVE=<路径>` | 加载/保存 NemoChonk 路由画像以预热显存缓存槽位（自动加载 `<model>.nc_profile`；`0` 关闭） |
+| `CMF_NC_DYNAMIC_SLOTS=0\|1` | 加载路由画像时按层熵加权分配显存缓存槽位（默认开启） |
+| `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
+| `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |
 | `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |
 | `CMF_DSV41_SPEC=N` | 固定 DeepSeek-V4.1 每次调用 N 个草稿；0：不加载草稿器。流式加载专家的显卡只有在要求时才加载草稿器：给出 N，或 `auto` 按轮次计时选数量（否则其空间留给专家；RTX PRO 6000 上 192 专家裁剪用草稿 52.8 tok/s，不用 63.7）。不设：取每毫秒落地 token 最多的数量（`CMF_DSV41_SPEC_STAT=1` 打印各轮） |
 | `CMF_DSV41_PROFILE=<路径>` | DeepSeek-V4.1 固定专家和填充 RAM 层所依据的路由画像，最热的优先（`CMF_QWEN_PROFILE` 的格式）；默认为模型旁的 `<文件>.profile`，没有时每层平均分配 |
