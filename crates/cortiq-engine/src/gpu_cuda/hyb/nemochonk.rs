@@ -122,6 +122,65 @@ fn moe_overlap_on() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_NC_MOE_OVERLAP").as_deref() != Ok("0"))
 }
 
+fn prefetch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_PREFETCH").as_deref() != Ok("0"))
+}
+
+fn prefetch_lookahead() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_NC_PREFETCH_LOOKAHEAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    })
+}
+
+fn prefetch_m() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_NC_PREFETCH_M")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10)
+            .clamp(1, 32)
+    })
+}
+
+fn prefetch_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_NC_PREFETCH_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 16)
+    })
+}
+
+fn prefetch_min_layer() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_NC_PREFETCH_MIN_LAYER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn prefetch_q() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_NC_PREFETCH_Q")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+            .max(1)
+    })
+}
+
 struct RestorePrimary<'a>(&'a Ctx);
 
 impl Drop for RestorePrimary<'_> {
@@ -264,6 +323,9 @@ static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CACHE_PROMOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CACHE_ADMIT_REJECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREFETCH_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREFETCH_COMMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREFETCH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn record_router_skew(li: usize, pidx: &[i32], homes: &[ExpHome]) {
     let mut guard = ROUTER_SKEW.lock().unwrap();
@@ -347,6 +409,19 @@ fn prof_report_dec() {
             CACHE_PROMOS.load(Ordering::Relaxed),
             CACHE_ADMIT_REJECTS.load(Ordering::Relaxed),
             if cache_policy_tinylfu() { "tinylfu" } else { "lru" },
+        );
+    }
+    let pfs = PREFETCH_SENT.load(Ordering::Relaxed);
+    if pfs > 0 {
+        let pfc = PREFETCH_COMMIT.load(Ordering::Relaxed);
+        let pfh = PREFETCH_HITS.load(Ordering::Relaxed);
+        tracing::info!(
+            "mistral_large5 prefetch ({calls} tok): sent={pfs} committed={pfc} hit={pfh} (hit_rate={:.1}%, lookahead={}, M={}, max={}, min_layer={})",
+            100.0 * pfh as f64 / pfc.max(1) as f64,
+            prefetch_lookahead(),
+            prefetch_m(),
+            prefetch_max(),
+            prefetch_min_layer(),
         );
     }
 }
@@ -561,6 +636,7 @@ struct CacheSlot {
     resident: Option<usize>,
     last_used: u64,
     promoting: bool,
+    prefetched_unused: bool,
 }
 
 /// Per-MoE-layer dynamic hot-expert TinyLFU/LRU cache spanning primary and peer GPUs.
@@ -754,6 +830,7 @@ struct PromoTask {
     ew2_cols: usize,
     exp_dim: usize,
     lat_dim: usize,
+    is_prefetch: bool,
 }
 
 struct ReadyPromo {
@@ -766,12 +843,14 @@ struct ReadyPromo {
     ew2_idx: usize,
     j1: HyJob,
     j2: HyJob,
+    is_prefetch: bool,
 }
 
 struct AsyncPromoter {
     tx: Vec<std::sync::mpsc::Sender<PromoTask>>,
     inflight: Vec<Arc<std::sync::atomic::AtomicUsize>>,
     ready: Arc<Mutex<Vec<ReadyPromo>>>,
+    ready_count: Arc<std::sync::atomic::AtomicUsize>,
     job_stage: Option<HostArena>,
     job_ring: std::sync::atomic::AtomicUsize,
     handles: Vec<std::thread::JoinHandle<()>>,
@@ -836,6 +915,9 @@ struct Dev {
     has_vram_overflow: bool,
     cpu_scr: Mutex<CpuOverflowScratch>,
     cpu_stage: Option<HostArena>,
+    pf_target: Vec<Option<usize>>,
+    pf_lg: Option<Buf>,
+    pf_host: Option<HostArena>,
     // Shared scratch buffers
     emb: Buf,
     streams: Buf,
@@ -2424,6 +2506,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                                     resident: None,
                                     last_used: 0,
                                     promoting: false,
+                                    prefetched_unused: false,
                                 });
                             }
                         }
@@ -2605,6 +2688,37 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         Some(AsyncPromoter::new(&g.model, &hfx, &remotes, placement.cache_stage_bytes)?)
     } else {
         None
+    };
+    let mut pf_target = vec![None; layer_ds.len()];
+    let (pf_lg, pf_host) = if placement.use_exp_cache && promoter.is_some() && prefetch_on() {
+        let moe_lis: Vec<usize> = layer_ds
+            .iter()
+            .enumerate()
+            .filter_map(|(li, ld)| matches!(&ld.ffn, FfnD::Moe(m) if m.cache.is_some()).then_some(li))
+            .collect();
+        let la = prefetch_lookahead();
+        let min_l = prefetch_min_layer();
+        for (p, &li) in moe_lis.iter().enumerate() {
+            if p + la < moe_lis.len() {
+                let dst = moe_lis[p + la];
+                if dst >= min_l {
+                    pf_target[li] = Some(dst);
+                }
+            }
+        }
+        let pf_bytes = NMAX * cfg.num_experts * 4;
+        let lg_b = Buf::new(pf_bytes.max(64))?;
+        let host_b = HostArena::new(pf_bytes.next_multiple_of(256)).ok();
+        let n_pf = pf_target.iter().filter(|x| x.is_some()).count();
+        tracing::info!(
+            "mistral_large5 zero-shot lookahead prefetch enabled: {n_pf} layers (lookahead={la}, M={}, max={}, min_layer={min_l}, q={})",
+            prefetch_m(),
+            prefetch_max(),
+            prefetch_q(),
+        );
+        (Some(lg_b), host_b)
+    } else {
+        (None, None)
     };
 
     // Build optional 4-GPU VRAM-resident native depth-3 MTP drafter (`has_cpu_dec = false`).
@@ -2924,6 +3038,9 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             prefault_exps: Vec::new(),
         }),
         cpu_stage,
+        pf_target,
+        pf_lg,
+        pf_host,
         emb,
         streams,
         x,
@@ -4712,6 +4829,7 @@ impl AsyncPromoter {
         let c0 = super::super::ctx().ok_or("async promoter primary ctx missing")?;
         let n_cards = 1 + remotes.len();
         let ready = Arc::new(Mutex::new(Vec::<ReadyPromo>::new()));
+        let ready_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let job_stage = HostArena::new(256 * 1024).ok();
         let mut txs = Vec::with_capacity(n_cards);
         let mut inflight = Vec::with_capacity(n_cards);
@@ -4728,6 +4846,7 @@ impl AsyncPromoter {
             let inf = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let inf_w = inf.clone();
             let ready_w = ready.clone();
+            let ready_cnt_w = ready_count.clone();
             let model_w = model.clone();
             let h = std::thread::Builder::new()
                 .name(format!("nc-promo-{card}"))
@@ -4773,6 +4892,7 @@ impl AsyncPromoter {
                                 ew2_idx: task.ew2_idx,
                                 j1,
                                 j2,
+                                is_prefetch: task.is_prefetch,
                             },
                             Err(_) => ReadyPromo {
                                 ok: false,
@@ -4784,9 +4904,11 @@ impl AsyncPromoter {
                                 ew2_idx: usize::MAX,
                                 j1: job_zero(),
                                 j2: job_zero(),
+                                is_prefetch: task.is_prefetch,
                             },
                         };
                         ready_w.lock().unwrap().push(rp);
+                        ready_cnt_w.fetch_add(1, Ordering::Release);
                         inf_w.fetch_sub(1, Ordering::Relaxed);
                     }
                     drop(promo_host);
@@ -4804,10 +4926,19 @@ impl AsyncPromoter {
             tx: txs,
             inflight,
             ready,
+            ready_count,
             job_stage,
             job_ring: std::sync::atomic::AtomicUsize::new(0),
             handles,
         })
+    }
+
+    fn inflight_of(&self, card: usize) -> usize {
+        if card < self.inflight.len() {
+            self.inflight[card].load(Ordering::Relaxed)
+        } else {
+            usize::MAX
+        }
     }
 
     fn can_accept(&self, card: usize, max_inflight: usize) -> bool {
@@ -4833,13 +4964,19 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
     let Some(promoter) = &d.promoter else {
         return Ok(());
     };
+    if promoter.ready_count.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
     let mut ready = {
         let mut q = promoter.ready.lock().unwrap();
         if q.is_empty() {
+            promoter.ready_count.store(0, Ordering::Release);
             return Ok(());
         }
         let take = q.len().min(512);
-        q.drain(..take).collect::<Vec<_>>()
+        let out = q.drain(..take).collect::<Vec<_>>();
+        promoter.ready_count.store(q.len(), Ordering::Release);
+        out
     };
     ready.sort_unstable_by_key(|r| (r.card, r.li));
     let hj = std::mem::size_of::<HyJob>();
@@ -4928,7 +5065,16 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
                 ExpHome::Peer(rp.card - 1)
             };
             cache.slots[rp.slot_idx].resident = Some(rp.new_e);
-            cache.slots[rp.slot_idx].last_used = cache.tick;
+            if rp.is_prefetch {
+                cache.slots[rp.slot_idx].last_used = cache.tick.saturating_sub(4);
+                cache.slots[rp.slot_idx].prefetched_unused = true;
+                if prof() {
+                    PREFETCH_COMMIT.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                cache.slots[rp.slot_idx].last_used = cache.tick;
+                cache.slots[rp.slot_idx].prefetched_unused = false;
+            }
             cache.homes[rp.new_e] = new_home;
             cache.exp_to_slot[rp.new_e] = Some(rp.slot_idx);
             cache.promotions += 1;
@@ -4938,6 +5084,7 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
         } else {
             if rp.slot_idx < cache.slots.len() {
                 cache.slots[rp.slot_idx].resident = None;
+                cache.slots[rp.slot_idx].prefetched_unused = false;
             }
             cache.free_count += 1;
         }
@@ -4979,6 +5126,12 @@ fn update_cache_decode(
         cache.hit_count[e] = cache.hit_count[e].saturating_add(1);
         cache.record_access(e);
         if let Some(sidx) = cache.exp_to_slot[e] {
+            if cache.slots[sidx].prefetched_unused {
+                cache.slots[sidx].prefetched_unused = false;
+                if prof() {
+                    PREFETCH_HITS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             cache.slots[sidx].last_used = tick;
             cache.hits += 1;
             hits_tok += 1;
@@ -5059,9 +5212,11 @@ fn update_cache_decode(
                             ew2_cols: ew2.cols(),
                             exp_dim: cfg.exp_hidden_dim,
                             lat_dim: cfg.latent_dim,
+                            is_prefetch: false,
                         };
                         cache.free_count -= 1;
                         cache.slots[sidx].promoting = true;
+                        cache.slots[sidx].prefetched_unused = false;
                         cache.inflight_exps[new_e] = true;
                         if !promoter.enqueue(task) {
                             cache.free_count += 1;
@@ -5156,6 +5311,7 @@ fn update_cache_decode(
                         }
                         cache.slots[sidx].resident = None;
                         cache.slots[sidx].promoting = true;
+                        cache.slots[sidx].prefetched_unused = false;
                         cache.inflight_exps[new_e] = true;
                         let [ew1, ew2] = &m_cpu.experts[new_e];
                         let task = PromoTask {
@@ -5173,6 +5329,7 @@ fn update_cache_decode(
                             ew2_cols: ew2.cols(),
                             exp_dim: cfg.exp_hidden_dim,
                             lat_dim: cfg.latent_dim,
+                            is_prefetch: false,
                         };
                         if !promoter.enqueue(task) {
                             cache.free_count += 1;
@@ -5397,6 +5554,7 @@ fn update_cache_prefill(
                         ew2_cols: ew2.cols(),
                         exp_dim: cfg.exp_hidden_dim,
                         lat_dim: cfg.latent_dim,
+                        is_prefetch: false,
                     };
                     if !promoter.enqueue(task) {
                         cache.free_count += 1;
@@ -5456,6 +5614,7 @@ fn update_cache_prefill(
                     ew2_cols: ew2.cols(),
                     exp_dim: cfg.exp_hidden_dim,
                     lat_dim: cfg.latent_dim,
+                    is_prefetch: false,
                 };
                 cache.free_count -= 1;
                 cache.slots[sidx].promoting = true;
@@ -5507,6 +5666,7 @@ struct OvMoeState {
     bpj_w1: i32,
     bpj_w2: i32,
     kd_use: (Option<usize>, Option<usize>),
+    pf_target: Option<usize>,
 }
 
 /// Launch MoE router gate, latent down-projection, top-k job setup, `ev_route`, and CPU staging.
@@ -5607,6 +5767,30 @@ unsafe fn launch_moe_route_decode(
             c.record_event(d.ev_route)?;
         }
     }
+    let mut pf_target = None;
+    if run_cpu_dec
+        && n <= NMAX
+        && let Some(target_li) = d.pf_target.get(li).copied().flatten()
+        && d.promoter.is_some()
+        && let (Some(pf_lg), Some(pf_host)) = (&d.pf_lg, &d.pf_host)
+        && let Some(FfnD::Moe(m_next)) = d.layers.get(target_li).map(|ld| &ld.ffn)
+        && m_next.cache.is_some()
+    {
+        let pf_bytes = n * e_cnt * 4;
+        if let Some(dst) = pf_host.host_mut(0, pf_bytes) {
+            unsafe {
+                c.launch(
+                    f.fmv,
+                    (e_cnt.div_ceil(8) as u32, n as u32),
+                    256,
+                    0,
+                    kargs!(m_next.gate.ptr, e_i, dim_i, d.sc_x.ptr, pf_lg.ptr, one_f, n_i),
+                )?;
+                get_async(dst, pf_lg.ptr, c.stream)?;
+            }
+            pf_target = Some(target_li);
+        }
+    }
     let cpu_staged = if run_cpu_dec {
         enqueue_cpu_overflow_inputs(c, d, cfg, n)?
     } else {
@@ -5620,7 +5804,180 @@ unsafe fn launch_moe_route_decode(
         bpj_w1,
         bpj_w2,
         kd_use,
+        pf_target,
     })
+}
+
+/// Queue zero-shot lookahead prefetches (`W_gate[target_li] @ sc_x[li] + bias[target_li]`)
+/// into `AsyncPromoter` using the scores already copied onto pinned `pf_host` alongside `ev_cpu`.
+fn enqueue_lookahead_prefetch(
+    c: &Ctx,
+    d: &Dev,
+    target_li: usize,
+    m_next: &MoeD,
+    m_cpu_next: &crate::nemochonk::MoeLayer,
+    cfg: &Cfg,
+    n: usize,
+) -> Res<()> {
+    let (Some(promoter), Some(pf_host), Some(cache_mtx)) = (&d.promoter, &d.pf_host, &m_next.cache) else {
+        return Ok(());
+    };
+    let e_cnt = cfg.num_experts;
+    let pf_bytes = n * e_cnt * 4;
+    let Some(raw) = pf_host.host_read(0, pf_bytes) else {
+        return Ok(());
+    };
+    let logits = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<f32>(), n * e_cnt) };
+    let mut best_scores = vec![f32::NEG_INFINITY; e_cnt];
+    for r in 0..n {
+        let row = &logits[r * e_cnt..(r + 1) * e_cnt];
+        for (e, bs) in best_scores.iter_mut().enumerate() {
+            let bias = m_cpu_next.router_biases.get(e).copied().unwrap_or(0.0);
+            let s = row[e] + bias;
+            if s > *bs {
+                *bs = s;
+            }
+        }
+    }
+    let m_top = (prefetch_m() + 6 * n.saturating_sub(1)).min(32).min(e_cnt);
+    let mut order: Vec<usize> = (0..e_cnt).collect();
+    let mid = m_top.saturating_sub(1);
+    order.select_nth_unstable_by(mid, |&a, &b| best_scores[b].total_cmp(&best_scores[a]));
+    order.truncate(m_top);
+    order.sort_unstable_by(|&a, &b| best_scores[b].total_cmp(&best_scores[a]));
+
+    let pf_q = prefetch_q();
+    let max_pf = prefetch_max();
+    let mut cache = cache_mtx.lock().unwrap();
+    if cache.slots.is_empty() {
+        return Ok(());
+    }
+    let tick = cache.tick;
+    let nslots = cache.slots.len();
+    let slot_bytes = cache.slot_bytes;
+    let hj = std::mem::size_of::<HyJob>();
+    let mut queued = 0usize;
+
+    for &new_e in &order {
+        if queued >= max_pf {
+            break;
+        }
+        if new_e >= cache.homes.len()
+            || cache.exp_to_slot[new_e].is_some()
+            || cache.inflight_exps[new_e]
+        {
+            continue;
+        }
+        let [ew1, ew2] = &m_cpu_next.experts[new_e];
+        if ew1.model_dtype() != Some(cortiq_core::TensorDtype::Q4TiledP)
+            || ew2.model_dtype() != Some(cortiq_core::TensorDtype::Q4TiledP)
+            || ew1.model_idx().is_none()
+            || ew2.model_idx().is_none()
+        {
+            continue;
+        }
+        let free_slot = cache
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, pf_q))
+            .min_by_key(|(_, s)| promoter.inflight_of(s.card))
+            .map(|(i, _)| (i, false));
+        let pick = free_slot.or_else(|| {
+            cache
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    !s.promoting
+                        && s.last_used + 4 <= tick
+                        && promoter.can_accept(s.card, pf_q)
+                        && s.resident.is_some_and(|re| {
+                            !order.contains(&re)
+                                && (s.prefetched_unused
+                                    || cache.freq[re] <= 1
+                                    || tick.saturating_sub(s.last_used) >= 8)
+                        })
+                })
+                .min_by_key(|(_, s)| {
+                    let re = s.resident.unwrap();
+                    (
+                        promoter.inflight_of(s.card),
+                        !s.prefetched_unused,
+                        cache.freq[re],
+                        s.last_used,
+                    )
+                })
+                .map(|(i, _)| (i, true))
+        });
+        let Some((sidx, is_evict)) = pick else {
+            break;
+        };
+        let card = cache.slots[sidx].card;
+        let base_ptr = cache.slots[sidx].base_ptr;
+        let prev_opt = if is_evict {
+            let prev = cache.slots[sidx].resident.unwrap();
+            {
+                let _guard = if card > 0 {
+                    Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
+                } else {
+                    None
+                };
+                let stream = if card == 0 { c.stream } else { d.remotes[card - 1].c.stream };
+                let (w1p, w2p) = if card == 0 {
+                    (m_next.w1_tab.ptr, m_next.w2_tab.ptr)
+                } else {
+                    let rl = d.remotes[card - 1].layers[target_li].as_ref().unwrap();
+                    (rl.w1_tab.ptr, rl.w2_tab.ptr)
+                };
+                unsafe {
+                    cu::memset_d8_async(w1p + (prev * hj) as u64, 0, hj, stream).map_err(derr)?;
+                    cu::memset_d8_async(w2p + (prev * hj) as u64, 0, hj, stream).map_err(derr)?;
+                }
+            }
+            cache.homes[prev] = ExpHome::CpuPool;
+            cache.exp_to_slot[prev] = None;
+            cache.slots[sidx].resident = None;
+            Some(prev)
+        } else {
+            cache.free_count -= 1;
+            None
+        };
+        let _ = nslots;
+        cache.slots[sidx].promoting = true;
+        cache.slots[sidx].prefetched_unused = false;
+        cache.inflight_exps[new_e] = true;
+        let task = PromoTask {
+            li: target_li,
+            slot_idx: sidx,
+            new_e,
+            card,
+            base_ptr,
+            slot_bytes,
+            ew1_idx: ew1.model_idx().unwrap(),
+            ew1_rows: ew1.rows(),
+            ew1_cols: ew1.cols(),
+            ew2_idx: ew2.model_idx().unwrap(),
+            ew2_rows: ew2.rows(),
+            ew2_cols: ew2.cols(),
+            exp_dim: cfg.exp_hidden_dim,
+            lat_dim: cfg.latent_dim,
+            is_prefetch: true,
+        };
+        if !promoter.enqueue(task) {
+            cache.slots[sidx].promoting = false;
+            cache.inflight_exps[new_e] = false;
+            if prev_opt.is_none() {
+                cache.free_count += 1;
+            }
+        } else {
+            queued += 1;
+            if prof() {
+                PREFETCH_SENT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Dispatch decode MoE experts across peer GPUs asynchronously; restores primary context via RAII.
@@ -6053,6 +6410,7 @@ unsafe fn finish_moe_cpu_and_combine_decode(
     li: usize,
     m: &MoeD,
     m_cpu: &crate::nemochonk::MoeLayer,
+    layers_cpu: &[Layer],
     cfg: &Cfg,
     n: usize,
     ov: &OvMoeState,
@@ -6114,6 +6472,12 @@ unsafe fn finish_moe_cpu_and_combine_decode(
         };
         if n == 1 && prof() && dec_picks_len > 0 {
             record_router_skew(li, &dec_picks[..dec_picks_len], homes_ref);
+        }
+        if let Some(target_li) = ov.pf_target
+            && let (Some(ld_next), Some(lc_next)) = (d.layers.get(target_li), layers_cpu.get(target_li))
+            && let (FfnD::Moe(m_next), FfnBlock::Moe(m_cpu_next)) = (&ld_next.ffn, &lc_next.ffn)
+        {
+            enqueue_lookahead_prefetch(c, d, target_li, m_next, m_cpu_next, cfg, n)?;
         }
         if has_cpu {
             had_cpu_work = eval_cpu_overflow_moe(
@@ -6202,6 +6566,9 @@ unsafe fn maybe_start_moe_overlap(
         && moe_overlap_on()
         && let FfnD::Moe(m) = ffn
     {
+        if d.promoter.is_some() && prefetch_on() {
+            drain_ready_promos(c, d)?;
+        }
         let ov = unsafe { launch_moe_route_decode(c, d, li, m, cfg, sc_planes, n)? };
         if ov.has_peers {
             unsafe { launch_peer_moe_decode(c, d, li, cfg, n, ov.bpj_w1, ov.bpj_w2)? };
@@ -6730,7 +7097,7 @@ unsafe fn run_step(
                         if ov.run_cpu_dec || ov.has_peers {
                             launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
                         }
-                        finish_moe_cpu_and_combine_decode(c, d, li, m, m_cpu, cfg, n, ov)?;
+                        finish_moe_cpu_and_combine_decode(c, d, li, m, m_cpu, layers_cpu, cfg, n, ov)?;
                         st(c, 6, is_big, &mut tp)?;
                         if !(ov.run_cpu_dec || ov.has_peers) {
                             launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
@@ -7110,6 +7477,9 @@ unsafe fn run_step(
                         }
                     } else {
                         // Non-overlapped small / decode MoE path (n <= NMAX).
+                        if d.promoter.is_some() && prefetch_on() {
+                            drain_ready_promos(c, d)?;
+                        }
                         let ov = unsafe {
                             launch_moe_route_decode(c, d, li, m, cfg, &sc_planes, n)?
                         };
@@ -7125,7 +7495,7 @@ unsafe fn run_step(
                                 launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
                                 shared_done = true;
                             }
-                            finish_moe_cpu_and_combine_decode(c, d, li, m, m_cpu, cfg, n, &ov)?;
+                            finish_moe_cpu_and_combine_decode(c, d, li, m, m_cpu, layers_cpu, cfg, n, &ov)?;
                         }
                     }
                     st(c, 6, is_big, &mut tp)?;
@@ -7734,6 +8104,7 @@ unsafe fn run_mtp_step(
             bpj_w1,
             bpj_w2,
             kd_use: m.kd,
+            pf_target: None,
         };
         launch_primary_moe_decode(c, d, m, cfg, n, &ov_mtp)?;
         launch_shared_decode(c, d, m, cfg, &sc_pl, n)?;
