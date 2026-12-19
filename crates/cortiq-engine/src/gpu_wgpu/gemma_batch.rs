@@ -1615,7 +1615,7 @@ pub(crate) fn sandwich_pipe(c: &Ctx, hidden: usize) -> Option<&Pipe> {
         .as_ref()
 }
 
-type Pipe = (wgpu::ComputePipeline, wgpu::BindGroupLayout);
+pub(crate) type Pipe = (wgpu::ComputePipeline, wgpu::BindGroupLayout);
 
 pub(crate) struct Pipes {
     pub(crate) rope: Pipe,

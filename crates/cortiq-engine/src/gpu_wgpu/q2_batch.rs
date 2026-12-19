@@ -6,7 +6,7 @@
 //! A verify's few rows go through `ROWS` instead: the decode matvec with the weight read once for four of them, where
 //! the tile GEMM took 410 ms for Muse Glimmer's gate and up whatever the number of rows.
 //!
-//! Only for a model that asks (`gpu::enter_batch_q2_units`); `CMF_BATCH_Q2=0|1` overrides it for any file.
+//! Only for a model that asks (`gpu::enter_batch_tuned`); `CMF_BATCH_Q2=0|1` overrides it for any file.
 
 use super::*;
 
@@ -229,7 +229,7 @@ pub(super) fn on() -> bool {
         Ok("1") => Some(true),
         _ => None,
     });
-    env.unwrap_or_else(crate::gpu::batch_q2_units)
+    env.unwrap_or_else(crate::gpu::batch_tuned)
 }
 
 pub(super) fn pipe(c: &Ctx) -> Option<Arc<wgpu::ComputePipeline>> {

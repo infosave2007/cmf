@@ -1129,6 +1129,7 @@ across every run):
 | `CMF_HYB_HEAD_TC=0\|1` | a `q8_2f` output head on the tensor cores: read once for all rows of a verify, and one copy on the card with the DFlash drafter instead of two (on for Muse Glimmer) |
 | `CMF_HYB_NORM_SPREAD=0\|1` | a decode row's sandwich norm over several blocks (on for Muse Glimmer) |
 | `CMF_BATCH_Q2=0\|1` | Vulkan: two-bit matrices of a prompt on the matrix units, of a verify read once for four rows (on for Muse Glimmer) |
+| `CMF_BATCH_DEC=0\|1` | Vulkan: a verify's rows through the plain token's attention, side by side (on for Muse Glimmer) |
 | `CMF_CUDA_DEBUG=1` | why a graph declined, and a decode / prompt summary at exit |
 | `CMF_DORY_CUDA=0` | Dory on the CPU under `CMF_GPU=cuda` |
 | `CMF_DORY_BIG=0` | a Dory prompt by the tensor-core matvec, 16 rows at a time |

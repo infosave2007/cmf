@@ -5,7 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.55] — 2026-12-19
+
+### Changed
+- Muse Glimmer on Vulkan: the rows of a draft round's verify go through the plain token's attention, side by side
+  (`CMF_BATCH_DEC=0|1`), and the drafter takes a long prompt's last rows 512 at a time instead of 64.
+- Muse Glimmer's drafter is sent to rest after six rounds slower than plain tokens, not three, and first for 16 tokens,
+  not 32. On an L4 through Vulkan the two changes together take code after a prompt of 16 384 tokens from 12.0 to
+  18.3 tok/s (q4tp) and from 13.0 to 16.8 (q2tp).
+
+### Fixed
+- Engine tests that failed on an NVIDIA card through Vulkan: a Qwen4 loop test and an 8-bit GEMM test held matrix units
+  with f16 operands to an f32 bound, two verify kernels were asked for equal bits, and three `nvg_dev` tests ran beside
+  others that switch `CMF_GPU`.
 
 ## [0.9.54] — 2026-12-19
 

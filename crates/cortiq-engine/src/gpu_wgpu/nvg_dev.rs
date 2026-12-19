@@ -2588,6 +2588,7 @@ mod tests {
     /// epilogue, against an f64 reference.
     #[test]
     fn gemm_variants_match_host() {
+        let _gpu_env = crate::gpu::test_gpu_env_hold();
         if !available() {
             eprintln!("no device — skipped");
             return;
@@ -2679,6 +2680,7 @@ mod tests {
     /// graded spectrum.
     #[test]
     fn sym_eig_top_matches_known_spectrum() {
+        let _gpu_env = crate::gpu::test_gpu_env_hold();
         if !available() {
             eprintln!("no device — skipped");
             return;
@@ -2789,6 +2791,7 @@ mod tests {
     /// and the act-order upper factor of the inverse.
     #[test]
     fn spd_solve_and_uc_match_host() {
+        let _gpu_env = crate::gpu::test_gpu_env_hold();
         if !available() {
             eprintln!("no device — skipped");
             return;

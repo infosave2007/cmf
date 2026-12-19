@@ -39,6 +39,9 @@ pub const NAMESPACE: &str = "dflash.";
 pub const BLOCK_SLACK: usize = 256;
 /// Context rows projected per pass: bounds the joined-taps buffer.
 const CONTEXT_CHUNK: usize = 64;
+/// The same through wgpu's matrix units, which unpack a matrix once a pass: Muse Glimmer's first round after a long
+/// prompt took 1.6 s on an L4 at 64 rows, most of it 36 unpacks of a 221M-weight matrix.
+const CONTEXT_CHUNK_WGPU: usize = 512;
 /// Context rows that may wait unsettled (`queue_context`): 100 KB a row on
 /// the 27B's five tapped layers.
 const PENDING_ROWS: usize = 512;
@@ -1010,15 +1013,19 @@ impl Drafter {
         self.settle_rows(self.first + self.len, &rows, pool);
     }
 
+    fn context_chunk(&self) -> usize {
+        if self.device && cfg!(all(feature = "gpu", not(target_os = "macos"))) { CONTEXT_CHUNK_WGPU } else { CONTEXT_CHUNK }
+    }
+
     fn settle_rows(&mut self, pos: usize, taps: &[f32], pool: Option<&Pool>) {
         let t_settle = std::time::Instant::now();
         let (hs, tw, hd, kv) = (self.g.hidden, self.g.tap_width(), self.g.head_dim, self.g.kv_heads);
         let eps = self.g.eps as f32;
         // the CUDA block's context takes rows a quarter of a thousand at a time
         #[cfg(feature = "cuda")]
-        let per = if crate::gpu::cuda_active() { crate::gpu_cuda::DFLASH_SETTLE_MAX } else { CONTEXT_CHUNK };
+        let per = if crate::gpu::cuda_active() { crate::gpu_cuda::DFLASH_SETTLE_MAX } else { self.context_chunk() };
         #[cfg(not(feature = "cuda"))]
-        let per = CONTEXT_CHUNK;
+        let per = self.context_chunk();
         for (ci, chunk) in taps.chunks(per * tw).enumerate() {
             let (n, at) = (chunk.len() / tw, pos + ci * per);
             // CUDA: the rows made on the card, the host keeping a copy
