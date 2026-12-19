@@ -21,6 +21,7 @@ struct SendPtr(*mut f32);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 impl SendPtr {
+    #[allow(clippy::mut_from_ref)]
     unsafe fn row(&self, off: usize, len: usize) -> &mut [f32] {
         unsafe { std::slice::from_raw_parts_mut(self.0.add(off), len) }
     }
