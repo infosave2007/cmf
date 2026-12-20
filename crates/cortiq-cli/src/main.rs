@@ -10904,15 +10904,19 @@ fn prepare_dsv41_cli_messages(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("DeepSeek-V4.1 source config is missing"))?;
     let vision = VisionConfig::from_source(source).map_err(|e| anyhow::anyhow!(e))?;
-    let mode = if no_think || reasoning_effort.is_none() {
+    // a budget as a number first, then the names an OpenAI client knows too
+    let (named, effort) = match reasoning_effort {
+        Some(e) => match ReasoningEffort::parse(e) {
+            Ok(effort) => (None, Some(effort)),
+            Err(_) => ReasoningEffort::from_client(&serde_json::json!(e)).map_err(|e| anyhow::anyhow!(e))?,
+        },
+        None => (None, None),
+    };
+    let mode = if no_think || reasoning_effort.is_none() || named == Some(ThinkingMode::Chat) {
         ThinkingMode::Chat
     } else {
         ThinkingMode::Thinking
     };
-    let effort = reasoning_effort
-        .map(ReasoningEffort::parse)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!(e))?;
     let messages = messages
         .iter()
         .map(|message| {

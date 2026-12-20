@@ -5,6 +5,31 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.58] — 2026-12-20
+
+### Fixed
+- Reasoning modes: a chat template that refuses the client's `reasoning_effort` no longer ends the request with an error
+  400 ("Unexpected reasoning effort medium"). An agent may send `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+  `max` or a word the model does not know: the nearest mode the template has is taken, and reasoning that is switched
+  off stays off, whatever effort comes with it and after a tool's answer. Checked with the chat templates of all
+  published models; DeepSeek-V4.1-Flash, which has no template, takes the same words.
+- NemoChonk: an upload to the expert cache that fails halfway no longer leaves experts that both a card and the host
+  compute.
+- NemoChonk on CUDA: the picture encoder's weights, when they are not stored as f16, could be overwritten while the card
+  still read them.
+
+### Changed
+- `q8_2f` and int8 models on Tesla V100 and other Volta cards: the 8-bit tiles run on the FP16 tensor cores, inputs in
+  22 bits (`CMF_HYB_WMMA=exact`, the default; `auto` takes 5 to 16 rows in 11 bits and is faster with a drafter, `0` is
+  the former path). A single row is unpacked directly, and the prompt's weights are expanded with whole-line writes on
+  every card. NemoChonk keeps its own 8-bit kernels.
+- NemoChonk: the host computes its experts with AVX-512 where the processor has it (`CMF_HOST_AVX512=0`: AVX2, the same
+  results), and `q2tp` experts use all host threads and are uploaded in the background like the `q4tp` ones.
+
+### Added
+- `CMF_NC_PIN=P` for NemoChonk with more experts than the cards hold: the P % most used experts of each layer stay on
+  the cards and leave the page cache, which keeps the experts the host computes (off by default).
+
 ## [0.9.57] — 2026-12-20
 
 ### Fixed

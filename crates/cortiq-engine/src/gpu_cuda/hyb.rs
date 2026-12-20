@@ -1014,7 +1014,7 @@ impl MmaSet {
     /// The set over rows already under its fields, with the next norm behind
     /// the launch when `tail` is given (a decode row; see [`Self::tail_fn`]).
     unsafe fn run_under(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, tail: u64) -> Res<()> {
-        unsafe { self.run_tiles(c, fx, p, cols, n, true, tail) }
+        unsafe { self.run_tiles(c, fx, p, cols, n, true, tail, wmma_mode()) }
     }
 
     /// The set's decode-row kernel with a norm behind it, when it has one.
@@ -1030,8 +1030,13 @@ impl MmaSet {
 
     /// The window's rows of x (as split planes) through every matrix.
     unsafe fn run(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize) -> Res<()> {
+        unsafe { self.run_at(c, fx, p, cols, n, wmma_mode()) }
+    }
+
+    /// [`Self::run`] with Volta's int8 kernels chosen by the caller (`wm` as in [`wmma_mode`], 0: none).
+    unsafe fn run_at(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, wm: u8) -> Res<()> {
         if self.n > 0 {
-            unsafe { self.run_tiles(c, fx, p, cols, n, false, 0)? };
+            unsafe { self.run_tiles(c, fx, p, cols, n, false, 0, wm)? };
         }
         if let Some(ch) = &self.blr {
             unsafe { ch.run(c, fx, p, n)? };
@@ -1040,7 +1045,7 @@ impl MmaSet {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn run_tiles(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, under: bool, tail: u64) -> Res<()> {
+    unsafe fn run_tiles(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, under: bool, tail: u64, wm: u8) -> Res<()> {
         // one codec's decode row takes one tile a block at any height (A5000,
         // q4tp 5120 x 17408: 76.7 against 80.5 us; 10240 x 5120 49.3 / 56.3)
         // a narrow q4tp matrix: 32 warps a tile at any window size, so a verify
@@ -1052,7 +1057,6 @@ impl MmaSet {
             _ => self.ks16,
         };
         let ks = if narrow { 32 } else if k16 { 16 } else { 8 };
-        let wm = wmma_mode();
         let wm_hit = wm == 4 || wm == 2 || wm == 1 || (wm == 3 && n >= 2);
         if wm_hit && self.kd == Some(1) && tail == 0 && n <= 16 {
             if let Some((o0, o1, sc, cap)) = &fx.wmma_scr {
@@ -1143,9 +1147,9 @@ impl MmaSet {
 }
 
 /// `CMF_HYB_WMMA=0|auto|fast|1|all|exact|exact2`: Volta FP16 Tensor Core kernels for
-/// int8/q8_2f tile sets (`auto` = default on sm_70: 22-bit hi+lo pair for rows 1..=4,
-/// 8-row single-plane power-of-two scaled FP16 for rows 5..=16; `fast`/`1`/`all` =
-/// single-plane rows 1..=16; `exact` = 22-bit hi+lo rows 1..=16; `exact2` = rows 2..=16; `0` = off).
+/// int8/q8_2f tile sets (`exact` = default on sm_70: 22-bit hi+lo pair for rows 1..=16;
+/// `auto` = the pair for rows 1..=4, 8-row single-plane power-of-two scaled FP16 (11 bits) for
+/// rows 5..=16; `fast`/`1`/`all` = single-plane rows 1..=16; `exact2` = rows 2..=16; `0` = off).
 fn wmma_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("CMF_HYB_WMMA").as_deref() {
@@ -1154,7 +1158,7 @@ fn wmma_mode() -> u8 {
         Ok("exact2") => 3,
         Ok("fast") | Ok("1") | Ok("all") => 2,
         Ok("auto") => 4,
-        _ => if super::cc_major() == 7 { 4 } else { 0 },
+        _ => u8::from(super::cc_major() == 7),
     })
 }
 
@@ -12024,6 +12028,12 @@ mod tests {
         let Some(c) = super::super::ctx() else { return };
         c.current().unwrap();
         let fx = load_funcs(c, 4, 64).unwrap();
+        // Volta's one-plane kernels take x as FP16: each value is within 2^-11 of itself, so is the sum of the products
+        let limit = |n: usize| match wmma_mode() {
+            2 if n <= 16 => 2f64.powi(-11),
+            4 if n > 4 && n <= 16 => 2f64.powi(-11),
+            _ => 1e-4,
+        };
         let mut seed = 11u64;
         type Q8 = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
         let q8 = |rows: usize, cols: usize, field: bool, seed: &mut u64| -> Q8 {
@@ -12065,8 +12075,8 @@ mod tests {
                     assert_eq!(got[r * cols + k], f32_to_f16(w(&m, r, k, cols)), "{rows}x{cols} at {r},{k}");
                 }
             }
-            // y = W x over 1, 3 and 11 rows through the tensor-core kernel
-            for n in [1usize, 3, 11] {
+            // y = W x over 1, 3, 6 and 11 rows through the tensor-core kernel (Volta has one for up to 4, 8 and 16)
+            for n in [1usize, 3, 6, 11] {
                 let x: Vec<f32> = (0..n * cols).map(|_| ((lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0) * 37.0).collect();
                 let xb = Buf::from_slice(&x).unwrap();
                 let pl = |_: ()| Buf::new(n * cols * 2 + 64).unwrap();
@@ -12091,7 +12101,7 @@ mod tests {
                             a += p.abs();
                         }
                         let e = (yd[j * rows + r] as f64 - s).abs() / a.max(1e-30);
-                        assert!(e < 1e-4, "{rows}x{cols} n {n} y[{j}][{r}] {} against {s} ({e})", yd[j * rows + r]);
+                        assert!(e < limit(n), "{rows}x{cols} n {n} y[{j}][{r}] {} against {s} ({e})", yd[j * rows + r]);
                     }
                 }
             }
@@ -12109,7 +12119,7 @@ mod tests {
             }
         }
         // a q8_2f pair: two column fields, the up rows under their own
-        // (kind 15), expanded and through the tensor-core kernel (1 and 3 rows)
+        // (kind 15), expanded and through the tensor-core kernel
         for (inter, cols) in [(24usize, 64usize), (1024, 2048)] {
             let g2 = q8(inter, cols, true, &mut seed);
             let u2 = q8(inter, cols, true, &mut seed);
@@ -12123,7 +12133,7 @@ mod tests {
                     assert_eq!(got[r * cols + k], f32_to_f16(w(m, sr, k, cols)), "q8_2f pair at {r},{k}");
                 }
             }
-            for n in [1usize, 3] {
+            for n in [1usize, 3, 6, 11] {
                 let x: Vec<f32> = (0..n * cols).map(|_| ((lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0) * 37.0).collect();
                 let xb = Buf::from_slice(&x).unwrap();
                 let pl = |_: ()| Buf::new(n * cols * 2 + 64).unwrap();
@@ -12149,7 +12159,7 @@ mod tests {
                             a += p.abs();
                         }
                         let e = (yd[j * rows + r] as f64 - s).abs() / a.max(1e-30);
-                        assert!(e < 1e-4, "q8_2f pair {rows}x{cols} n {n} y[{j}][{r}] {} against {s} ({e})", yd[j * rows + r]);
+                        assert!(e < limit(n), "q8_2f pair {rows}x{cols} n {n} y[{j}][{r}] {} against {s} ({e})", yd[j * rows + r]);
                     }
                 }
             }

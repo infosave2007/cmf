@@ -60,3 +60,38 @@ fn an_explicit_effort_passes_through() {
     assert!(text.starts_with("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"));
     assert!(text.ends_with("<|im_start|>assistant\n<think>"));
 }
+
+/// Every mode an agent may send, with tools and after a tool's answer. The template knows `off`, `low`, `high` and
+/// `xhigh` and raises on the rest, and on a switch that contradicts the effort; a request with any of them is served.
+#[test]
+fn every_client_mode_renders_and_off_stays_off() {
+    let t = tok();
+    let user = serde_json::json!({"role": "user", "content": "List the files."});
+    let after_tool = vec![
+        user.clone(),
+        serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+            "function": {"name": "ls", "arguments": {"path": "."}}}]}),
+        serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "a.txt"}),
+    ];
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {"name": "ls", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}
+    })];
+    let efforts = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto", "something new"];
+    for msgs in [&vec![user], &after_tool] {
+        for tools in [None, Some(tools.as_slice())] {
+            for think in [None, Some(true), Some(false)] {
+                for effort in efforts.iter().map(|e| Some(*e)).chain([None]) {
+                    let text = t
+                        .render_chat_json_with_reasoning_effort(msgs, tools, think, effort)
+                        .unwrap_or_else(|| panic!("{effort:?}, thinking {think:?}, tools {}", tools.is_some()));
+                    let off = think == Some(false) || (think.is_none() && matches!(effort, Some("none" | "off")));
+                    let end = if off { "<think></think>" } else { "<think>" };
+                    if think != Some(true) || !matches!(effort, Some("none" | "off")) {
+                        assert!(text.ends_with(end), "{effort:?}, thinking {think:?}: {}", &text[text.len() - 40..]);
+                    }
+                }
+            }
+        }
+    }
+}

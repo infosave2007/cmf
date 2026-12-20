@@ -148,6 +148,8 @@ unsafe fn f16_mat(c: &Ctx, fx: &VitFuncs, stage: &mut Option<Buf>, data: &[f32])
                 kargs!(src, dst.ptr, n),
             )?;
         }
+        // the next matrix goes through the same stage: not before this one is read out of it
+        c.sync()?;
     }
     Ok(dst)
 }
