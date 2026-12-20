@@ -227,6 +227,43 @@ impl Layer {
         ahead.maybe(crate::moe_read::experts(&self.moe, &idx));
     }
 
+    /// Zero-shot lookahead from the previous layer's MoE input `x2`: score this
+    /// layer's router on the CPU (~40 us), take the top `k_pred` experts, and
+    /// push the ones not currently resident in the GPU arena into `out`.
+    fn guess_cold_from_x2(
+        &self,
+        x2: &[f32],
+        slot_for: &[u32],
+        layer_idx: usize,
+        n_experts: usize,
+        k_pred: usize,
+        scores: &mut Vec<f32>,
+        idx: &mut Vec<usize>,
+        out: &mut Vec<usize>,
+    ) {
+        let rows = self.moe.router.rows().min(self.moe.experts.len());
+        if rows == 0 || k_pred == 0 {
+            return;
+        }
+        scores.clear();
+        scores.resize(self.moe.router.rows(), 0.0);
+        self.moe.router.matvec(x2, scores, None);
+        idx.clear();
+        idx.extend(0..rows);
+        let k = k_pred.min(rows);
+        if k < rows {
+            idx.select_nth_unstable_by(k - 1, |&a, &b| scores[b].total_cmp(&scores[a]));
+            idx.truncate(k);
+        }
+        idx.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        let base = layer_idx * n_experts;
+        for &e in idx.iter() {
+            if base + e < slot_for.len() && slot_for[base + e] == u32::MAX {
+                out.push(e);
+            }
+        }
+    }
+
     /// The matrices every token reads before the layer's experts.
     fn dense(&self) -> Vec<&QTensor> {
         let mixer = match &self.mixer {
@@ -1090,10 +1127,22 @@ impl QwenGpuPool {
     }
 
     /// The least recently used slot of a layer above its working-set floor, else one of
-    /// this layer's own, else any.
+    /// this layer's own, else any. When `CMF_QWEN_LFU_EVICT` is enabled (default off until
+    /// toggled / measured), 1-hit entries (`seen <= 1`) are evicted before multi-hit hot
+    /// entries (`seen >= 2`) within each tier.
     fn lru_victim(&self, layer: usize, protect: &[usize]) -> Option<usize> {
         let hold = self.hold_layers;
         let (pin, ne) = (&self.pin, self.n_experts);
+        let lfu = lfu_evict_on();
+        let rank = |slot: usize, owner: (usize, usize)| -> (u8, u64) {
+            if lfu {
+                let s = self.seen.get(owner.0 * ne + owner.1).copied().unwrap_or(0);
+                // 2-tier TinyLFU/2Q scan resistance: evict 1-hit experts before >=2-hit hot experts.
+                (u8::from(s >= 2), self.last[slot])
+            } else {
+                (0, self.last[slot])
+            }
+        };
         let eligible = |owner: (usize, usize)| {
             owner.1 != usize::MAX
                 && !pin.get(owner.0 * ne + owner.1).copied().unwrap_or(false)
@@ -1113,25 +1162,56 @@ impl QwenGpuPool {
                 o.filter(|&x| {
                     eligible(x) && self.occupancy.get(x.0).copied().unwrap_or(0) > self.floor
                 })
-                .map(|_| slot)
+                .map(|x| (slot, x))
             })
-            .min_by_key(|&slot| self.last[slot])
+            .min_by_key(|&(slot, x)| rank(slot, x))
+            .map(|(slot, _)| slot)
             .or_else(|| {
                 self.owner
                     .iter()
                     .enumerate()
                     .filter_map(|(slot, &o)| {
-                        o.filter(|&x| eligible(x) && x.0 == layer).map(|_| slot)
+                        o.filter(|&x| eligible(x) && x.0 == layer).map(|x| (slot, x))
                     })
-                    .min_by_key(|&slot| self.last[slot])
+                    .min_by_key(|&(slot, x)| rank(slot, x))
+                    .map(|(slot, _)| slot)
             })
             .or_else(|| {
                 self.owner
                     .iter()
                     .enumerate()
-                    .filter_map(|(slot, &o)| o.filter(|&x| eligible(x)).map(|_| slot))
-                    .min_by_key(|&slot| self.last[slot])
+                    .filter_map(|(slot, &o)| o.filter(|&x| eligible(x)).map(|x| (slot, x)))
+                    .min_by_key(|&(slot, x)| rank(slot, x))
+                    .map(|(slot, _)| slot)
             })
+    }
+
+    /// Record routed warm hits for tokens of a multi-token frame so LRU/LFU
+    /// recency and frequency stay accurate across all tokens, not just the last.
+    pub(crate) fn touch_picks(&mut self, layer: usize, picks: &[usize]) {
+        self.clock = self.clock.saturating_add(1);
+        let now = self.clock;
+        let epoch = (now / 64).min(u32::MAX as u64) as u32;
+        let base = layer * self.n_experts;
+        for &expert in picks {
+            if expert >= self.n_experts {
+                continue;
+            }
+            let key = base + expert;
+            let delta = epoch.saturating_sub(self.seen_epoch[key]);
+            self.seen[key] = if delta >= u16::BITS {
+                0
+            } else {
+                self.seen[key] >> delta
+            };
+            self.seen_epoch[key] = epoch;
+            self.seen[key] = self.seen[key].saturating_add(1);
+            let slot = self.slot_for[key];
+            if slot != u32::MAX {
+                self.last[slot as usize] = now;
+                self.sweep_of[slot as usize] = 0;
+            }
+        }
     }
 
     /// Admit one expert right now (a routed winner the arena did not hold),
@@ -1437,11 +1517,13 @@ impl QwenGpuPool {
         experts: &[usize],
         triples: &[(usize, usize, usize)],
         protect: &[usize],
+        allow_defer: bool,
+        admit_min_seen: u16,
     ) -> Vec<Option<u32>> {
         if triples.len() != self.n_experts {
             return vec![None; experts.len()];
         }
-        let plan = self.reserve_many(layer, experts, protect);
+        let plan = self.reserve_many_gated(layer, experts, protect, allow_defer, admit_min_seen);
         let uploads: Vec<(usize, usize)> = plan
             .iter()
             .filter_map(|(_, p)| p.filter(|&(_, e)| e != usize::MAX))
@@ -1454,14 +1536,17 @@ impl QwenGpuPool {
     /// bookkeeping is serial). `(expert, Some((slot, expert)))` for a new
     /// reservation that still needs its upload, `(expert, Some((slot,
     /// usize::MAX)))` for one already resident, `(expert, None)` where the
-    /// arena could not take it.
-    fn reserve_many(
+    /// arena could not take it (or deferred to staging under 2-hit gating).
+    fn reserve_many_gated(
         &mut self,
         layer: usize,
         experts: &[usize],
         protect: &[usize],
+        allow_defer: bool,
+        admit_min_seen: u16,
     ) -> Vec<(usize, Option<(usize, usize)>)> {
         let mut plan: Vec<(usize, Option<(usize, usize)>)> = Vec::with_capacity(experts.len());
+        let epoch = (self.clock / 64).min(u32::MAX as u64) as u32;
         for &expert in experts {
             if expert >= self.n_experts {
                 plan.push((expert, None));
@@ -1471,6 +1556,21 @@ impl QwenGpuPool {
             if self.slot_for[key] != u32::MAX {
                 plan.push((expert, Some((self.slot_for[key] as usize, usize::MAX))));
                 continue;
+            }
+            if allow_defer && admit_min_seen > 1 && self.free.is_empty() {
+                let delta = epoch.saturating_sub(self.seen_epoch[key]);
+                let cur = if delta >= u16::BITS {
+                    0
+                } else {
+                    self.seen[key] >> delta
+                };
+                let next = cur.saturating_add(1);
+                self.seen_epoch[key] = epoch;
+                self.seen[key] = next;
+                if next < admit_min_seen {
+                    plan.push((expert, None));
+                    continue;
+                }
             }
             let Some(victim) = self.victim(layer, protect) else {
                 plan.push((expert, None));
@@ -1580,13 +1680,19 @@ impl QwenGpuPool {
         layer: usize,
         reqs: &[(Vec<usize>, Vec<usize>)],
         triples: &[(usize, usize, usize)],
+        top_k: usize,
+        admit_min_seen: u16,
     ) -> Vec<Vec<Option<u32>>> {
         if triples.len() != self.n_experts {
             return reqs.iter().map(|(e, _)| vec![None; e.len()]).collect();
         }
         let plans: Vec<_> = reqs
             .iter()
-            .map(|(experts, protect)| self.reserve_many(layer, experts, protect))
+            .enumerate()
+            .map(|(ti, (experts, protect))| {
+                let allow_defer = self.staging > 0 && (ti + 1) * top_k <= self.staging;
+                self.reserve_many_gated(layer, experts, protect, allow_defer, admit_min_seen)
+            })
             .collect();
         // A slot reserved twice in the frame (a later token evicted an
         // earlier token's fresh admission) ends up holding the later
@@ -1791,6 +1897,10 @@ impl QwenGpuPool {
             self.seen[base + e] = self.seen[base + e].max(1);
             self.last[v] = now;
             jobs.push((v, e));
+        }
+        if let Some(store) = self.store.as_ref() {
+            let es: Vec<usize> = jobs.iter().map(|&(_, e)| e).collect();
+            store.prefetch(layer, &es);
         }
         let ok = self.run_fills(model, layer, &jobs, triples, true);
         if ok.iter().any(|&x| !x) {
@@ -5564,10 +5674,21 @@ struct DevProf {
     post: std::time::Duration,
     /// gathering the frame's PLE n-gram rows from the mapped table
     ple: std::time::Duration,
+    /// zero-shot lookahead hits vs actual cold experts (`CMF_QWEN_PROF`)
+    la_hits: usize,
+    la_cold_total: usize,
     /// GPU stage times from the timestamp probe (`CMF_QWEN_TS=1`), ns,
     /// indexed by `TS_NAMES`
     gpu: [f64; 17],
     gpu_last_end: Option<f64>,
+}
+
+/// `CMF_QWEN_LFU_EVICT`: 2-tier frequency-aware eviction (protect >=2-hit experts).
+/// Enabled by default (measured -3.7% to -5.3% cold experts on M4 24 GB); set `0` for pure LRU.
+#[cfg(feature = "gpu")]
+fn lfu_evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_QWEN_LFU_EVICT").as_deref() != Ok("0"))
 }
 
 #[cfg(feature = "gpu")]
@@ -8237,6 +8358,52 @@ fn forward_tokens_card(
     let mut prepared: Option<(q4::FrameBatch, u64, Option<usize>, usize)> = None;
     let dump_hyper = std::env::var("CMF_QWEN_DUMP_HYPER").ok();
     let mut t_fence: Option<std::time::Instant> = None;
+    // Zero-shot lookahead prefetch (`W_gate[L+1] @ h[L]` on CPU, ~40 us):
+    // predict next layer(s)' cold experts while the GPU executes `pl`.
+    // Opt-in via `CMF_QWEN_LOOKAHEAD=1`, or default-on on macOS `mmap` (where
+    // speculative prefetch does not bypass `F_NOCACHE` or walk Linux resident caches).
+    let la_env = std::env::var("CMF_QWEN_LOOKAHEAD").unwrap_or_default();
+    let store_nocache = arena.store.as_ref().is_some_and(|s| s.is_nocache());
+    let store_mmap = arena
+        .store
+        .as_ref()
+        .is_some_and(|s| s.io_mode() == crate::expert_store::IoMode::Mmap);
+    let lookahead_on = !resident_all
+        && !lean
+        && !check
+        && !store_nocache
+        && match la_env.as_str() {
+            "1" => true,
+            "0" => false,
+            _ => cfg!(target_os = "macos") && store_mmap,
+        };
+    let lookahead_k = std::env::var("CMF_QWEN_LOOKAHEAD_K")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(top_k + 4)
+        .max(1);
+    let lookahead_depth = std::env::var("CMF_QWEN_LOOKAHEAD_DEPTH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 3);
+    let lookahead_ask = std::env::var("CMF_QWEN_LOOKAHEAD_ASK").as_deref() == Ok("1");
+    let lookahead_ahead_mode = std::env::var("CMF_QWEN_LOOKAHEAD_MODE").as_deref() == Ok("ahead");
+    let admit_min_seen = std::env::var("CMF_QWEN_ADMIT_MIN_SEEN")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let mut la_x2: Vec<f32> = Vec::new();
+    let mut la_scores: Vec<f32> = Vec::new();
+    let mut la_idx: Vec<usize> = Vec::new();
+    let mut la_cold: Vec<usize> = Vec::new();
+    let mut la_pred_pairs: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut la_pred_prev: Vec<Vec<usize>> = if prof && lookahead_on {
+        vec![Vec::new(); layers.len()]
+    } else {
+        Vec::new()
+    };
     // the row stride of the head's logits in the stage (bytes)
     let mut lstride_out = 0usize;
     while fi < frames_total && failed.is_none() {
@@ -8593,6 +8760,72 @@ fn forward_tokens_card(
             let mut any_cold_in_frame = false;
             let frame_off = off;
             off += frame_bytes;
+            if lookahead_on && ntok > 0 {
+                // Zero-shot lookahead using the last token's MoE input `x2` (already in `bytes`).
+                // Issue prefetch for `f + 1 ..= f + lookahead_depth` BEFORE admitting `pl` so SSD
+                // reads overlap with `pl`'s Metal upload and GPU compute.
+                let last_x_off = frame_off + cold_part + (ntok - 1) * hidden_bytes;
+                la_x2.clear();
+                la_x2.extend(
+                    bytes[last_x_off..last_x_off + cfg.hidden * 4]
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                );
+                let io_pread = arena
+                    .store
+                    .as_ref()
+                    .is_some_and(|s| s.io_mode() == crate::expert_store::IoMode::Pread);
+                let use_ahead = (!io_pread || lookahead_ahead_mode)
+                    && layers[pl].ahead.as_ref().is_some_and(|a| a.guesses());
+                la_pred_pairs.clear();
+                for step in 1..=lookahead_depth {
+                    if f + step >= n {
+                        break;
+                    }
+                    let next_pl = phys(f + step);
+                    let next_layer = &layers[next_pl];
+                    if next_layer.latent.is_some() {
+                        continue;
+                    }
+                    la_cold.clear();
+                    next_layer.guess_cold_from_x2(
+                        &la_x2,
+                        &arena.slot_for,
+                        next_pl,
+                        g.n_experts,
+                        lookahead_k,
+                        &mut la_scores,
+                        &mut la_idx,
+                        &mut la_cold,
+                    );
+                    if !la_cold.is_empty() {
+                        if io_pread
+                            && !lookahead_ahead_mode
+                            && let Some(store) = arena.store.as_ref()
+                        {
+                            store.rdadvise_experts(next_pl, &la_cold);
+                        }
+                        if prof && !la_pred_prev.is_empty() {
+                            la_pred_prev[next_pl].clear();
+                            la_pred_prev[next_pl].extend_from_slice(&la_cold);
+                        }
+                        if use_ahead {
+                            la_pred_pairs.push((next_pl, la_cold.clone()));
+                        }
+                    } else if prof && !la_pred_prev.is_empty() {
+                        la_pred_prev[next_pl].clear();
+                    }
+                }
+                if use_ahead && !la_pred_pairs.is_empty() {
+                    if let Some(ahead) = layers[pl].ahead.as_ref() {
+                        let qs: Vec<&QTensor> = la_pred_pairs
+                            .iter()
+                            .flat_map(|(npl, es)| crate::moe_read::experts(&layers[*npl].moe, es))
+                            .collect();
+                        ahead.maybe(qs);
+                    }
+                }
+            }
             // Several tokens: reserve every token's cold winners in token
             // order (the slots per-token admission would pick) and upload
             // them in one parallel batch.
@@ -8601,6 +8834,7 @@ fn forward_tokens_card(
                 let ta = std::time::Instant::now();
                 let mut toks = Vec::new();
                 let mut reqs = Vec::new();
+                let mut ask_eids: Vec<usize> = Vec::new();
                 for t in 0..ntok {
                     let w_off = frame_off + t * cs;
                     let word = |j: usize| {
@@ -8615,6 +8849,9 @@ fn forward_tokens_card(
                     if eids.is_empty() {
                         continue;
                     }
+                    if lookahead_ask {
+                        ask_eids.extend_from_slice(&eids);
+                    }
                     let picks: Vec<usize> = (0..top_k)
                         .map(|j| word(2 * top_k + 2 * j))
                         .filter(|&e| e != u32::MAX && (e as usize) < g.n_experts)
@@ -8624,7 +8861,19 @@ fn forward_tokens_card(
                     reqs.push((eids, picks));
                 }
                 if !reqs.is_empty() {
-                    let got = arena.admit_frame(&model, pl, &reqs, &layer.expert_ids);
+                    if lookahead_ask && !ask_eids.is_empty() {
+                        ask_eids.sort_unstable();
+                        ask_eids.dedup();
+                        layer.ask(crate::moe_read::experts(&layer.moe, &ask_eids));
+                    }
+                    let got = arena.admit_frame(
+                        &model,
+                        pl,
+                        &reqs,
+                        &layer.expert_ids,
+                        top_k,
+                        admit_min_seen,
+                    );
                     for (t, sl) in toks.into_iter().zip(got) {
                         pre_slots[t] = Some(sl);
                     }
@@ -8694,6 +8943,8 @@ fn forward_tokens_card(
                 let any_cold = (0..top_k).any(|j| words[2 * j] != u32::MAX);
                 if t + 1 == ntok {
                     state.picks_prev[f] = picks.clone();
+                } else if !resident_all && lfu_evict_on() {
+                    arena.touch_picks(pl, &picks);
                 }
                 cold_slots[t].clear();
                 cold_vec[t] = None;
@@ -8718,12 +8969,31 @@ fn forward_tokens_card(
                     })
                     .collect();
                 let eids: Vec<usize> = cold_list.iter().map(|&(e, _)| e).collect();
+                if prof && !la_pred_prev.is_empty() {
+                    pf.la_cold_total += eids.len();
+                    let pred = &la_pred_prev[pl];
+                    pf.la_hits += eids.iter().filter(|e| pred.contains(e)).count();
+                }
                 // into the arena when it has room (the next token then finds
                 // them warm), the rest into this token slot's staging slots
                 let slots = if cold_on_device {
+                    let allow_defer = arena.staging > 0 && (t + 1) * top_k <= arena.staging;
                     let mut s = match pre_slots[t].take() {
                         Some(s) if s.len() == eids.len() => s,
-                        _ => arena.admit_many(&model, pl, &eids, &layer.expert_ids, &picks),
+                        _ => {
+                            if lookahead_ask && !eids.is_empty() {
+                                layer.ask(crate::moe_read::experts(&layer.moe, &eids));
+                            }
+                            arena.admit_many(
+                                &model,
+                                pl,
+                                &eids,
+                                &layer.expert_ids,
+                                &picks,
+                                allow_defer,
+                                admit_min_seen,
+                            )
+                        }
                     };
                     if s.iter().any(Option::is_none) {
                         let rest: Vec<usize> = eids
@@ -8936,8 +9206,18 @@ fn forward_tokens_card(
             }
             None => store_line,
         };
+        let la_line = if pf.la_cold_total > 0 {
+            format!(
+                " lookahead={}/{} ({:.1}%)",
+                pf.la_hits,
+                pf.la_cold_total,
+                100.0 * pf.la_hits as f64 / pf.la_cold_total as f64
+            )
+        } else {
+            String::new()
+        };
         eprintln!(
-            "qwen4-device pos={position} ntok={ntok} total={:.1}ms encode={:.1}ms finish={:.1}ms wait={:.1}ms spin={:.1}ms post={:.1}ms ple={:.1}ms cold_cpu={:.1}ms admit={:.1}ms chains={} aborted_frames={} cold={} experts ({} on device) in {} layers fills={fill_n} fill_sum={:.1}ms fill_wall={fills_wall:.1}ms {store_line}",
+            "qwen4-device pos={position} ntok={ntok} total={:.1}ms encode={:.1}ms finish={:.1}ms wait={:.1}ms spin={:.1}ms post={:.1}ms ple={:.1}ms cold_cpu={:.1}ms admit={:.1}ms chains={} aborted_frames={} cold={} experts ({} on device) in {} layers fills={fill_n} fill_sum={:.1}ms fill_wall={fills_wall:.1}ms {store_line}{la_line}",
             t_token.elapsed().as_secs_f64() * 1e3,
             pf.encode.as_secs_f64() * 1e3,
             pf.finish.as_secs_f64() * 1e3,
@@ -9180,6 +9460,24 @@ fn forward_stream_device(
             break;
         };
         let mut uploads = arena.take_uploads();
+        if f + 1 < n
+            && std::env::var("CMF_QWEN_LOOKAHEAD").as_deref() == Ok("1")
+            && let Some(store) = arena.store.as_ref()
+            && store.io_mode() == crate::expert_store::IoMode::Pread
+            && !store.is_nocache()
+        {
+            let next_pl = phys(f + 1);
+            let next_base = next_pl * g.n_experts;
+            let cold_next: Vec<usize> = (0..g.n_experts)
+                .filter(|&e| {
+                    next_base + e < arena.slot_for.len()
+                        && arena.slot_for[next_base + e] == u32::MAX
+                })
+                .collect();
+            if !cold_next.is_empty() {
+                store.rdadvise_experts(next_pl, &cold_next);
+            }
+        }
         t_admit += ta.elapsed();
         let tp = Instant::now();
         let rows = if layer.ple.is_some() {

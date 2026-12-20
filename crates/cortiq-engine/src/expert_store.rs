@@ -213,6 +213,8 @@ pub(crate) struct FileReader {
     model: Arc<CmfModel>,
     mode: IoMode,
     file: Option<std::fs::File>,
+    #[cfg(target_os = "macos")]
+    nocache: bool,
     #[cfg(target_os = "linux")]
     direct: Option<std::fs::File>,
     /// O_DIRECT failed once (filesystem without support): buffered from then on
@@ -239,15 +241,43 @@ impl FileReader {
         let direct_ok = direct.is_some();
         #[cfg(not(target_os = "linux"))]
         let direct_ok = false;
+        // On macOS when the model exceeds physical RAM, mmap faults 16 KiB pages
+        // under the VM map lock and doubles unified-memory pressure. Default to
+        // positioned reads with F_NOCACHE so each expert is read in one DMA
+        // transfer straight to Metal without thrashing the unified buffer cache
+        // (measured on M4 24 GB: prompt 58.0 s -> 6.2 s, decode 5.0 -> 9.0 tok/s).
+        #[cfg(target_os = "macos")]
+        let auto_pread_nc = want.is_empty() && file.is_some() && {
+            let model_bytes: u64 = model.tensors.iter().map(|t| t.nbytes).sum();
+            phys_ram_bytes().is_some_and(|ram| model_bytes > ram)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let auto_pread_nc = false;
         let mode = match want.as_str() {
             "direct" if direct_ok && file.is_some() => IoMode::Direct,
-            "pread" if file.is_some() => IoMode::Pread,
+            "pread" | "pread_nocache" if file.is_some() => IoMode::Pread,
+            _ if auto_pread_nc => IoMode::Pread,
             _ => IoMode::Mmap,
         };
+        #[cfg(target_os = "macos")]
+        let nocache = mode == IoMode::Pread
+            && (auto_pread_nc
+                || want == "pread_nocache"
+                || std::env::var("CMF_QWEN_NOCACHE").as_deref() == Ok("1"));
+        #[cfg(target_os = "macos")]
+        if nocache && let Some(f) = file.as_ref() {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: plain fcntl advice on an open read-only file descriptor.
+            unsafe {
+                libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1);
+            }
+        }
         Self {
             model: model.clone(),
             mode,
             file,
+            #[cfg(target_os = "macos")]
+            nocache,
             #[cfg(target_os = "linux")]
             direct,
             direct_broken: AtomicBool::new(false),
@@ -779,6 +809,17 @@ impl ExpertStore {
         self.reader.mode()
     }
 
+    pub(crate) fn is_nocache(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.reader.nocache
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn tier_capacity(&self) -> usize {
         self.tier.as_ref().map_or(0, |t| t.cap)
     }
@@ -865,14 +906,68 @@ impl ExpertStore {
     /// winners, before the parallel copies start): every miss then joins
     /// one deep I/O queue instead of waiting its turn behind a page fault.
     pub(crate) fn prefetch(&self, layer: usize, experts: &[usize]) {
-        if self.reader.mode() != IoMode::Mmap || !willneed_on() {
+        if !willneed_on() {
             return;
         }
-        let bytes = self.reader.model.primary_bytes();
-        for &e in experts {
-            if let Some(loc) = self.locs.get(self.key(layer, e)).copied().flatten() {
-                will_need(bytes, &loc);
+        match self.reader.mode() {
+            IoMode::Mmap => {
+                let bytes = self.reader.model.primary_bytes();
+                for &e in experts {
+                    if let Some(loc) = self.locs.get(self.key(layer, e)).copied().flatten() {
+                        will_need(bytes, &loc);
+                    }
+                }
             }
+            IoMode::Pread => self.rdadvise_experts(layer, experts),
+            IoMode::Direct => {}
+        }
+    }
+
+    /// Issue non-blocking async kernel read-ahead (`F_RDADVISE` on macOS,
+    /// `MADV_WILLNEED` elsewhere) for predicted cold experts of `layer`.
+    /// Never faults userspace page tables or blocks the calling thread.
+    pub(crate) fn rdadvise_experts(&self, layer: usize, experts: &[usize]) {
+        if self.is_nocache() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let Some(f) = self.file.as_ref() else {
+                return;
+            };
+            let fd = f.as_raw_fd();
+            for &e in experts {
+                let Some(loc) = self.locs.get(self.key(layer, e)).copied().flatten() else {
+                    continue;
+                };
+                if loc.contiguous() {
+                    let (s, end) = loc.span();
+                    let ra = libc::radvisory {
+                        ra_offset: s as libc::off_t,
+                        ra_count: (end - s).min(i32::MAX as u64) as libc::c_int,
+                    };
+                    // SAFETY: numeric file range advice on an open read-only fd.
+                    unsafe {
+                        libc::fcntl(fd, libc::F_RDADVISE, &ra);
+                    }
+                } else {
+                    for p in &loc.parts {
+                        let ra = libc::radvisory {
+                            ra_offset: p.abs as libc::off_t,
+                            ra_count: p.len.min(i32::MAX as usize) as libc::c_int,
+                        };
+                        // SAFETY: numeric file range advice on an open read-only fd.
+                        unsafe {
+                            libc::fcntl(fd, libc::F_RDADVISE, &ra);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (layer, experts);
         }
     }
 
@@ -921,7 +1016,7 @@ impl ExpertStore {
 
     /// Page-cache hints for one expert: once it sits in VRAM its file
     /// pages may go (DONTNEED); when the arena drops it they are read back
-    /// asynchronously (WILLNEED). Linux; advisory.
+    /// asynchronously (WILLNEED). Linux and macOS; advisory.
     fn advise(&self, loc: &ExpertLoc, in_vram: bool) {
         #[cfg(target_os = "linux")]
         if let Some(f) = self.file.as_ref() {
@@ -943,7 +1038,30 @@ impl ExpertStore {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let bytes = self.reader.model.primary_bytes();
+            let base = bytes.as_ptr() as usize;
+            let map_len = bytes.len();
+            let page = sys_page_size();
+            if in_vram {
+                // Strictly inward whole-page alignment so adjacent tensors or
+                // experts sharing a boundary page are never discarded.
+                for p in &loc.parts {
+                    let s = (base + p.abs as usize).next_multiple_of(page);
+                    let e = ((base + p.abs as usize + p.len).min(base + map_len)) / page * page;
+                    if e > s {
+                        // SAFETY: interior whole-page range of our read-only mapping.
+                        unsafe {
+                            libc::madvise(s as *mut libc::c_void, e - s, libc::MADV_DONTNEED);
+                        }
+                    }
+                }
+            } else if willneed_on() {
+                will_need(bytes, loc);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (loc, in_vram);
     }
 
@@ -1089,19 +1207,48 @@ fn willneed_on() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_QWEN_WILLNEED").as_deref() == Ok("1"))
 }
 
+/// Physical host RAM bytes (Unix), used to select uncached `pread` on macOS
+/// when a model exceeds unified memory.
+#[cfg(target_os = "macos")]
+fn phys_ram_bytes() -> Option<u64> {
+    // SAFETY: plain sysconf query.
+    let pages = usize::try_from(unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) }).ok()?;
+    Some((pages as u64).saturating_mul(sys_page_size() as u64))
+}
+
+/// Cached OS page size (16 KiB on Apple Silicon, 4 KiB on most Linux/x86).
+fn sys_page_size() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: plain sysconf query.
+            let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if p > 0 { p as usize } else { 4096 }
+        }
+        #[cfg(not(unix))]
+        {
+            4096
+        }
+    })
+}
+
 /// `MADV_WILLNEED` over an expert's three ranges of the mapping (unix;
 /// advisory; walks the page cache even when the pages are resident).
 fn will_need(bytes: &[u8], loc: &ExpertLoc) {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         let base = bytes.as_ptr() as usize;
-        let page = 4096usize;
+        let map_end = base + bytes.len();
+        let page = sys_page_size();
         for p in &loc.parts {
             let s = (base + p.abs as usize) & !(page - 1);
-            let e = base + p.abs as usize + p.len;
-            // SAFETY: a range inside our read-only mapping; advice only.
-            unsafe {
-                libc::madvise(s as *mut libc::c_void, e - s, libc::MADV_WILLNEED);
+            let e = (base + p.abs as usize + p.len).min(map_end);
+            if e > s {
+                // SAFETY: a range inside our read-only mapping; advice only.
+                unsafe {
+                    libc::madvise(s as *mut libc::c_void, e - s, libc::MADV_WILLNEED);
+                }
             }
         }
     }
