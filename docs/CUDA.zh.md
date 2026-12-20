@@ -924,7 +924,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_QWEN_QSA_UNION=0`、`CMF_QWEN_SCAN_TC=0`、`CMF_QWEN_SCAN_B=0`、`CMF_QWEN_HC_UF=0` | 提示词：稠密注意力；f32 的 delta 规则，或每步一个 token；超连接的折叠改为单独的 GEMM 和启动 |
 | `CMF_QWEN_CUDA_CHUNK=N` | 该模型每块的提示词行数（`CMF_CUDA_BATCH` 对其无效）：36 GB 及以上 8192，以下 4096，26 GB 以下按层优先提示词为 2048（否则 1024） |
 | `CMF_QWEN_DFLASH_KEEP=P` | DFlash 一轮只保留成立概率不低于该值的草稿。默认 0.4 |
-| `CMF_DFLASH=0`、`CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B 不使用旁边的 DFlash 文件；由 MTP 头起草。通过 Metal 时也会自动使用该文件，通过 Vulkan 时需设 `CMF_DFLASH=1` |
+| `CMF_DFLASH=0`、`CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B 不使用旁边的 DFlash 文件；由 MTP 头起草。Apple M5 上也会自动使用该文件，其他不用 CUDA 的显卡需设 `CMF_DFLASH=1` |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |
 | `CMF_NC_CTX=N` | NemoChonk 的窗口，显卡和服务器共用：否则用 `CMF_MAX_SEQ`，默认 16 384 |

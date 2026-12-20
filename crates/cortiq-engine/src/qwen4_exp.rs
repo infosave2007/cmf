@@ -6127,14 +6127,14 @@ fn model_of(layers: &[Layer]) -> Option<Arc<CmfModel>> {
     layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
 }
 
-/// Whether the wgpu path should load `<stem>.dflash.cmf` beside the target file: by default on an Apple GPU, where it
-/// was measured (M5), elsewhere with `CMF_DFLASH=1`.
+/// Whether the wgpu path should load `<stem>.dflash.cmf` beside the target file: by default on an Apple M5, where it
+/// was measured, elsewhere with `CMF_DFLASH=1`.
 #[cfg(feature = "gpu")]
 fn wgpu_flash_beside(layers: &[Layer]) -> bool {
     let want = match std::env::var("CMF_DFLASH").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => crate::gpu_wgpu::qwen4::apple_metal(),
+        _ => crate::gpu_wgpu::metal4::m5(),
     };
     want
         && std::env::var("CMF_DFLASH_PICK").as_deref() != Ok("mtp")
@@ -12368,7 +12368,8 @@ mod tests {
         /// embeddings' last f16 bits change. The bound is the one of these kernels' own test (`pair_coop_matches_scalar`);
         /// a loop that went wrong is off by `moved`, half the logits.
         fn card_tol() -> f32 {
-            if crate::gpu_wgpu::coop_matrix_active() { 3e-2 } else { CARD_TOL }
+            let units = crate::gpu_wgpu::coop_matrix_active() || crate::gpu_wgpu::metal4::on();
+            if units { 3e-2 } else { CARD_TOL }
         }
 
         /// One pass through the unrolled path (the slot map of a one-pass adapter is the identity, and the loop

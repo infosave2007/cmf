@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Vulkan.
 - Web chat: pictures for a model that sees, by the clip button, drag and drop or paste.
 - Qwen4-35B-A3B through Metal: pictures from the `.vision.cmf` file, and the DFlash 2 drafter from the `.dflash.cmf` file
-  beside the model (through Vulkan with `CMF_DFLASH=1`).
+  beside the model (unasked on an M5, elsewhere through wgpu with `CMF_DFLASH=1`).
 
 ### Changed
 - NemoChonk on several cards with experts in host memory: Flash `q4tp` on four Tesla V100 goes from 16.8 to 48.2 tok/s
@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`CMF_NC_SPLIT_SHARED=0`: on the first, as before). `CMF_NC_KT=N` with `CMF_KT_LINE=1` prints a step's kernels.
 - Qwen4-35B-A3B on an Apple M5 (macOS 26, Metal 4): a prompt goes through the GPU's matrix units in one command buffer a
   chunk. With 10 GPU cores and `q4tp`, a prompt of 6 000 tokens is read at 540 to 610 tok/s (132 in 0.9.37).
+  `CMF_QWEN_M4=0` turns it off, `CMF_QWEN_M4=1` asks for it on an M3 or M4, where it is not measured.
 
 ### Fixed
 - `cortiq serve` takes requests of up to 64 MB on the chat, completions and Responses addresses; from 2 MB on, about two
