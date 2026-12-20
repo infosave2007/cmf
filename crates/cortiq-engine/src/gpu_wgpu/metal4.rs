@@ -24,6 +24,12 @@ pub(crate) fn active(_c: &Ctx) -> bool {
 
 #[cfg(not(target_os = "macos"))]
 #[inline]
+pub(crate) fn moe_active(_c: &Ctx) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
 pub(crate) fn create_buffer(c: &Ctx, desc: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
     c.device.create_buffer(desc)
 }
