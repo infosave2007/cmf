@@ -191,6 +191,10 @@ details.think div { padding: 0 12px 10px; white-space: pre-wrap; overflow-wrap: 
 .files { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 0 2px; }
 .files .err { color: var(--bad); font-size: 13.5px; }
 .tag .link { margin-left: 6px; }
+.tag.shot { display: inline-flex; align-items: center; gap: 6px; }
+.tag.shot img { width: 36px; height: 36px; object-fit: cover; border-radius: 5px; }
+.pictures { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.pictures img { display: block; max-width: min(100%, 320px); max-height: 260px; border-radius: 8px; }
 .names { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 .room { display: flex; align-items: center; gap: 10px; color: var(--ink-2); font-size: 12.5px; justify-content: center; }
 .room .bar { width: 140px; margin: 0; }

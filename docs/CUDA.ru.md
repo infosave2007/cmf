@@ -1104,7 +1104,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_QWEN_QSA_UNION=0`, `CMF_QWEN_SCAN_TC=0`, `CMF_QWEN_SCAN_B=0`, `CMF_QWEN_HC_UF=0` | при чтении запроса: плотное внимание; дельта-правило в f32 или по токену за шаг; свёртка гиперсвязей отдельными GEMM и запуском |
 | `CMF_QWEN_CUDA_CHUNK=N` | строк запроса в порции для этой модели (`CMF_CUDA_BATCH` на неё не действует): 8192 от 36 ГБ, ниже 4096, до 26 ГБ — 2048 при послойном чтении промпта (1024 без него) |
 | `CMF_QWEN_DFLASH_KEEP=P` | раунд DFlash оставляет черновики, которые устоят с вероятностью не ниже этой. По умолчанию 0,4 |
-| `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B без лежащего рядом файла DFlash; черновики пишет голова MTP |
+| `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B без лежащего рядом файла DFlash; черновики пишет голова MTP. На Apple M5 файл тоже берётся сам, на остальных картах без CUDA только с `CMF_DFLASH=1` |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` и путь перплексии оценивают стек Fast Code по одному шагу генерации, а не чанками промпта на карте |
 | `CMF_DSV41_ROWS=N` | строк промпта DeepSeek-V4.1 на вызов: по умолчанию 512 на CUDA (не больше 1024), 64 на wgpu (не больше 256) |
 | `CMF_NC_CTX=N` | окно NemoChonk, и на карте, и у сервера: иначе `CMF_MAX_SEQ`, по умолчанию 16 384 |

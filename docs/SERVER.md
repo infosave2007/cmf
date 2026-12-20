@@ -40,7 +40,7 @@ is kept for the next visit. The page loads nothing from other sites, so it works
 | page | what it shows |
 |---|---|
 | `/` | the speed of the answer and of reading the prompt, requests, memory of the card, the speed of the last 30 answers, the model's facts |
-| `/chat` | a conversation with the model: streamed, the reasoning apart from the answer, text files to ask about, how much of the context the talk takes, Save as a file |
+| `/chat` | a conversation with the model: streamed, the reasoning apart from the answer, text files and, for a model that sees, pictures to ask about (the clip button, drag and drop, paste), how much of the context the talk takes, Save as a file |
 | `/test` | a test of the model on this computer: the speed of writing and of reading texts up to 64 000 tokens, ten tasks with known answers, the wait in everyday jobs; a picture to share and the history of the last ten runs |
 | `/settings` | the model, its instructions and sampling, the context window, the device and memory: see below |
 | `/api-monitor` | the last 200 requests: client, result, tokens, speed, time to the first token, errors |

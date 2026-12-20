@@ -1,4 +1,4 @@
-//! Zero-copy Metal 4 `matmul2d` bridge for `gpu_wgpu::qwen4` on Apple9 / Apple10 (M5).
+//! Zero-copy Metal 4 `matmul2d` bridge for `gpu_wgpu::qwen4` on Apple10 (M5), by `CMF_QWEN_M4=1` on Apple9.
 //!
 //! Buffers created through [`create_buffer`] are backed by `MTLStorageModeShared`
 //! `MTLBuffer`s wrapped into `wgpu::Buffer` via `wgpu_hal::metal`, and retained in
@@ -24,8 +24,20 @@ pub(crate) fn active(_c: &Ctx) -> bool {
 
 #[cfg(not(target_os = "macos"))]
 #[inline]
+pub(crate) fn m5() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
 pub(crate) fn moe_active(_c: &Ctx) -> bool {
     false
+}
+
+/// [`active`] on this process's card.
+#[cfg(test)]
+pub(crate) fn on() -> bool {
+    super::ctx().is_some_and(active)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -66,7 +78,6 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
 
     const M4MSL: &str = include_str!("metal4_msl.metal");
-    const APPLE9: i64 = 1009;
     const APPLE10: i64 = 1010;
     const METAL4: i64 = 5002;
 
@@ -606,14 +617,16 @@ mod imp {
             }
             with_raw_device(c, |dev| {
                 let m4 = supports(dev, METAL4);
-                let hw = match env.as_deref() {
-                    Some("1") => true,
-                    _ => supports(dev, APPLE9),
-                };
-                m4 && hw
+                // Measured on an M5 only, and its operands are f16: an M3 or M4 keeps the f32 kernels unless asked.
+                m4 && (env.as_deref() == Some("1") || supports(dev, APPLE10))
             })
             .unwrap_or(false)
         })
+    }
+
+    /// An M5 or later: the GPU cores have matrix units.
+    pub(crate) fn m5() -> bool {
+        crate::gpu_wgpu::ctx().and_then(|c| with_raw_device(c, |dev| supports(dev, APPLE10))).unwrap_or(false)
     }
 
     pub(crate) fn moe_active(c: &Ctx) -> bool {

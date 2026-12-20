@@ -13405,8 +13405,10 @@ fn ensure_qsa(c: &Ctx, g: &Geom, q: &mut QsaDev, need: usize) -> bool {
                 bytes,
             );
         }
-        q.k = nk;
-        q.v = nv;
+        // the table of Metal buffers would hold the old ones for good
+        for old in [std::mem::replace(&mut q.k, nk), std::mem::replace(&mut q.v, nv)] {
+            super::metal4::forget_buffer(&old);
+        }
         q.cap = new_cap;
     }
     if need >= q.kcap {
@@ -13422,8 +13424,9 @@ fn ensure_qsa(c: &Ctx, g: &Geom, q: &mut QsaDev, need: usize) -> bool {
             0,
             ((q.kcap / cr) * g.index_dim * 4) as u64,
         );
-        q.rawk = nr;
-        q.ckeys = nc;
+        for old in [std::mem::replace(&mut q.rawk, nr), std::mem::replace(&mut q.ckeys, nc)] {
+            super::metal4::forget_buffer(&old);
+        }
         q.kcap = new_cap;
     }
     submit(c, enc.finish());

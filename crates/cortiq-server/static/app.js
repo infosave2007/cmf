@@ -706,20 +706,47 @@ function drawChat() {
   drawRoom();
 }
 
-/** A message with files shows their names; the model gets their text. */
+/** A message with files shows the pictures and the names of the rest; the model gets the files themselves. */
 function userNode(m) {
+  const seen = m.pictures || [];
+  const named = (m.files || []).filter((f) => !seen.some((p) => p.name === f));
   return el("div", { class: "msg user" },
-    m.files && el("div", { class: "names" }, ...m.files.map((f) => el("span", { class: "tag" }, f))), m.shown ?? m.content);
+    seen.length > 0 && el("div", { class: "pictures" }, ...seen.map((p) => el("img", { src: p.url, alt: p.name, title: p.name }))),
+    named.length > 0 && el("div", { class: "names" }, ...named.map((f) => el("span", { class: "tag" }, f))), m.shown ?? m.content);
 }
 
 // ── Files for the next message ───────────────────────────
 
-let files = [];        // {name, text}
+let files = [];        // {name, text}, a picture {name, url}
 let fileTrouble = "";
+
+const canSee = () => Boolean(info && info.capabilities && info.capabilities.vision);
+
+/** A picture as a data URL: upright, no side over 2048 points (a model scales a larger one down), on white where it is transparent. */
+async function readPicture(f) {
+  const bmp = await createImageBitmap(f);
+  const k = Math.min(1, 2048 / Math.max(bmp.width, bmp.height));
+  const c = el("canvas", { width: Math.max(1, Math.round(bmp.width * k)), height: Math.max(1, Math.round(bmp.height * k)) });
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, c.width, c.height);
+  g.imageSmoothingQuality = "high";
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close();
+  // A drawing or a screen stays exact while that is small; a photo is a JPEG.
+  const exact = f.type === "image/jpeg" ? "" : c.toDataURL("image/png");
+  return exact && exact.length < 1.5e6 ? exact : c.toDataURL("image/jpeg", 0.92);
+}
 
 async function addFiles(list) {
   fileTrouble = "";
   for (const f of list) {
+    // An SVG is text to every model.
+    if (f.type.startsWith("image/") && f.type !== "image/svg+xml") {
+      if (!canSee()) { fileTrouble = t("chat.noVision", { f: f.name }); continue; }
+      try { files.push({ name: f.name, url: await readPicture(f) }); } catch { fileTrouble = t("chat.badPicture", { f: f.name }); }
+      continue;
+    }
     // A token is three characters or more; a longer file cannot fit.
     const room = info ? info.connection.context_window * 4 : 1e6;
     if (f.size > room * 2) { fileTrouble = t("chat.fileBig", { f: f.name }); continue; }
@@ -734,7 +761,7 @@ async function addFiles(list) {
 
 function drawFiles() {
   $("files").hidden = !files.length && !fileTrouble;
-  $("files").replaceChildren(...files.map((f) => el("span", { class: "tag" }, f.name,
+  $("files").replaceChildren(...files.map((f) => el("span", { class: f.url ? "tag shot" : "tag" }, f.url && el("img", { src: f.url, alt: "" }), f.name,
     el("button", { type: "button", class: "link", "aria-label": `${t("chat.fileRemove")}: ${f.name}`, onclick: () => { files = files.filter((x) => x !== f); drawFiles(); } }, "×"))),
     ...(fileTrouble ? [el("span", { class: "err" }, fileTrouble)] : []));
 }
@@ -761,12 +788,17 @@ function download(name, type, data) {
 
 function exportChat() {
   const who = { user: t("chat.you"), assistant: info ? info.model.id : "Cortiq" };
-  const text = chat.filter((m) => m.content).map((m) => `## ${who[m.role]}\n\n${m.content}`).join("\n\n");
+  const named = (m) => (m.pictures || []).map((p) => `[${p.name}]`).concat(m.content || []).join("\n\n");
+  const text = chat.filter(named).map((m) => `## ${who[m.role]}\n\n${named(m)}`).join("\n\n");
   download(`cortiq-chat-${new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-")}.md`, "text/markdown", text + "\n");
 }
 
 function saveChat() {
-  keepTab("chat", chat.length ? JSON.stringify(chat.map(({ openThought, ...m }) => m)) : null);
+  const held = (seen) => JSON.stringify(chat.map(({ openThought, pictures, ...m }) => (seen && pictures ? { ...m, pictures } : m)));
+  const all = chat.length ? held(true) : null;
+  keepTab("chat", all);
+  // A tab keeps a few megabytes: past that the pictures go and their names stay.
+  if (all && keepTab("chat") !== all) keepTab("chat", held(false));
 }
 
 function again() {
@@ -779,8 +811,9 @@ function ask(text) {
   text = text.trim();
   if ((!text && !files.length) || abort) return;
   if (files.length) {
-    const held = files.map((f) => `File: ${f.name}\n\n${f.text}`).join("\n\n---\n\n");
-    chat.push({ role: "user", content: text ? `${held}\n\n---\n\n${text}` : held, shown: text, files: files.map((f) => f.name) });
+    const held = files.filter((f) => !f.url).map((f) => `File: ${f.name}\n\n${f.text}`);
+    const pictures = files.filter((f) => f.url);
+    chat.push({ role: "user", content: held.concat(text || []).join("\n\n---\n\n"), shown: text, files: files.map((f) => f.name), ...(pictures.length ? { pictures } : {}) });
     files = [];
   } else chat.push({ role: "user", content: text });
   fileTrouble = "";
@@ -789,9 +822,16 @@ function ask(text) {
   reply();
 }
 
+/** What the model gets of a message: its text, or its pictures and then the text. */
+function content(m) {
+  if (!m.pictures) return m.content || (m.files || []).join(", ");
+  const seen = m.pictures.map((p) => ({ type: "image_url", image_url: { url: p.url } }));
+  return m.content ? [...seen, { type: "text", text: m.content }] : seen;
+}
+
 /** The request as the settings say; the reasoning of earlier turns stays out. */
 function requestBody() {
-  const messages = chat.filter((m) => m.role === "user" || m.content).map((m) => ({ role: m.role, content: m.content }));
+  const messages = chat.filter((m) => m.role === "user" || m.content).map((m) => ({ role: m.role, content: content(m) }));
   const system = $("set-system").value.trim();
   if (system) messages.unshift({ role: "system", content: system });
   const body = { model: info ? info.connection.model_id : "cortiq", messages, stream: true };
@@ -910,6 +950,8 @@ function render() {
   renderTop();
   if (!info || !log) return;
   $("chat-model").textContent = info.model.id;
+  $("attach").title = t(canSee() ? "chat.attachPicture" : "chat.attach");
+  $("attach").setAttribute("aria-label", $("attach").title);
   $("set-max").placeholder = info.connection.max_output_tokens;
   drawRoom();
   if (view === "overview") renderOverview();
@@ -971,6 +1013,13 @@ function wire() {
   $("input").addEventListener("keydown", (e) => {
     // Enter also picks a word of an input method (Chinese): not a send.
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(e.target.value); }
+  });
+  $("input").addEventListener("paste", (e) => {
+    // A copied table or page comes as text and a picture of it: the text goes in.
+    const list = [...e.clipboardData.files];
+    if (!list.length || e.clipboardData.getData("text/plain")) return;
+    e.preventDefault();
+    addFiles(list);
   });
   $("stop").addEventListener("click", () => abort && abort.abort());
   $("chat-save").addEventListener("click", exportChat);

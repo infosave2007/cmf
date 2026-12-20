@@ -1111,7 +1111,7 @@ experts from the disk: 13–15 tok/s. The profile is worth keeping between start
 | `CMF_QWEN_QSA_UNION=0`, `CMF_QWEN_SCAN_TC=0`, `CMF_QWEN_SCAN_B=0`, `CMF_QWEN_HC_UF=0` | the prompt's dense attention; its delta rule in f32, or a token a step; its hyper-connection fold as a GEMM and a launch of its own |
 | `CMF_QWEN_CUDA_CHUNK=N` | prompt rows a chunk for this model (`CMF_CUDA_BATCH` does not apply): 8192 with 36 GB or more, 4096 below, 2048 under 26 GB with layer-major prompt (1024 without) |
 | `CMF_QWEN_DFLASH_KEEP=P` | a DFlash round keeps the drafts likely to stand with at least this chance. Default 0.4 |
-| `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B without the DFlash file that lies beside it; the MTP head drafts instead |
+| `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B without the DFlash file that lies beside it; the MTP head drafts instead. On an Apple M5 the file is taken too, on other cards without CUDA only with `CMF_DFLASH=1` |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` and the perplexity path score a Fast Code stack one decode step at a time instead of in prompt chunks on the card |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 prompt rows a call: 512 by default on CUDA (at most 1024), 64 on wgpu (at most 256) |
 | `CMF_NC_CTX=N` | NemoChonk's window, on the card and in the server: else `CMF_MAX_SEQ`, 16 384 by default |
