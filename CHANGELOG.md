@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- NemoChonk on several cards with experts in host memory: Flash `q4tp` on four Tesla V100 goes from 16.8 to 39.2 tok/s
+  on four fixed prompts, and gives 34.5 on prompts its routing profile has never seen. The host's experts are split
+  between all threads and computed four rows at a time with FMA; a layer's experts are chosen before its attention
+  projection; lookahead prefetch is off by default (`CMF_NC_PREFETCH=1` turns it on); the expert cache forgets twenty
+  times more slowly (`CMF_NC_CACHE_AGE`); with a routing profile the cache slots follow the layers' use
+  (`CMF_NC_DYNAMIC_SLOTS`). `CMF_NC_STAT=1` prints where a step's time goes.
+
 ## [0.9.55] — 2026-12-19
 
 ### Changed

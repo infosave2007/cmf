@@ -97,6 +97,19 @@ fn cache_admit_hits() -> u32 {
     })
 }
 
+/// `CMF_NC_CACHE_AGE=N` (default 160): the use counts of a layer's experts are
+/// halved every N picks a slot. A smaller N forgets sooner, so more experts move
+/// between host memory and the cards.
+fn cache_age() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CMF_NC_CACHE_AGE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(160, |n| n.clamp(1, 1024))
+    })
+}
+
 fn cache_policy_tinylfu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("CMF_NC_CACHE_POLICY").as_deref(), Ok("lru")))
@@ -122,9 +135,11 @@ fn moe_overlap_on() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_NC_MOE_OVERLAP").as_deref() != Ok("0"))
 }
 
+/// `CMF_NC_PREFETCH=1`: experts a later layer may want are sent to the cards
+/// ahead of it. Off by default: the copies hold up the cards' own work.
 fn prefetch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CMF_NC_PREFETCH").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("CMF_NC_PREFETCH").as_deref() == Ok("1"))
 }
 
 fn prefetch_lookahead() -> usize {
@@ -205,6 +220,21 @@ fn nc_profile_save_path() -> Option<std::path::PathBuf> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != "0")
         .map(std::path::PathBuf::from)
+}
+
+/// How many of `slots` each layer gets, from its experts' recorded use: as
+/// many as it has among the `slots` most used experts of all the layers. What
+/// a short record leaves over is spread evenly.
+fn slots_by_use(rows: &[&[u64]], slots: usize) -> Vec<f64> {
+    let mut used: Vec<(u64, usize)> =
+        rows.iter().enumerate().flat_map(|(l, row)| row.iter().filter(|&&c| c > 0).map(move |&c| (c, l))).collect();
+    used.sort_unstable_by(|a, b| b.cmp(a));
+    used.truncate(slots);
+    let mut share = vec![(slots - used.len()) as f64 / rows.len().max(1) as f64; rows.len()];
+    for &(_, l) in &used {
+        share[l] += 1.0;
+    }
+    share
 }
 
 fn load_nc_profile(path: &std::path::Path, n_layers: usize, n_experts: usize) -> Option<Vec<Vec<u64>>> {
@@ -310,9 +340,61 @@ fn cpu_exact_decode() -> bool {
     })
 }
 
+/// `CMF_NC_CPU_FUSED=1`: a decode step's host experts one a thread. By default
+/// the threads share every expert's rows: a layer misses a few experts, fewer
+/// than the threads, and one a thread leaves the rest of them idle.
 fn cpu_fused_decode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CMF_NC_CPU_FUSED").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("CMF_NC_CPU_FUSED").as_deref() == Ok("1"))
+}
+
+/// The experts `active` (number, first row of its output, rows) of a step of
+/// several rows on all the threads together, float rows as a single row's,
+/// into `y_e`. False: not all of them are q4tp, or no float kernel here.
+#[allow(clippy::too_many_arguments)]
+fn eval_host_split(
+    model: &CmfModel,
+    m_cpu: &crate::nemochonk::MoeLayer,
+    active: &[(usize, usize, usize)],
+    by_exp: &[Vec<(usize, f32)>],
+    lat: &[f32],
+    cfg: &Cfg,
+    pool: &Pool,
+    h_e: &mut Vec<f32>,
+    y_e: &mut Vec<f32>,
+) -> bool {
+    use crate::qtensor::{HostBatch, float_activations_scope, tiledp_matmat_host_many_then};
+    let lat_dim = cfg.latent_dim;
+    let inter = m_cpu.experts[active[0].0][0].rows();
+    let q4 = cortiq_core::TensorDtype::Q4TiledP;
+    let bytes = |e: usize, i: usize| {
+        let w = &m_cpu.experts[e][i];
+        w.model_idx().filter(|_| w.model_dtype() == Some(q4)).map(|idx| model.entry_bytes(&model.tensors[idx]))
+    };
+    let rows: usize = active.iter().map(|a| a.2).sum();
+    h_e.resize(rows * inter, 0.0);
+    y_e.resize(rows * lat_dim, 0.0);
+    let toks: Vec<Vec<usize>> = active.iter().map(|&(e, _, _)| by_exp[e].iter().map(|&(t, _)| t).collect()).collect();
+    let at: Vec<Vec<usize>> = active.iter().map(|&(_, first, b)| (first..first + b).collect()).collect();
+    let relu2 = |row: &mut [f32]| row.iter_mut().for_each(|v| *v = clamped_relu2(*v, cfg.clamp_scale));
+    let one = |i: usize, xs: &[&[f32]], offs: &[Vec<usize>], cols: usize, n_out: usize, out: &mut [f32]| {
+        let mut sets = Vec::with_capacity(active.len());
+        let mut rest = out;
+        for (&(e, _, b), x_offs) in active.iter().zip(offs) {
+            let Some(bytes) = bytes(e, i) else { return false };
+            let (out, tail) = rest.split_at_mut(b * n_out);
+            rest = tail;
+            sets.push(HostBatch { dtype: q4, bytes, rows: n_out, x_offs, out });
+        }
+        let then: Option<&(dyn Fn(&mut [f32]) + Sync)> = if i == 0 { Some(&relu2) } else { None };
+        float_activations_scope(|| tiledp_matmat_host_many_then(&mut sets, xs, cols, Some(pool), true, then))
+    };
+    let xs: Vec<&[f32]> = lat.chunks_exact(lat_dim).collect();
+    if !one(0, &xs, &toks, lat_dim, inter, &mut h_e[..rows * inter]) {
+        return false;
+    }
+    let xs: Vec<&[f32]> = h_e[..rows * inter].chunks_exact(inter).collect();
+    one(1, &xs, &at, inter, lat_dim, &mut y_e[..rows * lat_dim])
 }
 
 fn partial_pin_enabled() -> bool {
@@ -545,6 +627,62 @@ fn prof_report_big(n: usize) {
     );
 }
 
+/// `CMF_NC_STAT=1`: where a decode step's time goes, by host clocks alone (no
+/// stream sync, the step runs as it does without it). Printed every 64 steps.
+/// Nanoseconds: wait for the routed picks, page-in of cold host experts, host
+/// experts (page-in included), push of their sum, cache bookkeeping, tail
+/// wait, whole step.
+static STAT_NS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// Steps, rows, picks, picks off the cards, host experts, layers with host
+/// work, promotions.
+static STAT_N: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+fn stat_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("CMF_NC_STAT").as_deref() == Ok("1");
+        crate::qtensor::HOST_PROF_ON.store(on, Ordering::Relaxed);
+        on
+    })
+}
+
+fn stat_ns(i: usize, t: std::time::Instant) {
+    if stat_on() {
+        STAT_NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+fn stat_n(i: usize, n: usize) {
+    if stat_on() {
+        STAT_N[i].fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// One step of `n` rows is over: counts it and prints the last 64.
+fn stat_step(n: usize, t: std::time::Instant) {
+    if !stat_on() {
+        return;
+    }
+    stat_ns(6, t);
+    stat_n(1, n);
+    if (STAT_N[0].fetch_add(1, Ordering::Relaxed) + 1) % 64 != 0 {
+        return;
+    }
+    let ns: Vec<f64> = STAT_NS.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 64e6).collect();
+    let c: Vec<u64> = STAT_N.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+    let per = |v: u64| v as f64 / 64.0;
+    let h: Vec<f64> = crate::qtensor::HOST_PROF.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64).collect();
+    tracing::info!(
+        "nc host, per step: {:.1} jobs of {:.1} ms in all, {:.2} threads at work in them, a thread's first stretch {:.0} us after the start",
+        h[3] / 64.0, h[0] / 64e6, h[1] / h[0].max(1.0), h[2] / h[3].max(1.0) / 1e3 / (host_pool().n_workers() + 1) as f64
+    );
+    tracing::info!(
+        "nc stat, per step of {:.2} rows: {:.1} ms = wait picks {:.1} + page-in {:.1} + host experts {:.1} + push {:.2} + cache {:.2} + tail {:.1} + rest {:.1} | hit {:.1}% | off the cards {:.1} picks, {:.1} experts in {:.1} layers | promotions {:.1}",
+        per(c[1]), ns[6], ns[0], ns[1], ns[2] - ns[1], ns[3], ns[4], ns[5], ns[6] - ns[0] - ns[2] - ns[3] - ns[4] - ns[5],
+        100.0 * (1.0 - c[3] as f64 / c[2].max(1) as f64), per(c[3]), per(c[4]), per(c[5]), per(c[6])
+    );
+}
+
 struct Fx {
     wide_init: cs::CUfunction,
     wide_read_norm: cs::CUfunction,
@@ -769,7 +907,7 @@ impl LayerExpCache {
             *p = p.saturating_add(1);
         }
         self.age_ops += 1;
-        let period = (self.slots.len() as u32 * 8).max(512);
+        let period = (self.slots.len() as u32 * cache_age()).max(512);
         if self.age_ops >= period {
             for f in &mut self.freq {
                 *f >>= 1;
@@ -1659,29 +1797,8 @@ fn plan_placement(
             let loaded_prof = nc_profile_load_path(&g.model.path)
                 .and_then(|p| load_nc_profile(&p, layers.len(), cfg.num_experts));
             let weights: Option<Vec<f64>> = loaded_prof.as_ref().filter(|_| dynamic_slots_on() && force_slots.is_none()).map(|prof| {
-                // Higher Shannon entropy => flatter routing => needs more cache slots to cover the same miss mass.
-                moe_layers
-                    .iter()
-                    .map(|&li| {
-                        let row = &prof[li];
-                        let sum: u64 = row.iter().sum();
-                        if sum == 0 {
-                            return 1.0;
-                        }
-                        let inv = 1.0 / sum as f64;
-                        let ent: f64 = row
-                            .iter()
-                            .filter(|&&v| v > 0)
-                            .map(|&v| {
-                                let p = v as f64 * inv;
-                                -p * p.ln()
-                            })
-                            .sum();
-                        // Blend baseline 1.0 with normalized entropy so low-entropy layers keep a healthy floor.
-                        let max_ent = (row.len().max(2) as f64).ln();
-                        0.5 + (ent / max_ent).clamp(0.0, 1.0)
-                    })
-                    .collect()
+                let rows: Vec<&[u64]> = moe_layers.iter().map(|&li| prof[li].as_slice()).collect();
+                slots_by_use(&rows, tot_slots)
             });
             for (k, &ns) in card_slots.iter().enumerate() {
                 if ns == 0 {
@@ -4255,7 +4372,9 @@ fn eval_cpu_overflow_moe(
             for (dst, &(e, _)) in exps[..k].iter_mut().zip(&scr.picks_cpu[..k]) {
                 *dst = e;
             }
+            let t_page = std::time::Instant::now();
             prefault_cold_experts(model, file, m_cpu, &exps[..k]);
+            stat_ns(1, t_page);
         }
         scr.extra.resize(lat_dim, 0.0);
         scr.extra[..lat_dim].fill(0.0);
@@ -4504,10 +4623,32 @@ fn eval_cpu_overflow_moe(
         if file.is_some() && prefault_on(n <= NMAX) && !active.is_empty() {
             scr.prefault_exps.clear();
             scr.prefault_exps.extend(active.iter().map(|&(e, _, _)| e));
+            let t_page = std::time::Instant::now();
             prefault_cold_experts(model, file, m_cpu, &scr.prefault_exps);
+            if n <= NMAX {
+                stat_ns(1, t_page);
+            }
         }
         let exact = cpu_exact_decode();
-        if active.len() >= 4 {
+        let split = exact
+            && n <= NMAX
+            && !active.is_empty()
+            && active.len() < 4 * pool.n_workers()
+            && !cpu_fused_decode()
+            && eval_host_split(
+                model, m_cpu, &active, &scr.by_exp, &scr.lat[..n * lat_dim], cfg, pool, &mut scr.h_e, &mut scr.y_e,
+            );
+        if split {
+            for &(e, row_off, _) in &active {
+                for (j, &(t, w)) in scr.by_exp[e].iter().enumerate() {
+                    let dst = &mut scr.extra[t * lat_dim..(t + 1) * lat_dim];
+                    let src = &scr.y_e[(row_off + j) * lat_dim..(row_off + j + 1) * lat_dim];
+                    for (a, &v) in dst.iter_mut().zip(src) {
+                        *a += w * v;
+                    }
+                }
+            }
+        } else if active.len() >= 4 {
             #[derive(Clone, Copy)]
             struct MutPtr(*mut f32);
             unsafe impl Send for MutPtr {}
@@ -5337,6 +5478,7 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
                 cache.slots[rp.slot_idx].last_used = cache.tick;
                 cache.slots[rp.slot_idx].prefetched_unused = false;
             }
+            stat_n(6, 1);
             cache.homes[rp.new_e] = new_home;
             cache.exp_to_slot[rp.new_e] = Some(rp.slot_idx);
             cache.promotions += 1;
@@ -6697,6 +6839,7 @@ unsafe fn finish_moe_cpu_and_combine_decode(
             None
         };
         let homes_ref: &[ExpHome] = snap.as_deref().unwrap_or(&m.homes);
+        let t_wait = std::time::Instant::now();
         let has_cpu = if n == 1 {
             let need_picks = (prof() || m.cache.is_some()) && top_k <= dec_picks.len();
             let (has_cpu, plen) = finish_cpu_overflow_decode(
@@ -6730,6 +6873,18 @@ unsafe fn finish_moe_cpu_and_combine_decode(
                 .iter()
                 .any(|&p| (p as usize) < homes_ref.len() && is_cpu(homes_ref[p as usize]))
         };
+        stat_ns(0, t_wait);
+        if stat_on() {
+            let off = |p: i32| (p as usize) < homes_ref.len() && matches!(homes_ref[p as usize], ExpHome::HostArena | ExpHome::CpuPool);
+            let picks = &scr.pidx[..n * top_k];
+            let mut cold: Vec<i32> = picks.iter().copied().filter(|&p| off(p)).collect();
+            stat_n(2, picks.len());
+            stat_n(3, cold.len());
+            stat_n(5, usize::from(!cold.is_empty()));
+            cold.sort_unstable();
+            cold.dedup();
+            stat_n(4, cold.len());
+        }
         if n == 1 && prof() && dec_picks_len > 0 {
             record_router_skew(li, &dec_picks[..dec_picks_len], homes_ref);
         }
@@ -6740,6 +6895,7 @@ unsafe fn finish_moe_cpu_and_combine_decode(
             enqueue_lookahead_prefetch(c, d, target_li, m_next, m_cpu_next, cfg, n)?;
         }
         if has_cpu {
+            let t_host = std::time::Instant::now();
             had_cpu_work = eval_cpu_overflow_moe(
                 &d.model,
                 d.file.as_ref(),
@@ -6750,8 +6906,11 @@ unsafe fn finish_moe_cpu_and_combine_decode(
                 n,
                 &mut scr,
             );
+            stat_ns(2, t_host);
             if had_cpu_work {
+                let t_push = std::time::Instant::now();
                 push_extra_acc(c, d, cfg, n, &scr.extra)?;
+                stat_ns(3, t_push);
             }
         }
         if let Some(s) = snap {
@@ -6797,6 +6956,7 @@ unsafe fn finish_moe_cpu_and_combine_decode(
         };
         run_mmaset_nc(c, &d.hfx, &d.fx, &m.up, &acc_pl, lat_dim, n)?;
     }
+    let t_cache = std::time::Instant::now();
     if n == 1
         && let Some(cache_mtx) = &m.cache
         && dec_picks_len > 0
@@ -6807,11 +6967,21 @@ unsafe fn finish_moe_cpu_and_combine_decode(
     {
         update_cache_decode(c, d, li, m, m_cpu, cfg, &batch_picks[..batch_picks_len], n, cache_mtx)?;
     }
+    stat_ns(4, t_cache);
     Ok(())
 }
 
-/// Start routed MoE decode + peer dispatch early right after Mixer `proj`/`qkv` on shortcut-MoE layers.
-unsafe fn maybe_start_moe_overlap(
+/// The choice of a layer's experts ahead of its mixer's projection, so that
+/// the host's share of them has the projection's time too. `CMF_NC_ROUTE_FIRST=0`: after it.
+fn route_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_ROUTE_FIRST").as_deref() != Ok("0"))
+}
+
+/// Choose the experts of a shortcut-MoE layer and send the choice to the
+/// host: the layer's mixer takes no part in it.
+#[allow(clippy::too_many_arguments)]
+fn start_route(
     c: &Ctx,
     d: &Dev,
     li: usize,
@@ -6829,14 +6999,34 @@ unsafe fn maybe_start_moe_overlap(
         if d.promoter.is_some() && prefetch_on() {
             drain_ready_promos(c, d)?;
         }
+        // SAFETY: the buffers of `d` outlive the stream's work; the route
+        // writes none that a mixer reads or writes.
         let ov = unsafe { launch_moe_route_decode(c, d, li, m, cfg, sc_planes, n)? };
-        if ov.has_peers {
-            unsafe { launch_peer_moe_decode(c, d, li, cfg, n, ov.bpj_w1, ov.bpj_w2)? };
-        }
         st(c, 5, is_big, tp)?;
         return Ok(Some(ov));
     }
     Ok(None)
+}
+
+/// The other cards' share of the chosen experts: after their parts of the
+/// mixer's projection, which the first card waits for.
+#[allow(clippy::too_many_arguments)]
+fn start_peer_experts(
+    c: &Ctx,
+    d: &Dev,
+    li: usize,
+    cfg: &Cfg,
+    n: usize,
+    ov: Option<&OvMoeState>,
+    is_big: bool,
+    tp: &mut std::time::Instant,
+) -> Res<()> {
+    if let Some(ov) = ov.filter(|ov| ov.has_peers) {
+        // SAFETY: as `start_route`; the cards wait for the route's event.
+        unsafe { launch_peer_moe_decode(c, d, li, cfg, n, ov.bpj_w1, ov.bpj_w2)? };
+        st(c, 5, is_big, tp)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6945,6 +7135,9 @@ unsafe fn run_step(
 
         // Mixer
         let mut ov_state: Option<OvMoeState> = None;
+        if route_first() {
+            ov_state = start_route(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)?;
+        }
         match &l.mixer {
             MixerD::Gdp(g) => {
                 let q_dim = cfg.gdp_qk_heads * cfg.gdp_qk_hd;
@@ -7004,7 +7197,10 @@ unsafe fn run_step(
                         cu::memcpy_dtod_async(sp.tape_beta.ptr, d.beta_raw.ptr, n * cfg.gdp_v_heads * cfg.gdp_nh * 4, c.stream).map_err(derr)?;
                     }
                 }
-                ov_state = unsafe { maybe_start_moe_overlap(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)? };
+                if !route_first() {
+                    ov_state = start_route(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)?;
+                }
+                start_peer_experts(c, d, li, cfg, n, ov_state.as_ref(), is_big, &mut tp)?;
 
                 unsafe {
                     let ck_i = cfg.gdp_conv_k as i32;
@@ -7104,7 +7300,10 @@ unsafe fn run_step(
                     }
                 }
                 st(c, 3, is_big, &mut tp)?;
-                ov_state = unsafe { maybe_start_moe_overlap(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)? };
+                if !route_first() {
+                    ov_state = start_route(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)?;
+                }
+                start_peer_experts(c, d, li, cfg, n, ov_state.as_ref(), is_big, &mut tp)?;
 
                 unsafe {
                     let run_sparse = ds.use_sparse && ds.indexer.is_some() && dsa_key_grid > cfg.ix_topk;
@@ -8677,6 +8876,7 @@ fn forward_(
     let mut cr_host = [0i32; 2];
 
     while at < ids.len() {
+        let t_step = std::time::Instant::now();
         let big = d.big.is_some() && (ids.len() - at) > NMAX;
         let n = (ids.len() - at).min(if big { d.rows } else { NMAX });
         let last = at + n == ids.len();
@@ -8743,7 +8943,12 @@ fn forward_(
         if want_last {
             logits.resize(d.vocab, 0.0);
             unsafe { cu::memcpy_dtoh_async(logits, d.logits.ptr, c.stream).map_err(derr)? };
+            let t_tail = std::time::Instant::now();
             c.sync()?;
+            if !big {
+                stat_ns(5, t_tail);
+                stat_step(n, t_step);
+            }
         } else if !last {
             // Drain `c.stream` before the next chunk overwrites `d.emb`/`d.cr` and host staging buffers.
             c.sync()?;
@@ -8896,6 +9101,7 @@ pub(in crate::gpu_cuda) fn spec_verify(
         }
     }
     let cr_host = [pos0 as i32, n as i32];
+    let t_step = std::time::Instant::now();
     let res = (|| -> Res<()> {
         if d.promoter.is_some() {
             drain_ready_promos(c, d)?;
@@ -8922,7 +9128,10 @@ pub(in crate::gpu_cuda) fn spec_verify(
                 cu::memcpy_dtoh_async(&mut out_logits[..n * d.vocab], d.logits.ptr, c.stream).map_err(derr)?;
             }
         }
+        let t_tail = std::time::Instant::now();
         c.sync()?;
+        stat_ns(5, t_tail);
+        stat_step(n, t_step);
         Ok(())
     })();
     match res {
@@ -9195,5 +9404,20 @@ pub(in crate::gpu_cuda) fn reset(seq_id: u64) {
     DECLINED.lock().unwrap().retain(|&x| x != seq_id);
     if prof() && DEC_CALLS.load(Ordering::Relaxed) > 0 {
         prof_report_dec();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slots_by_use;
+
+    #[test]
+    fn slots_go_where_the_experts_are_used() {
+        // the five most used of all: four of the first layer, one of the second
+        let (a, b) = ([9u64, 8, 7, 6, 1, 0], [5u64, 0, 1, 0, 0, 0]);
+        assert_eq!(slots_by_use(&[&a, &b], 5), [4.0, 1.0]);
+        // more slots than experts ever used: the rest is shared evenly
+        assert_eq!(slots_by_use(&[&a, &b], 11), [7.0, 4.0]);
+        assert_eq!(slots_by_use(&[&[0; 4], &[0; 4]], 6), [3.0, 3.0]);
     }
 }

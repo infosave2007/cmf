@@ -72,6 +72,10 @@ pub(crate) fn softplus(x: f32) -> f32 {
 
 #[inline]
 pub(crate) fn clamped_relu2(x: f32, clamp_scale: f32) -> f32 {
+    // tanh keeps the sign: nothing is left of an input at or below zero
+    if x <= 0.0 {
+        return 0.0;
+    }
     let inv = 1.0 / clamp_scale;
     let c = clamp_scale * (x * inv).tanh();
     if c > 0.0 {

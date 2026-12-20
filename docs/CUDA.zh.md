@@ -848,6 +848,22 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 - 热 page cache 一致性与路由画像预热（`CMF_NC_PROFILE` / `CMF_NC_PROFILE_SAVE`，`CMF_NC_DYNAMIC_SLOTS`，Rust LRU 提示，全部 `sha256=03d4b1f335fb1bf5`）：冷启动 `WMMA=1` `13.8 tok/s`，冷启动 `WMMA=0` `13.8 tok/s`，画像预热（均匀槽位）`25.7 tok/s`，画像预热 + `DYNAMIC_SLOTS=1`（`K=1`）**`28.3 tok/s`**（`K=2`：`23.8 tok/s`；`SPEC=0`：`26.6 tok/s`）。
 - CUDA 侧新增 `cuda_q4tp_cache_wmma_prefetch_spec_parity` 测试（`Q4TiledP` 夹具覆盖 `ExpCache`、TinyLFU、异步晋升、前瞻预取、Volta WMMA、`spec_verify` 与回滚）。
 
+此后在同一台服务器上：四个固定提示（俄文与英文散文、代码、JSON），各 200 个贪心词元，启用草稿，第三轮（所用专家已在内存中）：
+
+| | tok/s |
+|---|---:|
+| 0.9.54 | 16.8 |
+| + 主机上的专家由所有线程分担，AVX2+FMA 内核 | 20.0 |
+| + 不做前瞻预取（`CMF_NC_PREFETCH=0`，现为默认） | 24.8 |
+| + 专家缓存遗忘更慢（`CMF_NC_CACHE_AGE=160`，现为默认） | 27.7 |
+| + 已保存的路由画像 | 30.2 |
+| + 主机每次计算专家的两行 | 33.6 |
+| + 按各层用量分配缓存槽位，每次四行 | 37.5 |
+| + 先选出该层专家，再做注意力投影 | **39.2** |
+
+画像从未见过的四个提示在第三轮为 34.5 tok/s。启动后的第一轮要从磁盘读取专家：13–15 tok/s。画像值得在两次启动之间保留：让 `CMF_NC_PROFILE` 与
+`CMF_NC_PROFILE_SAVE` 指向同一个文件。
+
 - **一次一个对话。** 显卡只保留一个对话的缓存，因此无论 `CMF_SERVE_SLOTS` 或 `--gpus` 要求多少，`serve` 对该模型只用一个槽位；
   其他请求排队等待。
 - **窗口为 16 384 个位置。** 显卡的缓存和服务器的窗口都是这个长度；`CMF_NC_CTX` 或 `CMF_MAX_SEQ` 同时改变两者，窗口越长，留给专家的
@@ -890,9 +906,12 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk 不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
 | `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7：默认等于该头的深度，有专家在主机上时为 1 |
 | `CMF_NC_CPU_EXACT=0\|1` | NemoChonk `q4tp` 未命中时的精确 AVX2+FMA float CPU 解码（在支持 AVX2+FMA 的 x86_64 上默认开启） |
-| `CMF_NC_PREFETCH=0\|1` | NemoChonk 零样本前瞻专家预取（默认开启，`CMF_NC_PREFETCH_M=16`，`CMF_NC_PREFETCH_MIN_LAYER=16`） |
+| `CMF_NC_PREFETCH=0\|1` | NemoChonk 零样本前瞻专家预取（默认关闭：复制会拖慢显卡；开启时使用 `CMF_NC_PREFETCH_M=16`，`CMF_NC_PREFETCH_MIN_LAYER=16`） |
+| `CMF_NC_CACHE_AGE=N` | NemoChonk 的专家缓存每个槽位每 N 次选取就把使用计数减半：N 越小，越快适应话题变化，搬运的专家也越多（默认 160） |
 | `CMF_NC_PROFILE=<路径>`、`CMF_NC_PROFILE_SAVE=<路径>` | 加载/保存 NemoChonk 路由画像以预热显存缓存槽位（自动加载 `<model>.nc_profile`；`0` 关闭） |
-| `CMF_NC_DYNAMIC_SLOTS=0\|1` | 加载路由画像时按层熵加权分配显存缓存槽位（默认开启） |
+| `CMF_NC_DYNAMIC_SLOTS=0\|1` | 加载路由画像后，每层获得的显存缓存槽位数等于该层专家在所有层最常用专家中的个数（默认开启；0：各层相同） |
+| `CMF_NC_ROUTE_FIRST=0` | NemoChonk 像以前一样在注意力投影之后才选择该层专家 |
+| `CMF_NC_STAT=1` | 每 64 步打印一次 NemoChonk 解码步骤的时间分布 |
 | `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |
 | `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |
