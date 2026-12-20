@@ -260,6 +260,7 @@ fn capabilities(st: &AppState) -> serde_json::Value {
     let dsv41 = st.runtime.model().arch().deepseek_v41.is_some();
     let qwen4_vis = cortiq_engine::qwen4_vision::has_vision(st.runtime.model());
     let nc_vis = cortiq_engine::nemochonk_vision::has_vision(st.runtime.model());
+    let other_vis = cortiq_engine::lfm3_vl::has_vision(st.runtime.model()) || cortiq_engine::sensenova::has_vision(st.runtime.model());
     let template = |word: &str| st.tokenizer.chat_template.as_deref().is_some_and(|t| t.contains(word));
     let tekken_chat = st.tokenizer.is_tekken() && st.tokenizer.token_to_id("[INST]").is_some();
     let tekken_tools = tekken_chat && st.tokenizer.token_to_id("[TOOL_CALLS]").is_some();
@@ -270,7 +271,7 @@ fn capabilities(st: &AppState) -> serde_json::Value {
     serde_json::json!({
         "tools": tools,
         "responses": true,
-        "vision": dsv41 || qwen4_vis || nc_vis,
+        "vision": dsv41 || qwen4_vis || nc_vis || other_vis,
         "reasoning_effort": dsv41,
         // `enable_thinking: false` is an answer at once, not a reasoning
         // model with its first word taken away.
@@ -361,13 +362,15 @@ async fn no_such_address(uri: axum::http::Uri) -> axum::response::Response {
     (axum::http::StatusCode::NOT_FOUND, Json(body)).into_response()
 }
 
+/// The largest request: a conversation carries its pictures in every turn, and axum's own limit is 2 MB.
+const REQUEST_BODY: usize = 64 << 20;
+
 /// Build the full router with all endpoints.
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/health", get(health))
-        .merge(openai::routes())
-        .merge(responses::routes())
+        .merge(openai::routes().merge(responses::routes()).layer(axum::extract::DefaultBodyLimit::max(REQUEST_BODY)))
         .merge(api::routes())
         .merge(dashboard::routes())
         .merge(settings::routes())

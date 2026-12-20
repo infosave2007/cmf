@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Web chat: pictures for a model that sees, by the clip button, drag and drop or paste.
+
+### Fixed
+- `cortiq serve` takes requests of up to 64 MB on the chat, completions and Responses addresses; from 2 MB on, about two
+  photos in a conversation, they were refused.
+- `capabilities.vision` is true for LFM3-VL and SenseNova files too.
+
 ## [0.9.55] — 2026-12-19
 
 ### Changed
