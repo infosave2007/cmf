@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Muse Glimmer 1.5 30B reads pictures: `muse-glimmer-1.5-30b.vision.cmf`, the release's vision encoder (50 blocks, f16),
+  serves every quant, is found beside the model (`CMF_MUSE_VISION` names another path) and is written by
+  `cortiq convert --vision-sidecar`. `cortiq run --image` and `cortiq serve` (OpenAI `image_url` parts) take any number
+  of pictures, up to 4 096 tokens each (`CMF_MUSE_IMAGE_MAX_PIXELS`). The encoder runs on CUDA and Vulkan; it stays on
+  the card when there is room beside the model, else its blocks pass through two slots (`CMF_MUSE_VISION_KEEP=0|1`).
+  On an NVIDIA L4 it takes 0.06 s for a picture of 187 tokens and 2.3 s for one of 4 028 on CUDA, 0.10 s and 2.7 s on
+  Vulkan.
+
 ## [0.9.55] — 2026-12-19
 
 ### Changed

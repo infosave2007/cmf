@@ -73,6 +73,48 @@ ZCode、Cline、Open WebUI 以及任何支持 OpenAI 兼容地址的程序都需
 
 请在应用中设置回复上限（Max output tokens，`max_tokens`）：未设置时，回答会在 256 个 token 处截断。
 
+## 智能体：Responses API
+
+`POST /v1/responses` 是 OpenAI 面向智能体的 API：模型请求调用你程序中的函数，服务器记住每一步，下一个请求只需指明上一个回答，
+不必重新发送整个对话。智能体框架或 OpenAI 官方客户端只需要地址 `http://127.0.0.1:8080/v1`（端口即 `--port` 指定的端口）和任意密钥。
+
+```bash
+curl http://127.0.0.1:8080/v1/responses -H "Content-Type: application/json" -d '{
+  "model": "cmf", "input": "解释哈希表的工作原理。", "max_output_tokens": 1024
+}'
+```
+
+带一个函数的完整智能体（`pip install openai`）：
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+
+def get_weather(city):
+    return {"city": city, "temperature_c": -7, "sky": "snow"}
+
+tools = [{
+    "type": "function", "name": "get_weather", "description": "The weather in a city now.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}]
+ask = dict(model="cmf", tools=tools, max_output_tokens=2048)
+
+r = client.responses.create(input="What should I wear in Kazan today? Look the weather up first.", **ask)
+while calls := [item for item in r.output if item.type == "function_call"]:
+    results = [{"type": "function_call_output", "call_id": c.call_id,
+                "output": json.dumps(get_weather(**json.loads(c.arguments)))} for c in calls]
+    r = client.responses.create(previous_response_id=r.id, input=results, **ask)
+print(r.output_text)
+```
+
+- `stream=True` 边生成边发送事件；`conversation` 以 id 在服务器上保存对话；`background=True` 立即返回，回答完成后通过
+  `GET /v1/responses/{id}` 获取。
+- 对于可读取图片的模型，图片是一个 `input_image` 部分。
+- `tools` 只接受函数。OpenAI 的托管工具（`web_search`、`code_interpreter` 等）会返回 400：本机没有可以执行它们的程序。
+- 不设置 `max_output_tokens` 时，回答会在 256 个 token 处截断。
+
 ## HTTP API
 
 | 地址 | 作用 |

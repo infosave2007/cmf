@@ -128,6 +128,9 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 веб-интерфейс (английский, русский, китайский): чат, скорость каждого ответа, монитор запросов к API и настройки с
 кнопками «Копировать»: [docs/SERVER.ru.md](docs/SERVER.ru.md).
 
+Агентам доступен Responses API OpenAI на том же порту, `http://localhost:8080/v1/responses`: вызов функций, поток и
+диалоги, которые хранит сервер. Готовый пример: [Агенты](docs/SERVER.ru.md#агенты-responses-api).
+
 Рассуждения думающей модели приходят в `reasoning_content`, ответ — в `content`;
 `"reasoning_format": "none"` оставляет рассуждения в `content` в виде `<think>…</think>`.
 

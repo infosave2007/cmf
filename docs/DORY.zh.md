@@ -68,6 +68,7 @@ print(r.choices[0].message.content)
 | 端点 | 作用 |
 |---|---|
 | `POST /v1/chat/completions` | 一轮对话；`stream: true` 边解码边返回，`tools` 让模型调用函数 |
+| `POST /v1/responses` | 面向智能体的 OpenAI Responses API（[示例](SERVER.zh.md#智能体responses-api)） |
 | `POST /v1/completions` | 续写 `prompt` |
 | `GET /v1/models` | 提供的模型 |
 | `GET /healthz` | 服务器运行时返回 200 |

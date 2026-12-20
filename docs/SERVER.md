@@ -78,6 +78,50 @@ from the block or from `/connect`. The server answers to any model name and any 
 
 Set the app's reply limit (Max output tokens, `max_tokens`): a request without one is cut at 256 tokens.
 
+## Agents: the Responses API
+
+`POST /v1/responses` is OpenAI's API for agents: the model asks for functions of your program, the server remembers the
+steps, and the next request names the previous one instead of sending the whole conversation again. An agent framework or
+OpenAI's own client needs only the address `http://127.0.0.1:8080/v1` (the port is the one given to `--port`) and any key.
+
+```bash
+curl http://127.0.0.1:8080/v1/responses -H "Content-Type: application/json" -d '{
+  "model": "cmf", "input": "Explain how a hash map works.", "max_output_tokens": 1024
+}'
+```
+
+A complete agent with one function (`pip install openai`):
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+
+def get_weather(city):
+    return {"city": city, "temperature_c": -7, "sky": "snow"}
+
+tools = [{
+    "type": "function", "name": "get_weather", "description": "The weather in a city now.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}]
+ask = dict(model="cmf", tools=tools, max_output_tokens=2048)
+
+r = client.responses.create(input="What should I wear in Kazan today? Look the weather up first.", **ask)
+while calls := [item for item in r.output if item.type == "function_call"]:
+    results = [{"type": "function_call_output", "call_id": c.call_id,
+                "output": json.dumps(get_weather(**json.loads(c.arguments)))} for c in calls]
+    r = client.responses.create(previous_response_id=r.id, input=results, **ask)
+print(r.output_text)
+```
+
+- `stream=True` sends the events as the answer is decoded; `conversation` keeps a dialogue on the server by its id;
+  `background=True` returns at once, and `GET /v1/responses/{id}` gives the answer when it is ready.
+- A picture is an `input_image` part, for a model that reads pictures.
+- `tools` takes functions only. OpenAI's hosted tools (`web_search`, `code_interpreter` and others) get a 400: there is
+  nothing on this computer to run them.
+- Without `max_output_tokens` an answer is cut at 256 tokens.
+
 ## HTTP API
 
 | endpoint | what it does |
