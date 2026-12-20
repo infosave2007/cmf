@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cortiq_core::CmfModel;
-use cudarc::cublas::sys as bl;
 use cudarc::driver::{result as cu, sys as cs};
+use libs as bl;
 
 use crate::gpu::{
     BatchGraphOutcome, GraphAct, GraphAttn, GraphFfn, GraphLayer, GraphPrismOp, GraphW,
@@ -988,6 +988,7 @@ pub(crate) mod qwen4;
 /// The Qwen3.5-family hybrid (GDN + gated full attention) behind the graph
 /// contracts; declared after `kargs!`, which it uses.
 mod hyb;
+mod libs;
 
 /// Hy4-flash SFq calibration on the hybrid's small path: arm the capture of
 /// `layers` latent routed FFNs (`dim` wide latent, `ne` experts).
@@ -1051,30 +1052,42 @@ pub use h3::{
     ksr_prepare, qi21_release_key, qi21_step, qi21_vae_decode, qwen_image_chain, s2v_prepare, s2v_vae_decode, s2v_vae_encode, s2v_vae_release, sam3_attn_core, sam3_attn_sep, sam3_conv2d, sam3_convt2x2, sam3_mm, sam3_text, sam3_trunk, sam_encode, vit_encode, lfm3_vis_encode, gigaam_encode, gigaam_encode_feats, gigaam_vad, zimage_prepare, zimage_release, zimage_step, h3_lfm_set_forward};
 
 fn compile(src: &str, defs: Vec<String>, arch: Option<&'static str>) -> Res<cs::CUmodule> {
+    // SAFETY: zero-terminated PTX, or a cubin, which says its own length.
+    let load = |code: &[u8]| unsafe { cu::module::load_data(code.as_ptr().cast()) };
+    let e = match load(&compiled(src, &defs, arch)?) {
+        Ok(m) => return Ok(m),
+        Err(e) => e,
+    };
+    // A toolkit newer than the driver writes PTX that the driver cannot read; the card's own code it can, within one
+    // major version of CUDA.
+    let (cs::CUresult::CUDA_ERROR_UNSUPPORTED_PTX_VERSION, Some(a)) = (e.0, arch) else { return Err(derr(e)) };
+    let sm = a.replace("compute_", "sm_");
+    load(&compiled(src, &defs, Some(&sm))?).map_err(|e2| format!("the CUDA toolkit is newer than this driver takes, update the driver: {}; {}", derr(e), derr(e2)))
+}
+
+/// `src` compiled for `arch` (`libs::compile`), from the disk when it was before.
+fn compiled(src: &str, defs: &[String], arch: Option<&str>) -> Res<Vec<u8>> {
     // NVRTC takes seconds on a large module (the hybrid arm's: ~11 s on a
     // 3090's host); its PTX is kept on disk by (source, defines, arch) and
     // the driver's own cache keeps what it builds from that.
-    let cached = ptx_cache_path(src, &defs, arch);
-    let ptx = match cached.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-        Some(t) if t.contains(".entry") => t,
-        _ => {
-            let opts = cudarc::nvrtc::CompileOptions { options: defs, arch, ..Default::default() };
-            let ptx = cudarc::nvrtc::compile_ptx_with_opts(src, opts).map_err(|e| format!("NVRTC: {e:?}"))?;
-            let t = ptx.to_src();
-            if let Some(p) = &cached {
-                if let Some(dir) = p.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let tmp = p.with_extension("tmp");
-                if std::fs::write(&tmp, &t).is_ok() {
-                    let _ = std::fs::rename(&tmp, p);
-                }
-            }
-            t
+    let cached = ptx_cache_path(src, defs, arch);
+    let whole = |t: &[u8]| t.starts_with(b"\x7fELF") || t.windows(6).any(|w| w == b".entry");
+    if let Some(mut t) = cached.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|t| whole(t)) {
+        t.push(0);
+        return Ok(t);
+    }
+    let code = libs::compile(src, defs, arch)?;
+    if let Some(p) = &cached {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
-    };
-    let text = CString::new(ptx).map_err(|e| e.to_string())?;
-    unsafe { cu::module::load_data(text.as_ptr().cast()) }.map_err(derr)
+        let tmp = p.with_extension("tmp");
+        let cubin = code.starts_with(b"\x7fELF");
+        if std::fs::write(&tmp, if cubin { &code[..] } else { code.strip_suffix(b"\0").unwrap_or(&code) }).is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        }
+    }
+    Ok(code)
 }
 
 /// Where a module's PTX is kept: `CMF_CUDA_CACHE` (a directory; `0` = no
@@ -1272,13 +1285,8 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
         if !cs::is_culib_present() {
             return Err("the NVIDIA driver library (libcuda) was not found".into());
         }
-        if !cudarc::nvrtc::sys::is_culib_present() {
-            return Err("libnvrtc (CUDA toolkit) was not found: it compiles the kernels".into());
-        }
-        if !bl::is_culib_present() {
-            return Err("libcublas (CUDA toolkit) was not found".into());
-        }
     }
+    let (rtc, blas_lib) = libs::found()?;
     cu::init().map_err(derr)?;
     let dev = cu::device::get(ordinal).map_err(derr)?;
     let cuctx = unsafe { cu::primary_ctx::retain(dev) }.map_err(derr)?;
@@ -1364,7 +1372,7 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
         return Err(format!("cuBLAS: set stream failed ({s:?})"));
     }
     tracing::info!(
-        "cuda backend: {name} (compute {major}.{minor}, {:.1} GB), NVRTC kernels, cuBLAS",
+        "cuda backend: {name} (compute {major}.{minor}, {:.1} GB), kernels by {rtc}, {blas_lib}",
         total_mem as f64 / 1e9
     );
     if std::env::var("CMF_CUDA_MEM").as_deref() == Ok("1") {

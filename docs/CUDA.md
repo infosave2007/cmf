@@ -14,7 +14,7 @@ cortiq gpu        # says whether the card and the libraries are there
 ```
 
 The build needs no CUDA toolkit: nothing is linked. At run time the backend opens the driver's `libcuda`
-and two toolkit libraries, `libnvrtc` (it compiles the kernels) and `libcublas`, version 12.x. If one of
+and two toolkit libraries, `libnvrtc` (it compiles the kernels) and `libcublas`, version 12 or 13. If one of
 them is missing, `CMF_GPU=cuda` runs on the CPU and says why (`cortiq gpu`, or `RUST_LOG=warn`).
 
 ## The server
@@ -103,7 +103,9 @@ reason.
 ## How it works
 
 The Rust side is [cudarc](https://crates.io/crates/cudarc): the driver API for the context, memory, module
-loading and kernel launches, NVRTC and cuBLAS. The kernels are CUDA C in
+loading and kernel launches. NVRTC and cuBLAS come from the CUDA toolkit on the machine, 12 or 13, found by the same
+build (`gpu_cuda/libs.rs`): on the loader's path, else in the folder `CUDA_PATH` or `CUDA_HOME` names, else in
+`/usr/local/cuda`. The driver must be of the toolkit's major version or newer. The kernels are CUDA C in
 `crates/cortiq-engine/src/gpu_cuda/`, compiled on first use for the card's architecture; the decode
 attention is compiled for the model's head geometry.
 
@@ -1211,7 +1213,7 @@ experts from the disk: 13–15 tok/s. The profile is worth keeping between start
   turn of a sealed conversation reads the conversation again, as on the wgpu path.
 - Drafts run on the hybrid arm and on the Fast Code stack, not on the dense arm.
 - The NVG trainer and converter cover the Qwen3.5 family (GDN mixers, gated attention), as on wgpu.
-- The toolkit libraries must be on the loader's path; the bindings are for CUDA 12.x.
+- The toolkit is CUDA 12 or 13. NVIDIA took cards before Turing (Volta, Pascal) out of 13: they need 12.
 - Decode is bound by its own arithmetic, about 350 GB/s of weights on an A40 against 500 for a kernel
   that only loads them (`scripts/cuda/bench/mv_bench.cu`).
 
