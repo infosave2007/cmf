@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the card when there is room beside the model, else its blocks pass through two slots (`CMF_MUSE_VISION_KEEP=0|1`).
   On an NVIDIA L4 it takes 0.06 s for a picture of 187 tokens and 2.3 s for one of 4 028 on CUDA, 0.10 s and 2.7 s on
   Vulkan.
+- Web chat: pictures for a model that sees, by the clip button, drag and drop or paste.
+- Qwen4-35B-A3B on an Apple M5: pictures from the `.vision.cmf` file through Metal, and a DFlash 2 drafter through wgpu.
 
 ### Changed
 - NemoChonk on several cards with experts in host memory: Flash `q4tp` on four Tesla V100 goes from 16.8 to 48.2 tok/s
@@ -26,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - NemoChonk on Volta cards: the 8-bit matrices run on the tensor cores too, the experts' tensor-core kernel is rewritten
   (twice as fast, and its input is no longer rounded to FP16), and the shared experts lie on the cards beside the first
   (`CMF_NC_SPLIT_SHARED=0`: on the first, as before). `CMF_NC_KT=N` with `CMF_KT_LINE=1` prints a step's kernels.
+- Qwen4-35B-A3B on an Apple M5 (macOS 26, Metal 4): a prompt goes through the GPU's matrix units in one command buffer a
+  chunk. With 10 GPU cores and `q4tp`, a prompt of 6 000 tokens is read at 540 to 610 tok/s (132 in 0.9.37).
+
+### Fixed
+- `cortiq serve` takes requests of up to 64 MB on the chat, completions and Responses addresses; from 2 MB on, about two
+  photos in a conversation, they were refused.
+- `capabilities.vision` is true for LFM3-VL and SenseNova files too.
 
 ## [0.9.55] — 2026-12-19
 

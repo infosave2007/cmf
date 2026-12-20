@@ -170,6 +170,16 @@ async fn saved_answers_fill_a_request_and_strangers_change_nothing() {
     assert_eq!(s.json("/v1/cortiq/settings").await["answers"]["max_tokens"], 3);
 }
 
+/// A conversation sends its pictures with every turn: more than axum's own 2 MB goes through.
+#[tokio::test]
+async fn a_request_of_several_megabytes_is_answered() {
+    let s = server("large");
+    let (status, text) = s
+        .chat(json!({"model": "x", "max_tokens": 2, "user": "a".repeat(5 << 20), "messages": [{"role": "user", "content": "hi"}]}))
+        .await;
+    assert_eq!(status, 200, "{text}");
+}
+
 #[tokio::test]
 async fn the_monitor_records_how_a_request_went_and_never_its_text() {
     let s = server("monitor");
