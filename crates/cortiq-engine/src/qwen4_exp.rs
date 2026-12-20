@@ -1127,21 +1127,17 @@ impl QwenGpuPool {
     }
 
     /// The least recently used slot of a layer above its working-set floor, else one of
-    /// this layer's own, else any. When `CMF_QWEN_LFU_EVICT` is enabled (default off until
-    /// toggled / measured), 1-hit entries (`seen <= 1`) are evicted before multi-hit hot
-    /// entries (`seen >= 2`) within each tier.
+    /// this layer's own, else any. Within each tier the experts seen once go before those
+    /// seen twice or more (`CMF_QWEN_LFU_EVICT`, on unless `0`), as long as the latter were
+    /// used within [`HOT_WINDOW`]: `seen` is aged only when its expert is picked again, so
+    /// without the window the experts of an old subject would hold their slots for good.
     fn lru_victim(&self, layer: usize, protect: &[usize]) -> Option<usize> {
         let hold = self.hold_layers;
         let (pin, ne) = (&self.pin, self.n_experts);
         let lfu = lfu_evict_on();
         let rank = |slot: usize, owner: (usize, usize)| -> (u8, u64) {
-            if lfu {
-                let s = self.seen.get(owner.0 * ne + owner.1).copied().unwrap_or(0);
-                // 2-tier TinyLFU/2Q scan resistance: evict 1-hit experts before >=2-hit hot experts.
-                (u8::from(s >= 2), self.last[slot])
-            } else {
-                (0, self.last[slot])
-            }
+            let seen = self.seen.get(owner.0 * ne + owner.1).copied().unwrap_or(0);
+            (u8::from(lfu && hot(seen, self.last[slot], self.clock)), self.last[slot])
         };
         let eligible = |owner: (usize, usize)| {
             owner.1 != usize::MAX
@@ -5681,6 +5677,17 @@ struct DevProf {
     /// indexed by `TS_NAMES`
     gpu: [f64; 17],
     gpu_last_end: Option<f64>,
+}
+
+/// How long an expert seen twice or more is kept ahead of the ones seen once: ticks of the pool's clock, which moves once
+/// a layer and once an admission, so about a thousand tokens of a 40-layer model.
+#[cfg(feature = "gpu")]
+const HOT_WINDOW: u64 = 64 * 1024;
+
+/// Whether an expert picked `seen` times, at `last` for the last time, is to be kept ahead of the ones seen once.
+#[cfg(feature = "gpu")]
+fn hot(seen: u16, last: u64, now: u64) -> bool {
+    seen >= 2 && now.saturating_sub(last) <= HOT_WINDOW
 }
 
 /// `CMF_QWEN_LFU_EVICT`: 2-tier frequency-aware eviction (protect >=2-hit experts).
@@ -11685,6 +11692,15 @@ mod tests {
         assert_eq!(score_from(0, 8, 8), 8);
         assert_eq!(score_from(8, 8, 8), 0);
         assert_eq!(score_from(4, 8, 6), 2);
+    }
+
+    /// An expert in use is kept ahead of the ones seen once; one of an old subject is not.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_favourite_expert_loses_its_place_when_unused() {
+        let now = 10 * HOT_WINDOW;
+        assert!(hot(2, now, now) && hot(9, now - HOT_WINDOW, now));
+        assert!(!hot(1, now, now) && !hot(9, now - HOT_WINDOW - 1, now));
     }
 
     #[test]

@@ -1123,6 +1123,7 @@ experts from the disk: 13–15 tok/s. The profile is worth keeping between start
 | `CMF_NC_PREFETCH=0\|1` | zero-shot lookahead expert prefetch for NemoChonk (default: off, the copies hold up the cards; with it `CMF_NC_PREFETCH_M=16`, `CMF_NC_PREFETCH_MIN_LAYER=16`) |
 | `CMF_NC_CACHE_AGE=N` | NemoChonk's expert cache halves its use counts every N picks a slot: a smaller N follows a change of subject sooner and moves more experts (default 160) |
 | `CMF_NC_PIN=P` | the P % most used experts of each layer's cache stay on the cards for good, and their pages of the file go back to the system once they are there, so that the page cache holds the experts the host computes (needs a routing profile; default 0: off) |
+| `CMF_NC_FULL_EXPERTS=1` | `cortiq convert` keeps NemoChonk's dead neurons. By default an expert is written without the neurons whose column of `w2` is zero, which makes the Flash files 15 % smaller; the answers do not change, and such a file needs this version or a newer one |
 | `CMF_HOST_AVX512=0` | no AVX-512 kernels for the host's expert rows: AVX2 and FMA, as before (default: AVX-512 where the processor has it) |
 | `CMF_NC_PDL=1` | NemoChonk's kernels start before the one ahead has ended and wait on the card (programmatic dependent launch, compute capability 9.0 and up; not measured yet, off by default) |
 | `CMF_NC_PROFILE=<path>`, `CMF_NC_PROFILE_SAVE=<path>` | load/save NemoChonk's persistent routing profile to pre-warm VRAM cache slots (auto-loads `<model>.nc_profile`; `0` disables) |

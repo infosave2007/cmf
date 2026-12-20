@@ -37,6 +37,8 @@ struct HyJob {
     int pad0;
     u64 ocf;
 };
+#define JOB_COLS(jb, cols) (((jb).kind & 0x10000) ? (jb).pad0 : (cols))
+
 
 __device__ __forceinline__ float sigmoidf(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -548,7 +550,7 @@ extern "C" __global__ void nc_moe_relu2_planes(const float* __restrict__ src, fl
     PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
-    if (w1_act[(int)(idx / (size_t)exp_dim)].rows <= 0) return;
+    if ((int)(idx % (size_t)exp_dim) >= w1_act[(int)(idx / (size_t)exp_dim)].rows) return;
     const float x = src[idx];
     const float c = clamp_scale * tanhf(x / clamp_scale);
     const float y = c > 0.0f ? c * c : 0.0f;
@@ -1826,7 +1828,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_q4tp_wmma_8(
     const int ntile = (rows + 15) >> 4;
     if (tile >= ntile) return;
 
-    const int gpr = cols >> 5;
+    const int gpr = JOB_COLS(jb, cols) >> 5;
     const int g0 = (gpr * warp) >> 3;
     const int g1 = (gpr * (warp + 1)) >> 3;
     const int gid = lane >> 2, tig = lane & 3;
@@ -2084,7 +2086,7 @@ __device__ __forceinline__ void nc_i8_body(const HyJob* __restrict__ jobs, int n
     const HyJob jb = jobs[jx];
     if (jb.rows <= 0) return;
     const int rows = jb.rows, ntile = (rows + 15) >> 4, tile0 = (bid - jb.blk0) * TB;
-    const int gpr = cols >> 5;
+    const int gpr = JOB_COLS(jb, cols) >> 5;
     const int per = (gpr + KS - 1) / KS;
     const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
     const int qp = (lane >> 2) & 3, qm = (lane & 3) | ((lane >> 4) << 2);
@@ -2216,7 +2218,7 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int n
     if (nrows <= 0) return;
     const int rows = jb.rows, ntile = (rows + 15) >> 4, tile0 = (bid - jb.blk0) * TB;
     if (tile0 >= ntile) return;
-    const int gpr = cols >> 5;
+    const int gpr = JOB_COLS(jb, cols) >> 5;
     const int per = (gpr + KS - 1) / KS;
     const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
     const int qp = (lane >> 2) & 3, qm = (lane & 3) | ((lane >> 4) << 2);

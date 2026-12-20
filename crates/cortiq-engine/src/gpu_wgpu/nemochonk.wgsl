@@ -1134,20 +1134,21 @@ fn moe_topk(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
 }
 
 // Routed expert matvec (w1 + clamped_relu2 when `which == 0`, else w2).
-// P.a[0] = (x_f4, y_f4, pidx_u, tab_u), P.a[1] = (which, n, clamp_bits, 0).
+// P.a[0] = (x_f4, y_f4, pidx_u, tab_u), P.a[1] = (which, n, clamp_bits, width_u: the layer's experts' neurons, at most INTER).
 // Grid (max(INTER, LAT).div_ceil(8), n * TOPK, 1), block 256.
 @compute @workgroup_size(256)
 fn moe_exp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let pick_idx = wid.y;
     if (pick_idx >= P.a[1].y * TOPK) { return; }
     let which = P.a[1].x;
-    let rows = select(LAT, INTER, which == 0u);
-    let cols = select(INTER, LAT, which == 0u);
     let warp = lid >> 5u;
     let lane = lid & 31u;
     let row = wid.x * 8u + warp;
 
     let e = U[P.a[0].z + pick_idx];
+    let width = U[P.a[1].w + e];
+    let rows = select(LAT, width, which == 0u);
+    let cols = select(width, LAT, which == 0u);
     let entry = U[P.a[0].w + e];
     let page = entry & 0xFFFFFu;
     let seg = (entry >> 20u) & 0xFFu;
@@ -1156,13 +1157,14 @@ fn moe_exp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     var b16 = page * 256u; // PAGE = 4096 bytes = 256 vec4s
     var kind = k1;
     if (which != 0u) {
-        b16 += mat_words16(k1, INTER, LAT);
+        b16 += mat_words16(k1, width, LAT);
         kind = k2;
     }
 
     let tok = pick_idx / TOPK;
     let x4 = P.a[0].x + select(pick_idx * (INTER >> 2u), tok * (LAT >> 2u), which == 0u);
-    let use_sh = cols <= 4096u;
+    // by the launch, not by the expert: a barrier follows
+    let use_sh = select(INTER, LAT, which == 0u) <= 4096u;
     if (use_sh) {
         preload_x(seg, b16, rows, cols, kind, x4, lid);
         workgroupBarrier();
@@ -1188,7 +1190,7 @@ fn moe_exp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
             let z = vec4<f32>(0.0);
             t = select(z, c * c, c > z);
         }
-        aset4(P.a[0].y + pick_idx * (rows >> 2u) + (r4 >> 2u), t);
+        aset4(P.a[0].y + pick_idx * (select(LAT, INTER, which == 0u) >> 2u) + (r4 >> 2u), t);
     }
 }
 

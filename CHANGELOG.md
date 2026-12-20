@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.59] — 2026-12-20
+
+### Added
+- NemoChonk without its dead neurons: `cortiq convert` leaves out the neurons of a routed expert whose column of `w2` is
+  zero, 17 % of all in Flash, which makes the files 15 % smaller. Each expert has its own width, and the file carries
+  the new required feature `NARROW_EXPERTS` (bit 16), so an older version refuses it. CUDA, Vulkan and the processor run
+  such files. `CMF_NC_FULL_EXPERTS=1` keeps every neuron.
+
+### Changed
+- `cortiq serve`: a request that names no answer limit gets a quarter of the context, at most 32 768 tokens, instead of
+  256. The client's `max_tokens`, the Settings page and the file's own limit come first, as before.
+- Qwen4 on a Mac whose memory is smaller than the model: experts are read with `pread` past the file cache, which on an
+  M4 with 24 GB took the first token from 70 to 20 s and the decode from 4.7 to 10 tok/s. `CMF_QWEN_IO=mmap` brings the
+  former reading back.
+- Qwen4 with more experts than the card holds: an expert seen once leaves the card before one seen twice or more that is
+  still in use (`CMF_QWEN_LFU_EVICT=0`: only the least recently used one, as before).
+- NemoChonk `q2tp-v2`: the host computes its experts in batches, like the `q4tp` ones.
+
+### Documentation
+- Running the server in the background, on macOS without `nohup`.
+
 ## [0.9.58] — 2026-12-20
 
 ### Fixed

@@ -23,7 +23,7 @@ HARNESS / ZCODE SETTINGS:
   Model ID:           lfm2.5-2.6b-q4tp
   Context window:     32768 (the model allows 131072: set CMF_MAX_SEQ to raise it)
   Max output tokens:  8192 (recommended)
-  The client sets the reply limit; a request without one gets 256 tokens.
+  The client sets the reply limit; a request without one gets 8192 tokens.
   The limit is bounded by the free context: leave room for the request,
   the history and the model's reasoning.
 ==================================================================================
@@ -71,7 +71,8 @@ HARNESS / ZCODE SETTINGS:
 ZCode、Cline、Open WebUI 以及任何支持 OpenAI 兼容地址的程序都需要相同的几项：从控制台的方框或 `/connect` 页面复制即可。
 服务器接受任意模型名称和任意密钥。
 
-请在应用中设置回复上限（Max output tokens，`max_tokens`）：未设置时，回答会在 256 个 token 处截断。
+请在应用中设置回复上限（Max output tokens，`max_tokens`）：未设置时使用模型文件自带的上限；
+文件中没有时取上下文的四分之一，最多 32 768 个 token。
 
 ## 智能体：Responses API
 
@@ -113,7 +114,7 @@ print(r.output_text)
   `GET /v1/responses/{id}` 获取。
 - 对于可读取图片的模型，图片是一个 `input_image` 部分。
 - `tools` 只接受函数。OpenAI 的托管工具（`web_search`、`code_interpreter` 等）会返回 400：本机没有可以执行它们的程序。
-- 不设置 `max_output_tokens` 时，回答会在 256 个 token 处截断。
+- 不设置 `max_output_tokens` 时，上限与聊天 API 相同：上下文的四分之一，最多 32 768 个 token。
 
 ## HTTP API
 
@@ -142,6 +143,24 @@ Responses API 会保存文本，用于 `previous_response_id` 和 `conversation`
 发送的图片）和对话保存在内存中，最多最近 1 024 个回答和 256 个对话，每类不超过 128 MiB（`CMF_RESPONSES_STORE_MB=N`
 设为 N MiB）；最旧的先被移除。`store: false` 的回答不会保存（`background` 回答总会保存，`conversation` 仍会记录这一轮）。
 服务器停止后即消失。
+
+## 在后台运行
+
+服务器本身没有后台模式：由 shell 启动它，使其在终端关闭后继续运行。在 macOS 和 Linux 上：
+
+```bash
+(trap '' HUP; exec cortiq serve model.cmf --port 8080) > cortiq.log 2>&1 < /dev/null &
+```
+
+在 macOS 上，如果由脚本、代理或 SSH 会话启动，`nohup` 可能以 `can't detach from console` 结束；上面的命令不需要 `nohup`。
+也可以使用 `screen -dmS cortiq cortiq serve model.cmf --port 8080`，再用 `screen -r cortiq` 查看控制台。
+
+模型加载完成后端口才会打开，大文件需要一些时间。请等待端口打开，而不是等待固定的时间；如果端口没有打开，请查看
+`cortiq.log`：
+
+```bash
+until curl -sf http://127.0.0.1:8080/health > /dev/null; do sleep 2; done; echo ready
+```
 
 ## 谁可以访问
 

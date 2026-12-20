@@ -85,8 +85,9 @@ blob（对齐到 4096）** → 掩码 → 词表 → 稀疏索引。读取器必
 | 11  | `DECISION`     | 非生成式决策档案（`cortiq-decision`：编码器、哈希约定、共振技能；元数据位于张量 `decision.manifest`）。由决策运行时执行（`cortiq decide`、`cortiq serve`），绝不由语言流水线执行。写入器根据 `arch_name` 前缀 `cortiq-decision-` 推导该位；位与前缀不一致时读取器拒绝 |
 | 12  | `BOUNDED_STATE` | 文件携带原生有界注意力算子（`LayerType::BoundedAttention` + `arch.anchor_core`）：每层状态是由头部推导出的固定大小记录。读取器必须以环形缓冲 + 训练得到的 sink 向量执行锚点，不得用增长 KV 上的掩码替代；`CMF_O1_*`/`--o1` 不适用。`anchor_core.kind` 为 `swa_sink_v1`（单一窗口）或 `swa_sink_v2`（`group_windows`：每个 KV 组一个窗口，最大者等于环形缓冲 `window`；见 docs/EMBRYO_BOUNDED_ANCHOR.md §5）。当且仅当存在 `anchor_core` 记录时置位；不一致时拒绝 |
 | 13  | `GENOME`       | 文件携带冻结基因组（`header.genome`，§9.2）：读取器根据目录、`arch`、词表、`tokenizer_config` 以及掩码/索引区段重新计算 `trunk_hash`，不一致即拒绝——主干不能在没有新基因组的情况下改变 |
+| 16  | `NARROW_EXPERTS` | `mistral_large5` 文件中的路由专家不存储失效神经元，每个专家有自己的宽度：`experts.N.w1` 为 `[width, latent]`，`experts.N.w2` 为 `[latent, width]`；`width`（32 的倍数，不超过 `moe.moe_intermediate_size`）取自张量形状，而不是头部。若某神经元在 `w2` 中的列在所有行上均为零，则它失效：对输出没有任何贡献。该位由内容推导：当且仅当某个专家的宽度不同于 `moe_intermediate_size` 时置位 |
 
-位 7–13 **由写入器根据内容推导**（`CmfModel::write`、`write_ref`、流式
+位 7–13 和 16 **由写入器根据内容推导**（`CmfModel::write`、`write_ref`、流式
 `CmfStreamWriter::finish` 和尾部追加都使用 `derive_required_features`），
 从不手工设置；`open()` 双向检查“位 ⇔ 内容”。早于某一位的读取器拒绝此类文件
 （fail-closed）；不含新位的文件照旧读取。`python/cmf_reader.py` 认识位 0–8：
