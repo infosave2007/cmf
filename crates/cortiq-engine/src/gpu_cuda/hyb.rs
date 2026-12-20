@@ -244,6 +244,14 @@ pub(super) struct HFuncs {
     argmax: cs::CUfunction,
     silu_pair: cs::CUfunction,
     field_planes: cs::CUfunction,
+    field_h1: cs::CUfunction,
+    field_h2: cs::CUfunction,
+    /// `hy_i8_wmma1_{1,2}_1_{8,16}` (8-row single-plane FP16) for Volta/Turing.
+    i8_wmma1: [[cs::CUfunction; 2]; 2],
+    /// `hy_i8_wmma_{1,2,4}_1_{8,16}` (22-bit hi+lo FP16 pair) for Volta/Turing.
+    i8_wmma: [[cs::CUfunction; 2]; 3],
+    /// Fixed scratch buffers `(o0, o1, sc, elem_cap)` for `hy_field_h2` + `hy_i8_wmma_*` (Volta only).
+    wmma_scr: Option<(Buf, Buf, Buf, usize)>,
     route_proj: cs::CUfunction,
     route_put: cs::CUfunction,
     route_score: cs::CUfunction,
@@ -440,6 +448,23 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
         argmax: func(module, "hy_argmax")?,
         silu_pair: func(module, "hy_silu_pair_half")?,
         field_planes: func(module, "hy_field_planes")?,
+        field_h1: func(module, "hy_field_h1")?,
+        field_h2: func(module, "hy_field_h2")?,
+        i8_wmma1: [
+            [func(module, "hy_i8_wmma1_1_1_8")?, func(module, "hy_i8_wmma1_1_1_16")?],
+            [func(module, "hy_i8_wmma1_2_1_8")?, func(module, "hy_i8_wmma1_2_1_16")?],
+        ],
+        i8_wmma: [
+            [func(module, "hy_i8_wmma_1_1_8")?, func(module, "hy_i8_wmma_1_1_16")?],
+            [func(module, "hy_i8_wmma_2_1_8")?, func(module, "hy_i8_wmma_2_1_16")?],
+            [func(module, "hy_i8_wmma_4_1_8")?, func(module, "hy_i8_wmma_4_1_16")?],
+        ],
+        wmma_scr: if super::cc_major() == 7 {
+            const CAP: usize = 16 * 65536;
+            Some((Buf::new(CAP * 2)?, Buf::new(CAP * 2)?, Buf::new((CAP / 32) * 4)?, CAP))
+        } else {
+            None
+        },
         route_proj: func(module, "hy_route_proj")?,
         route_put: func(module, "hy_route_put")?,
         route_score: func(module, "hy_route_score")?,
@@ -1027,6 +1052,62 @@ impl MmaSet {
             _ => self.ks16,
         };
         let ks = if narrow { 32 } else if k16 { 16 } else { 8 };
+        let wm = wmma_mode();
+        let wm_hit = wm == 4 || wm == 2 || wm == 1 || (wm == 3 && n >= 2);
+        if wm_hit && self.kd == Some(1) && tail == 0 && n <= 16 {
+            if let Some((o0, o1, sc, cap)) = &fx.wmma_scr {
+                let width = self.pre.as_ref().map_or(p.stride, |pr| pr.width);
+                if width % 32 == 0 && n * width <= *cap {
+                    let fast = wm == 2 || (wm == 4 && n >= 5);
+                    if !under {
+                        if let Some(pre) = &self.pre {
+                            let (ps_i, n_i, os_i) = (p.stride as i32, n as i32, pre.width as i32);
+                            for &(cf, fields, cols_j, at) in &pre.ents {
+                                let (f_i, c_i, at_i) = (fields as i32, cols_j as i32, at as i32);
+                                let warps = (n * fields.max(1) * (cols_j / 32)) as u32;
+                                unsafe {
+                                    if fast {
+                                        c.launch(fx.field_h1, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, os_i, at_i, sc.ptr))?;
+                                    } else {
+                                        c.launch(fx.field_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, o1.ptr, os_i, at_i, sc.ptr))?;
+                                    }
+                                }
+                            }
+                        } else {
+                            let (ps_i, n_i, w_i, z_i) = (p.stride as i32, n as i32, width as i32, 0i32);
+                            let nul = 0u64;
+                            let warps = (n * (width / 32)) as u32;
+                            unsafe {
+                                if fast {
+                                    c.launch(fx.field_h1, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, nul, z_i, w_i, n_i, o0.ptr, w_i, z_i, sc.ptr))?;
+                                } else {
+                                    c.launch(fx.field_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, nul, z_i, w_i, n_i, o0.ptr, o1.ptr, w_i, z_i, sc.ptr))?;
+                                }
+                            }
+                        }
+                    } else {
+                        let (ps_i, n_i, w_i, z_i) = (p.stride as i32, n as i32, width as i32, 0i32);
+                        let nul = 0u64;
+                        let warps = (n * (width / 32)) as u32;
+                        unsafe {
+                            if fast {
+                                c.launch(fx.field_h1, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, nul, z_i, w_i, n_i, o0.ptr, w_i, z_i, sc.ptr))?;
+                            } else {
+                                c.launch(fx.field_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, nul, z_i, w_i, n_i, o0.ptr, o1.ptr, w_i, z_i, sc.ptr))?;
+                            }
+                        }
+                    }
+                    let (nj, xs_i, n_i, cols_i) = (self.n, width as i32, n as i32, cols as i32);
+                    return unsafe {
+                        if fast {
+                            c.launch(fx.i8_wmma1[(n > 8) as usize][k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, sc.ptr, xs_i, n_i, cols_i))
+                        } else {
+                            c.launch(fx.i8_wmma[nt_of(n)][k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, xs_i, n_i, cols_i))
+                        }
+                    };
+                }
+            }
+        }
         let f = match self.kd {
             Some(_) if narrow => fx.mmpk32[if n == 1 && pf_on() { 0 } else { 1 + nt_of(n) }],
             // q4tp / int8 (KDS 0 / 1): the weights ahead of the wait
@@ -1059,6 +1140,22 @@ impl MmaSet {
         }
         unsafe { c.launch(f, (self.blocks[tb - 1], 1), (32 * ks) as u32, 0, kargs!(self.bufs[tb - 1].ptr, nj, x0, x1, x1, xs_i, n_i, cols_i)) }
     }
+}
+
+/// `CMF_HYB_WMMA=0|auto|fast|1|all|exact|exact2`: Volta FP16 Tensor Core kernels for
+/// int8/q8_2f tile sets (`auto` = default on sm_70: 22-bit hi+lo pair for rows 1..=4,
+/// 8-row single-plane power-of-two scaled FP16 for rows 5..=16; `fast`/`1`/`all` =
+/// single-plane rows 1..=16; `exact` = 22-bit hi+lo rows 1..=16; `exact2` = rows 2..=16; `0` = off).
+fn wmma_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("CMF_HYB_WMMA").as_deref() {
+        Ok("0") => 0,
+        Ok("exact") => 1,
+        Ok("exact2") => 3,
+        Ok("fast") | Ok("1") | Ok("all") => 2,
+        Ok("auto") => 4,
+        _ => if super::cc_major() == 7 { 4 } else { 0 },
+    })
 }
 
 /// `CMF_HYB_KS=8|16` (a measurement): the warps a tile of a one-codec decode

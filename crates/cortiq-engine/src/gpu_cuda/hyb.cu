@@ -1090,7 +1090,7 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
     // input row (both planes at once), unpacking each group's 4-bit weights once
     // across all `nrows` in flight.
     constexpr int VNT = (NT == 1 || NT == 2) ? NT : 1;
-    const bool vdot = (NT == 1 || NT == 2) && !dual && !cf;
+    const bool vdot = (NT == 1 || NT == 2) && !cf && (!i8 || (NT == 1 && nrows_in == 1));
     float vacc[TB][VNT][4][2];
 #pragma unroll
     for (int b = 0; b < TB; b++)
@@ -1276,14 +1276,52 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                     a00 = a_q1(W[0], 0), a01 = a_q1(W[0], 1), a02 = a_q1(W[0], 2), a03 = a_q1(W[0], 3);
                     a10 = a_q1(W[0], 4), a11 = a_q1(W[0], 5), a12 = a_q1(W[0], 6), a13 = a_q1(W[0], 7);
                 } else if (i8) {
-                    a00 = a_i8(W[0], 0), a01 = a_i8(W[0], 1), a02 = a_i8(W[1], 0), a03 = a_i8(W[1], 1);
-                    a10 = a_i8(W[2], 0), a11 = a_i8(W[2], 1), a12 = a_i8(W[3], 0), a13 = a_i8(W[3], 1);
+#if MMP_VDOT && __CUDA_ARCH__ < 800
+                    if (vdot) {
+                        a00 = a01 = a02 = a03 = a10 = a11 = a12 = a13 = 0u;
+                    } else
+#endif
+                    {
+                        a00 = a_i8(W[0], 0), a01 = a_i8(W[0], 1), a02 = a_i8(W[1], 0), a03 = a_i8(W[1], 1);
+                        a10 = a_i8(W[2], 0), a11 = a_i8(W[2], 1), a12 = a_i8(W[3], 0), a13 = a_i8(W[3], 1);
+                    }
                 } else {
                     a00 = a_reg(W[0], 0), a01 = a_reg(W[0], 1), a02 = a_reg(W[0], 2), a03 = a_reg(W[0], 3);
                     a10 = a_reg(W[1], 0), a11 = a_reg(W[1], 1), a12 = a_reg(W[1], 2), a13 = a_reg(W[1], 3);
                 }
 #if MMP_VDOT && __CUDA_ARCH__ < 800
                 if (vdot) {
+                    if (i8) {
+                        // Direct int8 -> f32 on n==1 (matches a_i8 byte layout; supports dual without extra regs).
+                        const size_t xo = (size_t)jb.xoff + k0;
+                        float da = 0.0f, db = 0.0f;
+#pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            const u32 uw = W[q] ^ 0x80808080u;
+                            const float wal_q = __uint_as_float(__byte_perm(uw, 0x4B000000u, 0x7440)) - 8388736.0f;
+                            const float wah_q = __uint_as_float(__byte_perm(uw, 0x4B000000u, 0x7441)) - 8388736.0f;
+                            const float wbl_q = __uint_as_float(__byte_perm(uw, 0x4B000000u, 0x7442)) - 8388736.0f;
+                            const float wbh_q = __uint_as_float(__byte_perm(uw, 0x4B000000u, 0x7443)) - 8388736.0f;
+                            const u32 p0 = *(const u32*)(x0 + xo + 8 * q), p1 = *(const u32*)(x1 + xo + 8 * q);
+                            const float xl = __fadd_rn(__uint_as_float(p0 << 16), __uint_as_float(p1 << 16));
+                            const float xh = __fadd_rn(__uint_as_float(p0 & 0xFFFF0000u), __uint_as_float(p1 & 0xFFFF0000u));
+                            da = fmaf(wal_q, xl, da);
+                            da = fmaf(wah_q, xh, da);
+                            if (dual) {
+                                const u32 p0b = *(const u32*)(x0 + xo + cols + 8 * q), p1b = *(const u32*)(x1 + xo + cols + 8 * q);
+                                const float xl2 = __fadd_rn(__uint_as_float(p0b << 16), __uint_as_float(p1b << 16));
+                                const float xh2 = __fadd_rn(__uint_as_float(p0b & 0xFFFF0000u), __uint_as_float(p1b & 0xFFFF0000u));
+                                db = fmaf(wbl_q, xl2, db);
+                                db = fmaf(wbh_q, xh2, db);
+                            } else {
+                                db = fmaf(wbl_q, xl, db);
+                                db = fmaf(wbh_q, xh, db);
+                            }
+                        }
+                        vacc[b][0][0][0] = fmaf(sa, da, vacc[b][0][0][0]);
+                        vacc[b][0][0][1] = fmaf(sb, db, vacc[b][0][0][1]);
+                        continue;
+                    }
                     // k = 2*tig + 8*q (+1): q = 0,1 first half (a0x), 2,3 second (a1x)
                     const u32 ra[4] = {a00, a02, a10, a12}, rb[4] = {a01, a03, a11, a13};
                     // q4tp: unpack nibbles once per group across all 1..8 rows in flight.
@@ -1527,6 +1565,497 @@ MMP(16, 1, 8)
 // rows `ostride` long, `fields` fields of `cols` (cf, one after the other)
 // side by side, `field_plane`'s arithmetic element for element; no field
 // (`fields` 0): the planes as they are.
+
+// ---- 8-bit tiles (kind 5 and dual-field kind 15) on Volta/Turing FP16 Tensor Cores (`hy_i8_wmma_*`) ----
+__device__ __forceinline__ int hy_h2_group(float v, int lane, u16& hi, u16& lo, float& down)
+{
+    u32 m = __float_as_uint(v) & 0x7F800000u;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(FULL, m, o));
+    const u32 E = m >> 23;
+    const bool some = E >= 16u && E < 255u;
+    const float t = __fmul_rn(v, some ? __uint_as_float((268u - E) << 23) : 0.0f);
+    hi = f2h(t);
+    lo = f2h(__fsub_rn(t, h2f(hi)));
+    down = some ? __uint_as_float((E - 14u) << 23) : 0.0f;
+    const int kp = lane >> 1;
+    return ((kp & 3) << 2 | (kp >> 2)) << 1 | (lane & 1);
+}
+
+// Converts bf16-pair rows [n][pstride] (optionally multiplied by `fields` column fields of width `cols`)
+// directly into the power-of-two scaled FP16-pair layout expected by `hy_i8_wmma_*`.
+// One warp handles one 32-column group.
+extern "C" __global__ void hy_field_h2(const u16* __restrict__ p0, const u16* __restrict__ p1, int pstride,
+                                       const float* __restrict__ cf, int fields, int cols, int n,
+                                       u16* __restrict__ o0, u16* __restrict__ o1, int ostride, int ooff,
+                                       float* __restrict__ sc)
+{
+    const int nf = fields > 0 ? fields : 1;
+    const size_t w = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, gpr = cols >> 5;
+    const int g = (int)(w % gpr);
+    const size_t jf = w / gpr;
+    const int fi = (int)(jf % nf), j = (int)(jf / nf);
+    if (j >= n) return;
+    const size_t at = (size_t)j * pstride + (size_t)g * 32 + lane;
+    float v = __fadd_rn(__uint_as_float((u32)p0[at] << 16), __uint_as_float((u32)p1[at] << 16));
+    if (fields > 0 && cf) v = __fmul_rn(v, cf[(size_t)fi * cols + (size_t)g * 32 + lane]);
+    u16 hi, lo;
+    float down;
+    const size_t dst_col = (size_t)ooff + (size_t)fi * cols + (size_t)g * 32;
+    const size_t to = (size_t)j * ostride + dst_col + hy_h2_group(v, lane, hi, lo, down);
+    o0[to] = hi;
+    o1[to] = lo;
+    if (lane == 0) sc[(size_t)j * (ostride >> 5) + (dst_col >> 5)] = down;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+#define HY84_ROW(lane, i) ((((lane) & 1) | (((lane) >> 4) << 2)) + (((i) & 2) ? 2 : 0))
+__device__ __forceinline__ void hy_mma84(float* c, u32 a0, u32 a1, u32 b0, u32 b1) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ u32 hy_i8_h2(u32 u, int h) {
+    u32 r;
+    asm("add.f16x2 %0, %1, %2;" : "=r"(r) : "r"(__byte_perm(u, 0x64646464u, h ? 0x4342 : 0x4140)), "r"(0xE480E480u));
+    return r;
+}
+
+template <int NT, int KS>
+__device__ __forceinline__ void hy_i8_wmma_body(const HyJob* __restrict__ jobs, int njobs,
+                                                const u16* __restrict__ x0, const u16* __restrict__ x1,
+                                                const float* __restrict__ sc, int xstride,
+                                                int nrows_in, int cols)
+{
+    const int bid = (int)blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int jx = 0;
+    if (njobs <= 32) {
+        const int b0 = lane < njobs ? jobs[lane].blk0 : 0x7fffffff;
+        const unsigned m = __ballot_sync(FULL, b0 <= bid);
+        jx = m ? 31 - __clz(m) : 0;
+    } else {
+        int jhi = njobs - 1;
+        while (jx < jhi) {
+            const int mid = (jx + jhi + 1) >> 1;
+            if (bid >= jobs[mid].blk0) jx = mid;
+            else jhi = mid - 1;
+        }
+    }
+    const HyJob jb = jobs[jx];
+    if (jb.rows <= 0) return;
+    const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in;
+    const int rows = jb.rows, ntile = (rows + 15) >> 4, tile = bid - jb.blk0;
+    if (tile >= ntile) return;
+    const bool dual = (jb.kind & 0xFF) == 15;
+    const int gpr = cols >> 5;
+    const int per = (gpr + KS - 1) / KS;
+    const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
+    const int qp = (lane >> 2) & 3, qm = (lane & 3) | ((lane >> 4) << 2);
+    const int j = qm & 3, cb = lane & 2;
+    const int S1 = xstride >> 5;
+    const uint4* T = (const uint4*)jb.w + ((qm << 2) | qp);
+    const u16* xp = (qm < 4) ? x0 : x1;
+    const size_t xoff_a = (size_t)jb.xoff;
+    const size_t xoff_b = (size_t)jb.xoff + (dual ? (size_t)cols : 0);
+    const int soff_a = jb.xoff >> 5;
+    const int soff_b = (jb.xoff >> 5) + (dual ? (cols >> 5) : 0);
+    __shared__ float part[KS][NT][16][4];
+    float acc[NT][2][4];
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+#pragma unroll
+        for (int h = 0; h < 2; h++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) acc[t][h][i] = 0.0f;
+    constexpr int UG = (NT == 1) ? 2 : 1;
+    for (int gb = g0; gb < g1; gb += UG) {
+        uint4 A[UG];
+#pragma unroll
+        for (int u = 0; u < UG; u++) {
+            const int g = gb + u;
+            A[u] = (g < g1) ? T[((size_t)tile * gpr + g) * 32] : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int u = 0; u < UG; u++) {
+            const int g = gb + u;
+            if (g >= g1) break;
+            const u32 ax = A[u].x ^ 0x80808080u, ay = A[u].y ^ 0x80808080u;
+            const u32 az = A[u].z ^ 0x80808080u, aw = A[u].w ^ 0x80808080u;
+            const u32 h0x = hy_i8_h2(ax, 0), h0y = hy_i8_h2(ay, 0), h0z = hy_i8_h2(az, 0), h0w = hy_i8_h2(aw, 0);
+            const u32 h1x = hy_i8_h2(ax, 1), h1y = hy_i8_h2(ay, 1), h1z = hy_i8_h2(az, 1), h1w = hy_i8_h2(aw, 1);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t * 4 >= nrows) break;
+                const int jt = t * 4 + j;
+                const int ct = t * 4 + cb;
+                const uint4 Ba = (jt < nrows) ? *((const uint4*)(xp + xoff_a + (size_t)jt * xstride) + qp + g * 4) : make_uint4(0u, 0u, 0u, 0u);
+                const float sa0 = (ct < nrows) ? sc[soff_a + (size_t)ct * S1 + g] : 0.0f;
+                const float sa1 = (ct + 1 < nrows) ? sc[soff_a + (size_t)(ct + 1) * S1 + g] : 0.0f;
+                {
+                    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    hy_mma84(c, h0x, h0y, Ba.x, Ba.y);
+                    hy_mma84(c, h0z, h0w, Ba.z, Ba.w);
+                    acc[t][0][0] = fmaf(sa0, __fadd_rn(c[0], c[4]), acc[t][0][0]);
+                    acc[t][0][1] = fmaf(sa1, __fadd_rn(c[1], c[5]), acc[t][0][1]);
+                    acc[t][0][2] = fmaf(sa0, __fadd_rn(c[2], c[6]), acc[t][0][2]);
+                    acc[t][0][3] = fmaf(sa1, __fadd_rn(c[3], c[7]), acc[t][0][3]);
+                }
+                if (dual) {
+                    const uint4 Bb = (jt < nrows) ? *((const uint4*)(xp + xoff_b + (size_t)jt * xstride) + qp + g * 4) : make_uint4(0u, 0u, 0u, 0u);
+                    const float sb0 = (ct < nrows) ? sc[soff_b + (size_t)ct * S1 + g] : 0.0f;
+                    const float sb1 = (ct + 1 < nrows) ? sc[soff_b + (size_t)(ct + 1) * S1 + g] : 0.0f;
+                    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    hy_mma84(c, h1x, h1y, Bb.x, Bb.y);
+                    hy_mma84(c, h1z, h1w, Bb.z, Bb.w);
+                    acc[t][1][0] = fmaf(sb0, __fadd_rn(c[0], c[4]), acc[t][1][0]);
+                    acc[t][1][1] = fmaf(sb1, __fadd_rn(c[1], c[5]), acc[t][1][1]);
+                    acc[t][1][2] = fmaf(sb0, __fadd_rn(c[2], c[6]), acc[t][1][2]);
+                    acc[t][1][3] = fmaf(sb1, __fadd_rn(c[3], c[7]), acc[t][1][3]);
+                } else {
+                    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    hy_mma84(c, h1x, h1y, Ba.x, Ba.y);
+                    hy_mma84(c, h1z, h1w, Ba.z, Ba.w);
+                    acc[t][1][0] = fmaf(sa0, __fadd_rn(c[0], c[4]), acc[t][1][0]);
+                    acc[t][1][1] = fmaf(sa1, __fadd_rn(c[1], c[5]), acc[t][1][1]);
+                    acc[t][1][2] = fmaf(sa0, __fadd_rn(c[2], c[6]), acc[t][1][2]);
+                    acc[t][1][3] = fmaf(sa1, __fadd_rn(c[3], c[7]), acc[t][1][3]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+#pragma unroll
+        for (int h = 0; h < 2; h++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float v = acc[t][h][i];
+                v = __fadd_rn(v, __shfl_xor_sync(FULL, v, 4));
+                v = __fadd_rn(v, __shfl_xor_sync(FULL, v, 8));
+                if (qp == 0) part[warp][t][h * 8 + HY84_ROW(lane, i)][cb + (i & 1)] = v;
+            }
+    __syncthreads();
+    const float* rs = (const float*)jb.aux1;
+    if (jb.kind & 0x100) {
+        u16* q0 = (u16*)jb.y;
+        u16* q1 = (u16*)jb.res;
+        for (int o = tid; o < NT * 32; o += blockDim.x) {
+            const int jj = o & 3, gd = (o >> 2) & 7, t = o >> 5;
+            const int jrow = t * 4 + jj;
+            const int r = tile * 8 + gd;
+            if (jrow >= nrows || 2 * r >= rows) continue;
+            float g = part[0][t][gd][jj], u = part[0][t][gd + 8][jj];
+#pragma unroll
+            for (int k = 1; k < KS; k++) {
+                g = __fadd_rn(g, part[k][t][gd][jj]);
+                u = __fadd_rn(u, part[k][t][gd + 8][jj]);
+            }
+            g = __fmul_rn(g, rs[tile * 16 + gd]);
+            u = __fmul_rn(u, rs[tile * 16 + gd + 8]);
+            float v;
+            if (jb.kind & 0x2000) {
+                const float cu = __int_as_float(jb.pad0);
+                v = __fmul_rn(__fmul_rn(jb.lim * tanhf(g / jb.lim), __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g)))), cu * tanhf(u / cu));
+            } else {
+                if (jb.lim > 0.0f) {
+                    g = fminf(g, jb.lim);
+                    u = fminf(fmaxf(u, -jb.lim), jb.lim);
+                }
+                const bool oai = (jb.kind & 0x1000) != 0;
+                const float act = (jb.kind & 0x200) ? gelu_t(g) : (jb.kind & 0x400) ? gelu_e(g)
+                    : __fdiv_rn(g, __fadd_rn(1.0f, expf(oai ? -1.702f * g : -g)));
+                v = __fmul_rn(act, oai ? __fadd_rn(u, 1.0f) : u);
+            }
+            const size_t at = (size_t)jrow * jb.ystride + r;
+            if (jb.ocf) put_under(q0, q1, at, v, ((const float*)jb.ocf)[r]);
+            else put3(q0, q1, q1, at, v);
+        }
+        return;
+    }
+    for (int o = tid; o < NT * 64; o += blockDim.x) {
+        const int jj = o & 3, rl = (o >> 2) & 15, t = o >> 6;
+        const int jrow = t * 4 + jj;
+        const int r = tile * 16 + rl;
+        if (jrow >= nrows || r >= rows) continue;
+        float v = part[0][t][rl][jj];
+#pragma unroll
+        for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][t][rl][jj]);
+        v = __fmul_rn(v, rs[r]);
+        const size_t at = (size_t)jrow * jb.ystride + r;
+        if (jb.kind & 0x4000) {
+            ((u16*)jb.y)[at] = f2bf(v);
+            continue;
+        }
+        if (jb.kind & 0x8000) {
+            const float c = jb.lim * tanhf(v / jb.lim);
+            const float yv = c > 0.0f ? c * c : 0.0f;
+            put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, yv);
+            continue;
+        }
+        float* y = (float*)jb.y;
+        const float* res = (const float*)jb.res;
+        y[at] = res ? __fadd_rn(res[at], v) : v;
+    }
+}
+#define HY_I8_WMMA(NT, KS)                                                                                      \
+    extern "C" __global__ void __launch_bounds__(32 * KS) hy_i8_wmma_##NT##_1_##KS(                             \
+        const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0, const u16* __restrict__ x1,      \
+        const float* __restrict__ sc, int xstride, int n, int cols)                                             \
+    {                                                                                                           \
+        hy_i8_wmma_body<NT, KS>(jobs, njobs, x0, x1, sc, xstride, n, cols);                                     \
+    }
+#else
+#define HY_I8_WMMA(NT, KS)                                                                                      \
+    extern "C" __global__ void hy_i8_wmma_##NT##_1_##KS(                                                        \
+        const HyJob*, int, const u16*, const u16*, const float*, int, int, int) {}
+#endif
+HY_I8_WMMA(1, 8) HY_I8_WMMA(1, 16)
+HY_I8_WMMA(2, 8) HY_I8_WMMA(2, 16)
+HY_I8_WMMA(4, 8) HY_I8_WMMA(4, 16)
+
+
+// ---- Single-plane power-of-two scaled FP16 WMMA (`hy_field_h1` + `hy_i8_wmma1_*`):
+// 8 input rows per m8n8k4 wave (NT=1: 1..8 rows, NT=2: 9..16 rows), half the B traffic
+// and half the tensor-core instructions of the 22-bit hi+lo path. ----
+__device__ __forceinline__ int hy_h1_group(float v, int lane, u16& hi, float& down)
+{
+    u32 m = __float_as_uint(v) & 0x7F800000u;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(FULL, m, o));
+    const u32 E = m >> 23;
+    const bool some = E >= 16u && E < 255u;
+    hi = f2h(__fmul_rn(v, some ? __uint_as_float((268u - E) << 23) : 0.0f));
+    down = some ? __uint_as_float((E - 14u) << 23) : 0.0f;
+    const int kp = lane >> 1;
+    return ((kp & 3) << 2 | (kp >> 2)) << 1 | (lane & 1);
+}
+
+extern "C" __global__ void hy_field_h1(const u16* __restrict__ p0, const u16* __restrict__ p1, int pstride,
+                                       const float* __restrict__ cf, int fields, int cols, int n,
+                                       u16* __restrict__ o0, int ostride, int ooff,
+                                       float* __restrict__ sc)
+{
+    const int nf = fields > 0 ? fields : 1;
+    const size_t w = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, gpr = cols >> 5;
+    const int g = (int)(w % gpr);
+    const size_t jf = w / gpr;
+    const int fi = (int)(jf % nf), j = (int)(jf / nf);
+    if (j >= n) return;
+    const size_t at = (size_t)j * pstride + (size_t)g * 32 + lane;
+    float v = __fadd_rn(__uint_as_float((u32)p0[at] << 16), __uint_as_float((u32)p1[at] << 16));
+    if (fields > 0 && cf) v = __fmul_rn(v, cf[(size_t)fi * cols + (size_t)g * 32 + lane]);
+    u16 hi;
+    float down;
+    const size_t dst_col = (size_t)ooff + (size_t)fi * cols + (size_t)g * 32;
+    const size_t to = (size_t)j * ostride + dst_col + hy_h1_group(v, lane, hi, down);
+    o0[to] = hi;
+    if (lane == 0) sc[(size_t)j * (ostride >> 5) + (dst_col >> 5)] = down;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+template <int NT, int KS>
+__device__ __forceinline__ void hy_i8_wmma1_body(const HyJob* __restrict__ jobs, int njobs,
+                                                 const u16* __restrict__ x0,
+                                                 const float* __restrict__ sc, int xstride,
+                                                 int nrows_in, int cols)
+{
+    const int bid = (int)blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int jx = 0;
+    if (njobs <= 32) {
+        const int b0 = lane < njobs ? jobs[lane].blk0 : 0x7fffffff;
+        const unsigned m = __ballot_sync(FULL, b0 <= bid);
+        jx = m ? 31 - __clz(m) : 0;
+    } else {
+        int jhi = njobs - 1;
+        while (jx < jhi) {
+            const int mid = (jx + jhi + 1) >> 1;
+            if (bid >= jobs[mid].blk0) jx = mid;
+            else jhi = mid - 1;
+        }
+    }
+    const HyJob jb = jobs[jx];
+    if (jb.rows <= 0) return;
+    const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in;
+    const int rows = jb.rows, ntile = (rows + 15) >> 4, tile = bid - jb.blk0;
+    if (tile >= ntile) return;
+    const bool dual = (jb.kind & 0xFF) == 15;
+    const int gpr = cols >> 5;
+    const int per = (gpr + KS - 1) / KS;
+    const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
+    const int qp = (lane >> 2) & 3, qm = (lane & 3) | ((lane >> 4) << 2);
+    const int cb = lane & 2;
+    const int S1 = xstride >> 5;
+    const uint4* T = (const uint4*)jb.w + ((qm << 2) | qp);
+    const size_t xoff_a = (size_t)jb.xoff;
+    const size_t xoff_b = (size_t)jb.xoff + (dual ? (size_t)cols : 0);
+    const int soff_a = jb.xoff >> 5;
+    const int soff_b = (jb.xoff >> 5) + (dual ? (cols >> 5) : 0);
+    __shared__ float part[KS][NT][16][8];
+    float acc[NT][2][8];
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+#pragma unroll
+        for (int h = 0; h < 2; h++)
+#pragma unroll
+            for (int i = 0; i < 8; i++) acc[t][h][i] = 0.0f;
+    constexpr int UG = 2;
+    for (int gb = g0; gb < g1; gb += UG) {
+        uint4 A[UG];
+#pragma unroll
+        for (int u = 0; u < UG; u++) {
+            const int g = gb + u;
+            A[u] = (g < g1) ? T[((size_t)tile * gpr + g) * 32] : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int u = 0; u < UG; u++) {
+            const int g = gb + u;
+            if (g >= g1) break;
+            const u32 ax = A[u].x ^ 0x80808080u, ay = A[u].y ^ 0x80808080u;
+            const u32 az = A[u].z ^ 0x80808080u, aw = A[u].w ^ 0x80808080u;
+            const u32 h0x = hy_i8_h2(ax, 0), h0y = hy_i8_h2(ay, 0), h0z = hy_i8_h2(az, 0), h0w = hy_i8_h2(aw, 0);
+            const u32 h1x = hy_i8_h2(ax, 1), h1y = hy_i8_h2(ay, 1), h1z = hy_i8_h2(az, 1), h1w = hy_i8_h2(aw, 1);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t * 8 >= nrows) break;
+                const int jt = t * 8 + qm;
+                const int ct = t * 8 + cb;
+                const uint4 Ba = (jt < nrows) ? *((const uint4*)(x0 + xoff_a + (size_t)jt * xstride) + qp + g * 4) : make_uint4(0u, 0u, 0u, 0u);
+                const float sa0 = (ct < nrows) ? sc[soff_a + (size_t)ct * S1 + g] : 0.0f;
+                const float sa1 = (ct + 1 < nrows) ? sc[soff_a + (size_t)(ct + 1) * S1 + g] : 0.0f;
+                const float sa4 = (ct + 4 < nrows) ? sc[soff_a + (size_t)(ct + 4) * S1 + g] : 0.0f;
+                const float sa5 = (ct + 5 < nrows) ? sc[soff_a + (size_t)(ct + 5) * S1 + g] : 0.0f;
+                uint4 Bb = Ba;
+                float sb0 = sa0, sb1 = sa1, sb4 = sa4, sb5 = sa5;
+                if (dual) {
+                    Bb = (jt < nrows) ? *((const uint4*)(x0 + xoff_b + (size_t)jt * xstride) + qp + g * 4) : make_uint4(0u, 0u, 0u, 0u);
+                    sb0 = (ct < nrows) ? sc[soff_b + (size_t)ct * S1 + g] : 0.0f;
+                    sb1 = (ct + 1 < nrows) ? sc[soff_b + (size_t)(ct + 1) * S1 + g] : 0.0f;
+                    sb4 = (ct + 4 < nrows) ? sc[soff_b + (size_t)(ct + 4) * S1 + g] : 0.0f;
+                    sb5 = (ct + 5 < nrows) ? sc[soff_b + (size_t)(ct + 5) * S1 + g] : 0.0f;
+                }
+                {
+                    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    hy_mma84(c, h0x, h0y, Ba.x, Ba.y);
+                    hy_mma84(c, h0z, h0w, Ba.z, Ba.w);
+                    acc[t][0][0] = fmaf(sa0, c[0], acc[t][0][0]);
+                    acc[t][0][1] = fmaf(sa1, c[1], acc[t][0][1]);
+                    acc[t][0][2] = fmaf(sa0, c[2], acc[t][0][2]);
+                    acc[t][0][3] = fmaf(sa1, c[3], acc[t][0][3]);
+                    acc[t][0][4] = fmaf(sa4, c[4], acc[t][0][4]);
+                    acc[t][0][5] = fmaf(sa5, c[5], acc[t][0][5]);
+                    acc[t][0][6] = fmaf(sa4, c[6], acc[t][0][6]);
+                    acc[t][0][7] = fmaf(sa5, c[7], acc[t][0][7]);
+                }
+                {
+                    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    hy_mma84(c, h1x, h1y, Bb.x, Bb.y);
+                    hy_mma84(c, h1z, h1w, Bb.z, Bb.w);
+                    acc[t][1][0] = fmaf(sb0, c[0], acc[t][1][0]);
+                    acc[t][1][1] = fmaf(sb1, c[1], acc[t][1][1]);
+                    acc[t][1][2] = fmaf(sb0, c[2], acc[t][1][2]);
+                    acc[t][1][3] = fmaf(sb1, c[3], acc[t][1][3]);
+                    acc[t][1][4] = fmaf(sb4, c[4], acc[t][1][4]);
+                    acc[t][1][5] = fmaf(sb5, c[5], acc[t][1][5]);
+                    acc[t][1][6] = fmaf(sb4, c[6], acc[t][1][6]);
+                    acc[t][1][7] = fmaf(sb5, c[7], acc[t][1][7]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+#pragma unroll
+        for (int h = 0; h < 2; h++)
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                float v = acc[t][h][i];
+                v = __fadd_rn(v, __shfl_xor_sync(FULL, v, 4));
+                v = __fadd_rn(v, __shfl_xor_sync(FULL, v, 8));
+                if (qp == 0) part[warp][t][h * 8 + HY84_ROW(lane, i)][cb + (i & 1) + ((i & 4) ? 4 : 0)] = v;
+            }
+    __syncthreads();
+    const float* rs = (const float*)jb.aux1;
+    if (jb.kind & 0x100) {
+        u16* q0 = (u16*)jb.y;
+        u16* q1 = (u16*)jb.res;
+        for (int o = tid; o < NT * 64; o += blockDim.x) {
+            const int jj = o & 7, gd = (o >> 3) & 7, t = o >> 6;
+            const int jrow = t * 8 + jj;
+            const int r = tile * 8 + gd;
+            if (jrow >= nrows || 2 * r >= rows) continue;
+            float g = part[0][t][gd][jj], u = part[0][t][gd + 8][jj];
+#pragma unroll
+            for (int k = 1; k < KS; k++) {
+                g = __fadd_rn(g, part[k][t][gd][jj]);
+                u = __fadd_rn(u, part[k][t][gd + 8][jj]);
+            }
+            g = __fmul_rn(g, rs[tile * 16 + gd]);
+            u = __fmul_rn(u, rs[tile * 16 + gd + 8]);
+            float v;
+            if (jb.kind & 0x2000) {
+                const float cu = __int_as_float(jb.pad0);
+                v = __fmul_rn(__fmul_rn(jb.lim * tanhf(g / jb.lim), __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g)))), cu * tanhf(u / cu));
+            } else {
+                if (jb.lim > 0.0f) {
+                    g = fminf(g, jb.lim);
+                    u = fminf(fmaxf(u, -jb.lim), jb.lim);
+                }
+                const bool oai = (jb.kind & 0x1000) != 0;
+                const float act = (jb.kind & 0x200) ? gelu_t(g) : (jb.kind & 0x400) ? gelu_e(g)
+                    : __fdiv_rn(g, __fadd_rn(1.0f, expf(oai ? -1.702f * g : -g)));
+                v = __fmul_rn(act, oai ? __fadd_rn(u, 1.0f) : u);
+            }
+            const size_t at = (size_t)jrow * jb.ystride + r;
+            if (jb.ocf) put_under(q0, q1, at, v, ((const float*)jb.ocf)[r]);
+            else put3(q0, q1, q1, at, v);
+        }
+        return;
+    }
+    for (int o = tid; o < NT * 128; o += blockDim.x) {
+        const int jj = o & 7, rl = (o >> 3) & 15, t = o >> 7;
+        const int jrow = t * 8 + jj;
+        const int r = tile * 16 + rl;
+        if (jrow >= nrows || r >= rows) continue;
+        float v = part[0][t][rl][jj];
+#pragma unroll
+        for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][t][rl][jj]);
+        v = __fmul_rn(v, rs[r]);
+        const size_t at = (size_t)jrow * jb.ystride + r;
+        if (jb.kind & 0x4000) {
+            ((u16*)jb.y)[at] = f2bf(v);
+            continue;
+        }
+        if (jb.kind & 0x8000) {
+            const float c = jb.lim * tanhf(v / jb.lim);
+            const float yv = c > 0.0f ? c * c : 0.0f;
+            put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, yv);
+            continue;
+        }
+        float* y = (float*)jb.y;
+        const float* res = (const float*)jb.res;
+        y[at] = res ? __fadd_rn(res[at], v) : v;
+    }
+}
+#define HY_I8_WMMA1(NT, KS)                                                                                     \
+    extern "C" __global__ void __launch_bounds__(32 * KS) hy_i8_wmma1_##NT##_1_##KS(                            \
+        const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0,                                  \
+        const float* __restrict__ sc, int xstride, int n, int cols)                                             \
+    {                                                                                                           \
+        hy_i8_wmma1_body<NT, KS>(jobs, njobs, x0, sc, xstride, n, cols);                                        \
+    }
+#else
+#define HY_I8_WMMA1(NT, KS)                                                                                     \
+    extern "C" __global__ void hy_i8_wmma1_##NT##_1_##KS(                                                       \
+        const HyJob*, int, const u16*, const float*, int, int, int) {}
+#endif
+HY_I8_WMMA1(1, 8) HY_I8_WMMA1(1, 16)
+HY_I8_WMMA1(2, 8) HY_I8_WMMA1(2, 16)
+
 extern "C" __global__ void hy_field_planes(const u16* __restrict__ p0, const u16* __restrict__ p1, int pstride,
                                            const float* __restrict__ cf, int fields, int cols, int n, u16* __restrict__ o0,
                                            u16* __restrict__ o1, int ostride, int ooff)
@@ -3805,28 +4334,46 @@ extern "C" __global__ void hy_expand_i8r(const uint4* __restrict__ T, const floa
     if (idx0 >= (size_t)nt * gpr * 32) return;
     const size_t idx = idx0 + (size_t)tile0 * gpr * 32;
     const int lane = (int)(idx & 31);
+    const int w = threadIdx.x >> 5;
     const size_t tg = idx >> 5;
     const int tile = (int)(tg / gpr), g = (int)(tg - (size_t)tile * gpr);
     const int gid = lane >> 2, tig = lane & 3;
     const uint4 X = T[idx];
     const u32 wd[4] = {X.x, X.y, X.z, X.w};
     const int r0 = tile0 * 16;
+    const int ra = tile * 16 + gid, rb = ra + 8;
+    const float sca = (ra < rows) ? rs[ra] : 0.0f;
+    const float scb = (rb < rows) ? rs[rb] : 0.0f;
+    const float* fa = cf;
+    const float* fb = (cf && dual) ? cf + cols : cf;
+    __shared__ u32 sm[8][16][16];
 #pragma unroll
     for (int s = 0; s < 2; s++)
 #pragma unroll
         for (int m = 0; m < 4; m++) {
-            const int r = tile * 16 + gid + 8 * (m & 1);
-            if (r >= rows) continue;
-            const int k = g * 32 + 16 * s + 8 * (m >> 1) + 2 * tig;
+            const int hi_r = m & 1;
+            const int r_loc = gid + 8 * hi_r;
+            const int k_loc = 16 * s + 8 * (m >> 1) + 2 * tig;
+            const int k = g * 32 + k_loc;
             const int reg = s * 4 + m;
             const u32 two = wd[reg >> 1] >> (16 * (reg & 1));
-            const float sc = rs[r];
-            // `dual` (kind 15): a pair's up rows under the second field
-            const float* f = (cf && dual && (r & 15) >= 8) ? cf + cols : cf;
+            const float sc = hi_r ? scb : sca;
+            const float* f = hi_r ? fb : fa;
             const float lo = (float)(signed char)(two & 0xFF) * sc * (f ? f[k] : 1.0f);
             const float hi = (float)(signed char)((two >> 8) & 0xFF) * sc * (f ? f[k + 1] : 1.0f);
-            *(u32*)(W + (size_t)(r - r0) * cols + k) = (u32)f2h(lo) | ((u32)f2h(hi) << 16);
+            sm[w][r_loc][k_loc >> 1] = (u32)f2h(lo) | ((u32)f2h(hi) << 16);
         }
+    __syncwarp();
+    const int pair_col = lane & 15;
+    const int half_r = lane >> 4;
+#pragma unroll
+    for (int rr = 0; rr < 16; rr += 2) {
+        const int r_loc = rr + half_r;
+        const int r = tile * 16 + r_loc;
+        if (r < rows) {
+            *(u32*)(W + (size_t)(r - r0) * cols + g * 32 + 2 * pair_col) = sm[w][r_loc][pair_col];
+        }
+    }
 }
 
 // A q1 matrix (per 32-column group [f16 scale][4 bytes of sign bits, LSB
