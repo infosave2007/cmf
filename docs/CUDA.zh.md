@@ -859,9 +859,13 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | + 已保存的路由画像 | 30.2 |
 | + 主机每次计算专家的两行 | 33.6 |
 | + 按各层用量分配缓存槽位，每次四行 | 37.5 |
-| + 先选出该层专家，再做注意力投影 | **39.2** |
+| + 先选出该层专家，再做注意力投影 | 39.2 |
+| + 8 位矩阵使用 Volta 张量核心，专家的张量核心内核重写；共享专家放在第一张以外的显卡上 | **48.2** |
 
-画像从未见过的四个提示在第三轮为 34.5 tok/s。启动后的第一轮要从磁盘读取专家：13–15 tok/s。画像值得在两次启动之间保留：让 `CMF_NC_PROFILE` 与
+两个 Volta 内核都以成对的 FP16 平面接收最多四行输入，每个数 22 位，因此只有 FP32 求和会舍入。一层中 40 MB 的矩阵处理两行从 116 微秒降到 62 微秒，
+五个专家从 265 微秒降到 132 微秒，专家相对 FP32 求和的舍入误差从 5e-5 降到 1e-6。`CMF_NC_WMMA=0` 关闭这些内核。
+
+画像从未见过的四个提示在第三轮为 38.1 tok/s。启动后的第一轮要从磁盘读取专家：13–15 tok/s。画像值得在两次启动之间保留：让 `CMF_NC_PROFILE` 与
 `CMF_NC_PROFILE_SAVE` 指向同一个文件。
 
 - **一次一个对话。** 显卡只保留一个对话的缓存，因此无论 `CMF_SERVE_SLOTS` 或 `--gpus` 要求多少，`serve` 对该模型只用一个槽位；
@@ -911,7 +915,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NC_PROFILE=<路径>`、`CMF_NC_PROFILE_SAVE=<路径>` | 加载/保存 NemoChonk 路由画像以预热显存缓存槽位（自动加载 `<model>.nc_profile`；`0` 关闭） |
 | `CMF_NC_DYNAMIC_SLOTS=0\|1` | 加载路由画像后，每层获得的显存缓存槽位数等于该层专家在所有层最常用专家中的个数（默认开启；0：各层相同） |
 | `CMF_NC_ROUTE_FIRST=0` | NemoChonk 像以前一样在注意力投影之后才选择该层专家 |
+| `CMF_NC_SPLIT_SHARED=0` | NemoChonk 的共享专家留在第一张显卡上；默认在三张及以上显卡时由其余显卡各存一部分行 |
 | `CMF_NC_STAT=1` | 每 64 步打印一次 NemoChonk 解码步骤的时间分布 |
+| `CMF_NC_KT=N` | 对 NemoChonk 每第 N 个草稿轮次的每个内核计时；配合 `CMF_KT_LINE=1` 为每次启动打印一行：显卡、内核、开始时间和时长（微秒） |
 | `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |
 | `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |
