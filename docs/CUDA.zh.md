@@ -13,7 +13,7 @@ cortiq gpu        # 显卡和库是否就位
 ```
 
 构建不需要 CUDA toolkit：不链接任何库。运行时后端打开驱动的 `libcuda` 和 toolkit 的两个库：`libnvrtc`
-（编译内核）与 `libcublas`，版本 12.x。缺少其中任何一个时，`CMF_GPU=cuda` 在 CPU 上运行并说明原因
+（编译内核）与 `libcublas`，版本 12 或 13。缺少其中任何一个时，`CMF_GPU=cuda` 在 CPU 上运行并说明原因
 （`cortiq gpu` 或 `RUST_LOG=warn`）。
 
 ## 服务器
@@ -89,7 +89,8 @@ Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`），D
 ## 工作方式
 
 Rust 一侧是 [cudarc](https://crates.io/crates/cudarc)：用于上下文、内存、模块加载和内核启动的 driver
-API，以及 NVRTC 和 cuBLAS。内核用 CUDA C 写在 `crates/cortiq-engine/src/gpu_cuda/`，首次使用时按显卡
+API。NVRTC 和 cuBLAS 来自机器上的 CUDA Toolkit，12 或 13 均可，由同一个构建查找（`gpu_cuda/libs.rs`）：先在加载器
+路径上，再到 `CUDA_PATH` 或 `CUDA_HOME` 指定的文件夹，最后到 `/usr/local/cuda`。驱动的主版本不得低于 Toolkit。内核用 CUDA C 写在 `crates/cortiq-engine/src/gpu_cuda/`，首次使用时按显卡
 架构编译；解码注意力按模型的头几何编译。
 
 **解码**把权重保留在其编码中，每个词元把每个矩阵读一次。一个内核 `mv_multi` 在一次启动中用同一输入行乘
@@ -1020,7 +1021,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
   路径也是如此。
 - 草稿在混合分支和 Fast Code 堆栈上运行，不在稠密分支上。
 - NVG 训练器和转换器覆盖 Qwen3.5 系列（GDN 混合器、门控注意力），与 wgpu 相同。
-- toolkit 的库必须在加载器的路径上；绑定针对 CUDA 12.x。
+- 需要 CUDA 12 或 13 的 toolkit。NVIDIA 已在 13 中移除早于 Turing 的显卡（Volta、Pascal），它们需要 12。
 - 解码受自身运算限制：在 A40 上约 350 GB/s 的权重，而只加载权重的内核为 500
   （`scripts/cuda/bench/mv_bench.cu`）。
 

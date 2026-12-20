@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.57] — 2026-12-20
+
+### Fixed
+- CUDA: one build works with the CUDA toolkit 12 and 13. With 13 alone NVRTC and cuBLAS were not found under their new
+  names, and the model ran on the CPU until the engine was rebuilt for that toolkit. They are now also looked for in the
+  toolkit's own folder (`CUDA_PATH`, `CUDA_HOME`, `/usr/local/cuda`).
+- CUDA: a toolkit newer than the driver within one major version, such as 13.2 on a driver of 13.0, no longer sends the
+  model to the CPU: when the driver refuses the PTX, the kernels are compiled to the card's own code.
+
 ## [0.9.56] — 2026-12-20
 
 ### Added
