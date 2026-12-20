@@ -2121,55 +2121,123 @@ impl Tokenizer {
         // (Nanbeige): undefined falls into their XML branch. The JSON
         // grammar is the one every parser downstream speaks, so choose
         // it explicitly; templates without the knob never read it.
-        let rendered = match (tools_v, enable_thinking, reasoning_effort) {
-            (Some(ts), Some(v), Some(effort)) => tpl.render(minijinja::context! {
-                messages => msgs, tools => ts, add_generation_prompt => true, enable_thinking => v,
-                reasoning_effort => effort,
-                tool_call_format => "json",
-            })?,
-            (Some(ts), Some(v), None) => tpl.render(minijinja::context! {
-                messages => msgs, tools => ts, add_generation_prompt => true, enable_thinking => v,
-                // GLM-5's template controls its reasoning budget with
-                // `reasoning_effort` rather than `enable_thinking`.  A direct
-                // answer therefore needs the low budget when thinking is
-                // disabled; otherwise the template defaults to `max`.
-                reasoning_effort => if !v { Some(off_effort) } else { None::<&str> },
-                tool_call_format => "json",
-            })?,
-            (Some(ts), None, Some(effort)) => tpl.render(minijinja::context! {
-                messages => msgs, tools => ts, add_generation_prompt => true,
-                reasoning_effort => effort,
-                tool_call_format => "json",
-            })?,
-            (Some(ts), None, None) => tpl.render(minijinja::context! {
-                messages => msgs, tools => ts, add_generation_prompt => true,
-                tool_call_format => "json",
-            })?,
-            (None, Some(v), Some(effort)) => tpl.render(minijinja::context! {
-                messages => msgs, add_generation_prompt => true, enable_thinking => v,
-                reasoning_effort => effort,
-                tool_call_format => "json",
-            })?,
-            (None, Some(v), None) => tpl.render(minijinja::context! {
-                messages => msgs, add_generation_prompt => true, enable_thinking => v,
-                // See the tool-bearing branch above.
-                reasoning_effort => if !v { Some(off_effort) } else { None::<&str> },
-                tool_call_format => "json",
-            })?,
-            (None, None, Some(effort)) => tpl.render(minijinja::context! {
-                messages => msgs, add_generation_prompt => true,
-                reasoning_effort => effort,
-                tool_call_format => "json",
-            })?,
-            (None, None, None) => tpl.render(minijinja::context! {
-                messages => msgs, add_generation_prompt => true,
-                tool_call_format => "json",
-            })?,
+        let render_once = |thinking: Option<bool>, effort: Option<&str>| -> Result<String, minijinja::Error> {
+            match (tools_v.as_ref(), thinking, effort) {
+                (Some(ts), Some(v), Some(effort)) => tpl.render(minijinja::context! {
+                    messages => &msgs, tools => ts, add_generation_prompt => true, enable_thinking => v,
+                    reasoning_effort => effort,
+                    tool_call_format => "json",
+                }),
+                (Some(ts), Some(v), None) => tpl.render(minijinja::context! {
+                    messages => &msgs, tools => ts, add_generation_prompt => true, enable_thinking => v,
+                    // GLM-5's template controls its reasoning budget with
+                    // `reasoning_effort` rather than `enable_thinking`.  A direct
+                    // answer therefore needs the low budget when thinking is
+                    // disabled; otherwise the template defaults to `max`.
+                    reasoning_effort => if !v { Some(off_effort) } else { None::<&str> },
+                    tool_call_format => "json",
+                }),
+                (Some(ts), None, Some(effort)) => tpl.render(minijinja::context! {
+                    messages => &msgs, tools => ts, add_generation_prompt => true,
+                    reasoning_effort => effort,
+                    tool_call_format => "json",
+                }),
+                (Some(ts), None, None) => tpl.render(minijinja::context! {
+                    messages => &msgs, tools => ts, add_generation_prompt => true,
+                    tool_call_format => "json",
+                }),
+                (None, Some(v), Some(effort)) => tpl.render(minijinja::context! {
+                    messages => &msgs, add_generation_prompt => true, enable_thinking => v,
+                    reasoning_effort => effort,
+                    tool_call_format => "json",
+                }),
+                (None, Some(v), None) => tpl.render(minijinja::context! {
+                    messages => &msgs, add_generation_prompt => true, enable_thinking => v,
+                    // See the tool-bearing branch above.
+                    reasoning_effort => if !v { Some(off_effort) } else { None::<&str> },
+                    tool_call_format => "json",
+                }),
+                (None, None, Some(effort)) => tpl.render(minijinja::context! {
+                    messages => &msgs, add_generation_prompt => true,
+                    reasoning_effort => effort,
+                    tool_call_format => "json",
+                }),
+                (None, None, None) => tpl.render(minijinja::context! {
+                    messages => &msgs, add_generation_prompt => true,
+                    tool_call_format => "json",
+                }),
+            }
+        };
+        let (rendered, used_thinking) = match render_once(enable_thinking, reasoning_effort) {
+            Ok(s) => (s, enable_thinking),
+            Err(first_err) => {
+                let Some(raw) = reasoning_effort else {
+                    return Err(first_err);
+                };
+                let norm = raw.trim().to_ascii_lowercase();
+                let candidates: Vec<(Option<bool>, Option<&str>)> = match norm.as_str() {
+                    "none" | "off" | "disabled" | "no_think" | "false" | "0" => vec![
+                        (Some(false), Some(off_effort)),
+                        (None, Some(off_effort)),
+                        (Some(false), None),
+                        (None, Some("low")),
+                        (None, None),
+                    ],
+                    "minimal" | "min" | "low" => vec![
+                        (enable_thinking, Some("low")),
+                        (None, Some("low")),
+                        (enable_thinking, None),
+                        (None, None),
+                    ],
+                    "medium" | "med" | "normal" | "default" | "auto" => vec![
+                        (enable_thinking, Some("medium")),
+                        (enable_thinking, None),
+                        (enable_thinking, Some("low")),
+                        (enable_thinking, Some("high")),
+                        (None, None),
+                    ],
+                    "high" => vec![
+                        (enable_thinking, Some("high")),
+                        (None, Some("high")),
+                        (enable_thinking, None),
+                        (None, None),
+                    ],
+                    "xhigh" | "max" | "extra_high" | "very_high" => vec![
+                        (enable_thinking, Some("xhigh")),
+                        (enable_thinking, Some("max")),
+                        (enable_thinking, Some("high")),
+                        (None, Some("xhigh")),
+                        (None, Some("max")),
+                        (None, Some("high")),
+                        (enable_thinking, None),
+                        (None, None),
+                    ],
+                    _ => vec![(enable_thinking, None), (None, None)],
+                };
+                let mut hit = None;
+                for (cand_think, cand_effort) in candidates {
+                    if cand_think == enable_thinking && cand_effort == reasoning_effort {
+                        continue;
+                    }
+                    if let Ok(s) = render_once(cand_think, cand_effort) {
+                        tracing::warn!(
+                            "chat template rejected reasoning_effort={raw:?} ({first_err}); \
+                             rendered with fallback reasoning_effort={cand_effort:?} enable_thinking={cand_think:?}"
+                        );
+                        hit = Some((s, cand_think));
+                        break;
+                    }
+                }
+                match hit {
+                    Some(v) => v,
+                    None => return Err(first_err),
+                }
+            }
         };
         if inkling {
             return Ok(rendered);
         }
-        Ok(close_direct_think(rendered, enable_thinking))
+        Ok(close_direct_think(rendered, used_thinking))
     }
 
     pub fn apply_chat_template_opts(
@@ -2834,6 +2902,74 @@ mod tests {
         assert_eq!(render(Some(false), None), "Reasoning effort: off<think>\n\n</think>");
         assert_eq!(render(Some(false), Some("max")), "Reasoning effort: off<think>\n\n</think>");
         assert!(template_reads_reasoning_effort(tok.chat_template.as_deref().unwrap()));
+    }
+
+    #[test]
+    fn strict_qwen4_template_falls_back_for_openai_reasoning_efforts() {
+        let mut tok = Tokenizer::byte_level();
+        tok.chat_template = Some(
+            r#"{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'high' -%}
+{%- if effort not in ['xhigh', 'high', 'low', 'off'] -%}
+{{- raise_exception('Unexpected reasoning effort ' + effort + '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is defined and enable_thinking is not none -%}
+  {%- if not enable_thinking and effort != 'off' -%}
+    {{- raise_exception('enable_thinking=False requires reasoning_effort=off') -}}
+  {%- elif enable_thinking and effort == 'off' -%}
+    {{- raise_exception('enable_thinking=True conflicts with reasoning_effort=off') -}}
+  {%- endif -%}
+{%- endif -%}
+{{- 'effort=' + effort + '|tools=' + (tools | length | string if tools is defined else '0') -}}"#
+                .to_string(),
+        );
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let tools = vec![serde_json::json!({"type": "function", "function": {"name": "ping"}})];
+        let render = |thinking: Option<bool>, effort: Option<&str>| {
+            tok.render_chat_json_with_reasoning_effort(&msgs, Some(&tools), thinking, effort)
+                .expect("strict qwen4 template should fall back cleanly")
+        };
+        assert_eq!(render(None, Some("medium")), "effort=high|tools=1");
+        assert_eq!(render(Some(true), Some("medium")), "effort=high|tools=1");
+        assert_eq!(render(Some(false), Some("none")), "effort=off|tools=1");
+        assert_eq!(render(None, Some("none")), "effort=off|tools=1");
+        assert_eq!(render(None, Some("minimal")), "effort=low|tools=1");
+        assert_eq!(render(None, Some("max")), "effort=xhigh|tools=1");
+        assert_eq!(render(None, Some("bogus")), "effort=high|tools=1");
+        assert_eq!(render(None, Some("high")), "effort=high|tools=1");
+        assert_eq!(render(Some(false), Some("off")), "effort=off|tools=1");
+    }
+
+    #[test]
+    fn strict_muse_template_falls_back_for_openai_reasoning_efforts() {
+        let mut tok = Tokenizer::byte_level();
+        tok.chat_template = Some(
+            r#"{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'xhigh' -%}
+{%- if effort not in ['low', 'medium', 'high', 'xhigh'] -%}
+{{- raise_exception('Unsupported reasoning_effort ' + effort) -}}
+{%- endif -%}
+{{- 'effort=' + effort -}}"#
+                .to_string(),
+        );
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let render = |thinking: Option<bool>, effort: Option<&str>| {
+            tok.render_chat_json_with_reasoning_effort(&msgs, None, thinking, effort)
+                .expect("strict muse template should fall back cleanly")
+        };
+        assert_eq!(render(None, Some("none")), "effort=low");
+        assert_eq!(render(Some(false), Some("off")), "effort=low");
+        assert_eq!(render(None, Some("minimal")), "effort=low");
+        assert_eq!(render(None, Some("max")), "effort=xhigh");
+    }
+
+    #[test]
+    fn broken_template_still_returns_err() {
+        let mut tok = Tokenizer::byte_level();
+        tok.chat_template = Some("{{- raise_exception('always broken') -}}".to_string());
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let err = tok
+            .try_apply_chat_template_json_with_reasoning_effort(&msgs, None, None, Some("medium"))
+            .unwrap_err();
+        assert!(err.contains("always broken"), "unexpected err: {err}");
     }
 
     #[test]
