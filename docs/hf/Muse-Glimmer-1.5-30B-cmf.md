@@ -3,7 +3,7 @@ license: apache-2.0
 library_name: cortiq
 base_model: meta-models/Muse-Glimmer-1.5-30B
 base_model_relation: quantized
-pipeline_tag: text-generation
+pipeline_tag: image-text-to-text
 tags:
   - cmf
   - cortiq
@@ -13,6 +13,7 @@ tags:
   - gptq
   - dflash
   - speculative-decoding
+  - vision
   - cuda
   - vulkan
 language:
@@ -26,9 +27,9 @@ language:
 ![Downloads of this model](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fhuggingface.co%2Fapi%2Fmodels%2Finfosave%2FMuse-Glimmer-1.5-30B-cmf%3Fexpand%3DdownloadsAllTime&query=%24.downloadsAllTime&label=downloads&color=ff9d00&logo=huggingface) [![Downloads of all our models](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Finfosave2007%2Fcmf%2Fbadges%2Fmodel-downloads.json&label=downloads%2C%20all%20our%20models)](https://huggingface.co/infosave) [![cortiq-core downloads](https://img.shields.io/crates/d/cortiq-core?label=cortiq-core%20downloads&color=2ea44f&logo=rust)](https://crates.io/crates/cortiq-core)
 
 [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) is Meta's dense model for agents and
-coding: 29.6B parameters, 52 layers, a reasoning level set per request. This repository holds its text model as
-single [CMF](https://github.com/infosave2007/cmf) files for `cortiq`, a Rust engine with no Python, with the release's
-DFlash-2 drafter beside them.
+coding: 29.6B parameters, 52 layers, a reasoning level set per request. It reads text and pictures. This
+repository holds the model as single [CMF](https://github.com/infosave2007/cmf) files for `cortiq`, a Rust engine with
+no Python, with the release's DFlash-2 drafter and its vision encoder beside them.
 
 On a 24 GB NVIDIA L4 the calibrated 4-bit file writes code at 32.5 tok/s (14.4 without the drafter) and the 2-bit one at 37.3 (17.1). Their perplexity over 30 720 tokens of five kinds of text is 1.2 % and 15.2 % above the original's.
 
@@ -56,6 +57,41 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
 Use cortiq 0.9.55 or newer. The drafter (`.dflash.cmf`) is loaded when it lies beside the model and the card holds
 both. The model always reasons before it answers; `--reasoning-effort` takes `low`, `medium`, `high` or `xhigh`, the
 default. Without sampling flags an answer is sampled as the release recommends: temperature 1.0, top-p 0.95, top-k 64.
+
+## Pictures
+
+The vision encoder is one file for every quant, `muse-glimmer-1.5-30b.vision.cmf`; put it beside the model.
+
+```bash
+hf download infosave/Muse-Glimmer-1.5-30B-cmf muse-glimmer-1.5-30b.vision.cmf --local-dir .
+CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q4tp.cmf --image chart.png --reasoning-effort low --max-tokens 1024 \
+  --prompt "Which bar is the tallest, and what is its value?"
+```
+
+`--image` can be repeated. Pictures need cortiq 0.9.56 or newer. In a request to the server a picture is an `image_url` part: a
+`data:` URL, an `http(s)://` link or a path on the server's computer.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "muse-glimmer-1.5-30b",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}},
+    {"type": "text", "text": "What is in this picture?"}]}],
+  "max_tokens": 1024, "reasoning_effort": "low"
+}'
+```
+
+A picture takes one token per 28 × 28 pixels, 4 096 at most; a larger one is made smaller. `--image-max-pixels` or
+`CMF_MUSE_IMAGE_MAX_PIXELS` lowers that limit for a faster answer.
+
+Fifteen questions about pictures with checkable answers (shapes, counting, a chart, an A4 invoice with small print, photographs, two pictures at once, a second turn, a Russian question): on CUDA `q4tp` 15 of 15, `q2tp` 15 of 15; on Vulkan `q4tp` 15 of 15, `q2tp` 15 of 15. The picture's rows were compared with Meta's `transformers` code in f32 on 12 pictures: mean cosine 0.9994 or higher on CUDA and 0.9996 on Vulkan; the release's own bf16 gives 0.965 to 0.989.
+
+| picture | question | answer of `q4tp` |
+|---|---|---|
+| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="240" alt="An A4 invoice"> | Give the invoice number, the total with its currency, and how many junction boxes were ordered.<br><br>In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted?<br><br>Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14<br><br>Line 17 is **delivery note 7892**, accepted at **dock 2**.<br><br>Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
+| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="240" alt="A cat"> | What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
+
+Photograph: “Chelsea” from scikit-image, public domain (CC0).
 
 ## Server
 
@@ -86,9 +122,41 @@ r = client.chat.completions.create(
 print(r.choices[0].message.content)
 ```
 
+### Agents: the Responses API
+
+`http://127.0.0.1:8080/v1/responses` is OpenAI's API for agents: the model asks for your functions, and the server
+remembers the steps. A complete agent with one function:
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+
+def get_weather(city):
+    return {"city": city, "temperature_c": -7, "sky": "snow"}
+
+tools = [{
+    "type": "function", "name": "get_weather", "description": "The weather in a city now.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}]
+ask = dict(model="muse-glimmer-1.5-30b", tools=tools, max_output_tokens=2048)
+
+r = client.responses.create(input="What should I wear in Kazan today? Look the weather up first.", **ask)
+while calls := [item for item in r.output if item.type == "function_call"]:
+    results = [{"type": "function_call_output", "call_id": c.call_id,
+                "output": json.dumps(get_weather(**json.loads(c.arguments)))} for c in calls]
+    r = client.responses.create(previous_response_id=r.id, input=results, **ask)
+print(r.output_text)
+```
+
+It also streams, keeps a dialogue by its id (`conversation`) and takes pictures (`input_image`). `tools` takes functions
+only, not OpenAI's hosted tools. More in [SERVER.md](https://github.com/infosave2007/cmf/blob/master/docs/SERVER.md).
+
 | address | what it does |
 |---|---|
 | `POST /v1/chat/completions` | a chat turn; `stream: true` sends the answer as it is decoded, `tools` lets the model call functions; the reasoning comes apart from the answer in `reasoning_content` |
+| `POST /v1/responses` | the Responses API for agents: functions, streaming, `previous_response_id`, `conversation` |
 | `POST /v1/completions` | the continuation of a `prompt` |
 | `GET /v1/models` | the served model |
 | `GET /health` | the server's state as JSON |
@@ -107,6 +175,7 @@ server local; the default is every interface, and no API key is checked.
 | `muse-glimmer-1.5-30b-q2tp.dflash.cmf` | 1 759 813 632 | `9c1abb10b20e83af066e3227e5238af3ceba45cd5919aeffb144a130222c0c82` | the DFlash-2 drafter, 4 bits | beside the file of the same name |
 | `muse-glimmer-1.5-30b-q8_2f.cmf` | 27 909 181 545 | `104d0165e44471b440b31d1960642e38b7d042c87a1e8aae4b3ce5c3f21f6d4c` | every matrix in 8 bits | a card with 32 GB of memory or more |
 | `muse-glimmer-1.5-30b-q8_2f.dflash.cmf` | 1 759 813 632 | `63a3165df33587e71de662f4cc92c02d23d69296c4661a8b2cbdc2139e9d25b7` | the DFlash-2 drafter, 4 bits | beside the file of the same name |
+| `muse-glimmer-1.5-30b.vision.cmf` | 3 853 156 352 | `f33118cb3b40f9956d4ed35c1428a362da38847d613e76b06edce2cd587cec2c` | the vision encoder, f16 | beside any of the models, for pictures |
 
 Every file carries the tokenizer, the chat template and the geometry of the source revision
 [`4bc2b405`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/tree/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa).
@@ -157,6 +226,15 @@ NVIDIA L4 (24 GB), 12 vCPU, 52 GB RAM, Google Colab, `CMF_GPU=cuda`.
 
 Peak card memory: 18.7 GB for `q4tp`, 15.3 GB for `q2tp`, the drafter included.
 
+Pictures, `cortiq serve`, a new picture in each request, 200 tokens of description, greedy, the mean of three runs:
+
+| picture, pixels | picture tokens | first token, s (`q4tp`) | first token, s (`q2tp`) | decode, tok/s (`q4tp`) | decode, tok/s (`q2tp`) |
+|---|---:|---:|---:|---:|---:|
+| 451 × 300 | 187 | 1.53 | 1.12 | 27.5 | 32.4 |
+| 900 × 600 | 726 | 2.57 | 2.35 | 38.2 | 43.3 |
+| 1600 × 1200 | 2 451 | 6.93 | 6.66 | 28.1 | 28.9 |
+| 1754 × 2480 | 4 028 | 11.1 | 10.6 | 44.6 | 42.5 |
+
 The drafter saves most on code and least on free text. `cortiq run`, greedy, 400 tokens after a short prompt, decode in tok/s:
 
 | text | with the drafter (`q4tp`) | without (`q4tp`) | with the drafter (`q2tp`) | without (`q2tp`) |
@@ -180,6 +258,15 @@ NVIDIA L4 (24 GB), 12 vCPU, 52 GB RAM, Google Colab, `CMF_GPU=1`.
 
 Peak card memory: 19.4 GB for `q4tp`, 15.9 GB for `q2tp`, the drafter included.
 
+Pictures, `cortiq serve`, a new picture in each request, 200 tokens of description, greedy, the mean of three runs:
+
+| picture, pixels | picture tokens | first token, s (`q4tp`) | first token, s (`q2tp`) | decode, tok/s (`q4tp`) | decode, tok/s (`q2tp`) |
+|---|---:|---:|---:|---:|---:|
+| 451 × 300 | 187 | 2.08 | 1.54 | 19.1 | 17.6 |
+| 900 × 600 | 726 | 3.33 | 3.44 | 23.8 | 19.5 |
+| 1600 × 1200 | 2 451 | 9.03 | 11.0 | 19.3 | 15.0 |
+| 1754 × 2480 | 4 028 | 14.8 | 18.2 | 30.3 | 24.8 |
+
 The drafter saves most on code and least on free text. `cortiq run`, greedy, 400 tokens after a short prompt, decode in tok/s:
 
 | text | with the drafter (`q4tp`) | without (`q4tp`) | with the drafter (`q2tp`) | without (`q2tp`) |
@@ -192,8 +279,8 @@ On Vulkan the answer with the drafter can differ from the one without it where t
 
 ## Limits
 
-- Text only: the perception encoder is not in these files.
-- `q8_2f` does not fit a 24 GB card whole; it was not measured here.
+- Pictures are still images; video is not supported.
+- `q8_2f` does not fit a 24 GB card whole; its speed was not measured here.
 - Prompts up to 14 993 tokens were measured; the configured context is a field of the model, not a promise of
   quality or speed at that length.
 
@@ -206,9 +293,9 @@ The weights are Meta's, under [Apache 2.0](https://www.apache.org/licenses/LICEN
 ## Документация на русском
 
 [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) — плотная модель Meta для агентов и
-кода: 29,6 млрд параметров, 52 слоя, глубина рассуждения задаётся в запросе. Здесь её текстовая модель в виде отдельных
-[CMF](https://github.com/infosave2007/cmf)-файлов для `cortiq`, движка на Rust без Python; рядом лежит черновая модель
-DFlash-2 из того же релиза.
+кода: 29,6 млрд параметров, 52 слоя, глубина рассуждения задаётся в запросе. Она читает текст и
+картинки. Здесь модель лежит в виде отдельных [CMF](https://github.com/infosave2007/cmf)-файлов для `cortiq`, движка на
+Rust без Python; рядом черновая модель DFlash-2 и кодировщик картинок из того же релиза.
 
 На NVIDIA L4 (24 ГБ) откалиброванный 4-битный файл пишет код со скоростью 32,5 ток/с (без черновой модели 14,4), 2-битный — 37,3 (17,1). Перплексия на 30 720 токенах пяти видов текста выше, чем у оригинала, на 1,2 % и 15,2 %.
 
@@ -236,6 +323,41 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
 `xhigh` (по умолчанию). Если не задавать сэмплирование, действуют значения, которые рекомендует релиз: температура 1,0,
 top-p 0,95, top-k 64.
 
+### Картинки
+
+Кодировщик картинок — один файл для всех квантов, `muse-glimmer-1.5-30b.vision.cmf`; его кладут рядом с моделью.
+
+```bash
+hf download infosave/Muse-Glimmer-1.5-30B-cmf muse-glimmer-1.5-30b.vision.cmf --local-dir .
+CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q4tp.cmf --image chart.png --reasoning-effort low --max-tokens 1024 \
+  --prompt "Какой столбец самый высокий и какое у него значение?"
+```
+
+`--image` можно повторять. Для картинок нужен cortiq 0.9.56 или новее. В запросе к серверу картинка — это часть `image_url`:
+`data:` URL, ссылка `http(s)://` или путь на компьютере с сервером.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "muse-glimmer-1.5-30b",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}},
+    {"type": "text", "text": "Что на этой картинке?"}]}],
+  "max_tokens": 1024, "reasoning_effort": "low"
+}'
+```
+
+Картинка занимает один токен на каждые 28 × 28 пикселей, но не больше 4 096: более крупная уменьшается. Чтобы ответ пришёл
+быстрее, предел можно снизить через `--image-max-pixels` или `CMF_MUSE_IMAGE_MAX_PIXELS`.
+
+Пятнадцать вопросов по картинкам с проверяемыми ответами (фигуры, счёт, диаграмма, счёт-фактура A4 с мелким текстом, фотографии, две картинки сразу, вторая реплика, вопрос по-русски): на CUDA `q4tp` — 15 из 15, `q2tp` — 15 из 15; на Vulkan `q4tp` — 15 из 15, `q2tp` — 15 из 15. Строки картинки сверены с кодом Meta из `transformers` в f32 на 12 картинках: средний косинус не ниже 0,9994 на CUDA и 0,9996 на Vulkan; собственный bf16 релиза даёт от 0,965 до 0,989.
+
+| картинка | вопрос | ответ `q4tp` |
+|---|---|---|
+| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="240" alt="An A4 invoice"> | Give the invoice number, the total with its currency, and how many junction boxes were ordered.<br><br>In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted?<br><br>Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14<br><br>Line 17 is **delivery note 7892**, accepted at **dock 2**.<br><br>Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
+| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="240" alt="A cat"> | What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
+
+Фотография — «Chelsea» из scikit-image, общественное достояние (CC0).
+
 ### Сервер
 
 `cortiq serve` — это HTTP API, совместимый с OpenAI, и веб-интерфейс на том же порту.
@@ -255,9 +377,42 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 Подойдёт любой клиент OpenAI с `base_url="http://127.0.0.1:8080/v1"` и любым ключом API.
 
+#### Агенты: Responses API
+
+`http://127.0.0.1:8080/v1/responses` — API OpenAI для агентов: модель просит вызвать ваши функции, а сервер помнит шаги.
+Готовый агент с одной функцией:
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+
+def get_weather(city):
+    return {"city": city, "temperature_c": -7, "sky": "snow"}
+
+tools = [{
+    "type": "function", "name": "get_weather", "description": "The weather in a city now.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}]
+ask = dict(model="muse-glimmer-1.5-30b", tools=tools, max_output_tokens=2048)
+
+r = client.responses.create(input="What should I wear in Kazan today? Look the weather up first.", **ask)
+while calls := [item for item in r.output if item.type == "function_call"]:
+    results = [{"type": "function_call_output", "call_id": c.call_id,
+                "output": json.dumps(get_weather(**json.loads(c.arguments)))} for c in calls]
+    r = client.responses.create(previous_response_id=r.id, input=results, **ask)
+print(r.output_text)
+```
+
+Есть поток, диалог на сервере под своим id (`conversation`) и картинки (`input_image`). В `tools` можно передавать только
+функции, встроенных инструментов OpenAI нет. Подробнее в
+[SERVER.ru.md](https://github.com/infosave2007/cmf/blob/master/docs/SERVER.ru.md).
+
 | адрес | что делает |
 |---|---|
 | `POST /v1/chat/completions` | ход диалога; `stream: true` отдаёт ответ по мере генерации, `tools` разрешает модели вызывать функции; рассуждение приходит отдельно от ответа, в `reasoning_content` |
+| `POST /v1/responses` | Responses API для агентов: функции, поток, `previous_response_id`, `conversation` |
 | `POST /v1/completions` | продолжение `prompt` |
 | `GET /v1/models` | обслуживаемая модель |
 | `GET /health` | состояние сервера в JSON |
@@ -276,6 +431,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `muse-glimmer-1.5-30b-q2tp.dflash.cmf` | 1 759 813 632 | черновая модель DFlash-2, 4 бита | рядом с файлом того же имени |
 | `muse-glimmer-1.5-30b-q8_2f.cmf` | 27 909 181 545 | все матрицы в 8 битах | карта с 32 ГБ памяти и больше |
 | `muse-glimmer-1.5-30b-q8_2f.dflash.cmf` | 1 759 813 632 | черновая модель DFlash-2, 4 бита | рядом с файлом того же имени |
+| `muse-glimmer-1.5-30b.vision.cmf` | 3 853 156 352 | кодировщик картинок, f16 | рядом с любой из моделей, если нужны картинки |
 
 Контрольные суммы SHA-256 — в английской таблице. В каждом файле лежат токенизатор, шаблон чата и геометрия исходной
 ревизии [`4bc2b405`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/tree/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa).
@@ -326,6 +482,15 @@ NVIDIA L4 (24 ГБ), 12 vCPU, 52 ГБ ОЗУ, Google Colab, `CMF_GPU=cuda`.
 
 Пик памяти карты: 18,7 ГБ у `q4tp`, 15,3 ГБ у `q2tp`, вместе с черновой моделью.
 
+Картинки: `cortiq serve`, в каждом запросе новая картинка, 200 токенов описания, greedy, среднее трёх прогонов:
+
+| картинка, пикселей | токенов картинки | первый токен, с (`q4tp`) | первый токен, с (`q2tp`) | генерация, ток/с (`q4tp`) | генерация, ток/с (`q2tp`) |
+|---|---:|---:|---:|---:|---:|
+| 451 × 300 | 187 | 1,53 | 1,12 | 27,5 | 32,4 |
+| 900 × 600 | 726 | 2,57 | 2,35 | 38,2 | 43,3 |
+| 1600 × 1200 | 2 451 | 6,93 | 6,66 | 28,1 | 28,9 |
+| 1754 × 2480 | 4 028 | 11,1 | 10,6 | 44,6 | 42,5 |
+
 Больше всего черновая модель экономит на коде, меньше всего — на свободном тексте. `cortiq run`, greedy, 400 токенов после короткого промпта, генерация в ток/с:
 
 | текст | с черновой моделью (`q4tp`) | без неё (`q4tp`) | с черновой моделью (`q2tp`) | без неё (`q2tp`) |
@@ -349,6 +514,15 @@ NVIDIA L4 (24 ГБ), 12 vCPU, 52 ГБ ОЗУ, Google Colab, `CMF_GPU=1`.
 
 Пик памяти карты: 19,4 ГБ у `q4tp`, 15,9 ГБ у `q2tp`, вместе с черновой моделью.
 
+Картинки: `cortiq serve`, в каждом запросе новая картинка, 200 токенов описания, greedy, среднее трёх прогонов:
+
+| картинка, пикселей | токенов картинки | первый токен, с (`q4tp`) | первый токен, с (`q2tp`) | генерация, ток/с (`q4tp`) | генерация, ток/с (`q2tp`) |
+|---|---:|---:|---:|---:|---:|
+| 451 × 300 | 187 | 2,08 | 1,54 | 19,1 | 17,6 |
+| 900 × 600 | 726 | 3,33 | 3,44 | 23,8 | 19,5 |
+| 1600 × 1200 | 2 451 | 9,03 | 11,0 | 19,3 | 15,0 |
+| 1754 × 2480 | 4 028 | 14,8 | 18,2 | 30,3 | 24,8 |
+
 Больше всего черновая модель экономит на коде, меньше всего — на свободном тексте. `cortiq run`, greedy, 400 токенов после короткого промпта, генерация в ток/с:
 
 | текст | с черновой моделью (`q4tp`) | без неё (`q4tp`) | с черновой моделью (`q2tp`) | без неё (`q2tp`) |
@@ -361,8 +535,8 @@ NVIDIA L4 (24 ГБ), 12 vCPU, 52 ГБ ОЗУ, Google Colab, `CMF_GPU=1`.
 
 ### Ограничения и лицензия
 
-- Только текст: энкодера изображений в этих файлах нет.
-- `q8_2f` целиком на карту 24 ГБ не помещается, здесь он не измерялся.
+- Картинки — только неподвижные; видео не поддерживается.
+- `q8_2f` целиком на карту 24 ГБ не помещается, его скорость здесь не измерялась.
 - Измерены промпты до 14 993 токенов; длина контекста в конфигурации — поле модели, а не обещание качества и
   скорости на такой длине.
 
@@ -373,8 +547,9 @@ NVIDIA L4 (24 ГБ), 12 vCPU, 52 ГБ ОЗУ, Google Colab, `CMF_GPU=1`.
 ## 中文说明
 
 [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) 是 Meta 面向智能体与编程的稠密模型：
-296 亿参数，52 层，推理深度由每次请求设定。本仓库以独立的 [CMF](https://github.com/infosave2007/cmf) 文件提供其文本模型，
-由 `cortiq`（无需 Python 的 Rust 引擎）运行；旁边附有同一发布中的 DFlash-2 草稿模型。
+296 亿参数，52 层，推理深度由每次请求设定。模型可读取文本和图片。本仓库以独立的
+[CMF](https://github.com/infosave2007/cmf) 文件提供该模型，由 `cortiq`（无需 Python 的 Rust 引擎）运行；旁边附有同一发布中的
+DFlash-2 草稿模型和视觉编码器。
 
 在 24 GB 的 NVIDIA L4 上，经校准的 4 位文件写代码的速度为 32.5 tok/s（不用草稿模型为 14.4），2 位文件为 37.3（17.1）。在五类文本共 30 720 个 token 上，两者的困惑度分别比原始模型高 1.2 % 和 15.2 %。
 
@@ -401,6 +576,41 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
 `--reasoning-effort` 可取 `low`、`medium`、`high` 或 `xhigh`（默认）。不指定采样参数时采用发布方推荐值：温度 1.0，top-p 0.95，
 top-k 64。
 
+### 图片
+
+视觉编码器是一个文件，所有量化版本共用：`muse-glimmer-1.5-30b.vision.cmf`，放在模型旁边即可。
+
+```bash
+hf download infosave/Muse-Glimmer-1.5-30B-cmf muse-glimmer-1.5-30b.vision.cmf --local-dir .
+CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q4tp.cmf --image chart.png --reasoning-effort low --max-tokens 1024 \
+  --prompt "哪根柱子最高？它的数值是多少？"
+```
+
+`--image` 可重复使用。图片输入需要 cortiq 0.9.56 或更新版本。向服务器发送请求时，图片是一个 `image_url` 部分：`data:` URL、
+`http(s)://` 链接，或服务器所在计算机上的路径。
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "muse-glimmer-1.5-30b",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}},
+    {"type": "text", "text": "这张图片里有什么？"}]}],
+  "max_tokens": 1024, "reasoning_effort": "low"
+}'
+```
+
+图片每 28 × 28 像素占一个 token，最多 4 096 个，更大的图片会被缩小。想更快得到回答，可用 `--image-max-pixels` 或
+`CMF_MUSE_IMAGE_MAX_PIXELS` 降低上限。
+
+十五个答案可核对的图片问题（图形、计数、图表、带小字的 A4 发票、照片、同时两张图片、第二轮对话、一个俄语问题）：CUDA 上 `q4tp` 15/15，`q2tp` 15/15；Vulkan 上 `q4tp` 15/15，`q2tp` 15/15。在 12 张图片上与 Meta 的 `transformers` 代码（f32）比较图片向量：平均余弦相似度在 CUDA 上不低于 0.9994，在 Vulkan 上不低于 0.9996；发布版本自身的 bf16 为 0.965 至 0.989。
+
+| 图片 | 问题 | `q4tp` 的回答 |
+|---|---|---|
+| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="240" alt="An A4 invoice"> | Give the invoice number, the total with its currency, and how many junction boxes were ordered.<br><br>In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted?<br><br>Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14<br><br>Line 17 is **delivery note 7892**, accepted at **dock 2**.<br><br>Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
+| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="240" alt="A cat"> | What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
+
+照片为 scikit-image 中的 “Chelsea”，公有领域（CC0）。
+
 ### 服务器
 
 `cortiq serve` 提供与 OpenAI 兼容的 HTTP API，同一端口上还有网页界面。
@@ -420,9 +630,40 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 任何 OpenAI 客户端都可使用：`base_url="http://127.0.0.1:8080/v1"`，API 密钥任意。
 
+#### 智能体：Responses API
+
+`http://127.0.0.1:8080/v1/responses` 是 OpenAI 面向智能体的 API：模型请求调用你的函数，服务器记住每一步。带一个函数的完整智能体：
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+
+def get_weather(city):
+    return {"city": city, "temperature_c": -7, "sky": "snow"}
+
+tools = [{
+    "type": "function", "name": "get_weather", "description": "The weather in a city now.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}]
+ask = dict(model="muse-glimmer-1.5-30b", tools=tools, max_output_tokens=2048)
+
+r = client.responses.create(input="What should I wear in Kazan today? Look the weather up first.", **ask)
+while calls := [item for item in r.output if item.type == "function_call"]:
+    results = [{"type": "function_call_output", "call_id": c.call_id,
+                "output": json.dumps(get_weather(**json.loads(c.arguments)))} for c in calls]
+    r = client.responses.create(previous_response_id=r.id, input=results, **ask)
+print(r.output_text)
+```
+
+同样支持流式输出、以 id 保存在服务器上的对话（`conversation`）和图片（`input_image`）。`tools` 只接受函数，不支持 OpenAI 的托管工具。
+详见 [SERVER.zh.md](https://github.com/infosave2007/cmf/blob/master/docs/SERVER.zh.md)。
+
 | 地址 | 作用 |
 |---|---|
 | `POST /v1/chat/completions` | 一轮对话；`stream: true` 边生成边返回，`tools` 允许模型调用函数；推理内容单独放在 `reasoning_content` |
+| `POST /v1/responses` | 面向智能体的 Responses API：函数、流式输出、`previous_response_id`、`conversation` |
 | `POST /v1/completions` | 续写 `prompt` |
 | `GET /v1/models` | 当前提供的模型 |
 | `GET /health` | 服务器状态（JSON） |
@@ -441,6 +682,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | `muse-glimmer-1.5-30b-q2tp.dflash.cmf` | 1 759 813 632 | DFlash-2 草稿模型，4 位 | 放在同名文件旁边 |
 | `muse-glimmer-1.5-30b-q8_2f.cmf` | 27 909 181 545 | 所有矩阵为 8 位 | 32 GB 及以上显存的显卡 |
 | `muse-glimmer-1.5-30b-q8_2f.dflash.cmf` | 1 759 813 632 | DFlash-2 草稿模型，4 位 | 放在同名文件旁边 |
+| `muse-glimmer-1.5-30b.vision.cmf` | 3 853 156 352 | 视觉编码器，f16 | 需要图片输入时，放在任一模型旁边 |
 
 SHA-256 校验和见英文表格。每个文件都包含源版本
 [`4bc2b405`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/tree/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa)
@@ -491,6 +733,15 @@ NVIDIA L4（24 GB），12 vCPU，52 GB 内存，Google Colab，`CMF_GPU=cuda`。
 
 显存峰值（含草稿模型）：`q4tp` 18.7 GB，`q2tp` 15.3 GB。
 
+图片：`cortiq serve`，每次请求使用新图片，生成 200 个 token 的描述，贪心解码，三次运行的平均值：
+
+| 图片（像素） | 图片 token 数 | 首个 token，秒 (`q4tp`) | 首个 token，秒 (`q2tp`) | 生成，tok/s (`q4tp`) | 生成，tok/s (`q2tp`) |
+|---|---:|---:|---:|---:|---:|
+| 451 × 300 | 187 | 1.53 | 1.12 | 27.5 | 32.4 |
+| 900 × 600 | 726 | 2.57 | 2.35 | 38.2 | 43.3 |
+| 1600 × 1200 | 2 451 | 6.93 | 6.66 | 28.1 | 28.9 |
+| 1754 × 2480 | 4 028 | 11.1 | 10.6 | 44.6 | 42.5 |
+
 草稿模型在代码上收益最大，在自由文本上最小。`cortiq run`，贪心解码，短提示词后生成 400 个 token，单位 tok/s：
 
 | 文本 | 使用草稿模型 (`q4tp`) | 不使用 (`q4tp`) | 使用草稿模型 (`q2tp`) | 不使用 (`q2tp`) |
@@ -514,6 +765,15 @@ NVIDIA L4（24 GB），12 vCPU，52 GB 内存，Google Colab，`CMF_GPU=1`。
 
 显存峰值（含草稿模型）：`q4tp` 19.4 GB，`q2tp` 15.9 GB。
 
+图片：`cortiq serve`，每次请求使用新图片，生成 200 个 token 的描述，贪心解码，三次运行的平均值：
+
+| 图片（像素） | 图片 token 数 | 首个 token，秒 (`q4tp`) | 首个 token，秒 (`q2tp`) | 生成，tok/s (`q4tp`) | 生成，tok/s (`q2tp`) |
+|---|---:|---:|---:|---:|---:|
+| 451 × 300 | 187 | 2.08 | 1.54 | 19.1 | 17.6 |
+| 900 × 600 | 726 | 3.33 | 3.44 | 23.8 | 19.5 |
+| 1600 × 1200 | 2 451 | 9.03 | 11.0 | 19.3 | 15.0 |
+| 1754 × 2480 | 4 028 | 14.8 | 18.2 | 30.3 | 24.8 |
+
 草稿模型在代码上收益最大，在自由文本上最小。`cortiq run`，贪心解码，短提示词后生成 400 个 token，单位 tok/s：
 
 | 文本 | 使用草稿模型 (`q4tp`) | 不使用 (`q4tp`) | 使用草稿模型 (`q2tp`) | 不使用 (`q2tp`) |
@@ -526,8 +786,8 @@ NVIDIA L4（24 GB），12 vCPU，52 GB 内存，Google Colab，`CMF_GPU=1`。
 
 ### 限制与许可
 
-- 仅支持文本：这些文件不含视觉编码器。
-- `q8_2f` 无法完整装入 24 GB 显卡，此处未作测量。
+- 仅支持静态图片，不支持视频。
+- `q8_2f` 无法完整装入 24 GB 显卡，此处未测量其速度。
 - 实测提示词最长 14 993 个 token；配置中的上下文长度只是模型字段，不代表该长度下的质量或速度。
 
 权重归 Meta 所有，采用 [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) 许可；本文件由

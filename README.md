@@ -128,6 +128,9 @@ The console then shows the addresses to open and the settings to enter in ZCode,
 on the same port (English, Russian, Chinese) has a chat, the speed of every answer, a monitor of API requests and the
 settings with Copy buttons: [docs/SERVER.md](docs/SERVER.md).
 
+Agents can use OpenAI's Responses API on the same port, `http://localhost:8080/v1/responses`: function calls, streaming
+and conversations kept by the server. A complete example: [Agents](docs/SERVER.md#agents-the-responses-api).
+
 A thinking model's reasoning comes in `reasoning_content` and the answer in `content`;
 `"reasoning_format": "none"` keeps the reasoning inline in `content` as `<think>…</think>`.
 

@@ -240,7 +240,14 @@ fn cubic(x: f64) -> f64 {
     }
 }
 
-/// One axis of torch's antialiased bicubic: per output index the first
+/// Lanczos with three lobes (torch `HelperInterpLanczos::aa_filter`, Pillow's filter).
+fn lanczos(x: f64) -> f64 {
+    let sinc = |x: f64| if x == 0.0 { 1.0 } else { (x * std::f64::consts::PI).sin() / (x * std::f64::consts::PI) };
+    let x = x.abs();
+    if x < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+}
+
+/// One axis of torch's antialiased resize: per output index the first
 /// source index, the tap count and the int16 weights, plus the weights'
 /// fixed-point precision (`_compute_index_ranges_int16_weights`).
 struct AxisTaps {
@@ -251,9 +258,10 @@ struct AxisTaps {
     precision: u32,
 }
 
-fn axis_taps(in_size: usize, out_size: usize) -> AxisTaps {
+/// `filter` is zero from `reach` on.
+fn axis_taps(in_size: usize, out_size: usize, filter: fn(f64) -> f64, reach: f64) -> AxisTaps {
     let scale = in_size as f64 / out_size as f64;
-    let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
+    let support = if scale >= 1.0 { reach * scale } else { reach };
     let max_interp = support.ceil() as usize * 2 + 1;
     let invscale = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
     let mut wf = vec![0f64; out_size * max_interp];
@@ -268,7 +276,7 @@ fn axis_taps(in_size: usize, out_size: usize) -> AxisTaps {
         let row = &mut wf[i * max_interp..(i + 1) * max_interp];
         let mut total = 0f64;
         for (j, w) in row.iter_mut().enumerate().take(n) {
-            *w = cubic((j as f64 + lo as f64 - center + 0.5) * invscale);
+            *w = filter((j as f64 + lo as f64 - center + 0.5) * invscale);
             total += *w;
         }
         if total != 0.0 {
@@ -345,13 +353,22 @@ fn resample_axis(
 /// True`, `align_corners = False`): horizontal pass, then vertical, each
 /// rounded to uint8; an unchanged axis is skipped.
 pub fn resize_bicubic_aa(img: &RgbFrame, height: usize, width: usize) -> RgbFrame {
+    resize_aa(img, height, width, cubic, 2.0)
+}
+
+/// The same with the Lanczos filter (torchvision from 0.27 on, uint8 on the CPU).
+pub fn resize_lanczos_aa(img: &RgbFrame, height: usize, width: usize) -> RgbFrame {
+    resize_aa(img, height, width, lanczos, 3.0)
+}
+
+fn resize_aa(img: &RgbFrame, height: usize, width: usize, filter: fn(f64) -> f64, reach: f64) -> RgbFrame {
     let (h0, w0) = (img.height, img.width);
     let mut cur = img.data.clone();
     if width != w0 {
-        cur = resample_axis(&cur, h0, w0, 3, &axis_taps(w0, width), width);
+        cur = resample_axis(&cur, h0, w0, 3, &axis_taps(w0, width, filter, reach), width);
     }
     if height != h0 {
-        cur = resample_axis(&cur, 1, h0, width * 3, &axis_taps(h0, height), height);
+        cur = resample_axis(&cur, 1, h0, width * 3, &axis_taps(h0, height, filter, reach), height);
     }
     RgbFrame {
         width,

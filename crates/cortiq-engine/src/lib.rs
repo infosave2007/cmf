@@ -37,6 +37,7 @@ pub mod host_gemm;
 pub mod hy4;
 pub mod maxwell;
 pub mod nemochonk;
+pub mod muse_vision;
 pub mod nemochonk_vision;
 pub mod inkling;
 pub mod ideogram;

@@ -152,7 +152,7 @@ unsafe fn f16_mat(c: &Ctx, fx: &VitFuncs, stage: &mut Option<Buf>, data: &[f32])
     Ok(dst)
 }
 
-unsafe fn gemm_f16(
+pub(super) unsafe fn gemm_f16(
     c: &Ctx,
     ta: bool,
     tb: bool,

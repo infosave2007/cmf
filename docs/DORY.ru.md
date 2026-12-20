@@ -70,6 +70,7 @@ print(r.choices[0].message.content)
 | адрес | что делает |
 |---|---|
 | `POST /v1/chat/completions` | реплика чата; `stream: true` отдаёт ответ по мере декода, `tools` даёт модели вызывать функции |
+| `POST /v1/responses` | Responses API OpenAI для агентов ([пример](SERVER.ru.md#агенты-responses-api)) |
 | `POST /v1/completions` | продолжение `prompt` |
 | `GET /v1/models` | отдаваемая модель |
 | `GET /healthz` | 200, пока сервер работает |

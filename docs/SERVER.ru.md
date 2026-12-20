@@ -78,6 +78,50 @@ ZCode, Cline, Open WebUI и любая другая программа, кото
 
 Задайте в программе предел ответа (Max output tokens, `max_tokens`): запрос без него обрывается на 256 токенах.
 
+## Агенты: Responses API
+
+`POST /v1/responses` — API OpenAI для агентов: модель просит вызвать функции вашей программы, сервер помнит шаги, а
+следующий запрос называет предыдущий и не пересылает весь диалог заново. Агентскому фреймворку или клиенту OpenAI нужны
+только адрес `http://127.0.0.1:8080/v1` (порт тот, что задан в `--port`) и любой ключ.
+
+```bash
+curl http://127.0.0.1:8080/v1/responses -H "Content-Type: application/json" -d '{
+  "model": "cmf", "input": "Объясни, как устроена хеш-таблица.", "max_output_tokens": 1024
+}'
+```
+
+Готовый агент с одной функцией (`pip install openai`):
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+
+def get_weather(city):
+    return {"city": city, "temperature_c": -7, "sky": "snow"}
+
+tools = [{
+    "type": "function", "name": "get_weather", "description": "The weather in a city now.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}]
+ask = dict(model="cmf", tools=tools, max_output_tokens=2048)
+
+r = client.responses.create(input="What should I wear in Kazan today? Look the weather up first.", **ask)
+while calls := [item for item in r.output if item.type == "function_call"]:
+    results = [{"type": "function_call_output", "call_id": c.call_id,
+                "output": json.dumps(get_weather(**json.loads(c.arguments)))} for c in calls]
+    r = client.responses.create(previous_response_id=r.id, input=results, **ask)
+print(r.output_text)
+```
+
+- `stream=True` отдаёт события по мере генерации; `conversation` хранит диалог на сервере под своим id; `background=True`
+  возвращает управление сразу, а готовый ответ отдаёт `GET /v1/responses/{id}`.
+- Картинка — это часть `input_image`, если модель читает картинки.
+- В `tools` можно передавать только функции. На встроенные инструменты OpenAI (`web_search`, `code_interpreter` и другие)
+  сервер отвечает 400: выполнять их на этом компьютере нечем.
+- Без `max_output_tokens` ответ обрывается на 256 токенах.
+
 ## HTTP API
 
 | адрес | что делает |
