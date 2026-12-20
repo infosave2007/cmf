@@ -6127,10 +6127,16 @@ fn model_of(layers: &[Layer]) -> Option<Arc<CmfModel>> {
     layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
 }
 
-/// Whether the wgpu path should load `<stem>.dflash.cmf` beside the target file.
+/// Whether the wgpu path should load `<stem>.dflash.cmf` beside the target file: by default on an Apple GPU, where it
+/// was measured (M5), elsewhere with `CMF_DFLASH=1`.
 #[cfg(feature = "gpu")]
 fn wgpu_flash_beside(layers: &[Layer]) -> bool {
-    std::env::var("CMF_DFLASH").as_deref() != Ok("0")
+    let want = match std::env::var("CMF_DFLASH").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => crate::gpu_wgpu::qwen4::apple_metal(),
+    };
+    want
         && std::env::var("CMF_DFLASH_PICK").as_deref() != Ok("mtp")
         && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
 }

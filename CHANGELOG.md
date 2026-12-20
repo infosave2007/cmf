@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.56] — 2026-12-20
 
 ### Added
 - Muse Glimmer 1.5 30B reads pictures: `muse-glimmer-1.5-30b.vision.cmf`, the release's vision encoder (50 blocks, f16),
@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On an NVIDIA L4 it takes 0.06 s for a picture of 187 tokens and 2.3 s for one of 4 028 on CUDA, 0.10 s and 2.7 s on
   Vulkan.
 - Web chat: pictures for a model that sees, by the clip button, drag and drop or paste.
-- Qwen4-35B-A3B on an Apple M5: pictures from the `.vision.cmf` file through Metal, and a DFlash 2 drafter through wgpu.
+- Qwen4-35B-A3B through Metal: pictures from the `.vision.cmf` file, and the DFlash 2 drafter from the `.dflash.cmf` file
+  beside the model (through Vulkan with `CMF_DFLASH=1`).
 
 ### Changed
 - NemoChonk on several cards with experts in host memory: Flash `q4tp` on four Tesla V100 goes from 16.8 to 48.2 tok/s
