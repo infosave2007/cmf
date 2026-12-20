@@ -56323,6 +56323,7 @@ pub fn coop8_active() -> bool {
 
 #[inline]
 fn begin_pass(enc: &mut wgpu::CommandEncoder) -> PassHandle {
+    metal4::flush();
     // A stage label set by the BT frame turns this pass into a timestamped
     // one; everything else stays on the cold path of one atomic load.
     let which = BT_TS_STAGE.load(std::sync::atomic::Ordering::Relaxed);
@@ -80403,17 +80404,20 @@ fn const_buf(c: &Ctx, data: &[u8]) -> wgpu::Buffer {
         }
         return b.clone();
     }
-    let b = c.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("dsv4-const"),
-        size: data.len().max(4) as u64,
-        // COPY_SRC too: the compressor frame slices one window's worth of
-        // `ape` out of the parked table with a device-to-device copy,
-        // which beats re-uploading that slice every token.
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
+    let b = metal4::create_buffer(
+        c,
+        &wgpu::BufferDescriptor {
+            label: Some("dsv4-const"),
+            size: data.len().max(4) as u64,
+            // COPY_SRC too: the compressor frame slices one window's worth of
+            // `ape` out of the parked table with a device-to-device copy,
+            // which beats re-uploading that slice every token.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        },
+    );
     c.queue.write_buffer(&b, 0, data);
     m.insert(key, (b.clone(), fp));
     b
@@ -82286,20 +82290,24 @@ fn store_slot(c: &Ctx, tag: u8, kv: u64, li: usize, data: &[u8]) -> wgpu::Buffer
                 o.get().clone()
             }
             other => {
-                let b = c.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("dsv4-store-slot"),
-                    size,
-                    // COPY_SRC: the per-layer cold/post slots are read back
-                    // after a run — a slot the host can never read is a slot
-                    // that can only ever feed full-pack chains.
-                    usage: wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                });
+                let b = metal4::create_buffer(
+                    c,
+                    &wgpu::BufferDescriptor {
+                        label: Some("dsv4-store-slot"),
+                        size,
+                        // COPY_SRC: the per-layer cold/post slots are read back
+                        // after a run — a slot the host can never read is a slot
+                        // that can only ever feed full-pack chains.
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    },
+                );
                 match other {
                     std::collections::hash_map::Entry::Occupied(mut o) => {
-                        o.insert(b.clone());
+                        let old = o.insert(b.clone());
+                        metal4::forget_buffer(&old);
                         // A cached bind group would otherwise outlive the
                         // buffer it names.
                         GREW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
