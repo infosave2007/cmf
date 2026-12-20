@@ -8485,6 +8485,204 @@ fn q4tp_host_fma_enabled(cols: usize) -> bool {
         })
 }
 
+/// The exact rows' kernel on this machine: 0 the ordered one, 1 AVX2 + FMA, 2 AVX-512, which gives the bits of 1 (its
+/// inputs are packed as for 0). `CMF_HOST_AVX512=0` stays with 1 (A/B only).
+#[cfg(target_arch = "x86_64")]
+fn q4tp_host_level(cols: usize) -> u8 {
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !q4tp_host_fma_enabled(cols) {
+        return 0;
+    }
+    1 + u8::from(*WIDE.get_or_init(|| {
+        std::is_x86_feature_detected!("avx512f") && std::env::var("CMF_HOST_AVX512").as_deref() != Ok("0")
+    }))
+}
+
+/// `q4tp_rows_float_multi_avx2::<R, B, true>` on 512-bit registers, to the bit: a register holds a group's two sums,
+/// of its even and of its odd weights, for eight groups. A nibble becomes its weight by one look-up in a table of
+/// sixteen, so the inputs are packed plain, and eight groups' scales come out of a row's ladder by another.
+///
+/// # Safety
+/// AVX-512F, AVX2 and FMA; `gpr % 8 == 0`, whole rows `r..r + R` in `v`, `ladders` theirs, `B` inputs of
+/// `q4tp_float_groups_input(_, false)` of `gpr` groups.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn q4tp_rows_float_multi_avx512<const R: usize, const B: usize>(
+    v: &Q4tpView<'_>,
+    r: usize,
+    gpr: usize,
+    xps: [&[f32]; B],
+    ladders: &[[f32; 32]; R],
+    out: &mut [[f32; B]; R],
+) {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(gpr % 8, 0);
+    debug_assert!(v.nib.len() >= (r + R) * gpr * Q4TP_NIB && v.codes.len() >= (r + R - 1) * v.stride + gpr / 8 * 5);
+    // the order of the groups in a register, as the inputs are packed
+    const ORDER: [i32; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+    // SAFETY: the caller's contract; every load below stays inside the rows, codes and inputs it names.
+    unsafe {
+        let weights = _mm512_setr_ps(-8., -7., -6., -5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5., 6., 7.);
+        // word `k` of the eight groups, twice
+        let pick: [__m512i; 4] = std::array::from_fn(|k| {
+            let i: [i32; 16] = std::array::from_fn(|l| ORDER[l % 8] * 4 + k as i32);
+            _mm512_loadu_si512(i.as_ptr().cast())
+        });
+        let nibble: [__m512i; 4] = std::array::from_fn(|i| {
+            let i: [i32; 16] = std::array::from_fn(|l| (8 * i + l / 8 * 4) as i32);
+            _mm512_loadu_si512(i.as_ptr().cast())
+        });
+        let code: [i64; 8] = std::array::from_fn(|l| 5 * ORDER[l] as i64);
+        let code = _mm512_loadu_si512(code.as_ptr().cast());
+        let base = v.nib.as_ptr().add(r * gpr * Q4TP_NIB);
+        let mut acc4 = [_mm_setzero_ps(); B];
+        let mut acc = [[0.0f32; B]; R];
+        for gi in (0..gpr).step_by(8) {
+            let mut words = [[_mm512_setzero_si512(); 4]; R];
+            let mut scales = [_mm256_setzero_ps(); R];
+            for q in 0..R {
+                let w = base.add((q * gpr + gi) * Q4TP_NIB);
+                // the same place R rows on, as in the AVX2 kernel
+                let on = w.wrapping_add(R * gpr * Q4TP_NIB);
+                _mm_prefetch::<_MM_HINT_T0>(on.cast());
+                _mm_prefetch::<_MM_HINT_T0>(on.wrapping_add(64).cast());
+                let (a, b) = (_mm512_loadu_si512(w.cast()), _mm512_loadu_si512(w.add(64).cast()));
+                words[q] = pick.map(|p| _mm512_permutex2var_epi32(a, p, b));
+                // eight codes of five bits are five bytes; the look-up reads the low five bits of each
+                let c = v.codes.as_ptr().add((r + q) * v.stride + gi / 8 * 5);
+                let five = u64::from(c.cast::<u32>().read_unaligned()) | u64::from(*c.add(4)) << 32;
+                let rungs = _mm512_cvtepi64_epi32(_mm512_srlv_epi64(_mm512_set1_epi64(five as i64), code));
+                let ladder = ladders[q].as_ptr();
+                scales[q] = _mm512_castps512_ps256(_mm512_permutex2var_ps(
+                    _mm512_loadu_ps(ladder),
+                    _mm512_castsi256_si512(rungs),
+                    _mm512_loadu_ps(ladder.add(16)),
+                ));
+            }
+            let mut sum = [[_mm512_setzero_ps(); B]; R];
+            for k in 0..4 {
+                for i in 0..4 {
+                    for q in 0..R {
+                        let w = _mm512_permutexvar_ps(_mm512_srlv_epi32(words[q][k], nibble[i]), weights);
+                        for b in 0..B {
+                            let x = _mm512_loadu_ps(xps[b].as_ptr().add(gi * GROUP_SIZE + k * 64 + 16 * i));
+                            sum[q][b] = _mm512_fmadd_ps(w, x, sum[q][b]);
+                        }
+                    }
+                }
+            }
+            for b in 0..B {
+                let scaled: [__m256; R] = std::array::from_fn(|q| {
+                    let odd = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(sum[q][b])));
+                    _mm256_mul_ps(_mm256_add_ps(_mm512_castps512_ps256(sum[q][b]), odd), scales[q])
+                });
+                if R == 4 {
+                    // the groups' sums one by one, in their order, for four rows at once
+                    let (ab0, ab1) = (_mm256_unpacklo_ps(scaled[0], scaled[1]), _mm256_unpackhi_ps(scaled[0], scaled[1]));
+                    let (cd0, cd1) = (_mm256_unpacklo_ps(scaled[2], scaled[3]), _mm256_unpackhi_ps(scaled[2], scaled[3]));
+                    let two = [
+                        _mm256_shuffle_ps::<0x44>(ab0, cd0),
+                        _mm256_shuffle_ps::<0xEE>(ab0, cd0),
+                        _mm256_shuffle_ps::<0x44>(ab1, cd1),
+                        _mm256_shuffle_ps::<0xEE>(ab1, cd1),
+                    ];
+                    for t in two {
+                        acc4[b] = _mm_add_ps(acc4[b], _mm256_castps256_ps128(t));
+                        acc4[b] = _mm_add_ps(acc4[b], _mm256_extractf128_ps::<1>(t));
+                    }
+                } else {
+                    for q in 0..R {
+                        let mut terms = [0.0f32; 8];
+                        _mm256_storeu_ps(terms.as_mut_ptr(), scaled[q]);
+                        for l in [0, 4, 1, 5, 2, 6, 3, 7] {
+                            acc[q][b] += terms[l];
+                        }
+                    }
+                }
+            }
+        }
+        if R == 4 {
+            for b in 0..B {
+                let mut rows = [0.0f32; 4];
+                _mm_storeu_ps(rows.as_mut_ptr(), acc4[b]);
+                for q in 0..R {
+                    acc[q][b] = rows[q];
+                }
+            }
+        }
+        *out = acc;
+    }
+}
+
+/// Rows `start..end` of `B` inputs by `q4tp_rows_float_multi_avx512`, four rows at a time.
+///
+/// # Safety
+/// As `q4tp_rows_float_multi_avx512`; the worker owns `start..end` of every output row of `rows`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn q4tp_host_float_chunk_avx512<const B: usize>(
+    v: &Q4tpView<'_>,
+    start: usize,
+    end: usize,
+    xps: [&[f32]; B],
+    cols: usize,
+    rows: usize,
+    out_off: usize,
+    out: SendMut,
+) {
+    let gpr = cols / GROUP_SIZE;
+    let mut r = start;
+    // SAFETY: the caller's contract.
+    unsafe {
+        while r + 4 <= end {
+            let mut ladders = [[0.0f32; 32]; 4];
+            if v.zero_rung {
+                ladders = std::array::from_fn(|q| v.ladder(r + q));
+            } else {
+                let half = |o: usize| -> [f32; 4] {
+                    std::array::from_fn(|q| f16_to_f32(u16::from_le_bytes([v.params[(r + q) * 4 + o], v.params[(r + q) * 4 + o + 1]])))
+                };
+                let mut steps = [0.0f32; 128];
+                ladder_4(&half(0), &half(2), &mut steps);
+                turn_4x32(&steps, &mut ladders);
+            }
+            let mut vals = [[0.0f32; B]; 4];
+            q4tp_rows_float_multi_avx512::<4, B>(v, r, gpr, xps, &ladders, &mut vals);
+            for (q, vals) in vals.iter().enumerate() {
+                for (b, val) in vals.iter().enumerate() {
+                    *out.at((out_off + b) * rows + r + q) = *val;
+                }
+            }
+            r += 4;
+        }
+        for r in r..end {
+            let mut vals = [[0.0f32; B]; 1];
+            q4tp_rows_float_multi_avx512::<1, B>(v, r, gpr, xps, &[v.ladder(r)], &mut vals);
+            for (b, val) in vals[0].iter().enumerate() {
+                *out.at((out_off + b) * rows + r) = *val;
+            }
+        }
+    }
+}
+
+/// `ladder_4`'s steps, four rows beside each other, as a row after a row.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn turn_4x32(steps: &[f32; 128], rows: &mut [[f32; 32]; 4]) {
+    use core::arch::x86_64::*;
+    for c in (0..32).step_by(4) {
+        // SAFETY: sixteen steps from `c * 4 <= 112` on, four places of each row from `c <= 28` on.
+        unsafe {
+            let s = |i: usize| _mm_loadu_ps(steps.as_ptr().add((c + i) * 4));
+            let (mut a, mut b, mut d, mut e) = (s(0), s(1), s(2), s(3));
+            _MM_TRANSPOSE4_PS(&mut a, &mut b, &mut d, &mut e);
+            for (row, x) in rows.iter_mut().zip([a, b, d, e]) {
+                _mm_storeu_ps(row.as_mut_ptr().add(c), x);
+            }
+        }
+    }
+}
+
 /// Share q4tp weight unpacking and scales across B packed inputs. FMA
 /// accumulates even and odd products separately; the ordered variant must
 /// instead round both products and sum each pair before adding it to ga.
@@ -8613,7 +8811,7 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn q4tp_host_float_chunk<const B: usize, const FMA: bool>(
+unsafe fn q4tp_host_float_chunk<const B: usize, const LEVEL: u8>(
     v: &Q4tpView<'_>,
     start: usize,
     end: usize,
@@ -8623,6 +8821,10 @@ unsafe fn q4tp_host_float_chunk<const B: usize, const FMA: bool>(
     out_off: usize,
     out: SendMut,
 ) {
+    if LEVEL == 2 {
+        // SAFETY: level 2 says that the processor has AVX-512F, and the inputs are packed for it.
+        return unsafe { q4tp_host_float_chunk_avx512::<B>(v, start, end, xps, cols, rows, out_off, out) };
+    }
     let gpr = cols / GROUP_SIZE;
     with_krow(4 * gpr, |sc| {
         for r in (start..end).step_by(4) {
@@ -8633,17 +8835,17 @@ unsafe fn q4tp_host_float_chunk<const B: usize, const FMA: bool>(
                 // sixteen registers hold the sums of four rows of one input,
                 // or of two rows of up to three
                 let mut i = 0;
-                if FMA && B == 1 && n == 4 {
+                if LEVEL == 1 && B == 1 && n == 4 {
                     let mut vals = [[0.0f32; B]; 4];
-                    q4tp_rows_float_multi_avx2::<4, B, FMA>(v.nib, r, gpr, xps, sc, &mut vals);
+                    q4tp_rows_float_multi_avx2::<4, B, true>(v.nib, r, gpr, xps, sc, &mut vals);
                     for (q, vals) in vals.iter().enumerate() {
                         *out.at(out_off * rows + r + q) = vals[0];
                     }
                     i = 4;
                 }
-                while FMA && B <= 3 && i + 2 <= n {
+                while LEVEL == 1 && B <= 3 && i + 2 <= n {
                     let mut vals = [[0.0f32; B]; 2];
-                    q4tp_rows_float_multi_avx2::<2, B, FMA>(v.nib, r + i, gpr, xps, &sc[i * gpr..(i + 2) * gpr], &mut vals);
+                    q4tp_rows_float_multi_avx2::<2, B, true>(v.nib, r + i, gpr, xps, &sc[i * gpr..(i + 2) * gpr], &mut vals);
                     for (q, vals) in vals.iter().enumerate() {
                         for bi in 0..B {
                             *out.at((out_off + bi) * rows + r + i + q) = vals[bi];
@@ -8653,7 +8855,12 @@ unsafe fn q4tp_host_float_chunk<const B: usize, const FMA: bool>(
                 }
                 for i in i..n {
                     let mut vals = [[0.0f32; B]; 1];
-                    q4tp_rows_float_multi_avx2::<1, B, FMA>(v.nib, r + i, gpr, xps, &sc[i * gpr..(i + 1) * gpr], &mut vals);
+                    let (sc, vals) = (&sc[i * gpr..(i + 1) * gpr], &mut vals);
+                    if LEVEL == 1 {
+                        q4tp_rows_float_multi_avx2::<1, B, true>(v.nib, r + i, gpr, xps, sc, vals);
+                    } else {
+                        q4tp_rows_float_multi_avx2::<1, B, false>(v.nib, r + i, gpr, xps, sc, vals);
+                    }
                     for bi in 0..B {
                         *out.at((out_off + bi) * rows + r + i) = vals[0][bi];
                     }
@@ -8670,7 +8877,7 @@ unsafe fn q4tp_host_float_chunk<const B: usize, const FMA: bool>(
 /// Same invariants as `q4tp_rows_float_multi_avx2`. The worker owns the
 /// range start..end in each output row of stride rows.
 #[cfg(target_arch = "x86_64")]
-unsafe fn q4tp_host_float_multi_dispatch<const FMA: bool>(
+unsafe fn q4tp_host_float_multi_dispatch<const LEVEL: u8>(
     v: &Q4tpView<'_>,
     start: usize,
     end: usize,
@@ -8681,41 +8888,67 @@ unsafe fn q4tp_host_float_multi_dispatch<const FMA: bool>(
 ) {
     let mut at = 0usize;
     while at < xps.len() {
-        let left = (xps.len() - at).min(if FMA { 6 } else { 5 });
+        let left = (xps.len() - at).min(if LEVEL > 0 { 6 } else { 5 });
         // SAFETY: q4tp_host_groups_enabled checks AVX2 + FMA capability
         // and block alignment. Callers validated all input/output extents.
         unsafe {
             match left {
-                1 if !FMA => {
+                1 if LEVEL == 0 => {
                     let dst = SendMut(out.at(at * rows));
                     q4tp_host_float_groups(v, start, end, xps[at], cols, rows, dst);
                     at += 1;
                 }
                 1 => {
-                    q4tp_host_float_chunk::<1, FMA>(v, start, end, [xps[at]], cols, rows, at, out);
+                    q4tp_host_float_chunk::<1, LEVEL>(v, start, end, [xps[at]], cols, rows, at, out);
                     at += 1;
                 }
                 2 => {
-                    q4tp_host_float_chunk::<2, FMA>(v, start, end, [xps[at], xps[at + 1]], cols, rows, at, out);
+                    q4tp_host_float_chunk::<2, LEVEL>(v, start, end, [xps[at], xps[at + 1]], cols, rows, at, out);
                     at += 2;
                 }
                 3 => {
-                    q4tp_host_float_chunk::<3, FMA>(v, start, end, [xps[at], xps[at + 1], xps[at + 2]], cols, rows, at, out);
+                    q4tp_host_float_chunk::<3, LEVEL>(v, start, end, [xps[at], xps[at + 1], xps[at + 2]], cols, rows, at, out);
                     at += 3;
                 }
                 4 => {
-                    q4tp_host_float_chunk::<4, FMA>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3]], cols, rows, at, out);
+                    q4tp_host_float_chunk::<4, LEVEL>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3]], cols, rows, at, out);
                     at += 4;
                 }
                 5 => {
-                    q4tp_host_float_chunk::<5, FMA>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3], xps[at + 4]], cols, rows, at, out);
+                    q4tp_host_float_chunk::<5, LEVEL>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3], xps[at + 4]], cols, rows, at, out);
                     at += 5;
                 }
                 _ => {
-                    q4tp_host_float_chunk::<6, FMA>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3], xps[at + 4], xps[at + 5]], cols, rows, at, out);
+                    q4tp_host_float_chunk::<6, LEVEL>(v, start, end, [xps[at], xps[at + 1], xps[at + 2], xps[at + 3], xps[at + 4], xps[at + 5]], cols, rows, at, out);
                     at += 6;
                 }
             }
+        }
+    }
+}
+
+/// `q4tp_host_float_multi_dispatch` by `q4tp_host_level`.
+///
+/// # Safety
+/// As `q4tp_host_float_multi_dispatch`, `level` and the packing of `xps` from `q4tp_host_level`.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn q4tp_host_float_rows(
+    level: u8,
+    v: &Q4tpView<'_>,
+    start: usize,
+    end: usize,
+    xps: &[&[f32]],
+    cols: usize,
+    rows: usize,
+    out: SendMut,
+) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match level {
+            2 => q4tp_host_float_multi_dispatch::<2>(v, start, end, xps, cols, rows, out),
+            1 => q4tp_host_float_multi_dispatch::<1>(v, start, end, xps, cols, rows, out),
+            _ => q4tp_host_float_multi_dispatch::<0>(v, start, end, xps, cols, rows, out),
         }
     }
 }
@@ -8880,11 +9113,12 @@ pub(crate) fn tiledp_rows_host(
             if q4tp_host_fma_enabled(cols) {
                 Q4TP_XP_TLS.with(|cell| {
                     let mut xp = cell.borrow_mut();
-                    q4tp_float_groups_input_into(x, &mut xp, true);
+                    let level = q4tp_host_level(cols);
+                    q4tp_float_groups_input_into(x, &mut xp, level == 1);
                     let xp_slice: &[f32] = &xp;
                     let run = |start: usize, end: usize| {
                         // SAFETY: `q4tp_host_fma_enabled` verified AVX2 + FMA and 8-group alignment.
-                        unsafe { q4tp_host_float_multi_dispatch::<true>(&v, start, end, &[xp_slice], cols, rows, out_addr) };
+                        unsafe { q4tp_host_float_rows(level, &v, start, end, &[xp_slice], cols, rows, out_addr) };
                     };
                     dispatch_rows(pool, rows, &run);
                 });
@@ -8952,10 +9186,10 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
         let xi: Vec<usize> = sets.iter().map(|s| s.x).collect();
         let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
         #[cfg(target_arch = "x86_64")]
-        let use_fma = q4tp_host_fma_enabled(cols);
+        let level = q4tp_host_level(cols);
         #[cfg(target_arch = "x86_64")]
         let packed = q4tp_host_groups_enabled(cols)
-            .then(|| xs.iter().map(|x| q4tp_float_groups_input(&x[..cols], use_fma)).collect::<Vec<_>>());
+            .then(|| xs.iter().map(|x| q4tp_float_groups_input(&x[..cols], level == 1)).collect::<Vec<_>>());
         let (views, first, xi, outs) = (&views, &first, &xi, &outs);
         let run = move |start: usize, end: usize| {
             let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
@@ -8967,8 +9201,8 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
                     // SAFETY: input packing checked AVX2 and whole blocks;
                     // this worker owns just the validated rows a..b.
                     let rows = first[i + 1] - first[i];
-                    if use_fma {
-                        unsafe { q4tp_host_float_multi_dispatch::<true>(v, a, b, &[&inputs[xi[i]][..]], cols, rows, out) };
+                    if level > 0 {
+                        unsafe { q4tp_host_float_rows(level, v, a, b, &[&inputs[xi[i]][..]], cols, rows, out) };
                     } else {
                         unsafe { q4tp_host_float_groups(v, a, b, &inputs[xi[i]], cols, rows, out) };
                     }
@@ -9210,8 +9444,8 @@ pub(crate) fn tiledp_matmat_host_many_then(
         if sets.is_empty() {
             return true;
         }
-        let use_fma = q4tp_host_fma_enabled(cols);
-        let packed: Vec<Vec<f32>> = xs.iter().map(|x| q4tp_float_groups_input(&x[..cols], use_fma)).collect();
+        let level = q4tp_host_level(cols);
+        let packed: Vec<Vec<f32>> = xs.iter().map(|x| q4tp_float_groups_input(&x[..cols], level == 1)).collect();
         let mut first = vec![0usize; sets.len() + 1];
         for (i, s) in sets.iter().enumerate() {
             first[i + 1] = first[i] + s.rows;
@@ -9230,11 +9464,7 @@ pub(crate) fn tiledp_matmat_host_many_then(
                 // SAFETY: validated full group blocks, payloads and outputs;
                 // each worker owns a..b for every token in this expert.
                 unsafe {
-                    if use_fma {
-                        q4tp_host_float_multi_dispatch::<true>(v, a, b, xps, cols, rows, out);
-                    } else {
-                        q4tp_host_float_multi_dispatch::<false>(v, a, b, xps, cols, rows, out);
-                    }
+                    q4tp_host_float_rows(level, v, a, b, xps, cols, rows, out);
                     if let Some(then) = then {
                         for bi in 0..xps.len() {
                             then(std::slice::from_raw_parts_mut(out.at(bi * rows + a), b - a));
@@ -9295,12 +9525,12 @@ pub(crate) fn tiledp_matmat_host(
             if float_activations_active() && q4tp_host_groups_enabled(cols) {
                 let v = Q4tpView::new(bytes, rows, cols);
                 let dst = SendMut(out.as_mut_ptr());
-                let use_fma = q4tp_host_fma_enabled(cols);
+                let level = q4tp_host_level(cols);
                 Q4TP_XP_TLS.with(|cell| {
                     // Every token ends at an eight-group boundary, so one
                     // transpose of the whole batch preserves its row layout.
                     let mut xp = cell.borrow_mut();
-                    q4tp_float_groups_input_into(xs, &mut xp, use_fma);
+                    q4tp_float_groups_input_into(xs, &mut xp, level == 1);
                     if b <= 16 {
                         let mut xps_arr: [&[f32]; 16] = [&[]; 16];
                         for (i, ch) in xp.chunks_exact(cols).enumerate() {
@@ -9310,26 +9540,14 @@ pub(crate) fn tiledp_matmat_host(
                         dispatch_rows(pool, rows, &|start, end| {
                             // SAFETY: AVX2+FMA, group width and payload sizes checked;
                             // the worker owns this row range for every input.
-                            unsafe {
-                                if use_fma {
-                                    q4tp_host_float_multi_dispatch::<true>(&v, start, end, xps, cols, rows, dst);
-                                } else {
-                                    q4tp_host_float_multi_dispatch::<false>(&v, start, end, xps, cols, rows, dst);
-                                }
-                            }
+                            unsafe { q4tp_host_float_rows(level, &v, start, end, xps, cols, rows, dst) };
                         });
                     } else {
                         let xps: Vec<&[f32]> = xp.chunks_exact(cols).collect();
                         dispatch_rows(pool, rows, &|start, end| {
                             // SAFETY: AVX2+FMA, group width and payload sizes checked;
                             // the worker owns this row range for every input.
-                            unsafe {
-                                if use_fma {
-                                    q4tp_host_float_multi_dispatch::<true>(&v, start, end, &xps, cols, rows, dst);
-                                } else {
-                                    q4tp_host_float_multi_dispatch::<false>(&v, start, end, &xps, cols, rows, dst);
-                                }
-                            }
+                            unsafe { q4tp_host_float_rows(level, &v, start, end, &xps, cols, rows, dst) };
                         });
                     }
                 });
@@ -19553,8 +19771,8 @@ mod tests {
                 // SAFETY: AVX2 + FMA checked above. Complete groups and
                 // disjoint ranges with a short tail and a nonzero start.
                 unsafe {
-                    q4tp_host_float_multi_dispatch::<false>(&v, 0, 3, &xps, cols, rows, dst);
-                    q4tp_host_float_multi_dispatch::<false>(&v, 3, rows, &xps, cols, rows, dst);
+                    q4tp_host_float_multi_dispatch::<0>(&v, 0, 3, &xps, cols, rows, dst);
+                    q4tp_host_float_multi_dispatch::<0>(&v, 3, rows, &xps, cols, rows, dst);
                 }
                 assert!(got[b * rows].is_nan());
                 for r in 0..rows {
@@ -19580,12 +19798,13 @@ mod tests {
         let v = Q4tpView::new(&bytes, rows, cols);
         let gpr = cols / GROUP_SIZE;
         let mut sc = vec![0.0f32; gpr];
-        for b in [1usize, 2, 3, 4, 5, 6, 8] {
+        let levels: &[u8] = if std::is_x86_feature_detected!("avx512f") { &[1, 2] } else { &[1] };
+        for (b, &level) in [1usize, 2, 3, 4, 5, 6, 8].iter().flat_map(|&b| levels.iter().map(move |l| (b, l))) {
             let xs: Vec<f32> = (0..b * cols).map(|i| (((i * 7919 + 31) % 1009) as f32 - 504.0) / 400.0).collect();
-            let packed: Vec<Vec<f32>> = xs.chunks_exact(cols).map(|x| q4tp_float_groups_input(x, true)).collect();
+            let packed: Vec<Vec<f32>> = xs.chunks_exact(cols).map(|x| q4tp_float_groups_input(x, level == 1)).collect();
             let xps: Vec<&[f32]> = packed.iter().map(Vec::as_slice).collect();
             let mut got = vec![0.0f32; b * rows];
-            unsafe { q4tp_host_float_multi_dispatch::<true>(&v, 0, rows, &xps, cols, rows, SendMut(got.as_mut_ptr())) };
+            unsafe { q4tp_host_float_rows(level, &v, 0, rows, &xps, cols, rows, SendMut(got.as_mut_ptr())) };
             let mut expected = vec![0.0f32; b * rows];
             for (bi, x) in xs.chunks_exact(cols).enumerate() {
                 for r in 0..rows {
@@ -19611,7 +19830,7 @@ mod tests {
                         }
                         acc += (two[0] + two[1]) * sc[g];
                     }
-                    assert_eq!(got[bi * rows + r].to_bits(), acc.to_bits(), "FMA b={b} token={bi} row={r}");
+                    assert_eq!(got[bi * rows + r].to_bits(), acc.to_bits(), "level {level} b={b} token={bi} row={r}");
                 }
             }
         }

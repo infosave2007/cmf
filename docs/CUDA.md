@@ -1122,6 +1122,9 @@ experts from the disk: 13–15 tok/s. The profile is worth keeping between start
 | `CMF_NC_CPU_EXACT=0\|1` | exact AVX2+FMA float CPU decode for NemoChonk `q4tp` misses (default: on on x86_64 with AVX2+FMA) |
 | `CMF_NC_PREFETCH=0\|1` | zero-shot lookahead expert prefetch for NemoChonk (default: off, the copies hold up the cards; with it `CMF_NC_PREFETCH_M=16`, `CMF_NC_PREFETCH_MIN_LAYER=16`) |
 | `CMF_NC_CACHE_AGE=N` | NemoChonk's expert cache halves its use counts every N picks a slot: a smaller N follows a change of subject sooner and moves more experts (default 160) |
+| `CMF_NC_PIN=P` | the P % most used experts of each layer's cache stay on the cards for good, and their pages of the file go back to the system once they are there, so that the page cache holds the experts the host computes (needs a routing profile; default 0: off) |
+| `CMF_HOST_AVX512=0` | no AVX-512 kernels for the host's expert rows: AVX2 and FMA, as before (default: AVX-512 where the processor has it) |
+| `CMF_NC_PDL=1` | NemoChonk's kernels start before the one ahead has ended and wait on the card (programmatic dependent launch, compute capability 9.0 and up; not measured yet, off by default) |
 | `CMF_NC_PROFILE=<path>`, `CMF_NC_PROFILE_SAVE=<path>` | load/save NemoChonk's persistent routing profile to pre-warm VRAM cache slots (auto-loads `<model>.nc_profile`; `0` disables) |
 | `CMF_NC_DYNAMIC_SLOTS=0\|1` | when a routing profile is loaded, a layer gets as many VRAM cache slots as it has among the most used experts of all layers (default: on; 0: the same number for every layer) |
 | `CMF_NC_ROUTE_FIRST=0` | NemoChonk chooses a layer's experts after its attention projection, as before |
@@ -1154,6 +1157,7 @@ experts from the disk: 13–15 tok/s. The profile is worth keeping between start
 | `CMF_DSV41_STREAM_KD=0`, `CMF_DSV41_COMPACT0=0`, `CMF_DSV41_VERIFY_VDOT=0\|1` | uniform-codec streamed expert dispatch, card-0 pick compaction for small rows, and VDOT path for multi-row verify calls |
 | `CMF_DSV41_STATS=1` | where DeepSeek-V4.1's decode picks ran (first card, each expert card, the host), every 64 rows |
 | `CMF_HYB_VDOT=0`, `CMF_HYB_VRAW=0` | below compute capability 8.0 a decode row's expert tiles go through the emulated mma (`VDOT=0`) or bypass the raw `q4tp` unpack path (`VRAW=0`); both on by default on sm_70/75 |
+| `CMF_HYB_WMMA=0\|auto\|exact\|fast` | Volta's tensor cores for int8 and `q8_2f` tiles: `exact` takes a row as two FP16 planes (22 bits), `fast` as one (11 bits), `auto` is exact up to 4 rows and fast for 5 to 16, `0` is the emulated mma (default on compute capability 7.x: `exact`) |
 | `CMF_DSV41_PDL=0\|1` | programmatic dependent launch for DeepSeek-V4.1. Default: on from compute capability 9.0 |
 | `CMF_DSV41_PROF=1` | DeepSeek-V4.1's stage timers on the card, and its experts' hits and loads |
 | `CMF_DSV41_CARD_TRACE=1` | what each DeepSeek-V4.1 call asks of the card, and why a call goes to the host |

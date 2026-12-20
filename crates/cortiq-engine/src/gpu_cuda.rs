@@ -1127,7 +1127,8 @@ fn func(module: cs::CUmodule, name: &str) -> Res<cs::CUfunction> {
         .map_err(|e| format!("kernel {name}: {e}"))?;
     KT_NAMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(f as usize, name.to_string());
     // every kernel of these modules opens with `griddepcontrol.wait` (PDL_PRO)
-    if name.starts_with("q4_") || name.starts_with("ink_") || name.starts_with("hy_") {
+    let nc = name.starts_with("nc_") && !name.starts_with("nc_vit_");
+    if nc || name.starts_with("q4_") || name.starts_with("ink_") || name.starts_with("hy_") {
         PDL_FUNCS.lock().unwrap().get_or_insert_with(std::collections::HashSet::new).insert(f as usize);
     }
     Ok(f)

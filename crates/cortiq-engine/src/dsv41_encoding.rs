@@ -135,6 +135,12 @@ impl ThinkingMode {
     }
 }
 
+/// Whether an OpenAI `reasoning_effort` asks for an answer without reasoning.
+pub fn effort_asks_for_no_reasoning(effort: &str) -> bool {
+    let e = effort.trim();
+    e.eq_ignore_ascii_case("none") || e.eq_ignore_ascii_case("off")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReasoningEffort {
     Budget(u8),
@@ -171,6 +177,21 @@ impl ReasoningEffort {
                 .map(Self::Budget)
                 .ok_or_else(|| EncodingError::InvalidReasoningEffort(other.to_string())),
         }
+    }
+
+    /// An OpenAI client's effort on V4.1's own scale (low, high, max or a budget of 1 to 100): the mode, when the name
+    /// itself settles it, and the effort, `None` for the model's default.
+    pub fn from_client(value: &Value) -> Result<(Option<ThinkingMode>, Option<Self>), EncodingError> {
+        let Some(name) = value.as_str().map(|s| s.trim().to_ascii_lowercase()) else {
+            return Ok((None, Some(Self::from_json(value)?)));
+        };
+        Ok(match name.as_str() {
+            n if effort_asks_for_no_reasoning(n) => (Some(ThinkingMode::Chat), None),
+            "minimal" => (None, Some(Self::Low)),
+            "medium" | "default" | "auto" => (None, None),
+            "xhigh" => (None, Some(Self::Max)),
+            _ => (None, Some(Self::from_json(&Value::String(name))?)),
+        })
     }
 
     pub fn from_json(value: &Value) -> Result<Self, EncodingError> {
@@ -1830,5 +1851,25 @@ mod tests {
         assert!(ReasoningEffort::from_json(&json!(true)).is_err());
         assert!(ReasoningEffort::from_json(&json!(0)).is_err());
         assert!(ReasoningEffort::from_json(&json!("42")).is_err());
+    }
+
+    /// Every effort an OpenAI client offers has a place on V4.1's scale; a name nobody knows is still refused.
+    #[test]
+    fn client_efforts_map_to_the_models_scale() {
+        use super::{ReasoningEffort as E, ThinkingMode as M};
+        for (name, want) in [
+            ("none", (Some(M::Chat), None)),
+            ("off", (Some(M::Chat), None)),
+            ("minimal", (None, Some(E::Low))),
+            ("low", (None, Some(E::Low))),
+            ("medium", (None, None)),
+            ("High", (None, Some(E::High))),
+            ("xhigh", (None, Some(E::Max))),
+            ("max", (None, Some(E::Max))),
+        ] {
+            assert_eq!(E::from_client(&json!(name)).unwrap(), want, "{name}");
+        }
+        assert_eq!(E::from_client(&json!(42)).unwrap(), (None, Some(E::Budget(42))));
+        assert!(E::from_client(&json!("bogus")).is_err() && E::from_client(&json!(0)).is_err());
     }
 }

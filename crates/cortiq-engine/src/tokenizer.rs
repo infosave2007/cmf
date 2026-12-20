@@ -454,7 +454,14 @@ fn direct_answer_effort(tpl_src: &str, inkling: bool) -> &'static str {
 /// shared by pair- and JSON-shaped chat rendering so both APIs use identical
 /// token sequences.
 fn close_direct_think(rendered: String, enable_thinking: Option<bool>) -> String {
-    if enable_thinking != Some(false) || rendered.contains("</think>") {
+    if enable_thinking != Some(false) {
+        return rendered;
+    }
+    // the block the template opens itself, also after a history whose own blocks are closed
+    if let Some(open) = rendered.trim_end().strip_suffix("<think>") {
+        return format!("{open}<think></think>\n\n");
+    }
+    if rendered.contains("</think>") {
         return rendered;
     }
     if let Some(pos) = rendered.rfind("<|assistant|>") {
@@ -2134,7 +2141,9 @@ impl Tokenizer {
                     // `reasoning_effort` rather than `enable_thinking`.  A direct
                     // answer therefore needs the low budget when thinking is
                     // disabled; otherwise the template defaults to `max`.
-                    reasoning_effort => if !v { Some(off_effort) } else { None::<&str> },
+                    // Reasoning asked on with no effort leaves it undefined: an explicit null
+                    // passes the `is defined` guards and Qwen3.8, Hy4-flash and Spark-X2.6 raise on it.
+                    reasoning_effort => if v { minijinja::Value::UNDEFINED } else { off_effort.into() },
                     tool_call_format => "json",
                 }),
                 (Some(ts), None, Some(effort)) => tpl.render(minijinja::context! {
@@ -2154,7 +2163,7 @@ impl Tokenizer {
                 (None, Some(v), None) => tpl.render(minijinja::context! {
                     messages => &msgs, add_generation_prompt => true, enable_thinking => v,
                     // See the tool-bearing branch above.
-                    reasoning_effort => if !v { Some(off_effort) } else { None::<&str> },
+                    reasoning_effort => if v { minijinja::Value::UNDEFINED } else { off_effort.into() },
                     tool_call_format => "json",
                 }),
                 (None, None, Some(effort)) => tpl.render(minijinja::context! {
@@ -2176,6 +2185,14 @@ impl Tokenizer {
                 };
                 let norm = raw.trim().to_ascii_lowercase();
                 let candidates: Vec<(Option<bool>, Option<&str>)> = match norm.as_str() {
+                    // reasoning switched off stays off, whatever effort came with it
+                    _ if enable_thinking == Some(false) => vec![
+                        (Some(false), Some(off_effort)),
+                        (Some(false), None),
+                        (None, Some(off_effort)),
+                        (None, Some("low")),
+                        (None, None),
+                    ],
                     "none" | "off" | "disabled" | "no_think" | "false" | "0" => vec![
                         (Some(false), Some(off_effort)),
                         (None, Some(off_effort)),
@@ -2959,6 +2976,34 @@ mod tests {
         assert_eq!(render(Some(false), Some("off")), "effort=low");
         assert_eq!(render(None, Some("minimal")), "effort=low");
         assert_eq!(render(None, Some("max")), "effort=xhigh");
+    }
+
+    /// The switch beside the effort: on with no effort leaves the effort undefined, off stays off with any effort and
+    /// after a history that holds a closed think block.
+    #[test]
+    fn the_thinking_switch_holds_with_any_effort() {
+        let mut tok = Tokenizer::byte_level();
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        tok.chat_template = Some(
+            r#"{%- if reasoning_effort is defined and reasoning_effort not in ['low', 'high'] -%}{{- raise_exception('effort') -}}{%- endif -%}
+{{- 'effort=' + (reasoning_effort | default('high')) -}}"#
+                .to_string(),
+        );
+        assert_eq!(tok.render_chat_json_with_reasoning_effort(&msgs, None, Some(true), None).as_deref(), Some("effort=high"));
+        tok.chat_template = Some(
+            r#"{%- set e = reasoning_effort | default('high') -%}
+{%- if e not in ['high', 'off'] or (enable_thinking is defined and enable_thinking != (e != 'off')) -%}{{- raise_exception('conflict') -}}{%- endif -%}
+{{- '<|im_start|>assistant\n<think>' + ('</think>' if e == 'off' else '') -}}"#
+                .to_string(),
+        );
+        for effort in ["high", "medium", "max", "none"] {
+            let text = tok.render_chat_json_with_reasoning_effort(&msgs, None, Some(false), Some(effort)).expect("renders");
+            assert!(text.ends_with("<think></think>"), "{effort}: {text}");
+        }
+        assert_eq!(
+            super::close_direct_think("<|assistant|><think>a</think>b<|user|>c<|assistant|><think>".into(), Some(false)),
+            "<|assistant|><think>a</think>b<|user|>c<|assistant|><think></think>\n\n"
+        );
     }
 
     #[test]

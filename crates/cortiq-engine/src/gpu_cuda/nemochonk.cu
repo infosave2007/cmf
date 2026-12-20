@@ -13,6 +13,14 @@ typedef unsigned long long u64;
 
 #define FULL 0xFFFFFFFFu
 
+// Programmatic dependent launch (sm_90+, as in hyb.cu): a kernel launched with the attribute may start while its
+// predecessor drains, so every kernel here opens with the wait for it. Without the attribute a no-op.
+#if __CUDA_ARCH__ >= 900
+#define PDL_PRO() do { asm volatile("griddepcontrol.wait;" ::: "memory"); asm volatile("griddepcontrol.launch_dependents;"); } while (0)
+#else
+#define PDL_PRO() do { } while (0)
+#endif
+
 struct HyJob {
     u64 w;
     u64 aux0;
@@ -82,6 +90,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 extern "C" __global__ void nc_wide_init(const float* __restrict__ emb, float* __restrict__ streams,
                                         int n, int dim, int nr)
 {
+    PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t total = (size_t)n * nr * dim;
     if (idx >= total) return;
@@ -98,6 +107,7 @@ extern "C" __global__ void nc_wide_read_norm(const float* __restrict__ streams, 
                                              u16* __restrict__ p1, u16* __restrict__ f16_out,
                                              int n, int dim, int nr)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     if (t >= n) return;
     const int tid = threadIdx.x;
@@ -147,6 +157,7 @@ extern "C" __global__ void nc_wide_read_norm2(const float* __restrict__ streams,
                                               float* __restrict__ out1, u16* __restrict__ p0_1, u16* __restrict__ p1_1, u16* __restrict__ f16_1,
                                               float eps, int n, int dim, int nr)
 {
+    PDL_PRO();
     const int t = blockIdx.x, which = blockIdx.y;
     if (t >= n) return;
     const float* rl = which ? rl1 : rl0;
@@ -200,6 +211,7 @@ extern "C" __global__ void nc_wide_read_all(const float* __restrict__ streams,
                                             float* __restrict__ out_raw,
                                             int n, int dim, int nr)
 {
+    PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t tot = (size_t)n * (size_t)dim;
     if (idx >= tot) return;
@@ -221,6 +233,7 @@ extern "C" __global__ void nc_wide_readout_norm(const float* __restrict__ stream
                                                 u16* __restrict__ p1, u16* __restrict__ f16_out,
                                                 int row_idx, int dim, int nr)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     const int src_row = row_idx + t;
     const int tid = threadIdx.x;
@@ -270,6 +283,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_mtp_cat_norm(
     u16* __restrict__ p0, u16* __restrict__ p1, u16* __restrict__ f16_out,
     int n, int dim, int h_first)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     const int part = blockIdx.y;
     if (t >= n || part >= 2) return;
@@ -313,6 +327,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_rmsnorm_planes(
     float* __restrict__ out_f32, u16* __restrict__ p0, u16* __restrict__ p1,
     u16* __restrict__ f16_out, int n, int dim)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     if (t >= n) return;
     const int tid = threadIdx.x;
@@ -354,6 +369,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_add_rmsnorm_planes(
     float* __restrict__ out_f32, u16* __restrict__ p0, u16* __restrict__ p1,
     u16* __restrict__ f16_out, int n, int dim)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     if (t >= n) return;
     const int tid = threadIdx.x;
@@ -397,6 +413,7 @@ extern "C" __global__ void nc_wide_write(float* __restrict__ streams, const floa
                                          const float* __restrict__ write_logit, const float* __restrict__ ret_logit,
                                          float max_forget, int n, int dim, int nr)
 {
+    PDL_PRO();
     if ((dim & 3) == 0) {
         const int dim4 = dim >> 2;
         const size_t idx4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -443,6 +460,7 @@ extern "C" __global__ void nc_wide_write_read_norm(float* __restrict__ streams, 
                                                    u16* __restrict__ p1, u16* __restrict__ f16_out,
                                                    int n, int dim, int nr)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     if (t >= n) return;
     const int tid = threadIdx.x;
@@ -498,6 +516,7 @@ extern "C" __global__ void nc_wide_write_read_norm(float* __restrict__ streams, 
 extern "C" __global__ void nc_to_planes(const float* __restrict__ src, u16* __restrict__ p0,
                                         u16* __restrict__ p1, u16* __restrict__ f16_out, size_t total)
 {
+    PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     const float v = src[idx];
@@ -510,6 +529,7 @@ extern "C" __global__ void nc_clamped_relu2_planes(const float* __restrict__ src
                                                    float* __restrict__ out_f32, u16* __restrict__ p0,
                                                    u16* __restrict__ p1, u16* __restrict__ f16_out, size_t total)
 {
+    PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     const float x = src[idx];
@@ -525,6 +545,7 @@ extern "C" __global__ void nc_moe_relu2_planes(const float* __restrict__ src, fl
                                                const HyJob* __restrict__ w1_act, int exp_dim,
                                                u16* __restrict__ p0, u16* __restrict__ p1, size_t total)
 {
+    PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     if (w1_act[(int)(idx / (size_t)exp_dim)].rows <= 0) return;
@@ -540,6 +561,7 @@ extern "C" __global__ void nc_fmv(const float* __restrict__ W, int rows, int col
                                   const float* __restrict__ x, float* __restrict__ y,
                                   float scale, int n)
 {
+    PDL_PRO();
     const int t = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
@@ -576,6 +598,7 @@ extern "C" __global__ void nc_fmv2(const float* __restrict__ W0, int r0,
                                    float* __restrict__ y0, float* __restrict__ y1,
                                    int n)
 {
+    PDL_PRO();
     const int t = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int idx = blockIdx.x * 8 + warp;
@@ -615,6 +638,7 @@ extern "C" __global__ void nc_gdp_conv_silu(const float* __restrict__ x_in, cons
                                             float* __restrict__ conv_state, float* __restrict__ out,
                                             int n, int dim, int conv_k)
 {
+    PDL_PRO();
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= dim) return;
     const int hist = conv_k - 1;
@@ -645,6 +669,7 @@ extern "C" __global__ void nc_gdp_conv_silu_qkv(
     const float* __restrict__ v_in, const float* __restrict__ vw, float* __restrict__ cv, float* __restrict__ v_out, int vd,
     int n, int conv_k)
 {
+    PDL_PRO();
     const int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= qd + kd + vd) return;
     const float* xin;
@@ -693,6 +718,7 @@ extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float*
                                        int n, int qk_heads, int v_heads, int nh,
                                        float eps, int has_lb, float lb)
 {
+    PDL_PRO();
     const int h = blockIdx.x;
     if (h >= v_heads) return;
     const int tid = threadIdx.x;
@@ -897,6 +923,7 @@ extern "C" __global__ void nc_layernorm(const float* __restrict__ x, const float
                                         u16* __restrict__ p1, u16* __restrict__ f16_out,
                                         int n, int dim)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     if (t >= n) return;
     const int tid = threadIdx.x;
@@ -946,6 +973,7 @@ extern "C" __global__ void nc_dsa_kv_put(const float* __restrict__ k_in, const f
                                          u16* __restrict__ ik_cache,
                                          const int* __restrict__ cr, int n, int kv_stride, int ix_hd, int has_ix)
 {
+    PDL_PRO();
     const int pos0 = cr[0];
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t kv_tot = (size_t)n * kv_stride;
@@ -973,6 +1001,7 @@ extern "C" __global__ void nc_dsa_indexer_score(const float* __restrict__ iq, co
                                                 const u16* __restrict__ ik_cache, float* __restrict__ scores,
                                                 const int* __restrict__ cr, int n, int cap, int ix_nh, int ix_hd)
 {
+    PDL_PRO();
     const int pos0 = cr[0];
     const int t = blockIdx.y;
     if (t >= n) return;
@@ -1018,6 +1047,7 @@ extern "C" __global__ void nc_dsa_indexer_select(const float* __restrict__ score
                                                  int* __restrict__ sel_pos, int* __restrict__ sel_cnt,
                                                  const int* __restrict__ cr, int n, int cap, int topk)
 {
+    PDL_PRO();
     const int pos0 = cr[0];
     const int t = blockIdx.x;
     if (t >= n) return;
@@ -1105,6 +1135,7 @@ extern "C" __global__ void nc_dsa_attn(const float* __restrict__ q, const u16* _
                                        u16* __restrict__ p1, u16* __restrict__ f16_out,
                                        const int* __restrict__ cr, int n, int nh, int kvh, int topk, int has_ix)
 {
+    PDL_PRO();
     const int pos0 = cr[0];
     const int h = blockIdx.x, t = blockIdx.y;
     if (h >= nh || t >= n) return;
@@ -1273,6 +1304,7 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
                                                int bias_in_score, int lat_dim, int exp_dim,
                                                int bpj_w1, int bpj_w2, float clamp_scale)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     if (t >= n) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
@@ -1385,6 +1417,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group(
     int* __restrict__ pos, int* __restrict__ src,
     u64 y1_base, u64 ys_base, int lat_dim, int exp_dim, int bpj_w1, int bpj_w2)
 {
+    PDL_PRO();
     __shared__ int cnt[1024], off[1024], jb0[1024];
     __shared__ int njobs;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
@@ -1475,6 +1508,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
     u64 qp0_base, u64 qp1_base, u64 y2_base, u64 qsc_base,
     int lat_dim, int exp_dim, int bpj_w1, int bpj_w2, float clamp_scale)
 {
+    PDL_PRO();
     __shared__ int key[1024], head[1024];
     const int i = threadIdx.x;
     if (i < nk) {
@@ -1548,6 +1582,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
 extern "C" __global__ void __launch_bounds__(1024) nc_argmax_rows(
     const float* __restrict__ logits, unsigned int* __restrict__ out_ids, int n, int vocab)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     if (t >= n) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
@@ -1598,6 +1633,7 @@ extern "C" __global__ void nc_moe_gather_planes(const float* __restrict__ lat, c
                                                 u16* __restrict__ p0, u16* __restrict__ p1,
                                                 int nk, int lat_dim)
 {
+    PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t)nk * lat_dim) return;
     const int q = (int)(idx / lat_dim), d = (int)(idx % lat_dim);
@@ -1616,6 +1652,7 @@ extern "C" __global__ void nc_moe_combine_norm(const float* __restrict__ ys, con
                                                u16* __restrict__ p1, u16* __restrict__ f16_out,
                                                int n, int top_k, int lat_dim)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     if (t >= n) return;
     const int tid = threadIdx.x;
@@ -1663,6 +1700,7 @@ extern "C" __global__ void nc_moe_combine_norm(const float* __restrict__ ys, con
 
 extern "C" __global__ void nc_add(float* __restrict__ dst, const float* __restrict__ src, size_t total)
 {
+    PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < total) dst[idx] += src[idx];
 }
@@ -1679,6 +1717,7 @@ extern "C" __global__ void nc_remote_decode_jobs(const int* __restrict__ pidx,
                                                  int n, int top_k, int lat_dim, int exp_dim,
                                                  int bpj_w1, int bpj_w2, float clamp_scale)
 {
+    PDL_PRO();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     if (t >= n || tid >= top_k) return;
@@ -1716,6 +1755,7 @@ extern "C" __global__ void nc_copy_rows_2d(const float* __restrict__ src,
                                            int dst_stride,
                                            int n)
 {
+    PDL_PRO();
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t tot = (size_t)n * (size_t)nr;
     if (idx >= tot) return;
@@ -1759,6 +1799,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_q4tp_wmma_8(
     const u16* __restrict__ x0, const u16* __restrict__ x1, const u16* __restrict__ x2,
     int xstride, int nrows_in, int cols)
 {
+    PDL_PRO();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
     (void)x2;
     const int bid = (int)blockIdx.x;
@@ -1977,6 +2018,7 @@ extern "C" __global__ void nc_moe_gather_h2(const float* __restrict__ lat, const
                                             u16* __restrict__ o0, u16* __restrict__ o1, float* __restrict__ sc,
                                             int nk, int lat_dim)
 {
+    PDL_PRO();
     const int w = (int)(blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
     const int lane = threadIdx.x & 31, gpr = lat_dim >> 5;
     const int q = w / gpr, g = w % gpr;
@@ -1993,6 +2035,7 @@ extern "C" __global__ void nc_field_h2(const u16* __restrict__ p0, const u16* __
                                        const float* __restrict__ cf, int cols, int n, u16* __restrict__ o0,
                                        u16* __restrict__ o1, int ostride, int ooff, float* __restrict__ sc)
 {
+    PDL_PRO();
     // a warp a group of 32 columns
     const size_t w = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31, gpr = cols >> 5;
@@ -2134,11 +2177,12 @@ __device__ __forceinline__ void nc_i8_body(const HyJob* __restrict__ jobs, int n
         const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0, const u16* __restrict__ x1,             \
         const float* __restrict__ sc, int xstride, int n, int cols)                                                   \
     {                                                                                                                 \
+        PDL_PRO();                                                                                                     \
         nc_i8_body<TB, KS>(jobs, njobs, x0, x1, sc, xstride, n, cols);                                                \
     }
 #else
 #define NC_I8(TB, KS)                                                                                                 \
-    extern "C" __global__ void nc_i8_wmma_##TB##_##KS(const HyJob*, int, const u16*, const u16*, const float*, int, int, int) {}
+    extern "C" __global__ void nc_i8_wmma_##TB##_##KS(const HyJob*, int, const u16*, const u16*, const float*, int, int, int) { PDL_PRO(); }
 #endif
 NC_I8(1, 8)
 NC_I8(2, 16)
@@ -2300,11 +2344,12 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int n
         const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0, const u16* __restrict__ x1,             \
         const float* __restrict__ sc, int xstride, int n, int cols)                                                   \
     {                                                                                                                 \
+        PDL_PRO();                                                                                                     \
         nc_q4_body<TB, KS>(jobs, njobs, x0, x1, sc, xstride, n, cols);                                                \
     }
 #else
 #define NC_Q4(TB, KS)                                                                                                 \
-    extern "C" __global__ void nc_q4_wmma_##TB##_##KS(const HyJob*, int, const u16*, const u16*, const float*, int, int, int) {}
+    extern "C" __global__ void nc_q4_wmma_##TB##_##KS(const HyJob*, int, const u16*, const u16*, const float*, int, int, int) { PDL_PRO(); }
 #endif
 NC_Q4(1, 4)
 NC_Q4(2, 4)

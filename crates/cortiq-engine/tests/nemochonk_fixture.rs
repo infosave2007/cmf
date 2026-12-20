@@ -99,6 +99,7 @@ struct SynthGeom {
     router_bias_space: &'static str,
     use_mxfp4_experts: bool,
     use_q4tp_experts: bool,
+    use_q2tp_experts: bool,
     quantize_q8: bool,
 }
 
@@ -150,6 +151,34 @@ fn encode_q4tp_synth(vals: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
+/// q2tp: the row's ladder as for q4tp, rung 0 an exact zero, weights `(code - 1.5) * scale`.
+fn encode_q2tp_synth(vals: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    use cortiq_core::quant::{f32_to_f16, q2tp_ladder, q2tp_sections, q4tp_put_code, GROUP_SIZE, Q2TP_CHUNK};
+    assert_eq!(cols % GROUP_SIZE, 0);
+    let gpr = cols / GROUP_SIZE;
+    let (params_off, codes_off, stride) = q2tp_sections(rows, cols);
+    let mut out = vec![0u8; codes_off + rows * stride];
+    for (r, row) in vals.chunks_exact(cols).enumerate() {
+        // the grid's outer level is 1.5 scales, the RMS of a group about one
+        let scales: Vec<f32> =
+            row.chunks_exact(GROUP_SIZE).map(|g| (g.iter().map(|v| v * v).sum::<f32>() / GROUP_SIZE as f32).sqrt().max(1e-6)).collect();
+        let (lo, hi) = scales.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), s| (l.min(s.log2()), h.max(s.log2())));
+        let at = params_off + r * 4;
+        out[at..at + 2].copy_from_slice(&f32_to_f16(lo).to_le_bytes());
+        out[at + 2..at + 4].copy_from_slice(&f32_to_f16(((hi - lo) / 30.0).max(1e-4)).to_le_bytes());
+        let tab = q2tp_ladder(&out[params_off..params_off + rows * 4], r);
+        for (g, (group, &want)) in row.chunks_exact(GROUP_SIZE).zip(&scales).enumerate() {
+            let c = (1..32).min_by(|&a, &b| (tab[a] - want).abs().total_cmp(&(tab[b] - want).abs())).unwrap();
+            q4tp_put_code(&mut out[codes_off + r * stride..codes_off + (r + 1) * stride], g, c);
+            let chunk = &mut out[(r * gpr + g) * Q2TP_CHUNK..(r * gpr + g + 1) * Q2TP_CHUNK];
+            for (byte, four) in chunk.iter_mut().zip(group.chunks_exact(4)) {
+                *byte = four.iter().enumerate().fold(0, |b, (j, v)| b | ((v / tab[c] + 1.5).round().clamp(0.0, 3.0) as u8) << (2 * j));
+            }
+        }
+    }
+    out
+}
+
 fn build_synthetic_cmf(
     path: &std::path::Path,
     g: &SynthGeom,
@@ -174,7 +203,13 @@ fn build_synthetic_cmf(
                     cols: usize,
                     vals: Vec<f32>,
                     is_expert: bool| {
-        if is_expert && g.use_q4tp_experts && cols % 32 == 0 {
+        if is_expert && g.use_q2tp_experts && cols % 32 == 0 {
+            let packed = encode_q2tp_synth(&vals, rows, cols);
+            let mut deq = vec![0.0f32; rows * cols];
+            cortiq_core::quant::dequant_q2tp(&packed, rows, cols, &mut deq);
+            w.push(name, TensorDtype::Q2TiledP, &[rows, cols], &packed).unwrap();
+            raw.insert(name.to_string(), (deq, vec![rows, cols]));
+        } else if is_expert && g.use_q4tp_experts && cols % 32 == 0 {
             let packed = encode_q4tp_synth(&vals, rows, cols);
             let mut deq = vec![0.0f32; rows * cols];
             cortiq_core::quant::dequant_q4tp(&packed, rows, cols, &mut deq);
@@ -750,6 +785,7 @@ fn nemochonk_f32_flash_and_nano_reference_parity() {
             router_bias_space: "logit",
             use_mxfp4_experts: false,
             use_q4tp_experts: false,
+            use_q2tp_experts: false,
             quantize_q8: false,
         },
         &tokens,
@@ -785,6 +821,7 @@ fn nemochonk_f32_flash_and_nano_reference_parity() {
             router_bias_space: "score",
             use_mxfp4_experts: true,
             use_q4tp_experts: false,
+            use_q2tp_experts: false,
             quantize_q8: true,
         },
         &tokens,
@@ -833,6 +870,7 @@ fn card_geom(router_bias_space: &'static str, decay_lb: Option<f32>) -> SynthGeo
         router_bias_space,
         use_mxfp4_experts: false,
         use_q4tp_experts: false,
+        use_q2tp_experts: false,
         quantize_q8: true,
     }
 }
@@ -1162,12 +1200,32 @@ fn an_answer_ends_at_the_window() {
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_q4tp_cache_wmma_prefetch_spec_parity() {
+    cache_spec_parity("q4tp", false, (32, 64));
+}
+
+/// The same with experts wide enough for the host's whole-block kernels (inputs of a multiple of 256).
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_wide_q4tp_cache_spec_parity() {
+    cache_spec_parity("wide q4tp", false, (256, 512));
+}
+
+/// The same with two-bit experts, which the host computes by integer rows.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_q2tp_cache_spec_parity() {
+    cache_spec_parity("q2tp", true, (256, 512));
+}
+
+#[cfg(feature = "cuda")]
+fn cache_spec_parity(name: &str, q2: bool, (latent_dim, exp_hidden_dim): (usize, usize)) {
     use cortiq_engine::nemochonk::State;
     let Some(_turn) = card() else { return };
-    let dir = std::env::temp_dir().join(format!("cmf_nc_q4tp_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cmf_nc_{}_{}", name.replace(' ', "_"), std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut geom = card_geom("logit", Some(-20.0));
-    geom.use_q4tp_experts = true;
+    (geom.use_q4tp_experts, geom.use_q2tp_experts) = (!q2, q2);
+    (geom.latent_dim, geom.exp_hidden_dim) = (latent_dim, exp_hidden_dim);
     geom.use_mxfp4_experts = false;
     geom.num_experts = 8;
     geom.top_k = 2;
@@ -1195,10 +1253,10 @@ fn cuda_q4tp_cache_wmma_prefetch_spec_parity() {
             &mut gpu_logits,
             None,
         );
-        assert!(ok, "q4tp cache GPU forward failed at pos {p}");
+        assert!(ok, "{name} cache GPU forward failed at pos {p}");
     }
     let tok_diff = max_diff(&cpu_logits, &gpu_logits);
-    assert!(tok_diff < 5e-2, "q4tp cache tok_diff={tok_diff}");
+    assert!(tok_diff < 5e-2, "{name} cache tok_diff={tok_diff}");
 
     // Spec verify batch (n = 4) + rollback parity against CPU token-by-token.
     let prefix = &tokens[..10];
@@ -1256,7 +1314,7 @@ fn cuda_q4tp_cache_wmma_prefetch_spec_parity() {
         let g_row = &spec_logits[i * vocab..(i + 1) * vocab];
         spec_max = spec_max.max(max_diff(c_row, g_row));
     }
-    assert!(spec_max < 5e-2, "q4tp cache spec_diff={spec_max}");
+    assert!(spec_max < 5e-2, "{name} cache spec_diff={spec_max}");
 
     assert!(cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 2));
     let mut gpu_after_rb = Vec::new();
@@ -1274,7 +1332,7 @@ fn cuda_q4tp_cache_wmma_prefetch_spec_parity() {
         ));
     }
     let rb_diff = max_diff(&cpu_after_rb, &gpu_after_rb);
-    assert!(rb_diff < 5e-2, "q4tp cache rb_diff={rb_diff}");
+    assert!(rb_diff < 5e-2, "{name} cache rb_diff={rb_diff}");
 
     let (hits, misses, promos, pf_sent) = cortiq_engine::gpu::nemochonk_cache_stats();
     if std::env::var("CMF_NC_CACHE_SLOTS").is_ok() {
@@ -1286,6 +1344,6 @@ fn cuda_q4tp_cache_wmma_prefetch_spec_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
     eprintln!(
-        "[PASS] q4tp_cache_wmma_prefetch_spec_parity: tok_diff={tok_diff:.6} spec_diff={spec_max:.6} rb_diff={rb_diff:.6} cache=(hits={hits},misses={misses},promos={promos},pf_sent={pf_sent})"
+        "[PASS] {name} cache_spec_parity: tok_diff={tok_diff:.6} spec_diff={spec_max:.6} rb_diff={rb_diff:.6} cache=(hits={hits},misses={misses},promos={promos},pf_sent={pf_sent})"
     );
 }

@@ -1159,7 +1159,7 @@ impl ChatCompletionsRequest {
     }
 
     /// Effective enable_thinking: top-level field, else chat_template_kwargs, else OpenAI's
-    /// `reasoning_effort: "none"` (a client that asks for no reasoning that way gets none).
+    /// `reasoning_effort: "none"` or "off" (a client that asks for no reasoning that way gets none).
     pub(crate) fn thinking(&self) -> Option<bool> {
         self.enable_thinking
             .or_else(|| {
@@ -1168,7 +1168,10 @@ impl ChatCompletionsRequest {
                     .and_then(|k| k.get("enable_thinking"))
                     .and_then(|v| v.as_bool())
             })
-            .or_else(|| (self.reasoning_effort.as_ref().and_then(|v| v.as_str()) == Some("none")).then_some(false))
+            .or_else(|| {
+                let effort = self.reasoning_effort.as_ref().and_then(|v| v.as_str())?;
+                cortiq_engine::dsv41_encoding::effort_asks_for_no_reasoning(effort).then_some(false)
+            })
     }
 }
 
@@ -1383,17 +1386,17 @@ pub fn encode_dsv41_messages(
             );
         }
     }
+    let (mode, effort) = match reasoning_effort {
+        Some(effort) => ReasoningEffort::from_client(effort).map_err(|error| error.to_string())?,
+        None => (None, None),
+    };
     let thinking_mode = if enable_thinking == Some(true)
-        || (enable_thinking.is_none() && reasoning_effort.is_some())
+        || (enable_thinking.is_none() && reasoning_effort.is_some() && mode != Some(ThinkingMode::Chat))
     {
         ThinkingMode::Thinking
     } else {
         ThinkingMode::Chat
     };
-    let effort = reasoning_effort
-        .map(ReasoningEffort::from_json)
-        .transpose()
-        .map_err(|error| error.to_string())?;
     let encoded = dsv41_encoding::encode_messages(
         &messages,
         &EncodeOptions {
