@@ -3141,6 +3141,21 @@ fn host_media(media: Option<std::sync::Arc<crate::qwen4_vision::Media>>) -> Host
     HostMedia(HOST_MEDIA.with(|m| m.replace(media)))
 }
 
+/// Sync the active prompt's interleaved MRoPE table to a wgpu/Metal `Dev`.
+#[cfg(feature = "gpu")]
+fn sync_wgpu_mrope(dev: &mut crate::gpu_wgpu::qwen4::Dev) -> Result<(), String> {
+    HOST_MEDIA.with(|m| {
+        let borrow = m.borrow();
+        let table = borrow
+            .as_ref()
+            .filter(|_| std::env::var("CMF_QWEN_MROPE").as_deref() != Ok("0"));
+        dev.set_mrope(
+            table.map_or(0, |m| std::ptr::from_ref(m.as_ref()) as usize),
+            table.map(|m| (&m.mrope[..], m.sections)),
+        )
+    })
+}
+
 /// The tower's row of position `pos` when the host path runs a prompt with images and `pos` is an image pad.
 fn host_media_row(pos: usize, dst: &mut [f32]) {
     HOST_MEDIA.with(|m| {
@@ -6628,8 +6643,8 @@ pub fn media_lost(state: &State) -> bool {
 
 /// The card is about to run the vision tower beside this stack: open the CUDA path and free `need` bytes on the
 /// tower's card. Returns whether the tower's buffers should leave the card after it (the arena gave way to them,
-/// or the card has little room left beside them). Without CUDA the images run on the host path
-/// (false); a wgpu or Metal device path has no MRoPE table and refuses them.
+/// or the card has little room left beside them). On wgpu/Metal the tower runs on the device and its buffers leave
+/// afterward to preserve room for the model; without a GPU it runs on the host path (`false`).
 #[allow(clippy::too_many_arguments)]
 pub fn vision_room(
     globals: &Globals,
@@ -6643,8 +6658,11 @@ pub fn vision_room(
     #[cfg(feature = "cuda")]
     {
         if !cuda_open(globals, layers, cfg, state, inv_freq, pool) {
+            if !loop_on_cuda() && crate::gpu::enabled_here() && !state.device_off {
+                return Ok(true);
+            }
             if crate::gpu::enabled_here() && !state.device_off {
-                return Err("Qwen4 images run on the CUDA path or the CPU (CMF_GPU=0), not on this device path".into());
+                return Err("Qwen4 images run on the CUDA path, wgpu/Metal, or the CPU (CMF_GPU=0)".into());
             }
             return Ok(false);
         }
@@ -6665,10 +6683,7 @@ pub fn vision_room(
     #[cfg(not(feature = "cuda"))]
     {
         let _ = (globals, layers, cfg, inv_freq, pool, need);
-        if crate::gpu::enabled_here() && !state.device_off {
-            return Err("Qwen4 images run on the CUDA path or the CPU (CMF_GPU=0), not on this device path".into());
-        }
-        Ok(false)
+        Ok(crate::gpu::enabled_here() && !state.device_off)
     }
 }
 
@@ -6690,11 +6705,8 @@ pub fn forward_tokens(
     if cuda_forward(globals, layers, cfg, state, ids, pos0, inv_freq, pool, logits, want_logits) {
         return;
     }
-    // the images of the prompt: the host path takes them, a wgpu/Metal device path has no MRoPE table
+    // the images of the prompt: CUDA and wgpu/Metal sync their MRoPE tables before running layers
     let media = state.media.clone().filter(|m| m.covers(&state.token_history, ids, pos0));
-    if media.is_some() && crate::gpu::enabled_here() && !state.device_off {
-        state.media_lost = true;
-    }
     let _media = host_media(media);
     #[cfg(feature = "gpu")]
     if ids.len() > 1 && state.masked {
@@ -8070,6 +8082,10 @@ fn forward_tokens_card(
     // A chunk without logits still ends on a frame of its own then: the last layer's MoE
     // output into its rows, and its last R kept (`q4::encode_settle`).
     let settle = end_fill && !want_logits;
+    if let Err(e) = sync_wgpu_mrope(state.dev.as_mut().unwrap()) {
+        tracing::warn!("qwen4 wgpu MRoPE sync failed: {e}");
+        state.media_lost = true;
+    }
     let dev = state.dev.as_mut().unwrap();
     let arena = state.gpu_pool.as_mut().unwrap();
 
@@ -8182,6 +8198,7 @@ fn forward_tokens_card(
             let mut emb = vec![0.0f32; cfg.hidden];
             if (id as usize) < globals.embed.rows() {
                 globals.embed.row_f32(id as usize, &mut emb);
+                host_media_row(pos0 + t, &mut emb);
             }
             dev.seed(t, &emb, cfg.hc);
         }
@@ -9092,6 +9109,10 @@ fn forward_stream_device(
     let cs = q4::cold_stride(&g);
     let cap_bytes = (n * frames.len() * q4::TROWS * cs) as u64;
     {
+        if let Err(e) = sync_wgpu_mrope(state.dev.as_mut().unwrap()) {
+            tracing::warn!("qwen4 wgpu MRoPE sync failed: {e}");
+            state.media_lost = true;
+        }
         let dev = state.dev.as_mut().unwrap();
         if dev.o1.is_some() || !dev.stream_bank(&g, frames.len()) || !dev.route_cap_ensure(cap_bytes) {
             return false;
@@ -9116,6 +9137,7 @@ fn forward_stream_device(
                 let id = ids[a + t] as usize;
                 if id < globals.embed.rows() {
                     globals.embed.row_f32(id, &mut emb);
+                    host_media_row(pos0 + a + t, &mut emb);
                 }
                 dev.seed_bank(k, t, &emb, cfg.hc);
             }
@@ -10389,6 +10411,10 @@ impl MtpHead {
         let w = device_layer_w(&self.layer, ix)?;
         let (remap, shared_slot) = self.arena.as_ref()?.remap_snapshot(0);
         let hd = self.dev.as_mut()?;
+        if let Err(e) = sync_wgpu_mrope(hd) {
+            tracing::warn!("qwen4 mtp MRoPE sync failed: {e}");
+            return None;
+        }
         let hidden = cfg.hidden;
         let mut emb = vec![0.0f32; next.len().min(q4::TROWS) * hidden];
         let (mut done, mut from) = (0usize, 0usize);
@@ -10397,10 +10423,11 @@ impl MtpHead {
             let lead_here = if done == 0 { lead } else { 0 };
             let n = (next.len() - done).min(q4::TROWS);
             let main_rows = n - lead_here;
-            for (row, &id) in emb.chunks_exact_mut(hidden).zip(&next[done..done + n]) {
+            for (i, (row, &id)) in emb.chunks_exact_mut(hidden).zip(&next[done..done + n]).enumerate() {
                 row.fill(0.0);
                 if (id as usize) < globals.embed.rows() {
                     globals.embed.row_f32(id as usize, row);
+                    host_media_row(pos + done + i + 1, row);
                 }
             }
             let mut enc = q4::new_encoder("qwen4-mtp-fill")?;

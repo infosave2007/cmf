@@ -333,6 +333,7 @@ struct BkP { cr: u32, idim: u32, block: u32, rd: u32, eps: f32, _a: u32, _b: u32
 @group(0) @binding(2) var<storage, read>       bk_invf : array<f32>;
 @group(0) @binding(3) var<storage, read_write> bk_out  : array<f32>;
 @group(0) @binding(4) var<uniform>             bk_p    : BkP;
+@group(0) @binding(5) var<storage, read>       bk_mpos : array<i32>;
 var<workgroup> bk_k: array<f32, 256>;
 var<workgroup> bk_red: array<f32, 256>;
 @compute @workgroup_size(256)
@@ -361,7 +362,19 @@ fn q4_qsa_block_key(@builtin(local_invocation_index) lid: u32) {
     let hlf = bk_p.rd / 2u;
     let ob = bk_p.block * idim;
     if (d < hlf) {
-        let ang = f32(bk_p.block * bk_p.cr) * bk_invf[d];
+        let bpos = bk_p.block * bk_p.cr;
+        var pf = f32(bpos);
+        if (i32(bpos) < bk_mpos[0]) {
+            let msec = u32(bk_mpos[1]);
+            let sh = msec & 0xffu;
+            let sw = (msec >> 8u) & 0xffu;
+            let rem = d % 3u;
+            var ax = 0u;
+            if (rem == 1u && d < 3u * sh) { ax = 1u; }
+            else if (rem == 2u && d < 3u * sw) { ax = 2u; }
+            pf = f32(bk_mpos[2u + 3u * bpos + ax]);
+        }
+        let ang = pf * bk_invf[d];
         let x1 = bk_k[d];
         let x2 = bk_k[d + hlf];
         let ca = cos(ang);
@@ -1580,6 +1593,7 @@ struct TrqP { nh: u32, nkv: u32, hd: u32, rd: u32, flags: u32, eps: f32, qs: u32
 @group(0) @binding(6) var<storage, read>       rq2_invf : array<f32>;
 @group(0) @binding(7) var<storage, read>       rq2_tab  : array<vec4<u32>>;
 @group(0) @binding(8) var<uniform>             rq2_p    : TrqP;
+@group(0) @binding(9) var<storage, read>       rq2_mpos : array<i32>;
 var<workgroup> rq2_red: array<f32, 32>;
 var<workgroup> rq2_head: array<f32, 256>;
 @compute @workgroup_size(32)
@@ -1647,7 +1661,18 @@ fn q4t_rope(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id)
     var ri = lane;
     loop {
         if (ri >= hlf) { break; }
-        let angle = f32(pos) * rq2_invf[ri];
+        var pf = f32(pos);
+        if (i32(pos) < rq2_mpos[0]) {
+            let msec = u32(rq2_mpos[1]);
+            let sh = msec & 0xffu;
+            let sw = (msec >> 8u) & 0xffu;
+            let rem = ri % 3u;
+            var ax = 0u;
+            if (rem == 1u && ri < 3u * sh) { ax = 1u; }
+            else if (rem == 2u && ri < 3u * sw) { ax = 2u; }
+            pf = f32(rq2_mpos[2u + 3u * pos + ax]);
+        }
+        let angle = pf * rq2_invf[ri];
         let cc = cos(angle);
         let sfac = sin(angle);
         let x0 = rq2_head[ri];
@@ -8938,6 +8963,10 @@ pub(crate) struct Dev {
     looped: Option<LoopDev>,
     /// The DFlash 2 block drafter resident on the device, if loaded.
     pub(crate) dflash: Option<dflash::Flash>,
+    /// Fixed-capacity interleaved MRoPE table: `[n, sec_h | (sec_w << 8), t, h, w, ...]`.
+    mrope_buf: wgpu::Buffer,
+    mrope_cap: usize,
+    mrope_key: usize,
 }
 
 /// Indirect-argument slots per layer row (16 bytes each).
@@ -9702,6 +9731,13 @@ impl Dev {
         }
         let hyper = storage_buf(c, "qwen4-hyper", (TROWS * hh * 4) as u64);
         let inj_flags = storage_buf(c, "qwen4-inj-flags", 16);
+        let mrope_cap = std::env::var("CMF_MAX_SEQ")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(65536)
+            .max(65536);
+        let mrope_buf = storage_buf(c, "qwen4-mrope", ((2 + 3 * mrope_cap) * 4) as u64);
+        c.queue.write_buffer(&mrope_buf, 0, &[0u8; 8]);
         let mut layers = Vec::with_capacity(kinds.len());
         for &(is_gdn, has_ple) in kinds {
             let gdn = is_gdn.then(|| {
@@ -9799,7 +9835,43 @@ impl Dev {
             phys: Vec::new(),
             looped: None,
             dflash: None,
+            mrope_buf,
+            mrope_cap,
+            mrope_key: 0,
         })
+    }
+
+    /// Update the device's interleaved MRoPE table (`qwen4_vision::Media`).
+    /// `None` resets `mrope_buf[0] = 0` so kernels use plain positions.
+    pub(crate) fn set_mrope(&mut self, key: usize, table: Option<(&[[i64; 3]], [usize; 3])>) -> Result<(), String> {
+        let key = if table.is_some() { key.max(1) } else { 0 };
+        if key == self.mrope_key {
+            return Ok(());
+        }
+        let c = ctx().ok_or("qwen4 wgpu: no device")?;
+        match table {
+            None => {
+                c.queue.write_buffer(&self.mrope_buf, 0, &[0u8; 8]);
+                self.mrope_key = 0;
+                Ok(())
+            }
+            Some((pos, sections)) => {
+                if pos.len() > self.mrope_cap {
+                    return Err(format!("qwen4 wgpu: MRoPE prompt of {} positions exceeds capacity ({})", pos.len(), self.mrope_cap));
+                }
+                let mut flat: Vec<i32> = Vec::with_capacity(2 + 3 * pos.len());
+                flat.push(pos.len() as i32);
+                flat.push(((sections[1] & 0xff) | ((sections[2] & 0xff) << 8)) as i32);
+                for p in pos {
+                    for &v in p {
+                        flat.push(i32::try_from(v).map_err(|_| "qwen4 wgpu: an MRoPE position overflows i32".to_string())?);
+                    }
+                }
+                c.queue.write_buffer(&self.mrope_buf, 0, bytemuck::cast_slice(&flat));
+                self.mrope_key = key;
+                Ok(())
+            }
+        }
     }
 
     /// True if a DFlash 2 block drafter is attached to this device.
@@ -13795,7 +13867,7 @@ fn m4_qsa_fused_try(
     let tabb = store_slot(c, T_QTAB, uid, 0, bytemuck::cast_slice(&tab));
     if !metal4::all_registered(&[
         x, blk, &iqk, &qg, &kb, &vb, &iq, &qb, &gate, &scores, &pick, &cnt, &att, &zero,
-        &freq, &qnw, &knw, &iqnw, &iknw, &ixw, &tabb, &qd.k, &qd.v, &qd.rawk, &qd.ckeys,
+        &freq, &qnw, &knw, &iqnw, &iknw, &ixw, &tabb, &d.mrope_buf, &qd.k, &qd.v, &qd.rawk, &qd.ckeys,
     ]) {
         return false;
     }
@@ -13849,12 +13921,12 @@ fn m4_qsa_fused_try(
             });
         }
         metal4::encode_dense_jobs(mp, dev, sc, ce, &jobs)?;
-        metal4::encode_qsa_rope(mp, ce, &iqk, &zero, &iq, &zero, &iqnw, &iknw, &freq, &tabb, ih, 0, idim, ird, 2 | 8, g.eps, iqks, 0, iqs2, 0, nt)?;
-        metal4::encode_qsa_rope(mp, ce, &qg, &kb, &qb, &gate, &qnw, &knw, &freq, &tabb, nh, nkv, hd, rd, 1 | 2 | 4 | 8, g.eps, qgs, kvs, qbs, gts, nt)?;
+        metal4::encode_qsa_rope(mp, ce, &iqk, &zero, &iq, &zero, &iqnw, &iknw, &freq, &tabb, &d.mrope_buf, ih, 0, idim, ird, 2 | 8, g.eps, iqks, 0, iqs2, 0, nt)?;
+        metal4::encode_qsa_rope(mp, ce, &qg, &kb, &qb, &gate, &qnw, &knw, &freq, &tabb, &d.mrope_buf, nh, nkv, hd, rd, 1 | 2 | 4 | 8, g.eps, qgs, kvs, qbs, gts, nt)?;
         metal4::encode_qsa_kv_append(mp, ce, &kb, &vb, &qd.k, &qd.v, &tabb, nkv, hd, qd.cap, kvs, kvs, nt)?;
         metal4::encode_qsa_rawk(mp, ce, &iqk, &qd.rawk, &tabb, idim, ih * idim, iqks, nt)?;
         if nblocks > 0 {
-            metal4::encode_qsa_block_key(mp, ce, &qd.rawk, &iknw, &freq, &qd.ckeys, cr, idim, block0, nblocks, ird, g.eps)?;
+            metal4::encode_qsa_block_key(mp, ce, &qd.rawk, &iknw, &freq, &qd.ckeys, &d.mrope_buf, cr, idim, block0, nblocks, ird, g.eps)?;
         }
         if max_complete > 0 && !all_kept {
             metal4::encode_qsa_ix_scores(mp, ce, &iq, &qd.ckeys, &ixw, &scores, &tabb, ih, idim, iqs2, scs, max_complete, nt)?;
@@ -15485,7 +15557,7 @@ pub(crate) fn encode_layer(
                     )?;
                 }
                 ts_pass(&mut pass, 9);
-                if qsa_tw() {
+                if qsa_tw() || d.mrope_key != 0 {
                     let freq = const_buf(c, bytemuck::cast_slice(&inv_freq[..rd / 2]));
                     let qnw = const_buf(c, bytemuck::cast_slice(&q_norm[..hd]));
                     let knw = const_buf(c, bytemuck::cast_slice(&k_norm[..hd]));
@@ -15571,6 +15643,7 @@ pub(crate) fn encode_layer(
                                         0,
                                     ],
                                 ),
+                                d.mrope_buf.clone(),
                             ]
                         },
                         (ih as u32, nt as u32, 1),
@@ -15614,6 +15687,7 @@ pub(crate) fn encode_layer(
                                         0,
                                     ],
                                 ),
+                                d.mrope_buf.clone(),
                             ]
                         },
                         ((nh + nkv) as u32, nt as u32, 1),
@@ -15829,6 +15903,7 @@ pub(crate) fn encode_layer(
                                         freq.clone(),
                                         qd.ckeys.clone(),
                                         pb,
+                                        d.mrope_buf.clone(),
                                     ]
                                 },
                                 (1, 1, 1),
@@ -16216,6 +16291,7 @@ pub(crate) fn encode_layer(
                                         freq.clone(),
                                         qd.ckeys.clone(),
                                         pb,
+                                        d.mrope_buf.clone(),
                                     ]
                                 },
                                 (1, 1, 1),

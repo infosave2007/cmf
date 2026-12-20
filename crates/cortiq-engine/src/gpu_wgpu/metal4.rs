@@ -1460,6 +1460,7 @@ mod imp {
         knw: &wgpu::Buffer,
         invf: &wgpu::Buffer,
         tab: &wgpu::Buffer,
+        mpos: &wgpu::Buffer,
         nh: usize,
         nkv: usize,
         hd: usize,
@@ -1499,6 +1500,7 @@ mod imp {
         ce.set_buffer(6, Some(map.get(invf)?), 0);
         ce.set_buffer(7, Some(map.get(tab)?), 0);
         set_bytes_val(ce, 8, &a);
+        ce.set_buffer(9, Some(map.get(mpos)?), 0);
         ce.dispatch_thread_groups(MTLSize::new((nh + nkv) as u64, nt as u64, 1), MTLSize::new(32, 1, 1));
         Some(())
     }
@@ -1587,6 +1589,7 @@ mod imp {
         w: &wgpu::Buffer,
         invf: &wgpu::Buffer,
         ckeys: &wgpu::Buffer,
+        mpos: &wgpu::Buffer,
         cr: usize,
         idim: usize,
         block0: usize,
@@ -1613,6 +1616,7 @@ mod imp {
         ce.set_buffer(2, Some(map.get(invf)?), 0);
         ce.set_buffer(3, Some(map.get(ckeys)?), 0);
         set_bytes_val(ce, 4, &a);
+        ce.set_buffer(5, Some(map.get(mpos)?), 0);
         ce.dispatch_thread_groups(MTLSize::new(nblocks as u64, 1, 1), MTLSize::new(256, 1, 1));
         Some(())
     }
@@ -2491,6 +2495,7 @@ mod imp {
             let b_iknw = mk_f32(&iknw);
             let b_ixw = mk_f32(&ixw);
             let b_tab_d = mk_u32(&tab_d);
+            let b_mpos_zero = mk_u32(&[0u32; 8]);
 
             // Case 2: sparse (`pos0 = 23`, `keep = 4` non-contiguous blocks out of `>= 6`)
             let pos0_s = 23usize;
@@ -2532,11 +2537,11 @@ mod imp {
             );
             let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("m4-qsa-test") });
             let ok = submit(c, &mut enc, |mp, dev, sc, ce| {
-                encode_qsa_rope(mp, ce, &b_iqk, &b_zero, &b_iq, &b_zero, &b_iqnw, &b_iknw, &b_freq, &b_tab_d, ih, 0, idim, ird, 2 | 8, eps, iqks, 0, iqs, 0, nt)?;
-                encode_qsa_rope(mp, ce, &b_qg, &b_kb, &b_qb, &b_gate, &b_qnw, &b_knw, &b_freq, &b_tab_d, nh, nkv, hd, rd, 1 | 2 | 4 | 8, eps, qgs, kvs, qbs, gts, nt)?;
+                encode_qsa_rope(mp, ce, &b_iqk, &b_zero, &b_iq, &b_zero, &b_iqnw, &b_iknw, &b_freq, &b_tab_d, &b_mpos_zero, ih, 0, idim, ird, 2 | 8, eps, iqks, 0, iqs, 0, nt)?;
+                encode_qsa_rope(mp, ce, &b_qg, &b_kb, &b_qb, &b_gate, &b_qnw, &b_knw, &b_freq, &b_tab_d, &b_mpos_zero, nh, nkv, hd, rd, 1 | 2 | 4 | 8, eps, qgs, kvs, qbs, gts, nt)?;
                 encode_qsa_kv_append(mp, ce, &b_kb, &b_vb, &b_kc, &b_vc, &b_tab_d, nkv, hd, cap, kvs, kvs, nt)?;
                 encode_qsa_rawk(mp, ce, &b_iqk, &b_rawk, &b_tab_d, idim, ih * idim, iqks, nt)?;
-                encode_qsa_block_key(mp, ce, &b_rawk, &b_iknw, &b_freq, &b_ckeys, cr, idim, 0, nt / cr, ird, eps)?;
+                encode_qsa_block_key(mp, ce, &b_rawk, &b_iknw, &b_freq, &b_ckeys, &b_mpos_zero, cr, idim, 0, nt / cr, ird, eps)?;
                 encode_qsa_ix_scores(mp, ce, &b_iq, &b_ckeys, &b_ixw, &b_sc, &b_tab_d, ih, idim, iqs, 32, nt / cr, nt)?;
                 encode_qsa_topk(mp, ce, &b_sc, &b_pick, &b_cnt, &b_tab_d, 32, 16, 4, nt)?;
                 encode_qsa_flash_attend(mp, dev, sc, ce, &b_qb, &b_kc, &b_vc, &b_pick, &b_gate, &b_att_d, &b_tab_d, nt, nh, nkv, hd, cap, cr, nt / cr, true, qbs, 16, gts, ats)?;
@@ -2627,11 +2632,83 @@ mod imp {
                 }
             }
 
+            // Verify MRoPE parity for both m4_qsa_rope and m4_qsa_block_key
+            let m_nt = 16usize;
+            let m_sec = [11usize, 11, 10];
+            let m_pos = crate::sensenova::mrope_positions(m_nt, &[(2, 1, 2, 3)]);
+            let mut m_flat: Vec<i32> = Vec::with_capacity(2 + 3 * m_nt);
+            m_flat.push(m_nt as i32);
+            m_flat.push(((m_sec[1] & 0xff) | ((m_sec[2] & 0xff) << 8)) as i32);
+            for p in &m_pos {
+                for &v in p { m_flat.push(v as i32); }
+            }
+            let b_mpos = mk_u32(bytemuck::cast_slice(&m_flat));
+            let b_m_qb = mk_f32(&vec![0f32; m_nt * nh * hd]);
+            let b_m_kb = mk_f32(&kb[..m_nt * nkv * hd]);
+            let b_m_gt = mk_f32(&vec![0f32; m_nt * nh * hd]);
+            let b_m_ck = mk_f32(&vec![0f32; (m_nt / cr) * idim]);
+            let b_m_rawk = mk_f32(&rawk0);
+            let mut enc_m = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("m4-mrope-test") });
+            let ok_m = submit(c, &mut enc_m, |mp, _dev, _sc, ce| {
+                encode_qsa_rope(mp, ce, &b_qg, &b_m_kb, &b_m_qb, &b_m_gt, &b_qnw, &b_knw, &b_freq, &b_tab_d, &b_mpos, nh, nkv, hd, rd, 1 | 2 | 4 | 8, eps, qgs, kvs, qbs, gts, m_nt)?;
+                encode_qsa_block_key(mp, ce, &b_m_rawk, &b_iknw, &b_freq, &b_m_ck, &b_mpos, cr, idim, 0, m_nt / cr, ird, eps)
+            });
+            assert!(ok_m.is_some(), "m4_mrope encode failed");
+            let mut batch_m = take_deferred();
+            batch_m.push(enc_m.finish());
+            c.queue.submit(batch_m);
+            let m_qb_g = read_f32(&b_m_qb, m_nt * nh * hd);
+            let m_ck_g = read_f32(&b_m_ck, (m_nt / cr) * idim);
+            let mut max_mr = 0f32;
+            for t in 0..m_nt {
+                for h in 0..nh {
+                    let src = &qg[t * qgs as usize + h * 2 * hd..t * qgs as usize + h * 2 * hd + hd];
+                    let ss: f32 = src.iter().map(|x| x * x).sum();
+                    let inv = (ss / hd as f32 + eps).sqrt().recip();
+                    let mut v: Vec<f32> = src.iter().zip(&qnw).map(|(x, w)| x * inv * (1.0 + w)).collect();
+                    let half = rd / 2;
+                    for ri in 0..half {
+                        let ax = crate::sensenova::mrope_axis(ri, m_sec);
+                        let ang = m_pos[t][ax] as f32 * inv_freq[ri];
+                        let (s, cs) = ang.sin_cos();
+                        let (x0, x1) = (v[ri], v[ri + half]);
+                        v[ri] = x0 * cs - x1 * s;
+                        v[ri + half] = x0 * s + x1 * cs;
+                    }
+                    let got = &m_qb_g[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+                    for d in 0..hd { max_mr = max_mr.max((got[d] - v[d]).abs()); }
+                }
+            }
+            let mut max_mb = 0f32;
+            for blk in 0..(m_nt / cr) {
+                let mut v = vec![0f32; idim];
+                for t in 0..cr {
+                    for d in 0..idim { v[d] += rawk0[(blk * cr + t) * idim + d] / cr as f32; }
+                }
+                let ss: f32 = v.iter().map(|x| x * x).sum();
+                let inv = (ss / idim as f32 + eps).sqrt().recip();
+                for d in 0..idim { v[d] = v[d] * inv * (1.0 + iknw[d]); }
+                let half = ird / 2;
+                let bp = blk * cr;
+                for ri in 0..half {
+                    let ax = crate::sensenova::mrope_axis(ri, m_sec);
+                    let ang = m_pos[bp][ax] as f32 * inv_freq[ri];
+                    let (s, cs) = ang.sin_cos();
+                    let (x0, x1) = (v[ri], v[ri + half]);
+                    v[ri] = x0 * cs - x1 * s;
+                    v[ri + half] = x1 * cs + x0 * s;
+                }
+                let got = &m_ck_g[blk * idim..(blk + 1) * idim];
+                for d in 0..idim { max_mb = max_mb.max((got[d] - v[d]).abs()); }
+            }
+            assert!(max_mr < 1e-4 && max_mb < 1e-4, "m4_mrope parity rope={max_mr} bkey={max_mb}");
+
             // Cleanup
             for b in [
                 b_qg, b_kb, b_vb, b_iqk, b_iq, b_qb, b_gate, b_att_d, b_att_s,
                 b_kc, b_vc, b_kc_s, b_vc_s, b_rawk, b_ckeys, b_sc, b_pick, b_pick_s,
                 b_cnt, b_zero, b_freq, b_qnw, b_knw, b_iqnw, b_iknw, b_ixw, b_tab_d, b_tab_s,
+                b_mpos_zero, b_mpos, b_m_qb, b_m_kb, b_m_gt, b_m_ck, b_m_rawk,
             ] {
                 forget_buffer(&b);
             }

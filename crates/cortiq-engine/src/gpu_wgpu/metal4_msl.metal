@@ -1446,6 +1446,22 @@ struct M4QsaFlashArgs {
     uint pad[2];
 };
 
+// Interleaved MRoPE position helper matching `sensenova::mrope_axis` and CUDA:
+// `mpos[0]` = table length (0 disables), `mpos[1]` = sec_h | (sec_w << 8),
+// `mpos[2 + 3*pos + ax]` = (t, h, w) coordinates.
+inline float m4_mrope_pos(uint pos, uint ri, device const int* mpos) {
+    const int n = mpos[0];
+    if (int(pos) < n) {
+        const uint msec = uint(mpos[1]);
+        const uint sh = msec & 0xffu;
+        const uint sw = (msec >> 8u) & 0xffu;
+        const uint rem = ri % 3u;
+        const uint ax = (rem == 1u && ri < 3u * sh) ? 1u : ((rem == 2u && ri < 3u * sw) ? 2u : 0u);
+        return float(mpos[2u + 3u * pos + ax]);
+    }
+    return float(pos);
+}
+
 // 14. QSA RMSNorm + partial RoPE + optional gate split: grid (nh + nkv, nt, 1), tg (32, 1, 1).
 kernel void m4_qsa_rope(
     device const float*      qraw [[buffer(0)]],
@@ -1457,6 +1473,7 @@ kernel void m4_qsa_rope(
     device const float*      invf [[buffer(6)]],
     device const uint4*      tab  [[buffer(7)]],
     constant M4QsaRopeArgs&  p    [[buffer(8)]],
+    device const int*        mpos [[buffer(9)]],
     uint2 wid  [[threadgroup_position_in_grid]],
     uint  lane [[thread_index_in_threadgroup]])
 {
@@ -1503,7 +1520,7 @@ kernel void m4_qsa_rope(
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const uint hlf = p.rd / 2u;
     for (uint ri = lane; ri < hlf; ri += 32u) {
-        const float angle = float(pos) * invf[ri];
+        const float angle = m4_mrope_pos(pos, ri, mpos) * invf[ri];
         const float cc = cos(angle);
         const float sfac = sin(angle);
         const float x0 = rq_head[ri];
@@ -1572,6 +1589,7 @@ kernel void m4_qsa_block_key(
     device const float*     invf [[buffer(2)]],
     device float*           out  [[buffer(3)]],
     constant M4QsaBkeyArgs& p    [[buffer(4)]],
+    device const int*       mpos [[buffer(5)]],
     uint wid  [[threadgroup_position_in_grid]],
     uint lid  [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1601,7 +1619,7 @@ kernel void m4_qsa_block_key(
     const uint hlf = p.rd / 2u;
     const ulong ob = (ulong)block * idim;
     if (lid < hlf) {
-        const float ang = float(block * p.cr) * invf[lid];
+        const float ang = m4_mrope_pos(block * p.cr, lid, mpos) * invf[lid];
         const float x1 = bk_k[lid];
         const float x2 = bk_k[lid + hlf];
         const float ca = cos(ang);
