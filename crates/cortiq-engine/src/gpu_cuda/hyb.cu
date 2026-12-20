@@ -155,6 +155,9 @@ struct HyJob {
     int pad0;
     u64 ocf;   // 0, or the next launch's column field: a pair's products go out under it
 };
+// kind's bit 0x10000: the job's own columns in `pad0`, fewer than the launch's (an expert without its dead neurons)
+#define JOB_COLS(jb, cols) (((jb).kind & 0x10000) ? (jb).pad0 : (cols))
+
 
 // Ripple's value residual: lerp(e0, xn, blend) of every row into V's input
 // planes, in the form the host's `vres_lerp` and wgpu's kernel take.
@@ -1048,7 +1051,7 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                         : i8               ? make_float2(((const float*)jb.aux1)[rr], 0.0f)
                                            : ((const float2*)jb.aux1)[rr];
         }
-    const int gpr = cols >> 5;
+    const int gpr = JOB_COLS(jb, cols) >> 5;
     const int per = (gpr + KS - 1) / KS;
     const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
 #ifndef MMP_PF2
@@ -1650,7 +1653,7 @@ __device__ __forceinline__ void hy_i8_wmma_body(const HyJob* __restrict__ jobs, 
     const int rows = jb.rows, ntile = (rows + 15) >> 4, tile = bid - jb.blk0;
     if (tile >= ntile) return;
     const bool dual = (jb.kind & 0xFF) == 15;
-    const int gpr = cols >> 5;
+    const int gpr = JOB_COLS(jb, cols) >> 5;
     const int per = (gpr + KS - 1) / KS;
     const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
     const int qp = (lane >> 2) & 3, qm = (lane & 3) | ((lane >> 4) << 2);
@@ -1884,7 +1887,7 @@ __device__ __forceinline__ void hy_i8_wmma1_body(const HyJob* __restrict__ jobs,
     const int rows = jb.rows, ntile = (rows + 15) >> 4, tile = bid - jb.blk0;
     if (tile >= ntile) return;
     const bool dual = (jb.kind & 0xFF) == 15;
-    const int gpr = cols >> 5;
+    const int gpr = JOB_COLS(jb, cols) >> 5;
     const int per = (gpr + KS - 1) / KS;
     const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
     const int qp = (lane >> 2) & 3, qm = (lane & 3) | ((lane >> 4) << 2);

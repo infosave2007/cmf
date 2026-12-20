@@ -386,6 +386,7 @@ struct MoeD {
     shared0: Mat,
     shared1: Mat,
     tab_u: u32,
+    width_u: u32,
 }
 
 enum FfnD {
@@ -409,6 +410,8 @@ struct Bank {
     per: usize,
     slot: u64,
     experts: Vec<Vec<(usize, usize, u32, u32)>>, // [moe_li][e] = (w1_idx, w2_idx, k1, k2)
+    /// `[moe_li][e]`: an expert's neurons, fewer than the layer's where the file leaves the dead ones out.
+    width: Vec<Vec<u32>>,
     slot_of: Vec<Vec<u32>>,
     owner: Vec<Option<(u32, u32)>>,
     last: Vec<u64>,
@@ -425,13 +428,13 @@ impl Bank {
         (page & 0xFFFFF) | ((seg as u32) << 20) | ((k1 & 3) << 28) | ((k2 & 3) << 30)
     }
 
-    fn fill(&mut self, c: &Ctx, segs: &[wgpu::Buffer], model: &Arc<CmfModel>, jobs: &[(usize, usize, u32)], lat: usize, inter: usize) -> Res<()> {
+    fn fill(&mut self, c: &Ctx, segs: &[wgpu::Buffer], model: &Arc<CmfModel>, jobs: &[(usize, usize, u32)], lat: usize) -> Res<()> {
         let mut puts: Vec<(usize, u64, usize)> = Vec::with_capacity(jobs.len() * 2);
         for &(ml, e, s) in jobs {
             let (i1, i2, k1, _) = self.experts[ml][e];
             let seg = self.seg0 + s as usize / self.per;
             let base = (s as usize % self.per) as u64 * self.slot;
-            let off2 = mat_bytes(k1, inter, lat).next_multiple_of(16);
+            let off2 = mat_bytes(k1, self.width[ml][e] as usize, lat).next_multiple_of(16);
             puts.push((seg, base, i1));
             puts.push((seg, base + off2, i2));
         }
@@ -446,7 +449,6 @@ impl Bank {
         model: &Arc<CmfModel>,
         jobs: &[(usize, usize, u32)],
         lat: usize,
-        inter: usize,
         out_copies: &mut Vec<(u64, usize, u64, u64)>,
     ) -> bool {
         let mut plan: Vec<(u64, usize, u64, usize, u64)> = Vec::with_capacity(jobs.len() * 2);
@@ -455,7 +457,7 @@ impl Bank {
             let (i1, i2, k1, _) = self.experts[ml][e];
             let seg = self.seg0 + s as usize / self.per;
             let base = (s as usize % self.per) as u64 * self.slot;
-            let off2 = mat_bytes(k1, inter, lat).next_multiple_of(16);
+            let off2 = mat_bytes(k1, self.width[ml][e] as usize, lat).next_multiple_of(16);
             for (dst_off, idx) in [(base, i1), (base + off2, i2)] {
                 let len = model.tensors[idx].nbytes as u64;
                 let padded = len.next_multiple_of(16);
@@ -581,6 +583,7 @@ struct Places {
     pidx: u32,
     pwt: u32,
     tab_base: u32,
+    width_base: u32,
 }
 
 struct Dev {
@@ -878,6 +881,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
     };
 
     let mut dl = Vec::with_capacity(layers.len());
+    let mut bank_width: Vec<Vec<u32>> = Vec::new();
     let mut bank_experts: Vec<Vec<(usize, usize, u32, u32)>> = Vec::new();
     let mut max_exp_slot = PAGE;
     let mut moe_ord = 0usize;
@@ -975,11 +979,12 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
             },
             FfnBlock::Moe(m) => {
                 let mut exps = Vec::with_capacity(m.experts.len());
+                bank_width.push(m.experts.iter().map(|[w1, _]| w1.rows() as u32).collect());
                 for [w1, w2] in &m.experts {
                     let k1 = mat_kind(w1).unwrap();
                     let k2 = mat_kind(w2).unwrap();
-                    let need = (mat_bytes(k1, cfg.exp_hidden_dim, cfg.latent_dim).next_multiple_of(16)
-                        + mat_bytes(k2, cfg.latent_dim, cfg.exp_hidden_dim))
+                    let need = (mat_bytes(k1, w1.rows(), cfg.latent_dim).next_multiple_of(16)
+                        + mat_bytes(k2, cfg.latent_dim, w2.cols()))
                     .next_multiple_of(PAGE);
                     max_exp_slot = max_exp_slot.max(need);
                     exps.push((
@@ -1004,6 +1009,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
                     shared0: lay.qt(&m.shared[0])?,
                     shared1: lay.qt(&m.shared[1])?,
                     tab_u: 0,
+                    width_u: 0,
                 }))
             }
         };
@@ -1088,11 +1094,13 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         pidx: take_u(rows * cfg.top_k),
         pwt: take_u(rows * cfg.top_k),
         tab_base: take_u(moe_ord * cfg.num_experts),
+        width_base: take_u(moe_ord * cfg.num_experts),
     };
 
     for l in &mut dl {
         if let FfnD::Moe(m) = &mut l.ffn {
             m.tab_u = pl.tab_base + (m.moe_ord * cfg.num_experts) as u32;
+            m.width_u = pl.width_base + (m.moe_ord * cfg.num_experts) as u32;
         }
     }
 
@@ -1142,6 +1150,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
             per,
             slot: max_exp_slot,
             experts: bank_experts,
+            width: bank_width,
             slot_of: (0..moe_ord).map(|_| vec![FULL; cfg.num_experts]).collect(),
             owner: vec![None; n_slots],
             last: vec![0; n_slots],
@@ -1218,10 +1227,11 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
                     slot += 1;
                 }
             }
-            b.fill(c, &segs, model, &jobs, cfg.latent_dim, cfg.exp_hidden_dim)?;
+            b.fill(c, &segs, model, &jobs, cfg.latent_dim)?;
         }
         c.queue
             .write_buffer(&u, pl.tab_base as u64 * 4, bytemuck::cast_slice(&init_tab));
+        c.queue.write_buffer(&u, pl.width_base as u64 * 4, bytemuck::cast_slice(&b.width.concat()));
     }
 
     let bg0 = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1720,7 +1730,7 @@ fn forward_(
                     }
                     FfnD::Moe(m) => {
                         let moe_ord = m.moe_ord;
-                        let tab_u = m.tab_u;
+                        let (tab_u, width_u) = (m.tab_u, m.width_u);
                         let (m_down, m_up, m_sh0, m_sh1, m_bias, m_norm, m_gate) =
                             (m.down, m.up, m.shared0, m.shared1, m.bias, m.norm, m.gate);
                         jobs.push(mv_jobs(
@@ -1772,14 +1782,14 @@ fn forward_(
                             if !misses.is_empty() {
                                 let staged_ok = d.dma_stage.as_ref().is_some_and(|dma| {
                                     d.dma_copies.clear();
-                                    let ok = bank.stage_dma(dma, &g.model, &misses, lat_dim, exp_dim, &mut d.dma_copies);
+                                    let ok = bank.stage_dma(dma, &g.model, &misses, lat_dim, &mut d.dma_copies);
                                     if !ok {
                                         d.dma_copies.clear();
                                     }
                                     ok
                                 });
                                 if !staged_ok {
-                                    bank.fill(c, &d.segs, &g.model, &misses, lat_dim, exp_dim)?;
+                                    bank.fill(c, &d.segs, &g.model, &misses, lat_dim)?;
                                 }
                                 for &(_, e, s) in &misses {
                                     let (_, _, k1, k2) = bank.experts[moe_ord][e];
@@ -1797,7 +1807,7 @@ fn forward_(
                             K::MoeExp,
                             &[
                                 [d.pl.lat, d.pl.y1, d.pl.pidx, tab_u],
-                                [0, n as u32, cs_b, 0],
+                                [0, n as u32, cs_b, width_u],
                             ],
                             [exp_dim.div_ceil(8), n * cfg.top_k, 1],
                         ));
@@ -1805,7 +1815,7 @@ fn forward_(
                             K::MoeExp,
                             &[
                                 [d.pl.y1, d.pl.y2, d.pl.pidx, tab_u],
-                                [1, n as u32, 0, 0],
+                                [1, n as u32, 0, width_u],
                             ],
                             [lat_dim.div_ceil(8), n * cfg.top_k, 1],
                         ));

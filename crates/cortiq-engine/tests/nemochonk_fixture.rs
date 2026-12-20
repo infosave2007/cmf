@@ -101,6 +101,15 @@ struct SynthGeom {
     use_q4tp_experts: bool,
     use_q2tp_experts: bool,
     quantize_q8: bool,
+    /// Experts of four widths, as a file without the dead neurons has them (`NARROW_EXPERTS`).
+    narrow: bool,
+}
+
+impl SynthGeom {
+    fn expert_width(&self, e: usize) -> usize {
+        let part = if self.narrow { [16, 13, 7, 3][e % 4] } else { 16 };
+        (self.exp_hidden_dim * part / 16).next_multiple_of(32)
+    }
 }
 
 fn encode_q4tp_synth(vals: &[f32], rows: usize, cols: usize) -> Vec<u8> {
@@ -203,7 +212,9 @@ fn build_synthetic_cmf(
                     cols: usize,
                     vals: Vec<f32>,
                     is_expert: bool| {
-        if is_expert && g.use_q2tp_experts && cols % 32 == 0 {
+        // both: q2tp first matrices, q4tp second ones, as a `q2tp-v2` file has them
+        let q2 = g.use_q2tp_experts && (!g.use_q4tp_experts || name.ends_with(".w1.weight"));
+        if is_expert && q2 && cols % 32 == 0 {
             let packed = encode_q2tp_synth(&vals, rows, cols);
             let mut deq = vec![0.0f32; rows * cols];
             cortiq_core::quant::dequant_q2tp(&packed, rows, cols, &mut deq);
@@ -338,8 +349,9 @@ fn build_synthetic_cmf(
             push_mat(&mut w, &mut raw, &format!("{mp}shared_experts.w1.weight"), g.exp_hidden_dim, g.dim, rng.vec(g.exp_hidden_dim * g.dim, s), false);
             push_mat(&mut w, &mut raw, &format!("{mp}shared_experts.w2.weight"), g.dim, g.exp_hidden_dim, rng.vec(g.dim * g.exp_hidden_dim, s), false);
             for e in 0..g.num_experts {
-                push_mat(&mut w, &mut raw, &format!("{mp}experts.{e}.w1.weight"), g.exp_hidden_dim, g.latent_dim, rng.vec(g.exp_hidden_dim * g.latent_dim, s), true);
-                push_mat(&mut w, &mut raw, &format!("{mp}experts.{e}.w2.weight"), g.latent_dim, g.exp_hidden_dim, rng.vec(g.latent_dim * g.exp_hidden_dim, s), true);
+                let width = g.expert_width(e);
+                push_mat(&mut w, &mut raw, &format!("{mp}experts.{e}.w1.weight"), width, g.latent_dim, rng.vec(width * g.latent_dim, s), true);
+                push_mat(&mut w, &mut raw, &format!("{mp}experts.{e}.w2.weight"), g.latent_dim, width, rng.vec(g.latent_dim * width, s), true);
             }
         }
     }
@@ -787,6 +799,7 @@ fn nemochonk_f32_flash_and_nano_reference_parity() {
             use_q4tp_experts: false,
             use_q2tp_experts: false,
             quantize_q8: false,
+            narrow: false,
         },
         &tokens,
         2e-4,
@@ -823,6 +836,7 @@ fn nemochonk_f32_flash_and_nano_reference_parity() {
             use_q4tp_experts: false,
             use_q2tp_experts: false,
             quantize_q8: true,
+            narrow: true,
         },
         &tokens,
         0.05,
@@ -872,6 +886,7 @@ fn card_geom(router_bias_space: &'static str, decay_lb: Option<f32>) -> SynthGeo
         use_q4tp_experts: false,
         use_q2tp_experts: false,
         quantize_q8: true,
+        narrow: false,
     }
 }
 
@@ -905,15 +920,20 @@ fn gpu_matches_cpu_q8_2f() {
     use cortiq_engine::nemochonk::State;
     let Some(_turn) = card() else { return };
     let tokens: Vec<u32> = (0..22u32).map(|i| 16 + (i * 7) % 240).collect(); // > 16 triggers big prefill path too
-    for (name, bias_space, decay_lb) in [
-        ("cuda_q8_logit_lb", "logit", Some(-20.0)),
-        ("cuda_q8_score_nolb", "score", None),
+    for (name, bias_space, decay_lb, narrow) in [
+        ("cuda_q8_logit_lb", "logit", Some(-20.0), false),
+        ("cuda_q8_score_nolb", "score", None, false),
+        ("cuda_q8_narrow", "logit", Some(-20.0), true),
     ] {
         let dir_path = std::env::temp_dir().join(format!("cmf_nc_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir_path);
         std::fs::create_dir_all(&dir_path).unwrap();
         let cmf_path = dir_path.join("model.cmf");
-        let geom = card_geom(bias_space, decay_lb);
+        let mut geom = card_geom(bias_space, decay_lb);
+        geom.narrow = narrow;
+        if narrow {
+            geom.exp_hidden_dim = 256;
+        }
         let (model, _) = build_synthetic_cmf(&cmf_path, &geom);
         let (g, layers, cfg, _) = load(&model, model.arch()).unwrap();
 
@@ -1200,33 +1220,50 @@ fn an_answer_ends_at_the_window() {
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_q4tp_cache_wmma_prefetch_spec_parity() {
-    cache_spec_parity("q4tp", false, (32, 64));
+    cache_spec_parity("q4tp", (true, false), (32, 64), false);
 }
 
 /// The same with experts wide enough for the host's whole-block kernels (inputs of a multiple of 256).
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_wide_q4tp_cache_spec_parity() {
-    cache_spec_parity("wide q4tp", false, (256, 512));
+    cache_spec_parity("wide q4tp", (true, false), (256, 512), false);
 }
 
 /// The same with two-bit experts, which the host computes by integer rows.
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_q2tp_cache_spec_parity() {
-    cache_spec_parity("q2tp", true, (256, 512));
+    cache_spec_parity("q2tp", (false, true), (256, 512), false);
+}
+
+/// Experts of different widths: each job with its own rows and columns, slots of several sizes.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_narrow_experts_cache_spec_parity() {
+    cache_spec_parity("narrow q4tp", (true, false), (256, 512), true);
+    cache_spec_parity("narrow q2tp", (false, true), (256, 512), true);
+    cache_spec_parity("narrow q2tp-v2", (true, true), (256, 512), true);
+}
+
+/// A `q2tp-v2` file's experts: the first matrix q2tp, the second q4tp.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_mixed_experts_cache_spec_parity() {
+    cache_spec_parity("q2tp-v2", (true, true), (256, 512), false);
 }
 
 #[cfg(feature = "cuda")]
-fn cache_spec_parity(name: &str, q2: bool, (latent_dim, exp_hidden_dim): (usize, usize)) {
+fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden_dim): (usize, usize), narrow: bool) {
     use cortiq_engine::nemochonk::State;
     let Some(_turn) = card() else { return };
     let dir = std::env::temp_dir().join(format!("cmf_nc_{}_{}", name.replace(' ', "_"), std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut geom = card_geom("logit", Some(-20.0));
-    (geom.use_q4tp_experts, geom.use_q2tp_experts) = (!q2, q2);
+    (geom.use_q4tp_experts, geom.use_q2tp_experts) = (q4, q2);
     (geom.latent_dim, geom.exp_hidden_dim) = (latent_dim, exp_hidden_dim);
     geom.use_mxfp4_experts = false;
+    geom.narrow = narrow;
     geom.num_experts = 8;
     geom.top_k = 2;
     let (model, _) = build_synthetic_cmf(&dir.join("model.cmf"), &geom);

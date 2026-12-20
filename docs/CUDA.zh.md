@@ -935,6 +935,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NC_PREFETCH=0\|1` | NemoChonk 零样本前瞻专家预取（默认关闭：复制会拖慢显卡；开启时使用 `CMF_NC_PREFETCH_M=16`，`CMF_NC_PREFETCH_MIN_LAYER=16`） |
 | `CMF_NC_CACHE_AGE=N` | NemoChonk 的专家缓存每个槽位每 N 次选取就把使用计数减半：N 越小，越快适应话题变化，搬运的专家也越多（默认 160） |
 | `CMF_NC_PIN=P` | 每层缓存中使用最多的 P % 专家始终留在显卡上，加载后其文件页归还系统，使页缓存保存由主机计算的专家（需要路由配置文件；默认 0：关闭） |
+| `CMF_NC_FULL_EXPERTS=1` | `cortiq convert` 保留 NemoChonk 的失效神经元。默认写入专家时去掉 `w2` 中整列为零的神经元，Flash 文件因此小 15 %，回答不变；这样的文件需要本版本或更新的版本才能打开 |
 | `CMF_HOST_AVX512=0` | 主机上的专家行不使用 AVX-512，改用原来的 AVX2 和 FMA（默认：处理器支持时使用 AVX-512） |
 | `CMF_NC_PDL=1` | NemoChonk 的内核在前一个内核结束之前启动，并在显卡上等待（programmatic dependent launch，计算能力 9.0 及以上；尚未测量，默认关闭） |
 | `CMF_NC_PROFILE=<路径>`、`CMF_NC_PROFILE_SAVE=<路径>` | 加载/保存 NemoChonk 路由画像以预热显存缓存槽位（自动加载 `<model>.nc_profile`；`0` 关闭） |

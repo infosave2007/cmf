@@ -9166,15 +9166,25 @@ pub(crate) struct HostRows<'a> {
 /// take it. False, nothing written: int8 rows off, or a codec or shape
 /// outside them.
 pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], cols: usize, pool: Option<&Pool>, exact: bool) -> bool {
-    if cols % GROUP_SIZE != 0 || xs.iter().any(|x| x.len() < cols) {
+    if xs.iter().any(|x| x.len() < cols) {
+        return false;
+    }
+    let xs: Vec<&[f32]> = xs.iter().map(|x| &x[..cols]).collect();
+    tiledp_rows_host_own(sets, &xs, pool, exact)
+}
+
+/// [`tiledp_rows_host_many`] where a payload has as many columns as its input has values: NemoChonk's experts
+/// without their dead neurons are of different widths.
+pub(crate) fn tiledp_rows_host_own(sets: &mut [HostRows<'_>], xs: &[&[f32]], pool: Option<&Pool>, exact: bool) -> bool {
+    if xs.iter().any(|x| x.len() % GROUP_SIZE != 0) || sets.iter().any(|s| s.x >= xs.len()) {
         return false;
     }
     if exact {
-        let gpr = cols / GROUP_SIZE;
         let mut views = Vec::with_capacity(sets.len());
         for s in sets.iter() {
+            let cols = xs[s.x].len();
             let (_, codes, stride) = cortiq_core::quant::q4tp_sections(s.rows, cols);
-            if s.dtype != TensorDtype::Q4TiledP || s.out.len() < s.rows || s.x >= xs.len() || s.bytes.len() < codes + s.rows * stride {
+            if s.dtype != TensorDtype::Q4TiledP || s.out.len() < s.rows || s.bytes.len() < codes + s.rows * stride {
                 return false;
             }
             views.push(Q4tpView::new(s.bytes, s.rows, cols));
@@ -9186,29 +9196,31 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
         let xi: Vec<usize> = sets.iter().map(|s| s.x).collect();
         let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
         #[cfg(target_arch = "x86_64")]
-        let level = q4tp_host_level(cols);
-        #[cfg(target_arch = "x86_64")]
-        let packed = q4tp_host_groups_enabled(cols)
-            .then(|| xs.iter().map(|x| q4tp_float_groups_input(&x[..cols], level == 1)).collect::<Vec<_>>());
+        let packed: Vec<Option<Vec<f32>>> = xs
+            .iter()
+            .map(|x| q4tp_host_groups_enabled(x.len()).then(|| q4tp_float_groups_input(x, q4tp_host_level(x.len()) == 1)))
+            .collect();
         let (views, first, xi, outs) = (&views, &first, &xi, &outs);
         let run = move |start: usize, end: usize| {
             let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
             while i + 1 < first.len() && first[i] < end {
                 let (a, b) = (start.max(first[i]) - first[i], end.min(first[i + 1]) - first[i]);
-                let (v, x, out) = (&views[i], &xs[xi[i]][..cols], outs[i]);
+                let (v, x, out) = (&views[i], xs[xi[i]], outs[i]);
                 #[cfg(target_arch = "x86_64")]
-                if let Some(inputs) = &packed {
+                if let Some(input) = &packed[xi[i]] {
                     // SAFETY: input packing checked AVX2 and whole blocks;
                     // this worker owns just the validated rows a..b.
-                    let rows = first[i + 1] - first[i];
+                    let (rows, cols) = (first[i + 1] - first[i], x.len());
+                    let level = q4tp_host_level(cols);
                     if level > 0 {
-                        unsafe { q4tp_host_float_rows(level, v, a, b, &[&inputs[xi[i]][..]], cols, rows, out) };
+                        unsafe { q4tp_host_float_rows(level, v, a, b, &[&input[..]], cols, rows, out) };
                     } else {
-                        unsafe { q4tp_host_float_groups(v, a, b, &inputs[xi[i]], cols, rows, out) };
+                        unsafe { q4tp_host_float_groups(v, a, b, input, cols, rows, out) };
                     }
                     i += 1;
                     continue;
                 }
+                let gpr = x.len() / GROUP_SIZE;
                 with_krow(gpr, |sc| {
                     for r in a..b {
                         v.scales_into(r, gpr, sc);
@@ -9225,12 +9237,12 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
     if !a8w8_enabled() {
         return false;
     }
-    let gpr = cols / GROUP_SIZE;
     let mut views = Vec::with_capacity(sets.len());
     for s in sets.iter() {
-        if s.out.len() < s.rows || s.x >= xs.len() {
+        if s.out.len() < s.rows {
             return false;
         }
+        let cols = xs[s.x].len();
         let (q2, (_, codes, stride)) = match s.dtype {
             TensorDtype::Q4TiledP => (false, cortiq_core::quant::q4tp_sections(s.rows, cols)),
             TensorDtype::Q2TiledP => (true, cortiq_core::quant::q2tp_sections(s.rows, cols)),
@@ -9241,8 +9253,8 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
         }
         views.push((if q2 { Q4tpView::new_q2(s.bytes, s.rows, cols) } else { Q4tpView::new(s.bytes, s.rows, cols) }, q2));
     }
-    let acts: Vec<SplitAct> = xs.iter().map(|x| split_act(&x[..cols])).collect();
-    let q2acts: Vec<Option<Q2Act<'_>>> = acts.iter().enumerate().map(|(i, a)| sets.iter().any(|s| s.x == i && s.dtype == TensorDtype::Q2TiledP).then(|| Q2Act::new(&a.xq, gpr))).collect();
+    let acts: Vec<SplitAct> = xs.iter().map(|x| split_act(x)).collect();
+    let q2acts: Vec<Option<Q2Act<'_>>> = acts.iter().enumerate().map(|(i, a)| sets.iter().any(|s| s.x == i && s.dtype == TensorDtype::Q2TiledP).then(|| Q2Act::new(&a.xq, xs[i].len() / GROUP_SIZE))).collect();
     let mut first = vec![0usize; sets.len() + 1];
     for (i, s) in sets.iter().enumerate() {
         first[i + 1] = first[i] + s.rows;
@@ -9258,6 +9270,7 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
         while i + 1 < first.len() && first[i] < end {
             let (a, b) = (start.max(first[i]) - first[i], end.min(first[i + 1]) - first[i]);
             let ((v, q2), act, out) = (&views[i], &acts[xi[i]], outs[i]);
+            let gpr = xs[xi[i]].len() / GROUP_SIZE;
             i += 1;
             if a >= b {
                 continue;
@@ -9342,31 +9355,52 @@ pub(crate) fn tiledp_matmat_host_many_then(
     exact: bool,
     then: Option<&(dyn Fn(&mut [f32]) + Sync)>,
 ) -> bool {
-    if cols % GROUP_SIZE != 0 || xs.iter().any(|x| x.len() < cols) {
+    if xs.iter().any(|x| x.len() < cols) {
         return false;
+    }
+    let xs: Vec<&[f32]> = xs.iter().map(|x| &x[..cols]).collect();
+    tiledp_matmat_host_own_then(sets, &xs, pool, exact, then)
+}
+
+/// [`tiledp_matmat_host_many_then`] where a payload has as many columns as its inputs have values, the same for all
+/// of a payload's own.
+pub(crate) fn tiledp_matmat_host_own_then(
+    sets: &mut [HostBatch<'_>],
+    xs: &[&[f32]],
+    pool: Option<&Pool>,
+    exact: bool,
+    then: Option<&(dyn Fn(&mut [f32]) + Sync)>,
+) -> bool {
+    let mut widths = Vec::with_capacity(sets.len());
+    for s in sets.iter() {
+        let Some(x) = s.x_offs.first().and_then(|&xi| xs.get(xi)) else { return false };
+        let fits = |&xi: &usize| xs.get(xi).is_some_and(|y| y.len() == x.len());
+        if x.len() % GROUP_SIZE != 0 || !s.x_offs.iter().all(fits) || s.out.len() < s.x_offs.len() * s.rows {
+            return false;
+        }
+        widths.push(x.len());
     }
     if sets.is_empty() {
         return true;
     }
     if !exact {
         if !a8w8_enabled()
-            || sets.iter().any(|s| {
-                s.dtype != TensorDtype::Q2TiledP || s.x_offs.is_empty() || s.x_offs.iter().any(|&xi| xi >= xs.len()) || s.out.len() < s.x_offs.len() * s.rows
-            })
+            || sets.iter().any(|s| s.dtype != TensorDtype::Q2TiledP)
+            || xs.iter().any(|x| x.len() % GROUP_SIZE != 0)
         {
             return false;
         }
-        let gpr = cols / GROUP_SIZE;
+        let widest = widths.iter().max().map_or(0, |w| w / GROUP_SIZE);
         let mut views = Vec::with_capacity(sets.len());
-        for s in sets.iter() {
+        for (s, &cols) in sets.iter().zip(&widths) {
             let (_, codes, stride) = cortiq_core::quant::q2tp_sections(s.rows, cols);
             if s.bytes.len() < codes + s.rows * stride {
                 return false;
             }
             views.push(Q4tpView::new_q2(s.bytes, s.rows, cols));
         }
-        let acts: Vec<SplitAct> = split_columns(&|i| &xs[i][..cols], xs.len(), pool);
-        let q2s: Vec<Q2Act<'_>> = acts.iter().map(|a| Q2Act::new(&a.xq, gpr)).collect();
+        let acts: Vec<SplitAct> = split_columns(&|i| xs[i], xs.len(), pool);
+        let q2s: Vec<Q2Act<'_>> = acts.iter().zip(xs).map(|(a, x)| Q2Act::new(&a.xq, x.len() / GROUP_SIZE)).collect();
         let mut first = vec![0usize; sets.len() + 1];
         for (i, s) in sets.iter().enumerate() {
             first[i + 1] = first[i] + s.rows;
@@ -9374,13 +9408,14 @@ pub(crate) fn tiledp_matmat_host_many_then(
         let x_offs: Vec<&[usize]> = sets.iter().map(|s| s.x_offs).collect();
         let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
         let run = |start: usize, end: usize| {
-            with_krow(gpr, |sc| {
+            with_krow(widest, |sc| {
                 let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
                 while i + 1 < first.len() && first[i] < end {
                     let (a, b) = (start.max(first[i]) - first[i], end.min(first[i + 1]) - first[i]);
                     let rows = first[i + 1] - first[i];
                     let (v, xis, out) = (&views[i], x_offs[i], outs[i]);
-                    let bx = xis.len();
+                    let (bx, gpr) = (xis.len(), widths[i] / GROUP_SIZE);
+                    let sc = &mut sc[..gpr];
                     for r in a..b {
                         v.scales_into(r, gpr, sc);
                         let put = |bi: usize, raw_acc: f32| {
@@ -9427,25 +9462,23 @@ pub(crate) fn tiledp_matmat_host_many_then(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if !q4tp_host_groups_enabled(cols) {
+        if !widths.iter().all(|&cols| q4tp_host_groups_enabled(cols)) {
             return false;
         }
         let mut views = Vec::with_capacity(sets.len());
-        for s in sets.iter() {
-            if s.x_offs.is_empty() || s.x_offs.iter().any(|&xi| xi >= xs.len()) || s.out.len() < s.x_offs.len() * s.rows {
-                return false;
-            }
+        for (s, &cols) in sets.iter().zip(&widths) {
             let (_, codes, stride) = cortiq_core::quant::q4tp_sections(s.rows, cols);
             if s.dtype != TensorDtype::Q4TiledP || s.bytes.len() < codes + s.rows * stride {
                 return false;
             }
             views.push(Q4tpView::new(s.bytes, s.rows, cols));
         }
-        if sets.is_empty() {
-            return true;
-        }
-        let level = q4tp_host_level(cols);
-        let packed: Vec<Vec<f32>> = xs.iter().map(|x| q4tp_float_groups_input(&x[..cols], level == 1)).collect();
+        // whether the kernels take whole blocks of eight groups is the same for every such width
+        let level = q4tp_host_level(widths[0]);
+        let packed: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| if q4tp_host_groups_enabled(x.len()) { q4tp_float_groups_input(x, level == 1) } else { Vec::new() })
+            .collect();
         let mut first = vec![0usize; sets.len() + 1];
         for (i, s) in sets.iter().enumerate() {
             first[i + 1] = first[i] + s.rows;
@@ -9460,7 +9493,7 @@ pub(crate) fn tiledp_matmat_host_many_then(
             while i + 1 < first.len() && first[i] < end {
                 let (a, b) = (start.max(first[i]) - first[i], end.min(first[i + 1]) - first[i]);
                 let rows = first[i + 1] - first[i];
-                let (v, xps, out) = (&views[i], &inputs[i], outs[i]);
+                let (v, xps, out, cols) = (&views[i], &inputs[i], outs[i], widths[i]);
                 // SAFETY: validated full group blocks, payloads and outputs;
                 // each worker owns a..b for every token in this expert.
                 unsafe {

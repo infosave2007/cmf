@@ -256,6 +256,32 @@ fn slots_by_use(rows: &[&[u64]], slots: usize) -> Vec<f64> {
     share
 }
 
+/// Slots for experts of different widths, by card and layer: the experts in the order of their use (`used`), each with
+/// a slot of its own size (`need`) on the card that holds the least of its layer, until nothing fits; `most` slots a
+/// layer.
+fn slots_by_size(need: &[Vec<usize>], used: Option<&[Vec<u64>]>, room: &[usize], most: usize) -> Vec<Vec<Vec<usize>>> {
+    let count = |l: usize, e: usize| used.and_then(|u| u.get(l)?.get(e)).copied().unwrap_or(0);
+    let mut order: Vec<(std::cmp::Reverse<u64>, usize, usize)> =
+        need.iter().enumerate().flat_map(|(l, n)| (0..n.len()).map(move |e| (std::cmp::Reverse(count(l, e)), e, l))).collect();
+    order.sort_unstable();
+    let mut out = vec![vec![Vec::new(); need.len()]; room.len()];
+    let mut left = room.to_vec();
+    let mut held = vec![vec![0usize; need.len()]; room.len()];
+    for (_, e, l) in order {
+        let b = need[l][e];
+        if out.iter().map(|c| c[l].len()).sum::<usize>() >= most {
+            continue;
+        }
+        let share = |k: usize| held[k][l] as f64 / room[k].max(1) as f64;
+        if let Some(k) = (0..room.len()).filter(|&k| left[k] >= b).min_by(|&a, &b| share(a).total_cmp(&share(b))) {
+            left[k] -= b;
+            held[k][l] += b;
+            out[k][l].push(b);
+        }
+    }
+    out
+}
+
 fn load_nc_profile(path: &std::path::Path, n_layers: usize, n_experts: usize) -> Option<Vec<Vec<u64>>> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut counts = vec![vec![0u64; n_experts]; n_layers];
@@ -383,9 +409,9 @@ fn eval_host_split(
     h_e: &mut Vec<f32>,
     y_e: &mut Vec<f32>,
 ) -> bool {
-    use crate::qtensor::{HostBatch, float_activations_scope, tiledp_matmat_host_many_then};
+    use crate::qtensor::{HostBatch, float_activations_scope, tiledp_matmat_host_own_then};
     let lat_dim = cfg.latent_dim;
-    let inter = m_cpu.experts[active[0].0][0].rows();
+    let width = |e: usize| m_cpu.experts[e][0].rows();
     use cortiq_core::TensorDtype::{Q2TiledP, Q4TiledP};
     let Some(dt @ (Q4TiledP | Q2TiledP)) = m_cpu.experts[active[0].0][0].model_dtype() else { return false };
     let q4 = dt == Q4TiledP;
@@ -397,32 +423,40 @@ fn eval_host_split(
         w.model_idx().filter(|_| w.model_dtype() == Some(dt)).map(|idx| model.entry_bytes(&model.tensors[idx]))
     };
     let rows: usize = active.iter().map(|a| a.2).sum();
-    h_e.resize(rows * inter, 0.0);
+    let hidden: usize = active.iter().map(|&(e, _, b)| b * width(e)).sum();
+    h_e.resize(hidden, 0.0);
     y_e.resize(rows * lat_dim, 0.0);
     let toks: Vec<Vec<usize>> = active.iter().map(|&(e, _, _)| by_exp[e].iter().map(|&(t, _)| t).collect()).collect();
     let at: Vec<Vec<usize>> = active.iter().map(|&(_, first, b)| (first..first + b).collect()).collect();
     let relu2 = |row: &mut [f32]| row.iter_mut().for_each(|v| *v = clamped_relu2(*v, cfg.clamp_scale));
-    let one = |i: usize, xs: &[&[f32]], offs: &[Vec<usize>], cols: usize, n_out: usize, out: &mut [f32]| {
+    let one = |i: usize, xs: &[&[f32]], offs: &[Vec<usize>], out: &mut [f32]| {
         let mut sets = Vec::with_capacity(active.len());
         let mut rest = out;
         for (&(e, _, b), x_offs) in active.iter().zip(offs) {
             let Some(bytes) = bytes(e, i) else { return false };
+            let n_out = if i == 0 { width(e) } else { lat_dim };
             let (out, tail) = rest.split_at_mut(b * n_out);
             rest = tail;
             sets.push(HostBatch { dtype: dt, bytes, rows: n_out, x_offs, out });
         }
         let then: Option<&(dyn Fn(&mut [f32]) + Sync)> = if i == 0 { Some(&relu2) } else { None };
         if !q4 {
-            return tiledp_matmat_host_many_then(&mut sets, xs, cols, Some(pool), false, then);
+            return tiledp_matmat_host_own_then(&mut sets, xs, Some(pool), false, then);
         }
-        float_activations_scope(|| tiledp_matmat_host_many_then(&mut sets, xs, cols, Some(pool), true, then))
+        float_activations_scope(|| tiledp_matmat_host_own_then(&mut sets, xs, Some(pool), true, then))
     };
     let xs: Vec<&[f32]> = lat.chunks_exact(lat_dim).collect();
-    if !one(0, &xs, &toks, lat_dim, inter, &mut h_e[..rows * inter]) {
+    if !one(0, &xs, &toks, &mut h_e[..hidden]) {
         return false;
     }
-    let xs: Vec<&[f32]> = h_e[..rows * inter].chunks_exact(inter).collect();
-    one(1, &xs, &at, inter, lat_dim, &mut y_e[..rows * lat_dim])
+    let mut xs: Vec<&[f32]> = Vec::with_capacity(rows);
+    let mut rest = &h_e[..hidden];
+    for &(e, _, b) in active {
+        let (own, tail) = rest.split_at(b * width(e));
+        xs.extend(own.chunks_exact(width(e)));
+        rest = tail;
+    }
+    one(1, &xs, &at, &mut y_e[..rows * lat_dim])
 }
 
 fn partial_pin_enabled() -> bool {
@@ -838,6 +872,19 @@ fn job(m: &DevMat, rows: usize) -> HyJob {
     }
 }
 
+/// A job's kind: its own columns in `pad` (`JOB_COLS`).
+const OWN_COLS: i32 = 0x10000;
+
+/// `j` for a matrix of `cols` columns in a launch of `full`.
+fn own_cols(j: HyJob, cols: usize, full: usize) -> HyJob {
+    if cols == full { j } else { HyJob { kind: j.kind | OWN_COLS, pad: cols as i32, ..j } }
+}
+
+/// An expert's two jobs, of as many neurons as it has (`NARROW_EXPERTS`: fewer than the layer's `exp_dim`).
+fn exp_jobs(m1: &DevMat, m2: &DevMat, exp_dim: usize) -> (HyJob, HyJob) {
+    (job(m1, m1.rows), own_cols(job(m2, m2.rows), m2.cols, exp_dim))
+}
+
 struct WideD {
     read: Buf,
     write: Buf,
@@ -925,6 +972,7 @@ enum MixerD {
 struct CacheSlot {
     card: usize,
     base_ptr: u64,
+    bytes: usize,
     resident: Option<usize>,
     last_used: u64,
     promoting: bool,
@@ -935,7 +983,8 @@ struct CacheSlot {
 
 /// Per-MoE-layer dynamic hot-expert TinyLFU/LRU cache spanning primary and peer GPUs.
 struct LayerExpCache {
-    slot_bytes: usize,
+    /// The slot each expert takes, in bytes; all the same unless the file leaves dead neurons out.
+    need: Vec<usize>,
     homes: Vec<ExpHome>,
     exp_to_slot: Vec<Option<usize>>,
     hit_count: Vec<u32>,
@@ -954,6 +1003,25 @@ struct LayerExpCache {
 }
 
 impl LayerExpCache {
+    /// Whether a free slot is large enough for `e`.
+    fn has_room(&self, e: usize) -> bool {
+        self.free_count > 0 && self.slots.iter().any(|s| s.resident.is_none() && !s.promoting && s.bytes >= self.need[e])
+    }
+
+    /// The free slot for `e`: the smallest that holds it, from the one after the last taken on; `ok` may refuse some.
+    fn free_slot(&mut self, e: usize, ok: impl Fn(usize, &CacheSlot) -> bool) -> Option<usize> {
+        let n = self.slots.len();
+        let found = (0..n)
+            .map(|step| (self.next_rr + step) % n)
+            .filter(|&i| {
+                let s = &self.slots[i];
+                s.resident.is_none() && !s.promoting && s.bytes >= self.need[e] && ok(i, s)
+            })
+            .min_by_key(|&i| self.slots[i].bytes)?;
+        self.next_rr = (found + 1) % n;
+        Some(found)
+    }
+
     /// Whether `new_e` may take slot `sidx` from the expert in it: used more, or as much when the slot has not been
     /// read for 16 steps (`ties`).
     fn may_take(&self, new_e: usize, sidx: usize, ties: bool) -> bool {
@@ -1072,7 +1140,8 @@ struct RemoteLayerTab {
     w2_tab: Buf,
     kd: (Option<usize>, Option<usize>),
     has_exps: bool,
-    slot_bases: Vec<u64>,
+    /// Where a slot starts and its bytes.
+    slot_bases: Vec<(u64, usize)>,
     _mats: Vec<Arc<DevMat>>,
 }
 
@@ -1147,9 +1216,30 @@ struct PromoTask {
     ew2_idx: usize,
     ew2_rows: usize,
     ew2_cols: usize,
+    /// Columns of `w2` in the launches (`OWN_COLS` when this one has fewer).
     exp_dim: usize,
-    lat_dim: usize,
     is_prefetch: bool,
+}
+
+impl PromoTask {
+    fn new(li: usize, slot_idx: usize, new_e: usize, slot: &CacheSlot, [ew1, ew2]: [&QTensor; 2], cfg: &Cfg, is_prefetch: bool) -> Self {
+        Self {
+            li,
+            slot_idx,
+            new_e,
+            card: slot.card,
+            base_ptr: slot.base_ptr,
+            slot_bytes: slot.bytes,
+            ew1_idx: ew1.model_idx().unwrap(),
+            ew1_rows: ew1.rows(),
+            ew1_cols: ew1.cols(),
+            ew2_idx: ew2.model_idx().unwrap(),
+            ew2_rows: ew2.rows(),
+            ew2_cols: ew2.cols(),
+            exp_dim: cfg.exp_hidden_dim,
+            is_prefetch,
+        }
+    }
 }
 
 struct ReadyPromo {
@@ -1430,7 +1520,8 @@ struct PeerPlan {
     c: &'static Ctx,
     exp_bytes: usize,
     layer_exps: Vec<Vec<usize>>,
-    layer_slots: Vec<usize>,
+    /// A layer's slots on the card, in bytes.
+    layer_slots: Vec<Vec<usize>>,
     slot_bytes: usize,
     stage_bytes: usize,
     tp_max_rows: usize,
@@ -1441,9 +1532,10 @@ struct Placement {
     use_arenas: bool,
     primary_exp_bytes: usize,
     use_exp_cache: bool,
-    cache_slot_bytes: usize,
     cache_stage_bytes: usize,
-    primary_layer_slots: Vec<usize>,
+    primary_layer_slots: Vec<Vec<usize>>,
+    /// The slot each expert takes, by layer.
+    slot_need: Vec<Vec<usize>>,
     host_cap: usize,
     use_host_arena: bool,
     use_tp: bool,
@@ -1745,7 +1837,7 @@ fn plan_placement(
             use_arenas: false,
             primary_exp_bytes: all_exp,
             use_exp_cache: false,
-            cache_slot_bytes: 0,
+            slot_need: Vec::new(),
             cache_stage_bytes: 0,
             primary_layer_slots: Vec::new(),
             host_cap: 0,
@@ -1834,6 +1926,7 @@ fn plan_placement(
 
     let total_vram_room: usize = caps.iter().sum();
     let mut max_exp_pair = 0usize;
+    let mut slot_need: Vec<Vec<usize>> = vec![Vec::new(); layers.len()];
     let mut moe_layers = Vec::new();
     let mut all_tiledp_exps = has_moe;
     for (li, l) in layers.iter().enumerate() {
@@ -1857,11 +1950,18 @@ fn plan_placement(
                 }
                 let pair_b = (dev_bytes(ew1) + dev_bytes(ew2) + 4096).next_multiple_of(4096);
                 max_exp_pair = max_exp_pair.max(pair_b);
+                slot_need[li].push(pair_b);
             }
         }
     }
 
     let cache_slot_bytes = max_exp_pair;
+    // experts without their dead neurons take slots of sixteen sizes, so that one can follow another
+    let narrow = slot_need.iter().flatten().any(|&b| b < cache_slot_bytes);
+    let step = (cache_slot_bytes / 16).next_multiple_of(4096).max(4096);
+    for b in slot_need.iter_mut().flatten() {
+        *b = b.next_multiple_of(step).min(cache_slot_bytes);
+    }
     let cache_stage_bytes = (cache_slot_bytes * 2).max(256 << 10);
     let force_slots = cache_slots_override();
     let can_cache_slots = !moe_layers.is_empty()
@@ -1891,12 +1991,17 @@ fn plan_placement(
                 left -= take;
             }
         }
-        let tot_slots: usize = card_slots.iter().sum();
-        if tot_slots >= moe_layers.len() {
+        if card_slots.iter().sum::<usize>() >= moe_layers.len() {
             let mut layer_card_slots = vec![vec![0usize; layers.len()]; caps.len()];
             // Optional demand-weighted per-layer slot allocation when a routing profile is loaded.
             let loaded_prof = nc_profile_load_path(&g.model.path)
                 .and_then(|p| load_nc_profile(&p, layers.len(), cfg.num_experts));
+            let by_size = narrow.then(|| {
+                let avail: Vec<usize> = caps.iter().map(|&b| b.saturating_sub(stage_res)).collect();
+                let used = loaded_prof.as_ref().filter(|_| dynamic_slots_on());
+                slots_by_size(&slot_need, used.map(Vec::as_slice), &avail, force_slots.unwrap_or(usize::MAX))
+            });
+            let tot_slots: usize = card_slots.iter().sum();
             let weights: Option<Vec<f64>> = loaded_prof.as_ref().filter(|_| dynamic_slots_on() && force_slots.is_none()).map(|prof| {
                 let rows: Vec<&[u64]> = moe_layers.iter().map(|&li| prof[li].as_slice()).collect();
                 slots_by_use(&rows, tot_slots)
@@ -1961,8 +2066,13 @@ fn plan_placement(
                 }
             }
 
-            let primary_slots = card_slots[0];
-            let primary_exp_bytes = primary_slots * cache_slot_bytes;
+            let mut card_layer_slots: Vec<Vec<Vec<usize>>> = by_size.unwrap_or_else(|| {
+                layer_card_slots.iter().map(|row| row.iter().map(|&n| vec![cache_slot_bytes; n]).collect()).collect()
+            });
+            let card_slots: Vec<usize> = card_layer_slots.iter().map(|c| c.iter().map(Vec::len).sum()).collect();
+            let card_bytes: Vec<usize> = card_layer_slots.iter().map(|c| c.iter().flatten().sum()).collect();
+            let (tot_slots, tot_exp_bytes) = (card_slots.iter().sum::<usize>(), card_bytes.iter().sum::<usize>());
+            let (primary_slots, primary_exp_bytes) = (card_slots[0], card_bytes[0]);
             let dev_cap = if use_tp {
                 non_tp_dense + nmat * 256
             } else {
@@ -1984,14 +2094,14 @@ fn plan_placement(
             let mut peer_summary = Vec::new();
             for (pi, &(rc, _)) in peer_ctxs.iter().enumerate() {
                 let ps = card_slots[1 + pi];
-                let pe = ps * cache_slot_bytes;
+                let pe = card_bytes[1 + pi];
                 if ps > 0 || use_tp {
                     peer_summary.push(format!("card {}: {} slots ({:.2} GB)", rc.ordinal, ps, pe as f64 / 1e9));
                     peers.push(PeerPlan {
                         c: rc,
                         exp_bytes: pe,
                         layer_exps: vec![Vec::new(); layers.len()],
-                        layer_slots: std::mem::take(&mut layer_card_slots[1 + pi]),
+                        layer_slots: std::mem::take(&mut card_layer_slots[1 + pi]),
                         slot_bytes: cache_slot_bytes,
                         stage_bytes: cache_stage_bytes,
                         tp_max_rows,
@@ -2000,7 +2110,7 @@ fn plan_placement(
                 }
             }
 
-            let tot_vram_gb = (dense + tot_slots * cache_slot_bytes) as f64 / 1e9;
+            let tot_vram_gb = (dense + tot_exp_bytes) as f64 / 1e9;
             let tp_desc = if use_tp {
                 let shared = if split_shared {
                     format!(", shared experts on the other {} ({:.2} GB/card)", peers.len(), shared_dense as f64 / peers.len() as f64 / 1e9)
@@ -2027,7 +2137,7 @@ fn plan_placement(
                 if cache_policy_tinylfu() { "TinyLFU" } else { "LRU" },
                 tot_slots,
                 tot_slots as f64 / moe_layers.len() as f64,
-                100.0 * (tot_slots * cache_slot_bytes) as f64 / all_exp.max(1) as f64,
+                100.0 * tot_exp_bytes as f64 / all_exp.max(1) as f64,
                 tot_vram_gb,
                 all_exp as f64 / 1e9,
                 kv_and_state as f64 / 1e9
@@ -2037,9 +2147,9 @@ fn plan_placement(
                 use_arenas: true,
                 primary_exp_bytes,
                 use_exp_cache: true,
-                cache_slot_bytes,
                 cache_stage_bytes,
-                primary_layer_slots: std::mem::take(&mut layer_card_slots[0]),
+                primary_layer_slots: std::mem::take(&mut card_layer_slots[0]),
+                slot_need,
                 host_cap: 0,
                 use_host_arena: false,
                 use_tp,
@@ -2230,7 +2340,7 @@ fn plan_placement(
         use_arenas: true,
         primary_exp_bytes: assigned[0],
         use_exp_cache: false,
-        cache_slot_bytes: 0,
+        slot_need: Vec::new(),
         cache_stage_bytes: 0,
         primary_layer_slots: Vec::new(),
         host_cap,
@@ -2393,15 +2503,15 @@ impl RemoteNc {
                 continue;
             };
             if plan.slot_bytes > 0 {
-                let nslots = plan.layer_slots.get(li).copied().unwrap_or(0);
-                if nslots == 0 {
+                let slots = plan.layer_slots.get(li).map_or(&[][..], Vec::as_slice);
+                if slots.is_empty() {
                     peer_layers.push(None);
                     continue;
                 }
-                let mut slot_bases = Vec::with_capacity(nslots);
-                for _ in 0..nslots {
-                    slot_bases.push(arena.ptr + slot_cursor as u64);
-                    slot_cursor += plan.slot_bytes;
+                let mut slot_bases = Vec::with_capacity(slots.len());
+                for &bytes in slots {
+                    slot_bases.push((arena.ptr + slot_cursor as u64, bytes));
+                    slot_cursor += bytes;
                 }
                 let w1_jobs = vec![job_zero(); m.experts.len()];
                 let w2_jobs = vec![job_zero(); m.experts.len()];
@@ -2437,8 +2547,7 @@ impl RemoteNc {
                 let m2 = Arc::new(one_dev(rc, &hfx, model, &g2, ew2.rows(), ew2.cols(), None)?);
                 drop_mmap_pages(model, ew1);
                 drop_mmap_pages(model, ew2);
-                w1_jobs[e] = job(&m1, exp_dim);
-                w2_jobs[e] = job(&m2, lat_dim);
+                (w1_jobs[e], w2_jobs[e]) = exp_jobs(&m1, &m2, exp_dim);
                 mats.push(m1);
                 mats.push(m2);
             }
@@ -2932,19 +3041,18 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     w1_jobs_dev.resize(m.experts.len(), job_zero());
                     w2_jobs_dev.resize(m.experts.len(), job_zero());
 
-                    let mut card_iters: Vec<Vec<(usize, u64)>> = Vec::with_capacity(1 + remotes.len());
-                    let ns0 = placement.primary_layer_slots.get(li).copied().unwrap_or(0);
-                    let mut c0 = Vec::with_capacity(ns0);
+                    let mut card_iters: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(1 + remotes.len());
+                    let mut c0 = Vec::new();
                     if let Some(ca) = &cache_arena {
-                        for _ in 0..ns0 {
-                            c0.push((0usize, ca.ptr + primary_slot_cursor as u64));
-                            primary_slot_cursor += placement.cache_slot_bytes;
+                        for &bytes in placement.primary_layer_slots.get(li).into_iter().flatten() {
+                            c0.push((0usize, ca.ptr + primary_slot_cursor as u64, bytes));
+                            primary_slot_cursor += bytes;
                         }
                     }
                     card_iters.push(c0);
                     for (pi, rm) in remotes.iter().enumerate() {
                         let cp = rm.layers[li].as_ref().map_or_else(Vec::new, |rl| {
-                            rl.slot_bases.iter().map(|&p| (pi + 1, p)).collect()
+                            rl.slot_bases.iter().map(|&(p, bytes)| (pi + 1, p, bytes)).collect()
                         });
                         card_iters.push(cp);
                     }
@@ -2952,10 +3060,11 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     let mut slots = Vec::new();
                     for idx in 0..max_len {
                         for cv in &card_iters {
-                            if let Some(&(card, base_ptr)) = cv.get(idx) {
+                            if let Some(&(card, base_ptr, bytes)) = cv.get(idx) {
                                 slots.push(CacheSlot {
                                     card,
                                     base_ptr,
+                                    bytes,
                                     resident: None,
                                     last_used: 0,
                                     promoting: false,
@@ -2967,7 +3076,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     }
                     let free_count = slots.len();
                     cache = Some(Mutex::new(LayerExpCache {
-                        slot_bytes: placement.cache_slot_bytes,
+                        need: placement.slot_need[li].clone(),
                         homes: homes.clone(),
                         exp_to_slot: vec![None; m.experts.len()],
                         hit_count: vec![0u32; m.experts.len()],
@@ -2994,8 +3103,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                                 let m2 = mat(c, st, ew2)?;
                                 drop_mmap_pages(&g.model, ew1);
                                 drop_mmap_pages(&g.model, ew2);
-                                let j1 = job(&m1, exp_dim);
-                                let j2 = job(&m2, lat_dim);
+                                let (j1, j2) = exp_jobs(&m1, &m2, exp_dim);
                                 w1_jobs.push(j1);
                                 w2_jobs.push(j2);
                                 w1_jobs_dev.push(j1);
@@ -3013,8 +3121,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                                     .host_arenas
                                     .iter()
                                     .any(|h| h.holds(m1.w.ptr) || h.holds(m2.w.ptr));
-                                let j1 = job(&m1, exp_dim);
-                                let j2 = job(&m2, lat_dim);
+                                let (j1, j2) = exp_jobs(&m1, &m2, exp_dim);
                                 w1_jobs.push(j1);
                                 w2_jobs.push(j2);
                                 if in_vram {
@@ -3301,8 +3408,9 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 let m2 = mat(c, st, ew2)?;
                 drop_mmap_pages(&mtp.file, ew1);
                 drop_mmap_pages(&mtp.file, ew2);
-                w1_jobs.push(job(&m1, exp_dim));
-                w2_jobs.push(job(&m2, lat_dim));
+                let (j1, j2) = exp_jobs(&m1, &m2, exp_dim);
+                w1_jobs.push(j1);
+                w2_jobs.push(j2);
                 exp_mats.push(m1);
                 exp_mats.push(m2);
                 homes.push(ExpHome::PrimaryVram);
@@ -3361,8 +3469,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         let m2 = mat(rm.c, &mut r_st, ew2)?;
                         drop_mmap_pages(&mtp_ref.file, ew1);
                         drop_mmap_pages(&mtp_ref.file, ew2);
-                        pw1[e] = job(&m1, cfg_ref.exp_hidden_dim);
-                        pw2[e] = job(&m2, cfg_ref.latent_dim);
+                        (pw1[e], pw2[e]) = exp_jobs(&m1, &m2, cfg_ref.exp_hidden_dim);
                         pmats.push(m1);
                         pmats.push(m2);
                     }
@@ -3579,19 +3686,19 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 }
             }
             let nslots = cache.slots.len();
-            let mut sidx = 0usize;
             let mut batch: Vec<(usize, usize)> = Vec::new();
-            // the most used ones that fit: slots by use, for they alternate between the cards, then read in the file's order
-            order.truncate(cache.slots.iter().filter(|s| s.resident.is_none()).count());
-            let core = order[..(nslots * pin_percent() / 100).min(order.len())].to_vec();
-            let at = |e: usize| m_cpu.experts[e][0].model_idx().and_then(|i| g.model.tensors.get(i)).map_or((usize::MAX, u64::MAX), |t| (t.shard, t.off));
+            // the most used ones that fit, each in the smallest free slot that holds it (the slots alternate between the
+            // cards), then read in the file's order
+            let mut taken: Vec<bool> = cache.slots.iter().map(|s| s.resident.is_some()).collect();
             for &e in &order {
-                while cache.slots[sidx].resident.is_some() {
-                    sidx += 1;
+                let fits = |i: &usize| !taken[*i] && cache.slots[*i].bytes >= cache.need[e];
+                if let Some(sidx) = (0..nslots).filter(fits).min_by_key(|&i| cache.slots[i].bytes) {
+                    taken[sidx] = true;
+                    batch.push((sidx, e));
                 }
-                batch.push((sidx, e));
-                sidx += 1;
             }
+            let core: Vec<usize> = batch.iter().take(nslots * pin_percent() / 100).map(|&(_, e)| e).collect();
+            let at = |e: usize| m_cpu.experts[e][0].model_idx().and_then(|i| g.model.tensors.get(i)).map_or((usize::MAX, u64::MAX), |t| (t.shard, t.off));
             batch.sort_by_key(|&(_, e)| at(e));
             let batch_sz = ((1 + dev.remotes.len()) * 4).max(1);
             for chunk in batch.chunks(batch_sz) {
@@ -4589,7 +4696,7 @@ fn eval_cpu_overflow_moe(
         scr.extra[..lat_dim].fill(0.0);
         let pool = host_pool();
         let m = scr.picks_cpu.len();
-        let inter = m_cpu.experts[scr.picks_cpu[0].0][0].rows();
+        let width = |e: usize| m_cpu.experts[e][0].rows();
         let all_q4_or_q2 = scr.picks_cpu.iter().all(|&(e, _)| {
             let [w1, w2] = &m_cpu.experts[e];
             w1.model_idx().is_some()
@@ -4609,12 +4716,9 @@ fn eval_cpu_overflow_moe(
                 w1.model_dtype() == Some(cortiq_core::TensorDtype::Q4TiledP)
                     && w2.model_dtype() == Some(cortiq_core::TensorDtype::Q4TiledP)
             });
-        let all_q2 = all_q4_or_q2
-            && scr.picks_cpu.iter().all(|&(e, _)| {
-                m_cpu.experts[e].iter().all(|w| w.model_dtype() == Some(cortiq_core::TensorDtype::Q2TiledP))
-            });
-        // the exact rows are q4tp's; q2tp ones are integer rows either way
-        let exact = cpu_exact_decode() && !all_q2;
+        // the exact rows are q4tp's; q2tp experts, and those of a q2tp and a q4tp matrix (`q2tp-v2`), are integer rows
+        // either way
+        let exact = cpu_exact_decode() && all_q4;
         let can_tiledp = if exact {
             all_q4
         } else {
@@ -4624,6 +4728,7 @@ fn eval_cpu_overflow_moe(
         if m == 1 && can_tiledp {
             let (e, wt) = scr.picks_cpu[0];
             let [w1, w2] = &m_cpu.experts[e];
+            let inter = w1.rows();
             let dt1 = w1.model_dtype().unwrap();
             let idx1 = w1.model_idx().unwrap();
             let dt2 = w2.model_dtype().unwrap();
@@ -4675,7 +4780,7 @@ fn eval_cpu_overflow_moe(
             let ok = std::sync::atomic::AtomicBool::new(true);
             pool.run(&|_, _| {
                 let y_dst = y_ptr;
-                let mut h_e = vec![0.0f32; inter];
+                let mut hidden = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= m {
@@ -4683,6 +4788,9 @@ fn eval_cpu_overflow_moe(
                     }
                     let e = picks[i].0;
                     let [w1, w2] = &m_cpu.experts[e];
+                    let inter = w1.rows();
+                    hidden.resize(inter, 0.0f32);
+                    let h_e = &mut hidden[..];
                     let dt1 = w1.model_dtype().unwrap();
                     let idx1 = w1.model_idx().unwrap();
                     let dt2 = w2.model_dtype().unwrap();
@@ -4693,14 +4801,14 @@ fn eval_cpu_overflow_moe(
                         lat,
                         inter,
                         lat_dim,
-                        &mut h_e,
+                        h_e,
                         None,
                         exact,
                     ) {
                         ok.store(false, Ordering::Relaxed);
                         break;
                     }
-                    for v in &mut h_e {
+                    for v in h_e.iter_mut() {
                         *v = clamped_relu2(*v, cfg.clamp_scale);
                     }
                     let out_slice = unsafe {
@@ -4709,7 +4817,7 @@ fn eval_cpu_overflow_moe(
                     if !crate::qtensor::tiledp_rows_host(
                         dt2,
                         model.entry_bytes(&model.tensors[idx2]),
-                        &h_e,
+                        h_e,
                         lat_dim,
                         inter,
                         out_slice,
@@ -4733,19 +4841,23 @@ fn eval_cpu_overflow_moe(
 
         let can_batch = m > 1 && can_tiledp;
         if can_batch {
-            scr.h_e.resize(m * inter, 0.0);
+            let hidden: usize = scr.picks_cpu.iter().map(|&(e, _)| width(e)).sum();
+            scr.h_e.resize(hidden, 0.0);
             scr.y_e.resize(m * lat_dim, 0.0);
             let lat = &scr.lat[..lat_dim];
             let mut ok = {
                 let mut sets: Vec<crate::qtensor::HostRows<'_>> = Vec::with_capacity(m);
-                for (&(e, _), out) in scr.picks_cpu.iter().zip(scr.h_e.chunks_mut(inter)) {
+                let mut rest = &mut scr.h_e[..];
+                for &(e, _) in &scr.picks_cpu {
                     let w1 = &m_cpu.experts[e][0];
+                    let (out, tail) = rest.split_at_mut(w1.rows());
+                    rest = tail;
                     let dt = w1.model_dtype().unwrap();
                     let idx = w1.model_idx().unwrap();
                     sets.push(crate::qtensor::HostRows {
                         dtype: dt,
                         bytes: model.entry_bytes(&model.tensors[idx]),
-                        rows: inter,
+                        rows: w1.rows(),
                         x: 0,
                         out,
                     });
@@ -4753,10 +4865,16 @@ fn eval_cpu_overflow_moe(
                 crate::qtensor::tiledp_rows_host_many(&mut sets, &[lat], lat_dim, Some(pool), exact)
             };
             if ok {
-                for v in &mut scr.h_e[..m * inter] {
+                for v in &mut scr.h_e[..hidden] {
                     *v = clamped_relu2(*v, cfg.clamp_scale);
                 }
-                let xs: Vec<&[f32]> = scr.h_e[..m * inter].chunks(inter).collect();
+                let mut xs: Vec<&[f32]> = Vec::with_capacity(m);
+                let mut rest = &scr.h_e[..hidden];
+                for &(e, _) in &scr.picks_cpu {
+                    let (own, tail) = rest.split_at(width(e));
+                    xs.push(own);
+                    rest = tail;
+                }
                 let mut sets: Vec<crate::qtensor::HostRows<'_>> = Vec::with_capacity(m);
                 for (i, (&(e, _), out)) in scr.picks_cpu.iter().zip(scr.y_e.chunks_mut(lat_dim)).enumerate() {
                     let w2 = &m_cpu.experts[e][1];
@@ -4770,7 +4888,7 @@ fn eval_cpu_overflow_moe(
                         out,
                     });
                 }
-                ok = crate::qtensor::tiledp_rows_host_many(&mut sets, &xs, inter, Some(pool), exact);
+                ok = crate::qtensor::tiledp_rows_host_own(&mut sets, &xs, Some(pool), exact);
             }
             if ok {
                 for (&(_, w), y) in scr.picks_cpu.iter().zip(scr.y_e.chunks(lat_dim)) {
@@ -4783,11 +4901,12 @@ fn eval_cpu_overflow_moe(
         }
 
         let lat = &scr.lat[..lat_dim];
-        scr.h_e.resize(inter, 0.0);
         scr.y_e.resize(lat_dim, 0.0);
         crate::gpu::cpu_scope(|| {
             for &(e, w) in &scr.picks_cpu {
                 let [w1, w2] = &m_cpu.experts[e];
+                let inter = w1.rows();
+                scr.h_e.resize(inter, 0.0);
                 w1.matvec(lat, &mut scr.h_e[..inter], Some(pool));
                 for v in &mut scr.h_e[..inter] {
                     *v = clamped_relu2(*v, cfg.clamp_scale);
@@ -5116,7 +5235,7 @@ fn promote_into_slot(
     };
 
     let _arena_guard = CacheArenaGuard::enter();
-    ARENA.with(|x| x.set((base_ptr, cache.slot_bytes, 0)));
+    ARENA.with(|x| x.set((base_ptr, cache.slots[slot_idx].bytes, 0)));
     ARENA_HOST.with(|x| x.set((0, 0, 0)));
     ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
     EXPERT_MAT.with(|x| x.set(false));
@@ -5125,8 +5244,7 @@ fn promote_into_slot(
     let m1 = one_dev(card_ctx, card_hfx, &d.model, &g1, ew1.rows(), ew1.cols(), None)?;
     STAGE.with(|x| x.set((card_stage.ptr, card_stage.bytes, 0)));
     let m2 = one_dev(card_ctx, card_hfx, &d.model, &g2, ew2.rows(), ew2.cols(), None)?;
-    let j1 = job(&m1, cfg.exp_hidden_dim);
-    let j2 = job(&m2, cfg.latent_dim);
+    let (j1, j2) = exp_jobs(&m1, &m2, cfg.exp_hidden_dim);
 
     if let Some(prev) = old_e {
         unsafe {
@@ -5225,6 +5343,7 @@ fn promote_batch(
         slot_idx: usize,
         new_e: usize,
         base_ptr: u64,
+        bytes: usize,
         old_e: Option<usize>,
         new_home: ExpHome,
     }
@@ -5240,12 +5359,12 @@ fn promote_batch(
             slot_idx,
             new_e,
             base_ptr: cache.slots[slot_idx].base_ptr,
+            bytes: cache.slots[slot_idx].bytes,
             old_e: cache.slots[slot_idx].resident,
             new_home,
         });
     }
 
-    let slot_bytes = cache.slot_bytes;
     let hj = std::mem::size_of::<HyJob>();
     let model = &d.model;
     let card_work = |card_ctx: &Ctx,
@@ -5270,13 +5389,12 @@ fn promote_batch(
             let [ew1, ew2] = &m_cpu.experts[job_item.new_e];
             let (_, g1) = gw_of(ew1).ok_or("cache expert w1 unsupported")?;
             let (_, g2) = gw_of(ew2).ok_or("cache expert w2 unsupported")?;
-            ARENA.with(|x| x.set((job_item.base_ptr, slot_bytes, 0)));
+            ARENA.with(|x| x.set((job_item.base_ptr, job_item.bytes, 0)));
             STAGE.with(|x| x.set((stage_ptr, stage_bytes, 0)));
             let m1 = one_dev(card_ctx, card_hfx, model, &g1, ew1.rows(), ew1.cols(), None)?;
             STAGE.with(|x| x.set((stage_ptr, stage_bytes, 0)));
             let m2 = one_dev(card_ctx, card_hfx, model, &g2, ew2.rows(), ew2.cols(), None)?;
-            let j1 = job(&m1, cfg.exp_hidden_dim);
-            let j2 = job(&m2, cfg.latent_dim);
+            let (j1, j2) = exp_jobs(&m1, &m2, cfg.exp_hidden_dim);
             if let Some(prev) = job_item.old_e {
                 unsafe {
                     htod(w1_tab_ptr + (prev * hj) as u64, &[job_zero()])?;
@@ -5381,7 +5499,7 @@ fn repack_tiledp_on_stream(
 ) -> Res<(HyJob, HyJob)> {
     use cortiq_core::quant::{GROUP_SIZE, f16_to_f32, q2tp_sections, q4tp_sections};
     let mut used = 0usize;
-    let mut make_one = |idx: usize, rows: usize, cols: usize, y_rows: usize| -> Res<HyJob> {
+    let mut make_one = |idx: usize, rows: usize, cols: usize| -> Res<HyJob> {
         if cols % GROUP_SIZE != 0 {
             return Err("repack_tiledp_on_stream: cols not multiple of 32".into());
         }
@@ -5476,14 +5594,14 @@ fn repack_tiledp_on_stream(
             w: t_ptr,
             aux0: cc_ptr,
             aux1: ld_ptr,
-            rows: y_rows as i32,
+            rows: rows as i32,
             kind: if q2 { 1 } else { 6 },
             ..job_zero()
         })
     };
-    let j1 = make_one(task.ew1_idx, task.ew1_rows, task.ew1_cols, task.exp_dim)?;
-    let j2 = make_one(task.ew2_idx, task.ew2_rows, task.ew2_cols, task.lat_dim)?;
-    Ok((j1, j2))
+    let j1 = make_one(task.ew1_idx, task.ew1_rows, task.ew1_cols)?;
+    let j2 = make_one(task.ew2_idx, task.ew2_rows, task.ew2_cols)?;
+    Ok((j1, own_cols(j2, task.ew2_cols, task.exp_dim)))
 }
 
 impl AsyncPromoter {
@@ -5831,50 +5949,20 @@ fn update_cache_decode(
     } else {
         misses.sort_unstable_by(|&a, &b| cache.hit_count[b].cmp(&cache.hit_count[a]));
     }
-    let nslots = cache.slots.len();
     if let Some(promoter) = &d.promoter {
         if misses.iter().all(|&e| in_background(&m_cpu.experts[e])) {
-            let slot_bytes = cache.slot_bytes;
             let max_free = (4 * n).min(32);
             let max_evict = n.min(4);
             let pq = if n > 1 { promo_q_prefill() } else { promo_q_decode() };
             let mut queued = 0usize;
             for &new_e in misses.iter() {
-                if cache.free_count > 0 {
+                if cache.has_room(new_e) {
                     if queued >= max_free {
                         break;
                     }
-                    let mut found = None;
-                    for step in 0..nslots {
-                        let sidx = (cache.next_rr + step) % nslots;
-                        let s = &cache.slots[sidx];
-                        if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, pq) {
-                            cache.next_rr = (sidx + 1) % nslots;
-                            found = Some(sidx);
-                            break;
-                        }
-                    }
-                    if let Some(sidx) = found {
-                        let card = cache.slots[sidx].card;
-                        let base_ptr = cache.slots[sidx].base_ptr;
+                    if let Some(sidx) = cache.free_slot(new_e, |_, s| promoter.can_accept(s.card, pq)) {
                         let [ew1, ew2] = &m_cpu.experts[new_e];
-                        let task = PromoTask {
-                            li,
-                            slot_idx: sidx,
-                            new_e,
-                            card,
-                            base_ptr,
-                            slot_bytes,
-                            ew1_idx: ew1.model_idx().unwrap(),
-                            ew1_rows: ew1.rows(),
-                            ew1_cols: ew1.cols(),
-                            ew2_idx: ew2.model_idx().unwrap(),
-                            ew2_rows: ew2.rows(),
-                            ew2_cols: ew2.cols(),
-                            exp_dim: cfg.exp_hidden_dim,
-                            lat_dim: cfg.latent_dim,
-                            is_prefetch: false,
-                        };
+                        let task = PromoTask::new(li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, false);
                         cache.free_count -= 1;
                         cache.slots[sidx].promoting = true;
                         cache.slots[sidx].prefetched_unused = false;
@@ -5907,12 +5995,13 @@ fn update_cache_decode(
                             .filter(|(_, s)| {
                                 !s.promoting
                                     && !s.pinned
+                                    && s.bytes >= cache.need[new_e]
                                     && s.last_used + 2 <= tick
                                     && promoter.can_accept(s.card, pq)
                                     && s.resident
                                         .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
                             })
-                            .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.last_used))
+                            .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.bytes, s.last_used))
                             .map(|(i, _)| i)
                     } else {
                         cache
@@ -5922,6 +6011,7 @@ fn update_cache_decode(
                             .filter(|(_, s)| {
                                 !s.promoting
                                     && !s.pinned
+                                    && s.bytes >= cache.need[new_e]
                                     && s.last_used + 2 <= tick
                                     && promoter.can_accept(s.card, pq)
                                     && s.resident
@@ -5942,7 +6032,6 @@ fn update_cache_decode(
                             }
                         }
                         let card = cache.slots[sidx].card;
-                        let base_ptr = cache.slots[sidx].base_ptr;
                         let hj = std::mem::size_of::<HyJob>();
                         {
                             let _guard = if card > 0 {
@@ -5974,23 +6063,7 @@ fn update_cache_decode(
                         cache.slots[sidx].prefetched_unused = false;
                         cache.inflight_exps[new_e] = true;
                         let [ew1, ew2] = &m_cpu.experts[new_e];
-                        let task = PromoTask {
-                            li,
-                            slot_idx: sidx,
-                            new_e,
-                            card,
-                            base_ptr,
-                            slot_bytes,
-                            ew1_idx: ew1.model_idx().unwrap(),
-                            ew1_rows: ew1.rows(),
-                            ew1_cols: ew1.cols(),
-                            ew2_idx: ew2.model_idx().unwrap(),
-                            ew2_rows: ew2.rows(),
-                            ew2_cols: ew2.cols(),
-                            exp_dim: cfg.exp_hidden_dim,
-                            lat_dim: cfg.latent_dim,
-                            is_prefetch: false,
-                        };
+                        let task = PromoTask::new(li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, false);
                         if !promoter.enqueue(task) {
                             cache.free_count += 1;
                             cache.slots[sidx].promoting = false;
@@ -6013,7 +6086,7 @@ fn update_cache_decode(
     let mut avail_free = cache.free_count;
     let mut jobs: Vec<(usize, usize)> = Vec::new();
     for &new_e in misses.iter() {
-        if avail_free > 0 {
+        if avail_free > 0 && cache.has_room(new_e) {
             let hot_ok = if use_tinylfu {
                 cache.freq[new_e] >= admit as u16
             } else {
@@ -6022,20 +6095,7 @@ fn update_cache_decode(
             if jobs.len() >= 4 || !hot_ok {
                 break;
             }
-            let mut found = None;
-            for step in 0..nslots {
-                let sidx = (cache.next_rr + step) % nslots;
-                let s = &cache.slots[sidx];
-                if s.resident.is_none()
-                    && !s.promoting
-                    && !jobs.iter().any(|&(s, _)| s == sidx)
-                {
-                    cache.next_rr = (sidx + 1) % nslots;
-                    found = Some(sidx);
-                    break;
-                }
-            }
-            if let Some(sidx) = found {
+            if let Some(sidx) = cache.free_slot(new_e, |i, _| !jobs.iter().any(|&(s, _)| s == i)) {
                 avail_free -= 1;
                 jobs.push((sidx, new_e));
             }
@@ -6056,11 +6116,12 @@ fn update_cache_decode(
                     .filter(|(_, s)| {
                         !s.promoting
                             && !s.pinned
+                            && s.bytes >= cache.need[new_e]
                             && s.last_used + 2 <= tick
                             && s.resident
                                 .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
                     })
-                    .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.last_used))
+                    .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.bytes, s.last_used))
                     .map(|(i, _)| i)
             } else {
                 cache
@@ -6070,6 +6131,7 @@ fn update_cache_decode(
                     .filter(|(_, s)| {
                         !s.promoting
                             && !s.pinned
+                            && s.bytes >= cache.need[new_e]
                             && s.resident
                                 .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
                     })
@@ -6127,10 +6189,9 @@ fn update_cache_prefill(
         }
     }
     freq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-    let nslots = cache.slots.len();
     if let Some(promoter) = &d.promoter {
-        let slot_bytes = cache.slot_bytes;
-        if cache.free_count == 0 {
+        let waits = |e: usize| e < cache.homes.len() && cache.exp_to_slot[e].is_none() && !cache.inflight_exps[e];
+        if !freq.iter().any(|&(e, _)| waits(e) && cache.has_room(e)) {
             let max_evict = 4usize;
             let mut queued = 0usize;
             for (e, _cnt) in freq {
@@ -6151,11 +6212,12 @@ fn update_cache_prefill(
                     .filter(|(_, s)| {
                         !s.promoting
                             && !s.pinned
+                            && s.bytes >= cache.need[e]
                             && s.last_used + 2 <= tick
                             && promoter.can_accept(s.card, promo_q_prefill())
                             && s.resident.is_some()
                     })
-                    .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.last_used))
+                    .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.bytes, s.last_used))
                     .map(|(i, _)| i);
                 if let Some(sidx) = victim {
                     let prev = cache.slots[sidx].resident.unwrap();
@@ -6167,7 +6229,6 @@ fn update_cache_prefill(
                         break;
                     }
                     let card = cache.slots[sidx].card;
-                    let base_ptr = cache.slots[sidx].base_ptr;
                     let hj = std::mem::size_of::<HyJob>();
                     {
                         let _guard = if card > 0 {
@@ -6194,23 +6255,7 @@ fn update_cache_prefill(
                     cache.slots[sidx].resident = None;
                     cache.slots[sidx].promoting = true;
                     cache.inflight_exps[e] = true;
-                    let task = PromoTask {
-                        li,
-                        slot_idx: sidx,
-                        new_e: e,
-                        card,
-                        base_ptr,
-                        slot_bytes,
-                        ew1_idx: ew1.model_idx().unwrap(),
-                        ew1_rows: ew1.rows(),
-                        ew1_cols: ew1.cols(),
-                        ew2_idx: ew2.model_idx().unwrap(),
-                        ew2_rows: ew2.rows(),
-                        ew2_cols: ew2.cols(),
-                        exp_dim: cfg.exp_hidden_dim,
-                        lat_dim: cfg.latent_dim,
-                        is_prefetch: false,
-                    };
+                    let task = PromoTask::new(li, sidx, e, &cache.slots[sidx], [ew1, ew2], cfg, false);
                     if !promoter.enqueue(task) {
                         cache.free_count += 1;
                         cache.slots[sidx].promoting = false;
@@ -6237,36 +6282,8 @@ fn update_cache_prefill(
             if !in_background(&m_cpu.experts[e]) {
                 continue;
             }
-            let mut found = None;
-            for step in 0..nslots {
-                let sidx = (cache.next_rr + step) % nslots;
-                let s = &cache.slots[sidx];
-                if s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, promo_q_prefill()) {
-                    cache.next_rr = (sidx + 1) % nslots;
-                    found = Some(sidx);
-                    break;
-                }
-            }
-            if let Some(sidx) = found {
-                let card = cache.slots[sidx].card;
-                let base_ptr = cache.slots[sidx].base_ptr;
-                let task = PromoTask {
-                    li,
-                    slot_idx: sidx,
-                    new_e: e,
-                    card,
-                    base_ptr,
-                    slot_bytes,
-                    ew1_idx: ew1.model_idx().unwrap(),
-                    ew1_rows: ew1.rows(),
-                    ew1_cols: ew1.cols(),
-                    ew2_idx: ew2.model_idx().unwrap(),
-                    ew2_rows: ew2.rows(),
-                    ew2_cols: ew2.cols(),
-                    exp_dim: cfg.exp_hidden_dim,
-                    lat_dim: cfg.latent_dim,
-                    is_prefetch: false,
-                };
+            if let Some(sidx) = cache.free_slot(e, |_, s| promoter.can_accept(s.card, promo_q_prefill())) {
+                let task = PromoTask::new(li, sidx, e, &cache.slots[sidx], [ew1, ew2], cfg, false);
                 cache.free_count -= 1;
                 cache.slots[sidx].promoting = true;
                 cache.inflight_exps[e] = true;
@@ -6291,17 +6308,7 @@ fn update_cache_prefill(
         if e >= cache.homes.len() || cache.exp_to_slot[e].is_some() || cache.inflight_exps[e] {
             continue;
         }
-        let mut found = None;
-        for step in 0..nslots {
-            let sidx = (cache.next_rr + step) % nslots;
-            let s = &cache.slots[sidx];
-            if s.resident.is_none() && !s.promoting && !jobs.iter().any(|&(s, _)| s == sidx) {
-                cache.next_rr = (sidx + 1) % nslots;
-                found = Some(sidx);
-                break;
-            }
-        }
-        if let Some(sidx) = found {
+        if let Some(sidx) = cache.free_slot(e, |i, _| !jobs.iter().any(|&(s, _)| s == i)) {
             jobs.push((sidx, e));
         }
     }
@@ -6504,8 +6511,6 @@ fn enqueue_lookahead_prefetch(
         return Ok(());
     }
     let tick = cache.tick;
-    let nslots = cache.slots.len();
-    let slot_bytes = cache.slot_bytes;
     let hj = std::mem::size_of::<HyJob>();
     let mut queued = 0usize;
 
@@ -6527,8 +6532,10 @@ fn enqueue_lookahead_prefetch(
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.resident.is_none() && !s.promoting && promoter.can_accept(s.card, pf_q))
-            .min_by_key(|(_, s)| promoter.inflight_of(s.card))
+            .filter(|(_, s)| {
+                s.resident.is_none() && !s.promoting && s.bytes >= cache.need[new_e] && promoter.can_accept(s.card, pf_q)
+            })
+            .min_by_key(|(_, s)| (s.bytes, promoter.inflight_of(s.card)))
             .map(|(i, _)| (i, false));
         let pick = free_slot.or_else(|| {
             cache
@@ -6538,6 +6545,7 @@ fn enqueue_lookahead_prefetch(
                 .filter(|(_, s)| {
                     !s.promoting
                         && !s.pinned
+                        && s.bytes >= cache.need[new_e]
                         && s.last_used + 4 <= tick
                         && promoter.can_accept(s.card, pf_q)
                         && s.resident.is_some_and(|re| {
@@ -6553,6 +6561,7 @@ fn enqueue_lookahead_prefetch(
                         promoter.inflight_of(s.card),
                         !s.prefetched_unused,
                         cache.freq[re],
+                        s.bytes,
                         s.last_used,
                     )
                 })
@@ -6562,7 +6571,6 @@ fn enqueue_lookahead_prefetch(
             break;
         };
         let card = cache.slots[sidx].card;
-        let base_ptr = cache.slots[sidx].base_ptr;
         let prev_opt = if is_evict {
             let prev = cache.slots[sidx].resident.unwrap();
             {
@@ -6591,27 +6599,10 @@ fn enqueue_lookahead_prefetch(
             cache.free_count -= 1;
             None
         };
-        let _ = nslots;
         cache.slots[sidx].promoting = true;
         cache.slots[sidx].prefetched_unused = false;
         cache.inflight_exps[new_e] = true;
-        let task = PromoTask {
-            li: target_li,
-            slot_idx: sidx,
-            new_e,
-            card,
-            base_ptr,
-            slot_bytes,
-            ew1_idx: ew1.model_idx().unwrap(),
-            ew1_rows: ew1.rows(),
-            ew1_cols: ew1.cols(),
-            ew2_idx: ew2.model_idx().unwrap(),
-            ew2_rows: ew2.rows(),
-            ew2_cols: ew2.cols(),
-            exp_dim: cfg.exp_hidden_dim,
-            lat_dim: cfg.latent_dim,
-            is_prefetch: true,
-        };
+        let task = PromoTask::new(target_li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, true);
         if !promoter.enqueue(task) {
             cache.slots[sidx].promoting = false;
             cache.inflight_exps[new_e] = false;

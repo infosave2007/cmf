@@ -12,6 +12,9 @@
 //!   and embeddings in `q8_2f`.
 //! * `q8_2f`: all linear matrices in `q8_2f`.
 //!
+//! Routed experts are stored without their dead neurons ([`live_neurons`]; not in `mxfp4`, where regrouping the columns
+//! would not be lossless), so each has its own width. `CMF_NC_FULL_EXPERTS=1` keeps them whole.
+//!
 //! Small / precision-critical weights (norms, wide residual logits, GDP
 //! `w_decay`/`w_beta`/`conv1d`/`A_log`/`dt_bias`, indexer `wk`/`weights_proj`,
 //! MoE `gate`/`router_biases`) are always kept in exact `f32`.
@@ -268,6 +271,51 @@ struct EncodedTensor {
     bytes: Vec<u8>,
 }
 
+/// Neurons an expert's width is a multiple of: a reader needs whole groups of 32, the host's AVX kernels take eight such
+/// groups at a time. Against 32 it adds 0.7 % to Flash's experts.
+const LIVE_STEP: usize = 256;
+
+/// The neurons of a routed expert that can change its output, in their order, or `None` when all are kept. An expert is
+/// `w2 · relu(w1 · x)²`: a neuron whose column of `w2` is zero in every row adds nothing whatever `w1` holds. Flash has
+/// 37 % of them in its first 16 MoE layers. The width stays a multiple of [`LIVE_STEP`], filled up with dead neurons.
+fn live_neurons(src: &dyn TensorLookup, item: &PlanItem) -> Option<Vec<usize>> {
+    if item.group != "experts" || matches!(item.quant, Quant::Mxfp4) || std::env::var_os("CMF_NC_FULL_EXPERTS").is_some() {
+        return None;
+    }
+    let stem = item.src_w.strip_suffix(".w1.weight").or_else(|| item.src_w.strip_suffix(".w2.weight"))?;
+    // both matrices are cut alike or not at all: a pair over two source files stays whole
+    src.get(&format!("{stem}.w1.weight"))?;
+    let (f, m) = src.get(&format!("{stem}.w2.weight"))?;
+    let &[rows, packed] = m.shape.as_slice() else { return None };
+    if m.dtype != "U8" || rows == 0 || packed % 16 != 0 {
+        return None;
+    }
+    let mut seen = vec![0u8; packed];
+    for row in f.bytes(m).chunks_exact(packed) {
+        for (s, &b) in seen.iter_mut().zip(row) {
+            *s |= b & 0x77; // without the signs: -0 is zero too
+        }
+    }
+    let alive = |c: usize| (seen[c / 2] >> (4 * (c % 2))) & 7 != 0;
+    let cols = packed * 2;
+    let n = (0..cols).filter(|&c| alive(c)).count();
+    let keep = n.next_multiple_of(LIVE_STEP).max(LIVE_STEP);
+    if keep >= cols {
+        return None;
+    }
+    let mut fill = keep - n;
+    let kept: Vec<usize> = (0..cols)
+        .filter(|&c| {
+            alive(c) || {
+                let take = fill > 0;
+                fill -= usize::from(take);
+                take
+            }
+        })
+        .collect();
+    Some(kept)
+}
+
 fn encode_item(src: &dyn TensorLookup, item: &PlanItem) -> anyhow::Result<EncodedTensor> {
     let (wf, wm) = src
         .get(&item.src_w)
@@ -320,7 +368,17 @@ fn encode_item(src: &dyn TensorLookup, item: &PlanItem) -> anyhow::Result<Encode
                 bytes: packed,
             });
         }
-        let vals = unpack_mxfp4(wf.bytes(wm), sf.bytes(sm), rows, cols_packed)?;
+        let mut vals = unpack_mxfp4(wf.bytes(wm), sf.bytes(sm), rows, cols_packed)?;
+        let (mut rows, mut cols) = (rows, cols);
+        if let Some(live) = live_neurons(src, item) {
+            if item.src_w.ends_with(".w1.weight") {
+                vals = live.iter().flat_map(|&r| &vals[r * cols..(r + 1) * cols]).copied().collect();
+                rows = live.len();
+            } else {
+                vals = vals.chunks_exact(cols).flat_map(|row| live.iter().map(|&c| row[c])).collect();
+                cols = live.len();
+            }
+        }
         let (dt, bytes) = quantize_2d(item.quant, &vals, rows, cols);
         return Ok(EncodedTensor {
             group: item.group,
@@ -1667,6 +1725,69 @@ mod tests {
         assert!(keep_f32("model.layers.3.gdp.w_beta.weight"));
     }
 
+    /// `model` (experts of `kept` neurons) against the same checkpoint converted whole: the first matrix holds the kept
+    /// rows bit for bit, the second the same columns up to the quantizer's new groups, and the logits agree.
+    fn narrow_experts_match_whole(
+        dir: &Path,
+        quant: &str,
+        model: &cortiq_core::CmfModel,
+        logits: &[f32],
+        kept: &[usize],
+        alive: &dyn Fn(usize, usize) -> bool,
+    ) {
+        use cortiq_core::format::features::NARROW_EXPERTS;
+        let path = dir.join(format!("whole_{quant}.cmf"));
+        // ENV_LOCK is held by the caller
+        unsafe { std::env::set_var("CMF_NC_FULL_EXPERTS", "1") };
+        let done = convert(dir, quant, path.to_str().unwrap());
+        unsafe { std::env::remove_var("CMF_NC_FULL_EXPERTS") };
+        done.unwrap();
+        let whole = std::sync::Arc::new(cortiq_core::CmfModel::open(&path).unwrap());
+        assert_ne!(model.required_features & NARROW_EXPERTS, 0, "{quant}: an older reader must refuse the file");
+        assert_eq!(whole.required_features & NARROW_EXPERTS, 0, "{quant}: whole experts need nothing new");
+        let find = |m: &cortiq_core::CmfModel, n: &str| m.tensors.iter().find(|t| t.name == n).unwrap().clone();
+        let floats = |m: &cortiq_core::CmfModel, t: &cortiq_core::TensorEntry| {
+            let mut v = vec![0f32; t.n_elems()];
+            cortiq_core::quant::dequant_tensor(t, m.entry_bytes(t), &mut v).unwrap();
+            v
+        };
+        for (e, &k) in kept.iter().enumerate() {
+            let (n1, n2) = (format!("model.layers.1.mlp.experts.{e}.w1.weight"), format!("model.layers.1.mlp.experts.{e}.w2.weight"));
+            let (a1, a2, b1, b2) = (find(model, &n1), find(model, &n2), find(&whole, &n1), find(&whole, &n2));
+            let (lat, full) = (b2.shape[0], b2.shape[1]);
+            assert_eq!((a1.shape.as_slice(), a2.shape.as_slice()), (&[k, lat][..], &[lat, k][..]), "{quant}: expert {e}");
+            let (x1, x2, y1, y2) = (floats(model, &a1), floats(model, &a2), floats(&whole, &b1), floats(&whole, &b2));
+            // the kept neurons are the live ones and the first dead ones
+            let mut spare = k - (0..full).filter(|&c| alive(e, c)).count().min(k);
+            let cols: Vec<usize> = (0..full)
+                .filter(|&c| k == full || alive(e, c) || { let t = spare > 0; spare -= usize::from(t); t })
+                .collect();
+            assert_eq!(cols.len(), k);
+            let top = y2.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (i, &c) in cols.iter().enumerate() {
+                let (row, was) = (&x1[i * lat..(i + 1) * lat], &y1[c * lat..(c + 1) * lat]);
+                if quant == "q8_2f" {
+                    // its column field is fitted to all the rows there are
+                    assert!(row.iter().zip(was).all(|(a, b)| (a - b).abs() < 2e-3), "{quant}: expert {e} neuron {c}");
+                } else {
+                    assert_eq!(row, was, "{quant}: expert {e} neuron {c}");
+                }
+                for r in 0..lat {
+                    let (a, b) = (x2[r * k + i], y2[r * full + c]);
+                    assert!((a - b).abs() <= 0.2 * top, "{quant}: expert {e} w2[{r}][{c}]: {a} against {b}");
+                }
+            }
+        }
+        let mut pipe = cortiq_engine::Pipeline::from_model(&whole, cortiq_engine::SamplerConfig::default()).unwrap();
+        let base = pipe.prefill_next_logits(&[3, 17, 25, 42, 70, 99], None);
+        let (dot, na, nb) = logits.iter().zip(&base).fold((0f64, 0f64, 0f64), |(d, a, b), (&x, &y)| {
+            (d + x as f64 * y as f64, a + (x as f64).powi(2), b + (y as f64).powi(2))
+        });
+        let cos = dot / (na * nb).sqrt().max(1e-12);
+        eprintln!("[narrow experts] {quant}: cosine to the whole file {cos:.6}");
+        assert!(cos > 0.995, "{quant}: narrow against whole: cosine {cos}");
+    }
+
     #[test]
     fn convert_synthetic_safetensors_q4tp_and_q2tp_v2_and_run_pipeline() {
         use base64::Engine;
@@ -1691,7 +1812,17 @@ mod tests {
         let ix_hd = 32usize;
         let ne = 4usize;
         let lat = 32usize;
-        let exp_hd = 64usize;
+        let exp_hd = 768usize;
+        // live neurons of each expert: all, 350 (512 kept), 128 (256 kept), all but one (all kept)
+        let alive = |e: usize, c: usize| match e {
+            1 => c % 11 < 5,
+            2 => c % 6 == 1,
+            3 => c != 7,
+            _ => true,
+        };
+        let kept = [768usize, 512, 256, 768];
+        assert_eq!((0..exp_hd).filter(|&c| alive(1, c)).count().next_multiple_of(LIVE_STEP), kept[1]);
+        assert_eq!((0..exp_hd).filter(|&c| alive(2, c)).count().next_multiple_of(LIVE_STEP), kept[2]);
 
         let params = serde_json::json!({
             "dim": dim, "n_layers": 5, "head_dim": mqa_hd, "hidden_dim": hd_dense,
@@ -1799,7 +1930,11 @@ mod tests {
                 add_bf16(&mut blobs, format!("layers.{l}.shared_experts.w2.weight"), vec![dim, exp_hd], rvec(dim * exp_hd, 0.05));
                 for e in 0..ne {
                     for (wn, rows, cols) in [("w1", exp_hd, lat), ("w2", lat, exp_hd)] {
-                        let packed = mxfp4::quantize(&rvec(rows * cols, 0.08), rows, cols);
+                        let mut vals = rvec(rows * cols, 0.08);
+                        if wn == "w2" {
+                            vals.iter_mut().enumerate().filter(|(i, _)| !alive(e, i % cols)).for_each(|(_, v)| *v = 0.0);
+                        }
+                        let packed = mxfp4::quantize(&vals, rows, cols);
                         let (codes, scales) = mxfp4::planes(&packed, rows, cols);
                         blobs.push((format!("layers.{l}.experts.{e}.{wn}.weight"), "U8", vec![rows, cols / 2], codes.to_vec()));
                         blobs.push((format!("layers.{l}.experts.{e}.{wn}.weight_scale"), "U8", vec![rows, cols / 32], scales.to_vec()));
@@ -1838,6 +1973,7 @@ mod tests {
             let mut pipe = cortiq_engine::Pipeline::from_model(&model, cortiq_engine::SamplerConfig::default()).unwrap();
             let logits = pipe.prefill_next_logits(&[3, 17, 25, 42, 70, 99], None);
             assert_eq!(logits.len(), vocab);
+            narrow_experts_match_whole(&dir, quant, &model, &logits, &kept, &alive);
             assert!(logits.iter().all(|v| v.is_finite()), "{quant}: non-finite logits");
 
             if matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda" | "wgpu"))

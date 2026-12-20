@@ -133,6 +133,12 @@ pub mod features {
     /// Qwen3.6-MoE trunk and decode it autoregressively — fluent-looking
     /// garbage — so it must refuse instead. Derived from content.
     pub const BLOCK_DIFFUSION: u32 = 1 << 15;
+    /// Routed experts are stored without their dead neurons, each with its own
+    /// width (`mistral_large5`): a tensor's shape, not
+    /// `moe.moe_intermediate_size`, says how wide an expert is. A reader that
+    /// takes the common width for all would read past the matrices, so it must
+    /// refuse. Derived from content.
+    pub const NARROW_EXPERTS: u32 = 1 << 16;
 
     /// Features this reader implements today.
     pub const SUPPORTED: u32 = TENSOR_DIR
@@ -147,7 +153,8 @@ pub mod features {
         | DECISION
         | BOUNDED_STATE
         | GENOME
-        | BLOCK_DIFFUSION;
+        | BLOCK_DIFFUSION
+        | NARROW_EXPERTS;
 }
 
 /// Arch-name prefix of every decision profile (`cortiq-decision-ph-v1`,
@@ -1989,6 +1996,14 @@ pub fn derive_required_features(
     // A block-diffusion model must never be decoded token by token.
     if header.arch.block_diffusion.is_some() {
         f |= features::BLOCK_DIFFUSION;
+    }
+    // Experts cut to their live neurons: no common width to rely on.
+    if let Some(moe) = header.arch.moe.as_ref().filter(|_| header.arch.arch_name == "mistral_large5")
+        && entries.iter().any(|t| {
+            t.name.contains(".mlp.experts.") && t.name.ends_with(".w1.weight") && t.shape[0] != moe.moe_intermediate_size
+        })
+    {
+        f |= features::NARROW_EXPERTS;
     }
     f | crate::knowledge::knowledge_bits(header)
 }
