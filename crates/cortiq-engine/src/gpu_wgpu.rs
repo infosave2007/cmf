@@ -98,6 +98,8 @@ pub(crate) mod mhc;
 pub(crate) mod vres;
 pub mod dflash_dev;
 pub(crate) mod vit;
+/// Muse Glimmer's vision tower.
+pub(crate) mod muse_vit;
 pub(crate) mod gigaam;
 pub(crate) mod dory;
 /// Inkling-2-Mini's resident stack.
@@ -108,6 +110,8 @@ pub(crate) mod uocr;
 pub(crate) mod broute;
 #[cfg(target_os = "macos")]
 pub(crate) mod nocopy;
+/// Zero-copy Metal 4 `matmul2d` bridge for Apple9/Apple10 (M5) prompt GEMMs.
+pub(crate) mod metal4;
 // Kimi-Linear's KDA and MLA mixers on the token and batch graphs.
 pub(crate) mod kimi;
 // q4_tiled MoE experts in a split layout with row-blocked kernels.
@@ -25864,7 +25868,9 @@ fn weight_buffer_l(
         // at least as large as the requested payload; upgrade shorter cache
         // entries instead of returning a buffer whose tail does not exist.
         let old = e.bytes;
-        map.remove(&key);
+        if let Some(removed) = map.remove(&key) {
+            metal4::forget_buffer(&removed.buf);
+        }
         c.resident.fetch_sub(old, Ordering::Relaxed);
         crate::gpu::probe_note_cold();
     }
@@ -25946,7 +25952,9 @@ fn weight_buffer_l(
             };
             let worst = pick(false).or_else(|| pick(true));
             let Some((k, bytes)) = worst else { break };
-            map.remove(&k);
+            if let Some(removed) = map.remove(&k) {
+                metal4::forget_buffer(&removed.buf);
+            }
             RES_EVICTS.fetch_add(1, Ordering::Relaxed);
             freed += bytes;
         }
@@ -25970,7 +25978,7 @@ fn weight_buffer_l(
                                    // PCIe (~25 GB/s) every token. A plain create_buffer + staged write_buffer
                                    // lets the allocator pick DEVICE_LOCAL VRAM (~1 TB/s on a 4090). This is
                                    // THE discrete-GPU decode fix; on UMA it's a wash.
-    let buf = c.device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = metal4::create_buffer(c, &wgpu::BufferDescriptor {
         label: Some("q1-weights"),
         // Rounded up: write_buffer refuses a size that is not a multiple of
         // four, and a small q4tp payload need not be one. This only ever
@@ -56368,6 +56376,7 @@ pub fn coop8_active() -> bool {
 
 #[inline]
 fn begin_pass(enc: &mut wgpu::CommandEncoder) -> PassHandle {
+    metal4::flush();
     // A stage label set by the BT frame turns this pass into a timestamped
     // one; everything else stays on the cold path of one atomic load.
     let which = BT_TS_STAGE.load(std::sync::atomic::Ordering::Relaxed);
@@ -73544,7 +73553,7 @@ fn dsv4_global_moe_create_inner(
     let mk = |label: &'static str, plen: usize| -> Vec<wgpu::Buffer> {
         (0..segments)
             .map(|_| {
-                c.device.create_buffer(&wgpu::BufferDescriptor {
+                metal4::create_buffer(c, &wgpu::BufferDescriptor {
                     label: Some(label),
                     size: (segment_slots * plen) as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -80456,17 +80465,20 @@ fn const_buf(c: &Ctx, data: &[u8]) -> wgpu::Buffer {
         }
         return b.clone();
     }
-    let b = c.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("dsv4-const"),
-        size: data.len().max(4) as u64,
-        // COPY_SRC too: the compressor frame slices one window's worth of
-        // `ape` out of the parked table with a device-to-device copy,
-        // which beats re-uploading that slice every token.
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
+    let b = metal4::create_buffer(
+        c,
+        &wgpu::BufferDescriptor {
+            label: Some("dsv4-const"),
+            size: data.len().max(4) as u64,
+            // COPY_SRC too: the compressor frame slices one window's worth of
+            // `ape` out of the parked table with a device-to-device copy,
+            // which beats re-uploading that slice every token.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        },
+    );
     c.queue.write_buffer(&b, 0, data);
     m.insert(key, (b.clone(), fp));
     b
@@ -80512,7 +80524,7 @@ fn frame_buf_t(c: &Ctx, tag: u8, tok: usize, len_bytes: usize, upload: bool) -> 
     if upload {
         usage |= wgpu::BufferUsages::COPY_DST;
     }
-    let b = c.device.create_buffer(&wgpu::BufferDescriptor {
+    let b = metal4::create_buffer(c, &wgpu::BufferDescriptor {
         label: Some("dsv4-frame"),
         size: len_bytes.max(4) as u64,
         usage,
@@ -82339,20 +82351,24 @@ fn store_slot(c: &Ctx, tag: u8, kv: u64, li: usize, data: &[u8]) -> wgpu::Buffer
                 o.get().clone()
             }
             other => {
-                let b = c.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("dsv4-store-slot"),
-                    size,
-                    // COPY_SRC: the per-layer cold/post slots are read back
-                    // after a run — a slot the host can never read is a slot
-                    // that can only ever feed full-pack chains.
-                    usage: wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_DST
-                        | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                });
+                let b = metal4::create_buffer(
+                    c,
+                    &wgpu::BufferDescriptor {
+                        label: Some("dsv4-store-slot"),
+                        size,
+                        // COPY_SRC: the per-layer cold/post slots are read back
+                        // after a run — a slot the host can never read is a slot
+                        // that can only ever feed full-pack chains.
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    },
+                );
                 match other {
                     std::collections::hash_map::Entry::Occupied(mut o) => {
-                        o.insert(b.clone());
+                        let old = o.insert(b.clone());
+                        metal4::forget_buffer(&old);
                         // A cached bind group would otherwise outlive the
                         // buffer it names.
                         GREW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

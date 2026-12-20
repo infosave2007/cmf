@@ -38,6 +38,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | 地址 | 作用 |
 |---|---|
 | `POST /v1/chat/completions` | 一轮对话；`stream: true` 边生成边返回，以 `data: [DONE]` 结束 |
+| `POST /v1/responses` | 面向智能体的 OpenAI Responses API：函数、流式输出、由服务器保存的对话（[示例](SERVER.zh.md#智能体responses-api)） |
 | `POST /v1/completions` | 续写 `prompt` |
 | `GET /v1/models` | 所服务的模型 |
 | `GET /healthz` | 服务器运行时返回 200 |
@@ -816,6 +817,26 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `+ 按文件顺序加载 + 尾部页缓存预热` | 16.4 tok/s | 5 936 / 6 948 |
 | `+ 释放已加载页缓存 + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19.2 tok/s（TTFT 298.3 s） | 5 936 / 6 900 |
 | `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19.5 tok/s（热段 21.6–23.3） | 5 936 / 6 948 |
+
+### Muse Glimmer 的图片输入
+
+Muse Glimmer 1.5 30B 的视觉编码器（50 个块）放在一个文件里，所有量化版本共用：`muse-glimmer-1.5-30b.vision.cmf`
+（3.9 GB，f16），放在模型旁边即可自动找到（`CMF_MUSE_VISION` 指定其他路径，`0` 表示不使用）。转换需要原始发布中的
+`config.json`、`processor_config.json`、索引以及包含 `model.vision_*` 的分片。
+
+```bash
+cortiq convert --model Muse-Glimmer-1.5-30B --vision-sidecar --output muse-glimmer-1.5-30b.vision.cmf
+CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q2tp.cmf --image photo.jpg --prompt "图片里有什么？"
+CMF_GPU=cuda cortiq serve muse-glimmer-1.5-30b-q2tp.cmf --port 8080
+```
+
+- 图片按原始处理器的方式缩放（Lanczos，边长为 28 像素的整数倍），最多 4 096 个词元；`CMF_MUSE_IMAGE_MAX_PIXELS` 或
+  `--image-max-pixels` 可降低上限。图片数量不限，可出现在任意一轮；`cortiq serve` 接受 OpenAI 的 `image_url` 部分：
+  `data:` URL、`http(s)://` 链接或本地路径。
+- 编码器在 CUDA 和 Vulkan 上运行：显卡有 NVIDIA 矩阵单元时使用矩阵单元，否则使用普通算术。`CMF_MUSE_VISION_GPU=0` 让它留在处理器上。
+- 如果模型、草稿器和编码器一起放下后显卡仍有 2 GB 空闲，编码器就留在显卡上；否则每张图片都让各块依次经过两个 74 MB 的槽位
+  （`CMF_MUSE_VISION_KEEP=0|1` 手动决定）。最近图片的结果保存在内存中，因此聊天中每张图片只编码一次。
+- 在 NVIDIA L4 上，编码器留在显卡上时，187 个词元的图片用时 0.06 秒，726 个词元 0.31 秒，4 028 个词元 2.3 秒；经过槽位时分别为 0.42、0.46 和 2.5 秒。
 
 ### 四张 Tesla V100 上的 NemoChonk
 

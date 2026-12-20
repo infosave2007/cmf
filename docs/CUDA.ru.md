@@ -40,6 +40,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | адрес | что делает |
 |---|---|
 | `POST /v1/chat/completions` | реплика чата; `stream: true` отдаёт ответ по мере генерации и заканчивает его строкой `data: [DONE]` |
+| `POST /v1/responses` | Responses API OpenAI для агентов: функции, поток, диалоги на сервере ([пример](SERVER.ru.md#агенты-responses-api)) |
 | `POST /v1/completions` | продолжение текста `prompt` |
 | `GET /v1/models` | обслуживаемая модель |
 | `GET /healthz` | 200, пока сервер работает |
@@ -977,6 +978,29 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_DSV41_HOST=1 CMF_DSV41_RAM_RAW=1 CMF_D
 | `+ загрузка по смещениям файла + прогрев хвоста в page cache` | 16,4 ток/с | 5 936 / 6 948 |
 | `+ вытеснение загруженных страниц + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19,2 ток/с (TTFT 298,3 с) | 5 936 / 6 900 |
 | `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19,5 ток/с (21,6–23,3 тёплые чанки) | 5 936 / 6 948 |
+
+### Картинки для Muse Glimmer
+
+Кодировщик картинок Muse Glimmer 1.5 30B (50 блоков) лежит в одном файле для всех квантов,
+`muse-glimmer-1.5-30b.vision.cmf` (3,9 ГБ, f16), и находится рядом с моделью (`CMF_MUSE_VISION` задаёт другой путь, `0`
+отключает). Для конвертации нужны `config.json`, `processor_config.json`, индекс и шард с `model.vision_*` из релиза.
+
+```bash
+cortiq convert --model Muse-Glimmer-1.5-30B --vision-sidecar --output muse-glimmer-1.5-30b.vision.cmf
+CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q2tp.cmf --image photo.jpg --prompt "Что на картинке?"
+CMF_GPU=cuda cortiq serve muse-glimmer-1.5-30b-q2tp.cmf --port 8080
+```
+
+- Размер картинки меняется так же, как в процессоре релиза (Ланцош, стороны кратны 28 пикселям), не больше 4 096
+  токенов; `CMF_MUSE_IMAGE_MAX_PIXELS` или `--image-max-pixels` снижает этот предел. Картинок может быть сколько угодно,
+  в любой реплике; `cortiq serve` принимает части OpenAI `image_url`: `data:` URL, ссылку `http(s)://` или локальный путь.
+- Кодировщик работает на CUDA и на Vulkan: через матричные блоки NVIDIA, если они есть у карты, иначе обычной
+  арифметикой. `CMF_MUSE_VISION_GPU=0` оставляет его процессору.
+- Он остаётся на карте, если вместе с моделью и её драфтером оставляет свободными 2 ГБ; иначе его блоки для каждой
+  картинки проходят через два слота по 74 МБ (`CMF_MUSE_VISION_KEEP=0|1` решает это вручную). Строки последних картинок
+  хранятся в памяти, поэтому в чате картинка кодируется один раз.
+- На NVIDIA L4 кодировщик тратит 0,06 с на картинку в 187 токенов, 0,31 с на 726 и 2,3 с на 4 028, если остаётся на карте;
+  через слоты — 0,42, 0,46 и 2,5 с.
 
 ### NemoChonk на четырёх Tesla V100
 

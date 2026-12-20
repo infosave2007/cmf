@@ -70,6 +70,7 @@ print(r.choices[0].message.content)
 | endpoint | what it does |
 |---|---|
 | `POST /v1/chat/completions` | a chat turn; `stream: true` sends the answer as it is decoded, `tools` lets the model call functions |
+| `POST /v1/responses` | OpenAI's Responses API for agents ([example](SERVER.md#agents-the-responses-api)) |
 | `POST /v1/completions` | the continuation of a `prompt` |
 | `GET /v1/models` | the served model |
 | `GET /healthz` | 200 while the server is up |

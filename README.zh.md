@@ -117,6 +117,9 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 启动后，控制台会显示可打开的地址，以及在 ZCode、Cline 或 Open WebUI 中需要填写的设置。同一端口上的网页界面
 （英文、俄文、中文）提供聊天、每次回答的速度、API 请求监控，以及带复制按钮的设置：[docs/SERVER.zh.md](docs/SERVER.zh.md)。
 
+智能体可在同一端口使用 OpenAI 的 Responses API，`http://localhost:8080/v1/responses`：函数调用、流式输出，以及由服务器保存的对话。
+完整示例：[智能体](docs/SERVER.zh.md#智能体responses-api)。
+
 思考型模型的推理放在 `reasoning_content` 中，回答放在 `content` 中；`"reasoning_format": "none"` 让推理以
 `<think>…</think>` 的形式留在 `content` 中。
 

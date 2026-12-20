@@ -1693,6 +1693,17 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
+    // A Muse Glimmer file with its vision sidecar beside it and image parts in the request.
+    let mg_messages = if cortiq_engine::muse_vision::has_vision(state.runtime.model()) {
+        let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
+        match cortiq_engine::muse_vision::has_media(&messages) {
+            Ok(true) => Some(messages),
+            Ok(false) => None,
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+        }
+    } else {
+        None
+    };
     // A Mage-VL file with image parts in the request.
     let ov2_messages = if cortiq_engine::onevision2::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
@@ -1880,6 +1891,28 @@ pub(crate) async fn prepare_chat(
             }
         };
         nc_media = prepared.media;
+        (prepared.token_ids, None)
+    } else if let Some(messages) = mg_messages {
+        // Muse Glimmer with images: the tower runs before the stream opens, so a bad image is an HTTP 400.
+        if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "Muse Glimmer images cannot use a network split or cortiq.class_tokens"));
+        }
+        let slot = state.slots.acquire().await;
+        let tools = req.effective_tools().map(|t| t.to_vec());
+        let thinking = template_thinking;
+        let prepared = tokio::task::spawn_blocking(move || {
+            cortiq_engine::gpu::set_current_device(slot.device);
+            cortiq_engine::muse_vision::prepare_for_pipeline(&slot.pipe, &messages, tools.as_deref(), thinking, None)
+        }).await;
+        let prepared = match prepared {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+            Err(e) => {
+                tracing::error!("Muse Glimmer image preparation failed: {e}");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "Muse Glimmer image preparation failed"));
+            }
+        };
+        mimo_rows = prepared.rows;
         (prepared.token_ids, None)
     } else if let Some(messages) = ov2_messages {
         // Mage-VL with images: the tower runs before the stream opens, so a

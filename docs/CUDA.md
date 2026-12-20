@@ -40,6 +40,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 | endpoint | what it does |
 |---|---|
 | `POST /v1/chat/completions` | a chat turn; `stream: true` sends the answer as it is decoded and ends with `data: [DONE]` |
+| `POST /v1/responses` | OpenAI's Responses API for agents: functions, streaming, conversations kept by the server ([example](SERVER.md#agents-the-responses-api)) |
 | `POST /v1/completions` | the continuation of a `prompt` |
 | `GET /v1/models` | the served model |
 | `GET /healthz` | 200 while the server is up |
@@ -984,6 +985,29 @@ Measured on the full 400.5 GB `dsv41-1214-q4tp.cmf` (greedy 256 tokens, strictly
 | `+ file-order load + OS tail map` | 16.4 tok/s | 5 936 / 6 948 |
 | `+ evict loaded pages + CMF_DSV41_TAIL_WARM_GB=14 (DISK_PREFAULT=0)` | 19.2 tok/s (TTFT 298.3 s) | 5 936 / 6 900 |
 | `+ CMF_DSV41_TAIL_WARM_GB=14 + CMF_DSV41_DISK_PREFAULT=1` | 19.5 tok/s (21.6–23.3 warm chunks) | 5 936 / 6 948 |
+
+### Pictures for Muse Glimmer
+
+The vision encoder of Muse Glimmer 1.5 30B (50 blocks) lives in one file for every quant, `muse-glimmer-1.5-30b.vision.cmf`
+(3.9 GB, f16), found beside the model (`CMF_MUSE_VISION` names another path, `0` leaves it out). It needs
+`config.json`, `processor_config.json`, the index and the shard with `model.vision_*` of the release.
+
+```bash
+cortiq convert --model Muse-Glimmer-1.5-30B --vision-sidecar --output muse-glimmer-1.5-30b.vision.cmf
+CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q2tp.cmf --image photo.jpg --prompt "What is in this picture?"
+CMF_GPU=cuda cortiq serve muse-glimmer-1.5-30b-q2tp.cmf --port 8080
+```
+
+- A picture is resized as the release's processor does it (Lanczos, sides of whole 28-pixel cells) to at most 4 096
+  tokens; `CMF_MUSE_IMAGE_MAX_PIXELS` or `--image-max-pixels` lowers that. Any number of pictures, in any turn;
+  `cortiq serve` takes OpenAI `image_url` parts: a `data:` URL, an `http(s)://` link or a local path.
+- The encoder runs on CUDA and on Vulkan: through NVIDIA's matrix units where the card has them, in plain arithmetic
+  elsewhere. `CMF_MUSE_VISION_GPU=0` leaves it to the processor.
+- It stays on the card when the model, its drafter and the encoder leave 2 GB of it free; else its blocks pass through
+  two 74 MB slots for each picture (`CMF_MUSE_VISION_KEEP=0|1` decides it). The rows of the last pictures are kept in
+  memory, so a chat encodes a picture once.
+- On an NVIDIA L4 the encoder takes 0.06 s for a picture of 187 tokens, 0.31 s for 726 and 2.3 s for 4 028 when it stays on
+  the card; through the slots 0.42, 0.46 and 2.5 s.
 
 ### NemoChonk on four Tesla V100
 

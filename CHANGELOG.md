@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Muse Glimmer 1.5 30B reads pictures: `muse-glimmer-1.5-30b.vision.cmf`, the release's vision encoder (50 blocks, f16),
+  serves every quant, is found beside the model (`CMF_MUSE_VISION` names another path) and is written by
+  `cortiq convert --vision-sidecar`. `cortiq run --image` and `cortiq serve` (OpenAI `image_url` parts) take any number
+  of pictures, up to 4 096 tokens each (`CMF_MUSE_IMAGE_MAX_PIXELS`). The encoder runs on CUDA and Vulkan; it stays on
+  the card when there is room beside the model, else its blocks pass through two slots (`CMF_MUSE_VISION_KEEP=0|1`).
+  On an NVIDIA L4 it takes 0.06 s for a picture of 187 tokens and 2.3 s for one of 4 028 on CUDA, 0.10 s and 2.7 s on
+  Vulkan.
+
 ### Changed
 - NemoChonk on several cards with experts in host memory: Flash `q4tp` on four Tesla V100 goes from 16.8 to 48.2 tok/s
   on four fixed prompts, and gives 38.1 on prompts its routing profile has never seen. The host's experts are split

@@ -6552,6 +6552,74 @@ pub fn nemochonk_vit_forward(a: &NcVitArgs<'_>) -> Option<Vec<f32>> {
     }
 }
 
+/// A block of Muse Glimmer's tower as its sidecar stores it: f16 matrices (`[rows, cols]`, row by row), f32 norms and
+/// biases. `full`: it attends over the whole picture, else inside its windows.
+pub struct MuseVitLayer<'a> {
+    pub ln1: [&'a [f32]; 2],
+    pub qkv: &'a [u8],
+    pub qkv_b: &'a [f32],
+    pub proj: &'a [u8],
+    pub proj_b: &'a [f32],
+    pub ln2: [&'a [f32]; 2],
+    pub fc1: &'a [u8],
+    pub fc1_b: &'a [f32],
+    pub fc2: &'a [u8],
+    pub fc2_b: &'a [f32],
+    pub full: bool,
+}
+
+/// Muse Glimmer's tower from its embedded patches to the text model's rows before their last norm ([`muse_vit`]).
+pub struct MuseVitArgs<'a> {
+    /// Whose weights these are: a tower kept on the card is found by it.
+    pub key: u64,
+    /// Leave the weights on the card after the picture.
+    pub keep: bool,
+    /// `[n, hidden]` in window order.
+    pub x: &'a [f32],
+    pub layers: Vec<MuseVitLayer<'a>>,
+    /// Where each window starts, and `n`.
+    pub bounds: &'a [usize],
+    /// `[n, head_dim / 2]`, the rotary tables of the split halves.
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+    /// Each token's four patches.
+    pub cells: &'a [u32],
+    pub ln_post: [&'a [f32]; 2],
+    /// The adapter's two matrices and the projection, f16: GELU after the first two, no biases.
+    pub tail: [&'a [u8]; 3],
+    pub hidden: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub adapter: usize,
+    pub text_hidden: usize,
+    pub eps: f32,
+    pub prof: bool,
+}
+
+/// The tower on the card: `[tokens, text_hidden]`; None = refused, the caller runs the host's path.
+#[allow(unused_variables)]
+pub fn muse_vit(a: &MuseVitArgs<'_>) -> Option<Vec<f32>> {
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::muse_vit::forward(a),
+        #[cfg(feature = "gpu")]
+        Backend::Wgpu => crate::gpu_wgpu::muse_vit::forward(a),
+        _ => None,
+    }
+}
+
+/// One f32 product of that tower's host path, `y[n×m] = x[n×k] · wᵀ[m×k]`, on Apple's GPU; `false` elsewhere. Not through
+/// [`vision_gemm_nt`]: CUDA keeps the matrices of that call by their address, and here one buffer holds block after block.
+#[allow(unused_variables)]
+pub fn muse_vit_gemm(x: &[f32], w: &[f32], y: &mut [f32], n: usize, k: usize, m: usize) -> bool {
+    match backend() {
+        #[cfg(target_os = "macos")]
+        Backend::Metal => crate::gpu_metal::egemma2::gemm_nt(x, w, y, n, k, m),
+        _ => false,
+    }
+}
+
 /// The encoder layers of a vision tower resident on the device, `x`
 /// (`[n, d]`) in place. `false` = refused; the caller runs its per-op
 /// path. `CMF_VIT_RESIDENT=0` declines.

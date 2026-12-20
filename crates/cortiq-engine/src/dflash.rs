@@ -471,6 +471,12 @@ impl Parts {
     pub(crate) fn succ(&self) -> &[u8] {
         self.model.entry_bytes(&self.model.tensors[self.books[1]])
     }
+
+    /// Backing model archive and `(pred, succ)` tensor indices for zero-copy host selector walk.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn book_refs(&self) -> (Arc<CmfModel>, usize, usize) {
+        (self.model.clone(), self.books[0], self.books[1])
+    }
 }
 
 /// Whether the sidecar `side` drafts for `main`: its geometry, and the trunk it was converted for.

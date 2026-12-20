@@ -7975,7 +7975,7 @@ fn build_minimax_m3_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch
     })
 }
 
-fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
+pub(crate) fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
     // Haru: the language model is Qwen3.5 text (`lm`); the speech parts
     // ride in provenance and under `haru.*`.
     if config.get("model_type").and_then(|v| v.as_str()) == Some("haru") {
