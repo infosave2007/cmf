@@ -23,7 +23,7 @@ HARNESS / ZCODE SETTINGS:
   Model ID:           lfm2.5-2.6b-q4tp
   Context window:     32768 (the model allows 131072: set CMF_MAX_SEQ to raise it)
   Max output tokens:  8192 (recommended)
-  The client sets the reply limit; a request without one gets 256 tokens.
+  The client sets the reply limit; a request without one gets 8192 tokens.
   The limit is bounded by the free context: leave room for the request,
   the history and the model's reasoning.
 ==================================================================================
@@ -76,7 +76,8 @@ saved, and the page shows it as fixed.
 ZCode, Cline, Open WebUI and any other program that takes an OpenAI-compatible address ask for the same fields: copy them
 from the block or from `/connect`. The server answers to any model name and any key.
 
-Set the app's reply limit (Max output tokens, `max_tokens`): a request without one is cut at 256 tokens.
+Set the app's reply limit (Max output tokens, `max_tokens`): a request without one gets the file's own limit, or
+a quarter of the context, at most 32 768 tokens.
 
 ## Agents: the Responses API
 
@@ -120,7 +121,8 @@ print(r.output_text)
 - A picture is an `input_image` part, for a model that reads pictures.
 - `tools` takes functions only. OpenAI's hosted tools (`web_search`, `code_interpreter` and others) get a 400: there is
   nothing on this computer to run them.
-- Without `max_output_tokens` an answer is cut at 256 tokens.
+- Without `max_output_tokens` an answer gets the same limit as in the chat API: a quarter of the context, at most
+  32 768 tokens.
 
 ## HTTP API
 
@@ -150,6 +152,25 @@ pictures sent as `data:` URLs included) and conversations live in memory, the ne
 conversations, each kind within 128 MiB (`CMF_RESPONSES_STORE_MB=N` sets N MiB); the oldest leave first. A response
 with `store: false` is not kept (a `background` one always is, and a `conversation` still gets its turns). They are
 gone when the server stops.
+
+## Running in the background
+
+The server has no background mode of its own: the shell starts it so that it outlives the terminal. On macOS and Linux:
+
+```bash
+(trap '' HUP; exec cortiq serve model.cmf --port 8080) > cortiq.log 2>&1 < /dev/null &
+```
+
+On macOS, `nohup` may stop with `can't detach from console` when a script, an agent or an SSH session starts it; the line
+above does without `nohup`. `screen -dmS cortiq cortiq serve model.cmf --port 8080` works too, and `screen -r cortiq` shows
+the console.
+
+The port opens once the model is loaded, which takes a while for a large file. Wait for it rather than for a fixed time,
+and look in `cortiq.log` if it does not come:
+
+```bash
+until curl -sf http://127.0.0.1:8080/health > /dev/null; do sleep 2; done; echo ready
+```
 
 ## Who can reach it
 

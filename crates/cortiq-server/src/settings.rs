@@ -261,7 +261,7 @@ async fn describe(st: &AppState, refused: Option<&str>) -> serde_json::Value {
         // What a request gets with nothing set here.
         "model_answers": {
             "temperature": file.temperature, "top_p": file.top_p, "top_k": file.top_k,
-            "repetition_penalty": file.repetition_penalty, "max_tokens": crate::openai::default_budget(model),
+            "repetition_penalty": file.repetition_penalty, "max_tokens": crate::openai::default_budget(model, st.info.context_window),
         },
         "now": {
             "context": st.info.context_window, "model_context": st.info.model_context,

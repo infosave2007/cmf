@@ -173,6 +173,12 @@ pub struct ServerInfo {
     pub default_max_tokens: usize,
 }
 
+/// An answer's limit in a context of so many positions: 32768, or a quarter of a smaller context, so that the request
+/// and the history keep their room.
+pub(crate) fn recommended_output(context: usize) -> usize {
+    (context / 4).clamp(1, 32_768)
+}
+
 impl ServerInfo {
     /// The facts of a loaded model: `path` as given to `serve`, `context`
     /// as the pipeline holds it.
@@ -181,14 +187,13 @@ impl ServerInfo {
             model_id: model_id_of(path),
             context_window: context,
             model_context: model.arch().max_position_embeddings,
-            default_max_tokens: openai::default_budget(model),
+            default_max_tokens: openai::default_budget(model, context),
         }
     }
 
-    /// An answer limit to set in a client: 32768, or a quarter of a smaller
-    /// context, so that the request and the history keep their room.
+    /// An answer limit to set in a client.
     pub fn max_output(&self) -> usize {
-        (self.context_window / 4).clamp(1, 32_768)
+        recommended_output(self.context_window)
     }
 
     fn connection(&self, state: &AppState) -> serde_json::Value {

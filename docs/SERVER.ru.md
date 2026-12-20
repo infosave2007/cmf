@@ -23,7 +23,7 @@ HARNESS / ZCODE SETTINGS:
   Model ID:           lfm2.5-2.6b-q4tp
   Context window:     32768 (the model allows 131072: set CMF_MAX_SEQ to raise it)
   Max output tokens:  8192 (recommended)
-  The client sets the reply limit; a request without one gets 256 tokens.
+  The client sets the reply limit; a request without one gets 8192 tokens.
   The limit is bounded by the free context: leave room for the request,
   the history and the model's reasoning.
 ==================================================================================
@@ -76,7 +76,8 @@ HARNESS / ZCODE SETTINGS:
 ZCode, Cline, Open WebUI и любая другая программа, которая принимает адрес, совместимый с OpenAI, спрашивают одни и те же
 поля: скопируйте их из рамки в консоли или со страницы `/connect`. Сервер отвечает на любое имя модели и любой ключ.
 
-Задайте в программе предел ответа (Max output tokens, `max_tokens`): запрос без него обрывается на 256 токенах.
+Задайте в программе предел ответа (Max output tokens, `max_tokens`): запрос без него получает предел из
+файла модели, а если его там нет, то четверть контекста, но не больше 32 768 токенов.
 
 ## Агенты: Responses API
 
@@ -120,7 +121,7 @@ print(r.output_text)
 - Картинка — это часть `input_image`, если модель читает картинки.
 - В `tools` можно передавать только функции. На встроенные инструменты OpenAI (`web_search`, `code_interpreter` и другие)
   сервер отвечает 400: выполнять их на этом компьютере нечем.
-- Без `max_output_tokens` ответ обрывается на 256 токенах.
+- Без `max_output_tokens` предел такой же, как в API чата: четверть контекста, но не больше 32 768 токенов.
 
 ## HTTP API
 
@@ -150,6 +151,25 @@ Responses API тексты хранит — для `previous_response_id` и `co
 пределах 128 МиБ (`CMF_RESPONSES_STORE_MB=N` задаёт N МиБ); первыми уходят самые старые. Ответ с `store: false` не
 сохраняется (фоновый `background` сохраняется всегда, а в `conversation` его реплики всё равно попадают). После
 остановки сервера их нет.
+
+## Запуск в фоне
+
+Своего фонового режима у сервера нет: оболочка запускает его так, чтобы он пережил закрытие терминала. На macOS и Linux:
+
+```bash
+(trap '' HUP; exec cortiq serve model.cmf --port 8080) > cortiq.log 2>&1 < /dev/null &
+```
+
+На macOS `nohup` может остановиться с ошибкой `can't detach from console`, если его запускает скрипт, агент или сеанс SSH;
+строка выше обходится без `nohup`. Подойдёт и `screen -dmS cortiq cortiq serve model.cmf --port 8080`, а `screen -r cortiq`
+покажет консоль.
+
+Порт открывается, когда модель загружена; большой файл загружается не сразу. Ждите открытия порта, а не заданное время, и
+смотрите `cortiq.log`, если порт не открылся:
+
+```bash
+until curl -sf http://127.0.0.1:8080/health > /dev/null; do sleep 2; done; echo ready
+```
 
 ## Кому доступен сервер
 
