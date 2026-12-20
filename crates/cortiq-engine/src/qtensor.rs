@@ -8369,24 +8369,29 @@ pub(crate) fn q4tp_host_groups_enabled(_cols: usize) -> bool {
 /// the activations once per input, not once per weight row. A 256-bit load
 /// spans two groups, so a lane-local transpose of four loads puts the even
 /// groups in the low half and the odd ones in the high half.
+///
+/// `fma`: for the FMA kernel, which leaves the weight of nibble `j` of its
+/// 32-bit word where it is, at 16^j times its value; the activations that
+/// meet it are 2^28 / 16^j times theirs, so every product is 2^28 times the
+/// plain one, to the bit.
 #[cfg(target_arch = "x86_64")]
-fn q4tp_float_groups_input_into(x: &[f32], packed: &mut Vec<f32>) {
+fn q4tp_float_groups_input_into(x: &[f32], packed: &mut Vec<f32>, fma: bool) {
     debug_assert_eq!(x.len() % (8 * GROUP_SIZE), 0);
-    packed.clear();
-    packed.reserve(x.len());
-    for block in x.chunks_exact(8 * GROUP_SIZE) {
-        for k in 0..GROUP_SIZE {
-            for g in [0, 2, 4, 6, 1, 3, 5, 7] {
-                packed.push(block[g * GROUP_SIZE + k]);
+    packed.resize(x.len(), 0.0);
+    for (block, dst) in x.chunks_exact(8 * GROUP_SIZE).zip(packed.chunks_exact_mut(8 * GROUP_SIZE)) {
+        for (k, lane) in dst.chunks_exact_mut(8).enumerate() {
+            let up = if fma { (1u32 << (28 - 4 * (k % 8))) as f32 } else { 1.0 };
+            for (d, g) in lane.iter_mut().zip([0, 2, 4, 6, 1, 3, 5, 7]) {
+                *d = block[g * GROUP_SIZE + k] * up;
             }
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn q4tp_float_groups_input(x: &[f32]) -> Vec<f32> {
+fn q4tp_float_groups_input(x: &[f32], fma: bool) -> Vec<f32> {
     let mut packed = Vec::with_capacity(x.len());
-    q4tp_float_groups_input_into(x, &mut packed);
+    q4tp_float_groups_input_into(x, &mut packed, fma);
     packed
 }
 
@@ -8484,66 +8489,96 @@ fn q4tp_host_fma_enabled(cols: usize) -> bool {
 /// accumulates even and odd products separately; the ordered variant must
 /// instead round both products and sum each pair before adding it to ga.
 /// The arithmetic choice is compile-time, not a branch in the dot loop.
+/// The FMA variant masks a nibble out and takes its offset off in place: two
+/// shifts a nibble would both wait for the one port that shifts on Haswell and
+/// Broadwell. Its inputs are packed with `fma`. R rows from `r` on go side by
+/// side: their chains of sums fill the cycles one row's chain waits for
+/// itself, and every row keeps its own order of sums.
 ///
 /// # Safety
-/// Caller must ensure `avx2` + `fma`, `gpr % 8 == 0`, valid `nib` row `r`, valid `scales[..gpr]`,
+/// Caller must ensure `avx2` + `fma`, `gpr % 8 == 0`, valid `nib` rows `r..r + R`, valid `scales[..R * gpr]`,
 /// and `B` packed inputs of length >= `gpr * GROUP_SIZE`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn q4tp_rows_float_multi_avx2<const B: usize, const FMA: bool>(
+unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: bool>(
     nib: &[u8],
     r: usize,
     gpr: usize,
     xps: [&[f32]; B],
     scales: &[f32],
-    out: &mut [f32; B],
+    out: &mut [[f32; B]; R],
 ) {
     use core::arch::x86_64::*;
     debug_assert_eq!(gpr % 8, 0);
-    debug_assert!(nib.len() >= (r + 1) * gpr * Q4TP_NIB);
-    debug_assert!(scales.len() >= gpr);
-    let mut acc = [0.0f32; B];
+    debug_assert!(nib.len() >= (r + R) * gpr * Q4TP_NIB);
+    debug_assert!(scales.len() >= R * gpr);
+    let mut acc = [[0.0f32; B]; R];
     unsafe {
         let base_w = nib.as_ptr().add(r * gpr * Q4TP_NIB);
         for gi in (0..gpr).step_by(8) {
-            let w = base_w.add(gi * Q4TP_NIB);
-            if gi + 16 < gpr {
-                _mm_prefetch::<_MM_HINT_T0>(w.add(256).cast());
-                _mm_prefetch::<_MM_HINT_T0>(w.add(320).cast());
+            let mut words = [[_mm256_setzero_si256(); 4]; R];
+            for (q, words) in words.iter_mut().enumerate() {
+                let w = base_w.add((q * gpr + gi) * Q4TP_NIB);
+                if R > 1 {
+                    // the same place R rows on: a short row ends before the
+                    // processor has seen a stream in it
+                    let on = w.wrapping_add(R * gpr * Q4TP_NIB);
+                    _mm_prefetch::<_MM_HINT_T0>(on.cast());
+                    _mm_prefetch::<_MM_HINT_T0>(on.wrapping_add(64).cast());
+                } else if gi + 16 < gpr {
+                    _mm_prefetch::<_MM_HINT_T0>(w.add(256).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(w.add(320).cast());
+                }
+                let a = _mm256_loadu_si256(w.cast());
+                let b = _mm256_loadu_si256(w.add(32).cast());
+                let c = _mm256_loadu_si256(w.add(64).cast());
+                let d = _mm256_loadu_si256(w.add(96).cast());
+                let ab0 = _mm256_unpacklo_epi32(a, b);
+                let ab1 = _mm256_unpackhi_epi32(a, b);
+                let cd0 = _mm256_unpacklo_epi32(c, d);
+                let cd1 = _mm256_unpackhi_epi32(c, d);
+                *words = [
+                    _mm256_unpacklo_epi64(ab0, cd0),
+                    _mm256_unpackhi_epi64(ab0, cd0),
+                    _mm256_unpacklo_epi64(ab1, cd1),
+                    _mm256_unpackhi_epi64(ab1, cd1),
+                ];
             }
-            let a = _mm256_loadu_si256(w.cast());
-            let b = _mm256_loadu_si256(w.add(32).cast());
-            let c = _mm256_loadu_si256(w.add(64).cast());
-            let d = _mm256_loadu_si256(w.add(96).cast());
-            let ab0 = _mm256_unpacklo_epi32(a, b);
-            let ab1 = _mm256_unpackhi_epi32(a, b);
-            let cd0 = _mm256_unpacklo_epi32(c, d);
-            let cd1 = _mm256_unpackhi_epi32(c, d);
-            let words = [
-                _mm256_unpacklo_epi64(ab0, cd0),
-                _mm256_unpackhi_epi64(ab0, cd0),
-                _mm256_unpacklo_epi64(ab1, cd1),
-                _mm256_unpackhi_epi64(ab1, cd1),
-            ];
             let xor88 = _mm256_set1_epi8(0x88u8 as i8);
-            let mut ga = [_mm256_setzero_ps(); B];
-            let mut gb = [_mm256_setzero_ps(); B];
-            for (k, word) in words.into_iter().enumerate() {
+            let mut ga = [[_mm256_setzero_ps(); B]; R];
+            let mut gb = [[_mm256_setzero_ps(); B]; R];
+            for k in 0..4 {
                 let xoff = gi * GROUP_SIZE + k * 64;
-                let signed = _mm256_xor_si256(word, xor88);
                 macro_rules! pair_b {
                     ($i:literal) => {{
-                        let fl = _mm256_cvtepi32_ps(_mm256_srai_epi32::<28>(_mm256_slli_epi32::<{28 - 8 * $i}>(signed)));
-                        let fh = _mm256_cvtepi32_ps(_mm256_srai_epi32::<28>(_mm256_slli_epi32::<{24 - 8 * $i}>(signed)));
-                        for bi in 0..B {
-                            let x = xps[bi].as_ptr().add(xoff + 16 * $i);
-                            if FMA {
-                                ga[bi] = _mm256_fmadd_ps(fl, _mm256_loadu_ps(x), ga[bi]);
-                                gb[bi] = _mm256_fmadd_ps(fh, _mm256_loadu_ps(x.add(8)), gb[bi]);
+                        for q in 0..R {
+                            let word = words[q][k];
+                            let (fl, fh) = if FMA {
+                                let in_place = |j: u32| {
+                                    let (mask, eight) = ((0xFu32 << (4 * j)) as i32, (8u32 << (4 * j)) as i32);
+                                    _mm256_cvtepi32_ps(_mm256_sub_epi32(
+                                        _mm256_and_si256(word, _mm256_set1_epi32(mask)),
+                                        _mm256_set1_epi32(eight),
+                                    ))
+                                };
+                                (in_place(2 * $i), in_place(2 * $i + 1))
                             } else {
-                                let lo = _mm256_mul_ps(fl, _mm256_loadu_ps(x));
-                                let hi = _mm256_mul_ps(fh, _mm256_loadu_ps(x.add(8)));
-                                ga[bi] = _mm256_add_ps(ga[bi], _mm256_add_ps(lo, hi));
+                                let signed = _mm256_xor_si256(word, xor88);
+                                (
+                                    _mm256_cvtepi32_ps(_mm256_srai_epi32::<28>(_mm256_slli_epi32::<{28 - 8 * $i}>(signed))),
+                                    _mm256_cvtepi32_ps(_mm256_srai_epi32::<28>(_mm256_slli_epi32::<{24 - 8 * $i}>(signed))),
+                                )
+                            };
+                            for bi in 0..B {
+                                let x = xps[bi].as_ptr().add(xoff + 16 * $i);
+                                if FMA {
+                                    ga[q][bi] = _mm256_fmadd_ps(fl, _mm256_loadu_ps(x), ga[q][bi]);
+                                    gb[q][bi] = _mm256_fmadd_ps(fh, _mm256_loadu_ps(x.add(8)), gb[q][bi]);
+                                } else {
+                                    let lo = _mm256_mul_ps(fl, _mm256_loadu_ps(x));
+                                    let hi = _mm256_mul_ps(fh, _mm256_loadu_ps(x.add(8)));
+                                    ga[q][bi] = _mm256_add_ps(ga[q][bi], _mm256_add_ps(lo, hi));
+                                }
                             }
                         }
                     }};
@@ -8554,15 +8589,21 @@ unsafe fn q4tp_rows_float_multi_avx2<const B: usize, const FMA: bool>(
                 pair_b!(3);
             }
             let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-            let scv = _mm256_loadu_ps(scales.as_ptr().add(gi));
-            for bi in 0..B {
-                let sum = if FMA { _mm256_add_ps(ga[bi], gb[bi]) } else { ga[bi] };
-                let ordered = _mm256_permutevar8x32_ps(sum, perm);
-                let scaled = _mm256_mul_ps(ordered, scv);
-                let mut terms = [0.0f32; 8];
-                _mm256_storeu_ps(terms.as_mut_ptr(), scaled);
-                for t in terms {
-                    acc[bi] += t;
+            for q in 0..R {
+                let scv = _mm256_loadu_ps(scales.as_ptr().add(q * gpr + gi));
+                for bi in 0..B {
+                    let sum = if FMA {
+                        _mm256_mul_ps(_mm256_add_ps(ga[q][bi], gb[q][bi]), _mm256_set1_ps(1.0 / (1u32 << 28) as f32))
+                    } else {
+                        ga[q][bi]
+                    };
+                    let ordered = _mm256_permutevar8x32_ps(sum, perm);
+                    let scaled = _mm256_mul_ps(ordered, scv);
+                    let mut terms = [0.0f32; 8];
+                    _mm256_storeu_ps(terms.as_mut_ptr(), scaled);
+                    for t in terms {
+                        acc[q][bi] += t;
+                    }
                 }
             }
         }
@@ -8589,18 +8630,32 @@ unsafe fn q4tp_host_float_chunk<const B: usize, const FMA: bool>(
             let ids = [r, r + 1, r + 2, r + 3];
             unsafe {
                 q4tp_scales_lanes(&[v; 4][..n], &ids[..n], gpr, sc);
-                for i in 0..n {
-                    let mut vals = [0.0f32; B];
-                    q4tp_rows_float_multi_avx2::<B, FMA>(
-                        v.nib,
-                        r + i,
-                        gpr,
-                        xps,
-                        &sc[i * gpr..(i + 1) * gpr],
-                        &mut vals,
-                    );
+                // sixteen registers hold the sums of four rows of one input,
+                // or of two rows of up to three
+                let mut i = 0;
+                if FMA && B == 1 && n == 4 {
+                    let mut vals = [[0.0f32; B]; 4];
+                    q4tp_rows_float_multi_avx2::<4, B, FMA>(v.nib, r, gpr, xps, sc, &mut vals);
+                    for (q, vals) in vals.iter().enumerate() {
+                        *out.at(out_off * rows + r + q) = vals[0];
+                    }
+                    i = 4;
+                }
+                while FMA && B <= 3 && i + 2 <= n {
+                    let mut vals = [[0.0f32; B]; 2];
+                    q4tp_rows_float_multi_avx2::<2, B, FMA>(v.nib, r + i, gpr, xps, &sc[i * gpr..(i + 2) * gpr], &mut vals);
+                    for (q, vals) in vals.iter().enumerate() {
+                        for bi in 0..B {
+                            *out.at((out_off + bi) * rows + r + i + q) = vals[bi];
+                        }
+                    }
+                    i += 2;
+                }
+                for i in i..n {
+                    let mut vals = [[0.0f32; B]; 1];
+                    q4tp_rows_float_multi_avx2::<1, B, FMA>(v.nib, r + i, gpr, xps, &sc[i * gpr..(i + 1) * gpr], &mut vals);
                     for bi in 0..B {
-                        *out.at((out_off + bi) * rows + r + i) = vals[bi];
+                        *out.at((out_off + bi) * rows + r + i) = vals[0][bi];
                     }
                 }
             }
@@ -8825,7 +8880,7 @@ pub(crate) fn tiledp_rows_host(
             if q4tp_host_fma_enabled(cols) {
                 Q4TP_XP_TLS.with(|cell| {
                     let mut xp = cell.borrow_mut();
-                    q4tp_float_groups_input_into(x, &mut xp);
+                    q4tp_float_groups_input_into(x, &mut xp, true);
                     let xp_slice: &[f32] = &xp;
                     let run = |start: usize, end: usize| {
                         // SAFETY: `q4tp_host_fma_enabled` verified AVX2 + FMA and 8-group alignment.
@@ -8897,10 +8952,10 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
         let xi: Vec<usize> = sets.iter().map(|s| s.x).collect();
         let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
         #[cfg(target_arch = "x86_64")]
-        let packed = q4tp_host_groups_enabled(cols)
-            .then(|| xs.iter().map(|x| q4tp_float_groups_input(&x[..cols])).collect::<Vec<_>>());
-        #[cfg(target_arch = "x86_64")]
         let use_fma = q4tp_host_fma_enabled(cols);
+        #[cfg(target_arch = "x86_64")]
+        let packed = q4tp_host_groups_enabled(cols)
+            .then(|| xs.iter().map(|x| q4tp_float_groups_input(&x[..cols], use_fma)).collect::<Vec<_>>());
         let (views, first, xi, outs) = (&views, &first, &xi, &outs);
         let run = move |start: usize, end: usize| {
             let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
@@ -9010,6 +9065,14 @@ pub(crate) fn tiledp_rows_host_many(sets: &mut [HostRows<'_>], xs: &[&[f32]], co
     true
 }
 
+/// Where the host experts' time goes, while `HOST_PROF_ON`: nanoseconds of the
+/// pool's jobs, of work summed over the threads, of the threads' late starts
+/// summed, and the number of jobs.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) static HOST_PROF_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) static HOST_PROF: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Multi-row payload for `tiledp_matmat_host_many`: a q4tp payload's `rows`
 /// against one or more inputs (`xs[i]` for `i in x_offs`), into `out`
 /// (`[x_offs.len()][rows]`).
@@ -9030,6 +9093,20 @@ pub(crate) fn tiledp_matmat_host_many(
     cols: usize,
     pool: Option<&Pool>,
     exact: bool,
+) -> bool {
+    tiledp_matmat_host_many_then(sets, xs, cols, pool, exact, None)
+}
+
+/// `tiledp_matmat_host_many`, with `then` over every finished stretch of
+/// output rows on the thread that computed it: an activation applied
+/// afterwards would be one thread's work while the others wait.
+pub(crate) fn tiledp_matmat_host_many_then(
+    sets: &mut [HostBatch<'_>],
+    xs: &[&[f32]],
+    cols: usize,
+    pool: Option<&Pool>,
+    exact: bool,
+    then: Option<&(dyn Fn(&mut [f32]) + Sync)>,
 ) -> bool {
     if cols % GROUP_SIZE != 0 || xs.iter().any(|x| x.len() < cols) {
         return false;
@@ -9093,6 +9170,12 @@ pub(crate) fn tiledp_matmat_host_many(
                             put(bi, dot_q2tp_row_i8(v.nib, r, gpr, &q2s[xis[bi]], sc));
                         }
                     }
+                    if let Some(then) = then {
+                        for bi in 0..bx {
+                            // SAFETY: the stretch this worker has just written.
+                            then(unsafe { std::slice::from_raw_parts_mut(out.at(bi * rows + a), b - a) });
+                        }
+                    }
                     i += 1;
                 }
             });
@@ -9127,7 +9210,8 @@ pub(crate) fn tiledp_matmat_host_many(
         if sets.is_empty() {
             return true;
         }
-        let packed: Vec<Vec<f32>> = xs.iter().map(|x| q4tp_float_groups_input(&x[..cols])).collect();
+        let use_fma = q4tp_host_fma_enabled(cols);
+        let packed: Vec<Vec<f32>> = xs.iter().map(|x| q4tp_float_groups_input(&x[..cols], use_fma)).collect();
         let mut first = vec![0usize; sets.len() + 1];
         for (i, s) in sets.iter().enumerate() {
             first[i + 1] = first[i] + s.rows;
@@ -9137,7 +9221,6 @@ pub(crate) fn tiledp_matmat_host_many(
             .map(|s| s.x_offs.iter().map(|&xi| packed[xi].as_slice()).collect())
             .collect();
         let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
-        let use_fma = q4tp_host_fma_enabled(cols);
         let run = |start: usize, end: usize| {
             let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
             while i + 1 < first.len() && first[i] < end {
@@ -9152,11 +9235,32 @@ pub(crate) fn tiledp_matmat_host_many(
                     } else {
                         q4tp_host_float_multi_dispatch::<false>(v, a, b, xps, cols, rows, out);
                     }
+                    if let Some(then) = then {
+                        for bi in 0..xps.len() {
+                            then(std::slice::from_raw_parts_mut(out.at(bi * rows + a), b - a));
+                        }
+                    }
                 }
                 i += 1;
             }
         };
-        dispatch_rows(pool, first[sets.len()], &run);
+        use std::sync::atomic::Ordering::Relaxed;
+        if !HOST_PROF_ON.load(Relaxed) {
+            dispatch_rows(pool, first[sets.len()], &run);
+            return true;
+        }
+        let t0 = std::time::Instant::now();
+        let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+        dispatch_rows(pool, first[sets.len()], &|start, end| {
+            let t = std::time::Instant::now();
+            if seen.lock().unwrap().insert(std::thread::current().id()) {
+                HOST_PROF[2].fetch_add((t - t0).as_nanos() as u64, Relaxed);
+            }
+            run(start, end);
+            HOST_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        });
+        HOST_PROF[0].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        HOST_PROF[3].fetch_add(1, Relaxed);
         true
     }
 }
@@ -9196,7 +9300,7 @@ pub(crate) fn tiledp_matmat_host(
                     // Every token ends at an eight-group boundary, so one
                     // transpose of the whole batch preserves its row layout.
                     let mut xp = cell.borrow_mut();
-                    q4tp_float_groups_input_into(xs, &mut xp);
+                    q4tp_float_groups_input_into(xs, &mut xp, use_fma);
                     if b <= 16 {
                         let mut xps_arr: [&[f32]; 16] = [&[]; 16];
                         for (i, ch) in xp.chunks_exact(cols).enumerate() {
@@ -19442,7 +19546,7 @@ mod tests {
                 // even/odd accumulators would give 2.
                 xs[..cols].fill(0.0);
                 xs[..4].copy_from_slice(&[16777216.0, 1.0, -16777216.0, 1.0]);
-                let packed = q4tp_float_groups_input(&xs);
+                let packed = q4tp_float_groups_input(&xs, false);
                 let xps: Vec<&[f32]> = packed.chunks_exact(cols).collect();
                 let mut got = vec![f32::NAN; b * rows + 1];
                 let dst = SendMut(got.as_mut_ptr());
@@ -19478,7 +19582,7 @@ mod tests {
         let mut sc = vec![0.0f32; gpr];
         for b in [1usize, 2, 3, 4, 5, 6, 8] {
             let xs: Vec<f32> = (0..b * cols).map(|i| (((i * 7919 + 31) % 1009) as f32 - 504.0) / 400.0).collect();
-            let packed: Vec<Vec<f32>> = xs.chunks_exact(cols).map(q4tp_float_groups_input).collect();
+            let packed: Vec<Vec<f32>> = xs.chunks_exact(cols).map(|x| q4tp_float_groups_input(x, true)).collect();
             let xps: Vec<&[f32]> = packed.iter().map(Vec::as_slice).collect();
             let mut got = vec![0.0f32; b * rows];
             unsafe { q4tp_host_float_multi_dispatch::<true>(&v, 0, rows, &xps, cols, rows, SendMut(got.as_mut_ptr())) };
@@ -19492,6 +19596,24 @@ mod tests {
             let (num, den) = expected.iter().zip(&got).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*p as f64).powi(2)));
             let rms = (num / den.max(1e-30)).sqrt();
             assert!(rms < 1e-5, "FMA multi-row b={b} rms={rms:.2e}");
+            // and to the bit the plain order: even and odd weights of a group
+            // fused into a sum each, then the groups' scaled sums one by one
+            for (bi, x) in xs.chunks_exact(cols).enumerate() {
+                for r in 0..rows {
+                    v.scales_into(r, gpr, &mut sc);
+                    let mut acc = 0.0f32;
+                    for g in 0..gpr {
+                        let mut two = [0.0f32; 2];
+                        for k in 0..GROUP_SIZE {
+                            let byte = v.nib[(r * gpr + g) * Q4TP_NIB + k / 2];
+                            let w = ((byte >> (4 * (k % 2))) & 15) as f32 - 8.0;
+                            two[k % 2] = w.mul_add(x[g * GROUP_SIZE + k], two[k % 2]);
+                        }
+                        acc += (two[0] + two[1]) * sc[g];
+                    }
+                    assert_eq!(got[bi * rows + r].to_bits(), acc.to_bits(), "FMA b={b} token={bi} row={r}");
+                }
+            }
         }
         let mut out_a = vec![0.0f32; 5 * rows];
         let mut out_b = vec![0.0f32; 3 * rows];
@@ -19506,6 +19628,20 @@ mod tests {
             ];
             assert!(tiledp_matmat_host_many(&mut batches, &x_refs, cols, None, true));
         });
+        // `then` sees every output once, whichever thread has the rows
+        let pool = Pool::new(3);
+        let then = |r: &mut [f32]| r.iter_mut().for_each(|v| *v = v.max(0.0) + 1.0);
+        let (mut then_a, mut then_b) = (vec![0.0f32; 5 * rows], vec![0.0f32; 3 * rows]);
+        float_activations_scope(|| {
+            let mut batches = vec![
+                HostBatch { dtype: TensorDtype::Q4TiledP, bytes: &bytes, rows, x_offs: &[0, 1, 2, 3, 4], out: &mut then_a },
+                HostBatch { dtype: TensorDtype::Q4TiledP, bytes: &bytes, rows, x_offs: &[1, 3, 4], out: &mut then_b },
+            ];
+            assert!(tiledp_matmat_host_many_then(&mut batches, &x_refs, cols, Some(&pool), true, Some(&then)));
+        });
+        for (with, plain) in [(&then_a, &out_a), (&then_b, &out_b)] {
+            assert!(with.iter().zip(plain).all(|(w, p)| w.to_bits() == (p.max(0.0) + 1.0).to_bits()));
+        }
         let (num, den) = single_a.iter().zip(&out_a).fold((0f64, 0f64), |(n, d), (p, q)| (n + ((p - q) as f64).powi(2), d + (*p as f64).powi(2)));
         assert!((num / den.max(1e-30)).sqrt() < 1e-6);
         for (k, &xi) in [1usize, 3, 4].iter().enumerate() {
@@ -19531,7 +19667,7 @@ mod tests {
                     .collect();
                 let mut groups = vec![f32::NAN; rows];
                 if gpr % 8 == 0 {
-                    let xp = q4tp_float_groups_input(&xs);
+                    let xp = q4tp_float_groups_input(&xs, false);
                     let dst = SendMut(groups.as_mut_ptr());
                     // SAFETY: checked AVX2, complete groups and disjoint
                     // ranges with a non-zero start and short final chunks.

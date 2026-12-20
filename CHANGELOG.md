@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On an NVIDIA L4 it takes 0.06 s for a picture of 187 tokens and 2.3 s for one of 4 028 on CUDA, 0.10 s and 2.7 s on
   Vulkan.
 
+### Changed
+- NemoChonk on several cards with experts in host memory: Flash `q4tp` on four Tesla V100 goes from 16.8 to 48.2 tok/s
+  on four fixed prompts, and gives 38.1 on prompts its routing profile has never seen. The host's experts are split
+  between all threads and computed four rows at a time with FMA; a layer's experts are chosen before its attention
+  projection; lookahead prefetch is off by default (`CMF_NC_PREFETCH=1` turns it on); the expert cache forgets twenty
+  times more slowly (`CMF_NC_CACHE_AGE`); with a routing profile the cache slots follow the layers' use
+  (`CMF_NC_DYNAMIC_SLOTS`). `CMF_NC_STAT=1` prints where a step's time goes.
+- NemoChonk on Volta cards: the 8-bit matrices run on the tensor cores too, the experts' tensor-core kernel is rewritten
+  (twice as fast, and its input is no longer rounded to FP16), and the shared experts lie on the cards beside the first
+  (`CMF_NC_SPLIT_SHARED=0`: on the first, as before). `CMF_NC_KT=N` with `CMF_KT_LINE=1` prints a step's kernels.
+
 ## [0.9.55] — 2026-12-19
 
 ### Changed
