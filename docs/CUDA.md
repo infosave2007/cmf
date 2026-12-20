@@ -1052,6 +1052,29 @@ across every run):
 - Covered on CUDA by `cuda_q4tp_cache_wmma_prefetch_spec_parity` (`Q4TiledP` fixture exercising `ExpCache`, TinyLFU,
   async promoter, lookahead prefetch, Volta WMMA, `spec_verify`, and rollback).
 
+Since then, on the same server, four fixed prompts (Russian and English prose, code, JSON) of 200 greedy tokens with
+drafts, the third round, when the experts in use are in memory:
+
+| | tok/s |
+|---|---:|
+| 0.9.54 | 16.8 |
+| + the host's experts split between all threads, AVX2+FMA kernel | 20.0 |
+| + no lookahead prefetch (`CMF_NC_PREFETCH=0`, now the default) | 24.8 |
+| + slower forgetting in the expert cache (`CMF_NC_CACHE_AGE=160`, now the default) | 27.7 |
+| + a saved routing profile | 30.2 |
+| + two rows of an expert at a time on the host | 33.6 |
+| + cache slots by use, four rows at a time | 37.5 |
+| + a layer's experts chosen before its attention projection | 39.2 |
+| + Volta's tensor cores for the 8-bit matrices and, rewritten, for the experts; shared experts on the cards beside the first | **48.2** |
+
+Both of Volta's kernels take up to four rows as pairs of FP16 planes, 22 bits a number, so only the FP32 sums are
+rounded. A layer's 40 MB matrix takes 62 us for two rows instead of 116, five experts 132 us instead of 265, and the
+experts' rounding error against FP32 sums falls from 5e-5 to 1e-6. `CMF_NC_WMMA=0` turns the kernels off.
+
+Four prompts the profile had never seen gave 38.1 tok/s in their third round. The first round after a start reads the
+experts from the disk: 13–15 tok/s. The profile is worth keeping between starts: give `CMF_NC_PROFILE` and
+`CMF_NC_PROFILE_SAVE` the same file.
+
 - **One conversation at a time.** The card keeps the caches of one, so `serve` takes one slot for this model whatever
   `CMF_SERVE_SLOTS` or `--gpus` ask for; the other requests wait their turn.
 - **The window is 16 384 positions.** The card's caches and the server's window are both this long; `CMF_NC_CTX` or
@@ -1095,9 +1118,14 @@ across every run):
 | `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk without drafts; with prompt lookup only. `CMF_NC_MTP=<path>` names the draft file |
 | `CMF_NC_MTP_K=N` | drafts a round from NemoChonk's MTP head, 1 to 7: by default as deep as the head, and 1 when some experts are on the host |
 | `CMF_NC_CPU_EXACT=0\|1` | exact AVX2+FMA float CPU decode for NemoChonk `q4tp` misses (default: on on x86_64 with AVX2+FMA) |
-| `CMF_NC_PREFETCH=0\|1` | zero-shot lookahead expert prefetch for NemoChonk (default: on, `CMF_NC_PREFETCH_M=16`, `CMF_NC_PREFETCH_MIN_LAYER=16`) |
+| `CMF_NC_PREFETCH=0\|1` | zero-shot lookahead expert prefetch for NemoChonk (default: off, the copies hold up the cards; with it `CMF_NC_PREFETCH_M=16`, `CMF_NC_PREFETCH_MIN_LAYER=16`) |
+| `CMF_NC_CACHE_AGE=N` | NemoChonk's expert cache halves its use counts every N picks a slot: a smaller N follows a change of subject sooner and moves more experts (default 160) |
 | `CMF_NC_PROFILE=<path>`, `CMF_NC_PROFILE_SAVE=<path>` | load/save NemoChonk's persistent routing profile to pre-warm VRAM cache slots (auto-loads `<model>.nc_profile`; `0` disables) |
-| `CMF_NC_DYNAMIC_SLOTS=0\|1` | entropy-weighted per-layer VRAM cache slot allocation when a routing profile is loaded (default: on) |
+| `CMF_NC_DYNAMIC_SLOTS=0\|1` | when a routing profile is loaded, a layer gets as many VRAM cache slots as it has among the most used experts of all layers (default: on; 0: the same number for every layer) |
+| `CMF_NC_ROUTE_FIRST=0` | NemoChonk chooses a layer's experts after its attention projection, as before |
+| `CMF_NC_SPLIT_SHARED=0` | NemoChonk's shared experts stay on the first card; by default, with three cards or more, the others hold them, a part of the rows each |
+| `CMF_NC_STAT=1` | prints where NemoChonk's decode steps spend their time, every 64 steps |
+| `CMF_NC_KT=N` | times every kernel of every Nth draft round of NemoChonk; with `CMF_KT_LINE=1` a line for each launch: card, kernel, start and length in us |
 | `CMF_NEMOCHONK_VISION=<path>` | NemoChonk's image file when it does not lie beside the model; `0` turns images off |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | the longest side of an image in pixels, 1024 by default |
 | `CMF_DSV41_CTX=N` | positions DeepSeek-V4.1's caches on the card are sized for, else `CMF_MAX_SEQ`, 32 768 by default |

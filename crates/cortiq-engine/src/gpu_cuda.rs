@@ -1199,6 +1199,22 @@ pub(crate) fn kt_stop_as(label: &str) {
     let (mut total, mut n) = (0f64, 0usize);
     // `CMF_KT_ORDER=<n>`: the first n launches one by one, in their order
     let order = std::env::var("CMF_KT_ORDER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+    // `CMF_KT_LINE=1`: every launch with its card (by which first event its own can be timed against) and its start there
+    let line = std::env::var("CMF_KT_LINE").as_deref() == Ok("1");
+    let mut bases: Vec<cs::CUevent> = Vec::new();
+    if line {
+        for KtEvent(_, a, _) in &events {
+            if !bases.iter().any(|&b| unsafe { cu::event::elapsed(b, *a) }.is_ok()) {
+                bases.push(*a);
+            }
+        }
+        for (i, KtEvent(f, a, b)) in events.iter().enumerate() {
+            let Some((card, at)) = bases.iter().enumerate().find_map(|(c, &x)| unsafe { cu::event::elapsed(x, *a) }.ok().map(|t| (c, t))) else { continue };
+            let us = unsafe { cu::event::elapsed(*a, *b) }.unwrap_or(0.0) * 1e3;
+            let name = names.as_ref().and_then(|m| m.get(&(f & ((1usize << 48) - 1)))).cloned().unwrap_or_default();
+            eprintln!("ktline {i} {card} {name} {} {:.1} {us:.1}", f >> 48, at * 1e3);
+        }
+    }
     for KtEvent(f, a, b) in events {
         let ms = unsafe { cu::event::elapsed(a, b) }.unwrap_or(0.0) as f64;
         let (fp, gx) = (f & ((1usize << 48) - 1), f >> 48);
