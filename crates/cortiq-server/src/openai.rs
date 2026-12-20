@@ -1076,7 +1076,7 @@ pub(crate) struct ChatCompletionsRequest {
     #[serde(default)]
     pub(crate) presence_penalty: Option<f32>,
     /// Absent (and no `max_completion_tokens`): the file's own default
-    /// (`convert --sampling max_tokens=N`), else [`default_max_tokens`].
+    /// (`convert --sampling max_tokens=N`), else [`default_budget`].
     #[serde(default)]
     pub(crate) max_tokens: Option<u32>,
     /// OpenAI's newer spelling; wins over `max_tokens` when both are sent.
@@ -3286,7 +3286,7 @@ struct CompletionsRequest {
     repetition_penalty: Option<f32>,
     #[serde(default)]
     presence_penalty: Option<f32>,
-    /// Absent: the file's own default, else [`default_max_tokens`].
+    /// Absent: the file's own default, else [`default_budget`].
     #[serde(default)]
     max_tokens: Option<u32>,
     #[serde(default)]
@@ -3533,26 +3533,23 @@ async fn completions(
     .into_response()
 }
 
-fn default_max_tokens() -> u32 {
-    256
-}
-
-/// The answer's limit of a request that names none, on this file.
-pub(crate) fn default_budget(model: &cortiq_core::CmfModel) -> usize {
-    cortiq_engine::sampler::file_max_tokens(model.header.provenance.as_ref()).unwrap_or_else(default_max_tokens) as usize
+/// The answer's limit of a request that names none, on this file: the file's own, else the recommended one for a
+/// context of so many positions ([`crate::recommended_output`]; 256 where the context is not known).
+pub(crate) fn default_budget(model: &cortiq_core::CmfModel, context: usize) -> usize {
+    match cortiq_engine::sampler::file_max_tokens(model.header.provenance.as_ref()) {
+        Some(n) => n as usize,
+        None if context == 0 => 256,
+        None => crate::recommended_output(context),
+    }
 }
 
 /// The completion budget of a request: the client's own number when it
 /// sent one, else the Settings page's, else the file's recommendation (`header.provenance.sampling.
-/// max_tokens`, written by `convert --sampling max_tokens=N` — a rewriter
-/// whose answers run past 256 tokens carries 2048), else 256.
+/// max_tokens`, written by `convert --sampling max_tokens=N`), else a quarter of the context, at most 32768.
 pub(crate) fn effective_max_tokens(state: &AppState, requested: Option<u32>) -> u32 {
     requested
         .or_else(|| state.settings.answers().max_tokens)
-        .or_else(|| {
-            cortiq_engine::sampler::file_max_tokens(state.runtime.model().header.provenance.as_ref())
-        })
-        .unwrap_or_else(default_max_tokens)
+        .unwrap_or_else(|| default_budget(state.runtime.model(), state.info.context_window) as u32)
 }
 
 #[cfg(test)]

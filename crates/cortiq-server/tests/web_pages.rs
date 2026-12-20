@@ -126,6 +126,8 @@ async fn the_settings_are_the_servers_own() {
     assert_eq!(c["model_id"], "Tiny-Model");
     assert_eq!(c["context_window"], s.info.context_window);
     assert_eq!(c["max_output_tokens"], s.info.max_output());
+    // A request that names no limit gets the recommended one.
+    assert_eq!(c["default_max_tokens"], s.info.max_output());
     let share: f64 = over["model"]["weights"].as_array().unwrap().iter().map(|w| w["share"].as_f64().unwrap()).sum();
     assert!((0.9..=1.0001).contains(&share), "{over}");
 
