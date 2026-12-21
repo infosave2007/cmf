@@ -31,10 +31,10 @@ RUN python -c "import nltk; [nltk.download(p, download_dir='/home/user/nltk_data
       "https://huggingface.co/infosave/Embryo-340M-cmf/resolve/${MODEL_REVISION}/${MODEL_FILE}" \
     && echo "${MODEL_SHA256}  model.cmf" | sha256sum -c -
 
-COPY --chown=user:user app.py checks.py probes.py tablebook.py topics.json test_probes.py test_tablebook.py evaluate_probes.py probe_results.json sync_assets.py Dockerfile tests.json tests.public.json ./
+COPY --chown=user:user app.py checks.py probes.py tablebook.py topics.json hermes_chains.json test_probes.py test_tablebook.py evaluate_probes.py probe_results.json sync_assets.py Dockerfile tests.json tests.public.json ./
 COPY --chown=user:user roles ./roles
 COPY --chown=user:user ifeval_pkg ./ifeval_pkg
 RUN python sync_assets.py && python -m unittest test_probes test_tablebook && (cd roles && sha256sum -c SHA256SUMS && python -m unittest test_roles)
-COPY --chown=user:user index.html style.css app.js chat.js lab.css lab.js memory.css memory.js quantity80.json benchmarks.json ./
+COPY --chown=user:user index.html style.css app.js chat.js hermes.js hermes.css lab.css lab.js memory.css memory.js quantity80.json benchmarks.json ./
 EXPOSE 7860
 CMD ["python", "app.py"]

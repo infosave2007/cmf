@@ -563,6 +563,7 @@ function applyLang() {
   fillTable("quality", QUALITY, 1);
   fillTable("vs", t("vs"), 1);
   fillTable("patents", t("patents"), 9);
+  updateHermes();
   drawEmptyLog();
   draw();
 }
@@ -589,6 +590,7 @@ async function pollHealth() {
     $("runAll").disabled = !h.ready || state.running;
     chatControls();
     drawSets();
+    drawHermes();
     if (h.ready) return;
   } catch (e) {
     $("loading").hidden = false;
@@ -619,6 +621,7 @@ async function init() {
     state.sets = [];
   }
   initLab();
+  initHermes();
   applyLang();
   pollHealth();
 }

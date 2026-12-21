@@ -5,7 +5,7 @@ colorFrom: blue
 colorTo: green
 sdk: docker
 app_port: 7860
-short_description: Ask a table in plain words, teach it, inspect tool calls
+short_description: Tables in plain words and live Hermes Agent tool chains
 license: apache-2.0
 models:
   - infosave/Embryo-340M-cmf
@@ -33,6 +33,7 @@ Ask a question about a table in your own words, in English or Russian, and chang
 - **Table memory**: four ready topics (theatres, schools, hotels, orchards) with 60 methods, each taught with one English question. A question with an extra condition is not answered; a word the topic does not know is named, with an offer of the plain wording when the model could read the question.
 - **Teach your own**: name the columns in English and Russian, ask one question, confirm what the model understood. The method is written into a temporary copy of the file (about 300 bytes), and a new process answers in the other language. Copies are deleted after 15 minutes. Do not enter private data.
 - **Which quantity**: 80 recorded questions on topics the skill was not trained on. 63 right, 4 wrong, 13 not answered. The DTG-MA skill is a 245 KB mask inside the file; the weights do not change. [How it works](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md).
+- **Hermes Agent**: ten whole held-out conversations of Hermes Agent with its own system prompt (about 3,200 tokens) and tools. Press Run live and every model step is computed here and compared with the recorded right step; the tool results are the ones Hermes's own functions returned on a real folder, and nothing is run or written here. They were picked from the 32 of 73 conversations that went right at every step on this CPU build. On 300 held-out steps the lane writes 267 calls exactly; on 160 unseen tasks with real files it finished 12 alone and wrote an unwanted change in 90, so give it read-only tools or confirm every write.
 
 **Tool calls.** Change four numbers and inspect the call. Try a sum, pick the longest log or count files larger than 2,692 bytes. File listings are synthetic. The model receives an English task, not the expected answer. Terminal calls are suggestions only; no shell commands are executed.
 
@@ -47,7 +48,7 @@ Ask a question about a table in your own words, in English or Russian, and chang
 
 ### Reproduce
 
-The [pinned release](https://huggingface.co/infosave/Embryo-340M-cmf/tree/fadc5fdec4ea78d014a811175ec3938e5cbbb7ea) and executable are checked by SHA-256 in Docker. Build from this directory. The asset script hydrates missing fixtures if using the GitHub checkout; the HF Space already has the tests and vendored IFEval package. No login needed.
+The [pinned release](https://huggingface.co/infosave/Embryo-340M-cmf/tree/c84e80d4cff19e776066b647c3448445550e7524) and executable are checked by SHA-256 in Docker. Build from this directory. The asset script hydrates missing fixtures if using the GitHub checkout; the HF Space already has the tests and vendored IFEval package. No login needed.
 
 ```sh
 python3 sync_assets.py
@@ -73,6 +74,7 @@ The UI exposes only the public test view. POST /api/probe accepts a JSON object 
 - **Память таблиц.** Четыре готовые темы (театры, школы, отели, сады), 60 действий, каждому научили одним английским вопросом. На вопрос с лишним условием ответа не будет. Незнакомое слово модель назовёт, а если вопрос удалось прочитать, предложит обычную формулировку.
 - **Научите своей таблице.** Назовите колонки по-английски и по-русски, задайте один вопрос и подтвердите, что модель поняла верно. Действие записывается во временную копию файла (около 300 байт), и новый процесс отвечает на другом языке. Копии удаляются через 15 минут. Не вводите личные данные.
 - **Какая величина.** 80 записанных вопросов на темы, которых навык не видел при обучении: 63 верно, 4 неверно, 13 без ответа. Навык DTG-MA это маска на 245 КБ внутри файла, веса не меняются. [Как это устроено](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md).
+- **Hermes Agent.** Десять целых отложенных разговоров Hermes Agent с его собственным системным промптом (около 3 200 токенов) и инструментами. Нажмите «Запустить», и каждый шаг модели посчитается здесь и сравнится с записанным верным шагом. Результаты инструментов вернули собственные функции Hermes на настоящей папке; здесь ничего не запускается и не записывается. Примеры выбраны из 32 разговоров из 73, которые на этой сборке для процессора прошли верно на каждом шаге. На 300 отложенных шагах ветка пишет 267 вызовов точно; на 160 незнакомых задачах с настоящими файлами она сама довела до конца 12 и в 90 записала ненужное изменение, поэтому давайте ей инструменты только для чтения или подтверждайте каждую запись.
 
 **Вызовы инструментов.** Поменяйте четыре числа и посмотрите на вызов. Сложите число строк в двух журналах, найдите файл с наибольшим числом строк или посчитайте файлы размером более 2692 байт. Данные вымышлены. Модель получает задание на английском без эталонного ответа. Команды терминала остаются предложениями и не выполняются.
 
@@ -87,7 +89,7 @@ The UI exposes only the public test view. POST /api/probe accepts a JSON object 
 
 ### Как повторить
 
-Docker проверяет [зафиксированную версию модели](https://huggingface.co/infosave/Embryo-340M-cmf/tree/fadc5fdec4ea78d014a811175ec3938e5cbbb7ea) и исполняемый файл по SHA-256. Собирайте из этого каталога. В копии с GitHub скрипт загрузит недостающие материалы. В HF Space уже есть наборы тестов и пакет IFEval. Вход в аккаунт не требуется.
+Docker проверяет [зафиксированную версию модели](https://huggingface.co/infosave/Embryo-340M-cmf/tree/c84e80d4cff19e776066b647c3448445550e7524) и исполняемый файл по SHA-256. Собирайте из этого каталога. В копии с GitHub скрипт загрузит недостающие материалы. В HF Space уже есть наборы тестов и пакет IFEval. Вход в аккаунт не требуется.
 
 ```sh
 python3 sync_assets.py
@@ -113,6 +115,7 @@ python3 evaluate_probes.py --port 7860
 - **表格记忆。** 四个现成主题（剧院、学校、酒店、果园），共 60 种方法，每种只用一个英文问题教会。带有额外条件的问题不会作答；遇到不认识的词会指出来，若仍能读懂问题，则给出常规问法供选择。
 - **教它你自己的表格。** 用英语和俄语写出列名，提一个问题，确认模型的理解。方法会写入文件的临时副本（约 300 字节），随后新进程用另一种语言回答。副本 15 分钟后删除。请勿输入私人数据。
 - **哪个量。** 80 个已记录的问题，主题均未用于训练该技能：63 个正确，4 个错误，13 个未作答。DTG-MA 技能是文件内 245 KB 的掩码，权重不变。[工作原理](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md)。
+- **Hermes Agent。** 十个完整的 Hermes Agent 留出对话，使用它自己的系统提示词（约 3,200 个 token）和工具。点击“实时运行”，模型的每一步都在这里计算，并与录制的正确步骤比较；工具结果是 Hermes 自己的函数在真实文件夹上返回的，这里不运行也不写入任何东西。这些示例选自在本 CPU 版本上每一步都正确的 32 个对话（共 73 个）。在 300 个留出步骤中，该分支有 267 个调用完全正确；在 160 个使用真实文件的新任务中，它独立完成 12 个，并在 90 个中写入了不需要的修改，因此请只给它只读工具，或确认每一次写入。
 
 **工具调用。** 改动四个数字并查看调用过程。可以把两个日志文件的行数相加，找出行数最多的文件，或统计大于 2692 字节的文件数。文件列表为模拟数据，模型只接收英文任务，不会收到标准答案。终端命令只是建议，不会执行。
 
@@ -127,7 +130,7 @@ python3 evaluate_probes.py --port 7860
 
 ### 复现方法
 
-Docker 用 SHA-256 校验[固定版本的模型](https://huggingface.co/infosave/Embryo-340M-cmf/tree/fadc5fdec4ea78d014a811175ec3938e5cbbb7ea)及可执行文件。请在本目录下构建。GitHub 副本中缺少的测试资源由脚本下载，HF Space 已包含测试集和 IFEval 包。无需登录。
+Docker 用 SHA-256 校验[固定版本的模型](https://huggingface.co/infosave/Embryo-340M-cmf/tree/c84e80d4cff19e776066b647c3448445550e7524)及可执行文件。请在本目录下构建。GitHub 副本中缺少的测试资源由脚本下载，HF Space 已包含测试集和 IFEval 包。无需登录。
 
 ```sh
 python3 sync_assets.py
