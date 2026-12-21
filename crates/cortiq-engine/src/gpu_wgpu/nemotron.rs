@@ -947,7 +947,7 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
                 layout: None,
                 module: &module,
                 entry_point: Some(ep),
-                compilation_options: pco(),
+                compilation_options: npco(c),
                 cache: c.pipeline_cache.as_ref(),
             })
     };
@@ -1282,6 +1282,9 @@ pub struct NemoFrame {
     cap: usize,
     max_parts: usize,
     arena: Option<Arena>,
+    /// buffers bound at an offset: the no-copy expert planes (`nocopy`), a
+    /// plane's first expert where it starts in the page-aligned span
+    views: std::collections::HashMap<wgpu::Buffer, u64>,
     flights: std::collections::VecDeque<Flight>,
     next_stage: usize,
     pending: Option<Pending>,
@@ -1313,6 +1316,60 @@ fn prof() -> bool {
 /// (garbage output; the time difference is the class's cost). Tags:
 /// in_proj scan out_proj qkv attn o_proj router exp_up exp_down sh_down
 /// final head.
+/// Whether the prompt's q4tp expert bank keeps four rows a subgroup in
+/// flight (`pb_q4_bank_r4`; `CMF_NEMO_PQ4=r4|r1`, else on unified memory,
+/// where it was measured).
+fn pq4_rows4(c: &Ctx) -> bool {
+    match std::env::var("CMF_NEMO_PQ4").as_deref() {
+        Ok("r4") => true,
+        Ok("r1") => false,
+        _ => !c.discrete,
+    }
+}
+
+/// Positions a batched prefill pass takes (`CMF_NEMO_PB`, a multiple of 64
+/// up to 1024), else 512 on unified memory and 64 on cards: each pass reads
+/// every expert its positions chose, so a longer pass reads the bank fewer
+/// times over a prompt (M4, 467 rows: 6.2 s in passes of 64, 5.5 in one).
+fn pb_rows(c: &Ctx) -> usize {
+    std::env::var("CMF_NEMO_PB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&b| b >= 64 && b <= 1024 && b % 64 == 0)
+        .unwrap_or(if c.discrete { 64 } else { 512 })
+}
+
+/// The frame's pipeline options: no workgroup-memory zeroing on unified
+/// memory (`CMF_NEMO_ZERO=1|0` forces either way; elsewhere the device's
+/// choice, `pco`). naga puts the zeroing at the top of every kernel, and on
+/// an Apple GPU it costs more than the work: on an M4 the step without
+/// experts and head took 263 ms with it and 17.3 without (rpw 2). Every
+/// kernel here writes its workgroup arrays before it reads them; the tiny
+/// test files decode the same text either way.
+fn npco(c: &Ctx) -> wgpu::PipelineCompilationOptions<'static> {
+    let zero = match std::env::var("CMF_NEMO_ZERO").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ if !c.discrete => false,
+        _ => return pco(),
+    };
+    wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: zero, ..Default::default() }
+}
+
+/// Rows a warp of the q8 kernels takes (`rpw`, even; a workgroup takes 8×):
+/// `CMF_NEMO_RPW` (A/B knob), else 4 for the head-sized matrices and 2 for
+/// the rest.
+fn rows_per_wave(rows_max: usize) -> usize {
+    static RPW: OnceLock<Option<usize>> = OnceLock::new();
+    let set = *RPW.get_or_init(|| {
+        std::env::var("CMF_NEMO_RPW")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 2 && v <= 64 && v % 2 == 0)
+    });
+    set.unwrap_or(if rows_max >= 32768 { 4 } else { 2 })
+}
+
 fn skip_tags() -> Vec<&'static str> {
     static TAGS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     TAGS.get_or_init(|| {
@@ -1325,6 +1382,61 @@ fn skip_tags() -> Vec<&'static str> {
             .unwrap_or_default()
     })
     .clone()
+}
+/// Apple silicon: whether the routed experts are read in place from the
+/// file's mapping (`nocopy::planes`) instead of copied into banks.
+/// `CMF_NEMO_INPLACE=1|0` (or `CMF_WGPU_NOCOPY=1`), else when the whole file
+/// fits Metal's recommended working set: the experts' pages stay in memory
+/// beside the ~2 GB the frame copies. Measured on a MacBook Air M4 (24 GB)
+/// over the 17.6 GB q4tp Cascade-3 file: decode 12.2 tok/s in place against
+/// 1.7-1.8 with any partial bank (each miss a host round trip per layer).
+pub fn inplace(file_bytes: u64) -> bool {
+    match std::env::var("CMF_NEMO_INPLACE").as_deref() {
+        Ok("1") => return true,
+        Ok("0") => return false,
+        _ => {}
+    }
+    if std::env::var("CMF_WGPU_NOCOPY").as_deref() == Ok("1") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        !crate::gpu::discrete()
+            && metal::Device::system_default()
+                .map(|d| d.recommended_max_working_set_size())
+                .is_some_and(|ws| ws > 0 && file_bytes <= ws)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file_bytes;
+        false
+    }
+}
+
+/// The no-copy expert planes of every MoE layer (`nocopy::planes`), or None
+/// when any layer has none (not wanted, not Apple silicon, a layout the file
+/// lacks).
+fn nocopy_planes(c: &Ctx, d: &NemoDesc<'_>) -> Option<Vec<([wgpu::Buffer; 2], [u64; 2], u64)>> {
+    #[cfg(target_os = "macos")]
+    {
+        let model = d.model.as_ref()?;
+        let bytes = std::fs::metadata(&model.path).map_or(u64::MAX, |m| m.len());
+        if !inplace(bytes) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for b in &d.blocks {
+            if let NemoBlockDesc::Moe { up, down, .. } = b {
+                out.push(super::nocopy::planes(c, model, up, down)?);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (c, d);
+        None
+    }
 }
 const ATTN_SPLITS: usize = 256;
 
@@ -1495,6 +1607,9 @@ impl NemoFrame {
                 + m.up.iter().chain(&m.down).map(|e| e.len() as u64).sum::<u64>()
                 + (2 * cap * kvw * 4) as u64
         });
+        // Apple silicon with `CMF_WGPU_NOCOPY=1`: every MoE layer's experts
+        // read in place from the file's mapping, the whole bank without a copy
+        let nc = nocopy_planes(c, d);
         let per_layer = d.n_exp * (up_bytes + down_bytes);
         let budget = std::env::var("CMF_NEMO_EXPERT_GB")
             .ok()
@@ -1503,7 +1618,7 @@ impl NemoFrame {
             .unwrap_or_else(|| {
                 device_vram_budget().saturating_sub(other.saturating_add(d.reserve))
             });
-        let slots = if n_moe == 0 || (n_moe * per_layer) as u64 + mtp_bytes <= budget {
+        let slots = if nc.is_some() || n_moe == 0 || (n_moe * per_layer) as u64 + mtp_bytes <= budget {
             d.n_exp
         } else {
             ((budget / (n_moe * (up_bytes + down_bytes)) as u64) as usize).min(d.n_exp)
@@ -1535,6 +1650,7 @@ impl NemoFrame {
 
         let mut blocks = Vec::with_capacity(d.blocks.len());
         let mut moe = 0usize;
+        let mut views = std::collections::HashMap::new();
         for b in &d.blocks {
             blocks.push(match b {
                 NemoBlockDesc::Mamba {
@@ -1565,6 +1681,35 @@ impl NemoFrame {
                     kc: zeros("nm-kc", cap * kvw),
                     vc: zeros("nm-vc", cap * kvw),
                 },
+                NemoBlockDesc::Moe {
+                    norm,
+                    router,
+                    bias,
+                    up: ups,
+                    down,
+                    hot,
+                    sh_up,
+                    sh_down,
+                    ..
+                } if nc.is_some() => {
+                    let _ = (ups, down, hot);
+                    let ([upb, dnb], off, stride) = nc.as_ref().unwrap()[moe].clone();
+                    views.insert(upb.clone(), off[0]);
+                    views.insert(dnb.clone(), off[1]);
+                    moe += 1;
+                    DevBlock::Moe {
+                        norm: up("nm-norm", &f32b(norm)),
+                        router: up("nm-router", &f32b(router)),
+                        bias: up("nm-bias", &f32b(bias)),
+                        up: upb,
+                        up_stride: stride as usize / 4,
+                        down: dnb,
+                        down_stride: stride as usize / 4,
+                        sh_up: up("nm-shup", sh_up),
+                        sh_down: up("nm-shdown", sh_down),
+                        moe: moe - 1,
+                    }
+                }
                 NemoBlockDesc::Moe {
                     norm,
                     router,
@@ -1728,6 +1873,13 @@ impl NemoFrame {
         }
         c.queue.submit(None);
         let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+        if nc.is_some() {
+            tracing::info!(
+                "nemotron frame: the {} experts of each of {n_moe} layers read in place from the file's mapping ({:.1} GB, no copy)",
+                d.n_exp,
+                (n_moe * d.n_exp * (up_bytes + down_bytes)) as f64 / 1e9
+            );
+        }
         if partial {
             tracing::info!(
                 "nemotron frame: {slots} of {} experts resident per layer ({:.1} GB), the rest from the file",
@@ -1770,6 +1922,7 @@ impl NemoFrame {
             cap,
             max_parts,
             arena,
+            views,
             flights: std::collections::VecDeque::new(),
             next_stage: 0,
             pending: None,
@@ -1810,6 +1963,11 @@ impl NemoFrame {
             f.ts = Some((qs, resolve, read));
         }
         Some(f)
+    }
+
+    /// Whether the experts are read in place from the file's mapping.
+    pub fn in_place(&self) -> bool {
+        !self.views.is_empty()
     }
 
     /// True when every expert is resident (no misses, pipelined submits).
@@ -1886,7 +2044,10 @@ impl NemoFrame {
         let mut entries: Vec<wgpu::BindGroupEntry> = bufs
             .iter()
             .enumerate()
-            .map(|(i, b)| bind_buf(i as u32, b))
+            .map(|(i, b)| match self.views.get(*b) {
+                Some(&off) => bind_buf_off(i as u32, b, off, b.size() - off),
+                None => bind_buf(i as u32, b),
+            })
             .collect();
         entries.push(bind_buf(bufs.len() as u32, u));
         self.c.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1921,7 +2082,7 @@ impl NemoFrame {
         let s = &self.s;
         let rows = |i: usize| a.mats.get(i).map_or(0, |m| m.2);
         let rows_max = rows(0).max(rows(1)).max(rows(2));
-        let rpw: usize = if rows_max >= 32768 { 4 } else { 2 };
+        let rpw = rows_per_wave(rows_max);
         let per = 8 * rpw;
         let frows = a.f.map_or(0, |f| f.2);
         let groups = (0..3).map(|i| rows(i).div_ceil(per)).sum::<usize>() + frows.div_ceil(8);
@@ -1992,12 +2153,13 @@ impl NemoFrame {
         let s = &self.s;
         let (lg, bias) = up.unwrap_or((&s.ro, &s.ro));
         let route = up.is_some();
-        // rows per workgroup = 32·nrep (CMF_NEMO_BANK_REP, A/B knob)
+        // rows per workgroup = 32·nrep (`CMF_NEMO_BANK_REP`), else 4 on
+        // unified memory (M4, q4tp: 31.1 tok/s at 1, 32.5 at 2-8)
         let nrep: usize = std::env::var("CMF_NEMO_BANK_REP")
             .ok()
             .and_then(|v| v.parse().ok())
-            .filter(|&n| (1..=8).contains(&n))
-            .unwrap_or(1);
+            .filter(|&n| (1..=64).contains(&n))
+            .unwrap_or(if self.c.discrete { 1 } else { 4 });
         let u = [
             rows as u32,
             (cols / 32) as u32,
@@ -3034,6 +3196,159 @@ impl NemoFrame {
         Some(ids)
     }
 
+    /// One position from a host row with its logits read back, on a partial
+    /// bank: as [`Self::greedy_seg`], each submit runs up to the next MoE
+    /// layer's expert kernel, a miss is completed on the host by
+    /// `complete(moe, xn, picks, missing)`, and the pass ends after the head
+    /// (no argmax). A full bank takes [`Self::logits`].
+    #[allow(clippy::type_complexity)]
+    pub fn logits_seg(
+        &mut self,
+        row: &[f32],
+        out: &mut Vec<f32>,
+        complete: &mut dyn FnMut(usize, &[f32], &[(usize, f32)], &[usize]) -> Vec<Vec<f32>>,
+    ) -> bool {
+        if self.arena.is_none() {
+            return self.logits(row, out);
+        }
+        if self.pos + 1 > self.cap || row.len() != self.hidden || !self.flights.is_empty() {
+            return false;
+        }
+        let c = self.c;
+        let hid = self.hidden;
+        let pos = self.pos;
+        c.queue.write_buffer(&self.s.h, 0, bytemuck::cast_slice(row));
+        self.write_meta(pos, None);
+        let end_all = self.head_end;
+        let cuts: Vec<usize> = self.moe_at.iter().map(|&i| i + 1).filter(|&e| e < end_all).collect();
+        let mw = (self.n_moe * self.n_exp).max(4);
+        let mut cursor = 0usize;
+        let prof = std::env::var("CMF_NEMO_PROF").as_deref() == Ok("1");
+        let (mut t_gpu, mut t_host, mut n_sub) = (0.0f64, 0.0f64, 0usize);
+        let t_all = std::time::Instant::now();
+        while cursor < end_all {
+            let end = cuts.iter().copied().find(|&e| e > cursor).unwrap_or(end_all);
+            let mut enc = c
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nm-lseg") });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("nm-lseg"),
+                    timestamp_writes: None,
+                });
+                self.encode_ops(&mut pass, cursor, end, pos);
+            }
+            let st = &self.s.stage[0];
+            let base = (STAGE_IDS + META_WORDS) * 4;
+            enc.copy_buffer_to_buffer(&self.s.ids, 0, st, 0, (STAGE_IDS * 4) as u64);
+            enc.copy_buffer_to_buffer(&self.s.meta, 0, st, (STAGE_IDS * 4) as u64, (META_WORDS * 4) as u64);
+            enc.copy_buffer_to_buffer(&self.s.usage, 0, st, base as u64, ((self.n_moe * self.n_exp) * 4) as u64);
+            let b2 = (base + mw * 4) as u64;
+            enc.copy_buffer_to_buffer(&self.s.sel, 0, st, b2, 32);
+            enc.copy_buffer_to_buffer(&self.s.sw, 0, st, b2 + 32, 32);
+            enc.copy_buffer_to_buffer(&self.s.xn, 0, st, b2 + 64, (hid * 4) as u64);
+            let t_sub = std::time::Instant::now();
+            c.queue.submit(Some(enc.finish()));
+            let slice = st.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            if c.device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+                return false;
+            }
+            t_gpu += t_sub.elapsed().as_secs_f64();
+            n_sub += 1;
+            let words: Vec<u32> = {
+                let Ok(d) = slice.get_mapped_range() else {
+                    return false;
+                };
+                bytemuck::cast_slice::<u8, u32>(&d).to_vec()
+            };
+            st.unmap();
+            let meta = &words[STAGE_IDS..STAGE_IDS + META_WORDS];
+            if meta[1] == 0 {
+                if end == end_all {
+                    let rest = words[STAGE_IDS + META_WORDS..].to_vec();
+                    self.observe(&rest);
+                }
+                cursor = end;
+                continue;
+            }
+            // the expert kernel of MoE layer meta[2] stopped on a miss
+            let moe = meta[2] as usize;
+            if moe >= self.n_moe {
+                return false;
+            }
+            let rest = &words[STAGE_IDS + META_WORDS..];
+            let k = self.top_k;
+            let picks: Vec<(usize, f32)> = (0..k)
+                .map(|i| (rest[mw + i] as usize, f32::from_bits(rest[mw + 8 + i])))
+                .collect();
+            let xn: Vec<f32> = rest[mw + 16..mw + 16 + hid].iter().map(|w| f32::from_bits(*w)).collect();
+            let Some(a) = self.arena.as_mut() else {
+                return false;
+            };
+            let missing: Vec<usize> = (0..k)
+                .filter(|&i| a.map[moe * self.n_exp + picks[i].0] == MISS)
+                .collect();
+            a.misses += missing.len() as u64;
+            for &i in &missing {
+                a.score[moe * self.n_exp + picks[i].0] += 4.0;
+            }
+            let t_h = std::time::Instant::now();
+            let outs = complete(moe, &xn, &picks, &missing);
+            t_host += t_h.elapsed().as_secs_f64();
+            if outs.len() != missing.len() || outs.iter().any(|o| o.len() != hid) {
+                return false;
+            }
+            let mut mask = 0u32;
+            for (&slot, o) in missing.iter().zip(&outs) {
+                mask |= 1 << slot;
+                c.queue
+                    .write_buffer(&self.s.eo, (slot * hid * 4) as u64, bytemuck::cast_slice(o));
+            }
+            let m: [u32; META_WORDS] = [pos as u32, 0, 0, 0, moe as u32, mask, 0, 0];
+            c.queue.write_buffer(&self.s.meta, 0, bytemuck::cast_slice(&m));
+            cursor = self.moe_at[moe];
+        }
+        if prof {
+            eprintln!(
+                "nemotron lseg: pos {pos}: {n_sub} submits, {:.1} ms waiting on the card, {:.1} ms host experts, {:.1} ms in all",
+                t_gpu * 1e3,
+                t_host * 1e3,
+                t_all.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        // the head's row is in `logits`: read it back
+        let mut enc = c
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nm-lseg-read") });
+        let bytes = (self.vocab * 4) as u64;
+        enc.copy_buffer_to_buffer(&self.s.logits, 0, &self.s.stage_logits, 0, bytes);
+        c.queue.submit(Some(enc.finish()));
+        let slice = self.s.stage_logits.slice(..);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d2 = done.clone();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            if r.is_ok() {
+                d2.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        if c.device.poll(wgpu::PollType::wait_indefinitely()).is_err() || !done.load(std::sync::atomic::Ordering::Acquire) {
+            self.s.stage_logits.unmap();
+            return false;
+        }
+        {
+            let Ok(data) = slice.get_mapped_range() else {
+                return false;
+            };
+            out.clear();
+            out.extend(bytemuck::cast_slice::<u8, u32>(&data).iter().map(|w| f32::from_bits(*w)));
+        }
+        self.s.stage_logits.unmap();
+        self.pos += 1;
+        self.admit();
+        true
+    }
+
     /// Fold the device routing counts into the arena's scores.
     fn observe(&mut self, rest: &[u32]) {
         let Some(a) = self.arena.as_mut() else {
@@ -3263,7 +3578,7 @@ impl NemoFrame {
     }
 
     fn prefill_build(&self) -> Option<Prefill> {
-        use super::nemotron_prefill::{PB_MAX, PB_WGSL, PQ_RW};
+        use super::nemotron_prefill::{PB_WGSL, PQ_RW};
         let c = self.c;
         let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3277,7 +3592,7 @@ impl NemoFrame {
                     layout: None,
                     module: &module,
                     entry_point: Some(ep),
-                    compilation_options: pco(),
+                    compilation_options: npco(c),
                     cache: c.pipeline_cache.as_ref(),
                 })
         };
@@ -3292,7 +3607,7 @@ impl NemoFrame {
             merge: pipe("pb_attn_merge"),
             route: pipe("pb_route"),
             lists: pipe("pb_lists"),
-            bank: pipe("pb_q4_bank"),
+            bank: pipe(if pq4_rows4(c) { "pb_q4_bank_r4" } else { "pb_q4_bank" }),
             bank8: pipe("pb_q8_bank"),
             relu2: pipe("pb_relu2"),
             argmax: pipe("pb_argmax"),
@@ -3304,7 +3619,7 @@ impl NemoFrame {
             return None;
         }
         let pp: &'static PfPipes = Box::leak(Box::new(pp));
-        let b = PB_MAX;
+        let b = pb_rows(c);
         let zeros = |label: &str, n: usize| -> wgpu::Buffer {
             c.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -3321,7 +3636,9 @@ impl NemoFrame {
         let kvw = self.nkv * self.hd;
         let (hid, k) = (self.hidden, self.top_k);
         let cap = b * k;
-        let maxsplit = 16usize;
+        // attention partials: 16 splits a position over 64 positions, fewer
+        // over a longer pass (its positions fill the card), the same buffer
+        let maxsplit = (16 * 64 / b).max(2);
         let pf = PfBufs {
             h: zeros("pb-h", b * hid),
             o: zeros("pb-o", b * hid),
@@ -3387,10 +3704,33 @@ impl NemoFrame {
         };
         // q8_2f projections: the batch matmat of `gemma_batch` (64 rows ×
         // 64 positions a workgroup, the activations staged once per tile),
-        // always over PB_MAX positions — rows past the pass's count are
+        // always over the pass's `b` positions — rows past its count are
         // computed and never read.
-        let gb = gemma_batch::pipes(c)?;
-        let (mm_pipe, mm_layout) = gb.mm.as_ref().map(|m| (&m.0, &m.1))?;
+        gemma_batch::pipes(c)?.mm.as_ref()?;
+        // the same kernel built with the frame's options (`npco`): its staged
+        // activations are workgroup memory, which the zeroing clears again
+        // in every workgroup (M4, 467 rows: 14.4 s with it, 11.8 without)
+        let (mm_pipe, mm_layout): (&'static wgpu::ComputePipeline, &'static wgpu::BindGroupLayout) = {
+            let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nemotron-q82-mm"),
+                source: wgpu::ShaderSource::Wgsl(gemma_batch::Q82_MM_WGSL.into()),
+            });
+            let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("q8_2f_mm_r2"),
+                layout: None,
+                module: &module,
+                entry_point: Some("q8_2f_mm_r2"),
+                compilation_options: npco(c),
+                cache: c.pipeline_cache.as_ref(),
+            });
+            if pollster::block_on(scope.pop()).is_some() {
+                return None;
+            }
+            let l = p.get_bind_group_layout(0);
+            let m: &'static (wgpu::ComputePipeline, wgpu::BindGroupLayout) = Box::leak(Box::new((p, l)));
+            (&m.0, &m.1)
+        };
         let q82_one = |tag: &'static str,
                        w: &wgpu::Buffer,
                        x: &wgpu::Buffer,
@@ -3412,7 +3752,7 @@ impl NemoFrame {
             Op::Fixed {
                 pipe: mm_pipe,
                 bg,
-                groups: (rows.div_ceil(64) as u32, 1),
+                groups: (rows.div_ceil(64) as u32, b.div_ceil(64) as u32),
                 tag,
             }
         };
@@ -3669,6 +4009,7 @@ impl NemoFrame {
             })
         });
         Some(Prefill {
+            b,
             pp,
             pf,
             plan,
@@ -3776,7 +4117,7 @@ impl NemoFrame {
     }
 
     /// Prefill `rows` (input embeddings) through the batched kernels,
-    /// `PB_MAX` positions per pass. With a partial expert bank every MoE
+    /// `pb_rows` positions per pass. With a partial expert bank every MoE
     /// layer of a pass stops after its expert lists: `complete(moe, expert,
     /// rows, n)` returns the missing expert's outputs `[n · hidden]` for its
     /// normed input rows, written where the bank would have. False when the
@@ -3793,7 +4134,6 @@ impl NemoFrame {
         draft: bool,
         next: Option<&[f32]>,
     ) -> bool {
-        use super::nemotron_prefill::PB_MAX;
         let hid = self.hidden;
         let n_all = rows.len() / hid;
         if n_all == 0
@@ -3804,13 +4144,20 @@ impl NemoFrame {
             return false;
         }
         if self.pf.is_none() {
+            let t = std::time::Instant::now();
             match self.prefill_build() {
                 Some(p) => self.pf = Some(p),
                 None => return false,
             }
+            tracing::info!(
+                "nemotron frame: batched prefill built in {:.1}s ({} positions a pass)",
+                t.elapsed().as_secs_f64(),
+                self.pf.as_ref().map_or(0, |p| p.b)
+            );
         }
         let t0 = std::time::Instant::now();
         let c = self.c;
+        let pb = self.pf.as_ref().map_or(1, |p| p.b);
         let draft = draft && self.mtp.is_some() && self.arena.is_none();
         if draft {
             // the bank kernels of the draft layer read the meta words
@@ -3819,7 +4166,7 @@ impl NemoFrame {
         let mut done = 0;
         let mut host_rows = 0usize;
         while done < n_all {
-            let n = (n_all - done).min(PB_MAX);
+            let n = (n_all - done).min(pb);
             let pos0 = self.pos + done;
             let pfx = self.pf.as_ref().unwrap();
             c.queue.write_buffer(
@@ -3844,7 +4191,7 @@ impl NemoFrame {
                 let mut enc = c
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pb") });
-                let pts = (done == PB_MAX && cuts.is_empty() && std::env::var("CMF_NEMO_TS").as_deref() == Ok("1"))
+                let pts = (done == pb && cuts.is_empty() && std::env::var("CMF_NEMO_TS").as_deref() == Ok("1"))
                     .then(|| {
                         c.device.create_query_set(&wgpu::QuerySetDescriptor {
                             label: Some("pb-ts"),
@@ -3880,7 +4227,7 @@ impl NemoFrame {
                 }
                 // a partial bank: read the layer's lists and rows back
                 let stage = pfx.stage.as_ref().unwrap();
-                let (ne, cap) = (self.n_exp, PB_MAX * self.top_k);
+                let (ne, cap) = (self.n_exp, pb * self.top_k);
                 enc.copy_buffer_to_buffer(&pfx.pf.cnt, 0, stage, 0, (ne * 4) as u64);
                 enc.copy_buffer_to_buffer(&pfx.pf.list, 0, stage, (ne * 4) as u64, (ne * cap * 4) as u64);
                 enc.copy_buffer_to_buffer(
@@ -3945,7 +4292,7 @@ impl NemoFrame {
         if prof() {
             eprintln!(
                 "nemotron prefill: {n_all} positions in {} passes, {:.1} ms ({:.2} ms/position), {host_rows} expert rows on the host",
-                n_all.div_ceil(PB_MAX),
+                n_all.div_ceil(pb),
                 t0.elapsed().as_secs_f64() * 1e3,
                 t0.elapsed().as_secs_f64() * 1e3 / n_all as f64
             );
@@ -4178,7 +4525,7 @@ impl NemoFrame {
                 layout: None,
                 module: &module,
                 entry_point: Some(ep),
-                compilation_options: pco(),
+                compilation_options: npco(c),
                 cache: c.pipeline_cache.as_ref(),
             })))
         };
@@ -4239,7 +4586,7 @@ impl NemoFrame {
         // snapshot and the per-position zx stride)
         let vq = |tag: &'static str, a: Nq, snap: Option<&wgpu::Buffer>| -> Op {
             let rows = |i: usize| a.mats.get(i).map_or(0, |m| m.2);
-            let rpw: usize = if rows(0).max(rows(1)).max(rows(2)) >= 32768 { 4 } else { 2 };
+            let rpw = rows_per_wave(rows(0).max(rows(1)).max(rows(2)));
             let frows = a.f.map_or(0, |f| f.2);
             let groups = (0..3).map(|i| rows(i).div_ceil(8 * rpw)).sum::<usize>() + frows.div_ceil(8);
             let w = |i: usize| a.mats.get(i).map_or(&ro, |m| m.0);
@@ -4756,6 +5103,8 @@ struct PfBufs {
 }
 
 struct Prefill {
+    /// positions a pass takes (`pb_rows`)
+    b: usize,
     pp: &'static PfPipes,
     pf: PfBufs,
     plan: Vec<Op>,

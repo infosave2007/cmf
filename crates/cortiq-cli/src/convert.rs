@@ -10229,6 +10229,28 @@ pub fn run_convert_multi_excluding(
         progress(1.0);
         return Ok(());
     }
+    // Nemotron-H causal LM (Nemotron 3 Nano 30B-A3B, Cascade-3): Mamba-2 /
+    // attention / MoE blocks, its own packer and stack.
+    if let Some(dir) = Some(Path::new(model)).filter(|d| {
+        fs::read(d.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|c| crate::nemotron_hpack::detect(&c))
+    }) {
+        anyhow::ensure!(
+            defrag.is_none()
+                && o1_hint.is_none()
+                && !resume
+                && towers == MimoTowers::TextOnly
+                && exclusion.is_empty(),
+            "nemotron_h: --defrag, --o1, --resume, --mimo-towers and --exclude-tensors do not apply"
+        );
+        for (q, path) in outputs {
+            crate::nemotron_hpack::convert(dir, q, path)?;
+        }
+        progress(1.0);
+        return Ok(());
+    }
     // GigaAM-v4: a speech encoder with RNN-T or CTC heads and its own packer.
     if let Some(dir) = Some(Path::new(model)).filter(|d| {
         fs::read(d.join("config.json"))

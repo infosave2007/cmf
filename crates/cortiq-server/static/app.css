@@ -30,6 +30,7 @@ a:hover { text-decoration: underline; }
 .top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 20px; padding: 10px 24px; background: var(--surface); border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 9px; color: var(--ink); font-weight: 650; font-size: 17px; }
 .brand:hover { text-decoration: none; }
+.ver { padding: 1px 7px; border: 1px solid var(--line); border-radius: 9px; color: var(--ink-2); font-size: 12px; font-weight: 500; white-space: nowrap; }
 nav { display: flex; gap: 4px; }
 nav a { color: var(--ink-2); padding: 7px 12px; border-radius: 8px; font-weight: 500; white-space: nowrap; }
 nav a:hover { background: var(--raised); text-decoration: none; }

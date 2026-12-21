@@ -1,5 +1,6 @@
-//! Batched prefill for the Nemotron-H device frame: up to `PB_MAX` prompt
-//! positions per pass, every weight read once per pass.
+//! Batched prefill for the Nemotron-H device frame: up to `pb_rows` prompt
+//! positions per pass (`nemotron.rs`: 512 on unified memory, 64 on cards),
+//! every weight read once per pass.
 //!
 //! The decode frame reads all ~2.6 GB of active weights for every position;
 //! a 30 s recording is ~420 prompt positions, so the prompt dominated the
@@ -14,8 +15,6 @@
 //! The arithmetic is the decode frame's: same products, same state layout,
 //! so a prompt fed here and decoded by the frame is one sequence.
 
-/// Positions per pass.
-pub(crate) const PB_MAX: usize = 64;
 /// Rows a subgroup owns in the expert banks (`PQ_RW` in the WGSL).
 pub(crate) const PQ_RW: usize = 16;
 
@@ -545,6 +544,210 @@ fn pb_q4_bank(@builtin(workgroup_id) wid: vec3<u32>,
                     if (pq_p.act == 1u) { o = max(o, 0.0); o = o * o; }
                     pq_y[ent * rows + row] = o;
                 }
+            }
+        }
+    }
+}
+
+// The same bank with four rows a subgroup in flight: each staged x vec4 is
+// read once for the four rows, each weight vec4 unpacked (and scaled) once
+// for the four entries, so the workgroup memory is read a quarter as often
+// (M4, 467 prompt rows: the pass 5.5 → 4.2 s; eight rows spill: 6.6-7.0 s).
+// Same bindings, grid, staging and sums per row (`CMF_NEMO_PQ4=r4|r1`).
+fn pq_nib4(w: u32, sh: u32) -> vec4<f32> {
+    return vec4<f32>(pq_nib(w, sh), pq_nib(w, sh + 4u), pq_nib(w, sh + 8u), pq_nib(w, sh + 12u));
+}
+fn pq_scale(pm: vec2<f32>, cb: u32, g: u32) -> f32 {
+    let bit = g * 5u;
+    let off = cb + (bit >> 3u);
+    let code = ((pq_byte(off) | (pq_byte(off + 1u) << 8u)) >> (bit & 7u)) & 31u;
+    return exp2(pm.x + f32(code) * pm.y);
+}
+fn pq_put(e: u32, j0: u32, ne: u32, row: u32, rows: u32, t: vec4<f32>) {
+    if (row >= rows) { return; }
+    for (var q = 0u; q < ne; q = q + 1u) {
+        let ent = pq_list[e * pq_p.cap + j0 + q];
+        var o = t[q];
+        if (pq_p.act == 1u) { o = max(o, 0.0); o = o * o; }
+        pq_y[ent * rows + row] = o;
+    }
+}
+@compute @workgroup_size(256)
+fn pb_q4_bank_r4(@builtin(workgroup_id) wid: vec3<u32>,
+                 @builtin(num_workgroups) nwg: vec3<u32>,
+                 @builtin(local_invocation_index) lid: u32,
+                 @builtin(subgroup_invocation_id) lane: u32) {
+    let e = wid.y;
+    let cnt = pq_cnt[e];
+    if (cnt == 0u) { return; }
+    let ds = pq_slot(e, nwg.y);
+    if (ds == 0xFFFFFFFFu) { return; }
+    let rows = pq_p.rows;
+    let gpr = pq_p.gpr;
+    let bw = ds * pq_p.stride_w;
+    let nb = bw / 4u;
+    let params_w = bw + rows * gpr * 4u;
+    let codes_b = (bw + rows * gpr * 4u + rows) * 4u;
+    let cstride = (gpr * 5u + 7u) / 8u;
+    let warp = lid / 32u;
+    let c8 = gpr * 8u;
+    let es = c8;
+    for (var j0 = 0u; j0 < cnt; j0 = j0 + 4u) {
+        let ne = min(4u, cnt - j0);
+        workgroupBarrier();
+        for (var t = lid; t < ne * c8; t = t + 256u) {
+            let q = t / c8;
+            let i = t - q * c8;
+            let ent = pq_list[e * pq_p.cap + j0 + q];
+            let xo = (ent / pq_p.xdiv) * c8;
+            pq_xs[q * es + (i % 8u) * gpr + i / 8u] = pq_x[xo + i];
+        }
+        workgroupBarrier();
+        for (var rr = 0u; rr < PQ_RW; rr = rr + 4u) {
+            let row0 = (wid.x * 8u + warp) * PQ_RW + rr;
+            let ra = min(row0, rows - 1u);
+            let rb = min(row0 + 1u, rows - 1u);
+            let rc = min(row0 + 2u, rows - 1u);
+            let rd = min(row0 + 3u, rows - 1u);
+            let pa = unpack2x16float(pq_w[params_w + ra]);
+            let pb = unpack2x16float(pq_w[params_w + rb]);
+            let pc = unpack2x16float(pq_w[params_w + rc]);
+            let pd = unpack2x16float(pq_w[params_w + rd]);
+            var aa = vec4<f32>(0.0);
+            var ab = vec4<f32>(0.0);
+            var ac = vec4<f32>(0.0);
+            var ad = vec4<f32>(0.0);
+            for (var g = lane; g < gpr; g = g + 32u) {
+                let va = pq_w4[nb + ra * gpr + g];
+                let vb = pq_w4[nb + rb * gpr + g];
+                let vc = pq_w4[nb + rc * gpr + g];
+                let vd = pq_w4[nb + rd * gpr + g];
+                let sa = pq_scale(pa, codes_b + ra * cstride, g);
+                let sb = pq_scale(pb, codes_b + rb * cstride, g);
+                let sc = pq_scale(pc, codes_b + rc * cstride, g);
+                let sd = pq_scale(pd, codes_b + rd * cstride, g);
+                {
+                    let wa = pq_nib4(va.x, 0u) * sa;
+                    let wb = pq_nib4(vb.x, 0u) * sb;
+                    let wc = pq_nib4(vc.x, 0u) * sc;
+                    let wd = pq_nib4(vd.x, 0u) * sd;
+                    let x0 = pq_xs[0u * gpr + g];
+                    let x1 = pq_xs[es + 0u * gpr + g];
+                    let x2 = pq_xs[2u * es + 0u * gpr + g];
+                    let x3 = pq_xs[3u * es + 0u * gpr + g];
+                    aa = aa + vec4<f32>(dot(wa, x0), dot(wa, x1), dot(wa, x2), dot(wa, x3));
+                    ab = ab + vec4<f32>(dot(wb, x0), dot(wb, x1), dot(wb, x2), dot(wb, x3));
+                    ac = ac + vec4<f32>(dot(wc, x0), dot(wc, x1), dot(wc, x2), dot(wc, x3));
+                    ad = ad + vec4<f32>(dot(wd, x0), dot(wd, x1), dot(wd, x2), dot(wd, x3));
+                }
+                {
+                    let wa = pq_nib4(va.x, 16u) * sa;
+                    let wb = pq_nib4(vb.x, 16u) * sb;
+                    let wc = pq_nib4(vc.x, 16u) * sc;
+                    let wd = pq_nib4(vd.x, 16u) * sd;
+                    let x0 = pq_xs[1u * gpr + g];
+                    let x1 = pq_xs[es + 1u * gpr + g];
+                    let x2 = pq_xs[2u * es + 1u * gpr + g];
+                    let x3 = pq_xs[3u * es + 1u * gpr + g];
+                    aa = aa + vec4<f32>(dot(wa, x0), dot(wa, x1), dot(wa, x2), dot(wa, x3));
+                    ab = ab + vec4<f32>(dot(wb, x0), dot(wb, x1), dot(wb, x2), dot(wb, x3));
+                    ac = ac + vec4<f32>(dot(wc, x0), dot(wc, x1), dot(wc, x2), dot(wc, x3));
+                    ad = ad + vec4<f32>(dot(wd, x0), dot(wd, x1), dot(wd, x2), dot(wd, x3));
+                }
+                {
+                    let wa = pq_nib4(va.y, 0u) * sa;
+                    let wb = pq_nib4(vb.y, 0u) * sb;
+                    let wc = pq_nib4(vc.y, 0u) * sc;
+                    let wd = pq_nib4(vd.y, 0u) * sd;
+                    let x0 = pq_xs[2u * gpr + g];
+                    let x1 = pq_xs[es + 2u * gpr + g];
+                    let x2 = pq_xs[2u * es + 2u * gpr + g];
+                    let x3 = pq_xs[3u * es + 2u * gpr + g];
+                    aa = aa + vec4<f32>(dot(wa, x0), dot(wa, x1), dot(wa, x2), dot(wa, x3));
+                    ab = ab + vec4<f32>(dot(wb, x0), dot(wb, x1), dot(wb, x2), dot(wb, x3));
+                    ac = ac + vec4<f32>(dot(wc, x0), dot(wc, x1), dot(wc, x2), dot(wc, x3));
+                    ad = ad + vec4<f32>(dot(wd, x0), dot(wd, x1), dot(wd, x2), dot(wd, x3));
+                }
+                {
+                    let wa = pq_nib4(va.y, 16u) * sa;
+                    let wb = pq_nib4(vb.y, 16u) * sb;
+                    let wc = pq_nib4(vc.y, 16u) * sc;
+                    let wd = pq_nib4(vd.y, 16u) * sd;
+                    let x0 = pq_xs[3u * gpr + g];
+                    let x1 = pq_xs[es + 3u * gpr + g];
+                    let x2 = pq_xs[2u * es + 3u * gpr + g];
+                    let x3 = pq_xs[3u * es + 3u * gpr + g];
+                    aa = aa + vec4<f32>(dot(wa, x0), dot(wa, x1), dot(wa, x2), dot(wa, x3));
+                    ab = ab + vec4<f32>(dot(wb, x0), dot(wb, x1), dot(wb, x2), dot(wb, x3));
+                    ac = ac + vec4<f32>(dot(wc, x0), dot(wc, x1), dot(wc, x2), dot(wc, x3));
+                    ad = ad + vec4<f32>(dot(wd, x0), dot(wd, x1), dot(wd, x2), dot(wd, x3));
+                }
+                {
+                    let wa = pq_nib4(va.z, 0u) * sa;
+                    let wb = pq_nib4(vb.z, 0u) * sb;
+                    let wc = pq_nib4(vc.z, 0u) * sc;
+                    let wd = pq_nib4(vd.z, 0u) * sd;
+                    let x0 = pq_xs[4u * gpr + g];
+                    let x1 = pq_xs[es + 4u * gpr + g];
+                    let x2 = pq_xs[2u * es + 4u * gpr + g];
+                    let x3 = pq_xs[3u * es + 4u * gpr + g];
+                    aa = aa + vec4<f32>(dot(wa, x0), dot(wa, x1), dot(wa, x2), dot(wa, x3));
+                    ab = ab + vec4<f32>(dot(wb, x0), dot(wb, x1), dot(wb, x2), dot(wb, x3));
+                    ac = ac + vec4<f32>(dot(wc, x0), dot(wc, x1), dot(wc, x2), dot(wc, x3));
+                    ad = ad + vec4<f32>(dot(wd, x0), dot(wd, x1), dot(wd, x2), dot(wd, x3));
+                }
+                {
+                    let wa = pq_nib4(va.z, 16u) * sa;
+                    let wb = pq_nib4(vb.z, 16u) * sb;
+                    let wc = pq_nib4(vc.z, 16u) * sc;
+                    let wd = pq_nib4(vd.z, 16u) * sd;
+                    let x0 = pq_xs[5u * gpr + g];
+                    let x1 = pq_xs[es + 5u * gpr + g];
+                    let x2 = pq_xs[2u * es + 5u * gpr + g];
+                    let x3 = pq_xs[3u * es + 5u * gpr + g];
+                    aa = aa + vec4<f32>(dot(wa, x0), dot(wa, x1), dot(wa, x2), dot(wa, x3));
+                    ab = ab + vec4<f32>(dot(wb, x0), dot(wb, x1), dot(wb, x2), dot(wb, x3));
+                    ac = ac + vec4<f32>(dot(wc, x0), dot(wc, x1), dot(wc, x2), dot(wc, x3));
+                    ad = ad + vec4<f32>(dot(wd, x0), dot(wd, x1), dot(wd, x2), dot(wd, x3));
+                }
+                {
+                    let wa = pq_nib4(va.w, 0u) * sa;
+                    let wb = pq_nib4(vb.w, 0u) * sb;
+                    let wc = pq_nib4(vc.w, 0u) * sc;
+                    let wd = pq_nib4(vd.w, 0u) * sd;
+                    let x0 = pq_xs[6u * gpr + g];
+                    let x1 = pq_xs[es + 6u * gpr + g];
+                    let x2 = pq_xs[2u * es + 6u * gpr + g];
+                    let x3 = pq_xs[3u * es + 6u * gpr + g];
+                    aa = aa + vec4<f32>(dot(wa, x0), dot(wa, x1), dot(wa, x2), dot(wa, x3));
+                    ab = ab + vec4<f32>(dot(wb, x0), dot(wb, x1), dot(wb, x2), dot(wb, x3));
+                    ac = ac + vec4<f32>(dot(wc, x0), dot(wc, x1), dot(wc, x2), dot(wc, x3));
+                    ad = ad + vec4<f32>(dot(wd, x0), dot(wd, x1), dot(wd, x2), dot(wd, x3));
+                }
+                {
+                    let wa = pq_nib4(va.w, 16u) * sa;
+                    let wb = pq_nib4(vb.w, 16u) * sb;
+                    let wc = pq_nib4(vc.w, 16u) * sc;
+                    let wd = pq_nib4(vd.w, 16u) * sd;
+                    let x0 = pq_xs[7u * gpr + g];
+                    let x1 = pq_xs[es + 7u * gpr + g];
+                    let x2 = pq_xs[2u * es + 7u * gpr + g];
+                    let x3 = pq_xs[3u * es + 7u * gpr + g];
+                    aa = aa + vec4<f32>(dot(wa, x0), dot(wa, x1), dot(wa, x2), dot(wa, x3));
+                    ab = ab + vec4<f32>(dot(wb, x0), dot(wb, x1), dot(wb, x2), dot(wb, x3));
+                    ac = ac + vec4<f32>(dot(wc, x0), dot(wc, x1), dot(wc, x2), dot(wc, x3));
+                    ad = ad + vec4<f32>(dot(wd, x0), dot(wd, x1), dot(wd, x2), dot(wd, x3));
+                }
+            }
+            let ta = subgroupAdd(aa);
+            let tb = subgroupAdd(ab);
+            let tc = subgroupAdd(ac);
+            let td = subgroupAdd(ad);
+            if (lane == 0u) {
+                pq_put(e, j0, ne, row0, rows, ta);
+                pq_put(e, j0, ne, row0 + 1u, rows, tb);
+                pq_put(e, j0, ne, row0 + 2u, rows, tc);
+                pq_put(e, j0, ne, row0 + 3u, rows, td);
             }
         }
     }

@@ -163,6 +163,7 @@ pub mod videogen;
 pub mod nemotron_asr;
 /// Nemotron-H hybrid Mamba-2 / attention / MoE decoder.
 pub mod nemotron_h;
+pub mod nemotron_lm;
 /// Native Whisper encoder/decoder inference over CMF checkpoints.
 pub mod whisper;
 pub mod zimage;
