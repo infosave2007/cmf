@@ -1,0 +1,41 @@
+/* Hermes Agent tab: recorded conversations, each model step run live. */
+.tabs button.hot::after { content:""; display:inline-block; width:7px; height:7px; margin-left:7px; vertical-align:2px; border-radius:50%; background:var(--warm); }
+.hfacts b { font-size:24px; font-variant-numeric:tabular-nums; letter-spacing:-.02em; }
+.hlist-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:26px 0 4px; }
+.hlist-head h3 { font-size:22px; letter-spacing:-.025em; margin:0; }
+.hchains { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; margin:14px 0 18px; align-items:start; }
+.hchain { display:flex; flex-direction:column; gap:8px; }
+.hhead { display:flex; align-items:baseline; gap:10px; }
+.hhead h3 { margin:0; font-size:18px; line-height:1.3; letter-spacing:-.02em; }
+.hwhat { margin:0; font-size:14px; }
+.muted { color:var(--ink2); }
+.htools { margin:0; }
+.hsys summary { cursor:pointer; font-size:12.5px; color:var(--ink2); }
+.hsys pre { max-height:260px; overflow:auto; font:12px/1.5 ui-monospace,SFMono-Regular,monospace; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--sunken); border-radius:8px; padding:10px; }
+.hlog { display:flex; flex-direction:column; gap:6px; }
+.hstep { display:flex; flex-direction:column; gap:4px; }
+.hstep.user { align-items:flex-end; }
+.hstep .msg { max-width:92%; font-size:14px; padding:7px 12px; }
+.step.given { opacity:.62; border:1px dashed var(--line-strong); background:transparent; font-weight:400; }
+.step.pending { opacity:.45; }
+.step.pending .lbl { opacity:1; }
+.step.live.call { box-shadow:inset 3px 0 0 var(--accent); }
+.step.live.answer { box-shadow:inset 3px 0 0 var(--good); }
+.step .lbl { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:baseline; }
+.htag { text-transform:none; letter-spacing:0; font-weight:600; }
+.htag.ok { color:var(--good); }
+.htag.miss { color:var(--bad); }
+.htag.rec { color:var(--ink2); font-weight:500; }
+.htag.wait { color:var(--accent-ink); }
+.step.cards details summary { cursor:pointer; }
+.hfull { margin-top:6px; max-height:220px; overflow:auto; }
+.hstop { margin:4px 0 0; color:var(--bad); font-size:13px; }
+.hbar { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:6px 0 0; }
+.hbar button { padding:8px 14px; border-radius:10px; }
+.hdone { color:var(--good); font-weight:600; }
+.hconnect h3 { margin:0 0 10px; font-size:20px; letter-spacing:-.02em; }
+.hconnect p { margin:12px 0 6px; }
+.hconnect pre { margin:0; font:13px/1.55 ui-monospace,SFMono-Regular,monospace; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--sunken); border-radius:8px; padding:10px 12px; }
+@media (max-width: 900px) { .hchains { grid-template-columns:minmax(0,1fr); } }
+.hcallout { display:inline-block; margin-top:14px; padding:8px 14px; border-radius:10px; background:var(--accent-bg); color:var(--accent-ink); font-weight:600; font-size:14.5px; text-decoration:none; }
+.hcallout:hover { text-decoration:underline; }

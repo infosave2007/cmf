@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="lab.css">
 <link rel="stylesheet" href="memory.css">
+<link rel="stylesheet" href="hermes.css">
 </head>
 <body>
 <header class="top">
@@ -27,6 +28,7 @@
   <div class="wrap">
     <nav class="tabs" role="tablist">
       <button role="tab" data-tab="memory" data-m="tab"></button>
+      <button role="tab" data-tab="hermes" data-h="tab" class="hot"></button>
       <button role="tab" data-tab="lab" data-l="lab"></button>
       <button role="tab" data-tab="measured" data-l="charts"></button>
       <button role="tab" data-tab="roles" data-l="fields"></button>
@@ -45,6 +47,7 @@
       <div class="eyebrow"><span id="memStatus"></span> &nbsp; / &nbsp; ONE FILE · CPU</div>
       <h2 data-m="title"></h2>
       <p data-m="lead"></p>
+      <a class="hcallout" href="#hermes" data-h="callout"></a>
     </div>
     <div class="workbench">
       <form id="askForm" class="paper">
@@ -93,6 +96,46 @@
         </div>
       </div>
       <small class="muted" data-m="temp"></small>
+    </div>
+  </section>
+
+  <section id="hermes" class="panel" hidden>
+    <div class="intro">
+      <div class="eyebrow">HERMES AGENT &nbsp; / &nbsp; SECOND LANE · CPU</div>
+      <h2 data-h="title"></h2>
+      <p id="hLead"></p>
+    </div>
+    <div class="facts hfacts">
+      <div><b>267 / 300</b><small data-h="f1"></small></div>
+      <div><b>20 / 24</b><small data-h="f2"></small></div>
+      <div><b>12 / 160</b><small data-h="f3"></small></div>
+    </div>
+    <div class="hlist-head">
+      <h3 data-h="chains"></h3>
+      <div class="toolbar">
+        <button id="hRunAll" class="primary" data-h="runAll" disabled></button>
+        <button id="hStop" data-h="stop" hidden></button>
+      </div>
+    </div>
+    <p class="muted" data-h="chainsNote"></p>
+    <p class="muted" id="hPicked"></p>
+    <div id="hError" class="chat-error" role="status"></div>
+    <div id="hChains" class="hchains" aria-live="polite"></div>
+    <div class="paper hconnect">
+      <h3 data-h="connect"></h3>
+      <p data-h="c1"></p>
+      <pre>cortiq serve embryo-340m-alpha-tools-q8_2f.cmf --port 8000</pre>
+      <p data-h="c2"></p>
+      <pre>model:
+  default: embryo
+  provider: custom
+  base_url: http://127.0.0.1:8000/v1
+  api_key: none
+  context_length: 131072
+  streaming: false</pre>
+      <p data-h="c3"></p>
+      <pre>hermes chat -t todo,file</pre>
+      <p class="muted" data-h="cNote"></p>
     </div>
   </section>
 
@@ -242,6 +285,7 @@
 <script src="memory.js"></script>
 <script src="lab.js"></script>
 <script src="chat.js"></script>
+<script src="hermes.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

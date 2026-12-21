@@ -7,6 +7,9 @@
 /api/chat  forwards a dialog to the engine's chat endpoint.
 /api/test  runs one case of tests.json in the same prompt format as the measured runs and grades it here:
            agent tasks loop over lookup / terminal, and the engine itself answers calc and table calls.
+/api/hermes  runs one model step of a recorded Hermes Agent conversation (hermes_chains.json): the history up to
+           that step goes to the engine with Hermes's own system prompt and tools, and the reply is compared with
+           the recorded right step. The tool results are the recorded ones; nothing here runs a tool.
 """
 import json
 import os
@@ -39,6 +42,9 @@ STATIC = {
     "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/tests.json": ("tests.public.json", "application/json; charset=utf-8"),
+    "/hermes.js": ("hermes.js", "text/javascript; charset=utf-8"),
+    "/hermes.css": ("hermes.css", "text/css; charset=utf-8"),
+    "/hermes_chains.json": ("hermes_chains.json", "application/json; charset=utf-8"),
 }
 MAX_BODY = 32768
 MAX_MESSAGES = 16
@@ -50,6 +56,8 @@ ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
 ASSISTANT = "<|im_start|>assistant\n"
 TESTS = json.loads((ROOT / "tests.json").read_text(encoding="utf-8"))
 CASES = {(s["id"], c["id"]): (s["kind"], c) for s in TESTS["sets"] for c in s["cases"]}
+CHAINS = {c["id"]: c for c in json.loads((ROOT / "hermes_chains.json").read_text(encoding="utf-8"))["chains"]}
+HERMES_TOKENS = 400
 
 
 def validate(value):
@@ -214,7 +222,66 @@ def run_ifeval(case):
     return {"ok": ok, "think": think, "answer": visible, "each": each, "tokens": usage_of(r)}
 
 
-RUNNERS = {"agent": run_agent, "bfcl": run_bfcl, "ifeval": run_ifeval,
+def hermes_case(value):
+    """(chain, step) of a model step that is not given in the history."""
+    chain, step = CHAINS.get(str(value.get("chain"))), value.get("step")
+    if chain is None:
+        raise ValueError("No such conversation.")
+    if not isinstance(step, int) or isinstance(step, bool) or not 0 <= step < len(chain["turns"]):
+        raise ValueError("No such step.")
+    turn = chain["turns"][step]
+    if turn["role"] != "assistant" or turn.get("given"):
+        raise ValueError("This step is not the model's.")
+    return chain, step
+
+
+def hermes_messages(chain, upto):
+    """The OpenAI-format history Hermes Agent sends: earlier calls as tool_calls, results as tool messages."""
+    out = [{"role": "system", "content": chain["system"]}]
+    for t in chain["turns"][:upto]:
+        if t["role"] == "tool":
+            out.append({"role": "tool", "tool_call_id": "c", "content": t["content"]})
+        elif t["role"] == "user":
+            out.append({"role": "user", "content": t["content"]})
+        elif "calls" in t:
+            out.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
+                for c in t["calls"]]})
+        else:
+            out.append({"role": "assistant", "content": t["text"]})
+    return out
+
+
+def run_hermes(case):
+    chain, step = case
+    want = chain["turns"][step]
+    body = {"model": "embryo-340m", "messages": hermes_messages(chain, step), "tools": chain["tools"],
+            "max_tokens": HERMES_TOKENS, "temperature": 0}
+    req = Request(f"{ENGINE}/v1/chat/completions", data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                  headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=300) as r:
+        a = json.load(r)
+    m = a["choices"][0]["message"]
+    calls = []
+    for c in m.get("tool_calls") or []:
+        f = c.get("function") or {}
+        try:
+            args = json.loads(f.get("arguments") or "{}")
+        except ValueError:
+            args = {"unparsed": f.get("arguments")}
+        calls.append({"name": f.get("name"), "arguments": args})
+    think, text = checks.split_think(m.get("content") or "")
+    think = think or (m.get("reasoning_content") or "").strip()
+    if "calls" in want:
+        match = calls == want["calls"]
+    else:
+        match = not calls and " ".join(text.split()) == " ".join(want["text"].split())
+    u = a.get("usage") or {}
+    return {"ok": match, "calls": calls, "text": text, "think": think, "route": a.get("x_cortiq_route"),
+            "prompt_tokens": u.get("prompt_tokens", 0), "tokens": u.get("completion_tokens", 0)}
+
+
+RUNNERS = {"hermes": run_hermes, "agent": run_agent, "bfcl": run_bfcl, "ifeval": run_ifeval,
            "probe": lambda case: grade_probe(case, run_agent(case)),
            "table": lambda case: tablebook.ask(ENGINE, case),
            "teach": lambda case: TEACH[case["step"]](case)}
@@ -261,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length))
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/test", "/api/probe", "/api/table", "/api/teach"):
+        if self.path not in ("/api/chat", "/api/test", "/api/probe", "/api/table", "/api/teach", "/api/hermes"):
             self.send_json(404, {"error": "Not found."})
             return
         try:
@@ -270,6 +337,8 @@ class Handler(BaseHTTPRequestHandler):
                 request = validate(value)
             elif self.path == "/api/probe":
                 kind, case = "probe", build_probe(value)
+            elif self.path == "/api/hermes":
+                kind, case = "hermes", hermes_case(value)
             elif self.path == "/api/table":
                 kind, case = "table", value
                 tablebook.clean_question(value.get("question"))
