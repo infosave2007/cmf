@@ -8766,6 +8766,58 @@ pub(crate) struct LayerW<'a> {
 
 // ── device state ──
 
+/// Initial QSA KV cache capacity in positions.
+const QSA_INIT_CAP: usize = 4096;
+/// Above this capacity, grow QSA KV caches linearly in `QSA_GROW_STEP` chunks
+/// instead of doubling (avoids jumping 65 536 -> 131 072 and pushing 32 GB
+/// Macs into swap right past 64K context).
+const QSA_LINEAR_FROM: usize = 16384;
+const QSA_GROW_STEP: usize = 8192;
+
+/// Reset/clear threshold above which oversized QSA KV buffers shrink back to
+/// `QSA_INIT_CAP` (`CMF_QWEN_KV_SHRINK_CAP`, default 16 384; 0 disables).
+fn qsa_shrink_cap() -> usize {
+    std::env::var("CMF_QWEN_KV_SHRINK_CAP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(QSA_LINEAR_FROM)
+}
+
+/// Next QSA cache capacity holding position `need`, always divisible by `compress_ratio`.
+/// Doubles below `QSA_LINEAR_FROM`, then grows in `QSA_GROW_STEP` increments.
+fn qsa_next_cap(cur: usize, need: usize, compress_ratio: usize) -> usize {
+    let min_need = need.saturating_add(1);
+    let cr = compress_ratio.max(1);
+    if cur < QSA_LINEAR_FROM && min_need <= QSA_LINEAR_FROM {
+        (cur.max(QSA_INIT_CAP).saturating_mul(2))
+            .max(min_need)
+            .next_power_of_two()
+            .next_multiple_of(cr)
+    } else {
+        let step = QSA_GROW_STEP.next_multiple_of(cr);
+        cur.saturating_add(step).max(min_need).next_multiple_of(step)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QsaGeom {
+    n_kv_heads: usize,
+    head_dim: usize,
+    index_dim: usize,
+    compress_ratio: usize,
+}
+
+impl QsaGeom {
+    fn from_geom(g: &Geom) -> Self {
+        Self {
+            n_kv_heads: g.n_kv_heads,
+            head_dim: g.head_dim,
+            index_dim: g.index_dim,
+            compress_ratio: g.compress_ratio,
+        }
+    }
+}
+
 struct QsaDev {
     k: wgpu::Buffer,
     v: wgpu::Buffer,
@@ -8781,13 +8833,28 @@ struct QsaDev {
 impl QsaDev {
     /// Caches for `cap` positions.
     fn new(c: &Ctx, g: &Geom, cap: usize) -> Self {
+        Self::new_with(c, QsaGeom::from_geom(g), cap)
+    }
+
+    fn new_with(c: &Ctx, qg: QsaGeom, cap: usize) -> Self {
         QsaDev {
-            k: storage_buf(c, "qwen4-k", (g.n_kv_heads * cap * g.head_dim * 4) as u64),
-            v: storage_buf(c, "qwen4-v", (g.n_kv_heads * cap * g.head_dim * 4) as u64),
+            k: storage_buf(c, "qwen4-k", (qg.n_kv_heads * cap * qg.head_dim * 4) as u64),
+            v: storage_buf(c, "qwen4-v", (qg.n_kv_heads * cap * qg.head_dim * 4) as u64),
             cap,
-            rawk: storage_buf(c, "qwen4-rawk", (cap * g.index_dim * 4) as u64),
-            ckeys: storage_buf(c, "qwen4-ckeys", ((cap / g.compress_ratio.max(1)) * g.index_dim * 4) as u64),
+            rawk: storage_buf(c, "qwen4-rawk", (cap * qg.index_dim * 4) as u64),
+            ckeys: storage_buf(
+                c,
+                "qwen4-ckeys",
+                ((cap / qg.compress_ratio.max(1)) * qg.index_dim * 4) as u64,
+            ),
             kcap: cap,
+        }
+    }
+
+    /// Release cached Metal 4 buffer references before dropping/replacing buffers.
+    fn forget_metal4(&self) {
+        for b in [&self.k, &self.v, &self.rawk, &self.ckeys] {
+            super::metal4::forget_buffer(b);
         }
     }
 }
@@ -8967,6 +9034,8 @@ pub(crate) struct Dev {
     mrope_buf: wgpu::Buffer,
     mrope_cap: usize,
     mrope_key: usize,
+    /// Geometry for recreating QSA KV buffers when shrinking on reset/clear.
+    qsa_geom: QsaGeom,
 }
 
 /// Indirect-argument slots per layer row (16 bytes each).
@@ -9321,6 +9390,7 @@ impl Dev {
         let cr = g.compress_ratio.max(1);
         for (li, _, _, _) in &got {
             if let Some(q) = self.layers[*li].qsa.as_mut() {
+                q.forget_metal4();
                 *q = QsaDev::new(c, g, cr);
             }
             self.forget_layer(*li);
@@ -9353,7 +9423,8 @@ impl Dev {
             if was_sealed {
                 for l in &mut self.layers {
                     if let Some(q) = l.qsa.as_mut() {
-                        *q = QsaDev::new(c, g, 4096);
+                        q.forget_metal4();
+                        *q = QsaDev::new(c, g, QSA_INIT_CAP);
                     }
                 }
             }
@@ -9751,7 +9822,7 @@ impl Dev {
                     ),
                 )
             });
-            let qsa = (!is_gdn).then(|| QsaDev::new(c, g, 4096));
+            let qsa = (!is_gdn).then(|| QsaDev::new(c, g, QSA_INIT_CAP));
             let ple = has_ple.then(|| {
                 let cap = ((g.ple_kernel - 1) * g.ple_dilation).max(1);
                 PleDev {
@@ -9838,6 +9909,7 @@ impl Dev {
             mrope_buf,
             mrope_cap,
             mrope_key: 0,
+            qsa_geom: QsaGeom::from_geom(g),
         })
     }
 
@@ -9893,9 +9965,35 @@ impl Dev {
 
     /// Start a new sequence: zero the recurrent GDN state and the PLE
     /// history, forget the caches' fill (they are overwritten in place).
+    /// Shrink oversized QSA KV buffers back to `QSA_INIT_CAP` so one long
+    /// conversation does not leave unified-memory hosts pinned in swap after
+    /// resetting for shorter requests. Returns indices of shrunk layers.
+    fn shrink_qsa_if_oversized(&mut self, c: &Ctx) -> Vec<usize> {
+        let limit = qsa_shrink_cap();
+        if limit == 0 {
+            return Vec::new();
+        }
+        let qg = self.qsa_geom;
+        let mut shrunk = Vec::new();
+        for (li, l) in self.layers.iter_mut().enumerate() {
+            if let Some(q) = l.qsa.as_mut()
+                && (q.cap > limit || q.kcap > limit)
+            {
+                q.forget_metal4();
+                *q = QsaDev::new_with(c, qg, QSA_INIT_CAP);
+                shrunk.push(li);
+            }
+        }
+        for &li in &shrunk {
+            self.forget_layer(li);
+        }
+        shrunk
+    }
+
     pub(crate) fn reset(&mut self) -> bool {
         let Some(c) = ctx() else { return false };
         self.o1_reset();
+        self.shrink_qsa_if_oversized(c);
         if let Some(f) = self.dflash.as_mut() {
             f.forget();
         }
@@ -9927,14 +10025,21 @@ impl Dev {
     /// wherever the fill left a gap.
     pub(crate) fn clear_caches(&mut self) -> bool {
         let Some(c) = ctx() else { return false };
+        let shrunk = self.shrink_qsa_if_oversized(c);
         let mut enc = c
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("qwen4-cache-clear"),
             });
-        for q in self.layers.iter().filter_map(|l| l.qsa.as_ref()) {
-            for b in [&q.k, &q.v, &q.rawk, &q.ckeys] {
-                enc.clear_buffer(b, 0, None);
+        for (li, l) in self.layers.iter().enumerate() {
+            if shrunk.contains(&li) {
+                // Freshly allocated WebGPU/Metal buffers are already zero-initialized.
+                continue;
+            }
+            if let Some(q) = l.qsa.as_ref() {
+                for b in [&q.k, &q.v, &q.rawk, &q.ckeys] {
+                    enc.clear_buffer(b, 0, None);
+                }
             }
         }
         submit(c, enc.finish());
@@ -13384,7 +13489,7 @@ fn ensure_qsa(c: &Ctx, g: &Geom, q: &mut QsaDev, need: usize) -> bool {
             label: Some("qwen4-kv-grow"),
         });
     if need >= q.cap {
-        let new_cap = (q.cap * 2).max(need + 1).next_power_of_two();
+        let new_cap = qsa_next_cap(q.cap, need, g.compress_ratio);
         let hd = g.head_dim;
         let nk = storage_buf(c, "qwen4-k", (g.n_kv_heads * new_cap * hd * 4) as u64);
         let nv = storage_buf(c, "qwen4-v", (g.n_kv_heads * new_cap * hd * 4) as u64);
@@ -13412,7 +13517,7 @@ fn ensure_qsa(c: &Ctx, g: &Geom, q: &mut QsaDev, need: usize) -> bool {
         q.cap = new_cap;
     }
     if need >= q.kcap {
-        let new_cap = (q.kcap * 2).max(need + 1).next_power_of_two();
+        let new_cap = qsa_next_cap(q.kcap, need, g.compress_ratio);
         let cr = g.compress_ratio.max(1);
         let nr = storage_buf(c, "qwen4-rawk", (new_cap * g.index_dim * 4) as u64);
         let nc = storage_buf(c, "qwen4-ckeys", ((new_cap / cr) * g.index_dim * 4) as u64);
@@ -21655,5 +21760,26 @@ mod qwen4_loop_hook_tests {
         let (got, want) = (get(c, &dev, nt), host_mix(&a, 1, &landed(&exit), &x));
         let d = rel(&got, &want, nt, HH, HH);
         assert!(d <= TOL, "the mixer over the landed exit: {d}");
+    }
+
+    #[test]
+    fn qsa_next_cap_doubles_below_16k_and_grows_linearly_above() {
+        // Below 16K: power-of-two doubling preserved.
+        assert_eq!(qsa_next_cap(4096, 4096, 16), 8192);
+        assert_eq!(qsa_next_cap(8192, 8192, 16), 16384);
+        // At/above 16K: linear 8K steps instead of doubling (65536 -> 73728, not 131072).
+        assert_eq!(qsa_next_cap(16384, 16384, 16), 24576);
+        assert_eq!(qsa_next_cap(32768, 33000, 16), 40960);
+        assert_eq!(qsa_next_cap(65536, 65567, 16), 73728);
+        // Single large prefill jump lands on next 8K-aligned step strictly above `need`.
+        assert_eq!(qsa_next_cap(4096, 60000, 16), 65536);
+        // Always divisible by compress_ratio (power-of-two and non-power-of-two).
+        for cr in [16usize, 24, 32, 64, 128] {
+            for (cur, need) in [(4096, 4096), (16384, 16384), (65536, 65567)] {
+                let next = qsa_next_cap(cur, need, cr);
+                assert!(next > need, "next={next} must exceed need={need} (cr={cr})");
+                assert_eq!(next % cr, 0, "next={next} must divide by cr={cr}");
+            }
+        }
     }
 }
