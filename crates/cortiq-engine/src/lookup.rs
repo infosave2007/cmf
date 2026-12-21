@@ -53,7 +53,7 @@ use cortiq_core::knowledge::{
     normalized_key_hash, read_u32_le, read_u64_le, skill_kind,
 };
 use cortiq_core::{CmfModel, SkillRecord};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 // ───────────────────────── mode ─────────────────────────
@@ -1464,6 +1464,8 @@ impl LookupAnswer {
 pub struct LookupTables {
     model: Arc<CmfModel>,
     tables: Mutex<BTreeMap<String, Arc<LookupTable>>>,
+    /// The cards of the keyless records, each once.
+    ready: std::sync::OnceLock<HashSet<String>>,
 }
 
 impl LookupTables {
@@ -1471,6 +1473,7 @@ impl LookupTables {
         Self {
             model,
             tables: Mutex::new(BTreeMap::new()),
+            ready: std::sync::OnceLock::new(),
         }
     }
 
@@ -1504,6 +1507,35 @@ impl LookupTables {
 }
 
 impl LookupTables {
+    /// The messages of a conversation the network reads: an exchange a
+    /// keyless record answered with its card is left out, question and
+    /// answer. The network never said that text, and a small one repeats it
+    /// instead of answering the next question. `messages` are (role, text);
+    /// the result says which of them stay.
+    pub fn network_turns(&self, messages: &[(&str, &str)]) -> Vec<bool> {
+        let ready = self.ready.get_or_init(|| {
+            let keyless = |id: &String| {
+                LookupTable::record(&self.model, id).and_then(|s| s.lookup.as_ref()).is_some_and(|l| l.keyless == Some(true))
+            };
+            self.ids()
+                .iter()
+                .filter(|id| keyless(id))
+                .filter_map(|id| self.get(id).ok().flatten())
+                .flat_map(|t| (0..t.info.langs.len()).filter_map(move |l| t.card(0, l).ok()))
+                .map(|c| c.card.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect()
+        });
+        let mut keep = vec![true; messages.len()];
+        for i in 1..messages.len() {
+            if messages[i].0 == "assistant" && messages[i - 1].0 == "user" && ready.contains(messages[i].1.trim()) {
+                keep[i - 1] = false;
+                keep[i] = false;
+            }
+        }
+        keep
+    }
+
     /// The key of `message` over every lookup record: the longest name wins.
     pub fn find_key_any(&self, message: &str) -> Option<KeyHit> {
         let mut best: Option<KeyHit> = None;
@@ -1800,6 +1832,7 @@ pub fn resolve_lookup_turns(
         target: RouteTarget::Backbone,
         routing: d.routing,
         reason: format!("{why} [decision was: {}]", d.reason),
+        request: None,
     };
     if mode == LookupMode::Off {
         let d = to_backbone(
@@ -2022,6 +2055,7 @@ fn key_first_take(
             target: RouteTarget::Skill(id),
             routing: decision.routing.clone(),
             reason,
+            request: None,
         };
         let outcome = match mode {
             LookupMode::Answer => LookupOutcome::Answer(answer),

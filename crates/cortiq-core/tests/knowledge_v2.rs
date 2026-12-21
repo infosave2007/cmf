@@ -320,6 +320,7 @@ fn policy(layer: usize) -> RouterPolicy {
         measured: None,
         followup: None,
         keyless: None,
+        system_roles: Vec::new(),
     }
 }
 
@@ -1488,4 +1489,56 @@ fn v2_skill_ids_backbone_none_auto_are_reserved() {
     let m = CmfModel::open(&f0).unwrap();
     assert!(m.header.skills.is_empty(), "nothing was appended");
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// Request kinds and the admission limit: kept as given, refused when they
+/// could not be read later.
+#[test]
+fn request_kinds_and_the_admission_limit_are_kept_and_checked() {
+    use cortiq_core::knowledge::RequestKinds;
+    let dir = tempdir("kinds");
+    let (_, f1) = make_f1(&dir);
+    let kinds = RequestKinds {
+        kinds: [("add", 0), ("read", 2)].map(|(k, axis)| (k.to_string(), descriptor(1, axis))).into(),
+        grants: vec!["add".into()],
+        margin: 0.01,
+        apart: 0.0,
+        limit: Some(0.5),
+        measured: Some(serde_json::json!({"right": 7})),
+    };
+    let before = serde_json::to_string(&CmfModel::open(&f1).unwrap().header).unwrap();
+    assert!(!before.contains("\"admit\"") && !before.contains("\"requests\""), "absent fields are not written");
+    let e = CmfModel::update_header_append(&f1, |h| h.skills[0].admit = Some(0.064)).unwrap_err().to_string();
+    assert!(e.contains("need a router"), "{e}");
+    CmfModel::update_header_append(&f1, |h| {
+        h.router = Some(policy(1));
+        h.skills[0].admit = Some(0.064);
+        h.skills[0].requests = Some(kinds.clone());
+    })
+    .unwrap();
+    let m = CmfModel::open(&f1).unwrap();
+    assert_eq!(m.header.skills[0].admit, Some(0.064));
+    let q = m.header.skills[0].requests.as_ref().unwrap();
+    assert_eq!((q.grants.clone(), q.margin, q.limit), (vec!["add".to_string()], 0.01, Some(0.5)));
+    assert_eq!(q.kinds["read"].mean, kinds.kinds["read"].mean);
+    drop(m);
+
+    let bytes = std::fs::read(&f1).unwrap();
+    type Edit = fn(&mut SkillRecord);
+    let bad: [(&str, Edit); 8] = [
+        ("admit", |s| s.admit = Some(0.0)),
+        ("admit", |s| s.admit = Some(-1.0)),
+        ("at least 2", |s| drop(s.requests.as_mut().unwrap().kinds.remove("add"))),
+        ("is no kind", |s| s.requests.as_mut().unwrap().grants.push("drop".into())),
+        ("margin", |s| s.requests.as_mut().unwrap().margin = -0.1),
+        ("apart", |s| s.requests.as_mut().unwrap().apart = -0.1),
+        ("limit", |s| s.requests.as_mut().unwrap().limit = Some(0.0)),
+        ("read", |s| s.requests.as_mut().unwrap().kinds.get_mut("read").unwrap().basis = "AAAA".into()),
+    ];
+    for (why, edit) in bad {
+        let e = CmfModel::update_header_append(&f1, |h| edit(&mut h.skills[0])).expect_err(why).to_string();
+        assert!(e.contains(why), "{why}: {e}");
+        assert_eq!(std::fs::read(&f1).unwrap(), bytes, "{why}: a refused edit leaves the file as it was");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

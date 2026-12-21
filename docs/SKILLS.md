@@ -664,7 +664,15 @@ cortiq serve routed.cmf --port 8000
   genome's. The record is the changed tensors in the genome's encoding: on a `q8_2f` genome the task's lane is its
   own `q8_2f` export byte for byte.
 - The router reads the system turn (`--phi-system-max`): the tool list a client puts there decides the request.
-  Class prompts and `route-eval` rows carry `"system"` for that. `serve` routes chat and completions requests.
+  Class prompts and `route-eval` rows carry `"system"` for that. `serve` routes chat and completions requests. A system
+  text longer than the limit is read from its `<tools>` block on, so an agent's own long text does not hide the list.
+- Records for an agent: `sft-prepare --format messages --seq 4608` for Hermes Agent (its system turn is 3500–4100
+  tokens). A record whose system turn does not fit is dropped and counted. The role `assistant_context` shows an
+  earlier reply, a wrong call among them, and does not teach it.
+- Long records with short answers: `--replay-fifths 1 --replay-targets 256`. The loss is the mean over all targets of a
+  batch, and a window of plain text 4608 tokens long would outweigh four answers of some thirty tokens each.
+- The same skill after more training: `replace_skill` (an example of `cortiq-core`) puts the new record in the place of the
+  old one; the genome, the router and the other skills stay byte-identical.
 - The record is written in quarantine. `skill-gate --status active` with a measured `route-eval` summary puts it live;
   then `serve` needs no flag.
 

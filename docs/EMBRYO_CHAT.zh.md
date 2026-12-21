@@ -22,6 +22,38 @@
 
 用于拟合的通用集合必须包含日常语句中出现表键的提示，并按键限量，否则一个高频词会占满主干子空间。
 
+## 任意措辞的现成回答
+
+`cortiq lookup-topics` 添加不需要键的回答：模型是谁、由谁创建、能做什么。每个主题的每种语言是一条无键记录，拥有用示例问题拟合的独立子空间。消息进入重构误差最小的类别，该记录逐字返回自己的卡片。
+
+```bash
+cortiq lookup-topics base.cmf --cards cards.json --prompts rows.jsonl --prefix about --out trial.cmf
+cortiq route-eval trial.cmf --prompts-jsonl general.jsonl --expect backbone --include-quarantine --json > gate.json
+cortiq lookup-topics base.cmf --cards cards.json --prompts rows.jsonl --prefix about --gate gate.json --out model.cmf
+```
+
+`cards.json` 的格式是 `{"who": {"en": "I am …", "zh": "我是…"}}`。示例行是 `{"prompt": "你是谁", "lang": "zh", "topic": "who"}`；带系统消息时再加 `"system"`。没有卡片的主题是对照：只是看起来相似的消息（`谁发明了电话`），仍由网络回答。发给其他角色的消息（`你是海盗船长。`）应使用单独的主题，否则这些回答会盖过该角色。
+
+如果请求带有系统文本，请指定该主题：`--roles role`。此时只按问题本身选择回答；当整个请求最接近角色类别时，不给出现成回答。普通系统文本（`请简短回答。`）之后的消息也需要一个没有卡片的主题。否则起决定作用的是更长的系统文本，而不是问题。
+
+示例应当：每个短语只属于一种语言，并包含人们真实的写法（没有标点、问题前带问候）。第一次构建处于隔离状态；同一构建通过的检验才会启用这些记录。以这种方式回答的对话，网络之后不会再看到。
+
+## 发给技能的请求想要什么
+
+会调用函数的技能可以带上其请求的种类：查看、添加、标记完成、闲聊等。每个种类是 CMF 中的一个独立拓扑，由示例语句拟合；没有词表，也不需要训练。
+
+```bash
+cortiq request-kinds base.cmf --skill hermes --phrases phrases.jsonl --grants add,done,drop,edit,file,yes --rank 64 --target 0.01 --admit 0.064 --out trial.cmf
+cortiq request-kind trial.cmf --skill hermes --messages messages.jsonl     # 离线读取每条消息
+cortiq serve trial.cmf --request-kinds                                     # 默认关闭
+```
+
+一条语句为 `{"prompt": "把牛奶划掉", "kind": "done"}`。带 `"fit_only": true` 的语句参与拟合但不参与测量：程序生成的语句请这样标记。各种类应使用相同的任务和名称，否则起决定作用的是话题而不是请求。
+
+启用该选项后，技能的回答带有 `x_cortiq_route.request`：`{kind, grants, nearest, errors}`。两个种类过于接近时 `kind` 为 null。只有明确的更改，`grants` 才为真。这是一种解读，不是许可：执行写入的程序必须自行检查操作、对象和版本，有疑问时询问用户。
+
+`--admit` 是技能自己的界限：更远的请求按文件中没有该技能来决定。
+
 ## 小模型的文件默认值
 
 `sampling.loop_stop = 1`：回答尾部开始重复时停止（结束原因 `loop`），返回文本中该段只出现一次。`sampling.history_turns = 1`：网络只看到最后一轮用户消息，因为小模型会复制自己之前的回答。记录始终保留对话记忆。

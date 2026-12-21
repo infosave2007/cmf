@@ -1,33 +1,24 @@
 "use strict";
 
-// Only complete (user, assistant) pairs are eligible for the next request.
-// Keep the latest contiguous pairs within both limits of app.py.
-const chat = { turns: [], active: null };
+// Every message goes to the model alone: unrelated earlier turns often pull a
+// small model off the question. A follow-up carries the one answered pair the
+// person picked with the button under it.
+const chat = { link: null, active: null };
 const chatLabels = {
   pending: ["Waiting for the model…", "Жду ответа модели…", "等待模型回复…"],
   composing: ["Generating…", "Формирую ответ…", "正在生成…"],
-  history: ["Previous turns sent", "Передано предыдущих пар", "已发送的历史问答对"],
-  cut: ["Older turns did not fit.", "Ранние реплики не поместились.", "较早的对话未能放入。"],
-  notSaved: ["Not added to context.", "В контекст не добавлено.", "未加入上下文。"],
+  follow: ["Follow up", "Продолжить", "继续追问"],
+  linked: ["Follow-up to", "Продолжение", "追问"],
+  unlink: ["Ask separately", "Спросить отдельно", "单独提问"],
   partial: ["No complete answer. Try a shorter question.", "Нет полного ответа. Попробуйте более короткий вопрос.", "回复不完整，请尝试更短的问题。"],
   tool: ["The model proposed a tool. Chat did not run it.", "Модель предложила инструмент. В чате он не запускался.", "模型提议调用工具。对话中未执行。"],
   tooLong: ["The message exceeds 1,500 characters.", "Сообщение длиннее 1500 символов.", "消息超过 1500 个字符。"],
 };
 const chatLabel = key => chatLabels[key][{en:0, ru:1, zh:2}[lang]];
 
-function chatRequest(turns, text) {
-  const user = {role:"user", content:text.trim()};
-  const messages = [user];
-  const payload = {messages, stream:true, max_tokens:320};
-  const encoder = new TextEncoder();
-  for (const pair of turns.slice(-7).reverse()) {
-    messages.unshift(...pair);
-    if (encoder.encode(JSON.stringify(payload)).length > 32768) {
-      messages.splice(0, 2);
-      break;
-    }
-  }
-  return payload;
+// Three messages of at most 1,500 characters fit within both limits of app.py.
+function chatRequest(text, pair = null) {
+  return {messages:[...(pair || []), {role:"user", content:text.trim()}], stream:true, max_tokens:320};
 }
 
 function visibleAnswer(text) {
@@ -80,7 +71,22 @@ function chatControls() {
   $("examples").querySelectorAll("button").forEach(b => { b.disabled = busy; });
 }
 
+function linkChat(pair) {
+  chat.link = pair;
+  const line = $("chatLink");
+  line.hidden = !pair;
+  line.replaceChildren();
+  if (!pair) return;
+  const off = el("button", "", "×");
+  off.type = "button";
+  off.title = chatLabel("unlink");
+  off.setAttribute("aria-label", chatLabel("unlink"));
+  off.onclick = () => { linkChat(null); $("input").focus(); };
+  line.append(el("span", "", chatLabel("linked") + ": " + pair[0].content), off);
+}
+
 function drawEmptyLog() {
+  linkChat(chat.link);
   if (!$("log").childElementCount || $("log").querySelector(".empty")) {
     $("log").replaceChildren(el("div", "empty", t("chatEmpty")));
   }
@@ -90,7 +96,7 @@ function drawEmptyLog() {
 function resetChat() {
   chat.active?.abort();
   chat.active = null;
-  chat.turns.length = 0;
+  chat.link = null;
   $("log").replaceChildren();
   drawEmptyLog();
 }
@@ -99,15 +105,17 @@ async function sendChat(text, fromInput = false) {
   if (chat.active || !state.ready || !text.trim() || [...text.trim()].length > 1500) return;
   const controller = new AbortController();
   chat.active = controller;
-  const payload = chatRequest(chat.turns, text);
-  const count = (payload.messages.length - 1) / 2;
+  // The example buttons always ask on their own.
+  const pair = fromInput ? chat.link : null;
+  const payload = chatRequest(text, pair);
+  linkChat(null);
   if (fromInput) $("input").value = "";
   chatControls();
   $("log").querySelector(".empty")?.remove();
   const box = el("div", "msg bot");
   const body = el("div", "chat-text", chatLabel("pending"));
-  const meta = el("div", "meta", chatLabel("history") + ": " + count + " / " + chat.turns.length +
-    (count < chat.turns.length ? " · " + chatLabel("cut") : ""));
+  const meta = el("div", "meta");
+  if (pair) meta.append(el("span", "", chatLabel("linked") + ": " + pair[0].content));
   box.append(body, meta);
   $("log").append(el("div", "msg user", text.trim()), box);
   box.scrollIntoView({block:"nearest"});
@@ -124,16 +132,26 @@ async function sendChat(text, fromInput = false) {
     if (chat.active !== controller) return;
     body.textContent = result.answer;
     if (result.issue) {
-      box.append(el("div", "chat-error", chatLabel(result.issue) + " " + chatLabel("notSaved")));
-    } else {
-      chat.turns.push([payload.messages.at(-1), {role:"assistant", content:result.answer}]);
+      box.append(el("div", "chat-error", chatLabel(result.issue)));
     }
     const ms = performance.now() - t0;
     meta.append(el("span", "", fmtMs(ms) + (result.tokens ? " · " + Math.round(result.tokens*1000/ms) + " tok/s" : "")));
+    if (!result.issue) {
+      const next = el("button", "", chatLabel("follow"));
+      next.type = "button";
+      next.onclick = () => {
+        linkChat([payload.messages.at(-1), {role:"assistant", content:result.answer}]);
+        $("input").focus();
+      };
+      meta.append(next);
+    }
   } catch (error) {
     if (chat.active !== controller) return;
-    body.textContent = t("failed") + ". " + chatLabel("notSaved");
-    if (fromInput && !$("input").value) $("input").value = text;
+    body.textContent = t("failed") + ".";
+    if (fromInput && !$("input").value) {
+      $("input").value = text;
+      linkChat(pair);
+    }
   } finally {
     if (chat.active === controller) {
       chat.active = null;

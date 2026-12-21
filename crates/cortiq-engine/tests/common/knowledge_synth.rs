@@ -295,6 +295,7 @@ pub fn write_knowledge_pair(dir: &Path, g: &SynthGeom, status: &str) -> Knowledg
         measured: None,
         followup: None,
         keyless: None,
+        system_roles: Vec::new(),
     };
     drop(model);
     CmfModel::append_skill(&f1, record, &tensors, Some(policy), None, None).expect("append skill");
@@ -559,6 +560,7 @@ pub fn write_lookup_pair(dir: &Path, g: &SynthGeom, status: &str) -> KnowledgeFi
         measured: None,
         followup: None,
         keyless: None,
+        system_roles: Vec::new(),
     };
     drop(model);
     CmfModel::append_skill(&f1, record, &tensors, Some(policy), None, None)

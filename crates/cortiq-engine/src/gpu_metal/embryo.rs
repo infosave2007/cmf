@@ -109,16 +109,14 @@ struct EwState {
     /// its request ([`park_embryo_graph_seq`], [`adopt_embryo_graph_rows`]):
     /// its ticket, its model and the sequence. The next park frees it.
     parked: Option<(u64, u64, DevSeq)>,
-    /// A copy of the router probe's sequence at the end of its φ input's
-    /// head (the framed system turn): [`keep_embryo_graph_head`].
-    head: Option<HeadCopy>,
+    /// Copies of a sequence as it stood earlier ([`keep_embryo_graph_head`]),
+    /// by model, sequence and slot: pipelines of one file share the model,
+    /// not their heads.
+    heads: HashMap<(u64, u64, u8), HeadCopy>,
 }
 
 /// A sequence's state and anchor KV at position `n` (shared buffers).
 struct HeadCopy {
-    /// The model and the sequence it was copied from: pipelines of one file
-    /// share the model, not their heads.
-    owner: (u64, u64),
     state: Buffer,
     kv: Buffer,
     state_bytes: usize,
@@ -1123,50 +1121,43 @@ fn copy_buf(dst: &Buffer, src: &Buffer, bytes: usize) {
     unsafe { std::ptr::copy_nonoverlapping(src.contents() as *const u8, dst.contents() as *mut u8, bytes) }
 }
 
-/// Copy sequence `kv_id` of `model` as it stands (the router probe at the
-/// end of its φ input's head) into the head slot: a later probe with the
-/// same head starts from it ([`restore_embryo_graph_head`]) instead of
-/// walking the head again. Every submit was waited for, so the shared
-/// buffers are at rest. False = nothing kept.
-pub fn keep_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64) -> bool {
+/// Copy sequence `kv_id` of `model` as it stands into its head `slot`: a
+/// later request with the same beginning starts from it
+/// ([`restore_embryo_graph_head`]). Every submit was waited for, so the
+/// shared buffers are at rest. False = nothing kept.
+pub fn keep_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64, slot: u8) -> bool {
     let Some(c) = ctx() else { return false };
     let mut g = STATE.lock().unwrap();
     let Some(s) = g.as_mut() else { return false };
     let key = (model.id, kv_id);
     let Some((sb, kb)) = s.seqs.get(&key).filter(|q| q.initialized).map(|q| (q.state_bytes, q.kv_bytes)) else {
-        s.head = None;
+        s.heads.remove(&(key.0, key.1, slot));
         return false;
     };
-    if !s.head.as_ref().is_some_and(|h| h.state_bytes == sb && h.kv_bytes == kb) {
-        s.head = Some(HeadCopy {
-            owner: key,
-            state: buf_alloc(c, sb),
-            kv: buf_alloc(c, kb),
-            state_bytes: sb,
-            kv_bytes: kb,
-            n: 0,
-        });
+    let fresh = || HeadCopy { state: buf_alloc(c, sb), kv: buf_alloc(c, kb), state_bytes: sb, kv_bytes: kb, n: 0 };
+    let h = s.heads.entry((key.0, key.1, slot)).or_insert_with(fresh);
+    if (h.state_bytes, h.kv_bytes) != (sb, kb) {
+        *h = fresh();
     }
     let q = &s.seqs[&key];
-    let h = s.head.as_mut().expect("made above");
     copy_buf(&h.state, &q.state, sb);
     copy_buf(&h.kv, &q.kv, kb);
-    (h.owner, h.n) = (key, q.next_position);
+    h.n = q.next_position;
     true
 }
 
-/// Start sequence `kv_id` of `model` from the kept head: it then stands
-/// at the head's end, whose position comes back. None = the kept head
-/// is not this sequence's own (nothing is touched).
-pub fn restore_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64) -> Option<usize> {
+/// Start sequence `kv_id` of `model` from its head `slot`: it then stands
+/// at the head's end, whose position comes back. None = it has none
+/// (nothing is touched).
+pub fn restore_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_id: u64, slot: u8) -> Option<usize> {
     let c = ctx()?;
     let mut g = STATE.lock().unwrap();
     let s = g.get_or_insert_with(EwState::default);
-    if !s.head.as_ref().is_some_and(|h| h.owner == (model.id, kv_id)) {
+    if !s.heads.contains_key(&(model.id, kv_id, slot)) {
         return None;
     }
     ensure_seq(c, s, model, kv_id);
-    let h = s.head.as_ref().expect("checked above");
+    let h = &s.heads[&(model.id, kv_id, slot)];
     let q = s.seqs.get_mut(&(model.id, kv_id)).expect("made by ensure_seq");
     if q.state_bytes != h.state_bytes || q.kv_bytes != h.kv_bytes {
         return None;
@@ -1176,6 +1167,15 @@ pub fn restore_embryo_graph_head(model: &Arc<crate::gpu::EmbryoGraphModel>, kv_i
     q.initialized = true;
     q.next_position = h.n;
     Some(h.n)
+}
+
+/// Free every head of sequence `kv_id` (its pipeline is gone).
+pub fn drop_embryo_graph_heads(kv_id: u64) {
+    if let Ok(mut g) = STATE.lock()
+        && let Some(s) = g.as_mut()
+    {
+        s.heads.retain(|(_, id, _), _| *id != kv_id);
+    }
 }
 
 pub fn embryo_device_state_bytes(kv_id: u64) -> Option<(u64, u64)> {
@@ -1203,7 +1203,7 @@ pub fn embryo_graph_model_drop(id: u64) {
         && let Some(s) = g.as_mut()
     {
         s.seqs.retain(|(m, _), _| *m != id);
-        s.head.take_if(|h| h.owner.0 == id);
+        s.heads.retain(|(m, ..), _| *m != id);
         s.parked.take_if(|(_, m, _)| *m == id);
         s.models.remove(&id);
     }

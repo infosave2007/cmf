@@ -58,6 +58,8 @@ mod npy;
 mod phononpack;
 mod pointer_decision;
 mod portable;
+mod requests;
+mod topics;
 mod torchpt;
 mod voxtream_cli;
 mod voxtreampack;
@@ -492,6 +494,11 @@ enum Commands {
         /// decision (gate measurement; debug)
         #[arg(long)]
         route_include_quarantine: bool,
+        /// Report what a routed request asks its skill for (read, add, done,
+        /// …) in `x_cortiq_route.request`, when the skill carries the
+        /// topologies (`cortiq request-kinds`). Off by default
+        #[arg(long)]
+        request_kinds: bool,
         /// A request routed to a `lookup` record: answer (the table's text
         /// is the assistant message; default) | context (the card is
         /// prepended to the message and the backbone generates) | off
@@ -3092,6 +3099,89 @@ enum Commands {
         #[arg(long, default_value = "1,2,4")]
         blocks: String,
     },
+    /// Ready answers for questions in any wording: one keyless lookup record
+    /// per topic and language, chosen by the router (the smallest
+    /// reconstruction error of the message), in a COPY of the base. Messages
+    /// of a topic without a card are the contrast (a class per topic and
+    /// language): they stay with the model.
+    /// First build without --gate, measure the copy with `route-eval
+    /// --expect backbone --include-quarantine --json`, then build with --gate
+    LookupTopics {
+        /// Sealed genome with a router (cortiq route-fit); never modified
+        base: String,
+        /// JSON {"topic": {"lang": "answer"}}
+        #[arg(long)]
+        cards: String,
+        /// JSONL {"prompt", "lang", "topic"}: example messages; "system" for
+        /// a message behind a system turn
+        #[arg(long)]
+        prompts: String,
+        /// Record ids are <prefix>_<topic>_<lang>
+        #[arg(long, default_value = "about")]
+        prefix: String,
+        #[arg(long)]
+        out: String,
+        /// Rank of a topic's subspace
+        #[arg(long, default_value = "48")]
+        rank: usize,
+        /// Rank of the contrast subspaces; above --rank it refuses more
+        #[arg(long, default_value = "64")]
+        contrast_rank: usize,
+        /// Share of in-scope held-out messages the novelty flag may refuse
+        #[arg(long, default_value = "0.02")]
+        target_fpr: f32,
+        /// The topic (one without a card) of messages whose system text gives
+        /// the model another part. Behind a system text an answer is then
+        /// chosen on the question alone, and withheld under another part
+        #[arg(long)]
+        roles: Option<String>,
+        /// Raw φ of --prompts computed elsewhere: rows × hidden f32
+        #[arg(long)]
+        phi: Option<String>,
+        /// route-eval summary measured on a trial copy of the same build:
+        /// the records (and the skills beside them) become active
+        #[arg(long)]
+        gate: Option<String>,
+    },
+    /// Give a skill what its requests may ask for (read, add, done, …): one
+    /// topology per kind from example phrases, kept in a COPY of the file.
+    /// `serve --request-kinds` then reports the kind of every request routed to
+    /// the skill. A kind that asks for a change must win clearly, by a margin
+    /// measured on phrases kept out of the fit; otherwise no kind is reported
+    RequestKinds {
+        /// .cmf file with a router and the skill; never modified
+        base: String,
+        #[arg(long)]
+        skill: String,
+        /// JSONL {"prompt", "kind"}: example phrases; "fit_only": true = used in every fit, never measured
+        #[arg(long)]
+        phrases: String,
+        /// Kinds that ask for a change, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        grants: Vec<String>,
+        /// Rank of a kind's subspace
+        #[arg(long, default_value = "96")]
+        rank: usize,
+        /// Share of held-out phrases that ask for no change and may still be read as asking for one
+        #[arg(long, default_value = "0.005")]
+        target: f32,
+        /// Also set the skill's own admission limit: a request with a larger
+        /// unit error is decided as if the skill were not in the file
+        #[arg(long)]
+        admit: Option<f32>,
+        #[arg(long)]
+        out: String,
+    },
+    /// Read messages with the request kinds a skill carries: one JSON line each
+    RequestKind {
+        /// .cmf file built by `cortiq request-kinds`
+        model: String,
+        #[arg(long)]
+        skill: String,
+        /// JSONL {"prompt"}; a "kind" in it comes back as "want"
+        #[arg(long)]
+        messages: String,
+    },
     /// Fit the keyless decision: a message with no key that asks for a fact goes to a keyless record
     RouteFitKeyless {
         /// .cmf file (updated in place, append-only)
@@ -4962,6 +5052,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             net_dtype,
             gpus,
             route_include_quarantine,
+            request_kinds,
             lookup_mode,
             skill,
             no_saved,
@@ -4985,6 +5076,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 ("--net-token", net_token.is_some()),
                 ("--gpus", gpus.is_some()),
                 ("--route-include-quarantine", route_include_quarantine),
+                ("--request-kinds", request_kinds),
                 ("--lookup-mode", lookup_mode.is_some()),
             ]
             .into_iter()
@@ -5023,6 +5115,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 &net_dtype,
                 gpus,
                 route_include_quarantine,
+                request_kinds,
                 lookup_mode.as_deref(),
                 skill.as_deref(),
                 &start,
@@ -6445,6 +6538,34 @@ async fn cortiq_main() -> anyhow::Result<()> {
             allow_unmeasured,
         } => knowledge::cmd_skill_gate(&model, &id, &gate, &status, allow_unmeasured),
         Commands::GenomeVerify { f0, f1 } => knowledge::cmd_genome_verify(&f0, &f1),
+        Commands::RequestKinds { base, skill, phrases, grants, rank, target, admit, out } => {
+            requests::cmd_request_kinds(requests::KindsArgs {
+                base: &base,
+                skill: &skill,
+                phrases: &phrases,
+                grants,
+                rank,
+                target,
+                admit,
+                out: &out,
+            })
+        }
+        Commands::RequestKind { model, skill, messages } => requests::cmd_request_kind(&model, &skill, &messages),
+        Commands::LookupTopics { base, cards, prompts, prefix, out, rank, contrast_rank, target_fpr, roles, phi, gate } => {
+            topics::cmd_lookup_topics(topics::TopicsArgs {
+                base: &base,
+                cards: &cards,
+                prompts: &prompts,
+                prefix: &prefix,
+                out: &out,
+                rank,
+                contrast_rank,
+                target_fpr,
+                roles: roles.as_deref(),
+                phi: phi.as_deref(),
+                gate: gate.as_deref(),
+            })
+        }
         Commands::LookupBuild {
             base,
             entries,
@@ -9135,6 +9256,7 @@ async fn cmd_serve(
     net_dtype: &str,
     replicas: Option<usize>,
     route_include_quarantine: bool,
+    request_kinds: bool,
     lookup_mode: Option<&str>,
     skill: Option<&str>,
     start: &serve_settings::Start,
@@ -9389,6 +9511,7 @@ async fn cmd_serve(
             route_include_quarantine,
         )
         .with_lookup_mode(lookup_mode)
+        .with_request_kinds(request_kinds)
         .with_portable_memory().map_err(anyhow::Error::msg)?;
         println!(
             "    Router v2: backbone_gated per request · routable skills {:?}{} · a skill lane \
@@ -9400,6 +9523,9 @@ async fn cmd_serve(
                 ""
             }
         );
+        if request_kinds {
+            println!("    Request kinds: reported for skills {:?} (--request-kinds)", r.request_kind_skills());
+        }
         if r.has_lookups() {
             println!(
                 "    Lookup records: {:?} · mode {} (the table answers / the backbone runs with \

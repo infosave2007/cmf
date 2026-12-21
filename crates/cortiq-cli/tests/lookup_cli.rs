@@ -782,3 +782,116 @@ fn keyless_and_followup_decisions_run_on_their_own_topologies() {
     assert_eq!(second_turn(&f2), "backbone");
     assert_eq!(utility(&f2)["per_prompt"][0]["route"]["target"], SKILL_ID);
 }
+
+/// `lookup-topics`: a card per topic answers its questions in any wording,
+/// the contrast class keeps look-alikes with the backbone, the skills beside
+/// wait for a gate, and only a passed gate of the same build opens the records.
+#[test]
+fn topics_answer_in_any_wording_and_open_by_their_own_gate() {
+    let fx = fixture("topics");
+    let (cards, prompts) = (fx.dir.join("cards.json"), fx.dir.join("topics.jsonl"));
+    let card = "I am a synthetic model.";
+    std::fs::write(&cards, serde_json::json!({"who": {"en": card}}).to_string()).unwrap();
+    let (who, other) = (|i: usize| format!("{}wwww who", "who ".repeat(i + 2)), |i: usize| format!("{}77", "7 + 8 = ".repeat(i + 2)));
+    let rows: String = (0..24)
+        .flat_map(|i| [(who(i), "who"), (other(i), "sums")])
+        .map(|(p, t)| serde_json::json!({"prompt": p, "lang": "en", "topic": t}).to_string() + "\n")
+        .collect();
+    std::fs::write(&prompts, rows).unwrap();
+    let build = |out: &Path, gate: Option<&Path>| {
+        let mut args = vec!["lookup-topics", s(&fx.f1), "--cards", s(&cards), "--prompts", s(&prompts), "--rank", "2", "--contrast-rank", "2", "--target-fpr", "0"];
+        args.extend(gate.iter().flat_map(|g| ["--gate", s(g)]));
+        args.extend(["--out", s(out)]);
+        cortiq(&args)
+    };
+    let trial = fx.dir.join("trial.cmf");
+    let o = build(&trial, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    ok(&["genome-verify", s(&fx.f1), s(&trial)]);
+    let status = |f: &Path, id: &str| {
+        let m = cortiq_core::CmfModel::open(f).unwrap();
+        m.header.skills.iter().find(|r| r.id == id).unwrap().status.clone().unwrap()
+    };
+    assert_eq!((status(&trial, "about_who_en"), status(&trial, SKILL_ID)), ("quarantine".into(), "stale_regate".into()));
+    // Wordings that were not among the examples.
+    let ask = fx.dir.join("ask.jsonl");
+    let (w, o) = (format!("{} who", who(9)), format!("{}7", other(9)));
+    write_jsonl(&ask, &[(w.as_str(), "en", "who"), (o.as_str(), "en", "sums")]);
+    let answers = |f: &Path, more: &[&str]| -> Vec<serde_json::Value> {
+        let mut args = vec!["probe-utility", s(f), "--prompts-jsonl", s(&ask), "--route", "auto", "--lookup-mode", "answer", "--max-tokens", "1", "--json"];
+        args.extend(more);
+        let v = json(&args);
+        (if v.is_array() { v[0].clone() } else { v })["per_prompt"].as_array().unwrap().clone()
+    };
+    let a = answers(&trial, &["--include-quarantine"]);
+    assert_eq!((&a[0]["route"]["target"], &a[0]["answer"]), (&serde_json::json!("about_who_en"), &serde_json::json!(card)), "{a:?}");
+    assert_eq!(a[1]["route"]["target"], "backbone", "{a:?}");
+    assert_eq!(answers(&trial, &[])[0]["route"]["target"], "backbone", "a record in quarantine does not answer");
+    // route-eval counts the contrast class as the backbone it runs, and binds its summary to the build.
+    let sums = fx.dir.join("sums.jsonl");
+    write_jsonl(&sums, &[(o.as_str(), "en", "sums")]);
+    let mut gate = json(&["route-eval", s(&trial), "--prompts-jsonl", s(&sums), "--expect", "backbone", "--include-quarantine", "--json"]);
+    assert_eq!(gate["accepted"], 1, "{gate}");
+    let gate_file = fx.dir.join("gate.json");
+    let out = fx.dir.join("topics.cmf");
+    for (key, value, why) in [("gate", serde_json::json!({"pass": false}), "did not pass"), ("skills_hash", serde_json::json!("00"), "measured on skills_hash")] {
+        gate["gate"] = serde_json::json!({"pass": true});
+        let mut g = gate.clone();
+        g[key] = value;
+        std::fs::write(&gate_file, g.to_string()).unwrap();
+        let o = build(&out, Some(&gate_file));
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(why), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(!out.exists());
+    }
+    std::fs::write(&gate_file, gate.to_string()).unwrap();
+    let o = build(&out, Some(&gate_file));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!((status(&out, "about_who_en"), status(&out, SKILL_ID)), ("active".into(), "active".into()));
+    assert_eq!(status(&out, "about_sums_en"), "quarantine");
+    let a = answers(&out, &[]);
+    assert_eq!((&a[0]["answer"], &a[1]["route"]["target"]), (&serde_json::json!(card), &serde_json::json!("backbone")), "{a:?}");
+}
+
+/// With `--roles` the file names the classes whose system text gives the model
+/// another part, and a ready answer may not be fitted on one behind a system text.
+#[test]
+fn topics_name_the_classes_of_another_part() {
+    let fx = fixture("topic-roles");
+    knowledge_synth::rewrite_header_json(&fx.f1, |h| {
+        h["router"]["phi"]["system"] =
+            serde_json::json!({"prefix_ids": [1, 2, 3], "join_ids": [4, 5, 1, 2, 3], "max_tokens": 64});
+    });
+    let (cards, prompts) = (fx.dir.join("cards.json"), fx.dir.join("topics.jsonl"));
+    std::fs::write(&cards, serde_json::json!({"who": {"en": "I am a synthetic model."}}).to_string()).unwrap();
+    let build = |name: &str, who_behind: bool, roles: &str| {
+        let who = |i: usize| format!("{}wwww who", "who ".repeat(i + 2));
+        let rows: String = (0..24)
+            .flat_map(|i| {
+                let captain = format!("You are a captain{}", "!".repeat(i + 1));
+                [
+                    serde_json::json!({"prompt": who(i), "lang": "en", "topic": "who",
+                        "system": (who_behind && i == 0).then_some("Answer briefly.")}),
+                    serde_json::json!({"prompt": who(i), "lang": "en", "topic": "role", "system": captain}),
+                ]
+            })
+            .map(|r| r.to_string() + "\n")
+            .collect();
+        std::fs::write(&prompts, rows).unwrap();
+        let out = fx.dir.join(name);
+        let args = ["lookup-topics", s(&fx.f1), "--cards", s(&cards), "--prompts", s(&prompts), "--rank", "2",
+            "--contrast-rank", "2", "--target-fpr", "0", "--roles", roles, "--out", s(&out)];
+        (cortiq(&args), out)
+    };
+    for (who_behind, roles, why) in [(false, "who", "--roles who"), (false, "nobody", "--roles nobody"), (true, "role", "behind a system text")] {
+        let (o, out) = build("refused.cmf", who_behind, roles);
+        let e = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && e.contains(why) && !out.exists(), "{e}");
+    }
+    let (o, out) = build("roles.cmf", false, "role");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let m = cortiq_core::CmfModel::open(&out).unwrap();
+    assert_eq!(m.header.router.as_ref().unwrap().system_roles, ["about_role_en"]);
+    assert!(m.header.skills.iter().any(|r| r.id == "about_role_en"));
+    drop(m);
+    ok(&["genome-verify", s(&fx.f1), s(&out)]);
+}

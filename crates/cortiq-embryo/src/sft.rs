@@ -141,6 +141,8 @@ pub struct SftSampler {
     pub b: usize,
     pub t: usize,
     sft_rows: usize,
+    /// Targets of one raw-LM window: its last so many tokens.
+    replay_targets: usize,
     state: u64,
 }
 
@@ -157,8 +159,18 @@ impl SftSampler {
             b,
             t,
             sft_rows: b * (5 - replay_fifths) / 5,
+            replay_targets: t,
             state: seed ^ 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    /// Only the last `n` tokens of a raw-LM window are targets. The loss is the
+    /// mean over the targets of a batch, so in the long window an agent needs
+    /// one raw row outweighs its short answers a hundred to one.
+    pub fn replay_targets(mut self, n: usize) -> SftSampler {
+        assert!((1..=self.t).contains(&n), "--replay-targets must be 1..=--seq");
+        self.replay_targets = n;
+        self
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -209,7 +221,8 @@ impl SftSampler {
             let start = (self.next_u64() % (n - self.t - 1) as u64) as usize;
             let w = &raw.tokens[start..start + self.t + 1];
             tokens.extend(w[..self.t].iter().map(|&x| x as u32));
-            targets.extend(w[1..].iter().map(|&x| x as u32));
+            let quiet = self.t - self.replay_targets;
+            targets.extend(w[1..].iter().enumerate().map(|(i, &x)| if i < quiet { u32::MAX } else { x as u32 }));
         }
         assert_eq!(tokens.len(), self.b * self.t);
         assert_eq!(targets.len(), self.b * self.t);
@@ -273,6 +286,10 @@ struct SplitStats {
     tasks: BTreeMap<String, usize>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Default, Serialize)]
 struct PrepareStats {
     source_file: String,
@@ -288,6 +305,9 @@ struct PrepareStats {
     dropped_duplicate_prompt: usize,
     dropped_missing_path: usize,
     dropped_empty_or_overlong: usize,
+    /// messages format: the window would have cut the system turn.
+    #[serde(skip_serializing_if = "is_zero")]
+    dropped_cut_system: usize,
     splits: BTreeMap<String, SplitStats>,
     /// messages format only: how every record got its plant/tree group.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -416,8 +436,8 @@ pub fn prepare(
     let mut split_trees: HashMap<String, HashSet<String>> = HashMap::new();
     let mut dropped_long = 0usize;
     for c in accepted {
-        let Some((tokens, targets, truncated)) =
-            encode_record(&bpe, &c.context, &c.answer, seq, false, &mut cache)?
+        let Encoded::Record(tokens, targets, truncated) =
+            encode_record(&bpe, &c.context, &c.answer, seq, false, true, &mut cache)?
         else {
             dropped_long += 1;
             continue;
@@ -467,6 +487,7 @@ pub fn prepare(
         dropped_duplicate_prompt: dropped_prompt,
         dropped_missing_path: missing_path,
         dropped_empty_or_overlong: dropped_long,
+        dropped_cut_system: 0,
         splits: stats,
         group_sources: None,
         groups: None,
@@ -660,20 +681,36 @@ fn push_text(bpe: &Bpe, text: &str, cache: &mut HashMap<String, Vec<u32>>, out: 
     bpe.encode(text, cache, out);
 }
 
+/// One record in the training window.
+enum Encoded {
+    /// Tokens, targets, and whether the answer was cut.
+    Record(Vec<u16>, Vec<u16>, bool),
+    /// Nothing to learn from.
+    Empty,
+    /// The window would cut the system turn; the window the record needs.
+    CutSystem(usize),
+}
+
 /// `open_truncated`: an answer longer than the window keeps its prompt (up
 /// to half the window, cut from the front) and is cut at the window end
 /// WITHOUT the end markers — the cut is not where the answer stops, so it
 /// must not teach a stop there. Without it (the OASST/herbs recipe) the
 /// answer keeps `seq − 3` tokens plus the end markers and the prompt keeps
 /// whatever room is left.
+///
+/// A system turn the window would cut gives [`Encoded::CutSystem`] with the
+/// tokens the prompt and the answer need, unless `cut_system` allows the cut:
+/// the prompt is cut from the front, and the front is where the functions are
+/// listed. A record without its list teaches calls to functions it never shows.
 fn encode_record(
     bpe: &Bpe,
     context: &[(String, String)],
     answer: &str,
     seq: usize,
     open_truncated: bool,
+    cut_system: bool,
     cache: &mut HashMap<String, Vec<u32>>,
-) -> anyhow::Result<Option<(Vec<u16>, Vec<u16>, bool)>> {
+) -> anyhow::Result<Encoded> {
     let im_start = special(bpe, "<|im_start|>")?;
     let im_end = special(bpe, "<|im_end|>")?;
     let eot = special(bpe, EOT)?;
@@ -683,9 +720,10 @@ fn encode_record(
         prefix.push(im_start);
         // `tool` is the turn that carries a tool's result back to the model
         // (the Hermes function-calling frame the base run is trained on).
+        // `assistant_context` is an earlier reply shown but not taught.
         let role = match role.as_str() {
             "prompter" | "user" => "user",
-            "system" => "system",
+            "system" | "developer" => "system",
             "tool" => "tool",
             _ => "assistant",
         };
@@ -699,6 +737,9 @@ fn encode_record(
     push_text(bpe, "assistant\n", cache, &mut prefix);
     let mut answer_tokens = Vec::new();
     push_text(bpe, answer, cache, &mut answer_tokens);
+    let system = !cut_system && context.first().is_some_and(|(r, _)| matches!(r.as_str(), "system" | "developer"));
+    let whole = prefix.len();
+    let needed = whole + answer_tokens.len() + 1;
     let mut truncated = false;
     if open_truncated {
         if prefix.len() > seq / 2 {
@@ -716,7 +757,7 @@ fn encode_record(
             answer_tokens.push(eot);
         }
         if answer_tokens.is_empty() {
-            return Ok(None);
+            return Ok(Encoded::Empty);
         }
     } else {
         // Reserve one causal prefix token and the two explicit end markers.
@@ -726,7 +767,7 @@ fn encode_record(
             truncated = true;
         }
         if answer_tokens.is_empty() {
-            return Ok(None);
+            return Ok(Encoded::Empty);
         }
         answer_tokens.push(im_end);
         answer_tokens.push(eot);
@@ -736,11 +777,14 @@ fn encode_record(
         let start = prefix.len() - keep_prefix;
         prefix = prefix[start..].to_vec();
     }
+    if system && prefix.len() < whole {
+        return Ok(Encoded::CutSystem(needed));
+    }
     let answer_start = prefix.len();
     let mut full = prefix;
     full.extend_from_slice(&answer_tokens);
     if full.len() > seq + 1 || answer_start == 0 {
-        return Ok(None);
+        return Ok(Encoded::Empty);
     }
     full.resize(seq + 1, pad);
     let mut tokens = Vec::with_capacity(seq + 1);
@@ -756,7 +800,7 @@ fn encode_record(
         targets.iter().any(|&x| x != IGNORE),
         "empty response target"
     );
-    Ok(Some((tokens, targets, truncated)))
+    Ok(Encoded::Record(tokens, targets, truncated))
 }
 
 
@@ -940,9 +984,16 @@ fn fnv1a64_file(path: &Path) -> anyhow::Result<String> {
 /// same cmf-im-v1 template as the OASST pipeline.  Train/dev/final are
 /// disjoint by subject group: the group comes from a JSON field when the
 /// records have one, otherwise it is inferred from the Latin binomials named
-/// in consecutive records (see `infer_groups`).  Exact duplicate
-/// (prompt, answer) pairs are dropped; identical prompts with different
-/// answers are kept, since templated question sets repeat them per subject.
+/// in consecutive records (see `infer_groups`).  A record is dropped as a
+/// duplicate only when every turn before the answer and the answer repeat: one
+/// question over two lists of functions, or after two results, is two records,
+/// and identical prompts with different answers are kept too.
+///
+/// The role `assistant_context` is an earlier reply that stays in the context
+/// and is never a target: a wrong step the next turn corrects.  Any role the
+/// template does not know is an error.  A record whose system turn the window
+/// would cut is dropped and counted ([`Encoded::CutSystem`]); `cut_system`
+/// keeps it, cut, as before.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_messages(
     input: &Path,
@@ -954,6 +1005,7 @@ pub fn prepare_messages(
     manifest_out: &Path,
     group_field: Option<&str>,
     open_truncated: bool,
+    cut_system: bool,
 ) -> anyhow::Result<()> {
     ensure!(seq >= 64, "SFT sequence must be at least 64 tokens");
     struct Rec {
@@ -989,6 +1041,11 @@ pub fn prepare_messages(
                 turns.clear();
                 break;
             };
+            ensure!(
+                matches!(role, "system" | "developer" | "user" | "prompter" | "tool" | "assistant" | "assistant_context"),
+                "messages JSON line {}: unknown role {role:?}",
+                line_no + 1
+            );
             turns.push((role.to_string(), content.to_string()));
         }
         if turns.is_empty() {
@@ -1056,14 +1113,14 @@ pub fn prepare_messages(
                 continue;
             }
             if r.turns[..j].iter().any(|(_, t)| t.trim().is_empty())
-                || !matches!(r.turns[0].0.as_str(), "user" | "prompter" | "system")
+                || !matches!(r.turns[0].0.as_str(), "user" | "prompter" | "system" | "developer")
             {
                 missing += 1;
                 continue;
             }
             let context: Vec<(String, String)> = r.turns[..j].to_vec();
             let prompt_key = normalize(&context.last().map(|x| x.1.as_str()).unwrap_or(""));
-            let pair_key = format!("{prompt_key}\u{0}{}", normalize(&r.turns[j].1));
+            let pair_key = r.turns[..=j].iter().map(|(role, t)| format!("{role}\u{1}{}\u{0}", t.trim())).collect::<String>();
             if !seen_pair.insert(pair_key.clone()) {
                 dropped_pair += 1;
                 continue;
@@ -1088,13 +1145,21 @@ pub fn prepare_messages(
     let mut split_trees: HashMap<String, HashSet<String>> = HashMap::new();
     let mut group_split: BTreeMap<String, String> = BTreeMap::new();
     let mut dropped_long = 0usize;
+    let (mut dropped_system, mut longest) = (0usize, 0usize);
     for c in accepted {
-        let Some((tokens, targets, truncated)) =
-            encode_record(&bpe, &c.context, &c.answer, seq, open_truncated, &mut cache)?
-        else {
-            dropped_long += 1;
-            continue;
-        };
+        let (tokens, targets, truncated) =
+            match encode_record(&bpe, &c.context, &c.answer, seq, open_truncated, cut_system, &mut cache)? {
+                Encoded::Record(tokens, targets, truncated) => (tokens, targets, truncated),
+                Encoded::Empty => {
+                    dropped_long += 1;
+                    continue;
+                }
+                Encoded::CutSystem(needed) => {
+                    dropped_system += 1;
+                    longest = longest.max(needed);
+                    continue;
+                }
+            };
         let entry = out.entry(c.split).or_insert_with(|| (Vec::new(), Vec::new()));
         entry.0.extend_from_slice(&tokens);
         entry.1.extend_from_slice(&targets);
@@ -1122,6 +1187,12 @@ pub fn prepare_messages(
         ensure!(records > 0, "{} split is empty", split.name());
         SftShard::new(seq, records, tok, tgt).save(path)
     };
+    if dropped_system > 0 {
+        println!(
+            "sft messages: {dropped_system} records dropped, --seq {seq} would cut their system turn; \
+             the longest needs --seq {longest}"
+        );
+    }
     save_split(Split::Train, train_out)?;
     save_split(Split::Dev, dev_out)?;
     save_split(Split::Final, final_out)?;
@@ -1143,6 +1214,7 @@ pub fn prepare_messages(
         dropped_duplicate_prompt: 0,
         dropped_missing_path: missing + skipped_lines,
         dropped_empty_or_overlong: dropped_long,
+        dropped_cut_system: dropped_system,
         splits: stats,
         group_sources: Some(sources),
         groups: Some(group_split),
@@ -1254,5 +1326,23 @@ mod tests {
         skipped.batch(&sft, &raw, &mut tokens, &mut targets);
         assert_eq!(tokens, expected_tokens);
         assert_eq!(targets, expected_targets);
+    }
+
+    #[test]
+    fn replay_targets_quiet_the_head_of_a_raw_window_only() {
+        let sft = SftShard::new(8, 5, (0..45).collect(), vec![1; 40]);
+        let raw = Shard { tokens: (0..128).map(|x| x as u16).collect() };
+        let draw = |s: SftSampler| {
+            let (mut s, mut tokens, mut targets) = (s, Vec::new(), Vec::new());
+            s.batch(&sft, &raw, &mut tokens, &mut targets);
+            (tokens, targets)
+        };
+        let whole = draw(SftSampler::new(5, 8, 17));
+        let short = draw(SftSampler::new(5, 8, 17).replay_targets(3));
+        assert_eq!(short.0, whole.0);
+        assert_eq!(short.1[..4 * 8], whole.1[..4 * 8]);
+        assert_eq!(short.1[4 * 8..4 * 8 + 5], [u32::MAX; 5]);
+        assert_eq!(short.1[4 * 8 + 5..], whole.1[4 * 8 + 5..]);
+        assert_eq!(draw(SftSampler::new(5, 8, 17).replay_targets(8)), whole);
     }
 }

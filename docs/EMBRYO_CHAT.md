@@ -47,6 +47,38 @@ cortiq route-fit-keyless m.cmf --record dontknow --fact-phi kl-fact.phi.f32 --ch
 
 The general set must hold prompts that name table keys in ordinary speech, capped per key: otherwise one frequent word fills the backbone subspace.
 
+## Ready answers in any wording
+
+`cortiq lookup-topics` adds answers that need no key: who the model is, who made it, what it can do. Each topic and language is one keyless record with its own topology, fitted on example questions. The message goes to the class with the smallest reconstruction error, and the record answers with its card word for word.
+
+```bash
+cortiq lookup-topics base.cmf --cards cards.json --prompts rows.jsonl --prefix about --out trial.cmf
+cortiq route-eval trial.cmf --prompts-jsonl general.jsonl --expect backbone --include-quarantine --json > gate.json
+cortiq lookup-topics base.cmf --cards cards.json --prompts rows.jsonl --prefix about --gate gate.json --out model.cmf
+```
+
+`cards.json` is `{"who": {"en": "I am …", "ru": "Я …"}}`. A row is `{"prompt": "who are you", "lang": "en", "topic": "who"}`, with `"system"` for a message behind a system turn. A topic without a card is the contrast: messages that only look alike (`who invented the telephone`) and stay with the network. Give messages to another role (`You are a pirate called Jack.`) a topic of their own, or the answers speak over that role.
+
+Behind a system text, name that topic: `--roles role`. The question alone then picks the answer, and no answer is given when the whole request is nearest to the role class. Messages behind an ordinary system text (`Answer briefly.`) also need a topic without a card. Without this the system text, which is longer, decides instead of the question.
+
+What the examples need: one language per phrase, and forms people really type (no punctuation, a greeting before the question). The first build waits in quarantine; a passed gate of the same build opens the records. An exchange answered this way is not shown to the network later.
+
+## What a request to a skill asks for
+
+A skill that calls functions can carry the kinds of its requests: show, add, done, talk and so on. Each kind is one isolated topology in the CMF, fitted on example phrases; no words are listed anywhere and nothing is trained.
+
+```bash
+cortiq request-kinds base.cmf --skill hermes --phrases phrases.jsonl --grants add,done,drop,edit,file,yes --rank 64 --target 0.01 --admit 0.064 --out trial.cmf
+cortiq request-kind trial.cmf --skill hermes --messages messages.jsonl     # reads each message offline
+cortiq serve trial.cmf --request-kinds                                     # off by default
+```
+
+A phrase is `{"prompt": "Cross the milk off", "kind": "done"}`. With `"fit_only": true` it helps to fit but is not measured: use this for phrases made by a program. Give every kind the same tasks and names, or the topic decides instead of the request.
+
+With the option on, an answer of the skill carries `x_cortiq_route.request`: `{kind, grants, nearest, errors}`. `kind` is null when two kinds are too close. `grants` is true only for a change that is clear. It is a reading, not a permission: the program that writes must check the operation, the object and the version itself, and ask the person when in doubt.
+
+`--admit` is the skill's own limit: a request farther from the skill is decided as if the skill were not in the file.
+
 ## File defaults for a small model
 
 `sampling.loop_stop = 1`: the answer stops when its tail repeats itself (finish reason `loop`), and the returned text says the block once. `sampling.history_turns = 1`: the network sees only the last user turn, because a small model copies its earlier answers. The lookup records keep their conversation memory either way.

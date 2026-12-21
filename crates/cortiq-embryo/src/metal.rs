@@ -362,6 +362,10 @@ impl GBuf {
     pub fn write_from(&self, x: &[f32]) {
         self.as_mut_slice()[..x.len()].copy_from_slice(x);
     }
+    /// Overwrite `x.len()` values from `off`; the rest of the buffer stays as the device has it.
+    pub fn write_at(&self, off: usize, x: &[f32]) {
+        self.as_mut_slice()[off..off + x.len()].copy_from_slice(x);
+    }
     pub fn fill(&self, v: f32) {
         self.as_mut_slice().fill(v);
     }

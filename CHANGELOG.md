@@ -5,6 +5,51 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `cortiq lookup-topics`: ready answers for questions in any wording. One answer per topic and language, example questions,
+  and messages that only look alike; the router picks the answer by the smallest reconstruction error, word for word and
+  without a generated token. Everything is added to a copy of the file in one step; the weights do not move.
+- `cortiq lookup-topics --roles`: behind a system text a ready answer is chosen on the question alone, and none is given when
+  the system text makes the model somebody else. The file names those classes (`router.system_roles`).
+- `CmfModel::append_skills`: several records in one append, all or none.
+- `skills[].admit`: a request farther from a skill than this is decided as if the skill were not in the file.
+- `cortiq request-kinds`: a skill can carry what its requests ask for (show, add, done, …), one isolated topology per kind in
+  the CMF, with margins measured on held-out phrases. `serve --request-kinds` (off by default) reports the kind of the last
+  message in `x_cortiq_route.request`; a doubtful message is of no known kind. `cortiq request-kind` reads messages.
+- A function call names only a function of the request and only arguments of its schema, the required ones included, and
+  closes every bracket with its pair (Embryo, server). The model writes freely; a token that would break this is drawn
+  again. `CMF_CALL_GUARD=0`: off.
+- `sft-prepare --format messages`: the role `assistant_context`, a reply that stays in the context and is not taught, so a
+  wrong call can stand before its correction.
+- `cortiq-embryo sft --replay-targets N`: only the last N tokens of a raw-text row are scored, so that long windows of
+  plain text do not outweigh short answers. Without it, the whole row, as before.
+- `replace_skill` (an example of `cortiq-core`): one skill of a file with the weights of a later training, everything else
+  byte-identical.
+
+### Changed
+- Embryo goes back to the turn a request shares with the last one, the system text with its functions or the header of the
+  last answer, instead of reading everything again when a function call comes back rendered in other words. On the host,
+  Metal, Vulkan and CUDA, with the same answers. `CMF_TURN_MARKS=0`: off.
+- The router reads a system text longer than `phi.system.max_tokens` from its functions on. An agent with a long text of its
+  own before the list (Hermes Agent) never reached the `tools` skill.
+- `sft-prepare --format messages` drops a record whose system turn does not fit `--seq` and says what length it needs. It cut
+  the turn from the front, and the list of functions with it. `--cut-long-system`: as before.
+- The C library reads the system text for its decision, and the generation goes on from what the decision has read.
+- `cortiq-embryo sft --train-only` puts back only the frozen ranges after a step, not the whole model through the host:
+  2.7 → 1.15 s a step on an RTX PRO 4000 (340M, 5 × 4608 tokens), with the same losses.
+
+### Fixed
+- A server with ready answers or tables in the file chose the skill without reading the system turn, so a request with
+  functions could miss the `tools` skill.
+- `skill-bake` refused held-out records as repeats of training ones when they only held the same runs of four tokens in
+  another order.
+- `sft-prepare --format messages` took two records with one last message and one answer for a repeat, although their
+  functions or results differed. An unknown role is an error now.
+- The network no longer reads an exchange that a ready answer has already settled (server and C library). A small model
+  repeated that text instead of answering the next question.
+
 ## [0.9.59] — 2026-12-20
 
 ### Added

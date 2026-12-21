@@ -498,6 +498,14 @@ impl DeviceBuf {
             .queue
             .write_buffer(self.raw(), 0, bytemuck::cast_slice(host));
     }
+    fn upload_range(&self, off: usize, n: usize) {
+        let host = unsafe { &*self.0.host.get() };
+        self.0.ctx.queue.write_buffer(
+            self.raw(),
+            (off * 4) as u64,
+            bytemuck::cast_slice(&host[off..off + n]),
+        );
+    }
     fn mark_gpu(&self) {
         self.0
             .gpu_dirty
@@ -584,6 +592,16 @@ impl GBuf {
             .host_dirty
             .store(true, std::sync::atomic::Ordering::Release);
         self.buf.upload_host();
+    }
+    /// Overwrite `x.len()` values from `off`; the rest of the buffer stays as the device has it.
+    pub fn write_at(&self, off: usize, x: &[f32]) {
+        assert!(off + x.len() <= self.len, "write past the end of the buffer");
+        self.buf.upload_host();
+        let host = unsafe { &mut *self.buf.0.host.get() };
+        for (dst, src) in host[off..off + x.len()].iter_mut().zip(x) {
+            *dst = src.to_bits();
+        }
+        self.buf.upload_range(off, x.len());
     }
     pub fn fill(&self, v: f32) {
         let bits = v.to_bits();

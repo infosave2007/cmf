@@ -75,6 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gate: None,
         prompt_contract: None,
         origin: None,
+        admit: None,
+        requests: None,
         experts: None,
         lookup: None,
         base_arch: None,

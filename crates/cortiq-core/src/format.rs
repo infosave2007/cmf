@@ -494,6 +494,14 @@ pub struct SkillRecord {
     /// `{trigger, dataset_sha256[], recipe, …}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<serde_json::Value>,
+    /// The skill's own admission limit: the largest unit error E at which a
+    /// request may still be its own. Beyond it the class is not in the
+    /// decision at all, and the request goes where it would without the skill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admit: Option<f32>,
+    /// What a request to this skill asks for (read, add, done, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<crate::knowledge::RequestKinds>,
 }
 
 /// Hex-encoded hash64 per optional section (u64 as JSON number would
@@ -643,6 +651,8 @@ pub struct CmfModel {
     /// parts of the trunk outside the directory; see
     /// [`crate::knowledge::trunk_hash_exec`]).
     exec: crate::knowledge::ExecHashes,
+    /// [`CmfModel::derived`].
+    derived: std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl std::fmt::Debug for CmfModel {
@@ -660,6 +670,14 @@ impl std::fmt::Debug for CmfModel {
 static MODEL_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl CmfModel {
+    /// What a reader works out from the header once and keeps as long as the
+    /// file is open (the router's decoded topologies). The first caller's
+    /// type holds; another type gets `None`. The header may be edited in
+    /// memory afterwards: what is kept must be able to tell.
+    pub fn derived<T: std::any::Any + Send + Sync>(&self, make: impl FnOnce() -> T) -> Option<std::sync::Arc<T>> {
+        self.derived.get_or_init(|| std::sync::Arc::new(make())).clone().downcast().ok()
+    }
+
     /// A key that is unique to this open of the file and never recycled.
     /// Backends that cache anything derived from the weights must key on
     /// this, not on the mapping's address, which the allocator reuses.
@@ -1058,6 +1076,7 @@ impl CmfModel {
             extra_shards: Vec::new(),
             trunk,
             exec,
+            derived: Default::default(),
         })
     }
 

@@ -484,3 +484,126 @@ fn route_request_tokenizes_the_user_text_plain() {
     assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "e_base {a} vs {b}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The decision over topologies decoded once is the decision over the header,
+/// bit for bit, and an edit of the header in memory is seen.
+#[test]
+fn kept_topologies_decide_like_the_header() {
+    cpu_only();
+    let dir = tmp("kept");
+    let files = knowledge_synth::write_knowledge_pair(&dir, &geom(), "active");
+    let mut model = CmfModel::open(&files.f1).expect("open F1");
+    let arc = Arc::new(CmfModel::open(&files.f1).expect("open F1"));
+    let (mut p, spec) = (backbone(&arc), model.header.router.as_ref().unwrap().phi.clone());
+    let phis: Vec<Vec<f32>> = SKILL_TEXTS
+        .iter()
+        .chain(GENERAL_TEXTS)
+        .map(|t| {
+            let (ids, span) = router::phi_span_ids(&spec, &p.tokenizer.encode_plain(t));
+            p.probe_phi_span(&ids, spec.layer, span)
+        })
+        .collect();
+    let opts = RouteOptions::default();
+    let same = |model: &CmfModel| {
+        let mut skills = 0;
+        for phi in phis.iter().chain(&phis) {
+            let (a, b) = (router::route_policy_of(model, phi, opts), router::route_policy_with(&model.header, phi, opts));
+            assert_eq!((&a.target, &a.reason), (&b.target, &b.reason));
+            assert_eq!(a.summary_json(), b.summary_json());
+            skills += usize::from(a.skill().is_some());
+        }
+        skills
+    };
+    assert_eq!(same(&model), 2 * SKILL_TEXTS.len());
+    // Another topology under the same calibration: its hash no longer fits.
+    let s = model.header.skills.iter_mut().find(|s| s.id == SKILL_ID).unwrap();
+    let d = s.selection.as_mut().unwrap();
+    d.err_mean = d.err_mean.map(|v| v + 1.0);
+    assert_eq!(same(&model), 0);
+    let s = model.header.skills.iter_mut().find(|s| s.id == SKILL_ID).unwrap();
+    s.status = Some("retired".into());
+    assert_eq!(same(&model), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The admission limit over a real file: beyond it a request is decided as by
+/// the file without the skill, and the calibration stays valid.
+#[test]
+fn a_skill_refuses_requests_beyond_its_admission_limit() {
+    cpu_only();
+    let dir = tmp("admit");
+    let files = knowledge_synth::write_knowledge_pair(&dir, &geom(), "active");
+    let model = Arc::new(CmfModel::open(&files.f1).unwrap());
+    let hash = router::skills_hash(&model.header);
+    let mut p = backbone(&model);
+    let before: Vec<_> = SKILL_TEXTS.iter().map(|t| router::route_request(&model, &mut p, t)).collect();
+    let errors: Vec<f32> = before.iter().map(|d| d.e_skill().unwrap()).collect();
+    let mut sorted = errors.clone();
+    sorted.sort_by(f32::total_cmp);
+    let limit = (sorted[2] + sorted[3]) / 2.0;
+    drop(p);
+    drop(model);
+    CmfModel::update_header_append(&files.f1, |h| h.skills[0].admit = Some(limit)).unwrap();
+
+    let model = Arc::new(CmfModel::open(&files.f1).unwrap());
+    assert_eq!(router::skills_hash(&model.header), hash, "the limit does not make the calibration stale");
+    let mut p = backbone(&model);
+    for (t, (d0, e)) in SKILL_TEXTS.iter().zip(before.iter().zip(&errors)) {
+        let d = router::route_request(&model, &mut p, t);
+        if *e <= limit {
+            assert_eq!((d.target, d.reason), (d0.target.clone(), d0.reason.clone()), "{t}");
+        } else {
+            assert_eq!(d.target, RouteTarget::Backbone, "{t}: {}", d.reason);
+            assert!(d.reason.contains("admission limit"), "{}", d.reason);
+        }
+    }
+    for t in GENERAL_TEXTS {
+        assert_eq!(router::route_request(&model, &mut p, t).target, RouteTarget::Backbone, "{t}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Request kinds kept in the file: read on the user's text alone, by the same
+/// φ whether a system text stands before it or not; a file without them, and a
+/// skill without them, give no answer.
+#[test]
+fn the_file_reads_what_a_request_asks_for() {
+    cpu_only();
+    let dir = tmp("kinds");
+    let files = knowledge_synth::write_knowledge_pair(&dir, &geom(), "active");
+    let spec = knowledge_synth::phi_spec();
+    let (ask, other) = knowledge_synth::phi_sets(&files.f0, &spec);
+    let plain = Arc::new(CmfModel::open(&files.f1).unwrap());
+    let hash = router::skills_hash(&plain.header);
+    assert!(router::request_kind(&plain, &mut backbone(&plain), SKILL_ID, SKILL_TEXTS[0]).is_none());
+    drop(plain);
+    let kinds = cortiq_core::knowledge::RequestKinds {
+        kinds: [("add", &ask), ("read", &other)]
+            .map(|(k, rows)| (k.to_string(), knowledge_synth::descriptor(rows, spec.layer)))
+            .into(),
+        grants: vec!["add".into()],
+        margin: 0.0,
+        apart: 0.0,
+        limit: None,
+        measured: None,
+    };
+    CmfModel::update_header_append(&files.f1, |h| h.skills[0].requests = Some(kinds)).unwrap();
+    let model = Arc::new(CmfModel::open(&files.f1).unwrap());
+    assert_eq!(router::skills_hash(&model.header), hash, "kinds are no classes of the router");
+    let mut p = backbone(&model);
+    for (texts, phi, want) in [(SKILL_TEXTS, &ask, "add"), (GENERAL_TEXTS, &other, "read")] {
+        for (t, x) in texts.iter().zip(phi) {
+            let r = router::request_kind(&model, &mut p, SKILL_ID, t).unwrap();
+            assert_eq!((r.kind.as_deref(), r.grants), (Some(want), want == "add"), "{t}: {:?}", r.errors);
+            for q in [router::request_kind_of(&model, SKILL_ID, x), router::request_kind_in(&model.header, SKILL_ID, x)] {
+                let q = q.unwrap();
+                assert_eq!((&q.kind, q.grants), (&r.kind, r.grants), "{t}");
+                for (a, b) in q.errors.iter().zip(&r.errors) {
+                    assert!(a.0 == b.0 && (a.1 - b.1).abs() < 1e-5, "{t}: {a:?} {b:?}"); // another φ walk: the last bit may differ
+                }
+            }
+        }
+    }
+    assert!(router::request_kind(&model, &mut p, "no such skill", SKILL_TEXTS[0]).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -130,6 +130,8 @@ pub struct Pipeline {
     pub tokenizer: std::sync::Arc<Tokenizer>,
     pub kv_cache: KvCache,
     pub sampler_config: SamplerConfig,
+    /// Holds the calls of this reply to the functions the request offers.
+    call_guard: Option<crate::call_guard::CallGuard>,
     pub weights: PipelineWeights,
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -559,6 +561,10 @@ pub struct Pipeline {
     /// (`gpu::gdn_snapshot`). The next turn that starts with them goes back
     /// there and reads only what follows.
     gdn_snap: Option<Vec<u32>>,
+    /// The bounded models' copies of the sequence at two turns of the last
+    /// prompt ([`Self::read_to_marks`]): after its first turn (the system
+    /// text with its functions) and before its last header.
+    turn_marks: [Option<TurnMark>; 2],
     /// The draft head's base position when the last turn warmed it over
     /// its whole prompt on the batched path (None otherwise): its rows from
     /// there to that prompt's end are prompt rows a chat snapshot keeps.
@@ -750,6 +756,7 @@ impl Drop for Pipeline {
         crate::gpu::kv_mirror_drop(self.graph_kv_id);
         // before its card plan: the resident graph's sequence goes too
         crate::gpu::graph_kv_reset(self.graph_kv_id);
+        self.drop_turn_marks();
         if self.gpu_plan.is_some() {
             crate::gpu::card_plan_set(self.graph_kv_id, None);
         }
@@ -764,6 +771,7 @@ impl Drop for Pipeline {
         // pooled pipeline is dropped; the weights go with their last pipeline
         // (`EmbryoGraphModel`).
         crate::gpu::graph_kv_reset(self.graph_kv_id);
+        self.drop_turn_marks();
         crate::gpu::card_plan_set(self.graph_kv_id, None);
     }
 }
@@ -2109,6 +2117,14 @@ pub struct KvPrefix {
     /// (R4: a host continuation of a device sequence reads an empty host
     /// state; a device continuation of a host sequence has no image).
     device: bool,
+}
+
+/// A sequence as it stood after a prompt's first ids (`Pipeline::read_to_marks`):
+/// the key says which, and whose copy it is.
+struct TurnMark {
+    key: KvPrefix,
+    /// Empty: the device keeps it, in the mark's head slot.
+    layers: Vec<crate::kv_cache::LayerKvCache>,
 }
 
 /// The host caches after a fixed prefix of a prompt (`Pipeline::host_prefix`).
@@ -5054,6 +5070,7 @@ impl Pipeline {
             tokenizer: std::sync::Arc::new(tokenizer),
             kv_cache: KvCache::new(num_layers, num_kv_heads, head_dim, max_seq_len),
             sampler_config,
+            call_guard: None,
             weights,
             hidden_size,
             intermediate_size,
@@ -5191,6 +5208,7 @@ impl Pipeline {
             mtp_pos_base: 0,
             o1_prefix_tail: Vec::new(),
             gdn_snap: None,
+            turn_marks: [None, None],
             mtp_warm_base: None,
             o1_epoch: 0,
             o1_flags: Vec::new(),
@@ -5507,7 +5525,118 @@ impl Pipeline {
             b.3.forget(b.2.slots());
         }
         self.clear_sequence_state();
+        self.drop_turn_marks();
         self.embryo_graph = None;
+    }
+
+    /// Forget the kept copies of this pipeline's sequence, the device's too
+    /// (the probe's head among them).
+    fn drop_turn_marks(&mut self) {
+        self.turn_marks = [None, None];
+        self.probe_dev_head = None;
+        crate::gpu::drop_embryo_graph_heads(self.graph_kv_id);
+    }
+
+    /// Does this stack keep turn marks: a bounded model whose whole state one
+    /// copy holds, and reuse on (`CMF_KV_REUSE=0`, `CMF_TURN_MARKS=0`: no).
+    fn turn_marks_ok(&self) -> bool {
+        self.bounded_native()
+            && self.dyn_router.is_none()
+            && self.mtp.is_none()
+            && self.o1_cfg.is_none()
+            && self.value_blend.is_none()
+            && self.gpu_plan.is_none()
+            && std::env::var("CMF_KV_REUSE").as_deref() != Ok("0")
+            && std::env::var("CMF_TURN_MARKS").as_deref() != Ok("0")
+    }
+
+    /// The longest mark `input_ids` starts with, past the cached prefix: its
+    /// length and slot.
+    fn turn_mark_for(&self, input_ids: &[u32]) -> Option<(usize, usize)> {
+        if !self.turn_marks_ok() {
+            return None;
+        }
+        let lens = self.turn_marks.iter().enumerate();
+        let best = lens.filter_map(|(k, m)| Some((m.as_ref()?.key.extension(input_ids), k))).max()?;
+        (best.0 > self.cached_prefix_len(input_ids)).then_some(best)
+    }
+
+    /// Go back to a mark of an earlier prompt when `input_ids` starts with it
+    /// and leaves what was consumed after it: an answer rendered into the
+    /// history in other words (a function call), or a new conversation under
+    /// the same system text. A recurrent state cannot be rolled back, so
+    /// without the mark such a request reads everything again.
+    fn return_to_mark(&mut self, input_ids: &[u32]) {
+        let Some((n, k)) = self.turn_mark_for(input_ids) else { return };
+        let mark = self.turn_marks[k].take().expect("found above");
+        let back = if mark.key.on_device() {
+            self.embryo_resident_wanted()
+                && self
+                    .ensure_embryo_graph()
+                    .is_some_and(|m| crate::gpu::restore_embryo_graph_head(&m, self.graph_kv_id, k as u8 + 1) == Some(n))
+        } else {
+            self.clear_sequence_state();
+            let ok = self.device_sequence_position().is_none()
+                && self.kv_cache.layers.len() == mark.layers.len()
+                && self.kv_cache.layers.iter_mut().zip(&mark.layers).all(|(l, m)| l.adopt_state_from(m));
+            if !ok {
+                self.clear_sequence_state();
+            }
+            ok
+        };
+        if back {
+            self.clear_history();
+            self.graph_logits = None;
+            self.kv_prefix = mark.key.clone();
+            self.turn_marks[k] = Some(mark);
+        }
+    }
+
+    /// Read `input_ids[from..]` up to its last header, keeping a copy of the
+    /// sequence there and after the first turn ([`Self::return_to_mark`]).
+    /// Returns where the sequence stands. The device kernels round by the
+    /// chunk partition, so a mark there sits on a chunk's edge: the prompt is
+    /// read in the same chunks, bit for bit, as without marks.
+    fn read_to_marks(&mut self, input_ids: &[u32], from: usize) -> usize {
+        if !self.turn_marks_ok() {
+            return from;
+        }
+        let Some(header) = self.tokenizer.token_to_id("<|im_start|>") else { return from };
+        let mut turns = input_ids.iter().enumerate().filter(|(_, t)| **t == header).map(|(i, _)| i);
+        let (Some(_), Some(first)) = (turns.next(), turns.next()) else { return from };
+        let last = turns.next_back();
+        let device = self.graph_prefill_preferred();
+        if device && !self.embryo_resident_wanted() || !device && !self.can_prefill_batched() {
+            return from;
+        }
+        let mut pos = from;
+        for (k, at) in [(0, last.map(|_| first)), (1, last.or(Some(first)))] {
+            let Some(mut at) = at.filter(|&at| at > pos) else { continue };
+            if device {
+                at = pos + (at - pos) / crate::gpu::EMBRYO_CHUNK_MAX * crate::gpu::EMBRYO_CHUNK_MAX;
+                if at == pos || self.embryo_prefill_chunked(&input_ids[..at], pos).is_none() {
+                    continue;
+                }
+                pos = at;
+            } else {
+                let chunk = self.prefill_chunk().max(1);
+                while pos < at && !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let end = (pos + chunk).min(at);
+                    self.prefill_batch(&input_ids[pos..end], pos);
+                    pos = end;
+                }
+            }
+            self.kv_prefix.set(&input_ids[..pos]);
+            self.kv_prefix.set_on_device(device);
+            if pos < at {
+                break;
+            }
+            let graph = self.embryo_graph.clone().filter(|_| device);
+            let kept = graph.is_none_or(|m| crate::gpu::keep_embryo_graph_head(&m, self.graph_kv_id, k as u8 + 1));
+            let layers = if device { Vec::new() } else { self.kv_cache.layers.clone() };
+            self.turn_marks[k] = kept.then(|| TurnMark { key: self.kv_prefix.clone(), layers });
+        }
+        pos
     }
 
     /// The CUDA hybrid arm keeps a chat snapshot (GDN states copied on the
@@ -5642,7 +5771,7 @@ impl Pipeline {
     /// Public view of the prefix-reuse decision for `input_ids` (positions
     /// the next `generate*` would take from the cache; 0 = fresh sequence).
     pub fn reusable_prefix_len(&self, input_ids: &[u32]) -> usize {
-        self.cached_prefix_len(input_ids)
+        self.turn_mark_for(input_ids).map_or_else(|| self.cached_prefix_len(input_ids), |(n, _)| n)
     }
 
     /// Record the forwarded prefix as the next turn's reuse key. A
@@ -6720,6 +6849,17 @@ impl Pipeline {
         self.trace = on;
     }
 
+    /// Hold the next reply's function calls to `tools`, the functions its
+    /// request offers. For a bounded-native model (Embryo), whose every
+    /// token is drawn here from the host's logits; another keeps its calls as
+    /// they come. `set_sampler_config` of the next request lifts it, and
+    /// `CMF_CALL_GUARD=0` turns it off.
+    pub fn set_call_guard(&mut self, tools: &[serde_json::Value]) {
+        self.call_guard = (self.bounded_native() && std::env::var("CMF_CALL_GUARD").as_deref() != Ok("0"))
+            .then(|| crate::call_guard::CallGuard::new(tools))
+            .flatten();
+    }
+
     /// Replace all request-scoped sampler options and reset the random stream.
     /// This is required for deterministic `seed` semantics in pooled servers.
     pub fn set_sampler_config(&mut self, config: SamplerConfig) {
@@ -6728,6 +6868,7 @@ impl Pipeline {
             None => SplitMix64::from_entropy(),
         };
         self.sampler_config = config;
+        self.call_guard = None;
     }
 
     /// Toggle the per-token confidence reduction (a full-vocab
@@ -7078,6 +7219,7 @@ impl Pipeline {
         // Extension-only (no rollback), so it is exact for every layer
         // kind including recurrent state; MTP/o1/task-mask runs keep
         // the fresh-sequence path. CMF_KV_REUSE=0 disables.
+        let mut marks = false;
         let mut reuse_from = if self.dory.is_some() {
             self.dory_cached_prefix(input_ids)
         } else if self.inkling.is_some() {
@@ -7094,6 +7236,8 @@ impl Pipeline {
                 && (self.o1_cfg.is_none() || self.o1_host_active())
                 && self.dsv41.is_none()
             {
+                marks = true;
+                self.return_to_mark(input_ids);
                 self.cached_prefix_len(input_ids)
             } else {
                 0
@@ -7194,6 +7338,9 @@ impl Pipeline {
             );
         }
         crate::gpu::graph_race_begin_generation();
+        if marks {
+            reuse_from = self.read_to_marks(input_ids, reuse_from);
+        }
         // Optional bounded calibration prefix. Keep the requested value
         // even when it is longer than the prompt; the collecting layer will
         // defer at the effective boundary and remain exact for short input.
@@ -9143,6 +9290,40 @@ impl Pipeline {
                     )
                 }
             };
+            let held = match self.call_guard.as_mut() {
+                Some(g) => !g.admit(&self.tokenizer.token_bytes(t_next)),
+                None => false,
+            };
+            let t_next = match self.call_guard.as_mut() {
+                Some(g) if held => {
+                    let tok = &self.tokenizer;
+                    let mut left = false;
+                    for (id, l) in logits.iter_mut().enumerate() {
+                        if g.allows(&tok.token_bytes(id as u32)) {
+                            left = true;
+                        } else {
+                            *l = f32::NEG_INFINITY;
+                        }
+                    }
+                    let t = if left {
+                        sampler::sample_with_scratch_pool(
+                            &logits,
+                            &self.sampler_config,
+                            self.sampler_config.penalty_past(&all_ids[penalty_from..], bounded_native),
+                            &mut self.rng,
+                            &mut self.sampler_scratch,
+                            self.pool.as_deref(),
+                        )
+                    } else {
+                        t_next
+                    };
+                    if !g.admit(&tok.token_bytes(t)) {
+                        g.give_up();
+                    }
+                    t
+                }
+                _ => t_next,
+            };
             if self.confidence_on {
                 confidence.push(if logits.is_empty() {
                     0.0
@@ -9979,6 +10160,7 @@ impl Pipeline {
                     if pure_greedy
                         && burst_k >= 1
                         && fuse_lm
+                        && self.call_guard.is_none()
                         && task_mask.is_none()
                         && router.is_none()
                         && !trace_on
@@ -16212,7 +16394,7 @@ impl Pipeline {
             .is_some_and(|(h, l, _)| *l == layer && h[..] == ids[..head]);
         if kept && self.embryo_resident_wanted() {
             if let Some(model) = self.ensure_embryo_graph()
-                && crate::gpu::restore_embryo_graph_head(&model, self.graph_kv_id) == Some(head)
+                && crate::gpu::restore_embryo_graph_head(&model, self.graph_kv_id, 0) == Some(head)
             {
                 let rest = self.embryo_probe_rows(ids, layer, head)?;
                 let mut out = self.probe_dev_head.as_ref().expect("checked above").2.clone();
@@ -16225,7 +16407,7 @@ impl Pipeline {
         let mut out = self.embryo_probe_rows(&ids[..head], layer, 0)?;
         self.probe_dev_head = None;
         if let Some(m) = self.embryo_graph.clone()
-            && crate::gpu::keep_embryo_graph_head(&m, self.graph_kv_id)
+            && crate::gpu::keep_embryo_graph_head(&m, self.graph_kv_id, 0)
         {
             self.probe_dev_head = Some((ids[..head].to_vec(), layer, out.clone()));
         }
@@ -16469,6 +16651,15 @@ impl Pipeline {
         }
     }
 
+    /// [`Self::probe_phi_span`] of a second reading of the same request: what
+    /// the first one kept for the lane and the next request stays.
+    pub fn probe_phi_span_beside(&mut self, ids: &[u32], layer: usize, span: std::ops::Range<usize>) -> Vec<f32> {
+        let (keep, prefix) = (std::mem::take(&mut self.probe_keep), self.probe_prefix.take());
+        let phi = self.probe_phi_span(ids, layer, span);
+        (self.probe_keep, self.probe_prefix) = (keep, prefix);
+        phi
+    }
+
     /// The last φ probe's prefix, when it ran with [`Self::set_probe_keep`]
     /// on: the host walk's layers, or the resident graph's sequence parked
     /// on the device (None after a per-position walk, whose state is not
@@ -16509,7 +16700,7 @@ impl Pipeline {
             && self.qwen4_exp.is_none()
             && self.value_blend.is_none()
             && self.gpu_plan.is_none()
-            && self.cached_prefix_len(input_ids) < n;
+            && self.reusable_prefix_len(input_ids) < n;
         if !fits {
             return false;
         }

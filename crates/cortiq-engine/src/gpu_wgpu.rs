@@ -21624,6 +21624,10 @@ struct EmbryoRuntime {
     wide_q8: Option<EmbryoWidePipelines>,
     models: HashMap<u64, EmbryoDeviceModel>,
     sequences: HashMap<(u64, u64), EmbryoDeviceSequence>,
+    /// Copies of a sequence's state and anchor KV as it stood earlier, with
+    /// its position then, by model, sequence and slot
+    /// ([`keep_embryo_graph_head`]).
+    heads: HashMap<(u64, u64, u8), (wgpu::Buffer, wgpu::Buffer, usize)>,
 }
 
 static EMBRYO_RUNTIME: OnceLock<Mutex<Option<EmbryoRuntime>>> = OnceLock::new();
@@ -43488,6 +43492,7 @@ fn embryo_runtime_init(c: &Ctx) -> bool {
         wide_q8: None,
         models: HashMap::new(),
         sequences: HashMap::new(),
+        heads: HashMap::new(),
     });
     true
 }
@@ -45343,6 +45348,72 @@ pub fn kv_mirror_pull_host(
     Some((k, v, first_valid))
 }
 
+/// Copy sequence `kv_id` of `model` as it stands into its head `slot`: a
+/// later request with the same beginning starts from it
+/// ([`restore_embryo_graph_head`]). False = nothing kept.
+pub fn keep_embryo_graph_head(model: &crate::gpu::EmbryoGraphModel, kv_id: u64, slot: u8) -> bool {
+    let Some(c) = ctx() else { return false };
+    let _op = c.op_gate.enter();
+    let Some(Ok(mut guard)) = EMBRYO_RUNTIME.get().map(|r| r.lock()) else { return false };
+    let Some(EmbryoRuntime { sequences, heads, .. }) = guard.as_mut() else { return false };
+    let at = (model.id, kv_id, slot);
+    let Some(seq) = sequences.get(&(model.id, kv_id)).filter(|q| q.initialized) else {
+        heads.remove(&at);
+        return false;
+    };
+    let copy_of = |b: &wgpu::Buffer| {
+        c.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("embryo-head"),
+            size: b.size(),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let h = heads.entry(at).or_insert_with(|| (copy_of(&seq.state), copy_of(&seq.kv), 0));
+    if (h.0.size(), h.1.size()) != (seq.state.size(), seq.kv.size()) {
+        *h = (copy_of(&seq.state), copy_of(&seq.kv), 0);
+    }
+    embryo_copy_sequence(c, [(&seq.state, &h.0), (&seq.kv, &h.1)]);
+    h.2 = seq.next_position;
+    true
+}
+
+fn embryo_copy_sequence(c: &Ctx, pairs: [(&wgpu::Buffer, &wgpu::Buffer); 2]) {
+    let mut enc = c.device.create_command_encoder(&Default::default());
+    for (src, dst) in pairs {
+        enc.copy_buffer_to_buffer(src, 0, dst, 0, src.size());
+    }
+    c.queue.submit(Some(enc.finish()));
+}
+
+/// Take sequence `kv_id` of `model` back to its head `slot`, whose position
+/// comes back. None = it has none, or the device holds no buffers of this
+/// sequence (nothing is touched).
+pub fn restore_embryo_graph_head(model: &crate::gpu::EmbryoGraphModel, kv_id: u64, slot: u8) -> Option<usize> {
+    let c = ctx()?;
+    let _op = c.op_gate.enter();
+    let mut guard = EMBRYO_RUNTIME.get()?.lock().ok()?;
+    let EmbryoRuntime { sequences, heads, .. } = guard.as_mut()?;
+    let h = heads.get(&(model.id, kv_id, slot))?;
+    let seq = sequences.get_mut(&(model.id, kv_id))?;
+    if (h.0.size(), h.1.size()) != (seq.state.size(), seq.kv.size()) {
+        return None;
+    }
+    embryo_copy_sequence(c, [(&h.0, &seq.state), (&h.1, &seq.kv)]);
+    (seq.initialized, seq.next_position) = (true, h.2);
+    Some(h.2)
+}
+
+/// Free every head of sequence `kv_id` (its pipeline is gone).
+pub fn drop_embryo_graph_heads(kv_id: u64) {
+    if let Some(slot) = EMBRYO_RUNTIME.get()
+        && let Ok(mut guard) = slot.lock()
+        && let Some(rt) = guard.as_mut()
+    {
+        rt.heads.retain(|(_, id, _), _| *id != kv_id);
+    }
+}
+
 /// `(state bytes, KV/ring bytes)` the resident graph holds for `kv_id`
 /// (None = no device sequence).  Read from the live buffers, not from a
 /// formula, so the number is what the device actually allocated.
@@ -45375,6 +45446,7 @@ pub fn embryo_graph_model_drop(id: u64) {
         && let Some(rt) = guard.as_mut()
     {
         rt.sequences.retain(|(m, _), _| *m != id);
+        rt.heads.retain(|(m, ..), _| *m != id);
         rt.models.remove(&id);
     }
 }

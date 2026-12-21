@@ -375,6 +375,9 @@ pub struct RouteDecision {
     pub target: RouteTarget,
     pub routing: Routing,
     pub reason: String,
+    /// What the request asks the chosen skill for ([`request_kind`]), when
+    /// somebody asked for it.
+    pub request: Option<RequestKind>,
 }
 
 impl RouteDecision {
@@ -401,6 +404,7 @@ impl RouteDecision {
                 calibrated: false,
             },
             reason: reason.into(),
+            request: None,
         }
     }
 
@@ -467,14 +471,102 @@ impl RouteDecision {
                 _ => serde_json::Value::Null,
             }
         };
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "target": self.target_label(),
             "novelty": num(Some(self.routing.novelty)),
             "e_base": num(self.e_base()),
             "e_skill": num(self.e_skill()),
             "reason": self.reason,
+        });
+        if let Some(r) = &self.request {
+            v["request"] = r.json();
+        }
+        v
+    }
+}
+
+/// What a message asks a skill for ([`cortiq_core::knowledge::RequestKinds`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestKind {
+    /// The kind, `None` when the message is of no known kind: it is far from
+    /// all of them, or nearest to one that asks for a change but not clearly.
+    pub kind: Option<String>,
+    /// Does the kind ask for a change?
+    pub grants: bool,
+    /// Unit error of every kind, the nearest first.
+    pub errors: Vec<(String, f32)>,
+}
+
+impl RequestKind {
+    /// `{kind, grants, nearest, errors}`.
+    pub fn json(&self) -> serde_json::Value {
+        let errors: serde_json::Map<String, serde_json::Value> =
+            self.errors.iter().map(|(k, e)| (k.clone(), serde_json::json!(e))).collect();
+        serde_json::json!({
+            "kind": self.kind,
+            "grants": self.grants,
+            "nearest": self.errors.first().map(|(k, _)| k),
+            "errors": errors,
         })
     }
+}
+
+/// The kind of a message from its φ (normalized here). `row` gives the error
+/// row of a kind's topology; a topology that cannot be read gives no answer.
+fn kind_of(
+    q: &cortiq_core::knowledge::RequestKinds,
+    row: impl Fn(&str, &SelectionDescriptor) -> Option<ErrorRow>,
+) -> Option<RequestKind> {
+    let mut errors = q
+        .kinds
+        .iter()
+        .map(|(k, d)| row(k, d).map(|r| (r.0, r.1 / r.4.max(1e-12), r.4)))
+        .collect::<Option<Vec<_>>>()?;
+    errors.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let (nearest, e, pp) = errors.first()?.clone();
+    let grants = |k: &str| q.grants.iter().any(|g| g == k);
+    let other = errors.iter().find(|x| !grants(&x.0)).map_or(f32::INFINITY, |x| x.1);
+    let change = errors.iter().skip(1).find(|x| grants(&x.0)).map_or(f32::INFINITY, |x| x.1);
+    // Written so that a NaN is no known kind.
+    let known = pp > 1e-12 && e <= q.limit.unwrap_or(f32::MAX) && (!grants(&nearest) || (e + q.margin < other && e + q.apart < change));
+    Some(RequestKind {
+        grants: known && grants(&nearest),
+        kind: known.then_some(nearest),
+        errors: errors.into_iter().map(|(k, e, _)| (k, e)).collect(),
+    })
+}
+
+/// What `user_text` asks skill `id` for: φ of the message alone, as the
+/// router computes it without a system text, against the topologies the skill
+/// carries. `None` when it carries none. The probe keeps the walk it has.
+pub fn request_kind(model: &CmfModel, backbone: &mut Pipeline, id: &str, user_text: &str) -> Option<RequestKind> {
+    let header = &model.header;
+    let phi = &header.router.as_ref()?.phi;
+    header.skills.iter().find(|s| s.id == id)?.requests.as_ref()?;
+    let (ids, span) = phi_span_ids(phi, &backbone.tokenizer.encode_plain(user_text));
+    let x = backbone.probe_phi_span_beside(&ids, phi.layer, span);
+    request_kind_of(model, id, &x)
+}
+
+/// [`request_kind`] of a φ computed already.
+pub fn request_kind_of(model: &CmfModel, id: &str, phi: &[f32]) -> Option<RequestKind> {
+    let header = &model.header;
+    let Some(read) = model.derived(|| Topologies::new(header)).filter(|t| t.seen == Topologies::see(header)) else {
+        return request_kind_in(header, id, phi);
+    };
+    let q = header.skills.iter().find(|s| s.id == id)?.requests.as_ref()?;
+    let (hidden, phi) = (header.arch.hidden_size, unit_copy(phi));
+    kind_of(q, |k, d| {
+        let (mean, basis) = read.decoded.get(&d.basis.as_ptr())?;
+        decoded_row(k, d, mean, basis, &phi, hidden)
+    })
+}
+
+/// [`request_kind_of`] on a header alone.
+pub fn request_kind_in(header: &CmfHeader, id: &str, phi: &[f32]) -> Option<RequestKind> {
+    let q = header.skills.iter().find(|s| s.id == id)?.requests.as_ref()?;
+    let (hidden, phi) = (header.arch.hidden_size, unit_copy(phi));
+    kind_of(q, |k, d| descriptor_row(k, d, &phi, hidden))
 }
 
 /// Knobs of [`route_request_with`].
@@ -667,6 +759,7 @@ pub fn enforce_prompt_contract(
             target: RouteTarget::Backbone,
             routing: decision.routing,
             reason,
+            request: None,
         },
         false,
     )
@@ -728,7 +821,7 @@ pub fn route_request_system(
     match &model.header.router {
         Some(p) if p.phi.system.is_some() && p.phi.pool != cortiq_core::knowledge::phi_pool::KEY_SPAN => {
             let t0 = std::time::Instant::now();
-            let s_ids = system.map(|s| backbone.tokenizer.encode_plain(s));
+            let s_ids = system.map(|s| phi_system_ids(&p.phi, s, |t| backbone.tokenizer.encode_plain(t)));
             let q_ids = backbone.tokenizer.encode_plain(user_text);
             let (ids, span) = phi_input_ids(&p.phi, s_ids.as_deref(), &q_ids);
             let t1 = t0.elapsed();
@@ -738,7 +831,11 @@ pub fn route_request_system(
             let head = if head > span.start { head } else { 0 };
             let phi = backbone.probe_phi_span_head(&ids, p.phi.layer, span, head);
             let t2 = t0.elapsed();
-            let d = route_policy_with(&model.header, &phi, opts);
+            let d = route_policy_of(model, &phi, opts);
+            let d = match s_ids {
+                Some(s) if !s.is_empty() => behind_system(model, backbone, p, d, &q_ids, opts),
+                _ => d,
+            };
             if std::env::var("CMF_ROUTE_PROFILE").as_deref() == Ok("1") {
                 eprintln!(
                     "route-profile: tokenize {:.1} ms, φ probe {:.1} ms ({} ids, {} from the kept head), decision {:.1} ms",
@@ -753,6 +850,45 @@ pub fn route_request_system(
         }
         _ => route_request_keyed(model, backbone, user_text, opts),
     }
+}
+
+/// The decision behind a system text once the file names the classes that
+/// stand for another part ([`RouterPolicy::system_roles`]). A skill keeps the
+/// request it was chosen for. A ready answer is the model speaking as itself:
+/// none under another part, else the one the question alone asks for.
+fn behind_system(
+    model: &std::sync::Arc<CmfModel>,
+    backbone: &mut Pipeline,
+    p: &RouterPolicy,
+    d: RouteDecision,
+    q_ids: &[u32],
+    opts: RouteOptions,
+) -> RouteDecision {
+    let ready = |d: &RouteDecision| {
+        d.skill().is_some_and(|id| {
+            let lookup = model.header.skills.iter().find(|s| s.id == id).and_then(|s| s.lookup.as_ref());
+            lookup.is_some_and(|l| l.keyless == Some(true))
+        })
+    };
+    if p.system_roles.is_empty() || (d.skill().is_some() && !ready(&d)) {
+        return d;
+    }
+    let backbone_runs = |d: RouteDecision, why: String| RouteDecision { target: RouteTarget::Backbone, reason: why, ..d };
+    if let Some(near) = d.routing.winner().filter(|w| p.system_roles.contains(&w.id)) {
+        let why = format!("the system text gives the model another part ('{}')", near.id);
+        return backbone_runs(d, why);
+    }
+    let (ids, span) = phi_span_ids(&p.phi, q_ids);
+    let phi = backbone.probe_phi_span_beside(&ids, p.phi.layer, span);
+    let alone = route_policy_of(model, &phi, opts);
+    if ready(&alone) {
+        return alone;
+    }
+    if ready(&d) {
+        let why = format!("the question alone asks for no ready answer: {}", alone.reason);
+        return backbone_runs(d, why);
+    }
+    d
 }
 
 /// [`route_request_with`] for every router policy: under `key_span` the φ
@@ -862,6 +998,7 @@ fn route_keyless(
         target: RouteTarget::Skill(k.record.clone()),
         routing: decide(&[chat, fact], None, 1.0),
         reason: format!("asks for a fact outside the records: E {e_fact:.4} + {:.4} < E_chat {e_chat:.4}", k.margin),
+        request: None,
     }
 }
 
@@ -886,7 +1023,7 @@ fn route_followup(
     let mut rows: Vec<ErrorRow> = base.iter().cloned().collect();
     rows.extend(skills.iter().cloned());
     let routing = decide(&rows, None, 1.0);
-    let backbone = |routing: Routing, reason: String| RouteDecision { target: RouteTarget::Backbone, routing, reason };
+    let backbone = |routing: Routing, reason: String| RouteDecision { target: RouteTarget::Backbone, routing, reason, request: None };
     let (Some(base), Some(best)) = (base, skills.iter().min_by(|a, b| a.1.total_cmp(&b.1))) else {
         return backbone(routing, "no follow-up topology for the records holding the key".into());
     };
@@ -896,7 +1033,7 @@ fn route_followup(
         return backbone(routing, reason);
     }
     let reason = format!("follow-up on '{}': E {e_skill:.4} + {margin:.4} < E_base {e_base:.4}", best.0);
-    RouteDecision { target: RouteTarget::Skill(best.0.clone()), routing, reason }
+    RouteDecision { target: RouteTarget::Skill(best.0.clone()), routing, reason, request: None }
 }
 
 /// [`route_request_with`] on an already encoded user text.
@@ -916,7 +1053,7 @@ pub fn route_request_ids(
         Some(policy) => {
             let (ids, span) = phi_span_ids(&policy.phi, q_ids);
             let phi = backbone.probe_phi_span(&ids, policy.phi.layer, span);
-            route_policy_with(&model.header, &phi, opts)
+            route_policy_of(model, &phi, opts)
         }
         None => route_legacy(model, backbone, q_ids),
     }
@@ -936,6 +1073,7 @@ fn route_legacy(model: &CmfModel, backbone: &mut Pipeline, ids: &[u32]) -> Route
             target: RouteTarget::Backbone,
             routing,
             reason: "no routable skill in this container".into(),
+            request: None,
         };
     };
     if routing.is_novel {
@@ -954,6 +1092,7 @@ fn route_legacy(model: &CmfModel, backbone: &mut Pipeline, ids: &[u32]) -> Route
             target: RouteTarget::Backbone,
             routing,
             reason,
+            request: None,
         };
     }
     let reason = format!(
@@ -964,6 +1103,7 @@ fn route_legacy(model: &CmfModel, backbone: &mut Pipeline, ids: &[u32]) -> Route
         target: RouteTarget::Skill(w.id),
         routing,
         reason,
+        request: None,
     }
 }
 
@@ -1038,11 +1178,34 @@ pub fn phi_span_ids(policy: &PhiSpec, q_ids: &[u32]) -> (Vec<u32>, std::ops::Ran
     (ids, start..end)
 }
 
+/// The ids of a system text as φ reads them. A text longer than
+/// `system.max_tokens` is cut, and an agent writes pages of its own before the
+/// functions it offers: the cut left none of them, and a tool-calling task was
+/// never chosen. Such a text is read from its list of functions on
+/// ([`functions_first`]); one that fits the window, or lists none, as it is.
+pub fn phi_system_ids(policy: &PhiSpec, system: &str, encode: impl Fn(&str) -> Vec<u32>) -> Vec<u32> {
+    let ids = encode(system);
+    match &policy.system {
+        Some(sp) if ids.len() > sp.max_tokens => functions_first(system).map_or(ids, |t| encode(&t)),
+        _ => ids,
+    }
+}
+
+/// The system text with its `<tools>` list, and the paragraph that introduces
+/// it, moved before the text written ahead of them; `None` without a list or
+/// with nothing ahead of it.
+fn functions_first(system: &str) -> Option<String> {
+    let list = system.find("\n<tools>\n").map(|i| i + 1)?;
+    let start = system[..list].rfind("\n\n").map(|i| i + 2)?;
+    let before = system[..start].trim();
+    (!before.is_empty()).then(|| format!("{}\n\n{before}", &system[start..]))
+}
+
 /// φ input of a request: the user message alone ([`phi_span_ids`]), or —
 /// when the policy has `phi.system` and the request a non-empty system text
 /// — `system.prefix_ids ++ head(s_ids, system.max_tokens) ++ system.join_ids
 /// ++ q_ids ++ suffix_ids`, pooled from the first id of s to the last id of q.
-/// `s_ids` / `q_ids` are encoded exactly as for [`phi_span_ids`].
+/// `s_ids` ([`phi_system_ids`]) and `q_ids` are encoded exactly as for [`phi_span_ids`].
 pub fn phi_input_ids(
     policy: &PhiSpec,
     s_ids: Option<&[u32]>,
@@ -1256,12 +1419,27 @@ pub fn fit_descriptor(
     if h == 0 || phis_raw.iter().any(|p| p.len() != h) {
         return None;
     }
-    let phis: Vec<Vec<f32>> = phis_raw.iter().map(|p| unit_copy(p)).collect();
-    let n_hold = holdout_count(n);
-    let (train, hold) = phis.split_at(n - n_hold);
-    let nt = train.len();
+    let (train, hold) = phis_raw.split_at(n - holdout_count(n));
+    fit_descriptor_parts(train, hold, phi_layer, rank)
+}
+
+/// [`fit_descriptor`] on parts the caller chose: the subspace from `train`
+/// alone, `hold` carried for the calibration (none when it is empty).
+pub fn fit_descriptor_parts(
+    train_raw: &[Vec<f32>],
+    hold_raw: &[Vec<f32>],
+    phi_layer: usize,
+    rank: usize,
+) -> Option<SelectionDescriptor> {
+    let nt = train_raw.len();
+    let h = train_raw.first()?.len();
+    if h == 0 || train_raw.iter().chain(hold_raw).any(|p| p.len() != h) {
+        return None;
+    }
+    let train: Vec<Vec<f32>> = train_raw.iter().map(|p| unit_copy(p)).collect();
+    let hold: Vec<Vec<f32>> = hold_raw.iter().map(|p| unit_copy(p)).collect();
     let mut mean = vec![0f32; h];
-    for p in train {
+    for p in &train {
         for (m, v) in mean.iter_mut().zip(p) {
             *m += v / nt as f32;
         }
@@ -1287,8 +1465,8 @@ pub fn fit_descriptor(
         rank,
         err_mean: Some(em),
         err_std: Some(es),
-        holdout: Some(encode_f16(&hold_flat)),
-        holdout_n: Some(hold.len()),
+        holdout: (!hold.is_empty()).then(|| encode_f16(&hold_flat)),
+        holdout_n: (!hold.is_empty()).then_some(hold.len()),
     })
 }
 
@@ -1339,11 +1517,21 @@ pub fn descriptor_row(
     if sel.metric != METRIC_MSE_UNIT {
         return None;
     }
-    let (mean, basis) = (decode_f16(&sel.mean)?, decode_f16(&sel.basis)?);
-    if mean.len() != hidden || basis.len() != sel.rank * hidden || phi_unit.len() != hidden {
+    decoded_row(id, sel, &decode_f16(&sel.mean)?, &decode_f16(&sel.basis)?, phi_unit, hidden)
+}
+
+fn decoded_row(
+    id: &str,
+    sel: &SelectionDescriptor,
+    mean: &[f32],
+    basis: &[f32],
+    phi_unit: &[f32],
+    hidden: usize,
+) -> Option<ErrorRow> {
+    if sel.metric != METRIC_MSE_UNIT || mean.len() != hidden || basis.len() != sel.rank * hidden || phi_unit.len() != hidden {
         return None;
     }
-    let e = recon_error(phi_unit, &mean, &basis, sel.rank);
+    let e = recon_error(phi_unit, mean, basis, sel.rank);
     let pp: f32 = phi_unit.iter().map(|v| v * v).sum();
     Some((id.to_string(), e, sel.err_mean, sel.err_std, pp))
 }
@@ -1357,12 +1545,80 @@ pub fn descriptor_row(
 /// the nearest ACTIVE skill — and sharpen the softmax over fewer classes
 /// (lower novelty than calibrated). Without a router: (None, []).
 pub fn policy_rows(header: &CmfHeader, phi: &[f32]) -> (Option<ErrorRow>, Vec<ErrorRow>) {
+    policy_rows_by(header, phi, |id, sel, phi, hidden| descriptor_row(id, sel, phi, hidden))
+}
+
+/// The topologies of an open file, decoded once, and its [`skills_hash`]:
+/// with many classes both cost more than the decision itself.
+pub struct Topologies {
+    /// The descriptors as they were read, in [`skills_hash`] order: where the
+    /// strings live and the numbers beside them. An edit of the header in
+    /// memory shows here.
+    seen: Vec<(*const u8, usize, *const u8, usize, Option<u32>, Option<u32>)>,
+    /// Mean and basis by the address of the basis string.
+    decoded: std::collections::HashMap<*const u8, (Vec<f32>, Vec<f32>)>,
+    hash: u64,
+}
+
+// The addresses are compared, never read.
+unsafe impl Send for Topologies {}
+unsafe impl Sync for Topologies {}
+
+impl Topologies {
+    fn descriptors(header: &CmfHeader) -> impl Iterator<Item = &SelectionDescriptor> {
+        let base = header.router.as_ref().map(|r| &r.base);
+        let kinds = header.skills.iter().filter_map(|s| s.requests.as_ref()).flat_map(|q| q.kinds.values());
+        base.into_iter().chain(calibration_classes(header).into_iter().filter_map(|s| s.selection.as_ref())).chain(kinds)
+    }
+
+    fn see(header: &CmfHeader) -> Vec<(*const u8, usize, *const u8, usize, Option<u32>, Option<u32>)> {
+        Self::descriptors(header)
+            .map(|d| (d.mean.as_ptr(), d.mean.len(), d.basis.as_ptr(), d.basis.len(), d.err_mean.map(f32::to_bits), d.err_std.map(f32::to_bits)))
+            .collect()
+    }
+
+    pub fn new(header: &CmfHeader) -> Self {
+        let decoded = Self::descriptors(header)
+            .filter_map(|d| Some((d.basis.as_ptr(), (decode_f16(&d.mean)?, decode_f16(&d.basis)?))))
+            .collect();
+        Self { seen: Self::see(header), decoded, hash: skills_hash(header) }
+    }
+
+    /// [`route_policy_with`], bit for bit, on the header these were read from
+    /// (an edited one is read again).
+    pub fn route(&self, header: &CmfHeader, phi: &[f32], opts: RouteOptions) -> RouteDecision {
+        if self.seen != Self::see(header) {
+            return route_policy_with(header, phi, opts);
+        }
+        let rows = policy_rows_by(header, phi, |id, sel, phi, hidden| {
+            let (mean, basis) = self.decoded.get(&sel.basis.as_ptr())?;
+            decoded_row(id, sel, mean, basis, phi, hidden)
+        });
+        decide_policy(header, rows, opts, self.hash)
+    }
+}
+
+/// [`route_policy_with`] of an open file: the same decision, bit for bit,
+/// over topologies decoded at the first one.
+pub fn route_policy_of(model: &CmfModel, phi: &[f32], opts: RouteOptions) -> RouteDecision {
+    let header = &model.header;
+    match model.derived(|| Topologies::new(header)) {
+        Some(t) => t.route(header, phi, opts),
+        None => route_policy_with(header, phi, opts),
+    }
+}
+
+fn policy_rows_by(
+    header: &CmfHeader,
+    phi: &[f32],
+    row: impl Fn(&str, &SelectionDescriptor, &[f32], usize) -> Option<ErrorRow>,
+) -> (Option<ErrorRow>, Vec<ErrorRow>) {
     let Some(r) = &header.router else {
         return (None, Vec::new());
     };
     let hidden = header.arch.hidden_size;
     let phi = unit_copy(phi);
-    let base = descriptor_row(BACKBONE_CLASS_ID, &r.base, &phi, hidden);
+    let base = row(BACKBONE_CLASS_ID, &r.base, &phi, hidden);
     let skills = calibration_classes(header)
         .into_iter()
         .filter_map(|s| {
@@ -1370,7 +1626,7 @@ pub fn policy_rows(header: &CmfHeader, phi: &[f32]) -> (Option<ErrorRow>, Vec<Er
             if sel.phi_layer != r.phi.layer {
                 return None;
             }
-            descriptor_row(&s.id, sel, &phi, hidden)
+            row(&s.id, sel, &phi, hidden)
         })
         .collect();
     (base, skills)
@@ -1424,6 +1680,7 @@ pub fn decide_backbone_gated_with(
         target: RouteTarget::Backbone,
         routing,
         reason,
+        request: None,
     };
     let Some(policy) = policy else {
         return backbone(
@@ -1509,6 +1766,7 @@ pub fn decide_backbone_gated_with(
         target: RouteTarget::Skill(winner.id),
         routing,
         reason,
+        request: None,
     }
 }
 
@@ -1521,7 +1779,15 @@ pub fn route_policy(header: &CmfHeader, phi: &[f32]) -> RouteDecision {
 /// [`route_policy`] with [`RouteOptions`]: rows over every calibration
 /// class, a win runs the skill only when it [`is_routable`] under `opts`.
 pub fn route_policy_with(header: &CmfHeader, phi: &[f32], opts: RouteOptions) -> RouteDecision {
-    let (base, skills) = policy_rows(header, phi);
+    decide_policy(header, policy_rows(header, phi), opts, skills_hash(header))
+}
+
+fn decide_policy(
+    header: &CmfHeader,
+    (base, skills): (Option<ErrorRow>, Vec<ErrorRow>),
+    opts: RouteOptions,
+    hash: u64,
+) -> RouteDecision {
     let routable = |id: &str| {
         header
             .skills
@@ -1529,14 +1795,37 @@ pub fn route_policy_with(header: &CmfHeader, phi: &[f32], opts: RouteOptions) ->
             .find(|s| s.id == id)
             .is_some_and(|s| is_routable(s, opts))
     };
-    decide_backbone_gated_with(
+    let (skills, beyond) = admitted(header, skills);
+    let mut d = decide_backbone_gated_with(
         base.as_ref(),
         &skills,
         &routable,
         header.routing.as_ref(),
         header.router.as_ref(),
-        skills_hash(header),
-    )
+        hash,
+    );
+    if let Some(b) = beyond {
+        d.reason = format!("{} ({b})", d.reason);
+    }
+    d
+}
+
+/// The rows of the classes this request may belong to: a skill with an
+/// admission limit ([`SkillRecord::admit`]) is out beyond it, and the decision
+/// is the one the file would make without that skill. The text names a class
+/// that was nearest and left out. A NaN error is beyond every limit.
+fn admitted(header: &CmfHeader, skills: Vec<ErrorRow>) -> (Vec<ErrorRow>, Option<String>) {
+    let limit = |id: &str| header.skills.iter().find(|s| s.id == id).and_then(|s| s.admit);
+    if !skills.iter().any(|r| limit(&r.0).is_some()) {
+        return (skills, None);
+    }
+    let unit = |r: &ErrorRow| r.1 / r.4.max(1e-12);
+    let near = skills.iter().min_by(|a, b| unit(a).total_cmp(&unit(b))).map(|r| r.0.clone());
+    let (out, rest): (Vec<_>, Vec<_>) = skills.into_iter().partition(|r| limit(&r.0).is_some_and(|l| !(unit(r) <= l)));
+    let beyond = out.iter().find(|r| Some(&r.0) == near.as_ref()).map(|r| {
+        format!("'{}' is nearer, E {:.4} over its admission limit {:.4}", r.0, unit(r), limit(&r.0).unwrap_or(f32::NAN))
+    });
+    (rest, beyond)
 }
 
 /// [`route_policy_with`] with only `candidates` among the skill rows: a
@@ -1547,7 +1836,8 @@ pub fn route_policy_candidates(
     opts: RouteOptions,
     candidates: &[String],
 ) -> RouteDecision {
-    let (base, mut skills) = policy_rows(header, phi);
+    let (base, skills) = policy_rows(header, phi);
+    let mut skills = admitted(header, skills).0;
     skills.retain(|r| candidates.iter().any(|c| *c == r.0));
     let routable = |id: &str| {
         header
@@ -1573,7 +1863,7 @@ pub fn route_policy_candidates(
     if let (Some(m), Some(eb), Some(es)) = (margin, d.e_base(), d.e_skill()) {
         if !(es + m < eb) {
             let reason = format!("record margin not beaten: E_skill {es:.4} + {m:.4} ≥ E_base {eb:.4}");
-            return RouteDecision { target: RouteTarget::Backbone, routing: d.routing, reason };
+            return RouteDecision { target: RouteTarget::Backbone, routing: d.routing, reason, request: None };
         }
     }
     d
@@ -1736,13 +2026,19 @@ pub fn calibrate_v2(
             _ => Vec::new(),
         }
     };
+    let decoded: Vec<(Vec<f32>, Vec<f32>)> = descs
+        .iter()
+        .map(|(_, d)| Some((decode_f16(&d.mean)?, decode_f16(&d.basis)?)))
+        .collect::<Option<_>>()
+        .ok_or("calibrate_v2: a descriptor is malformed (base64)")?;
     // samples: (true class, rows over every class)
     let mut samples: Vec<(usize, Vec<ErrorRow>)> = Vec::new();
     for (ci, (_, d)) in descs.iter().enumerate() {
         for phi in holdout(d) {
             let rows: Option<Vec<ErrorRow>> = descs
                 .iter()
-                .map(|(id, dd)| descriptor_row(id, dd, &phi, hidden))
+                .zip(&decoded)
+                .map(|((id, dd), (mean, basis))| decoded_row(id, dd, mean, basis, &phi, hidden))
                 .collect();
             let rows = rows.ok_or("calibrate_v2: a descriptor is malformed (dims / base64)")?;
             samples.push((ci, rows));
@@ -1801,7 +2097,8 @@ pub fn calibrate_v2(
     let (mut fa, mut hit) = (0usize, 0usize);
     let mut per: Vec<(usize, usize)> = vec![(0, 0); descs.len()];
     for (ci, rows) in &samples {
-        let d = decide_backbone_gated(Some(&rows[0]), &rows[1..], Some(&cal), Some(&pol), hash);
+        let skills = admitted(header, rows[1..].to_vec()).0;
+        let d = decide_backbone_gated(Some(&rows[0]), &skills, Some(&cal), Some(&pol), hash);
         if *ci == 0 {
             fa += usize::from(d.skill().is_some());
         } else {
@@ -2033,6 +2330,7 @@ mod tests {
             measured: None,
             followup: None,
             keyless: None,
+            system_roles: Vec::new(),
         }
     }
 
@@ -2267,6 +2565,69 @@ mod tests {
         assert!(no_candidate_reason(&h, RouteOptions { include_quarantine: true }).is_none());
     }
 
+    /// A skill with an admission limit is out of the decision beyond it, as if
+    /// the file did not have it; without a limit nothing changes.
+    #[test]
+    fn a_request_beyond_the_admission_limit_is_decided_without_the_skill() {
+        let mut h = header();
+        h.skills.push(skill("near", truth_policy().base, "active"));
+        h.skills.push(skill("far", truth_policy().base, "active"));
+        let rows = || vec![row("near", 0.04), row("far", 0.09)];
+        let same = |a: &[ErrorRow], b: &[ErrorRow]| a.iter().map(|r| (&r.0, r.1)).eq(b.iter().map(|r| (&r.0, r.1)));
+        let (kept, out) = admitted(&h, rows());
+        assert!(same(&kept, &rows()) && out.is_none());
+
+        h.skills[0].admit = Some(0.05);
+        let (kept, out) = admitted(&h, rows());
+        assert!(same(&kept, &rows()) && out.is_none(), "within the limit");
+        h.skills[0].admit = Some(0.03);
+        let (kept, out) = admitted(&h, rows());
+        assert!(same(&kept, &[row("far", 0.09)]));
+        assert!(out.is_some_and(|o| o.contains("'near'") && o.contains("admission limit")));
+        // A class that is not the nearest one leaves without a word; its error is over ‖φ‖².
+        h.skills[0].admit = None;
+        h.skills[1].admit = Some(0.08);
+        let (kept, out) = admitted(&h, rows());
+        assert!(same(&kept, &[row("near", 0.04)]) && out.is_none());
+        let long = ErrorRow::from(("far".into(), 0.09, None, None, 2.0));
+        assert_eq!(admitted(&h, vec![long]).0.len(), 1, "E = 0.045");
+        assert!(admitted(&h, vec![row("far", f32::NAN)]).0.is_empty(), "NaN is beyond every limit");
+    }
+
+    /// The kind is the nearest topology; one that asks for a change must also
+    /// be clearly nearer than every kind that asks for none.
+    #[test]
+    fn a_doubtful_request_is_of_no_known_kind() {
+        use cortiq_core::knowledge::RequestKinds;
+        let d = truth_policy().base;
+        let q = |margin: f32, limit: Option<f32>| RequestKinds {
+            kinds: ["add", "done", "read"].map(|k| (k.to_string(), d.clone())).into(),
+            grants: vec!["add".into(), "done".into()],
+            margin,
+            apart: 0.005,
+            limit,
+            measured: None,
+        };
+        let at = |q: &RequestKinds, add: f32, done: f32, read: f32| {
+            kind_of(q, |k, _| Some(row(k, match k { "add" => add, "done" => done, _ => read }))).unwrap()
+        };
+        let k = |r: &RequestKind| (r.kind.clone(), r.grants);
+        assert_eq!(k(&at(&q(0.02, None), 0.10, 0.20, 0.30)), (Some("add".into()), true));
+        assert_eq!(k(&at(&q(0.02, None), 0.10, 0.11, 0.30)), (Some("add".into()), true));
+        assert_eq!(k(&at(&q(0.02, None), 0.10, 0.101, 0.30)), (None, false), "which of the two changes is not clear");
+        assert_eq!(k(&at(&q(0.02, None), 0.10, 0.20, 0.11)), (None, false), "read is too near");
+        assert_eq!(k(&at(&q(0.0, None), 0.10, 0.20, 0.10)), (None, false), "a draw gives no right");
+        assert_eq!(k(&at(&q(0.02, None), 0.11, 0.20, 0.10)), (Some("read".into()), false), "read needs no lead");
+        assert_eq!(k(&at(&q(0.02, Some(0.05)), 0.10, 0.20, 0.30)), (None, false), "far from all");
+        let nan = at(&q(0.02, None), f32::NAN, f32::NAN, f32::NAN);
+        assert_eq!(k(&nan), (None, false));
+        let r = at(&q(0.02, None), 0.10, 0.20, 0.11);
+        assert_eq!(r.errors.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["add", "read", "done"]);
+        assert_eq!(r.json()["nearest"], "add");
+        assert!(r.json()["kind"].is_null() && r.json()["grants"] == false);
+        assert!(kind_of(&q(0.0, None), |_, _| None).is_none(), "unreadable topologies give no answer");
+    }
+
     #[test]
     fn prompt_contract_is_enforced_in_one_place() {
         let mut h = header();
@@ -2368,6 +2729,24 @@ mod tests {
         let mut h5 = h.clone();
         h5.router.as_mut().unwrap().base.rank = 0;
         assert_ne!(skills_hash(&h5), h0);
+    }
+
+    /// A text longer than the window is read from its functions on; one that
+    /// fits, and one that lists none, stays as it is.
+    #[test]
+    fn phi_system_reads_the_functions_of_a_long_system_text() {
+        let mut p = policy(descriptor(&[vec![1.0; HID]], &[], 0)).phi;
+        p.system = Some(cortiq_core::knowledge::PhiSystem { prefix_ids: vec![1], join_ids: vec![2], max_tokens: 80 });
+        let read = |s: &str| {
+            let ids = phi_system_ids(&p, s, |t| t.bytes().map(u32::from).collect());
+            String::from_utf8(ids.iter().map(|&b| b as u8).collect()).unwrap()
+        };
+        let list = "Call these.\nOr answer.\n<tools>\n{\"name\": \"read_file\"}\n</tools>";
+        let own = "You are an agent.\n\n# Rules\nWork with care.";
+        assert_eq!(read(&format!("{own}\n\n{list}")), format!("{list}\n\n{own}"));
+        for whole in [list.repeat(3), own.repeat(3), format!("Hi.\n\n{list}")] {
+            assert_eq!(read(&whole), whole);
+        }
     }
 
     #[test]

@@ -484,6 +484,8 @@ pub fn append_to_cmf(
         gate: None,
         prompt_contract: None,
         origin: None,
+        admit: None,
+        requests: None,
         experts: None,
         lookup: None,
         base_arch: Some(model.header.arch.arch_name.clone()),
@@ -2018,13 +2020,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// hash64 of every record's tokens (rendered prompt + answer + padding).
+/// SHA-256 (its first 8 bytes) of every record's tokens (rendered prompt + answer + padding).
+/// Not `hash64`: that one is blind to the order of its 8-byte words, and two different records
+/// made of the same runs of four tokens would pass for one.
 pub fn record_hashes(sft: &SftShard) -> Vec<u64> {
+    use sha2::{Digest, Sha256};
     (0..sft.records)
         .map(|r| {
             let (tok, _) = sft.record(r);
             let bytes: Vec<u8> = tok.iter().flat_map(|x| x.to_le_bytes()).collect();
-            cortiq_core::hash64(&bytes)
+            u64::from_le_bytes(Sha256::digest(&bytes)[..8].try_into().expect("8 bytes"))
         })
         .collect()
 }
@@ -2226,7 +2231,7 @@ fn probe_class(
     let q: Vec<Vec<u32>> = sample.iter().map(|&i| user_text_ids(tok, &all[i].2)).collect();
     let s: Vec<Option<Vec<u32>>> = sample
         .iter()
-        .map(|&i| all[i].1.as_deref().map(|t| user_text_ids(tok, t)))
+        .map(|&i| all[i].1.as_deref().map(|t| cortiq_engine::router::phi_system_ids(spec, t, |x| user_text_ids(tok, x))))
         .collect();
     let framed: Vec<_> = q
         .iter()
@@ -2516,7 +2521,7 @@ pub fn runtime_route_check(
                 c.q_ids.len(),
                 c.text
             );
-            let s = c.system.map(|s| pipe.tokenizer.encode(s));
+            let s = c.system.map(|s| cortiq_engine::router::phi_system_ids(&policy.phi, s, |t| pipe.tokenizer.encode(t)));
             anyhow::ensure!(
                 s.as_deref() == c.s_ids,
                 "runtime check: the system text of holdout prompt #{k} encodes differently in the \
@@ -3293,6 +3298,7 @@ pub fn bake_v2(
         measured: None,
         followup: None,
         keyless: None,
+        system_roles: Vec::new(),
     };
     let mut hdr = base.header.clone();
     hdr.skills.push(record.clone());

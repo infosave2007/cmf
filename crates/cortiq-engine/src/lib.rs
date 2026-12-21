@@ -6,6 +6,7 @@ pub mod cpuprof;
 pub mod audiovae;
 pub mod blr;
 pub mod bounded;
+pub mod call_guard;
 pub mod d1;
 pub mod d1_parse;
 pub mod dflash;

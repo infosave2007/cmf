@@ -225,37 +225,78 @@ impl CmfModel {
     /// [`PendingAppend::commit`].
     pub fn prepare_append_skill(
         path: impl AsRef<Path>,
-        mut record: SkillRecord,
+        record: SkillRecord,
         tensors: &[TensorSpec],
         router: Option<RouterPolicy>,
         routing: Option<RoutingCalibration>,
         lineage_event: Option<LineageEvent>,
     ) -> Result<PendingAppend, CmfError> {
+        let edit = |h: &mut CmfHeader| {
+            if let Some(r) = router {
+                h.router = Some(r);
+            }
+            if let Some(c) = routing {
+                h.routing = Some(c);
+            }
+        };
+        Self::prepare_append_skills(path, vec![(record, tensors)], edit, lineage_event)
+    }
+
+    /// [`Self::append_skill`] for several records in ONE tail append: one new
+    /// header and directory behind all the payloads, one lineage event, and
+    /// either every record is in the file or none. The rules are the same
+    /// for each record. `edit` sees the header with the records in it (the
+    /// router and its calibration, the status of the skills beside them).
+    pub fn append_skills(
+        path: impl AsRef<Path>,
+        records: Vec<(SkillRecord, &[TensorSpec])>,
+        edit: impl FnOnce(&mut CmfHeader),
+        lineage_event: Option<LineageEvent>,
+    ) -> Result<AppendReport, CmfError> {
+        Self::prepare_append_skills(path, records, edit, lineage_event)?.commit()
+    }
+
+    /// Phase 1 of [`Self::append_skills`].
+    pub fn prepare_append_skills(
+        path: impl AsRef<Path>,
+        records: Vec<(SkillRecord, &[TensorSpec])>,
+        edit: impl FnOnce(&mut CmfHeader),
+        lineage_event: Option<LineageEvent>,
+    ) -> Result<PendingAppend, CmfError> {
         let path = path.as_ref();
         let (mut file, model, file_len) = open_for_append(path)?;
         let env = model.envelope;
-        let id = record.id.clone();
-
-        if id.is_empty() {
-            return Err(CmfError::Parse("append: the skill record has no id".into()));
+        if records.is_empty() {
+            return Err(CmfError::Parse("append: no skill record given".into()));
         }
-        if record.base_dir_hash.is_some() {
-            return Err(CmfError::Parse(format!(
-                "append: skill '{id}' carries base_dir_hash — that makes a standalone skill \
-                 file, not a record inside a model"
-            )));
+        for (i, (record, _)) in records.iter().enumerate() {
+            let id = &record.id;
+            if id.is_empty() {
+                return Err(CmfError::Parse("append: the skill record has no id".into()));
+            }
+            if record.base_dir_hash.is_some() {
+                return Err(CmfError::Parse(format!(
+                    "append: skill '{id}' carries base_dir_hash — that makes a standalone skill \
+                     file, not a record inside a model"
+                )));
+            }
+            if model.header.skills.iter().any(|s| s.id == *id) {
+                return Err(CmfError::Parse(format!(
+                    "append: skill '{id}' already exists — re-bake under a new id or retire it"
+                )));
+            }
+            if records[..i].iter().any(|(r, _)| r.id == *id) {
+                return Err(CmfError::Parse(format!("append: skill '{id}' is given twice")));
+            }
+            let prefix = format!("skill.{id}.");
+            if model.tensors.iter().any(|t| t.name.starts_with(&prefix)) {
+                return Err(CmfError::Parse(format!(
+                    "append: the directory already holds '{prefix}*' tensors"
+                )));
+            }
         }
-        if model.header.skills.iter().any(|s| s.id == id) {
-            return Err(CmfError::Parse(format!(
-                "append: skill '{id}' already exists — re-bake under a new id or retire it"
-            )));
-        }
-        let prefix = format!("skill.{id}.");
-        if model.tensors.iter().any(|t| t.name.starts_with(&prefix)) {
-            return Err(CmfError::Parse(format!(
-                "append: the directory already holds '{prefix}*' tensors"
-            )));
-        }
+        let tensors: Vec<(&TensorSpec, &str)> =
+            records.iter().flat_map(|(r, ts)| ts.iter().map(|t| (t, r.id.as_str()))).collect();
         if !tensors.is_empty() && (env.data.0 % DATA_ALIGNMENT != 0 || env.data.0 > file_len) {
             return Err(CmfError::Parse(format!(
                 "append: data section offset {} cannot anchor tail payloads",
@@ -268,7 +309,8 @@ impl CmfModel {
         let mut cursor = file_len.saturating_sub(data_off).max(env.data.1);
         let mut entries = model.tensors.clone();
         let mut new_entries = Vec::with_capacity(tensors.len());
-        for t in tensors {
+        for &(t, id) in &tensors {
+            let prefix = format!("skill.{id}.");
             if !t.name.starts_with(&prefix) || t.name.len() == prefix.len() {
                 return Err(CmfError::Parse(format!(
                     "append: tensor '{}' is outside the skill's namespace '{prefix}'",
@@ -324,30 +366,42 @@ impl CmfModel {
         };
         entries.extend(new_entries.iter().cloned());
 
-        // New header.
+        // New header. Each record owns one segment: its payloads are written
+        // together, in the order given.
         let mut header = model.header.clone();
-        if record.state_effect.is_none() {
-            match record.kind.as_deref() {
-                Some(skill_kind::FFN_REPLACE) => {
-                    record.state_effect =
-                        Some(ffn_replace_state_effect(&header.arch, &record.layers));
-                }
-                Some(skill_kind::PROJ_REPLACE) => {
-                    record.state_effect = Some(crate::knowledge::proj_replace_state_effect(&record.layers));
-                }
-                Some(skill_kind::EXPERT_APPEND) => {
-                    record.state_effect = Some(expert_append_state_effect(&record.layers));
-                }
-                _ => {}
+        let mut segments = Vec::new();
+        let mut ids = Vec::with_capacity(records.len());
+        let mut at = 0usize;
+        for (mut record, ts) in records.iter().map(|(r, ts)| (r.clone(), *ts)) {
+            if let Some(first) = new_entries[at..at + ts.len()].first() {
+                let last = &new_entries[at + ts.len() - 1];
+                segments.push(Segment {
+                    kind: "skill".into(),
+                    id: record.id.clone(),
+                    data_start: first.off,
+                    data_end: last.off + last.nbytes,
+                });
             }
+            at += ts.len();
+            if record.state_effect.is_none() {
+                match record.kind.as_deref() {
+                    Some(skill_kind::FFN_REPLACE) => {
+                        record.state_effect =
+                            Some(ffn_replace_state_effect(&header.arch, &record.layers));
+                    }
+                    Some(skill_kind::PROJ_REPLACE) => {
+                        record.state_effect = Some(crate::knowledge::proj_replace_state_effect(&record.layers));
+                    }
+                    Some(skill_kind::EXPERT_APPEND) => {
+                        record.state_effect = Some(expert_append_state_effect(&record.layers));
+                    }
+                    _ => {}
+                }
+            }
+            ids.push(record.id.clone());
+            header.skills.push(record);
         }
-        header.skills.push(record);
-        if let Some(r) = router {
-            header.router = Some(r);
-        }
-        if let Some(c) = routing {
-            header.routing = Some(c);
-        }
+        edit(&mut header);
         if header.segments.is_empty() {
             let (kind, sid) = match &header.genome {
                 Some(g) => ("genome", g.id.clone()),
@@ -360,17 +414,10 @@ impl CmfModel {
                 data_end: data_len_before,
             });
         }
-        let segment = new_entries.first().map(|first| Segment {
-            kind: "skill".into(),
-            id: id.clone(),
-            data_start: first.off,
-            data_end: data_len_after,
-        });
-        if let Some(s) = &segment {
-            header.segments.push(s.clone());
-        }
+        header.segments.extend(segments.iter().cloned());
+        let segment = segments.first().map(|first| Segment { data_end: data_len_after, ..first.clone() });
         let detail = serde_json::json!({
-            "skill": id,
+            "skill": if ids.len() == 1 { serde_json::json!(ids[0]) } else { serde_json::json!(ids) },
             "tensors": new_entries.len(),
             "data": segment.as_ref().map(|s| [s.data_start, s.data_end]),
         });
@@ -406,7 +453,7 @@ impl CmfModel {
         validate_expert_append_values(&header, &entries, |e| {
             let i = entries.iter().position(|x| std::ptr::eq(x, e))?;
             match i.checked_sub(n_old) {
-                Some(j) => crate::knowledge::f32_le_head(&tensors[j].data),
+                Some(j) => crate::knowledge::f32_le_head(&tensors[j].0.data),
                 None => crate::knowledge::f32_le_head(model.entry_bytes(e)),
             }
         })?;
@@ -415,7 +462,7 @@ impl CmfModel {
         crate::knowledge::validate_lookup_values(&header, &entries, true, |e| {
             let i = entries.iter().position(|x| std::ptr::eq(x, e))?;
             Some(std::borrow::Cow::Borrowed(match i.checked_sub(n_old) {
-                Some(j) => tensors[j].data.as_slice(),
+                Some(j) => tensors[j].0.data.as_slice(),
                 None => model.entry_bytes(e),
             }))
         })?;
@@ -435,7 +482,7 @@ impl CmfModel {
         let (header_off, dir_off, end) = {
             let mut w = BufWriter::new(&mut file);
             let mut pos = file_len;
-            for (spec, entry) in tensors.iter().zip(&new_entries) {
+            for ((spec, _), entry) in tensors.iter().zip(&new_entries) {
                 let target = data_off + entry.off;
                 w.write_all(&zeros((target - pos) as usize))?;
                 w.write_all(&spec.data)?;

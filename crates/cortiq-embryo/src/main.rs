@@ -135,6 +135,11 @@ enum Sub {
         /// ends with <|im_end|><|endoftext|>, the prompt gets what is left)
         #[arg(long)]
         open_truncated: bool,
+        /// messages format: keep a record whose system turn does not fit the
+        /// window, cut from the front (default: dropped and counted, since
+        /// the functions a client offers are listed there)
+        #[arg(long)]
+        cut_long_system: bool,
     },
     /// Prepare a fresh raw-LM replay shard from bounded native token prefixes.
     RawReplay {
@@ -823,6 +828,11 @@ enum Sub {
         /// Fifths of every batch that are raw-LM replay windows.
         #[arg(long, default_value_t = 1)]
         replay_fifths: usize,
+        /// Targets of one raw-LM window: its last so many tokens (default:
+        /// all of --seq). The loss is the mean over the targets of a batch, so
+        /// a long window needs this to let short answers be heard.
+        #[arg(long)]
+        replay_targets: Option<usize>,
         /// Chained stages: the "before" numbers are the last stage's "after";
         /// do not spend GPU time on them (printed as 0).
         #[arg(long)]
@@ -2114,6 +2124,7 @@ fn main() {
             format,
             group_field,
             open_truncated,
+            cut_long_system,
         } => {
             assert!(
                 !open_truncated || format == "messages",
@@ -2140,6 +2151,7 @@ fn main() {
                     &manifest_out,
                     group_field.as_deref(),
                     open_truncated,
+                    cut_long_system,
                 )
                 .expect("prepare response-only SFT corpus from messages JSONL"),
                 other => {
@@ -2578,6 +2590,7 @@ fn main() {
             dropless,
             fresh_moments,
             replay_fifths,
+            replay_targets,
             skip_eval_before,
             accum,
             cosine_min_ratio,
@@ -2722,14 +2735,10 @@ fn main() {
             };
             let frozen_base: Vec<f32> = if frozen.is_empty() { Vec::new() } else { ck.params.clone() };
             let restore_frozen = |gpu: &EmbryoGpu| {
-                if frozen.is_empty() {
-                    return;
-                }
-                let mut p = gpu.p.to_vec();
+                // Only these ranges travel: the whole arena there and back cost more than the step itself.
                 for &(o, n) in &frozen {
-                    p[o..o + n].copy_from_slice(&frozen_base[o..o + n]);
+                    gpu.p.write_at(o, &frozen_base[o..o + n]);
                 }
-                gpu.p.write_from(&p);
             };
             // --fcd: the factors, W0 (the checkpoint, never moved) and the
             // arena image the GPU runs (W0 with every target's W_t)
@@ -2814,7 +2823,7 @@ fn main() {
             eprintln!(
                 "native Vulkan SFT adapter active; response_nll_before={response_before:.6} batches={sft_val_batches} raw_lm_before={raw_before:.6} batches={raw_batches} replay={}% accum={accum} cosine_min={cosine_min_ratio}", replay_fifths * 20
             );
-            let mut sampler = SftSampler::with_replay_fifths(batch, seq, seed, replay_fifths);
+            let mut sampler = SftSampler::with_replay_fifths(batch, seq, seed, replay_fifths).replay_targets(replay_targets.unwrap_or(seq));
             sampler.skip_batches(sampler_skip);
             eprintln!(
                 "sft_sampler seed={seed} skipped_batches={sampler_skip} continuation=explicit"
