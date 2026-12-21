@@ -351,11 +351,15 @@ fn route_profile() -> bool {
 /// backbone slots) and the φ probe's prefix the lane may start from.
 type Routed = (Option<RouteDecision>, Option<Arc<crate::PipelinePool>>, Option<cortiq_engine::ProbePrefix>);
 
+/// What the lookup pre-pass decided before the prompt was rendered, with
+/// the φ probe's prefix for the lane.
+pub(crate) type PreDecision = (RouteDecision, Option<cortiq_engine::ProbePrefix>);
+
 async fn route_request(
     state: &Arc<AppState>,
     route_text: Option<(String, PromptFrame)>,
     route_system: Option<String>,
-    pre: Option<RouteDecision>,
+    pre: Option<PreDecision>,
 ) -> Result<Routed, Response> {
     let Some(router) = state.routing.clone() else {
         return Ok((None, None, None));
@@ -364,10 +368,10 @@ async fn route_request(
     let outcome = match (pre, route_text) {
         // Decided by the lookup pre-pass (before the prompt was rendered):
         // only the lane is looked up here.
-        (Some(d), _) => {
+        (Some((d, prefix)), _) => {
             tokio::task::spawn_blocking(move || {
                 let lane = router.lane(&d.target);
-                (d, lane, None)
+                (d, lane, prefix)
             })
             .await
         }
@@ -443,7 +447,8 @@ pub(crate) fn route_json(
 /// carries a `lookup` record, the decision is made HERE — before the
 /// prompt is rendered — so that a hit can answer from the table (`answer`)
 /// or prepend the card to the last user message (`context`). The
-/// decision (φ) is made on `route_text` — the last user message; the key
+/// decision (φ) is made on `route_text` — the last user message — and, for
+/// a router that reads it, on the system turn (`route_system`); the key
 /// is searched in it first and then in `earlier` — the previous user
 /// turns, most recent first (the chat endpoint passes up to
 /// `lookup::MEMORY_TURNS - 1`; `/v1/completions` none): a chat that named
@@ -454,8 +459,9 @@ pub(crate) fn route_json(
 async fn lookup_prepass(
     state: &Arc<AppState>,
     route_text: Option<&(String, PromptFrame)>,
+    route_system: Option<&str>,
     earlier: &[String],
-) -> Result<Option<(RouteDecision, LookupOutcome)>, Response> {
+) -> Result<Option<(PreDecision, LookupOutcome)>, Response> {
     let (Some(router), Some((text, frame))) = (state.routing.clone(), route_text) else {
         return Ok(None);
     };
@@ -463,21 +469,22 @@ async fn lookup_prepass(
         return Ok(None);
     }
     let (text, frame) = (text.clone(), *frame);
+    let system = route_system.map(str::to_string);
     let earlier: Vec<String> = earlier.to_vec();
     match tokio::task::spawn_blocking(move || {
         let turns: Vec<&str> = std::iter::once(text.as_str())
             .chain(earlier.iter().map(String::as_str))
             .collect();
-        router.decide_lookup_turns(&turns, frame)
+        router.decide_lookup_turns_system(system.as_deref(), &turns, frame)
     })
     .await
     {
-        Ok(Ok((d, o))) => {
+        Ok(Ok((d, o, prefix))) => {
             tracing::info!("{}", d.describe());
             if let Some(line) = o.describe() {
                 tracing::info!("{line}");
             }
-            Ok(Some((d, o)))
+            Ok(Some(((d, prefix), o)))
         }
         Ok(Err(e)) => {
             tracing::error!("lookup: {e}");
@@ -666,10 +673,12 @@ pub(crate) async fn run_generation(
     max_tokens: usize,
     mask: Option<TaskMask>,
     sampler_config: SamplerConfig,
+    // The functions the request offers: an Embryo reply calls only these.
+    tools: Option<Vec<serde_json::Value>>,
     on_token: Option<cortiq_engine::TokenCallback>,
     route_text: Option<(String, PromptFrame)>,
     route_system: Option<String>,
-    pre_decision: Option<RouteDecision>,
+    pre_decision: Option<PreDecision>,
     ticket: Option<Ticket>,
 ) -> Result<(GenerateResult, f64, Option<RouteDecision>, streaming::Timings), Response> {
     let started = std::time::Instant::now();
@@ -741,6 +750,9 @@ pub(crate) async fn run_generation(
         // A pooled pipeline must not inherit sampling state or RNG position
         // from the request that previously occupied this slot.
         p.set_sampler_config(sampler_config);
+        if let Some(tools) = &tools {
+            p.set_call_guard(tools);
+        }
         let read_from = std::time::Instant::now();
         // A path that does not count its prompt rows reads them all.
         p.last_prefill_tokens = usize::MAX;
@@ -1455,7 +1467,7 @@ pub(crate) struct PreparedChat {
     pub(crate) sampler_config: SamplerConfig,
     pub(crate) route_text: Option<(String, PromptFrame)>,
     pub(crate) route_system: Option<String>,
-    pub(crate) pre_decision: Option<RouteDecision>,
+    pub(crate) pre_decision: Option<PreDecision>,
     pub(crate) lookup_outcome: Option<LookupOutcome>,
     pub(crate) lookup_mode: LookupMode,
     pub(crate) minimax_m3: bool,
@@ -1613,12 +1625,12 @@ pub(crate) async fn prepare_chat(
     // (`context`); no key, `off`, or another target — the request goes on
     // as decided and nothing else changes.
     let lookup_mode = lookup_mode_of(state);
-    let mut pre_decision: Option<RouteDecision> = None;
+    let mut pre_decision: Option<PreDecision> = None;
     let mut lookup_outcome: Option<LookupOutcome> = None;
-    match lookup_prepass(state, route_text.as_ref(), user_turns.get(1..).unwrap_or(&[])).await {
+    match lookup_prepass(state, route_text.as_ref(), route_system.as_deref(), user_turns.get(1..).unwrap_or(&[])).await {
         Err(resp) => bail_prep!(resp),
         Ok(None) => {}
-        Ok(Some((d, outcome))) => {
+        Ok(Some(((d, prefix), outcome))) => {
             match &outcome {
                 LookupOutcome::Answer(a) => {
                     let prompt_tokens = route_text
@@ -1636,7 +1648,7 @@ pub(crate) async fn prepare_chat(
                 LookupOutcome::Context(a) => prepend_card_to_last_user(&mut req.messages, &a.card),
                 _ => {}
             }
-            pre_decision = Some(d);
+            pre_decision = Some((d, prefix));
             lookup_outcome = Some(outcome);
         }
     }
@@ -2087,6 +2099,14 @@ pub(crate) async fn prepare_chat(
                         serde_json::json!({"role": "system", "content": directive}),
                     );
                 }
+            }
+            if let Some(router) = state.routing.as_ref().filter(|r| r.has_lookups()) {
+                let turns: Vec<(&str, &str)> = msgs
+                    .iter()
+                    .map(|m| (m["role"].as_str().unwrap_or(""), m["content"].as_str().unwrap_or("")))
+                    .collect();
+                let mut keep = router.network_turns(&turns).into_iter();
+                msgs.retain(|_| keep.next().unwrap_or(true));
             }
             if let Some(n) = cortiq_engine::sampler::file_history_turns(state.runtime.model().header.provenance.as_ref()) {
                 let start = cortiq_engine::sampler::last_turns_start(
@@ -2568,6 +2588,7 @@ async fn chat_completions(
                 max_tokens,
                 request_mask,
                 sampler_config,
+                tools_owned.clone(),
                 Some(callback),
                 route_text,
                 route_system,
@@ -2758,7 +2779,7 @@ async fn chat_completions(
             dsv41_thinking,
             think_opened,
             think_prefilled,
-            tools_owned,
+            tools_owned: tools_owned.clone(),
             tool_names,
             tools_active,
             thinking: prep_thinking,
@@ -2776,6 +2797,7 @@ async fn chat_completions(
             max_tokens,
             request_mask,
             sampler_config,
+            tools_owned.clone(),
             None,
             route_text,
             route_system,
@@ -3376,12 +3398,12 @@ async fn completions(
     // table, or the user turn is re-rendered with the card prepended.
     let lookup_mode = lookup_mode_of(&state);
     let mut prompt = req.prompt.clone();
-    let mut pre_decision: Option<RouteDecision> = None;
+    let mut pre_decision: Option<PreDecision> = None;
     let mut lookup_outcome: Option<LookupOutcome> = None;
-    match lookup_prepass(&state, route_text.as_ref(), &[]).await {
+    match lookup_prepass(&state, route_text.as_ref(), route_system.as_deref(), &[]).await {
         Err(resp) => return resp,
         Ok(None) => {}
-        Ok(Some((d, outcome))) => {
+        Ok(Some(((d, prefix), outcome))) => {
             match &outcome {
                 LookupOutcome::Answer(a) => {
                     let prompt_tokens = state
@@ -3420,7 +3442,7 @@ async fn completions(
                 }
                 _ => {}
             }
-            pre_decision = Some(d);
+            pre_decision = Some((d, prefix));
             lookup_outcome = Some(outcome);
         }
     }
@@ -3442,6 +3464,7 @@ async fn completions(
         max_new,
         request_mask.clone(),
         sampler_config.clone(),
+        None,
         None,
         route_text,
         route_system,
@@ -3482,6 +3505,7 @@ async fn completions(
                 max_new,
                 request_mask.clone(),
                 sampler_config.clone(),
+                None,
                 None,
                 None,
                 None,

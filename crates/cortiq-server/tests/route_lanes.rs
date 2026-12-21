@@ -399,3 +399,54 @@ async fn completions_route_a_system_turn_only_under_phi_system() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `--request-kinds`: the response of a request routed to a skill says what it
+/// asks for, on every chat surface; without the option, and for the backbone,
+/// the response is as before and so is the answer.
+#[tokio::test]
+async fn the_response_reports_what_the_request_asks_for_only_when_told_to() {
+    let (dir, plain) = setup("kinds");
+    let spec = knowledge_synth::phi_spec();
+    let (ask, other) = knowledge_synth::phi_sets(&dir.join("f0.cmf"), &spec);
+    drop(plain);
+    let kinds = cortiq_core::knowledge::RequestKinds {
+        kinds: [("add", &ask), ("read", &other)]
+            .map(|(k, rows)| (k.to_string(), knowledge_synth::descriptor(rows, spec.layer)))
+            .into(),
+        grants: vec!["add".into()],
+        margin: 0.0,
+        apart: 0.0,
+        limit: None,
+        measured: None,
+    };
+    CmfModel::update_header_append(dir.join("f1.cmf"), |h| h.skills[0].requests = Some(kinds)).unwrap();
+    let model = Arc::new(CmfModel::open(dir.join("f1.cmf")).unwrap());
+    let app = |on: bool| {
+        let p = Pipeline::from_model(&model, SamplerConfig::default()).unwrap();
+        let router = skill_router(&model).with_request_kinds(on);
+        assert_eq!(router.request_kind_skills(), [SKILL_ID]);
+        build_router(Arc::new(AppState {
+            runtime: CortiqRuntime::new(model.clone()),
+            tokenizer: p.tokenizer.clone(),
+            slots: PipelinePool::new(vec![p]),
+            remote: None,
+            routing: Some(Arc::new(router)),
+            info: Default::default(),
+            monitor: Default::default(),
+            settings: Default::default(),
+        }))
+    };
+    let (off, on) = (app(false), app(true));
+    let ask = |t: &str| serde_json::json!([{"role": "user", "content": t}]);
+    for t in SKILL_TEXTS {
+        let (a, b) = (chat(&off, ask(t)).await, chat(&on, ask(t)).await);
+        assert!(a["x_cortiq_route"].get("request").is_none(), "{a}");
+        let r = &b["x_cortiq_route"]["request"];
+        assert_eq!((&r["kind"], &r["grants"]), (&"add".into(), &true.into()), "{b}");
+        assert_eq!(a["choices"], b["choices"], "the answer does not change");
+    }
+    let v = chat(&on, ask(GENERAL_TEXTS[0])).await;
+    assert_eq!(v["x_cortiq_route"]["target"], "backbone");
+    assert!(v["x_cortiq_route"].get("request").is_none(), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

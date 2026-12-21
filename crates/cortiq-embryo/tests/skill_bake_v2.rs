@@ -302,6 +302,7 @@ fn fixture(tag: &str) -> Option<Fixture> {
         &dir.join("manifest.json"),
         None,
         false,
+        false,
     )
     .expect("prepare SFT shards");
     // raw-LM shards (train / dev disjoint halves of a text)
@@ -1787,4 +1788,16 @@ fn phase_b_grad_norm_covers_every_ffn_range() {
     eprintln!("phase-B grad norm {gn:.6e} vs host {want:.6e} (rel {rel:.2e}, {groups} partials)");
     assert!(rel < 1e-4, "grad norm misses ranges: {gn} vs {want}");
     assert_eq!(gpu.params_host(), p0, "lr 0 leaves the arena unchanged");
+}
+
+/// Two records made of the same runs of four tokens in another order are two records: the check of the held-out
+/// shards took them for one and refused the bake.
+#[test]
+fn records_of_the_same_runs_in_another_order_differ() {
+    use cortiq_embryo::sft::SftShard;
+    let shard = |tok: [u16; 9]| SftShard::new(8, 1, tok.to_vec(), vec![1; 8]);
+    let (a, b) = (shard([1, 2, 3, 4, 5, 6, 7, 8, 0]), shard([5, 6, 7, 8, 1, 2, 3, 4, 0]));
+    assert_ne!(cortiq_embryo::skill::record_hashes(&a), cortiq_embryo::skill::record_hashes(&b));
+    cortiq_embryo::skill::check_held_out(&a, &b, Some(&b), None).expect("nothing in common");
+    assert!(cortiq_embryo::skill::check_held_out(&a, &b, Some(&a), None).is_err());
 }

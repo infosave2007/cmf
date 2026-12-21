@@ -19,7 +19,7 @@ use cortiq_core::CmfModel;
 use cortiq_engine::chat_memory::{ChatMemory, Reply};
 use cortiq_engine::lookup::{self, LookupMode, LookupOutcome, LookupTables};
 use cortiq_engine::router::{self, RouteDecision, RouteOptions, RouteTarget};
-use cortiq_engine::{Pipeline, SamplerConfig};
+use cortiq_engine::{Pipeline, ProbePrefix, SamplerConfig};
 
 /// The routing step of a chat turn on a file with lookup records: the engine
 /// calls `SkillRouter::decide_lookup_turns` makes for `cortiq serve`, without
@@ -29,6 +29,9 @@ use cortiq_engine::{Pipeline, SamplerConfig};
 struct LookupRouter {
     probe: Mutex<Pipeline>,
     tables: Arc<LookupTables>,
+    /// What the last decision read of its request: the generation goes on
+    /// from there instead of reading the same text again.
+    read: Mutex<Option<ProbePrefix>>,
 }
 
 impl LookupRouter {
@@ -42,11 +45,13 @@ impl LookupRouter {
         for id in tables.ids() {
             tables.get(&id)?;
         }
-        let probe = Pipeline::from_model(model, SamplerConfig::default())
+        let mut probe = Pipeline::from_model(model, SamplerConfig::default())
             .map_err(|e| format!("router probe: {e}"))?;
+        probe.set_probe_keep(true);
         Ok(Some(Self {
             probe: Mutex::new(probe),
             tables,
+            read: Mutex::new(None),
         }))
     }
 
@@ -55,6 +60,7 @@ impl LookupRouter {
     fn decide(
         &self,
         model: &Arc<CmfModel>,
+        system: Option<&str>,
         turns: &[&str],
     ) -> Result<(RouteDecision, LookupOutcome), String> {
         let opts = RouteOptions::default();
@@ -66,8 +72,15 @@ impl LookupRouter {
         // φ stays on the host: the router is fitted on the exact φ, and on a
         // phone the per-op GPU path spends minutes arbitrating its first walk.
         let d = cortiq_engine::gpu::cpu_scope(|| {
-            router::route_turns_keyed(model, &mut probe, turns, opts)
+            let reads_system = model.header.router.as_ref().is_some_and(|p| p.phi.system.is_some());
+            match (system.filter(|_| reads_system), turns.first()) {
+                (Some(s), Some(last)) => router::route_request_system(model, &mut probe, Some(s), last, opts),
+                _ => router::route_turns_keyed(model, &mut probe, turns, opts),
+            }
         });
+        if let Ok(mut read) = self.read.lock() {
+            *read = probe.take_probe_prefix();
+        }
         drop(probe);
         let d = router::enforce_prompt_contract(&model.header, d, frame, false).0;
         let gate = lookup::KeyFirstGate::new(opts, frame);
@@ -83,6 +96,7 @@ impl LookupRouter {
                     target: RouteTarget::Backbone,
                     routing: d.routing,
                     reason,
+                    request: None,
                 },
                 outcome,
             ));
@@ -411,9 +425,13 @@ fn route_chat(ctx: &Ctx, input: &GenInput) -> Result<Option<String>, String> {
             .take(lookup::MEMORY_TURNS)
             .collect(),
     };
+    let system = match input {
+        GenInput::History(history) => history.first().filter(|(role, t)| role == "system" && !t.is_empty()).map(|(_, t)| t.as_str()),
+        _ => None,
+    };
     let decided = match &ctx.router {
         Some(router) if !turns.is_empty() && !peer_configured() => {
-            Some(router.decide(&ctx.model, &turns)?)
+            Some(router.decide(&ctx.model, system, &turns)?)
         }
         _ => None,
     };
@@ -595,6 +613,9 @@ fn run_generate_ids(
         GenInput::History(mut history) => {
             // `sampling.history_turns`: the network sees only the last turns,
             // the router above has seen them all.
+            let turns: Vec<(&str, &str)> = history.iter().map(|m| (m.0.as_str(), m.1.as_str())).collect();
+            let mut keep = cortiq_engine::lookup::tables_of(&ctx.model).network_turns(&turns).into_iter();
+            history.retain(|_| keep.next().unwrap_or(true));
             let provenance = ctx.model.header.provenance.as_ref();
             if let Some(n) = cortiq_engine::sampler::file_history_turns(provenance) {
                 let roles: Vec<&str> = history.iter().map(|m| m.0.as_str()).collect();
@@ -622,6 +643,10 @@ fn run_generate_ids(
                 -1
             }
         };
+    }
+    let read = ctx.router.as_ref().and_then(|r| r.read.lock().ok()?.take());
+    if let Some(read) = read {
+        pipeline.adopt_probe_prefix(&read, &ids);
     }
     match pipeline.generate_from_ids(&ids, max_tokens as usize, None, on_token) {
         Ok(res) => res.tokens_generated as i32,

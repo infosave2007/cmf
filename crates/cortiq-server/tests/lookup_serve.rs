@@ -546,3 +546,99 @@ async fn key_first_answers_backbone_routed_plant_prompts() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One decision per request: beside a lookup record a router that reads the
+/// system turn (`router.phi.system`) still reads it, so a skill chosen by
+/// the functions in that turn is not lost to the pre-pass.
+#[tokio::test]
+async fn the_pre_pass_routes_on_the_system_turn() {
+    unsafe { std::env::set_var("CMF_GPU", "0") };
+    let dir = std::env::temp_dir().join(format!("cmf-serve-lookup-sys-{}", std::process::id()));
+    let files = knowledge_synth::write_lookup_pair(&dir, &embryo_synth::SynthGeom::tiny_gdn_bounded(), "active");
+    knowledge_synth::rewrite_header_json(&files.f1, |h| {
+        h["router"]["phi"]["system"] =
+            serde_json::json!({"prefix_ids": [1, 2, 3], "join_ids": [4, 5, 1, 2, 3], "max_tokens": 64});
+    });
+    let model = Arc::new(CmfModel::open(&files.f1).unwrap());
+    let (app, state, router) = make_app(&model, LookupMode::Answer);
+    assert!(router.reads_system() && router.has_lookups());
+    let frame = cortiq_engine::router::chat_frame(&state.tokenizer);
+    let (system, text) = ("You can call set_volume(volume).", GENERAL_TEXTS[0]);
+    let with = router.decide_framed_system(Some(system), text, frame);
+    let without = router.decide_framed_system(None, text, frame);
+    assert_ne!(with.e_base(), without.e_base(), "the system turn moves φ");
+    let messages = serde_json::json!([{"role": "system", "content": system}, {"role": "user", "content": text}]);
+    let v = chat(&app, messages).await;
+    assert_eq!(v["x_cortiq_route"]["reason"], with.summary_json()["reason"], "{v}");
+    let v = chat(&app, user(text)).await;
+    assert_eq!(v["x_cortiq_route"]["reason"], without.summary_json()["reason"], "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With the classes of another part named in the file, a ready answer behind a
+/// system text is the one the question alone asks for, and none is given when
+/// the request is nearest to such a class.
+#[tokio::test]
+async fn the_question_picks_the_answer_and_the_system_text_the_speaker() {
+    unsafe { std::env::set_var("CMF_GPU", "0") };
+    let dir = std::env::temp_dir().join(format!("cmf-serve-lookup-roles-{}", std::process::id()));
+    let files = knowledge_synth::write_lookup_pair(&dir, &embryo_synth::SynthGeom::tiny_gdn_bounded(), "active");
+    let decide = |roles: &[&str], system: Option<&str>, text: &str| {
+        knowledge_synth::rewrite_header_json(&files.f1, |h| {
+            h["router"]["phi"]["system"] =
+                serde_json::json!({"prefix_ids": [1, 2, 3], "join_ids": [4, 5, 1, 2, 3], "max_tokens": 64});
+            h["router"]["system_roles"] = serde_json::json!(roles);
+            let skills = h["skills"].as_array_mut().unwrap();
+            skills.iter_mut().find(|s| s["id"] == SKILL_ID).unwrap()["lookup"]["keyless"] = true.into();
+        });
+        let model = Arc::new(CmfModel::open(&files.f1).unwrap());
+        let (_app, state, router) = make_app(&model, LookupMode::Answer);
+        let frame = cortiq_engine::router::chat_frame(&state.tokenizer);
+        let d = router.decide_framed_system(system, text, frame);
+        (d.skill().map(str::to_string), d.reason.clone(), d.routing.winner().map(|w| w.id.clone()))
+    };
+    let system = Some("Keep to the point, be polite, and say so when you do not know.");
+    for (text, card) in [(SKILL_TEXTS[0], true), (GENERAL_TEXTS[0], false)] {
+        let alone = decide(&[], None, text);
+        assert_eq!(alone.0.is_some(), card, "{alone:?}");
+        let behind = decide(&["someone_else"], system, text);
+        assert_eq!(behind.0, alone.0, "{behind:?}");
+        // whichever class the whole request is nearest to: as the part of another
+        let near = decide(&[], system, text).2.unwrap();
+        let other = decide(&[&near], system, text);
+        assert!(other.0.is_none() && other.1.contains("another part"), "{other:?}");
+        assert_eq!(decide(&[&near], None, text).0, alone.0, "no system text, no other part");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exchange a keyless record answered with its card stays out of what the
+/// network reads: the next question reaches it as in a fresh chat. Any other
+/// answer stays.
+#[tokio::test]
+async fn the_network_does_not_read_a_ready_answer() {
+    unsafe { std::env::set_var("CMF_GPU", "0") };
+    let dir = std::env::temp_dir().join(format!("cmf-serve-lookup-ready-{}", std::process::id()));
+    let files = knowledge_synth::write_lookup_pair(&dir, &embryo_synth::SynthGeom::tiny_gdn_bounded(), "active");
+    knowledge_synth::rewrite_header_json(&files.f1, |h| {
+        let skills = h["skills"].as_array_mut().unwrap();
+        skills.iter_mut().find(|s| s["id"] == SKILL_ID).unwrap()["lookup"]["keyless"] = true.into();
+    });
+    let model = Arc::new(CmfModel::open(&files.f1).unwrap());
+    let (app, _, _) = make_app(&model, LookupMode::Answer);
+    let card = chat(&app, user(SKILL_TEXTS[0])).await["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    let after = |answer: &str| {
+        serde_json::json!([
+            {"role": "user", "content": SKILL_TEXTS[0]},
+            {"role": "assistant", "content": answer},
+            {"role": "user", "content": GENERAL_TEXTS[0]},
+        ])
+    };
+    let fresh = chat(&app, user(GENERAL_TEXTS[0])).await;
+    assert_eq!(fresh["x_cortiq_route"]["target"], "backbone", "{fresh}");
+    let v = chat(&app, after(&card)).await;
+    assert_eq!((&v["usage"], &v["choices"]), (&fresh["usage"], &fresh["choices"]), "{v}");
+    let v = chat(&app, after("Another answer.")).await;
+    assert!(v["usage"]["prompt_tokens"].as_u64() > fresh["usage"]["prompt_tokens"].as_u64(), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

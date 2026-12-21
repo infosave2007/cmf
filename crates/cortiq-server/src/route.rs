@@ -40,6 +40,8 @@ pub struct SkillRouter {
     /// The file's cards and, with `CMF_FIELD_PROJECT`, its table memory. The
     /// model is immutable while it is served.
     memory: Option<ChatMemory>,
+    /// Report what a routed request asks its skill for (`--request-kinds`).
+    request_kinds: bool,
 }
 
 impl SkillRouter {
@@ -64,6 +66,28 @@ impl SkillRouter {
             opts: RouteOptions { include_quarantine },
             lookup_mode: LookupMode::default(),
             memory: None,
+            request_kinds: false,
+        }
+    }
+
+    /// Report in `x_cortiq_route.request` what a request asks the chosen skill
+    /// for, when the skill carries the topologies
+    /// ([`cortiq_core::knowledge::RequestKinds`]). One more φ walk over the
+    /// last user message; the answer itself does not change.
+    pub fn with_request_kinds(mut self, on: bool) -> Self {
+        self.request_kinds = on;
+        self
+    }
+
+    /// Ids of the skills that carry request kinds.
+    pub fn request_kind_skills(&self) -> Vec<String> {
+        self.model.header.skills.iter().filter(|s| s.requests.is_some()).map(|s| s.id.clone()).collect()
+    }
+
+    fn read_request(&self, d: &mut RouteDecision, user_text: &str) {
+        if let Some(id) = d.skill().filter(|_| self.request_kinds).map(str::to_string) {
+            let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+            d.request = router::request_kind(&self.model, &mut probe, &id, user_text);
         }
     }
 
@@ -132,6 +156,12 @@ impl SkillRouter {
         }
     }
 
+    /// The messages of a conversation the network reads
+    /// ([`LookupTables::network_turns`]).
+    pub(crate) fn network_turns(&self, messages: &[(&str, &str)]) -> Vec<bool> {
+        self.lookups.network_turns(messages)
+    }
+
     pub fn has_lookups(&self) -> bool {
         self.lookups.any()
     }
@@ -173,13 +203,36 @@ impl SkillRouter {
         turns: &[&str],
         frame: router::PromptFrame,
     ) -> Result<(RouteDecision, LookupOutcome), String> {
-        let d = {
-            let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
-            router::route_turns_keyed(&self.model, &mut probe, turns, self.opts)
+        self.decide_lookup_turns_system(None, turns, frame).map(|(d, o, _)| (d, o))
+    }
+
+    /// [`Self::decide_lookup_turns`] with the request's system text: under
+    /// `router.phi.system` the one decision of the request is made on the
+    /// system turn and the last message, whatever records the file holds
+    /// (a skill beside a lookup record still routes on the functions it is
+    /// offered). The probe's prefix comes back for the chosen lane, as
+    /// from [`Self::decide_framed_system_prefix`].
+    pub fn decide_lookup_turns_system(
+        &self,
+        system: Option<&str>,
+        turns: &[&str],
+        frame: router::PromptFrame,
+    ) -> Result<(RouteDecision, LookupOutcome, Option<ProbePrefix>), String> {
+        let (d, prefix) = match turns.first() {
+            Some(last) if self.reads_system() => self.decide_framed_system_prefix(system, last, frame),
+            _ => {
+                let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
+                let d = router::route_turns_keyed(&self.model, &mut probe, turns, self.opts);
+                drop(probe);
+                (router::enforce_prompt_contract(&self.model.header, d, frame, false).0, None)
+            }
         };
-        let d = router::enforce_prompt_contract(&self.model.header, d, frame, false).0;
         let gate = lookup::KeyFirstGate::new(self.opts, frame);
-        lookup::resolve_lookup_gated(&self.lookups, d, Some(gate), turns, self.lookup_mode)
+        let (mut d, outcome) = lookup::resolve_lookup_gated(&self.lookups, d, Some(gate), turns, self.lookup_mode)?;
+        if d.request.is_none() {
+            self.read_request(&mut d, turns.first().copied().unwrap_or(""));
+        }
+        Ok((d, outcome, prefix))
     }
 
     pub fn model(&self) -> &Arc<CmfModel> {
@@ -279,7 +332,8 @@ impl SkillRouter {
             let d = router::route_request_system(&self.model, &mut probe, system, user_text, self.opts);
             (d, probe.take_probe_prefix())
         };
-        let d = router::enforce_prompt_contract(&self.model.header, d, frame, false).0;
+        let mut d = router::enforce_prompt_contract(&self.model.header, d, frame, false).0;
+        self.read_request(&mut d, user_text);
         let prefix = prefix.filter(|p| self.lane_shares_layers(&d.target, p.layer()));
         (d, prefix)
     }

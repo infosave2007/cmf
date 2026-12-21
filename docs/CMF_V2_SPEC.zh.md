@@ -562,7 +562,27 @@ encode_plain(q) ++ suffix_ids`（`prefix_ids` 是模板的系统开头，`join_i
 系统轮的请求保持只含用户文本的输入。`serve` 以这种方式路由
 `/v1/chat/completions`（首条为系统消息时）和 `/v1/completions`（cmf-im-v1
 模板中的系统轮加用户轮）；`route-eval` 的一行可以带 `"system"`，因此门测量
-的正是服务器看到的输入。旧读取器忽略该字段，只按用户文本路由。
+的正是服务器看到的输入。旧读取器忽略该字段，只按用户文本路由。文本长于
+`max_tokens` 且列有函数时，从 `<tools>` 块（连同引出它的段落）开始读取，其余
+部分放在后面。
+
+**`router.system_roles`** `[类别 id, …]`（可选）：系统文本赋予模型其他角色的
+请求类别。只要指定了任何一个，系统文本之后的无键 `lookup` 记录就只按用户输入
+选择；当整个请求最接近其中某个类别时，不给出该记录。其他记录仍按完整输入决定。
+
+**`skills[].admit`**（可选，> 0）：仍可选中该记录的最大单位重建误差。超出它的
+请求按文件中没有该记录来决定，因此为某个客户端制作的技能不会吸走其他客户端的
+请求。需要路由器。
+
+**`skills[].requests`** `{kinds, grants, margin, apart, limit, measured}`（可选）：
+发给该记录的请求想要什么。`kinds` 为每种请求保存一个独立拓扑（`mse_unit`、
+`router.phi.layer`），φ 只取用户文本，误差最小者胜出。`grants` 列出要求更改的
+种类。更改类只有在比其他所有种类近 `margin`、并比其他所有更改类近 `apart` 时才
+成立，两者都在未参与拟合的语句上测得；否则种类未知。这些种类不是路由器的类别：
+`skills_hash` 及其决策不变。`serve --request-kinds`（默认关闭）在
+`x_cortiq_route.request` 中报告 `{kind, grants, nearest, errors}`。这是一种解读，
+不是许可：执行更改的一方仍须自行检查。`cortiq request-kinds` 把它们拟合进文件的
+副本，`cortiq request-kind` 读取消息。旧读取器忽略这两个字段。
 
 **`kind: "proj_replace"`**：记录在其层中替换 token 混合器的投影
 （`linear_attn.in_proj_{qkv,z,a,b}`、`linear_attn.out_proj`、

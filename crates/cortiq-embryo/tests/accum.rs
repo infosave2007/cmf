@@ -160,3 +160,22 @@ fn pooled_subspace_covariance_matches_one_pass() {
     assert_eq!(want.1, got.1, "rows per (layer, expert)");
     close(&want.0, &got.0, 1.0, "pooled routed-input covariance");
 }
+
+/// `sft --train-only` puts the frozen ranges back after every step with a partial write: the device must
+/// take the range and keep what it computed everywhere else.
+#[test]
+fn a_partial_write_keeps_the_rest_of_the_device_copy() {
+    exact_f32();
+    let cfg = cfg();
+    let params = init_params(&cfg, &Layout::new(&cfg), 21);
+    let t = 64;
+    let (tokens, targets) = (toks(cfg.vocab, 7, t), toks(cfg.vocab, 8, t));
+    let mut gpu = EmbryoGpu::new_eval_dropless(cfg, 1, t, &params).expect("GPU adapter");
+    gpu.accum_enable();
+    let (_, n) = gpu.accum_micro(&tokens, &targets, true);
+    gpu.accum_apply(1e-2, 0.0, 1.0, n);
+    gpu.p.write_at(7, &params[7..40]);
+    let after = gpu.p.to_vec();
+    assert_eq!(after[7..40], params[7..40]);
+    assert_ne!(after[40..], params[40..], "the step itself is lost");
+}

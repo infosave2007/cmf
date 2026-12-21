@@ -1456,6 +1456,15 @@ impl DeviceBuf {
         let host = unsafe { &*self.0.host.get() };
         unsafe { cu::memcpy_htod_sync(self.0.ptr, &host[..]) }.expect("CUDA upload");
     }
+    fn upload_range(&self, off: usize, n: usize) {
+        self.0.ctx.current();
+        let host = unsafe { &*self.0.host.get() };
+        unsafe {
+            cu::stream::synchronize(self.0.ctx.stream).expect("CUDA stream");
+            cu::memcpy_htod_sync(self.0.ptr + (off * 4) as u64, &host[off..off + n])
+        }
+        .expect("CUDA upload");
+    }
     fn mark_gpu(&self) {
         self.0.gpu_dirty.store(true, std::sync::atomic::Ordering::Release);
     }

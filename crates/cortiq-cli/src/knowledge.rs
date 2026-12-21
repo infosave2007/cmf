@@ -598,6 +598,10 @@ fn refuse_calibration_set(model: &CmfModel, sha: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_keyless(model: &CmfModel, id: &str) -> bool {
+    LookupTable::record(model, id).and_then(|s| s.lookup.as_ref()).is_some_and(|l| l.keyless == Some(true))
+}
+
 pub fn cmd_route_eval(a: RouteEvalArgs<'_>) -> anyhow::Result<()> {
     let model = Arc::new(CmfModel::open_sharded(a.model).with_context(|| a.model.to_string())?);
     let bytes = std::fs::read(a.prompts_jsonl).with_context(|| a.prompts_jsonl.to_string())?;
@@ -672,6 +676,14 @@ pub fn cmd_route_eval(a: RouteEvalArgs<'_>) -> anyhow::Result<()> {
                 Some(by) => (d, Some(by)),
                 None => (d, None),
             }
+        } else if d.skill().is_some_and(|id| is_keyless(&model, id)) {
+            // A keyless record answers whatever the router sends it, so its
+            // miss (a contrast class, a record without a card) is certain:
+            // serve runs the backbone.
+            let (dk, outcome) =
+                lookup::resolve_lookup_gated(&tables, d, None, &[row.prompt.as_str()], LookupMode::Answer)
+                    .map_err(anyhow::Error::msg)?;
+            (dk, outcome.decided_by())
         } else {
             let by = d
                 .skill()
@@ -689,6 +701,7 @@ pub fn cmd_route_eval(a: RouteEvalArgs<'_>) -> anyhow::Result<()> {
     summary["router_only"] = serde_json::json!(a.router_only);
     summary["model"] = serde_json::json!(a.model);
     summary["router_v2"] = serde_json::json!(router::is_router_v2(&model));
+    summary["skills_hash"] = serde_json::json!(cortiq_core::knowledge::hex64(router::skills_hash(&model.header)));
     let reads_system = model.header.router.as_ref().is_some_and(|p| p.phi.system.is_some());
     summary["reads_system"] = serde_json::json!(reads_system);
     summary["rows_with_system"] = serde_json::json!(decisions.iter().filter(|(r, _)| r.system.is_some()).count());

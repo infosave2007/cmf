@@ -7,17 +7,20 @@ format. The public
 [alpha file](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf)
 carries it: the Tools Q8 weights, 22 reference cards, a sample tool schema, the
 agent prompt, live checks and the table memory with a ready `demo` project.
+Since 21.12.2026 it also holds a second lane, `hermes`, for requests in the
+Hermes Agent's format, and ready answers about the model itself (who it is,
+who made it, what it can do) in seven languages.
 [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf)
-is the same at full precision, for conversion and research. No model-side
-script, extraction, remote feature server or sidecar is needed. Use Cortiq
-0.9.52 or newer (0.9.51 runs the Q8 file); older readers can still use the
-weights but won't see the new commands. No key in a CMF grants permission to
+is the same at full precision, for conversion and research; its `hermes` lane
+is the Q8 lane decoded to F16. No model-side script, extraction, remote feature
+server or sidecar is needed. Use Cortiq 0.9.60 or newer; older readers can
+still use the weights but won't see the new commands. No key in a CMF grants permission to
 execute host code.
 
 ## Use
 
 ```sh
-cargo install cortiq-cli --version 0.9.53 --features gpu
+cargo install cortiq-cli --version 0.9.60 --features gpu
 curl -fL -o ONE.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
 shasum -a 256 ONE.cmf
 CMF_GPU=0 cortiq selftest ONE.cmf
@@ -25,8 +28,8 @@ cortiq run ONE.cmf -p 'Embryo guide'
 cortiq run ONE.cmf
 ```
 
-Expected SHA-256: `f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538`
-(F16: `baf4abdffb3b314037029cc3b3e33739621279873a78583fa43c27c046eb92cb`).
+Expected SHA-256: `261e61e6a7c3ab4c013f95f1c10e6b9aaa1d064e15c78a88302b81e42fc8e5d2`
+(F16: `060f7b5a99888608b64c8e42b069352265b6d21119bbd4f68e739a86f840c8d1`).
 Check this before opening. The diagnostic checks integrity, not authenticity.
 Use trusted files only. The CLI chat keeps the last seven complete pairs
 within the context budget, not unfinished replies or proposed tool calls.
@@ -137,6 +140,20 @@ with every tensor byte-identical:
 cargo run --release -p cortiq-core --example set_chat_template -- \
   built.cmf docs/hf/embryo-340m/chat_template.jinja published.cmf
 ```
+
+The file of 21.12.2026 adds three things to that one, each into a new copy with
+the earlier tensors byte-identical (`cortiq genome-verify` passes for each):
+
+1. `cortiq lookup-topics --roles` with the cards of the answers about the model,
+   their example questions in seven languages and 4,900 command descriptions
+   that must stay with the core, gated on IFEval EN + RU (1,082 of 1,082 stay
+   with the core);
+2. the `hermes` lane beside `tools`: trained from the `tools` lane with the core
+   frozen, baked with `cortiq-embryo skill-bake`, added with the `add_lane`
+   example of `cortiq-engine` (the F16 file: `graft_lane`, the same lane decoded
+   to F16);
+3. `cortiq request-kinds` for the `hermes` lane (rank 64, admission limit 0.064),
+   then `cortiq tail-trim`.
 
 `CmfModel::update_header_append` stores a bounded declarative memory
 description at `provenance.cortiq_portable_v1.memory` and optionally

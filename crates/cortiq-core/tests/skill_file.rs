@@ -138,6 +138,8 @@ fn skill_keys_round_trip_and_raise_the_feature_bit() {
         gate: None,
         prompt_contract: None,
         origin: None,
+        admit: None,
+        requests: None,
         experts: None,
         lookup: None,
         base_arch: Some("tiny-looped".into()),

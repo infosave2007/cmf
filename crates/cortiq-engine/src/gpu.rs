@@ -337,35 +337,60 @@ pub fn adopt_embryo_graph_rows(
 }
 
 /// Keep a device copy of the resident Embryo sequence `kv_id` as it stands
-/// — the router probe at the end of its φ input's head (the framed system
-/// turn) — for the next probe with the same head
-/// ([`restore_embryo_graph_head`]). False = nothing kept.
-pub fn keep_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> bool {
+/// in its head `slot` — the router probe at the end of the framed system
+/// turn (slot 0), a chat lane at the turns its next request starts with —
+/// for [`restore_embryo_graph_head`]. False = nothing kept.
+pub fn keep_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64, slot: u8) -> bool {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
-        return crate::gpu_cuda::keep_embryo_graph_head(model, kv_id);
+        return crate::gpu_cuda::keep_embryo_graph_head(model, kv_id, slot);
     }
     #[cfg(target_os = "macos")]
     if backend() == Backend::Metal {
-        return crate::gpu_metal::embryo::keep_embryo_graph_head(model, kv_id);
+        return crate::gpu_metal::embryo::keep_embryo_graph_head(model, kv_id, slot);
     }
-    let _ = (model, kv_id);
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::keep_embryo_graph_head(model, kv_id, slot);
+    }
+    let _ = (model, kv_id, slot);
     false
 }
 
-/// Start the resident Embryo sequence `kv_id` from the kept head; its end
-/// position comes back. None = the kept head is not this sequence's own.
-pub fn restore_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64) -> Option<usize> {
+/// Start the resident Embryo sequence `kv_id` from its head `slot`; its end
+/// position comes back. None = it has none.
+pub fn restore_embryo_graph_head(model: &Arc<EmbryoGraphModel>, kv_id: u64, slot: u8) -> Option<usize> {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
-        return crate::gpu_cuda::restore_embryo_graph_head(model, kv_id);
+        return crate::gpu_cuda::restore_embryo_graph_head(model, kv_id, slot);
     }
     #[cfg(target_os = "macos")]
     if backend() == Backend::Metal {
-        return crate::gpu_metal::embryo::restore_embryo_graph_head(model, kv_id);
+        return crate::gpu_metal::embryo::restore_embryo_graph_head(model, kv_id, slot);
     }
-    let _ = (model, kv_id);
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::restore_embryo_graph_head(model, kv_id, slot);
+    }
+    let _ = (model, kv_id, slot);
     None
+}
+
+/// Free the device copies of sequence `kv_id`: its pipeline is gone.
+pub fn drop_embryo_graph_heads(kv_id: u64) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::drop_embryo_graph_heads(kv_id);
+    }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::embryo::drop_embryo_graph_heads(kv_id);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::drop_embryo_graph_heads(kv_id);
+    }
+    let _ = kv_id;
 }
 
 /// Bytes the resident Embryo graph holds on the device for a sequence:

@@ -701,8 +701,35 @@ pooled from the first id of s to the last id of q. A request without a
 system turn keeps the user-only input. `serve` routes
 `/v1/chat/completions` (a leading system message) and `/v1/completions`
 (system + user in the cmf-im-v1 template) this way; a `route-eval` row
-may carry `"system"`, so a gate measures the input the server sees. Old
-readers ignore the field and route on the user text.
+may carry `"system"`, so a gate measures the input the server sees. A
+text longer than `max_tokens` that lists functions is read from its
+`<tools>` block on (with the paragraph that introduces it), the rest
+after it. Old readers ignore the field and route on the user text.
+
+**`router.system_roles`** `[class id, …]` (optional): the classes of
+requests whose system text gives the model another part. With any named,
+a keyless `lookup` record behind a system text is chosen on the user-only
+input, and is withheld when the whole request is nearest to one of these
+classes; any other record keeps the decision on the whole input.
+
+**`skills[].admit`** (optional, > 0): the largest unit reconstruction
+error at which the record may still be chosen. A request beyond it is
+decided as if the record were not in the file, so a skill made for one
+client does not draw in the requests of others. Needs a router.
+
+**`skills[].requests`** `{kinds, grants, margin, apart, limit, measured}`
+(optional): what a request to this record asks for. `kinds` holds one
+isolated topology per kind (`mse_unit`, `router.phi.layer`), read with φ
+of the user text alone; the smallest error wins. `grants` names the kinds
+that ask for a change. A grant counts only when it beats every other kind
+by `margin` and every other grant by `apart`, both measured on held-out
+phrases; otherwise the kind is unknown. The kinds are no classes of the
+router: `skills_hash` and its decisions stay as they are. `serve
+--request-kinds` (off by default) reports `x_cortiq_route.request`
+`{kind, grants, nearest, errors}`. This is a reading, not a permission:
+whoever carries out a change must still check it. `cortiq request-kinds`
+fits them into a copy of a file, `cortiq request-kind` reads messages.
+Old readers ignore both fields.
 
 **`kind: "proj_replace"`**: the record replaces, in its layers, the
 token mixer projections (`linear_attn.in_proj_{qkv,z,a,b}`,

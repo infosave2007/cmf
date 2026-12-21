@@ -573,7 +573,13 @@ cortiq serve routed.cmf --port 8000
 - 文件的主干与基因组逐字节相同，因此困惑度、知识和指令遵循都与基因组一致。记录是按基因组编码存储的被改动张量：在
   `q8_2f` 基因组上，任务通道与其自身的 `q8_2f` 导出逐字节相同。
 - 路由器读取系统轮（`--phi-system-max`）：客户端放在那里的工具列表决定请求的去向。为此，类别提示和 `route-eval` 的行带有
-  `"system"`。`serve` 对 chat 和 completions 请求都这样路由。
+  `"system"`。`serve` 对 chat 和 completions 请求都这样路由。系统文本超过上限时，从 `<tools>` 块开始读取，因此代理自己的长文本
+  不会遮住函数列表。
+- 代理的训练记录：Hermes Agent 使用 `sft-prepare --format messages --seq 4608`（其系统轮为 3500–4100 个 token）。系统轮放不下的
+  记录会被丢弃并计数。角色 `assistant_context` 只展示之前的回复（包括错误的调用），不作为训练目标。
+- 长记录配短答案：`--replay-fifths 1 --replay-targets 256`。损失是一个批次内所有目标的平均值，一个 4608 token 的普通文本窗口
+  会压过四个各约三十 token 的答案。
+- 同一技能继续训练之后：`replace_skill`（`cortiq-core` 的示例）用新记录替换旧记录；基因组、路由器和其他技能逐字节不变。
 - 记录以隔离状态写入。`skill-gate --status active` 配合已测量的 `route-eval` 摘要将其启用；之后 `serve` 不需要任何参数。
 
 在 Embryo-340M 上的测量：已发布的 alpha 加上 "tools" 任务，模型卡评测框架（IFEval 用 Google 检查器、BFCL v4、R 集），

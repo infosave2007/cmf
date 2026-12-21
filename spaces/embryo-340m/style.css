@@ -145,6 +145,12 @@ footer.foot { padding: 18px 20px 30px; }
 .msg .meta button { font-size: 12px; padding: 1px 8px; }
 .msg .why { margin-top: 10px; white-space: normal; }
 .empty { color: var(--ink2); padding: 22px; text-align: center; border: 1px dashed var(--line-strong); border-radius: var(--radius); }
+.chat-link { display: flex; gap: 8px; align-items: center; margin-top: 16px; font-size: 13px; color: var(--ink2); }
+.chat-link[hidden] { display: none; }
+.chat-link span, .msg .meta span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-link button { font-size: 13px; padding: 0 8px; }
+.chat-link + .ask { margin-top: 8px; }
+.chat-link[hidden] + .ask { margin-top: 16px; }
 .ask { display: flex; gap: 10px; margin-top: 16px; align-items: stretch; }
 .ask textarea { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 10px; padding: 10px 12px; resize: vertical; }
 .ask-side { display: flex; flex-direction: column; gap: 6px; }

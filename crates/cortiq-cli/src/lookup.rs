@@ -1198,9 +1198,17 @@ fn phi_set(p: &mut Pipeline, spec: &PhiSpec, prompts: &[String], what: &str) -> 
     out
 }
 
+/// The router's raw φ of one message, behind its system turn when it has one.
+pub(crate) fn system_phi(p: &mut Pipeline, spec: &PhiSpec, system: Option<&str>, text: &str) -> Vec<f32> {
+    let q = p.tokenizer.encode_plain(text);
+    let s = system.map(|s| router::phi_system_ids(spec, s, |t| p.tokenizer.encode_plain(t)));
+    let (ids, span) = router::phi_input_ids(spec, s.as_deref(), &q);
+    p.probe_phi_span(&ids, spec.layer, span)
+}
+
 /// φ of a fit set: from a file (GPU tool), or by the runtime; under `key_span`
 /// the prompts without a table key leave the set.
-fn fit_phis(
+pub(crate) fn fit_phis(
     model: &Arc<CmfModel>,
     p: &mut Pipeline,
     spec: &PhiSpec,
@@ -1385,10 +1393,10 @@ fn unit(v: &[f32]) -> Vec<f32> {
 /// THIS process (`phi_backend` in `router.measured` records it): a fit on
 /// the CPU and a serve on a coop-GEMM GPU differ by ~1e-4 in φ, which
 /// `route-eval` / `serve` warn about when they see another backend.
-fn runtime_parity_check(
+pub(crate) fn runtime_parity_check(
     model: &Arc<CmfModel>,
     header: &CmfHeader,
-    cases: &[(&str, &[f32])],
+    cases: &[(Option<&str>, &str, &[f32])],
     tol: f32,
 ) -> anyhow::Result<serde_json::Value> {
     let policy = header
@@ -1400,14 +1408,12 @@ fn runtime_parity_check(
         include_quarantine: true,
     };
     let (mut worst_phi, mut worst_e, mut to_skill) = (0f32, 0f32, 0usize);
-    for (k, (text, phi_fit)) in cases.iter().enumerate() {
+    for (k, (system, text, phi_fit)) in cases.iter().enumerate() {
         let phi_rt = if policy.phi.pool == cortiq_core::knowledge::phi_pool::KEY_SPAN {
             cortiq_engine::lookup::key_span_phi(model, &mut pipe, &policy.phi, text)
                 .ok_or_else(|| anyhow::anyhow!("runtime check: no key in holdout prompt #{k}"))?
         } else {
-            let q = pipe.tokenizer.encode_plain(text);
-            let (ids, span) = router::phi_span_ids(&policy.phi, &q);
-            pipe.probe_phi_span(&ids, policy.phi.layer, span)
+            system_phi(&mut pipe, &policy.phi, *system, text)
         };
         let (u_rt, u_fit) = (unit(&phi_rt), unit(phi_fit));
         anyhow::ensure!(
@@ -1606,6 +1612,7 @@ pub fn cmd_route_fit(a: RouteFitArgs<'_>) -> anyhow::Result<()> {
         measured: None,
         followup: model.header.router.as_ref().and_then(|r| r.followup.clone()),
         keyless: model.header.router.as_ref().and_then(|r| r.keyless.clone()),
+        system_roles: model.header.router.as_ref().map(|r| r.system_roles.clone()).unwrap_or_default(),
     });
     let (cal, mut measured) = router::calibrate_v2(&header, a.target_fpr)
         .map_err(|e| anyhow::anyhow!("route-fit: {e}"))?;
@@ -1674,12 +1681,12 @@ pub fn cmd_route_fit(a: RouteFitArgs<'_>) -> anyhow::Result<()> {
         let hold = router::holdout_count(n);
         (n - hold..n).take(RUNTIME_CHECK_PER_CLASS)
     };
-    let mut cases: Vec<(&str, &[f32])> = Vec::new();
+    let mut cases: Vec<(Option<&str>, &str, &[f32])> = Vec::new();
     for i in tail(skill_prompts.len()) {
-        cases.push((skill_prompts[i].as_str(), skill_phi[i].as_slice()));
+        cases.push((None, skill_prompts[i].as_str(), skill_phi[i].as_slice()));
     }
     for i in tail(general_prompts.len()) {
-        cases.push((general_prompts[i].as_str(), general_phi[i].as_slice()));
+        cases.push((None, general_prompts[i].as_str(), general_phi[i].as_slice()));
     }
     let runtime_check = runtime_parity_check(&model, &check_header, &cases, PHI_PARITY_TOL)
         .map_err(|e| anyhow::anyhow!("route-fit: {e}"))?;

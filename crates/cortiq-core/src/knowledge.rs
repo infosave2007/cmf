@@ -1224,7 +1224,35 @@ impl SkillRecord {
             || self.origin.is_some()
             || self.experts.is_some()
             || self.lookup.is_some()
+            || self.admit.is_some()
+            || self.requests.is_some()
     }
+}
+
+/// What a request to a skill asks for, read from the user's message alone:
+/// one isolated topology per kind over φ at `router.phi.layer`, the kind is the
+/// smallest reconstruction error. A skill that can change things names the
+/// kinds that ask for a change (`grants`); such a kind is reported only when it
+/// is clearly nearer than every other, so that a doubtful message counts as no
+/// known kind and gives no right to change anything.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestKinds {
+    pub kinds: std::collections::BTreeMap<String, SelectionDescriptor>,
+    /// Kinds of [`Self::kinds`] that ask for a change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
+    /// A grant must beat every kind that is none by this much in unit error.
+    pub margin: f32,
+    /// … and every other grant by this much: a message between two changes
+    /// is of no known kind either.
+    #[serde(default)]
+    pub apart: f32,
+    /// Largest unit error of a message of a known kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f32>,
+    /// Where the phrases came from and what was measured on the held-out ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<serde_json::Value>,
 }
 
 // ───────────────────────── router policy v2 ─────────────────────────
@@ -1289,6 +1317,13 @@ pub struct RouterPolicy {
     /// backbone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyless: Option<KeylessPolicy>,
+    /// The classes of requests whose system text gives the model another part
+    /// ("you are a pirate called Jack"). With any named, a ready answer behind
+    /// a system text is chosen on the question alone, and is withheld when the
+    /// whole request is nearest to one of these: φ of both texts is mostly the
+    /// system text, and says who speaks rather than what is asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_roles: Vec<String>,
 }
 
 /// `router.phi.pool` values.
@@ -1837,6 +1872,9 @@ pub fn validate_knowledge(
     // 6. router policy.
     if let Some(r) = &header.router {
         validate_router(header, r)?;
+    } else if let Some(s) = header.skills.iter().find(|s| s.admit.is_some() || s.requests.is_some()) {
+        // Both are measured with the router's φ; without it they say nothing.
+        return Err(perr(format!("skill '{}': admit / requests need a router in the file", s.id)));
     }
     Ok(())
 }
@@ -2365,6 +2403,33 @@ fn validate_router(header: &CmfHeader, r: &RouterPolicy) -> Result<(), CmfError>
         check_desc("router.keyless.chat", &k.chat)?;
     }
     for s in header.skills.iter().filter(|s| s.is_v2()) {
+        if let Some(a) = s.admit {
+            if !(a.is_finite() && a > 0.0) {
+                return Err(perr(format!("skill '{}': admit {a} must be finite and > 0", s.id)));
+            }
+        }
+        if let Some(q) = &s.requests {
+            let who = format!("skill '{}': requests", s.id);
+            if q.kinds.len() < 2 {
+                return Err(perr(format!("{who}: {} kinds, at least 2", q.kinds.len())));
+            }
+            for (kind, d) in &q.kinds {
+                check_desc(&format!("{who} '{kind}'"), d)?;
+                // f16 values in base64: hidden for the mean, rank · hidden for the basis.
+                let b64 = |values: usize| (2 * values).div_ceil(3) * 4;
+                let hidden = header.arch.hidden_size;
+                if d.rank == 0 || d.mean.len() != b64(hidden) || d.basis.len() != b64(d.rank * hidden) {
+                    return Err(perr(format!("{who} '{kind}': not a topology of rank {} over {hidden} values", d.rank)));
+                }
+            }
+            if let Some(g) = q.grants.iter().find(|g| !q.kinds.contains_key(*g)) {
+                return Err(perr(format!("{who}: grants '{g}', which is no kind")));
+            }
+            let sane = |v: f32| v.is_finite() && v >= 0.0;
+            if !sane(q.margin) || !sane(q.apart) || !q.limit.is_none_or(|l| sane(l) && l > 0.0) {
+                return Err(perr(format!("{who}: margin {} / apart {} / limit {:?}", q.margin, q.apart, q.limit)));
+            }
+        }
         if let Some(sel) = &s.selection {
             check_desc(&format!("skill '{}'", s.id), sel)?;
             // A `proj_replace` record runs wholly on its own lane and φ is
