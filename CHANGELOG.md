@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Nemotron-H as a text model: `cortiq convert` packs NVIDIA's `NemotronHForCausalLM` checkpoints (Nemotron 3 Nano
+  30B-A3B and models post-trained from it, such as Nemotron-Labs Cascade-3-30B-A3B) as `q8_2f` (every matrix in 8 bits)
+  or `q4tp` (routed experts in 4 bits, the rest in 8). `run`, `serve`, `bench` and `loglik` run them on the card
+  through wgpu (Vulkan, DX12, Metal) — the whole token in one fused pass, the prompt in batched passes — and on the
+  processor without one. A card that holds only some of the routed experts computes the others on the processor and
+  keeps the busy ones; the server holds one conversation and continues it from the tokens it has already read.
+  `loglik` scores them by their own forward, a request at a time: the host trie walk cannot rewind a Mamba state.
+- The web interface shows the running server's version beside its name on every page.
+- Nemotron-H on Apple silicon runs on the GPU by default when the file fits Metal's working set: the routed experts
+  are read in place from the file's mapping (no copy), the frame is built and made resident while the model loads, its
+  kernels skip the workgroup-memory zeroing, and prompts go in passes of 512 positions through an expert kernel that
+  keeps four rows in flight. MacBook Air M4 24 GB, Cascade-3 q4tp: decode 23–25 → 31–32 tok/s (`run`), 15.4 → 26.3
+  tok/s (`serve`, short chat), a 467-token prompt 5.6–6.4 → 4.2 s, the same greedy text. Cards are unchanged.
+
 ## [0.9.59] — 2026-12-20
 
 ### Added

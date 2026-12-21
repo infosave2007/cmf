@@ -382,9 +382,10 @@ pub fn cmd_loglik(a: LoglikArgs<'_>) -> anyhow::Result<()> {
         match p.device_score_decline() {
             None => scorer = "device".into(),
             Some(why) if scorer == "device" => anyhow::bail!("--scorer device: {why}"),
-            // a stack with its own forward on the card: that forward scores it, a request at a time
+            // a stack with its own forward (on the card, or a state the trie walk cannot rewind): that forward
+            // scores it, a request at a time
             Some(_) if p.scores_by_own_forward() => {
-                eprintln!("loglik: this stack is scored by its own forward on the card (--scorer full)");
+                eprintln!("loglik: this stack is scored by its own forward (--scorer full)");
                 scorer = "full".into();
             }
             Some(why) => {

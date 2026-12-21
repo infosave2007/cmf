@@ -212,6 +212,11 @@ pub struct NemotronH {
     pub mtp: Option<Mtp>,
     /// GPTQ calibration: per block, the MoE input rows and routed experts.
     capture: std::sync::Mutex<Option<MoeCapture>>,
+    /// KV capacity of the device frame (positions).
+    pub frame_cap: usize,
+    /// Device bytes the frame leaves to other residents (the audio towers of
+    /// the speech model; a text model leaves the card to the frame).
+    pub frame_reserve: u64,
     /// The device decode frame (wgpu), built on first use; `Err` once refused.
     #[cfg(feature = "gpu")]
     frame: std::sync::Mutex<Option<Result<crate::gpu_wgpu::nemotron::NemoFrame, ()>>>,
@@ -316,6 +321,8 @@ impl NemotronH {
             model: Some(m.clone()),
             hot: Vec::new(),
             capture: std::sync::Mutex::new(None),
+            frame_cap: 65536,
+            frame_reserve: 2_000_000_000,
             #[cfg(feature = "gpu")]
             frame: std::sync::Mutex::new(None),
         })
@@ -805,8 +812,6 @@ impl NemotronH {
 
 #[cfg(feature = "gpu")]
 impl NemotronH {
-    /// KV capacity of the device frame.
-    const FRAME_CAP: usize = 65536;
     /// Greedy tokens per frame submit.
     const FRAME_STEPS: usize = 16;
 
@@ -894,10 +899,9 @@ impl NemotronH {
             embed: q8(&self.embed)?,
             lm_head: q8(&self.lm_head)?,
             final_norm: &self.final_norm,
-            cap: Self::FRAME_CAP,
+            cap: self.frame_cap,
             model: Some(m.clone()),
-            // the audio towers share the card
-            reserve: 2_000_000_000,
+            reserve: self.frame_reserve,
             mtp: self.mtp_desc(),
         })
     }
@@ -955,12 +959,18 @@ impl NemotronH {
             // Unified memory: the frame COPIES the decoder into device
             // buffers next to the mapped file; a host without room for both
             // swaps (measured: 24 GB M4, 2.4 against 9-15 tok/s per-op).
-            if !crate::gpu::discrete() && std::env::var("CMF_NEMO_EXPERT_GB").is_err() {
-                let need = self
-                    .model
-                    .as_ref()
-                    .and_then(|m| std::fs::metadata(&m.path).ok())
-                    .map_or(0, |md| md.len());
+            // A file that fits the working set has its routed experts read
+            // in place instead (`gpu_wgpu::nemotron::inplace`): only the rest
+            // is copied.
+            let need = self
+                .model
+                .as_ref()
+                .and_then(|m| std::fs::metadata(&m.path).ok())
+                .map_or(0, |md| md.len());
+            if !crate::gpu::discrete()
+                && std::env::var("CMF_NEMO_EXPERT_GB").is_err()
+                && !crate::gpu_wgpu::nemotron::inplace(need)
+            {
                 let total = crate::fcd::physical_total_bytes().unwrap_or(u64::MAX);
                 if need.saturating_mul(2) > total {
                     tracing::info!(
@@ -992,6 +1002,18 @@ impl NemotronH {
                 && !f.prepare_verify()
             {
                 tracing::info!("nemotron frame: no two-position verify pass, drafts off");
+            }
+            // the card's first pass makes experts read in place resident
+            // (2.5-5 s on an M4): one step on a zero row here, at the build,
+            // instead of in the first prompt; the seed below overwrites it
+            if let Some(Ok(f)) = slot.as_mut()
+                && f.in_place()
+                && f.full()
+            {
+                let t = std::time::Instant::now();
+                if f.logits(&vec![0f32; self.g.hidden], &mut Vec::new()) {
+                    tracing::info!("nemotron frame: in-place experts resident in {:.1}s", t.elapsed().as_secs_f64());
+                }
             }
         }
         match slot.as_mut() {
@@ -1095,6 +1117,59 @@ impl NemotronH {
             }
         }
         Ok(())
+    }
+
+    /// Whether the device frame holds the sequence (built and seeded).
+    pub fn frame_live(&self) -> bool {
+        matches!(self.frame.lock().unwrap().as_ref(), Some(Ok(_)))
+    }
+
+    /// Positions the device frame holds.
+    pub fn frame_pos(&self) -> Option<usize> {
+        match self.frame.lock().unwrap().as_ref() {
+            Some(Ok(f)) => Some(f.pos),
+            _ => None,
+        }
+    }
+
+    /// Whether every routed expert is on the card (no host completion).
+    pub fn frame_full(&self) -> bool {
+        matches!(self.frame.lock().unwrap().as_ref(), Some(Ok(f)) if f.full())
+    }
+
+    /// Extend the frame's sequence by `rows` (input embeddings) without a
+    /// readback: batched passes when the device takes them, position by
+    /// position otherwise. False: the frame is absent or failed.
+    pub fn frame_extend(&self, rows: &[f32], pool: Option<&Pool>) -> bool {
+        if rows.is_empty() {
+            return self.frame_live();
+        }
+        let mut slot = self.frame.lock().unwrap();
+        let Some(Ok(f)) = slot.as_mut() else {
+            return false;
+        };
+        let batched = std::env::var("CMF_NEMO_BATCH").as_deref() != Ok("0");
+        let mut host = |moe: usize, e: usize, x: &[f32], n: usize| self.complete_rows(moe, e, x, n, pool);
+        (batched && f.feed_batched(rows, Some(&mut host), false, None)) || (f.full() && f.feed(rows))
+    }
+
+    /// One position through the frame with its logits read back (a partial
+    /// bank's misses completed on the host). False: no frame, or it failed.
+    pub fn frame_logits(&self, row: &[f32], out: &mut Vec<f32>, pool: Option<&Pool>) -> bool {
+        let mut slot = self.frame.lock().unwrap();
+        let Some(Ok(f)) = slot.as_mut() else {
+            return false;
+        };
+        if f.full() {
+            let t = std::time::Instant::now();
+            let ok = f.logits(row, out);
+            if std::env::var("CMF_NEMO_PROF").as_deref() == Ok("1") {
+                eprintln!("nemotron logits: pos {}: {:.1} ms", f.pos, t.elapsed().as_secs_f64() * 1e3);
+            }
+            return ok;
+        }
+        let mut complete = |moe: usize, xn: &[f32], picks: &[(usize, f32)], missing: &[usize]| self.complete(moe, xn, picks, missing, pool);
+        f.logits_seg(row, out, &mut complete)
     }
 
     /// Speculative greedy decode with the draft layer: each round verifies
@@ -1254,6 +1329,21 @@ impl NemotronH {
 
 #[cfg(not(feature = "gpu"))]
 impl NemotronH {
+    pub fn frame_live(&self) -> bool {
+        false
+    }
+    pub fn frame_pos(&self) -> Option<usize> {
+        None
+    }
+    pub fn frame_full(&self) -> bool {
+        false
+    }
+    pub fn frame_extend(&self, _rows: &[f32], _pool: Option<&Pool>) -> bool {
+        false
+    }
+    pub fn frame_logits(&self, _row: &[f32], _out: &mut Vec<f32>, _pool: Option<&Pool>) -> bool {
+        false
+    }
     pub fn frame_seed(&self, _st: &State) -> bool {
         false
     }
@@ -1341,10 +1431,11 @@ pub(crate) fn par_rows(pool: Option<&Pool>, rows: usize, f: &(dyn Fn(usize, usiz
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn tiny() -> NemotronH {
+    /// A random three-block stack (Mamba-2, MoE, attention), vocabulary 4.
+    pub(crate) fn tiny() -> NemotronH {
         let g = Geom {
             hidden: 8,
             vocab: 4,
@@ -1431,6 +1522,8 @@ mod tests {
             hot: Vec::new(),
             mtp: None,
             capture: std::sync::Mutex::new(None),
+            frame_cap: 64,
+            frame_reserve: 0,
             #[cfg(feature = "gpu")]
             frame: std::sync::Mutex::new(None),
         }
