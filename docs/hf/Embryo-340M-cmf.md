@@ -13,15 +13,17 @@ tags: [cmf, cortiq, embryo, small-model, function-calling, tool-use, constant-me
 
 ## English
 
-**Ask your tables in plain words, in English or Russian.** One 675 MB file reads the question and picks the operation and the column; the **cortiq** engine does the arithmetic. Show it one example for a new table, and it answers other questions of that kind, with other numbers, rows and in the other language. What it learned is saved inside the model file. Function calls, exact cards and chat work from the same file.
+**Ask your tables in plain words, in English or Russian.** One 1,049 MB file reads the question and picks the operation and the column; the **cortiq** engine does the arithmetic. Show it one example for a new table, and it answers other questions of that kind, with other numbers, rows and in the other language. What it learned is saved inside the model file. Function calls, exact cards and chat work from the same file. It also says who it is and who made it, in seven languages, and has a second tool lane for Hermes Agent.
 
-[**Try it in the browser**](https://infosave-embryo-340m.hf.space/?lang=en) · [**Download · 675 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [Table memory](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [Setup, server and format](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
+[**Try it in the browser**](https://infosave-embryo-340m.hf.space/?lang=en) · [**Download · 1,049 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [Table memory](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [Setup, server and format](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
 
 | | |
 |---|---:|
 | New questions about tables, after one example per method | **204 of 234 right**, 30 declined, none wrong |
 | Questions with a condition the table cannot apply | **86 of 86 declined** |
-| Function calls, BFCL v4, 1,298 tasks | **37.7%** |
+| Function calls, BFCL v4, 1,298 tasks | **37.9%** |
+| Questions about itself, 7 languages, wording it has not seen | **283 of 322 right**; none of 1,400 commands taken for one |
+| Hermes Agent tool calls, 300 held-out steps | **267 of 300** exact (the file before: 13) |
 | State of one dialogue, 512 to 131,072 tokens | **20.1 MB** |
 | Generation, RTX 3060 · M4 GPU · M4 CPU | **768 · 342 · 225 tok/s** |
 
@@ -30,9 +32,9 @@ tags: [cmf, cortiq, embryo, small-model, function-calling, tool-use, constant-me
 ### Start
 
 ```bash
-cargo install cortiq-cli --version 0.9.53 --features gpu
+cargo install cortiq-cli --version 0.9.60 --features gpu
 curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
-shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
+shasum -a 256 embryo.cmf   # 261e61e6a7c3ab4c013f95f1c10e6b9aaa1d064e15c78a88302b81e42fc8e5d2
 CMF_GPU=0 cortiq selftest embryo.cmf   # the whole file is checked: weights, cards, live questions
 
 cortiq agent embryo.cmf --project demo -p 'Which school has the most pupils in total?' \
@@ -125,10 +127,10 @@ The verifier recomputes the counters and intervals above without running the mod
 
 | file | take it | size | new table questions | BFCL v4 subset, % | RTX 3060 · M4 GPU · M4 CPU, tok/s | perplexity |
 |---|---|---|---|---|---|---|
-| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **to use the model**: computer, server, phone | 675 MB | **204 of 234** | 37.7 | **768 · 342 · 225** | 22.95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | to convert or study the full-precision weights | 1,325 MB | 200 of 234 | 37.8 | 638 · 199 · 177 | 22.89 |
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **to use the model**: computer, server, phone | 1,049 MB | **204 of 234** | 37.9 | **768 · 342 · 225** | 22.95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | to convert or study the full-precision weights | 1,998 MB | 200 of 234 | 38.0 | 638 · 199 · 177 | 22.89 |
 
-Both files hold the same model and everything described above. F16 is twice the size and slower, and it solves tasks no better. Its table memory needs cortiq 0.9.52, the Q8 file works from 0.9.51.
+Both files hold the same model and everything described above; the `hermes` lane was trained on the Q8 core, and the F16 file carries it decoded to F16. F16 is twice the size and slower, and it solves tasks no better. Both need cortiq 0.9.60.
 
 Speed: `cortiq serve`, 80 tokens, median of 15 requests ([all devices and samples](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)); the Q8 file also gives 440 tok/s on the RTX 3060 through Vulkan and 137 on an i9-11900K. M4: MacBook Air 15″, 24 GB. Perplexity: the same 4,096 tokens of English technical text. BFCL: the author's run of 1,298 calls, not the full leaderboard.
 
@@ -145,6 +147,8 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 ```
 
 **Function calls.** Offer functions in the standard `tools` field. The proposed call comes back in `tool_calls`; send its result as a `tool` message and the model writes the answer. The server runs nothing: your application checks the name and the arguments first. `x_cortiq_route` shows which path answered.
+
+**Hermes Agent.** Point Hermes Agent at the same server: its requests go to the `hermes` lane, the others to `tools` or the core. On 300 held-out steps of Hermes conversations it wrote 267 calls exactly as the reference (the file before: 13), on 24 recorded steps 20 (before: 6). It proposes calls; it does not know which change you want. On 160 unseen tasks with real files it finished 12 on its own and wrote an unwanted change in 90: give it read-only tools or confirm every write yourself.
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -204,15 +208,15 @@ The author's own runs, separate from the MetaTool and Hermes experiments above a
 | Check · greedy (% unless shown as counts) | Base | Alpha |
 |---|---|---|
 | IFEval, prompt-level strict | 7.95 | **26.99** |
-| IFEval, instruction-level strict | 11.51 | **40.53** |
-| BFCL v4, 1,298 calls | 25.65 | **37.67** |
-| BFCL v4, live simple | 12.79 | **27.91** |
-| BFCL v4, irrelevance (no tool fits) | 2.08 | **74.58** |
-| BFCL v4, simple Python | **47.50** | 44.00 |
+| IFEval, instruction-level strict | 11.51 | **40.41** |
+| BFCL v4, 1,298 calls | 25.65 | **37.90** |
+| BFCL v4, live simple | 12.79 | **26.74** |
+| BFCL v4, irrelevance (no tool fits) | 2.08 | **75.00** |
+| BFCL v4, simple Python | **47.50** | 44.50 |
 | Set R · 362 agent tasks with cards and engine tools | 123/362 | **139/362** |
 | Set R, questions about command output (table) | 40 of 40 | 39 of 40 |
 
-Base was pretrained on 37.5B tokens. Alpha adds continued pretraining, instruction and tool training, reinforcement and a separate tools path. The alpha column is the published Q8 file with server routing, cortiq 0.9.51, RTX 3060; all 1,298 BFCL answers are the same through the standard `tools` field. The table subset (39/40) is part of Set R, not a score for all agent tasks.
+Base was pretrained on 37.5B tokens. Alpha adds continued pretraining, instruction and tool training, reinforcement and a separate tools path. The alpha column is the published Q8 file of 21.12.2026 with server routing, cortiq 0.9.60, RTX 3060, BFCL through the standard `tools` field. The table subset (39/40) is part of Set R, not a score for all agent tasks.
 
 Some training dialogues used the same instruction types as IFEval. On 541 translated Russian prompts the author measured 23.8% prompt-level strict. On Russian MGSM, 250/250 refers to the language of the `<think>` block, **not** correct solutions.
 
@@ -227,11 +231,11 @@ Some training dialogues used the same instruction types as IFEval. On 541 transl
 | Whole process, 512 → 8,192 tokens | 1.12 → 1.12 GB | 0.34 → 2.52 GB |
 | Decode at 512 tokens, tok/s | 321 | 146 |
 | Decode at 8,192 tokens, tok/s | 293 | 93 |
-| BFCL v4, 1,298 calls | 37.7 | 12.6 |
-| BFCL v4, simple Python | 44.0 | 1.8 |
-| BFCL v4, live simple | 27.9 | 0.4 |
+| BFCL v4, 1,298 calls | 37.9 | 12.6 |
+| BFCL v4, simple Python | 44.5 | 1.8 |
+| BFCL v4, live simple | 26.7 | 0.4 |
 | Set R, 362 agent tasks with cards and engine tools | 139 | 11 |
-| IFEval, prompt and instruction strict | 33.8 | 38.5 |
+| IFEval, prompt and instruction strict | 33.7 | 38.5 |
 | ARC-Easy, acc_norm | 38.6 | 49.1 |
 | ARC-Challenge, acc_norm | 24.2 | 34.0 |
 | MMLU, acc_norm | 26.8 | 32.0 |
@@ -252,6 +256,7 @@ The format matters: Set R tests the agent protocol Embryo was trained for. SmolL
 - **Mixture of experts in every layer**: one of 4 routed experts plus a shared one; the expert is chosen by resonance, the smallest reconstruction error of the token in the expert's subspace (rank 16), with no learned gate.
 - **Clustered output head**: 128 clusters over the vocabulary.
 - **Task router**: the `tools` task is its own copy of the mixer projections, FFN and experts of all 16 layers, trained with the core frozen and stored beside it. The router (φ after layer 7) reads the system turn and the request, compares them with the subspaces of the tool and general requests it was calibrated on, and picks the lane; a request it does not recognise goes to the core. The lane continues the router's pass instead of starting over.
+- **Second lane and ready answers**: `hermes` is a second such copy, trained the same way on Hermes Agent conversations. The router also holds ready answers on five topics (who it is, who made it, the patents, what it can do, a greeting) in seven languages: the smallest reconstruction error picks one, and it is returned without a generated token.
 
 | method | what it does here | U.S. patent application |
 |---|---|---|
@@ -261,7 +266,7 @@ The format matters: Set R tests the agent protocol Embryo was trained for. SmolL
 
 ### Training
 
-From scratch with our own trainer (cortiq-embryo): 37.5 billion tokens of pre-training, then 0.56 billion tokens of continued pre-training (fresh English web text, Russian web text from FineWeb-2, FineMath, Russian and English reasoning and tool-use dialogues from open datasets), then full-model instruction and tool training on agent dialogues with reference cards, function calls, the engine's `calc` and `table` and instruction-following tasks, then one round of reinforcement on the model's own answers verified by checkers. The tools task: the same tool dialogues plus pairs where the needed tool is missing from the list, trained with the core frozen.
+From scratch with our own trainer (cortiq-embryo): 37.5 billion tokens of pre-training, then 0.56 billion tokens of continued pre-training (fresh English web text, Russian web text from FineWeb-2, FineMath, Russian and English reasoning and tool-use dialogues from open datasets), then full-model instruction and tool training on agent dialogues with reference cards, function calls, the engine's `calc` and `table` and instruction-following tasks, then one round of reinforcement on the model's own answers verified by checkers. The tools task: the same tool dialogues plus pairs where the needed tool is missing from the list, trained with the core frozen. The `hermes` lane: 6,906 steps of Hermes Agent conversations made by our generator, every tool result returned by Hermes's own functions on a real folder, trained from the `tools` lane with the core frozen.
 
 Pre-training data: FineWeb-edu, Cosmopedia v2, Russian text, code and technical documentation, OpenThoughts3 reasoning traces, and command-line material (man pages, tldr-pages, Stack Exchange). Part of the tool dialogues was written with a teacher model (Qwen3.8-27B, Apache-2.0); the weights are our own. Reference cards in the measured runs come from tldr-pages (CC BY 4.0). Licences of the command-line sources: [LICENSES.tsv](https://github.com/infosave2007/cmf/blob/master/scripts/hermes-core/LICENSES.tsv).
 
@@ -283,15 +288,17 @@ Apache-2.0. U.S. patent applications filed with the USPTO: No. 19/452,440 (Janua
 
 [English](#english) · **[Русский](#русский)** · [简体中文](#中文)
 
-**Спрашивайте свои таблицы обычными словами, по-русски или по-английски.** Один файл, 675 МБ. Модель читает вопрос и выбирает операцию и колонку, а считает движок **cortiq**. Покажите один пример для новой таблицы, и она ответит на другие такие же вопросы: с другими числами, строками и на другом языке. Выученное хранится в самом файле модели. Из него же работают вызовы функций, точные карточки и чат.
+**Спрашивайте свои таблицы обычными словами, по-русски или по-английски.** Один файл, 1 049 МБ. Модель читает вопрос и выбирает операцию и колонку, а считает движок **cortiq**. Покажите один пример для новой таблицы, и она ответит на другие такие же вопросы: с другими числами, строками и на другом языке. Выученное хранится в самом файле модели. Из него же работают вызовы функций, точные карточки и чат. Модель рассказывает, кто она и кто её создал, на семи языках, и у неё есть вторая ветка инструментов для Hermes Agent.
 
-[**Попробовать в браузере**](https://infosave-embryo-340m.hf.space/?lang=ru) · [**Скачать · 675 МБ**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [Память таблиц](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [Установка, сервер и формат](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
+[**Попробовать в браузере**](https://infosave-embryo-340m.hf.space/?lang=ru) · [**Скачать · 1 049 МБ**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [Память таблиц](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [Установка, сервер и формат](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
 
 | | |
 |---|---:|
 | Новые вопросы к таблицам после одного примера на действие | **204 из 234 верно**, 30 без ответа, неверных нет |
 | Вопросы с условием, которое таблица применить не может | **86 из 86 отклонено** |
-| Вызовы функций, BFCL v4, 1 298 задач | **37,7 %** |
+| Вызовы функций, BFCL v4, 1 298 задач | **37,9 %** |
+| Вопросы о себе, 7 языков, незнакомые формулировки | **283 из 322 верно**; ни одна из 1 400 команд не принята за такой вопрос |
+| Вызовы инструментов Hermes Agent, 300 отложенных шагов | **267 из 300** точно (прежний файл: 13) |
 | Состояние одного диалога, от 512 до 131 072 токенов | **20,1 МБ** |
 | Генерация, RTX 3060 · M4 GPU · M4 CPU | **768 · 342 · 225 ток/с** |
 
@@ -300,9 +307,9 @@ Apache-2.0. U.S. patent applications filed with the USPTO: No. 19/452,440 (Janua
 ### Запуск
 
 ```bash
-cargo install cortiq-cli --version 0.9.53 --features gpu
+cargo install cortiq-cli --version 0.9.60 --features gpu
 curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
-shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
+shasum -a 256 embryo.cmf   # 261e61e6a7c3ab4c013f95f1c10e6b9aaa1d064e15c78a88302b81e42fc8e5d2
 CMF_GPU=0 cortiq selftest embryo.cmf   # проверка всего файла: веса, карточки, живые вопросы
 
 cortiq agent embryo.cmf --project demo -p 'В какой школе больше всего учеников?' \
@@ -395,10 +402,10 @@ python3 embryo-check/benchmarks/verify.py
 
 | файл | для чего | размер | новые вопросы по таблицам | подмножество BFCL v4, % | RTX 3060 · GPU M4 · CPU M4, ток/с | перплексия |
 |---|---|---|---|---|---|---|
-| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **пользоваться моделью**: компьютер, сервер, телефон | 675 МБ | **204 из 234** | 37,7 | **768 · 342 · 225** | 22,95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | перевести в другой формат или изучать веса в полной точности | 1 325 МБ | 200 из 234 | 37,8 | 638 · 199 · 177 | 22,89 |
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **пользоваться моделью**: компьютер, сервер, телефон | 1 049 МБ | **204 из 234** | 37,9 | **768 · 342 · 225** | 22,95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | перевести в другой формат или изучать веса в полной точности | 1 998 МБ | 200 из 234 | 38,0 | 638 · 199 · 177 | 22,89 |
 
-В обоих файлах одна и та же модель и всё, что описано выше. F16 вдвое больше и медленнее, а задачи решает не лучше. Памяти таблиц в F16 нужен cortiq 0.9.52, файл Q8 работает с 0.9.51.
+В обоих файлах одна и та же модель и всё, что описано выше; ветку `hermes` обучали на ядре Q8, в файле F16 она та же, переведённая в F16. F16 вдвое больше и медленнее, а задачи решает не лучше. Обоим файлам нужен cortiq 0.9.60.
 
 Скорость: `cortiq serve`, 80 токенов, медиана 15 запросов ([все устройства и замеры](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)); файл Q8 даёт ещё 440 ток/с на RTX 3060 через Vulkan и 137 на i9-11900K. M4: MacBook Air 15″, 24 ГБ. Перплексия: одни и те же 4 096 токенов английского технического текста. BFCL: авторский прогон 1 298 вызовов, а не полный рейтинг.
 
@@ -415,6 +422,8 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 ```
 
 **Вызов функций.** Передавайте функции в стандартном поле `tools`. Предложенный вызов придёт в `tool_calls`; верните его результат сообщением с ролью `tool`, и модель напишет ответ. Сервер ничего не выполняет: имя и аргументы сначала проверяет ваше приложение. Поле `x_cortiq_route` показывает, какая ветка ответила.
+
+**Hermes Agent.** Направьте Hermes Agent на тот же сервер: его запросы уходят в ветку `hermes`, остальные — в `tools` или ядро. На 300 отложенных шагах разговоров Hermes она написала 267 вызовов точно как в эталоне (прежний файл: 13), на 24 записанных шагах — 20 (прежний: 6). Она предлагает вызовы, но не знает, какое изменение вам нужно. На 160 незнакомых задачах с настоящими файлами она сама довела до конца 12 и в 90 записала ненужное изменение: давайте ей инструменты только для чтения или подтверждайте каждую запись сами.
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -474,15 +483,15 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 | Тест · жадное декодирование (% или число успешных задач) | База | Альфа |
 |---|---|---|
 | IFEval, строгая оценка всего запроса | 7,95 | **26,99** |
-| IFEval, строгая оценка отдельных инструкций | 11,51 | **40,53** |
-| BFCL v4, 1 298 вызовов | 25,65 | **37,67** |
-| BFCL v4, простые запросы к реальным API (live simple) | 12,79 | **27,91** |
-| BFCL v4, ни один инструмент не подходит (irrelevance) | 2,08 | **74,58** |
-| BFCL v4, простые вызовы Python | **47,50** | 44,00 |
+| IFEval, строгая оценка отдельных инструкций | 11,51 | **40,41** |
+| BFCL v4, 1 298 вызовов | 25,65 | **37,90** |
+| BFCL v4, простые запросы к реальным API (live simple) | 12,79 | **26,74** |
+| BFCL v4, ни один инструмент не подходит (irrelevance) | 2,08 | **75,00** |
+| BFCL v4, простые вызовы Python | **47,50** | 44,50 |
 | Набор R · 362 агентские задачи с карточками и инструментами движка | 123/362 | **139/362** |
 | Набор R, вопросы по выводу команд (table) | 40 из 40 | 39 из 40 |
 
-Базовая модель прошла предобучение на 37,5 млрд токенов. Для альфа-версии предобучение продолжили, затем обучили модель следовать инструкциям и вызывать инструменты, провели обучение с подкреплением и добавили отдельную ветку инструментов. Столбец «Альфа» это опубликованный файл Q8 с серверной маршрутизацией, cortiq 0.9.51, RTX 3060; через стандартное поле `tools` все 1 298 ответов BFCL те же. Вопросы по выводу команд (39/40) — лишь часть набора R.
+Базовая модель прошла предобучение на 37,5 млрд токенов. Для альфа-версии предобучение продолжили, затем обучили модель следовать инструкциям и вызывать инструменты, провели обучение с подкреплением и добавили отдельную ветку инструментов. Столбец «Альфа» — опубликованный файл Q8 от 21.12.2026 с серверной маршрутизацией, cortiq 0.9.60, RTX 3060, BFCL через стандартное поле `tools`. Вопросы по выводу команд (39/40) — лишь часть набора R.
 
 В части обучающих диалогов встречались те же типы инструкций, что и в IFEval. На 541 запросе в переводе на русский автор получил 23,8 % при строгой оценке всего запроса. На русском MGSM показатель 250/250 относится к языку блока `<think>`, **не** к числу правильных решений.
 
@@ -497,11 +506,11 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 | Весь процесс, 512 → 8192 токенов | 1,12 → 1,12 ГБ | 0,34 → 2,52 ГБ |
 | Генерация на 512 токенах, ток/с | 321 | 146 |
 | Генерация на 8192 токенах, ток/с | 293 | 93 |
-| BFCL v4, 1298 вызовов | 37,7 | 12,6 |
-| BFCL v4, простой Python | 44,0 | 1,8 |
-| BFCL v4, простые запросы к реальным API (live simple) | 27,9 | 0,4 |
+| BFCL v4, 1298 вызовов | 37,9 | 12,6 |
+| BFCL v4, простой Python | 44,5 | 1,8 |
+| BFCL v4, простые запросы к реальным API (live simple) | 26,7 | 0,4 |
 | Набор R, 362 агентские задачи с карточками и инструментами движка | 139 | 11 |
-| IFEval, строгая оценка запросов и инструкций | 33,8 | 38,5 |
+| IFEval, строгая оценка запросов и инструкций | 33,7 | 38,5 |
 | ARC-Easy, acc_norm | 38,6 | 49,1 |
 | ARC-Challenge, acc_norm | 24,2 | 34,0 |
 | MMLU, acc_norm | 26,8 | 32,0 |
@@ -522,6 +531,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 - **Смесь экспертов на каждом слое.** Один общий эксперт и один из 4 специализированных. Выбор по резонансу: берётся подпространство эксперта (ранг 16), в котором ошибка реконструкции токена минимальна. Отдельного обучаемого механизма выбора нет.
 - **Кластеризованная выходная голова.** Словарь разбит на 128 кластеров.
 - **Маршрутизация задач.** Для ветки `tools` отдельно скопированы проекции миксеров, блоки FFN и эксперты всех 16 слоёв. Ветка обучена при замороженном ядре и хранится рядом с ним. Маршрутизатор (φ после слоя 7) сопоставляет системное сообщение и запрос с подпространствами инструментальных и общих запросов, на которых он откалиброван. Нераспознанный запрос уходит в ядро. Выбранная ветка продолжает вычисления маршрутизатора, не начиная их заново.
+- **Вторая ветка и готовые ответы.** `hermes` — вторая такая копия, обученная так же на разговорах Hermes Agent. В маршрутизаторе есть и готовые ответы на пять тем (кто она, кто её создал, патенты, что она умеет, приветствие) на семи языках: ответ выбирает наименьшая ошибка реконструкции, и он возвращается без сгенерированного токена.
 
 | Метод | Применение в модели | Патентная заявка США |
 |---|---|---|
@@ -531,7 +541,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 
 ### Обучение
 
-Модель обучалась с нуля в собственной системе cortiq-embryo. Предобучение — 37,5 млрд токенов, затем ещё 0,56 млрд токенов на свежих английских веб-текстах, русском корпусе FineWeb-2, FineMath и открытых русских и английских диалогах с рассуждениями и вызовами инструментов. Затем все веса обучали на диалогах агента со справочными карточками, вызовами функций, операциями `calc` и `table` движка и задачами на выполнение инструкций. Следом прошёл один раунд обучения с подкреплением на собственных ответах модели, прошедших проверку. Для отдельной ветки инструментов ядро заморозили, а к тем же диалогам добавили пары, где нужного инструмента нет в списке.
+Модель обучалась с нуля в собственной системе cortiq-embryo. Предобучение — 37,5 млрд токенов, затем ещё 0,56 млрд токенов на свежих английских веб-текстах, русском корпусе FineWeb-2, FineMath и открытых русских и английских диалогах с рассуждениями и вызовами инструментов. Затем все веса обучали на диалогах агента со справочными карточками, вызовами функций, операциями `calc` и `table` движка и задачами на выполнение инструкций. Следом прошёл один раунд обучения с подкреплением на собственных ответах модели, прошедших проверку. Для отдельной ветки инструментов ядро заморозили, а к тем же диалогам добавили пары, где нужного инструмента нет в списке. Ветка `hermes`: 6 906 шагов разговоров Hermes Agent из нашего генератора, каждый результат инструмента вернули собственные функции Hermes на настоящей папке; обучена из ветки `tools` при замороженном ядре.
 
 Данные предобучения: FineWeb-edu, Cosmopedia v2, русские тексты, код и техническая документация, примеры рассуждений OpenThoughts3 и материалы по командной строке (страницы man, tldr-pages, Stack Exchange). Часть диалогов с инструментами составлена с помощью модели-учителя Qwen3.8-27B (Apache-2.0). Веса собственные. Справочные карточки в измерениях взяты из tldr-pages (CC BY 4.0). Лицензии источников по командной строке: [LICENSES.tsv](https://github.com/infosave2007/cmf/blob/master/scripts/hermes-core/LICENSES.tsv).
 
@@ -553,15 +563,17 @@ Apache-2.0. Заявки на патенты США, поданные в USPTO: 
 
 [English](#english) · [Русский](#русский) · **[简体中文](#中文)**
 
-**用日常语言（英语或俄语）询问你的表格。** 只需一个 675 MB 的文件：模型读懂问题并选择运算和列，由 **cortiq** 引擎完成计算。为新表格给出一个示例，它就能回答同类的其他问题，数字、行和语言都可以不同。学到的内容保存在模型文件内。函数调用、精确卡片和对话也使用同一个文件。
+**用日常语言（英语或俄语）询问你的表格。** 只需一个 1,049 MB 的文件：模型读懂问题并选择运算和列，由 **cortiq** 引擎完成计算。为新表格给出一个示例，它就能回答同类的其他问题，数字、行和语言都可以不同。学到的内容保存在模型文件内。函数调用、精确卡片和对话也使用同一个文件。它还能用七种语言说明自己是谁、由谁创造，并有一条供 Hermes Agent 使用的第二工具分支。
 
-[**在浏览器中试用**](https://infosave-embryo-340m.hf.space/?lang=zh) · [**下载 · 675 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [表格记忆](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [安装、服务器与格式](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
+[**在浏览器中试用**](https://infosave-embryo-340m.hf.space/?lang=zh) · [**下载 · 1,049 MB**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) · [表格记忆](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/FIELD.md) · [安装、服务器与格式](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)
 
 | | |
 |---|---:|
 | 每种方法只给一个示例后，关于表格的新问题 | **234 题中答对 204 题**，30 题未作答，无错误答案 |
 | 带有表格无法处理的条件的问题 | **86 题全部拒绝** |
-| 函数调用，BFCL v4，1,298 题 | **37.7%** |
+| 函数调用，BFCL v4，1,298 题 | **37.9%** |
+| 关于它自己的问题，7 种语言，未见过的问法 | **322 题答对 283 题**；1,400 条命令无一被误认为此类问题 |
+| Hermes Agent 工具调用，300 个留出步骤 | **267 / 300** 完全正确（旧文件：13） |
 | 单个对话的状态，512 至 131,072 个 token | **20.1 MB** |
 | 生成速度，RTX 3060 · M4 GPU · M4 CPU | **768 · 342 · 225 token/秒** |
 
@@ -570,9 +582,9 @@ Apache-2.0. Заявки на патенты США, поданные в USPTO: 
 ### 开始使用
 
 ```bash
-cargo install cortiq-cli --version 0.9.53 --features gpu
+cargo install cortiq-cli --version 0.9.60 --features gpu
 curl -fL -o embryo.cmf https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf
-shasum -a 256 embryo.cmf   # f93453b6013c236d0adf796bc8ca67f9763549b1ca92b59d7c42eecaefee1538
+shasum -a 256 embryo.cmf   # 261e61e6a7c3ab4c013f95f1c10e6b9aaa1d064e15c78a88302b81e42fc8e5d2
 CMF_GPU=0 cortiq selftest embryo.cmf   # 检查整个文件：权重、卡片、实时问题
 
 cortiq agent embryo.cmf --project demo -p 'Which school has the most pupils in total?' \
@@ -665,10 +677,10 @@ python3 embryo-check/benchmarks/verify.py
 
 | 文件 | 用途 | 大小 | 新的表格问题 | BFCL v4 子集，% | RTX 3060 · M4 GPU · M4 CPU，token/秒 | 困惑度 |
 |---|---|---|---|---|---|---|
-| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **使用模型**：电脑、服务器、手机 | 675 MB | **204 / 234** | 37.7 | **768 · 342 · 225** | 22.95 |
-| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 转换格式或研究全精度权重 | 1,325 MB | 200 / 234 | 37.8 | 638 · 199 · 177 | 22.89 |
+| [**embryo-340m-alpha-tools-q8_2f.cmf**](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-q8_2f.cmf) | **使用模型**：电脑、服务器、手机 | 1,049 MB | **204 / 234** | 37.9 | **768 · 342 · 225** | 22.95 |
+| [embryo-340m-alpha-tools-f16.cmf](https://huggingface.co/infosave/Embryo-340M-cmf/resolve/main/embryo-340m-alpha-tools-f16.cmf) | 转换格式或研究全精度权重 | 1,998 MB | 200 / 234 | 38.0 | 638 · 199 · 177 | 22.89 |
 
-两个文件是同一个模型，都包含上述全部功能。F16 大一倍、更慢，完成任务的能力并不更强。F16 的表格记忆需要 cortiq 0.9.52，Q8 文件从 0.9.51 起即可使用。
+两个文件是同一个模型，都包含上述全部功能；`hermes` 分支在 Q8 核心上训练，F16 文件中是同一分支转换为 F16。F16 大一倍、更慢，完成任务的能力并不更强。两个文件都需要 cortiq 0.9.60。
 
 速度：`cortiq serve`，80 个 token，15 次请求的中位数（[全部设备与样本](https://github.com/infosave2007/cmf/blob/master/docs/hf/embryo-340m/ONE.md)）；Q8 文件在 RTX 3060 上通过 Vulkan 为 440 token/秒，在 i9-11900K 上为 137。M4：MacBook Air 15 英寸，24 GB。困惑度均在同一段 4,096 个 token 的英文技术文本上测得。BFCL 为作者对 1,298 次调用的评测，不是完整榜单。
 
@@ -685,6 +697,8 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 ```
 
 **函数调用。** 在标准的 `tools` 字段中提供函数。模型建议的调用在 `tool_calls` 中返回；将结果以 `tool` 角色的消息发回，模型就会写出回答。服务器不执行任何操作：函数名和参数须先由你的应用程序核对。`x_cortiq_route` 显示由哪个分支作答。
+
+**Hermes Agent。** 把 Hermes Agent 指向同一个服务器：它的请求进入 `hermes` 分支，其他请求进入 `tools` 或核心。在 Hermes 对话的 300 个留出步骤中，它有 267 个调用与参考完全一致（旧文件：13），在 24 个录制步骤中为 20 个（旧文件：6）。它只提出调用，并不知道你想要哪种修改。在 160 个使用真实文件的新任务中，它独自完成 12 个，并在 90 个中写入了不需要的修改：请只给它只读工具，或亲自确认每一次写入。
 
 ```bash
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -744,15 +758,15 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 | 测试 · 贪心解码（未标明次数时为百分比） | 基座 | Alpha |
 |---|---|---|
 | IFEval，提示级严格评分 | 7.95 | **26.99** |
-| IFEval，指令级严格评分 | 11.51 | **40.53** |
-| BFCL v4，1,298 次调用 | 25.65 | **37.67** |
-| BFCL v4，简单真实请求（live simple） | 12.79 | **27.91** |
-| BFCL v4，无适用工具（irrelevance） | 2.08 | **74.58** |
-| BFCL v4，简单 Python 调用 | **47.50** | 44.00 |
+| IFEval，指令级严格评分 | 11.51 | **40.41** |
+| BFCL v4，1,298 次调用 | 25.65 | **37.90** |
+| BFCL v4，简单真实请求（live simple） | 12.79 | **26.74** |
+| BFCL v4，无适用工具（irrelevance） | 2.08 | **75.00** |
+| BFCL v4，简单 Python 调用 | **47.50** | 44.50 |
 | R 集 · 362 个使用卡片与引擎工具的智能体任务 | 123/362 | **139/362** |
 | R 集，关于命令输出的问题（table） | 40/40 | 39/40 |
 
-基座模型在 375 亿个 token 上完成预训练。Alpha 版又进行了继续预训练、指令与工具训练和强化学习，并增加了独立的工具分支。alpha 一列为已发布的 Q8 文件，使用服务器路由，cortiq 0.9.51，RTX 3060；通过标准 `tools` 字段得到的 1,298 个 BFCL 回答完全相同。命令输出问题（39/40）只是 R 集的一部分，不代表所有智能体任务的成绩。
+基座模型在 375 亿个 token 上完成预训练。Alpha 版又进行了继续预训练、指令与工具训练和强化学习，并增加了独立的工具分支。alpha 一列为 2026 年 12 月 21 日发布的 Q8 文件，使用服务器路由，cortiq 0.9.60，RTX 3060，BFCL 通过标准 `tools` 字段。命令输出问题（39/40）只是 R 集的一部分，不代表所有智能体任务的成绩。
 
 一些训练对话采用了与 IFEval 相同类型的指令。在 541 条译成俄语的提示上，作者测得提示级严格得分为 23.8%。俄语 MGSM 的 250/250 指 `<think>` 块使用了俄语，**不是**答对的题数。
 
@@ -767,11 +781,11 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 | 整个进程，512 → 8,192 token | 1.12 → 1.12 GB | 0.34 → 2.52 GB |
 | 512 token 时解码，token/秒 | 321 | 146 |
 | 8,192 token 时解码，token/秒 | 293 | 93 |
-| BFCL v4，1,298 次调用 | 37.7 | 12.6 |
-| BFCL v4，简单 Python | 44.0 | 1.8 |
-| BFCL v4，简单真实请求（live simple） | 27.9 | 0.4 |
+| BFCL v4，1,298 次调用 | 37.9 | 12.6 |
+| BFCL v4，简单 Python | 44.5 | 1.8 |
+| BFCL v4，简单真实请求（live simple） | 26.7 | 0.4 |
 | R 集，362 个带卡片与引擎工具的智能体任务 | 139 | 11 |
-| IFEval，提示级与指令级严格 | 33.8 | 38.5 |
+| IFEval，提示级与指令级严格 | 33.7 | 38.5 |
 | ARC-Easy，acc_norm | 38.6 | 49.1 |
 | ARC-Challenge，acc_norm | 24.2 | 34.0 |
 | MMLU，acc_norm | 26.8 | 32.0 |
@@ -792,6 +806,7 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 - **每层都有混合专家。** 使用一个共享专家，再从 4 个候选专家中选择一个。共振路由选择使 token 在专家子空间（秩为 16）内重构误差最小的专家，不需要可学习的门控。
 - **聚类输出头。** 将词表分为 128 个簇。
 - **任务路由器。** `tools` 分支单独保存了全部 16 层的混合层投影、FFN 和专家副本，在冻结核心的情况下训练，与核心一同存放。路由器（第 7 层后的 φ）读取系统消息和请求，与校准时得到的工具请求及通用请求子空间进行比较，再选择分支。无法识别的请求默认交给核心。所选分支接着路由器的计算继续处理，不必从头开始。
+- **第二分支与现成回答。** `hermes` 是第二份同样的副本，以同样方式在 Hermes Agent 对话上训练。路由器还保存了七种语言、五个主题（它是谁、谁创造了它、专利、它能做什么、问候）的现成回答：由最小重构误差选出，不生成任何 token 直接返回。
 
 | 方法 | 在本模型中的作用 | 美国专利申请号 |
 |---|---|---|
@@ -801,7 +816,7 @@ API 端点：`/v1/chat/completions`、`/v1/completions`、`/v1/models` 和 `/hea
 
 ### 训练过程
 
-我们使用自有训练器 cortiq-embryo 从零开始训练。先在 375 亿个 token 上预训练，再用 5.6 亿个 token 继续预训练，内容包括新的英文网页文本、FineWeb-2 俄文网页文本、FineMath，以及公开数据集中的俄英推理和工具使用对话。接着进行全参数指令与工具训练，使用带参考卡片的智能体对话、函数调用、引擎的 `calc` 和 `table` 以及指令遵循任务。随后对通过判定器验证的模型自身回答进行一轮强化学习。训练独立工具分支时冻结核心，使用同一批工具对话，并补充列表中缺少所需工具的配对样本。
+我们使用自有训练器 cortiq-embryo 从零开始训练。先在 375 亿个 token 上预训练，再用 5.6 亿个 token 继续预训练，内容包括新的英文网页文本、FineWeb-2 俄文网页文本、FineMath，以及公开数据集中的俄英推理和工具使用对话。接着进行全参数指令与工具训练，使用带参考卡片的智能体对话、函数调用、引擎的 `calc` 和 `table` 以及指令遵循任务。随后对通过判定器验证的模型自身回答进行一轮强化学习。训练独立工具分支时冻结核心，使用同一批工具对话，并补充列表中缺少所需工具的配对样本。`hermes` 分支：由我们的生成器制作的 6,906 个 Hermes Agent 对话步骤，每个工具结果都由 Hermes 自己的函数在真实文件夹上返回；在冻结核心的情况下从 `tools` 分支继续训练。
 
 预训练数据包括 FineWeb-edu、Cosmopedia v2、俄文文本、代码和技术文档、OpenThoughts3 推理轨迹及命令行资料（man 手册、tldr-pages、Stack Exchange）。部分工具对话由教师模型 Qwen3.8-27B（Apache-2.0）协助编写。权重由我们自行训练。评测中的参考卡片来自 tldr-pages（CC BY 4.0）。命令行资料的许可证见 [LICENSES.tsv](https://github.com/infosave2007/cmf/blob/master/scripts/hermes-core/LICENSES.tsv)。
 
