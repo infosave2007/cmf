@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plain text do not outweigh short answers. Without it, the whole row, as before.
 - `replace_skill` (an example of `cortiq-core`): one skill of a file with the weights of a later training, everything else
   byte-identical.
+- `graft_lane` (an example of `cortiq-engine`): a task lane from another codec of the same master trunk, its matrices decoded
+  from the donor into the codec of the file's own lane of that kind; everything in the file stays byte-identical.
 
 ### Changed
 - Embryo goes back to the turn a request shares with the last one, the system text with its functions or the header of the
