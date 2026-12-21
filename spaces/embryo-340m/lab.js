@@ -224,9 +224,9 @@ function drawCharts() {
   const names = ["Embryo", "SmolLM2"];
   const pct = n => [n, n + "%"];
   scoreGrid(author, names, [
-    ["BFCL v4", pct(37.7), pct(12.6)],
+    ["BFCL v4", pct(37.9), pct(12.6)],
     ["Set R", [139/362*100, "139/362"], [11/362*100, "11/362"]],
-    ["IFEval", pct(33.8), pct(38.5)],
+    ["IFEval", pct(33.7), pct(38.5)],
     ["MMLU", pct(26.8), pct(32)]
   ]);
   author.append(el("b", "caption", L("speed")));

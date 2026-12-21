@@ -28,7 +28,7 @@ tags:
 
 [Live demo](https://infosave-embryo-340m.hf.space/) · [Benchmarks](https://infosave-embryo-340m.hf.space/#measured) · [Which quantity](https://infosave-embryo-340m.hf.space/#roles) · [Model & weights](https://huggingface.co/infosave/Embryo-340M-cmf)
 
-Ask a question about a table in your own words, in English or Russian, and change any number. **Embryo reads the question; cortiq computes.** Everything runs from one 675 MB model file.
+Ask a question about a table in your own words, in English or Russian, and change any number. **Embryo reads the question; cortiq computes.** Everything runs from one 1,049 MB model file.
 
 - **Table memory**: four ready topics (theatres, schools, hotels, orchards) with 60 methods, each taught with one English question. A question with an extra condition is not answered; a word the topic does not know is named, with an offer of the plain wording when the model could read the question.
 - **Teach your own**: name the columns in English and Russian, ask one question, confirm what the model understood. The method is written into a temporary copy of the file (about 300 bytes), and a new process answers in the other language. Copies are deleted after 15 minutes. Do not enter private data.
@@ -36,7 +36,7 @@ Ask a question about a table in your own words, in English or Russian, and chang
 
 **Tool calls.** Change four numbers and inspect the call. Try a sum, pick the longest log or count files larger than 2,692 bytes. File listings are synthetic. The model receives an English task, not the expected answer. Terminal calls are suggestions only; no shell commands are executed.
 
-- **Live**: Q8_2f on CPU, cortiq 0.9.53, greedy decoding. A demo passes only with a matching executed table call, result **and** final answer. The original 83 examples (Set R, BFCL, IFEval, EN/RU) were selected from previously solved cases. They are not a benchmark estimate. Chat is experimental. Do not send secrets.
+- **Live**: Q8_2f on CPU, cortiq 0.9.60, greedy decoding. A demo passes only with a matching executed table call, result **and** final answer. The original 83 examples (Set R, BFCL, IFEval, EN/RU) were selected from previously solved cases. They are not a benchmark estimate. Chat is experimental. Do not send secrets.
 - **Chat**: chips and typed messages use the same path. Each question goes to the model on its own (up to 1,500 characters); “Follow up” under an answer sends that question and answer with the next message. Incomplete streams and tool-only output cannot be followed up.
 - **Number changes**: 23/24 in one local macOS CPU run; eight variations per fixed question, seed 3402026. Not a test of unseen phrasing. The recorded miss selected the wrong row name. Open a case from Benchmarks and run it again. [All 24 rows](https://huggingface.co/spaces/infosave/embryo-340m/blob/main/probe_results.json).
 - **Comparisons**: author measurements vs SmolLM2, published Qwen and Granite context (different protocols), and a separate supervised Hermes memory experiment. Hermes is **not** running in this Space. [Methods and counters](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.md).
@@ -68,7 +68,7 @@ The UI exposes only the public test view. POST /api/probe accepts a JSON object 
 
 [Демо](https://infosave-embryo-340m.hf.space/?lang=ru) · [Бенчмарки](https://infosave-embryo-340m.hf.space/?lang=ru#measured) · [Какая величина](https://infosave-embryo-340m.hf.space/?lang=ru#roles) · [Модель и веса](https://huggingface.co/infosave/Embryo-340M-cmf#русский)
 
-Задайте вопрос о таблице своими словами, по-русски или по-английски, и меняйте любые числа. **Embryo читает вопрос, cortiq считает.** Всё работает из одного файла модели, 675 МБ.
+Задайте вопрос о таблице своими словами, по-русски или по-английски, и меняйте любые числа. **Embryo читает вопрос, cortiq считает.** Всё работает из одного файла модели, 1 049 МБ.
 
 - **Память таблиц.** Четыре готовые темы (театры, школы, отели, сады), 60 действий, каждому научили одним английским вопросом. На вопрос с лишним условием ответа не будет. Незнакомое слово модель назовёт, а если вопрос удалось прочитать, предложит обычную формулировку.
 - **Научите своей таблице.** Назовите колонки по-английски и по-русски, задайте один вопрос и подтвердите, что модель поняла верно. Действие записывается во временную копию файла (около 300 байт), и новый процесс отвечает на другом языке. Копии удаляются через 15 минут. Не вводите личные данные.
@@ -76,7 +76,7 @@ The UI exposes only the public test view. POST /api/probe accepts a JSON object 
 
 **Вызовы инструментов.** Поменяйте четыре числа и посмотрите на вызов. Сложите число строк в двух журналах, найдите файл с наибольшим числом строк или посчитайте файлы размером более 2692 байт. Данные вымышлены. Модель получает задание на английском без эталонного ответа. Команды терминала остаются предложениями и не выполняются.
 
-- **Живой запуск.** Q8_2f на CPU, cortiq 0.9.53, жадное декодирование. Для успеха нужны верный вызов table с правильными аргументами, верный результат движка и окончательный ответ. 83 исходных примера (Set R, BFCL, IFEval на английском и русском) выбраны из ранее решённых. Это не оценка на всём тесте. Чат экспериментальный. Не отправляйте секреты.
+- **Живой запуск.** Q8_2f на CPU, cortiq 0.9.60, жадное декодирование. Для успеха нужны верный вызов table с правильными аргументами, верный результат движка и окончательный ответ. 83 исходных примера (Set R, BFCL, IFEval на английском и русском) выбраны из ранее решённых. Это не оценка на всём тесте. Чат экспериментальный. Не отправляйте секреты.
 - **Чат.** Кнопки и ввод с клавиатуры работают одинаково. В запрос входит до семи завершённых пар реплик (32 КиБ на запрос, 1500 символов на сообщение). Под ответом видно, сколько пар передано. Оборванные ответы и предложения вызова не попадают в историю. «Новый диалог» очищает историю на странице. Наличие контекста не гарантирует правильный ответ.
 - **Новые числа.** Локально на CPU macOS пройдены 23/24 проверки. По восемь вариантов на три неизменные формулировки, зерно 3402026. В единственном промахе выбрано неверное имя строки. Откройте пример из «Бенчмарков» и повторите. [Все 24 случая](https://huggingface.co/spaces/infosave/embryo-340m/blob/main/probe_results.json).
 - **Сравнения.** Авторские измерения со SmolLM2, опубликованные данные Qwen и Granite с другой методикой, отдельный опыт с памятью Hermes под контролем оператора. В Space **не запущен Hermes**. [Методика и результаты](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.ru.md).
@@ -108,7 +108,7 @@ python3 evaluate_probes.py --port 7860
 
 [现场演示](https://infosave-embryo-340m.hf.space/?lang=zh) · [评测](https://infosave-embryo-340m.hf.space/?lang=zh#measured) · [哪个量](https://infosave-embryo-340m.hf.space/?lang=zh#roles) · [模型与权重](https://huggingface.co/infosave/Embryo-340M-cmf#中文)
 
-用自己的话（英语或俄语）询问表格，并可修改任何数字。**Embryo 理解问题，cortiq 负责计算。** 全部由一个 675 MB 的模型文件完成。
+用自己的话（英语或俄语）询问表格，并可修改任何数字。**Embryo 理解问题，cortiq 负责计算。** 全部由一个 1,049 MB 的模型文件完成。
 
 - **表格记忆。** 四个现成主题（剧院、学校、酒店、果园），共 60 种方法，每种只用一个英文问题教会。带有额外条件的问题不会作答；遇到不认识的词会指出来，若仍能读懂问题，则给出常规问法供选择。
 - **教它你自己的表格。** 用英语和俄语写出列名，提一个问题，确认模型的理解。方法会写入文件的临时副本（约 300 字节），随后新进程用另一种语言回答。副本 15 分钟后删除。请勿输入私人数据。
@@ -116,7 +116,7 @@ python3 evaluate_probes.py --port 7860
 
 **工具调用。** 改动四个数字并查看调用过程。可以把两个日志文件的行数相加，找出行数最多的文件，或统计大于 2692 字节的文件数。文件列表为模拟数据，模型只接收英文任务，不会收到标准答案。终端命令只是建议，不会执行。
 
-- **现场运行。** CPU 上的 Q8_2f，cortiq 0.9.53，贪心解码。只有实际执行的 table 调用、参数、引擎结果与最终答案全部正确才算通过。原有的 83 个英俄示例（Set R、BFCL、IFEval）选自过去答对的样本，不代表完整评测分数。对话为实验功能，请勿提交敏感信息。
+- **现场运行。** CPU 上的 Q8_2f，cortiq 0.9.60，贪心解码。只有实际执行的 table 调用、参数、引擎结果与最终答案全部正确才算通过。原有的 83 个英俄示例（Set R、BFCL、IFEval）选自过去答对的样本，不代表完整评测分数。对话为实验功能，请勿提交敏感信息。
 - **对话。** 示例按钮和手动输入使用同一路径。当前请求最多携带七轮完整问答，整个请求不超过 32 KiB，每条消息不超过 1500 个字符。回复下方显示实际发送的轮数。中断的回复和工具提议不会写入历史。新对话清除页面中的历史。提供上下文不保证答案正确。
 - **数字变化。** 本地 macOS CPU 的一次测试通过 23/24。三个固定问题各八组数字，种子 3402026，未测试新措辞。唯一的失败选错了行名。可以在评测页打开并重跑。[全部 24 条记录](https://huggingface.co/spaces/infosave/embryo-340m/blob/main/probe_results.json)。
 - **对比。** 作者与 SmolLM2 的对比、来自不同协议的 Qwen 和 Granite 论文结果、单独的人工监督 Hermes 记忆实验。Space **没有运行 Hermes**。[方法与结果](https://huggingface.co/infosave/Embryo-340M-cmf/blob/main/benchmarks/BENCHMARKS.zh.md)。

@@ -15,8 +15,8 @@ SPACE = "https://huggingface.co/spaces/infosave/embryo-340m/resolve/9123c6bf80f3
 MODEL = "https://huggingface.co/infosave/Embryo-340M-cmf/resolve"
 # Path -> (byte limit, SHA-256). No directory listing, implicit credentials or model weights.
 ASSETS = {
-    "tests.json": (211451, "bb9e186affa54e71a7d6335b43d2102a73ed20fc45420a965487199643b3c22e"),
-    "tests.public.json": (44160, "48693600a656105ecb0c3dbe75800208b5acc68bbfd56b286e997d0283e57ee6"),
+    "tests.json": (211153, "0178540b6bc813d0f150a09fd5e19cdfe3402dbdcc4c2f88e485a7ae53094444"),
+    "tests.public.json": (44082, "a8e8df3674cd8722308068c1ca396840fb597fefe5615ff2b3b1fd0e018a4819"),
     "ifeval_pkg/__init__.py": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
     "ifeval_pkg/evaluation_lib.py": (6968, "1b192a69fd387f8e47be0b63c97470875e45688e2941cd12b98e0c8270f6f86b"),
     "ifeval_pkg/instructions.py": (55146, "571df93b6d725a248f2d58abc709a6f62cab38a69f0dac874dbd1ab0f753ad3a"),

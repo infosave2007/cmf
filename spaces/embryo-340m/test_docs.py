@@ -29,7 +29,7 @@ class TestDocumentation(unittest.TestCase):
 
                                "cortiq memory remember", "CMF_GPU=cuda", "CMF_GPU=wgpu",
                                "CMF_GPU=1", "CMF_GPU=0", "401/995", "558/995", "231/995", "64/80", "47/80",
-                               "R97", "SmolLM2", "Qwen3", "Granite", "verify.py", "0.9.53", "139/362"):
+                               "R97", "SmolLM2", "Qwen3", "Granite", "verify.py", "0.9.60", "139/362"):
                     self.assertTrue(marker in text, marker)
                 # One file per quantization; the earlier ones are gone.
                 self.assertEqual(len(set(re.findall(r"embryo-340m-[a-z0-9_-]+\.cmf", text))), 2)
@@ -53,7 +53,7 @@ class TestDocumentation(unittest.TestCase):
                 tag = "" if lang == "en" else "." + lang
                 self.assertIn("embryo_o1_demo_" + lang + ".gif", text)
                 self.assertIn("benchmarks-v2" + ("" if lang == "en" else "_" + lang) + ".png", text)
-                for marker in ("sync_assets.py", "evaluate_probes.py", "/api/probe", "/api/table", "3402026", "63", "675"):
+                for marker in ("sync_assets.py", "evaluate_probes.py", "/api/probe", "/api/table", "3402026", "63", "049"):
                     self.assertIn(marker, text)
                 name = "BENCHMARKS" + tag + ".md"
                 self.assertIn("/" + name, text)
