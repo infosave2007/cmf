@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.60] — 2026-12-21
 
 ### Added
 - `cortiq lookup-topics`: ready answers for questions in any wording. One answer per topic and language, example questions,
@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   byte-identical.
 - `graft_lane` (an example of `cortiq-engine`): a task lane from another codec of the same master trunk, its matrices decoded
   from the donor into the codec of the file's own lane of that kind; everything in the file stays byte-identical.
+- Nemotron-H as a text model: `cortiq convert` packs NVIDIA's `NemotronHForCausalLM` checkpoints (Nemotron 3 Nano
+  30B-A3B and models post-trained from it, such as Nemotron-Labs Cascade-3-30B-A3B) as `q8_2f` (every matrix in 8 bits)
+  or `q4tp` (routed experts in 4 bits, the rest in 8). `run`, `serve`, `bench` and `loglik` run them on the card
+  through wgpu (Vulkan, DX12, Metal) — the whole token in one fused pass, the prompt in batched passes — and on the
+  processor without one. A card that holds only some of the routed experts computes the others on the processor and
+  keeps the busy ones; the server holds one conversation and continues it from the tokens it has already read.
+  `loglik` scores them by their own forward, a request at a time: the host trie walk cannot rewind a Mamba state.
+- The web interface shows the running server's version beside its name on every page.
+- Nemotron-H on Apple silicon runs on the GPU by default when the file fits Metal's working set: the routed experts
+  are read in place from the file's mapping (no copy), the frame is built and made resident while the model loads, its
+  kernels skip the workgroup-memory zeroing, and prompts go in passes of 512 positions through an expert kernel that
+  keeps four rows in flight. MacBook Air M4 24 GB, Cascade-3 q4tp: decode 23–25 → 31–32 tok/s (`run`), 15.4 → 26.3
+  tok/s (`serve`, short chat), a 467-token prompt 5.6–6.4 → 4.2 s, the same greedy text. Cards are unchanged.
 
 ### Changed
 - Embryo goes back to the turn a request shares with the last one, the system text with its functions or the header of the
@@ -43,6 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2.7 → 1.15 s a step on an RTX PRO 4000 (340M, 5 × 4608 tokens), with the same losses.
 
 ### Fixed
+- Qwen4 on wgpu: the key-value cache grows by 8 192 positions above 16 384 instead of doubling, and a reset or a cleared
+  cache brings a buffer larger than `CMF_QWEN_KV_SHRINK_CAP` (16 384, `0`: never) back to 4 096. On a 32 GB M5 one
+  conversation past 65 536 tokens had doubled the cache to 131 072 and left every later request in swap, 25–33 → 0.5–1.6
+  tok/s until a restart.
 - A server with ready answers or tables in the file chose the skill without reading the system turn, so a request with
   functions could miss the `tools` skill.
 - `skill-bake` refused held-out records as repeats of training ones when they only held the same runs of four tokens in

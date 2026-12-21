@@ -11,6 +11,7 @@ mod dflash_route;
 mod dialog;
 mod egemma2pack;
 mod nemotron_pack;
+mod nemotron_hpack;
 mod hy4pack;
 mod nemochonk_pack;
 mod maxwellpack;
@@ -9211,6 +9212,10 @@ fn clamp_serve_slots(
         // the card holds one sequence's 48 caches at a time
         return (1, Some("note: inkling2_loop serves with 1 slot"));
     }
+    if arch == "nemotron_h" {
+        // one device frame per model holds one sequence's Mamba-2 states and KV rows
+        return (1, Some("note: nemotron_h serves with 1 slot (the card holds one sequence)"));
+    }
     if arch == "mistral_large5" {
         // One set of caches per process: two conversations at a time would take it from each other and read
         // everything again at every token.
@@ -11098,6 +11103,7 @@ fn read_prompt_ids(path: &std::path::Path) -> anyhow::Result<Vec<u32>> {
 /// arena, the streamed prompt and the MTP draft head — is wgpu's, and the
 /// native Metal default left it on the host with per-layer MoE blocks
 /// (MacBook Pro M5 32 GB, q4tp: decode 8.3 → 23.6 tok/s, drafts accepted).
+/// A Nemotron-H file that fits Apple's GPU working set runs on wgpu too.
 fn prefer_resident_gpu(model_path: &str) {
     if std::env::var_os("CMF_GPU").is_some() {
         return;
@@ -11114,6 +11120,17 @@ fn prefer_resident_gpu(model_path: &str) {
     #[cfg(target_os = "macos")]
     if arch == "qwen4_moe" {
         unsafe { std::env::set_var("CMF_GPU", "wgpu") };
+    }
+    // Nemotron-H on Apple silicon: the wgpu frame with its experts read in
+    // place, when the file fits the GPU's working set (MacBook Air M4 24 GB,
+    // q4tp: decode 23-24 tok/s on the processor, 32.5 on the frame); a larger
+    // file stays on the native default.
+    #[cfg(all(target_os = "macos", feature = "gpu"))]
+    if arch == "nemotron_h" {
+        let bytes = std::fs::metadata(model_path).map_or(u64::MAX, |m| m.len());
+        if cortiq_engine::gpu_wgpu::nemotron::inplace(bytes) {
+            unsafe { std::env::set_var("CMF_GPU", "wgpu") };
+        }
     }
 }
 

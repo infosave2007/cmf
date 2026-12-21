@@ -328,6 +328,9 @@ pub struct Pipeline {
             crate::inkling::State,
         )>,
     >,
+    /// Nemotron-H as a text model (Nemotron 3 Nano, Cascade-3): Mamba-2,
+    /// attention and MoE blocks on its own stack and device frame.
+    pub nemotron_lm: Option<Box<(crate::nemotron_lm::Lm, crate::nemotron_lm::State)>>,
     /// GLM-5.3-Flash owns four mHC streams plus KDA/DSA state.
     pub glm5_next: Option<
         Box<(
@@ -2607,6 +2610,7 @@ impl Pipeline {
             && self.maxwell.is_none()
             && self.nemochonk.is_none()
             && self.inkling.is_none()
+            && self.nemotron_lm.is_none()
             && self.weights.layers.iter().all(|lw| {
                 // LFM2/LFM3's short-conv mixer is two projection GEMMs and
                 // an elementwise conv: the host-driven chunk walk starves
@@ -2897,6 +2901,9 @@ impl Pipeline {
         // Inkling's stack too, and it stands where its own reuse put it.
         if let Some(b) = &self.inkling {
             return b.3.pos == reuse_from;
+        }
+        if let Some(b) = &self.nemotron_lm {
+            return b.1.pos() == reuse_from;
         }
         if self.dory.is_some() || self.graph_prefill_preferred() {
             return true;
@@ -5120,6 +5127,7 @@ impl Pipeline {
             maxwell: None,
             nemochonk: None,
             inkling: None,
+            nemotron_lm: None,
             clover: None,
             clover_stats: clover::CloverStats::default(),
             clover_pen: Default::default(),
@@ -5524,6 +5532,9 @@ impl Pipeline {
         if let Some(b) = &mut self.inkling {
             b.3.forget(b.2.slots());
         }
+        if let Some(b) = &mut self.nemotron_lm {
+            crate::nemotron_lm::reset(&b.0, &mut b.1);
+        }
         self.clear_sequence_state();
         self.drop_turn_marks();
         self.embryo_graph = None;
@@ -5653,6 +5664,7 @@ impl Pipeline {
             && self.maxwell.is_none()
             && self.nemochonk.is_none()
             && self.inkling.is_none()
+            && self.nemotron_lm.is_none()
             && std::env::var("CMF_KV_REUSE").as_deref() != Ok("0")
     }
 
@@ -7224,6 +7236,13 @@ impl Pipeline {
             self.dory_cached_prefix(input_ids)
         } else if self.inkling.is_some() {
             self.inkling_cached_prefix(input_ids, prompt_rows.is_none() && task_mask.is_none())
+        } else if let Some(b) = &mut self.nemotron_lm {
+            if prompt_rows.is_none() && task_mask.is_none() {
+                crate::nemotron_lm::cached_prefix(&b.0, &mut b.1, input_ids)
+            } else {
+                crate::nemotron_lm::reset(&b.0, &mut b.1);
+                0
+            }
         } else {
             let on = !std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0");
             if on
@@ -7294,7 +7313,7 @@ impl Pipeline {
             self.kv_history.truncate(reuse_from);
             self.graph_logits = None;
         }
-        if reuse_from > 0 && self.inkling.is_some() {
+        if reuse_from > 0 && (self.inkling.is_some() || self.nemotron_lm.is_some()) {
             self.kv_history.truncate(reuse_from);
             self.graph_logits = None;
         }
@@ -7974,6 +7993,20 @@ impl Pipeline {
             }
             pos += 1;
             hidden.fill(0.0);
+        }
+        // Nemotron-H: the prompt on its device frame (batched passes), else
+        // on the host; the state continues a held sequence it extends.
+        if mtp.is_none() && pos < input_ids.len() {
+            let mut lg = Vec::new();
+            let taken = match &mut self.nemotron_lm {
+                Some(b) => crate::nemotron_lm::forward_prompt(&b.0, &mut b.1, &input_ids[pos..], pos, input_ids, self.pool.as_deref(), &mut lg),
+                None => 0,
+            };
+            if taken > 0 {
+                pos += taken;
+                self.graph_logits = Some(lg);
+                hidden.fill(0.0);
+            }
         }
         // Inkling-2-Mini: its own looped stack; the prompt on the
         // card's batch graph when it takes it, else a token at a time.
@@ -13669,6 +13702,15 @@ impl Pipeline {
             }
             return Ok(logits);
         }
+        // Nemotron-H: the prompt as generation reads it (the frame's batched
+        // passes, else the host), from a fresh sequence
+        if let Some(b) = &mut self.nemotron_lm {
+            crate::nemotron_lm::reset(&b.0, &mut b.1);
+            let mut logits = Vec::new();
+            crate::nemotron_lm::forward_prompt(&b.0, &mut b.1, ids, 0, ids, self.pool.as_deref(), &mut logits);
+            self.graph_logits = Some(logits.clone());
+            return Ok(logits);
+        }
         // Inkling-2-Mini: the prompt as generation reads it (the card's
         // prompt calls, else host chunks), so bench times that route
         if let Some(b) = &mut self.inkling {
@@ -15354,6 +15396,13 @@ impl Pipeline {
         {
             return Ok(r);
         }
+        // Nemotron-H: the same, through its own stack
+        if task_mask.is_none()
+            && let Some(b) = &mut self.nemotron_lm
+            && let Some(r) = crate::nemotron_lm::nll(&b.0, &mut b.1, ids, start, self.pool.as_deref())
+        {
+            return Ok(r);
+        }
         // Inkling-2-Mini: the same, through its own stack
         if task_mask.is_none()
             && let Some(b) = &mut self.inkling
@@ -15705,6 +15754,7 @@ impl Pipeline {
             || self.maxwell.is_some()
             || self.nemochonk.is_some()
             || self.inkling.is_some()
+            || self.nemotron_lm.is_some()
             || self.dash.is_some()
             || self.dsv41.is_some()
             || self.is_block_diffusion()
@@ -15721,11 +15771,13 @@ impl Pipeline {
         None
     }
 
-    /// Whether the pipeline's own forward is its scorer on a card: a stack the batch graph does not hold, whose
-    /// `nll_ids_from` walks it there in prompt chunks (the Qwen4 family). `loglik --scorer auto` takes `full`
-    /// for it instead of the host trie walk.
+    /// Whether the pipeline's own forward is its scorer: a stack the batch graph does not hold, whose
+    /// `nll_ids_from` walks it in prompt chunks on a card (the Qwen4 family), or whose recurrent state lives
+    /// outside the KV cache the host trie walk rewinds between continuations (Nemotron-H, card or host).
+    /// `loglik --scorer auto` takes `full` for it instead of the host trie walk.
     pub fn scores_by_own_forward(&self) -> bool {
-        self.qwen4_exp.is_some() && crate::gpu::enabled_here() && (crate::gpu::cuda_active() || crate::gpu::wgpu_active())
+        (self.qwen4_exp.is_some() && crate::gpu::enabled_here() && (crate::gpu::cuda_active() || crate::gpu::wgpu_active()))
+            || self.nemotron_lm.is_some()
     }
 
     /// Teacher-forced scores of `ids[start + 1..]` on the device batch
@@ -16697,6 +16749,7 @@ impl Pipeline {
             && self.dsv41.is_none()
             && self.dory.is_none()
             && self.inkling.is_none()
+            && self.nemotron_lm.is_none()
             && self.qwen4_exp.is_none()
             && self.value_blend.is_none()
             && self.gpu_plan.is_none()
@@ -17717,7 +17770,8 @@ impl Pipeline {
         // DeepSeek-V4's hash layers route by TOKEN ID, so the id has to
         // reach the forward. It rides in slot 0 (the forward re-reads the
         // real embedding itself from the table).
-        if self.dsv4.is_some() || self.dsv41.is_some() || self.dory.is_some() || self.qwen4_exp.is_some() || self.glm5_next.is_some() || self.hy4.is_some() || self.maxwell.is_some() || self.nemochonk.is_some() || self.inkling.is_some() {
+        if self.dsv4.is_some() || self.dsv41.is_some() || self.dory.is_some() || self.qwen4_exp.is_some() || self.glm5_next.is_some() || self.hy4.is_some() || self.maxwell.is_some() || self.nemochonk.is_some() || self.inkling.is_some()
+            || self.nemotron_lm.is_some() {
             let mut v = vec![0.0f32; self.hidden_size.max(1)];
             v[0] = id as f32;
             return v;
@@ -19161,6 +19215,9 @@ impl Pipeline {
         }
         if self.inkling.is_some() {
             return Err("network split: the Inkling looped stack is not splittable yet".into());
+        }
+        if self.nemotron_lm.is_some() {
+            return Err("network split: the Nemotron-H stack is not splittable yet".into());
         }
         if self.per_token_stack() {
             return Err(
@@ -21994,6 +22051,7 @@ impl Pipeline {
             || self.maxwell.is_some()
             || self.nemochonk.is_some()
             || self.inkling.is_some()
+            || self.nemotron_lm.is_some()
             || self.per_token_stack()
         {
             return Err(false);
@@ -23575,6 +23633,7 @@ impl Pipeline {
             || self.maxwell.is_some()
             || self.nemochonk.is_some()
             || self.inkling.is_some()
+            || self.nemotron_lm.is_some()
             // Dynamic routing swaps FFN weights mid-sequence under the
             // packed graph; a blend has no single overlay. A STATIC skill
             // (`from_model_with_skill`) is fine: the pack reads the live
@@ -24469,6 +24528,7 @@ impl Pipeline {
                     && self.maxwell.is_none()
                     && self.nemochonk.is_none()
                     && self.inkling.is_none()
+            && self.nemotron_lm.is_none()
                     && !self.per_token_stack())
         );
         // Every plain forward — the whole-token Metal graph (`q1_graph_gpu`
@@ -24511,6 +24571,14 @@ impl Pipeline {
             let mut logits = Vec::new();
             let nc_media = self.nemochonk_media.as_deref();
             crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true, nc_media);
+            self.graph_logits = Some(logits);
+            return vec![0.0; self.hidden_size];
+        }
+        if let Some(b) = &mut self.nemotron_lm {
+            let _ = (task_mask, upto);
+            let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
+            let mut logits = Vec::new();
+            crate::nemotron_lm::forward_token(&b.0, &mut b.1, token_id, position, self.pool.as_deref(), &mut logits, true);
             self.graph_logits = Some(logits);
             return vec![0.0; self.hidden_size];
         }

@@ -110,8 +110,62 @@ pub(crate) fn bank(c: &Ctx, model: &CmfModel, experts: &[(usize, usize, usize)])
     made
 }
 
+/// A Nemotron-H MoE layer's two expert planes (up, down; no gate) read in
+/// place: the page-aligned span around them as two wgpu buffers over the same
+/// pages (one a plane, so each binds at its own offset), each plane's first
+/// expert's offset in it and the stride from one expert to the next. None on
+/// a discrete card, or when the experts are not evenly spaced in the file's
+/// primary mapping with equal lengths at offsets the binding alignment
+/// admits. The caller decides whether it wants them (`nemotron::inplace`).
+pub(crate) fn planes(c: &Ctx, model: &CmfModel, ups: &[&[u8]], downs: &[&[u8]]) -> Option<([wgpu::Buffer; 2], [u64; 2], u64)> {
+    if c.discrete || ups.len() < 2 || ups.len() != downs.len() {
+        return None;
+    }
+    let primary = model.primary_bytes();
+    let (lo, hi) = (primary.as_ptr() as usize, primary.as_ptr() as usize + primary.len());
+    let at = |s: &[u8]| s.as_ptr() as usize;
+    let (u0, ul, d0, dl) = (at(ups[0]), ups[0].len(), at(downs[0]), downs[0].len());
+    let stride = at(ups[1]).checked_sub(u0)?;
+    if stride == 0 || stride % 16 != 0 || ul == 0 || dl == 0 {
+        return None;
+    }
+    for (e, (u, d)) in ups.iter().zip(downs).enumerate() {
+        if at(u) != u0 + e * stride || u.len() != ul || at(d) != d0 + e * stride || d.len() != dl {
+            return None;
+        }
+    }
+    let last = ups.len() - 1;
+    let first = u0.min(d0);
+    // the kernels may read 16 bytes past a plane's end (vec4 views, the code lookup)
+    let end = (u0 + last * stride + ul).max(d0 + last * stride + dl) + 16;
+    let start = first & !(PAGE - 1);
+    let len = (end - start).next_multiple_of(PAGE);
+    if first < lo || start + len > (hi + PAGE - 1) & !(PAGE - 1) {
+        return None;
+    }
+    let align = c.device.limits().min_storage_buffer_offset_alignment.max(4) as u64;
+    let off = [(u0 - start) as u64, (d0 - start) as u64];
+    if off.iter().any(|&o| o % align != 0) {
+        return None;
+    }
+    let lay = Layout { start, len, off: [off[0], off[0], off[1]], stride: stride as u64 };
+    // ONE Metal buffer under both wgpu buffers: Metal makes a command
+    // buffer's buffers resident each on its own, so two over the same pages
+    // would count the span twice against the working set
+    let raw = raw_buffer(c, lay)?;
+    Some(([wrap(c, raw.clone(), lay.len), wrap(c, raw, lay.len)], off, stride as u64))
+}
+
 /// The wgpu buffer over `lay`'s span of the mapping (no copy).
 fn make(c: &Ctx, lay: Layout) -> Option<wgpu::Buffer> {
+    let raw = raw_buffer(c, lay)?;
+    Some(wrap(c, raw, lay.len))
+}
+
+type RawBuf = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>;
+
+/// The no-copy Metal buffer over `lay`'s span of the mapping.
+fn raw_buffer(c: &Ctx, lay: Layout) -> Option<RawBuf> {
     use metal::foreign_types::ForeignTypeRef;
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
@@ -135,15 +189,24 @@ fn make(c: &Ctx, lay: Layout) -> Option<wgpu::Buffer> {
         let ptr = metal::foreign_types::ForeignType::as_ptr(&mb) as *mut ProtocolObject<dyn objc2_metal::MTLBuffer>;
         let raw_buf = Retained::retain(ptr)?;
         drop(mb);
-        let hb = wgpu::hal::metal::Device::buffer_from_raw(raw_buf, lay.len as u64);
-        Some(c.device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
+        Some(raw_buf)
+    }
+}
+
+/// A read-only wgpu storage buffer over `raw` (`len` bytes).
+fn wrap(c: &Ctx, raw: RawBuf, len: usize) -> wgpu::Buffer {
+    // SAFETY: `raw` is a buffer of wgpu's own Metal device, `len` bytes long,
+    // bound only as read-only storage
+    unsafe {
+        let hb = wgpu::hal::metal::Device::buffer_from_raw(raw, len as u64);
+        c.device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
             hb,
             &wgpu::BufferDescriptor {
                 label: Some("moe-nocopy-bank"),
-                size: lay.len as u64,
+                size: len as u64,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             },
-        ))
+        )
     }
 }

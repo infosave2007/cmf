@@ -220,6 +220,13 @@ function renderTop() {
     online === null ? t("state.connecting") : !online ? t("state.off") : running ? t("state.busy", { n: num(running) }) : t("state.ready");
   $("nav-running").hidden = !running;
   $("nav-running").textContent = running;
+  // the running server's version on every page: it changes when Settings restarts another binary
+  const ver = $("brand-version"), v = info && info.version;
+  ver.hidden = !v;
+  if (v && ver.textContent !== `v${v}`) {
+    ver.textContent = `v${v}`;
+    ver.title = `cortiq ${v}`;
+  }
   document.title = `${t(TITLES[view])} · Cortiq`;
 }
 
