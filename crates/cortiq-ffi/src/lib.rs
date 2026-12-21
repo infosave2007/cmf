@@ -96,6 +96,7 @@ impl LookupRouter {
                     target: RouteTarget::Backbone,
                     routing: d.routing,
                     reason,
+                    request: None,
                 },
                 outcome,
             ));
