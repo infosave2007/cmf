@@ -3521,6 +3521,10 @@ pub fn nemochonk_spec_verify(
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::nemochonk_spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
     }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
+    }
     let _ = (g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
     false
 }
@@ -3529,6 +3533,10 @@ pub fn nemochonk_spec_restore(cfg: &crate::nemochonk::Cfg, id: u64, keep: usize)
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::nemochonk_spec_restore(cfg, id, keep);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::spec_restore(cfg, id, keep);
     }
     let _ = (cfg, id, keep);
     false
@@ -3540,9 +3548,25 @@ pub fn nemochonk_cache_stats() -> (u64, u64, u64, u64) {
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::nemochonk_cache_stats();
     }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        let (hits, host, loads) = crate::gpu_wgpu::nemochonk::cache_stats();
+        return (hits, host, loads, crate::nemochonk_host::held_tensors());
+    }
     (0, 0, 0, 0)
 }
 
+/// Whether the model's own draft layer (`.mtp.cmf`) is on the card.
+pub fn nemochonk_has_mtp(g: &crate::nemochonk::Globals) -> bool {
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::has_mtp();
+    }
+    g.mtp.is_some() && cuda_active()
+}
+
+/// Up to `k` drafts of the model's own draft layer after `anchor_tok`, each with the chance the layer gives to it and all of
+/// those before it. No more of them once that chance is below `go_on`.
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_mtp_draft(
     g: &crate::nemochonk::Globals,
@@ -3551,13 +3575,18 @@ pub fn nemochonk_mtp_draft(
     anchor_tok: u32,
     next_pos: usize,
     k: usize,
-    out_drafts: &mut Vec<u32>,
+    go_on: f32,
+    out_drafts: &mut Vec<(u32, f32)>,
 ) -> bool {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
-        return crate::gpu_cuda::nemochonk_mtp_draft(g, cfg, id, anchor_tok, next_pos, k, out_drafts);
+        return crate::gpu_cuda::nemochonk_mtp_draft(g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts);
     }
-    let _ = (g, cfg, id, anchor_tok, next_pos, k, out_drafts);
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::mtp_draft(g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts);
+    }
+    let _ = (g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts);
     false
 }
 
@@ -3575,6 +3604,10 @@ pub fn nemochonk_mtp_commit(
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::nemochonk_mtp_commit(g, cfg, id, pos0, ids, a, drafted_by_mtp, media);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::mtp_commit(cfg, id, pos0, a, drafted_by_mtp);
     }
     let _ = (g, cfg, id, pos0, ids, a, drafted_by_mtp, media);
     false

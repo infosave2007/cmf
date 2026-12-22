@@ -2287,7 +2287,7 @@ mod tests {
                 {"type": "text", "text": "Hi"}
             ]
         })];
-        let prep = cortiq_engine::nemochonk_vision::prepare_for_pipeline(&mut pipe, &msgs, None, None, None).unwrap();
+        let prep = cortiq_engine::nemochonk_vision::prepare_for_pipeline(&mut pipe, &msgs, None, None, None, None).unwrap();
         let media = prep.media.expect("media");
         assert_eq!(media.tokens(), 1);
         assert!(prep.token_ids.contains(&10));

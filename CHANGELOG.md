@@ -5,6 +5,42 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- NemoChonk on Vulkan, DX12 and Metal with more experts than the card holds: the processor computes the experts that are not on
+  the card, at the same time as the card computes its own, as on CUDA. Before, each of them was read and copied to the card
+  first. A layer chooses its experts ahead of its mixer, so neither side waits for the other. Slots take the experts' own
+  sizes, a routing profile fills them at the start, and the busy experts move to the card a few per step.
+  `CMF_NC_WGPU_HOST=0`: the former way.
+- NemoChonk on Vulkan, DX12 and Metal checks drafts taken from the text itself, several tokens in one pass, as on CUDA.
+  `CMF_NC_SPEC=0`: off.
+- NemoChonk on Vulkan, DX12 and Metal drafts with Mistral's own draft layer (`<model>.mtp.cmf` beside the file), as on CUDA.
+- NemoChonk's draft layer goes on while its own chances are worth what a draft and a row of the check cost on this machine;
+  both costs are measured as it answers. `CMF_NC_MTP_K=N`: always N drafts.
+- NemoChonk whose file is larger than the memory left for it (CUDA and Vulkan, Linux, with a routing profile): the experts no
+  card holds are read once, past the file cache, into the process's own memory, and no answer waits for the disk after that.
+  `CMF_NC_HOST_GB=N` sets the size, `0` turns it off.
+
+### Changed
+- NemoChonk on the processor: half of the threads compute experts on machines with 40 threads or more, instead of 10 at most
+  (`CMF_NC_CPU_THREADS=N`).
+- NemoChonk on Vulkan, DX12 and Metal: matrices in `q4tp`, `q8_2f` and `f32` have a kernel for each codec on cards with
+  subgroups of 32; the first two read the input once for four rows and a draft's weights once for up to four tokens.
+
+### Fixed
+- `q4tp` experts on processors with AVX-512: the inner loop called a function for every block of the weights. One core of an
+  EPYC 9B45 went from 2.2 to 9.9–13.9 GB/s of weights, with the same bits in the result.
+- NemoChonk on CUDA: an expert that moves to a card waits until the card has finished with the one whose place it takes, and a
+  prompt no longer evicts experts it is using. Four V100 stopped with `CUDA_ERROR_ILLEGAL_ADDRESS` before (#293).
+- After an error that CUDA does not recover from, the server answers 500 and exits with code 70, so that its supervisor starts
+  it again; it used to hang with idle cards. `CMF_CUDA_EXIT_ON_FATAL=0`: stay (#293).
+- Mistral's chat format (Tekken): control words inside messages, functions and their results stay text; an answer ends where
+  the model starts a turn of somebody else; `developer` messages, earlier reasoning and `reasoning_effort` reach the model (#294),
+  with a picture in the request too.
+- Settings page: the memory limit is said to be per card and goes up to the largest one; an estimate shows whether the context
+  and the slots fit (#295).
+
 ## [0.9.60] — 2026-12-21
 
 ### Added

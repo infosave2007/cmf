@@ -17,6 +17,10 @@
 use super::super::htod;
 use super::*;
 use crate::nemochonk::{Cfg, FfnBlock, Globals, Layer, Mixer, clamped_relu2};
+use crate::nemochonk_host::{
+    ExpertBytes, cpu_exact_decode, eval_host_split, hold_experts, host_pool, load_nc_profile, nc_profile_load_path, read_cold,
+    release_experts, stage_tensors,
+};
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
 use std::collections::HashMap;
@@ -219,20 +223,6 @@ fn dynamic_slots_on() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_NC_DYNAMIC_SLOTS").as_deref() != Ok("0"))
 }
 
-fn nc_profile_load_path(model_path: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("CMF_NC_PROFILE") {
-        let p = p.trim();
-        if p.is_empty() || p == "0" {
-            return None;
-        }
-        return Some(std::path::PathBuf::from(p));
-    }
-    let mut auto = model_path.as_os_str().to_os_string();
-    auto.push(".nc_profile");
-    let pb = std::path::PathBuf::from(auto);
-    pb.exists().then_some(pb)
-}
-
 fn nc_profile_save_path() -> Option<std::path::PathBuf> {
     std::env::var("CMF_NC_PROFILE_SAVE")
         .ok()
@@ -282,31 +272,6 @@ fn slots_by_size(need: &[Vec<usize>], used: Option<&[Vec<u64>]>, room: &[usize],
     out
 }
 
-fn load_nc_profile(path: &std::path::Path, n_layers: usize, n_experts: usize) -> Option<Vec<Vec<u64>>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut counts = vec![vec![0u64; n_experts]; n_layers];
-    let mut total = 0u64;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut it = line.split_whitespace();
-        let (Some(li_s), Some(e_s), Some(c_s)) = (it.next(), it.next(), it.next()) else { continue };
-        let (Ok(li), Ok(e), Ok(cnt)) = (li_s.parse::<usize>(), e_s.parse::<usize>(), c_s.parse::<u64>()) else { continue };
-        if li < n_layers && e < n_experts && cnt > 0 {
-            counts[li][e] = counts[li][e].saturating_add(cnt);
-            total = total.saturating_add(cnt);
-        }
-    }
-    if total == 0 {
-        None
-    } else {
-        tracing::info!("mistral_large5: loaded routing profile {} ({total} picks)", path.display());
-        Some(counts)
-    }
-}
-
 fn save_nc_profile(path: &std::path::Path, layers: &[LayerD]) -> std::io::Result<()> {
     use std::fmt::Write as _;
     let mut out = String::from("# nc_profile v1\n");
@@ -353,110 +318,12 @@ impl Drop for RestorePrimary<'_> {
     }
 }
 
-fn host_pool() -> &'static Pool {
-    static P: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let auto = if n >= 16 { 10.min(n / 2) } else { n.saturating_sub(1) };
-        let workers = std::env::var("CMF_NC_CPU_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(auto, |k| k.clamp(1, n));
-        Pool::with_spin(workers.max(1), 400_000)
-    })
-}
-
-fn cpu_exact_decode() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("CMF_NC_CPU_EXACT").ok().as_deref() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("fma")
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                false
-            }
-        }
-    })
-}
-
 /// `CMF_NC_CPU_FUSED=1`: a decode step's host experts one a thread. By default
 /// the threads share every expert's rows: a layer misses a few experts, fewer
 /// than the threads, and one a thread leaves the rest of them idle.
 fn cpu_fused_decode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_NC_CPU_FUSED").as_deref() == Ok("1"))
-}
-
-/// The experts `active` (number, first row of its output, rows) of a step of
-/// several rows on all the threads together, into `y_e`: q4tp ones as float rows (`exact`), q2tp ones
-/// by the integer rows of `QTensor::matmat`, to the bit. False: another or a mixed codec, or no kernel here.
-#[allow(clippy::too_many_arguments)]
-fn eval_host_split(
-    model: &CmfModel,
-    m_cpu: &crate::nemochonk::MoeLayer,
-    active: &[(usize, usize, usize)],
-    by_exp: &[Vec<(usize, f32)>],
-    lat: &[f32],
-    cfg: &Cfg,
-    exact: bool,
-    pool: &Pool,
-    h_e: &mut Vec<f32>,
-    y_e: &mut Vec<f32>,
-) -> bool {
-    use crate::qtensor::{HostBatch, float_activations_scope, tiledp_matmat_host_own_then};
-    let lat_dim = cfg.latent_dim;
-    let width = |e: usize| m_cpu.experts[e][0].rows();
-    use cortiq_core::TensorDtype::{Q2TiledP, Q4TiledP};
-    let Some(dt @ (Q4TiledP | Q2TiledP)) = m_cpu.experts[active[0].0][0].model_dtype() else { return false };
-    let q4 = dt == Q4TiledP;
-    if q4 && !exact {
-        return false;
-    }
-    let bytes = |e: usize, i: usize| {
-        let w = &m_cpu.experts[e][i];
-        w.model_idx().filter(|_| w.model_dtype() == Some(dt)).map(|idx| model.entry_bytes(&model.tensors[idx]))
-    };
-    let rows: usize = active.iter().map(|a| a.2).sum();
-    let hidden: usize = active.iter().map(|&(e, _, b)| b * width(e)).sum();
-    h_e.resize(hidden, 0.0);
-    y_e.resize(rows * lat_dim, 0.0);
-    let toks: Vec<Vec<usize>> = active.iter().map(|&(e, _, _)| by_exp[e].iter().map(|&(t, _)| t).collect()).collect();
-    let at: Vec<Vec<usize>> = active.iter().map(|&(_, first, b)| (first..first + b).collect()).collect();
-    let relu2 = |row: &mut [f32]| row.iter_mut().for_each(|v| *v = clamped_relu2(*v, cfg.clamp_scale));
-    let one = |i: usize, xs: &[&[f32]], offs: &[Vec<usize>], out: &mut [f32]| {
-        let mut sets = Vec::with_capacity(active.len());
-        let mut rest = out;
-        for (&(e, _, b), x_offs) in active.iter().zip(offs) {
-            let Some(bytes) = bytes(e, i) else { return false };
-            let n_out = if i == 0 { width(e) } else { lat_dim };
-            let (out, tail) = rest.split_at_mut(b * n_out);
-            rest = tail;
-            sets.push(HostBatch { dtype: dt, bytes, rows: n_out, x_offs, out });
-        }
-        let then: Option<&(dyn Fn(&mut [f32]) + Sync)> = if i == 0 { Some(&relu2) } else { None };
-        if !q4 {
-            return tiledp_matmat_host_own_then(&mut sets, xs, Some(pool), false, then);
-        }
-        float_activations_scope(|| tiledp_matmat_host_own_then(&mut sets, xs, Some(pool), true, then))
-    };
-    let xs: Vec<&[f32]> = lat.chunks_exact(lat_dim).collect();
-    if !one(0, &xs, &toks, &mut h_e[..hidden]) {
-        return false;
-    }
-    let mut xs: Vec<&[f32]> = Vec::with_capacity(rows);
-    let mut rest = &h_e[..hidden];
-    for &(e, _, b) in active {
-        let (own, tail) = rest.split_at(b * width(e));
-        xs.extend(own.chunks_exact(width(e)));
-        rest = tail;
-    }
-    one(1, &xs, &at, &mut y_e[..rows * lat_dim])
 }
 
 fn partial_pin_enabled() -> bool {
@@ -792,6 +659,7 @@ struct Fx {
     moe_gather_planes: cs::CUfunction,
     moe_combine_norm: cs::CUfunction,
     argmax_rows: cs::CUfunction,
+    pick_chance: cs::CUfunction,
     copy_rows_2d: cs::CUfunction,
     q4tp_wmma: cs::CUfunction,
     field_h2: cs::CUfunction,
@@ -2445,6 +2313,7 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         moe_gather_planes: func(module, "nc_moe_gather_planes")?,
         moe_combine_norm: func(module, "nc_moe_combine_norm")?,
         argmax_rows: func(module, "nc_argmax_rows")?,
+        pick_chance: func(module, "nc_pick_chance")?,
         copy_rows_2d: func(module, "nc_copy_rows_2d")?,
         q4tp_wmma: func(module, "nc_q4tp_wmma_8")?,
         field_h2: func(module, "nc_field_h2")?,
@@ -2457,6 +2326,7 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
 impl Drop for Dev {
     fn drop(&mut self) {
         self.promoter = None;
+        release_experts(self.model.uid());
         if let Some(save_path) = nc_profile_save_path() {
             let _ = save_nc_profile(&save_path, &self.layers);
         }
@@ -3750,6 +3620,12 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             let core: Vec<usize> = batch.iter().take(nslots * pin_percent() / 100).map(|&(_, e)| e).collect();
             let at = |e: usize| m_cpu.experts[e][0].model_idx().and_then(|i| g.model.tensors.get(i)).map_or((usize::MAX, u64::MAX), |t| (t.shard, t.off));
             batch.sort_by_key(|&(_, e)| at(e));
+            if let Some(file) = &dev.file {
+                // read ahead in whole stretches: the uploads below would fault the mapping in 4 KiB at a time
+                let idxs: Vec<usize> =
+                    batch.iter().flat_map(|&(_, e)| m_cpu.experts[e].iter().filter_map(|w| w.model_idx())).collect();
+                stage_tensors(&g.model, file, &idxs);
+            }
             let batch_sz = ((1 + dev.remotes.len()) * 4).max(1);
             for chunk in batch.chunks(batch_sz) {
                 if let Err(e) = promote_batch_parallel(c, &dev, li, m, m_cpu, cfg, chunk, &mut cache) {
@@ -3779,6 +3655,40 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             "mistral_large5: pre-warmed {warmed} cache slots ({pinned} pinned) from routing profile in {:.2}s",
             t0.elapsed().as_secs_f64()
         );
+        // the experts no card holds, the most used first, and those the caches will give up first: each layer's least used
+        // ones, the layers in turn, for every layer has a cache of its own
+        let (mut missed, mut spare) = (Vec::new(), Vec::new());
+        let caches = || {
+            dev.layers.iter().zip(layers).zip(&prof).filter_map(|((ld, l), prof)| match (&ld.ffn, &l.ffn) {
+                (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) => Some((m.cache.as_ref()?.lock().unwrap(), m_cpu, prof)),
+                _ => None,
+            })
+        };
+        for (cache, m_cpu, prof) in caches() {
+            let mut on_card = Vec::new();
+            for (e, w) in m_cpu.experts.iter().enumerate() {
+                let idxs = [w[0].model_idx(), w[1].model_idx()];
+                if cache.homes[e] == ExpHome::CpuPool {
+                    missed.push((prof[e], idxs));
+                } else if cache.exp_to_slot[e].is_some() {
+                    on_card.push((prof[e], idxs));
+                }
+            }
+            on_card.sort_by_key(|&(cnt, _)| cnt);
+            spare.extend(on_card.into_iter().zip(0u64..).map(|((_, idxs), rank)| (rank, idxs)));
+        }
+        missed.sort_by_key(|&(cnt, _)| std::cmp::Reverse(cnt));
+        spare.sort_by_key(|&(rank, _)| rank);
+        let tensors = |v: Vec<(u64, [Option<usize>; 2])>| v.into_iter().flat_map(|(_, w)| w).flatten().collect::<Vec<_>>();
+        hold_experts(&g.model, &tensors(missed), &tensors(spare));
+        // an expert without a copy in memory stays on its card: the cards and the memory together keep them all
+        let held = ExpertBytes::of(&g.model);
+        for (mut cache, m_cpu, _) in caches() {
+            for slot in cache.slots.iter_mut() {
+                let idx = slot.resident.and_then(|e| m_cpu.experts[e as usize][1].model_idx());
+                slot.pinned |= idx.is_some_and(|i| !held.spares(i));
+            }
+        }
     }
     Ok(dev)
 }
@@ -4577,7 +4487,7 @@ fn eval_host_matmat(
     ) = (w.model_idx(), w.model_dtype())
         && crate::qtensor::tiledp_matmat_host(
             dt,
-            model.entry_bytes(&model.tensors[idx]),
+            ExpertBytes::of(model).get(idx),
             x,
             b,
             w.rows(),
@@ -4591,112 +4501,17 @@ fn eval_host_matmat(
     crate::gpu::cpu_scope(|| w.matmat(x, b, out, pool));
 }
 
-/// Pre-fault non-resident cold-disk expert pages concurrently across `host_pool()`
-/// via `mincore` + coalesced `pread`, avoiding serialized 4 KiB mmap faults.
+/// Reads the experts of a layer that are not in the page cache ([`read_cold`]).
 fn prefault_cold_experts(
     model: &CmfModel,
     file: Option<&std::fs::File>,
     m_cpu: &crate::nemochonk::MoeLayer,
     experts: &[usize],
 ) {
-    if experts.is_empty() {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::FileExt;
-        let Some(file) = file else { return };
-        let mut tensors: Vec<(usize, usize, usize)> = Vec::with_capacity(experts.len() * 2);
-        for &e in experts {
-            let Some([w1, w2]) = m_cpu.experts.get(e) else {
-                continue;
-            };
-            for w in [w1, w2] {
-                if let Some(idx) = w.model_idx()
-                    && let Some(entry) = model.tensors.get(idx)
-                    && let Some(abs) = model.entry_abs_offset(entry)
-                {
-                    tensors.push((abs, entry.nbytes as usize, idx));
-                }
-            }
-        }
-        if tensors.is_empty() {
-            return;
-        }
-        tensors.sort_unstable_by_key(|&(abs, _, _)| abs);
-        let run = |i: usize| {
-            let (abs, len, idx) = tensors[i];
-            let b = model.entry_bytes(&model.tensors[idx]);
-            if b.is_empty() {
-                return;
-            }
-            const PAGE: usize = 4096;
-            let ptr = b.as_ptr() as usize;
-            let page_start = ptr & !(PAGE - 1);
-            let span = (ptr + b.len()).div_ceil(PAGE) * PAGE - page_start;
-            let n_pages = span / PAGE;
-            let mut state = vec![0u8; n_pages];
-            // SAFETY: aligned page span inside the read-only mmap.
-            let known = unsafe {
-                libc::mincore(
-                    page_start as *mut std::ffi::c_void,
-                    span,
-                    state.as_mut_ptr().cast(),
-                )
-            } == 0;
-            if known && state.iter().any(|&s| (s & 1) == 0) {
-                thread_local! {
-                    static PREFAULT_SCR: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-                }
-                PREFAULT_SCR.with(|cell| {
-                    let mut scratch = cell.borrow_mut();
-                    if scratch.len() < (2 << 20) {
-                        scratch.resize(2 << 20, 0);
-                    }
-                    let mut pi = 0usize;
-                    while pi < n_pages {
-                        if (state[pi] & 1) != 0 {
-                            pi += 1;
-                            continue;
-                        }
-                        let mut end = pi + 1;
-                        while end < n_pages {
-                            if (state[end] & 1) == 0 {
-                                end += 1;
-                            } else if let Some(rel) = (end + 1..n_pages.min(end + 16))
-                                .position(|q| (state[q] & 1) == 0)
-                            {
-                                end += 1 + rel + 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        let byte_s = (pi * PAGE).saturating_sub(ptr - page_start);
-                        let byte_e = (end * PAGE).saturating_sub(ptr - page_start).min(len);
-                        let mut pos = byte_s;
-                        while pos < byte_e {
-                            let n = (byte_e - pos).min(scratch.len());
-                            let _ = file.read_exact_at(&mut scratch[..n], (abs + pos) as u64);
-                            pos += n;
-                        }
-                        pi = end;
-                    }
-                });
-                let mut p = 0usize;
-                while p < b.len() {
-                    let _ = unsafe { std::ptr::read_volatile(b.as_ptr().add(p)) };
-                    p += PAGE;
-                }
-            }
-        };
-        if tensors.len() == 1 {
-            run(0);
-        } else {
-            host_pool().run_rows(tensors.len(), &|a, b| (a..b).for_each(run));
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (model, file, m_cpu, experts);
+    let Some(file) = file else { return };
+    let idxs: Vec<usize> =
+        experts.iter().filter_map(|&e| m_cpu.experts.get(e)).flatten().filter_map(|w| w.model_idx()).collect();
+    read_cold(model, file, &idxs);
 }
 
 /// Evaluate CPU overflow experts (`cpu_pred(home[e]) == true`) using reusable scratch.
@@ -4720,6 +4535,7 @@ fn eval_cpu_overflow_moe(
         }
     };
     let lat_dim = cfg.latent_dim;
+    let held = ExpertBytes::of(model);
 
     if n == 1 {
         scr.picks_cpu.clear();
@@ -4787,7 +4603,7 @@ fn eval_cpu_overflow_moe(
             scr.y_e.resize(lat_dim, 0.0);
             if crate::qtensor::tiledp_rows_host(
                 dt1,
-                model.entry_bytes(&model.tensors[idx1]),
+                held.get(idx1),
                 &scr.lat[..lat_dim],
                 inter,
                 lat_dim,
@@ -4800,7 +4616,7 @@ fn eval_cpu_overflow_moe(
                 }
                 if crate::qtensor::tiledp_rows_host(
                     dt2,
-                    model.entry_bytes(&model.tensors[idx2]),
+                    held.get(idx2),
                     &scr.h_e[..inter],
                     lat_dim,
                     inter,
@@ -4847,7 +4663,7 @@ fn eval_cpu_overflow_moe(
                     let idx2 = w2.model_idx().unwrap();
                     if !crate::qtensor::tiledp_rows_host(
                         dt1,
-                        model.entry_bytes(&model.tensors[idx1]),
+                        held.get(idx1),
                         lat,
                         inter,
                         lat_dim,
@@ -4866,7 +4682,7 @@ fn eval_cpu_overflow_moe(
                     };
                     if !crate::qtensor::tiledp_rows_host(
                         dt2,
-                        model.entry_bytes(&model.tensors[idx2]),
+                        held.get(idx2),
                         h_e,
                         lat_dim,
                         inter,
@@ -4906,7 +4722,7 @@ fn eval_cpu_overflow_moe(
                     let idx = w1.model_idx().unwrap();
                     sets.push(crate::qtensor::HostRows {
                         dtype: dt,
-                        bytes: model.entry_bytes(&model.tensors[idx]),
+                        bytes: held.get(idx),
                         rows: w1.rows(),
                         x: 0,
                         out,
@@ -4932,7 +4748,7 @@ fn eval_cpu_overflow_moe(
                     let idx = w2.model_idx().unwrap();
                     sets.push(crate::qtensor::HostRows {
                         dtype: dt,
-                        bytes: model.entry_bytes(&model.tensors[idx]),
+                        bytes: held.get(idx),
                         rows: lat_dim,
                         x: i,
                         out,
@@ -5083,7 +4899,7 @@ fn eval_cpu_overflow_moe(
                                 let x_row = &lat[t * lat_dim..(t + 1) * lat_dim];
                                 if crate::qtensor::tiledp_rows_host(
                                     dt1,
-                                    model.entry_bytes(&model.tensors[idx1]),
+                                    held.get(idx1),
                                     x_row,
                                     inter,
                                     lat_dim,
@@ -5096,7 +4912,7 @@ fn eval_cpu_overflow_moe(
                                     }
                                     if crate::qtensor::tiledp_rows_host(
                                         dt2,
-                                        model.entry_bytes(&model.tensors[idx2]),
+                                        held.get(idx2),
                                         &h_e[..inter],
                                         lat_dim,
                                         inter,
@@ -5548,6 +5364,7 @@ fn repack_tiledp_on_stream(
     task: &PromoTask,
 ) -> Res<(HyJob, HyJob)> {
     use cortiq_core::quant::{GROUP_SIZE, f16_to_f32, q2tp_sections, q4tp_sections};
+    let held = ExpertBytes::of(model);
     let mut used = 0usize;
     let mut make_one = |idx: usize, rows: usize, cols: usize| -> Res<HyJob> {
         if cols % GROUP_SIZE != 0 {
@@ -5561,7 +5378,7 @@ fn repack_tiledp_on_stream(
             cortiq_core::TensorDtype::Q2TiledP => (true, q2tp_sections(rows, cols)),
             other => return Err(format!("a {other:?} expert has no background upload")),
         };
-        let bytes = model.entry_bytes(entry);
+        let bytes = held.get(idx);
         if bytes.len() < codes_off + rows * stride {
             return Err("promo payload short".into());
         }
@@ -9521,7 +9338,8 @@ pub(in crate::gpu_cuda) fn mtp_draft(
     anchor_tok: u32,
     next_pos: usize,
     k: usize,
-    out_drafts: &mut Vec<u32>,
+    go_on: f32,
+    out_drafts: &mut Vec<(u32, f32)>,
 ) -> bool {
     if k == 0 || next_pos == 0 || !super::super::enabled() || !spec_on() {
         return false;
@@ -9539,7 +9357,9 @@ pub(in crate::gpu_cuda) fn mtp_draft(
     if d.mtp.is_none() {
         return false;
     }
+    // the V100 stand (several cards) has only been measured with one draft
     let k = if d.has_cpu_overflow
+        && !d.remotes.is_empty()
         && std::env::var("CMF_NC_MTP_K").is_err()
         && std::env::var("CMF_NC_MTP_ADAPT").as_deref() != Ok("1")
     {
@@ -9549,8 +9369,8 @@ pub(in crate::gpu_cuda) fn mtp_draft(
     };
     let dim = cfg.dim;
     let mut emb_row = vec![0f32; dim];
-    let mut tok_buf = [0u32; 1];
-    let mut cur_tok = anchor_tok;
+    let mut tok_buf = [0u32; 2];
+    let (mut cur_tok, mut chance) = (anchor_tok, 1.0f32);
     out_drafts.clear();
     let res = (|| -> Res<()> {
         unsafe { flush_lazy_mtp(c, d, cfg)? };
@@ -9571,11 +9391,22 @@ pub(in crate::gpu_cuda) fn mtp_draft(
                     0,
                     kargs!(d.logits.ptr, d.argmax_ids.ptr, 1i32, d.vocab as i32),
                 )?;
+                c.launch(
+                    d.fx.pick_chance,
+                    (1, 1),
+                    1024,
+                    0,
+                    kargs!(d.logits.ptr, d.argmax_ids.ptr, d.argmax_ids.ptr + 4, d.vocab as i32),
+                )?;
                 cu::memcpy_dtoh_async(&mut tok_buf, d.argmax_ids.ptr, c.stream).map_err(derr)?;
             }
             c.sync()?;
             cur_tok = tok_buf[0];
-            out_drafts.push(cur_tok);
+            chance *= f32::from_bits(tok_buf[1]);
+            out_drafts.push((cur_tok, chance));
+            if chance < go_on {
+                break;
+            }
         }
         Ok(())
     })();
