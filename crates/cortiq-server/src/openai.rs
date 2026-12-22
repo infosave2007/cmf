@@ -1935,9 +1935,17 @@ pub(crate) async fn prepare_chat(
         let mut slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
         let thinking = template_thinking;
+        let effort = template_effort.clone();
         let prepared = tokio::task::spawn_blocking(move || {
             cortiq_engine::gpu::set_current_device(slot.device);
-            cortiq_engine::nemochonk_vision::prepare_for_pipeline(&mut slot.pipe, &messages, tools.as_deref(), thinking, None)
+            cortiq_engine::nemochonk_vision::prepare_for_pipeline(
+                &mut slot.pipe,
+                &messages,
+                tools.as_deref(),
+                thinking,
+                effort.as_deref(),
+                None,
+            )
         }).await;
         let prepared = match prepared {
             Ok(Ok(p)) => p,

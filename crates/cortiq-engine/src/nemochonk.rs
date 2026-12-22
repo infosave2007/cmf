@@ -427,10 +427,6 @@ pub struct State {
     pub spec_wide: bool,
     pub spec_gain: f32,
     pub spec_rest: u32,
-    pub mtp_k: usize,
-    pub mtp_ema: f32,
-    pub mtp_hi_streak: u32,
-    pub mtp_lo_streak: u32,
 }
 
 impl State {
@@ -445,10 +441,6 @@ impl State {
             spec_wide: false,
             spec_gain: 1.5,
             spec_rest: 0,
-            mtp_k: 0,
-            mtp_ema: 0.60,
-            mtp_hi_streak: 0,
-            mtp_lo_streak: 0,
         };
         st.reset(layers, cfg);
         st
@@ -470,10 +462,6 @@ impl State {
         self.spec_wide = false;
         self.spec_gain = 1.5;
         self.spec_rest = 0;
-        self.mtp_k = 0;
-        self.mtp_ema = 0.60;
-        self.mtp_hi_streak = 0;
-        self.mtp_lo_streak = 0;
         #[cfg(feature = "gpu")]
         crate::gpu::graph_kv_reset(self.sequence_id);
         crate::gpu::nemochonk_reset(self.sequence_id);
@@ -1662,6 +1650,81 @@ pub fn forward_prompt(
     host_prompt(globals, layers, cfg, state, ids, start, pool, logits, media)
 }
 
+/// What a draft check costs on this machine, from the rounds so far (each counts for 2 % less with every later one): a line
+/// through its time over its rows, the time of a draft, the tokens gained.
+#[derive(Clone, Copy, Default)]
+struct DraftCost {
+    rounds: f32,
+    rows: f32,
+    rows2: f32,
+    ms: f32,
+    rows_ms: f32,
+    drafts: f32,
+    draft_ms: f32,
+    tokens: f32,
+}
+
+static DRAFT_COST: std::sync::Mutex<DraftCost> = std::sync::Mutex::new(DraftCost {
+    rounds: 0.0,
+    rows: 0.0,
+    rows2: 0.0,
+    ms: 0.0,
+    rows_ms: 0.0,
+    drafts: 0.0,
+    draft_ms: 0.0,
+    tokens: 0.0,
+});
+
+impl DraftCost {
+    fn add(&mut self, rows: usize, ms: f32, drafts: usize, draft_ms: f32, tokens: usize) {
+        let mean = self.ms / self.rounds.max(1.0);
+        if ms * 4.0 < mean {
+            // the rounds so far waited for the disk
+            *self = Self::default();
+        } else if self.rounds > 4.0 && ms > 4.0 * mean {
+            return;
+        }
+        for v in [
+            &mut self.rounds,
+            &mut self.rows,
+            &mut self.rows2,
+            &mut self.ms,
+            &mut self.rows_ms,
+            &mut self.drafts,
+            &mut self.draft_ms,
+            &mut self.tokens,
+        ] {
+            *v *= 0.98;
+        }
+        let n = rows as f32;
+        self.rounds += 1.0;
+        self.rows += n;
+        self.rows2 += n * n;
+        self.ms += ms;
+        self.rows_ms += n * ms;
+        self.drafts += drafts as f32;
+        self.draft_ms += draft_ms;
+        self.tokens += tokens as f32;
+    }
+
+    /// What one more row of a check and one more draft cost, in tokens that the same time gives without them.
+    fn shares(&self) -> (f32, f32) {
+        if self.rounds < 8.0 {
+            return (0.15, 0.15);
+        }
+        let mean = self.ms / self.rounds;
+        let spread = self.rows2 - self.rows * self.rows / self.rounds;
+        // rounds all of one size say nothing about a row
+        let row = match spread > 0.05 * self.rounds {
+            true => (self.rows_ms - self.rows * self.ms / self.rounds) / spread,
+            false => 0.1 * mean,
+        };
+        let speed = self.tokens / (self.ms + self.draft_ms);
+        let share = |ms: f32| (ms * speed).clamp(0.03, 0.9);
+        (share(row.clamp(0.02 * mean, 0.5 * mean)), share(self.draft_ms / self.drafts.max(1.0)))
+    }
+}
+
 pub struct SpecRound {
     pub drafted: usize,
     pub accepted: Vec<u32>,
@@ -1764,7 +1827,7 @@ pub fn spec_round(
     is_stop: &dyn Fn(u32) -> bool,
     mut pick: Option<SpecPick<'_>>,
 ) -> Option<SpecRound> {
-    if !crate::gpu::cuda_active()
+    if !(crate::gpu::cuda_active() || crate::gpu::wgpu_active())
         || crate::gpu::cuda_poisoned().is_some()
         || std::env::var("CMF_NC_SPEC").as_deref() == Ok("0")
         || std::env::var("CMF_MTP").as_deref() == Ok("0")
@@ -1774,7 +1837,7 @@ pub fn spec_round(
     {
         return None;
     }
-    let has_mtp = globals.mtp.is_some();
+    let has_mtp = crate::gpu::nemochonk_has_mtp(globals);
     let min_len = std::env::var("CMF_NC_SPEC_MIN")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -1800,33 +1863,26 @@ pub fn spec_round(
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map(|k| k.clamp(1, 7));
-    let mtp_adapt = fixed_mtp_k.is_none()
+    // the depth goes by the layer's own chances and by what a row costs here; `CMF_NC_MTP_ADAPT=0`: always the file's depth
+    let by_chance = fixed_mtp_k.is_none()
         && std::env::var("CMF_NC_MTP_ADAPT").as_deref() != Ok("0");
     let max_k = std::env::var("CMF_NC_MTP_MAX_K")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map_or(5, |k| k.clamp(1, 7));
-    if let Some(mtp) = &globals.mtp
-        && state.mtp_k == 0
-    {
-        state.mtp_k = mtp.depth.clamp(1, max_k);
-    }
-    if has_mtp && drafts.len() == 1 && !state.spec_wide && state.mtp_k >= 2 {
+    if has_mtp && drafts.len() == 1 && !state.spec_wide && fixed_mtp_k != Some(1) {
         drafts.clear();
     }
-    let mut drafted_by_mtp = false;
+    let (mut drafted_by_mtp, mut drafted) = (false, 0);
     if drafts.is_empty()
+        && has_mtp
         && let Some(mtp) = &globals.mtp
     {
-        let k_mtp = if let Some(k) = fixed_mtp_k {
-            k
-        } else if mtp_adapt {
-            state.mtp_k.max(1)
-        } else {
-            mtp.depth
-        }
-        .min(budget)
-        .min(7);
+        let k_mtp = fixed_mtp_k.unwrap_or(if by_chance { max_k } else { mtp.depth }).min(budget).min(7);
+        let (row, draft) = DRAFT_COST.lock().unwrap().shares();
+        // a further draft holds in about three cases of four when those before it did; 0.6 in its place was 4 % slower on Vulkan
+        let (go_on, keep) = if by_chance { ((row + draft) / 0.75, row) } else { (0.0, 0.0) };
+        let mut chances = Vec::new();
         if crate::gpu::nemochonk_mtp_draft(
             globals,
             cfg,
@@ -1834,10 +1890,13 @@ pub fn spec_round(
             all_ids[next_pos],
             next_pos,
             k_mtp,
-            &mut drafts,
-        ) && !drafts.is_empty()
+            go_on,
+            &mut chances,
+        ) && !chances.is_empty()
         {
-            drafted_by_mtp = true;
+            (drafted_by_mtp, drafted) = (true, chances.len());
+            let n = 1 + chances[1..].iter().take_while(|&&(_, p)| p >= keep).count();
+            drafts.extend(chances[..n].iter().map(|&(t, _)| t));
         }
     }
     if drafts.is_empty() {
@@ -1908,35 +1967,8 @@ pub fn spec_round(
     state.tokens.extend_from_slice(&accepted);
 
     if drafted_by_mtp {
-        if mtp_adapt
-            && let Some(mtp) = &globals.mtp
-        {
-            let rate = a as f32 / k.max(1) as f32;
-            state.mtp_ema = 0.70 * state.mtp_ema + 0.30 * rate;
-            if a == k {
-                state.mtp_hi_streak += 1;
-                state.mtp_lo_streak = 0;
-                if state.mtp_hi_streak >= 2 && state.mtp_k < max_k {
-                    state.mtp_k += 1;
-                    state.mtp_hi_streak = 0;
-                }
-            } else if a == 0 {
-                state.mtp_lo_streak += 1;
-                state.mtp_hi_streak = 0;
-                if (state.mtp_lo_streak >= 2 || state.mtp_ema < 0.28) && state.mtp_k > 1 {
-                    state.mtp_k -= 1;
-                    state.mtp_lo_streak = 0;
-                }
-            } else {
-                state.mtp_hi_streak = 0;
-                state.mtp_lo_streak = 0;
-                if state.mtp_ema < 0.25 && state.mtp_k > 1 {
-                    state.mtp_k -= 1;
-                } else if state.mtp_ema > 0.72 && state.mtp_k < mtp.depth.min(max_k) {
-                    state.mtp_k += 1;
-                }
-            }
-        }
+        let check_ms = t_ver0.elapsed().as_secs_f32() * 1e3;
+        DRAFT_COST.lock().unwrap().add(k + 1, check_ms, drafted, t_draft_ms as f32, a + 1);
     } else {
         state.spec_wide = a == k && k >= 3;
         state.spec_gain = 0.8 * state.spec_gain + 0.2 * (a as f32);
@@ -1965,4 +1997,29 @@ pub fn spec_round(
         logits: Vec::new(),
         bonus: Some(bonus),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draft_row_costs_what_the_checks_say() {
+        let mut cost = DraftCost::default();
+        // the first answers after a start wait for the disk
+        for ms in [30_000.0, 900.0] {
+            cost.add(3, ms, 2, 5.0, 2);
+        }
+        for i in 0..200 {
+            let rows = 2 + i % 3;
+            cost.add(rows, 20.0 + 5.0 * rows as f32, rows - 1, 2.0 * (rows - 1) as f32, 2);
+            if i % 50 == 20 {
+                cost.add(2, 700.0, 1, 2.0, 1);
+            }
+        }
+        // 35 ms a check, 4 ms of drafts, two tokens
+        let (row, draft) = cost.shares();
+        assert!((row - 5.0 * 2.0 / 39.0).abs() < 0.01, "{row}");
+        assert!((draft - 2.0 * 2.0 / 39.0).abs() < 0.01, "{draft}");
+    }
 }

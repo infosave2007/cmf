@@ -1146,6 +1146,28 @@ experts from the disk: 13–15 tok/s. The profile is worth keeping between start
   `CMF_MAX_SEQ` changes both, and a longer one leaves less room for experts. An answer on a card ends there with
   `finish_reason: "length"`. A longer prompt is read by the processor, which is slow.
 
+### NemoChonk on one 96 GB card, CUDA and Vulkan
+
+The compact Flash `q4tp` file (194.6 GB) on an RTX PRO 6000 (96 GB) with an EPYC 9B45 (48 threads, 176 GB of memory). The
+dense part, Mistral's draft layer and about 7 700 of the 18 432 experts are on the card; the memory holds the others, and
+the processor computes them while the card computes its own. Greedy answers of 200 tokens, tok/s, once the experts are in
+memory:
+
+| | no draft layer | with it | with it, new questions asked for the first time |
+|---|---:|---:|---:|
+| CUDA | 46.8 | **80.6** | 63.6 |
+| Vulkan (`CMF_GPU=wgpu`) | 39.8 | **62.9** | 54.1 |
+
+- The draft layer (`<model>.mtp.cmf`, 6.2 GB) is found beside the model.
+- A greedy answer can differ between runs, with drafts or without, after a long prompt above all: experts move between the
+  card and the memory, and the card and the processor round differently. On CUDA the processor also computes the experts of
+  prompt blocks with 8-bit activations. On Vulkan the
+  answers repeat with `CMF_NC_PROMO_Q=0 CMF_NC_PROMO_PREFILL_Q=0 CMF_NC_SPEC=0` (no moves, no drafts), at about 42 tok/s.
+- The number of drafts is not fixed: the layer goes on while its own chances are worth what a draft and a row of the check
+  cost, and both costs are measured as it answers.
+- Give a routing profile (`CMF_NC_PROFILE`, see above): with it the experts that are not on the card are read into memory
+  once, in the background. Until that has ended, the first answers wait for the disk.
+
 ## Options
 
 | variable | meaning |
@@ -1180,9 +1202,14 @@ experts from the disk: 13–15 tok/s. The profile is worth keeping between start
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` and the perplexity path score a Fast Code stack one decode step at a time instead of in prompt chunks on the card |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 prompt rows a call: 512 by default on CUDA (at most 1024), 64 on wgpu (at most 256) |
 | `CMF_NC_CTX=N` | NemoChonk's window, on the card and in the server: else `CMF_MAX_SEQ`, 16 384 by default |
-| `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk without drafts; with prompt lookup only. `CMF_NC_MTP=<path>` names the draft file |
-| `CMF_NC_MTP_K=N` | drafts a round from NemoChonk's MTP head, 1 to 7: by default as deep as the head, and 1 when some experts are on the host |
+| `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk (CUDA and Vulkan) without drafts; with prompt lookup only. `CMF_NC_MTP=<path>` names the draft file |
+| `CMF_NC_MTP_K=N` | drafts a round from NemoChonk's MTP head, 1 to 7. By default the head goes on while its own chances are worth what a draft and a row of the check cost on this machine, both measured as it answers; 1 on several cards with some experts on the host |
+| `CMF_NC_MTP_MAX_K=N` | the most drafts a round when their number goes by the chances (default 5) |
 | `CMF_NC_CPU_EXACT=0\|1` | exact AVX2+FMA float CPU decode for NemoChonk `q4tp` misses (default: on on x86_64 with AVX2+FMA) |
+| `CMF_NC_CPU_THREADS=N` | host threads for NemoChonk's experts that are not on a card, beside the calling one: by default half the machine's threads less one from 40 threads on, else at most 10 |
+| `CMF_NC_HOST_GB=N` | GB of memory for the NemoChonk experts that are on no card (CUDA and Vulkan, Linux): with a routing profile they are read once, in the background, and the disk rests after that. By default all of them, when the file is larger than the page cache could hold and a fifth of the memory stays free; `0` turns it off |
+| `CMF_NC_WGPU_HOST=0` | Vulkan: NemoChonk's experts that are not on the card are read into it, as up to 0.9.60; by default the host computes them |
+| `CMF_NC_PROMO_Q=N`, `CMF_NC_PROMO_PREFILL_Q=N` | how many experts a step and a prompt block may move into NemoChonk's full cache: on CUDA waiting for a card at a time (8 and 48), on Vulkan in each layer (4 and 16) |
 | `CMF_NC_PREFETCH=0\|1` | zero-shot lookahead expert prefetch for NemoChonk (default: off, the copies hold up the cards; with it `CMF_NC_PREFETCH_M=16`, `CMF_NC_PREFETCH_MIN_LAYER=16`) |
 | `CMF_NC_CACHE_AGE=N` | NemoChonk's expert cache halves its use counts every N picks a slot: a smaller N follows a change of subject sooner and moves more experts (default 160) |
 | `CMF_NC_PIN=P` | the P % most used experts of each layer's cache stay on the cards for good, and their pages of the file go back to the system once they are there, so that the page cache holds the experts the host computes (needs a routing profile; default 0: off) |

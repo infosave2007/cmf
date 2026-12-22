@@ -868,6 +868,16 @@ fn normalize_messages_nc(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>),
     Ok((out, items))
 }
 
+/// The parts of `ranges` inside `part`, counted from its start.
+fn literal_in(ranges: &[std::ops::Range<usize>], part: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    ranges
+        .iter()
+        .map(|r| r.start.max(part.start)..r.end.min(part.end))
+        .filter(|r| r.start < r.end)
+        .map(|r| r.start - part.start..r.end - part.start)
+        .collect()
+}
+
 /// Whether any message carries an image part.
 pub fn has_media(messages: &[Value]) -> Result<bool, String> {
     Ok(!normalize_messages_nc(messages)?.1.is_empty())
@@ -878,12 +888,13 @@ pub fn prepare_for_pipeline(
     messages: &[Value],
     tools: Option<&[Value]>,
     thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
     image_max_pixels: Option<usize>,
 ) -> Result<Prepared, String> {
     let vision = pipeline
         .nemochonk_vision()
         .ok_or("this mistral_large5 file has no .vision.cmf sidecar beside it")?;
-    prepare(&vision, pipeline, messages, tools, thinking, image_max_pixels)
+    prepare(&vision, pipeline, messages, tools, thinking, reasoning_effort, image_max_pixels)
 }
 
 pub fn prepare(
@@ -892,17 +903,18 @@ pub fn prepare(
     messages: &[Value],
     tools: Option<&[Value]>,
     thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
     image_max_pixels: Option<usize>,
 ) -> Result<Prepared, String> {
     let (norm_msgs, items) = normalize_messages_nc(messages)?;
     let tok = pipeline.tokenizer.clone();
     if items.is_empty() {
         return Ok(Prepared {
-            token_ids: tok.try_apply_chat_template_json(&norm_msgs, tools, thinking)?,
+            token_ids: tok.try_apply_chat_template_json_with_reasoning_effort(&norm_msgs, tools, thinking, reasoning_effort)?,
             media: None,
         });
     }
-    let rendered = tok.render_chat_or_tekken_json(&norm_msgs, tools, thinking, None)?;
+    let (rendered, literal) = tok.render_chat_or_tekken_framed(&norm_msgs, tools, thinking, reasoning_effort)?;
     let tower = vision.tower()?;
     let h = pipeline.hidden_size;
     if tower.out_hidden != h {
@@ -963,8 +975,10 @@ pub fn prepare(
     let mut ids = Vec::new();
     let mut spans = Vec::new();
     let mut rows = Vec::new();
+    let mut at = 0;
     for (idx, part) in parts.iter().enumerate() {
-        ids.extend(tok.encode(part));
+        ids.extend(tok.encode_framed(part, &literal_in(&literal, at..at + part.len())));
+        at += part.len() + NC_IMG_SENTINEL.len();
         if idx < img_embeds.len() {
             let (hm, wm, ref rdata) = img_embeds[idx];
             rows.extend_from_slice(rdata);
@@ -998,6 +1012,16 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_ranges_are_cut_at_the_pictures() {
+        // "ab|cdef|gh" with the pictures' places at 2..5 and 9..12 of a text whose 1..13 stays text
+        let ranges = [1..13, 14..15];
+        assert_eq!(literal_in(&ranges, 0..2), [1..2]);
+        assert_eq!(literal_in(&ranges, 5..9), [0..4]);
+        assert_eq!(literal_in(&ranges, 12..16), [0..1, 2..3]);
+        assert!(literal_in(&ranges, 13..14).is_empty());
+    }
 
     #[test]
     fn pixtral_resize_preserves_factor_and_cap() {

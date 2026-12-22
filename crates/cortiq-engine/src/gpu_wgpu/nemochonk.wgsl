@@ -500,6 +500,93 @@ fn add_vec(@builtin(global_invocation_id) g: vec3<u32>) {
     aset4(P.a[0].x + i, af4(P.a[0].x + i) + af4(P.a[0].y + i));
 }
 
+// P.a[0] = (dst_f4, src_f4, total_vec4, 0)
+@compute @workgroup_size(256)
+fn copy_rows(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x < P.a[0].z) { A[P.a[0].x + g.x] = A[P.a[0].y + g.x]; }
+}
+
+// Rows of x, RMS-normalized, times a vector. Grid (n, 1, 1).
+// P.a[0] = (x_f4, out_f4, nw_seg, nw_w16), P.a[1] = (a_f4, b_f4, n, eps_bits), P.a[2].x = vec4s from a row of out to the next.
+// With `a` (and `b`), not FULL: x takes them in first.
+@compute @workgroup_size(256)
+fn rms_norm(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let t = wid.x;
+    if (t >= P.a[1].z) { return; }
+    let base = P.a[0].x + t * HF;
+    let obase = P.a[0].y + t * P.a[2].x;
+    let add_a = P.a[1].x != FULL;
+    let add_b = P.a[1].y != FULL;
+    var ss = 0.0;
+    for (var i = lid; i < HF; i += 256u) {
+        var v = af4(base + i);
+        if (add_a) {
+            v += af4(P.a[1].x + t * HF + i);
+            if (add_b) { v += af4(P.a[1].y + t * HF + i); }
+            aset4(base + i, v);
+        }
+        aset4(obase + i, v);
+        ss += dot(v, v);
+    }
+    let inv = inverseSqrt(bsum(lid, ss) / f32(H) + fp(P.a[1].w));
+    for (var i = lid; i < HF; i += 256u) {
+        aset4(obase + i, af4(obase + i) * inv * wf(P.a[0].z, P.a[0].w + i));
+    }
+}
+
+// The index of a row's largest value and its softmax share, in two steps: 4096 values a workgroup, then those (256 at most).
+// P.a[0] = (row_f4, tmp_u, vec4s of the row, out_u), P.a[1].x = workgroups of the first step. Three words of tmp each: the best
+// index, its value, the sum of exp(value - that value).
+@compute @workgroup_size(256)
+fn arg_part(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    var bv = -3e38;
+    var bi = FULL;
+    let end = min((wid.x + 1u) * 1024u, P.a[0].z);
+    for (var i = wid.x * 1024u + lid; i < end; i += 256u) {
+        let v = af4(P.a[0].x + i);
+        for (var k = 0u; k < 4u; k++) {
+            if (v[k] > bv) {
+                bv = v[k];
+                bi = i * 4u + k;
+            }
+        }
+    }
+    let e = best_of(lid, 0u, bv, bi);
+    let top = af(P.a[0].x * 4u + min(e, P.a[0].z * 4u - 1u));
+    var sum = 0.0;
+    for (var i = wid.x * 1024u + lid; i < end; i += 256u) {
+        sum += dot(exp(af4(P.a[0].x + i) - top), vec4<f32>(1.0));
+    }
+    sum = bsum(lid, sum);
+    if (lid == 0u) {
+        let at = P.a[0].y + wid.x * 3u;
+        U[at] = e;
+        U[at + 1u] = bitcast<u32>(top);
+        U[at + 2u] = bitcast<u32>(sum);
+    }
+}
+
+@compute @workgroup_size(256)
+fn arg_all(@builtin(local_invocation_index) lid: u32) {
+    var bv = -3e38;
+    var bi = FULL;
+    let here = lid < P.a[1].x;
+    let at = P.a[0].y + lid * 3u;
+    if (here) {
+        bi = U[at];
+        bv = fp(U[at + 1u]);
+    }
+    let e = best_of(lid, 0u, bv, bi);
+    let top = af(P.a[0].x * 4u + min(e, P.a[0].z * 4u - 1u));
+    var sum = 0.0;
+    if (here) { sum = fp(U[at + 2u]) * exp(bv - top); }
+    sum = bsum(lid, sum);
+    if (lid == 0u) {
+        U[P.a[0].w] = e;
+        U[P.a[0].w + 1u] = bitcast<u32>(1.0 / max(sum, 1.0));
+    }
+}
+
 // Depthwise causal conv1d + SiLU updating persistent ring in `S` (vec4-vectorized along channels).
 // P.a[0] = (xin_f4, xout_f4, cw_seg, cw_w16), P.a[1] = (ring_w16, n, dim4, 0).
 @compute @workgroup_size(256)
@@ -1097,31 +1184,14 @@ fn moe_topk(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
                 bi = e;
             }
         }
-        sv_s[lid] = bv;
-        wi[lid] = bi;
-        workgroupBarrier();
-        for (var stride = 128u; stride > 0u; stride >>= 1u) {
-            if (lid < stride) {
-                let ov = sv_s[lid + stride];
-                let oi = wi[lid + stride];
-                let cv = sv_s[lid];
-                let ci = wi[lid];
-                if (ov > cv || (ov == cv && oi < ci)) {
-                    sv_s[lid] = ov;
-                    wi[lid] = oi;
-                }
-            }
-            workgroupBarrier();
-        }
+        let best_e = best_of(lid, p, bv, bi);
         if (lid == 0u) {
-            let best_e = wi[0];
             chosen[p] = best_e;
             let s = ws[best_e];
             cw[p] = s;
             wsum += s;
-            wvec[best_e] = -1e38;
         }
-        workgroupBarrier();
+        if ((best_e & 255u) == lid) { wvec[best_e] = -1e38; }
     }
     if (lid == 0u) {
         let inv = (1.0 / max(wsum, 1e-20)) * fp(P.a[1].z);
@@ -1147,9 +1217,13 @@ fn moe_exp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
 
     let e = U[P.a[0].z + pick_idx];
     let width = U[P.a[1].w + e];
-    let rows = select(LAT, width, which == 0u);
+    let place = U[P.a[0].w + e];
+    // Not on the card: the host computes this pick and writes its row of the output. No rows here rather than a return,
+    // since barriers follow.
+    let held = place != 0xFFFFFFFFu;
+    let entry = select(0u, place, held);
+    let rows = select(0u, select(LAT, width, which == 0u), held);
     let cols = select(width, LAT, which == 0u);
-    let entry = U[P.a[0].w + e];
     let page = entry & 0xFFFFFu;
     let seg = (entry >> 20u) & 0xFFu;
     let k1 = (entry >> 28u) & 3u;

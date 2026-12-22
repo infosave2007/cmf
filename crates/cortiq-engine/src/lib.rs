@@ -38,6 +38,7 @@ pub mod host_gemm;
 pub mod hy4;
 pub mod maxwell;
 pub mod nemochonk;
+pub(crate) mod nemochonk_host;
 pub mod muse_vision;
 pub mod nemochonk_vision;
 pub mod inkling;

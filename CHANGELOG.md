@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- NemoChonk on Vulkan, DX12 and Metal with more experts than the card holds: the processor computes the experts that are not on
+  the card, at the same time as the card computes its own, as on CUDA. Before, each of them was read and copied to the card
+  first. A layer chooses its experts ahead of its mixer, so neither side waits for the other. Slots take the experts' own
+  sizes, a routing profile fills them at the start, and the busy experts move to the card a few per step.
+  `CMF_NC_WGPU_HOST=0`: the former way.
+- NemoChonk on Vulkan, DX12 and Metal checks drafts taken from the text itself, several tokens in one pass, as on CUDA.
+  `CMF_NC_SPEC=0`: off.
+- NemoChonk on Vulkan, DX12 and Metal drafts with Mistral's own draft layer (`<model>.mtp.cmf` beside the file), as on CUDA.
+- NemoChonk's draft layer goes on while its own chances are worth what a draft and a row of the check cost on this machine;
+  both costs are measured as it answers. `CMF_NC_MTP_K=N`: always N drafts.
+- NemoChonk whose file is larger than the memory left for it (CUDA and Vulkan, Linux, with a routing profile): the experts no
+  card holds are read once, past the file cache, into the process's own memory, and no answer waits for the disk after that.
+  `CMF_NC_HOST_GB=N` sets the size, `0` turns it off.
 - Muse Glimmer 1.5 30B on a 12 GB card (CUDA): the gate and up matrices that do not fit take turns in two slots on the card, and
   the drafter stays beside them. RTX 3060, `q2tp`, 200 tokens: 28 to 52 tok/s, where 0.9.60 gave 2.3; `q4tp`: 11 to 23.
 - `CMF_HYB_INT=1` (CUDA, off by default): the matrices of a decode step in integers on the tensor cores. `q2tp` on the RTX 3060:
@@ -36,11 +49,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   experts on the card first; `CMF_NEMO_PROFILE_SAVE` writes one.
 
 ### Changed
+- NemoChonk on the processor: half of the threads compute experts on machines with 40 threads or more, instead of 10 at most
+  (`CMF_NC_CPU_THREADS=N`).
+- NemoChonk on Vulkan, DX12 and Metal: matrices in `q4tp`, `q8_2f` and `f32` have a kernel for each codec on cards with
+  subgroups of 32; the first two read the input once for four rows and a draft's weights once for up to four tokens.
 - CUDA: a chat's next turn on a stack of full and sliding attention goes back to where the two conversations part instead of
   reading everything again. Under 11 700 tokens, Muse Glimmer on the RTX 3060: 2.8 s instead of 37, the same text.
   `CMF_KV_ROLLBACK=0`: the former way.
 - Muse Glimmer on a card it does not fit whole: a prompt is read in chunks of 1 024 rows before the output head and the drafter
   come to the card, and a long prompt later in a chat takes them off it first.
+
+### Fixed
+- `q4tp` experts on processors with AVX-512: the inner loop called a function for every block of the weights. One core of an
+  EPYC 9B45 went from 2.2 to 9.9–13.9 GB/s of weights, with the same bits in the result.
+- NemoChonk on CUDA: an expert that moves to a card waits until the card has finished with the one whose place it takes, and a
+  prompt no longer evicts experts it is using. Four V100 stopped with `CUDA_ERROR_ILLEGAL_ADDRESS` before (#293).
+- After an error that CUDA does not recover from, the server answers 500 and exits with code 70, so that its supervisor starts
+  it again; it used to hang with idle cards. `CMF_CUDA_EXIT_ON_FATAL=0`: stay (#293).
+- Mistral's chat format (Tekken): control words inside messages, functions and their results stay text; an answer ends where
+  the model starts a turn of somebody else; `developer` messages, earlier reasoning and `reasoning_effort` reach the model (#294),
+  with a picture in the request too.
+- Settings page: the memory limit is said to be per card and goes up to the largest one; an estimate shows whether the context
+  and the slots fit (#295).
 
 ## [0.9.60] — 2026-12-21
 

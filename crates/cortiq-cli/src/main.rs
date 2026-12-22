@@ -12221,6 +12221,7 @@ async fn cmd_run(
                 &messages,
                 None,
                 thinking,
+                None,
                 media_options.image_max_pixels,
             )
             .map_err(anyhow::Error::msg)?;

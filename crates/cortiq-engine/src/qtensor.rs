@@ -8547,7 +8547,10 @@ unsafe fn q4tp_rows_float_multi_avx512<const R: usize, const B: usize>(
                 _mm_prefetch::<_MM_HINT_T0>(on.cast());
                 _mm_prefetch::<_MM_HINT_T0>(on.wrapping_add(64).cast());
                 let (a, b) = (_mm512_loadu_si512(w.cast()), _mm512_loadu_si512(w.add(64).cast()));
-                words[q] = pick.map(|p| _mm512_permutex2var_epi32(a, p, b));
+                // no closures over registers in this loop: `array::map` has no target features, so each would be a call
+                for k in 0..4 {
+                    words[q][k] = _mm512_permutex2var_epi32(a, pick[k], b);
+                }
                 // eight codes of five bits are five bytes; the look-up reads the low five bits of each
                 let c = v.codes.as_ptr().add((r + q) * v.stride + gi / 8 * 5);
                 let five = u64::from(c.cast::<u32>().read_unaligned()) | u64::from(*c.add(4)) << 32;
@@ -8572,10 +8575,11 @@ unsafe fn q4tp_rows_float_multi_avx512<const R: usize, const B: usize>(
                 }
             }
             for b in 0..B {
-                let scaled: [__m256; R] = std::array::from_fn(|q| {
+                let mut scaled = [_mm256_setzero_ps(); R];
+                for q in 0..R {
                     let odd = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(sum[q][b])));
-                    _mm256_mul_ps(_mm256_add_ps(_mm512_castps512_ps256(sum[q][b]), odd), scales[q])
-                });
+                    scaled[q] = _mm256_mul_ps(_mm256_add_ps(_mm512_castps512_ps256(sum[q][b]), odd), scales[q]);
+                }
                 if R == 4 {
                     // the groups' sums one by one, in their order, for four rows at once
                     let (ab0, ab1) = (_mm256_unpacklo_ps(scaled[0], scaled[1]), _mm256_unpackhi_ps(scaled[0], scaled[1]));

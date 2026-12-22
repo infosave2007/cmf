@@ -457,8 +457,8 @@ fn build_synthetic_cmf(
     (model, raw)
 }
 
-/// Independent f64 naive reference forward over `tokens` returning final-position logits.
-fn reference_f64(g: &SynthGeom, raw: &HashMap<String, (Vec<f32>, Vec<usize>)>, tokens: &[u32]) -> Vec<f32> {
+/// Independent f64 naive reference forward over `tokens`: the final position's logits and its hidden row they come from.
+fn reference_f64(g: &SynthGeom, raw: &HashMap<String, (Vec<f32>, Vec<usize>)>, tokens: &[u32]) -> (Vec<f32>, Vec<f32>) {
     let get = |name: &str| -> &[f32] { &raw[name].0 };
     let matvec = |name: &str, x: &[f64]| -> Vec<f64> {
         let (w, sh) = &raw[name];
@@ -535,6 +535,7 @@ fn reference_f64(g: &SynthGeom, raw: &HashMap<String, (Vec<f32>, Vec<usize>)>, t
     let emb_w = get("model.embed_tokens.weight");
     let block_types = [("gdp", "dense"), ("dsa", "moe"), ("gdp", "moe"), ("gdp", "none")];
     let mut final_logits = Vec::new();
+    let mut hidden = Vec::new();
 
     for (pos, &tok) in tokens.iter().enumerate() {
         let mut streams = vec![0.0f64; g.num_residuals * g.dim];
@@ -692,9 +693,10 @@ fn reference_f64(g: &SynthGeom, raw: &HashMap<String, (Vec<f32>, Vec<usize>)>, t
         if pos + 1 == tokens.len() {
             let h = rms(&w_read(&streams, get("model.wide_residual_readout.read_logit")), get("model.norm.weight"), 1e-5);
             final_logits = matvec("lm_head.weight", &h).into_iter().map(|z| z as f32).collect();
+            hidden = h.into_iter().map(|z| z as f32).collect();
         }
     }
-    final_logits
+    (final_logits, hidden)
 }
 
 fn verify_case(name: &str, geom: SynthGeom, tokens: &[u32], tol: f32) {
@@ -706,7 +708,7 @@ fn verify_case(name: &str, geom: SynthGeom, tokens: &[u32], tol: f32) {
     let _ = std::fs::create_dir_all(&dir_path);
     let cmf_path = dir_path.join("model.cmf");
     let (model, raw) = build_synthetic_cmf(&cmf_path, &geom);
-    let expected = reference_f64(&geom, &raw, tokens);
+    let (expected, _) = reference_f64(&geom, &raw, tokens);
 
     // 1. Direct engine token-by-token vs reference
     let (g, layers, cfg, mut st) = load(&model, model.arch()).unwrap();
@@ -1371,6 +1373,23 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
     let rb_diff = max_diff(&cpu_after_rb, &gpu_after_rb);
     assert!(rb_diff < 5e-2, "{name} cache rb_diff={rb_diff}");
 
+    // On wgpu: picks on the card, picks on the host, experts moved to the card, tensors held in memory. With a routing profile
+    // the card starts out with the experts it wants and may have nothing to move.
+    if std::env::var("CMF_GPU").as_deref() != Ok("cuda") {
+        let (card, host, moved, held) = cortiq_engine::gpu::nemochonk_cache_stats();
+        if std::env::var("CMF_NC_CACHE_SLOTS").is_ok() {
+            let prof = std::env::var("CMF_NC_PROFILE").is_ok();
+            assert!(card > 0 && host > 0 && (moved > 0 || prof), "{name}: on the card {card}, on the host {host}, moved {moved}");
+            let hold = prof && cfg!(target_os = "linux") && std::env::var("CMF_NC_HOST_GB").is_ok();
+            assert!(!hold || held > 0 || q4 && q2, "{name}: no expert held in memory");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "[PASS] {name} on wgpu: tok_diff={tok_diff:.6} spec_diff={spec_max:.6} rb_diff={rb_diff:.6} (card {card}, host {host}, moved {moved}, held {held})"
+        );
+        return;
+    }
+
     let (hits, misses, promos, pf_sent) = cortiq_engine::gpu::nemochonk_cache_stats();
     if std::env::var("CMF_NC_CACHE_SLOTS").is_ok() {
         assert!(
@@ -1383,4 +1402,107 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
     eprintln!(
         "[PASS] {name} cache_spec_parity: tok_diff={tok_diff:.6} spec_diff={spec_max:.6} rb_diff={rb_diff:.6} cache=(hits={hits},misses={misses},promos={promos},pf_sent={pf_sent})"
     );
+}
+
+/// A draft layer for `model` beside it (`<model>.mtp.cmf`): the attention and the experts of its second layer, a matrix and
+/// norms of its own.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+fn write_draft_layer(path: &std::path::Path, model: &CmfModel, g: &SynthGeom) {
+    let mut w = CmfStreamWriter::new(path, 65536).unwrap();
+    for t in &model.tensors {
+        if let Some(name) = t.name.strip_prefix("model.layers.1.").filter(|n| n.starts_with("self_attn.") || n.starts_with("mlp.")) {
+            w.push(&format!("mtp.0.{name}"), t.dtype, &t.shape, model.tensor_bytes(&t.name).unwrap()).unwrap();
+        }
+    }
+    let mut rng = Rng(0xD4AF_7001);
+    for name in ["norm_e", "norm_h", "norm", "0.attention_norm", "0.ffn_norm"] {
+        let bytes: Vec<u8> = rng.ones_noisy(g.dim, 0.2).iter().flat_map(|v| v.to_le_bytes()).collect();
+        w.push(&format!("mtp.{name}.weight"), TensorDtype::F32, &[g.dim], &bytes).unwrap();
+    }
+    let linear = encode_q8_2f(&rng.vec(2 * g.dim * g.dim, 0.15), g.dim, 2 * g.dim);
+    w.push("mtp.linear.weight", TensorDtype::Q8_2f, &[g.dim, 2 * g.dim], &linear).unwrap();
+    let mut header = model.header.clone();
+    header.provenance = Some(serde_json::json!({"nemochonk_mtp": {"depth": 3}}));
+    w.finish(&header, None, None).unwrap();
+}
+
+/// The card's draft layer proposes what the processor's does: after a prompt, after a check of its own drafts, after checks of
+/// drafts from the text (their tokens wait for the next draft) and after plain tokens.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+#[test]
+fn the_draft_layer_follows_the_conversation() {
+    use cortiq_engine::gpu;
+    use cortiq_engine::nemochonk::{mtp_step_cpu, DsaState, State};
+    let Some(_turn) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("cmf_nc_mtp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut geom = card_geom("logit", Some(-20.0));
+    (geom.use_q4tp_experts, geom.narrow) = (true, true);
+    (geom.latent_dim, geom.exp_hidden_dim) = (256, 512);
+    let path = dir.join("model.cmf");
+    let (model, raw) = build_synthetic_cmf(&path, &geom);
+    write_draft_layer(&path.with_extension("mtp.cmf"), &model, &geom);
+    let (g, layers, cfg, _) = load(&model, model.arch()).unwrap();
+    let mtp = g.mtp.clone().expect("the file beside the model");
+    let ids: Vec<u32> = (0..30u32).map(|i| 16 + (i * 7) % 240).collect();
+    let hidden: Vec<Vec<f32>> = (1..ids.len()).map(|n| reference_f64(&geom, &raw, &ids[..n]).1).collect();
+    let emb = |t: u32| {
+        let mut row = vec![0.0f32; geom.dim];
+        g.embed.row_f32(t as usize, &mut row);
+        row
+    };
+    let id = State::new(&layers, &cfg).sequence_id;
+    // CUDA's prompt blocks compute the experts that are on no card with 8-bit activations
+    let near = if std::env::var_os("CMF_NC_CACHE_SLOTS").is_some() { 0.15 } else { 0.01 };
+    // the drafts after `ids[..=next]`, each within a hair of the processor's best token there and with its chance
+    let check = |next: usize, when: &str| {
+        let mut out = Vec::new();
+        assert!(gpu::nemochonk_mtp_draft(&g, &cfg, id, ids[next], next, 3, 0.0, &mut out), "{when}: no drafts");
+        assert!(!out.is_empty() && out.len() <= 3, "{when}: {out:?}");
+        let mut st = DsaState::default();
+        let step = |st: &mut DsaState, h: &[f32], t: u32, pos: usize, want: bool| {
+            cortiq_engine::qtensor::with_float_activations(|| mtp_step_cpu(&g, &mtp, &cfg, st, h, &emb(t), pos, None, want))
+        };
+        for p in 0..next - 1 {
+            step(&mut st, &hidden[p], ids[p + 1], p, false);
+        }
+        let (mut h, mut tok) = (hidden[next - 1].clone(), ids[next]);
+        let mut chance = 1.0f32;
+        for (j, &(d, p)) in out.iter().enumerate() {
+            let (x, logits) = step(&mut st, &h, tok, next - 1 + j, true);
+            let best = logits.iter().cloned().fold(f32::MIN, f32::max);
+            assert!(best - logits[d as usize] < near, "{when}: draft {j} is {d}, {} under the best", best - logits[d as usize]);
+            chance /= logits.iter().map(|v| (v - logits[d as usize]).exp()).sum::<f32>();
+            assert!((p / chance - 1.0).abs() < near, "{when}: draft {j} with the chance {p}, not {chance}");
+            (h, tok) = (x, d);
+        }
+        out
+    };
+    let forward = |from: usize, to: usize| {
+        let mut lg = Vec::new();
+        assert!(gpu::nemochonk_forward(&g, &layers, &cfg, id, &ids[from..to], from, true, &mut lg, None));
+    };
+    let round = |pos: usize, n: usize, a: usize, own: bool| {
+        let (mut picks, mut lg) = (Vec::new(), Vec::new());
+        assert!(gpu::nemochonk_spec_verify(&g, &layers, &cfg, id, &ids[pos..pos + n], pos, true, &mut picks, &mut lg, None));
+        assert!(a + 1 == n || gpu::nemochonk_spec_restore(&cfg, id, a + 1));
+        assert!(gpu::nemochonk_mtp_commit(&g, &cfg, id, pos, &ids[pos..pos + n], a, own, None));
+    };
+    forward(0, 9);
+    assert!(gpu::nemochonk_has_mtp(&g), "the draft layer is not on the card");
+    let mut seen = vec![check(9, "after the prompt")];
+    round(9, 4, 1, true);
+    seen.push(check(11, "one of its own drafts held"));
+    round(11, 3, 0, true);
+    seen.push(check(12, "none of its own drafts held"));
+    round(12, 4, 3, true);
+    round(16, 3, 1, false);
+    seen.push(check(18, "after drafts from the text"));
+    round(18, 2, 1, false);
+    round(20, 4, 2, false);
+    forward(23, 24);
+    forward(24, 25);
+    seen.push(check(25, "after plain tokens"));
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("[PASS] draft layer: {seen:?}");
 }

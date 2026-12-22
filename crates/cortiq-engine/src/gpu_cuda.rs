@@ -4508,9 +4508,10 @@ pub fn nemochonk_mtp_draft(
     anchor_tok: u32,
     next_pos: usize,
     k: usize,
-    out_drafts: &mut Vec<u32>,
+    go_on: f32,
+    out_drafts: &mut Vec<(u32, f32)>,
 ) -> bool {
-    selected() && hyb::nemochonk::mtp_draft(g, cfg, id, anchor_tok, next_pos, k, out_drafts)
+    selected() && hyb::nemochonk::mtp_draft(g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts)
 }
 
 #[allow(clippy::too_many_arguments)]

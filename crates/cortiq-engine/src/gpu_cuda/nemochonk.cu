@@ -1583,6 +1583,25 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
     }
 }
 
+// The softmax share of value ids[0] in one row of logits. Grid: (1, 1), Block: 1024.
+extern "C" __global__ void __launch_bounds__(1024) nc_pick_chance(
+    const float* __restrict__ row, const unsigned int* __restrict__ ids, float* __restrict__ out, int vocab)
+{
+    PDL_PRO();
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    const float best = row[ids[0]];
+    float sum = 0.0f;
+    for (int i = tid; i < vocab; i += blockDim.x) sum += expf(row[i] - best);
+    sum = warp_sum(sum);
+    __shared__ float red[32];
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        const float all = warp_sum(lane < nw ? red[lane] : 0.0f);
+        if (lane == 0) out[0] = 1.0f / fmaxf(all, 1.0f);
+    }
+}
+
 // Device-side greedy argmax across `n` logit rows with lowest-index tiebreak.
 // Grid: (n, 1), Block: 1024.
 extern "C" __global__ void __launch_bounds__(1024) nc_argmax_rows(

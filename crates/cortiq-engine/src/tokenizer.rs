@@ -1912,6 +1912,21 @@ impl Tokenizer {
 
     /// Render JSON messages (with optional tools / thinking / reasoning effort)
     /// into template-rendered text (Jinja `chat_template`, Tekken `[INST]`, or ChatML).
+    /// [`Self::render_chat_or_tekken_json`] and the byte ranges of it that stay text, control words included: known for
+    /// Mistral's own format, none for a template.
+    pub(crate) fn render_chat_or_tekken_framed(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<(String, Vec<std::ops::Range<usize>>), String> {
+        if self.chat_template.is_none() && self.is_tekken() && self.token_to_id("[INST]").is_some() {
+            return Ok(self.render_tekken_chat_framed(messages, tools, enable_thinking, reasoning_effort));
+        }
+        Ok((self.render_chat_or_tekken_json(messages, tools, enable_thinking, reasoning_effort)?, Vec::new()))
+    }
+
     pub fn render_chat_or_tekken_json(
         &self,
         messages: &[serde_json::Value],

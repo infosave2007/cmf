@@ -228,7 +228,7 @@ const serverSettings = (() => {
       c.memory || engine.memory_mb ? one("memory_mb", t("tune.memory"), t("tune.memoryHelp"), gb, autoMemHint, Number) : null,
       c.drafts.length ? one("drafts", t("tune.drafts"), t("tune.draftsHelp"), named(c.drafts, DRAFTS), draftHint) : null,
       depthChoices.length && engine.drafts !== "off" && engine.drafts !== "lookup"
-        ? one("draft_depth", t("tune.draftDepth"), t("tune.draftDepthHelp"), depthChoices.map((n) => [String(n), num(n)]), "3", Number) : null,
+        ? one("draft_depth", t("tune.draftDepth"), t("tune.draftDepthHelp"), depthChoices.map((n) => [String(n), num(n)]), t("tune.draftDepthAuto"), Number) : null,
       visionChoices.length ? one("vision", t("tune.vision"), t("tune.visionHelp"), named(visionChoices, VISION),
         info.capabilities.vision ? t("tune.on") : t("tune.off")) : null,
       c.attention.length ? one("attention", t("tune.attention"), t("tune.attentionHelp"), named(c.attention, ATTENTION), "") : null,

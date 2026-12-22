@@ -949,6 +949,23 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 - **窗口为 16 384 个位置。** 显卡的缓存和服务器的窗口都是这个长度；`CMF_NC_CTX` 或 `CMF_MAX_SEQ` 同时改变两者，窗口越长，留给专家的
   空间越少。显卡上的回答到此结束，返回 `finish_reason: "length"`。更长的提示词由处理器读取，速度很慢。
 
+### NemoChonk 在一张 96 GB 显卡上：CUDA 与 Vulkan
+
+紧凑版 Flash `q4tp` 文件（194.6 GB），RTX PRO 6000（96 GB）配 EPYC 9B45（48 线程，176 GB 内存）。稠密部分、Mistral 的草稿层以及
+18 432 个专家中的约 7 700 个在显卡上；其余的留在内存中，由处理器与显卡同时计算。贪心解码，每个回答 200 个词元，专家已读入内存之后，单位 tok/s：
+
+| | 不用草稿层 | 使用草稿层 | 使用草稿层，首次提出的新问题 |
+|---|---:|---:|---:|
+| CUDA | 46.8 | **80.6** | 63.6 |
+| Vulkan（`CMF_GPU=wgpu`） | 39.8 | **62.9** | 54.1 |
+
+- 草稿层文件（`<model>.mtp.cmf`，6.2 GB）放在模型旁边即可自动找到。
+- 无论有无草稿，贪心回答在不同运行之间都可能不同，长提示词之后尤其如此：专家会在显卡与内存之间移动，而显卡和处理器的舍入方式不同。
+  在 CUDA 上，处理器还会用 8 位激活计算提示词块中的专家。在 Vulkan 上设置
+  `CMF_NC_PROMO_Q=0 CMF_NC_PROMO_PREFILL_Q=0 CMF_NC_SPEC=0`（专家不移动，也不用草稿）后回答可以重复，速度约 42 tok/s。
+- 草稿数不是固定的：只要该层自身的把握值得一个草稿和一行校验的开销就继续，两项开销都在回答过程中测得。
+- 需要路由画像（`CMF_NC_PROFILE`，见上文）：有了它，不在显卡上的专家会在后台一次读入内存。读完之前，最初的回答要等待磁盘。
+
 ## 选项
 
 | 变量 | 含义 |
@@ -983,9 +1000,14 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |
 | `CMF_NC_CTX=N` | NemoChonk 的窗口，显卡和服务器共用：否则用 `CMF_MAX_SEQ`，默认 16 384 |
-| `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk 不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
-| `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7：默认等于该头的深度，有专家在主机上时为 1 |
+| `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk（CUDA 与 Vulkan）不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
+| `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7。默认只要该头自身的把握值得一个草稿和一行校验在本机的开销，就继续起草；两项开销都在回答过程中测得。多张显卡且有专家在主机上时为 1 |
+| `CMF_NC_MTP_MAX_K=N` | 按把握决定草稿数时每轮的上限（默认 5） |
 | `CMF_NC_CPU_EXACT=0\|1` | NemoChonk `q4tp` 未命中时的精确 AVX2+FMA float CPU 解码（在支持 AVX2+FMA 的 x86_64 上默认开启） |
+| `CMF_NC_CPU_THREADS=N` | 计算不在显卡上的 NemoChonk 专家的处理器线程数（不含调用线程）：机器有 40 个以上线程时默认为一半减一，否则最多 10 |
+| `CMF_NC_HOST_GB=N` | 为不在任何显卡上的 NemoChonk 专家保留的内存（GB；CUDA 与 Vulkan，Linux）：有路由画像时在后台一次读入，此后不再读磁盘。默认在文件大于页缓存容量、且仍有五分之一内存空闲时保留全部；`0` 关闭 |
+| `CMF_NC_WGPU_HOST=0` | Vulkan：不在显卡上的 NemoChonk 专家读入显卡，与 0.9.60 及以前相同；默认由处理器计算 |
+| `CMF_NC_PROMO_Q=N`、`CMF_NC_PROMO_PREFILL_Q=N` | 每一步、每个提示块最多可把多少个专家移入已满的 NemoChonk 缓存：CUDA 为每张卡同时排队的数量（8 和 48），Vulkan 为每层的数量（4 和 16） |
 | `CMF_NC_PREFETCH=0\|1` | NemoChonk 零样本前瞻专家预取（默认关闭：复制会拖慢显卡；开启时使用 `CMF_NC_PREFETCH_M=16`，`CMF_NC_PREFETCH_MIN_LAYER=16`） |
 | `CMF_NC_CACHE_AGE=N` | NemoChonk 的专家缓存每个槽位每 N 次选取就把使用计数减半：N 越小，越快适应话题变化，搬运的专家也越多（默认 160） |
 | `CMF_NC_PIN=P` | 每层缓存中使用最多的 P % 专家始终留在显卡上，加载后其文件页归还系统，使页缓存保存由主机计算的专家（需要路由配置文件；默认 0：关闭） |
