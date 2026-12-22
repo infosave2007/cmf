@@ -8957,6 +8957,211 @@ unsafe fn q4tp_host_float_rows(
     }
 }
 
+/// An input of `q4tp_rows_vnni`: every group of 32 columns as 16-bit integers times the group's own step.
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+struct Fixed16 {
+    /// By 128 columns, four planes of 32: plane `p` holds columns `4 t + p`, a nibble's place in a 16-bit word.
+    m: Vec<i16>,
+    /// By 128 columns, sixteen lanes, four a group: 8 times the group's sum (a stored nibble is its weight plus 8), and
+    /// its step.
+    eight: Vec<i32>,
+    step: Vec<f32>,
+}
+
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+impl Fixed16 {
+    fn new(x: &[f32]) -> Self {
+        let mut f = Self { m: vec![0; x.len()], eight: vec![0; x.len() / 8], step: vec![0.0; x.len() / 8] };
+        for (g, x) in x.chunks_exact(GROUP_SIZE).enumerate() {
+            let most = x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            let step = most / 32767.0;
+            let inv = if step > 0.0 && step.is_finite() { 1.0 / step } else { 0.0 };
+            let (block, at, mut sum) = (g / 4 * 128, g % 4 * 8, 0i32);
+            for (c, v) in x.iter().enumerate() {
+                let v = (v * inv).round().clamp(-32767.0, 32767.0) as i16;
+                f.m[block + c % 4 * 32 + at + c / 4] = v;
+                sum += v as i32;
+            }
+            f.eight[g * 4..g * 4 + 4].fill(8 * sum);
+            f.step[g * 4..g * 4 + 4].fill(step);
+        }
+        f
+    }
+}
+
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+fn q4tp_vnni_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vnni")
+            && std::env::var("CMF_HOST_VNNI").as_deref() != Ok("0")
+    })
+}
+
+/// Rows `start..end` (whole fours from `start` on, the rest one by one) of a q4tp matrix over `xs`, into
+/// `out[i * rows + r]`: a group's product is exact in 32 bits, the groups are summed four at a time in their order. The
+/// nibbles are unpacked once for all the inputs, and an input's sums do not depend on the others.
+///
+/// # Safety
+/// AVX-512 F, BW and VNNI; whole rows in `v`, `gpr` a multiple of 8, inputs of `gpr` groups; the worker owns
+/// `start..end` of every input's rows of `out`.
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn q4tp_rows_vnni(v: &Q4tpView<'_>, start: usize, end: usize, gpr: usize, xs: &[Fixed16], rows: usize, out: SendMut, scales: &mut Vec<f32>) {
+    use core::arch::x86_64::*;
+    scales.resize(gpr * 4, 0.0);
+    // SAFETY: the caller's contract; every access below stays inside the rows, codes and inputs it names.
+    unsafe {
+        let low = _mm512_set1_epi16(15);
+        for r in (start..end).step_by(4) {
+            // (a last row stands for those past the end)
+            let row = |q: usize| (r + q).min(end - 1);
+            for q in 0..4 {
+                let (ladder, codes) = (v.ladder(row(q)), &v.codes[row(q) * v.stride..]);
+                for g8 in 0..gpr / 8 {
+                    let c = &codes[g8 * 5..g8 * 5 + 5];
+                    let five = u64::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])) | u64::from(c[4]) << 32;
+                    for g in 0..8 {
+                        *scales.get_unchecked_mut((g8 * 8 + g) * 4 + q) = ladder[(five >> (5 * g)) as usize & 31];
+                    }
+                }
+            }
+            let base: [*const u8; 4] = std::array::from_fn(|q| v.nib.as_ptr().add(row(q) * gpr * Q4TP_NIB));
+            for (xs, at) in xs.chunks(8).zip((0..).step_by(8)) {
+                let mut acc = [_mm512_setzero_ps(); 8];
+                for b in 0..gpr / 4 {
+                    let mut w = [[low; 4]; 4];
+                    for q in 0..4 {
+                        let p = base[q].add(b * 64);
+                        _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(4 * gpr * Q4TP_NIB).cast());
+                        let z = _mm512_loadu_si512(p.cast());
+                        w[q] = [
+                            _mm512_and_si512(z, low),
+                            _mm512_and_si512(_mm512_srli_epi16::<4>(z), low),
+                            _mm512_and_si512(_mm512_srli_epi16::<8>(z), low),
+                            _mm512_srli_epi16::<12>(z),
+                        ];
+                    }
+                    let sc = _mm512_loadu_ps(scales.as_ptr().add(b * 16));
+                    for (x, acc) in xs.iter().zip(&mut acc) {
+                        let m = x.m.as_ptr().add(b * 128);
+                        let x4: [__m512i; 4] = std::array::from_fn(|p| _mm512_loadu_si512(m.add(p * 32).cast()));
+                        let d: [__m512i; 4] = std::array::from_fn(|q| {
+                            let a = _mm512_dpwssd_epi32(_mm512_setzero_si512(), w[q][0], x4[0]);
+                            let a = _mm512_dpwssd_epi32(a, w[q][1], x4[1]);
+                            let a = _mm512_dpwssd_epi32(a, w[q][2], x4[2]);
+                            _mm512_dpwssd_epi32(a, w[q][3], x4[3])
+                        });
+                        // a group's four sums of four rows: one lane a row
+                        let ab = _mm512_add_epi32(_mm512_unpacklo_epi32(d[0], d[1]), _mm512_unpackhi_epi32(d[0], d[1]));
+                        let cd = _mm512_add_epi32(_mm512_unpacklo_epi32(d[2], d[3]), _mm512_unpackhi_epi32(d[2], d[3]));
+                        let s = _mm512_add_epi32(_mm512_unpacklo_epi64(ab, cd), _mm512_unpackhi_epi64(ab, cd));
+                        let s = _mm512_sub_epi32(s, _mm512_loadu_si512(x.eight.as_ptr().add(b * 16).cast()));
+                        let k = _mm512_mul_ps(sc, _mm512_loadu_ps(x.step.as_ptr().add(b * 16)));
+                        *acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s), k, *acc);
+                    }
+                }
+                for (i, acc) in acc.iter().enumerate().take(xs.len()) {
+                    let mut t = [0.0f32; 16];
+                    _mm512_storeu_ps(t.as_mut_ptr(), *acc);
+                    for q in 0..(end - r).min(4) {
+                        *out.at((at + i) * rows + r + q) = (t[q] + t[4 + q]) + (t[8 + q] + t[12 + q]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `q4tp_host_pair` runs here on inputs `cols` wide.
+#[cfg(feature = "cuda")]
+pub(crate) fn q4tp_host_pair_ready(cols: usize) -> bool {
+    q4tp_host_groups_enabled(cols)
+}
+
+/// It takes the integer rows there (`q4tp_rows_vnni`).
+#[cfg(feature = "cuda")]
+pub(crate) fn q4tp_host_pair_fast() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return q4tp_vnni_enabled();
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// Rows `from..rows` of a q4tp gate/up pair, silu(gate) * up of every input (`cols` floats each) into `out`
+/// `[xs.len()][rows - from]`: over 16-bit inputs where the processor multiplies integers (`q4tp_rows_vnni`), else by the
+/// exact rows' kernel. A row's bits depend on its input alone, not on the inputs beside it.
+/// `scratch`: the products of both matrices. False: the processor or the shape is not the kernel's.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn q4tp_host_pair(
+    gate: &[u8],
+    up: &[u8],
+    (rows, cols): (usize, usize),
+    from: usize,
+    xs: &[&[f32]],
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
+    pool: &Pool,
+) -> bool {
+    let (n, off) = (xs.len(), rows.saturating_sub(from));
+    let (_, codes, stride) = q4tp_sections(rows, cols);
+    if !q4tp_host_groups_enabled(cols) || xs.iter().any(|x| x.len() != cols) || out.len() < n * off || gate.len().min(up.len()) < codes + rows * stride {
+        return false;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (scratch, pool);
+        false
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (level, ints) = (q4tp_host_level(cols), q4tp_vnni_enabled());
+        let mut fixed: Vec<std::sync::OnceLock<Fixed16>> = Vec::new();
+        let mut packed: Vec<Vec<f32>> = Vec::new();
+        if ints {
+            fixed.resize_with(n, Default::default);
+            pool.run(&|w, of| (w..n).step_by(of.max(1)).for_each(|i| { let _ = fixed[i].set(Fixed16::new(xs[i])); }));
+        } else {
+            packed.extend(xs.iter().map(|x| q4tp_float_groups_input(x, level == 1)));
+        }
+        let fixed: Vec<Fixed16> = fixed.into_iter().filter_map(|f| f.into_inner()).collect();
+        let xps: Vec<&[f32]> = packed.iter().map(|x| &x[..]).collect();
+        let (vg, vu) = (Q4tpView::new(gate, rows, cols), Q4tpView::new(up, rows, cols));
+        if scratch.len() < 2 * n * rows {
+            scratch.resize(2 * n * rows, 0.0);
+        }
+        let (g, u) = scratch.split_at_mut(n * rows);
+        let (g, u, out) = (SendMut(g.as_mut_ptr()), SendMut(u.as_mut_ptr()), SendMut(out.as_mut_ptr()));
+        // channels in stretches whose products stay in a core's cache until they are joined
+        dispatch_rows(Some(pool), off, &|start, end| {
+            let mut scales = Vec::new();
+            for a in (start..end).step_by(64) {
+                let b = (a + 64).min(end);
+                // SAFETY: whole payloads and inputs (checked above); this worker owns channels a..b of all three outputs
+                unsafe {
+                    if ints {
+                        q4tp_rows_vnni(&vg, from + a, from + b, cols / GROUP_SIZE, &fixed, rows, g, &mut scales);
+                        q4tp_rows_vnni(&vu, from + a, from + b, cols / GROUP_SIZE, &fixed, rows, u, &mut scales);
+                    } else {
+                        q4tp_host_float_rows(level, &vg, from + a, from + b, &xps, cols, rows, g);
+                        q4tp_host_float_rows(level, &vu, from + a, from + b, &xps, cols, rows, u);
+                    }
+                    for i in 0..n {
+                        for r in a..b {
+                            let g = *g.at(i * rows + from + r);
+                            *out.at(i * off + r) = g / (1.0 + (-g).exp()) * *u.at(i * rows + from + r);
+                        }
+                    }
+                }
+            }
+        });
+        true
+    }
+}
+
 /// # Safety
 /// AVX2 and complete q4tp rows. Each input in `xp` holds `cols` floats in
 /// whole eight-group blocks. The worker owns `out[bi*rows + start..bi*rows

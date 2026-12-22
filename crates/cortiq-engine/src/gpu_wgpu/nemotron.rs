@@ -1008,6 +1008,44 @@ pub struct NemoDesc<'a> {
     pub reserve: u64,
     /// The draft (multi-token prediction) layer, when speculation is on.
     pub mtp: Option<NemoMtpDesc<'a>>,
+    /// A routing profile's counts `[moe · n_exp]`: a partial bank gives each
+    /// MoE layer as many slots as it has experts among the most used ones of
+    /// all the layers. None: the same number in every layer.
+    pub route_counts: Option<Vec<u32>>,
+}
+
+/// Slots per MoE layer for `total` slots in all: as many as the layer has
+/// experts among the `total` most used of all the layers (`counts`
+/// `[layers · n_exp]`), each layer between `lo` and `hi`; what the profile
+/// leaves over is spread evenly.
+pub(crate) fn slots_by_use(counts: &[u32], layers: usize, n_exp: usize, total: usize, lo: usize, hi: usize) -> Vec<usize> {
+    let mut used: Vec<(u32, usize)> = counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .map(|(i, &c)| (c, i / n_exp))
+        .collect();
+    used.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut n = vec![lo; layers];
+    let mut left = total.saturating_sub(lo * layers);
+    for &(_, l) in &used {
+        if left == 0 {
+            break;
+        }
+        if n[l] < hi {
+            n[l] += 1;
+            left -= 1;
+        }
+    }
+    let mut l = 0;
+    while left > 0 && n.iter().any(|&x| x < hi) {
+        if n[l] < hi {
+            n[l] += 1;
+            left -= 1;
+        }
+        l = (l + 1) % layers;
+    }
+    n
 }
 
 /// The draft layer: the fusion of a hidden row with the next token's
@@ -1195,7 +1233,8 @@ const META_WORDS: usize = 8;
 
 /// Host side of partial expert banks.
 struct Arena {
-    slots: usize,
+    /// per MoE layer
+    slots: Vec<usize>,
     /// `[moe · n_exp]` → slot or MISS (mirror of `Scratch::map`)
     map: Vec<u32>,
     /// `[moe][slot]` → expert or MISS
@@ -1282,6 +1321,8 @@ pub struct NemoFrame {
     cap: usize,
     max_parts: usize,
     arena: Option<Arena>,
+    /// the first MoE layer whose bank lives in system memory (`n_moe`: none)
+    sys_from: usize,
     /// buffers bound at an offset: the no-copy expert planes (`nocopy`), a
     /// plane's first expert where it starts in the page-aligned span
     views: std::collections::HashMap<wgpu::Buffer, u64>,
@@ -1475,10 +1516,22 @@ struct Nq<'b> {
     span: Option<(usize, usize)>,
 }
 
+/// The driver refused a system-memory expert bank: banks past the card go
+/// back to the partial arena.
+static SYS_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl NemoFrame {
     /// Upload the model; None when the device lacks a feature or a tensor
     /// is outside the frame's contract (the caller keeps the host path).
     pub fn build(d: &NemoDesc) -> Option<Self> {
+        let refused = SYS_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+        Self::build_once(d).or_else(|| {
+            // a refused system-memory bank: once more with the partial arena
+            (!refused && SYS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)).then(|| Self::build_once(d)).flatten()
+        })
+    }
+
+    fn build_once(d: &NemoDesc) -> Option<Self> {
         let c = ctx()?;
         // KV positions: the model's 65 536 on a discrete card; unified memory
         // (Apple) shares the weights' RAM, so ~27 min of audio by default
@@ -1623,6 +1676,29 @@ impl NemoFrame {
         } else {
             ((budget / (n_moe * (up_bytes + down_bytes)) as u64) as usize).min(d.n_exp)
         };
+        // A discrete card on Linux or Windows: the MoE layers whose whole bank
+        // has no room on the card keep it in GPU-visible system memory, the
+        // kernels reading the picked experts over the bus (`host_mem`, as
+        // `moe_expert_sysmem` places a token graph's banks past the card).
+        // Every bank is then whole: no miss, no host completion, a greedy run
+        // of FRAME_STEPS tokens a submit. `CMF_NEMO_SYSMEM=0`: the partial arena.
+        let sys_layers = if slots < d.n_exp
+            && nc.is_none()
+            && !SYS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+            && super::sys_experts_on(c)
+            && std::env::var("CMF_NEMO_SYSMEM").as_deref() != Ok("0")
+        {
+            let on_card = ((budget.saturating_sub(mtp_bytes) / per_layer as u64) as usize).min(n_moe);
+            let rest = n_moe - on_card;
+            if (rest * per_layer) as u64 <= super::host_room_bytes() / 4 * 3 {
+                rest
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let slots = if sys_layers > 0 { d.n_exp } else { slots };
         if slots < d.top_k {
             tracing::warn!(
                 "nemotron frame: {:.1} GB for experts holds {slots} per layer, fewer than top-{}",
@@ -1635,10 +1711,23 @@ impl NemoFrame {
         if partial && d.model.is_none() {
             return None;
         }
+        let slots_of: Vec<usize> = match &d.route_counts {
+            Some(c) if partial && c.len() == n_moe * d.n_exp => {
+                slots_by_use(c, n_moe, d.n_exp, slots * n_moe, d.top_k, d.n_exp)
+            }
+            _ => vec![slots; n_moe],
+        };
+        if partial && d.route_counts.is_some() {
+            tracing::info!(
+                "nemotron frame: expert slots by the routing profile, {}..{} a layer",
+                slots_of.iter().min().unwrap_or(&0),
+                slots_of.iter().max().unwrap_or(&0)
+            );
+        }
         let mut arena = partial.then(|| Arena {
-            slots,
+            slots: slots_of.clone(),
             map: vec![MISS; n_moe * d.n_exp],
-            owner: vec![vec![MISS; slots]; n_moe],
+            owner: slots_of.iter().map(|&n| vec![MISS; n]).collect(),
             score: vec![0.0; n_moe * d.n_exp],
             seen: vec![0; n_moe * d.n_exp],
             src: Vec::with_capacity(n_moe),
@@ -1721,8 +1810,26 @@ impl NemoFrame {
                     sh_down,
                     ..
                 } => {
-                    let upb = alloc("nm-up-bank", up_bytes * slots);
-                    let dnb = alloc("nm-down-bank", down_bytes * slots);
+                    let slots = slots_of[moe];
+                    let on_sys = moe >= n_moe - sys_layers;
+                    let (upb, dnb) = if on_sys {
+                        // the whole bank in system memory, written from the mapping
+                        let mk = |len: usize| super::host_mem::sysmem_storage_buffer(&c.device, (len.div_ceil(16) * 16 + 16) as u64);
+                        let (Some(ub), Some(db)) = (mk(up_bytes * d.n_exp), mk(down_bytes * d.n_exp)) else {
+                            tracing::warn!("nemotron frame: the driver refused a system-memory expert bank; partial banks instead");
+                            SYS_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return None;
+                        };
+                        for e in 0..d.n_exp {
+                            if !ub.write((e * up_bytes) as u64, ups[e]) || !db.write((e * down_bytes) as u64, down[e]) {
+                                SYS_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return None;
+                            }
+                        }
+                        (ub.buffer.clone(), db.buffer.clone())
+                    } else {
+                        (alloc("nm-up-bank", up_bytes * slots), alloc("nm-down-bank", down_bytes * slots))
+                    };
                     // a full bank in expert order; a partial one with the
                     // hottest experts known, else the first ones
                     let order: Vec<usize> = match (partial, hot) {
@@ -1739,7 +1846,7 @@ impl NemoFrame {
                             }),
                         _ => (0..d.n_exp).collect(),
                     };
-                    for (slot, &e) in order.iter().take(slots).enumerate() {
+                    for (slot, &e) in order.iter().take(if on_sys { 0 } else { slots }).enumerate() {
                         put(&upb, (slot * up_bytes) as u64, ups[e]);
                         put(&dnb, (slot * down_bytes) as u64, down[e]);
                         if let Some(a) = arena.as_mut() {
@@ -1880,6 +1987,14 @@ impl NemoFrame {
                 (n_moe * d.n_exp * (up_bytes + down_bytes)) as f64 / 1e9
             );
         }
+        if sys_layers > 0 {
+            tracing::info!(
+                "nemotron frame: the experts of {} MoE layers on the card ({:.1} GB), of {sys_layers} in GPU-visible system memory ({:.1} GB, read over the bus)",
+                n_moe - sys_layers,
+                ((n_moe - sys_layers) * per_layer) as f64 / 1e9,
+                (sys_layers * per_layer) as f64 / 1e9
+            );
+        }
         if partial {
             tracing::info!(
                 "nemotron frame: {slots} of {} experts resident per layer ({:.1} GB), the rest from the file",
@@ -1922,6 +2037,7 @@ impl NemoFrame {
             cap,
             max_parts,
             arena,
+            sys_from: n_moe - sys_layers,
             views,
             flights: std::collections::VecDeque::new(),
             next_stage: 0,
@@ -2330,8 +2446,11 @@ impl NemoFrame {
                         },
                     ));
                     moe_at.push(plan.len());
+                    // a bank in system memory gets its own tag (`CMF_NEMO_PROF`'s
+                    // split of the step: what crosses the bus)
+                    let on_sys = *moe >= self.sys_from;
                     plan.push(self.bank(
-                        "exp_up",
+                        if on_sys { "exp_up_sys" } else { "exp_up" },
                         up,
                         *up_stride,
                         &s.xn,
@@ -2342,7 +2461,7 @@ impl NemoFrame {
                         *moe,
                     ));
                     plan.push(self.bank(
-                        "exp_down",
+                        if on_sys { "exp_down_sys" } else { "exp_down" },
                         down,
                         *down_stride,
                         &s.mid,
@@ -3395,7 +3514,7 @@ impl NemoFrame {
             let best = (0..n_exp)
                 .filter(|&e| a.map[m * n_exp + e] == MISS)
                 .max_by(|&x, &y| sc[x].total_cmp(&sc[y]));
-            let worst = (0..a.slots).min_by(|&x, &y| {
+            let worst = (0..a.slots[m]).min_by(|&x, &y| {
                 let ex = a.owner[m][x];
                 let ey = a.owner[m][y];
                 let fx = if ex == MISS { -1.0 } else { sc[ex as usize] };
@@ -3463,6 +3582,12 @@ impl NemoFrame {
             );
             a.admitted += 1;
         }
+    }
+
+    /// Routing counts `[moe · n_exp]` the device has seen (a partial bank
+    /// reads them back), for a routing profile.
+    pub fn route_counts(&self) -> Option<&[u32]> {
+        self.arena.as_ref().map(|a| a.seen.as_slice())
     }
 
     /// (misses completed on the host, experts admitted) of a partial bank.

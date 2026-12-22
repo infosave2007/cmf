@@ -1699,6 +1699,17 @@ pub enum O1Env {
     Unset,
     Off,
     On(O1Cfg),
+    /// `turbo[:ROWS]`: the plain file run as a turbo file (`Pipeline::set_far_turbo`): exact below ROWS (8192) of
+    /// prompt, the far field past them.
+    Turbo(usize),
+}
+
+/// The rows of a `turbo[:ROWS]` spec.
+pub fn turbo_spec(spec: &str) -> Option<usize> {
+    match spec.trim().strip_prefix("turbo")? {
+        "" => Some(8192),
+        s => s.strip_prefix(':')?.trim().parse().ok().filter(|&n| n > 0),
+    }
 }
 
 impl O1Cfg {
@@ -1835,9 +1846,10 @@ impl O1Cfg {
 pub fn o1_from_env() -> O1Env {
     match std::env::var("CMF_O1") {
         Err(_) => O1Env::Unset,
-        Ok(s) => match O1Cfg::from_spec(&s, None, None, None, None) {
-            Some(cfg) => O1Env::On(cfg),
-            None => O1Env::Off,
+        Ok(s) => match (turbo_spec(&s), O1Cfg::from_spec(&s, None, None, None, None)) {
+            (Some(rows), _) => O1Env::Turbo(rows),
+            (_, Some(cfg)) => O1Env::On(cfg),
+            _ => O1Env::Off,
         },
     }
 }

@@ -208,6 +208,10 @@ pub struct NemotronH {
     /// Per MoE block, its experts most used first (a partial device bank is
     /// filled in this order); empty when the file does not say.
     pub hot: Vec<Vec<usize>>,
+    /// A routing profile's counts `[moe · n_exp]` (`<model>.profile`): a
+    /// partial device bank gives its slots to the layers that use more
+    /// experts, and is saved back with `CMF_NEMO_PROFILE_SAVE`.
+    pub route_counts: Option<Vec<u32>>,
     /// The draft module, when the file carries it.
     pub mtp: Option<Mtp>,
     /// GPTQ calibration: per block, the MoE input rows and routed experts.
@@ -220,6 +224,9 @@ pub struct NemotronH {
     /// The device decode frame (wgpu), built on first use; `Err` once refused.
     #[cfg(feature = "gpu")]
     frame: std::sync::Mutex<Option<Result<crate::gpu_wgpu::nemotron::NemoFrame, ()>>>,
+    /// The CUDA decoder (`CMF_GPU=cuda`), built on first use; `Err` once refused.
+    #[cfg(feature = "cuda")]
+    cuda: std::sync::Mutex<Option<Result<crate::gpu_cuda::nemotron::CudaNemo, ()>>>,
 }
 
 /// Decoding state: Mamba conv rings + scan states, attention KV.
@@ -320,11 +327,14 @@ impl NemotronH {
             mtp,
             model: Some(m.clone()),
             hot: Vec::new(),
+            route_counts: None,
             capture: std::sync::Mutex::new(None),
             frame_cap: 65536,
             frame_reserve: 2_000_000_000,
             #[cfg(feature = "gpu")]
             frame: std::sync::Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            cuda: std::sync::Mutex::new(None),
         })
     }
 
@@ -768,11 +778,38 @@ impl NemotronH {
         }
         drop(cap);
         let mut out = vec![0.0f32; n * hd];
+        // one token: its routed experts in two dispatches (their up rows, then
+        // their down rows) instead of two matvecs each
+        let batched = n == 1 && host_batch();
+        let act: Vec<usize> = (0..g.n_exp).filter(|&e| !lists[e].is_empty()).collect();
+        let mut done = false;
+        if batched && act.len() > 1 {
+            let ups: Vec<&QTensor> = act.iter().map(|&e| &w.up[e]).collect();
+            let downs: Vec<&QTensor> = act.iter().map(|&e| &w.down[e]).collect();
+            let lens = vec![1usize; act.len()];
+            let xs = vec![xn[..hd].to_vec(); act.len()];
+            let mut mids = vec![vec![0.0f32; g.moe_inter]; act.len()];
+            if QTensor::moe_down_rows(&ups, &lens, &xs, &mut mids, pool) {
+                for v in mids.iter_mut().flatten() {
+                    *v = relu2(*v);
+                }
+                let mut ys = vec![vec![0.0f32; hd]; act.len()];
+                if QTensor::moe_down_rows(&downs, &lens, &mids, &mut ys, pool) {
+                    for (i, &e) in act.iter().enumerate() {
+                        let wt = lists[e][0].1;
+                        for (a, &b) in out[..hd].iter_mut().zip(&ys[i]) {
+                            *a += wt * b;
+                        }
+                    }
+                    done = true;
+                }
+            }
+        }
         let mut xs = Vec::new();
         let mut mid = Vec::new();
         let mut ys = Vec::new();
         for (e, list) in lists.iter().enumerate() {
-            if list.is_empty() {
+            if done || list.is_empty() {
                 continue;
             }
             let m = list.len();
@@ -903,6 +940,7 @@ impl NemotronH {
             model: Some(m.clone()),
             reserve: self.frame_reserve,
             mtp: self.mtp_desc(),
+            route_counts: self.route_counts.clone(),
         })
     }
 
@@ -951,6 +989,10 @@ impl NemotronH {
     /// Hand the decoding state to the device frame (built on first use).
     /// False: no frame here (CPU decode continues); the reason is logged.
     pub fn frame_seed(&self, st: &State) -> bool {
+        #[cfg(feature = "cuda")]
+        if Self::cuda_on() {
+            return self.cuda_seed(st);
+        }
         if std::env::var("CMF_NEMO_FRAME").as_deref() == Ok("0") || !crate::gpu::wgpu_active() {
             return false;
         }
@@ -1026,6 +1068,10 @@ impl NemotronH {
     /// the frame is absent or cannot prefill (the caller prefills on the
     /// host and seeds).
     pub fn frame_prefill(&self, rows: &[f32], next: Option<&[f32]>, pool: Option<&Pool>) -> bool {
+        #[cfg(feature = "cuda")]
+        if Self::cuda_on() {
+            return self.cuda_seed(&self.new_state()) && self.cuda_feed(rows);
+        }
         let hd = self.g.hidden;
         if !self.frame_seed(&self.new_state()) {
             return false;
@@ -1043,7 +1089,8 @@ impl NemotronH {
         let batched = std::env::var("CMF_NEMO_BATCH").as_deref() != Ok("0");
         let mut host = |moe: usize, e: usize, x: &[f32], n: usize| self.complete_rows(moe, e, x, n, pool);
         let draft = f.has_mtp();
-        (batched && f.feed_batched(rows, Some(&mut host), draft, next)) || f.feed(rows)
+        let ok = (batched && f.feed_batched(rows, Some(&mut host), draft, next)) || f.feed(rows);
+        !Self::frame_lost(&mut slot) && ok
     }
 
     /// Greedy tokens on the device after `row` (the next input embedding)
@@ -1051,6 +1098,29 @@ impl NemotronH {
     /// banks keep two batches in flight; misses of a partial bank are
     /// completed here on the CPU.
     pub fn frame_decode(
+        &self,
+        row: &[f32],
+        max: usize,
+        pool: Option<&Pool>,
+        mut keep: impl FnMut(&[u32]) -> bool,
+    ) -> Result<(), String> {
+        // ids that come back after the device was lost are not the model's
+        let mut lost = false;
+        let r = self.frame_decode_on(row, max, pool, |ids: &[u32]| {
+            if crate::gpu::device_lost() {
+                lost = true;
+                return false;
+            }
+            keep(ids)
+        });
+        if lost || Self::frame_lost(&mut self.frame.lock().unwrap()) {
+            Self::frame_lost(&mut self.frame.lock().unwrap());
+            return Err("the GPU device was lost".into());
+        }
+        r
+    }
+
+    fn frame_decode_on(
         &self,
         row: &[f32],
         max: usize,
@@ -1101,16 +1171,38 @@ impl NemotronH {
             host_s += t.elapsed().as_secs_f64();
             o
         };
+        // CMF_NEMO_SEG=0 (trial): whole steps in one submit, a miss stops the
+        // run at its layer, the host completes it and the run resumes there
+        let seg = std::env::var("CMF_NEMO_SEG").as_deref() != Ok("0");
+        let run_k: usize = std::env::var("CMF_NEMO_RUN_K")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, Self::FRAME_STEPS);
         while left > 0 {
-            let ids = f.greedy_seg(first.take(), 1, &mut complete).ok_or_else(fail)?;
-            left -= 1;
-            if !keep(&ids) {
+            if seg {
+                let ids = f.greedy_seg(first.take(), 1, &mut complete).ok_or_else(fail)?;
+                left -= 1;
+                if !keep(&ids) {
+                    break;
+                }
+                continue;
+            }
+            let k = left.min(run_k);
+            let mut run = f.greedy(first.take(), k).ok_or_else(fail)?;
+            while let Some(m) = run.miss.take() {
+                let outs = complete(m.moe, &m.xn, &m.picks, &m.missing);
+                run = f.resume(&m.missing, &outs).ok_or_else(fail)?;
+            }
+            left -= k;
+            if run.ids.len() != k || !keep(&run.ids) {
                 break;
             }
         }
         if std::env::var("CMF_NEMO_PROF").as_deref() == Ok("1") {
             eprintln!("nemotron frame: {:.1} ms completing missing experts on the host", host_s * 1e3);
         }
+        self.save_profile(f);
         if std::env::var("CMF_NEMO_PROF").as_deref() == Ok("1") {
             if let Some((miss, adm)) = f.arena_stats() {
                 eprintln!("nemotron frame: {miss} expert misses completed on the host, {adm} admitted");
@@ -1119,13 +1211,36 @@ impl NemotronH {
         Ok(())
     }
 
+    /// The device was lost under the frame: its state is gone and its
+    /// readbacks are not the model's (a lost 3060 kept answering one token
+    /// over and over). The frame is dropped for good; true tells the caller
+    /// to catch the host up.
+    fn frame_lost(slot: &mut Option<Result<crate::gpu_wgpu::nemotron::NemoFrame, ()>>) -> bool {
+        if !crate::gpu::device_lost() {
+            return false;
+        }
+        *slot = Some(Err(()));
+        true
+    }
+
     /// Whether the device frame holds the sequence (built and seeded).
     pub fn frame_live(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if Self::cuda_on() {
+            return matches!(self.cuda.lock().unwrap().as_ref(), Some(Ok(_)));
+        }
         matches!(self.frame.lock().unwrap().as_ref(), Some(Ok(_)))
     }
 
     /// Positions the device frame holds.
     pub fn frame_pos(&self) -> Option<usize> {
+        #[cfg(feature = "cuda")]
+        if Self::cuda_on() {
+            return match self.cuda.lock().unwrap().as_ref() {
+                Some(Ok(f)) => Some(f.pos),
+                _ => None,
+            };
+        }
         match self.frame.lock().unwrap().as_ref() {
             Some(Ok(f)) => Some(f.pos),
             _ => None,
@@ -1134,6 +1249,10 @@ impl NemotronH {
 
     /// Whether every routed expert is on the card (no host completion).
     pub fn frame_full(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if Self::cuda_on() {
+            return matches!(self.cuda.lock().unwrap().as_ref(), Some(Ok(f)) if f.full());
+        }
         matches!(self.frame.lock().unwrap().as_ref(), Some(Ok(f)) if f.full())
     }
 
@@ -1144,18 +1263,27 @@ impl NemotronH {
         if rows.is_empty() {
             return self.frame_live();
         }
+        #[cfg(feature = "cuda")]
+        if Self::cuda_on() {
+            return self.cuda_feed(rows);
+        }
         let mut slot = self.frame.lock().unwrap();
         let Some(Ok(f)) = slot.as_mut() else {
             return false;
         };
         let batched = std::env::var("CMF_NEMO_BATCH").as_deref() != Ok("0");
         let mut host = |moe: usize, e: usize, x: &[f32], n: usize| self.complete_rows(moe, e, x, n, pool);
-        (batched && f.feed_batched(rows, Some(&mut host), false, None)) || (f.full() && f.feed(rows))
+        let ok = (batched && f.feed_batched(rows, Some(&mut host), false, None)) || (f.full() && f.feed(rows));
+        !Self::frame_lost(&mut slot) && ok
     }
 
     /// One position through the frame with its logits read back (a partial
     /// bank's misses completed on the host). False: no frame, or it failed.
     pub fn frame_logits(&self, row: &[f32], out: &mut Vec<f32>, pool: Option<&Pool>) -> bool {
+        #[cfg(feature = "cuda")]
+        if Self::cuda_on() {
+            return self.cuda_logits(row, out);
+        }
         let mut slot = self.frame.lock().unwrap();
         let Some(Ok(f)) = slot.as_mut() else {
             return false;
@@ -1166,10 +1294,37 @@ impl NemotronH {
             if std::env::var("CMF_NEMO_PROF").as_deref() == Ok("1") {
                 eprintln!("nemotron logits: pos {}: {:.1} ms", f.pos, t.elapsed().as_secs_f64() * 1e3);
             }
-            return ok;
+            return !Self::frame_lost(&mut slot) && ok;
         }
         let mut complete = |moe: usize, xn: &[f32], picks: &[(usize, f32)], missing: &[usize]| self.complete(moe, xn, picks, missing, pool);
-        f.logits_seg(row, out, &mut complete)
+        let ok = f.logits_seg(row, out, &mut complete);
+        if ok && f.pos % 64 == 0 {
+            self.save_profile(f);
+        }
+        !Self::frame_lost(&mut slot) && ok
+    }
+
+    /// `CMF_NEMO_PROFILE_SAVE=<path>`: the routing profile this run started
+    /// from plus what the frame has routed since, in Qwen4's format.
+    fn save_profile(&self, f: &crate::gpu_wgpu::nemotron::NemoFrame) {
+        if let Some(c) = f.route_counts() {
+            self.save_counts(c);
+        }
+    }
+
+    fn save_counts(&self, c: &[u32]) {
+        let Ok(path) = std::env::var("CMF_NEMO_PROFILE_SAVE") else {
+            return;
+        };
+        let n_exp = self.g.n_exp;
+        let mut all = c.to_vec();
+        if let Some(base) = self.route_counts.as_ref().filter(|b| b.len() == all.len()) {
+            for (x, b) in all.iter_mut().zip(base) {
+                *x = x.saturating_add(*b);
+            }
+        }
+        let tokens = all.iter().map(|&x| x as u64).sum::<u64>() / (self.g.top_k * (all.len() / n_exp).max(1)) as u64;
+        crate::qwen4_exp::ExpertProfile::from_counts(all.len() / n_exp, n_exp, all, tokens).save(&path);
     }
 
     /// Speculative greedy decode with the draft layer: each round verifies
@@ -1310,6 +1465,26 @@ impl NemotronH {
         else {
             return Vec::new();
         };
+        // every missing expert of the layer in two dispatches (their up rows,
+        // then their down rows) instead of two matvecs each
+        // (`CMF_NEMO_HOST_BATCH=0`: one expert at a time)
+        if missing.len() > 1 && host_batch() {
+            let m = missing.len();
+            let ups: Vec<&QTensor> = missing.iter().map(|&i| &w.up[picks[i].0]).collect();
+            let downs: Vec<&QTensor> = missing.iter().map(|&i| &w.down[picks[i].0]).collect();
+            let lens = vec![1usize; m];
+            let xs = vec![xn.to_vec(); m];
+            let mut mids = vec![vec![0.0f32; g.moe_inter]; m];
+            if QTensor::moe_down_rows(&ups, &lens, &xs, &mut mids, pool) {
+                for v in mids.iter_mut().flatten() {
+                    *v = relu2(*v);
+                }
+                let mut ys = vec![vec![0.0f32; g.hidden]; m];
+                if QTensor::moe_down_rows(&downs, &lens, &mids, &mut ys, pool) {
+                    return ys;
+                }
+            }
+        }
         missing
             .iter()
             .map(|&i| {
@@ -1324,6 +1499,130 @@ impl NemotronH {
                 y
             })
             .collect()
+    }
+}
+
+/// The host's workers for the experts the CUDA arena does not hold:
+/// `CMF_NEMO_CPU_THREADS`, by default every core but one (three from sixteen
+/// up), spinning `CMF_NEMO_CPU_SPIN` rounds before parking (Qwen4's
+/// `cpu_pool`: a layer's misses come every few hundred microseconds).
+#[cfg(feature = "cuda")]
+fn cuda_pool() -> &'static Pool {
+    static P: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let n = env("CMF_NEMO_CPU_THREADS").unwrap_or_else(|| {
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+            n.saturating_sub(if n >= 16 { 3 } else { 1 }).max(1)
+        });
+        let spin = env("CMF_NEMO_CPU_SPIN").unwrap_or(400_000);
+        tracing::info!("nemotron cuda: {n} host threads compute the experts outside the arena (spin {spin})");
+        Pool::with_spin(n, spin)
+    })
+}
+
+#[cfg(feature = "cuda")]
+impl NemotronH {
+    /// Whether the CUDA decoder takes the frame's calls (`CMF_GPU=cuda`;
+    /// `CMF_NEMO_CUDA=0` leaves them to the host).
+    fn cuda_on() -> bool {
+        crate::gpu_cuda::selected() && std::env::var("CMF_NEMO_CUDA").as_deref() != Ok("0")
+    }
+
+    /// The decoder on the card, built on first use (`None`: refused).
+    fn cuda_slot(&self) -> std::sync::MutexGuard<'_, Option<Result<crate::gpu_cuda::nemotron::CudaNemo, ()>>> {
+        let mut slot = self.cuda.lock().unwrap();
+        if slot.is_none() {
+            let built = self
+                .frame_desc()
+                .ok_or_else(|| "codecs outside the frame contract".to_string())
+                .and_then(|d| {
+                    let keep = self.model.clone().map(|m| m as Arc<dyn std::any::Any + Send + Sync>);
+                    crate::gpu_cuda::nemotron::CudaNemo::build(&d, keep)
+                });
+            *slot = Some(built.map_err(|e| tracing::warn!("nemotron cuda: not built: {e}; the host runs the model")));
+        }
+        slot
+    }
+
+    /// The unweighted outputs of the routed experts `es` of MoE layer `moe`
+    /// on the host's cores: expert i takes the next `lens[i]` normed rows of
+    /// `xs`, its outputs go to the same rows of `out`. Each expert's matrices
+    /// are read once for all its rows (`QTensor::moe_down_rows`).
+    fn cuda_host(&self, moe: usize, es: &[usize], lens: &[usize], xs: &[f32], out: &mut [f32]) {
+        let g = &self.g;
+        let hd = g.hidden;
+        let Some(w) = self
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.mixer {
+                Mixer::Moe(w) => Some(w),
+                _ => None,
+            })
+            .nth(moe)
+        else {
+            return;
+        };
+        let pool = Some(cuda_pool());
+        let ups: Vec<&QTensor> = es.iter().map(|&e| &w.up[e]).collect();
+        let downs: Vec<&QTensor> = es.iter().map(|&e| &w.down[e]).collect();
+        let gs: Vec<Vec<f32>> = xs.chunks_exact(hd).map(<[f32]>::to_vec).collect();
+        let mut mids = vec![vec![0.0f32; g.moe_inter]; gs.len()];
+        if QTensor::moe_down_rows(&ups, lens, &gs, &mut mids, pool) {
+            for v in mids.iter_mut().flatten() {
+                *v = relu2(*v);
+            }
+            let mut ys = vec![vec![0.0f32; hd]; gs.len()];
+            if QTensor::moe_down_rows(&downs, lens, &mids, &mut ys, pool) {
+                for (o, y) in out.chunks_exact_mut(hd).zip(&ys) {
+                    o.copy_from_slice(y);
+                }
+                return;
+            }
+        }
+        // a matrix the row kernels do not take: expert by expert
+        let mut r = 0usize;
+        for (&e, &n) in es.iter().zip(lens) {
+            let o = &mut out[r * hd..(r + n) * hd];
+            o.copy_from_slice(&self.complete_rows(moe, e, &xs[r * hd..(r + n) * hd], n, pool));
+            r += n;
+        }
+    }
+
+    /// An empty sequence on the card (a held one cannot be seeded: false).
+    fn cuda_seed(&self, st: &State) -> bool {
+        if st.pos != 0 {
+            return false;
+        }
+        match self.cuda_slot().as_mut() {
+            Some(Ok(f)) => f.reset(),
+            _ => false,
+        }
+    }
+
+    fn cuda_feed(&self, rows: &[f32]) -> bool {
+        let mut slot = self.cuda_slot();
+        let Some(Ok(f)) = slot.as_mut() else {
+            return false;
+        };
+        let t = std::time::Instant::now();
+        let ok = f.feed(rows, &mut |moe: usize, es: &[usize], lens: &[usize], xs: &[f32], out: &mut [f32]| self.cuda_host(moe, es, lens, xs, out));
+        if std::env::var("CMF_NEMO_PROF").as_deref() == Ok("1") && !rows.is_empty() {
+            eprintln!("nemotron cuda: {} rows fed in {:.2} s", rows.len() / self.g.hidden, t.elapsed().as_secs_f64());
+        }
+        ok
+    }
+
+    fn cuda_logits(&self, row: &[f32], out: &mut Vec<f32>) -> bool {
+        let mut slot = self.cuda_slot();
+        let Some(Ok(f)) = slot.as_mut() else {
+            return false;
+        };
+        let ok = f.logits(row, out, &mut |moe: usize, es: &[usize], lens: &[usize], xs: &[f32], out: &mut [f32]| self.cuda_host(moe, es, lens, xs, out));
+        if ok && f.pos % 64 == 0 {
+            self.save_counts(f.route_counts());
+        }
+        ok
     }
 }
 
@@ -1362,6 +1661,18 @@ impl NemotronH {
 }
 
 /// `out[n · rows] = x[n · cols] · Wᵀ` — matvec for one row, matmat otherwise.
+/// Whether one token's routed experts on the host go in two dispatches (all
+/// their up rows, then all their down rows) rather than two matvecs each.
+/// Measured on x86-64 (i9-11900K); `CMF_NEMO_HOST_BATCH=0`/`1` overrides.
+fn host_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("CMF_NEMO_HOST_BATCH").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => cfg!(target_arch = "x86_64"),
+    })
+}
+
 pub(crate) fn project(w: &QTensor, x: &[f32], n: usize, out: &mut [f32], pool: Option<&Pool>) {
     if n == 1 {
         w.matvec(x, out, pool);
@@ -1520,12 +1831,15 @@ pub(crate) mod tests {
             n_attn: 1,
             model: None,
             hot: Vec::new(),
+            route_counts: None,
             mtp: None,
             capture: std::sync::Mutex::new(None),
             frame_cap: 64,
             frame_reserve: 0,
             #[cfg(feature = "gpu")]
             frame: std::sync::Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            cuda: std::sync::Mutex::new(None),
         }
     }
 

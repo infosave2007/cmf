@@ -56,8 +56,16 @@ pub fn sidecar_path(main: &Path) -> PathBuf {
     main.with_file_name(format!("{stem}.dflash.cmf"))
 }
 
+/// Routed experts: a CUDA plan streams them into slots of their own.
+#[cfg(feature = "cuda")]
+fn routed(main: &CmfModel) -> bool {
+    main.tensors.iter().any(|t| t.name.contains(".experts."))
+}
+
 /// Whether a drafter lies beside `main` and the selected card holds both of them whole, with a gigabyte for the K/V:
-/// a drafter that pushes the trunk's layers off the card costs more than its drafts save.
+/// a drafter that pushes the trunk's layers off the card costs more than its drafts save. On CUDA three eighths of the
+/// trunk may be missing: the gate/up pairs past the card take turns in a slot of it (`gpu_cuda::hyb::PairSlot`; Muse
+/// Glimmer's q2tp on an RTX 3060 12 GB: 54 tok/s with the drafter, 23 without).
 pub fn fits_beside(main: &CmfModel) -> bool {
     let Ok(side) = std::fs::metadata(sidecar_path(&main.path)) else { return false };
     if cfg!(target_os = "macos") || !crate::gpu::enabled() {
@@ -65,6 +73,10 @@ pub fn fits_beside(main: &CmfModel) -> bool {
     }
     // the embedding table stays with the host
     let trunk: u64 = main.tensors.iter().filter(|t| !t.name.contains("embed_tokens")).map(|t| t.nbytes as u64).sum();
+    #[cfg(feature = "cuda")]
+    if crate::gpu::cuda_active() && trunk - trunk / 8 * 3 + side.len() + (1 << 29) <= crate::gpu_cuda::card_free() as u64 {
+        return !routed(main);
+    }
     trunk + side.len() + (1 << 30) <= crate::gpu::vram_budget()
 }
 
@@ -266,6 +278,9 @@ pub struct Drafter {
     /// The same on CUDA (`gpu_cuda::DflashDev`), its context made on the card.
     #[cfg(feature = "cuda")]
     cdev: std::sync::Mutex<Option<Result<crate::gpu_cuda::DflashDev, ()>>>,
+    /// The trunk's `CmfModel::uid` while its CUDA plan keeps room for these weights (0: it does not).
+    #[cfg(feature = "cuda")]
+    beside: u64,
 }
 
 fn vector(model: &CmfModel, name: &str, len: usize) -> Result<Vec<f32>, String> {
@@ -586,6 +601,8 @@ impl Drafter {
             dev: std::sync::Mutex::new(None),
             #[cfg(feature = "cuda")]
             cdev: std::sync::Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            beside: 0,
             layers,
             model,
             g,
@@ -688,6 +705,37 @@ impl Drafter {
         matches!(slot.as_ref(), Some(Ok(_)))
     }
 
+    /// The trunk's CUDA plan, built first, leaves this block its room on the card: every matrix but the codebooks, its
+    /// context and rows.
+    #[cfg(feature = "cuda")]
+    pub fn reserve_beside(&mut self, trunk: &CmfModel) {
+        if self.device && crate::gpu::cuda_active() {
+            let books: u64 = self.books.iter().map(|&i| self.model.tensors[i].nbytes as u64).sum();
+            let all: u64 = self.model.tensors.iter().map(|t| t.nbytes as u64).sum();
+            self.beside = trunk.uid();
+            let ctx: usize = (0..self.g.layers).map(|li| crate::gpu_cuda::dflash_context_bytes(self.g.window_of(li), self.g.kv_heads * self.g.head_dim)).sum();
+            let own = (all - books) + (all - books) / 64 + ctx as u64 + (56 << 20);
+            crate::gpu::draft_room_set(self.beside, own);
+            let head: u64 = trunk.tensors.iter().filter(|t| !t.name.contains("embed_tokens")).map(|t| t.nbytes as u64).sum();
+            if head + own + (1 << 30) > crate::gpu::vram_budget() && !routed(trunk) {
+                crate::gpu::note_tight_card();
+            }
+        }
+    }
+
+    /// A long prompt is about to be read on a card short of room: this block and the trunk's weights off it
+    /// (`gpu_cuda::prompt_room`), its room kept for after the prompt. The context stays on the host.
+    #[cfg(feature = "cuda")]
+    pub fn make_room(&mut self, kv_id: u64, trunk: &CmfModel) -> bool {
+        let slot = self.cdev.get_mut().unwrap();
+        if self.beside != trunk.uid() || !matches!(slot, Some(Ok(_))) || !crate::gpu_cuda::prompt_room(kv_id, trunk, self.model.uid()) {
+            return false;
+        }
+        *slot = None;
+        self.reserve_beside(trunk);
+        true
+    }
+
     /// The CUDA block (`gpu_cuda::DflashDev`), built once the hybrid arm's
     /// kernels are: the sidecar's matrices on the card and the context held
     /// so far with them. `CMF_DFLASH_DEV=0` keeps the block on the host.
@@ -703,8 +751,13 @@ impl Drafter {
             } else {
                 let t0 = std::time::Instant::now();
                 let built = self.cuda_build();
+                crate::gpu::draft_room_set(self.beside, 0);
                 match built {
                     Ok(mut dev) => {
+                        // the context's room now, before the trunk's head takes what is left
+                        for li in 0..self.ctx.len() {
+                            let _ = dev.reserve(li, 1);
+                        }
                         let (hd, kv) = (self.g.head_dim, self.g.kv_heads);
                         for (li, c) in self.ctx.iter().enumerate() {
                             let rows = c.k.first().map(|h| h.len() / hd).unwrap_or(0);
@@ -758,6 +811,14 @@ impl Drafter {
             w
         }
         let g = &self.g;
+        // the eight-bit matrices the tiles take as they are (a third of a gigabyte less than their f16 in Muse
+        // Glimmer's sidecar)
+        let tiled = |t: &QTensor| t.graph_weight().is_some_and(|(m, i, ..)| matches!(m.tensors[i].dtype, cortiq_core::TensorDtype::Q8_2f | cortiq_core::TensorDtype::Q8Row));
+        let pr = 2 * g.conv_kernel * (g.hidden / g.conv_group);
+        let projs: Vec<Option<QTensor>> = (0..self.layers.len())
+            .flat_map(|i| ["attention_conv", "mlp_conv"].map(|c| (i, c)))
+            .map(|(i, c)| matrix(&self.model, &format!("layers.{i}.{c}.kernel_projection.weight"), pr, g.hidden).ok().filter(|t| pr % 16 == 0 && tiled(t)))
+            .collect();
         let layers = self
             .layers
             .iter()
@@ -772,6 +833,8 @@ impl Drafter {
                     mlp_base: &l.mlp_conv.base,
                     attn_proj: &l.attn_conv.proj.w,
                     mlp_proj: &l.mlp_conv.proj.w,
+                    attn_proj_w: projs[2 * i].as_ref().map(gw).transpose()?,
+                    mlp_proj_w: projs[2 * i + 1].as_ref().map(gw).transpose()?,
                     window: g.window_of(i),
                     rotary: g.rotary(i),
                     q: gw(&l.q)?,
@@ -785,7 +848,8 @@ impl Drafter {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let t0 = std::time::Instant::now();
-        let fc = dense(&self.fc);
+        let fc_w = if tiled(&self.fc) { Some(gw(&self.fc)?) } else { None };
+        let fc = if fc_w.is_some() { Vec::new() } else { dense(&self.fc) };
         tracing::debug!("DFlash drafter: fc to f32 in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         let spec = crate::gpu_cuda::DflashSpecIn {
             hs: g.hidden,
@@ -804,6 +868,7 @@ impl Drafter {
             hidden_norm: &self.hidden_norm,
             inv_freq: &self.inv_freq,
             fc: &fc,
+            fc_w,
             sel: &self.sel.w,
         };
         crate::gpu_cuda::DflashDev::new(&self.model, &spec)
@@ -1270,6 +1335,17 @@ impl Drafter {
                 .collect();
             let mut slot = self.cdev.lock().unwrap();
             let Some(Ok(dev)) = slot.as_mut() else { return None };
+            // rows the card let go of (a context cut back): from the host's copy
+            for (li, r) in ranges.iter().enumerate() {
+                if r.1 > 0 && dev.lost(li, r.0) {
+                    let (c, hd, kv) = (&self.ctx[li], g.head_dim, g.kv_heads);
+                    let from = r.0 - c.dropped;
+                    let gather = |hs: &[Vec<f32>]| -> Vec<f32> { (from..from + r.1).flat_map(|t| hs[..kv].iter().flat_map(move |h| h[t * hd..][..hd].iter().copied())).collect() };
+                    if !dev.push_rows(li, r.0, &gather(&c.k), &gather(&c.v)) {
+                        return None;
+                    }
+                }
+            }
             return match dev.block(anchor_pos, h, &ranges, hmodel, &hgw, head.rows(), width, k) {
                 Ok(out) => {
                     if stage_timed() {
@@ -1359,6 +1435,87 @@ impl Drafter {
         }
         (chosen, plain, shares)
     }
+
+    /// The likeliest tree of at most `most` drafts by the selector's scores (`select_with`'s arguments).
+    pub fn select_tree(&self, hp: &[f32], logits: &[f32], anchor: u32, n: usize, most: usize) -> Vec<Draft> {
+        let (rank, top, vocab) = (self.g.selector_rank, self.g.selector_top, self.g.vocab);
+        let width = logits.len() / n.max(1);
+        assert!(logits.len() == n * width && (top..=vocab).contains(&width), "dflash: logits of {n} rows over the head's rows");
+        assert!(hp.len() >= n * rank, "dflash: the selector's rows");
+        // a position's candidates and their successor rows, made when a draft first reaches it
+        let mut at: Vec<Option<(Vec<(f32, u32)>, Vec<f32>)>> = vec![None; n];
+        let mut pc = vec![0f32; rank];
+        grow_tree(anchor, n, most, |j, prev| {
+            let (cand, succ) = at[j].get_or_insert_with(|| {
+                let cand = top_k(&logits[j * width..(j + 1) * width], top);
+                let mut succ = vec![0f32; top * rank];
+                cand.iter().zip(succ.chunks_exact_mut(rank)).for_each(|(c, s)| self.book_row(1, c.1, s));
+                (cand, succ)
+            });
+            self.book_row(0, prev, &mut pc);
+            pc.iter_mut().zip(&hp[j * rank..(j + 1) * rank]).for_each(|(p, h)| *p *= h);
+            let mut s: Vec<(f32, u32)> =
+                cand.iter().zip(succ.chunks_exact(rank)).map(|(c, r)| (c.0 + pc.iter().zip(r).map(|(a, b)| a * b).sum::<f32>(), c.1)).collect();
+            let most = s.iter().fold(f32::NEG_INFINITY, |m, x| m.max(x.0));
+            let sum: f32 = s.iter_mut().map(|x| { x.0 = (x.0 - most).exp(); x.0 }).sum();
+            s.iter_mut().for_each(|x| x.0 /= sum);
+            s
+        })
+    }
+}
+
+/// A draft of a tree: the row it follows (0: the anchor, i: draft i - 1), its place after the anchor, and the chance
+/// that it stands with all before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Draft {
+    pub token: u32,
+    pub after: usize,
+    pub depth: usize,
+    pub p: f32,
+}
+
+/// The likeliest tree of at most `most` drafts over `depth` positions: `next(depth, token)` gives the tokens that may
+/// follow `token` there with their chances. Best first, so any prefix is the likeliest tree of its size.
+pub fn grow_tree(anchor: u32, depth: usize, most: usize, mut next: impl FnMut(usize, u32) -> Vec<(f32, u32)>) -> Vec<Draft> {
+    let mut out: Vec<Draft> = Vec::with_capacity(most);
+    let mut open: Vec<Draft> = Vec::new();
+    let (mut from, mut row) = (Draft { token: anchor, after: 0, depth: 0, p: 1.0 }, 0usize);
+    while out.len() < most {
+        if from.depth < depth {
+            open.extend(next(from.depth, from.token).into_iter().map(|(p, token)| Draft { token, after: row, depth: from.depth + 1, p: p * from.p }));
+        }
+        let Some(best) = (0..open.len()).reduce(|a, b| if open[b].p > open[a].p { b } else { a }) else { break };
+        from = open.swap_remove(best);
+        out.push(from);
+        row = out.len();
+    }
+    out
+}
+
+/// The same tree with every draft behind the one it follows where it can be: the likeliest path first, in consecutive rows.
+pub fn paths_first(tree: &[Draft]) -> Vec<Draft> {
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); tree.len() + 1];
+    for (i, d) in tree.iter().enumerate() {
+        kids[d.after].push(i);
+    }
+    // (best first: a parent's children come in the order of their chances)
+    let (mut out, mut stack) = (Vec::with_capacity(tree.len()), Vec::new());
+    stack.extend(kids[0].iter().rev().map(|&i| (i, 0usize)));
+    while let Some((i, after)) = stack.pop() {
+        out.push(Draft { after, ..tree[i] });
+        let row = out.len();
+        stack.extend(kids[i + 1].iter().rev().map(|&k| (k, row)));
+    }
+    out
+}
+
+/// Every row of a tree's window (the anchor, then the drafts): the rows on its path, its own with them, and its depth.
+pub fn tree_rows(tree: &[Draft]) -> Vec<(u32, u32)> {
+    let mut rows = vec![(1u32, 0u32)];
+    for (i, d) in tree.iter().enumerate() {
+        rows.push((rows[d.after].0 | 1 << (i + 1), d.depth as u32));
+    }
+    rows
 }
 
 /// How many of a block's drafts are worth a verify row each: those whose chance to stand with all before them, the
@@ -1395,6 +1552,29 @@ mod tests {
         let x = [0.5, 2.0, -1.0, 2.0, 3.5, 0.0];
         assert_eq!(top_k(&x, 3), vec![(3.5, 4), (2.0, 1), (2.0, 3)]);
         assert_eq!(top_k(&x, 1), vec![(3.5, 4)]);
+    }
+
+    #[test]
+    fn a_tree_grows_by_the_chance_of_its_paths() {
+        // after any token: 10 d + 1 at 0.6, 10 d + 2 at 0.3, 10 d + 3 at 0.1
+        let next = |d: usize, _: u32| vec![(0.3, 10 * d as u32 + 2), (0.6, 10 * d as u32 + 1), (0.1, 10 * d as u32 + 3)];
+        let t = grow_tree(7, 3, 6, next);
+        // 0.6, 0.36, 0.3, 0.216, 0.18 (2 after 1, or 1 after 2), 0.18
+        assert_eq!(t.iter().map(|d| d.depth).collect::<Vec<_>>(), [1, 2, 1, 3, 2, 2]);
+        assert_eq!((t[0].token, t[1].token, t[2].token, t[3].token), (1, 11, 2, 21));
+        assert!(t.windows(2).all(|w| w[1].p <= w[0].p + 1e-6));
+        assert_eq!(grow_tree(7, 3, 4, next), t[..4]);
+        // the likeliest path takes the first rows, every draft comes after the one it follows
+        let o = paths_first(&t);
+        assert_eq!(o.len(), t.len());
+        assert_eq!(o[..3].iter().map(|d| (d.token, d.after, d.depth)).collect::<Vec<_>>(), [(1, 0, 1), (11, 1, 2), (21, 2, 3)]);
+        assert!(o.iter().enumerate().all(|(i, d)| d.after <= i && d.depth == if d.after == 0 { 1 } else { o[d.after - 1].depth + 1 }));
+        let rows = tree_rows(&o);
+        assert_eq!(rows[..4], [(1, 0), (3, 1), (7, 2), (15, 3)]);
+        assert!(rows.iter().enumerate().all(|(i, r)| r.0 >> i == 1 && r.0.count_ones() == r.1 + 1));
+        // no more positions than asked for, and an empty one ends it
+        assert_eq!(grow_tree(7, 1, 9, next).len(), 3);
+        assert!(grow_tree(7, 0, 9, next).is_empty());
     }
 
     #[test]

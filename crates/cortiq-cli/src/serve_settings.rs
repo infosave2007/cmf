@@ -88,7 +88,8 @@ fn environment(e: &Engine) -> Vec<(&'static str, Option<String>)> {
         ("CMF_NEMOCHONK_VISION", (e.vision.as_deref() == Some("off")).then(|| "0".to_string())),
         ("CMF_SERVE_SLOTS", text(e.slots)),
         ("CMF_THREADS", text(e.threads)),
-        ("CMF_O1", None),
+        // `turbo` is read when the model loads, the other modes come with `--o1`
+        ("CMF_O1", e.attention.clone().filter(|a| cortiq_engine::nystrom::turbo_spec(a).is_some())),
     ]
 }
 
@@ -215,6 +216,8 @@ fn command_line(args: Vec<OsString>, plan: &Plan, windows: bool) -> String {
     };
     let mut out: Vec<String> = environment(&plan.engine)
         .into_iter()
+        // (written as `--o1` below)
+        .filter(|(k, _)| *k != "CMF_O1")
         .filter_map(|(k, v)| v.map(|v| if windows { format!("$env:{k}='{v}';") } else { format!("{k}={}", quote(&v)) }))
         .collect();
     out.push("cortiq".into());
@@ -638,6 +641,18 @@ mod tests {
         );
         assert!(command_line(typed, &p, true).starts_with("$env:CMF_MAX_SEQ='65536'; $env:CMF_GPU='cuda';"));
         assert_eq!(command_line(words("serve a.cmf"), &plan("a.cmf", Engine::default()), false), "cortiq serve a.cmf");
+    }
+
+    /// `--o1 turbo` is read when the model loads, which is before a restart's `--o1` counts: it has to be in the environment.
+    #[test]
+    fn a_restart_keeps_the_far_field_for_long_prompts() {
+        let of = |attention: Option<&str>| environment(&Engine { attention: attention.map(str::to_string), ..Engine::default() }).into_iter().find(|(k, _)| *k == "CMF_O1").and_then(|(_, v)| v);
+        assert_eq!(of(Some("turbo")).as_deref(), Some("turbo"));
+        assert_eq!(of(Some("turbo:4096")).as_deref(), Some("turbo:4096"));
+        assert_eq!([of(Some("all")), of(Some("off")), of(None)], [None, None, None]);
+        let p = plan("a.cmf", Engine { attention: Some("turbo".into()), ..Engine::default() });
+        let typed = "serve a.cmf --o1 off".split(' ').map(OsString::from).collect();
+        assert_eq!(command_line(typed, &p, false), "cortiq serve a.cmf --o1 turbo");
     }
 
     #[test]
