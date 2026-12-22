@@ -21,12 +21,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - NemoChonk whose file is larger than the memory left for it (CUDA and Vulkan, Linux, with a routing profile): the experts no
   card holds are read once, past the file cache, into the process's own memory, and no answer waits for the disk after that.
   `CMF_NC_HOST_GB=N` sets the size, `0` turns it off.
+- Muse Glimmer 1.5 30B on a 12 GB card (CUDA): the gate and up matrices that do not fit take turns in two slots on the card, and
+  the drafter stays beside them. RTX 3060, `q2tp`, 200 tokens: 28 to 52 tok/s, where 0.9.60 gave 2.3; `q4tp`: 11 to 23.
+- `CMF_HYB_INT=1` (CUDA, off by default): the matrices of a decode step in integers on the tensor cores. `q2tp` on the RTX 3060:
+  39 to 77 tok/s. The inputs are rounded to 15 bits per 32 columns, so the last digits of the logits differ. Beside it the
+  processor computes 30 % of the `q4tp` pairs that take turns (AVX-512 VNNI; `CMF_HYB_HOST_PART=P`).
+- `CMF_SPEC_TREE=N` (CUDA, off by default): the DFlash drafter's likeliest continuations as a tree of up to `N` verify rows.
+- `CMF_DFLASH_MOST=N`: how many drafts a Muse Glimmer round may verify after one whose drafts all held.
+- `--o1 turbo[:ROWS]` and `CMF_O1=turbo[:ROWS]`: the O(1) far field on a plain file, only for prompts of `ROWS` (8192) and more,
+  with the exact rows chosen by a fit for Muse Glimmer 30B. At 60 626 tokens on the RTX 3060 26.3 tok/s against 20.4.
+- Nemotron-H (Nemotron 3 Nano, Cascade-3) on CUDA, q4tp and q8_2f: in a build with `--features cuda`, `CMF_GPU=cuda` runs
+  `run` and `serve` on an NVIDIA card through kernels of its own (`gpu_cuda/nemotron`) over the same weights (perplexity as
+  on the processor: 4.374 for q4tp, 4.597 for q8_2f). The routed experts the card does not hold are computed on the
+  processor while the card computes its own (Qwen4's split), and a share of them crosses the bus in the same step and runs on
+  the card (`CMF_NEMO_BUS_RATIO`, 0: none). The held set follows the conversation (NemoChonk's TinyLFU cache: a miss used
+  twice takes the place of a rarer expert, copied from the file's pages, which are pinned where they lie when that leaves a
+  quarter of the RAM, 8 GB at least, free). A prompt goes in chunks of 1024 rows; its experts with two or more rows cross
+  the bus once and run on the card, the next ones copied meanwhile. RTX 3060 12 GB, `serve` at contexts 0 / 1K / 4K / 15K:
+  q4tp decode 76.9 / 78.5 / 71.5 / 65.0 tok/s (Vulkan 35.4 / 34.7 / 31.8 / 25.7), prompt 248 / 454 / 467 / 392 tok/s
+  (Vulkan 96 / 154 / 159 / 144); q8_2f decode 37.7 / 38.4 / 35.9 / 34.3 tok/s (Vulkan 17.4 / 17.0 at the first two),
+  prompt 134 / 394 / 462 / 386 tok/s (Vulkan 20 / 20). `CMF_NEMO_CUDA=0`: the wgpu frame instead; `CMF_NEMO_CACHE=0`: the
+  held set stays as placed.
+- Nemotron-H on wgpu: a card short of memory keeps part of the routed experts' layers in host memory the card reads
+  (`CMF_NEMO_EXPERT_GB`); RTX 3060 `serve` decode 25.8 / 32.1 / 30.8 / 10.6 → 35.4 / 34.7 / 31.8 / 25.7 tok/s at the
+  same contexts, prompt 51–75 → 96–159 tok/s.
+- A routing profile beside a Nemotron-H file (`<model>.profile`, or `CMF_NEMO_PROFILE`) places each layer's most used
+  experts on the card first; `CMF_NEMO_PROFILE_SAVE` writes one.
 
 ### Changed
 - NemoChonk on the processor: half of the threads compute experts on machines with 40 threads or more, instead of 10 at most
   (`CMF_NC_CPU_THREADS=N`).
 - NemoChonk on Vulkan, DX12 and Metal: matrices in `q4tp`, `q8_2f` and `f32` have a kernel for each codec on cards with
   subgroups of 32; the first two read the input once for four rows and a draft's weights once for up to four tokens.
+- CUDA: a chat's next turn on a stack of full and sliding attention goes back to where the two conversations part instead of
+  reading everything again. Under 11 700 tokens, Muse Glimmer on the RTX 3060: 2.8 s instead of 37, the same text.
+  `CMF_KV_ROLLBACK=0`: the former way.
+- Muse Glimmer on a card it does not fit whole: a prompt is read in chunks of 1 024 rows before the output head and the drafter
+  come to the card, and a long prompt later in a chat takes them off it first.
 
 ### Fixed
 - `q4tp` experts on processors with AVX-512: the inner loop called a function for every block of the weights. One core of an

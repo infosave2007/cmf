@@ -37,6 +37,7 @@ pub(super) mod dory;
 /// DeepSeek-V4.1 on this arm's kernels.
 pub(super) mod dsv41;
 /// Inkling-2-Mini on this arm's kernels.
+mod hostpart;
 pub(super) mod inkling;
 /// Mistral 5 / NemoChonk (`mistral_large5`) on this arm's kernels.
 pub(super) mod nemochonk;
@@ -49,7 +50,17 @@ pub(super) const SEAL_ROWS: usize = 1024;
 /// (`CMF_HYB_WD_MB`): the gate/up pair of a 27B layer is 356 MB whole.
 fn wd_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| std::env::var("CMF_HYB_WD_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20)
+    let cap = *CAP.get_or_init(|| std::env::var("CMF_HYB_WD_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) << 20);
+    match cap {
+        0 if crate::gpu::tight_card() => 24 << 20,
+        0 => 64 << 20,
+        n => n,
+    }
+}
+/// That band for a prompt chunk of `rows` rows: on a card short of room only a long one, which had to find its room, takes
+/// the wide band (RTX 3060, a prompt of 10 000: 30.4 s for 32.1).
+fn wd_cap_of(rows: usize) -> usize {
+    if rows >= 512 && std::env::var("CMF_HYB_WD_MB").is_err() { 64 << 20 } else { wd_cap() }
 }
 /// Rows of a chunk one attention GEMM pass takes at most (`CMF_HYB_ATT_ROWS`):
 /// its score and weight buffers grow with rows x keys.
@@ -225,6 +236,7 @@ pub(super) struct HFuncs {
     mmp_g: [cs::CUfunction; 2],
 
     split: cs::CUfunction,
+    join: cs::CUfunction,
     expand_p: cs::CUfunction,
     rmsnorm: cs::CUfunction,
     to_half: cs::CUfunction,
@@ -252,6 +264,8 @@ pub(super) struct HFuncs {
     i8_wmma: [[cs::CUfunction; 2]; 3],
     /// Fixed scratch buffers `(o0, o1, sc, elem_cap)` for `hy_field_h2` + `hy_i8_wmma_*` (Volta only).
     wmma_scr: Option<(Buf, Buf, Buf, usize)>,
+    /// The integer tiles (`hy_mmi_*` in hyb.cu); None unless `ints_on`.
+    ints: Option<IntTiles>,
     route_proj: cs::CUfunction,
     route_put: cs::CUfunction,
     route_score: cs::CUfunction,
@@ -384,7 +398,12 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
     let src_file: Option<String> = None;
     let module = compile(
         src_file.as_deref().unwrap_or(HYB_SRC),
-        vec![format!("-DHPK={hpk}"), format!("-DHD={hd}"), format!("-DMMP_UG={ug}"), format!("-DMMP_PF2={pf2}"), format!("-DMMP_PIPE={pipe}"), format!("-DMMP_VDOT={vdot}"), format!("-DMMP_VRAW={vraw}")],
+        [format!("-DHPK={hpk}"), format!("-DHD={hd}"), format!("-DMMP_UG={ug}"), format!("-DMMP_PF2={pf2}"), format!("-DMMP_PIPE={pipe}"), format!("-DMMP_VDOT={vdot}"), format!("-DMMP_VRAW={vraw}")]
+            .into_iter()
+            .chain(cc5().then(|| "-DCC5".to_string()))
+            .chain(ints_on().then(|| "-DHY_INT".to_string()))
+            .chain((ints_on() && super::cc_major() >= 12).then(|| "-DMMI_KS=4".to_string()))
+            .collect(),
         c.arch,
     )?;
     let mut mmp = [[[std::ptr::null_mut(); 2]; 2]; 3];
@@ -429,6 +448,7 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
         moe_gather: func(module, "hy_moe_gather")?,
         moe_gcombine: func(module, "hy_moe_gcombine")?,
         split: func(module, "hy_split")?,
+        join: func(module, "hy_join")?,
         expand_p: func(module, "hy_expand_p")?,
         rmsnorm: func(module, "hy_rmsnorm")?,
         to_half: func(module, "hy_to_half")?,
@@ -465,6 +485,7 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
         } else {
             None
         },
+        ints: if ints_on() { Some(IntTiles::load(module, hd)?) } else { None },
         route_proj: func(module, "hy_route_proj")?,
         route_put: func(module, "hy_route_put")?,
         route_score: func(module, "hy_route_score")?,
@@ -558,6 +579,72 @@ type JobSpec<'a> = (&'a DevMat, u64, u64, usize, usize);
 /// q4tp, int8 tiles, q1, ternary, q2tp (both forms), q4_tiled.
 const KDS: [i32; 6] = [6, 5, 3, 2, 1, 10];
 
+/// The tile matvec on the int8 tensor cores: a window's rows as block floating point bytes (`hy_field_i2`), then
+/// `hy_mmi_{NT}_{KS}_{KD}`.
+struct IntTiles {
+    field: cs::CUfunction,
+    /// By [NT 1, 2, 4][tiles a block 1, 2, 4][KD 6, 5, 1], with the threads of a block each was made for.
+    mmi: [[[(cs::CUfunction, u32); 3]; 3]; 3],
+    /// The rows as B fragments and their groups' sums, for windows of up to `cap` elements.
+    o: Buf,
+    sc: Buf,
+    cap: usize,
+    /// The decode attention over a window's rows at once (`hy_scores_mm`, `hy_values_mm`), heads up to 160 wide.
+    attn: Option<[cs::CUfunction; 2]>,
+}
+
+impl IntTiles {
+    fn load(module: cs::CUmodule, hd: usize) -> Res<Self> {
+        const CAP: usize = NMAX * 65536;
+        let mut mmi = [[[(std::ptr::null_mut(), 0u32); 3]; 3]; 3];
+        for (ni, nt) in [1usize, 2, 4].into_iter().enumerate() {
+            for (ti, tb) in [1usize, 2, 4].into_iter().enumerate() {
+                for (di, kd) in [6usize, 5, 1].into_iter().enumerate() {
+                    let f = func(module, &format!("hy_mmi_{nt}_{tb}_{kd}"))?;
+                    let mut threads = 0i32;
+                    let r = unsafe { cs::cuFuncGetAttribute(&mut threads, cs::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, f) };
+                    curesult(r, "a kernel's threads")?;
+                    mmi[ni][ti][di] = (f, threads as u32);
+                }
+            }
+        }
+        let attn = if hd <= 160 { Some([func(module, "hy_scores_mm")?, func(module, "hy_values_mm")?]) } else { None };
+        Ok(IntTiles { field: func(module, "hy_field_i2")?, mmi, o: Buf::new(CAP * 2)?, sc: Buf::new(CAP / 32 * 8)?, cap: CAP, attn })
+    }
+}
+
+/// `CMF_HYB_INT=<n>`: windows of `n` rows and more take the integer tiles (`IntTiles`); 0: none.
+fn int_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CMF_HYB_INT").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(usize::MAX))
+}
+
+/// A verify of eight rows and more takes the integer tiles.
+pub fn int_windows() -> bool {
+    super::cc_major() >= 8 && int_rows() <= 8
+}
+
+/// The integer tiles are compiled (Ampere and later): some window takes them (`int_rows`).
+fn ints_on() -> bool {
+    super::cc_major() >= 8 && (cfg!(test) || int_rows() < usize::MAX)
+}
+
+/// Tiles a block of the integer launch for a window of `n` rows over tiles of kind `KDS[kd]` (`CMF_HYB_INT_TB`: 1, 2 or
+/// 4): the fastest of the three on an RTX 3060, for either layout of the codes, and on an RTX PRO 4000 Blackwell (Muse
+/// Glimmer's q2tp, a verify of 8 rows: 28.7, 29.2 and 33.7 ms; of 16: 41.1, 36.8, 41.4).
+fn int_tb(n: usize, kd: Option<usize>) -> usize {
+    static T: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let forced = *T.get_or_init(|| std::env::var("CMF_HYB_INT_TB").ok().and_then(|v| v.parse().ok()).filter(|t| [1, 2, 4].contains(t)));
+    forced.unwrap_or(match (n, kd) {
+        (0..=8, _) if super::cc_major() >= 12 => 1,
+        _ if super::cc_major() >= 12 => 2,
+        (0..=4, Some(4)) if cc5() => 1,
+        (0..=8, _) => 2,
+        (_, Some(0)) if cc5() => 2,
+        _ => 4,
+    })
+}
+
 /// The `KDS` index of a tile kind (q2tp's affine 9 rides 1, the two-field
 /// int8 pair 15 rides 5).
 fn kd_of(kind: i32) -> Option<usize> {
@@ -597,6 +684,10 @@ struct MmaSet {
     /// Narrow enough for its fields and the norm behind it to ride in other
     /// launches (`fold_max`).
     fold: bool,
+    /// Columns of the input planes the jobs read (their offsets with them).
+    xw: usize,
+    /// The job table of four tiles a block (the integer tiles) and its blocks.
+    four: Option<(Buf, u32)>,
 }
 
 /// A launch's rows under its jobs' column fields: each job's region of
@@ -941,7 +1032,8 @@ fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32, ocf
     };
     let mut bufs = Vec::with_capacity(2);
     let mut blocks = [0u32; 2];
-    for tb in 1..=2usize {
+    let mut four = None;
+    for tb in [1usize, 2, 4] {
         let mut jobs = Vec::with_capacity(list.len());
         let mut blk = 0u32;
         for (i, &(m, y, res, ystride, rows)) in list.iter().enumerate() {
@@ -966,12 +1058,18 @@ fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32, ocf
             });
             blk += rows.div_ceil(16).div_ceil(tb) as u32;
         }
+        if tb == 4 {
+            // (only the integer tiles read it)
+            four = if int_rows() <= NMAX || cfg!(test) { Some((Buf::from_slice(&jobs)?, blk)) } else { None };
+            continue;
+        }
         blocks[tb - 1] = blk;
         bufs.push(Buf::from_slice(&jobs)?);
     }
     let b1 = bufs.pop().unwrap();
     let b0 = bufs.pop().unwrap();
     let total_rows: usize = list.iter().map(|&(_, _, _, _, r)| r).sum();
+    let xw = list.iter().enumerate().map(|(i, (m, ..))| m.cols + xoffs.map_or(0, |x| x[i] as usize)).max().unwrap_or(0);
     let fold = max_rows.min(list.iter().map(|(m, ..)| m.cols).max().unwrap_or(0)) <= fold_max();
     let kd = list
         .first()
@@ -981,7 +1079,7 @@ fn mmaset_core(list: &[JobSpec], kind: i32, xoffs: Option<&[i32]>, lim: f32, ocf
     // us at KS 8 against 16): 5120 x 17408 49.8 / 52.7, 78.5 / 86.7;
     // 10240 x 5120 25.5 / 27.8, 48.9 / 53.2; 2048 x 2048 4.9 / 4.3, 5.9 / 5.4
     // (the all-codec loop's 16 384 came from a 3090)
-    Ok(MmaSet { bufs: [b0, b1], blocks, n: list.len() as i32, ks16: max_rows < 4096, tb1: max_rows <= 2048, tb1_n1: total_rows >= 12288, kd, pre, blr: None, fold })
+    Ok(MmaSet { bufs: [b0, b1], blocks, n: list.len() as i32, ks16: max_rows < 4096, tb1: max_rows <= 2048, tb1_n1: total_rows >= 12288, kd, pre, blr: None, fold, xw, four })
 }
 
 /// The row planes a tensor-core launch reads: two bf16 parts of each f32
@@ -1044,6 +1142,47 @@ impl MmaSet {
         Ok(())
     }
 
+    /// Whether the integer tiles can take a window of `n` rows of this set.
+    fn takes_int(&self, fx: &HFuncs, n: usize) -> bool {
+        let width = self.pre.as_ref().map_or(self.xw, |p| p.width);
+        fx.ints.as_ref().is_some_and(|t| n <= NMAX && width % 32 == 0 && n.next_multiple_of(4) * width <= t.cap) && matches!(self.kd, Some(0 | 1 | 4))
+    }
+
+    /// The set through the integer tiles: its rows into bytes (`under`: they are under the column fields already),
+    /// then one launch of `tb` tiles a block. An output depends neither on `tb` nor on the window's size.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_int(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, under: bool, tb: usize) -> Res<()> {
+        let t = fx.ints.as_ref().ok_or("no integer tiles on this card")?;
+        let (ps_i, n_i) = (p.stride as i32, n as i32);
+        let width = self.pre.as_ref().map_or(self.xw, |p| p.width);
+        let field = |cf: u64, fields: usize, cols_j: usize, at: usize| {
+            let (f_i, c_i, w_i, at_i) = (fields as i32, cols_j as i32, width as i32, at as i32);
+            let warps = (n * fields.max(1) * (cols_j / 32)) as u32;
+            unsafe { c.launch(t.field, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, t.o.ptr, w_i, at_i, t.sc.ptr)) }
+        };
+        match &self.pre {
+            Some(pre) if !under => {
+                for &(cf, fields, cols_j, at) in &pre.ents {
+                    field(cf, fields, cols_j, at)?;
+                }
+            }
+            _ => field(0, 0, width, 0)?,
+        }
+        let di = match self.kd {
+            Some(0) => 0,
+            Some(1) => 1,
+            _ => 2,
+        };
+        let (jobs, blocks, ti) = match (tb, &self.four) {
+            (4, Some((b, n))) => (b.ptr, *n, 2),
+            (1, _) => (self.bufs[0].ptr, self.blocks[0], 0),
+            _ => (self.bufs[1].ptr, self.blocks[1], 1),
+        };
+        let (nj, w_i, cols_i) = (self.n, width as i32, cols as i32);
+        let (f, threads) = t.mmi[nt_of(n)][ti][di];
+        unsafe { c.launch(f, (blocks, 1), threads, 0, kargs!(jobs, nj, t.o.ptr, t.sc.ptr, w_i, n_i, cols_i)) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn run_tiles(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, under: bool, tail: u64, wm: u8) -> Res<()> {
         // one codec's decode row takes one tile a block at any height (A5000,
@@ -1057,6 +1196,9 @@ impl MmaSet {
             _ => self.ks16,
         };
         let ks = if narrow { 32 } else if k16 { 16 } else { 8 };
+        if tail == 0 && n >= int_rows() && self.takes_int(fx, n) {
+            return unsafe { self.run_int(c, fx, p, cols, n, under, int_tb(n, self.kd)) };
+        }
         let wm_hit = wm == 4 || wm == 2 || wm == 1 || (wm == 3 && n >= 2);
         if wm_hit && self.kd == Some(1) && tail == 0 && n <= 16 {
             if let Some((o0, o1, sc, cap)) = &fx.wmma_scr {
@@ -1364,6 +1506,11 @@ unsafe fn gemm_batched_h(
 /// is stored and repacked on the card (`hy_repack`): (nibbles, codes, row
 /// params) of `rows` logical rows.
 fn repack_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, rows: usize, cols: usize) -> Res<(Buf, Buf, Buf)> {
+    repack_from_on_card(c, fx, srcs, src_rows, 0, rows, cols)
+}
+
+/// The same of the payloads' rows from `from` on (a multiple of 8 for a pair).
+fn repack_from_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, from: usize, rows: usize, cols: usize) -> Res<(Buf, Buf, Buf)> {
     use cortiq_core::quant::{GROUP_SIZE, f16_to_f32, q4tp_sections};
     if cols % GROUP_SIZE != 0 || srcs.is_empty() || srcs.len() > 2 {
         return Err("repack: a q4tp payload (or a pair) 32 columns wide".into());
@@ -1377,22 +1524,29 @@ fn repack_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, rows: u
         }
     }
     let map = |r: usize| -> (usize, usize) { if pair { (((r & 15) >= 8) as usize, (r >> 4) * 8 + (r & 7)) } else { (0, r) } };
+    // the payload rows it reads
+    let upto = (from + rows.div_ceil(srcs.len()).next_multiple_of(if pair { 8 } else { 1 })).min(src_rows);
+    if from + rows.div_ceil(srcs.len()) > src_rows {
+        return Err("repack: rows past the payload's".into());
+    }
     let mut lad = vec![0f32; rows * 2];
     for r in 0..rows {
         let (i, sr) = map(r);
+        let sr = from + sr;
         let p = &srcs[i][params_off + sr * 4..params_off + sr * 4 + 4];
         lad[r * 2] = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
         lad[r * 2 + 1] = f16_to_f32(u16::from_le_bytes([p[2], p[3]]));
     }
     // the stored planes on the card for the kernel's reads
     let up = |b: &[u8]| -> Res<(Buf, Buf)> {
-        Ok((staged(&b[..params_off])?, staged(&b[codes_off..codes_off + src_rows * stride])?))
+        let row = params_off / src_rows;
+        Ok((staged(&b[from * row..upto * row])?, staged(&b[codes_off + from * stride..codes_off + upto * stride])?))
     };
     let (na, ca) = up(srcs[0])?;
     let second = if pair { Some(up(srcs[1])?) } else { None };
     let (nb_p, cb_p) = second.as_ref().map_or((na.ptr, ca.ptr), |(n, c)| (n.ptr, c.ptr));
     let ntile = rows.div_ceil(16);
-    let (t, cc, ld) = mat_planes(ntile * gpr * 64 * 4, ntile * gpr * 16, &lad)?;
+    let (t, cc, ld) = mat_planes(ntile * gpr * 64 * 4, ntile * gpr * cc_bytes(), &lad)?;
     let (stride_i, pair_i, rows_i, cols_i) = (stride as i32, pair as i32, rows as i32, cols as i32);
     let threads = (ntile * gpr * 32) as u64;
     unsafe {
@@ -1603,6 +1757,141 @@ impl HostArena {
     }
 }
 
+/// Dense gate/up pairs past the card's memory (a 12 GB card under a 30B file and its drafter): they wait in page-locked
+/// host memory and take turns in a few card slots, the next ones copied on a stream of their own while the layers before
+/// them run. An RTX 3060 copies Muse Glimmer's 2-bit pair (71 MiB) in 3.1 ms, about what the layers between two of them
+/// take; read by the kernels where it lay, the same memory came over the bus at 10 GB/s with the card waiting.
+/// `CMF_HYB_DENSE_SLOT=<slots>` (0: they are read that way).
+pub(super) struct PairSlot {
+    stream: cs::CUstream,
+    slots: Vec<TurnSlot>,
+    host: HostArena,
+    /// By turn: the pair's key in `pairs`, its place in `host` and its bytes. Turn `k` is slot `k % slots`'.
+    pairs: Vec<((u64, usize, usize), usize, usize)>,
+    /// The processor takes the last channels of every pair here.
+    part: Option<hostpart::HostPart>,
+    /// By turn: those channels for the prompt path, their place in `host` and bytes. They go into the pair's slot after
+    /// the first ones.
+    tails: Vec<(DevMat, usize, usize)>,
+}
+
+struct TurnSlot {
+    buf: Buf,
+    /// The slot's last copy has landed; its last reader is through.
+    ready: cs::CUevent,
+    free: cs::CUevent,
+    /// The turn whose copy was queued last.
+    cur: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: driven under the state's lock; the handles are the context's.
+unsafe impl Send for PairSlot {}
+unsafe impl Sync for PairSlot {}
+
+/// A gate/up pair that takes turns: its layer, its bytes, and of its channels those the card runs with their bytes
+/// (all of them, or the processor takes the rest: `hostpart`).
+#[derive(Clone, Copy)]
+struct Turned {
+    li: usize,
+    whole: usize,
+    on: usize,
+    bytes: usize,
+}
+
+/// Slots of a plan's pairs past the card.
+fn dense_slots() -> usize {
+    std::env::var("CMF_HYB_DENSE_SLOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2)
+}
+
+impl PairSlot {
+    fn new(slots: usize, bytes: usize, host: usize) -> Res<Self> {
+        let mut s = Self { stream: std::ptr::null_mut(), slots: Vec::new(), host: HostArena::big(host)?, pairs: Vec::new(), part: None, tails: Vec::new() };
+        // SAFETY: plain handle creation in the current context (stream: non-blocking; events: no timing)
+        unsafe {
+            curesult(cs::cuStreamCreate(&mut s.stream, 1), "a stream for the pairs past the card")?;
+            for _ in 0..slots {
+                let (mut ready, mut free) = (std::ptr::null_mut(), std::ptr::null_mut());
+                let buf = Buf::direct(bytes)?;
+                curesult(cs::cuEventCreate(&mut ready, 2), "event")?;
+                curesult(cs::cuEventCreate(&mut free, 2), "event")?;
+                s.slots.push(TurnSlot { buf, ready, free, cur: std::sync::atomic::AtomicUsize::new(usize::MAX) });
+            }
+        }
+        Ok(s)
+    }
+
+    fn turn(&self, key: &(u64, usize, usize)) -> Option<usize> {
+        self.pairs.iter().position(|p| p.0 == *key)
+    }
+
+    fn slot(&self, k: usize) -> &TurnSlot {
+        &self.slots[k % self.slots.len()]
+    }
+
+    fn fetch(&self, k: usize) -> Res<()> {
+        let ((_, off, bytes), s) = (self.pairs[k], self.slot(k));
+        self.copy(s, off, bytes)?;
+        s.cur.store(k, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn copy(&self, s: &TurnSlot, off: usize, bytes: usize) -> Res<()> {
+        s.cur.store(usize::MAX, Ordering::Relaxed);
+        // SAFETY: both ranges are live, `bytes` long; the slot's readers so far are through at `free`
+        unsafe {
+            curesult(cs::cuStreamWaitEvent(self.stream, s.free, 0), "wait for the slot")?;
+            curesult(cs::cuMemcpyHtoDAsync_v2(s.buf.ptr, self.host.host.cast::<u8>().add(off).cast(), bytes, self.stream), "a pair to its slot")?;
+            curesult(cs::cuEventRecord(s.ready, self.stream), "event")
+        }
+    }
+
+    /// Pair `k`'s first channels are through: the launches after this read its last ones in the slot.
+    fn take_tail(&self, c: &Ctx, k: usize) -> Res<&DevMat> {
+        let ((m, off, bytes), s) = (&self.tails[k], self.slot(k));
+        c.record_event(s.free)?;
+        self.copy(s, *off, *bytes)?;
+        c.wait_event(s.ready)?;
+        Ok(m)
+    }
+
+    /// The launches after this on the main stream read pair `k` in its slot.
+    fn take(&self, c: &Ctx, k: usize) -> Res<()> {
+        let s = self.slot(k);
+        if s.cur.load(Ordering::Relaxed) != k {
+            c.record_event(s.free)?;
+            self.fetch(k)?;
+        }
+        c.wait_event(s.ready)
+    }
+
+    /// Pair `k`'s launches are queued: the copy of the slot's next pair (of the next pass, past the last) waits for them.
+    fn give(&self, c: &Ctx, k: usize) -> Res<()> {
+        let n = self.slots.len();
+        c.record_event(self.slot(k).free)?;
+        if HOLD.with(|h| h.get()) {
+            return Ok(());
+        }
+        let next = if k + n < self.pairs.len() { k + n } else { k % n };
+        if next != k { self.fetch(next) } else { Ok(()) }
+    }
+}
+
+impl Drop for PairSlot {
+    fn drop(&mut self) {
+        // SAFETY: the handles are this struct's own
+        unsafe {
+            if !self.stream.is_null() {
+                let _ = cs::cuStreamSynchronize(self.stream);
+                let _ = cs::cuStreamDestroy_v2(self.stream);
+            }
+            for s in &self.slots {
+                let _ = cs::cuEventDestroy_v2(s.ready);
+                let _ = cs::cuEventDestroy_v2(s.free);
+            }
+        }
+    }
+}
+
 /// The card memory a plan leaves to the K/V mirrors, the rows, cuBLAS and the
 /// repack's staging: an eighth of the card, at least 1 and at most 3 GiB
 /// (`CMF_HYB_RESERVE_MB`). A fixed 3 GiB left an 8 GB card 4.7 GB for weights
@@ -1690,7 +1979,142 @@ fn card_reserve() -> usize {
     if let Some(mb) = std::env::var("CMF_HYB_RESERVE_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         return mb << 20;
     }
+    if crate::gpu::tight_card() {
+        // (`tight_reserve` by the rows, where the stack's mirrors can be counted)
+        return 360 << 20;
+    }
     (super::card_total() / 8).clamp(1 << 30, 3 << 30)
+}
+
+/// What the weights leave on a card short of room (`gpu::tight_card`) for `rows` positions: the K/V mirrors, the decode
+/// attention's scores and partial sums, a prompt chunk's scratch (`TIGHT_CHUNK` rows: a fixed part and its scores) and
+/// 96 MiB the driver rounds up (the mirrors: 84 of Muse Glimmer's) or keeps (it refuses 16 MiB with 65 free: 80 more
+/// where the scratch leaves none of its own). A flat 360 MiB held 2 000 positions of Muse Glimmer's: past them the head found no place, and
+/// the stack ran on the host at 2 tok/s.
+fn tight_reserve((per, fixed): (usize, usize), rows: usize, nh: usize, hd: usize) -> usize {
+    // (key rows a block of the decode attention: `book`)
+    let (chunk, rb) = if int_rows() <= NMAX { (32 << 20, 256) } else { ((176 << 20) + rows * crate::gpu::TIGHT_CHUNK * nh * 3, 64) };
+    fixed + rows * (per + NMAX * nh * 4 + NMAX * nh * hd * 4 / rb) + chunk + (96 << 20)
+}
+
+/// Positions such a plan leaves room for when a call reaches row `upto` (`hint`: the whole prompt's rows): 4096 and up in
+/// steps of as many, an eighth to spare. A call past them builds the plan again (`turns_drop`).
+fn tight_rows(model: &CmfModel, upto: usize, hint: usize) -> usize {
+    let need = upto.max(hint);
+    let named = if std::env::var("CMF_MAX_SEQ").is_ok() { crate::gpu::context_cap(model) } else { 0 };
+    (need + need / 8).next_multiple_of(4096).max(4096).max(named)
+}
+
+/// The row whose K/V a call to row `upto` really holds: once every layer without a window of its own is a far field's
+/// (`sealed`), none but the near rows stay on the card: the window, the sinks and the exact rows (`--o1 turbo`'s), with
+/// room for a prompt chunk after them.
+fn rows_kept(layers: &[GraphLayer], sealed: &[bool], upto: usize) -> usize {
+    let mut far = false;
+    for (l, &s) in layers.iter().zip(sealed) {
+        if matches!(&l.attn, GraphAttn::Full { geom, .. } if geom.as_ref().is_none_or(|g| g.window.is_none())) {
+            if !s {
+                return upto;
+            }
+            far = true;
+        }
+    }
+    if far { upto.min(2048 + crate::dory::EXACT_FIT_ROWS_CUDA + SEAL_ROWS) } else { upto }
+}
+
+/// The rotated queries a far field's seal reads (`super::QCAP`), of a prompt chunk that goes through the small path a
+/// window at a time: one row in the stride, in one buffer for the chunk.
+struct QTrace {
+    layer: usize,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    stride: usize,
+    /// The chunk's first kept position.
+    from: usize,
+    floats: usize,
+    buf: Buf,
+}
+
+impl QTrace {
+    /// None: the layer's queries are not asked for, or the chunk (`b` rows from `pos0`) keeps none of them.
+    fn new(pl: &HLayer, layer: usize, pos0: usize, b: usize) -> Res<Option<Self>> {
+        let Mix::Attn(a) = &pl.mix else { return Ok(None) };
+        let Some(stride) = super::QCAP.with(|q| q.borrow().as_ref().filter(|q| q.layers.contains(&layer)).map(|q| q.stride.max(1))) else { return Ok(None) };
+        let from = pos0.next_multiple_of(stride);
+        if from >= pos0 + b {
+            return Ok(None);
+        }
+        let floats = (pos0 + b - from).div_ceil(stride) * a.nh * a.hd;
+        Ok(Some(QTrace { layer, nh: a.nh, nkv: a.nkv, hd: a.hd, stride, from, floats, buf: Buf::new(floats * 4)? }))
+    }
+
+    /// The window of `n` rows from `pos` has just run: `qg` holds its queries.
+    unsafe fn note(&self, c: &Ctx, qg: u64, pos: usize, n: usize) -> Res<()> {
+        let first = pos.next_multiple_of(self.stride) - pos;
+        if first >= n {
+            return Ok(());
+        }
+        let rows = (n - first).div_ceil(self.stride);
+        let to = self.buf.ptr + ((pos + first - self.from) / self.stride * self.nh * self.hd * 4) as u64;
+        let (nh_i, nkv_i, hd_i, n_i, first_i, stride_i) = (self.nh as i32, self.nkv as i32, self.hd as i32, n as i32, first as i32, self.stride as i32);
+        unsafe { c.launch(c.f.q_rows_strided, (rows as u32, 1), 256, 0, kargs!(qg, to, nh_i, nkv_i, hd_i, n_i, first_i, stride_i)) }
+    }
+
+    fn done(self) {
+        super::QCAP.with(|q| {
+            if let Some(q) = q.borrow_mut().as_mut() {
+                q.bufs.push((self.layer, self.floats, self.buf));
+            }
+        });
+    }
+}
+
+/// A model's weights off the card, but for the head (its launches and the drafter's hold it): their plan, with pairs
+/// that take turns, left too few positions. False: the head lies in one block with them.
+fn turns_drop(c: &Ctx, st: &mut State, model: &CmfModel) -> Res<bool> {
+    let uid = model.uid();
+    if !st.hyb.pair_slots.contains_key(&uid) {
+        return Ok(false);
+    }
+    weights_drop(c, st, uid, ["lm_head.weight", "model.embed_tokens.weight"].iter().find_map(|n| model.tensor_index(n)))
+}
+
+/// Before a long prompt on a card short of room: the trunk's weights, its head and the drafter's (`beside`, whose block
+/// the caller has let go) off the card, so the prompt is read as the first one was: through the prompt path, its buffers
+/// in the place of the head and the drafter. False: the head is not there, so that place is free already.
+pub(super) fn prompt_room(c: &Ctx, st: &mut State, trunk: &CmfModel, beside: u64) -> Res<bool> {
+    let uid = trunk.uid();
+    let head = ["lm_head.weight", "model.embed_tokens.weight"].iter().find_map(|n| trunk.tensor_index(n));
+    if head.is_none_or(|h| !st.hyb.mats.contains_key(&(uid, h))) {
+        return Ok(false);
+    }
+    weights_drop(c, st, uid, None)?;
+    weights_drop(c, st, beside, None)
+}
+
+/// A model's matrices, pairs and plans off the card, but for the matrix `head`. False: that one lies in one block with
+/// others, and nothing went.
+fn weights_drop(c: &Ctx, st: &mut State, uid: u64, head: Option<usize>) -> Res<bool> {
+    let holds = |a: &Buf, p: u64| p >= a.ptr && p < a.ptr + a.bytes as u64;
+    let gone: Vec<u64> = st.hyb.mats.iter().filter(|(k, _)| k.0 == uid && Some(k.1) != head).map(|(_, m)| m.w.ptr).chain(st.hyb.pairs.iter().filter(|(k, _)| k.0 == uid).map(|(_, m)| m.w.ptr)).collect();
+    let kept = head.and_then(|h| st.hyb.mats.get(&(uid, h))).map(|m| m.w.ptr);
+    if kept.is_some_and(|h| st.hyb.arenas.iter().any(|a| holds(a, h) && gone.iter().any(|&p| holds(a, p)))) {
+        return Ok(false);
+    }
+    c.sync()?;
+    let slots = st.hyb.pair_slots.remove(&uid);
+    let in_slot = |k: &(u64, usize, usize)| slots.as_ref().is_some_and(|s| s.turn(k).is_some());
+    let held: u64 = st.hyb.mats.iter().filter(|(k, _)| k.0 == uid && Some(k.1) != head).map(|(_, m)| card_held(st, m.w.ptr, m.held)).sum::<u64>()
+        + st.hyb.pairs.iter().filter(|(k, _)| k.0 == uid && !in_slot(k)).map(|(_, m)| card_held(st, m.w.ptr, m.held)).sum::<u64>()
+        + slots.iter().flat_map(|s| &s.slots).map(|s| s.buf.bytes as u64).sum::<u64>();
+    let h = &mut st.hyb;
+    h.plans.retain(|k, _| k.0 != uid);
+    h.rowsets.retain(|k, _| k.0 != uid || Some(k.1) == head);
+    h.mats.retain(|k, _| k.0 != uid || Some(k.1) == head);
+    h.pairs.retain(|k, _| k.0 != uid);
+    h.arenas.retain(|a| !gone.iter().any(|&p| holds(a, p)));
+    c.resident.fetch_sub(held.min(c.resident.load(Ordering::Relaxed)), Ordering::Relaxed);
+    Ok(true)
 }
 
 /// Host memory a pinned overflow may take: the container's limit less what it
@@ -1875,11 +2299,121 @@ fn plane_offsets(t_bytes: usize, cc_bytes: usize) -> (usize, usize) {
     (cc, (cc + cc_bytes).next_multiple_of(256))
 }
 
+/// The tiles' rung codes (five bits) are packed, ten bytes a group instead of a byte a row (hyb.cu `CC5`): 0.3 GB of a
+/// 30B file and its drafter on a card that is short of room (`gpu::tight_card`; `CMF_HYB_CC5=0|1`). One layout a process.
+fn cc5() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_CC5").map_or_else(|_| crate::gpu::tight_card(), |v| v.trim() == "1"))
+}
+
+/// Bytes of a tile group's rung codes.
+fn cc_bytes() -> usize {
+    if cc5() { 10 } else { 16 }
+}
+
 /// The bytes `mat_planes` takes for a rows x cols q4tp matrix.
 fn planes_bytes(rows: usize, cols: usize) -> usize {
     let tiles = rows.div_ceil(16) * (cols / 32);
-    let (_, lad_at) = plane_offsets(tiles * 256, tiles * 16);
+    let (_, lad_at) = plane_offsets(tiles * 256, tiles * cc_bytes());
     (lad_at + rows * 8 + 64).next_multiple_of(256)
+}
+
+/// The bytes tensor `idx` of the file takes as card tiles of rows x cols (`fields`: the column fields of an int8 one).
+fn laid_bytes(model: &CmfModel, idx: usize, rows: usize, cols: usize, fields: usize) -> usize {
+    use cortiq_core::TensorDtype as D;
+    match model.tensors.get(idx).map(|e| e.dtype) {
+        Some(D::Q1) => q1_layout(rows, cols).1,
+        Some(D::Q1T) => q1_layout_of(rows, cols, true).1,
+        Some(D::Q2TiledP) => q2_bytes(rows, cols),
+        Some(D::Q4Tiled) => low_layout(rows, cols, 10).1,
+        Some(D::Q8_2f | D::Q8Row) => i8_layout(rows, cols, fields).2,
+        _ => planes_bytes(rows, cols),
+    }
+}
+
+/// Closes the build's arenas (their memory stays with `st.hyb`).
+struct ArenaEnd;
+
+impl Drop for ArenaEnd {
+    fn drop(&mut self) {
+        ARENA.with(|x| x.set((0, 0, 0)));
+        ARENA_HOST.with(|x| x.set((0, 0, 0)));
+        ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+        EXPERT_MAT.with(|x| x.set(false));
+    }
+}
+
+/// The layers of `list` (their pair's bytes beside) get their gate/up pair built in the slot and kept in host memory: every
+/// job table that names one of them points into the slot (`PairSlot`).
+fn pairs_to_host(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, layers: &[GraphLayer], hidden: usize, slot: usize, list: &[Turned]) -> Res<()> {
+    // the bytes of the channels the processor takes (none where they would not go into the slot)
+    let rest = |p: &Turned| {
+        let GraphFfn::Dense { gate, up, .. } = &layers[p.li].ffn else { return 0 };
+        let inter = rows_of(model, gate).unwrap_or(0).min(rows_of(model, up).unwrap_or(0));
+        let bytes = if p.on < inter { laid_bytes(model, gate.idx, 2 * (inter - p.on), hidden, 2) } else { 0 };
+        if bytes <= p.bytes { bytes } else { 0 }
+    };
+    let mut s = PairSlot::new(dense_slots(), slot, list.iter().map(|p| p.bytes + rest(p)).sum())?;
+    let (arena, host) = (ARENA.with(|x| x.get()), ARENA_HOST.with(|x| x.get()));
+    let mut at = 0;
+    for p @ &Turned { li, on, bytes, .. } in list {
+        let GraphFfn::Dense { gate, up, .. } = &layers[li].ffn else { return Err("a slot for a layer without a dense pair".into()) };
+        let held = c.resident.load(Ordering::Relaxed);
+        ARENA_HOST.with(|x| x.set((0, 0, 0)));
+        let to = s.slot(s.pairs.len()).buf.ptr;
+        ARENA.with(|x| x.set((to, slot, 0)));
+        let inter = rows_of(model, gate).ok_or("an FFN without its width")?;
+        let m = if on < inter { pair_lead(c, st, model, gate, up, inter, on, hidden) } else { hmat_pair(c, st, model, gate, up, inter, hidden) };
+        if on < inter && s.part.as_ref().map_or(on, |p| p.on) != on {
+            return Err("pairs of different widths with the processor's part".into());
+        }
+        if on < inter && s.part.is_none() {
+            s.part = Some(hostpart::HostPart::new(model, on, inter, hidden)?);
+            tracing::info!("cuda hybrid: the processor takes {} of their {inter} channels", inter - on);
+        }
+        let laid = |m: &DevMat, at: usize, bytes: usize| -> Res<()> {
+            if m.w.ptr != to {
+                return Err("a gate/up pair past its slot".into());
+            }
+            c.sync()?;
+            // SAFETY: `bytes` of the slot into the pair's own part of the host block
+            curesult(unsafe { cs::cuMemcpyDtoH_v2(s.host.host.cast::<u8>().add(at).cast(), to, bytes) }, "a pair to host memory")
+        };
+        let mut tail = None;
+        let done = m.and_then(|m| {
+            laid(&m, at, bytes)?;
+            let n = rest(p);
+            if n > 0 {
+                ARENA.with(|x| x.set((to, slot, 0)));
+                let m = pair_tail(c, st, model, gate, up, inter, on, hidden)?;
+                laid(&m, at + bytes, n)?;
+                tail = Some((m, at + bytes, n));
+            }
+            Ok(())
+        });
+        ARENA.with(|x| x.set(arena));
+        ARENA_HOST.with(|x| x.set(host));
+        done?;
+        // a slot counts once
+        c.resident.store(held + if s.pairs.len() < s.slots.len() { slot as u64 } else { 0 }, Ordering::Relaxed);
+        s.pairs.push(((model.uid(), gate.idx, up.idx), at, bytes));
+        at += bytes;
+        if let Some(t) = tail {
+            at += t.2;
+            s.tails.push(t);
+        }
+    }
+    st.hyb.pair_slots.insert(model.uid(), Arc::new(s));
+    Ok(())
+}
+
+/// One allocation for the matrices built while the guard lives: the driver rounds each of its own up to 2 MiB, and the
+/// repack's staging leaves holes between them.
+fn arena_open(st: &mut State, bytes: usize) -> Res<ArenaEnd> {
+    let a = Buf::direct(bytes)?;
+    ARENA.with(|x| x.set((a.ptr, bytes, 0)));
+    st.hyb.arenas.push(a);
+    Ok(ArenaEnd)
 }
 
 /// A plan build's arena is open: it was sized against the card's free memory
@@ -1934,7 +2468,7 @@ fn repack_rows_on_card(c: &Ctx, fx: &HFuncs, nib: &[u8], params: &[u8], codes: &
     }
     let (na, ca) = (Buf::from_slice(&nib[..rows * gpr * 16])?, Buf::from_slice(&codes[..rows * stride])?);
     let ntile = rows.div_ceil(16);
-    let (t, cc, ld) = mat_planes(ntile * gpr * 64 * 4, ntile * gpr * 16, &lad)?;
+    let (t, cc, ld) = mat_planes(ntile * gpr * 64 * 4, ntile * gpr * cc_bytes(), &lad)?;
     let (stride_i, pair_i, rows_i, cols_i) = (stride as i32, 0i32, rows as i32, cols as i32);
     let threads = (ntile * gpr * 32) as u64;
     unsafe {
@@ -2001,16 +2535,28 @@ fn repack8_on_card(c: &Ctx, fx: &HFuncs, srcs: &[(&[u8], &[u8], Option<&[u8]>)],
         }
         None => None,
     };
-    let ba = upload(srcs[0].0)?;
-    let bb = if pair { Some(upload(srcs[1].0)?) } else { None };
-    let bb_p = bb.as_ref().map_or(ba.ptr, |b| b.ptr);
-    let (pair_i, rows_i, cols_i) = (pair as i32, rows as i32, cols as i32);
-    let threads = (rows.div_ceil(16) * (cols / 32) * 32) as u64;
-    unsafe {
-        c.launch(fx.repack8, (threads.div_ceil(256) as u32, 1), 256, 0, kargs!(ba.ptr, bb_p, pair_i, all.ptr, rows_i, cols_i))?;
+    // the bodies go up in pieces of whole tiles: a head of a gigabyte beside the
+    // layers would not fit a 12 GB card twice
+    let per = if pair { 8 } else { 16 };
+    let tiles = ((16 << 20) / (16 * cols)).max(1);
+    for t0 in (0..rows.div_ceil(16)).step_by(tiles) {
+        let n = rows.min((t0 + tiles) * 16) - t0 * 16;
+        let part = |b: &[u8]| {
+            let (from, all) = (t0 * per * cols, b.len());
+            upload(&b[from.min(all)..((t0 + tiles) * per * cols).min(all)])
+        };
+        let ba = part(srcs[0].0)?;
+        let bb = if pair { Some(part(srcs[1].0)?) } else { None };
+        let bb_p = bb.as_ref().map_or(ba.ptr, |b| b.ptr);
+        let (pair_i, rows_i, cols_i) = (pair as i32, n as i32, cols as i32);
+        let at = all.ptr + (t0 * (cols / 32) * 512) as u64;
+        let threads = (n.div_ceil(16) * (cols / 32) * 32) as u64;
+        unsafe {
+            c.launch(fx.repack8, (threads.div_ceil(256) as u32, 1), 256, 0, kargs!(ba.ptr, bb_p, pair_i, at, rows_i, cols_i))?;
+        }
+        // the piece is freed here
+        c.sync()?;
     }
-    // the int8 bodies are freed on return
-    c.sync()?;
     Ok((all, rsb, cfb))
 }
 
@@ -2102,7 +2648,7 @@ fn repack1x_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, rows:
 pub(super) fn q2_bytes(rows: usize, cols: usize) -> usize {
     let tg = rows.div_ceil(16) * (cols / 32);
     let cc_at = (tg * 128).next_multiple_of(256);
-    let lad_at = (cc_at + tg * 16).next_multiple_of(256);
+    let lad_at = (cc_at + tg * cc_bytes()).next_multiple_of(256);
     (lad_at + rows * 8 + 64).next_multiple_of(256)
 }
 
@@ -2111,8 +2657,8 @@ pub(super) fn q2_bytes(rows: usize, cols: usize) -> usize {
 /// and returns `(cc_at, lad_at, total_bytes)`.
 pub(super) fn repack2_host_into(srcs: &[&[u8]], src_rows: usize, rows: usize, cols: usize, dst: &mut [u8]) -> Res<(usize, usize, usize)> {
     use cortiq_core::quant::{f16_to_f32, q2tp_sections};
-    if cols % 32 != 0 || srcs.is_empty() || srcs.len() > 2 {
-        return Err("repack: a q2tp payload (or a pair) 32 columns wide".into());
+    if cols % 32 != 0 || srcs.is_empty() || srcs.len() > 2 || cc5() {
+        return Err("repack: a q2tp payload (or a pair) 32 columns wide, its codes a byte each".into());
     }
     let pair = srcs.len() == 2;
     let gpr = cols / 32;
@@ -2284,7 +2830,7 @@ fn repack2_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, rows: 
     let second = if pair { Some(up(srcs[1])?) } else { None };
     let (cb_p, kb_p) = second.as_ref().map_or((ca.ptr, ka.ptr), |(x, y)| (x.ptr, y.ptr));
     let ntile = rows.div_ceil(16);
-    let (t, cc, ld) = mat_planes(ntile * gpr * 128, ntile * gpr * 16, &lad)?;
+    let (t, cc, ld) = mat_planes(ntile * gpr * 128, ntile * gpr * cc_bytes(), &lad)?;
     let (stride_i, pair_i, rows_i, cols_i) = (stride as i32, pair as i32, rows as i32, cols as i32);
     let threads = (ntile * gpr * 32) as u64;
     unsafe {
@@ -2726,6 +3272,26 @@ fn hmat_pair(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, gw: &GraphW, uw: &G
     let m = Arc::new(m);
     st.hyb.pairs.insert(key, m.clone());
     Ok(m)
+}
+
+/// The first `on` channels of a q4tp gate/up pair as `hmat_pair` would lay them.
+fn pair_lead(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, gw: &GraphW, uw: &GraphW, inter: usize, on: usize, cols: usize) -> Res<Arc<DevMat>> {
+    let bytes = |w: &GraphW| model.tensors.get(w.idx).map(|e| model.entry_bytes(e)).ok_or("tensor index out of range");
+    let (gb, ub) = (bytes(gw)?, bytes(uw)?);
+    let fx = st.hyb.funcs.values().next().cloned().ok_or("repack before the hybrid kernels")?;
+    let (w, aux0, aux1) = repack_on_card(c, &fx, &[gb, ub], inter, 2 * on, cols)?;
+    let m = Arc::new(DevMat { kind: 6, rows: 2 * on, cols, w: Arc::new(w), aux0: Some(aux0), aux1: Some(aux1), held: ((gb.len() + ub.len()) as u64) * on as u64 / inter as u64 });
+    st.hyb.pairs.insert((model.uid(), gw.idx, uw.idx), m.clone());
+    Ok(m)
+}
+
+/// The channels after them, which the processor takes in a short window (`hostpart`): the prompt path's.
+fn pair_tail(c: &Ctx, st: &State, model: &CmfModel, gw: &GraphW, uw: &GraphW, inter: usize, on: usize, cols: usize) -> Res<DevMat> {
+    let bytes = |w: &GraphW| model.tensors.get(w.idx).map(|e| model.entry_bytes(e)).ok_or("tensor index out of range");
+    let fx = st.hyb.funcs.values().next().cloned().ok_or("repack before the hybrid kernels")?;
+    let rows = 2 * (inter - on);
+    let (w, aux0, aux1) = repack_from_on_card(c, &fx, &[bytes(gw)?, bytes(uw)?], inter, on, rows, cols)?;
+    Ok(DevMat { kind: 6, rows, cols, w: Arc::new(w), aux0: Some(aux0), aux1: Some(aux1), held: 0 })
 }
 
 /// A gate/up pair of one codec as its card layout, from the file's two
@@ -3228,6 +3794,8 @@ struct HLayer {
     /// The pair's clamp (Ripple's SwiGLU limit), 0 = none.
     lim: f32,
     ms_gu: MmaSet,
+    /// The pair's turn in the plan's slot (`PairSlot`).
+    turn: Option<usize>,
     /// into the stream, or (a routed FFN) the shared expert's output rows
     ms_dn: MmaSet,
     moe: Option<MoeL>,
@@ -4800,6 +5368,8 @@ pub(super) struct HPlan {
     dash: Option<DashBufs>,
     /// Maxwell's block route: the small path's index queries and block sets.
     route: Option<RouteBufs>,
+    /// The slot of the pairs past the card (`HLayer::turn`).
+    turns: Option<Arc<PairSlot>>,
     /// Ripple's value residual: the call's embedding rows `[NMAX][hidden]`
     /// and V's input planes.
     vres: Option<(Buf, [Buf; 3])>,
@@ -4939,6 +5509,12 @@ pub(super) struct HState {
     arenas: Vec<Buf>,
     /// Their overflow in mapped host memory.
     host_arenas: Vec<HostArena>,
+    /// The dense pairs past the card that take turns in a slot, by model.
+    pair_slots: HashMap<u64, Arc<PairSlot>>,
+    /// The positions the next plan leaves room for on a card short of it, and those each such model's plan did
+    /// (`tight_rows`).
+    rows_wanted: usize,
+    rows_left: HashMap<u64, usize>,
     /// A model's expert stream (`ExpertStream`), shared by its plans (the
     /// prompt's and the tokens'): one pool of card slots, every plan's job
     /// tables kept in step.
@@ -5598,7 +6174,10 @@ fn build(
             _ => 0,
         };
         let ffn: Vec<(usize, usize, usize, usize)> = match &l.ffn {
-            GraphFfn::Dense { gate: gw, up: uw, down: dw, .. } if (q6(gw) && q6(uw) && q6(dw)) || (is1(gw) && is1(uw) && is1(dw)) || (is2(gw) && is2(uw) && is2(dw)) => {
+            // the pair of one codec; `down` of its own (a 2-bit file's 4-bit `down`)
+            GraphFfn::Dense { gate: gw, up: uw, down: dw, .. }
+                if ((q6(gw) && q6(uw)) || (is1(gw) && is1(uw)) || (is2(gw) && is2(uw)) || (is8(gw) && is8(uw))) && (q6(dw) || is1(dw) || is2(dw) || is8(dw)) =>
+            {
                 vec![(gw.idx, uw.idx, dw.idx, rows_of(model, gw).unwrap_or(0))]
             }
             GraphFfn::Moe { experts, inter, n_exp, detached_shared, .. } => {
@@ -5621,14 +6200,7 @@ fn build(
             }
             _ => Vec::new(),
         };
-        let sized = |idx: usize, rows: usize, cols: usize| match model.tensors.get(idx).map(|e| e.dtype) {
-            Some(cortiq_core::TensorDtype::Q1) => q1_layout(rows, cols).1,
-            Some(cortiq_core::TensorDtype::Q1T) => q1_layout_of(rows, cols, true).1,
-            Some(cortiq_core::TensorDtype::Q2TiledP) => q2_bytes(rows, cols),
-            Some(cortiq_core::TensorDtype::Q4Tiled) => low_layout(rows, cols, 10).1,
-            Some(cortiq_core::TensorDtype::Q8_2f | cortiq_core::TensorDtype::Q8Row) => i8_layout(rows, cols, 2).2,
-            _ => planes_bytes(rows, cols),
-        };
+        let sized = |idx: usize, rows: usize, cols: usize| laid_bytes(model, idx, rows, cols, 2);
         // latent experts (Hy4-flash) read and write their own width
         let ehid = match &l.ffn {
             GraphFfn::Moe { latent: Some(lt), .. } => lt.dim,
@@ -5703,6 +6275,7 @@ fn build(
             }
         }
     }
+    let need_layers = need;
     if let Some((gw, rows)) = lm {
         if q6(gw) && !st.hyb.mats.contains_key(&(uid, gw.idx)) {
             need += planes_bytes(rows, hidden);
@@ -5710,8 +6283,13 @@ fn build(
             need += q1_layout_of(rows_of(model, gw).unwrap_or(rows), hidden, tern(gw.idx)).1;
         } else if is2(gw) && !st.hyb.mats.contains_key(&(uid, gw.idx)) {
             need += q2_bytes(rows_of(model, gw).unwrap_or(rows), hidden);
+        } else if is8(gw) && !st.hyb.mats.contains_key(&(uid, gw.idx)) {
+            need += i8_layout(rows_of(model, gw).unwrap_or(rows), hidden, 1).2;
         }
     }
+    let need_head = need - need_layers;
+    // (the slot's bytes, the layers whose pair takes turns in it and the pair's bytes)
+    let mut turned: Option<(usize, Vec<Turned>)> = None;
     // (slot bytes, the card's reserve, the stream, whether another plan of
     // the model made it) when the experts stream
     let mut stream_plan: Option<(usize, usize, StreamCell, bool)> = None;
@@ -5727,6 +6305,15 @@ fn build(
         // matrices and the attention staying on the card.
         let free = super::card_free();
         let mut reserve = card_reserve() + dsa_mirror_bytes(layers);
+        // a card short of room: by the rows, less the mirrors and scratch there already
+        if let (true, Some(m)) = (crate::gpu::tight_card() && std::env::var("CMF_HYB_RESERVE_MB").is_err(), plain_mirror_bytes(layers, nkv, hd, win_mirror_arch(model))) {
+            let there = c.kv_bytes.load(Ordering::Relaxed) as usize + st.scratch.values().map(|b| b.bytes).sum::<usize>();
+            // (the token plan after the prompt's keeps to its rows)
+            let before = if st.hyb.pair_slots.contains_key(&uid) { st.hyb.rows_left.get(&uid).copied().unwrap_or(0) } else { 0 };
+            let rows = st.hyb.rows_wanted.max(before);
+            reserve = tight_reserve(m, rows, nh, hd).saturating_sub(there).max(96 << 20);
+            st.hyb.rows_left.insert(uid, rows);
+        }
         // Hy4-flash's long prompt calls (2048 rows a chunk on a card of 32 GB
         // and more, `hy4::prompt_rows`) and the layer-major rows beside them:
         // at the plain reserve an A40's 2048-row call failed an allocation
@@ -5747,7 +6334,15 @@ fn build(
             reserve += ["lm_head.weight", "model.embed_tokens.weight"]
                 .iter()
                 .find_map(|n| model.tensor(n))
-                .map_or(0, |e| model.entry_bytes(e).len() * 11 / 10);
+                .filter(|_| !["lm_head.weight", "model.embed_tokens.weight"].iter().find_map(|n| model.tensor_index(n)).is_some_and(|i| st.hyb.mats.contains_key(&(uid, i))))
+                .map_or(0, |e| match (e.dtype, e.shape.as_slice()) {
+                    (cortiq_core::TensorDtype::Q8_2f | cortiq_core::TensorDtype::Q8Row, &[r, c]) => i8_layout(r, c, 1).2,
+                    _ => model.entry_bytes(e).len() * 11 / 10,
+                });
+        }
+        // a block drafter's weights go on the card after the first plan
+        if plain_mirror_bytes(layers, nkv, hd, win_mirror_arch(model)).is_some() {
+            reserve += crate::gpu::draft_room(uid) as usize;
         }
         // a block-routed stack keeps every position: the rows of the context
         // cap (`CMF_MAX_SEQ`, 32 768) beside the slots. With no cap named and
@@ -5822,7 +6417,7 @@ fn build(
             if let Some((per, fixed)) = plain_mirror_bytes(layers, nkv, hd, win_mirror_arch(model)) {
                 let want = if std::env::var("CMF_MAX_SEQ").is_ok() { crate::gpu::context_cap(model) } else { WEIGHTS_FIRST_ROWS };
                 // what the plan added to the flat reserve (a later head's room)
-                let kept = reserve.saturating_sub(card_reserve()) + crate::gpu::plan_extra(uid) as usize;
+                let kept = reserve.saturating_sub(card_reserve());
                 let room = free.saturating_sub(need + kept + (1 << 30) + fixed);
                 let rows = room / (per + 512 * nh * 4).max(1);
                 if rows >= want {
@@ -5831,6 +6426,48 @@ fn build(
                         "cuda hybrid: every weight on the card, room for about {rows} positions beside them \
                          ({want} wanted); a longer CMF_MAX_SEQ spills routed experts to the host"
                     );
+                }
+            }
+        }
+        // the head of a plain stack whose layers are on the card: the room the first plan left it
+        if need == need_head && need_exp == 0 && plain_mirror_bytes(layers, nkv, hd, win_mirror_arch(model)).is_some() {
+            reserve = reserve.min(free.saturating_sub(need).max(48 << 20));
+        }
+        // dense pairs past the card take turns in a slot
+        if need > free.saturating_sub(reserve) && need_exp == 0 && dense_slots() > 0 {
+            let pairs: Vec<Turned> = layers
+                .iter()
+                .enumerate()
+                .filter_map(|(li, l)| match &l.ffn {
+                    GraphFfn::Dense { gate, up, .. } if (is2(gate) && is2(up)) || (q6(gate) && q6(up)) || (is8(gate) && is8(up)) => {
+                        let key = (uid, gate.idx, up.idx);
+                        (!st.hyb.pairs.contains_key(&key)).then(|| {
+                            let inter = rows_of(model, gate).unwrap_or(0);
+                            let on = hostpart::on_card(model, &l.ffn, inter, hidden).unwrap_or(inter);
+                            Turned { li, whole: laid_bytes(model, gate.idx, 2 * inter, hidden, 2), on, bytes: laid_bytes(model, gate.idx, 2 * on, hidden, 2) }
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            let slot = pairs.iter().map(|p| p.bytes).max().unwrap_or(0);
+            let short = need - free.saturating_sub(reserve) + dense_slots() * slot.next_multiple_of(2 << 20);
+            // the fewest, evenly apart: each has the layers between two to come over the bus
+            let spread = |m: usize| (0..m).map(|i| pairs[(2 * i + 1) * pairs.len() / (2 * m)]).collect::<Vec<_>>();
+            let sum = |v: &[Turned]| v.iter().map(|p| p.whole).sum::<usize>();
+            if let Some(v) = (dense_slots()..=pairs.len()).map(spread).find(|v| sum(v) >= short) {
+                if !st.hyb.pair_slots.contains_key(&uid) && sum(&v) + (64 << 20) <= host_room() / 4 * 3 {
+                    tracing::info!(
+                        "cuda hybrid: {} of {} gate/up pairs ({:.2} GB) take turns in {} card slots of {} MB",
+                        v.len(),
+                        pairs.len(),
+                        sum(&v) as f64 / 1e9,
+                        dense_slots(),
+                        slot >> 20
+                    );
+                    need -= sum(&v);
+                    reserve = reserve.min(free.saturating_sub(need));
+                    turned = Some((slot, v));
                 }
             }
         }
@@ -5942,16 +6579,11 @@ fn build(
             }
         }
     }
-    struct ArenaEnd;
-    impl Drop for ArenaEnd {
-        fn drop(&mut self) {
-            ARENA.with(|x| x.set((0, 0, 0)));
-            ARENA_HOST.with(|x| x.set((0, 0, 0)));
-            ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
-            EXPERT_MAT.with(|x| x.set(false));
-        }
-    }
     let _arena_end = ArenaEnd;
+    let mut out_turns = false;
+    if let Some((slot, list)) = turned {
+        pairs_to_host(c, st, model, layers, hidden, slot, &list)?;
+    }
     for (li, l) in layers.iter().enumerate() {
         if li % 16 == 1 {
             mem_report(c, st, &format!("{li} layers of a plan"));
@@ -6703,7 +7335,12 @@ fn build(
             }
             None => None,
         };
-        out.push(HLayer { mix, gu: gum, down: dm, in_norm, post_norm, inter, gelu, lim, ms_gu, ms_dn, moe, mhc, attn_out, ffn_out, layer_scale: l.layer_scale, engram, dn_under: dn_field.is_some(), tails: [0; 2] });
+        let turn = match &l.ffn {
+            GraphFfn::Dense { gate, up, .. } => st.hyb.pair_slots.get(&uid).and_then(|s| s.turn(&(uid, gate.idx, up.idx))),
+            _ => None,
+        };
+        out_turns |= turn.is_some();
+        out.push(HLayer { turn, mix, gu: gum, down: dm, in_norm, post_norm, inter, gelu, lim, ms_gu, ms_dn, moe, mhc, attn_out, ffn_out, layer_scale: l.layer_scale, engram, dn_under: dn_field.is_some(), tails: [0; 2] });
     }
     let loop_w = if loop_norm.is_empty() {
         None
@@ -6895,9 +7532,11 @@ fn build(
         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
     let has_vres = out.iter().any(|l| matches!(&l.mix, Mix::Attn(a) if a.vres.is_some()));
     Ok(HPlan {
+        turns: st.hyb.pair_slots.get(&uid).cloned().filter(|_| out_turns),
         norm_spread: few_rows(model, "CMF_HYB_NORM_SPREAD"),
         id: PLAN_ID.fetch_add(1, Ordering::Relaxed),
-        ci: Buf::new(n_attn.max(1) * 8 * 4)?,
+        // (a tree of drafts: the rows' ancestors and depths after the records)
+        ci: Buf::new((n_attn.max(1) * 8 + 2 * NMAX) * 4)?,
         fold_cnt,
         _fold_tails: fold_tails,
         sig,
@@ -7007,8 +7646,20 @@ fn plan_for(
     scale: f32,
     invf: &[f32],
     first_pos: usize,
+    upto: usize,
     loop_norm: &[usize],
 ) -> Res<Arc<HPlan>> {
+    // (a call of the head alone holds no rows)
+    if crate::gpu::tight_card() && !layers.is_empty() {
+        st.hyb.rows_wanted = tight_rows(model, upto, st.kv_hint);
+        let left = st.hyb.rows_left.get(&model.uid()).copied().unwrap_or(usize::MAX);
+        // too few rows left, or five times too many (a long prompt sealed, or another sequence): fewer pairs take turns. The
+        // build takes 2 to 3 s; six pairs fewer pay it back after 300 tokens (RTX 3060, a prompt of 29 000 sealed)
+        let wanted = st.hyb.rows_wanted;
+        if st.hyb.pair_slots.contains_key(&model.uid()) && (upto > left || (left < usize::MAX && left >= 5 * wanted)) && turns_drop(c, st, model)? {
+            tracing::info!("cuda hybrid: the call reaches row {upto}, the weights left room for {left}: placed again for {wanted}");
+        }
+    }
     // A call-wide table narrower than the call-wide width (Spark-X2.5: the
     // width is layer 0's, a sliding layer rotating all 256 dims, the table
     // the full layers' 32 frequencies): the first attention layer's own
@@ -7641,6 +8292,8 @@ struct Book {
     ci: Vec<i32>,
     /// The attention scratch (S, Mx, P, E).
     scratch: [u64; 4],
+    /// Key blocks the attention's launches cover: every row's, by the longest record.
+    grid: usize,
     /// Per layer: 0 its exact mirror, 1 a far field, 2 a far field whose ring
     /// row goes into the far sums first.
     far: Vec<u8>,
@@ -7807,7 +8460,8 @@ fn book(
                 layers.push([m.kptr(), m.vptr(), dopen, dbar, rik, rblocks, 0]);
                 m.stored += n;
                 let keys = n0 + n;
-                let rb = attn_rb(keys);
+                // (four times the keys where a block takes them through the tensor cores)
+                let rb = if plan.fx.ints.as_ref().is_some_and(|t| t.attn.is_some()) { 256 * keys.div_ceil(32768).max(1) } else { attn_rb(keys) };
                 let ncap = keys.next_multiple_of(4096);
                 let nbcap = ncap.div_ceil(rb);
                 let win = match &pl.mix {
@@ -7831,7 +8485,8 @@ fn book(
         st.scr(c, "hy_P", NMAX * nbc * nh * hd.max(plan.hdmax) * 4)?,
         st.scr(c, "hy_E", NMAX * nbc * nh * 4)?,
     ];
-    Ok(Book { layers, ci, scratch, far, farp, dsa })
+    let grid = ci.chunks(8).filter(|r| r[2] > 0).map(|r| (r[0] as usize + n).div_ceil(r[2] as usize)).max().unwrap_or(1).clamp(1, ATTN_NBLK);
+    Ok(Book { layers, ci, scratch, grid, far, farp, dsa })
 }
 
 /// The small path's launches over the rows in `plan.h` (`n <= NMAX`), as
@@ -8368,17 +9023,25 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                         }
                         _ => (0u64, 0i32, 0i32),
                     };
-                    // a grid for any record: blocks past the call's keys leave
-                    let nblk = ATTN_NBLK as u32;
+                    // (blocks past a row's keys leave at once)
+                    let nblk = bk.grid as u32;
                     // MLA's own softmax scale (1/√(rope + nope), YaRN-corrected)
                     let scale_l = a.mla.as_ref().map_or(plan.scale, |m| m.scale);
-                    c.launch_3d(
-                        fx.scores,
-                        (nblk, nkv as u32, n as u32),
-                        256,
-                        0,
-                        kargs!(plan.qg.ptr, kp, s_p, mx_p, n0_i, r0, nkv_i, scale_l, rb_i, ncap_i, nbcap_i, n_i, cip, bmp, bsh_i, mw_i),
-                    )?;
+                    let sinkp = a.sink.as_ref().map_or(0u64, |b| b.ptr);
+                    // the window's rows over the mirror together
+                    let mm = fx.ints.as_ref().and_then(|t| t.attn).filter(|_| far == 0 && sinkp == 0 && bmp == 0 && cip != 0);
+                    let mm_grid = ((n * hpk_l).div_ceil(32) as u32, nblk, nkv as u32);
+                    if let Some([f, _]) = mm {
+                        c.launch_3d(f, mm_grid, 256, 0, kargs!(plan.qg.ptr, kp, s_p, mx_p, nkv_i, scale_l, n_i, cip))?;
+                    } else {
+                        c.launch_3d(
+                            fx.scores,
+                            (nblk, nkv as u32, n as u32),
+                            256,
+                            0,
+                            kargs!(plan.qg.ptr, kp, s_p, mx_p, n0_i, r0, nkv_i, scale_l, rb_i, ncap_i, nbcap_i, n_i, cip, bmp, bsh_i, mw_i),
+                        )?;
+                    }
                     if far != 0 {
                         // the far part: one more block of P and E, and its maximum
                         // (each row of a verify window its own)
@@ -8401,11 +9064,10 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                             )?;
                         }
                     }
-                    let sinkp = a.sink.as_ref().map_or(0u64, |b| b.ptr);
                     // the output projection's column field taken in here
                     let o_field = if pl.plain_out(pr) { a.ms_out.one_field() } else { None };
                     let ocf = o_field.unwrap_or(0);
-                    if nh * hd <= fold_max() && far == 0 && hpk_l * hd <= 1024 {
+                    if mm.is_none() && nh * hd <= fold_max() && far == 0 && hpk_l * hd <= 1024 {
                         // the sums behind the last block of each row and KV group
                         let cnt = plan.fold_cnt.ptr + 4;
                         c.launch_3d(
@@ -8416,13 +9078,17 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                             kargs!(s_p, mx_p, vp, p_p, e_p, n0_i, r0, nkv_i, rb_i, ncap_i, nbcap_i, n_i, cip, sinkp, bmp, bsh_i, mw_i, cnt, gate_p, pp0, pp1, pp2, ps_i, ocf),
                         )?;
                     } else {
-                        c.launch_3d(
-                            fx.values,
-                            (nblk, nkv as u32, n as u32),
-                            256,
-                            0,
-                            kargs!(s_p, mx_p, vp, p_p, e_p, n0_i, r0, nkv_i, rb_i, ncap_i, nbcap_i, n_i, cip, sinkp, bmp, bsh_i, mw_i),
-                        )?;
+                        if let Some([_, f]) = mm {
+                            c.launch_3d(f, mm_grid, 256, 0, kargs!(s_p, mx_p, vp, p_p, e_p, nkv_i, n_i, cip))?;
+                        } else {
+                            c.launch_3d(
+                                fx.values,
+                                (nblk, nkv as u32, n as u32),
+                                256,
+                                0,
+                                kargs!(s_p, mx_p, vp, p_p, e_p, n0_i, r0, nkv_i, rb_i, ncap_i, nbcap_i, n_i, cip, sinkp, bmp, bsh_i, mw_i),
+                            )?;
+                        }
                         c.launch(
                             fx.finish,
                             (nh as u32, n as u32),
@@ -8492,7 +9158,24 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             // when it has one)
             let dense_pair = pl.moe.as_ref().is_none_or(|m| m.shared);
             if dense_pair {
-                run_set(&pl.ms_gu, gu_under, planes, hidden)?;
+                match pl.turn.zip(plan.turns.as_deref()) {
+                    Some((k, s)) => {
+                        if let Some(p) = &s.part {
+                            if gu_under {
+                                return Err("a pair in two parts whose rows are under a column field".into());
+                            }
+                            p.send(c, fx, planes, hidden, n)?;
+                        }
+                        s.take(c, k)?;
+                        run_set(&pl.ms_gu, gu_under, planes, hidden)?;
+                        s.give(c, k)?;
+                        if let Some(p) = &s.part {
+                            let mid = Planes { p0: plan.qq[0].ptr, p1: plan.qq[1].ptr, p2: plan.qq[1].ptr, stride: plan.pstride };
+                            p.work(c, fx, (s.pairs[k].0.1, s.pairs[k].0.2), &mid, (pl.inter, hidden), n)?;
+                        }
+                    }
+                    None => run_set(&pl.ms_gu, gu_under, planes, hidden)?,
+                }
             }
             hst(c, 7, &mut t0)?;
             let mid = Planes { p0: plan.qq[0].ptr, p1: plan.qq[1].ptr, p2: plan.qq[1].ptr, stride: plan.pstride };
@@ -8916,6 +9599,8 @@ thread_local! {
     /// The plan layers a small-path call runs (`[lo, hi)`; None: all), set
     /// while a long prompt goes a layer at a time (`layer_major_on`).
     static SPAN: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    /// More windows of this layer follow: its pair stays in the slot (`PairSlot::give`).
+    static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn in_span(li: usize) -> bool {
@@ -9093,6 +9778,8 @@ thread_local! {
     /// A calibration capture of the routed FFNs of layers `[lo, hi)` on the
     /// prompt path (`moe_grouped`), chunk after chunk.
     pub(super) static MOE_TAP: std::cell::RefCell<Option<(usize, usize, Vec<MoeTapRows>)>> = const { std::cell::RefCell::new(None) };
+    /// The next small-path call's rows as a tree (`batch` checked it): each row's ancestors with itself, its depth.
+    static TREE: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(super) static STREAMS_IN: std::cell::RefCell<Option<Vec<f32>>> = const { std::cell::RefCell::new(None) };
     pub(super) static STREAMS_WANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static STREAMS_OUT: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -9123,7 +9810,19 @@ unsafe fn run_small_inner(
     sealed: &[bool],
     taps: &[(usize, u64)],
 ) -> Res<usize> {
-    let bk = book(c, st, plan, kv_id, layer_base, pos0, n, tape, kcap, sealed)?;
+    let mut bk = book(c, st, plan, kv_id, layer_base, pos0, n, tape, kcap, sealed)?;
+    let tree = TREE.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    if !tree.is_empty() {
+        let at = bk.ci.len();
+        for (i, r) in bk.ci.chunks_exact_mut(8).enumerate() {
+            r[6] = (at - i * 8) as i32;
+        }
+        bk.ci.resize(at + 2 * NMAX, 0);
+        for (i, &(anc, depth)) in tree.iter().enumerate() {
+            bk.ci[at + i] = anc as i32;
+            bk.ci[at + NMAX + i] = depth as i32;
+        }
+    }
     let rows = plan.lm.as_ref().map_or(0, |l| l.rows());
     unsafe {
         if !bk.ci.is_empty() {
@@ -9132,13 +9831,16 @@ unsafe fn run_small_inner(
         // a prompt read through this path a chunk at a time launches directly:
         // capturing a graph per chunk shape cost more than the chunk
         // (a streamed plan's host patches the jobs between the launches)
-        if !graphs_on() || DIRECT.with(|d| d.get()) || plan.stream.is_some() || plan.dsa.is_some() || hy4_cap_armed() {
+        if !graphs_on() || DIRECT.with(|d| d.get()) || plan.stream.is_some() || plan.turns.is_some() || plan.dsa.is_some() || hy4_cap_armed() {
             launch(c, plan, &bk, n, tape, plan.ci.ptr, plan.tab.ptr, taps)?;
             if head {
                 head_launch(c, plan, n)?;
             }
             return Ok(if head { rows } else { 0 });
         }
+        // A graph's grid holds for later calls too: twice the blocks this call needs at most, in the signature. (The
+        // whole grid, 129 blocks a row and KV group, cost an RTX 3060 80 us of empty blocks a launch at 16 rows.)
+        bk.grid = bk.grid.next_power_of_two().clamp(4, ATTN_NBLK);
         let mut far_key = 0u64;
         for (i, &f) in bk.far.iter().enumerate() {
             far_key ^= (f as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(i as u32 % 64);
@@ -9150,6 +9852,7 @@ unsafe fn run_small_inner(
         let key = (plan.id, kv_id, layer_base, n, tape, head, far_key);
         let mut sig: Vec<u64> = bk.layers.iter().flatten().copied().collect();
         sig.extend(bk.scratch);
+        sig.push(bk.grid as u64);
         sig.extend(bk.far.iter().map(|&f| f as u64));
         sig.extend(bk.farp.iter().map(|&(m, sc, r)| (m as u64) << 33 | (sc.to_bits() as u64) << 1 | r as u64));
         sig.extend(taps.iter().flat_map(|&(tl, dst)| [tl as u64, dst]));
@@ -9287,7 +9990,18 @@ pub(super) fn token(
     if c.current().is_err() {
         return TokenGraphOutcome::Declined;
     }
-    let plan = match plan_for(c, &mut st, model, layers, layer_base, lm_head, final_norm, nh, nkv, hd, rd, hidden, gemma, eps, attn_scale, invf, position, loop_norm_at) {
+    if let Err(e) = st.prompt_scratch_drop(c) {
+        decline("hybrid token", &e);
+        return TokenGraphOutcome::Declined;
+    }
+    // a sealed layer reads no mirror again: its room is the plan's, which may be placed anew
+    for li in (0..layers.len()).filter(|&li| sealed[li]) {
+        if let Some(m) = st.kv.remove(&(kv_id, layer_base + li)) {
+            let _ = c.sync();
+            c.kv_bytes.fetch_sub((m.cap * m.row * 8) as u64, Ordering::Relaxed);
+        }
+    }
+    let plan = match plan_for(c, &mut st, model, layers, layer_base, lm_head, final_norm, nh, nkv, hd, rd, hidden, gemma, eps, attn_scale, invf, position, rows_kept(layers, &sealed, position + 1), loop_norm_at) {
         Ok(p) => p,
         Err(e) => {
             decline("hybrid token", &e);
@@ -9308,11 +10022,6 @@ pub(super) fn token(
         if let Err(e) = res {
             decline("hybrid token", &e);
             return if moved { TokenGraphOutcome::Failed } else { TokenGraphOutcome::Declined };
-        }
-        // a sealed layer reads no mirror again
-        if let Some(m) = st.kv.remove(&key) {
-            let _ = c.sync();
-            c.kv_bytes.fetch_sub((m.cap * m.row * 8) as u64, Ordering::Relaxed);
         }
     }
     if let Err((hard, e)) = admit(c, &mut st, &plan, layers, kv_id, layer_base, position, 1, 0, &sealed) {
@@ -9438,7 +10147,7 @@ pub(super) fn mtp_chain(
         return Err(false);
     }
     let st = &mut *st;
-    let plan = match plan_for(c, st, model, layers, layer_base, Some(lm_head), final_norm, nh, nkv, hd, rd, hidden, gemma, eps, attn_scale, invf, position, &[]) {
+    let plan = match plan_for(c, st, model, layers, layer_base, Some(lm_head), final_norm, nh, nkv, hd, rd, hidden, gemma, eps, attn_scale, invf, position, position + 1, &[]) {
         Ok(p) => p,
         Err(e) => {
             decline("hybrid draft chain", &e);
@@ -9559,7 +10268,7 @@ pub(super) fn mtp_chain(
         };
         unsafe {
             // (a streamed plan's host patches the jobs between the launches)
-            if graphs_on() && plan.stream.is_none() {
+            if graphs_on() && plan.stream.is_none() && plan.turns.is_none() {
                 let gkey = (plan.id, kv_id, layer_base, k, true, true, 0xC4A1_0000u64);
                 let mut sig: Vec<u64> = books[0].layers.iter().flatten().copied().collect();
                 sig.extend(books[0].scratch);
@@ -9648,6 +10357,12 @@ pub(super) fn batch(
         return BatchGraphOutcome::Declined;
     }
     let pos0 = positions[0];
+    // the rows as a tree of drafts (`verify_tree_arm`): row r sits in mirror row `positions[r]`, at position pos0 + depth
+    let tree = super::verify_tree_take();
+    if !tree.is_empty() && (spec.is_none() || any_sealed || tree.len() != b) {
+        decline("hybrid batch", "a tree of drafts over a sealed far field, or not of this window's rows");
+        return BatchGraphOutcome::Declined;
+    }
     let t_all = std::time::Instant::now();
     let mut st = c.st.lock().unwrap();
     if c.current().is_err() {
@@ -9662,7 +10377,13 @@ pub(super) fn batch(
         (None, Some((_, w))) => w.as_slice(),
         (None, None) => &[],
     };
-    let plan = match plan_for(c, &mut st, model, layers, layer_base, lm, final_norm, nh, nkv, hd, rd, hidden, gemma, eps, attn_scale, invf, pos0, loop_at) {
+    if b <= NMAX {
+        if let Err(e) = st.prompt_scratch_drop(c) {
+            decline("hybrid batch", &e);
+            return BatchGraphOutcome::Declined;
+        }
+    }
+    let plan = match plan_for(c, &mut st, model, layers, layer_base, lm, final_norm, nh, nkv, hd, rd, hidden, gemma, eps, attn_scale, invf, pos0, rows_kept(layers, &sealed, pos0 + b), loop_at) {
         Ok(p) => p,
         Err(e) => {
             decline("hybrid batch", &e);
@@ -9688,6 +10409,10 @@ pub(super) fn batch(
     }
     // CMF_HYB_MOE_CHUNKS=0: such a long prompt declines (the per-op path)
     let chunks_on = std::env::var("CMF_HYB_MOE_CHUNKS").as_deref() != Ok("0");
+    if plan.turns.as_ref().is_some_and(|t| t.part.is_some() && t.tails.len() < t.pairs.len()) && (prompt_far || (b > NMAX && (spec.is_some() || int_rows() > NMAX))) {
+        decline("hybrid batch", "the processor's part of a pair past the small path");
+        return BatchGraphOutcome::Declined;
+    }
     if moe && (prompt_far || (b > NMAX && (spec.is_some() || !chunks_on))) {
         decline("hybrid batch", "a routed FFN past a seal or in a long verify window");
         return BatchGraphOutcome::Declined;
@@ -9732,6 +10457,16 @@ pub(super) fn batch(
         return if hard { BatchGraphOutcome::Failed } else { BatchGraphOutcome::Declined };
     }
     let mut spec = spec;
+    // `CMF_HYB_KT_ROWS=<rows>:<which>`: the kernel times of the which-th window of that many rows
+    static WINDOWS_SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let kt = std::env::var("CMF_HYB_KT_ROWS")
+        .ok()
+        .and_then(|v| v.split_once(':').and_then(|(r, w)| Some((r.parse::<usize>().ok()?, w.parse::<usize>().ok()?))))
+        .is_some_and(|(r, w)| r == b && WINDOWS_SEEN.fetch_add(1, Ordering::Relaxed) == w);
+    if kt {
+        KT_TOKEN.with(|k| k.set(true));
+        super::kt_start();
+    }
     let mut run = || -> Res<()> {
         if moe && b > NMAX {
             struct Direct;
@@ -9833,13 +10568,80 @@ pub(super) fn batch(
             }
             return c.sync();
         }
+        // a card short of room (`PairSlot`): a long chunk through the prompt path while the head and the drafter are still
+        // to come and its buffers fit in their place (RTX 3060, Muse Glimmer's q2tp: 340 rows a second), or in pieces
+        let short = b > NMAX && !prompt_far && spec.is_none() && crate::gpu::tight_card();
+        let ints = plan.turns.is_some() && int_rows() <= NMAX;
+        let least = if ints { 2 * crate::gpu::TIGHT_CHUNK } else { crate::gpu::TIGHT_CHUNK };
+        let mut piece = b;
+        while short && piece > least && !big_fits(&st, &plan, piece, pos0 + b) {
+            piece = (piece / 2).max(least);
+        }
+        // past them a window at a time through the integer tiles, layer by layer, so a pair that takes turns comes over the
+        // bus once for the chunk (220 rows a second; the plan leaves room for `TIGHT_CHUNK` rows without these tiles)
+        if short && ints && !big_fits(&st, &plan, piece, pos0 + b) {
+            st.prompt_scratch_drop(c)?;
+            struct Layerwise;
+            impl Drop for Layerwise {
+                fn drop(&mut self) {
+                    DIRECT.with(|d| d.set(false));
+                    HOLD.with(|d| d.set(false));
+                    SPAN.with(|s| s.set(None));
+                }
+            }
+            DIRECT.with(|d| d.set(true));
+            let layerwise = Layerwise;
+            let taps = tap_slots(c, &mut st, layers.len(), layer_base, hidden)?;
+            let tl = taps.as_ref().map_or(&[][..], |t| &t.0[..]);
+            let mut kept = vec![0f32; tl.len() * b * hidden];
+            let hs = st.scr(c, "hy_lm_h", b * hidden * 4)?;
+            unsafe { cu::memcpy_htod_async(hs, &h[..], c.stream).map_err(derr)? };
+            for li in 0..plan.layers.len() {
+                SPAN.with(|s| s.set(Some((li, li + 1))));
+                let tap = tl.iter().position(|t| t.0 == li);
+                let trace = QTrace::new(&plan.layers[li], layer_base + li, pos0, b)?;
+                for at in (0..b).step_by(NMAX) {
+                    let n = NMAX.min(b - at);
+                    HOLD.with(|d| d.set(at + n < b));
+                    let rows = hs + (at * hidden * 4) as u64;
+                    unsafe {
+                        cu::memcpy_dtod_async(plan.h.ptr, rows, n * hidden * 4, c.stream).map_err(derr)?;
+                        let tab = plan_tab(&plan, positions[at..at + n].iter().copied());
+                        if !tab.is_empty() {
+                            cu::memcpy_htod_async(plan.tab.ptr, &tab, c.stream).map_err(derr)?;
+                        }
+                        let tl = tap.map_or(&[][..], |s| &tl[s..s + 1]);
+                        run_small(c, &mut st, &plan, kv_id, layer_base, pos0 + at, n, false, false, cap, &sealed, tl)?;
+                        if let Some(t) = &trace {
+                            t.note(c, plan.qg.ptr, pos0 + at, n)?;
+                        }
+                        if let Some(s) = tap {
+                            kept[(s * b + at) * hidden..][..n * hidden].copy_from_slice(&taps_read(c, tl, n, hidden)?);
+                        }
+                        cu::memcpy_dtod_async(rows, plan.h.ptr, n * hidden * 4, c.stream).map_err(derr)?;
+                    }
+                }
+                if let Some(t) = trace {
+                    t.done();
+                }
+            }
+            drop(layerwise);
+            if !defer {
+                unsafe { cu::memcpy_dtoh_async(&mut h[..], hs, c.stream).map_err(derr)? };
+            }
+            if taps.is_some() {
+                super::taps_put(kept);
+            }
+            return c.sync();
+        }
         if b <= NMAX && !prompt_far {
             unsafe {
                 cu::memcpy_htod_async(plan.h.ptr, h, c.stream).map_err(derr)?;
-                let tab = plan_tab(&plan, positions.iter().copied());
+                let tab = if tree.is_empty() { plan_tab(&plan, positions.iter().copied()) } else { plan_tab(&plan, tree.iter().map(|t| pos0 + t.1 as usize)) };
                 if !tab.is_empty() {
                     cu::memcpy_htod_async(plan.tab.ptr, &tab, c.stream).map_err(derr)?;
                 }
+                TREE.with(|t| *t.borrow_mut() = tree.clone());
                 let taps = tap_slots(c, &mut st, layers.len(), layer_base, hidden)?;
                 let tl = taps.as_ref().map_or(&[][..], |t| &t.0[..]);
                 dash_upload(&plan, layers, pos0, 0, b)?;
@@ -9887,12 +10689,37 @@ pub(super) fn batch(
                 }
                 return Ok(());
             }
+            if short && piece < b {
+                let mut kept: Vec<f32> = Vec::new();
+                for at in (0..b).step_by(piece) {
+                    let n = piece.min(b - at);
+                    dash_upload(&plan, layers, pos0, at, n)?;
+                    let e0 = vres_rows(layers).map(|r| &r[at * hidden..(at + n) * hidden]);
+                    unsafe { big(c, &mut st, &plan, kv_id, layer_base, &positions[at..at + n], &mut h[at * hidden..(at + n) * hidden], defer, &sealed, e0)? };
+                    if let Some(t) = super::taps_got() {
+                        // [layer][row][hidden], the chunks' rows side by side
+                        kept.resize(t.len() / n * b, 0.0);
+                        for (all, part) in kept.chunks_exact_mut(b * hidden).zip(t.chunks_exact(n * hidden)) {
+                            all[at * hidden..][..n * hidden].copy_from_slice(part);
+                        }
+                    }
+                }
+                if !kept.is_empty() {
+                    super::taps_put(kept);
+                }
+                return Ok(());
+            }
             dash_upload(&plan, layers, pos0, 0, b)?;
             let e0 = vres_rows(layers).map(|r| &r[..b * hidden]);
             unsafe { big(c, &mut st, &plan, kv_id, layer_base, positions, h, defer, &sealed, e0) }
         }
     };
-    match run() {
+    let res = run();
+    if kt {
+        super::kt_stop();
+        KT_TOKEN.with(|k| k.set(false));
+    }
+    match res {
         Ok(()) => {
             if let Some(lr) = layers_run {
                 *lr = layers.len();
@@ -10199,6 +11026,17 @@ unsafe fn dsa_rows(c: &Ctx, plan: &HPlan, pl: &HLayer, ds: &DsaL, ml: &MlaL, st:
     Ok(())
 }
 
+/// The prompt path (`big`) can take `b` rows up to row `upto` beside what a tight card holds: its buffers, by what Muse
+/// Glimmer's take (627 MB for 1024 rows of a prompt of 10 000), in the free memory and those it has.
+fn big_fits(st: &State, plan: &HPlan, b: usize, upto: usize) -> bool {
+    if plan.turns.as_ref().is_some_and(|t| t.part.is_some() && t.tails.len() < t.pairs.len()) || plan.layers.iter().any(small_only) {
+        return false;
+    }
+    let inter = plan.layers.iter().map(|l| l.inter).max().unwrap_or(0);
+    let need = b * (inter * 10 + plan.hidden * 24) + att_rows() * plan.nh * upto.max(st.kv_hint) * 6 + wd_cap_of(b);
+    super::card_free() + st.prompt_scratch() >= need + (160 << 20)
+}
+
 unsafe fn big(
     c: &Ctx,
     st: &mut State,
@@ -10255,7 +11093,8 @@ unsafe fn big(
         .max()
         .unwrap_or(0);
     // a large weight expands a band of rows at a time
-    let wd = st.scr(c, "hb_wd", (wmax * 2).min(wd_cap().max(1 << 20)))?;
+    let band = wd_cap_of(b).max(1 << 20);
+    let wd = st.scr(c, "hb_wd", (wmax * 2).min(band))?;
     // a DFlash drafter's taps: the chunk's rows after each asked layer
     let want = super::taps_wanted();
     let tapping = !want.is_empty() && layer_base == 0 && want.iter().all(|&l| l < plan.layers.len());
@@ -10275,7 +11114,7 @@ unsafe fn big(
     bst(c, 7, tm)?;
     // y [b][ldy] (+)= alpha W x: the weight expanded to f16, a GEMM a band
     // of rows (the whole matrix when it fits the band)
-    let wd_rows = (wd_cap().max(1 << 20) / 2).max(1);
+    let wd_rows = (band / 2).max(1);
     let mul = |m: &DevMat, x: u64, y: u64, ldy: usize, alpha: f32, beta: f32| -> Res<()> {
         let (rows_i, cols_i) = (m.rows as i32, m.cols as i32);
         if !matches!(m.kind, 1 | 2 | 3 | 5 | 6 | 9 | 10 | 15) {
@@ -10995,7 +11834,18 @@ unsafe fn big(
         };
         if dense_pair {
             unsafe { prism_rows(c, plan, bxn, bxn, hidden, hidden, b)? };
+            let turn = pl.turn.zip(plan.turns.as_deref());
+            if let Some((k, s)) = turn {
+                s.take(c, k)?;
+            }
             mul(&pl.gu, bxn, bgu, 2 * inter, 1.0, 0.0)?;
+            if let Some((k, s)) = turn {
+                if s.part.is_some() {
+                    // gate and up lie by eights: the last channels' rows follow the first ones'
+                    mul(s.take_tail(c, k)?, bxn, bgu + (pl.gu.rows * 4) as u64, 2 * inter, 1.0, 0.0)?;
+                }
+                s.give(c, k)?;
+            }
             let tot = (b * inter) as u64;
             let (in_i, bb_i) = (inter as i32, b as i32);
             unsafe {
@@ -11437,7 +12287,162 @@ mod tests {
         b
     }
 
-    /// The tile matvec's speed by codec (q1, q4tp), shape, window rows and
+    /// A repacked q2tp matrix of random codes (`aff`: the affine form).
+    fn q2_mat(c: &Ctx, fx: &HFuncs, rows: usize, cols: usize, aff: bool, seed: &mut u64) -> DevMat {
+        use cortiq_core::quant::{f32_to_f16, q2tp_sections};
+        let (po, co, stride) = q2tp_sections(rows, cols);
+        let mut b: Vec<u8> = (0..co + rows * stride).map(|_| lcg(seed) as u8).collect();
+        for r in 0..rows {
+            b[po + r * 4..po + r * 4 + 2].copy_from_slice(&f32_to_f16(-9.0 + (r % 5) as f32 * 0.1).to_le_bytes());
+            b[po + r * 4 + 2..po + r * 4 + 4].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
+        }
+        let (w, a0, a1) = repack2_on_card(c, fx, &[&b], rows, rows, cols).unwrap();
+        DevMat { kind: if aff { 9 } else { 1 }, rows, cols, held: (w.bytes + a0.bytes + a1.bytes) as u64, w: Arc::new(w), aux0: Some(a0), aux1: Some(a1) }
+    }
+
+    /// The attention of a window's rows together against `hy_scores` and `hy_values`: a chain, a tree of drafts and a
+    /// sliding window, and a row's output the same bits alone as in the window.
+    #[test]
+    fn card_attention_of_a_window_matches_the_row_by_row_one() {
+        use cortiq_core::quant::f32_to_f16;
+        let Some(c) = super::super::ctx() else { return };
+        c.current().unwrap();
+        for (hpk, hd, nkv) in [(4usize, 64usize, 2usize), (13, 128, 4)] {
+            let fx = load_funcs(c, hpk, hd).unwrap();
+            let Some([fs, fv]) = fx.ints.as_ref().and_then(|t| t.attn) else { return };
+            let (nh, scale, mut seed) = (hpk * nkv, 1.0 / (hd as f32).sqrt(), 5u64);
+            let mut val = |size: f32| ((lcg(&mut seed) % 20001) as f32 / 10000.0 - 1.0) * size;
+            for (n0, win, tree) in [(5usize, 0usize, false), (700, 0, false), (700, 0, true), (1111, 300, false)] {
+                let (cap, rb, ncap) = (n0 + NMAX, 64usize, 4096usize);
+                let nbcap = ncap / rb;
+                let half = |v: Vec<f32>| -> Vec<u8> { v.into_iter().flat_map(|x| f32_to_f16(x).to_le_bytes()).collect() };
+                let k = Buf::from_slice(&half((0..cap * nkv * hd).map(|_| val(3.0)).collect())).unwrap();
+                let v = Buf::from_slice(&half((0..cap * nkv * hd).map(|_| val(2.0)).collect())).unwrap();
+                // [nkv][NMAX][hpk][hd]
+                let q: Vec<f32> = (0..nh * NMAX * hd).map(|_| val(3.0)).collect();
+                let f = |b: usize| Buf::new(b * 4).unwrap();
+                let (s, mx, p, e) = (f(NMAX * nh * ncap), f(NMAX * nh * nbcap), f(NMAX * nbcap * nh * hd), f(NMAX * nbcap * nh));
+                let (p0, p1) = (f(NMAX * nh * hd), f(NMAX * nh * hd));
+                let mut run = |mm: bool, first: usize, n: usize| -> Vec<f32> {
+                    let mut ci = vec![(n0 + first) as i32, 0, rb as i32, ncap as i32, nbcap as i32, 0, if tree { 8 } else { 0 }, win as i32];
+                    // every row a child of the row two before it
+                    ci.extend((0..16).map(|r: i32| (0..=r).filter(|i| (r - i) % 2 == 0).fold(0, |a, i| a | 1 << i)));
+                    ci.extend((0..16).map(|r: i32| r / 2));
+                    let cib = Buf::from_slice(&ci).unwrap();
+                    let qg: Vec<f32> = (0..nkv).flat_map(|g| q[(g * NMAX + first) * hpk * hd..(g * NMAX + first + n) * hpk * hd].iter().copied()).collect();
+                    let qg = Buf::from_slice(&qg).unwrap();
+                    let (nkv_i, n_i, rb_i, nc_i, nb_i, n0_i, z, nul) = (nkv as i32, n as i32, rb as i32, ncap as i32, nbcap as i32, (n0 + first) as i32, 0i32, 0u64);
+                    let (nh_i, ps) = (nh as i32, (nh * hd) as i32);
+                    let nblk = (n0 + first + n).div_ceil(rb) as u32;
+                    unsafe {
+                        if mm {
+                            let grid = ((n * hpk).div_ceil(32) as u32, nblk, nkv as u32);
+                            c.launch_3d(fs, grid, 256, 0, kargs!(qg.ptr, k.ptr, s.ptr, mx.ptr, nkv_i, scale, n_i, cib.ptr)).unwrap();
+                            c.launch_3d(fv, grid, 256, 0, kargs!(s.ptr, mx.ptr, v.ptr, p.ptr, e.ptr, nkv_i, n_i, cib.ptr)).unwrap();
+                        } else {
+                            let grid = (nblk, nkv as u32, n as u32);
+                            c.launch_3d(fx.scores, grid, 256, 0, kargs!(qg.ptr, k.ptr, s.ptr, mx.ptr, n0_i, z, nkv_i, scale, rb_i, nc_i, nb_i, n_i, cib.ptr, nul, z, z)).unwrap();
+                            c.launch_3d(fx.values, grid, 256, 0, kargs!(s.ptr, mx.ptr, v.ptr, p.ptr, e.ptr, n0_i, z, nkv_i, rb_i, nc_i, nb_i, n_i, cib.ptr, nul, nul, z, z)).unwrap();
+                        }
+                        c.launch(fx.finish, (nh as u32, n as u32), 256, 0, kargs!(p.ptr, e.ptr, nul, p0.ptr, p1.ptr, nul, ps, n0_i, rb_i, nh_i, nb_i, cib.ptr, nul)).unwrap();
+                    }
+                    c.sync().unwrap();
+                    let bf = |b: &Buf| down::<u16>(c, b, n * nh * hd).into_iter().map(|x| f32::from_bits((x as u32) << 16)).collect::<Vec<_>>();
+                    bf(&p0).into_iter().zip(bf(&p1)).map(|(a, b)| a + b).collect()
+                };
+                let (want, got) = (run(false, 0, NMAX), run(true, 0, NMAX));
+                for r in 0..NMAX {
+                    let at = r * nh * hd..(r + 1) * nh * hd;
+                    let err: f64 = got[at.clone()].iter().zip(&want[at.clone()]).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                    let all: f64 = want[at].iter().map(|b| (*b as f64).powi(2)).sum();
+                    let e = (err / all).sqrt();
+                    assert!(e < 5e-6, "{nh}x{hd} after {n0}, window {win}, tree {tree}, row {r}: {e:.2e} off");
+                }
+                if !tree {
+                    for (j, n) in [(0usize, 1usize), (7, 1), (15, 1), (3, 8)] {
+                        assert!(run(true, j, n) == got[j * nh * hd..(j + n) * nh * hd], "{nh}x{hd} after {n0}, window {win}: rows {j}..{} change", j + n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The integer tiles against the bf16 ones (`card_*_match_the_host` hold those to the host) by codec, and a row's
+    /// output the same bits in a window of any size.
+    #[test]
+    fn card_int_tiles_match_the_bf16_tiles() {
+        use cortiq_core::quant::f32_to_f16;
+        let Some(c) = super::super::ctx() else { return };
+        c.current().unwrap();
+        let fx = load_funcs(c, 4, 64).unwrap();
+        if fx.ints.is_none() {
+            return;
+        }
+        let mut seed = 77u64;
+        for (rows, cols) in [(40usize, 512usize), (256, 6656), (2304, 4096)] {
+            let q4b = payload(rows, cols, &mut seed);
+            let (w4, a0, a1) = repack_on_card(c, &fx, &[&q4b], rows, rows, cols).unwrap();
+            let q4 = DevMat { kind: 6, rows, cols, held: 0, w: Arc::new(w4), aux0: Some(a0), aux1: Some(a1) };
+            let mut i8m = |kind: u8, fields: usize| {
+                let r = if kind == 15 { rows / 2 } else { rows };
+                let body: Vec<u8> = (0..r * cols).map(|_| lcg(&mut seed) as u8).collect();
+                let rs: Vec<u8> = (0..r).flat_map(|i| f32_to_f16(0.001 + 0.0001 * (i % 7) as f32).to_le_bytes()).collect();
+                let cf = |o: usize| -> Vec<u8> { (0..cols).flat_map(|k| f32_to_f16(0.5 + 0.03 * ((k + o) % 11) as f32).to_le_bytes()).collect() };
+                let (ca, cb) = (cf(1), cf(4));
+                let fa = (fields > 0).then_some(&ca[..]);
+                let one = [(&body[..], &rs[..], fa)];
+                let two = [(&body[..], &rs[..], fa), (&body[..], &rs[..], Some(&cb[..]))];
+                let t = repack8_on_card(c, &fx, if kind == 15 { &two } else { &one }, rows, cols).unwrap();
+                DevMat { kind, rows, cols, held: 0, aux0: t.2, aux1: Some(t.1), w: Arc::new(t.0) }
+            };
+            let (r8, f8) = (i8m(5, 0), i8m(5, 1));
+            let mut all = vec![("q4tp", q4), ("q8_row", r8), ("q8_2f", f8)];
+            if rows % 16 == 0 {
+                all.push(("q8_2f pair", i8m(15, 2)));
+            }
+            all.push(("q2tp", q2_mat(c, &fx, rows, cols, false, &mut seed)));
+            all.push(("q2tp affine", q2_mat(c, &fx, rows, cols, true, &mut seed)));
+            // rows of very different size, one value far above its group's others, a row of zeros
+            let mut x: Vec<f32> = (0..NMAX * cols).map(|i| ((lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0) * 10f32.powi((i / cols) as i32 % 7 - 3)).collect();
+            x[3 * cols + 5] *= 300.0;
+            x[2 * cols..3 * cols].fill(0.0);
+            let xb = Buf::from_slice(&x).unwrap();
+            let pl = |_: ()| Buf::new(NMAX * cols * 2 + 64).unwrap();
+            let (p0, p1, p2) = (pl(()), pl(()), pl(()));
+            unsafe { split(c, &fx, &Planes { p0: p0.ptr, p1: p1.ptr, p2: p2.ptr, stride: cols }, xb.ptr, cols, cols, NMAX).unwrap() };
+            let y = Buf::new(NMAX * rows * 4 + 64).unwrap();
+            for (name, m) in &all {
+                let set = mmaset(&[(m, y.ptr, 0, rows, rows)]).unwrap();
+                let at = |j: usize| Planes { p0: p0.ptr + (j * cols * 2) as u64, p1: p1.ptr + (j * cols * 2) as u64, p2: p2.ptr, stride: cols };
+                unsafe { set.run_at(c, &fx, &at(0), cols, NMAX, 0).unwrap() };
+                c.sync().unwrap();
+                let want = down::<f32>(c, &y, NMAX * rows);
+                let mut first: Option<Vec<f32>> = None;
+                for ks in [1usize, 2, 4] {
+                    let run = |j: usize, n: usize| {
+                        unsafe { set.run_int(c, &fx, &at(j), cols, n, false, ks).unwrap() };
+                        c.sync().unwrap();
+                        down::<f32>(c, &y, n * rows)
+                    };
+                    let got = run(0, NMAX);
+                    let same = first.get_or_insert_with(|| got.clone());
+                    assert!(*same == got, "{name} {rows}x{cols}: {ks} tiles a block change the sums");
+                    for j in 0..NMAX {
+                        let (a, b) = (&got[j * rows..(j + 1) * rows], &want[j * rows..(j + 1) * rows]);
+                        let err: f64 = a.iter().zip(b).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                        let all: f64 = b.iter().map(|b| (*b as f64).powi(2)).sum();
+                        let e = (err / all.max(1e-30)).sqrt();
+                        assert!(e < 2e-4, "{name} {rows}x{cols}, {ks} tiles a block, row {j}: {e:.2e} off the bf16 tiles");
+                    }
+                    for (j, n) in [(0usize, 1usize), (3, 1), (5, 3), (4, 6), (1, 11)] {
+                        assert!(run(j, n) == got[j * rows..(j + n) * rows], "{name} {rows}x{cols}, {ks} tiles a block: rows {j}..{} change in a window of {n}", j + n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tile matvec's speed by codec (q1, q4tp, q2tp), shape, window rows and
     /// launch shape: the numbers behind `MmaSet`'s KS / TB choices
     /// (`bench_tile_matvec -- --ignored --nocapture`).
     #[test]
@@ -11456,7 +12461,7 @@ mod tests {
             .unwrap_or_else(|| vec![(34816, 5120), (5120, 17408), (10240, 5120), (4096, 2048), (2048, 2048)]);
         let codecs = std::env::var("CMF_BENCH_CODECS").ok();
         let ns: Vec<usize> = std::env::var("CMF_BENCH_N").ok().map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect()).unwrap_or_else(|| vec![1, 4, 8]);
-        assert!(!ns.is_empty() && ns.iter().all(|n| (1..=8).contains(n)), "CMF_BENCH_N must be in 1..=8");
+        assert!(!ns.is_empty() && ns.iter().all(|n| (1..=NMAX).contains(n)), "CMF_BENCH_N must be in 1..=16");
         assert!(!shapes.is_empty(), "no CMF_BENCH_SHAPES");
         for (rows, cols) in shapes {
             assert!(rows > 0 && rows % 16 == 0 && cols > 0 && cols % 32 == 0, "expected complete 16x32 tiles");
@@ -11472,13 +12477,14 @@ mod tests {
             let q4b = payload(rows, cols, &mut seed);
             let (w4, a0, a1) = repack_on_card(c, &fx, &[&q4b], rows, rows, cols).unwrap();
             let m4 = DevMat { kind: 6, rows, cols, held: (w4.bytes + a0.bytes + a1.bytes) as u64, w: Arc::new(w4.view(0, w4.bytes)), aux0: Some(a0.view(0, a0.bytes)), aux1: Some(a1.view(0, a1.bytes)) };
-            let x: Vec<f32> = (0..8 * cols).map(|_| ((lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0) * 5.0).collect();
+            let m2 = q2_mat(c, &fx, rows, cols, false, &mut seed);
+            let x: Vec<f32> = (0..NMAX * cols).map(|_| ((lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0) * 5.0).collect();
             let xb = Buf::from_slice(&x).unwrap();
-            let pl = |_: ()| Buf::new(8 * cols * 2 + 64).unwrap();
+            let pl = |_: ()| Buf::new(NMAX * cols * 2 + 64).unwrap();
             let (p0, p1, p2) = (pl(()), pl(()), pl(()));
             let planes = Planes { p0: p0.ptr, p1: p1.ptr, p2: p2.ptr, stride: cols };
-            let y = Buf::new(8 * rows * 4 + 64).unwrap();
-            unsafe { split(c, &fx, &planes, xb.ptr, cols, cols, 8).unwrap() };
+            let y = Buf::new(NMAX * rows * 4 + 64).unwrap();
+            unsafe { split(c, &fx, &planes, xb.ptr, cols, cols, NMAX).unwrap() };
             // int8 tiles with a column field (q8_2f), without (q8_row), and a
             // q8_2f gate/up pair (two fields)
             let i8b = |field: bool, seed: &mut u64| {
@@ -11498,11 +12504,25 @@ mod tests {
                 repack8_on_card(c, &fx, &[(&gb, &gr, gc.as_deref()), (&gb, &gr, gc.as_deref())], rows, cols).unwrap(),
                 15,
             );
-            for (name, m) in [("q1", &m1), ("q4tp", &m4), ("q8_2f", &m8f), ("q8_row", &m8r), ("q8_2f-pair", &m8d)] {
+            for (name, m) in [("q1", &m1), ("q4tp", &m4), ("q2tp", &m2), ("q8_2f", &m8f), ("q8_row", &m8r), ("q8_2f-pair", &m8d)] {
                 if codecs.as_deref().is_some_and(|c| !c.split(',').any(|c| c == name)) {
                     continue;
                 }
                 for &n in &ns {
+                    for ks in [1usize, 2, 4] {
+                        let set = mmaset(&[(m, y.ptr, 0, rows, rows)]).unwrap();
+                        if !set.takes_int(&fx, n) {
+                            continue;
+                        }
+                        let go = || unsafe { set.run_int(c, &fx, &planes, cols, n, false, ks).unwrap() };
+                        go();
+                        c.sync().unwrap();
+                        let t = std::time::Instant::now();
+                        (0..40).for_each(|_| go());
+                        c.sync().unwrap();
+                        let us = t.elapsed().as_secs_f64() * 1e6 / 40.0;
+                        println!("BENCH {name} {rows}x{cols} n {n} ks {ks} int: {us:.1} us, {:.0} GB/s", m.held as f64 / us / 1e3);
+                    }
                     for (ks16, tb1) in [(false, true), (true, true), (false, false), (true, false)] {
                         let mut set = mmaset(&[(m, y.ptr, 0, rows, rows)]).unwrap();
                         set.ks16 = ks16;
@@ -11586,6 +12606,89 @@ mod tests {
         assert!(worst < 1e-4, "far sums off the host's by {worst}");
     }
 
+    /// The processor's part of a pair: the plain product of the dequantized rows, and the same bits for a row alone as
+    /// for one of a window.
+    #[test]
+    fn host_pair_rows_match_the_plain_products() {
+        let (rows, cols, from) = (320usize, 256usize, 64usize);
+        if !crate::qtensor::q4tp_host_pair_ready(cols) {
+            return;
+        }
+        let pool = crate::pool::Pool::new(4);
+        let mut seed = 31u64;
+        let (g, u) = (payload(rows, cols, &mut seed), payload(rows, cols, &mut seed));
+        let plain = |b: &[u8]| {
+            let mut w = vec![0f32; rows * cols];
+            cortiq_core::quant::dequant_q4tp(b, rows, cols, &mut w);
+            w
+        };
+        let (gd, ud) = (plain(&g), plain(&u));
+        let xs: Vec<Vec<f32>> = (0..16).map(|_| (0..cols).map(|_| (lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+        let xs: Vec<&[f32]> = xs.iter().map(|x| &x[..]).collect();
+        let (off, mut scratch) = (rows - from, Vec::new());
+        let mut all = vec![0f32; 16 * off];
+        assert!(crate::qtensor::q4tp_host_pair(&g, &u, (rows, cols), from, &xs, &mut all, &mut scratch, &pool));
+        for (i, x) in xs.iter().enumerate() {
+            let mut one = vec![0f32; off];
+            assert!(crate::qtensor::q4tp_host_pair(&g, &u, (rows, cols), from, &[x], &mut one, &mut scratch, &pool));
+            assert_eq!(one, all[i * off..(i + 1) * off], "row {i} alone");
+            for r in 0..off {
+                // a product and what its rounding is measured by, the sum of its terms' sizes
+                let dot = |w: &[f32]| {
+                    let t = |c: usize| w[(from + r) * cols + c] as f64 * x[c] as f64;
+                    ((0..cols).map(t).sum::<f64>(), (0..cols).map(|c| t(c).abs()).sum::<f64>())
+                };
+                let ((a, da), (b, db)) = (dot(&gd), dot(&ud));
+                let want = a / (1.0 + (-a).exp()) * b;
+                let e = (one[r] as f64 - want).abs() / (1.1 * da * b.abs() + (a.abs() + 0.3) * db);
+                assert!(e < 2e-5, "row {i} channel {r}: {} against {want} ({e:e})", one[r]);
+            }
+        }
+    }
+
+    /// The speed of the processor's part: `--ignored --nocapture`, no card needed.
+    #[test]
+    #[ignore]
+    fn bench_host_pair_rows() {
+        let (rows, cols, mats) = (19968usize, 6656usize, 6usize);
+        let from = rows - 5632;
+        let mut seed = 3u64;
+        let one = payload(rows, cols, &mut seed);
+        let all: Vec<Vec<u8>> = (0..mats).map(|_| one.clone()).collect();
+        let pool = crate::pool::Pool::with_spin(std::env::var("CMF_HYB_HOST_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(16), 400_000);
+        let mut scratch = Vec::new();
+        for n in [1usize, 4, 8, 16] {
+            let xs: Vec<Vec<f32>> = (0..n).map(|_| (0..cols).map(|_| (lcg(&mut seed) % 2001) as f32 / 1000.0 - 1.0).collect()).collect();
+            let xs: Vec<&[f32]> = xs.iter().map(|x| &x[..]).collect();
+            let mut out = vec![0f32; n * (rows - from)];
+            let mut best = f64::MAX;
+            for _ in 0..6 {
+                let t = std::time::Instant::now();
+                for m in all.chunks_exact(2) {
+                    assert!(crate::qtensor::q4tp_host_pair(&m[0], &m[1], (rows, cols), from, &xs, &mut out, &mut scratch, &pool));
+                }
+                best = best.min(t.elapsed().as_secs_f64() / (mats / 2) as f64);
+            }
+            let bytes = 2.0 * one.len() as f64 * (rows - from) as f64 / rows as f64;
+            println!("BENCH host part {}x{cols} n {n}: {:.2} ms a pair, {:.1} GB/s", rows - from, best * 1e3, bytes / best / 1e9);
+        }
+    }
+
+    /// The host's rung codes (a byte a row, 16 a tile's group) as the card keeps them: under `cc5` five bits a row, rows
+    /// r and r + 8 a field of ten bits.
+    fn card_codes(codes: Vec<u8>) -> Vec<u8> {
+        if !cc5() {
+            return codes;
+        }
+        codes
+            .chunks_exact(16)
+            .flat_map(|g| {
+                let v = (0..8).fold(0u128, |v, r| v | ((g[r] as u128 | (g[r + 8] as u128) << 5) << (10 * r)));
+                v.to_le_bytes()[..10].to_vec()
+            })
+            .collect()
+    }
+
     /// The card's repack (one matrix and a gate/up pair) is the host's,
     /// word for word: the layout the tensor-core kernels read.
     #[test]
@@ -11597,6 +12700,7 @@ mod tests {
         for (rows, cols) in [(48usize, 96usize), (40, 64)] {
             let a = payload(rows, cols, &mut seed);
             let (hn, hc, hl) = repack_q4tp(&a, rows, cols).unwrap();
+            let hc = card_codes(hc);
             let (dn, dc, dl) = repack_on_card(c, &fx, &[&a], rows, rows, cols).unwrap();
             assert_eq!(down::<u32>(c, &dn, hn.len()), hn, "nibbles {rows}x{cols}");
             assert_eq!(down::<u8>(c, &dc, hc.len()), hc, "codes {rows}x{cols}");
@@ -11607,10 +12711,20 @@ mod tests {
         let u = payload(inter, cols, &mut seed);
         let map = |r: usize| (((r & 15) >= 8) as usize, (r >> 4) * 8 + (r & 7));
         let (hn, hc, hl) = repack_rows(&[(&g, inter), (&u, inter)], 2 * inter, cols, &map).unwrap();
+        let hc = card_codes(hc);
         let (dn, dc, dl) = repack_on_card(c, &fx, &[&g, &u], inter, 2 * inter, cols).unwrap();
         assert_eq!(down::<u32>(c, &dn, hn.len()), hn, "pair nibbles");
         assert_eq!(down::<u8>(c, &dc, hc.len()), hc, "pair codes");
         assert_eq!(down::<f32>(c, &dl, hl.len()), hl, "pair params");
+        // the pair in two parts (`pair_lead`, `pair_tail`): the whole one's tiles
+        let (gpr, on) = (cols / 32, 8usize);
+        for (from, n) in [(0usize, on), (on, inter - on)] {
+            let (pn, pc, pl) = repack_from_on_card(c, &fx, &[&g, &u], inter, from, 2 * n, cols).unwrap();
+            let (t0, t1) = (from / 8 * gpr, (from + n) / 8 * gpr);
+            assert_eq!(down::<u32>(c, &pn, (t1 - t0) * 64), hn[t0 * 64..t1 * 64], "nibbles of the part from {from}");
+            assert_eq!(down::<u8>(c, &pc, (t1 - t0) * cc_bytes()), hc[t0 * cc_bytes()..t1 * cc_bytes()], "codes of the part from {from}");
+            assert_eq!(down::<f32>(c, &pl, 4 * n), hl[4 * from..4 * (from + n)], "params of the part from {from}");
+        }
     }
 
     /// q1 matrices as q1 tiles: expanded back they are `dequant_q1`'s
@@ -12171,6 +13285,10 @@ mod tests {
     /// rows of x, and a gate/up pair's act(gate) * up.
     #[test]
     fn host_q2_repack_matches_card_repack() {
+        if cc5() {
+            // the host's repack writes a byte a code and declines
+            return;
+        }
         let Some(c) = super::super::ctx() else { return };
         c.current().unwrap();
         let fx = load_funcs(c, 1, 128).unwrap();

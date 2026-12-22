@@ -2863,6 +2863,40 @@ pub fn plan_extra_reserve(model: u64, bytes: u64) {
     }
 }
 
+static DRAFT_ROOM: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Card room a plain stack's CUDA plan leaves for its block drafter (`dflash::Drafter::reserve_beside`), whose weights
+/// go on the card after the stack's; 0 once they are there.
+pub fn draft_room_set(model: u64, bytes: u64) {
+    let mut g = DRAFT_ROOM.lock().unwrap();
+    g.retain(|e| e.0 != model);
+    if bytes > 0 {
+        g.push((model, bytes));
+    }
+}
+
+pub fn draft_room(model: u64) -> u64 {
+    DRAFT_ROOM.lock().unwrap().iter().find(|e| e.0 == model).map_or(0, |e| e.1)
+}
+
+static TIGHT_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A model and its drafter fill the card but for the rows (12 GB under Muse Glimmer's q2tp): a prompt chunk whose buffers
+/// do not fit beside them goes in pieces of `TIGHT_CHUNK` rows, and a weight expands in narrow bands.
+pub fn note_tight_card() {
+    TIGHT_CARD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn tight_card() -> bool {
+    TIGHT_CARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub const TIGHT_CHUNK: usize = 128;
+
+/// A prompt of so many rows is worth placing the weights again on such a card (2 to 3 s): read beside the head and the
+/// drafter it goes at 230 rows a second, in their place at 370 (RTX 3060, Muse Glimmer's q2tp).
+pub const TIGHT_REPLACE_ROWS: usize = 2048;
+
 pub(crate) fn plan_extra(model: u64) -> u64 {
     PLAN_EXTRA.lock().unwrap().iter().find(|e| e.0 == model).map_or(0, |e| e.1)
 }
@@ -4232,6 +4266,36 @@ pub fn graph_kv_set_stored(kv_id: u64, layer: usize, stored: usize) -> bool {
         return true;
     }
     false
+}
+
+/// CUDA: the most rows, `n` at most, the mirrors that own a sequence's rows can go back to (`gpu_cuda::kv_rewindable`).
+/// 0 on any other backend.
+pub fn graph_kv_rewindable(kv_id: u64, layers: usize, n: usize) -> usize {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::kv_rewindable(kv_id, layers, n);
+    }
+    let _ = (kv_id, layers, n);
+    0
+}
+
+/// They go back (`gpu_cuda::kv_rewind`).
+pub fn graph_kv_rewind(kv_id: u64, layers: usize, n: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::kv_rewind(kv_id, layers, n);
+    }
+    let _ = (kv_id, layers, n);
+    false
+}
+
+/// Where the sequence's prompt ended, for the turn after it (`gpu_cuda::kv_mark`; 0: a prompt is about to be read).
+pub fn graph_kv_mark(kv_id: u64, layers: usize, pos: usize) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        crate::gpu_cuda::kv_mark(kv_id, layers, pos);
+    }
+    let _ = (kv_id, layers, pos);
 }
 
 /// Rows the wgpu token graph's exact-attention mirror holds for one layer

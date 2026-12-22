@@ -270,6 +270,10 @@ impl O1Flags {
     /// Apply the flags; a natively bounded file refuses any `--o1`
     /// (the anchor is the file's operator, not a runtime knob).
     fn apply(&self, pipeline: &mut Pipeline) -> anyhow::Result<()> {
+        // `turbo` came with the load (`cortiq_main` hands it over as CMF_O1).
+        if self.spec.as_deref().is_some_and(|s| cortiq_engine::nystrom::turbo_spec(s).is_some()) {
+            return Ok(());
+        }
         if let Some(spec) = self.spec.as_deref() {
             let rect = self.rect()?;
             pipeline
@@ -458,8 +462,9 @@ enum Commands {
         #[arg(long)]
         compat_port: Option<u16>,
         /// O(1) Nyström attention: replace KV-cache attention on the
-        /// given layers (all | deepN | i,j,k | off). Overrides CMF_O1
-        /// and the file's converter hint.
+        /// given layers (all | deepN | i,j,k | off), or only for a long
+        /// prompt (turbo | turbo:ROWS, 8192 rows by default; CUDA, Vulkan
+        /// and Metal). Overrides CMF_O1 and the file's converter hint.
         #[arg(long)]
         o1: Option<String>,
         /// Landmark budget for --o1 (validated default 32)
@@ -2223,8 +2228,9 @@ enum Commands {
         #[arg(long)]
         state: Option<String>,
         /// O(1) Nyström attention: replace KV-cache attention on the
-        /// given layers (all | deepN | i,j,k | off). Overrides CMF_O1
-        /// and the file's converter hint.
+        /// given layers (all | deepN | i,j,k | off), or only for a long
+        /// prompt (turbo | turbo:ROWS, 8192 rows by default; CUDA, Vulkan
+        /// and Metal). Overrides CMF_O1 and the file's converter hint.
         #[arg(long)]
         o1: Option<String>,
         /// Landmark budget for --o1 (validated default 32)
@@ -2483,8 +2489,9 @@ enum Commands {
         #[arg(long)]
         ignore_eos: bool,
         /// O(1) Nyström attention: replace KV-cache attention on the
-        /// given layers (all | deepN | i,j,k | off). Overrides CMF_O1
-        /// and the file's converter hint.
+        /// given layers (all | deepN | i,j,k | off), or only for a long
+        /// prompt (turbo | turbo:ROWS, 8192 rows by default; CUDA, Vulkan
+        /// and Metal). Overrides CMF_O1 and the file's converter hint.
         #[arg(long)]
         o1: Option<String>,
         /// Landmark budget for --o1 (validated default 32)
@@ -4990,6 +4997,17 @@ async fn cortiq_main() -> anyhow::Result<()> {
         }
         if let Some(n) = cli.full_window {
             std::env::set_var("CMF_DORY_FULL_WINDOW", n.to_string());
+        }
+        // `--o1 turbo` is read when the model loads: the context's length and the far field's rows depend on it.
+        if let Commands::Run { o1: Some(o1), o1_m, o1_window, o1_sink, .. } | Commands::Serve { o1: Some(o1), o1_m, o1_window, o1_sink, .. } | Commands::Bench { o1: Some(o1), o1_m, o1_window, o1_sink, .. } = &cli.command
+            && cortiq_engine::nystrom::turbo_spec(o1).is_some()
+        {
+            std::env::set_var("CMF_O1", o1);
+            for (name, v) in [("CMF_O1_M", o1_m), ("CMF_O1_WINDOW", o1_window), ("CMF_O1_SINK", o1_sink)] {
+                if let Some(v) = v {
+                    std::env::set_var(name, v.to_string());
+                }
+            }
         }
     }
     let default_level = match &cli.command {

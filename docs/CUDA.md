@@ -1011,6 +1011,69 @@ CMF_GPU=cuda cortiq serve muse-glimmer-1.5-30b-q2tp.cmf --port 8080
 - On an NVIDIA L4 the encoder takes 0.06 s for a picture of 187 tokens, 0.31 s for 726 and 2.3 s for 4 028 when it stays on
   the card; through the slots 0.42, 0.46 and 2.5 s.
 
+### Muse Glimmer on a 12 GB card
+
+The q2tp file (12.4 GB) with its drafter (1.8 GB) and the q4tp file (15.8 GB) run on an RTX 3060 with 12 GB: the gate and up
+matrices that do not fit take turns in two slots on the card, copied from page-locked memory while the layer before them
+is computed. The drafter stays on the card. Nothing has to be switched on.
+
+Greedy answers of 200 tokens, tok/s, drafts included; the same text in each row of a file whatever the switches.
+
+| tok/s, RTX 3060 12 GB | q2tp | `CMF_HYB_INT=1` | and `CMF_SPEC_TREE=8` | q4tp | `CMF_HYB_INT=1` | and `CMF_SPEC_TREE=8` |
+|---|---:|---:|---:|---:|---:|---:|
+| code | 37.8 | 55.6 | **56.0** | 15.3 | **20.0** | 20.0 |
+| prose | 27.7 | 38.9 | **40.2** | 10.6 | 13.4 | **15.0** |
+| JSON | 51.8 | 77.3 | **78.5** | 23.1 | **32.3** | 29.2 |
+| an explanation | 33.4 | 47.9 | **49.3** | 12.2 | 15.4 | **17.9** |
+
+Longer answers (Python: three tasks of 2 048 tokens pooled; an LRU cache; a story of 1 024 tokens, the median of three), and
+the same files on an RTX PRO 4000 Blackwell with 24 GB, where everything stays on the card:
+
+| tok/s, long answers | Python | LRU cache | story |
+|---|---:|---:|---:|
+| RTX 3060, q2tp | 40.1 | 50.0 | 26.3 |
+| RTX 3060, q2tp, `CMF_HYB_INT=1` | **65.8** | **84.6** | 37.8 |
+| RTX 3060, q2tp, and `CMF_SPEC_TREE=8` | 65.2 | 80.1 | **41.7** |
+| RTX PRO 4000, q2tp | 86.6 | 107.1 | 53.5 |
+| RTX PRO 4000, q2tp, `CMF_HYB_INT=1` | 103.5 | **128.5** | 59.2 |
+| RTX PRO 4000, q2tp, and `CMF_SPEC_TREE=8` | **104.0** | 127.3 | **66.7** |
+| RTX PRO 4000, q4tp | 79.9 | 103.2 | 43.3 |
+| RTX PRO 4000, q4tp, both switches | **90.7** | **113.4** | **50.7** |
+
+A chain of drafts does not change the text: 1 200 tokens of q2tp with `CMF_HYB_INT=1` are the same without the drafter and with chains of 3, 7 and 15.
+A tree sums its rows in another order, so a long answer can part from it where two words are almost equally likely.
+
+- `CMF_HYB_INT=1`: the matrices of a decode step in integers on the tensor cores (`mma` with 8-bit inputs) instead of 16-bit
+  floats. The inputs are rounded to 15 bits per 32 columns, so the last digits of the logits differ from the default's.
+  q4tp files that take turns also give 30 % of each such pair to the processor (AVX-512 VNNI, 12 threads or more;
+  `CMF_HYB_HOST_PART=P` sets the share).
+- `CMF_SPEC_TREE=8`: the drafter's likeliest continuations as a tree of up to so many verify rows, not one chain. It helps
+  prose and explanations, where the first guess is often wrong.
+- A long prompt is read in chunks of 1 024 rows while the output head and the drafter are not on the card yet:
+  10 366 tokens of q2tp take 30.7 s to the first token on the RTX 3060, loading included, and
+  28 877 tokens 88.7 s.
+- A chat's next turn reads only what is new: the card goes back to the end of the last question, whose rows it still has.
+  Under a conversation of 11 700 tokens the second question is answered in 2.8 s instead of 37 on the RTX 3060 and in 2.0
+  instead of 13 on the RTX PRO 4000, with the same text. An answer of 2 968 tokens before it does not change that: only
+  the answer is read again. `CMF_KV_ROLLBACK=0` reads the whole conversation each turn.
+
+**Turbo O(1) for the plain file.** `--o1 turbo` (or `CMF_O1=turbo`, `turbo:ROWS`) gives the 13 full-attention layers the far
+field once a prompt has 8 192 rows or more; a shorter one stays exact. No other file is needed. The prompt itself is read
+exactly, then sealed: the window of 1 800 rows, up to 4 096 rows chosen by a fit for this model, and 32 landmarks for the
+rest. The context may then pass 32 768 tokens.
+
+```bash
+CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q2tp.cmf --o1 turbo --prompt-file book.txt
+CMF_GPU=cuda cortiq serve muse-glimmer-1.5-30b-q2tp.cmf --o1 turbo --port 8080
+```
+
+- RTX 3060, q2tp, `CMF_HYB_INT=1`: at 60 626 tokens 26.3 tok/s against 20.4 exact (first token 213 s and 210 s); at 28 877
+  tokens exact is ahead, 27.5 against 25. On 24 GB, where the exact rows fit, exact was as fast at 28 877 tokens and
+  Turbo ahead at 60 626 (51.2 against 46.9).
+- Eight facts planted in 30 000 and in 90 000 characters, two texts each: all found, exact and Turbo.
+- With Turbo every turn of a chat past 8 192 rows reads the conversation from its start: the sealed rows do not go back.
+- So Turbo is for one long text, from about 40 000 tokens, on a card short of memory.
+
 ### NemoChonk on four Tesla V100
 
 NemoChonk (`mistral_large5`: Flash 422B-A24B and Nano 95B-A7B) runs on the processor, on CUDA and on Vulkan. Its experts
@@ -1210,8 +1273,14 @@ memory:
 | `CMF_HYB_ATT_ROWS=N` | a prompt chunk's rows per attention GEMM pass, 128 by default |
 | `CMF_HYB_KT=N` | kernel times of the hybrid's N-th token |
 | `CMF_KV_REUSE=0` | every chat turn read from the start |
-| `CMF_DFLASH=1` | the DFlash sidecar beside the file drafts the rounds it wins (`CMF_DFLASH_PICK=dflash\|mtp` pins one). Muse Glimmer takes it unasked when the card holds both files; `CMF_DFLASH=0` leaves it out |
+| `CMF_DFLASH=1` | the DFlash sidecar beside the file drafts the rounds it wins (`CMF_DFLASH_PICK=dflash\|mtp` pins one). Muse Glimmer takes it unasked when the card holds both files (on CUDA also when up to three eighths of the model must take turns); `CMF_DFLASH=0` leaves it out |
 | `CMF_DFLASH_KEEP=P` | Muse Glimmer: a draft gets a verify row while the chance that it holds with all before it is at least `P` (0.25 on CUDA, 0.4 on Vulkan; 0 verifies the whole block) |
+| `CMF_DFLASH_MOST=N` | Muse Glimmer: drafts a round may verify after one whose drafts all held, up to 15 (7 by default, 15 with `CMF_HYB_INT`) |
+| `CMF_HYB_INT=N` | decode windows of `N` rows and more take the integer tensor-core kernels (`1`: every step; Ampere and later); off by default, the last digits of the logits differ |
+| `CMF_SPEC_TREE=N` | the DFlash drafter's likeliest continuations as a tree of up to `N` verify rows (at most 16) instead of a chain; off by default |
+| `CMF_HYB_HOST_PART=P` | the percent of a gate/up pair past the card that the processor computes (q4tp, AVX-512 VNNI); 30 beside `CMF_HYB_INT` with 12 threads or more, else 0 |
+| `CMF_O1=turbo[:ROWS]` | the plain file with the far field for prompts of `ROWS` (8192) and more, as `--o1 turbo` |
+| `CMF_KV_ROLLBACK=0` | a chat turn that parts from the last one reads the conversation from the start; by default a stack of full and sliding attention goes back to where the two part |
 | `CMF_HYB_HEAD_TC=0\|1` | a `q8_2f` output head on the tensor cores: read once for all rows of a verify, and one copy on the card with the DFlash drafter instead of two (on for Muse Glimmer) |
 | `CMF_HYB_NORM_SPREAD=0\|1` | a decode row's sandwich norm over several blocks (on for Muse Glimmer) |
 | `CMF_BATCH_Q2=0\|1` | Vulkan: two-bit matrices of a prompt on the matrix units, of a verify read once for four rows (on for Muse Glimmer) |
