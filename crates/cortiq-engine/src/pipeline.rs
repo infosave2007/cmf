@@ -493,6 +493,8 @@ pub struct Pipeline {
     /// The sidecar's rounds are as deep as its selector is sure of the drafts: those whose chance to hold with all
     /// before them reaches this. None: the depth follows the last round's.
     pub(crate) solo_keep: Option<f32>,
+    /// A tree round's time with half its rows and with all of them, ms, and the rounds seen of each (`solo_tree_cost`).
+    solo_tree_ms: [(f32, u32); 2],
     /// Rounds of that depth have won a judging window on this model: a losing stretch then rests them briefly.
     solo_won: bool,
     /// The first position whose tapped rows a DFlash drafter can still
@@ -1838,7 +1840,7 @@ const DFLASH_TAPS_ROWS: usize = 16384;
 /// round of a trunk without a draft block takes its drafts from, in place of
 /// a drafter. For tests of the verify and the rewind: with the plain greedy
 /// sequence in the file every draft holds, and an id changed there is a
-/// draft that does not.
+/// draft that does not. With `CMF_SPEC_TREE` every draft has a wrong one before it.
 #[cfg(feature = "gpu")]
 fn solo_script() -> Option<&'static [u32]> {
     static IDS: std::sync::OnceLock<Option<Vec<u32>>> = std::sync::OnceLock::new();
@@ -1909,6 +1911,34 @@ struct SoloSpec {
 /// stretch that lost.
 #[cfg(feature = "gpu")]
 const SOLO_K_MOST: usize = 7;
+/// The depth after a round whose drafts all held, where the drafts' own chances set it (`CMF_DFLASH_MOST=N`, up to the
+/// block's 15): the whole block once a verify takes the integer tiles (`CMF_HYB_INT`), which read sixteen rows in a fifth
+/// more time than eight.
+#[cfg(feature = "gpu")]
+fn solo_k_most() -> usize {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let named = *N.get_or_init(|| std::env::var("CMF_DFLASH_MOST").ok().and_then(|v| v.trim().parse().ok()).filter(|k| (1..=15).contains(k)));
+    #[cfg(feature = "cuda")]
+    if crate::gpu::cuda_active() {
+        return named.unwrap_or(if crate::gpu_cuda::int_windows() { 15 } else { SOLO_K_MOST });
+    }
+    named.unwrap_or(SOLO_K_MOST).min(SOLO_K_MOST)
+}
+/// Verify rows of a round whose drafts are a tree (`CMF_SPEC_TREE=N`, up to 16; CUDA): the anchor and the likeliest
+/// drafts of the block's candidates. 0: a chain.
+#[cfg(feature = "gpu")]
+fn solo_tree_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CMF_SPEC_TREE").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(0, |n| n.min(16)))
+}
+/// What a round with all the tree's rows costs against one with half of them, by hand (`CMF_SPEC_TREE_COST`); else the
+/// rounds' own times say it (`Pipeline::solo_tree_ms`), 1.25 until both sizes were seen.
+#[cfg(feature = "gpu")]
+fn solo_tree_cost(ms: [(f32, u32); 2]) -> f32 {
+    static R: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let fixed = *R.get_or_init(|| std::env::var("CMF_SPEC_TREE_COST").ok().and_then(|v| v.trim().parse().ok()));
+    fixed.unwrap_or(if ms.iter().all(|m| m.1 > 1) { (ms[1].0 / ms[0].0).max(1.0) } else { 1.25 })
+}
 /// The deepest round the pay-off monitor picks on its own. The verify's
 /// int8 batch kernels grow with the rows (eight rows 108 ms, five 70 on
 /// Ripple-65B / RTX PRO 6000), so seven drafts at 80 % kept gave 36 tok/s
@@ -2554,7 +2584,7 @@ impl Pipeline {
     /// model on THIS backend (see [`prefill_chunk_rule`]). Pub: the network
     /// split must chunk exactly like the local path to reproduce it.
     pub fn prefill_chunk(&self) -> usize {
-        let env = env_prefill_chunk();
+        let env = env_prefill_chunk().or(crate::gpu::tight_card().then_some(crate::gpu::TIGHT_CHUNK));
         if env.is_some() || ChunkHost::here() != ChunkHost::Other {
             return prefill_chunk_rule(env, ChunkHost::here(), false);
         }
@@ -5193,6 +5223,7 @@ impl Pipeline {
             calib_span: None,
             dflash_solo: false,
             solo_keep: None,
+            solo_tree_ms: [(0.0, 0); 2],
             solo_won: false,
             dflash_tap_from: 0,
             #[cfg(target_os = "macos")]
@@ -5711,7 +5742,7 @@ impl Pipeline {
             if !h.is_empty() && h.len() < input_ids.len() && input_ids[..h.len()] == h[..] {
                 (h.len(), self.kv_history_device)
             } else if !h.is_empty() && !self.kv_history_device {
-                (self.rollback_prefix_len(input_ids), false)
+                (self.rollback_prefix_len(input_ids).max(self.card_rollback_len(input_ids)), false)
             } else {
                 (0, false)
             }
@@ -5778,6 +5809,30 @@ impl Pipeline {
             }
         }
         n
+    }
+
+    /// [`Self::rollback_prefix_len`] where CUDA's mirrors own the rows (a stack of full attention read and decoded on the
+    /// card, the host holding none): the common prefix, when every mirror still has it.
+    fn card_rollback_len(&self, input_ids: &[u32]) -> usize {
+        let lcp = self.kv_history.iter().zip(input_ids).take_while(|(a, b)| a == b).count();
+        let n = lcp.min(input_ids.len().saturating_sub(1));
+        if n > 0 && self.card_rows() { crate::gpu::graph_kv_rewindable(self.graph_kv_id, self.num_layers, n) } else { 0 }
+    }
+
+    /// CUDA's mirrors own this sequence's rows, and a turn may go back in them (`CMF_KV_ROLLBACK=0`: no).
+    fn card_rows(&self) -> bool {
+        let plain = |li: usize| {
+            let l = &self.kv_cache.layers[li];
+            matches!(self.weights.layers[self.phys_layer(li)].attn, AttnKind::Full { .. }) && l.o1.is_none() && l.bounded.is_none() && l.linear_state.is_empty()
+        };
+        crate::gpu::cuda_active()
+            && !["CMF_KV_ROLLBACK", "CMF_KV_REUSE"].iter().any(|v| std::env::var(v).as_deref() == Ok("0"))
+            && self.o1_cfg.is_none()
+            && self.mtp.is_none()
+            && self.weights.layers.len() >= self.num_layers
+            && self.kv_cache.layers.len() >= self.num_layers
+            && self.graph_prefill_preferred()
+            && (0..self.num_layers).all(plain)
     }
 
     /// Public view of the prefix-reuse decision for `input_ids` (positions
@@ -6473,6 +6528,29 @@ impl Pipeline {
             .get_or_init(|| crate::dory::exact_from_var("CMF_O1_EXACT"))
             .as_ref()
             .or(self.o1_turbo.as_ref().map(|t| &t.exact))
+    }
+
+    /// `--o1 turbo`: this file, whatever its header says, run as a turbo file (`cortiq far-turbo`): a prompt of `seal`
+    /// rows or more takes the far field on its full-attention layers, a shorter one stays exact. The landmarks, window
+    /// and sinks are the measured defaults (`CMF_O1_M`, `CMF_O1_WINDOW`, `CMF_O1_SINK` override), the exact rows' weights
+    /// the file's, or the fit the engine has for its shape (`dory::exact_fit`); without either no row is kept exact.
+    pub fn set_far_turbo(&mut self, model: &cortiq_core::CmfModel, seal: usize) -> Result<(), String> {
+        if let Some(why) = self.o1_refusal() {
+            return Err(why);
+        }
+        if self.qwen4_exp.is_some() || self.dory.is_some() || self.attn_softcap > 0.0 {
+            return Err("--o1 turbo: this model has a far field of its own, or none that fits it".into());
+        }
+        let cfg = crate::nystrom::O1Cfg::from_json(&serde_json::json!({ "layers": "all", "m": 32, "w": 1800, "sink": 4 })).ok_or("--o1 turbo: no far field")?;
+        let own: Vec<f32> = model.tensors.iter().find(|t| t.name == "o1.exact.weights").map(|t| model.entry_bytes(t).chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()).unwrap_or_default();
+        let weights = if own.is_empty() { crate::dory::exact_fit(model) } else { own };
+        let budget = match weights.is_empty() {
+            true => 0,
+            false if crate::gpu::cuda_active() => crate::dory::EXACT_FIT_ROWS_CUDA,
+            false => crate::dory::EXACT_FIT_ROWS,
+        };
+        self.o1_turbo = Some(O1Turbo { cfg, seal: o1_seal_for_card(seal, model.tensors.iter().map(|e| e.nbytes).sum()), exact: crate::dory::ExactRows { weights: std::sync::Arc::new(weights), budget } });
+        Ok(())
     }
 
     pub fn is_far_turbo(&self) -> bool {
@@ -7267,6 +7345,12 @@ impl Pipeline {
         if reuse_from > 0 && !self.prepare_kv_reuse(reuse_from) {
             reuse_from = 0;
         }
+        if reuse_from > 0 && self.card_rows() {
+            crate::gpu::graph_kv_mark(self.graph_kv_id, self.num_layers, 0);
+            if reuse_from < self.kv_history.len() && !crate::gpu::graph_kv_rewind(self.graph_kv_id, self.num_layers, reuse_from) {
+                reuse_from = 0;
+            }
+        }
         // The CUDA hybrid arm: a chat turn that starts with the ids before
         // the last turn's assistant header goes back to the GDN snapshot the
         // card took there; the attention mirrors rewind with it. The rows
@@ -7319,8 +7403,11 @@ impl Pipeline {
         }
         if reuse_from > 0 && self.dory.is_none() && !self.bounded_native() && reuse_from < self.kv_history.len() {
             for l in &mut self.kv_cache.layers {
-                let d = l.pos_len() - reuse_from;
-                l.truncate_last(d);
+                // (none where the card's mirrors own the rows)
+                let d = l.pos_len().saturating_sub(reuse_from);
+                if d > 0 {
+                    l.truncate_last(d);
+                }
             }
             if std::env::var("CMF_PREFILL_PROF").is_ok() {
                 eprintln!(
@@ -7355,6 +7442,15 @@ impl Pipeline {
                 reuse_from,
                 input_ids.len()
             );
+        }
+        #[cfg(feature = "cuda")]
+        if crate::gpu::tight_card() && crate::gpu::cuda_active() && input_ids.len() - reuse_from >= crate::gpu::TIGHT_REPLACE_ROWS {
+            let trunk = self.weights.lm_head.graph_weight().map(|(m, ..)| m.clone());
+            if let (Some(d), Some(m)) = (&mut self.dflash, trunk) {
+                if d.make_room(self.graph_kv_id, &m) {
+                    tracing::info!("a prompt of {} rows: the head and the drafter leave the card until it is read", input_ids.len() - reuse_from);
+                }
+            }
         }
         crate::gpu::graph_race_begin_generation();
         if marks {
@@ -7602,7 +7698,7 @@ impl Pipeline {
         }
         #[cfg(feature = "gpu")]
         let mut solo =
-            SoloSpec { k: solo_pin.unwrap_or(if self.solo_keep.is_some() { SOLO_K_MOST } else { 4 }), rest: 3, back: if self.solo_won { SOLO_REST_WON } else if self.solo_keep.is_some() { SOLO_REST_KEEP } else { SOLO_REST }, plain_ms: 0.0, plain_n: 0, round_ms: 0.0, rounds: 0, win_ms: 0.0, win_tok: 0, last: None, first: true };
+            SoloSpec { k: solo_pin.unwrap_or(if self.solo_keep.is_some() { solo_k_most().min(SOLO_K_MOST) } else { 4 }), rest: 3, back: if self.solo_won { SOLO_REST_WON } else if self.solo_keep.is_some() { SOLO_REST_KEEP } else { SOLO_REST }, plain_ms: 0.0, plain_n: 0, round_ms: 0.0, rounds: 0, win_ms: 0.0, win_tok: 0, last: None, first: true };
         // The host fused pair is an optimization, not a verifier. On real
         // q4tp Qwen3.5 a near-tied row produced a different greedy argmax
         // from two serial target forwards. That makes a seemingly accepted
@@ -8966,6 +9062,9 @@ impl Pipeline {
             if mtp_batch_prefill && mtp.is_some() && pos == input_ids.len() {
                 self.mtp_warm_base = Some(self.mtp_pos_base);
             }
+            if mtp.is_none() && pos == input_ids.len() && self.card_rows() {
+                crate::gpu::graph_kv_mark(self.graph_kv_id, self.num_layers, pos);
+            }
             // the CUDA DFlash block is built once the trunk's kernels are, so
             // its first round does not pay it
             #[cfg(feature = "cuda")]
@@ -9555,7 +9654,8 @@ impl Pipeline {
                     }
                 }
                 if solo.rest == 0 && generated + 1 < max_tokens {
-                    let k = solo.k.min(max_tokens - generated);
+                    // (a tree may go as deep as the block)
+                    let k = solo.k.max(solo_tree_rows().saturating_sub(1)).min(max_tokens - generated);
                     match self.solo_spec_round(t_next, next_pos, &all_ids, (penalty_from, bounded_native), k) {
                         Some(r) => {
                             drafted += r.drafted;
@@ -9563,6 +9663,12 @@ impl Pipeline {
                             if solo_pin.is_none() && self.solo_keep.is_none() {
                                 // two past what held: a round that held all of its drafts goes deeper
                                 solo.k = (r.accepted.len() + 2).clamp(2, SOLO_K_AUTO);
+                            }
+                            if solo_pin.is_none() && self.solo_keep.is_some() {
+                                // past the usual depth only while every draft holds: on an RTX 3060 always so deep gives
+                                // code that repeats itself 5 % and takes 3 % from other answers
+                                let whole = r.drafted + 1 >= SOLO_K_MOST && r.accepted.len() == r.drafted;
+                                solo.k = if whole { solo_k_most() } else { solo_k_most().min(SOLO_K_MOST) };
                             }
                             solo.last = Some((now, r.accepted.len() + 1));
                             let mut stopped = false;
@@ -11789,7 +11895,7 @@ impl Pipeline {
         let spec_dbg = std::env::var("CMF_SPEC_DBG").is_ok();
         spec_stamp("pro");
         if dflash_round {
-            drafts = self.dflash_draft(t_next, next_pos, k_spec);
+            drafts = self.dflash_draft(t_next, next_pos, k_spec, None);
             spec_stamp("d.flash");
         }
         // the chain's drafts of a round the block has, for the rows log: its
@@ -12897,7 +13003,9 @@ impl Pipeline {
     /// `t_next` at `next_pos`, its first `k` tokens. The block reads the
     /// context the trunk's rows before `next_pos` left; the tokens come from
     /// the trunk's own head through the drafter's selector.
-    fn dflash_draft(&mut self, t_next: u32, next_pos: usize, k: usize) -> Vec<u32> {
+    /// `tree`: take the block's likeliest tree instead, left there in the order of the ids returned (empty where only
+    /// the host has the block).
+    fn dflash_draft(&mut self, t_next: u32, next_pos: usize, k: usize, tree: Option<&mut Vec<crate::dflash::Draft>>) -> Vec<u32> {
         let Some(mut d) = self.dflash.take() else {
             return Vec::new();
         };
@@ -12935,8 +13043,25 @@ impl Pipeline {
             spec_stamp("d.block");
             let t_block = t0.elapsed();
             let n = k.min(rows - 1);
-            let (mut ids, _, shares) = d.select_with(&hp, &logits, t_next, n);
-            ids.truncate(self.solo_depth(&shares, k));
+            let ids = match tree {
+                Some(tree) => {
+                    let most = solo_tree_rows() - 1;
+                    let mut t = d.select_tree(&hp, &logits, t_next, n, most);
+                    // the likeliest half of it when the rest would not pay for its rows
+                    let half = (most + 1) / 2 - 1;
+                    let sum = |t: &[crate::dflash::Draft]| 1.0 + t.iter().map(|d| d.p).sum::<f32>();
+                    if t.len() > half && sum(&t) < solo_tree_cost(self.solo_tree_ms) * sum(&t[..half]) {
+                        t.truncate(half);
+                    }
+                    *tree = crate::dflash::paths_first(&t);
+                    tree.iter().map(|d| d.token).collect()
+                }
+                None => {
+                    let (mut ids, _, shares) = d.select_with(&hp, &logits, t_next, n);
+                    ids.truncate(self.solo_depth(&shares, k));
+                    ids
+                }
+            };
             // `CMF_DFLASH_DEV_CHECK=1`: the host block on the same rows, and
             // how far the device's logits, selector rows and drafts are from it
             if std::env::var_os("CMF_DFLASH_DEV_CHECK").is_some() {
@@ -13027,18 +13152,37 @@ impl Pipeline {
     fn solo_spec_round(&mut self, t_next: u32, next_pos: usize, all_ids: &[u32], (penalty_from, bounded_native): (usize, bool), k: usize) -> Option<SoloRound> {
         self.dflash_taps_absorb();
         let t0 = std::time::Instant::now();
+        let mut tree: Vec<crate::dflash::Draft> = Vec::new();
         let drafts: Vec<u32> = match solo_script() {
-            Some(script) => script.iter().skip(all_ids.len()).take(k).copied().collect(),
+            Some(script) => {
+                let ids: Vec<u32> = script.iter().skip(all_ids.len()).take(k).copied().collect();
+                if solo_tree_rows() < 4 || !crate::gpu::cuda_active() {
+                    ids
+                } else {
+                    // under a tree: before each of them a draft that does not hold, so what a round keeps lies apart
+                    let mut row = 0;
+                    for (i, &token) in ids.iter().take((solo_tree_rows() - 1) / 2).enumerate() {
+                        tree.push(crate::dflash::Draft { token: token ^ 1, after: row, depth: i + 1, p: 0.0 });
+                        tree.push(crate::dflash::Draft { token, after: row, depth: i + 1, p: 1.0 });
+                        row = tree.len();
+                    }
+                    tree.iter().map(|d| d.token).collect()
+                }
+            }
             None => {
                 if self.dflash.as_ref().is_none_or(|d| d.next_position() != next_pos) {
                     return None;
                 }
-                self.dflash_draft(t_next, next_pos, k)
+                // a tree wants the card's small path and layers whose rows let go one by one
+                let on = solo_tree_rows() >= 4 && crate::gpu::cuda_active() && !self.o1_active() && self.graph_gdn_layer_count() == 0;
+                self.dflash_draft(t_next, next_pos, k, on.then_some(&mut tree))
             }
         };
         if drafts.is_empty() {
             return None;
         }
+        // the row each draft follows
+        let after: Vec<usize> = if tree.is_empty() { (0..drafts.len()).collect() } else { tree.iter().map(|d| d.after).collect() };
         let t_draft = t0.elapsed();
         let (b, hs) = (drafts.len() + 1, self.hidden_size);
         let mut hiddens = vec![0f32; b * hs];
@@ -13055,12 +13199,18 @@ impl Pipeline {
         };
         let mut logits = Vec::new();
         let final_norm = self.weights.final_norm.clone();
+        #[cfg(feature = "cuda")]
+        if !tree.is_empty() {
+            crate::gpu_cuda::verify_tree_arm(crate::dflash::tree_rows(&tree));
+        }
         let outcome = self.try_batch_graph_wgpu(
             &mut hiddens,
             &positions,
             b,
             Some(crate::gpu::SpecTail { lm: lm_gw, lm_rows, final_norm: &final_norm, logits_out: &mut logits, pick: None }),
         );
+        #[cfg(feature = "cuda")]
+        crate::gpu_cuda::verify_tree_arm(Vec::new());
         let fail = |p: &mut Self, what: &str| {
             p.clear_sequence_state();
             p.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -13078,26 +13228,34 @@ impl Pipeline {
         let t_verify = t0.elapsed();
         let cfg = self.sampler_config.clone();
         let pen = cfg.repetition_penalty != 1.0 || cfg.presence_penalty != 0.0;
-        let (mut a, mut forced) = (0usize, None);
+        // the window's rows that hold, the anchor's first, and their tokens: from a row on to the draft behind it that
+        // the trunk's own next token is
+        let (mut path, mut kept_ids, mut forced) = (vec![0usize], Vec::<u32>::new(), None);
+        let behind = |row: usize, t: u32| (0..drafts.len()).find(|&i| after[i] == row && drafts[i] == t).map(|i| i + 1);
         let ids: Vec<u32> = if cfg.temperature < 1e-6 && !pen && cfg.suppress_tokens.is_empty() {
             // row i's argmax is the trunk's token after input i
             let ids: Vec<u32> = (0..b).map(|i| sampler::argmax(&logits[i * lm_rows..(i + 1) * lm_rows])).collect();
-            while a < drafts.len() && ids[a] == drafts[a] {
-                a += 1;
+            while let Some(row) = behind(path[path.len() - 1], ids[path[path.len() - 1]]) {
+                path.push(row);
+                kept_ids.push(drafts[row - 1]);
             }
             ids
         } else {
-            // the plain loop's draw over row i; a draft holds while the draw
+            // the plain loop's draw over a row; a draft holds while the draw
             // is it, and the first that is not takes the draft's place
             let (mut ids, mut past) = (Vec::with_capacity(b), Vec::new());
-            while a < drafts.len() && forced.is_none() {
-                let mut row = logits[a * lm_rows..(a + 1) * lm_rows].to_vec();
+            while forced.is_none() {
+                let at = path[path.len() - 1];
+                if !after.contains(&at) {
+                    break;
+                }
+                let mut row = logits[at * lm_rows..(at + 1) * lm_rows].to_vec();
                 row.resize(self.vocab_size, 0.0);
                 self.finish_head_row(&mut row);
-                let hist: &[u32] = if pen && a > 0 {
+                let hist: &[u32] = if pen && !kept_ids.is_empty() {
                     past.clear();
                     past.extend_from_slice(&all_ids[penalty_from..]);
-                    past.extend_from_slice(&drafts[..a]);
+                    past.extend_from_slice(&kept_ids);
                     &past
                 } else {
                     &all_ids[penalty_from..]
@@ -13111,14 +13269,17 @@ impl Pipeline {
                     self.pool.as_deref(),
                 );
                 ids.push(t);
-                if t == drafts[a] {
-                    a += 1;
-                } else {
-                    forced = Some(t);
+                match behind(at, t) {
+                    Some(row) => {
+                        path.push(row);
+                        kept_ids.push(t);
+                    }
+                    None => forced = Some(t),
                 }
             }
             ids
         };
+        let (a, tip) = (kept_ids.len(), path[path.len() - 1]);
         if std::env::var_os("CMF_SPEC_DBG").is_some() {
             eprintln!(
                 "solo-dbg: tip {t_next} at {next_pos} | context {:?} | drafts {drafts:?} | the trunk's {ids:?} | kept {a}",
@@ -13142,17 +13303,33 @@ impl Pipeline {
         let kept = self.dflash_taps.lock().unwrap().pop();
         if let (Some((pos0, rows)), Some(d)) = (kept, self.dflash.as_mut()) {
             let tw = d.g.tap_width();
-            if pos0 == next_pos && rows.len() >= (a + 1) * tw {
-                d.queue_context(pos0, &rows[..(a + 1) * tw], self.pool.as_deref());
+            if pos0 == next_pos && rows.len() >= b * tw {
+                let rows: Vec<f32> = path.iter().flat_map(|&r| &rows[r * tw..(r + 1) * tw]).copied().collect();
+                d.queue_context(pos0, &rows, self.pool.as_deref());
             }
+        }
+        #[cfg(feature = "cuda")]
+        if !tree.is_empty() && !crate::gpu_cuda::kv_tree_keep(self.graph_kv_id, self.num_layers, next_pos, &path) {
+            fail(self, "the kept path of a tree of drafts did not move into place");
+            return None;
         }
         if !self.rewind_trunk_graph_mirrors(next_pos + a + 1) {
             fail(self, "trunk graph KV rewind failed after a speculative round");
             return None;
         }
-        let mut row = logits[a * lm_rows..(a + 1) * lm_rows].to_vec();
+        let mut row = logits[tip * lm_rows..(tip + 1) * lm_rows].to_vec();
         row.resize(self.vocab_size, 0.0);
         self.finish_head_row(&mut row);
+        if !tree.is_empty() {
+            let most = solo_tree_rows();
+            if let Some(i) = [most / 2, most].iter().position(|&n| n == b) {
+                // the first round of a size does not count (it may hold a build); a faster one is taken as it is, a
+                // slower one by a tenth
+                let ((ms, seen), t) = (&mut self.solo_tree_ms[i], t0.elapsed().as_secs_f32() * 1e3);
+                *ms = if *seen < 2 { t } else { ms.min(t) * 0.9 + t * 0.1 };
+                *seen += 1;
+            }
+        }
         if spec_time_level() > 0 {
             eprintln!(
                 "solo-round: draft {:.1} ms | verify {:.1} ms | commit {:.1} ms | kept {a} of {}",
@@ -13162,7 +13339,7 @@ impl Pipeline {
                 drafts.len()
             );
         }
-        Some(SoloRound { accepted: drafts[..a].to_vec(), drafted: drafts.len(), hidden: hiddens[a * hs..(a + 1) * hs].to_vec(), logits: row, forced })
+        Some(SoloRound { accepted: kept_ids, drafted: drafts.len(), hidden: hiddens[tip * hs..(tip + 1) * hs].to_vec(), logits: row, forced })
     }
 
     /// Micro-benchmark: two single-position forwards vs one fused pair

@@ -616,11 +616,77 @@ struct KvMirror {
     stored: usize,
     row: usize,
     window: usize,
+    /// Where the last prompt ended (0: not asked for): the chat's next turn goes back to about there, so a sliding layer
+    /// hands the rows its queries there read to the host before an answer moves its window past them.
+    mark: usize,
+    /// Those rows, `[first, first + n)`, k and v.
+    kept: Option<(usize, usize, Vec<u8>, Vec<u8>)>,
 }
+
+/// Rows about the prompt's end the next turn may part at: the assistant's header, which a template renders anew.
+const TURN_SLACK: usize = 64;
 
 impl KvMirror {
     fn new(row: usize, window: usize) -> Self {
-        Self { k: None, v: None, cap: 0, base: 0, stored: 0, row, window }
+        Self { k: None, v: None, cap: 0, base: 0, stored: 0, row, window, mark: 0, kept: None }
+    }
+
+    /// The window is about to move to `keep_from`: the rows a return to `mark` reads, if it would lose them.
+    fn keep_turn(&mut self, c: &Ctx, keep_from: usize) -> Res<()> {
+        let first = (self.mark + 1).saturating_sub(self.window + TURN_SLACK).max(self.base);
+        if self.mark == 0 || keep_from <= first || self.mark > self.stored {
+            return Ok(());
+        }
+        let n = self.stored.min(self.mark + TURN_SLACK) - first;
+        let (mut k, mut v) = (vec![0u8; n * self.row * 4], vec![0u8; n * self.row * 4]);
+        let off = ((first - self.base) * self.row * 4) as u64;
+        unsafe {
+            cu::memcpy_dtoh_async(k.as_mut_slice(), self.kptr() + off, c.stream).map_err(derr)?;
+            cu::memcpy_dtoh_async(v.as_mut_slice(), self.vptr() + off, c.stream).map_err(derr)?;
+        }
+        c.sync()?;
+        self.kept = Some((first, n, k, v));
+        self.mark = 0;
+        Ok(())
+    }
+
+    /// Do rows from `first` hold what the queries at row `n` read: all before it, or its window?
+    fn reads(&self, first: usize, n: usize) -> bool {
+        first == 0 || (self.window > 0 && first + self.window <= n + 1)
+    }
+
+    /// The most rows, `n` at most, it can go back to (0: none).
+    fn rewindable(&self, n: usize) -> usize {
+        if self.stored < n {
+            return 0;
+        }
+        if self.reads(self.base, n) {
+            return n;
+        }
+        self.kept.as_ref().map_or(0, |(first, rows, ..)| {
+            let n = n.min(first + (*rows).min(self.cap));
+            if n > *first && self.reads(*first, n) { n } else { 0 }
+        })
+    }
+
+    /// Back to its first `n` rows, from the host's copy where the window has moved past them.
+    fn rewind(&mut self, c: &Ctx, n: usize) -> Res<bool> {
+        if n == 0 || self.rewindable(n) != n {
+            return Ok(false);
+        }
+        if !self.reads(self.base, n) {
+            let Some((first, _, k, v)) = self.kept.take() else { return Ok(false) };
+            let bytes = (n - first) * self.row * 4;
+            unsafe {
+                cu::memcpy_htod_async(self.kptr(), &k[..bytes], c.stream).map_err(derr)?;
+                cu::memcpy_htod_async(self.vptr(), &v[..bytes], c.stream).map_err(derr)?;
+            }
+            // the host's rows go when this returns
+            c.sync()?;
+            self.base = first;
+        }
+        (self.stored, self.mark) = (n, 0);
+        Ok(true)
     }
 
     fn kptr(&self) -> u64 {
@@ -649,6 +715,9 @@ impl KvMirror {
         } else {
             self.base
         };
+        if self.mark > 0 {
+            self.keep_turn(c, keep_from)?;
+        }
         let keep = self.stored - keep_from;
         let off = ((keep_from - self.base) * self.row * 4) as u64;
         let bytes = keep * self.row * 4;
@@ -2318,6 +2387,21 @@ impl State {
         let p = b.ptr;
         self.scratch.insert(name, b);
         Ok(p)
+    }
+
+    /// What the hybrid arm's prompt path holds between chunks (`hb_*`).
+    fn prompt_scratch(&self) -> usize {
+        self.scratch.iter().filter(|(k, _)| k.starts_with("hb_")).map(|(_, b)| b.bytes).sum()
+    }
+
+    /// A card short of room (`gpu::tight_card`): the buffers of prompt chunks go before the head and the drafter come, or
+    /// before a decode step (99 MB of a prompt of 176 rows left a 12 GB card 4 MB short of the drafter's block).
+    fn prompt_scratch_drop(&mut self, c: &Ctx) -> Res<()> {
+        if crate::gpu::tight_card() && self.prompt_scratch() > 0 {
+            c.sync()?;
+            self.scratch.retain(|k, _| !k.starts_with("hb_"));
+        }
+        Ok(())
     }
 
     /// `bytes` (at most a quarter slab) of a slab, as a view: for buffers that
@@ -4198,6 +4282,11 @@ fn taps_put(v: Vec<f32>) {
     LAYER_TAPS.with(|t| t.borrow_mut().1 = Some(v));
 }
 
+/// The rows the last call put, for a caller that joins several calls' (`taps_put` then takes them all).
+fn taps_got() -> Option<Vec<f32>> {
+    LAYER_TAPS.with(|t| t.borrow_mut().1.take())
+}
+
 thread_local! {
     /// A greedy verify's row ids from the card (`verify_argmax_arm`):
     /// None unarmed, Some(empty) armed, Some(ids) after the verify.
@@ -4218,12 +4307,62 @@ fn verify_argmax_put(ids: Vec<u32>) {
     VERIFY_IDS.with(|v| *v.borrow_mut() = Some(ids));
 }
 
+thread_local! {
+    static VERIFY_TREE: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The next verify window of this thread is a tree: for each row the set of the window's rows on its path (bit i: row
+/// i, its own with them) and its depth. The window's positions stay the rows' places in the mirrors, one after another.
+/// Empty: a chain.
+pub fn verify_tree_arm(rows: Vec<(u32, u32)>) {
+    VERIFY_TREE.with(|t| *t.borrow_mut() = rows);
+}
+
+fn verify_tree_take() -> Vec<(u32, u32)> {
+    VERIFY_TREE.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+/// After a tree's verify at `pos0`: the mirror rows of its `path` (the window's rows, ascending) moved together behind
+/// `pos0`, layer by layer; the rows past them are let go by `kv_set_stored`.
+pub fn kv_tree_keep(kv_id: u64, layers: usize, pos0: usize, path: &[usize]) -> bool {
+    if path.iter().enumerate().all(|(i, &r)| i == r) {
+        return true;
+    }
+    if path.windows(2).any(|w| w[1] <= w[0]) {
+        return false;
+    }
+    for layer in 0..layers {
+        let Some(c) = ctx_layer(kv_id, layer) else { return false };
+        let _on = CardGuard::enter(c);
+        let st = c.st.lock().unwrap();
+        if c.current().is_err() {
+            return false;
+        }
+        let Some(m) = st.kv.get(&(kv_id, layer)) else { return false };
+        if pos0 < m.base || pos0 + path[path.len() - 1] >= m.stored {
+            return false;
+        }
+        let bytes = (m.row * 4) as u64;
+        let at = |r: usize| (pos0 - m.base + r) as u64 * bytes;
+        for (i, &r) in path.iter().enumerate().filter(|(i, r)| i != *r) {
+            // (ascending: a row is read before its place is taken)
+            for p in [m.kptr(), m.vptr()] {
+                if unsafe { cu::memcpy_dtod_async(p + at(i), p + at(r), bytes as usize, c.stream) }.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// The ids the armed verify picked (None when it picked none); disarms.
 pub fn verify_argmax_take() -> Option<Vec<u32>> {
     VERIFY_IDS.with(|v| v.borrow_mut().take()).filter(|ids| !ids.is_empty())
 }
 
-pub use hyb::dflash::{Dev as DflashDev, LayerIn as DflashLayerIn, SETTLE_MAX as DFLASH_SETTLE_MAX, SpecIn as DflashSpecIn};
+pub use hyb::int_windows;
+pub use hyb::dflash::{Dev as DflashDev, LayerIn as DflashLayerIn, SETTLE_MAX as DFLASH_SETTLE_MAX, SpecIn as DflashSpecIn, context_bytes as dflash_context_bytes};
 
 /// A verify window over the far fields of `kv_id` kept `rows` rows: they
 /// move into the window (`hyb::spec_commit`).
@@ -4558,6 +4697,51 @@ pub fn gdn_state_read(kv_id: u64, layer: usize) -> Option<Vec<f32>> {
 pub fn kv_stored(kv_id: u64, layer: usize) -> Option<usize> {
     let c = ctx_layer(kv_id, layer)?;
     c.st.lock().unwrap().kv.get(&(kv_id, layer)).map(|m| m.stored)
+}
+
+/// The most rows, `n` at most, the mirrors of this sequence's `layers` can all go back to (0: none): each holds them, or
+/// for a sliding layer the window its queries there read.
+pub fn kv_rewindable(kv_id: u64, layers: usize, n: usize) -> usize {
+    let to = |n: usize| (0..layers).map(|li| ctx_layer(kv_id, li).and_then(|c| c.st.lock().unwrap().kv.get(&(kv_id, li)).map(|m| m.rewindable(n))).unwrap_or(0)).min().unwrap_or(0);
+    let near = to(n);
+    // (a layer that reached `n` itself has to reach the others' row)
+    if near == n || to(near) == near { near } else { 0 }
+}
+
+/// They do. False: one could not, and the sequence starts anew.
+pub fn kv_rewind(kv_id: u64, layers: usize, n: usize) -> bool {
+    kv_rewindable(kv_id, layers, n) == n
+        && (0..layers).all(|li| {
+            let Some(c) = ctx_layer(kv_id, li) else { return false };
+            on_card(c, || {
+                let mut st = c.st.lock().unwrap();
+                hyb::route_set_stored(&mut st, kv_id, li, n);
+                c.current().is_ok() && st.kv.get_mut(&(kv_id, li)).is_some_and(|m| m.rewind(c, n).unwrap_or(false))
+            })
+        })
+}
+
+/// This sequence's prompt ended at row `pos` (0: a prompt is about to be read): what `KvMirror::mark` says.
+pub fn kv_mark(kv_id: u64, layers: usize, pos: usize) {
+    for li in 0..layers {
+        let Some(c) = ctx_layer(kv_id, li) else { return };
+        if let Some(m) = c.st.lock().unwrap().kv.get_mut(&(kv_id, li)) {
+            m.mark = pos;
+            if pos > 0 {
+                m.kept = None;
+            }
+        }
+    }
+}
+
+/// `hyb::prompt_room` on the one card of a model and its drafter (none on a stack over several).
+pub fn prompt_room(kv_id: u64, trunk: &CmfModel, beside: u64) -> bool {
+    if cards_of(kv_id).len() > 1 {
+        return false;
+    }
+    let Some(c) = ctx() else { return false };
+    let mut st = c.st.lock().unwrap();
+    c.current().is_ok() && hyb::prompt_room(c, &mut st, trunk, beside).unwrap_or(false)
 }
 
 /// Move a mirror's cursor back to `stored` rows.
@@ -4989,6 +5173,28 @@ pub fn perf_report() {
 mod tests {
     use super::*;
     use cortiq_core::quant;
+
+    /// Where a chat's next turn may go back to in a sliding layer's mirror: its window, or the rows the host kept when an
+    /// answer moved it on.
+    #[test]
+    fn a_sliding_mirror_goes_back_to_the_prompts_end() {
+        let mut m = KvMirror::new(256, 2048);
+        (m.cap, m.stored) = (3071, 3000);
+        assert_eq!(m.rewindable(2500), 2500, "nothing let go yet");
+        assert_eq!(m.rewindable(3001), 0, "rows it never had");
+        // the window has moved past the prompt's end (6000) under a long answer
+        (m.base, m.stored) = (6500, 8900);
+        assert_eq!(m.rewindable(8600), 8600, "the window of row 8600 is there");
+        assert_eq!(m.rewindable(8546), 0);
+        m.kept = Some((3889, 2175, Vec::new(), Vec::new()));
+        assert_eq!(m.rewindable(6001), 6001);
+        assert_eq!(m.rewindable(6200), 6064, "the last row kept");
+        assert_eq!(m.rewindable(5900), 0, "its window starts before the kept rows");
+        // a full layer keeps every row
+        let mut f = KvMirror::new(256, 0);
+        (f.cap, f.stored) = (9000, 8900);
+        assert_eq!(f.rewindable(6001), 6001);
+    }
 
     /// The job record is read by the kernels as `struct MvJob`: five
     /// pointers and four ints, 56 bytes.
