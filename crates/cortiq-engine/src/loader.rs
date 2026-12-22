@@ -2051,7 +2051,7 @@ impl Pipeline {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             // A turbo file's rows past the seal take no device memory.
-            .unwrap_or(if model.header.provenance.as_ref().is_some_and(|p| p.get("o1_turbo").is_some()) {
+            .unwrap_or(if model.header.provenance.as_ref().is_some_and(|p| p.get("o1_turbo").is_some()) || matches!(crate::nystrom::o1_from_env(), crate::nystrom::O1Env::Turbo(_)) {
                 usize::MAX
             } else {
                 32_768
@@ -2845,7 +2845,10 @@ impl Pipeline {
         };
         if flash && pipeline.qwen4_exp.is_none() {
             match crate::dflash::Drafter::for_target(model) {
-                Some(Ok(d)) => {
+                #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+                Some(Ok(mut d)) => {
+                    #[cfg(feature = "cuda")]
+                    d.reserve_beside(model);
                     tracing::info!("DFlash drafter: {} layers on the trunk's layers {:?}, blocks of {}", d.g.layers, d.g.taps, d.g.block);
                     #[cfg(feature = "gpu")]
                     let _ = d.dev_ready();
@@ -3006,8 +3009,11 @@ impl Pipeline {
             let weights = load_f32(model, "o1.host.weights", &Overlay::None).unwrap_or_default();
             pipeline.set_o1_host(crate::pipeline::o1_host::O1Host::new(hint, weights));
         }
+        if let crate::nystrom::O1Env::Turbo(rows) = o1_env {
+            pipeline.set_far_turbo(model, rows).map_err(CmfError::Parse)?;
+        }
         let o1 = match o1_env {
-            crate::nystrom::O1Env::Off => None,
+            crate::nystrom::O1Env::Off | crate::nystrom::O1Env::Turbo(_) => None,
             crate::nystrom::O1Env::On(cfg) => Some(cfg),
             crate::nystrom::O1Env::Unset => model
                 .header

@@ -137,6 +137,26 @@ pub struct ExactRows {
     pub budget: usize,
 }
 
+/// Rows a fit of the engine's own keeps exact (`exact_fit`; `far-turbo --exact-rows` has the same default): with the window
+/// and the sinks, the 2052 keys the wgpu and Metal graphs read.
+pub const EXACT_FIT_ROWS: usize = 248;
+/// The same on CUDA (at most half the rows that can go): Muse Glimmer 30B, eight facts planted in 8 000 tokens, words as
+/// well as codes: 2 found with 248 rows, 7 with 1000, 8 with 2000. A row is 1 KB in each of its 13 full layers.
+pub const EXACT_FIT_ROWS_CUDA: usize = 4096;
+
+/// The exact rows' weights of a model the engine has a fit for (`scripts/dory/router/q27_feat.py`), for a file that
+/// carries none (`--o1 turbo`): Muse Glimmer 1.5 30B, of any quantization. Empty: no fit.
+pub fn exact_fit(model: &cortiq_core::CmfModel) -> Vec<f32> {
+    static MUSE_30B: &[u8] = include_bytes!("../fits/keep_muse30.bin");
+    let a = &model.header.arch;
+    let own: &[u8] = match (a.arch_name.as_str(), a.num_layers, a.hidden_size) {
+        ("muse_glimmer", 52, 6656) => MUSE_30B,
+        _ => &[],
+    };
+    // the count, then the weights
+    own.get(4..).unwrap_or(&[]).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
 /// Keys a sealed token reads exactly, on any backend.
 pub const MAX_NEAR: usize = 8192;
 
@@ -311,6 +331,8 @@ pub fn pick_exact_rows(x: &ExactRows, layers: &[&dyn LayerRows], rows: usize, nk
     if hi <= lo || rows < 2 {
         return Vec::new();
     }
+    // a short prompt under a large budget (`EXACT_FIT_ROWS_CUDA`) leaves the far field half its rows
+    let budget = if x.budget > EXACT_FIT_ROWS { x.budget.min(((hi - lo) / 2).max(EXACT_FIT_ROWS)) } else { x.budget };
     let dump = std::env::var("CMF_DORY_EXACT_FEATURES").ok();
     if x.weights.len() != layers.len() * 2 * nk && dump.is_none() {
         return Vec::new();
@@ -331,7 +353,7 @@ pub fn pick_exact_rows(x: &ExactRows, layers: &[&dyn LayerRows], rows: usize, nk
     'pick: for r in order {
         let r = r as usize;
         for j in r.saturating_sub(EXACT_NEIGHBOURS).max(lo)..(r + EXACT_NEIGHBOURS + 1).min(hi) {
-            if count >= x.budget {
+            if count >= budget {
                 break 'pick;
             }
             if !keep[j] {
