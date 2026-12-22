@@ -1365,6 +1365,15 @@ fn q4_draft_conf(@builtin(local_invocation_index) lid: u32) {
     if (lid == 0u) { dc_out[dc_p.st] = 1.0 / max(dc_w[0], 1.0); }
 }
 
+// A draft over listed rows: its place in the list becomes the token's id.
+@group(0) @binding(0) var<storage, read>       dm_l   : array<u32>;
+@group(0) @binding(1) var<storage, read_write> dm_ids : array<u32>;
+@group(0) @binding(2) var<uniform>             dm_p   : DcP;
+@compute @workgroup_size(1)
+fn q4_draft_map() {
+    dm_ids[dm_p.st] = dm_l[min(dm_ids[dm_p.st], dm_p.n - 1u)];
+}
+
 // ── Hyper-connection down-projection with the group RMSNorm folded in:
 // every workgroup (one output row of `down`, or one row of the injection
 // gate after them) recomputes the per-stream inverse RMS of its T hyper
@@ -4343,6 +4352,80 @@ fn q4_q82_sg(@builtin(workgroup_id) wid: vec3<u32>,
     }
 }
 
+// q4_q82_sg over the `lim` rows a list names, their results in the list's order: a draft head reads the rows its
+// text can use (`RowList`) and no others.
+@group(0) @binding(4) var<storage, read> tq_l : array<u32>;
+@compute @workgroup_size(256)
+fn q4_q82_sg_list(@builtin(workgroup_id) wid: vec3<u32>,
+             @builtin(num_workgroups) nwg: vec3<u32>,
+             @builtin(local_invocation_index) lid: u32) {
+    let rows = tq_p.rows;
+    let ngrp = tq_p.ngrp;
+    let qbytes = rows * tq_p.cols;
+    let rs0 = qbytes >> 2u;
+    let cs0h = (qbytes >> 1u) + rows;
+    let sub = lid >> 6u;
+    let l = lid & 63u;
+    let n = tq_p.lim;
+    let blocks = (n + 3u) / 4u;
+    var wb = wid.x;
+    loop {
+        if (wb >= blocks) { break; }
+        let at = wb * 4u + sub;
+        let row = select(rows, tq_l[min(at, n - 1u)], at < n);
+        var acc = 0.0;
+        if (row < rows) {
+            let roww = row * ngrp;
+            var i = l;
+            loop {
+                if (i + 192u >= ngrp) { break; }
+                let w0 = tq_w[roww + i];
+                let w1 = tq_w[roww + i + 64u];
+                let w2 = tq_w[roww + i + 128u];
+                let w3 = tq_w[roww + i + 192u];
+                let x0 = tq_x[i];
+                let x1 = tq_x[i + 64u];
+                let x2 = tq_x[i + 128u];
+                let x3 = tq_x[i + 192u];
+                let s0 = tq_f16x4(cs0h + i * 4u);
+                let s1 = tq_f16x4(cs0h + (i + 64u) * 4u);
+                let s2 = tq_f16x4(cs0h + (i + 128u) * 4u);
+                let s3 = tq_f16x4(cs0h + (i + 192u) * 4u);
+                acc = acc + dot(tq_i8x4(w0), x0 * s0);
+                acc = acc + dot(tq_i8x4(w1), x1 * s1);
+                acc = acc + dot(tq_i8x4(w2), x2 * s2);
+                acc = acc + dot(tq_i8x4(w3), x3 * s3);
+                i = i + 256u;
+            }
+            loop {
+                if (i >= ngrp) { break; }
+                acc = acc + dot(tq_i8x4(tq_w[roww + i]), tq_x[i] * tq_f16x4(cs0h + i * 4u));
+                i = i + 64u;
+            }
+        }
+        if (l >= 32u) {
+            q8s_t[sub * 32u + l - 32u] = acc;
+        }
+        workgroupBarrier();
+        if (l < 32u) {
+            var r = acc + q8s_t[sub * 32u + l];
+            r = r + subgroupShuffleXor(r, 16u);
+            r = r + subgroupShuffleXor(r, 8u);
+            r = r + subgroupShuffleXor(r, 4u);
+            r = r + subgroupShuffleXor(r, 2u);
+            r = r + subgroupShuffleXor(r, 1u);
+            if (l == 0u && row < rows) {
+                let rw = unpack2x16float(tq_w[rs0 + (row >> 1u)]);
+                var sc = rw.x;
+                if ((row & 1u) == 1u) { sc = rw.y; }
+                tq_y[at] = r * sc;
+            }
+        }
+        workgroupBarrier();
+        wb = wb + nwg.x;
+    }
+}
+
 // q4_q82_sg for long rows (the out projections, cols >= 4096): one row a
 // 256-lane workgroup, so four times the lanes stream a row's words; the
 // eight subgroup sums meet in workgroup memory. Same bindings and uniform.
@@ -6700,6 +6783,7 @@ pub(crate) struct Pipes {
     t_route3: wgpu::ComputePipeline,
     embed_gather_q82: wgpu::ComputePipeline,
     draft_conf: wgpu::ComputePipeline,
+    draft_map: wgpu::ComputePipeline,
     gu_q2tp4: wgpu::ComputePipeline,
     gu_q4tp4: wgpu::ComputePipeline,
     gu_q4tp4v: wgpu::ComputePipeline,
@@ -6772,6 +6856,8 @@ pub(crate) struct Pipes {
     /// `q4_q82_sg` (`QWEN4_SG_WGSL`): one-token q8_2f matvecs with the
     /// shuffle tail; None without the module or with `CMF_QWEN_Q82SG=0`.
     q82sg: Option<wgpu::ComputePipeline>,
+    /// `q4_q82_sg_list`: the draft head over listed rows.
+    q82sg_list: Option<wgpu::ComputePipeline>,
     /// `q4_q82_sg1`: the long-row twin (one row a workgroup); `CMF_QWEN_Q82SG1=0` off.
     q82sg1: Option<wgpu::ComputePipeline>,
     /// (`q4_q82_sgm`, `q4_q82_sgm_cv`) (`sgm_src`): one token's q8_2f matvecs
@@ -8420,6 +8506,7 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         t_route3: pipe("q4t_route3"),
         embed_gather_q82: pipe("q4_embed_gather_q82"),
         draft_conf: pipe("q4_draft_conf"),
+        draft_map: pipe("q4_draft_map"),
         gu_q2tp4: pipe_l("q4_gu_q2tp4", &gu_layout),
         gu_q4tp4: pipe_l("q4_gu_q4tp4", &gu_layout),
         gu_q4tp4v: pipe_l("q4_gu_q4tp4v", &gu_layout),
@@ -8466,6 +8553,7 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         route2: build_sg_auto(c, &sgm, "q4t_route2", "CMF_QWEN_ROUTE2", opts()),
         f16_matvec2: pipe("q4_f16_matvec2"),
         q82sg: build_sg_auto(c, &sgm, "q4_q82_sg", "CMF_QWEN_Q82SG", opts()),
+        q82sg_list: build_sg_auto(c, &sgm, "q4_q82_sg_list", "CMF_QWEN_DRAFT_LIST", opts()),
         q82sg1: build_sg_auto(c, &sgm, "q4_q82_sg1", "CMF_QWEN_Q82SG1", opts()),
         q82sgm: build_sgm(c),
         loop_k: std::sync::OnceLock::new(),
@@ -17475,6 +17563,126 @@ pub(crate) fn encode_head_with(
     Some((logits, rows, tstride(head.rows * 4)))
 }
 
+/// The vocabulary rows a draft head reads for one kind of text, on the card (`encode_draft_listed`).
+pub(crate) struct RowList {
+    buf: wgpu::Buffer,
+    pub n: usize,
+    /// 0..8: the list's own bind groups.
+    slot: u16,
+}
+
+impl RowList {
+    pub(crate) fn new(rows: &[u32], slot: usize) -> Option<Self> {
+        let c = ctx()?;
+        pipes(c)?.q82sg_list.as_ref()?;
+        if rows.is_empty() || slot >= 8 {
+            return None;
+        }
+        let buf = c.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qwen4-draft-rows"),
+            size: rows.len() as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        c.queue.write_buffer(&buf, 0, bytemuck::cast_slice(rows));
+        Some(Self { buf, n: rows.len(), slot: slot as u16 })
+    }
+}
+
+/// `encode_head_with`, `encode_argmax` and `encode_draft_conf` of a draft cell over the rows of `list` alone: the
+/// token's id into `ids[st]`, its chance among those rows into `conf[st]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_draft_listed(
+    enc: &mut wgpu::CommandEncoder,
+    dev: &Dev,
+    model: &Arc<CmfModel>,
+    lm_model: &Arc<CmfModel>,
+    g: &Geom,
+    head_hc: &HcW,
+    lm_head: usize,
+    list: &RowList,
+    ids: &wgpu::Buffer,
+    conf: Option<&wgpu::Buffer>,
+    st: usize,
+) -> Option<()> {
+    let c = ctx()?;
+    let p = pipes(c)?;
+    let sg = p.q82sg_list.as_ref()?;
+    let head = weight(c, lm_model, lm_head)?;
+    if head.dtype != TensorDtype::Q8_2f || head.cols % 16 != 0 || head.cols != g.hidden || dev.gated {
+        return None;
+    }
+    const PARTS: u32 = 512;
+    let bh = Bc { dev, li: dev.rows - 1, tok: TW + 1, direct: false };
+    let bc = Bc { dev, li: LI_MTP_IN, tok: st, direct: true };
+    let step = 1000 + 8 * list.slot;
+    let hid = tbuf(c, T_HID, g.hidden * 4, false);
+    let logits = tbuf(c, T_LMLOGITS, head.rows * 4, false);
+    let pv = frame_buf_t(c, T_AMPV, 0, PARTS as usize * 4, false);
+    let pi = frame_buf_t(c, T_AMPI, 0, PARTS as usize * 4, false);
+    let u = uniform_u32x4(c, [list.n as u32, PARTS, st as u32, 0]);
+    let mut pass = begin_pass(enc);
+    encode_gate(c, p, &mut pass, dev, dev.rows - 1);
+    encode_hc_t(c, p, &mut pass, model, g, head_hc, &dev.hyper, &hid, None, None, 1, bh, 300)?;
+    dispatch(
+        c,
+        &mut pass,
+        sg,
+        bc,
+        step,
+        "qwen4-q82sg-list",
+        || {
+            let q = [(head.cols / 4) as u32, head.rows as u32, head.cols as u32, 1, 0, 0, list.n as u32, 0];
+            vec![head.buf.clone(), hid.clone(), logits.clone(), uniform_u32x8(c, q), list.buf.clone()]
+        },
+        ((list.n as u32).div_ceil(4).min(MAX_WG), 1, 1),
+    );
+    dispatch(
+        c,
+        &mut pass,
+        &c.argmax_part,
+        bc,
+        step + 1,
+        "qwen4-argmax-part",
+        || vec![logits.clone(), pv.clone(), pi.clone(), u.clone()],
+        (PARTS, 1, 1),
+    );
+    dispatch(
+        c,
+        &mut pass,
+        &c.argmax_final,
+        bc,
+        step + 2,
+        "qwen4-argmax-final",
+        || vec![pv.clone(), pi.clone(), ids.clone(), u.clone()],
+        (1, 1, 1),
+    );
+    if let Some(conf) = conf {
+        dispatch(
+            c,
+            &mut pass,
+            &p.draft_conf,
+            bc,
+            step + 3,
+            "qwen4-draft-conf",
+            || vec![logits.clone(), ids.clone(), conf.clone(), u.clone()],
+            (1, 1, 1),
+        );
+    }
+    dispatch(
+        c,
+        &mut pass,
+        &p.draft_map,
+        bc,
+        step + 4,
+        "qwen4-draft-map",
+        || vec![list.buf.clone(), ids.clone(), u.clone()],
+        (1, 1, 1),
+    );
+    drop(pass);
+    Some(())
+}
+
 /// The last layer's MoE output, left pending in the frame buffers, into the hyper state
 /// of the frame's `nt` rows: the inject `encode_head` makes in front of its mix, without
 /// the head. A frame whose final rows feed the draft head's context fill rather than the
@@ -19406,6 +19614,7 @@ mod shader_tests {
             "q4t_route",
             "q4_embed_gather_q82",
             "q4_draft_conf",
+            "q4_draft_map",
             "q4_gu_q2tp4",
             "q4_gu_q4tp4",
             "q4_gu_q4tp4v",

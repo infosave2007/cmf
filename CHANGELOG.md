@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.62] — 2026-12-22
+
+### Changed
+- Qwen4-35B-A3B on Apple GPUs answers about 13 % faster, Russian text 15–18 % (M5, q4tp, each question asked under the old
+  and the new rules in turn, 256 tokens: code 48.5 → 54.4 tok/s, Russian prose 38.0 → 44.7, a file edit 57.7 → 65.2):
+  - The draft head stops at the draft it no longer believes in, and the check takes the drafts that are likely to stand.
+    Before, the number of drafts followed the average of the rounds before it (`CMF_QWEN_DRAFT_CHANCE=GO:KEEP`, 0.7:0.35).
+  - Text outside the first 65 536 tokens of the vocabulary (Russian, Chinese, Arabic, …) drafts over the frequent tokens
+    and those of its own writing system, not over the whole vocabulary: a draft of Russian text 1.8 ms, 4.9 before
+    (`CMF_QWEN_DRAFT_LIST=0` turns it off).
+  - Eight tokens of the context met again draft what followed them there, three at a time (`CMF_QWEN_SUFFIX`, `0:8:3`).
+  - The rows of the n-gram table a step needs are read all at once, and the first token's while the head drafts.
+
 ## [0.9.61] — 2026-12-22
 
 ### Added
