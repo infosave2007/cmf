@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.62] — 2026-12-22
 
 ### Changed
 - Qwen4-35B-A3B on Apple GPUs answers about 13 % faster, Russian text 15–18 % (M5, q4tp, each question asked under the old
