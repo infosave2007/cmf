@@ -5,9 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.61] — 2026-12-22
 
 ### Added
+- Auto-tune on the settings page: the model is told the computer, its configuration and what can be changed, and suggests
+  settings; the engine starts with each of them, measures it and checks an answer, over several rounds. The person's wishes are
+  a field of their own. The best variant and the others worth a choice are shown at the end, and nothing is saved before it is
+  taken. Also at `/v1/cortiq/tuning`.
 - NemoChonk on Vulkan, DX12 and Metal with more experts than the card holds: the processor computes the experts that are not on
   the card, at the same time as the card computes its own, as on CUDA. Before, each of them was read and copied to the card
   first. A layer chooses its experts ahead of its mixer, so neither side waits for the other. Slots take the experts' own
@@ -60,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   come to the card, and a long prompt later in a chat takes them off it first.
 
 ### Fixed
+- A restart from the web page went no further when a graphics driver fell over while the old process was ending, or when an
+  update had replaced the program's file since the start.
 - `q4tp` experts on processors with AVX-512: the inner loop called a function for every block of the weights. One core of an
   EPYC 9B45 went from 2.2 to 9.9–13.9 GB/s of weights, with the same bits in the result.
 - NemoChonk on CUDA: an expert that moves to a card waits until the card has finished with the one whose place it takes, and a

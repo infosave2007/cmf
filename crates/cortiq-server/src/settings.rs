@@ -9,6 +9,7 @@
 //! the server, unless it was started with `--allow-settings`.
 
 use crate::AppState;
+use crate::tuning::{Desk, Job};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -114,9 +115,16 @@ pub struct Engine {
 pub struct Plan {
     pub model: PathBuf,
     pub engine: Engine,
+    /// Settings only tried out: they are not saved, and a server that falls
+    /// over with them goes back to the ones before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trial: bool,
+    /// The auto-tune this start belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<Box<Job>>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardChoice {
     pub index: usize,
     pub name: String,
@@ -125,7 +133,8 @@ pub struct CardChoice {
 
 /// What this start can offer for a value of [`Engine`]; an empty list hides
 /// the field.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Choices {
     pub device: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -153,6 +162,13 @@ pub trait Host: Send + Sync {
     fn saved(&self, model: &Path) -> Option<Engine>;
     /// The start as a command line.
     fn command(&self, plan: &Plan) -> String;
+    /// Write down the engine's settings the server runs with.
+    fn keep(&self, _model: &Path, _engine: &Engine) -> Result<(), String> {
+        Err("this server keeps no settings".into())
+    }
+    /// The settings that run are no trial any more: from now on a server that
+    /// ends stays ended.
+    fn settled(&self) {}
 }
 
 /// What the server runs and how to run it anew.
@@ -164,6 +180,8 @@ pub struct Control {
     /// Why the settings asked for were given up.
     pub trouble: Option<String>,
     pub host: Box<dyn Host>,
+    /// From the program's start to the open port.
+    pub load_ms: u64,
     restart: Mutex<Option<oneshot::Sender<Plan>>>,
 }
 
@@ -171,7 +189,18 @@ impl Control {
     /// The receiver gets the plan the page asks for, once.
     pub fn new(plan: Plan, choices: Choices, host: Box<dyn Host>) -> (Self, oneshot::Receiver<Plan>) {
         let (tx, rx) = oneshot::channel();
-        (Self { plan, choices, open: false, trouble: None, host, restart: Mutex::new(Some(tx)) }, rx)
+        (Self { plan, choices, open: false, trouble: None, host, load_ms: 0, restart: Mutex::new(Some(tx)) }, rx)
+    }
+
+    /// Close the server for one that runs `plan`.
+    pub(crate) fn again(&self, plan: Plan) -> Result<(), &'static str> {
+        let tx = self.restart.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("the server is already restarting")?;
+        tx.send(plan).map_err(|_| "the server is already closing")
+    }
+
+    /// The server is on its way to another start.
+    pub(crate) fn closing(&self) -> bool {
+        self.restart.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 }
 
@@ -181,6 +210,8 @@ pub struct Settings {
     control: Option<Control>,
     /// Tells one start from the next for a page that waits for it.
     start: String,
+    /// The auto-tune, when there is one.
+    pub(crate) desk: Desk,
 }
 
 impl Default for Settings {
@@ -191,7 +222,16 @@ impl Default for Settings {
 
 impl Settings {
     pub fn new(answers: Answers, control: Option<Control>) -> Self {
-        Self { answers: RwLock::new(answers.tidy()), control, start: uuid::Uuid::new_v4().to_string() }
+        let desk = Desk::new(control.as_ref().and_then(|c| c.plan.tuning.as_deref().cloned()));
+        Self { answers: RwLock::new(answers.tidy()), control, start: uuid::Uuid::new_v4().to_string(), desk }
+    }
+
+    pub(crate) fn control(&self) -> Option<&Control> {
+        self.control.as_ref()
+    }
+
+    pub(crate) fn start(&self) -> &str {
+        &self.start
     }
 
     pub fn answers(&self) -> Answers {
@@ -203,7 +243,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new().route("/v1/cortiq/settings", get(read).post(change)).route("/v1/cortiq/restart", post(restart))
 }
 
-type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+pub(crate) type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
 
 /// The host of `Host` or of an `Origin`, without its port.
 fn host_of(authority: &str) -> &str {
@@ -214,7 +254,7 @@ fn host_of(authority: &str) -> &str {
 }
 
 /// Why the caller may not change the server: a word the page has a text for.
-fn refusal(st: &AppState, headers: &HeaderMap, peer: &Peer) -> Option<&'static str> {
+pub(crate) fn refusal(st: &AppState, headers: &HeaderMap, peer: &Peer) -> Option<&'static str> {
     let Some(control) = &st.settings.control else { return Some("fixed") };
     let text = |h: header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok());
     let host = text(header::HOST).unwrap_or("");
@@ -235,12 +275,12 @@ fn refusal(st: &AppState, headers: &HeaderMap, peer: &Peer) -> Option<&'static s
     (!(near && own)).then_some("remote")
 }
 
-fn refuse(status: StatusCode, message: &str) -> Response {
+pub(crate) fn refuse(status: StatusCode, message: &str) -> Response {
     let body = serde_json::json!({"error": {"message": message, "type": "invalid_request_error"}});
     (status, Json(body)).into_response()
 }
 
-fn forbidden(why: &str) -> Response {
+pub(crate) fn forbidden(why: &str) -> Response {
     refuse(StatusCode::FORBIDDEN, match why {
         "fixed" => "this server was not started by `cortiq serve`: its settings are fixed",
         "site" => "a page of another site may not change this server",
@@ -254,7 +294,8 @@ async fn read(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer) -
 
 /// Compact architecture-aware memory model so `/settings` can estimate VRAM
 /// usage across context window, concurrent slots, and selected GPUs.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VramModel {
     pub model_bytes: u64,
     pub dense_base_bytes: u64,
@@ -339,7 +380,7 @@ fn estimate_nemochonk_kv(
     (kv_per_tok, fixed)
 }
 
-fn estimate_vram_model(model: &cortiq_core::CmfModel) -> VramModel {
+pub(crate) fn estimate_vram_model(model: &cortiq_core::CmfModel) -> VramModel {
     let model_bytes: u64 = model.tensors.iter().map(|t| t.nbytes).sum();
     let dense_base_bytes: u64 = model
         .tensors
@@ -488,12 +529,46 @@ struct Restart {
     engine: Option<Engine>,
 }
 
+/// The first value of the engine's settings out of its range, as a sentence.
+pub(crate) fn check(e: &Engine, choices: &Choices, context: usize) -> Result<(), String> {
+    if e.context.is_some_and(|n| n < 256 || n > context) {
+        return Err(format!("context: from 256 to {context} tokens for this model"));
+    }
+    if e.slots.is_some_and(|n| !(1..=64).contains(&n)) || e.threads.is_some_and(|n| !(1..=1024).contains(&n)) {
+        return Err("slots: from 1 to 64; threads: from 1 to 1024".into());
+    }
+    if e.memory_mb.is_some_and(|n| n < 256) {
+        return Err("memory_mb: at least 256".into());
+    }
+    if e.device.as_ref().is_some_and(|d| !choices.device.contains(d)) {
+        return Err(format!("device: one of {:?}", choices.device));
+    }
+    if !choices.drafts.is_empty() && e.drafts.as_ref().is_some_and(|d| !choices.drafts.contains(d)) {
+        return Err(format!("drafts: one of {:?}", choices.drafts));
+    }
+    if e.draft_depth.is_some_and(|n| !(1..=7).contains(&n)) {
+        return Err("draft_depth: from 1 to 7".into());
+    }
+    if e.vision.as_deref().is_some_and(|v| !matches!(v, "on" | "off")) {
+        return Err("vision: on or off".into());
+    }
+    if let Some(cards) = &e.cards
+        && cards.split(',').any(|p| p.trim().parse::<usize>().is_err())
+    {
+        return Err("cards: comma-separated GPU indices".into());
+    }
+    Ok(())
+}
+
 /// `POST /v1/cortiq/restart`: load the model anew with these settings.
 async fn restart(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer, Json(new): Json<Restart>) -> Response {
     if let Some(why) = refusal(&st, &headers, &peer) {
         return forbidden(why);
     }
     let Some(c) = &st.settings.control else { return forbidden("fixed") };
+    if st.settings.desk.running() {
+        return refuse(StatusCode::CONFLICT, "auto-tune is changing the settings now: stop it first");
+    }
     let mut plan = c.plan.clone();
     if let Some(name) = &new.model {
         // Only a file of the list: the address must not open any path.
@@ -518,51 +593,15 @@ async fn restart(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer
     {
         plan.engine.device = Some("cuda".into());
     }
-    let e = &plan.engine;
     let limit = if same { st.info.model_context } else { usize::MAX };
-    if e.context.is_some_and(|n| n < 256 || n > limit) {
-        return refuse(StatusCode::BAD_REQUEST, &format!("context: from 256 to {limit} tokens for this model"));
+    // Another model has drafts of its own, not known here.
+    let free = Choices { drafts: Vec::new(), ..c.choices.clone() };
+    if let Err(fault) = check(&plan.engine, if same { &c.choices } else { &free }, limit) {
+        return refuse(StatusCode::BAD_REQUEST, &fault);
     }
-    if e.slots.is_some_and(|n| !(1..=64).contains(&n)) || e.threads.is_some_and(|n| !(1..=1024).contains(&n)) {
-        return refuse(StatusCode::BAD_REQUEST, "slots: from 1 to 64; threads: from 1 to 1024");
-    }
-    if e.memory_mb.is_some_and(|n| n < 256) {
-        return refuse(StatusCode::BAD_REQUEST, "memory_mb: at least 256");
-    }
-    if e.device.as_ref().is_some_and(|d| !c.choices.device.contains(d)) {
-        return refuse(StatusCode::BAD_REQUEST, &format!("device: one of {:?}", c.choices.device));
-    }
-    if same
-        && !c.choices.drafts.is_empty()
-        && e.drafts.as_ref().is_some_and(|d| !c.choices.drafts.contains(d))
-    {
-        return refuse(StatusCode::BAD_REQUEST, &format!("drafts: one of {:?}", c.choices.drafts));
-    }
-    if e.draft_depth.is_some_and(|n| !(1..=7).contains(&n)) {
-        return refuse(StatusCode::BAD_REQUEST, "draft_depth: from 1 to 7");
-    }
-    if e.vision.as_deref().is_some_and(|v| !matches!(v, "on" | "off")) {
-        return refuse(StatusCode::BAD_REQUEST, "vision: on or off");
-    }
-    if let Some(cards) = &e.cards {
-        let mut seen = Vec::new();
-        for p in cards.split(',').map(str::trim) {
-            let Ok(idx) = p.parse::<usize>() else {
-                return refuse(StatusCode::BAD_REQUEST, "cards: comma-separated GPU indices");
-            };
-            if !seen.contains(&idx) {
-                seen.push(idx);
-            }
-        }
-        if seen.is_empty() {
-            return refuse(StatusCode::BAD_REQUEST, "cards: select at least one GPU");
-        }
-    }
-    let Some(tx) = c.restart.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return refuse(StatusCode::CONFLICT, "the server is already restarting");
-    };
-    if tx.send(plan).is_err() {
-        return refuse(StatusCode::CONFLICT, "the server is already closing");
+    (plan.trial, plan.tuning) = (false, None);
+    if let Err(why) = c.again(plan) {
+        return refuse(StatusCode::CONFLICT, why);
     }
     (StatusCode::ACCEPTED, Json(serde_json::json!({"restarting": true, "start": st.settings.start}))).into_response()
 }

@@ -18,6 +18,7 @@ pub mod settings;
 pub mod streaming;
 pub mod tool_calls;
 pub mod transcriptions;
+pub mod tuning;
 
 pub use route::SkillRouter;
 
@@ -381,6 +382,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(api::routes())
         .merge(dashboard::routes())
         .merge(settings::routes())
+        .merge(tuning::routes())
         .fallback(no_such_address)
         .layer(axum::middleware::from_fn_with_state(state.clone(), monitor::watch))
         .layer(CorsLayer::permissive())

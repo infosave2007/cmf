@@ -9579,7 +9579,10 @@ async fn cmd_serve(
     let (mut control, again) =
         cortiq_server::settings::Control::new(start.plan.clone(), choices, Box::new(serve_settings::Keeper));
     control.open = allow_settings;
-    control.trouble = start.trouble.clone();
+    control.load_ms = start.took_ms();
+    // An auto-tune takes a start that failed as a result, not as trouble to report.
+    let tuning = start.plan.tuning.is_some();
+    control.trouble = start.trouble.clone().filter(|_| !tuning);
     let state = Arc::new(AppState {
         runtime,
         tokenizer,
@@ -9597,7 +9600,7 @@ async fn cmd_serve(
     let model_id = state.model_id();
 
     // Build router
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // Start server. The addresses are printed once the port is open: none
     // of them is dead.
@@ -9612,6 +9615,8 @@ async fn cmd_serve(
     println!();
     tracing::info!("Server listening on {bound}");
     start.ready();
+    cortiq_server::tuning::resume(&state, start.trouble.as_deref().filter(|_| tuning));
+    drop(state);
 
     // A start with other settings waits for the answer being written, not for long.
     let next = Arc::new(std::sync::Mutex::new(None));

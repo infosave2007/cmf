@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cortiq_core::CmfModel;
 use cortiq_engine::{CortiqRuntime, Pipeline, SamplerConfig};
+use cortiq_server::settings::{self, Control, Engine, Plan};
 use cortiq_server::{AppState, PipelinePool, ServerInfo, banner, build_router};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use tower::ServiceExt;
 
 struct Server {
     app: axum::Router,
+    state: Arc<AppState>,
     info: ServerInfo,
     dir: std::path::PathBuf,
 }
@@ -32,7 +34,7 @@ fn server(tag: &str) -> Server {
     server_with(tag, Default::default())
 }
 
-fn server_with(tag: &str, settings: cortiq_server::settings::Settings) -> Server {
+fn server_with(tag: &str, settings: settings::Settings) -> Server {
     // SAFETY: set before any pipeline of this test binary exists; every
     // test sets the same value.
     unsafe { std::env::set_var("CMF_GPU", "0") };
@@ -45,7 +47,7 @@ fn server_with(tag: &str, settings: cortiq_server::settings::Settings) -> Server
     let model = Arc::new(CmfModel::open(&files.f1).unwrap());
     let pipe = Pipeline::from_model(&model, SamplerConfig::default()).unwrap();
     let info = ServerInfo::new(&model, "/models/Tiny-Model.cmf", pipe.kv_cache.max_seq_len);
-    let app = build_router(Arc::new(AppState {
+    let state = Arc::new(AppState {
         runtime: CortiqRuntime::new(model.clone()),
         tokenizer: pipe.tokenizer.clone(),
         slots: PipelinePool::new(vec![pipe]),
@@ -54,8 +56,8 @@ fn server_with(tag: &str, settings: cortiq_server::settings::Settings) -> Server
         info: info.clone(),
         monitor: Default::default(),
         settings,
-    }));
-    Server { app, info, dir }
+    });
+    Server { app: build_router(state.clone()), state, info, dir }
 }
 
 impl Server {
@@ -105,7 +107,7 @@ async fn every_printed_address_opens() {
     }
     for page in [
         "/dashboard", "/chat", "/test", "/settings", "/connect", "/assets/app.js", "/assets/test.js",
-        "/assets/settings.js", "/assets/app.css", "/assets/i18n.json", "/favicon.ico",
+        "/assets/settings.js", "/assets/tuning.js", "/assets/app.css", "/assets/i18n.json", "/favicon.ico",
     ] {
         assert_eq!(s.get(page).await.0, 200, "{page}");
     }
@@ -147,7 +149,7 @@ async fn the_settings_are_the_servers_own() {
 #[tokio::test]
 async fn saved_answers_fill_a_request_and_strangers_change_nothing() {
     let answers = serde_json::from_value(json!({"max_tokens": 3, "temperature": 0.0})).unwrap();
-    let s = server_with("answers", cortiq_server::settings::Settings::new(answers, None));
+    let s = server_with("answers", settings::Settings::new(answers, None));
     let ask = |extra: Value| {
         let mut body = json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]});
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -180,6 +182,97 @@ async fn saved_answers_fill_a_request_and_strangers_change_nothing() {
     assert!(cfg["vram_model"]["dense_base_bytes"].as_u64().unwrap() > 0, "{cfg}");
     assert!(cfg["vram_model"]["is_moe"].is_boolean(), "{cfg}");
     assert!(cfg["vram_model"]["single_gpu_slot"].is_boolean(), "{cfg}");
+}
+
+/// Keeps what it is told to, in memory.
+#[derive(Clone, Default)]
+struct Shelf(Arc<std::sync::Mutex<Vec<Engine>>>);
+
+impl settings::Host for Shelf {
+    fn save(&self, _: &std::path::Path, _: &settings::Answers) -> Result<(), String> {
+        Ok(())
+    }
+    fn saved(&self, _: &std::path::Path) -> Option<Engine> {
+        None
+    }
+    fn command(&self, _: &Plan) -> String {
+        String::new()
+    }
+    fn keep(&self, _: &std::path::Path, engine: &Engine) -> Result<(), String> {
+        self.0.lock().unwrap().push(engine.clone());
+        Ok(())
+    }
+}
+
+/// The search goes from one start of the server to the next, ends on a
+/// variant that runs unsaved, and saves only the one the person takes.
+#[tokio::test]
+async fn auto_tune_goes_from_start_to_start_and_saves_only_what_is_taken() {
+    let shelf = Shelf::default();
+    let choices = settings::Choices { threads: 8, ..Default::default() };
+    let begin = |plan: Plan| {
+        let (mut c, next) = Control::new(plan.clone(), choices.clone(), Box::new(shelf.clone()));
+        c.open = true;
+        (server_with("tuning", settings::Settings::new(Default::default(), Some(c))), next)
+    };
+    async fn post(s: &Server, path: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::post(path).header("content-type", "application/json").header("host", "127.0.0.1:8080");
+        let (status, _, text) = s.send(req.body(Body::from(body.to_string())).unwrap()).await;
+        (status, serde_json::from_str(&text).unwrap_or(json!(text)))
+    }
+    let wish = json!({"goal": "chat", "trials": 1, "wishes": "Please hurry.", "lang": "en"});
+    let (mut s, mut next) = begin(Plan { model: "/models/Tiny-Model.cmf".into(), ..Default::default() });
+    let (status, v) = post(&s, "/v1/cortiq/tuning/prompt", wish.clone()).await;
+    assert!(status == 200 && v["prompt"].as_str().unwrap().contains("Please hurry."), "{status} {v}");
+    for (path, body) in [("", json!({"goal": "chat", "trials": 99})), ("/stop", json!({})), ("/apply", json!({"trial": 0}))] {
+        let (status, v) = post(&s, &format!("/v1/cortiq/tuning{path}"), body).await;
+        assert!(status.is_client_error(), "{path}: {status} {v}");
+    }
+    let (status, v) = post(&s, "/v1/cortiq/tuning", wish.clone()).await;
+    assert_eq!(status, 202, "{v}");
+    // Nothing else changes the server meanwhile.
+    assert_eq!(post(&s, "/v1/cortiq/tuning", wish).await.0, 409);
+    assert_eq!(post(&s, "/v1/cortiq/restart", json!({"engine": {}})).await.0, 409);
+
+    let mut starts = 1;
+    let end = loop {
+        tokio::select! {
+            plan = &mut next => {
+                let plan = plan.unwrap();
+                assert!(plan.trial && plan.tuning.is_some(), "{plan:?}");
+                starts += 1;
+                assert!(starts < 9, "the search does not end");
+                (s, next) = begin(plan);
+                cortiq_server::tuning::resume(&s.state, None);
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                let v = s.json("/v1/cortiq/tuning").await;
+                if v["job"]["end"].is_string() && v["live"]["step"] == "" {
+                    break v["job"].clone();
+                }
+            }
+        }
+    };
+    assert_eq!(end["end"], "done", "{end}");
+    assert_eq!(end["on"], end["best"], "{end}");
+    assert_eq!(end["trials"].as_array().unwrap().len(), 2, "{end}");
+    assert!(starts >= 2, "a variant takes a start of its own: {end}");
+    assert!(shelf.0.lock().unwrap().is_empty(), "nothing is saved before it is taken");
+    assert!(s.json("/v1/cortiq/overview").await["tuning"].is_null());
+
+    // The one that runs is only saved; another one takes a start.
+    let on = end["on"].as_u64().unwrap();
+    let (status, v) = post(&s, "/v1/cortiq/tuning/apply", json!({"trial": on})).await;
+    assert_eq!((status.as_u16(), &v["job"]["kept"]), (200, &json!(on)), "{v}");
+    assert_eq!(shelf.0.lock().unwrap().len(), usize::from(on != 0));
+    let other = 1 - on;
+    assert_eq!(end["trials"][other as usize]["state"], "measured", "{end}");
+    let (status, v) = post(&s, "/v1/cortiq/tuning/apply", json!({"trial": other})).await;
+    assert_eq!(status, 200, "{v}");
+    let plan = next.await.unwrap();
+    // A variant that is taken is saved by its start, and so are the settings of before over one that was.
+    assert!(!plan.trial, "{plan:?}");
+    assert_eq!(json!(plan.engine), end["trials"][other as usize]["engine"]);
 }
 
 /// A conversation sends its pictures with every turn: more than axum's own 2 MB goes through.

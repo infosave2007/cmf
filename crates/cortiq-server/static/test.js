@@ -503,5 +503,5 @@ const modelTest = (() => {
     window.addEventListener("pagehide", () => stop && stop.abort());
   }
 
-  return { render, wire };
+  return { render, wire, bar };
 })();

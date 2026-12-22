@@ -1,6 +1,6 @@
 "use strict";
 // The page of `cortiq serve`: overview, chat, API monitor, connection; the
-// model test and the settings are in test.js and settings.js. No framework and no other host: the server may be offline.
+// model test, the settings and the auto-tune are in test.js, settings.js and tuning.js. No framework and no other host: the server may be offline.
 
 const $ = (id) => document.getElementById(id);
 const store = (area, key, value) => {
@@ -95,7 +95,7 @@ function show(next, push) {
   if (push) window.scrollTo(0, 0);
   drawn = {};
   render();
-  if (next === "tune") serverSettings.load();
+  if (next === "tune") { serverSettings.load(); autoTune.load(); }
   if (next === "chat") { toEnd(); $("input").focus({ preventScroll: true }); }
   poll();
 }
@@ -214,9 +214,10 @@ const isOpen = (r) => r.phase === "waiting" || r.phase === "writing";
 
 function renderTop() {
   const s = $("state");
-  const running = log ? log.running : 0, restarting = serverSettings.waiting();
-  s.className = "state " + (restarting ? "busy" : online === false ? "off" : running ? "busy" : online ? "ok" : "");
+  const running = log ? log.running : 0, restarting = serverSettings.waiting(), tuning = info && info.tuning;
+  s.className = "state " + (restarting || tuning ? "busy" : online === false ? "off" : running ? "busy" : online ? "ok" : "");
   $("state-text").textContent = restarting ? t("state.restarting") :
+    tuning ? t("state.tuning", { a: num(tuning.at), b: num(tuning.of) }) :
     online === null ? t("state.connecting") : !online ? t("state.off") : running ? t("state.busy", { n: num(running) }) : t("state.ready");
   $("nav-running").hidden = !running;
   $("nav-running").textContent = running;
@@ -227,7 +228,7 @@ function renderTop() {
     ver.textContent = `v${v}`;
     ver.title = `cortiq ${v}`;
   }
-  document.title = `${t(TITLES[view])} · Cortiq`;
+  document.title = `${autoTune.mark()}${t(TITLES[view])} · Cortiq`;
 }
 
 function renderOverview() {
@@ -965,7 +966,7 @@ function render() {
   if (view === "monitor") renderMonitor();
   if (view === "connect") renderConnect();
   if (view === "test") modelTest.render();
-  if (view === "tune") serverSettings.render();
+  if (view === "tune") { serverSettings.render(); autoTune.render(); }
 }
 
 function setTheme(next) {
@@ -997,6 +998,7 @@ function wire() {
 
   modelTest.wire();
   serverSettings.wire();
+  autoTune.wire();
 
   for (const id of ["set-system", "set-thinking", "set-temperature", "set-max"]) {
     $(id).value = keep(id) || "";

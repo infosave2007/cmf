@@ -16,6 +16,7 @@ const CSS: &str = include_str!("../static/app.css");
 const JS: &str = include_str!("../static/app.js");
 const TEST_JS: &str = include_str!("../static/test.js");
 const SETTINGS_JS: &str = include_str!("../static/settings.js");
+const TUNING_JS: &str = include_str!("../static/tuning.js");
 const I18N: &str = include_str!("../static/i18n.json");
 const ICON: &str = include_str!("../static/icon.svg");
 
@@ -33,6 +34,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/assets/app.js", get(|| async { file("text/javascript; charset=utf-8", JS) }))
         .route("/assets/test.js", get(|| async { file("text/javascript; charset=utf-8", TEST_JS) }))
         .route("/assets/settings.js", get(|| async { file("text/javascript; charset=utf-8", SETTINGS_JS) }))
+        .route("/assets/tuning.js", get(|| async { file("text/javascript; charset=utf-8", TUNING_JS) }))
         .route("/assets/i18n.json", get(|| async { file("application/json; charset=utf-8", I18N) }))
         .route("/assets/icon.svg", get(|| async { file("image/svg+xml", ICON) }))
         .route("/favicon.ico", get(|| async { file("image/svg+xml", ICON) }))
@@ -76,6 +78,7 @@ async fn overview(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
         "performance": status.performance,
         "active_task": status.active_task,
         "monitor": {"running": state.monitor.running()},
+        "tuning": state.settings.desk.brief(),
     });
     if let Some(r) = &state.routing {
         v["routable_skills"] = serde_json::json!(r.routable_skills());
@@ -86,7 +89,7 @@ async fn overview(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
 /// The formats the weights are stored in, by their share of the bytes; the
 /// ones under 1 % are left out. The header's `quant_type` names only the
 /// conversion's base format.
-fn weights(model: &cortiq_core::CmfModel) -> serde_json::Value {
+pub(crate) fn weights(model: &cortiq_core::CmfModel) -> serde_json::Value {
     let mut bytes = std::collections::BTreeMap::<&str, u64>::new();
     for t in &model.tensors {
         *bytes.entry(t.dtype.name()).or_default() += t.nbytes;
@@ -141,7 +144,7 @@ mod tests {
             used.extend(INDEX.split(attr).skip(1).map(|p| p.split('"').next().unwrap().to_string()));
         }
         // Script keys are written whole, in quotes, and have a dot.
-        let js = [JS, TEST_JS, SETTINGS_JS].concat();
+        let js = [JS, TEST_JS, SETTINGS_JS, TUNING_JS].concat();
         for part in js.split(['"', '\'', '`']) {
             if en.contains_key(part) {
                 used.insert(part.to_string());
