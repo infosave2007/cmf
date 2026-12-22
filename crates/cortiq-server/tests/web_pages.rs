@@ -159,7 +159,12 @@ async fn saved_answers_fill_a_request_and_strangers_change_nothing() {
     assert_eq!(tokens(&text), 3);
     assert_eq!(tokens(&s.chat(ask(json!({"max_tokens": 2}))).await.1), 2);
 
-    assert_eq!(s.json("/v1/cortiq/settings").await["answers"]["max_tokens"], 3);
+    let cfg = s.json("/v1/cortiq/settings").await;
+    assert_eq!(cfg["answers"]["max_tokens"], 3);
+    assert!(cfg["vram_model"]["model_bytes"].as_u64().unwrap() > 0, "{cfg}");
+    assert!(cfg["vram_model"]["dense_base_bytes"].as_u64().unwrap() > 0, "{cfg}");
+    assert!(cfg["vram_model"]["is_moe"].is_boolean(), "{cfg}");
+    assert!(cfg["vram_model"]["single_gpu_slot"].is_boolean(), "{cfg}");
     for (path, body) in [("/v1/cortiq/settings", json!({"max_tokens": 9})), ("/v1/cortiq/restart", json!({}))] {
         let req = Request::post(path)
             .header("content-type", "application/json")
@@ -169,7 +174,12 @@ async fn saved_answers_fill_a_request_and_strangers_change_nothing() {
         let (status, _, text) = s.send(req).await;
         assert!(status.is_client_error(), "{path}: {status} {text}");
     }
-    assert_eq!(s.json("/v1/cortiq/settings").await["answers"]["max_tokens"], 3);
+    let cfg = s.json("/v1/cortiq/settings").await;
+    assert_eq!(cfg["answers"]["max_tokens"], 3);
+    assert!(cfg["vram_model"]["model_bytes"].as_u64().unwrap() > 0, "{cfg}");
+    assert!(cfg["vram_model"]["dense_base_bytes"].as_u64().unwrap() > 0, "{cfg}");
+    assert!(cfg["vram_model"]["is_moe"].is_boolean(), "{cfg}");
+    assert!(cfg["vram_model"]["single_gpu_slot"].is_boolean(), "{cfg}");
 }
 
 /// A conversation sends its pictures with every turn: more than axum's own 2 MB goes through.

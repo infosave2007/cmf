@@ -178,14 +178,24 @@ const serverSettings = (() => {
     const activeIds = (info.device.cards || []).filter((x) => x.active).map((x) => x.index);
     const current = selected.length ? selected : (activeIds.length ? activeIds : cardChoices.map((x) => x.index));
     const selectedCards = cardChoices.filter((x) => current.includes(x.index));
-    const totalGb = Math.ceil(selectedCards.reduce((s, x) => s + (x.memory_total_mb || 0), 0) / 1024)
-      || Math.ceil((info.device.memory_limit_mb || 0) / 1024);
+    const maxCardGb = Math.ceil(selectedCards.reduce((m, x) => Math.max(m, x.memory_total_mb || 0), 0) / 1024)
+      || Math.ceil((c.memory_total_mb || info.device.memory_limit_mb || 0) / 1024);
     const gbVals = [...new Set([
       ...[2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32, 40, 48, 64, 80, 96, 112, 128, 160, 192, 256, 320, 384, 512]
-        .filter((n) => n <= Math.max(96, totalGb)),
-      ...(totalGb > 0 ? [totalGb] : []),
+        .filter((n) => n <= Math.max(32, maxCardGb)),
+      ...(maxCardGb > 0 ? [maxCardGb] : []),
     ])].sort((a, b) => a - b);
     const gb = gbVals.map((n) => [String(n * 1024), `${num(n)} ${t("unit.gb")}`]);
+    const cardSizes = selectedCards.map((x) => x.memory_total_mb || 0).filter((v) => v > 0);
+    const autoMemHint = cardSizes.length
+      ? (() => {
+          const lo = Math.min(...cardSizes) / 1024;
+          const hi = Math.max(...cardSizes) / 1024;
+          return lo === hi
+            ? `${num(lo, 1)} ${t("unit.gb")}`
+            : `${num(lo, 0)}–${num(hi, 0)} ${t("unit.gb")}`;
+        })()
+      : (info.device.memory_limit_mb ? `${num(info.device.memory_limit_mb / 1024, 1)} ${t("unit.gb")}` : "");
     let cardsField = null;
     if (cardChoices.length > 1) {
       const toggle = (idx) => {
@@ -215,8 +225,7 @@ const serverSettings = (() => {
       one("slots", t("tune.slots"), t("tune.slotsHelp"), [1, 2, 3, 4, 6, 8].map((n) => [String(n), num(n)]), num(now.slots), Number),
       one("device", t("tile.device"), t("tune.deviceHelp"), named(c.device, gpus), info.device.kind === "gpu" ? info.device.api : t("device.cpu")),
       cardsField,
-      c.memory || engine.memory_mb ? one("memory_mb", t("tune.memory"), t("tune.memoryHelp"), gb,
-        info.device.memory_limit_mb ? `${num(info.device.memory_limit_mb / 1024, 1)} ${t("unit.gb")}` : "", Number) : null,
+      c.memory || engine.memory_mb ? one("memory_mb", t("tune.memory"), t("tune.memoryHelp"), gb, autoMemHint, Number) : null,
       c.drafts.length ? one("drafts", t("tune.drafts"), t("tune.draftsHelp"), named(c.drafts, DRAFTS), draftHint) : null,
       depthChoices.length && engine.drafts !== "off" && engine.drafts !== "lookup"
         ? one("draft_depth", t("tune.draftDepth"), t("tune.draftDepthHelp"), depthChoices.map((n) => [String(n), num(n)]), "3", Number) : null,
@@ -224,7 +233,45 @@ const serverSettings = (() => {
         info.capabilities.vision ? t("tune.on") : t("tune.off")) : null,
       c.attention.length ? one("attention", t("tune.attention"), t("tune.attentionHelp"), named(c.attention, ATTENTION), "") : null,
       c.skill.length ? one("skill", t("tune.skill"), t("tune.skillHelp"), c.skill.map((s) => [s, s]), "") : null,
-      one("threads", t("tune.threads"), t("tune.threadsHelp"), threads, num(now.threads), Number))];
+      one("threads", t("tune.threads"), t("tune.threadsHelp"), threads, num(now.threads), Number)),
+      drawVramEstimate(selectedCards)].filter(Boolean);
+  }
+
+  function drawVramEstimate(selectedCards) {
+    const vm = data.vram_model;
+    if (!vm) return null;
+    if (engine.device === "0" || (engine.device === undefined && info.device.kind === "cpu")) return null;
+    const c = data.choices || {};
+    const now = data.now || {};
+    const mib = 1024 * 1024;
+    const gib = 1024 * mib;
+    const fmtGb = (b) => `${num(b / gib, 1)} ${t("unit.gb")}`;
+    const rawTotalsMb = selectedCards.length
+      ? selectedCards.map((x) => x.memory_total_mb || 0).filter((v) => v > 0)
+      : [c.memory_total_mb || info.device.memory_limit_mb || 0].filter((v) => v > 0);
+    if (!rawTotalsMb.length) return null;
+    const capBytes = engine.memory_mb ? engine.memory_mb * mib : Infinity;
+    const perCardAvail = rawTotalsMb.map((mb) => Math.min(mb * mib, capBytes));
+    const nCards = perCardAvail.length;
+    const minCardAvail = Math.min(...perCardAvail);
+    const totalAvail = perCardAvail.reduce((s, b) => s + b, 0);
+    const ctx = engine.context !== undefined ? engine.context : (now.context || 0);
+    const reqSlots = engine.slots !== undefined ? engine.slots : (now.slots || 1);
+    const effSlots = vm.single_gpu_slot ? 1 : reqSlots;
+    const kvBytes = (vm.kv_bytes_per_token * ctx + vm.fixed_state_bytes) * effSlots;
+    const reservePerCard = Math.min(gib, minCardAvail * 0.15);
+    const needBytes = vm.dense_base_bytes + kvBytes + reservePerCard * nCards;
+    const perCardNeed = (vm.dense_base_bytes + kvBytes) / nCards + reservePerCard;
+    const over = needBytes > totalAvail || perCardNeed > minCardAvail;
+    const msg = over
+      ? t("tune.vramEstWarn", { need: fmtGb(needBytes), avail: fmtGb(totalAvail) })
+      : vm.is_moe
+        ? t("tune.vramEstOk", { kv: fmtGb(kvBytes), avail: fmtGb(totalAvail), room: fmtGb(Math.max(0, totalAvail - needBytes)) })
+        : t("tune.vramEstDenseOk", { weights: fmtGb(vm.dense_base_bytes), kv: fmtGb(kvBytes), avail: fmtGb(totalAvail) });
+    return el("div", { class: `banner ${over ? "warn" : "good"} vram-est`, role: "status" },
+      el("b", {}, t("tune.vramEstTitle")),
+      el("span", {}, msg),
+      vm.single_gpu_slot && reqSlots > 1 ? el("small", {}, t("tune.vramEstSlotNote")) : null);
   }
 
   function drawModels() {
