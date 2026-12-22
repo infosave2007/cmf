@@ -18,9 +18,9 @@
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
 fn cortiq(args: &[&str]) -> Output {
@@ -372,7 +372,16 @@ fn ctc_and_rnnt_convert_and_transcribe() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no recognition head"));
 }
 
-/// `cortiq serve` of a model on a free loopback port, stopped when dropped.
+/// The port in the block `cortiq serve` prints once it listens.
+fn listening_port(stdout: &Path) -> Option<u16> {
+    let out = std::fs::read_to_string(stdout).ok()?;
+    out.contains("Press Ctrl+C to stop").then_some(())?;
+    let state = out.lines().find(|l| l.contains("Server state (JSON):"))?;
+    let (_, at) = state.split_once("http://127.0.0.1:")?;
+    at.split('/').next()?.parse().ok()
+}
+
+/// `cortiq serve` of a model on a loopback port of its own choice, stopped when dropped.
 struct Server {
     child: Child,
     port: u16,
@@ -380,16 +389,22 @@ struct Server {
 
 impl Server {
     fn start(model: &Path) -> Self {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // The server names its port once it listens: a free port looked up here could be taken before
+        // that, or answer a connection from a process that inherited the lookup's listener.
+        let stdout = model.with_extension("serve.out");
         let child = Command::new(env!("CARGO_BIN_EXE_cortiq"))
-            .args(["serve", model.to_str().unwrap(), "--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(["serve", model.to_str().unwrap(), "--host", "127.0.0.1", "--port", "0"])
             .envs([("CMF_GPU", "0"), ("CMF_THREADS", "4"), ("RUST_LOG", "warn")])
-            .stdout(Stdio::null())
+            .stdout(std::fs::File::create(&stdout).unwrap())
             .spawn()
             .expect("spawn cortiq serve");
-        let mut srv = Self { child, port };
+        let mut srv = Self { child, port: 0 };
         let t0 = Instant::now();
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        loop {
+            if let Some(port) = listening_port(&stdout) {
+                srv.port = port;
+                break;
+            }
             if let Some(status) = srv.child.try_wait().unwrap() {
                 panic!("cortiq serve exited early ({status})");
             }
