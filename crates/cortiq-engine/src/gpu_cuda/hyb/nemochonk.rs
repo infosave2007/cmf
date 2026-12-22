@@ -1219,10 +1219,59 @@ struct PromoTask {
     /// Columns of `w2` in the launches (`OWN_COLS` when this one has fewer).
     exp_dim: usize,
     is_prefetch: bool,
+    /// Event recorded on the card's compute stream right after clearing the
+    /// evicted slot's job-table entries. `promo_stream` waits on it before
+    /// overwriting `base_ptr`.
+    wait_ev: Option<cs::CUevent>,
+}
+
+// SAFETY: `CUevent` is an opaque CUDA driver handle valid across host threads
+// once created on the target card's context; ownership transfers to the worker
+// (or is destroyed immediately if enqueue fails).
+unsafe impl Send for PromoTask {}
+
+fn record_evict_event(stream: cs::CUstream) -> Res<cs::CUevent> {
+    let ev = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
+    if let Err(e) = unsafe { cu::event::record(ev, stream) } {
+        unsafe {
+            let _ = cu::event::destroy(ev);
+        }
+        return Err(derr(e));
+    }
+    Ok(ev)
+}
+
+fn destroy_event(ev: Option<cs::CUevent>) {
+    if let Some(e) = ev {
+        unsafe {
+            let _ = cu::event::destroy(e);
+        }
+    }
+}
+
+fn prefill_active_mask(picks: &[i32], e_cnt: usize) -> Vec<bool> {
+    let mut picked = vec![false; e_cnt];
+    for &p in picks {
+        let e = p as usize;
+        if e < e_cnt {
+            picked[e] = true;
+        }
+    }
+    picked
 }
 
 impl PromoTask {
-    fn new(li: usize, slot_idx: usize, new_e: usize, slot: &CacheSlot, [ew1, ew2]: [&QTensor; 2], cfg: &Cfg, is_prefetch: bool) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        li: usize,
+        slot_idx: usize,
+        new_e: usize,
+        slot: &CacheSlot,
+        [ew1, ew2]: [&QTensor; 2],
+        cfg: &Cfg,
+        is_prefetch: bool,
+        wait_ev: Option<cs::CUevent>,
+    ) -> Self {
         Self {
             li,
             slot_idx,
@@ -1238,6 +1287,7 @@ impl PromoTask {
             ew2_cols: ew2.cols(),
             exp_dim: cfg.exp_hidden_dim,
             is_prefetch,
+            wait_ev,
         }
     }
 }
@@ -5640,7 +5690,8 @@ impl AsyncPromoter {
                     let Ok(promo_stream) =
                         cu::stream::create(cu::stream::StreamKind::NonBlocking)
                     else {
-                        while rx.recv().is_ok() {
+                        while let Ok(task) = rx.recv() {
+                            destroy_event(task.wait_ev);
                             inf_w.fetch_sub(1, Ordering::Relaxed);
                         }
                         return;
@@ -5649,23 +5700,41 @@ impl AsyncPromoter {
                         unsafe {
                             let _ = cu::stream::destroy(promo_stream);
                         }
-                        while rx.recv().is_ok() {
+                        while let Ok(task) = rx.recv() {
+                            destroy_event(task.wait_ev);
                             inf_w.fetch_sub(1, Ordering::Relaxed);
                         }
                         return;
                     };
                     let promo_host = HostArena::new(stage_bytes + (128 << 10)).ok();
                     while let Ok(task) = rx.recv() {
-                        let res = repack_tiledp_on_stream(
-                            card_ctx,
-                            &card_hfx,
-                            promo_stream,
-                            promo_stage.ptr,
-                            promo_stage.bytes,
-                            promo_host.as_ref(),
-                            &model_w,
-                            &task,
-                        );
+                        let wait_res = match task.wait_ev {
+                            Some(ev) => unsafe { cs::cuStreamWaitEvent(promo_stream, ev, 0) }
+                                .result()
+                                .map_err(derr),
+                            None => Ok(()),
+                        };
+                        let res = match wait_res {
+                            Ok(()) => repack_tiledp_on_stream(
+                                card_ctx,
+                                &card_hfx,
+                                promo_stream,
+                                promo_stage.ptr,
+                                promo_stage.bytes,
+                                promo_host.as_ref(),
+                                &model_w,
+                                &task,
+                            ),
+                            Err(e) => Err(e),
+                        };
+                        if let Some(ev) = task.wait_ev {
+                            if res.is_err() {
+                                unsafe {
+                                    let _ = cu::stream::synchronize(promo_stream);
+                                }
+                            }
+                            destroy_event(Some(ev));
+                        }
                         let rp = match res {
                             Ok((j1, j2)) => ReadyPromo {
                                 ok: true,
@@ -5962,7 +6031,7 @@ fn update_cache_decode(
                     }
                     if let Some(sidx) = cache.free_slot(new_e, |_, s| promoter.can_accept(s.card, pq)) {
                         let [ew1, ew2] = &m_cpu.experts[new_e];
-                        let task = PromoTask::new(li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, false);
+                        let task = PromoTask::new(li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, false, None);
                         cache.free_count -= 1;
                         cache.slots[sidx].promoting = true;
                         cache.slots[sidx].prefetched_unused = false;
@@ -6033,7 +6102,7 @@ fn update_cache_decode(
                         }
                         let card = cache.slots[sidx].card;
                         let hj = std::mem::size_of::<HyJob>();
-                        {
+                        let ev = {
                             let _guard = if card > 0 {
                                 Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
                             } else {
@@ -6052,7 +6121,8 @@ fn update_cache_decode(
                                 cu::memset_d8_async(w2p + (prev * hj) as u64, 0, hj, stream)
                                     .map_err(derr)?;
                             }
-                        }
+                            record_evict_event(stream)?
+                        };
                         cache.homes[prev] = ExpHome::CpuPool;
                         cache.exp_to_slot[prev] = None;
                         if !use_tinylfu {
@@ -6063,8 +6133,14 @@ fn update_cache_decode(
                         cache.slots[sidx].prefetched_unused = false;
                         cache.inflight_exps[new_e] = true;
                         let [ew1, ew2] = &m_cpu.experts[new_e];
-                        let task = PromoTask::new(li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, false);
+                        let task = PromoTask::new(li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, false, Some(ev));
                         if !promoter.enqueue(task) {
+                            let _guard = if card > 0 {
+                                Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
+                            } else {
+                                None
+                            };
+                            destroy_event(Some(ev));
                             cache.free_count += 1;
                             cache.slots[sidx].promoting = false;
                             cache.inflight_exps[new_e] = false;
@@ -6166,6 +6242,7 @@ fn update_cache_prefill(
     m_cpu: &crate::nemochonk::MoeLayer,
     cfg: &Cfg,
     mut freq: Vec<(usize, usize)>,
+    picks: &[i32],
     cache_mtx: &Mutex<LayerExpCache>,
 ) -> Res<()> {
     let mut cache = cache_mtx.lock().unwrap();
@@ -6178,6 +6255,14 @@ fn update_cache_prefill(
     }
     cache.tick += 1;
     let tick = cache.tick;
+    let active_picked = prefill_active_mask(picks, cache.homes.len());
+    for (e, &is_active) in active_picked.iter().enumerate() {
+        if is_active
+            && let Some(sidx) = cache.exp_to_slot[e]
+        {
+            cache.slots[sidx].last_used = tick;
+        }
+    }
     for &(e, cnt) in &freq {
         if e < cache.hit_count.len() {
             cache.hit_count[e] = cache.hit_count[e].saturating_add(cnt as u32);
@@ -6215,7 +6300,7 @@ fn update_cache_prefill(
                             && s.bytes >= cache.need[e]
                             && s.last_used + 2 <= tick
                             && promoter.can_accept(s.card, promo_q_prefill())
-                            && s.resident.is_some()
+                            && s.resident.is_some_and(|re| re >= active_picked.len() || !active_picked[re])
                     })
                     .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.bytes, s.last_used))
                     .map(|(i, _)| i);
@@ -6230,7 +6315,7 @@ fn update_cache_prefill(
                     }
                     let card = cache.slots[sidx].card;
                     let hj = std::mem::size_of::<HyJob>();
-                    {
+                    let ev = {
                         let _guard = if card > 0 {
                             Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
                         } else {
@@ -6249,14 +6334,21 @@ fn update_cache_prefill(
                             cu::memset_d8_async(w2p + (prev * hj) as u64, 0, hj, stream)
                                 .map_err(derr)?;
                         }
-                    }
+                        record_evict_event(stream)?
+                    };
                     cache.homes[prev] = ExpHome::CpuPool;
                     cache.exp_to_slot[prev] = None;
                     cache.slots[sidx].resident = None;
                     cache.slots[sidx].promoting = true;
                     cache.inflight_exps[e] = true;
-                    let task = PromoTask::new(li, sidx, e, &cache.slots[sidx], [ew1, ew2], cfg, false);
+                    let task = PromoTask::new(li, sidx, e, &cache.slots[sidx], [ew1, ew2], cfg, false, Some(ev));
                     if !promoter.enqueue(task) {
+                        let _guard = if card > 0 {
+                            Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
+                        } else {
+                            None
+                        };
+                        destroy_event(Some(ev));
                         cache.free_count += 1;
                         cache.slots[sidx].promoting = false;
                         cache.inflight_exps[e] = false;
@@ -6283,7 +6375,7 @@ fn update_cache_prefill(
                 continue;
             }
             if let Some(sidx) = cache.free_slot(e, |_, s| promoter.can_accept(s.card, promo_q_prefill())) {
-                let task = PromoTask::new(li, sidx, e, &cache.slots[sidx], [ew1, ew2], cfg, false);
+                let task = PromoTask::new(li, sidx, e, &cache.slots[sidx], [ew1, ew2], cfg, false, None);
                 cache.free_count -= 1;
                 cache.slots[sidx].promoting = true;
                 cache.inflight_exps[e] = true;
@@ -6571,9 +6663,10 @@ fn enqueue_lookahead_prefetch(
             break;
         };
         let card = cache.slots[sidx].card;
-        let prev_opt = if is_evict {
+        let hj = std::mem::size_of::<HyJob>();
+        let (prev_opt, wait_ev) = if is_evict {
             let prev = cache.slots[sidx].resident.unwrap();
-            {
+            let ev = {
                 let _guard = if card > 0 {
                     Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
                 } else {
@@ -6590,20 +6683,27 @@ fn enqueue_lookahead_prefetch(
                     cu::memset_d8_async(w1p + (prev * hj) as u64, 0, hj, stream).map_err(derr)?;
                     cu::memset_d8_async(w2p + (prev * hj) as u64, 0, hj, stream).map_err(derr)?;
                 }
-            }
+                record_evict_event(stream)?
+            };
             cache.homes[prev] = ExpHome::CpuPool;
             cache.exp_to_slot[prev] = None;
             cache.slots[sidx].resident = None;
-            Some(prev)
+            (Some(prev), Some(ev))
         } else {
             cache.free_count -= 1;
-            None
+            (None, None)
         };
         cache.slots[sidx].promoting = true;
         cache.slots[sidx].prefetched_unused = false;
         cache.inflight_exps[new_e] = true;
-        let task = PromoTask::new(target_li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, true);
+        let task = PromoTask::new(target_li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, true, wait_ev);
         if !promoter.enqueue(task) {
+            let _guard = if wait_ev.is_some() && card > 0 {
+                Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
+            } else {
+                None
+            };
+            destroy_event(wait_ev);
             cache.slots[sidx].promoting = false;
             cache.inflight_exps[new_e] = false;
             if prev_opt.is_none() {
@@ -8113,6 +8213,7 @@ unsafe fn run_step(
                                 shared_done = true;
                             }
                             let mut prefill_freq: Option<Vec<(usize, usize)>> = None;
+                            let mut prefill_picks: Vec<i32> = Vec::new();
                             let mut had_cpu_work = false;
                             if cpu_overflow {
                                 let mut scr = d.cpu_scr.lock().unwrap();
@@ -8145,6 +8246,7 @@ unsafe fn run_step(
                                         }
                                     }
                                     prefill_freq = Some(fq);
+                                    prefill_picks.extend_from_slice(&scr.pidx[..nk.min(scr.pidx.len())]);
                                 }
                                 if had_cpu_work {
                                     push_extra_acc(c, d, cfg, n, &scr.extra)?;
@@ -8184,7 +8286,7 @@ unsafe fn run_step(
                             )?;
                             wmul(c, hfx, b, &m.mats[1], b.m16.ptr, d.ffn_out.ptr, n)?;
                             if let (Some(cache_mtx), Some(fq)) = (&m.cache, prefill_freq) {
-                                update_cache_prefill(c, d, li, m, m_cpu, cfg, fq, cache_mtx)?;
+                                update_cache_prefill(c, d, li, m, m_cpu, cfg, fq, &prefill_picks, cache_mtx)?;
                             }
                         }
                     } else {
@@ -9614,7 +9716,7 @@ pub(in crate::gpu_cuda) fn reset(seq_id: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::slots_by_use;
+    use super::{prefill_active_mask, slots_by_use};
 
     #[test]
     fn slots_go_where_the_experts_are_used() {
@@ -9624,5 +9726,11 @@ mod tests {
         // more slots than experts ever used: the rest is shared evenly
         assert_eq!(slots_by_use(&[&a, &b], 11), [7.0, 4.0]);
         assert_eq!(slots_by_use(&[&[0; 4], &[0; 4]], 6), [3.0, 3.0]);
+    }
+
+    #[test]
+    fn prefill_active_mask_ignores_oob_and_marks_picked() {
+        let mask = prefill_active_mask(&[0, 3, -1, 9, 3, 5], 6);
+        assert_eq!(mask, vec![true, false, false, true, false, true]);
     }
 }

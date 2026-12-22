@@ -653,6 +653,31 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Check whether CUDA entered an unrecoverable sticky error state (e.g.
+/// `CUDA_ERROR_ILLEGAL_ADDRESS`). When fatal, schedule a clean non-zero exit
+/// so a supervisor (`systemd` `Restart=on-failure`) restarts the server instead
+/// of leaving it hung at GPU 0%.
+fn maybe_exit_on_poisoned_cuda(ticket: Option<&Ticket>) -> Option<Response> {
+    let reason = cortiq_engine::gpu::cuda_poisoned()?;
+    let msg = format!("CUDA context entered an unrecoverable error state ({reason}); restarting server");
+    tracing::error!("{msg}");
+    if let Some(t) = ticket {
+        t.failed(&msg);
+    }
+    if std::env::var("CMF_CUDA_EXIT_ON_FATAL").as_deref() != Ok("0") {
+        static EXIT_ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        EXIT_ONCE.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("cuda-fatal-exit".into())
+                .spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    std::process::exit(70);
+                });
+        });
+    }
+    Some(error_response(StatusCode::INTERNAL_SERVER_ERROR, msg))
+}
+
 /// Run one generation on the shared pipeline (blocking thread).
 /// Returns the result, wall-clock milliseconds and the router-v2 decision
 /// (`route_text` = the text a router-v2 file routes on: the last user
@@ -681,6 +706,9 @@ pub(crate) async fn run_generation(
     pre_decision: Option<PreDecision>,
     ticket: Option<Ticket>,
 ) -> Result<(GenerateResult, f64, Option<RouteDecision>, streaming::Timings), Response> {
+    if let Some(resp) = maybe_exit_on_poisoned_cuda(ticket.as_ref()) {
+        return Err(resp);
+    }
     let started = std::time::Instant::now();
     // The first new token closes the prompt's time, as llama-server counts it.
     let first = std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
@@ -842,6 +870,9 @@ pub(crate) async fn run_generation(
     cancel_guard.armed = false;
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if let Some(resp) = maybe_exit_on_poisoned_cuda(ticket.as_ref()) {
+        return Err(resp);
+    }
     match outcome {
         Ok(Ok((mut result, timings))) => {
             for line in timings.lines() {
@@ -950,6 +981,9 @@ async fn run_classification(
     .await;
     cancel_guard.armed = false;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if let Some(resp) = maybe_exit_on_poisoned_cuda(None) {
+        return Err(resp);
+    }
     match outcome {
         Ok(classification) => Ok((classification, elapsed_ms)),
         Err(join_err) => {
@@ -1504,6 +1538,10 @@ pub(crate) async fn prepare_chat(
         ($resp:expr) => {
             return ChatPrepOutcome::Error($resp)
         };
+    }
+
+    if let Some(resp) = maybe_exit_on_poisoned_cuda(ticket) {
+        bail_prep!(resp);
     }
 
     req.fill(&state.settings.answers());

@@ -9303,6 +9303,10 @@ impl Pipeline {
         // ── Decode ──
         let mut next_pos = input_ids.len();
         'decode: while generated < max_tokens {
+            if let Some(reason) = crate::gpu::cuda_poisoned() {
+                self.finish_generation(&mut mtp, &mut router, true);
+                return Err(format!("CUDA context error: {reason}"));
+            }
             if self
                 .graph_failed
                 .swap(false, std::sync::atomic::Ordering::Relaxed)

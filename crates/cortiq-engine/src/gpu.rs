@@ -2046,6 +2046,16 @@ pub fn cuda_card_choices() -> Vec<(usize, String, u64)> {
     Vec::new()
 }
 
+/// If the CUDA context entered an unrecoverable sticky error state, return the reason.
+pub fn cuda_poisoned() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    {
+        return crate::gpu_cuda::cuda_poisoned();
+    }
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
 /// Sealed O(1) device mirror count and logical bytes for one pipeline id.
 /// Zero is returned when wgpu is unavailable or the sequence has not reached
 /// an O(1) seal yet.

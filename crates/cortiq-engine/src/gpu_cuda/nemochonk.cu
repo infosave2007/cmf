@@ -1322,8 +1322,10 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
     for (int e = tid; e < E; e += blockDim.x) {
         const float l = lg[e];
         const float s = sigmoidf(l);
-        sig_v[e] = s;
-        sel_v[e] = bias_in_score ? (s + bias[e]) : (l + bias[e]);
+        const float safe_s = isnan(s) ? 0.0f : s;
+        const float raw_sel = bias_in_score ? (safe_s + bias[e]) : (l + bias[e]);
+        sig_v[e] = safe_s;
+        sel_v[e] = isnan(raw_sel) ? -1e37f : raw_sel;
     }
     __syncthreads();
 
@@ -1332,7 +1334,7 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
         float best_sel = -1e38f;
         for (int e = tid; e < E; e += blockDim.x) {
             const float sv = sel_v[e];
-            if (sv > best_sel || (sv == best_sel && e < best_e)) {
+            if (best_e == 0x7fffffff || sv > best_sel || (sv == best_sel && e < best_e)) {
                 best_sel = sv;
                 best_e = e;
             }
@@ -1341,7 +1343,7 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor_sync(FULL, best_sel, o);
             const int oe = __shfl_xor_sync(FULL, best_e, o);
-            if (ov > best_sel || (ov == best_sel && oe < best_e)) {
+            if (best_e == 0x7fffffff || (oe != 0x7fffffff && (ov > best_sel || (ov == best_sel && oe < best_e)))) {
                 best_sel = ov;
                 best_e = oe;
             }
@@ -1358,12 +1360,13 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
             for (int o = 16; o > 0; o >>= 1) {
                 const float ov = __shfl_xor_sync(FULL, bv, o);
                 const int oe = __shfl_xor_sync(FULL, be, o);
-                if (ov > bv || (ov == bv && oe < be)) {
+                if (be == 0x7fffffff || (oe != 0x7fffffff && (ov > bv || (ov == bv && oe < be)))) {
                     bv = ov;
                     be = oe;
                 }
             }
             if (lane == 0) {
+                if (be < 0 || be >= E) be = p % E;
                 chosen_e[p] = be;
                 chosen_w[p] = sig_v[be];
                 sel_v[be] = -1e38f;
@@ -1377,7 +1380,8 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
         for (int p = 0; p < top_k; p++) wsum += chosen_w[p];
         const float inv = (1.0f / fmaxf(wsum, 1e-20f)) * routed_scale;
         const int idx = t * top_k + tid;
-        const int e = chosen_e[tid];
+        int e = chosen_e[tid];
+        if (e < 0 || e >= E) e = tid % E;
         pidx[idx] = e;
         pwt[idx] = chosen_w[tid] * inv;
 
@@ -1725,6 +1729,14 @@ extern "C" __global__ void nc_remote_decode_jobs(const int* __restrict__ pidx,
     if (t >= n || tid >= top_k) return;
     const int idx = t * top_k + tid;
     const int e = pidx[idx];
+    if (e < 0) {
+        HyJob jz = {};
+        jz.blk0 = idx * bpj_w1;
+        w1_act[idx] = jz;
+        jz.blk0 = idx * bpj_w2;
+        w2_act[idx] = jz;
+        return;
+    }
 
     HyJob j1 = w1_tab[e];
     j1.blk0 = idx * bpj_w1;
