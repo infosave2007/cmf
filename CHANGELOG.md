@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Nemotron-H (Nemotron 3 Nano, Cascade-3) on CUDA: in a build with `--features cuda`, `CMF_GPU=cuda` runs `run` and `serve`
+  on an NVIDIA card through kernels of its own (`gpu_cuda/nemotron`) over the same weights (perplexity 4.375 against the
+  wgpu frame's 4.371). The routed experts the card does not hold are computed on the processor while the card computes
+  its own (Qwen4's split); the held set follows the conversation (NemoChonk's TinyLFU cache: a miss used twice takes the
+  place of a rarer expert, copied from the file's pages, which are pinned where they lie when they fit in half the RAM);
+  a prompt's experts with two or more rows cross the bus once and run on the card. RTX 3060 12 GB, q4tp, `serve` at
+  contexts 0 / 1K / 4K / 15K: decode 74.6 / 74.8 / 68.8 / 63.1 tok/s (Vulkan 35.4 / 34.7 / 31.8 / 25.7), prompt
+  223 / 301 / 304 / 271 tok/s (Vulkan 96 / 154 / 159 / 144). `CMF_NEMO_CUDA=0`: the wgpu frame instead;
+  `CMF_NEMO_CACHE=0`: the held set stays as placed.
+- Nemotron-H on wgpu: a card short of memory keeps part of the routed experts' layers in host memory the card reads
+  (`CMF_NEMO_EXPERT_GB`); RTX 3060 `serve` decode 25.8 / 32.1 / 30.8 / 10.6 → 35.4 / 34.7 / 31.8 / 25.7 tok/s at the
+  same contexts, prompt 51–75 → 96–159 tok/s.
+- A routing profile beside a Nemotron-H file (`<model>.profile`, or `CMF_NEMO_PROFILE`) places each layer's most used
+  experts on the card first; `CMF_NEMO_PROFILE_SAVE` writes one.
+
 ## [0.9.60] — 2026-12-21
 
 ### Added

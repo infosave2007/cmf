@@ -4820,6 +4820,22 @@ impl ExpertProfile {
         }
     }
 
+    /// A profile of routing `counts` `[layer · expert]` over `tokens` (Nemotron-H's frame keeps them too).
+    pub(crate) fn from_counts(n_layers: usize, n_experts: usize, counts: Vec<u32>, tokens: u64) -> Self {
+        debug_assert_eq!(counts.len(), n_layers * n_experts);
+        Self {
+            n_layers,
+            n_experts,
+            counts,
+            tokens,
+        }
+    }
+
+    /// Routing counts `[layer · expert]`.
+    pub(crate) fn counts(&self) -> &[u32] {
+        &self.counts
+    }
+
     pub(crate) fn load(path: &str, n_layers: usize, n_experts: usize) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         // Strata's expert profile (`STRP`, version 1): five u32 (version, layers, experts, slots wanted,
@@ -4861,7 +4877,7 @@ impl ExpertProfile {
         })
     }
 
-    fn save(&self, path: &str) {
+    pub(crate) fn save(&self, path: &str) {
         let mut out = Vec::with_capacity(32 + self.counts.len() * 4);
         out.extend_from_slice(Self::MAGIC);
         out.extend_from_slice(&(self.n_layers as u64).to_le_bytes());

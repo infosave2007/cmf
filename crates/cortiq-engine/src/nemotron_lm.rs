@@ -54,6 +54,39 @@ pub fn context() -> usize {
         .unwrap_or(65536)
 }
 
+/// The routing profile a partial device bank starts from: `CMF_NEMO_PROFILE`
+/// (empty: none), else `<model>.profile` beside the file (Qwen4's format;
+/// `CMF_NEMO_PROFILE_SAVE` writes one). Each MoE layer's bank is filled with
+/// its most used experts, and the layers that use more experts get more slots.
+#[cfg(feature = "gpu")]
+fn load_profile(model: &CmfModel, stack: &mut NemotronH) {
+    let path = match std::env::var("CMF_NEMO_PROFILE") {
+        Ok(p) if p.trim().is_empty() => return,
+        Ok(p) => std::path::PathBuf::from(p.trim()),
+        Err(_) => model.path.with_extension("profile"),
+    };
+    let n_exp = stack.g.n_exp;
+    let n_moe = stack
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.mixer, crate::nemotron_h::Mixer::Moe(_)))
+        .count();
+    let Some(p) = crate::qwen4_exp::ExpertProfile::load(&path.to_string_lossy(), n_moe, n_exp) else {
+        return;
+    };
+    let c = p.counts();
+    stack.hot = (0..n_moe)
+        .map(|m| {
+            let row = &c[m * n_exp..(m + 1) * n_exp];
+            let mut e: Vec<usize> = (0..n_exp).filter(|&e| row[e] > 0).collect();
+            e.sort_by(|&a, &b| row[b].cmp(&row[a]).then(a.cmp(&b)));
+            e
+        })
+        .collect();
+    stack.route_counts = Some(c.to_vec());
+    tracing::info!("nemotron: routing profile {}", path.display());
+}
+
 pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Lm, State), CmfError> {
     let err = |e: String| CmfError::Parse(format!("{ARCH_NAME}: {e}"));
     let cfg = model
@@ -99,6 +132,8 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Lm, State), CmfE
             })
             .collect();
     }
+    #[cfg(feature = "gpu")]
+    load_profile(model, &mut stack);
     let host = stack.new_state();
     let lm = Lm {
         stack: Arc::new(stack),
