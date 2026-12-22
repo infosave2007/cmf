@@ -1059,6 +1059,10 @@ pub(crate) mod qwen4;
 mod hyb;
 mod libs;
 
+/// Nemotron-H (Cascade-3) a position at a time on the card; declared after
+/// `kargs!`, which it uses.
+pub(crate) mod nemotron;
+
 /// Hy4-flash SFq calibration on the hybrid's small path: arm the capture of
 /// `layers` latent routed FFNs (`dim` wide latent, `ne` experts).
 pub fn hy4_capture_begin(layers: usize, dim: usize, ne: usize) -> bool {
