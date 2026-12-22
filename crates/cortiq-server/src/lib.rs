@@ -273,12 +273,13 @@ fn capabilities(st: &AppState) -> serde_json::Value {
     let tekken_think = tekken_chat
         && st.tokenizer.token_to_id("[THINK]").is_some()
         && st.tokenizer.token_to_id("[/THINK]").is_some();
+    let tekken_effort = tekken_chat && st.tokenizer.token_to_id("[MODEL_SETTINGS]").is_some();
     let tools = dsv41 || tekken_tools || template("tool");
     serde_json::json!({
         "tools": tools,
         "responses": true,
         "vision": dsv41 || qwen4_vis || nc_vis || mg_vis || other_vis,
-        "reasoning_effort": dsv41,
+        "reasoning_effort": dsv41 || tekken_effort,
         // `enable_thinking: false` is an answer at once, not a reasoning
         // model with its first word taken away.
         "thinking_switch": dsv41 || tekken_think || template("enable_thinking"),

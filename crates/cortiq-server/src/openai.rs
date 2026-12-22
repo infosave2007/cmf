@@ -1350,11 +1350,15 @@ fn template_reasoning_effort(
     tokenizer: &cortiq_engine::tokenizer::Tokenizer,
     req: &ChatCompletionsRequest,
 ) -> Option<String> {
-    if !tokenizer
+    let reads_effort = tokenizer
         .chat_template
         .as_deref()
         .is_some_and(cortiq_engine::tokenizer::template_reads_reasoning_effort)
-    {
+        || (tokenizer.chat_template.is_none()
+            && tokenizer.is_tekken()
+            && tokenizer.token_to_id("[INST]").is_some()
+            && tokenizer.token_to_id("[MODEL_SETTINGS]").is_some());
+    if !reads_effort {
         return None;
     }
     req.reasoning_effort
@@ -3838,6 +3842,67 @@ mod tests {
         assert_eq!(template_reasoning_effort(&tok, &field).as_deref(), Some("high"));
         assert_eq!(template_reasoning_effort(&tok, &kwargs).as_deref(), Some("low"));
         assert_eq!(template_reasoning_effort(&tok, &req(serde_json::json!({}))), None);
+    }
+
+    #[test]
+    fn reasoning_effort_reaches_tekken_model_settings() {
+        let req = |extra: serde_json::Value| -> ChatCompletionsRequest {
+            let mut body = serde_json::json!({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}]
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(body).unwrap()
+        };
+        let tk = serde_json::json!({
+            "config": {
+                "pattern": "\\s+|[^\\s]+",
+                "default_num_special_tokens": 16,
+                "num_vocab_tokens": 32,
+                "version": "v15"
+            },
+            "vocab": [
+                {"rank": 0, "token_bytes": "YQ==", "token_str": "a"}
+            ],
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>", "is_control": true},
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 3, "token_str": "[INST]", "is_control": true},
+                {"rank": 4, "token_str": "[/INST]", "is_control": true},
+                {"rank": 5, "token_str": "[MODEL_SETTINGS]", "is_control": true},
+                {"rank": 6, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
+            ]
+        });
+        let tok = cortiq_engine::tokenizer::Tokenizer::from_json(&tk.to_string()).unwrap();
+        let field = req(serde_json::json!({"reasoning_effort": "medium"}));
+        let kwargs = req(serde_json::json!({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}));
+        assert_eq!(template_reasoning_effort(&tok, &field).as_deref(), Some("medium"));
+        assert_eq!(template_reasoning_effort(&tok, &kwargs).as_deref(), Some("xhigh"));
+        assert_eq!(template_reasoning_effort(&tok, &req(serde_json::json!({}))), None);
+
+        // Tekken without [MODEL_SETTINGS] ignores reasoning_effort.
+        let tk_no_ms = serde_json::json!({
+            "config": {
+                "pattern": "\\s+|[^\\s]+",
+                "default_num_special_tokens": 16,
+                "num_vocab_tokens": 32,
+                "version": "v15"
+            },
+            "vocab": [
+                {"rank": 0, "token_bytes": "YQ==", "token_str": "a"}
+            ],
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>", "is_control": true},
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 3, "token_str": "[INST]", "is_control": true},
+                {"rank": 4, "token_str": "[/INST]", "is_control": true}
+            ]
+        });
+        let tok_no_ms = cortiq_engine::tokenizer::Tokenizer::from_json(&tk_no_ms.to_string()).unwrap();
+        assert_eq!(template_reasoning_effort(&tok_no_ms, &field), None);
     }
 
     #[test]
