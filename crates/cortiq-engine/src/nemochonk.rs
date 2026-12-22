@@ -1630,6 +1630,9 @@ pub fn forward_token(
     if card_run(globals, layers, cfg, state, &[token_id], position, want_logits, logits, media) {
         return;
     }
+    if crate::gpu::cuda_poisoned().is_some() {
+        return;
+    }
     host_catch_up(globals, layers, cfg, state, position, pool, media);
     host_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits, media);
 }
@@ -1651,6 +1654,9 @@ pub fn forward_prompt(
     }
     if card_run(globals, layers, cfg, state, ids, start, true, logits, media) {
         return ids.len();
+    }
+    if crate::gpu::cuda_poisoned().is_some() {
+        return 0;
     }
     host_catch_up(globals, layers, cfg, state, start, pool, media);
     host_prompt(globals, layers, cfg, state, ids, start, pool, logits, media)
@@ -1759,6 +1765,7 @@ pub fn spec_round(
     mut pick: Option<SpecPick<'_>>,
 ) -> Option<SpecRound> {
     if !crate::gpu::cuda_active()
+        || crate::gpu::cuda_poisoned().is_some()
         || std::env::var("CMF_NC_SPEC").as_deref() == Ok("0")
         || std::env::var("CMF_MTP").as_deref() == Ok("0")
         || next_pos == 0

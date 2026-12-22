@@ -45,8 +45,44 @@ const ATTN_SRC: &str = include_str!("gpu_cuda/attn.cu");
 
 type Res<T> = Result<T, String>;
 
+static CUDA_POISONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CUDA_POISON_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Driver results that permanently poison the CUDA context until process exit.
+pub(crate) fn is_fatal_cuda_result(r: cs::CUresult) -> bool {
+    matches!(
+        r,
+        cs::CUresult::CUDA_ERROR_ILLEGAL_ADDRESS
+            | cs::CUresult::CUDA_ERROR_MISALIGNED_ADDRESS
+            | cs::CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION
+            | cs::CUresult::CUDA_ERROR_LAUNCH_FAILED
+            | cs::CUresult::CUDA_ERROR_HARDWARE_STACK_ERROR
+            | cs::CUresult::CUDA_ERROR_ECC_UNCORRECTABLE
+            | cs::CUresult::CUDA_ERROR_INVALID_PC
+            | cs::CUresult::CUDA_ERROR_ASSERT
+            | cs::CUresult::CUDA_ERROR_CONTEXT_IS_DESTROYED
+    )
+}
+
+/// If the CUDA context hit an unrecoverable sticky error, return its message.
+pub fn cuda_poisoned() -> Option<String> {
+    if !CUDA_POISONED.load(Ordering::Acquire) {
+        return None;
+    }
+    CUDA_POISON_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 fn derr(e: cu::DriverError) -> String {
-    format!("CUDA driver: {e}")
+    let msg = format!("CUDA driver: {e}");
+    if is_fatal_cuda_result(e.0) {
+        tracing::error!("fatal unrecoverable CUDA context error: {e}");
+        let mut r = CUDA_POISON_REASON.lock().unwrap_or_else(|p| p.into_inner());
+        if r.is_none() {
+            *r = Some(msg.clone());
+        }
+        CUDA_POISONED.store(true, Ordering::Release);
+    }
+    msg
 }
 
 /// `CMF_GPU=cuda` selects this backend (the facade asks before `enabled()`).
@@ -54,9 +90,9 @@ pub fn selected() -> bool {
     matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda"))
 }
 
-/// Selected and the context came up.
+/// Selected, not poisoned by a fatal error, and the context came up.
 pub fn enabled() -> bool {
-    selected() && ctx().is_some()
+    selected() && !CUDA_POISONED.load(Ordering::Acquire) && ctx().is_some()
 }
 
 fn debug() -> bool {
@@ -5285,5 +5321,16 @@ mod tests {
         c.sync().unwrap();
         let e = worst_rel(&y, &host);
         assert!(e < 2e-5, "f16 {rows}x{cols} split-K: off by {e:e}");
+    }
+
+    #[test]
+    fn fatal_cuda_result_classifies_sticky_context_errors() {
+        assert!(is_fatal_cuda_result(cs::CUresult::CUDA_ERROR_ILLEGAL_ADDRESS));
+        assert!(is_fatal_cuda_result(cs::CUresult::CUDA_ERROR_MISALIGNED_ADDRESS));
+        assert!(is_fatal_cuda_result(cs::CUresult::CUDA_ERROR_ILLEGAL_INSTRUCTION));
+        assert!(is_fatal_cuda_result(cs::CUresult::CUDA_ERROR_LAUNCH_FAILED));
+        assert!(is_fatal_cuda_result(cs::CUresult::CUDA_ERROR_CONTEXT_IS_DESTROYED));
+        assert!(!is_fatal_cuda_result(cs::CUresult::CUDA_ERROR_OUT_OF_MEMORY));
+        assert!(!is_fatal_cuda_result(cs::CUresult::CUDA_ERROR_INVALID_VALUE));
     }
 }
