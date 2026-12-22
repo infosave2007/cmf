@@ -93,6 +93,7 @@ const serverSettings = (() => {
       wait = null;
       told = j.trouble ? { ok: false, text: t("tune.failed", { e: j.trouble }) } : { ok: true, text: t("tune.done", { s: secs(took) }) };
       take(j);
+      autoTune.load();
       await poll();
       loadMasks();
       render();
@@ -135,7 +136,8 @@ const serverSettings = (() => {
     return field(name, help, set, back, input);
   }
 
-  const locked = () => !!data.refused || !!wait;
+  /** Nothing to change: not from here, or not while the server starts or auto-tune has the settings. */
+  const locked = () => !!data.refused || !!wait || autoTune.running();
 
   function drawAnswers() {
     const a = data.answers, own = data.model_answers;
@@ -282,7 +284,7 @@ const serverSettings = (() => {
 
   function render() {
     if (view !== "tune" || !texts.en || !info) return;
-    const busy = !!wait;
+    const busy = !!wait, held = busy || autoTune.running();
     $("tune-wait").hidden = !busy;
     if (busy) $("tune-wait-text").textContent = t("tune.loading", { m: wait.name, s: span(Math.round((Date.now() - wait.since) / 1000)) });
     $("tune-form").hidden = !data;
@@ -293,14 +295,14 @@ const serverSettings = (() => {
     $("tune-note").textContent = bar ? bar.text : "";
     $("tune-note").className = `banner ${bar && bar.ok ? "good" : "bad"}`;
 
-    draw("tune-answers", [lang, data.start, data.answers, data.refused, busy], drawAnswers);
+    draw("tune-answers", [lang, data.start, data.answers, data.refused, held], drawAnswers);
     const managed = !!data.engine;
     $("tune-engine-card").hidden = !managed;
     $("tune-command-card").hidden = !data.command;
     $("tune-models-card").hidden = !(data.models && data.models.length > 1);
     if (!managed) return;
-    draw("tune-engine", [lang, data.start, engine, info.device.memory_limit_mb, info.device.api, data.refused, busy], drawEngine);
-    if (data.models) draw("tune-models", [lang, data.models, model, busy], drawModels);
+    draw("tune-engine", [lang, data.start, engine, info.device.memory_limit_mb, info.device.api, data.refused, held], drawEngine);
+    if (data.models) draw("tune-models", [lang, data.models, model, held], drawModels);
     const n = changed().length, other = otherModel();
     $("tune-apply").disabled = $("tune-undo").disabled = !n || locked();
     $("tune-changes").textContent = n ? t("tune.changes", { n: num(n) }) : t("tune.noChanges");

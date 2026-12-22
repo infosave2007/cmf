@@ -189,6 +189,17 @@ impl Host for Keeper {
     fn command(&self, plan: &Plan) -> String {
         command_line(std::env::args_os().skip(1).collect(), plan, cfg!(windows))
     }
+
+    fn keep(&self, model: &Path, engine: &Engine) -> Result<(), String> {
+        let file = file().ok_or("no home directory to keep the settings in")?;
+        update(&file, model, |s| s.engine = engine.clone())
+    }
+
+    fn settled(&self) {
+        if role().as_deref() == Some("child") {
+            note(&Notes { ready: true, open: true, ..Notes::default() });
+        }
+    }
 }
 
 /// The command that starts the server as it runs: this start's own arguments
@@ -244,7 +255,10 @@ struct Order {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Notes {
+    /// The settings work: a server that ends now stays ended.
     ready: bool,
+    /// The port is open. With settings only tried out this is not `ready` yet.
+    open: bool,
     error: Option<String>,
     next: Option<Plan>,
 }
@@ -254,6 +268,7 @@ pub struct Start {
     pub answers: Answers,
     pub trouble: Option<String>,
     child: bool,
+    began: std::time::Instant,
     /// Names this start set for itself, not for the next one.
     own: Vec<&'static str>,
 }
@@ -262,6 +277,7 @@ pub struct Start {
 /// when it asked for the start; else the command line's and, where it says
 /// nothing, the saved ones.
 pub fn prepare(model: &mut String, skill: &mut Option<String>, o1: &mut Option<String>, use_saved: bool) -> Start {
+    let began = std::time::Instant::now();
     let order = (role().as_deref() == Some("child")).then(|| var(PLAN)).flatten().and_then(|p| serde_json::from_str::<Order>(&p).ok());
     let own = ["CMF_EMBRYO_RESIDENT"].into_iter().filter(|k| std::env::var_os(k).is_none()).collect();
     // SAFETY (the set_var of both arms): startup, before any pipeline or pool exists.
@@ -281,7 +297,7 @@ pub fn prepare(model: &mut String, skill: &mut Option<String>, o1: &mut Option<S
             std::process::exit(0);
         });
         let answers = saved(&plan.model).map(|s| s.answers).unwrap_or_default();
-        return Start { plan, answers, trouble, child: true, own };
+        return Start { plan, answers, trouble, child: true, began, own };
     }
     let mut asked = given();
     asked.skill = skill.clone();
@@ -302,17 +318,26 @@ pub fn prepare(model: &mut String, skill: &mut Option<String>, o1: &mut Option<S
     {
         println!("  Settings saved on the web page: in force ({}; --no-saved leaves them out)", f.display());
     }
-    Start { plan: Plan { model: PathBuf::from(&*model), engine }, answers: kept.answers, trouble: None, child: false, own }
+    let plan = Plan { model: PathBuf::from(&*model), engine, ..Plan::default() };
+    Start { plan, answers: kept.answers, trouble: None, child: false, began, own }
 }
 
 impl Start {
+    /// How long the start has taken so far.
+    pub fn took_ms(&self) -> u64 {
+        self.began.elapsed().as_millis() as u64
+    }
+
     /// The port is open: these settings work, and are kept when they came
-    /// from the page.
+    /// from the page and are no trial.
     pub fn ready(&self) {
         if !self.child {
             return;
         }
-        note(&Notes { ready: true, ..Notes::default() });
+        note(&Notes { ready: !self.plan.trial, open: true, ..Notes::default() });
+        if self.plan.trial {
+            return;
+        }
         if let Some(f) = file()
             && let Err(e) = update(&f, &self.plan.model, |s| s.engine = self.plan.engine.clone())
         {
@@ -330,10 +355,14 @@ impl Start {
     /// Close this process for one that runs `next`.
     pub fn hand_over(self, next: Plan) -> anyhow::Error {
         println!();
-        println!("  New settings from the web page: starting again");
+        if next.trial {
+            println!("  Auto-tune: starting again with {}", serde_json::to_string(&next.engine).unwrap_or_default());
+        } else {
+            println!("  New settings from the web page: starting again");
+        }
         if self.child {
-            note(&Notes { ready: true, next: Some(next), ..Notes::default() });
-            std::process::exit(AGAIN);
+            note(&Notes { ready: true, open: true, next: Some(next), ..Notes::default() });
+            leave(AGAIN);
         }
         match self.become_keeper(next) {
             Ok(never) => match never {},
@@ -346,7 +375,7 @@ impl Start {
         std::fs::create_dir(&dir)?;
         let notes = dir.join("notes.json");
         private(&notes, &serde_json::to_vec(&[next, self.plan])?)?;
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = Command::new(program()?);
         cmd.args(std::env::args_os().skip(1)).env(ROLE, "keeper").env(NOTES, &notes);
         for k in self.own {
             cmd.env_remove(k);
@@ -465,7 +494,7 @@ pub fn keep() -> anyhow::Result<()> {
     loop {
         let _ = std::fs::remove_file(&notes);
         let order = serde_json::to_string(&Order { plan: plan.clone(), trouble: trouble.take() })?;
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut child = Command::new(program()?)
             .args(std::env::args_os().skip(1))
             .env(ROLE, "child")
             .env(PLAN, order)
@@ -498,25 +527,68 @@ enum Next {
 /// What to do once a child has ended: `plan` is what it ran, `good` the
 /// settings before them.
 fn after(status: ExitStatus, left: Notes, plan: &mut Plan, good: &mut Option<Plan>) -> Next {
-    if status.code() == Some(AGAIN)
-        && let Some(next) = left.next
-    {
+    // Written down as the last thing before the end: how the process then ended does not matter, and a graphics
+    // driver may well fall over while it is taken down.
+    if let Some(next) = left.next {
         *good = Some(std::mem::replace(plan, next));
         return Next::Run(None);
     }
+    // Closed by a person while settings were tried out: closed for good.
+    let closed = left.open && (status.code() == Some(0) || asked_to_end(&status));
     if !left.ready
+        && !closed
         && let Some(back) = good.take()
     {
         let why = left.error.unwrap_or_else(|| match status.code() {
             Some(c) => format!("the program ended with code {c}"),
             None => "the system stopped the program: most likely there was not enough memory".into(),
         });
+        // An auto-tune goes on with what it has learnt; its first settings are the last resort.
+        let job = plan.tuning.take();
+        let first = job.as_ref().and_then(|j| j.trials.first()).map(|t| t.engine.clone());
         eprintln!("  The new settings do not work: {why}");
         eprintln!("  Going back to the ones before");
+        if let Some(engine) = first.filter(|e| *e != back.engine) {
+            *good = Some(Plan { engine, ..back.clone() });
+        }
         *plan = back;
+        (plan.trial, plan.tuning) = (plan.trial || job.is_some(), job);
         return Next::Run(Some(why));
     }
     Next::End
+}
+
+/// Ended by a person or a supervisor (Ctrl+C, `kill`), not by a fault.
+#[cfg(unix)]
+fn asked_to_end(status: &ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    matches!(status.signal(), Some(libc::SIGINT | libc::SIGTERM | libc::SIGHUP))
+}
+
+#[cfg(not(unix))]
+fn asked_to_end(status: &ExitStatus) -> bool {
+    // STATUS_CONTROL_C_EXIT
+    status.code() == Some(0xC000_013Au32 as i32)
+}
+
+/// This program's file. An update may have taken its place on the disk since the start; Linux still runs the old one.
+fn program() -> std::io::Result<PathBuf> {
+    let own = PathBuf::from("/proc/self/exe");
+    std::env::current_exe().map(|p| if cfg!(target_os = "linux") && !p.exists() { own } else { p })
+}
+
+/// End at once, as `exec` does for the first process: the drivers' own farewells take time and can crash.
+fn leave(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: ends the process; nothing after it runs, and the system takes back what it held.
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 /// Nothing of this process goes into the keeper: a driver's handle left open
@@ -545,7 +617,7 @@ mod tests {
     }
 
     fn plan(name: &str, engine: Engine) -> Plan {
-        Plan { model: name.into(), engine }
+        Plan { model: name.into(), engine, ..Plan::default() }
     }
 
     #[test]
@@ -615,9 +687,12 @@ mod tests {
         let code = |c: i32| ExitStatus::from_raw(c << 8);
         let (mut now, mut good) = (first.clone(), None);
         // The page asks for other settings.
-        let left = Notes { ready: true, next: Some(second.clone()), error: None };
+        let left = Notes { ready: true, open: true, next: Some(second.clone()), error: None };
         assert_eq!(after(code(AGAIN), left, &mut now, &mut good), Next::Run(None));
         assert_eq!((&now, good.as_ref()), (&second, Some(&first)));
+        // The old process fell over on its way out, a driver's fault: the next one starts all the same.
+        let left = Notes { ready: true, open: true, next: Some(second.clone()), error: None };
+        assert_eq!(after(ExitStatus::from_raw(11), left, &mut first.clone(), &mut None), Next::Run(None));
         // They fail to start: the ones before, with the reason.
         let left = Notes { error: Some("no room".into()), ..Notes::default() };
         assert_eq!(after(code(1), left, &mut now, &mut good), Next::Run(Some("no room".into())));
@@ -630,5 +705,39 @@ mod tests {
         // A server that worked and was stopped stays stopped.
         let (mut now, mut good) = (second, Some(first));
         assert_eq!(after(code(0), Notes { ready: true, ..Notes::default() }, &mut now, &mut good), Next::End);
+    }
+
+    /// Settings only tried out: a server that opened its port and fell over is a failed trial, one that was
+    /// closed is closed, and the search goes on in the start after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_trial_that_falls_over_gives_way_and_the_search_goes_on() {
+        use cortiq_server::tuning::{Job, Trial};
+        use std::os::unix::process::ExitStatusExt;
+        let tried = Engine { context: Some(4096), ..Engine::default() };
+        let trial = |e: &Engine| Trial { engine: e.clone(), ..Trial::default() };
+        let mut job = Job::default();
+        (job.trials, job.on) = (vec![trial(&Engine::default()), trial(&tried), trial(&engine())], 2);
+        let search = Plan { trial: true, tuning: Some(Box::new(job.clone())), ..plan("a.cmf", engine()) };
+        let before = Plan { trial: true, ..plan("a.cmf", tried.clone()) };
+        let open = || Notes { open: true, ..Notes::default() };
+        // Killed for its memory while it was measured.
+        let (mut now, mut good) = (search.clone(), Some(before.clone()));
+        assert!(matches!(after(ExitStatus::from_raw(9), open(), &mut now, &mut good), Next::Run(Some(w)) if w.contains("memory")));
+        assert_eq!((&now.engine, now.trial, now.tuning.as_deref()), (&tried, true, Some(&job)));
+        // The variant that worked before does not either: the settings of the beginning.
+        assert_eq!(good.as_ref().map(|p| &p.engine), Some(&Engine::default()));
+        assert!(matches!(after(ExitStatus::from_raw(11), open(), &mut now, &mut good), Next::Run(Some(_))));
+        assert_eq!((&now.engine, now.tuning.is_some(), good.is_none()), (&Engine::default(), true, true));
+        // Closed with Ctrl+C or by its supervisor in the middle of a trial.
+        for end in [code_of(0), ExitStatus::from_raw(2), ExitStatus::from_raw(15)] {
+            let (mut now, mut good) = (search.clone(), Some(before.clone()));
+            assert_eq!(after(end, open(), &mut now, &mut good), Next::End);
+        }
+    }
+
+    #[cfg(unix)]
+    fn code_of(c: i32) -> ExitStatus {
+        std::os::unix::process::ExitStatusExt::from_raw(c << 8)
     }
 }

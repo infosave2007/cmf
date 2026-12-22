@@ -36,6 +36,7 @@
     <div class="actions">
       <a class="btn primary" href="/chat" data-view="chat" data-t="overview.openChat">Open chat</a>
       <a class="btn" href="/test" data-view="test" data-t="overview.test">Test the model</a>
+      <a class="btn" href="/settings" data-view="tune" data-auto data-t="auto.title">Auto-tune</a>
       <a class="btn" href="/settings" data-view="tune" data-t="nav.tune">Settings</a>
     </div>
   </section>
@@ -142,6 +143,7 @@
     <section class="hero">
       <div><h2 id="test-title" class="name"></h2><p id="test-facts" class="muted"></p></div>
       <div class="actions">
+        <a class="btn" href="/settings" data-view="tune" data-auto data-t="auto.fromTest">Make it faster</a>
         <button id="test-save" class="btn" type="button" data-t="test.save">Save a picture</button>
         <button id="test-copy" class="btn" type="button" data-t="test.copy">Copy the result</button>
       </div>
@@ -183,6 +185,48 @@
     <div><h1 data-t="nav.tune">Settings</h1><p class="muted" data-t="tune.sub">Change how the model works right here. What you leave alone stays the model's own choice.</p></div>
     <button id="tune-reset" class="btn" type="button" hidden data-t="tune.reset">Reset everything</button>
   </div>
+  <section id="auto" class="card auto" hidden>
+    <div class="auto-head">
+      <svg class="spark" viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path d="M10 3l1.9 5.1L17 10l-5.1 1.9L10 17l-1.9-5.1L3 10l5.1-1.9zM18 14l1 2.9 3 1.1-3 1.1-1 2.9-1-2.9-3-1.1 3-1.1z" fill="currentColor"/></svg>
+      <div><h2 class="name" data-t="auto.title">Auto-tune</h2><p class="muted" data-t="auto.sub">The model suggests settings, the engine measures each of them on this computer, you take the best.</p></div>
+      <button id="auto-open" class="btn primary" type="button" hidden></button>
+    </div>
+    <p id="auto-note" class="banner" role="status" hidden></p>
+    <div id="auto-form" class="auto-part" hidden>
+      <div id="auto-fields" class="form"></div>
+      <details>
+        <summary data-t="auto.task">What the model is told</summary>
+        <p class="muted" data-t="auto.taskSub">Written by the engine from this computer and your wishes. You can give it to another model too: paste its answer into the wishes, and its variants are measured first.</p>
+        <div class="code"><button class="copy" type="button" id="auto-copy" data-t="copy.copy">Copy</button><pre><code id="auto-prompt"></code></pre></div>
+      </details>
+      <div class="apply">
+        <button id="auto-start" class="btn primary" type="button" data-t="auto.start">Start</button>
+        <button id="auto-close" class="btn" type="button" data-t="auto.close">Close</button>
+        <span class="muted" data-t="auto.warn">The server starts again for every variant: other programs wait meanwhile. You can stop at any time, and the settings of now come back.</span>
+      </div>
+      <p id="auto-cut" class="muted" hidden data-t="tune.cut">An answer is being written now: the restart will cut it.</p>
+    </div>
+    <div id="auto-run" class="auto-part" hidden>
+      <div class="card-head"><h3 id="auto-step"></h3><span id="auto-doing" class="muted" role="status"></span></div>
+      <div class="bar tall"><i id="auto-bar"></i></div>
+      <div id="auto-now" class="now"></div>
+      <div class="live"><p id="auto-text"></p><b id="auto-speed"></b></div>
+      <div class="apply"><button id="auto-stop" class="btn" type="button" data-t="auto.stop">Stop and bring the settings back</button><span class="muted" data-t="auto.leave">You may close this page: the search goes on in the server.</span></div>
+    </div>
+    <div id="auto-result" class="auto-part" hidden>
+      <div id="auto-headline" class="headline"></div>
+      <div id="auto-variants" class="variants" hidden></div>
+      <div class="card-head"><h3 data-t="auto.tried">Measured variants</h3><span id="auto-limits" class="muted"></span></div>
+      <div id="auto-trials" class="hbars race"></div>
+    </div>
+    <details id="auto-talk" class="auto-part" hidden>
+      <summary data-t="auto.talk">The model's part</summary>
+      <p class="muted" data-t="auto.asked">Its task</p>
+      <p id="auto-asked" class="said"></p>
+      <p class="muted" data-t="auto.said">Its answer</p>
+      <p id="auto-said" class="said"></p>
+    </details>
+  </section>
   <p id="tune-note" class="banner" role="status" hidden></p>
   <section id="tune-wait" class="card" hidden><p id="tune-wait-text" class="wait" role="status"></p><p class="muted" data-t="tune.loadingSub">The page reconnects by itself. If the new settings do not work, the ones before come back.</p></section>
   <div id="tune-form" class="stack" hidden>
@@ -273,6 +317,7 @@
 <noscript>This page needs JavaScript. The API works without it: /v1/models, /v1/chat/completions, /v1/responses.</noscript>
 <script src="/assets/test.js"></script>
 <script src="/assets/settings.js"></script>
+<script src="/assets/tuning.js"></script>
 <script src="/assets/app.js"></script>
 </body>
 </html>

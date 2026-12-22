@@ -60,8 +60,40 @@ to set the same things, and they work together.
   stay. If the model does not start with them, the values before come back, and the page says why.
 - *Model* starts another file of the same folder.
 
+- *Auto-tune* finds the fastest of these settings for you: see below.
+
 The page shows the same start as a command line, with a Copy button. Values are kept for each model and come back with the
 next start: `~/.config/cortiq/serve.json`, on Windows `%APPDATA%\cortiq\serve.json`.
+
+### Auto-tune
+
+The button *Find the best settings* on `/settings` starts a search. The model suggests what to change, the engine starts
+with it and measures, and the next suggestion is based on the figures so far.
+
+1. Choose what matters: quick answers, long texts and agents, or several people at once.
+2. Write your wishes in your own words, if you have any ("a context of at least 32 000, at most 20 GB of the card, leave
+   the device alone"). The context and the number of people can be set in their own fields too.
+3. Look at *What the model is told*, if you like: the processor, the memory, the cards, the model, the settings of now and
+   what can be changed. The text can be copied for another model; paste its answer into the wishes, and its variants are
+   measured first.
+4. Start. For every variant the server starts again, writes two texts, reads one with a fact hidden in it and checks that
+   the fact was found. Other programs wait meanwhile.
+
+At the end the best variant runs, measured twice, beside the others worth a choice: writes fastest, reads fastest, more
+context, less memory. **Nothing is saved until you press *Keep it***; *Put it back* returns the settings of before.
+
+- Suggestions come from the model and from the engine's own list, so the search also works with a model that is too small or
+  too slow to suggest anything.
+- What cannot change the speed is not tried: the threads and a smaller context while the whole model is on the card.
+- The answer speed is that of a talk and of JSON data, written with the server's own temperature, as people get them. A
+  figure taken at temperature 0 would be higher and mean less: drafts foresee such a text more easily.
+- The first answer of a start is not counted. On a large model, or on a device used for the first time, it takes minutes.
+- A variant that does not start is a result like any other: the search goes on from the settings before it.
+- A variant within 5 % of the settings of now is no reason to change them. One that answers wrongly where the settings of now
+  answer rightly is never chosen.
+- Pictures are switched off and the compact memory for long texts is used only where you allow it.
+- The search runs in the server: the page may be closed. *Stop* brings the settings of before back.
+- It does not run for a model split between computers (`--peer`).
 
 **On the command line**, as before: flags and `CMF_*` variables. What is given there is stronger than what the page has
 saved, and the page shows it as fixed.
@@ -141,6 +173,10 @@ print(r.output_text)
 | `GET /v1/cortiq/settings` | the settings, what can be chosen, the models of the folder |
 | `POST /v1/cortiq/settings` | new answer settings: `{"temperature": 0.3, "system": "..."}`; a missing field is the model's own value |
 | `POST /v1/cortiq/restart` | a start with `{"engine": {"context": 8192}}` or `{"model": "other.cmf"}` |
+| `GET /v1/cortiq/tuning` | the auto-tune: the computer, the variants measured so far, the best one |
+| `POST /v1/cortiq/tuning` | start it: `{"goal": "chat", "trials": 8, "wishes": "..."}`; `goal` is `chat`, `long` or `many`; also `context`, `people`, `allow: ["vision", "attention"]` |
+| `POST /v1/cortiq/tuning/prompt` | the model's task for the same body, without a start |
+| `POST /v1/cortiq/tuning/stop`, `POST /v1/cortiq/tuning/apply` | bring the settings of before back; keep variant `{"trial": 3}` (0: the settings of before) |
 | `GET /v1/cortiq/status` | the engine's state; waits for a running answer |
 
 An unknown address gets a 404 that names the likely one: a client whose base URL lacks `/v1` is told so.
