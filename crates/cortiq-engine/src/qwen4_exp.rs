@@ -3995,7 +3995,26 @@ fn ple_rows_of(
             }
         };
         match use_pool {
-            Some(p) if !ids.is_empty() => p.run_rows(ids.len(), &work),
+            // a decode window: every (token, head) row on its own, or two or three tokens' dozens of page reads
+            // queue up behind two or three workers
+            Some(p) if ids.len() <= 8 => {
+                let mut at = Vec::with_capacity(ids.len() * n_heads);
+                let (mut shifted, mut rid) = (vec![0i64; cfg.ngram_size], vec![0i64; n_heads]);
+                for (t, &id) in ids.iter().enumerate() {
+                    ple_row_ids_into(pw, cfg, &hist_ref[..tail_len + t], id, &mut shifted, &mut rid);
+                    at.extend_from_slice(&rid);
+                    rows[t] = vec![0.0f32; row_len];
+                }
+                let dst: Vec<crate::pool::SendMut> = rows.iter_mut().map(|r| crate::pool::SendMut::new(r.as_mut_ptr())).collect();
+                p.run_rows(at.len(), &|s, e| {
+                    for (i, &id) in (s..e).zip(&at[s..e]) {
+                        let (t, h) = (i / n_heads, i % n_heads);
+                        // SAFETY: each (token, head) item writes its own `row_dim` floats of `rows[t]`, once.
+                        ple_row(pw, id, unsafe { std::slice::from_raw_parts_mut(dst[t].at(h * pw.row_dim), pw.row_dim) });
+                    }
+                });
+            }
+            Some(p) => p.run_rows(ids.len(), &work),
             _ => work(0, ids.len()),
         }
         out.push(rows);
@@ -5005,6 +5024,24 @@ fn draft_gate() -> (f32, bool) {
     })
 }
 
+/// Drafts by the head's own chances (`CMF_QWEN_DRAFT_CHANCE=GO:KEEP`, `0` = off): the chain runs a cell at a time and
+/// ends once the chance of all its drafts together is under GO, and the window verifies those whose chance is at least
+/// KEEP. By default 0.7:0.35 for a `shallow` head on Apple Metal, where the chances were measured (Qwen4-35B-A3B q4tp on
+/// an M5, 469 rounds of four drafts: a chance of 0.98 held 94 %, 0.55 43 %, 0.25 20 %).
+#[cfg(feature = "gpu")]
+fn draft_chance(shallow: bool) -> Option<(f32, f32)> {
+    static V: std::sync::OnceLock<Option<Option<(f32, f32)>>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_CHANCE").ok().map(|v| draft_chance_parse(&v)))
+        .unwrap_or_else(|| (shallow && crate::gpu_wgpu::qwen4::apple_metal()).then_some((0.7, 0.35)))
+}
+
+#[cfg(feature = "gpu")]
+fn draft_chance_parse(raw: &str) -> Option<(f32, f32)> {
+    let (go, keep) = raw.trim().split_once(':').unwrap_or((raw.trim(), "0.3"));
+    let chance = |v: &str| v.trim().parse::<f32>().ok().filter(|p| *p > 0.0 && *p <= 1.0);
+    chance(go).zip(chance(keep))
+}
+
 /// How many of a chain's drafts the gate keeps: the longest prefix whose
 /// cumulative confidence is at least `minp`, never fewer than one (the
 /// round's bonus token rides the same window either way).
@@ -5050,10 +5087,90 @@ fn suffix_parse(raw: &str) -> Option<SuffixCfg> {
     (ext > 0 || strong > 0).then_some(SuffixCfg { ext, strong, max })
 }
 
+/// Unset: eight tokens of the context met again give three drafts beside a `shallow` head on Apple Metal, where a
+/// window of four rows costs 51 ms and one of eight 120 (Qwen4-35B-A3B q4tp, M5); off elsewhere.
 #[cfg(feature = "gpu")]
-fn suffix_cfg() -> Option<SuffixCfg> {
-    static V: std::sync::OnceLock<Option<SuffixCfg>> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("CMF_QWEN_SUFFIX").ok().and_then(|v| suffix_parse(&v)))
+fn suffix_cfg(shallow: bool) -> Option<SuffixCfg> {
+    static V: std::sync::OnceLock<Option<Option<SuffixCfg>>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("CMF_QWEN_SUFFIX").ok().map(|v| suffix_parse(&v)))
+        .unwrap_or_else(|| (shallow && crate::gpu_wgpu::qwen4::apple_metal()).then_some(SuffixCfg { ext: 0, strong: 8, max: 3 }))
+}
+
+/// The writing system of a character, for the draft head's row lists (`draft_list`): 0 for Latin and for what every
+/// text uses.
+#[cfg(feature = "gpu")]
+fn script_of(c: char) -> u8 {
+    match c as u32 {
+        0x0400..=0x052F => 1,                                                       // Cyrillic
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => 2,                                     // Greek
+        0x0530..=0x05FF | 0x10A0..=0x10FF => 3,                                     // Armenian, Hebrew, Georgian
+        0x0600..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 4, // Arabic
+        0x0900..=0x0DFF => 5,                                                       // the scripts of India
+        0x0E00..=0x109F | 0x1780..=0x17FF => 6,                                     // Thai, Lao, Tibetan, Burmese, Khmer
+        0x1100..=0x11FF | 0x3000..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => 7, // CJK
+        _ => 0,
+    }
+}
+
+/// The writing system of every token of a `tokenizer.json` with byte-level pieces, by id; empty when it is not one.
+#[cfg(feature = "gpu")]
+fn token_scripts(json: &[u8], rows: usize) -> Vec<u8> {
+    #[derive(serde::Deserialize)]
+    struct Model {
+        vocab: std::collections::HashMap<String, u32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Tok {
+        model: Model,
+    }
+    let Ok(tok) = serde_json::from_slice::<Tok>(json) else { return Vec::new() };
+    // the GPT-2 table: a printable byte is its own character, the others follow from U+0100
+    let mut byte = std::collections::HashMap::with_capacity(256);
+    let mut next = 256u32;
+    for b in 0..=255u32 {
+        let own = (0x21..=0x7E).contains(&b) || (0xA1..=0xAC).contains(&b) || b >= 0xAE;
+        byte.insert(char::from_u32(if own { b } else { next }).unwrap_or_default(), b as u8);
+        next += u32::from(!own);
+    }
+    let mut out = vec![0u8; rows];
+    let mut buf = Vec::new();
+    for (piece, id) in tok.model.vocab {
+        buf.clear();
+        buf.extend(piece.chars().filter_map(|c| byte.get(&c)));
+        if let (Some(o), Ok(text)) = (out.get_mut(id as usize), std::str::from_utf8(&buf)) {
+            *o = text.chars().map(script_of).find(|&k| k > 0).unwrap_or(0);
+        }
+    }
+    out
+}
+
+/// The most frequent rows of the vocabulary, in every list.
+#[cfg(feature = "gpu")]
+const LIST_COMMON: usize = 16384;
+
+/// The writing system whose list covers the text: at least nine in ten of its last tokens are common rows or that
+/// system's (`top`: where the special tokens begin, which do not count).
+#[cfg(feature = "gpu")]
+fn list_script(tail: &[u32], scripts: &[u8], top: usize) -> Option<u8> {
+    let past = || tail.iter().map(|&t| t as usize).filter(|t| (LIST_COMMON..top).contains(t));
+    let mut held = [0usize; 8];
+    for t in past() {
+        held[scripts.get(t).map_or(0, |&k| k as usize & 7)] += 1;
+    }
+    let k = (1..8).max_by_key(|&k| held[k]).filter(|&k| held[k] > 0)?;
+    ((past().count() - held[k]) * 10 <= tail.len()).then_some(k as u8)
+}
+
+/// `CMF_QWEN_DRAFT_LIST=0`: text outside the head's vocabulary prefix drafts over the whole vocabulary. By default a
+/// `shallow` head on Apple Metal drafts it over the common rows and those of its writing system (`list_script`):
+/// Russian on Qwen4-35B-A3B 35 thousand rows of 248, a draft 2 ms on an M5 and not 5.5.
+#[cfg(feature = "gpu")]
+fn draft_list_on(shallow: bool) -> bool {
+    match std::env::var("CMF_QWEN_DRAFT_LIST").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => shallow && crate::gpu_wgpu::qwen4::apple_metal(),
+    }
 }
 
 /// `CMF_QWEN_COPY_FRAME=N[:F]`: a copy round (`CMF_QWEN_SUFFIX`'s strong match) that has
@@ -10343,6 +10460,10 @@ pub struct MtpHead {
     /// the next forward that has rows of its own, before the next draft chain reads the
     /// cache, or once `LEAD_ROWS` wait: one batched pass for many steps, not one per step.
     lead: Vec<u32>,
+    /// The writing system of each token (`token_scripts`), read on a thread of its own while the head loads.
+    scripts: Arc<std::sync::OnceLock<Vec<u8>>>,
+    /// The rows the drafts of a text in each writing system are taken from.
+    lists: [Option<crate::gpu_wgpu::qwen4::RowList>; 8],
     /// A fill was refused in this sequence: no more until the next one starts.
     fill_off: bool,
     /// The cache zeroing a new sequence owes (`reset_context`), done where the head's
@@ -10485,6 +10606,14 @@ impl MtpHead {
         }
         let shallow = sa.arch_name == "qwen4_moe";
         tracing::info!("qwen4 MTP: draft head from {} (k = {k})", path.display());
+        let scripts = Arc::new(std::sync::OnceLock::new());
+        if draft_list_on(shallow) {
+            let (main, out, rows) = (main.clone(), scripts.clone(), arch.vocab_size);
+            let read = move || {
+                let _ = out.set(main.vocab.as_deref().map(|v| token_scripts(v, rows)).unwrap_or_default());
+            };
+            let _ = std::thread::Builder::new().name("qwen4-scripts".into()).spawn(read);
+        }
         Some(Self {
             side,
             layer,
@@ -10503,6 +10632,8 @@ impl MtpHead {
             rounds: 0,
             filled: 0,
             lead: Vec::new(),
+            scripts,
+            lists: Default::default(),
             fill_off: false,
             clear_due: false,
         })
@@ -10954,8 +11085,11 @@ fn spec_round_card(
         // a request's first round: its context, for offline draft studies
         eprintln!("qwen4-ctx pos={next_pos} ids={:?}", all_ids);
     }
+    // the window's first token is known now: its n-gram rows come off the disk while the head drafts
+    #[cfg(target_os = "macos")]
+    ple_prefetch_min(layers, cfg, &state.token_history, &all_ids[next_pos..], 1);
     // ── drafts ──
-    let sfx = suffix_cfg();
+    let sfx = suffix_cfg(state.mtp.as_ref().is_some_and(|h| h.shallow));
     // The context repeating itself (an edit of a file it was shown, a test
     // after a test): what followed its tail before is the draft, and no
     // chain runs.
@@ -11035,7 +11169,14 @@ fn spec_round_card(
         }
         // a new sequence's zeroed cache, when no fill came first (`MtpHead::clear_if_due`)
         head.clear_if_due();
-        let k = head.k.min(state.vk_draft.k(head.k, vk_draft_keep(head.shallow), head.shallow)).min(state.draft_budget);
+        // by the head's own chances where that is on (not beside a gate or a depth asked for by hand)
+        let chance = draft_chance(head.shallow)
+            .filter(|_| device_draft(head.shallow) && draft_gate().0 <= 0.0 && draft_keep_env().is_none());
+        let k = match chance {
+            Some(_) => head.k,
+            None => head.k.min(state.vk_draft.k(head.k, vk_draft_keep(head.shallow), head.shallow)),
+        }
+        .min(state.draft_budget);
         if k == 0 {
             return None;
         }
@@ -11088,17 +11229,37 @@ fn spec_round_card(
             let out = tail.iter().filter(|&&t| (cut..top).contains(&(t as usize))).count();
             if cut > 0 && tail.len() >= 16 && out * 10 <= tail.len() { cut } else { 0 }
         };
+        // … or, where its writing system is known, the rows such a text uses
+        let list = if draft_rows == 0 && device_chain && draft_list_on(head.shallow) {
+            let top = globals.embed.rows().saturating_sub(1024);
+            let tail = &all_ids[all_ids.len().saturating_sub(64)..];
+            head.scripts.get().and_then(|scripts| {
+                let k = list_script(tail, scripts, top)?;
+                let slot = &mut head.lists[k as usize];
+                if slot.is_none() {
+                    let rows: Vec<u32> =
+                        (0..top as u32).filter(|&t| (t as usize) < LIST_COMMON || scripts.get(t as usize) == Some(&k)).collect();
+                    *slot = q4::RowList::new(&rows, k as usize);
+                }
+                slot.as_ref()
+            })
+        } else {
+            None
+        };
         let mut chained = false;
         let (minp, report) = draft_gate();
-        let conf_buf = if report { q4::draft_conf_buf() } else { None };
+        let minp = chance.map_or(minp, |(_, keep)| keep);
+        let conf_buf = if report || chance.is_some() { q4::draft_conf_buf() } else { None };
         if device_chain
             && let Some(embed_idx) = globals.embed_idx
             && let Some(ids_buf) = q4::draft_ids(tok_in)
         {
-            let mut run = || -> Option<(Vec<u32>, Vec<f32>)> {
+            // the cells `from..to` in one submit, their ids and chances back
+            let mut run = |from: usize, to: usize| -> Option<(Vec<u32>, Vec<f32>)> {
                 let mut enc = q4::new_encoder("qwen4-mtp-draft")?;
                 let merge = q4::merge_guard(&enc);
-                for j in 0..k {
+                let k = to - from;
+                for j in from..to {
                     let cell = next_pos - 1 + j;
                     // the cells share one submit: each gets its own frame salt
                     // so its position uniforms and bind groups are its own
@@ -11153,6 +11314,22 @@ fn spec_round_card(
                         return None;
                     }
                     q4::pending_done(mdev);
+                    if let Some(list) = list {
+                        q4::encode_draft_listed(
+                            &mut enc,
+                            mdev,
+                            &head.side,
+                            &main_model,
+                            &g,
+                            &mixer_w,
+                            lm_head,
+                            list,
+                            &ids_buf,
+                            conf_buf.as_ref(),
+                            j + 1,
+                        )?;
+                        continue;
+                    }
                     let (lb, vocab, _) = q4::encode_head_with(
                         &mut enc,
                         mdev,
@@ -11170,12 +11347,13 @@ fn spec_round_card(
                         q4::encode_draft_conf(&mut enc, mdev, &lb, vocab, &ids_buf, cb, j + 1, draft_rows > 0)?;
                     }
                 }
-                if !q4::copy_to_stage(&mut enc, mdev, &ids_buf, 4, 0, (k * 4) as u64) {
+                let at = (from as u64 + 1) * 4;
+                if !q4::copy_to_stage(&mut enc, mdev, &ids_buf, at, 0, (k * 4) as u64) {
                     return None;
                 }
                 let mut read = k * 4;
                 if let Some(cb) = &conf_buf {
-                    if !q4::copy_to_stage(&mut enc, mdev, cb, 4, read as u64, (k * 4) as u64) {
+                    if !q4::copy_to_stage(&mut enc, mdev, cb, at, read as u64, (k * 4) as u64) {
                         return None;
                     }
                     read += k * 4;
@@ -11188,7 +11366,20 @@ fn spec_round_card(
                     bytes[k * 4..read].chunks_exact(4).map(|b| f32::from_le_bytes(word(b))).collect(),
                 ))
             };
-            if let Some((d, c)) = run() {
+            if let Some((go, _)) = chance.filter(|_| conf_buf.is_some()) {
+                let mut p = 1.0f32;
+                for j in 0..k {
+                    // a cell that did not run ends the chain; the ones before it stand
+                    let Some((d, c)) = run(j, j + 1) else { break };
+                    drafts.extend(d);
+                    conf.extend(&c);
+                    p *= c.first().copied().unwrap_or(0.0);
+                    if p.is_nan() || p < go {
+                        break;
+                    }
+                }
+                chained = !drafts.is_empty();
+            } else if let Some((d, c)) = run(0, k) {
                 drafts = d;
                 conf = c;
                 chained = true;
@@ -11312,6 +11503,7 @@ fn spec_round_card(
         }
         head.filled = head.filled.max(next_pos);
         // the gate: the window verifies the drafts the chain still believed in
+        let k = drafts.len();
         let kept = if conf.len() == k { draft_gate_keep(&conf, minp) } else { k };
         drafts.truncate(kept);
         // The chain's drafts continued by the context: where the tail with
@@ -11574,6 +11766,34 @@ mod tests {
         assert_eq!(draft_gate_keep(&[0.9, 0.3, 0.99], 0.5), 1);
         assert_eq!(draft_gate_keep(&[f32::NAN, 0.9], 0.5), 1);
         assert_eq!(draft_gate_keep(&[], 0.5), 0);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_draft_list_is_the_texts_own_writing_system() {
+        // "Ġп" and "ри" as byte-level pieces, a Latin word, a Han character, a lone byte
+        let json = r#"{"model":{"vocab":{"ĠÐ¿":20000,"ÑĢÐ¸":20001,"word":20002,"ä¸Ń":20003,"Ð":20004},"merges":[]}}"#;
+        let k = token_scripts(json.as_bytes(), 20010);
+        assert_eq!(&k[20000..20005], &[1, 1, 0, 7, 0]);
+        assert!(token_scripts(b"{}", 8).is_empty());
+        let russian: Vec<u32> = (0..40).map(|i| if i % 2 == 0 { 20000 } else { 13 }).collect();
+        assert_eq!(list_script(&russian, &k, 100_000), Some(1));
+        // one token in ten of something else, and no more
+        let mix = |n: usize| [vec![20002u32; n], vec![20001; 20 - n]].concat();
+        assert_eq!(list_script(&mix(2), &k, 100_000), Some(1));
+        assert_eq!(list_script(&mix(3), &k, 100_000), None);
+        // common rows and special tokens name no writing system
+        assert_eq!(list_script(&[5, 6, 7, 99_999], &k, 90_000), None);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn draft_chance_parses_or_is_off() {
+        assert_eq!(draft_chance_parse("0.5:0.25"), Some((0.5, 0.25)));
+        assert_eq!(draft_chance_parse(" 0.7 "), Some((0.7, 0.3)));
+        for off in ["0", "", "x", "0.5:0", "1.5:0.3", "NaN"] {
+            assert_eq!(draft_chance_parse(off), None, "{off:?}");
+        }
     }
 
     #[cfg(feature = "gpu")]
