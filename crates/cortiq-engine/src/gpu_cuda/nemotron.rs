@@ -29,12 +29,14 @@ struct F {
     merge: cs::CUfunction,
     bank4: cs::CUfunction,
     bank4p: cs::CUfunction,
+    bank8: cs::CUfunction,
     deq8: cs::CUfunction,
     relu2: cs::CUfunction,
     conv_n: cs::CUfunction,
     ring_n: cs::CUfunction,
     scan_n: cs::CUfunction,
     bank4_n: cs::CUfunction,
+    bank8_n: cs::CUfunction,
     scatter: cs::CUfunction,
     moe_sum: cs::CUfunction,
 }
@@ -174,17 +176,17 @@ impl Bank {
         stride: usize,
         stream: cs::CUstream,
         admit: u16,
-    ) -> Res<bool> {
+    ) -> Res<Option<(usize, usize)>> {
         if self.pending.is_some() || self.ev.is_null() {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(buf) = self.buf.as_ref() else { return Ok(false) };
+        let Some(buf) = self.buf.as_ref() else { return Ok(None) };
         let Some(&m) = misses.iter().filter(|&&e| pins.has(srcs[e][0]) && pins.has(srcs[e][1])).max_by_key(|&&e| self.freq[e]) else {
-            return Ok(false);
+            return Ok(None);
         };
         let [up, dn] = srcs[m];
         if self.freq[m] < admit {
-            return Ok(false);
+            return Ok(None);
         }
         let tick = self.tick;
         let used = |s: usize| if self.res[s] == MISS { 0 } else { u32::from(self.freq[self.res[s] as usize]) + 1 };
@@ -192,13 +194,13 @@ impl Bank {
             .filter(|&s| self.last[s] + 2 <= tick && (self.res[s] == MISS || !picked(self.res[s] as usize)))
             .min_by_key(|&s| (used(s), self.last[s]))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if self.res[s] != MISS {
             let prev = self.res[s] as usize;
             let stale = tick.saturating_sub(self.last[s]) >= 16;
             if !(self.freq[m] > self.freq[prev] || (self.freq[m] == self.freq[prev] && stale)) {
-                return Ok(false);
+                return Ok(None);
             }
             self.slot_of[prev] = MISS;
             self.res[s] = MISS;
@@ -209,7 +211,16 @@ impl Bank {
         unsafe { cu::event::record(self.ev, stream) }.map_err(derr)?;
         self.last[s] = tick;
         self.pending = Some((m, s));
-        Ok(true)
+        Ok(Some((m, s)))
+    }
+
+    /// The copy in flight's slot goes live at once: the caller orders every
+    /// reader after the copy on the stream (Qwen4's decode overlap).
+    fn live(&mut self) {
+        if let Some((e, s)) = self.pending.take() {
+            self.slot_of[e] = s as u32;
+            self.res[s] = e as u32;
+        }
     }
 }
 const MISS: u32 = u32::MAX;
@@ -254,6 +265,8 @@ struct Stats {
     steps: u64,
     picks: u64,
     misses: u64,
+    /// misses of the decode steps that ran on the card
+    bus: u64,
     promos: u64,
     staged: u64,
     host_s: f64,
@@ -290,6 +303,8 @@ pub(crate) struct CudaNemo {
     up_pad: usize,
     /// bytes a slot: up then down, each padded
     slot_stride: usize,
+    /// the routed experts are q8_2f (else q4tp)
+    q8x: bool,
     blocks: Vec<Blk>,
     banks: Vec<Bank>,
     fnorm: Buf,
@@ -326,6 +341,13 @@ pub(crate) struct CudaNemo {
     pre: Pre,
     /// recorded after a MoE layer's readback of its picks
     picked: cs::CUevent,
+    /// recorded after the copies of a step's misses that run on the card
+    staged: cs::CUevent,
+    bus_ratio: f32,
+    /// the prompt's staging slots in two sides: a side's copies are done,
+    /// the kernels that read it are done
+    ready: [cs::CUevent; 2],
+    freed: [cs::CUevent; 2],
     /// the cache's copies
     copy: cs::CUstream,
     admit: u16,
@@ -359,6 +381,9 @@ impl Drop for CudaNemo {
             let _ = c.current();
         }
         let _ = unsafe { cs::cuEventDestroy_v2(self.picked) };
+        for ev in [self.staged, self.ready[0], self.ready[1], self.freed[0], self.freed[1]] {
+            let _ = unsafe { cs::cuEventDestroy_v2(ev) };
+        }
         for b in &self.banks {
             if !b.ev.is_null() {
                 let _ = unsafe { cs::cuEventDestroy_v2(b.ev) };
@@ -404,12 +429,13 @@ impl FilePins {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let c = ctx()?;
         let (lo, hi) = (lo & !4095, (hi + 4095) & !4095);
-        // pinned pages leave the page cache for good: at most half the RAM
+        // pinned pages stay in RAM for good: a quarter of it (8 GB at least)
+        // is left to everything else
         if let Some(total) = mem_total()
-            && (hi - lo) as u64 > total / 2
+            && (hi - lo) as u64 > total.saturating_sub((total / 4).max(8 << 30))
         {
             tracing::info!(
-                "nemotron cuda: the experts' {:.1} GB of file pages exceed half the RAM; unpinned, the host's cores take the misses",
+                "nemotron cuda: the experts' {:.1} GB of file pages leave less than a quarter of the RAM; unpinned, the host's cores take the misses",
                 (hi - lo) as f64 / 1e9
             );
             return None;
@@ -497,6 +523,12 @@ fn bank_pre() -> bool {
     std::env::var("CMF_NEMO_BANK").as_deref() != Ok("loop")
 }
 
+/// `CMF_NEMO_KT=chunk`: the kernel times of each full chunk of a prompt.
+fn kt_chunk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NEMO_KT").as_deref() == Ok("chunk"))
+}
+
 /// `CMF_NEMO_KT=<n>`: the kernel times of decode step n (the engine's
 /// `kt_start` / `kt_stop` table).
 fn kt_step() -> Option<u64> {
@@ -529,6 +561,10 @@ fn wait_event(ev: cs::CUevent) -> Res<()> {
     }
 }
 
+fn event() -> Res<cs::CUevent> {
+    cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)
+}
+
 /// Whether the decoder fits these kernels.
 pub(crate) fn admits(d: &NemoDesc) -> bool {
     let inner = d.m_heads * d.m_head_dim;
@@ -549,7 +585,18 @@ pub(crate) fn admits(d: &NemoDesc) -> bool {
         && d.shared_inter.is_multiple_of(16)
         && d.hidden <= 8192
         && inner <= 8192
-        && d.blocks.iter().all(|b| !matches!(b, NemoBlockDesc::Moe { codec, .. } if *codec != ExpertCodec::Q4tp))
+        && expert_q8(d).is_some()
+}
+
+/// Whether the routed experts are q8_2f (`Some(false)`: q4tp); `None` when
+/// the layers mix the two.
+fn expert_q8(d: &NemoDesc) -> Option<bool> {
+    let mut codecs = d.blocks.iter().filter_map(|b| match b {
+        NemoBlockDesc::Moe { codec, .. } => Some(*codec == ExpertCodec::Q8),
+        _ => None,
+    });
+    let first = codecs.next().unwrap_or(false);
+    codecs.all(|q| q == first).then_some(first)
 }
 
 fn up<T: Copy>(v: &[T], bytes: &mut u64) -> Res<Buf> {
@@ -585,12 +632,14 @@ impl CudaNemo {
             merge: func(module, "nm_attn_merge")?,
             bank4: func(module, "nm_bank4")?,
             bank4p: func(module, "nm_bank4p")?,
+            bank8: func(module, "nm_bank8")?,
             deq8: func(module, "nm_deq8")?,
             relu2: func(module, "nm_relu2")?,
             conv_n: func(module, "nm_conv_n")?,
             ring_n: func(module, "nm_ring_n")?,
             scan_n: func(module, "nm_scan_n")?,
             bank4_n: func(module, "nm_bank4_n")?,
+            bank8_n: func(module, "nm_bank8_n")?,
             scatter: func(module, "nm_scatter")?,
             moe_sum: func(module, "nm_moe_sum_n")?,
         };
@@ -664,8 +713,8 @@ impl CudaNemo {
         let mid = zeros(k * d.moe_inter, &mut bytes)?;
         let eo = zeros(k * hid, &mut bytes)?;
         let logits = zeros(d.vocab, &mut bytes)?;
-        // a prompt's chunk: `CMF_NEMO_CUDA_PB` rows (default 256)
-        let pb = std::env::var("CMF_NEMO_CUDA_PB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256).clamp(1, 1024);
+        // a prompt's chunk: `CMF_NEMO_CUDA_PB` rows (default 1024)
+        let pb = std::env::var("CMF_NEMO_CUDA_PB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1024).clamp(1, 2048);
         let pk = pb * k;
         let att_splits = 1usize;
         let pre = Pre {
@@ -709,11 +758,11 @@ impl CudaNemo {
         let pad = |n: usize| n.div_ceil(256) * 256 + 256;
         let (up_pad, down_pad) = (pad(up_bytes), pad(down_bytes));
         let per = up_pad + down_pad;
-        // the prompt's staging slots (`CMF_NEMO_STAGE`, default 32; 0: none),
+        // the prompt's staging slots (`CMF_NEMO_STAGE`, default 16; 0: none),
         // when the experts' pages can be pinned
         let pin_on = cache_on() && keep.is_some();
         let stage_n = if pin_on {
-            std::env::var("CMF_NEMO_STAGE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(32).min(d.n_exp)
+            std::env::var("CMF_NEMO_STAGE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(16).min(d.n_exp)
         } else {
             0
         };
@@ -826,6 +875,7 @@ impl CudaNemo {
             in_rows,
             up_pad,
             slot_stride: per,
+            q8x: expert_q8(d) == Some(true),
             blocks,
             banks,
             fnorm,
@@ -856,7 +906,11 @@ impl CudaNemo {
             p_lg,
             pb,
             pre,
-            picked: cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?,
+            picked: event()?,
+            staged: event()?,
+            ready: [event()?, event()?],
+            freed: [event()?, event()?],
+            bus_ratio: std::env::var("CMF_NEMO_BUS_RATIO").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.5),
             copy: cu::stream::create(cu::stream::StreamKind::NonBlocking).map_err(derr)?,
             admit: std::env::var("CMF_NEMO_CACHE_ADMIT").ok().and_then(|v| v.trim().parse::<u16>().ok()).unwrap_or(2).clamp(1, 8),
             stage,
@@ -901,6 +955,54 @@ impl CudaNemo {
         })();
         self.pos = 0;
         r.is_ok()
+    }
+
+    /// The routed experts `up` / `dn` name (`n` of them) for one row on the
+    /// card: `mid = relu²(up · xn)`, `eo = down · mid`, each at its pick.
+    #[allow(clippy::too_many_arguments)]
+    fn bank_step(&self, c: &Ctx, up: Ex, dn: Ex, n: usize, xn: u64, mid: u64, eo: u64) -> Res<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (hid, inter) = (self.hid, self.inter);
+        // q8_2f: 16 rows a block, widths in columns; q4tp: 32 rows, widths in
+        // groups of 32, every load of a warp first when the rows are short
+        // (`CMF_NEMO_BANK=loop`: the plain loop)
+        let (f, rows, w_up, w_dn) = if self.q8x {
+            (self.f.bank8, 16, hid, inter)
+        } else if (hid / 32).max(inter / 32) <= 96 && bank_pre() {
+            (self.f.bank4p, 32, hid / 32, inter / 32)
+        } else {
+            (self.f.bank4, 32, hid / 32, inter / 32)
+        };
+        unsafe {
+            c.launch(
+                f,
+                (inter.div_ceil(rows) as u32, n as u32),
+                256,
+                hid * 4,
+                kargs!(up, xn, 0i32, mid, inter as i32, inter as i32, w_up as i32, 1i32, 1i32),
+            )?;
+            c.launch(
+                f,
+                (hid.div_ceil(rows) as u32, n as u32),
+                256,
+                inter * 4,
+                kargs!(dn, mid, inter as i32, eo, hid as i32, hid as i32, w_dn as i32, 0i32, 1i32),
+            )
+        }
+    }
+
+    /// Of `m` misses of a layer's step, how many cross the bus to the card
+    /// while the host computes the others: the split that ends first, an
+    /// expert over the bus taking `CMF_NEMO_BUS_RATIO` of the host's time for
+    /// one (0: none).
+    fn bus_share(&self, m: usize) -> usize {
+        if self.bus_ratio <= 0.0 {
+            return 0;
+        }
+        let end = |d: usize| ((m - d) as f32).max(d as f32 * self.bus_ratio);
+        (0..=m).min_by(|&a, &b| end(a).total_cmp(&end(b))).unwrap_or(0)
     }
 
     fn q8(&self, c: &Ctx, w: u64, rows: usize, cols: usize, x: u64, y: u64, epi: i32) -> Res<()> {
@@ -1073,6 +1175,8 @@ impl CudaNemo {
                     let (mut ex_up, mut ex_dn) = (Ex::default(), Ex::default());
                     let mut n_held = 0usize;
                     let mut miss: Vec<(usize, usize)> = Vec::new();
+                    // the misses that come over the bus and run on the card
+                    let (mut bus_up, mut bus_dn, mut n_bus) = (Ex::default(), Ex::default(), 0usize);
                     for (i, &e) in picks.iter().enumerate() {
                         let e = (e.max(0) as usize).min(ne - 1);
                         self.counts[moe * ne + e] += 1;
@@ -1095,34 +1199,49 @@ impl CudaNemo {
                     {
                         let es: Vec<usize> = miss.iter().map(|&(_, e)| e).collect();
                         let (stride, copy, admit, up_pad) = (self.slot_stride, self.copy, self.admit, self.up_pad);
-                        if self.banks[moe].promote(pins, &self.srcs[moe], up_pad, &es, |e| picks.iter().any(|&p| p as usize == e), stride, copy, admit)? {
-                            self.stats.promos += 1;
+                        let want = self.bus_share(miss.len());
+                        let moved = self.banks[moe].promote(pins, &self.srcs[moe], up_pad, &es, |e| picks.iter().any(|&p| p as usize == e), stride, copy, admit)?;
+                        self.stats.promos += u64::from(moved.is_some());
+                        // the promoted miss runs from its slot this very step,
+                        // more of them from the staging slots
+                        let mut take = |e: usize, at: u64, miss: &mut Vec<(usize, usize)>| {
+                            if let Some(j) = miss.iter().position(|&(_, m)| m == e) {
+                                let (i, _) = miss.remove(j);
+                                bus_up.w[n_bus] = at;
+                                bus_dn.w[n_bus] = at + up_pad as u64;
+                                bus_up.at[n_bus] = i as i32;
+                                bus_dn.at[n_bus] = i as i32;
+                                n_bus += 1;
+                            }
+                        };
+                        if want > 0
+                            && let Some((e, s)) = moved
+                            && let Some(b) = self.banks[moe].buf.as_ref()
+                        {
+                            take(e, b.ptr + (s * stride) as u64, &mut miss);
+                            self.banks[moe].live();
+                        }
+                        if let Some(st) = self.stage.as_ref() {
+                            for j in usize::from(moved.is_some())..want.min(self.stage_n) {
+                                let Some(&(_, e)) = miss.iter().rev().find(|&&(_, e)| pins.has(self.srcs[moe][e][0]) && pins.has(self.srcs[moe][e][1])) else {
+                                    break;
+                                };
+                                let at = st.ptr + (j * stride) as u64;
+                                pins.copy(at, self.srcs[moe][e][0], copy)?;
+                                pins.copy(at + up_pad as u64, self.srcs[moe][e][1], copy)?;
+                                take(e, at, &mut miss);
+                            }
+                        }
+                        if n_bus > 0 {
+                            self.stats.bus += n_bus as u64;
+                            unsafe { cu::event::record(self.staged, copy) }.map_err(derr)?;
                         }
                     }
                     let (mid, eo) = (self.mid.ptr, self.eo.ptr);
-                    if n_held > 0 {
-                        let (inter, gpr_up, gpr_dn) = (self.inter, hid / 32, self.inter / 32);
-                        // every load of a warp first when the rows are short
-                        // (`CMF_NEMO_BANK=loop`: the plain loop)
-                        let bank = if gpr_up.max(gpr_dn) <= 96 && bank_pre() { self.f.bank4p } else { self.f.bank4 };
-                        unsafe {
-                            c.launch(
-                                bank,
-                                (inter.div_ceil(32) as u32, n_held as u32),
-                                256,
-                                hid * 4,
-                                kargs!(ex_up, xn, 0i32, mid, inter as i32, inter as i32, gpr_up as i32, 1i32, 1i32),
-                            )
-                        }?;
-                        unsafe {
-                            c.launch(
-                                bank,
-                                (hid.div_ceil(32) as u32, n_held as u32),
-                                256,
-                                inter * 4,
-                                kargs!(ex_dn, mid, inter as i32, eo, hid as i32, hid as i32, gpr_dn as i32, 0i32, 1i32),
-                            )
-                        }?;
+                    self.bank_step(c, ex_up, ex_dn, n_held, xn, mid, eo)?;
+                    if n_bus > 0 {
+                        unsafe { cs::cuStreamWaitEvent(c.stream, self.staged, 0) }.result().map_err(derr)?;
+                        self.bank_step(c, bus_up, bus_dn, n_bus, xn, mid, eo)?;
                     }
                     if !miss.is_empty() {
                         // the card runs the held experts meanwhile
@@ -1164,13 +1283,14 @@ impl CudaNemo {
         if prof() && self.stats.steps.is_multiple_of(64) {
             let s = &self.stats;
             eprintln!(
-                "nemotron cuda: {} steps, {:.2} ms a step: misses {}/{} ({:.1} %, {} copied in), host experts {:.2} ms, waits {:.2} ms a step",
+                "nemotron cuda: {} steps, {:.2} ms a step: misses {}/{} ({:.1} %, {} copied in, {} run over the bus), host experts {:.2} ms, waits {:.2} ms a step",
                 s.steps,
                 s.step_s * 1e3 / s.steps as f64,
                 s.misses,
                 s.picks,
                 100.0 * s.misses as f64 / s.picks.max(1) as f64,
                 s.promos,
+                s.bus,
                 s.host_s * 1e3 / s.steps as f64,
                 s.wait_s * 1e3 / s.steps as f64
             );
@@ -1229,6 +1349,11 @@ impl CudaNemo {
             return Err("nemotron cuda: a chunk of the wrong size".into());
         }
         self.grow_kv(c, self.pos + n)?;
+        let kt = n == self.pb && kt_chunk();
+        if kt {
+            c.sync()?;
+            kt_start();
+        }
         let pos = self.pos;
         let pin_in = self.pin.f32s(self.p_row, n * hid);
         pin_in.copy_from_slice(rows);
@@ -1385,7 +1510,7 @@ impl CudaNemo {
                         && let Some(pins) = self.pins.as_ref()
                     {
                         let (stride, copy, admit, up_pad) = (self.slot_stride, self.copy, self.admit, self.up_pad);
-                        if self.banks[moe].promote(pins, &self.srcs[moe], up_pad, &miss, |e| !by[e].is_empty(), stride, copy, admit)? {
+                        if self.banks[moe].promote(pins, &self.srcs[moe], up_pad, &miss, |e| !by[e].is_empty(), stride, copy, admit)?.is_some() {
                             self.stats.promos += 1;
                         }
                     }
@@ -1394,6 +1519,11 @@ impl CudaNemo {
                     // each into the staging slots and run on the card; the
                     // host's cores take the rest meanwhile
                     let mut dma: Vec<usize> = Vec::new();
+                    // a batch is one side of the slots: its copies run on the
+                    // copy stream while the card works on the last batch
+                    let two = self.stage_n >= 2;
+                    let side = if two { self.stage_n / 2 } else { self.stage_n.max(1) };
+                    let slot_at = |j: usize| (j % side + if two { (j / side % 2) * side } else { 0 }) * self.slot_stride;
                     if let (Some(st), Some(pins)) = (self.stage.as_ref(), self.pins.as_ref()) {
                         let dmin = self.dma_min;
                         let srcs = &self.srcs[moe];
@@ -1407,7 +1537,7 @@ impl CudaNemo {
                         });
                         for (j, &e) in dma.iter().enumerate() {
                             let ps = &by[e];
-                            let at = st.ptr + ((j % self.stage_n) * self.slot_stride) as u64;
+                            let at = st.ptr + slot_at(j) as u64;
                             let dn = at + self.up_pad as u64;
                             for (jj, w) in [(0usize, at), (ne, dn)] {
                                 let o = (jj + nd + j) * 4;
@@ -1428,48 +1558,63 @@ impl CudaNemo {
                             cu::memcpy_htod_async(ed_dn, &eds[ne * 4..(ne + ntot) * 4], c.stream).map_err(derr)?;
                             cu::memcpy_htod_async(lp, &list[..nl], c.stream).map_err(derr)?;
                         }
-                        // the held experts, then the staged ones a batch of
-                        // `stage_n` at a time (the stream orders a batch's
-                        // copies after the last batch's kernels)
+                        // the held experts, then the staged ones a batch at
+                        // a time
                         let mut runs: Vec<(usize, usize)> = Vec::new();
                         if nd > 0 {
                             runs.push((0, nd));
                         }
                         let mut b0 = 0usize;
                         while b0 < dma.len() {
-                            runs.push((nd + b0, (dma.len() - b0).min(self.stage_n)));
-                            b0 += self.stage_n;
+                            runs.push((nd + b0, (dma.len() - b0).min(side)));
+                            b0 += side;
                         }
                         for &(d0, dn) in &runs {
+                            let sd = if two { d0.wrapping_sub(nd) / side % 2 } else { 0 };
                             if d0 >= nd {
                                 let (st, pins) = (self.stage.as_ref().ok_or("stage")?, self.pins.as_ref().ok_or("pins")?);
-                                for j in d0 - nd..d0 - nd + dn {
-                                    let [u, dm] = self.srcs[moe][dma[j]];
-                                    let at = st.ptr + ((j % self.stage_n) * self.slot_stride) as u64;
-                                    pins.copy(at, u, c.stream)?;
-                                    pins.copy(at + self.up_pad as u64, dm, c.stream)?;
+                                unsafe { cs::cuStreamWaitEvent(self.copy, self.freed[sd], 0) }.result().map_err(derr)?;
+                                for (j, &e) in dma.iter().enumerate().skip(d0 - nd).take(dn) {
+                                    let [u, dm] = self.srcs[moe][e];
+                                    let at = st.ptr + slot_at(j) as u64;
+                                    pins.copy(at, u, self.copy)?;
+                                    pins.copy(at + self.up_pad as u64, dm, self.copy)?;
                                 }
+                                unsafe { cu::event::record(self.ready[sd], self.copy) }.map_err(derr)?;
+                                unsafe { cs::cuStreamWaitEvent(c.stream, self.ready[sd], 0) }.result().map_err(derr)?;
                                 self.stats.staged += dn as u64;
                             }
                             let (eu, edd) = (ed_up + (d0 * 16) as u64, ed_dn + (d0 * 16) as u64);
+                            // q8_2f: the matrices' widths; q4tp: their groups of 32
+                            // and the rows a block takes (`Q8R`, `NREP`)
+                            let (bank, w_up, w_dn, rpb) = if self.q8x {
+                                (self.f.bank8_n, hid, inter, 64)
+                            } else {
+                                (self.f.bank4_n, hid / 32, inter / 32, 128)
+                            };
+                            // q8_2f stages 8 places over column tiles of 32 groups
+                            let smem = |cols: usize| if self.q8x { (cols * 16).max((cols / 16).div_ceil(64) * 32 * 512) } else { cols * 16 };
                             unsafe {
                                 c.launch(
-                                    self.f.bank4_n,
-                                    (inter.div_ceil(32) as u32, dn as u32),
+                                    bank,
+                                    (inter.div_ceil(rpb) as u32, dn as u32),
                                     256,
-                                    hid * 16,
-                                    kargs!(eu, lp, xn, k as i32, mid, inter as i32, (hid / 32) as i32, 1i32),
+                                    smem(hid),
+                                    kargs!(eu, lp, xn, k as i32, mid, inter as i32, w_up as i32, 1i32),
                                 )
                             }?;
                             unsafe {
                                 c.launch(
-                                    self.f.bank4_n,
-                                    (hid.div_ceil(32) as u32, dn as u32),
+                                    bank,
+                                    (hid.div_ceil(rpb) as u32, dn as u32),
                                     256,
-                                    inter * 16,
-                                    kargs!(edd, lp, mid, 1i32, eo, hid as i32, (inter / 32) as i32, 0i32),
+                                    smem(inter),
+                                    kargs!(edd, lp, mid, 1i32, eo, hid as i32, w_dn as i32, 0i32),
                                 )
                             }?;
+                            if d0 >= nd {
+                                unsafe { cu::event::record(self.freed[sd], c.stream) }.map_err(derr)?;
+                            }
                         }
                     }
                     if !miss.is_empty() {
@@ -1506,6 +1651,10 @@ impl CudaNemo {
             }
         }
         self.pos += n;
+        if kt {
+            c.sync()?;
+            kt_stop_as("nemotron cuda chunk");
+        }
         if prof() {
             wait(c)?;
             eprintln!(
@@ -1529,6 +1678,145 @@ impl CudaNemo {
             Err(e) => {
                 tracing::error!("nemotron cuda: {e}");
                 false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortiq_core::quant::{f16_to_f32, f32_to_f16, q4tp_sections};
+
+    /// The routed experts' kernels, a step's and a prompt's, against the
+    /// matrices' plain products, at Cascade-3's two shapes and at every count
+    /// of places a pass can end with.
+    #[test]
+    fn expert_kernels_match_the_plain_products() {
+        let Some(c) = ctx() else {
+            eprintln!("no CUDA — skipped");
+            return;
+        };
+        c.current().unwrap();
+        let module = compile(SRC, vec!["-DSQ=4".into()], c.arch).unwrap();
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 32) as u32
+        };
+        let half = |v: f32| f32_to_f16(v).to_le_bytes();
+        for (rows, cols) in [(1856usize, 2688usize), (2688, 1856)] {
+            // the experts' places: 1..=9 and 17 of them, scattered over `np`
+            let counts = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 17];
+            let np: usize = counts.iter().sum();
+            let x: Vec<f32> = (0..np * cols).map(|_| rnd() as f32 / u32::MAX as f32 * 2.0 - 1.0).collect();
+            let mut list: Vec<i32> = (0..np as i32).collect();
+            for i in (1..np).rev() {
+                list.swap(i, rnd() as usize % (i + 1));
+            }
+            let bx = Buf::from_slice(&x).unwrap();
+            let bl = Buf::from_slice(&list).unwrap();
+            for q8 in [true, false] {
+                let mut want = vec![0f32; np * rows];
+                let (mut bufs, mut eds) = (Vec::new(), Vec::new());
+                let mut off = 0usize;
+                for &n in &counts {
+                    let mut b: Vec<u8> = Vec::new();
+                    let mut w = vec![0f32; rows * cols];
+                    if q8 {
+                        b.extend((0..rows * cols).map(|_| (rnd() % 255) as u8));
+                        b.iter_mut().for_each(|v| *v = v.wrapping_sub(127));
+                        let sc: Vec<f32> = (0..rows + cols).map(|_| 0.01 + (rnd() % 1000) as f32 * 1e-4).collect();
+                        let f = |i: usize| f16_to_f32(f32_to_f16(sc[i]));
+                        for r in 0..rows {
+                            for q in 0..cols {
+                                w[r * cols + q] = f32::from(b[r * cols + q] as i8) * f(r) * f(rows + q);
+                            }
+                        }
+                        sc.iter().for_each(|&v| b.extend(half(v)));
+                    } else {
+                        let (po, co, stride) = q4tp_sections(rows, cols);
+                        b = (0..co + rows * stride).map(|_| rnd() as u8).collect();
+                        for r in 0..rows {
+                            let (lo, st) = (-8.0 + (rnd() % 100) as f32 * 0.02, (rnd() % 100) as f32 * 0.001);
+                            b[po + r * 4..po + r * 4 + 2].copy_from_slice(&half(lo));
+                            b[po + r * 4 + 2..po + r * 4 + 4].copy_from_slice(&half(st));
+                            let (lo, st) = (f16_to_f32(f32_to_f16(lo)), f16_to_f32(f32_to_f16(st)));
+                            for q in 0..cols {
+                                let bit = q / 32 * 5;
+                                let at = co + r * stride + bit / 8;
+                                let code = (u32::from(b[at]) | u32::from(*b.get(at + 1).unwrap_or(&0)) << 8) >> (bit % 8) & 31;
+                                let nib = (b[(r * cols + q) / 2] >> (4 * (q % 2))) & 15;
+                                w[r * cols + q] = (f32::from(nib) - 8.0) * (lo + code as f32 * st).exp2();
+                            }
+                        }
+                    }
+                    for &p in &list[off..off + n] {
+                        let xr = &x[p as usize * cols..(p as usize + 1) * cols];
+                        for r in 0..rows {
+                            want[p as usize * rows + r] = w[r * cols..(r + 1) * cols].iter().zip(xr).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() as f32;
+                        }
+                    }
+                    b.resize(b.len().div_ceil(256) * 256 + 256, 0);
+                    let d = Buf::from_slice(&b).unwrap();
+                    eds.extend([d.ptr as u32 as i32, (d.ptr >> 32) as u32 as i32, off as i32, n as i32]);
+                    bufs.push(d);
+                    off += n;
+                }
+                let bd = Buf::from_slice(&eds).unwrap();
+                let check = |what: &str, y: &Buf| {
+                    let mut got = vec![0f32; np * rows];
+                    unsafe { cu::memcpy_dtoh_async(&mut got, y.ptr, c.stream) }.unwrap();
+                    c.sync().unwrap();
+                    let scale = (want.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / want.len() as f64).sqrt();
+                    let worst = want.iter().zip(&got).map(|(a, b)| f64::from((a - b).abs())).fold(0.0, f64::max) / scale;
+                    eprintln!("{what} {rows}x{cols}: worst error {worst:.2e} of the rms");
+                    assert!(worst < 1e-4, "{what} {rows}x{cols}: {worst:.2e}");
+                };
+                // a prompt's kernel over all the experts at once
+                let y = Buf::from_slice(&vec![f32::NAN; np * rows]).unwrap();
+                let (f, w, rpb) = if q8 { ("nm_bank8_n", cols, 64) } else { ("nm_bank4_n", cols / 32, 128) };
+                let smem = if q8 { (cols * 16).max((cols / 16).div_ceil(64) * 32 * 512) } else { cols * 16 };
+                unsafe {
+                    c.launch(
+                        func(module, f).unwrap(),
+                        (rows.div_ceil(rpb) as u32, counts.len() as u32),
+                        256,
+                        smem,
+                        kargs!(bd.ptr, bl.ptr, bx.ptr, 1i32, y.ptr, rows as i32, w as i32, 0i32),
+                    )
+                }
+                .unwrap();
+                check(f, &y);
+                // a step's kernels, a place at a time
+                let step: &[(&str, usize)] = if q8 { &[("nm_bank8", 16)] } else { &[("nm_bank4", 32), ("nm_bank4p", 32)] };
+                for &(f, rpb) in step {
+                    let y = Buf::from_slice(&vec![f32::NAN; np * rows]).unwrap();
+                    let k = func(module, f).unwrap();
+                    let mut off = 0usize;
+                    for (d, &n) in bufs.iter().zip(&counts) {
+                        for &p in &list[off..off + n] {
+                            let mut ex = Ex::default();
+                            ex.w[0] = d.ptr;
+                            let xp = bx.ptr + (p as usize * cols * 4) as u64;
+                            let yp = y.ptr + (p as usize * rows * 4) as u64;
+                            unsafe {
+                                c.launch(
+                                    k,
+                                    (rows.div_ceil(rpb) as u32, 1),
+                                    256,
+                                    cols * 4,
+                                    kargs!(ex, xp, 0i32, yp, rows as i32, rows as i32, w as i32, 0i32, 1i32),
+                                )
+                            }
+                            .unwrap();
+                        }
+                        off += n;
+                    }
+                    check(f, &y);
+                }
             }
         }
     }

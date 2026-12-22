@@ -3,11 +3,13 @@
 // (`gpu_wgpu/nemotron.rs` has the semantics), one position at a time.
 // Weights stay in their file forms: q8_2f [int8 rows·cols][f16 row scales]
 // [f16 column scales]; routed experts q4tp [nibbles rows·gpr·16]
-// [(f16 lo, f16 step) a row][5-bit codes rows·cstride].
+// [(f16 lo, f16 step) a row][5-bit codes rows·cstride], or q8_2f as above.
 typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef unsigned short u16;
 #define FULL 0xffffffffu
+// groups of 32 rows a block of nm_bank4_n takes over one staging
+#define NREP 4
 
 __device__ __forceinline__ float h2f(u16 h) {
     float f;
@@ -521,6 +523,66 @@ extern "C" __global__ void nm_bank4p(Ex ex, const float* __restrict__ x, int x_s
     }
 }
 
+// ── routed experts in q8_2f, held on the card: block (row block, expert of
+// the call), the same `Ex` as nm_bank4. x · cs staged transposed as in nm_q8;
+// a warp takes two rows at a time, `rpw` pairs. act 1 = relu².
+extern "C" __global__ void nm_bank8(Ex ex, const float* __restrict__ x, int x_stride, float* __restrict__ y,
+                                    int y_stride, int rows, int cols, int act, int rpw) {
+    extern __shared__ float4 xs[];
+    const int e = blockIdx.y;
+    const int at = ex.at[e];
+    const unsigned char* W = (const unsigned char*)ex.w[e];
+    const u16* rs = (const u16*)(W + (size_t)rows * cols);
+    const u16* cs = rs + rows;
+    const int c16 = cols >> 4;
+    const float4* x4 = (const float4*)(x + (size_t)at * x_stride);
+    for (int i = threadIdx.x; i < (cols >> 2); i += 256) {
+        float4 v = x4[i];
+        v.x *= h2f(cs[i * 4]);
+        v.y *= h2f(cs[i * 4 + 1]);
+        v.z *= h2f(cs[i * 4 + 2]);
+        v.w *= h2f(cs[i * 4 + 3]);
+        xs[(i & 3) * c16 + (i >> 2)] = v;
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int rp = 0; rp < rpw; rp++) {
+        const int r0 = ((blockIdx.x * rpw + rp) * 8 + warp) * 2;
+        if (r0 >= rows) break;
+        const int r1 = min(r0 + 1, rows - 1);
+        const uint4* w0 = (const uint4*)(W + (size_t)r0 * cols);
+        const uint4* w1 = (const uint4*)(W + (size_t)r1 * cols);
+        float a0 = 0.0f, a1 = 0.0f;
+        int j = lane;
+        for (; j + 32 < c16; j += 64) {
+            uint4 p = w0[j], q = w1[j], p2 = w0[j + 32], q2 = w1[j + 32];
+            float4 xa = xs[j], xb = xs[c16 + j], xc = xs[2 * c16 + j], xd = xs[3 * c16 + j];
+            a0 += dot4i8(p.x, xa) + dot4i8(p.y, xb) + dot4i8(p.z, xc) + dot4i8(p.w, xd);
+            a1 += dot4i8(q.x, xa) + dot4i8(q.y, xb) + dot4i8(q.z, xc) + dot4i8(q.w, xd);
+            int j2 = j + 32;
+            xa = xs[j2];
+            xb = xs[c16 + j2];
+            xc = xs[2 * c16 + j2];
+            xd = xs[3 * c16 + j2];
+            a0 += dot4i8(p2.x, xa) + dot4i8(p2.y, xb) + dot4i8(p2.z, xc) + dot4i8(p2.w, xd);
+            a1 += dot4i8(q2.x, xa) + dot4i8(q2.y, xb) + dot4i8(q2.z, xc) + dot4i8(q2.w, xd);
+        }
+        if (j < c16) {
+            uint4 p = w0[j], q = w1[j];
+            float4 xa = xs[j], xb = xs[c16 + j], xc = xs[2 * c16 + j], xd = xs[3 * c16 + j];
+            a0 += dot4i8(p.x, xa) + dot4i8(p.y, xb) + dot4i8(p.z, xc) + dot4i8(p.w, xd);
+            a1 += dot4i8(q.x, xa) + dot4i8(q.y, xb) + dot4i8(q.z, xc) + dot4i8(q.w, xd);
+        }
+        a0 = wsum(a0);
+        a1 = wsum(a1);
+        if (lane < 2 && r0 + lane < rows) {
+            const int r = r0 + lane;
+            const float v = (lane == 0 ? a0 : a1) * h2f(rs[r]);
+            y[(size_t)at * y_stride + r] = act == 1 ? relu2(v) : v;
+        }
+    }
+}
+
 // ════ a prompt's chunk of rows ════
 
 // ── a q8_2f matrix's rows [lo, lo + n) as f32 with both scales folded in
@@ -648,67 +710,170 @@ extern "C" __global__ void nm_bank4_n(const Ed* __restrict__ d, const int* __res
     const unsigned char* codes = W + (size_t)rows * gpr * 16 + (size_t)rows * 4;
     const int cstride = (gpr * 5 + 7) >> 3;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * 8 + warp) * 4;
-    int rr[4];
-    float lo[4], st[4];
-    for (int i = 0; i < 4; i++) {
-        rr[i] = min(row0 + i, rows - 1);
-        const u32 pw = params[rr[i]];
-        lo[i] = h2f((u16)(pw & 0xFFFFu));
-        st[i] = h2f((u16)(pw >> 16));
-    }
     for (int p0 = 0; p0 < e.n; p0 += 4) {
         const int np = min(4, e.n - p0);
+        const float4* xp[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) xp[j] = (const float4*)(x + (size_t)(list[e.off + p0 + min(j, np - 1)] / xdiv) * cols);
         __syncthreads();
-        for (int i = threadIdx.x; i < c4 * 4; i += 256) {
-            const int pi = i / c4, v = i % c4;
-            float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (pi < np) val = ((const float4*)(x + (size_t)(list[e.off + p0 + pi] / xdiv) * cols))[v];
-            bx[((v & 7) * 4 + pi) * gpr + (v >> 3)] = val;
+        for (int v = threadIdx.x; v < c4; v += 256) {
+            float4 val[4];
+#pragma unroll
+            for (int j = 0; j < 4; j++) val[j] = xp[j][v];
+#pragma unroll
+            for (int j = 0; j < 4; j++) bx[((v & 7) * 4 + j) * gpr + (v >> 3)] = val[j];
         }
         __syncthreads();
-        if (row0 >= rows) continue;
-        // the places past np are zeros: all four are summed
-        float acc[4][4];
+        for (int rep = 0; rep < NREP; rep++) {
+            const int row0 = ((blockIdx.x * NREP + rep) * 8 + warp) * 4;
+            if (row0 >= rows) break;
+            int rr[4];
+            float lo[4], st[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                rr[i] = min(row0 + i, rows - 1);
+                const u32 pw = params[rr[i]];
+                lo[i] = h2f((u16)(pw & 0xFFFFu));
+                st[i] = h2f((u16)(pw >> 16));
+            }
+            // the places past np repeat the last one and are not written
+            float acc[4][4];
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+            for (int g = lane; g < gpr; g += 32) {
+                const int bit = g * 5;
+                uint4 nw[4];
+                u32 cw[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    nw[i] = nb[(size_t)rr[i] * gpr + g];
+                    const unsigned char* cb = codes + (size_t)rr[i] * cstride + (bit >> 3);
+                    cw[i] = (u32)cb[0] | ((u32)cb[1] << 8);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const float sc = exp2f(lo[i] + (float)((cw[i] >> (bit & 7)) & 31u) * st[i]);
+                    const u32 wv[4] = {nw[i].x, nw[i].y, nw[i].z, nw[i].w};
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        float dd = 0.0f;
+#pragma unroll
+                        for (int u = 0; u < 4; u++) {
+                            const float4 a = bx[((2 * u) * 4 + j) * gpr + g];
+                            const float4 b = bx[((2 * u + 1) * 4 + j) * gpr + g];
+                            dd += dot8(wv[u], a, b);
+                        }
+                        acc[i][j] += sc * dd;
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (j >= np) break;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const float v = wsum(acc[i][j]);
+                    if (lane == 0 && row0 + i < rows) {
+                        const size_t pl = (size_t)list[e.off + p0 + j];
+                        y[pl * rows + row0 + i] = act == 1 ? relu2(v) : v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── routed experts in q8_2f over a chunk's rows: nm_bank4_n's contract (the
+// same `Ed`, lists and places). Four places at a time, x · cs staged
+// transposed ([4][4 places][cols/16] float4s); a warp owns 4 rows and a lane
+// one uint4 (16 weights) of each a step.
+// one pass of P places from p0 (tiles = P / 4 column ranges, so that the
+// staged rows stay within 48 KB); a warp owns Q8R groups of 4 rows
+#define Q8R 2
+template <int P>
+__device__ __forceinline__ void bank8_pass(const Ed& e, const int* __restrict__ list, const float* __restrict__ x, int xdiv,
+                                           float* __restrict__ y, int rows, int cols, int act, int p0, int np,
+                                           float4* bx) {
+    const unsigned char* W = (const unsigned char*)e.w;
+    const u16* rs = (const u16*)(W + (size_t)rows * cols);
+    const ushort4* cs = (const ushort4*)(rs + rows);
+    const int c16 = cols >> 4, tiles = P >> 2;
+    const int tg = ((c16 + tiles * 32 - 1) / (tiles * 32)) * 32;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float4* xp[P];
+#pragma unroll
+    for (int j = 0; j < P; j++) xp[j] = (const float4*)(x + (size_t)(list[e.off + p0 + min(j, np - 1)] / xdiv) * cols);
+    float acc[Q8R][4][P];
+#pragma unroll
+    for (int r = 0; r < Q8R; r++)
 #pragma unroll
         for (int i = 0; i < 4; i++)
 #pragma unroll
-            for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
-        for (int g = lane; g < gpr; g += 32) {
-            const int bit = g * 5;
+            for (int j = 0; j < P; j++) acc[r][i][j] = 0.0f;
+    for (int t = 0; t < tiles; t++) {
+        const int g0 = t * tg, g1 = min(g0 + tg, c16);
+        __syncthreads();
+        for (int v = g0 * 4 + threadIdx.x; v < g1 * 4; v += 256) {
+            const ushort4 c = cs[v];
+            float4 val[P];
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                const uint4 nw = nb[(size_t)rr[i] * gpr + g];
-                const unsigned char* cb = codes + (size_t)rr[i] * cstride + (bit >> 3);
-                const u32 code = (((u32)cb[0] | ((u32)cb[1] << 8)) >> (bit & 7)) & 31u;
-                const float sc = exp2f(lo[i] + (float)code * st[i]);
-                const u32 wv[4] = {nw.x, nw.y, nw.z, nw.w};
+            for (int j = 0; j < P; j++) val[j] = xp[j][v];
+            const float cx = h2f(c.x), cy = h2f(c.y), cz = h2f(c.z), cw = h2f(c.w);
 #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    float d = 0.0f;
-#pragma unroll
-                    for (int u = 0; u < 4; u++) {
-                        const float4 a = bx[((2 * u) * 4 + j) * gpr + g];
-                        const float4 b = bx[((2 * u + 1) * 4 + j) * gpr + g];
-                        d += dot8(wv[u], a, b);
-                    }
-                    acc[i][j] += sc * d;
-                }
-            }
+            for (int j = 0; j < P; j++)
+                bx[((v & 3) * P + j) * tg + (v >> 2) - g0] = make_float4(val[j].x * cx, val[j].y * cy, val[j].z * cz, val[j].w * cw);
         }
+        __syncthreads();
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            if (j >= np) break;
+        for (int r = 0; r < Q8R; r++) {
+            const int row0 = ((blockIdx.x * Q8R + r) * 8 + warp) * 4;
+            if (row0 < rows) {
+                for (int g = g0 + lane; g < g1; g += 32) {
+                    uint4 w[4];
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                const float v = wsum(acc[i][j]);
-                if (lane == 0 && row0 + i < rows) {
-                    const size_t pl = (size_t)list[e.off + p0 + j];
-                    y[pl * rows + row0 + i] = act == 1 ? relu2(v) : v;
+                    for (int i = 0; i < 4; i++) w[i] = ((const uint4*)(W + (size_t)min(row0 + i, rows - 1) * cols))[g];
+#pragma unroll
+                    for (int j = 0; j < P; j++) {
+                        const float4 xa = bx[j * tg + g - g0], xb = bx[(P + j) * tg + g - g0];
+                        const float4 xc = bx[(2 * P + j) * tg + g - g0], xd = bx[(3 * P + j) * tg + g - g0];
+#pragma unroll
+                        for (int i = 0; i < 4; i++)
+                            acc[r][i][j] += dot4i8(w[i].x, xa) + dot4i8(w[i].y, xb) + dot4i8(w[i].z, xc) + dot4i8(w[i].w, xd);
+                    }
                 }
             }
         }
     }
+    // the places past np repeat the last one and are not written
+#pragma unroll
+    for (int r = 0; r < Q8R; r++) {
+        const int row0 = ((blockIdx.x * Q8R + r) * 8 + warp) * 4;
+        if (row0 >= rows) break;
+#pragma unroll
+        for (int j = 0; j < P; j++) {
+            if (j >= np) break;
+            const size_t pl = (size_t)list[e.off + p0 + j];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float v = wsum(acc[r][i][j]);
+                if (lane == 0 && row0 + i < rows) {
+                    const float o = v * h2f(rs[row0 + i]);
+                    y[pl * rows + row0 + i] = act == 1 ? relu2(o) : o;
+                }
+            }
+        }
+    }
+}
+extern "C" __global__ void nm_bank8_n(const Ed* __restrict__ d, const int* __restrict__ list,
+                                      const float* __restrict__ x, int xdiv, float* __restrict__ y, int rows, int cols,
+                                      int act) {
+    extern __shared__ float4 bx[];
+    const Ed e = d[blockIdx.y];
+    int p0 = 0;
+    for (; e.n - p0 > 4; p0 += 8) bank8_pass<8>(e, list, x, xdiv, y, rows, cols, act, p0, min(8, e.n - p0), bx);
+    for (; p0 < e.n; p0 += 4) bank8_pass<4>(e, list, x, xdiv, y, rows, cols, act, p0, min(4, e.n - p0), bx);
 }
 
 // ── rows of the host's experts into their places: dst[idx[j]] = src[j]
