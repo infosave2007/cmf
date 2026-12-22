@@ -632,6 +632,15 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// The port in the block `cortiq serve` prints once it listens.
+fn listening_port(stdout: &Path) -> Option<u16> {
+    let out = std::fs::read_to_string(stdout).ok()?;
+    out.contains("Press Ctrl+C to stop").then_some(())?;
+    let state = out.lines().find(|l| l.contains("Server state (JSON):"))?;
+    let (_, at) = state.split_once("http://127.0.0.1:")?;
+    at.split('/').next()?.parse().ok()
+}
+
 struct Server {
     child: Child,
     port: u16,
@@ -652,11 +661,16 @@ impl Server {
         os_envs: &[(&str, &std::ffi::OsStr)],
         logs: &Path,
     ) -> Self {
-        let port = free_port();
-        let stdout = logs.join(format!("serve-{port}.out"));
-        let stderr = logs.join(format!("serve-{port}.err"));
+        // The server picks its own port and names it once it listens. A free
+        // port looked up here could be taken before the server opens it, and
+        // a connection to it proves nothing: a process another test spawns
+        // at that moment inherits the lookup's listener until its exec.
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let n = STARTED.fetch_add(1, Ordering::Relaxed);
+        let stdout = logs.join(format!("serve-{n}.out"));
+        let stderr = logs.join(format!("serve-{n}.err"));
         let mut c = cortiq();
-        c.args(["serve", s(model), "--port", &port.to_string()])
+        c.args(["serve", s(model), "--port", "0"])
             .args(extra)
             .stdout(std::fs::File::create(&stdout).unwrap())
             .stderr(std::fs::File::create(&stderr).unwrap());
@@ -668,7 +682,7 @@ impl Server {
         }
         let mut srv = Self {
             child: c.spawn().expect("spawn cortiq serve"),
-            port,
+            port: 0,
             stdout,
             stderr,
         };
@@ -677,12 +691,8 @@ impl Server {
             if let Some(status) = srv.child.try_wait().unwrap() {
                 panic!("cortiq serve exited early ({status})\n{}", srv.logs());
             }
-            if TcpStream::connect_timeout(
-                &SocketAddr::from(([127, 0, 0, 1], port)),
-                Duration::from_millis(200),
-            )
-            .is_ok()
-            {
+            if let Some(port) = listening_port(&srv.stdout) {
+                srv.port = port;
                 break;
             }
             assert!(
@@ -741,6 +751,7 @@ impl Drop for Server {
 }
 
 /// One HTTP request: (status, JSON body or Null).
+#[track_caller]
 fn http(method: &str, url: &str, key: Option<&str>, body: Option<&Value>) -> (u16, Value) {
     // A fresh agent without idle connections: a graceful shutdown of the
     // server does not wait on a pooled keep-alive connection.
@@ -1372,11 +1383,20 @@ fn serve_on_loopback_learns_then_state_commands_use_its_generations() {
         &[(KEY_ENV, TEST_KEY)],
         d,
     );
-    // Loopback by default (no --host), port as given.
+    // Loopback by default (no --host).
     let out = std::fs::read_to_string(&srv.stdout).unwrap();
     assert!(
         out.contains(&format!("http://127.0.0.1:{}", srv.port)),
         "{out}"
+    );
+    // The port is the one given: one already taken is refused by its number.
+    let taken = srv.port.to_string();
+    let other = d.join("other-state");
+    let o = serve_refused(&["serve", s(&t.path), "--port", &taken, "--state", s(&other)]);
+    assert!(
+        !o.status.success() && stderr_of(&o).contains(&format!("bind 127.0.0.1:{taken}")),
+        "{}",
+        show(&o)
     );
 
     let (code, h) = http("GET", &srv.url("/healthz"), None, None);
