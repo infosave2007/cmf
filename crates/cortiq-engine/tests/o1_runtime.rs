@@ -33,6 +33,10 @@ fn config_spec_parsing() {
     assert_eq!(O1Cfg::parse_layers("off"), None);
     assert_eq!(O1Cfg::parse_layers("deepX"), None);
     assert_eq!(O1Cfg::parse_layers("1,x"), None);
+    assert_eq!(O1Cfg::parse_layers("turbo"), None);
+    // `turbo` is no layer list: a plain file run as a turbo file from that many rows on
+    let turbo = cortiq_engine::nystrom::turbo_spec;
+    assert_eq!((turbo("turbo"), turbo(" turbo:4096 "), turbo("turbo:0"), turbo("turbox"), turbo("all")), (Some(8192), Some(4096), None, None, None));
 
     assert_eq!(O1Cfg::parse_rect("agg"), Some(O1Rect::Aggregate));
     assert_eq!(O1Cfg::parse_rect("aggregate"), Some(O1Rect::Aggregate));

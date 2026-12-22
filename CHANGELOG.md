@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Muse Glimmer 1.5 30B on a 12 GB card (CUDA): the gate and up matrices that do not fit take turns in two slots on the card, and
+  the drafter stays beside them. RTX 3060, `q2tp`, 200 tokens: 28 to 52 tok/s, where 0.9.60 gave 2.3; `q4tp`: 11 to 23.
+- `CMF_HYB_INT=1` (CUDA, off by default): the matrices of a decode step in integers on the tensor cores. `q2tp` on the RTX 3060:
+  39 to 77 tok/s. The inputs are rounded to 15 bits per 32 columns, so the last digits of the logits differ. Beside it the
+  processor computes 30 % of the `q4tp` pairs that take turns (AVX-512 VNNI; `CMF_HYB_HOST_PART=P`).
+- `CMF_SPEC_TREE=N` (CUDA, off by default): the DFlash drafter's likeliest continuations as a tree of up to `N` verify rows.
+- `CMF_DFLASH_MOST=N`: how many drafts a Muse Glimmer round may verify after one whose drafts all held.
+- `--o1 turbo[:ROWS]` and `CMF_O1=turbo[:ROWS]`: the O(1) far field on a plain file, only for prompts of `ROWS` (8192) and more,
+  with the exact rows chosen by a fit for Muse Glimmer 30B. At 60 626 tokens on the RTX 3060 26.3 tok/s against 20.4.
+
+### Changed
+- CUDA: a chat's next turn on a stack of full and sliding attention goes back to where the two conversations part instead of
+  reading everything again. Under 11 700 tokens, Muse Glimmer on the RTX 3060: 2.8 s instead of 37, the same text.
+  `CMF_KV_ROLLBACK=0`: the former way.
+- Muse Glimmer on a card it does not fit whole: a prompt is read in chunks of 1 024 rows before the output head and the drafter
+  come to the card, and a long prompt later in a chat takes them off it first.
+
 ## [0.9.60] — 2026-12-21
 
 ### Added

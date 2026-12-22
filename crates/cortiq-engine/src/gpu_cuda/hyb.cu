@@ -139,6 +139,55 @@ struct HyTail {
 };
 
 // Job record of the small-path matvec launches (`HyJob` in hyb.rs).
+// The rows' rung codes (five bits) of a tile's group g, at CCB * (tile * gpr + g): a byte a row, or under CC5
+// (hyb.rs `cc5`, a card that is short of room) ten bytes: rows r and r + 8 are a field of ten bits at bit 10 r, which
+// two bytes always hold.
+#ifdef CC5
+#define CCB 10
+#else
+#define CCB 16
+#endif
+__device__ __forceinline__ void rungs(const u8* p, int gid, int& ca, int& cb)
+{
+#ifdef CC5
+    const int at = (10 * gid) >> 3, sh = (10 * gid) & 7;
+    const u32 v = ((u32)p[at] | ((u32)p[at + 1] << 8)) >> sh;
+    ca = (int)(v & 31u), cb = (int)((v >> 5) & 31u);
+#else
+    ca = p[gid], cb = p[gid + 8];
+#endif
+}
+__device__ __forceinline__ int rung(const u8* Cc, size_t tg, int r)
+{
+#ifdef CC5
+    int a, b;
+    rungs(Cc + tg * CCB, r & 7, a, b);
+    return (r & 8) ? b : a;
+#else
+    return Cc[tg * 16 + r];
+#endif
+}
+// a repack's lane writes its part of a group's codes; `code(i)`: row i's
+template <typename F>
+__device__ __forceinline__ void put_rungs(u8* Cc, size_t tg, int lane, F code)
+{
+#ifdef CC5
+    if (lane < CCB) {
+        // byte `lane`: bits 8 lane .. + 7, from one field or two
+        const int f0 = 8 * lane / 10, f1 = (8 * lane + 7) / 10;
+        u32 v = 0;
+        for (int f = f0; f <= f1; f++) {
+            const u32 e = code(f) | (code(f + 8) << 5);
+            const int d = 8 * lane - 10 * f;
+            v |= d >= 0 ? e >> d : e << -d;
+        }
+        Cc[tg * CCB + lane] = (u8)v;
+    }
+#else
+    if (lane < 16) Cc[tg * 16 + lane] = (u8)code(lane);
+#endif
+}
+
 struct HyJob {
     u64 w;     // weight body
     u64 aux0;  // q4tp: codes
@@ -532,6 +581,16 @@ extern "C" __global__ void hy_qk(const float* __restrict__ qraw, int qstride, co
 // A block of a routed row's bit set (Maxwell's block route, `hy_route_sel`).
 __device__ __forceinline__ bool routed(const u32* bm, int blk) { return (bm[blk >> 5] >> (blk & 31)) & 1u; }
 
+// A verify window that is a tree of drafts: word 6 of an exact mirror's record is the distance in ints from the record
+// to the rows' ancestor sets [16] (bit i: the call's row i) and their depths [16]; 0 a chain, where row b follows b - 1.
+__device__ __forceinline__ const int* tree_of(const int* ci) { return ci && ci[5] == 0 && ci[6] > 0 ? ci + ci[6] : 0; }
+// How many positions row b of a call after n0 keys sees, its own with them.
+__device__ __forceinline__ int reach(const int* ci, int n0, int b)
+{
+    const int* t = tree_of(ci);
+    return n0 + (t ? t[16 + b] : b) + 1;
+}
+
 // The first key block of a row with a key inside its sliding window (an exact
 // mirror's record carries the window in word 7): the blocks before it weigh
 // nothing, and the decode attention leaves them out.
@@ -573,8 +632,10 @@ extern "C" __global__ void hy_scores(const float* __restrict__ qg, const u16* __
     if (blk * rb >= n) return;
     // keys left of the window take no weight, and a block of none but them
     // leaves at once: no reader of S or Mx looks at it (`first_blk`)
-    const int lo = win > 0 ? max(0, n - win) : 0;
+    const int lo = win > 0 ? max(0, reach(ci, n0, b) - win) : 0;
     if ((blk + 1) * rb <= lo) return;
+    const int* tr = tree_of(ci);
+    const u32 anc = tr ? (u32)tr[b] : 0xFFFFFFFFu;
     float qv[HPK][DPL];
 #pragma unroll
     for (int j = 0; j < HPK; j++)
@@ -587,7 +648,7 @@ extern "C" __global__ void hy_scores(const float* __restrict__ qg, const u16* __
     float* Sb = S + (size_t)b * nh * ncap;
     const u32* bm = BM ? BM + ((size_t)b * nkv + g) * mw : 0;
     for (int r = row0 + warp; r < row1; r += NW) {
-        if (r < lo || (bm && !routed(bm, r >> bshift))) {
+        if (r < lo || (r >= n0 && !((anc >> (r - n0)) & 1u)) || (bm && !routed(bm, r >> bshift))) {
             if (lane == 0)
                 for (int j = 0; j < HPK; j++) Sb[(size_t)(g * HPK + j) * ncap + r] = -INF;
             continue;
@@ -644,7 +705,7 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
     const int g = blockIdx.y, blk = blockIdx.x, b = blockIdx.z, nh = nkv * HPK;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
     const int n = n0 + b + 1;
-    const int nblk = (n + rb - 1) / rb, q0 = first_blk(ci, n, rb);
+    const int nblk = (n + rb - 1) / rb, q0 = first_blk(ci, reach(ci, n0, b), rb);
     if (blk >= nblk || blk < q0) return;
     const float* Sb = S + (size_t)b * nh * ncap;
     float mx[HPK];
@@ -779,7 +840,7 @@ extern "C" __global__ void hy_finish(const float* __restrict__ P, const float* _
     }
     const int h = blockIdx.x, b = blockIdx.y;
     const int n = n0 + b + 1;
-    const int nblk = (n + rb - 1) / rb + extra, q0 = first_blk(ci, n, rb);
+    const int nblk = (n + rb - 1) / rb + extra, q0 = first_blk(ci, reach(ci, n0, b), rb);
     const float* Pb = P + (size_t)b * nbcap * nh * HD;
     const float* Eb = E + (size_t)b * nbcap * nh;
     float tot = 0.0f;
@@ -972,6 +1033,81 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
 #endif
 }
 
+// A tile launch's block after its warps' partials: they are summed in order and written as the job asks.
+template <int NT, int TB, int KS>
+__device__ __forceinline__ void mmp_out(const float (*part)[TB][NT][32][2], const HyJob& jb, int tile0, int rows, int nrows)
+{
+    const int tid = threadIdx.x;
+    if (jb.kind & 0x100) {
+        // a gate/up pair (rows of a tile: 8 of gate, then the same 8 of up):
+        // silu(gate) * up of output row (tile, gid) into the planes y, res
+        u16* q0 = (u16*)jb.y;
+        u16* q1 = (u16*)jb.res;
+        for (int o = tid; o < TB * NT * 32; o += blockDim.x) {
+            const int ln = o & 31, t = (o >> 5) % NT, b = (o >> 5) / NT;
+            const int gd = ln >> 2, tg = ln & 3;
+            const int j = t * 4 + tg;
+            const int r = (tile0 + b) * 8 + gd;
+            if (j >= nrows || 2 * r >= rows) continue;
+            float g = part[0][b][t][ln][0], u = part[0][b][t][ln][1];
+#pragma unroll
+            for (int k = 1; k < KS; k++) {
+                g = __fadd_rn(g, part[k][b][t][ln][0]);
+                u = __fadd_rn(u, part[k][b][t][ln][1]);
+            }
+            float v;
+            if (jb.kind & 0x2000) {
+                // Inkling's softcapped SwiGLU: the gate's cap in `lim`, the up
+                // branch's in pad0; c·tanh(g / c)·σ(g)·c'·tanh(u / c')
+                const float cu = __int_as_float(jb.pad0);
+                v = __fmul_rn(__fmul_rn(jb.lim * tanhf(g / jb.lim), __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g)))), cu * tanhf(u / cu));
+            } else {
+                // Ripple's clamped SwiGLU: the gate from above, up on both sides
+                if (jb.lim > 0.0f) {
+                    g = fminf(g, jb.lim);
+                    u = fminf(fmaxf(u, -jb.lim), jb.lim);
+                }
+                // kind bit 0x200: GeGLU (tanh GELU), 0x400: GeGLU (erf GELU),
+                // 0x1000: MiniMax M3's SwiGLU-OAI g·σ(1.702 g)·(u + 1), else SwiGLU
+                const bool oai = (jb.kind & 0x1000) != 0;
+                const float act = (jb.kind & 0x200) ? gelu_t(g) : (jb.kind & 0x400) ? gelu_e(g)
+                    : __fdiv_rn(g, __fadd_rn(1.0f, expf(oai ? -1.702f * g : -g)));
+                v = __fmul_rn(act, oai ? __fadd_rn(u, 1.0f) : u);
+            }
+            const size_t at = (size_t)j * jb.ystride + r;
+            if (jb.ocf) put_under(q0, q1, at, v, ((const float*)jb.ocf)[r]);
+            else put3(q0, q1, q1, at, v);
+        }
+        return;
+    }
+    float* y = (float*)jb.y;
+    const float* res = (const float*)jb.res;
+    for (int o = tid; o < TB * NT * 32 * 2; o += blockDim.x) {
+        const int i = o & 1, ln = (o >> 1) & 31, t = (o >> 6) % NT, b = (o >> 6) / NT;
+        const int gd = ln >> 2, tg = ln & 3;
+        const int j = t * 4 + tg;
+        const int r = (tile0 + b) * 16 + gd + 8 * i;
+        if (j >= nrows || r >= rows) continue;
+        float v = part[0][b][t][ln][i];
+#pragma unroll
+        for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][b][t][ln][i]);
+        const size_t at = (size_t)j * jb.ystride + r;
+        // kind bit 0x4000: bf16 rows out, the next launch's first input plane
+        if (jb.kind & 0x4000) {
+            ((u16*)jb.y)[at] = f2bf(v);
+            continue;
+        }
+        // kind bit 0x8000: clamped squared ReLU -> dual bf16 planes (y = p0, res = p1, lim = clamp_scale)
+        if (jb.kind & 0x8000) {
+            const float c = jb.lim * tanhf(v / jb.lim);
+            const float yv = c > 0.0f ? c * c : 0.0f;
+            put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, yv);
+            continue;
+        }
+        y[at] = res ? __fadd_rn(res[at], v) : v;
+    }
+}
+
 // A block of 32 KS threads takes TB tiles; its KS warps take contiguous
 // ranges of the groups, every warp all TB tiles of its range, and the KS
 // partials are summed in order. NT n tiles of 4 input rows: an n tile's
@@ -1127,7 +1263,7 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
             const u16* xp = (gid & 1) ? x1 : x0;
             const size_t xo0 = (size_t)jb.xoff + (size_t)j * xstride + 2 * tig;
             uint2 Xn = T[(tb0 + g0) * 32 + lane];
-            int can = Cc[(tb0 + g0) * 16 + gid], cbn = Cc[(tb0 + g0) * 16 + gid + 8];
+            int can = rung(Cc, tb0 + g0, gid), cbn = rung(Cc, tb0 + g0, gid + 8);
             u32 bn[4];
 #pragma unroll
             for (int q = 0; q < 4; q++) bn[q] = jin ? *(const u32*)(xp + xo0 + g0 * 32 + 8 * q) : 0u;
@@ -1139,8 +1275,8 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                 for (int q = 0; q < 4; q++) bx0[q] = bn[q];
                 if (g + 1 < g1) {
                     Xn = T[(tb0 + g + 1) * 32 + lane];
-                    can = Cc[(tb0 + g + 1) * 16 + gid];
-                    cbn = Cc[(tb0 + g + 1) * 16 + gid + 8];
+                    can = rung(Cc, tb0 + g + 1, gid);
+                    cbn = rung(Cc, tb0 + g + 1, gid + 8);
 #pragma unroll
                     for (int q = 0; q < 4; q++) bn[q] = jin ? *(const u32*)(xp + xo0 + (g + 1) * 32 + 8 * q) : 0u;
                 }
@@ -1180,7 +1316,7 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                 } else if (q2) {
                     wx[u][b][0] = ((const u32*)jb.w)[tg * 32 + lane];
                     const float2 pa = lad[b][0], pb = lad[b][1];
-                    const int ca = Cc[tg * 16 + gid], cb = Cc[tg * 16 + gid + 8];
+                    const int ca = rung(Cc, tg, gid), cb = rung(Cc, tg, gid + 8);
                     const float half = q2a ? 1.0f : 0.5f;
                     wsa[u][b] = ca ? half * exp2f(fmaf((float)(ca - 1), pa.y, pa.x)) : 0.0f;
                     wsb[u][b] = cb ? half * exp2f(fmaf((float)(cb - 1), pb.y, pb.x)) : 0.0f;
@@ -1208,10 +1344,10 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
 #if MMP_VDOT && MMP_VRAW && __CUDA_ARCH__ < 800
                     // A code (0..31) exactly as a float by its bits. Keep exp2f's
                     // rounding and subnormal handling for the ladder.
-                    const float fa = __fsub_rn(__uint_as_float(0x4B000000u | Cc[tg * 16 + gid]), 8388608.0f);
-                    const float fb = __fsub_rn(__uint_as_float(0x4B000000u | Cc[tg * 16 + gid + 8]), 8388608.0f);
+                    const float fa = __fsub_rn(__uint_as_float(0x4B000000u | (u32)rung(Cc, tg, gid)), 8388608.0f);
+                    const float fb = __fsub_rn(__uint_as_float(0x4B000000u | (u32)rung(Cc, tg, gid + 8)), 8388608.0f);
 #else
-                    const float fa = (float)Cc[tg * 16 + gid], fb = (float)Cc[tg * 16 + gid + 8];
+                    const float fa = (float)rung(Cc, tg, gid), fb = (float)rung(Cc, tg, gid + 8);
 #endif
                     wsa[u][b] = exp2f(fmaf(fa, pa.y, pa.x));
                     wsb[u][b] = exp2f(fmaf(fb, pb.y, pb.x));
@@ -1424,74 +1560,7 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
             part[warp][b][t][lane][1] = acc[b][t][1];
         }
     __syncthreads();
-    if (jb.kind & 0x100) {
-        // a gate/up pair (rows of a tile: 8 of gate, then the same 8 of up):
-        // silu(gate) * up of output row (tile, gid) into the planes y, res
-        u16* q0 = (u16*)jb.y;
-        u16* q1 = (u16*)jb.res;
-        for (int o = tid; o < TB * NT * 32; o += blockDim.x) {
-            const int ln = o & 31, t = (o >> 5) % NT, b = (o >> 5) / NT;
-            const int gd = ln >> 2, tg = ln & 3;
-            const int j = t * 4 + tg;
-            const int r = (tile0 + b) * 8 + gd;
-            if (j >= nrows || 2 * r >= rows) continue;
-            float g = part[0][b][t][ln][0], u = part[0][b][t][ln][1];
-#pragma unroll
-            for (int k = 1; k < KS; k++) {
-                g = __fadd_rn(g, part[k][b][t][ln][0]);
-                u = __fadd_rn(u, part[k][b][t][ln][1]);
-            }
-            float v;
-            if (jb.kind & 0x2000) {
-                // Inkling's softcapped SwiGLU: the gate's cap in `lim`, the up
-                // branch's in pad0; c·tanh(g / c)·σ(g)·c'·tanh(u / c')
-                const float cu = __int_as_float(jb.pad0);
-                v = __fmul_rn(__fmul_rn(jb.lim * tanhf(g / jb.lim), __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g)))), cu * tanhf(u / cu));
-            } else {
-                // Ripple's clamped SwiGLU: the gate from above, up on both sides
-                if (jb.lim > 0.0f) {
-                    g = fminf(g, jb.lim);
-                    u = fminf(fmaxf(u, -jb.lim), jb.lim);
-                }
-                // kind bit 0x200: GeGLU (tanh GELU), 0x400: GeGLU (erf GELU),
-                // 0x1000: MiniMax M3's SwiGLU-OAI g·σ(1.702 g)·(u + 1), else SwiGLU
-                const bool oai = (jb.kind & 0x1000) != 0;
-                const float act = (jb.kind & 0x200) ? gelu_t(g) : (jb.kind & 0x400) ? gelu_e(g)
-                    : __fdiv_rn(g, __fadd_rn(1.0f, expf(oai ? -1.702f * g : -g)));
-                v = __fmul_rn(act, oai ? __fadd_rn(u, 1.0f) : u);
-            }
-            const size_t at = (size_t)j * jb.ystride + r;
-            if (jb.ocf) put_under(q0, q1, at, v, ((const float*)jb.ocf)[r]);
-            else put3(q0, q1, q1, at, v);
-        }
-        return;
-    }
-    float* y = (float*)jb.y;
-    const float* res = (const float*)jb.res;
-    for (int o = tid; o < TB * NT * 32 * 2; o += blockDim.x) {
-        const int i = o & 1, ln = (o >> 1) & 31, t = (o >> 6) % NT, b = (o >> 6) / NT;
-        const int gd = ln >> 2, tg = ln & 3;
-        const int j = t * 4 + tg;
-        const int r = (tile0 + b) * 16 + gd + 8 * i;
-        if (j >= nrows || r >= rows) continue;
-        float v = part[0][b][t][ln][i];
-#pragma unroll
-        for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][b][t][ln][i]);
-        const size_t at = (size_t)j * jb.ystride + r;
-        // kind bit 0x4000: bf16 rows out, the next launch's first input plane
-        if (jb.kind & 0x4000) {
-            ((u16*)jb.y)[at] = f2bf(v);
-            continue;
-        }
-        // kind bit 0x8000: clamped squared ReLU -> dual bf16 planes (y = p0, res = p1, lim = clamp_scale)
-        if (jb.kind & 0x8000) {
-            const float c = jb.lim * tanhf(v / jb.lim);
-            const float yv = c > 0.0f ? c * c : 0.0f;
-            put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, yv);
-            continue;
-        }
-        y[at] = res ? __fadd_rn(res[at], v) : v;
-    }
+    mmp_out<NT, TB, KS>(part, jb, tile0, rows, nrows);
 }
 
 #define MMP(NT, TB, KS)                                                                                         \
@@ -2059,6 +2128,514 @@ __device__ __forceinline__ void hy_i8_wmma1_body(const HyJob* __restrict__ jobs,
 HY_I8_WMMA1(1, 8) HY_I8_WMMA1(1, 16)
 HY_I8_WMMA1(2, 8) HY_I8_WMMA1(2, 16)
 
+// ---- integer tiles (`hy_mmi_*`): the tile matvec on the int8 tensor cores (Ampere and later) ----
+//
+// A bf16 launch spends two `m16n8k16` a group on four input rows (two planes a row, 16 columns an instruction).
+// `m16n8k32` over bytes takes a group's 32 columns at once, so the same four rows cost one: a window of 16 rows is
+// then bound by the weights' read, as a decode row is. The input rows come as block floating point: a group's 32
+// values share a power of two and are 15-bit integers x = 256 hi + lo (two signed bytes), within 2^-15 of the
+// group's largest. Weights stay in their repacked words (a nibble or a two-bit code as an unsigned byte); their zero
+// point z leaves through the group's sum of x, in the constant that also turns the integer into a float: with
+// M = 1.5 * 2^(23+e), bits(M) + v is the float M + v 2^e for |v| <= 2^22, and 32 * 8 * 2^14 = 2^22. A group's
+// product is therefore exact, and an output is the same in a window of any size.
+struct HyI2 { int s; u32 m; };  // the group's sum of x, and bits(M)
+
+// Rows [n][pstride] of planes p0 + p1, under `fields` column fields of width `cols` (0: as they are), as the B
+// fragments the tiles read: o [n tile of 4 rows][ostride / 32 groups][32 lanes] of two words, one line of 256 bytes a
+// load, and sc [n tile][group][4 rows]. Lane 4 gid + tig holds plane gid & 1 (0 hi, 1 lo) of the tile's row gid / 2;
+// the four bytes of its word `step` are columns 16 step + 2 tig + {0, 8, 1, 9}, the order a repacked word's nibbles
+// have. A warp takes one group of one row.
+extern "C" __global__ void hy_field_i2(const u16* __restrict__ p0, const u16* __restrict__ p1, int pstride,
+                                       const float* __restrict__ cf, int fields, int cols, int n, signed char* __restrict__ o,
+                                       int ostride, int ooff, HyI2* __restrict__ sc)
+{
+    PDL_PRO();
+    const int nf = fields > 0 ? fields : 1;
+    const size_t w = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, gpr = cols >> 5;
+    const int g = (int)(w % gpr);
+    const size_t jf = w / gpr;
+    const int fi = (int)(jf % nf), j = (int)(jf / nf);
+    if (j >= n) return;
+    const size_t at = (size_t)j * pstride + (size_t)g * 32 + lane;
+    float v = __fadd_rn(bf2f(p0[at]), bf2f(p1[at]));
+    if (fields > 0 && cf) v = __fmul_rn(v, cf[(size_t)fi * cols + (size_t)g * 32 + lane]);
+    u32 m = __float_as_uint(v) & 0x7F800000u;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = max(m, __shfl_xor_sync(FULL, m, o));
+    // the group's largest exponent E: |v| < 2^(E - 126), x = v 2^(140 - E) in +-2^14; a group past the range is NaN
+    const u32 E = m >> 23;
+    const bool some = E >= 16u && E < 240u;
+    const int x = some ? __float2int_rn(__fmul_rn(v, __uint_as_float((267u - E) << 23))) : 0;
+    int sum = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(FULL, sum, o);
+    const int lo = (int)(signed char)(x & 0xFF), hi = (x - lo) >> 8;
+    const int step = lane >> 4, kk = lane & 15;
+    const size_t grp = (size_t)(j >> 2) * (ostride >> 5) + ((ooff + fi * cols) >> 5) + g;
+    const size_t to = (grp * 32 + (j & 3) * 8 + ((kk & 7) >> 1)) * 8 + step * 4 + (((kk & 1) << 1) | (kk >> 3));
+    o[to] = (signed char)hi;
+    o[to + 32] = (signed char)lo;
+    if (lane == 0) {
+        HyI2 q;
+        q.s = sum;
+        q.m = E >= 240u ? 0x7FC00000u : (((some ? E : 16u) + 10u) << 23) | 0x00400000u;
+        sc[grp * 4 + (j & 3)] = q;
+    }
+}
+
+// c = i + the products: hi in c[0], c[2] (rows gid, gid + 8), lo in c[1], c[3]. What the sums start from (the zero
+// point's bias and the float's bits) costs nothing here.
+__device__ __forceinline__ void mma16832(int* c, const u32* a, uint2 b, bool sgn, const u32* i)
+{
+#if __CUDA_ARCH__ >= 800
+    if (sgn)
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+            : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(i[0]), "r"(i[1]), "r"(i[2]), "r"(i[3]));
+    else
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+            : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(i[0]), "r"(i[1]), "r"(i[2]), "r"(i[3]));
+#endif
+}
+// v in a register of its own: equal values given to one `mma` are otherwise copied together before each of its calls.
+__device__ __forceinline__ u32 own(u32 v)
+{
+    u32 r;
+    asm volatile("mov.b32 %0, %1;" : "=r"(r) : "r"(v));
+    return r;
+}
+
+// `mmp_body`'s tiles, TB a block, over the rows `hy_field_i2` made. KD as there: 6 q4tp, 1 q2tp (either form), 5 int8
+// (kind 15: a pair's up rows take their own field's rows, `cols` on). A window's rows weigh more than the weights they
+// meet (16 rows: 1 KB a group against a tile's 144 bytes of q2tp), so the block's tiles share one read of them.
+// A row's groups are summed in MMI_KS spans, one a warp, in every variant: the order of the additions, and so the bits of
+// an output, do not depend on the window. (Three: a warp of four tiles and sixteen rows has 140 registers and more, and
+// blocks of 96 threads fill the register file best with them: 0.40 ms against 0.64 with four warps, 0.82 with eight. Four
+// on Blackwell, whose best variants are smaller: 70 SMs share a matrix's tiles.)
+template <int NT, int TB, int KS, int KD>
+__device__ __forceinline__ void mmi_body(const HyJob* __restrict__ jobs, int njobs, const uint2* __restrict__ x,
+                                         const HyI2* __restrict__ sc, int xstride, int nrows_in, int cols)
+{
+    const int bid = (int)blockIdx.x;
+    __shared__ float part[KS][TB][NT][32][2];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int jx = 0;
+    if (njobs <= 32) {
+        const int b0 = lane < njobs ? jobs[lane].blk0 : 0x7fffffff;
+        const unsigned m = __ballot_sync(FULL, b0 <= bid);
+        jx = m ? 31 - __clz(m) : 0;
+    } else {
+        int jhi = njobs - 1;
+        while (jx < jhi) {
+            const int mid = (jx + jhi + 1) >> 1;
+            if (bid >= jobs[mid].blk0) jx = mid;
+            else jhi = mid - 1;
+        }
+    }
+    const HyJob jb = jobs[jx];
+    const int rows = jb.rows, ntile = (rows + 15) >> 4, tile0 = (bid - jb.blk0) * TB;
+    if (rows <= 0 || tile0 >= ntile) return;
+    const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in;
+    const int gid = lane >> 2, tig = lane & 3;
+    const bool dual = KD == 5 && (jb.kind & 0xFF) == 15;
+    const bool q2a = KD == 1 && (jb.kind & 0xFF) == 9;
+    // the weights' zero point (q2tp's mid-rise 1.5 with the half in its scale: 2c - 3, its codes read as 2c)
+    const int zp = KD == 6 ? 8 : KD == 1 ? (q2a ? 1 : 3) : 0;
+    // every scale a row's groups may have, by their codes (int8: the row's one)
+    __shared__ __align__(128) float scl[TB][16][KD == 5 ? 1 : 32];
+    float si[TB][2];
+    if (KD == 5) {
+#pragma unroll
+        for (int b = 0; b < TB; b++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int rr = (tile0 + b) * 16 + gid + 8 * h;
+                si[b][h] = rr >= rows ? 0.0f : ((const float*)jb.aux1)[rr];
+            }
+    } else {
+        for (int i = tid; i < TB * 16 * 32; i += blockDim.x) {
+            const int rr = tile0 * 16 + (i >> 5), c = i & 31;
+            const float2 l = rr >= rows ? make_float2(0.0f, 0.0f) : ((const float2*)jb.aux1)[rr];
+            float v;
+            if (KD == 6) v = exp2f(fmaf((float)c, l.y, l.x));
+            else v = c ? (q2a ? 1.0f : 0.5f) * exp2f(fmaf((float)(c - 1), l.y, l.x)) : 0.0f;
+            scl[i >> 9][(i >> 5) & 15][c] = v;
+        }
+        __syncthreads();
+    }
+    const int gpr = JOB_COLS(jb, cols) >> 5;
+    const int per = (gpr + KS - 1) / KS;
+    const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
+    float acc[TB][NT][2];
+#pragma unroll
+    for (int b = 0; b < TB; b++)
+#pragma unroll
+        for (int t = 0; t < NT; t++) acc[b][t][0] = acc[b][t][1] = 0.0f;
+    const int xg = xstride >> 5, xo = jb.xoff >> 5, up = cols >> 5;
+    constexpr int NW = KD == 5 ? 4 : KD == 6 ? 2 : 1;
+    const u32* wp[TB];
+    const u8* cp[TB];
+#ifdef CC5
+    const int cat = (10 * gid) >> 3, csa = 6 + ((10 * gid) & 7), csb = csa + 5;
+#else
+    const int cat = gid;
+#endif
+    // (CC5) where a code's scale lies in `scl`: the row's part (a multiple of 128 bytes), and four times the code
+    u32 sat[TB];
+#pragma unroll
+    for (int b = 0; b < TB; b++) {
+        const size_t tg = (size_t)min(tile0 + b, ntile - 1) * gpr + g0;
+        wp[b] = (const u32*)jb.w + (tg * 32 + lane) * NW;
+        cp[b] = (const u8*)jb.aux0 + tg * CCB + cat;
+        sat[b] = (u32)(b * 16 + gid) * 128u;
+    }
+    // a group: its words of every tile and the rows' fragments are read before any of them is used. (Rows past the
+    // window: what the buffer holds there; `mmp_out` leaves them. Two or four groups read ahead: no faster, 3060 or
+    // Blackwell.)
+    for (int g = g0; g < g1; g++) {
+        u32 W[TB][NW];
+        u32 ca[TB], cb[TB];
+#pragma unroll
+        for (int b = 0; b < TB; b++) {
+            if (KD == 5) {
+                const uint4 X = *(const uint4*)wp[b];
+                W[b][0] = X.x, W[b][NW > 1 ? 1 : 0] = X.y, W[b][NW > 2 ? 2 : 0] = X.z, W[b][NW > 3 ? 3 : 0] = X.w;
+            } else if (KD == 6) {
+                const uint2 X = *(const uint2*)wp[b];
+                W[b][0] = X.x, W[b][NW > 1 ? 1 : 0] = X.y;
+            } else {
+                W[b][0] = *wp[b];
+            }
+            wp[b] += 32 * NW;
+            if (KD != 5) {
+#ifdef CC5
+                const u32 v = __byte_perm((u32)cp[b][0], (u32)cp[b][1], 0x3401);
+                ca[b] = ((v >> csa) & 0x7Cu) | sat[b], cb[b] = ((v >> csb) & 0x7Cu) | sat[b];
+#else
+                ca[b] = cp[b][0], cb[b] = cp[b][8];
+#endif
+                cp[b] += CCB;
+            }
+        }
+        uint2 bx[NT], bx2[NT];
+        // the sums' starts: the float constant's bits, less the zero point's share
+        u32 in[NT][4], in2[NT][4], m[NT], m2[NT];
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            const size_t at = (size_t)t * xg + xo + g;
+            bx[t] = x[at * 32 + lane];
+            const HyI2 q = sc[at * 4 + tig];
+            m[t] = q.m;
+            // int8: 128 * 32 * 2^14 passes 2^22, so hi and lo go through their own constants (hi's 2^8 up)
+            in[t][0] = own(KD == 5 ? q.m + (8u << 23) : 0u), in[t][1] = own(KD == 5 ? q.m : q.m - (u32)(zp * q.s));
+            in[t][2] = own(in[t][0]), in[t][3] = own(in[t][1]);
+            if (dual) {
+                bx2[t] = x[(at + up) * 32 + lane];
+                m2[t] = sc[(at + up) * 4 + tig].m;
+                in2[t][0] = own(m2[t] + (8u << 23)), in2[t][1] = own(m2[t]), in2[t][2] = own(in2[t][0]), in2[t][3] = own(m2[t]);
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < TB; b++) {
+            u32 a[4];
+            if (KD == 6) {
+                a[0] = W[b][0] & 0x0F0F0F0Fu, a[1] = (W[b][0] >> 4) & 0x0F0F0F0Fu;
+                a[2] = W[b][NW > 1 ? 1 : 0] & 0x0F0F0F0Fu, a[3] = (W[b][NW > 1 ? 1 : 0] >> 4) & 0x0F0F0F0Fu;
+            } else if (KD == 1) {
+                // the codes twice over, 2c (the affine form: c): bits 0, 4, 16, 20 of the word are row gid's columns
+                // 16 s + .., bits 2, 6, 18, 22 row gid + 8's, the odd bytes the later columns'
+                const u32 w = W[b][0], l = q2a ? w : w << 1, h = q2a ? w >> 4 : w >> 3;
+                const u32 e = __byte_perm(l, h, 0x6240), o = __byte_perm(l, h, 0x7351), k = q2a ? 0x03030303u : 0x06060606u;
+                a[0] = e & k, a[1] = (e >> 2) & k, a[2] = o & k, a[3] = (o >> 2) & k;
+            } else {
+                const u32 w1 = W[b][NW > 1 ? 1 : 0], w2 = W[b][NW > 2 ? 2 : 0], w3 = W[b][NW > 3 ? 3 : 0];
+                a[0] = __byte_perm(W[b][0], w1, 0x5140), a[1] = __byte_perm(W[b][0], w1, 0x7362);
+                a[2] = __byte_perm(w2, w3, 0x5140), a[3] = __byte_perm(w2, w3, 0x7362);
+            }
+#ifdef CC5
+            const float sa = KD == 5 ? si[b][0] : *(const float*)((const char*)scl + (KD == 5 ? 0u : ca[b]));
+            const float sb = KD == 5 ? si[b][1] : *(const float*)((const char*)scl + (KD == 5 ? 0u : cb[b] + 8u * 128u));
+#else
+            const float sa = KD == 5 ? si[b][0] : scl[b][gid][KD == 5 ? 0 : ca[b]], sb = KD == 5 ? si[b][1] : scl[b][gid + 8][KD == 5 ? 0 : cb[b]];
+#endif
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                int c[4];
+                mma16832(c, a, bx[t], KD == 5, in[t]);
+                const float M = __uint_as_float(m[t]);
+                if (KD == 5) {
+                    const float Mh = __uint_as_float(in[t][0]);
+                    const float fa = __fadd_rn(__fsub_rn(__int_as_float(c[0]), Mh), __fsub_rn(__int_as_float(c[1]), M));
+                    float fb;
+                    if (dual) {
+                        int d[4];
+                        mma16832(d, a, bx2[t], true, in2[t]);
+                        fb = __fadd_rn(__fsub_rn(__int_as_float(d[2]), __uint_as_float(in2[t][0])), __fsub_rn(__int_as_float(d[3]), __uint_as_float(m2[t])));
+                    } else {
+                        fb = __fadd_rn(__fsub_rn(__int_as_float(c[2]), Mh), __fsub_rn(__int_as_float(c[3]), M));
+                    }
+                    acc[b][t][0] = fmaf(sa, fa, acc[b][t][0]);
+                    acc[b][t][1] = fmaf(sb, fb, acc[b][t][1]);
+                } else {
+                    const int va = (c[0] << 8) + c[1], vb = (c[2] << 8) + c[3];
+                    acc[b][t][0] = fmaf(sa, __fsub_rn(__int_as_float(va), M), acc[b][t][0]);
+                    acc[b][t][1] = fmaf(sb, __fsub_rn(__int_as_float(vb), M), acc[b][t][1]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < TB; b++)
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            part[warp][b][t][lane][0] = acc[b][t][0];
+            part[warp][b][t][lane][1] = acc[b][t][1];
+        }
+    __syncthreads();
+    mmp_out<NT, TB, KS>(part, jb, tile0, rows, nrows);
+}
+
+// (the host asks each kernel for its KS)
+#define HY_MMI(NT, TB, KS, KD)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(32 * KS) hy_mmi_##NT##_##TB##_##KD(                            \
+        const HyJob* __restrict__ j, int nj, const uint2* __restrict__ x, const HyI2* __restrict__ sc,          \
+        int xstride, int n, int cols)                                                                           \
+    {                                                                                                           \
+        PDL_PRO();                                                                                              \
+        mmi_body<NT, TB, KS, KD>(j, nj, x, sc, xstride, n, cols);                                               \
+    }
+#ifndef MMI_KS
+#define MMI_KS 3
+#endif
+#define HY_MMI3(NT, TB) HY_MMI(NT, TB, MMI_KS, 6) HY_MMI(NT, TB, MMI_KS, 5) HY_MMI(NT, TB, MMI_KS, 1)
+#ifdef HY_INT
+HY_MMI3(1, 1) HY_MMI3(2, 1) HY_MMI3(4, 1)
+HY_MMI3(1, 2) HY_MMI3(2, 2) HY_MMI3(4, 2)
+HY_MMI3(1, 4) HY_MMI3(2, 4) HY_MMI3(4, 4)
+
+// The decode attention of a window's rows on the f16 tensor cores: the queries of every row of a KV group, `AQS` of
+// them a block, against 64 keys at a time, so the mirror is read once for them all. The mirror is f16 as it lies; the
+// other factor goes in as the f16 of its value and the f16 of the rest. Same S, Mx, P and E as `hy_scores` and
+// `hy_values`, a masked key's score -inf; a query's bits do not depend on the queries beside it. No far field, sink or
+// routed blocks here.
+#if HD <= 160
+#define AQS 32
+__device__ __forceinline__ void mma16816h(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Grid (query blocks, key blocks, KV groups), 256 threads.
+extern "C" __global__ void hy_scores_mm(const float* __restrict__ qg, const u16* __restrict__ Km,
+                                        float* __restrict__ S, float* __restrict__ Mx, int nkv, float scale, int B,
+                                        const int* __restrict__ ci)
+{
+    PDL_PRO();
+    __shared__ __align__(16) u16 sq[2][AQS][HD];
+    __shared__ __align__(16) u16 sk[64][HD];
+    __shared__ float sm[4][AQS];
+    const int n0 = ci[0], rb = ci[2], ncap = ci[3], nbcap = ci[4], win = ci[7];
+    const int blk = blockIdx.y, g = blockIdx.z, nh = nkv * HPK, end = n0 + B;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int qa = blockIdx.x * AQS, nq = min(AQS, B * HPK - qa);
+    if (blk * rb >= end) return;
+    if (win > 0 && (blk + 1) * rb <= reach(ci, n0, 0) - win) return;
+    const int* tr = tree_of(ci);
+    const float* qs = qg + ((size_t)g * B * HPK + qa) * HD;
+    for (int i = tid; i < nq * HD; i += 256) {
+        const float v = qs[i];
+        const u16 h = f2h_sat(v);
+        sq[0][i / HD][i % HD] = h;
+        sq[1][i / HD][i % HD] = f2h(__fsub_rn(v, h2f(h)));
+    }
+    // (key tile, two query tiles) a warp
+    const int kt = warp & 3, row = kt * 16 + (lane >> 2), col = (lane & 3) * 2;
+    float mx[2][2] = {{-INF, -INF}, {-INF, -INF}};
+    for (int k0 = blk * rb; k0 < min((blk + 1) * rb, end); k0 += 64) {
+        for (int i = tid; i < 64 * (HD / 8); i += 256) {
+            const int r = i / (HD / 8), d = i % (HD / 8) * 8;
+            const uint4 z = {0, 0, 0, 0};
+            *(uint4*)&sk[r][d] = k0 + r < end ? *(const uint4*)(Km + ((size_t)(k0 + r) * nkv + g) * HD + d) : z;
+        }
+        __syncthreads();
+        const int q0 = (warp >> 2) * 8 + (lane >> 2);
+        const bool two = ((warp >> 2) + 2) * 8 < nq;
+        float cc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+        for (int k = 0; k < HD; k += 16) {
+            const u32 a0 = *(u32*)&sk[row][k + col], a1 = *(u32*)&sk[row + 8][k + col];
+            const u32 a2 = *(u32*)&sk[row][k + 8 + col], a3 = *(u32*)&sk[row + 8][k + 8 + col];
+#pragma unroll
+            for (int p = 0; p < 2; p++) {
+                mma16816h(cc[0], a0, a1, a2, a3, *(u32*)&sq[p][q0][k + col], *(u32*)&sq[p][q0][k + 8 + col]);
+                if (two) mma16816h(cc[1], a0, a1, a2, a3, *(u32*)&sq[p][q0 + 16][k + col], *(u32*)&sq[p][q0 + 16][k + 8 + col]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+            const int qt = (warp >> 2) + 2 * t;
+            if (qt * 8 >= nq) continue;
+            const float* c = cc[t];
+#pragma unroll
+            for (int u = 0; u < 2; u++) {
+                const int q = qt * 8 + col + u;
+                if (q >= nq) continue;
+                const int b = (qa + q) / HPK, j = (qa + q) % HPK, n = n0 + b + 1;
+                const int lo = win > 0 ? max(0, reach(ci, n0, b) - win) : 0;
+                const u32 anc = tr ? (u32)tr[b] : 0xFFFFFFFFu;
+                float* Sq = S + ((size_t)b * nh + g * HPK + j) * ncap;
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const int r = k0 + row + 8 * e;
+                    const bool on = r < n && r >= lo && (r < n0 || ((anc >> (r - n0)) & 1u));
+                    const float a = on ? __fmul_rn(c[2 * e + u], scale) : -INF;
+                    Sq[r] = a;
+                    mx[t][u] = fmaxf(mx[t][u], a);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < 2; t++) {
+        const int qt = (warp >> 2) + 2 * t;
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            float m = mx[t][u];
+            for (int o = 16; o > 2; o >>= 1) m = fmaxf(m, __shfl_xor_sync(FULL, m, o));
+            if (lane < 4) sm[kt][qt * 8 + col + u] = m;
+        }
+    }
+    __syncthreads();
+    if (tid < nq) {
+        const int b = (qa + tid) / HPK, j = (qa + tid) % HPK;
+        Mx[((size_t)b * nh + g * HPK + j) * nbcap + blk] = fmaxf(fmaxf(sm[0][tid], sm[1][tid]), fmaxf(sm[2][tid], sm[3][tid]));
+    }
+}
+
+extern "C" __global__ void hy_values_mm(const float* __restrict__ S, const float* __restrict__ Mx,
+                                        const u16* __restrict__ Vm, float* __restrict__ P, float* __restrict__ E,
+                                        int nkv, int B, const int* __restrict__ ci)
+{
+    PDL_PRO();
+    // the weights as 2^14 times themselves: an f16 pair then holds the small ones too
+    __shared__ __align__(16) u16 sa[2][AQS][64];
+    __shared__ __align__(16) u16 sv[HD][64];
+    __shared__ float sm[AQS];
+    __shared__ float se[2][AQS];
+    enum { DT = HD / 8, ND = (DT + 7) / 8, NT = 2 * ND };
+    const int n0 = ci[0], rb = ci[2], ncap = ci[3], nbcap = ci[4], win = ci[7];
+    const int blk = blockIdx.y, g = blockIdx.z, nh = nkv * HPK, end = n0 + B;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int qa = blockIdx.x * AQS, nq = min(AQS, B * HPK - qa);
+    if (blk * rb >= end) return;
+    if (win > 0 && (blk + 1) * rb <= reach(ci, n0, 0) - win) return;
+    // a query's largest score, eight lanes over its blocks
+    {
+        const int q = tid >> 3;
+        float m = -INF;
+        if (q < nq) {
+            const int b = (qa + q) / HPK, j = (qa + q) % HPK;
+            const int nblk = (n0 + b + rb) / rb;
+            const float* Mq = Mx + ((size_t)b * nh + g * HPK + j) * nbcap;
+            for (int k = first_blk(ci, reach(ci, n0, b), rb) + (tid & 7); k < nblk; k += 8) m = fmaxf(m, Mq[k]);
+        }
+        for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(FULL, m, o));
+        if ((tid & 7) == 0) sm[q] = m;
+    }
+    __syncthreads();
+    float es[AQS / 4], acc[NT][4];
+#pragma unroll
+    for (int i = 0; i < AQS / 4; i++) es[i] = 0.0f;
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc[t][i] = 0.0f;
+    for (int k0 = blk * rb; k0 < min((blk + 1) * rb, end); k0 += 64) {
+#pragma unroll
+        for (int i = 0; i < AQS / 4; i++) {
+            const int q = i * 4 + (tid >> 6), r = tid & 63;
+            float e = 0.0f;
+            if (q < nq) {
+                const int b = (qa + q) / HPK, j = (qa + q) % HPK;
+                e = expf(__fsub_rn(S[((size_t)b * nh + g * HPK + j) * ncap + k0 + r], sm[q]));
+            }
+            es[i] = __fadd_rn(es[i], e);
+            const float x = __fmul_rn(e, 16384.0f);
+            const u16 h = f2h(x);
+            sa[0][q][r] = h;
+            sa[1][q][r] = f2h(__fsub_rn(x, h2f(h)));
+        }
+        for (int i = tid; i < 64 * (HD / 8); i += 256) {
+            const int r = i / (HD / 8), d = i % (HD / 8) * 8;
+            uint4 z = {0, 0, 0, 0};
+            if (k0 + r < end) z = *(const uint4*)(Vm + ((size_t)(k0 + r) * nkv + g) * HD + d);
+            const u32 w[4] = {z.x, z.y, z.z, z.w};
+#pragma unroll
+            for (int x = 0; x < 8; x++) sv[d + x][r] = (u16)(w[x / 2] >> (x % 2 * 16));
+        }
+        __syncthreads();
+        // (dimension tile, both query tiles) a warp
+        const int col = (lane & 3) * 2, q = lane >> 2;
+        const bool two = nq > 16;
+#pragma unroll
+        for (int k = 0; k < 64; k += 16) {
+            u32 b[ND][2];
+#pragma unroll
+            for (int t = 0; t < ND; t++) {
+                const int d = min(t * 8 + warp, DT - 1) * 8 + (lane >> 2);
+                b[t][0] = *(u32*)&sv[d][k + col];
+                b[t][1] = *(u32*)&sv[d][k + 8 + col];
+            }
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                if (e && !two) continue;
+#pragma unroll
+                for (int p = 0; p < 2; p++) {
+                    const u32 a0 = *(u32*)&sa[p][q + e * 16][k + col], a1 = *(u32*)&sa[p][q + e * 16 + 8][k + col];
+                    const u32 a2 = *(u32*)&sa[p][q + e * 16][k + 8 + col], a3 = *(u32*)&sa[p][q + e * 16 + 8][k + 8 + col];
+#pragma unroll
+                    for (int t = 0; t < ND; t++) mma16816h(acc[e * ND + t], a0, a1, a2, a3, b[t][0], b[t][1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        const int dt = t % ND * 8 + warp, col = dt * 8 + (lane & 3) * 2;
+        if (dt >= DT) continue;
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const int q = t / ND * 16 + (lane >> 2) + 8 * e;
+            if (q >= nq) continue;
+            const int b = (qa + q) / HPK, j = (qa + q) % HPK;
+            float* Pq = P + (((size_t)b * nbcap + blk) * nh + g * HPK + j) * HD + col;
+            Pq[0] = __fmul_rn(acc[t][2 * e], 1.0f / 16384.0f);
+            Pq[1] = __fmul_rn(acc[t][2 * e + 1], 1.0f / 16384.0f);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < AQS / 4; i++) {
+        float s = es[i];
+        for (int o = 16; o > 0; o >>= 1) s = __fadd_rn(s, __shfl_xor_sync(FULL, s, o));
+        if (lane == 0) se[warp & 1][i * 4 + (tid >> 6)] = s;
+    }
+    __syncthreads();
+    if (tid < nq) {
+        const int b = (qa + tid) / HPK, j = (qa + tid) % HPK;
+        E[((size_t)b * nbcap + blk) * nh + g * HPK + j] = __fadd_rn(se[0][tid], se[1][tid]);
+    }
+}
+#endif
+#endif
+
 extern "C" __global__ void hy_field_planes(const u16* __restrict__ p0, const u16* __restrict__ p1, int pstride,
                                            const float* __restrict__ cf, int fields, int cols, int n, u16* __restrict__ o0,
                                            u16* __restrict__ o1, int ostride, int ooff)
@@ -2095,6 +2672,18 @@ extern "C" __global__ void hy_split(const float* __restrict__ x, int xstride, in
     put3(p0, p1, p2, (size_t)j * ostride + c, x[(size_t)j * xstride + c]);
 }
 
+// Two planes' rows [n][pstride] back as f32 [n][cols] (for the processor's part of a pair, into mapped memory).
+extern "C" __global__ void hy_join(const u16* __restrict__ p0, const u16* __restrict__ p1, int pstride, int cols, int n,
+                                   float* __restrict__ y)
+{
+    PDL_PRO();
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)n * cols) return;
+    const int j = (int)(i / cols), c = (int)(i - (size_t)j * cols);
+    const size_t at = (size_t)j * pstride + c;
+    y[i] = __fadd_rn(bf2f(p0[at]), bf2f(p1[at]));
+}
+
 // A repacked q4tp matrix back to a dense f16 plane [rows][cols] (the prompt
 // path's GEMM operand). A thread a (tile, group, lane): its 16 weights.
 extern "C" __global__ void hy_expand_p(const uint2* __restrict__ T, const u8* __restrict__ Cc,
@@ -2111,8 +2700,8 @@ extern "C" __global__ void hy_expand_p(const uint2* __restrict__ T, const u8* __
     const uint2 X = T[idx];
     const int ra = tile * 16 + gid, rb = ra + 8;
     const float2* par = (const float2*)lad;
-    const float sa = ra < rows ? exp2f(fmaf((float)Cc[tg * 16 + gid], par[ra].y, par[ra].x)) : 0.0f;
-    const float sb = rb < rows ? exp2f(fmaf((float)Cc[tg * 16 + gid + 8], par[rb].y, par[rb].x)) : 0.0f;
+    const float sa = ra < rows ? exp2f(fmaf((float)rung(Cc, tg, gid), par[ra].y, par[ra].x)) : 0.0f;
+    const float sb = rb < rows ? exp2f(fmaf((float)rung(Cc, tg, gid + 8), par[rb].y, par[rb].x)) : 0.0f;
 #pragma unroll
     for (int s = 0; s < 2; s++) {
         const u32 w = s ? X.y : X.x;
@@ -2149,8 +2738,8 @@ extern "C" __global__ void hy_expand_pr(const uint2* __restrict__ T, const u8* _
     const uint2 X = T[idx];
     const int ra = tile * 16 + gid, rb = ra + 8;
     const float2* par = (const float2*)lad;
-    const float sa = ra < rows ? exp2f(fmaf((float)Cc[tg * 16 + gid], par[ra].y, par[ra].x)) : 0.0f;
-    const float sb = rb < rows ? exp2f(fmaf((float)Cc[tg * 16 + gid + 8], par[rb].y, par[rb].x)) : 0.0f;
+    const float sa = ra < rows ? exp2f(fmaf((float)rung(Cc, tg, gid), par[ra].y, par[ra].x)) : 0.0f;
+    const float sb = rb < rows ? exp2f(fmaf((float)rung(Cc, tg, gid + 8), par[rb].y, par[rb].x)) : 0.0f;
     const int r0 = tile0 * 16;
 #pragma unroll
     for (int s = 0; s < 2; s++) {
@@ -2574,7 +3163,7 @@ extern "C" __global__ void hy_embed_gather(const uint2* __restrict__ T, const u8
     const u32 w = s ? X.y : X.x;
     const int nib = (int)((w >> (4 * (m + 4 * lh))) & 15u);
     const float2 p = par[r];
-    e[c] = __fmul_rn((float)(nib - 8), exp2f(fmaf((float)Cc[tg * 16 + rr], p.y, p.x)));
+    e[c] = __fmul_rn((float)(nib - 8), exp2f(fmaf((float)rung(Cc, tg, rr), p.y, p.x)));
 }
 
 // The argmax of row blockIdx.x of x [rows][stride], its first n values, into
@@ -2704,22 +3293,19 @@ extern "C" __global__ void hy_repack(const u32* __restrict__ nibA, const u8* __r
         else X.x = x;
     }
     T[idx] = X;
-    if (lane < 16) {
-        const int r = tile * 16 + lane;
-        u8 code = 0;
-        if (r < rows) {
-            const u32* n;
-            const u8* cc;
-            int sr;
-            rp_src(r, pair, nibA, codesA, nibB, codesB, &n, &cc, &sr);
-            const u8* cr = cc + (size_t)sr * stride;
-            const int bit = g * 5, b = bit >> 3, sh = bit & 7;
-            u32 v = cr[b];
-            if (sh > 3) v |= (u32)cr[b + 1] << 8;
-            code = (u8)((v >> sh) & 31u);
-        }
-        Cc[tg * 16 + lane] = code;
-    }
+    put_rungs(Cc, tg, lane, [&](int i) -> u32 {
+        const int r = tile * 16 + i;
+        if (r >= rows) return 0u;
+        const u32* n;
+        const u8* cc;
+        int sr;
+        rp_src(r, pair, nibA, codesA, nibB, codesB, &n, &cc, &sr);
+        const u8* cr = cc + (size_t)sr * stride;
+        const int bit = g * 5, b = bit >> 3, sh = bit & 7;
+        u32 v = cr[b];
+        if (sh > 3) v |= (u32)cr[b + 1] << 8;
+        return (v >> sh) & 31u;
+    });
 }
 
 
@@ -4579,20 +5165,17 @@ extern "C" __global__ void hy_repack2(const u8* __restrict__ chA, const u8* __re
             w |= (lo << (2 * (s * 4 + m))) | (hi << (16 + 2 * (s * 4 + m)));
         }
     T[idx] = w;
-    if (lane < 16) {
-        const int r = tile * 16 + lane;
-        u8 code = 0;
-        if (r < rows) {
-            const bool second = pair && (r & 15) >= 8;
-            const int sr = pair ? (r >> 4) * 8 + (r & 7) : r;
-            const u8* cr = (second ? codesB : codesA) + (size_t)sr * stride;
-            const int bit = g * 5, b = bit >> 3, sh = bit & 7;
-            u32 v = cr[b];
-            if (sh > 3) v |= (u32)cr[b + 1] << 8;
-            code = (u8)((v >> sh) & 31u);
-        }
-        Cc[tg * 16 + lane] = code;
-    }
+    put_rungs(Cc, tg, lane, [&](int i) -> u32 {
+        const int r = tile * 16 + i;
+        if (r >= rows) return 0u;
+        const bool second = pair && (r & 15) >= 8;
+        const int sr = pair ? (r >> 4) * 8 + (r & 7) : r;
+        const u8* cr = (second ? codesB : codesA) + (size_t)sr * stride;
+        const int bit = g * 5, b = bit >> 3, sh = bit & 7;
+        u32 v = cr[b];
+        if (sh > 3) v |= (u32)cr[b + 1] << 8;
+        return (v >> sh) & 31u;
+    });
 }
 
 // `hy_expand_pr` for kinds 1 / 9 (q2tp tiles): row tiles [tile0, tile0 + nt)
@@ -4621,7 +5204,7 @@ extern "C" __global__ void hy_expand_q2r(const u32* __restrict__ T, const u8* __
             if (r >= rows) continue;
             const int k = g * 32 + 16 * s + 8 * (m >> 1) + 2 * tig;
             const int reg = s * 4 + m;
-            const int code = Cc[tg * 16 + gid + 8 * (m & 1)];
+            const int code = rung(Cc, tg, gid + 8 * (m & 1));
             const float sc = code ? exp2f(fmaf((float)(code - 1), par[r].y, par[r].x)) : 0.0f;
             const float lo = ((float)((w >> (2 * reg)) & 3u) - off) * sc;
             const float hi = ((float)((w >> (16 + 2 * reg)) & 3u) - off) * sc;
