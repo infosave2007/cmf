@@ -252,6 +252,175 @@ async fn read(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer) -
     Json(describe(&st, refusal(&st, &headers, &peer)).await)
 }
 
+/// Compact architecture-aware memory model so `/settings` can estimate VRAM
+/// usage across context window, concurrent slots, and selected GPUs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VramModel {
+    pub model_bytes: u64,
+    pub dense_base_bytes: u64,
+    pub kv_bytes_per_token: u64,
+    pub fixed_state_bytes: u64,
+    pub single_gpu_slot: bool,
+    pub is_moe: bool,
+}
+
+fn is_routed_expert_tensor(name: &str) -> bool {
+    name.contains(".experts.")
+        || name.contains(".exps.")
+        || name.contains("gate_exps")
+        || name.contains("up_exps")
+        || name.contains("down_exps")
+        || name.contains("gate_up_exps")
+        || name.contains("block_sparse_moe.experts")
+}
+
+fn estimate_nemochonk_kv(
+    num_layers: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    prov: Option<&serde_json::Value>,
+    has_mtp: bool,
+) -> (u64, u64) {
+    let ml = prov.and_then(|p| p.get("mistral_large5"));
+    let params = ml.and_then(|p| p.get("params"));
+    let u = |v: Option<&serde_json::Value>, k: &str, d: usize| -> usize {
+        v.and_then(|o| o.get(k))
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .unwrap_or(d)
+    };
+    let mqa_kv_heads = u(params, "n_kv_heads", num_kv_heads.max(1));
+    let mqa_hd = u(params, "head_dim", head_dim);
+    let dsa_j = params.and_then(|p| p.get("dsa"));
+    let ix_hd = u(dsa_j, "head_dim", 128);
+    let gdp_j = params.and_then(|p| p.get("gdp"));
+    let gdp_qk_heads = u(gdp_j, "n_qk_heads", 40);
+    let gdp_v_heads = u(gdp_j, "n_v_heads", 40);
+    let gdp_qk_hd = u(gdp_j, "qk_head_dim", 128);
+    let gdp_v_hd = u(gdp_j, "v_head_dim", 64);
+    let gdp_conv_k = u(gdp_j, "conv_kernel_size", 4);
+    let gdp_nh = u(gdp_j, "num_householder", 3);
+
+    let q_dim = gdp_qk_heads.saturating_mul(gdp_qk_hd);
+    let k_dim = gdp_qk_heads.saturating_mul(gdp_nh).saturating_mul(gdp_qk_hd);
+    let v_dim = gdp_v_heads.saturating_mul(gdp_nh).saturating_mul(gdp_v_hd);
+    let conv_hist = gdp_conv_k.saturating_sub(1);
+    let gdp_state_per_layer = (gdp_v_heads
+        .saturating_mul(gdp_v_hd)
+        .saturating_mul(gdp_qk_hd)
+        .saturating_mul(4)
+        + conv_hist
+            .saturating_mul(q_dim + k_dim + v_dim)
+            .saturating_mul(4)) as u64;
+    let mqa_kv_per_tok = (2usize.saturating_mul(mqa_kv_heads).saturating_mul(mqa_hd) * 2) as u64;
+    let ix_per_tok = (ix_hd * 2) as u64;
+
+    let mut kv_per_tok = 0u64;
+    let mut fixed = 0u64;
+    if let Some(blocks) = ml.and_then(|p| p.get("blocks")).and_then(|b| b.as_array()) {
+        for blk in blocks {
+            match blk.get("mixer_type").and_then(|x| x.as_str()) {
+                Some("dsa") => {
+                    let has_ix = blk.get("has_indexer").and_then(|x| x.as_bool()).unwrap_or(false);
+                    kv_per_tok += mqa_kv_per_tok + if has_ix { ix_per_tok } else { 0 };
+                }
+                Some("gdp") => {
+                    fixed += gdp_state_per_layer;
+                }
+                _ => {}
+            }
+        }
+    } else {
+        kv_per_tok += num_layers as u64 * (mqa_kv_per_tok + ix_per_tok);
+    }
+    if has_mtp {
+        kv_per_tok += mqa_kv_per_tok + ix_per_tok;
+    }
+    (kv_per_tok, fixed)
+}
+
+fn estimate_vram_model(model: &cortiq_core::CmfModel) -> VramModel {
+    let model_bytes: u64 = model.tensors.iter().map(|t| t.nbytes).sum();
+    let dense_base_bytes: u64 = model
+        .tensors
+        .iter()
+        .filter(|t| !is_routed_expert_tensor(&t.name))
+        .map(|t| t.nbytes)
+        .sum();
+    let is_moe = dense_base_bytes < model_bytes;
+    let arch = model.arch();
+    let single_gpu_slot = arch.arch_name == "mistral_large5";
+
+    let (kv_bytes_per_token, fixed_state_bytes) = if single_gpu_slot {
+        let has_mtp = cortiq_engine::nemochonk::mtp_sidecar_path(&model.path).is_some();
+        estimate_nemochonk_kv(
+            arch.num_layers,
+            arch.num_kv_heads,
+            arch.head_dim,
+            model.header.provenance.as_ref(),
+            has_mtp,
+        )
+    } else {
+        use cortiq_core::LayerType;
+        let mut kv_per_tok = 0u64;
+        let mut fixed = 0u64;
+        for i in 0..arch.num_layers {
+            let lt = arch
+                .layer_types
+                .get(i)
+                .copied()
+                .unwrap_or(LayerType::FullAttention);
+            if !matches!(lt, LayerType::FullAttention | LayerType::SlidingAttention) {
+                continue;
+            }
+            let per_tok = if let Some(mla) = &arch.mla {
+                ((mla.kv_lora_rank + mla.qk_rope_head_dim) * 2) as u64
+            } else {
+                let is_global = match (lt, arch.sliding_window_pattern) {
+                    (LayerType::FullAttention, Some(pat)) if pat > 0 => (i + 1) % pat == 0,
+                    (LayerType::FullAttention, _) => true,
+                    _ => false,
+                };
+                let kvh = arch
+                    .kv_heads_per_layer
+                    .as_ref()
+                    .and_then(|v| v.get(i).copied())
+                    .or(if is_global { arch.num_global_kv_heads } else { None })
+                    .unwrap_or(arch.num_kv_heads);
+                let kd = if is_global {
+                    arch.global_head_dim.unwrap_or(arch.head_dim)
+                } else {
+                    arch.head_dim
+                };
+                let vd = arch.v_head_dim.unwrap_or(kd);
+                (kvh.saturating_mul(kd + vd) * 2) as u64
+            };
+            let sw = match (lt, arch.sliding_window, arch.sliding_window_pattern) {
+                (LayerType::SlidingAttention, Some(w), _) => Some(w),
+                (LayerType::FullAttention, Some(w), Some(pat)) if pat > 0 && (i + 1) % pat != 0 => {
+                    Some(w)
+                }
+                _ => None,
+            };
+            if let Some(w) = sw {
+                fixed += w as u64 * per_tok;
+            } else {
+                kv_per_tok += per_tok;
+            }
+        }
+        (kv_per_tok, fixed)
+    };
+
+    VramModel {
+        model_bytes,
+        dense_base_bytes,
+        kv_bytes_per_token,
+        fixed_state_bytes,
+        single_gpu_slot,
+        is_moe,
+    }
+}
+
 async fn describe(st: &AppState, refused: Option<&str>) -> serde_json::Value {
     let model = st.runtime.model();
     let file = cortiq_engine::SamplerConfig::from_provenance(model.header.provenance.as_ref());
@@ -267,6 +436,7 @@ async fn describe(st: &AppState, refused: Option<&str>) -> serde_json::Value {
             "context": st.info.context_window, "model_context": st.info.model_context,
             "slots": st.slots.n_slots(), "threads": cortiq_engine::pool::Pool::effective_threads(),
         },
+        "vram_model": estimate_vram_model(model),
     });
     // The instruction and the folder are the owner's: not for the network.
     let mut answers = st.settings.answers();
@@ -501,5 +671,60 @@ mod tests {
         assert_eq!(only("a.cmf"), [("a.cmf".to_string(), "a".to_string(), 11, true)]);
         assert_eq!(only("b-00001-of-00002.cmf"), [("b-00001-of-00002.cmf".to_string(), "b".to_string(), 22, true)]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn routed_expert_names_are_split_from_dense_base() {
+        for expert in [
+            "model.layers.0.mlp.experts.5.w1.weight",
+            "model.layers.1.mlp.exps.0.down",
+            "blk.2.ffn_gate_exps.weight",
+            "blk.2.ffn_up_exps.weight",
+            "blk.2.ffn_down_exps.weight",
+            "model.layers.3.block_sparse_moe.experts.7.w2.weight",
+        ] {
+            assert!(is_routed_expert_tensor(expert), "{expert}");
+        }
+        for dense in [
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.mlp.shared_expert.gate_proj.weight",
+            "lm_head.weight",
+        ] {
+            assert!(!is_routed_expert_tensor(dense), "{dense}");
+        }
+    }
+
+    #[test]
+    fn nemochonk_kv_estimate_counts_dsa_indexer_and_gdp() {
+        let prov = serde_json::json!({
+            "mistral_large5": {
+                "params": {
+                    "n_kv_heads": 1,
+                    "head_dim": 256,
+                    "dsa": { "head_dim": 128 },
+                    "gdp": {
+                        "n_qk_heads": 4,
+                        "n_v_heads": 4,
+                        "qk_head_dim": 16,
+                        "v_head_dim": 8,
+                        "conv_kernel_size": 4,
+                        "num_householder": 2
+                    }
+                },
+                "blocks": [
+                    { "mixer_type": "dsa", "has_indexer": true },
+                    { "mixer_type": "dsa", "has_indexer": false },
+                    { "mixer_type": "gdp" }
+                ]
+            }
+        });
+        let (kv_no_mtp, fixed) = estimate_nemochonk_kv(3, 1, 256, Some(&prov), false);
+        // DSA+ix: (2*1*256 + 128)*2 = 1280; DSA no-ix: (2*1*256)*2 = 1024
+        assert_eq!(kv_no_mtp, 1280 + 1024);
+        // GDP: state 4*8*16*4 = 2048; conv_hist=3, q=64, k=128, v=64 => 3*256*4 = 3072
+        assert_eq!(fixed, 2048 + 3072);
+        let (kv_mtp, _) = estimate_nemochonk_kv(3, 1, 256, Some(&prov), true);
+        assert_eq!(kv_mtp, kv_no_mtp + 1280);
     }
 }
