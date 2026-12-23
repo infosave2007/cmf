@@ -47,8 +47,15 @@ HARNESS / ZCODE SETTINGS:
 
 ## 聊天中的图片、3D、语音、音乐和视频
 
-把生成模型文件放进聊天模型所在的文件夹。聊天页面会自动找到它，无需重启，并在输入框上方显示模式：*聊天*、*图片*、*3D 模型*、
-*语音*、*音乐*、*视频*、*放大*、*语音转文字*。只显示有对应文件的模式；*+* 按钮列出可以从哪些文件开始，以及下载命令。
+点击输入框上方的 *+*，选择模型，然后点击 **下载并安装**。服务器会自行从 Hugging Face 下载（不需要终端、其他程序或账号）并立即
+接入，无需重启。窗口中显示已下载的大小、速度和剩余时间。关闭页面或重启服务器后下载会继续；*停止* 会保留已下载的部分，*继续*
+从该处接着下载。下载前检查磁盘空间，下载后校验文件的 SHA-256。*删除* 会从磁盘移除已安装的模型，用它生成的结果会保留。
+
+文件保存在聊天模型所在的文件夹，或 `--media` 中第一个可写的文件夹。只能在运行服务器的电脑上安装模型；如需允许网络中的其他电脑
+安装，请用 `--allow-settings` 启动。`HF_ENDPOINT` 指定 Hugging Face 镜像，`HTTPS_PROXY` 指定代理。
+
+放入该文件夹的自有生成模型文件也会自动出现。输入框上方的模式有：*聊天*、*图片*、*3D 模型*、*语音*、*音乐*、*视频*、*放大*、
+*语音转文字*；只显示有对应文件的模式。
 
 | 模式 | 提供 | 得到 | 文件 |
 |---|---|---|---|
@@ -122,7 +129,7 @@ HARNESS / ZCODE SETTINGS:
 | 参数 | 作用 |
 |---|---|
 | `--no-saved` | 启动时不使用页面保存的取值 |
-| `--allow-settings` | 允许网络中的其他电脑修改设置；不加此参数时只能在本机修改 |
+| `--allow-settings` | 允许网络中的其他电脑修改设置、安装和删除模型；不加此参数时只能在本机修改 |
 
 ## 连接应用
 
@@ -199,6 +206,8 @@ print(r.output_text)
 | `POST /v1/cortiq/media/jobs` | 生成：`{"maker": "z-image-turbo.cmf", "kind": "picture", "prompt": "a red fox", "options": {"size": "1024x1024"}}`；`images` 和 `audio` 接受 `data:` 地址，或之前任务的文件 `{"job": "...", "file": "picture.png"}` |
 | `GET /v1/cortiq/media/jobs/{id}`、`POST /v1/cortiq/media/jobs/{id}/cancel` | 任务进度和文件；停止任务 |
 | `GET /v1/cortiq/media/files/{id}/{name}` | 结果文件；支持 `Range` |
+| `GET /v1/cortiq/media/shelf` | 可安装的模型及各自状态：`absent`、`waiting`、`running`、`checking`、`stopped`、`failed`（原因在 `fault` 中）、`have` |
+| `POST /v1/cortiq/media/shelf/{file}/install`、`.../stop`、`.../discard`、`.../remove` | 下载并安装，或继续下载；停止并保留已下载的部分；停止并删除已下载的部分；删除已安装的模型（有任务正在使用时返回 409） |
 | `GET /v1/cortiq/status` | 引擎状态；会等待当前回答结束 |
 
 访问未知地址会返回 404，并指出可能的正确地址：如果客户端的地址缺少 `/v1`，会直接提示。

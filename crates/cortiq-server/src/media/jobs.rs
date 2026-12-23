@@ -217,6 +217,12 @@ impl Jobs {
         line.waiting.len() + usize::from(line.running.is_some())
     }
 
+    /// Whether a job that runs or waits needs this generator file.
+    pub fn uses(&self, maker: &str) -> bool {
+        let line = hold(&self.line);
+        line.waiting.iter().chain(&line.running).any(|j| hold(&j.report).maker.eq_ignore_ascii_case(maker))
+    }
+
     /// Where a result's file lies; only what the job names is given out.
     pub fn file(&self, id: &str, name: &str) -> Option<(PathBuf, Output)> {
         let (r, _) = self.look(id)?;
@@ -576,6 +582,7 @@ mod tests {
             let b = start(&j, "echo 'Error: no room' >&2; echo 'the card is full' >&2; exit 1");
             assert_eq!(j.look(&b).unwrap().0.state, State::Waiting);
             assert!(j.look(&b).unwrap().1 <= 1);
+            assert!(j.uses("m.cmf") && !j.uses("n.cmf"));
             let r = end(&j, &a);
             assert_eq!((r.state, r.at, r.of), (State::Done, 1, 2));
             assert_eq!(r.files, [Output { name: "picture.png".into(), kind: "image/png".into(), bytes: 3 }]);

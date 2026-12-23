@@ -9572,7 +9572,7 @@ async fn cmd_serve(
     // An auto-tune takes a start that failed as a result, not as trouble to report.
     let tuning = start.plan.tuning.is_some();
     control.trouble = start.trouble.clone().filter(|_| !tuning);
-    let studio = Arc::new(serve_settings::studio(&start.plan, media)?);
+    let studio = Arc::new(serve_settings::studio(&start.plan, media, allow_settings)?);
     let makers = studio.makers();
     if !makers.is_empty() {
         println!("    In the chat: {}", makers.iter().map(|m| m.file.as_str()).collect::<Vec<_>>().join(", "));
@@ -9673,7 +9673,7 @@ async fn serve_generator(
     } else {
         None
     };
-    let studio = Arc::new(serve_settings::studio(&start.plan, media)?);
+    let studio = Arc::new(serve_settings::studio(&start.plan, media, allow_settings)?);
     let choices = serve_settings::generator_choices(&start.plan.engine);
     let (mut control, again) =
         cortiq_server::settings::Control::new(start.plan.clone(), choices, Box::new(serve_settings::Keeper));

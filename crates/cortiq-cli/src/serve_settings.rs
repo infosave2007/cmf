@@ -556,7 +556,8 @@ fn cache() -> PathBuf {
 
 /// The generators of the page: they get the server's card and its memory
 /// ceiling, and none of what is meant for the chat model.
-pub fn studio(plan: &Plan, args: &MediaArgs) -> anyhow::Result<Studio> {
+/// `open`: files are installed for other computers too.
+pub fn studio(plan: &Plan, args: &MediaArgs, open: bool) -> anyhow::Result<Studio> {
     for p in &args.media {
         anyhow::ensure!(p.exists(), "--media {}: no such file or folder", p.display());
     }
@@ -572,6 +573,9 @@ pub fn studio(plan: &Plan, args: &MediaArgs) -> anyhow::Result<Studio> {
         dir: args.media_dir.clone().unwrap_or_else(cache),
         keep: args.media_dir.is_some(),
         tools: jobs::Tools { program: program()?, clear, set, ffmpeg: jobs::find_ffmpeg() },
+        open,
+        // The variable the Hub's own programs read for a mirror.
+        hub: var("HF_ENDPOINT"),
     }))
 }
 
@@ -873,9 +877,9 @@ mod tests {
     #[test]
     fn a_job_gets_the_card_and_not_the_chat_models_settings() {
         let plan = plan("m.cmf", Engine { threads: Some(4), device: Some("cuda".into()), ..Engine::default() });
-        assert!(studio(&plan, &MediaArgs { media: vec!["/no/such/file.cmf".into()], media_dir: None }).is_err());
+        assert!(studio(&plan, &MediaArgs { media: vec!["/no/such/file.cmf".into()], media_dir: None }, false).is_err());
         let dir = tempfile::tempdir().unwrap();
-        let s = studio(&plan, &MediaArgs { media: Vec::new(), media_dir: Some(dir.path().into()) }).unwrap();
+        let s = studio(&plan, &MediaArgs { media: Vec::new(), media_dir: Some(dir.path().into()) }, false).unwrap();
         let tools = s.tools().unwrap();
         for k in ["CMF_MAX_SEQ", "CMF_THREADS", "CMF_SERVE_SLOTS", ROLE, PLAN, NOTES] {
             assert!(tools.clear.iter().any(|c| c == k), "{k}");

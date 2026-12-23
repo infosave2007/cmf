@@ -289,7 +289,17 @@ dialog::backdrop { background: rgba(10, 8, 18, .6); }
 .shelf > svg { color: var(--accent); }
 .shelf b { font-weight: 550; }
 .shelf small { margin-left: 8px; }
-.shelf code { display: block; font: 12px/1.5 var(--mono); color: var(--ink-2); overflow-wrap: anywhere; }
+.shelf small a { color: inherit; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+.shelf-do { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.shelf-way { grid-column: 2 / -1; margin: 0; }
+.shelf-way small { margin: 0; font-variant-numeric: tabular-nums; }
+.shelf-way small { display: block; overflow-wrap: anywhere; }
+.btn.bad { border-color: var(--bad); color: var(--bad); }
+.btn.bad:hover { background: var(--bad-soft); }
+.shelf-way.err { color: var(--bad); }
+.btn.get { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+.btn.get:hover { background: var(--accent); color: var(--accent-ink); }
+@media (max-width: 560px) { .shelf { grid-template-columns: auto minmax(0, 1fr); } .shelf-do { grid-column: 2; justify-content: flex-start; flex-wrap: wrap; } }
 
 #tune-beside { margin-top: 10px; }
 
