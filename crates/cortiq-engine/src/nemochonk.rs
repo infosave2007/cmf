@@ -1663,7 +1663,7 @@ pub fn forward_prompt(
 /// What a draft check costs on this machine, from the rounds so far (each counts for 2 % less with every later one): a line
 /// through its time over its rows, the time of a draft, the tokens gained.
 #[derive(Clone, Copy, Default)]
-struct DraftCost {
+pub(crate) struct DraftCost {
     rounds: f32,
     rows: f32,
     rows2: f32,
@@ -1680,7 +1680,7 @@ struct DraftCost {
 }
 
 /// Rows the cards' products take in one window: a fifth row costs a second one everywhere.
-const WINDOW: usize = 4;
+pub(crate) const WINDOW: usize = 4;
 
 /// The logits of a draft check's rows, where the device left them.
 #[derive(Default)]
@@ -1708,22 +1708,13 @@ impl std::ops::Deref for LogitRows {
     }
 }
 
-static DRAFT_COST: std::sync::Mutex<DraftCost> = std::sync::Mutex::new(DraftCost {
-    rounds: 0.0,
-    rows: 0.0,
-    rows2: 0.0,
-    ms: 0.0,
-    rows_ms: 0.0,
-    drafts: 0.0,
-    draft_ms: 0.0,
-    tokens: 0.0,
-    all_ms: 0.0,
-    wide: 0.0,
-    wide_ms: 0.0,
-});
+static DRAFT_COST: std::sync::Mutex<DraftCost> = std::sync::Mutex::new(DraftCost::NONE);
 
 impl DraftCost {
-    fn add(&mut self, rows: usize, ms: f32, drafts: usize, draft_ms: f32, tokens: usize) {
+    pub(crate) const NONE: Self =
+        Self { rounds: 0.0, rows: 0.0, rows2: 0.0, ms: 0.0, rows_ms: 0.0, drafts: 0.0, draft_ms: 0.0, tokens: 0.0, all_ms: 0.0, wide: 0.0, wide_ms: 0.0 };
+
+    pub(crate) fn add(&mut self, rows: usize, ms: f32, drafts: usize, draft_ms: f32, tokens: usize) {
         let mean = self.ms / self.rounds.max(1.0);
         if ms * 4.0 < mean {
             // the rounds so far waited for the disk
@@ -1781,7 +1772,7 @@ impl DraftCost {
 
     /// What one more row of a check, one more draft and the first row past [`WINDOW`] cost, in tokens that the same time
     /// gives without them.
-    fn shares(&self) -> (f32, f32, f32) {
+    pub(crate) fn shares(&self) -> (f32, f32, f32) {
         if self.rounds < 8.0 {
             return (0.15, 0.15, 0.0);
         }
@@ -1792,7 +1783,7 @@ impl DraftCost {
 
     /// How many of the drafts a check should take: each is worth its chance and costs a row, and past [`WINDOW`] the rows
     /// have to earn the second window together.
-    fn worth(chances: &[f32], row: f32, step: f32) -> usize {
+    pub(crate) fn worth(chances: &[f32], row: f32, step: f32) -> usize {
         let (mut sum, mut best) = (0.0f32, (0.0f32, 0usize));
         for (i, p) in chances.iter().enumerate() {
             sum += p - row - if i + 2 == WINDOW + 1 { step } else { 0.0 };
@@ -1813,7 +1804,7 @@ pub struct SpecRound {
 
 pub type SpecPick<'a> = &'a mut dyn FnMut(&[f32], &[u32]) -> u32;
 
-fn nc_lookup_continuation(seq: &[u32], min_len: usize, want: usize) -> Vec<u32> {
+pub(crate) fn nc_lookup_continuation(seq: &[u32], min_len: usize, want: usize) -> Vec<u32> {
     const CAP: usize = 32;
     let n = seq.len();
     if want == 0 || min_len == 0 || n <= min_len {

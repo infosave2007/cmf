@@ -588,6 +588,16 @@ pub(crate) fn hold_experts(model: &Arc<CmfModel>, missed: &[usize], spare: &[usi
         {
             return;
         }
+        hold_tensors(model, missed, spare, half);
+    }
+}
+
+/// [`hold_experts`] whatever the tensors' codecs are.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub(crate) fn hold_tensors(model: &Arc<CmfModel>, missed: &[usize], spare: &[usize], half: bool) {
+    release_experts(model.uid());
+    #[cfg(target_os = "linux")]
+    {
         let size = |idx: usize| model.tensors[idx].nbytes;
         let need: u64 = missed.iter().map(|&i| size(i)).sum();
         let beside = if half { spare.iter().map(|&i| size(i)).sum::<u64>() / 2 } else { need / 5 };
@@ -601,7 +611,7 @@ pub(crate) fn hold_experts(model: &Arc<CmfModel>, missed: &[usize], spare: &[usi
             if !store.stop.load(Ordering::Relaxed) {
                 let lost = plan.iter().filter(|&&i| store.held[i].state.load(Ordering::Relaxed) == LOST).count();
                 tracing::info!(
-                    "mistral_large5: {:.1} GB of experts held in memory for the host ({} tensors, {lost} unread), read in {:.0} s",
+                    "{:.1} GB of experts held in memory for the host ({} tensors, {lost} unread), read in {:.0} s",
                     store.len as f64 / 1e9,
                     plan.len(),
                     t0.elapsed().as_secs_f64()
@@ -647,7 +657,7 @@ pub(crate) fn pin_experts(uid: u64, pin: impl Fn(*mut u8, usize) -> bool + Send 
                 (done, bytes) = (done + 1, bytes + p.len);
             }
             let s = t0.elapsed().as_secs_f64();
-            tracing::info!("mistral_large5: {:.1} GB of experts pinned for the cards ({done} of {} parts) in {s:.0} s", bytes as f64 / 1e9, store.pieces.len());
+            tracing::info!("{:.1} GB of experts pinned for the cards ({done} of {} parts) in {s:.0} s", bytes as f64 / 1e9, store.pieces.len());
         };
         let _ = std::thread::Builder::new().name("nc-pin".into()).spawn(run);
     }

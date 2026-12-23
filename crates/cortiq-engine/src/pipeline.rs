@@ -9889,7 +9889,7 @@ impl Pipeline {
             // ── NemoChonk self-speculative prompt-lookup verify ──
             #[cfg(feature = "gpu")]
             if self.speculative
-                && self.nemochonk.is_some()
+                && (self.nemochonk.is_some() || self.glm_loop.is_some())
                 && task_mask.is_none()
                 && self.clover.is_none()
                 && self.dash.as_ref().is_none_or(|d| d.guard.is_none())
@@ -9902,8 +9902,8 @@ impl Pipeline {
                 let ignore_eos = self.ignore_eos;
                 let tok = &self.tokenizer;
                 // the threads that work the experts are awake between two steps; the pipeline's own would have to be woken beside them
-                let pool = match &self.nemochonk {
-                    Some(_) if crate::gpu::cuda_active() => Some(crate::nemochonk_host::host_pool()),
+                let pool = match self.nemochonk.is_some() || self.glm_loop.is_some() {
+                    true if crate::gpu::cuda_active() => Some(crate::nemochonk_host::host_pool()),
                     _ => self.pool.as_deref(),
                 };
                 let (scfg, rng, scratch) = (&self.sampler_config, &mut self.rng, &mut self.sampler_scratch);
@@ -9951,7 +9951,11 @@ impl Pipeline {
                         &is_stop,
                         if nc_pick { Some(&mut draw) } else { None },
                     ),
-                    None => None,
+                    None => {
+                        let media = self.glm_media.as_deref();
+                        let pick: Option<crate::nemochonk::SpecPick<'_>> = if nc_pick { Some(&mut draw) } else { None };
+                        self.glm_loop.as_mut().and_then(|b| crate::glm_loop::spec_round(&b.0, &b.1, &b.2, &mut b.3, next_pos, &all_ids, max_tokens - generated - 1, media, &is_stop, pick))
+                    }
                 };
                 if let Some(r) = r {
                     drafted += r.drafted;

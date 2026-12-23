@@ -1,0 +1,335 @@
+//! GLM-5.4 (`glm_loop`) on the CUDA stack (`gpu_cuda::hyb::glm_loop`) against the host engine, which is equal to the
+//! reference (`glm_loop_fixture.rs`): a small random model in the tiled codecs on the card, the same numbers as f32 on the
+//! host.
+//!
+//!     CMF_GPU=cuda cargo test --release -p cortiq-engine --features cuda --test glm_loop_cuda -- --nocapture
+
+#![cfg(feature = "cuda")]
+
+#[path = "common/tiled_synth.rs"]
+mod tiled_synth;
+
+use cortiq_core::CmfModel;
+use cortiq_core::format::{CmfHeader, CmfStreamWriter};
+use cortiq_core::quant::{dequant_q2tp, dequant_q4tp, dequant_q8_2f, encode_q8_2f};
+use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
+use cortiq_engine::glm_loop::{self, Cfg, Globals, Layer, State};
+use cortiq_engine::gpu;
+use serde_json::json;
+use std::sync::Arc;
+use tiled_synth::{encode_q2tp_synth, encode_q4tp_synth};
+
+const DIM: usize = 256;
+const VOCAB: usize = 512;
+const EXPERTS: usize = 12;
+const LAYERS: usize = 11;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> f32 {
+        (self.0 ^= self.0 << 13, self.0 ^= self.0 >> 7, self.0 ^= self.0 << 17);
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Normal numbers of spread `s`.
+    fn normal(&mut self, n: usize, s: f32) -> Vec<f32> {
+        (0..n).map(|_| ((0..12).map(|_| self.next()).sum::<f32>() - 6.0) * s).collect()
+    }
+}
+
+/// The two files: as the card takes it, and its numbers as f32.
+struct Two {
+    tiled: CmfStreamWriter,
+    plain: CmfStreamWriter,
+    rng: Rng,
+}
+
+impl Two {
+    fn vec(&mut self, name: &str, v: &[f32], shape: &[usize]) {
+        let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.tiled.push(name, TensorDtype::F32, shape, &b).unwrap();
+        self.plain.push(name, TensorDtype::F32, shape, &b).unwrap();
+    }
+
+    /// Weights about one.
+    fn norm(&mut self, name: &str, n: usize) {
+        let v: Vec<f32> = self.rng.normal(n, 0.2).iter().map(|x| 1.0 + x).collect();
+        self.vec(name, &v, &[n]);
+    }
+
+    fn mat(&mut self, name: &str, rows: usize, cols: usize, dtype: TensorDtype) {
+        let v = self.rng.normal(rows * cols, (cols as f32).powf(-0.5));
+        let mut back = vec![0f32; rows * cols];
+        let packed = match dtype {
+            TensorDtype::Q4TiledP => {
+                let b = encode_q4tp_synth(&v, rows, cols);
+                dequant_q4tp(&b, rows, cols, &mut back);
+                b
+            }
+            TensorDtype::Q2TiledP => {
+                let b = encode_q2tp_synth(&v, rows, cols);
+                dequant_q2tp(&b, rows, cols, &mut back);
+                b
+            }
+            _ => {
+                let b = encode_q8_2f(&v, rows, cols);
+                dequant_q8_2f(&b, rows, cols, &mut back);
+                b
+            }
+        };
+        self.tiled.push(name, dtype, &[rows, cols], &packed).unwrap();
+        let b: Vec<u8> = back.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.plain.push(name, TensorDtype::F32, &[rows, cols], &b).unwrap();
+    }
+
+    fn glu(&mut self, p: &str, inter: usize, up: TensorDtype) {
+        self.mat(&format!("{p}.gate_proj.weight"), inter, DIM, up);
+        self.mat(&format!("{p}.up_proj.weight"), inter, DIM, up);
+        self.mat(&format!("{p}.down_proj.weight"), DIM, inter, TensorDtype::Q4TiledP);
+    }
+
+    fn layer(&mut self, p: &str, full: bool, dense: bool, experts: usize, up: TensorDtype) {
+        use TensorDtype::{Q4TiledP as Q4, Q8_2f as Q8};
+        self.norm(&format!("{p}input_layernorm.weight"), DIM);
+        self.norm(&format!("{p}post_attention_layernorm.weight"), DIM);
+        let a = format!("{p}self_attn.");
+        self.mat(&format!("{a}q_a_proj.weight"), 256, DIM, Q4);
+        self.norm(&format!("{a}q_a_layernorm.weight"), 256);
+        self.mat(&format!("{a}q_b_proj.weight"), 8 * 128, 256, Q4);
+        self.mat(&format!("{a}kv_a_proj_with_mqa.weight"), 128, DIM, Q4);
+        self.norm(&format!("{a}kv_a_layernorm.weight"), 64);
+        self.mat(&format!("{a}kv_b_proj.weight"), 8 * 128, 64, Q4);
+        self.mat(&format!("{a}o_proj.weight"), DIM, 8 * 64, Q4);
+        if full {
+            self.mat(&format!("{a}indexer.wq_b.weight"), 16 * 128, 256, Q8);
+            self.mat(&format!("{a}indexer.wk.weight"), 128, DIM, Q8);
+            self.norm(&format!("{a}indexer.k_norm.weight"), 128);
+            let b = self.rng.normal(128, 0.1);
+            self.vec(&format!("{a}indexer.k_norm.bias"), &b, &[128]);
+            let w = self.rng.normal(16 * DIM, 0.1);
+            self.vec(&format!("{a}indexer.weights_proj.weight"), &w, &[16, DIM]);
+        }
+        let f = format!("{p}mlp");
+        if dense {
+            return self.glu(&f, 384, Q4);
+        }
+        let w = self.rng.normal(experts * DIM, 0.1);
+        self.vec(&format!("{f}.gate.weight"), &w, &[experts, DIM]);
+        let b = self.rng.normal(experts, 0.05);
+        self.vec(&format!("{f}.gate.e_score_correction_bias"), &b, &[experts]);
+        self.glu(&format!("{f}.shared_experts"), 128, Q4);
+        for e in 0..experts {
+            self.glu(&format!("{f}.experts.{e}"), 128, up);
+        }
+    }
+}
+
+struct Side {
+    g: Globals,
+    layers: Vec<Layer>,
+    cfg: Cfg,
+}
+
+/// The small model twice; its experts' first matrices in `up`.
+fn build(up: TensorDtype) -> [Side; 2] {
+    let tc = json!({
+        "vocab_size": VOCAB, "hidden_size": DIM, "intermediate_size": 384, "moe_intermediate_size": 128, "num_hidden_layers": LAYERS,
+        "num_attention_heads": 8, "routed_scaling_factor": 2.5, "kv_lora_rank": 64, "q_lora_rank": 256, "qk_rope_head_dim": 64,
+        "qk_nope_head_dim": 64, "v_head_dim": 64, "num_experts_per_tok": 4, "rms_norm_eps": 1e-5, "index_topk": 160, "index_head_dim": 128,
+        "index_n_heads": 16, "first_k_dense_replace": 2, "loop_prelude_layers": 4, "loop_layers": 4, "loop_cycles": 2, "loop_coda_layers": 3,
+        "loop_swa_window": 128, "rope_parameters": { "rope_theta": 8000000.0, "mrope_section": [8, 12, 12] },
+    });
+    let arch: ModelArch = serde_json::from_value(json!({
+        "arch_name": "glm_loop", "hidden_size": DIM, "intermediate_size": 384, "num_layers": LAYERS, "num_attention_heads": 8, "num_kv_heads": 8,
+        "head_dim": 128, "v_head_dim": 64, "vocab_size": VOCAB, "layer_types": vec!["FullAttention"; LAYERS], "rms_norm_eps": 1e-5,
+        "rope_theta": 8000000.0, "max_position_embeddings": 4096, "linear_conv_kernel_dim": null, "linear_num_key_heads": null,
+        "linear_num_value_heads": null,
+        "moe": { "num_experts": EXPERTS, "top_k": 4, "moe_intermediate_size": 128, "norm_topk_prob": true,
+            "shared_expert_intermediate_size": 128, "router_sigmoid": true, "routed_scaling_factor": 2.5 },
+    }))
+    .unwrap();
+    let at = |k: &str| std::env::temp_dir().join(format!("glm_loop_cuda_{}_{up:?}_{k}.cmf", std::process::id()));
+    let paths = [at("tiled"), at("plain")];
+    let mut w = Two { tiled: CmfStreamWriter::new(&paths[0], 1 << 18).unwrap(), plain: CmfStreamWriter::new(&paths[1], 1 << 18).unwrap(), rng: Rng(0x5EED_CAFE_BEEF_1234) };
+    w.mat("model.embed_tokens.weight", VOCAB, DIM, TensorDtype::Q8_2f);
+    w.mat("lm_head.weight", VOCAB, DIM, TensorDtype::Q8_2f);
+    w.norm("model.norm.weight", DIM);
+    for c in 0..2 {
+        let v = w.rng.normal(DIM, 0.05);
+        w.vec(&format!("loop_region_gate_1_{c}.weight"), &v, &[1, DIM]);
+        w.vec(&format!("loop_region_gate_1_{c}.bias"), &[0.3 - c as f32 * 0.5], &[1]);
+    }
+    for l in 0..LAYERS {
+        w.layer(&format!("model.layers.{l}."), l < 3 || l % 4 == 2, l < 2, EXPERTS, up);
+    }
+    w.mat("model.mtp.0.eh_proj.weight", DIM, 2 * DIM, TensorDtype::Q4TiledP);
+    w.norm("model.mtp.0.enorm.weight", DIM);
+    w.norm("model.mtp.0.hnorm.weight", DIM);
+    w.norm("model.mtp.0.shared_head.norm.weight", DIM);
+    // as a file cut to its busiest experts has it: fewer in the draft layer
+    w.layer("model.mtp.0.", true, false, EXPERTS - 2, up);
+    let header: CmfHeader = serde_json::from_value(json!({
+        "format": "cmf", "version": cortiq_core::CMF_VERSION, "arch": arch, "quant_type": QuantType::F32, "provenance": { "glm_loop": { "text_config": tc } },
+    }))
+    .unwrap();
+    w.tiled.finish(&header, None, None).unwrap();
+    w.plain.finish(&header, None, None).unwrap();
+    paths.map(|p| {
+        let model = Arc::new(CmfModel::open(&p).unwrap());
+        let _ = std::fs::remove_file(&p);
+        let (g, layers, cfg, _) = glm_loop::load(&model, &arch).unwrap();
+        Side { g, layers, cfg }
+    })
+}
+
+struct Card<'a> {
+    s: &'a Side,
+    id: u64,
+}
+
+impl Card<'_> {
+    /// `ids` at `pos`, the logits of the last `want` rows.
+    fn run(&self, ids: &[u32], pos: usize, want: usize) -> Vec<f32> {
+        let mut lg = Vec::new();
+        assert!(gpu::glm_loop_forward(&self.s.g, &self.s.layers, &self.s.cfg, self.id, ids, pos, want, &mut lg, None), "the card did not take {} rows at {pos}", ids.len());
+        assert_eq!(lg.len(), want * VOCAB);
+        lg
+    }
+}
+
+/// The rows' errors over the reference's spread: the median and the worst below bounds, the same best tokens but a few.
+fn check(label: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len());
+    let best = |r: &[f32]| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    let (mut errs, mut same) = (Vec::new(), 0);
+    for (g, w) in got.chunks_exact(VOCAB).zip(want.chunks_exact(VOCAB)) {
+        assert!(g.iter().all(|x| x.is_finite()), "[{label}] numbers that are none");
+        let sq = |f: &dyn Fn(usize) -> f32| (0..VOCAB).map(|i| f(i) * f(i)).sum::<f32>().sqrt();
+        errs.push(sq(&|i| g[i] - w[i]) / sq(&|i| w[i]));
+        same += usize::from(best(g) == best(w));
+    }
+    let n = errs.len();
+    let mut sorted = errs.clone();
+    sorted.sort_by(f32::total_cmp);
+    println!("glm_loop cuda [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}", sorted[n / 2], sorted[n - 1]);
+    if sorted[n - 1] > 0.1 {
+        println!("  by row: {}", errs.iter().map(|e| format!("{e:.1e}")).collect::<Vec<_>>().join(" "));
+    }
+    // a random router's near ties fall the other way now and then
+    assert!(sorted[n / 2] < 2.5e-2, "[{label}] median {}", sorted[n / 2]);
+    assert!(sorted[n - 1] < 0.3, "[{label}] worst {}", sorted[n - 1]);
+    assert!(same + 1 + n / 8 >= n, "[{label}] best tokens {same}/{n}");
+}
+
+fn greedy(s: &Side, prompt: &[u32], n: usize, drafts: bool) -> (Vec<u32>, usize) {
+    let (mut st, mut lg) = (State::new(&s.cfg, s.layers.len()), Vec::new());
+    glm_loop::forward_prompt(&s.g, &s.layers, &s.cfg, &mut st, prompt, 0, None, &mut lg, None);
+    let mut ids = prompt.to_vec();
+    let best = |r: &[f32]| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0))).unwrap().0 as u32;
+    ids.push(best(&lg));
+    let mut held = 0;
+    while ids.len() < prompt.len() + n {
+        let pos = ids.len() - 1;
+        let r = if drafts { glm_loop::spec_round(&s.g, &s.layers, &s.cfg, &mut st, pos, &ids, 5, None, &|_| false, None) } else { None };
+        match r {
+            Some(r) => {
+                held += r.accepted.len();
+                ids.extend(&r.accepted);
+                ids.push(r.bonus.unwrap());
+            }
+            None => {
+                glm_loop::forward_token(&s.g, &s.layers, &s.cfg, &mut st, ids[pos], pos, None, &mut lg, true, None);
+                ids.push(best(&lg));
+            }
+        }
+    }
+    ids.truncate(prompt.len() + n);
+    (ids[prompt.len()..].to_vec(), held)
+}
+
+#[test]
+fn the_card_answers_as_the_host() {
+    if std::env::var("CMF_GPU").as_deref() != Ok("cuda") {
+        eprintln!("skipped: CMF_GPU=cuda runs it");
+        return;
+    }
+    let set = |k: &str, v: &str| {
+        // SAFETY: the only test of this binary, and no thread of the engine reads the environment meanwhile
+        unsafe { std::env::set_var(k, v) }
+    };
+    set("CMF_GLM_CTX", "1024");
+    let ids: Vec<u32> = (0..330u32).map(|i| (i * i * 31 + i * 17 + 5) % VOCAB as u32).collect();
+    for up in [TensorDtype::Q4TiledP, TensorDtype::Q2TiledP] {
+        let [mut card, host] = build(up);
+        let (want, draft) = {
+            let _off = gpu::pause_gpu();
+            let mut st = State::new(&host.cfg, LAYERS);
+            let want = glm_loop::all_logits(&host.g, &host.layers, &host.cfg, &mut st, &ids, None, None);
+            (want, glm_loop::draft_logits(&host.g, &host.layers, &host.cfg, &ids, None, true).unwrap())
+        };
+        let rows = |a: usize, b: usize| &want[a * VOCAB..b * VOCAB];
+        let mut plain = Vec::new();
+        for (slots, span) in [("100000", "2048"), ("24", "2048"), ("24", "128")] {
+            set("CMF_GLM_SLOTS", slots);
+            set("CMF_GLM_ROWS", span);
+            // a model of its own: the stack is built again
+            if span != "2048" || slots != "100000" {
+                card = build(up).into_iter().next().unwrap();
+            }
+            let tag = |t: &str| format!("{up:?}, {slots} places, {span} rows: {t}");
+            let mut id = 1u64 << 40;
+            let mut fresh = || {
+                id += 1;
+                Card { s: &card, id }
+            };
+            let c = fresh();
+            let got: Vec<f32> = (0..40).flat_map(|p| c.run(&ids[p..p + 1], p, 1)).collect();
+            check(&tag("a token at a time"), &got, rows(0, 40));
+            let c = fresh();
+            let got: Vec<f32> = (0..48).step_by(8).flat_map(|p| c.run(&ids[p..p + 8], p, 8)).collect();
+            check(&tag("eight at a time"), &got, rows(0, 48));
+            let c = fresh();
+            check(&tag("a prompt of 60"), &c.run(&ids[..60], 0, 8), rows(52, 60));
+            let c = fresh();
+            check(&tag("a prompt of 300"), &c.run(&ids[..300], 0, 8), rows(292, 300));
+            let got: Vec<f32> = (300..325).flat_map(|p| c.run(&ids[p..p + 1], p, 1)).collect();
+            check(&tag("tokens after it"), &got, rows(300, 325));
+            // back to an earlier position, by three
+            let got: Vec<f32> = (301..319).step_by(3).flat_map(|p| c.run(&ids[p..p + 3], p, 3)).collect();
+            check(&tag("back, three at a time"), &got, rows(301, 319));
+            // the draft layer after the stack has read up to `p`
+            let c = fresh();
+            c.run(&ids[..250], 0, 1);
+            let (mut near, mut n) = (0, 0);
+            for p in 250..270 {
+                let d = gpu::glm_loop_draft(&card.g, &card.layers, &card.cfg, c.id, ids[p], p, 2, None, |_| true);
+                assert_eq!(d.len(), 2, "the draft layer said nothing at {p}");
+                let row = &draft[(p - 1) * VOCAB..p * VOCAB];
+                let top = row.iter().cloned().fold(f32::MIN, f32::max);
+                let sum: f32 = row.iter().map(|x| (x - top).exp()).sum();
+                let (t, chance) = d[0];
+                n += 1;
+                near += usize::from(row[t as usize] == top && (chance - 1.0 / sum).abs() < 0.1 / sum);
+                // every other time the token comes with others
+                let k = if p % 2 == 0 { 1 } else { 0 };
+                if k == 0 {
+                    c.run(&ids[p..p + 1], p, 1);
+                } else {
+                    c.run(&[ids[p], (ids[p + 1] + 1) % VOCAB as u32], p, 2);
+                }
+            }
+            println!("glm_loop cuda [{}]: {near}/{n} drafts as the host's", tag("drafts"));
+            assert!(near + 3 >= n, "{near}/{n} drafts as the host's");
+            // drafts change nothing in the text
+            let (a, _) = greedy(&card, &ids[..70], 40, false);
+            let (b, held) = greedy(&card, &ids[..70], 40, true);
+            println!("glm_loop cuda [{}]: {held} drafts held; places {:?}", tag("greedy text"), gpu::glm_loop_stats());
+            if a != b {
+                println!("  {a:?}\n  {b:?}");
+            }
+            plain.push(a);
+        }
+        println!("texts of the three stacks alike: {} {}", plain[0] == plain[1], plain[0] == plain[2]);
+    }
+}

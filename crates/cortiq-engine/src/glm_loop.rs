@@ -278,7 +278,7 @@ impl Media {
     }
 }
 
-fn place_of(pics: Option<&Media>, pos: usize) -> [i32; 3] {
+pub(crate) fn place_of(pics: Option<&Media>, pos: usize) -> [i32; 3] {
     pics.map_or([pos as i32; 3], |p| p.place(pos))
 }
 
@@ -762,6 +762,40 @@ pub fn draft_logits(g: &Globals, layers: &[Layer], cfg: &Cfg, ids: &[u32], pool:
     Some(mm(&g.lm_head, &y, n, pool))
 }
 
+/// The positions one conversation may take on the card: `CMF_GLM_CTX`, else `CMF_MAX_SEQ`, 32768 by default.
+pub fn context() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        ["CMF_GLM_CTX", "CMF_MAX_SEQ"].iter().find_map(|k| std::env::var(k).ok()?.trim().parse::<usize>().ok()).map_or(32_768, |n| n.clamp(256, 1 << 20))
+    })
+}
+
+/// Run `ids` at `start` on the card, the logits of the last `want` rows; `false` leaves them to the host. The card keeps the
+/// caches of one conversation: when another one has taken them, this one's tokens are read again first.
+#[allow(clippy::too_many_arguments)]
+fn card_run(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], start: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&Media>) -> bool {
+    if start == 0 && st.on_host {
+        st.host_clear();
+    }
+    if st.on_host || st.tokens.len() < start || !crate::gpu::enabled() {
+        return false;
+    }
+    let id = st.sequence_id;
+    st.tokens.truncate(start);
+    if start > 0 && !crate::gpu::glm_loop_holds(id) {
+        tracing::debug!("{ARCH_NAME}: the card has lost this conversation, its {start} tokens are read again");
+        if !crate::gpu::glm_loop_forward(g, layers, cfg, id, &st.tokens, 0, 0, logits, pics) {
+            return false;
+        }
+    }
+    if !crate::gpu::glm_loop_forward(g, layers, cfg, id, ids, start, want, logits, pics) {
+        return false;
+    }
+    st.tokens.extend_from_slice(ids);
+    st.pos = start + ids.len();
+    true
+}
+
 /// How much of `ids` this conversation has read already: the common beginning, at most all but the last token.
 pub fn cached_prefix(st: &State, ids: &[u32]) -> usize {
     st.tokens.iter().zip(&ids[..ids.len().saturating_sub(1)]).take_while(|(a, b)| a == b).count()
@@ -797,6 +831,9 @@ fn host_prompt(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[
 
 #[allow(clippy::too_many_arguments)]
 pub fn forward_token(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, token: u32, pos: usize, pool: Option<&Pool>, logits: &mut Vec<f32>, want: bool, pics: Option<&Media>) {
+    if card_run(g, layers, cfg, st, &[token], pos, usize::from(want), logits, pics) {
+        return;
+    }
     host_catch_up(g, layers, cfg, st, pos, pool, pics);
     let h = host_rows(g, layers, cfg, st, &[token], pos, pool, pics);
     if want {
@@ -810,8 +847,103 @@ pub fn forward_prompt(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, 
     if ids.len() < 2 {
         return 0;
     }
+    if card_run(g, layers, cfg, st, ids, start, 1, logits, pics) {
+        return ids.len();
+    }
     host_catch_up(g, layers, cfg, st, start, pool, pics);
     let h = host_prompt(g, layers, cfg, st, ids, start, pool, pics);
     head(g, cfg, &h, pool, logits);
     ids.len()
+}
+
+/// What a check of drafts costs here, from the rounds so far.
+static DRAFT_COST: std::sync::Mutex<crate::nemochonk::DraftCost> = std::sync::Mutex::new(crate::nemochonk::DraftCost::NONE);
+
+/// The token at `next_pos` (the last of `all_ids`) with a few drafts behind it, checked in one pass on the card: drafts of
+/// the text's own repeats, else of the file's draft layer, as many as its chances are worth here. None: no drafts, an
+/// ordinary step. `CMF_GLM_SPEC=0`: never; `CMF_GLM_DRAFTS`: always so many.
+#[allow(clippy::too_many_arguments)]
+pub fn spec_round(
+    g: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    st: &mut State,
+    next_pos: usize,
+    all_ids: &[u32],
+    budget: usize,
+    pics: Option<&Media>,
+    is_stop: &dyn Fn(u32) -> bool,
+    pick: Option<crate::nemochonk::SpecPick<'_>>,
+) -> Option<crate::nemochonk::SpecRound> {
+    use crate::nemochonk::{DraftCost, nc_lookup_continuation};
+    static FIXED: OnceLock<Option<usize>> = OnceLock::new();
+    const MOST: usize = crate::gpu::GLM_LOOP_STEP - 1;
+    if budget == 0 || next_pos == 0 || all_ids.len() != next_pos + 1 || st.on_host || !crate::gpu::glm_loop_holds(st.sequence_id) {
+        return None;
+    }
+    let fixed = *FIXED.get_or_init(|| std::env::var("CMF_GLM_DRAFTS").ok()?.trim().parse().ok().map(|k: usize| k.clamp(1, MOST)));
+    let (token, start) = (all_ids[next_pos], std::time::Instant::now());
+    let by_layer = g.mtp.is_some();
+    let mut drafts = Vec::new();
+    if by_layer || st.spec.rest == 0 {
+        drafts = nc_lookup_continuation(all_ids, if by_layer { 3 } else { 2 }, if st.spec.wide { MOST } else { 3 }.min(budget));
+    }
+    // a single token of the text's own: the layer knows more
+    if by_layer && drafts.len() == 1 && !st.spec.wide {
+        drafts.clear();
+    }
+    let (looked_up, mut made) = (!drafts.is_empty(), 0);
+    if !looked_up {
+        st.spec.rest = st.spec.rest.saturating_sub(1);
+        let (row, draft, step) = DRAFT_COST.lock().unwrap().shares();
+        let mut chance = 1.0f32;
+        let mut told: Vec<f32> = Vec::new();
+        let got = crate::gpu::glm_loop_draft(g, layers, cfg, st.sequence_id, token, next_pos, fixed.unwrap_or(5).min(budget), pics, |d| {
+            chance *= d[d.len() - 1].1;
+            told.push(chance);
+            // a further draft holds in about three cases of four when those before it did
+            fixed.is_some() || chance >= (row + draft) / 0.75
+        });
+        made = got.len();
+        let n = if got.is_empty() || fixed.is_some() { made } else { DraftCost::worth(&told, row, step) };
+        drafts.extend(got[..n].iter().map(|d| d.0));
+    }
+    if drafts.is_empty() {
+        return None;
+    }
+    let draft_ms = start.elapsed().as_secs_f32() * 1e3;
+    let k = drafts.len();
+    let ids: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
+    let (check, mut rows) = (std::time::Instant::now(), Vec::new());
+    if !card_run(g, layers, cfg, st, &ids, next_pos, k + 1, &mut rows, pics) {
+        return None;
+    }
+    let vocab = g.lm_head.rows();
+    let mut pick = pick;
+    let (mut accepted, mut bonus) = (Vec::with_capacity(k), 0);
+    for (i, row) in rows.chunks_exact(vocab).enumerate() {
+        let t = match pick.as_mut() {
+            Some(draw) => draw(row, &accepted),
+            None => crate::sampler::argmax(row),
+        };
+        if i < k && t == drafts[i] && !is_stop(t) {
+            accepted.push(t);
+        } else {
+            bonus = t;
+            break;
+        }
+    }
+    let a = accepted.len();
+    // what did not hold is written over by the next pass
+    st.tokens.truncate(next_pos + a + 1);
+    st.pos = st.tokens.len();
+    if looked_up {
+        st.spec.wide = a == k && k >= 3;
+        st.spec.gain = 0.8 * st.spec.gain + 0.2 * a as f32;
+        st.spec.rest = if a == 0 && st.spec.gain < 0.35 { 8 } else { 0 };
+    } else {
+        DRAFT_COST.lock().unwrap().add(k + 1, check.elapsed().as_secs_f32() * 1e3, made, draft_ms, a + 1);
+    }
+    tracing::debug!("{ARCH_NAME}: {k} drafts ({}) in {draft_ms:.1} ms, {a} held, check {:.1} ms", if looked_up { "text" } else { "layer" }, check.elapsed().as_secs_f32() * 1e3);
+    Some(crate::nemochonk::SpecRound { drafted: k, accepted, logits: Vec::new(), bonus: Some(bonus) })
 }

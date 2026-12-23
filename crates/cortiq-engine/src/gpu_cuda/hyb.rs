@@ -36,6 +36,7 @@ pub(super) mod dflash;
 pub(super) mod dory;
 /// DeepSeek-V4.1 on this arm's kernels.
 pub(super) mod dsv41;
+pub(super) mod glm_loop;
 /// Inkling-2-Mini on this arm's kernels.
 mod hostpart;
 pub(super) mod inkling;

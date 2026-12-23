@@ -3498,6 +3498,50 @@ pub fn inkling_forward(
     false
 }
 
+/// The most rows whose logits one call gives (a token and its drafts).
+pub const GLM_LOOP_STEP: usize = 8;
+
+/// GLM-5.4 (`glm_loop`): `ids` at `pos` on the card, the logits of the last `want` rows; `false` leaves the host to run it.
+#[allow(clippy::too_many_arguments)]
+pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, ids: &[u32], pos: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&crate::glm_loop::Media>) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::glm_loop_forward(g, layers, cfg, id, ids, pos, want, logits, pics);
+    }
+    let _ = (g, layers, cfg, id, ids, pos, want, logits, pics);
+    false
+}
+
+/// Up to `k` tokens the draft layer expects after `token`, which stands at `pos` and is not read yet, with their chances.
+#[allow(clippy::too_many_arguments)]
+pub fn glm_loop_draft(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, token: u32, pos: usize, k: usize, pics: Option<&crate::glm_loop::Media>, go_on: impl FnMut(&[(u32, f32)]) -> bool) -> Vec<(u32, f32)> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::glm_loop_draft(g, layers, cfg, id, token, pos, k, pics, go_on);
+    }
+    let _ = (g, layers, cfg, id, token, pos, k, pics, go_on);
+    Vec::new()
+}
+
+/// Uses of experts, those the host computed, experts brought since the start; places on the card and experts of the file.
+pub fn glm_loop_stats() -> Option<([u64; 3], usize, usize)> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::glm_loop_stats();
+    }
+    None
+}
+
+/// Does the card still hold this GLM-5.4 conversation's caches?
+pub fn glm_loop_holds(id: u64) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::glm_loop_holds(id);
+    }
+    let _ = id;
+    false
+}
+
 /// Mistral 5 / NemoChonk (`mistral_large5`) call on CUDA or wgpu/Vulkan; `false` leaves the host to run it.
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_forward(
