@@ -2420,6 +2420,9 @@ pub(crate) fn encode_q4_tiled(vals: &[f32], out_dim: usize, in_dim: usize) -> Ve
 /// How many threads the row encoders use. `CMF_ENCODE_THREADS` overrides it,
 /// which is also how the parity test pins a single thread.
 pub(crate) fn encode_threads() -> usize {
+    if ONE_ENCODE_THREAD.get() {
+        return 1;
+    }
     std::env::var("CMF_ENCODE_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -2429,6 +2432,19 @@ pub(crate) fn encode_threads() -> usize {
                 .map(|v| v.get())
                 .unwrap_or(1)
         })
+}
+
+thread_local! {
+    static ONE_ENCODE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the row encoders of this thread on this thread alone: for a
+/// caller that spreads whole tensors over the cores itself.
+pub(crate) fn one_encode_thread<R>(f: impl FnOnce() -> R) -> R {
+    let before = ONE_ENCODE_THREAD.replace(true);
+    let r = f();
+    ONE_ENCODE_THREAD.set(before);
+    r
 }
 
 /// Run a per-row encoder across the machine's cores.
