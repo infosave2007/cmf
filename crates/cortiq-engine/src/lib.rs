@@ -35,6 +35,7 @@ pub mod gigaam;
 pub mod g4e;
 pub mod gptq_capture;
 pub mod glm5_next;
+pub mod glm_loop;
 pub mod host_gemm;
 pub mod hy4;
 pub mod maxwell;

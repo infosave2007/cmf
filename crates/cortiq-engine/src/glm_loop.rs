@@ -1,0 +1,817 @@
+//! GLM-5.4 (`glm_loop`) runtime: a decoder whose middle layers run twice.
+//!
+//! * The layers `[prelude, prelude + region)` are one shared region that runs
+//!   `cycles` times. A cycle starts at `h`, ends at `r`, and hands on
+//!   `h + beta * (r - h)` with `beta = sigmoid(gate[cycle](h / rms(h)))`.
+//! * Attention is MLA with rotary keys: a position is kept as its normalized
+//!   latent and one rotary key shared by the heads, `[nope | rope]` channels,
+//!   adjacent pairs rotated together (mRoPE: a pair takes its angle from the
+//!   temporal, height or width position; for text the three are equal).
+//! * DSA: some layers run an indexer that picks the `topk` past positions the
+//!   layer reads, the others read what the last such layer picked. While a
+//!   sequence is no longer than `topk` this is plain causal attention.
+//! * Every visit of a layer keeps its own keys and values. From the second
+//!   cycle on, a region layer reads two banks under one softmax: the first
+//!   cycle's, at the positions the first cycle picked (its own included), and
+//!   the cycle's own over the last `window` positions.
+//! * MoE: sigmoid router, a bias that only takes part in the choice, weights
+//!   normalized over the choice and scaled, one shared expert beside them.
+//!
+//! The reference's orthonormal Hadamard on the indexer's queries and keys is
+//! left out: it does not change their products.
+
+use crate::inference::{rms_norm, rms_norm_into};
+use crate::loader::{Overlay, load_f32, load_matrix};
+use crate::pool::Pool;
+use crate::qtensor::QTensor;
+use cortiq_core::{CmfError, CmfModel, ModelArch, NormStyle};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+pub const ARCH_NAME: &str = "glm_loop";
+
+static SEQUENCES: AtomicU64 = AtomicU64::new(1);
+
+fn err(s: impl Into<String>) -> CmfError {
+    CmfError::Parse(format!("{ARCH_NAME}: {}", s.into()))
+}
+
+fn vec_of(model: &CmfModel, name: &str) -> Result<Vec<f32>, CmfError> {
+    load_f32(model, name, &Overlay::None).map_err(err)
+}
+
+fn mat_of(model: &Arc<CmfModel>, name: &str) -> Result<QTensor, CmfError> {
+    load_matrix(model, name, false, &Overlay::None)
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
+fn axpy(y: &mut [f32], a: f32, x: &[f32]) {
+    for (y, &x) in y.iter_mut().zip(x) {
+        *y += a * x;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Cfg {
+    pub dim: usize,
+    pub vocab: usize,
+    pub nh: usize,
+    pub nope: usize,
+    pub rope: usize,
+    pub v: usize,
+    pub lora: usize,
+    pub q_lora: usize,
+    pub eps: f64,
+    pub prelude: usize,
+    pub region: usize,
+    pub cycles: usize,
+    pub window: usize,
+    pub ix_nh: usize,
+    pub ix_hd: usize,
+    pub topk: usize,
+    pub experts: usize,
+    pub top_k: usize,
+    pub route_scale: f32,
+    pub inter: usize,
+    pub moe_inter: usize,
+    /// Which position (temporal, height, width) turns each rotary pair, and its frequency.
+    pub axes: Vec<u8>,
+    pub invf: Vec<f32>,
+    /// `(layer, cycle)` of every visit, in execution order.
+    pub visits: Vec<(usize, usize)>,
+}
+
+impl Cfg {
+    pub fn hd(&self) -> usize {
+        self.nope + self.rope
+    }
+
+    /// The first visit of `cycle`'s pass over the region.
+    pub fn cycle_start(&self, cycle: usize) -> usize {
+        self.prelude + cycle * self.region
+    }
+
+    /// The visit whose bank a later cycle's visit reads beside its own.
+    pub fn first_pass(&self, visit: usize) -> Option<usize> {
+        let (layer, cycle) = self.visits[visit];
+        (cycle > 0).then_some(layer)
+    }
+}
+
+pub struct Indexer {
+    pub wq: QTensor,
+    pub wk: QTensor,
+    pub kn_w: Vec<f32>,
+    pub kn_b: Vec<f32>,
+    /// `[ix_nh, dim]`
+    pub wp: Vec<f32>,
+}
+
+pub struct Attn {
+    pub qa: QTensor,
+    pub qn: Vec<f32>,
+    pub qb: QTensor,
+    pub kva: QTensor,
+    pub kvn: Vec<f32>,
+    pub kvb: QTensor,
+    pub o: QTensor,
+    pub ix: Option<Indexer>,
+    /// `kvb` in f32, `[nh * (nope + v), lora]`, made on the host's first use.
+    kvb_f32: OnceLock<Vec<f32>>,
+}
+
+/// gate, up, down
+pub type Glu = [QTensor; 3];
+
+pub struct Moe {
+    /// `[experts, dim]`
+    pub gate: Vec<f32>,
+    pub bias: Vec<f32>,
+    pub shared: Glu,
+    pub experts: Vec<Glu>,
+}
+
+pub enum Ffn {
+    Dense(Glu),
+    Moe(Moe),
+}
+
+pub struct Layer {
+    pub in_norm: Vec<f32>,
+    pub post_norm: Vec<f32>,
+    pub attn: Attn,
+    pub ffn: Ffn,
+}
+
+/// The draft layer: `eh([enorm(embed) | hnorm(hidden)])`, one more decoder layer, its own output norm.
+pub struct Mtp {
+    pub eh: QTensor,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub layer: Layer,
+    pub norm: Vec<f32>,
+}
+
+pub struct Globals {
+    pub model: Arc<CmfModel>,
+    pub embed: QTensor,
+    pub lm_head: QTensor,
+    pub norm: Vec<f32>,
+    /// One `(weight, bias)` per cycle.
+    pub gates: Vec<(Vec<f32>, f32)>,
+    pub mtp: Option<Mtp>,
+}
+
+/// The keys and values of one visit, a row a position. The later cycles read
+/// only their last `window` rows; the rest stay, so that a conversation can go
+/// back to an earlier turn.
+#[derive(Default, Clone)]
+struct Bank {
+    lat: Vec<f32>,
+    rk: Vec<f32>,
+}
+
+impl Bank {
+    fn row(&self, i: usize, cfg: &Cfg) -> (&[f32], &[f32]) {
+        (&self.lat[i * cfg.lora..(i + 1) * cfg.lora], &self.rk[i * cfg.rope..(i + 1) * cfg.rope])
+    }
+}
+
+pub struct State {
+    pub sequence_id: u64,
+    pub pos: usize,
+    /// The conversation so far: what the card reads again after another one has taken its caches.
+    pub tokens: Vec<u32>,
+    /// The host's caches hold this conversation.
+    on_host: bool,
+    banks: Vec<Bank>,
+    /// Indexer keys, per layer that has an indexer.
+    ix_keys: Vec<Vec<f32>>,
+    pub spec: SpecState,
+}
+
+/// What the drafts of this conversation have been worth.
+#[derive(Default, Clone, Copy)]
+pub struct SpecState {
+    pub rest: u32,
+    pub gain: f32,
+    pub wide: bool,
+}
+
+impl State {
+    pub fn new(cfg: &Cfg, layers: usize) -> Self {
+        Self {
+            sequence_id: SEQUENCES.fetch_add(1, Ordering::Relaxed),
+            pos: 0,
+            tokens: Vec::new(),
+            on_host: false,
+            banks: vec![Bank::default(); cfg.visits.len()],
+            ix_keys: vec![Vec::new(); layers],
+            spec: SpecState::default(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.sequence_id = SEQUENCES.fetch_add(1, Ordering::Relaxed);
+        self.host_clear();
+        self.tokens.clear();
+        self.spec = SpecState::default();
+    }
+
+    fn host_clear(&mut self) {
+        self.pos = 0;
+        self.on_host = false;
+        for b in &mut self.banks {
+            *b = Bank::default();
+        }
+        self.ix_keys.iter_mut().for_each(Vec::clear);
+    }
+}
+
+/// The prompt's pictures as the decoder takes them.
+#[derive(Default)]
+pub struct Media {
+    /// The first position of every picture and how many it owns.
+    pub spans: Vec<(usize, usize)>,
+    /// Their embeddings, one after another, `[positions, dim]`.
+    pub rows: Vec<f32>,
+    /// Temporal, height and width positions of the prompt.
+    pub places: Vec<[i32; 3]>,
+}
+
+impl Media {
+    /// The embedding at a position, when a picture owns it.
+    pub fn row(&self, pos: usize, dim: usize) -> Option<&[f32]> {
+        let mut at = 0;
+        for &(first, count) in &self.spans {
+            if (first..first + count).contains(&pos) {
+                let i = (at + pos - first) * dim;
+                return self.rows.get(i..i + dim);
+            }
+            at += count;
+        }
+        None
+    }
+
+    /// The rotary positions of a token: the prompt's own, then on from where they end.
+    pub fn place(&self, pos: usize) -> [i32; 3] {
+        self.places.get(pos).copied().unwrap_or_else(|| {
+            let next = self.places.iter().flatten().max().map_or(0, |m| m + 1);
+            [next + (pos - self.places.len()) as i32; 3]
+        })
+    }
+}
+
+fn place_of(pics: Option<&Media>, pos: usize) -> [i32; 3] {
+    pics.map_or([pos as i32; 3], |p| p.place(pos))
+}
+
+/// cos and sin of every rotary pair at a position.
+pub fn turns(cfg: &Cfg, at: [i32; 3], dst: &mut [f32]) {
+    for (i, (&a, &f)) in cfg.axes.iter().zip(&cfg.invf).enumerate() {
+        let t = at[a as usize] as f32 * f;
+        dst[2 * i] = t.cos();
+        dst[2 * i + 1] = t.sin();
+    }
+}
+
+fn turn(x: &mut [f32], cs: &[f32]) {
+    for (p, c) in x.chunks_exact_mut(2).zip(cs.chunks_exact(2)) {
+        (p[0], p[1]) = (p[0] * c[0] - p[1] * c[1], p[1] * c[0] + p[0] * c[1]);
+    }
+}
+
+fn load_glu(m: &Arc<CmfModel>, p: &str) -> Result<Glu, CmfError> {
+    Ok([mat_of(m, &format!("{p}.gate_proj.weight"))?, mat_of(m, &format!("{p}.up_proj.weight"))?, mat_of(m, &format!("{p}.down_proj.weight"))?])
+}
+
+fn load_layer(m: &Arc<CmfModel>, p: &str, full: bool, dense: bool, experts: usize) -> Result<Layer, CmfError> {
+    let a = format!("{p}self_attn.");
+    let w = |n: &str| mat_of(m, &format!("{a}{n}.weight"));
+    let v = |n: &str| vec_of(m, &format!("{a}{n}"));
+    let ix = if full {
+        Some(Indexer {
+            wq: w("indexer.wq_b")?,
+            wk: w("indexer.wk")?,
+            kn_w: v("indexer.k_norm.weight")?,
+            kn_b: v("indexer.k_norm.bias")?,
+            wp: v("indexer.weights_proj.weight")?,
+        })
+    } else {
+        None
+    };
+    let attn = Attn {
+        qa: w("q_a_proj")?,
+        qn: v("q_a_layernorm.weight")?,
+        qb: w("q_b_proj")?,
+        kva: w("kv_a_proj_with_mqa")?,
+        kvn: v("kv_a_layernorm.weight")?,
+        kvb: w("kv_b_proj")?,
+        o: w("o_proj")?,
+        ix,
+        kvb_f32: OnceLock::new(),
+    };
+    let f = format!("{p}mlp");
+    let ffn = if dense {
+        Ffn::Dense(load_glu(m, &f)?)
+    } else {
+        Ffn::Moe(Moe {
+            gate: vec_of(m, &format!("{f}.gate.weight"))?,
+            bias: vec_of(m, &format!("{f}.gate.e_score_correction_bias"))?,
+            shared: load_glu(m, &format!("{f}.shared_experts"))?,
+            experts: (0..experts).map(|e| load_glu(m, &format!("{f}.experts.{e}"))).collect::<Result<_, _>>()?,
+        })
+    };
+    Ok(Layer {
+        in_norm: vec_of(m, &format!("{p}input_layernorm.weight"))?,
+        post_norm: vec_of(m, &format!("{p}post_attention_layernorm.weight"))?,
+        attn,
+        ffn,
+    })
+}
+
+/// Which of the temporal, height and width positions turns each rotary pair:
+/// they take turns, one whose section is used up is passed over.
+fn mrope_axes(section: &[usize]) -> Vec<u8> {
+    let mut left = section.to_vec();
+    (0..section.iter().sum::<usize>())
+        .map(|pair| {
+            let mut a = pair % left.len();
+            while left[a] == 0 {
+                a = (a + 1) % left.len();
+            }
+            left[a] -= 1;
+            a as u8
+        })
+        .collect()
+}
+
+pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Layer>, Cfg, State), CmfError> {
+    let prov = model.header.provenance.as_ref().and_then(|p| p.get("glm_loop")).ok_or_else(|| err("the header has no provenance.glm_loop"))?;
+    let tc = prov.get("text_config").ok_or_else(|| err("the header has no text_config"))?;
+    let u = |k: &str| tc.get(k).and_then(|x| x.as_u64()).map(|x| x as usize).ok_or_else(|| err(format!("text_config has no {k}")));
+    let n_layers = u("num_hidden_layers")?;
+    let (prelude, region, cycles, coda) = (u("loop_prelude_layers")?, u("loop_layers")?, u("loop_cycles")?, u("loop_coda_layers")?);
+    if prelude + region + coda != n_layers || cycles == 0 {
+        return Err(err(format!("{prelude} + {region} + {coda} layers of {n_layers}, {cycles} cycles")));
+    }
+    let kinds = |k: &str, yes: &str| -> Option<Vec<bool>> {
+        let v: Vec<bool> = tc.get(k)?.as_array()?.iter().map(|x| x.as_str() == Some(yes)).collect();
+        (v.len() == n_layers).then_some(v)
+    };
+    let full = kinds("indexer_types", "full").unwrap_or_else(|| (0..n_layers).map(|i| i < 3 || i % 4 == 2).collect());
+    let first_dense = u("first_k_dense_replace").unwrap_or(0);
+    let dense = kinds("mlp_layer_types", "dense").unwrap_or_else(|| (0..n_layers).map(|i| i < first_dense).collect());
+    let rp = tc.get("rope_parameters").ok_or_else(|| err("text_config has no rope_parameters"))?;
+    let theta = rp.get("rope_theta").and_then(|x| x.as_f64()).unwrap_or(arch.rope_theta);
+    let rope = u("qk_rope_head_dim")?;
+    let section: Vec<usize> = rp
+        .get("mrope_section")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect())
+        .unwrap_or_else(|| vec![rope / 2]);
+    if section.iter().sum::<usize>() * 2 != rope {
+        return Err(err(format!("mrope_section {section:?} for {rope} rotary channels")));
+    }
+    let experts = arch.moe.as_ref().map(|m| m.num_experts).ok_or_else(|| err("the header has no moe"))?;
+    let mut visits: Vec<(usize, usize)> = (0..prelude).map(|l| (l, 0)).collect();
+    for c in 0..cycles {
+        visits.extend((prelude..prelude + region).map(|l| (l, c)));
+    }
+    visits.extend((prelude + region..n_layers).map(|l| (l, 0)));
+    let cfg = Cfg {
+        dim: u("hidden_size")?,
+        vocab: u("vocab_size")?,
+        nh: u("num_attention_heads")?,
+        nope: u("qk_nope_head_dim")?,
+        rope,
+        v: u("v_head_dim")?,
+        lora: u("kv_lora_rank")?,
+        q_lora: u("q_lora_rank")?,
+        eps: tc.get("rms_norm_eps").and_then(|x| x.as_f64()).unwrap_or(arch.rms_norm_eps),
+        prelude,
+        region,
+        cycles,
+        window: u("loop_swa_window")?,
+        ix_nh: u("index_n_heads")?,
+        ix_hd: u("index_head_dim")?,
+        topk: u("index_topk")?,
+        experts,
+        top_k: u("num_experts_per_tok")?,
+        route_scale: tc.get("routed_scaling_factor").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        inter: u("intermediate_size")?,
+        moe_inter: u("moe_intermediate_size")?,
+        axes: mrope_axes(&section),
+        // the reference computes these in f32
+        invf: (0..rope / 2).map(|i| 1.0 / (theta as f32).powf((2 * i) as f32 / rope as f32)).collect(),
+        visits,
+    };
+    let layers = (0..n_layers).map(|i| load_layer(model, &format!("model.layers.{i}."), full[i], dense[i], experts)).collect::<Result<Vec<_>, _>>()?;
+    if layers.first().is_none_or(|l| l.attn.ix.is_none()) {
+        return Err(err("the first layer has no indexer"));
+    }
+    let gates = (0..cycles)
+        .map(|c| {
+            let b = vec_of(model, &format!("loop_region_gate_1_{c}.bias"))?;
+            Ok((vec_of(model, &format!("loop_region_gate_1_{c}.weight"))?, b.first().copied().unwrap_or(0.0)))
+        })
+        .collect::<Result<Vec<_>, CmfError>>()?;
+    let mtp = if model.tensor("model.mtp.0.eh_proj.weight").is_some() {
+        let p = "model.mtp.0.";
+        let kept = model.tensor("model.mtp.0.mlp.gate.weight").map_or(experts, |t| t.shape[0]);
+        Some(Mtp {
+            eh: mat_of(model, &format!("{p}eh_proj.weight"))?,
+            enorm: vec_of(model, &format!("{p}enorm.weight"))?,
+            hnorm: vec_of(model, &format!("{p}hnorm.weight"))?,
+            layer: load_layer(model, p, true, false, kept)?,
+            norm: vec_of(model, &format!("{p}shared_head.norm.weight"))?,
+        })
+    } else {
+        None
+    };
+    let globals = Globals {
+        model: model.clone(),
+        embed: mat_of(model, "model.embed_tokens.weight")?,
+        lm_head: mat_of(model, "lm_head.weight")?,
+        norm: vec_of(model, "model.norm.weight")?,
+        gates,
+        mtp,
+    };
+    let state = State::new(&cfg, n_layers);
+    Ok((globals, layers, cfg, state))
+}
+
+fn over(pool: Option<&Pool>, n: usize, f: &(dyn Fn(usize) + Sync)) {
+    match pool {
+        Some(p) if n > 1 => p.run_rows(n, &|lo, hi| (lo..hi).for_each(f)),
+        _ => (0..n).for_each(f),
+    }
+}
+
+fn norm_rows(x: &[f32], w: &[f32], eps: f64) -> Vec<f32> {
+    let mut out = vec![0.0f32; x.len()];
+    for (o, r) in out.chunks_exact_mut(w.len()).zip(x.chunks_exact(w.len())) {
+        rms_norm_into(r, w, eps, NormStyle::Qwen, o);
+    }
+    out
+}
+
+fn mm(w: &QTensor, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
+    let mut out = vec![0.0f32; n * w.rows()];
+    if n == 1 { w.matvec(x, &mut out, pool) } else { w.matmat(x, n, &mut out, pool) }
+    out
+}
+
+/// What the rows of a batch read: `None` = every position up to the row's own.
+type Picks = Vec<Option<Vec<u32>>>;
+
+/// The indexer of a layer over `n` rows at `pos0`: its keys join `keys`, then each row picks its positions.
+#[allow(clippy::too_many_arguments)]
+fn pick(ix: &Indexer, cfg: &Cfg, xn: &[f32], qr: &[f32], n: usize, pos0: usize, cs: &[f32], keys: &mut Vec<f32>, pool: Option<&Pool>) -> Picks {
+    let (nh, hd, dim) = (cfg.ix_nh, cfg.ix_hd, cfg.dim);
+    let mut k = mm(&ix.wk, xn, n, pool);
+    for (r, k) in k.chunks_exact_mut(hd).enumerate() {
+        let x = k.to_vec();
+        crate::nemochonk::layer_norm(&x, &ix.kn_w, &ix.kn_b, 1e-6, k);
+        turn(&mut k[..cfg.rope], &cs[r * cfg.rope..(r + 1) * cfg.rope]);
+    }
+    keys.truncate(pos0 * hd);
+    keys.extend_from_slice(&k);
+    if pos0 + n <= cfg.topk {
+        return vec![None; n];
+    }
+    let mut q = mm(&ix.wq, qr, n, pool);
+    for (i, q) in q.chunks_exact_mut(hd).enumerate() {
+        let r = i / nh;
+        turn(&mut q[..cfg.rope], &cs[r * cfg.rope..(r + 1) * cfg.rope]);
+    }
+    let scale = (hd as f32).powf(-0.5) * (nh as f32).powf(-0.5);
+    let keys = &keys[..];
+    let picks: Vec<OnceLock<Option<Vec<u32>>>> = (0..n).map(|_| OnceLock::new()).collect();
+    over(pool, n, &|r| {
+        let len = pos0 + r + 1;
+        if len <= cfg.topk {
+            let _ = picks[r].set(None);
+            return;
+        }
+        let x = &xn[r * dim..(r + 1) * dim];
+        let w: Vec<f32> = (0..nh).map(|h| dot(&ix.wp[h * dim..(h + 1) * dim], x) * scale).collect();
+        let score: Vec<f32> = keys[..len * hd]
+            .chunks_exact(hd)
+            .map(|k| (0..nh).map(|h| w[h] * dot(&q[(r * nh + h) * hd..(r * nh + h + 1) * hd], k).max(0.0)).sum())
+            .collect();
+        let mut order: Vec<u32> = (0..len as u32).collect();
+        order.select_nth_unstable_by(cfg.topk - 1, |&a, &b| score[b as usize].total_cmp(&score[a as usize]).then(a.cmp(&b)));
+        order.truncate(cfg.topk);
+        order.sort_unstable();
+        let _ = picks[r].set(Some(order));
+    });
+    picks.into_iter().map(|p| p.into_inner().unwrap_or(None)).collect()
+}
+
+/// MLA with `kv_b` absorbed: per head the query goes through the keys' half
+/// once, scores are its products with the latents, the latents' mix goes
+/// through the values' half.
+#[allow(clippy::too_many_arguments)]
+fn attend(a: &Attn, cfg: &Cfg, q: &[f32], n: usize, pos0: usize, own: &Bank, first: Option<&Bank>, picks: &Picks, pool: Option<&Pool>) -> Vec<f32> {
+    let (nh, hd, nope, v, lora) = (cfg.nh, cfg.hd(), cfg.nope, cfg.v, cfg.lora);
+    let stride = nope + v;
+    let kvb = a.kvb_f32.get_or_init(|| {
+        let mut w = vec![0.0f32; a.kvb.rows() * lora];
+        let ptr = crate::audiovae::SendPtr(w.as_mut_ptr());
+        // SAFETY: every row is written by one worker.
+        over(pool, a.kvb.rows(), &|r| a.kvb.row_f32(r, unsafe { ptr.row(r * lora, lora) }));
+        w
+    });
+    let scale = (hd as f32).powf(-0.5);
+    let mut out = vec![0.0f32; n * nh * v];
+    let ptr = crate::audiovae::SendPtr(out.as_mut_ptr());
+    over(pool, n * nh, &|i| {
+        let (r, h) = (i / nh, i % nh);
+        let p = pos0 + r;
+        let qh = &q[i * hd..(i + 1) * hd];
+        let mut qp = vec![0.0f32; lora];
+        for (d, &x) in qh[..nope].iter().enumerate() {
+            axpy(&mut qp, x, &kvb[(h * stride + d) * lora..(h * stride + d + 1) * lora]);
+        }
+        let mut rows: Vec<(&[f32], &[f32])> = Vec::new();
+        let bank = first.unwrap_or(own);
+        match &picks[r] {
+            None => rows.extend((0..=p).map(|j| bank.row(j, cfg))),
+            Some(s) => rows.extend(s.iter().map(|&j| bank.row(j as usize, cfg))),
+        }
+        if first.is_some() {
+            rows.extend(((p + 1).saturating_sub(cfg.window)..=p).map(|j| own.row(j, cfg)));
+        }
+        let mut s: Vec<f32> = rows.iter().map(|(l, k)| (dot(&qp, l) + dot(&qh[nope..], k)) * scale).collect();
+        let top = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut z = 0.0;
+        for x in &mut s {
+            *x = (*x - top).exp();
+            z += *x;
+        }
+        let mut mix = vec![0.0f32; lora];
+        for (x, (l, _)) in s.iter().zip(&rows) {
+            axpy(&mut mix, x / z, l);
+        }
+        // SAFETY: every row and head writes its own slice.
+        for (d, o) in unsafe { ptr.row(i * v, v) }.iter_mut().enumerate() {
+            let at = h * stride + nope + d;
+            *o = dot(&kvb[at * lora..(at + 1) * lora], &mix);
+        }
+    });
+    out
+}
+
+fn glu(w: &Glu, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
+    let mut g = mm(&w[0], x, n, pool);
+    let u = mm(&w[1], x, n, pool);
+    for (g, u) in g.iter_mut().zip(&u) {
+        *g *= sigmoid(*g) * u;
+    }
+    mm(&w[2], &g, n, pool)
+}
+
+/// The experts of one row, the best first, with their weights.
+pub fn route(m: &Moe, cfg: &Cfg, x: &[f32]) -> Vec<(usize, f32)> {
+    let s: Vec<f32> = m.gate.chunks_exact(cfg.dim).map(|g| sigmoid(dot(g, x))).collect();
+    let mut order: Vec<usize> = (0..s.len()).collect();
+    order.sort_unstable_by(|&a, &b| (s[b] + m.bias[b]).total_cmp(&(s[a] + m.bias[a])).then(a.cmp(&b)));
+    order.truncate(cfg.top_k);
+    let sum = order.iter().map(|&e| s[e]).sum::<f32>() + 1e-20;
+    order.into_iter().map(|e| (e, s[e] / sum * cfg.route_scale)).collect()
+}
+
+fn moe(m: &Moe, cfg: &Cfg, li: usize, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
+    let dim = cfg.dim;
+    let picks: Vec<Vec<(usize, f32)>> = x.chunks_exact(dim).map(|r| route(m, cfg, r)).collect();
+    for p in &picks {
+        crate::pipeline::moe_trace_at(li as i32, &p.iter().map(|e| e.0).collect::<Vec<_>>());
+    }
+    let mut out = glu(&m.shared, x, n, pool);
+    let mut rows: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = Default::default();
+    for (r, p) in picks.iter().enumerate() {
+        for &(e, w) in p {
+            rows.entry(e).or_default().push((r, w));
+        }
+    }
+    for (e, rs) in rows {
+        let part: Vec<f32> = rs.iter().flat_map(|&(r, _)| x[r * dim..(r + 1) * dim].iter().copied()).collect();
+        let y = glu(&m.experts[e], &part, rs.len(), pool);
+        for (&(r, w), y) in rs.iter().zip(y.chunks_exact(dim)) {
+            axpy(&mut out[r * dim..(r + 1) * dim], w, y);
+        }
+    }
+    out
+}
+
+struct Rows<'a> {
+    n: usize,
+    pos0: usize,
+    /// cos and sin of the rotary pairs, `[n, rope]`
+    cs: &'a [f32],
+}
+
+/// One visit of a layer. `first` is the first cycle's bank, with the picks made there.
+#[allow(clippy::too_many_arguments)]
+fn visit(l: &Layer, li: usize, cfg: &Cfg, h: &mut [f32], at: &Rows<'_>, own: &mut Bank, first: Option<&Bank>, picks: &mut Picks, keys: &mut Vec<f32>, pool: Option<&Pool>) {
+    let (n, a) = (at.n, &l.attn);
+    let xn = norm_rows(h, &l.in_norm, cfg.eps);
+    let qr = norm_rows(&mm(&a.qa, &xn, n, pool), &a.qn, cfg.eps);
+    let mut q = mm(&a.qb, &qr, n, pool);
+    for (i, q) in q.chunks_exact_mut(cfg.hd()).enumerate() {
+        let r = i / cfg.nh;
+        turn(&mut q[cfg.nope..], &at.cs[r * cfg.rope..(r + 1) * cfg.rope]);
+    }
+    let mut kv = mm(&a.kva, &xn, n, pool);
+    own.lat.truncate(at.pos0 * cfg.lora);
+    own.rk.truncate(at.pos0 * cfg.rope);
+    for (r, kv) in kv.chunks_exact_mut(cfg.lora + cfg.rope).enumerate() {
+        let (lat, rk) = kv.split_at_mut(cfg.lora);
+        own.lat.extend(rms_norm(lat, &a.kvn, cfg.eps, NormStyle::Qwen));
+        turn(rk, &at.cs[r * cfg.rope..(r + 1) * cfg.rope]);
+        own.rk.extend_from_slice(rk);
+    }
+    if first.is_none()
+        && let Some(ix) = &a.ix
+    {
+        *picks = pick(ix, cfg, &xn, &qr, n, at.pos0, at.cs, keys, pool);
+    }
+    let y = mm(&a.o, &attend(a, cfg, &q, n, at.pos0, own, first, picks, pool), n, pool);
+    axpy(h, 1.0, &y);
+    let xn = norm_rows(h, &l.post_norm, cfg.eps);
+    let y = match &l.ffn {
+        Ffn::Dense(w) => glu(w, &xn, n, pool),
+        Ffn::Moe(m) => moe(m, cfg, li, &xn, n, pool),
+    };
+    axpy(h, 1.0, &y);
+}
+
+/// `beta` of a cycle for one row: how much of the cycle's change is kept.
+fn beta(gate: &(Vec<f32>, f32), h: &[f32]) -> f32 {
+    let ms = h.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / h.len() as f64;
+    let inv = 1.0 / (ms + f32::EPSILON as f64).sqrt() as f32;
+    sigmoid(dot(&gate.0, h) * inv + gate.1)
+}
+
+/// `ids` at `pos0` on the host; the hidden rows after the last layer, before the output norm.
+#[allow(clippy::too_many_arguments)]
+fn host_rows(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], pos0: usize, pool: Option<&Pool>, pics: Option<&Media>) -> Vec<f32> {
+    let (n, dim) = (ids.len(), cfg.dim);
+    let mut h = vec![0.0f32; n * dim];
+    let mut cs = vec![0.0f32; n * cfg.rope];
+    for (r, &t) in ids.iter().enumerate() {
+        let row = &mut h[r * dim..(r + 1) * dim];
+        match pics.and_then(|p| p.row(pos0 + r, dim)) {
+            Some(e) => row.copy_from_slice(e),
+            None => g.embed.row_f32(t as usize, row),
+        }
+        turns(cfg, place_of(pics, pos0 + r), &mut cs[r * cfg.rope..(r + 1) * cfg.rope]);
+    }
+    let at = Rows { n, pos0, cs: &cs };
+    let mut picks: Picks = vec![None; n];
+    let mut region: Vec<Picks> = Vec::new();
+    // the first cycle's last picks: where the layers after the region go on
+    let mut start: Vec<f32> = Vec::new();
+    for vi in 0..cfg.visits.len() {
+        let (li, cycle) = cfg.visits[vi];
+        let inside = (cfg.prelude..cfg.prelude + cfg.region).contains(&li);
+        if inside && li == cfg.prelude {
+            start = h.clone();
+        }
+        let (before, rest) = st.banks.split_at_mut(vi);
+        let own = &mut rest[0];
+        if let Some(fi) = cfg.first_pass(vi) {
+            let mut p = std::mem::take(&mut region[li - cfg.prelude]);
+            visit(&layers[li], li, cfg, &mut h, &at, own, Some(&before[fi]), &mut p, &mut st.ix_keys[li], pool);
+            region[li - cfg.prelude] = p;
+        } else {
+            visit(&layers[li], li, cfg, &mut h, &at, own, None, &mut picks, &mut st.ix_keys[li], pool);
+            if inside {
+                region.push(picks.clone());
+            }
+        }
+        if inside && li + 1 == cfg.prelude + cfg.region {
+            for (h, s) in h.chunks_exact_mut(dim).zip(start.chunks_exact(dim)) {
+                let b = beta(&g.gates[cycle], s);
+                for (h, &s) in h.iter_mut().zip(s) {
+                    *h = s + b * (*h - s);
+                }
+            }
+        }
+    }
+    st.on_host = true;
+    st.pos = pos0 + n;
+    st.tokens.truncate(pos0);
+    st.tokens.extend_from_slice(ids);
+    h
+}
+
+fn head(g: &Globals, cfg: &Cfg, h: &[f32], pool: Option<&Pool>, logits: &mut Vec<f32>) {
+    let x = norm_rows(h, &g.norm, cfg.eps);
+    *logits = mm(&g.lm_head, &x, h.len() / cfg.dim, pool);
+}
+
+/// The logits of every row of `ids`, a fresh conversation on the host.
+pub fn all_logits(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], pool: Option<&Pool>, pics: Option<&Media>) -> Vec<f32> {
+    st.clear();
+    let h = host_rows(g, layers, cfg, st, ids, 0, pool, pics);
+    let mut out = Vec::new();
+    head(g, cfg, &h, pool, &mut out);
+    out
+}
+
+/// What the draft layer says after each token of `ids[1..]` on the host: its
+/// logits, row `i` for the token after `ids[i + 1]`.
+pub fn draft_logits(g: &Globals, layers: &[Layer], cfg: &Cfg, ids: &[u32], pool: Option<&Pool>, normed: bool) -> Option<Vec<f32>> {
+    let m = g.mtp.as_ref()?;
+    let mut st = State::new(cfg, layers.len());
+    let h = host_rows(g, layers, cfg, &mut st, ids, 0, pool, None);
+    let (n, dim) = (ids.len() - 1, cfg.dim);
+    let h = if normed { norm_rows(&h, &g.norm, cfg.eps) } else { h };
+    let hn = norm_rows(&h[..n * dim], &m.hnorm, cfg.eps);
+    let mut x = vec![0.0f32; 2 * n * dim];
+    let mut cs = vec![0.0f32; n * cfg.rope];
+    let mut e = vec![0.0f32; dim];
+    for r in 0..n {
+        g.embed.row_f32(ids[r + 1] as usize, &mut e);
+        rms_norm_into(&e, &m.enorm, cfg.eps, NormStyle::Qwen, &mut x[2 * r * dim..(2 * r + 1) * dim]);
+        x[(2 * r + 1) * dim..(2 * r + 2) * dim].copy_from_slice(&hn[r * dim..(r + 1) * dim]);
+        turns(cfg, [r as i32 + 1; 3], &mut cs[r * cfg.rope..(r + 1) * cfg.rope]);
+    }
+    let mut y = mm(&m.eh, &x, n, pool);
+    let at = Rows { n, pos0: 0, cs: &cs };
+    visit(&m.layer, layers.len(), cfg, &mut y, &at, &mut Bank::default(), None, &mut vec![None; n], &mut Vec::new(), pool);
+    let y = norm_rows(&y, &m.norm, cfg.eps);
+    Some(mm(&g.lm_head, &y, n, pool))
+}
+
+/// How much of `ids` this conversation has read already: the common beginning, at most all but the last token.
+pub fn cached_prefix(st: &State, ids: &[u32]) -> usize {
+    st.tokens.iter().zip(&ids[..ids.len().saturating_sub(1)]).take_while(|(a, b)| a == b).count()
+}
+
+/// Fill the host's caches up to `start`: they are empty when the card has run this conversation so far.
+fn host_catch_up(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, start: usize, pool: Option<&Pool>, pics: Option<&Media>) {
+    if start == 0 {
+        st.host_clear();
+        return;
+    }
+    if (st.on_host && st.pos >= start) || st.tokens.len() < start {
+        return;
+    }
+    tracing::warn!("{ARCH_NAME}: the card stops at position {start}; the processor reads the conversation again and goes on");
+    let past = st.tokens[..start].to_vec();
+    st.host_clear();
+    host_prompt(g, layers, cfg, st, &past, 0, pool, pics);
+}
+
+/// The host reads a prompt in blocks, so that a long one does not hold all its rows at once.
+#[allow(clippy::too_many_arguments)]
+fn host_prompt(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], start: usize, pool: Option<&Pool>, pics: Option<&Media>) -> Vec<f32> {
+    let mut last = Vec::new();
+    let mut at = start;
+    for part in ids.chunks(256) {
+        let h = host_rows(g, layers, cfg, st, part, at, pool, pics);
+        last = h[h.len() - cfg.dim..].to_vec();
+        at += part.len();
+    }
+    last
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forward_token(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, token: u32, pos: usize, pool: Option<&Pool>, logits: &mut Vec<f32>, want: bool, pics: Option<&Media>) {
+    host_catch_up(g, layers, cfg, st, pos, pool, pics);
+    let h = host_rows(g, layers, cfg, st, &[token], pos, pool, pics);
+    if want {
+        head(g, cfg, &h, pool, logits);
+    }
+}
+
+/// Read `ids` at `start`; the logits after the last one. Returns how many were taken.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_prompt(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], start: usize, pool: Option<&Pool>, logits: &mut Vec<f32>, pics: Option<&Media>) -> usize {
+    if ids.len() < 2 {
+        return 0;
+    }
+    host_catch_up(g, layers, cfg, st, start, pool, pics);
+    let h = host_prompt(g, layers, cfg, st, ids, start, pool, pics);
+    head(g, cfg, &h, pool, logits);
+    ids.len()
+}

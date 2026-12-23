@@ -1880,6 +1880,7 @@ impl Pipeline {
             || arch.arch_name == crate::hy4::ARCH_NAME
             || arch.arch_name == crate::maxwell::ARCH_NAME
             || arch.arch_name == crate::nemochonk::ARCH_NAME
+            || arch.arch_name == crate::glm_loop::ARCH_NAME
             || arch.arch_name == crate::inkling::ARCH_NAME
             || arch.arch_name == crate::nemotron_lm::ARCH_NAME;
         for li in 0..(if owns_its_layers { 0 } else { arch.num_layers }) {
@@ -2248,8 +2249,8 @@ impl Pipeline {
             pipeline
                 .set_attn_geometry(arch.kv_heads_per_layer.clone(), arch.v_head_dim)
                 .map_err(|e| CmfError::Parse(format!("attention geometry: {e}")))?;
-        } else if (arch.kv_heads_per_layer.is_some() || arch.v_head_dim.is_some()) && arch.arch_name != crate::hy4::ARCH_NAME {
-            // Hy4-flash's stack reads its MLA geometry itself
+        } else if (arch.kv_heads_per_layer.is_some() || arch.v_head_dim.is_some()) && ![crate::hy4::ARCH_NAME, crate::glm_loop::ARCH_NAME].contains(&arch.arch_name.as_str()) {
+            // the stacks of Hy4-flash and GLM-5.4 read their MLA geometry themselves
             return Err(CmfError::Parse(format!(
                 "{}: kv_heads_per_layer / v_head_dim are not supported by its own layer stack",
                 arch.arch_name
@@ -2406,6 +2407,10 @@ impl Pipeline {
         if arch.arch_name == crate::nemochonk::ARCH_NAME {
             let (globals, layers, cfg, state) = crate::nemochonk::load(model, &arch)?;
             pipeline.nemochonk = Some(Box::new((globals, layers, cfg, state)));
+        }
+        if arch.arch_name == crate::glm_loop::ARCH_NAME {
+            let (globals, layers, cfg, state) = crate::glm_loop::load(model, &arch)?;
+            pipeline.glm_loop = Some(Box::new((globals, layers, cfg, state)));
         }
         if arch.arch_name == crate::inkling::ARCH_NAME {
             let (globals, layers, cfg, state) = crate::inkling::load(model, &arch)?;
