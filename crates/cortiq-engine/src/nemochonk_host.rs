@@ -63,10 +63,12 @@ pub(crate) fn host_pool() -> &'static Pool {
         } else {
             n.saturating_sub(1)
         };
+        // the number chosen for the whole program (`CMF_THREADS`, the settings page) holds here too
+        let chosen = Pool::threads_explicit().then(|| Pool::effective_threads().clamp(1, n.max(2) - 1));
         let workers = std::env::var("CMF_NC_CPU_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .map_or(auto, |k| k.clamp(1, n));
+            .map_or(chosen.unwrap_or(auto), |k| k.clamp(1, n));
         Pool::with_spin(workers.max(1), 400_000)
     })
 }
@@ -364,6 +366,24 @@ impl HostStore {
         h.state.store(if ok { HERE } else { LOST }, Ordering::Release);
     }
 
+    /// The tensors `plan` in turn, many at a time as a drive wants it, until the store is let go; calls that wait go first.
+    #[cfg(target_os = "linux")]
+    fn load_all(&self, plan: &[usize]) {
+        let next = AtomicUsize::new(0);
+        let one = || {
+            while !self.stop.load(Ordering::Relaxed) {
+                if self.waiting.load(Ordering::Relaxed) > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                let Some(&idx) = plan.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                self.load(idx);
+            }
+        };
+        let nt = std::thread::available_parallelism().map_or(8, |n| n.get()).min(24);
+        std::thread::scope(|s| (0..nt).for_each(|_| drop(s.spawn(one))));
+    }
+
     /// The tensors `idxs` a call is about to use, read ahead of the loader's order.
     #[cfg(target_os = "linux")]
     fn fetch(&self, idxs: &[usize]) {
@@ -428,6 +448,12 @@ pub(crate) fn held_tensors() -> u64 {
     g.as_ref().map_or(0, |(_, s)| s.held.iter().filter(|h| h.state.load(Ordering::Relaxed) == HERE).count() as u64)
 }
 
+/// [`hold_experts`] still reads: answers are slower than they will be.
+pub(crate) fn holding() -> bool {
+    let store = STORE.read().unwrap().as_ref().map(|(_, s)| s.clone());
+    store.is_some_and(|s| s.held.iter().any(|h| h.len > 0 && h.state.load(Ordering::Relaxed) < HERE))
+}
+
 /// Lets go of the experts [`hold_experts`] keeps for the model `uid`: its loader stops at the tensor it is at.
 pub(crate) fn release_experts(uid: u64) {
     let mut g = STORE.write().unwrap();
@@ -458,16 +484,54 @@ fn memory_room() -> u64 {
 /// The tensors `idxs` made ready for a copy to the card, as [`read_cold`]. When the page cache cannot hold the file, those it
 /// does not have come past it, into a [`HostStore`] of their own that serves until the next batch or [`release_experts`].
 pub(crate) fn stage_tensors(model: &Arc<CmfModel>, file: &std::fs::File, idxs: &[usize]) {
-    #[cfg(target_os = "linux")]
-    if model.tensors.iter().map(|t| t.nbytes).sum::<u64>() > memory_room() {
+    if past_the_cache(model) {
         release_experts(model.uid());
-        if let Some((store, _)) = HostStore::new(model, idxs.iter().copied(), u64::MAX) {
-            store.fetch(idxs);
-            *STORE.write().unwrap() = Some((model.uid(), Arc::new(store)));
-            return;
-        }
+    }
+    if let Some(store) = read_stage(model, file, idxs) {
+        *STORE.write().unwrap() = Some((model.uid(), Arc::new(store)));
+    }
+}
+
+/// The page cache cannot hold the model's file.
+fn past_the_cache(model: &CmfModel) -> bool {
+    #[cfg(target_os = "linux")]
+    return model.tensors.iter().map(|t| t.nbytes).sum::<u64>() > memory_room();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = model;
+        false
+    }
+}
+
+/// The tensors `idxs` read: into a store of their own, or None and into the page cache.
+fn read_stage(model: &Arc<CmfModel>, file: &std::fs::File, idxs: &[usize]) -> Option<HostStore> {
+    #[cfg(target_os = "linux")]
+    if past_the_cache(model)
+        && let Some((store, plan)) = HostStore::new(model, idxs.iter().copied(), u64::MAX)
+    {
+        store.load_all(&plan);
+        return Some(store);
     }
     read_cold(model, file, idxs);
+    None
+}
+
+/// [`stage_tensors`] for `batches` one after another, `copy(i)` once batch `i` is ready: the next one is read meanwhile.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn stage_in_turn(model: &Arc<CmfModel>, file: Option<&std::fs::File>, batches: &[Vec<usize>], mut copy: impl FnMut(usize)) {
+    let Some(file) = file else { return (0..batches.len()).for_each(copy) };
+    std::thread::scope(|s| {
+        // one batch waits, one is being read, one is copied
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        s.spawn(move || batches.iter().all(|idxs| tx.send(read_stage(model, file, idxs)).is_ok()));
+        for i in 0..batches.len() {
+            release_experts(model.uid());
+            if let Some(store) = rx.recv().ok().flatten() {
+                *STORE.write().unwrap() = Some((model.uid(), Arc::new(store)));
+            }
+            copy(i);
+        }
+    });
 }
 
 /// Reads the experts no card holds (`missed`: tensor numbers, the most used experts first) and then those the cards would
@@ -493,19 +557,7 @@ pub(crate) fn hold_experts(model: &Arc<CmfModel>, missed: &[usize], spare: &[usi
         *STORE.write().unwrap() = Some((model.uid(), store.clone()));
         let load = move || {
             let t0 = std::time::Instant::now();
-            let next = AtomicUsize::new(0);
-            let one = || {
-                while !store.stop.load(Ordering::Relaxed) {
-                    if store.waiting.load(Ordering::Relaxed) > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        continue;
-                    }
-                    let Some(&idx) = plan.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                    store.load(idx);
-                }
-            };
-            let nt = std::thread::available_parallelism().map_or(8, |n| n.get()).min(24);
-            std::thread::scope(|s| (0..nt).for_each(|_| drop(s.spawn(one))));
+            store.load_all(&plan);
             if !store.stop.load(Ordering::Relaxed) {
                 let lost = plan.iter().filter(|&&i| store.held[i].state.load(Ordering::Relaxed) == LOST).count();
                 tracing::info!(

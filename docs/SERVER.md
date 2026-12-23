@@ -88,6 +88,7 @@ context, less memory. **Nothing is saved until you press *Keep it***; *Put it ba
 - The answer speed is that of a talk and of JSON data, written with the server's own temperature, as people get them. A
   figure taken at temperature 0 would be higher and mean less: drafts foresee such a text more easily.
 - The first answer of a start is not counted. On a large model, or on a device used for the first time, it takes minutes.
+  Where a part of the model is still read from the disk into memory after it, the search waits for that too.
 - A variant that does not start is a result like any other: the search goes on from the settings before it.
 - A variant within 5 % of the settings of now is no reason to change them. One that answers wrongly where the settings of now
   answer rightly is never chosen.

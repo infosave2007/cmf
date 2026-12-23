@@ -19,7 +19,7 @@ use super::*;
 use crate::nemochonk::{Cfg, FfnBlock, Globals, Layer, Mixer, clamped_relu2};
 use crate::nemochonk_host::{
     ExpertBytes, cpu_exact_decode, eval_host_split, hold_experts, host_pool, load_nc_profile, nc_profile_load_path, read_cold,
-    release_experts, stage_tensors,
+    release_experts, stage_in_turn,
 };
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
@@ -53,7 +53,8 @@ fn bmax() -> usize {
     *N.get_or_init(|| {
         let by_card = match super::super::card_total() >> 30 {
             g if g >= 40 => 512,
-            _ => 256,
+            // four V100: 13 % faster over 1500 tokens than 256, 6 % over 3300; 64 and 512 are slower than both
+            _ => 128,
         };
         std::env::var("CMF_NC_ROWS")
             .ok()
@@ -623,8 +624,8 @@ fn stat_step(n: usize, t: std::time::Instant) {
         h[3] / 64.0, h[0] / 64e6, h[1] / h[0].max(1.0), h[2] / h[3].max(1.0) / 1e3 / (host_pool().n_workers() + 1) as f64
     );
     tracing::info!(
-        "nc stat, per step of {:.2} rows: {:.1} ms = wait picks {:.1} + page-in {:.1} + host experts {:.1} + push {:.2} + cache {:.2} + tail {:.1} + rest {:.1} | hit {:.1}% | off the cards {:.1} picks, {:.1} experts in {:.1} layers | promotions {:.1}",
-        per(c[1]), ns[6], ns[0], ns[1], ns[2] - ns[1], ns[3], ns[4], ns[5], ns[6] - ns[0] - ns[2] - ns[3] - ns[4] - ns[5],
+        "nc stat, per step of {:.2} rows: {:.1} ms = wait picks {:.1} + page-in {:.1} + host experts {:.1} + push {:.2} + cache {:.2} (and {:.2} beside) + tail {:.1} + rest {:.1} | hit {:.1}% | off the cards {:.1} picks, {:.1} experts in {:.1} layers | promotions {:.1}",
+        per(c[1]), ns[6], ns[0], ns[1], ns[2] - ns[1], ns[3], ns[4], KEEP_NS.swap(0, Ordering::Relaxed) as f64 / 64e6, ns[5], ns[6] - ns[0] - ns[2] - ns[3] - ns[4] - ns[5],
         100.0 * (1.0 - c[3] as f64 / c[2].max(1) as f64), per(c[3]), per(c[4]), per(c[5]), per(c[6])
     );
 }
@@ -1192,6 +1193,115 @@ impl Drop for AsyncPromoter {
     }
 }
 
+/// The upkeep of the layers' expert caches (counts, the choice of what to replace, clearing the replaced expert's jobs)
+/// on a thread of its own, while the step's thread goes on to the next layer. `CMF_NC_CACHE_THREAD=0`: in the step.
+struct CacheKeeper {
+    tx: Option<std::sync::mpsc::Sender<KeepTask>>,
+    left: Arc<std::sync::atomic::AtomicUsize>,
+    failed: Arc<Mutex<Option<String>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A layer's picks for the keeper. The pointers are good until [`KeeperIdle`] of the step that sent them is dropped.
+struct KeepTask {
+    c: *const Ctx,
+    d: *const Dev,
+    m_cpu: *const crate::nemochonk::MoeLayer,
+    cfg: *const Cfg,
+    li: usize,
+    n: usize,
+    len: usize,
+    picks: [i32; 160],
+}
+
+// SAFETY: the step's thread keeps what the pointers name alive and waits for the keeper before it changes any of it;
+// the caches are behind their own locks.
+unsafe impl Send for KeepTask {}
+
+impl CacheKeeper {
+    fn new() -> Option<Self> {
+        if std::env::var("CMF_NC_CACHE_THREAD").as_deref() == Ok("0") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<KeepTask>();
+        let left = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let failed = Arc::new(Mutex::new(None));
+        let (left_w, failed_w) = (left.clone(), failed.clone());
+        let handle = std::thread::Builder::new()
+            .name("nc-cache".into())
+            .spawn(move || {
+                while let Ok(t) = rx.recv() {
+                    let t0 = std::time::Instant::now();
+                    // SAFETY: see `KeepTask`
+                    let (c, d, m_cpu, cfg) = unsafe { (&*t.c, &*t.d, &*t.m_cpu, &*t.cfg) };
+                    let res = c.current().and_then(|()| match &d.layers[t.li].ffn {
+                        FfnD::Moe(m) => match &m.cache {
+                            Some(mtx) => update_cache_decode(c, d, t.li, m, m_cpu, cfg, &t.picks[..t.len], t.n, mtx),
+                            None => Ok(()),
+                        },
+                        _ => Ok(()),
+                    });
+                    if let Err(e) = res {
+                        failed_w.lock().unwrap().get_or_insert(e);
+                    }
+                    if stat_on() {
+                        KEEP_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    left_w.fetch_sub(1, Ordering::Release);
+                }
+            })
+            .ok()?;
+        Some(Self { tx: Some(tx), left, failed, handle: Some(handle) })
+    }
+
+    /// `false`: the keeper is gone, the step does it itself.
+    #[allow(clippy::too_many_arguments)]
+    fn send(&self, c: &Ctx, d: &Dev, li: usize, m_cpu: &crate::nemochonk::MoeLayer, cfg: &Cfg, picks: &[i32], n: usize) -> bool {
+        let (Some(tx), true) = (&self.tx, picks.len() <= 160) else { return false };
+        let mut t = KeepTask { c, d, m_cpu, cfg, li, n, len: picks.len(), picks: [0; 160] };
+        t.picks[..picks.len()].copy_from_slice(picks);
+        self.left.fetch_add(1, Ordering::Relaxed);
+        if tx.send(t).is_err() {
+            self.left.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+}
+
+impl Drop for CacheKeeper {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Waits at the end of a step for the keeper to finish the step's layers: the next step must see their caches and the
+/// cards' job tables as they are then.
+struct KeeperIdle<'a>(Option<&'a CacheKeeper>);
+
+impl Drop for KeeperIdle<'_> {
+    fn drop(&mut self) {
+        let Some(k) = self.0 else { return };
+        let mut spins = 0u32;
+        while k.left.load(Ordering::Acquire) > 0 {
+            spins += 1;
+            if spins < 2000 {
+                std::hint::spin_loop();
+            } else if k.handle.as_ref().is_none_or(|h| h.is_finished()) {
+                // it panicked: nobody counts down any more, and the steps after this one do the upkeep themselves
+                break;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+static KEEP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const MTP_LAZY_CAP: usize = 256;
 
 struct MtpD {
@@ -1219,6 +1329,7 @@ struct MtpD {
 }
 
 struct Dev {
+    keeper: Option<CacheKeeper>,
     promoter: Option<AsyncPromoter>,
     model: Arc<CmfModel>,
     file: Option<std::fs::File>,
@@ -2325,6 +2436,7 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
 
 impl Drop for Dev {
     fn drop(&mut self) {
+        self.keeper = None;
         self.promoter = None;
         release_experts(self.model.uid());
         if let Some(save_path) = nc_profile_save_path() {
@@ -3477,6 +3589,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     };
 
     let dev = Dev {
+        keeper: if promoter.is_some() { CacheKeeper::new() } else { None },
         promoter,
         model: g.model.clone(),
         file: std::fs::File::open(&g.model.path).ok(),
@@ -3585,6 +3698,9 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     {
         let t0 = std::time::Instant::now();
         let (mut warmed, mut pinned) = (0usize, 0usize);
+        // each layer's experts with their slots, those of them that stay pinned, and the tensors to read
+        type Fill = (usize, Vec<(usize, usize)>, Vec<usize>);
+        let (mut fills, mut reads): (Vec<Fill>, Vec<Vec<usize>>) = Default::default();
         for (li, ld) in dev.layers.iter().enumerate() {
             let (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) = (&ld.ffn, &layers[li].ffn) else { continue };
             let Some(cmtx) = &m.cache else { continue };
@@ -3620,12 +3736,16 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             let core: Vec<usize> = batch.iter().take(nslots * pin_percent() / 100).map(|&(_, e)| e).collect();
             let at = |e: usize| m_cpu.experts[e][0].model_idx().and_then(|i| g.model.tensors.get(i)).map_or((usize::MAX, u64::MAX), |t| (t.shard, t.off));
             batch.sort_by_key(|&(_, e)| at(e));
-            if let Some(file) = &dev.file {
-                // read ahead in whole stretches: the uploads below would fault the mapping in 4 KiB at a time
-                let idxs: Vec<usize> =
-                    batch.iter().flat_map(|&(_, e)| m_cpu.experts[e].iter().filter_map(|w| w.model_idx())).collect();
-                stage_tensors(&g.model, file, &idxs);
-            }
+            reads.push(batch.iter().flat_map(|&(_, e)| m_cpu.experts[e].iter().filter_map(|w| w.model_idx())).collect());
+            fills.push((li, batch, core));
+        }
+        // read in whole stretches: the uploads would fault the mapping in 4 KiB at a time
+        stage_in_turn(&g.model, dev.file.as_ref(), &reads, |k| {
+            let (li, batch, core) = &fills[k];
+            let li = *li;
+            let (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) = (&dev.layers[li].ffn, &layers[li].ffn) else { return };
+            let Some(cmtx) = &m.cache else { return };
+            let mut cache = cmtx.lock().unwrap();
             let batch_sz = ((1 + dev.remotes.len()) * 4).max(1);
             for chunk in batch.chunks(batch_sz) {
                 if let Err(e) = promote_batch_parallel(c, &dev, li, m, m_cpu, cfg, chunk, &mut cache) {
@@ -3644,7 +3764,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 pinned += pages.len() / 2;
                 g.model.evict_ranges(&pages);
             }
-        }
+        });
         for rm in &dev.remotes {
             let _on = super::super::CardGuard::enter(rm.c);
             let _ = rm.c.sync();
@@ -3858,8 +3978,14 @@ fn one_dev_rows(
     }
 }
 
-/// The most rows `nc_i8_wmma_*` takes: a row is two of the tensor cores' eight columns.
+/// The most rows `nc_i8_wmma_*` takes: a row is two of the tensor cores' eight columns. Up to twice as many rows go in
+/// two launches (`CMF_NC_I8_ROWS=4`: only the four, the FP32 sums past them).
 const I8_WMMA_ROWS: usize = 4;
+
+fn i8_wmma_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| if std::env::var("CMF_NC_I8_ROWS").as_deref() == Ok("4") { I8_WMMA_ROWS } else { 2 * I8_WMMA_ROWS })
+}
 
 unsafe fn run_mmaset_nc(
     c: &Ctx,
@@ -3900,7 +4026,7 @@ unsafe fn run_mmaset_nc(
     if let Some(pre) = set.pre.as_ref().filter(|p| {
         wmma_on()
             && c.is_volta()
-            && n <= I8_WMMA_ROWS
+            && n <= i8_wmma_rows()
             && set.kd == Some(1)
             && set.blr.is_none()
             && p.ents.iter().all(|e| e.1 <= 1)
@@ -3926,15 +4052,20 @@ unsafe fn run_mmaset_nc(
         // V100, two rows, us a launch (this / the FP32 sums): 7168 x 5632 62 / 116 with one tile a
         // block, 5632 x 7168 64 / 126 with two over 16 warps
         let wide = (cols >= 7168) as usize;
-        return unsafe {
-            c.launch(
-                fx.i8_wmma[wide],
-                (set.blocks[wide], 1),
-                [256, 512][wide],
-                0,
-                kargs!(set.bufs[wide].ptr, set.n, pre.p0.ptr, pre.p1.ptr, sc, os_i, n_i, cols as i32),
-            )
-        };
+        for at in (0..n).step_by(I8_WMMA_ROWS) {
+            let rows_at = ((n - at).min(I8_WMMA_ROWS) | at << 16) as i32;
+            let (x, s) = ((at * pre.width * 2) as u64, (at * (pre.width >> 5) * 4) as u64);
+            unsafe {
+                c.launch(
+                    fx.i8_wmma[wide],
+                    (set.blocks[wide], 1),
+                    [256, 512][wide],
+                    0,
+                    kargs!(set.bufs[wide].ptr, set.n, pre.p0.ptr + x, pre.p1.ptr + x, sc + s, os_i, rows_at, cols as i32),
+                )?;
+            }
+        }
+        return Ok(());
     }
     // past those rows as before: the general Volta kernels take 5 to 16 rows as one FP16 plane and change the answers
     unsafe { set.run_at(c, hfx, planes, cols, n, 0) }
@@ -4487,7 +4618,7 @@ fn eval_host_matmat(
     ) = (w.model_idx(), w.model_dtype())
         && crate::qtensor::tiledp_matmat_host(
             dt,
-            ExpertBytes::of(model).get(idx),
+            &ExpertBytes::of(model).get(idx),
             x,
             b,
             w.rows(),
@@ -5107,9 +5238,10 @@ fn promote_into_slot(
     EXPERT_MAT.with(|x| x.set(false));
 
     STAGE.with(|x| x.set((card_stage.ptr, card_stage.bytes, 0)));
-    let m1 = one_dev(card_ctx, card_hfx, &d.model, &g1, ew1.rows(), ew1.cols(), None)?;
+    let held = ExpertBytes::of(&d.model);
+    let m1 = one_dev(card_ctx, card_hfx, &d.model, &g1, ew1.rows(), ew1.cols(), Some(held.get(g1.idx)))?;
     STAGE.with(|x| x.set((card_stage.ptr, card_stage.bytes, 0)));
-    let m2 = one_dev(card_ctx, card_hfx, &d.model, &g2, ew2.rows(), ew2.cols(), None)?;
+    let m2 = one_dev(card_ctx, card_hfx, &d.model, &g2, ew2.rows(), ew2.cols(), Some(held.get(g2.idx)))?;
     let (j1, j2) = exp_jobs(&m1, &m2, cfg.exp_hidden_dim);
 
     if let Some(prev) = old_e {
@@ -5250,6 +5382,7 @@ fn promote_batch(
         ARENA_HOST.with(|x| x.set((0, 0, 0)));
         ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
         EXPERT_MAT.with(|x| x.set(false));
+        let held = ExpertBytes::of(model);
 
         for job_item in items {
             let [ew1, ew2] = &m_cpu.experts[job_item.new_e];
@@ -5257,9 +5390,9 @@ fn promote_batch(
             let (_, g2) = gw_of(ew2).ok_or("cache expert w2 unsupported")?;
             ARENA.with(|x| x.set((job_item.base_ptr, job_item.bytes, 0)));
             STAGE.with(|x| x.set((stage_ptr, stage_bytes, 0)));
-            let m1 = one_dev(card_ctx, card_hfx, model, &g1, ew1.rows(), ew1.cols(), None)?;
+            let m1 = one_dev(card_ctx, card_hfx, model, &g1, ew1.rows(), ew1.cols(), Some(held.get(g1.idx)))?;
             STAGE.with(|x| x.set((stage_ptr, stage_bytes, 0)));
-            let m2 = one_dev(card_ctx, card_hfx, model, &g2, ew2.rows(), ew2.cols(), None)?;
+            let m2 = one_dev(card_ctx, card_hfx, model, &g2, ew2.rows(), ew2.cols(), Some(held.get(g2.idx)))?;
             let (j1, j2) = exp_jobs(&m1, &m2, cfg.exp_hidden_dim);
             if let Some(prev) = job_item.old_e {
                 unsafe {
@@ -7134,15 +7267,19 @@ unsafe fn finish_moe_cpu_and_combine_decode(
         run_mmaset_nc(c, &d.hfx, &d.fx, &m.up, &acc_pl, lat_dim, n)?;
     }
     let t_cache = std::time::Instant::now();
-    if n == 1
-        && let Some(cache_mtx) = &m.cache
-        && dec_picks_len > 0
+    let picks = if n == 1 { &dec_picks[..dec_picks_len] } else { &batch_picks[..batch_picks_len] };
+    if let Some(cache_mtx) = &m.cache
+        && !picks.is_empty()
     {
-        update_cache_decode(c, d, li, m, m_cpu, cfg, &dec_picks[..dec_picks_len], 1, cache_mtx)?;
-    } else if let Some(cache_mtx) = &m.cache
-        && batch_picks_len > 0
-    {
-        update_cache_decode(c, d, li, m, m_cpu, cfg, &batch_picks[..batch_picks_len], n, cache_mtx)?;
+        // an expert without a background upload is copied to its card within the step
+        let beside = |p: &i32| m_cpu.experts.get(*p as usize).is_none_or(in_background);
+        let kept = match &d.keeper {
+            Some(k) if picks.iter().all(beside) => k.send(c, d, li, m_cpu, cfg, picks, n),
+            _ => false,
+        };
+        if !kept {
+            update_cache_decode(c, d, li, m, m_cpu, cfg, picks, n, cache_mtx)?;
+        }
     }
     stat_ns(4, t_cache);
     Ok(())
@@ -7232,6 +7369,10 @@ unsafe fn run_step(
     let cap_i = d.cap as i32;
     let nul = 0u64;
 
+    if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
+        return Err(e);
+    }
+    let _kept = KeeperIdle(d.keeper.as_ref());
     let mut tp = std::time::Instant::now();
     unsafe {
         let init_tot = (n * nr * dim) as u64;
@@ -8255,6 +8396,12 @@ unsafe fn run_step(
     Ok(())
 }
 
+/// `CMF_NC_MTP_CACHE_ONLY=0`: the draft layer computes attention and experts for the rows it drafts nothing from, too.
+fn mtp_cache_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_MTP_CACHE_ONLY").as_deref() != Ok("0"))
+}
+
 /// Run one native NemoChonk MTP step (`n <= NMAX`) at KV position `mtp_pos` with
 /// inputs `h_in_ptr[n, dim]` and `emb_ptr[n, dim]`. Updates `mtp.h_cur[0..n]` in place.
 /// All MTP experts reside permanently in VRAM across 1..N cards (zero CPU overflow).
@@ -8345,7 +8492,9 @@ unsafe fn run_mtp_step(
         let ds = &mtp.dsa;
         ds.qkv.run(c, hfx, f, &[], d.ev_tp, &x_pl, dim, n)?;
 
-        let run_sparse = ds.use_sparse && ds.indexer.is_some() && dsa_grid > cfg.ix_topk;
+        // without a draft to give, the step only leaves its row in the attention's cache: nothing reads what the layer adds
+        let cache_only = !want_logits && mtp_cache_only();
+        let run_sparse = ds.use_sparse && ds.indexer.is_some() && dsa_grid > cfg.ix_topk && !cache_only;
         let (ix_hd_i, has_ix_i, ik_ptr, ik_cache_ptr) = match &ds.indexer {
             Some(ix) => {
                 if run_sparse {
@@ -8421,6 +8570,9 @@ unsafe fn run_mtp_step(
                 has_ix_i
             ),
         )?;
+        if cache_only {
+            return Ok(());
+        }
         if let Some(ix) = &ds.indexer
             && run_sparse
         {
@@ -9357,16 +9509,6 @@ pub(in crate::gpu_cuda) fn mtp_draft(
     if d.mtp.is_none() {
         return false;
     }
-    // the V100 stand (several cards) has only been measured with one draft
-    let k = if d.has_cpu_overflow
-        && !d.remotes.is_empty()
-        && std::env::var("CMF_NC_MTP_K").is_err()
-        && std::env::var("CMF_NC_MTP_ADAPT").as_deref() != Ok("1")
-    {
-        k.min(1)
-    } else {
-        k
-    };
     let dim = cfg.dim;
     let mut emb_row = vec![0f32; dim];
     let mut tok_buf = [0u32; 2];

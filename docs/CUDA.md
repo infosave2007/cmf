@@ -1203,10 +1203,12 @@ memory:
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 prompt rows a call: 512 by default on CUDA (at most 1024), 64 on wgpu (at most 256) |
 | `CMF_NC_CTX=N` | NemoChonk's window, on the card and in the server: else `CMF_MAX_SEQ`, 16 384 by default |
 | `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk (CUDA and Vulkan) without drafts; with prompt lookup only. `CMF_NC_MTP=<path>` names the draft file |
-| `CMF_NC_MTP_K=N` | drafts a round from NemoChonk's MTP head, 1 to 7. By default the head goes on while its own chances are worth what a draft and a row of the check cost on this machine, both measured as it answers; 1 on several cards with some experts on the host |
+| `CMF_NC_MTP_K=N` | drafts a round from NemoChonk's MTP head, 1 to 7. By default the head goes on while its own chances are worth what a draft and a row of the check cost on this machine, both measured as it answers |
 | `CMF_NC_MTP_MAX_K=N` | the most drafts a round when their number goes by the chances (default 5) |
+| `CMF_NC_MTP_CACHE_ONLY=0` | CUDA: NemoChonk's draft layer runs its experts for the rows it drafts nothing from, too (a prompt, the drafts that stood); by default it only fills its attention cache there |
+| `CMF_NC_ROWS=N` | CUDA: rows of a prompt NemoChonk reads at a time, up to 2048: 512 on cards of 40 GB and more, else 128. Larger blocks take room from the experts on the cards |
 | `CMF_NC_CPU_EXACT=0\|1` | exact AVX2+FMA float CPU decode for NemoChonk `q4tp` misses (default: on on x86_64 with AVX2+FMA) |
-| `CMF_NC_CPU_THREADS=N` | host threads for NemoChonk's experts that are not on a card, beside the calling one: by default half the machine's threads less one from 40 threads on, else at most 10 |
+| `CMF_NC_CPU_THREADS=N` | host threads for NemoChonk's experts that are not on a card, beside the calling one: by default the number set for the whole program (`CMF_THREADS`, *Processor threads* on the settings page), without one half the machine's threads less one from 40 threads on, else at most 10 |
 | `CMF_NC_HOST_GB=N` | GB of memory for the NemoChonk experts that are on no card (CUDA and Vulkan, Linux): with a routing profile they are read once, in the background, and the disk rests after that. By default all of them, when the file is larger than the page cache could hold and a fifth of the memory stays free; `0` turns it off |
 | `CMF_NC_WGPU_HOST=0` | Vulkan: NemoChonk's experts that are not on the card are read into it, as up to 0.9.60; by default the host computes them |
 | `CMF_NC_PROMO_Q=N`, `CMF_NC_PROMO_PREFILL_Q=N` | how many experts a step and a prompt block may move into NemoChonk's full cache: on CUDA waiting for a card at a time (8 and 48), on Vulkan in each layer (4 and 16) |

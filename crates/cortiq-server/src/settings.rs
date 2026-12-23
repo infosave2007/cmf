@@ -462,6 +462,14 @@ pub(crate) fn estimate_vram_model(model: &cortiq_core::CmfModel) -> VramModel {
     }
 }
 
+/// The processor's threads at work for the model: beside a card, those that compute what the card does not hold.
+pub(crate) fn workers(model: &cortiq_core::CmfModel) -> usize {
+    if model.arch().arch_name == cortiq_engine::nemochonk::ARCH_NAME && cortiq_engine::gpu::active_device_label().is_some() {
+        return cortiq_engine::nemochonk::host_threads();
+    }
+    cortiq_engine::pool::Pool::effective_threads()
+}
+
 async fn describe(st: &AppState, refused: Option<&str>) -> serde_json::Value {
     let model = st.runtime.model();
     let file = cortiq_engine::SamplerConfig::from_provenance(model.header.provenance.as_ref());
@@ -475,7 +483,7 @@ async fn describe(st: &AppState, refused: Option<&str>) -> serde_json::Value {
         },
         "now": {
             "context": st.info.context_window, "model_context": st.info.model_context,
-            "slots": st.slots.n_slots(), "threads": cortiq_engine::pool::Pool::effective_threads(),
+            "slots": st.slots.n_slots(), "threads": workers(st.runtime.model()),
         },
         "vram_model": estimate_vram_model(model),
     });

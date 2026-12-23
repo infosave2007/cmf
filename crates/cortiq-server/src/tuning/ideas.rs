@@ -60,6 +60,10 @@ pub fn kind(f: &Facts, l: &Limits, start: &Engine, e: &Engine) -> Engine {
             p.memory_mb = None;
         }
     }
+    // One answer holds the card at a time, however many may wait for it.
+    if f.size.single_gpu_slot && p.device.as_deref() != Some("0") {
+        p.slots = None;
+    }
     p
 }
 
@@ -180,7 +184,11 @@ pub fn own(f: &Facts, l: &Limits, goal: Goal, start: &Engine, best: &Engine) -> 
         if has("cuda") && !on("cuda") && !c.cards.is_empty() {
             add("device", &|e| to(e, "cuda"));
         }
-        if has("wgpu") && !on("wgpu") && card {
+        // Vulkan works with one card: what several hardly hold is far slower there.
+        let several = p.cards.as_ref().map_or(f.active.len(), |s| s.split(',').count()) > 1;
+        let on_one = c.cards.iter().max_by_key(|x| x.memory_total_mb).map(|x| Engine { cards: Some(x.index.to_string()), ..p.clone() });
+        let crowded = several && on_one.is_some_and(|e| spills(f, &e));
+        if has("wgpu") && !on("wgpu") && card && !crowded {
             add("device", &|e| to(e, "wgpu"));
         }
         // The processor wins only with a small model, or when a card holds little of a large one.
@@ -222,6 +230,10 @@ pub fn own(f: &Facts, l: &Limits, goal: Goal, start: &Engine, best: &Engine) -> 
         add("attention", &|e| e.attention = Some("all".into()));
     }
     if may("draft_depth") && !c.draft_depth.is_empty() && p.drafts.as_deref() == Some("mtp") {
+        // The helper's own confidence decides, where a number was fixed.
+        if p.draft_depth.is_some() {
+            add("depth", &|e| (e.drafts, e.draft_depth) = (Some("mtp".into()), None));
+        }
         for n in [3, 5, 2] {
             if c.draft_depth.contains(&n) && p.draft_depth != Some(n) {
                 add("depth", &|e| (e.drafts, e.draft_depth) = (Some("mtp".into()), Some(n)));
@@ -528,7 +540,7 @@ pub fn prompt(job: &Job) -> String {
     if may("draft_depth") && !c.draft_depth.is_empty() {
         line(&mut s, format!("\"draft_depth\": with drafts \"mtp\", words guessed at a time, one of {:?}; \"auto\" goes by the helper's confidence.", c.draft_depth));
     }
-    if may("slots") {
+    if may("slots") && !f.size.single_gpu_slot {
         line(&mut s, format!("\"slots\": answers at once, from {}. Each takes its own memory{}.", l.people, auto(first.slots.is_some(), f.slots)));
     }
     if may("threads") && host {
