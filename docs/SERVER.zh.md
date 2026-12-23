@@ -54,7 +54,7 @@ HARNESS / ZCODE SETTINGS:
 |---|---|---|---|
 | 图片 | 文字描述；部分模型还接受参考图片 | PNG，一次一到四张 | Z-Image、Qwen-Image、Lumina-Image、Ideogram 以及 `cortiq imagine` 支持的其他模型 |
 | 3D 模型 | 单个物体的图片 | 可在页面中旋转的模型，可下载 PLY | FLiTo |
-| 语音 | 文字；部分模型还需要要模仿的声音录音 | WAV | Qwen3-TTS、OmniVoice、VoXtream3、Phonon、LFM3-Audio |
+| 语音 | 文字；部分模型还需要要模仿的声音录音 | WAV | Qwen3-TTS、OmniVoice、VoXtream3（需安装 espeak-ng）、Phonon、LFM3-Audio |
 | 音乐 | 风格和情绪，可加歌词 | WAV | MiniMax-Music |
 | 视频 | 文字描述，部分模型可加起始图片或录音 | `PATH` 中有 `ffmpeg` 时为 MP4，否则为 AVI；页面都能播放 | LTX-2.5、MiniMax-H3、Kandinsky |
 | 放大 | 小图或模糊的图片 | 更大的 PNG，可对比前后 | Kandinsky-ImageSR |

@@ -545,6 +545,9 @@ const studio = (() => {
     c.live = false;
     const redo = job.order && of(job.kind).some((x) => x.file === job.maker) && el("button", { type: "button", class: "copy", onclick: () => repeat(job) }, t("make.again"));
     if (job.state === "failed") {
+      const need = /espeak-ng not found[^`]*`([^`]+)`/.exec(job.error || "");
+      if (need) return [el("p", { class: "err" }, t("make.espeak")),
+        el("div", { class: "foot" }, el("code", {}, need[1]), copyButton(need[1], "espeak-ng"), redo || "")];
       const full = /memory|out of|alloc/i.test(job.error || "");
       return [el("p", { class: "err" }, t("make.failed", { e: job.error || "" })), full && el("p", { class: "muted" }, t(alone() ? "make.memoryAlone" : "make.memory")), el("div", { class: "foot" }, redo || "")].filter(Boolean);
     }

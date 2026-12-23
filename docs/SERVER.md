@@ -56,7 +56,7 @@ modes there are files for are shown; *+* lists files to begin with and the comma
 |---|---|---|---|
 | Picture | words; some models also take pictures to go by | PNG, one to four at once | Z-Image, Qwen-Image, Lumina-Image, Ideogram and others that `cortiq imagine` runs |
 | 3D model | a picture of one object | an object to turn in the page, PLY to download | FLiTo |
-| Speech | a text; for some models a recording of the voice to speak with | WAV | Qwen3-TTS, OmniVoice, VoXtream3, Phonon, LFM3-Audio |
+| Speech | a text; for some models a recording of the voice to speak with | WAV | Qwen3-TTS, OmniVoice, VoXtream3 (with espeak-ng installed), Phonon, LFM3-Audio |
 | Music | style and mood, lyrics if there are any | WAV | MiniMax-Music |
 | Video | words, for some models a picture to begin with or a recording | MP4 with `ffmpeg` in `PATH`, AVI without; the page plays both | LTX-2.5, MiniMax-H3, Kandinsky |
 | Upscale | a small or blurred picture | a larger PNG, before and after side by side | Kandinsky-ImageSR |

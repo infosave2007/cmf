@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cortiq ltx-video --out clip.avi` writes the picture and the sound into one file; `--image` takes PNG, JPEG and WebP of any
   shape, binary PPM only before.
 
+### Fixed
+- Reading speed of a model with a router: what the router's probe read of a prompt was counted as cached, so the model test and
+  the monitor showed Embryo-340M reading at a few tokens a second (now 1,441 tok/s on a MacBook Air M4, 1,297 tokens).
+- VoXtream3 without espeak-ng says so in one line with the command that installs it, in the chat too.
+
 ## [0.9.63] — 2026-12-23
 
 ### Added

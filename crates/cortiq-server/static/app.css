@@ -209,6 +209,7 @@ details.think div { padding: 0 12px 10px; white-space: pre-wrap; overflow-wrap: 
 .offers { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .pictures img, .result { cursor: zoom-in; }
 .msg audio { display: block; width: min(420px, 100%); height: 40px; margin: 4px 0; }
+.msg.user audio { width: 320px; max-width: 100%; }
 
 .modes { display: flex; flex-wrap: wrap; gap: 5px; padding: 2px; }
 .mode { font: inherit; font-size: 13px; display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--ink-2); cursor: pointer; white-space: nowrap; flex: none; }
@@ -221,6 +222,9 @@ details.think div { padding: 0 12px 10px; white-space: pre-wrap; overflow-wrap: 
 .opt select, .opt input { padding: 4px 8px; font-size: 13.5px; max-width: 230px; }
 .opt input[type="number"] { width: 92px; }
 .opt.wide { flex: 1 1 260px; }
+/* Words of a song take a line of their own. */
+.opts:has(textarea) { width: 100%; }
+.opt.wide:has(textarea) { order: 1; flex-basis: 100%; }
 .opt.wide input, .opt.wide textarea { flex: 1; max-width: none; width: 100%; padding: 4px 8px; font-size: 13.5px; }
 .more[open] { flex: 1 0 100%; }
 .more summary { cursor: pointer; color: var(--accent); font-size: 13.5px; width: fit-content; }

@@ -656,7 +656,8 @@
   "tune.beside": "This one works in the chat already, beside the running model. Loading it instead leaves the page without a chat model.",
   "make.choose": "Click a picture to go on with it",
   "make.memoryAlone": "Most likely the memory is short. Take a smaller size or close other programs that use the card.",
-  "make.clear": "Clear"
+  "make.clear": "Clear",
+  "make.espeak": "This model reads words with the program espeak-ng, and it is not on the server's computer. Install it with this command, then press Once more."
  },
  "ru": {
   "nav.label": "Разделы",
@@ -1315,7 +1316,8 @@
   "tune.beside": "Эта модель уже работает в чате рядом с запущенной. Если загрузить её вместо, чат-модели на странице не будет.",
   "make.choose": "Нажмите на картинку, чтобы продолжить с ней",
   "make.memoryAlone": "Скорее всего, не хватило памяти. Возьмите размер поменьше или закройте другие программы, занимающие видеокарту.",
-  "make.clear": "Очистить"
+  "make.clear": "Очистить",
+  "make.espeak": "Эта модель разбирает слова программой espeak-ng, а на компьютере сервера её нет. Установите её этой командой и нажмите «Ещё раз»."
  },
  "zh": {
   "nav.label": "栏目",
@@ -1974,6 +1976,7 @@
   "tune.beside": "它已经可以在聊天中与当前模型一起使用。若改为加载它，页面将没有聊天模型。",
   "make.choose": "点击图片可继续处理",
   "make.memoryAlone": "很可能内存不足。请选择更小的尺寸，或关闭占用显卡的其他程序。",
-  "make.clear": "清空"
+  "make.clear": "清空",
+  "make.espeak": "此模型需要 espeak-ng 程序来分析读音，但服务器电脑上没有。请用此命令安装，然后点击“再来一次”。"
  }
 }

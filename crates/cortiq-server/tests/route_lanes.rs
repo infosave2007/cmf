@@ -145,6 +145,9 @@ async fn chat_endpoint_routes_per_request_and_reports_the_decision() {
         assert!(v["x_cortiq_route"][k].is_number(), "{k}: {v}");
     }
     assert!(router.loaded_lanes().is_empty());
+    // What the router's probe read of this prompt was read for it, not cached.
+    let (cached, read) = (v["timings"]["cache_n"].as_u64(), v["timings"]["prompt_n"].as_u64());
+    assert_eq!((cached, read), (Some(0), v["usage"]["prompt_tokens"].as_u64()), "{v}");
     let held = {
         let slot = state.slots.acquire().await;
         assert_eq!(slot.pipe.active_skill(), None);
