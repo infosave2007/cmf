@@ -1,0 +1,119 @@
+//! A GLM-5.4 (`glm_loop`) file on the card against the same file on the host: real weights, a text of its own.
+//!
+//!     CMF_GLM_FILE=glm.cmf CMF_GPU=cuda|wgpu cargo test --release -p cortiq-engine --features cuda|gpu --test glm_loop_real -- --nocapture
+//!
+//! `CMF_GLM_TOKENS=N`: tokens of the text (96). `CMF_GLM_TEXT=path`: another text.
+
+#![cfg(any(feature = "cuda", feature = "gpu"))]
+
+use cortiq_core::CmfModel;
+use cortiq_engine::glm_loop::{self, State};
+use cortiq_engine::gpu;
+use cortiq_engine::pool::Pool;
+use cortiq_engine::tokenizer::Tokenizer;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn best(r: &[f32]) -> usize {
+    r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
+}
+
+/// What the text's next token costs on average, in nats.
+fn nll(rows: &[f32], vocab: usize, next: &[u32]) -> f64 {
+    let of = |(r, &t): (&[f32], &u32)| {
+        let top = r.iter().copied().fold(f32::MIN, f32::max);
+        r.iter().map(|&x| f64::from(x - top).exp()).sum::<f64>().ln() - f64::from(r[t as usize] - top)
+    };
+    rows.chunks_exact(vocab).zip(next).map(of).sum::<f64>() / next.len().max(1) as f64
+}
+
+/// The median and the worst relative error of the rows, and how many best tokens are the same. False: too far off.
+fn check(label: &str, got: &[f32], want: &[f32], vocab: usize, next: &[u32], secs: f64) -> bool {
+    assert_eq!(got.len(), want.len());
+    let (mut errs, mut same) = (Vec::new(), 0);
+    for (g, w) in got.chunks_exact(vocab).zip(want.chunks_exact(vocab)) {
+        let far: f64 = g.iter().zip(w).map(|(a, b)| f64::from(a - b).powi(2)).sum();
+        errs.push((far / w.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()).sqrt());
+        same += usize::from(best(g) == best(w));
+    }
+    let n = errs.len();
+    let mut s = errs.clone();
+    s.sort_by(f64::total_cmp);
+    let (a, b) = (nll(got, vocab, next), nll(want, vocab, next));
+    println!("glm_loop_real [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}, nll {a:.4} (host {b:.4}), {secs:.2} s", s[n / 2], s[n - 1]);
+    if !(s[n - 1] < 0.1) {
+        println!("  by row: {}", errs.iter().map(|e| format!("{e:.0e}")).collect::<Vec<_>>().join(" "));
+    }
+    s[n / 2] < 0.05 && same * 10 >= n * 8
+}
+
+#[test]
+fn a_file_on_the_card_answers_as_on_the_host() {
+    let Ok(path) = std::env::var("CMF_GLM_FILE") else {
+        eprintln!("skipped: CMF_GLM_FILE=<a GLM-5.4 .cmf> runs it");
+        return;
+    };
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).try_init();
+    let env = |k: &str| std::env::var(k).ok();
+    let text = env("CMF_GLM_TEXT").map_or_else(|| include_str!("../src/glm_loop.rs").to_string(), |p| std::fs::read_to_string(p).unwrap());
+    let count = env("CMF_GLM_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(96usize).max(32);
+    let model = Arc::new(CmfModel::open(&path).unwrap());
+    let ids = Tokenizer::from_bytes(model.vocab.as_ref().unwrap()).unwrap().encode(&text);
+    let ids: Vec<u32> = ids.into_iter().take(count).collect();
+    let n = ids.len();
+    let arch = model.header.arch.clone();
+    let (g, layers, cfg, _) = glm_loop::load(&model, &arch).unwrap();
+    let pool = Pool::new(std::thread::available_parallelism().map_or(8, |n| n.get()));
+    let t = Instant::now();
+    let (want, draft) = {
+        let _off = gpu::pause_gpu();
+        let mut st = State::new(&cfg, layers.len());
+        let want = glm_loop::all_logits(&g, &layers, &cfg, &mut st, &ids, Some(&pool), None);
+        (want, glm_loop::draft_logits(&g, &layers, &cfg, &ids, Some(&pool), true))
+    };
+    println!("the host: {n} tokens in {:.1} s", t.elapsed().as_secs_f64());
+    let v = want.len() / n;
+    let mut id = 1u64 << 41;
+    let mut good = true;
+    let run = |id: u64, a: usize, b: usize, rows: usize| -> Vec<f32> {
+        let mut lg = Vec::new();
+        assert!(gpu::glm_loop_forward(&g, &layers, &cfg, id, &ids[a..b], a, rows, &mut lg, None), "the card did not take {a}..{b}");
+        lg
+    };
+    // the first pass builds the stack
+    let t = Instant::now();
+    run(id, 0, 1, 1);
+    println!("the card's stack: {:.1} s", t.elapsed().as_secs_f64());
+    let mut next = ids[1..].to_vec();
+    next.push(0);
+    for (label, step) in [("a token at a time", 1), ("eight at a time", 8)] {
+        id += 1;
+        let m = (n / 2).min(64) / step * step;
+        let t = Instant::now();
+        let got: Vec<f32> = (0..m).step_by(step).flat_map(|p| run(id, p, p + step, step)).collect();
+        good &= check(label, &got, &want[..m * v], v, &next[..m], t.elapsed().as_secs_f64());
+    }
+    id += 1;
+    let p = n - 9;
+    let t = Instant::now();
+    let got = run(id, 0, p, 8);
+    good &= check("a prompt", &got, &want[(p - 8) * v..p * v], v, &next[p - 8..p], t.elapsed().as_secs_f64());
+    let t = Instant::now();
+    let got: Vec<f32> = (p..n).flat_map(|p| run(id, p, p + 1, 1)).collect();
+    good &= check("tokens after it", &got, &want[p * v..], v, &next[p..], t.elapsed().as_secs_f64());
+    if let Some(draft) = draft {
+        // the draft layer after the stack has read up to `p`
+        id += 1;
+        run(id, 0, p, 1);
+        let mut same = 0;
+        for q in p..n - 1 {
+            let d = gpu::glm_loop_draft(&g, &layers, &cfg, id, ids[q], q, 1, None, |_| true);
+            assert_eq!(d.len(), 1, "the draft layer said nothing at {q}");
+            same += usize::from(d[0].0 as usize == best(&draft[(q - 1) * v..q * v]));
+            run(id, q, q + 1, 1);
+        }
+        println!("glm_loop_real [drafts]: {same} of {} are the host's", n - 1 - p);
+        good &= same + 2 >= n - 1 - p;
+    }
+    assert!(good, "the card is too far from the host");
+}
