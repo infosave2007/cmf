@@ -9417,6 +9417,27 @@ pub fn ksr_prepare(a: &KsrPrepareArgs) -> Option<Box<dyn KsrStepper>> {
     }
 }
 
+/// FLiTo's stages as a device program on this backend, or `None` (the host
+/// runs them).
+pub fn flito_prepare(model: &Arc<CmfModel>) -> Option<Box<dyn crate::flito::FlitoDevice>> {
+    if !enabled_here() {
+        return None;
+    }
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::flito_prepare(model).map(|d| Box::new(d) as Box<dyn crate::flito::FlitoDevice>),
+        #[cfg(feature = "gpu")]
+        Backend::Wgpu => crate::gpu_wgpu::h3::flito_prepare(model),
+        #[cfg(target_os = "macos")]
+        Backend::Metal => crate::gpu_metal::flito::flito_prepare(model),
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = model;
+            None
+        }
+    }
+}
+
 /// Frees what an upscale kept on the device (the autoencoder's chains).
 pub fn ksr_release() {
     zimage_release();

@@ -6,6 +6,7 @@ mod awnp;
 mod choice;
 mod convert;
 mod decision;
+mod flitopack;
 mod dflash_check;
 mod dflash_route;
 mod dialog;
@@ -4173,6 +4174,14 @@ enum Commands {
         #[arg(long)]
         check: Option<String>,
     },
+    /// Pack Apple's FLiTo image-to-3D release (generator + LiTo tokenizer),
+    /// Meta's DINOv2 ViT-L/14 with registers and TRELLIS's sparse-structure
+    /// decoder into one .cmf
+    SculptPack(flitopack::SculptPackCli),
+    /// Turn a picture of an object into 3D Gaussians (a .ply) with an
+    /// image-to-3D .cmf (FLiTo). The picture's transparency marks the
+    /// object: pass a PNG or WebP with the background cut out
+    Sculpt(flitopack::SculptCli),
     /// Pack a diffusers Kandinsky S2V directory into one .cmf
     S2vPack {
         /// Diffusers root directory
@@ -7455,6 +7464,8 @@ async fn cortiq_main() -> anyhow::Result<()> {
             Some(dir) => ksrpack::check(&model, &dir),
             None => ksrpack::upscale(ksrpack::UpscaleArgs { model, input, output, scale, creativity, overlap, timings }),
         },
+        Commands::SculptPack(args) => flitopack::run_pack(args),
+        Commands::Sculpt(args) => flitopack::run_sculpt(args),
         Commands::S2vPack {
             root,
             quant,

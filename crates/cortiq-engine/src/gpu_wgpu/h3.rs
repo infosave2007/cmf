@@ -71,7 +71,7 @@ mod vsa;
 #[path = "ltx.rs"]
 mod ltx;
 #[cfg_attr(target_os = "macos", allow(unused_imports))]
-pub(crate) use ltx::{ltx_available, ltx_chain, ltx_vae_chain, moss_chain, qwen_chain, sam3_trunk};
+pub(crate) use ltx::{flito_prepare, ltx_available, ltx_chain, ltx_vae_chain, moss_chain, qwen_chain, sam3_trunk};
 use cortiq_core::{CmfModel, TensorDtype};
 use std::sync::{Arc, Mutex};
 

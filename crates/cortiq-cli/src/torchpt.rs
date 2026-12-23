@@ -41,29 +41,113 @@ pub struct Tensor {
     pub stride: Vec<usize>,
 }
 
+/// The bytes of the whole archive: read into memory or mapped.
+enum Backing {
+    Owned(Vec<u8>),
+    Mapped(memmap2::Mmap),
+}
+
+impl Backing {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Backing::Owned(v) => v,
+            Backing::Mapped(m) => m,
+        }
+    }
+}
+
 /// One checkpoint: its pickle root and the raw storages.
 pub struct Checkpoint {
     pub root: Val,
-    storages: HashMap<String, Vec<u8>>,
+    data: Backing,
+    storages: HashMap<String, std::ops::Range<usize>>,
 }
 
 impl Checkpoint {
     pub fn open(path: &std::path::Path) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
-        let entries = zip_entries(&bytes).with_context(|| format!("{}: not a torch zip checkpoint", path.display()))?;
+        Self::from_backing(path, Backing::Owned(bytes))
+    }
+
+    /// As `open`, the archive mapped instead of read: a multi-gigabyte
+    /// checkpoint costs no copy, and the storages are slices of the map.
+    pub fn open_mapped(path: &std::path::Path) -> anyhow::Result<Self> {
+        let f = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+        // SAFETY: a read-only map of a file this process does not change.
+        let m = unsafe { memmap2::Mmap::map(&f) }.with_context(|| path.display().to_string())?;
+        Self::from_backing(path, Backing::Mapped(m))
+    }
+
+    fn from_backing(path: &std::path::Path, data: Backing) -> anyhow::Result<Self> {
+        let bytes = data.bytes();
+        let entries = zip_entries(bytes).with_context(|| format!("{}: not a torch zip checkpoint", path.display()))?;
         let pkl = entries
             .iter()
             .find(|(n, _)| n.ends_with("/data.pkl") || n == "data.pkl")
             .ok_or_else(|| anyhow!("{}: no data.pkl", path.display()))?;
         let prefix = pkl.0.strip_suffix("data.pkl").unwrap_or("").to_string();
-        let root = unpickle(&pkl.1)?;
+        let root = unpickle(&bytes[pkl.1.clone()])?;
         let mut storages = HashMap::new();
-        for (name, data) in entries {
+        for (name, range) in entries {
             if let Some(key) = name.strip_prefix(&format!("{prefix}data/")) {
-                storages.insert(key.to_string(), data);
+                storages.insert(key.to_string(), range);
             }
         }
-        Ok(Self { root, storages })
+        Ok(Self { root, data, storages })
+    }
+
+    fn storage(&self, key: &str) -> anyhow::Result<&[u8]> {
+        let r = self.storages.get(key).ok_or_else(|| anyhow!("missing storage {key}"))?;
+        Ok(&self.data.bytes()[r.clone()])
+    }
+
+    /// The bytes of one element of a storage class.
+    pub fn elem_size(class: &str) -> anyhow::Result<usize> {
+        Ok(match class {
+            "FloatStorage" => 4,
+            "HalfStorage" | "BFloat16Storage" => 2,
+            "DoubleStorage" | "LongStorage" => 8,
+            "IntStorage" => 4,
+            "ByteStorage" | "CharStorage" | "BoolStorage" => 1,
+            c => bail!("storage class {c} not understood"),
+        })
+    }
+
+    /// A tensor's elements as row-major little-endian bytes: borrowed when
+    /// the view is already contiguous, gathered otherwise.
+    pub fn bytes(&self, t: &Tensor) -> anyhow::Result<std::borrow::Cow<'_, [u8]>> {
+        let es = Self::elem_size(&t.class)?;
+        let raw = self.storage(&t.key)?;
+        let numel: usize = t.shape.iter().product();
+        let nd = t.shape.len();
+        let mut contiguous = true;
+        let mut want = 1usize;
+        for d in (0..nd).rev() {
+            if t.shape[d] != 1 && t.stride[d] != want {
+                contiguous = false;
+            }
+            want *= t.shape[d];
+        }
+        if contiguous {
+            let lo = t.offset * es;
+            return Ok(std::borrow::Cow::Borrowed(
+                raw.get(lo..lo + numel * es).ok_or_else(|| anyhow!("storage {} too short", t.key))?,
+            ));
+        }
+        let mut out = Vec::with_capacity(numel * es);
+        let mut idx = vec![0usize; nd];
+        for _ in 0..numel {
+            let off = t.offset + idx.iter().zip(&t.stride).map(|(i, s)| i * s).sum::<usize>();
+            out.extend_from_slice(raw.get(off * es..off * es + es).ok_or_else(|| anyhow!("storage {} too short", t.key))?);
+            for d in (0..nd).rev() {
+                idx[d] += 1;
+                if idx[d] < t.shape[d] {
+                    break;
+                }
+                idx[d] = 0;
+            }
+        }
+        Ok(std::borrow::Cow::Owned(out))
     }
 
     /// The `(name, tensor)` pairs of a dict value (an OrderedDict state dict).
@@ -90,7 +174,7 @@ impl Checkpoint {
     /// A float tensor as row-major f32 values, strides applied.
     pub fn f32(&self, t: &Tensor) -> anyhow::Result<Vec<f32>> {
         ensure!(t.class == "FloatStorage", "tensor of {} is not f32", t.class);
-        let raw = self.storages.get(&t.key).ok_or_else(|| anyhow!("missing storage {}", t.key))?;
+        let raw = self.storage(&t.key)?;
         let numel: usize = t.shape.iter().product();
         let mut out = Vec::with_capacity(numel);
         let nd = t.shape.len();
@@ -112,7 +196,7 @@ impl Checkpoint {
 }
 
 /// The stored (uncompressed) entries of a zip archive, by the central directory.
-fn zip_entries(b: &[u8]) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+fn zip_entries(b: &[u8]) -> anyhow::Result<Vec<(String, std::ops::Range<usize>)>> {
     let u16le = |o: usize| -> anyhow::Result<usize> {
         Ok(u16::from_le_bytes(b.get(o..o + 2).ok_or_else(|| anyhow!("truncated zip"))?.try_into().unwrap()) as usize)
     };
@@ -172,11 +256,33 @@ fn zip_entries(b: &[u8]) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
         ensure!(method == 0, "{name}: compressed zip entry (method {method})");
         ensure!(b.get(local..local + 4) == Some(&[0x50, 0x4b, 3, 4][..]), "{name}: bad local header");
         let data = local + 30 + u16le(local + 26)? + u16le(local + 28)?;
-        let bytes = b.get(data..data + csize).ok_or_else(|| anyhow!("{name}: truncated"))?;
-        out.push((name, bytes.to_vec()));
+        ensure!(data + csize <= b.len(), "{name}: truncated");
+        out.push((name, data..data + csize));
         p += 46 + nlen + elen + clen;
     }
     Ok(out)
+}
+
+/// `_rebuild_tensor_v2(storage, offset, size, stride, ...)` as a tensor view.
+fn rebuild_tensor(a: &[Val]) -> anyhow::Result<Val> {
+    let (class, key) = match a.first() {
+        Some(Val::Storage { class, key, .. }) => (class.clone(), key.clone()),
+        _ => bail!("tensor rebuild without a storage"),
+    };
+    let int = |v: &Val| match v {
+        Val::Int(n) => Ok(*n as usize),
+        _ => Err(anyhow!("tensor rebuild: non-int")),
+    };
+    let ints = |v: Option<&Val>| -> anyhow::Result<Vec<usize>> {
+        match v {
+            Some(Val::Tuple(t)) => t.iter().map(int).collect(),
+            _ => bail!("tensor rebuild: no size/stride tuple"),
+        }
+    };
+    let offset = int(a.get(1).ok_or_else(|| anyhow!("no offset"))?)?;
+    let shape = ints(a.get(2))?;
+    let stride = ints(a.get(3))?;
+    Ok(Val::Tensor(Tensor { class, key, offset, shape, stride }))
 }
 
 /// Run the pickle machine over `b` (protocols 2–4, checkpoint subset).
@@ -381,25 +487,18 @@ fn unpickle(b: &[u8]) -> anyhow::Result<Val> {
                 match g.as_str() {
                     "collections.OrderedDict" => stack.push(Val::Dict(Vec::new())),
                     "torch._utils._rebuild_tensor_v2" | "torch._utils._rebuild_tensor" => {
-                        let (class, key) = match a.first() {
-                            Some(Val::Storage { class, key, .. }) => (class.clone(), key.clone()),
-                            _ => bail!("tensor rebuild without a storage"),
-                        };
-                        let int = |v: &Val| match v {
-                            Val::Int(n) => Ok(*n as usize),
-                            _ => Err(anyhow!("tensor rebuild: non-int")),
-                        };
-                        let ints = |v: Option<&Val>| -> anyhow::Result<Vec<usize>> {
-                            match v {
-                                Some(Val::Tuple(t)) => t.iter().map(int).collect(),
-                                _ => bail!("tensor rebuild: no size/stride tuple"),
-                            }
-                        };
-                        let offset = int(a.get(1).ok_or_else(|| anyhow!("no offset"))?)?;
-                        let shape = ints(a.get(2))?;
-                        let stride = ints(a.get(3))?;
-                        stack.push(Val::Tensor(Tensor { class, key, offset, shape, stride }));
+                        stack.push(rebuild_tensor(&a)?);
                     }
+                    // torch.save of an nn.Parameter (torch.hub weights): the
+                    // tensor's own rebuild call, whose arguments are the third item.
+                    "torch._tensor._rebuild_from_type_v2" => match (a.first(), a.get(2)) {
+                        (Some(Val::Global(f)), Some(Val::Tuple(inner)))
+                            if f == "torch._utils._rebuild_tensor_v2" || f == "torch._utils._rebuild_tensor" =>
+                        {
+                            stack.push(rebuild_tensor(inner)?);
+                        }
+                        _ => bail!("pickle calls {g} on something other than a tensor"),
+                    },
                     _ => bail!("pickle calls {g}: not a plain checkpoint"),
                 }
             }

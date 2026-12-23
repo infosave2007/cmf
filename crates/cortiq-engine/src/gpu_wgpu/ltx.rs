@@ -28,6 +28,9 @@ use crate::gpu::{LtxAttn, LtxChain, LtxLin, LtxSide};
 #[path = "sam3.rs"]
 mod sam3;
 pub(crate) use sam3::sam3_trunk;
+#[path = "flito.rs"]
+mod flito;
+pub(crate) use flito::flito_prepare;
 
 /// q4tp tensors of a block, in the order `spans` lists them: per stream the
 /// four projections of self-attention, of prompt attention and the two of

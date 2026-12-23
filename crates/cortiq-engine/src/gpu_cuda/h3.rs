@@ -53,6 +53,10 @@ pub use s2v::s2v_prepare;
 #[path = "ksr.rs"]
 mod ksr;
 pub use ksr::ksr_prepare;
+
+#[path = "flito.rs"]
+mod flito;
+pub use flito::flito_prepare;
 #[path = "s2v_vae.rs"]
 mod s2v_vae;
 pub use s2v_vae::{s2v_vae_decode, s2v_vae_encode, s2v_vae_release};
@@ -195,6 +199,8 @@ pub(super) struct H3State {
     s2v_funcs: Option<s2v::S2Funcs>,
     /// The kernels of the Kandinsky ImageSR chain (`ksr.rs`), once compiled.
     ksr_funcs: Option<ksr::KsFuncs>,
+    /// The kernels of the FLiTo image-to-3D program (`flito.rs`), once compiled.
+    fl_funcs: Option<flito::FlFuncs>,
     /// The kernels of the HunyuanVideo VAE decoder (`s2v_vae.rs`) and its weights.
     hv_funcs: Option<s2v_vae::HvFuncs>,
     hv: Option<s2v_vae::HvDev>,
