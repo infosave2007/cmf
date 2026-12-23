@@ -556,7 +556,8 @@ fn cache() -> PathBuf {
 
 /// The generators of the page: they get the server's card and its memory
 /// ceiling, and none of what is meant for the chat model.
-pub fn studio(plan: &Plan, args: &MediaArgs) -> anyhow::Result<Studio> {
+/// `open`: files are installed for other computers too.
+pub fn studio(plan: &Plan, args: &MediaArgs, open: bool) -> anyhow::Result<Studio> {
     for p in &args.media {
         anyhow::ensure!(p.exists(), "--media {}: no such file or folder", p.display());
     }
@@ -572,6 +573,9 @@ pub fn studio(plan: &Plan, args: &MediaArgs) -> anyhow::Result<Studio> {
         dir: args.media_dir.clone().unwrap_or_else(cache),
         keep: args.media_dir.is_some(),
         tools: jobs::Tools { program: program()?, clear, set, ffmpeg: jobs::find_ffmpeg() },
+        open,
+        // The variable the Hub's own programs read for a mirror.
+        hub: var("HF_ENDPOINT"),
     }))
 }
 

@@ -729,14 +729,17 @@ dependencies = [
  "cortiq-engine",
  "cortiq-net",
  "futures",
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
 ]
 

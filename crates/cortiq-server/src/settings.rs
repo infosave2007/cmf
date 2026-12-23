@@ -256,10 +256,15 @@ fn host_of(authority: &str) -> &str {
 /// Why the caller may not change the server: a word the page has a text for.
 pub(crate) fn refusal(settings: &Settings, headers: &HeaderMap, peer: &Peer) -> Option<&'static str> {
     let Some(control) = &settings.control else { return Some("fixed") };
+    stranger(control.open, headers, peer)
+}
+
+/// The same for a server that can be changed; `open`: from anywhere.
+pub(crate) fn stranger(open: bool, headers: &HeaderMap, peer: &Peer) -> Option<&'static str> {
     if foreign(headers) {
         return Some("site");
     }
-    if control.open {
+    if open {
         return None;
     }
     // The name too: a foreign name that resolves to this computer is a trick.

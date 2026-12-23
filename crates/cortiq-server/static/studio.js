@@ -27,21 +27,10 @@ const studio = (() => {
   };
   const HELP = { seed: "opt.seedHelp", steps: "opt.stepsHelp", creativity: "opt.creativityHelp", instruct: "opt.instructHelp", ref_text: "opt.refTextHelp", lyrics: "opt.lyricsHelp" };
   const VALUES = { female: "opt.female", male: "opt.male", transcribe: "opt.transcribe", translate: "opt.translate" };
-  /** Files of ours to begin with: what they make, where they are, gigabytes. */
-  const SHELF = [
-    ["picture", "Lumina-Image-2.0cmf", "lumina-q4tp.cmf", 3.3],
-    ["picture", "Z-Image-Turbo-cmf", "z-image-turbo.cmf", 10.5],
-    ["model3d", "FLiTo-cmf", "FLiTo-1step-f16.cmf", 2.5],
-    ["speech", "qwen3-tts-12hz-0.6b-customvoice-cmf", "qwen3-tts-12hz-0.6b-customvoice-q8_2f.cmf", 1.6],
-    ["speech", "OmniVoice-cmf", "omnivoice-q8_2f.cmf", 1.2],
-    ["transcript", "GigaAM-v4-cmf", "GigaAM-v4-rnnt-q8_2f.cmf", 0.3],
-    ["upscale", "Kandinsky-ImageSR-2.0-Prune-2.7B-cmf", "Kandinsky-ImageSR-2.0-Prune-2.7B-q8_2f.cmf", 2.3],
-    ["music", "MiniMax-Music-3-cmf", "minimax-music3-q4tp.cmf", 6],
-    ["video", "MiniMax-H3-Tiny-FewStep-cmf", "h3tiny-17b-fewstep-clipproj4b-q4tp.cmf", 13],
-  ];
-
   let makers = null;       // nothing is known yet; then what the server can make: one entry an ability of a file
-  let folder = "", kept = true;
+  let kept = true;
+  let installs = false;    // the server can install models
+  let shelf = null;        // GET /v1/cortiq/media/shelf: the models that can be installed
   let mode = "";           // a kind of KINDS, "" while talking
   let set = {};            // {"file kind": {option: value}}, kept in the browser
   let chosen = {};         // {kind: file}, when several files make the same
@@ -75,8 +64,9 @@ const studio = (() => {
     // A server that starts again right now has what it had.
     try { j = await getJson("/v1/cortiq/media"); } catch { if (makers) return; j = {}; }
     const was = JSON.stringify(makers);
-    [makers, folder, kept] = [j.makers || [], j.folder || "", j.kept !== false];
-    if (JSON.stringify(makers) !== was) { settle(); drawChat(); }
+    [makers, kept, installs] = [j.makers || [], j.kept !== false, j.installing != null];
+    if (JSON.stringify(makers) !== was) { settle(); drawChat(); drawn["add-list"] = null; drawShelf(); }
+    if (j.installing && !coming().length) watch();
   }
 
   /** The mode must be one there is. */
@@ -224,10 +214,12 @@ const studio = (() => {
     settle();
     const m = (mode && maker()) || null, all = kinds(), sound = given("audio")[0];
     const tabs = [...(alone() ? [] : [""]), ...all];
-    $("modes").hidden = tabs.length < 2;
-    draw("modes", [lang, tabs, mode], () => [
-      ...tabs.map((k) => el("button", { type: "button", class: "mode", "aria-pressed": String(k === mode), onclick: () => pick(k) }, icon(k), t(k ? KINDS[k].name : "nav.chat"))),
-      el("button", { type: "button", class: "mode", title: t("add.title"), "aria-label": t("add.title"), onclick: add }, "+")]);
+    // A download shows on the button of the window it was started in.
+    const get = coming().sort((a, b) => b.at - a.at)[0], going = get && `${percent(get)} %`;
+    $("modes").hidden = tabs.length < 2 && !installs;
+    draw("modes", [lang, tabs, mode, going], () => [
+      ...(tabs.length < 2 ? [] : tabs).map((k) => el("button", { type: "button", class: "mode", "aria-pressed": String(k === mode), onclick: () => pick(k) }, icon(k), t(k ? KINDS[k].name : "nav.chat"))),
+      installs && el("button", { type: "button", class: "mode", title: get ? t("add.going", { f: get.name, n: percent(get) }) : t("add.title"), "aria-label": t("add.title"), onclick: add }, `+ ${going || (tabs.length < 2 ? t("add.short") : "")}`.trim())].filter(Boolean));
     $("make").hidden = !m;
     if (m) draw("make", [lang, m, of(mode).map((x) => x.file), Boolean(sound), (set[id(m)] || {}).ref_text], () => drawOptions(m, sound));
     const wait = m ? zones(m) : [];
@@ -272,7 +264,7 @@ const studio = (() => {
     if (!k) {
       return [el("h2", {}, t("chat.start")), el("p", { class: "muted" }, t("chat.startSub")),
         el("div", { class: "ideas" }, ...["idea.explain", "idea.code", "idea.plan"].map((x) => el("button", { class: "btn idea", type: "button", onclick: () => ask(t(x)) }, t(x)))),
-        kinds().length ? null : el("button", { class: "link", type: "button", onclick: add }, t("add.offer"))].filter(Boolean);
+        kinds().length || !installs ? null : el("button", { class: "link", type: "button", onclick: add }, t("add.offer"))].filter(Boolean);
     }
     return [el("h2", {}, t(k.title)), el("p", { class: "muted" }, t(k.sub)),
       el("div", { class: "ideas" }, ...k.ideas.map((x) => el("button", { class: "btn idea", type: "button", onclick: () => { $("input").value = t(x); fit(); $("input").focus(); } }, t(x))))];
@@ -735,19 +727,99 @@ const studio = (() => {
     }
   }
 
-  // ── Files to begin with ──────────────────────────────────
+  // ── Models to install ────────────────────────────────────
+
+  const FAULTS = { space: "add.space", net: "add.net", gone: "add.gone", write: "add.write", sum: "add.sum" };
+  const gb = (n) => num(n / 1e9, 1);
+  const moving = (f) => ["waiting", "running", "checking"].includes(f.state);
+  const coming = () => ((shelf && shelf.files) || []).filter(moving);
+  const percent = (f) => Math.floor((100 * f.at) / Math.max(1, f.bytes));
+  let shelfTimer = 0;
+  let flow = {};           // {file: [[ms, bytes]]}: the last seconds of a download, for its speed
+  let rows = {};           // {file: the parts of its row that move}
+
+  function takeShelf(j) {
+    const before = shelf;
+    shelf = j;
+    for (const f of j.files) {
+      const seen = (flow[f.file] || []).filter(([ms, at]) => Date.now() - ms < 10000 && at <= f.at);
+      flow[f.file] = f.state === "running" ? [...seen, [Date.now(), f.at]] : [];
+    }
+    const had = (x) => before.files.some((f) => f.file === x.file && f.state === "have");
+    if (before && j.files.some((f) => f.state === "have" && !had(f))) load();
+    drawShelf();
+    refresh();
+  }
+
+  /** Look again and again while something comes or the window is open; the download itself needs no page. */
+  async function watch() {
+    clearTimeout(shelfTimer);
+    // A server that starts again right now goes on with it afterwards.
+    try { takeShelf(await getJson("/v1/cortiq/media/shelf")); } catch { /* not up yet */ }
+    clearTimeout(shelfTimer);
+    if ($("add").open || coming().length) shelfTimer = setTimeout(watch, $("add").open ? 700 : 2000);
+  }
+
+  async function act(f, what) {
+    try {
+      const r = await fetch(`/v1/cortiq/media/shelf/${encodeURIComponent(f.file)}/${what}`, { method: "POST" });
+      if (r.ok) takeShelf(await r.json());
+    } catch { /* the next look tells */ }
+    watch();
+  }
+
+  /** What a download says of itself. */
+  function news(f) {
+    if (f.state === "waiting") return t("add.queue");
+    const [by, digits, unit] = f.bytes < 1e9 ? [1e6, 0, "unit.mb"] : [1e9, 1, "unit.gb"];
+    const share = t("add.at", { a: num(f.at / by, digits), b: `${num(f.bytes / by, digits)} ${t(unit)}` });
+    if (f.state === "stopped") return `${t("add.stopped")} · ${share}`;
+    if (f.state === "checking") return t("add.check");
+    if (f.lost) return `${share} · ${t("add.lost")}`;
+    const seen = flow[f.file] || [], [from, to] = [seen[0], seen[seen.length - 1]];
+    const rate = seen.length > 2 ? (to[1] - from[1]) / Math.max(1, to[0] - from[0]) * 1000 : 0;
+    if (!rate) return share;
+    return [share, t("add.rate", { n: num(rate / 1e6, rate < 1e7 ? 1 : 0) }), t("make.left", { s: span(Math.ceil((f.bytes - f.at) / rate)) })].join(" · ");
+  }
+
+  function drawShelf() {
+    if (!$("add").open || !shelf) return;
+    const own = !shelf.refused;
+    $("add-folder").textContent = own ? [t("add.folder", { d: shelf.folder }), shelf.free != null && t("add.free", { n: gb(shelf.free) })].filter(Boolean).join(" · ") : t("add.remote");
+    draw("add-list", [lang, own, shelf.files.map((f) => [f.file, f.state, f.fault])], () => {
+      rows = {};
+      return shelf.files.map((f) => {
+        const button = (key, what, cls = "btn small") => el("button", { type: "button", class: cls, "aria-label": `${t(key)}: ${f.name}`, onclick: (e) => { e.currentTarget.disabled = true; act(f, what); } }, t(key));
+        const open = () => { $("add").close(); chosen[f.kind] = f.file; remember(); pick(f.kind); };
+        const buttons = f.state === "have" ? [el("span", { class: "tag done" }, t("add.have")), of(f.kind).some((m) => m.file === f.file) && el("button", { type: "button", class: "btn small", onclick: open }, t("add.open"))]
+          : !own ? [] : moving(f) ? [button("add.stop", "stop")]
+          : f.state === "stopped" ? [button("add.drop", "discard", "link"), button("add.resume", "install", "btn small get")]
+          : f.state === "failed" ? [f.at > 0 && button("add.drop", "discard", "link"), button("add.again", "install", "btn small get")]
+          : [button("add.get", "install", "btn small get")];
+        const bar = el("i", {}), text = el("small", { class: "muted" });
+        const shows = moving(f) || f.state === "stopped";
+        if (shows) rows[f.file] = { bar, text };
+        const why = f.state === "failed" && f.fault && t(FAULTS[f.fault.code], { a: gb(f.fault.need || 0), b: gb(f.fault.free || 0), e: f.fault.text || "" });
+        return el("div", { class: "shelf" }, icon(f.kind),
+          el("div", {}, el("b", {}, t(KINDS[f.kind].name)), el("small", { class: "muted" }, el("a", { href: f.page, target: "_blank", rel: "noopener" }, f.name), ` · ${gb(f.bytes)} ${t("unit.gb")}`)),
+          el("div", { class: "shelf-do" }, ...buttons),
+          shows && el("div", { class: "shelf-way" }, el("div", { class: "bar tall" }, bar), text),
+          why && el("p", { class: "shelf-way err" }, why));
+      });
+    });
+    for (const f of shelf.files) {
+      const r = rows[f.file];
+      if (!r) continue;
+      r.bar.style.width = `${(100 * f.at) / Math.max(1, f.bytes)}%`;
+      r.text.textContent = news(f);
+    }
+  }
 
   function add() {
-    const where = folder || ".";
-    $("add-folder").textContent = folder ? t("add.folder", { d: folder }) : t("add.remote");
-    $("add-list").replaceChildren(...SHELF.map(([kind, repo, file, gb]) => {
-      const have = (makers || []).some((m) => m.file === file);
-      const line = `hf download infosave/${repo} ${file} --local-dir ${/[\s"'$]/.test(where) ? `"${where}"` : where}`;
-      return el("div", { class: "shelf" }, icon(kind),
-        el("div", {}, el("b", {}, t(KINDS[kind].name)), el("small", { class: "muted" }, `${file.replace(/\.cmf$/, "")} · ${num(gb, 1)} ${t("unit.gb")}`), have ? null : el("code", {}, line)),
-        have ? el("span", { class: "tag done" }, t("add.have")) : copyButton(line, file));
-    }));
+    drawn["add-list"] = null;
     $("add").showModal();
+    drawShelf();
+    watch();
   }
 
   // ── Together ─────────────────────────────────────────────

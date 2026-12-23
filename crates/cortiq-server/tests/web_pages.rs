@@ -361,6 +361,11 @@ async fn a_generator_is_served_without_a_chat() {
     assert_eq!(v["alone"], true);
     let (_, v) = get("/v1/cortiq/media").await;
     assert_eq!((&v["makers"], &v["kept"]), (&json!([]), &json!(false)));
+    // Files are installed from this computer; who asks here is unknown.
+    let (_, v) = get("/v1/cortiq/media/shelf").await;
+    assert_eq!((&v["refused"], &v["folder"], &v["files"][0]["state"]), (&json!("remote"), &Value::Null, &json!("absent")), "{v}");
+    let file = v["files"][0]["file"].as_str().unwrap();
+    assert_eq!(post(&format!("/v1/cortiq/media/shelf/{file}/install"), json!({})).await.0, 403);
     // What a chat program or the page of a chat model would ask for.
     let (status, v) = post("/v1/chat/completions", json!({"messages": []})).await;
     assert_eq!(status, 404);

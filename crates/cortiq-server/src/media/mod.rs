@@ -10,14 +10,16 @@
 //! * `GET /v1/cortiq/media`: what there is and what may be asked of it;
 //! * `POST /v1/cortiq/media/jobs`: ask for something;
 //! * `GET /v1/cortiq/media/jobs/{id}`, `POST …/cancel`;
-//! * `GET /v1/cortiq/media/files/{id}/{name}`: a file of a result.
+//! * `GET /v1/cortiq/media/files/{id}/{name}`: a file of a result;
+//! * `/v1/cortiq/media/shelf`: files to install with a click ([`shelf`]).
 
 pub mod alone;
 pub mod jobs;
 pub mod makers;
+pub mod shelf;
 pub mod splat;
 
-use crate::settings::{Peer, foreign, near, refuse};
+use crate::settings::{foreign, refuse};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as Of, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -29,6 +31,7 @@ use jobs::{Jobs, Tools};
 use makers::{Kind, Order, Recipe};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shelf::Shelf;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -51,6 +54,10 @@ pub struct Config {
     /// The results are kept for good, not for a week.
     pub keep: bool,
     pub tools: Tools,
+    /// Files are installed for other computers too (`--allow-settings`).
+    pub open: bool,
+    /// Where the files of the shelf come from; none: the Hub.
+    pub hub: Option<String>,
 }
 
 /// A generator file.
@@ -77,6 +84,7 @@ pub struct Studio {
 struct Inner {
     config: Config,
     jobs: Arc<Jobs>,
+    shelf: Arc<Shelf>,
 }
 
 impl Studio {
@@ -86,7 +94,12 @@ impl Studio {
             let old = jobs.clone();
             std::thread::spawn(move || old.tidy(Duration::from_secs(7 * 24 * 3600)));
         }
-        Self { inner: Some(Inner { config, jobs }) }
+        // Beside the model, or in the first folder of `--media` that takes files.
+        let whole = |d: PathBuf| std::path::absolute(&d).unwrap_or(d);
+        let beside = whole(folder_of(&config.model).unwrap_or_else(|| ".".into()));
+        let folder = std::iter::once(beside.clone()).chain(config.more.iter().cloned().map(whole)).find(|d| shelf::writable(d)).unwrap_or(beside);
+        let shelf = Shelf::new(config.hub.clone(), folder, config.dir.clone());
+        Self { inner: Some(Inner { config, jobs, shelf }) }
     }
 
     /// End the job that runs: the server closes.
@@ -99,6 +112,15 @@ impl Studio {
     /// How its commands are started.
     pub fn tools(&self) -> Option<&Tools> {
         self.inner.as_ref().map(|i| &i.config.tools)
+    }
+
+    pub fn shelf(&self) -> Option<&Arc<Shelf>> {
+        self.inner.as_ref().map(|i| &i.shelf)
+    }
+
+    /// Other computers may install files too.
+    fn open(&self) -> bool {
+        self.inner.as_ref().is_some_and(|i| i.config.open)
     }
 
     pub fn running(&self) -> usize {
@@ -164,11 +186,12 @@ pub fn routes<S: Clone + Send + Sync + 'static>(studio: Arc<Studio>) -> Router<S
         .route("/v1/cortiq/media/jobs/{id}", get(look))
         .route("/v1/cortiq/media/jobs/{id}/cancel", post(cancel))
         .route("/v1/cortiq/media/files/{id}/{name}", get(file))
+        .merge(shelf::routes())
         .with_state(studio)
 }
 
 /// What there is to make things with.
-fn describe(studio: &Studio, near: bool) -> Value {
+fn describe(studio: &Studio) -> Value {
     let makers: Vec<Value> = studio
         .makers()
         .iter()
@@ -186,17 +209,13 @@ fn describe(studio: &Studio, near: bool) -> Value {
     if let Some(i) = &studio.inner {
         v["player"] = json!(i.jobs.has_ffmpeg());
         v["kept"] = json!(i.config.keep);
-        // Where to put a new file is this computer's own business.
-        if near && let Some(d) = folder_of(&i.config.model) {
-            v["folder"] = json!(std::path::absolute(&d).unwrap_or(d));
-        }
+        v["installing"] = json!(i.shelf.running());
     }
     v
 }
 
-async fn list(State(st): State<Arc<Studio>>, peer: Peer) -> Json<Value> {
-    let near = near(&peer);
-    Json(tokio::task::spawn_blocking(move || describe(&st, near)).await.unwrap_or_default())
+async fn list(State(st): State<Arc<Studio>>) -> Json<Value> {
+    Json(tokio::task::spawn_blocking(move || describe(&st)).await.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
