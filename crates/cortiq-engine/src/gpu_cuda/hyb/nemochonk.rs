@@ -9417,6 +9417,16 @@ fn forward_(
     Ok(())
 }
 
+/// Room on a card for the pictures' tower ([`pool::pictures`]); before the model is on the cards there is enough.
+pub(in crate::gpu_cuda) fn picture_room(g: &Globals, layers: &[Layer], cfg: &Cfg, bytes: usize, at: Option<i32>) {
+    let Some(c) = super::super::ctx().filter(|c| c.current().is_ok()) else { return };
+    let mut guard = DEVICES.lock().unwrap();
+    let Some((_, _, d)) = guard.as_mut().filter(|(m, _, _)| *m == g.model.uid()) else { return };
+    if let Err(e) = pool::pictures(c, d, layers, cfg, bytes, at) {
+        tracing::warn!("mistral_large5 on CUDA: no room for a picture ({e})");
+    }
+}
+
 /// Forward `ids` starting at `pos0` on CUDA. Returns `false` if CUDA declined or failed
 /// (caller falls back to CPU cleanly).
 #[allow(clippy::too_many_arguments)]

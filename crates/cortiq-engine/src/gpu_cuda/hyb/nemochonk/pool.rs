@@ -91,6 +91,8 @@ pub(super) struct Pool {
     prompt: Vec<Grown>,
     /// What was free on the card once all was built: the libraries', the driver's and the pictures' as they go.
     spare: usize,
+    /// What a picture on its way through the vision tower needs beside that.
+    pictures: usize,
 }
 
 impl Pool {
@@ -211,6 +213,24 @@ pub(super) fn prompt_read(d: &mut Dev) -> Res<()> {
     Ok(())
 }
 
+/// `bytes` free on a card for the vision tower and a picture's buffers, and kept so until this is called with none: on `at`
+/// (a device's number), else on the last card.
+pub(super) fn pictures(c: &Ctx, d: &mut Dev, layers: &[Layer], cfg: &Cfg, bytes: usize, at: Option<i32>) -> Res<()> {
+    if !on() || d.pools.is_empty() {
+        return Ok(());
+    }
+    let last = d.pools.len() - 1;
+    let card = at.map_or(Some(last), |o| (0..=last).find(|&k| if k == 0 { c.ordinal == o } else { d.remotes[k - 1].c.ordinal == o }));
+    for k in (0..=last).filter(|&k| Some(k) != card || bytes == 0) {
+        if std::mem::take(&mut d.pools[k].pictures) > 0 {
+            give_back(d, k)?;
+        }
+    }
+    let Some(card) = card.filter(|_| bytes > 0) else { return Ok(()) };
+    d.pools[card].pictures = bytes;
+    room(c, d, layers, cfg, card, 1)
+}
+
 /// The card's context current, until the guard is dropped.
 pub(super) fn enter(d: &Dev, card: usize) -> Res<super::super::super::CardGuard> {
     let c = if card == 0 { super::super::super::ctx().ok_or("no card")? } else { d.remotes[card - 1].c };
@@ -225,7 +245,7 @@ fn quiet(d: &Dev, card: usize) -> Res<()> {
 
 /// `need` bytes free on the card beside what stays free, from the experts' places if they have to.
 fn room(c: &Ctx, d: &mut Dev, layers: &[Layer], cfg: &Cfg, card: usize, need: usize) -> Res<()> {
-    let short = (need + d.pools[card].spare).saturating_sub(free(d, card));
+    let short = (need + d.pools[card].spare + d.pools[card].pictures).saturating_sub(free(d, card));
     let Some(vm) = d.pools[card].places.as_ref().filter(|_| need > 0 && short > 0) else { return Ok(()) };
     let (start, to) = (vm.ptr(), vm.mapped().saturating_sub(short.next_multiple_of(PIECE)));
     lend(c, d, layers, cfg, card, start + to as u64)?;
@@ -310,7 +330,7 @@ fn lend(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, card: usize, end: u64) ->
 
 /// The experts' places take what is free on the card again, empty: the next steps fill them.
 fn give_back(d: &mut Dev, card: usize) -> Res<()> {
-    let more = free(d, card).saturating_sub(d.pools[card].spare) / PIECE * PIECE;
+    let more = free(d, card).saturating_sub(d.pools[card].spare + d.pools[card].pictures) / PIECE * PIECE;
     let Some(vm) = d.pools[card].places.as_mut().filter(|vm| more > 0 && vm.lacks(usize::MAX) > 0) else { return Ok(()) };
     let _ = vm.map_to(vm.mapped() + more);
     let end = vm.ptr() + vm.mapped() as u64;

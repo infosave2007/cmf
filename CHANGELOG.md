@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same.
 - `cortiq ppl` reads the part of a window that is only context the way a prompt is read (NemoChonk).
 
+### Fixed
+- Pictures for NemoChonk larger than its cards went through the vision tower on the processor once the experts had filled the
+  cards, and large ones always did: more than two minutes for 1024 x 768, 2.3 s now. The tower now takes its 3.4 GB from the experts' places
+  (`CMF_NC_ELASTIC`), and its attention goes some heads at a time (CUDA).
+
 ## [0.9.63] — 2026-12-23
 
 ### Added

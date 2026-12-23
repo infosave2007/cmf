@@ -6653,6 +6653,16 @@ pub fn nemochonk_vit_preload(a: &NcVitRawArgs<'_>) -> bool {
     }
 }
 
+/// Room on a card for a picture, from the experts of a NemoChonk larger than its cards: `need` is the tower's key, its bytes
+/// and the picture's patches, `None` once all pictures went through.
+#[allow(unused_variables)]
+pub(crate) fn nemochonk_picture_room(g: &crate::nemochonk::Globals, layers: &[crate::nemochonk::Layer], cfg: &crate::nemochonk::Cfg, need: Option<(u64, usize, usize)>) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda && enabled_here() && std::env::var("CMF_VIT_RESIDENT").as_deref() != Ok("0") {
+        crate::gpu_cuda::nemochonk_picture_room(g, layers, cfg, need);
+    }
+}
+
 /// Run an already-preloaded resident CUDA Pixtral ViT pass by `key`. `None` = not resident / fallback.
 #[allow(unused_variables)]
 pub fn nemochonk_vit_run(

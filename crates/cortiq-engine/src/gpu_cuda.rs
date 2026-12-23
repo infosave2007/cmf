@@ -4543,6 +4543,16 @@ pub fn nemochonk_vit_forward(a: &crate::gpu::NcVitArgs<'_>) -> Option<Vec<f32>> 
     if selected() { nemochonk_vit::forward(a) } else { None }
 }
 
+/// Room for a picture of `n` patches (`weights`: the tower's bytes, taken if it is not on a card yet); `None`: all is done.
+pub fn nemochonk_picture_room(g: &crate::nemochonk::Globals, layers: &[crate::nemochonk::Layer], cfg: &crate::nemochonk::Cfg, need: Option<(u64, usize, usize)>) {
+    if selected() {
+        let (bytes, at) = need.map_or((0, None), |(key, weights, n)| nemochonk_vit::lacks(key, weights, n));
+        if need.is_none() || bytes > 0 {
+            hyb::nemochonk::picture_room(g, layers, cfg, bytes, at);
+        }
+    }
+}
+
 /// Preload raw F16 `.vision.cmf` mmap weights directly onto the CUDA card with highest free VRAM.
 pub fn nemochonk_vit_preload(a: &crate::gpu::NcVitRawArgs<'_>) -> bool {
     selected() && nemochonk_vit::preload(a)
