@@ -900,69 +900,13 @@ fn told_of(c: &Ctx, d: &Dev, visit: usize, nk: usize) -> Res<Vec<(i32, f32)>> {
 
 /// `away` (expert, row, weight) of the rows the card has just put into `hx`, summed by row into `extra`.
 fn host_experts(d: &Dev, cfg: &Cfg, moe: &Moe, mut away: Vec<(usize, usize, f32)>, n: usize) -> Res<()> {
-    use crate::qtensor::{HostBatch, float_activations_scope, tiledp_matmat_host_own_then};
-    let (dim, inter) = (cfg.dim, cfg.moe_inter);
-    let floats = |b: &[u8]| -> &[f32] {
-        // SAFETY: plain numbers in a block of the driver's, which begins on a page.
-        unsafe { std::slice::from_raw_parts(b.as_ptr().cast(), b.len() / 4) }
-    };
-    let hx = floats(d.hx.host_read(0, n * dim * 4).ok_or("no rows for the host")?);
-    let xs: Vec<&[f32]> = hx.chunks_exact(dim).collect();
+    let dim = cfg.dim;
     away.sort_unstable_by_key(|a| (a.0, a.1));
-    let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
-    for &(e, r, _) in &away {
-        match sets.last_mut() {
-            Some((l, rows)) if *l == e => rows.push(r),
-            _ => sets.push((e, vec![r])),
-        }
-    }
-    let model = moe.experts[sets[0].0][0].model_arc().ok_or("an expert outside the file")?;
-    let held = ExpertBytes::of(&model);
-    let pool = crate::nemochonk_host::host_pool();
-    let total = away.len();
-    // y = W x of matrix `j` of every expert, its rows' outputs one after another
-    let run = |j: usize, xs: &[&[f32]], offs: &[Vec<usize>], out: &mut [f32], rows: usize| -> Res<()> {
-        let mut rest = out;
-        let mut batch = Vec::with_capacity(sets.len());
-        let mut exact = true;
-        for ((e, _), x_offs) in sets.iter().zip(offs) {
-            let w = &moe.experts[*e][j];
-            let dtype = w.model_dtype().ok_or("an expert outside the file")?;
-            exact = dtype == cortiq_core::TensorDtype::Q4TiledP;
-            let (own, tail) = rest.split_at_mut(x_offs.len() * rows);
-            rest = tail;
-            batch.push(HostBatch { dtype, bytes: held.get(w.model_idx().ok_or("an expert outside the file")?), rows, x_offs, out: own });
-        }
-        let done = if exact { float_activations_scope(|| tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), true, None)) } else { tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), false, None) };
-        if done {
-            return Ok(());
-        }
-        // no kernel for the codec here: the tensors' own way
-        for b in batch {
-            let w = sets.iter().zip(offs).find(|(_, o)| std::ptr::eq(o.as_slice(), b.x_offs)).map(|((e, _), _)| &moe.experts[*e][j]).ok_or("an expert is lost")?;
-            for (&xi, o) in b.x_offs.iter().zip(b.out.chunks_exact_mut(rows)) {
-                w.matvec(xs[xi], o, Some(pool));
-            }
-        }
-        Ok(())
-    };
-    let offs: Vec<Vec<usize>> = sets.iter().map(|s| s.1.clone()).collect();
-    let (mut g, mut u, mut y) = (vec![0f32; total * inter], vec![0f32; total * inter], vec![0f32; total * dim]);
-    run(0, &xs, &offs, &mut g, inter)?;
-    run(1, &xs, &offs, &mut u, inter)?;
-    for (g, u) in g.iter_mut().zip(&u) {
-        *g *= u / (1.0 + (-*g).exp());
-    }
-    let mids: Vec<&[f32]> = g.chunks_exact(inter).collect();
-    let mut at = 0;
-    let own: Vec<Vec<usize>> = sets
-        .iter()
-        .map(|s| {
-            at += s.1.len();
-            (at - s.1.len()..at).collect()
-        })
-        .collect();
-    run(2, &mids, &own, &mut y, dim)?;
+    let hx = d.hx.host_read(0, n * dim * 4).ok_or("no rows for the host")?;
+    // SAFETY: plain numbers in a block of the driver's, which begins on a page.
+    let hx: &[f32] = unsafe { std::slice::from_raw_parts(hx.as_ptr().cast(), n * dim) };
+    let xs: Vec<&[f32]> = hx.chunks_exact(dim).collect();
+    let y = crate::glm_loop::host_experts(cfg, moe, &away.iter().map(|a| (a.0, a.1)).collect::<Vec<_>>(), &xs)?;
     let out = d.extra.host_mut(0, n * dim * 4).ok_or("no room for the host's rows")?;
     // SAFETY: as above; the card reads it only in a launch queued after this.
     let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f32>(), n * dim) };

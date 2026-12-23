@@ -9,8 +9,11 @@ use cortiq_core::{CmfModel, TensorDtype};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod glm_loop;
+
 type Res<T> = Result<T, String>;
 
+const STACK: &str = include_str!("stack.wgsl");
 const SRC: &str = include_str!("nemochonk.wgsl");
 const PW: usize = 128; // u32 words per uniform slot (512 bytes)
 const PAGE: u64 = 4096;
@@ -620,6 +623,8 @@ struct Bank {
     /// `[moe_li][e]`: bytes an expert takes, whole pages
     need: Vec<Vec<u64>>,
     experts: Vec<Vec<(usize, usize, u32, u32)>>, // [moe_li][e] = (w1_idx, w2_idx, k1, k2)
+    /// `[moe_li][e]`: a gated expert's third matrix, as large and in the same codec as its first, which it follows; or empty
+    twin: Vec<Vec<usize>>,
     /// `[moe_li][e]`: an expert's neurons, fewer than the layer's where the file leaves the dead ones out.
     width: Vec<Vec<u32>>,
     slot_of: Vec<Vec<u32>>,
@@ -648,7 +653,15 @@ struct Bank {
 impl Bank {
     /// The tensors of the experts `up`, by their numbers in the file.
     fn tensors(&self, up: &[(usize, usize, u32)]) -> Vec<usize> {
-        up.iter().flat_map(|&(ml, e, _)| [self.experts[ml][e].0, self.experts[ml][e].1]).collect()
+        up.iter().flat_map(|&(ml, e, _)| self.parts(ml, e, 0).map(|p| p.1)).collect()
+    }
+
+    /// An expert's matrices, each with its place in the expert's slot; `lat`: the columns of the first.
+    fn parts(&self, ml: usize, e: usize, lat: usize) -> impl Iterator<Item = (u64, usize)> + use<> {
+        let (i1, i2, k1, _) = self.experts[ml][e];
+        let step = mat_bytes(k1, self.width[ml][e] as usize, lat).next_multiple_of(16);
+        let twin = self.twin.get(ml).map(|t| t[e]);
+        [Some(i1), twin, Some(i2)].into_iter().flatten().enumerate().map(move |(i, idx)| (i as u64 * step, idx))
     }
 
     fn place(&self, s: u32, k1: u32, k2: u32) -> u32 {
@@ -659,12 +672,8 @@ impl Bank {
     fn fill(&mut self, c: &Ctx, segs: &[wgpu::Buffer], model: &Arc<CmfModel>, jobs: &[(usize, usize, u32)], lat: usize) -> Res<()> {
         let mut puts: Vec<(usize, u64, usize)> = Vec::with_capacity(jobs.len() * 2);
         for &(ml, e, s) in jobs {
-            let (i1, i2, k1, _) = self.experts[ml][e];
             let Slot { seg, off: base, .. } = self.at[s as usize];
-            let seg = seg as usize;
-            let off2 = mat_bytes(k1, self.width[ml][e] as usize, lat).next_multiple_of(16);
-            puts.push((seg, base, i1));
-            puts.push((seg, base + off2, i2));
+            puts.extend(self.parts(ml, e, lat).map(|(off, idx)| (seg as usize, base + off, idx)));
         }
         write_tensors(c, segs, model, &puts)?;
         self.loads += jobs.len() as u64;
@@ -683,11 +692,9 @@ impl Bank {
         let mut plan: Vec<(u64, usize, u64, usize, u64)> = Vec::with_capacity(jobs.len() * 2);
         let mut off = part.start;
         for &(ml, e, s) in jobs {
-            let (i1, i2, k1, _) = self.experts[ml][e];
             let Slot { seg, off: base, .. } = self.at[s as usize];
             let seg = seg as usize;
-            let off2 = mat_bytes(k1, self.width[ml][e] as usize, lat).next_multiple_of(16);
-            for (dst_off, idx) in [(base, i1), (base + off2, i2)] {
+            for (dst_off, idx) in self.parts(ml, e, lat).map(|(off, idx)| (base + off, idx)) {
                 let len = model.tensors[idx].nbytes as u64;
                 let padded = len.next_multiple_of(16);
                 if off + padded > part.end {
@@ -1099,9 +1106,12 @@ fn row_sums(kind: u32, tokens: usize, per: usize, ahead: usize) -> String {
         if per == 1 { v[0].clone() } else { format!("{ty}({})", v.join(", ")) }
     };
     // columns of a step, and the input's vec4 in it
-    let (shift, parts) = [(5, 8), (0, 0), (2, 1), (4, 4)][kind as usize];
+    let (shift, parts) = [(5, 8), (5, 8), (2, 1), (4, 4)][kind as usize];
     let mut b = format!("    let ng = cols >> {shift}u;\n");
     b += match kind {
+        1 => {
+            "    let body = b16 * 4u + rows * ng * 2u;\n    let codes = (body + rows) * 4u;\n    let stride = (ng * 5u + 7u) >> 3u;\n"
+        }
         0 => {
             "    let body = b16 * 4u + rows * ng * 4u;\n    let codes = (body + rows) * 4u;\n    let stride = (ng * 5u + 7u) >> 3u;\n"
         }
@@ -1109,8 +1119,10 @@ fn row_sums(kind: u32, tokens: usize, per: usize, ahead: usize) -> String {
         _ => "",
     };
     for r in 0..per {
-        b += &format!("    let r{r} = min(base + {r}u, rows - 1u);\n    let w{r} = b16 + r{r} * ng;\n");
-        if kind == 0 {
+        b += &format!("    let r{r} = min(base + {r}u, rows - 1u);\n");
+        // q2tp: a group is two words
+        b += &if kind == 1 { format!("    let w{r} = b16 * 4u + r{r} * ng * 2u;\n") } else { format!("    let w{r} = b16 + r{r} * ng;\n") };
+        if kind < 2 {
             b += &format!("    let p{r} = unpack2x16float(ww(seg, body + r{r}));\n    let c{r} = codes + r{r} * stride;\n");
         }
     }
@@ -1122,10 +1134,11 @@ fn row_sums(kind: u32, tokens: usize, per: usize, ahead: usize) -> String {
     for u in 0..ahead {
         b += &format!("        let g{u} = min(g + {}u, ng - 1u);\n", 32 * u);
         for r in 0..per {
-            b += &format!("        let v{r}{u} = wv(seg, w{r} + g{u});\n");
-            if kind == 0 {
-                b += &format!("        let e{r}{u} = q4_scale(seg, c{r}, g{u}, p{r});\n");
-            }
+            b += &match kind {
+                0 => format!("        let v{r}{u} = wv(seg, w{r} + g{u});\n        let e{r}{u} = q4_scale(seg, c{r}, g{u}, p{r});\n"),
+                1 => format!("        let v{r}{u} = q2_group(seg, w{r} + g{u} * 2u);\n        let e{r}{u} = q2_scale(seg, c{r}, g{u}, p{r});\n"),
+                _ => format!("        let v{r}{u} = wv(seg, w{r} + g{u});\n"),
+            };
         }
         if kind == 3 {
             b += &format!("        let f{u}0 = wv(seg, field + g{u} * 2u);\n        let f{u}1 = wv(seg, field + g{u} * 2u + 1u);\n");
@@ -1149,6 +1162,7 @@ fn row_sums(kind: u32, tokens: usize, per: usize, ahead: usize) -> String {
                     "e{r}{u} * (q4_dot(v{r}{u}.x, x{u}0, x{u}1) + q4_dot(v{r}{u}.y, x{u}2, x{u}3) + q4_dot(v{r}{u}.z, x{u}4, x{u}5) \
                      + q4_dot(v{r}{u}.w, x{u}6, x{u}7))"
                 ),
+                1 => format!("e{r}{u} * (q2_dot(v{r}{u}.x, x{u}0, x{u}1, x{u}2, x{u}3) + q2_dot(v{r}{u}.y, x{u}4, x{u}5, x{u}6, x{u}7))"),
                 3 => format!(
                     "dot(i8x4(v{r}{u}.x), x{u}0) + dot(i8x4(v{r}{u}.y), x{u}1) + dot(i8x4(v{r}{u}.z), x{u}2) + dot(i8x4(v{r}{u}.w), x{u}3)"
                 ),
@@ -1172,14 +1186,24 @@ fn row_kernels() -> String {
          fn q4_dot(w: u32, a: vec4<f32>, b: vec4<f32>) -> f32 {\n\
              return dot(q4_nib(vec4<u32>(w, w >> 4u, w >> 8u, w >> 12u)), a) + dot(q4_nib(vec4<u32>(w >> 16u, w >> 20u, w >> 24u, w >> 28u)), b);\n\
          }\n\
-         fn q4_scale(s: u32, cb: u32, g: u32, p: vec2<f32>) -> f32 {\n\
+         fn rung(s: u32, cb: u32, g: u32) -> u32 {\n\
              let bit = (cb & 3u) * 8u + g * 5u;\n\
              let cw = (cb >> 2u) + (bit >> 5u);\n\
              let sh = bit & 31u;\n\
              var c = ww(s, cw) >> sh;\n\
              if (sh > 27u) { c = c | (ww(s, cw + 1u) << (32u - sh)); }\n\
-             return exp2(p.x + f32(c & 31u) * p.y);\n\
-         }\n",
+             return c & 31u;\n\
+         }\n\
+         fn q4_scale(s: u32, cb: u32, g: u32, p: vec2<f32>) -> f32 { return exp2(p.x + f32(rung(s, cb, g)) * p.y); }\n\
+         fn q2_scale(s: u32, cb: u32, g: u32, p: vec2<f32>) -> f32 {\n\
+             let c = rung(s, cb, g);\n\
+             return select(exp2(p.x + (f32(c) - 1.0) * p.y), 0.0, c == 0u);\n\
+         }\n\
+         fn q2_group(s: u32, w: u32) -> vec2<u32> {\n\
+             let v = wv(s, w >> 2u);\n\
+             return select(v.xy, v.zw, (w & 2u) != 0u);\n\
+         }\n\
+         fn q2_dot(w: u32, a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>) -> f32 { return d16_vals(w, a, b, c, d); }\n",
     );
     for &RowKernel { name, kind, tokens, per, ahead } in &ROW_KERNELS {
         s += &format!(
@@ -1190,11 +1214,18 @@ fn row_kernels() -> String {
              first = P.a[j + 1u].w;\n        j += 3u;\n    }}\n    \
              let j2 = P.a[j + 2u];\n    let seg = P.a[j].x;\n    let b16 = P.a[j].y;\n    let cols = P.a[j].z;\n    \
              let rows = P.a[j + 1u].x;\n    let lane = lid & 31u;\n    let base = ((wid.x - first) * 8u + (lid >> 5u)) * {per}u;\n    \
-             if (base >= rows) {{ return; }}\n    \
-             let tok = wid.y * {tokens}u;\n    let nt = min({tokens}u, P.a[0].y - tok);\n    let sc = fp(P.a[0].z);\n"
+             {}let tok = wid.y * {tokens}u;\n    let nt = min({tokens}u, P.a[0].y - tok);\n    let sc = fp(P.a[0].z);\n",
+            if per == 1 { "" } else { "if (base >= rows) { return; }\n    " }
         );
         (0..tokens).for_each(|t| s += &format!("    let x{t} = (j2.x + (tok + {t}u) * j2.y) >> 2u;\n"));
         s += &row_sums(kind, tokens, per, ahead);
+        if per == 1 {
+            // a row a subgroup: whole vectors go out, as two threads that write into one lose numbers on Metal
+            s += "    if (lane == 0u) { ws[lid >> 5u] = select(0.0, t0 * sc, base < rows); }\n    workgroupBarrier();\n    \
+                  let r4 = (wid.x - first) * 8u + lid * 4u;\n    if (lid < 2u && r4 < rows) {\n        \
+                  let b = lid * 4u;\n        aset4((j2.z + tok * j2.w + r4) >> 2u, vec4<f32>(ws[b], ws[b + 1u], ws[b + 2u], ws[b + 3u]));\n    }\n}\n";
+            continue;
+        }
         s += "    if (lane == 0u) {\n";
         for t in 0..tokens {
             s += &format!("        if (nt > {t}u) {{\n            let y = j2.z + (tok + {t}u) * j2.w + base;\n");
@@ -1210,9 +1241,6 @@ fn row_kernels() -> String {
             s += "        }\n";
         }
         s += "    }\n}\n";
-    }
-    for &(name, up, per, ahead) in &EXPERT_KERNELS {
-        s += &expert_kernel(name, up, per, ahead);
     }
     s
 }
@@ -1263,36 +1291,13 @@ static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The holder after a failed call: the caches belong to no conversation.
 const NOBODY: u64 = u64::MAX;
 
-fn source(cfg: &Cfg, segs: usize, array: bool, has_sg: bool) -> String {
+/// What a stack's kernels stand on: its constants, the bindings of `segs` weight buffers, the sums, the shared kernels.
+fn frame(consts: &[(&str, usize)], segs: usize, array: bool, has_sg: bool) -> String {
     let mut s = String::new();
     if array {
         s += "enable wgpu_binding_array;\nstruct Seg { v: array<vec4<u32>> };\n";
     }
-    for (n, v) in [
-        ("H", cfg.dim),
-        ("HF", cfg.dim / 4),
-        ("NR", cfg.num_residuals),
-        ("NH", cfg.mqa_heads),
-        ("KVH", cfg.mqa_kv_heads),
-        ("HD", cfg.mqa_hd),
-        ("NI", cfg.ix_nh),
-        ("NI_S", cfg.ix_nh.next_multiple_of(4)),
-        ("ID", cfg.ix_hd),
-        ("ITOPK", cfg.ix_topk),
-        ("QKH", cfg.gdp_qk_heads),
-        ("VH", cfg.gdp_v_heads),
-        ("VH_S", cfg.gdp_v_heads.next_multiple_of(4)),
-        ("VB_S", (cfg.gdp_v_heads * cfg.gdp_nh).next_multiple_of(4)),
-        ("QK_HD", cfg.gdp_qk_hd),
-        ("V_HD", cfg.gdp_v_hd),
-        ("GNH", cfg.gdp_nh),
-        ("CONVK", cfg.gdp_conv_k),
-        ("LAT", cfg.latent_dim),
-        ("INTER", cfg.exp_hidden_dim),
-        ("NE", cfg.num_experts),
-        ("NE_S", cfg.num_experts.next_multiple_of(4)),
-        ("TOPK", cfg.top_k),
-    ] {
+    for (n, v) in consts {
         s += &format!("const {n}: u32 = {v}u;\n");
     }
     if array {
@@ -1412,25 +1417,61 @@ fn source(cfg: &Cfg, segs: usize, array: bool, has_sg: bool) -> String {
                   return best;\n\
               }\n";
     }
-    s += SRC;
+    s += STACK;
     if has_sg {
         s += &row_kernels();
     }
     s
 }
 
+fn source(cfg: &Cfg, segs: usize, array: bool, has_sg: bool) -> String {
+    let consts = [
+        ("H", cfg.dim),
+        ("HF", cfg.dim / 4),
+        ("NR", cfg.num_residuals),
+        ("NH", cfg.mqa_heads),
+        ("KVH", cfg.mqa_kv_heads),
+        ("HD", cfg.mqa_hd),
+        ("NI", cfg.ix_nh),
+        ("NI_S", cfg.ix_nh.next_multiple_of(4)),
+        ("ID", cfg.ix_hd),
+        ("ITOPK", cfg.ix_topk),
+        ("QKH", cfg.gdp_qk_heads),
+        ("VH", cfg.gdp_v_heads),
+        ("VH_S", cfg.gdp_v_heads.next_multiple_of(4)),
+        ("VB_S", (cfg.gdp_v_heads * cfg.gdp_nh).next_multiple_of(4)),
+        ("QK_HD", cfg.gdp_qk_hd),
+        ("V_HD", cfg.gdp_v_hd),
+        ("GNH", cfg.gdp_nh),
+        ("CONVK", cfg.gdp_conv_k),
+        ("LAT", cfg.latent_dim),
+        ("INTER", cfg.exp_hidden_dim),
+        ("NE", cfg.num_experts),
+        ("NE_S", cfg.num_experts.next_multiple_of(4)),
+        ("TOPK", cfg.top_k),
+    ];
+    let mut s = frame(&consts, segs, array, has_sg);
+    s += SRC;
+    if has_sg {
+        for &(name, up, per, ahead) in &EXPERT_KERNELS {
+            s += &expert_kernel(name, up, per, ahead);
+        }
+    }
+    s
+}
+
 fn pipelines(
     c: &Ctx,
-    cfg: &Cfg,
+    source: String,
+    entries: &[&str],
     segs: usize,
     array: bool,
-    has_sg: bool,
 ) -> Res<(Vec<wgpu::ComputePipeline>, [wgpu::BindGroupLayout; 2])> {
     let dev = &c.device;
     let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nemochonk-wgpu"),
-        source: wgpu::ShaderSource::Wgsl(source(cfg, segs, array, has_sg).into()),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     let buf = |binding: u32, ty: wgpu::BufferBindingType, dynamic: bool, count: Option<u32>| {
         wgpu::BindGroupLayoutEntry {
@@ -1469,7 +1510,7 @@ fn pipelines(
         bind_group_layouts: &[Some(&bgl[0]), Some(&bgl[1])],
         immediate_size: 0,
     });
-    let pipes = ENTRY[..if has_sg { KERNELS } else { KERNELS - SG_KERNELS }]
+    let pipes = entries
         .iter()
         .map(|e| {
             dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1483,7 +1524,7 @@ fn pipelines(
         })
         .collect();
     match pollster::block_on(scope.pop()) {
-        Some(e) => Err(format!("nemochonk WGSL build failed: {e}")),
+        Some(e) => Err(format!("WGSL build failed: {e}")),
         None => Ok((pipes, bgl)),
     }
 }
@@ -1831,6 +1872,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
             largest: bank_need.iter().flatten().copied().max().unwrap_or(1).max(1),
             need: bank_need,
             experts: bank_experts,
+            twin: Vec::new(),
             width: bank_width,
             slot_of: (0..moe_ord).map(|_| vec![FULL; cfg.num_experts]).collect(),
             owner: vec![None; n_slots],
@@ -1852,7 +1894,8 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
     let has_sg = c.device.features().contains(wgpu::Features::SUBGROUP)
         && c.bake_sg.is_some()
         && std::env::var("CMF_NC_SUBGROUP").as_deref() != Ok("0");
-    let (pipes, bgl) = pipelines(c, cfg, total_segs, array, has_sg)?;
+    let entries = &ENTRY[..if has_sg { KERNELS } else { KERNELS - SG_KERNELS }];
+    let (pipes, bgl) = pipelines(c, source(cfg, total_segs, array, has_sg), entries, total_segs, array)?;
     let q4_experts = has_sg && bank.as_ref().is_some_and(|b| b.experts.iter().flatten().all(|e| (e.2, e.3) == (0, 0)));
     let prm_cap = 2048usize;
     let mk_buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {

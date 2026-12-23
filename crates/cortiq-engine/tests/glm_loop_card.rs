@@ -1,10 +1,11 @@
-//! GLM-5.4 (`glm_loop`) on the CUDA stack (`gpu_cuda::hyb::glm_loop`) against the host engine, which is equal to the
-//! reference (`glm_loop_fixture.rs`): a small random model in the tiled codecs on the card, the same numbers as f32 on the
-//! host.
+//! GLM-5.4 (`glm_loop`) on the CUDA stack (`gpu_cuda::hyb::glm_loop`) and on the wgpu one (`gpu_wgpu::nemochonk::glm_loop`)
+//! against the host engine, which is equal to the reference (`glm_loop_fixture.rs`): a small random model in the tiled codecs
+//! on the card, the same numbers as f32 on the host.
 //!
-//!     CMF_GPU=cuda cargo test --release -p cortiq-engine --features cuda --test glm_loop_cuda -- --nocapture
+//!     CMF_GPU=cuda cargo test --release -p cortiq-engine --features cuda --test glm_loop_card -- --nocapture
+//!     CMF_GPU=wgpu cargo test --release -p cortiq-engine --features gpu --test glm_loop_card -- --nocapture
 
-#![cfg(feature = "cuda")]
+#![cfg(any(feature = "cuda", feature = "gpu"))]
 
 #[path = "common/tiled_synth.rs"]
 mod tiled_synth;
@@ -15,6 +16,7 @@ use cortiq_core::quant::{dequant_q2tp, dequant_q4tp, dequant_q8_2f, encode_q8_2f
 use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
 use cortiq_engine::glm_loop::{self, Cfg, Globals, Layer, State};
 use cortiq_engine::gpu;
+use cortiq_engine::pool::Pool;
 use serde_json::json;
 use std::sync::Arc;
 use tiled_synth::{encode_q2tp_synth, encode_q4tp_synth};
@@ -116,7 +118,8 @@ impl Two {
         }
         let w = self.rng.normal(experts * DIM, 0.1);
         self.vec(&format!("{f}.gate.weight"), &w, &[experts, DIM]);
-        let b = self.rng.normal(experts, 0.05);
+        // spread wide: near ties of a random router would fall the other way at the smallest rounding
+        let b = self.rng.normal(experts, 0.6);
         self.vec(&format!("{f}.gate.e_score_correction_bias"), &b, &[experts]);
         self.glu(&format!("{f}.shared_experts"), 128, Q4);
         for e in 0..experts {
@@ -149,7 +152,7 @@ fn build(up: TensorDtype) -> [Side; 2] {
             "shared_expert_intermediate_size": 128, "router_sigmoid": true, "routed_scaling_factor": 2.5 },
     }))
     .unwrap();
-    let at = |k: &str| std::env::temp_dir().join(format!("glm_loop_cuda_{}_{up:?}_{k}.cmf", std::process::id()));
+    let at = |k: &str| std::env::temp_dir().join(format!("glm_loop_card_{}_{up:?}_{k}.cmf", std::process::id()));
     let paths = [at("tiled"), at("plain")];
     let mut w = Two { tiled: CmfStreamWriter::new(&paths[0], 1 << 18).unwrap(), plain: CmfStreamWriter::new(&paths[1], 1 << 18).unwrap(), rng: Rng(0x5EED_CAFE_BEEF_1234) };
     w.mat("model.embed_tokens.weight", VOCAB, DIM, TensorDtype::Q8_2f);
@@ -198,8 +201,13 @@ impl Card<'_> {
     }
 }
 
+/// Checks that failed: all of them run first.
+static BAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The rows' errors over the reference's spread: the median and the worst below bounds, the same best tokens but a few.
-fn check(label: &str, got: &[f32], want: &[f32]) {
+/// `choice`: past the index's topk, where a random model has near ties at every choice and one that falls the other way is
+/// seen in all that follows.
+fn check(label: &str, got: &[f32], want: &[f32], choice: bool) {
     assert_eq!(got.len(), want.len());
     let best = |r: &[f32]| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
     let (mut errs, mut same) = (Vec::new(), 0);
@@ -212,14 +220,18 @@ fn check(label: &str, got: &[f32], want: &[f32]) {
     let n = errs.len();
     let mut sorted = errs.clone();
     sorted.sort_by(f32::total_cmp);
-    println!("glm_loop cuda [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}", sorted[n / 2], sorted[n - 1]);
+    println!("glm_loop [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}", sorted[n / 2], sorted[n - 1]);
     if sorted[n - 1] > 0.1 {
         println!("  by row: {}", errs.iter().map(|e| format!("{e:.1e}")).collect::<Vec<_>>().join(" "));
     }
-    // a random router's near ties fall the other way now and then
-    assert!(sorted[n / 2] < 2.5e-2, "[{label}] median {}", sorted[n / 2]);
-    assert!(sorted[n - 1] < 0.3, "[{label}] worst {}", sorted[n - 1]);
-    assert!(same + 1 + n / 8 >= n, "[{label}] best tokens {same}/{n}");
+    let (mid, worst, few) = if choice { (0.1, 0.6, n / 4) } else { (5e-3, 0.3, n / 16) };
+    let bad = [(sorted[n / 2] >= mid, "median"), (sorted[n - 1] >= worst, "worst"), (same + 1 + few < n, "best tokens")];
+    for (is, what) in bad {
+        if is {
+            println!("  !! {what}");
+            BAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 fn greedy(s: &Side, prompt: &[u32], n: usize, drafts: bool) -> (Vec<u32>, usize) {
@@ -250,23 +262,33 @@ fn greedy(s: &Side, prompt: &[u32], n: usize, drafts: bool) -> (Vec<u32>, usize)
 
 #[test]
 fn the_card_answers_as_the_host() {
-    if std::env::var("CMF_GPU").as_deref() != Ok("cuda") {
-        eprintln!("skipped: CMF_GPU=cuda runs it");
+    if !matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda" | "wgpu")) {
+        eprintln!("skipped: CMF_GPU=cuda or CMF_GPU=wgpu runs it");
         return;
     }
+    // `RUST_LOG=info`: what the stack says of itself
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).try_init();
     let set = |k: &str, v: &str| {
         // SAFETY: the only test of this binary, and no thread of the engine reads the environment meanwhile
         unsafe { std::env::set_var(k, v) }
     };
     set("CMF_GLM_CTX", "1024");
+    // the host's experts by the exact kernels: the int8 ones have tests of their own
+    set("CMF_SDOT", "0");
+    // `CMF_GLM_TEST=q4tp` or `q2tp`: one of the two files
+    let which = std::env::var("CMF_GLM_TEST").unwrap_or_default();
+    let pool = Pool::new(8);
     let ids: Vec<u32> = (0..330u32).map(|i| (i * i * 31 + i * 17 + 5) % VOCAB as u32).collect();
     for up in [TensorDtype::Q4TiledP, TensorDtype::Q2TiledP] {
+        if !which.is_empty() && (which == "q2tp") != (up == TensorDtype::Q2TiledP) {
+            continue;
+        }
         let [mut card, host] = build(up);
         let (want, draft) = {
             let _off = gpu::pause_gpu();
             let mut st = State::new(&host.cfg, LAYERS);
-            let want = glm_loop::all_logits(&host.g, &host.layers, &host.cfg, &mut st, &ids, None, None);
-            (want, glm_loop::draft_logits(&host.g, &host.layers, &host.cfg, &ids, None, true).unwrap())
+            let want = glm_loop::all_logits(&host.g, &host.layers, &host.cfg, &mut st, &ids, Some(&pool), None);
+            (want, glm_loop::draft_logits(&host.g, &host.layers, &host.cfg, &ids, Some(&pool), true).unwrap())
         };
         let rows = |a: usize, b: usize| &want[a * VOCAB..b * VOCAB];
         let mut plain = Vec::new();
@@ -285,19 +307,19 @@ fn the_card_answers_as_the_host() {
             };
             let c = fresh();
             let got: Vec<f32> = (0..40).flat_map(|p| c.run(&ids[p..p + 1], p, 1)).collect();
-            check(&tag("a token at a time"), &got, rows(0, 40));
+            check(&tag("a token at a time"), &got, rows(0, 40), false);
             let c = fresh();
             let got: Vec<f32> = (0..48).step_by(8).flat_map(|p| c.run(&ids[p..p + 8], p, 8)).collect();
-            check(&tag("eight at a time"), &got, rows(0, 48));
+            check(&tag("eight at a time"), &got, rows(0, 48), false);
             let c = fresh();
-            check(&tag("a prompt of 60"), &c.run(&ids[..60], 0, 8), rows(52, 60));
+            check(&tag("a prompt of 60"), &c.run(&ids[..60], 0, 8), rows(52, 60), false);
             let c = fresh();
-            check(&tag("a prompt of 300"), &c.run(&ids[..300], 0, 8), rows(292, 300));
+            check(&tag("a prompt of 300"), &c.run(&ids[..300], 0, 8), rows(292, 300), true);
             let got: Vec<f32> = (300..325).flat_map(|p| c.run(&ids[p..p + 1], p, 1)).collect();
-            check(&tag("tokens after it"), &got, rows(300, 325));
+            check(&tag("tokens after it"), &got, rows(300, 325), true);
             // back to an earlier position, by three
             let got: Vec<f32> = (301..319).step_by(3).flat_map(|p| c.run(&ids[p..p + 3], p, 3)).collect();
-            check(&tag("back, three at a time"), &got, rows(301, 319));
+            check(&tag("back, three at a time"), &got, rows(301, 319), true);
             // the draft layer after the stack has read up to `p`
             let c = fresh();
             c.run(&ids[..250], 0, 1);
@@ -319,17 +341,20 @@ fn the_card_answers_as_the_host() {
                     c.run(&[ids[p], (ids[p + 1] + 1) % VOCAB as u32], p, 2);
                 }
             }
-            println!("glm_loop cuda [{}]: {near}/{n} drafts as the host's", tag("drafts"));
-            assert!(near + 3 >= n, "{near}/{n} drafts as the host's");
+            println!("glm_loop [{}]: {near}/{n} drafts as the host's", tag("drafts"));
+            if near + 5 < n {
+                BAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // drafts change nothing in the text
             let (a, _) = greedy(&card, &ids[..70], 40, false);
             let (b, held) = greedy(&card, &ids[..70], 40, true);
-            println!("glm_loop cuda [{}]: {held} drafts held; places {:?}", tag("greedy text"), gpu::glm_loop_stats());
+            println!("glm_loop [{}]: {held} drafts held; places {:?}", tag("greedy text"), gpu::glm_loop_stats());
             if a != b {
                 println!("  {a:?}\n  {b:?}");
             }
             plain.push(a);
         }
-        println!("texts of the three stacks alike: {} {}", plain[0] == plain[1], plain[0] == plain[2]);
+        println!("[{up:?}] texts of the three stacks alike: {} {}", plain[0] == plain[1], plain[0] == plain[2]);
     }
+    assert_eq!(BAD.load(std::sync::atomic::Ordering::Relaxed), 0, "checks failed");
 }

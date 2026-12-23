@@ -3508,6 +3508,10 @@ pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop:
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::glm_loop_forward(g, layers, cfg, id, ids, pos, want, logits, pics);
     }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::forward(g, layers, cfg, id, ids, pos, want, logits, pics);
+    }
     let _ = (g, layers, cfg, id, ids, pos, want, logits, pics);
     false
 }
@@ -3519,6 +3523,10 @@ pub fn glm_loop_draft(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::L
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::glm_loop_draft(g, layers, cfg, id, token, pos, k, pics, go_on);
     }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::draft(g, layers, cfg, id, token, pos, k, pics, go_on);
+    }
     let _ = (g, layers, cfg, id, token, pos, k, pics, go_on);
     Vec::new()
 }
@@ -3529,6 +3537,10 @@ pub fn glm_loop_stats() -> Option<([u64; 3], usize, usize)> {
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::glm_loop_stats();
     }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::stats();
+    }
     None
 }
 
@@ -3537,6 +3549,10 @@ pub fn glm_loop_holds(id: u64) -> bool {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::glm_loop_holds(id);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::holds(id);
     }
     let _ = id;
     false

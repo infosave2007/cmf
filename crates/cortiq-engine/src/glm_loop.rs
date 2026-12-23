@@ -621,6 +621,70 @@ fn moe(m: &Moe, cfg: &Cfg, li: usize, x: &[f32], n: usize, pool: Option<&Pool>) 
     out
 }
 
+/// The rows of `xs` through the experts a card does not hold: `away`, (expert, row) in the experts' order; a row of output each.
+pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[&[f32]]) -> Result<Vec<f32>, String> {
+    use crate::qtensor::{HostBatch, float_activations_scope, tiledp_matmat_host_own_then};
+    const OUT: &str = "an expert outside the file";
+    let (dim, inter, total) = (cfg.dim, cfg.moe_inter, away.len());
+    let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &(e, r) in away {
+        match sets.last_mut() {
+            Some((l, rows)) if *l == e => rows.push(r),
+            _ => sets.push((e, vec![r])),
+        }
+    }
+    let Some(first) = sets.first() else { return Ok(Vec::new()) };
+    let model = moe.experts[first.0][0].model_arc().ok_or(OUT)?;
+    let held = crate::nemochonk_host::ExpertBytes::of(&model);
+    let pool = crate::nemochonk_host::host_pool();
+    // y = W x of matrix `j` of every expert, its rows' outputs one after another
+    let run = |j: usize, xs: &[&[f32]], offs: &[Vec<usize>], out: &mut [f32], rows: usize| -> Result<(), String> {
+        let mut rest = &mut *out;
+        let mut batch = Vec::with_capacity(sets.len());
+        let mut exact = true;
+        for ((e, _), x_offs) in sets.iter().zip(offs) {
+            let w = &moe.experts[*e][j];
+            let dtype = w.model_dtype().ok_or(OUT)?;
+            exact = dtype == cortiq_core::TensorDtype::Q4TiledP;
+            let (own, tail) = rest.split_at_mut(x_offs.len() * rows);
+            rest = tail;
+            batch.push(HostBatch { dtype, bytes: held.get(w.model_idx().ok_or(OUT)?), rows, x_offs, out: own });
+        }
+        let done = match exact {
+            true => float_activations_scope(|| tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), true, None)),
+            false => tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), false, None),
+        };
+        if !done {
+            // no kernel for the codec here: the tensors' own way
+            let mut to = out.chunks_exact_mut(rows);
+            for ((e, _), x_offs) in sets.iter().zip(offs) {
+                for (&x, y) in x_offs.iter().zip(&mut to) {
+                    moe.experts[*e][j].matvec(xs[x], y, Some(pool));
+                }
+            }
+        }
+        Ok(())
+    };
+    let offs: Vec<Vec<usize>> = sets.iter().map(|s| s.1.clone()).collect();
+    let (mut g, mut u, mut y) = (vec![0f32; total * inter], vec![0f32; total * inter], vec![0f32; total * dim]);
+    run(0, xs, &offs, &mut g, inter)?;
+    run(1, xs, &offs, &mut u, inter)?;
+    for (g, u) in g.iter_mut().zip(&u) {
+        *g *= u / (1.0 + (-*g).exp());
+    }
+    let mids: Vec<&[f32]> = g.chunks_exact(inter).collect();
+    let mut at = 0;
+    let own: Vec<Vec<usize>> = sets
+        .iter()
+        .map(|s| {
+            at += s.1.len();
+            (at - s.1.len()..at).collect()
+        })
+        .collect();
+    run(2, &mids, &own, &mut y, dim)?;
+    Ok(y)
+}
+
 struct Rows<'a> {
     n: usize,
     pos0: usize,
