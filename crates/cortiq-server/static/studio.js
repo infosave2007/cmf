@@ -65,7 +65,15 @@ const studio = (() => {
     try { j = await getJson("/v1/cortiq/media"); } catch { if (makers) return; j = {}; }
     const was = JSON.stringify(makers);
     [makers, kept, installs] = [j.makers || [], j.kept !== false, j.installing != null];
-    if (JSON.stringify(makers) !== was) { settle(); drawChat(); drawn["add-list"] = null; drawShelf(); }
+    if (JSON.stringify(makers) !== was) {
+      const old = mode;
+      settle();
+      // The model of the mode was deleted: the same as a change of the mode.
+      if (mode !== old && was !== "null") pick(mode);
+      else drawChat();
+      drawn["add-list"] = null;
+      drawShelf();
+    }
     if (j.installing && !coming().length) watch();
   }
 
