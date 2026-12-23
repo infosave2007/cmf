@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- GLM-5.4 (`glm_loop`, 754B): the looped stack, latent attention with its index of 2,048 positions, 256 routed experts a layer,
+  the draft layer, pictures and the chat template, on the processor, on CUDA and on Vulkan. The card holds the busiest experts by a
+  routing profile (`<model>.profile`) and takes in those an answer turns to; the processor computes the others meanwhile.
+- `cortiq glmloop-part` and `cortiq glmloop-join`: GLM-5.4's 780 GB release packed a layer at a time, from the shards that hold
+  the layer, and one file laid out from the parts, with all experts or cut to the ones a list keeps (`--keep`).
+
 ## [0.9.64] — 2026-12-23
 
 ### Changed
