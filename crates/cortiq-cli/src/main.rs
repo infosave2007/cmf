@@ -13152,6 +13152,10 @@ async fn cmd_info(model_path: &str, tensors: Option<&str>) -> anyhow::Result<()>
                 m.num_layers
             ),
             (Some(m), None) => format!("{} block(s), shared embed+lm_head", m.num_layers),
+            // GLM-5.4's draft layer is known by its tensors, the header does not describe it
+            (None, _) if model.tensor("model.mtp.0.eh_proj.weight").is_some() => {
+                "1 block(s), shared embed+lm_head".to_string()
+            }
             (None, _) => "—".to_string(),
         }
     );
