@@ -1006,12 +1006,20 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NC_MTP_CACHE_ONLY=0` | CUDA：NemoChonk 的草稿层对不产生草稿的行（提示词、已被接受的草稿）也计算专家；默认只为这些行填充自己的注意力缓存 |
 | `CMF_NC_ROWS=N` | CUDA：NemoChonk 每次读取提示词的行数，最多 2048：40 GB 及以上的显卡为 512，否则为 128。块越大，留给显卡上专家的空间越少 |
 | `CMF_NC_CPU_EXACT=0\|1` | NemoChonk `q4tp` 未命中时的精确 AVX2+FMA float CPU 解码（在支持 AVX2+FMA 的 x86_64 上默认开启） |
+| `CMF_NC_SHORT_PANELS=0\|1` | CUDA 上的 NemoChonk：当一个 CPU 端的 `q4tp` 专家处理 2–7 行提示词时，AVX2+FMA 让多行共用一次权重解包。不改变激活精度。仅在 Volta（V100）上默认开启 |
+| `CMF_NC_SPAN=N` | CUDA：NemoChonk 把长提示词的多少行先全部通过一层再进入下一层，最多 32768（0：按 `CMF_NC_ROWS` 的块逐块通过所有层）。每段中一层的每个专家最多经过总线一次：使用最多的送到显卡 1–3，使用最少的由处理器计算。多张 40 GB 以下的显卡默认 16384，其他情况为 0；此时 `CMF_NC_ROWS` 为 1024 |
+| `CMF_NC_SPAN_AHEAD=0`、`CMF_NC_SPAN_SEATS=N`、`CMF_NC_SPAN_WIDE=N`、`CMF_NC_SPAN_KEEP=0` | 每段的运行方式：主干一次一个块而不是两个；同时送往一张显卡的专家数（8）；专家从多少行起整体解包做矩阵乘法（4）；送来的专家不留在显卡上 |
+| `CMF_NC_DMA=0` | 内存中的专家不为总线锁页。默认在提示词分段读取且它们不超过内存 3/4 时锁页 |
+| `CMF_NC_ELASTIC=0\|1` | 对话上下文（`CMF_MAX_SEQ`）和长提示词的显存按需从显卡上的专家位置取用，用完归还，而不是启动时预留。多张 40 GB 以下的显卡默认开启 |
 | `CMF_NC_CPU_THREADS=N` | 计算不在显卡上的 NemoChonk 专家的处理器线程数（不含调用线程）：默认使用为整个程序设置的数目（`CMF_THREADS`，即设置页上的“处理器线程”）；未设置时，机器有 40 个以上线程则为一半减一，否则最多 10 |
-| `CMF_NC_HOST_GB=N` | 为不在任何显卡上的 NemoChonk 专家保留的内存（GB；CUDA 与 Vulkan，Linux）：有路由画像时在后台一次读入，此后不再读磁盘。默认在文件大于页缓存容量、且仍有五分之一内存空闲时保留全部；`0` 关闭 |
+| `CMF_NC_HOST_GB=N` | 为 NemoChonk 专家保留的内存（GB；CUDA 与 Vulkan，Linux）：有路由画像时在后台一次读入，此后不再读磁盘。默认在文件大于页缓存容量、且仍有五分之一内存空闲时保留所有不在显卡上的专家，并在内存允许时再保留显卡上专家的一半（`heat`；`lfu` 时较少）：只有在内存中有副本的专家才能让出显卡上的位置；`0` 关闭 |
 | `CMF_NC_WGPU_HOST=0` | Vulkan：不在显卡上的 NemoChonk 专家读入显卡，与 0.9.60 及以前相同；默认由处理器计算 |
-| `CMF_NC_PROMO_Q=N`、`CMF_NC_PROMO_PREFILL_Q=N` | 每一步、每个提示块最多可把多少个专家移入已满的 NemoChonk 缓存：CUDA 为每张卡同时排队的数量（8 和 48），Vulkan 为每层的数量（4 和 16） |
+| `CMF_NC_PROMO_Q=N`、`CMF_NC_PROMO_PREFILL_Q=N` | 每一步、每个提示块最多可把多少个专家移入已满的 NemoChonk 缓存：CUDA 为每张卡同时排队的数量（`CMF_NC_CACHE_POLICY=heat` 时为 3，其他为 8 和 48），Vulkan 为每层的数量（4 和 16） |
 | `CMF_NC_PREFETCH=0\|1` | NemoChonk 零样本前瞻专家预取（默认关闭：复制会拖慢显卡；开启时使用 `CMF_NC_PREFETCH_M=16`，`CMF_NC_PREFETCH_MIN_LAYER=16`） |
-| `CMF_NC_CACHE_AGE=N` | NemoChonk 的专家缓存每个槽位每 N 次选取就把使用计数减半：N 越小，越快适应话题变化，搬运的专家也越多（默认 160） |
+| `CMF_NC_CACHE_POLICY=heat\|lfu\|lru` | NemoChonk 的显卡保留哪些专家（CUDA）。`heat`（多张 40 GB 以下显卡时的默认值）：最近使用最多的专家，计数在 `CMF_NC_HEAT_STEPS` 步（30）内衰减，并带少量长期记录；专家的热度达到现有专家的 `CMF_NC_HEAT_MARGIN` 倍（1.3）时取代它，每层每步最多 `CMF_NC_HEAT_CAP` 个（8）。`lfu`（其他情况的默认值）：整数计数，定期减半；`lru`：最近使用 |
+| `CMF_NC_CACHE_AGE=N` | 整数计数（`lfu`）每个槽位每 N 次选取减半：N 越小，越快适应话题变化，搬运的专家也越多（`CMF_NC_CACHE_POLICY=lfu` 时为 160） |
+| `CMF_NC_SHARE_PLACES=0` |（`heat` 时）NemoChonk 的每一层保留启动时分到的专家位置；默认位置由所有层共用：每步之后，缺少的专家取代所有层中最冷的专家 |
+| `CMF_NC_TOPICS=0` |（`heat` 时）NemoChonk 的显卡不做预判。默认在路由画像旁保存以往回答对专家的使用情况（`<画像>.topics`，1.4 MB，随 `CMF_NC_PROFILE_SAVE` 写入，最多 96 个回答），并把与当前回答相似的那些回答所用的专家提前送到显卡，每步最多 `CMF_NC_TOPICS_AHEAD`（8）个 |
 | `CMF_NC_PIN=P` | 每层缓存中使用最多的 P % 专家始终留在显卡上，加载后其文件页归还系统，使页缓存保存由主机计算的专家（需要路由配置文件；默认 0：关闭） |
 | `CMF_NC_FULL_EXPERTS=1` | `cortiq convert` 保留 NemoChonk 的失效神经元。默认写入专家时去掉 `w2` 中整列为零的神经元，Flash 文件因此小 15 %，回答不变；这样的文件需要本版本或更新的版本才能打开 |
 | `CMF_HOST_AVX512=0` | 主机上的专家行不使用 AVX-512，改用原来的 AVX2 和 FMA（默认：处理器支持时使用 AVX-512） |
@@ -1019,6 +1027,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NC_PROFILE=<路径>`、`CMF_NC_PROFILE_SAVE=<路径>` | 加载/保存 NemoChonk 路由画像以预热显存缓存槽位（自动加载 `<model>.nc_profile`；`0` 关闭） |
 | `CMF_NC_DYNAMIC_SLOTS=0\|1` | 加载路由画像后，每层获得的显存缓存槽位数等于该层专家在所有层最常用专家中的个数（默认开启；0：各层相同） |
 | `CMF_NC_ROUTE_FIRST=0` | NemoChonk 像以前一样在注意力投影之后才选择该层专家 |
+| `CMF_NC_PROJ_PEERS=0` | 每张显卡各算 NemoChonk 混合器投影的一部分；默认在三张及以上 40 GB 以下显卡时由其余显卡在第一张选择专家的同时完成 |
 | `CMF_NC_SPLIT_SHARED=0` | NemoChonk 的共享专家留在第一张显卡上；默认在三张及以上显卡时由其余显卡各存一部分行 |
 | `CMF_NC_STAT=1` | 每 64 步打印一次 NemoChonk 解码步骤的时间分布 |
 | `CMF_NC_KT=N` | 对 NemoChonk 每第 N 个草稿轮次的每个内核计时；配合 `CMF_KT_LINE=1` 为每次启动打印一行：显卡、内核、开始时间和时长（微秒） |

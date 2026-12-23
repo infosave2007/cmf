@@ -38,6 +38,8 @@ pub struct SamplerScratch {
     /// Set by `sparse_distribution_into`: the top-p nucleus closed inside
     /// the candidates (false = the candidate cap cut it short).
     sparse_cut: bool,
+    /// Draw rows alike one after another ([`near_topk`]): how far below its largest value the last row's k-th lay. 0: off.
+    pub near: f32,
 }
 
 impl SamplerScratch {
@@ -660,7 +662,9 @@ pub fn sparse_distribution_into(
         1.0
     };
     let mut cand = std::mem::take(&mut scratch.cand);
-    par_topk(pool, src, k, &mut cand, &mut scratch.cand_parts);
+    if !(scratch.near > 0.0 && near_topk(pool, src, k, &mut cand, &mut scratch.cand_parts, &mut scratch.near)) {
+        par_topk(pool, src, k, &mut cand, &mut scratch.cand_parts);
+    }
     // `cand` is by value descending, ties by id — the top-k AND every tie
     // at the k-th place, as the dense chain keeps them.
     let ok = if let Some(&(_, lmax)) = cand.first().filter(|c| c.1.is_finite()) {
@@ -819,6 +823,78 @@ fn par_topk(
             *out = all;
         }
     }
+}
+
+/// What [`par_topk`] gives, for rows of one text: one pass gathers what lies no further below the largest value than the
+/// last row's k-th did, and a little more, so that a few hundred values are ordered and not k of every grain (1 ms for
+/// 131k values and fifteen threads). False: a row [`par_topk`] has rules for (ties past its cap, values that are no numbers).
+fn near_topk(
+    pool: Option<&crate::pool::Pool>,
+    src: &[f32],
+    k: usize,
+    out: &mut Vec<(u32, f32)>,
+    parts: &mut Vec<Vec<(u32, f32)>>,
+    near: &mut f32,
+) -> bool {
+    let n = src.len();
+    let grain = crate::pool::grain_for(n, pool.map_or(0, |p| p.n_workers()) + 1);
+    let ng = n.div_ceil(grain);
+    parts.resize_with(ng.max(parts.len()), Vec::new);
+    let pp = crate::pool::SendMutT::new(parts.as_mut_ptr());
+    let each = |f: &(dyn Fn(&[f32], usize, &mut Vec<(u32, f32)>) + Sync)| {
+        let run = |s: usize, e: usize| {
+            // SAFETY: grain g is written by exactly one range (start = g * grain) and `parts` outlives the joined dispatch.
+            let slot = unsafe { &mut *pp.at(s / grain) };
+            slot.clear();
+            f(&src[s..e], s, slot);
+        };
+        match pool {
+            Some(p) if n >= PAR_MIN => p.run_rows(n, &run),
+            _ => (0..ng).for_each(|g| run(g * grain, ((g + 1) * grain).min(n))),
+        }
+    };
+    each(&|v, s, slot| {
+        let mut lanes = [f32::NEG_INFINITY; 16];
+        let mut chunks = v.chunks_exact(16);
+        for c in &mut chunks {
+            for (m, &x) in lanes.iter_mut().zip(c) {
+                *m = if x > *m { x } else { *m };
+            }
+        }
+        let max = chunks.remainder().iter().chain(&lanes).fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+        slot.push((s as u32, max));
+    });
+    // SAFETY: the dispatch is joined; nobody else holds the slots.
+    let slots = |g: usize| unsafe { &*pp.at(g) };
+    let max = (0..ng).map(|g| slots(g)[0].1).fold(f32::NEG_INFINITY, f32::max);
+    let mut below = 1.1 * *near + 0.25;
+    while max.is_finite() && below < 200.0 {
+        let floor = max - below;
+        each(&|v, s, slot| {
+            for (i, c) in v.chunks(16).enumerate() {
+                if c.iter().fold(false, |any, &x| any | (x >= floor)) {
+                    slot.extend(c.iter().zip((s + i * 16) as u32..).filter(|&(&x, _)| x >= floor).map(|(&x, id)| (id, x)));
+                }
+            }
+        });
+        if (0..ng).map(|g| slots(g).len()).sum::<usize>() < k {
+            below *= 1.5;
+            continue;
+        }
+        out.clear();
+        (0..ng).for_each(|g| out.extend_from_slice(slots(g)));
+        let by_value_desc = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let kth = out.select_nth_unstable_by(k - 1, by_value_desc).1.1;
+        out.retain(|c| c.1 >= kth);
+        if out.len() >= k * 4 + 64 {
+            break;
+        }
+        out.sort_unstable_by(by_value_desc);
+        *near = (max - kth).max(1e-3);
+        return true;
+    }
+    out.clear();
+    false
 }
 
 /// Σ exp((l − lmax)/t) over the vocab, per-grain partials summed in
@@ -1396,6 +1472,50 @@ fn categorical_sample(probs: &[f32], r: f32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_quick_choice_of_the_largest_is_the_slow_one() {
+        let pool = crate::pool::Pool::new(3);
+        let mut rng = super::SplitMix64::new(7);
+        let (mut near, mut parts) = (4.0f32, Vec::new());
+        for round in 0..40 {
+            let wide = if round % 3 == 0 { 30.0 } else { 6.0 };
+            let mut row: Vec<f32> = (0..70_000 + round * 7).map(|_| (rng.next_f32().max(1e-9).ln() * -wide).sqrt()).collect();
+            if round % 4 == 1 {
+                // values that meet at the k-th place
+                row.iter_mut().for_each(|x| *x = (*x * 200.0).round() / 200.0);
+            }
+            if round % 5 == 2 {
+                row[100..300].fill(f32::NEG_INFINITY);
+            }
+            for (k, pool) in [(256, Some(&pool)), (20, Some(&pool)), (256, None)] {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                super::par_topk(pool, &row, k, &mut a, &mut parts);
+                if super::near_topk(pool, &row, k, &mut b, &mut parts, &mut near) {
+                    assert!(a == b, "round {round}, k {k}: {} and {}", a.len(), b.len());
+                } else {
+                    assert!(a.len() >= k * 4, "round {round}, k {k}: given up at {}", a.len());
+                }
+            }
+        }
+        let flat = vec![1.0f32; 70_000];
+        assert!(!super::near_topk(None, &flat, 256, &mut Vec::new(), &mut parts, &mut near));
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_quick_choice_takes_less() {
+        let pool = crate::pool::Pool::new(7);
+        let mut rng = super::SplitMix64::new(7);
+        let row: Vec<f32> = (0..131_072).map(|_| (rng.next_f32().max(1e-9).ln() * -8.0).sqrt()).collect();
+        let (mut near, mut parts, mut out) = (4.0f32, Vec::new(), Vec::new());
+        let t = std::time::Instant::now();
+        (0..200).for_each(|_| super::par_topk(Some(&pool), &row, 256, &mut out, &mut parts));
+        let slow = t.elapsed();
+        let t = std::time::Instant::now();
+        (0..200).for_each(|_| assert!(super::near_topk(Some(&pool), &row, 256, &mut out, &mut parts, &mut near)));
+        println!("{:.3} ms -> {:.3} ms", slow.as_secs_f64() * 5.0, t.elapsed().as_secs_f64() * 5.0);
+    }
+
     /// The four-lane argmax against the obvious scalar one, including the
     /// tie rule: `max_by` keeps the LAST of several equal maxima, and a
     /// lane split that quietly picked the first would move greedy output on

@@ -1053,7 +1053,7 @@ fn gpu_matches_cpu_q8_2f() {
         );
         assert!(ok_pref, "{name}: GPU spec prefix failed");
         let mut dev_ids = Vec::new();
-        let mut spec_logits = Vec::new();
+        let mut spec_logits = cortiq_engine::nemochonk::LogitRows::default();
         let ok_sv = cortiq_engine::gpu::nemochonk_spec_verify(
             &g,
             &layers,
@@ -1090,7 +1090,7 @@ fn gpu_matches_cpu_q8_2f() {
             prefix.len(),
             true,
             &mut dev_ids,
-            &mut tmp_l,
+            &mut cortiq_engine::nemochonk::LogitRows::default(),
             None,
         );
         assert!(ok_sv_g, "{name}: GPU spec_verify greedy failed");
@@ -1337,7 +1337,7 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
             None,
         ));
         let mut dev_ids = Vec::new();
-        let mut spec_logits = Vec::new();
+        let mut spec_logits = cortiq_engine::nemochonk::LogitRows::default();
         assert!(cortiq_engine::gpu::nemochonk_spec_verify(
             &g,
             &layers,
@@ -1408,6 +1408,52 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
     eprintln!(
         "[PASS] {name} cache_spec_parity: tok_diff={tok_diff:.6} spec_diff={spec_diff:.6} rb_diff={back_diff:.6} cache=(hits={hits},misses={misses},promos={promos},pf_sent={pf_sent})"
     );
+}
+
+/// A prompt longer than a step's rows, then single tokens after it, against the processor token by token; heads of the
+/// published models' sizes, for these have kernels of their own. With `CMF_NC_SPAN=64 CMF_NC_ROWS=32` the prompt goes a layer
+/// at a time (`gpu_cuda/hyb/nemochonk/span.rs`), with `CMF_NC_CACHE_SLOTS=2` experts come over the bus meanwhile, with
+/// `CMF_NC_SPAN_WIDE=1` all of them are unpacked.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_a_long_prompt_matches_the_processor() {
+    use cortiq_engine::nemochonk::State;
+    let Some(_turn) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("cmf_nc_long_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, q4, q2, narrow) in [("q4tp", true, false, false), ("narrow q4tp", true, false, true), ("narrow q2tp-v2", true, true, true)] {
+        let mut geom = card_geom("logit", Some(-20.0));
+        (geom.use_q4tp_experts, geom.use_q2tp_experts, geom.narrow) = (q4, q2, narrow);
+        (geom.gdp_qk_heads, geom.gdp_qk_hd, geom.gdp_v_hd) = (2, 128, 64);
+        (geom.mqa_hd, geom.ix_topk) = (256, 8);
+        (geom.latent_dim, geom.exp_hidden_dim) = (256, 512);
+        let (model, _) = build_synthetic_cmf(&dir.join(format!("{}.cmf", name.replace(' ', "_"))), &geom);
+        let (g, layers, cfg, _) = load(&model, model.arch()).unwrap();
+        let tokens: Vec<u32> = (0..150u32).map(|i| 16 + (i * 7 + i / 9) % 250).collect();
+        let prompt = tokens.len() - 5;
+
+        let mut st = State::new(&layers, &cfg);
+        let (mut cpu, mut row) = (Vec::new(), Vec::new());
+        for (p, &tid) in tokens.iter().enumerate() {
+            forward_token_cpu(&g, &layers, &cfg, &mut st, tid, p, &mut row, p + 1 >= prompt);
+            if p + 1 >= prompt {
+                cpu.push(row.clone());
+            }
+        }
+
+        let st = State::new(&layers, &cfg);
+        let mut diffs = Vec::new();
+        let steps = std::iter::once(0..prompt).chain((prompt..tokens.len()).map(|p| p..p + 1));
+        for (at, want) in steps.zip(&cpu) {
+            let (from, ids) = (at.start, &tokens[at]);
+            let ok = cortiq_engine::gpu::nemochonk_forward(&g, &layers, &cfg, st.sequence_id, ids, from, true, &mut row, None);
+            assert!(ok, "{name}: the card declined {} tokens at {from}", ids.len());
+            diffs.push(max_diff(want, &row));
+        }
+        eprintln!("[{name}] {prompt} tokens at once, then one by one: {diffs:.6?}");
+        assert!(diffs.iter().all(|&d| d < 5e-2), "{name}: {diffs:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A draft layer for `model` beside it (`<model>.mtp.cmf`): the attention and the experts of its second layer, a matrix and
@@ -1489,8 +1535,8 @@ fn the_draft_layer_follows_the_conversation() {
         assert!(gpu::nemochonk_forward(&g, &layers, &cfg, id, &ids[from..to], from, true, &mut lg, None));
     };
     let round = |pos: usize, n: usize, a: usize, own: bool| {
-        let (mut picks, mut lg) = (Vec::new(), Vec::new());
-        assert!(gpu::nemochonk_spec_verify(&g, &layers, &cfg, id, &ids[pos..pos + n], pos, true, &mut picks, &mut lg, None));
+        let mut picks = Vec::new();
+        assert!(gpu::nemochonk_spec_verify(&g, &layers, &cfg, id, &ids[pos..pos + n], pos, true, &mut picks, &mut Default::default(), None));
         assert!(a + 1 == n || gpu::nemochonk_spec_restore(&cfg, id, a + 1));
         assert!(gpu::nemochonk_mtp_commit(&g, &cfg, id, pos, &ids[pos..pos + n], a, own, None));
     };

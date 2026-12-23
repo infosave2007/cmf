@@ -1672,6 +1672,40 @@ struct DraftCost {
     drafts: f32,
     draft_ms: f32,
     tokens: f32,
+    /// All the checks' time; the sums above are over those of one window ([`WINDOW`]).
+    all_ms: f32,
+    /// Checks of more rows, and what they took beyond the others' line.
+    wide: f32,
+    wide_ms: f32,
+}
+
+/// Rows the cards' products take in one window: a fifth row costs a second one everywhere.
+const WINDOW: usize = 4;
+
+/// The logits of a draft check's rows, where the device left them.
+#[derive(Default)]
+pub enum LogitRows {
+    #[default]
+    None,
+    Own(Vec<f32>),
+    /// The first so many numbers of memory the device writes by itself; the next check takes other memory while this is held.
+    Held(std::sync::Arc<dyn HostRows>, usize),
+}
+
+/// Memory of the host a device writes to.
+pub trait HostRows: Send + Sync {
+    fn floats(&self, n: usize) -> &[f32];
+}
+
+impl std::ops::Deref for LogitRows {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        match self {
+            Self::None => &[],
+            Self::Own(v) => v,
+            Self::Held(m, n) => m.floats(*n),
+        }
+    }
 }
 
 static DRAFT_COST: std::sync::Mutex<DraftCost> = std::sync::Mutex::new(DraftCost {
@@ -1683,6 +1717,9 @@ static DRAFT_COST: std::sync::Mutex<DraftCost> = std::sync::Mutex::new(DraftCost
     drafts: 0.0,
     draft_ms: 0.0,
     tokens: 0.0,
+    all_ms: 0.0,
+    wide: 0.0,
+    wide_ms: 0.0,
 });
 
 impl DraftCost {
@@ -1703,35 +1740,67 @@ impl DraftCost {
             &mut self.drafts,
             &mut self.draft_ms,
             &mut self.tokens,
+            &mut self.all_ms,
         ] {
             *v *= 0.98;
         }
         let n = rows as f32;
-        self.rounds += 1.0;
-        self.rows += n;
-        self.rows2 += n * n;
-        self.ms += ms;
-        self.rows_ms += n * ms;
+        if rows > WINDOW {
+            let k = self.rounds.max(1.0);
+            let line = self.ms / k + self.row_ms() * (n - self.rows / k);
+            (self.wide, self.wide_ms) = (0.9 * self.wide + 1.0, 0.9 * self.wide_ms + ms - line);
+        } else {
+            self.rounds += 1.0;
+            self.rows += n;
+            self.rows2 += n * n;
+            self.ms += ms;
+            self.rows_ms += n * ms;
+        }
+        self.all_ms += ms;
         self.drafts += drafts as f32;
         self.draft_ms += draft_ms;
         self.tokens += tokens as f32;
     }
 
-    /// What one more row of a check and one more draft cost, in tokens that the same time gives without them.
-    fn shares(&self) -> (f32, f32) {
-        if self.rounds < 8.0 {
-            return (0.15, 0.15);
-        }
-        let mean = self.ms / self.rounds;
-        let spread = self.rows2 - self.rows * self.rows / self.rounds;
+    /// What one more row of a check takes.
+    fn row_ms(&self) -> f32 {
+        let mean = self.ms / self.rounds.max(1.0);
+        let spread = self.rows2 - self.rows * self.rows / self.rounds.max(1.0);
         // rounds all of one size say nothing about a row
         let row = match spread > 0.05 * self.rounds {
-            true => (self.rows_ms - self.rows * self.ms / self.rounds) / spread,
+            true => (self.rows_ms - self.rows * self.ms / self.rounds.max(1.0)) / spread,
             false => 0.1 * mean,
         };
-        let speed = self.tokens / (self.ms + self.draft_ms);
+        row.clamp(0.02 * mean, 0.5 * mean)
+    }
+
+    /// What the first row past [`WINDOW`] takes beside that.
+    fn step_ms(&self) -> f32 {
+        (self.wide_ms / (self.wide + 1.0)).max(0.0)
+    }
+
+    /// What one more row of a check, one more draft and the first row past [`WINDOW`] cost, in tokens that the same time
+    /// gives without them.
+    fn shares(&self) -> (f32, f32, f32) {
+        if self.rounds < 8.0 {
+            return (0.15, 0.15, 0.0);
+        }
+        let speed = self.tokens / (self.all_ms + self.draft_ms);
         let share = |ms: f32| (ms * speed).clamp(0.03, 0.9);
-        (share(row.clamp(0.02 * mean, 0.5 * mean)), share(self.draft_ms / self.drafts.max(1.0)))
+        (share(self.row_ms()), share(self.draft_ms / self.drafts.max(1.0)), self.step_ms() * speed)
+    }
+
+    /// How many of the drafts a check should take: each is worth its chance and costs a row, and past [`WINDOW`] the rows
+    /// have to earn the second window together.
+    fn worth(chances: &[f32], row: f32, step: f32) -> usize {
+        let (mut sum, mut best) = (0.0f32, (0.0f32, 0usize));
+        for (i, p) in chances.iter().enumerate() {
+            sum += p - row - if i + 2 == WINDOW + 1 { step } else { 0.0 };
+            if sum > best.0 {
+                best = (sum, i + 1);
+            }
+        }
+        best.1.max(1)
     }
 }
 
@@ -1890,7 +1959,7 @@ pub fn spec_round(
         && let Some(mtp) = &globals.mtp
     {
         let k_mtp = fixed_mtp_k.unwrap_or(if by_chance { max_k } else { mtp.depth }).min(budget).min(7);
-        let (row, draft) = DRAFT_COST.lock().unwrap().shares();
+        let (row, draft, step) = DRAFT_COST.lock().unwrap().shares();
         // a further draft holds in about three cases of four when those before it did; 0.6 in its place was 4 % slower on Vulkan
         let (go_on, keep) = if by_chance { ((row + draft) / 0.75, row) } else { (0.0, 0.0) };
         let mut chances = Vec::new();
@@ -1906,7 +1975,8 @@ pub fn spec_round(
         ) && !chances.is_empty()
         {
             (drafted_by_mtp, drafted) = (true, chances.len());
-            let n = 1 + chances[1..].iter().take_while(|&&(_, p)| p >= keep).count();
+            let all: Vec<f32> = chances.iter().map(|c| c.1).collect();
+            let n = if by_chance { DraftCost::worth(&all, keep, step) } else { all.len() };
             drafts.extend(chances[..n].iter().map(|&(t, _)| t));
             told.extend(chances[..n].iter().map(|c| c.1));
         }
@@ -1922,7 +1992,7 @@ pub fn spec_round(
 
     let greedy_only = pick.is_none();
     let mut dev_ids = Vec::new();
-    let mut all_logits = Vec::new();
+    let mut all_logits = LogitRows::default();
     let t_ver0 = std::time::Instant::now();
     if !crate::gpu::nemochonk_spec_verify(
         globals,
@@ -1938,6 +2008,7 @@ pub fn spec_round(
     ) {
         return None;
     }
+    let t_step_ms = t_ver0.elapsed().as_secs_f64() * 1e3;
     let vocab = globals.lm_head.rows();
     let mut accepted = Vec::with_capacity(k);
     let mut bonus = 0u32;
@@ -1954,6 +2025,7 @@ pub fn spec_round(
             break;
         }
     }
+    let t_drawn_ms = t_ver0.elapsed().as_secs_f64() * 1e3;
     let a = accepted.len();
     if a < k && !crate::gpu::nemochonk_spec_restore(cfg, state.sequence_id, a + 1) {
         tracing::error!("mistral_large5 spec_restore failed at keep={}", a + 1);
@@ -1997,9 +2069,16 @@ pub fn spec_round(
         let tot_ms = t_round0.elapsed().as_secs_f64() * 1e3;
         let ver_ms = t_ver0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "[nc-spec] src={} pos={next_pos} k={k} accepted={a} chances={told:.3?} (draft={t_draft_ms:.1} ms, ver={ver_ms:.1} ms, tot={tot_ms:.1} ms, eff={:.1} tok/s)",
+            "[nc-spec] src={} pos={next_pos} k={k} accepted={a} chances={told:.3?} (draft={t_draft_ms:.1} ms, ver={ver_ms:.1} ms, tot={tot_ms:.1} ms, eff={:.1} tok/s; step={t_step_ms:.2}, draw={:.2}, keep={:.2} ms, since the last round {:.2} ms)",
             if drafted_by_mtp { "mtp" } else { "lookup" },
-            1e3 * (a + 1) as f64 / tot_ms.max(1e-3)
+            1e3 * (a + 1) as f64 / tot_ms.max(1e-3),
+            t_drawn_ms - t_step_ms,
+            ver_ms - t_drawn_ms,
+            {
+                static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                let last = LAST.lock().unwrap().replace(std::time::Instant::now());
+                last.map_or(0.0, |l| (l.elapsed().as_secs_f64() * 1e3 - tot_ms).max(0.0))
+            }
         );
     }
 
@@ -2030,8 +2109,24 @@ mod tests {
             }
         }
         // 35 ms a check, 4 ms of drafts, two tokens
-        let (row, draft) = cost.shares();
+        let (row, draft, step) = cost.shares();
         assert!((row - 5.0 * 2.0 / 39.0).abs() < 0.01, "{row}");
         assert!((draft - 2.0 * 2.0 / 39.0).abs() < 0.01, "{draft}");
+        assert_eq!(step, 0.0);
+    }
+
+    #[test]
+    fn a_second_window_has_to_be_earned() {
+        let mut cost = DraftCost::default();
+        for i in 0..400 {
+            let rows = 2 + i % 5;
+            let ms = 20.0 + 5.0 * rows as f32 + if rows > WINDOW { 10.0 } else { 0.0 };
+            cost.add(rows, ms, rows - 1, 1.0 * (rows - 1) as f32, 2);
+        }
+        assert!((cost.row_ms() - 5.0).abs() < 1.0 && (cost.step_ms() - 10.0).abs() < 2.5, "{} {}", cost.row_ms(), cost.step_ms());
+        assert_eq!(DraftCost::worth(&[0.9, 0.8, 0.7, 0.6, 0.2], 0.25, 0.5), 3);
+        assert_eq!(DraftCost::worth(&[0.99, 0.97, 0.95, 0.9, 0.85], 0.25, 0.5), 5);
+        assert_eq!(DraftCost::worth(&[0.9, 0.2, 0.1], 0.25, 0.0), 1);
+        assert_eq!(DraftCost::worth(&[0.1], 0.25, 0.0), 1);
     }
 }

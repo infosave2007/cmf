@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.64] — 2026-12-23
+
+### Changed
+- NemoChonk larger than its cards, over several cards under 40 GB (CUDA): answers to new questions went from 41.5 to about 65 tok/s
+  on four Tesla V100 (Flash 422B-A24B, q4tp-compact, context 524,288, 14 processor threads, sampling as the model's card has
+  it), the first word from 1.2 to 0.7 s. Other cards keep the rules they had:
+  - The cards hold the experts used most of late (`CMF_NC_CACHE_POLICY=heat`), not those used most since the start, and their
+    places belong to all layers (`CMF_NC_SHARE_PLACES`).
+  - More experts have a copy in memory beside the one on a card, so that they can leave it: half of them, as far as the
+    memory goes.
+  - What past answers used is kept beside the routing profile, and the experts of those an answer resembles come to the cards
+    before it asks for them (`CMF_NC_TOPICS`, `CMF_NC_TOPICS_AHEAD`).
+- Experts go to NemoChonk's cards in small pieces, as large as the bus takes in 5 µs (CUDA). A card's commands come over the same
+  bus and waited behind copies of whole experts: about 12 ms of a step on four V100.
+- NemoChonk reads long prompts layer by layer, thousands of tokens at a time, over several cards under 40 GB (CUDA): 9,331 tokens
+  at about 1,100 tok/s, 100 before (`CMF_NC_SPAN`).
+- The memory of a conversation's context is taken from the experts' places as the conversation grows and given back after it, over
+  the same cards (`CMF_NC_ELASTIC`): with a context of 524,288 tokens they hold about 10,400 experts, 9,800 before.
+- The choice of the likeliest tokens takes one pass over the vocabulary instead of a sort in every part of it; the result is the
+  same.
+- `cortiq ppl` reads the part of a window that is only context the way a prompt is read (NemoChonk).
+
 ## [0.9.63] — 2026-12-23
 
 ### Added

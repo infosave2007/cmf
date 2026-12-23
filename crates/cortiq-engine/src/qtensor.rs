@@ -7921,15 +7921,14 @@ fn q4tp_fma_x86() -> bool {
 
 /// Two weight rows (`r`, `r + 1`) against a panel of activation columns,
 /// the tuned AVX2 shape for a batch that need not be row-exact: four
-/// columns at a time, so each group's tile is unpacked once for four
-/// columns and each column's 32 bytes are loaded once for two rows (eight
-/// lane accumulators, the register file's worth). Per group and cell the
-/// loop is `vpmaddubsw`, `vpmaddwd`, a convert and one FMA by the group
+/// columns at a time (two or three for a short panel), so each group
+/// is unpacked once for all B columns and each column's 32 bytes are loaded
+/// once for two rows. Per group and cell the loop is `vpmaddubsw`, `vpmaddwd`, a convert and one FMA by the group
 /// scale — the vertical cell's `− 8·Σx` correction leaves the loop and is
 /// taken once per cell as `8 · Σ_g Σx_g · scale_g` (an f32 dot over the
 /// groups). The same products as the vertical cell, summed in another
 /// order: tolerance-class against the matvec, like the ARM tuned shape.
-/// Columns past the last group of four take the vertical cell, row by row.
+/// Columns past the last group of B take the vertical cell, row by row.
 ///
 /// # Safety
 /// AVX2 and FMA (`q4tp_fma_x86`); every column carries `xg8` of `gpr`
@@ -7937,7 +7936,7 @@ fn q4tp_fma_x86() -> bool {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn q4tp_matmat_2rows_fma(
+unsafe fn q4tp_matmat_2rows_fma<const B: usize>(
     v: &Q4tpView<'_>,
     r: usize,
     gpr: usize,
@@ -7949,28 +7948,24 @@ unsafe fn q4tp_matmat_2rows_fma(
     out: SendMut,
 ) {
     use core::arch::x86_64::*;
+    const { assert!(B >= 2 && B <= 4) };
     debug_assert!(sc0.len() == gpr && sc1.len() == gpr);
     let n = acts.len();
     let nib = v.nib.as_ptr();
     let ones = _mm256_set1_epi16(1);
     let mut bi = 0usize;
     unsafe {
-        while bi + 4 <= n {
-            let a: [&SplitAct; 4] = [&acts[bi], &acts[bi + 1], &acts[bi + 2], &acts[bi + 3]];
-            let xp: [*const i8; 4] = [
-                a[0].xq.as_ptr(),
-                a[1].xq.as_ptr(),
-                a[2].xq.as_ptr(),
-                a[3].xq.as_ptr(),
-            ];
-            let mut c0 = [_mm256_setzero_ps(); 4];
-            let mut c1 = [_mm256_setzero_ps(); 4];
+        while bi + B <= n {
+            let a: [&SplitAct; B] = std::array::from_fn(|i| &acts[bi + i]);
+            let xp = a.map(|act| act.xq.as_ptr());
+            let mut c0 = [_mm256_setzero_ps(); B];
+            let mut c1 = [_mm256_setzero_ps(); B];
             for gi in 0..gpr {
                 let w0 = q4tp_unpack_w(nib.add((r * gpr + gi) * Q4TP_NIB));
                 let w1 = q4tp_unpack_w(nib.add(((r + 1) * gpr + gi) * Q4TP_NIB));
                 let s0 = _mm256_set1_ps(*sc0.get_unchecked(gi));
                 let s1 = _mm256_set1_ps(*sc1.get_unchecked(gi));
-                for k in 0..4 {
+                for k in 0..B {
                     let x = _mm256_loadu_si256(xp[k].add(gi * GROUP_SIZE) as *const __m256i);
                     let d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x), ones);
                     let d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x), ones);
@@ -7979,7 +7974,7 @@ unsafe fn q4tp_matmat_2rows_fma(
                 }
             }
             for (row, cr, scr) in [(r, &c0, sc0), (r + 1, &c1, sc1)] {
-                for k in 0..4 {
+                for k in 0..B {
                     let act = a[k];
                     let mut acc = (q4tp_hsum256(cr[k]) - q4tp_xg8_corr(&act.xg8, scr)) * act.sx;
                     for &(j, xv) in &act.outliers {
@@ -7990,7 +7985,7 @@ unsafe fn q4tp_matmat_2rows_fma(
                     *out.at((abase + bi + k) * rows + row) = acc;
                 }
             }
-            bi += 4;
+            bi += B;
         }
         if bi < n {
             q4tp_matmat_row_cols_v(v, r, gpr, &acts[bi..], sc0, abase + bi, rows, out);
@@ -9753,6 +9748,77 @@ pub(crate) fn tiledp_matmat_host(
     out: &mut [f32],
     pool: Option<&Pool>,
 ) -> bool {
+    tiledp_matmat_host_panels(dtype, bytes, xs, b, rows, cols, out, pool, false)
+}
+
+/// Short prompt batches of a single off-card expert. Decode four rows' scale
+/// ladders together, and share the unpack over two or three columns instead
+/// of sending each remainder column through the whole matrix separately.
+///
+/// # Safety
+/// AVX2 + FMA. A validated q4tp view; 2..=7 whole input and output vectors.
+#[cfg(target_arch = "x86_64")]
+unsafe fn q4tp_short_panel(
+    v: &Q4tpView<'_>,
+    xs: &[f32],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+    pool: Option<&Pool>,
+) {
+    let (b, gpr) = (xs.len() / cols, cols / GROUP_SIZE);
+    let acts = split_acts_pooled(xs, b, cols, pool);
+    debug_assert!(acts.iter().all(|a| a.xg8.len() == gpr));
+    let dst = SendMut(out.as_mut_ptr());
+    // 5 = 3 + 2 instead of 4 + a single column. No panel has a tail.
+    let first = if b == 5 { 3 } else { b.min(4) };
+    dispatch_rows(pool, rows, &|start, end| {
+        with_krow(4 * gpr, |sc| {
+            for r in (start..end).step_by(4) {
+                let n = (end - r).min(4);
+                let ids = [r, r + 1, r + 2, r + 3];
+                // SAFETY: the worker owns these rows of every input, and
+                // split_acts_pooled supplies one xg8 correction per group.
+                unsafe {
+                    q4tp_scales_lanes(&[v; 4][..n], &ids[..n], gpr, sc);
+                    for i in (0..n).step_by(2) {
+                        let sc0 = &sc[i * gpr..(i + 1) * gpr];
+                        if i + 1 == n {
+                            q4tp_matmat_row_cols_v(v, r + i, gpr, &acts, sc0, 0, rows, dst);
+                            break;
+                        }
+                        let sc1 = &sc[(i + 1) * gpr..(i + 2) * gpr];
+                        let panel = |at, xs: &[SplitAct]| match xs.len() {
+                            2 => q4tp_matmat_2rows_fma::<2>(v, r + i, gpr, xs, sc0, sc1, at, rows, dst),
+                            3 => q4tp_matmat_2rows_fma::<3>(v, r + i, gpr, xs, sc0, sc1, at, rows, dst),
+                            4 => q4tp_matmat_2rows_fma::<4>(v, r + i, gpr, xs, sc0, sc1, at, rows, dst),
+                            _ => unreachable!(),
+                        };
+                        panel(0, &acts[..first]);
+                        if first < b {
+                            panel(first, &acts[first..]);
+                        }
+                    }
+                }
+            }
+        })
+    });
+}
+
+/// Like `tiledp_matmat_host`, with optional short AVX2 panels for NemoChonk
+/// on CUDA. This never selects a different activation mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tiledp_matmat_host_panels(
+    dtype: TensorDtype,
+    bytes: &[u8],
+    xs: &[f32],
+    b: usize,
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+    pool: Option<&Pool>,
+    short: bool,
+) -> bool {
     if cols % GROUP_SIZE != 0 || xs.len() < b * cols || out.len() < b * rows {
         return false;
     }
@@ -9795,6 +9861,21 @@ pub(crate) fn tiledp_matmat_host(
                 });
                 return true;
             }
+            #[cfg(target_arch = "x86_64")]
+            if short
+                && (2..=7).contains(&b)
+                && cols > 0
+                && !row_exact()
+                && a8w8_enabled()
+                && q4tp_fma_x86()
+                && !q4tp_blocked_x86()
+            {
+                // SAFETY: validated above; A8W8 is already the selected activation mode.
+                unsafe { q4tp_short_panel(&Q4tpView::new(bytes, rows, cols), xs, rows, cols, out, pool) };
+                return true;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = short;
             q4tp_matmat(bytes, xs, b, rows, cols, out, pool);
             true
         }
@@ -11411,7 +11492,7 @@ fn q4tp_matmat_with(
                         // SAFETY: AVX2+FMA checked; cells disjoint per
                         // (worker, bi, r).
                         unsafe {
-                            q4tp_matmat_2rows_fma(
+                            q4tp_matmat_2rows_fma::<4>(
                                 &v,
                                 r_lo,
                                 gpr,
@@ -19793,6 +19874,56 @@ mod tests {
         });
         assert!(panic.is_err());
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn nemochonk_short_panels_match_single_column_tails() {
+        if !a8w8_enabled() || !q4tp_fma_x86() {
+            return;
+        }
+        let pool = Pool::new(2);
+        for (rows, cols) in [(33, 1536), (17, 6144), (257, 288)] {
+            let bytes = synth_q4tp(rows, cols);
+            for b in 2..=7 {
+                let mut xs: Vec<f32> = (0..b * cols)
+                    .map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 500.0)
+                    .collect();
+                for (i, row) in xs.chunks_exact_mut(cols).enumerate() {
+                    row[7 * i] = 32.0;
+                }
+                let mut want = vec![f32::NAN; b * rows];
+                let mut got = want.clone();
+                q4tp_matmat_with(&bytes, &xs, b, rows, cols, &mut want, Some(&pool), true);
+                // Exercise the kernel even on AVX-512 hosts where dispatch would skip it.
+                // SAFETY: checked AVX2 + FMA above, whole vectors of the declared shape.
+                unsafe {
+                    q4tp_short_panel(&Q4tpView::new(&bytes, rows, cols), &xs, rows, cols, &mut got, Some(&pool));
+                }
+                for (i, (a, z)) in want.into_iter().zip(got).enumerate() {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), z.to_bits(), "{rows}x{cols}, b={b}, cell {i}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn nemochonk_short_panels_respect_precision_scopes() {
+        let (rows, cols, b) = (27, 288, 3);
+        let bytes = synth_q4tp(rows, cols);
+        let xs: Vec<f32> = (0..b * cols).map(|i| (i % 31) as f32 / 31.0 - 0.5).collect();
+        let compare = || {
+            let dt = TensorDtype::Q4TiledP;
+            let mut want = vec![f32::NAN; b * rows];
+            let mut got = want.clone();
+            assert!(tiledp_matmat_host(dt, &bytes, &xs, b, rows, cols, &mut want, None));
+            assert!(tiledp_matmat_host_panels(dt, &bytes, &xs, b, rows, cols, &mut got, None, true));
+            assert_eq!(want, got);
+        };
+        float_activations_scope(compare);
+        row_exact_scope(compare);
     }
 
     /// The host's prompt and draft verification use the same ordered float

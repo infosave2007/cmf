@@ -4485,7 +4485,7 @@ pub fn nemochonk_spec_verify(
     pos: usize,
     greedy_only: bool,
     out_ids: &mut Vec<u32>,
-    out_logits: &mut Vec<f32>,
+    out_logits: &mut crate::nemochonk::LogitRows,
     media: Option<&crate::nemochonk_vision::Media>,
 ) -> bool {
     selected() && hyb::nemochonk::spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media)

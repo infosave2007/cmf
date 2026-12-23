@@ -106,6 +106,7 @@ macro_rules! of_lib {
 
 of_lib! { cublas, cublasStatus_t, cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED;
     cublasCreate_v2(handle: *mut cublasHandle_t);
+    cublasDestroy_v2(handle: cublasHandle_t);
     cublasSetStream_v2(handle: cublasHandle_t, stream: cudaStream_t);
     cublasSetMatrix(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int);
     cublasGetMatrix(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int);
