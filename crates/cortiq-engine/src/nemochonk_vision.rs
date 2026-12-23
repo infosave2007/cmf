@@ -897,6 +897,39 @@ pub fn prepare_for_pipeline(
     prepare(&vision, pipeline, messages, tools, thinking, reasoning_effort, image_max_pixels)
 }
 
+/// Room for pictures on a card that NemoChonk's experts fill, one request at a time; they get it back at the end.
+struct Room<'a> {
+    pipe: &'a crate::Pipeline,
+    key: u64,
+    weights: usize,
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+impl<'a> Room<'a> {
+    fn new(pipe: &'a crate::Pipeline, vision: &Vision) -> Self {
+        static ALONE: Mutex<()> = Mutex::new(());
+        let weights = std::fs::metadata(&vision.file.path).map_or(0, |m| m.len() as usize);
+        Self { pipe, key: vision.file.uid(), weights, _alone: ALONE.lock().unwrap_or_else(|e| e.into_inner()) }
+    }
+
+    fn ask(&self, need: Option<(u64, usize, usize)>) {
+        if let Some(b) = &self.pipe.nemochonk {
+            crate::gpu::nemochonk_picture_room(&b.0, &b.1, &b.2, need);
+        }
+    }
+
+    /// For a picture of `patches`, or for the tower itself if it is not on a card yet.
+    fn of(&self, patches: usize) {
+        self.ask(Some((self.key, self.weights, patches)));
+    }
+}
+
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        self.ask(None);
+    }
+}
+
 pub fn prepare(
     vision: &Vision,
     pipeline: &crate::Pipeline,
@@ -915,6 +948,8 @@ pub fn prepare(
         });
     }
     let (rendered, literal) = tok.render_chat_or_tekken_framed(&norm_msgs, tools, thinking, reasoning_effort)?;
+    let room = Room::new(pipeline, vision);
+    room.of(0);
     let tower = vision.tower()?;
     let h = pipeline.hidden_size;
     if tower.out_hidden != h {
@@ -956,6 +991,7 @@ pub fn prepare(
                 }
             }
         }
+        room.of(hp * wp);
         let rows = tower.forward(&patches, hp, wp);
         let (hm, wm) = (hp / m, wp / m);
         if rows.len() != hm * wm * h || rows.iter().any(|v| !v.is_finite()) {
@@ -963,6 +999,7 @@ pub fn prepare(
         }
         img_embeds.push((hm, wm, rows));
     }
+    drop(room);
 
     let parts: Vec<&str> = rendered.split(NC_IMG_SENTINEL).collect();
     if parts.len() != img_embeds.len() + 1 {

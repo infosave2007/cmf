@@ -27,6 +27,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
+mod movers;
+mod pool;
+mod places;
+mod span;
+mod topics;
+
 const SRC: &str = include_str!("../nemochonk.cu");
 const SPEC_MAX: usize = 8;
 
@@ -59,6 +65,7 @@ fn bmax() -> usize {
         std::env::var("CMF_NC_ROWS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
+            .or_else(span::block_rows)
             .map_or(by_card, |n| n.clamp(NMAX, 2048))
     })
 }
@@ -133,6 +140,47 @@ fn cache_age() -> u32 {
             .map_or(160, |n| n.clamp(1, 1024))
     })
 }
+
+/// Which experts the cards hold: those used most of late (`heat`, a count that fades over [`HEAT_STEPS`] steps, with a
+/// little of the long record in it), by default over several cards under 40 GB (measured on four V100);
+/// `CMF_NC_CACHE_POLICY=lfu` or a `CMF_NC_CACHE_AGE`, and elsewhere: whole counts, halved now and then.
+fn cache_policy_heat() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("CMF_NC_CACHE_POLICY").as_deref() {
+        Ok("heat") => true,
+        Ok(_) => false,
+        Err(_) => std::env::var_os("CMF_NC_CACHE_AGE").is_none() && span::by_default(),
+    })
+}
+
+fn heat_env(name: &str, or: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(or)
+}
+
+/// How many steps a use stays warm: after this many it counts for 1/e.
+fn heat_steps() -> f32 {
+    static N: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| heat_env("CMF_NC_HEAT_STEPS", 30.0).clamp(1.0, 4096.0))
+}
+
+/// How much warmer than the one it replaces an expert must be.
+fn heat_margin() -> f32 {
+    static N: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| heat_env("CMF_NC_HEAT_MARGIN", 1.3).clamp(1.0, 16.0))
+}
+
+/// Moves a layer may start in one step.
+fn heat_cap() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| heat_env("CMF_NC_HEAT_CAP", 8.0).clamp(1.0, 64.0) as usize)
+}
+
+/// Rows of a usual step: this many tokens of a prompt fade the counts as one step does.
+const HEAT_ROWS: f32 = 2.7;
+/// The long record fades over this many steps; a profile starts it as if it had just been made.
+const HEAT_OLD: f32 = 3000.0;
+/// What a use of the long record counts for beside one of late: enough to order what has not been asked for lately.
+const HEAT_LONG: f32 = 0.0004;
 
 fn cache_policy_tinylfu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -327,6 +375,17 @@ fn cpu_fused_decode() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_NC_CPU_FUSED").as_deref() == Ok("1"))
 }
 
+/// Share AVX2 weight unpacking across short host-expert batches. Measured on V100.
+fn cpu_short_panels() -> bool {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| match std::env::var("CMF_NC_SHORT_PANELS").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    })
+    .unwrap_or_else(super::super::volta)
+}
+
 fn partial_pin_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_HYB_PARTIAL_PIN").as_deref() == Ok("1"))
@@ -363,6 +422,8 @@ fn promo_q_decode() -> usize {
     })
 }
 
+/// Experts on their way to a card at once. Under `heat` a place is empty from the moment its next expert joins the line, so
+/// the line is short.
 fn promo_q_prefill() -> usize {
     static Q: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *Q.get_or_init(|| {
@@ -370,7 +431,7 @@ fn promo_q_prefill() -> usize {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(48)
+            .unwrap_or(if cache_policy_heat() { 3 } else { 48 })
     })
 }
 
@@ -570,15 +631,15 @@ fn prof_report_big(n: usize) {
 /// Nanoseconds: wait for the routed picks, page-in of cold host experts, host
 /// experts (page-in included), push of their sum, cache bookkeeping, tail
 /// wait, whole step.
-static STAT_NS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static STAT_NS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 /// Steps, rows, picks, picks off the cards, host experts, layers with host
 /// work, promotions.
-static STAT_N: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static STAT_N: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 fn stat_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("CMF_NC_STAT").as_deref() == Ok("1");
+        let on = matches!(std::env::var("CMF_NC_STAT").as_deref(), Ok("1" | "2"));
         crate::qtensor::HOST_PROF_ON.store(on, Ordering::Relaxed);
         on
     })
@@ -605,6 +666,33 @@ fn kt_step() -> bool {
     every > 0 && (AT.fetch_add(1, Ordering::Relaxed) + 1) % every == 0
 }
 
+fn stat_each() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_STAT").as_deref() == Ok("2"))
+}
+
+/// `CMF_NC_STAT=2`: what each step took, a line a step.
+fn stat_line(n: usize) {
+    static LAST: Mutex<[u64; 16]> = Mutex::new([0; 16]);
+    if !stat_each() {
+        return;
+    }
+    let mut now = [0u64; 16];
+    now.iter_mut().zip(STAT_NS.iter().chain(&STAT_N)).for_each(|(a, v)| *a = v.load(Ordering::Relaxed));
+    let mut last = LAST.lock().unwrap();
+    let k = STAT_NS.len();
+    // the counters begin anew every 64 steps
+    let by = |i: usize| if now[k] < last[k] { now[i] } else { now[i] - last[i] };
+    let ms = |i: usize| by(i) as f64 / 1e6;
+    eprintln!(
+        "nc step n={n} ms={:.2} wait={:.2} host={:.2} push={:.2} off={} layers={} came={} widest={} logits={:.2} sent={:.1} busy={:.2} first={:.2} pieces={}",
+        ms(6), ms(0), ms(2), ms(3), by(k + 4), by(k + 5), by(k + 6), by(k + 7), ms(7),
+        movers::SENT[0].swap(0, Ordering::Relaxed) as f64 / 1e6, movers::SENT[1].swap(0, Ordering::Relaxed) as f64 / 1e6,
+        movers::SENT[2].swap(0, Ordering::Relaxed) as f64 / 1e6, movers::SENT[3].swap(0, Ordering::Relaxed)
+    );
+    *last = now;
+}
+
 /// One step of `n` rows is over: counts it and prints the last 64.
 fn stat_step(n: usize, t: std::time::Instant) {
     if !stat_on() {
@@ -612,6 +700,7 @@ fn stat_step(n: usize, t: std::time::Instant) {
     }
     stat_ns(6, t);
     stat_n(1, n);
+    stat_line(n);
     if (STAT_N[0].fetch_add(1, Ordering::Relaxed) + 1) % 64 != 0 {
         return;
     }
@@ -648,17 +737,31 @@ struct Fx {
     gdp_conv_silu: cs::CUfunction,
     gdp_conv_silu_qkv: cs::CUfunction,
     gdp_scan: cs::CUfunction,
+    gdp_steps: cs::CUfunction,
+    gdp_conv_rows: cs::CUfunction,
+    gdp_conv_keep: cs::CUfunction,
     layernorm: cs::CUfunction,
     dsa_kv_put: cs::CUfunction,
     dsa_indexer_score: cs::CUfunction,
     dsa_indexer_select: cs::CUfunction,
     dsa_attn: cs::CUfunction,
+    dsa_attn4: cs::CUfunction,
+    dsa_take: cs::CUfunction,
+    dsa_weights: cs::CUfunction,
+    dsa_index_sum: cs::CUfunction,
+    to_half: cs::CUfunction,
     router_topk_jobs: cs::CUfunction,
     remote_decode_jobs: cs::CUfunction,
     moe_group: cs::CUfunction,
     moe_group_relu2: cs::CUfunction,
     moe_gather_planes: cs::CUfunction,
     moe_combine_norm: cs::CUfunction,
+    expand: cs::CUfunction,
+    span_gather: cs::CUfunction,
+    span_ladder: cs::CUfunction,
+    span_jobs: cs::CUfunction,
+    span_acc: cs::CUfunction,
+    span_norm: cs::CUfunction,
     argmax_rows: cs::CUfunction,
     pick_chance: cs::CUfunction,
     copy_rows_2d: cs::CUfunction,
@@ -848,6 +951,8 @@ struct CacheSlot {
     prefetched_unused: bool,
     /// The profile's core (`pin_percent`): stays on the card, its pages of the file are given back.
     pinned: bool,
+    /// Its memory is with the conversation or a long prompt ([`pool`]); `promoting` meanwhile, so that nothing goes there.
+    lent: bool,
 }
 
 /// Per-MoE-layer dynamic hot-expert TinyLFU/LRU cache spanning primary and peer GPUs.
@@ -858,7 +963,17 @@ struct LayerExpCache {
     exp_to_slot: Vec<Option<usize>>,
     hit_count: Vec<u32>,
     freq: Vec<u16>,
+    /// The uses of late and of old ([`cache_policy_heat`]).
+    heat: Vec<f32>,
+    slow: Vec<f32>,
+    /// The uses to come by the topics of past answers, and the number of that forecast.
+    ahead: Vec<f32>,
+    told: u32,
+    /// The numbers of slots without a place ([`places`]).
+    gone: Vec<usize>,
     prof_counts: Vec<u64>,
+    /// The experts without a copy in the host's memory: they stay on the cards.
+    only: Vec<bool>,
     age_ops: u32,
     admit_rejects: u64,
     inflight_exps: Vec<bool>,
@@ -872,6 +987,11 @@ struct LayerExpCache {
 }
 
 impl LayerExpCache {
+    /// The slot's expert is not to leave the cards.
+    fn stays(&self, s: &CacheSlot) -> bool {
+        s.pinned || s.resident.is_some_and(|e| self.only[e])
+    }
+
     /// Whether a free slot is large enough for `e`.
     fn has_room(&self, e: usize) -> bool {
         self.free_count > 0 && self.slots.iter().any(|s| s.resident.is_none() && !s.promoting && s.bytes >= self.need[e])
@@ -895,12 +1015,51 @@ impl LayerExpCache {
     /// read for 16 steps (`ties`).
     fn may_take(&self, new_e: usize, sidx: usize, ties: bool) -> bool {
         let Some(prev) = self.slots[sidx].resident else { return true };
+        if cache_policy_heat() {
+            return self.score(new_e) > self.score(prev) * heat_margin();
+        }
         let stale = ties && self.tick.saturating_sub(self.slots[sidx].last_used) >= 16;
         self.freq[new_e] > self.freq[prev] || (self.freq[new_e] == self.freq[prev] && stale)
     }
 
+    /// What an expert is worth on a card.
+    fn score(&self, e: usize) -> f32 {
+        if cache_policy_heat() {
+            self.heat[e] + HEAT_LONG * self.slow[e] + self.ahead.get(e).copied().unwrap_or(0.0)
+        } else {
+            self.freq[e] as f32
+        }
+    }
+
+    /// [`Self::score`] as a whole number that keeps the order; never 0 for an expert that was asked for.
+    fn worth(&self, e: usize) -> u32 {
+        if cache_policy_heat() { (self.score(e) * 256.0).ceil() as u32 } else { self.freq[e] as u32 }
+    }
+
+    /// The order in which slots are given up: the least worth, then the smallest, then the longest unread.
+    fn colder(&self, a: &CacheSlot, b: &CacheSlot) -> std::cmp::Ordering {
+        let worth = |s: &CacheSlot| s.resident.map_or(-1.0, |e| self.score(e));
+        worth(a).total_cmp(&worth(b)).then_with(|| (a.bytes, a.last_used).cmp(&(b.bytes, b.last_used)))
+    }
+
+    /// Lets the uses fade by `steps`.
+    fn fade(&mut self, steps: f32) {
+        let (a, b) = ((-steps / heat_steps()).exp(), (-steps / HEAT_OLD).exp());
+        self.heat.iter_mut().for_each(|h| *h *= a);
+        self.slow.iter_mut().for_each(|h| *h *= b);
+    }
+
+    /// `uses` of `e` among `tokens` of a prompt: as much warmth as the last tokens of it would leave.
+    fn warm(&mut self, e: usize, uses: u32, tokens: usize) {
+        let uses = uses as f32 * (heat_steps() * HEAT_ROWS / tokens.max(1) as f32).min(1.0);
+        self.heat[e] += uses;
+        self.slow[e] += uses;
+    }
+
     fn record_access(&mut self, e: usize) {
         self.freq[e] = self.freq[e].saturating_add(1);
+        self.heat[e] += 1.0;
+        self.slow[e] += 1.0;
         if let Some(p) = self.prof_counts.get_mut(e) {
             *p = p.saturating_add(1);
         }
@@ -978,6 +1137,8 @@ struct LayerD {
 struct Big {
     x16: Buf,
     m16: Buf,
+    /// q4tp tiles to f16 rows ([`expander`]).
+    expand: cs::CUfunction,
     wd: Buf,
     wd_elems: usize,
     pos: Buf,
@@ -1019,6 +1180,7 @@ struct RemoteNc {
     fx: Fx,
     hfx: Arc<HFuncs>,
     arena: Buf,
+    pool: pool::Pool,
     stage: Option<Buf>,
     layers: Vec<Option<RemoteLayerTab>>,
     mtp: Option<RemoteLayerTab>,
@@ -1175,19 +1337,20 @@ struct ReadyPromo {
 }
 
 struct AsyncPromoter {
-    tx: Vec<std::sync::mpsc::Sender<PromoTask>>,
-    inflight: Vec<Arc<std::sync::atomic::AtomicUsize>>,
+    tx: Option<std::sync::mpsc::Sender<PromoTask>>,
+    /// By card: the experts on their way there.
+    inflight: Arc<[std::sync::atomic::AtomicUsize]>,
     ready: Arc<Mutex<Vec<ReadyPromo>>>,
     ready_count: Arc<std::sync::atomic::AtomicUsize>,
     job_stage: Option<HostArena>,
     job_ring: std::sync::atomic::AtomicUsize,
-    handles: Vec<std::thread::JoinHandle<()>>,
+    mover: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for AsyncPromoter {
     fn drop(&mut self) {
-        self.tx.clear();
-        for h in self.handles.drain(..) {
+        self.tx = None;
+        if let Some(h) = self.mover.take() {
             let _ = h.join();
         }
     }
@@ -1207,6 +1370,7 @@ struct KeepTask {
     c: *const Ctx,
     d: *const Dev,
     m_cpu: *const crate::nemochonk::MoeLayer,
+    layers: *const [Layer],
     cfg: *const Cfg,
     li: usize,
     n: usize,
@@ -1233,10 +1397,10 @@ impl CacheKeeper {
                 while let Ok(t) = rx.recv() {
                     let t0 = std::time::Instant::now();
                     // SAFETY: see `KeepTask`
-                    let (c, d, m_cpu, cfg) = unsafe { (&*t.c, &*t.d, &*t.m_cpu, &*t.cfg) };
+                    let (c, d, m_cpu, layers, cfg) = unsafe { (&*t.c, &*t.d, &*t.m_cpu, &*t.layers, &*t.cfg) };
                     let res = c.current().and_then(|()| match &d.layers[t.li].ffn {
                         FfnD::Moe(m) => match &m.cache {
-                            Some(mtx) => update_cache_decode(c, d, t.li, m, m_cpu, cfg, &t.picks[..t.len], t.n, mtx),
+                            Some(mtx) => update_cache_decode(c, d, t.li, m, m_cpu, layers, cfg, &t.picks[..t.len], t.n, mtx),
                             None => Ok(()),
                         },
                         _ => Ok(()),
@@ -1256,9 +1420,19 @@ impl CacheKeeper {
 
     /// `false`: the keeper is gone, the step does it itself.
     #[allow(clippy::too_many_arguments)]
-    fn send(&self, c: &Ctx, d: &Dev, li: usize, m_cpu: &crate::nemochonk::MoeLayer, cfg: &Cfg, picks: &[i32], n: usize) -> bool {
+    fn send(
+        &self,
+        c: &Ctx,
+        d: &Dev,
+        li: usize,
+        m_cpu: &crate::nemochonk::MoeLayer,
+        layers: &[Layer],
+        cfg: &Cfg,
+        picks: &[i32],
+        n: usize,
+    ) -> bool {
         let (Some(tx), true) = (&self.tx, picks.len() <= 160) else { return false };
-        let mut t = KeepTask { c, d, m_cpu, cfg, li, n, len: picks.len(), picks: [0; 160] };
+        let mut t = KeepTask { c, d, m_cpu, layers, cfg, li, n, len: picks.len(), picks: [0; 160] };
         t.picks[..picks.len()].copy_from_slice(picks);
         self.left.fetch_add(1, Ordering::Relaxed);
         if tx.send(t).is_err() {
@@ -1339,6 +1513,11 @@ struct Dev {
     mtp: Option<MtpD>,
     remotes: Vec<RemoteNc>,
     cache_arena: Option<Buf>,
+    /// Each card's memory that moves, and how far it reaches now.
+    pools: Vec<pool::Pool>,
+    held: pool::Held,
+    topics: Option<topics::Topics>,
+    places: Mutex<places::Places>,
     cache_stage: Option<Buf>,
     ev_route: cs::CUevent,
     ev_cpu: cs::CUevent,
@@ -1349,6 +1528,8 @@ struct Dev {
     rows: usize,
     cap: usize,
     big: Option<Big>,
+    /// Long prompts by spans ([`span::span_rows`]).
+    span: Option<span::Span>,
     has_cpu_overflow: bool,
     has_vram_overflow: bool,
     cpu_scr: Mutex<CpuOverflowScratch>,
@@ -1419,6 +1600,8 @@ struct Dev {
     fin: Buf,
     fin_p: [Buf; 2],
     logits: Buf,
+    /// Where a check's logits go; taken anew while somebody still reads the last ones.
+    logits_host: Option<Arc<HostArena>>,
     cr: Buf,
     vocab: usize,
     graphs: HashMap<(usize, usize, usize), GraphRec>,
@@ -1603,6 +1786,8 @@ fn plan_placement(
     let mut tp_dense = 0usize;
     let mut non_tp_dense = 0usize;
     let (mut shared_dense, mut shared_ok) = (0usize, true);
+    // the projections of the mixers beside a choice of experts: (bytes, most rows), see `proj_on_peers`
+    let mut proj_dense = (0usize, 0usize);
     let mut tp_group_max_rows: Vec<usize> = Vec::new();
     let mut max_dense_stage = 0usize;
     let mut exp_bytes = vec![0usize; layers.len()];
@@ -1653,7 +1838,11 @@ fn plan_placement(
     for (li, l) in layers.iter().enumerate() {
         match &l.mixer {
             Mixer::Gdp(gdp) => {
-                rec_group!(&[&gdp.wq, &gdp.wk, &gdp.wv, &gdp.wo_gate]);
+                let proj = [&gdp.wq, &gdp.wk, &gdp.wv, &gdp.wo_gate];
+                rec_group!(&proj);
+                if let (FfnBlock::Moe(_), (bytes, _, rows, true)) = (&l.ffn, tp_group_stats(&proj)) {
+                    proj_dense = (proj_dense.0 + bytes, proj_dense.1.max(rows));
+                }
                 let wo_b = dev_bytes(&gdp.wo);
                 dense += wo_b;
                 non_tp_dense += wo_b;
@@ -1725,6 +1914,7 @@ fn plan_placement(
                 }
             }
             Mixer::Dsa(d) => {
+                let cap = pool::first_positions(cap);
                 kv_and_state += 2 * cap * cfg.mqa_kv_heads * cfg.mqa_hd * 2;
                 if d.indexer.is_some() {
                     kv_and_state += cap * cfg.ix_hd * 2;
@@ -1744,8 +1934,9 @@ fn plan_placement(
         + rows * cfg.dim * 64
         + rows * cfg.exp_hidden_dim * 16
         + dec_grp_bytes
-        + (if big_on { rows * cap * 4 } else { cap * 4 })
+        + (if big_on { pool::score_bytes(span::score_rows(rows), cap, pool::first_positions(cap)) } else { cap * 4 })
         + wd_cap_bytes
+        + span::room(cfg, layers, rows, 0, super::super::device_list().len())
         + (576 << 20);
     let reserve = match std::env::var("CMF_HYB_RESERVE_MB")
         .ok()
@@ -1761,8 +1952,10 @@ fn plan_placement(
 
     let mut peer_ctxs: Vec<(&'static Ctx, usize)> = Vec::new();
     let has_moe = all_exp > 0;
-    if has_moe && cards_on() && (dense + all_exp > room || spread_all()) {
-        let nk_buf = if big_on { rows * cfg.top_k } else { NMAX * cfg.top_k };
+    // what the conversation and a long prompt may take later, from places of experts
+    let grows = pool::grows(cfg, layers, rows, cap);
+    if has_moe && cards_on() && (dense + all_exp + grows > room || spread_all()) {
+        let nk_buf = if big_on { span::expert_rows(rows) * cfg.top_k } else { NMAX * cfg.top_k };
         let jmax = if big_on {
             (cfg.num_experts + nk_buf.div_ceil(64) + 1).max(NMAX * cfg.top_k)
         } else {
@@ -1782,6 +1975,7 @@ fn plan_placement(
             } else {
                 0
             }
+            + span::room(cfg, layers, rows, 1, super::super::device_list().len())
             + (512 << 20);
         for &o in super::super::device_list().iter().skip(1) {
             if o == c.ordinal {
@@ -1820,6 +2014,7 @@ fn plan_placement(
     let (mtp_primary_reserve, mtp_peer_reserve) = if let Some(mtp) = mtp_cfg {
         let nc = 1 + peer_ctxs.len();
         let mqa_kv_dim = cfg.mqa_kv_heads * cfg.mqa_hd;
+        let cap = pool::first_positions(cap);
         let mtp_kv = 2 * cap * mqa_kv_dim * 2
             + if mtp.dsa.indexer.is_some() { cap * cfg.ix_hd * 2 } else { 0 };
         let mut mtp_dense = dev_bytes(&mtp.linear)
@@ -1896,6 +2091,10 @@ fn plan_placement(
         let shard_r = cfg.exp_hidden_dim.max(cfg.dim).div_ceil(n_peers).div_ceil(16) * 16;
         tp_max_rows = tp_max_rows.max(shard_r);
     }
+    let proj_peers = proj_on_peers(n_peers) && proj_dense.0 > 0;
+    if proj_peers {
+        tp_max_rows = tp_max_rows.max(proj_dense.1.div_ceil(n_peers).div_ceil(16) * 16);
+    }
     let tp_big_scratch = if big_on {
         (16usize << 20)
             + (rows * cfg.dim.max(cfg.hidden_dim) * 2 + 64)
@@ -1905,16 +2104,18 @@ fn plan_placement(
         0
     };
     let tp_align_pad = 192usize << 20;
-    let tp_per_card = if n_cards > 1 && tp_dense > 0 {
-        tp_dense.div_ceil(n_cards) + tp_align_pad.min(tp_dense)
+    let split_all = if proj_peers { tp_dense - proj_dense.0 } else { tp_dense };
+    let tp_first = if n_cards > 1 && tp_dense > 0 {
+        split_all.div_ceil(n_cards) + tp_align_pad.min(tp_dense)
     } else {
         0
     };
+    let tp_per_card = tp_first + if proj_peers { proj_dense.0.div_ceil(n_peers) } else { 0 };
     let use_tp = tp_on()
         && !peer_ctxs.is_empty()
         && p2p_zerocopy()
         && tp_dense > 0
-        && room >= non_tp_dense + tp_per_card
+        && room >= non_tp_dense + tp_first
         && peer_ctxs
             .iter()
             .all(|&(_, r)| r >= tp_per_card + tp_big_scratch + (64 << 20));
@@ -1932,7 +2133,7 @@ fn plan_placement(
         for &mut (_, ref mut r) in &mut peer_ctxs {
             *r = r.saturating_sub(tp_per_card + tp_big_scratch + if split_shared { shared_per_peer } else { 0 });
         }
-        (non_tp_dense + tp_per_card, tp_per_card)
+        (non_tp_dense + tp_first, tp_per_card)
     } else {
         (dense, 0)
     };
@@ -1995,7 +2196,7 @@ fn plan_placement(
     let force_slots = cache_slots_override();
     let can_cache_slots = !moe_layers.is_empty()
         && all_tiledp_exps
-        && (all_exp > total_vram_room || force_slots.is_some())
+        && (all_exp + grows > total_vram_room || force_slots.is_some())
         && exp_cache_on()
         && !host_gpu_decode()
         && !host_cpu_only();
@@ -2412,17 +2613,31 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         gdp_conv_silu: func(module, "nc_gdp_conv_silu")?,
         gdp_conv_silu_qkv: func(module, "nc_gdp_conv_silu_qkv")?,
         gdp_scan: func(module, "nc_gdp_scan")?,
+        gdp_steps: func(module, "nc_gdp_steps")?,
+        gdp_conv_rows: func(module, "nc_gdp_conv_rows")?,
+        gdp_conv_keep: func(module, "nc_gdp_conv_keep")?,
         layernorm: func(module, "nc_layernorm")?,
         dsa_kv_put: func(module, "nc_dsa_kv_put")?,
         dsa_indexer_score: func(module, "nc_dsa_indexer_score")?,
         dsa_indexer_select: func(module, "nc_dsa_indexer_select")?,
         dsa_attn: func(module, "nc_dsa_attn")?,
+        dsa_attn4: func(module, "nc_dsa_attn4")?,
+        dsa_take: func(module, "nc_dsa_take")?,
+        dsa_weights: func(module, "nc_dsa_weights")?,
+        dsa_index_sum: func(module, "nc_dsa_index_sum")?,
+        to_half: func(module, "nc_to_half")?,
         router_topk_jobs: func(module, "nc_router_topk_jobs")?,
         remote_decode_jobs: func(module, "nc_remote_decode_jobs")?,
         moe_group: func(module, "nc_moe_group")?,
         moe_group_relu2: func(module, "nc_moe_group_relu2")?,
         moe_gather_planes: func(module, "nc_moe_gather_planes")?,
         moe_combine_norm: func(module, "nc_moe_combine_norm")?,
+        expand: func(module, "nc_expand")?,
+        span_gather: func(module, "nc_span_gather")?,
+        span_ladder: func(module, "nc_span_ladder")?,
+        span_jobs: func(module, "nc_span_jobs")?,
+        span_acc: func(module, "nc_span_acc")?,
+        span_norm: func(module, "nc_span_norm")?,
         argmax_rows: func(module, "nc_argmax_rows")?,
         pick_chance: func(module, "nc_pick_chance")?,
         copy_rows_2d: func(module, "nc_copy_rows_2d")?,
@@ -2483,7 +2698,7 @@ impl RemoteNc {
         let exp_dim = cfg.exp_hidden_dim;
         let top_k = cfg.top_k;
         let hj = std::mem::size_of::<HyJob>();
-        let nk_buf = if big_on { rows * top_k } else { NMAX * top_k };
+        let nk_buf = if big_on { span::expert_rows(rows) * top_k } else { NMAX * top_k };
         let jmax = if big_on {
             (cfg.num_experts + nk_buf.div_ceil(64) + 1).max(NMAX * top_k)
         } else {
@@ -2495,7 +2710,9 @@ impl RemoteNc {
         } else {
             (plan.exp_bytes + plan.layer_exps.iter().map(Vec::len).sum::<usize>() * 512).max(4096)
         };
-        let arena = Buf::direct(peer_cap)?;
+        let mut pool = pool::Pool::default();
+        let arena = if plan.slot_bytes > 0 { pool.places(rc, peer_cap)? } else { Buf::direct(peer_cap)? };
+        let places = pool::laid_out(&plan.layer_slots);
         let stage = if plan.slot_bytes > 0 {
             Some(Buf::direct(plan.stage_bytes)?)
         } else {
@@ -2528,7 +2745,6 @@ impl RemoteNc {
         };
 
         let mut peer_layers = Vec::with_capacity(layers.len());
-        let mut slot_cursor = 0usize;
         for (li, l) in layers.iter().enumerate() {
             let FfnBlock::Moe(m) = &l.ffn else {
                 peer_layers.push(None);
@@ -2541,9 +2757,8 @@ impl RemoteNc {
                     continue;
                 }
                 let mut slot_bases = Vec::with_capacity(slots.len());
-                for &bytes in slots {
-                    slot_bases.push((arena.ptr + slot_cursor as u64, bytes));
-                    slot_cursor += bytes;
+                for (&bytes, &at) in slots.iter().zip(&places[li]) {
+                    slot_bases.push((arena.ptr + at as u64, bytes));
                 }
                 let w1_jobs = vec![job_zero(); m.experts.len()];
                 let w2_jobs = vec![job_zero(); m.experts.len()];
@@ -2639,6 +2854,7 @@ impl RemoteNc {
             fx,
             hfx,
             arena,
+            pool,
             stage,
             layers: peer_layers,
             mtp: None,
@@ -2666,6 +2882,19 @@ impl RemoteNc {
             big_on,
         })
     }
+}
+
+/// The projection of a mixer beside a choice of experts is the other cards' work alone (two of them at least), done while
+/// the first card chooses. `CMF_NC_PROJ_PEERS=0`: every card has its part, after the choice, as elsewhere than over cards
+/// under 40 GB by default.
+fn proj_on_peers(peers: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = || match std::env::var("CMF_NC_PROJ_PEERS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => span::by_default(),
+    };
+    peers >= 2 && *ON.get_or_init(on) && route_first()
 }
 
 /// `CMF_NC_SPLIT_SHARED=0`: the shared experts stay on the first card.
@@ -2730,8 +2959,10 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         })?
     };
     let _ = c.current();
+    let more_pools: Vec<pool::Pool> = remotes.iter_mut().map(|r| std::mem::take(&mut r.pool)).collect();
+    let mut own_pool = pool::Pool::default();
     let cache_arena = if placement.use_exp_cache && placement.primary_exp_bytes > 0 {
-        Some(Buf::direct(placement.primary_exp_bytes)?)
+        Some(own_pool.places(c, placement.primary_exp_bytes)?)
     } else {
         None
     };
@@ -2740,7 +2971,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     } else {
         None
     };
-    let mut primary_slot_cursor = 0usize;
+    let places = pool::laid_out(&placement.primary_layer_slots);
 
     let dim = cfg.dim;
     let vocab = g.lm_head.rows();
@@ -2793,7 +3024,11 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let ik_f = f4(rows * cfg.ix_hd)?;
     let ik_n_f = f4(rows * cfg.ix_hd)?;
     let iw_f = f4(rows * cfg.ix_nh)?;
-    let ix_scores = f4(rows * cap)?;
+    let ix_scores = if big_on && pool::on() {
+        own_pool.talk(c, span::score_rows(rows) * 4, NMAX * cap * 4, cap)?
+    } else {
+        f4(if big_on { span::score_rows(rows) } else { rows } * cap)?
+    };
     let sel_pos = f4(rows * cfg.ix_topk)?;
     let sel_cnt = f4(rows)?;
     let dsa_o = f4(rows * mqa_q_dim)?;
@@ -2811,7 +3046,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let pwt = f4(rows * top_k)?;
     let w1_act = Buf::new(dec_nk.max(1) * hj + 64)?;
     let w2_act = Buf::new(dec_nk.max(1) * hj + 64)?;
-    let nk_buf = if big_on { rows * top_k } else { dec_nk };
+    let nk_buf = if big_on { span::expert_rows(rows) * top_k } else { dec_nk };
     let y1 = f4(nk_buf * exp_dim)?;
     let qp = [h2(nk_buf * exp_dim)?, h2(nk_buf * exp_dim + dec_nk * exp_dim / 16)?];
     let y2 = f4(nk_buf * lat_dim)?;
@@ -2842,6 +3077,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         Some(Big {
             x16: h2(rows * dim)?,
             m16: h2(rows * max_ffn.max(mqa_q_dim).max(o_dim).max(lat_dim))?,
+            expand: expander(&fx, &hfx),
             wd: Buf::new(wd_elems * 2 + 64)?,
             wd_elems,
             pos: f4(nk_buf)?,
@@ -2868,7 +3104,9 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         let input_norm = f32b(&l.input_norm)?;
         let mixer = match &l.mixer {
             Mixer::Gdp(gdp) => {
-                let proj = Tp4Set::build(
+                let first = placement.use_tp && proj_on_peers(remotes.len()) && matches!(l.ffn, FfnBlock::Moe(_));
+                let proj = Tp4Set::build_from(
+                    usize::from(first),
                     c,
                     st,
                     &hfx,
@@ -2880,7 +3118,6 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         (&gdp.wv, v_f.ptr, v_dim),
                         (&gdp.wo_gate, gate_f.ptr, o_dim),
                     ],
-                    big_on,
                     placement.use_tp,
                     None,
                 )?;
@@ -2960,7 +3197,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         let wqb = mat(c, st, &ix.wq_b)?;
                         drop_mmap_pages(&g.model, &ix.wq_b);
                         let wqb_set = mmaset(&[(&wqb, iq_f.ptr, 0, ix_q_dim, ix_q_dim)])?;
-                        let ik_cache = Buf::new(cap * cfg.ix_hd * 2 + 64)?;
+                        let ik_cache = own_pool.talk(c, cfg.ix_hd * 2, 0, cap)?;
                         c.kv_bytes.fetch_add(ik_cache.bytes as u64, Ordering::Relaxed);
                         Some(IndexerD {
                             wq_b: wqb_set,
@@ -2976,8 +3213,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     }
                     None => None,
                 };
-                let k_cache = Buf::new(cap * mqa_kv_dim * 2 + 64)?;
-                let v_cache = Buf::new(cap * mqa_kv_dim * 2 + 64)?;
+                let k_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, cap)?;
+                let v_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, cap)?;
                 c.kv_bytes
                     .fetch_add((k_cache.bytes + v_cache.bytes) as u64, Ordering::Relaxed);
                 MixerD::Dsa(Box::new(DsaD {
@@ -3076,9 +3313,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     let mut card_iters: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(1 + remotes.len());
                     let mut c0 = Vec::new();
                     if let Some(ca) = &cache_arena {
-                        for &bytes in placement.primary_layer_slots.get(li).into_iter().flatten() {
-                            c0.push((0usize, ca.ptr + primary_slot_cursor as u64, bytes));
-                            primary_slot_cursor += bytes;
+                        for (i, &bytes) in placement.primary_layer_slots.get(li).into_iter().flatten().enumerate() {
+                            c0.push((0usize, ca.ptr + places[li][i] as u64, bytes));
                         }
                     }
                     card_iters.push(c0);
@@ -3102,6 +3338,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                                     promoting: false,
                                     prefetched_unused: false,
                                     pinned: false,
+                                    lent: false,
                                 });
                             }
                         }
@@ -3113,7 +3350,13 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         exp_to_slot: vec![None; m.experts.len()],
                         hit_count: vec![0u32; m.experts.len()],
                         freq: vec![0u16; m.experts.len()],
+                        heat: vec![0f32; m.experts.len()],
+                        slow: vec![0f32; m.experts.len()],
+                        ahead: Vec::new(),
+                        told: 0,
+                        gone: Vec::new(),
                         prof_counts: vec![0u64; m.experts.len()],
+                        only: vec![false; m.experts.len()],
                         age_ops: 0,
                         admit_rejects: 0,
                         inflight_exps: vec![false; m.experts.len()],
@@ -3366,7 +3609,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 let wqb = mat(c, st, &ix.wq_b)?;
                 drop_mmap_pages(&mtp.file, &ix.wq_b);
                 let wqb_set = mmaset(&[(&wqb, iq_f.ptr, 0, ix_q_dim, ix_q_dim)])?;
-                let ik_cache = Buf::new(cap * cfg.ix_hd * 2 + 64)?;
+                let ik_cache = own_pool.talk(c, cfg.ix_hd * 2, 0, cap)?;
                 c.kv_bytes.fetch_add(ik_cache.bytes as u64, Ordering::Relaxed);
                 Some(IndexerD {
                     wq_b: wqb_set,
@@ -3382,8 +3625,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             }
             None => None,
         };
-        let mtp_k_cache = Buf::new(cap * mqa_kv_dim * 2 + 64)?;
-        let mtp_v_cache = Buf::new(cap * mqa_kv_dim * 2 + 64)?;
+        let mtp_k_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, cap)?;
+        let mtp_v_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, cap)?;
         c.kv_bytes
             .fetch_add((mtp_k_cache.bytes + mtp_v_cache.bytes) as u64, Ordering::Relaxed);
         let dsa = DsaD {
@@ -3588,7 +3831,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         None
     };
 
-    let dev = Dev {
+    let mut dev = Dev {
         keeper: if promoter.is_some() { CacheKeeper::new() } else { None },
         promoter,
         model: g.model.clone(),
@@ -3599,6 +3842,10 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         mtp: mtp_d,
         remotes,
         cache_arena,
+        pools: std::iter::once(own_pool).chain(more_pools).collect(),
+        held: pool::Held::new(cap),
+        topics: None,
+        places: Mutex::default(),
         cache_stage,
         ev_route,
         ev_cpu,
@@ -3609,6 +3856,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         rows,
         cap,
         big,
+        span: None,
         has_cpu_overflow,
         has_vram_overflow,
         cpu_scr: Mutex::new(CpuOverflowScratch {
@@ -3687,15 +3935,29 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         fin,
         fin_p,
         logits,
+        logits_host: None,
         cr,
         vocab,
         graphs: HashMap::new(),
         prof_step: 0,
     };
+    if span::span_rows() > 0 && dev.big.is_some() {
+        let mut pools = std::mem::take(&mut dev.pools);
+        match span::Span::new(&dev, layers, cfg, &mut pools) {
+            Ok(s) => dev.span = Some(s),
+            Err(e) => tracing::warn!("mistral_large5: long prompts go in blocks of {rows} rows, not in spans: {e}"),
+        }
+        dev.pools = pools;
+        let _ = c.current();
+    }
     if placement.use_exp_cache
         && let Some(pp) = nc_profile_load_path(&g.model.path)
         && let Some(prof) = load_nc_profile(&pp, layers.len(), cfg.num_experts)
     {
+        if topics::on() && cache_policy_heat() {
+            let to = nc_profile_save_path().map(|p| topics::path(&p));
+            dev.topics = topics::Topics::new(&prof, cfg.num_experts, Some(topics::path(&pp)), to);
+        }
         let t0 = std::time::Instant::now();
         let (mut warmed, mut pinned) = (0usize, 0usize);
         // each layer's experts with their slots, those of them that stay pinned, and the tensors to read
@@ -3711,6 +3973,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 .collect();
             order.sort_unstable_by(|&a, &b| row[b].cmp(&row[a]));
             let max_c = row.iter().copied().max().unwrap_or(1).max(1);
+            let total: u64 = row.iter().sum();
             for (e, &cnt) in row.iter().enumerate() {
                 if e < cache.prof_counts.len() {
                     cache.prof_counts[e] = cnt;
@@ -3718,17 +3981,22 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         // Seed TinyLFU frequency in [1, 64] so hot-core experts start protected.
                         let scaled = ((cnt as f64 / max_c as f64) * 63.0).round() as u16 + 1;
                         cache.freq[e] = scaled;
+                        cache.slow[e] = cnt as f32 / total.max(1) as f32 * HEAT_OLD * HEAT_ROWS * cfg.top_k as f32;
                     }
                 }
             }
             let nslots = cache.slots.len();
             let mut batch: Vec<(usize, usize)> = Vec::new();
-            // the most used ones that fit, each in the smallest free slot that holds it (the slots alternate between the
-            // cards), then read in the file's order
+            // the most used ones that fit, each in the smallest free slot that holds it, on the card with the least to do for
+            // the layer, then read in the file's order
+            let mut load = vec![0f32; 1 + dev.remotes.len()];
             let mut taken: Vec<bool> = cache.slots.iter().map(|s| s.resident.is_some()).collect();
             for &e in &order {
                 let fits = |i: &usize| !taken[*i] && cache.slots[*i].bytes >= cache.need[e];
-                if let Some(sidx) = (0..nslots).filter(fits).min_by_key(|&i| cache.slots[i].bytes) {
+                let then = |i: usize| load[cache.slots[i].card] + row[e] as f32 * places::weight(cache.slots[i].card);
+                let better = |&a: &usize, &b: &usize| cache.slots[a].bytes.cmp(&cache.slots[b].bytes).then(then(a).total_cmp(&then(b)));
+                if let Some(sidx) = (0..nslots).filter(fits).min_by(better) {
+                    load[cache.slots[sidx].card] = then(sidx);
                     taken[sidx] = true;
                     batch.push((sidx, e));
                 }
@@ -3800,20 +4068,30 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         missed.sort_by_key(|&(cnt, _)| std::cmp::Reverse(cnt));
         spare.sort_by_key(|&(rank, _)| rank);
         let tensors = |v: Vec<(u64, [Option<usize>; 2])>| v.into_iter().flat_map(|(_, w)| w).flatten().collect::<Vec<_>>();
-        hold_experts(&g.model, &tensors(missed), &tensors(spare));
+        // with a sixth of the cards' experts free to go, the others stayed there through every change of subject: 37 off the
+        // cards a step, 28 with half of them
+        hold_experts(&g.model, &tensors(missed), &tensors(spare), cache_policy_heat());
+        if span::span_rows() > 0 {
+            span::pin(&g.model);
+        }
         // an expert without a copy in memory stays on its card: the cards and the memory together keep them all
         let held = ExpertBytes::of(&g.model);
         for (mut cache, m_cpu, _) in caches() {
-            for slot in cache.slots.iter_mut() {
-                let idx = slot.resident.and_then(|e| m_cpu.experts[e as usize][1].model_idx());
-                slot.pinned |= idx.is_some_and(|i| !held.spares(i));
+            for e in cache.slots.iter().filter_map(|s| s.resident).collect::<Vec<_>>() {
+                cache.only[e] = m_cpu.experts[e][1].model_idx().is_some_and(|i| !held.spares(i));
             }
         }
     }
+    pool::settle(&mut dev);
     Ok(dev)
 }
 
 impl Dev {
+    /// Scores of the index between one row and the next: a block's rows stand closer than a step's ([`pool::score_bytes`]).
+    fn score_stride(&self, n: usize) -> i32 {
+        (if n > NMAX { self.held.positions } else { self.cap }) as i32
+    }
+
     fn zero_state(&mut self, c: &Ctx) -> Res<()> {
         for l in &self.layers {
             if let MixerD::Gdp(g) = &l.mixer {
@@ -3833,10 +4111,16 @@ impl Dev {
     }
 }
 
+/// The kernel that turns q4tp tiles into f16 rows; the packed rung codes (`cc5`) are the shared one's to read.
+fn expander(fx: &Fx, hfx: &HFuncs) -> cs::CUfunction {
+    if super::cc5() { hfx.expand_pr } else { fx.expand }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn wmul_ldc_raw(
     c: &Ctx,
     fx: &HFuncs,
+    expand: cs::CUfunction,
     wd_ptr: u64,
     wd_elems: usize,
     m: &DevMat,
@@ -3875,7 +4159,7 @@ unsafe fn wmul_ldc_raw(
                 )?;
             } else {
                 c.launch(
-                    fx.expand_pr,
+                    expand,
                     (threads.div_ceil(256) as u32, 1),
                     256,
                     0,
@@ -3914,7 +4198,7 @@ unsafe fn wmul(
     y_f32: u64,
     n: usize,
 ) -> Res<()> {
-    unsafe { wmul_ldc_raw(c, fx, b.wd.ptr, b.wd_elems, m, x_f16, y_f32, m.rows, n) }
+    unsafe { wmul_ldc_raw(c, fx, b.expand, b.wd.ptr, b.wd_elems, m, x_f16, y_f32, m.rows, n) }
 }
 
 /// Upload and repack row slice `[r0..r0+nr]` of a `Q4TiledP` / `Q8_2f` / `Q8Row` matrix onto the current card.
@@ -4302,12 +4586,29 @@ impl Tp4Set {
     where
         F: FnOnce() -> Res<()>,
     {
-        if self.on_first() {
-            unsafe { run_mmaset_nc(c, hfx, fx, &self.shards[0].set, planes, cols, n)? };
-            return local_tail();
+        self.mark(c, ev_tp)?;
+        unsafe {
+            self.send(c, remotes, ev_tp, planes, cols, n)?;
+            self.take(c, hfx, fx, remotes, planes, cols, n, local_tail)
         }
-        c.record_event(ev_tp)?;
-        {
+    }
+
+    /// What the other cards read is complete at this point of the first card's stream.
+    fn mark(&self, c: &Ctx, ev_tp: cs::CUevent) -> Res<()> {
+        if self.on_first() { Ok(()) } else { c.record_event(ev_tp) }
+    }
+
+    /// The other cards' part of [`Self::run_with_local_tail`], begun once the first card has come to [`Self::mark`].
+    unsafe fn send(
+        &self,
+        c: &Ctx,
+        remotes: &[RemoteNc],
+        ev_tp: cs::CUevent,
+        planes: &Planes,
+        cols: usize,
+        n: usize,
+    ) -> Res<()> {
+        if !self.on_first() {
             let _restore = RestorePrimary(c);
             for sh in &self.shards {
                 if sh.card == 0 {
@@ -4320,6 +4621,25 @@ impl Tp4Set {
                 rm.c.record_event(rm.ev)?;
             }
         }
+        Ok(())
+    }
+
+    /// The first card's part, `local_tail`, and the wait for what [`Self::send`] began.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn take<F>(
+        &self,
+        c: &Ctx,
+        hfx: &HFuncs,
+        fx: &Fx,
+        remotes: &[RemoteNc],
+        planes: &Planes,
+        cols: usize,
+        n: usize,
+        local_tail: F,
+    ) -> Res<()>
+    where
+        F: FnOnce() -> Res<()>,
+    {
         for sh in &self.shards {
             if sh.card == 0 {
                 unsafe { run_mmaset_nc(c, hfx, fx, &sh.set, planes, cols, n)? };
@@ -4361,25 +4681,30 @@ impl Tp4Set {
         cols: usize,
         n: usize,
     ) -> Res<()> {
-        if self.on_first() {
-            for (mat, y_base, r0, tot_rows) in &*self.shards[0].slices {
-                unsafe {
-                    wmul_ldc_raw(
-                        c,
-                        hfx,
-                        b.wd.ptr,
-                        b.wd_elems,
-                        mat,
-                        x_f16,
-                        *y_base + (*r0 * 4) as u64,
-                        *tot_rows,
-                        n,
-                    )?;
-                }
+        let (evs, same) = (|card: usize| remotes[card - 1].ev, |y: u64| y);
+        unsafe {
+            if !self.on_first() {
+                c.record_event(ev_tp)?;
+                self.send_big(c, remotes, ev_tp, &evs, &same, x_f16, cols, n)?;
             }
-            return Ok(());
+            self.take_big(c, hfx, b, &evs, &same, x_f16, n)
         }
-        c.record_event(ev_tp)?;
+    }
+
+    /// The other cards' part of [`Self::run_big`], begun once `from` has passed: `n` rows at `x_f16` of the first card, the
+    /// results where `to` puts what the matrices write; `done(card)` passes when they are there.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn send_big(
+        &self,
+        c: &Ctx,
+        remotes: &[RemoteNc],
+        from: cs::CUevent,
+        done: &dyn Fn(usize) -> cs::CUevent,
+        to: &dyn Fn(u64) -> u64,
+        x_f16: u64,
+        cols: usize,
+        n: usize,
+    ) -> Res<()> {
         {
             let _restore = RestorePrimary(c);
             for sh in &self.shards {
@@ -4388,7 +4713,7 @@ impl Tp4Set {
                 }
                 let rm = &remotes[sh.card - 1];
                 rm.c.current()?;
-                rm.c.wait_event(ev_tp)?;
+                rm.c.wait_event(from)?;
                 let tp_wd = rm.tp_wd.as_ref().ok_or("peer tp_wd missing")?;
                 let tp_x16 = rm.tp_x16.as_ref().ok_or("peer tp_x16 missing")?;
                 let tp_y = rm.tp_y.as_ref().ok_or("peer tp_y missing")?;
@@ -4401,6 +4726,7 @@ impl Tp4Set {
                         wmul_ldc_raw(
                             rm.c,
                             &rm.hfx,
+                            expander(&rm.fx, &rm.hfx),
                             tp_wd.ptr,
                             rm.tp_wd_elems,
                             mat,
@@ -4417,7 +4743,7 @@ impl Tp4Set {
                             0,
                             kargs!(
                                 tp_y.ptr,
-                                *y_base + (*r0 * 4) as u64,
+                                to(*y_base) + (*r0 * 4) as u64,
                                 mat.rows as i32,
                                 *tot_rows as i32,
                                 n as i32
@@ -4425,9 +4751,24 @@ impl Tp4Set {
                         )?;
                     }
                 }
-                rm.c.record_event(rm.ev)?;
+                rm.c.record_event(done(sh.card))?;
             }
         }
+        Ok(())
+    }
+
+    /// The first card's part of [`Self::run_big`], and its wait for the others'.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn take_big(
+        &self,
+        c: &Ctx,
+        hfx: &HFuncs,
+        b: &Big,
+        done: &dyn Fn(usize) -> cs::CUevent,
+        to: &dyn Fn(u64) -> u64,
+        x_f16: u64,
+        n: usize,
+    ) -> Res<()> {
         for sh in &self.shards {
             if sh.card == 0 {
                 for (mat, y_base, r0, tot_rows) in &*sh.slices {
@@ -4435,11 +4776,12 @@ impl Tp4Set {
                         wmul_ldc_raw(
                             c,
                             hfx,
+                            b.expand,
                             b.wd.ptr,
                             b.wd_elems,
                             mat,
                             x_f16,
-                            *y_base + (*r0 * 4) as u64,
+                            to(*y_base) + (*r0 * 4) as u64,
                             *tot_rows,
                             n,
                         )?;
@@ -4449,7 +4791,7 @@ impl Tp4Set {
         }
         for sh in &self.shards {
             if sh.card > 0 {
-                c.wait_event(remotes[sh.card - 1].ev)?;
+                c.wait_event(done(sh.card))?;
             }
         }
         Ok(())
@@ -4616,7 +4958,7 @@ fn eval_host_matmat(
         Some(idx),
         Some(dt @ (cortiq_core::TensorDtype::Q4TiledP | cortiq_core::TensorDtype::Q2TiledP)),
     ) = (w.model_idx(), w.model_dtype())
-        && crate::qtensor::tiledp_matmat_host(
+        && crate::qtensor::tiledp_matmat_host_panels(
             dt,
             &ExpertBytes::of(model).get(idx),
             x,
@@ -4625,11 +4967,49 @@ fn eval_host_matmat(
             w.cols(),
             out,
             pool,
+            b > 1 && cpu_short_panels(),
         )
     {
         return;
     }
     crate::gpu::cpu_scope(|| w.matmat(x, b, out, pool));
+}
+
+/// Expert `pair` on the calling thread, for the latent rows `x`; `h`: room for what is between its matrices.
+#[allow(clippy::too_many_arguments)]
+fn host_expert(
+    model: &CmfModel,
+    held: &ExpertBytes<'_>,
+    pair: &[QTensor; 2],
+    cfg: &Cfg,
+    exact: bool,
+    x: &[f32],
+    h: &mut Vec<f32>,
+    out: &mut [f32],
+) {
+    use cortiq_core::TensorDtype::{Q2TiledP, Q4TiledP};
+    let [w1, w2] = pair;
+    let (lat_dim, inter) = (cfg.latent_dim, w1.rows());
+    let b = x.len() / lat_dim;
+    if h.len() < b * inter {
+        h.resize(b * inter, 0.0);
+    }
+    let h = &mut h[..b * inter];
+    let act = |h: &mut [f32]| h.iter_mut().for_each(|v| *v = clamped_relu2(*v, cfg.clamp_scale));
+    if b == 1
+        && let (Some(i1), Some(d1 @ (Q4TiledP | Q2TiledP)), Some(i2), Some(d2 @ (Q4TiledP | Q2TiledP))) =
+            (w1.model_idx(), w1.model_dtype(), w2.model_idx(), w2.model_dtype())
+        && (!exact || (d1 == Q4TiledP && d2 == Q4TiledP))
+        && crate::qtensor::tiledp_rows_host(d1, held.get(i1), x, inter, lat_dim, h, None, exact)
+    {
+        act(h);
+        if crate::qtensor::tiledp_rows_host(d2, held.get(i2), h, lat_dim, inter, out, None, exact) {
+            return;
+        }
+    }
+    eval_host_matmat(model, w1, x, b, h, None);
+    act(h);
+    eval_host_matmat(model, w2, h, b, out, None);
 }
 
 /// Reads the experts of a layer that are not in the page cache ([`read_cold`]).
@@ -5007,66 +5387,14 @@ fn eval_cpu_overflow_moe(
                             }
                             let (e, row_off, b) = active_ref[i];
                             let list = &by_exp[e];
-                            let [w1, w2] = &m_cpu.experts[e];
-                            let inter = w1.rows();
-                            if h_e.len() < b * inter {
-                                h_e.resize(b * inter, 0.0);
-                            }
                             let out_slice = unsafe {
                                 std::slice::from_raw_parts_mut(y_dst.0.add(row_off * lat_dim), b * lat_dim)
                             };
-                            if b == 1
-                                && let (
-                                    Some(idx1),
-                                    Some(dt1 @ (cortiq_core::TensorDtype::Q4TiledP | cortiq_core::TensorDtype::Q2TiledP)),
-                                    Some(idx2),
-                                    Some(dt2 @ (cortiq_core::TensorDtype::Q4TiledP | cortiq_core::TensorDtype::Q2TiledP)),
-                                ) = (w1.model_idx(), w1.model_dtype(), w2.model_idx(), w2.model_dtype())
-                                && (!exact
-                                    || (dt1 == cortiq_core::TensorDtype::Q4TiledP
-                                        && dt2 == cortiq_core::TensorDtype::Q4TiledP))
-                            {
-                                let t = list[0].0;
-                                let x_row = &lat[t * lat_dim..(t + 1) * lat_dim];
-                                if crate::qtensor::tiledp_rows_host(
-                                    dt1,
-                                    held.get(idx1),
-                                    x_row,
-                                    inter,
-                                    lat_dim,
-                                    &mut h_e[..inter],
-                                    None,
-                                    exact,
-                                ) {
-                                    for v in &mut h_e[..inter] {
-                                        *v = clamped_relu2(*v, cfg.clamp_scale);
-                                    }
-                                    if crate::qtensor::tiledp_rows_host(
-                                        dt2,
-                                        held.get(idx2),
-                                        &h_e[..inter],
-                                        lat_dim,
-                                        inter,
-                                        out_slice,
-                                        None,
-                                        exact,
-                                    ) {
-                                        continue;
-                                    }
-                                }
+                            x_e.clear();
+                            for &(t, _) in list {
+                                x_e.extend_from_slice(&lat[t * lat_dim..(t + 1) * lat_dim]);
                             }
-                            if x_e.len() < b * lat_dim {
-                                x_e.resize(b * lat_dim, 0.0);
-                            }
-                            for (j, &(t, _)) in list.iter().enumerate() {
-                                x_e[j * lat_dim..(j + 1) * lat_dim]
-                                    .copy_from_slice(&lat[t * lat_dim..(t + 1) * lat_dim]);
-                            }
-                            eval_host_matmat(model, w1, &x_e[..b * lat_dim], b, &mut h_e[..b * inter], None);
-                            for v in &mut h_e[..b * inter] {
-                                *v = clamped_relu2(*v, cfg.clamp_scale);
-                            }
-                            eval_host_matmat(model, w2, &h_e[..b * inter], b, out_slice, None);
+                            host_expert(model, &held, &m_cpu.experts[e], cfg, exact, &x_e, &mut h_e, out_slice);
                         }
                     });
                 });
@@ -5111,7 +5439,8 @@ fn eval_cpu_overflow_moe(
     true
 }
 
-fn push_extra_acc(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize, extra: &[f32]) -> Res<()> {
+/// The host's sums for the cards: the address where the launch that adds them reads them.
+fn push_extra_acc(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize, extra: &[f32]) -> Res<u64> {
     let bytes = n * cfg.latent_dim * 4;
     if n <= d.rows
         && let Some(st) = &d.cpu_stage
@@ -5123,9 +5452,10 @@ fn push_extra_acc(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize, extra: &[f32]) -> Res<(
             f_dst.copy_from_slice(&extra[..n * cfg.latent_dim]);
             put_async(d.extra_acc.ptr, dst, c.stream)?;
         }
-        return Ok(());
+        return Ok(d.extra_acc.ptr);
     }
-    unsafe { htod(d.extra_acc.ptr, &extra[..n * cfg.latent_dim]) }
+    unsafe { htod(d.extra_acc.ptr, &extra[..n * cfg.latent_dim])? };
+    Ok(d.extra_acc.ptr)
 }
 
 /// CPU fallback for Tier-3 overflow routed experts.
@@ -5485,256 +5815,32 @@ fn in_background(expert: &[QTensor; 2]) -> bool {
     expert.iter().all(|w| w.model_idx().is_some() && matches!(w.model_dtype(), Some(Q4TiledP | Q2TiledP)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn repack_tiledp_on_stream(
-    card_ctx: &Ctx,
-    card_hfx: &HFuncs,
-    promo_stream: cs::CUstream,
-    stage_ptr: u64,
-    stage_bytes: usize,
-    promo_host: Option<&HostArena>,
-    model: &CmfModel,
-    task: &PromoTask,
-) -> Res<(HyJob, HyJob)> {
-    use cortiq_core::quant::{GROUP_SIZE, f16_to_f32, q2tp_sections, q4tp_sections};
-    let held = ExpertBytes::of(model);
-    let mut used = 0usize;
-    let mut make_one = |idx: usize, rows: usize, cols: usize| -> Res<HyJob> {
-        if cols % GROUP_SIZE != 0 {
-            return Err("repack_tiledp_on_stream: cols not multiple of 32".into());
-        }
-        let gpr = cols / GROUP_SIZE;
-        let entry = model.tensors.get(idx).ok_or("promo tensor idx")?;
-        // a group's weights: 16 bytes in q4tp, 8 in q2tp; the tiles of `repack_on_card` / `repack2_on_card`
-        let (q2, (params_off, codes_off, stride)) = match entry.dtype {
-            cortiq_core::TensorDtype::Q4TiledP => (false, q4tp_sections(rows, cols)),
-            cortiq_core::TensorDtype::Q2TiledP => (true, q2tp_sections(rows, cols)),
-            other => return Err(format!("a {other:?} expert has no background upload")),
-        };
-        let bytes = held.get(idx);
-        if bytes.len() < codes_off + rows * stride {
-            return Err("promo payload short".into());
-        }
-        let nib = &bytes[..params_off];
-        let params = &bytes[params_off..codes_off];
-        let codes = &bytes[codes_off..codes_off + rows * stride];
-
-        let mut lad = vec![0f32; rows * 2];
-        for r in 0..rows {
-            let p = &params[r * 4..r * 4 + 4];
-            lad[r * 2] = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
-            lad[r * 2 + 1] = f16_to_f32(u16::from_le_bytes([p[2], p[3]]));
-        }
-
-        let ntile = rows.div_ceil(16);
-        let t_bytes = ntile * gpr * if q2 { 128 } else { 256 };
-        let cc_bytes = ntile * gpr * 16;
-        let (cc_at, lad_at) = plane_offsets(t_bytes, cc_bytes);
-        let lad_u8_len = rows * 8;
-        let lad_bytes = lad_u8_len + 64;
-        let mat_bytes = (lad_at + lad_bytes).next_multiple_of(256);
-        if used + mat_bytes > task.slot_bytes {
-            return Err("promo slot overflow".into());
-        }
-        let cur_ptr = task.base_ptr + used as u64;
-        used += mat_bytes;
-
-        let t_ptr = cur_ptr;
-        let cc_ptr = cur_ptr + cc_at as u64;
-        let ld_ptr = cur_ptr + lad_at as u64;
-        let nib_need = (nib.len() + 64).next_multiple_of(256);
-        let code_need = (codes.len() + 64).next_multiple_of(256);
-        let lad_need = (lad_u8_len + 64).next_multiple_of(256);
-        if nib_need + code_need > stage_bytes {
-            return Err("promo stage overflow".into());
-        }
-        let na_ptr = stage_ptr;
-        let ca_ptr = stage_ptr + nib_need as u64;
-
-        let lad_u8 = unsafe { std::slice::from_raw_parts(lad.as_ptr().cast::<u8>(), lad_u8_len) };
-        unsafe {
-            if let Some(ph) = promo_host
-                && ph.len >= nib_need + code_need + lad_need
-            {
-                if let Some(dst) = ph.host_mut(0, nib.len()) {
-                    dst.copy_from_slice(nib);
-                }
-                if let Some(dst) = ph.host_mut(nib_need, codes.len()) {
-                    dst.copy_from_slice(codes);
-                }
-                if let Some(dst) = ph.host_mut(nib_need + code_need, lad_u8_len) {
-                    dst.copy_from_slice(lad_u8);
-                }
-                let p_nib = ph.host_read(0, nib.len()).ok_or("promo host nib")?;
-                let p_code = ph.host_read(nib_need, codes.len()).ok_or("promo host codes")?;
-                let p_lad = ph
-                    .host_read(nib_need + code_need, lad_u8_len)
-                    .ok_or("promo host lad")?;
-                put_async(na_ptr, p_nib, promo_stream)?;
-                put_async(ca_ptr, p_code, promo_stream)?;
-                put_async(ld_ptr, p_lad, promo_stream)?;
-            } else {
-                cu::memcpy_htod_async(na_ptr, nib, promo_stream).map_err(derr)?;
-                cu::memcpy_htod_async(ca_ptr, codes, promo_stream).map_err(derr)?;
-                cu::memcpy_htod_async(ld_ptr, &lad, promo_stream).map_err(derr)?;
-            }
-            let (stride_i, pair_i, rows_i, cols_i) = (stride as i32, 0i32, rows as i32, cols as i32);
-            let threads = (ntile * gpr * 32) as u64;
-            card_ctx.launch_on(
-                promo_stream,
-                if q2 { card_hfx.repack2 } else { card_hfx.repack },
-                (threads.div_ceil(256) as u32, 1),
-                256,
-                0,
-                kargs!(na_ptr, ca_ptr, na_ptr, ca_ptr, stride_i, pair_i, t_ptr, cc_ptr, rows_i, cols_i),
-            )?;
-            cu::stream::synchronize(promo_stream).map_err(derr)?;
-        }
-        Ok(HyJob {
-            w: t_ptr,
-            aux0: cc_ptr,
-            aux1: ld_ptr,
-            rows: rows as i32,
-            kind: if q2 { 1 } else { 6 },
-            ..job_zero()
-        })
-    };
-    let j1 = make_one(task.ew1_idx, task.ew1_rows, task.ew1_cols)?;
-    let j2 = make_one(task.ew2_idx, task.ew2_rows, task.ew2_cols)?;
-    Ok((j1, own_cols(j2, task.ew2_cols, task.exp_dim)))
-}
-
 impl AsyncPromoter {
-    fn new(
-        model: &Arc<CmfModel>,
-        hfx0: &Arc<HFuncs>,
-        remotes: &[RemoteNc],
-        stage_bytes: usize,
-    ) -> Res<Self> {
+    fn new(model: &Arc<CmfModel>, hfx0: &Arc<HFuncs>, remotes: &[RemoteNc], stage_bytes: usize) -> Res<Self> {
         let c0 = super::super::ctx().ok_or("async promoter primary ctx missing")?;
-        let n_cards = 1 + remotes.len();
+        let cards: Vec<_> = std::iter::once((c0, hfx0.clone())).chain(remotes.iter().map(|rm| (rm.c, rm.hfx.clone()))).collect();
+        let inflight: Arc<[std::sync::atomic::AtomicUsize]> = cards.iter().map(|_| Default::default()).collect();
         let ready = Arc::new(Mutex::new(Vec::<ReadyPromo>::new()));
         let ready_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let job_stage = HostArena::new(256 * 1024).ok();
-        let mut txs = Vec::with_capacity(n_cards);
-        let mut inflight = Vec::with_capacity(n_cards);
-        let mut handles = Vec::with_capacity(n_cards);
-
-        for card in 0..n_cards {
-            let (card_ctx, card_hfx) = if card == 0 {
-                (c0, hfx0.clone())
-            } else {
-                let rm = &remotes[card - 1];
-                (rm.c, rm.hfx.clone())
-            };
-            let (tx, rx) = std::sync::mpsc::channel::<PromoTask>();
-            let inf = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let inf_w = inf.clone();
-            let ready_w = ready.clone();
-            let ready_cnt_w = ready_count.clone();
-            let model_w = model.clone();
-            let h = std::thread::Builder::new()
-                .name(format!("nc-promo-{card}"))
-                .spawn(move || {
-                    let _guard = super::super::CardGuard::enter(card_ctx);
-                    let Ok(promo_stream) =
-                        cu::stream::create(cu::stream::StreamKind::NonBlocking)
-                    else {
-                        while let Ok(task) = rx.recv() {
-                            destroy_event(task.wait_ev);
-                            inf_w.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        return;
-                    };
-                    let Ok(promo_stage) = Buf::direct(stage_bytes) else {
-                        unsafe {
-                            let _ = cu::stream::destroy(promo_stream);
-                        }
-                        while let Ok(task) = rx.recv() {
-                            destroy_event(task.wait_ev);
-                            inf_w.fetch_sub(1, Ordering::Relaxed);
-                        }
-                        return;
-                    };
-                    let promo_host = HostArena::new(stage_bytes + (128 << 10)).ok();
-                    while let Ok(task) = rx.recv() {
-                        let wait_res = match task.wait_ev {
-                            Some(ev) => unsafe { cs::cuStreamWaitEvent(promo_stream, ev, 0) }
-                                .result()
-                                .map_err(derr),
-                            None => Ok(()),
-                        };
-                        let res = match wait_res {
-                            Ok(()) => repack_tiledp_on_stream(
-                                card_ctx,
-                                &card_hfx,
-                                promo_stream,
-                                promo_stage.ptr,
-                                promo_stage.bytes,
-                                promo_host.as_ref(),
-                                &model_w,
-                                &task,
-                            ),
-                            Err(e) => Err(e),
-                        };
-                        if let Some(ev) = task.wait_ev {
-                            if res.is_err() {
-                                unsafe {
-                                    let _ = cu::stream::synchronize(promo_stream);
-                                }
-                            }
-                            destroy_event(Some(ev));
-                        }
-                        let rp = match res {
-                            Ok((j1, j2)) => ReadyPromo {
-                                ok: true,
-                                li: task.li,
-                                card: task.card,
-                                slot_idx: task.slot_idx,
-                                new_e: task.new_e,
-                                ew1_idx: task.ew1_idx,
-                                ew2_idx: task.ew2_idx,
-                                j1,
-                                j2,
-                                is_prefetch: task.is_prefetch,
-                            },
-                            Err(_) => ReadyPromo {
-                                ok: false,
-                                li: task.li,
-                                card: task.card,
-                                slot_idx: task.slot_idx,
-                                new_e: task.new_e,
-                                ew1_idx: usize::MAX,
-                                ew2_idx: usize::MAX,
-                                j1: job_zero(),
-                                j2: job_zero(),
-                                is_prefetch: task.is_prefetch,
-                            },
-                        };
-                        ready_w.lock().unwrap().push(rp);
-                        ready_cnt_w.fetch_add(1, Ordering::Release);
-                        inf_w.fetch_sub(1, Ordering::Relaxed);
-                    }
-                    drop(promo_host);
-                    drop(promo_stage);
-                    unsafe {
-                        let _ = cu::stream::destroy(promo_stream);
-                    }
-                })
-                .map_err(|e| format!("spawn promo worker {card}: {e}"))?;
-            txs.push(tx);
-            inflight.push(inf);
-            handles.push(h);
-        }
-        Ok(Self {
-            tx: txs,
-            inflight,
-            ready,
-            ready_count,
-            job_stage,
-            job_ring: std::sync::atomic::AtomicUsize::new(0),
-            handles,
-        })
+        let (tx, rx) = std::sync::mpsc::channel::<PromoTask>();
+        let (model, on_way, to, count) = (model.clone(), inflight.clone(), ready.clone(), ready_count.clone());
+        let mover = std::thread::Builder::new()
+            .name("nc-movers".into())
+            .spawn(move || {
+                let done = |r: ReadyPromo| {
+                    let card = r.card;
+                    to.lock().unwrap().push(r);
+                    count.fetch_add(1, Ordering::Release);
+                    on_way[card].fetch_sub(1, Ordering::Relaxed);
+                };
+                if let Err(e) = movers::run(cards, stage_bytes, &model, &rx, done) {
+                    tracing::warn!("mistral_large5: no experts go to the cards beside the steps: {e}");
+                    rx.iter().for_each(|t| destroy_event(t.wait_ev));
+                }
+            })
+            .map_err(|e| format!("spawn the movers: {e}"))?;
+        Ok(Self { tx: Some(tx), inflight, ready, ready_count, job_stage, job_ring: Default::default(), mover: Some(mover) })
     }
 
     fn inflight_of(&self, card: usize) -> usize {
@@ -5752,11 +5858,9 @@ impl AsyncPromoter {
 
     fn enqueue(&self, task: PromoTask) -> bool {
         let card = task.card;
-        if card >= self.tx.len() {
-            return false;
-        }
+        let Some(tx) = self.tx.as_ref().filter(|_| card < self.inflight.len()) else { return false };
         self.inflight[card].fetch_add(1, Ordering::Relaxed);
-        if self.tx[card].send(task).is_err() {
+        if tx.send(task).is_err() {
             self.inflight[card].fetch_sub(1, Ordering::Relaxed);
             return false;
         }
@@ -5786,17 +5890,17 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
     let hj = std::mem::size_of::<HyJob>();
     let _restore = RestorePrimary(c);
     let mut cur_card = usize::MAX;
-    let mut cur_stream = c.stream;
+    let (mut cur_stream, mut cur_c) = (c.stream, c);
     let mut evict_batch: Vec<(usize, usize)> = Vec::new();
     for rp in ready {
         if rp.card != cur_card {
             if rp.card == 0 {
                 c.current()?;
-                cur_stream = c.stream;
+                (cur_stream, cur_c) = (c.stream, c);
             } else if rp.card - 1 < d.remotes.len() {
                 let rm = &d.remotes[rp.card - 1];
                 rm.c.current()?;
-                cur_stream = rm.c.stream;
+                (cur_stream, cur_c) = (rm.c.stream, rm.c);
             }
             cur_card = rp.card;
         }
@@ -5900,6 +6004,63 @@ fn drain_ready_promos(c: &Ctx, d: &Dev) -> Res<()> {
     Ok(())
 }
 
+/// The jobs of expert `e` of layer `li` leave card `card`'s tables, behind every launch that reads them: the event after which
+/// nothing reads its weights any more.
+fn drop_jobs(c: &Ctx, d: &Dev, li: usize, m: &MoeD, card: usize, e: usize) -> Res<cs::CUevent> {
+    let hj = std::mem::size_of::<HyJob>();
+    let _on = (card > 0).then(|| super::super::CardGuard::enter(d.remotes[card - 1].c));
+    let (c, tabs) = if card == 0 {
+        (c, [m.w1_tab.ptr, m.w2_tab.ptr])
+    } else {
+        let rm = &d.remotes[card - 1];
+        let rl = rm.layers[li].as_ref().ok_or("a card without the layer's tables")?;
+        (rm.c, [rl.w1_tab.ptr, rl.w2_tab.ptr])
+    };
+    let tabs = tabs.map(|t| t + (e * hj) as u64);
+    // SAFETY: the entries of `e` in tables of all the layer's experts, in the card's own context.
+    for t in tabs {
+        unsafe { cu::memset_d8_async(t, 0, hj, c.stream) }.map_err(derr)?;
+    }
+    record_evict_event(c.stream)
+}
+
+/// Slot `sidx` gives up its expert, and `new_e` starts on its way there from the host's memory. False: the card's line is full.
+#[allow(clippy::too_many_arguments)]
+fn swap_in(
+    c: &Ctx,
+    d: &Dev,
+    li: usize,
+    m: &MoeD,
+    m_cpu: &crate::nemochonk::MoeLayer,
+    cfg: &Cfg,
+    cache: &mut LayerExpCache,
+    sidx: usize,
+    new_e: usize,
+) -> Res<bool> {
+    let (Some(promoter), Some(prev)) = (&d.promoter, cache.slots[sidx].resident) else { return Ok(false) };
+    let ev = drop_jobs(c, d, li, m, cache.slots[sidx].card, prev)?;
+    cache.homes[prev] = ExpHome::CpuPool;
+    cache.exp_to_slot[prev] = None;
+    if !cache_policy_tinylfu() {
+        cache.hit_count[prev] /= 2;
+    }
+    cache.slots[sidx].resident = None;
+    cache.slots[sidx].promoting = true;
+    cache.slots[sidx].prefetched_unused = false;
+    cache.inflight_exps[new_e] = true;
+    let [ew1, ew2] = &m_cpu.experts[new_e];
+    let task = PromoTask::new(li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, false, Some(ev));
+    if promoter.enqueue(task) {
+        return Ok(true);
+    }
+    destroy_event(Some(ev));
+    cache.free_count += 1;
+    cache.slots[sidx].promoting = false;
+    cache.inflight_exps[new_e] = false;
+    Ok(false)
+}
+
+
 /// Update decode LRU timestamps and promote missing hot experts into VRAM cache slots.
 #[allow(clippy::too_many_arguments)]
 fn update_cache_decode(
@@ -5908,6 +6069,7 @@ fn update_cache_decode(
     li: usize,
     m: &MoeD,
     m_cpu: &crate::nemochonk::MoeLayer,
+    layers: &[Layer],
     cfg: &Cfg,
     picks: &[i32],
     n: usize,
@@ -5919,6 +6081,12 @@ fn update_cache_decode(
     }
     cache.tick += 1;
     let tick = cache.tick;
+    cache.fade(1.0);
+    if let Some(t) = &d.topics {
+        t.step(li, picks, n);
+        let cache = &mut *cache;
+        t.tell(li, &mut cache.told, &mut cache.ahead);
+    }
     let mut misses_arr = [0usize; 128];
     let mut misses_len = 0usize;
     let mut hits_tok = 0u64;
@@ -5956,6 +6124,10 @@ fn update_cache_decode(
         CACHE_HITS.fetch_add(hits_tok, Ordering::Relaxed);
         CACHE_MISSES.fetch_add(misses_tok, Ordering::Relaxed);
     }
+    if d.promoter.is_some() && places::on() {
+        drop(cache);
+        return places::turn(c, d, layers, cfg, li, &misses_arr[..misses_len]);
+    }
     if misses_len == 0 {
         return Ok(());
     }
@@ -5964,15 +6136,15 @@ fn update_cache_decode(
     let admit = cache_admit_hits().max(1);
     let misses = &mut misses_arr[..misses_len];
     if use_tinylfu {
-        misses.sort_unstable_by(|&a, &b| cache.freq[b].cmp(&cache.freq[a]));
+        misses.sort_unstable_by(|&a, &b| cache.score(b).total_cmp(&cache.score(a)));
     } else {
         misses.sort_unstable_by(|&a, &b| cache.hit_count[b].cmp(&cache.hit_count[a]));
     }
     if let Some(promoter) = &d.promoter {
         if misses.iter().all(|&e| in_background(&m_cpu.experts[e])) {
             let max_free = (4 * n).min(32);
-            let max_evict = n.min(4);
-            let pq = if n > 1 { promo_q_prefill() } else { promo_q_decode() };
+            let max_evict = if cache_policy_heat() { heat_cap() } else { n.min(4) };
+            let pq = if n > 1 || cache_policy_heat() { promo_q_prefill() } else { promo_q_decode() };
             let mut queued = 0usize;
             for &new_e in misses.iter() {
                 if cache.has_room(new_e) {
@@ -5998,7 +6170,9 @@ fn update_cache_decode(
                     if queued >= max_evict {
                         break;
                     }
-                    let hot_ok = if use_tinylfu {
+                    let hot_ok = if cache_policy_heat() {
+                        true
+                    } else if use_tinylfu {
                         cache.freq[new_e] >= admit as u16
                     } else {
                         cache.hit_count[new_e] >= admit
@@ -6013,14 +6187,14 @@ fn update_cache_decode(
                             .enumerate()
                             .filter(|(_, s)| {
                                 !s.promoting
-                                    && !s.pinned
+                                    && !cache.stays(s)
                                     && s.bytes >= cache.need[new_e]
                                     && s.last_used + 2 <= tick
                                     && promoter.can_accept(s.card, pq)
                                     && s.resident
                                         .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
                             })
-                            .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.bytes, s.last_used))
+                            .min_by(|(_, a), (_, b)| cache.colder(a, b))
                             .map(|(i, _)| i)
                     } else {
                         cache
@@ -6029,7 +6203,7 @@ fn update_cache_decode(
                             .enumerate()
                             .filter(|(_, s)| {
                                 !s.promoting
-                                    && !s.pinned
+                                    && !cache.stays(s)
                                     && s.bytes >= cache.need[new_e]
                                     && s.last_used + 2 <= tick
                                     && promoter.can_accept(s.card, pq)
@@ -6040,7 +6214,6 @@ fn update_cache_decode(
                             .map(|(i, _)| i)
                     };
                     if let Some(sidx) = victim {
-                        let prev = cache.slots[sidx].resident.unwrap();
                         if use_tinylfu {
                             if !cache.may_take(new_e, sidx, true) {
                                 cache.admit_rejects += 1;
@@ -6050,51 +6223,7 @@ fn update_cache_decode(
                                 break;
                             }
                         }
-                        let card = cache.slots[sidx].card;
-                        let hj = std::mem::size_of::<HyJob>();
-                        let ev = {
-                            let _guard = if card > 0 {
-                                Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
-                            } else {
-                                None
-                            };
-                            let stream = if card == 0 { c.stream } else { d.remotes[card - 1].c.stream };
-                            let (w1p, w2p) = if card == 0 {
-                                (m.w1_tab.ptr, m.w2_tab.ptr)
-                            } else {
-                                let rl = d.remotes[card - 1].layers[li].as_ref().unwrap();
-                                (rl.w1_tab.ptr, rl.w2_tab.ptr)
-                            };
-                            unsafe {
-                                cu::memset_d8_async(w1p + (prev * hj) as u64, 0, hj, stream)
-                                    .map_err(derr)?;
-                                cu::memset_d8_async(w2p + (prev * hj) as u64, 0, hj, stream)
-                                    .map_err(derr)?;
-                            }
-                            record_evict_event(stream)?
-                        };
-                        cache.homes[prev] = ExpHome::CpuPool;
-                        cache.exp_to_slot[prev] = None;
-                        if !use_tinylfu {
-                            cache.hit_count[prev] /= 2;
-                        }
-                        cache.slots[sidx].resident = None;
-                        cache.slots[sidx].promoting = true;
-                        cache.slots[sidx].prefetched_unused = false;
-                        cache.inflight_exps[new_e] = true;
-                        let [ew1, ew2] = &m_cpu.experts[new_e];
-                        let task = PromoTask::new(li, sidx, new_e, &cache.slots[sidx], [ew1, ew2], cfg, false, Some(ev));
-                        if !promoter.enqueue(task) {
-                            let _guard = if card > 0 {
-                                Some(super::super::CardGuard::enter(d.remotes[card - 1].c))
-                            } else {
-                                None
-                            };
-                            destroy_event(Some(ev));
-                            cache.free_count += 1;
-                            cache.slots[sidx].promoting = false;
-                            cache.inflight_exps[new_e] = false;
-                        } else {
+                        if swap_in(c, d, li, m, m_cpu, cfg, &mut cache, sidx, new_e)? {
                             queued += 1;
                         }
                     } else {
@@ -6141,13 +6270,13 @@ fn update_cache_decode(
                     .enumerate()
                     .filter(|(_, s)| {
                         !s.promoting
-                            && !s.pinned
+                            && !cache.stays(s)
                             && s.bytes >= cache.need[new_e]
                             && s.last_used + 2 <= tick
                             && s.resident
                                 .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
                     })
-                    .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.bytes, s.last_used))
+                    .min_by(|(_, a), (_, b)| cache.colder(a, b))
                     .map(|(i, _)| i)
             } else {
                 cache
@@ -6156,7 +6285,7 @@ fn update_cache_decode(
                     .enumerate()
                     .filter(|(_, s)| {
                         !s.promoting
-                            && !s.pinned
+                            && !cache.stays(s)
                             && s.bytes >= cache.need[new_e]
                             && s.resident
                                 .is_some_and(|re| !picks.iter().any(|&p| p as usize == re))
@@ -6205,6 +6334,8 @@ fn update_cache_prefill(
     }
     cache.tick += 1;
     let tick = cache.tick;
+    let tokens = picks.len() / cfg.top_k.max(1);
+    cache.fade(tokens as f32 / HEAT_ROWS);
     let active_picked = prefill_active_mask(picks, cache.homes.len());
     for (e, &is_active) in active_picked.iter().enumerate() {
         if is_active
@@ -6218,10 +6349,14 @@ fn update_cache_prefill(
             cache.hit_count[e] = cache.hit_count[e].saturating_add(cnt as u32);
             let capped = cnt.min(8) as u16;
             cache.freq[e] = cache.freq[e].saturating_add(capped);
+            cache.warm(e, capped as u32, tokens);
         }
         if let Some(sidx) = cache.exp_to_slot[e] {
             cache.slots[sidx].last_used = tick;
         }
+    }
+    if let Some(t) = &d.topics {
+        t.prompt(li, freq.iter().map(|&(e, n)| (e, n as u32)), tokens);
     }
     freq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     if let Some(promoter) = &d.promoter {
@@ -6246,13 +6381,13 @@ fn update_cache_prefill(
                     .enumerate()
                     .filter(|(_, s)| {
                         !s.promoting
-                            && !s.pinned
+                            && !cache.stays(s)
                             && s.bytes >= cache.need[e]
                             && s.last_used + 2 <= tick
                             && promoter.can_accept(s.card, promo_q_prefill())
                             && s.resident.is_some_and(|re| re >= active_picked.len() || !active_picked[re])
                     })
-                    .min_by_key(|(_, s)| (cache.freq[s.resident.unwrap()], s.bytes, s.last_used))
+                    .min_by(|(_, a), (_, b)| cache.colder(a, b))
                     .map(|(i, _)| i);
                 if let Some(sidx) = victim {
                     let prev = cache.slots[sidx].resident.unwrap();
@@ -6553,7 +6688,6 @@ fn enqueue_lookahead_prefetch(
         return Ok(());
     }
     let tick = cache.tick;
-    let hj = std::mem::size_of::<HyJob>();
     let mut queued = 0usize;
 
     for &new_e in &order {
@@ -6586,7 +6720,7 @@ fn enqueue_lookahead_prefetch(
                 .enumerate()
                 .filter(|(_, s)| {
                     !s.promoting
-                        && !s.pinned
+                        && !cache.stays(s)
                         && s.bytes >= cache.need[new_e]
                         && s.last_used + 4 <= tick
                         && promoter.can_accept(s.card, pf_q)
@@ -7136,7 +7270,8 @@ unsafe fn finish_moe_cpu_and_combine_decode(
     let mut dec_picks_len = 0usize;
     let mut batch_picks = [0i32; 160];
     let mut batch_picks_len = 0usize;
-    let mut had_cpu_work = false;
+    // the host's sums, for the launch that adds them
+    let mut extra_ptr = 0u64;
     if ov.run_cpu_dec {
         let mut scr = d.cpu_scr.lock().unwrap();
         let snap = if let Some(mtx) = &m.cache {
@@ -7194,6 +7329,16 @@ unsafe fn finish_moe_cpu_and_combine_decode(
             cold.sort_unstable();
             cold.dedup();
             stat_n(4, cold.len());
+            // the card with the most of the layer's experts
+            let mut by_card = [0usize; 9];
+            for (_, &p) in picks.iter().enumerate().filter(|(i, p)| !picks[..*i].contains(p)) {
+                match homes_ref.get(p as usize) {
+                    Some(ExpHome::PrimaryVram) => by_card[0] += 1,
+                    Some(ExpHome::Peer(k)) => by_card[(k + 1).min(8)] += 1,
+                    _ => {}
+                }
+            }
+            stat_n(7, by_card.into_iter().max().unwrap_or(0));
         }
         if n == 1 && prof() && dec_picks_len > 0 {
             record_router_skew(li, &dec_picks[..dec_picks_len], homes_ref);
@@ -7206,7 +7351,8 @@ unsafe fn finish_moe_cpu_and_combine_decode(
         }
         if has_cpu {
             let t_host = std::time::Instant::now();
-            had_cpu_work = eval_cpu_overflow_moe(
+            movers::free(true);
+            let had_cpu_work = eval_cpu_overflow_moe(
                 &d.model,
                 d.file.as_ref(),
                 m_cpu,
@@ -7216,10 +7362,11 @@ unsafe fn finish_moe_cpu_and_combine_decode(
                 n,
                 &mut scr,
             );
+            movers::free(false);
             stat_ns(2, t_host);
             if had_cpu_work {
                 let t_push = std::time::Instant::now();
-                push_extra_acc(c, d, cfg, n, &scr.extra)?;
+                extra_ptr = push_extra_acc(c, d, cfg, n, &scr.extra)?;
                 stat_ns(3, t_push);
             }
         }
@@ -7234,7 +7381,6 @@ unsafe fn finish_moe_cpu_and_combine_decode(
             }
         }
     }
-    let extra_ptr = if had_cpu_work { d.extra_acc.ptr } else { 0u64 };
     let pos_ptr = if n > 1 { d.dec_pos.ptr } else { nul };
     unsafe {
         c.launch(
@@ -7274,11 +7420,11 @@ unsafe fn finish_moe_cpu_and_combine_decode(
         // an expert without a background upload is copied to its card within the step
         let beside = |p: &i32| m_cpu.experts.get(*p as usize).is_none_or(in_background);
         let kept = match &d.keeper {
-            Some(k) if picks.iter().all(beside) => k.send(c, d, li, m_cpu, cfg, picks, n),
+            Some(k) if picks.iter().all(beside) => k.send(c, d, li, m_cpu, layers_cpu, cfg, picks, n),
             _ => false,
         };
         if !kept {
-            update_cache_decode(c, d, li, m, m_cpu, cfg, picks, n, cache_mtx)?;
+            update_cache_decode(c, d, li, m, m_cpu, layers_cpu, cfg, picks, n, cache_mtx)?;
         }
     }
     stat_ns(4, t_cache);
@@ -7310,7 +7456,7 @@ fn start_route(
         && moe_overlap_on()
         && let FfnD::Moe(m) = ffn
     {
-        if d.promoter.is_some() && prefetch_on() {
+        if d.promoter.is_some() && (prefetch_on() || cache_policy_heat()) {
             drain_ready_promos(c, d)?;
         }
         // SAFETY: the buffers of `d` outlive the stream's work; the route
@@ -7366,7 +7512,7 @@ unsafe fn run_step(
     let eps = cfg.eps as f32;
     let ix_eps = cfg.ix_eps as f32;
     let (n_i, dim_i, nr_i) = (n as i32, dim as i32, nr as i32);
-    let cap_i = d.cap as i32;
+    let cap_i = d.score_stride(n);
     let nul = 0u64;
 
     if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
@@ -7453,8 +7599,19 @@ unsafe fn run_step(
 
         // Mixer
         let mut ov_state: Option<OvMoeState> = None;
+        // the other cards' part of the projection goes beside the choice of experts, which is sent off first: the host waits for it
+        let proj = match &l.mixer {
+            MixerD::Gdp(g) => &g.proj,
+            MixerD::Dsa(ds) => &ds.qkv,
+        };
+        if big.is_none() {
+            proj.mark(c, d.ev_tp)?;
+        }
         if route_first() {
             ov_state = start_route(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)?;
+        }
+        if big.is_none() {
+            unsafe { proj.send(c, &d.remotes, d.ev_tp, &x_planes, dim, n)? };
         }
         match &l.mixer {
             MixerD::Gdp(g) => {
@@ -7490,17 +7647,7 @@ unsafe fn run_step(
                         g.proj.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.x16.ptr, dim, n)?;
                         launch_fmv2()?;
                     } else {
-                        g.proj.run_with_local_tail(
-                            c,
-                            hfx,
-                            f,
-                            &d.remotes,
-                            d.ev_tp,
-                            &x_planes,
-                            dim,
-                            n,
-                            launch_fmv2,
-                        )?;
+                        g.proj.take(c, hfx, f, &d.remotes, &x_planes, dim, n, launch_fmv2)?;
                     }
                 }
                 st(c, 1, is_big, &mut tp)?;
@@ -7614,7 +7761,7 @@ unsafe fn run_step(
                     if let Some(b) = big {
                         ds.qkv.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.x16.ptr, dim, n)?;
                     } else {
-                        ds.qkv.run(c, hfx, f, &d.remotes, d.ev_tp, &x_planes, dim, n)?;
+                        ds.qkv.take(c, hfx, f, &d.remotes, &x_planes, dim, n, || Ok(()))?;
                     }
                 }
                 st(c, 3, is_big, &mut tp)?;
@@ -8172,7 +8319,7 @@ unsafe fn run_step(
                             }
                             let mut prefill_freq: Option<Vec<(usize, usize)>> = None;
                             let mut prefill_picks: Vec<i32> = Vec::new();
-                            let mut had_cpu_work = false;
+                            let mut extra_ptr = 0u64;
                             if cpu_overflow {
                                 let mut scr = d.cpu_scr.lock().unwrap();
                                 let snap = if let Some(mtx) = &m.cache {
@@ -8186,7 +8333,7 @@ unsafe fn run_step(
                                 };
                                 let homes_ref: &[ExpHome] = snap.as_deref().unwrap_or(&m.homes);
                                 finish_cpu_overflow_inputs(c, d, cfg, n, cpu_staged, &mut scr)?;
-                                had_cpu_work = eval_cpu_overflow_moe(
+                                let had_cpu_work = eval_cpu_overflow_moe(
                                     &d.model,
                                     d.file.as_ref(),
                                     m_cpu,
@@ -8207,7 +8354,7 @@ unsafe fn run_step(
                                     prefill_picks.extend_from_slice(&scr.pidx[..nk.min(scr.pidx.len())]);
                                 }
                                 if had_cpu_work {
-                                    push_extra_acc(c, d, cfg, n, &scr.extra)?;
+                                    extra_ptr = push_extra_acc(c, d, cfg, n, &scr.extra)?;
                                 }
                                 if let Some(s) = snap {
                                     scr.homes_snap = s;
@@ -8220,7 +8367,6 @@ unsafe fn run_step(
                                     }
                                 }
                             }
-                            let extra_ptr = if had_cpu_work { d.extra_acc.ptr } else { 0u64 };
                             c.launch(
                                 f.moe_combine_norm,
                                 (n as u32, 1),
@@ -8249,7 +8395,7 @@ unsafe fn run_step(
                         }
                     } else {
                         // Non-overlapped small / decode MoE path (n <= NMAX).
-                        if d.promoter.is_some() && prefetch_on() {
+                        if d.promoter.is_some() && (prefetch_on() || cache_policy_heat()) {
                             drain_ready_promos(c, d)?;
                         }
                         let ov = unsafe {
@@ -8350,50 +8496,47 @@ unsafe fn run_step(
     }
 
     if want_logits {
-        unsafe {
-            let (out_n, row0) = if all_logits { (n, 0i32) } else { (1, (n - 1) as i32) };
-            let out_raw = d
-                .mtp
-                .as_ref()
-                .filter(|_| !mtp_h_post())
-                .map_or(nul, |m| m.fin_raw.ptr);
-            c.launch(
-                f.wide_readout_norm,
-                (out_n as u32, 1),
-                1024,
-                0,
-                kargs!(
-                    d.streams.ptr,
-                    d.wide_readout.ptr,
-                    d.norm.ptr,
-                    eps,
-                    d.fin.ptr,
-                    out_raw,
-                    d.fin_p[0].ptr,
-                    d.fin_p[1].ptr,
-                    nul,
-                    row0,
-                    dim_i,
-                    nr_i
-                ),
-            )?;
-            if mtp_h_post()
-                && let Some(m) = &d.mtp
-            {
-                cu::memcpy_dtod_async(m.fin_raw.ptr, d.fin.ptr, out_n * dim * 4, c.stream)
-                    .map_err(derr)?;
-            }
-            let f_pl = Planes {
-                p0: d.fin_p[0].ptr,
-                p1: d.fin_p[1].ptr,
-                p2: d.fin_p[1].ptr,
-                stride: dim,
-            };
-            d.head.run(c, hfx, f, &d.remotes, d.ev_tp, &f_pl, dim, out_n)?;
-        }
+        let (out_n, row0) = if all_logits { (n, 0) } else { (1, n - 1) };
+        unsafe { read_out(c, d, cfg, d.streams.ptr, row0, out_n)? };
         st(c, 9, is_big, &mut tp)?;
     }
     Ok(())
+}
+
+/// Rows `row0..row0 + out_n` of `streams` through the final norm and the head: into `d.fin` and `d.logits`.
+unsafe fn read_out(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_n: usize) -> Res<()> {
+    let (dim, eps, nul) = (cfg.dim, cfg.eps as f32, 0u64);
+    let (dim_i, nr_i, row0) = (dim as i32, cfg.num_residuals as i32, row0 as i32);
+    let out_raw = d.mtp.as_ref().filter(|_| !mtp_h_post()).map_or(nul, |m| m.fin_raw.ptr);
+    unsafe {
+        c.launch(
+            d.fx.wide_readout_norm,
+            (out_n as u32, 1),
+            1024,
+            0,
+            kargs!(
+                streams,
+                d.wide_readout.ptr,
+                d.norm.ptr,
+                eps,
+                d.fin.ptr,
+                out_raw,
+                d.fin_p[0].ptr,
+                d.fin_p[1].ptr,
+                nul,
+                row0,
+                dim_i,
+                nr_i
+            ),
+        )?;
+        if mtp_h_post()
+            && let Some(m) = &d.mtp
+        {
+            cu::memcpy_dtod_async(m.fin_raw.ptr, d.fin.ptr, out_n * dim * 4, c.stream).map_err(derr)?;
+        }
+        let f_pl = Planes { p0: d.fin_p[0].ptr, p1: d.fin_p[1].ptr, p2: d.fin_p[1].ptr, stride: dim };
+        d.head.run(c, &d.hfx, &d.fx, &d.remotes, d.ev_tp, &f_pl, dim, out_n)
+    }
 }
 
 /// `CMF_NC_MTP_CACHE_ONLY=0`: the draft layer computes attention and experts for the rows it drafts nothing from, too.
@@ -8430,7 +8573,7 @@ unsafe fn run_mtp_step(
     let lat_dim = cfg.latent_dim;
     let exp_dim = cfg.exp_hidden_dim;
     let nk = n * top_k;
-    let (n_i, dim_i, cap_i) = (n as i32, dim as i32, d.cap as i32);
+    let (n_i, dim_i, cap_i) = (n as i32, dim as i32, d.score_stride(n));
     let (e_i, k_i, lat_i, exp_i) = (e_cnt as i32, top_k as i32, lat_dim as i32, exp_dim as i32);
     let bpj_w1 = exp_dim.div_ceil(16) as i32;
     let bpj_w2 = lat_dim.div_ceil(16) as i32;
@@ -8939,7 +9082,7 @@ unsafe fn flush_lazy_mtp(c: &Ctx, d: &mut Dev, cfg: &Cfg) -> Res<()> {
 }
 
 /// Warm the native MTP KV cache after a trunk `forward_` chunk `[cur_pos .. cur_pos + n]`.
-/// Reads embeddings directly from `d.emb` (read-only on GPU) with zero extra HtoD copies or syncs.
+/// Reads the chunk's rows from `streams` and its embeddings from `d.emb`.
 /// Keeps `mtp.h_last` set to trunk hidden at `cur_pos + n - 1`.
 unsafe fn warm_mtp_after_trunk(
     c: &Ctx,
@@ -8948,6 +9091,7 @@ unsafe fn warm_mtp_after_trunk(
     cur_pos: usize,
     n: usize,
     want_last: bool,
+    streams: u64,
 ) -> Res<()> {
     unsafe { flush_lazy_mtp(c, d, cfg)? };
     let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
@@ -8967,7 +9111,7 @@ unsafe fn warm_mtp_after_trunk(
                     1024,
                     0,
                     kargs!(
-                        d.streams.ptr,
+                        streams,
                         d.wide_readout.ptr,
                         d.norm.ptr,
                         eps,
@@ -8989,7 +9133,7 @@ unsafe fn warm_mtp_after_trunk(
                 (tot.div_ceil(256) as u32, 1),
                 256,
                 0,
-                kargs!(d.streams.ptr, d.wide_readout.ptr, mtp.fin_raw.ptr, n as i32, dim as i32, nr as i32),
+                kargs!(streams, d.wide_readout.ptr, mtp.fin_raw.ptr, n as i32, dim as i32, nr as i32),
             )?;
         }
 
@@ -9141,12 +9285,19 @@ fn forward_(
     let mut at = 0usize;
     let mut emb_row = vec![0f32; dim];
     let mut emb_batch = Vec::<f32>::new();
-    let mut cr_host = [0i32; 2];
+    let mut cr_host: [i32; 2];
 
     while at < ids.len() {
         let t_step = std::time::Instant::now();
         let big = d.big.is_some() && (ids.len() - at) > NMAX;
-        let n = (ids.len() - at).min(if big { d.rows } else { NMAX });
+        let span = d.span.as_ref().map_or(0, |s| s.rows).min(if big { usize::MAX } else { 0 });
+        let left = ids.len() - at;
+        let n = left.min(match span {
+            0 if big => span::score_rows(d.rows),
+            0 => NMAX,
+            // equal spans: a short last one would bring nearly as many experts as a long one
+            s => left.div_ceil(left.div_ceil(s)).next_multiple_of(d.rows).min(s),
+        });
         let last = at + n == ids.len();
         let want_last = want && last;
         let cur_pos = pos0 + at;
@@ -9162,6 +9313,32 @@ fn forward_(
                 }
                 emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
             }
+        }
+        if span > 0 {
+            if d.promoter.is_some() {
+                drain_ready_promos(c, d)?;
+            }
+            pool::prompt(c, d, layers, cfg, n)?;
+            unsafe { span::run(c, d, layers, cfg, &emb_batch[..n * dim], cur_pos, want_last)? };
+            for r0 in (0..n).step_by(d.rows) {
+                if d.mtp.is_none() {
+                    break;
+                }
+                let k = d.rows.min(n - r0);
+                let streams = span::streams_at(d, cfg, r0);
+                unsafe {
+                    cu::memcpy_htod_async(d.emb.ptr, &emb_batch[r0 * dim..(r0 + k) * dim], c.stream).map_err(derr)?;
+                    warm_mtp_after_trunk(c, d, cfg, cur_pos + r0, k, want_last && r0 + k == n, streams)?;
+                }
+            }
+            if want_last {
+                logits.resize(d.vocab, 0.0);
+                unsafe { cu::memcpy_dtoh_async(logits, d.logits.ptr, c.stream).map_err(derr)? };
+            }
+            // the rows of the next span take the place of these
+            c.sync()?;
+            at += n;
+            continue;
         }
         cr_host = [cur_pos as i32, n as i32];
         unsafe {
@@ -9205,7 +9382,8 @@ fn forward_(
         }
 
         if d.mtp.is_some() {
-            unsafe { warm_mtp_after_trunk(c, d, cfg, cur_pos, n, want_last)? };
+            let streams = d.streams.ptr;
+            unsafe { warm_mtp_after_trunk(c, d, cfg, cur_pos, n, want_last, streams)? };
         }
 
         if want_last {
@@ -9237,6 +9415,16 @@ fn forward_(
         c.sync()?;
     }
     Ok(())
+}
+
+/// Room on a card for the pictures' tower ([`pool::pictures`]); before the model is on the cards there is enough.
+pub(in crate::gpu_cuda) fn picture_room(g: &Globals, layers: &[Layer], cfg: &Cfg, bytes: usize, at: Option<i32>) {
+    let Some(c) = super::super::ctx().filter(|c| c.current().is_ok()) else { return };
+    let mut guard = DEVICES.lock().unwrap();
+    let Some((_, _, d)) = guard.as_mut().filter(|(m, _, _)| *m == g.model.uid()) else { return };
+    if let Err(e) = pool::pictures(c, d, layers, cfg, bytes, at) {
+        tracing::warn!("mistral_large5 on CUDA: no room for a picture ({e})");
+    }
 }
 
 /// Forward `ids` starting at `pos0` on CUDA. Returns `false` if CUDA declined or failed
@@ -9304,7 +9492,10 @@ pub(in crate::gpu_cuda) fn forward(
         );
         return false;
     }
-    match forward_(c, d, g, layers, cfg, ids, pos0, want, logits, media) {
+    let ran = pool::talk(c, d, layers, cfg, pos0 + ids.len(), pos0 == 0)
+        .and_then(|()| forward_(c, d, g, layers, cfg, ids, pos0, want, logits, media))
+        .and_then(|()| pool::prompt_read(d));
+    match ran {
         Ok(()) => {
             maybe_save_profile(d, ids.len());
             true
@@ -9320,6 +9511,32 @@ pub(in crate::gpu_cuda) fn forward(
     }
 }
 
+impl crate::nemochonk::HostRows for HostArena {
+    fn floats(&self, n: usize) -> &[f32] {
+        let bytes = self.host_read(0, n * 4).expect("rows the check has written");
+        // SAFETY: plain numbers in a block of the driver's, which begins on a page.
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), n) }
+    }
+}
+
+/// The logits of `n` rows on their way to memory the card writes by itself: there once the stream is through.
+fn logits_to_host(c: &Ctx, d: &mut Dev, n: usize) -> Res<crate::nemochonk::LogitRows> {
+    use crate::nemochonk::LogitRows;
+    let len = n * d.vocab;
+    if d.logits_host.as_ref().is_none_or(|a| Arc::strong_count(a) > 1) {
+        d.logits_host = HostArena::new(SPEC_MAX * d.vocab * 4).ok().map(Arc::new);
+    }
+    let Some(host) = &d.logits_host else {
+        let mut v = vec![0f32; len];
+        // SAFETY: the numbers stay where they are until the caller has waited for the stream.
+        unsafe { cu::memcpy_dtoh_async(&mut v, d.logits.ptr, c.stream) }.map_err(derr)?;
+        return Ok(LogitRows::Own(v));
+    };
+    // SAFETY: nobody else holds the block, which has room for the most rows a check takes.
+    unsafe { get_async(host.host_mut(0, len * 4).ok_or("no room for the logits")?, d.logits.ptr, c.stream)? };
+    Ok(LogitRows::Held(host.clone(), len))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu_cuda) fn spec_verify(
     g: &Globals,
@@ -9330,7 +9547,7 @@ pub(in crate::gpu_cuda) fn spec_verify(
     pos0: usize,
     greedy_only: bool,
     out_ids: &mut Vec<u32>,
-    out_logits: &mut Vec<f32>,
+    out_logits: &mut crate::nemochonk::LogitRows,
     media: Option<&crate::nemochonk_vision::Media>,
 ) -> bool {
     let n = ids.len();
@@ -9345,6 +9562,11 @@ pub(in crate::gpu_cuda) fn spec_verify(
     let mut guard = DEVICES.lock().unwrap();
     let Some((m_uid, holder_seq, d)) = guard.as_mut() else { return false };
     if *m_uid != uid || *holder_seq != seq_id || pos0 + n > d.cap {
+        return false;
+    }
+    if let Err(e) = pool::talk(c, d, layers, cfg, pos0 + n, false) {
+        tracing::error!("mistral_large5 on CUDA: no room for position {}: {e}", pos0 + n);
+        *holder_seq = NOBODY;
         return false;
     }
     let has_gdp_spec = d
@@ -9397,8 +9619,12 @@ pub(in crate::gpu_cuda) fn spec_verify(
                 )?;
                 cu::memcpy_dtoh_async(&mut out_ids[..n], d.argmax_ids.ptr, c.stream).map_err(derr)?;
             } else {
-                out_logits.resize(n * d.vocab, 0.0);
-                cu::memcpy_dtoh_async(&mut out_logits[..n * d.vocab], d.logits.ptr, c.stream).map_err(derr)?;
+                let t_copy = stat_each().then(|| c.sync().map(|()| std::time::Instant::now())).transpose()?;
+                *out_logits = logits_to_host(c, d, n)?;
+                if let Some(t) = t_copy {
+                    c.sync()?;
+                    stat_ns(7, t);
+                }
             }
         }
         let t_tail = std::time::Instant::now();
@@ -9407,6 +9633,9 @@ pub(in crate::gpu_cuda) fn spec_verify(
             super::super::kt_stop_as("nemochonk");
         }
         stat_ns(5, t_tail);
+        if let Some(p) = d.promoter.as_ref().filter(|_| stat_each()) {
+            eprint!("line={:?} ", p.inflight);
+        }
         stat_step(n, t_step);
         Ok(())
     })();

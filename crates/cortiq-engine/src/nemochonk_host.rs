@@ -273,9 +273,24 @@ pub(crate) struct HostStore {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     waiting: AtomicUsize,
     stop: AtomicBool,
+    /// The mapping in pieces of whole tensors, each pinned for the cards once its tensors are there ([`pin_experts`]).
+    pieces: Vec<Piece>,
+    unpin: std::sync::OnceLock<fn(*mut u8)>,
     #[cfg(target_os = "linux")]
     files: (Option<std::fs::File>, std::fs::File),
 }
+
+/// A part of the store the driver pins in one call.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Piece {
+    at: usize,
+    len: usize,
+    pinned: AtomicBool,
+}
+
+/// Bytes of a [`Piece`], about.
+#[cfg(target_os = "linux")]
+const PIECE: usize = 1 << 30;
 
 /// A tensor of the store: its bytes in the file and its pages in the mapping, none of these for a tensor without a place.
 #[derive(Default)]
@@ -284,6 +299,7 @@ struct Held {
     abs: usize,
     len: usize,
     page: usize,
+    piece: usize,
     state: AtomicU8,
 }
 
@@ -314,6 +330,7 @@ impl HostStore {
         // a place starts where the tensor's first page would, as direct reads want it
         let mut held: Vec<Held> = model.tensors.iter().map(|_| Held::default()).collect();
         let mut plan = Vec::new();
+        let mut pieces: Vec<Piece> = Vec::new();
         let mut len = 0usize;
         for idx in idxs {
             let Some(abs) = model.entry_abs_offset(&model.tensors[idx]) else { continue };
@@ -322,7 +339,12 @@ impl HostStore {
             if (len + span) as u64 > budget {
                 break;
             }
-            held[idx] = Held { abs, len: n, page: len, state: AtomicU8::new(AWAY) };
+            if pieces.last().is_none_or(|p| p.len >= PIECE) {
+                pieces.push(Piece { at: len, len: 0, pinned: AtomicBool::new(false) });
+            }
+            let piece = pieces.len() - 1;
+            pieces[piece].len += span;
+            held[idx] = Held { abs, len: n, page: len, piece, state: AtomicU8::new(AWAY) };
             plan.push(idx);
             len += span;
         }
@@ -342,7 +364,8 @@ impl HostStore {
         // SAFETY: the whole mapping just made; a refusal leaves small pages.
         unsafe { libc::madvise(base, len, libc::MADV_HUGEPAGE) };
         let (waiting, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
-        Some((Self { model: model.clone(), base: base.cast(), len, held, waiting, stop, files }, plan))
+        let unpin = std::sync::OnceLock::new();
+        Some((Self { model: model.clone(), base: base.cast(), len, held, waiting, stop, pieces, unpin, files }, plan))
     }
 
     /// Reads tensor `idx` into its place, unless it is there, another thread is at it, or it has none.
@@ -406,6 +429,12 @@ const PAGE: usize = 4096;
 
 impl Drop for HostStore {
     fn drop(&mut self) {
+        if let Some(unpin) = self.unpin.get() {
+            for p in self.pieces.iter().filter(|p| p.pinned.load(Ordering::Acquire)) {
+                // SAFETY: inside the mapping.
+                unpin(unsafe { self.base.add(p.at) });
+            }
+        }
         // SAFETY: the mapping `hold_experts` made; no borrow outlives the last `Arc`.
         #[cfg(unix)]
         unsafe {
@@ -433,6 +462,14 @@ impl<'a> ExpertBytes<'a> {
     /// there is no store and the page cache serves them all.
     pub(crate) fn spares(&self, idx: usize) -> bool {
         self.store.as_ref().is_none_or(|s| s.held[idx].len > 0)
+    }
+
+    /// Tensor `idx` out of memory the cards read by themselves ([`pin_experts`]), if it is there.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn pinned(&self, idx: usize) -> Option<&[u8]> {
+        let s = self.store.as_ref()?;
+        let bytes = s.get(idx)?;
+        s.pieces[s.held[idx].piece].pinned.load(Ordering::Acquire).then_some(bytes)
     }
 
     pub(crate) fn get(&self, idx: usize) -> &[u8] {
@@ -463,15 +500,16 @@ pub(crate) fn release_experts(uid: u64) {
 }
 
 /// Bytes [`hold_experts`] may take. `CMF_NC_HOST_GB=N`: N GB, 0 turns it off. By default everything the cards do not hold
-/// (`need`), with a fifth more for the experts that trade places with them, when the page cache could not hold the file
-/// but the memory holds these and leaves a fifth of the machine, 16 GB at least, to everything else; otherwise nothing.
+/// (`need`), when the page cache could not hold the file but the memory holds these and leaves a fifth of the machine,
+/// 16 GB at least, to everything else; otherwise nothing. `beside`: bytes of what the cards hold to be here too, as far as
+/// that goes: only an expert with a copy here may leave its card.
 #[cfg(target_os = "linux")]
-fn store_budget(need: u64, file: u64) -> u64 {
+fn store_budget(need: u64, beside: u64, file: u64) -> u64 {
     if let Some(gb) = std::env::var("CMF_NC_HOST_GB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         return gb * 1_000_000_000;
     }
     let room = memory_room();
-    if file <= room || need > room { 0 } else { room.min(need + need / 5) }
+    if file <= room || need > room { 0 } else { room.min(need + beside) }
 }
 
 /// Memory a model may take: what is available, less a fifth of the machine, 16 GB at least.
@@ -535,9 +573,10 @@ pub(crate) fn stage_in_turn(model: &Arc<CmfModel>, file: Option<&std::fs::File>,
 }
 
 /// Reads the experts no card holds (`missed`: tensor numbers, the most used experts first) and then those the cards would
-/// give up first (`spare`) into this process's memory, in the background: until a tensor is there, the mapped file serves.
+/// give up first (`spare`), a fifth of the size of the others or with `half` half of them all, into this process's memory, in
+/// the background: until a tensor is there, the mapped file serves.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-pub(crate) fn hold_experts(model: &Arc<CmfModel>, missed: &[usize], spare: &[usize]) {
+pub(crate) fn hold_experts(model: &Arc<CmfModel>, missed: &[usize], spare: &[usize], half: bool) {
     release_experts(model.uid());
     #[cfg(target_os = "linux")]
     {
@@ -551,7 +590,8 @@ pub(crate) fn hold_experts(model: &Arc<CmfModel>, missed: &[usize], spare: &[usi
         }
         let size = |idx: usize| model.tensors[idx].nbytes;
         let need: u64 = missed.iter().map(|&i| size(i)).sum();
-        let budget = store_budget(need, model.tensors.iter().map(|t| t.nbytes).sum());
+        let beside = if half { spare.iter().map(|&i| size(i)).sum::<u64>() / 2 } else { need / 5 };
+        let budget = store_budget(need, beside, model.tensors.iter().map(|t| t.nbytes).sum());
         let Some((store, plan)) = HostStore::new(model, missed.iter().chain(spare).copied(), budget) else { return };
         let store = Arc::new(store);
         *STORE.write().unwrap() = Some((model.uid(), store.clone()));
@@ -571,6 +611,45 @@ pub(crate) fn hold_experts(model: &Arc<CmfModel>, missed: &[usize], spare: &[usi
         if std::thread::Builder::new().name("nc-hold".into()).spawn(load).is_err() {
             release_experts(model.uid());
         }
+    }
+}
+
+/// Pins the memory of [`hold_experts`] for the cards, piece after piece as they are read, in the background: `pin` takes an
+/// address and a length and says whether it did, `unpin` an address. Pinned pages stay in memory for good, so a quarter of
+/// the machine is left to everything else. `CMF_NC_DMA=0` turns it off.
+#[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code, unused_variables))]
+pub(crate) fn pin_experts(uid: u64, pin: impl Fn(*mut u8, usize) -> bool + Send + 'static, unpin: fn(*mut u8)) {
+    #[cfg(target_os = "linux")]
+    {
+        let store = STORE.read().unwrap().as_ref().filter(|(u, _)| *u == uid).map(|(_, s)| s.clone());
+        let Some(store) = store else { return };
+        let total = crate::fcd::physical_total_bytes().unwrap_or(0);
+        if std::env::var("CMF_NC_DMA").as_deref() == Ok("0") || store.len as u64 > total / 4 * 3 {
+            return;
+        }
+        let _ = store.unpin.set(unpin);
+        let run = move || {
+            let (mut done, mut bytes) = (0usize, 0usize);
+            let t0 = std::time::Instant::now();
+            for (i, p) in store.pieces.iter().enumerate() {
+                let waits = |h: &Held| h.len > 0 && h.piece == i && h.state.load(Ordering::Acquire) < HERE;
+                while !store.stop.load(Ordering::Relaxed) && store.held.iter().any(waits) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if store.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                // SAFETY: inside the mapping, whole pages.
+                if !pin(unsafe { store.base.add(p.at) }, p.len) {
+                    break;
+                }
+                p.pinned.store(true, Ordering::Release);
+                (done, bytes) = (done + 1, bytes + p.len);
+            }
+            let s = t0.elapsed().as_secs_f64();
+            tracing::info!("mistral_large5: {:.1} GB of experts pinned for the cards ({done} of {} parts) in {s:.0} s", bytes as f64 / 1e9, store.pieces.len());
+        };
+        let _ = std::thread::Builder::new().name("nc-pin".into()).spawn(run);
     }
 }
 

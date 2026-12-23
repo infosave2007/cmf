@@ -1987,7 +1987,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
             let on_card = |&&(_, ml, e): &&(u64, usize, usize)| b.slot_of[ml][e] != FULL;
             let missed: Vec<usize> = warm.iter().filter(|w| !on_card(w)).flat_map(tensors).collect();
             let spare: Vec<usize> = warm.iter().rev().filter(on_card).flat_map(tensors).collect();
-            crate::nemochonk_host::hold_experts(model, &missed, &spare);
+            crate::nemochonk_host::hold_experts(model, &missed, &spare, false);
             let held = crate::nemochonk_host::ExpertBytes::of(model);
             let leaves = |s: &u32| b.owner[*s as usize].is_none_or(|(ml, e)| held.spares(b.experts[ml as usize][e as usize].1));
             b.loose = (0..b.owner.len() as u32).filter(leaves).collect();

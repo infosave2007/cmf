@@ -9834,8 +9834,15 @@ impl Pipeline {
             {
                 let ignore_eos = self.ignore_eos;
                 let tok = &self.tokenizer;
-                let pool = self.pool.as_deref();
+                // the threads that work the experts are awake between two steps; the pipeline's own would have to be woken beside them
+                let pool = match &self.nemochonk {
+                    Some(_) if crate::gpu::cuda_active() => Some(crate::nemochonk_host::host_pool()),
+                    _ => self.pool.as_deref(),
+                };
                 let (scfg, rng, scratch) = (&self.sampler_config, &mut self.rng, &mut self.sampler_scratch);
+                if scratch.near == 0.0 {
+                    scratch.near = 8.0;
+                }
                 let nc_pick = scfg.temperature >= 1e-6
                     || scfg.repetition_penalty != 1.0
                     || scfg.presence_penalty != 0.0
@@ -15761,7 +15768,17 @@ impl Pipeline {
                 }
                 return Ok((nll, cnt));
             }
-            for pos in 0..ids.len().saturating_sub(1) {
+            // NemoChonk: what is context only is read the way a prompt is
+            let mut from = 0usize;
+            if task_mask.is_none()
+                && !force_serial
+                && start > 1
+                && let Some(b) = &mut self.nemochonk
+            {
+                let context = &ids[..start.min(ids.len())];
+                from = crate::nemochonk::forward_prompt(&b.0, &b.1, &b.2, &mut b.3, context, 0, self.pool.as_deref(), &mut Vec::new(), None);
+            }
+            for pos in from..ids.len().saturating_sub(1) {
                 let hidden = self.forward_layers(&self.embed_single(ids[pos]), pos, task_mask);
                 self.nll_check_graph("serial forward", pos)?;
                 // Architectures whose head lives inside their own stack return
