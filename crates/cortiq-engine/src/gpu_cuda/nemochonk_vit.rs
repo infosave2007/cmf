@@ -15,6 +15,19 @@ use crate::gpu::{NcVitArgs, NcVitRawArgs};
 
 const SRC: &str = include_str!("nemochonk_vit.cu");
 const MARGIN_BYTES: usize = 512 << 20;
+/// Memory the attention's scores may take at once: a large picture goes some heads, or some rows of one, at a time.
+#[cfg(not(test))]
+const SCORE_BYTES: usize = 512 << 20;
+/// Six rows of one head for the 16 patches of `synthetic_pixtral_tower_cuda_resident_parity`.
+#[cfg(test)]
+const SCORE_BYTES: usize = 6 * 6 * 16;
+
+/// Heads and rows of `n` patches whose scores (f32) and shares (f16) are held at once.
+fn score_parts(n: usize, heads: usize) -> (usize, usize) {
+    let heads_at_once = (SCORE_BYTES / (6 * n * n).max(1)).clamp(1, heads.max(1));
+    let rows = if heads_at_once > 1 { n } else { (SCORE_BYTES / (6 * n).max(1)).clamp(1, n.max(1)) };
+    (heads_at_once, rows)
+}
 
 struct VitFuncs {
     _module: cs::CUmodule,
@@ -98,6 +111,7 @@ struct Scratch {
 fn ensure_buf(slot: &mut Option<Buf>, bytes: usize) -> Res<u64> {
     let need = bytes.max(64);
     if slot.as_ref().is_none_or(|b| b.bytes < need) {
+        *slot = None;
         *slot = Some(Buf::direct(need)?);
     }
     Ok(slot.as_ref().unwrap().ptr)
@@ -436,6 +450,25 @@ impl ResidentVit {
         })
     }
 
+    /// Bytes a picture of `n` patches takes beside the buffers that are there.
+    fn lacks(&self, n: usize) -> usize {
+        let (d, inner, half, mm) = (self.hidden, self.heads * self.head_dim, self.head_dim / 2, self.merge * self.merge);
+        let (heads, rows) = score_parts(n, self.heads);
+        let a_patch = 6 * self.patch_in + 10 * d + 16 * inner + 4 * self.inter + 8 * half + 2 * d + (2 * d + 6 * self.out_hidden) / mm.max(1);
+        let need = n * a_patch + 6 * heads * rows * n;
+        let sc = self.scratch.lock().unwrap();
+        let held: usize = [
+            &sc.upload_f32, &sc.patches_f16, &sc.x_a, &sc.x_b, &sc.xn_f16, &sc.q_f16, &sc.k_f16, &sc.v_f16, &sc.qh_f16, &sc.kh_f16,
+            &sc.vh_f16, &sc.scores_f32, &sc.probs_f16, &sc.oh_f16, &sc.attn_f16, &sc.g1_f16, &sc.g3_f16, &sc.cos_f32, &sc.sin_f32,
+            &sc.unfolded_f16, &sc.merged_f16, &sc.hid_f16, &sc.out_f32,
+        ]
+        .iter()
+        .map(|b| b.as_ref().map_or(0, |b| b.bytes))
+        .sum();
+        // allocations go by pages of 2 MB
+        if need > held { need - held + (64 << 20) } else { 0 }
+    }
+
     fn run(&self, patches: &[f32], cos: &[f32], sin: &[f32], h_p: usize, w_p: usize) -> Res<Vec<f32>> {
         let n = h_p * w_p;
         let m = self.merge;
@@ -465,8 +498,9 @@ impl ResidentVit {
         let qh_f16 = ensure_buf(&mut sc.qh_f16, nh * n * hd * 2)?;
         let kh_f16 = ensure_buf(&mut sc.kh_f16, nh * n * hd * 2)?;
         let vh_f16 = ensure_buf(&mut sc.vh_f16, nh * n * hd * 2)?;
-        let scores_f32 = ensure_buf(&mut sc.scores_f32, nh * n * n * 4)?;
-        let probs_f16 = ensure_buf(&mut sc.probs_f16, nh * n * n * 2)?;
+        let (heads, rows) = score_parts(n, nh);
+        let scores_f32 = ensure_buf(&mut sc.scores_f32, heads * rows * n * 4)?;
+        let probs_f16 = ensure_buf(&mut sc.probs_f16, heads * rows * n * 2)?;
         let oh_f16 = ensure_buf(&mut sc.oh_f16, nh * n * hd * 2)?;
         let attn_f16 = ensure_buf(&mut sc.attn_f16, n * inner * 2)?;
         let g1_f16 = ensure_buf(&mut sc.g1_f16, n * self.inter * 2)?;
@@ -495,7 +529,6 @@ impl ResidentVit {
             c.launch(fx.rmsnorm_f32, (n as u32, 1), 256, 0, kargs!(x_b, self.ln_pre.ptr, eps, x_a, n_i, d_i))?;
 
             let scale = (hd as f32).sqrt().recip();
-            let att_rows = (nh * n) as i32;
             let n_inter = n * self.inter;
 
             for blk in &self.layers {
@@ -505,9 +538,17 @@ impl ResidentVit {
                 gemm_f16(c, true, false, inner, n, d, 1.0, blk.wv.ptr, d, xn_f16, d, 0.0, v_f16, inner, false)?;
 
                 c.launch(fx.rope2d_pack_f16, (n as u32, nh as u32), 128, 0, kargs!(q_f16, k_f16, v_f16, cos_f32, sin_f32, qh_f16, kh_f16, vh_f16, n_i, nh_i, hd_i))?;
-                gemm_batched_f16(c, true, false, n, n, hd, scale, kh_f16, hd, n * hd, qh_f16, hd, n * hd, scores_f32, n, n * n, nh, true)?;
-                c.launch(fx.softmax_f16, (att_rows as u32, 1), 256, 0, kargs!(scores_f32, probs_f16, att_rows, n_i))?;
-                gemm_batched_f16(c, false, false, hd, n, n, 1.0, vh_f16, hd, n * hd, probs_f16, n, n * n, oh_f16, hd, n * hd, nh, false)?;
+                for h in (0..nh).step_by(heads) {
+                    let count = heads.min(nh - h);
+                    for r in (0..n).step_by(rows) {
+                        let nr = rows.min(n - r);
+                        let (head, row) = ((h * n * hd * 2) as u64, (r * hd * 2) as u64);
+                        gemm_batched_f16(c, true, false, n, nr, hd, scale, kh_f16 + head, hd, n * hd, qh_f16 + head + row, hd, n * hd, scores_f32, n, nr * n, count, true)?;
+                        let att_rows = (count * nr) as i32;
+                        c.launch(fx.softmax_f16, (att_rows as u32, 1), 256, 0, kargs!(scores_f32, probs_f16, att_rows, n_i))?;
+                        gemm_batched_f16(c, false, false, hd, nr, n, 1.0, vh_f16 + head, hd, n * hd, probs_f16, n, nr * n, oh_f16 + head + row, hd, n * hd, count, false)?;
+                    }
+                }
                 c.launch(fx.unpack_f16, (n as u32, nh as u32), 128, 0, kargs!(oh_f16, attn_f16, n_i, nh_i, hd_i))?;
                 gemm_f16(c, true, false, d, n, inner, 1.0, blk.wo.ptr, inner, attn_f16, inner, 1.0, x_a, d, true)?;
 
@@ -609,6 +650,15 @@ pub(crate) fn forward(a: &NcVitArgs<'_>) -> Option<Vec<f32>> {
             tracing::warn!("nemochonk ViT resident CUDA failed ({e}); falling back");
             None
         }
+    }
+}
+
+/// What a picture of `n` patches needs free, and on which card (`None`: any): the tower's `weights` if they are not there yet,
+/// else its buffers.
+pub(crate) fn lacks(key: u64, weights: usize, n: usize) -> (usize, Option<i32>) {
+    match cache().lock().unwrap().get(&key).cloned() {
+        Some(vit) => (vit.lacks(n), Some(vit.c.ordinal)),
+        None => (weights + MARGIN_BYTES, None),
     }
 }
 

@@ -103,12 +103,14 @@ const ELASTIC_MARGIN: u64 = 256 << 20;
 
 /// An address range of the card backed by chunks of physical memory from its start: `map_to` / `unmap_to` move
 /// its end (CUDA's virtual memory management). Kernels see one allocation at `ptr`.
-struct VmMem {
+pub(in crate::gpu_cuda) struct VmMem {
     ptr: cs::CUdeviceptr,
     size: usize,
     chunk: usize,
     handles: Vec<cs::CUmemGenericAllocationHandle>,
     ordinal: i32,
+    /// The cards whose kernels see it.
+    seen: Vec<i32>,
 }
 
 impl VmMem {
@@ -122,32 +124,47 @@ impl VmMem {
 
     /// A range of `size` bytes with its first `bytes` mapped.
     fn new(size: usize, bytes: usize, ordinal: i32) -> Res<Self> {
+        Self::sized(size, bytes, ordinal, 32 << 20, &[ordinal])
+    }
+
+    /// The same in chunks of `chunk` bytes at least, for the kernels of the cards `seen`.
+    pub(in crate::gpu_cuda) fn sized(size: usize, bytes: usize, ordinal: i32, chunk: usize, seen: &[i32]) -> Res<Self> {
         let prop = Self::prop(ordinal);
         let mut gran = 0usize;
         unsafe { cs::cuMemGetAllocationGranularity(&mut gran, &prop, cs::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM) }
             .result()
             .map_err(derr)?;
-        let chunk = (32usize << 20).next_multiple_of(gran.max(1));
+        let chunk = chunk.next_multiple_of(gran.max(1));
         let size = size.max(bytes).next_multiple_of(chunk);
         let mut ptr: cs::CUdeviceptr = 0;
         unsafe { cs::cuMemAddressReserve(&mut ptr, size, 0, 0, 0) }.result().map_err(derr)?;
-        let mut m = Self { ptr, size, chunk, handles: Vec::new(), ordinal };
+        let mut m = Self { ptr, size, chunk, handles: Vec::new(), ordinal, seen: seen.to_vec() };
         m.map_to(bytes)?;
         Ok(m)
     }
 
-    fn mapped(&self) -> usize {
+    pub(in crate::gpu_cuda) fn mapped(&self) -> usize {
         self.handles.len() * self.chunk
     }
 
+    pub(in crate::gpu_cuda) fn ptr(&self) -> cs::CUdeviceptr {
+        self.ptr
+    }
+
+    /// What `map_to(bytes)` would take from the card.
+    pub(in crate::gpu_cuda) fn lacks(&self, bytes: usize) -> usize {
+        bytes.min(self.size).next_multiple_of(self.chunk).saturating_sub(self.mapped())
+    }
+
     /// Back the range up to `bytes` (whole chunks); stops at the first chunk the card refuses.
-    fn map_to(&mut self, bytes: usize) -> Res<()> {
+    pub(in crate::gpu_cuda) fn map_to(&mut self, bytes: usize) -> Res<()> {
         let want = bytes.div_ceil(self.chunk).min(self.size / self.chunk);
         let prop = Self::prop(self.ordinal);
-        let desc = cs::CUmemAccessDesc {
-            location: cs::CUmemLocation { type_: cs::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, id: self.ordinal },
+        let access = |id: &i32| cs::CUmemAccessDesc {
+            location: cs::CUmemLocation { type_: cs::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, id: *id },
             flags: cs::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         };
+        let desc: Vec<_> = self.seen.iter().map(access).collect();
         while self.handles.len() < want {
             let at = self.ptr + self.mapped() as u64;
             let mut h: cs::CUmemGenericAllocationHandle = 0;
@@ -157,7 +174,7 @@ impl VmMem {
                 let _ = unsafe { cs::cuMemRelease(h) }.result();
                 return Err(derr(e));
             }
-            if let Err(e) = unsafe { cs::cuMemSetAccess(at, self.chunk, &desc, 1) }.result() {
+            if let Err(e) = unsafe { cs::cuMemSetAccess(at, self.chunk, desc.as_ptr(), desc.len()) }.result() {
                 let _ = unsafe { cs::cuMemUnmap(at, self.chunk) }.result();
                 let _ = unsafe { cs::cuMemRelease(h) }.result();
                 return Err(derr(e));
@@ -168,7 +185,7 @@ impl VmMem {
     }
 
     /// Keep the chunks that cover the first `bytes`, give the rest back to the card.
-    fn unmap_to(&mut self, bytes: usize) {
+    pub(in crate::gpu_cuda) fn unmap_to(&mut self, bytes: usize) {
         let keep = bytes.div_ceil(self.chunk);
         while self.handles.len() > keep {
             let h = self.handles.pop().unwrap_or(0);

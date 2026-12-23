@@ -3548,7 +3548,7 @@ pub fn nemochonk_spec_verify(
     pos: usize,
     greedy_only: bool,
     out_ids: &mut Vec<u32>,
-    out_logits: &mut Vec<f32>,
+    out_logits: &mut crate::nemochonk::LogitRows,
     media: Option<&crate::nemochonk_vision::Media>,
 ) -> bool {
     #[cfg(feature = "cuda")]
@@ -3557,7 +3557,10 @@ pub fn nemochonk_spec_verify(
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::nemochonk::spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
+        let mut rows = Vec::new();
+        let done = crate::gpu_wgpu::nemochonk::spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, &mut rows, media);
+        *out_logits = crate::nemochonk::LogitRows::Own(rows);
+        return done;
     }
     let _ = (g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
     false
@@ -6647,6 +6650,16 @@ pub fn nemochonk_vit_preload(a: &NcVitRawArgs<'_>) -> bool {
         #[cfg(feature = "cuda")]
         Backend::Cuda => crate::gpu_cuda::nemochonk_vit_preload(a),
         _ => false,
+    }
+}
+
+/// Room on a card for a picture, from the experts of a NemoChonk larger than its cards: `need` is the tower's key, its bytes
+/// and the picture's patches, `None` once all pictures went through.
+#[allow(unused_variables)]
+pub(crate) fn nemochonk_picture_room(g: &crate::nemochonk::Globals, layers: &[crate::nemochonk::Layer], cfg: &crate::nemochonk::Cfg, need: Option<(u64, usize, usize)>) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda && enabled_here() && std::env::var("CMF_VIT_RESIDENT").as_deref() != Ok("0") {
+        crate::gpu_cuda::nemochonk_picture_room(g, layers, cfg, need);
     }
 }
 
