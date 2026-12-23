@@ -5,7 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.63] — 2026-12-23
+
+### Added
+- Apple's FLiTo (image → 3D Gaussians): `cortiq sculpt-pack` packs the release (generator + LiTo tokenizer), DINOv2 ViT-L/14
+  with registers and TRELLIS's sparse-structure decoder into one .cmf (`f16`, the reference's own weights, or `q8` = q8_2f);
+  `cortiq sculpt` turns a cut-out picture into a .ply of about 570 000 Gaussians and can render views around it. Whole
+  programs on the card for CUDA, Metal (Metal 4 tensor products on Apple9 and newer) and Vulkan (16×16 matrix units),
+  operation by operation elsewhere. A picture takes 0.59 s on an RTX PRO 4000 Blackwell (CUDA), 1.77 s (CUDA) and 2.09 s
+  (Vulkan) on an RTX 3060, 17.5 s on a MacBook Air M4. The generated latent is 1.8 % from the float32 reference, the
+  release's own bfloat16 demo 12.4 %; `--check DIR` compares every stage with dumps of `scripts/flito/ref_run.py`.
 
 ### Changed
 - NemoChonk larger than its cards starts faster (CUDA): the next layer's experts are read while the last one's go to the cards,
