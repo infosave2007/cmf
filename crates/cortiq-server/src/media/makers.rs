@@ -352,7 +352,7 @@ pub fn recipes(m: &CmfModel) -> Vec<Recipe> {
             if has("mdit.") {
                 out.push(Recipe::new(Kind::Music, Words::Needed, Command::Music).with([
                     Field::text("lyrics").main(),
-                    Field::choice("seconds", &["10", "20", "30", "60", "120", "180"], Some("30")),
+                    Field::choice("seconds", &["10", "20", "30", "60", "120", "180"], Some("10")),
                     Field::number("steps", 1.0, 64.0, 1.0),
                     seed(),
                 ]));
@@ -461,7 +461,9 @@ impl Recipe {
                 a.some("--steps", v("steps")).some("--seed", v("seed")).some("--image", order.images.first());
             }
             Command::Music => {
-                a.word("music").pair("--prompt", &prompt).pair("--out", file("song.wav")).some("--lyrics", v("lyrics"));
+                a.word("music").pair("--prompt", &prompt).pair("--out", file("song.wav"));
+                // The model was trained on songs with their parts named; words without a mark are its verse.
+                a.some("--lyrics", v("lyrics").map(|l| if l.trim_start().starts_with('[') { l.to_string() } else { format!("[verse]\n{l}") }));
                 a.some("--seconds", v("seconds")).some("--steps", v("steps")).some("--seed", v("seed")).word("--").word(model);
             }
             Command::Imagine => {
@@ -650,6 +652,18 @@ mod tests {
         assert_ne!(run(&order), run(&order));
         let o = Order { options: [("seed".to_string(), json!(7))].into_iter().collect(), ..order };
         assert_eq!(run(&o), json!("7"));
+    }
+
+    #[test]
+    fn plain_words_of_a_song_are_its_verse() {
+        let (_, r, order) = samples().into_iter().find(|x| x.0 == "music").unwrap();
+        let sung = |l: &str| {
+            let o = Order { options: [("lyrics".to_string(), json!(l))].into_iter().collect(), ..order.clone() };
+            text(&r.work(Path::new("m.cmf"), &o, Path::new("out")).unwrap().args).into_iter().find(|a| a.starts_with("--lyrics="))
+        };
+        assert_eq!(sung("La la\nla").as_deref(), Some("--lyrics=[verse]\nLa la\nla"));
+        assert_eq!(sung("[chorus]\nLa").as_deref(), Some("--lyrics=[chorus]\nLa"));
+        assert_eq!(sung(""), None);
     }
 
     /// `@path` is a file's text to one of the commands.

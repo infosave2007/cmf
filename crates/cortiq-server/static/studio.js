@@ -532,7 +532,7 @@ const studio = (() => {
       bar.parentElement.classList.toggle("unsure", !waits && !share);
       bar.style.width = share || waits ? `${share * 100}%` : "";
       const rest = job.usual ? job.usual - s : 0;
-      left.textContent = waits ? "" : [span(s), rest > 2 ? t("make.left", { s: span(Math.ceil(rest)) }) : null].filter(Boolean).join(" · ");
+      left.textContent = waits ? "" : [span(s), rest > 2 ? t("make.left", { s: span(Math.ceil(rest)) }) : !job.usual && !job.of && s > 10 ? t("make.first") : null].filter(Boolean).join(" · ");
     };
     return [el("div", { class: "card doing" },
       el("div", { class: "doing-head" }, el("span", { class: "doing-icon" }, icon(job.kind)), doing, left,
@@ -561,7 +561,12 @@ const studio = (() => {
   function view(job, fresh) {
     // The files are kept for a time: later the card says so.
     const onerror = () => { job.state = "gone"; paint(job); };
-    const img = (f, alt) => el("img", { src: at(job, f.name), alt, class: "result", onerror, onclick: () => zoom(at(job, f.name), job, f) });
+    const [w, h] = job.kind === "picture" ? String((job.values || {}).size || "").split("x").map(Number) : [];
+    const img = (f, alt) => {
+      const i = el("img", { src: at(job, f.name), alt, class: "result", onerror, onclick: () => zoom(at(job, f.name), job, f) });
+      if (h) { i.style.aspectRatio = `${w} / ${h}`; i.style.width = `min(100%, ${w}px, var(--tall) * ${w / h})`; }   // its place is kept while it loads
+      return i;
+    };
     const failed = (box) => (e) => box.append(el("p", { class: "err" }, t("make.noShow", { e: e.message })));
     if (job.kind === "model3d") {
       const box = el("div", { class: "object" }), splat = ending(job, ".splat")[0], poster = ending(job, ".png")[0];
@@ -692,7 +697,7 @@ const studio = (() => {
     const seen = gallery(), list = seen.map((p, i) => `${i + 1} = ${p.name.slice(0, 40)}`).join(", ");
     const out = Object.entries(TOOLS).filter(([k, [, , args]]) => free(k) && (!args.picture || seen.length)).map(([, [name, description, args]]) => ({
       type: "function",
-      function: { name, description, parameters: { type: "object",
+      function: { name, description: `${description} Only when the user asks for one.`, parameters: { type: "object",
         properties: Object.fromEntries(Object.entries(args).map(([k, [type, text]]) => [k, { type, description: k === "picture" ? `Number of the picture: ${list}` : text }])),
         required: Object.keys(args).filter((k) => !args[k][2]) } },
     }));

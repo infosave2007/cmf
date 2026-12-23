@@ -657,7 +657,8 @@
   "make.choose": "Click a picture to go on with it",
   "make.memoryAlone": "Most likely the memory is short. Take a smaller size or close other programs that use the card.",
   "make.clear": "Clear",
-  "make.espeak": "This model reads words with the program espeak-ng, and it is not on the server's computer. Install it with this command, then press Once more."
+  "make.espeak": "This model reads words with the program espeak-ng, and it is not on the server's computer. Install it with this command, then press Once more.",
+  "make.first": "the first run takes longer, the next ones are faster"
  },
  "ru": {
   "nav.label": "Разделы",
@@ -1317,7 +1318,8 @@
   "make.choose": "Нажмите на картинку, чтобы продолжить с ней",
   "make.memoryAlone": "Скорее всего, не хватило памяти. Возьмите размер поменьше или закройте другие программы, занимающие видеокарту.",
   "make.clear": "Очистить",
-  "make.espeak": "Эта модель разбирает слова программой espeak-ng, а на компьютере сервера её нет. Установите её этой командой и нажмите «Ещё раз»."
+  "make.espeak": "Эта модель разбирает слова программой espeak-ng, а на компьютере сервера её нет. Установите её этой командой и нажмите «Ещё раз».",
+  "make.first": "первый запуск дольше, следующие быстрее"
  },
  "zh": {
   "nav.label": "栏目",
@@ -1977,6 +1979,7 @@
   "make.choose": "点击图片可继续处理",
   "make.memoryAlone": "很可能内存不足。请选择更小的尺寸，或关闭占用显卡的其他程序。",
   "make.clear": "清空",
-  "make.espeak": "此模型需要 espeak-ng 程序来分析读音，但服务器电脑上没有。请用此命令安装，然后点击“再来一次”。"
+  "make.espeak": "此模型需要 espeak-ng 程序来分析读音，但服务器电脑上没有。请用此命令安装，然后点击“再来一次”。",
+  "make.first": "首次运行较慢，之后会更快"
  }
 }

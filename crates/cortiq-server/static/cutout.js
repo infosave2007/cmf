@@ -196,18 +196,17 @@ const cutout = (() => {
       for (let i = 0; i < n; i++) if (holes[i]) is[i] = 0;
       [round, last] = [-1, 2];
     }
-    return tidy(is, known, w, h);
+    return tidy(filled(pic, is, known), known, w, h);
   }
 
-  /** Where the background shows through the object (between legs, in a
-   *  handle): the background is drawn on across the object, and a place that
-   *  looks the same on the whole is a part of it. Null when there is none. */
-  function pockets({ w, h, px }, is, known) {
-    const n = w * h, out = new Float32Array(n), least = Math.max(12, n / 1500);
+  /** The background drawn on across the object: smooth where it is seen, and
+   *  from there like a stretched skin. `near` says whether a pixel looks like
+   *  it. Null when too little of it is seen or it is too busy to be guessed. */
+  function behind({ w, h, px }, out) {
+    const n = w * h;
     let count = 0;
-    for (let i = 0; i < n; i++) if (!is[i]) { out[i] = 1; count++; }
+    for (let i = 0; i < n; i++) count += out[i];
     if (count < n / 50 || count === n) return null;
-    // Smooth where it is seen, and from there like a stretched skin.
     const share = blur(out, w, h, 3), back = new Float32Array(n * 3), mean = [0, 0, 0];
     let noise = 0;
     for (let c = 0; c < 3; c++) {
@@ -222,7 +221,16 @@ const cutout = (() => {
       const x = i % w, l = x ? i - 1 : i + 1, r = x < w - 1 ? i + 1 : i - 1, u = i >= w ? i - w : i + w, d = i + w < n ? i + w : i - w;
       for (let c = 0; c < 3; c++) back[i * 3 + c] += 1.9 * ((back[l * 3 + c] + back[r * 3 + c] + back[u * 3 + c] + back[d * 3 + c]) / 4 - back[i * 3 + c]);
     }
-    const near = (i) => !out[i] && Math.hypot(px[i * 3] - back[i * 3], px[i * 3 + 1] - back[i * 3 + 1], px[i * 3 + 2] - back[i * 3 + 2]) < 14 + noise * 3;
+    return { back, inner, near: (i) => Math.hypot(px[i * 3] - back[i * 3], px[i * 3 + 1] - back[i * 3 + 1], px[i * 3 + 2] - back[i * 3 + 2]) < 14 + noise * 3 };
+  }
+
+  /** Where the background shows through the object (between legs, in a
+   *  handle): a place that looks the same as the background drawn on across
+   *  it, on the whole, is a part of the background. Null when there is none. */
+  function pockets(pic, is, known) {
+    const { w, h, px } = pic, n = w * h, least = Math.max(12, n / 1500), b = behind(pic, Float32Array.from(is, (v) => 1 - v));
+    if (!b) return null;
+    const { back, inner } = b, near = (i) => is[i] && b.near(i);
     const seen = new Uint8Array(n), holes = new Uint8Array(n);
     let any = false;
     for (const s of inner) {
@@ -242,6 +250,30 @@ const cutout = (() => {
       for (const i of place) holes[i] = 1;
     }
     return any ? holes : null;
+  }
+
+  /** A hole that does not show the background is the object's own paint (the
+   *  white of an eye on a white table): it closes. */
+  function filled(pic, is, known) {
+    const { w, h, px } = pic, n = w * h, rim = new Uint8Array(n), stack = [];
+    const around = (i) => { const x = i % w; return [x ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w].filter((j) => j >= 0 && j < n && !is[j] && !rim[j]); };
+    const grow = (from) => { const place = [from]; rim[from] = 1; for (let q = 0; q < place.length; q++) for (const j of around(place[q])) { rim[j] = 1; place.push(j); } return place; };
+    for (let i = 0; i < n; i++) { const x = i % w; if ((!x || x === w - 1 || i < w || i >= n - w) && !is[i] && !rim[i]) grow(i); }
+    for (let i = 0; i < n; i++) if (!is[i] && !rim[i]) stack.push(i);
+    const b = stack.length && behind(pic, Float32Array.from(rim));
+    if (!b) return is;
+    // The background in another light, such as the shadow between two legs: darker, of the same tint.
+    const shows = (i) => {
+      const [r, g, u] = [0, 1, 2].map((c) => px[i * 3 + c] - b.back[i * 3 + c]), was = b.back[i * 3 + 1];
+      return b.near(i) || (g > -0.45 * was && g < 0.15 * was && Math.max(r, g, u) - Math.min(r, g, u) < 14);
+    };
+    for (const s of stack) {
+      if (rim[s]) continue;
+      const place = grow(s);
+      if (place.some((i) => known[i] === OUT) || place.filter(shows).length > place.length * 0.7) continue;
+      for (const i of place) is[i] = 1;
+    }
+    return is;
   }
 
   /** Specks go, small holes close. */
