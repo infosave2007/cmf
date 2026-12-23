@@ -1297,9 +1297,10 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
     let tok_diff = max_diff(&cpu_logits, &gpu_logits);
     assert!(tok_diff < 5e-2, "{name} cache tok_diff={tok_diff}");
 
-    // Spec verify batch (n = 4) + rollback parity against CPU token-by-token.
+    // Spec verify batches (4 rows, and 7: past what one tensor-core launch takes) + rollback parity against CPU
+    // token-by-token.
     let prefix = &tokens[..10];
-    let spec_batch = &tokens[10..14];
+    let spec_batch = &tokens[10..17];
     let tail = &tokens[12..16];
 
     let mut st_cpu_sp = State::new(&layers, &cfg);
@@ -1321,57 +1322,62 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
         forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, 12 + i, &mut cpu_after_rb, i + 1 == tail.len());
     }
 
-    let st_gpu_sp = State::new(&layers, &cfg);
-    assert!(cortiq_engine::gpu::nemochonk_forward(
-        &g,
-        &layers,
-        &cfg,
-        st_gpu_sp.sequence_id,
-        prefix,
-        0,
-        false,
-        &mut tmp,
-        None,
-    ));
-    let mut dev_ids = Vec::new();
-    let mut spec_logits = Vec::new();
-    assert!(cortiq_engine::gpu::nemochonk_spec_verify(
-        &g,
-        &layers,
-        &cfg,
-        st_gpu_sp.sequence_id,
-        spec_batch,
-        prefix.len(),
-        false,
-        &mut dev_ids,
-        &mut spec_logits,
-        None,
-    ));
-    let vocab = g.lm_head.rows();
-    let mut spec_max = 0.0f32;
-    for (i, c_row) in cpu_rows.iter().enumerate() {
-        let g_row = &spec_logits[i * vocab..(i + 1) * vocab];
-        spec_max = spec_max.max(max_diff(c_row, g_row));
-    }
-    assert!(spec_max < 5e-2, "{name} cache spec_diff={spec_max}");
-
-    assert!(cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 2));
-    let mut gpu_after_rb = Vec::new();
-    for (i, &tid) in tail.iter().enumerate() {
+    let (mut spec_diff, mut back_diff) = (0.0f32, 0.0f32);
+    for rows in [4, spec_batch.len()] {
+        let st_gpu_sp = State::new(&layers, &cfg);
         assert!(cortiq_engine::gpu::nemochonk_forward(
             &g,
             &layers,
             &cfg,
             st_gpu_sp.sequence_id,
-            &[tid],
-            12 + i,
-            i + 1 == tail.len(),
-            &mut gpu_after_rb,
+            prefix,
+            0,
+            false,
+            &mut tmp,
             None,
         ));
+        let mut dev_ids = Vec::new();
+        let mut spec_logits = Vec::new();
+        assert!(cortiq_engine::gpu::nemochonk_spec_verify(
+            &g,
+            &layers,
+            &cfg,
+            st_gpu_sp.sequence_id,
+            &spec_batch[..rows],
+            prefix.len(),
+            false,
+            &mut dev_ids,
+            &mut spec_logits,
+            None,
+        ));
+        let vocab = g.lm_head.rows();
+        let mut spec_max = 0.0f32;
+        for (i, c_row) in cpu_rows[..rows].iter().enumerate() {
+            let g_row = &spec_logits[i * vocab..(i + 1) * vocab];
+            spec_max = spec_max.max(max_diff(c_row, g_row));
+        }
+        assert!(spec_max < 5e-2, "{name} cache, {rows} rows: spec_diff={spec_max}");
+
+        assert!(cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 2));
+        let mut gpu_after_rb = Vec::new();
+        for (i, &tid) in tail.iter().enumerate() {
+            assert!(cortiq_engine::gpu::nemochonk_forward(
+                &g,
+                &layers,
+                &cfg,
+                st_gpu_sp.sequence_id,
+                &[tid],
+                12 + i,
+                i + 1 == tail.len(),
+                &mut gpu_after_rb,
+                None,
+            ));
+        }
+        let rb_diff = max_diff(&cpu_after_rb, &gpu_after_rb);
+        assert!(rb_diff < 5e-2, "{name} cache after {rows} rows: rb_diff={rb_diff}");
+        spec_diff = spec_diff.max(spec_max);
+        back_diff = back_diff.max(rb_diff);
     }
-    let rb_diff = max_diff(&cpu_after_rb, &gpu_after_rb);
-    assert!(rb_diff < 5e-2, "{name} cache rb_diff={rb_diff}");
 
     // On wgpu: picks on the card, picks on the host, experts moved to the card, tensors held in memory. With a routing profile
     // the card starts out with the experts it wants and may have nothing to move.
@@ -1385,7 +1391,7 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
         }
         let _ = std::fs::remove_dir_all(&dir);
         eprintln!(
-            "[PASS] {name} on wgpu: tok_diff={tok_diff:.6} spec_diff={spec_max:.6} rb_diff={rb_diff:.6} (card {card}, host {host}, moved {moved}, held {held})"
+            "[PASS] {name} on wgpu: tok_diff={tok_diff:.6} spec_diff={spec_diff:.6} rb_diff={back_diff:.6} (card {card}, host {host}, moved {moved}, held {held})"
         );
         return;
     }
@@ -1400,7 +1406,7 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
 
     let _ = std::fs::remove_dir_all(&dir);
     eprintln!(
-        "[PASS] {name} cache_spec_parity: tok_diff={tok_diff:.6} spec_diff={spec_max:.6} rb_diff={rb_diff:.6} cache=(hits={hits},misses={misses},promos={promos},pf_sent={pf_sent})"
+        "[PASS] {name} cache_spec_parity: tok_diff={tok_diff:.6} spec_diff={spec_diff:.6} rb_diff={back_diff:.6} cache=(hits={hits},misses={misses},promos={promos},pf_sent={pf_sent})"
     );
 }
 

@@ -455,7 +455,7 @@ impl Pool {
     }
 
     /// Was the worker count set by hand (C ABI or `CMF_THREADS`)?
-    fn threads_explicit() -> bool {
+    pub(crate) fn threads_explicit() -> bool {
         FORCED_THREADS.load(std::sync::atomic::Ordering::Relaxed) > 0
             || std::env::var_os("CMF_THREADS").is_some()
     }

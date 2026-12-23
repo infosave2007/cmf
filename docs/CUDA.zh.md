@@ -1001,10 +1001,12 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |
 | `CMF_NC_CTX=N` | NemoChonk 的窗口，显卡和服务器共用：否则用 `CMF_MAX_SEQ`，默认 16 384 |
 | `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk（CUDA 与 Vulkan）不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
-| `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7。默认只要该头自身的把握值得一个草稿和一行校验在本机的开销，就继续起草；两项开销都在回答过程中测得。多张显卡且有专家在主机上时为 1 |
+| `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7。默认只要该头自身的把握值得一个草稿和一行校验在本机的开销，就继续起草；两项开销都在回答过程中测得 |
 | `CMF_NC_MTP_MAX_K=N` | 按把握决定草稿数时每轮的上限（默认 5） |
+| `CMF_NC_MTP_CACHE_ONLY=0` | CUDA：NemoChonk 的草稿层对不产生草稿的行（提示词、已被接受的草稿）也计算专家；默认只为这些行填充自己的注意力缓存 |
+| `CMF_NC_ROWS=N` | CUDA：NemoChonk 每次读取提示词的行数，最多 2048：40 GB 及以上的显卡为 512，否则为 128。块越大，留给显卡上专家的空间越少 |
 | `CMF_NC_CPU_EXACT=0\|1` | NemoChonk `q4tp` 未命中时的精确 AVX2+FMA float CPU 解码（在支持 AVX2+FMA 的 x86_64 上默认开启） |
-| `CMF_NC_CPU_THREADS=N` | 计算不在显卡上的 NemoChonk 专家的处理器线程数（不含调用线程）：机器有 40 个以上线程时默认为一半减一，否则最多 10 |
+| `CMF_NC_CPU_THREADS=N` | 计算不在显卡上的 NemoChonk 专家的处理器线程数（不含调用线程）：默认使用为整个程序设置的数目（`CMF_THREADS`，即设置页上的“处理器线程”）；未设置时，机器有 40 个以上线程则为一半减一，否则最多 10 |
 | `CMF_NC_HOST_GB=N` | 为不在任何显卡上的 NemoChonk 专家保留的内存（GB；CUDA 与 Vulkan，Linux）：有路由画像时在后台一次读入，此后不再读磁盘。默认在文件大于页缓存容量、且仍有五分之一内存空闲时保留全部；`0` 关闭 |
 | `CMF_NC_WGPU_HOST=0` | Vulkan：不在显卡上的 NemoChonk 专家读入显卡，与 0.9.60 及以前相同；默认由处理器计算 |
 | `CMF_NC_PROMO_Q=N`、`CMF_NC_PROMO_PREFILL_Q=N` | 每一步、每个提示块最多可把多少个专家移入已满的 NemoChonk 缓存：CUDA 为每张卡同时排队的数量（8 和 48），Vulkan 为每层的数量（4 和 16） |

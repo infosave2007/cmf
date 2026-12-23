@@ -197,6 +197,18 @@ fn the_engines_ideas_fit_the_machine() {
     for w in ["oneCard", "processor", "vision", "attention", "limits"] {
         assert!(!list.contains(&w), "{w} in {list:?}");
     }
+    // A fixed number of guessed words gives way to the helper's own confidence, and what fills two cards is not sent to
+    // Vulkan, which has one.
+    let e = Engine { drafts: Some("mtp".into()), draft_depth: Some(1), cards: Some("0,1".into()), ..Engine::default() };
+    let l = Limits { context: 32_768, people: 1, ..Limits::default() };
+    let own = ideas::own(&f, &l, Goal::Chat, &e, &e);
+    assert_eq!(own.iter().find(|x| x.1 == "depth").map(|x| x.0.draft_depth), Some(None));
+    assert!(own.iter().all(|x| x.0.device.is_none()), "{own:?}");
+    // Where one answer holds the card at a time, the number of them is no variant.
+    let mut one = facts();
+    one.size.single_gpu_slot = true;
+    let slots = |n: usize| ideas::kind(&one, &l, &e, &Engine { slots: Some(n), ..e.clone() });
+    assert_eq!(slots(1), slots(4));
     // A small one that fits: neither its context nor the threads slow it.
     let mut f = facts();
     f.size = VramModel { model_bytes: GB, dense_base_bytes: GB, kv_bytes_per_token: 1000, ..VramModel::default() };

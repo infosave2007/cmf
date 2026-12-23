@@ -18,6 +18,8 @@ const LONGEST: Duration = Duration::from_secs(75);
 /// The first answer of a start waits for the weights to reach the card, and for the card's programs when they are
 /// built for the first time. A model of 200 GB takes minutes.
 const FIRST: Duration = Duration::from_secs(20 * 60);
+/// The longest wait for what a start still reads after its first answer.
+const SETTLE: Duration = Duration::from_secs(5 * 60);
 /// Any other answer begins within this.
 const NEXT: Duration = Duration::from_secs(180);
 /// A text read in less than this is read twice.
@@ -229,7 +231,16 @@ pub async fn measure(c: &Client, goal: Goal, people: usize, room: usize, lang: &
     let [talk, data, name] = tasks(lang);
     // The first request of a start also prepares the card: not counted.
     step("warm");
-    let warm = c.send(None, "Count from 1 to 40, separated by commas.", Take::Exact(96), FIRST, LONGEST, Some(live)).await?;
+    let mut warm = c.send(None, "Count from 1 to 40, separated by commas.", Take::Exact(96), FIRST, LONGEST, Some(live)).await?;
+    // A model larger than the cards goes on reading its rest from the disk beside the first answers, many times slower
+    // than it will be: they say nothing of its speed.
+    let started = Instant::now();
+    while cortiq_engine::nemochonk::settling() && started.elapsed() < SETTLE {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if started.elapsed() > Duration::from_millis(100) {
+        warm = c.send(None, "Count from 41 to 80, separated by commas.", Take::Exact(96), NEXT, LONGEST, Some(live)).await?;
+    }
     let limit = warm.write.map_or(64.0, |v| (v * WRITE_S).clamp(48.0, 768.0)).min(room as f64 / 4.0) as usize;
 
     let (mut tokens, mut spent, mut first_ms) = (0usize, 0.0, None);
