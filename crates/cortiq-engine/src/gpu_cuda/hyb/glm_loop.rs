@@ -437,14 +437,9 @@ fn moes<'a>(g: &'a Globals, layers: &'a [Layer]) -> Vec<&'a Moe> {
 fn profile(model: &CmfModel, n: usize, each: usize) -> Vec<f32> {
     let path = std::env::var("CMF_GLM_PROFILE").map_or_else(|_| model.path.with_extension("profile"), std::path::PathBuf::from);
     let Some(counts) = crate::nemochonk_host::load_nc_profile(&path, n, each) else { return vec![0.0; n * each] };
-    // as warm as if each layer had just seen its share of the picks for a few half-lives
-    counts
-        .iter()
-        .flat_map(|l| {
-            let sum = l.iter().sum::<u64>().max(1) as f32;
-            l.iter().map(move |&k| k as f32 / sum * 2000.0)
-        })
-        .collect()
+    // as warm as after a few half-lives of such picks; the looped layers are asked twice a token and stay twice as warm
+    let mean = (counts.iter().flatten().sum::<u64>() as f32 / n as f32).max(1.0);
+    counts.iter().flatten().map(|&k| k as f32 / mean * 2000.0).collect()
 }
 
 #[allow(clippy::too_many_lines)]
