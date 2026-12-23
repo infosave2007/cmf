@@ -2941,6 +2941,10 @@ impl Pipeline {
         if let Some(b) = &self.nemotron_lm {
             return b.1.pos() == reuse_from;
         }
+        // GLM-5.4's caches, the host's and the card's, are addressed by position: it goes on from anywhere it has read.
+        if let Some(b) = &self.glm_loop {
+            return b.3.pos >= reuse_from;
+        }
         if self.dory.is_some() || self.graph_prefill_preferred() {
             return true;
         }
