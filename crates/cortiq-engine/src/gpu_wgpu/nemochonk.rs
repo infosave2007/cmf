@@ -1466,6 +1466,7 @@ fn pipelines(
     entries: &[&str],
     segs: usize,
     array: bool,
+    options: wgpu::PipelineCompilationOptions,
 ) -> Res<(Vec<wgpu::ComputePipeline>, [wgpu::BindGroupLayout; 2])> {
     let dev = &c.device;
     let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1518,7 +1519,7 @@ fn pipelines(
                 layout: Some(&layout),
                 module: &module,
                 entry_point: Some(e),
-                compilation_options: super::pco(),
+                compilation_options: options.clone(),
                 cache: c.pipeline_cache.as_ref(),
             })
         })
@@ -1895,7 +1896,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
         && c.bake_sg.is_some()
         && std::env::var("CMF_NC_SUBGROUP").as_deref() != Ok("0");
     let entries = &ENTRY[..if has_sg { KERNELS } else { KERNELS - SG_KERNELS }];
-    let (pipes, bgl) = pipelines(c, source(cfg, total_segs, array, has_sg), entries, total_segs, array)?;
+    let (pipes, bgl) = pipelines(c, source(cfg, total_segs, array, has_sg), entries, total_segs, array, super::pco())?;
     let q4_experts = has_sg && bank.as_ref().is_some_and(|b| b.experts.iter().flatten().all(|e| (e.2, e.3) == (0, 0)));
     let prm_cap = 2048usize;
     let mk_buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {

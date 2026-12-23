@@ -291,6 +291,34 @@ fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         aset4(pr, m);
         aset4(pr + 1u, d);
     }
+    if (SG) {
+        // the latents: 8 channels a subgroup, a key a thread
+        for (var c = lid >> 5u; c < LR / 8u; c += 8u) {
+            var o = array<vec4<f32>, 8>();
+            for (var k = lane; k < KT; k += 32u) {
+                let a = wi[k];
+                if (a != FULL) {
+                    let x = S[base + a * D8 + c];
+                    let l = lo8(x);
+                    let h = hi8(x);
+                    let w = sk[k];
+                    o[0] += w * l.x;
+                    o[1] += w * l.y;
+                    o[2] += w * l.z;
+                    o[3] += w * l.w;
+                    o[4] += w * h.x;
+                    o[5] += w * h.y;
+                    o[6] += w * h.z;
+                    o[7] += w * h.w;
+                }
+            }
+            for (var j = 0u; j < 8u; j++) {
+                let v = warp_sum4(lid, o[j]);
+                if (lane == 0u) { aset4(pr + 2u + 8u * c + j, v); }
+            }
+        }
+        return;
+    }
     // the latents: a pair of channels a thread
     for (var c = lid; c < LR / 2u; c += 256u) {
         var o0 = vec4<f32>(0.0);

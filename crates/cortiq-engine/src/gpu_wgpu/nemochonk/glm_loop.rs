@@ -137,6 +137,7 @@ fn source(cfg: &Cfg, segs: usize, array: bool, sg: bool) -> String {
         sg,
     );
     s += KERNELS;
+    s += &format!("const SG: bool = {sg};\n");
     // sums and maxima of 4 numbers at once: over a subgroup (32 threads), over the workgroup
     s += if sg {
         "fn warp_sum4(lid: u32, v: vec4<f32>) -> vec4<f32> { return subgroupAdd(v); }\n\
@@ -342,6 +343,7 @@ struct Times {
     stage: wgpu::Buffer,
     ms: [f64; NAMES.len()],
     calls: usize,
+    inside: bool,
 }
 
 /// Dispatches of one submit at most.
@@ -349,8 +351,8 @@ const MOST: usize = 4096;
 
 impl Times {
     fn new(c: &Ctx) -> Option<Self> {
-        let has = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
-        if std::env::var("CMF_GLM_PROF").as_deref() != Ok("1") || !c.device.features().contains(has) {
+        let has = c.device.features();
+        if std::env::var("CMF_GLM_PROF").as_deref() != Ok("1") || !has.contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
         let mk = |usage| c.device.create_buffer(&wgpu::BufferDescriptor { label: Some("gl-ts"), size: MOST as u64 * 16, usage, mapped_at_creation: false });
@@ -360,6 +362,7 @@ impl Times {
             stage: mk(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
             ms: [0.0; NAMES.len()],
             calls: 0,
+            inside: has.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
         })
     }
 }
@@ -652,7 +655,9 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
 
     let sg = c.device.features().contains(wgpu::Features::SUBGROUP) && c.bake_sg.is_some() && std::env::var("CMF_NC_SUBGROUP").as_deref() != Ok("0");
     let entries = &NAMES[..if sg { NAMES.len() } else { NAMES.len() - SG_NAMES }];
-    let (pipes, bgl) = pipelines(c, source(cfg, sizes.len(), array, sg), entries, sizes.len(), array)?;
+    // the kernels write their shared arrays before they read them: zeroing those first took half of the attention's time on an M4
+    let options = wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: std::env::var("CMF_WGPU_NOZERO").as_deref() == Ok("0"), ..Default::default() };
+    let (pipes, bgl) = pipelines(c, source(cfg, sizes.len(), array, sg), entries, sizes.len(), array, options)?;
     let mk = |label: &str, size: u64, usage: wgpu::BufferUsages| c.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(256), usage, mapped_at_creation: false });
     let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
     let segs: Vec<wgpu::Buffer> = sizes.iter().map(|&s| mk("gl-w", s, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)).collect();
@@ -801,7 +806,17 @@ fn send(c: &Ctx, d: &mut Dev, read: [Option<(u64, u64)>; 2]) -> Res<()> {
         }
     }
     let timed = d.prof.is_some() && jobs.len() <= 2048;
-    if !jobs.is_empty() {
+    // a card that cannot tell the time inside a pass gets a pass a dispatch
+    if let Some(p) = d.prof.as_ref().filter(|p| timed && !p.inside) {
+        for (i, j) in (0u32..).zip(&jobs) {
+            let ts = wgpu::ComputePassTimestampWrites { query_set: &p.q, beginning_of_pass_write_index: Some(2 * i), end_of_pass_write_index: Some(2 * i + 1) };
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gl"), timestamp_writes: Some(ts) });
+            pass.set_pipeline(&d.pipes[j.k as usize]);
+            pass.set_bind_group(0, &d.bg[0], &[i * PW as u32 * 4]);
+            pass.set_bind_group(1, &d.bg[1], &[]);
+            pass.dispatch_workgroups(j.grid[0], j.grid[1], j.grid[2]);
+        }
+    } else if !jobs.is_empty() {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gl"), timestamp_writes: None });
         pass.set_bind_group(1, &d.bg[1], &[]);
         for (i, j) in jobs.iter().enumerate() {
@@ -1223,16 +1238,17 @@ fn forward_(c: &Ctx, d: &mut Dev, g: &Globals, layers: &[Layer], cfg: &Cfg, ids:
     Ok(())
 }
 
-/// Every 64 calls with `CMF_GLM_PROF=1`: where a call's time goes.
+/// Every 32 calls with `CMF_GLM_PROF=1`, and after every block of a prompt: where a call's time went since the last line.
 fn told(d: &mut Dev, n: usize) {
     let Some(p) = &mut d.prof else { return };
     p.calls += 1;
-    if n > STEP || p.calls % 64 == 0 {
+    if n > STEP || p.calls >= 32 {
         let calls = p.calls as f64;
         let mut v: Vec<(f64, &str)> = p.ms.iter().zip(NAMES).filter(|v| *v.0 > 0.0).map(|(ms, k)| (ms / calls, k)).collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
         let list: Vec<String> = v.iter().map(|(ms, k)| format!("{k} {ms:.2}")).collect();
-        tracing::info!("glm_loop on wgpu, ms a call over {} calls: {:.2} = {}; waited for picks {:.2}, host experts {:.2}", p.calls, v.iter().map(|v| v.0).sum::<f64>(), list.join(", "), d.spent[0] as f64 / 1e6 / d.spent[2] as f64, d.spent[1] as f64 / 1e6 / d.spent[2] as f64);
+        tracing::info!("glm_loop on wgpu, {n} rows, ms a call over {} calls: {:.2} = {}; waited for picks {:.2}, host experts {:.2}", p.calls, v.iter().map(|v| v.0).sum::<f64>(), list.join(", "), d.spent[0] as f64 / 1e6 / d.spent[2] as f64, d.spent[1] as f64 / 1e6 / d.spent[2] as f64);
+        (p.ms, p.calls, d.spent) = ([0.0; NAMES.len()], 0, [0; 3]);
     }
 }
 
