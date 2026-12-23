@@ -6,6 +6,7 @@ use cortiq_core::CmfModel;
 use cortiq_core::format::{CmfHeader, CmfStreamWriter};
 use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
 use cortiq_engine::glm_loop::{self, Cfg, Globals, Layer, Media, State};
+use cortiq_engine::glm_loop_vision::{Tower, places};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -49,6 +50,7 @@ fn fixture() -> (BTreeMap<String, Raw>, Value) {
 }
 
 struct Tiny {
+    model: Arc<CmfModel>,
     raw: BTreeMap<String, Raw>,
     g: Globals,
     layers: Vec<Layer>,
@@ -88,7 +90,7 @@ fn tiny() -> Tiny {
     #[cfg(unix)]
     std::fs::remove_file(&path).unwrap();
     let (g, layers, cfg, st) = glm_loop::load(&model, &arch).unwrap();
-    Tiny { raw, g, layers, cfg, st }
+    Tiny { model, raw, g, layers, cfg, st }
 }
 
 /// The largest difference over the reference's spread.
@@ -133,6 +135,18 @@ fn a_prompt_and_its_answer_read_as_one_text() {
 }
 
 #[test]
+fn the_tower_sees_as_the_reference() {
+    let t = tiny();
+    let c = |k: &str| &t.raw[&format!("case.image.{k}")];
+    let grid = c("grid").i32();
+    let got = Tower::load(&t.model).unwrap().forward(&c("pixels").f32(), grid[1] as usize, grid[2] as usize);
+    assert!(off(&got, &c("features").f32()) < 1e-3, "{}", off(&got, &c("features").f32()));
+    let (at, first) = (c("positions").i32(), ids(c("ids")).iter().position(|&x| x == 300).unwrap());
+    let n = at.len() / 3;
+    assert_eq!(places(n, &[(first, 2, 3)]), (0..n).map(|i| [at[i], at[n + i], at[2 * n + i]]).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_picture_takes_its_grid_positions() {
     let mut t = tiny();
     let c = |k: &str| &t.raw[&format!("case.image.{k}")];
@@ -146,4 +160,20 @@ fn a_picture_takes_its_grid_positions() {
     }
     let got = glm_loop::all_logits(&t.g, &t.layers, &t.cfg, &mut t.st, &ids, None, Some(&media));
     assert!(off(&got, &want) < 1e-3, "{}", off(&got, &want));
+}
+
+/// Tools, thoughts, tool answers out of order or without ids: every dialog as transformers renders it.
+#[test]
+fn the_chat_template_renders_as_transformers() {
+    let mut t = cortiq_engine::tokenizer::Tokenizer::byte_level();
+    t.chat_template = Some(include_str!("fixtures/glm_loop/chat_template.jinja").into());
+    let fx: Value = serde_json::from_str(include_str!("fixtures/glm_loop/chat_renders.json")).unwrap();
+    let mut wrong = Vec::new();
+    for c in fx["cases"].as_array().unwrap() {
+        let got = t.render_chat_or_tekken_json(c["messages"].as_array().unwrap(), c["tools"].as_array().map(|t| &t[..]), None, c["reasoning_effort"].as_str());
+        if got.as_deref() != Ok(c["expected"].as_str().unwrap()) {
+            wrong.push(format!("{}\n got {got:?}\nwant {:?}", c["name"], c["expected"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }

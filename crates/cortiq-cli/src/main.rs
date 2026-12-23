@@ -11577,13 +11577,15 @@ async fn cmd_run(
     let q4_media = cortiq_engine::qwen4_vision::has_vision(&model) && !images.is_empty();
     // Mistral 5 / NemoChonk: images through its Pixtral `.vision.cmf` sidecar.
     let nc_media = cortiq_engine::nemochonk_vision::has_vision(&model) && !images.is_empty();
+    // GLM-5.4: images through the file's own tower.
+    let glm_media = cortiq_engine::glm_loop_vision::has_vision(&model) && !images.is_empty();
     // Muse Glimmer 1.5: images through the tower of its `.vision.cmf` sidecar.
     let mg_media = cortiq_engine::muse_vision::has_vision(&model) && !images.is_empty();
     // MiniCPM-OCR: images through the SigLIP tower.
     let ocr_media = cortiq_engine::minicpm_ocr::has_vision(&model) && !images.is_empty();
     // Unlimited-OCR: images and an optional instruction, no chat template.
     let uocr_media = cortiq_engine::uocr::is_uocr(&model) && !images.is_empty();
-    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media || nc_media || mg_media;
+    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media || nc_media || mg_media || glm_media;
     // A text answer from a speech model: no speech or mixed turn.
     if lfm3_audio {
         let ids = cortiq_engine::lfm3_audio::text_only_suppress(&pipeline.tokenizer);
@@ -11819,6 +11821,7 @@ async fn cmd_run(
     // Qwen4 images of the next generation (`qwen4_vision::prepare`), taken by it.
     let q4_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>> = Default::default();
     let nc_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>> = Default::default();
+    let glm_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::glm_loop::Media>>> = Default::default();
     let mut generate_and_print = |pipeline: &mut Pipeline,
                                   ids: &[u32],
                                   vl_inputs: Option<&PreparedVlInputs>,
@@ -11910,11 +11913,12 @@ async fn cmd_run(
                         r
                     })
             }
-            None => match vl_inputs {
-                Some(inputs) => {
+            None => match (vl_inputs, glm_media_next.borrow_mut().take()) {
+                (Some(inputs), _) => {
                     pipeline.generate_from_vl(inputs, max_tokens, mask.as_ref(), Some(cb))
                 }
-                None => match (q4_media_next.borrow_mut().take(), nc_media_next.borrow_mut().take(), mimo_rows) {
+                (None, Some(media)) => pipeline.generate_glm_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
+                (None, None) => match (q4_media_next.borrow_mut().take(), nc_media_next.borrow_mut().take(), mimo_rows) {
                     (Some(media), _, _) => pipeline.generate_qwen4_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
                     (None, Some(media), _) => pipeline.generate_nemochonk_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
                     (None, None, Some(rows)) => pipeline.generate_from_embeds(ids, rows, max_tokens, mask.as_ref(), Some(cb)),
@@ -12315,6 +12319,22 @@ async fn cmd_run(
             *nc_media_next.borrow_mut() = prepared.media.clone();
             Some(prepared)
         } else { None };
+        let glm_inputs = if glm_media {
+            let mut content: Vec<serde_json::Value> = images.iter()
+                .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}}))
+                .collect();
+            content.push(serde_json::json!({"type":"text", "text":p}));
+            let mut messages: Vec<serde_json::Value> = system
+                .map(|s| serde_json::json!({"role":"system", "content":s}))
+                .into_iter()
+                .collect();
+            messages.push(serde_json::json!({"role":"user", "content":content}));
+            let prepared = cortiq_engine::glm_loop_vision::prepare(&pipeline, &messages, None, thinking, template_effort.as_deref(),
+                media_options.image_max_pixels)
+                .map_err(anyhow::Error::msg)?;
+            *glm_media_next.borrow_mut() = prepared.media.clone();
+            Some(prepared)
+        } else { None };
         let mg_inputs = if mg_media {
             let mut content: Vec<serde_json::Value> = images.iter()
                 .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}}))
@@ -12334,6 +12354,7 @@ async fn cmd_run(
             .map(|inputs| inputs.token_ids.clone())
             .or_else(|| q4_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| nc_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
+            .or_else(|| glm_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| mg_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| ov2_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| sn_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))

@@ -1,0 +1,483 @@
+{
+ "source": "zai-org/GLM-5.4 chat_template.jinja rendered by jinja2 3.1.6 as transformers does",
+ "cases": [
+  {
+   "name": "plain",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hello<|assistant|><think>"
+  },
+  {
+   "name": "system low",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are brief.\n"
+    },
+    {
+     "role": "user",
+     "content": "  2+2?  "
+    }
+   ],
+   "reasoning_effort": "low",
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>You are brief.\n<|user|>  2+2?  <|assistant|><think>"
+  },
+  {
+   "name": "high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": "high",
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: High<|user|>x<|assistant|><think>"
+  },
+  {
+   "name": "medium is max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "reasoning_effort": "medium",
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>x<|assistant|><think>"
+  },
+  {
+   "name": "turns",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "\n b \n",
+     "reasoning_content": "because"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>why</think>\n\nd"
+    },
+    {
+     "role": "user",
+     "content": "e"
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>a<|assistant|><think>because</think>b<|user|>c<|assistant|><think>why</think>d<|user|>e<|assistant|><think>"
+  },
+  {
+   "name": "an answer without thoughts",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>a<|assistant|><think></think>b<|user|>c<|assistant|><think>"
+  },
+  {
+   "name": "parts",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "look"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "x"
+       }
+      },
+      {
+       "type": "text",
+       "text": " and "
+      },
+      {
+       "type": "image"
+      }
+     ]
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>look<|begin_of_image|><|image|><|end_of_image|> and <|begin_of_image|><|image|><|end_of_image|><|assistant|><think>"
+  },
+  {
+   "name": "tools",
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Погода <b>now</b> & \"later\"",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 3
+        },
+        "f": {
+         "type": "number",
+         "default": 0.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     },
+     "strict": true
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "strict": false,
+      "description": "find",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    },
+    {
+     "name": "bare",
+     "description": "no wrapper",
+     "defer_loading": true,
+     "parameters": {}
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Погода <b>now</b> & \\\"later\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 3}, \"f\": {\"type\": \"number\", \"default\": 0.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"find\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>weather?<|assistant|><think>"
+  },
+  {
+   "name": "a call and its answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "ask",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Москва \"x\"",
+         "days": 2,
+         "deep": {
+          "a": [
+           1,
+           2.5,
+           null,
+           true
+          ]
+         }
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "{\"t\": -3}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Погода <b>now</b> & \"later\"",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 3
+        },
+        "f": {
+         "type": "number",
+         "default": 0.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     },
+     "strict": true
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Погода <b>now</b> & \\\"later\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 3}, \"f\": {\"type\": \"number\", \"default\": 0.5}}, \"required\": [\"city\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>weather?<|assistant|><think>ask</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Москва \"x\"</arg_value><arg_key>days</arg_key><arg_value>2</arg_value><arg_key>deep</arg_key><arg_value>{\"a\": [1, 2.5, null, true]}</arg_value></tool_call><|observation|><tool_response>{\"t\": -3}</tool_response><|assistant|><think>"
+  },
+  {
+   "name": "answers out of order",
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": "I will.",
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "A"
+        }
+       }
+      },
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {}
+       }
+      },
+      {
+       "id": "C",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": "z"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "second"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "C",
+     "content": "third"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "done"
+    },
+    {
+     "role": "user",
+     "content": "thanks"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Погода <b>now</b> & \"later\"",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 3
+        },
+        "f": {
+         "type": "number",
+         "default": 0.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     },
+     "strict": true
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "strict": false,
+      "description": "find",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Погода <b>now</b> & \\\"later\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 3}, \"f\": {\"type\": \"number\", \"default\": 0.5}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"find\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>both<|assistant|><think></think>I will.<tool_call>get_weather<arg_key>city</arg_key><arg_value>A</arg_value></tool_call><tool_call>search</tool_call><tool_call>search<arg_key>q</arg_key><arg_value>z</arg_value></tool_call><|observation|><tool_response>first</tool_response><tool_response>second</tool_response><tool_response>third</tool_response><|assistant|><think></think>done<|user|>thanks<|assistant|><think>"
+  },
+  {
+   "name": "answers without ids",
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": 1
+        }
+       }
+      },
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "x"
+    },
+    {
+     "role": "tool",
+     "content": "y"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "strict": false,
+      "description": "find",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"search\", \"description\": \"find\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>both<|assistant|><think></think><tool_call>search<arg_key>q</arg_key><arg_value>1</arg_value></tool_call><tool_call>search<arg_key>q</arg_key><arg_value>2</arg_value></tool_call><|observation|><tool_response>x</tool_response><tool_response>y</tool_response><|assistant|><think>"
+  },
+  {
+   "name": "a doubled id",
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": 1
+        }
+       }
+      },
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "x"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "y"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "strict": false,
+      "description": "find",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"search\", \"description\": \"find\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>both<|assistant|><think></think><tool_call>search<arg_key>q</arg_key><arg_value>1</arg_value></tool_call><tool_call>search<arg_key>q</arg_key><arg_value>2</arg_value></tool_call><|observation|><tool_response>x</tool_response><tool_response>y</tool_response><|assistant|><think>"
+  }
+ ]
+}
