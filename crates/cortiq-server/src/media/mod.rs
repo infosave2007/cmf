@@ -118,6 +118,16 @@ impl Studio {
         self.inner.as_ref().map(|i| &i.shelf)
     }
 
+    /// The file that is served.
+    fn model(&self) -> Option<&Path> {
+        self.inner.as_ref().map(|i| i.config.model.as_path())
+    }
+
+    /// A job that runs or waits needs this generator file.
+    fn busy(&self, maker: &str) -> bool {
+        self.inner.as_ref().is_some_and(|i| i.jobs.uses(maker))
+    }
+
     /// Other computers may install files too.
     fn open(&self) -> bool {
         self.inner.as_ref().is_some_and(|i| i.config.open)

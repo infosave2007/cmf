@@ -7,7 +7,8 @@
 //! end. The file gets its name when its SHA-256 is the one the Hub gives.
 //!
 //! * `GET /v1/cortiq/media/shelf`: the files, how far each is, the disk;
-//! * `POST /v1/cortiq/media/shelf/{file}/install`, `…/stop`, `…/discard`.
+//! * `POST /v1/cortiq/media/shelf/{file}/install`, `…/stop`, `…/discard`,
+//!   `…/remove`: the last deletes an installed file.
 //!
 //! Only names of [`WARES`] are taken: a request cannot name an address.
 
@@ -97,6 +98,8 @@ pub enum Fault {
     Write { text: String },
     /// The bytes are not the file's.
     Sum,
+    /// Not removed: a job needs it.
+    Busy,
 }
 
 enum End {
@@ -698,12 +701,42 @@ pub fn routes() -> Router<Arc<Studio>> {
     Router::new().route("/v1/cortiq/media/shelf", get(list)).route("/v1/cortiq/media/shelf/{file}/{act}", post(act))
 }
 
+/// An installed file that may be deleted: not the one that is served, and in
+/// a folder that lets it go.
+fn removable(st: &Studio, shelf: &Shelf, makers: &[super::Maker], file: &str) -> Option<PathBuf> {
+    let found = makers.iter().find(|m| m.file.eq_ignore_ascii_case(file)).map(|m| m.path.clone());
+    let path = std::path::absolute(found.unwrap_or_else(|| shelf.folder.join(file))).ok()?;
+    let real = path.canonicalize().ok()?;
+    let served = st.model().and_then(|m| m.canonicalize().ok());
+    (served.as_ref() != Some(&real) && path.parent().is_some_and(writable)).then_some(path)
+}
+
+/// Delete an installed file. One that is gone already is no trouble.
+fn remove(st: &Studio, shelf: &Shelf, file: &str) -> Result<(), Fault> {
+    let makers = st.makers();
+    if !makers.iter().any(|m| m.file.eq_ignore_ascii_case(file)) && !shelf.folder.join(file).exists() {
+        return Ok(());
+    }
+    if st.busy(file) {
+        return Err(Fault::Busy);
+    }
+    let path = removable(st, shelf, &makers, file).ok_or_else(|| Fault::Write { text: format!("{file} is served, or its folder is read-only") })?;
+    std::fs::remove_file(&path).map_err(disk)?;
+    tracing::info!("removed {}", path.display());
+    Ok(())
+}
+
 fn describe(st: &Studio, refused: Option<&str>) -> Value {
     let Some(shelf) = st.shelf() else { return json!({"refused": "fixed", "files": []}) };
-    let names: Vec<String> = st.makers().into_iter().map(|m| m.file.to_lowercase()).collect();
-    let mut v = json!({"refused": refused, "files": shelf.list(|f| names.contains(&f.to_lowercase()))});
+    let makers = st.makers();
+    let mut v = json!({"refused": refused, "files": shelf.list(|f| makers.iter().any(|m| m.file.eq_ignore_ascii_case(f)))});
     // The disk is the owner's business.
     if refused.is_none() {
+        for f in v["files"].as_array_mut().into_iter().flatten() {
+            if let Some(p) = f["file"].as_str().and_then(|n| removable(st, shelf, &makers, n)) {
+                f["path"] = json!(p);
+            }
+        }
         v["folder"] = json!(shelf.folder);
         v["free"] = json!(free(&shelf.folder));
     }
@@ -715,26 +748,31 @@ async fn list(State(st): State<Arc<Studio>>, headers: HeaderMap, peer: Peer) -> 
     Json(tokio::task::spawn_blocking(move || describe(&st, refused)).await.unwrap_or_default())
 }
 
-/// `POST /v1/cortiq/media/shelf/{file}/{install|stop|discard}`: the shelf as
-/// it is after it. A file that cannot be installed is `failed` there.
+/// `POST /v1/cortiq/media/shelf/{file}/{install|stop|discard|remove}`: the
+/// shelf as it is after it. A file that cannot be installed is `failed`
+/// there; one that cannot be removed answers 409 with the `fault`.
 async fn act(State(st): State<Arc<Studio>>, headers: HeaderMap, peer: Peer, Of((file, act)): Of<(String, String)>) -> Response {
     if let Some(why) = stranger(st.open(), &headers, &peer) {
         return forbidden(why);
     }
     let done = tokio::task::spawn_blocking(move || {
-        let nothing = || format!("no file {file} on the shelf");
+        let nothing = || refuse(StatusCode::NOT_FOUND, &format!("no file {file} on the shelf"));
         let shelf = st.shelf().ok_or_else(nothing)?;
         match act.as_str() {
             "install" if shelf.install(&file) => {}
             "stop" if shelf.stop(&file) => {}
             "discard" if shelf.discard(&file) => {}
+            "remove" if shelf.ware(&file).is_some() => remove(&st, shelf, &file).map_err(|f| {
+                let e = json!({"message": "the file cannot be removed", "type": "invalid_request_error", "fault": f});
+                (StatusCode::CONFLICT, Json(json!({"error": e}))).into_response()
+            })?,
             _ => return Err(nothing()),
         }
         Ok(describe(&st, None))
     });
     match done.await {
         Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => refuse(StatusCode::NOT_FOUND, &e),
+        Ok(Err(no)) => no,
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -950,6 +988,44 @@ mod tests {
         assert_eq!(s.list(|_| false)[1]["fault"], json!({"code": "gone", "text": "HTTP 404"}));
         // More than any disk has.
         assert!(matches!(s.room(1 << 60), Err(Fault::Space { .. })));
+    }
+
+    #[test]
+    fn an_installed_file_is_removed_unless_it_is_served_or_busy() {
+        use super::super::{Config, Studio, jobs::Tools, makers::Work};
+        let dir = place();
+        let (models, [a, b, ..]) = (dir.path().join("models"), WARES);
+        let served = models.join(b.file);
+        for f in [a.file, b.file, "mine.cmf"] {
+            std::fs::write(models.join(f), b"x").unwrap();
+        }
+        let tools = Tools { program: "/bin/sh".into(), ..Tools::default() };
+        let st = Studio::new(Config { model: served.clone(), dir: dir.path().join("notes"), open: true, tools, ..Config::default() });
+        let shelf = st.shelf().unwrap();
+        let look = |i: usize| describe(&st, None)["files"][i].clone();
+        assert_eq!((look(0)["state"].clone(), look(0)["path"].clone()), (json!("have"), json!(std::path::absolute(models.join(a.file)).unwrap())));
+        assert_eq!((look(1)["state"].clone(), look(1)["path"].clone()), (json!("have"), Value::Null), "the served one stays");
+        assert_eq!(describe(&st, Some("remote"))["files"][0]["path"], Value::Null, "nobody else learns the folder");
+        assert!(matches!(remove(&st, shelf, b.file), Err(Fault::Write { .. })) && served.exists());
+        #[cfg(unix)]
+        {
+            let jobs = &st.inner.as_ref().unwrap().jobs;
+            let (id, to) = jobs.folder().unwrap();
+            let work = Work { args: vec!["-c".into(), "sleep 20".into()], values: Default::default() };
+            jobs.add(id.clone(), to, a.file.into(), Kind::Picture, work).unwrap();
+            assert_eq!(remove(&st, shelf, a.file), Err(Fault::Busy));
+            assert!(models.join(a.file).exists());
+            jobs.cancel(&id);
+            let begin = Instant::now();
+            while st.busy(a.file) {
+                assert!(begin.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(remove(&st, shelf, a.file), Ok(()));
+        assert_eq!(remove(&st, shelf, a.file), Ok(()), "gone already");
+        assert_eq!(look(0)["state"], "absent");
+        assert!(!models.join(a.file).exists() && models.join("mine.cmf").exists());
     }
 
     #[test]

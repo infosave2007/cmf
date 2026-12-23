@@ -293,6 +293,9 @@ dialog::backdrop { background: rgba(10, 8, 18, .6); }
 .shelf-do { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 .shelf-way { grid-column: 2 / -1; margin: 0; }
 .shelf-way small { margin: 0; font-variant-numeric: tabular-nums; }
+.shelf-way small { display: block; overflow-wrap: anywhere; }
+.btn.bad { border-color: var(--bad); color: var(--bad); }
+.btn.bad:hover { background: var(--bad-soft); }
 .shelf-way.err { color: var(--bad); }
 .btn.get { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
 .btn.get:hover { background: var(--accent); color: var(--accent-ink); }

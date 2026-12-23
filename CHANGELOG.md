@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stop and continue; it goes on after a lost connection, a closed page and a restart of the server; the room on the disk is
   checked before and the SHA-256 after. From this computer, or from others with `--allow-settings`. `HF_ENDPOINT` and
   `HTTPS_PROXY` are respected.
-- `GET /v1/cortiq/media/shelf`, `POST /v1/cortiq/media/shelf/{file}/install`, `.../stop`, `.../discard`.
+- **Delete** beside an installed model removes its file from the disk, after a question that names the file and its size.
+- `GET /v1/cortiq/media/shelf`, `POST /v1/cortiq/media/shelf/{file}/install`, `.../stop`, `.../discard`, `.../remove`.
 
 ## [0.9.65] — 2026-12-23
 

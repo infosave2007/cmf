@@ -52,6 +52,7 @@ Press *+* over the message, choose a model and press **Download and install**. T
 Face (no terminal, no other program, no account) and connects it at once, without a restart. The window shows how much has
 come, the speed and the time left. The download goes on when the page is closed and after a restart of the server; *Stop* keeps
 what has come and *Continue* goes on from there. The room on the disk is checked before, the SHA-256 of the file after.
+*Delete* removes an installed model from the disk; results made with it stay.
 
 The files go into the folder of the chat model, or into the first folder of `--media` that can be written to. Models are
 installed from the computer the server runs on; for the others of the network start it with `--allow-settings`. `HF_ENDPOINT`
@@ -149,7 +150,7 @@ saved, and the page shows it as fixed.
 | flag | what it does |
 |---|---|
 | `--no-saved` | starts without the values saved on the page |
-| `--allow-settings` | lets other computers of the network change the settings and install models; without it only this computer can |
+| `--allow-settings` | lets other computers of the network change the settings, install and delete models; without it only this computer can |
 
 ## Connecting an app
 
@@ -230,7 +231,7 @@ print(r.output_text)
 | `GET /v1/cortiq/media/jobs/{id}`, `POST /v1/cortiq/media/jobs/{id}/cancel` | how far it is, its files; stop it |
 | `GET /v1/cortiq/media/files/{id}/{name}` | a result; `Range` works |
 | `GET /v1/cortiq/media/shelf` | the models that can be installed and how far each is: `absent`, `waiting`, `running`, `checking`, `stopped`, `failed` with its `fault`, `have` |
-| `POST /v1/cortiq/media/shelf/{file}/install`, `.../stop`, `.../discard` | download and install one or go on with it; stop it and keep what has come; stop it and remove that |
+| `POST /v1/cortiq/media/shelf/{file}/install`, `.../stop`, `.../discard`, `.../remove` | download and install one or go on with it; stop it and keep what has come; stop it and remove that; delete an installed one (409 while a job needs it) |
 | `GET /v1/cortiq/status` | the engine's state; waits for a running answer |
 
 An unknown address gets a 404 that names the likely one: a client whose base URL lacks `/v1` is told so.

@@ -737,6 +737,8 @@ const studio = (() => {
   let shelfTimer = 0;
   let flow = {};           // {file: [[ms, bytes]]}: the last seconds of a download, for its speed
   let rows = {};           // {file: the parts of its row that move}
+  let asking = "";         // the file whose deletion is asked about
+  let stays = {};          // {file: why it could not be deleted}
 
   function takeShelf(j) {
     const before = shelf;
@@ -745,8 +747,8 @@ const studio = (() => {
       const seen = (flow[f.file] || []).filter(([ms, at]) => Date.now() - ms < 10000 && at <= f.at);
       flow[f.file] = f.state === "running" ? [...seen, [Date.now(), f.at]] : [];
     }
-    const had = (x) => before.files.some((f) => f.file === x.file && f.state === "have");
-    if (before && j.files.some((f) => f.state === "have" && !had(f))) load();
+    const have = (s) => s.files.filter((f) => f.state === "have").map((f) => f.file).join();
+    if (before && have(before) !== have(j)) load();
     drawShelf();
     refresh();
   }
@@ -763,7 +765,11 @@ const studio = (() => {
   async function act(f, what) {
     try {
       const r = await fetch(`/v1/cortiq/media/shelf/${encodeURIComponent(f.file)}/${what}`, { method: "POST" });
-      if (r.ok) takeShelf(await r.json());
+      const j = await r.json();
+      asking = "";
+      stays = { [f.file]: r.ok || !j.error.fault ? "" : j.error.fault.code === "busy" ? t("add.busy") : t("add.stays", { e: j.error.fault.text || "" }) };
+      if (r.ok) takeShelf(j);
+      else drawShelf();
     } catch { /* the next look tells */ }
     watch();
   }
@@ -786,12 +792,15 @@ const studio = (() => {
     if (!$("add").open || !shelf) return;
     const own = !shelf.refused;
     $("add-folder").textContent = own ? [t("add.folder", { d: shelf.folder }), shelf.free != null && t("add.free", { n: gb(shelf.free) })].filter(Boolean).join(" · ") : t("add.remote");
-    draw("add-list", [lang, own, shelf.files.map((f) => [f.file, f.state, f.fault])], () => {
+    draw("add-list", [lang, own, asking, stays, shelf.files.map((f) => [f.file, f.state, f.fault, f.path])], () => {
       rows = {};
       return shelf.files.map((f) => {
         const button = (key, what, cls = "btn small") => el("button", { type: "button", class: cls, "aria-label": `${t(key)}: ${f.name}`, onclick: (e) => { e.currentTarget.disabled = true; act(f, what); } }, t(key));
         const open = () => { $("add").close(); chosen[f.kind] = f.file; remember(); pick(f.kind); };
-        const buttons = f.state === "have" ? [el("span", { class: "tag done" }, t("add.have")), of(f.kind).some((m) => m.file === f.file) && el("button", { type: "button", class: "btn small", onclick: open }, t("add.open"))]
+        const ask = (file) => () => { [asking, stays] = [file, {}]; drawShelf(); $("add-list").querySelector(file ? "[data-no]" : "button").focus(); };
+        const sure = f.state === "have" && f.path && asking === f.file;
+        const buttons = sure ? [el("button", { type: "button", class: "btn small", "data-no": "", onclick: ask("") }, t("add.no")), button("add.remove", "remove", "btn small bad")]
+          : f.state === "have" ? [el("span", { class: "tag done" }, t("add.have")), f.path && el("button", { type: "button", class: "link", "aria-label": `${t("add.remove")}: ${f.name}`, onclick: ask(f.file) }, t("add.remove")), of(f.kind).some((m) => m.file === f.file) && el("button", { type: "button", class: "btn small", onclick: open }, t("add.open"))]
           : !own ? [] : moving(f) ? [button("add.stop", "stop")]
           : f.state === "stopped" ? [button("add.drop", "discard", "link"), button("add.resume", "install", "btn small get")]
           : f.state === "failed" ? [f.at > 0 && button("add.drop", "discard", "link"), button("add.again", "install", "btn small get")]
@@ -799,11 +808,12 @@ const studio = (() => {
         const bar = el("i", {}), text = el("small", { class: "muted" });
         const shows = moving(f) || f.state === "stopped";
         if (shows) rows[f.file] = { bar, text };
-        const why = f.state === "failed" && f.fault && t(FAULTS[f.fault.code], { a: gb(f.fault.need || 0), b: gb(f.fault.free || 0), e: f.fault.text || "" });
+        const why = stays[f.file] || f.state === "failed" && f.fault && t(FAULTS[f.fault.code], { a: gb(f.fault.need || 0), b: gb(f.fault.free || 0), e: f.fault.text || "" });
         return el("div", { class: "shelf" }, icon(f.kind),
           el("div", {}, el("b", {}, t(KINDS[f.kind].name)), el("small", { class: "muted" }, el("a", { href: f.page, target: "_blank", rel: "noopener" }, f.name), ` · ${gb(f.bytes)} ${t("unit.gb")}`)),
           el("div", { class: "shelf-do" }, ...buttons),
           shows && el("div", { class: "shelf-way" }, el("div", { class: "bar tall" }, bar), text),
+          sure && el("p", { class: "shelf-way" }, t("add.sure", { n: gb(f.bytes) }), el("small", { class: "muted" }, f.path)),
           why && el("p", { class: "shelf-way err" }, why));
       });
     });
@@ -817,6 +827,7 @@ const studio = (() => {
 
   function add() {
     drawn["add-list"] = null;
+    [asking, stays] = ["", {}];
     $("add").showModal();
     drawShelf();
     watch();
