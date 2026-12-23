@@ -17,6 +17,9 @@ const JS: &str = include_str!("../static/app.js");
 const TEST_JS: &str = include_str!("../static/test.js");
 const SETTINGS_JS: &str = include_str!("../static/settings.js");
 const TUNING_JS: &str = include_str!("../static/tuning.js");
+const STUDIO_JS: &str = include_str!("../static/studio.js");
+const VIEWERS_JS: &str = include_str!("../static/viewers.js");
+const CUTOUT_JS: &str = include_str!("../static/cutout.js");
 const I18N: &str = include_str!("../static/i18n.json");
 const ICON: &str = include_str!("../static/icon.svg");
 
@@ -26,6 +29,11 @@ pub fn is_page(path: &str) -> bool {
 
 /// Register the page, its files and the data it reads.
 pub fn routes() -> Router<Arc<AppState>> {
+    page_routes().route("/v1/cortiq/overview", get(overview)).route("/v1/cortiq/requests", get(requests))
+}
+
+/// The page and its files: the same for a chat model and for a generator.
+pub(crate) fn page_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     let mut r = Router::new();
     for p in PAGES {
         r = r.route(p, get(|| async { page() }));
@@ -35,16 +43,17 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/assets/test.js", get(|| async { file("text/javascript; charset=utf-8", TEST_JS) }))
         .route("/assets/settings.js", get(|| async { file("text/javascript; charset=utf-8", SETTINGS_JS) }))
         .route("/assets/tuning.js", get(|| async { file("text/javascript; charset=utf-8", TUNING_JS) }))
+        .route("/assets/studio.js", get(|| async { file("text/javascript; charset=utf-8", STUDIO_JS) }))
+        .route("/assets/viewers.js", get(|| async { file("text/javascript; charset=utf-8", VIEWERS_JS) }))
+        .route("/assets/cutout.js", get(|| async { file("text/javascript; charset=utf-8", CUTOUT_JS) }))
         .route("/assets/i18n.json", get(|| async { file("application/json; charset=utf-8", I18N) }))
         .route("/assets/icon.svg", get(|| async { file("image/svg+xml", ICON) }))
         .route("/favicon.ico", get(|| async { file("image/svg+xml", ICON) }))
-        .route("/v1/cortiq/overview", get(overview))
-        .route("/v1/cortiq/requests", get(requests))
 }
 
 /// The page talks to this server only; the model's text is never a script.
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-                      connect-src 'self'; base-uri 'none'; form-action 'none'";
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; \
+                      media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'";
 
 fn page() -> Response {
     ([(header::CACHE_CONTROL, "no-cache"), (header::CONTENT_SECURITY_POLICY, POLICY)], Html(INDEX)).into_response()
@@ -144,7 +153,7 @@ mod tests {
             used.extend(INDEX.split(attr).skip(1).map(|p| p.split('"').next().unwrap().to_string()));
         }
         // Script keys are written whole, in quotes, and have a dot.
-        let js = [JS, TEST_JS, SETTINGS_JS, TUNING_JS].concat();
+        let js = [JS, TEST_JS, SETTINGS_JS, TUNING_JS, STUDIO_JS, VIEWERS_JS, CUTOUT_JS].concat();
         for part in js.split(['"', '\'', '`']) {
             if en.contains_key(part) {
                 used.insert(part.to_string());

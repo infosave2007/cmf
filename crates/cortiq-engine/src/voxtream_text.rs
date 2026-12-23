@@ -94,17 +94,25 @@ fn lib_candidates() -> Vec<String> {
 
 impl Espeak {
     fn open() -> Result<Espeak, String> {
-        let mut errs = Vec::new();
+        // Why the library that was named does not open; the usual places are simply empty.
+        let mut why = String::new();
         for path in lib_candidates() {
             // SAFETY: loading a C library; its initializers are espeak-ng's own.
             match unsafe { libloading::Library::new(&path) } {
                 Ok(lib) => return Self::init(lib),
-                Err(e) => errs.push(format!("{path}: {e}")),
+                Err(e) if std::env::var_os("CMF_ESPEAK_LIB").is_some() => why = format!(": {path}: {e}"),
+                Err(_) => {}
             }
         }
+        let install = if cfg!(target_os = "macos") {
+            "brew install espeak-ng"
+        } else if cfg!(windows) {
+            "winget install eSpeak-NG.eSpeak-NG"
+        } else {
+            "sudo apt install espeak-ng"
+        };
         Err(format!(
-            "voxtream: espeak-ng not found (install espeak-ng, or set CMF_ESPEAK_LIB to libespeak-ng and CMF_ESPEAK_DATA to its espeak-ng-data): {}",
-            errs.join("; ")
+            "voxtream: espeak-ng not found. Install it with `{install}`, or set CMF_ESPEAK_LIB to libespeak-ng and CMF_ESPEAK_DATA to its espeak-ng-data{why}"
         ))
     }
 

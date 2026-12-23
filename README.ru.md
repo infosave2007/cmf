@@ -126,7 +126,9 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 
 После запуска консоль показывает, какие адреса открыть и что вписать в ZCode, Cline или Open WebUI. На том же порту
 веб-интерфейс (английский, русский, китайский): чат, скорость каждого ответа, монитор запросов к API и настройки с
-кнопками «Копировать»: [docs/SERVER.ru.md](docs/SERVER.ru.md).
+кнопками «Копировать»: [docs/SERVER.ru.md](docs/SERVER.ru.md). Если рядом с моделью лежат файлы генераторов, тот же чат
+делает картинки, 3D-модели, озвучку, музыку и видео и расшифровывает записи:
+[как это работает](docs/SERVER.ru.md#картинки-3d-речь-музыка-и-видео-в-чате).
 
 Агентам доступен Responses API OpenAI на том же порту, `http://localhost:8080/v1/responses`: вызов функций, поток и
 диалоги, которые хранит сервер. Готовый пример: [Агенты](docs/SERVER.ru.md#агенты-responses-api).
@@ -731,6 +733,7 @@ cortiq convert --model openai/whisper-large-v3-turbo --quant q4tp \
   --output whisper-large-v3-turbo-q4tp.cmf
 cortiq verify whisper-large-v3-turbo-q4tp.cmf
 cortiq transcribe whisper-large-v3-turbo-q4tp.cmf interview.wav --language ru
+cortiq transcribe whisper-large-v3-turbo-q4tp.cmf interview.wav --out interview.txt --out interview.srt
 ```
 
 Смешанный профиль q4tp оставляет внимание и общую матрицу токенов/выхода

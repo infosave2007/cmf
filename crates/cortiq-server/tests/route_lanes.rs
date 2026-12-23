@@ -130,6 +130,7 @@ async fn chat_endpoint_routes_per_request_and_reports_the_decision() {
         info: Default::default(),
         monitor: Default::default(),
         settings: Default::default(),
+        studio: Default::default(),
     });
     let app = build_router(state.clone());
 
@@ -144,6 +145,9 @@ async fn chat_endpoint_routes_per_request_and_reports_the_decision() {
         assert!(v["x_cortiq_route"][k].is_number(), "{k}: {v}");
     }
     assert!(router.loaded_lanes().is_empty());
+    // What the router's probe read of this prompt was read for it, not cached.
+    let (cached, read) = (v["timings"]["cache_n"].as_u64(), v["timings"]["prompt_n"].as_u64());
+    assert_eq!((cached, read), (Some(0), v["usage"]["prompt_tokens"].as_u64()), "{v}");
     let held = {
         let slot = state.slots.acquire().await;
         assert_eq!(slot.pipe.active_skill(), None);
@@ -265,6 +269,7 @@ async fn completions_route_only_a_single_cmf_im_v1_user_turn() {
         info: Default::default(),
         monitor: Default::default(),
         settings: Default::default(),
+        studio: Default::default(),
     });
     let app = build_router(state.clone());
 
@@ -386,6 +391,7 @@ async fn completions_route_a_system_turn_only_under_phi_system() {
         info: Default::default(),
         monitor: Default::default(),
         settings: Default::default(),
+        studio: Default::default(),
         });
         let app = build_router(state);
         let v = completion(&app, &prompt).await;
@@ -434,6 +440,7 @@ async fn the_response_reports_what_the_request_asks_for_only_when_told_to() {
             info: Default::default(),
             monitor: Default::default(),
             settings: Default::default(),
+            studio: Default::default(),
         }))
     };
     let (off, on) = (app(false), app(true));

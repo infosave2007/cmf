@@ -121,6 +121,25 @@ pub fn language_model(bound: SocketAddr, info: &crate::ServerInfo, model_id: &st
         .note("the history and the model's reasoning.")
 }
 
+/// The block of a generator's or a speech recognizer's server.
+pub fn generator(bound: SocketAddr, model_id: &str, transcriptions: bool) -> Banner {
+    let url = local_url(bound);
+    let b = Banner::default()
+        .section("CORTIQ ADDRESSES - open in a browser:")
+        .row("Web interface", format!("{url}/"))
+        .row("What it can make (JSON)", format!("{url}/v1/cortiq/media"))
+        .row("Server state (JSON)", format!("{url}/health"))
+        .reach(bound);
+    if !transcriptions {
+        return b;
+    }
+    b.section("CLIENT SETTINGS:")
+        .row("Base URL", format!("{url}/v1"))
+        .row("API format", "Transcriptions (POST /audio/transcriptions)")
+        .row("API key", format!("{} (any text: this server does not check it)", crate::API_KEY))
+        .row("Model ID", model_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -723,7 +723,7 @@ async fn describe(st: &AppState, refused: Option<&str>) -> serde_json::Value {
 }
 
 async fn read(Extract(st): Extract<Arc<AppState>>, headers: HeaderMap, peer: Peer) -> Json<serde_json::Value> {
-    Json(describe(&st, refusal(&st, &headers, &peer)).await)
+    Json(describe(&st, refusal(&st.settings, &headers, &peer)).await)
 }
 
 /// The form with its values in their ranges, or what is wrong with it.
@@ -747,7 +747,7 @@ fn tidy(mut w: Wish, facts: &Facts) -> Result<Wish, String> {
 /// `POST /v1/cortiq/tuning/prompt`: the model's task for these wishes, as it
 /// would be sent now.
 async fn preview(Extract(st): Extract<Arc<AppState>>, headers: HeaderMap, peer: Peer, Json(w): Json<Wish>) -> Response {
-    if let Some(why) = refusal(&st, &headers, &peer) {
+    if let Some(why) = refusal(&st.settings, &headers, &peer) {
         return forbidden(why);
     }
     let Some(c) = st.settings.control() else { return forbidden("fixed") };
@@ -760,7 +760,7 @@ async fn preview(Extract(st): Extract<Arc<AppState>>, headers: HeaderMap, peer: 
 
 /// `POST /v1/cortiq/tuning`: begin a search.
 async fn start(Extract(st): Extract<Arc<AppState>>, headers: HeaderMap, peer: Peer, Json(w): Json<Wish>) -> Response {
-    if let Some(why) = refusal(&st, &headers, &peer) {
+    if let Some(why) = refusal(&st.settings, &headers, &peer) {
         return forbidden(why);
     }
     let Some(c) = st.settings.control() else { return forbidden("fixed") };
@@ -787,7 +787,7 @@ async fn start(Extract(st): Extract<Arc<AppState>>, headers: HeaderMap, peer: Pe
 /// `POST /v1/cortiq/tuning/stop`: end the search and bring the settings back
 /// that were there before it.
 async fn stop(Extract(st): Extract<Arc<AppState>>, headers: HeaderMap, peer: Peer) -> Response {
-    if let Some(why) = refusal(&st, &headers, &peer) {
+    if let Some(why) = refusal(&st.settings, &headers, &peer) {
         return forbidden(why);
     }
     let desk = &st.settings.desk;
@@ -826,7 +826,7 @@ struct Apply {
 /// `POST /v1/cortiq/tuning/apply`: keep a variant. The one that runs is only
 /// saved; another one, and the settings of before, take a start.
 async fn apply(Extract(st): Extract<Arc<AppState>>, headers: HeaderMap, peer: Peer, Json(a): Json<Apply>) -> Response {
-    if let Some(why) = refusal(&st, &headers, &peer) {
+    if let Some(why) = refusal(&st.settings, &headers, &peer) {
         return forbidden(why);
     }
     let Some(c) = st.settings.control() else { return forbidden("fixed") };
