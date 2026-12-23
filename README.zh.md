@@ -171,6 +171,22 @@ d1 的文本前向在 Vulkan 上使用 NVIDIA 的矩阵单元：操作数为 f16
 在 macOS 26 及更新版本、M3 及更新芯片上，视觉塔和文本前向的矩阵乘法使用 Metal 4 的 `matmul2d`，
 它可以调用 M5 GPU 核心中的矩阵单元：操作数为 f16，求和为 f32。`CMF_METAL_TENSOR=0` 保留 simdgroup 内核。
 
+## FLiTo：图像到 3D
+
+`cortiq sculpt` 完全用 Rust 运行 Apple 的 [FLiTo](https://huggingface.co/apple/FLiTo)（仅供研究使用）——单步图像到 3D 模型：
+DINOv2 编码图片，单步生成器生成 LiTo 的潜在 token，分词器的解码器和 TRELLIS 的稀疏结构解码器把它们变成约 57 万个 3D 高斯，写成
+3D Gaussian Splatting 格式的 `.ply`。现成文件在 [Hugging Face](https://huggingface.co/infosave/FLiTo-cmf)：
+
+```sh
+cortiq sculpt --model FLiTo-1step-f16.cmf --input object.png --output object.ply --render views.png
+cortiq sculpt --model FLiTo-1step-f16.cmf --input a.png b.png --output out/ --timings
+cortiq sculpt-pack --ckpt flito_1step.ckpt --dino dinov2_vitl14_reg4_pretrain.pth --ss-dec ss_dec.safetensors --out model.cmf
+```
+
+物体由图片的透明度标出（已去除背景的 PNG 或 WebP）。每张图片在 NVIDIA RTX PRO 4000 Blackwell 上走 CUDA 用时 0.59 秒，在
+MacBook Air M4 上走 Metal 用时 17.5 秒（内存峰值 5.9 GB）；生成的潜变量与 float32 参考相差 1.8 %，发布版自带的 bfloat16 演示为
+12.4 %。Vulkan 结果相同，但目前逐个算子运行（约 100 秒一张）。`--check DIR` 用 `scripts/flito/ref_run.py` 的转储逐阶段比较。
+
 ## Kandinsky ImageSR 2.0：图像放大
 
 `cortiq upscale` 完全用 Rust 运行 [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B)——

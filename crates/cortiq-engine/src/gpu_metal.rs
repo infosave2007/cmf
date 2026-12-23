@@ -32,6 +32,8 @@ pub mod zimage;
 pub mod qi21;
 /// MiniMax-H3 stacks (the DiT of MiniMax-H3-Image) as a resident chain.
 pub(crate) mod h3;
+/// FLiTo (image → 3-D Gaussians): its stages as a resident program.
+pub(crate) mod flito;
 
 // EmbeddingGemma 2 text encoder — child module, `gpu_metal/egemma2.rs`.
 #[doc(hidden)]

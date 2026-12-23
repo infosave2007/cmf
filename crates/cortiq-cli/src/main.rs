@@ -6,6 +6,7 @@ mod awnp;
 mod choice;
 mod convert;
 mod decision;
+mod flitopack;
 mod dflash_check;
 mod dflash_route;
 mod dialog;
@@ -4173,6 +4174,61 @@ enum Commands {
         #[arg(long)]
         check: Option<String>,
     },
+    /// Pack Apple's FLiTo image-to-3D release (generator + LiTo tokenizer),
+    /// Meta's DINOv2 ViT-L/14 with registers and TRELLIS's sparse-structure
+    /// decoder into one .cmf
+    SculptPack {
+        /// The FLiTo release checkpoint (flito_1step.ckpt)
+        #[arg(long)]
+        ckpt: String,
+        /// DINOv2's torch.hub weights (dinov2_vitl14_reg4_pretrain.pth)
+        #[arg(long)]
+        dino: String,
+        /// TRELLIS's ss_dec_conv3d_16l8_fp16.safetensors (its .json beside it)
+        #[arg(long)]
+        ss_dec: String,
+        /// Codec of DINOv2's and the transformer's block projections: f16
+        /// (the reference's own weights), q8 (= q8_2f, a smaller file), q4tp
+        #[arg(long, default_value = "f16")]
+        quant: String,
+        /// Output .cmf path
+        #[arg(long)]
+        out: String,
+    },
+    /// Turn a picture of an object into 3D Gaussians (a .ply) with an
+    /// image-to-3D .cmf (FLiTo). The picture's transparency marks the
+    /// object: pass a PNG or WebP with the background cut out
+    Sculpt {
+        /// The .cmf packed by `sculpt-pack`
+        #[arg(long)]
+        model: String,
+        /// The pictures (RGBA PNG/WebP, object cut out)
+        #[arg(long, num_args = 1..)]
+        input: Vec<String>,
+        /// The Gaussians, .ply (3D Gaussian splatting layout); a directory
+        /// when several pictures are given
+        #[arg(long, default_value = "sculpt.ply")]
+        output: String,
+        /// Also render views around the result into this .png strip (a
+        /// directory when several pictures are given)
+        #[arg(long)]
+        render: Option<String>,
+        /// Views in the --render strip
+        #[arg(long, default_value_t = 4)]
+        views: usize,
+        /// Side of each rendered view, pixels
+        #[arg(long, default_value_t = 512)]
+        size: usize,
+        /// Seed of the starting noise
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Print the stages' seconds as JSON
+        #[arg(long, default_value_t = false)]
+        timings: bool,
+        /// Dev: compare the stages with reference dumps (scripts/flito/ref_run.py)
+        #[arg(long)]
+        check: Option<String>,
+    },
     /// Pack a diffusers Kandinsky S2V directory into one .cmf
     S2vPack {
         /// Diffusers root directory
@@ -7455,6 +7511,16 @@ async fn cortiq_main() -> anyhow::Result<()> {
             Some(dir) => ksrpack::check(&model, &dir),
             None => ksrpack::upscale(ksrpack::UpscaleArgs { model, input, output, scale, creativity, overlap, timings }),
         },
+        Commands::SculptPack { ckpt, dino, ss_dec, quant, out } => flitopack::pack(
+            std::path::Path::new(&ckpt),
+            std::path::Path::new(&dino),
+            std::path::Path::new(&ss_dec),
+            &quant,
+            &out,
+        ),
+        Commands::Sculpt { model, input, output, render, views, size, seed, timings, check } => {
+            flitopack::sculpt(flitopack::SculptArgs { model, input, output, render, views, size, seed, timings, check })
+        }
         Commands::S2vPack {
             root,
             quant,

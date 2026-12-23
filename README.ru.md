@@ -762,6 +762,24 @@ cortiq transcribe nemotron-3.5-transcribe-30b-a4b-q4tp.cmf a.wav b.wav --stats
 `cortiq convert --model <каталог чекпоинта>` упаковывает чекпоинт NeMo
 (`--quant q8_2f | q4tp | q2tp`).
 
+### FLiTo: картинка → 3D
+
+`cortiq sculpt` исполняет [FLiTo](https://huggingface.co/apple/FLiTo) от Apple (только для исследований) — одношаговую модель
+«картинка → 3D» — целиком на Rust: DINOv2 кодирует картинку, одношаговый генератор порождает латентные токены LiTo, декодеры
+токенизатора и декодер разреженной структуры TRELLIS превращают их примерно в 570 000 3D-гауссиан, записанных в `.ply` формата
+3D Gaussian Splatting. Готовые файлы — на [Hugging Face](https://huggingface.co/infosave/FLiTo-cmf):
+
+```sh
+cortiq sculpt --model FLiTo-1step-f16.cmf --input object.png --output object.ply --render views.png
+cortiq sculpt --model FLiTo-1step-f16.cmf --input a.png b.png --output out/ --timings
+cortiq sculpt-pack --ckpt flito_1step.ckpt --dino dinov2_vitl14_reg4_pretrain.pth --ss-dec ss_dec.safetensors --out model.cmf
+```
+
+Объект задаёт прозрачность картинки (PNG или WebP с вырезанным фоном). Картинка занимает 0,59 с на NVIDIA RTX PRO 4000 Blackwell
+через CUDA и 17,5 с на MacBook Air M4 через Metal (пик памяти 5,9 ГБ); порождённый латент в 1,8 % от эталона float32, у
+собственного демо релиза в bfloat16 — 12,4 %. Vulkan даёт тот же результат, но пока по одной операции (около 100 с на картинку).
+`--check DIR` сравнивает каждую стадию с дампами `scripts/flito/ref_run.py`.
+
 ### Kandinsky ImageSR 2.0
 
 `cortiq upscale` исполняет [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B) —

@@ -777,6 +777,24 @@ expert keeps the most used ones and computes the rest on the CPU
 (`CMF_NEMO_EXPERT_GB` sets the budget). `cortiq convert --model <checkpoint dir>`
 packs the NeMo checkpoint (`--quant q8_2f | q4tp | q2tp`).
 
+### FLiTo: image to 3D
+
+`cortiq sculpt` runs Apple's [FLiTo](https://huggingface.co/apple/FLiTo) (research use only), a one-step image-to-3D model,
+end to end in Rust: DINOv2 encodes the picture, the one-step generator makes LiTo's latent tokens, the tokenizer's decoders and
+TRELLIS's sparse-structure decoder turn them into about 570 000 3D Gaussians, written as a 3D Gaussian Splatting `.ply`. The
+ready files are on [Hugging Face](https://huggingface.co/infosave/FLiTo-cmf):
+
+```sh
+cortiq sculpt --model FLiTo-1step-f16.cmf --input object.png --output object.ply --render views.png
+cortiq sculpt --model FLiTo-1step-f16.cmf --input a.png b.png --output out/ --timings
+cortiq sculpt-pack --ckpt flito_1step.ckpt --dino dinov2_vitl14_reg4_pretrain.pth --ss-dec ss_dec.safetensors --out model.cmf
+```
+
+The picture's transparency marks the object (a PNG or WebP with the background cut out). A picture takes 0.59 s on an NVIDIA
+RTX PRO 4000 Blackwell through CUDA and 17.5 s on a MacBook Air M4 through Metal (5.9 GB of memory at peak); the generated
+latent is 1.8 % from the float32 reference, the release's own bfloat16 demo 12.4 %. Vulkan gives the same result operation by
+operation for now (about 100 s a picture). `--check DIR` compares every stage with dumps of `scripts/flito/ref_run.py`.
+
 ### Kandinsky ImageSR 2.0
 
 `cortiq upscale` runs [Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B), a
