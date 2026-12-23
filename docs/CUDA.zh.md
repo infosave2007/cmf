@@ -1031,6 +1031,12 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_NC_SPLIT_SHARED=0` | NemoChonk 的共享专家留在第一张显卡上；默认在三张及以上显卡时由其余显卡各存一部分行 |
 | `CMF_NC_STAT=1` | 每 64 步打印一次 NemoChonk 解码步骤的时间分布 |
 | `CMF_NC_KT=N` | 对 NemoChonk 每第 N 个草稿轮次的每个内核计时；配合 `CMF_KT_LINE=1` 为每次启动打印一行：显卡、内核、开始时间和时长（微秒） |
+| `CMF_GLM_CTX=N` | GLM-5.4 的上下文窗口，显卡（CUDA 与 Vulkan）和服务器共用：否则取 `CMF_MAX_SEQ`，默认 32 768。窗口越长，留给专家的空间越少 |
+| `CMF_GLM_PROFILE=<路径>` | GLM-5.4 的路由器选择每个专家的频率：每行为“层 专家 次数”，含专家的层从 0 编号，草稿层在最后。默认是文件旁的 `<model>.profile`；最常用的专家先放到显卡上 |
+| `CMF_GLM_SLOTS=N` | 显卡上给 GLM-5.4 专家的位置：最多 N 个，默认能放多少放多少 |
+| `CMF_GLM_MOVES=N` | 同时送往显卡的 GLM-5.4 专家数：每一步之后，未命中的专家取代较冷的专家。默认 16；0 保持最初的放置 |
+| `CMF_GLM_ROWS=N` | GLM-5.4 的提示词一次通过一层的行数：CUDA 为 2048，Vulkan 为 64（最多 256） |
+| `CMF_GLM_DRAFTS=N`、`CMF_GLM_SPEC=0` | 每轮由 GLM-5.4 自己的草稿层给出 N 个草稿；不用草稿。默认情况下，只要草稿层自身的把握抵得过一个草稿和一行校验的开销就继续，两项开销都在回答时测量 |
 | `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |
 | `CMF_DSV41_CTX=N` | 显卡上 DeepSeek-V4.1 缓存所按的位置数，否则用 `CMF_MAX_SEQ`，默认 32 768 |

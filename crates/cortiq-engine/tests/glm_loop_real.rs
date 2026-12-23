@@ -2,7 +2,8 @@
 //!
 //!     CMF_GLM_FILE=glm.cmf CMF_GPU=cuda|wgpu cargo test --release -p cortiq-engine --features cuda|gpu --test glm_loop_real -- --nocapture
 //!
-//! `CMF_GLM_TOKENS=N`: tokens of the text (96). `CMF_GLM_TEXT=path`: another text.
+//! `CMF_GLM_TOKENS=N`: tokens of the text (96); of more than 512 only the last ones are compared. `CMF_GLM_TEXT=path`:
+//! another text.
 
 #![cfg(any(feature = "cuda", feature = "gpu"))]
 
@@ -61,6 +62,9 @@ fn a_file_on_the_card_answers_as_on_the_host() {
     let ids = Tokenizer::from_bytes(model.vocab.as_ref().unwrap()).unwrap().encode(&text);
     let ids: Vec<u32> = ids.into_iter().take(count).collect();
     let n = ids.len();
+    // the prompt, and the first row whose logits the host gives
+    let p = n - 9;
+    let lo = if n > 512 { p - 8 } else { 0 };
     let arch = model.header.arch.clone();
     let (g, layers, cfg, _) = glm_loop::load(&model, &arch).unwrap();
     let pool = Pool::new(std::thread::available_parallelism().map_or(8, |n| n.get()));
@@ -68,11 +72,21 @@ fn a_file_on_the_card_answers_as_on_the_host() {
     let (want, draft) = {
         let _off = gpu::pause_gpu();
         let mut st = State::new(&cfg, layers.len());
-        let want = glm_loop::all_logits(&g, &layers, &cfg, &mut st, &ids, Some(&pool), None);
-        (want, glm_loop::draft_logits(&g, &layers, &cfg, &ids, Some(&pool), true))
+        if lo == 0 {
+            let want = glm_loop::all_logits(&g, &layers, &cfg, &mut st, &ids, Some(&pool), None);
+            (want, glm_loop::draft_logits(&g, &layers, &cfg, &ids, Some(&pool), true))
+        } else {
+            let (mut want, mut lg) = (Vec::new(), Vec::new());
+            glm_loop::forward_prompt(&g, &layers, &cfg, &mut st, &ids[..lo], 0, Some(&pool), &mut lg, None);
+            for q in lo..n {
+                glm_loop::forward_token(&g, &layers, &cfg, &mut st, ids[q], q, Some(&pool), &mut lg, true, None);
+                want.extend_from_slice(&lg);
+            }
+            (want, None)
+        }
     };
     println!("the host: {n} tokens in {:.1} s", t.elapsed().as_secs_f64());
-    let v = want.len() / n;
+    let v = want.len() / (n - lo);
     let mut id = 1u64 << 41;
     let mut good = true;
     let run = |id: u64, a: usize, b: usize, rows: usize| -> Vec<f32> {
@@ -86,7 +100,8 @@ fn a_file_on_the_card_answers_as_on_the_host() {
     println!("the card's stack: {:.1} s", t.elapsed().as_secs_f64());
     let mut next = ids[1..].to_vec();
     next.push(0);
-    for (label, step) in [("a token at a time", 1), ("eight at a time", 8)] {
+    let steps = [("a token at a time", 1), ("eight at a time", 8)];
+    for (label, step) in steps.into_iter().filter(|_| lo == 0) {
         id += 1;
         let m = (n / 2).min(64) / step * step;
         let t = Instant::now();
@@ -94,13 +109,12 @@ fn a_file_on_the_card_answers_as_on_the_host() {
         good &= check(label, &got, &want[..m * v], v, &next[..m], t.elapsed().as_secs_f64());
     }
     id += 1;
-    let p = n - 9;
     let t = Instant::now();
     let got = run(id, 0, p, 8);
-    good &= check("a prompt", &got, &want[(p - 8) * v..p * v], v, &next[p - 8..p], t.elapsed().as_secs_f64());
+    good &= check("a prompt", &got, &want[(p - 8 - lo) * v..(p - lo) * v], v, &next[p - 8..p], t.elapsed().as_secs_f64());
     let t = Instant::now();
     let got: Vec<f32> = (p..n).flat_map(|p| run(id, p, p + 1, 1)).collect();
-    good &= check("tokens after it", &got, &want[p * v..], v, &next[p..], t.elapsed().as_secs_f64());
+    good &= check("tokens after it", &got, &want[(p - lo) * v..], v, &next[p..], t.elapsed().as_secs_f64());
     if let Some(draft) = draft {
         // the draft layer after the stack has read up to `p`
         id += 1;

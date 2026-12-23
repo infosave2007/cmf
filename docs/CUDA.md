@@ -1233,6 +1233,12 @@ memory:
 | `CMF_NC_SPLIT_SHARED=0` | NemoChonk's shared experts stay on the first card; by default, with three cards or more, the others hold them, a part of the rows each |
 | `CMF_NC_STAT=1` | prints where NemoChonk's decode steps spend their time, every 64 steps |
 | `CMF_NC_KT=N` | times every kernel of every Nth draft round of NemoChonk; with `CMF_KT_LINE=1` a line for each launch: card, kernel, start and length in us |
+| `CMF_GLM_CTX=N` | GLM-5.4's window, on the card (CUDA and Vulkan) and in the server: else `CMF_MAX_SEQ`, 32 768 by default. A longer one takes room from the experts |
+| `CMF_GLM_PROFILE=<path>` | how often GLM-5.4's router picks each expert: lines of layer, expert and count, the layers with experts numbered from 0, the draft layer last. By default `<model>.profile` beside the file; the most used experts go to the card first |
+| `CMF_GLM_SLOTS=N` | places for GLM-5.4's experts on the card: at most N, by default as many as fit |
+| `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 16 by default, 0 keeps the first placement |
+| `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 2048 on CUDA, 64 on Vulkan (256 at most) |
+| `CMF_GLM_DRAFTS=N`, `CMF_GLM_SPEC=0` | N drafts a round from GLM-5.4's own draft layer; no drafts. By default the layer goes on while its chances are worth what a draft and a row of the check cost, both measured as it answers |
 | `CMF_NEMOCHONK_VISION=<path>` | NemoChonk's image file when it does not lie beside the model; `0` turns images off |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | the longest side of an image in pixels, 1024 by default |
 | `CMF_DSV41_CTX=N` | positions DeepSeek-V4.1's caches on the card are sized for, else `CMF_MAX_SEQ`, 32 768 by default |
