@@ -184,8 +184,8 @@ cortiq sculpt-pack --ckpt flito_1step.ckpt --dino dinov2_vitl14_reg4_pretrain.pt
 ```
 
 物体由图片的透明度标出（已去除背景的 PNG 或 WebP）。每张图片在 NVIDIA RTX PRO 4000 Blackwell 上走 CUDA 用时 0.59 秒，在
-MacBook Air M4 上走 Metal 用时 17.5 秒（内存峰值 5.9 GB）；生成的潜变量与 float32 参考相差 1.8 %，发布版自带的 bfloat16 演示为
-12.4 %。Vulkan 结果相同，但目前逐个算子运行（约 100 秒一张）。`--check DIR` 用 `scripts/flito/ref_run.py` 的转储逐阶段比较。
+RTX 3060 上 CUDA 1.77 秒、Vulkan 2.10 秒，在 MacBook Air M4 上走 Metal 用时 17.5 秒（内存峰值 5.9 GB）；生成的潜变量与 float32
+参考相差 1.8 %，发布版自带的 bfloat16 演示为 12.4 %。`--check DIR` 用 `scripts/flito/ref_run.py` 的转储逐阶段比较。
 
 ## Kandinsky ImageSR 2.0：图像放大
 

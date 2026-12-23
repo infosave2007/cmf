@@ -776,9 +776,9 @@ cortiq sculpt-pack --ckpt flito_1step.ckpt --dino dinov2_vitl14_reg4_pretrain.pt
 ```
 
 Объект задаёт прозрачность картинки (PNG или WebP с вырезанным фоном). Картинка занимает 0,59 с на NVIDIA RTX PRO 4000 Blackwell
-через CUDA и 17,5 с на MacBook Air M4 через Metal (пик памяти 5,9 ГБ); порождённый латент в 1,8 % от эталона float32, у
-собственного демо релиза в bfloat16 — 12,4 %. Vulkan даёт тот же результат, но пока по одной операции (около 100 с на картинку).
-`--check DIR` сравнивает каждую стадию с дампами `scripts/flito/ref_run.py`.
+через CUDA, 1,77 с через CUDA и 2,10 с через Vulkan на RTX 3060, 17,5 с на MacBook Air M4 через Metal (пик памяти 5,9 ГБ);
+порождённый латент в 1,8 % от эталона float32, у собственного демо релиза в bfloat16 — 12,4 %. `--check DIR` сравнивает каждую
+стадию с дампами `scripts/flito/ref_run.py`.
 
 ### Kandinsky ImageSR 2.0
 

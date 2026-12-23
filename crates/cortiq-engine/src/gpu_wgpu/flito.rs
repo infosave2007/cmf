@@ -560,15 +560,16 @@ pub(crate) struct FlitoWgpu {
     d32: wgpu::Buffer,
     cond_key: Option<(usize, usize, u64)>,
     vox_q: Option<(usize, usize, u64)>,
+    /// the read-back staging buffer, kept between reads (a 137 MB one made
+    /// for every picture's Gaussians cost more than their copy)
+    rb: std::sync::Mutex<Option<wgpu::Buffer>>,
     prof: bool,
 }
 
-/// FLiTo's device program on this adapter, or `None`: the per-operation
-/// path runs. Opt-in (`CMF_FLITO_WGPU=1`) until it is checked against the
-/// reference on a card: it needs 16×16 matrix units (NVIDIA), which no
-/// machine at hand had when it was written.
+/// FLiTo's device program on this adapter, or `None` (no 16×16 matrix
+/// units, or `CMF_FLITO_WGPU=0`): the per-operation path runs.
 pub(crate) fn flito_prepare(model: &Arc<CmfModel>) -> Option<Box<dyn FlitoDevice>> {
-    if std::env::var("CMF_FLITO_WGPU").as_deref() != Ok("1") {
+    if std::env::var("CMF_FLITO_WGPU").as_deref() == Ok("0") {
         return None;
     }
     let c = zi::zctx()?;
@@ -674,6 +675,7 @@ impl FlitoWgpu {
             d32: zi::sbuf(c, 16, "fw_d32"),
             cond_key: None,
             vox_q: None,
+            rb: std::sync::Mutex::new(None),
             prof: std::env::var("CMF_FLITO_PROF").as_deref() == Ok("1"),
         })
     }
@@ -875,11 +877,41 @@ impl FlitoWgpu {
     }
 
     fn read(&self, c: &Ctx, b: &wgpu::Buffer, floats: usize) -> Res<Vec<f32>> {
-        let r = zi::read_bytes(c, b, (floats * 4) as u64).ok_or("a read-back failed")?;
-        Ok(match bytemuck::try_cast_slice::<u8, f32>(&r) {
-            Ok(v) => v.to_vec(),
-            Err(_) => r.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
-        })
+        self.read_with(c, b, floats, |v| v.to_vec())
+    }
+
+    /// The first `floats` of `b`, handed to `f` straight from the mapped
+    /// staging buffer.
+    fn read_with<R>(&self, c: &Ctx, b: &wgpu::Buffer, floats: usize, f: impl FnOnce(&[f32]) -> R) -> Res<R> {
+        let bytes = (floats * 4) as u64;
+        if bytes == 0 {
+            return Ok(f(&[]));
+        }
+        let mut g = self.rb.lock().unwrap();
+        if g.as_ref().is_none_or(|st| st.size() < bytes) {
+            *g = Some(c.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fw_rb"),
+                size: bytes.next_multiple_of(1 << 20),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let st = g.as_ref().unwrap();
+        let mut enc = c.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(b, 0, st, 0, bytes);
+        c.queue.submit(Some(enc.finish()));
+        let sl = st.slice(..bytes);
+        sl.map_async(wgpu::MapMode::Read, |_| {});
+        zi::wait(c);
+        let r = {
+            let m = sl.get_mapped_range().ok().ok_or("a read-back failed")?;
+            match bytemuck::try_cast_slice::<u8, f32>(&m) {
+                Ok(v) => f(v),
+                Err(_) => f(&m.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<f32>>()),
+            }
+        };
+        st.unmap();
+        Ok(r)
     }
 
     fn lap(&self, c: &Ctx, t: &mut std::time::Instant, what: &str) {
@@ -1415,21 +1447,15 @@ impl FlitoWgpu {
         k.push(Class::Rows, Call { pipe: self.pipes.gauss.clone(), bg, grid: grid1(total) });
         self.submit(c, k);
         self.lap(c, &mut t, "gaussian decoder");
-        let f = self.read(c, gb, total * 60)?;
-        let mut g = Gaussians {
-            xyz: vec![[0.0; 3]; total],
-            rot: vec![[0.0; 4]; total],
-            scale: vec![[0.0; 3]; total],
-            opacity: vec![0.0; total],
-            opacity_logit: vec![0.0; total],
-            sh: vec![[0.0; 48]; total],
-        };
-        g.xyz.as_flattened_mut().copy_from_slice(&f[..3 * total]);
-        g.rot.as_flattened_mut().copy_from_slice(&f[3 * total..7 * total]);
-        g.scale.as_flattened_mut().copy_from_slice(&f[7 * total..10 * total]);
-        g.opacity.copy_from_slice(&f[10 * total..11 * total]);
-        g.opacity_logit.copy_from_slice(&f[11 * total..12 * total]);
-        g.sh.as_flattened_mut().copy_from_slice(&f[12 * total..60 * total]);
+        // planar on the device: each field copied once out of the mapping
+        let g = self.read_with(c, gb, total * 60, |f| Gaussians {
+            xyz: f[..3 * total].chunks_exact(3).map(|v| [v[0], v[1], v[2]]).collect(),
+            rot: f[3 * total..7 * total].chunks_exact(4).map(|v| [v[0], v[1], v[2], v[3]]).collect(),
+            scale: f[7 * total..10 * total].chunks_exact(3).map(|v| [v[0], v[1], v[2]]).collect(),
+            opacity: f[10 * total..11 * total].to_vec(),
+            opacity_logit: f[11 * total..12 * total].to_vec(),
+            sh: f[12 * total..60 * total].chunks_exact(48).map(|v| v.try_into().unwrap()).collect(),
+        })?;
         self.lap(c, &mut t, "gaussian download");
         Ok(GsOut::Gaussians(g))
     }

@@ -791,9 +791,9 @@ cortiq sculpt-pack --ckpt flito_1step.ckpt --dino dinov2_vitl14_reg4_pretrain.pt
 ```
 
 The picture's transparency marks the object (a PNG or WebP with the background cut out). A picture takes 0.59 s on an NVIDIA
-RTX PRO 4000 Blackwell through CUDA and 17.5 s on a MacBook Air M4 through Metal (5.9 GB of memory at peak); the generated
-latent is 1.8 % from the float32 reference, the release's own bfloat16 demo 12.4 %. Vulkan gives the same result operation by
-operation for now (about 100 s a picture). `--check DIR` compares every stage with dumps of `scripts/flito/ref_run.py`.
+RTX PRO 4000 Blackwell through CUDA, 1.77 s through CUDA and 2.10 s through Vulkan on an RTX 3060, and 17.5 s on a MacBook
+Air M4 through Metal (5.9 GB of memory at peak); the generated latent is 1.8 % from the float32 reference, the release's own
+bfloat16 demo 12.4 %. `--check DIR` compares every stage with dumps of `scripts/flito/ref_run.py`.
 
 ### Kandinsky ImageSR 2.0
 
