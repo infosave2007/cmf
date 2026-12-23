@@ -338,41 +338,19 @@ pub fn router(state: Arc<AsrState>) -> Router {
         .with_state(state)
 }
 
-/// Load the model and serve it on `addr`.
-pub async fn serve(model: Arc<CmfModel>, model_path: &str, addr: std::net::SocketAddr) -> anyhow::Result<()> {
+/// Load the model for [`router`]. `near`: only this computer reaches the
+/// server, so a request may name a file of it.
+pub async fn load(model: Arc<CmfModel>, model_path: &str, near: bool) -> anyhow::Result<Arc<AsrState>> {
     let pool = Pool::from_env();
     let tr = tokio::task::spawn_blocking(move || Transcriber::load(&model)).await?.map_err(anyhow::Error::msg)?;
-    let model_id = std::path::Path::new(model_path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "gigaam-v4".into());
-    let local_media = addr.ip().is_loopback() || std::env::var("CMF_ASR_LOCAL_MEDIA").is_ok_and(|v| v == "1");
+    let local_media = near || std::env::var("CMF_ASR_LOCAL_MEDIA").is_ok_and(|v| v == "1");
     println!(
         "    GigaAM-v4 ({}), device {}, recordings over 30 s: {}",
         tr.revision,
         cortiq_engine::gpu::backend_name(),
         if tr.has_vad() { "cut by voice activity" } else { "not supported by this file" }
     );
-    let app = router(Arc::new(AsrState::new(tr, model_id.clone(), local_media, pool)));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let bound = listener.local_addr()?;
-    let url = crate::banner::local_url(bound);
-    print!(
-        "\n{}\n  Press Ctrl+C to stop.\n",
-        crate::banner::Banner::default()
-            .section("CORTIQ ADDRESSES - open in a browser:")
-            .row("Models and their Model ID (JSON)", format!("{url}/v1/models"))
-            .row("Server state (JSON)", format!("{url}/health"))
-            .reach(bound)
-            .section("CLIENT SETTINGS:")
-            .row("Base URL", format!("{url}/v1"))
-            .row("API format", "Transcriptions (POST /audio/transcriptions)")
-            .row("API key", format!("{} (any text: this server does not check it)", crate::API_KEY))
-            .row("Model ID", model_id)
-            .render()
-    );
-    axum::serve(listener, app).await?;
-    Ok(())
+    Ok(Arc::new(AsrState::new(tr, crate::model_id_of(model_path), local_media, pool)))
 }
 
 #[cfg(test)]

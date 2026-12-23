@@ -70,6 +70,7 @@ fn make_app(model: &Arc<CmfModel>, mode: LookupMode) -> (axum::Router, Arc<AppSt
         info: Default::default(),
         monitor: Default::default(),
         settings: Default::default(),
+        studio: Default::default(),
     });
     (build_router(state.clone()), state, router)
 }

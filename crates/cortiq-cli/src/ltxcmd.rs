@@ -459,6 +459,26 @@ pub struct RenderArgs<'a> {
     pub skip_decode: bool,
 }
 
+/// A clip with its soundtrack in one file: MJPEG and PCM in an AVI.
+fn write_clip(path: &Path, frames: &Vol, fps: f64, wave: &cortiq_engine::ltxaudio::Sig, rate: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(fps >= 1.0 && fps.fract() == 0.0, "an .avi here plays a whole number of frames a second, not {fps}");
+    let plane = frames.h * frames.w;
+    let jpegs: Vec<Vec<u8>> = (0..frames.f)
+        .map(|t| {
+            let mut rgb = Vec::with_capacity(3 * plane);
+            for c in 0..3 {
+                let at = (c * frames.f + t) * plane;
+                rgb.extend(frames.data[at..at + plane].iter().map(|v| (v.clamp(-1.0, 1.0) + 1.0) * 0.5));
+            }
+            crate::avout::encode_jpeg(&rgb, frames.h, frames.w, 92)
+        })
+        .collect();
+    // The file holds two channels; one is played on both sides.
+    let sound = if wave.c == 1 { [&wave.data[..], &wave.data[..]].concat() } else { wave.data[..2 * wave.t].to_vec() };
+    crate::avout::write_avi(path, &jpegs, frames.w, frames.h, fps as usize, &sound, wave.t, rate)?;
+    Ok(())
+}
+
 /// Frames as one YUV4MPEG2 stream — raw, seekable and exactly what `ffmpeg
 /// -i out.y4m out.mp4` wants, so the renderer needs no video encoder.
 fn write_y4m(path: &Path, frames: &Vol, fps: f64) -> anyhow::Result<()> {
@@ -1032,7 +1052,9 @@ pub fn cmd_ltx_video(a: VideoArgs<'_>) -> anyhow::Result<()> {
     }
     // The soundtrack came out of the same 48 blocks as the picture; the
     // audio VAE and its vocoder turn it into a waveform.
-    if let Some(p) = a.out_audio {
+    let avi = a.out.filter(|p| p.to_lowercase().ends_with(".avi"));
+    let mut sound = None;
+    if a.out_audio.is_some() || avi.is_some() {
         use cortiq_engine::ltxaudio::{AudioStack, Grid, write_wav};
         use cortiq_engine::ltxpipe::unpatchify_audio;
         let t = std::time::Instant::now();
@@ -1047,13 +1069,17 @@ pub fn cmd_ltx_video(a: VideoArgs<'_>) -> anyhow::Result<()> {
             },
             pool.as_deref(),
         );
-        write_wav(Path::new(p), &wave, stack.out_rate)?;
+        if let Some(p) = a.out_audio {
+            write_wav(Path::new(p), &wave, stack.out_rate)?;
+        }
+        let p = a.out_audio.or(avi).unwrap_or_default();
         println!(
             "{:.1}s of {} Hz stereo → {p} ({:.1}s)",
             wave.t as f64 / stack.out_rate as f64,
             stack.out_rate,
             t.elapsed().as_secs_f64()
         );
+        sound = Some((wave, stack.out_rate));
     }
     let dec = ConvVaeDecoder::from_cmf(&model, pool.as_deref()).map_err(|e| anyhow!(e))?;
     let latent = Vol {
@@ -1072,7 +1098,10 @@ pub fn cmd_ltx_video(a: VideoArgs<'_>) -> anyhow::Result<()> {
         out.h,
         t2.elapsed().as_secs_f64()
     );
-    if let Some(p) = a.out {
+    if let (Some(p), Some((wave, rate))) = (avi, &sound) {
+        write_clip(Path::new(p), &out, a.fps, wave, *rate)?;
+        println!("{p}");
+    } else if let Some(p) = a.out {
         write_y4m(Path::new(p), &out, a.fps)?;
         println!("{p}  (ffmpeg -i {p} -pix_fmt yuv420p out.mp4)");
     }
@@ -1356,7 +1385,15 @@ fn build_conditioning(
     let enc = VideoEncoder::from_cmf(model).map_err(|e| anyhow!(e))?;
     let t = std::time::Instant::now();
     let frames = match (image, video) {
-        (Some(p), _) => read_frames_one(p)?,
+        (Some(p), _) => {
+            let mut one = read_frames_one(p)?;
+            if (one.h, one.w) != (geo.height, geo.width) {
+                // the middle of the picture in the clip's shape
+                one.data = cortiq_engine::videogen::fit_to_canvas(&one.data, one.h, one.w, geo.height, geo.width, true);
+                (one.h, one.w) = (geo.height, geo.width);
+            }
+            one
+        }
         (_, Some(d)) => read_frames_dir(d)?,
         _ => unreachable!(),
     };
@@ -1576,41 +1613,17 @@ fn read_frames_dir(dir: &str) -> anyhow::Result<Vol> {
     })
 }
 
-/// A binary PPM (P6) into planar RGB in `[-1, 1]`.
+/// A picture (PNG, JPEG, WebP or a binary PPM) into planar RGB in `[-1, 1]`.
 fn read_ppm_f32(path: &str) -> anyhow::Result<(Vec<f32>, usize, usize)> {
-    let raw = std::fs::read(path).with_context(|| path.to_string())?;
-    anyhow::ensure!(raw.starts_with(b"P6"), "{path}: not a binary PPM");
-    let mut fields: Vec<usize> = Vec::new();
-    let mut i = 2usize;
-    while fields.len() < 3 && i < raw.len() {
-        while i < raw.len() && (raw[i] as char).is_whitespace() {
-            i += 1;
-        }
-        if raw[i] == b'#' {
-            while i < raw.len() && raw[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let start = i;
-        while i < raw.len() && (raw[i] as char).is_ascii_digit() {
-            i += 1;
-        }
-        fields.push(std::str::from_utf8(&raw[start..i])?.parse()?);
-    }
-    i += 1; // the single whitespace after maxval
-    let (w, h) = (fields[0], fields[1]);
-    let px = &raw[i..];
-    anyhow::ensure!(px.len() >= w * h * 3, "{path}: short pixel data");
-    let mut out = vec![0f32; 3 * h * w];
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..3 {
-                out[(c * h + y) * w + x] = px[(y * w + x) * 3 + c] as f32 / 127.5 - 1.0;
-            }
+    let p = cortiq_engine::media::read_rgb(Path::new(path)).map_err(|e| anyhow!(e))?;
+    let plane = p.width * p.height;
+    let mut out = vec![0f32; 3 * plane];
+    for (i, px) in p.data.chunks_exact(3).enumerate() {
+        for c in 0..3 {
+            out[c * plane + i] = px[c] as f32 / 127.5 - 1.0;
         }
     }
-    Ok((out, h, w))
+    Ok((out, p.height, p.width))
 }
 
 /// Where a prompt's encoded context lives: keyed by the token ids and by

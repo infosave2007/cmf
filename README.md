@@ -126,7 +126,9 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 
 The console then shows the addresses to open and the settings to enter in ZCode, Cline or Open WebUI. The web interface
 on the same port (English, Russian, Chinese) has a chat, the speed of every answer, a monitor of API requests and the
-settings with Copy buttons: [docs/SERVER.md](docs/SERVER.md).
+settings with Copy buttons: [docs/SERVER.md](docs/SERVER.md). With generator files beside the model the same chat makes
+pictures, 3D objects, speech, music and video and writes down recordings:
+[how](docs/SERVER.md#pictures-3d-speech-music-and-video-in-the-chat).
 
 Agents can use OpenAI's Responses API on the same port, `http://localhost:8080/v1/responses`: function calls, streaming
 and conversations kept by the server. A complete example: [Agents](docs/SERVER.md#agents-the-responses-api).
@@ -746,6 +748,7 @@ cortiq convert --model openai/whisper-large-v3-turbo --quant q4tp \
   --output whisper-large-v3-turbo-q4tp.cmf
 cortiq verify whisper-large-v3-turbo-q4tp.cmf
 cortiq transcribe whisper-large-v3-turbo-q4tp.cmf interview.wav --language en
+cortiq transcribe whisper-large-v3-turbo-q4tp.cmf interview.wav --out interview.txt --out interview.srt
 ```
 
 The Whisper q4tp profile keeps attention and the shared decoder token/output

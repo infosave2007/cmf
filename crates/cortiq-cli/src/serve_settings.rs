@@ -8,6 +8,7 @@
 //! that worked when the new ones do not. A server nobody restarts from the
 //! page stays the one process it was.
 
+use cortiq_server::media::{Config, Studio, jobs};
 use cortiq_server::settings::{Answers, CardChoice, Choices, Engine, Host, Plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -482,6 +483,98 @@ pub fn choices(model: &cortiq_core::CmfModel, pipe: &cortiq_engine::Pipeline, no
     }
 }
 
+/// What the page can offer for a generator: its jobs start with these.
+pub fn generator_choices(now: &Engine) -> Choices {
+    let mut device: Vec<String> = Vec::new();
+    if cfg!(feature = "cuda") {
+        device.push("cuda".into());
+    }
+    if cfg!(feature = "gpu") {
+        device.push("wgpu".into());
+    }
+    device.push("0".into());
+    if let Some(d) = now.device.as_ref().filter(|d| !device.contains(d)) {
+        device.push(d.clone());
+    }
+    Choices {
+        device,
+        memory: !cfg!(target_os = "macos"),
+        threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        ..Choices::default()
+    }
+}
+
+// ── The generators ─────────────────────────────────────────────────
+
+/// Pictures, 3-D objects, speech, music, video and transcripts in the chat.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct MediaArgs {
+    /// A generator file (pictures, 3-D objects, speech, music, video,
+    /// transcripts) or a folder of them for the chat of the web page. The
+    /// files beside the model are found without it. May be given several
+    /// times
+    #[arg(long, value_name = "PATH")]
+    media: Vec<PathBuf>,
+    /// Keep what the chat makes in this folder. Without it the results are
+    /// kept for a week in the user's cache folder
+    #[arg(long, value_name = "DIR")]
+    media_dir: Option<PathBuf>,
+}
+
+/// The program of a job ends when the server that asked for it is gone.
+const LEASH: &str = "CMF_JOB_OF_SERVER";
+
+/// In a job's process: end when the server does.
+pub fn heed_the_leash() {
+    if var(LEASH).is_some() {
+        std::thread::spawn(|| {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            leave(1);
+        });
+    }
+}
+
+/// Tell the page how far a job is; a terminal needs no such line.
+pub fn tell_the_page(stage: &str, at: usize, of: usize) {
+    if var(LEASH).is_some() {
+        eprintln!("{stage} {at}/{of}");
+    }
+}
+
+/// Where the results go when nobody says it.
+fn cache() -> PathBuf {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
+    } else {
+        let xdg = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+        xdg.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    };
+    base.unwrap_or_else(std::env::temp_dir).join("cortiq").join("media")
+}
+
+/// The generators of the page: they get the server's card and its memory
+/// ceiling, and none of what is meant for the chat model.
+pub fn studio(plan: &Plan, args: &MediaArgs) -> anyhow::Result<Studio> {
+    for p in &args.media {
+        anyhow::ensure!(p.exists(), "--media {}: no such file or folder", p.display());
+    }
+    let shared = ["CMF_GPU", "CMF_GPU_VRAM_MB", "CMF_CUDA_DEVICES"];
+    let mut clear: Vec<String> = environment(&Engine::default()).into_iter().map(|(k, _)| k).filter(|k| !shared.contains(k)).map(str::to_string).collect();
+    clear.extend([ROLE, PLAN, NOTES, "CMF_EMBRYO_RESIDENT"].map(str::to_string));
+    let mut set = vec![(LEASH.to_string(), "1".to_string())];
+    // The server divides the threads between its slots; a job is alone.
+    set.extend(plan.engine.threads.map(|n| ("CMF_THREADS".to_string(), n.to_string())));
+    Ok(Studio::new(Config {
+        model: plan.model.clone(),
+        more: args.media.clone(),
+        dir: args.media_dir.clone().unwrap_or_else(cache),
+        keep: args.media_dir.is_some(),
+        tools: jobs::Tools { program: program()?, clear, set, ffmpeg: jobs::find_ffmpeg() },
+    }))
+}
+
 // ── The keeper ─────────────────────────────────────────────────────
 
 pub fn is_keeper() -> bool {
@@ -754,5 +847,42 @@ mod tests {
     #[cfg(unix)]
     fn code_of(c: i32) -> ExitStatus {
         std::os::unix::process::ExitStatusExt::from_raw(c << 8)
+    }
+
+    /// The page asks for its pictures, speech and the rest with the words
+    /// this program understands.
+    #[test]
+    fn every_job_of_the_page_is_a_command_of_this_program() {
+        use clap::Parser;
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                for (name, recipe, order) in cortiq_server::media::makers::samples() {
+                    let work = recipe.work(Path::new("/models/a model.cmf"), &order, Path::new("/tmp/out")).unwrap();
+                    let line = std::iter::once(OsString::from("cortiq")).chain(work.args.clone());
+                    if let Err(e) = crate::Cli::try_parse_from(line) {
+                        panic!("{name}: {e}\n{:?}", work.args);
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_job_gets_the_card_and_not_the_chat_models_settings() {
+        let plan = plan("m.cmf", Engine { threads: Some(4), device: Some("cuda".into()), ..Engine::default() });
+        assert!(studio(&plan, &MediaArgs { media: vec!["/no/such/file.cmf".into()], media_dir: None }).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let s = studio(&plan, &MediaArgs { media: Vec::new(), media_dir: Some(dir.path().into()) }).unwrap();
+        let tools = s.tools().unwrap();
+        for k in ["CMF_MAX_SEQ", "CMF_THREADS", "CMF_SERVE_SLOTS", ROLE, PLAN, NOTES] {
+            assert!(tools.clear.iter().any(|c| c == k), "{k}");
+        }
+        for k in ["CMF_GPU", "CMF_GPU_VRAM_MB", "CMF_CUDA_DEVICES"] {
+            assert!(!tools.clear.iter().any(|c| c == k), "{k}");
+        }
+        assert!(tools.set.contains(&("CMF_THREADS".into(), "4".into())));
     }
 }

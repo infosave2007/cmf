@@ -56,6 +56,7 @@ fn server_with(tag: &str, settings: settings::Settings) -> Server {
         info: info.clone(),
         monitor: Default::default(),
         settings,
+        studio: Default::default(),
     });
     Server { app: build_router(state.clone()), state, info, dir }
 }
@@ -107,7 +108,8 @@ async fn every_printed_address_opens() {
     }
     for page in [
         "/dashboard", "/chat", "/test", "/settings", "/connect", "/assets/app.js", "/assets/test.js",
-        "/assets/settings.js", "/assets/tuning.js", "/assets/app.css", "/assets/i18n.json", "/favicon.ico",
+        "/assets/settings.js", "/assets/tuning.js", "/assets/studio.js", "/assets/viewers.js", "/assets/cutout.js",
+        "/v1/cortiq/media", "/assets/app.css", "/assets/i18n.json", "/favicon.ico",
     ] {
         assert_eq!(s.get(page).await.0, 200, "{page}");
     }
@@ -322,4 +324,48 @@ async fn the_monitor_records_how_a_request_went_and_never_its_text() {
         assert!(r["output_tokens"].as_u64().unwrap() > 0, "{r}");
         assert_eq!(r["finish"], "length", "{r}");
     }
+}
+
+/// A server of a generator file alone: the page knows there is nobody to talk to.
+#[tokio::test]
+async fn a_generator_is_served_without_a_chat() {
+    use cortiq_server::media::{Config, Studio, alone};
+    let s = server("alone");
+    let control = Control::new(Plan::default(), Default::default(), Box::new(Shelf(Default::default()))).0;
+    let file = std::fs::read_dir(&s.dir).unwrap().map(|f| f.unwrap().path()).find(|f| f.extension().is_some_and(|e| e == "cmf")).unwrap();
+    let state = Arc::new(alone::Alone {
+        model: Arc::new(CmfModel::open(&file).unwrap()),
+        model_id: "Tiny".into(),
+        studio: Arc::new(Studio::new(Config { model: s.dir.join("none.cmf"), dir: s.dir.join("results"), ..Config::default() })),
+        settings: settings::Settings::new(Default::default(), Some(control)),
+        began: std::time::Instant::now(),
+    });
+    let app = alone::build_router(state, None);
+    let ask = |req: Request<Body>| {
+        let app = app.clone();
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            let status = r.status().as_u16();
+            let b = axum::body::to_bytes(r.into_body(), 1 << 22).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+        }
+    };
+    let get = |p: &str| ask(Request::get(p).body(Body::empty()).unwrap());
+    let post = |p: &str, v: Value| ask(Request::post(p).header("Content-Type", "application/json").body(Body::from(v.to_string())).unwrap());
+    for p in ["/", "/chat", "/settings", "/assets/app.js", "/assets/studio.js", "/health", "/v1/models", "/v1/cortiq/requests"] {
+        assert_eq!(get(p).await.0, 200, "{p}");
+    }
+    let (_, v) = get("/v1/cortiq/overview").await;
+    assert_eq!((&v["capabilities"]["chat"], &v["model"]["id"], &v["tuning"]), (&json!(false), &json!("Tiny"), &Value::Null));
+    let (_, v) = get("/v1/cortiq/settings").await;
+    assert_eq!(v["alone"], true);
+    let (_, v) = get("/v1/cortiq/media").await;
+    assert_eq!((&v["makers"], &v["kept"]), (&json!([]), &json!(false)));
+    // What a chat program or the page of a chat model would ask for.
+    let (status, v) = post("/v1/chat/completions", json!({"messages": []})).await;
+    assert_eq!(status, 404);
+    assert!(v["error"]["message"].as_str().unwrap().contains("generator"), "{v}");
+    assert_eq!(get("/v1/cortiq/tuning").await.0, 404);
+    assert_eq!(post("/v1/cortiq/media/jobs", json!({"maker": "none.cmf", "prompt": "a cat"})).await.0, 404);
+    assert_eq!(get("/v1/cortiq/media/jobs/0123456789abcdef0123456789abcdef").await.0, 404);
 }

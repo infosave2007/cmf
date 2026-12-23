@@ -12,7 +12,7 @@
   <a class="brand" href="/" data-view="overview"><img src="/assets/icon.svg" alt="" width="26" height="26"><span>Cortiq</span><small id="brand-version" class="ver" hidden></small></a>
   <nav id="nav" data-t-label="nav.label">
     <a href="/" data-view="overview" data-t="nav.overview">Overview</a>
-    <a href="/chat" data-view="chat" data-t="nav.chat">Chat</a>
+    <a id="nav-chat" href="/chat" data-view="chat" data-t="nav.chat">Chat</a>
     <a href="/test" data-view="test" data-t="nav.test">Test</a>
     <a href="/settings" data-view="tune" data-t="nav.tune">Settings</a>
     <a href="/api-monitor" data-view="monitor"><span data-t="nav.monitor">API monitor</span><b id="nav-running" class="count" hidden></b></a>
@@ -87,7 +87,7 @@
 <main id="chat" class="view" hidden>
   <div class="chat">
     <div class="chat-bar">
-      <div><h1 data-t="nav.chat">Chat</h1><span id="chat-model" class="muted"></span></div>
+      <div><h1 id="chat-title" data-t="nav.chat">Chat</h1><span id="chat-model" class="muted"></span></div>
       <div class="actions">
         <button id="chat-settings" class="btn" type="button" aria-expanded="false" aria-controls="chat-panel" data-t="chat.settings">Settings</button>
         <button id="chat-save" class="btn" type="button" data-t="chat.save">Save</button>
@@ -100,18 +100,26 @@
         <select id="set-thinking"><option value="" data-t="set.thinkingAuto">As the model does</option><option value="on" data-t="set.thinkingOn">On</option><option value="off" data-t="set.thinkingOff">Off, answer at once</option></select></label>
       <label><span data-t="set.temperature">Temperature</span><input id="set-temperature" type="number" min="0" max="2" step="0.1" data-t-placeholder="set.modelDefault"></label>
       <label><span data-t="set.maxTokens">Reply limit, tokens</span><input id="set-max" type="number" min="1" step="1"></label>
+      <label id="set-tools-row" class="wide check" hidden><input id="set-tools" type="checkbox"><span><span data-t="set.tools">The model makes pictures, speech and the rest itself</span><small data-t="set.toolsHelp">Ask in your own words: “draw a cat”. Turn it off if the model does so when nobody asked.</small></span></label>
     </form>
     <div id="log" class="log" aria-live="off"></div>
-    <div id="files" class="files" hidden></div>
-    <form id="composer" class="composer">
-      <button id="attach" class="btn" type="button" data-t-title="chat.attach" data-t-label="chat.attach"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M16 9.2l-6.2 6.2a3.6 3.6 0 0 1-5.1-5.1l6.6-6.6a2.4 2.4 0 0 1 3.4 3.4l-6.5 6.5a1.2 1.2 0 0 1-1.7-1.7l5.6-5.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-      <input id="file" type="file" multiple hidden>
-      <textarea id="input" rows="1" data-t-placeholder="chat.placeholder" data-t-label="chat.placeholder"></textarea>
-      <button id="send" class="btn primary" type="submit" data-t="chat.send">Send</button>
-      <button id="stop" class="btn" type="button" hidden data-t="chat.stop">Stop</button>
-    </form>
+    <div class="dock">
+      <div id="modes" class="modes" role="group" data-t-label="make.what" hidden></div>
+      <div id="make" class="make" hidden></div>
+      <p id="note" class="muted note" role="status" hidden></p>
+      <form id="composer" class="composer">
+        <div id="files" class="files" hidden></div>
+        <div id="zones" class="zones" hidden></div>
+        <button id="attach" class="btn" type="button" data-t-title="chat.attach" data-t-label="chat.attach"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M16 9.2l-6.2 6.2a3.6 3.6 0 0 1-5.1-5.1l6.6-6.6a2.4 2.4 0 0 1 3.4 3.4l-6.5 6.5a1.2 1.2 0 0 1-1.7-1.7l5.6-5.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button id="mic" class="btn" type="button" hidden><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M10 2.5A2.5 2.5 0 0 1 12.5 5v4a2.5 2.5 0 0 1-5 0V5A2.5 2.5 0 0 1 10 2.5zM5 9a5 5 0 0 0 10 0M10 14v3.5M7 17.5h6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <input id="file" type="file" multiple hidden>
+        <textarea id="input" rows="1" data-t-placeholder="chat.placeholder" data-t-label="chat.placeholder"></textarea>
+        <button id="send" class="btn primary" type="submit" data-t="chat.send">Send</button>
+        <button id="stop" class="btn" type="button" hidden data-t="chat.stop">Stop</button>
+      </form>
+    </div>
     <div id="room" class="room" hidden><span id="room-text"></span><div class="bar"><i id="room-bar"></i></div></div>
-    <p class="hint muted" data-t="chat.hint">Enter sends, Shift+Enter starts a new line. The conversation stays in this browser tab.</p>
+    <p id="chat-hint" class="hint muted" data-t="chat.hint">Enter sends, Shift+Enter starts a new line. The conversation stays in this browser tab.</p>
   </div>
 </main>
 
@@ -182,7 +190,7 @@
 
 <main id="tune" class="view" hidden>
   <div class="page-head">
-    <div><h1 data-t="nav.tune">Settings</h1><p class="muted" data-t="tune.sub">Change how the model works right here. What you leave alone stays the model's own choice.</p></div>
+    <div><h1 data-t="nav.tune">Settings</h1><p id="tune-sub" class="muted" data-t="tune.sub">Change how the model works right here. What you leave alone stays the model's own choice.</p></div>
     <button id="tune-reset" class="btn" type="button" hidden data-t="tune.reset">Reset everything</button>
   </div>
   <section id="auto" class="card auto" hidden>
@@ -233,10 +241,11 @@
     <section id="tune-models-card" class="card" hidden>
       <div class="card-head"><h2 data-t="tune.models">Model</h2><span class="muted" data-t="tune.modelsSub">the files in the folder of the running model</span></div>
       <div id="tune-models" class="masks"></div>
+      <p id="tune-beside" class="muted" hidden></p>
       <div class="apply"><button id="tune-load" class="btn primary" type="button" hidden></button></div>
     </section>
     <section class="cols even">
-      <div class="card">
+      <div id="tune-answers-card" class="card">
         <div class="card-head"><h2 data-t="tune.answers">Answers</h2><span class="tag done" data-t="tune.atOnce">at once</span></div>
         <p class="muted" data-t="tune.answersSub">For every chat and app that does not set its own values.</p>
         <div id="tune-answers" class="form"></div>
@@ -313,11 +322,42 @@
   </div>
 </main>
 
+<dialog id="zoom" class="zoom" data-t-label="make.zoom"><img id="zoom-image" alt="" data-close><div id="zoom-foot" class="foot"></div></dialog>
+
+<dialog id="cut" class="window" aria-labelledby="cut-title">
+  <div class="card-head"><h2 id="cut-title" data-t="cut.title">Cut out the object</h2><span id="cut-note" class="muted" role="status"></span></div>
+  <canvas id="cut-stage" class="clear"></canvas>
+  <div class="apply">
+    <div class="seg" role="group" data-t-label="cut.tools">
+      <button type="button" data-tool="frame" aria-pressed="true" data-t="cut.frame">Frame</button>
+      <button type="button" data-tool="keep" aria-pressed="false" data-t="cut.keep">Keep</button>
+      <button type="button" data-tool="drop" aria-pressed="false" data-t="cut.drop">Remove</button>
+    </div>
+    <button id="cut-undo" class="btn" type="button" data-t="tune.undo">Undo</button>
+    <button id="cut-again" class="btn" type="button" data-t="cut.again">Start over</button>
+    <span class="push"></span>
+    <button id="cut-close" class="btn" type="button" data-t="auto.close">Close</button>
+    <button id="cut-use" class="btn primary" type="button" data-t="cut.use">Use it</button>
+  </div>
+  <p class="muted" data-t="cut.help">Draw a frame around the object, then paint over what to keep or to remove.</p>
+</dialog>
+
+<dialog id="add" class="window" aria-labelledby="add-title">
+  <div class="card-head"><h2 id="add-title" data-t="add.title">Pictures, 3D, speech, music and video in the chat</h2><button class="btn" type="button" data-close data-t="auto.close">Close</button></div>
+  <p class="muted" data-t="add.sub">Put a generator file beside the chat model: it shows up here by itself, no restart. Its memory is taken only while it works.</p>
+  <p id="add-folder" class="muted"></p>
+  <div id="add-list" class="shelves"></div>
+  <p class="muted" data-t="add.more">Files from other folders: start the server with --media and their path.</p>
+</dialog>
+
 <div id="tip" class="tip" hidden></div>
 <noscript>This page needs JavaScript. The API works without it: /v1/models, /v1/chat/completions, /v1/responses.</noscript>
 <script src="/assets/test.js"></script>
 <script src="/assets/settings.js"></script>
 <script src="/assets/tuning.js"></script>
+<script src="/assets/viewers.js"></script>
+<script src="/assets/cutout.js"></script>
+<script src="/assets/studio.js"></script>
 <script src="/assets/app.js"></script>
 </body>
 </html>

@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Pictures, 3D objects, speech, music, video, upscaling and transcripts in the chat of `cortiq serve`: a generator file
+  beside the chat model (or named with `--media`) adds its mode over the message, with the options that file has. The page
+  cuts an object out of its background for a 3D model and turns the result, plays clips, compares an upscaled picture with
+  the one before, reads answers aloud and takes dictation from the microphone. A chat model that calls tools makes these
+  things itself when it is asked (off at first under 2 billion parameters). Each job is a process of its own, one at a time,
+  so a generator holds memory only while it works. The results stay for 7 days, with `--media-dir` for good.
+- `cortiq serve` opens a generator alone on the same page: its mode and the few settings it has, without the model test,
+  the auto-tune, the API monitor and the page for connecting an app.
+- `GET /v1/cortiq/media`, `POST /v1/cortiq/media/jobs`, `GET /v1/cortiq/media/jobs/{id}`,
+  `POST /v1/cortiq/media/jobs/{id}/cancel`, `GET /v1/cortiq/media/files/{id}/{name}`.
+- `cortiq transcribe --out FILE` writes the transcript of a recording as `.txt`, `.srt` or `.vtt`, and the command takes LFM3-Audio.
+- `cortiq ltx-video --out clip.avi` writes the picture and the sound into one file; `--image` takes PNG, JPEG and WebP of any
+  shape, binary PPM only before.
+
 ## [0.9.63] — 2026-12-23
 
 ### Added

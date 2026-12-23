@@ -130,6 +130,7 @@ async fn chat_endpoint_routes_per_request_and_reports_the_decision() {
         info: Default::default(),
         monitor: Default::default(),
         settings: Default::default(),
+        studio: Default::default(),
     });
     let app = build_router(state.clone());
 
@@ -265,6 +266,7 @@ async fn completions_route_only_a_single_cmf_im_v1_user_turn() {
         info: Default::default(),
         monitor: Default::default(),
         settings: Default::default(),
+        studio: Default::default(),
     });
     let app = build_router(state.clone());
 
@@ -386,6 +388,7 @@ async fn completions_route_a_system_turn_only_under_phi_system() {
         info: Default::default(),
         monitor: Default::default(),
         settings: Default::default(),
+        studio: Default::default(),
         });
         let app = build_router(state);
         let v = completion(&app, &prompt).await;
@@ -434,6 +437,7 @@ async fn the_response_reports_what_the_request_asks_for_only_when_told_to() {
             info: Default::default(),
             monitor: Default::default(),
             settings: Default::default(),
+            studio: Default::default(),
         }))
     };
     let (off, on) = (app(false), app(true));
