@@ -100,7 +100,7 @@ fn kinds_of(name: &str) -> &'static [(&'static str, Quant)] {
 
 /// A tensor the release keeps out of FP8 and this file keeps bit for bit.
 fn verbatim(name: &str, m: &TensorMeta) -> bool {
-    m.dtype == "BF16" && !matches!(name, "model.embed_tokens.weight" | "lm_head.weight" | "model.mtp.0.eh_proj.weight")
+    matches!(m.dtype.as_str(), "BF16" | "F32") && !matches!(name, "model.embed_tokens.weight" | "lm_head.weight" | "model.mtp.0.eh_proj.weight")
 }
 
 /// Execution order inside a part: the layer's own tensors first, then expert
@@ -276,7 +276,9 @@ pub fn part(src: &Path, config_dir: &Path, what: What, kinds: &[String], out: &P
         let f = &files[j.at.0];
         let m = &f.tensors[j.at.1];
         if verbatim(&j.name, m) {
-            return Ok(vec![("common", TensorDtype::Bf16, f.bytes(m).to_vec())]);
+            // the router's choice bias comes in f32, everything else of these in bf16
+            let dt = if m.dtype == "F32" { TensorDtype::F32 } else { TensorDtype::Bf16 };
+            return Ok(vec![("common", dt, f.bytes(m).to_vec())]);
         }
         ensure!(m.shape.len() == 2, "{}: {} of shape {:?}", m.name, m.dtype, m.shape);
         let v = values(f, m, j.scale.map(|(a, b)| (&files[a], &files[a].tensors[b])))?;
@@ -712,7 +714,8 @@ mod tests {
                 return;
             }
             self.bf16(&format!("{p}.mlp.gate.weight"), &[EXPERTS, D]);
-            self.bf16(&format!("{p}.mlp.gate.e_score_correction_bias"), &[EXPERTS]);
+            let bias = (0..EXPERTS).flat_map(|_| ((self.rng.next() % 2001) as f32 / 1000.0 - 1.0).to_le_bytes()).collect();
+            self.put(&format!("{p}.mlp.gate.e_score_correction_bias"), "F32", &[EXPERTS], bias);
             for e in 0..EXPERTS {
                 self.fp8(&format!("{p}.mlp.experts.{e}.gate_proj"), 32, D);
                 self.fp8(&format!("{p}.mlp.experts.{e}.up_proj"), 32, D);
@@ -809,6 +812,7 @@ mod tests {
         for n in ["loop_region_gate_1_1.weight", "model.layers.0.input_layernorm.weight", "vision.patch_embed.proj.weight", "model.layers.1.mlp.gate.weight"] {
             assert_eq!(dt(n), TensorDtype::Bf16, "{n}");
         }
+        assert_eq!(dt("model.layers.1.mlp.gate.e_score_correction_bias"), TensorDtype::F32);
         assert_eq!(m.header.tokenizer_config.as_ref().unwrap().eos_token_ids, [5, 6]);
 
         // a worker's one-thread encoding is the ordinary encoder's
