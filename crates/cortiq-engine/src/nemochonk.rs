@@ -152,6 +152,16 @@ pub struct MtpHead {
     pub moe: MoeLayer,
 }
 
+/// The processor's threads that compute the experts no card holds, beside the calling one.
+pub fn host_threads() -> usize {
+    crate::nemochonk_host::host_pool().n_workers()
+}
+
+/// The start still reads experts into memory in the background: answers are slower than they will be.
+pub fn settling() -> bool {
+    crate::nemochonk_host::holding()
+}
+
 /// Locate a NemoChonk `.mtp.cmf` sidecar beside `model` as `<model>.mtp.cmf` or `<prefix>.mtp.cmf`
 /// walking `-` suffixes, ignoring environment overrides.
 pub fn mtp_sidecar_beside(model: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -1874,6 +1884,7 @@ pub fn spec_round(
         drafts.clear();
     }
     let (mut drafted_by_mtp, mut drafted) = (false, 0);
+    let mut told = Vec::new();
     if drafts.is_empty()
         && has_mtp
         && let Some(mtp) = &globals.mtp
@@ -1897,6 +1908,7 @@ pub fn spec_round(
             (drafted_by_mtp, drafted) = (true, chances.len());
             let n = 1 + chances[1..].iter().take_while(|&&(_, p)| p >= keep).count();
             drafts.extend(chances[..n].iter().map(|&(t, _)| t));
+            told.extend(chances[..n].iter().map(|c| c.1));
         }
     }
     if drafts.is_empty() {
@@ -1985,7 +1997,7 @@ pub fn spec_round(
         let tot_ms = t_round0.elapsed().as_secs_f64() * 1e3;
         let ver_ms = t_ver0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "[nc-spec] src={} pos={next_pos} k={k} accepted={a} (draft={t_draft_ms:.1} ms, ver={ver_ms:.1} ms, tot={tot_ms:.1} ms, eff={:.1} tok/s)",
+            "[nc-spec] src={} pos={next_pos} k={k} accepted={a} chances={told:.3?} (draft={t_draft_ms:.1} ms, ver={ver_ms:.1} ms, tot={tot_ms:.1} ms, eff={:.1} tok/s)",
             if drafted_by_mtp { "mtp" } else { "lookup" },
             1e3 * (a + 1) as f64 / tot_ms.max(1e-3)
         );

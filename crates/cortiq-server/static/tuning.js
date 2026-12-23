@@ -267,7 +267,8 @@ const autoTune = (() => {
 
   function headline() {
     const j = job(), first = j.trials[0].measure, x = j.trials[j.best], m = x.measure;
-    if (!first || !m) return null;
+    // Stopped before a second variant was measured: nothing to compare with.
+    if (!first || !m || (!running() && !j.trials.some((x, n) => n && x.measure))) return null;
     if (j.best === 0) return { big: "", text: running() ? t("auto.bestIsStart") : t("auto.already"), sub: t("auto.speedNow", { v: tps(main(first)) }) };
     const up = x.gain >= 1.005;
     // The gain is that of the whole job, so both of its parts are named.

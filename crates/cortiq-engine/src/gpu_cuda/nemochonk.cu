@@ -2097,8 +2097,10 @@ __device__ __forceinline__ u32 nc_i8_h2(u32 u, int h) {
 template <int TB, int KS>
 __device__ __forceinline__ void nc_i8_body(const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0,
                                            const u16* __restrict__ x1, const float* __restrict__ sc, int xstride,
-                                           int nrows, int cols)
+                                           int rows_at, int cols)
 {
+    // the launch's rows `rows_at & 0xffff` (up to four) are the rows from `rows_at >> 16` on of the outputs
+    const int nrows = rows_at & 0xffff, row0 = rows_at >> 16;
     const int bid = (int)blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     int jx = 0;
@@ -2190,7 +2192,7 @@ __device__ __forceinline__ void nc_i8_body(const HyJob* __restrict__ jobs, int n
 #pragma unroll
         for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][b][rl][jj]);
         v = __fmul_rn(v, ((const float*)jb.aux1)[r]);
-        const size_t at = (size_t)jj * jb.ystride + r;
+        const size_t at = (size_t)(row0 + jj) * jb.ystride + r;
         if (jb.kind & 0x4000) {
             ((u16*)jb.y)[at] = f2bf(v);
         } else if (jb.kind & 0x8000) {

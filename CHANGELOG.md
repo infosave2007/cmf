@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- NemoChonk larger than its cards starts faster (CUDA): the next layer's experts are read while the last one's go to the cards,
+  and each is read once, not twice. Four V100, 113 GB of experts on them: 23 s, 110 before.
+- NemoChonk's draft layer goes by its own chances on several cards too, as on one; before, one draft a round there.
+- NemoChonk's draft layer leaves out its experts for the rows it drafts nothing from (CUDA): a prompt, the drafts that stood.
+- NemoChonk reads a prompt in blocks of 128 tokens on cards under 40 GB (CUDA), 256 before: 13 % faster over 1500 tokens and
+  6 % over 3300 on four V100, with room for more experts on the cards.
+
+### Fixed
+- The number of processor threads set on the settings page or with `CMF_THREADS` did not reach NemoChonk's experts that no card
+  holds: they always took ten threads at most below 40 of the machine. The page now shows the threads that work there.
+- Auto-tune measured a model larger than its cards while the start was still reading a part of it into memory, many times
+  slower than it runs. It waits for the end of the reading now.
+- Auto-tune no longer tries what cannot help: another number of answers at once where one of them holds the cards at a time, and
+  Vulkan, which works with one card, for a model that fills several. Where a number of drafts was fixed, it tries the
+  automatic one.
+- The settings page called the settings the best after a search stopped before a second variant.
+
 ## [0.9.62] — 2026-12-22
 
 ### Changed

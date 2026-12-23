@@ -130,7 +130,7 @@ pub async fn facts(st: &AppState, c: &Control) -> Facts {
         model_context: st.info.model_context,
         context: st.info.context_window,
         slots: st.slots.n_slots(),
-        workers: cortiq_engine::pool::Pool::effective_threads(),
+        workers: crate::settings::workers(model),
         choices: c.choices.clone(),
         load_ms: c.load_ms,
     }
