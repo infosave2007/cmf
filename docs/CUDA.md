@@ -1197,6 +1197,13 @@ conversation asks for experts of its own, and those that are not on the card are
 A prompt that does not fit into the context is refused at once (HTTP 400, `context_length_exceeded`), and a request the card
 fails on ends with an error: the processor does not start such a conversation again.
 
+`glm54-code-q2tp.cmf` (192 of 256 experts a layer, 207 GB), RTX PRO 6000 Blackwell 96 GB, 176 GB RAM, 48 threads, window 32,768 (Vulkan: 16,640), the model's own sampling:
+
+| backend | new coding questions, tok/s | first word, s | prompts of 1,324 / 5,204 / 17,876 tokens, tok/s | 2 / 4 requests at once, tok/s together | experts on the card, of 14592 |
+|---|---:|---:|---:|---:|---:|
+| CUDA | 20.4 | 0.67 | 403 / 690 / 550 | 17.7 / 21.8 | 6068 |
+| Vulkan | 16.3 | 0.92 | 47 / 47 / — | 12.3 / 16.6 | 6302 |
+
 ## Options
 
 | variable | meaning |
