@@ -365,3 +365,8 @@ fn d2_fin(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var ch = 0u; ch < pt.ch; ch += 1u) { acc += pr[(((row * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4]; }
     z[row * NH * HD4 + e] = acc * si[row * NK + kh][hi % REP];
 }
+// The last row of a call, for the head.
+@compute @workgroup_size(32)
+fn d2_last(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < HID4) { z[id.x] = xr[(pt.first + pt.count - 1u) * HID4 + id.x]; }
+}

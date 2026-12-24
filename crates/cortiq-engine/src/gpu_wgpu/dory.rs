@@ -815,12 +815,12 @@ fn pipes(c: &Ctx) -> Option<&'static Pipes> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Codec {
+pub(crate) enum Codec {
     Q4,
     Q8,
 }
 
-pub(super) struct Mat {
+pub(crate) struct Mat {
     pub buf: wgpu::Buffer,
     codec: Codec,
     pub rows: usize,
@@ -861,19 +861,13 @@ struct Slot {
 }
 
 #[derive(Clone)]
-pub(super) struct Step {
+pub(crate) struct Step {
     pub pipe: wgpu::ComputePipeline,
     pub bg: wgpu::BindGroup,
     pub x: u32,
     pub y: u32,
     /// Its stage in `CMF_DORY_KEEP`.
     kind: Kind,
-}
-
-impl Step {
-    pub(super) fn new(pipe: wgpu::ComputePipeline, bg: wgpu::BindGroup, x: u32, y: u32) -> Self {
-        Self { pipe, bg, x, y, kind: Kind::Mix }
-    }
 }
 
 /// The stages of a forward, for a keep-one table: `CMF_DORY_KEEP=prep,attend`

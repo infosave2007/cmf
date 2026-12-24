@@ -796,7 +796,7 @@ impl Drop for Pipeline {
 /// Guessed rows an answer's step of Dory 2.0 takes along at most; `CMF_DORY_DRAFTS=0` turns them off.
 fn dory2_draft_rows() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("CMF_DORY_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).min(3))
+    *N.get_or_init(|| std::env::var("CMF_DORY_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).min(7))
 }
 
 /// Model weights. Matrices are `QTensor` (owned f32 for small models
@@ -15734,7 +15734,8 @@ impl Pipeline {
                 st.fed.push(ids[0]);
                 return lg;
             }
-            let n = dory2_draft_rows().min((4 / (crate::gpu::dory2_others(id) + 1)).saturating_sub(1));
+            let budget = std::env::var("CMF_DORY_PASS_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize); // TODO dev
+            let n = dory2_draft_rows().min((budget / (crate::gpu::dory2_others(id) + 1)).saturating_sub(1));
             if n > 0 && crate::gpu::dory2_drafts(id) {
                 st.fed.push(ids[0]);
                 guess = st.drafts.guess(&st.fed, n);

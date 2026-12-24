@@ -755,7 +755,7 @@ fn run(c: &Ctx, com: &Com, m: &Dory2, parts: &mut [Part], loops: usize, want: Wa
     // smaller key blocks than the arm's, more of them (at most 128)
     let rb = (attn_rb(keys.max(1)) / 2).max(32).max(keys.div_ceil(128));
     let nblk = keys.div_ceil(rb) as u32;
-    let (work, parts_r) = (&*work, &*parts);
+    let (aw, parts_r) = (&*work, &*parts);
     let run_stack = || -> Res<()> {
         let (fx, hfx) = (&com.fx, &*com.hfx);
         let nul = 0u64;
@@ -813,18 +813,18 @@ fn run(c: &Ctx, com: &Com, m: &Dory2, parts: &mut [Part], loops: usize, want: Wa
                         }
                     }
                     unsafe {
-                        c.launch(fx.rqk, ((nh + nk) as u32, k as u32), hd as u32, 0, kargs!(com.yq.ptr, com.yk.ptr, com.yv.ptr, work.qg.ptr, rows, nh_i, nk_i))?;
+                        c.launch(fx.rqk, ((nh + nk) as u32, k as u32), hd as u32, 0, kargs!(com.yq.ptr, com.yk.ptr, com.yv.ptr, aw.qg.ptr, rows, nh_i, nk_i))?;
                         if nblk > 0 {
                             let (rb_i, nbcap_i, scale) = (rb as i32, super::dory_kv::NBCAP as i32, cf.attn_scale);
-                            c.launch_3d(fx.attn, (k as u32, nblk, nk as u32), 256, 0, kargs!(work.qg.ptr, rows, work.pp.ptr, work.ee.ptr, work.mx.ptr, nk_i, scale, rb_i, nbcap_i))?;
-                            c.launch(fx.finish, (nh as u32, k as u32), 256, 0, kargs!(work.pp.ptr, work.ee.ptr, work.mx.ptr, rows, com.zp[0].ptr, com.zp[1].ptr, rb_i, nh_i, nbcap_i))?;
+                            c.launch_3d(fx.attn, (k as u32, nblk, nk as u32), 256, 0, kargs!(aw.qg.ptr, rows, aw.pp.ptr, aw.ee.ptr, aw.mx.ptr, nk_i, scale, rb_i, nbcap_i))?;
+                            c.launch(fx.finish, (nh as u32, k as u32), 256, 0, kargs!(aw.pp.ptr, aw.ee.ptr, aw.mx.ptr, rows, com.zp[0].ptr, com.zp[1].ptr, rb_i, nh_i, nbcap_i))?;
                         }
                     }
                     for ((p, call), r) in parts_r.iter().zip(&calls).zip(&recs) {
                         if let Some(call) = call {
                             let f = r.first as u64;
                             let to = Planes { p0: qpl.p0 + f * qs as u64 * 2, p1: qpl.p1 + f * qs as u64 * 2, p2: qpl.p2 + f * qs as u64 * 2, stride: qs };
-                            p.seq.kv.rows_attend(c, work, cf, call, &a.at, sl, work.qg.ptr + f * qs as u64 * 4, nul, &to)?;
+                            p.seq.kv.rows_attend(c, aw, cf, call, &a.at, sl, aw.qg.ptr + f * qs as u64 * 4, nul, &to)?;
                         }
                     }
                     unsafe { a.o.run(c, hfx, &qpl, qs, k)? };
@@ -875,11 +875,11 @@ fn run(c: &Ctx, com: &Com, m: &Dory2, parts: &mut [Part], loops: usize, want: Wa
     }
     if replay && graphs_on() && !kt {
         // what a recorded call depends on beside its records: the blocks of keys, and the sealed slots' own buffers
-        let mut sg = vec![nblk as u64, rb as u64, work.s.ptr];
+        let mut sg = vec![nblk as u64, rb as u64, aw.s.ptr];
         for ((p, call), r) in parts.iter().zip(&calls).zip(&recs) {
             if let Some(call) = call {
                 sg.push(r.first as u64);
-                sg.extend(p.seq.kv.sig(work, call));
+                sg.extend(p.seq.kv.sig(aw, call));
             }
         }
         let key = (loops, want as u8, k, np);
@@ -907,7 +907,6 @@ fn run(c: &Ctx, com: &Com, m: &Dory2, parts: &mut [Part], loops: usize, want: Wa
         unsafe { cu::memcpy_dtoh_async(&mut logits[from..], com.logits.ptr, c.stream).map_err(derr)? };
     }
     c.sync()?;
-    let work = &mut *com.work.borrow_mut();
     for (i, (p, call)) in parts.iter_mut().zip(&calls).enumerate() {
         if p.snap {
             p.seq.ahead = p.ids.len();
@@ -1125,7 +1124,8 @@ pub(crate) fn drop_talk(id: u64) {
     let (Some(t), Some(c)) = (TALKS.remove(id), super::super::ctx()) else { return };
     if c.current().is_ok() {
         let _ = c.sync();
-        t.seq.lock().unwrap().release(c);
+        // called while a panic unwinds too: a poisoned lock is no reason to abort
+        t.seq.lock().unwrap_or_else(|e| e.into_inner()).release(c);
     }
 }
 

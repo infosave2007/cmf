@@ -54,7 +54,8 @@ impl<S> Queue<S> {
             return Duration::ZERO;
         }
         let patience = (self.pass / 4).clamp(Duration::from_micros(300), Duration::from_millis(6));
-        patience.saturating_sub(first.elapsed())
+        // who came during the last pass waits for those that were in it: else the two go on in turns
+        patience.saturating_sub(first.max(self.ended).elapsed())
     }
 
     /// The steps of the next pass: up to `most` rows, one loop count.

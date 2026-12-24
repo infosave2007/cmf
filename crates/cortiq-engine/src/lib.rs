@@ -14,6 +14,8 @@ pub mod dit;
 pub mod dsv4;
 pub mod dory;
 pub mod dory2;
+#[cfg_attr(not(any(feature = "gpu", target_os = "macos")), allow(dead_code))]
+mod dory2_dev;
 pub mod dsv41;
 pub mod dsv41_encoding;
 pub mod dsv41_vision;

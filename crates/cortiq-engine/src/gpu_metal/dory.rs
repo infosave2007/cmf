@@ -86,7 +86,7 @@ fn pipes(c: &Ctx) -> Option<&'static Pipes> {
 }
 
 #[derive(Clone)]
-enum Mat {
+pub(crate) enum Mat {
     Q4 { abs: usize, rows: usize, cols: usize },
     Q8 { abs: usize, rows: usize, cols: usize, rs: Buffer, col: Buffer },
 }
@@ -195,7 +195,7 @@ struct Archive {
 
 static DEVICES: Mutex<Option<HashMap<u64, Device>>> = Mutex::new(None);
 
-fn shared(c: &Ctx, bytes: usize) -> Buffer {
+pub(super) fn shared(c: &Ctx, bytes: usize) -> Buffer {
     c._device.new_buffer(bytes.max(16) as u64, MTLResourceOptions::StorageModeShared)
 }
 
@@ -203,7 +203,7 @@ fn up(c: &Ctx, v: &[f32]) -> Buffer {
     c._device.new_buffer_with_data(v.as_ptr() as *const std::ffi::c_void, (v.len().max(1) * 4) as u64, MTLResourceOptions::StorageModeShared)
 }
 
-fn mat(c: &Ctx, model: &Arc<cortiq_core::CmfModel>, t: &crate::qtensor::QTensor) -> Option<Mat> {
+pub(super) fn mat(c: &Ctx, model: &Arc<cortiq_core::CmfModel>, t: &crate::qtensor::QTensor) -> Option<Mat> {
     let (rows, cols) = (t.rows(), t.cols());
     if let Some((_, idx)) = t.q4tp_mapped() {
         let abs = model.entry_abs_offset(&model.tensors[idx])?;
@@ -331,7 +331,7 @@ struct P {
     pad1: u32,
 }
 
-fn enc_mv(c: &Ctx, enc: &metal::ComputeCommandEncoderRef, fbuf: &WeightArena, m: &Mat, xs: &Buffer, y: &Buffer) {
+pub(super) fn enc_mv(c: &Ctx, enc: &metal::ComputeCommandEncoderRef, fbuf: &WeightArena, m: &Mat, xs: &Buffer, y: &Buffer) {
     match m {
         Mat::Q4 { abs, rows, cols } => {
             note_weight_bytes(&ProjKind::Q4tp, *rows, cols / 32);
@@ -361,7 +361,7 @@ fn enc_mv(c: &Ctx, enc: &metal::ComputeCommandEncoderRef, fbuf: &WeightArena, m:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enc_mm(c: &Ctx, enc: &metal::ComputeCommandEncoderRef, fbuf: &WeightArena, m: &Mat, xs: &Buffer, y: &Buffer, xsc: &Buffer, k: usize) -> bool {
+pub(super) fn enc_mm(c: &Ctx, enc: &metal::ComputeCommandEncoderRef, fbuf: &WeightArena, m: &Mat, xs: &Buffer, y: &Buffer, xsc: &Buffer, k: usize) -> bool {
     match m {
         Mat::Q4 { abs, rows, cols } => {
             super::encode_q4tp_mm_n8(c, enc, fbuf, *abs, xs, y, xsc, *rows, *cols, k);
@@ -382,6 +382,11 @@ fn keep(stage: &str) -> bool {
     K.get_or_init(|| std::env::var("CMF_DORY_KEEP").ok().map(|v| v.split(',').map(str::to_string).collect()))
         .as_ref()
         .is_none_or(|l| l.iter().any(|x| x == stage))
+}
+
+/// Rows a GEMM over a file's matrices takes at once.
+pub(super) fn chunk_rows(t: &crate::qtensor::QTensor) -> usize {
+    if t.q4tp_mapped().is_some() { CHUNK_Q4 } else { CHUNK }
 }
 
 /// Pieces of a value sum over `n` keys.

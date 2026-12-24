@@ -3489,9 +3489,13 @@ pub fn dory2_forward(id: u64, m: &crate::dory2::Dory2, ids: &[u32], pos: usize, 
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::dory2_forward(id, m, ids, pos, loops, want, mark, drafts, logits);
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::dory2::board().is_some_and(|b| crate::dory2_dev::forward(b, id, m, ids, pos, loops, want, mark, drafts, logits));
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::dory2::forward(id, m, ids, pos, loops, want, mark, drafts, logits);
+        return crate::gpu_wgpu::dory2::board().is_some_and(|b| crate::dory2_dev::forward(b, id, m, ids, pos, loops, want, mark, drafts, logits));
     }
     let _ = (id, m, ids, pos, loops, want, mark, drafts, logits);
     false
@@ -3504,9 +3508,13 @@ pub fn dory2_reset(id: u64) {
         crate::gpu_cuda::dory2_reset(id);
         return;
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        crate::dory2_dev::reset::<crate::gpu_metal::dory2::Metal>(id);
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        crate::gpu_wgpu::dory2::reset(id);
+        crate::dory2_dev::reset::<crate::gpu_wgpu::dory2::Wgpu>(id);
     }
     let _ = id;
 }
@@ -3517,9 +3525,13 @@ pub fn dory2_mark(id: u64) -> Option<usize> {
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::dory2_mark(id);
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::dory2_dev::mark::<crate::gpu_metal::dory2::Metal>(id);
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::dory2::mark(id);
+        return crate::dory2_dev::mark::<crate::gpu_wgpu::dory2::Wgpu>(id);
     }
     let _ = id;
     None
@@ -3531,9 +3543,13 @@ pub fn dory2_rewind(id: u64, m: &crate::dory2::Dory2, n: usize) -> bool {
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::dory2_rewind(id, m, n);
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::gpu_metal::dory2::board().is_some_and(|b| crate::dory2_dev::rewind(b, id, m, n));
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::dory2::rewind(id, m, n);
+        return crate::gpu_wgpu::dory2::board().is_some_and(|b| crate::dory2_dev::rewind(b, id, m, n));
     }
     let _ = (id, m, n);
     false
@@ -3545,9 +3561,13 @@ pub fn dory2_drop(id: u64) {
     if backend() == Backend::Cuda {
         crate::gpu_cuda::dory2_drop(id);
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        crate::dory2_dev::drop_talk::<crate::gpu_metal::dory2::Metal>(id);
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        crate::gpu_wgpu::dory2::drop_talk(id);
+        crate::dory2_dev::drop_talk::<crate::gpu_wgpu::dory2::Wgpu>(id);
     }
     let _ = id;
 }
@@ -3558,9 +3578,13 @@ pub fn dory2_others(id: u64) -> usize {
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::dory2_others(id);
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::dory2_dev::others::<crate::gpu_metal::dory2::Metal>(id);
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::dory2::others(id);
+        return crate::dory2_dev::others::<crate::gpu_wgpu::dory2::Wgpu>(id);
     }
     let _ = id;
     0
@@ -3572,9 +3596,13 @@ pub fn dory2_drafts(id: u64) -> bool {
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::dory2_drafts(id);
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::dory2_dev::on_card::<crate::gpu_metal::dory2::Metal>(id);
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::dory2::on_card(id);
+        return crate::dory2_dev::on_card::<crate::gpu_wgpu::dory2::Wgpu>(id);
     }
     let _ = id;
     false
@@ -3586,9 +3614,13 @@ pub fn dory2_kv_bytes(id: u64) -> Option<(u64, u64)> {
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::dory2_kv_bytes(id);
     }
+    #[cfg(target_os = "macos")]
+    if backend() == Backend::Metal {
+        return crate::dory2_dev::kv_bytes::<crate::gpu_metal::dory2::Metal>(id);
+    }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::dory2::kv_bytes(id);
+        return crate::dory2_dev::kv_bytes::<crate::gpu_wgpu::dory2::Wgpu>(id);
     }
     let _ = id;
     None
