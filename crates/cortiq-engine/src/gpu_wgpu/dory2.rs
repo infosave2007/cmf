@@ -4,17 +4,30 @@
 use super::dory::{Mat, STORE, buf, mm_one, mv_steps, upload};
 use super::*;
 use crate::dory2::Dory2;
-use crate::dory2_dev::{Board, Dev, PASS, Res, Seq, expand, split};
+use crate::dory2_dev::{Board, Dev, Fuse, JOINT, PASS, Res, Seq, expand, split};
 use crate::passes::Talks;
 use std::collections::HashMap;
 
 const SRC: &str = include_str!("dory2.wgsl");
+/// The sum over a row's group: eight subgroups, or two of any width.
+const WIDE: &str = "const NL: u32 = 256u;
+var<workgroup> r_w: array<f32, 8>;
+fn rsumw(lid: u32, v: f32) -> f32 {
+    let s = subgroupAdd(v);
+    if (lid % 32u == 0u) { r_w[lid / 32u] = s; }
+    workgroupBarrier();
+    return r_w[0] + r_w[1] + r_w[2] + r_w[3] + r_w[4] + r_w[5] + r_w[6] + r_w[7];
+}
+";
+const NARROW: &str = "const NL: u32 = 64u;
+fn rsumw(lid: u32, v: f32) -> f32 { return rsum1(lid, v); }
+";
 const FEW: &str = include_str!("dory2_few.wgsl");
 const FLASH: &str = include_str!("dory2_flash.wgsl");
 /// Rows of x a dispatch of [`FEW`] takes.
-const FEW_ROWS: std::ops::RangeInclusive<usize> = 2..=8;
-const KERNELS: [&str; 20] = [
-    "d2_norm", "d2_norm0", "d2_mulg", "d2_add", "d2_enter0", "d2_enter", "d2_leave", "d2_relu2", "d2_ab", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin", "d2_last", "d2_half", "d2_qhalf",
+const FEW_ROWS: std::ops::RangeInclusive<usize> = 1..=8;
+const KERNELS: [&str; 21] = [
+    "d2_norm", "d2_norm0", "d2_mulg", "d2_add", "d2_enter0", "d2_enter", "d2_leave", "d2_relu2", "d2_ab", "d2_abact", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin", "d2_last", "d2_half", "d2_qhalf",
 ];
 
 #[derive(Clone, Copy)]
@@ -25,16 +38,32 @@ pub(crate) struct Pipe {
     l: wgpu::BindGroupLayout,
 }
 
-/// A matrix; a q8_2f one with its row scales and its column field as f32.
+/// A matrix; a q8_2f one with its row scales and its column field as f32, one of f16 numbers with what they stand under.
 pub(crate) struct Weight {
     m: Mat,
     scales: Option<[wgpu::Buffer; 2]>,
+    f16: Option<f32>,
+}
+
+impl Weight {
+    fn codes(&self) -> Codes {
+        match (&self.scales, self.f16) {
+            (Some(_), _) => Codes::Q8,
+            (_, Some(_)) => Codes::F16,
+            _ => Codes::Q4,
+        }
+    }
 }
 
 pub(crate) struct Kernels {
     stages: HashMap<&'static str, Pipe>,
-    /// `d2_few8` and `d2_few4` for [`FEW_ROWS`]; none on a card without 32-lane subgroups.
-    few: Vec<[Pipe; 2]>,
+    /// The kernels of [`FEW`] asked for so far.
+    few: std::sync::Mutex<HashMap<FewKey, Pipe>>,
+    /// The stages for several conversations at once, and small buffers in the places of those that are not there.
+    joint: std::sync::Mutex<HashMap<&'static str, Pipe>>,
+    absent: Vec<[wgpu::Buffer; 2]>,
+    /// `dory2.wgsl` with the model's sizes.
+    text: String,
     half: Half,
     /// A prompt's attention on the matrix units, and its queries on f16.
     flash: Option<(Pipe, wgpu::Buffer)>,
@@ -52,14 +81,26 @@ struct Half {
 /// Workgroups the maximum of |x| is taken in.
 const PARTIAL: usize = 512;
 
-/// The tiles of a prompt's products: 128 rows of x by 128 of W, W's codes unpacked in the kernel.
-fn tiles(q8: bool) -> zimage::MmCfg {
-    zimage::MmCfg { dscale: true, q4: !q8, q8, ..zimage::MmCfg::new(128, 128, 32, 2, 2, zimage::Epi::F32) }
+/// The tiles of the products of a prompt's `k` rows: up to 128 rows of x by 128 of W, W's codes unpacked in the kernel.
+fn tiles(w: Codes, k: usize) -> zimage::MmCfg {
+    let (bm, wm, wn) = match k {
+        0..=32 => (32, 1, 4),
+        33..=64 => (64, 2, 2),
+        _ => (128, 2, 2),
+    };
+    zimage::MmCfg { dscale: true, q4: w == Codes::Q4, q8: w == Codes::Q8, ..zimage::MmCfg::new(bm, 128, 32, wm, wn, zimage::Epi::F32) }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Codes {
+    Q4,
+    Q8,
+    F16,
+}
+const CODES: [Codes; 3] = [Codes::Q4, Codes::Q8, Codes::F16];
 
 /// Whether prompts run on the matrix units.
 fn coop(c: &Ctx) -> bool {
-    c.act_amax_part.is_some() && c.act_amax_fold.is_some() && c.q4tp_mm_coop_s.is_some() && batch_coop_on(c) && [true, false].into_iter().all(|q8| zimage::mm_pipe(c, tiles(q8)).is_some())
+    c.act_amax_part.is_some() && c.act_amax_fold.is_some() && c.q4tp_mm_coop_s.is_some() && batch_coop_on(c) && CODES.into_iter().all(|w| zimage::mm_pipe(c, tiles(w, 128)).is_some())
 }
 
 /// `W x` for `k` rows of every matrix on the matrix units: x goes to f16 under a scale from the card (and under W's
@@ -74,18 +115,19 @@ fn mul_coop(c: &Ctx, ks: &Kernels, k: usize, x: &wgpu::Buffer, mats: &[(&Weight,
         step(fold, &[(0, parts), (1, scale), (2, &uniform_u32x4(c, [PARTIAL as u32, 0, 0, 0]))], 1, 1),
     ];
     for (i, (w, y)) in mats.iter().enumerate() {
-        let (m, g) = (&w.m, tiles(w.scales.is_some()));
+        let (m, g) = (&w.m, tiles(w.codes(), k));
         let (bm, bn) = (g.bm as usize, g.bn as usize);
         let rows = k.next_multiple_of(bm);
         if m.cols != cols || cols % g.bk as usize != 0 || m.rows % bn != 0 || y.size() < (rows * m.rows * 4) as u64 || panel.size() < (rows * cols * 2) as u64 {
             return None;
         }
-        if i == 0 || w.scales.is_some() {
+        // the panel stands under the column field of the matrix before
+        if i == 0 || w.scales.is_some() || mats[i - 1].0.scales.is_some() {
             let u = uniform_u32x4(c, [(cols / 8) as u32, k as u32, 0, 0]);
             let field = w.scales.as_ref().map_or(ones, |s| &s[1]);
             out.push(step(&ks.stages["d2_half"].p, &[(46, &u), (47, x), (48, field), (49, scale), (50, panel)], (cols / 8).div_ceil(64), rows));
         }
-        let u = zimage::mm_uniform(c, &zimage::MmArgs { m: k as u32, n: m.rows as u32, k: cols as u32, ldo: m.rows as u32, ocol: 0, arow: 0, oscale: 1.0, conv: [0; 3] });
+        let u = zimage::mm_uniform(c, &zimage::MmArgs { m: k as u32, n: m.rows as u32, k: cols as u32, ldo: m.rows as u32, ocol: 0, arow: 0, oscale: w.f16.unwrap_or(1.0), conv: [0; 3] });
         let mut pairs = vec![(0, &m.buf), (1, panel), (2, *y), (3, &u), (4, scale)];
         pairs.extend(w.scales.as_ref().map(|s| (5, &s[0])));
         let p = zimage::mm_pipe(c, g)?;
@@ -107,13 +149,166 @@ fn unroll(src: &str, turns: impl Fn(char) -> (&'static str, usize)) -> String {
     src.lines().map(line).collect()
 }
 
-/// The text of [`FEW`] for `k` rows.
-fn few_source(k: usize) -> String {
-    unroll(FEW, |c| match c {
+/// A kernel of [`FEW`]: rows of x, matrices, their codec, what becomes of the products.
+type FewKey = (usize, usize, bool, usize, usize, Fuse<()>);
+
+/// The text of [`FEW`] for a kernel.
+fn few_source((k, mats, _, un, rows, fuse): FewKey) -> String {
+    let (gain, put) = match fuse {
+        Fuse::No => ("", "= v"),
+        Fuse::Onto(()) => (" * fga[$1]", "+= v"),
+        Fuse::Relu2 => ("", "= max(v, 0.0) * max(v, 0.0)"),
+    };
+    // GAIN(i): the index goes into the gain's text
+    let mut text = String::new();
+    let mut rest = FEW;
+    while let Some((before, after)) = rest.split_once("]GAIN(") {
+        let (at, after) = after.split_once(");").or(after.split_once(')')).unwrap_or((after, ""));
+        text += &format!("{before}]{};", gain.replace("$1", at));
+        rest = after;
+    }
+    text += rest;
+    let (head, body) = text.split_once("//@each\n").unwrap_or((&text, ""));
+    let (each, tail) = body.split_once("//@end\n").unwrap_or((body, ""));
+    let per: String = (0..mats).map(|m| each.replace("{M}", &m.to_string())).collect();
+    unroll(&(head.to_string() + &per + tail).replace(" PUT;", &format!(" {put};")).replace("{UN}", &un.to_string()).replace("{RN}", &rows.to_string()).replace("{LN}", &(512 / rows).to_string()), |c| match c {
         'k' => ("{K}", k),
-        'r' => ("{R}", 4),
-        _ => ("{R}", 2),
+        'm' => ("{M}", mats),
+        'u' => ("{U}", un),
+        _ => ("{R}", rows),
     })
+}
+
+/// `W x` for up to [`PASS`] rows by the kernels of [`FEW`], four matrices of a codec a dispatch. None: they cannot.
+#[allow(clippy::type_complexity)]
+fn few(c: &Ctx, ks: &Kernels, k: usize, x: &wgpu::Buffer, mats: &[(&Weight, &wgpu::Buffer)], fuse: Fuse<&wgpu::Buffer>) -> Option<Vec<((wgpu::ComputePipeline, wgpu::BindGroup), u32, u32)>> {
+    let q8 = mats[0].0.codes() == Codes::Q8;
+    let cols = mats[0].0.m.cols;
+    if !sg32(c) || mats.iter().any(|(w, _)| w.m.rows % 16 != 0 || w.m.cols != cols || w.f16.is_some() || (w.codes() == Codes::Q8) != q8) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for group in mats.chunks(4) {
+        let mut ends = [0u32; 4];
+        let mut end = 0;
+        for (e, (w, _)) in ends.iter_mut().zip(group) {
+            end += (w.m.rows / 16) as u32;
+            *e = end;
+        }
+        if end > MAX_WG {
+            return None;
+        }
+        for (from, n) in split(k, *FEW_ROWS.end()) {
+            let u = uniform_u32x8(c, [cols as u32, from as u32, 0, 0, ends[0], ends[1], ends[2], ends[3]]);
+            let mut pairs = vec![(0, &u), (1, x)];
+            if let Fuse::Onto(gain) = fuse {
+                pairs.push((2, gain));
+            }
+            for (i, (w, y)) in group.iter().enumerate() {
+                let at = 10 * i as u32;
+                pairs.extend([(at + 4, &w.m.buf), (at + 5, *y)]);
+                if let Some([rs, cs]) = &w.scales {
+                    pairs.extend([(at + 6, cs), (at + 7, rs)]);
+                }
+            }
+            // one row leaves the registers for four steps read at once
+            let un = if n == 1 && cols % 1024 == 0 { 4 } else { 1 };
+            // many rows of x are read again for every few rows of W
+            let rows = match (q8, n > 3) {
+                (true, true) => 8,
+                (true, false) => 4,
+                (false, true) if end > 16 => 4,
+                _ => 2,
+            };
+            let key = (n, group.len(), q8, un, rows, fuse.kind());
+            let mut made = ks.few.lock().unwrap();
+            let p = match made.entry(key) {
+                std::collections::hash_map::Entry::Occupied(p) => p.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let p = pipe(c, &module(c, few_source(key)), if q8 { "d2_few8" } else { "d2_few4" });
+                    if let Some(e) = pollster::block_on(scope.pop()) {
+                        tracing::warn!("dory2: the products of {key:?} are rejected: {e}");
+                        return None;
+                    }
+                    v.insert(p)
+                }
+            };
+            out.push(((p.p.clone(), bind_pairs(c, &p.l, &pairs)), end, 1));
+        }
+    }
+    Some(out)
+}
+
+/// What a binding of a conversation's own is moved by, a conversation.
+const OWN: u32 = 64;
+
+/// The stage `name` of `text` for `n` conversations with a row each: its body once for each with that one's buffers, the
+/// conversation given by the group's z.
+fn joint_source(text: &str, name: &str, n: usize) -> Option<String> {
+    let at = text.find(&format!("fn {name}("))?;
+    let head = text[..at].rfind("@compute")?;
+    let len = text[at..].find("\n}\n")? + 3;
+    let (sign, body) = text[at..at + len].split_once(") {\n")?;
+    // `@builtin(x) name: type` of the entry point, `name: type` of the bodies, and their arguments: no z
+    let args: Vec<&str> = sign.split_once('(')?.1.split(", ").collect();
+    let plain: Vec<&str> = args.iter().map(|a| a.split_once(") ").map_or(*a, |x| x.1)).collect();
+    let pass: Vec<String> = plain.iter().map(|a| a.split(':').next().unwrap_or("")).zip(&plain).map(|(v, a)| if a.contains("vec3") { format!("vec3<u32>({v}.xy, 0u)") } else { v.to_string() }).collect();
+    let z = plain.iter().find(|a| a.contains("vec3"))?.split(':').next()?;
+    let own = ["pt", "rec", "kk", "vv", "ak", "av"];
+    let word = |s: &str, from: &str, to: &str| -> String {
+        let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(i) = rest.find(from) {
+            let whole = !part(rest[..i].chars().last()) && !part(rest[i + from.len()..].chars().next());
+            out += &rest[..i];
+            out += if whole { to } else { from };
+            rest = &rest[i + from.len()..];
+        }
+        out + rest
+    };
+    let mut out = text.to_string();
+    let mut calls = String::new();
+    for t in 0..n {
+        let mut b = word(body, "ROW0", &format!("{t}u"));
+        for o in own {
+            if word(body, o, "") == body {
+                continue;
+            }
+            let decl = text.lines().find(|l| l.starts_with("@group") && l.contains(&format!("> {o}: ")))?;
+            let (num, rest) = decl.split_once("@binding(")?.1.split_once(')')?;
+            out += &format!("@group(0) @binding({}) {}\n", num.parse::<u32>().ok()? + OWN * (t as u32 + 1), rest.replacen(&format!(" {o}:"), &format!(" {o}_{t}:"), 1).trim_start());
+            b = word(&b, o, &format!("{o}_{t}"));
+        }
+        out += &format!("fn {name}_{t}({}) {{\n{b}", plain.join(", "));
+        calls += &format!("    if ({z}.z == {t}u) {{ {name}_{t}({}); }}\n", pass.join(", "));
+    }
+    Some(out + &text[head..at] + &format!("fn joint({}) {{\n{calls}}}\n", args.join(", ")))
+}
+
+/// `dory2.wgsl` with a model's sizes.
+fn stage_text(m: &Dory2, sg: bool) -> String {
+    let sizes = expand(SRC, m, |k, v| format!("const {k}: u32 = {v}u;\n"), |k, v| format!("const {k}: f32 = {v:e};\n"));
+    super::dory::reductions(sg) + if sg { WIDE } else { NARROW } + &sizes
+}
+
+fn module(c: &Ctx, source: String) -> wgpu::ShaderModule {
+    let desc = wgpu::ShaderModuleDescriptor { label: Some("dory2"), source: wgpu::ShaderSource::Wgsl(source.into()) };
+    c.device.create_shader_module(desc)
+}
+
+fn pipe(c: &Ctx, module: &wgpu::ShaderModule, k: &str) -> Pipe {
+    let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(k),
+        layout: None,
+        module,
+        entry_point: Some(k),
+        compilation_options: pco(),
+        cache: c.pipeline_cache.as_ref(),
+    });
+    let l = p.get_bind_group_layout(0);
+    Pipe { p, l }
 }
 
 /// The text of [`FLASH`] for `nh` query heads and `nk` key heads.
@@ -164,22 +359,8 @@ impl Board for Wgpu {
         let c = self.0;
         let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let sg = sg32(c);
-        let source = super::dory::reductions(sg) + &expand(SRC, m, |k, v| format!("const {k}: u32 = {v}u;\n"), |k, v| format!("const {k}: f32 = {v:e};\n"));
-        let pipe = |module: &wgpu::ShaderModule, k: &str| {
-            let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(k),
-                layout: None,
-                module,
-                entry_point: Some(k),
-                compilation_options: pco(),
-                cache: c.pipeline_cache.as_ref(),
-            });
-            let l = p.get_bind_group_layout(0);
-            Pipe { p, l }
-        };
-        let module = |source: String| c.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("dory2"), source: wgpu::ShaderSource::Wgsl(source.into()) });
-        let main = module(source);
-        let few = FEW_ROWS.filter(|_| sg).map(|k| module(few_source(k))).map(|m| [pipe(&m, "d2_few8"), pipe(&m, "d2_few4")]).collect();
+        let source = stage_text(m, sg);
+        let main = module(c, source.clone());
         let widest = m.cfg.ffn.max(m.cfg.hidden);
         let half = Half {
             parts: self.buf(PARTIAL * 4),
@@ -189,8 +370,8 @@ impl Board for Wgpu {
         };
         self.write(&half.ones, bytemuck::cast_slice(&vec![1f32; widest]));
         let flash = (coop(c) && m.cfg.hd == 128 && c.device.limits().max_compute_workgroup_storage_size >= 20480)
-            .then(|| (pipe(&module(flash_source(m.cfg.nh, m.cfg.nk, m.cfg.attn_scale)), "d2_flash"), self.buf(self.chunk(m) * m.cfg.nh * 128 * 2)));
-        let out = Kernels { half, flash, stages: KERNELS.iter().map(|&k| (k, pipe(&main, k))).collect(), few };
+            .then(|| (pipe(c, &module(c, flash_source(m.cfg.nh, m.cfg.nk, m.cfg.attn_scale)), "d2_flash"), self.buf(self.chunk(m) * m.cfg.nh * 128 * 2)));
+        let out = Kernels { half, flash, stages: KERNELS.iter().map(|&k| (k, pipe(c, &main, k))).collect(), few: Default::default(), joint: Default::default(), absent: (0..2 * JOINT).map(|_| [self.buf(32), self.buf(16)]).collect(), text: source };
         match pollster::block_on(scope.pop()) {
             Some(e) => Err(format!("kernels rejected: {e}")),
             None => Ok(out),
@@ -226,7 +407,20 @@ impl Board for Wgpu {
                 b
             })
         });
-        Some(Weight { m, scales })
+        Some(Weight { m, scales, f16: None })
+    }
+
+    fn dense(self, v: &[f32], cols: usize) -> Option<Weight> {
+        let rows = v.len() / cols;
+        if !coop(self.0) || rows % 128 != 0 || cols % 32 != 0 {
+            return None;
+        }
+        // under a power of two that puts the largest at 1 .. 2
+        let by = v.iter().fold(0f32, |m, x| m.max(x.abs())).log2().floor().exp2();
+        let half: Vec<u16> = v.iter().map(|x| cortiq_core::quant::f32_to_f16(x / by)).collect();
+        let b = self.buf(half.len() * 2);
+        self.write(&b, bytemuck::cast_slice(&half));
+        Some(Weight { m: Mat::plain(b, rows, cols), scales: None, f16: Some(by) })
     }
 
     fn few_rows(self) -> bool {
@@ -238,9 +432,43 @@ impl Board for Wgpu {
         (p.p.clone(), bind_pairs(self.0, &p.l, pairs))
     }
 
+    fn joint(self, ks: &Kernels, name: &'static str, shared: &[(u32, &wgpu::Buffer)], own: &[Vec<(u32, &wgpu::Buffer)>]) -> Option<Self::Disp> {
+        let c = self.0;
+        // K and V of every one, and what they share
+        if c.device.limits().max_storage_buffers_per_shader_stage < 2 * JOINT as u32 + 5 || c.device.limits().max_uniform_buffers_per_shader_stage < JOINT as u32 {
+            return None;
+        }
+        let mut made = ks.joint.lock().unwrap();
+        if !made.contains_key(name) {
+            let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let p = pipe(c, &module(c, joint_source(&ks.text, name, JOINT)?), "joint");
+            if let Some(e) = pollster::block_on(scope.pop()) {
+                tracing::warn!("dory2: {name} for {} conversations is rejected: {e}", JOINT);
+                return None;
+            }
+            made.insert(name, p);
+        }
+        let p = &made[name];
+        let mut pairs = shared.to_vec();
+        for t in 0..JOINT {
+            for (i, &(at, b)) in own.get(t).unwrap_or(&own[0]).iter().enumerate() {
+                // the place record is a uniform, the others are storage
+                let [place, some] = &ks.absent[2 * t + i.saturating_sub(1)];
+                let b = if t < own.len() { b } else if at == 0 { place } else { some };
+                pairs.push((at + OWN * (t as u32 + 1), b));
+            }
+        }
+        Some((p.p.clone(), bind_pairs(c, &p.l, &pairs)))
+    }
+
     fn mul(self, ks: &Kernels, k: usize, x: &wgpu::Buffer, mats: &[(&Weight, &wgpu::Buffer)]) -> Option<Vec<(Self::Disp, u32, u32)>> {
         let c = self.0;
         let mut out = Vec::new();
+        if k <= PASS
+            && let Some(out) = few(c, ks, k, x, mats, Fuse::No)
+        {
+            return Some(out);
+        }
         if k == 1 {
             for group in mats.chunks(3) {
                 let group: Vec<_> = group.iter().map(|(w, y)| (&w.m, *y)).collect();
@@ -253,28 +481,18 @@ impl Board for Wgpu {
         {
             return Some(out);
         }
+        if mats.iter().any(|(w, _)| w.f16.is_some()) {
+            return None;
+        }
         for (w, y) in mats {
-            let (rows, groups) = (w.m.rows, (w.m.rows / 16) as u32);
-            if ks.few.is_empty() || k > PASS || rows % 16 != 0 || groups > MAX_WG {
-                let s = mm_one(c, &w.m, x, y, k)?;
-                out.push(((s.pipe, s.bg), s.x, s.y));
-                continue;
-            }
-            for (from, n) in split(k, *FEW_ROWS.end()) {
-                let u = uniform_u32x4(c, [rows as u32, w.m.cols as u32, from as u32, 0]);
-                let [q8, q4] = &ks.few[n - FEW_ROWS.start()];
-                let mut pairs = vec![(0, &w.m.buf), (1, x), (2, *y), (3, &u)];
-                let p = match &w.scales {
-                    Some([rs, cs]) => {
-                        pairs.extend([(4, cs), (5, rs)]);
-                        q8
-                    }
-                    None => q4,
-                };
-                out.push(((p.p.clone(), bind_pairs(c, &p.l, &pairs)), groups, 1));
-            }
+            let s = mm_one(c, &w.m, x, y, k)?;
+            out.push(((s.pipe, s.bg), s.x, s.y));
         }
         Some(out)
+    }
+
+    fn fused(self, ks: &Kernels, k: usize, x: &wgpu::Buffer, w: &Weight, y: &wgpu::Buffer, fuse: Fuse<&wgpu::Buffer>) -> Option<Vec<(Self::Disp, u32, u32)>> {
+        if k <= PASS { few(self.0, ks, k, x, &[(w, y)], fuse) } else { None }
     }
 
     fn attend(self, ks: &Kernels, m: &Dory2, k: usize, [u, q, kk, vv, z]: [&wgpu::Buffer; 5]) -> Option<Vec<(Self::Disp, u32, u32)>> {
@@ -348,14 +566,31 @@ impl Board for Wgpu {
 mod tests {
     use super::*;
 
+    fn validates(what: &str, src: &str) {
+        let module = wgpu::naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(src)));
+        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(src)));
+    }
+
+    /// The stages, one by one and for several conversations together.
+    #[test]
+    fn dory2_stages_text_validates() {
+        let m = crate::dory2::tests::tiny(crate::dory::KvMode::LastLoop, 2);
+        for sg in [false, true] {
+            let text = stage_text(&m, sg);
+            validates("stages", &text);
+            for name in ["d2_taps", "d2_scan", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin"] {
+                validates(name, &joint_source(&text, name, JOINT).unwrap());
+            }
+        }
+    }
+
     /// [`FEW`] for every row count and the prompt's products parse and validate without a device.
     #[test]
     fn dory2_products_text_validates() {
-        for (k, src) in FEW_ROWS.map(|k| (k, few_source(k))).chain([false, true].map(|q8| (128, zimage::mm_src(tiles(q8))))).chain([(32, flash_source(24, 8, 0.1))]) {
-            let module = wgpu::naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{k}: {}", e.emit_to_string(&src)));
-            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("{k}: {}", e.emit_to_string(&src)));
+        for (k, src) in FEW_ROWS.flat_map(|k| [(k, 1, Fuse::Relu2), (k, 1, Fuse::Onto(())), (k, 4, Fuse::No)]).map(|(k, m, f)| (k, few_source((k, m, true, if k == 1 { 4 } else { 1 }, 4, f)))).chain(CODES.into_iter().flat_map(|w| [32, 64, 128].map(|k| (k, zimage::mm_src(tiles(w, k)))))).chain([(32, flash_source(24, 8, 0.1))]) {
+            validates(&format!("{k} rows"), &src);
         }
     }
 }

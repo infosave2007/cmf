@@ -21,16 +21,36 @@ pub(crate) type Res<T> = Result<T, String>;
 pub(crate) const PASS: usize = 16;
 /// Rows whose scores stand side by side.
 const SCORED: usize = 16;
+/// Conversations of a dispatch they have together (`Board::joint`).
+pub(crate) const JOINT: usize = 8;
 /// `RNG` of the shaders: rows a state keeps before the taps.
 const RING: usize = 12;
 /// Pieces of a value sum at most, and the keys a piece has at least: a thread waits for its keys one after another.
 const PIECES: usize = 64;
 fn pieces(keys: usize) -> usize {
-    static KP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("CMF_D2_KP").ok().and_then(|v| v.parse().ok()).unwrap_or(64));
-    (keys / *KP).clamp(8, PIECES)
+    (keys / 64).clamp(8, PIECES)
 }
 /// Query heads of a KV head the shaders are written for.
 const REP: usize = 3;
+
+/// What a matvec does with its products beside giving them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Fuse<B> {
+    No,
+    /// x times this field first, the products added to what stands there.
+    Onto(B),
+    /// `max(0, y)²`
+    Relu2,
+}
+impl<B> Fuse<B> {
+    pub(crate) fn kind(&self) -> Fuse<()> {
+        match self {
+            Fuse::No => Fuse::No,
+            Fuse::Onto(_) => Fuse::Onto(()),
+            Fuse::Relu2 => Fuse::Relu2,
+        }
+    }
+}
 
 /// A device that runs lists of dispatches. A dispatch is a kernel of `dory2.wgsl` / `dory2_msl.metal` by its name with
 /// its buffers in the order of the pair list; the first of a pair is its binding in the WGSL.
@@ -53,12 +73,27 @@ pub(crate) trait Board: Copy + Send + Sync + 'static {
     fn size(b: &Self::Buf) -> u64;
     fn write(self, b: &Self::Buf, v: &[u8]);
     fn mat(self, t: &QTensor) -> Option<Self::Mat>;
+    /// A matrix of floats for the products of a prompt's rows (`mul` past [`PASS`] rows), where the device has them.
+    fn dense(self, _v: &[f32], _cols: usize) -> Option<Self::Mat> {
+        None
+    }
     fn disp(self, ks: &Self::Kernels, name: &'static str, pairs: &[(u32, &Self::Buf)]) -> Self::Disp;
+    /// A stage of up to [`JOINT`] conversations with a row each in one dispatch, `z` the conversation: the buffers they
+    /// share, and each one's own.
+    fn joint(self, _ks: &Self::Kernels, _name: &'static str, _shared: &[(u32, &Self::Buf)], _own: &[Vec<(u32, &Self::Buf)>]) -> Option<Self::Disp> {
+        None
+    }
     /// Whether a pass of a few rows costs about what one of a single row does.
     fn few_rows(self) -> bool;
     /// `W x` for `k` rows, for every matrix of the list.
     #[allow(clippy::type_complexity)]
     fn mul(self, ks: &Self::Kernels, k: usize, x: &Self::Buf, mats: &[(&Self::Mat, &Self::Buf)]) -> Option<Vec<(Self::Disp, u32, u32)>>;
+    /// `W x` for `k` rows with the step after it, where the device has that in one kernel: a dispatch of its own costs
+    /// more than such a step's work.
+    #[allow(clippy::type_complexity)]
+    fn fused(self, _ks: &Self::Kernels, _k: usize, _x: &Self::Buf, _w: &Self::Mat, _y: &Self::Buf, _fuse: Fuse<&Self::Buf>) -> Option<Vec<(Self::Disp, u32, u32)>> {
+        None
+    }
     /// The attention of a conversation's rows of a prompt in one go, where the device has a kernel for it: of its place
     /// record, the queries, its K and V, to the output projection's rows.
     #[allow(clippy::type_complexity)]
@@ -162,6 +197,7 @@ struct GdpD<B: Board> {
     z: B::Mat,
     out: B::Mat,
     ab: B::Buf,
+    abm: Option<B::Mat>,
     fac: B::Buf,
     dt: B::Buf,
     conv: B::Buf,
@@ -255,8 +291,9 @@ struct PlanStep<B: Board> {
     d: B::Disp,
     x: u32,
     y: u32,
-    /// Its conversation in the call, and the rows of its share: `from` on, `n` of them.
-    part: usize,
+    z: u32,
+    /// Its conversations in the call, and the rows of its share: `from` on, `n` of them.
+    part: std::ops::Range<usize>,
     from: usize,
     n: usize,
     keys: Keys,
@@ -321,7 +358,7 @@ fn admits(m: &Dory2) -> bool {
         && g.kc == 4
         && g.sk % 4 == 0
         && g.vd() / g.hk % 4 == 0
-        && g.hv * (1 + g.m) % 4 == 0
+        && g.hv * (1 + g.m) % 32 == 0
         // the far field is not here yet
         && m.o1.is_none()
         && plain(&m.head)
@@ -346,7 +383,9 @@ fn build<B: Board>(b: B, m: &Dory2) -> Res<Dev<B>> {
     for l in &m.layers {
         let mix = match &l.mixer {
             Mixer::Gdp(w) => {
-                let ab: Vec<u16> = w.a.iter().chain(&w.b).map(|x| (x.to_bits() >> 16) as u16).collect();
+                let ab: Vec<f32> = w.a.iter().chain(&w.b).copied().collect();
+                let abm = b.dense(&ab, cf.hidden);
+                let ab: Vec<u16> = ab.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
                 let abw = b.buf(ab.len() * 2);
                 b.write(&abw, bytes(&ab));
                 MixD::Gdp(Box::new(GdpD {
@@ -356,6 +395,7 @@ fn build<B: Board>(b: B, m: &Dory2) -> Res<Dev<B>> {
                     z: put(&w.z)?,
                     out: put(&w.out)?,
                     ab: abw,
+                    abm,
                     fac: store(b, &w.fac),
                     dt: store(b, &w.dt),
                     conv: store(b, &w.conv),
@@ -583,8 +623,8 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
     let k: usize = parts.iter().map(|p| p.ids.len()).sum();
     let kx = k as u32;
     let mut out: Vec<PlanStep<B>> = Vec::with_capacity(12 * m.layers.len() * loops);
-    let disp = |name: &'static str, pairs: &[(u32, &B::Buf)], x: u32, y: u32| PlanStep { d: b.disp(&d.ks, name, pairs), x, y, part: 0, from: 0, n: 0, keys: Keys::None };
-    let plain = |(d, x, y): (B::Disp, u32, u32)| PlanStep { d, x, y, part: 0, from: 0, n: 0, keys: Keys::None };
+    let disp = |name: &'static str, pairs: &[(u32, &B::Buf)], x: u32, y: u32| PlanStep { d: b.disp(&d.ks, name, pairs), x, y, z: 1, part: 0..0, from: 0, n: 0, keys: Keys::None };
+    let plain = |(d, x, y): (B::Disp, u32, u32)| PlanStep { d, x, y, z: 1, part: 0..0, from: 0, n: 0, keys: Keys::None };
     // W x for `k` rows
     let mul_k = |out: &mut Vec<PlanStep<B>>, k: usize, x: &B::Buf, mats: &[(&B::Mat, &B::Buf)]| -> Option<()> {
         out.extend(b.mul(&d.ks, k, x, mats)?.into_iter().map(plain));
@@ -592,6 +632,13 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
     };
     let mul = |out: &mut Vec<PlanStep<B>>, x: &B::Buf, mats: &[(&B::Mat, &B::Buf)]| mul_k(out, k, x, mats);
     let by32 = |n: usize| (n as u32).div_ceil(32);
+    // conversations with a row each have their stages together: a dispatch each would wait for the one before it
+    let groups: Vec<_> = if parts.len() > 1 && k == parts.len() { (0..k).step_by(JOINT).map(|i| i..(i + JOINT).min(k)).collect() } else { Vec::new() };
+    let joint = |name: &'static str, g: &std::ops::Range<usize>, shared: &[(u32, &B::Buf)], own: &dyn Fn(&Part<B>) -> Vec<(u32, B::Buf)>, x: u32, y: u32, keys: Keys| -> Option<PlanStep<B>> {
+        let own: Vec<_> = parts[g.clone()].iter().map(own).collect();
+        let own: Vec<Vec<(u32, &B::Buf)>> = own.iter().map(|l| l.iter().map(|(i, b)| (*i, b)).collect()).collect();
+        Some(PlanStep { d: b.joint(&d.ks, name, shared, &own)?, x, y, z: g.len() as u32, part: g.clone(), from: 0, n: 1, keys })
+    };
     let mut pending: Option<&B::Buf> = None;
     let norm = |out: &mut Vec<PlanStep<B>>, pending: &mut Option<&B::Buf>, a: &B::Buf, bt: &B::Buf| {
         out.push(match pending.take() {
@@ -609,9 +656,13 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
                 (Some(cd), Some([down, up])) => {
                     norm(&mut out, &mut pending, &cd.a, &cd.b);
                     mul(&mut out, &s.x, &[(down, &s.ar)])?;
-                    out.push(disp("d2_mulg", &[(7, &s.ar), (8, &cd.ag)], by32(m.rank / 4), kx));
-                    mul(&mut out, &s.ar, &[(up, &s.au)])?;
-                    out.push(disp("d2_add", &[(6, &s.x), (9, &s.au)], by32(cf.hidden / 4), kx));
+                    if let Some(list) = b.fused(&d.ks, k, &s.ar, up, &s.x, Fuse::Onto(&cd.ag)) {
+                        out.extend(list.into_iter().map(plain));
+                    } else {
+                        out.push(disp("d2_mulg", &[(7, &s.ar), (8, &cd.ag)], by32(m.rank / 4), kx));
+                        mul(&mut out, &s.ar, &[(up, &s.au)])?;
+                        out.push(disp("d2_add", &[(6, &s.x), (9, &s.au)], by32(cf.hidden / 4), kx));
+                    }
                     &cd.g
                 }
                 _ => {
@@ -621,13 +672,31 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
             };
             match &l.mix {
                 MixD::Gdp(w) => {
-                    mul(&mut out, &s.x, &[(&w.q, &s.yq), (&w.k, &s.yk), (&w.v, &s.yv), (&w.z, &s.yz)])?;
-                    out.push(disp("d2_ab", &[(18, &s.x), (19, &w.ab), (20, &w.fac), (21, &w.dt), (22, &s.ab)], (g.hv * (1 + g.m)).div_ceil(4) as u32, kx));
-                    for p in parts {
+                    let mut mats = vec![(&w.q, &s.yq), (&w.k, &s.yk), (&w.v, &s.yv), (&w.z, &s.yz)];
+                    let nab = g.hv * (1 + g.m);
+                    if let (Some(ab), true) = (&w.abm, k > PASS) {
+                        mats.push((ab, &s.ab));
+                        mul(&mut out, &s.x, &mats)?;
+                        out.push(disp("d2_abact", &[(20, &w.fac), (21, &w.dt), (22, &s.ab)], by32(nab), kx));
+                    } else {
+                        mul(&mut out, &s.x, &mats)?;
+                        out.push(disp("d2_ab", &[(18, &s.x), (19, &w.ab), (20, &w.fac), (21, &w.dt), (22, &s.ab)], nab.div_ceil(4) as u32, kx));
+                    }
+                    let at = out.len();
+                    for g in &groups {
+                        let own = |p: &Part<B>| vec![(0, p.seq.u[0].clone()), (27, p.seq.rec[w.ord][pass].clone())];
+                        let list = [
+                            joint("d2_taps", g, &[(23, &s.yv), (24, &s.yk), (25, &s.yq), (26, &w.conv), (28, &s.mix)], &own, by32(m.g.conv() / 4), 1, Keys::None),
+                            joint("d2_scan", g, &[(29, &s.mix), (30, &s.ab), (31, &s.y)], &own, by32(m.g.vd()), 1, Keys::None),
+                        ];
+                        out.extend(list.into_iter().collect::<Option<Vec<_>>>().unwrap_or_default());
+                    }
+                    let alone = if out.len() > at { &[] } else { parts };
+                    for p in alone {
                         let rec = &p.seq.rec[w.ord][pass];
                         out.push(disp("d2_taps", &[(0, &p.seq.u[0]), (23, &s.yv), (24, &s.yk), (25, &s.yq), (26, &w.conv), (27, rec), (28, &s.mix)], by32(g.conv() / 4), 1));
                     }
-                    for p in parts {
+                    for p in alone {
                         let rec = &p.seq.rec[w.ord][pass];
                         out.push(disp("d2_scan", &[(0, &p.seq.u[0]), (27, rec), (29, &s.mix), (30, &s.ab), (31, &s.y)], by32(g.vd()), 1));
                     }
@@ -637,11 +706,28 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
                 MixD::Attn(w) => {
                     mul(&mut out, &s.x, &[(&w.q, &s.yq), (&w.k, &s.yk), (&w.v, &s.yv)])?;
                     let sl = if looped && cf.kv == KvMode::PerLoop { pass } else { 0 };
-                    for p in parts {
+                    let at = out.len();
+                    for g in &groups {
+                        if parts[g.clone()].iter().any(|p| p.seq.kv[w.ord].len() <= sl) {
+                            return None;
+                        }
+                        let own = |of: fn(&Slot<B>) -> Vec<(u32, B::Buf)>| move |p: &Part<B>| [vec![(0, p.seq.u[0].clone())], of(&p.seq.kv[w.ord][sl])].concat();
+                        let (nk, by) = (cf.nk as u32, by32(cf.nk * cf.hd / 8));
+                        let list = [
+                            joint("d2_push", g, &[(24, &s.yk), (23, &s.yv)], &own(|s| vec![(36, s.k.clone()), (37, s.v.clone())]), by, 1, Keys::None),
+                            joint("d2_score", g, &[(25, &s.yq), (39, &s.scores)], &own(|s| vec![(38, s.k.clone())]), 0, nk, Keys::Score),
+                            joint("d2_soft", g, &[(39, &s.scores), (40, &s.sinv)], &own(|_| vec![]), nk, 1, Keys::None),
+                            joint("d2_sum", g, &[(42, &s.scores), (43, &s.pz)], &own(|s| vec![(41, s.v.clone())]), 0, 1, Keys::Sum),
+                            joint("d2_fin", g, &[(44, &s.pz), (45, &s.sinv), (35, &s.z)], &own(|_| vec![]), by32(cf.nh * cf.hd / 4), 1, Keys::None),
+                        ];
+                        out.extend(list.into_iter().collect::<Option<Vec<_>>>().unwrap_or_default());
+                    }
+                    let alone = if out.len() > at { &[] } else { parts };
+                    for p in alone {
                         let slot = p.seq.kv[w.ord].get(sl)?;
                         out.push(disp("d2_push", &[(0, &p.seq.u[0]), (24, &s.yk), (23, &s.yv), (36, &slot.k), (37, &slot.v)], by32(cf.nk * cf.hd / 8), p.ids.len() as u32));
                     }
-                    for (pi, p) in parts.iter().enumerate() {
+                    for (pi, p) in alone.iter().enumerate() {
                         let slot = &p.seq.kv[w.ord][sl];
                         if p.ids.len() > SCORED
                             && let Some(list) = b.attend(&d.ks, m, k, [&p.seq.u[0], &s.yq, &slot.k, &slot.v, &s.z])
@@ -651,7 +737,7 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
                         }
                         for (i, from) in (0..p.ids.len()).step_by(SCORED).enumerate() {
                             let (u, n) = (&p.seq.u[1 + i], (p.ids.len() - from).min(SCORED));
-                            let own = |d: PlanStep<B>, keys: Keys| PlanStep { part: pi, from, n, keys, ..d };
+                            let own = |d: PlanStep<B>, keys: Keys| PlanStep { part: pi..pi + 1, from, n, keys, z: if matches!(keys, Keys::Score) { n as u32 } else { 1 }, ..d };
                             out.push(own(disp("d2_score", &[(0, u), (25, &s.yq), (38, &slot.k), (39, &s.scores)], 0, cf.nk as u32), Keys::Score));
                             out.push(own(disp("d2_soft", &[(0, u), (39, &s.scores), (40, &s.sinv)], cf.nk as u32, n as u32), Keys::None));
                             out.push(own(disp("d2_sum", &[(0, u), (41, &slot.v), (42, &s.scores), (43, &s.pz)], 0, n as u32), Keys::Sum));
@@ -661,8 +747,12 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
                     mul(&mut out, &s.z, &[(&w.o, &s.o)])?;
                 }
                 MixD::Mlp(w) => {
-                    mul(&mut out, &s.x, &[(&w[0], &s.fu)])?;
-                    out.push(disp("d2_relu2", &[(17, &s.fu)], (cf.ffn / 4).div_ceil(64) as u32, kx));
+                    if let Some(list) = b.fused(&d.ks, k, &s.x, &w[0], &s.fu, Fuse::Relu2) {
+                        out.extend(list.into_iter().map(plain));
+                    } else {
+                        mul(&mut out, &s.x, &[(&w[0], &s.fu)])?;
+                        out.push(disp("d2_relu2", &[(17, &s.fu)], (cf.ffn / 4).div_ceil(64) as u32, kx));
+                    }
                     mul(&mut out, &s.fu, &[(&w[1], &s.o)])?;
                 }
             }
@@ -776,12 +866,13 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
     let grids = |ahead: usize| -> Vec<[u32; 3]> {
         plan.iter()
             .map(|st| {
-                let keys = parts.get(st.part).map_or(0, |p| p.pos + ahead + st.from + st.n);
-                match st.keys {
-                    Keys::None => [st.x, st.y, 1],
-                    Keys::Score => [(keys as u32).div_ceil(256) * 8, st.y, st.n as u32],
-                    Keys::Sum => [((cf.nk * pieces(keys) * cf.hd / 8) as u32).div_ceil(32), st.y, 1],
-                }
+                let keys = parts[st.part.clone()].iter().map(|p| p.pos + ahead + st.from + st.n).max().unwrap_or(0);
+                let x = match st.keys {
+                    Keys::None => st.x,
+                    Keys::Score => (keys as u32).div_ceil(256) * 8,
+                    Keys::Sum => ((cf.nk * pieces(keys) * cf.hd / 8) as u32).div_ceil(32),
+                };
+                [x, st.y, st.z]
             })
             .collect()
     };

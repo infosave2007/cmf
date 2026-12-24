@@ -13,6 +13,8 @@ struct Pt {
     ch: u32, ncap: u32,
 };
 @group(0) @binding(0) var<uniform> pt: Pt;
+// rows of the score plane before this conversation's, where several have a dispatch together (`dory2.rs`, `joint`)
+const ROW0: u32 = 0u;
 
 fn silu4(x: vec4<f32>) -> vec4<f32> { return x / (1.0 + exp(-x)); }
 fn sigm4(x: vec4<f32>) -> vec4<f32> { return 1.0 / (1.0 + exp(-x)); }
@@ -25,25 +27,25 @@ fn sigm4(x: vec4<f32>) -> vec4<f32> { return 1.0 / (1.0 + exp(-x)); }
 @group(0) @binding(5) var<storage, read> b: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> x: array<vec4<f32>>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(NL)
 fn d2_norm(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let base = w.x * HID4;
     var s = 0.0;
-    for (var e = lid; e < HID4; e += 64u) {
+    for (var e = lid; e < HID4; e += NL) {
         let v = h[base + e] + o[base + e] * g[e];
         h[base + e] = v;
         s += dot(v, v);
     }
-    let r = inverseSqrt(rsum1(lid, s) / f32(HID) + EPS);
-    for (var e = lid; e < HID4; e += 64u) { x[base + e] = h[base + e] * r * a[e] + b[e]; }
+    let r = inverseSqrt(rsumw(lid, s) / f32(HID) + EPS);
+    for (var e = lid; e < HID4; e += NL) { x[base + e] = h[base + e] * r * a[e] + b[e]; }
 }
-@compute @workgroup_size(64)
+@compute @workgroup_size(NL)
 fn d2_norm0(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let base = w.x * HID4;
     var s = 0.0;
-    for (var e = lid; e < HID4; e += 64u) { s += dot(h[base + e], h[base + e]); }
-    let r = inverseSqrt(rsum1(lid, s) / f32(HID) + EPS);
-    for (var e = lid; e < HID4; e += 64u) { x[base + e] = h[base + e] * r * a[e] + b[e]; }
+    for (var e = lid; e < HID4; e += NL) { s += dot(h[base + e], h[base + e]); }
+    let r = inverseSqrt(rsumw(lid, s) / f32(HID) + EPS);
+    for (var e = lid; e < HID4; e += NL) { x[base + e] = h[base + e] * r * a[e] + b[e]; }
 }
 
 // ── The adapter: its inner row times the pass's gate, and its output onto the layer's row.
@@ -74,17 +76,17 @@ fn d2_enter0(@builtin(global_invocation_id) id: vec3<u32>) {
     x[i] = v + v;
     h[i] = v + v;
 }
-@compute @workgroup_size(64)
+@compute @workgroup_size(NL)
 fn d2_enter(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let base = w.x * HID4;
     var s = 0.0;
-    for (var e = lid; e < HID4; e += 64u) {
+    for (var e = lid; e < HID4; e += NL) {
         let v = st[base + e] + inp[base + e];
         x[base + e] = v;
         s += dot(v, v);
     }
-    let r = inverseSqrt(rsum1(lid, s) / f32(HID) + EPS);
-    for (var e = lid; e < HID4; e += 64u) { h[base + e] = x[base + e] * r * a[e] + b[e] + inp[base + e] * mx[e]; }
+    let r = inverseSqrt(rsumw(lid, s) / f32(HID) + EPS);
+    for (var e = lid; e < HID4; e += NL) { h[base + e] = x[base + e] * r * a[e] + b[e] + inp[base + e] * mx[e]; }
 }
 
 // ── Out of a pass: the last residual, then state += sigmoid(be + bias) alpha (h - state) exit; h is the state
@@ -120,6 +122,11 @@ fn d2_relu2(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(20) var<storage, read> fac: array<f32>;
 @group(0) @binding(21) var<storage, read> dt: array<f32>;
 @group(0) @binding(22) var<storage, read_write> ab: array<f32>;
+fn ab_act(v: f32, r: u32) -> f32 {
+    if (r >= HV) { return 1.0 / (1.0 + exp(-v)); }
+    let y = v + dt[r];
+    return exp(fac[r] * select(log(1.0 + exp(y)), y, y > 15.0));
+}
 fn bfa(w: vec4<u32>) -> vec4<f32> { return bitcast<vec4<f32>>(vec4<u32>(w.x << 16u, w.x & 0xFFFF0000u, w.y << 16u, w.y & 0xFFFF0000u)); }
 fn bfb(w: vec4<u32>) -> vec4<f32> { return bitcast<vec4<f32>>(vec4<u32>(w.z << 16u, w.z & 0xFFFF0000u, w.w << 16u, w.w & 0xFFFF0000u)); }
 @compute @workgroup_size(64)
@@ -138,16 +145,11 @@ fn d2_ab(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) l
                        dot(bfa(c2), xa) + dot(bfb(c2), xb), dot(bfa(c3), xa) + dot(bfb(c3), xb));
     }
     let t = rsum4(lid, s);
-    if (lid >= 4u) { return; }
-    let r = r0 + lid;
-    let v = t[lid];
-    if (r < HV) {
-        let y = v + dt[r];
-        ab[w.y * NAB + r] = exp(fac[r] * select(log(1.0 + exp(y)), y, y > 15.0));
-    } else {
-        ab[w.y * NAB + r] = 1.0 / (1.0 + exp(-v));
-    }
+    if (lid < 4u) { ab[w.y * NAB + r0 + lid] = ab_act(t[lid], r0 + lid); }
 }
+// The same of a GEMM's products, in place.
+@compute @workgroup_size(32)
+fn d2_abact(@builtin(global_invocation_id) id: vec3<u32>) { ab[id.y * NAB + id.x] = ab_act(ab[id.y * NAB + id.x], id.x); }
 
 // ── The convolution's taps under silu, `mix [row][CH4]`: v of every step, k of every step, q. The rows before the
 // call's stand in a ring of RNG behind the states; the call's last ones go there. A thread four channels.
@@ -294,13 +296,13 @@ fn d2_score(@builtin(global_invocation_id) id: vec3<u32>) {
         s1 += lo * yq[q + HD4] + hi * yq[q + HD4 + 1u];
         s2 += lo * yq[q + 2u * HD4] + hi * yq[q + 2u * HD4 + 1u];
     }
-    sc[(id.z * NK + id.y) * pt.ncap + i] = vec4<f32>(hsum(s0), hsum(s1), hsum(s2), 0.0) * SCALE;
+    sc[((ROW0 + id.z) * NK + id.y) * pt.ncap + i] = vec4<f32>(hsum(s0), hsum(s1), hsum(s2), 0.0) * SCALE;
 }
 @group(0) @binding(40) var<storage, read_write> sinv: array<vec4<f32>>;
 @compute @workgroup_size(64)
 fn d2_soft(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let n = pt.pos + w.y + 1u;
-    let sb = (w.y * NK + w.x) * pt.ncap;
+    let sb = ((ROW0 + w.y) * NK + w.x) * pt.ncap;
     var m = vec4<f32>(-1.0e30);
     // four keys a turn: a lane waits for them at once
     for (var i = lid; i < n; i += 256u) {
@@ -344,7 +346,7 @@ fn d2_sum(@builtin(global_invocation_id) id: vec3<u32>) {
     if (kh >= NK) { return; }
     let n = pt.pos + id.y + 1u;
     let per = (n + pt.ch - 1u) / pt.ch;
-    let sb = (id.y * NK + kh) * pt.ncap;
+    let sb = ((ROW0 + id.y) * NK + kh) * pt.ncap;
     var a0 = vec4<f32>(0.0);
     var a1 = vec4<f32>(0.0);
     var a2 = vec4<f32>(0.0);
@@ -364,7 +366,7 @@ fn d2_sum(@builtin(global_invocation_id) id: vec3<u32>) {
         b1 += s.y * hi;
         b2 += s.z * hi;
     }
-    let at = (((id.y * NK + kh) * PCH + ch) * REP) * HD4 + 2u * d;
+    let at = ((((ROW0 + id.y) * NK + kh) * PCH + ch) * REP) * HD4 + 2u * d;
     pz[at] = a0;
     pz[at + 1u] = b0;
     pz[at + HD4] = a1;
@@ -383,7 +385,7 @@ fn d2_fin(@builtin(global_invocation_id) id: vec3<u32>) {
     let hi = e / HD4;
     let kh = hi / REP;
     var acc = vec4<f32>(0.0);
-    for (var ch = 0u; ch < pt.ch; ch += 1u) { acc += pr[(((id.y * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4]; }
+    for (var ch = 0u; ch < pt.ch; ch += 1u) { acc += pr[((((ROW0 + id.y) * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4]; }
     z[row * NH * HD4 + e] = acc * si[row * NK + kh][hi % REP];
 }
 // The last row of a call, for the head.

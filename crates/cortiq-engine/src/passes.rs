@@ -58,22 +58,23 @@ impl<S> Queue<S> {
         patience.saturating_sub(first.max(self.ended).elapsed())
     }
 
-    /// The steps of the next pass: up to `most` rows, one loop count.
+    /// The steps of the next pass: up to `most` rows, one loop count. In the order of their conversations, whoever came
+    /// first: what a device has recorded for a pass serves the next one of the same talkers.
     fn take(&mut self, most: usize) -> (Vec<u64>, Vec<Step<S>>) {
         let loops = self.waiting.first().map_or(0, |w| w.step.loops);
-        let (mut rows, mut tickets, mut out, mut rest) = (0, Vec::new(), Vec::new(), Vec::new());
+        let (mut rows, mut out, mut rest) = (0, Vec::new(), Vec::new());
         for w in self.waiting.drain(..) {
             if w.step.loops == loops && rows + w.step.ids.len() <= most {
                 rows += w.step.ids.len();
-                tickets.push(w.ticket);
-                out.push(w.step);
+                out.push(w);
             } else {
                 rest.push(w);
             }
         }
         self.waiting = rest;
         self.busy = !out.is_empty();
-        (tickets, out)
+        out.sort_by_key(|w| w.step.id);
+        out.into_iter().map(|w| (w.ticket, w.step)).unzip()
     }
 }
 
@@ -141,17 +142,26 @@ impl<S> Passes<S> {
         let said = run(&steps);
         let took = t0.elapsed();
         tracing::debug!("a pass of {} rows for {} in {:.1} ms", steps.iter().map(|s| s.ids.len()).sum::<usize>(), steps.len(), took.as_secs_f64() * 1e3);
+        let shares: Vec<_> = match said {
+            Ok(o) if steps.len() == 1 => vec![Ok(o)],
+            said => {
+                let mut at = 0;
+                let share = |s: &Step<S>| {
+                    let from = at;
+                    at += s.ids.len() * self.vocab;
+                    said.as_ref().map(|o| o[from..at].to_vec()).map_err(String::clone)
+                };
+                steps.iter().map(share).collect()
+            }
+        };
         let mut q = self.q.lock().unwrap();
         q.busy = false;
         q.ended = Instant::now();
         q.pass = (q.pass * 3 + took) / 4;
-        let mut at = 0;
-        for (ticket, s) in tickets.into_iter().zip(&steps) {
-            let n = s.ids.len() * self.vocab;
+        for ((ticket, s), share) in tickets.into_iter().zip(&steps).zip(shares) {
             q.recent.retain(|r| r.0 != s.id);
             q.recent.push((s.id, Instant::now()));
-            q.done.insert(ticket, said.as_ref().map(|o| o[at..at + n].to_vec()).map_err(String::clone));
-            at += n;
+            q.done.insert(ticket, share);
         }
         drop(q);
         self.bell.notify_all();

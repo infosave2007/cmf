@@ -827,6 +827,13 @@ pub(crate) struct Mat {
     pub cols: usize,
 }
 
+impl Mat {
+    /// A buffer of numbers for kernels of the caller's.
+    pub(super) fn plain(buf: wgpu::Buffer, rows: usize, cols: usize) -> Self {
+        Self { buf, codec: Codec::Q8, rows, cols }
+    }
+}
+
 struct AttnDev {
     q: Mat,
     k: Mat,
