@@ -1073,7 +1073,7 @@ unsafe fn attend_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &LayerD, at: &Pass
     let (f, n, dim) = (&d.fx, at.n, cfg.dim);
     let ix = l.ix.as_ref().filter(|_| r.choose);
     let choose = ix.filter(|_| at.pos0 + n > cfg.topk);
-    let (nul, topk, cap) = (0u64, cfg.topk as i32, d.ctx as i32);
+    let (topk, cap) = (cfg.topk as i32, d.ctx as i32);
     let qs = cfg.nh * cfg.v;
     unsafe {
         wmul(c, d, b, &l.qa, b.x16.ptr, d.yqa.ptr, n, 1.0, 0.0)?;

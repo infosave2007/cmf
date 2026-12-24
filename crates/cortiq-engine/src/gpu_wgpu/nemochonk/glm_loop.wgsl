@@ -235,8 +235,17 @@ fn gl_qlat(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
 // tiles, `own` over the last `win`. part[r][heads][tile] = the tile's largest scores, their sums of exp(s - max) and the
 // weighted latents, 4 heads a vec4. Grid (NH / 4, n, tiles).
 // P.a[0] = (ql4, bank, own, part4), P.a[1] = (picks_u, counts_u, pos0, tiles), P.a[2] = (wt, win, scale).
+fn heads4(x: vec4<u32>, q0: vec4<f32>, q1: vec4<f32>, q2: vec4<f32>, q3: vec4<f32>, q4: vec4<f32>, q5: vec4<f32>, q6: vec4<f32>, q7: vec4<f32>) -> vec4<f32> {
+    let l = lo8(x);
+    let h = hi8(x);
+    return q0 * l.x + q1 * l.y + q2 * l.z + q3 * l.w + q4 * h.x + q5 * h.y + q6 * h.z + q7 * h.w;
+}
+fn at_bank(base: u32, a: u32, e: u32) -> vec4<u32> {
+    if (a == FULL) { return vec4<u32>(); }
+    return S[base + a * D8 + e];
+}
 @compute @workgroup_size(256)
-fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32, @builtin(subgroup_invocation_id) sid: u32) {//sid
     let r = wid.y;
     let end = P.a[1].z + r + 1u;
     let wt = P.a[2].x;
@@ -261,21 +270,54 @@ fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     }
     workgroupBarrier();
     let scale = fp(P.a[2].z);
-    for (var k = lid >> 5u; k < KT; k += 8u) {
-        let a = wi[k];
-        var v = vec4<f32>(0.0);
-        if (a != FULL) {
-            for (var e = lane; e < D8; e += 32u) {
-                let x = S[base + a * D8 + e];
-                let l = lo8(x);
-                let h = hi8(x);
-                let c = e * 8u;
-                v += kq[c] * l.x + kq[c + 1u] * l.y + kq[c + 2u] * l.z + kq[c + 3u] * l.w
-                   + kq[c + 4u] * h.x + kq[c + 5u] * h.y + kq[c + 6u] * h.z + kq[c + 7u] * h.w;
-            }
+    // a subgroup scores 8 keys at a time: the sums of all of them take little more than those of one
+    for (var k = (lid >> 5u) * 8u; k < KT; k += 64u) {
+        let a0 = wi[k];
+        let a1 = wi[k + 1u];
+        let a2 = wi[k + 2u];
+        let a3 = wi[k + 3u];
+        let a4 = wi[k + 4u];
+        let a5 = wi[k + 5u];
+        let a6 = wi[k + 6u];
+        let a7 = wi[k + 7u];
+        var v0 = vec4<f32>();
+        var v1 = v0;
+        var v2 = v0;
+        var v3 = v0;
+        var v4 = v0;
+        var v5 = v0;
+        var v6 = v0;
+        var v7 = v0;
+        for (var e = lane; e < D8; e += 32u) {
+            let c = e * 8u;
+            let q0 = kq[c];
+            let q1 = kq[c + 1u];
+            let q2 = kq[c + 2u];
+            let q3 = kq[c + 3u];
+            let q4 = kq[c + 4u];
+            let q5 = kq[c + 5u];
+            let q6 = kq[c + 6u];
+            let q7 = kq[c + 7u];
+            let x0 = at_bank(base, a0, e);
+            let x1 = at_bank(base, a1, e);
+            let x2 = at_bank(base, a2, e);
+            let x3 = at_bank(base, a3, e);
+            let x4 = at_bank(base, a4, e);
+            let x5 = at_bank(base, a5, e);
+            let x6 = at_bank(base, a6, e);
+            let x7 = at_bank(base, a7, e);
+            v0 += heads4(x0, q0, q1, q2, q3, q4, q5, q6, q7);
+            v1 += heads4(x1, q0, q1, q2, q3, q4, q5, q6, q7);
+            v2 += heads4(x2, q0, q1, q2, q3, q4, q5, q6, q7);
+            v3 += heads4(x3, q0, q1, q2, q3, q4, q5, q6, q7);
+            v4 += heads4(x4, q0, q1, q2, q3, q4, q5, q6, q7);
+            v5 += heads4(x5, q0, q1, q2, q3, q4, q5, q6, q7);
+            v6 += heads4(x6, q0, q1, q2, q3, q4, q5, q6, q7);
+            v7 += heads4(x7, q0, q1, q2, q3, q4, q5, q6, q7);
         }
-        v = warp_sum4(lid, v);
-        if (lane == 0u) { sk[k] = select(vec4<f32>(NEG), v * scale, a != FULL); }
+        let v = crossed(lid, sid, v0, v1, v2, v3, v4, v5, v6, v7);
+        let to = k + (sid >> 2u);
+        if ((sid & 3u) == 0u) { sk[to] = select(vec4<f32>(NEG), v * scale, wi[to] != FULL); }
     }
     workgroupBarrier();
     var m = vec4<f32>(NEG);
@@ -293,52 +335,40 @@ fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     }
     if (SG) {
         // the latents: 8 channels a subgroup, a key a thread
+        let w0 = sk[lane];
+        let w1 = sk[lane + 32u];
+        let w2 = sk[lane + 64u];
+        let w3 = sk[lane + 96u];
+        let k0 = wi[lane];
+        let k1 = wi[lane + 32u];
+        let k2 = wi[lane + 64u];
+        let k3 = wi[lane + 96u];
         for (var c = lid >> 5u; c < LR / 8u; c += 8u) {
-            // no array: one that is indexed leaves the registers
-            var o0 = vec4<f32>(0.0);
-            var o1 = o0;
-            var o2 = o0;
-            var o3 = o0;
-            var o4 = o0;
-            var o5 = o0;
-            var o6 = o0;
-            var o7 = o0;
-            for (var k = lane; k < KT; k += 32u) {
-                let a = wi[k];
-                if (a != FULL) {
-                    let x = S[base + a * D8 + c];
-                    let l = lo8(x);
-                    let h = hi8(x);
-                    let w = sk[k];
-                    o0 += w * l.x;
-                    o1 += w * l.y;
-                    o2 += w * l.z;
-                    o3 += w * l.w;
-                    o4 += w * h.x;
-                    o5 += w * h.y;
-                    o6 += w * h.z;
-                    o7 += w * h.w;
-                }
-            }
-            o0 = warp_sum4(lid, o0);
-            o1 = warp_sum4(lid, o1);
-            o2 = warp_sum4(lid, o2);
-            o3 = warp_sum4(lid, o3);
-            o4 = warp_sum4(lid, o4);
-            o5 = warp_sum4(lid, o5);
-            o6 = warp_sum4(lid, o6);
-            o7 = warp_sum4(lid, o7);
-            if (lane == 0u) {
-                let at = pr + 2u + 8u * c;
-                aset4(at, o0);
-                aset4(at + 1u, o1);
-                aset4(at + 2u, o2);
-                aset4(at + 3u, o3);
-                aset4(at + 4u, o4);
-                aset4(at + 5u, o5);
-                aset4(at + 6u, o6);
-                aset4(at + 7u, o7);
-            }
+            let x0 = at_bank(base, k0, c);
+            let x1 = at_bank(base, k1, c);
+            let x2 = at_bank(base, k2, c);
+            let x3 = at_bank(base, k3, c);
+            let l0 = lo8(x0);
+            let l1 = lo8(x1);
+            let l2 = lo8(x2);
+            let l3 = lo8(x3);
+            let h0 = hi8(x0);
+            let h1 = hi8(x1);
+            let h2 = hi8(x2);
+            let h3 = hi8(x3);
+            let o = crossed(
+                lid,
+                sid,
+                w0 * l0.x + w1 * l1.x + w2 * l2.x + w3 * l3.x,
+                w0 * l0.y + w1 * l1.y + w2 * l2.y + w3 * l3.y,
+                w0 * l0.z + w1 * l1.z + w2 * l2.z + w3 * l3.z,
+                w0 * l0.w + w1 * l1.w + w2 * l2.w + w3 * l3.w,
+                w0 * h0.x + w1 * h1.x + w2 * h2.x + w3 * h3.x,
+                w0 * h0.y + w1 * h1.y + w2 * h2.y + w3 * h3.y,
+                w0 * h0.z + w1 * h1.z + w2 * h2.z + w3 * h3.z,
+                w0 * h0.w + w1 * h1.w + w2 * h2.w + w3 * h3.w,
+            );
+            if ((sid & 3u) == 0u) { aset4(pr + 2u + 8u * c + (sid >> 2u), o); }
         }
         return;
     }

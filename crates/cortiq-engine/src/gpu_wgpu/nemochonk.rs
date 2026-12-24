@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 pub(crate) mod glm_loop;
+mod tiles;
 
 type Res<T> = Result<T, String>;
 
