@@ -985,7 +985,7 @@ mod tests {
     fn a_step_waits_for_those_of_the_last_pass() {
         let step = |seq| Step { seq, pos0: 0, n: 1, first: 0, end: 1, want: 1, rows: Vec::new(), cs: Vec::new() };
         let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
-        let q = |ended: u64| Inner {
+        let q = |ended: u64| Inner::<Step, Vec<f32>> {
             waiting: vec![(1, ago(90), step(1))],
             done: HashMap::new(),
             recent: vec![(1, ago(95)), (2, ago(ended))],
@@ -995,16 +995,16 @@ mod tests {
             tickets: 1,
             most: 8,
         };
-        assert!((0..5).any(|_| q(0).left(false) > Duration::ZERO), "it does not wait for the one that was in the last pass");
-        assert_eq!(q(40).left(false), Duration::ZERO, "nor does it wait for ever");
+        assert!((0..5).any(|_| q(0).left(false, 4) > Duration::ZERO), "it does not wait for the one that was in the last pass");
+        assert_eq!(q(40).left(false, 4), Duration::ZERO, "nor does it wait for ever");
         let mut both = q(0);
         both.waiting.push((2, Instant::now(), step(2)));
-        assert_eq!(both.left(false), Duration::ZERO, "nobody is missing");
+        assert_eq!(both.left(false, 4), Duration::ZERO, "nobody is missing");
     }
 
     #[test]
     fn two_conversations_share_their_passes() {
-        static Q: Queue = Queue::new(false);
+        static Q: Queue = Queue::new(false, || 2);
         static CARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let one = |seq: u64| {
             for p in 0..20usize {
