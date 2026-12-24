@@ -4,6 +4,8 @@
 //!
 //! `CMF_GLM_TOKENS=N`: tokens of the text (96); of more than 512 only the last ones are compared. `CMF_GLM_TEXT=path`:
 //! another text. `CMF_GLM_TIMES=N,N,...`: no host, the time of prompts of these lengths and of 64 tokens after each.
+//! `CMF_GLM_WINDOWS=path`: no host, what the texts of a file of u32 (their number, their length, then their tokens) cost, for
+//! a comparison with a reference's figures; eight tokens at a time, one at a time and as prompts.
 
 #![cfg(any(feature = "cuda", feature = "gpu"))]
 
@@ -86,6 +88,36 @@ fn a_file_on_the_card_answers_as_on_the_host() {
                 "glm_loop_real [{m} tokens]: read in {:.3} s, then {:.3} s ({:.0} us a row and visit); a token {:.2} ms ({:.0} us a visit), the best {:.2}",
                 read[0], read[1], read[1] / m as f64 / visits * 1e6, one[32] * 1e3, one[32] / visits * 1e6, one[0] * 1e3
             );
+        }
+        return;
+    }
+    if let Some(file) = env("CMF_GLM_WINDOWS") {
+        let raw: Vec<u32> = std::fs::read(file).unwrap().chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let (len, v) = (raw[1] as usize, cfg.vocab);
+        assert!(len % 8 == 0 && raw.len() == 2 + raw[0] as usize * len);
+        let mut id = 1u64 << 43;
+        for (w, ids) in raw[2..].chunks_exact(len).enumerate() {
+            let mut run = |a: usize, b: usize, rows: usize| -> Vec<f32> {
+                id += u64::from(a == 0);
+                let mut lg = Vec::new();
+                assert!(gpu::glm_loop_forward(&g, &layers, &cfg, id, &ids[a..b], a, rows, &mut lg, None).is_ok(), "the card did not take {a}..{b}");
+                lg
+            };
+            let t = Instant::now();
+            let eight: Vec<f32> = (0..len).step_by(8).flat_map(|p| run(p, p + 8, 8)).collect();
+            println!("glm_loop_real [window {w}]: nll {:.4} in {:.1} s", nll(&eight[..(len - 1) * v], v, &ids[1..]), t.elapsed().as_secs_f64());
+            // the same rows by the other ways
+            let ends = [len / 8, len / 4, len / 2, 3 * len / 4, len].map(|p| p / 8 * 8);
+            let (mut whole, mut parts, mut want, mut next) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for p in ends {
+                whole.extend(run(0, p, 8));
+                run(0, p - 8, 1);
+                parts.extend((p - 8..p).flat_map(|q| run(q, q + 1, 1)));
+                want.extend_from_slice(&eight[(p - 8) * v..p * v]);
+                next.extend((p - 8..p).map(|q| ids[(q + 1).min(len - 1)]));
+            }
+            check("  read whole against eight at a time", &whole, &want, v, &next, 0.0);
+            check("  a token at a time after a prompt against eight", &parts, &want, v, &next, 0.0);
         }
         return;
     }

@@ -1647,6 +1647,10 @@ pub(crate) async fn prepare_chat(
     if !minimax_m3 && req.thinking() == Some(false) {
         let think_tokens = state.tokenizer.encode("<think>");
         sampler_config.suppress_tokens.extend(think_tokens);
+        // GLM-5.4's template closes the block itself. A second closer after a sentence of thought reached the stream as text.
+        if state.runtime.model().arch().arch_name == "glm_loop" {
+            sampler_config.suppress_tokens.extend(state.tokenizer.token_to_id("</think>"));
+        }
     }
     // A speech model answers in text here: no speech or mixed turn.
     if cortiq_engine::lfm3_audio::has_audio(state.runtime.model()) {
