@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- GLM-5.4 on CUDA answers faster where the card does not hold all experts.
+  RTX PRO 6000 with the coding file: one conversation 21.8 → 26.2 tok/s, two 25.1 → 31.5, three 25.6 → 31.0, four 26.6 → 36.1
+  together; a prompt of 4,580 tokens 738 → 775 tok/s:
+  - the bus brings the experts the next layer will most likely ask for while the processor computes those of this one; the next
+    layer's own router names them, and 95 % of what is brought ahead is asked for (`CMF_GLM_SURE`);
+  - experts in passing are computed from the bytes of the file instead of being laid out for the card first (`CMF_GLM_RAW=0`: as
+    before);
+  - the experts on the card follow the conversation. Before, the places that were to change were those of experts the host does
+    not hold, which cannot leave, so that next to none did;
+  - the processor's `q2tp` inputs are prepared six times faster, bit for bit the same;
+  - kernels start while the one before them ends, on compute capability 9 and up (`CMF_GLM_PDL=0`: as before).
+
 ### Fixed
 - A client that left while a long prompt was read made the request panic (`index out of bounds` in the shared batch graph) for
   the models with a layer stack of their own: seen on GLM-5.4, the same path was open for NemoChonk, Maxwell, Hy4, Inkling, Qwen4

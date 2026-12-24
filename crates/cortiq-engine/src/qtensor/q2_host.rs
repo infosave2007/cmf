@@ -35,15 +35,25 @@ fn fine() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_Q2_HOST").as_deref() != Ok("8"))
 }
 
+/// A line of the caches, where a load of 64 bytes meets no border.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line([i8; 64]);
+
 /// An input: of every step the bytes that meet a code byte's lowest field, then those of the next one, ..; the second bits the
-/// same way, or nothing; the groups' sums by 1.5.
+/// same way, or nothing; the groups' sums by 1.5. What the bytes count, and what is added on its own.
 struct Input {
-    lanes: [Vec<i8>; 2],
+    lanes: [Vec<Line>; 2],
     half: Vec<f32>,
+    sx: f32,
+    outliers: Vec<(usize, f32)>,
 }
 
 impl Input {
-    fn new(act: &SplitAct, x: &[f32], fine: bool) -> Self {
+    /// The plain words for [`Self::of`], bit for bit.
+    #[cfg(test)]
+    fn plain(x: &[f32], fine: bool) -> Self {
+        let act = split_act(x);
         let mut rest = Vec::new();
         if fine {
             let inv = 1.0 / act.sx;
@@ -52,18 +62,100 @@ impl Input {
             act.outliers.iter().for_each(|&(j, _)| rest[j] = 0);
         }
         let lanes = [&act.xq, &rest].map(|q| {
-            let mut lanes = vec![0i8; q.len()];
-            for (to, x) in lanes.chunks_exact_mut(STEP).zip(q.chunks_exact(STEP)) {
-                for (p, to) in to.chunks_exact_mut(STEP / 4).enumerate() {
-                    to.iter_mut().zip(x[p..].iter().step_by(4)).for_each(|(t, &x)| *t = x);
-                }
-            }
-            lanes
+            let step = |x: &[i8]| [0, 1, 2, 3].map(|p| Line(std::array::from_fn(|t| x[4 * t + p])));
+            q.chunks_exact(STEP).flat_map(step).collect()
         });
         let sums = |q: &[i8]| -> Vec<f32> { q.chunks_exact(GROUP_SIZE).map(|g| 1.5 * g.iter().map(|&v| i32::from(v)).sum::<i32>() as f32).collect() };
         let mut half = sums(&act.xq);
         half.iter_mut().zip(sums(&rest)).for_each(|(a, b)| *a += b * FINE);
-        Self { lanes, half }
+        Self { lanes, half, sx: act.sx, outliers: act.outliers.clone() }
+    }
+
+    /// The input of `x`, whole steps of it. The caller makes it alone while its threads wait, twice an expert's call: the
+    /// plain loops took a third of the time of a call for two experts.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn of(x: &[f32], fine: bool) -> Self {
+        use core::arch::x86_64::*;
+        /// To the nearest whole number, halves away from 0, NaN to 0; `v` within +-127.
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        unsafe fn round(v: __m512) -> __m512i {
+            let i = _mm512_maskz_cvttps_epi32(_mm512_cmp_ps_mask::<_CMP_ORD_Q>(v, v), v);
+            let f = _mm512_sub_ps(v, _mm512_cvtepi32_ps(i));
+            let one = _mm512_set1_epi32(1);
+            let up = _mm512_mask_add_epi32(i, _mm512_cmp_ps_mask::<_CMP_GE_OQ>(f, _mm512_set1_ps(0.5)), i, one);
+            _mm512_mask_sub_epi32(up, _mm512_cmp_ps_mask::<_CMP_LE_OQ>(f, _mm512_set1_ps(-0.5)), up, one)
+        }
+        let n = x.len() / STEP * STEP;
+        // SAFETY: every load is of whole vectors within the first `n` numbers, every store into lines made here.
+        unsafe {
+            let at = |i: usize| _mm512_loadu_ps(x.as_ptr().add(i));
+            let mut sum = [_mm512_setzero_pd(); 2];
+            for i in (0..n).step_by(16) {
+                let v = at(i);
+                let v = _mm512_mul_ps(v, v);
+                sum[0] = _mm512_add_pd(sum[0], _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
+                sum[1] = _mm512_add_pd(sum[1], _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v)))));
+            }
+            let rms = (_mm512_reduce_add_pd(_mm512_add_pd(sum[0], sum[1])) / n.max(1) as f64).sqrt() as f32;
+            let thr = _mm512_set1_ps(8.0 * rms);
+            let (mut top, mut outliers) = (_mm512_setzero_ps(), Vec::new());
+            for i in (0..n).step_by(16) {
+                let a = _mm512_abs_ps(at(i));
+                let mut far = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, thr);
+                top = _mm512_mask_mov_ps(top, _mm512_cmp_ps_mask::<_CMP_GT_OQ>(a, top) & !far, a);
+                while far != 0 {
+                    let j = i + far.trailing_zeros() as usize;
+                    outliers.push((j, x[j]));
+                    far &= far - 1;
+                }
+            }
+            let amax = _mm512_reduce_max_ps(top);
+            let sx = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+            let inv = _mm512_set1_ps(1.0 / sx);
+            let mut lanes = [Vec::with_capacity(n / 64), Vec::with_capacity(if fine { n / 64 } else { 0 })];
+            let mut half = Vec::with_capacity(n / GROUP_SIZE);
+            let (lo, hi, less) = (_mm512_set1_ps(-0.5), _mm512_set1_ps(0.5), _mm512_set1_ps(FINE));
+            for i in (0..n).step_by(STEP) {
+                let mut q = [[_mm512_setzero_si512(); 16]; 2];
+                for j in 0..16 {
+                    let v = at(i + 16 * j);
+                    let near = !_mm512_cmp_ps_mask::<_CMP_GT_OQ>(_mm512_abs_ps(v), thr);
+                    let v = _mm512_mul_ps(v, inv);
+                    // the second operand comes back when either is NaN
+                    let c = _mm512_min_ps(_mm512_set1_ps(127.0), _mm512_max_ps(_mm512_set1_ps(-127.0), v));
+                    q[0][j] = _mm512_maskz_mov_epi32(near, round(c));
+                    if fine {
+                        let r = _mm512_min_ps(hi, _mm512_max_ps(lo, _mm512_sub_ps(v, _mm512_cvtepi32_ps(q[0][j]))));
+                        q[1][j] = _mm512_maskz_mov_epi32(near, round(_mm512_div_ps(r, less)));
+                    }
+                }
+                for g in 0..GROUPS {
+                    let first = _mm512_reduce_add_epi32(_mm512_add_epi32(q[0][2 * g], q[0][2 * g + 1]));
+                    let rest = _mm512_reduce_add_epi32(_mm512_add_epi32(q[1][2 * g], q[1][2 * g + 1]));
+                    half.push(1.5 * first as f32 + 1.5 * rest as f32 * FINE);
+                }
+                for (q, lanes) in q.iter().zip(&mut lanes).take(1 + usize::from(fine)) {
+                    let mut four = [Line([0; 64]); 4];
+                    let to = four.as_mut_ptr().cast::<__m128i>();
+                    for (j, v) in q.chunks_exact(4).enumerate() {
+                        // four numbers a lane of 32 bits, the first lowest: number 4 t + p is byte p of lane t
+                        let low = _mm512_set1_epi32(0xff);
+                        // no `map` here: the registers do not go through a function without the features
+                        let a = _mm512_packus_epi32(_mm512_and_si512(v[0], low), _mm512_and_si512(v[1], low));
+                        let b = _mm512_packus_epi32(_mm512_and_si512(v[2], low), _mm512_and_si512(v[3], low));
+                        let b = _mm512_packus_epi16(a, b);
+                        let b = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15), b);
+                        _mm_store_si128(to.add(j), _mm512_cvtepi32_epi8(b));
+                        _mm_store_si128(to.add(4 + j), _mm512_cvtepi32_epi8(_mm512_srli_epi32::<8>(b)));
+                        _mm_store_si128(to.add(8 + j), _mm512_cvtepi32_epi8(_mm512_srli_epi32::<16>(b)));
+                        _mm_store_si128(to.add(12 + j), _mm512_cvtepi32_epi8(_mm512_srli_epi32::<24>(b)));
+                    }
+                    lanes.extend_from_slice(&four);
+                }
+            }
+            Self { lanes, half, sx, outliers }
+        }
     }
 }
 
@@ -104,9 +196,9 @@ fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>, fine: Op
         }
         mats.push(Mat { codes: &s.bytes[..params], params: &s.bytes[params..params + s.rows * 4], rungs: &s.bytes[rungs..rungs + s.rows * stride], stride, gpr: cols / GROUP_SIZE });
     }
-    let acts = split_columns(&|i| xs[i], xs.len(), pool);
     let fine = fine.unwrap_or_else(self::fine);
-    let inputs: Vec<Input> = acts.iter().zip(xs).map(|(a, x)| Input::new(a, x, fine)).collect();
+    // SAFETY: `on` has seen the processor's features.
+    let inputs: Vec<Input> = xs.iter().map(|x| unsafe { Input::of(x, fine) }).collect();
     let mut first = vec![0usize; sets.len() + 1];
     for (i, s) in sets.iter().enumerate() {
         first[i + 1] = first[i] + s.rows;
@@ -128,7 +220,7 @@ fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>, fine: Op
                     // SAFETY: `on` asks for the features; the slices hold a whole row's groups.
                     unsafe { scales(&m.rungs[r * m.stride..(r + 1) * m.stride], tab, &mut sc) };
                     let put = |k: usize, raw: f32| {
-                        let act = &acts[xis[k]];
+                        let act = &inputs[xis[k]];
                         let mut v = raw * act.sx;
                         for &(j, x) in &act.outliers {
                             let (w, s) = q2tp_outlier(m.codes, r, m.gpr, j, &sc);
@@ -225,17 +317,17 @@ unsafe fn dots<const K: usize, const FINE_TOO: bool>(row: &[u8], xs: [&Input; K]
             let c3 = _mm512_and_si512(_mm512_srli_epi16::<6>(c), three);
             let s8 = _mm256_loadu_ps(sc.as_ptr().add(GROUPS * i));
             let s = _mm512_permutexvar_ps(twice, _mm512_castps256_ps512(s8));
-            let four = |x: *const i8| {
-                let mut d = _mm512_dpbusd_epi32(zero, c0, _mm512_loadu_si512(x.cast()));
-                d = _mm512_dpbusd_epi32(d, c1, _mm512_loadu_si512(x.add(64).cast()));
-                d = _mm512_dpbusd_epi32(d, c2, _mm512_loadu_si512(x.add(128).cast()));
-                d = _mm512_dpbusd_epi32(d, c3, _mm512_loadu_si512(x.add(192).cast()));
+            let four = |x: *const Line| {
+                let mut d = _mm512_dpbusd_epi32(zero, c0, _mm512_load_si512(x.cast()));
+                d = _mm512_dpbusd_epi32(d, c1, _mm512_load_si512(x.add(1).cast()));
+                d = _mm512_dpbusd_epi32(d, c2, _mm512_load_si512(x.add(2).cast()));
+                d = _mm512_dpbusd_epi32(d, c3, _mm512_load_si512(x.add(3).cast()));
                 _mm512_cvtepi32_ps(d)
             };
             for k in 0..K {
-                let mut d = four(xs[k].lanes[0].as_ptr().add(STEP * i));
+                let mut d = four(xs[k].lanes[0].as_ptr().add(4 * i));
                 if FINE_TOO {
-                    d = _mm512_fmadd_ps(four(xs[k].lanes[1].as_ptr().add(STEP * i)), less, d);
+                    d = _mm512_fmadd_ps(four(xs[k].lanes[1].as_ptr().add(4 * i)), less, d);
                 }
                 acc[k] = _mm512_fmadd_ps(d, s, acc[k]);
             }
@@ -256,6 +348,59 @@ unsafe fn dots<const K: usize, const FINE_TOO: bool>(row: &[u8], xs: [&Input; K]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The input made with the wide registers is the plain one, bit for bit: odd values, one far out, nothing but zeros.
+    #[test]
+    fn an_input_is_the_plain_one() {
+        if !on() {
+            eprintln!("skipped: no AVX-512 VBMI");
+            return;
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let mut all: Vec<Vec<f32>> = (0..40).map(|k| (0..2048 * (1 + k % 3)).map(|_| next() * next() * [1e-3, 1.0, 300.0][k % 3]).collect()).collect();
+        for (k, x) in all.iter_mut().enumerate() {
+            if k % 4 == 1 {
+                (x[5 * k], x[700 + k]) = (1e3 * x[5 * k].signum(), -2e3);
+            }
+            if k % 4 == 2 {
+                // halves, right between two numbers
+                let top = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                x.iter_mut().step_by(3).enumerate().for_each(|(i, v)| *v = (i % 254) as f32 * 0.5 * (top / 127.0));
+            }
+        }
+        all.push(vec![0.0; 2048]);
+        all.push((0..2048).map(|i| if i == 9 { f32::NAN } else { i as f32 }).collect());
+        for (k, x) in all.iter().enumerate() {
+            for fine in [true, false] {
+                let (a, b) = (Input::plain(x, fine), unsafe { Input::of(x, fine) });
+                assert_eq!((a.sx.to_bits(), a.outliers.len()), (b.sx.to_bits(), b.outliers.len()), "{k}");
+                assert!(a.outliers.iter().zip(&b.outliers).all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits()), "{k}");
+                assert!(a.half.iter().map(|v| v.to_bits()).eq(b.half.iter().map(|v| v.to_bits())), "{k} {fine}");
+                for (a, b) in a.lanes.iter().zip(&b.lanes) {
+                    assert!(a.iter().map(|l| l.0).eq(b.iter().map(|l| l.0)), "{k} {fine}");
+                }
+            }
+        }
+    }
+
+    /// `cargo test --release .. -- --ignored --nocapture what_an_input_takes`
+    #[test]
+    #[ignore]
+    fn what_an_input_takes() {
+        let x: Vec<f32> = (0..6144).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        let time = |f: &dyn Fn() -> f32| {
+            let t = std::time::Instant::now();
+            let s: f32 = (0..2000).map(|_| f()).sum();
+            (t.elapsed().as_secs_f64() * 1e6 / 2000.0, s)
+        };
+        println!("plain {:.1} us, wide {:.1} us", time(&|| Input::plain(&x, true).half[3]).0, time(&|| unsafe { Input::of(&x, true) }.half[3]).0);
+    }
 
     /// The kernels beside give the same numbers up to the order of their sums, with one, three and five inputs a matrix; with the
     /// second bits the numbers are those of the decoded weights.

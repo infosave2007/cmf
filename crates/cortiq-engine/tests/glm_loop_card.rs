@@ -31,6 +31,8 @@ const LAYERS: usize = 11;
 const SMALL: f32 = 0.5;
 /// What a rounding to f16, which the card's matrices go through, changes a number by.
 const DUST: f32 = 1.0 / 4096.0;
+/// So many roundings: which choice falls the other way, and how far that carries, differs from one to the next.
+const ROUGH: usize = 4;
 
 struct Rng(u64);
 
@@ -46,22 +48,22 @@ impl Rng {
     }
 }
 
-/// The files: as the card takes it, its numbers as f32, and those a rounding to f16 away, for how far the model itself carries such
-/// a difference.
-struct Two {
+/// The files: as the card takes it, its numbers as f32, and those a rounding to f16 away, several times, for how far the model
+/// itself carries such a difference.
+struct Files {
     tiled: CmfStreamWriter,
     plain: CmfStreamWriter,
-    rough: CmfStreamWriter,
+    rough: Vec<CmfStreamWriter>,
     rng: Rng,
     dust: Rng,
     /// Of the weights, over the root of a row's length.
     spread: f32,
 }
 
-impl Two {
+impl Files {
     fn vec(&mut self, name: &str, v: &[f32], shape: &[usize]) {
         let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-        for f in [&mut self.tiled, &mut self.plain, &mut self.rough] {
+        for f in [&mut self.tiled, &mut self.plain].into_iter().chain(&mut self.rough) {
             f.push(name, TensorDtype::F32, shape, &b).unwrap();
         }
     }
@@ -95,9 +97,11 @@ impl Two {
         self.tiled.push(name, dtype, &[rows, cols], &packed).unwrap();
         let b: Vec<u8> = back.iter().flat_map(|x| x.to_le_bytes()).collect();
         self.plain.push(name, TensorDtype::F32, &[rows, cols], &b).unwrap();
-        let dust = self.dust.normal(rows * cols, DUST);
-        let b: Vec<u8> = back.iter().zip(dust).flat_map(|(x, d)| (x * (1.0 + d)).to_le_bytes()).collect();
-        self.rough.push(name, TensorDtype::F32, &[rows, cols], &b).unwrap();
+        for f in &mut self.rough {
+            let dust = self.dust.normal(rows * cols, DUST);
+            let b: Vec<u8> = back.iter().zip(dust).flat_map(|(x, d)| (x * (1.0 + d)).to_le_bytes()).collect();
+            f.push(name, TensorDtype::F32, &[rows, cols], &b).unwrap();
+        }
     }
 
     fn glu(&mut self, p: &str, inter: usize, up: TensorDtype) {
@@ -150,7 +154,7 @@ struct Side {
 }
 
 /// The small model three times; its experts' first matrices in `up`.
-fn build(up: TensorDtype, spread: f32) -> [Side; 3] {
+fn build(up: TensorDtype, spread: f32) -> Vec<Side> {
     let tc = json!({
         "vocab_size": VOCAB, "hidden_size": DIM, "intermediate_size": 384, "moe_intermediate_size": 128, "num_hidden_layers": LAYERS,
         "num_attention_heads": 8, "routed_scaling_factor": 2.5, "kv_lora_rank": 64, "q_lora_rank": 256, "qk_rope_head_dim": 64,
@@ -168,8 +172,9 @@ fn build(up: TensorDtype, spread: f32) -> [Side; 3] {
     }))
     .unwrap();
     let at = |k: &str| std::env::temp_dir().join(format!("glm_loop_card_{}_{up:?}_{k}.cmf", std::process::id()));
-    let paths = [at("tiled"), at("plain"), at("rough")];
-    let mut w = Two { tiled: CmfStreamWriter::new(&paths[0], 1 << 18).unwrap(), plain: CmfStreamWriter::new(&paths[1], 1 << 18).unwrap(), rough: CmfStreamWriter::new(&paths[2], 1 << 18).unwrap(), rng: Rng(0x5EED_CAFE_BEEF_1234), dust: Rng(0xD057_D057_1234_5678), spread };
+    let paths: Vec<_> = ["tiled".into(), "plain".into()].into_iter().chain((0..ROUGH).map(|i| format!("rough{i}"))).map(|k: String| at(&k)).collect();
+    let mut to = paths.iter().map(|p| CmfStreamWriter::new(p, 1 << 18).unwrap());
+    let mut w = Files { tiled: to.next().unwrap(), plain: to.next().unwrap(), rough: to.collect(), rng: Rng(0x5EED_CAFE_BEEF_1234), dust: Rng(0xD057_D057_1234_5678), spread };
     w.mat("model.embed_tokens.weight", VOCAB, DIM, TensorDtype::Q8_2f);
     w.mat("lm_head.weight", VOCAB, DIM, TensorDtype::Q8_2f);
     w.norm("model.norm.weight", DIM);
@@ -193,13 +198,14 @@ fn build(up: TensorDtype, spread: f32) -> [Side; 3] {
     .unwrap();
     w.tiled.finish(&header, None, None).unwrap();
     w.plain.finish(&header, None, None).unwrap();
-    w.rough.finish(&header, None, None).unwrap();
-    paths.map(|p| {
-        let model = Arc::new(CmfModel::open(&p).unwrap());
-        let _ = std::fs::remove_file(&p);
+    w.rough.into_iter().for_each(|f| f.finish(&header, None, None).map(|_| ()).unwrap());
+    let side = |p: &std::path::PathBuf| {
+        let model = Arc::new(CmfModel::open(p).unwrap());
+        let _ = std::fs::remove_file(p);
         let (g, layers, cfg, _) = glm_loop::load(&model, &arch).unwrap();
         Side { g, layers, cfg }
-    })
+    };
+    paths.iter().map(side).collect()
 }
 
 struct Card<'a> {
@@ -222,15 +228,21 @@ static BAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new
 
 /// The rows' errors over the reference's spread: the median and the worst below bounds, the same best tokens but a few.
 /// `choice`: past the index's topk, where a random model has near ties at every choice and one that falls the other way is
-/// seen in all that follows. `rough`: the host's own answer with weights a rounding away; the card may not be much further off.
-fn check(label: &str, got: &[f32], (want, rough): (&[f32], &[f32]), choice: bool, small: bool) {
-    assert_eq!((got.len(), rough.len()), (want.len(), want.len()));
+/// seen in all that follows. `rough`: the host's own answers with weights a rounding away; the card may not be much further off than
+/// the furthest of them.
+fn check(label: &str, got: &[f32], (want, rough): (&[f32], Vec<&[f32]>), choice: bool, small: bool) {
+    assert!(got.len() == want.len() && rough.iter().all(|r| r.len() == want.len()));
     let far = |g: &[f32], w: &[f32]| (g.iter().zip(w).map(|(g, w)| (g - w) * (g - w)).sum::<f32>() / w.iter().map(|w| w * w).sum::<f32>()).sqrt();
-    let own: Vec<f32> = rough.chunks_exact(VOCAB).zip(want.chunks_exact(VOCAB)).map(|(r, w)| far(r, w)).collect();
     let best = |r: &[f32]| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
-    let own_same = rough.chunks_exact(VOCAB).zip(want.chunks_exact(VOCAB)).filter(|(r, w)| best(r) == best(w)).count();
-    let mut own_sorted = own.clone();
-    own_sorted.sort_by(f32::total_cmp);
+    let own: Vec<Vec<f32>> = rough
+        .iter()
+        .map(|r| {
+            let mut e: Vec<f32> = r.chunks_exact(VOCAB).zip(want.chunks_exact(VOCAB)).map(|(r, w)| far(r, w)).collect();
+            e.sort_by(f32::total_cmp);
+            e
+        })
+        .collect();
+    let own_same = rough.iter().map(|r| r.chunks_exact(VOCAB).zip(want.chunks_exact(VOCAB)).filter(|(r, w)| best(r) == best(w)).count()).min().unwrap();
     let (mut errs, mut same) = (Vec::new(), 0);
     for (g, w) in got.chunks_exact(VOCAB).zip(want.chunks_exact(VOCAB)) {
         assert!(g.iter().all(|x| x.is_finite()), "[{label}] numbers that are none");
@@ -241,7 +253,9 @@ fn check(label: &str, got: &[f32], (want, rough): (&[f32], &[f32]), choice: bool
     let mut sorted = errs.clone();
     sorted.sort_by(f32::total_cmp);
     let over = |v: &[f32]| v.iter().filter(|&&e| e > 0.1).count();
-    println!("glm_loop [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}, {} rows over 0.1; the host a rounding away: {:.2e}, {:.2e}, {}, best tokens {own_same}", sorted[n / 2], sorted[n - 1], over(&errs), own_sorted[n / 2], own_sorted[n - 1], over(&own));
+    let most = |i: usize| own.iter().map(|e| e[i]).fold(0.0, f32::max);
+    let (own_mid, own_worst, own_over) = (most(n / 2), most(n - 1), own.iter().map(|e| over(e)).max().unwrap());
+    println!("glm_loop [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}, {} rows over 0.1; the host a rounding away: {:.2e}, {:.2e}, {}, best tokens {own_same}", sorted[n / 2], sorted[n - 1], over(&errs), own_mid, own_worst, own_over);
     if sorted[n - 1] > 0.1 {
         println!("  by row: {}", errs.iter().map(|e| format!("{e:.1e}")).collect::<Vec<_>>().join(" "));
     }
@@ -254,8 +268,8 @@ fn check(label: &str, got: &[f32], (want, rough): (&[f32], &[f32]), choice: bool
         (sorted[n / 2] >= mid, "median"),
         (sorted[n - 1] >= worst, "worst"),
         (same + 1 + few < n, "best tokens"),
-        (sorted[n / 2] > 4.0 * own_sorted[n / 2], "median against the host's own"),
-        (over(&errs) > over(&own) + n / 8 + 2, "rows over 0.1 against the host's own"),
+        (sorted[n / 2] > 4.0 * own_mid, "median against the host's own"),
+        (over(&errs) > own_over + n / 8 + 2, "rows over 0.1 against the host's own"),
         (same + n / 8 + 2 < own_same, "best tokens against the host's own"),
     ];
     for (is, what) in bad {
@@ -319,29 +333,41 @@ fn the_card_answers_as_the_host() {
         if !which.is_empty() && (which == "q2tp") != (up == TensorDtype::Q2TiledP) || only.is_some_and(|o| o != spread) {
             continue;
         }
-        let [mut card, host, rough] = build(up, spread);
+        let mut files = build(up, spread);
+        let sides = files.split_off(1);
+        let mut card = files.remove(0);
         let all = |s: &Side, ids: &[u32]| {
             let _off = gpu::pause_gpu();
             glm_loop::all_logits(&s.g, &s.layers, &s.cfg, &mut State::new(&s.cfg, LAYERS), ids, Some(&pool), None)
         };
-        let want = [&host, &rough].map(|s| all(s, &ids));
-        let draft = [&host, &rough].map(|s| {
-            let _off = gpu::pause_gpu();
-            glm_loop::draft_logits(&s.g, &s.layers, &s.cfg, &ids, Some(&pool), true).unwrap()
-        });
-        let rows = |a: usize, b: usize| (&want[0][a * VOCAB..b * VOCAB], &want[1][a * VOCAB..b * VOCAB]);
+        let want: Vec<Vec<f32>> = sides.iter().map(|s| all(s, &ids)).collect();
+        let draft: Vec<Vec<f32>> = sides
+            .iter()
+            .map(|s| {
+                let _off = gpu::pause_gpu();
+                glm_loop::draft_logits(&s.g, &s.layers, &s.cfg, &ids, Some(&pool), true).unwrap()
+            })
+            .collect();
+        fn part(of: &[Vec<f32>], a: usize, b: usize) -> (&[f32], Vec<&[f32]>) {
+            (&of[0][a * VOCAB..b * VOCAB], of[1..].iter().map(|r| &r[a * VOCAB..b * VOCAB]).collect())
+        }
+        let rows = |a: usize, b: usize| part(&want, a, b);
         // another text, for conversations beside each other
         let other: Vec<u32> = ids.iter().map(|&i| (i * 7 + 3) % VOCAB as u32).collect();
-        let told = [&host, &rough].map(|s| all(s, &other));
+        let told: Vec<Vec<f32>> = sides.iter().map(|s| all(s, &other)).collect();
         let (small, mut plain) = (spread == SMALL, Vec::new());
-        for (slots, span) in [("100000", "2048"), ("24", "2048"), ("24", "128")] {
+        // the last one with a host so slow that all experts without a place go over the bus (CUDA; elsewhere there is no such choice)
+        let cuda = std::env::var("CMF_GPU").as_deref() == Ok("cuda");
+        let turns = [("100000", "2048", ""), ("24", "2048", ""), ("24", "128", ""), ("24", "2048", "100000")];
+        for (slots, span, slow) in turns.into_iter().take(if cuda { 4 } else { 3 }) {
             set("CMF_GLM_SLOTS", slots);
             set("CMF_GLM_ROWS", span);
+            set("CMF_GLM_HOST_US", slow);
             // a model of its own: the stack is built again
             if span != "2048" || slots != "100000" {
                 card = build(up, spread).into_iter().next().unwrap();
             }
-            let tag = |t: &str| format!("{up:?} of {spread}, {slots} places, {span} rows: {t}");
+            let tag = |t: &str| format!("{up:?} of {spread}, {slots} places, {span} rows{}: {t}", if slow.is_empty() { "" } else { ", by the bus" });
             let mut id = 1u64 << 40;
             let mut fresh = || {
                 id += 1;
@@ -365,20 +391,20 @@ fn the_card_answers_as_the_host() {
             // four conversations at once, twice: (text, its prompt, up to where, rows of a step)
             let plan = [(&ids, &want, 60, 110, 1), (&other, &told, 300, 325, 1), (&other, &told, 0, 60, 2), (&ids, &want, 200, 245, 3)];
             let short = [(&ids, &want, 9, 40, 1), (&other, &told, 33, 60, 1), (&other, &told, 21, 45, 2), (&ids, &want, 50, 62, 3)];
-            let talk = |c: Card, &(ids, want, prompt, end, by): &(&Vec<u32>, &[Vec<f32>; 2], usize, usize, usize)| {
+            let talk = |c: Card, &(ids, _, prompt, end, by): &(&Vec<u32>, &Vec<Vec<f32>>, usize, usize, usize)| {
                 if prompt > 0 {
                     c.run(&ids[..prompt], 0, 1);
                 }
                 let got: Vec<f32> = (prompt..end).step_by(by).flat_map(|p| c.run(&ids[p..p + by], p, by)).collect();
-                (got, [0, 1].map(|i| want[i][prompt * VOCAB..end * VOCAB].to_vec()), end > 64)
+                got
             };
             for (plan, what) in [(&plan, "of four"), (&short, "of four short ones")] {
                 let all: Vec<_> = std::thread::scope(|s| {
                     let t: Vec<_> = plan.iter().map(|p| (fresh(), p)).map(|(c, p)| s.spawn(move || talk(c, p))).collect();
                     t.into_iter().map(|t| t.join().unwrap()).collect()
                 });
-                for (i, (got, want, choice)) in all.iter().enumerate() {
-                    check(&tag(&format!("conversation {i} {what}")), got, (&want[0], &want[1]), *choice, small);
+                for (i, (got, &(_, want, prompt, end, _))) in all.iter().zip(plan).enumerate() {
+                    check(&tag(&format!("conversation {i} {what}")), got, part(want, prompt, end), end > 64, small);
                 }
             }
             // the draft layer after the stack has read up to `p`
@@ -393,7 +419,7 @@ fn the_card_answers_as_the_host() {
             for p in 250..270 {
                 let d = gpu::glm_loop_draft(&card.g, &card.layers, &card.cfg, c.id, ids[p], p, 2, None, |_| true);
                 assert_eq!(d.len(), 2, "the draft layer said nothing at {p}");
-                let [(t, sum), (rt, rsum)] = [0, 1].map(|i| best(&draft[i][(p - 1) * VOCAB..p * VOCAB]));
+                let ((t, sum), (rt, rsum)) = (best(&draft[0][(p - 1) * VOCAB..p * VOCAB]), best(&draft[1][(p - 1) * VOCAB..p * VOCAB]));
                 let as_host = |token: usize, chance: f32| usize::from(token == t && (chance - 1.0 / sum).abs() < 0.1 / sum);
                 n += 1;
                 near += as_host(d[0].0 as usize, d[0].1);
