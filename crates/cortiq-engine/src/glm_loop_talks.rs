@@ -97,7 +97,7 @@ impl Seats {
     /// Somebody who is being answered now would have to go for a new conversation of `end` positions; `more`: the seats and
     /// positions of others that come with it.
     pub fn crowded(&self, seq: u64, end: usize, more: (usize, usize)) -> bool {
-        let busy = |s: &&Seat| s.seq != NOBODY && s.seq != seq && s.used.is_some_and(|t| t.elapsed() < IDLE) && !parked(s.seq);
+        let busy = |s: &&Seat| s.seq != NOBODY && s.seq != seq && (reading(s.seq) || s.used.is_some_and(|t| t.elapsed() < IDLE) && !parked(s.seq));
         let (n, took) = self.list.iter().filter(busy).fold(more, |(n, c), s| (n + 1, c + s.cap));
         n >= self.list.len() || (n > 0 && took + self.wish(end) > self.pool)
     }
@@ -116,7 +116,7 @@ impl Seats {
         let i = match self.of(seq) {
             Some(i) => i,
             None if fresh => {
-                let i = (0..self.list.len()).filter(|&i| self.list[i].seq == NOBODY || !keep.contains(&self.list[i].seq)).min_by_key(|&i| (self.list[i].seq != NOBODY, !parked(self.list[i].seq), self.list[i].used))?;
+                let i = (0..self.list.len()).filter(|&i| self.list[i].seq == NOBODY || !keep.contains(&self.list[i].seq)).min_by_key(|&i| (self.list[i].seq != NOBODY, !parked(self.list[i].seq), reading(self.list[i].seq), self.list[i].used))?;
                 self.list[i] = Seat { seq, base: 0, cap: 0, used: None };
                 i
             }
@@ -154,7 +154,7 @@ impl Seats {
                 }
             }
             // the one idle longest goes
-            let gone = (0..self.list.len()).filter(|&j| j != i && self.list[j].cap > 0 && !keep.contains(&self.list[j].seq)).min_by_key(|&j| (!parked(self.list[j].seq), self.list[j].used));
+            let gone = (0..self.list.len()).filter(|&j| j != i && self.list[j].cap > 0 && !keep.contains(&self.list[j].seq)).min_by_key(|&j| (!parked(self.list[j].seq), reading(self.list[j].seq), self.list[j].used));
             match gone {
                 Some(j) => self.list[j] = Seat { seq: NOBODY, base: 0, cap: 0, used: None },
                 None => {
@@ -288,6 +288,32 @@ pub(crate) fn unpark(ids: &[u32], own: usize) -> Option<(u64, Vec<u32>)> {
 
 fn parked(seq: u64) -> bool {
     PARKED.lock().unwrap().iter().any(|p| p.0 == seq)
+}
+
+/// Conversations whose prompt is being read, from the first part to the last. A part of 8,192 rows takes longer than [`IDLE`],
+/// and two long prompts without room for both took each other's seat over and over.
+static READING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn reading(seq: u64) -> bool {
+    READING.lock().unwrap().contains(&seq)
+}
+
+struct Reads(u64);
+
+impl Reads {
+    fn of(seq: u64) -> Self {
+        READING.lock().unwrap().push(seq);
+        Self(seq)
+    }
+}
+
+impl Drop for Reads {
+    fn drop(&mut self) {
+        let mut r = READING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = r.iter().position(|&s| s == self.0) {
+            r.swap_remove(i);
+        }
+    }
 }
 
 /// Nobody goes on with this conversation.
@@ -595,6 +621,7 @@ impl<S: Stack> Card<S> {
             s
         };
         let (mut at, end, mut lost) = (0, pos0 + ids.len(), 0);
+        let _reads = (ids.len() > STEP).then(|| Reads::of(seq));
         while at < ids.len() {
             let left = ids.len() - at;
             if left <= STEP {
@@ -739,6 +766,26 @@ mod tests {
             assert!(all.windows(2).all(|w| w[0].1 <= w[1].0));
         }
         assert!(moved > 100, "{moved}");
+    }
+
+    #[test]
+    fn a_prompt_that_is_read_keeps_its_seat() {
+        let mut s = Seats::new(3, 4 * UNIT, 4 * UNIT);
+        let reads = Reads::of(911);
+        assert!(s.take(911, true, 2 * UNIT, &[911]).is_some());
+        // its last part took longer than anybody is waited for
+        s.list[0].used = Instant::now().checked_sub(IDLE * 8);
+        assert!(s.crowded(912, 2 * UNIT, (0, 0)), "both do not fit: the second waits");
+        assert!(!s.crowded(912, UNIT / 4, (0, 0)), "a short one fits beside it");
+        assert!(s.take(913, true, UNIT / 4, &[913]).is_some());
+        s.list[1].used = Some(Instant::now());
+        // somebody who needs more room gets that of the other one, though it was used later
+        assert!(s.take(914, true, UNIT / 4, &[914]).is_none_or(|_| s.held().contains(&911)));
+        drop(reads);
+        s.list[0].used = Instant::now().checked_sub(IDLE * 8);
+        s.leave(913);
+        s.leave(914);
+        assert!(!s.crowded(912, 2 * UNIT, (0, 0)), "read and left alone");
     }
 
     #[test]
