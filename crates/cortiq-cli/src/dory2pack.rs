@@ -47,9 +47,16 @@ fn parse_profile(s: &str) -> anyhow::Result<(Quant, &'static str, QuantType)> {
     })
 }
 
-/// Matrices that go on the file's codec; everything else stays exact.
-fn is_matrix(name: &str, shape: &[usize]) -> bool {
+/// Matrices that go on the file's codec; everything else stays exact (the loop tables above all: at 4 bits they cost
+/// more perplexity, 15.63 -> 16.36, than all the matrices but the head).
+pub fn is_matrix(name: &str, shape: &[usize]) -> bool {
     shape.len() == 2 && name.ends_with(".weight") && !name.ends_with(".a_proj.weight") && !name.ends_with(".b_proj.weight") && !name.ends_with(".conv1d.weight")
+}
+
+/// The codec of matrix `name` in a file of `q`. The head of a q4tp file is q8_2f: 186 MB, and the file's perplexity
+/// over wikitext is 15.16 with it, 15.63 without (f16 14.72, q8_2f 14.76); no other group of matrices moved it by 0.15.
+pub fn codec_of(q: Quant, name: &str) -> Quant {
+    if q == Quant::Q4TiledP && name == "lm_head.weight" { Quant::Q8_2f } else { q }
 }
 
 fn exact_dtype(src: &str) -> anyhow::Result<TensorDtype> {
@@ -278,7 +285,7 @@ pub fn convert(dir: &Path, quant: &str, output: &str) -> anyhow::Result<()> {
         let (_, m) = src.get(raw)?;
         // depthwise taps `[channels, 1, kernel]` → `[channels, kernel]`
         let shape = if m.shape.len() == 3 && m.shape[1] == 1 { vec![m.shape[0], m.shape[2]] } else { m.shape.clone() };
-        let codec = is_matrix(&name, &shape).then(|| tensor_quant_override(&name).unwrap_or(codec));
+        let codec = is_matrix(&name, &shape).then(|| tensor_quant_override(&name).unwrap_or(codec_of(codec, &name)));
         jobs.push(Job::Copy { name, src: raw.clone(), shape, codec });
     }
     jobs.extend(baked);
@@ -399,6 +406,9 @@ mod tests {
             assert!(!is_matrix(n, &[96, 3072]), "{n}");
         }
         assert!(!is_matrix("model.layers.0.norm.weight", &[3072]));
+        assert!(!is_matrix("model.layers.20.cond", &[10, 9472]));
+        assert_eq!(codec_of(Quant::Q4TiledP, "lm_head.weight"), Quant::Q8_2f);
+        assert_eq!(codec_of(Quant::Q4TiledP, "model.embed_tokens.weight"), Quant::Q4TiledP);
     }
 
     #[test]

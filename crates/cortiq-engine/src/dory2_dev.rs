@@ -35,6 +35,8 @@ pub(crate) trait Board: Copy + Send + Sync + 'static {
     type Mat: Send;
     type Disp: Send + Sync;
     type Kernels: Send;
+    /// Recorded dispatches the device can be given.
+    type Cmd: Send;
     const NAME: &'static str;
     fn talks() -> &'static Talks<Dev<Self>, Seq<Self>>;
     /// Rows of a prompt's call.
@@ -56,9 +58,12 @@ pub(crate) trait Board: Copy + Send + Sync + 'static {
     /// Bytes of one buffer to another: (from, at, to, at, how many).
     fn copy(self, list: &[(&Self::Buf, u64, &Self::Buf, u64, u64)]);
     fn zero(self, list: &[&Self::Buf]);
-    /// The dispatches in order, then the first numbers of a buffer (through its staging) for the host.
+    /// The dispatches in order, and the first bytes of a buffer into its staging: (from, staging, how many).
     #[allow(clippy::type_complexity)]
-    fn go(self, steps: &mut dyn Iterator<Item = (&Self::Disp, [u32; 3])>, read: Option<(&Self::Buf, &Self::Buf, &mut [f32])>) -> Res<()>;
+    fn cmd(self, steps: &mut dyn Iterator<Item = (&Self::Disp, [u32; 3])>, copy: Option<(&Self::Buf, &Self::Buf, u64)>) -> Res<Self::Cmd>;
+    /// Gives the device a list. With `read` the numbers of the staging buffer are waited for, and `meanwhile` is what
+    /// the host does until then.
+    fn go(self, cmd: Self::Cmd, read: Option<(&Self::Buf, &mut [f32])>, meanwhile: &mut dyn FnMut()) -> Res<()>;
     /// Until what was submitted is done.
     fn wait(self);
 }
@@ -73,9 +78,9 @@ fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-/// `k` rows in dispatches of two to four: (from, how many). 5 = 3 + 2, no row is left alone.
-pub(crate) fn split(k: usize) -> impl Iterator<Item = (usize, usize)> {
-    let parts = k.div_ceil(4).max(1);
+/// `k` rows in dispatches of two to `most`: (from, how many). 5 = 3 + 2 under four, no row is left alone.
+pub(crate) fn split(k: usize, most: usize) -> impl Iterator<Item = (usize, usize)> {
+    let parts = k.div_ceil(most).max(1);
     (0..parts).map(move |i| (i * k / parts, (i + 1) * k / parts - i * k / parts))
 }
 
@@ -246,6 +251,13 @@ struct PlanStep<B: Board> {
     keys: Keys,
 }
 
+/// A list recorded before its call came: that of the call before it, at the next position.
+struct Next<B: Board> {
+    plan: Arc<Vec<PlanStep<B>>>,
+    grids: Vec<[u32; 3]>,
+    cmd: B::Cmd,
+}
+
 pub(crate) struct Dev<B: Board> {
     ks: B::Kernels,
     chunk: usize,
@@ -258,6 +270,7 @@ pub(crate) struct Dev<B: Board> {
     loops: HashMap<usize, Arc<LoopD<B>>>,
     s: Scratch<B>,
     plans: HashMap<PlanKey, Arc<Vec<PlanStep<B>>>>,
+    next: Option<Next<B>>,
 }
 
 struct Slot<B: Board> {
@@ -395,6 +408,7 @@ fn build<B: Board>(b: B, m: &Dory2) -> Res<Dev<B>> {
         loops: HashMap::new(),
         s,
         plans: HashMap::new(),
+        next: None,
     })
 }
 
@@ -733,18 +747,33 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
         Want::All => d.s.logits_k.as_ref().map(|l| (l, k)),
     };
     logits.resize(from + read.map_or(0, |r| r.1) * cf.vocab, 0.0);
-    let mut steps = plan.iter().map(|st| {
-        // as many keys as the longest row has: the plan outlives a position
-        let keys = parts.get(st.part).map_or(0, |p| p.pos + st.from + st.n);
-        let grid = match st.keys {
-            Keys::None => [st.x, st.y, 1],
-            Keys::Score => [(keys as u32).div_ceil(32), st.y, st.n as u32],
-            Keys::Sum => [((cf.nk * (keys / 8).clamp(1, PIECES) * cf.hd / 8) as u32).div_ceil(32), st.y, 1],
-        };
-        (&st.d, grid)
-    });
-    b.go(&mut steps, read.map(|(l, _)| (&l[0], &l[1], &mut logits[from..])))?;
-    drop(steps);
+    // as many keys as the longest row has: the plan outlives a position, `ahead` rows on. The workgroups of the scores
+    // by eights, so that a list recorded ahead fits most calls: a key past a row's own is none of its business
+    let grids = |ahead: usize| -> Vec<[u32; 3]> {
+        plan.iter()
+            .map(|st| {
+                let keys = parts.get(st.part).map_or(0, |p| p.pos + ahead + st.from + st.n);
+                match st.keys {
+                    Keys::None => [st.x, st.y, 1],
+                    Keys::Score => [(keys as u32).div_ceil(256) * 8, st.y, st.n as u32],
+                    Keys::Sum => [((cf.nk * (keys / 8).clamp(1, PIECES) * cf.hd / 8) as u32).div_ceil(32), st.y, 1],
+                }
+            })
+            .collect()
+    };
+    let cmd = |grids: &[[u32; 3]]| b.cmd(&mut plan.iter().map(|s| &s.d).zip(grids.iter().copied()), read.map(|(l, k)| (&l[0], &l[1], (k * cf.vocab * 4) as u64)));
+    let now = grids(0);
+    let list = match d.next.take() {
+        Some(n) if Arc::ptr_eq(&n.plan, &plan) && n.grids == now => n.cmd,
+        _ => cmd(&now)?,
+    };
+    // an answer's next step is most often this one a row on: its list is recorded while the device works on this one
+    let mut next = None;
+    b.go(list, read.map(|(l, _)| (&l[1], &mut logits[from..])), &mut || {
+        let g = grids(1);
+        next = cmd(&g).ok().map(|cmd| Next { plan: plan.clone(), grids: g, cmd });
+    })?;
+    d.next = next;
     for p in parts.iter_mut() {
         if p.snap {
             p.seq.ahead = p.ids.len();
@@ -806,7 +835,9 @@ fn prompt<B: Board>(b: B, t: &Talk<Dev<B>, Seq<B>>, m: &Dory2, id: u64, ids: &[u
             seq.set_mark(b, m);
         }
         let mut d = t.card.dev.lock().unwrap();
-        let mut k = (ids.len() - at).min(d.chunk);
+        // the answers of others wait for a chunk: a shorter one while there are any
+        let most = if t.card.passes.others(id) > 0 { (d.chunk / 4).clamp(d.chunk.min(32), d.chunk) } else { d.chunk };
+        let mut k = (ids.len() - at).min(most);
         if let Some(p) = mark.filter(|&p| p > pos && p < pos + k) {
             k = p - pos;
         }
@@ -837,7 +868,9 @@ pub(crate) fn reset<B: Board>(id: u64) {
 pub(crate) fn drop_talk<B: Board>(id: u64) {
     if let Some(t) = B::talks().remove(id) {
         // called while a panic unwinds too: a poisoned lock is no reason to abort
-        t.card.dev.lock().unwrap_or_else(|e| e.into_inner()).plans.retain(|k, _| k.1.iter().all(|x| x.0 != id));
+        let mut d = t.card.dev.lock().unwrap_or_else(|e| e.into_inner());
+        d.next = None;
+        d.plans.retain(|k, _| k.1.iter().all(|x| x.0 != id));
     }
 }
 

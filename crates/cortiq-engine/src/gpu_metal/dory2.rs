@@ -46,6 +46,7 @@ impl Board for Metal {
     type Mat = Arc<Mat>;
     type Disp = Disp;
     type Kernels = Kernels;
+    type Cmd = (metal::CommandBuffer, Option<Buffer>);
     const NAME: &'static str = "Metal";
 
     fn talks() -> &'static Talks<Dev<Self>, Seq<Self>> {
@@ -60,9 +61,8 @@ impl Board for Metal {
         let c = self.0;
         let model = m.file.as_ref().ok_or("a model that is not a file")?;
         let (file, _) = file_buffer(c, model).ok_or("the file's mapping does not fit the device")?;
-        let text = std::env::var("CMF_D2_MSL").ok().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or(MSL.into()); // TODO dev
-        let head = text.find("struct Pt").unwrap_or(0);
-        let src = text[..head].to_string() + &expand(&text[head..], m, |k, v| format!("constant uint {k} = {v};\n"), |k, v| format!("constant float {k} = {v:e}f;\n"));
+        let head = MSL.find("struct Pt").unwrap_or(0);
+        let src = MSL[..head].to_string() + &expand(&MSL[head..], m, |k, v| format!("constant uint {k} = {v};\n"), |k, v| format!("constant float {k} = {v:e}f;\n"));
         let opts = metal::CompileOptions::new();
         opts.set_language_version(metal::MTLLanguageVersion::V3_0);
         let lib = c._device.new_library_with_source(&src, &opts).map_err(|e| format!("dory2 MSL compile: {e}"))?;
@@ -119,7 +119,7 @@ impl Board for Metal {
                 out.push((Disp::Mul { file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), ones: ks.ones.clone(), k }, 0, 0));
                 continue;
             }
-            for (from, n) in split(k) {
+            for (from, n) in split(k, 4) {
                 {
                     let name = if matches!(**m, Mat::Q4 { .. }) { FEW_Q4[n - 2] } else { FEW_Q8[n - 2] };
                     out.push((Disp::Few { pso: ks.pso[name].clone(), file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), from }, 0, 0));
@@ -143,7 +143,8 @@ impl Board for Metal {
         }
     }
 
-    fn go(self, steps: &mut dyn Iterator<Item = (&Disp, [u32; 3])>, read: Option<(&Buffer, &Buffer, &mut [f32])>) -> Res<()> {
+    // the host reads the buffer itself: no staging
+    fn cmd(self, steps: &mut dyn Iterator<Item = (&Disp, [u32; 3])>, copy: Option<(&Buffer, &Buffer, u64)>) -> Res<Self::Cmd> {
         let c = self.0;
         metal::objc::rc::autoreleasepool(|| {
             let cmd = c.queue.new_command_buffer();
@@ -193,14 +194,20 @@ impl Board for Metal {
                 }
             }
             enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
-            if cmd.status() != metal::MTLCommandBufferStatus::Completed {
-                return Err("the command buffer failed".into());
-            }
-            Ok(())
-        })?;
-        if let Some((b, _, out)) = read {
+            Ok((cmd.to_owned(), copy.map(|(from, ..)| from.clone())))
+        })
+    }
+
+    fn go(self, (cmd, from): Self::Cmd, read: Option<(&Buffer, &mut [f32])>, meanwhile: &mut dyn FnMut()) -> Res<()> {
+        cmd.commit();
+        if read.is_some() {
+            meanwhile();
+        }
+        cmd.wait_until_completed();
+        if cmd.status() != metal::MTLCommandBufferStatus::Completed {
+            return Err("the command buffer failed".into());
+        }
+        if let (Some(b), Some((_, out))) = (from, read) {
             out.copy_from_slice(unsafe { std::slice::from_raw_parts(b.contents() as *const f32, out.len()) });
         }
         Ok(())

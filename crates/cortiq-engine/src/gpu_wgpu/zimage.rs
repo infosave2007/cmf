@@ -969,11 +969,16 @@ pub struct MmCfg {
     /// 16-row gate/up panels the epilogue pairs: plane row `r` reads tensor
     /// row `(r / 32)·16 + r % 16`, plus `n / 2` in the odd (up) panels.
     pub q4h: bool,
+    /// The weight operand is a q8_2f tensor's bytes (binding 0 as
+    /// `vec4<u32>`): staged as they are, whole numbers f16 holds exactly.
+    /// The row scales (binding 5) go onto the f32 output; the column field is
+    /// already in the activations. Needs `bk == 32` and `bn` = the thread count.
+    pub q8: bool,
 }
 
 impl MmCfg {
     pub const fn new(bm: u32, bn: u32, bk: u32, wm: u32, wn: u32, epi: Epi) -> Self {
-        Self { bm, bn, bk, wm, wn, epi, direct: false, acc16_probe: false, stages: 1, conv: 0, acc16: 0, bits: 0, frag: 16, dscale: false, q4: false, a32: false, q4h: false }
+        Self { bm, bn, bk, wm, wn, epi, direct: false, acc16_probe: false, stages: 1, conv: 0, acc16: 0, bits: 0, frag: 16, dscale: false, q4: false, a32: false, q4h: false, q8: false }
     }
     pub fn valid(&self) -> bool {
         let nt = self.wm * self.wn * 32;
@@ -983,7 +988,10 @@ impl MmCfg {
         if self.q4h && (!self.q4 || !self.epi.is_swiglu()) {
             return false;
         }
-        if self.q4
+        if self.q8 && (self.q4 || self.epi != Epi::F32) {
+            return false;
+        }
+        if (self.q4 || self.q8)
             && (self.bk != 32
                 || self.bn != nt
                 || self.direct
@@ -1067,6 +1075,7 @@ impl MmCfg {
             + if self.q4 { "_q4" } else { "" }
             + if self.a32 { "_a32" } else { "" }
             + if self.q4h { "_q4h" } else { "" }
+            + if self.q8 { "_q8" } else { "" }
     }
     /// Workgroup-shared bytes this variant declares.
     pub fn shared_bytes(&self) -> u32 {
@@ -1134,7 +1143,10 @@ pub fn mm_src(g: MmCfg) -> String {
         let _ = writeln!(s, "@group(0) @binding(0) var<storage, read> wt: array<f16>;");
         let _ = writeln!(s, "@group(0) @binding(1) var<storage, read> act: array<f16>;");
     } else {
-        if g.q4 {
+        if g.q8 {
+            let _ = writeln!(s, "@group(0) @binding(0) var<storage, read> wt: array<vec4<u32>>;");
+            let _ = writeln!(s, "@group(0) @binding(5) var<storage, read> rsc: array<f32>;");
+        } else if g.q4 {
             let _ = writeln!(s, "@group(0) @binding(0) var<storage, read> wt: array<vec4<u32>>;");
             // The q4tp tensor's words, bytes and 5-bit group scale codes
             // (layout as `q4tp_dq_f16` reads it).
@@ -1403,7 +1415,10 @@ fn qcode(cb0: u32, g: u32) -> u32 {{ let bit = g * 5u; let cb = cb0 + (bit >> 3u
                 format!("wt[({kt} * {bk}u + (tid + {o}u) / {wpn}u) * p.cw + n0 / 32u + (tid + {o}u) % {wpn}u]", bk = g.bk, wpn = g.bn / 32)
             }
         };
-        if g.q4 {
+        if g.q8 {
+            let _ = writeln!(s, "  let qrow = (n0 + tid) * (p.k / 16u);");
+            let _ = writeln!(s, "  var rq = wt[qrow];\n  var rq2 = wt[qrow + 1u];");
+        } else if g.q4 {
             let _ = writeln!(s, "  let qgpr = p.k / 32u;");
             if g.q4h {
                 let _ = writeln!(s, "  let qpl = n0 + tid;");
@@ -1433,7 +1448,7 @@ fn qcode(cb0: u32, g: u32) -> u32 {{ let bit = g * 5u; let cb = cb0 + (bit >> 3u
             mm_loop_2stage(&mut s, g, nt, tm, tn, fm, fnn, lds, vpr, la, lb);
         } else {
             let _ = writeln!(s, "  for (var kt = 0u; kt < nkt; kt = kt + 1u) {{");
-            for (arr, reg, cnt) in [("sa", "ra", la), ("sb", "rb", if g.bits != 0 || g.q4 { 0 } else { lb })] {
+            for (arr, reg, cnt) in [("sa", "ra", la), ("sb", "rb", if g.bits != 0 || g.q4 || g.q8 { 0 } else { lb })] {
                 for t in 0..cnt {
                     if g.a32 && arr == "sa" {
                         let _ = writeln!(
@@ -1449,6 +1464,21 @@ fn qcode(cb0: u32, g: u32) -> u32 {{ let bit = g * 5u; let cb = cb0 + (bit >> 3u
                         o = t * nt
                     );
                 }
+            }
+            if g.q8 {
+                let _ = writeln!(s, "    {{ let d = tid * {lds}u;");
+                for j in 0..8 {
+                    let (reg, comp) = (["rq", "rq2"][j / 4], ["x", "y", "z", "w"][j % 4]);
+                    let e = j * 4;
+                    let _ = writeln!(
+                        s,
+                        "      {{ let b = vec4<f16>(unpack4xI8({reg}.{comp})); sb[d + {e}u] = b.x; sb[d + {}u] = b.y; sb[d + {}u] = b.z; sb[d + {}u] = b.w; }}",
+                        e + 1,
+                        e + 2,
+                        e + 3
+                    );
+                }
+                let _ = writeln!(s, "    }}");
             }
             // q4tp: this thread's row, the slice's 32 columns, one scale
             if g.q4 {
@@ -1502,7 +1532,9 @@ fn qcode(cb0: u32, g: u32) -> u32 {{ let bit = g * 5u; let cb = cb0 + (bit >> 3u
                     );
                 }
             }
-            if g.q4 {
+            if g.q8 {
+                let _ = writeln!(s, "      rq = wt[qrow + 2u * kt + 2u];\n      rq2 = wt[qrow + 2u * kt + 3u];");
+            } else if g.q4 {
                 let _ = writeln!(s, "      rq = wt[qrow * qgpr + kt + 1u];");
                 let _ = writeln!(s, "      rc = qcode(qcb, kt + 1u);");
             } else if g.bits != 0 {
@@ -1585,6 +1617,11 @@ fn qcode(cb0: u32, g: u32) -> u32 {{ let bit = g * 5u; let cb = cb0 + (bit >> 3u
                             j * fr
                         );
                     }
+                }
+                if g.q8 {
+                    // a lane's share of the subgroup's block, by its rows' scales
+                    let _ = writeln!(s, "  storageBarrier();\n  let lane = tid - sg * 32u;");
+                    let _ = writeln!(s, "  for (var e = lane; e < {}u; e = e + 32u) {{ let c = e % {tn}u; let oi = (orow + e / {tn}u) * ldo + ocol + c; outp[oi] = outp[oi] * rsc[n0 + wx * {tn}u + c]; }}", tm * tn);
                 }
             } else {
                 // Metal's simdgroup matrices take no scalar product: store

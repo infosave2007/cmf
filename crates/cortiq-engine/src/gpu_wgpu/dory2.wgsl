@@ -370,3 +370,22 @@ fn d2_fin(@builtin(global_invocation_id) id: vec3<u32>) {
 fn d2_last(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x < HID4) { z[id.x] = xr[(pt.first + pt.count - 1u) * HID4 + id.x]; }
 }
+
+// x for the matrix units: f16 under the call's scale and a matrix's column field, zeros after its last row.
+@group(0) @binding(46) var<uniform> hp: vec4<u32>;
+@group(0) @binding(47) var<storage, read> hx: array<vec4<f32>>;
+@group(0) @binding(48) var<storage, read> hf: array<vec4<f32>>;
+@group(0) @binding(49) var<storage, read> hs: array<f32>;
+@group(0) @binding(50) var<storage, read_write> hy: array<vec4<u32>>;
+@compute @workgroup_size(64)
+fn d2_half(@builtin(global_invocation_id) id: vec3<u32>) {
+    let e = id.x;
+    if (e >= hp.x) { return; }
+    let i = id.y * hp.x + e;
+    if (id.y >= hp.y) {
+        hy[i] = vec4<u32>(0u);
+        return;
+    }
+    let s = select(1.0, hs[0], hs[0] > 0.0);
+    hy[i] = halves(hx[2u * i] * hf[2u * e] * s, hx[2u * i + 1u] * hf[2u * e + 1u] * s);
+}

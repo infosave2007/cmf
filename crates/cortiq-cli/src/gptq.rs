@@ -1658,7 +1658,13 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let quant_of = |name: &str| crate::convert::effective_quant(&arch, o.profile, name);
+    let dory2 = arch.arch_name == cortiq_engine::dory2::ARCH;
+    let quant_of = |name: &str| {
+        let q = crate::convert::effective_quant(&arch, o.profile, name);
+        if dory2 { crate::convert::tensor_quant_override(name).unwrap_or(crate::dory2pack::codec_of(q, name)) } else { q }
+    };
+    // what an architecture's own packer keeps exact, whatever its shape
+    let exact = |e: &cortiq_core::format::TensorEntry| crate::convert::keeps_float(&e.name) || (dory2 && !crate::dory2pack::is_matrix(&e.name, &e.shape));
     anyhow::ensure!(
         o.also_q2tp.is_none() || (o.profile == Quant::Q4TiledP && !o.act_order && o.channel_scale == 0.0 && o.refine_iters == 0),
         "--also-output q2tp=PATH goes with a plain --codec q4tp run (no --act-order, --channel-scale or --refine)"
@@ -1677,7 +1683,7 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
             && !keep
             && float_src
             && matches!(quant_of(&entry.name), Quant::Q4TiledP | Quant::Q2TiledP)
-            && !crate::convert::keeps_float(&entry.name)
+            && !exact(entry)
         {
             cand.push(slot);
         } else {
@@ -2208,7 +2214,7 @@ pub(crate) fn run_quantize_gptq_tiled(o: &GptqTiledOpts) -> anyhow::Result<()> {
             entry.dtype,
             TensorDtype::F16 | TensorDtype::F32 | TensorDtype::Bf16
         );
-        let (dtype, data) = if two_d && float_src && !crate::convert::keeps_float(&entry.name) {
+        let (dtype, data) = if two_d && float_src && !exact(entry) {
             let mut w = vec![0f32; entry.shape[0] * entry.shape[1]];
             dequant_tensor(entry, model.entry_bytes(entry), &mut w)
                 .map_err(|e| anyhow::anyhow!("{}: {e}", entry.name))?;

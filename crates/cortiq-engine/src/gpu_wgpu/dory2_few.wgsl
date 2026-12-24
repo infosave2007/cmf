@@ -1,6 +1,9 @@
-// W x for K = 2 .. 4 rows of x at once on 32-lane subgroups (`gpu_wgpu/dory2.rs`): a weight is read and taken apart
-// once for all of them. Two rows of W a subgroup, eight subgroups a group. A line behind `//@k ` stands for one a row
-// of x ({K}), behind `//@u ` for one a step of the loop's body ({U}), behind `//@uk ` for one a pair.
+// W x for K = 2 .. 8 rows of x at once on 32-lane subgroups (`gpu_wgpu/dory2.rs`): a weight is read and taken apart
+// once for all of them. Sixteen rows of W a group. A line behind `//@k ` stands for one a row of x ({K}), behind
+// `//@r ` for one of four rows of W a subgroup ({R}), behind `//@p ` of two, behind `//@rk ` and the like for one a
+// pair. Neighbour lanes read neighbour words, of W and of x: a warp's load is a few lines then. No step of a loop is
+// unrolled: the fewer registers a warp holds, the more of them wait for memory at once (RTX 3060: 27.7 ms a pass of
+// four rows over q8_2f, 36.8 unrolled by two).
 struct FewU { rows: u32, cols: u32, first: u32, pad: u32 };
 @group(0) @binding(0) var<storage, read> fw: array<u32>;
 @group(0) @binding(1) var<storage, read> fx: array<vec4<f32>>;
@@ -8,93 +11,67 @@ struct FewU { rows: u32, cols: u32, first: u32, pad: u32 };
 @group(0) @binding(3) var<uniform> fu: FewU;
 @group(0) @binding(4) var<storage, read> fcs: array<vec4<f32>>;   // q8_2f: the column field
 @group(0) @binding(5) var<storage, read> frs: array<f32>;         // and the row scales
-@group(0) @binding(6) var<storage, read> fw4: array<vec4<u32>>;   // the weights again, a q4tp group a word
 
-fn few_put(r: u32, a: vec4<f32>, b: vec4<f32>, sa: f32, sb: f32) {
-    //@k fy[(fu.first + {K}u) * fu.rows + r] = a[{K}] * sa;
-    //@k fy[(fu.first + {K}u) * fu.rows + r + 1u] = b[{K}] * sb;
+// a small whole number becomes a float in the bits of 2^23 + n: the card's conversions are slower than its sums
+fn few_byte(w: u32) -> vec4<f32> {
+    let v = w ^ 0x80808080u;
+    return bitcast<vec4<f32>>(vec4<u32>(v & 0xFFu, (v >> 8u) & 0xFFu, (v >> 16u) & 0xFFu, v >> 24u) | vec4<u32>(0x4B000000u)) - 8388736.0;
+}
+fn few_nib(w: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(vec4<u32>(w & 0xFu, (w >> 4u) & 0xFu, (w >> 8u) & 0xFu, (w >> 12u) & 0xFu) | vec4<u32>(0x4B000000u)) - 8388616.0;
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(128)
 fn d2_few8(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32,
            @builtin(subgroup_invocation_id) lane: u32) {
-    let r0 = (wid.x * 8u + lid / 32u) * 2u;
+    let r0 = wid.x * 16u + lid / 32u * 4u;
     let words = fu.cols / 4u;
-    let w0 = r0 * words;
-    let w1 = w0 + words;
+    //@r let w{R} = (r0 + {R}u) * words;
+    //@rk var a{R}{K} = 0.0;
     //@k let at{K} = (fu.first + {K}u) * words;
-    var a = vec4<f32>(0.0);
-    var b = vec4<f32>(0.0);
-    var i = lane;
-    loop {
-        if (i + 96u >= words) { break; }
-        //@u let p{U} = fw[w0 + i + {U}u * 32u];
-        //@u let q{U} = fw[w1 + i + {U}u * 32u];
-        //@u let c{U} = fcs[i + {U}u * 32u];
-        //@uk let x{U}{K} = fx[at{K} + i + {U}u * 32u] * c{U};
-        //@u let f{U} = vec4<f32>(unpack4xI8(p{U}));
-        //@u let g{U} = vec4<f32>(unpack4xI8(q{U}));
-        //@uk a[{K}] += dot(f{U}, x{U}{K});
-        //@uk b[{K}] += dot(g{U}, x{U}{K});
-        i += 128u;
-    }
-    loop {
-        if (i >= words) { break; }
+    for (var i = lane; i < words; i += 32u) {
         let c = fcs[i];
-        let f = vec4<f32>(unpack4xI8(fw[w0 + i]));
-        let g = vec4<f32>(unpack4xI8(fw[w1 + i]));
         //@k let x{K} = fx[at{K} + i] * c;
-        //@k a[{K}] += dot(f, x{K});
-        //@k b[{K}] += dot(g, x{K});
-        i += 32u;
+        //@r let f{R} = few_byte(fw[w{R} + i]);
+        //@rk a{R}{K} += dot(f{R}, x{K});
     }
-    a = subgroupAdd(a);
-    b = subgroupAdd(b);
-    if (lane == 0u) { few_put(r0, a, b, frs[r0], frs[r0 + 1u]); }
+    //@rk a{R}{K} = subgroupAdd(a{R}{K});
+    if (lane == 0u) {
+        //@rk fy[(fu.first + {K}u) * fu.rows + r0 + {R}u] = a{R}{K} * frs[r0 + {R}u];
+    }
 }
 
-// the scale of group g of row r: 2^(lo + code * step), five bits a code
-fn few_scale(r: u32, g: u32, p: vec2<f32>) -> f32 {
-    let gpr = fu.cols / 32u;
-    let bit = (fu.rows * gpr * 16u + fu.rows * 4u + r * ((gpr * 5u + 7u) / 8u)) * 8u + g * 5u;
+// The scale of a group of 32 columns: 2^(lo + code * step), five bits a code from bit `at` on.
+fn few_scale(at: u32, g: u32, p: vec2<f32>) -> f32 {
+    let bit = at + g * 5u;
     let sh = bit & 31u;
     var v = fw[bit >> 5u] >> sh;
     if (sh > 27u) { v |= fw[(bit >> 5u) + 1u] << (32u - sh); }
     return exp2(p.x + f32(v & 31u) * p.y);
 }
-fn few_nib(w: u32) -> vec4<f32> { return vec4<f32>(unpack4xU8(w & 0x0F0F0F0Fu)) - 8.0; }
 
 @compute @workgroup_size(256)
 fn d2_few4(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32,
            @builtin(subgroup_invocation_id) lane: u32) {
-    let r0 = (wid.x * 8u + lid / 32u) * 2u;
-    let gpr = fu.cols / 32u;
-    let p0 = unpack2x16float(fw[fu.rows * gpr * 4u + r0]);
-    let p1 = unpack2x16float(fw[fu.rows * gpr * 4u + r0 + 1u]);
-    //@k let at{K} = (fu.first + {K}u) * gpr * 8u;
-    var a = vec4<f32>(0.0);
-    var b = vec4<f32>(0.0);
-    for (var g = lane; g < gpr; g += 32u) {
-        let p = fw4[r0 * gpr + g];
-        let q = fw4[(r0 + 1u) * gpr + g];
-        let s = few_scale(r0, g, p0);
-        let t = few_scale(r0 + 1u, g, p1);
-        var d = vec4<f32>(0.0);
-        var e = vec4<f32>(0.0);
-        //@u let lp{U} = few_nib(p[{U}]);
-        //@u let hp{U} = few_nib(p[{U}] >> 4u);
-        //@u let lq{U} = few_nib(q[{U}]);
-        //@u let hq{U} = few_nib(q[{U}] >> 4u);
-        //@uk let x{U}{K} = fx[at{K} + g * 8u + {U}u * 2u];
-        //@uk let z{U}{K} = fx[at{K} + g * 8u + {U}u * 2u + 1u];
-        //@uk let l{U}{K} = vec4<f32>(x{U}{K}.xz, z{U}{K}.xz);
-        //@uk let h{U}{K} = vec4<f32>(x{U}{K}.yw, z{U}{K}.yw);
-        //@uk d[{K}] += dot(lp{U}, l{U}{K}) + dot(hp{U}, h{U}{K});
-        //@uk e[{K}] += dot(lq{U}, l{U}{K}) + dot(hq{U}, h{U}{K});
-        a += s * d;
-        b += t * e;
+    let r0 = wid.x * 16u + lid / 32u * 2u;
+    let words = fu.cols / 8u;
+    let codes = fu.rows * words * 32u + fu.rows * 32u;
+    //@p let w{R} = (r0 + {R}u) * words;
+    //@p let c{R} = codes + (r0 + {R}u) * ((words / 4u * 5u + 7u) / 8u) * 8u;
+    //@p let q{R} = unpack2x16float(fw[fu.rows * words + r0 + {R}u]);
+    //@pk var a{R}{K} = 0.0;
+    //@k let at{K} = (fu.first + {K}u) * words * 2u;
+    for (var i = lane; i < words; i += 32u) {
+        //@p let p{R} = fw[w{R} + i];
+        //@p let s{R} = few_scale(c{R}, i / 4u, q{R});
+        //@k let x{K} = fx[at{K} + 2u * i];
+        //@k let z{K} = fx[at{K} + 2u * i + 1u];
+        //@p let l{R} = few_nib(p{R});
+        //@p let h{R} = few_nib(p{R} >> 16u);
+        //@pk a{R}{K} += s{R} * (dot(l{R}, x{K}) + dot(h{R}, z{K}));
     }
-    a = subgroupAdd(a);
-    b = subgroupAdd(b);
-    if (lane == 0u) { few_put(r0, a, b, 1.0, 1.0); }
+    //@pk a{R}{K} = subgroupAdd(a{R}{K});
+    if (lane == 0u) {
+        //@pk fy[(fu.first + {K}u) * fu.rows + r0 + {R}u] = a{R}{K};
+    }
 }
