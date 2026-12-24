@@ -5,7 +5,8 @@
 //! `CMF_GLM_TOKENS=N`: tokens of the text (96); of more than 512 only the last ones are compared. `CMF_GLM_TEXT=path`:
 //! another text. `CMF_GLM_TIMES=N,N,...`: no host, the time of prompts of these lengths and of 64 tokens after each.
 //! `CMF_GLM_WINDOWS=path`: no host, what the texts of a file of u32 (their number, their length, then their tokens) cost, for
-//! a comparison with a reference's figures; eight tokens at a time, one at a time and as prompts.
+//! a comparison with a reference's figures; eight tokens at a time, one at a time and as prompts. With `CMF_GLM_OUT=path`
+//! eight at a time alone, and of every row three f32 there: what the next token costs, the best token, its chance.
 
 #![cfg(any(feature = "cuda", feature = "gpu"))]
 
@@ -106,6 +107,18 @@ fn a_file_on_the_card_answers_as_on_the_host() {
             let t = Instant::now();
             let eight: Vec<f32> = (0..len).step_by(8).flat_map(|p| run(p, p + 8, 8)).collect();
             println!("glm_loop_real [window {w}]: nll {:.4} in {:.1} s", nll(&eight[..(len - 1) * v], v, &ids[1..]), t.elapsed().as_secs_f64());
+            if let Some(out) = env("CMF_GLM_OUT") {
+                // of every row: what the next token costs, the best token and its chance
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(out).unwrap();
+                for (r, &t) in eight[..(len - 1) * v].chunks_exact(v).zip(&ids[1..]) {
+                    let b = best(r);
+                    let sum: f64 = r.iter().map(|&x| f64::from(x - r[b]).exp()).sum();
+                    let row = [(sum.ln() - f64::from(r[t as usize] - r[b])) as f32, b as f32, (1.0 / sum) as f32];
+                    row.iter().for_each(|x| f.write_all(&x.to_le_bytes()).unwrap());
+                }
+                continue;
+            }
             // the same rows by the other ways
             let ends = [len / 8, len / 4, len / 2, 3 * len / 4, len].map(|p| p / 8 * 8);
             let (mut whole, mut parts, mut want, mut next) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());

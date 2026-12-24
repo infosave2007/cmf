@@ -573,6 +573,75 @@ extern "C" __global__ void hy_gl_half(const float* __restrict__ x, u16* __restri
     }
 }
 
+// A prompt's rows against all the keys at once, where these are few enough: cuBLAS has the products, s[row][head][key] and the
+// latents under the weights; around them:
+// n numbers over `scale` as f16. Grid (n / 2048), 256 threads.
+extern "C" __global__ void hy_gl_scaled(const float* __restrict__ x, u16* __restrict__ y, size_t n, float scale)
+{
+    PDL_PRO();
+    const size_t b = (size_t)blockIdx.x * 2048;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const size_t i = b + threadIdx.x + 256 * j;
+        if (i < n) y[i] = f2h(x[i] * scale);
+    }
+}
+
+// keys a row's mask has bits for
+#define ALLK 16384
+// The scores of a row's heads (`ld` apart) are written over by their weights, exp(s - max) as f16, from the row's beginning on;
+// inv[row][head] = 1 / their sum. Keys 0 .. nk are the bank's, of which a row beyond K positions reads its picks; behind them are
+// `nw` of `own` from position w0 on, of which it reads its last `win`. A warp a head. Grid (NH / 8, rows), 256 threads.
+extern "C" __global__ void hy_gl_soft(float* __restrict__ s, int ld, const int* __restrict__ topk, int K, int nk, int w0, int nw, int win,
+                                      float* __restrict__ inv, const int* __restrict__ cr, int r0)
+{
+    PDL_PRO();
+    __shared__ u32 on[ALLK / 32];
+    const int tid = threadIdx.x, lane = tid & 31, i = blockIdx.y, r = r0 + i, h = blockIdx.x * 8 + (tid >> 5);
+    const int n = POS(r) + 1;
+    const bool some = n > K;
+    if (some) {
+        for (int j = tid; j < (nk + 31) / 32; j += 256) on[j] = 0;
+        __syncthreads();
+        for (int c = tid; c < K; c += 256) {
+            const int a = topk[(size_t)r * K + c];
+            if (a >= 0 && a < nk) atomicOr(&on[a >> 5], 1u << (a & 31));
+        }
+        __syncthreads();
+    }
+    if (h >= NH) return;
+    float* x = s + ((size_t)i * NH + h) * ld;
+    // the key a lane has in every 32: whether the row reads it
+#define LIVE(k) ((k) < nk ? (some ? (on[(k) >> 5] >> ((k) & 31)) & 1u : (u32)((k) < n)) : (u32)(w0 + (k) - nk < n && w0 + (k) - nk >= n - win && (k) < nk + nw))
+    float m = NEG, d = 0.0f;
+    for (int k = lane; k < nk + nw; k += 32)
+        if (LIVE(k)) m = fmaxf(m, x[k]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(FULL, m, o));
+    for (int k0 = 0; k0 < nk + nw; k0 += 32) {
+        const int k = k0 + lane;
+        const bool in = k < nk + nw;
+        const float e = in && LIVE(k) ? expf(x[k] - m) : 0.0f;
+        // what a lane writes lies where the warp has just read, or before
+        __syncwarp();
+        if (in) ((u16*)x)[k] = f2h(e);
+        __syncwarp();
+        d += e;
+    }
+#undef LIVE
+    for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(FULL, d, o);
+    if (lane == 0) inv[(size_t)i * NH + h] = 1.0f / d;
+}
+
+// The latents under the weights over their sums, f16, for rows `at0` on. Grid (NH, rows), 256 threads.
+extern "C" __global__ void hy_gl_even(const float* __restrict__ y, const float* __restrict__ inv, u16* __restrict__ mix, int at0)
+{
+    PDL_PRO();
+    const size_t at = (size_t)blockIdx.y * NH + blockIdx.x;
+    const float w = inv[at];
+    u16* o = mix + ((size_t)(at0 + blockIdx.y) * NH + blockIdx.x) * LR;
+    for (int e = threadIdx.x; e < LR; e += 256) o[e] = f2h(y[at * LR + e] * w);
+}
+
 // The keys `k0 .. k0 + n` of a tile by their weights: channels c and c + 1 for every head.
 template <int HG>
 __device__ __forceinline__ void mixed(float* o0, float* o1, const float (*s)[KT], const int* at, const u16* __restrict__ base, int c, int k0, int n) {
@@ -1106,6 +1175,28 @@ extern "C" __global__ void hy_gl_rows(const float* __restrict__ x, const int* __
         if (o1) put2(o0 + (size_t)q * H, o1 + (size_t)q * H, i, xr[i]);
         else o0[(size_t)q * H + i] = f2h(xr[i]);
     }
+}
+
+// The rows `src` of x as they are, for the host (`o` in its memory). Grid (rows), 256 threads.
+extern "C" __global__ void hy_gl_take(const float* __restrict__ x, const int* __restrict__ src, float* __restrict__ o)
+{
+    PDL_PRO();
+    const int q = blockIdx.x;
+    const float* xr = x + (size_t)src[q] * H;
+    for (int i = threadIdx.x; i < H; i += 256) o[(size_t)q * H + i] = xr[i];
+}
+
+// The ladders of a matrix's `rows` rows, two f16 each at `a`, as the tiles want them; of a pair, whose tiles have eight
+// rows of the gate (`a`), then the same eight of up (`b`). Grid (rows / 256), 256 threads.
+extern "C" __global__ void hy_gl_ladder(const u16* __restrict__ a, const u16* __restrict__ b, int rows, int pair, float* __restrict__ out)
+{
+    PDL_PRO();
+    const int to = blockIdx.x * 256 + threadIdx.x;
+    if (to >= rows) return;
+    const u16* from = pair && (to & 8) ? b : a;
+    const int r = pair ? (to >> 4) * 8 + (to & 7) : to;
+    out[to * 2] = h2f(from[r * 2]);
+    out[to * 2 + 1] = h2f(from[r * 2 + 1]);
 }
 
 // y[to[b]] += sum over q in [off[b], off[b + 1]) of w[q] scale rows[from[q]]: what a batch of experts adds to a prompt's

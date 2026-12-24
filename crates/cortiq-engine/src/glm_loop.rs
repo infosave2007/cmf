@@ -397,6 +397,8 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
     if prelude + region + coda != n_layers || cycles == 0 {
         return Err(err(format!("{prelude} + {region} + {coda} layers of {n_layers}, {cycles} cycles")));
     }
+    // for measurements: fewer cycles than the model was trained with
+    let cycles = std::env::var("CMF_GLM_CYCLES").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(cycles, |n| n.clamp(1, cycles));
     let kinds = |k: &str, yes: &str| -> Option<Vec<bool>> {
         let v: Vec<bool> = tc.get(k)?.as_array()?.iter().map(|x| x.as_str() == Some(yes)).collect();
         (v.len() == n_layers).then_some(v)
@@ -1090,14 +1092,17 @@ pub fn spec_round(
     }
     let by_layer = g.mtp.is_some();
     let mut drafts = Vec::new();
-    if by_layer || st.spec.rest == 0 {
-        drafts = nc_lookup_continuation(all_ids, if by_layer { 3 } else { 2 }, if st.spec.wide { MOST } else { 3 }.min(budget));
+    // what followed the last tokens where the text had them before
+    let before = if by_layer { nc_lookup_continuation(all_ids, 3, MOST.min(budget)) } else { Vec::new() };
+    if by_layer {
+        // alone only while the answer copies a stretch: else the layer knows more
+        if st.spec.wide {
+            drafts.clone_from(&before);
+        }
+    } else if st.spec.rest == 0 {
+        drafts = nc_lookup_continuation(all_ids, 2, if st.spec.wide { MOST } else { 3 }.min(budget));
     }
-    // a single token of the text's own: the layer knows more
-    if by_layer && drafts.len() == 1 && !st.spec.wide {
-        drafts.clear();
-    }
-    let (looked_up, mut made) = (!drafts.is_empty(), 0);
+    let (looked_up, mut made, mut same) = (!drafts.is_empty(), 0, 0);
     if !looked_up {
         st.spec.rest = st.spec.rest.saturating_sub(1);
         let cost = *DRAFT_COST.lock().unwrap();
@@ -1107,8 +1112,15 @@ pub fn spec_round(
         }
         let mut chance = 1.0f32;
         let mut told: Vec<f32> = Vec::new();
+        let text = fixed.is_none();
         let got = crate::gpu::glm_loop_draft(g, layers, cfg, st.sequence_id, token, next_pos, fixed.unwrap_or(5).min(budget), pics, |d| {
-            chance *= d[d.len() - 1].1;
+            let (at, mut p) = (d.len() - 1, d[d.len() - 1].1);
+            if text && same == at && before.get(at) == Some(&d[at].0) {
+                // the text and the layer say the same: half the doubt
+                same += 1;
+                p = 1.0 - (1.0 - p) * 0.5;
+            }
+            chance *= p;
             told.push(chance);
             // a further draft holds in about three cases of four when those before it did
             fixed.is_some() || chance >= (row + draft) / 0.75
@@ -1122,6 +1134,10 @@ pub fn spec_round(
             DraftCost::worth(&told, row, step)
         };
         drafts.extend(got[..n].iter().map(|d| d.0));
+        // the layer followed the text all the way: the text goes on alone
+        if n >= 3 && same >= n && n == made && told[n - 1] >= 0.6 {
+            drafts.extend_from_slice(&before[n..]);
+        }
     }
     if drafts.is_empty() {
         return None;
@@ -1152,13 +1168,13 @@ pub fn spec_round(
     // what did not hold is written over by the next pass
     st.tokens.truncate(next_pos + a + 1);
     st.pos = st.tokens.len();
+    st.spec.wide = a == k && if by_layer { k >= 5 && (looked_up || same >= 3) } else { looked_up && k >= 3 };
     if looked_up {
-        st.spec.wide = a == k && k >= 3;
         st.spec.gain = 0.8 * st.spec.gain + 0.2 * a as f32;
         st.spec.rest = if a == 0 && st.spec.gain < 0.35 { 8 } else { 0 };
     } else if others == 0 {
         DRAFT_COST.lock().unwrap().add(k + 1, check.elapsed().as_secs_f32() * 1e3, made, draft_ms, a + 1);
     }
-    tracing::debug!("{ARCH_NAME}: {k} drafts ({}) in {draft_ms:.1} ms, {a} held, check {:.1} ms", if looked_up { "text" } else { "layer" }, check.elapsed().as_secs_f32() * 1e3);
+    tracing::debug!("{ARCH_NAME}: {k} drafts ({}) in {draft_ms:.1} ms, {a} held, check {:.1} ms", if looked_up { "text" } else if same > 0 { "layer and text" } else { "layer" }, check.elapsed().as_secs_f32() * 1e3);
     Some(crate::nemochonk::SpecRound { drafted: k, accepted, logits: Vec::new(), bonus: Some(bonus) })
 }
