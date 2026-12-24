@@ -63,6 +63,8 @@ pub(crate) mod moe_sel2;
 pub mod dsv41_dev;
 /// GLM-5.3's DSA on the token graph (`dsa`).
 pub(crate) mod dsa;
+/// Hy4-flash's sparse layers past the positions they read whole.
+pub(crate) mod hy_ix;
 /// Block-diffusion preview kernels of the batched graph (Clover).
 pub(crate) mod clover;
 /// q8_2f MoE experts on the token graph (decode) and batch graph (prefill).
@@ -20350,15 +20352,36 @@ static MLA_INVF: [f32; 4] = [0.0; 4];
 /// rotation (`pipeline::mla_attention`; the host cache keeps K rows that wide
 /// and V rows zero-padded to them, as `GraphAttnGeom` expects).
 /// The rows of a Hy4-flash prompt chunk on the wgpu batch graph
-/// (`CMF_HY4_WGPU_ROWS`, 16).
+/// (`CMF_HY4_WGPU_ROWS`): with the expert-grouped kernels 512, 128 on a card
+/// under 24 GB (the rows' buffers); a slot at a time without them, 16.
 pub fn hy4_wgpu_rows() -> usize {
-    std::env::var("CMF_HY4_WGPU_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(16)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if let Some(n) = std::env::var("CMF_HY4_WGPU_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
+            return n.min(1024);
+        }
+        let wide = std::env::var("CMF_MOEG_WIDE").as_deref() != Ok("0") && ctx().is_some_and(|c| moe_r4::prefill_wide(c).is_some());
+        match (wide, crate::gpu::vram_budget() >= 24 << 30) {
+            (false, _) => 16,
+            (true, false) => 128,
+            (true, true) => 512,
+        }
+    })
+}
+
+/// A sparse Hy4-flash layer's indexer when this device runs it (`hy_ix`;
+/// `CMF_HY4_WGPU_INDEXER=0`: never), with the layer's head sinks.
+fn hy_indexer<'a, 'g>(c: &Ctx, a: &'g crate::gpu::GraphAttn<'a>) -> Option<(&'g crate::gpu::GraphHyIndexer<'a>, &'a [f32])> {
+    let crate::gpu::GraphAttn::Mla { rope, lora, hy: Some(h), .. } = a else { return None };
+    let ix = h.indexer.as_ref()?;
+    let on = std::env::var("CMF_HY4_WGPU_INDEXER").as_deref() != Ok("0");
+    (on && hy_ix::takes(c, ix, *lora, *rope, ix.tk.len() / ix.id.max(1))).then_some((ix, h.sinks))
 }
 
 /// Why the token graph cannot run a Hy4-flash stack here (`CMF_HY4_WGPU=0`:
-/// never): the sparse layers' compressed indexer has no wgpu arm, so a
-/// position past their dense range (`group_topk · ratio`, 2048) declines,
-/// and the graph's multi-token frames are not taken.
+/// never): a sparse layer past its dense range (`group_topk · ratio`, 2048)
+/// on a device without the indexer's kernels; the graph's multi-token frames
+/// are not taken.
 fn hy4_token_problem(layers: &[crate::gpu::GraphLayer], position: usize, steps: usize) -> Option<&'static str> {
     if std::env::var("CMF_HY4_WGPU").as_deref() == Ok("0") {
         return Some("Hy4-flash on wgpu turned off (CMF_HY4_WGPU=0)");
@@ -20369,8 +20392,8 @@ fn hy4_token_problem(layers: &[crate::gpu::GraphLayer], position: usize, steps: 
     for l in layers {
         if let crate::gpu::GraphAttn::Mla { hy: Some(h), .. } = &l.attn {
             if let Some(ix) = &h.indexer {
-                if position + 1 > ix.group_topk * ix.ratio {
-                    return Some("Hy4-flash: a sparse layer past its dense range (no wgpu indexer)");
+                if position + 1 > ix.group_topk * ix.ratio && !ctx().is_some_and(|c| hy_indexer(c, &l.attn).is_some()) {
+                    return Some("Hy4-flash: a sparse layer past its dense range (no indexer kernels on this device)");
                 }
             }
         }
@@ -30187,6 +30210,8 @@ pub fn forward_token_graph(
     };
     // Hy4-flash's output gate and latent experts' projections, by layer
     let mut hy_gate_m: std::collections::HashMap<usize, GMat> = std::collections::HashMap::new();
+    // its sparse layers' index query and small weights (`hy_ix`)
+    let mut hy_ix_m: std::collections::HashMap<usize, (GMat, std::sync::Arc<hy_ix::Weights>)> = std::collections::HashMap::new();
     let mut hy_lat_m: std::collections::HashMap<usize, (GMat, GMat, usize)> = std::collections::HashMap::new();
     let mut hy_eng_m: std::collections::HashMap<usize, (GMat, Vec<GMat>)> = std::collections::HashMap::new();
     for (li, l) in layers.iter().enumerate() {
@@ -30496,6 +30521,13 @@ pub fn forward_token_graph(
                         return token_graph_outcome(o1_started || state_started, false);
                     };
                     hy_gate_m.insert(pli, g);
+                    if let Some((ix, sinks)) = hy_indexer(c, &l.attn).filter(|_| rank > 0) {
+                        let Some(iq) = resolve(&ix.q, ix.ih * ix.id, rank) else {
+                            graph_decline("Hy4-flash index query resolve");
+                            return token_graph_outcome(o1_started || state_started, false);
+                        };
+                        hy_ix_m.insert(pli, (iq, hy_ix::weights(c, ix, sinks)));
+                    }
                 }
                 LAttn::Full {
                     wq,
@@ -31568,6 +31600,7 @@ pub fn forward_token_graph(
                     // the per-layer-geometry mirror: K rows rope + nope wide,
                     // V rows v wide, seeded from the host rows it lacks
                     let g = mla_geom(&l.attn).expect("an MLA layer");
+                    let cap = hy_indexer(c, &l.attn).map_or(cap, |(ix, _)| cap.min(ix.group_topk * ix.ratio)); // past those: `hy_ix`
                     let e = kv_mirror_ensure_x(c, &mut kvm, (kv_id, layer_base + li), g.nkv, g.hd, g.dv, cap, None);
                     if e.synced > position {
                         graph_refused("KV mirror is ahead of token-graph position");
@@ -33069,10 +33102,48 @@ pub fn forward_token_graph(
                             graph_decline("MLA kernels unavailable");
                             return token_graph_outcome(o1_started || state_started, false);
                         }
-                        mv_c(&mut enc, li, 4, wv, &lat, &kvbo, md.kvb_rows(), md.lora);
-                        if !kimi::encode_mla_kv(c, &mut enc, bkey(5), &md, 1, &kva, &kvbo, &kb, &vb) {
-                            graph_decline("MLA kernels unavailable");
-                            return token_graph_outcome(o1_started || state_started, false);
+                        // Hy4-flash's sparse layers past their dense range
+                        let hy_past = hy_ix_m.get(&li).is_some_and(|(_, w)| position + 1 > w.dense());
+                        if !hy_past {
+                            mv_c(&mut enc, li, 4, wv, &lat, &kvbo, md.kvb_rows(), md.lora);
+                            if !kimi::encode_mla_kv(c, &mut enc, bkey(5), &md, 1, &kva, &kvbo, &kb, &vb) {
+                                graph_decline("MLA kernels unavailable");
+                                return token_graph_outcome(o1_started || state_started, false);
+                            }
+                        }
+                        // their caches at every position, past it the
+                        // selected positions' attention into `attn`
+                        if let (Some((iqm, w)), Some((qlat, rank)), Some(g)) = (hy_ix_m.get(&li), qlat_rows.as_ref(), geom) {
+                            let iqb = kimi::scratch(c, "hx-iq", w.ih * w.id);
+                            if hy_past {
+                                mv_c(&mut enc, li, 45, iqm, qlat, &iqb, w.ih * w.id, *rank);
+                            }
+                            let rows = hy_ix::Rows {
+                                key: (kv_id, layer_base + li),
+                                w,
+                                nh,
+                                rope: md.rope,
+                                nope: md.nope,
+                                vd: md.vd,
+                                lora: md.lora,
+                                hidden,
+                                scale: attn_scale,
+                                eps,
+                                pos: position,
+                                k: 1,
+                                invf: g.invf,
+                                x: &n1,
+                                kva: &kva,
+                                lat: &lat,
+                                q: &qraw,
+                                iq: &iqb,
+                            };
+                            if !hy_ix::encode(c, &mut enc, &rows, hy_past.then_some(&attn)) {
+                                graph_decline("Hy4-flash indexer's caches do not reach this position");
+                                return token_graph_outcome(o1_started || state_started, false);
+                            }
+                            state_started = true;
+                            dsa_mode = hy_past;
                         }
                         // GLM's DSA: the indexer's rows, the caches, past its
                         // top-k the selected latents' attention into `attn`
@@ -37257,12 +37328,9 @@ pub fn forward_batch_graph_at(
     layers_run: Option<&mut usize>,
 ) -> crate::gpu::BatchGraphOutcome {
     if crate::gpu::hy_layers(layers) {
-        // Hy4-flash's prompt arm takes chunks of up to 16 rows (`hy4`'s
-        // wgpu chunk): past that the decode after the chunk read a wrong
-        // state on an A40 (16 rows and fewer: the token path's text).
         // `CMF_HY4_WGPU_BATCH=0`: the prompt goes a token at a time.
         if std::env::var("CMF_HY4_WGPU_BATCH").as_deref() == Ok("0") || k > hy4_wgpu_rows() {
-            bgraph_refused("Hy4-flash prompt arm: off, or a chunk past 16 rows");
+            bgraph_refused("Hy4-flash prompt arm: off, or a chunk past its rows");
             return crate::gpu::BatchGraphOutcome::Declined;
         }
         let last = positions.last().copied().unwrap_or(0);
@@ -37270,10 +37338,10 @@ pub fn forward_batch_graph_at(
             layers.iter().filter_map(|l| l.engram.as_ref()).any(|e| e.mem.len() < k * e.mem_dim || e.on.len() < k).then_some("Hy4-flash: Engram rows of this chunk missing")
         });
         let why = why.or_else(|| {
-            layers
-                .iter()
-                .any(|l| matches!(&l.ffn, crate::gpu::GraphFfn::Moe { latent: Some(_), gu_q2: true, .. }))
-                .then_some("Hy4-flash: q2tp latent experts (no batched clamped q2tp kernel for 512 experts)")
+            let q2 = layers.iter().any(|l| matches!(&l.ffn, crate::gpu::GraphFfn::Moe { latent: Some(_), gu_q2: true, .. }));
+            let off = |v: &str| std::env::var(v).as_deref() == Ok("0");
+            (q2 && (off("CMF_MOEG_WIDE") || off("CMF_MOEG_Q2") || !ctx().is_some_and(|c| moe_r4::prefill_wide(c).is_some())))
+                .then_some("Hy4-flash: q2tp latent experts without the grouped kernels")
         });
         if let Some(why) = why.or_else(|| spec.is_some().then_some("Hy4-flash: a verify window")) {
             bgraph_refused(why);
@@ -37793,6 +37861,7 @@ pub fn forward_batch_graph_at(
     let t_resolve = std::time::Instant::now();
     // Hy4-flash's output gate, latent experts' projections and Engram, by layer
     let mut hy_gate_bm: std::collections::HashMap<usize, GMat> = std::collections::HashMap::new();
+    let mut hy_ix_bm: std::collections::HashMap<usize, (GMat, std::sync::Arc<hy_ix::Weights>)> = std::collections::HashMap::new();
     let mut hy_lat_bm: std::collections::HashMap<usize, (GMat, GMat, usize)> = std::collections::HashMap::new();
     let mut hy_eng_bm: std::collections::HashMap<usize, (GMat, Vec<GMat>)> = std::collections::HashMap::new();
     for (li, l) in layers.iter().enumerate() {
@@ -37811,6 +37880,13 @@ pub fn forward_batch_graph_at(
                 return batch_outcome(o1_started || state_started, false);
             };
             hy_gate_bm.insert(li, g);
+            if let (Some((ix, sinks)), crate::gpu::GraphAttn::Mla { q_a_norm: Some(qn), .. }) = (hy_indexer(c, &l.attn), &l.attn) {
+                let Some(iq) = resolve(&ix.q, ix.ih * ix.id, qn.len()).filter(|m| gemmable(m)) else {
+                    bgraph_refused("Hy4-flash index query not gemmable");
+                    return batch_outcome(o1_started || state_started, false);
+                };
+                hy_ix_bm.insert(li, (iq, hy_ix::weights(c, ix, sinks)));
+            }
         }
         if let crate::gpu::GraphFfn::Moe { latent: Some(lt), .. } = &l.ffn {
             let (Some(dn), Some(up)) = (resolve(&lt.down, lt.dim, hidden).filter(|m| gemmable(m)), resolve(&lt.up, hidden, lt.dim).filter(|m| gemmable(m))) else {
@@ -39015,6 +39091,7 @@ pub fn forward_batch_graph_at(
                     ..
                 } => {
                     let g = mla_geom(&l.attn).expect("an MLA layer");
+                    let cap = hy_indexer(c, &l.attn).map_or(cap, |(ix, _)| cap.min(ix.group_topk * ix.ratio)); // past those: `hy_ix`
                     let e = kv_mirror_ensure_x(c, &mut kvm, (kv_id, layer_base + li), g.nkv, g.hd, g.dv, cap, None);
                     if e.synced > pos0 {
                         bgraph_refused("KV mirror is ahead of batch position");
@@ -39853,6 +39930,8 @@ pub fn forward_batch_graph_at(
                 };
                 // "qkv" = the input norm and the q, k and v projections.
                 bts!(enc, 4);
+                let mut qlat_rows: Option<(wgpu::Buffer, usize)> = None;
+                let mut hy_past = false;
                 match (qa, la) {
                     (Some((qam, rank)), crate::gpu::GraphAttn::Mla { q_a_norm: Some(qn), .. }) => {
                         // the low-rank query: q_a of every row, the rows'
@@ -39868,6 +39947,7 @@ pub fn forward_batch_graph_at(
                             return batch_outcome(o1_started || state_started, false);
                         }
                         ematb(&mut enc, wq, &qlat, &qraw_b, qrows, *rank);
+                        qlat_rows = Some((qlat, *rank));
                     }
                     _ => ematb(&mut enc, wq, &n1_p, &qraw_b, qrows, hidden),
                 }
@@ -39884,10 +39964,45 @@ pub fn forward_batch_graph_at(
                         bgraph_refused("MLA kernels unavailable");
                         return batch_outcome(o1_started || state_started, false);
                     }
-                    ematb(&mut enc, wv, &lat, &kvbo, md.kvb_rows(), md.lora);
-                    if !kimi::encode_mla_kv(c, &mut enc, None, &md, k, &kva, &kvbo, &kb_b, &vb_b) {
-                        bgraph_refused("MLA kernels unavailable");
-                        return batch_outcome(o1_started || state_started, false);
+                    // Hy4-flash's sparse layers once a row is past their dense range
+                    hy_past = hy_ix_bm.get(&li).is_some_and(|(_, w)| positions[k - 1] + 1 > w.dense());
+                    if !hy_past {
+                        ematb(&mut enc, wv, &lat, &kvbo, md.kvb_rows(), md.lora);
+                        if !kimi::encode_mla_kv(c, &mut enc, None, &md, k, &kva, &kvbo, &kb_b, &vb_b) {
+                            bgraph_refused("MLA kernels unavailable");
+                            return batch_outcome(o1_started || state_started, false);
+                        }
+                    }
+                    if let (Some((iqm, w)), Some((qlat, rank)), Some(g)) = (hy_ix_bm.get(&li), qlat_rows.as_ref(), geom) {
+                        let iqb = kimi::scratch(c, "hx-iq", kz * w.ih * w.id);
+                        if hy_past {
+                            ematb(&mut enc, iqm, qlat, &iqb, w.ih * w.id, *rank);
+                        }
+                        let rows = hy_ix::Rows {
+                            key: (kv_id, layer_base + li),
+                            w,
+                            nh,
+                            rope: md.rope,
+                            nope: md.nope,
+                            vd: md.vd,
+                            lora: md.lora,
+                            hidden,
+                            scale: attn_scale,
+                            eps,
+                            pos: positions[0],
+                            k,
+                            invf: g.invf,
+                            x: &n1,
+                            kva: &kva,
+                            lat: &lat,
+                            q: &qraw_b,
+                            iq: &iqb,
+                        };
+                        if !hy_ix::encode(c, &mut enc, &rows, hy_past.then_some(&attn_bb)) {
+                            bgraph_refused("Hy4-flash indexer's caches do not reach this chunk");
+                            return batch_outcome(o1_started || state_started, false);
+                        }
+                        state_started = true;
                     }
                     // GLM's DSA: the chunk's latents, index keys and gates into
                     // the layer's caches (the token graph selects past top-k)
@@ -39957,7 +40072,9 @@ pub fn forward_batch_graph_at(
                 // Maxwell's block route: every chunk through its own kernels and its own f16
                 // rows (the dense range included: one set of rows for the whole sequence)
                 let route_l = geom.as_ref().and_then(|g| g.route.as_ref().map(|r| (g, r)));
-                if let Some((g, r)) = route_l {
+                if hy_past {
+                    // `hy_ix::encode` wrote `attn_bb`; no mirror row is appended
+                } else if let Some((g, r)) = route_l {
                     // Maxwell's prompt chunk: norms, rotation and the append of every row into
                     // the route's own f16 mirrors, the index keys, the block route and the
                     // attention (`broute`)
@@ -42635,14 +42752,22 @@ pub fn forward_batch_graph_at(
                 }
                 // the mixed profile's q2tp gate/up rides the grouped arm too
                 // (`moeg_gu_q2`; `CMF_MOEG_Q2=0`: the per-row loop below)
+                // Hy4-flash's 512 clamped latent experts: the grouped arm's wide
+                // module (`CMF_MOEG_WIDE=0`: q4tp a slot at a time, q2tp none)
+                let grouped = || {
+                    if hy_lat.is_none() {
+                        return moe_r4::prefill(c).zip(moe_r4::bucket_count(*n_exp, *has_shared));
+                    }
+                    let on = preview.is_none() && *q4tp && std::env::var("CMF_MOEG_WIDE").as_deref() != Ok("0");
+                    on.then(|| moe_r4::prefill_wide(c).zip(moe_r4::bucket_count_wide(*n_exp, *has_shared))).flatten()
+                };
                 let q2g = *gu_q2
                     && *q4tp
                     && *act != 3
-                    && *limit == 0.0
+                    && (*limit == 0.0 || hy_lat.is_some())
                     && preview.is_none()
                     && std::env::var("CMF_MOEG_Q2").as_deref() != Ok("0")
-                    && moe_r4::prefill(c).is_some()
-                    && moe_r4::bucket_count(*n_exp, *has_shared).is_some()
+                    && grouped().is_some()
                     && moe_r4::fits(ehid, *mi, gu_stride, mat16(ehid, *mi));
                 if (*q4tp || *q4ts) && (!*gu_q2 || q2g) && router.kind == 4 && sgate.kind == 4 && (*n_exp <= 256 || sel2.is_some()) {
                     // Uniform q4tp experts + f32 router/gate: k router
@@ -42693,15 +42818,10 @@ pub fn forward_batch_graph_at(
                     // The expert-grouped moe_r4 prefill shaders do not read
                     // the activation code. M3 uses the ordinary batched
                     // q4tp kernel below, which does.
-                    let moeg = (*act != 3).then(|| {
-                        moe_r4::prefill(c).and_then(|pg| {
-                            moe_r4::bucket_count(*n_exp, *has_shared)
-                                .filter(|_| {
-                                    moe_r4::fits(ehid, *mi, gu_stride, mat16(ehid, *mi))
-                                })
-                                .map(|buckets| (pg, buckets))
-                        })
-                    }).flatten();
+                    let moeg = (*act != 3)
+                        .then(grouped)
+                        .flatten()
+                        .filter(|_| moe_r4::fits(ehid, *mi, gu_stride, mat16(ehid, *mi)));
                     let mut pass = begin_pass(&mut enc);
                     pass.set_pipeline(sel2.map_or(&c.moe_select_b, |p| &p.batch));
                     pass.set_bind_group(0, &bg_sel, &[]);
@@ -45029,6 +45149,7 @@ pub fn kv_mirror_reset(kv_id: u64) {
         let _op = c.op_gate.enter();
         kimi::binds_forget(kv_id);
         dsa::reset(kv_id);
+        hy_ix::reset(kv_id);
         broute::reset(kv_id);
         c.attn_kv.lock().unwrap().retain(|(id, _), _| *id != kv_id);
         kv16::forget(kv_id);

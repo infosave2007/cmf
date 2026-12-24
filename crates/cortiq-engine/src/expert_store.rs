@@ -1294,6 +1294,31 @@ pub(crate) fn advise_random(model: &CmfModel, pred: impl Fn(&str) -> bool) -> us
     }
 }
 
+/// Ask the system to read the pages under `parts` of `model`'s mapping now,
+/// all of them at once: rows picked out of a table larger than the memory
+/// then cost one wait for the disk together, not one each. Unix only;
+/// advisory.
+pub(crate) fn rows_will_need<'a>(model: &CmfModel, parts: impl Iterator<Item = &'a [u8]>) {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        let map = model.primary_bytes().as_ptr_range();
+        let page = sys_page_size();
+        for b in parts {
+            let r = b.as_ptr_range();
+            if b.is_empty() || r.start < map.start || r.end > map.end {
+                continue;
+            }
+            let s = r.start as usize / page * page;
+            // SAFETY: pages of our read-only mapping; WILLNEED only starts reads.
+            unsafe { libc::madvise(s as *mut libc::c_void, r.end as usize - s, libc::MADV_WILLNEED) };
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (model, parts.count());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

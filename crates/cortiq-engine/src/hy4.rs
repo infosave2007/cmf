@@ -1001,6 +1001,11 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
     let n_exp = arch.moe.as_ref().map_or(0, |m| m.num_experts);
     let hc = cfg.hc;
     let mut layers = Vec::with_capacity(arch.num_layers);
+    // 48 rows a token out of 61 GB of Engram tables: by default the kernel reads 128 KB around each, 8 GB for a prompt of a
+    // thousand tokens on a host that does not hold the file (`CMF_HY4_ENGRAM_ADVISE=0`: so again)
+    if std::env::var("CMF_HY4_ENGRAM_ADVISE").as_deref() != Ok("0") {
+        crate::expert_store::advise_random(model, |n| n.contains("engram.table"));
+    }
     for li in 0..arch.num_layers {
         let p = format!("model.layers.{li}.");
         let hc_of = |kind: &str| -> Result<Hc, CmfError> {
@@ -1157,6 +1162,7 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
             engram,
         });
     }
+    warm_engram(model, &layers, false);
     let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None, pics: None, tail: None, spec: SpecState::default() };
     state.reset(layers.len());
     Ok((globals, layers, cfg, state))
@@ -1682,6 +1688,18 @@ fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], p
     let threads = *THREADS.get_or_init(|| std::env::var("CMF_HY4_ENGRAM_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1));
     let pos: Vec<usize> = positions.collect();
     let mut out = Vec::new();
+    // a token's 64 rows (and their scales) lie on pages of their own: asked for one after another, on a host that does not
+    // hold the tables they were half the token's time
+    if pos.len() < threads {
+        for e in layers.iter().filter_map(|l| l.engram.as_ref()) {
+            let (Ok(tab), Ok(sc)) = (globals.model.tensor_bytes(&e.table), globals.model.tensor_bytes(&e.table_scale)) else { return None };
+            for &p in &pos {
+                let rows = e.rows(tokens, p, cfg);
+                let parts = rows.iter().map(|&r| r as usize).flat_map(|r| [&tab[r * e.hd..(r + 1) * e.hd], &sc[2 * r..2 * r + 2]]);
+                crate::expert_store::rows_will_need(&globals.model, parts);
+            }
+        }
+    }
     for l in layers {
         let Some(e) = &l.engram else { continue };
         let width = e.hd * e.moduli.len();
@@ -1969,7 +1987,7 @@ fn prompt_rows(
     // long calls: a streamed layer's experts cross the bus once a call (the
     // CUDA hybrid runs a long prompt a layer at a time), and the Engram rows
     // of a call fault in together — 2048 rows on a card of 32 GB and more
-    // (wgpu: chunks of 16 rows, `gpu_wgpu::hy4_wgpu_rows`)
+    // (wgpu: its own chunk, `gpu_wgpu::hy4_wgpu_rows`)
     let big = crate::gpu::vram_budget() >= 32 << 30;
     #[cfg(feature = "gpu")]
     let small = if crate::gpu::wgpu_active() { Some(crate::gpu_wgpu::hy4_wgpu_rows()) } else { None };
@@ -2015,6 +2033,7 @@ fn prompt_rows(
                     tracing::info!("hy_v4_flash: the prompt runs on the card's batch graph");
                 }
                 state.graph = Some(true);
+                warm_tables(globals, layers);
                 state.tokens.extend_from_slice(&ids[done..end]);
                 state.pos = start + end;
                 done = end;
@@ -2030,6 +2049,63 @@ fn prompt_rows(
         }
     }
     done
+}
+
+/// Read `names`' bytes into the page cache by four threads, a piece at a
+/// time; their size, None once the model is unloaded.
+fn read_ahead(model: &std::sync::Weak<CmfModel>, names: &[String]) -> Option<usize> {
+    const PIECE: usize = 8 << 20;
+    let sizes: Vec<usize> = names.iter().map(|n| Some(model.upgrade()?.tensor_bytes(n).ok()?.len())).collect::<Option<_>>()?;
+    let pieces: Vec<(usize, usize)> = sizes.iter().enumerate().flat_map(|(i, &n)| (0..n.div_ceil(PIECE)).map(move |p| (i, p * PIECE))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..4 {
+            sc.spawn(|| {
+                while let Some(&(i, at)) = pieces.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let Some(m) = model.upgrade() else { return };
+                    let Ok(b) = m.tensor_bytes(&names[i]) else { return };
+                    let b = &b[at..(at + PIECE).min(b.len())];
+                    crate::expert_store::rows_will_need(&m, std::iter::once(b));
+                    std::hint::black_box(b.iter().step_by(4096).fold(0u8, |a, &v| a ^ v));
+                }
+            });
+        }
+    });
+    model.upgrade().map(|_| sizes.iter().sum())
+}
+
+/// A row of the Engram tables the page cache lacks is a read of its own and
+/// its scale another, 128 a token: a disk of ten thousand reads a second
+/// gives a prompt of 4,000 tokens in a minute. So the scales (1.3 GB) are
+/// read when the model loads, and the tables after the first prompt (the
+/// experts have their places by then) where the memory nothing else needs
+/// holds them (`CMF_HY4_ENGRAM_WARM=0`: neither).
+fn warm_engram(model: &Arc<CmfModel>, layers: &[Layer], tables: bool) {
+    if !cfg!(target_os = "linux") || !graph_on() || std::env::var("CMF_HY4_ENGRAM_WARM").as_deref() == Ok("0") {
+        return;
+    }
+    let names: Vec<String> = layers.iter().filter_map(|l| l.engram.as_ref()).map(|e| if tables { e.table.clone() } else { e.table_scale.clone() }).collect();
+    let model = Arc::downgrade(model);
+    let _ = std::thread::Builder::new().name("hy4-engram-warm".into()).spawn(move || {
+        if !tables {
+            let _ = read_ahead(&model, &names);
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let size: usize = names.iter().filter_map(|n| Some(model.upgrade()?.tensor_bytes(n).ok()?.len())).sum();
+        let room = crate::fcd::available_ram_bytes().unwrap_or(0) as usize;
+        if room < size + size / 8 + (8 << 30) {
+            tracing::info!("hy_v4_flash: the Engram tables ({:.0} GB) stay on the disk, {:.0} GB of memory free", size as f64 / 1e9, room as f64 / 1e9);
+        } else if read_ahead(&model, &names).is_some() {
+            tracing::info!("hy_v4_flash: the Engram tables ({:.0} GB) are in memory after {:.0} s", size as f64 / 1e9, t0.elapsed().as_secs_f64());
+        }
+    });
+}
+
+/// `warm_engram`'s tables, once a process.
+fn warm_tables(globals: &Globals, layers: &[Layer]) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| warm_engram(&globals.model, layers, true));
 }
 
 /// Perplexity on the card's prompt graph (`CMF_HY4_NLL_BATCH=0`: the token
@@ -2141,6 +2217,7 @@ pub fn forward_token(
                     tracing::info!("hy_v4_flash: decode runs on the card's token graph");
                 }
                 state.graph = Some(true);
+                warm_tables(globals, layers);
                 state.tokens.push(token_id);
                 state.pos = position + 1;
                 return;

@@ -348,6 +348,41 @@ pub(crate) fn bucket_count(n_exp: usize, has_shared: bool) -> Option<usize> {
     (n_exp > 0 && buckets <= MOEG_MAX_BUCKETS).then_some(buckets)
 }
 
+/// `moeg_wide_wgsl`'s counters: 512 routed experts and a shared one.
+pub(crate) const MOEG_WIDE_BUCKETS: usize = 513;
+
+/// `bucket_count` for the wide module.
+pub(crate) fn bucket_count_wide(n_exp: usize, has_shared: bool) -> Option<usize> {
+    let buckets = n_exp.checked_add(usize::from(has_shared))?;
+    (n_exp > 0 && buckets <= MOEG_WIDE_BUCKETS).then_some(buckets)
+}
+
+/// The grouped kernels for Hy4-flash's latent experts: 513 counters, and the
+/// SwiGLU's clamp from the uniform's fifth word (gate at most `limit`, up
+/// within it on both sides; 0: none).
+pub(crate) fn moeg_wide_wgsl() -> String {
+    let mut s = moeg_wgsl();
+    for (a, b, n) in [
+        ("array<atomic<u32>, 257>", "array<atomic<u32>, 513>", 1),
+        ("array<u32, 257>", "array<u32, 513>", 1),
+        ("min(gr_p.n_exp, 257u)", "min(gr_p.n_exp, 513u)", 1),
+        ("if (lid == 0u) { atomicStore(&gr_cnt[256u], 0u); }", "atomicStore(&gr_cnt[lid + 256u], 0u);\n    if (lid == 0u) { atomicStore(&gr_cnt[512u], 0u); }", 2),
+        ("struct GgP { gpr: u32, inter: u32, slots: u32, mat16: u32 };", "struct GgP { gpr: u32, inter: u32, slots: u32, mat16: u32, limit: f32, _b: u32, _c: u32, act: u32 };", 1),
+        (
+            "@compute @workgroup_size(64)\nfn moeg_gu(",
+            "fn gg_glu(g0: f32, u0: f32) -> f32 {\n    var g = g0;\n    var u = u0;\n    if (gg_p.limit > 0.0) { g = min(g, gg_p.limit); u = clamp(u, -gg_p.limit, gg_p.limit); }\n    return g / (1.0 + exp(-g)) * u;\n}\n@compute @workgroup_size(64)\nfn moeg_gu(",
+            1,
+        ),
+    ] {
+        debug_assert_eq!(s.matches(a).count(), n, "{a}");
+        s = s.replace(a, b);
+    }
+    for j in 0..MOEG_TOKENS {
+        s = s.replace(&format!("(ag{j} / (1.0 + exp(-ag{j}))) * au{j}"), &format!("gg_glu(ag{j}, au{j})"));
+    }
+    s
+}
+
 pub(crate) fn moeg_wgsl() -> String {
     let mut gu_init = String::new();
     let mut gu_body = String::new();
@@ -1533,14 +1568,20 @@ pub(crate) fn mv3v_encode(
     true
 }
 
-fn build_prefill(c: &Ctx) -> Option<Prefill> {
+/// The grouped kernels of `moeg_wide_wgsl`, compiled at the first Hy4-flash prompt.
+pub(crate) fn prefill_wide(c: &Ctx) -> Option<&'static Prefill> {
+    static P: crate::gpu_wgpu::PerDev<Option<Prefill>> = crate::gpu_wgpu::PerDev::new();
+    P.get(c, || build_prefill(c, moeg_wide_wgsl())).as_ref()
+}
+
+fn build_prefill(c: &Ctx, wgsl: String) -> Option<Prefill> {
     if std::env::var("CMF_MOEG").as_deref() == Ok("0") {
         return None;
     }
     let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = c.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("cmf-moeg"),
-        source: wgpu::ShaderSource::Wgsl(moeg_wgsl().into()),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
     });
     let pipe = |ep: &str| {
         c.device
@@ -1602,7 +1643,7 @@ fn build(c: &Ctx) -> Option<Pipes> {
     let dn_l = dn.get_bind_group_layout(0);
     let gu_f_l = gu_f.get_bind_group_layout(0);
     let dn_f_l = dn_f.get_bind_group_layout(0);
-    let prefill = build_prefill(c);
+    let prefill = build_prefill(c, moeg_wgsl());
     let mv3 = build_mv3(c);
     let mv3v = build_mv3v(c);
     let sg = build_sg(c);
@@ -1653,6 +1694,20 @@ pub(crate) fn fits(hidden: usize, inter: usize, gu_mat16: u32, dn_mat16: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wide_grouped_kernels_validate() {
+        let src = moeg_wide_wgsl();
+        for s in ["array<atomic<u32>, 513>", "gg_glu(ag7, au7)", "gr_cnt[lid + 256u]", "limit: f32"] {
+            assert!(src.contains(s), "{s}");
+        }
+        assert!(!src.contains("257u") && !src.contains(", 257>") && !src.contains("exp(-ag"));
+        assert_eq!((bucket_count_wide(512, true), bucket_count_wide(513, true)), (Some(513), None));
+        let module = wgpu::naga::front::wgsl::parse_str(&src).expect("the wide grouped WGSL must parse");
+        wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
+            .validate(&module)
+            .expect("the wide grouped WGSL must validate");
+    }
 
     #[test]
     fn grouped_prefill_keeps_a_trailing_shared_bucket_distinct() {
