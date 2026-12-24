@@ -77,7 +77,7 @@ impl Board for Metal {
             pso.insert(k, c._device.new_compute_pipeline_state_with_function(&f).map_err(|e| format!("pipeline {k}: {e}"))?);
         }
         let ones = self.buf(32);
-        self.write(&ones, bytemuck::cast_slice(&[1f32; 8]));
+        self.write(&ones, &1f32.to_ne_bytes().repeat(8));
         Ok(Kernels { pso, file, ones })
     }
 
