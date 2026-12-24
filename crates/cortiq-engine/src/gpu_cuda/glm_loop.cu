@@ -67,6 +67,21 @@ __device__ __forceinline__ void put2(u16* __restrict__ p0, u16* __restrict__ p1,
 }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// Lane j is left with the sum of v[j] over its warp's lanes: 31 exchanges for 32 sums.
+template <int O>
+__device__ __forceinline__ void crossed(float* v)
+{
+    const bool up = threadIdx.x & O;
+#pragma unroll
+    for (int j = 0; j < O; j++) {
+        const float a = v[j], b = v[j + O];
+        v[j] = (up ? b : a) + __shfl_xor_sync(FULL, up ? a : b, O);
+    }
+    crossed<O / 2>(v);
+}
+template <>
+__device__ __forceinline__ void crossed<0>(float*) {}
+
 // A block's sum of v (all threads get it). `sh` holds 32 floats.
 __device__ __forceinline__ float block_sum(float v, float* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
@@ -457,8 +472,101 @@ __device__ __forceinline__ void qlat(const float* __restrict__ yq, const u8* __r
         PDL_PRO();                                                                                                       \
         qlat<T>(yq, nib, sc, cs, ql, r0);                                                                                \
     }
-QLAT(hy_gl_qlat, 256)
 QLAT(hy_gl_qlat_few, 1024)
+
+// For a prompt's rows cuBLAS has the products of `qlat`, `iscore` and `merge`; the kernels around it:
+// kv_b as f16 rows. Grid (NH HV / 8), 256 threads.
+extern "C" __global__ void hy_gl_kvb(const u8* __restrict__ nib, const float* __restrict__ sc, u16* __restrict__ w)
+{
+    PDL_PRO();
+    const size_t r0 = (size_t)blockIdx.x * 8;
+    for (int b = threadIdx.x; b < 8 * (LR / 2); b += 256) {
+        const size_t r = r0 + b / (LR / 2);
+        const int c = b % (LR / 2);
+        if (r >= (size_t)NH * HV) return;
+        const u32 x = nib[r * (LR / 2) + c];
+        const float s = sc[r * (LR / 32) + c / 16];
+        *(u32*)(w + r * LR + 2 * c) = (u32)f2h(((float)(x & 15u) - 8.0f) * s) | ((u32)f2h(((float)(x >> 4) - 8.0f) * s) << 16);
+    }
+}
+
+// The heads' plain channels as f16, their others rotated behind the latents. Grid (NH, rows), 256 threads.
+extern "C" __global__ void hy_gl_qhalf(const float* __restrict__ yq, const float* __restrict__ cs, u16* __restrict__ q16, float* __restrict__ ql, int r0)
+{
+    PDL_PRO();
+    const size_t at = (size_t)blockIdx.y * NH + blockIdx.x;
+    const float* q = yq + at * HK;
+    const float* c = cs + (size_t)(r0 + blockIdx.y) * RD;
+    for (int e = threadIdx.x; e < NP; e += 256) q16[at * NP + e] = f2h(q[e]);
+    for (int e = threadIdx.x; e < RD; e += 256) ql[at * D + LR + e] = turned(e, q[NP + e], q[NP + (e ^ 1)], c);
+}
+
+// The index's queries, rotated, as f16. Grid (rows), 256 threads.
+extern "C" __global__ void hy_gl_iq(const float* __restrict__ yq, const float* __restrict__ cs, u16* __restrict__ q16, int r0)
+{
+    PDL_PRO();
+    const size_t at = (size_t)blockIdx.x * NI * ID;
+    const float* c = cs + (size_t)(r0 + blockIdx.x) * RD;
+    for (int e = threadIdx.x; e < NI * ID; e += 256) {
+        const int j = e % ID;
+        q16[at + e] = f2h(j < RD ? turned(j, yq[at + e], yq[at + (e ^ 1)], c) : yq[at + e]);
+    }
+}
+
+// `iscore` from the products of `nr` rows' heads with the keys from position t0 on: prod[position][row][head]. A warp has 32
+// positions of a row. Grid (positions / 256, rows), 256 threads.
+extern "C" __global__ void hy_gl_iband(const float* __restrict__ prod, const float* __restrict__ yw, u32* __restrict__ out, int cap,
+                                       const int* __restrict__ cr, int r0, int q0, int t0, int nt, int nr)
+{
+    PDL_PRO();
+    const int i = blockIdx.y, r = r0 + i, lane = threadIdx.x & 31, p0 = blockIdx.x * 256 + (threadIdx.x >> 5) * 32;
+    const int V = min(min(cr[0] + r + 1, cap) - t0, nt);
+    if (p0 >= V) return;
+    const float w = lane < NI ? yw[(size_t)(r - q0) * NI + lane] * (rsqrtf((float)ID) * rsqrtf((float)NI)) : 0.0f;
+    const float* x = prod + ((size_t)p0 * nr + i) * NI + lane;
+    float v[32];
+#pragma unroll
+    for (int j = 0; j < 32; j++) v[j] = lane < NI && p0 + j < V ? fmaxf(x[(size_t)j * nr * NI], 0.0f) * w : 0.0f;
+    crossed<16>(v);
+    if (p0 + lane < V) {
+        const u32 b = __float_as_uint(v[0] + 0.0f);
+        out[(size_t)i * cap + t0 + p0 + lane] = (b >> 31) ? ~b : (b | 0x80000000u);
+    }
+}
+
+// The first half of `merge`: the tiles of a head and row joined, f16. Grid (NH, rows), 256 threads.
+extern "C" __global__ void hy_gl_join(const float* __restrict__ part, int nt, u16* __restrict__ mix, int at0)
+{
+    PDL_PRO();
+    const float* pr = part + ((size_t)blockIdx.y * NH + blockIdx.x) * nt * (LR + 2);
+    u16* o = mix + ((size_t)(at0 + blockIdx.y) * NH + blockIdx.x) * LR;
+    float m = NEG, c[32], den = 0.0f;
+    for (int t = 0; t < nt; t++) m = fmaxf(m, pr[(size_t)t * (LR + 2)]);
+    for (int t = 0; t < nt; t++) {
+        const float d = pr[(size_t)t * (LR + 2) + 1];
+        c[t] = d > 0.0f ? expf(pr[(size_t)t * (LR + 2)] - m) : 0.0f;
+        den = fmaf(c[t], d, den);
+    }
+    const float inv = 1.0f / den;
+    for (int e = threadIdx.x; e < LR; e += 256) {
+        float a = 0.0f;
+        for (int t = 0; t < nt; t++)
+            if (c[t] > 0.0f) a = fmaf(c[t], pr[(size_t)t * (LR + 2) + 2 + e], a);
+        o[e] = f2h(a * inv);
+    }
+}
+
+// n numbers as f16. Grid (n / 2048), 256 threads.
+extern "C" __global__ void hy_gl_half(const float* __restrict__ x, u16* __restrict__ y, int n)
+{
+    PDL_PRO();
+    const size_t b = (size_t)blockIdx.x * 2048;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const size_t i = b + threadIdx.x + 256 * j;
+        if (i < (size_t)n) y[i] = f2h(x[i]);
+    }
+}
 
 // The keys `k0 .. k0 + n` of a tile by their weights: channels c and c + 1 for every head.
 template <int HG>
@@ -508,8 +616,8 @@ __device__ __forceinline__ void shares(const float (*s)[KT], const int* at, cons
 
 // A tile of 128 keys against HG heads of row r0 + i: `bank` at the picked positions (all of them up to K), then, past `wt`
 // tiles, `own` over the last `win`. part[i][head][tile] = the tile's largest score, its sum of exp(s - max) and the weighted
-// latents. Grid (NH / HG, rows, tiles), 256 threads; FEW, for a call of a few rows: 1024. `q0`: the first row `ql` holds.
-template <int HG, bool FEW>
+// latents. For a call of a few rows: grid (NH / HG, rows, tiles), 1024 threads. `q0`: the first row `ql` holds.
+template <int HG>
 __device__ __forceinline__ void attn(const float* __restrict__ ql, const u16* __restrict__ bank, const int* __restrict__ topk, int K,
                                      const u16* __restrict__ own, int win, int wt, float scale, float* __restrict__ part, int nt,
                                      const int* __restrict__ cr, int r0, int q0)
@@ -598,29 +706,147 @@ __device__ __forceinline__ void attn(const float* __restrict__ ql, const u16* __
         pr[tid * hstep] = mt[tid];
         pr[tid * hstep + 1] = dt[tid];
     }
-    if (FEW) shares<HG>(s, at, base, pr, hstep, hn);
-    else
-        // the latents: a thread a pair of channels
-        for (int c = 2 * tid; c < LR; c += 512) {
-            float o0[HG], o1[HG];
-            mixed<HG>(o0, o1, s, at, base, c, 0, KT);
-            for (int h = 0; h < hn; h++) {
-                pr[h * hstep + 2 + c] = o0[h];
-                pr[h * hstep + 3 + c] = o1[h];
-            }
-        }
+    shares<HG>(s, at, base, pr, hstep, hn);
 }
 
-#define ATTN(name, HG, FEW)                                                                                                   \
-    extern "C" __global__ void name(const float* __restrict__ ql, const u16* __restrict__ bank, const int* __restrict__ topk, int K, \
-                                    const u16* __restrict__ own, int win, int wt, float scale, float* __restrict__ part, int nt, \
-                                    const int* __restrict__ cr, int r0, int q0)                                               \
-    {                                                                                                                         \
-        PDL_PRO();                                                                                                            \
-        attn<HG, FEW>(ql, bank, topk, K, own, win, wt, scale, part, nt, cr, r0, q0);                                          \
+extern "C" __global__ void hy_gl_attn_few(const float* __restrict__ ql, const u16* __restrict__ bank, const int* __restrict__ topk, int K,
+                                          const u16* __restrict__ own, int win, int wt, float scale, float* __restrict__ part, int nt,
+                                          const int* __restrict__ cr, int r0, int q0)
+{
+    PDL_PRO();
+    attn<2>(ql, bank, topk, K, own, win, wt, scale, part, nt, cr, r0, q0);
+}
+
+// `attn` for a prompt's rows, four heads a block, 256 threads: a warp sums the scores of 8 keys by 4 heads at once, and the
+// latents go 8 channels a thread, a quarter of the keys each, so that a weight is read once for them.
+extern "C" __global__ void hy_gl_attn(const float* __restrict__ ql, const u16* __restrict__ bank, const int* __restrict__ topk, int K,
+                                      const u16* __restrict__ own, int win, int wt, float scale, float* __restrict__ part, int nt,
+                                      const int* __restrict__ cr, int r0, int q0)
+{
+    PDL_PRO();
+    __shared__ float4 s[KT];
+    __shared__ int at[KT];
+    __shared__ float mix[4][4][LR];
+    __shared__ float mt[4], dt[4];
+    const int g = blockIdx.x * 4, i = blockIdx.y, r = r0 + i, tile = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int pos = cr[0] + r, n = pos + 1;
+    int live = 0;
+    if (tid < KT) {
+        int a = -1;
+        if (tile < wt) {
+            const int c = tile * KT + tid;
+            if (n <= K) a = c < n ? c : -1;
+            else if (c < K) a = topk[(size_t)r * K + c];
+        } else {
+            const int c = (tile - wt) * KT + tid, p = n - win + c;
+            if (c < win && p >= 0) a = p;
+        }
+        at[tid] = a;
+        live = a >= 0;
     }
-ATTN(hy_gl_attn, 4, false)
-ATTN(hy_gl_attn_few, 2, true)
+    float* pr = part + (((size_t)i * NH + g) * nt + tile) * (LR + 2);
+    const size_t hstep = (size_t)nt * (LR + 2);
+    if (!__syncthreads_or(live)) {
+        if (tid < 4) {
+            pr[tid * hstep] = NEG;
+            pr[tid * hstep + 1] = 0.0f;
+        }
+        return;
+    }
+    const u16* base = tile < wt ? bank : own;
+    const int dpl = D / 32;
+    float q[4][D / 32];
+#pragma unroll
+    for (int h = 0; h < 4; h++)
+#pragma unroll
+        for (int d = 0; d < D / 32; d++) q[h][d] = ql[((size_t)(r - q0) * NH + g + h) * D + lane * dpl + d];
+    for (int k0 = warp * (KT / 8); k0 < (warp + 1) * (KT / 8); k0 += 8) {
+        float v[32];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const int a = at[k0 + k];
+            float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (a >= 0) {
+                const u32* kp = (const u32*)(base + (size_t)a * D + lane * dpl);
+#pragma unroll
+                for (int d = 0; d < D / 64; d++) {
+                    const u32 x = kp[d];
+                    const float x0 = h2f((u16)x), x1 = h2f((u16)(x >> 16));
+#pragma unroll
+                    for (int h = 0; h < 4; h++) o[h] = fmaf(q[h][2 * d + 1], x1, fmaf(q[h][2 * d], x0, o[h]));
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < 4; h++) v[h * 8 + k] = o[h];
+        }
+        crossed<16>(v);
+        const int k = k0 + (lane & 7);
+        ((float*)&s[k])[lane >> 3] = at[k] >= 0 ? v[0] * scale : NEG;
+    }
+    __syncthreads();
+    // a warp a head: the tile's maximum, the weights, their sum
+    if (warp < 4) {
+        float m = NEG, e[KT / 32], d = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KT / 32; k++) {
+            e[k] = ((const float*)&s[lane + 32 * k])[warp];
+            m = fmaxf(m, e[k]);
+        }
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(FULL, m, o));
+#pragma unroll
+        for (int k = 0; k < KT / 32; k++) {
+            const float w = at[lane + 32 * k] >= 0 ? expf(e[k] - m) : 0.0f;
+            ((float*)&s[lane + 32 * k])[warp] = w;
+            d += w;
+        }
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(FULL, d, o);
+        if (lane == 0) {
+            mt[warp] = m;
+            dt[warp] = d;
+        }
+    }
+    __syncthreads();
+    if (tid < 4) {
+        pr[tid * hstep] = mt[tid];
+        pr[tid * hstep + 1] = dt[tid];
+    }
+    for (int z = tid; z < 4 * (LR / 8); z += 256) {
+        const int e = z / (LR / 8), c = z % (LR / 8) * 8;
+        float o[4][8];
+#pragma unroll
+        for (int h = 0; h < 4; h++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) o[h][j] = 0.0f;
+        for (int k = e * (KT / 4); k < (e + 1) * (KT / 4); k++) {
+            const int a = at[k];
+            if (a < 0) continue;
+            const uint4 x = *(const uint4*)(base + (size_t)a * D + c);
+            const float4 w4 = s[k];
+            const float w[4] = {w4.x, w4.y, w4.z, w4.w};
+            const u32 xs[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float x0 = h2f((u16)xs[j]), x1 = h2f((u16)(xs[j] >> 16));
+#pragma unroll
+                for (int h = 0; h < 4; h++) {
+                    o[h][2 * j] = fmaf(w[h], x0, o[h][2 * j]);
+                    o[h][2 * j + 1] = fmaf(w[h], x1, o[h][2 * j + 1]);
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            *(float4*)&mix[e][h][c] = make_float4(o[h][0], o[h][1], o[h][2], o[h][3]);
+            *(float4*)&mix[e][h][c + 4] = make_float4(o[h][4], o[h][5], o[h][6], o[h][7]);
+        }
+    }
+    __syncthreads();
+    for (int z = tid; z < 4 * LR; z += 256) {
+        const int h = z / LR, c = z % LR;
+        pr[h * hstep + 2 + c] = mix[0][h][c] + mix[1][h][c] + mix[2][h][c] + mix[3][h][c];
+    }
+}
 
 // The tiles of a head and row joined, and the values' half of kv_b over the mix: the output projection's rows from row `at0`
 // on, as planes or f16. Grid (NH, rows), any threads.

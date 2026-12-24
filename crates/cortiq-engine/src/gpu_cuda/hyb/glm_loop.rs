@@ -24,7 +24,7 @@ use places::{Bus, Places, Shape};
 const SRC: &str = include_str!("../glm_loop.cu");
 /// Rows of a decode step: a token and its drafts.
 pub(in crate::gpu_cuda) const STEP: usize = 8;
-/// Keys an attention tile takes, heads a block of it, positions an index block scores (`KT`, `HG`, `IT` in `glm_loop.cu`).
+/// Keys an attention tile takes, heads a block of it, positions an index block scores (`KT`, `IT` in `glm_loop.cu`).
 const KT: usize = 128;
 const HG: usize = 4;
 /// `RT` of glm_loop.cu: the threads of a block that holds a row.
@@ -33,9 +33,13 @@ const IT: usize = 64;
 /// Rows of a prompt whose queries are on the card at once, and rows of one attention launch.
 const ATT: usize = 512;
 const PART: usize = 32;
+/// Positions the index scores at once for them.
+const BAND: usize = 8192;
 /// Rows of a prompt's expert batch, and rows of one of its jobs.
 const LOT: usize = 2048;
 const JOB: usize = 64;
+/// Rows from which a prompt's expert is worth expanding to f16 for cuBLAS (`CMF_GLM_MANY`).
+const MANY: usize = 32;
 /// Experts without a place that a prompt has on the card at once, in two halves: one computes while the other comes.
 const GUESTS: usize = 16;
 /// `Told` in `glm_loop.cu`: a sequence number, then (expert, weight) pairs.
@@ -58,7 +62,12 @@ struct Fx {
     lat: cs::CUfunction,
     iscore: cs::CUfunction,
     isel: cs::CUfunction,
-    qlat: cs::CUfunction,
+    kvb: cs::CUfunction,
+    qhalf: cs::CUfunction,
+    iq: cs::CUfunction,
+    iband: cs::CUfunction,
+    join: cs::CUfunction,
+    half: cs::CUfunction,
     qlat_few: cs::CUfunction,
     attn: cs::CUfunction,
     attn_few: cs::CUfunction,
@@ -161,8 +170,15 @@ struct Big {
     pwt: Buf,
     /// A batch's lists: jobs, rows, sums.
     list: Buf,
+    /// Of the experts that go through cuBLAS: their rows, then the weights of those, then 0, 1, 2, ..
+    many: Buf,
     pair16: Option<Buf>,
     guests: Option<Guests>,
+    /// kv_b of the layer at work, the heads' mixed latents (before them, their queries), the index's queries and products.
+    kvb: Buf,
+    mix: Buf,
+    iq: Buf,
+    prod: Buf,
 }
 
 struct Guests {
@@ -349,7 +365,12 @@ fn funcs(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         lat: f("lat")?,
         iscore: f("iscore")?,
         isel: f("isel")?,
-        qlat: f("qlat")?,
+        kvb: f("kvb")?,
+        qhalf: f("qhalf")?,
+        iq: f("iq")?,
+        iband: f("iband")?,
+        join: f("join")?,
+        half: f("half")?,
         qlat_few: f("qlat_few")?,
         attn: f("attn")?,
         attn_few: f("attn_few")?,
@@ -571,8 +592,18 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
             pidx: f4(rows * k)?,
             pwt: f4(rows * k)?,
             list: Buf::new((each + LOT / JOB + 2) * 2 * hj + LOT * 24 + 4096)?,
+            many: {
+                let b = Buf::new((rows * k * 2 + LOT + 1) * 4)?;
+                let count: Vec<u8> = (0..=LOT as i32).flat_map(i32::to_le_bytes).collect();
+                unsafe { put_async(b.ptr + (rows * k * 8) as u64, &count, c.stream)? };
+                b
+            },
             pair16: if mtp.is_some() { Some(h2(ATT * 2 * dim)?) } else { None },
             guests: None,
+            kvb: h2(nh * (cfg.nope + v) * cfg.lora)?,
+            mix: h2(att * nh * cfg.lora.max(cfg.nope))?,
+            iq: h2(att * cfg.ix_nh * cfg.ix_hd)?,
+            prod: f4(part * cfg.ix_nh * BAND.min(ctx.next_multiple_of(IT)))?,
         })
     } else {
         None
@@ -984,9 +1015,31 @@ unsafe fn gate(c: &Ctx, d: &Dev, cfg: &Cfg, h: u64, cycle: usize, more: bool, ne
     unsafe { c.launch(d.fx.gate, (n as u32, 1), RT, 0, kargs!(h, d.start.ptr, w.ptr, *b, more, next.ptr, eps, d.x.ptr, p[0], p[1], x16)) }
 }
 
-/// c = alpha W x + beta c for a prompt's f16 rows: the weight's tiles expanded a band at a time, and cuBLAS.
+/// A matrix's tiles on the card, wherever they lie.
+struct Tiles {
+    kind: i32,
+    w: u64,
+    aux0: u64,
+    aux1: u64,
+    rows: usize,
+    cols: usize,
+}
+
+impl Tiles {
+    fn of_job(j: &HyJob, cols: usize) -> Self {
+        Self { kind: j.kind & 0xff, w: j.w, aux0: j.aux0, aux1: j.aux1, rows: j.rows as usize, cols }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn wmul(c: &Ctx, d: &Dev, b: &Big, m: &DevMat, x: u64, y: u64, n: usize, alpha: f32, beta: f32) -> Res<()> {
+    let t = Tiles { kind: i32::from(m.kind), w: m.w.ptr, aux0: m.aux0(), aux1: m.aux1(), rows: m.rows, cols: m.cols };
+    unsafe { tmul(c, d, b, &t, x, y, n, alpha, beta) }
+}
+
+/// c = alpha W x + beta c for a prompt's f16 rows: the weight's tiles expanded a band at a time, and cuBLAS.
+#[allow(clippy::too_many_arguments)]
+unsafe fn tmul(c: &Ctx, d: &Dev, b: &Big, m: &Tiles, x: u64, y: u64, n: usize, alpha: f32, beta: f32) -> Res<()> {
     let fx = &d.hfx;
     let (rows_i, cols_i, wd) = (m.rows as i32, m.cols as i32, b.wd.ptr);
     let ntile = m.rows.div_ceil(16);
@@ -999,13 +1052,13 @@ unsafe fn wmul(c: &Ctx, d: &Dev, b: &Big, m: &DevMat, x: u64, y: u64, n: usize, 
         let (t0_i, nt_i, zero) = (t0 as i32, nt as i32, 0i32);
         unsafe {
             match m.kind {
-                5 => c.launch(fx.expand_i8, grid, 256, 0, kargs!(m.w.ptr, m.aux1(), m.aux0(), wd, rows_i, cols_i, t0_i, nt_i, zero))?,
+                5 => c.launch(fx.expand_i8, grid, 256, 0, kargs!(m.w, m.aux1, m.aux0, wd, rows_i, cols_i, t0_i, nt_i, zero))?,
                 15 => {
                     let one = 1i32;
-                    c.launch(fx.expand_i8, grid, 256, 0, kargs!(m.w.ptr, m.aux1(), m.aux0(), wd, rows_i, cols_i, t0_i, nt_i, one))?;
+                    c.launch(fx.expand_i8, grid, 256, 0, kargs!(m.w, m.aux1, m.aux0, wd, rows_i, cols_i, t0_i, nt_i, one))?;
                 }
-                1 => c.launch(fx.expand_q2, grid, 256, 0, kargs!(m.w.ptr, m.aux0(), m.aux1(), wd, rows_i, cols_i, t0_i, nt_i, zero))?,
-                6 => c.launch(fx.expand_pr, grid, 256, 0, kargs!(m.w.ptr, m.aux0(), m.aux1(), wd, rows_i, cols_i, t0_i, nt_i))?,
+                1 => c.launch(fx.expand_q2, grid, 256, 0, kargs!(m.w, m.aux0, m.aux1, wd, rows_i, cols_i, t0_i, nt_i, zero))?,
+                6 => c.launch(fx.expand_pr, grid, 256, 0, kargs!(m.w, m.aux0, m.aux1, wd, rows_i, cols_i, t0_i, nt_i))?,
                 k => return Err(format!("a prompt over tiles of kind {k}")),
             }
             c.gemm(true, false, nr, n, m.cols, alpha, wd, m.cols, x, m.cols, beta, y + (r0 * 4) as u64, m.rows, Gemm::Half)?;
@@ -1025,27 +1078,44 @@ unsafe fn attend_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &LayerD, at: &Pass
     unsafe {
         wmul(c, d, b, &l.qa, b.x16.ptr, d.yqa.ptr, n, 1.0, 0.0)?;
         keys_big(c, d, b, cfg, l, at, r.own, ix.is_some(), (d.yqa.ptr, b.q16.ptr), n)?;
+        let (nh, np, lr, v, hv) = (cfg.nh, cfg.nope, cfg.lora, cfg.v, cfg.nope + cfg.v);
+        c.launch(f.kvb, ((nh * hv).div_ceil(8) as u32, 1), 256, 0, kargs!(l.kvb.0.ptr, l.kvb.1.ptr, b.kvb.ptr))?;
         for r0 in (0..n).step_by(ATT) {
             let cn = ATT.min(n - r0);
             let q16 = b.q16.ptr + (r0 * cfg.q_lora * 2) as u64;
             if let Some(i) = choose {
                 wmul(c, d, b, &i.wq, q16, d.yiq.ptr, cn, 1.0, 0.0)?;
                 c.gemm(true, false, cfg.ix_nh, cn, dim, 1.0, i.wp.ptr, dim, d.x.ptr + (r0 * dim * 4) as u64, dim, 0.0, d.yw.ptr, cfg.ix_nh, Gemm::F32)?;
+                let q0 = r0 as i32;
+                c.launch(f.iq, (cn as u32, 1), 256, 0, kargs!(d.yiq.ptr, at.cs, b.iq.ptr, q0))?;
             }
             wmul(c, d, b, &l.qb, q16, d.yq.ptr, cn, 1.0, 0.0)?;
             let q0 = r0 as i32;
-            c.launch(f.qlat, (cfg.nh as u32, cn as u32), 256, 0, kargs!(d.yq.ptr, l.kvb.0.ptr, l.kvb.1.ptr, at.cs, d.ql.ptr, q0))?;
+            c.launch(f.qhalf, (nh as u32, cn as u32), 256, 0, kargs!(d.yq.ptr, at.cs, b.mix.ptr, d.ql.ptr, q0))?;
+            // every head's own part of kv_b: the keys' rows, transposed, against the queries
+            gemm_batched_h(c, false, lr, cn, np, 1.0, b.kvb.ptr, lr, hv * lr, b.mix.ptr, nh * np, np, d.ql.ptr, nh * (lr + cfg.rope), lr + cfg.rope, nh)?;
             for p in (0..cn).step_by(PART) {
                 let pn = PART.min(cn - p);
                 let (row, end) = ((r0 + p) as i32, at.pos0 + r0 + p + pn);
                 if let Some(i) = choose.filter(|_| end > cfg.topk) {
-                    c.launch(f.iscore, (end.div_ceil(IT) as u32, pn as u32), 256, 0, kargs!(d.yiq.ptr, d.yw.ptr, i.keys.ptr, at.cs, d.score.ptr, cap, at.cr, row, q0))?;
+                    let (ni, di) = (cfg.ix_nh, cfg.ix_hd);
+                    let band = b.prod.bytes / (4 * PART * ni);
+                    for t0 in (0..end).step_by(band) {
+                        let nt = band.min(end - t0);
+                        c.gemm(true, false, pn * ni, nt, di, 1.0, b.iq.ptr + (p * ni * di * 2) as u64, di, i.keys.ptr + (t0 * di * 2) as u64, di, 0.0, b.prod.ptr, pn * ni, Gemm::Half)?;
+                        let (t0, nt_i, pn_i) = (t0 as i32, nt as i32, pn as i32);
+                        c.launch(f.iband, (nt.div_ceil(256) as u32, pn as u32), 256, 0, kargs!(b.prod.ptr, d.yw.ptr, d.score.ptr, cap, at.cr, row, q0, t0, nt_i, pn_i))?;
+                    }
                     c.launch(f.isel, (pn as u32, 1), 1024, 0, kargs!(d.score.ptr, cap, topk, r.picks, at.cr, row))?;
                 }
                 look(c, d, cfg, at, r, end, (r0 + p, pn), r0)?;
                 let ((_, nt), p_i) = (tiles_of(cfg, end, r.first.is_some()), p as i32);
-                c.launch(f.merge, (cfg.nh as u32, pn as u32), 256, 0, kargs!(d.part.ptr, nt, l.kvb.0.ptr, l.kvb.1.ptr, nul, nul, b.o16.ptr, p_i))?;
+                c.launch(f.join, (nh as u32, pn as u32), 256, 0, kargs!(d.part.ptr, nt, b.mix.ptr, p_i))?;
             }
+            // the values' rows against what the heads mixed, where the queries were
+            gemm_batched_h(c, true, v, cn, lr, 1.0, b.kvb.ptr + (np * lr * 2) as u64, lr, hv * lr, b.mix.ptr, nh * lr, lr, d.yq.ptr, nh * v, v, nh)?;
+            let all = (cn * qs) as i32;
+            c.launch(f.half, ((cn * qs).div_ceil(2048) as u32, 1), 256, 0, kargs!(d.yq.ptr, b.o16.ptr, all))?;
             debug_assert_eq!(l.o.cols, qs);
             wmul(c, d, b, &l.o, b.o16.ptr, d.ya.ptr + (r0 * dim * 4) as u64, cn, 1.0, 0.0)?;
         }
@@ -1194,12 +1264,28 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, cfg: &Cfg, li: usize, h: u6
     }
     let key = at * d.places.each;
     let mut lot = Lot::default();
+    // the experts of many rows: each one's place in the lists
+    let least = env("CMF_GLM_MANY").unwrap_or(MANY).max(1);
+    let (mut rows, mut wts, mut many) = (Vec::with_capacity(n * k * 4), Vec::with_capacity(n * k * 4), vec![None; e]);
+    for (x, u) in uses.iter().enumerate().filter(|(_, u)| u.len() >= least) {
+        many[x] = Some(rows.len() / 4);
+        for &(r, w) in u {
+            rows.extend_from_slice(&r.to_le_bytes());
+            wts.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    if !rows.is_empty() {
+        unsafe {
+            put_async(b.many.ptr, &rows, c.stream)?;
+            put_async(b.many.ptr + (d.rows * k * 4) as u64, &wts, c.stream)?;
+        }
+    }
     let mut away = Vec::new();
     for (x, u) in uses.iter().enumerate().filter(|(_, u)| !u.is_empty()) {
         // a prompt's rows say less about the answer than its own tokens
         d.places.ask(key + x, u.len() as f32 * 0.1);
         match d.places.at(key + x) {
-            Some(jobs) => unsafe { feed(c, d, b, cfg, &mut lot, jobs, u, h)? },
+            Some(jobs) => unsafe { feed(c, d, b, cfg, &mut lot, jobs, u, many[x], h)? },
             None => away.push(x),
         }
     }
@@ -1222,7 +1308,7 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, cfg: &Cfg, li: usize, h: u6
             unsafe { cu::event::record(g.here[half], g.bus.stream) }.map_err(derr)?;
             c.wait_event(g.here[half])?;
             for (i, &x) in some.iter().enumerate() {
-                unsafe { feed(c, d, b, cfg, &mut lot, d.places.shapes[key + x].jobs(base(i)), &uses[x], h)? };
+                unsafe { feed(c, d, b, cfg, &mut lot, d.places.shapes[key + x].jobs(base(i)), &uses[x], many[x], h)? };
             }
             unsafe { lot.run(c, d, b, cfg, h)? };
             c.record_event(g.done[half])?;
@@ -1233,9 +1319,34 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, cfg: &Cfg, li: usize, h: u6
     went
 }
 
-/// An expert's rows into the batch, which runs whenever it is full.
+/// An expert's many rows (`n` of them from `at` in the lists of `many`), as [`glu_big`] has a matrix every row goes through.
 #[allow(clippy::too_many_arguments)]
-unsafe fn feed(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, lot: &mut Lot, jobs: [HyJob; 2], mut uses: &[(u32, f32)], h: u64) -> Res<()> {
+unsafe fn expert_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, jobs: &[HyJob; 2], at: usize, n: usize, h: u64) -> Res<()> {
+    let (dim, inter) = (cfg.dim, cfg.moe_inter);
+    let (pair, down) = (Tiles::of_job(&jobs[0], dim), Tiles::of_job(&jobs[1], inter));
+    let list = |i: usize, at: usize| b.many.ptr + ((d.rows * cfg.top_k * i + at) * 4) as u64;
+    let most = LOT.min(ATT * cfg.inter.max(inter) / inter);
+    let (in_i, act, lim, one, nul) = (inter as i32, 0i32, 0f32, 1f32, 0u64);
+    for r0 in (0..n).step_by(most) {
+        let cn = most.min(n - r0);
+        let (cn_i, to, w, count) = (cn as i32, list(0, at + r0), list(1, at + r0), list(2, 0));
+        unsafe {
+            c.launch(d.fx.rows, (cn as u32, 1), 256, 0, kargs!(d.x.ptr, to, b.xg[0].ptr, nul))?;
+            tmul(c, d, b, &pair, b.xg[0].ptr, b.yp.ptr, cn, 1.0, 0.0)?;
+            c.launch(d.hfx.silu_pair, ((cn * inter).div_ceil(256) as u32, 1), 256, 0, kargs!(b.yp.ptr, b.xh.ptr, in_i, cn_i, act, lim))?;
+            tmul(c, d, b, &down, b.xh.ptr, b.ys.ptr, cn, 16.0, 0.0)?;
+            c.launch(d.fx.sum, (cn as u32, 1), 256, 0, kargs!(h, b.ys.ptr, to, count, count, w, one))?;
+        }
+    }
+    Ok(())
+}
+
+/// An expert's rows into the batch, which runs whenever it is full; those of `many`, at its place in the lists, at once.
+#[allow(clippy::too_many_arguments)]
+unsafe fn feed(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, lot: &mut Lot, jobs: [HyJob; 2], mut uses: &[(u32, f32)], many: Option<usize>, h: u64) -> Res<()> {
+    if let Some(at) = many {
+        return unsafe { expert_big(c, d, b, cfg, &jobs, at, uses.len(), h) };
+    }
     while !uses.is_empty() {
         let room = LOT - lot.src.len();
         let (now, rest) = uses.split_at(room.min(uses.len()));
