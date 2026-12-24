@@ -699,6 +699,18 @@ impl Dory {
         }
     }
 
+    fn far(&self) -> FarCtx<'_> {
+        let full = self
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                Layer::Attn(w) if !w.sliding => Some(w.ordinal),
+                _ => None,
+            })
+            .collect();
+        FarCtx { cfg: &self.cfg, full, o1: self.o1, exact: self.exact.as_ref(), spill: self.spill.as_deref() }
+    }
+
     /// Which loop's cache a layer uses.
     #[inline]
     fn slot_loop(&self, li: usize, loop_i: usize) -> usize {
@@ -782,6 +794,34 @@ fn silu_rows(g: &mut [f32], u: &[f32], a: &[f32], b: &[f32]) {
     silu_body(g, u, a, b)
 }
 
+/// `x[i] = silu(x[i])`
+#[inline(always)]
+fn silu_plain_body(x: &mut [f32]) {
+    let n = x.len() & !7;
+    for i in (0..n).step_by(8) {
+        let mut m = [0f32; 8];
+        for j in 0..8 {
+            m[j] = -x[i + j];
+        }
+        let e = exp8(&m);
+        for j in 0..8 {
+            x[i + j] /= 1.0 + e[j];
+        }
+    }
+    for v in &mut x[n..] {
+        *v /= 1.0 + (-*v).exp();
+    }
+}
+lanes8!(silu_plain_body, silu_plain_avx2, (x: &mut [f32]));
+
+pub(crate) fn silu_rows_plain(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::qtensor::avx2_enabled() {
+        return unsafe { silu_plain_avx2(x) };
+    }
+    silu_plain_body(x)
+}
+
 /// `y[i] = y[i]·σ(g[i]·s[i])`
 #[inline(always)]
 fn gate_body(y: &mut [f32], g: &[f32], s: &[f32]) {
@@ -862,7 +902,7 @@ impl SendPtr {
     }
 }
 
-fn for_rows(pool: Option<&Pool>, n: usize, f: &(dyn Fn(usize) + Sync)) {
+pub(crate) fn for_rows(pool: Option<&Pool>, n: usize, f: &(dyn Fn(usize) + Sync)) {
     match pool {
         Some(p) if n > 1 => p.run_rows(n, &|a, b| (a..b).for_each(f)),
         _ => (0..n).for_each(f),
@@ -888,6 +928,118 @@ pub struct Scratch {
 
 fn fit(v: &mut Vec<f32>, n: usize) {
     v.resize(n, 0.0);
+}
+
+/// How a layer's rows attend: the geometry, the keys a row may read, and what is done around it.
+pub(crate) struct Attend<'a> {
+    pub nh: usize,
+    pub nk: usize,
+    pub hd: usize,
+    pub scale: f32,
+    pub window: usize,
+    /// The queries are kept for a far field's seal.
+    pub trace: bool,
+    /// Scales of a sigmoid gate on the output, whose rows come in `out`.
+    pub gate: Option<&'a [f32]>,
+}
+
+/// The rows `[q, k, v]` join the slot and attend, each up to itself; `out[t][nh][hd]` holds what they
+/// read. `overwrite`: a later pass over the same rows, whose keys and values take the place of the last ones.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend(a: &Attend, slot: &mut KvSlot, [q_rows, k_rows, v_rows]: [&[f32]; 3], out: &mut [f32], t: usize, pos0: usize, overwrite: bool, pool: Option<&Pool>) {
+    let (nh, nk, hd) = (a.nh, a.nk, a.hd);
+    let (q_size, kv_row) = (nh * hd, nk * hd);
+    let rep = nh / nk;
+    // A sealed slot: the exact window and the far skeleton, row by row.
+    if !slot.far.is_empty() {
+        if slot.arch {
+            if overwrite {
+                let keep = slot.k.len() - t * kv_row;
+                slot.k.truncate(keep);
+                slot.v.truncate(keep);
+                let keep = slot.qt.len() - t * q_size;
+                slot.qt.truncate(keep);
+            }
+            slot.k.extend_from_slice(k_rows);
+            slot.v.extend_from_slice(v_rows);
+            slot.qt.extend_from_slice(q_rows);
+        }
+        let mut y = vec![0f32; rep * hd];
+        for r in 0..t {
+            for kh in 0..nk {
+                let at_q = r * q_size + kh * rep * hd;
+                let at_k = (r * nk + kh) * hd;
+                let (q, k, v) = (&q_rows[at_q..at_q + rep * hd], &k_rows[at_k..at_k + hd], &v_rows[at_k..at_k + hd]);
+                if overwrite {
+                    slot.far[kh].restep_group(q, k, v, &mut y);
+                } else {
+                    slot.far[kh].step_group(q, k, v, &mut y);
+                }
+                if let Some(sg) = a.gate {
+                    gate_rows(&mut y, &out[at_q..at_q + rep * hd], &sg[kh * rep * hd..(kh + 1) * rep * hd]);
+                }
+                out[at_q..at_q + rep * hd].copy_from_slice(&y);
+            }
+        }
+    } else {
+        if a.trace {
+            if overwrite {
+                let keep = slot.qt.len() - t * q_size;
+                slot.qt.truncate(keep);
+            }
+            slot.qt.extend_from_slice(q_rows);
+        }
+        // The chunk's rows join the cache; each one attends only up to itself.
+        if overwrite {
+            let keep = slot.k.len() - t * kv_row;
+            slot.k.truncate(keep);
+            slot.v.truncate(keep);
+        }
+        slot.k.extend_from_slice(k_rows);
+        slot.v.extend_from_slice(v_rows);
+        let (first, keys, vals) = (slot.first, &slot.k[..], &slot.v[..]);
+        let scale = a.scale;
+        let res = SendPtr(out.as_mut_ptr());
+        let (window, gate) = (a.window, a.gate);
+        for_rows(pool, t * nk, &|task| {
+            let (r, kh) = (task / nk, task % nk);
+            let p = pos0 + r;
+            let lo = p.saturating_add(1).saturating_sub(window).max(first);
+            let n = p + 1 - lo;
+            let at_q = r * q_size + kh * rep * hd;
+            SCORES.with(|buf| {
+                let mut buf = buf.borrow_mut();
+                buf.resize(rep * (n + hd), 0.0);
+                let (scores, ys) = buf.split_at_mut(rep * n);
+                // A key once, against each query head of its group.
+                for e in 0..n {
+                    let row = (lo + e - first) * kv_row + kh * hd;
+                    let key = &keys[row..row + hd];
+                    for h in 0..rep {
+                        let qr = &q_rows[at_q + h * hd..at_q + (h + 1) * hd];
+                        scores[h * n + e] = crate::attention::dot_f32(qr, key) * scale;
+                    }
+                }
+                ys.iter_mut().for_each(|v| *v = 0.0);
+                for h in 0..rep {
+                    soft_row(&mut scores[h * n..(h + 1) * n]);
+                }
+                for e in 0..n {
+                    let row = (lo + e - first) * kv_row + kh * hd;
+                    let val = &vals[row..row + hd];
+                    for h in 0..rep {
+                        crate::attention::axpy_f32(&mut ys[h * hd..(h + 1) * hd], val, scores[h * n + e]);
+                    }
+                }
+                // The gate's rows become the attention output.
+                let g = unsafe { std::slice::from_raw_parts_mut(res.at(at_q), rep * hd) };
+                if let Some(sg) = gate {
+                    gate_rows(ys, g, &sg[kh * rep * hd..(kh + 1) * rep * hd]);
+                }
+                g.copy_from_slice(ys);
+            });
+        });
+    }
 }
 
 /// One attention sub-layer over the rows `h[t][hidden]`, positions from `pos0`.
@@ -944,95 +1096,16 @@ fn attn_layer(
             rotate(row);
         }
     }
-    let rep = nh / nk;
-    // A sealed slot: the exact window and the far skeleton, row by row.
-    if !slot.far.is_empty() {
-        if slot.arch {
-            if overwrite {
-                let keep = slot.k.len() - t * kv_row;
-                slot.k.truncate(keep);
-                slot.v.truncate(keep);
-                let keep = slot.qt.len() - t * q_size;
-                slot.qt.truncate(keep);
-            }
-            slot.k.extend_from_slice(&sc.k);
-            slot.v.extend_from_slice(&sc.v);
-            slot.qt.extend_from_slice(&sc.q);
-        }
-        let mut y = vec![0f32; rep * hd];
-        for r in 0..t {
-            for kh in 0..nk {
-                let at_q = r * q_size + kh * rep * hd;
-                let at_k = (r * nk + kh) * hd;
-                let (q, k, v) = (&sc.q[at_q..at_q + rep * hd], &sc.k[at_k..at_k + hd], &sc.v[at_k..at_k + hd]);
-                if overwrite {
-                    slot.far[kh].restep_group(q, k, v, &mut y);
-                } else {
-                    slot.far[kh].step_group(q, k, v, &mut y);
-                }
-                gate_rows(&mut y, &sc.g[at_q..at_q + rep * hd], &w.sg[kh * rep * hd..(kh + 1) * rep * hd]);
-                sc.g[at_q..at_q + rep * hd].copy_from_slice(&y);
-            }
-        }
-    } else {
-        if !w.sliding && m.o1.is_some() {
-            if overwrite {
-                let keep = slot.qt.len() - t * q_size;
-                slot.qt.truncate(keep);
-            }
-            slot.qt.extend_from_slice(&sc.q);
-        }
-        // The chunk's rows join the cache; each one attends only up to itself.
-        if overwrite {
-            let keep = slot.k.len() - t * kv_row;
-            slot.k.truncate(keep);
-            slot.v.truncate(keep);
-        }
-        slot.k.extend_from_slice(&sc.k);
-        slot.v.extend_from_slice(&sc.v);
-        let (first, keys, vals) = (slot.first, &slot.k[..], &slot.v[..]);
-        let scale = c.attn_scale;
-        let res = SendPtr(sc.g.as_mut_ptr());
-        let window = if w.sliding { c.window } else { c.full_window.unwrap_or(usize::MAX) };
-        let q_ref = &sc.q;
-        let sg = &w.sg;
-        for_rows(pool, t * nk, &|task| {
-            let (r, kh) = (task / nk, task % nk);
-            let p = pos0 + r;
-            let lo = p.saturating_add(1).saturating_sub(window).max(first);
-            let n = p + 1 - lo;
-            let at_q = r * q_size + kh * rep * hd;
-            SCORES.with(|buf| {
-                let mut buf = buf.borrow_mut();
-                buf.resize(rep * (n + hd), 0.0);
-                let (scores, ys) = buf.split_at_mut(rep * n);
-                // A key once, against each query head of its group.
-                for e in 0..n {
-                    let row = (lo + e - first) * kv_row + kh * hd;
-                    let key = &keys[row..row + hd];
-                    for h in 0..rep {
-                        let qr = &q_ref[at_q + h * hd..at_q + (h + 1) * hd];
-                        scores[h * n + e] = crate::attention::dot_f32(qr, key) * scale;
-                    }
-                }
-                ys.iter_mut().for_each(|v| *v = 0.0);
-                for h in 0..rep {
-                    soft_row(&mut scores[h * n..(h + 1) * n]);
-                }
-                for e in 0..n {
-                    let row = (lo + e - first) * kv_row + kh * hd;
-                    let val = &vals[row..row + hd];
-                    for h in 0..rep {
-                        crate::attention::axpy_f32(&mut ys[h * hd..(h + 1) * hd], val, scores[h * n + e]);
-                    }
-                }
-                // `g` becomes the gated attention output.
-                let g = unsafe { std::slice::from_raw_parts_mut(res.at(at_q), rep * hd) };
-                gate_rows(ys, g, &sg[kh * rep * hd..(kh + 1) * rep * hd]);
-                g.copy_from_slice(ys);
-            });
-        });
-    }
+    let a = Attend {
+        nh,
+        nk,
+        hd,
+        scale: c.attn_scale,
+        window: if w.sliding { c.window } else { c.full_window.unwrap_or(usize::MAX) },
+        trace: !w.sliding && m.o1.is_some(),
+        gate: Some(&w.sg),
+    };
+    attend(&a, slot, [&sc.q, &sc.k, &sc.v], &mut sc.g, t, pos0, overwrite, pool);
     for row in sc.g.chunks_exact_mut(q_size) {
         justnorm(row);
     }
@@ -1197,11 +1270,11 @@ fn stack(
     }
     st.scratch = sc;
     if st.slots.iter().flatten().any(|s| s.arch) {
-        store_chunk(c, st, pos0);
+        store_chunk(c, &mut st.slots, pos0);
     }
     if let Some(o1) = m.o1 {
         if pos0 + t >= o1.seal {
-            seal_far(m, st, o1);
+            seal_far(&m.far(), &mut st.slots, o1);
         }
     }
     // Sliding layers need only the window behind the next position. Trimming
@@ -1225,10 +1298,10 @@ fn stack(
 }
 
 /// A sealed chunk's rows join the store; a later pass over the chunk has rewritten them by now.
-fn store_chunk(c: &DoryCfg, st: &mut DoryState, pos: usize) {
+pub(crate) fn store_chunk(c: &DoryCfg, slots: &mut [Vec<KvSlot>], pos: usize) {
     let (kv_row, q_row) = (c.nk * c.hd, c.nh * c.hd);
     let mut failed = None;
-    for s in st.slots.iter_mut().flatten().filter(|s| s.arch) {
+    for s in slots.iter_mut().flatten().filter(|s| s.arch) {
         let Some(a) = s.store.as_mut() else { continue };
         if let Err(e) = a.push(&s.k, &s.v, &s.qt, kv_row, q_row, pos) {
             failed = Some(e);
@@ -1239,15 +1312,15 @@ fn store_chunk(c: &DoryCfg, st: &mut DoryState, pos: usize) {
         s.qt.clear();
     }
     if let Some(e) = failed {
-        give_up_rows(st, &e);
+        give_up_rows(slots, &e);
     }
 }
 
 /// The rows did not fit where they were going: the far field stays as first sealed, with no
 /// exact rows.
-fn give_up_rows(st: &mut DoryState, why: &str) {
+fn give_up_rows(slots: &mut [Vec<KvSlot>], why: &str) {
     tracing::warn!("dory: {why}: the prompt's rows are dropped, and none stays exact past the seal");
-    for s in st.slots.iter_mut().flatten().filter(|s| s.arch) {
+    for s in slots.iter_mut().flatten().filter(|s| s.arch) {
         s.arch = false;
         s.store = None;
         s.k = Vec::new();
@@ -1259,13 +1332,13 @@ fn give_up_rows(st: &mut DoryState, why: &str) {
 /// Freeze the full-attention slots' landmarks over what they hold, and go on from them row by
 /// row (`nystrom::NystromState::prefill_group`). Before a prompt's end, with a choice of exact
 /// rows to make, the rows go on to a store.
-fn seal_far(m: &Dory, st: &mut DoryState, o1: DoryO1) {
-    let c = &m.cfg;
+pub(crate) fn seal_far(m: &FarCtx, slots: &mut [Vec<KvSlot>], o1: DoryO1) {
+    let c = m.cfg;
     let (nk, hd, q_row) = (c.nk, c.hd, c.nh * c.hd);
     let kv_row = nk * hd;
     let mut sealed = false;
-    for o in full_slots(m) {
-        for s in st.slots[o].iter_mut() {
+    for &o in &m.full {
+        for s in slots[o].iter_mut() {
             if !s.far.is_empty() || s.k.is_empty() {
                 continue;
             }
@@ -1274,7 +1347,7 @@ fn seal_far(m: &Dory, st: &mut DoryState, o1: DoryO1) {
             let order = seal_order(t, o1.sink, &[]);
             s.far = far_states(c, o1, &s.k, &s.v, &s.qt, 1, t, &order, 0);
             if m.exact.is_some() {
-                let mut a = match SlotStore::new(m.spill.as_deref()) {
+                let mut a = match SlotStore::new(m.spill) {
                     Ok(a) => a,
                     Err(e) => {
                         tracing::warn!("dory: {e}");
@@ -1298,41 +1371,39 @@ fn seal_far(m: &Dory, st: &mut DoryState, o1: DoryO1) {
         }
     }
     // Every slot or none: the choice of rows reads all the layers.
-    if sealed && m.exact.is_some() && st.slots.iter().flatten().any(|s| !s.far.is_empty() && !s.arch) {
-        give_up_rows(st, "a store failed");
+    if sealed && m.exact.is_some() && slots.iter().flatten().any(|s| !s.far.is_empty() && !s.arch) {
+        give_up_rows(slots, "a store failed");
     }
 }
 
-/// The full-attention layers' slots.
-fn full_slots(m: &Dory) -> Vec<usize> {
-    m.layers
-        .iter()
-        .filter_map(|l| match l {
-            Layer::Attn(w) if !w.sliding => Some(w.ordinal),
-            _ => None,
-        })
-        .collect()
+/// What the far field needs to know of a model.
+pub(crate) struct FarCtx<'a> {
+    pub cfg: &'a DoryCfg,
+    /// The full-attention layers' slots.
+    pub full: Vec<usize>,
+    pub o1: Option<DoryO1>,
+    pub exact: Option<&'a ExactRows>,
+    pub spill: Option<&'a std::path::Path>,
 }
 
 /// A prompt's end on the host, before its last rows: the far field built anew over all the rows,
 /// the ones it should not lose out of it. A copy of a fact there drowns the exact one.
-fn finish_exact(m: &Dory, st: &mut DoryState) {
+pub(crate) fn finish_exact(m: &FarCtx, slots: &mut [Vec<KvSlot>]) {
     let Some(o1) = m.o1 else { return };
-    let Some(x) = m.exact.as_ref() else { return };
-    if !st.slots.iter().flatten().any(|s| s.arch) {
+    let Some(x) = m.exact else { return };
+    if !slots.iter().flatten().any(|s| s.arch) {
         return;
     }
-    let c = &m.cfg;
+    let c = m.cfg;
     let (nh, nk, hd) = (c.nh, c.nk, c.hd);
     let kv_row = nk * hd;
     let t0 = std::time::Instant::now();
-    let full = full_slots(m);
     let mut frozen = Vec::new();
     let mut rows = 0;
     let mut fail = None;
-    for &o in &full {
-        for sl in 0..st.slots[o].len() {
-            let s = &mut st.slots[o][sl];
+    for &o in &m.full {
+        for sl in 0..slots[o].len() {
+            let s = &mut slots[o][sl];
             let Some(a) = s.store.take() else { continue };
             rows = a.rows;
             match (a.k.freeze(), a.v.freeze(), a.q.freeze()) {
@@ -1342,7 +1413,7 @@ fn finish_exact(m: &Dory, st: &mut DoryState) {
         }
     }
     if let Some(e) = fail {
-        give_up_rows(st, &e);
+        give_up_rows(slots, &e);
         return;
     }
     let keep = {
@@ -1356,7 +1427,7 @@ fn finish_exact(m: &Dory, st: &mut DoryState) {
         let (ks, vs, qs) = (k.as_slice(), v.as_slice(), q.as_slice());
         debug_assert_eq!(qs.len(), rows.div_ceil(QT_STRIDE) * nh * hd);
         debug_assert_eq!(ks.len(), rows * kv_row);
-        let s = &mut st.slots[o][sl];
+        let s = &mut slots[o][sl];
         s.far = far_states(c, o1, ks, vs, qs, QT_STRIDE, rows, &order, keep.len());
         s.arch = false;
     }
@@ -1551,7 +1622,7 @@ pub fn forward_host(
     for chunk in ids.chunks(if scalar_q8 { 1 } else { HOST_CHUNK }) {
         let t = chunk.len();
         if pos0 + done >= tail_from {
-            finish_exact(m, st);
+            finish_exact(&m.far(), &mut st.slots);
         }
         let mut h = vec![0f32; t * c.hidden];
         for (i, row) in h.chunks_exact_mut(c.hidden).enumerate() {
@@ -1581,7 +1652,7 @@ pub fn forward_host(
             _ => {}
         }
     }
-    finish_exact(m, st);
+    finish_exact(&m.far(), &mut st.slots);
 }
 
 /// The head over the wanted rows, with the per-token logit scale: `logits` grows.

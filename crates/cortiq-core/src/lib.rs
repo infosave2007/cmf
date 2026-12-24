@@ -31,7 +31,7 @@ pub use knowledge::{
 };
 pub use mask::{MaskCatalog, MaskDiff, MaskPriority, Quality, TaskMask};
 pub use types::{
-    AnchorCoreConfig, BlockDiffusionConfig, DoryConfig, DoryTurbo, ExecutionMode, FarFieldConfig, G3nConfig, LayerStats,
+    AnchorCoreConfig, BlockDiffusionConfig, DoryConfig, Dory2Config, DoryTurbo, ExecutionMode, FarFieldConfig, G3nConfig, LayerStats,
     LayerType, LinearCoreConfig, MlaConfig, ModelArch, MoeConfig, MtpConfig, NormStyle,
     PerformanceMetrics, PrismHadamardConfig, QuantType, Qwen4ExpConfig, Glm5NextConfig, SimdType, TensorDtype,
 };

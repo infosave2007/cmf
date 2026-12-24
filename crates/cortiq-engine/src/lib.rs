@@ -13,6 +13,7 @@ pub mod dflash;
 pub mod dit;
 pub mod dsv4;
 pub mod dory;
+pub mod dory2;
 pub mod dsv41;
 pub mod dsv41_encoding;
 pub mod dsv41_vision;

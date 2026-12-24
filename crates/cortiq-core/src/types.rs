@@ -603,6 +603,36 @@ pub struct DoryTurbo {
     pub exact_rows: usize,
 }
 
+/// Geometry of a looped hybrid of gated DeltaProduct and attention (NVIDIA Nemotron
+/// Labs Dory 2.0, `ModelArch::dory2`). Each physical layer is one sub-layer: linear
+/// attention, full attention without positions, or a squared-ReLU MLP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dory2Config {
+    pub n_input_layers: usize,
+    pub n_recurrent_layers: usize,
+    pub n_output_layers: usize,
+    /// Default loop count; a request may override it up to `max_loops`.
+    pub n_recurrent_loops: usize,
+    /// The most loops the file has conditioning tables for.
+    pub max_loops: usize,
+    /// `per_loop` keeps an attention KV cache per loop, `last_loop` one per recurrent
+    /// attention layer. The recurrent states are always kept per loop.
+    pub recurrent_kv_cache_mode: String,
+    /// One byte per physical layer: `M` gated DeltaProduct, `*` full attention, `-` MLP.
+    pub layer_pattern: String,
+    pub value_heads: usize,
+    pub value_head_dim: usize,
+    pub key_heads: usize,
+    pub key_head_dim: usize,
+    pub householder: usize,
+    pub conv_kernel: usize,
+    /// Rank of the conditioned layers' low-rank adapter.
+    pub adapter_rank: usize,
+    /// A file made to run fast by default (`cortiq dory-turbo`). Explicit flags win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbo: Option<DoryTurbo>,
+}
+
 /// GLM-5.3-Flash (`glm5_next`) text-stack geometry. The model combines
 /// four-stream mHC residuals, KDA recurrent mixers and NoPE sparse MLA.
 /// Keeping it in the CMF header makes one artifact portable across CPU,
@@ -766,6 +796,10 @@ pub struct ModelArch {
     /// engine runs its own stack from this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dory: Option<DoryConfig>,
+    /// A looped hybrid of gated DeltaProduct and attention (Dory 2.0). The engine runs
+    /// its own stack from this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dory2: Option<Dory2Config>,
     /// DeepSeek-V4.1 source configuration, preserved verbatim for the
     /// multimodal/Engram runtime. The engine must read the nested
     /// `text_config`, `vision_config`, and `quantization_config` values from

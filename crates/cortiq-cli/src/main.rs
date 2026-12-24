@@ -13,6 +13,7 @@ mod dialog;
 mod egemma2pack;
 mod nemotron_pack;
 mod nemotron_hpack;
+mod dory2pack;
 mod hy4pack;
 mod glmloop_pack;
 mod nemochonk_pack;
