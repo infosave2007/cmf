@@ -58,8 +58,7 @@ cargo install cortiq-cli
 cortiq run dory2-turbo.cmf --prompt "Write a Rust function that reverses a list." --no-think
 ```
 
-These files need cortiq 0.9.68. Until it is released, install from the branch:
-`cargo install --git https://github.com/infosave2007/cmf --branch dory2 cortiq-cli` (add `--features cuda` for CUDA).
+Use cortiq 0.9.68 or newer; prebuilt binaries are on the [releases page](https://github.com/infosave2007/cmf/releases).
 
 `--no-think` asks for a direct answer. Without it the model reasons first, so raise `--max-tokens`. `--loops N` sets how
 many times the shared block runs, 1 to 4; the files run it twice.
@@ -251,8 +250,7 @@ cargo install cortiq-cli
 cortiq run dory2-turbo.cmf --prompt "Write a Rust function that reverses a list." --no-think
 ```
 
-Файлам нужен cortiq 0.9.68. Пока он не вышел, ставьте из ветки:
-`cargo install --git https://github.com/infosave2007/cmf --branch dory2 cortiq-cli` (для CUDA добавьте `--features cuda`).
+Нужен cortiq 0.9.68 или новее; готовые сборки лежат на [странице выпусков](https://github.com/infosave2007/cmf/releases).
 
 `--no-think` просит прямой ответ. Без него модель сначала рассуждает, поэтому увеличьте `--max-tokens`. `--loops N` задаёт,
 сколько раз проходит общий блок, от 1 до 4; в файлах стоит два.
@@ -443,8 +441,7 @@ cargo install cortiq-cli
 cortiq run dory2-turbo.cmf --prompt "Write a Rust function that reverses a list." --no-think
 ```
 
-这些文件需要 cortiq 0.9.68。在它发布之前，请从分支安装：
-`cargo install --git https://github.com/infosave2007/cmf --branch dory2 cortiq-cli`（CUDA 请加 `--features cuda`）。
+需要 cortiq 0.9.68 或更新版本；预编译程序见[发布页面](https://github.com/infosave2007/cmf/releases)。
 
 `--no-think` 要求直接回答。不加时模型会先推理，请调大 `--max-tokens`。`--loops N` 设定共享块运行几次，1 到 4；文件默认两次。
 

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.68] — 2026-12-24
+
 ### Added
 - NVIDIA Nemotron Labs Dory 2.0 4B (`dory2`): the looped hybrid of Gated DeltaProduct and attention layers, one to four loops, on
   the processor, CUDA, Vulkan and Metal, in `q8_2f` and `q4tp`. `cortiq convert` packs the release and `quantize-gptq` makes the
