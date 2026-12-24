@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.67] — 2026-12-24
+
 ### Added
 - GLM-5.4 (`glm_loop`, 754B): the looped stack, latent attention with its index of 2,048 positions, 256 routed experts a layer,
   the draft layer, pictures and the chat template, on the processor, on CUDA and on Vulkan. The card holds the busiest experts by a
@@ -14,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cortiq glmloop-part` and `cortiq glmloop-join`: GLM-5.4's 780 GB release packed a layer at a time, from the shards that hold
   the layer, and one file laid out from the parts, with all experts or cut to the ones a list keeps (`--keep`).
 - `cortiq serve` answers up to four GLM-5.4 conversations at a time (CUDA and Vulkan): each has its own caches on the card, their
-  next tokens and the prompts that wait together share passes. `CMF_GLM_TALKS` and `CMF_GLM_POOL` set how many and how much.
+  next tokens and the prompts that wait together share passes. `CMF_GLM_TALKS` and `CMF_GLM_POOL` set how many and how much. Two long
+  prompts without room for both in the caches are read one after the other.
 - GLM-5.4 on CUDA: the experts without a place on the card are shared between the processor and the bus, so that both end
   together; up to 12,288 positions the rows of a prompt are scored against all keys at once, beyond that against the union of
   their picks, and they go through the stack 8,192 at a time. `CMF_GLM_GUESTS`, `CMF_GLM_DENSE` and `CMF_GLM_SCORES_MB` set it.
