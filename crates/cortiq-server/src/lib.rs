@@ -168,6 +168,8 @@ pub struct ServerInfo {
     pub model_id: String,
     /// Positions the server keeps (prompt and answer together).
     pub context_window: usize,
+    /// The card's caches end with the context: a longer request is refused before anything is read.
+    pub hard_window: bool,
     /// Positions the model was made for; more than `context_window` when
     /// `CMF_MAX_SEQ` (or its default) caps it.
     pub model_context: usize,
@@ -188,6 +190,7 @@ impl ServerInfo {
         Self {
             model_id: model_id_of(path),
             context_window: context,
+            hard_window: ["glm_loop", "mistral_large5"].contains(&model.arch().arch_name.as_str()),
             model_context: model.arch().max_position_embeddings,
             default_max_tokens: openai::default_budget(model, context),
         }
@@ -270,6 +273,7 @@ fn capabilities(st: &AppState) -> serde_json::Value {
     let qwen4_vis = cortiq_engine::qwen4_vision::has_vision(st.runtime.model());
     let nc_vis = cortiq_engine::nemochonk_vision::has_vision(st.runtime.model());
     let mg_vis = cortiq_engine::muse_vision::has_vision(st.runtime.model());
+    let glm_vis = cortiq_engine::glm_loop_vision::has_vision(st.runtime.model());
     let other_vis = cortiq_engine::lfm3_vl::has_vision(st.runtime.model()) || cortiq_engine::sensenova::has_vision(st.runtime.model());
     let template = |word: &str| st.tokenizer.chat_template.as_deref().is_some_and(|t| t.contains(word));
     let tekken_chat = st.tokenizer.is_tekken() && st.tokenizer.token_to_id("[INST]").is_some();
@@ -283,7 +287,7 @@ fn capabilities(st: &AppState) -> serde_json::Value {
         "chat": true,
         "tools": tools,
         "responses": true,
-        "vision": dsv41 || qwen4_vis || nc_vis || mg_vis || other_vis,
+        "vision": dsv41 || qwen4_vis || nc_vis || mg_vis || glm_vis || other_vis,
         // A recording goes to the model itself (`input_audio`).
         "hearing": cortiq_engine::lfm3_audio::has_audio(st.runtime.model()),
         "reasoning_effort": dsv41 || tekken_effort,
@@ -353,7 +357,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "context_window": st.info.context_window,
         "device": device(&st, &status),
         "uptime_seconds": status.performance.uptime_seconds,
-        "slots": {"total": st.slots.n_slots(), "busy": st.slots.busy()},
+        "slots": {"total": st.slots.n_slots(), "busy": st.slots.busy(), "waiting": (totals.running as usize).saturating_sub(st.slots.busy())},
         "requests": {"running": totals.running, "total": totals.totals.requests, "failed": totals.totals.failed},
         "capabilities": capabilities(&st)
     }))

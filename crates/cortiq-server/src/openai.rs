@@ -323,15 +323,30 @@ struct ApiError {
 struct ApiErrorBody {
     message: String,
     r#type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
 }
 
 pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    coded_error(status, message, None)
+}
+
+/// 400 for a prompt that fills the context, where the context is what the card has room for. Nothing is allocated for it.
+pub(crate) fn too_long(info: &crate::ServerInfo, tokens: usize) -> Option<Response> {
+    (info.hard_window && tokens >= info.context_window).then(|| {
+        let message = format!("This model's maximum context length is {} tokens. However, your messages resulted in {tokens} tokens.", info.context_window);
+        coded_error(StatusCode::BAD_REQUEST, message, Some("context_length_exceeded"))
+    })
+}
+
+fn coded_error(status: StatusCode, message: impl Into<String>, code: Option<&'static str>) -> Response {
     (
         status,
         Json(ApiError {
             error: ApiErrorBody {
                 message: message.into(),
                 r#type: "invalid_request_error".to_string(),
+                code,
             },
         }),
     )
@@ -695,6 +710,8 @@ pub(crate) async fn run_generation(
     // Qwen4-35B-A3B image prompt: the tower's rows of its pads and the prompt's MRoPE positions.
     q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
     nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>,
+    // GLM-5.4: a prompt's picture rows and positions.
+    glm_media: Option<std::sync::Arc<cortiq_engine::glm_loop::Media>>,
     max_tokens: usize,
     mask: Option<TaskMask>,
     sampler_config: SamplerConfig,
@@ -710,6 +727,7 @@ pub(crate) async fn run_generation(
         return Err(resp);
     }
     let started = std::time::Instant::now();
+    let think_close = think_limit(&state, &prompt_ids, max_tokens);
     // The first new token closes the prompt's time, as llama-server counts it.
     let first = std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
     let mut inner = on_token;
@@ -733,7 +751,7 @@ pub(crate) async fn run_generation(
     // Router v2: decide on the dedicated probe pipeline, then run on the
     // chosen lane (a skill lane is a pool of pipelines loaded with the
     // skill; the backbone lane is `slots`). No slot ever switches skills.
-    let (route_text, pre_decision) = if vl_inputs.is_none() && mimo_rows.is_none() && q4_media.is_none() && nc_media.is_none() {
+    let (route_text, pre_decision) = if vl_inputs.is_none() && mimo_rows.is_none() && q4_media.is_none() && nc_media.is_none() && glm_media.is_none() {
         (route_text, pre_decision)
     } else {
         (None, None)
@@ -780,6 +798,7 @@ pub(crate) async fn run_generation(
         // A pooled pipeline must not inherit sampling state or RNG position
         // from the request that previously occupied this slot.
         p.set_sampler_config(sampler_config);
+        p.set_think_close(think_close);
         if let Some(tools) = &tools {
             p.set_call_guard(tools);
         }
@@ -790,7 +809,7 @@ pub(crate) async fn run_generation(
         p.last_prefill_tokens = usize::MAX;
         let out = match remote {
             Some(rm) => {
-                if vl_inputs.is_some() || mimo_rows.is_some() || q4_media.is_some() || nc_media.is_some() {
+                if vl_inputs.is_some() || mimo_rows.is_some() || q4_media.is_some() || nc_media.is_some() || glm_media.is_some() {
                     return Err(
                         "V4.1 multimodal generation is not supported with a network-split pipeline"
                             .to_string(),
@@ -834,6 +853,10 @@ pub(crate) async fn run_generation(
                 None if nc_media.is_some() => {
                     let media = nc_media.clone().expect("checked");
                     p.generate_nemochonk_media(&prompt_ids, media, max_tokens, mask.as_ref(), on_token)
+                }
+                None if glm_media.is_some() => {
+                    let media = glm_media.clone().expect("checked");
+                    p.generate_glm_media(&prompt_ids, media, max_tokens, mask.as_ref(), on_token)
                 }
                 None => match mimo_rows.as_deref() {
                     Some(rows) => {
@@ -1509,6 +1532,7 @@ pub(crate) struct PreparedChat {
     pub(crate) sn_mrope: Option<Vec<[i64; 3]>>,
     pub(crate) q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
     pub(crate) nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>,
+    pub(crate) glm_media: Option<std::sync::Arc<cortiq_engine::glm_loop::Media>>,
     pub(crate) max_tokens: usize,
     pub(crate) request_mask: Option<TaskMask>,
     pub(crate) sampler_config: SamplerConfig,
@@ -1623,6 +1647,10 @@ pub(crate) async fn prepare_chat(
     if !minimax_m3 && req.thinking() == Some(false) {
         let think_tokens = state.tokenizer.encode("<think>");
         sampler_config.suppress_tokens.extend(think_tokens);
+        // GLM-5.4's template closes the block itself. A second closer after a sentence of thought reached the stream as text.
+        if state.runtime.model().arch().arch_name == "glm_loop" {
+            sampler_config.suppress_tokens.extend(state.tokenizer.token_to_id("</think>"));
+        }
     }
     // A speech model answers in text here: no speech or mixed turn.
     if cortiq_engine::lfm3_audio::has_audio(state.runtime.model()) {
@@ -1708,6 +1736,7 @@ pub(crate) async fn prepare_chat(
     let mut sn_mrope: Option<Vec<[i64; 3]>> = None;
     let mut q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>> = None;
     let mut nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>> = None;
+    let mut glm_media: Option<std::sync::Arc<cortiq_engine::glm_loop::Media>> = None;
     // MiniMax's native template deliberately has adaptive thinking and only
     // consumes the explicit `reasoning_effort` variable.  Do not smuggle the
     // server's generic `thinking=false` -> `reasoning_effort=low` convention
@@ -1752,6 +1781,17 @@ pub(crate) async fn prepare_chat(
     let nc_messages = if cortiq_engine::nemochonk_vision::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::nemochonk_vision::has_media(&messages) {
+            Ok(true) => Some(messages),
+            Ok(false) => None,
+            Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+        }
+    } else {
+        None
+    };
+    // A GLM-5.4 file with image parts in the request.
+    let glm_messages = if cortiq_engine::glm_loop_vision::has_vision(state.runtime.model()) {
+        let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
+        match cortiq_engine::glm_loop_vision::has_media(&messages) {
             Ok(true) => Some(messages),
             Ok(false) => None,
             Err(e) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
@@ -1965,6 +2005,27 @@ pub(crate) async fn prepare_chat(
             }
         };
         nc_media = prepared.media;
+        (prepared.token_ids, None)
+    } else if let Some(messages) = glm_messages {
+        if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "GLM-5.4 images cannot use a network split or cortiq.class_tokens"));
+        }
+        let slot = state.slots.acquire().await;
+        let tools = req.effective_tools().map(|t| t.to_vec());
+        let (thinking, effort) = (template_thinking, template_effort.clone());
+        let prepared = tokio::task::spawn_blocking(move || {
+            cortiq_engine::gpu::set_current_device(slot.device);
+            cortiq_engine::glm_loop_vision::prepare(&slot.pipe, &messages, tools.as_deref(), thinking, effort.as_deref(), None)
+        }).await;
+        let prepared = match prepared {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+            Err(e) => {
+                tracing::error!("GLM-5.4 image preparation failed: {e}");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "GLM-5.4 image preparation failed"));
+            }
+        };
+        glm_media = prepared.media;
         (prepared.token_ids, None)
     } else if let Some(messages) = mg_messages {
         // Muse Glimmer with images: the tower runs before the stream opens, so a bad image is an HTTP 400.
@@ -2240,6 +2301,9 @@ pub(crate) async fn prepare_chat(
         };
         (prompt_ids, None)
     };
+    if let Some(resp) = too_long(&state.info, prompt_ids.len()) {
+        bail_prep!(resp);
+    }
 
     // Runtime integration consumes this payload for V4.1 image-aware prefill.
     let vl_inputs = prompt_ingress.map(|ingress| dsv41_vision::PreparedVlInputs {
@@ -2278,6 +2342,7 @@ pub(crate) async fn prepare_chat(
         sn_mrope,
         q4_media,
         nc_media,
+        glm_media,
         max_tokens,
         request_mask,
         sampler_config,
@@ -2415,6 +2480,7 @@ async fn chat_completions(
         sn_mrope,
         q4_media,
         nc_media,
+        glm_media,
         max_tokens,
         request_mask,
         sampler_config,
@@ -2636,7 +2702,7 @@ async fn chat_completions(
                 })
             };
 
-            let outcome = run_generation(
+            let generation = run_generation(
                 state2.clone(),
                 prompt_ids,
                 vl_inputs,
@@ -2644,6 +2710,7 @@ async fn chat_completions(
                 sn_mrope,
                 q4_media,
                 nc_media,
+                glm_media,
                 max_tokens,
                 request_mask,
                 sampler_config,
@@ -2653,8 +2720,12 @@ async fn chat_completions(
                 route_system,
                 pre_decision,
                 ticket,
-            )
-            .await;
+            );
+            // a client that leaves while its request waits or is read ends it there
+            let outcome = tokio::select! {
+                out = generation => out,
+                _ = tx.closed() => return,
+            };
 
             match outcome {
                 Ok((result, elapsed_ms, decision, timings)) => {
@@ -2825,6 +2896,7 @@ async fn chat_completions(
             sn_mrope: None,
             q4_media: None,
             nc_media: None,
+            glm_media: None,
             max_tokens,
             request_mask: None,
             sampler_config: sampler_config.clone(),
@@ -2853,6 +2925,7 @@ async fn chat_completions(
             sn_mrope,
             q4_media,
             nc_media,
+            glm_media,
             max_tokens,
             request_mask,
             sampler_config,
@@ -3064,6 +3137,16 @@ fn prompt_ends_in_think(tok: &cortiq_engine::tokenizer::Tokenizer, ids: &[u32]) 
     let text = tok.decode_for_protocol(tail);
     let trimmed = text.trim_end();
     THINK_PAIRS.iter().any(|&(open, _)| trimmed.ends_with(open))
+}
+
+/// Where GLM-5.4's reasoning is closed if it is still open: a quarter of the answer's budget (at most 4,096 tokens) is left for
+/// the answer itself, which would otherwise be empty.
+fn think_limit(state: &AppState, ids: &[u32], max_tokens: usize) -> Option<(u32, usize)> {
+    if state.runtime.model().arch().arch_name != "glm_loop" || !prompt_ends_in_think(&state.tokenizer, ids) {
+        return None;
+    }
+    let close = state.tokenizer.encode("</think>");
+    (close.len() == 1).then(|| (close[0], max_tokens - (max_tokens / 4).min(4096)))
 }
 
 /// Whether the first text of a reply can still turn out to be an opening
@@ -3510,11 +3593,15 @@ async fn completions(
     // Gemma prompt is one token short of what the model was trained on
     // (the humanizer's raw-prompt rewrite drifted from the chat one).
     let prompt_ids = state.tokenizer.with_bos(state.tokenizer.encode(&prompt));
+    if let Some(resp) = too_long(&state.info, prompt_ids.len()) {
+        return resp;
+    }
     let max_new = effective_max_tokens(&state, req.max_completion_tokens.or(req.max_tokens)) as usize;
 
     let (mut result, mut elapsed_ms, decision, mut timings) = match run_generation(
         state.clone(),
         prompt_ids,
+        None,
         None,
         None,
         None,
@@ -3556,6 +3643,7 @@ async fn completions(
             let (r, ms, _, t) = match run_generation(
                 state.clone(),
                 ids,
+                None,
                 None,
                 None,
                 None,
@@ -3639,6 +3727,14 @@ pub(crate) fn effective_max_tokens(state: &AppState, requested: Option<u32>) -> 
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn a_prompt_that_fills_the_card_is_refused() {
+        let info = |hard_window| crate::ServerInfo { context_window: 100, hard_window, ..Default::default() };
+        assert!(too_long(&info(true), 99).is_none());
+        assert!(too_long(&info(false), 200).is_none());
+        assert_eq!(too_long(&info(true), 100).unwrap().status(), StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn first_text_is_held_only_while_it_can_open_a_think_block() {

@@ -1,0 +1,896 @@
+//! Several GLM-5.4 conversations on one card (`glm_loop` on CUDA and Vulkan): whose keys and values lie where (`Seats`), and
+//! the steps of those that answer at the same time, and the prompts that wait together, in common passes (`Queue`).
+
+use crate::glm_loop::{Cfg, Globals, Layer, Media, No};
+use crate::pool::Pool;
+use std::collections::HashMap;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const NOBODY: u64 = 0;
+/// Positions a seat grows by.
+const UNIT: usize = 2048;
+/// A conversation nobody has asked for so long is not being answered now.
+const IDLE: Duration = Duration::from_secs(2);
+
+/// Rows of prompts that go before the answers beside them: their conversations wait for a first word.
+const SHORT: usize = 512;
+/// A pass of such a prompt works so many times as long as the last pass of the answers did before the next one of these.
+const LEAD: u32 = 3;
+/// How long the first prompt waits for others that came with it.
+const TOGETHER: Duration = Duration::from_millis(10);
+/// A prompt that waits so long goes before shorter ones.
+const OLD: Duration = Duration::from_secs(4);
+
+/// Conversations at once: `CMF_GLM_TALKS`, which `cortiq serve` sets to its slots; 1 by default.
+pub(crate) fn talks() -> usize {
+    std::env::var("CMF_GLM_TALKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 8)
+}
+
+/// The threads that draw a token: those that work the experts, awake between two steps. They take one job at a time, and with
+/// several conversations another one's experts may be on them now; then `own`, the conversation's.
+pub(crate) fn sampler(talks: usize, own: Option<&Pool>) -> Option<&Pool> {
+    if talks == 1 { Some(crate::nemochonk_host::host_pool()) } else { own }
+}
+
+/// Positions of all conversations together, `ctx` those of one at most: `CMF_GLM_POOL`, by default one full one, since its
+/// caches take the places of experts (4 GB of 32,768 positions are 300 of them).
+pub(crate) fn pool(ctx: usize) -> usize {
+    let n = std::env::var("CMF_GLM_POOL").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    n.unwrap_or(ctx).max(ctx).next_multiple_of(UNIT)
+}
+
+#[derive(Clone)]
+struct Seat {
+    seq: u64,
+    base: usize,
+    cap: usize,
+    used: Option<Instant>,
+}
+
+/// What has to be copied before a conversation goes on: `len` positions from `from` to `to`, which may overlap when `to` is lower.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Move {
+    pub from: usize,
+    pub to: usize,
+    pub len: usize,
+}
+
+/// The positions of the caches, shared by the conversations: each has a stretch of its own, which grows with it.
+pub(crate) struct Seats {
+    list: Vec<Seat>,
+    pool: usize,
+    ctx: usize,
+}
+
+impl Seats {
+    pub fn new(count: usize, pool: usize, ctx: usize) -> Self {
+        Self { list: vec![Seat { seq: NOBODY, base: 0, cap: 0, used: None }; count.max(1)], pool, ctx }
+    }
+
+    pub fn of(&self, seq: u64) -> Option<usize> {
+        self.list.iter().position(|s| s.seq == seq && seq != NOBODY)
+    }
+
+    pub fn base(&self, i: usize) -> usize {
+        self.list[i].base
+    }
+
+    pub fn held(&self) -> Vec<u64> {
+        self.list.iter().map(|s| s.seq).filter(|&s| s != NOBODY).collect()
+    }
+
+    /// Whoever has the card frees the seats of those that are [`over`].
+    pub fn tidy(&mut self) {
+        let gone = std::mem::take(&mut *OVER.lock().unwrap());
+        gone.into_iter().for_each(|s| self.leave(s));
+    }
+
+    pub fn leave(&mut self, seq: u64) {
+        for s in self.list.iter_mut().filter(|s| s.seq == seq) {
+            (s.seq, s.cap, s.used) = (NOBODY, 0, None);
+        }
+    }
+
+    /// Somebody who is being answered now would have to go for `end` positions of `seq`; `more`: the seats and positions of
+    /// others that come with it.
+    pub fn crowded(&self, seq: u64, end: usize, more: (usize, usize)) -> bool {
+        let busy = |s: &&Seat| s.seq != NOBODY && s.seq != seq && (reading(s.seq) || s.used.is_some_and(|t| t.elapsed() < IDLE) && !parked(s.seq));
+        let mut stay: Vec<(usize, usize)> = self.list.iter().filter(busy).map(|s| (s.base, s.base + s.cap)).collect();
+        let n = stay.len() + more.0;
+        stay.retain(|s| s.0 < s.1);
+        stay.push((self.pool, self.pool));
+        stay.sort_unstable();
+        let (mut from, mut most) = (0, 0);
+        for (a, z) in stay {
+            most = most.max(a - from);
+            from = z;
+        }
+        n >= self.list.len() || (n > 0 && more.1 + end > most)
+    }
+
+    /// `seq` has a seat, and it is too small for `end` positions.
+    fn short(&self, seq: u64, end: usize) -> bool {
+        self.of(seq).is_some_and(|i| self.list[i].cap < end)
+    }
+
+    fn wish(&self, end: usize) -> usize {
+        (end + UNIT / 2).next_multiple_of(UNIT).min(self.ctx.max(end))
+    }
+
+    /// The seat of `seq` with room for `end` positions, and what must be copied first. `fresh`: it begins anew, and gets the
+    /// seat of the one idle longest if there is no other. None: it has no seat, or no room even without those not in `keep`.
+    pub fn take(&mut self, seq: u64, fresh: bool, end: usize, keep: &[u64]) -> Option<(usize, Option<Move>)> {
+        if end > self.ctx {
+            tracing::warn!("glm_loop: position {end} of {} (CMF_GLM_CTX)", self.ctx);
+            return None;
+        }
+        let i = match self.of(seq) {
+            Some(i) => i,
+            None if fresh => {
+                let i = (0..self.list.len()).filter(|&i| self.list[i].seq == NOBODY || !keep.contains(&self.list[i].seq)).min_by_key(|&i| (self.list[i].seq != NOBODY, !parked(self.list[i].seq), reading(self.list[i].seq), self.list[i].used))?;
+                self.list[i] = Seat { seq, base: 0, cap: 0, used: None };
+                i
+            }
+            None => return None,
+        };
+        self.list[i].used = Some(Instant::now());
+        let (base, cap) = (self.list[i].base, self.list[i].cap);
+        if cap >= end {
+            return Some((i, None));
+        }
+        let wish = self.wish(end);
+        loop {
+            // the stretches of the others, and the gaps between them
+            let mut own: Vec<(usize, usize)> = self.list.iter().enumerate().filter(|(j, s)| *j != i && s.cap > 0).map(|(_, s)| (s.base, s.base + s.cap)).collect();
+            own.sort_unstable();
+            own.push((self.pool, self.pool));
+            let mut from = 0;
+            let mut gaps = Vec::new();
+            for (a, z) in own {
+                gaps.push((from, a));
+                from = z;
+            }
+            let here = gaps.iter().find(|g| cap > 0 && g.0 <= base && base + cap <= g.1).copied();
+            // where it is
+            if let Some((_, z)) = here.filter(|g| g.1 - base >= end) {
+                self.list[i].cap = wish.min(z - base);
+                return Some((i, None));
+            }
+            // elsewhere, or lower in the gap it stands in
+            for room in [wish, end] {
+                if let Some(&(a, z)) = gaps.iter().find(|g| g.1 - g.0 >= room) {
+                    self.list[i].base = a;
+                    self.list[i].cap = wish.min(z - a);
+                    return Some((i, (cap > 0 && !fresh).then_some(Move { from: base, to: a, len: cap })));
+                }
+            }
+            // the one idle longest goes
+            let gone = (0..self.list.len()).filter(|&j| j != i && self.list[j].cap > 0 && !keep.contains(&self.list[j].seq)).min_by_key(|&j| (!parked(self.list[j].seq), reading(self.list[j].seq), self.list[j].used));
+            match gone {
+                Some(j) => self.list[j] = Seat { seq: NOBODY, base: 0, cap: 0, used: None },
+                None => {
+                    // what never had room is not held
+                    if cap == 0 {
+                        self.leave(seq);
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// A step, or a part of a prompt, a conversation waits for: `n` rows from position `pos0` on, their embeddings and angles.
+pub(crate) struct Step {
+    pub seq: u64,
+    pub pos0: usize,
+    pub n: usize,
+    pub first: u32,
+    /// The position behind the last one its conversation wants room for now; the rows with logits, the last ones.
+    pub end: usize,
+    pub want: usize,
+    pub rows: Vec<f32>,
+    pub cs: Vec<f32>,
+}
+
+/// The logits of the rows that have them.
+pub(crate) type Said = Result<Vec<f32>, No>;
+
+thread_local! {
+    /// Set once nobody waits for what this thread reads.
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// `f`, whose prompt is read no further once `stop` is set.
+pub(crate) fn until<T>(stop: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    STOP.set(Some(Arc::clone(stop)));
+    let out = f();
+    STOP.set(None);
+    out
+}
+
+fn stopped() -> bool {
+    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
+}
+
+pub(crate) enum Turn {
+    Done(Said),
+    /// A pass is due, and nobody runs one.
+    Lead,
+}
+
+struct Inner {
+    waiting: Vec<(u64, Instant, Step)>,
+    done: HashMap<u64, Said>,
+    /// Who took part in the last passes, and when.
+    recent: Vec<(u64, Instant)>,
+    /// A pass takes about so long.
+    pass: Duration,
+    /// Somebody runs a pass.
+    busy: bool,
+    /// When the last pass was through.
+    ended: Option<Instant>,
+    tickets: u64,
+    most: usize,
+}
+
+impl Inner {
+    /// How long those that wait are to wait on for others that are likely to come.
+    fn left(&mut self, prompts: bool) -> Duration {
+        let Some(first) = self.waiting.iter().map(|w| w.1).min() else { return Duration::from_millis(1) };
+        if prompts {
+            return if talks() == 1 { Duration::ZERO } else { TOGETHER.saturating_sub(first.elapsed()) };
+        }
+        let window = self.pass * 2 + Duration::from_millis(20);
+        self.recent.retain(|r| r.1.elapsed() < window);
+        let here = |seq: u64| self.waiting.iter().any(|w| w.2.seq == seq);
+        if self.waiting.iter().map(|w| w.2.n).sum::<usize>() >= self.most || self.recent.iter().all(|r| here(r.0)) {
+            return Duration::ZERO;
+        }
+        let patience = (self.pass / 4).clamp(Duration::from_micros(300), Duration::from_millis(25));
+        patience.saturating_sub(first.elapsed())
+    }
+}
+
+/// What waits for the card. Whoever finds a pass due and the card free runs it for all of them.
+pub(crate) struct Queue {
+    prompts: bool,
+    inner: Mutex<Option<Inner>>,
+    bell: Condvar,
+}
+
+/// What the card's stack waits by when somebody else has the card.
+pub(crate) const NAP: Duration = Duration::from_micros(200);
+
+/// The steps for the card.
+pub(crate) static STEPS: Queue = Queue::new(false);
+/// The parts of prompts for the card.
+static READS: Queue = Queue::new(true);
+/// Prompts that are about to take the card: nobody else starts anything on it.
+static FIRST: AtomicUsize = AtomicUsize::new(0);
+/// Whose caches the card holds, readable while a pass runs.
+pub(crate) static HELD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Conversations that are over: their seats are free.
+static OVER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Conversations nobody is answering now, with their tokens, the last one at the end: while the card keeps their caches,
+/// a request that goes on with one of them reads only what is new, whichever slot it has come to.
+static PARKED: Mutex<Vec<(u64, Vec<u32>)>> = Mutex::new(Vec::new());
+/// Seats beside those of the conversations that are answered at once.
+pub(crate) const SPARE: usize = 4;
+
+pub(crate) fn park(seq: u64, tokens: Vec<u32>) {
+    let mut p = PARKED.lock().unwrap();
+    p.push((seq, tokens));
+    if p.len() > SPARE {
+        over(p.remove(0).0);
+    }
+}
+
+/// The parked conversation `ids` go on with, if they share more than `own` tokens with it and most of its text.
+pub(crate) fn unpark(ids: &[u32], own: usize) -> Option<(u64, Vec<u32>)> {
+    let mut p = PARKED.lock().unwrap();
+    let held = HELD.lock().unwrap().clone();
+    p.retain(|t| held.contains(&t.0));
+    let same = |t: &[u32]| t.iter().zip(ids).take_while(|(a, b)| a == b).count();
+    let (i, n) = p.iter().enumerate().map(|(i, t)| (i, same(&t.1))).max_by_key(|t| t.1)?;
+    (n > own && n * 4 >= p[i].1.len() * 3).then(|| p.remove(i))
+}
+
+fn parked(seq: u64) -> bool {
+    PARKED.lock().unwrap().iter().any(|p| p.0 == seq)
+}
+
+/// Conversations whose prompt is being read, from its first part on the card to the last. A part of 8,192 rows takes longer
+/// than [`IDLE`], and two long prompts without room for both took each other's seat over and over. One that still waits for
+/// room is not here: two of them would wait for each other.
+static READING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn reading(seq: u64) -> bool {
+    READING.lock().unwrap().contains(&seq)
+}
+
+/// Until it is dropped the prompt of this conversation goes on.
+struct Reads(u64);
+
+impl Drop for Reads {
+    fn drop(&mut self) {
+        READING.lock().unwrap_or_else(|e| e.into_inner()).retain(|&s| s != self.0);
+    }
+}
+
+/// Nobody goes on with this conversation.
+pub(crate) fn over(seq: u64) {
+    let mut held = HELD.lock().unwrap();
+    if let Some(i) = held.iter().position(|&s| s == seq) {
+        held.swap_remove(i);
+        OVER.lock().unwrap().push(seq);
+    }
+}
+
+impl Queue {
+    pub const fn new(prompts: bool) -> Self {
+        Self { prompts, inner: Mutex::new(None), bell: Condvar::new() }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
+        let mut q = self.inner.lock().unwrap();
+        f(q.get_or_insert_with(|| Inner { waiting: Vec::new(), done: HashMap::new(), recent: Vec::new(), pass: Duration::from_millis(5), busy: false, ended: None, tickets: 0, most: usize::MAX }))
+    }
+
+    /// `most`: the rows of a pass.
+    pub fn put(&self, step: Step, most: usize) -> u64 {
+        let t = self.with(|q| {
+            q.most = most;
+            q.tickets += 1;
+            q.waiting.push((q.tickets, Instant::now(), step));
+            q.tickets
+        });
+        self.bell.notify_all();
+        t
+    }
+
+    pub fn turn(&self, ticket: u64) -> Turn {
+        loop {
+            let left = match self.with(|q| {
+                if let Some(d) = q.done.remove(&ticket) {
+                    return Err(d);
+                }
+                Ok(if q.busy { NAP * 5 } else { q.left(self.prompts) })
+            }) {
+                Err(d) => return Turn::Done(d),
+                Ok(l) => l,
+            };
+            if left.is_zero() {
+                return Turn::Lead;
+            }
+            self.nap(left.min(NAP * 5));
+        }
+    }
+
+    pub fn nap(&self, t: Duration) {
+        let q = self.inner.lock().unwrap();
+        drop(self.bell.wait_timeout(q, t));
+    }
+
+    /// A pass is due beside `n` rows of prompts that have the card.
+    pub fn due(&self, n: usize) -> bool {
+        self.with(|q| {
+            let rests = n <= SHORT && q.ended.is_some_and(|t| t.elapsed() < q.pass * LEAD);
+            !q.busy && !rests && !q.waiting.is_empty() && q.left(self.prompts).is_zero()
+        })
+    }
+
+    /// The steps of the next pass, `most` rows together, of those that `may` go; `give` ends it. Of prompts the short ones
+    /// go first.
+    pub fn take(&self, most: usize, mut may: impl FnMut(&Step) -> bool) -> Vec<(u64, Step)> {
+        self.with(|q| {
+            if self.prompts {
+                q.waiting.sort_by_cached_key(|w| (w.1.elapsed() < OLD, w.2.n, w.0));
+            }
+            let (mut rows, mut wants, mut out, mut rest) = (0, 0, Vec::new(), Vec::new());
+            for (t, at, s) in q.waiting.drain(..) {
+                if rows + s.n <= most && wants + s.want <= STEP && may(&s) {
+                    (rows, wants) = (rows + s.n, wants + s.want);
+                    out.push((t, s));
+                } else {
+                    rest.push((t, at, s));
+                }
+            }
+            q.waiting = rest;
+            q.busy = !out.is_empty();
+            out
+        })
+    }
+
+    /// Nobody waits for `ticket` any more. False: a pass has it already.
+    fn withdraw(&self, ticket: u64) -> bool {
+        self.with(|q| {
+            let n = q.waiting.len();
+            q.waiting.retain(|w| w.0 != ticket);
+            q.waiting.len() < n
+        })
+    }
+
+    pub fn give(&self, said: Vec<(u64, u64, Said)>, took: Duration) {
+        self.with(|q| {
+            q.busy = false;
+            q.ended = Some(Instant::now());
+            q.pass = (q.pass * 3 + took) / 4;
+            for (ticket, seq, s) in said {
+                q.recent.retain(|r| r.0 != seq);
+                q.recent.push((seq, Instant::now()));
+                q.done.insert(ticket, s);
+            }
+        });
+        self.bell.notify_all();
+    }
+
+    /// Conversations that are being answered now, `seq` among them.
+    pub fn talking(&self, seq: u64) -> usize {
+        self.with(|q| {
+            let window = q.pass * 2 + Duration::from_millis(20);
+            1 + q.recent.iter().filter(|r| r.0 != seq && r.1.elapsed() < window).count()
+        })
+    }
+}
+
+type Res<T> = Result<T, String>;
+/// The rows of a pass of steps.
+const STEP: usize = crate::gpu::GLM_LOOP_STEP;
+
+/// A loaded model, and the pictures of the conversation that asks.
+#[derive(Clone, Copy)]
+pub(crate) struct Model<'a> {
+    pub g: &'a Globals,
+    pub layers: &'a [Layer],
+    pub cfg: &'a Cfg,
+    pub pics: Option<&'a Media>,
+}
+
+/// A model's layers and caches on a card.
+pub(crate) trait Stack: Sized {
+    const NAME: &'static str;
+    fn build(m: &Model) -> Res<Self>;
+    fn seats(&mut self) -> &mut Seats;
+    /// The rows of a prompt's pass.
+    fn rows(&self) -> usize;
+    /// One pass for all of `batch`, [`STEP`] rows at most; [`No::Seat`] where a conversation has lost its caches.
+    fn steps(&mut self, m: &Model, batch: &[(u64, Step)]) -> Res<Vec<Said>>;
+    /// The same for parts of prompts, [`Self::rows`] at most. Between two layers it lets [`pass`] run when a pass is due.
+    fn read(&mut self, m: &Model, batch: &[(u64, Step)]) -> Res<Vec<Said>>;
+    /// Uses of experts, and those of them the host computed.
+    fn uses(&self) -> [u64; 2];
+    /// After a call that failed: nothing runs any more.
+    fn rest(&mut self);
+}
+
+/// The one stack on the card, for whoever locks it, and the models the card does not take.
+pub(crate) struct Card<S> {
+    dev: Mutex<Option<(u64, S)>>,
+    /// The rows of a prompt's pass and the positions of a conversation; 0: there is no stack yet.
+    size: [AtomicUsize; 2],
+    declined: Mutex<Vec<u64>>,
+}
+
+/// A call that failed: its conversations have no caches any more.
+fn failed<S: Stack>(d: &mut S, e: &str, seqs: impl Iterator<Item = u64>) {
+    tracing::error!("{}: {e}", S::NAME);
+    d.rest();
+    seqs.for_each(|s| d.seats().leave(s));
+    *HELD.lock().unwrap() = d.seats().held();
+}
+
+/// The steps that wait, those of several conversations in one pass.
+pub(crate) fn pass<S: Stack>(d: &mut S, m: &Model) {
+    go(d, m, &STEPS, STEPS.take(STEP, |_| true));
+}
+
+/// The prompts that wait, as many together as a pass takes. False: whoever waits has to wait for a seat.
+fn read<S: Stack>(d: &mut S, m: &Model) -> bool {
+    let (rows, mut more) = (d.rows(), (0, 0));
+    let seats = d.seats();
+    let batch = READS.take(rows, |s| {
+        if s.pos0 > 0 && !seats.short(s.seq, s.end) {
+            return true;
+        }
+        // nobody who is being answered makes room for a prompt, a new one or one that goes on with a talk: it waits
+        let room = !seats.crowded(s.seq, s.end, more);
+        if room {
+            more = (more.0 + 1, more.1 + seats.wish(s.end));
+        }
+        room
+    });
+    let some = !batch.is_empty();
+    READING.lock().unwrap().extend(batch.iter().map(|b| b.1.seq));
+    go(d, m, &READS, batch);
+    some
+}
+
+fn go<S: Stack>(d: &mut S, m: &Model, q: &Queue, batch: Vec<(u64, Step)>) {
+    if batch.is_empty() {
+        return;
+    }
+    let (t0, before) = (Instant::now(), d.uses());
+    let said = if q.prompts { d.read(m, &batch) } else { d.steps(m, &batch) };
+    let said = said.unwrap_or_else(|e| {
+        failed(d, &e, batch.iter().map(|b| b.1.seq));
+        batch.iter().map(|_| Err(No::Failed)).collect()
+    });
+    let (rows, now) = (batch.iter().map(|b| b.1.n).sum::<usize>(), d.uses());
+    let what = if q.prompts { "prompts" } else { "steps" };
+    tracing::debug!("{}: {what} of {}, {rows} rows in {:.1} ms, {} of {} experts by the host", S::NAME, batch.len(), t0.elapsed().as_secs_f32() * 1e3, now[1] - before[1], now[0] - before[0]);
+    q.give(batch.iter().zip(said).map(|((t, s), said)| (*t, s.seq, said)).collect(), t0.elapsed());
+}
+
+impl<S: Stack> Card<S> {
+    pub const fn new() -> Self {
+        Self { dev: Mutex::new(None), size: [const { AtomicUsize::new(0) }; 2], declined: Mutex::new(Vec::new()) }
+    }
+
+    /// The stack of this model, built if it is not there yet. None: the card does not take it.
+    fn stack<'a>(&self, dev: &'a mut Option<(u64, S)>, m: &Model) -> Option<&'a mut S> {
+        let uid = m.g.model.uid();
+        if self.declined.lock().unwrap().contains(&uid) {
+            return None;
+        }
+        if dev.as_ref().is_none_or(|d| d.0 != uid) {
+            *dev = None;
+            HELD.lock().unwrap().clear();
+            self.size[0].store(0, Ordering::Relaxed);
+            match S::build(m) {
+                Ok(mut d) => {
+                    self.size[1].store(d.seats().ctx, Ordering::Relaxed);
+                    self.size[0].store(d.rows(), Ordering::Release);
+                    *dev = Some((uid, d));
+                }
+                Err(e) => {
+                    tracing::warn!("{} declined: {e}; the processor goes on", S::NAME);
+                    crate::nemochonk_host::release_experts(uid);
+                    self.declined.lock().unwrap().push(uid);
+                    return None;
+                }
+            }
+        }
+        let (_, d) = dev.as_mut()?;
+        d.seats().tidy();
+        Some(d)
+    }
+
+    /// The card, if nobody has it now or is about to read a prompt on it.
+    fn free(&self) -> Option<std::sync::MutexGuard<'_, Option<(u64, S)>>> {
+        if FIRST.load(Ordering::Relaxed) > 0 {
+            return None;
+        }
+        match self.dev.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// The card for a prompt, before everybody else.
+    fn first(&self) -> std::sync::MutexGuard<'_, Option<(u64, S)>> {
+        FIRST.fetch_add(1, Ordering::Relaxed);
+        let g = self.dev.lock().unwrap();
+        FIRST.fetch_sub(1, Ordering::Relaxed);
+        g
+    }
+
+    /// `s` in one of the passes of `q`, with whoever waits as well.
+    fn ask(&self, q: &Queue, m: &Model, s: Step, most: usize) -> Said {
+        let ticket = q.put(s, most);
+        let mut seated = true;
+        loop {
+            if let Turn::Done(said) = q.turn(ticket) {
+                return said;
+            }
+            if stopped() && q.withdraw(ticket) {
+                return Err(No::Left);
+            }
+            // a prompt that has the card runs the steps between two of its layers
+            let mut dev = if q.prompts && seated {
+                self.first()
+            } else if let Some(g) = self.free() {
+                g
+            } else {
+                q.nap(NAP);
+                continue;
+            };
+            match self.stack(&mut dev, m) {
+                Some(d) if !q.prompts => pass(d, m),
+                Some(d) => {
+                    // without a seat it looks again now and then, and nobody waits for it
+                    seated = read(d, m);
+                    if !seated {
+                        drop(dev);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                None => q.give(q.take(usize::MAX, |_| true).into_iter().map(|(t, s)| (t, s.seq, Err(No::Card))).collect(), NAP),
+            }
+        }
+    }
+
+    /// `ids` at `pos0` of conversation `seq`; the logits of the last `want` rows (at most [`STEP`]).
+    pub fn forward(&self, m: &Model, seq: u64, ids: &[u32], pos0: usize, want: usize, logits: &mut Vec<f32>) -> Result<(), No> {
+        if ids.is_empty() || want > STEP.min(ids.len()) {
+            return Err(No::Card);
+        }
+        let cfg = m.cfg;
+        let step = |ids: &[u32], pos0: usize, end: usize, want: usize| {
+            let n = ids.len();
+            let mut s = Step { seq, pos0, n, first: ids[0], end, want, rows: vec![0.0; n * cfg.dim], cs: vec![0.0; n * cfg.rope] };
+            crate::glm_loop::enter(m.g, cfg, ids, pos0, m.pics, &mut s.rows, &mut s.cs);
+            s
+        };
+        let (mut at, end, mut lost) = (0, pos0 + ids.len(), 0);
+        let _reads = Reads(seq);
+        while at < ids.len() {
+            let left = ids.len() - at;
+            if left <= STEP {
+                match self.ask(&STEPS, m, step(&ids[at..], pos0 + at, end, want), STEP) {
+                    Ok(l) => {
+                        if want > 0 {
+                            *logits = l;
+                        }
+                        return Ok(());
+                    }
+                    Err(No::Seat) if pos0 == 0 && at > 0 && lost < 8 => {
+                        (at, lost) = (0, lost + 1);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let [mut rows, ctx] = [0, 1].map(|i| self.size[i].load(Ordering::Acquire));
+            if rows == 0 {
+                let mut dev = self.first();
+                let Some(d) = self.stack(&mut dev, m) else { return Err(No::Card) };
+                rows = d.rows();
+            } else if end > ctx {
+                tracing::error!("{}: {end} positions, and the card has room for {ctx}", S::NAME);
+                return Err(No::Failed);
+            }
+            // the rows with logits stay together
+            let n = if left <= rows { left } else { rows.min(left - STEP) };
+            let want = if n == left { want } else { 0 };
+            match self.ask(&READS, m, step(&ids[at..at + n], pos0 + at, end, want), rows) {
+                Ok(l) => {
+                    at += n;
+                    if want > 0 {
+                        *logits = l;
+                    }
+                }
+                // another one has taken its seat between two parts: from the start again
+                Err(No::Seat) if pos0 == 0 && lost < 8 => (at, lost) = (0, lost + 1),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// `f` on the stack while it holds conversation `seq`, for its drafts: nothing when somebody else has the card for longer
+    /// than they are worth.
+    pub fn draft(&self, m: &Model, seq: u64, f: impl FnOnce(&mut S) -> Res<()>) -> bool {
+        let t0 = Instant::now();
+        let mut dev = loop {
+            match self.free() {
+                Some(g) => break g,
+                None if t0.elapsed() >= Duration::from_millis(4) => return false,
+                None => std::thread::sleep(Duration::from_micros(30)),
+            }
+        };
+        let Some(d) = self.stack(&mut dev, m).filter(|_| HELD.lock().unwrap().contains(&seq)) else { return false };
+        match f(d) {
+            Ok(()) => true,
+            Err(e) => {
+                failed(d, &e, std::iter::once(seq));
+                false
+            }
+        }
+    }
+
+    pub fn look<T>(&self, f: impl FnOnce(&S) -> T) -> Option<T> {
+        self.dev.lock().unwrap().as_ref().map(|(_, d)| f(d))
+    }
+}
+
+pub(crate) fn holds(seq: u64) -> bool {
+    HELD.lock().unwrap().contains(&seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two conversations at once: one's experts on the threads they share while the other draws its tokens. Both on the same
+    /// threads waited for each other for ever.
+    #[test]
+    fn a_token_is_drawn_beside_the_experts_of_another_conversation() {
+        use crate::nemochonk_host::host_pool;
+        let (done, all) = std::sync::mpsc::channel();
+        let jobs = |pool: Option<&Pool>| {
+            let sum = std::sync::atomic::AtomicUsize::new(0);
+            for _ in 0..3000 {
+                match pool {
+                    Some(p) => p.run_rows(256, &|a, b| drop(sum.fetch_add(b - a, std::sync::atomic::Ordering::Relaxed))),
+                    None => drop(sum.fetch_add(256, std::sync::atomic::Ordering::Relaxed)),
+                }
+            }
+            sum.into_inner()
+        };
+        for draws in [false, true] {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let own = Pool::new(2);
+                done.send(jobs(if draws { sampler(2, Some(&own)) } else { Some(host_pool()) })).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            assert_eq!(all.recv_timeout(std::time::Duration::from_secs(60)), Ok(3000 * 256));
+        }
+    }
+
+    #[test]
+    fn seats_never_overlap_and_keep_what_they_move() {
+        let (pool, ctx) = (24 * UNIT, 12 * UNIT);
+        let mut s = Seats::new(5, pool, ctx);
+        // the positions as the card has them: (whose, which)
+        let mut card = vec![(0u64, 0usize); pool];
+        let mut len: HashMap<u64, usize> = HashMap::new();
+        let (mut x, mut next, mut moved) = (12345u64, 1u64, 0);
+        let mut rnd = |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as usize % n
+        };
+        for _ in 0..20_000 {
+            let held = s.held();
+            let fresh = held.is_empty() || rnd(12) == 0;
+            let seq = if fresh { next } else { held[rnd(held.len())] };
+            next += u64::from(fresh);
+            let from = if fresh { 0 } else { len[&seq] };
+            let end = from + 1 + if rnd(9) == 0 { rnd(4 * UNIT) } else { rnd(300) };
+            let Some((i, mv)) = s.take(seq, fresh, end, &[NOBODY]) else {
+                assert!(end > ctx, "no room for {end}");
+                s.leave(seq);
+                continue;
+            };
+            if let Some(m) = mv {
+                moved += 1;
+                card.copy_within(m.from..m.from + m.len, m.to);
+            }
+            let b = s.base(i);
+            assert!(b + end <= pool && s.list[i].cap >= end);
+            assert!((0..from).all(|p| card[b + p] == (seq, p)), "conversation {seq} lost something");
+            (from..end).for_each(|p| card[b + p] = (seq, p));
+            len.insert(seq, end);
+            let mut all: Vec<_> = s.list.iter().filter(|q| q.cap > 0).map(|q| (q.base, q.base + q.cap)).collect();
+            all.sort_unstable();
+            assert!(all.windows(2).all(|w| w[0].1 <= w[1].0));
+        }
+        assert!(moved > 100, "{moved}");
+    }
+
+    #[test]
+    fn a_prompt_that_is_read_keeps_its_seat() {
+        let old = || Instant::now().checked_sub(IDLE * 8);
+        let mut s = Seats::new(4, 8 * UNIT, 8 * UNIT);
+        // two talks that stand still, and both go on with a long prompt
+        for seq in [911, 912] {
+            assert!(s.take(seq, true, 2 * UNIT, &[seq]).is_some());
+        }
+        s.list.iter_mut().filter(|q| q.seq != NOBODY).for_each(|q| q.used = old());
+        assert!(s.short(911, 6 * UNIT) && !s.short(911, UNIT) && !s.short(913, UNIT));
+        assert!(!s.crowded(911, 6 * UNIT, (0, 0)), "they do not wait for each other");
+        assert!(s.take(911, false, 6 * UNIT, &[911]).is_some());
+        READING.lock().unwrap().push(911);
+        let reads = Reads(911);
+        // a part of it took longer than anybody is waited for
+        s.list.iter_mut().filter(|q| q.seq == 911).for_each(|q| q.used = old());
+        assert!(s.crowded(912, 6 * UNIT, (0, 0)) && s.crowded(913, 6 * UNIT, (0, 0)), "the second one waits, new or not");
+        assert!(!s.crowded(913, UNIT / 4, (0, 0)), "a short one fits beside it");
+        assert!(s.crowded(913, UNIT / 4, (1, 2 * UNIT)), "but not with others that come at once");
+        assert!(s.take(913, true, UNIT / 4, &[913]).is_some() && s.held().contains(&911));
+        drop(reads);
+        s.leave(913);
+        assert!(!s.crowded(912, 6 * UNIT, (0, 0)), "read and left alone");
+    }
+
+    #[test]
+    fn room_in_pieces_is_not_room() {
+        let mut s = Seats::new(4, 8 * UNIT, 8 * UNIT);
+        for (seq, n) in [(921, 2), (922, 3), (923, 1)] {
+            assert!(s.take(seq, true, n * UNIT, &[seq]).is_some(), "{seq}");
+        }
+        s.leave(921);
+        s.list.iter_mut().filter(|q| q.seq != NOBODY).for_each(|q| q.used = Some(Instant::now()));
+        let most = (1..=8 * UNIT).rev().find(|&n| !s.crowded(924, n, (0, 0))).unwrap();
+        let held = s.held();
+        assert!(s.take(924, true, most, &[924]).is_some());
+        assert!(held.iter().all(|q| s.held().contains(q)), "nobody had to go for {most}");
+    }
+
+    #[test]
+    fn a_conversation_alone_gets_all_of_the_window() {
+        let mut s = Seats::new(1, 4 * UNIT, 4 * UNIT);
+        let mut at = 1;
+        while at <= 4 * UNIT {
+            assert_eq!(s.take(7, at == 1, at, &[]), Some((0, None)));
+            at += 500;
+        }
+        assert!(s.take(7, false, 4 * UNIT + 1, &[]).is_none());
+        assert!(s.take(8, false, 5, &[]).is_none(), "nobody's");
+    }
+
+    #[test]
+    fn a_parked_conversation_goes_on() {
+        HELD.lock().unwrap().extend([901, 902]);
+        park(901, (0..100).collect());
+        park(902, (0..40).chain(500..600).collect());
+        park(903, (0..400).collect());
+        assert!(unpark(&[0, 1, 2], 0).is_none(), "three tokens of a hundred");
+        let ids: Vec<u32> = (0..150).collect();
+        assert!(unpark(&ids, 100).is_none(), "its own is as long");
+        assert_eq!(unpark(&ids, 10).unwrap().0, 901, "903 has lost its seat");
+        assert!(unpark(&ids, 10).is_none());
+        over(902);
+        assert!(!HELD.lock().unwrap().contains(&902));
+    }
+
+    #[test]
+    fn short_prompts_go_first_and_together() {
+        let q = Queue::new(true);
+        let ask = |seq: u64, n: usize| q.put(Step { seq, pos0: 0, n, first: 0, end: n, want: 1, rows: Vec::new(), cs: Vec::new() }, 2048);
+        let long = ask(1, 2048);
+        let short = [ask(2, 60), ask(3, 900), ask(4, 30)];
+        let who = |b: &[(u64, Step)]| b.iter().map(|b| b.0).collect::<Vec<_>>();
+        let first = q.take(2048, |_| true);
+        assert_eq!(who(&first), [short[2], short[0], short[1]]);
+        q.give(first.iter().map(|(t, s)| (*t, s.seq, Err(No::Seat))).collect(), NAP);
+        assert!(q.take(2048, |_| false).is_empty());
+        // one whose client has left is not read; one that is being read is waited for
+        let gone = ask(5, 700);
+        assert!(q.withdraw(gone));
+        assert_eq!(who(&q.take(2048, |_| true)), [long]);
+        assert!(!q.withdraw(long));
+    }
+
+    #[test]
+    fn steps_of_several_come_together() {
+        static Q: Queue = Queue::new(false);
+        static CARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let one = |seq: u64| {
+            for p in 0..60usize {
+                let t = Q.put(Step { seq, pos0: p, n: 1 + (seq as usize + p) % 2, first: 0, end: p + 2, want: 1, rows: vec![seq as f32], cs: Vec::new() }, 8);
+                let said = loop {
+                    match Q.turn(t) {
+                        Turn::Done(s) => break s,
+                        Turn::Lead => {}
+                    }
+                    let Ok(mut card) = CARD.try_lock() else {
+                        Q.nap(NAP);
+                        continue;
+                    };
+                    let batch = Q.take(8, |_| true);
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let at = Instant::now();
+                    std::thread::sleep(Duration::from_millis(4));
+                    assert!(batch.iter().map(|b| b.1.n).sum::<usize>() <= 8);
+                    card.push(batch.len());
+                    Q.give(batch.into_iter().map(|(t, s)| (t, s.seq, Ok(vec![s.rows[0], s.pos0 as f32]))).collect(), at.elapsed());
+                };
+                assert_eq!(said, Ok(vec![seq as f32, p as f32]));
+            }
+        };
+        std::thread::scope(|s| (1..=4).for_each(|i| drop(s.spawn(move || one(i)))));
+        let passes = CARD.lock().unwrap();
+        assert_eq!(passes.iter().sum::<usize>(), 240);
+        assert!(passes.len() < 110, "{} passes for 4 x 60 steps", passes.len());
+    }
+}

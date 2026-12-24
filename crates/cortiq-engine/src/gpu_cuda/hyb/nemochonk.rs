@@ -33,6 +33,11 @@ mod places;
 mod span;
 mod topics;
 
+/// The experts `nemochonk_host` holds, pinned for the card.
+pub(super) fn pin_held(model: &Arc<CmfModel>) {
+    span::pin(model);
+}
+
 const SRC: &str = include_str!("../nemochonk.cu");
 const SPEC_MAX: usize = 8;
 

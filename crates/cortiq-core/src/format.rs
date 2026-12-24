@@ -2264,6 +2264,34 @@ impl CmfStreamWriter {
         Ok(())
     }
 
+    /// Enter a tensor whose payload stands elsewhere: its place is left as a
+    /// hole and its offset (from the start of the weight blob) returned. The
+    /// file so finished has the head and the tail of the real one; a tool that
+    /// streams a file out of parts takes those and fills the ranges itself.
+    pub fn push_hole(
+        &mut self,
+        name: &str,
+        dtype: TensorDtype,
+        shape: &[usize],
+        nbytes: u64,
+        hash: u64,
+    ) -> Result<u64, CmfError> {
+        if shape.len() > DIR_MAX_NDIM || expected_nbytes(dtype, shape).is_some_and(|n| n as u64 != nbytes) {
+            return Err(CmfError::Bounds(format!("tensor '{name}': {nbytes} bytes do not fit {dtype:?}{shape:?}")));
+        }
+        let align = if nbytes >= LARGE_TENSOR_MIN { LARGE_TENSOR_ALIGN } else { TENSOR_ALIGNMENT };
+        let off = align_to(self.cursor, align);
+        self.cursor = off + nbytes;
+        self.file.seek(SeekFrom::Start(self.data_off + self.cursor))?;
+        self.entries.push(TensorEntry { name: name.to_string(), dtype, shape: shape.to_vec(), off, nbytes, shard: 0, hash });
+        Ok(off)
+    }
+
+    /// Absolute offset of the weight blob: the size of the reserved head.
+    pub fn data_offset(&self) -> u64 {
+        self.data_off
+    }
+
     /// Start recording a sidecar manifest at `path`. One JSON line per
     /// tensor, flushed as it goes, plus a first line pinning the gap size.
     pub fn with_manifest(mut self, path: impl AsRef<Path>) -> Result<Self, CmfError> {

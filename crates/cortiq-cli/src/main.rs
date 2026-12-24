@@ -14,6 +14,7 @@ mod egemma2pack;
 mod nemotron_pack;
 mod nemotron_hpack;
 mod hy4pack;
+mod glmloop_pack;
 mod nemochonk_pack;
 mod maxwellpack;
 mod inklingpack;
@@ -1825,6 +1826,14 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         in_place: bool,
     },
+    /// GLM-5.4 by parts: pack one layer (or the globals, the draft layer, the
+    /// vision tower) of the MXFP8 release into payload files with a manifest
+    /// beside each, from the shards that hold it.
+    GlmloopPart(glmloop_pack::PartCli),
+    /// GLM-5.4 by parts: lay a finished .cmf out from the parts' manifests
+    /// (OUT.head, OUT.tail, OUT.inline and OUT.plan.json with the byte ranges
+    /// between them), or write it with --write.
+    GlmloopJoin(glmloop_pack::JoinCli),
     /// SFq for the routed experts of a Hy4-flash file (hy_v4_flash): the
     /// calibration capture on the CUDA hybrid (`--capture-only`), then per
     /// routed FFN the channel scale of the latent input, GPTQ of every
@@ -5887,6 +5896,8 @@ async fn cortiq_main() -> anyhow::Result<()> {
         }
         #[cfg(not(feature = "gpu"))]
         Commands::QuantizeMoe { .. } => Err(anyhow::anyhow!("quantize-moe needs a build with the gpu feature")),
+        Commands::GlmloopPart(args) => glmloop_pack::run_part(args),
+        Commands::GlmloopJoin(args) => glmloop_pack::run_join(args),
         #[cfg(feature = "gpu")]
         Commands::Hy4Sfq { calib_model, capture, capture_only, calib, tokens, window, hf, bf16, target, alpha, refine, ridge, refine_q4tp, lambda, min_rows, threads, layers } => {
             let layers = match layers.as_deref() {
@@ -9403,7 +9414,14 @@ async fn cmd_serve(
     slots = clamped_slots;
     // One device per slot: a model that takes one slot takes one of the cards asked for.
     devices.truncate(slots);
-    if slots > 1 && std::env::var("CMF_THREADS").is_err() {
+    if slots > 1 && model.arch().arch_name == cortiq_engine::glm_loop::ARCH_NAME {
+        // The card answers the conversations of all slots in common passes, and the processor's share of a pass is one
+        // job for all the cores: nothing is split.
+        if std::env::var("CMF_GLM_TALKS").is_err() {
+            // SAFETY: single-threaded startup, before any pipeline/pool spawn.
+            unsafe { std::env::set_var("CMF_GLM_TALKS", slots.to_string()) };
+        }
+    } else if slots > 1 && std::env::var("CMF_THREADS").is_err() {
         // Split the cores between slots instead of oversubscribing
         // N pools × (cores−1) workers. Explicit CMF_THREADS wins. One
         // slot keeps the engine's default (cores − 1, capped): setting it
@@ -9438,10 +9456,9 @@ async fn cmd_serve(
         println!("    O(1) attention: nystrom (see load log for layers/params)");
     }
     println!(
-        "    Pipeline: loaded ({:.2}B params) | {} slot(s) × {} thread(s)",
+        "    Pipeline: loaded ({:.2}B params) | {slots} slot(s){}",
         model.total_param_count() as f64 / 1e9,
-        slots,
-        std::env::var("CMF_THREADS").unwrap_or_default(),
+        std::env::var("CMF_THREADS").map(|n| format!(" × {n} thread(s)")).unwrap_or_default(),
     );
     println!();
 
@@ -11549,13 +11566,15 @@ async fn cmd_run(
     let q4_media = cortiq_engine::qwen4_vision::has_vision(&model) && !images.is_empty();
     // Mistral 5 / NemoChonk: images through its Pixtral `.vision.cmf` sidecar.
     let nc_media = cortiq_engine::nemochonk_vision::has_vision(&model) && !images.is_empty();
+    // GLM-5.4: images through the file's own tower.
+    let glm_media = cortiq_engine::glm_loop_vision::has_vision(&model) && !images.is_empty();
     // Muse Glimmer 1.5: images through the tower of its `.vision.cmf` sidecar.
     let mg_media = cortiq_engine::muse_vision::has_vision(&model) && !images.is_empty();
     // MiniCPM-OCR: images through the SigLIP tower.
     let ocr_media = cortiq_engine::minicpm_ocr::has_vision(&model) && !images.is_empty();
     // Unlimited-OCR: images and an optional instruction, no chat template.
     let uocr_media = cortiq_engine::uocr::is_uocr(&model) && !images.is_empty();
-    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media || nc_media || mg_media;
+    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media || nc_media || mg_media || glm_media;
     // A text answer from a speech model: no speech or mixed turn.
     if lfm3_audio {
         let ids = cortiq_engine::lfm3_audio::text_only_suppress(&pipeline.tokenizer);
@@ -11791,6 +11810,7 @@ async fn cmd_run(
     // Qwen4 images of the next generation (`qwen4_vision::prepare`), taken by it.
     let q4_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>> = Default::default();
     let nc_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>> = Default::default();
+    let glm_media_next: std::cell::RefCell<Option<std::sync::Arc<cortiq_engine::glm_loop::Media>>> = Default::default();
     let mut generate_and_print = |pipeline: &mut Pipeline,
                                   ids: &[u32],
                                   vl_inputs: Option<&PreparedVlInputs>,
@@ -11882,11 +11902,12 @@ async fn cmd_run(
                         r
                     })
             }
-            None => match vl_inputs {
-                Some(inputs) => {
+            None => match (vl_inputs, glm_media_next.borrow_mut().take()) {
+                (Some(inputs), _) => {
                     pipeline.generate_from_vl(inputs, max_tokens, mask.as_ref(), Some(cb))
                 }
-                None => match (q4_media_next.borrow_mut().take(), nc_media_next.borrow_mut().take(), mimo_rows) {
+                (None, Some(media)) => pipeline.generate_glm_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
+                (None, None) => match (q4_media_next.borrow_mut().take(), nc_media_next.borrow_mut().take(), mimo_rows) {
                     (Some(media), _, _) => pipeline.generate_qwen4_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
                     (None, Some(media), _) => pipeline.generate_nemochonk_media(ids, media, max_tokens, mask.as_ref(), Some(cb)),
                     (None, None, Some(rows)) => pipeline.generate_from_embeds(ids, rows, max_tokens, mask.as_ref(), Some(cb)),
@@ -12287,6 +12308,22 @@ async fn cmd_run(
             *nc_media_next.borrow_mut() = prepared.media.clone();
             Some(prepared)
         } else { None };
+        let glm_inputs = if glm_media {
+            let mut content: Vec<serde_json::Value> = images.iter()
+                .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}}))
+                .collect();
+            content.push(serde_json::json!({"type":"text", "text":p}));
+            let mut messages: Vec<serde_json::Value> = system
+                .map(|s| serde_json::json!({"role":"system", "content":s}))
+                .into_iter()
+                .collect();
+            messages.push(serde_json::json!({"role":"user", "content":content}));
+            let prepared = cortiq_engine::glm_loop_vision::prepare(&pipeline, &messages, None, thinking, template_effort.as_deref(),
+                media_options.image_max_pixels)
+                .map_err(anyhow::Error::msg)?;
+            *glm_media_next.borrow_mut() = prepared.media.clone();
+            Some(prepared)
+        } else { None };
         let mg_inputs = if mg_media {
             let mut content: Vec<serde_json::Value> = images.iter()
                 .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}}))
@@ -12306,6 +12343,7 @@ async fn cmd_run(
             .map(|inputs| inputs.token_ids.clone())
             .or_else(|| q4_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| nc_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
+            .or_else(|| glm_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| mg_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| ov2_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
             .or_else(|| sn_inputs.as_ref().map(|inputs| inputs.token_ids.clone()))
@@ -13103,6 +13141,10 @@ async fn cmd_info(model_path: &str, tensors: Option<&str>) -> anyhow::Result<()>
                 m.num_layers
             ),
             (Some(m), None) => format!("{} block(s), shared embed+lm_head", m.num_layers),
+            // GLM-5.4's draft layer is known by its tensors, the header does not describe it
+            (None, _) if model.tensor("model.mtp.0.eh_proj.weight").is_some() => {
+                "1 block(s), shared embed+lm_head".to_string()
+            }
             (None, _) => "—".to_string(),
         }
     );
@@ -15498,6 +15540,7 @@ mod tests {
                 (1, Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"))
             );
         }
+        assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, None), (4, None));
         assert_eq!(
             clamp_serve_slots(4, "qwen3", false, true, None),
             (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))
@@ -15530,7 +15573,7 @@ mod tests {
         // The full command tree needs the main CLI's larger stack in debug.
         let cli = std::thread::Builder::new()
             .name("moss-imagine-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq", "imagine", "moss.cmf", "--layout", "{\"summary\":\"cat\"}",
@@ -15575,7 +15618,7 @@ mod tests {
         // the actual parser and every assertion (and other tests) unchanged.
         let cli = std::thread::Builder::new()
             .name("mimo-cli-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq", "run", "text.cmf", "--prompt", "describe",
@@ -15607,7 +15650,7 @@ mod tests {
         let parse = |args: &'static [&'static str]| {
             std::thread::Builder::new()
                 .name("quantize-moe-parser".into())
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(COMMAND_STACK)
                 .spawn(move || Cli::try_parse_from(args).map(|_| ()).map_err(|e| e.kind()))
                 .unwrap()
                 .join()
@@ -15625,7 +15668,7 @@ mod tests {
     fn convert_also_output_profiles_parse() {
         let cli = std::thread::Builder::new()
             .name("convert-also-output-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -15667,7 +15710,7 @@ mod tests {
     fn convert_blr_options_parse() {
         let cli = std::thread::Builder::new()
             .name("convert-blr-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -16030,7 +16073,7 @@ mod tests {
         // duplicating its default in a helper.
         let cli = std::thread::Builder::new()
             .name("teacher-data-disable-mtp-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -16082,7 +16125,7 @@ mod tests {
     fn compact_three_argument_form_is_the_simple_mtp_recipe() {
         let cli = std::thread::Builder::new()
             .name("compact-simple-mtp-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -16189,7 +16232,7 @@ mod tests {
     fn compact_legacy_rewrite_form_stays_available() {
         let cli = std::thread::Builder::new()
             .name("compact-legacy-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -16268,7 +16311,7 @@ mod tests {
     fn mtp_compact_parser_accepts_reusable_teacher_data_recipe() {
         let cli = std::thread::Builder::new()
             .name("mtp-compact-auto-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",

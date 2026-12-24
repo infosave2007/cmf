@@ -31,6 +31,21 @@ mod nvfp4;
 #[cfg(target_arch = "x86_64")]
 mod moe_fast;
 
+/// A few rows through several q2tp experts at once (AVX-512 VBMI).
+#[cfg(target_arch = "x86_64")]
+mod q2_host;
+
+/// [`q2_host::q2_rows`]; false, with nothing done, on another processor.
+pub(crate) fn q2tp_host_rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return q2_host::q2_rows(sets, xs, pool);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (sets, xs, pool);
+        false
+    }
+}
+
 /// D5 GPU-matmat gate telemetry: large-GEMM calls that reached the gate
 /// vs those the q8_2f device kernel actually consumed (SAM3 profiling).
 pub static MATMAT_GATE: AtomicU64 = AtomicU64::new(0);

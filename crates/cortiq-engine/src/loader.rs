@@ -1880,6 +1880,7 @@ impl Pipeline {
             || arch.arch_name == crate::hy4::ARCH_NAME
             || arch.arch_name == crate::maxwell::ARCH_NAME
             || arch.arch_name == crate::nemochonk::ARCH_NAME
+            || arch.arch_name == crate::glm_loop::ARCH_NAME
             || arch.arch_name == crate::inkling::ARCH_NAME
             || arch.arch_name == crate::nemotron_lm::ARCH_NAME;
         for li in 0..(if owns_its_layers { 0 } else { arch.num_layers }) {
@@ -2057,7 +2058,11 @@ impl Pipeline {
                 32_768
             });
         // NemoChonk's caches on the card have their own length: the window is that long.
-        let cap = if arch.arch_name == "mistral_large5" { crate::nemochonk::context() } else { cap };
+        let cap = match arch.arch_name.as_str() {
+            "mistral_large5" => crate::nemochonk::context(),
+            crate::glm_loop::ARCH_NAME => crate::glm_loop::context(),
+            _ => cap,
+        };
         let max_seq_len = arch.max_position_embeddings.min(cap);
 
         // Looped Transformer: total virtual layers = physical × num_loops.
@@ -2248,8 +2253,8 @@ impl Pipeline {
             pipeline
                 .set_attn_geometry(arch.kv_heads_per_layer.clone(), arch.v_head_dim)
                 .map_err(|e| CmfError::Parse(format!("attention geometry: {e}")))?;
-        } else if (arch.kv_heads_per_layer.is_some() || arch.v_head_dim.is_some()) && arch.arch_name != crate::hy4::ARCH_NAME {
-            // Hy4-flash's stack reads its MLA geometry itself
+        } else if (arch.kv_heads_per_layer.is_some() || arch.v_head_dim.is_some()) && ![crate::hy4::ARCH_NAME, crate::glm_loop::ARCH_NAME].contains(&arch.arch_name.as_str()) {
+            // the stacks of Hy4-flash and GLM-5.4 read their MLA geometry themselves
             return Err(CmfError::Parse(format!(
                 "{}: kv_heads_per_layer / v_head_dim are not supported by its own layer stack",
                 arch.arch_name
@@ -2406,6 +2411,12 @@ impl Pipeline {
         if arch.arch_name == crate::nemochonk::ARCH_NAME {
             let (globals, layers, cfg, state) = crate::nemochonk::load(model, &arch)?;
             pipeline.nemochonk = Some(Box::new((globals, layers, cfg, state)));
+        }
+        if arch.arch_name == crate::glm_loop::ARCH_NAME {
+            let (globals, layers, cfg, state) = crate::glm_loop::load(model, &arch)?;
+            let window = crate::gpu::glm_loop_window(&globals, &layers, &cfg);
+            pipeline.kv_cache.max_seq_len = pipeline.kv_cache.max_seq_len.min(window);
+            pipeline.glm_loop = Some(Box::new((globals, layers, cfg, state)));
         }
         if arch.arch_name == crate::inkling::ARCH_NAME {
             let (globals, layers, cfg, state) = crate::inkling::load(model, &arch)?;

@@ -4458,6 +4458,28 @@ pub fn inkling_reset(id: u64) {
     hyb::inkling::reset(id);
 }
 
+/// GLM-5.4 (`glm_loop`) on the card (`hyb::glm_loop`).
+#[allow(clippy::too_many_arguments)]
+pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, ids: &[u32], pos: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&crate::glm_loop::Media>) -> Result<(), crate::glm_loop::No> {
+    if !selected() {
+        return Err(crate::glm_loop::No::Card);
+    }
+    hyb::glm_loop::forward(g, layers, cfg, id, ids, pos, want, logits, pics)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn glm_loop_draft(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, token: u32, pos: usize, k: usize, pics: Option<&crate::glm_loop::Media>, go_on: impl FnMut(&[(u32, f32)]) -> bool) -> Vec<(u32, f32)> {
+    if selected() { hyb::glm_loop::draft(g, layers, cfg, id, token, pos, k, pics, go_on) } else { Vec::new() }
+}
+
+pub fn glm_loop_holds(id: u64) -> bool {
+    selected() && hyb::glm_loop::holds(id)
+}
+
+pub fn glm_loop_stats() -> Option<([u64; 3], usize, usize)> {
+    if selected() { hyb::glm_loop::stats() } else { None }
+}
+
 /// Mistral 5 / NemoChonk (`mistral_large5`) call on the card (`hyb::nemochonk`); `false` leaves the host to run it.
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_forward(

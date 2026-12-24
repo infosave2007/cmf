@@ -3385,12 +3385,12 @@ mod tests {
     use crate::{Cli, Commands};
     use clap::Parser;
 
-    /// Parse on a main-thread-sized stack (the whole command tree of an
-    /// unoptimised build exceeds libtest's 2 MiB worker stack).
+    /// Parse on the stack the program itself parses on (the whole command tree of an
+    /// unoptimised build takes about 8 MiB).
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(crate::COMMAND_STACK)
             .spawn(move || Cli::try_parse_from(args))
             .unwrap()
             .join()

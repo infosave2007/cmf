@@ -2891,6 +2891,19 @@ pub fn tight_card() -> bool {
     TIGHT_CARD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static PACKED_CODES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The model's experts compete for the card's memory: CUDA's tiles pack their rung codes, unless this process has laid out
+/// others already.
+pub(crate) fn note_packed_codes() {
+    PACKED_CODES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn packed_codes() -> bool {
+    PACKED_CODES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub const TIGHT_CHUNK: usize = 128;
 
 /// A prompt of so many rows is worth placing the weights again on such a card (2 to 3 s): read beside the head and the
@@ -3495,6 +3508,76 @@ pub fn inkling_forward(
         return crate::gpu_wgpu::inkling::forward(id, g, layers, cfg, ids, pos, want, all, logits);
     }
     let _ = (id, g, layers, cfg, ids, pos, want, all, logits);
+    false
+}
+
+/// The most rows whose logits one call gives (a token and its drafts).
+pub const GLM_LOOP_STEP: usize = 8;
+
+/// GLM-5.4 (`glm_loop`): `ids` at `pos` on the card, the logits of the last `want` rows; `false` leaves the host to run it.
+#[allow(clippy::too_many_arguments)]
+pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, ids: &[u32], pos: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&crate::glm_loop::Media>) -> Result<(), crate::glm_loop::No> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::glm_loop_forward(g, layers, cfg, id, ids, pos, want, logits, pics);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::forward(g, layers, cfg, id, ids, pos, want, logits, pics);
+    }
+    let _ = (g, layers, cfg, id, ids, pos, want, logits, pics);
+    Err(crate::glm_loop::No::Card)
+}
+
+/// Up to `k` tokens the draft layer expects after `token`, which stands at `pos` and is not read yet, with their chances.
+#[allow(clippy::too_many_arguments)]
+pub fn glm_loop_draft(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, token: u32, pos: usize, k: usize, pics: Option<&crate::glm_loop::Media>, go_on: impl FnMut(&[(u32, f32)]) -> bool) -> Vec<(u32, f32)> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::glm_loop_draft(g, layers, cfg, id, token, pos, k, pics, go_on);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::draft(g, layers, cfg, id, token, pos, k, pics, go_on);
+    }
+    let _ = (g, layers, cfg, id, token, pos, k, pics, go_on);
+    Vec::new()
+}
+
+/// The positions a GLM-5.4 conversation may take on this card.
+pub fn glm_loop_window(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg) -> usize {
+    #[cfg(feature = "gpu")]
+    if enabled() && backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::window(g, layers, cfg);
+    }
+    let _ = (g, layers, cfg);
+    crate::glm_loop::context()
+}
+
+/// Uses of experts, those the host computed, experts brought since the start; places on the card and experts of the file.
+pub fn glm_loop_stats() -> Option<([u64; 3], usize, usize)> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::glm_loop_stats();
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::stats();
+    }
+    None
+}
+
+/// Does the card still hold this GLM-5.4 conversation's caches?
+pub fn glm_loop_holds(id: u64) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::glm_loop_holds(id);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::holds(id);
+    }
+    let _ = id;
     false
 }
 

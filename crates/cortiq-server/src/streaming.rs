@@ -1,6 +1,6 @@
 //! SSE (Server-Sent Events) streaming for OpenAI-compatible chat completions.
 
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
 use serde::Serialize;
 use std::convert::Infallible;
@@ -171,8 +171,14 @@ impl ChatStream {
 
     /// Convert to axum SSE response.
     pub fn into_sse(self) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-        Sse::new(SseStream { inner: self })
+        Sse::new(SseStream { inner: self }).keep_alive(alive())
     }
+}
+
+/// A comment line whenever a stream has been silent for ten seconds: a request that waits for its slot or for a long prompt
+/// must not look dead to its client.
+pub(crate) fn alive() -> KeepAlive {
+    KeepAlive::new().interval(std::time::Duration::from_secs(10))
 }
 
 struct SseStream {

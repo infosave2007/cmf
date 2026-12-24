@@ -2420,6 +2420,9 @@ pub(crate) fn encode_q4_tiled(vals: &[f32], out_dim: usize, in_dim: usize) -> Ve
 /// How many threads the row encoders use. `CMF_ENCODE_THREADS` overrides it,
 /// which is also how the parity test pins a single thread.
 pub(crate) fn encode_threads() -> usize {
+    if ONE_ENCODE_THREAD.get() {
+        return 1;
+    }
     std::env::var("CMF_ENCODE_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -2429,6 +2432,19 @@ pub(crate) fn encode_threads() -> usize {
                 .map(|v| v.get())
                 .unwrap_or(1)
         })
+}
+
+thread_local! {
+    static ONE_ENCODE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the row encoders of this thread on this thread alone: for a
+/// caller that spreads whole tensors over the cores itself.
+pub(crate) fn one_encode_thread<R>(f: impl FnOnce() -> R) -> R {
+    let before = ONE_ENCODE_THREAD.replace(true);
+    let r = f();
+    ONE_ENCODE_THREAD.set(before);
+    r
 }
 
 /// Run a per-row encoder across the machine's cores.
@@ -2727,25 +2743,86 @@ pub(crate) fn q2tp_group_err(tile: &[f32; GROUP_SIZE], hw: &[f32; GROUP_SIZE], s
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
 }
 
+/// The first of the scales `cand` (at most 32) with the lowest
+/// [`q2tp_group_err`] and that error; `None` when no scale is positive or no
+/// error is a number below infinity.
+///
+/// Every scale's error is first summed side by side with `||w| - s| - s/2`
+/// for the distance to the level (`|w| < s` rounds to `s/2`, the rest to
+/// `3s/2`; no branch to guess): the same sum up to rounding. With `|d| + |w|` bounding the terms, the two sums of a scale
+/// are within `1e-5 (sum hw d^2 + sum hw w^2)`; only the scales within three
+/// times that of the lowest are then summed by the rule itself, in order. The
+/// winner, its error and the choice between ties are the plain scan's.
+#[inline(always)]
+fn q2tp_best_scale(tile: &[f32; GROUP_SIZE], hw: &[f32; GROUP_SIZE], cand: &[f32]) -> Option<(f32, usize)> {
+    const LANES: usize = 32;
+    const SLACK: f32 = 3e-5;
+    let mut best: Option<(f32, usize)> = None;
+    let mut plain = |k: usize, s: f32| {
+        let e = q2tp_group_err(tile, hw, s);
+        if e < best.map_or(f32::INFINITY, |b| b.0) {
+            best = Some((e, k));
+        }
+    };
+    debug_assert!(cand.len() <= LANES);
+    // a lane that holds no positive scale must not win: its error is infinite
+    let mut one = [1.0f32; LANES];
+    let mut fit = true;
+    for (o, &s) in one.iter_mut().zip(cand) {
+        if s > 0.0 {
+            fit &= (1e-12..1e12).contains(&s);
+            *o = s;
+        }
+    }
+    let mut part = [0f32; 8];
+    for (w, h) in tile.chunks_exact(8).zip(hw.chunks_exact(8)) {
+        for l in 0..8 {
+            part[l] += h[l] * w[l] * w[l];
+        }
+    }
+    let w2: f32 = part.iter().sum();
+    // far from the ends of f32, or the plain scan
+    if !fit || !(1e-24..1e24).contains(&w2) {
+        for (k, &s) in cand.iter().enumerate() {
+            if s > 0.0 {
+                plain(k, s);
+            }
+        }
+        return best;
+    }
+    let half = one.map(|s| 0.5 * s);
+    let mut acc = [0f32; LANES];
+    for (&w, &h) in tile.iter().zip(hw) {
+        let w = w.abs();
+        for k in 0..LANES {
+            let d = (w - one[k]).abs() - half[k];
+            acc[k] += h * d * d;
+        }
+    }
+    let mut low = f32::INFINITY;
+    for (&a, &s) in acc.iter().zip(cand) {
+        if s > 0.0 {
+            low = low.min(a);
+        }
+    }
+    let limit = low + SLACK * (low + w2);
+    for (k, &s) in cand.iter().enumerate() {
+        if s > 0.0 && acc[k] - SLACK * (acc[k] + w2) <= limit {
+            plain(k, s);
+        }
+    }
+    best
+}
+
 /// Best rung 1..=31 of one group by (weighted) round-to-nearest error over
 /// the whole ladder; a tie keeps the lower rung.
-#[inline]
+#[inline(always)]
 pub(crate) fn q2tp_best_rung(
     tile: &[f32; GROUP_SIZE],
     hw: &[f32; GROUP_SIZE],
     tab: &[f32; 32],
 ) -> (f32, usize) {
-    let mut best = (f32::INFINITY, 1usize);
-    for (c, &s) in tab.iter().enumerate().skip(1) {
-        if !(s > 0.0) {
-            continue;
-        }
-        let e = q2tp_group_err(tile, hw, s);
-        if e < best.0 {
-            best = (e, c);
-        }
-    }
-    best
+    q2tp_best_scale(tile, hw, &tab[1..]).map_or((f32::INFINITY, 1), |(e, k)| (e, k + 1))
 }
 
 /// Group `g` of a row and of its channel weights, as fixed-size arrays (the
@@ -2788,32 +2865,47 @@ fn q2tp_row_params(lo_h: u16, top: f32) -> [u8; 4] {
 /// and each group's best rung (0 = an all-zero group). Zero bits: same
 /// layout, reader and kernels — only where the scales sit changes.
 pub(crate) fn q2tp_place_row(row: &[f32], hw: &[f32], params: &mut [u8], rungs: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn wide(row: &[f32], hw: &[f32], params: &mut [u8], rungs: &mut [u8]) {
+            q2tp_place_row_on(row, hw, params, rungs)
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2
+            return unsafe { wide(row, hw, params, rungs) };
+        }
+    }
+    q2tp_place_row_on(row, hw, params, rungs)
+}
+
+/// [`q2tp_place_row`] in the caller's instruction set (the same arithmetic in
+/// the same order, so the same bytes, whatever its vectors' width).
+#[inline(always)]
+fn q2tp_place_row_on(row: &[f32], hw: &[f32], params: &mut [u8], rungs: &mut [u8]) {
     debug_assert_eq!(row.len() % GROUP_SIZE, 0);
     debug_assert_eq!(row.len(), hw.len());
     let gpr = row.len() / GROUP_SIZE;
-    let tile_at = |g: usize| q2tp_group_pair(row, hw, g);
     let mut lg = vec![0f32; gpr];
     let mut dead = vec![false; gpr];
+    let mults: [f32; Q2TP_PLACE_MULTS] = std::array::from_fn(q2tp_place_mult);
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for g in 0..gpr {
-        let (tile, h) = tile_at(g);
+        let (tile, h) = q2tp_group_pair(row, hw, g);
         let absmax = tile.iter().fold(0f32, |m, v| m.max(v.abs()));
         dead[g] = absmax == 0.0;
         let base = absmax / 1.5;
-        let mut best = (f32::INFINITY, base);
+        let mut scale = base;
         if !dead[g] {
-            for k in 0..Q2TP_PLACE_MULTS {
-                let s = base * q2tp_place_mult(k);
-                if !(s > 0.0) {
-                    continue;
-                }
-                let e = q2tp_group_err(tile, h, s);
-                if e < best.0 {
-                    best = (e, s);
-                }
+            let mut cand = [0f32; Q2TP_PLACE_MULTS];
+            for (c, m) in cand.iter_mut().zip(&mults) {
+                *c = base * m;
+            }
+            if let Some((_, k)) = q2tp_best_scale(tile, h, &cand) {
+                scale = cand[k];
             }
         }
-        lg[g] = det_log2(f16_scale(best.1));
+        lg[g] = det_log2(f16_scale(scale));
         if !dead[g] {
             lo = lo.min(lg[g]);
             hi = hi.max(lg[g]);
@@ -2835,7 +2927,7 @@ pub(crate) fn q2tp_place_row(row: &[f32], hw: &[f32], params: &mut [u8], rungs: 
             cand[g] = if dead[g] {
                 0
             } else {
-                let (tile, h) = tile_at(g);
+                let (tile, h) = q2tp_group_pair(row, hw, g);
                 let (e, c) = q2tp_best_rung(tile, h, &tab);
                 err += e as f64;
                 c as u8
@@ -3034,6 +3126,112 @@ pub(crate) fn det_q2tp_ladder(params: &[u8], r: usize) -> [f32; 32] {
     t
 }
 
+/// `x.round_ties_even().clamp(-8.0, 7.0)`, written as [`q2_level`] is.
+#[inline(always)]
+fn q4_level(x: f32) -> f32 {
+    const MAGIC: f32 = 12_582_912.0;
+    let c = x.clamp(-9.0, 8.0);
+    ((c + MAGIC) - MAGIC).clamp(-8.0, 7.0)
+}
+
+/// One q4tp row: its ladder, every tile's rung and the nibbles (`codes_row`
+/// must start zeroed).
+#[inline(always)]
+fn encode_q4tp_row(row: &[f32], search: bool, nib_row: &mut [u8], params_row: &mut [u8], codes_row: &mut [u8]) {
+    let gpr = row.len() / GROUP_SIZE;
+    let mut lg = vec![0f32; gpr];
+    let mut dead = vec![false; gpr];
+
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for g in 0..gpr {
+        let tile = &row[g * GROUP_SIZE..(g + 1) * GROUP_SIZE];
+        let absmax = tile.iter().fold(0f32, |m, v| m.max(v.abs()));
+        // An all-zero tile dequantizes to zero whatever its scale, so keep
+        // it out of the row's range — otherwise `f16_scale`'s tiny floor
+        // stretches the ladder and coarsens every live tile in the row.
+        dead[g] = absmax == 0.0;
+        lg[g] = det_log2(f16_scale(absmax / 7.0));
+        if !dead[g] {
+            lo = lo.min(lg[g]);
+            hi = hi.max(lg[g]);
+        }
+    }
+    if !lo.is_finite() {
+        lo = lg[0];
+        hi = lo;
+    }
+
+    let lo_h = f32_to_f16(lo);
+    let lo_r = f16_to_f32(lo_h);
+    let span = (hi - lo_r).max(0.0);
+    let mut st_h = f32_to_f16(span / Q4TP_LMAX as f32);
+    // Round-to-nearest on `step` can land just short of `hi`; walk up by
+    // single ULPs until rung 31 provably covers the row's top scale.
+    for _ in 0..64 {
+        let st = f16_to_f32(st_h);
+        if st > 0.0 && lo_r + Q4TP_LMAX as f32 * st >= hi {
+            break;
+        }
+        st_h += 1;
+    }
+    params_row[0..2].copy_from_slice(&lo_h.to_le_bytes());
+    params_row[2..4].copy_from_slice(&st_h.to_le_bytes());
+
+    let st = f16_to_f32(st_h);
+    let tab = det_q4tp_ladder(params_row, 0);
+    let crow = &mut *codes_row;
+    for g in 0..gpr {
+        let nominal = if dead[g] || st <= 0.0 {
+            0
+        } else {
+            ((lg[g] - lo_r) / st)
+                .round_ties_even()
+                .clamp(0.0, Q4TP_LMAX as f32) as usize
+        };
+        let tile = &row[g * GROUP_SIZE..(g + 1) * GROUP_SIZE];
+        // Same reasoning as q2tp: absmax fixes the outer level and one
+        // outlier coarsens the group behind it. Sixteen levels forgive
+        // more than four, so the win is smaller — but it is measured.
+        let c = if dead[g] || st <= 0.0 || !search {
+            nominal
+        } else {
+            // the candidates side by side, each its own sum in the tile's order
+            let first = nominal.saturating_sub(2);
+            let n = (nominal + 1).min(Q4TP_LMAX) + 1 - first;
+            let (mut sc, mut iv, mut err) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            for k in 0..n {
+                sc[k] = tab[first + k];
+                iv[k] = if sc[k] > 0.0 { 1.0 / sc[k] } else { 0.0 };
+            }
+            for &wv in tile {
+                for k in 0..4 {
+                    let d = wv - q4_level(wv * iv[k]) * sc[k];
+                    err[k] += d * d;
+                }
+            }
+            let mut best = (f32::INFINITY, nominal);
+            for k in 0..n {
+                if sc[k] > 0.0 && err[k] < best.0 {
+                    best = (err[k], first + k);
+                }
+            }
+            best.1
+        };
+        q4tp_put_code(crow, g, c);
+        let inv = if tab[c] > 0.0 { 1.0 / tab[c] } else { 0.0 };
+        let dst = &mut nib_row[g * Q4TP_NIB..(g + 1) * Q4TP_NIB];
+        let mut q = [0u8; GROUP_SIZE];
+        for (o, &wv) in q.iter_mut().zip(tile) {
+            // -8..=7 behind an offset of 8: the low mantissa bits of 1.5 * 2^23 + 8 + level
+            *o = (q4_level(wv * inv) + (12_582_912.0 + 8.0)).to_bits() as u8;
+        }
+        for k in 0..16 {
+            let (q0, q1) = (q[2 * k], q[2 * k + 1]);
+            dst[k] = (q0 & 0x0F) | (q1 << 4);
+        }
+    }
+}
+
 pub(crate) fn encode_q4tp(vals: &[f32], out_dim: usize, in_dim: usize) -> Vec<u8> {
     debug_assert_eq!(vals.len(), out_dim * in_dim);
     debug_assert_eq!(in_dim % GROUP_SIZE, 0);
@@ -3050,93 +3248,19 @@ pub(crate) fn encode_q4tp(vals: &[f32], out_dim: usize, in_dim: usize) -> Vec<u8
         [gpr * Q4TP_NIB, 4, stride],
         [&mut nib, &mut params, &mut codes],
         &|r, nib_row, params_row, codes_row| {
-            let mut lg = vec![0f32; gpr];
-            let mut dead = vec![false; gpr];
-
             let row = &vals[r * in_dim..(r + 1) * in_dim];
-            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-            for g in 0..gpr {
-                let tile = &row[g * GROUP_SIZE..(g + 1) * GROUP_SIZE];
-                let absmax = tile.iter().fold(0f32, |m, v| m.max(v.abs()));
-                // An all-zero tile dequantizes to zero whatever its scale, so keep
-                // it out of the row's range — otherwise `f16_scale`'s tiny floor
-                // stretches the ladder and coarsens every live tile in the row.
-                dead[g] = absmax == 0.0;
-                lg[g] = det_log2(f16_scale(absmax / 7.0));
-                if !dead[g] {
-                    lo = lo.min(lg[g]);
-                    hi = hi.max(lg[g]);
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                fn wide(row: &[f32], search: bool, nib: &mut [u8], params: &mut [u8], codes: &mut [u8]) {
+                    encode_q4tp_row(row, search, nib, params, codes)
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the processor has AVX2
+                    return unsafe { wide(row, search, nib_row, params_row, codes_row) };
                 }
             }
-            if !lo.is_finite() {
-                lo = lg[0];
-                hi = lo;
-            }
-
-            let lo_h = f32_to_f16(lo);
-            let lo_r = f16_to_f32(lo_h);
-            let span = (hi - lo_r).max(0.0);
-            let mut st_h = f32_to_f16(span / Q4TP_LMAX as f32);
-            // Round-to-nearest on `step` can land just short of `hi`; walk up by
-            // single ULPs until rung 31 provably covers the row's top scale.
-            for _ in 0..64 {
-                let st = f16_to_f32(st_h);
-                if st > 0.0 && lo_r + Q4TP_LMAX as f32 * st >= hi {
-                    break;
-                }
-                st_h += 1;
-            }
-            params_row[0..2].copy_from_slice(&lo_h.to_le_bytes());
-            params_row[2..4].copy_from_slice(&st_h.to_le_bytes());
-
-            let st = f16_to_f32(st_h);
-            let tab = det_q4tp_ladder(params_row, 0);
-            let crow = &mut *codes_row;
-            for g in 0..gpr {
-                let nominal = if dead[g] || st <= 0.0 {
-                    0
-                } else {
-                    ((lg[g] - lo_r) / st)
-                        .round_ties_even()
-                        .clamp(0.0, Q4TP_LMAX as f32) as usize
-                };
-                let tile = &row[g * GROUP_SIZE..(g + 1) * GROUP_SIZE];
-                // Same reasoning as q2tp: absmax fixes the outer level and one
-                // outlier coarsens the group behind it. Sixteen levels forgive
-                // more than four, so the win is smaller — but it is measured.
-                let c = if dead[g] || st <= 0.0 || !search {
-                    nominal
-                } else {
-                    let mut best = (f32::INFINITY, nominal);
-                    for cand in nominal.saturating_sub(2)..=(nominal + 1).min(Q4TP_LMAX) {
-                        let sc = tab[cand];
-                        if sc <= 0.0 {
-                            continue;
-                        }
-                        let iv = 1.0 / sc;
-                        let mut err = 0.0f32;
-                        for &wv in tile {
-                            let q = (wv * iv).round_ties_even().clamp(-8.0, 7.0);
-                            let d = wv - q * sc;
-                            err += d * d;
-                        }
-                        if err < best.0 {
-                            best = (err, cand);
-                        }
-                    }
-                    best.1
-                };
-                q4tp_put_code(crow, g, c);
-                let inv = if tab[c] > 0.0 { 1.0 / tab[c] } else { 0.0 };
-                let dst = &mut nib_row[g * Q4TP_NIB..(g + 1) * Q4TP_NIB];
-                for k in 0..16 {
-                    let q0 =
-                        ((tile[k * 2] * inv).round_ties_even().clamp(-8.0, 7.0) as i8 + 8) as u8;
-                    let q1 = ((tile[k * 2 + 1] * inv).round_ties_even().clamp(-8.0, 7.0) as i8 + 8)
-                        as u8;
-                    dst[k] = (q0 & 0x0F) | (q1 << 4);
-                }
-            }
+            encode_q4tp_row(row, search, nib_row, params_row, codes_row);
         },
     );
 
@@ -3923,6 +4047,8 @@ pub(crate) fn unpack_mxfp8_rowwise(
     if rows == 0 || cols == 0 {
         return Ok(out);
     }
+    let lut: [f32; 256] = std::array::from_fn(|b| fp8_e4m3_to_f32(b as u8));
+    let lut = &lut;
     let threads = encode_threads().min(rows).max(1);
     let rows_per_thread = rows.div_ceil(threads);
     std::thread::scope(|scope| -> anyhow::Result<()> {
@@ -3944,19 +4070,20 @@ pub(crate) fn unpack_mxfp8_rowwise(
                             scale.is_finite(),
                             "mxfp8: NaN scale at row {r} group {g}"
                         );
-                        for c in 0..GROUP {
+                        let at = g * GROUP..(g + 1) * GROUP;
+                        let mut fine = true;
+                        for (o, &b) in out_row[at.clone()].iter_mut().zip(&packed_row[at]) {
+                            *o = lut[b as usize] * scale;
+                            fine &= o.is_finite();
+                        }
+                        if !fine {
+                            let c = (0..GROUP).find(|&c| !out_row[g * GROUP + c].is_finite()).unwrap_or(0);
                             let col = g * GROUP + c;
-                            let value = fp8_e4m3_to_f32(packed_row[col]);
                             anyhow::ensure!(
-                                value.is_finite(),
+                                lut[packed_row[col] as usize].is_finite(),
                                 "mxfp8: NaN weight at row {r} column {col}"
                             );
-                            let decoded = value * scale;
-                            anyhow::ensure!(
-                                decoded.is_finite(),
-                                "mxfp8: non-finite decoded weight at row {r} column {col}"
-                            );
-                            out_row[col] = decoded;
+                            anyhow::bail!("mxfp8: non-finite decoded weight at row {r} column {col}");
                         }
                     }
                 }
@@ -14374,6 +14501,102 @@ pub(crate) mod tests {
             .map(|g| cortiq_core::quant::q4tp_code(&buf, g))
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// The encoders' vector paths write the bytes of the plain rule: every
+    /// rung of a group tried in turn over its whole error (q2tp), every
+    /// candidate summed on its own (q4tp).
+    #[test]
+    fn the_wide_encoders_write_the_plain_rules_bytes() {
+        let (rows, cols) = (24usize, 2048usize);
+        let mut w = q2tp_realistic_matrix(rows, cols, 0x51);
+        // an empty group, an outlier, a group of ties, a row of one value
+        w[64..96].fill(0.0);
+        w[5 * cols + 77] = 3.0;
+        for (i, v) in w[6 * cols..6 * cols + 32].iter_mut().enumerate() {
+            *v = (i % 16) as f32 * 0.5 - 4.0;
+        }
+        w[7 * cols..8 * cols].fill(0.25);
+        let gpr = cols / GROUP_SIZE;
+        let ones = [1.0f32; GROUP_SIZE];
+
+        let got = encode_q2tp_v2(&w, rows, cols);
+        let params = &got[rows * gpr * Q2TP_CHUNK..][..rows * 4];
+        let codes = &got[rows * gpr * Q2TP_CHUNK + rows * 4..];
+        let stride = q4tp_code_stride(gpr);
+        for r in 0..rows {
+            let row = &w[r * cols..(r + 1) * cols];
+            // the ladder the rungs were chosen on, before the row's debias moved it
+            let (mut p, mut rungs) = ([0u8; 4], vec![0u8; gpr]);
+            q2tp_place_row(row, &vec![1.0; cols], &mut p, &mut rungs);
+            let tab = det_q2tp_ladder(&p, 0);
+            for g in 0..gpr {
+                let tile: &[f32; GROUP_SIZE] = row[g * GROUP_SIZE..(g + 1) * GROUP_SIZE].try_into().unwrap();
+                let mut best = (f32::INFINITY, 1usize);
+                for (c, &s) in tab.iter().enumerate().skip(1) {
+                    let e = if s > 0.0 { q2tp_group_err(tile, &ones, s) } else { f32::INFINITY };
+                    if e < best.0 {
+                        best = (e, c);
+                    }
+                }
+                let want = if tile.iter().all(|&v| v == 0.0) { 0 } else { best.1 };
+                assert_eq!(rungs[g] as usize, want, "row {r} group {g}");
+                assert_eq!(cortiq_core::quant::q4tp_code(&codes[r * stride..], g), want, "row {r} group {g}");
+                assert_eq!(q2tp_best_rung(tile, &ones, &tab), best, "row {r} group {g}");
+                // the same with channel weights, over a group's own scales and over scales out of f32's middle
+                let hw: [f32; GROUP_SIZE] = std::array::from_fn(|i| 0.01 + ((r * 31 + g * 7 + i * 13) % 97) as f32);
+                for grow in [1.0f32, 1e-20, 1e15] {
+                    let t = tile.map(|v| v * grow);
+                    let base = t.iter().fold(0f32, |m, v| m.max(v.abs())) / 1.5;
+                    let mut cand: [f32; Q2TP_PLACE_MULTS] = std::array::from_fn(|k| base * q2tp_place_mult(k));
+                    cand[3] = 0.0;
+                    let mut want: Option<(f32, usize)> = None;
+                    for (k, &s) in cand.iter().enumerate().filter(|c| *c.1 > 0.0) {
+                        let e = q2tp_group_err(&t, &hw, s);
+                        if e < want.map_or(f32::INFINITY, |w| w.0) {
+                            want = Some((e, k));
+                        }
+                    }
+                    assert_eq!(q2tp_best_scale(&t, &hw, &cand), want, "row {r} group {g} x {grow}");
+                }
+            }
+            assert_eq!(p[2..], params[r * 4 + 2..r * 4 + 4], "row {r}: its step");
+        }
+
+        let got = encode_q4tp(&w, rows, cols);
+        let (nib, rest) = got.split_at(rows * gpr * Q4TP_NIB);
+        let (params, codes) = rest.split_at(rows * 4);
+        for r in 0..rows {
+            let tab = det_q4tp_ladder(params, r);
+            let (lo, st) = (f16_to_f32(u16::from_le_bytes([params[r * 4], params[r * 4 + 1]])), f16_to_f32(u16::from_le_bytes([params[r * 4 + 2], params[r * 4 + 3]])));
+            for g in 0..gpr {
+                let tile = &w[r * cols + g * GROUP_SIZE..][..GROUP_SIZE];
+                let absmax = tile.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let mut c = 0;
+                if absmax > 0.0 && st > 0.0 {
+                    let nominal = ((det_log2(f16_scale(absmax / 7.0)) - lo) / st).round_ties_even().clamp(0.0, Q4TP_LMAX as f32) as usize;
+                    let mut best = (f32::INFINITY, nominal);
+                    for cand in nominal.saturating_sub(2)..=(nominal + 1).min(Q4TP_LMAX) {
+                        let (sc, iv) = (tab[cand], 1.0 / tab[cand]);
+                        let err = tile.iter().fold(0f32, |a, &v| {
+                            let d = v - (v * iv).round_ties_even().clamp(-8.0, 7.0) * sc;
+                            a + d * d
+                        });
+                        if err < best.0 {
+                            best = (err, cand);
+                        }
+                    }
+                    c = best.1;
+                }
+                assert_eq!(cortiq_core::quant::q4tp_code(&codes[r * stride..], g), c, "row {r} group {g}");
+                let inv = if tab[c] > 0.0 { 1.0 / tab[c] } else { 0.0 };
+                for (k, &v) in tile.iter().enumerate() {
+                    let want = ((v * inv).round_ties_even().clamp(-8.0, 7.0) as i8 + 8) as u8;
+                    let b = nib[(r * gpr + g) * Q4TP_NIB + k / 2];
+                    assert_eq!(if k % 2 == 0 { b & 15 } else { b >> 4 }, want, "row {r} group {g} weight {k}");
+                }
+            }
+        }
     }
 
     #[test]

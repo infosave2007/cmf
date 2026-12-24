@@ -1513,6 +1513,7 @@ fn clone_prep_for_final(prep: &PreparedChat) -> PreparedChat {
         sn_mrope: None,
         q4_media: None,
         nc_media: None,
+        glm_media: None,
         max_tokens: prep.max_tokens,
         request_mask: None,
         sampler_config: prep.sampler_config.clone(),
@@ -1732,6 +1733,7 @@ async fn run_and_finalize_response(
         prep.sn_mrope,
         prep.q4_media,
         prep.nc_media,
+        prep.glm_media,
         prep.max_tokens,
         prep.request_mask,
         prep.sampler_config,
@@ -2067,7 +2069,7 @@ async fn create_response(
                     let _ = emitter.close_message().await;
                     let _ = emitter.emit("response.completed", json!({"response": final_json})).await;
                 });
-                return Sse::new(ResponseSseStream { rx, done: false }).into_response();
+                return Sse::new(ResponseSseStream { rx, done: false }).keep_alive(crate::streaming::alive()).into_response();
             }
             return Json(final_json).into_response();
         }
@@ -2146,6 +2148,7 @@ async fn create_response(
                 sn_mrope,
                 q4_media,
                 nc_media,
+                glm_media,
                 max_tokens,
                 request_mask,
                 sampler_config,
@@ -2225,6 +2228,7 @@ async fn create_response(
                 sn_mrope,
                 q4_media,
                 nc_media,
+                glm_media,
                 max_tokens,
                 request_mask,
                 sampler_config,
@@ -2255,6 +2259,8 @@ async fn create_response(
                             None => break gen_fut.await,
                         }
                     }
+                    // the client has left while its request waited or was read
+                    _ = emitter.tx.closed() => return,
                     res = &mut gen_fut => {
                         while let Ok(item) = rx_tok.try_recv() {
                             match item {
@@ -2431,7 +2437,7 @@ async fn create_response(
             }
         });
 
-        Sse::new(ResponseSseStream { rx: rx_ev, done: false }).into_response()
+        Sse::new(ResponseSseStream { rx: rx_ev, done: false }).keep_alive(crate::streaming::alive()).into_response()
     } else {
         match run_and_finalize_response(
             state,
