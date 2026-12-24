@@ -40,11 +40,59 @@ is kept for the next visit. The page loads nothing from other sites, so it works
 | page | what it shows |
 |---|---|
 | `/` | the speed of the answer and of reading the prompt, requests, memory of the card, the speed of the last 30 answers, the model's facts |
-| `/chat` | a conversation with the model: streamed, the reasoning apart from the answer, text files and, for a model that sees, pictures to ask about (the clip button, drag and drop, paste), how much of the context the talk takes, Save as a file |
+| `/chat` | a conversation with the model: streamed, the reasoning apart from the answer, text files and, for a model that sees, pictures to ask about (the clip button, drag and drop, paste), how much of the context the talk takes, Save as a file; with generator files beside the model also pictures, 3D objects, speech, music, video and transcripts: [see below](#pictures-3d-speech-music-and-video-in-the-chat) |
 | `/test` | a test of the model on this computer: the speed of writing and of reading texts up to 64 000 tokens, ten tasks with known answers, the wait in everyday jobs; a picture to share and the history of the last ten runs |
 | `/settings` | the model, its instructions and sampling, the context window, the device and memory: see below |
 | `/api-monitor` | the last 200 requests: client, result, tokens, speed, time to the first token, errors |
 | `/connect` | the settings for an app with Copy buttons, a check of the connection, examples for curl, PowerShell, Python and JavaScript |
+
+## Pictures, 3D, speech, music and video in the chat
+
+Press *+* over the message, choose a model and press **Download and install**. The server downloads it itself from Hugging
+Face (no terminal, no other program, no account) and connects it at once, without a restart. The window shows how much has
+come, the speed and the time left. The download goes on when the page is closed and after a restart of the server; *Stop* keeps
+what has come and *Continue* goes on from there. The room on the disk is checked before, the SHA-256 of the file after.
+*Delete* removes an installed model from the disk; results made with it stay.
+
+The files go into the folder of the chat model, or into the first folder of `--media` that can be written to. Models are
+installed from the computer the server runs on; for the others of the network start it with `--allow-settings`. `HF_ENDPOINT`
+names a mirror of Hugging Face, `HTTPS_PROXY` a proxy.
+
+A generator file of your own put into that folder shows up by itself too. The modes over the message are *Chat*, *Picture*,
+*3D model*, *Speech*, *Music*, *Video*, *Upscale*, *Speech to text*: those there are files for.
+
+| mode | give | get | files |
+|---|---|---|---|
+| Picture | words; some models also take pictures to go by | PNG, one to four at once | Z-Image, Qwen-Image, Lumina-Image, Ideogram and others that `cortiq imagine` runs |
+| 3D model | a picture of one object | an object to turn in the page, PLY to download | FLiTo |
+| Speech | a text; for some models a recording of the voice to speak with | WAV | Qwen3-TTS, OmniVoice, VoXtream3 (with espeak-ng installed), Phonon, LFM3-Audio |
+| Music | style and mood, lyrics if there are any: parts as `[verse]` and `[chorus]`, plain words are one verse | WAV | MiniMax-Music |
+| Video | words, for some models a picture to begin with or a recording | MP4 with `ffmpeg` in `PATH`, AVI without; the page plays both | LTX-2.5, MiniMax-H3, Kandinsky |
+| Upscale | a small or blurred picture | a larger PNG, before and after side by side | Kandinsky-ImageSR |
+| Speech to text | a recording, a video or the microphone | text, SRT with times | Whisper, GigaAM, Nemotron Transcribe, LFM3-Audio |
+
+- The options of a mode are the ones its file really has; the rest hide under *More options*. An empty field means the
+  value the model was made for.
+- For a 3D model the page cuts the object out of its background and shows the result before the start: draw a frame, then
+  paint what to keep or to remove. A picture that is transparent already goes as it is.
+- A result can go on to the next step with one click: a picture into 3D, into a video, larger, or to a model that sees.
+- With a recogniser the chat has a microphone: what is said becomes the text of the message. With a voice model every answer
+  has *Listen*. The browser gives a microphone only to a page of this computer (`localhost`) or over https.
+- A chat model that can call tools makes things itself when it is asked in the talk ("draw a cat"). The switch is in the
+  chat's settings; for a model under 2 billion parameters it is off at first.
+- Jobs run one at a time, each in a process of its own, so the memory of the generator is taken only while it works. The
+  chat model stays loaded: if the two do not fit the card together, the job fails and says so. Take a smaller size or a
+  smaller generator, or give the chat model a shorter context.
+- The page may be closed or loaded again meanwhile: the job goes on, and the result is there afterwards.
+
+Without a chat model, `cortiq serve FLiTo-1step-f16.cmf` opens the same page for the generator alone: its mode, and in the
+settings the model, the device, the memory and the threads. There is no model test, no auto-tune, no API monitor and no app
+to connect, for nothing here answers in words.
+
+| flag | what it does |
+|---|---|
+| `--media FILE_OR_DIR` | a generator elsewhere, or a folder of them; may be repeated |
+| `--media-dir DIR` | where the results go and stay. Without it they are in the cache folder of the user and are removed after 7 days |
 
 ## Settings
 
@@ -102,7 +150,7 @@ saved, and the page shows it as fixed.
 | flag | what it does |
 |---|---|
 | `--no-saved` | starts without the values saved on the page |
-| `--allow-settings` | lets other computers of the network change the settings; without it only this computer can |
+| `--allow-settings` | lets other computers of the network change the settings, install and delete models; without it only this computer can |
 
 ## Connecting an app
 
@@ -178,11 +226,19 @@ print(r.output_text)
 | `POST /v1/cortiq/tuning` | start it: `{"goal": "chat", "trials": 8, "wishes": "..."}`; `goal` is `chat`, `long` or `many`; also `context`, `people`, `allow: ["vision", "attention"]` |
 | `POST /v1/cortiq/tuning/prompt` | the model's task for the same body, without a start |
 | `POST /v1/cortiq/tuning/stop`, `POST /v1/cortiq/tuning/apply` | bring the settings of before back; keep variant `{"trial": 3}` (0: the settings of before) |
+| `GET /v1/cortiq/media` | what can be made here: the generator files, what each takes and its options, the job that runs |
+| `POST /v1/cortiq/media/jobs` | make something: `{"maker": "z-image-turbo.cmf", "kind": "picture", "prompt": "a red fox", "options": {"size": "1024x1024"}}`; `images` and `audio` take `data:` URLs or a file of an earlier job, `{"job": "...", "file": "picture.png"}` |
+| `GET /v1/cortiq/media/jobs/{id}`, `POST /v1/cortiq/media/jobs/{id}/cancel` | how far it is, its files; stop it |
+| `GET /v1/cortiq/media/files/{id}/{name}` | a result; `Range` works |
+| `GET /v1/cortiq/media/shelf` | the models that can be installed and how far each is: `absent`, `waiting`, `running`, `checking`, `stopped`, `failed` with its `fault`, `have` |
+| `POST /v1/cortiq/media/shelf/{file}/install`, `.../stop`, `.../discard`, `.../remove` | download and install one or go on with it; stop it and keep what has come; stop it and remove that; delete an installed one (409 while a job needs it) |
 | `GET /v1/cortiq/status` | the engine's state; waits for a running answer |
 
 An unknown address gets a 404 that names the likely one: a client whose base URL lacks `/v1` is told so.
 
 The monitor keeps figures, never the texts of requests or answers. They live in memory until the server stops.
+
+The results of the media jobs are files, with what was given beside them: see `--media-dir` above.
 
 The Responses API does keep texts, for `previous_response_id` and `conversation`: stored responses (with their input,
 pictures sent as `data:` URLs included) and conversations live in memory, the newest 1 024 responses and 256
@@ -217,5 +273,7 @@ server was started with `--allow-settings`.
 
 ## Other kinds of models
 
-A speech, embedding or decision file starts a server of its own kind. It prints the same block with its own addresses and
+A generator file (pictures, 3D, speech, music, video, upscaling, transcripts) opens the page
+[for itself alone](#pictures-3d-speech-music-and-video-in-the-chat). GigaAM also answers `POST /v1/audio/transcriptions`.
+An embedding or decision file starts a server of its own kind. It prints the same block with its own addresses and
 request format; it has no chat page. A decision server with keys lists only the addresses that open without one.

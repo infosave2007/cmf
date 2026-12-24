@@ -528,6 +528,8 @@ enum Commands {
         /// port can then do it: use it behind a proxy that asks who it is
         #[arg(long)]
         allow_settings: bool,
+        #[command(flatten)]
+        media: serve_settings::MediaArgs,
     },
     /// d1 decision models (Liquid AI's System One on LFM3): named questions
     /// over a state and its pictures, answered from one forward pass as
@@ -843,17 +845,18 @@ enum Commands {
         #[arg(long)]
         interleave: bool,
     },
-    /// Transcribe audio with a Whisper, Nemotron 3.5 Transcribe or GigaAM
-    /// CMF checkpoint (WAV, PCM or float; GigaAM reads other containers
+    /// Transcribe audio with a Whisper, Nemotron 3.5 Transcribe, GigaAM or
+    /// LFM3-Audio CMF checkpoint (WAV, PCM or float; GigaAM reads other containers
     /// through ffmpeg).
     Transcribe {
-        /// Path to a Whisper, Nemotron 3.5 Transcribe or GigaAM .cmf model
+        /// Path to a Whisper, Nemotron 3.5 Transcribe, GigaAM or LFM3-Audio
+        /// .cmf model
         model: String,
         /// Input audio (Nemotron, GigaAM: several files are transcribed in
         /// one load, one `<file>: <text>` line each)
         #[arg(required = true, num_args = 1..)]
         audio: Vec<String>,
-        /// Whisper language code, e.g. en, ru, de (default: en)
+        /// Whisper, LFM3-Audio: language code, e.g. en, ru, de (default: en)
         #[arg(long, default_value = "en")]
         language: String,
         /// transcribe | translate (Whisper)
@@ -885,6 +888,8 @@ enum Commands {
         /// 30-second segment (a longer recording is always cut)
         #[arg(long)]
         vad: bool,
+        #[command(flatten)]
+        files: transcribe::Files,
     },
     /// Package VoXtream3 (herimor/voxtream3) with its Mimi codec and
     /// ReDimNet2 speaker encoder as one CMF file for `cortiq tts`.
@@ -3684,7 +3689,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_snapback: bool,
         /// Output image path (Z-Image/Qwen: PNG/JPEG/PPM by extension, Z-Image
-        /// default out.png; Lumina: P6 PPM, default out.ppm)
+        /// default out.png; Lumina: PNG by the name, else P6 PPM, default out.ppm)
         #[arg(long)]
         out: Option<String>,
     },
@@ -3959,7 +3964,8 @@ enum Commands {
         /// latent upscale, then a three-step refinement at full resolution
         #[arg(long)]
         two_stage: bool,
-        /// Write the frames as one YUV4MPEG2 stream (feed it to ffmpeg)
+        /// Write the clip: .avi is a video with its soundtrack (MJPEG and
+        /// PCM), any other name one YUV4MPEG2 stream (feed it to ffmpeg)
         #[arg(long)]
         out: Option<String>,
         /// Write frames as PPM stills into this directory
@@ -3971,7 +3977,8 @@ enum Commands {
         /// Decode the soundtrack and write it as a 48 kHz stereo WAV
         #[arg(long)]
         out_audio: Option<String>,
-        /// Start from a still (binary PPM): image-to-video
+        /// Start from a still (PNG, JPEG, WebP or PPM; cropped to the clip's
+        /// shape): image-to-video
         #[arg(long)]
         image: Option<String>,
         /// Start from a clip (a directory of frame_*.ppm): video-to-video
@@ -4349,7 +4356,7 @@ enum Commands {
         /// JPEG quality for the AVI's frames
         #[arg(long, default_value_t = 92)]
         quality: u32,
-        /// First frame of the clip, as a binary P6 PPM. Turns the run
+        /// First frame of the clip (PNG, JPEG, WebP or PPM). Turns the run
         /// into fl2va: the picture conditions the DiT as a latent AND
         /// enters the prompt as a vision block
         #[arg(long)]
@@ -4358,7 +4365,7 @@ enum Commands {
         /// the first one is stretched, as the reference does
         #[arg(long)]
         last_frame: Option<String>,
-        /// A reference picture (binary P6 PPM), repeatable: ref2va — each one
+        /// A reference picture (PNG, JPEG, WebP or PPM), repeatable: ref2va — each one
         /// enters the prompt as `<Picture i>: ` and a vision block and
         /// conditions the DiT as a reference latent ahead of the clip; name
         /// them in the prompt as `<Picture 1>` … (H3-Tiny FewStep is a
@@ -4442,7 +4449,7 @@ fn read_frame_dir(
         } else {
             i * (frames.saturating_sub(1)) / (n - 1)
         };
-        out.push((read_ppm(&path.to_string_lossy())?, idx));
+        out.push((read_picture(&path.to_string_lossy())?, idx));
     }
     println!(
         "reference clip: {} of {n} frames, every {stride}th, mapped onto {frames}",
@@ -4451,60 +4458,17 @@ fn read_frame_dir(
     Ok(out)
 }
 
-/// A binary P6 PPM → RGB in [0, 1] as `[3, h, w]`.
-///
-/// PPM and not PNG on purpose: a decoder for either of the compressed
-/// formats is a few hundred lines of table-driven code for something
-/// every tool on the machine can already write, and `cortiq` earns its
-/// "nothing to install" by not carrying code it does not need.
-fn read_ppm(path: &str) -> anyhow::Result<(Vec<f32>, usize, usize)> {
-    let b = std::fs::read(path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-    let mut it = b.iter().copied().enumerate();
-    let mut fields: Vec<usize> = Vec::new();
-    let mut cur: Option<usize> = None;
-    let mut start = 0usize;
-    let mut comment = false;
-    for (i, c) in it.by_ref() {
-        if i == 0 || i == 1 {
-            continue; // "P6"
-        }
-        if comment {
-            if c == b'\n' {
-                comment = false;
-            }
-            continue;
-        }
-        if c == b'#' {
-            comment = true;
-            continue;
-        }
-        if c.is_ascii_digit() {
-            cur = Some(cur.unwrap_or(0) * 10 + (c - b'0') as usize);
-        } else if let Some(v) = cur.take() {
-            fields.push(v);
-            if fields.len() == 3 {
-                start = i + 1;
-                break;
-            }
-        }
-    }
-    if &b[..2] != b"P6" || fields.len() != 3 {
-        return Err(anyhow::anyhow!("{path}: not a binary P6 PPM"));
-    }
-    let (w, h, maxv) = (fields[0], fields[1], fields[2]);
-    if maxv != 255 {
-        return Err(anyhow::anyhow!("{path}: only 8-bit PPM (maxval 255)"));
-    }
-    let px = b
-        .get(start..start + w * h * 3)
-        .ok_or_else(|| anyhow::anyhow!("{path}: truncated ({} bytes short)", w * h * 3))?;
-    let mut out = vec![0f32; 3 * h * w];
-    for p in 0..h * w {
+/// A picture (PNG, JPEG, WebP or a binary PPM) → RGB in [0, 1] as `[3, h, w]`.
+fn read_picture(path: &str) -> anyhow::Result<(Vec<f32>, usize, usize)> {
+    let p = cortiq_engine::media::read_rgb(std::path::Path::new(path)).map_err(anyhow::Error::msg)?;
+    let plane = p.width * p.height;
+    let mut out = vec![0f32; 3 * plane];
+    for (i, px) in p.data.chunks_exact(3).enumerate() {
         for c in 0..3 {
-            out[c * h * w + p] = px[p * 3 + c] as f32 / 255.0;
+            out[c * plane + i] = px[c] as f32 / 255.0;
         }
     }
-    Ok((out, h, w))
+    Ok((out, p.height, p.width))
 }
 
 /// Convert/import progress. `@PROGRESS <fraction>` is a marker for supervisors
@@ -5015,6 +4979,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn cortiq_main() -> anyhow::Result<()> {
+    serve_settings::heed_the_leash();
     // A usage error never echoes an argument that looks like a key.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -5138,6 +5103,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             skill,
             no_saved,
             allow_settings,
+            media,
         } => {
             if serve_settings::is_keeper() {
                 return serve_settings::keep();
@@ -5201,6 +5167,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 skill.as_deref(),
                 &start,
                 allow_settings,
+                &media,
             )
             .await;
             match served {
@@ -5590,10 +5557,11 @@ async fn cortiq_main() -> anyhow::Result<()> {
             head,
             json,
             vad,
+            files,
         } => {
             let model = Arc::new(CmfModel::open(&model)?);
             if cortiq_engine::gigaam::is_gigaam(&model) {
-                return transcribe::run_gigaam(&model, &audio, &head, stats, timestamps, json, vad);
+                return transcribe::run_gigaam(&model, &audio, &head, stats, timestamps, json, vad, &files);
             }
             if model.header.arch.arch_name == cortiq_engine::nemotron_asr::ARCH_NAME {
                 return transcribe::run_nemotron(
@@ -5603,11 +5571,21 @@ async fn cortiq_main() -> anyhow::Result<()> {
                     max_new_tokens.unwrap_or(16384),
                     stats,
                     timestamps,
+                    &files,
                 );
             }
-            anyhow::ensure!(audio.len() == 1, "Whisper transcribes one file per call");
-            let text = transcribe::run(&model, &audio[0], &language, &task, max_new_tokens.unwrap_or(440))?;
-            println!("{text}");
+            anyhow::ensure!(audio.len() == 1, "this model transcribes one file per call");
+            files.check(1, false)?;
+            let text = if cortiq_engine::lfm3_audio::has_audio(&model) {
+                transcribe::run_lfm3(&model, &audio[0], &language, max_new_tokens.unwrap_or(4096))?
+            } else {
+                transcribe::run(&model, &audio[0], &language, &task, max_new_tokens.unwrap_or(440))?
+            };
+            if files.is_empty() {
+                println!("{text}");
+            } else {
+                files.write(&cortiq_engine::gigaam::Transcript { text, segments: Vec::new() })?;
+            }
             Ok(())
         }
         Commands::VoxtreamPack { source, mimi, speaker, quant, output } => voxtreampack::cmd_voxtream_pack(&source, &mimi, &speaker, &output, &quant),
@@ -7687,9 +7665,9 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 steps,
                 seed,
                 stock_sampler,
-                first_frame: first_frame.as_deref().map(read_ppm).transpose()?,
-                last_frame: last_frame.as_deref().map(read_ppm).transpose()?,
-                refs: refs.iter().map(|r| read_ppm(r)).collect::<Result<Vec<_>, _>>()?,
+                first_frame: first_frame.as_deref().map(read_picture).transpose()?,
+                last_frame: last_frame.as_deref().map(read_picture).transpose()?,
+                refs: refs.iter().map(|r| read_picture(r)).collect::<Result<Vec<_>, _>>()?,
                 mid_frames: match video.as_deref() {
                     None => Vec::new(),
                     Some(dir) => read_frame_dir(dir, video_stride.max(1), frames)?,
@@ -9366,6 +9344,7 @@ async fn cmd_serve(
     skill: Option<&str>,
     start: &serve_settings::Start,
     allow_settings: bool,
+    media: &serve_settings::MediaArgs,
 ) -> anyhow::Result<Option<cortiq_server::settings::Plan>> {
     println!();
     println!("  Cortiq {}", env!("CARGO_PKG_VERSION"));
@@ -9392,14 +9371,13 @@ async fn cmd_serve(
             .ok_or_else(|| anyhow::anyhow!("bind address {host}:{port}: no address"))?;
         return cortiq_server::embeddings::serve(model, model_path, addr).await.map(|()| None);
     }
-    // A GigaAM file is a speech recognizer: the transcription server
-    // (POST /v1/audio/transcriptions) takes it.
-    if cortiq_engine::gigaam::is_gigaam(&model) {
-        let addr = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
-            .map_err(|e| anyhow::anyhow!("bind address {host}:{port}: {e}"))?
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("bind address {host}:{port}: no address"))?;
-        return cortiq_server::transcriptions::serve(model, model_path, addr).await.map(|()| None);
+    // A generator (pictures, speech, …) or a speech recognizer: the page
+    // without a chat model. Its jobs load the file, this process does not.
+    if cortiq_server::media::makers::only_makes(&model) {
+        if !llm_given.is_empty() {
+            println!("    note: {} mean nothing to this model", llm_given.join(", "));
+        }
+        return serve_generator(model, model_path, host, port, start, allow_settings, media).await;
     }
     let lookup_mode =
         cortiq_engine::lookup::LookupMode::resolve(lookup_mode).map_err(anyhow::Error::msg)?;
@@ -9671,6 +9649,11 @@ async fn cmd_serve(
     // An auto-tune takes a start that failed as a result, not as trouble to report.
     let tuning = start.plan.tuning.is_some();
     control.trouble = start.trouble.clone().filter(|_| !tuning);
+    let studio = Arc::new(serve_settings::studio(&start.plan, media, allow_settings)?);
+    let makers = studio.makers();
+    if !makers.is_empty() {
+        println!("    In the chat: {}", makers.iter().map(|m| m.file.as_str()).collect::<Vec<_>>().join(", "));
+    }
     let state = Arc::new(AppState {
         runtime,
         tokenizer,
@@ -9684,6 +9667,7 @@ async fn cmd_serve(
         info: info.clone(),
         monitor: Default::default(),
         settings: cortiq_server::settings::Settings::new(start.answers.clone(), Some(control)),
+        studio: studio.clone(),
     });
     let model_id = state.model_id();
 
@@ -9692,12 +9676,7 @@ async fn cmd_serve(
 
     // Start server. The addresses are printed once the port is open: none
     // of them is dead.
-    let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-    use anyhow::Context as _;
-    let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| {
-        format!("cannot listen on {addr} (is another server running there? --port N picks another port)")
-    })?;
-    let bound = listener.local_addr()?;
+    let (listener, bound) = open_port(host, port).await?;
     println!("{}", cortiq_server::banner::language_model(bound, &info, &model_id).render());
     println!("  Press Ctrl+C to stop.");
     println!();
@@ -9705,7 +9684,26 @@ async fn cmd_serve(
     start.ready();
     cortiq_server::tuning::resume(&state, start.trouble.as_deref().filter(|_| tuning));
     drop(state);
+    serve_until(listener, app, again, &studio).await
+}
 
+async fn open_port(host: &str, port: u16) -> anyhow::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+    use anyhow::Context as _;
+    let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| {
+        format!("cannot listen on {addr} (is another server running there? --port N picks another port)")
+    })?;
+    let bound = listener.local_addr()?;
+    Ok((listener, bound))
+}
+
+/// Answer until the page asks for another start: the plan of it.
+async fn serve_until(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    again: tokio::sync::oneshot::Receiver<cortiq_server::settings::Plan>,
+    studio: &Arc<cortiq_server::media::Studio>,
+) -> anyhow::Result<Option<cortiq_server::settings::Plan>> {
     // A start with other settings waits for the answer being written, not for long.
     let next = Arc::new(std::sync::Mutex::new(None));
     let asked = Arc::new(tokio::sync::Notify::new());
@@ -9725,8 +9723,53 @@ async fn cmd_serve(
         r = async move { serving.await } => r?,
         () = async { asked.notified().await; tokio::time::sleep(std::time::Duration::from_secs(2)).await } => {}
     }
+    // What a job holds of the card is for the next start.
+    let studio = studio.clone();
+    let _ = tokio::task::spawn_blocking(move || studio.close()).await;
     let next = next.lock().unwrap().take();
     Ok(next)
+}
+
+/// The page of a file that makes things or writes down speech, with no chat
+/// model.
+async fn serve_generator(
+    model: Arc<CmfModel>,
+    model_path: &str,
+    host: &str,
+    port: u16,
+    start: &serve_settings::Start,
+    allow_settings: bool,
+    media: &serve_settings::MediaArgs,
+) -> anyhow::Result<Option<cortiq_server::settings::Plan>> {
+    use cortiq_server::media::alone;
+    println!("    Architecture: {}", model.arch().arch_name);
+    let (listener, bound) = open_port(host, port).await?;
+    // GigaAM answers /v1/audio/transcriptions as well, from this process.
+    let speech = if cortiq_engine::gigaam::is_gigaam(&model) {
+        Some(cortiq_server::transcriptions::load(model.clone(), model_path, bound.ip().is_loopback()).await?)
+    } else {
+        None
+    };
+    let studio = Arc::new(serve_settings::studio(&start.plan, media, allow_settings)?);
+    let choices = serve_settings::generator_choices(&start.plan.engine);
+    let (mut control, again) =
+        cortiq_server::settings::Control::new(start.plan.clone(), choices, Box::new(serve_settings::Keeper));
+    control.open = allow_settings;
+    control.load_ms = start.took_ms();
+    control.trouble = start.trouble.clone();
+    let state = Arc::new(alone::Alone {
+        model_id: cortiq_server::model_id_of(model_path),
+        model,
+        studio: studio.clone(),
+        settings: cortiq_server::settings::Settings::new(Default::default(), Some(control)),
+        began: std::time::Instant::now(),
+    });
+    println!("{}", cortiq_server::banner::generator(bound, &state.model_id, speech.is_some()).render());
+    println!("  Press Ctrl+C to stop.");
+    println!();
+    let app = alone::build_router(state, speech);
+    start.ready();
+    serve_until(listener, app, again, &studio).await
 }
 
 /// Claim 14 end-to-end: route → top-2 → softmax(−E/T), T=0.4
@@ -13969,14 +14012,19 @@ fn cmd_imagine(
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // P6 PPM: header + interleaved u8 RGB.
-    let mut buf = format!("P6\n{width} {height}\n255\n").into_bytes();
     let plane = height * width;
+    let mut rgb = Vec::with_capacity(3 * plane);
     for p in 0..plane {
         for ch in 0..3 {
-            buf.push((img[ch * plane + p] * 255.0 + 0.5) as u8);
+            rgb.push((img[ch * plane + p] * 255.0 + 0.5) as u8);
         }
     }
+    let buf = if out.to_lowercase().ends_with(".png") {
+        cortiq_engine::media::png_bytes(width, height, &rgb).map_err(anyhow::Error::msg)?
+    } else {
+        // P6 PPM: header + interleaved u8 RGB.
+        [format!("P6\n{width} {height}\n255\n").into_bytes(), rgb].concat()
+    };
     std::fs::write(out, &buf)?;
     println!(
         "{out}: {width}x{height}, {steps} steps in {:.1}s",

@@ -254,25 +254,39 @@ fn host_of(authority: &str) -> &str {
 }
 
 /// Why the caller may not change the server: a word the page has a text for.
-pub(crate) fn refusal(st: &AppState, headers: &HeaderMap, peer: &Peer) -> Option<&'static str> {
-    let Some(control) = &st.settings.control else { return Some("fixed") };
-    let text = |h: header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok());
-    let host = text(header::HOST).unwrap_or("");
-    // A page of another site must not reach the server through the visitor's
-    // browser; CORS is open here for the sake of the chat endpoints.
-    if let Some(origin) = text(header::ORIGIN)
-        && origin.split_once("://").map(|(_, a)| a) != Some(host)
-    {
+pub(crate) fn refusal(settings: &Settings, headers: &HeaderMap, peer: &Peer) -> Option<&'static str> {
+    let Some(control) = &settings.control else { return Some("fixed") };
+    stranger(control.open, headers, peer)
+}
+
+/// The same for a server that can be changed; `open`: from anywhere.
+pub(crate) fn stranger(open: bool, headers: &HeaderMap, peer: &Peer) -> Option<&'static str> {
+    if foreign(headers) {
         return Some("site");
     }
-    if control.open {
+    if open {
         return None;
     }
-    let near = peer.as_ref().is_some_and(|p| p.0.0.ip().to_canonical().is_loopback());
     // The name too: a foreign name that resolves to this computer is a trick.
-    let name = host_of(host);
+    let name = host_of(text(headers, header::HOST).unwrap_or(""));
     let own = name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    (!(near && own)).then_some("remote")
+    (!(near(peer) && own)).then_some("remote")
+}
+
+fn text(headers: &HeaderMap, h: header::HeaderName) -> Option<&str> {
+    headers.get(h).and_then(|v| v.to_str().ok())
+}
+
+/// A page of another site must not reach the server through the visitor's
+/// browser; CORS is open here for the sake of the chat endpoints.
+pub(crate) fn foreign(headers: &HeaderMap) -> bool {
+    let host = text(headers, header::HOST).unwrap_or("");
+    text(headers, header::ORIGIN).is_some_and(|o| o.split_once("://").map(|(_, a)| a) != Some(host))
+}
+
+/// The caller is on this computer.
+pub(crate) fn near(peer: &Peer) -> bool {
+    peer.as_ref().is_some_and(|p| p.0.0.ip().to_canonical().is_loopback())
 }
 
 pub(crate) fn refuse(status: StatusCode, message: &str) -> Response {
@@ -289,7 +303,7 @@ pub(crate) fn forbidden(why: &str) -> Response {
 }
 
 async fn read(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer) -> Json<serde_json::Value> {
-    Json(describe(&st, refusal(&st, &headers, &peer)).await)
+    Json(describe(&st, refusal(&st.settings, &headers, &peer)).await)
 }
 
 /// Compact architecture-aware memory model so `/settings` can estimate VRAM
@@ -509,7 +523,7 @@ async fn describe(st: &AppState, refused: Option<&str>) -> serde_json::Value {
 /// `POST /v1/cortiq/settings`: the whole of [`Answers`], in force for the
 /// next request.
 async fn change(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer, Json(new): Json<Answers>) -> Response {
-    if let Some(why) = refusal(&st, &headers, &peer) {
+    if let Some(why) = refusal(&st.settings, &headers, &peer) {
         return forbidden(why);
     }
     if let Some(fault) = new.fault() {
@@ -570,7 +584,7 @@ pub(crate) fn check(e: &Engine, choices: &Choices, context: usize) -> Result<(),
 
 /// `POST /v1/cortiq/restart`: load the model anew with these settings.
 async fn restart(State(st): State<Arc<AppState>>, headers: HeaderMap, peer: Peer, Json(new): Json<Restart>) -> Response {
-    if let Some(why) = refusal(&st, &headers, &peer) {
+    if let Some(why) = refusal(&st.settings, &headers, &peer) {
         return forbidden(why);
     }
     let Some(c) = &st.settings.control else { return forbidden("fixed") };
@@ -622,6 +636,9 @@ pub struct ModelFile {
     pub id: String,
     pub bytes: u64,
     pub current: bool,
+    /// What a generator makes; a language model has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub makes: Vec<crate::media::makers::Kind>,
 }
 
 /// Whether the chat server can run the file: a language model with a
@@ -637,7 +654,7 @@ fn speaks(path: &Path) -> bool {
         && m.vocab.is_some()
 }
 
-/// The language models of the running one's folder, by name.
+/// The language models and the generators of the running one's folder, by name.
 pub fn models_beside(path: &Path) -> Vec<ModelFile> {
     // A header is read once: opening a large file's takes a while.
     static SEEN: Mutex<Option<HashMap<(PathBuf, u64), bool>>> = Mutex::new(None);
@@ -672,8 +689,9 @@ pub fn models_beside(path: &Path) -> Vec<ModelFile> {
             SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(key, ok);
             ok
         });
-        if ok {
-            out.push(ModelFile { file: file.clone(), id, bytes: len + shards.iter().map(|s| s.1).sum::<u64>(), current: *file == mine });
+        let makes: Vec<_> = crate::media::recipes_of(&dir.join(file)).iter().map(|r| r.kind).collect();
+        if ok || !makes.is_empty() {
+            out.push(ModelFile { file: file.clone(), id, bytes: len + shards.iter().map(|s| s.1).sum::<u64>(), current: *file == mine, makes });
         }
     }
     out.sort_by_key(|m| m.file.to_lowercase());

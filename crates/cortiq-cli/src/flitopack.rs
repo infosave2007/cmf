@@ -451,8 +451,11 @@ pub(crate) fn sculpt(a: SculptArgs) -> anyhow::Result<()> {
         let img = flito::prepare_rgba(&px, w, h, f.cfg.cond_px).map_err(anyhow::Error::msg)?;
         let prepare = tp.elapsed().as_secs_f64();
         let noise = flito::gauss_noise(nl, a.seed.wrapping_add(i as u64));
+        let parts = a.input.len() * 2;
+        crate::serve_settings::tell_the_page("generating", 2 * i + 1, parts);
         let mut r = f.sculpt(&img, &noise, false).map_err(anyhow::Error::msg)?;
         r.timings.prepare = prepare;
+        crate::serve_settings::tell_the_page("saving", 2 * i + 2, parts);
         let ts = std::time::Instant::now();
         let file = std::fs::File::create(&out_path).with_context(|| out_path.display().to_string())?;
         let mut wr = std::io::BufWriter::new(file);

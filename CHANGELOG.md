@@ -28,6 +28,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The context window saved on the settings page had no effect where the service sets `CMF_NC_CTX` or `CMF_DSV41_CTX`: the page now
   shows the window these give, and a restart from the page puts its own in their place.
 
+## [0.9.66] — 2026-12-23
+
+### Added
+- **Download and install** beside each model in the chat of `cortiq serve` (*+* over the message): the server downloads the
+  file itself and connects it without a restart, instead of showing a command for the terminal. Progress, speed and time left;
+  stop and continue; it goes on after a lost connection, a closed page and a restart of the server; the room on the disk is
+  checked before and the SHA-256 after. From this computer, or from others with `--allow-settings`. `HF_ENDPOINT` and
+  `HTTPS_PROXY` are respected.
+- **Delete** beside an installed model removes its file from the disk, after a question that names the file and its size.
+- `GET /v1/cortiq/media/shelf`, `POST /v1/cortiq/media/shelf/{file}/install`, `.../stop`, `.../discard`, `.../remove`.
+
+## [0.9.65] — 2026-12-23
+
+### Added
+- Pictures, 3D objects, speech, music, video, upscaling and transcripts in the chat of `cortiq serve`: a generator file
+  beside the chat model (or named with `--media`) adds its mode over the message, with the options that file has. The page
+  cuts an object out of its background for a 3D model and turns the result, plays clips, compares an upscaled picture with
+  the one before, reads answers aloud and takes dictation from the microphone. A chat model that calls tools makes these
+  things itself when it is asked (off at first under 2 billion parameters). Each job is a process of its own, one at a time,
+  so a generator holds memory only while it works. The results stay for 7 days, with `--media-dir` for good.
+- `cortiq serve` opens a generator alone on the same page: its mode and the few settings it has, without the model test,
+  the auto-tune, the API monitor and the page for connecting an app.
+- `GET /v1/cortiq/media`, `POST /v1/cortiq/media/jobs`, `GET /v1/cortiq/media/jobs/{id}`,
+  `POST /v1/cortiq/media/jobs/{id}/cancel`, `GET /v1/cortiq/media/files/{id}/{name}`.
+- `cortiq transcribe --out FILE` writes the transcript of a recording as `.txt`, `.srt` or `.vtt`, and the command takes LFM3-Audio.
+- `cortiq ltx-video --out clip.avi` writes the picture and the sound into one file; `--image` takes PNG, JPEG and WebP of any
+  shape, binary PPM only before.
+
+### Fixed
+- Reading speed of a model with a router: what the router's probe read of a prompt was counted as cached, so the model test and
+  the monitor showed Embryo-340M reading at a few tokens a second (now 1,441 tok/s on a MacBook Air M4, 1,297 tokens).
+- VoXtream3 without espeak-ng says so in one line with the command that installs it, in the chat too.
+
 ## [0.9.64] — 2026-12-23
 
 ### Changed

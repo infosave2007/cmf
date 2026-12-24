@@ -93,8 +93,9 @@ const serverSettings = (() => {
       wait = null;
       told = j.trouble ? { ok: false, text: t("tune.failed", { e: j.trouble }) } : { ok: true, text: t("tune.done", { s: secs(took) }) };
       take(j);
-      autoTune.load();
       await poll();
+      if (!studio.alone()) autoTune.load();
+      studio.load();
       loadMasks();
       render();
     };
@@ -162,7 +163,8 @@ const serverSettings = (() => {
   }
 
   function drawEngine() {
-    const now = data.now, c = data.choices, was = data.engine || {};
+    // A generator alone has no context and no answers at once: only where it runs.
+    const alone = Boolean(data.alone), now = data.now || {}, c = data.choices, was = data.engine || {};
     const set = (id, v) => { engine = { ...engine, [id]: v === "" ? undefined : v }; render(); };
     // `now` in brackets is what the engine chose for itself in this start.
     const auto = (id, text) => [["", was[id] === undefined && text ? t("tune.autoNow", { v: text }) : t("tune.auto")]];
@@ -173,7 +175,8 @@ const serverSettings = (() => {
     };
     const named = (list, names) => list.map((v) => [v, (names[v] || "").startsWith("tune.") ? t(names[v]) : names[v] || v]);
     const contexts = [...new Set([...CONTEXTS.filter((n) => n < now.model_context), now.model_context])].map((n) => [String(n), t("tune.tokens", { n: num(n) })]);
-    const threads = [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128].filter((n) => n < c.threads).concat(c.threads))].map((n) => [String(n), num(n)]);
+    const cores = c.threads || navigator.hardwareConcurrency || 1;
+    const threads = [...new Set([1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128].filter((n) => n < cores).concat(cores))].map((n) => [String(n), num(n)]);
     const gpus = { ...DEVICES, wgpu: /Mac/.test(navigator.userAgent) && info.device.api === "Metal" ? "Metal (wgpu)" : "Vulkan" };
     const cardChoices = c.cards || [];
     const selected = (engine.cards || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 0);
@@ -223,8 +226,8 @@ const serverSettings = (() => {
     const depthChoices = c.draft_depth || [];
     const visionChoices = c.vision || [];
     return [el("div", { class: "fields" },
-      one("context", t("tune.context"), t("tune.contextHelp", { n: num(now.model_context) }), contexts, num(now.context), Number),
-      one("slots", t("tune.slots"), t("tune.slotsHelp"), [1, 2, 3, 4, 6, 8].map((n) => [String(n), num(n)]), num(now.slots), Number),
+      alone ? null : one("context", t("tune.context"), t("tune.contextHelp", { n: num(now.model_context) }), contexts, num(now.context), Number),
+      alone ? null : one("slots", t("tune.slots"), t("tune.slotsHelp"), [1, 2, 3, 4, 6, 8].map((n) => [String(n), num(n)]), num(now.slots), Number),
       one("device", t("tile.device"), t("tune.deviceHelp"), named(c.device, gpus), info.device.kind === "gpu" ? info.device.api : t("device.cpu")),
       cardsField,
       c.memory || engine.memory_mb ? one("memory_mb", t("tune.memory"), t("tune.memoryHelp"), gb, autoMemHint, Number) : null,
@@ -235,8 +238,8 @@ const serverSettings = (() => {
         info.capabilities.vision ? t("tune.on") : t("tune.off")) : null,
       c.attention.length ? one("attention", t("tune.attention"), t("tune.attentionHelp"), named(c.attention, ATTENTION), "") : null,
       c.skill.length ? one("skill", t("tune.skill"), t("tune.skillHelp"), c.skill.map((s) => [s, s]), "") : null,
-      one("threads", t("tune.threads"), t("tune.threadsHelp"), threads, num(now.threads), Number)),
-      drawVramEstimate(selectedCards)].filter(Boolean);
+      one("threads", t("tune.threads"), t("tune.threadsHelp"), threads, now.threads ? num(now.threads) : "", Number)),
+      alone ? null : drawVramEstimate(selectedCards)].filter(Boolean);
   }
 
   function drawVramEstimate(selectedCards) {
@@ -279,7 +282,7 @@ const serverSettings = (() => {
   function drawModels() {
     return data.models.map((m) => el("button", { type: "button", class: "mask", "aria-pressed": String(m.file === model), disabled: locked(),
       onclick: () => { model = m.file; render(); } },
-      el("b", {}, m.id), el("small", {}, `${num(m.bytes / 1e9, m.bytes < 1e10 ? 1 : 0)} ${t("unit.gb")}${m.current ? ` · ${t("tune.running")}` : ""}`)));
+      el("b", {}, m.id), el("small", {}, `${m.makes && m.makes.length ? `${studio.names(m.makes)} · ` : ""}${num(m.bytes / 1e9, m.bytes < 1e10 ? 1 : 0)} ${t("unit.gb")}${m.current ? ` · ${t("tune.running")}` : ""}`)));
   }
 
   function render() {
@@ -295,7 +298,9 @@ const serverSettings = (() => {
     $("tune-note").textContent = bar ? bar.text : "";
     $("tune-note").className = `banner ${bar && bar.ok ? "good" : "bad"}`;
 
-    draw("tune-answers", [lang, data.start, data.answers, data.refused, held], drawAnswers);
+    $("tune-answers-card").hidden = Boolean(data.alone);
+    $("tune-sub").textContent = t(data.alone ? "tune.subAlone" : "tune.sub");
+    if (!data.alone) draw("tune-answers", [lang, data.start, data.answers, data.refused, held], drawAnswers);
     const managed = !!data.engine;
     $("tune-engine-card").hidden = !managed;
     $("tune-command-card").hidden = !data.command;
@@ -306,11 +311,15 @@ const serverSettings = (() => {
     const n = changed().length, other = otherModel();
     $("tune-apply").disabled = $("tune-undo").disabled = !n || locked();
     $("tune-changes").textContent = n ? t("tune.changes", { n: num(n) }) : t("tune.noChanges");
-    $("tune-reset").hidden = locked() || !(Object.keys(data.engine).length || Object.keys(data.answers).length);
+    $("tune-reset").hidden = locked() || Boolean(data.alone) || !(Object.keys(data.engine).length || Object.keys(data.answers).length);
+    // A generator beside a chat model works in the chat as it is.
+    const beside = other && !data.alone && (other.makes || []).length > 0;
+    $("tune-beside").hidden = !beside;
+    if (beside) $("tune-beside").textContent = t("tune.beside");
     $("tune-load").hidden = !other;
     $("tune-load").disabled = locked();
     if (other) $("tune-load").textContent = t("tune.load", { m: other.id });
-    $("tune-cut").hidden = !(log && log.running > 0 && (n || other));
+    $("tune-cut").hidden = !(((log && log.running > 0) || studio.running()) && (n || other));
     if (data.command) $("tune-command").textContent = data.command;
   }
 

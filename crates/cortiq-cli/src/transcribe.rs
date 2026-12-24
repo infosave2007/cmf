@@ -1,4 +1,75 @@
 use anyhow::{Context, Result};
+use cortiq_engine::gigaam::{Segment, Transcript};
+use cortiq_engine::nemotron_asr::words::WordTime;
+use std::path::{Path, PathBuf};
+
+/// The files of a transcript.
+#[derive(clap::Args)]
+pub struct Files {
+    /// Write the transcript to a file instead of printing it: .txt is the
+    /// text, .srt and .vtt are subtitles (GigaAM, and Nemotron with its word
+    /// timestamps). May be given several times
+    #[arg(long = "out", value_name = "FILE")]
+    out: Vec<PathBuf>,
+}
+
+impl Files {
+    pub fn is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
+    fn timed(&self) -> bool {
+        self.out.iter().any(|p| kind(p) != "txt")
+    }
+
+    /// Before the model runs: names nothing can be written to are of no use.
+    pub fn check(&self, recordings: usize, times: bool) -> Result<()> {
+        anyhow::ensure!(self.is_empty() || recordings == 1, "--out takes the transcript of one recording");
+        for p in &self.out {
+            anyhow::ensure!(matches!(kind(p).as_str(), "txt" | "srt" | "vtt"), "{}: use .txt, .srt or .vtt", p.display());
+        }
+        anyhow::ensure!(times || !self.timed(), "this model gives no times: write .txt");
+        Ok(())
+    }
+
+    pub fn write(&self, t: &Transcript) -> Result<()> {
+        for p in &self.out {
+            let text = match kind(p).as_str() {
+                "txt" => format!("{}\n", t.text.trim()),
+                k => cortiq_server::transcriptions::subtitles(t, k == "vtt"),
+            };
+            std::fs::write(p, text).with_context(|| p.display().to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn kind(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Words in cues to read: up to two lines, cut at a pause, at the end of a
+/// sentence and where another person speaks.
+fn cues(words: &[WordTime]) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::new();
+    let mut speaker = None;
+    for w in words {
+        let next = out.last().is_none_or(|c| {
+            let ended = c.text.ends_with(['.', '!', '?', '。', '！', '？']) && c.text.chars().count() > 30;
+            ended || w.start - c.end > 0.8 || w.speaker != speaker || c.text.chars().count() + w.word.chars().count() > 80
+        });
+        speaker = w.speaker;
+        match out.last_mut() {
+            Some(c) if !next => {
+                c.text.push(' ');
+                c.text.push_str(&w.word);
+                c.end = w.end;
+            }
+            _ => out.push(Segment { start: w.start, end: w.end, text: w.word.clone(), words: Vec::new() }),
+        }
+    }
+    out
+}
 
 pub fn run(
     model: &std::sync::Arc<cortiq_core::CmfModel>,
@@ -18,6 +89,34 @@ pub fn run(
     .with_context(|| format!("transcribing {audio}"))
 }
 
+/// The languages LFM3-Audio is asked for by name.
+const LANGUAGES: [(&str, &str); 24] = [
+    ("en", "English"), ("ru", "Russian"), ("zh", "Chinese"), ("es", "Spanish"), ("fr", "French"), ("de", "German"), ("it", "Italian"),
+    ("pt", "Portuguese"), ("ja", "Japanese"), ("ko", "Korean"), ("ar", "Arabic"), ("hi", "Hindi"), ("tr", "Turkish"), ("uk", "Ukrainian"),
+    ("pl", "Polish"), ("nl", "Dutch"), ("cs", "Czech"), ("sv", "Swedish"), ("fi", "Finnish"), ("el", "Greek"), ("ro", "Romanian"),
+    ("hu", "Hungarian"), ("vi", "Vietnamese"), ("id", "Indonesian"),
+];
+
+/// LFM3-Audio and LFM3-Omni: a chat model told to write down what it hears.
+pub fn run_lfm3(model: &std::sync::Arc<cortiq_core::CmfModel>, audio: &str, language: &str, max_new_tokens: usize) -> Result<String> {
+    use cortiq_engine::{Pipeline, SamplerConfig, lfm3_audio};
+    let name = LANGUAGES.iter().find(|(code, _)| *code == language).map_or(language, |(_, name)| name);
+    let mut pipe = Pipeline::from_model(model, SamplerConfig { temperature: 0.0, ..SamplerConfig::default() })?;
+    pipe.sampler_config.suppress_tokens.extend(lfm3_audio::text_only_suppress(&pipe.tokenizer));
+    let messages = [
+        serde_json::json!({"role": "system", "content": format!("Perform ASR in {name}.")}),
+        serde_json::json!({"role": "user", "content": [{"type": "audio", "audio": audio}]}),
+    ];
+    let ready = lfm3_audio::prepare(model, &pipe, &messages, None, None).map_err(anyhow::Error::msg).with_context(|| format!("reading {audio}"))?;
+    let room = pipe.kv_cache.max_seq_len.saturating_sub(ready.token_ids.len());
+    anyhow::ensure!(room > 0, "{audio}: the recording does not fit the model's context (CMF_MAX_SEQ raises it)");
+    let out = match &ready.rows {
+        Some(rows) => pipe.generate_from_embeds(&ready.token_ids, rows, max_new_tokens.min(room), None, None),
+        None => pipe.generate_from_ids(&ready.token_ids, max_new_tokens.min(room), None, None),
+    };
+    Ok(out.map_err(anyhow::Error::msg)?.text.trim().to_string())
+}
+
 /// Nemotron 3.5 Transcribe: stream the transcript of every file to stdout
 /// (one load for all of them; with several files each line is prefixed by
 /// the file name).
@@ -28,6 +127,7 @@ pub fn run_nemotron(
     max_new_tokens: usize,
     stats: bool,
     timestamps: bool,
+    files: &Files,
 ) -> Result<()> {
     use std::io::Write;
     let t0 = std::time::Instant::now();
@@ -42,6 +142,7 @@ pub fn run_nemotron(
         !timestamps || tr.words.is_some(),
         "this file has no word timestamp head (repack it with cortiq 0.8.45 or later)"
     );
+    files.check(audio.len(), tr.words.is_some())?;
     for path in audio {
         let samples = cortiq_engine::nemotron_asr::read_audio(std::path::Path::new(path))
             .map_err(anyhow::Error::msg)
@@ -61,6 +162,15 @@ pub fn run_nemotron(
             tr.dump_parity(&samples, prompt, &ids, std::path::Path::new(&dir), pool.as_deref())
                 .map_err(anyhow::Error::msg)?;
             eprintln!("parity dump written to {dir}");
+            continue;
+        }
+        if !files.is_empty() {
+            let out = tr
+                .transcribe(&samples, prompt, max_new_tokens, files.timed(), pool.as_deref(), |_| {})
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("transcribing {path}"))?;
+            let words = out.words.transpose().map_err(|e| anyhow::anyhow!("word timestamps: {e}"))?;
+            files.write(&Transcript { text: out.text, segments: cues(&words.unwrap_or_default()) })?;
             continue;
         }
         let mut stdout = std::io::stdout();
@@ -125,8 +235,10 @@ pub fn run_gigaam(
     timestamps: bool,
     json: bool,
     vad: bool,
+    files: &Files,
 ) -> Result<()> {
     use cortiq_engine::gigaam::{self, Heads};
+    files.check(audio.len(), true)?;
     let heads = match head {
         "e2e" | "text" => Heads::E2e,
         "raw" => Heads::Raw,
@@ -156,7 +268,9 @@ pub fn run_gigaam(
             continue;
         }
         let out = tr.transcribe(&samples, &opts, pool.as_deref()).map_err(anyhow::Error::msg).with_context(|| format!("transcribing {path}"))?;
-        if json {
+        if !files.is_empty() {
+            files.write(out.e2e.as_ref().or(out.raw.as_ref()).unwrap_or(&Transcript::default()))?;
+        } else if json {
             let part = |t: &Option<gigaam::Transcript>| {
                 t.as_ref().map(|t| {
                     serde_json::json!({
@@ -229,4 +343,44 @@ fn write_npy(path: &std::path::Path, data: &[f32], width: usize) -> Result<()> {
         f.write_all(&v.to_le_bytes())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_are_cut_into_cues_where_a_reader_stops() {
+        let w = |word: &str, start: f64, speaker| WordTime { word: word.into(), start, end: start + 0.3, speaker: Some(speaker) };
+        let words = [
+            w("The", 0.0, 0),
+            w("first", 0.4, 0),
+            w("sentence", 0.8, 0),
+            w("is", 1.2, 0),
+            w("long", 1.6, 0),
+            w("enough.", 2.0, 0),
+            w("Next", 2.4, 0),
+            w("after", 4.0, 0),
+            w("Another", 4.4, 1),
+        ];
+        let got: Vec<_> = cues(&words).into_iter().map(|c| (c.start, c.text)).collect();
+        let want = [(0.0, "The first sentence is long enough."), (2.4, "Next"), (4.0, "after"), (4.4, "Another")];
+        assert_eq!(got, want.map(|(t, s)| (t, s.to_string())));
+        assert!(cues(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_transcript_goes_to_files_the_model_can_fill() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = |names: &[&str]| Files { out: names.iter().map(|n| dir.path().join(n)).collect() };
+        assert!(files(&["a.srt"]).check(1, false).is_err());
+        assert!(files(&["a.txt"]).check(2, true).is_err());
+        assert!(files(&["a.doc"]).check(1, true).is_err());
+        let f = files(&["a.txt", "a.srt"]);
+        f.check(1, true).unwrap();
+        f.write(&Transcript { text: " Hi there. ".into(), segments: vec![Segment { start: 0.5, end: 1.0, text: "Hi there.".into(), words: Vec::new() }] }).unwrap();
+        let read = |n: &str| std::fs::read_to_string(dir.path().join(n)).unwrap();
+        assert_eq!(read("a.txt"), "Hi there.\n");
+        assert!(read("a.srt").contains("00:00:00,500 --> 00:00:01,000"));
+    }
 }

@@ -756,7 +756,9 @@ pub(crate) async fn run_generation(
     } else {
         (None, None)
     };
+    let routing = std::time::Instant::now();
     let (decision, lane, probe_prefix) = route_request(&state, route_text, route_system, pre_decision).await?;
+    let routing = routing.elapsed();
     let ood_decision = decision.clone();
 
     // Check a pipeline slot out for this generation: up to
@@ -800,7 +802,9 @@ pub(crate) async fn run_generation(
         if let Some(tools) = &tools {
             p.set_call_guard(tools);
         }
-        let read_from = std::time::Instant::now();
+        let mut read_from = std::time::Instant::now();
+        // Positions whose first layers the router's probe read for this very request.
+        let mut probed = 0;
         // A path that does not count its prompt rows reads them all.
         p.last_prefill_tokens = usize::MAX;
         let out = match remote {
@@ -865,6 +869,10 @@ pub(crate) async fn run_generation(
                         if let Some(pp) = probe_prefix.as_ref().filter(|_| mask.is_none()) {
                             let t0 = std::time::Instant::now();
                             let took = p.adopt_probe_prefix(pp, &prompt_ids);
+                            if took {
+                                probed = pp.len();
+                                read_from = read_from.checked_sub(routing).unwrap_or(read_from);
+                            }
                             if route_profile() {
                                 eprintln!(
                                     "route-profile: probe prefix {} of {} positions {} ({:.1} ms)",
@@ -882,7 +890,8 @@ pub(crate) async fn run_generation(
         };
         let end = std::time::Instant::now();
         out.map(|r| {
-            let read = p.last_prefill_tokens.min(r.prompt_tokens);
+            // They were read now, not found in the cache.
+            let read = p.last_prefill_tokens.saturating_add(probed).min(r.prompt_tokens);
             let first = first.get().copied().unwrap_or(end);
             let ms = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_secs_f64() * 1000.0;
             let t = streaming::Timings::new(r.prompt_tokens - read, read, ms(read_from, first), r.tokens_generated, ms(first, end));

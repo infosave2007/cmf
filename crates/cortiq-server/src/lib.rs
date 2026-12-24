@@ -9,6 +9,7 @@ pub mod banner;
 pub mod dashboard;
 pub mod decisions;
 pub mod embeddings;
+pub mod media;
 pub mod monitor;
 pub mod ood;
 pub mod openai;
@@ -251,6 +252,8 @@ pub struct AppState {
     pub monitor: monitor::Monitor,
     /// What the Settings page shows and changes.
     pub settings: settings::Settings,
+    /// The generators the chat can use: pictures, 3-D, sound, video.
+    pub studio: Arc<media::Studio>,
 }
 
 impl AppState {
@@ -281,9 +284,12 @@ fn capabilities(st: &AppState) -> serde_json::Value {
     let tekken_effort = tekken_chat && st.tokenizer.token_to_id("[MODEL_SETTINGS]").is_some();
     let tools = dsv41 || tekken_tools || template("tool");
     serde_json::json!({
+        "chat": true,
         "tools": tools,
         "responses": true,
         "vision": dsv41 || qwen4_vis || nc_vis || mg_vis || glm_vis || other_vis,
+        // A recording goes to the model itself (`input_audio`).
+        "hearing": cortiq_engine::lfm3_audio::has_audio(st.runtime.model()),
         "reasoning_effort": dsv41 || tekken_effort,
         // `enable_thinking: false` is an answer at once, not a reasoning
         // model with its first word taken away.
@@ -387,6 +393,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(dashboard::routes())
         .merge(settings::routes())
         .merge(tuning::routes())
+        .merge(media::routes(state.studio.clone()))
         .fallback(no_such_address)
         .layer(axum::middleware::from_fn_with_state(state.clone(), monitor::watch))
         .layer(CorsLayer::permissive())

@@ -33,6 +33,13 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 futures = "0.3"
 base64 = { workspace = true }
+# The shelf of the web chat: a file of the Hub is fetched by the server
+# itself. ureq (rustls) and sha2 are the ones cortiq-decision has.
+ureq = { version = "2", features = ["tls"] }
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # The decisions API tests drive the router in-process (`oneshot`) and give

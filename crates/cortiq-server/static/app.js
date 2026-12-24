@@ -1,6 +1,8 @@
 "use strict";
 // The page of `cortiq serve`: overview, chat, API monitor, connection; the
-// model test, the settings and the auto-tune are in test.js, settings.js and tuning.js. No framework and no other host: the server may be offline.
+// model test, the settings and the auto-tune are in test.js, settings.js and
+// tuning.js, what the chat makes beside text in studio.js, viewers.js and
+// cutout.js. No framework and no other host: the server may be offline.
 
 const $ = (id) => document.getElementById(id);
 const store = (area, key, value) => {
@@ -84,7 +86,11 @@ function viewOf(path) {
   return Object.keys(VIEWS).find((v) => VIEWS[v] === p) || "overview";
 }
 
+/** A generator alone has nothing to test, tune or connect: its page is the chat and the settings. */
+const viewsNow = () => (studio.alone() ? ["chat", "tune"] : Object.keys(VIEWS));
+
 function show(next, push) {
+  if (!viewsNow().includes(next)) next = "chat";
   view = next;
   if (push) history.pushState(null, "", VIEWS[next]);
   for (const v of Object.keys(VIEWS)) $(v).hidden = v !== next;
@@ -95,8 +101,8 @@ function show(next, push) {
   if (push) window.scrollTo(0, 0);
   drawn = {};
   render();
-  if (next === "tune") { serverSettings.load(); autoTune.load(); }
-  if (next === "chat") { toEnd(); $("input").focus({ preventScroll: true }); }
+  if (next === "tune") { serverSettings.load(); if (!studio.alone()) autoTune.load(); }
+  if (next === "chat") { drawChat(); toEnd(); if (!$("input").hidden) $("input").focus({ preventScroll: true }); studio.load(); }
   poll();
 }
 
@@ -126,13 +132,16 @@ async function poll() {
     online = false;
   }
   polling = false;
+  // Another model may have been loaded: a view it has no use for closes.
+  if (info && !viewsNow().includes(view)) { show("chat", false); return; }
   render();
   const busy = log && log.running > 0;
   if (!document.hidden) timer = setTimeout(poll, online ? (busy ? 700 : 2000) : 3000);
 }
 
 async function loadMasks() {
-  try { masks = (await getJson("/v1/cortiq/masks")).masks || []; } catch { masks = []; }
+  if (studio.alone()) masks = [];
+  else try { masks = (await getJson("/v1/cortiq/masks")).masks || []; } catch { masks = []; }
   render();
 }
 
@@ -214,13 +223,16 @@ const isOpen = (r) => r.phase === "waiting" || r.phase === "writing";
 
 function renderTop() {
   const s = $("state");
-  const running = log ? log.running : 0, restarting = serverSettings.waiting(), tuning = info && info.tuning;
+  const running = (log ? log.running : 0) + studio.running(), restarting = serverSettings.waiting(), tuning = info && info.tuning;
   s.className = "state " + (restarting || tuning ? "busy" : online === false ? "off" : running ? "busy" : online ? "ok" : "");
   $("state-text").textContent = restarting ? t("state.restarting") :
     tuning ? t("state.tuning", { a: num(tuning.at), b: num(tuning.of) }) :
     online === null ? t("state.connecting") : !online ? t("state.off") : running ? t("state.busy", { n: num(running) }) : t("state.ready");
-  $("nav-running").hidden = !running;
-  $("nav-running").textContent = running;
+  $("nav-running").hidden = !(log && log.running);
+  $("nav-running").textContent = log ? log.running : "";
+  const now = viewsNow();
+  for (const a of document.querySelectorAll("nav a")) a.hidden = !now.includes(a.dataset.view);
+  $("nav-chat").textContent = t(studio.alone() ? studio.title() : "nav.chat");
   // the running server's version on every page: it changes when Settings restarts another binary
   const ver = $("brand-version"), v = info && info.version;
   ver.hidden = !v;
@@ -228,7 +240,7 @@ function renderTop() {
     ver.textContent = `v${v}`;
     ver.title = `cortiq ${v}`;
   }
-  document.title = `${autoTune.mark()}${t(TITLES[view])} · Cortiq`;
+  document.title = `${studio.mark()}${autoTune.mark()}${view === "chat" ? $("nav-chat").textContent : t(TITLES[view])} · Cortiq`;
 }
 
 function renderOverview() {
@@ -304,6 +316,7 @@ function renderOverview() {
     [t("fact.quant"), m.weights.map((w) => `${w.format} ${num(w.share * 100)} %`).join(", ")],
     multiGpu ? [t("gpus.title"), [`${num(activeCount)} × ${d.name}`, linkLabel].filter(Boolean).join(" · ")] : null,
     [t("fact.tools"), info.capabilities.tools ? t("yes") : t("no")],
+    studio.kinds().length ? [t("fact.makes"), studio.names(studio.kinds())] : null,
     m.skills.length ? [t("fact.skills"), m.skills.join(", ")] : null,
     [t("fact.uptime"), span(info.performance.uptime_seconds)],
     [t("fact.version"), `cortiq ${info.version}`],
@@ -570,7 +583,7 @@ async function check() {
 
 // ── Chat ─────────────────────────────────────────────────
 
-let chat = [];         // {role, content, reasoning, stats, error, stopped}
+let chat = [];         // {role, content, reasoning, stats, error, stopped}; {make} asks a generator, {made} are its jobs, {calls} what the model asked for, {voice} the answer read aloud
 let abort = null;
 
 try { chat = JSON.parse(keepTab("chat") || "[]"); } catch { chat = []; }
@@ -667,6 +680,7 @@ function markdown(src) {
 
 const nearEnd = () => window.innerHeight + window.scrollY > document.documentElement.scrollHeight - 120;
 const toEnd = () => window.scrollTo(0, document.documentElement.scrollHeight);
+let atEnd = true;      // who reads the end of the conversation stays there while pictures arrive
 
 function botNode(m, writing) {
   const box = el("div", { class: "msg bot" });
@@ -682,7 +696,10 @@ function botNode(m, writing) {
   if (m.content) box.append(el("div", { class: "body" }, ...markdown(m.content)));
   else if (writing && !m.reasoning) box.append(el("p", { class: "wait" }, t("chat.reading")));
   if (m.error) box.append(el("p", { class: "err" }, t("chat.error", { e: m.error })));
-  if (!writing) {
+  if (m.made) box.append(...m.made.map(studio.card));
+  if (m.voice) box.append(studio.card(m.voice));
+  // A result has a line of its own; a call for tools goes on in the next message.
+  if (!writing && !(m.made && !m.content)) {
     const s = m.stats || {};
     const facts = [
       s.tokens ? t("chat.tokens", { n: num(s.tokens) }) : null,
@@ -692,6 +709,7 @@ function botNode(m, writing) {
     ].filter(Boolean).join(" · ");
     box.append(el("div", { class: "foot" }, el("span", { class: "muted" }, facts),
       m.content && copyButton(m.content, t("nav.chat")),
+      m.content && !m.voice && studio.speaker() && el("button", { class: "copy", type: "button", onclick: () => studio.aloud(m) }, t("make.listen")),
       m === chat[chat.length - 1] && el("button", { class: "copy", type: "button", onclick: again }, t("chat.again"))));
   }
   return box;
@@ -701,17 +719,16 @@ function drawChat() {
   if (!texts.en) return;
   const box = $("log");
   if (!chat.length) {
-    const ideas = ["idea.explain", "idea.code", "idea.plan"].map((k) =>
-      el("button", { class: "btn idea", type: "button", onclick: () => ask(t(k)) }, t(k)));
-    box.replaceChildren(el("div", { class: "start" }, el("h2", {}, t("chat.start")), el("p", { class: "muted" }, t("chat.startSub")), el("div", { class: "ideas" }, ...ideas)));
+    box.replaceChildren(el("div", { class: "start" }, ...studio.start()));
   } else {
-    box.replaceChildren(...chat.map((m) => (m.role === "user" ? userNode(m) : botNode(m, abort !== null && m === chat[chat.length - 1]))));
+    box.replaceChildren(...chat.filter((m) => m.role !== "tool").map((m) => (m.role === "user" ? userNode(m) : botNode(m, abort !== null && m === chat[chat.length - 1]))));
   }
   $("send").hidden = abort !== null;
   $("stop").hidden = abort === null;
   $("chat-new").disabled = $("chat-save").disabled = !chat.length;
   drawFiles();
   drawRoom();
+  studio.draw();
 }
 
 /** A message with files shows the pictures and the names of the rest; the model gets the files themselves. */
@@ -719,58 +736,73 @@ function userNode(m) {
   const seen = m.pictures || [];
   const named = (m.files || []).filter((f) => !seen.some((p) => p.name === f));
   return el("div", { class: "msg user" },
-    seen.length > 0 && el("div", { class: "pictures" }, ...seen.map((p) => el("img", { src: p.url, alt: p.name, title: p.name }))),
+    seen.length > 0 && el("div", { class: "pictures" }, ...seen.map((p) => el("img", { src: p.url, alt: p.name, title: p.name, onclick: () => studio.zoom(p.url), onerror: (e) => e.target.replaceWith(el("span", { class: "tag" }, p.name)) }))),
+    ...(m.sounds || []).map((x) => (x.url ? el("audio", { src: x.url, controls: true, preload: "metadata" }) : el("span", { class: "tag" }, x.name))),
     named.length > 0 && el("div", { class: "names" }, ...named.map((f) => el("span", { class: "tag" }, f))), m.shown ?? m.content);
 }
 
 // ── Files for the next message ───────────────────────────
 
-let files = [];        // {name, text}, a picture {name, url}
+let files = [];        // {name, text}, a picture {name, url, clear, cut, ref}, a recording {name, url, data, sound}
 let fileTrouble = "";
 
 const canSee = () => Boolean(info && info.capabilities && info.capabilities.vision);
 
-/** A picture as a data URL: upright, no side over 2048 points (a model scales a larger one down), on white where it is transparent. */
+/** A picture as a data URL: upright, no side over 2048 points (a model scales a larger one down), on white where it is transparent; `clear` keeps the transparency. */
 async function readPicture(f) {
   const bmp = await createImageBitmap(f);
   const k = Math.min(1, 2048 / Math.max(bmp.width, bmp.height));
   const c = el("canvas", { width: Math.max(1, Math.round(bmp.width * k)), height: Math.max(1, Math.round(bmp.height * k)) });
   const g = c.getContext("2d");
+  g.imageSmoothingQuality = "high";
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  const clear = f.type !== "image/jpeg" && cutout.clear(g, c.width, c.height) ? c.toDataURL("image/png") : null;
   g.fillStyle = "#fff";
   g.fillRect(0, 0, c.width, c.height);
-  g.imageSmoothingQuality = "high";
   g.drawImage(bmp, 0, 0, c.width, c.height);
   bmp.close();
   // A drawing or a screen stays exact while that is small; a photo is a JPEG.
   const exact = f.type === "image/jpeg" ? "" : c.toDataURL("image/png");
-  return exact && exact.length < 1.5e6 ? exact : c.toDataURL("image/jpeg", 0.92);
+  return { name: f.name, url: exact && exact.length < 1.5e6 ? exact : c.toDataURL("image/jpeg", 0.92), clear };
 }
 
 async function addFiles(list) {
   fileTrouble = "";
+  studio.complain("");
   for (const f of list) {
     // An SVG is text to every model.
     if (f.type.startsWith("image/") && f.type !== "image/svg+xml") {
-      if (!canSee()) { fileTrouble = t("chat.noVision", { f: f.name }); continue; }
-      try { files.push({ name: f.name, url: await readPicture(f) }); } catch { fileTrouble = t("chat.badPicture", { f: f.name }); }
+      if (studio.mode() ? !studio.takesPicture() : !canSee() && !studio.takes("image")) { fileTrouble = t("chat.noVision", { f: f.name }); continue; }
+      try { files.push(await readPicture(f)); } catch { fileTrouble = t("chat.badPicture", { f: f.name }); }
       continue;
     }
+    if (studio.isSound(f)) { await studio.addSound(f); continue; }
     // A token is three characters or more; a longer file cannot fit.
     const room = info ? info.connection.context_window * 4 : 1e6;
     if (f.size > room * 2) { fileTrouble = t("chat.fileBig", { f: f.name }); continue; }
     const text = await f.text();
     if (text.includes("\u0000") || text.includes("\ufffd")) fileTrouble = t("chat.fileNotText", { f: f.name });
     else if (text.length > room) fileTrouble = t("chat.fileBig", { f: f.name });
+    // A text for a voice or a song is the message itself.
+    else if (studio.mode()) { if (!$("input").hidden) { $("input").value = text.trim(); fit(); } }
     else files.push({ name: f.name, text });
   }
-  drawFiles();
-  $("input").focus();
+  studio.arrived();
+  if (!$("input").hidden) $("input").focus();
 }
 
 function drawFiles() {
-  $("files").hidden = !files.length && !fileTrouble;
-  $("files").replaceChildren(...files.map((f) => el("span", { class: f.url ? "tag shot" : "tag" }, f.url && el("img", { src: f.url, alt: "" }), f.name,
-    el("button", { type: "button", class: "link", "aria-label": `${t("chat.fileRemove")}: ${f.name}`, onclick: () => { files = files.filter((x) => x !== f); drawFiles(); } }, "×"))),
+  const making = studio.mode(), unseen = !making && !canSee() && files.some((f) => f.url && !f.sound);
+  // A picture goes to a model that sees, or to something that is made of it.
+  const uses = unseen ? studio.kinds().filter((k) => studio.of(k).some((m) => m.inputs.some((i) => i.key === "image"))) : [];
+  const shown = files.filter((f) => !making || f.url);
+  const remove = (f) => el("button", { type: "button", class: "link", "aria-label": `${t("chat.fileRemove")}: ${f.name}`, onclick: () => { files = files.filter((x) => x !== f); drawFiles(); studio.draw(); } }, "×");
+  $("files").hidden = !shown.length && !fileTrouble;
+  $("files").replaceChildren(...shown.map((f) => (f.sound
+    ? el("span", { class: "tag sound" }, el("audio", { src: f.url, controls: true, preload: "metadata" }), f.name, remove(f))
+    : el("span", { class: f.url ? "tag shot" : "tag" }, f.url && el("img", { src: making === "model3d" ? f.cut || f.clear || f.url : f.url, alt: "", class: making === "model3d" ? "clear" : null }), f.name,
+      making === "model3d" && el("button", { type: "button", class: "link", onclick: () => studio.cutOut(f) }, t("cut.edit")), remove(f)))),
+    ...(uses.length ? [el("span", { class: "offers" }, el("span", { class: "muted" }, t("chat.unseen")), ...uses.map((k) => el("button", { type: "button", class: "copy next", onclick: () => studio.pick(k) }, studio.next(k))))] : []),
     ...(fileTrouble ? [el("span", { class: "err" }, fileTrouble)] : []));
 }
 
@@ -778,7 +810,7 @@ function drawFiles() {
 function drawRoom() {
   const last = chat.filter((m) => m.stats && m.stats.held).pop();
   const all = info ? info.connection.context_window : 0;
-  $("room").hidden = !last || !all;
+  $("room").hidden = !last || !all || Boolean(studio.mode());
   if ($("room").hidden) return;
   const share = Math.min(1, last.stats.held / all);
   $("room").classList.toggle("full", share > 0.8);
@@ -796,13 +828,17 @@ function download(name, type, data) {
 
 function exportChat() {
   const who = { user: t("chat.you"), assistant: info ? info.model.id : "Cortiq" };
-  const named = (m) => (m.pictures || []).map((p) => `[${p.name}]`).concat(m.content || []).join("\n\n");
-  const text = chat.filter(named).map((m) => `## ${who[m.role]}\n\n${named(m)}`).join("\n\n");
+  const made = (m) => (m.made || []).flatMap((job) => (job.files || []).map((f) => `[${f.name}](${origin()}/v1/cortiq/media/files/${job.id}/${f.name})`));
+  const named = (m) => (m.pictures || []).concat(m.sounds || []).map((p) => `[${p.name}]`).concat(m.content || [], made(m)).join("\n\n");
+  const text = chat.filter((m) => m.role !== "tool" && named(m)).map((m) => `## ${who[m.role]}\n\n${named(m)}`).join("\n\n");
   download(`cortiq-chat-${new Date().toISOString().slice(0, 16).replace(/[T:]/g, "-")}.md`, "text/markdown", text + "\n");
 }
 
 function saveChat() {
-  const held = (seen) => JSON.stringify(chat.map(({ openThought, pictures, ...m }) => (seen && pictures ? { ...m, pictures } : m)));
+  // A recording stays by its name, unless the server has it; so does a picture when there is no room.
+  const light = (list, all) => list.filter((p) => all || p.url.startsWith("/"));
+  const held = (seen) => JSON.stringify(chat.map(({ openThought, pictures, sounds, ...m }) => ({ ...m, ...(pictures ? { pictures: light(pictures, seen) } : {}),
+    ...(sounds ? { sounds: sounds.map(({ name, url }) => (url && url.startsWith("/") ? { name, url } : { name })) } : {}) })));
   const all = chat.length ? held(true) : null;
   keepTab("chat", all);
   // A tab keeps a few megabytes: past that the pictures go and their names stay.
@@ -811,17 +847,23 @@ function saveChat() {
 
 function again() {
   if (abort) return;
-  chat.pop();
+  while (chat.length && chat[chat.length - 1].role !== "user") chat.pop();
   reply();
 }
 
 function ask(text) {
+  if (abort || studio.busy()) return;
+  if (studio.mode()) { studio.go(text); return; }
   text = text.trim();
-  if ((!text && !files.length) || abort) return;
+  if (!text && !files.length) return;
+  studio.complain("");
+  // A picture the model does not see is of use when it can have something made of it.
+  if (!canSee() && files.some((f) => f.url && !f.sound) && !(text && studio.tools())) { fileTrouble = t("chat.noVision", { f: files.find((f) => f.url && !f.sound).name }); drawFiles(); return; }
   if (files.length) {
+    const sounds = files.filter((f) => f.sound).map(({ name, url, data }) => ({ name, url, data }));
     const held = files.filter((f) => !f.url).map((f) => `File: ${f.name}\n\n${f.text}`);
-    const pictures = files.filter((f) => f.url);
-    chat.push({ role: "user", content: held.concat(text || []).join("\n\n---\n\n"), shown: text, files: files.map((f) => f.name), ...(pictures.length ? { pictures } : {}) });
+    const pictures = files.filter((f) => f.url && !f.sound).map(({ name, url, clear, ref }) => ({ name, url, ...(clear ? { clear } : {}), ...(ref ? { ref } : {}) }));
+    chat.push({ role: "user", content: held.concat(text || []).join("\n\n---\n\n"), shown: text, files: files.filter((f) => !f.sound).map((f) => f.name), ...(pictures.length ? { pictures } : {}), ...(sounds.length ? { sounds } : {}) });
     files = [];
   } else chat.push({ role: "user", content: text });
   fileTrouble = "";
@@ -830,16 +872,21 @@ function ask(text) {
   reply();
 }
 
-/** What the model gets of a message: its text, or its pictures and then the text. */
+/** What the model gets of a message: its text, or its pictures and recordings and then the text. */
 function content(m) {
-  if (!m.pictures) return m.content || (m.files || []).join(", ");
-  const seen = m.pictures.map((p) => ({ type: "image_url", image_url: { url: p.url } }));
-  return m.content ? [...seen, { type: "text", text: m.content }] : seen;
+  const pictures = m.pictures || [], sounds = (m.sounds || []).filter((x) => x.data);
+  if (pictures.length && !canSee()) return `${pictures.map((p) => `[picture: ${p.name}]`).join(" ")}\n${m.content}`;
+  if (!pictures.length && !sounds.length) return m.content || (m.files || []).join(", ");
+  const parts = [...pictures.map((p) => ({ type: "image_url", image_url: { url: p.url } })),
+    ...sounds.map((x) => ({ type: "input_audio", input_audio: { data: x.data.split(",")[1], format: "wav" } }))];
+  return m.content ? [...parts, { type: "text", text: m.content }] : parts;
 }
 
 /** The request as the settings say; the reasoning of earlier turns stays out. */
 function requestBody() {
-  const messages = chat.filter((m) => m.role === "user" || m.content).map((m) => ({ role: m.role, content: content(m) }));
+  // What a person asked of a generator is not the model's conversation.
+  const messages = chat.filter((m) => (m.role === "user" ? !m.make : m.content || m.calls)).map((m) => (m.role === "tool" ? { role: "tool", tool_call_id: m.tool_call_id, content: m.content }
+    : { role: m.role, content: content(m), ...(m.calls ? { tool_calls: m.calls } : {}) }));
   const system = $("set-system").value.trim();
   if (system) messages.unshift({ role: "system", content: system });
   const body = { model: info ? info.connection.model_id : "cortiq", messages, stream: true };
@@ -849,6 +896,8 @@ function requestBody() {
   if (temp >= 0) body.temperature = temp;
   const think = $("set-thinking").value;
   if (think) body.enable_thinking = think === "on";
+  const tools = studio.tools();
+  if (tools) body.tools = tools;
   return body;
 }
 
@@ -880,10 +929,26 @@ async function streamChat(body, client, signal, each) {
 }
 
 async function reply() {
-  const m = { role: "assistant", content: "", reasoning: "", stats: {} };
-  const body = requestBody();
-  chat.push(m);
   abort = new AbortController();
+  // The model may have things made and then goes on: a few times, not for ever.
+  for (let round = 0; round < 4; round++) {
+    const m = await answer();
+    if (!m.calls || abort.signal.aborted) break;
+    await studio.perform(m, abort.signal);
+    if (abort.signal.aborted) break;
+  }
+  abort = null;
+  const stick = nearEnd();
+  drawChat();
+  if (stick) toEnd();
+  saveChat();
+  poll();
+}
+
+async function answer() {
+  const m = { role: "assistant", content: "", reasoning: "", stats: {} };
+  const body = requestBody(), calls = [];
+  chat.push(m);
   drawChat();
   toEnd();
   const box = $("log");
@@ -893,7 +958,7 @@ async function reply() {
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
-      if (!abort) return;
+      if (!abort || m !== chat[chat.length - 1]) return;
       const stick = nearEnd();
       box.lastElementChild.replaceWith(botNode(m, true));
       const thought = m.content ? null : box.querySelector(".msg:last-child .think div");
@@ -911,6 +976,12 @@ async function reply() {
         if (d.content || d.reasoning_content) { if (!first) first = performance.now() - t0; chunks++; }
         if (d.reasoning_content) m.reasoning += d.reasoning_content;
         if (d.content) m.content += d.content;
+        for (const c of d.tool_calls || []) {
+          const own = (calls[c.index || 0] ??= { id: "", type: "function", function: { name: "", arguments: "" } });
+          if (c.id) own.id = c.id;
+          own.function.name += (c.function && c.function.name) || "";
+          own.function.arguments += (c.function && c.function.arguments) || "";
+        }
         // A model that always reasons does so when asked not to, and the
         // server then sees an answer: the closing mark tells them apart.
         if (d.content) {
@@ -936,13 +1007,9 @@ async function reply() {
     else m.error = e instanceof TypeError ? t("chat.lost") : e.message;
   }
   m.stats.first = first;
-  abort = null;
   cancelAnimationFrame(frame);
-  const stick = nearEnd();
-  drawChat();
-  if (stick) toEnd();
-  saveChat();
-  poll();
+  if (calls.length && body.tools && !m.error && !m.stopped) m.calls = calls.filter(Boolean);
+  return m;
 }
 
 function fit() {
@@ -957,16 +1024,16 @@ function render() {
   if (!texts.en) return;
   renderTop();
   if (!info || !log) return;
-  $("chat-model").textContent = info.model.id;
-  $("attach").title = t(canSee() ? "chat.attachPicture" : "chat.attach");
+  $("attach").title = t(canSee() || studio.takes("image") ? "chat.attachPicture" : "chat.attach");
   $("attach").setAttribute("aria-label", $("attach").title);
   $("set-max").placeholder = info.connection.max_output_tokens;
   drawRoom();
+  studio.draw();
   if (view === "overview") renderOverview();
   if (view === "monitor") renderMonitor();
   if (view === "connect") renderConnect();
   if (view === "test") modelTest.render();
-  if (view === "tune") { serverSettings.render(); autoTune.render(); }
+  if (view === "tune") { serverSettings.render(); if (studio.alone()) $("auto").hidden = true; else autoTune.render(); }
 }
 
 function setTheme(next) {
@@ -999,6 +1066,14 @@ function wire() {
   modelTest.wire();
   serverSettings.wire();
   autoTune.wire();
+  studio.wire();
+  window.addEventListener("scroll", () => { atEnd = nearEnd(); }, { passive: true });
+  let tall = 0;
+  new ResizeObserver(() => {
+    const now = $("log").offsetHeight, grew = now > tall;
+    tall = now;
+    if (grew && atEnd && view === "chat" && chat.length) toEnd();
+  }).observe($("log"));
 
   for (const id of ["set-system", "set-thinking", "set-temperature", "set-max"]) {
     $(id).value = keep(id) || "";
@@ -1012,10 +1087,11 @@ function wire() {
   });
   $("chat-new").addEventListener("click", () => {
     if (abort) abort.abort();
+    studio.stopAll();
     chat = [];
     saveChat();
     drawChat();
-    $("input").focus();
+    if (!$("input").hidden) $("input").focus();
   });
   $("composer").addEventListener("submit", (e) => { e.preventDefault(); ask($("input").value); });
   $("input").addEventListener("input", fit);
@@ -1023,7 +1099,8 @@ function wire() {
     // Enter also picks a word of an input method (Chinese): not a send.
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(e.target.value); }
   });
-  $("input").addEventListener("paste", (e) => {
+  document.addEventListener("paste", (e) => {
+    if (view !== "chat" || document.querySelector("dialog[open]")) return;
     // A copied table or page comes as text and a picture of it: the text goes in.
     const list = [...e.clipboardData.files];
     if (!list.length || e.clipboardData.getData("text/plain")) return;
@@ -1032,10 +1109,11 @@ function wire() {
   });
   $("stop").addEventListener("click", () => abort && abort.abort());
   $("chat-save").addEventListener("click", exportChat);
-  $("attach").addEventListener("click", () => $("file").click());
+  $("attach").addEventListener("click", () => { $("file").accept = ""; $("file").click(); });
   $("file").addEventListener("change", (e) => { addFiles([...e.target.files]); e.target.value = ""; });
-  $("chat").addEventListener("dragover", (e) => e.preventDefault());
-  $("chat").addEventListener("drop", (e) => { e.preventDefault(); addFiles([...e.dataTransfer.files]); });
+  $("chat").addEventListener("dragover", (e) => { e.preventDefault(); $("chat").classList.add("dropping"); });
+  $("chat").addEventListener("dragleave", (e) => { if (!$("chat").contains(e.relatedTarget)) $("chat").classList.remove("dropping"); });
+  $("chat").addEventListener("drop", (e) => { e.preventDefault(); $("chat").classList.remove("dropping"); addFiles([...e.dataTransfer.files]); });
   window.addEventListener("pagehide", () => abort && abort.abort());
 }
 
@@ -1044,6 +1122,10 @@ function wire() {
   texts = await getJson("/assets/i18n.json");
   lang = pickLang();
   applyLang();
+  // What is served decides which views there are.
+  await poll();
   show(viewOf(location.pathname), false);
   loadMasks();
+  studio.load();
+  studio.resume();
 })();

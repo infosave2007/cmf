@@ -49,6 +49,7 @@ fn server(tag: &str) -> Server {
         info,
         monitor: Default::default(),
         settings: Default::default(),
+        studio: Default::default(),
     }));
     Server { app, dir }
 }
