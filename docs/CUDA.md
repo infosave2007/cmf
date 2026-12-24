@@ -1204,6 +1204,9 @@ fails on ends with an error: the processor does not start such a conversation ag
 | CUDA | 20.4 | 0.67 | 403 / 690 / 550 | 17.7 / 21.8 | 6068 |
 | Vulkan | 16.3 | 0.92 | 47 / 47 / — | 12.3 / 16.6 | 6302 |
 
+The first picture after a start waits another 40–50 s (measured on this stand), while the vision part is loaded; after that the first word
+of an answer about a 448×448 picture comes in 2.7 s on CUDA and 5.8 s on Vulkan.
+
 ## Options
 
 | variable | meaning |
