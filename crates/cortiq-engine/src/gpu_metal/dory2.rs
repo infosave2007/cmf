@@ -14,7 +14,6 @@ const MSL: &str = include_str!("dory2_msl.metal");
 /// The kernels with 64 threads a group; the others have 32.
 const WIDE: [&str; 7] = ["d2_norm", "d2_norm0", "d2_enter", "d2_relu2", "d2_ab", "d2_soft", "d2_softf"];
 const FEW_Q8: [&str; 3] = ["d2_q8_2", "d2_q8_3", "d2_q8_4"];
-const FEW_Q4: [&str; 3] = ["d2_q4_2", "d2_q4_3", "d2_q4_4"];
 const NARROW: [&str; 16] = [
     "d2_mulg", "d2_add", "d2_enter0", "d2_leave", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_sum", "d2_fin", "d2_last", "d2_evict",
     "d2_far", "d2_finf", "d2_qtr",
@@ -26,12 +25,14 @@ pub(crate) struct Metal(&'static Ctx);
 pub(crate) struct Kernels {
     pso: HashMap<&'static str, ComputePipelineState>,
     file: Arc<WeightArena>,
+    /// Row scales of the narrow 4-bit GEMM.
+    ones: Buffer,
 }
 
 pub(crate) enum Disp {
     Stage(ComputePipelineState, Vec<Buffer>, u64),
-    Mul { file: Arc<WeightArena>, mat: Arc<Mat>, x: Buffer, y: Buffer, k: usize },
-    /// Two to four rows from row `from` on, by a kernel that reads a weight once for them.
+    Mul { file: Arc<WeightArena>, mat: Arc<Mat>, x: Buffer, y: Buffer, ones: Buffer, k: usize },
+    /// Two to four rows of an 8-bit matrix from row `from` on, by a kernel that reads a weight once for them.
     Few { pso: ComputePipelineState, file: Arc<WeightArena>, mat: Arc<Mat>, x: Buffer, y: Buffer, from: usize },
 }
 
@@ -71,11 +72,13 @@ impl Board for Metal {
             let f = lib.get_function(k, None).map_err(|e| format!("kernel {k}: {e}"))?;
             pso.insert(k, c._device.new_compute_pipeline_state_with_function(&f).map_err(|e| format!("pipeline {k}: {e}"))?);
         }
-        for k in FEW_Q8.into_iter().chain(FEW_Q4) {
+        for k in FEW_Q8 {
             let f = lib.get_function(k, None).map_err(|e| format!("kernel {k}: {e}"))?;
             pso.insert(k, c._device.new_compute_pipeline_state_with_function(&f).map_err(|e| format!("pipeline {k}: {e}"))?);
         }
-        Ok(Kernels { pso, file })
+        let ones = self.buf(32);
+        self.write(&ones, bytemuck::cast_slice(&[1f32; 8]));
+        Ok(Kernels { pso, file, ones })
     }
 
     fn buf(self, bytes: usize) -> Buffer {
@@ -113,13 +116,13 @@ impl Board for Metal {
     fn mul(self, ks: &Kernels, k: usize, x: &Buffer, mats: &[(&Arc<Mat>, &Buffer)]) -> Option<Vec<(Disp, u32, u32)>> {
         let mut out = Vec::with_capacity(mats.len());
         for &(m, y) in mats {
-            if !(2..=8).contains(&k) {
-                out.push((Disp::Mul { file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), k }, 0, 0));
+            // four bits have a GEMM of up to eight rows: a pass of 8 rows 89 ms on an M4, by single-row reads side by side 505
+            if !(2..=8).contains(&k) || matches!(**m, Mat::Q4 { .. }) {
+                out.push((Disp::Mul { file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), ones: ks.ones.clone(), k }, 0, 0));
                 continue;
             }
             for (from, n) in split(k, 4) {
-                let name = if matches!(**m, Mat::Q4 { .. }) { FEW_Q4[n - 2] } else { FEW_Q8[n - 2] };
-                out.push((Disp::Few { pso: ks.pso[name].clone(), file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), from }, 0, 0));
+                out.push((Disp::Few { pso: ks.pso[FEW_Q8[n - 2]].clone(), file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), from }, 0, 0));
             }
         }
         Some(out)
@@ -157,30 +160,19 @@ impl Board for Metal {
                     }
                     Disp::Few { pso, file, mat, x, y, from } => {
                         enc.set_compute_pipeline_state(pso);
-                        let (rows, cols) = match &**mat {
-                            Mat::Q4 { abs, rows, cols } => {
-                                file.bind(enc, 0, *abs);
-                                enc.set_buffer(2, Some(y), (from * rows * 4) as u64);
-                                set_bytes_t(enc, 3, &((cols / 32) as u32));
-                                set_bytes_t(enc, 4, &(*rows as u32));
-                                enc.set_threadgroup_memory_length(0, 4 * 2 * 32 * 4);
-                                (rows, cols)
-                            }
-                            Mat::Q8 { abs, rows, cols, rs, col } => {
-                                file.bind(enc, 0, *abs);
-                                enc.set_buffer(2, Some(rs), 0);
-                                enc.set_buffer(3, Some(y), (from * rows * 4) as u64);
-                                enc.set_buffer(4, Some(col), 0);
-                                set_bytes_t(enc, 5, &((cols / 4) as u32));
-                                set_bytes_t(enc, 6, &(*rows as u32));
-                                (rows, cols)
-                            }
-                        };
+                        let Mat::Q8 { abs, rows, cols, rs, col } = &**mat else { continue };
+                        file.bind(enc, 0, *abs);
+                        enc.set_buffer(2, Some(rs), 0);
+                        enc.set_buffer(3, Some(y), (from * rows * 4) as u64);
+                        enc.set_buffer(4, Some(col), 0);
+                        set_bytes_t(enc, 5, &((cols / 4) as u32));
+                        set_bytes_t(enc, 6, &(*rows as u32));
                         enc.set_buffer(1, Some(x), (from * cols * 4) as u64);
-                        enc.dispatch_thread_groups(MTLSize::new((*rows as u64).div_ceil(if matches!(**mat, Mat::Q8 { .. }) { 16 } else { 8 }), 1, 1), MTLSize::new(128, 1, 1));
+                        enc.dispatch_thread_groups(MTLSize::new((*rows as u64).div_ceil(16), 1, 1), MTLSize::new(128, 1, 1));
                     }
-                    Disp::Mul { file, mat, x, y, k: 1 } => enc_mv(c, enc, file, mat, x, y),
-                    Disp::Mul { file, mat, x, y, k } => match &**mat {
+                    Disp::Mul { file, mat, x, y, k: 1, .. } => enc_mv(c, enc, file, mat, x, y),
+                    Disp::Mul { file, mat, x, y, ones, k } => match &**mat {
+                        Mat::Q4 { abs, rows, cols } if *k <= 8 => super::encode_q4tp_mm_n8(c, enc, file, *abs, x, y, ones, *rows, *cols, *k),
                         Mat::Q4 { abs, rows, cols } => super::enc_q4tp_mm_rows(c, enc, file, *abs, x, 0, y, 0, *k, *rows, *cols),
                         Mat::Q8 { abs, rows, cols, .. } => {
                             let Some(p) = super::moe_q8::pipes(c) else {
