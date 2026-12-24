@@ -2301,10 +2301,11 @@ fn plane_offsets(t_bytes: usize, cc_bytes: usize) -> (usize, usize) {
 }
 
 /// The tiles' rung codes (five bits) are packed, ten bytes a group instead of a byte a row (hyb.cu `CC5`): 0.3 GB of a
-/// 30B file and its drafter on a card that is short of room (`gpu::tight_card`; `CMF_HYB_CC5=0|1`). One layout a process.
+/// 30B file and its drafter on a card that is short of room (`gpu::tight_card`; `CMF_HYB_CC5=0|1`), 3 % of GLM-5.4's
+/// experts (`gpu::packed_codes`). One layout a process.
 fn cc5() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CMF_HYB_CC5").map_or_else(|_| crate::gpu::tight_card(), |v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("CMF_HYB_CC5").map_or_else(|_| crate::gpu::tight_card() || crate::gpu::packed_codes(), |v| v.trim() == "1"))
 }
 
 /// Bytes of a tile group's rung codes.

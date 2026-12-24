@@ -587,24 +587,85 @@ extern "C" __global__ void hy_gl_scaled(const float* __restrict__ x, u16* __rest
     }
 }
 
+// What some rows read of a bank, together: bits[position / 32]. Row r reads its picks, or all of its positions up to K.
+// Cleared before. Grid (rows), 256 threads.
+extern "C" __global__ void hy_gl_mark(const int* __restrict__ topk, int K, u32* __restrict__ bits, const int* __restrict__ cr, int r0)
+{
+    PDL_PRO();
+    const int r = r0 + blockIdx.x, n = POS(r) + 1;
+    if (n > K) {
+        for (int c = threadIdx.x; c < K; c += 256) {
+            const int a = topk[(size_t)r * K + c];
+            const u32 b = 1u << (a & 31);
+            // most are there already: the rows before read them too
+            if (a >= 0 && !(bits[a >> 5] & b)) atomicOr(&bits[a >> 5], b);
+        }
+    } else {
+        for (int w = threadIdx.x; w * 32 < n; w += 256) atomicOr(&bits[w], n - w * 32 >= 32 ? FULL : (1u << (n - w * 32)) - 1u);
+    }
+}
+
+// rank[w] = the bits before word w, rank[words] = all of them. One block of 1024 threads.
+extern "C" __global__ void hy_gl_rank(const u32* __restrict__ bits, int* __restrict__ rank, int words)
+{
+    PDL_PRO();
+    __shared__ int sum[1024];
+    const int tid = threadIdx.x, per = (words + 1023) / 1024, w0 = tid * per, w1 = min(w0 + per, words);
+    int n = 0;
+    for (int w = w0; w < w1; w++) n += __popc(bits[w]);
+    sum[tid] = n;
+    __syncthreads();
+    if (tid == 0) {
+        int all = 0;
+        for (int i = 0; i < 1024; i++) {
+            const int x = sum[i];
+            sum[i] = all;
+            all += x;
+        }
+        rank[words] = all;
+    }
+    __syncthreads();
+    n = sum[tid];
+    for (int w = w0; w < w1; w++) {
+        rank[w] = n;
+        n += __popc(bits[w]);
+    }
+}
+
+// The marked rows of a bank side by side. Grid (words), 256 threads.
+extern "C" __global__ void hy_gl_pack(const u16* __restrict__ bank, const u32* __restrict__ bits, const int* __restrict__ rank, u16* __restrict__ out)
+{
+    PDL_PRO();
+    const int w = blockIdx.x;
+    u32 b = bits[w];
+    for (int to = rank[w]; b; b &= b - 1, to++) {
+        const int a = w * 32 + __ffs(b) - 1;
+        const u32* x = (const u32*)(bank + (size_t)a * D);
+        u32* y = (u32*)(out + (size_t)to * D);
+        for (int e = threadIdx.x; e < D / 2; e += 256) y[e] = x[e];
+    }
+}
+
 // keys a row's mask has bits for
 #define ALLK 16384
 // The scores of a row's heads (`ld` apart) are written over by their weights, exp(s - max) as f16, from the row's beginning on;
 // inv[row][head] = 1 / their sum. Keys 0 .. nk are the bank's, of which a row beyond K positions reads its picks; behind them are
-// `nw` of `own` from position w0 on, of which it reads its last `win`. A warp a head. Grid (NH / 8, rows), 256 threads.
+// `nw` of `own` from position w0 on, of which it reads its last `win`. With `bits` the nk keys are the marked ones of the
+// bank. A warp a head. Grid (NH / 8, rows), 256 threads.
 extern "C" __global__ void hy_gl_soft(float* __restrict__ s, int ld, const int* __restrict__ topk, int K, int nk, int w0, int nw, int win,
-                                      float* __restrict__ inv, const int* __restrict__ cr, int r0)
+                                      float* __restrict__ inv, const int* __restrict__ cr, int r0, const u32* __restrict__ bits, const int* __restrict__ rank)
 {
     PDL_PRO();
     __shared__ u32 on[ALLK / 32];
     const int tid = threadIdx.x, lane = tid & 31, i = blockIdx.y, r = r0 + i, h = blockIdx.x * 8 + (tid >> 5);
     const int n = POS(r) + 1;
-    const bool some = n > K;
+    const bool some = n > K || bits;
     if (some) {
         for (int j = tid; j < (nk + 31) / 32; j += 256) on[j] = 0;
         __syncthreads();
-        for (int c = tid; c < K; c += 256) {
-            const int a = topk[(size_t)r * K + c];
+        for (int c = tid; c < min(K, n); c += 256) {
+            int a = n > K ? topk[(size_t)r * K + c] : c;
+            if (a >= 0 && bits) a = rank[a >> 5] + __popc(bits[a >> 5] & ((1u << (a & 31)) - 1u));
             if (a >= 0 && a < nk) atomicOr(&on[a >> 5], 1u << (a & 31));
         }
         __syncthreads();

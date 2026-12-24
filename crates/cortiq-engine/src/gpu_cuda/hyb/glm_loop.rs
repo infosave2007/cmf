@@ -19,7 +19,7 @@ use crate::nemochonk_host::ExpertBytes;
 use crate::qtensor::QTensor;
 
 mod places;
-use places::{Packers, Places, Ring, Shape};
+use places::{Packers, Places, Ring, STAGES, Shape};
 
 const SRC: &str = include_str!("../glm_loop.cu");
 /// Rows of a decode step: a token and its drafts.
@@ -39,15 +39,20 @@ const BAND: usize = 8192;
 /// `glm_loop.cu`), and the memory the scores take at once.
 const DENSE: usize = 12288;
 const ALLK: usize = 16384;
-const SCORES: usize = 256 << 20;
+/// Mebibytes (`CMF_GLM_SCORES_MB`): what the card's cache holds.
+const SCORES: usize = 64;
+/// Rows of a prompt whose picks are read together from there on: rows side by side pick much the same.
+const TOGETHER: usize = 128;
 /// Rows of a prompt's expert batch, and rows of one of its jobs.
 const LOT: usize = 2048;
 const JOB: usize = 64;
 /// Rows from which a prompt's expert is worth expanding to f16 for cuBLAS (`CMF_GLM_MANY`).
 const MANY: usize = 32;
 /// Experts without a place that are on the card in passing (`CMF_GLM_GUESTS`), and how many of them a launch waits for.
-const GUESTS: usize = 128;
+const GUESTS: usize = 64;
 const GROUP: usize = 8;
+/// Steps that send all of theirs over the bus, for its pace.
+const TRIALS: usize = 4;
 /// Rows of a prompt that the host takes a part in, for one layer.
 const HOSTED: usize = 1024;
 /// Rows of a prompt from which the experts of its next layer come before its router has named them: most are asked for.
@@ -88,6 +93,9 @@ struct Fx {
     rows: cs::CUfunction,
     take: cs::CUfunction,
     scaled: cs::CUfunction,
+    mark: cs::CUfunction,
+    rank: cs::CUfunction,
+    pack: cs::CUfunction,
     soft: cs::CUfunction,
     even: cs::CUfunction,
     ladder: cs::CUfunction,
@@ -258,8 +266,25 @@ struct Big {
     mix: Buf,
     iq: Buf,
     prod: Buf,
-    /// All of a few rows' scores, then their weights; the rows' queries for them; the latents under the weights; the sums.
-    all: Option<[Buf; 4]>,
+    all: Option<All>,
+}
+
+/// What a prompt's rows against all their keys at once take.
+struct All {
+    /// Positions up to which the bank is read as it is.
+    most: usize,
+    /// Every row's and head's scores, then its weights.
+    s: Buf,
+    /// The rows' queries, the latents under the weights, the weights' sums.
+    qh: Buf,
+    y: Buf,
+    inv: Buf,
+    /// For each `TOGETHER` rows of a launch's: the positions they read, how many of them are before each 32.
+    bits: Buf,
+    rank: Buf,
+    words: usize,
+    /// The rows of the bank they read.
+    keys: Buf,
 }
 
 /// What a batch of experts lies on while it is computed: rows and their planes, the products, the lists of jobs, rows, sums.
@@ -460,6 +485,9 @@ fn funcs(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         rows: f("rows")?,
         take: f("take")?,
         scaled: f("scaled")?,
+        mark: f("mark")?,
+        rank: f("rank")?,
+        pack: f("pack")?,
         soft: f("soft")?,
         even: f("even")?,
         ladder: f("ladder")?,
@@ -557,6 +585,8 @@ fn profile(model: &CmfModel, n: usize, each: usize) -> Vec<f32> {
 fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
     let t0 = std::time::Instant::now();
     admits(g, layers, cfg)?;
+    // every byte less an expert is places more
+    crate::gpu::note_packed_codes();
     let slabs = super::super::SlabScope::enter();
     let hfx = match st.hyb.funcs.values().next() {
         Some(f) => f.clone(),
@@ -683,11 +713,24 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
             },
             asked: event()?,
             all: {
-                let most = ctx.min(env("CMF_GLM_DENSE").unwrap_or(DENSE).min(ALLK));
-                // rows that go at once at the end of the longest such prompt, and at its beginning
-                let fit = |keys: usize| (SCORES / (4 * nh * keys.max(1))).clamp(1, att);
-                let (least, first) = (fit(most + cfg.window), att);
-                if most == 0 { None } else { Some([Buf::new(SCORES.min(att * nh * (most + cfg.window) * 4).max(least * nh * (most + cfg.window) * 4))?, h2(first * nh * (cfg.lora + cfg.rope))?, f4(first * nh * cfg.lora)?, f4(first * nh)?]) }
+                let most = env("CMF_GLM_DENSE").unwrap_or(DENSE).min(ALLK);
+                let room = (env("CMF_GLM_SCORES_MB").unwrap_or(SCORES) << 20).max(4 * nh * (ALLK + 2 * cfg.window));
+                let (words, sets) = (ctx.div_ceil(32), att.div_ceil(TOGETHER));
+                if most == 0 {
+                    None
+                } else {
+                    Some(All {
+                        most,
+                        s: Buf::new(room)?,
+                        qh: h2(att * nh * (cfg.lora + cfg.rope))?,
+                        y: f4(att * nh * cfg.lora)?,
+                        inv: f4(att * nh)?,
+                        bits: f4(sets * words)?,
+                        rank: f4(sets * (words + 1))?,
+                        words,
+                        keys: h2(ctx.min(ALLK) * (cfg.lora + cfg.rope))?,
+                    })
+                }
             },
             kvb: h2(nh * (cfg.nope + v) * cfg.lora)?,
             mix: h2(att * nh * cfg.lora.max(cfg.nope))?,
@@ -720,7 +763,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     let mut n = (free / slot).min(want).min(cap);
     if n < want {
         // with what the experts in passing lie on, and what they are staged on
-        n = (free.saturating_sub((passing + 4) * slot + (64 << 20)) / slot).min(cap);
+        n = (free.saturating_sub((passing + STAGES) * slot + (64 << 20)) / slot).min(cap);
     }
     // several blocks: the driver gives no single one of most of the card
     let mut mem = Vec::new();
@@ -750,23 +793,8 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         crate::nemochonk_host::hold_tensors(&g.model, &away, &spare, true);
         super::nemochonk::pin_held(&g.model);
         let shape = places.shapes.iter().max_by_key(|s| s.bytes()).ok_or("no experts")?;
-        let mut ring = Ring::new(shape, slot, passing)?;
-        // how long one takes over the bus, by those that are asked for first
-        let held = crate::nemochonk_host::ExpertBytes::of(&g.model);
-        let first: Vec<usize> = ranked.iter().skip(places.slots()).take(passing.min(32)).copied().collect();
-        for _ in 0..2 {
-            let t = std::time::Instant::now();
-            for &key in &first {
-                if let Some(at) = ring.bring(c, &packers, &held, key, places.ids[key], &places.shapes[key])? {
-                    ring.leave(c, at)?;
-                }
-            }
-            ring.bus.sync()?;
-            if !first.is_empty() {
-                ring.pace.bus = t.elapsed().as_secs_f32() * 1e3 / first.len() as f32;
-            }
-        }
-        tracing::info!("glm_loop on CUDA: room for {passing} experts in passing, one comes in {:.2} ms", ring.pace.bus);
+        let ring = Ring::new(shape, slot, passing)?;
+        tracing::info!("glm_loop on CUDA: room for {passing} experts in passing");
         through = Some(Passing { ring, fx: packers, few: few_kit(cfg)? });
         places.start(&g.model)?;
     }
@@ -1080,15 +1108,19 @@ unsafe fn by_bus(c: &Ctx, d: &Dev, cfg: &Cfg, m: &MoeD, moe: &Moe, mut away: Vec
             None => other.push(s),
         }
     }
+    let model = moe.experts.first().and_then(|w| w[0].model_arc()).ok_or("an expert outside the file")?;
+    let held = ExpertBytes::of(&model);
+    // the bus reads what is held for it
+    let (mut other, mut own_only): (Vec<_>, Vec<_>) = other.into_iter().partition(|s| d.places.ids[key(s[0].0)].iter().all(|&i| held.pinned(i).is_some()));
     other.sort_by_key(|s| s.len());
     let rows: Vec<usize> = other.iter().map(|s| s.len()).collect();
-    let own = ring.pace.share(&rows, ring.room());
+    let trial = (ring.tried < TRIALS && other.len() >= GROUP / 2 && own_only.is_empty()).then(std::time::Instant::now);
+    let own = if trial.is_some() { 0 } else { ring.pace.share(&rows, ring.room()) };
     if own == other.len() && there.is_empty() {
         return Ok(away);
     }
-    let model = moe.experts.first().and_then(|w| w[0].model_arc()).ok_or("an expert outside the file")?;
-    let held = ExpertBytes::of(&model);
     let mut left = other.split_off(own);
+    let sent = left.len();
     // the ones with the most rows first
     while let Some(s) = left.pop() {
         let k = key(s[0].0);
@@ -1097,6 +1129,11 @@ unsafe fn by_bus(c: &Ctx, d: &Dev, cfg: &Cfg, m: &MoeD, moe: &Moe, mut away: Vec
             None => other.push(s),
         }
     }
+    if let Some(t) = trial {
+        ring.bus.sync()?;
+        ring.tried_in(t.elapsed().as_secs_f32() * 1e3 / sent as f32);
+    }
+    other.append(&mut own_only);
     let mut lot = Lot::default();
     for &(at, s) in &there {
         let uses: Vec<(u32, f32)> = s.iter().map(|u| (u.1 as u32, u.2)).collect();
@@ -1276,7 +1313,6 @@ unsafe fn attend_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &LayerD, at: &Pass
             // every head's own part of kv_b: the keys' rows, transposed, against the queries
             gemm_batched_h(c, false, lr, cn, np, 1.0, b.kvb.ptr, lr, hv * lr, b.mix.ptr, nh * np, np, o.ql.ptr, nh * (lr + cfg.rope), lr + cfg.rope, nh)?;
             let last = pieces(parts, r0, cn, cn).iter().map(|p| p.3).max().unwrap_or(0);
-            let all = b.all.as_ref().filter(|_| last <= env("CMF_GLM_DENSE").unwrap_or(DENSE).min(ALLK).min(d.ctx));
             for (p, pn, base, end) in pieces(parts, r0, cn, PART) {
                 let row = (r0 + p) as i32;
                 if let Some(i) = choose.filter(|_| end > cfg.topk) {
@@ -1290,36 +1326,78 @@ unsafe fn attend_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &LayerD, at: &Pass
                     }
                     c.launch(f.isel, (pn as u32, 1), 1024, 0, kargs!(o.score.ptr, cap, topk, r.picks, at.cr, row))?;
                 }
-                if all.is_none() {
+            }
+            // the rows that read their keys together: straight from the bank, or what they pick of it packed
+            let mut sets: Vec<(usize, usize, usize, usize, Option<usize>)> = Vec::new();
+            let all = b.all.as_ref();
+            if let Some(a) = all.filter(|a| last <= a.most) {
+                let ld = last + if r.first.is_some() { cfg.window.min(last) } else { 0 };
+                sets.extend(pieces(parts, r0, cn, (a.s.bytes / (4 * nh * ld.next_multiple_of(32))).clamp(1, cn)).into_iter().map(|(p, pn, base, end)| (p, pn, base, end, None)));
+            } else if let Some(a) = all {
+                let ps = pieces(parts, r0, cn, TOGETHER);
+                if ps.len() <= a.bits.bytes / (4 * a.words) {
+                    cu::memset_d8_async(a.bits.ptr, 0, ps.len() * a.words * 4, c.stream).map_err(derr)?;
+                    for (i, &(p, pn, _, end)) in ps.iter().enumerate() {
+                        let (bits, rank, row, words) = (a.bits.ptr + (i * a.words * 4) as u64, a.rank.ptr + (i * (a.words + 1) * 4) as u64, (r0 + p) as i32, end.div_ceil(32) as i32);
+                        c.launch(f.mark, (pn as u32, 1), 256, 0, kargs!(r.picks, topk, bits, at.cr, row))?;
+                        c.launch(f.rank, (1, 1), 1024, 0, kargs!(bits, rank, words))?;
+                    }
+                    let mut n = vec![[0u8; 4]; ps.len()];
+                    for (i, (n, p)) in n.iter_mut().zip(&ps).enumerate() {
+                        get_async(n, a.rank.ptr + ((i * (a.words + 1) + p.3.div_ceil(32)) * 4) as u64, c.stream)?;
+                    }
+                    c.sync()?;
+                    let n: Vec<usize> = n.iter().map(|b| u32::from_le_bytes(*b) as usize).collect();
+                    if n.iter().all(|&n| n <= ALLK) {
+                        sets.extend(ps.iter().zip(n).map(|(&(p, pn, base, end), n)| (p, pn, base, end, Some(n))));
+                    }
+                }
+            }
+            if sets.is_empty() {
+                for (p, pn, _, end) in pieces(parts, r0, cn, PART) {
                     look(c, d, o, cfg, at, r, end, (r0 + p, pn), r0)?;
                     let ((_, nt), p_i) = (tiles_of(cfg, end, r.first.is_some()), p as i32);
                     c.launch(f.join, (nh as u32, pn as u32), 256, 0, kargs!(o.part.ptr, nt, b.mix.ptr, p_i))?;
                 }
             }
-            if let Some([s, qh, y, inv]) = all {
+            if let Some(a) = all.filter(|_| !sets.is_empty()) {
                 let (dd, scale) = (lr + cfg.rope, (cfg.hd() as f32).powf(-0.5));
                 let win = if r.first.is_some() { cfg.window } else { 0 };
-                let ld = (last + win.min(last)).next_multiple_of(32);
                 let count = cn * nh * dd;
-                c.launch(f.scaled, (count.div_ceil(2048) as u32, 1), 256, 0, kargs!(o.ql.ptr, qh.ptr, count, scale))?;
-                for (p, pn, base, end) in pieces(parts, r0, cn, (s.bytes / (4 * nh * ld)).clamp(1, cn)) {
-                    let bank = |b: u64, p: usize| b + ((base + p) * dd * 2) as u64;
-                    let (q, m) = (qh.ptr + (p * nh * dd * 2) as u64, pn * nh);
-                    // the last window of the first of the rows, up to the last of them
-                    let w0 = (end - pn + 1).saturating_sub(win);
-                    let nw = if win == 0 { 0 } else { end - w0 };
-                    let (of, ld2) = (bank(r.first.unwrap_or(r.own), 0), 2 * ld);
-                    c.gemm(true, false, end, m, dd, 1.0, of, dd, q, dd, 0.0, s.ptr, ld, Gemm::Half)?;
-                    if nw > 0 {
-                        c.gemm(true, false, nw, m, dd, 1.0, bank(r.own, w0), dd, q, dd, 0.0, s.ptr + (end * 4) as u64, ld, Gemm::Half)?;
+                c.launch(f.scaled, (count.div_ceil(2048) as u32, 1), 256, 0, kargs!(o.ql.ptr, a.qh.ptr, count, scale))?;
+                for (i, (p, pn, base, end, some)) in sets.into_iter().enumerate() {
+                    let row_at = |b: u64, p: usize| b + ((base + p) * dd * 2) as u64;
+                    let bank = row_at(r.first.unwrap_or(r.own), 0);
+                    let (of, nk, bits, rank) = match some {
+                        None => (bank, end, 0u64, 0u64),
+                        Some(n) => {
+                            let (bits, rank) = (a.bits.ptr + (i * a.words * 4) as u64, a.rank.ptr + (i * (a.words + 1) * 4) as u64);
+                            c.launch(f.pack, (end.div_ceil(32) as u32, 1), 256, 0, kargs!(bank, bits, rank, a.keys.ptr))?;
+                            (a.keys.ptr, n, bits, rank)
+                        }
+                    };
+                    let ld = (nk + win.min(end)).next_multiple_of(32) + if win == 0 { 0 } else { TOGETHER.max(pn).next_multiple_of(32) };
+                    let few = (a.s.bytes / (4 * nh * ld)).clamp(1, pn);
+                    for p1 in (0..pn).step_by(few) {
+                        let (p, pn, end) = (p + p1, few.min(pn - p1), end - pn + (p1 + few).min(pn));
+                        // of the bank as it is, the last row has no key behind itself
+                        let nk = if some.is_some() { nk } else { end };
+                        let (q, m) = (a.qh.ptr + (p * nh * dd * 2) as u64, pn * nh);
+                        // the last window of the first of the rows, up to the last of them
+                        let w0 = (end - pn + 1).saturating_sub(win);
+                        let nw = if win == 0 { 0 } else { end - w0 };
+                        c.gemm(true, false, nk, m, dd, 1.0, of, dd, q, dd, 0.0, a.s.ptr, ld, Gemm::Half)?;
+                        if nw > 0 {
+                            c.gemm(true, false, nw, m, dd, 1.0, row_at(r.own, w0), dd, q, dd, 0.0, a.s.ptr + (nk * 4) as u64, ld, Gemm::Half)?;
+                        }
+                        let (ld_i, nk_i, w0_i, nw_i, win_i, row, p_i) = (ld as i32, nk as i32, w0 as i32, nw as i32, win as i32, (r0 + p) as i32, p as i32);
+                        c.launch(f.soft, (nh.div_ceil(8) as u32, pn as u32), 256, 0, kargs!(a.s.ptr, ld_i, r.picks, topk, nk_i, w0_i, nw_i, win_i, a.inv.ptr, at.cr, row, bits, rank))?;
+                        c.gemm(false, false, lr, m, nk, 1.0, of, dd, a.s.ptr, 2 * ld, 0.0, a.y.ptr, lr, Gemm::Half)?;
+                        if nw > 0 {
+                            c.gemm(false, false, lr, m, nw, 1.0, row_at(r.own, w0), dd, a.s.ptr + (nk * 2) as u64, 2 * ld, 1.0, a.y.ptr, lr, Gemm::Half)?;
+                        }
+                        c.launch(f.even, (nh as u32, pn as u32), 256, 0, kargs!(a.y.ptr, a.inv.ptr, b.mix.ptr, p_i))?;
                     }
-                    let (ld_i, nk, w0_i, nw_i, win_i, row, p_i) = (ld as i32, end as i32, w0 as i32, nw as i32, win as i32, (r0 + p) as i32, p as i32);
-                    c.launch(f.soft, (nh.div_ceil(8) as u32, pn as u32), 256, 0, kargs!(s.ptr, ld_i, r.picks, topk, nk, w0_i, nw_i, win_i, inv.ptr, at.cr, row))?;
-                    c.gemm(false, false, lr, m, end, 1.0, of, dd, s.ptr, ld2, 0.0, y.ptr, lr, Gemm::Half)?;
-                    if nw > 0 {
-                        c.gemm(false, false, lr, m, nw, 1.0, bank(r.own, w0), dd, s.ptr + (end * 2) as u64, ld2, 1.0, y.ptr, lr, Gemm::Half)?;
-                    }
-                    c.launch(f.even, (nh as u32, pn as u32), 256, 0, kargs!(y.ptr, inv.ptr, b.mix.ptr, p_i))?;
                 }
             }
             // the values' rows against what the heads mixed, where the queries were

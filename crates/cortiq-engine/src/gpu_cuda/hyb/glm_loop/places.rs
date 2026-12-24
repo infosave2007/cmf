@@ -83,7 +83,7 @@ impl Shape {
             let (params, _, stride) = if two { q2tp_sections(rows, cols) } else { q4tp_sections(rows, cols) };
             (params + rows * 4 + 64).next_multiple_of(256) + (rows * stride + 64).next_multiple_of(256)
         };
-        (2 * one(self.pair.two_bits, self.pair.rows / 2, self.pair.cols)).max(one(self.down.two_bits, self.down.rows, self.down.cols))
+        2 * one(self.pair.two_bits, self.pair.rows / 2, self.pair.cols) + one(self.down.two_bits, self.down.rows, self.down.cols)
     }
 
     /// The expert's jobs from its place at `base`.
@@ -107,11 +107,11 @@ enum Op {
 /// What brings an expert from the host to `base` through the staging memory at `stage`.
 fn plan(held: &ExpertBytes<'_>, ids: Ids, s: &Shape, base: u64, stage: u64) -> Res<VecDeque<Op>> {
     let mut ops = VecDeque::new();
+    let mut at = stage;
     for (p, idxs) in [(&s.pair, &ids[..2]), (&s.down, &ids[2..])] {
         let rows = p.rows / idxs.len();
         let (params, codes, stride) = if p.two_bits { q2tp_sections(rows, p.cols) } else { q4tp_sections(rows, p.cols) };
         let end = codes + rows * stride;
-        let mut at = stage;
         let mut raw = [(0u64, 0u64); 2];
         for (i, &idx) in idxs.iter().enumerate() {
             if held.get(idx).len() < end {
@@ -165,10 +165,15 @@ unsafe fn tile(c: &Ctx, fx: &Packers, stream: cs::CUstream, op: &Op) -> Res<()> 
 }
 
 /// Whole experts on their way at once, for the first fill and for a prompt's guests: what one call of [`Bus::send`] queues
-/// is there after the event or the wait that follows it on `stream`.
+/// is there after the event or the wait that follows it on `pack`. The copies have a stream of their own, so that the bus
+/// goes on while the card lays out what has come.
 pub(super) struct Bus {
-    pub(super) stream: cs::CUstream,
+    copy: cs::CUstream,
+    pub(super) pack: cs::CUstream,
     stage: Buf,
+    /// By stage: its bytes have landed; its tiles are done.
+    landed: Vec<cs::CUevent>,
+    packed: Vec<cs::CUevent>,
     room: usize,
     turn: usize,
     many: usize,
@@ -181,44 +186,62 @@ impl Bus {
     pub(super) fn new(shape: &Shape, many: usize) -> Res<Self> {
         let room = shape.stage();
         let stage = Buf::direct(room * many)?;
-        let stream = cu::stream::create(cu::stream::StreamKind::NonBlocking).map_err(derr)?;
-        Ok(Self { stream, stage, room, turn: 0, many })
+        let stream = || cu::stream::create(cu::stream::StreamKind::NonBlocking).map_err(derr);
+        let events = || (0..many).map(|_| cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)).collect::<Res<Vec<_>>>();
+        Ok(Self { copy: stream()?, pack: stream()?, stage, landed: events()?, packed: events()?, room, turn: 0, many })
     }
 
     pub(super) fn send(&mut self, c: &Ctx, fx: &Packers, held: &ExpertBytes<'_>, ids: Ids, s: &Shape, base: u64) -> Res<()> {
         if s.stage() > self.room {
             return Err("an expert larger than the others".into());
         }
-        let stage = self.stage.ptr + (self.turn * self.room) as u64;
-        self.turn = (self.turn + 1) % self.many;
-        for op in plan(held, ids, s, base, stage)? {
-            match &op {
-                Op::Put { dst, idx, from, to, .. } => {
-                    let b = &held.get(*idx)[*from..*to];
-                    // SAFETY: `plan` made room at `dst`. What the card cannot read by itself the driver has copied when the
-                    // call returns; pinned memory stays as long as the store.
-                    unsafe { put_async(*dst, b, self.stream)? };
-                }
-                Op::Tile { .. } => unsafe { tile(c, fx, self.stream, &op)? },
+        let at = self.turn;
+        self.turn = (at + 1) % self.many;
+        let ops = plan(held, ids, s, base, self.stage.ptr + (at * self.room) as u64)?;
+        // SAFETY: the bus's own events and streams; an event nobody has recorded yet is no wait.
+        let wait = |stream, e| unsafe { cs::cuStreamWaitEvent(stream, e, 0) }.result().map_err(derr);
+        wait(self.copy, self.packed[at])?;
+        for op in &ops {
+            if let Op::Put { dst, idx, from, to, .. } = op {
+                let b = &held.get(*idx)[*from..*to];
+                // SAFETY: `plan` made room at `dst`. What the card cannot read by itself the driver has copied when the
+                // call returns; pinned memory stays as long as the store.
+                unsafe { put_async(*dst, b, self.copy)? };
             }
         }
-        Ok(())
+        unsafe { cu::event::record(self.landed[at], self.copy) }.map_err(derr)?;
+        wait(self.pack, self.landed[at])?;
+        for op in &ops {
+            unsafe { tile(c, fx, self.pack, op)? };
+        }
+        unsafe { cu::event::record(self.packed[at], self.pack) }.map_err(derr)
     }
 
     pub(super) fn sync(&self) -> Res<()> {
-        unsafe { cu::stream::synchronize(self.stream) }.map_err(derr)
+        for s in [self.copy, self.pack] {
+            unsafe { cu::stream::synchronize(s) }.map_err(derr)?;
+        }
+        Ok(())
     }
 }
 
 impl Drop for Bus {
     fn drop(&mut self) {
-        // SAFETY: the bus's own stream; nothing runs on it afterwards.
+        let _ = self.sync();
+        // SAFETY: the bus's own streams and events; nothing runs on them afterwards.
         unsafe {
-            let _ = cu::stream::synchronize(self.stream);
-            let _ = cu::stream::destroy(self.stream);
+            for s in [self.copy, self.pack] {
+                let _ = cu::stream::destroy(s);
+            }
+            for e in self.landed.drain(..).chain(self.packed.drain(..)) {
+                let _ = cu::event::destroy(e);
+            }
         }
     }
 }
+
+/// Experts on their way over the bus at once.
+pub(super) const STAGES: usize = 6;
 
 /// Places for experts that only pass through: brought for the layer that asks for them now or next, there until the place
 /// is the one longest out of use. Everything is queued: a copy waits for the last launch that read what was there, a launch
@@ -238,6 +261,8 @@ pub(super) struct Ring {
     /// Experts asked for, and those of them that were here already.
     pub(super) asked: (u64, u64),
     pub(super) pace: Pace,
+    /// How many times the bus has been timed.
+    pub(super) tried: usize,
 }
 
 // SAFETY: plain driver handles, used by the thread that holds the device's lock.
@@ -247,7 +272,7 @@ impl Ring {
     pub(super) fn new(shape: &Shape, slot: usize, count: usize) -> Res<Self> {
         let events = || (0..count).map(|_| cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)).collect::<Res<Vec<_>>>();
         Ok(Self {
-            bus: Bus::new(shape, 4)?,
+            bus: Bus::new(shape, STAGES)?,
             mem: Buf::direct(count * slot)?,
             slot,
             here: events()?,
@@ -258,6 +283,7 @@ impl Ring {
             clock: 0,
             asked: (0, 0),
             pace: Pace::of(shape.bytes()),
+            tried: 0,
         })
     }
 
@@ -298,9 +324,9 @@ impl Ring {
         let Some(at) = (0..self.count()).filter(|&i| !self.busy[i]).min_by_key(|&i| self.used[i]) else { return Ok(None) };
         self.who[at] = usize::MAX;
         // SAFETY: the ring's own events and stream; an event nobody has recorded yet is no wait.
-        unsafe { cs::cuStreamWaitEvent(self.bus.stream, self.through[at], 0) }.result().map_err(derr)?;
+        unsafe { cs::cuStreamWaitEvent(self.bus.pack, self.through[at], 0) }.result().map_err(derr)?;
         self.bus.send(c, fx, held, ids, s, self.base(at))?;
-        unsafe { cu::event::record(self.here[at], self.bus.stream) }.map_err(derr)?;
+        unsafe { cu::event::record(self.here[at], self.bus.pack) }.map_err(derr)?;
         (self.who[at], self.busy[at]) = (key, true);
         self.touch(at);
         Ok(Some(at))
@@ -315,6 +341,13 @@ impl Ring {
     pub(super) fn leave(&mut self, c: &Ctx, at: usize) -> Res<()> {
         self.busy[at] = false;
         c.record_event(self.through[at])
+    }
+
+    /// An expert took `ms` over an otherwise idle bus; the best of the trials counts.
+    pub(super) fn tried_in(&mut self, ms: f32) {
+        self.pace.bus = if self.tried == 0 { ms } else { self.pace.bus.min(ms) };
+        self.tried += 1;
+        tracing::debug!("glm_loop on CUDA: an expert came over the bus in {ms:.3} ms");
     }
 
     /// Nobody waits for the expert at `at` yet: it was brought ahead.

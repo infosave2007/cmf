@@ -2891,6 +2891,19 @@ pub fn tight_card() -> bool {
     TIGHT_CARD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static PACKED_CODES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The model's experts compete for the card's memory: CUDA's tiles pack their rung codes, unless this process has laid out
+/// others already.
+pub(crate) fn note_packed_codes() {
+    PACKED_CODES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn packed_codes() -> bool {
+    PACKED_CODES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub const TIGHT_CHUNK: usize = 128;
 
 /// A prompt of so many rows is worth placing the weights again on such a card (2 to 3 s): read beside the head and the
