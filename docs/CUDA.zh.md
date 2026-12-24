@@ -966,6 +966,30 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 - 草稿数不是固定的：只要该层自身的把握值得一个草稿和一行校验的开销就继续，两项开销都在回答过程中测得。
 - 需要路由画像（`CMF_NC_PROFILE`，见上文）：有了它，不在显卡上的专家会在后台一次读入内存。读完之前，最初的回答要等待磁盘。
 
+### GLM-5.4 在一张 96 GB 显卡上：CUDA 与 Vulkan
+
+GLM-5.4（`glm_loop`：7540 亿参数，78 层，中间 28 层运行两遍，每层 256 个路由专家，每个 token 用 8 个）可在处理器、CUDA 和
+Vulkan 上运行。显卡上放稠密部分、草稿层以及路由画像中最常用的专家；其余专家由处理器在显卡计算的同时计算。现成文件：
+[infosave/GLM-5.4-cmf](https://huggingface.co/infosave/GLM-5.4-cmf)。
+
+原始权重有 780 GB，因此逐层打包：每个部分只需要包含它的分片，最终文件按各部分的清单拼成。
+
+```bash
+# GLM-5.4/：config.json、model.safetensors.index.json、分词器、聊天模板；shards/：第 3 层的分片
+cortiq glmloop-part --config GLM-5.4 --src shards --what 3 --kinds gu4,gu2 -o parts   # 0 ... 77、globals、mtp、vision
+cortiq glmloop-join --config GLM-5.4 --parts parts --kinds common,gu4 --quant q4tp --write -o glm54-q4tp.cmf
+cortiq glmloop-join --config GLM-5.4 --parts parts --kinds common,gu2 --quant q2tp --keep keep.json --write -o glm54-code-q2tp.cmf
+```
+
+`gu4` 的专家为 `q4tp`；`gu2` 为 `q2tp-v2`：gate 和 up 2 位，down 4 位。`--keep` 只保留 JSON 文件为每层列出的专家：
+`{"3": [0, 5, ...], "mtp": [...]}`。
+
+`cortiq serve` 同时回答最多四个对话（`--slots`）。每个对话在显卡上有自己的缓存，取自共用的位置池（`CMF_GLM_POOL`）；最近结束的几个
+对话的缓存会留着，供下一轮使用。所有对话的下一个词元在同一次前向中一起计算，同时等待的提示词也一起读取，短的在前。读取长提示词时，
+其他对话在它的层与层之间继续回答。总速度受处理器限制：每个对话需要各自的专家，不在显卡上的专家由处理器从内存中计算。
+
+放不进上下文的提示词会立即被拒绝（HTTP 400，`context_length_exceeded`）；显卡出错的请求以错误结束，处理器不会从头重算这样的对话。
+
 ## 选项
 
 | 变量 | 含义 |
@@ -1036,12 +1060,15 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_GLM_SLOTS=N` | 显卡上给 GLM-5.4 专家的位置：最多 N 个，默认能放多少放多少 |
 | `CMF_GLM_MOVES=N` | 同时送往显卡的 GLM-5.4 专家数：每一步之后，未命中的专家取代较冷的专家。默认 16；0 保持最初的放置 |
 | `CMF_GLM_TALKS=N` | GLM-5.4 同时回答的对话数（最多 8），每个对话在显卡上有自己的缓存；各对话的下一个 token 由同一次计算得出。默认 1，`cortiq serve` 设为自己的槽位数 |
-| `CMF_GLM_POOL=N` | 所有这些对话合计的位置数：一个窗口；允许多个对话时为两个窗口。在 Vulkan 上缓存是一个 4 GB 的缓冲区，连同草稿层为 29,952 个位置。更大的值会占用专家的位置 |
-| `CMF_GLM_ROWS=N` | GLM-5.4 的提示词一次通过一层的行数：CUDA 为 2048（最多 8192），Vulkan 为 256（即其上限） |
+| `CMF_GLM_POOL=N` | 所有这些对话合计的位置数：默认一个窗口。在 Vulkan 上缓存是一个 4 GB 的缓冲区，连同草稿层为 29,952 个位置。更大的值会占用专家的位置 |
+| `CMF_GLM_ROWS=N` | GLM-5.4 的提示词一次通过一层的行数：CUDA 为 8192，Vulkan 为 256（均为上限）。没有位置的专家在每次通过时都要重新送入，因此行数越少，读提示词越慢；设为 2048 可为专家多留约 100 个位置 |
+| `CMF_GLM_GUESTS=N` | CUDA：供 GLM-5.4 过路专家使用的位置，默认 64。一次通过所需而没有位置的专家，一部分经总线送入这些位置在显卡上计算，其余同时由处理器计算；比例按两者实测的速度分配 |
+| `CMF_GLM_DENSE=N` | CUDA：在 N 个位置以内，提示词的各行与全部键计算得分，索引未选中的部分用掩码屏蔽；超过后则与每 128 行所选位置的并集计算。默认 12288；0 表示每行只读自己选中的位置，与生成 token 时相同 |
+| `CMF_GLM_SCORES_MB=N` | CUDA：每块得分的大小，默认 64（显卡缓存能容纳的量） |
 | `CMF_GLM_MANY=N` | 提示词中从多少行起把专家解包做整块矩阵乘法：CUDA 为 32，Vulkan 为 16 |
 | `CMF_GLM_UNITS=0` | Vulkan：GLM-5.4 的提示词不用显卡的矩阵单元 |
 | `CMF_GLM_PROF=N` | GLM-5.4 各计算核的用时：CUDA 上为每个提示词和每第 N 次少量行的调用，Vulkan 上取 1 为每次调用；会使调用变慢 |
-| `CMF_Q2_HOST=0` | 处理器上的 `q2tp` 行用通用计算核，而不用专门的计算核 |
+| `CMF_Q2_HOST=8`、`CMF_Q2_HOST=0` | 处理器上的 `q2tp` 行：输入取 8 位而不是 16 位（误差 0.3 %，而不是 0.001 %）；用通用计算核代替专门的计算核 |
 | `CMF_GLM_DRAFTS=N`、`CMF_GLM_SPEC=0` | 每轮由 GLM-5.4 自己的草稿层给出 N 个草稿；不用草稿。默认情况下，只要草稿层自身的把握抵得过一个草稿和一行校验的开销就继续，两项开销都在回答时测量 |
 | `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |

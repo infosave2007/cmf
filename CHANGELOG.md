@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the layer, and one file laid out from the parts, with all experts or cut to the ones a list keeps (`--keep`).
 - `cortiq serve` answers up to four GLM-5.4 conversations at a time (CUDA and Vulkan): each has its own caches on the card, their
   next tokens and the prompts that wait together share passes. `CMF_GLM_TALKS` and `CMF_GLM_POOL` set how many and how much.
+- GLM-5.4 on CUDA: the experts without a place on the card are shared between the processor and the bus, so that both end
+  together; up to 12,288 positions the rows of a prompt are scored against all keys at once, beyond that against the union of
+  their picks, and they go through the stack 8,192 at a time. `CMF_GLM_GUESTS`, `CMF_GLM_DENSE` and `CMF_GLM_SCORES_MB` set it.
 - `/health` says how many requests wait for a slot.
 
 ### Changed
