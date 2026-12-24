@@ -407,7 +407,8 @@ fn the_card_answers_as_the_host() {
                 }
             }
             println!("glm_loop [{}]: {near}/{n} drafts as the host's; the host a rounding away: {own}/{n}", tag("drafts"));
-            if near + 5 < if small { n } else { own } {
+            // weights of the full size: over sixteen roundings of theirs the host agreed with itself in 10 to 19 of the 20
+            if near < if small { n - 5 } else { n * 2 / 5 } {
                 println!("  !! drafts");
                 BAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
