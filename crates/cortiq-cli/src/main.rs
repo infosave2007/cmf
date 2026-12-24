@@ -1829,55 +1829,11 @@ enum Commands {
     /// GLM-5.4 by parts: pack one layer (or the globals, the draft layer, the
     /// vision tower) of the MXFP8 release into payload files with a manifest
     /// beside each, from the shards that hold it.
-    GlmloopPart {
-        /// Directory with the shards that hold this part
-        #[arg(long)]
-        src: String,
-        /// Directory with config.json and model.safetensors.index.json
-        #[arg(long)]
-        config: String,
-        /// A layer number, globals, mtp or vision
-        #[arg(long)]
-        what: String,
-        /// Codecs of the experts' gate/up projections to write
-        #[arg(long, value_delimiter = ',', default_value = "gu4,gu2")]
-        kinds: Vec<String>,
-        #[arg(short, long)]
-        output: String,
-    },
+    GlmloopPart(glmloop_pack::PartCli),
     /// GLM-5.4 by parts: lay a finished .cmf out from the parts' manifests
     /// (OUT.head, OUT.tail, OUT.inline and OUT.plan.json with the byte ranges
     /// between them), or write it with --write.
-    GlmloopJoin {
-        /// Directory with config.json, the tokenizer and the chat template
-        #[arg(long)]
-        config: String,
-        /// Directory with the manifests (and the payloads, with --write)
-        #[arg(long)]
-        parts: String,
-        /// Part kinds; a later one's tensors replace an earlier one's
-        #[arg(long, value_delimiter = ',', default_value = "common,gu4")]
-        kinds: Vec<String>,
-        /// The profile's name in the header
-        #[arg(long, default_value = "q4tp")]
-        quant: String,
-        /// Expert cut: {"<layer>": [kept expert ids], "mtp": [...]}
-        #[arg(long)]
-        keep: Option<String>,
-        /// What the cut was chosen by (recorded in the header)
-        #[arg(long)]
-        keep_note: Option<String>,
-        /// Leave the draft layer out
-        #[arg(long, default_value_t = false)]
-        no_mtp: bool,
-        /// Leave the vision tower out
-        #[arg(long, default_value_t = false)]
-        no_vision: bool,
-        #[arg(long, default_value_t = false)]
-        write: bool,
-        #[arg(short, long)]
-        output: String,
-    },
+    GlmloopJoin(glmloop_pack::JoinCli),
     /// SFq for the routed experts of a Hy4-flash file (hy_v4_flash): the
     /// calibration capture on the CUDA hybrid (`--capture-only`), then per
     /// routed FFN the channel scale of the latent input, GPTQ of every
@@ -5940,24 +5896,8 @@ async fn cortiq_main() -> anyhow::Result<()> {
         }
         #[cfg(not(feature = "gpu"))]
         Commands::QuantizeMoe { .. } => Err(anyhow::anyhow!("quantize-moe needs a build with the gpu feature")),
-        Commands::GlmloopPart { src, config, what, kinds, output } => {
-            for k in &kinds {
-                anyhow::ensure!(matches!(k.as_str(), "gu4" | "gu2"), "--kinds {k}: gu4 or gu2");
-            }
-            glmloop_pack::part(src.as_ref(), config.as_ref(), glmloop_pack::What::parse(&what)?, &kinds, output.as_ref())
-        }
-        Commands::GlmloopJoin { config, parts, kinds, quant, keep, keep_note, no_mtp, no_vision, write, output } => glmloop_pack::join(&glmloop_pack::JoinOpts {
-            config_dir: config.as_ref(),
-            parts: parts.as_ref(),
-            kinds: &kinds,
-            quant: &quant,
-            keep: keep.as_deref().map(std::path::Path::new),
-            keep_note: keep_note.as_deref(),
-            mtp: !no_mtp,
-            vision: !no_vision,
-            output: output.as_ref(),
-            write,
-        }),
+        Commands::GlmloopPart(args) => glmloop_pack::run_part(args),
+        Commands::GlmloopJoin(args) => glmloop_pack::run_join(args),
         #[cfg(feature = "gpu")]
         Commands::Hy4Sfq { calib_model, capture, capture_only, calib, tokens, window, hf, bf16, target, alpha, refine, ridge, refine_q4tp, lambda, min_rows, threads, layers } => {
             let layers = match layers.as_deref() {
@@ -15633,7 +15573,7 @@ mod tests {
         // The full command tree needs the main CLI's larger stack in debug.
         let cli = std::thread::Builder::new()
             .name("moss-imagine-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq", "imagine", "moss.cmf", "--layout", "{\"summary\":\"cat\"}",
@@ -15678,7 +15618,7 @@ mod tests {
         // the actual parser and every assertion (and other tests) unchanged.
         let cli = std::thread::Builder::new()
             .name("mimo-cli-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq", "run", "text.cmf", "--prompt", "describe",
@@ -15710,7 +15650,7 @@ mod tests {
         let parse = |args: &'static [&'static str]| {
             std::thread::Builder::new()
                 .name("quantize-moe-parser".into())
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(COMMAND_STACK)
                 .spawn(move || Cli::try_parse_from(args).map(|_| ()).map_err(|e| e.kind()))
                 .unwrap()
                 .join()
@@ -15728,7 +15668,7 @@ mod tests {
     fn convert_also_output_profiles_parse() {
         let cli = std::thread::Builder::new()
             .name("convert-also-output-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -15770,7 +15710,7 @@ mod tests {
     fn convert_blr_options_parse() {
         let cli = std::thread::Builder::new()
             .name("convert-blr-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -16133,7 +16073,7 @@ mod tests {
         // duplicating its default in a helper.
         let cli = std::thread::Builder::new()
             .name("teacher-data-disable-mtp-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -16185,7 +16125,7 @@ mod tests {
     fn compact_three_argument_form_is_the_simple_mtp_recipe() {
         let cli = std::thread::Builder::new()
             .name("compact-simple-mtp-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -16292,7 +16232,7 @@ mod tests {
     fn compact_legacy_rewrite_form_stays_available() {
         let cli = std::thread::Builder::new()
             .name("compact-legacy-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",
@@ -16371,7 +16311,7 @@ mod tests {
     fn mtp_compact_parser_accepts_reusable_teacher_data_recipe() {
         let cli = std::thread::Builder::new()
             .name("mtp-compact-auto-parser".into())
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(COMMAND_STACK)
             .spawn(|| {
                 Cli::try_parse_from([
                     "cortiq",

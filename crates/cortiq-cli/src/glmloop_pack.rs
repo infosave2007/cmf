@@ -654,6 +654,85 @@ fn header(o: &JoinOpts, config: &Value, n_exp: usize, kept_ids: serde_json::Map<
     })
 }
 
+/// `cortiq glmloop-part` arguments: a struct of its own (not fields of the `Commands` variant), so that `main`'s parse and
+/// dispatch frames stay small.
+#[derive(clap::Args, Debug)]
+pub(crate) struct PartCli {
+    /// Directory with the shards that hold this part
+    #[arg(long)]
+    src: String,
+    /// Directory with config.json and model.safetensors.index.json
+    #[arg(long)]
+    config: String,
+    /// A layer number, globals, mtp or vision
+    #[arg(long)]
+    what: String,
+    /// Codecs of the experts' gate/up projections to write
+    #[arg(long, value_delimiter = ',', default_value = "gu4,gu2")]
+    kinds: Vec<String>,
+    #[arg(short, long)]
+    output: String,
+}
+
+/// `cortiq glmloop-part`.
+#[inline(never)]
+pub(crate) fn run_part(a: PartCli) -> anyhow::Result<()> {
+    for k in &a.kinds {
+        ensure!(matches!(k.as_str(), "gu4" | "gu2"), "--kinds {k}: gu4 or gu2");
+    }
+    part(a.src.as_ref(), a.config.as_ref(), What::parse(&a.what)?, &a.kinds, a.output.as_ref())
+}
+
+/// `cortiq glmloop-join` arguments (a struct of its own, as `PartCli`).
+#[derive(clap::Args, Debug)]
+pub(crate) struct JoinCli {
+    /// Directory with config.json, the tokenizer and the chat template
+    #[arg(long)]
+    config: String,
+    /// Directory with the manifests (and the payloads, with --write)
+    #[arg(long)]
+    parts: String,
+    /// Part kinds; a later one's tensors replace an earlier one's
+    #[arg(long, value_delimiter = ',', default_value = "common,gu4")]
+    kinds: Vec<String>,
+    /// The profile's name in the header
+    #[arg(long, default_value = "q4tp")]
+    quant: String,
+    /// Expert cut: {"<layer>": [kept expert ids], "mtp": [...]}
+    #[arg(long)]
+    keep: Option<String>,
+    /// What the cut was chosen by (recorded in the header)
+    #[arg(long)]
+    keep_note: Option<String>,
+    /// Leave the draft layer out
+    #[arg(long, default_value_t = false)]
+    no_mtp: bool,
+    /// Leave the vision tower out
+    #[arg(long, default_value_t = false)]
+    no_vision: bool,
+    #[arg(long, default_value_t = false)]
+    write: bool,
+    #[arg(short, long)]
+    output: String,
+}
+
+/// `cortiq glmloop-join`.
+#[inline(never)]
+pub(crate) fn run_join(a: JoinCli) -> anyhow::Result<()> {
+    join(&JoinOpts {
+        config_dir: a.config.as_ref(),
+        parts: a.parts.as_ref(),
+        kinds: &a.kinds,
+        quant: &a.quant,
+        keep: a.keep.as_deref().map(Path::new),
+        keep_note: a.keep_note.as_deref(),
+        mtp: !a.no_mtp,
+        vision: !a.no_vision,
+        output: a.output.as_ref(),
+        write: a.write,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
