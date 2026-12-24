@@ -25,6 +25,7 @@ use crate::dory::{Attend, DoryCfg, DoryO1, ExactRows, FarCtx, KvMode, KvSlot, Wa
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
 use cortiq_core::{CmfModel, Dory2Config, ModelArch};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const ARCH: &str = "dory2";
@@ -165,6 +166,7 @@ pub struct Dory2State {
     pub mark: Option<(usize, Vec<Vec<RecState>>)>,
     /// The sequence's tokens: what the host reads again when a device gives up halfway.
     pub fed: Vec<u32>,
+    pub drafts: Drafts,
     scratch: Scratch,
 }
 
@@ -175,6 +177,8 @@ impl Dory2State {
         self.mark = None;
         self.pos = 0;
         self.fed.clear();
+        self.drafts.forget();
+        self.drafts = Drafts::default();
     }
 
     /// Go back to the mark at `n`; the rows after it are forgotten. False: no mark is there.
@@ -191,6 +195,79 @@ impl Dory2State {
         }
         self.pos = n;
         true
+    }
+}
+
+/// Rows after a guess: a device's pass costs the same for up to four rows, so an answer's step takes along what
+/// followed the last tokens where they stood before. A guess that holds is an answer already computed: the row's logits
+/// are those of the plain step, sampled or not.
+#[derive(Default)]
+pub struct Drafts {
+    /// The last place after two and after three tokens, over `seen` tokens of the text.
+    pairs: HashMap<[u32; 2], usize>,
+    triples: HashMap<[u32; 3], usize>,
+    seen: usize,
+    /// The guessed tokens from position `at` on, and the logits after each.
+    at: usize,
+    ids: Vec<u32>,
+    logits: Vec<f32>,
+    pub asked: usize,
+    pub held: usize,
+}
+
+impl Drafts {
+    /// The logits after `id` at `pos` when it was guessed.
+    pub fn take(&mut self, id: u32, pos: usize) -> Option<Vec<f32>> {
+        let i = pos.checked_sub(self.at)?;
+        if self.ids.get(i) != Some(&id) {
+            self.ids.clear();
+            return None;
+        }
+        let v = self.logits.len() / self.ids.len();
+        self.held += 1;
+        Some(self.logits[i * v..(i + 1) * v].to_vec())
+    }
+
+    /// What a pass from position `at` on said after the guesses.
+    pub fn put(&mut self, at: usize, ids: &[u32], logits: Vec<f32>) {
+        self.asked += ids.len();
+        (self.at, self.ids, self.logits) = (at, ids.to_vec(), logits);
+    }
+
+    pub fn forget(&mut self) {
+        if self.asked > 0 {
+            tracing::info!("dory2: {} of {} guessed rows held", self.held, self.asked);
+        }
+        self.ids.clear();
+        (self.asked, self.held) = (0, 0);
+    }
+
+    /// Up to `n` tokens that may follow `text`.
+    pub fn guess(&mut self, text: &[u32], n: usize) -> Vec<u32> {
+        if self.seen > text.len() {
+            self.pairs.clear();
+            self.triples.clear();
+            self.seen = 0;
+        }
+        let len = text.len();
+        // the places before the last token: what follows it is the question
+        for i in self.seen.max(2)..len {
+            self.pairs.insert([text[i - 2], text[i - 1]], i);
+            if i > 2 {
+                self.triples.insert([text[i - 3], text[i - 2], text[i - 1]], i);
+            }
+        }
+        self.seen = len;
+        let mut out: Vec<u32> = Vec::with_capacity(n);
+        if len < 3 {
+            return out;
+        }
+        let last = [text[len - 3], text[len - 2], text[len - 1]];
+        if let Some(&p) = self.triples.get(&last).or_else(|| self.pairs.get(&[last[1], last[2]])) {
+            // a place near the end repeats what is between
+            out.extend((0..n).map(|i| text[p + i % (len - p)]));
+        }
+        out
     }
 }
 

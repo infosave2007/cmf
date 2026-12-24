@@ -18,7 +18,7 @@ pub(super) const BIG: usize = 512;
 
 /// Key blocks a row's attention may split into (`attn_rb` keeps it under 130),
 /// and one more for a far field's.
-const NBCAP: usize = 192;
+pub(super) const NBCAP: usize = 192;
 
 /// A prompt read whole (`CMF_DORY_BIG=0`, or every row's logits wanted) seals
 /// before it ends at this length: its full layers' rows are on the card until
@@ -47,7 +47,7 @@ impl Slot {
     fn new(cap: usize, ring: usize, kv_row: usize) -> Res<Self> {
         Ok(Self { k: Buf::new(cap * kv_row * 2)?, v: Buf::new(cap * kv_row * 2)?, cap, ring })
     }
-    fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         (self.k.bytes + self.v.bytes) as u64
     }
 }
@@ -164,6 +164,7 @@ type FarDev = ([u64; 7], usize, f32, bool);
 type SlotRows = (usize, usize, Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// The kernels of `dory.cu` the launches here use (its HPK and HD are the model's).
+#[derive(Clone, Copy)]
 pub(super) struct AttFx {
     pub attn: cs::CUfunction,
     pub finish_m: cs::CUfunction,
@@ -217,6 +218,28 @@ pub(super) struct AttBig {
     fnum: Buf,
 }
 
+/// The attention's working buffers: of no sequence, whoever has the card uses them.
+pub(super) struct AttWork {
+    /// The rows' queries `[kv head][row][head of the group][hd]`.
+    pub qg: Buf,
+    pub s: Buf,
+    pub s_keys: usize,
+    pub mx: Buf,
+    pub pp: Buf,
+    pub ee: Buf,
+    pub big: Option<AttBig>,
+}
+
+impl AttWork {
+    /// For calls of up to `rows` rows; `few`: the split-K kernels' buffers too.
+    pub fn new(cf: &DoryCfg, rows: usize, few: bool) -> Res<Self> {
+        let qs = cf.nh * cf.hd;
+        let f4 = |n: usize| Buf::new(n * 4);
+        let k = if few { CHUNK * NBCAP } else { 1 };
+        Ok(Self { qg: f4(rows * qs)?, s: f4(64)?, s_keys: 0, mx: f4(k * cf.nh)?, pp: f4(k * qs)?, ee: f4(k * cf.nh)?, big: None })
+    }
+}
+
 /// One sequence's attention on the card.
 pub(super) struct Kv {
     pub id: u64,
@@ -225,18 +248,10 @@ pub(super) struct Kv {
     pub slots: Vec<Vec<Slot>>,
     /// The full layers' ordinals.
     pub full: Vec<usize>,
-    /// The rows' queries `[kv head][row][head of the group][hd]`.
-    pub qg: Buf,
-    pub s: Buf,
-    pub s_keys: usize,
-    pub mx: Buf,
-    pub pp: Buf,
-    pub ee: Buf,
     /// A sealed layer's call record.
     pub ci: Buf,
     /// The call's record the kernels read their positions from: [0] pos0.
     pub cr: Buf,
-    pub big: Option<AttBig>,
     pub sealed: bool,
     pub o1_refused: bool,
     pub seal_epoch: u64,
@@ -276,24 +291,15 @@ pub(super) struct RowCall {
 
 impl Kv {
     /// `held` rows' bytes of every full slot (K, V and the query trace) set how long a prompt reads exact.
-    pub fn new(fx: AttFx, hfx: Arc<HFuncs>, cf: &DoryCfg, attn_layers: usize, full: Vec<usize>, row_bytes: u64, c: &Ctx) -> Res<Self> {
-        let qs = cf.nh * cf.hd;
-        let f4 = |n: usize| Buf::new(n * 4);
+    pub fn new(fx: AttFx, hfx: Arc<HFuncs>, attn_layers: usize, full: Vec<usize>, row_bytes: u64, c: &Ctx) -> Res<Self> {
         Ok(Self {
             id: 0,
             fx,
             hfx,
             slots: (0..attn_layers).map(|_| Vec::new()).collect(),
             full,
-            qg: f4(BIG * qs)?,
-            s: f4(64)?,
-            s_keys: 0,
-            mx: f4(CHUNK * cf.nh * NBCAP)?,
-            pp: f4(CHUNK * NBCAP * qs)?,
-            ee: f4(CHUNK * NBCAP * cf.nh)?,
             ci: Buf::new(64)?,
             cr: Buf::new(64)?,
-            big: None,
             sealed: false,
             o1_refused: false,
             seal_epoch: 0,
@@ -372,11 +378,11 @@ impl Kv {
     // -------------------------------------------------- a prompt chunk by GEMMs
 
     /// Opens a chunk of `b` rows at `pos` ([`Self::prepare`] first). `window`: the widest windowed layer's.
-    pub fn big_begin(&mut self, c: &Ctx, cf: &DoryCfg, window: usize, pos: usize, b: usize) -> Res<BigCall> {
+    pub fn big_begin(&self, c: &Ctx, w: &mut AttWork, cf: &DoryCfg, window: usize, pos: usize, b: usize) -> Res<BigCall> {
         let (nh, qs) = (cf.nh, cf.nh * cf.hd);
-        if self.big.is_none() {
+        if w.big.is_none() {
             let win = window + BIG;
-            self.big = Some(AttBig {
+            w.big = Some(AttBig {
                 qgh: Buf::new(BIG * qs * 2)?,
                 aog: Buf::new(BIG * qs * 4)?,
                 isum: Buf::new(BIG * nh * 4)?,
@@ -413,7 +419,7 @@ impl Kv {
         while bn_max > 16 && !fit(bn_max) {
             bn_max = bn_max.div_ceil(2);
         }
-        let bg = self.big.as_mut().unwrap();
+        let bg = w.big.as_mut().unwrap();
         let need = keys * bn_max * nh;
         if need > bg.bcap {
             c.sync()?;
@@ -441,11 +447,11 @@ impl Kv {
     /// The chunk's attention into `ao` (f16 `[row][nh * hd]`) once the queries and K, V are written. `last`: this
     /// pass's rows stay in the slot (a last-loop cache writes the earlier passes' over). `gate` 0: none.
     #[allow(clippy::too_many_arguments)]
-    pub fn big_attend(&self, c: &Ctx, cf: &DoryCfg, call: &BigCall, a: &AttLayer, sl: usize, last: bool, gate: u64, ao: u64) -> Res<()> {
+    pub fn big_attend(&self, c: &Ctx, w: &AttWork, cf: &DoryCfg, call: &BigCall, a: &AttLayer, sl: usize, last: bool, gate: u64, ao: u64) -> Res<()> {
         let (nh, nk, hd) = (cf.nh, cf.nk, cf.hd);
         let (qs, kvs, hpk) = (nh * hd, nk * hd, nh / nk);
         let (pos, b, bn_max) = (call.pos, call.b, call.bn_max);
-        let (hfx, bg) = (&*self.hfx, self.big.as_ref().unwrap());
+        let (hfx, bg) = (&*self.hfx, w.big.as_ref().unwrap());
         let (nh_i, b_i, one) = (nh as i32, b as i32, 1i32);
         let (lda, grow) = (kvs, hpk * hd);
         let n_ao = (b * qs) as u64;
@@ -460,7 +466,7 @@ impl Kv {
             if far_on {
                 let (m_i, rf) = (f.m as i32, f.rect as i32);
                 unsafe {
-                    c.launch(hfx.far_rows, (nh as u32, b as u32), 256, 0, kargs!(self.qg.ptr, kt, mu, mz, th, bg.fm.ptr, bg.fz.ptr, bg.fnum.ptr, m_i, nh_i, f.scale, rf, b_i))?;
+                    c.launch(hfx.far_rows, (nh as u32, b as u32), 256, 0, kargs!(w.qg.ptr, kt, mu, mz, th, bg.fm.ptr, bg.fz.ptr, bg.fnum.ptr, m_i, nh_i, f.scale, rf, b_i))?;
                 }
             }
             let col_base = pos - n0;
@@ -493,7 +499,7 @@ impl Kv {
             if last {
                 if let Some(ar) = self.arch.as_ref() {
                     let i = ar.slots.iter().position(|s| (s.ord, s.sl) == (a.ord, sl)).ok_or("an archived slot missing")?;
-                    unsafe { stage_rows(c, ar, i, kp, vp, n0, b, self.qg.ptr, nh, nk, hd, pos)? };
+                    unsafe { stage_rows(c, ar, i, kp, vp, n0, b, w.qg.ptr, nh, nk, hd, pos)? };
                     call.caps.borrow_mut().push((i, b, kept_queries(pos, b)));
                 }
                 unsafe { f.commit(c, hfx, b, nh, nk, kvs)? };
@@ -583,17 +589,17 @@ impl Kv {
     /// far fields' call records, made once per sealed slot: a token's row takes its window slot now (the oldest row
     /// into the far sums first, once the window is full); several rows (a prompt's last ones) go after the near rows,
     /// read by the rows after them as a verify window's on the hybrid arm, and enter the window once the call is done.
-    pub fn rows_begin(&mut self, c: &Ctx, cf: &DoryCfg, window: usize, pos: usize, k: usize) -> Res<RowCall> {
+    pub fn rows_begin(&mut self, c: &Ctx, w: &mut AttWork, cf: &DoryCfg, window: usize, pos: usize, k: usize) -> Res<RowCall> {
         // a row's keys are bounded by its slot: a sliding layer's window, a full
         // layer's capacity (or the near field once sealed), so a recorded graph
         // covers every position up to them
         let full_bound = self.slots.iter().flatten().filter(|s| s.ring == 0).map(|s| s.cap).max().unwrap_or(0);
         let keys = full_bound.max(window).max(if self.sealed { crate::dory::MAX_NEAR } else { 0 });
-        if keys > self.s_keys {
-            let cap = keys.next_multiple_of(4096).max(self.s_keys * 2);
+        if keys > w.s_keys {
+            let cap = keys.next_multiple_of(4096).max(w.s_keys * 2);
             c.sync()?;
-            self.s = Buf::new(CHUNK * cf.nh * cap * 4)?;
-            self.s_keys = cap;
+            w.s = Buf::new(CHUNK * cf.nh * cap * 4)?;
+            w.s_keys = cap;
         }
         unsafe { cu::memcpy_htod_async(self.cr.ptr, &[pos as i32, k as i32], c.stream).map_err(derr)? };
         let mut call = RowCall { pos, k, far_ci: HashMap::new(), o1: HashMap::new() };
@@ -610,7 +616,7 @@ impl Kv {
                 if o.win_len + k > o.w + SEAL_ROWS || k > o.w {
                     return Err(format!("{k} rows after {base} near rows of a far field"));
                 }
-                ([base as i32, base as i32, attn_rb(base + k) as i32, self.s_keys as i32, NBCAP as i32, 1, base as i32, (o.far_len > 0) as i32], false)
+                ([base as i32, base as i32, attn_rb(base + k) as i32, w.s_keys as i32, NBCAP as i32, 1, base as i32, (o.far_len > 0) as i32], false)
             } else {
                 let full = o.win_len == o.w;
                 let row = o.ns + if full { o.win_head } else { o.win_len };
@@ -622,7 +628,7 @@ impl Kv {
                 }
                 let keys = o.ns + o.win_len;
                 // a full ring's evicted row goes into the far sums first
-                ([(keys - 1) as i32, row as i32, attn_rb(keys) as i32, self.s_keys as i32, NBCAP as i32, 1, row as i32, (o.far_len > 0) as i32], full)
+                ([(keys - 1) as i32, row as i32, attn_rb(keys) as i32, w.s_keys as i32, NBCAP as i32, 1, row as i32, (o.far_len > 0) as i32], full)
             };
             call.far_ci.insert((ord, sl), (at, rec, evict));
             ci_host.extend_from_slice(&rec);
@@ -653,28 +659,41 @@ impl Kv {
         Ok(Target { k: lb[0], v: lb[1], qtr: 0, at: 0, ring: 0, fci: cip })
     }
 
+    /// Where rows from position `pos` on go in slot `sl` of a full layer: K, V, the kept queries (0: none), the first row's
+    /// place, and whether the slot holds every row (false: a far field, `call` its call).
+    pub fn rows_place(&self, call: Option<&RowCall>, a: &AttLayer, sl: usize, pos: usize) -> Res<(u64, u64, u64, usize, bool)> {
+        let Some(call) = call else {
+            let s = &self.slots[a.ord][sl];
+            return Ok((s.k.ptr, s.v.ptr, self.qtrace.get(&(a.ord, sl)).map_or(0, |b| b.0.ptr), pos, true));
+        };
+        let rec = call.far_ci.get(&(a.ord, sl)).ok_or("no call record for a sealed slot")?.1;
+        let lb = call.o1.get(&(a.ord, sl)).ok_or("a sealed slot without its far field")?.0;
+        Ok((lb[0], lb[1], 0, rec[1] as usize, false))
+    }
+
     /// The rows' attention as the output projection's planes `out` (`[row][nh * hd]`).
+    /// `qg`: the queries of its first row in the work buffer.
     #[allow(clippy::too_many_arguments)]
-    pub fn rows_attend(&self, c: &Ctx, cf: &DoryCfg, call: &RowCall, a: &AttLayer, sl: usize, gate: u64, out: &Planes) -> Res<()> {
+    pub fn rows_attend(&self, c: &Ctx, w: &AttWork, cf: &DoryCfg, call: &RowCall, a: &AttLayer, sl: usize, qg: u64, gate: u64, out: &Planes) -> Res<()> {
         let (hfx, k) = (&*self.hfx, call.k);
         let (nh, nk) = (cf.nh, cf.nk);
         let (k_i, nh_i, nk_i, st_i, scale) = (k as i32, nh as i32, nk as i32, out.stride as i32, cf.attn_scale);
         if self.sealed && a.ring == 0 {
-            let (cio, w, _) = call.far_ci.get(&(a.ord, sl)).ok_or("no call record for a sealed slot")?;
+            let (cio, rec, _) = call.far_ci.get(&(a.ord, sl)).ok_or("no call record for a sealed slot")?;
             let (lb, fm, fscale, frect) = call.o1.get(&(a.ord, sl)).ok_or("a sealed slot without its far field")?;
             let cip = self.ci.ptr + cio;
             let (fm_i, frect_i, r0, nul) = (*fm as i32, *frect as i32, 0i32, 0u64);
-            let (n0_i, rb_i, ncap_i, nbcap_i) = (w[0], w[2], w[3], w[4]);
-            let nblk = (self.s_keys / rb_i as usize).min(NBCAP - 1) as u32;
+            let (n0_i, rb_i, ncap_i, nbcap_i) = (rec[0], rec[2], rec[3], rec[4]);
+            let nblk = (w.s_keys / rb_i as usize).min(NBCAP - 1) as u32;
             return unsafe {
-                c.launch_3d(hfx.scores, (nblk, nk as u32, k as u32), 256, 0, kargs!(self.qg.ptr, lb[0], self.s.ptr, self.mx.ptr, n0_i, r0, nk_i, scale, rb_i, ncap_i, nbcap_i, k_i, cip, nul, r0, r0))?;
+                c.launch_3d(hfx.scores, (nblk, nk as u32, k as u32), 256, 0, kargs!(qg, lb[0], w.s.ptr, w.mx.ptr, n0_i, r0, nk_i, scale, rb_i, ncap_i, nbcap_i, k_i, cip, nul, r0, r0))?;
                 if k == 1 {
-                    c.launch(hfx.far_prep, (nh as u32, 1), 256, 0, kargs!(self.qg.ptr, lb[2], lb[4], lb[5], lb[6], self.mx.ptr, self.pp.ptr, self.ee.ptr, cip, fm_i, nh_i, *fscale, frect_i))?;
+                    c.launch(hfx.far_prep, (nh as u32, 1), 256, 0, kargs!(qg, lb[2], lb[4], lb[5], lb[6], w.mx.ptr, w.pp.ptr, w.ee.ptr, cip, fm_i, nh_i, *fscale, frect_i))?;
                 } else {
-                    c.launch(hfx.far_prep_b, (nh as u32, k as u32), 256, 0, kargs!(self.qg.ptr, lb[2], lb[4], lb[5], lb[6], self.mx.ptr, self.pp.ptr, self.ee.ptr, cip, fm_i, nh_i, *fscale, frect_i, k_i))?;
+                    c.launch(hfx.far_prep_b, (nh as u32, k as u32), 256, 0, kargs!(qg, lb[2], lb[4], lb[5], lb[6], w.mx.ptr, w.pp.ptr, w.ee.ptr, cip, fm_i, nh_i, *fscale, frect_i, k_i))?;
                 }
-                c.launch_3d(hfx.values, (nblk, nk as u32, k as u32), 256, 0, kargs!(self.s.ptr, self.mx.ptr, lb[1], self.pp.ptr, self.ee.ptr, n0_i, r0, nk_i, rb_i, ncap_i, nbcap_i, k_i, cip, nul, nul, r0, r0))?;
-                c.launch(hfx.finish, (nh as u32, k as u32), 256, 0, kargs!(self.pp.ptr, self.ee.ptr, gate, out.p0, out.p1, out.p1, st_i, n0_i, rb_i, nh_i, nbcap_i, cip, nul))
+                c.launch_3d(hfx.values, (nblk, nk as u32, k as u32), 256, 0, kargs!(w.s.ptr, w.mx.ptr, lb[1], w.pp.ptr, w.ee.ptr, n0_i, r0, nk_i, rb_i, ncap_i, nbcap_i, k_i, cip, nul, nul, r0, r0))?;
+                c.launch(hfx.finish, (nh as u32, k as u32), 256, 0, kargs!(w.pp.ptr, w.ee.ptr, gate, out.p0, out.p1, out.p1, st_i, n0_i, rb_i, nh_i, nbcap_i, cip, nul))
             };
         }
         let slot = &self.slots[a.ord][sl];
@@ -684,34 +703,39 @@ impl Kv {
         let nblk = bound.div_ceil(rb) as u32;
         let (pos_i, cap_i, win_i, rb_i, nbcap_i, crp) = (call.pos as i32, slot.ring as i32, a.window as i32, rb as i32, NBCAP as i32, self.cr.ptr);
         unsafe {
-            c.launch_3d(self.fx.attn, (k as u32, nblk, nk as u32), 256, 0, kargs!(self.qg.ptr, slot.k.ptr, slot.v.ptr, self.pp.ptr, self.ee.ptr, self.mx.ptr, pos_i, cap_i, win_i, nk_i, scale, rb_i, nbcap_i, k_i, crp))?;
-            c.launch(self.fx.finish_m, (nh as u32, k as u32), 256, 0, kargs!(self.pp.ptr, self.ee.ptr, self.mx.ptr, gate, out.p0, out.p1, st_i, pos_i, win_i, rb_i, nh_i, nbcap_i, crp))
+            c.launch_3d(self.fx.attn, (k as u32, nblk, nk as u32), 256, 0, kargs!(qg, slot.k.ptr, slot.v.ptr, w.pp.ptr, w.ee.ptr, w.mx.ptr, pos_i, cap_i, win_i, nk_i, scale, rb_i, nbcap_i, k_i, crp))?;
+            c.launch(self.fx.finish_m, (nh as u32, k as u32), 256, 0, kargs!(w.pp.ptr, w.ee.ptr, w.mx.ptr, gate, out.p0, out.p1, st_i, pos_i, win_i, rb_i, nh_i, nbcap_i, crp))
         }
     }
 
     /// Several rows written after the near rows go into the window (the last pass's on the last-loop cache: the
     /// earlier ones were written over).
     pub fn rows_end(&self, c: &Ctx, cf: &DoryCfg, call: &RowCall) -> Res<()> {
-        if !self.sealed || call.k == 1 {
+        if call.k == 1 { Ok(()) } else { self.rows_enter(c, cf, call.k) }
+    }
+
+    /// The first `k` of the rows that lie after a sealed slot's near rows enter its window.
+    pub fn rows_enter(&self, c: &Ctx, cf: &DoryCfg, k: usize) -> Res<()> {
+        if !self.sealed {
             return Ok(());
         }
         let mut st = c.st.lock().unwrap();
         for &(ord, sl) in &self.far {
             let o = st.hyb.o1.get_mut(&(self.id, ord * 16 + sl)).ok_or("a sealed slot without its far field")?;
             let mut f = FarCur::of(o);
-            unsafe { f.commit(c, &self.hfx, call.k, cf.nh, cf.nk, cf.nk * cf.hd)? };
+            unsafe { f.commit(c, &self.hfx, k, cf.nh, cf.nk, cf.nk * cf.hd)? };
             f.store(o);
         }
         Ok(())
     }
 
     /// The pointers a recorded call holds: a graph replays while they do.
-    pub fn sig(&self, call: &RowCall) -> Vec<u64> {
+    pub fn sig(&self, w: &AttWork, call: &RowCall) -> Vec<u64> {
         let mut v: Vec<u64> = self.slots.iter().flatten().flat_map(|s| [s.k.ptr, s.v.ptr, s.cap as u64]).collect();
         let mut tr: Vec<_> = self.qtrace.iter().map(|(&(o, s), b)| ((o * 16 + s) as u64, b.0.ptr)).collect();
         tr.sort_unstable();
         v.extend(tr.into_iter().flat_map(|(a, b)| [a, b]));
-        v.extend([self.s.ptr, self.s_keys as u64, self.ci.ptr, self.sealed as u64]);
+        v.extend([w.s.ptr, w.s_keys as u64, self.ci.ptr, self.sealed as u64]);
         let mut fc: Vec<_> = call.far_ci.iter().map(|(&(o, s), &(off, _, ins))| ((o * 16 + s) as u64, off, ins as u64)).collect();
         fc.sort_unstable();
         v.extend(fc.into_iter().flat_map(|(a, b, i)| [a, b, i]));
@@ -761,12 +785,12 @@ impl Kv {
     /// After the rows up to `rows`: the seal when it is due. At a prompt's end its rows go exact first; a long one
     /// seals after its prefix (or, read whole, before its rows outgrow the card). A refused seal only costs the
     /// layers their far field: they stay exact.
-    pub fn after(&mut self, c: &Ctx, m: &FarCtx, s: &Stages, rows: usize) {
+    pub fn after(&mut self, c: &Ctx, w: &mut AttWork, m: &FarCtx, s: &Stages, rows: usize) {
         let Some(o1) = s.o1.filter(|_| !self.sealed && !self.o1_refused) else { return };
         let early = s.staged && rows == s.seal_at;
         if (early || rows == s.end || rows >= SEAL_MAX)
             && rows >= s.seal_at
-            && let Err(e) = seal(c, self, m, o1, rows, early)
+            && let Err(e) = seal(c, self, w, m, o1, rows, early)
         {
             tracing::warn!("dory on CUDA: no far field ({e}), the full layers stay exact");
             self.o1_refused = true;
@@ -919,7 +943,7 @@ fn full_slots(d: &Kv) -> Vec<(usize, usize)> {
 /// (`pick_exact_rows`), the far fields go up (`far_up`) and the exact rows are
 /// freed. After a prefix whose file chooses exact rows the rows go on to an
 /// archive, for the far field to be built again over all of them (`rebuild`).
-fn seal(c: &Ctx, d: &mut Kv, m: &FarCtx, o1: crate::dory::DoryO1, rows: usize, early: bool) -> Res<()> {
+fn seal(c: &Ctx, d: &mut Kv, w: &mut AttWork, m: &FarCtx, o1: crate::dory::DoryO1, rows: usize, early: bool) -> Res<()> {
     let cf = m.cfg;
     let (nh, nk, hd) = (cf.nh, cf.nk, cf.hd);
     if cf.full_window.is_some() {
@@ -987,7 +1011,7 @@ fn seal(c: &Ctx, d: &mut Kv, m: &FarCtx, o1: crate::dory::DoryO1, rows: usize, e
         *s = n;
     }
     d.qtrace.clear();
-    if let Some(bg) = d.big.as_mut() {
+    if let Some(bg) = w.big.as_mut() {
         bg.bs = Buf::new(64)?;
         bg.bp = Buf::new(64)?;
         bg.bcap = 0;

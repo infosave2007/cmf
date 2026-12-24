@@ -766,6 +766,9 @@ impl Drop for Pipeline {
         let _ = crate::gpu_metal::wait_replay();
         crate::gpu::kv_mirror_drop(self.graph_kv_id);
         // before its card plan: the resident graph's sequence goes too
+        if self.dory2.is_some() {
+            crate::gpu::dory2_drop(self.graph_kv_id);
+        }
         crate::gpu::graph_kv_reset(self.graph_kv_id);
         self.drop_turn_marks();
         if self.gpu_plan.is_some() {
@@ -781,10 +784,19 @@ impl Drop for Pipeline {
         // this pipeline's sequence id.  Release that sequence image when a
         // pooled pipeline is dropped; the weights go with their last pipeline
         // (`EmbryoGraphModel`).
+        if self.dory2.is_some() {
+            crate::gpu::dory2_drop(self.graph_kv_id);
+        }
         crate::gpu::graph_kv_reset(self.graph_kv_id);
         self.drop_turn_marks();
         crate::gpu::card_plan_set(self.graph_kv_id, None);
     }
+}
+
+/// Guessed rows an answer's step of Dory 2.0 takes along at most; `CMF_DORY_DRAFTS=0` turns them off.
+fn dory2_draft_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CMF_DORY_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).min(3))
 }
 
 /// Model weights. Matrices are `QTensor` (owned f32 for small models
@@ -15689,7 +15701,7 @@ impl Pipeline {
         let kv_row = b.0.cfg.nk * b.0.cfg.hd;
         let fits = |n: &usize| *n > 0 && *n <= lcp && *n < input_ids.len();
         if let Some(n) = crate::gpu::dory2_mark(id).filter(fits) {
-            return if crate::gpu::dory2_rewind(id, n) { n } else { 0 };
+            return if crate::gpu::dory2_rewind(id, &b.0, n) { n } else { 0 };
         }
         match b.1.mark.as_ref().map(|m| m.0).filter(fits) {
             Some(n) if b.1.rewind(n, kv_row) => n,
@@ -15714,7 +15726,25 @@ impl Pipeline {
         st.fed.truncate(pos);
         // GPTQ's Hessian hook sees a matrix's input only on the host stack.
         let host = crate::gptq_capture::capturing();
-        if host || !crate::gpu::dory2_forward(id, m, ids, pos, m.cfg.loops, want, mark, &mut logits) {
+        // an answer's step takes along up to three guessed rows
+        let one = ids.len() == 1 && want == crate::dory::Want::Last && mark.is_none() && !host;
+        let mut guess = Vec::new();
+        if one {
+            if let Some(lg) = st.drafts.take(ids[0], pos) {
+                st.fed.push(ids[0]);
+                return lg;
+            }
+            let n = dory2_draft_rows().min((4 / (crate::gpu::dory2_others(id) + 1)).saturating_sub(1));
+            if n > 0 && crate::gpu::dory2_drafts(id) {
+                st.fed.push(ids[0]);
+                guess = st.drafts.guess(&st.fed, n);
+                st.fed.pop();
+            }
+        } else {
+            st.drafts.forget();
+        }
+        let rows: Vec<u32> = ids.iter().chain(&guess).copied().collect();
+        if host || !crate::gpu::dory2_forward(id, m, &rows, pos, m.cfg.loops, want, mark, !guess.is_empty(), &mut logits) {
             logits.clear();
             if st.pos != pos {
                 // the device gave up in the middle: the host reads what it had
@@ -15725,6 +15755,9 @@ impl Pipeline {
                 st.fed = fed;
             }
             crate::dory2::forward_host(m, st, ids, pos, m.cfg.loops, want, mark, pool.as_deref(), &mut logits);
+        } else if !guess.is_empty() {
+            let after = logits.split_off(m.cfg.vocab);
+            st.drafts.put(pos + 1, &guess, after);
         }
         st.fed.extend_from_slice(ids);
         if let Ok(dir) = std::env::var("CMF_DORY_DUMP") {

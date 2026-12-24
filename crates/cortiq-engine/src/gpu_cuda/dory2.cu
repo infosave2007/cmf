@@ -12,6 +12,23 @@
 #define GKD (GHK * GSK)
 #define GCH (GM * (GVD + GKD) + GKD)
 #define KEPS 1e-6f
+// A layer's recurrent state in one pass of one conversation: `slots` states [GHV][GSV][GSK], then a ring of the
+// last RNG rows before the taps, row p of the text at p % RNG (zeros before the text).
+#define RNG 12
+#define SSZ ((size_t)GVD * GSK)
+
+// A part of a call of few rows: rows first .. first + count of it belong to one conversation, from position pos on;
+// its state stands in slot cur of `slots`. `snap`: the state after every row goes to a slot of its own, (cur + 1 +
+// row) % slots, for as many rows as the next call takes back (a draft's); otherwise the last one's to cur.
+struct D2Part {
+    int first, count, pos, cur, slots, snap, r0, r1;
+};
+// One row at one attention layer and pass: where its K and V go (row `at` of k and v), the kept queries (0: none),
+// its position, its part's rows; exact: it reads every row of k and v up to its own.
+struct D2Row {
+    u64 k, v, qtr;
+    int at, pos, first, count, exact, pad;
+};
 
 __device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float softplusf_(float x) { return x > 30.0f ? x : log1pf(expf(x)); }
@@ -178,17 +195,24 @@ __device__ __forceinline__ float raw_ch(const float* yv, const float* yk, const 
     return yq[(size_t)t * GKD + ch - GM * GKD];
 }
 
-// The gated DeltaProduct of B <= 16 rows in one launch: a block a key head with the value heads it serves, 32
-// warps; warp w holds row w of each of them, a lane 64 / 32 columns. The convolution's taps, the keys' norms, the
-// state's steps, the read-out under silu(z) and its norm over the group, as the output projection's planes.
-// conv [GKC][GCH], cst [GKC - 1][GCH], S [GHV][GSV][GSK].
+// A channel `r` rows from the call's first (its rows y*, position pos), the rows before it from the ring.
+__device__ __forceinline__ float tap_row(const float* yv, const float* yk, const float* yq, const float* ring, int pos,
+                                         int r, int ch)
+{
+    return r >= 0 ? raw_ch(yv, yk, yq, r, ch) : ring[(size_t)((pos + r + RNG) % RNG) * GCH + ch];
+}
+
+// The gated DeltaProduct of few rows in one launch: a block a key head with the value heads it serves and a part of
+// the call (grid GHK, parts), 32 warps; warp w holds row w of each of them, a lane 64 / 32 columns. The
+// convolution's taps, the keys' norms, the state's steps, the read-out under silu(z) and its norm over the group,
+// as the output projection's planes. conv [GKC][GCH], st[part] the state's buffer.
 #if GSV == 32
-extern "C" __global__ void __launch_bounds__(1024) d2_gdp(const float* __restrict__ yq, const float* __restrict__ yk,
-                                                          const float* __restrict__ yv, const float* __restrict__ yz,
-                                                          const float* __restrict__ ab, const float* __restrict__ conv,
-                                                          float* __restrict__ cst, float* __restrict__ S,
-                                                          const float* __restrict__ nw, u16* __restrict__ p0,
-                                                          u16* __restrict__ p1, float eps, int B)
+extern "C" __global__ void __launch_bounds__(1024) d2_gdp(const float* __restrict__ yq_, const float* __restrict__ yk_,
+                                                          const float* __restrict__ yv_, const float* __restrict__ yz_,
+                                                          const float* __restrict__ ab_, const float* __restrict__ conv,
+                                                          const u64* __restrict__ st, const D2Part* __restrict__ parts,
+                                                          const float* __restrict__ nw, u16* __restrict__ p0_,
+                                                          u16* __restrict__ p1_, float eps)
 {
     __shared__ float sv[GM * GRP];
     __shared__ float sk[(GM + 1) * GSK];
@@ -197,7 +221,14 @@ extern "C" __global__ void __launch_bounds__(1024) d2_gdp(const float* __restric
     __shared__ float red[32];
     const int kh = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     constexpr int NC = GSK / 32, VPT = (GM * GRP + 1023) / 1024;
-    float* Sb = S + (size_t)kh * GRP * GSK;
+    const D2Part pt = parts[blockIdx.y];
+    const int B = pt.count, f = pt.first;
+    const float *yq = yq_ + (size_t)f * GKD, *yk = yk_ + (size_t)f * GM * GKD, *yv = yv_ + (size_t)f * GM * GVD;
+    const float *yz = yz_ + (size_t)f * GVD, *ab = ab_ + (size_t)f * GHV * (1 + GM);
+    u16 *p0 = p0_ + (size_t)f * GVD, *p1 = p1_ + (size_t)f * GVD;
+    float* S = (float*)st[blockIdx.y];
+    float* ring = S + pt.slots * SSZ;
+    const float* Sb = S + pt.cur * SSZ + (size_t)kh * GRP * GSK;
     float sr[GPV][NC];
 #pragma unroll
     for (int i = 0; i < GPV; i++)
@@ -209,9 +240,7 @@ extern "C" __global__ void __launch_bounds__(1024) d2_gdp(const float* __restric
             float acc = 0.0f;
 #pragma unroll
             for (int j = 0; j < GKC; j++) {
-                const int r = t - (GKC - 1) + j;
-                const float x = r >= 0 ? raw_ch(yv, yk, yq, r, ch) : cst[(size_t)(r + GKC - 1) * GCH + ch];
-                acc = fmaf(x, conv[(size_t)j * GCH + ch], acc);
+                acc = fmaf(tap_row(yv, yk, yq, ring, pt.pos, t - (GKC - 1) + j, ch), conv[(size_t)j * GCH + ch], acc);
             }
             return siluf_(acc);
         };
@@ -276,20 +305,20 @@ extern "C" __global__ void __launch_bounds__(1024) d2_gdp(const float* __restric
         __syncthreads();
         if (tid < GRP) put3(p0, p1, (size_t)t * GVD + kh * GRP + tid, sy[tid] * r * nw[kh * GRP + tid]);
         __syncthreads();
+        if (pt.snap || t == B - 1) {
+            float* So = S + (pt.snap ? (pt.cur + 1 + t) % pt.slots : pt.cur) * SSZ + (size_t)kh * GRP * GSK;
+#pragma unroll
+            for (int i = 0; i < GPV; i++)
+#pragma unroll
+                for (int c = 0; c < NC; c++) So[(size_t)(i * GSV + warp) * GSK + lane + 32 * c] = sr[i][c];
+        }
     }
-#pragma unroll
-    for (int i = 0; i < GPV; i++)
-#pragma unroll
-        for (int c = 0; c < NC; c++) Sb[(size_t)(i * GSV + warp) * GSK + lane + 32 * c] = sr[i][c];
-    // the key head's channels of the last rows, the oldest first (a row is read before a later one is written)
+    // the key head's channels of the last rows into the ring
     constexpr int MINE = GM * GRP + (GM + 1) * GSK;
     for (int i = tid; i < MINE; i += 1024) {
         const int ch = i < GM * GRP ? (i / GRP) * GVD + kh * GRP + i % GRP
                                     : GM * GVD + ((i - GM * GRP) / GSK) * GKD + kh * GSK + (i - GM * GRP) % GSK;
-        for (int j = 0; j < GKC - 1; j++) {
-            const int r = B - (GKC - 1) + j;
-            cst[(size_t)j * GCH + ch] = r >= 0 ? raw_ch(yv, yk, yq, r, ch) : cst[(size_t)(r + GKC - 1) * GCH + ch];
-        }
+        for (int r = max(B - RNG, 0); r < B; r++) ring[(size_t)((pt.pos + r) % RNG) * GCH + ch] = raw_ch(yv, yk, yq, r, ch);
     }
 }
 #endif
@@ -297,7 +326,8 @@ extern "C" __global__ void __launch_bounds__(1024) d2_gdp(const float* __restric
 // A prompt chunk's channels: the taps, silu, the keys and the query on their spheres (the query by 1 / sqrt(GSK)
 // more), mix [B][GCH]. A warp takes 64 channels of a row; grid ((B * GCH / 64) / 8).
 extern "C" __global__ void d2_taps(const float* __restrict__ yq, const float* __restrict__ yk, const float* __restrict__ yv,
-                                   const float* __restrict__ conv, const float* __restrict__ cst, float* __restrict__ mix, int B)
+                                   const float* __restrict__ conv, const float* __restrict__ ring, float* __restrict__ mix, int B,
+                                   int pos)
 {
     const size_t w = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -310,9 +340,7 @@ extern "C" __global__ void d2_taps(const float* __restrict__ yq, const float* __
         float acc = 0.0f;
 #pragma unroll
         for (int j = 0; j < GKC; j++) {
-            const int r = t - (GKC - 1) + j;
-            const float x = r >= 0 ? raw_ch(yv, yk, yq, r, ch) : cst[(size_t)(r + GKC - 1) * GCH + ch];
-            acc = fmaf(x, conv[(size_t)j * GCH + ch], acc);
+            acc = fmaf(tap_row(yv, yk, yq, ring, pos, t - (GKC - 1) + j, ch), conv[(size_t)j * GCH + ch], acc);
         }
         v[c] = siluf_(acc);
         s += v[c] * v[c];
@@ -326,16 +354,13 @@ extern "C" __global__ void d2_taps(const float* __restrict__ yq, const float* __
     for (int c = 0; c < 2; c++) mix[(size_t)t * GCH + g * 64 + lane + 32 * c] = v[c] * r;
 }
 
-// The last GKC - 1 rows before the taps, for the chunk after. A thread a channel.
+// The chunk's last rows before the taps into the ring. A thread a channel.
 extern "C" __global__ void d2_taps_keep(const float* __restrict__ yq, const float* __restrict__ yk, const float* __restrict__ yv,
-                                        float* __restrict__ cst, int B)
+                                        float* __restrict__ ring, int B, int pos)
 {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= GCH) return;
-    for (int j = 0; j < GKC - 1; j++) {
-        const int r = B - (GKC - 1) + j;
-        cst[(size_t)j * GCH + ch] = r >= 0 ? raw_ch(yv, yk, yq, r, ch) : cst[(size_t)(r + GKC - 1) * GCH + ch];
-    }
+    for (int r = max(B - RNG, 0); r < B; r++) ring[(size_t)((pos + r) % RNG) * GCH + ch] = raw_ch(yv, yk, yq, r, ch);
 }
 
 // The state through a prompt chunk: a block SPB value heads of one key head, 32 warps, warp w row w of each.
@@ -430,26 +455,159 @@ extern "C" __global__ void d2_half(const float* __restrict__ x, const float* __r
     out[i] = f2h_sat(v);
 }
 
-// Queries, keys and values as the attention reads them (`dk_qk` has the layouts): no positions, no norms.
+// A prompt chunk's queries, keys and values as its attention reads them (`dk_qk` has the layouts): no positions, no
+// norms. Row b's K and V go to row at + b.
 extern "C" __global__ void d2_qk(const float* __restrict__ yq, const float* __restrict__ yk, const float* __restrict__ yv,
                                  float* __restrict__ qg, u16* __restrict__ qgh, u16* __restrict__ Km, u16* __restrict__ Vm,
-                                 float* __restrict__ qtr, int pos0, int cap, int nh, int nkv, int B,
-                                 const int* __restrict__ cr, const int* __restrict__ fci)
+                                 float* __restrict__ qtr, int pos0, int at0, int nh, int nkv, int B)
 {
     const int a = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
-    const int pos = rec_pos(cr, pos0) + b;
+    const int pos = pos0 + b;
     if (a < nh) {
         const float q = yq[((size_t)b * nh + a) * HD + t];
         const int g = a / HPK, j = a - g * HPK;
         const size_t qi = (((size_t)g * B + b) * HPK + j) * HD + t;
         qg[qi] = q;
-        if (qgh) qgh[qi] = f2h_sat(q);
+        qgh[qi] = f2h_sat(q);
         if (qtr && pos % 8 == 0) qtr[((size_t)(pos / 8) * nh + a) * HD + t] = q;
         return;
     }
     const int kh = a - nh;
-    const int row = fci ? fci[1] + b : (cap > 0 ? pos % cap : pos);
-    const size_t at = ((size_t)row * nkv + kh) * HD + t, from = ((size_t)b * nkv + kh) * HD + t;
+    const size_t at = ((size_t)(at0 + b) * nkv + kh) * HD + t, from = ((size_t)b * nkv + kh) * HD + t;
     Km[at] = f2h_sat(yk[from]);
     Vm[at] = f2h_sat(yv[from]);
+}
+
+// The same for few rows, each its own conversation's (`D2Row`): a part's queries lie together, [first * nh][kv
+// head][row of the part][HPK][HD].
+__device__ __forceinline__ size_t part_q(const D2Row& r, int b, int g, int j, int nh)
+{
+    return ((size_t)r.first * nh + ((size_t)g * r.count + (b - r.first)) * HPK + j) * HD;
+}
+extern "C" __global__ void d2_rqk(const float* __restrict__ yq, const float* __restrict__ yk, const float* __restrict__ yv,
+                                  float* __restrict__ qg, const D2Row* __restrict__ rows, int nh, int nkv)
+{
+    const int a = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const D2Row r = rows[b];
+    if (a < nh) {
+        const float q = yq[((size_t)b * nh + a) * HD + t];
+        qg[part_q(r, b, a / HPK, a % HPK, nh) + t] = q;
+        if (r.qtr && r.pos % 8 == 0) ((float*)r.qtr)[((size_t)(r.pos / 8) * nh + a) * HD + t] = q;
+        return;
+    }
+    const int kh = a - nh;
+    const size_t at = ((size_t)r.at * nkv + kh) * HD + t, from = ((size_t)b * nkv + kh) * HD + t;
+    ((u16*)r.k)[at] = f2h_sat(yk[from]);
+    ((u16*)r.v)[at] = f2h_sat(yv[from]);
+}
+
+// `dk_attn` over rows of several conversations: a block `rb` keys of one KV head of one row.
+extern "C" __global__ void d2_attn(const float* __restrict__ qg, const D2Row* __restrict__ rows, float* __restrict__ P,
+                                   float* __restrict__ E, float* __restrict__ Mx, int nkv, float scale, int rb, int nbcap)
+{
+    __shared__ float sp[8][HD];
+    __shared__ float sm[8][HPK];
+    __shared__ float se[8][HPK];
+    const int g = blockIdx.z, blk = blockIdx.y, b = blockIdx.x, nh = nkv * HPK;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, NW = blockDim.x >> 5;
+    const D2Row rr = rows[b];
+    const int n = rr.pos + 1;
+    if (!rr.exact || blk * rb >= n) return;
+    const u16 *Km = (const u16*)rr.k, *Vm = (const u16*)rr.v;
+    float qv[HPK][DPL];
+#pragma unroll
+    for (int j = 0; j < HPK; j++) {
+        const float* q = qg + part_q(rr, b, g, j, nh) + lane * DPL;
+#pragma unroll
+        for (int t = 0; t < DPL; t++) qv[j][t] = q[t];
+    }
+    float m[HPK], es[HPK], acc[HPK][DPL];
+#pragma unroll
+    for (int j = 0; j < HPK; j++) {
+        m[j] = -INF;
+        es[j] = 0.0f;
+#pragma unroll
+        for (int t = 0; t < DPL; t++) acc[j][t] = 0.0f;
+    }
+    const int row0 = blk * rb, row1 = min(row0 + rb, n);
+    for (int r = row0 + warp; r < row1; r += NW) {
+        const size_t at = ((size_t)r * nkv + g) * HD + lane * DPL;
+        float kv[DPL], vv[DPL];
+#pragma unroll
+        for (int t = 0; t < DPL; t += 8) {
+            h8(Km + at + t, kv + t);
+            h8(Vm + at + t, vv + t);
+        }
+        float sc[HPK];
+#pragma unroll
+        for (int j = 0; j < HPK; j++) {
+            float s = 0.0f;
+#pragma unroll
+            for (int t = 0; t < DPL; t++) s = fmaf(qv[j][t], kv[t], s);
+            sc[j] = s;
+        }
+        warp_sums<HPK>(sc, lane);
+#pragma unroll
+        for (int j = 0; j < HPK; j++) {
+            const float s = sc[j] * scale;
+            const float mn = fmaxf(m[j], s);
+            const float a = expf(m[j] - mn), e = expf(s - mn);
+            m[j] = mn;
+            es[j] = es[j] * a + e;
+#pragma unroll
+            for (int t = 0; t < DPL; t++) acc[j][t] = fmaf(e, vv[t], acc[j][t] * a);
+        }
+    }
+    if (lane == 0)
+        for (int j = 0; j < HPK; j++) sm[warp][j] = m[j];
+    __syncthreads();
+    float* Pb = P + (size_t)b * nbcap * nh * HD;
+    float* Eb = E + (size_t)b * nbcap * nh;
+#pragma unroll
+    for (int j = 0; j < HPK; j++) {
+        float M = -INF;
+        for (int w = 0; w < NW; w++) M = fmaxf(M, sm[w][j]);
+        const float f = m[j] == -INF ? 0.0f : expf(m[j] - M);
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < DPL; t++) sp[warp][lane * DPL + t] = acc[j][t] * f;
+        if (lane == 0) se[warp][j] = es[j] * f;
+        __syncthreads();
+        for (int d = tid; d < HD; d += blockDim.x) {
+            float s = 0.0f;
+            for (int w = 0; w < NW; w++) s += sp[w][d];
+            Pb[((size_t)blk * nh + g * HPK + j) * HD + d] = s;
+        }
+        if (tid == 0) {
+            float s = 0.0f;
+            for (int w = 0; w < NW; w++) s += se[w][j];
+            Eb[(size_t)blk * nh + g * HPK + j] = s;
+            Mx[((size_t)b * nh + g * HPK + j) * nbcap + blk] = M;
+        }
+    }
+}
+// Its blocks put together, as the output projection's planes.
+extern "C" __global__ void d2_finish(const float* __restrict__ P, const float* __restrict__ E, const float* __restrict__ Mx,
+                                     const D2Row* __restrict__ rows, u16* __restrict__ p0, u16* __restrict__ p1, int rb,
+                                     int nh, int nbcap)
+{
+    __shared__ float wq[256];
+    const int h = blockIdx.x, b = blockIdx.y;
+    if (!rows[b].exact) return;
+    const int nblk = (rows[b].pos + rb) / rb;
+    const float* Pb = P + (size_t)b * nbcap * nh * HD;
+    const float* Eb = E + (size_t)b * nbcap * nh;
+    const float* Mb = Mx + ((size_t)b * nh + h) * nbcap;
+    float M = -INF;
+    for (int q = 0; q < nblk; q++) M = fmaxf(M, Mb[q]);
+    for (int q = threadIdx.x; q < nblk; q += blockDim.x) wq[q] = expf(Mb[q] - M);
+    __syncthreads();
+    float tot = 0.0f;
+    for (int q = 0; q < nblk; q++) tot += Eb[(size_t)q * nh + h] * wq[q];
+    const float inv = tot > 0.0f ? 1.0f / tot : 1.0f;
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        float s = 0.0f;
+        for (int q = 0; q < nblk; q++) s += Pb[((size_t)q * nh + h) * HD + d] * wq[q];
+        put3(p0, p1, ((size_t)b * nh + h) * HD + d, s * inv);
+    }
 }

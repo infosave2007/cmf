@@ -18,7 +18,7 @@
 //! prompt's last rows the far field is built again over all of them, with the
 //! rows it would lose kept exact (`rebuild`).
 
-use super::dory_kv::{AttFx, AttLayer, BIG, CHUNK, Kv};
+use super::dory_kv::{AttFx, AttLayer, AttWork, BIG, CHUNK, Kv};
 use super::*;
 use crate::dory::{Dory, ExitRate, Gate, KvMode, Layer, QT_STRIDE, Want, top_prob};
 use std::collections::HashMap;
@@ -68,6 +68,7 @@ enum Ld {
 
 struct Dev {
     kv: Kv,
+    work: AttWork,
     fx: Fx,
     layers: Vec<Ld>,
     /// The attention layers, and the widest window among them.
@@ -287,7 +288,8 @@ fn build(c: &Ctx, st: &mut State, m: &Dory) -> Res<Dev> {
         .collect();
     let full = m.far().full;
     Ok(Dev {
-        kv: Kv::new(afx, hfx, cf, m.attn_layers, full, row_bytes, c)?,
+        kv: Kv::new(afx, hfx, m.attn_layers, full, row_bytes, c)?,
+        work: AttWork::new(cf, BIG, true)?,
         fx,
         window: att.iter().map(|a| a.window).max().unwrap_or(0),
         att,
@@ -403,7 +405,7 @@ fn forward_(c: &Ctx, d: &mut Dev, m: &Dory, ids: &[u32], pos0: usize, loops: usi
             k
         };
         at += k;
-        d.kv.after(c, &far, &st, pos0 + at);
+        d.kv.after(c, &mut d.work, &far, &st, pos0 + at);
     }
     d.kv.before(c, &far, &st, pos0 + n, false);
     Ok(())
@@ -486,7 +488,7 @@ fn run_big(c: &Ctx, d: &mut Dev, m: &Dory, ids: &[u32], pos: usize, loops: usize
     if d.big.is_none() {
         d.big = Some(make_big(m, d)?);
     }
-    let call = d.kv.big_begin(c, cf, d.window, pos, b)?;
+    let call = d.kv.big_begin(c, &mut d.work, cf, d.window, pos, b)?;
     let (tabs, rows) = inputs(m, ids, pos);
     let kt = std::env::var("CMF_DORY_KT_AT").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|p| p >= pos && p < pos + b);
     if kt {
@@ -535,19 +537,19 @@ fn run_big(c: &Ctx, d: &mut Dev, m: &Dory, ids: &[u32], pos: usize, loops: usize
                 let sl = if a.at.rec && per_loop { lp } else { 0 };
                 let tab = if a.sliding { d.rope[0].ptr } else { d.rope[1].ptr };
                 let t = kv.big_target(&call, &a.at, sl);
-                let qgh = kv.big.as_ref().unwrap().qgh.ptr;
+                let qgh = d.work.big.as_ref().unwrap().qgh.ptr;
                 unsafe {
                     c.launch(
                         fx.qk,
                         ((nh + nk) as u32, b as u32),
                         hd as u32,
                         0,
-                        kargs!(d.yq.ptr, d.yk.ptr, d.yv.ptr, d.yg.ptr, tab, a.sq.ptr, a.sg.ptr, kv.qg.ptr, d.gate.ptr, t.k, t.v, t.qtr, t.at, t.ring, nh_i, nk_i, eps, b_i, nul, nul, qgh),
+                        kargs!(d.yq.ptr, d.yk.ptr, d.yv.ptr, d.yg.ptr, tab, a.sq.ptr, a.sg.ptr, d.work.qg.ptr, d.gate.ptr, t.k, t.v, t.qtr, t.at, t.ring, nh_i, nk_i, eps, b_i, nul, nul, qgh),
                     )?;
                 }
                 // the last-loop cache keeps a recurrent layer's last pass:
                 // the earlier passes' rows are written over in place
-                kv.big_attend(c, cf, &call, &a.at, sl, !a.at.rec || per_loop || lp + 1 == loops, d.gate.ptr, bg.ao.ptr)?;
+                kv.big_attend(c, &d.work, cf, &call, &a.at, sl, !a.at.rec || per_loop || lp + 1 == loops, d.gate.ptr, bg.ao.ptr)?;
                 mul(om, bg.ao.ptr, d.o.ptr, hidden)?;
                 slerp(&a.alpha)
             }
@@ -598,7 +600,7 @@ fn run(c: &Ctx, d: &mut Dev, m: &Dory, ids: &[u32], pos: usize, loops: usize, wa
         let pl = Planes { stride: hidden, ..d.planes() };
         split(c, &d.kv.hfx, &pl, d.h.ptr, hidden, hidden, k)?;
     }
-    let call = d.kv.rows_begin(c, cf, d.window, pos, k)?;
+    let call = d.kv.rows_begin(c, &mut d.work, cf, d.window, pos, k)?;
     let g_mode = if k == 1 && want != Want::None { m.gate.clone() } else { None };
     let read_state = |c: &Ctx, d: &Dev| -> Res<Vec<f32>> {
         let mut v = vec![0f32; hidden];
@@ -647,10 +649,10 @@ fn run(c: &Ctx, d: &mut Dev, m: &Dory, ids: &[u32], pos: usize, loops: usize, wa
                             ((nh + nk) as u32, k as u32),
                             hd as u32,
                             0,
-                            kargs!(d.yq.ptr, d.yk.ptr, d.yv.ptr, d.yg.ptr, tab, a.sq.ptr, a.sg.ptr, kv.qg.ptr, d.gate.ptr, t.k, t.v, t.qtr, t.at, t.ring, nh_i, nk_i, eps, k_i, crq, t.fci, no),
+                            kargs!(d.yq.ptr, d.yk.ptr, d.yv.ptr, d.yg.ptr, tab, a.sq.ptr, a.sg.ptr, d.work.qg.ptr, d.gate.ptr, t.k, t.v, t.qtr, t.at, t.ring, nh_i, nk_i, eps, k_i, crq, t.fci, no),
                         )?;
                     }
-                    kv.rows_attend(c, cf, &call, &a.at, sl, d.gate.ptr, &zpl)?;
+                    kv.rows_attend(c, &d.work, cf, &call, &a.at, sl, d.work.qg.ptr, d.gate.ptr, &zpl)?;
                     unsafe { a.o.run(c, hfx, &zpl, qs, k)? };
                     slerp(&a.alpha)
                 }
@@ -733,7 +735,7 @@ fn run(c: &Ctx, d: &mut Dev, m: &Dory, ids: &[u32], pos: usize, loops: usize, wa
             return run_stage(d, stage);
         }
         let key = (stage as u8, loops, want as u8);
-        let sg = d.kv.sig(&call);
+        let sg = d.kv.sig(&d.work, &call);
         if !d.graphs.get(&key).is_some_and(|g| g.sig == sg) {
             let exec = unsafe { capture(c, || run_stage(d, stage))? };
             d.graphs.insert(key, GraphRec { exec, sig: sg });

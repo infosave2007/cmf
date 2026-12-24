@@ -111,6 +111,8 @@ pub mod nystrom;
 #[cfg(target_os = "android")]
 pub mod npu;
 pub mod pin;
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+mod passes;
 pub mod pipeline;
 /// Gradium Phonon text-to-speech execution for self-contained CMF packages.
 #[cfg(feature = "phonon")]
