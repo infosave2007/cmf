@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cortiq serve` answers several NemoChonk conversations at a time on CUDA, as many as `CMF_SERVE_SLOTS` says, 8 at most: their
+  next tokens and the prompts that wait together share passes. Where the processor computes a part of the experts, a round goes
+  through the layers in two groups, and the cards work on one while the processor is at the other's experts (`CMF_NC_LANES=0`:
+  in one pass). `CMF_NC_TALKS` sets how many. On Vulkan one conversation is answered at a time, as before.
+- `GET /props`, as llama-server has it: the context window, the number of slots, the chat template.
+- `timings.queue_ms`: how long a request waited for a slot.
+
+### Changed
+- NemoChonk goes on with a conversation from where its last answer or prompt ended, and reads only what is new.
+- NemoChonk with reasoning keeps a quarter of `max_tokens` (4,096 at most) for the answer, as GLM-5.4 does.
+- With 64 requests waiting for a slot already (`CMF_SERVE_QUEUE`) the next one gets HTTP 429 with `Retry-After` and the code
+  `server_busy` at once.
+
+### Fixed
+- A NemoChonk tool call with `[ARGS]` before its id as well as after it reached the client as text. It is a tool call now when
+  it names a function the request offers.
+- A short GLM-5.4 question that came while a long prompt was read could wait for the end of that prompt's part.
+- A NemoChonk request the cards could not take was moved to the processor in the middle of an answer. It ends with an error now.
+
 ## [0.9.68] — 2026-12-24
 
 ### Added

@@ -703,7 +703,7 @@ pub fn extract_tool_calls(text: &str, tools: Option<&[Value]>) -> (String, Vec<V
     calls.extend(minicpm);
     let (plain_mid, lfm) = extract_lfm(&plain_mid, tools.unwrap_or(&[]));
     calls.extend(lfm);
-    let (plain_mid, tekken) = extract_tekken_tool_calls(&plain_mid);
+    let (plain_mid, tekken) = extract_tekken_tool_calls(&plain_mid, tools.unwrap_or(&[]));
     calls.extend(tekken);
     let mut plain = String::with_capacity(text.len());
     plain.push_str(&text[..start]);
@@ -769,7 +769,8 @@ fn openai_call_with_id(id: Option<&str>, name: &str, args: &Value) -> Value {
 /// * Tekken v15 native: `[TOOL_CALLS]<name>[CALL_ID]<id>[ARGS]<json>` or
 ///   `[TOOL_CALLS]<name>[ARGS]<json>`.
 /// Any unparseable `[TOOL_CALLS]` marker stays verbatim in text.
-fn extract_tekken_tool_calls(text: &str) -> (String, Vec<Value>) {
+fn extract_tekken_tool_calls(text: &str, tools: &[Value]) -> (String, Vec<Value>) {
+    let offered = |name: &str| tools.iter().any(|t| t.pointer("/function/name").or(t.get("name")).and_then(Value::as_str) == Some(name));
     let mut rest = text;
     let mut plain = String::new();
     let mut calls = Vec::new();
@@ -815,6 +816,18 @@ fn extract_tekken_tool_calls(text: &str) -> (String, Vec<Value>) {
                 Some((n, id)) => (n.trim(), Some(id.trim())),
                 None => (header.trim(), None),
             };
+            // the model at times writes `[ARGS]` where `[CALL_ID]` belongs: `<name>[ARGS]<id>[ARGS]<json>`. That is a call of a
+            // function the request offers, and text otherwise.
+            let (mut args_pos, mut raw_id) = (args_pos, raw_id);
+            if raw_id.is_none()
+                && offered(raw_name)
+                && let Some((id, _)) = seg[args_pos + TEKKEN_ARGS.len()..].split_once(TEKKEN_ARGS)
+                && !id.trim().is_empty()
+                && id.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                args_pos += TEKKEN_ARGS.len() + id.len();
+                raw_id = Some(id.trim());
+            }
             let after_args = &after[args_pos + TEKKEN_ARGS.len()..];
             let args_trim = after_args.trim_start();
             let args_ws = after_args.len() - args_trim.len();
@@ -2344,6 +2357,29 @@ mod tests {
         let (plain, calls) = extract_tool_calls("oops [TOOL_CALLS]broken", None);
         assert!(calls.is_empty());
         assert_eq!(plain, "oops [TOOL_CALLS]broken");
+    }
+
+    #[test]
+    fn a_tekken_call_with_args_in_place_of_call_id_is_a_call() {
+        let text = "[TOOL_CALLS]bpms-mcp__list_sections[ARGS]call_9d2f4a6c1b8e[ARGS]{}[TOOL_CALLS]whoami[ARGS]{\"a\": 1}";
+        let tools: Vec<Value> = ["bpms-mcp__list_sections", "whoami", "f"].map(|n| serde_json::json!({"type": "function", "function": {"name": n}})).to_vec();
+        let (plain, calls) = extract_tekken_tool_calls(text, &tools);
+        assert_eq!((plain.as_str(), calls.len()), ("", 2));
+        assert_eq!(calls[0]["id"], "call_9d2f4a6c1b8e");
+        assert_eq!(calls[0]["function"]["name"], "bpms-mcp__list_sections");
+        assert_eq!(calls[0]["function"]["arguments"], "{}");
+        assert_eq!(calls[1]["function"]["name"], "whoami");
+        // what is no id stays text
+        let odd = "[TOOL_CALLS]f[ARGS]not an id[ARGS]{}";
+        assert_eq!(extract_tekken_tool_calls(odd, &tools), (odd.to_string(), Vec::new()));
+        // and so does a function nobody offers
+        let other = "[TOOL_CALLS]rm[ARGS]call_1[ARGS]{}";
+        assert_eq!(extract_tekken_tool_calls(other, &tools), (other.to_string(), Vec::new()));
+        // streamed, with the markers cut anywhere
+        let pieces: Vec<&str> = ["[THINK]so[/THINK][TOOL_CA", "LLS]whoami[AR", "GS]call_9d", "2f[ARG", "S]{}"].to_vec();
+        let (content, calls) = stream(&pieces, &tools);
+        assert_eq!((content.as_str(), calls.len()), ("[THINK]so[/THINK]", 1));
+        assert_eq!((&calls[0]["id"], &calls[0]["function"]["name"]), (&serde_json::json!("call_9d2f"), &serde_json::json!("whoami")));
     }
 
     #[test]

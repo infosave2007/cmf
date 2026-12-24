@@ -363,6 +363,18 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
     }))
 }
 
+/// llama-server's `/props`, which its clients ask for the window, the slots and the chat template.
+async fn props(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "default_generation_settings": {"n_ctx": st.info.context_window},
+        "total_slots": st.slots.n_slots(),
+        "model_alias": st.model_id(),
+        "chat_template": st.tokenizer.chat_template,
+        "build_info": format!("cortiq {}", env!("CARGO_PKG_VERSION")),
+        "capabilities": capabilities(&st),
+    }))
+}
+
 /// An unknown address, with the one the client most likely meant: a base URL
 /// without `/v1` (or with it twice) is the usual slip.
 async fn no_such_address(uri: axum::http::Uri) -> axum::response::Response {
@@ -388,6 +400,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/health", get(health))
+        .route("/props", get(props))
         .merge(openai::routes().merge(responses::routes()).layer(axum::extract::DefaultBodyLimit::max(REQUEST_BODY)))
         .merge(api::routes())
         .merge(dashboard::routes())

@@ -217,6 +217,7 @@ print(r.output_text)
 | `GET /v1/models` | the model, its context window and the recommended reply limit |
 | `GET /health` | the state: model, device, uptime, requests running now |
 | `GET /healthz` | 200 while the server is up |
+| `GET /props` | what llama-server clients ask for: the context window, the number of slots, the chat template |
 | `GET /v1/cortiq/overview` | what the overview page shows |
 | `GET /v1/cortiq/requests` | what the API monitor shows |
 | `GET /v1/cortiq/settings` | the settings, what can be chosen, the models of the folder |

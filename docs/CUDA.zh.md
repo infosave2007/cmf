@@ -944,10 +944,12 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 画像从未见过的四个提示在第三轮为 38.1 tok/s。启动后的第一轮要从磁盘读取专家：13–15 tok/s。画像值得在两次启动之间保留：让 `CMF_NC_PROFILE` 与
 `CMF_NC_PROFILE_SAVE` 指向同一个文件。
 
-- **一次一个对话。** 显卡只保留一个对话的缓存，因此无论 `CMF_SERVE_SLOTS` 或 `--gpus` 要求多少，`serve` 对该模型只用一个槽位；
-  其他请求排队等待。
+- **CUDA 上可同时进行多个对话。** `CMF_SERVE_SLOTS`（最多 8）个对话共用同一次计算：所有对话的下一批 token 出自同一轮。若部分专家由处理器计算，
+  这一轮分两组依次通过各层：处理器计算一组的专家时，显卡处理另一组。在上述四张 V100 上（精简版 Flash `q4tp`，每个回答 300 个 token，按常规温度采样，
+  同时提问），四个对话合计 91 tok/s（82–99），两个 84（71–91），单个 70（55–87）。各对话共用窗口的显存。不超过 1024 个 token 的提示词先于其他对话的回答读取，
+  更长的则与它们交替进行。在 Vulkan 上一次只回答一个对话，其他请求排队等待。
 - **窗口为 16 384 个位置。** 显卡的缓存和服务器的窗口都是这个长度；`CMF_NC_CTX` 或 `CMF_MAX_SEQ` 同时改变两者，窗口越长，留给专家的
-  空间越少。显卡上的回答到此结束，返回 `finish_reason: "length"`。更长的提示词由处理器读取，速度很慢。
+  空间越少。显卡上的回答到此结束，返回 `finish_reason: "length"`。更长的提示词会立即被拒绝：HTTP 400，`context_length_exceeded`。
 
 ### NemoChonk 在一张 96 GB 显卡上：CUDA 与 Vulkan
 
@@ -1062,6 +1064,7 @@ cortiq glmloop-join --config GLM-5.4 --parts parts --kinds common,gu2 --quant q2
 | `CMF_NC_ROUTE_FIRST=0` | NemoChonk 像以前一样在注意力投影之后才选择该层专家 |
 | `CMF_NC_PROJ_PEERS=0` | 每张显卡各算 NemoChonk 混合器投影的一部分；默认在三张及以上 40 GB 以下显卡时由其余显卡在第一张选择专家的同时完成 |
 | `CMF_NC_SPLIT_SHARED=0` | NemoChonk 的共享专家留在第一张显卡上；默认在三张及以上显卡时由其余显卡各存一部分行 |
+| `CMF_NC_TALKS=N`, `CMF_NC_LANES=0` | CUDA：NemoChonk 同时回答的对话数（最多 8）：默认 1，`cortiq serve` 设为自己的槽位数；每一轮一次通过，而不是分两组 |
 | `CMF_NC_STAT=1` | 每 64 步打印一次 NemoChonk 解码步骤的时间分布 |
 | `CMF_NC_KT=N` | 对 NemoChonk 每第 N 个草稿轮次的每个内核计时；配合 `CMF_KT_LINE=1` 为每次启动打印一行：显卡、内核、开始时间和时长（微秒） |
 | `CMF_GLM_CTX=N` | GLM-5.4 的上下文窗口，显卡（CUDA 与 Vulkan）和服务器共用：否则取 `CMF_MAX_SEQ`，默认 32 768。窗口越长，留给专家的空间越少 |

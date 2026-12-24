@@ -9732,10 +9732,15 @@ pub(crate) fn tiledp_matmat_host_own_then(
             return true;
         }
         let t0 = std::time::Instant::now();
-        let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+        // (no lock here: the threads would sleep at it, and what is measured would be the lock)
+        thread_local! {
+            static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let job = JOBS.fetch_add(1, Relaxed) + 1;
         dispatch_rows(pool, first[sets.len()], &|start, end| {
             let t = std::time::Instant::now();
-            if seen.lock().unwrap().insert(std::thread::current().id()) {
+            if LAST.replace(job) != job {
                 HOST_PROF[2].fetch_add((t - t0).as_nanos() as u64, Relaxed);
             }
             run(start, end);

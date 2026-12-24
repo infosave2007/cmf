@@ -316,6 +316,8 @@ pub struct VramModel {
     pub kv_bytes_per_token: u64,
     pub fixed_state_bytes: u64,
     pub single_gpu_slot: bool,
+    /// Whole contexts the slots share; 0: each has its own.
+    pub shared_contexts: u64,
     pub is_moe: bool,
 }
 
@@ -404,9 +406,11 @@ pub(crate) fn estimate_vram_model(model: &cortiq_core::CmfModel) -> VramModel {
         .sum();
     let is_moe = dense_base_bytes < model_bytes;
     let arch = model.arch();
-    let single_gpu_slot = arch.arch_name == "mistral_large5";
+    // on CUDA its conversations share the caches, elsewhere the card keeps one of them
+    let nemochonk = arch.arch_name == "mistral_large5";
+    let single_gpu_slot = nemochonk && !cortiq_engine::gpu::cuda_active();
 
-    let (kv_bytes_per_token, fixed_state_bytes) = if single_gpu_slot {
+    let (kv_bytes_per_token, fixed_state_bytes) = if nemochonk {
         let has_mtp = cortiq_engine::nemochonk::mtp_sidecar_path(&model.path).is_some();
         estimate_nemochonk_kv(
             arch.num_layers,
@@ -472,6 +476,7 @@ pub(crate) fn estimate_vram_model(model: &cortiq_core::CmfModel) -> VramModel {
         kv_bytes_per_token,
         fixed_state_bytes,
         single_gpu_slot,
+        shared_contexts: u64::from(nemochonk && !single_gpu_slot),
         is_moe,
     }
 }

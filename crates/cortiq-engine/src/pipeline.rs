@@ -466,6 +466,8 @@ pub struct Pipeline {
     spec_forced: Option<u32>,
     /// The token that closes a reasoning block, and after how many tokens of an answer it is put when the block is still open.
     think_close: Option<(u32, usize)>,
+    /// The token that opens the block in the answer itself; None: the prompt has opened it.
+    think_open: Option<u32>,
     spec_q: Vec<Vec<f32>>,
     spec_p: Vec<f32>,
     spec_res: Vec<f32>,
@@ -5245,6 +5247,7 @@ impl Pipeline {
             sampler_scratch: SamplerScratch::default(),
             spec_forced: None,
             think_close: None,
+            think_open: None,
             spec_q: Vec::new(),
             spec_p: Vec::new(),
             spec_res: Vec::new(),
@@ -5883,9 +5886,15 @@ impl Pipeline {
     }
 
     /// An answer whose reasoning is still open after `.1` tokens gets its closing token `.0` there, so that the rest of its
-    /// budget is left for the answer itself. Holds until it is set again.
-    pub fn set_think_close(&mut self, close: Option<(u32, usize)>) {
-        self.think_close = close;
+    /// budget is left for the answer itself. `open`: the token with which the answer opens its reasoning, where the prompt does
+    /// not. Holds until it is set again.
+    pub fn set_think_close(&mut self, close: Option<(u32, usize)>, open: Option<u32>) {
+        (self.think_close, self.think_open) = (close, open);
+    }
+
+    /// Where the open reasoning of an answer (its tokens so far) is closed, and with which token.
+    fn open_think(&self, answer: &[u32]) -> Option<(u32, usize)> {
+        self.think_close.filter(|(t, _)| !answer.contains(t) && self.think_open.is_none_or(|o| answer.contains(&o)))
     }
 
     /// Public view of the prefix-reuse decision for `input_ids` (positions
@@ -7393,6 +7402,9 @@ impl Pipeline {
         } else if let Some(b) = &mut self.glm_loop {
             // every cache is addressed by position: going back is reading on from there
             if self.glm_media.is_none() && task_mask.is_none() && !std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0") { crate::glm_loop::cached_prefix(&mut b.3, input_ids) } else { 0 }
+        } else if let Some(b) = &mut self.nemochonk {
+            // the recurrent state goes on where it stands, or where the last prompt ended
+            if self.nemochonk_media.is_none() && task_mask.is_none() && !std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0") { crate::nemochonk::cached_prefix(&mut b.3, input_ids) } else { 0 }
         } else if let Some(b) = &mut self.nemotron_lm {
             if prompt_rows.is_none() && task_mask.is_none() {
                 crate::nemotron_lm::cached_prefix(&b.0, &mut b.1, input_ids)
@@ -8140,7 +8152,14 @@ impl Pipeline {
             let mut lg = Vec::new();
             let nc_media = self.nemochonk_media.as_deref();
             let taken = match &mut self.nemochonk {
-                Some(b) => crate::nemochonk::forward_prompt(&b.0, &b.1, &b.2, &mut b.3, &input_ids[pos..], pos, self.pool.as_deref(), &mut lg, nc_media),
+                Some(b) => {
+                    let (pool, st) = (self.pool.as_deref(), &mut b.3);
+                    let taken = crate::glm_loop_talks::until(&self.cancel, || crate::nemochonk::forward_prompt(&b.0, &b.1, &b.2, st, &input_ids[pos..], pos, pool, &mut lg, nc_media));
+                    if std::mem::take(&mut b.3.failed) {
+                        self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    taken
+                }
                 None => 0,
             };
             if taken > 0 {
@@ -8155,6 +8174,7 @@ impl Pipeline {
             && mtp.is_none()
             && pos < input_ids.len()
             && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.graph_failed.load(std::sync::atomic::Ordering::Relaxed)
         {
             let token_id = input_ids[pos];
             let want_logits = pos + 1 == input_ids.len();
@@ -8162,6 +8182,9 @@ impl Pipeline {
             let nc_media = self.nemochonk_media.as_deref();
             if let Some(b) = &mut self.nemochonk {
                 crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits, nc_media);
+                if std::mem::take(&mut b.3.failed) {
+                    self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             if want_logits {
                 self.graph_logits = Some(lg);
@@ -9543,7 +9566,7 @@ impl Pipeline {
             if let Some(g) = self.dash.as_mut().and_then(|d| d.guard.as_mut()) {
                 g.apply(&mut logits, &all_ids[input_ids.len()..]);
             }
-            let closing = || self.think_close.filter(|&(t, at)| generated >= at && !all_ids[input_ids.len()..].contains(&t)).map(|c| c.0);
+            let closing = || self.open_think(&all_ids[input_ids.len()..]).filter(|c| generated >= c.1).map(|c| c.0);
             let t_next = match forced.or_else(|| forced_ids_at(generated)).or_else(closing) {
                 Some(c) => c,
                 None => {
@@ -9961,7 +9984,7 @@ impl Pipeline {
                 && generated + 1 < max_tokens
                 && next_pos > 0
                 // a round must not run past the place where an open reasoning block is closed
-                && self.think_close.is_none_or(|(t, at)| generated + 16 < at || all_ids[input_ids.len()..].contains(&t))
+                && self.open_think(&all_ids[input_ids.len()..]).is_none_or(|(_, at)| generated + 16 < at)
                 && std::env::var("CMF_NC_SPEC").as_deref() != Ok("0")
                 && std::env::var_os("CMF_LOGIT_DUMP").is_none()
                 && std::env::var_os("CMF_LOGIT_DUMP_ALL").is_none()
@@ -9969,12 +9992,11 @@ impl Pipeline {
                 let ignore_eos = self.ignore_eos;
                 let tok = &self.tokenizer;
                 // the threads that work the experts are awake between two steps; the pipeline's own would have to be woken beside them
-                let pool = match self.nemochonk.is_some() || self.glm_loop.is_some() {
-                    true if crate::gpu::cuda_active() && self.glm_loop.is_some() => {
-                        crate::glm_loop_talks::sampler(crate::glm_loop_talks::talks(), self.pool.as_deref())
-                    }
-                    true if crate::gpu::cuda_active() => Some(crate::nemochonk_host::host_pool()),
-                    _ => self.pool.as_deref(),
+                let talks = if self.glm_loop.is_some() { crate::glm_loop_talks::talks() } else { crate::nemochonk_talks::talks() };
+                let pool = match (self.nemochonk.is_some() || self.glm_loop.is_some()) && crate::gpu::cuda_active() {
+                    // several that draw at the same time never share those threads: a pool has one job at a time
+                    true => crate::glm_loop_talks::sampler(talks, self.pool.as_deref()),
+                    false => self.pool.as_deref(),
                 };
                 let (scfg, rng, scratch) = (&self.sampler_config, &mut self.rng, &mut self.sampler_scratch);
                 if scratch.near == 0.0 {
@@ -10007,7 +10029,6 @@ impl Pipeline {
                 };
                 let barred = &scfg.suppress_tokens;
                 let is_stop = |id: u32| (!ignore_eos && tok.is_eos(id)) || barred.contains(&id);
-                let nc_media = self.nemochonk_media.as_deref();
                 let r = match &mut self.nemochonk {
                     Some(b) => crate::nemochonk::spec_round(
                         &b.0,
@@ -10017,7 +10038,6 @@ impl Pipeline {
                         next_pos,
                         &all_ids,
                         max_tokens - generated - 1,
-                        nc_media,
                         &is_stop,
                         if nc_pick { Some(&mut draw) } else { None },
                     ),
@@ -25023,6 +25043,9 @@ impl Pipeline {
             let mut logits = Vec::new();
             let nc_media = self.nemochonk_media.as_deref();
             crate::nemochonk::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true, nc_media);
+            if std::mem::take(&mut b.3.failed) {
+                self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.graph_logits = Some(logits);
             return vec![0.0; self.hidden_size];
         }

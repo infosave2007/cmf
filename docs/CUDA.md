@@ -1141,11 +1141,16 @@ Four prompts the profile had never seen gave 38.1 tok/s in their third round. Th
 experts from the disk: 13–15 tok/s. The profile is worth keeping between starts: give `CMF_NC_PROFILE` and
 `CMF_NC_PROFILE_SAVE` the same file.
 
-- **One conversation at a time.** The card keeps the caches of one, so `serve` takes one slot for this model whatever
-  `CMF_SERVE_SLOTS` or `--gpus` ask for; the other requests wait their turn.
+- **Several conversations at once, on CUDA.** `CMF_SERVE_SLOTS` (8 at most) conversations share the passes: the next
+  tokens of all of them come out of one round. Where the processor has a part of the experts, the round goes through the
+  layers in two groups, and the cards work on one while the processor is at the experts of the other. On the four V100
+  above (compact Flash `q4tp`, sampled answers of 300 tokens, all asked at the same moment) four conversations get
+  91 tok/s together (82–99), two 84 (71–91), one 70 (55–87). The conversations share the window's memory. A prompt of up to
+  1,024 tokens goes before the answers beside it, a longer one takes turns with them. On Vulkan one conversation is
+  answered at a time, the other requests wait their turn.
 - **The window is 16 384 positions.** The card's caches and the server's window are both this long; `CMF_NC_CTX` or
   `CMF_MAX_SEQ` changes both, and a longer one leaves less room for experts. An answer on a card ends there with
-  `finish_reason: "length"`. A longer prompt is read by the processor, which is slow.
+  `finish_reason: "length"`. A longer prompt is refused at once: HTTP 400, `context_length_exceeded`.
 
 ### NemoChonk on one 96 GB card, CUDA and Vulkan
 
@@ -1271,6 +1276,7 @@ of an answer about a 448×448 picture comes in 2.7 s on CUDA and 5.8 s on Vulkan
 | `CMF_NC_ROUTE_FIRST=0` | NemoChonk chooses a layer's experts after its attention projection, as before |
 | `CMF_NC_PROJ_PEERS=0` | every card has its part of NemoChonk's mixer projection; by default, with three cards or more under 40 GB, the others do it while the first one chooses the experts |
 | `CMF_NC_SPLIT_SHARED=0` | NemoChonk's shared experts stay on the first card; by default, with three cards or more, the others hold them, a part of the rows each |
+| `CMF_NC_TALKS=N`, `CMF_NC_LANES=0` | CUDA: how many conversations NemoChonk answers at once (8 at most): 1 by default, `cortiq serve` sets it to its slots; every round in one pass instead of two groups |
 | `CMF_NC_STAT=1` | prints where NemoChonk's decode steps spend their time, every 64 steps |
 | `CMF_NC_KT=N` | times every kernel of every Nth draft round of NemoChonk; with `CMF_KT_LINE=1` a line for each launch: card, kernel, start and length in us |
 | `CMF_GLM_CTX=N` | GLM-5.4's window, on the card (CUDA and Vulkan) and in the server: else `CMF_MAX_SEQ`, 32 768 by default. A longer one takes room from the experts |

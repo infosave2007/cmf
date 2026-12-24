@@ -3,11 +3,14 @@
 //! streams routed experts through an LRU `Bank` when experts exceed VRAM.
 
 use super::Ctx;
-use crate::nemochonk::{Cfg, FfnBlock, Globals, Layer, Mixer};
+use crate::glm_loop::No;
+use crate::glm_loop_talks::Seats;
+use crate::nemochonk::{Cfg, Check, FfnBlock, Globals, Layer, LogitRows, Mixer, Round};
+use crate::nemochonk_talks::{Card, Draft, Model, Part, Seg, Stack};
 use crate::qtensor::QTensor;
 use cortiq_core::{CmfModel, TensorDtype};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub(crate) mod glm_loop;
 mod tiles;
@@ -359,6 +362,7 @@ impl Lay {
             at: DraftAt::default(),
             pos: 0,
             len: 0,
+            next: 0,
         };
         self.draft = false;
         Ok((d, places, widths))
@@ -387,6 +391,8 @@ struct DraftD {
     at: DraftAt,
     pos: usize,
     len: usize,
+    /// The hidden row the next draft of a round starts from.
+    next: u32,
 }
 
 /// Its places in `A` (vec4) and `U`.
@@ -940,6 +946,9 @@ struct Dev {
     pl: Places,
     rows: usize,
     cap: usize,
+    seats: Seats,
+    /// Where the recurrent state stands.
+    stood: usize,
     norm: At,
     wide_readout: At,
     head: Mat,
@@ -1287,10 +1296,6 @@ fn expert_kernel(name: &str, up: bool, per: usize, ahead: usize) -> String {
     s + "    }\n}\n"
 }
 
-static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
-static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-/// The holder after a failed call: the caches belong to no conversation.
-const NOBODY: u64 = u64::MAX;
 
 /// What a stack's kernels stand on: its constants, the bindings of `segs` weight buffers, the sums, the shared kernels.
 fn frame(consts: &[(&str, usize)], segs: usize, array: bool, has_sg: bool) -> String {
@@ -2118,6 +2123,8 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
     let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
 
     Ok(Dev {
+        seats: Seats::new(1, cap as usize, cap as usize),
+        stood: 0,
         uid: model.uid(),
         pipes,
         bg: [bg0, bg1],
@@ -2599,7 +2606,7 @@ fn forward_(
     want: bool,
     spec: bool,
     logits: &mut Vec<f32>,
-    media: Option<&crate::nemochonk_vision::Media>,
+    pics: &[(usize, Vec<f32>)],
 ) -> Res<()> {
     let dim = cfg.dim;
     let dim4 = dim / 4;
@@ -2630,7 +2637,7 @@ fn forward_(
 
             emb_batch.resize(n * dim, 0.0);
             for (i, &id) in ids[at..at + n].iter().enumerate() {
-                if let Some(row) = media.and_then(|m| m.row(cur_pos + i)) {
+                if let Some((_, row)) = pics.iter().find(|p| p.0 == at + i) {
                     emb_batch[i * dim..(i + 1) * dim].copy_from_slice(row);
                 } else {
                     emb_row.fill(0.0);
@@ -2996,144 +3003,149 @@ fn forward_(
     run_res
 }
 
+impl Stack for Dev {
+    const NAME: &'static str = "mistral_large5 on wgpu";
+    type M<'a> = Model<'a>;
+
+    fn build(m: &Model<'_>) -> Res<Self> {
+        build(super::ctx().ok_or("no card")?, &m.g.model, m.g, m.layers, m.cfg)
+    }
+
+    fn seats(&mut self) -> &mut Seats {
+        &mut self.seats
+    }
+
+    fn spans(&self) -> [usize; 2] {
+        [4096usize.next_multiple_of(self.rows), self.rows]
+    }
+
+    fn drafts(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    fn sit(&mut self, m: &Model<'_>, seq: u64, fresh: bool, end: usize, keep: &[u64]) -> Res<Option<usize>> {
+        let Some((seat, _)) = self.seats.take(seq, fresh, end, keep) else { return Ok(None) };
+        if fresh {
+            let c = super::ctx().ok_or("no card")?;
+            // the attention caches are written over by position
+            let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nc-zero") });
+            for l in &self.layers {
+                if let MixerD::Gdp(gdp) = &l.mixer {
+                    enc.clear_buffer(&self.s, gdp.conv_q as u64 * 16, Some(gdp_state_bytes(m.cfg)));
+                }
+            }
+            c.queue.submit(Some(enc.finish()));
+            self.stood = 0;
+        }
+        Ok(Some(seat))
+    }
+
+    fn stands(&self, _: usize) -> usize {
+        self.stood
+    }
+
+    fn back(&mut self, _: &Model<'_>, _: usize, _: usize) -> Res<bool> {
+        Ok(false)
+    }
+
+    fn draft(&mut self, m: &Model<'_>, rows: &[Draft]) -> Res<Vec<(u32, f32)>> {
+        let c = super::ctx().ok_or("no card")?;
+        let mut d = self.draft.take().ok_or("no draft layer")?;
+        let said = rows.iter().map(|r| draft_one(c, self, &mut d, m, r)).collect();
+        self.draft = Some(d);
+        said
+    }
+
+    /// The recurrent states move past all rows; [`Stack::keep`] takes them back to those that hold.
+    fn check(&mut self, m: &Model<'_>, segs: &[Seg], ids: &[u32], greedy: bool) -> Res<(Vec<u32>, LogitRows)> {
+        let c = super::ctx().ok_or("no card")?;
+        let [sg] = segs else { return Err(format!("{} conversations in one pass", segs.len())) };
+        let drafts = ids.len() > 1;
+        if drafts {
+            let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nc-snap") });
+            copy_gdp_states(self, m.cfg, &mut enc, false);
+            c.queue.submit(Some(enc.finish()));
+        }
+        let mut logits = Vec::new();
+        forward_(c, self, m.g, m.layers, m.cfg, ids, sg.pos, true, drafts, &mut logits, &[])?;
+        self.stood = sg.pos + sg.n;
+        let picks = if greedy { logits.chunks_exact(self.vocab).map(crate::sampler::argmax).collect() } else { Vec::new() };
+        Ok((picks, LogitRows::Own(logits)))
+    }
+
+    fn keep(&mut self, m: &Model<'_>, sg: &Seg, _: usize, keep: usize, own: bool) -> Res<()> {
+        // a step without drafts has gone all the way
+        if sg.n < 2 {
+            return Ok(());
+        }
+        let c = super::ctx().ok_or("no card")?;
+        if keep < sg.n {
+            let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nc-restore") });
+            copy_gdp_states(self, m.cfg, &mut enc, true);
+            c.queue.submit(Some(enc.finish()));
+            let mut jobs = Vec::new();
+            for l in &self.layers {
+                if let MixerD::Gdp(gdp) = &l.mixer {
+                    gdp_scan_jobs(&self.pl, gdp, m.cfg, gdp.spec, keep, &mut jobs);
+                }
+            }
+            dispatch_jobs(c, self, &jobs, None, None)?;
+        }
+        self.stood = sg.pos + keep;
+        // the draft layer follows; it has seen the token at hand if the drafts were its own
+        let Some(mut d) = self.draft.take() else { return Ok(()) };
+        let done = match own {
+            true => draft_wait(c, self, &mut d, m.cfg, sg.pos, keep - 1, false, 1, keep - 1),
+            false => draft_wait(c, self, &mut d, m.cfg, sg.pos - 1, keep, true, 0, keep - 1),
+        };
+        self.draft = Some(d);
+        done
+    }
+
+    fn read(&mut self, m: &Model<'_>, parts: &[(usize, usize, &Part)], _: &mut dyn FnMut(&mut Self) -> Res<()>) -> Res<Vec<Vec<f32>>> {
+        let c = super::ctx().ok_or("no card")?;
+        let mut said = Vec::new();
+        for (_, _, p) in parts {
+            let mut logits = Vec::new();
+            forward_(c, self, m.g, m.layers, m.cfg, &p.ids, p.pos, p.want, false, &mut logits, &p.pics)?;
+            self.stood = p.pos + p.ids.len();
+            said.push(logits);
+        }
+        Ok(said)
+    }
+
+    fn rest(&mut self) {}
+}
+
+static CARD: Card<Dev> = Card::new();
+
 #[allow(clippy::too_many_arguments)]
-pub fn forward(
+pub(crate) fn forward(
     g: &Globals,
     layers: &[Layer],
     cfg: &Cfg,
-    seq_id: u64,
+    seq: u64,
     ids: &[u32],
-    pos0: usize,
+    pos: usize,
     want: bool,
     logits: &mut Vec<f32>,
     media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    if ids.is_empty() {
-        return false;
+) -> Result<(), No> {
+    if super::ctx().is_none() {
+        return Err(No::Card);
     }
-    if DECLINED.lock().unwrap().contains(&seq_id) {
-        return false;
-    }
-    let Some(c) = super::ctx() else { return false };
-    let uid = g.model.uid();
-    let mut guard = DEVICES.lock().unwrap();
-    // Caches of another conversation are no start for the middle of this one.
-    if pos0 > 0 && !guard.as_ref().is_some_and(|(m, holder, _)| *m == uid && *holder == seq_id) {
-        return false;
-    }
-    if guard.as_ref().is_none_or(|(m_uid, _, _)| *m_uid != uid) {
-        *guard = None;
-        match build(c, &g.model, g, layers, cfg) {
-            Ok(d) => *guard = Some((uid, seq_id, d)),
-            Err(e) => {
-                if std::env::var("CMF_NC_DEBUG").is_ok() {
-                    eprintln!("[nemochonk-wgpu] build declined: {e}");
-                }
-                crate::nemochonk_host::release_experts(uid);
-                tracing::warn!("mistral_large5 on wgpu declined: {e}; CPU fallback");
-                DECLINED.lock().unwrap().push(seq_id);
-                return false;
-            }
-        }
-    }
-    let (_, holder_seq, d) = guard.as_mut().unwrap();
-    if pos0 == 0 {
-        // Clear persistent GDP state in S (KV caches overwrite by position)
-        let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("nc-zero"),
-        });
-        for l in &d.layers {
-            if let MixerD::Gdp(gdp) = &l.mixer {
-                enc.clear_buffer(&d.s, gdp.conv_q as u64 * 16, Some(gdp_state_bytes(cfg)));
-            }
-        }
-        c.queue.submit(Some(enc.finish()));
-        *holder_seq = seq_id;
-    }
-    if pos0 + ids.len() > d.cap {
-        tracing::warn!(
-            "mistral_large5 on wgpu: position {} exceeds cache cap {}",
-            pos0 + ids.len(),
-            d.cap
-        );
-        return false;
-    }
-    match forward_(c, d, g, layers, cfg, ids, pos0, want, false, logits, media) {
-        Ok(()) => true,
-        Err(e) => {
-            if std::env::var("CMF_NC_DEBUG").is_ok() {
-                eprintln!("[nemochonk-wgpu] forward error: {e}");
-            }
-            tracing::error!("mistral_large5 on wgpu error: {e}");
-            *holder_seq = NOBODY;
-            false
-        }
-    }
+    CARD.forward(&Model { g, layers, cfg }, seq, ids, pos, want, logits, media)
 }
 
-/// `ids` (the token at hand, then its drafts) from `pos0` on in one call: every row's logits, or with `greedy_only` every row's
-/// pick. The recurrent states move past all of them; [`spec_restore`] takes them back to the rows that held.
-#[allow(clippy::too_many_arguments)]
-pub fn spec_verify(
-    g: &Globals,
-    layers: &[Layer],
-    cfg: &Cfg,
-    seq_id: u64,
-    ids: &[u32],
-    pos0: usize,
-    greedy_only: bool,
-    out_ids: &mut Vec<u32>,
-    out_logits: &mut Vec<f32>,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    let Some(c) = super::ctx() else { return false };
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((uid, holder_seq, d)) = guard.as_mut() else { return false };
-    let n = ids.len();
-    if *uid != g.model.uid() || *holder_seq != seq_id || n < 2 || n > d.rows.min(SPEC_MAX) || pos0 == 0 || pos0 + n > d.cap {
-        return false;
+pub(crate) fn round(g: &Globals, layers: &[Layer], cfg: &Cfg, r: Round) -> Result<Check, No> {
+    if r.pos == 0 || super::ctx().is_none() {
+        return Err(No::Card);
     }
-    let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nc-snap") });
-    copy_gdp_states(d, cfg, &mut enc, false);
-    c.queue.submit(Some(enc.finish()));
-    if let Err(e) = forward_(c, d, g, layers, cfg, ids, pos0, true, true, out_logits, media) {
-        tracing::error!("mistral_large5 on wgpu, draft check: {e}");
-        *holder_seq = NOBODY;
-        return false;
-    }
-    if greedy_only {
-        out_ids.clear();
-        out_ids.extend(out_logits.chunks_exact(d.vocab).map(crate::sampler::argmax));
-    }
-    true
+    CARD.round(&Model { g, layers, cfg }, r)
 }
 
-/// After [`spec_verify`]: the recurrent states as after its first `keep` rows. The attention caches go by position.
-pub fn spec_restore(cfg: &Cfg, seq_id: u64, keep: usize) -> bool {
-    let Some(c) = super::ctx() else { return false };
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((_, holder_seq, d)) = guard.as_mut() else { return false };
-    if *holder_seq != seq_id || keep > d.rows.min(SPEC_MAX) {
-        return false;
-    }
-    let mut enc = c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nc-restore") });
-    copy_gdp_states(d, cfg, &mut enc, true);
-    c.queue.submit(Some(enc.finish()));
-    if keep == 0 {
-        return true;
-    }
-    let mut jobs = Vec::new();
-    for l in &d.layers {
-        if let MixerD::Gdp(gdp) = &l.mixer {
-            gdp_scan_jobs(&d.pl, gdp, cfg, gdp.spec, keep, &mut jobs);
-        }
-    }
-    if let Err(e) = dispatch_jobs(c, d, &jobs, None, None) {
-        tracing::error!("mistral_large5 on wgpu, back to the drafts that held: {e}");
-        *holder_seq = NOBODY;
-        return false;
-    }
-    true
+pub(crate) fn drew(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: u64, keep: usize) {
+    CARD.drew(&Model { g, layers, cfg }, seq, keep);
 }
 
 /// The draft layer over `n` pairs from position `pos` on: hidden rows at `h`, embeddings at `e` (vec4 in `A`). Its own hidden
@@ -3243,126 +3255,60 @@ fn draft_follow(c: &Ctx, d: &mut Dev, cfg: &Cfg, cur_pos: usize, n: usize) -> Re
     res
 }
 
+/// The token that may follow `r`'s, and its chance. The first one of a round takes the pairs that wait along.
+fn draft_one(c: &Ctx, d: &mut Dev, m: &mut DraftD, model: &Model, r: &Draft) -> Res<(u32, f32)> {
+    let cfg = model.cfg;
+    let dim4 = cfg.dim / 4;
+    let first = r.after.is_none();
+    if first && m.len > 0 && (m.pos + m.len != r.pos || m.len == DRAFT_WAIT) {
+        draft_flush(c, d, m, cfg, false)?;
+    }
+    let mut row = vec![0f32; cfg.dim];
+    model.embed(r.token, &mut row);
+    let at = (m.len * dim4) as u32;
+    c.queue.write_buffer(&d.a, (m.at.wait_e + at) as u64 * 16, bytemuck::cast_slice(&row));
+    let mut jobs = Vec::new();
+    if first {
+        if m.len == 0 {
+            m.pos = r.pos;
+        }
+        jobs.push(job(K::CopyRows, &[[m.at.wait_h + at, m.at.last, dim4 as u32, 0]], [dim4.div_ceil(256), 1, 1]));
+        m.len += 1;
+        if m.len > d.rows {
+            dispatch_jobs(c, d, &jobs, None, None)?;
+            jobs.clear();
+        }
+        let (from, more) = draft_flush(c, d, m, cfg, true)?;
+        m.next = from;
+        jobs.extend(more);
+    } else {
+        draft_jobs(d, m, cfg, r.pos, 1, m.next, m.at.wait_e, true, &mut jobs);
+        m.next = m.at.h;
+    }
+    dispatch_jobs(c, d, &jobs, Some((m.at.arg as u64 * 4, 8)), None)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    d.pick_stage.slice(..8).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    wait_map(c, &(rx, d.last_sub.clone()))?;
+    let [best, share]: [u32; 2] = {
+        let view = d.pick_stage.slice(..8).get_mapped_range().map_err(|e| e.to_string())?;
+        bytemuck::pod_read_unaligned(&view[..8])
+    };
+    d.pick_stage.unmap();
+    Ok((best, f32::from_bits(share)))
+}
+
 /// Whether the drafts of Mistral's own layer are there for the model on the card.
 pub fn has_mtp() -> bool {
-    DEVICES.lock().unwrap().as_ref().is_some_and(|(_, _, d)| d.draft.is_some())
-}
-
-/// Up to `k` tokens that may follow `anchor`, the token at position `next_pos`, each from the one before and with the chance of
-/// all of them so far; no more of them once it is below `go_on`.
-#[allow(clippy::too_many_arguments)]
-pub fn mtp_draft(
-    g: &Globals,
-    cfg: &Cfg,
-    seq_id: u64,
-    anchor: u32,
-    next_pos: usize,
-    k: usize,
-    go_on: f32,
-    out: &mut Vec<(u32, f32)>,
-) -> bool {
-    out.clear();
-    let Some(c) = super::ctx() else { return false };
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((uid, holder_seq, d)) = guard.as_mut() else { return false };
-    if *uid != g.model.uid() || *holder_seq != seq_id || k == 0 || next_pos == 0 || next_pos - 1 + k > d.cap {
-        return false;
-    }
-    let Some(mut m) = d.draft.take() else { return false };
-    let dim4 = cfg.dim / 4;
-    let res = (|| -> Res<()> {
-        if m.len > 0 && (m.pos + m.len != next_pos - 1 || m.len == DRAFT_WAIT) {
-            draft_flush(c, d, &mut m, cfg, false)?;
-        }
-        let (mut tok, mut h, mut chance) = (anchor, 0u32, 1.0f32);
-        let mut row = vec![0f32; cfg.dim];
-        for j in 0..k {
-            row.fill(0.0);
-            if (tok as usize) < g.embed.rows() {
-                g.embed.row_f32(tok as usize, &mut row);
-            }
-            let at = (m.len * dim4) as u32;
-            c.queue.write_buffer(&d.a, (m.at.wait_e + at) as u64 * 16, bytemuck::cast_slice(&row));
-            let mut jobs = Vec::new();
-            if j == 0 {
-                if m.len == 0 {
-                    m.pos = next_pos - 1;
-                }
-                jobs.push(job(K::CopyRows, &[[m.at.wait_h + at, m.at.last, dim4 as u32, 0]], [dim4.div_ceil(256), 1, 1]));
-                m.len += 1;
-                if m.len > d.rows {
-                    dispatch_jobs(c, d, &jobs, None, None)?;
-                    jobs.clear();
-                }
-                let (from, more) = draft_flush(c, d, &mut m, cfg, true)?;
-                h = from;
-                jobs.extend(more);
-            } else {
-                draft_jobs(d, &m, cfg, next_pos - 1 + j, 1, h, m.at.wait_e, true, &mut jobs);
-                h = m.at.h;
-            }
-            dispatch_jobs(c, d, &jobs, Some((m.at.arg as u64 * 4, 8)), None)?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            d.pick_stage.slice(..8).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-            wait_map(c, &(rx, d.last_sub.clone()))?;
-            let [best, share]: [u32; 2] = {
-                let view = d.pick_stage.slice(..8).get_mapped_range().map_err(|e| e.to_string())?;
-                bytemuck::pod_read_unaligned(&view[..8])
-            };
-            d.pick_stage.unmap();
-            (tok, chance) = (best, chance * f32::from_bits(share));
-            out.push((tok, chance));
-            if chance < go_on {
-                break;
-            }
-        }
-        Ok(())
-    })();
-    d.draft = Some(m);
-    if let Err(e) = res {
-        tracing::error!("mistral_large5 on wgpu, draft layer: {e}");
-        *holder_seq = NOBODY;
-        out.clear();
-        return false;
-    }
-    true
-}
-
-/// After a draft check at `pos0` that kept `a` drafts: the draft layer follows. `own`: the drafts were its own, so it has seen
-/// the token before them.
-pub fn mtp_commit(cfg: &Cfg, seq_id: u64, pos0: usize, a: usize, own: bool) -> bool {
-    let Some(c) = super::ctx() else { return false };
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((_, holder_seq, d)) = guard.as_mut() else { return false };
-    if *holder_seq != seq_id || pos0 == 0 || a >= d.rows.min(SPEC_MAX) {
-        return false;
-    }
-    let Some(mut m) = d.draft.take() else { return true };
-    let res = match own {
-        true => draft_wait(c, d, &mut m, cfg, pos0, a, false, 1, a),
-        false => draft_wait(c, d, &mut m, cfg, pos0 - 1, a + 1, true, 0, a),
-    };
-    d.draft = Some(m);
-    if let Err(e) = res {
-        tracing::error!("mistral_large5 on wgpu, draft layer: {e}");
-        *holder_seq = NOBODY;
-        return false;
-    }
-    true
+    CARD.has_drafts()
 }
 
 /// Picks served by the card, picks computed by the host, experts written to the bank since the model was built.
 pub fn cache_stats() -> (u64, u64, u64) {
-    let g = DEVICES.lock().unwrap();
-    g.as_ref().and_then(|(_, _, d)| d.bank.as_ref()).map_or((0, 0, 0), |b| (b.hits, b.host_jobs, b.loads))
+    CARD.look(|d| d.bank.as_ref().map_or((0, 0, 0), |b| (b.hits, b.host_jobs, b.loads))).unwrap_or_default()
 }
 
-pub fn holds(seq_id: u64) -> bool {
-    DEVICES.lock().unwrap().as_ref().is_some_and(|(_, holder, _)| *holder == seq_id)
-}
-
-pub fn reset(seq_id: u64) {
-    DECLINED.lock().unwrap().retain(|&x| x != seq_id);
+pub(crate) fn holds(seq: u64) -> bool {
+    crate::glm_loop_talks::holds(seq)
 }
