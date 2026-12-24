@@ -623,7 +623,7 @@ fn moe(m: &Moe, cfg: &Cfg, li: usize, x: &[f32], n: usize, pool: Option<&Pool>) 
 
 /// The rows of `xs` through the experts a card does not hold: `away`, (expert, row) in the experts' order; a row of output each.
 pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[&[f32]]) -> Result<Vec<f32>, String> {
-    use crate::qtensor::{HostBatch, float_activations_scope, tiledp_matmat_host_own_then};
+    use crate::qtensor::{HostBatch, float_activations_scope, q2tp_host_rows, tiledp_matmat_host_own_then};
     const OUT: &str = "an expert outside the file";
     let (dim, inter, total) = (cfg.dim, cfg.moe_inter, away.len());
     let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -637,42 +637,53 @@ pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[
     let model = moe.experts[first.0][0].model_arc().ok_or(OUT)?;
     let held = crate::nemochonk_host::ExpertBytes::of(&model);
     let pool = crate::nemochonk_host::host_pool();
-    // y = W x of matrix `j` of every expert, its rows' outputs one after another
-    let run = |j: usize, xs: &[&[f32]], offs: &[Vec<usize>], out: &mut [f32], rows: usize| -> Result<(), String> {
+    // y = W x of the matrices `js` of every expert, its rows' outputs one after another, those of `js` behind each other
+    let run = |js: &[usize], xs: &[&[f32]], offs: &[Vec<usize>], out: &mut [f32], rows: usize| -> Result<(), String> {
         let mut rest = &mut *out;
-        let mut batch = Vec::with_capacity(sets.len());
+        let mut batch = Vec::with_capacity(sets.len() * js.len());
         let mut exact = true;
         for ((e, _), x_offs) in sets.iter().zip(offs) {
-            let w = &moe.experts[*e][j];
-            let dtype = w.model_dtype().ok_or(OUT)?;
-            exact = dtype == cortiq_core::TensorDtype::Q4TiledP;
-            let (own, tail) = rest.split_at_mut(x_offs.len() * rows);
-            rest = tail;
-            batch.push(HostBatch { dtype, bytes: held.get(w.model_idx().ok_or(OUT)?), rows, x_offs, out: own });
+            for &j in js {
+                let w = &moe.experts[*e][j];
+                let dtype = w.model_dtype().ok_or(OUT)?;
+                exact = dtype == cortiq_core::TensorDtype::Q4TiledP;
+                let (own, tail) = rest.split_at_mut(x_offs.len() * rows);
+                rest = tail;
+                batch.push(HostBatch { dtype, bytes: held.get(w.model_idx().ok_or(OUT)?), rows, x_offs, out: own });
+            }
         }
         let done = match exact {
             true => float_activations_scope(|| tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), true, None)),
-            false => tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), false, None),
+            false => q2tp_host_rows(&mut batch, xs, Some(pool)) || tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), false, None),
         };
         if !done {
             // no kernel for the codec here: the tensors' own way
             let mut to = out.chunks_exact_mut(rows);
             for ((e, _), x_offs) in sets.iter().zip(offs) {
-                for (&x, y) in x_offs.iter().zip(&mut to) {
-                    moe.experts[*e][j].matvec(xs[x], y, Some(pool));
+                for &j in js {
+                    for (&x, y) in x_offs.iter().zip(&mut to) {
+                        moe.experts[*e][j].matvec(xs[x], y, Some(pool));
+                    }
                 }
             }
         }
         Ok(())
     };
     let offs: Vec<Vec<usize>> = sets.iter().map(|s| s.1.clone()).collect();
-    let (mut g, mut u, mut y) = (vec![0f32; total * inter], vec![0f32; total * inter], vec![0f32; total * dim]);
-    run(0, xs, &offs, &mut g, inter)?;
-    run(1, xs, &offs, &mut u, inter)?;
-    for (g, u) in g.iter_mut().zip(&u) {
-        *g *= u / (1.0 + (-*g).exp());
+    let t = std::time::Instant::now();
+    // an expert's gate rows, then its up rows: one round of the threads for both
+    let (mut gu, mut mid, mut y) = (vec![0f32; 2 * total * inter], vec![0f32; total * inter], vec![0f32; total * dim]);
+    run(&[0, 1], xs, &offs, &mut gu, inter)?;
+    let t_gu = t.elapsed();
+    let mut at = 0;
+    for (_, rows) in &sets {
+        let n = rows.len() * inter;
+        let (g, u) = gu[2 * at..2 * (at + n)].split_at(n);
+        silu_mul(g, u, &mut mid[at..at + n]);
+        at += n;
     }
-    let mids: Vec<&[f32]> = g.chunks_exact(inter).collect();
+    let t_mid = t.elapsed();
+    let mids: Vec<&[f32]> = mid.chunks_exact(inter).collect();
     let mut at = 0;
     let own: Vec<Vec<usize>> = sets
         .iter()
@@ -681,8 +692,58 @@ pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[
             (at - s.1.len()..at).collect()
         })
         .collect();
-    run(2, &mids, &own, &mut y, dim)?;
+    run(&[2], &mids, &own, &mut y, dim)?;
+    host_times(sets.len(), [t_gu, t_mid - t_gu, t.elapsed() - t_mid]);
     Ok(y)
+}
+
+/// `CMF_GLM_PROF`: where the host's part of a layer's experts goes, a line every 1024 calls.
+fn host_times(experts: usize, parts: [std::time::Duration; 3]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SUM: std::sync::Mutex<([f64; 3], usize, usize)> = std::sync::Mutex::new(([0.0; 3], 0, 0));
+    if !*ON.get_or_init(|| std::env::var_os("CMF_GLM_PROF").is_some()) {
+        return;
+    }
+    let mut s = SUM.lock().unwrap();
+    s.0.iter_mut().zip(parts).for_each(|(a, b)| *a += b.as_secs_f64() * 1e6);
+    (s.1, s.2) = (s.1 + 1, s.2 + experts);
+    if s.1 == 1024 {
+        let [gu, act, down] = s.0.map(|x| x / 1024.0);
+        eprintln!("glm_loop host: {:.2} experts a call, gate and up {gu:.0} us, their product {act:.0}, down {down:.0}", s.2 as f64 / 1024.0);
+        *s = ([0.0; 3], 0, 0);
+    }
+}
+
+/// out = silu(g) * u.
+fn silu_mul(g: &[f32], u: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: checked above.
+        return unsafe { silu_mul_avx2(g, u, out) };
+    }
+    silu_mul_body(g, u, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn silu_mul_avx2(g: &[f32], u: &[f32], out: &mut [f32]) {
+    silu_mul_body(g, u, out)
+}
+
+/// The exponential as 2^n e^r with e^r by its series up to r^7, |r| <= ln 2 / 2: right to about 2e-7, and a loop the compiler
+/// turns into vectors, which it does not with the library's.
+#[inline(always)]
+fn silu_mul_body(g: &[f32], u: &[f32], out: &mut [f32]) {
+    for ((o, &g), &u) in out.iter_mut().zip(g).zip(u) {
+        let x = (-g).clamp(-87.0, 88.0);
+        // the number of twos sits in the low bits of the sum
+        let k = x * std::f32::consts::LOG2_E + 12_582_912.0;
+        let n = k - 12_582_912.0;
+        let r = x - n * 0.693_359_4 + n * 2.121_944_4e-4;
+        let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0)))))));
+        let two = f32::from_bits((k.to_bits() << 23).wrapping_add(0x3F80_0000));
+        *o = g * u / (1.0 + p * two);
+    }
 }
 
 struct Rows<'a> {

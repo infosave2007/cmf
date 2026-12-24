@@ -61,7 +61,8 @@ impl Two {
     }
 
     fn mat(&mut self, name: &str, rows: usize, cols: usize, dtype: TensorDtype) {
-        let v = self.rng.normal(rows * cols, (cols as f32).powf(-0.5));
+        // small beside the stream: a random stack of larger ones makes a rounding of 1e-4 into errors of 1e-2 by its end
+        let v = self.rng.normal(rows * cols, 0.5 * (cols as f32).powf(-0.5));
         let mut back = vec![0f32; rows * cols];
         let packed = match dtype {
             TensorDtype::Q4TiledP => {

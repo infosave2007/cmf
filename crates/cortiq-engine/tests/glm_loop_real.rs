@@ -3,7 +3,7 @@
 //!     CMF_GLM_FILE=glm.cmf CMF_GPU=cuda|wgpu cargo test --release -p cortiq-engine --features cuda|gpu --test glm_loop_real -- --nocapture
 //!
 //! `CMF_GLM_TOKENS=N`: tokens of the text (96); of more than 512 only the last ones are compared. `CMF_GLM_TEXT=path`:
-//! another text.
+//! another text. `CMF_GLM_TIMES=N,N,...`: no host, the time of prompts of these lengths and of 64 tokens after each.
 
 #![cfg(any(feature = "cuda", feature = "gpu"))]
 
@@ -67,6 +67,28 @@ fn a_file_on_the_card_answers_as_on_the_host() {
     let lo = if n > 512 { p - 8 } else { 0 };
     let arch = model.header.arch.clone();
     let (g, layers, cfg, _) = glm_loop::load(&model, &arch).unwrap();
+    if let Some(sizes) = env("CMF_GLM_TIMES") {
+        let more = Tokenizer::from_bytes(model.vocab.as_ref().unwrap()).unwrap().encode(&text);
+        let mut id = 1u64 << 42;
+        let mut run = |ids: &[u32], at: usize, fresh: bool| {
+            id += u64::from(fresh);
+            let (mut lg, t) = (Vec::new(), Instant::now());
+            assert!(gpu::glm_loop_forward(&g, &layers, &cfg, id, ids, at, 1, &mut lg, None), "the card did not take {} rows at {at}", ids.len());
+            t.elapsed().as_secs_f64()
+        };
+        run(&more[..64], 0, true);
+        for m in sizes.split(',').map(|s| s.trim().parse::<usize>().unwrap()) {
+            let read = [run(&more[..m], 0, true), run(&more[..m], 0, true)];
+            let mut one: Vec<f64> = (m..m + 64).map(|p| run(&more[p..p + 1], p, false)).collect();
+            one.sort_by(f64::total_cmp);
+            let visits = cfg.visits.len() as f64;
+            println!(
+                "glm_loop_real [{m} tokens]: read in {:.3} s, then {:.3} s ({:.0} us a row and visit); a token {:.2} ms ({:.0} us a visit), the best {:.2}",
+                read[0], read[1], read[1] / m as f64 / visits * 1e6, one[32] * 1e3, one[32] / visits * 1e6, one[0] * 1e3
+            );
+        }
+        return;
+    }
     let pool = Pool::new(std::thread::available_parallelism().map_or(8, |n| n.get()));
     let t = Instant::now();
     let (want, draft) = {

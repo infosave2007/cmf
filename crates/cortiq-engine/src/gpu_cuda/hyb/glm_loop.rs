@@ -27,6 +27,8 @@ pub(in crate::gpu_cuda) const STEP: usize = 8;
 /// Keys an attention tile takes, heads a block of it, positions an index block scores (`KT`, `HG`, `IT` in `glm_loop.cu`).
 const KT: usize = 128;
 const HG: usize = 4;
+/// `RT` of glm_loop.cu: the threads of a block that holds a row.
+const RT: u32 = 1024;
 const IT: usize = 64;
 /// Rows of a prompt whose queries are on the card at once, and rows of one attention launch.
 const ATT: usize = 512;
@@ -57,7 +59,9 @@ struct Fx {
     iscore: cs::CUfunction,
     isel: cs::CUfunction,
     qlat: cs::CUfunction,
+    qlat_few: cs::CUfunction,
     attn: cs::CUfunction,
+    attn_few: cs::CUfunction,
     merge: cs::CUfunction,
     route: cs::CUfunction,
     gather: cs::CUfunction,
@@ -346,7 +350,9 @@ fn funcs(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         iscore: f("iscore")?,
         isel: f("isel")?,
         qlat: f("qlat")?,
+        qlat_few: f("qlat_few")?,
         attn: f("attn")?,
+        attn_few: f("attn_few")?,
         merge: f("merge")?,
         route: f("route")?,
         gather: f("gather")?,
@@ -752,7 +758,7 @@ fn tiles_of(cfg: &Cfg, end: usize, first: bool) -> (i32, i32) {
 #[allow(clippy::too_many_arguments)]
 unsafe fn norm(c: &Ctx, d: &Dev, cfg: &Cfg, h: u64, y: u64, w: Next, x: u64, p: [u64; 2], x16: u64, hx: u64, n: usize) -> Res<()> {
     let (nw, eps) = (w.map_or(0, |b| b.ptr), cfg.eps as f32);
-    unsafe { c.launch(d.fx.norm, (n as u32, 1), 256, 0, kargs!(h, y, nw, eps, x, p[0], p[1], x16, hx)) }
+    unsafe { c.launch(d.fx.norm, (n as u32, 1), RT, 0, kargs!(h, y, nw, eps, x, p[0], p[1], x16, hx)) }
 }
 
 /// The attention of a few rows, from their planes `p`; what it adds to the stream is left in `ya`.
@@ -771,7 +777,7 @@ unsafe fn attend(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, r: &Reads) 
             (yk, iw, ib, keys) = (d.yk.ptr, i.kn_w.ptr, i.kn_b.ptr, i.keys.ptr);
         }
         let blocks = 2 + u32::from(ix.is_some());
-        c.launch(f.lat, (blocks, nu), 256, 0, kargs!(d.yqa.ptr, l.qn.ptr, d.q[0].ptr, d.q[1].ptr, nul, d.ykv.ptr, l.kvn.ptr, r.own, yk, iw, ib, keys, at.cs, at.cr, eps, zero))?;
+        c.launch(f.lat, (blocks, nu), RT, 0, kargs!(d.yqa.ptr, l.qn.ptr, d.q[0].ptr, d.q[1].ptr, nul, d.ykv.ptr, l.kvn.ptr, r.own, yk, iw, ib, keys, at.cs, at.cr, eps, zero))?;
         let pq = Planes { p0: d.q[0].ptr, p1: d.q[1].ptr, p2: d.q[1].ptr, stride: cfg.q_lora };
         if let Some(i) = choose {
             i.set_q.run(c, fx, &pq, cfg.q_lora, n)?;
@@ -781,10 +787,10 @@ unsafe fn attend(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, r: &Reads) 
             c.launch(f.isel, (nu, 1), 1024, 0, kargs!(d.score.ptr, cap, topk, r.picks, at.cr, zero))?;
         }
         l.set_b.run(c, fx, &pq, cfg.q_lora, n)?;
-        c.launch(f.qlat, (cfg.nh as u32, nu), 256, 0, kargs!(d.yq.ptr, l.kvb.0.ptr, l.kvb.1.ptr, at.cs, d.ql.ptr, zero))?;
+        c.launch(f.qlat_few, (cfg.nh as u32, nu), 1024, 0, kargs!(d.yq.ptr, l.kvb.0.ptr, l.kvb.1.ptr, at.cs, d.ql.ptr, zero))?;
         look(c, d, cfg, at, r, end, (0, n), 0)?;
         let (_, nt) = tiles_of(cfg, end, r.first.is_some());
-        c.launch(f.merge, (cfg.nh as u32, nu), 256, 0, kargs!(d.part.ptr, nt, l.kvb.0.ptr, l.kvb.1.ptr, d.po[0].ptr, d.po[1].ptr, nul, zero))?;
+        c.launch(f.merge, (cfg.nh as u32, nu), 1024, 0, kargs!(d.part.ptr, nt, l.kvb.0.ptr, l.kvb.1.ptr, d.po[0].ptr, d.po[1].ptr, nul, zero))?;
         let qs = cfg.nh * cfg.v;
         l.set_o.run(c, fx, &Planes { p0: d.po[0].ptr, p1: d.po[1].ptr, p2: d.po[1].ptr, stride: qs }, qs, n)
     }
@@ -797,8 +803,9 @@ unsafe fn look(c: &Ctx, d: &Dev, cfg: &Cfg, at: &Pass, r: &Reads, end: usize, (r
     let (wt, nt) = tiles_of(cfg, end, r.first.is_some());
     let (topk, win, r0, q0) = (cfg.topk as i32, cfg.window as i32, r0 as i32, q0 as i32);
     let bank = r.first.unwrap_or(r.own);
+    let (f, heads, threads) = if at.n <= STEP { (d.fx.attn_few, 2, 1024) } else { (d.fx.attn, HG, 256) };
     unsafe {
-        c.launch_3d(d.fx.attn, ((cfg.nh / HG) as u32, n as u32, nt as u32), 256, 0, kargs!(d.ql.ptr, bank, r.picks, topk, r.own, win, wt, scale, d.part.ptr, nt, at.cr, r0, q0))
+        c.launch_3d(f, ((cfg.nh / heads) as u32, n as u32, nt as u32), threads, 0, kargs!(d.ql.ptr, bank, r.picks, topk, r.own, win, wt, scale, d.part.ptr, nt, at.cr, r0, q0))
     }
 }
 
@@ -867,7 +874,7 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
             }
         }
         let (nw, eps) = (next.map_or(0, |b| b.ptr), cfg.eps as f32);
-        c.launch(f.out, (n as u32, 1), 256, 0, kargs!(at.h, d.ys.ptr, d.pwt.ptr, d.pos.ptr, n_i, k_i, extra, nw, eps, d.x.ptr, d.p[0].ptr, d.p[1].ptr))
+        c.launch(f.out, (n as u32, 1), RT, 0, kargs!(at.h, d.ys.ptr, d.pwt.ptr, d.pos.ptr, n_i, k_i, extra, nw, eps, d.x.ptr, d.p[0].ptr, d.p[1].ptr))
     }
 }
 
@@ -974,7 +981,7 @@ unsafe fn small(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, at: &Pass) -> Res
 #[allow(clippy::too_many_arguments)]
 unsafe fn gate(c: &Ctx, d: &Dev, cfg: &Cfg, h: u64, cycle: usize, more: bool, next: &Buf, p: [u64; 2], x16: u64, n: usize) -> Res<()> {
     let ((w, b), more, eps) = (&d.gates[cycle], i32::from(more), cfg.eps as f32);
-    unsafe { c.launch(d.fx.gate, (n as u32, 1), 256, 0, kargs!(h, d.start.ptr, w.ptr, *b, more, next.ptr, eps, d.x.ptr, p[0], p[1], x16)) }
+    unsafe { c.launch(d.fx.gate, (n as u32, 1), RT, 0, kargs!(h, d.start.ptr, w.ptr, *b, more, next.ptr, eps, d.x.ptr, p[0], p[1], x16)) }
 }
 
 /// c = alpha W x + beta c for a prompt's f16 rows: the weight's tiles expanded a band at a time, and cuBLAS.
@@ -1325,7 +1332,7 @@ unsafe fn read_along(c: &Ctx, d: &mut Dev, cfg: &Cfg, at: &Pass, before: bool) -
             if n > STEP {
                 let b = d.big.as_ref().ok_or("a prompt without its room")?;
                 let pair = b.pair16.as_ref().ok_or("a prompt without its room")?;
-                c.launch(d.fx.pair, (2, cn as u32), 256, 0, kargs!(e, h, m.enorm.ptr, m.hnorm.ptr, eps, nul, nul, pair.ptr))?;
+                c.launch(d.fx.pair, (2, cn as u32), RT, 0, kargs!(e, h, m.enorm.ptr, m.hnorm.ptr, eps, nul, nul, pair.ptr))?;
                 wmul(c, d, b, &m.eh, pair.ptr, m.h.ptr, cn, 1.0, 0.0)?;
                 norm(c, d, cfg, m.h.ptr, 0, Some(&m.layer.in_norm), 0, [0; 2], b.x16.ptr, 0, cn)?;
                 wmul(c, d, b, &m.layer.kva, b.x16.ptr, d.ykv.ptr, cn, 1.0, 0.0)?;
@@ -1333,7 +1340,7 @@ unsafe fn read_along(c: &Ctx, d: &mut Dev, cfg: &Cfg, at: &Pass, before: bool) -
                     wmul(c, d, b, &i.wk, b.x16.ptr, d.yk.ptr, cn, 1.0, 0.0)?;
                 }
             } else {
-                c.launch(d.fx.pair, (2, cn as u32), 256, 0, kargs!(e, h, m.enorm.ptr, m.hnorm.ptr, eps, m.pair[0].ptr, m.pair[1].ptr, nul))?;
+                c.launch(d.fx.pair, (2, cn as u32), RT, 0, kargs!(e, h, m.enorm.ptr, m.hnorm.ptr, eps, m.pair[0].ptr, m.pair[1].ptr, nul))?;
                 m.set_eh.run(c, &d.hfx, &Planes { p0: m.pair[0].ptr, p1: m.pair[1].ptr, p2: m.pair[1].ptr, stride: 2 * dim }, 2 * dim, cn)?;
                 norm(c, d, cfg, m.h.ptr, 0, Some(&m.layer.in_norm), 0, [d.p[0].ptr, d.p[1].ptr], 0, 0, cn)?;
                 let px = d.px(dim);
@@ -1489,7 +1496,26 @@ pub(in crate::gpu_cuda) fn forward(g: &Globals, layers: &[Layer], cfg: &Cfg, seq
         tracing::warn!("glm_loop on CUDA: position {end} of {} (CMF_GLM_CTX)", context());
         return false;
     }
-    with(g, layers, cfg, seq, pos0 == 0, |c, d| forward_(c, d, g, layers, cfg, ids, pos0, want, logits, pics)).is_some()
+    with(g, layers, cfg, seq, pos0 == 0, |c, d| {
+        let timed = timed(ids.len());
+        if timed {
+            super::super::kt_start();
+        }
+        let ran = forward_(c, d, g, layers, cfg, ids, pos0, want, logits, pics);
+        if timed {
+            super::super::kt_stop_as(&format!("glm_loop cuda, {} rows at {pos0}", ids.len()));
+        }
+        ran
+    })
+    .is_some()
+}
+
+/// `CMF_GLM_PROF=N`: the time of every kernel of each prompt and of each Nth call of a few rows. It slows the call down.
+fn timed(n: usize) -> bool {
+    static EACH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let each = *EACH.get_or_init(|| env("CMF_GLM_PROF").unwrap_or(0));
+    each > 0 && (n > STEP || CALLS.fetch_add(1, Ordering::Relaxed) % each == each - 1)
 }
 
 /// What the draft layer expects after `token`, which stands at `pos` and has not been read: up to `k` tokens with their
@@ -1554,7 +1580,7 @@ unsafe fn draft_step(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, p
             put_async(m.cr.ptr, &buf[hb + cb..hb + cb + 4], c.stream)?;
             // the first draft's hidden row is the stack's, the others' the layer's own, left in x
             let h = if j == 0 { hid.ptr } else { d.x.ptr };
-            c.launch(d.fx.pair, (2, 1), 256, 0, kargs!(emb.ptr, h, m.enorm.ptr, m.hnorm.ptr, eps, m.pair[0].ptr, m.pair[1].ptr, nul))?;
+            c.launch(d.fx.pair, (2, 1), RT, 0, kargs!(emb.ptr, h, m.enorm.ptr, m.hnorm.ptr, eps, m.pair[0].ptr, m.pair[1].ptr, nul))?;
             m.set_eh.run(c, &d.hfx, &Planes { p0: m.pair[0].ptr, p1: m.pair[1].ptr, p2: m.pair[1].ptr, stride: 2 * dim }, 2 * dim, 1)?;
             norm(c, d, cfg, m.h.ptr, 0, Some(&m.layer.in_norm), d.x.ptr, p, 0, 0, 1)?;
             attend(c, d, cfg, &m.layer, &at, &Reads { own, first: None, picks: m.picks.ptr, choose: true })?;

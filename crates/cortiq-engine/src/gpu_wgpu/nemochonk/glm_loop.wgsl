@@ -294,7 +294,15 @@ fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     if (SG) {
         // the latents: 8 channels a subgroup, a key a thread
         for (var c = lid >> 5u; c < LR / 8u; c += 8u) {
-            var o = array<vec4<f32>, 8>();
+            // no array: one that is indexed leaves the registers
+            var o0 = vec4<f32>(0.0);
+            var o1 = o0;
+            var o2 = o0;
+            var o3 = o0;
+            var o4 = o0;
+            var o5 = o0;
+            var o6 = o0;
+            var o7 = o0;
             for (var k = lane; k < KT; k += 32u) {
                 let a = wi[k];
                 if (a != FULL) {
@@ -302,19 +310,34 @@ fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
                     let l = lo8(x);
                     let h = hi8(x);
                     let w = sk[k];
-                    o[0] += w * l.x;
-                    o[1] += w * l.y;
-                    o[2] += w * l.z;
-                    o[3] += w * l.w;
-                    o[4] += w * h.x;
-                    o[5] += w * h.y;
-                    o[6] += w * h.z;
-                    o[7] += w * h.w;
+                    o0 += w * l.x;
+                    o1 += w * l.y;
+                    o2 += w * l.z;
+                    o3 += w * l.w;
+                    o4 += w * h.x;
+                    o5 += w * h.y;
+                    o6 += w * h.z;
+                    o7 += w * h.w;
                 }
             }
-            for (var j = 0u; j < 8u; j++) {
-                let v = warp_sum4(lid, o[j]);
-                if (lane == 0u) { aset4(pr + 2u + 8u * c + j, v); }
+            o0 = warp_sum4(lid, o0);
+            o1 = warp_sum4(lid, o1);
+            o2 = warp_sum4(lid, o2);
+            o3 = warp_sum4(lid, o3);
+            o4 = warp_sum4(lid, o4);
+            o5 = warp_sum4(lid, o5);
+            o6 = warp_sum4(lid, o6);
+            o7 = warp_sum4(lid, o7);
+            if (lane == 0u) {
+                let at = pr + 2u + 8u * c;
+                aset4(at, o0);
+                aset4(at + 1u, o1);
+                aset4(at + 2u, o2);
+                aset4(at + 3u, o3);
+                aset4(at + 4u, o4);
+                aset4(at + 5u, o5);
+                aset4(at + 6u, o6);
+                aset4(at + 7u, o7);
             }
         }
         return;
