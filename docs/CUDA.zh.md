@@ -83,7 +83,7 @@ prompt eval time =    8334.96 ms / 20283 tokens (    0.41 ms per token,  2433.49
 
 Qwen3.5 系列的混合模型（`qwen3_5`：GDN 混合器与带门和 Q/K 归一化的全局注意力，稠密 FFN，一个 MTP
 块；Qwen3.8-27B）走后端的第二条分支，草稿及其验证也都在显卡上，见[混合模型](#qwen35-系列混合模型)。
-Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`），DeepSeek-V4.1-Flash 也是（`gpu_cuda/hyb/dsv41.rs`，见 [DeepSeek-V4.1-Flash](#显存小于文件的显卡上的-deepseek-v41-flash)）。Nemotron Labs Dory（`dory`，循环的 nGPT）连同 turbo 文件运行在混合分支的内核上，见 [Dory](#dory循环的-ngpt)。Muse Glimmer 1.5 30B（`muse_glimmer`：夹层归一化、输出门、每三个滑动窗口层接一个全局层）也在这里运行，文件旁附 DFlash-2 草稿器。其余的（其他 MoE、夹层归一化、这些之外的
+Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`），DeepSeek-V4.1-Flash 也是（`gpu_cuda/hyb/dsv41.rs`，见 [DeepSeek-V4.1-Flash](#显存小于文件的显卡上的-deepseek-v41-flash)）。Nemotron Labs Dory（`dory`，循环的 nGPT）连同 turbo 文件运行在混合分支的内核上，见 [Dory](#dory循环的-ngpt)。Dory 2.0（`dory2`，Gated DeltaProduct 与注意力的循环混合模型）也在其上运行，多个对话共用计算：[DORY2.zh.md](DORY2.zh.md)。Muse Glimmer 1.5 30B（`muse_glimmer`：夹层归一化、输出门、每三个滑动窗口层接一个全局层）也在这里运行，文件旁附 DFlash-2 草稿器。其余的（其他 MoE、夹层归一化、这些之外的
 输出门）在改动任何状态之前被拒绝，模型走 CPU 路径；`CMF_CUDA_DEBUG=1` 打印原因。
 
 ## 工作方式

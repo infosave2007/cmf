@@ -13250,12 +13250,13 @@ async fn cmd_info(model_path: &str, tensors: Option<&str>) -> anyhow::Result<()>
         Ok(_) if arch.dory2.is_some() => {
             let d = arch.dory2.as_ref().expect("checked by the guard");
             let attn = |from: usize, n: usize| d.layer_pattern.chars().skip(from).take(n).filter(|c| *c == '*').count();
-            let rec = attn(d.n_input_layers, d.n_recurrent_layers) * if d.recurrent_kv_cache_mode == "per_loop" { d.n_recurrent_loops } else { 1 };
+            let mode = if d.turbo.is_some() { "last_loop" } else { d.recurrent_kv_cache_mode.as_str() };
+            let rec = attn(d.n_input_layers, d.n_recurrent_layers) * if mode == "per_loop" { d.n_recurrent_loops } else { 1 };
             let slots = attn(0, d.n_input_layers) + rec + attn(d.n_input_layers + d.n_recurrent_layers, d.n_output_layers);
             println!(
                 "  State/seq:   {} B of keys and values a token ({slots} caches, {}), recurrent states of a fixed size",
                 slots * 4 * arch.num_kv_heads * arch.head_dim,
-                d.recurrent_kv_cache_mode
+                mode
             );
         }
         Ok(st) => {

@@ -2,6 +2,8 @@
 
 *Languages: **English** · [Русский](DORY.ru.md) · [中文](DORY.zh.md)*
 
+This page is about Dory 1.0. Dory 2.0 is a different network: [DORY2.md](DORY2.md).
+
 [Dory 1.0 4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) is NVIDIA's
 looped transformer: 16 input sub-layers, 40 recurrent ones and 16 output ones, 4B parameters.
 The recurrent block runs several times over the same weights, so one checkpoint serves
