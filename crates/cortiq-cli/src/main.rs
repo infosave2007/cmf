@@ -9324,6 +9324,10 @@ fn clamp_serve_slots(
             Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"),
         );
     }
+    if arch == "glm_loop" {
+        // The same; and four slots left the host's experts 11 threads of 48.
+        return (1, Some("note: glm_loop serves with 1 slot (the card keeps one conversation's caches)"));
+    }
     if !replica_mode && arch == "qwen4_moe" {
         // Qwen4 CUDA backend places one shared GPU pipeline stack per model;
         // a second host slot fails GPU admission and silently runs on CPU.
@@ -15546,6 +15550,10 @@ mod tests {
                 (1, Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"))
             );
         }
+        assert_eq!(
+            clamp_serve_slots(4, "glm_loop", true, false, None),
+            (1, Some("note: glm_loop serves with 1 slot (the card keeps one conversation's caches)"))
+        );
         assert_eq!(
             clamp_serve_slots(4, "qwen3", false, true, None),
             (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))
