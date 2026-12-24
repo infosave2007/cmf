@@ -327,17 +327,22 @@ pub(crate) fn exact_row_scores(weights: &[f32], layers: usize, rows: usize, nk: 
 /// The rows to keep exact, ascending. `lo..hi` are the rows that can go, which leaves
 /// out the sinks and the window. A row goes with its neighbours until the budget is spent.
 pub fn pick_exact_rows(x: &ExactRows, layers: &[&dyn LayerRows], rows: usize, nk: usize, hd: usize, m: usize, lo: usize, hi: usize) -> Vec<usize> {
-    let hi = hi.min(rows);
+    pick_rows_by(x, layers.len(), rows, nk, lo..hi, &|l, kh| exact_row_features(layers[l], rows, kh, hd, m))
+}
+
+/// [`pick_exact_rows`] by the features of a layer's KV head, however the rows are kept.
+pub(crate) fn pick_rows_by(x: &ExactRows, layers: usize, rows: usize, nk: usize, free: std::ops::Range<usize>, features: &(dyn Fn(usize, usize) -> (Vec<f32>, Vec<f32>) + Sync)) -> Vec<usize> {
+    let (lo, hi) = (free.start, free.end.min(rows));
     if hi <= lo || rows < 2 {
         return Vec::new();
     }
     // a short prompt under a large budget (`EXACT_FIT_ROWS_CUDA`) leaves the far field half its rows
     let budget = if x.budget > EXACT_FIT_ROWS { x.budget.min(((hi - lo) / 2).max(EXACT_FIT_ROWS)) } else { x.budget };
     let dump = std::env::var("CMF_DORY_EXACT_FEATURES").ok();
-    if x.weights.len() != layers.len() * 2 * nk && dump.is_none() {
+    if x.weights.len() != layers * 2 * nk && dump.is_none() {
         return Vec::new();
     }
-    let (score, table) = exact_row_scores(&x.weights, layers.len(), rows, nk, dump.is_some(), &|l, kh| exact_row_features(layers[l], rows, kh, hd, m));
+    let (score, table) = exact_row_scores(&x.weights, layers, rows, nk, dump.is_some(), features);
     if let Some(f) = dump {
         let b: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
         let _ = std::fs::write(f, b);
@@ -420,6 +425,16 @@ pub fn far_states_geom(nh: usize, nk: usize, hd: usize, o1: DoryO1, ks: &[f32], 
         }
     });
     states
+}
+
+/// One KV head's far field over its own rows, keys and values `[row][hd]`, the query trace
+/// `[row / stride][rep][hd]`: what [`far_states`] builds, without a copy in the rows' order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn far_state(o1: DoryO1, rep: usize, ks: &[f32], vs: &[f32], qs: &[f32], stride: usize, hd: usize, order: &[u32], kept: usize) -> Option<crate::nystrom::NystromState> {
+    let mut n = crate::nystrom::NystromState::new_group(o1.m, o1.w, o1.sink + kept, rep).with_landmarks_from(if kept == 0 { 0 } else { o1.sink + kept });
+    let far = n.seal_gathered_rows(ks, hd, vs, hd, qs, stride, rep, 0, order, order.len(), hd, hd)?;
+    n.replay_far_idx_rows(ks, hd, vs, hd, &order[far]);
+    Some(n)
 }
 
 /// O(1) far field for the full-attention layers (`nystrom`): `CMF_DORY_O1=m,w,sink,seal`.

@@ -4,7 +4,7 @@
 use super::dory::{Mat, STORE, buf, mm_one, mv_steps, upload};
 use super::*;
 use crate::dory2::Dory2;
-use crate::dory2_dev::{Board, Dev, Fuse, JOINT, PASS, Res, Seq, expand, split};
+use crate::dory2_dev::{Board, Dev, Fuse, JOINT, PASS, PLACE, Res, Seq, expand, split};
 use crate::passes::Talks;
 use std::collections::HashMap;
 
@@ -26,8 +26,9 @@ const FEW: &str = include_str!("dory2_few.wgsl");
 const FLASH: &str = include_str!("dory2_flash.wgsl");
 /// Rows of x a dispatch of [`FEW`] takes.
 const FEW_ROWS: std::ops::RangeInclusive<usize> = 1..=8;
-const KERNELS: [&str; 21] = [
-    "d2_norm", "d2_norm0", "d2_mulg", "d2_add", "d2_enter0", "d2_enter", "d2_leave", "d2_relu2", "d2_ab", "d2_abact", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin", "d2_last", "d2_half", "d2_qhalf",
+const KERNELS: [&str; 26] = [
+    "d2_norm", "d2_norm0", "d2_mulg", "d2_add", "d2_enter0", "d2_enter", "d2_leave", "d2_relu2", "d2_ab", "d2_abact", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin", "d2_last", "d2_half", "d2_qhalf", "d2_evict", "d2_far",
+    "d2_softf", "d2_finf", "d2_qtr",
 ];
 
 #[derive(Clone, Copy)]
@@ -242,6 +243,8 @@ fn few(c: &Ctx, ks: &Kernels, k: usize, x: &wgpu::Buffer, mats: &[(&Weight, &wgp
 
 /// What a binding of a conversation's own is moved by, a conversation.
 const OWN: u32 = 64;
+/// Storage buffers of its own a conversation has in a stage at most.
+const OWNED: usize = 3;
 
 /// The stage `name` of `text` for `n` conversations with a row each: its body once for each with that one's buffers, the
 /// conversation given by the group's z.
@@ -255,7 +258,7 @@ fn joint_source(text: &str, name: &str, n: usize) -> Option<String> {
     let plain: Vec<&str> = args.iter().map(|a| a.split_once(") ").map_or(*a, |x| x.1)).collect();
     let pass: Vec<String> = plain.iter().map(|a| a.split(':').next().unwrap_or("")).zip(&plain).map(|(v, a)| if a.contains("vec3") { format!("vec3<u32>({v}.xy, 0u)") } else { v.to_string() }).collect();
     let z = plain.iter().find(|a| a.contains("vec3"))?.split(':').next()?;
-    let own = ["pt", "rec", "kk", "vv", "ak", "av"];
+    let own = ["pt", "rec", "kk", "vv", "ak", "av", "fw", "fr", "qt"];
     let word = |s: &str, from: &str, to: &str| -> String {
         let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
         let mut out = String::new();
@@ -371,7 +374,7 @@ impl Board for Wgpu {
         self.write(&half.ones, bytemuck::cast_slice(&vec![1f32; widest]));
         let flash = (coop(c) && m.cfg.hd == 128 && c.device.limits().max_compute_workgroup_storage_size >= 20480)
             .then(|| (pipe(c, &module(c, flash_source(m.cfg.nh, m.cfg.nk, m.cfg.attn_scale)), "d2_flash"), self.buf(self.chunk(m) * m.cfg.nh * 128 * 2)));
-        let out = Kernels { half, flash, stages: KERNELS.iter().map(|&k| (k, pipe(c, &main, k))).collect(), few: Default::default(), joint: Default::default(), absent: (0..2 * JOINT).map(|_| [self.buf(32), self.buf(16)]).collect(), text: source };
+        let out = Kernels { half, flash, stages: KERNELS.iter().map(|&k| (k, pipe(c, &main, k))).collect(), few: Default::default(), joint: Default::default(), absent: (0..OWNED * JOINT).map(|_| [self.buf(PLACE), self.buf(16)]).collect(), text: source };
         match pollster::block_on(scope.pop()) {
             Some(e) => Err(format!("kernels rejected: {e}")),
             None => Ok(out),
@@ -380,7 +383,7 @@ impl Board for Wgpu {
 
     fn buf(self, bytes: usize) -> wgpu::Buffer {
         // a place record is a uniform, which has no other use
-        let usage = if bytes == 32 { wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST } else { STORE };
+        let usage = if bytes == PLACE { wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST } else { STORE };
         buf(self.0, "dory2", bytes, usage)
     }
 
@@ -434,8 +437,8 @@ impl Board for Wgpu {
 
     fn joint(self, ks: &Kernels, name: &'static str, shared: &[(u32, &wgpu::Buffer)], own: &[Vec<(u32, &wgpu::Buffer)>]) -> Option<Self::Disp> {
         let c = self.0;
-        // K and V of every one, and what they share
-        if c.device.limits().max_storage_buffers_per_shader_stage < 2 * JOINT as u32 + 5 || c.device.limits().max_uniform_buffers_per_shader_stage < JOINT as u32 {
+        // the buffers of every one, and what they share
+        if c.device.limits().max_storage_buffers_per_shader_stage < (OWNED * JOINT) as u32 + 5 || c.device.limits().max_uniform_buffers_per_shader_stage < JOINT as u32 {
             return None;
         }
         let mut made = ks.joint.lock().unwrap();
@@ -453,7 +456,7 @@ impl Board for Wgpu {
         for t in 0..JOINT {
             for (i, &(at, b)) in own.get(t).unwrap_or(&own[0]).iter().enumerate() {
                 // the place record is a uniform, the others are storage
-                let [place, some] = &ks.absent[2 * t + i.saturating_sub(1)];
+                let [place, some] = &ks.absent[OWNED * t + i.saturating_sub(1)];
                 let b = if t < own.len() { b } else if at == 0 { place } else { some };
                 pairs.push((at + OWN * (t as u32 + 1), b));
             }
@@ -502,6 +505,10 @@ impl Board for Wgpu {
             (self.disp(ks, "d2_qhalf", &[(25, q), (51, half)]), row.div_ceil(32), k as u32),
             ((p.p.clone(), bind_pairs(self.0, &p.l, &[(0, u), (1, half), (2, kk), (3, vv), (4, z)])), (k as u32).div_ceil(32), m.cfg.nk as u32),
         ])
+    }
+
+    fn key_word(row: usize, kh: usize, e: usize, nk: usize, hd8: usize) -> usize {
+        ((row / 32) * nk + kh) * hd8 * 32 + row % 32 + e * 32
     }
 
     fn copy(self, list: &[(&wgpu::Buffer, u64, &wgpu::Buffer, u64, u64)]) {
@@ -580,7 +587,7 @@ mod tests {
         for sg in [false, true] {
             let text = stage_text(&m, sg);
             validates("stages", &text);
-            for name in ["d2_taps", "d2_scan", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin"] {
+            for name in ["d2_taps", "d2_scan", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin", "d2_evict", "d2_far", "d2_softf", "d2_finf", "d2_qtr"] {
                 validates(name, &joint_source(&text, name, JOINT).unwrap());
             }
         }

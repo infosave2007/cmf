@@ -594,7 +594,7 @@ pub struct DoryConfig {
 /// The defaults of a turbo Dory file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoryTurbo {
-    /// A token whose state after one pass scores at least this leaves the loop.
+    /// A token whose state after one pass scores at least this leaves the loop (Dory 1.0; Dory 2.0 has no such exit).
     pub exit_bias: f32,
     /// Far field on the full layers: landmarks, exact window, sinks, seal position.
     pub o1: [usize; 4],

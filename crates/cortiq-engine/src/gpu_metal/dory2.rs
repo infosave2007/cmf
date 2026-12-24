@@ -1,7 +1,7 @@
 //! NVIDIA Nemotron Labs Dory 2.0 on Metal: the board under `dory2_dev`. The weights stay in the file's mapping;
 //! `dory2_msl.metal` has the stages between the matvecs.
 
-use super::dory::{Mat, enc_mm, enc_mv, mat, shared};
+use super::dory::{Mat, enc_mv, mat, shared};
 use super::{Ctx, WeightArena, ctx, file_buffer, set_bytes_t};
 use crate::dory2::Dory2;
 use crate::dory2_dev::{Board, Dev, Res, Seq, expand, split};
@@ -12,11 +12,13 @@ use std::sync::Arc;
 
 const MSL: &str = include_str!("dory2_msl.metal");
 /// The kernels with 64 threads a group; the others have 32.
-const WIDE: [&str; 6] = ["d2_norm", "d2_norm0", "d2_enter", "d2_relu2", "d2_ab", "d2_soft"];
+const WIDE: [&str; 7] = ["d2_norm", "d2_norm0", "d2_enter", "d2_relu2", "d2_ab", "d2_soft", "d2_softf"];
 const FEW_Q8: [&str; 3] = ["d2_q8_2", "d2_q8_3", "d2_q8_4"];
 const FEW_Q4: [&str; 3] = ["d2_q4_2", "d2_q4_3", "d2_q4_4"];
-const NARROW: [&str; 12] =
-    ["d2_mulg", "d2_add", "d2_enter0", "d2_leave", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_sum", "d2_fin", "d2_last"];
+const NARROW: [&str; 16] = [
+    "d2_mulg", "d2_add", "d2_enter0", "d2_leave", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_sum", "d2_fin", "d2_last", "d2_evict",
+    "d2_far", "d2_finf", "d2_qtr",
+];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Metal(&'static Ctx);
@@ -24,13 +26,11 @@ pub(crate) struct Metal(&'static Ctx);
 pub(crate) struct Kernels {
     pso: HashMap<&'static str, ComputePipelineState>,
     file: Arc<WeightArena>,
-    /// Row scales of the narrow q4tp GEMM.
-    ones: Buffer,
 }
 
 pub(crate) enum Disp {
     Stage(ComputePipelineState, Vec<Buffer>, u64),
-    Mul { file: Arc<WeightArena>, mat: Arc<Mat>, x: Buffer, y: Buffer, ones: Buffer, k: usize },
+    Mul { file: Arc<WeightArena>, mat: Arc<Mat>, x: Buffer, y: Buffer, k: usize },
     /// Two to four rows from row `from` on, by a kernel that reads a weight once for them.
     Few { pso: ComputePipelineState, file: Arc<WeightArena>, mat: Arc<Mat>, x: Buffer, y: Buffer, from: usize },
 }
@@ -53,8 +53,8 @@ impl Board for Metal {
         &TALKS
     }
 
-    fn chunk(self, m: &Dory2) -> usize {
-        super::dory::chunk_rows(&m.head)
+    fn chunk(self, _: &Dory2) -> usize {
+        CHUNK
     }
 
     fn kernels(self, m: &Dory2) -> Res<Kernels> {
@@ -75,9 +75,7 @@ impl Board for Metal {
             let f = lib.get_function(k, None).map_err(|e| format!("kernel {k}: {e}"))?;
             pso.insert(k, c._device.new_compute_pipeline_state_with_function(&f).map_err(|e| format!("pipeline {k}: {e}"))?);
         }
-        let ones = self.buf(CHUNK_MAX * 4);
-        self.write(&ones, unsafe { std::slice::from_raw_parts([1f32; CHUNK_MAX].as_ptr().cast(), CHUNK_MAX * 4) });
-        Ok(Kernels { pso, file, ones })
+        Ok(Kernels { pso, file })
     }
 
     fn buf(self, bytes: usize) -> Buffer {
@@ -116,14 +114,12 @@ impl Board for Metal {
         let mut out = Vec::with_capacity(mats.len());
         for &(m, y) in mats {
             if !(2..=8).contains(&k) {
-                out.push((Disp::Mul { file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), ones: ks.ones.clone(), k }, 0, 0));
+                out.push((Disp::Mul { file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), k }, 0, 0));
                 continue;
             }
             for (from, n) in split(k, 4) {
-                {
-                    let name = if matches!(**m, Mat::Q4 { .. }) { FEW_Q4[n - 2] } else { FEW_Q8[n - 2] };
-                    out.push((Disp::Few { pso: ks.pso[name].clone(), file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), from }, 0, 0));
-                }
+                let name = if matches!(**m, Mat::Q4 { .. }) { FEW_Q4[n - 2] } else { FEW_Q8[n - 2] };
+                out.push((Disp::Few { pso: ks.pso[name].clone(), file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), from }, 0, 0));
             }
         }
         Some(out)
@@ -183,14 +179,17 @@ impl Board for Metal {
                         enc.set_buffer(1, Some(x), (from * cols * 4) as u64);
                         enc.dispatch_thread_groups(MTLSize::new((*rows as u64).div_ceil(if matches!(**mat, Mat::Q8 { .. }) { 16 } else { 8 }), 1, 1), MTLSize::new(128, 1, 1));
                     }
-                    Disp::Mul { file, mat, x, y, ones, k } => {
-                        if *k == 1 {
-                            enc_mv(c, enc, file, mat, x, y);
-                        } else if !enc_mm(c, enc, file, mat, x, y, ones, *k) {
-                            enc.end_encoding();
-                            return Err("a GEMM the device has no kernel for".to_string());
+                    Disp::Mul { file, mat, x, y, k: 1 } => enc_mv(c, enc, file, mat, x, y),
+                    Disp::Mul { file, mat, x, y, k } => match &**mat {
+                        Mat::Q4 { abs, rows, cols } => super::enc_q4tp_mm_rows(c, enc, file, *abs, x, 0, y, 0, *k, *rows, *cols),
+                        Mat::Q8 { abs, rows, cols, .. } => {
+                            let Some(p) = super::moe_q8::pipes(c) else {
+                                enc.end_encoding();
+                                return Err("a GEMM the device has no kernel for".to_string());
+                            };
+                            super::moe_q8::enc_mm_rows(p, enc, file, *abs, x, 0, y, 0, *k, *rows, *cols, true);
                         }
-                    }
+                    },
                 }
             }
             enc.end_encoding();
@@ -216,4 +215,5 @@ impl Board for Metal {
     fn wait(self) {}
 }
 
-const CHUNK_MAX: usize = 32;
+/// Rows of a prompt chunk: the GEMMs take 32 a group.
+const CHUNK: usize = 64;

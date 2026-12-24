@@ -3,7 +3,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct Pt { uint first, count, pos, cur, slots, snap, ch, ncap; };
+struct Pt { uint first, count, pos, cur, slots, snap, ch, ncap, ns, ring, base, ev, gone, r0, r1, r2; };
 
 static inline float4 silu4(float4 x) { return x / (1.0f + exp(-x)); }
 static inline float4 sigm4(float4 x) { return 1.0f / (1.0f + exp(-x)); }
@@ -209,12 +209,21 @@ kernel void d2_gout(device const float4* y4 [[buffer(0)]], device const float4* 
     for (uint e = lid; e < GRP4; e += 32, i++) z[base + e] = v[i] * r * nw[c0 + e];
 }
 
+static inline uint keys_of(constant Pt& p, uint z)
+{
+    return p.ring == 0 ? p.pos + z + 1 : p.ns + min(p.pos + z + 1 - p.base, p.ring);
+}
+static inline uint slot_of(constant Pt& p, uint at) { return p.ring == 0 ? at : p.ns + (at - p.base) % p.ring; }
+static inline bool seen(constant Pt& p, uint i, uint z)
+{
+    return p.ring == 0 || i < p.ns || (i - p.ns + p.ring - (p.ev - p.base) % p.ring) % p.ring <= p.pos + z - p.ev;
+}
 static inline half4 h4_(float4 v) { return half4(clamp(v, -65504.0f, 65504.0f)); }
 kernel void d2_push(constant Pt& pt [[buffer(0)]], device const float4* yk [[buffer(1)]], device const float4* yv [[buffer(2)]],
                     device half4* kk [[buffer(3)]], device half4* vv [[buffer(4)]], uint3 id [[thread_position_in_grid]])
 {
     if (id.x >= NK * HD8) return;
-    const uint from = (pt.first + id.y) * NK * HD4 + 2 * id.x, to = (pt.pos + id.y) * NK * HD4 + 2 * id.x;
+    const uint from = (pt.first + id.y) * NK * HD4 + 2 * id.x, to = slot_of(pt, pt.pos + id.y) * NK * HD4 + 2 * id.x;
     kk[to] = h4_(yk[from]);
     kk[to + 1] = h4_(yk[from + 1]);
     vv[to] = h4_(yv[from]);
@@ -226,7 +235,12 @@ kernel void d2_score(constant Pt& pt [[buffer(0)]], device const float4* yq [[bu
                      device float4* sc [[buffer(3)]], uint3 id [[thread_position_in_grid]])
 {
     const uint i = id.x, row = pt.first + id.z;
-    if (i > pt.pos + id.z) return;
+    if (i >= keys_of(pt, id.z)) return;
+    device float4* to = sc + (id.z * NK + id.y) * pt.ncap + i;
+    if (!seen(pt, i, id.z)) {
+        *to = -1.0e30f;
+        return;
+    }
     device const float4* q = yq + (row * NH + id.y * REP) * HD4;
     device const half4* k = ak + (i * NK + id.y) * HD4;
     float4 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
@@ -236,16 +250,75 @@ kernel void d2_score(constant Pt& pt [[buffer(0)]], device const float4* yq [[bu
         s1 += w * q[HD4 + e];
         s2 += w * q[2 * HD4 + e];
     }
-    sc[(id.z * NK + id.y) * pt.ncap + i] = float4(hs_(s0), hs_(s1), hs_(s2), 0.0f) * SCALE;
+    *to = float4(hs_(s0), hs_(s1), hs_(s2), 0.0f) * SCALE;
 }
-kernel void d2_soft(constant Pt& pt [[buffer(0)]], device float4* sc [[buffer(1)]], device float4* sinv [[buffer(2)]],
+
+// The far field of a sealed conversation (the layout: `gpu_wgpu/dory2.wgsl`).
+constant uint FQ = MK * HD4;
+constant uint FT = FQ + REP * MK * HD4;
+constant uint FM = FT + REP * MK * HD4;
+constant uint FX = FM + MK * MK;
+constant uint FZ = FX + MK;
+constant uint FB = FZ + MK;
+kernel void d2_evict(constant Pt& pt [[buffer(0)]], device const half4* ak [[buffer(1)]], device const half4* av [[buffer(2)]],
+                     device float4* fw [[buffer(3)]], uint3 w [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    // a SIMD group a landmark, a lane a vec4 of a head (HD4 = 32, `Metal::kernels`)
+    const uint kh = w.x / MK, b = w.x % MK, at = b * HD4 + lid;
+    device float4* f = fw + kh * FB;
+    float4 top = f[FX + b], mass = f[FZ + b];
+    float4 q[REP], t[REP];
+    for (uint h = 0; h < REP; h++) {
+        q[h] = f[FQ + h * MK * HD4 + at];
+        t[h] = f[FT + h * MK * HD4 + at];
+    }
+    for (uint j = 0; j < pt.gone; j++) {
+        const uint i = slot_of(pt, pt.ev - pt.gone + j);
+        const float4 k = float4(ak[(i * NK + kh) * HD4 + lid]), v = float4(av[(i * NK + kh) * HD4 + lid]);
+        const float4 l = simd_sum(float4(dot(q[0], k), dot(q[1], k), dot(q[2], k), 0.0f)) * SCALE;
+        const float4 m = max(top, l), r = exp(top - m), e = exp(l - m);
+        mass = mass * r + e;
+        for (uint h = 0; h < REP; h++) t[h] = t[h] * r[h] + v * e[h];
+        top = m;
+    }
+    for (uint h = 0; h < REP; h++) f[FT + h * MK * HD4 + at] = t[h];
+    if (lid == 0) {
+        f[FX + b] = top;
+        f[FZ + b] = mass;
+    }
+}
+kernel void d2_far(constant Pt& pt [[buffer(0)]], device const float4* yq [[buffer(1)]], device float4* fg [[buffer(2)]],
+                   device const float4* fr [[buffer(3)]], uint3 w [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]])
+{
+    device const float4* q = yq + ((pt.first + w.y) * NH + w.x * REP) * HD4;
+    device const float4* f = fr + w.x * FB;
+    float4 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+    for (uint e = 0; e < HD4; e++) {
+        const float4 k = f[lid * HD4 + e];
+        s0 += k * q[e];
+        s1 += k * q[HD4 + e];
+        s2 += k * q[2 * HD4 + e];
+    }
+    const float4 s = float4(hs_(s0), hs_(s1), hs_(s2), 0.0f) * SCALE;
+    const float4 top = simd_max(s), x = exp(s - top);
+    float4 u = 0.0f;
+    for (uint a = 0; a < MK; a++) u += simd_broadcast(x, a) * f[FM + a * MK + lid];
+    device float4* to = fg + (w.y * NK + w.x) * 2 * MK + lid;
+    to[0] = u;
+    to[MK] = top + f[FX + lid];
+}
+//@twice
+kernel void d2_soft{F}(constant Pt& pt [[buffer(0)]], device float4* sc [[buffer(1)]], device float4* sinv [[buffer(2)]],
+                    //@far device float4* fg [[buffer(3)]], device const float4* fr [[buffer(4)]],
                     uint3 w [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
                     uint sgn [[simdgroups_per_threadgroup]], uint sgi [[simdgroup_index_in_threadgroup]], threadgroup float4* red [[threadgroup(0)]])
 {
-    const uint n = pt.pos + w.y + 1;
+    const uint n = keys_of(pt, w.y);
     device float4* s = sc + (w.y * NK + w.x) * pt.ncap;
     float4 m = -1.0e30f;
     for (uint i = lid; i < n; i += 64) m = max(m, s[i]);
+    //@far device float4* u = fg + (w.y * NK + w.x) * 2 * MK + lid;
+    //@far if (lid < MK) m = max(m, u[MK]);
     red[sgi] = simd_max(m);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     m = red[0];
@@ -257,19 +330,27 @@ kernel void d2_soft(constant Pt& pt [[buffer(0)]], device float4* sc [[buffer(1)
         s[i] = e;
         den += e;
     }
+    // the landmarks are the first SIMD group's: a skeleton that gives a negative mass is of no use to this row
+    //@far if (sgi == 0) {
+    //@far     const float4 gain = lid < MK ? u[0] * exp(u[MK] - m) : 0.0f;
+    //@far     const float4 fd = simd_sum(lid < MK ? gain * fr[w.x * FB + FZ + lid] : 0.0f), good = select(float4(0.0f), float4(1.0f), fd >= 0.0f);
+    //@far     if (lid < MK) u[0] = gain * good;
+    //@far     if (lid == 0) den += fd * good;
+    //@far }
     red[sgi] = simd_sum(den);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lid != 0) return;
     den = 0.0f;
     for (uint i = 0; i < sgn; i++) den += red[i];
-    sinv[(pt.first + w.y) * NK + w.x] = 1.0f / den;
+    sinv[(pt.first + w.y) * NK + w.x] = 1.0f / max(den, 1.0e-30f);
 }
+//@end
 kernel void d2_sum(constant Pt& pt [[buffer(0)]], device const half4* av [[buffer(1)]], device const float4* sr [[buffer(2)]],
                    device float4* pz [[buffer(3)]], uint3 id [[thread_position_in_grid]])
 {
     const uint d = id.x % HD8, ch = (id.x / HD8) % pt.ch, kh = id.x / (HD8 * pt.ch);
     if (kh >= NK) return;
-    const uint n = pt.pos + id.y + 1, per = (n + pt.ch - 1) / pt.ch;
+    const uint n = keys_of(pt, id.y), per = (n + pt.ch - 1) / pt.ch;
     device const float4* s = sr + (id.y * NK + kh) * pt.ncap;
     float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
     const uint last = min((ch + 1) * per, n);
@@ -292,7 +373,9 @@ kernel void d2_sum(constant Pt& pt [[buffer(0)]], device const half4* av [[buffe
     p[2 * HD4] = a2;
     p[2 * HD4 + 1] = b2;
 }
-kernel void d2_fin(constant Pt& pt [[buffer(0)]], device const float4* pr [[buffer(1)]], device const float4* si [[buffer(2)]],
+//@twice
+kernel void d2_fin{F}(constant Pt& pt [[buffer(0)]], device const float4* pr [[buffer(1)]], device const float4* si [[buffer(2)]],
+                   //@far device const float4* fg [[buffer(4)]], device const float4* fr [[buffer(5)]],
                    device float4* z [[buffer(3)]], uint3 id [[thread_position_in_grid]])
 {
     const uint e = id.x;
@@ -300,7 +383,21 @@ kernel void d2_fin(constant Pt& pt [[buffer(0)]], device const float4* pr [[buff
     const uint row = pt.first + id.y, hi = e / HD4, kh = hi / REP;
     float4 acc = 0.0f;
     for (uint ch = 0; ch < pt.ch; ch++) acc += pr[(((id.y * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4];
+    //@far device const float4* u = fg + (id.y * NK + kh) * 2 * MK;
+    //@far device const float4* t = fr + kh * FB + FT + hi % REP * MK * HD4 + e % HD4;
+    //@far for (uint b = 0; b < MK; b++) acc += u[b][hi % REP] * t[b * HD4];
     z[row * NH * HD4 + e] = acc * si[row * NK + kh][hi % REP];
+}
+//@end
+kernel void d2_qtr(constant Pt& pt [[buffer(0)]], device const float4* yq [[buffer(1)]], device half4* qt [[buffer(2)]],
+                   uint3 id [[thread_position_in_grid]])
+{
+    const uint at = (pt.pos + 7) / 8 + id.y;
+    if (id.x >= NH * HD8 || at * 8 >= pt.pos + pt.count) return;
+    device const float4* q = yq + (pt.first + at * 8 - pt.pos) * NH * HD4 + 2 * id.x;
+    device half4* to = qt + at * NH * HD4 + 2 * id.x;
+    to[0] = h4_(q[0]);
+    to[1] = h4_(q[1]);
 }
 kernel void d2_last(constant Pt& pt [[buffer(0)]], device const float4* xr [[buffer(1)]], device float4* z [[buffer(2)]],
                     uint3 id [[thread_position_in_grid]])

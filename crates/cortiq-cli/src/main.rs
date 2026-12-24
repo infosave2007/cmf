@@ -2540,22 +2540,26 @@ enum Commands {
         /// Output .cmf
         output: String,
         /// The exit router: `f32` rank, dim, then mean and basis of the easy topology
-        /// and of the hard one (scripts/dory/router/make_bin.py)
+        /// and of the hard one (scripts/dory/router/make_bin.py). Dory 1.0 only
         #[arg(long)]
-        topologies: String,
-        /// A token whose state after one pass scores at least this leaves the loop
+        topologies: Option<String>,
+        /// A token whose state after one pass scores at least this leaves the loop. Dory 1.0 only
         #[arg(long, allow_negative_numbers = true)]
-        bias: f32,
+        bias: Option<f32>,
         /// Far field: landmarks,window,sinks,seal position
         #[arg(long, default_value = "32,1536,4,8192")]
         o1: String,
         /// Weights that choose the prompt rows kept exact past the seal: `f32` count, then
-        /// the weights (scripts/dory/router/illum_budget.py)
+        /// the weights (scripts/dory/router/illum_budget.py; Dory 2.0: dory2_rows.py)
         #[arg(long)]
         exact_weights: Option<String>,
         /// How many rows those are
         #[arg(long, default_value_t = 512)]
         exact_rows: usize,
+        /// Dory 2.0: the last rows of a prompt that go through every loop; those before go through one. 0: all of them
+        /// through every loop
+        #[arg(long, default_value_t = 256)]
+        full_tail: usize,
     },
     /// A turbo file for a model with full-attention layers: the same weights, and a
     /// conversation of any length in memory of a fixed size. On a card long prompts go to a
@@ -6428,8 +6432,9 @@ async fn cortiq_main() -> anyhow::Result<()> {
         Commands::Phi { model, prompts, layer, out } => cmd_phi(&model, &prompts, layer, &out),
         Commands::Tool { name, args, input, batch, describe } => cmd_tool(name, args, input, batch, describe),
         Commands::FarTurbo { input, output, card, cpu } => cmd_far_turbo(&input, &output, card, cpu),
-        Commands::DoryTurbo { input, output, topologies, bias, o1, exact_weights, exact_rows } => {
-            cmd_dory_turbo(&input, &output, &topologies, bias, &o1, exact_weights.as_deref(), exact_rows)
+        Commands::DoryTurbo { input, output, topologies, bias, o1, exact_weights, exact_rows, full_tail } => {
+            let router = topologies.as_deref().zip(bias);
+            cmd_dory_turbo(&input, &output, router, &o1, exact_weights.as_deref(), exact_rows, full_tail)
         }
         Commands::ProbeUtility {
             models,
@@ -10059,13 +10064,15 @@ fn cmd_far_turbo(input: &str, output: &str, card: FarTurboCard, cpu: FarTurboCpu
 }
 
 /// `cortiq dory-turbo`: the same weights under a header that runs fast by default.
-fn cmd_dory_turbo(input: &str, output: &str, topologies: &str, bias: f32, o1: &str, exact_weights: Option<&str>, exact_rows: usize) -> anyhow::Result<()> {
+fn cmd_dory_turbo(input: &str, output: &str, router: Option<(&str, f32)>, o1: &str, exact_weights: Option<&str>, exact_rows: usize, full_tail: usize) -> anyhow::Result<()> {
     let model = CmfModel::open_sharded(input)?;
     let mut header = model.header.clone();
     let hidden = header.arch.hidden_size;
     let o: Vec<usize> = o1.split(',').filter_map(|v| v.trim().parse().ok()).collect();
     anyhow::ensure!(o.len() == 4, "--o1 wants landmarks,window,sinks,seal");
-    let rec = header.arch.dory.as_mut().ok_or_else(|| anyhow::anyhow!("{input} is not a Dory file"))?;
+    let looped = header.arch.dory2.is_some();
+    anyhow::ensure!(looped || header.arch.dory.is_some(), "{input} is not a Dory file");
+    anyhow::ensure!(looped != router.is_some(), "{}", if looped { "Dory 2.0 has no exit router: leave --topologies and --bias out" } else { "Dory 1.0 wants --topologies and --bias" });
     let exact: Option<Vec<f32>> = match exact_weights {
         Some(f) => {
             let raw = std::fs::read(f)?;
@@ -10080,24 +10087,24 @@ fn cmd_dory_turbo(input: &str, output: &str, topologies: &str, bias: f32, o1: &s
         "window, sinks and exact rows go over the near field's {}",
         cortiq_engine::dory::MAX_NEAR
     );
-    rec.turbo = Some(cortiq_core::DoryTurbo {
-        exit_bias: bias,
+    let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let turbo = cortiq_core::DoryTurbo {
+        exit_bias: router.map_or(0.0, |r| r.1),
         o1: [o[0], o[1], o[2], o[3]],
         exact_rows: if exact.is_some() { exact_rows } else { 0 },
-        full_tail: 0,
-    });
-    let raw = std::fs::read(topologies)?;
-    let w: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    anyhow::ensure!(w.len() > 2, "{topologies}: too short");
-    let (rank, dim) = (w[0] as usize, w[1] as usize);
-    anyhow::ensure!(dim == hidden && w.len() == 2 + 2 * (dim + rank * dim), "{topologies}: rank {rank}, dim {dim}, {} values", w.len());
-    let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let mut parts = vec![
-        ("dory.router.easy.mean", vec![dim], bytes(&w[2..2 + dim])),
-        ("dory.router.easy.basis", vec![rank, dim], bytes(&w[2 + dim..2 + dim + rank * dim])),
-        ("dory.router.hard.mean", vec![dim], bytes(&w[2 + dim + rank * dim..2 + 2 * dim + rank * dim])),
-        ("dory.router.hard.basis", vec![rank, dim], bytes(&w[2 + 2 * dim + rank * dim..])),
-    ];
+        full_tail: if looped { full_tail } else { 0 },
+    };
+    let mut parts = Vec::new();
+    if let Some(rec) = &mut header.arch.dory2 {
+        let rows = 2 * header.arch.num_kv_heads * rec.layer_pattern.matches('*').count();
+        let given = exact.as_ref().map_or(0, Vec::len);
+        // the far field alone forgets a prompt's codes and names
+        anyhow::ensure!(given == rows, "--exact-weights: {given} weights, this model takes {rows}");
+        rec.turbo = Some(turbo);
+    } else if let (Some(rec), Some((topologies, _))) = (&mut header.arch.dory, router) {
+        rec.turbo = Some(turbo);
+        parts = router_parts(topologies, hidden)?;
+    }
     if let Some(e) = &exact {
         parts.push(("dory.exact.weights", vec![e.len()], bytes(e)));
     }
@@ -10116,8 +10123,29 @@ fn cmd_dory_turbo(input: &str, output: &str, topologies: &str, bias: f32, o1: &s
         refs.push(cortiq_core::format::TensorSpecRef { name: name.to_string(), dtype: TensorDtype::F32, shape: shape.clone(), data: data.as_slice() });
     }
     CmfModel::write_ref(output, &header, &refs, Some(&model.masks), model.vocab.as_deref())?;
-    println!("wrote {output}: {} tensors, exit bias {bias}, far field {o1}, exact rows {}", refs.len(), if exact.is_some() { exact_rows } else { 0 });
+    let first = match router {
+        Some((_, bias)) => format!("exit bias {bias}"),
+        None => format!("a prompt's last {full_tail} rows in every loop"),
+    };
+    println!("wrote {output}: {} tensors, {first}, far field {o1}, exact rows {}", refs.len(), if exact.is_some() { exact_rows } else { 0 });
     Ok(())
+}
+
+/// The tensors of Dory 1.0's exit router, from `make_bin.py`'s file.
+fn router_parts(topologies: &str, hidden: usize) -> anyhow::Result<Vec<(&'static str, Vec<usize>, Vec<u8>)>> {
+    let raw = std::fs::read(topologies)?;
+    let at = |i: usize| f32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]) as usize;
+    anyhow::ensure!(raw.len() > 8, "{topologies}: too short");
+    let (rank, dim) = (at(0), at(1));
+    anyhow::ensure!(dim == hidden && raw.len() == 4 * (2 + 2 * (dim + rank * dim)), "{topologies}: rank {rank}, dim {dim}, {} values", raw.len() / 4);
+    let (mean, basis) = (4 * dim, 4 * rank * dim);
+    let part = |from: usize, len: usize| raw[8 + from..8 + from + len].to_vec();
+    Ok(vec![
+        ("dory.router.easy.mean", vec![dim], part(0, mean)),
+        ("dory.router.easy.basis", vec![rank, dim], part(mean, basis)),
+        ("dory.router.hard.mean", vec![dim], part(mean + basis, mean)),
+        ("dory.router.hard.basis", vec![rank, dim], part(2 * mean + basis, basis)),
+    ])
 }
 
 /// `cortiq tool`: a built-in tool run as the server runs it (see `cortiq_engine::tools`).

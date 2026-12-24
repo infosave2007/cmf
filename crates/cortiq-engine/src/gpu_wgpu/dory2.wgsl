@@ -11,6 +11,10 @@ struct Pt {
     cur: u32, slots: u32, snap: u32,
     // pieces of a value sum, keys a row of the score plane has room for
     ch: u32, ncap: u32,
+    // a sealed conversation's K and V: `ns` rows that stay for good and behind them a ring of `ring` (0: not sealed),
+    // whose first row has the position `base`; the window starts at position `ev`, and the `gone` rows before that
+    // leave for the far field with this call
+    ns: u32, ring: u32, base: u32, ev: u32, gone: u32, r0: u32, r1: u32, r2: u32,
 };
 @group(0) @binding(0) var<uniform> pt: Pt;
 // rows of the score plane before this conversation's, where several have a dispatch together (`dory2.rs`, `joint`)
@@ -262,14 +266,27 @@ fn halves(p: vec4<f32>, q: vec4<f32>) -> vec4<u32> {
     let v = clamp(q, -m, m);
     return vec4<u32>(pack2x16float(u.xy), pack2x16float(u.zw), pack2x16float(v.xy), pack2x16float(v.zw));
 }
+// Keys a row of the call looks through, the place of a position's row, and whether row z of the call sees the key there.
+fn keys_of(p: Pt, z: u32) -> u32 {
+    if (p.ring == 0u) { return p.pos + z + 1u; }
+    return p.ns + min(p.pos + z + 1u - p.base, p.ring);
+}
+fn slot_of(p: Pt, at: u32) -> u32 {
+    if (p.ring == 0u) { return at; }
+    return p.ns + (at - p.base) % p.ring;
+}
+fn seen(p: Pt, i: u32, z: u32) -> bool {
+    if (p.ring == 0u || i < p.ns) { return true; }
+    return (i - p.ns + p.ring - (p.ev - p.base) % p.ring) % p.ring <= p.pos + z - p.ev;
+}
 @compute @workgroup_size(32)
 fn d2_push(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = id.x;
     if (e >= NK * HD8) { return; }
     let from_ = (pt.first + id.y) * NK * HD4 + 2u * e;
-    let to = (pt.pos + id.y) * NK * HD8 + e;
-    kk[kat(pt.pos + id.y, e / HD8) + e % HD8 * 32u] = halves(yk[from_], yk[from_ + 1u]);
-    vv[to] = halves(yv[from_], yv[from_ + 1u]);
+    let to = slot_of(pt, pt.pos + id.y);
+    kk[kat(to, e / HD8) + e % HD8 * 32u] = halves(yk[from_], yk[from_ + 1u]);
+    vv[to * NK * HD8 + e] = halves(yv[from_], yv[from_ + 1u]);
 }
 
 // A key of a KV head against its REP queries: a thread a key.
@@ -281,7 +298,12 @@ fn hsum(v: vec4<f32>) -> f32 { return v.x + v.y + v.z + v.w; }
 fn d2_score(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     let row = pt.first + id.z;
-    if (i > pt.pos + id.z) { return; }
+    if (i >= keys_of(pt, id.z)) { return; }
+    let to = ((ROW0 + id.z) * NK + id.y) * pt.ncap + i;
+    if (!seen(pt, i, id.z)) {
+        sc[to] = vec4<f32>(-1.0e30);
+        return;
+    }
     let q0 = (row * NH + id.y * REP) * HD4;
     let kb = kat(i, id.y);
     var s0 = vec4<f32>(0.0);
@@ -296,12 +318,107 @@ fn d2_score(@builtin(global_invocation_id) id: vec3<u32>) {
         s1 += lo * yq[q + HD4] + hi * yq[q + HD4 + 1u];
         s2 += lo * yq[q + 2u * HD4] + hi * yq[q + 2u * HD4 + 1u];
     }
-    sc[((ROW0 + id.z) * NK + id.y) * pt.ncap + i] = vec4<f32>(hsum(s0), hsum(s1), hsum(s2), 0.0) * SCALE;
+    sc[to] = vec4<f32>(hsum(s0), hsum(s1), hsum(s2), 0.0) * SCALE;
 }
 @group(0) @binding(40) var<storage, read_write> sinv: array<vec4<f32>>;
+// A sealed conversation's far field, behind its window: MK landmarks a KV head stand for all the rows that left. The
+// words of a KV head: the key landmarks `[MK][HD4]`, the query landmarks `[REP][MK][HD4]`, the values' sums under
+// them, the skeleton's inverse `[MK][MK]`, the sums' exponents and masses `[MK]` (the last three a vec4 for the heads).
+const FQ: u32 = MK * HD4;
+const FT: u32 = FQ + REP * MK * HD4;
+const FM: u32 = FT + REP * MK * HD4;
+const FX: u32 = FM + MK * MK;
+const FZ: u32 = FX + MK;
+const FB: u32 = FZ + MK;
+// The rows that leave the window go into the sums. A group a landmark, a lane a vec4 of a head.
+@group(0) @binding(52) var<storage, read_write> fw: array<vec4<f32>>;
+@group(0) @binding(41) var<storage, read> av: array<vec4<u32>>;
 @compute @workgroup_size(64)
-fn d2_soft(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    let n = pt.pos + w.y + 1u;
+fn d2_evict(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let kh = w.x / MK;
+    let b = w.x % MK;
+    let fb = kh * FB;
+    let at = b * HD4 + lid;
+    let on = lid < HD4;
+    var top = fw[fb + FX + b];
+    var mass = fw[fb + FZ + b];
+    var q0 = vec4<f32>(0.0);
+    var q1 = vec4<f32>(0.0);
+    var q2 = vec4<f32>(0.0);
+    var t0 = vec4<f32>(0.0);
+    var t1 = vec4<f32>(0.0);
+    var t2 = vec4<f32>(0.0);
+    if (on) {
+        q0 = fw[fb + FQ + at];
+        q1 = fw[fb + FQ + MK * HD4 + at];
+        q2 = fw[fb + FQ + 2u * MK * HD4 + at];
+        t0 = fw[fb + FT + at];
+        t1 = fw[fb + FT + MK * HD4 + at];
+        t2 = fw[fb + FT + 2u * MK * HD4 + at];
+    }
+    for (var j = 0u; j < pt.gone; j += 1u) {
+        let i = slot_of(pt, pt.ev - pt.gone + j);
+        var l = vec4<f32>(0.0);
+        var v = vec4<f32>(0.0);
+        if (on) {
+            let kw = ak[kat(i, kh) + lid / 2u * 32u];
+            let vw = av[(i * NK + kh) * HD8 + lid / 2u];
+            let hi = lid % 2u == 1u;
+            let k = select(half4(kw.x, kw.y), half4(kw.z, kw.w), hi);
+            v = select(half4(vw.x, vw.y), half4(vw.z, vw.w), hi);
+            l = vec4<f32>(dot(q0, k), dot(q1, k), dot(q2, k), 0.0);
+        }
+        l = rsum4(lid, l) * SCALE;
+        let m = max(top, l);
+        let r = exp(top - m);
+        let e = exp(l - m);
+        mass = mass * r + e;
+        t0 = t0 * r.x + v * e.x;
+        t1 = t1 * r.y + v * e.y;
+        t2 = t2 * r.z + v * e.z;
+        top = m;
+    }
+    if (on) {
+        fw[fb + FT + at] = t0;
+        fw[fb + FT + MK * HD4 + at] = t1;
+        fw[fb + FT + 2u * MK * HD4 + at] = t2;
+    }
+    if (lid == 0u) {
+        fw[fb + FX + b] = top;
+        fw[fb + FZ + b] = mass;
+    }
+}
+// What the landmarks weigh for a row's REP queries: the weights, and the exponents they stand under.
+@group(0) @binding(53) var<storage, read_write> fg: array<vec4<f32>>;
+@group(0) @binding(54) var<storage, read> fr: array<vec4<f32>>;
+var<workgroup> fh: array<vec4<f32>, MK>;
+@compute @workgroup_size(MK)
+fn d2_far(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let q0 = ((pt.first + w.y) * NH + w.x * REP) * HD4;
+    let fb = w.x * FB;
+    var s0 = vec4<f32>(0.0);
+    var s1 = vec4<f32>(0.0);
+    var s2 = vec4<f32>(0.0);
+    for (var e = 0u; e < HD4; e += 1u) {
+        let k = fr[fb + lid * HD4 + e];
+        s0 += k * yq[q0 + e];
+        s1 += k * yq[q0 + HD4 + e];
+        s2 += k * yq[q0 + 2u * HD4 + e];
+    }
+    fh[lid] = vec4<f32>(hsum(s0), hsum(s1), hsum(s2), 0.0) * SCALE;
+    workgroupBarrier();
+    var f = fh[0];
+    for (var a_ = 1u; a_ < MK; a_ += 1u) { f = max(f, fh[a_]); }
+    var u = vec4<f32>(0.0);
+    for (var a_ = 0u; a_ < MK; a_ += 1u) { u += exp(fh[a_] - f) * fr[fb + FM + a_ * MK + lid]; }
+    let to = ((ROW0 + w.y) * NK + w.x) * 2u * MK + lid;
+    fg[to] = u;
+    fg[to + MK] = f + fr[fb + FX + lid];
+}
+//@twice
+@compute @workgroup_size(64)
+fn d2_soft{F}(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let n = keys_of(pt, w.y);
     let sb = ((ROW0 + w.y) * NK + w.x) * pt.ncap;
     var m = vec4<f32>(-1.0e30);
     // four keys a turn: a lane waits for them at once
@@ -315,6 +432,8 @@ fn d2_soft(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index)
         if (i + 128u < n) { m = max(m, s2); }
         if (i + 192u < n) { m = max(m, s3); }
     }
+    //@far let fa = ((ROW0 + w.y) * NK + w.x) * 2u * MK + lid;
+    //@far if (lid < MK) { m = max(m, fg[fa + MK]); }
     let mx_ = rmax4(lid, m);
     var den = vec4<f32>(0.0);
     for (var i = lid; i < n; i += 256u) {
@@ -331,11 +450,19 @@ fn d2_soft(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index)
         if (i + 128u < n) { den += s2; }
         if (i + 192u < n) { den += s3; }
     }
+    //@far var gain = vec4<f32>(0.0);
+    //@far if (lid < MK) { gain = fg[fa] * exp(fg[fa + MK] - mx_); }
+    //@far let fz = w.x * FB + FZ + min(lid, MK - 1u);
+    //@far let fd = rsum4(lid, gain * fr[fz]);
+    // a skeleton that gives a negative mass is of no use to this row
+    //@far let good = select(vec4<f32>(0.0), vec4<f32>(1.0), fd >= vec4<f32>(0.0));
+    //@far if (lid < MK) { fg[fa] = gain * good; }
+    //@far if (lid == 0u) { den += fd * good; }
     let total = rsum4(lid, den);
-    if (lid == 0u) { sinv[(pt.first + w.y) * NK + w.x] = 1.0 / total; }
+    if (lid == 0u) { sinv[(pt.first + w.y) * NK + w.x] = 1.0 / max(total, vec4<f32>(1.0e-30)); }
 }
+//@end
 // The value sums in `pt.ch` pieces over the keys: a thread two vec4s of a head.
-@group(0) @binding(41) var<storage, read> av: array<vec4<u32>>;
 @group(0) @binding(42) var<storage, read> sr: array<vec4<f32>>;
 @group(0) @binding(43) var<storage, read_write> pz: array<vec4<f32>>;
 @compute @workgroup_size(32)
@@ -344,7 +471,7 @@ fn d2_sum(@builtin(global_invocation_id) id: vec3<u32>) {
     let ch = (id.x / HD8) % pt.ch;
     let kh = id.x / (HD8 * pt.ch);
     if (kh >= NK) { return; }
-    let n = pt.pos + id.y + 1u;
+    let n = keys_of(pt, id.y);
     let per = (n + pt.ch - 1u) / pt.ch;
     let sb = ((ROW0 + id.y) * NK + kh) * pt.ncap;
     var a0 = vec4<f32>(0.0);
@@ -377,8 +504,9 @@ fn d2_sum(@builtin(global_invocation_id) id: vec3<u32>) {
 // The pieces added and divided by the softmax's sum: the output projection's row.
 @group(0) @binding(44) var<storage, read> pr: array<vec4<f32>>;
 @group(0) @binding(45) var<storage, read> si: array<vec4<f32>>;
+//@twice
 @compute @workgroup_size(32)
-fn d2_fin(@builtin(global_invocation_id) id: vec3<u32>) {
+fn d2_fin{F}(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = id.x;
     if (e >= NH * HD4) { return; }
     let row = pt.first + id.y;
@@ -386,8 +514,12 @@ fn d2_fin(@builtin(global_invocation_id) id: vec3<u32>) {
     let kh = hi / REP;
     var acc = vec4<f32>(0.0);
     for (var ch = 0u; ch < pt.ch; ch += 1u) { acc += pr[((((ROW0 + id.y) * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4]; }
+    //@far let fa = ((ROW0 + id.y) * NK + kh) * 2u * MK;
+    //@far let ft = kh * FB + FT + hi % REP * MK * HD4 + e % HD4;
+    //@far for (var b_ = 0u; b_ < MK; b_ += 1u) { acc += fg[fa + b_][hi % REP] * fr[ft + b_ * HD4]; }
     z[row * NH * HD4 + e] = acc * si[row * NK + kh][hi % REP];
 }
+//@end
 // The last row of a call, for the head.
 @compute @workgroup_size(32)
 fn d2_last(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -421,4 +553,15 @@ fn d2_qhalf(@builtin(global_invocation_id) id: vec3<u32>) {
     if (e >= NH * HD8) { return; }
     let i = id.y * NH * HD8 + e;
     qf[i] = halves(yq[2u * i], yq[2u * i + 1u]);
+}
+
+// One row in eight of the queries on f16, for the seal's landmarks.
+@group(0) @binding(55) var<storage, read_write> qt: array<vec4<u32>>;
+@compute @workgroup_size(32)
+fn d2_qtr(@builtin(global_invocation_id) id: vec3<u32>) {
+    let e = id.x;
+    let at = (pt.pos + 7u) / 8u + id.y;
+    if (e >= NH * HD8 || at * 8u >= pt.pos + pt.count) { return; }
+    let i = (pt.first + at * 8u - pt.pos) * NH * HD8 + e;
+    qt[at * NH * HD8 + e] = halves(yq[2u * i], yq[2u * i + 1u]);
 }

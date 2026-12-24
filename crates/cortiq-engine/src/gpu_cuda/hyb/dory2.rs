@@ -15,7 +15,7 @@
 //! A pass takes parts: consecutive rows of one conversation each. Rows that may be taken back (drafts) leave the
 //! recurrent state after every one of them in a slot of its own, and the next call says how many stay.
 
-use super::dory_kv::{AttFx, AttLayer, AttWork, CHUNK, Kv, RowCall};
+use super::dory_kv::{AttFx, AttLayer, AttWork, CHUNK, FarCopy, Kv, RowCall};
 use super::*;
 use crate::dory::{KvMode, QT_STRIDE, Want};
 use crate::dory2::{Dory2, Mixer};
@@ -220,6 +220,14 @@ struct Dev {
 }
 unsafe impl Send for Dev {}
 
+/// What a conversation goes back to when its next turn leaves out what it had thought: a position, the recurrent
+/// states there and a sealed one's far fields.
+struct Mark {
+    pos: usize,
+    rec: Vec<Vec<Buf>>,
+    far: Vec<FarCopy>,
+}
+
 /// One conversation on the card.
 struct Seq {
     kv: Kv,
@@ -232,7 +240,7 @@ struct Seq {
     /// Rows past `pos` the last call read as drafts: how many stay is for the next one to say.
     ahead: usize,
     /// The states at a position a later turn may go back to, one slot each.
-    mark: Option<(usize, Vec<Vec<Buf>>)>,
+    mark: Option<Mark>,
 }
 unsafe impl Send for Seq {}
 
@@ -536,8 +544,9 @@ impl Seq {
     /// The states as they stand become the mark at `pos`.
     fn set_mark(&mut self, c: &Ctx, m: &Dory2) -> Res<()> {
         let (sb, rb) = state_bytes(m);
-        let mut held = match self.mark.take() {
-            Some((_, b)) if b.iter().map(Vec::len).eq(self.rec.iter().map(Vec::len)) => b,
+        let (held, far) = self.mark.take().map_or((Vec::new(), Vec::new()), |m| (m.rec, m.far));
+        let mut held = match held {
+            b if b.iter().map(Vec::len).eq(self.rec.iter().map(Vec::len)) => b,
             _ => self.rec.iter().map(|r| r.iter().map(|_| Buf::new(sb + rb)).collect::<Res<Vec<_>>>()).collect::<Res<Vec<_>>>()?,
         };
         for (d, s) in held.iter_mut().flatten().zip(self.rec.iter().flatten()) {
@@ -546,14 +555,16 @@ impl Seq {
                 cu::memcpy_dtod_async(d.ptr + sb as u64, s.ptr + (self.slots * sb) as u64, rb, c.stream).map_err(derr)?;
             }
         }
-        self.mark = Some((self.pos, held));
+        // the far field does not give a row back: a sealed conversation's window and sums are copied
+        let far = self.kv.far_copy(c, far)?;
+        self.mark = Some(Mark { pos: self.pos, rec: held, far });
         Ok(())
     }
 
-    /// Back to the mark at `n` rows. False: no such mark, or rows past it are in a far field.
+    /// Back to the mark at `n` rows. False: no such mark, or it is from before the far field.
     fn rewind(&mut self, c: &Ctx, m: &Dory2, n: usize) -> Res<bool> {
-        let Some((at, held)) = &self.mark else { return Ok(false) };
-        if *at != n || self.kv.sealed || !held.iter().map(Vec::len).eq(self.rec.iter().map(Vec::len)) {
+        let Some(Mark { pos, rec: held, far }) = &self.mark else { return Ok(false) };
+        if *pos != n || !held.iter().map(Vec::len).eq(self.rec.iter().map(Vec::len)) || !self.kv.far_back(c, far)? {
             return Ok(false);
         }
         let (sb, rb) = state_bytes(m);
@@ -568,7 +579,7 @@ impl Seq {
     }
 
     fn rec_bytes(&self) -> u64 {
-        self.rec.iter().flatten().chain(self.mark.iter().flat_map(|m| m.1.iter().flatten())).map(|b| b.bytes as u64).sum()
+        self.rec.iter().flatten().chain(self.mark.iter().flat_map(|m| m.rec.iter().flatten().chain(m.far.iter().flat_map(|f| &f.bufs)))).map(|b| b.bytes as u64).sum()
     }
 
     /// Its rows and states leave the card.
@@ -611,7 +622,7 @@ pub(crate) fn forward(id: u64, m: &Dory2, ids: &[u32], pos0: usize, loops: usize
     }
     let r = open(c, m, id).and_then(|t| {
         let few = ids.len() <= CHUNK && mark.is_none();
-        if few && (drafts || (ids.len() == 1 && want == Want::Last)) {
+        if few && pos0 > 0 && (drafts || (ids.len() == 1 && want == Want::Last)) {
             let step = Step { id, seq: t.seq.clone(), ids: ids.to_vec(), pos: pos0, loops, snap: drafts };
             *logits = t.card.passes.step(step, &t.card.dev, |d, s| pass(c, &d.com, m, s))?;
             return Ok(());
@@ -643,7 +654,8 @@ fn prompt(c: &Ctx, t: &Talk<Dev, Seq>, m: &Dory2, id: u64, ids: &[u32], pos0: us
         seq.settle(c, &mut dev.com.work.borrow_mut(), m, pos0)?;
         seq.states(c, m, loops, 1)?;
     }
-    let st = seq.kv.plan(m.o1, gemms, pos0, n);
+    // a far field that is due by the prompt's end comes at the mark, which then holds it
+    let st = seq.kv.plan(m.o1, gemms, pos0, mark.filter(|&p| pos0 + n - p <= 64).map_or(n, |p| p - pos0));
     let quick = m.quick_rows(n, loops, want);
     logits.clear();
     let mut at = 0usize;
@@ -1166,7 +1178,7 @@ pub(crate) fn rewind(id: u64, m: &Dory2, n: usize) -> bool {
 
 /// The position of the mark a sequence on the card holds.
 pub(crate) fn mark(id: u64) -> Option<usize> {
-    TALKS.get(id)?.seq.lock().unwrap().mark.as_ref().map(|m| m.0)
+    TALKS.get(id)?.seq.lock().unwrap().mark.as_ref().map(|m| m.pos)
 }
 
 /// How many others are being answered on the card now.

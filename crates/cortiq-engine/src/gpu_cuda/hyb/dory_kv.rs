@@ -156,6 +156,16 @@ impl FarCur {
     }
 }
 
+/// A sealed slot's far field at a mark: near K, near V, masses, numerators, and its cursors.
+pub(super) struct FarCopy {
+    key: (u64, usize),
+    epoch: u64,
+    pub bufs: [Buf; 4],
+    next_pos: Option<usize>,
+    /// Rows in the window, its oldest, rows in the far field.
+    at: [usize; 3],
+}
+
 /// A sealed slot's far field for the launches: its buffers (near K, near V,
 /// key landmarks, query landmarks, inverse, maxima and masses, numerators),
 /// landmarks, scale and rectification.
@@ -802,6 +812,48 @@ impl Kv {
             self.o1_refused = true;
             self.qtrace.clear();
         }
+    }
+
+    /// The far fields as they stand: what a row changes in them (none: not sealed). `old`: a former copy's buffers.
+    pub fn far_copy(&self, c: &Ctx, mut old: Vec<FarCopy>) -> Res<Vec<FarCopy>> {
+        if !self.sealed {
+            return Ok(Vec::new());
+        }
+        let st = c.st.lock().unwrap();
+        let mut out = Vec::with_capacity(self.far.len());
+        for &(ord, sl) in &self.far {
+            let key = (self.id, ord * 16 + sl);
+            let o = st.hyb.o1.get(&key).ok_or("a sealed slot without its far field")?;
+            let from = [&o.nk, &o.nv, &o.mz, &o.th];
+            let bufs = match old.iter().position(|f| f.key == key && f.bufs.iter().map(|b| b.bytes).eq(from.iter().map(|b| b.bytes))) {
+                Some(i) => old.swap_remove(i).bufs,
+                None => [Buf::new(o.nk.bytes)?, Buf::new(o.nv.bytes)?, Buf::new(o.mz.bytes)?, Buf::new(o.th.bytes)?],
+            };
+            for (d, s) in bufs.iter().zip(from) {
+                unsafe { cu::memcpy_dtod_async(d.ptr, s.ptr, s.bytes, c.stream).map_err(derr)? };
+            }
+            out.push(FarCopy { key, epoch: o.epoch, bufs, next_pos: o.next_pos, at: [o.win_len, o.win_head, o.far_len] });
+        }
+        Ok(out)
+    }
+
+    /// The far fields as `copies` have them. False: these are not of the far fields there are now.
+    pub fn far_back(&self, c: &Ctx, copies: &[FarCopy]) -> Res<bool> {
+        if copies.len() != if self.sealed { self.far.len() } else { 0 } {
+            return Ok(false);
+        }
+        let mut st = c.st.lock().unwrap();
+        if copies.iter().any(|f| st.hyb.o1.get(&f.key).is_none_or(|o| o.epoch != f.epoch)) {
+            return Ok(false);
+        }
+        for f in copies {
+            let Some(o) = st.hyb.o1.get_mut(&f.key) else { continue };
+            for (s, d) in f.bufs.iter().zip([&o.nk, &o.nv, &o.mz, &o.th]) {
+                unsafe { cu::memcpy_dtod_async(d.ptr, s.ptr, s.bytes, c.stream).map_err(derr)? };
+            }
+            (o.next_pos, o.spec, [o.win_len, o.win_head, o.far_len]) = (f.next_pos, None, f.at);
+        }
+        Ok(true)
     }
 
     /// A new sequence: the far fields go, and exact slots come back on demand.

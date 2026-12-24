@@ -7,8 +7,12 @@
 //! itself (its states, its keys) it has dispatches of its own for. So the answers of several conversations share a
 //! pass (`passes`), and an answer's step takes along rows that may be taken back: the state after each goes to a slot
 //! of its own, and the next call says how many stay.
+//!
+//! A turbo file's conversation past `DoryO1::seal` rows is sealed ([`seal`]): K and V become a ring of the last rows
+//! behind the ones kept for good, and what leaves the ring goes to a far field of [`MARKS`] landmarks a KV head
+//! (`nystrom`). From then on its memory and the time of a step do not grow.
 
-use crate::dory::{KvMode, Want};
+use crate::dory::{KvMode, QT_STRIDE, Want};
 use crate::dory2::{Dory2, Mixer};
 use crate::passes::{Passes, Step, Talk, Talks};
 use crate::qtensor::QTensor;
@@ -32,6 +36,21 @@ fn pieces(keys: usize) -> usize {
 }
 /// Query heads of a KV head the shaders are written for.
 const REP: usize = 3;
+/// Landmarks of a far field.
+const MARKS: usize = 32;
+/// Rows a sealed ring has beyond its window: a call writes that many before the ones they replace are asked for.
+const SLACK: usize = 512;
+/// Bytes of a place record (`Pt` of the shaders). Boards give a buffer of this size as a uniform.
+pub(crate) const PLACE: usize = 64;
+
+/// vec4s of a KV head's far field: `(whole, query landmarks at, value sums at, inverse at, exponents at, masses at)`,
+/// the key landmarks first.
+fn far_words(hd: usize) -> (usize, usize, usize, usize, usize, usize) {
+    let (keys, rep) = (MARKS * hd / 4, REP * MARKS * hd / 4);
+    let (fq, ft, fm) = (keys, keys + rep, keys + 2 * rep);
+    let fx = fm + MARKS * MARKS;
+    (fx + 2 * MARKS, fq, ft, fm, fx, fx + MARKS)
+}
 
 /// What a matvec does with its products beside giving them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,6 +119,10 @@ pub(crate) trait Board: Copy + Send + Sync + 'static {
     fn attend(self, _ks: &Self::Kernels, _m: &Dory2, _k: usize, _bufs: [&Self::Buf; 5]) -> Option<Vec<(Self::Disp, u32, u32)>> {
         None
     }
+    /// Where the word `e` (eight f16) of a row's key stands in K, for `nk` KV heads of `hd8` words.
+    fn key_word(row: usize, kh: usize, e: usize, nk: usize, hd8: usize) -> usize {
+        (row * nk + kh) * hd8 + e
+    }
     /// Bytes of one buffer to another: (from, at, to, at, how many).
     fn copy(self, list: &[(&Self::Buf, u64, &Self::Buf, u64, u64)]);
     fn zero(self, list: &[&Self::Buf]);
@@ -130,7 +153,8 @@ pub(crate) fn split(k: usize, most: usize) -> impl Iterator<Item = (usize, usize
 }
 
 /// A shader's text for a model: its sizes as constants (`line` writes one), `//@each I SK4: text` as a copy a vec4 of a
-/// key, `//@steps .. //@end` as a copy a step of the DeltaProduct.
+/// key, `//@steps .. //@end` as a copy a step of the DeltaProduct, `//@twice .. //@end` as a copy without the lines
+/// behind `//@far ` and one with them, `{F}` in its name.
 pub(crate) fn expand(src: &str, m: &Dory2, int: impl Fn(&str, usize) -> String, float: impl Fn(&str, f32) -> String) -> String {
     let (cf, g) = (&m.cfg, &m.g);
     let (vd, kd) = (g.vd(), g.kd());
@@ -160,6 +184,7 @@ pub(crate) fn expand(src: &str, m: &Dory2, int: impl Fn(&str, usize) -> String, 
         ("NAB", g.hv * (1 + g.m)),
         ("GRP4", vd / g.hk / 4),
         ("RNG", RING),
+        ("MK", MARKS),
         ("PCH", PIECES),
     ] {
         out += &int(k, v);
@@ -171,18 +196,28 @@ pub(crate) fn expand(src: &str, m: &Dory2, int: impl Fn(&str, usize) -> String, 
         Some(text) => (0..g.sk / 4).for_each(|i| *out += &format!("{}\n", text.replace("{I}", &i.to_string()))),
         None => *out += &format!("{line}\n"),
     };
-    let mut steps: Option<Vec<&str>> = None;
+    let mut block: Option<(bool, Vec<&str>)> = None;
     for line in src.lines() {
         match line.trim() {
-            "//@steps" => steps = Some(Vec::new()),
-            "//@end" => {
-                let body = steps.take().unwrap_or_default();
-                for j in 0..g.m {
-                    body.iter().for_each(|l| each(&mut out, &l.replace("{J}", &j.to_string())));
+            "//@steps" => block = Some((false, Vec::new())),
+            "//@twice" => block = Some((true, Vec::new())),
+            "//@end" => match block.take() {
+                Some((true, body)) => {
+                    for far in [false, true] {
+                        for l in &body {
+                            match l.trim_start().strip_prefix("//@far ") {
+                                Some(_) if !far => {}
+                                Some(l) => each(&mut out, l),
+                                None => each(&mut out, &l.replace("{F}", if far { "f" } else { "" })),
+                            }
+                        }
+                    }
                 }
-            }
-            _ => match &mut steps {
-                Some(b) => b.push(line),
+                Some((false, body)) => (0..g.m).for_each(|j| body.iter().for_each(|l| each(&mut out, &l.replace("{J}", &j.to_string())))),
+                None => {}
+            },
+            _ => match &mut block {
+                Some((_, b)) => b.push(line),
                 None => each(&mut out, line),
             },
         }
@@ -265,6 +300,8 @@ struct Scratch<B: Board> {
     fu: B::Buf,
     sinv: B::Buf,
     pz: B::Buf,
+    /// What the landmarks weigh, `[SCORED][nk][2][MARKS]`.
+    fg: B::Buf,
     /// `[SCORED][nk][ncap]` of four scores.
     scores: B::Buf,
     ncap: usize,
@@ -325,6 +362,30 @@ struct Slot<B: Board> {
     k: B::Buf,
     v: B::Buf,
     cap: usize,
+    /// One in [`QT_STRIDE`] of its queries, for a seal to come.
+    qt: Option<B::Buf>,
+    /// The far field of a sealed conversation.
+    far: Option<B::Buf>,
+}
+
+/// What a conversation goes back to when its next turn leaves out what it had thought.
+struct Mark<B: Board> {
+    pos: usize,
+    /// The recurrent states of `Seq::rec`.
+    rec: Vec<Vec<B::Buf>>,
+    /// A sealed one's K, V and far field, slot by slot, and where their rows stand.
+    kv: Option<(Ring, Vec<[B::Buf; 3]>)>,
+}
+
+/// Where a sealed conversation's rows stand in K and V: `ns` for good, behind them `cap` in turns, of which the first
+/// had the position `base`. The window of `w` rows begins at position `from`; what was before it is in the far field.
+#[derive(Clone, Copy)]
+struct Ring {
+    ns: usize,
+    cap: usize,
+    base: usize,
+    w: usize,
+    from: usize,
 }
 
 /// One conversation on the card.
@@ -332,6 +393,9 @@ pub(crate) struct Seq<B: Board> {
     id: u64,
     /// `[attention ordinal][pass]`
     kv: Vec<Vec<Slot<B>>>,
+    ring: Option<Ring>,
+    /// A seal did not work out: the rows stay as they are.
+    whole: bool,
     /// `[GDP ordinal][pass]`: `slots` states, then the ring before the taps.
     rec: Vec<Vec<B::Buf>>,
     slots: usize,
@@ -343,7 +407,7 @@ pub(crate) struct Seq<B: Board> {
     u: Vec<B::Buf>,
     /// Counts the changes of its buffers: an older plan does not fit.
     epoch: u64,
-    mark: Option<(usize, Vec<Vec<B::Buf>>)>,
+    mark: Option<Mark<B>>,
 }
 
 /// Can this path run the file? Decided before anything moves.
@@ -359,8 +423,6 @@ fn admits(m: &Dory2) -> bool {
         && g.sk % 4 == 0
         && g.vd() / g.hk % 4 == 0
         && g.hv * (1 + g.m) % 32 == 0
-        // the far field is not here yet
-        && m.o1.is_none()
         && plain(&m.head)
         && plain(&m.seam.proj)
         && m.layers.iter().all(|l| {
@@ -437,6 +499,7 @@ fn build<B: Board>(b: B, m: &Dory2) -> Res<Dev<B>> {
         fu: rows(cf.ffn),
         sinv: rows(cf.nk * 4),
         pz: b.buf(SCORED * qs * PIECES * 4),
+        fg: b.buf(SCORED * cf.nk * 2 * MARKS * 16),
         scores: b.buf(SCORED * cf.nk * ncap * 16),
         ncap,
         ones: store(b, &vec![1.0; hidden]),
@@ -473,12 +536,14 @@ impl<B: Board> Seq<B> {
         Self {
             id,
             kv: (0..m.attn_layers).map(|_| Vec::new()).collect(),
+            ring: None,
+            whole: false,
             rec: (0..m.gdp_layers).map(|_| Vec::new()).collect(),
             slots: 1,
             cur: 0,
             pos: 0,
             ahead: 0,
-            u: (0..=chunk.div_ceil(SCORED)).map(|_| b.buf(32)).collect(),
+            u: (0..=chunk.div_ceil(SCORED)).map(|_| b.buf(PLACE)).collect(),
             epoch: 0,
             mark: None,
         }
@@ -498,6 +563,8 @@ impl<B: Board> Seq<B> {
             self.epoch += 1;
         }
         let kv_row = (cf.nk * cf.hd * 2) as u64;
+        let trace = m.o1.is_some() && !self.whole;
+        let qt_row = (cf.nh * cf.hd * 2) as u64;
         for (li, l) in m.layers.iter().enumerate() {
             let looped = m.recurrent(li);
             match &l.mixer {
@@ -507,6 +574,7 @@ impl<B: Board> Seq<B> {
                         self.epoch += 1;
                     }
                 }
+                Mixer::Attn(_) if self.ring.is_some() => {}
                 Mixer::Attn(w) => {
                     let n = if looped && cf.kv == KvMode::PerLoop { loops } else { 1 };
                     for sl in 0..n {
@@ -514,8 +582,14 @@ impl<B: Board> Seq<B> {
                         if have >= rows {
                             continue;
                         }
-                        let cap = rows.max(1024).next_power_of_two();
-                        let s = Slot { k: b.buf(cap * kv_row as usize), v: b.buf(cap * kv_row as usize), cap };
+                        // rows that will be sealed have no use for room to grow
+                        let cap = match m.o1.filter(|_| trace) {
+                            Some(o) => rows.next_multiple_of(1024).max(rows.max(1024).next_power_of_two().min(o.seal + 32)),
+                            None => rows.max(1024).next_power_of_two(),
+                        };
+                        let cap = cap.next_multiple_of(32);
+                        let qt = trace.then(|| b.buf(cap.div_ceil(QT_STRIDE) * qt_row as usize));
+                        let s = Slot { k: b.buf(cap * kv_row as usize), v: b.buf(cap * kv_row as usize), cap, qt, far: None };
                         self.epoch += 1;
                         if have == 0 {
                             self.kv[w.ordinal].push(s);
@@ -524,12 +598,20 @@ impl<B: Board> Seq<B> {
                         let old = &mut self.kv[w.ordinal][sl];
                         let n = have as u64 * kv_row;
                         b.copy(&[(&old.k, 0, &s.k, 0, n), (&old.v, 0, &s.v, 0, n)]);
+                        if let (Some(from), Some(to)) = (&old.qt, &s.qt) {
+                            b.copy(&[(from, 0, to, 0, B::size(from))]);
+                        }
                         *old = s;
                     }
                 }
                 Mixer::Mlp { .. } => {}
             }
         }
+    }
+
+    /// The keys a row looks through that ends at `end`.
+    fn keys(&self, end: usize) -> usize {
+        self.ring.map_or(end, |r| r.ns + (end - r.base).min(r.cap))
     }
 
     /// The call goes on at `pos`: of the rows read ahead those before it stay.
@@ -556,26 +638,45 @@ impl<B: Board> Seq<B> {
     /// The states as they stand become the mark at `pos`.
     fn set_mark(&mut self, b: B, m: &Dory2) {
         let (sb, rb) = state_bytes(m);
-        let held = match self.mark.take() {
-            Some((_, h)) if h.iter().map(Vec::len).eq(self.rec.iter().map(Vec::len)) => h,
+        let (held, kv) = self.mark.take().map_or((Vec::new(), None), |m| (m.rec, m.kv));
+        let held: Vec<Vec<B::Buf>> = match held {
+            h if h.iter().map(Vec::len).eq(self.rec.iter().map(Vec::len)) => h,
             _ => self.rec.iter().map(|r| r.iter().map(|_| b.buf((sb + rb) as usize)).collect()).collect(),
         };
         let (cur, ring) = (self.cur as u64 * sb, self.slots as u64 * sb);
-        let list: Vec<_> = held.iter().flatten().zip(self.rec.iter().flatten()).flat_map(|(d, s)| [(s, cur, d, 0, sb), (s, ring, d, sb, rb)]).collect();
+        let mut list: Vec<_> = held.iter().flatten().zip(self.rec.iter().flatten()).flat_map(|(d, s)| [(s, cur, d, 0, sb), (s, ring, d, sb, rb)]).collect();
+        // the far field does not give a row back: a sealed conversation's rows are copied
+        let now = self.sealed();
+        let kv = self.ring.map(|r| match kv {
+            Some((_, old)) if old.len() == now.len() => (r, old),
+            _ => (r, now.iter().map(|s| s.map(|x| b.buf(B::size(x) as usize))).collect()),
+        });
+        if let Some((_, to)) = &kv {
+            list.extend(now.iter().flatten().zip(to.iter().flatten()).map(|(&s, d)| (s, 0, d, 0, B::size(s))));
+        }
         b.copy(&list);
-        self.mark = Some((self.pos, held));
+        self.mark = Some(Mark { pos: self.pos, rec: held, kv });
+    }
+
+    /// K, V and the far field of every slot of a sealed conversation.
+    fn sealed(&self) -> Vec<[&B::Buf; 3]> {
+        self.kv.iter().flatten().filter_map(|s| Some([&s.k, &s.v, s.far.as_ref()?])).collect()
     }
 
     /// Back to the mark at `n` rows. False: no such mark.
     fn rewind(&mut self, b: B, m: &Dory2, n: usize) -> bool {
-        let Some((at, held)) = &self.mark else { return false };
-        if *at != n || !held.iter().map(Vec::len).eq(self.rec.iter().map(Vec::len)) {
+        let Some(Mark { pos, rec: held, kv }) = &self.mark else { return false };
+        if *pos != n || self.ring.is_some() != kv.is_some() || !held.iter().map(Vec::len).eq(self.rec.iter().map(Vec::len)) {
             return false;
         }
         let (sb, rb) = state_bytes(m);
         let ring = self.slots as u64 * sb;
-        let list: Vec<_> = held.iter().flatten().zip(self.rec.iter().flatten()).flat_map(|(s, d)| [(s, 0, d, 0, sb), (s, sb, d, ring, rb)]).collect();
+        let mut list: Vec<_> = held.iter().flatten().zip(self.rec.iter().flatten()).flat_map(|(s, d)| [(s, 0, d, 0, sb), (s, sb, d, ring, rb)]).collect();
+        if let Some((_, from)) = kv {
+            list.extend(from.iter().flatten().zip(self.sealed().into_iter().flatten()).map(|(s, d)| (s, 0, d, 0, B::size(s))));
+        }
         b.copy(&list);
+        self.ring = kv.as_ref().map(|k| k.0);
         (self.cur, self.pos, self.ahead) = (0, n, 0);
         true
     }
@@ -583,6 +684,11 @@ impl<B: Board> Seq<B> {
     /// A new text: its rows are forgotten, the states start from nothing.
     fn clear(&mut self, b: B) {
         b.zero(&self.rec.iter().flatten().collect::<Vec<_>>());
+        if self.ring.take().is_some() {
+            self.kv.iter_mut().for_each(Vec::clear);
+            self.epoch += 1;
+        }
+        self.whole = false;
         self.mark = None;
         (self.cur, self.pos, self.ahead) = (0, 0, 0);
     }
@@ -633,7 +739,15 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
     let mul = |out: &mut Vec<PlanStep<B>>, x: &B::Buf, mats: &[(&B::Mat, &B::Buf)]| mul_k(out, k, x, mats);
     let by32 = |n: usize| (n as u32).div_ceil(32);
     // conversations with a row each have their stages together: a dispatch each would wait for the one before it
-    let groups: Vec<_> = if parts.len() > 1 && k == parts.len() { (0..k).step_by(JOINT).map(|i| i..(i + JOINT).min(k)).collect() } else { Vec::new() };
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    if parts.len() > 1 && k == parts.len() {
+        // sealed ones and others apart
+        let mut at = 0;
+        for alike in parts.chunk_by(|a, b| a.seq.ring.is_some() == b.seq.ring.is_some()) {
+            groups.extend((0..alike.len()).step_by(JOINT).map(|i| at + i..at + (i + JOINT).min(alike.len())));
+            at += alike.len();
+        }
+    }
     let joint = |name: &'static str, g: &std::ops::Range<usize>, shared: &[(u32, &B::Buf)], own: &dyn Fn(&Part<B>) -> Vec<(u32, B::Buf)>, x: u32, y: u32, keys: Keys| -> Option<PlanStep<B>> {
         let own: Vec<_> = parts[g.clone()].iter().map(own).collect();
         let own: Vec<Vec<(u32, &B::Buf)>> = own.iter().map(|l| l.iter().map(|(i, b)| (*i, b)).collect()).collect();
@@ -713,23 +827,54 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
                         }
                         let own = |of: fn(&Slot<B>) -> Vec<(u32, B::Buf)>| move |p: &Part<B>| [vec![(0, p.seq.u[0].clone())], of(&p.seq.kv[w.ord][sl])].concat();
                         let (nk, by) = (cf.nk as u32, by32(cf.nk * cf.hd / 8));
-                        let list = [
+                        let sealed = parts[g.start].seq.ring.is_some();
+                        let far = |s: &Slot<B>| s.far.iter().map(|f| (54, f.clone())).collect::<Vec<_>>();
+                        let mut list = Vec::new();
+                        if sealed && (pass == 0 || sl > 0) {
+                            let of = |s: &Slot<B>| s.far.iter().flat_map(|f| [(38, s.k.clone()), (41, s.v.clone()), (52, f.clone())]).collect();
+                            list.push(joint("d2_evict", g, &[], &own(of), nk * MARKS as u32, 1, Keys::None));
+                        }
+                        if parts[g.clone()].iter().all(|p| p.seq.kv[w.ord][sl].qt.is_some()) {
+                            let of = |s: &Slot<B>| s.qt.iter().map(|q| (55, q.clone())).collect();
+                            list.push(joint("d2_qtr", g, &[(25, &s.yq)], &own(of), by32(cf.nh * cf.hd / 8), 1, Keys::None));
+                        }
+                        list.extend([
                             joint("d2_push", g, &[(24, &s.yk), (23, &s.yv)], &own(|s| vec![(36, s.k.clone()), (37, s.v.clone())]), by, 1, Keys::None),
                             joint("d2_score", g, &[(25, &s.yq), (39, &s.scores)], &own(|s| vec![(38, s.k.clone())]), 0, nk, Keys::Score),
-                            joint("d2_soft", g, &[(39, &s.scores), (40, &s.sinv)], &own(|_| vec![]), nk, 1, Keys::None),
-                            joint("d2_sum", g, &[(42, &s.scores), (43, &s.pz)], &own(|s| vec![(41, s.v.clone())]), 0, 1, Keys::Sum),
-                            joint("d2_fin", g, &[(44, &s.pz), (45, &s.sinv), (35, &s.z)], &own(|_| vec![]), by32(cf.nh * cf.hd / 4), 1, Keys::None),
-                        ];
+                        ]);
+                        let by = by32(cf.nh * cf.hd / 4);
+                        let sum = joint("d2_sum", g, &[(42, &s.scores), (43, &s.pz)], &own(|s| vec![(41, s.v.clone())]), 0, 1, Keys::Sum);
+                        list.extend(if sealed {
+                            vec![
+                                joint("d2_far", g, &[(25, &s.yq), (53, &s.fg)], &own(far), nk, 1, Keys::None),
+                                joint("d2_softf", g, &[(39, &s.scores), (40, &s.sinv), (53, &s.fg)], &own(far), nk, 1, Keys::None),
+                                sum,
+                                joint("d2_finf", g, &[(44, &s.pz), (45, &s.sinv), (35, &s.z), (53, &s.fg)], &own(far), by, 1, Keys::None),
+                            ]
+                        } else {
+                            vec![
+                                joint("d2_soft", g, &[(39, &s.scores), (40, &s.sinv)], &own(|_| vec![]), nk, 1, Keys::None),
+                                sum,
+                                joint("d2_fin", g, &[(44, &s.pz), (45, &s.sinv), (35, &s.z)], &own(|_| vec![]), by, 1, Keys::None),
+                            ]
+                        });
                         out.extend(list.into_iter().collect::<Option<Vec<_>>>().unwrap_or_default());
                     }
                     let alone = if out.len() > at { &[] } else { parts };
                     for p in alone {
                         let slot = p.seq.kv[w.ord].get(sl)?;
+                        if let Some(far) = slot.far.as_ref().filter(|_| pass == 0 || sl > 0) {
+                            out.push(disp("d2_evict", &[(0, &p.seq.u[0]), (38, &slot.k), (41, &slot.v), (52, far)], (cf.nk * MARKS) as u32, 1));
+                        }
+                        if let Some(qt) = &slot.qt {
+                            out.push(disp("d2_qtr", &[(0, &p.seq.u[0]), (25, &s.yq), (55, qt)], by32(cf.nh * cf.hd / 8), p.ids.len().div_ceil(QT_STRIDE) as u32));
+                        }
                         out.push(disp("d2_push", &[(0, &p.seq.u[0]), (24, &s.yk), (23, &s.yv), (36, &slot.k), (37, &slot.v)], by32(cf.nk * cf.hd / 8), p.ids.len() as u32));
                     }
                     for (pi, p) in alone.iter().enumerate() {
                         let slot = &p.seq.kv[w.ord][sl];
                         if p.ids.len() > SCORED
+                            && slot.far.is_none()
                             && let Some(list) = b.attend(&d.ks, m, k, [&p.seq.u[0], &s.yq, &slot.k, &slot.v, &s.z])
                         {
                             out.extend(list.into_iter().map(plain));
@@ -739,9 +884,18 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
                             let (u, n) = (&p.seq.u[1 + i], (p.ids.len() - from).min(SCORED));
                             let own = |d: PlanStep<B>, keys: Keys| PlanStep { part: pi..pi + 1, from, n, keys, z: if matches!(keys, Keys::Score) { n as u32 } else { 1 }, ..d };
                             out.push(own(disp("d2_score", &[(0, u), (25, &s.yq), (38, &slot.k), (39, &s.scores)], 0, cf.nk as u32), Keys::Score));
-                            out.push(own(disp("d2_soft", &[(0, u), (39, &s.scores), (40, &s.sinv)], cf.nk as u32, n as u32), Keys::None));
-                            out.push(own(disp("d2_sum", &[(0, u), (41, &slot.v), (42, &s.scores), (43, &s.pz)], 0, n as u32), Keys::Sum));
-                            out.push(own(disp("d2_fin", &[(0, u), (44, &s.pz), (45, &s.sinv), (35, &s.z)], by32(cf.nh * cf.hd / 4), n as u32), Keys::None));
+                            let sum = own(disp("d2_sum", &[(0, u), (41, &slot.v), (42, &s.scores), (43, &s.pz)], 0, n as u32), Keys::Sum);
+                            let (nk, by, ny) = (cf.nk as u32, by32(cf.nh * cf.hd / 4), n as u32);
+                            if let Some(far) = &slot.far {
+                                out.push(disp("d2_far", &[(0, u), (25, &s.yq), (53, &s.fg), (54, far)], nk, ny));
+                                out.push(disp("d2_softf", &[(0, u), (39, &s.scores), (40, &s.sinv), (53, &s.fg), (54, far)], nk, ny));
+                                out.push(sum);
+                                out.push(disp("d2_finf", &[(0, u), (44, &s.pz), (45, &s.sinv), (35, &s.z), (53, &s.fg), (54, far)], by, ny));
+                            } else {
+                                out.push(disp("d2_soft", &[(0, u), (39, &s.scores), (40, &s.sinv)], nk, ny));
+                                out.push(sum);
+                                out.push(disp("d2_fin", &[(0, u), (44, &s.pz), (45, &s.sinv), (35, &s.z)], by, ny));
+                            }
                         }
                     }
                     mul(&mut out, &s.z, &[(&w.o, &s.o)])?;
@@ -808,7 +962,10 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
         p.seq.settle(p.pos)?;
         let rows = p.pos + p.ids.len();
         p.seq.room(b, m, loops, if p.snap { p.ids.len() } else { 1 }, rows);
-        longest = longest.max(rows);
+        if p.seq.ring.is_some_and(|_| p.ids.len() > SLACK) {
+            return Err(format!("{} rows for a sealed conversation", p.ids.len()));
+        }
+        longest = longest.max(p.seq.keys(rows));
     }
     if longest > d.s.ncap {
         d.s.ncap = longest.next_power_of_two();
@@ -824,8 +981,14 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
     let mut first = 0;
     for p in parts.iter() {
         let n = p.ids.len();
-        let place = |from: usize, n: usize| -> [u32; 8] {
-            [(first + from) as u32, n as u32, (p.pos + from) as u32, p.seq.cur as u32, p.seq.slots as u32, p.snap as u32, pieces(p.pos + from + n) as u32, d.s.ncap as u32]
+        // the first row of the call sees a whole window; what that leaves out goes to the far field
+        let [ns, ring, base, ev, gone] = p.seq.ring.map_or([0; 5], |r| {
+            let from = (p.pos + 1).saturating_sub(r.w).max(r.from);
+            [r.ns, r.cap, r.base, from, from - r.from]
+        });
+        let place = |from: usize, n: usize| -> [u32; PLACE / 4] {
+            let keys = p.seq.keys(p.pos + from + n);
+            [first + from, n, p.pos + from, p.seq.cur, p.seq.slots, p.snap as usize, pieces(keys), d.s.ncap, ns, ring, base, ev, gone, 0, 0, 0].map(|x| x as u32)
         };
         b.write(&p.seq.u[0], bytes(&place(0, n)));
         for (i, from) in (0..n).step_by(SCORED).enumerate() {
@@ -866,7 +1029,7 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
     let grids = |ahead: usize| -> Vec<[u32; 3]> {
         plan.iter()
             .map(|st| {
-                let keys = parts[st.part.clone()].iter().map(|p| p.pos + ahead + st.from + st.n).max().unwrap_or(0);
+                let keys = parts[st.part.clone()].iter().map(|p| p.seq.keys(p.pos + ahead + st.from + st.n)).max().unwrap_or(0);
                 let x = match st.keys {
                     Keys::None => st.x,
                     Keys::Score => (keys as u32).div_ceil(256) * 8,
@@ -890,6 +1053,9 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
     })?;
     d.next = next;
     for p in parts.iter_mut() {
+        if let Some(r) = &mut p.seq.ring {
+            r.from = (p.pos + 1).saturating_sub(r.w).max(r.from);
+        }
         if p.snap {
             p.seq.ahead = p.ids.len();
         } else {
@@ -899,9 +1065,163 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
     Ok(())
 }
 
+/// The first `n` words of eight f16 of a buffer.
+fn pull<B: Board>(b: B, staging: &B::Buf, from: &B::Buf, n: usize) -> Res<Vec<[u16; 8]>> {
+    let mut out = vec![[0u16; 8]; n];
+    let cmd = b.cmd(&mut std::iter::empty(), Some((from, staging, n as u64 * 16)))?;
+    // SAFETY: the same bytes; every pattern of them is a number of either type, and [u16; 8] is aligned for one of them
+    let (head, all, tail) = unsafe { out.align_to_mut::<f32>() };
+    if !head.is_empty() || !tail.is_empty() {
+        return Err("a buffer off its words".into());
+    }
+    b.go(cmd, Some((staging, all)), &mut || {})?;
+    Ok(out)
+}
+
+/// The far field of a conversation that has the rows for it: its K and V shrink to a ring of the last ones behind the
+/// sinks and the ones the far field would lose (`pick_rows_by`). Where that does not work out all rows stay.
+fn seal<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, seq: &mut Seq<B>) {
+    let Some(o1) = m.o1.filter(|o| seq.ring.is_none() && !seq.whole && seq.ahead == 0 && seq.pos >= o.seal) else { return };
+    b.wait();
+    let t0 = std::time::Instant::now();
+    match seal_(b, m, seq, o1) {
+        Ok(kept) => {
+            d.next = None;
+            d.plans.retain(|k, _| k.1.iter().all(|x| x.0 != seq.id));
+            // the scores of a long prompt's keys had more room than anyone needs now
+            let keys = seq.ring.map_or(0, |r| r.ns + r.cap).next_power_of_two();
+            if d.s.ncap > 2 * keys {
+                d.s.ncap = keys;
+                d.s.scores = b.buf(SCORED * m.cfg.nk * keys * 16);
+                d.plans.clear();
+            }
+            tracing::info!("dory2 on {}: far field over {} rows, {kept} kept exact, in {:.2} s", B::NAME, seq.pos, t0.elapsed().as_secs_f64());
+        }
+        Err(e) => {
+            tracing::warn!("dory2 on {}: no far field ({e}), the rows stay exact", B::NAME);
+            seq.whole = true;
+        }
+    }
+}
+
+fn seal_<B: Board>(b: B, m: &Dory2, seq: &mut Seq<B>, o1: crate::dory::DoryO1) -> Res<usize> {
+    let (cf, rows) = (&m.cfg, seq.pos);
+    let (nh, nk, hd8) = (cf.nh, cf.nk, cf.hd / 8);
+    if o1.m != MARKS || cf.hd != 128 || rows < o1.w + o1.sink + 8 * MARKS {
+        return Err(format!("{} landmarks and a window of {} for {rows} rows", o1.m, o1.w));
+    }
+    // every slot's rows on the host, as they are
+    let traced = rows.div_ceil(QT_STRIDE);
+    let kv_words = rows.next_multiple_of(32) * nk * hd8;
+    let staging = b.staging(kv_words.max(traced * nh * hd8) * 16);
+    let mut held = Vec::new();
+    for (ord, sl, s) in seq.kv.iter().enumerate().flat_map(|(o, l)| l.iter().enumerate().map(move |(i, s)| (o, i, s))) {
+        let qt = s.qt.as_ref().ok_or("a slot without its queries")?;
+        held.push((ord, sl, pull(b, &staging, &s.k, kv_words)?, pull(b, &staging, &s.v, rows * nk * hd8)?, pull(b, &staging, qt, traced * nh * hd8)?));
+    }
+    drop(staging);
+    // one row of a head
+    let wide = |out: &mut [f32], word: &dyn Fn(usize) -> [u16; 8]| {
+        let mut raw = [[0u16; 8]; 16];
+        raw[..hd8].iter_mut().enumerate().for_each(|(e, w)| *w = word(e));
+        crate::qtensor::f16_row_to_f32(bytes(&raw[..hd8]), out);
+    };
+    let head = |k: &[[u16; 8]], v: &[[u16; 8]], kh: usize| -> (Vec<f32>, Vec<f32>) {
+        let (mut ks, mut vs) = (vec![0f32; rows * cf.hd], vec![0f32; rows * cf.hd]);
+        for (r, (kr, vr)) in ks.chunks_exact_mut(cf.hd).zip(vs.chunks_exact_mut(cf.hd)).enumerate() {
+            wide(kr, &|e| k[B::key_word(r, kh, e, nk, hd8)]);
+            wide(vr, &|e| v[(r * nk + kh) * hd8 + e]);
+        }
+        (ks, vs)
+    };
+    let keep = match &m.exact {
+        Some(x) => {
+            let first: Vec<_> = held.iter().filter(|h| h.1 == 0).collect();
+            crate::dory::pick_rows_by(x, first.len(), rows, nk, o1.sink..rows - o1.w, &|l, kh| {
+                let (ks, vs) = head(&first[l].2, &first[l].3, kh);
+                crate::dory::exact_row_features(&crate::dory::FlatRows { k: &ks, v: &vs, nk: 1, hd: cf.hd }, rows, 0, cf.hd, o1.m)
+            })
+        }
+        None => Vec::new(),
+    };
+    let order = crate::dory::seal_order(rows, o1.sink, &keep);
+    let ring = Ring { ns: o1.sink + keep.len(), cap: o1.w + SLACK, base: rows - o1.w, w: o1.w, from: rows - o1.w };
+    // a KV head of a slot a task
+    let tasks: Vec<(usize, usize)> = (0..held.len()).flat_map(|i| (0..nk).map(move |kh| (i, kh))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<std::sync::OnceLock<crate::nystrom::NystromState>> = tasks.iter().map(|_| std::sync::OnceLock::new()).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()).min(16) {
+            sc.spawn(|| {
+                while let Some((at, &(i, kh))) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|at| Some((at, tasks.get(at)?))) {
+                    let (_, _, k, v, q) = &held[i];
+                    let (ks, vs) = head(k, v, kh);
+                    let mut qs = vec![0f32; traced * REP * cf.hd];
+                    qs.chunks_exact_mut(cf.hd).enumerate().for_each(|(j, o)| wide(o, &|e| q[(j / REP * nh + kh * REP + j % REP) * hd8 + e]));
+                    if let Some(s) = crate::dory::far_state(o1, REP, &ks, &vs, &qs, QT_STRIDE, cf.hd, &order, keep.len()) {
+                        let _ = done[at].set(s);
+                    }
+                }
+            });
+        }
+    });
+    let states = done.into_iter().map(|s| s.into_inner()).collect::<Option<Vec<_>>>().ok_or("no skeleton")?;
+    let cap = (ring.ns + ring.cap).next_multiple_of(32);
+    let mut slots = Vec::with_capacity(held.len());
+    for ((ord, sl, k, v, _), states) in held.iter().zip(states.chunks(nk)) {
+        let far = store(b, &far_text(states, cf.hd)?);
+        let (mut kn, mut vn) = (vec![[0u16; 8]; cap * nk * hd8], vec![[0u16; 8]; cap * nk * hd8]);
+        for (i, r) in order[..ring.ns].iter().map(|&r| r as usize).chain(ring.base..rows).enumerate() {
+            for (kh, e) in (0..nk).flat_map(|kh| (0..hd8).map(move |e| (kh, e))) {
+                kn[B::key_word(i, kh, e, nk, hd8)] = k[B::key_word(r, kh, e, nk, hd8)];
+                vn[(i * nk + kh) * hd8 + e] = v[(r * nk + kh) * hd8 + e];
+            }
+        }
+        let put = |x: &[[u16; 8]]| {
+            let r = b.buf(x.len() * 16);
+            b.write(&r, bytes(x));
+            r
+        };
+        slots.push((*ord, *sl, Slot { k: put(&kn), v: put(&vn), cap, qt: None, far: Some(far) }));
+    }
+    for (ord, sl, s) in slots {
+        seq.kv[ord][sl] = s;
+    }
+    seq.ring = Some(ring);
+    seq.mark = None;
+    seq.epoch += 1;
+    Ok(keep.len())
+}
+
+/// The far fields of a slot's KV heads as the shaders read them ([`far_words`]).
+fn far_text(states: &[crate::nystrom::NystromState], hd: usize) -> Res<Vec<f32>> {
+    let (whole, fq, ft, fm, fx, fz) = far_words(hd);
+    let mut out = vec![0f32; states.len() * whole * 4];
+    for (s, o) in states.iter().zip(out.chunks_exact_mut(whole * 4)) {
+        let v = s.device_view();
+        if v.m_eff != MARKS || v.exact_only || v.heads.len() != REP || v.heads.iter().any(|h| h.rect_fm) {
+            return Err(format!("a skeleton of {} landmarks", v.m_eff));
+        }
+        o[..MARKS * hd].copy_from_slice(v.k_tilde);
+        for (i, h) in v.heads.iter().enumerate() {
+            let at = |words: usize| words * 4 + i * MARKS * hd;
+            o[at(fq)..at(fq) + MARKS * hd].copy_from_slice(h.q_tilde);
+            o[at(ft)..at(ft) + MARKS * hd].copy_from_slice(h.t_hat);
+            h.mu.iter().enumerate().for_each(|(j, x)| o[(fm + j) * 4 + i] = *x);
+            h.m_max.iter().enumerate().for_each(|(j, x)| o[(fx + j) * 4 + i] = x.max(-1e30));
+            h.z_hat.iter().enumerate().for_each(|(j, x)| o[(fz + j) * 4 + i] = *x);
+        }
+    }
+    Ok(out)
+}
+
 /// The steps of several conversations in one pass.
 fn pass<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, steps: &[Step<Seq<B>>]) -> Res<Vec<f32>> {
     let mut seqs: Vec<_> = steps.iter().map(|s| s.seq.lock().unwrap()).collect();
+    for (q, s) in seqs.iter_mut().zip(steps) {
+        q.settle(s.pos)?;
+        seal(b, d, m, q);
+    }
     let mut parts: Vec<Part<B>> = seqs.iter_mut().zip(steps).map(|(q, s)| Part { seq: q, ids: &s.ids, pos: s.pos, snap: s.snap }).collect();
     let mut out = Vec::new();
     run(b, d, m, &mut parts, steps[0].loops, Want::All, &mut out)?;
@@ -918,7 +1238,7 @@ pub(crate) fn forward<B: Board>(b: B, id: u64, m: &Dory2, ids: &[u32], pos0: usi
     let r = (|| -> Res<()> {
         let uid = m.head.mapped().ok_or("a head that is not in the file")?.0.uid();
         let t = talks.open(id, uid, || Passes::new(if b.few_rows() { PASS.min(b.chunk(m)) } else { 1 }, m.cfg.vocab), || build(b, m), |d| Ok(Seq::new(b, m, id, d.chunk)))?;
-        if drafts || (ids.len() == 1 && want == Want::Last && mark.is_none()) {
+        if pos0 > 0 && (drafts || (ids.len() == 1 && want == Want::Last && mark.is_none())) {
             let step = Step { id, seq: t.seq.clone(), ids: ids.to_vec(), pos: pos0, loops, snap: drafts };
             *logits = t.card.passes.step(step, &t.card.dev, |d, s| pass(b, d, m, s))?;
             return Ok(());
@@ -943,15 +1263,19 @@ fn prompt<B: Board>(b: B, t: &Talk<Dev<B>, Seq<B>>, m: &Dory2, id: u64, ids: &[u
     seq.settle(pos0)?;
     logits.clear();
     let quick = m.quick_rows(ids.len(), loops, want);
-    seq.room(b, m, loops, 1, pos0);
+    seq.room(b, m, loops, 1, pos0 + ids.len());
     let mut at = 0;
     while at < ids.len() {
         let pos = pos0 + at;
+        let mut d = t.card.dev.lock().unwrap();
         if mark == Some(pos) {
             seq.room(b, m, loops, 1, pos);
+            // a far field that is due by the prompt's end comes before the mark, which then holds it
+            if ids.len() - at <= 64 {
+                seal(b, &mut d, m, seq);
+            }
             seq.set_mark(b, m);
         }
-        let mut d = t.card.dev.lock().unwrap();
         // the answers of others wait for a chunk: a shorter one while there are any
         let most = if t.card.passes.others(id) > 0 { (d.chunk / 4).clamp(d.chunk.min(32), d.chunk) } else { d.chunk };
         let mut k = (ids.len() - at).min(most);
@@ -975,6 +1299,7 @@ fn prompt<B: Board>(b: B, t: &Talk<Dev<B>, Seq<B>>, m: &Dory2, id: u64, ids: &[u
         t.card.passes.between(id, wait, |s| pass(b, &mut d, m, s))?;
         at += k;
     }
+    seal(b, &mut t.card.dev.lock().unwrap(), m, seq);
     Ok(())
 }
 
@@ -1005,7 +1330,7 @@ pub(crate) fn rewind<B: Board>(b: B, id: u64, m: &Dory2, n: usize) -> bool {
 
 /// The position of the mark a sequence on the device holds.
 pub(crate) fn mark<B: Board>(id: u64) -> Option<usize> {
-    B::talks().get(id)?.seq.lock().unwrap().mark.as_ref().map(|m| m.0)
+    B::talks().get(id)?.seq.lock().unwrap().mark.as_ref().map(|m| m.pos)
 }
 
 pub(crate) fn others<B: Board>(id: u64) -> usize {
@@ -1020,8 +1345,10 @@ pub(crate) fn on_card<B: Board>(id: u64) -> bool {
 pub(crate) fn kv_bytes<B: Board>(id: u64) -> Option<(u64, u64)> {
     let t = B::talks().get(id)?;
     let s = t.seq.lock().unwrap();
-    let marks = s.mark.iter().flat_map(|m| m.1.iter().flatten());
-    Some((s.rec.iter().flatten().chain(marks).map(B::size).sum(), s.kv.iter().flatten().map(|s| B::size(&s.k) + B::size(&s.v)).sum()))
+    let marks = s.mark.iter().flat_map(|m| m.rec.iter().flatten());
+    let kept = s.mark.iter().flat_map(|m| m.kv.iter().flat_map(|k| k.1.iter().flatten())).map(B::size).sum::<u64>();
+    let slot = |s: &Slot<B>| [Some(&s.k), Some(&s.v), s.qt.as_ref(), s.far.as_ref()].into_iter().flatten().map(B::size).sum::<u64>();
+    Some((s.rec.iter().flatten().chain(marks).map(B::size).sum(), s.kv.iter().flatten().map(slot).sum::<u64>() + kept))
 }
 
 /// Whether an answer's step may take guessed rows along.

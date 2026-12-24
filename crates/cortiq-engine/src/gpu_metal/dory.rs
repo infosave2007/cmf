@@ -361,7 +361,7 @@ pub(super) fn enc_mv(c: &Ctx, enc: &metal::ComputeCommandEncoderRef, fbuf: &Weig
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn enc_mm(c: &Ctx, enc: &metal::ComputeCommandEncoderRef, fbuf: &WeightArena, m: &Mat, xs: &Buffer, y: &Buffer, xsc: &Buffer, k: usize) -> bool {
+fn enc_mm(c: &Ctx, enc: &metal::ComputeCommandEncoderRef, fbuf: &WeightArena, m: &Mat, xs: &Buffer, y: &Buffer, xsc: &Buffer, k: usize) -> bool {
     match m {
         Mat::Q4 { abs, rows, cols } => {
             super::encode_q4tp_mm_n8(c, enc, fbuf, *abs, xs, y, xsc, *rows, *cols, k);
@@ -382,11 +382,6 @@ fn keep(stage: &str) -> bool {
     K.get_or_init(|| std::env::var("CMF_DORY_KEEP").ok().map(|v| v.split(',').map(str::to_string).collect()))
         .as_ref()
         .is_none_or(|l| l.iter().any(|x| x == stage))
-}
-
-/// Rows a GEMM over a file's matrices takes at once.
-pub(super) fn chunk_rows(t: &crate::qtensor::QTensor) -> usize {
-    if t.q4tp_mapped().is_some() { CHUNK_Q4 } else { CHUNK }
 }
 
 /// Pieces of a value sum over `n` keys.
