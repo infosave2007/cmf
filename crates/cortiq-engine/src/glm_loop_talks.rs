@@ -35,10 +35,11 @@ pub(crate) fn sampler(talks: usize, own: Option<&Pool>) -> Option<&Pool> {
     if talks == 1 { Some(crate::nemochonk_host::host_pool()) } else { own }
 }
 
-/// Positions of all conversations together, `ctx` those of one at most: `CMF_GLM_POOL`, by default two full ones.
+/// Positions of all conversations together, `ctx` those of one at most: `CMF_GLM_POOL`, by default one full one, since its
+/// caches take the places of experts (4 GB of 32,768 positions are 300 of them).
 pub(crate) fn pool(ctx: usize) -> usize {
     let n = std::env::var("CMF_GLM_POOL").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    n.unwrap_or(ctx * talks().min(2)).max(ctx).next_multiple_of(UNIT)
+    n.unwrap_or(ctx).max(ctx).next_multiple_of(UNIT)
 }
 
 #[derive(Clone)]

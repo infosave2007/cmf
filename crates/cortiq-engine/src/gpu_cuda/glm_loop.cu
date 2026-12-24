@@ -674,19 +674,41 @@ extern "C" __global__ void hy_gl_soft(float* __restrict__ s, int ld, const int* 
     float* x = s + ((size_t)i * NH + h) * ld;
     // the key a lane has in every 32: whether the row reads it
 #define LIVE(k) ((k) < nk ? (some ? (on[(k) >> 5] >> ((k) & 31)) & 1u : (u32)((k) < n)) : (u32)(w0 + (k) - nk < n && w0 + (k) - nk >= n - win && (k) < nk + nw))
+    // eight reads at a time: the card waits for memory here
+    const int to = nk + nw;
     float m = NEG, d = 0.0f;
-    for (int k = lane; k < nk + nw; k += 32)
-        if (LIVE(k)) m = fmaxf(m, x[k]);
+    for (int k0 = lane; k0 < to; k0 += 256) {
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) v[j] = k0 + 32 * j < to ? x[k0 + 32 * j] : NEG;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int k = k0 + 32 * j;
+            if (k < to && LIVE(k)) m = fmaxf(m, v[j]);
+        }
+    }
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(FULL, m, o));
-    for (int k0 = 0; k0 < nk + nw; k0 += 32) {
-        const int k = k0 + lane;
-        const bool in = k < nk + nw;
-        const float e = in && LIVE(k) ? expf(x[k] - m) : 0.0f;
+    for (int b0 = 0; b0 < to; b0 += 256) {
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int k = b0 + 32 * j + lane;
+            v[j] = k < to ? x[k] : NEG;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int k = b0 + 32 * j + lane;
+            v[j] = k < to && LIVE(k) ? expf(v[j] - m) : 0.0f;
+            d += v[j];
+        }
         // what a lane writes lies where the warp has just read, or before
         __syncwarp();
-        if (in) ((u16*)x)[k] = f2h(e);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const int k = b0 + 32 * j + lane;
+            if (k < to) ((u16*)x)[k] = f2h(v[j]);
+        }
         __syncwarp();
-        d += e;
     }
 #undef LIVE
     for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(FULL, d, o);

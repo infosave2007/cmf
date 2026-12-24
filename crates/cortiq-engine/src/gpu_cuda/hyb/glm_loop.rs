@@ -65,7 +65,8 @@ fn env(name: &str) -> Option<usize> {
 }
 
 fn span_rows() -> usize {
-    env("CMF_GLM_ROWS").unwrap_or(2048).clamp(STEP, 8192)
+    // every pass brings the experts without a place anew: the more rows it has, the less each of them pays
+    env("CMF_GLM_ROWS").unwrap_or(8192).clamp(STEP, 8192).min(context().max(STEP))
 }
 
 struct Fx {
@@ -1530,7 +1531,8 @@ impl Lot {
 
 /// The routed experts of a prompt's rows after visit `vi`'s attention. Those on the card are queued first; of the others the
 /// bus brings the ones with the most rows, unless they are here already, while the host computes those with the fewest.
-unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u64, n: usize) -> Res<()> {
+#[allow(clippy::too_many_arguments)]
+unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u64, n: usize, spent: &mut Spent) -> Res<()> {
     let (cfg, li) = (m.cfg, m.cfg.visits[vi].0);
     let (dim, k) = (cfg.dim, cfg.top_k);
     let (at, e) = match &d.layers[li].ffn {
@@ -1548,7 +1550,9 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u6
         get_async(wt, b.pwt.ptr, c.stream)?;
         glu_big(c, d, b, &m.pair, &m.down, h, n)?;
     }
+    let mut t = std::time::Instant::now();
     c.sync()?;
+    lap(&mut t, &mut spent[1]);
     let num = |i: usize| [raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]];
     let mut uses: Vec<Vec<(u32, f32)>> = vec![Vec::new(); e];
     for i in 0..n * k {
@@ -1573,6 +1577,7 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u6
             put_async(b.many.ptr + (d.rows * k * 4) as u64, &wts, c.stream)?;
         }
     }
+    lap(&mut t, &mut spent[2]);
     let (mut here, mut away) = (Vec::new(), Vec::new());
     for (x, u) in uses.iter().enumerate().filter(|(_, u)| !u.is_empty()) {
         // a prompt's rows say less about the answer than its own tokens
@@ -1663,6 +1668,7 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u6
                 ring.free(at);
             }
         }
+        lap(&mut t, &mut spent[3]);
         if own == 0 {
             return Ok(());
         }
@@ -1684,6 +1690,7 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u6
             out[to..to + dim].iter_mut().zip(y).for_each(|(o, &v)| *o += w * v);
         }
         ring.pace.took(counts[..own].iter().copied(), t.elapsed().as_secs_f32() * 1e3);
+        spent[4] += t.elapsed().as_secs_f32() * 1e3;
         let (count, one) = (b.many.ptr + (d.rows * k * 8) as u64, 1f32);
         unsafe { c.launch(d.fx.sum, (asked.len() as u32, 1), 256, 0, kargs!(h, b.answer.dev, b.ask.dev + list, count, count, b.answer.dev + list, one)) }
     })();
@@ -1734,11 +1741,21 @@ unsafe fn feed(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, lot: &mut Lot, jobs: [HyJob
     Ok(())
 }
 
+/// Where this thread's time in a prompt goes, in ms: queueing the attention, waiting for the router, sorting its picks, queueing
+/// the experts, the host's own experts.
+type Spent = [f32; 5];
+
+fn lap(t: &mut std::time::Instant, into: &mut f32) {
+    let now = std::time::Instant::now();
+    *into += (now - *t).as_secs_f32() * 1e3;
+    *t = now;
+}
+
 /// The rows of prompts, already in `h`, through the whole stack: their normed hidden rows are left in `x`.
 unsafe fn large(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, at: &Pass, parts: &[Part]) -> Res<()> {
     let (cfg, n, none) = (m.cfg, at.n, [0u64; 2]);
     let (x, ya) = (b.desk.x.ptr, b.desk.ya.ptr);
-    let mut kept = 0usize;
+    let (mut kept, mut spent) = (0usize, Spent::default());
     unsafe {
         norm(c, d, cfg, at.h, 0, Some(&d.layers[0].in_norm), x, none, b.x16.ptr, 0, n)?;
         for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
@@ -1750,9 +1767,11 @@ unsafe fn large(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, at: &Pass, parts: 
                 cu::memcpy_dtod_async(b.desk.start.ptr, at.h, n * cfg.dim * 4, c.stream).map_err(derr)?;
             }
             let r = reads(d, &b.desk, cfg, vi, &mut kept);
+            let mut t = std::time::Instant::now();
             attend_big(c, d, b, cfg, &d.layers[li], at, parts, &r)?;
+            lap(&mut t, &mut spent[0]);
             norm(c, d, cfg, at.h, ya, Some(&d.layers[li].post_norm), x, none, b.x16.ptr, 0, n)?;
-            moe_big(c, d, b, m, vi, at.h, n)?;
+            moe_big(c, d, b, m, vi, at.h, n, &mut spent)?;
             let s = after(d, cfg, vi);
             match s.cycle_ends {
                 Some((cy, more)) => gate(c, d, &b.desk, cfg, at.h, cy, more, s.next, none, b.x16.ptr, n)?,
@@ -1760,6 +1779,7 @@ unsafe fn large(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, at: &Pass, parts: 
             }
         }
     }
+    tracing::debug!("glm_loop on CUDA: a prompt's {n} rows, ms: attention queued {:.0}, router awaited {:.0}, picks sorted {:.0}, experts queued {:.0}, the host's {:.0}", spent[0], spent[1], spent[2], spent[3], spent[4]);
     Ok(())
 }
 
