@@ -5153,7 +5153,7 @@ perplexity is unchanged (25.833 / 25.724 / 5.586).
   an expert another had just overwritten.
 
 ### Models
-- [DeepSeek-V4.1-Flash-1017](https://huggingface.co/infosave/DeepSeek-V4.1-Flash-1017-cmf):
+- DeepSeek-V4.1-Flash-1017 (no longer published):
   single-file `fp4` (497.0 GB, bit-exact routed experts), `q4tp` (498.8 GB)
   and `q2tp` CMF files.
 

@@ -1,8 +1,8 @@
 # DeepSeek-V4.1-Flash on a pod: the Vulkan path and the numbers
 
-The model is ours: `infosave/DeepSeek-V4.1-Flash-1017-cmf` (FP4 463 GiB,
-q2tp 378 GiB, q4tp 464 GiB; 755B params, 40 layers, MoE with mmap-backed
-experts). This page is what a pod needs before the model runs at speed.
+The model is our DeepSeek-V4.1-Flash-1017 file (FP4 463 GiB, q2tp 378 GiB, q4tp 464 GiB; 755B params, 40 layers,
+MoE with mmap-backed experts). It is no longer published: pack it as [FP4_NATIVE.md](FP4_NATIVE.md) shows, or take the
+newer `infosave/DeepSeek-V4.1-Flash-1214-cmf`. This page is what a pod needs before the model runs at speed.
 
 ## 1. The container's Vulkan must work first — and it usually does not
 
@@ -101,10 +101,8 @@ DeepSeek-V4.1-Flash. Its relevant pieces:
 apt-get update -q && apt-get install -y libegl1 libgl1 libglx0 libgles2 libglvnd0
 vulkaninfo --summary | grep deviceName
 
-# the model (xet: ~1.5 GB/s, 463 GiB in ~5 minutes)
-HF_HUB_ENABLE_HF_TRANSFER=1 python3 -c "
-from huggingface_hub import hf_hub_download
-hf_hub_download('infosave/DeepSeek-V4.1-Flash-1017-cmf','dsv41-1017-fp4.cmf',local_dir='/root/models')"
+# the model, packed from the release (docs/FP4_NATIVE.md)
+cortiq convert --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --quant fp4 --output /root/models/dsv41-1017-fp4.cmf
 
 # speed: two runs, take the second
 for i in 1 2; do
