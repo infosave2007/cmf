@@ -73,7 +73,7 @@ fn a_file_on_the_card_answers_as_on_the_host() {
         let mut run = |ids: &[u32], at: usize, fresh: bool| {
             id += u64::from(fresh);
             let (mut lg, t) = (Vec::new(), Instant::now());
-            assert!(gpu::glm_loop_forward(&g, &layers, &cfg, id, ids, at, 1, &mut lg, None), "the card did not take {} rows at {at}", ids.len());
+            assert!(gpu::glm_loop_forward(&g, &layers, &cfg, id, ids, at, 1, &mut lg, None).is_ok(), "the card did not take {} rows at {at}", ids.len());
             t.elapsed().as_secs_f64()
         };
         run(&more[..64], 0, true);
@@ -113,7 +113,7 @@ fn a_file_on_the_card_answers_as_on_the_host() {
     let mut good = true;
     let run = |id: u64, a: usize, b: usize, rows: usize| -> Vec<f32> {
         let mut lg = Vec::new();
-        assert!(gpu::glm_loop_forward(&g, &layers, &cfg, id, &ids[a..b], a, rows, &mut lg, None), "the card did not take {a}..{b}");
+        assert!(gpu::glm_loop_forward(&g, &layers, &cfg, id, &ids[a..b], a, rows, &mut lg, None).is_ok(), "the card did not take {a}..{b}");
         lg
     };
     // the first pass builds the stack

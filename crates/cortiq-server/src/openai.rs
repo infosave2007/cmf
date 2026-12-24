@@ -2689,7 +2689,7 @@ async fn chat_completions(
                 })
             };
 
-            let outcome = run_generation(
+            let generation = run_generation(
                 state2.clone(),
                 prompt_ids,
                 vl_inputs,
@@ -2707,8 +2707,12 @@ async fn chat_completions(
                 route_system,
                 pre_decision,
                 ticket,
-            )
-            .await;
+            );
+            // a client that leaves while its request waits or is read ends it there
+            let outcome = tokio::select! {
+                out = generation => out,
+                _ = tx.closed() => return,
+            };
 
             match outcome {
                 Ok((result, elapsed_ms, decision, timings)) => {

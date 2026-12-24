@@ -8144,7 +8144,14 @@ impl Pipeline {
             let mut lg = Vec::new();
             let media = self.glm_media.as_deref();
             let taken = match &mut self.glm_loop {
-                Some(b) => crate::glm_loop::forward_prompt(&b.0, &b.1, &b.2, &mut b.3, &input_ids[pos..], pos, self.pool.as_deref(), &mut lg, media),
+                Some(b) => {
+                    let (pool, st) = (self.pool.as_deref(), &mut b.3);
+                    let taken = crate::glm_loop_talks::until(&self.cancel, || crate::glm_loop::forward_prompt(&b.0, &b.1, &b.2, st, &input_ids[pos..], pos, pool, &mut lg, media));
+                    if std::mem::take(&mut b.3.failed) {
+                        self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    taken
+                }
                 None => 0,
             };
             if taken > 0 {
@@ -8159,6 +8166,7 @@ impl Pipeline {
             && mtp.is_none()
             && pos < input_ids.len()
             && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.graph_failed.load(std::sync::atomic::Ordering::Relaxed)
         {
             let token_id = input_ids[pos];
             let want_logits = pos + 1 == input_ids.len();
@@ -8166,6 +8174,9 @@ impl Pipeline {
             let media = self.glm_media.as_deref();
             if let Some(b) = &mut self.glm_loop {
                 crate::glm_loop::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits, media);
+                if std::mem::take(&mut b.3.failed) {
+                    self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             if want_logits {
                 self.graph_logits = Some(lg);
@@ -24884,6 +24895,9 @@ impl Pipeline {
             let mut logits = Vec::new();
             let media = self.glm_media.as_deref();
             crate::glm_loop::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true, media);
+            if std::mem::take(&mut b.3.failed) {
+                self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.graph_logits = Some(logits);
             return vec![0.0; self.hidden_size];
         }

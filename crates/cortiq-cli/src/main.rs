@@ -9538,10 +9538,9 @@ async fn cmd_serve(
         println!("    O(1) attention: nystrom (see load log for layers/params)");
     }
     println!(
-        "    Pipeline: loaded ({:.2}B params) | {} slot(s) × {} thread(s)",
+        "    Pipeline: loaded ({:.2}B params) | {slots} slot(s){}",
         model.total_param_count() as f64 / 1e9,
-        slots,
-        std::env::var("CMF_THREADS").unwrap_or_default(),
+        std::env::var("CMF_THREADS").map(|n| format!(" × {n} thread(s)")).unwrap_or_default(),
     );
     println!();
 

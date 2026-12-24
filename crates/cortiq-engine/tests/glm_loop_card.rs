@@ -196,7 +196,7 @@ impl Card<'_> {
     /// `ids` at `pos`, the logits of the last `want` rows.
     fn run(&self, ids: &[u32], pos: usize, want: usize) -> Vec<f32> {
         let mut lg = Vec::new();
-        assert!(gpu::glm_loop_forward(&self.s.g, &self.s.layers, &self.s.cfg, self.id, ids, pos, want, &mut lg, None), "the card did not take {} rows at {pos}", ids.len());
+        assert!(gpu::glm_loop_forward(&self.s.g, &self.s.layers, &self.s.cfg, self.id, ids, pos, want, &mut lg, None).is_ok(), "the card did not take {} rows at {pos}", ids.len());
         assert_eq!(lg.len(), want * VOCAB);
         lg
     }
@@ -330,8 +330,9 @@ fn the_card_answers_as_the_host() {
             // back to an earlier position, by three
             let got: Vec<f32> = (301..319).step_by(3).flat_map(|p| c.run(&ids[p..p + 3], p, 3)).collect();
             check(&tag("back, three at a time"), &got, rows(301, 319), true);
-            // four conversations at once: (text, its prompt, up to where, rows of a step)
+            // four conversations at once, twice: (text, its prompt, up to where, rows of a step)
             let plan = [(&ids, &want, 60, 110, 1), (&other, &told, 300, 325, 1), (&other, &told, 0, 60, 2), (&ids, &want, 200, 245, 3)];
+            let short = [(&ids, &want, 9, 40, 1), (&other, &told, 33, 60, 1), (&other, &told, 21, 45, 2), (&ids, &want, 50, 62, 3)];
             let talk = |c: Card, &(ids, want, prompt, end, by): &(&Vec<u32>, &Vec<f32>, usize, usize, usize)| {
                 if prompt > 0 {
                     c.run(&ids[..prompt], 0, 1);
@@ -339,12 +340,14 @@ fn the_card_answers_as_the_host() {
                 let got: Vec<f32> = (prompt..end).step_by(by).flat_map(|p| c.run(&ids[p..p + by], p, by)).collect();
                 (got, want[prompt * VOCAB..end * VOCAB].to_vec(), end > 64)
             };
-            let all: Vec<_> = std::thread::scope(|s| {
-                let t: Vec<_> = plan.iter().map(|p| (fresh(), p)).map(|(c, p)| s.spawn(move || talk(c, p))).collect();
-                t.into_iter().map(|t| t.join().unwrap()).collect()
-            });
-            for (i, (got, want, choice)) in all.iter().enumerate() {
-                check(&tag(&format!("conversation {i} of four")), got, want, *choice);
+            for (plan, what) in [(&plan, "of four"), (&short, "of four short ones")] {
+                let all: Vec<_> = std::thread::scope(|s| {
+                    let t: Vec<_> = plan.iter().map(|p| (fresh(), p)).map(|(c, p)| s.spawn(move || talk(c, p))).collect();
+                    t.into_iter().map(|t| t.join().unwrap()).collect()
+                });
+                for (i, (got, want, choice)) in all.iter().enumerate() {
+                    check(&tag(&format!("conversation {i} {what}")), got, want, *choice);
+                }
             }
             // the draft layer after the stack has read up to `p`
             let c = fresh();

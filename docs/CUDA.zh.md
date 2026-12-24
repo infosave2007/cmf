@@ -1035,7 +1035,13 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 | `CMF_GLM_PROFILE=<路径>` | GLM-5.4 的路由器选择每个专家的频率：每行为“层 专家 次数”，含专家的层从 0 编号，草稿层在最后。默认是文件旁的 `<model>.profile`；最常用的专家先放到显卡上 |
 | `CMF_GLM_SLOTS=N` | 显卡上给 GLM-5.4 专家的位置：最多 N 个，默认能放多少放多少 |
 | `CMF_GLM_MOVES=N` | 同时送往显卡的 GLM-5.4 专家数：每一步之后，未命中的专家取代较冷的专家。默认 16；0 保持最初的放置 |
-| `CMF_GLM_ROWS=N` | GLM-5.4 的提示词一次通过一层的行数：CUDA 为 2048，Vulkan 为 64（最多 256） |
+| `CMF_GLM_TALKS=N` | GLM-5.4 同时回答的对话数（最多 8），每个对话在显卡上有自己的缓存；各对话的下一个 token 由同一次计算得出。默认 1，`cortiq serve` 设为自己的槽位数 |
+| `CMF_GLM_POOL=N` | 所有这些对话合计的位置数：一个窗口；允许多个对话时为两个窗口。在 Vulkan 上缓存是一个 4 GB 的缓冲区，连同草稿层为 29,952 个位置。更大的值会占用专家的位置 |
+| `CMF_GLM_ROWS=N` | GLM-5.4 的提示词一次通过一层的行数：CUDA 为 2048（最多 8192），Vulkan 为 256（即其上限） |
+| `CMF_GLM_MANY=N` | 提示词中从多少行起把专家解包做整块矩阵乘法：CUDA 为 32，Vulkan 为 16 |
+| `CMF_GLM_UNITS=0` | Vulkan：GLM-5.4 的提示词不用显卡的矩阵单元 |
+| `CMF_GLM_PROF=N` | GLM-5.4 各计算核的用时：CUDA 上为每个提示词和每第 N 次少量行的调用，Vulkan 上取 1 为每次调用；会使调用变慢 |
+| `CMF_Q2_HOST=0` | 处理器上的 `q2tp` 行用通用计算核，而不用专门的计算核 |
 | `CMF_GLM_DRAFTS=N`、`CMF_GLM_SPEC=0` | 每轮由 GLM-5.4 自己的草稿层给出 N 个草稿；不用草稿。默认情况下，只要草稿层自身的把握抵得过一个草稿和一行校验的开销就继续，两项开销都在回答时测量 |
 | `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |

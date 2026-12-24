@@ -1781,6 +1781,18 @@ impl DraftCost {
         (share(self.row_ms()), share(self.draft_ms / self.drafts.max(1.0)), self.step_ms() * speed)
     }
 
+    /// The share of a row as [`Self::shares`] has it, when a check carries a row for each of `others` conversations as well:
+    /// the rest of its time is theirs too, and a draft has to be the likelier to hold.
+    pub(crate) fn row_beside(&self, others: usize) -> f32 {
+        let k = others as f32;
+        if self.rounds < 8.0 {
+            return (0.15 + 0.15 * k).min(0.75);
+        }
+        let row = self.row_ms();
+        let (ms, tokens) = ((self.all_ms + self.draft_ms) / self.rounds, self.tokens / self.rounds);
+        (row * (tokens + k) / (ms + k * row)).clamp(0.03, 0.95)
+    }
+
     /// How many of the drafts a check should take: each is worth its chance and costs a row, and past [`WINDOW`] the rows
     /// have to earn the second window together.
     pub(crate) fn worth(chances: &[f32], row: f32, step: f32) -> usize {

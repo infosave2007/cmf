@@ -2259,6 +2259,8 @@ async fn create_response(
                             None => break gen_fut.await,
                         }
                     }
+                    // the client has left while its request waited or was read
+                    _ = emitter.tx.closed() => return,
                     res = &mut gen_fut => {
                         while let Ok(item) = rx_tok.try_recv() {
                             match item {

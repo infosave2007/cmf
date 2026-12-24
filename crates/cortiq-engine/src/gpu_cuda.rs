@@ -4458,10 +4458,13 @@ pub fn inkling_reset(id: u64) {
     hyb::inkling::reset(id);
 }
 
-/// GLM-5.4 (`glm_loop`) on the card (`hyb::glm_loop`); `false` leaves the host to run it.
+/// GLM-5.4 (`glm_loop`) on the card (`hyb::glm_loop`).
 #[allow(clippy::too_many_arguments)]
-pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, ids: &[u32], pos: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&crate::glm_loop::Media>) -> bool {
-    selected() && hyb::glm_loop::forward(g, layers, cfg, id, ids, pos, want, logits, pics)
+pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, ids: &[u32], pos: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&crate::glm_loop::Media>) -> Result<(), crate::glm_loop::No> {
+    if !selected() {
+        return Err(crate::glm_loop::No::Card);
+    }
+    hyb::glm_loop::forward(g, layers, cfg, id, ids, pos, want, logits, pics)
 }
 
 #[allow(clippy::too_many_arguments)]

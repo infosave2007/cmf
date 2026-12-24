@@ -3503,7 +3503,7 @@ pub const GLM_LOOP_STEP: usize = 8;
 
 /// GLM-5.4 (`glm_loop`): `ids` at `pos` on the card, the logits of the last `want` rows; `false` leaves the host to run it.
 #[allow(clippy::too_many_arguments)]
-pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, ids: &[u32], pos: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&crate::glm_loop::Media>) -> bool {
+pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg, id: u64, ids: &[u32], pos: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&crate::glm_loop::Media>) -> Result<(), crate::glm_loop::No> {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
         return crate::gpu_cuda::glm_loop_forward(g, layers, cfg, id, ids, pos, want, logits, pics);
@@ -3513,7 +3513,7 @@ pub fn glm_loop_forward(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop:
         return crate::gpu_wgpu::nemochonk::glm_loop::forward(g, layers, cfg, id, ids, pos, want, logits, pics);
     }
     let _ = (g, layers, cfg, id, ids, pos, want, logits, pics);
-    false
+    Err(crate::glm_loop::No::Card)
 }
 
 /// Up to `k` tokens the draft layer expects after `token`, which stands at `pos` and is not read yet, with their chances.

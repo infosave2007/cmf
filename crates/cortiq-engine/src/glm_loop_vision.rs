@@ -336,7 +336,11 @@ impl Tower {
             y
         };
         let mut x = self.mm(&self.patch_embed, patches);
-        for b in &self.blocks {
+        for (i, b) in self.blocks.iter().enumerate() {
+            // the experts fill the card: the tower's weights pass through the little room they leave, four blocks at a time
+            if i > 0 && i % 4 == 0 {
+                crate::gpu::vision_release();
+            }
             let y = self.attend(b, &normed(&x, &b.norm1), &turn);
             add(&mut x, &y);
             let y = self.swiglu(&b.gate, &b.up, &b.down, &normed(&x, &b.norm2));
@@ -479,6 +483,7 @@ pub fn prepare(
         let (patches, gh, gw) = tower.patches(&frame, most);
         let t0 = std::time::Instant::now();
         let got = tower.forward(&patches, gh, gw);
+        crate::gpu::vision_release();
         let n = gh * gw / (tower.merge * tower.merge);
         if got.len() != n * tower.out || got.iter().any(|v| !v.is_finite()) {
             return Err("GLM-5.4: the vision tower's rows are not finite".into());

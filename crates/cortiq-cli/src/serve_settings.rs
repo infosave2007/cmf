@@ -27,8 +27,17 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+/// Models with a name of their own for the window, which goes before `CMF_MAX_SEQ`.
+const WINDOWS: [(&str, &str); 3] = [("mistral_large5", "CMF_NC_CTX"), ("glm_loop", "CMF_GLM_CTX"), ("deepseek_v41", "CMF_DSV41_CTX")];
+
+/// The window the environment gives a model of this kind.
+fn window(kind: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Option<usize> {
+    let own = WINDOWS.iter().find(|(k, _)| Some(*k) == kind).map(|(_, name)| *name);
+    own.into_iter().chain(["CMF_MAX_SEQ"]).find_map(|name| var(name)?.parse().ok())
+}
+
 /// What this start was given by the environment.
-fn given() -> Engine {
+fn given(model: &Path) -> Engine {
     let is = |k: &str, want: &str| var(k).as_deref() == Some(want);
     let drafts = if is("CMF_DFLASH", "1") {
         Some("dflash")
@@ -45,8 +54,11 @@ fn given() -> Engine {
         let t = v.trim();
         (t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off")).then(|| "off".to_string())
     });
+    // (the file is looked at only when it matters)
+    let kind = WINDOWS.iter().any(|(_, name)| var(name).is_some()).then(|| cortiq_core::format::peek_header(model).ok().flatten()).flatten();
+    let kind = kind.as_ref().and_then(|(_, h)| h["arch"]["arch_name"].as_str());
     Engine {
-        context: var("CMF_MAX_SEQ").and_then(|v| v.parse().ok()),
+        context: window(kind, var),
         device: var("CMF_GPU").map(|v| if v == "off" { "0".into() } else { v }),
         memory_mb: var("CMF_GPU_VRAM_MB").and_then(|v| v.parse().ok()),
         cards: var("CMF_CUDA_DEVICES"),
@@ -73,7 +85,7 @@ fn environment(e: &Engine) -> Vec<(&'static str, Option<String>)> {
         Some("dflash") => (None, one(), None, None),
         _ => (None, None, None, None),
     };
-    vec![
+    let mut out = vec![
         ("CMF_MAX_SEQ", text(e.context)),
         ("CMF_GPU", e.device.clone()),
         ("CMF_GPU_VRAM_MB", e.memory_mb.map(|n| n.to_string())),
@@ -90,7 +102,10 @@ fn environment(e: &Engine) -> Vec<(&'static str, Option<String>)> {
         ("CMF_THREADS", text(e.threads)),
         // `turbo` is read when the model loads, the other modes come with `--o1`
         ("CMF_O1", e.attention.clone().filter(|a| cortiq_engine::nystrom::turbo_spec(a).is_some())),
-    ]
+    ];
+    // the page has one field for the window: a service's own name for it would stay above that
+    out.extend(WINDOWS.map(|(_, name)| (name, None)));
+    out
 }
 
 /// The first value over the second.
@@ -302,7 +317,7 @@ pub fn prepare(model: &mut String, skill: &mut Option<String>, o1: &mut Option<S
         let answers = saved(&plan.model).map(|s| s.answers).unwrap_or_default();
         return Start { plan, answers, trouble, child: true, began, own };
     }
-    let mut asked = given();
+    let mut asked = given(Path::new(model));
     asked.skill = skill.clone();
     asked.attention = o1.clone().or(asked.attention);
     let kept = if use_saved { saved(Path::new(model)).unwrap_or_default() } else { Saved::default() };
@@ -641,6 +656,23 @@ mod tests {
         );
         assert!(command_line(typed, &p, true).starts_with("$env:CMF_MAX_SEQ='65536'; $env:CMF_GPU='cuda';"));
         assert_eq!(command_line(words("serve a.cmf"), &plan("a.cmf", Engine::default()), false), "cortiq serve a.cmf");
+    }
+
+    /// A service gives the window by the model's own name for it: the page shows that value, and another one takes its place.
+    #[test]
+    fn the_window_of_the_page_goes_before_the_models_own_name() {
+        let service = |name: &str| match name {
+            "CMF_NC_CTX" => Some("16384".to_string()),
+            "CMF_MAX_SEQ" => Some("65536".to_string()),
+            _ => None,
+        };
+        assert_eq!([Some("mistral_large5"), Some("glm_loop"), None].map(|k| window(k, service)), [Some(16384), Some(65536), Some(65536)]);
+        let env = environment(&Engine { context: Some(524_288), ..Engine::default() });
+        let of = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_deref());
+        assert_eq!(of("CMF_MAX_SEQ"), Some(Some("524288")));
+        for (_, name) in WINDOWS {
+            assert_eq!(of(name), Some(None), "{name} stays in force");
+        }
     }
 
     /// `--o1 turbo` is read when the model loads, which is before a restart's `--o1` counts: it has to be in the environment.

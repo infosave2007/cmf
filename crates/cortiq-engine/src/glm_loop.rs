@@ -198,6 +198,8 @@ pub struct State {
     pub pos: usize,
     /// The conversation so far: what the card reads again after another one has taken its caches.
     pub tokens: Vec<u32>,
+    /// The card could not go on with it: the request ends with an error.
+    pub failed: bool,
     /// The host's caches hold this conversation.
     on_host: bool,
     banks: Vec<Bank>,
@@ -226,6 +228,7 @@ impl State {
             sequence_id: SEQUENCES.fetch_add(1, Ordering::Relaxed),
             pos: 0,
             tokens: Vec::new(),
+            failed: false,
             on_host: false,
             banks: vec![Bank::default(); cfg.visits.len()],
             ix_keys: vec![Vec::new(); layers],
@@ -918,36 +921,58 @@ pub fn context() -> usize {
     })
 }
 
-/// Run `ids` at `start` on the card, the logits of the last `want` rows; `false` leaves them to the host. The card keeps the
-/// caches of some conversations: when others have taken this one's place, its tokens are read again first.
+/// Why the card has not run something.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum No {
+    /// It does not take this model at all: the host runs it.
+    Card,
+    /// The conversation has lost its caches: its text has to be read again.
+    Seat,
+    /// The call failed.
+    Failed,
+    /// Nobody waits for the answer any more.
+    Left,
+}
+
+/// Run `ids` at `start` on the card, the logits of the last `want` rows. The card keeps the caches of some conversations: when
+/// others have taken this one's place, its tokens are read again first. [`No::Card`] alone leaves them to the host: after a
+/// failure that would read the conversation again for hours.
 #[allow(clippy::too_many_arguments)]
-fn card_run(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], start: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&Media>) -> bool {
+fn card_run(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], start: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&Media>) -> Result<(), No> {
     if start == 0 && st.on_host {
         st.host_clear();
     }
+    if crate::gpu::cuda_poisoned().is_some() {
+        st.failed = true;
+        return Err(No::Failed);
+    }
     if st.on_host || st.tokens.len() < start || !crate::gpu::enabled() {
-        return false;
+        return Err(No::Card);
     }
     let id = st.sequence_id;
     st.tokens.truncate(start);
-    for _ in 0..8 {
+    let (mut again, mut lost) = (true, 0);
+    loop {
+        let mut ran = Ok(());
         if start > 0 && !crate::gpu::glm_loop_holds(id) {
             tracing::debug!("{ARCH_NAME}: the card has lost this conversation, its {start} tokens are read again");
-            if !crate::gpu::glm_loop_forward(g, layers, cfg, id, &st.tokens, 0, 0, logits, pics) {
-                return false;
+            ran = crate::gpu::glm_loop_forward(g, layers, cfg, id, &st.tokens, 0, 0, logits, pics);
+        }
+        match ran.and_then(|()| crate::gpu::glm_loop_forward(g, layers, cfg, id, ids, start, want, logits, pics)) {
+            Ok(()) => {
+                st.tokens.extend_from_slice(ids);
+                st.pos = start + ids.len();
+                return Ok(());
+            }
+            // another one has taken its place since
+            Err(No::Seat) if lost < 8 => lost += 1,
+            Err(No::Failed) if again && crate::gpu::cuda_poisoned().is_none() => again = false,
+            Err(e) => {
+                st.failed = matches!(e, No::Seat | No::Failed);
+                return Err(e);
             }
         }
-        if crate::gpu::glm_loop_forward(g, layers, cfg, id, ids, start, want, logits, pics) {
-            st.tokens.extend_from_slice(ids);
-            st.pos = start + ids.len();
-            return true;
-        }
-        // another one may have taken its place since
-        if start == 0 || crate::gpu::glm_loop_holds(id) {
-            return false;
-        }
     }
-    false
 }
 
 /// How much of `ids` has been read already: the common beginning, at most all but the last token, with this conversation,
@@ -992,8 +1017,15 @@ fn host_prompt(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[
 
 #[allow(clippy::too_many_arguments)]
 pub fn forward_token(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, token: u32, pos: usize, pool: Option<&Pool>, logits: &mut Vec<f32>, want: bool, pics: Option<&Media>) {
-    if card_run(g, layers, cfg, st, &[token], pos, usize::from(want), logits, pics) {
-        return;
+    match card_run(g, layers, cfg, st, &[token], pos, usize::from(want), logits, pics) {
+        Ok(()) => return,
+        Err(No::Card) => {}
+        Err(_) => {
+            // whoever looks at them sees that they are none
+            logits.clear();
+            logits.resize(if want { g.lm_head.rows() } else { 0 }, f32::NAN);
+            return;
+        }
     }
     host_catch_up(g, layers, cfg, st, pos, pool, pics);
     let h = host_rows(g, layers, cfg, st, &[token], pos, pool, pics);
@@ -1002,14 +1034,17 @@ pub fn forward_token(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, t
     }
 }
 
-/// Read `ids` at `start`; the logits after the last one. Returns how many were taken.
+/// Read `ids` at `start`; the logits after the last one. Returns how many were taken: none when the card has failed
+/// (`State::failed`).
 #[allow(clippy::too_many_arguments)]
 pub fn forward_prompt(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], start: usize, pool: Option<&Pool>, logits: &mut Vec<f32>, pics: Option<&Media>) -> usize {
     if ids.len() < 2 {
         return 0;
     }
-    if card_run(g, layers, cfg, st, ids, start, 1, logits, pics) {
-        return ids.len();
+    match card_run(g, layers, cfg, st, ids, start, 1, logits, pics) {
+        Ok(()) => return ids.len(),
+        Err(No::Card) => {}
+        Err(_) => return 0,
     }
     host_catch_up(g, layers, cfg, st, start, pool, pics);
     let h = host_prompt(g, layers, cfg, st, ids, start, pool, pics);
@@ -1062,7 +1097,11 @@ pub fn spec_round(
     let (looked_up, mut made) = (!drafts.is_empty(), 0);
     if !looked_up {
         st.spec.rest = st.spec.rest.saturating_sub(1);
-        let (row, draft, step) = DRAFT_COST.lock().unwrap().shares();
+        let cost = *DRAFT_COST.lock().unwrap();
+        let (mut row, draft, step) = cost.shares();
+        if others > 0 {
+            row = cost.row_beside(others);
+        }
         let mut chance = 1.0f32;
         let mut told: Vec<f32> = Vec::new();
         let got = crate::gpu::glm_loop_draft(g, layers, cfg, st.sequence_id, token, next_pos, fixed.unwrap_or(5).min(budget), pics, |d| {
@@ -1072,7 +1111,13 @@ pub fn spec_round(
             fixed.is_some() || chance >= (row + draft) / 0.75
         });
         made = got.len();
-        let n = if got.is_empty() || fixed.is_some() { made } else { DraftCost::worth(&told, row, step) };
+        let n = if got.is_empty() || fixed.is_some() {
+            made
+        } else if others > 0 && told[0] <= row {
+            0
+        } else {
+            DraftCost::worth(&told, row, step)
+        };
         drafts.extend(got[..n].iter().map(|d| d.0));
     }
     if drafts.is_empty() {
@@ -1082,7 +1127,7 @@ pub fn spec_round(
     let k = drafts.len();
     let ids: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
     let (check, mut rows) = (std::time::Instant::now(), Vec::new());
-    if !card_run(g, layers, cfg, st, &ids, next_pos, k + 1, &mut rows, pics) {
+    if card_run(g, layers, cfg, st, &ids, next_pos, k + 1, &mut rows, pics).is_err() {
         return None;
     }
     let vocab = g.lm_head.rows();

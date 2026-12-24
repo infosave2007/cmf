@@ -10,8 +10,8 @@
 use super::super::host_mem;
 use super::tiles::{BLOCKS, SHAPE, UNIT_ROWS};
 use super::*;
-use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Moe};
-use crate::glm_loop_talks::{Card, Chunk, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, holds as held, pass};
+use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Moe, No};
+use crate::glm_loop_talks::{Card, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, holds as held, pass};
 
 const KERNELS: &str = include_str!("glm_loop.wgsl");
 /// Rows of a decode step: a token and its drafts.
@@ -410,8 +410,8 @@ struct Dev {
     /// whose positions are where, and what else belongs to each of them
     seats: Seats,
     talks: Vec<Talk>,
-    /// whose prompt is being read
-    reading: u64,
+    /// whose prompts are being read
+    reading: Vec<u64>,
     rows: usize,
     /// from how many rows of a pass on the products go by tiles
     many: usize,
@@ -905,7 +905,7 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
         banks,
         seats: Seats::new(talks.len(), pool, ctx),
         talks,
-        reading: 0,
+        reading: Vec::new(),
         rows,
         many: if sg { env("CMF_GLM_MANY").unwrap_or(16).max(STEP + 1) } else { usize::MAX },
         dense: if units { [UNIT_ROWS, 16 * BLOCKS[0]] } else { [8 * SHAPE[1], SHAPE[0]] },
@@ -1358,17 +1358,18 @@ fn read_along(d: &mut Dev, cfg: &Cfg, at: &Pass, parts: &[Part], out: &mut Vec<G
     keys(d, cfg, a, &Pass { cr: r.mcr, ..*at }, own, true, out);
 }
 
-/// The rows of `at`, laid in the room, through the whole stack: the logits of the last `w`.
-fn run(c: &Ctx, d: &mut Dev, m: &Model, at: &Pass, parts: &[Part], w: usize) -> Res<Vec<f32>> {
+/// The rows of `at`, laid in the room, through the whole stack: the logits of the rows `wants` (first, how many),
+/// one after another.
+fn run(c: &Ctx, d: &mut Dev, m: &Model, at: &Pass, parts: &[Part], wants: &[(usize, usize)]) -> Res<Vec<f32>> {
     let (cfg, n, dim, vocab) = (m.cfg, at.n, m.cfg.dim, d.head.rows);
-    let (dim4, mut logits) = (dim / 4, Vec::new());
+    let (dim4, mut logits, w) = (dim / 4, Vec::new(), wants.iter().map(|w| w.1).sum::<usize>());
     let mut jobs = std::mem::take(&mut d.jobs);
     jobs.push(copy(d.room.h, d.room.emb, n * dim));
     jobs.push(norm_go(cfg, at.h, dim4, d.room.x, dim4, dim, n, FULL, d.layers[0].in_norm));
     let mut kept = 0;
     for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
         // whoever is being answered does not wait for the end of a prompt
-        if n > STEP && STEPS.due() {
+        if n > STEP && STEPS.due(n) {
             d.jobs = std::mem::take(&mut jobs);
             send(c, d, [None; 2])?;
             // the experts this layer has just decided to bring are on their way before another pass asks for them
@@ -1392,9 +1393,11 @@ fn run(c: &Ctx, d: &mut Dev, m: &Model, at: &Pass, parts: &[Part], w: usize) -> 
             jobs.push(go(G::Gate, &[[at.h, d.room.start, wt.seg, wt.w], [b.to_bits(), more, next.seg, next.w], [d.room.x, (cfg.eps as f32).to_bits(), 0, 0]], [n, 1, 1]));
         }
     }
-    if w > 0 {
-        let x = d.room.x + ((n - w) * dim4) as u32;
-        jobs.extend(mvs(&[Mv { m: &d.head, x_f: x, xs_f: dim4, y_f: d.room.logits, ys_f: vocab / 4 }], w, d.sg));
+    let mut row = 0;
+    for &(r, w) in wants.iter().filter(|w| w.1 > 0) {
+        let (x, y) = (d.room.x + (r * dim4) as u32, d.room.logits + (row * vocab / 4) as u32);
+        jobs.extend(mvs(&[Mv { m: &d.head, x_f: x, xs_f: dim4, y_f: y, ys_f: vocab / 4 }], w, d.sg));
+        row += w;
     }
     // the logits first: the draft layer reads while they are drawn from
     let bytes = (w * vocab * 4) as u64;
@@ -1422,29 +1425,41 @@ fn run(c: &Ctx, d: &mut Dev, m: &Model, at: &Pass, parts: &[Part], w: usize) -> 
     Ok(logits)
 }
 
-fn steps(c: &Ctx, d: &mut Dev, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
+/// The rows of `batch` in one pass, a prompt's or a few.
+fn together(c: &Ctx, d: &mut Dev, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
     let (cfg, vocab) = (m.cfg, d.head.rows);
-    let keep: Vec<u64> = batch.iter().map(|b| b.1.seq).chain([d.reading]).collect();
-    let (mut parts, mut whose, mut rows, mut cs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let keep: Vec<u64> = batch.iter().map(|b| b.1.seq).chain(d.reading.iter().copied()).collect();
+    let (mut seats, mut whose, mut rows, mut cs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, (_, s)) in batch.iter().enumerate() {
         // one that has lost its seat meanwhile is told so, and reads its text again
-        if let Some(seat) = sit(c, d, cfg, s.seq, s.pos0 == 0, s.pos0 + s.n, &keep)? {
-            parts.push(part(d, seat, s.pos0, s.n, s.first));
+        if let Some(seat) = sit(c, d, cfg, s.seq, s.pos0 == 0, s.end, &keep)? {
+            seats.push(seat);
             whose.push(i);
             rows.extend_from_slice(&s.rows);
             cs.extend_from_slice(&s.cs);
         }
     }
-    let mut out: Vec<Said> = batch.iter().map(|_| None).collect();
-    if parts.is_empty() {
+    let mut out: Vec<Said> = batch.iter().map(|_| Err(No::Seat)).collect();
+    if seats.is_empty() {
         return Ok(out);
     }
+    // where their caches begin, when all of them sit
+    let parts: Vec<Part> = whose.iter().zip(seats).map(|(&i, seat)| (&batch[i].1, seat)).map(|(s, seat)| part(d, seat, s.pos0, s.n, s.first)).collect();
     let at = lay(c, d, &parts, &rows, &cs)?;
-    let l = run(c, d, m, &at, &parts, at.n)?;
     let mut r = 0;
-    for (&i, p) in whose.iter().zip(&parts) {
-        out[i] = Some(l[r * vocab..(r + p.n) * vocab].to_vec());
-        r += p.n;
+    let wants: Vec<(usize, usize)> = whose
+        .iter()
+        .map(|&i| {
+            let s = &batch[i].1;
+            r += s.n;
+            (r - s.want, s.want)
+        })
+        .collect();
+    let l = run(c, d, m, &at, &parts, &wants)?;
+    let mut told = 0;
+    for (&i, &(_, w)) in whose.iter().zip(&wants) {
+        out[i] = Ok(l[told * vocab..(told + w) * vocab].to_vec());
+        told += w;
     }
     Ok(out)
 }
@@ -1474,25 +1489,19 @@ impl Stack for Dev {
 
     fn steps(&mut self, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
         let c = super::super::ctx().ok_or("no card")?;
-        few(self, |d| steps(c, d, m, batch))
+        few(self, |d| together(c, d, m, batch))
     }
 
-    fn chunk(&mut self, m: &Model, k: &Chunk, logits: &mut Vec<f32>) -> Res<bool> {
-        let (c, cfg, n) = (super::super::ctx().ok_or("no card")?, m.cfg, k.ids.len());
-        let Some(seat) = sit(c, self, cfg, k.seq, k.pos0 == 0, k.end, &[k.seq])? else { return Ok(false) };
-        let parts = [part(self, seat, k.pos0, n, k.ids[0])];
-        let mut v = vec![0f32; n * (cfg.dim + cfg.rope)];
-        let (rows, cs) = v.split_at_mut(n * cfg.dim);
-        crate::glm_loop::enter(m.g, cfg, k.ids, k.pos0, m.pics, rows, cs);
-        let at = lay(c, self, &parts, rows, cs)?;
-        self.reading = k.seq;
-        let ran = run(c, self, m, &at, &parts, k.want);
-        self.reading = 0;
-        let l = ran?;
-        if k.want > 0 {
-            *logits = l;
-        }
-        Ok(true)
+    fn read(&mut self, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
+        let c = super::super::ctx().ok_or("no card")?;
+        self.reading = batch.iter().map(|b| b.1.seq).collect();
+        let ran = together(c, self, m, batch);
+        self.reading.clear();
+        ran
+    }
+
+    fn uses(&self) -> [u64; 2] {
+        [self.bank.hits + self.bank.host_jobs, self.bank.host_jobs]
     }
 
     fn rest(&mut self) {
@@ -1518,8 +1527,11 @@ fn told(d: &mut Dev, n: usize) {
 
 /// `ids` at `pos0` of sequence `seq`; the logits of the last `want` rows (at most [`STEP`]). False: the card has not run them.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn forward(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: u64, ids: &[u32], pos0: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&Media>) -> bool {
-    super::super::ctx().is_some() && CARD.forward(&Model { g, layers, cfg, pics }, seq, ids, pos0, want, logits)
+pub(crate) fn forward(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: u64, ids: &[u32], pos0: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&Media>) -> Result<(), No> {
+    if super::super::ctx().is_none() {
+        return Err(No::Card);
+    }
+    CARD.forward(&Model { g, layers, cfg, pics }, seq, ids, pos0, want, logits)
 }
 
 /// What the draft layer expects after `token`, which stands at `pos` and has not been read: up to `k` tokens with their

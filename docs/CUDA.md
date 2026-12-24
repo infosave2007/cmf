@@ -1237,7 +1237,13 @@ memory:
 | `CMF_GLM_PROFILE=<path>` | how often GLM-5.4's router picks each expert: lines of layer, expert and count, the layers with experts numbered from 0, the draft layer last. By default `<model>.profile` beside the file; the most used experts go to the card first |
 | `CMF_GLM_SLOTS=N` | places for GLM-5.4's experts on the card: at most N, by default as many as fit |
 | `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 16 by default, 0 keeps the first placement |
-| `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 2048 on CUDA, 64 on Vulkan (256 at most) |
+| `CMF_GLM_TALKS=N` | how many conversations GLM-5.4 answers at once (8 at most), each with its own caches on the card; the next token of every one of them comes out of one common pass. 1 by default, `cortiq serve` sets it to its slots |
+| `CMF_GLM_POOL=N` | positions of all those conversations together: one window, or two of them when more than one conversation is allowed. On Vulkan the caches are one buffer of 4 GB, 29,952 positions with the draft layer. A larger pool takes room from the experts |
+| `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 2048 on CUDA (8192 at most), 256 on Vulkan (the most there) |
+| `CMF_GLM_MANY=N` | rows of a prompt from which an expert is unpacked for whole matrix products: 32 on CUDA, 16 on Vulkan |
+| `CMF_GLM_UNITS=0` | Vulkan: GLM-5.4's prompts without the card's matrix units |
+| `CMF_GLM_PROF=N` | the time of GLM-5.4's kernels, of each prompt and of each Nth call of a few rows on CUDA, of every call with 1 on Vulkan; it slows the calls down |
+| `CMF_Q2_HOST=0` | the host's `q2tp` rows by the general kernels instead of those made for them |
 | `CMF_GLM_DRAFTS=N`, `CMF_GLM_SPEC=0` | N drafts a round from GLM-5.4's own draft layer; no drafts. By default the layer goes on while its chances are worth what a draft and a row of the check cost, both measured as it answers |
 | `CMF_NEMOCHONK_VISION=<path>` | NemoChonk's image file when it does not lie beside the model; `0` turns images off |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | the longest side of an image in pixels, 1024 by default |
