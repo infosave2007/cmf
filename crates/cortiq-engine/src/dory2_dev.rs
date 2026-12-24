@@ -23,8 +23,12 @@ pub(crate) const PASS: usize = 16;
 const SCORED: usize = 16;
 /// `RNG` of the shaders: rows a state keeps before the taps.
 const RING: usize = 12;
-/// `PCH` of the shaders: pieces of a value sum.
-const PIECES: usize = 8;
+/// Pieces of a value sum at most, and the keys a piece has at least: a thread waits for its keys one after another.
+const PIECES: usize = 64;
+fn pieces(keys: usize) -> usize {
+    static KP: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("CMF_D2_KP").ok().and_then(|v| v.parse().ok()).unwrap_or(64));
+    (keys / *KP).clamp(8, PIECES)
+}
 /// Query heads of a KV head the shaders are written for.
 const REP: usize = 3;
 
@@ -55,6 +59,12 @@ pub(crate) trait Board: Copy + Send + Sync + 'static {
     /// `W x` for `k` rows, for every matrix of the list.
     #[allow(clippy::type_complexity)]
     fn mul(self, ks: &Self::Kernels, k: usize, x: &Self::Buf, mats: &[(&Self::Mat, &Self::Buf)]) -> Option<Vec<(Self::Disp, u32, u32)>>;
+    /// The attention of a conversation's rows of a prompt in one go, where the device has a kernel for it: of its place
+    /// record, the queries, its K and V, to the output projection's rows.
+    #[allow(clippy::type_complexity)]
+    fn attend(self, _ks: &Self::Kernels, _m: &Dory2, _k: usize, _bufs: [&Self::Buf; 5]) -> Option<Vec<(Self::Disp, u32, u32)>> {
+        None
+    }
     /// Bytes of one buffer to another: (from, at, to, at, how many).
     fn copy(self, list: &[(&Self::Buf, u64, &Self::Buf, u64, u64)]);
     fn zero(self, list: &[&Self::Buf]);
@@ -115,6 +125,7 @@ pub(crate) fn expand(src: &str, m: &Dory2, int: impl Fn(&str, usize) -> String, 
         ("NAB", g.hv * (1 + g.m)),
         ("GRP4", vd / g.hk / 4),
         ("RNG", RING),
+        ("PCH", PIECES),
     ] {
         out += &int(k, v);
     }
@@ -385,7 +396,7 @@ fn build<B: Board>(b: B, m: &Dory2) -> Res<Dev<B>> {
         z: rows(g.vd().max(qs)),
         fu: rows(cf.ffn),
         sinv: rows(cf.nk * 4),
-        pz: rows(qs * PIECES),
+        pz: b.buf(SCORED * qs * PIECES * 4),
         scores: b.buf(SCORED * cf.nk * ncap * 16),
         ncap,
         ones: store(b, &vec![1.0; hidden]),
@@ -573,9 +584,10 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
     let kx = k as u32;
     let mut out: Vec<PlanStep<B>> = Vec::with_capacity(12 * m.layers.len() * loops);
     let disp = |name: &'static str, pairs: &[(u32, &B::Buf)], x: u32, y: u32| PlanStep { d: b.disp(&d.ks, name, pairs), x, y, part: 0, from: 0, n: 0, keys: Keys::None };
+    let plain = |(d, x, y): (B::Disp, u32, u32)| PlanStep { d, x, y, part: 0, from: 0, n: 0, keys: Keys::None };
     // W x for `k` rows
     let mul_k = |out: &mut Vec<PlanStep<B>>, k: usize, x: &B::Buf, mats: &[(&B::Mat, &B::Buf)]| -> Option<()> {
-        out.extend(b.mul(&d.ks, k, x, mats)?.into_iter().map(|(d, x, y)| PlanStep { d, x, y, part: 0, from: 0, n: 0, keys: Keys::None }));
+        out.extend(b.mul(&d.ks, k, x, mats)?.into_iter().map(plain));
         Some(())
     };
     let mul = |out: &mut Vec<PlanStep<B>>, x: &B::Buf, mats: &[(&B::Mat, &B::Buf)]| mul_k(out, k, x, mats);
@@ -631,6 +643,12 @@ fn record<B: Board>(b: B, d: &Dev<B>, m: &Dory2, parts: &[Part<B>], loops: usize
                     }
                     for (pi, p) in parts.iter().enumerate() {
                         let slot = &p.seq.kv[w.ord][sl];
+                        if p.ids.len() > SCORED
+                            && let Some(list) = b.attend(&d.ks, m, k, [&p.seq.u[0], &s.yq, &slot.k, &slot.v, &s.z])
+                        {
+                            out.extend(list.into_iter().map(plain));
+                            continue;
+                        }
                         for (i, from) in (0..p.ids.len()).step_by(SCORED).enumerate() {
                             let (u, n) = (&p.seq.u[1 + i], (p.ids.len() - from).min(SCORED));
                             let own = |d: PlanStep<B>, keys: Keys| PlanStep { part: pi, from, n, keys, ..d };
@@ -717,8 +735,7 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
     for p in parts.iter() {
         let n = p.ids.len();
         let place = |from: usize, n: usize| -> [u32; 8] {
-            let pieces = ((p.pos + from + n) / 8).clamp(1, PIECES);
-            [(first + from) as u32, n as u32, (p.pos + from) as u32, p.seq.cur as u32, p.seq.slots as u32, p.snap as u32, pieces as u32, d.s.ncap as u32]
+            [(first + from) as u32, n as u32, (p.pos + from) as u32, p.seq.cur as u32, p.seq.slots as u32, p.snap as u32, pieces(p.pos + from + n) as u32, d.s.ncap as u32]
         };
         b.write(&p.seq.u[0], bytes(&place(0, n)));
         for (i, from) in (0..n).step_by(SCORED).enumerate() {
@@ -763,7 +780,7 @@ fn run<B: Board>(b: B, d: &mut Dev<B>, m: &Dory2, parts: &mut [Part<B>], loops: 
                 match st.keys {
                     Keys::None => [st.x, st.y, 1],
                     Keys::Score => [(keys as u32).div_ceil(256) * 8, st.y, st.n as u32],
-                    Keys::Sum => [((cf.nk * (keys / 8).clamp(1, PIECES) * cf.hd / 8) as u32).div_ceil(32), st.y, 1],
+                    Keys::Sum => [((cf.nk * pieces(keys) * cf.hd / 8) as u32).div_ceil(32), st.y, 1],
                 }
             })
             .collect()

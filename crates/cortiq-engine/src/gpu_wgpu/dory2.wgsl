@@ -248,9 +248,12 @@ fn d2_gout(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index)
     for (var e = lid; e < GRP4; e += 32u) { z[base + e] = z[base + e] * r * nw[c0 + e]; }
 }
 
-// ── Attention without positions. K and V of the call's rows go to the conversation's slot as f16.
+// ── Attention without positions. K and V of the call's rows go to the conversation's slot as f16: V a row after
+// another, K in blocks of 32 rows of a KV head, a word of all the rows after another, since the 32 lanes of a score
+// read a row each.
 @group(0) @binding(36) var<storage, read_write> kk: array<vec4<u32>>;
 @group(0) @binding(37) var<storage, read_write> vv: array<vec4<u32>>;
+fn kat(i: u32, kh: u32) -> u32 { return ((i / 32u) * NK + kh) * HD8 * 32u + i % 32u; }
 fn halves(p: vec4<f32>, q: vec4<f32>) -> vec4<u32> {
     let m = vec4<f32>(65504.0);
     let u = clamp(p, -m, m);
@@ -263,7 +266,7 @@ fn d2_push(@builtin(global_invocation_id) id: vec3<u32>) {
     if (e >= NK * HD8) { return; }
     let from_ = (pt.first + id.y) * NK * HD4 + 2u * e;
     let to = (pt.pos + id.y) * NK * HD8 + e;
-    kk[to] = halves(yk[from_], yk[from_ + 1u]);
+    kk[kat(pt.pos + id.y, e / HD8) + e % HD8 * 32u] = halves(yk[from_], yk[from_ + 1u]);
     vv[to] = halves(yv[from_], yv[from_ + 1u]);
 }
 
@@ -278,12 +281,12 @@ fn d2_score(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = pt.first + id.z;
     if (i > pt.pos + id.z) { return; }
     let q0 = (row * NH + id.y * REP) * HD4;
-    let kb = (i * NK + id.y) * HD8;
+    let kb = kat(i, id.y);
     var s0 = vec4<f32>(0.0);
     var s1 = vec4<f32>(0.0);
     var s2 = vec4<f32>(0.0);
     for (var e = 0u; e < HD8; e += 1u) {
-        let w = ak[kb + e];
+        let w = ak[kb + e * 32u];
         let lo = half4(w.x, w.y);
         let hi = half4(w.z, w.w);
         let q = q0 + 2u * e;
@@ -299,13 +302,32 @@ fn d2_soft(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index)
     let n = pt.pos + w.y + 1u;
     let sb = (w.y * NK + w.x) * pt.ncap;
     var m = vec4<f32>(-1.0e30);
-    for (var i = lid; i < n; i += 64u) { m = max(m, sc[sb + i]); }
+    // four keys a turn: a lane waits for them at once
+    for (var i = lid; i < n; i += 256u) {
+        let s0 = sc[sb + i];
+        let s1 = sc[sb + i + 64u];
+        let s2 = sc[sb + i + 128u];
+        let s3 = sc[sb + i + 192u];
+        m = max(m, s0);
+        if (i + 64u < n) { m = max(m, s1); }
+        if (i + 128u < n) { m = max(m, s2); }
+        if (i + 192u < n) { m = max(m, s3); }
+    }
     let mx_ = rmax4(lid, m);
     var den = vec4<f32>(0.0);
-    for (var i = lid; i < n; i += 64u) {
-        let e = exp(sc[sb + i] - mx_);
-        sc[sb + i] = e;
-        den += e;
+    for (var i = lid; i < n; i += 256u) {
+        let s0 = exp(sc[sb + i] - mx_);
+        let s1 = exp(sc[sb + i + 64u] - mx_);
+        let s2 = exp(sc[sb + i + 128u] - mx_);
+        let s3 = exp(sc[sb + i + 192u] - mx_);
+        sc[sb + i] = s0;
+        sc[sb + i + 64u] = s1;
+        sc[sb + i + 128u] = s2;
+        sc[sb + i + 192u] = s3;
+        den += s0;
+        if (i + 64u < n) { den += s1; }
+        if (i + 128u < n) { den += s2; }
+        if (i + 192u < n) { den += s3; }
     }
     let total = rsum4(lid, den);
     if (lid == 0u) { sinv[(pt.first + w.y) * NK + w.x] = 1.0 / total; }
@@ -314,7 +336,6 @@ fn d2_soft(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index)
 @group(0) @binding(41) var<storage, read> av: array<vec4<u32>>;
 @group(0) @binding(42) var<storage, read> sr: array<vec4<f32>>;
 @group(0) @binding(43) var<storage, read_write> pz: array<vec4<f32>>;
-const PCH: u32 = 8u;
 @compute @workgroup_size(32)
 fn d2_sum(@builtin(global_invocation_id) id: vec3<u32>) {
     let d = id.x % HD8;
@@ -343,7 +364,7 @@ fn d2_sum(@builtin(global_invocation_id) id: vec3<u32>) {
         b1 += s.y * hi;
         b2 += s.z * hi;
     }
-    let at = ((((pt.first + id.y) * NK + kh) * PCH + ch) * REP) * HD4 + 2u * d;
+    let at = (((id.y * NK + kh) * PCH + ch) * REP) * HD4 + 2u * d;
     pz[at] = a0;
     pz[at + 1u] = b0;
     pz[at + HD4] = a1;
@@ -362,7 +383,7 @@ fn d2_fin(@builtin(global_invocation_id) id: vec3<u32>) {
     let hi = e / HD4;
     let kh = hi / REP;
     var acc = vec4<f32>(0.0);
-    for (var ch = 0u; ch < pt.ch; ch += 1u) { acc += pr[(((row * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4]; }
+    for (var ch = 0u; ch < pt.ch; ch += 1u) { acc += pr[(((id.y * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4]; }
     z[row * NH * HD4 + e] = acc * si[row * NK + kh][hi % REP];
 }
 // The last row of a call, for the head.
@@ -388,4 +409,14 @@ fn d2_half(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let s = select(1.0, hs[0], hs[0] > 0.0);
     hy[i] = halves(hx[2u * i] * hf[2u * e] * s, hx[2u * i + 1u] * hf[2u * e + 1u] * s);
+}
+
+// The queries on f16, for `d2_flash`.
+@group(0) @binding(51) var<storage, read_write> qf: array<vec4<u32>>;
+@compute @workgroup_size(32)
+fn d2_qhalf(@builtin(global_invocation_id) id: vec3<u32>) {
+    let e = id.x;
+    if (e >= NH * HD8) { return; }
+    let i = id.y * NH * HD8 + e;
+    qf[i] = halves(yq[2u * i], yq[2u * i + 1u]);
 }

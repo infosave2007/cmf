@@ -264,7 +264,6 @@ kernel void d2_soft(constant Pt& pt [[buffer(0)]], device float4* sc [[buffer(1)
     for (uint i = 0; i < sgn; i++) den += red[i];
     sinv[(pt.first + w.y) * NK + w.x] = 1.0f / den;
 }
-constant uint PCH = 8;
 kernel void d2_sum(constant Pt& pt [[buffer(0)]], device const half4* av [[buffer(1)]], device const float4* sr [[buffer(2)]],
                    device float4* pz [[buffer(3)]], uint3 id [[thread_position_in_grid]])
 {
@@ -285,7 +284,7 @@ kernel void d2_sum(constant Pt& pt [[buffer(0)]], device const half4* av [[buffe
         b1 += w.y * hi;
         b2 += w.z * hi;
     }
-    device float4* p = pz + (((pt.first + id.y) * NK + kh) * PCH + ch) * REP * HD4 + 2 * d;
+    device float4* p = pz + ((id.y * NK + kh) * PCH + ch) * REP * HD4 + 2 * d;
     p[0] = a0;
     p[1] = b0;
     p[HD4] = a1;
@@ -300,7 +299,7 @@ kernel void d2_fin(constant Pt& pt [[buffer(0)]], device const float4* pr [[buff
     if (e >= NH * HD4) return;
     const uint row = pt.first + id.y, hi = e / HD4, kh = hi / REP;
     float4 acc = 0.0f;
-    for (uint ch = 0; ch < pt.ch; ch++) acc += pr[(((row * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4];
+    for (uint ch = 0; ch < pt.ch; ch++) acc += pr[(((id.y * NK + kh) * PCH + ch) * REP + hi % REP) * HD4 + e % HD4];
     z[row * NH * HD4 + e] = acc * si[row * NK + kh][hi % REP];
 }
 kernel void d2_last(constant Pt& pt [[buffer(0)]], device const float4* xr [[buffer(1)]], device float4* z [[buffer(2)]],

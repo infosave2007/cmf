@@ -10,10 +10,11 @@ use std::collections::HashMap;
 
 const SRC: &str = include_str!("dory2.wgsl");
 const FEW: &str = include_str!("dory2_few.wgsl");
+const FLASH: &str = include_str!("dory2_flash.wgsl");
 /// Rows of x a dispatch of [`FEW`] takes.
 const FEW_ROWS: std::ops::RangeInclusive<usize> = 2..=8;
-const KERNELS: [&str; 19] = [
-    "d2_norm", "d2_norm0", "d2_mulg", "d2_add", "d2_enter0", "d2_enter", "d2_leave", "d2_relu2", "d2_ab", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin", "d2_last", "d2_half",
+const KERNELS: [&str; 20] = [
+    "d2_norm", "d2_norm0", "d2_mulg", "d2_add", "d2_enter0", "d2_enter", "d2_leave", "d2_relu2", "d2_ab", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin", "d2_last", "d2_half", "d2_qhalf",
 ];
 
 #[derive(Clone, Copy)]
@@ -35,6 +36,8 @@ pub(crate) struct Kernels {
     /// `d2_few8` and `d2_few4` for [`FEW_ROWS`]; none on a card without 32-lane subgroups.
     few: Vec<[Pipe; 2]>,
     half: Half,
+    /// A prompt's attention on the matrix units, and its queries on f16.
+    flash: Option<(Pipe, wgpu::Buffer)>,
 }
 
 /// x for the matrix units: the partial maxima of |x|, the scale made of them, x on f16 under it (and under the column
@@ -91,20 +94,38 @@ fn mul_coop(c: &Ctx, ks: &Kernels, k: usize, x: &wgpu::Buffer, mats: &[(&Weight,
     Some(out)
 }
 
-/// The text of [`FEW`] for `k` rows: a line behind `//@` and the letters of its loops, one time a turn.
-fn few_source(k: usize) -> String {
+/// A shader's text: a line behind `//@` and the letters of its loops, one time a turn (`turns`: a letter's word and
+/// how many).
+fn unroll(src: &str, turns: impl Fn(char) -> (&'static str, usize)) -> String {
     let line = |l: &str| {
         let Some((loops, text)) = l.trim_start().strip_prefix("//@").and_then(|t| t.split_once(' ')) else { return format!("{l}\n") };
         loops.chars().fold(format!("{text}\n"), |text, c| {
-            let (name, n) = match c {
-                'k' => ("{K}", k),
-                'r' => ("{R}", 4),
-                _ => ("{R}", 2),
-            };
-            (0..n).map(|i| text.replace(name, &i.to_string())).collect()
+            let (name, n) = turns(c);
+            (0..n).map(|i| text.replace("{J16}", &(16 * i).to_string()).replace(name, &i.to_string())).collect()
         })
     };
-    FEW.lines().map(line).collect()
+    src.lines().map(line).collect()
+}
+
+/// The text of [`FEW`] for `k` rows.
+fn few_source(k: usize) -> String {
+    unroll(FEW, |c| match c {
+        'k' => ("{K}", k),
+        'r' => ("{R}", 4),
+        _ => ("{R}", 2),
+    })
+}
+
+/// The text of [`FLASH`] for `nh` query heads and `nk` key heads.
+fn flash_source(nh: usize, nk: usize, scale: f32) -> String {
+    let head = format!("enable f16;\nenable wgpu_cooperative_matrix;\ndiagnostic(off, derivative_uniformity);\nconst NH: u32 = {nh}u;\nconst NK: u32 = {nk}u;\nconst SCALE: f32 = {scale:e};\n");
+    let place = SRC.find("struct Pt").and_then(|at| SRC[at..].split_inclusive("};\n").next()).unwrap_or("");
+    head + place
+        + &unroll(FLASH, |c| match c {
+            'j' => ("{J}", 8),
+            'e' => ("{E}", 8),
+            _ => ("{T}", 3),
+        })
 }
 
 fn sg32(c: &Ctx) -> bool {
@@ -167,7 +188,9 @@ impl Board for Wgpu {
             panel: self.buf(if coop(c) { self.chunk(m) * widest * 2 } else { 4 }),
         };
         self.write(&half.ones, bytemuck::cast_slice(&vec![1f32; widest]));
-        let out = Kernels { half, stages: KERNELS.iter().map(|&k| (k, pipe(&main, k))).collect(), few };
+        let flash = (coop(c) && m.cfg.hd == 128 && c.device.limits().max_compute_workgroup_storage_size >= 20480)
+            .then(|| (pipe(&module(flash_source(m.cfg.nh, m.cfg.nk, m.cfg.attn_scale)), "d2_flash"), self.buf(self.chunk(m) * m.cfg.nh * 128 * 2)));
+        let out = Kernels { half, flash, stages: KERNELS.iter().map(|&k| (k, pipe(&main, k))).collect(), few };
         match pollster::block_on(scope.pop()) {
             Some(e) => Err(format!("kernels rejected: {e}")),
             None => Ok(out),
@@ -254,6 +277,15 @@ impl Board for Wgpu {
         Some(out)
     }
 
+    fn attend(self, ks: &Kernels, m: &Dory2, k: usize, [u, q, kk, vv, z]: [&wgpu::Buffer; 5]) -> Option<Vec<(Self::Disp, u32, u32)>> {
+        let (p, half) = ks.flash.as_ref()?;
+        let row = (m.cfg.nh * m.cfg.hd / 8) as u32;
+        Some(vec![
+            (self.disp(ks, "d2_qhalf", &[(25, q), (51, half)]), row.div_ceil(32), k as u32),
+            ((p.p.clone(), bind_pairs(self.0, &p.l, &[(0, u), (1, half), (2, kk), (3, vv), (4, z)])), (k as u32).div_ceil(32), m.cfg.nk as u32),
+        ])
+    }
+
     fn copy(self, list: &[(&wgpu::Buffer, u64, &wgpu::Buffer, u64, u64)]) {
         let mut e = self.0.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dory2-copy") });
         for (a, at, b, to, n) in list {
@@ -319,7 +351,7 @@ mod tests {
     /// [`FEW`] for every row count and the prompt's products parse and validate without a device.
     #[test]
     fn dory2_products_text_validates() {
-        for (k, src) in FEW_ROWS.map(|k| (k, few_source(k))).chain([false, true].map(|q8| (128, zimage::mm_src(tiles(q8))))) {
+        for (k, src) in FEW_ROWS.map(|k| (k, few_source(k))).chain([false, true].map(|q8| (128, zimage::mm_src(tiles(q8))))).chain([(32, flash_source(24, 8, 0.1))]) {
             let module = wgpu::naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{k}: {}", e.emit_to_string(&src)));
             wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
                 .validate(&module)
