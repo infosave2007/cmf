@@ -1,6 +1,7 @@
 // GLM-5.4 (`glm_loop`) on CUDA (`gpu_cuda/hyb/glm_loop.rs`): the stages of a layer's visit between the hybrid arm's
-// tensor-core products. The semantics are `glm_loop.rs`'s host stack. `cr[0]` is the bank row of a call's first row;
-// everything a later token reads is stored by position, so a sequence goes back by its position alone.
+// tensor-core products. The semantics are `glm_loop.rs`'s host stack. `cr` has two numbers a row: where its
+// conversation's caches begin, and its position in the conversation; the rows of a call may belong to several. Everything a
+// later token reads is stored by position, so a conversation goes back by its position alone.
 //
 // Compiled by NVRTC with H (hidden), NH (heads), NP and RD (a head's plain and rotated channels), VD (a value's), LR (the
 // keys' rank), QL (the queries'), NI x ID (the index heads). Names start with hy_: dependent launches (PDL) know them.
@@ -16,6 +17,9 @@ typedef unsigned char u8;
 // keys an attention tile has
 #define KT 128
 #define NEG -3.0e38f
+// a row's conversation in the caches, and its position there
+#define BASE(r) cr[2 * (r)]
+#define POS(r) cr[2 * (r) + 1]
 // threads a block of a row's stage has, and the channels each of them holds
 #define RT 1024
 #define PER ((H + RT - 1) / RT)
@@ -246,7 +250,7 @@ __device__ __forceinline__ float turned(int i, float x, float y, const float* __
 
 // Block (0, i): the queries' latent, normed, as planes or f16. Block (1, i): the row's keys and values: the latent, normed,
 // and the rotated key, into the bank. Block (2, i): the index key: layer norm, its first RD channels rotated.
-// Grid (2 or 3, n), any threads; bank rows from cr[0] + r0, angles from cs row r0.
+// Grid (2 or 3, n), any threads; angles from cs row r0; a row with no position is not kept.
 extern "C" __global__ void hy_gl_lat(const float* __restrict__ ya, const float* __restrict__ qn, u16* __restrict__ q0, u16* __restrict__ q1,
                                      u16* __restrict__ q16, const float* __restrict__ yk, const float* __restrict__ kn, u16* __restrict__ bank,
                                      const float* __restrict__ yi, const float* __restrict__ iw, const float* __restrict__ ib, u16* __restrict__ keys,
@@ -256,7 +260,8 @@ extern "C" __global__ void hy_gl_lat(const float* __restrict__ ya, const float* 
     __shared__ float sh[32];
     const int i0 = blockIdx.y, r = r0 + i0, tid = threadIdx.x, T = blockDim.x;
     const float* c = cs + (size_t)r * RD;
-    const size_t at = (size_t)(cr[0] + r);
+    if (POS(r) < 0) return;
+    const size_t at = (size_t)BASE(r) + POS(r);
     float ss = 0.0f;
     if (blockIdx.x == 0) {
         if (!ya) return;
@@ -302,7 +307,7 @@ extern "C" __global__ void hy_gl_iscore(const float* __restrict__ yq, const floa
     __shared__ float q[NI * ID];
     __shared__ float k[IT * ID];
     const int i = blockIdx.y, r = r0 + i, t0 = blockIdx.x * IT, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
-    const int V = min(cr[0] + r + 1, cap);
+    const int V = min(POS(r) + 1, cap);
     if (t0 >= V) return;
     const int nk = min(IT, V - t0);
     const float* yr = yq + (size_t)(r - q0) * NI * ID;
@@ -311,7 +316,7 @@ extern "C" __global__ void hy_gl_iscore(const float* __restrict__ yq, const floa
         const int j = e % ID;
         q[e] = j < RD ? turned(j, yr[e], yr[e ^ 1], c) : yr[e];
     }
-    for (int e = tid; e < nk * ID; e += blockDim.x) k[e] = h2f(keys[(size_t)t0 * ID + e]);
+    for (int e = tid; e < nk * ID; e += blockDim.x) k[e] = h2f(keys[(size_t)(BASE(r) + t0) * ID + e]);
     const float w = lane < NI ? yw[(size_t)(r - q0) * NI + lane] * (rsqrtf((float)ID) * rsqrtf((float)NI)) : 0.0f;
     __syncthreads();
     for (int t = warp; t < nk; t += nw) {
@@ -346,7 +351,7 @@ extern "C" __global__ void hy_gl_isel(const u32* __restrict__ keys, int cap, int
     PDL_PRO();
     __shared__ SelSh S;
     const int r = r0 + blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int n = min(cr[0] + r + 1, cap);
+    const int n = min(POS(r) + 1, cap);
     if (n <= K) return;
     const u32* key = keys + (size_t)blockIdx.x * cap;
     int* out = topk + (size_t)r * K;
@@ -520,7 +525,7 @@ extern "C" __global__ void hy_gl_iband(const float* __restrict__ prod, const flo
 {
     PDL_PRO();
     const int i = blockIdx.y, r = r0 + i, lane = threadIdx.x & 31, p0 = blockIdx.x * 256 + (threadIdx.x >> 5) * 32;
-    const int V = min(min(cr[0] + r + 1, cap) - t0, nt);
+    const int V = min(min(POS(r) + 1, cap) - t0, nt);
     if (p0 >= V) return;
     const float w = lane < NI ? yw[(size_t)(r - q0) * NI + lane] * (rsqrtf((float)ID) * rsqrtf((float)NI)) : 0.0f;
     const float* x = prod + ((size_t)p0 * nr + i) * NI + lane;
@@ -627,7 +632,7 @@ __device__ __forceinline__ void attn(const float* __restrict__ ql, const u16* __
     __shared__ float mt[HG], dt[HG];
     const int g = blockIdx.x * HG, i = blockIdx.y, r = r0 + i, tile = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
-    const int pos = cr[0] + r, n = pos + 1;
+    const int n = POS(r) + 1;
     int live = 0;
     if (tid < KT) {
         int a = -1;
@@ -652,7 +657,7 @@ __device__ __forceinline__ void attn(const float* __restrict__ ql, const u16* __
         }
         return;
     }
-    const u16* base = tile < wt ? bank : own;
+    const u16* base = (tile < wt ? bank : own) + (size_t)BASE(r) * D;
     const int dpl = D / 32;
     float q[HG][D / 32];
 #pragma unroll
@@ -730,7 +735,7 @@ extern "C" __global__ void hy_gl_attn(const float* __restrict__ ql, const u16* _
     __shared__ float mt[4], dt[4];
     const int g = blockIdx.x * 4, i = blockIdx.y, r = r0 + i, tile = blockIdx.z;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int pos = cr[0] + r, n = pos + 1;
+    const int n = POS(r) + 1;
     int live = 0;
     if (tid < KT) {
         int a = -1;
@@ -754,7 +759,7 @@ extern "C" __global__ void hy_gl_attn(const float* __restrict__ ql, const u16* _
         }
         return;
     }
-    const u16* base = tile < wt ? bank : own;
+    const u16* base = (tile < wt ? bank : own) + (size_t)BASE(r) * D;
     const int dpl = D / 32;
     float q[4][D / 32];
 #pragma unroll

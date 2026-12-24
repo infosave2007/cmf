@@ -167,6 +167,8 @@ pub struct ServerInfo {
     pub model_id: String,
     /// Positions the server keeps (prompt and answer together).
     pub context_window: usize,
+    /// The card's caches end with the context: a longer request is refused before anything is read.
+    pub hard_window: bool,
     /// Positions the model was made for; more than `context_window` when
     /// `CMF_MAX_SEQ` (or its default) caps it.
     pub model_context: usize,
@@ -187,6 +189,7 @@ impl ServerInfo {
         Self {
             model_id: model_id_of(path),
             context_window: context,
+            hard_window: ["glm_loop", "mistral_large5"].contains(&model.arch().arch_name.as_str()),
             model_context: model.arch().max_position_embeddings,
             default_max_tokens: openai::default_budget(model, context),
         }
@@ -348,7 +351,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "context_window": st.info.context_window,
         "device": device(&st, &status),
         "uptime_seconds": status.performance.uptime_seconds,
-        "slots": {"total": st.slots.n_slots(), "busy": st.slots.busy()},
+        "slots": {"total": st.slots.n_slots(), "busy": st.slots.busy(), "waiting": (totals.running as usize).saturating_sub(st.slots.busy())},
         "requests": {"running": totals.running, "total": totals.totals.requests, "failed": totals.totals.failed},
         "capabilities": capabilities(&st)
     }))

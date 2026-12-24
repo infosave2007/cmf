@@ -2069,7 +2069,7 @@ async fn create_response(
                     let _ = emitter.close_message().await;
                     let _ = emitter.emit("response.completed", json!({"response": final_json})).await;
                 });
-                return Sse::new(ResponseSseStream { rx, done: false }).into_response();
+                return Sse::new(ResponseSseStream { rx, done: false }).keep_alive(crate::streaming::alive()).into_response();
             }
             return Json(final_json).into_response();
         }
@@ -2435,7 +2435,7 @@ async fn create_response(
             }
         });
 
-        Sse::new(ResponseSseStream { rx: rx_ev, done: false }).into_response()
+        Sse::new(ResponseSseStream { rx: rx_ev, done: false }).keep_alive(crate::streaming::alive()).into_response()
     } else {
         match run_and_finalize_response(
             state,

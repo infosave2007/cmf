@@ -2058,7 +2058,11 @@ impl Pipeline {
                 32_768
             });
         // NemoChonk's caches on the card have their own length: the window is that long.
-        let cap = if arch.arch_name == "mistral_large5" { crate::nemochonk::context() } else { cap };
+        let cap = match arch.arch_name.as_str() {
+            "mistral_large5" => crate::nemochonk::context(),
+            crate::glm_loop::ARCH_NAME => crate::glm_loop::context(),
+            _ => cap,
+        };
         let max_seq_len = arch.max_position_embeddings.min(cap);
 
         // Looped Transformer: total virtual layers = physical × num_loops.
@@ -2410,6 +2414,8 @@ impl Pipeline {
         }
         if arch.arch_name == crate::glm_loop::ARCH_NAME {
             let (globals, layers, cfg, state) = crate::glm_loop::load(model, &arch)?;
+            let window = crate::gpu::glm_loop_window(&globals, &layers, &cfg);
+            pipeline.kv_cache.max_seq_len = pipeline.kv_cache.max_seq_len.min(window);
             pipeline.glm_loop = Some(Box::new((globals, layers, cfg, state)));
         }
         if arch.arch_name == crate::inkling::ARCH_NAME {

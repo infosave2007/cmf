@@ -450,17 +450,23 @@ fn arg_all(@builtin(local_invocation_index) lid: u32) {
     }
 }
 
+var<workgroup> npos_w: u32;
 fn dsa_order_key(u: u32) -> u32 {
     return select(u | 0x80000000u, ~u, (u & 0x80000000u) != 0u);
 }
 
 // Top-k selection per token via order-keyed u32 bisection (ties go to lower `p`).
-// P.a[0] = (scores_u, sel_pos_u, sel_cnt_u, pos0), P.a[1] = (n, cap, 0, 0). Grid (n, 1), block 256.
+// P.a[0] = (scores_u, sel_pos_u, sel_cnt_u, pos0), P.a[1] = (n, cap, rows, told). Grid (n, 1), block 256.
+// With `told` a row's own position is the second of its two words from `rows` on in `U`, else it is pos0 + the row.
 @compute @workgroup_size(256)
 fn dsa_isel(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let t = wid.x;
     if (t >= P.a[1].x) { return; }
-    let npos = P.a[0].w + t + 1u;
+    var npos = P.a[0].w + t + 1u;
+    if (P.a[1].w != 0u) {
+        if (lid == 0u) { npos_w = U[P.a[1].z + 2u * t + 1u] + 1u; }
+        npos = workgroupUniformLoad(&npos_w);
+    }
     if (npos <= ITOPK) {
         if (lid == 0u) { U[P.a[0].z + t] = 0u; }
         return;

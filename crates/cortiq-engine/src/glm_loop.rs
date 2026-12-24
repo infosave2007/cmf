@@ -206,6 +206,12 @@ pub struct State {
     pub spec: SpecState,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        crate::glm_loop_talks::over(self.sequence_id);
+    }
+}
+
 /// What the drafts of this conversation have been worth.
 #[derive(Default, Clone, Copy)]
 pub struct SpecState {
@@ -228,6 +234,12 @@ impl State {
     }
 
     pub fn clear(&mut self) {
+        // a question or two are read again sooner than looked for
+        if self.tokens.len() >= 64 && !self.on_host && crate::gpu::glm_loop_holds(self.sequence_id) {
+            crate::glm_loop_talks::park(self.sequence_id, std::mem::take(&mut self.tokens));
+        } else {
+            crate::glm_loop_talks::over(self.sequence_id);
+        }
         self.sequence_id = SEQUENCES.fetch_add(1, Ordering::Relaxed);
         self.host_clear();
         self.tokens.clear();
@@ -288,6 +300,17 @@ pub fn turns(cfg: &Cfg, at: [i32; 3], dst: &mut [f32]) {
         let t = at[a as usize] as f32 * f;
         dst[2 * i] = t.cos();
         dst[2 * i + 1] = t.sin();
+    }
+}
+
+/// The embeddings and angles of `ids` from position `pos0` on, for a card.
+pub(crate) fn enter(g: &Globals, cfg: &Cfg, ids: &[u32], pos0: usize, pics: Option<&Media>, rows: &mut [f32], cs: &mut [f32]) {
+    for (r, ((&t, row), cs)) in ids.iter().zip(rows.chunks_exact_mut(cfg.dim)).zip(cs.chunks_exact_mut(cfg.rope)).enumerate() {
+        match pics.and_then(|p| p.row(pos0 + r, cfg.dim)) {
+            Some(e) => row.copy_from_slice(e),
+            None => g.embed.row_f32(t as usize, row),
+        }
+        turns(cfg, place_of(pics, pos0 + r), cs);
     }
 }
 
@@ -896,7 +919,7 @@ pub fn context() -> usize {
 }
 
 /// Run `ids` at `start` on the card, the logits of the last `want` rows; `false` leaves them to the host. The card keeps the
-/// caches of one conversation: when another one has taken them, this one's tokens are read again first.
+/// caches of some conversations: when others have taken this one's place, its tokens are read again first.
 #[allow(clippy::too_many_arguments)]
 fn card_run(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], start: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&Media>) -> bool {
     if start == 0 && st.on_host {
@@ -907,23 +930,36 @@ fn card_run(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32
     }
     let id = st.sequence_id;
     st.tokens.truncate(start);
-    if start > 0 && !crate::gpu::glm_loop_holds(id) {
-        tracing::debug!("{ARCH_NAME}: the card has lost this conversation, its {start} tokens are read again");
-        if !crate::gpu::glm_loop_forward(g, layers, cfg, id, &st.tokens, 0, 0, logits, pics) {
+    for _ in 0..8 {
+        if start > 0 && !crate::gpu::glm_loop_holds(id) {
+            tracing::debug!("{ARCH_NAME}: the card has lost this conversation, its {start} tokens are read again");
+            if !crate::gpu::glm_loop_forward(g, layers, cfg, id, &st.tokens, 0, 0, logits, pics) {
+                return false;
+            }
+        }
+        if crate::gpu::glm_loop_forward(g, layers, cfg, id, ids, start, want, logits, pics) {
+            st.tokens.extend_from_slice(ids);
+            st.pos = start + ids.len();
+            return true;
+        }
+        // another one may have taken its place since
+        if start == 0 || crate::gpu::glm_loop_holds(id) {
             return false;
         }
     }
-    if !crate::gpu::glm_loop_forward(g, layers, cfg, id, ids, start, want, logits, pics) {
-        return false;
-    }
-    st.tokens.extend_from_slice(ids);
-    st.pos = start + ids.len();
-    true
+    false
 }
 
-/// How much of `ids` this conversation has read already: the common beginning, at most all but the last token.
-pub fn cached_prefix(st: &State, ids: &[u32]) -> usize {
-    st.tokens.iter().zip(&ids[..ids.len().saturating_sub(1)]).take_while(|(a, b)| a == b).count()
+/// How much of `ids` has been read already: the common beginning, at most all but the last token, with this conversation,
+/// or with one that is parked and then takes its place.
+pub fn cached_prefix(st: &mut State, ids: &[u32]) -> usize {
+    let ids = &ids[..ids.len().saturating_sub(1)];
+    let own = st.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
+    let Some((seq, tokens)) = crate::glm_loop_talks::unpark(ids, own) else { return own };
+    st.clear();
+    (st.sequence_id, st.tokens) = (seq, tokens);
+    st.pos = st.tokens.len();
+    st.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count()
 }
 
 /// Fill the host's caches up to `start`: they are empty when the card has run this conversation so far.
@@ -1008,6 +1044,12 @@ pub fn spec_round(
     }
     let fixed = *FIXED.get_or_init(|| std::env::var("CMF_GLM_DRAFTS").ok()?.trim().parse().ok().map(|k: usize| k.clamp(1, MOST)));
     let (token, start) = (all_ids[next_pos], std::time::Instant::now());
+    // the rows of a pass are shared by those who are being answered
+    let others = crate::glm_loop_talks::STEPS.talking(st.sequence_id) - 1;
+    let budget = budget.min((MOST + 1) / (others + 1) - 1);
+    if budget == 0 {
+        return None;
+    }
     let by_layer = g.mtp.is_some();
     let mut drafts = Vec::new();
     if by_layer || st.spec.rest == 0 {
@@ -1066,7 +1108,7 @@ pub fn spec_round(
         st.spec.wide = a == k && k >= 3;
         st.spec.gain = 0.8 * st.spec.gain + 0.2 * a as f32;
         st.spec.rest = if a == 0 && st.spec.gain < 0.35 { 8 } else { 0 };
-    } else {
+    } else if others == 0 {
         DRAFT_COST.lock().unwrap().add(k + 1, check.elapsed().as_secs_f32() * 1e3, made, draft_ms, a + 1);
     }
     tracing::debug!("{ARCH_NAME}: {k} drafts ({}) in {draft_ms:.1} ms, {a} held, check {:.1} ms", if looked_up { "text" } else { "layer" }, check.elapsed().as_secs_f32() * 1e3);

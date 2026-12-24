@@ -128,8 +128,8 @@ fn a_prompt_and_its_answer_read_as_one_text() {
     // the next turn parts with the last one at token 12 and is read on from there
     let mut turn = ids[..25].to_vec();
     turn[12] += 1;
-    assert_eq!(glm_loop::cached_prefix(&t.st, &turn), 12);
-    assert_eq!(glm_loop::cached_prefix(&t.st, &ids[..20]), 19);
+    assert_eq!(glm_loop::cached_prefix(&mut t.st, &turn), 12);
+    assert_eq!(glm_loop::cached_prefix(&mut t.st, &ids[..20]), 19);
     glm_loop::forward_prompt(&t.g, &t.layers, &t.cfg, &mut t.st, &ids[12..20], 12, None, &mut lg, None);
     assert!(off(&lg, row(19)) < 1e-3);
 }

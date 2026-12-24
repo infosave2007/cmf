@@ -323,15 +323,30 @@ struct ApiError {
 struct ApiErrorBody {
     message: String,
     r#type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
 }
 
 pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    coded_error(status, message, None)
+}
+
+/// 400 for a prompt that fills the context, where the context is what the card has room for. Nothing is allocated for it.
+pub(crate) fn too_long(info: &crate::ServerInfo, tokens: usize) -> Option<Response> {
+    (info.hard_window && tokens >= info.context_window).then(|| {
+        let message = format!("This model's maximum context length is {} tokens. However, your messages resulted in {tokens} tokens.", info.context_window);
+        coded_error(StatusCode::BAD_REQUEST, message, Some("context_length_exceeded"))
+    })
+}
+
+fn coded_error(status: StatusCode, message: impl Into<String>, code: Option<&'static str>) -> Response {
     (
         status,
         Json(ApiError {
             error: ApiErrorBody {
                 message: message.into(),
                 r#type: "invalid_request_error".to_string(),
+                code,
             },
         }),
     )
@@ -712,6 +727,7 @@ pub(crate) async fn run_generation(
         return Err(resp);
     }
     let started = std::time::Instant::now();
+    let think_close = think_limit(&state, &prompt_ids, max_tokens);
     // The first new token closes the prompt's time, as llama-server counts it.
     let first = std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
     let mut inner = on_token;
@@ -780,6 +796,7 @@ pub(crate) async fn run_generation(
         // A pooled pipeline must not inherit sampling state or RNG position
         // from the request that previously occupied this slot.
         p.set_sampler_config(sampler_config);
+        p.set_think_close(think_close);
         if let Some(tools) = &tools {
             p.set_call_guard(tools);
         }
@@ -2271,6 +2288,9 @@ pub(crate) async fn prepare_chat(
         };
         (prompt_ids, None)
     };
+    if let Some(resp) = too_long(&state.info, prompt_ids.len()) {
+        bail_prep!(resp);
+    }
 
     // Runtime integration consumes this payload for V4.1 image-aware prefill.
     let vl_inputs = prompt_ingress.map(|ingress| dsv41_vision::PreparedVlInputs {
@@ -3102,6 +3122,16 @@ fn prompt_ends_in_think(tok: &cortiq_engine::tokenizer::Tokenizer, ids: &[u32]) 
     THINK_PAIRS.iter().any(|&(open, _)| trimmed.ends_with(open))
 }
 
+/// Where GLM-5.4's reasoning is closed if it is still open: a quarter of the answer's budget (at most 4,096 tokens) is left for
+/// the answer itself, which would otherwise be empty.
+fn think_limit(state: &AppState, ids: &[u32], max_tokens: usize) -> Option<(u32, usize)> {
+    if state.runtime.model().arch().arch_name != "glm_loop" || !prompt_ends_in_think(&state.tokenizer, ids) {
+        return None;
+    }
+    let close = state.tokenizer.encode("</think>");
+    (close.len() == 1).then(|| (close[0], max_tokens - (max_tokens / 4).min(4096)))
+}
+
 /// Whether the first text of a reply can still turn out to be an opening
 /// `<think>` or `[THINK]` tag: nothing but whitespace yet, a prefix of a tag, or a tag.
 fn may_open_think(buf: &str) -> bool {
@@ -3546,6 +3576,9 @@ async fn completions(
     // Gemma prompt is one token short of what the model was trained on
     // (the humanizer's raw-prompt rewrite drifted from the chat one).
     let prompt_ids = state.tokenizer.with_bos(state.tokenizer.encode(&prompt));
+    if let Some(resp) = too_long(&state.info, prompt_ids.len()) {
+        return resp;
+    }
     let max_new = effective_max_tokens(&state, req.max_completion_tokens.or(req.max_tokens)) as usize;
 
     let (mut result, mut elapsed_ms, decision, mut timings) = match run_generation(
@@ -3677,6 +3710,14 @@ pub(crate) fn effective_max_tokens(state: &AppState, requested: Option<u32>) -> 
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn a_prompt_that_fills_the_card_is_refused() {
+        let info = |hard_window| crate::ServerInfo { context_window: 100, hard_window, ..Default::default() };
+        assert!(too_long(&info(true), 99).is_none());
+        assert!(too_long(&info(false), 200).is_none());
+        assert_eq!(too_long(&info(true), 100).unwrap().status(), StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn first_text_is_held_only_while_it_can_open_a_think_block() {

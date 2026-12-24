@@ -19,10 +19,21 @@ const H4: u32 = H / 4u;
 
 var<workgroup> kq: array<vec4<f32>, D>;
 var<workgroup> sk: array<vec4<f32>, KT>;
+var<workgroup> wend: u32;
 var<workgroup> iq: array<vec4<f32>, NI * ID4>;
 var<workgroup> ik: array<vec4<u32>, IT * ID8>;
 var<workgroup> qp: array<vec4<f32>, 512>;
 var<workgroup> mix: array<vec4<f32>, LR / 4u>;
+
+// `rows` is where in `U` a call's rows are told, two words each: where its conversation's caches begin in `S`, and its
+// position there (FULL: the row is not kept). The rows of a call may belong to several conversations.
+fn base_of(rows: u32, r: u32) -> u32 { return U[rows + 2u * r]; }
+fn pos_of(rows: u32, r: u32) -> u32 { return U[rows + 2u * r + 1u]; }
+// the position behind the row's, the same for the whole workgroup
+fn end_of(rows: u32, r: u32, lid: u32) -> u32 {
+    if (lid == 0u) { wend = pos_of(rows, r) + 1u; }
+    return workgroupUniformLoad(&wend);
+}
 
 // Two rotary pairs turned by t = (cos, sin, cos, sin).
 fn turn4(v: vec4<f32>, t: vec4<f32>) -> vec4<f32> {
@@ -120,15 +131,23 @@ fn gl_silu(@builtin(global_invocation_id) g: vec3<u32>) {
     if (g.x < P.a[0].w) { aset4(P.a[0].z + g.x, siluf4(af4(P.a[0].x + g.x)) * af4(P.a[0].y + g.x)); }
 }
 
+// S[to..] = S[from..], n words: a conversation's caches, elsewhere. P.a[0] = (to, from, n).
+@compute @workgroup_size(256)
+fn gl_move(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x < P.a[0].z) { S[P.a[0].x + g.x] = S[P.a[0].y + g.x]; }
+}
+
 // The keys and values of a row: the latent, normed, and the rotated key, into the bank.
-// P.a[0] = (y4, norm's seg, w16, bank), P.a[1] = (pos0, eps, cs4).
+// P.a[0] = (y4, norm's seg, w16, bank), P.a[1] = (rows, eps, cs4).
 @compute @workgroup_size(256)
 fn gl_bank(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let y = P.a[0].x + wid.x * (D / 4u);
-    let o = P.a[0].w + (P.a[1].x + wid.x) * D8;
+    let pos = pos_of(P.a[1].x, wid.x);
+    let o = P.a[0].w + (base_of(P.a[1].x, wid.x) + pos) * D8;
     var ss = 0.0;
     for (var i = lid; i < LR / 4u; i += 256u) { ss += dot(af4(y + i), af4(y + i)); }
     let inv = inverseSqrt(bsum(lid, ss) / f32(LR) + fp(P.a[1].y));
+    if (pos == FULL) { return; }
     for (var i = lid; i < LR / 8u; i += 256u) {
         S[o + i] = pack8(af4(y + 2u * i) * inv * wf(P.a[0].y, P.a[0].z + 2u * i), af4(y + 2u * i + 1u) * inv * wf(P.a[0].y, P.a[0].z + 2u * i + 1u));
     }
@@ -140,7 +159,7 @@ fn gl_bank(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
 }
 
 // The index key of a row: layer norm, its first RD channels rotated.
-// P.a[0] = (y4, weight's seg, w16, bias' seg), P.a[1] = (bias' w16, keys, pos0, cs4).
+// P.a[0] = (y4, weight's seg, w16, bias' seg), P.a[1] = (bias' w16, keys, rows, cs4).
 @compute @workgroup_size(256)
 fn gl_key(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let y = P.a[0].x + wid.x * ID4;
@@ -150,7 +169,8 @@ fn gl_key(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     a = 0.0;
     if (lid < ID4) { a = dot(af4(y + lid) - m, af4(y + lid) - m); }
     let inv = inverseSqrt(bsum(lid, a) / f32(ID) + 1e-6);
-    if (lid < ID8) {
+    let pos = pos_of(P.a[1].z, wid.x);
+    if (lid < ID8 && pos != FULL) {
         var v0 = (af4(y + 2u * lid) - m) * inv * wf(P.a[0].y, P.a[0].z + 2u * lid) + wf(P.a[0].w, P.a[1].x + 2u * lid);
         var v1 = (af4(y + 2u * lid + 1u) - m) * inv * wf(P.a[0].y, P.a[0].z + 2u * lid + 1u) + wf(P.a[0].w, P.a[1].x + 2u * lid + 1u);
         if (lid < RD / 8u) {
@@ -158,18 +178,19 @@ fn gl_key(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
             v0 = turn4(v0, af4(c));
             v1 = turn4(v1, af4(c + 1u));
         }
-        S[P.a[1].y + (P.a[1].z + wid.x) * ID8 + lid] = pack8(v0, v1);
+        S[P.a[1].y + (base_of(P.a[1].z, wid.x) + pos) * ID8 + lid] = pack8(v0, v1);
     }
 }
 
 // The index scores of a tile of 32 positions: the sum over the heads of w_h relu(q_h . k). Grid (positions / 32, n).
-// P.a[0] = (q4, w_f, keys, scores_u), P.a[1] = (pos0, cap, cs4).
+// P.a[0] = (q4, w_f, keys, scores_u), P.a[1] = (rows, cap, cs4).
 @compute @workgroup_size(256)
 fn gl_iscore(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let r = wid.y;
     let t0 = wid.x * IT;
-    let end = P.a[1].x + r + 1u;
+    let end = end_of(P.a[1].x, r, lid);
     if (t0 >= end) { return; }
+    let k0 = P.a[0].z + (base_of(P.a[1].x, r) + t0) * ID8;
     for (var i = lid; i < NI * ID4; i += 256u) {
         let e = i % ID4;
         var v = af4(P.a[0].x + r * NI * ID4 + i);
@@ -177,7 +198,7 @@ fn gl_iscore(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_in
         iq[i] = v;
     }
     for (var i = lid; i < IT * ID8; i += 256u) {
-        if (t0 + i / ID8 < end) { ik[i] = S[P.a[0].z + t0 * ID8 + i]; }
+        if (t0 + i / ID8 < end) { ik[i] = S[k0 + i]; }
     }
     let lane = lid & 31u;
     var w = 0.0;
@@ -234,7 +255,7 @@ fn gl_qlat(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
 // A tile of 128 keys against 4 heads: `bank` at the picked positions (all of them while there are few), then, past `wt`
 // tiles, `own` over the last `win`. part[r][heads][tile] = the tile's largest scores, their sums of exp(s - max) and the
 // weighted latents, 4 heads a vec4. Grid (NH / 4, n, tiles).
-// P.a[0] = (ql4, bank, own, part4), P.a[1] = (picks_u, counts_u, pos0, tiles), P.a[2] = (wt, win, scale).
+// P.a[0] = (ql4, bank, own, part4), P.a[1] = (picks_u, counts_u, rows, tiles), P.a[2] = (wt, win, scale).
 fn heads4(x: vec4<u32>, q0: vec4<f32>, q1: vec4<f32>, q2: vec4<f32>, q3: vec4<f32>, q4: vec4<f32>, q5: vec4<f32>, q6: vec4<f32>, q7: vec4<f32>) -> vec4<f32> {
     let l = lo8(x);
     let h = hi8(x);
@@ -247,11 +268,11 @@ fn at_bank(base: u32, a: u32, e: u32) -> vec4<u32> {
 @compute @workgroup_size(256)
 fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32, @builtin(subgroup_invocation_id) sid: u32) {//sid
     let r = wid.y;
-    let end = P.a[1].z + r + 1u;
+    let end = pos_of(P.a[1].z, r) + 1u;
     let wt = P.a[2].x;
     let win = P.a[2].y;
     let own = wid.z >= wt;
-    let base = select(P.a[0].y, P.a[0].z, own);
+    let base = select(P.a[0].y, P.a[0].z, own) + base_of(P.a[1].z, r) * D8;
     let pr = P.a[0].w + ((r * (NH / 4u) + wid.x) * P.a[1].w + wid.z) * (LR + 2u);
     let q = (P.a[0].x + (r * NH + wid.x * 4u) * (D / 4u)) * 4u;
     let lane = lid & 31u;

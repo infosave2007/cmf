@@ -9324,10 +9324,6 @@ fn clamp_serve_slots(
             Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"),
         );
     }
-    if arch == "glm_loop" {
-        // The same; and four slots left the host's experts 11 threads of 48.
-        return (1, Some("note: glm_loop serves with 1 slot (the card keeps one conversation's caches)"));
-    }
     if !replica_mode && arch == "qwen4_moe" {
         // Qwen4 CUDA backend places one shared GPU pipeline stack per model;
         // a second host slot fails GPU admission and silently runs on CPU.
@@ -9500,7 +9496,14 @@ async fn cmd_serve(
     slots = clamped_slots;
     // One device per slot: a model that takes one slot takes one of the cards asked for.
     devices.truncate(slots);
-    if slots > 1 && std::env::var("CMF_THREADS").is_err() {
+    if slots > 1 && model.arch().arch_name == cortiq_engine::glm_loop::ARCH_NAME {
+        // The card answers the conversations of all slots in common passes, and the processor's share of a pass is one
+        // job for all the cores: nothing is split.
+        if std::env::var("CMF_GLM_TALKS").is_err() {
+            // SAFETY: single-threaded startup, before any pipeline/pool spawn.
+            unsafe { std::env::set_var("CMF_GLM_TALKS", slots.to_string()) };
+        }
+    } else if slots > 1 && std::env::var("CMF_THREADS").is_err() {
         // Split the cores between slots instead of oversubscribing
         // N pools × (cores−1) workers. Explicit CMF_THREADS wins. One
         // slot keeps the engine's default (cores − 1, capped): setting it
@@ -15550,10 +15553,7 @@ mod tests {
                 (1, Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"))
             );
         }
-        assert_eq!(
-            clamp_serve_slots(4, "glm_loop", true, false, None),
-            (1, Some("note: glm_loop serves with 1 slot (the card keeps one conversation's caches)"))
-        );
+        assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, None), (4, None));
         assert_eq!(
             clamp_serve_slots(4, "qwen3", false, true, None),
             (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))

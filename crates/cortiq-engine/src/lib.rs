@@ -36,6 +36,7 @@ pub mod g4e;
 pub mod gptq_capture;
 pub mod glm5_next;
 pub mod glm_loop;
+pub(crate) mod glm_loop_talks;
 pub mod glm_loop_vision;
 pub mod host_gemm;
 pub mod hy4;

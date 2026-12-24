@@ -3531,6 +3531,16 @@ pub fn glm_loop_draft(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::L
     Vec::new()
 }
 
+/// The positions a GLM-5.4 conversation may take on this card.
+pub fn glm_loop_window(g: &crate::glm_loop::Globals, layers: &[crate::glm_loop::Layer], cfg: &crate::glm_loop::Cfg) -> usize {
+    #[cfg(feature = "gpu")]
+    if enabled() && backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::glm_loop::window(g, layers, cfg);
+    }
+    let _ = (g, layers, cfg);
+    crate::glm_loop::context()
+}
+
 /// Uses of experts, those the host computed, experts brought since the start; places on the card and experts of the file.
 pub fn glm_loop_stats() -> Option<([u64; 3], usize, usize)> {
     #[cfg(feature = "cuda")]

@@ -130,6 +130,7 @@ mod tests {
         ServerInfo {
             model_id: "Qwen4-35B-A3B".into(),
             context_window: 200_000,
+            hard_window: false,
             model_context: 200_000,
             default_max_tokens: 256,
         }

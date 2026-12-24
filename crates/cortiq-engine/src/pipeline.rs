@@ -462,6 +462,8 @@ pub struct Pipeline {
     /// distributions / target scratch, reused so a round allocates
     /// nothing at the vocab size.
     spec_forced: Option<u32>,
+    /// The token that closes a reasoning block, and after how many tokens of an answer it is put when the block is still open.
+    think_close: Option<(u32, usize)>,
     spec_q: Vec<Vec<f32>>,
     spec_p: Vec<f32>,
     spec_res: Vec<f32>,
@@ -5222,6 +5224,7 @@ impl Pipeline {
             rng,
             sampler_scratch: SamplerScratch::default(),
             spec_forced: None,
+            think_close: None,
             spec_q: Vec::new(),
             spec_p: Vec::new(),
             spec_res: Vec::new(),
@@ -5849,6 +5852,12 @@ impl Pipeline {
             && self.kv_cache.layers.len() >= self.num_layers
             && self.graph_prefill_preferred()
             && (0..self.num_layers).all(plain)
+    }
+
+    /// An answer whose reasoning is still open after `.1` tokens gets its closing token `.0` there, so that the rest of its
+    /// budget is left for the answer itself. Holds until it is set again.
+    pub fn set_think_close(&mut self, close: Option<(u32, usize)>) {
+        self.think_close = close;
     }
 
     /// Public view of the prefix-reuse decision for `input_ids` (positions
@@ -7327,10 +7336,13 @@ impl Pipeline {
             }
             return self.clover_generate(input_ids, max_tokens, on_token);
         }
-        // NemoChonk on a card: the answer ends where the card's caches do. Past
-        // them the host would read the whole conversation again.
+        // NemoChonk and GLM-5.4 on a card: the answer ends where the card's caches do. Past
+        // them the host would read the whole conversation again, which takes all of its memory.
         let window = self.kv_cache.max_seq_len;
-        let max_tokens = if (self.nemochonk.is_some() || self.glm_loop.is_some()) && crate::gpu::enabled() && input_ids.len() < window {
+        let max_tokens = if (self.nemochonk.is_some() || self.glm_loop.is_some()) && crate::gpu::enabled() {
+            if input_ids.len() >= window {
+                return Err(format!("the prompt takes {} tokens, and the context is {window} long", input_ids.len()));
+            }
             max_tokens.min(window - input_ids.len())
         } else {
             max_tokens
@@ -7348,9 +7360,9 @@ impl Pipeline {
             self.dory_cached_prefix(input_ids)
         } else if self.inkling.is_some() {
             self.inkling_cached_prefix(input_ids, prompt_rows.is_none() && task_mask.is_none())
-        } else if let Some(b) = &self.glm_loop {
+        } else if let Some(b) = &mut self.glm_loop {
             // every cache is addressed by position: going back is reading on from there
-            if self.glm_media.is_none() && task_mask.is_none() && !std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0") { crate::glm_loop::cached_prefix(&b.3, input_ids) } else { 0 }
+            if self.glm_media.is_none() && task_mask.is_none() && !std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0") { crate::glm_loop::cached_prefix(&mut b.3, input_ids) } else { 0 }
         } else if let Some(b) = &mut self.nemotron_lm {
             if prompt_rows.is_none() && task_mask.is_none() {
                 crate::nemotron_lm::cached_prefix(&b.0, &mut b.1, input_ids)
@@ -9483,7 +9495,8 @@ impl Pipeline {
             if let Some(g) = self.dash.as_mut().and_then(|d| d.guard.as_mut()) {
                 g.apply(&mut logits, &all_ids[input_ids.len()..]);
             }
-            let t_next = match forced.or_else(|| forced_ids_at(generated)) {
+            let closing = || self.think_close.filter(|&(t, at)| generated >= at && !all_ids[input_ids.len()..].contains(&t)).map(|c| c.0);
+            let t_next = match forced.or_else(|| forced_ids_at(generated)).or_else(closing) {
                 Some(c) => c,
                 None => {
                     let _prof = crate::cpuprof::time(crate::cpuprof::Slot::Sampler);
@@ -9899,6 +9912,8 @@ impl Pipeline {
                 && self.dash.as_ref().is_none_or(|d| d.guard.is_none())
                 && generated + 1 < max_tokens
                 && next_pos > 0
+                // a round must not run past the place where an open reasoning block is closed
+                && self.think_close.is_none_or(|(t, at)| generated + 16 < at || all_ids[input_ids.len()..].contains(&t))
                 && std::env::var("CMF_NC_SPEC").as_deref() != Ok("0")
                 && std::env::var_os("CMF_LOGIT_DUMP").is_none()
                 && std::env::var_os("CMF_LOGIT_DUMP_ALL").is_none()

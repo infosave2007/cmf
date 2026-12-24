@@ -274,6 +274,8 @@ fn the_card_answers_as_the_host() {
         unsafe { std::env::set_var(k, v) }
     };
     set("CMF_GLM_CTX", "1024");
+    set("CMF_GLM_TALKS", "4");
+    set("CMF_GLM_POOL", "8192");
     // the host's experts by the exact kernels: the int8 ones have tests of their own
     set("CMF_SDOT", "0");
     // `CMF_GLM_TEST=q4tp` or `q2tp`: one of the two files
@@ -292,6 +294,13 @@ fn the_card_answers_as_the_host() {
             (want, glm_loop::draft_logits(&host.g, &host.layers, &host.cfg, &ids, Some(&pool), true).unwrap())
         };
         let rows = |a: usize, b: usize| &want[a * VOCAB..b * VOCAB];
+        // another text, for conversations beside each other
+        let other: Vec<u32> = ids.iter().map(|&i| (i * 7 + 3) % VOCAB as u32).collect();
+        let told = {
+            let _off = gpu::pause_gpu();
+            let mut st = State::new(&host.cfg, LAYERS);
+            glm_loop::all_logits(&host.g, &host.layers, &host.cfg, &mut st, &other, Some(&pool), None)
+        };
         let mut plain = Vec::new();
         for (slots, span) in [("100000", "2048"), ("24", "2048"), ("24", "128")] {
             set("CMF_GLM_SLOTS", slots);
@@ -321,6 +330,22 @@ fn the_card_answers_as_the_host() {
             // back to an earlier position, by three
             let got: Vec<f32> = (301..319).step_by(3).flat_map(|p| c.run(&ids[p..p + 3], p, 3)).collect();
             check(&tag("back, three at a time"), &got, rows(301, 319), true);
+            // four conversations at once: (text, its prompt, up to where, rows of a step)
+            let plan = [(&ids, &want, 60, 110, 1), (&other, &told, 300, 325, 1), (&other, &told, 0, 60, 2), (&ids, &want, 200, 245, 3)];
+            let talk = |c: Card, &(ids, want, prompt, end, by): &(&Vec<u32>, &Vec<f32>, usize, usize, usize)| {
+                if prompt > 0 {
+                    c.run(&ids[..prompt], 0, 1);
+                }
+                let got: Vec<f32> = (prompt..end).step_by(by).flat_map(|p| c.run(&ids[p..p + by], p, by)).collect();
+                (got, want[prompt * VOCAB..end * VOCAB].to_vec(), end > 64)
+            };
+            let all: Vec<_> = std::thread::scope(|s| {
+                let t: Vec<_> = plan.iter().map(|p| (fresh(), p)).map(|(c, p)| s.spawn(move || talk(c, p))).collect();
+                t.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for (i, (got, want, choice)) in all.iter().enumerate() {
+                check(&tag(&format!("conversation {i} of four")), got, want, *choice);
+            }
             // the draft layer after the stack has read up to `p`
             let c = fresh();
             c.run(&ids[..250], 0, 1);
@@ -353,6 +378,14 @@ fn the_card_answers_as_the_host() {
             if a != b {
                 println!("  {a:?}\n  {b:?}");
             }
+            // nine texts at once, with drafts: more conversations than the card has room for
+            let card = &card;
+            let texts: Vec<Vec<u32>> = std::thread::scope(|s| {
+                let t: Vec<_> = (0..9).map(|i| if i % 2 == 0 { &ids[..70] } else { &other[..70] }).map(|p| s.spawn(move || greedy(card, p, 40, true).0)).collect();
+                t.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let same = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+            println!("glm_loop [{}]: tokens as alone, of 40: {:?}", tag("nine texts at once"), texts.iter().enumerate().map(|(i, t)| same(t, if i % 2 == 0 { &a } else { &texts[1] })).collect::<Vec<_>>());
             plain.push(a);
         }
         println!("[{up:?}] texts of the three stacks alike: {} {}", plain[0] == plain[1], plain[0] == plain[2]);

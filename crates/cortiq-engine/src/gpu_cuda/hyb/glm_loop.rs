@@ -14,9 +14,9 @@
 
 use super::*;
 use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Moe};
+use crate::glm_loop_talks::{Card, Chunk, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, holds as held, pass};
 use crate::nemochonk_host::ExpertBytes;
 use crate::qtensor::QTensor;
-use std::sync::Mutex;
 
 mod places;
 use places::{Bus, Places, Shape};
@@ -142,19 +142,84 @@ struct MtpD {
     hnorm: Buf,
     norm: Buf,
     layer: LayerD,
-    /// The rows of its own stream, their positions and angles.
-    h: Buf,
     pair: [Buf; 2],
+}
+
+/// What the rows of a pass lie on, from their embeddings to the stream: one for a few rows, one for a prompt's, so that a step
+/// can run between two layers of a prompt.
+struct Desk {
+    h: Buf,
+    start: Buf,
+    /// The pass's embeddings as they came, for the draft layer, and the normed hidden row before each.
+    emb: Option<Buf>,
+    hid: Option<Buf>,
+    x: Buf,
+    ya: Buf,
+    yqa: Buf,
+    ykv: Buf,
+    yk: Buf,
+    yq: Buf,
+    yiq: Buf,
+    yw: Buf,
+    ql: Buf,
+    score: Buf,
+    part: Buf,
+    /// The index's picks of a pass: for the layers outside the region, then for each layer of the region with an index.
+    picks: Vec<Buf>,
+    /// By row: where its conversation's caches begin and its position there; the same for the draft layer; its angles.
     cr: Buf,
+    mcr: Buf,
     cs: Buf,
-    /// The first draft's picks.
-    picks: Buf,
-    /// Whom the draft layer has read as the token at a position: (position, token).
+    /// The draft layer's stream.
+    mh: Option<Buf>,
+    up: HostArena,
+}
+
+impl Desk {
+    fn new(cfg: &Cfg, rows: usize, ctx: usize, ixs: usize, spec: bool) -> Res<Self> {
+        let f4 = |n: usize| Buf::new(n * 4 + 64);
+        let (dim, nh, d) = (cfg.dim, cfg.nh, cfg.lora + cfg.rope);
+        // rows whose queries are there at once, rows of one launch
+        let (att, part) = (rows.min(ATT).max(STEP), rows.min(PART).max(STEP));
+        let tiles = cfg.topk.div_ceil(KT) + cfg.window.div_ceil(KT);
+        let some = |n: usize| if spec { f4(n).map(Some) } else { Ok(None) };
+        Ok(Self {
+            h: f4(rows * dim)?,
+            start: f4(rows * dim)?,
+            emb: some(rows * dim)?,
+            hid: some((rows + 1) * dim)?,
+            x: f4(rows * dim)?,
+            ya: f4(rows * dim)?,
+            yqa: f4(rows * cfg.q_lora)?,
+            ykv: f4(rows * d)?,
+            yk: f4(rows * cfg.ix_hd)?,
+            yq: f4(att * nh * cfg.hd())?,
+            yiq: f4(att * cfg.ix_nh * cfg.ix_hd)?,
+            yw: f4(att * cfg.ix_nh)?,
+            ql: f4(att * nh * d)?,
+            score: f4(part * ctx)?,
+            part: f4(part * nh * tiles * (cfg.lora + 2))?,
+            picks: (0..ixs).map(|_| f4(rows * cfg.topk)).collect::<Res<Vec<_>>>()?,
+            cr: f4(rows * 2)?,
+            mcr: f4(rows * 2)?,
+            cs: f4(rows * cfg.rope)?,
+            mh: some(rows.min(ATT) * dim)?,
+            up: HostArena::new(rows * ((dim + cfg.rope) * 4 + 16) + 4096)?,
+        })
+    }
+}
+
+/// What the draft layer needs of a conversation: the normed hidden rows of its last positions, (the first, how many), and
+/// whom it has read as the token at a position: (position, token).
+struct Talk {
+    hid: Option<Buf>,
+    hid_at: Option<(usize, usize)>,
     read: Option<(usize, u32)>,
 }
 
 /// What only a prompt's passes need.
 struct Big {
+    desk: Desk,
     x16: Buf,
     q16: Buf,
     o16: Buf,
@@ -204,30 +269,16 @@ struct Dev {
     vocab: usize,
     ctx: usize,
     rows: usize,
-    /// The keys and values of a visit by position; the draft layer's last.
+    /// The keys and values of a visit by position, those of all conversations; the draft layer's last.
     banks: Vec<Buf>,
-    /// The index's picks of a pass: for the layers outside the region, then for each layer of the region with an index.
-    picks: Vec<Buf>,
-    h: Buf,
-    start: Buf,
-    /// The pass's embeddings as they came, for the draft layer.
-    emb: Option<Buf>,
-    /// Hidden rows after the output norm: of the position before the pass, then of the pass; and that first position.
-    hid: Option<Buf>,
-    hid_at: Option<(usize, usize)>,
-    x: Buf,
+    /// Whose positions are where, and what else belongs to each of them.
+    seats: Seats,
+    talks: Vec<Talk>,
+    /// Whose prompt is being read.
+    reading: u64,
+    few: Desk,
     p: [Buf; 2],
-    ya: Buf,
-    yqa: Buf,
-    ykv: Buf,
-    yk: Buf,
     q: [Buf; 2],
-    yq: Buf,
-    yiq: Buf,
-    yw: Buf,
-    ql: Buf,
-    score: Buf,
-    part: Buf,
     po: [Buf; 2],
     xg: [Buf; 2],
     qq: [Buf; 2],
@@ -241,13 +292,10 @@ struct Dev {
     gu_t: Buf,
     dn_t: Buf,
     counter: Buf,
-    cr: Buf,
-    cs: Buf,
     logits: Buf,
     picked: Buf,
     big: Option<Big>,
     // memory both sides see
-    up: HostArena,
     hx: HostArena,
     extra: HostArena,
     told: HostArena,
@@ -258,11 +306,7 @@ struct Dev {
 // SAFETY: driver handles and memory of one context, used under the lock of `DEVICES`.
 unsafe impl Send for Dev {}
 
-/// (model, sequence whose caches it holds, the stack on the card)
-static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
-/// Models the card does not take.
-static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-const NOBODY: u64 = 0;
+static CARD: Card<Dev> = Card::new();
 
 /// The positions the caches hold: `CMF_GLM_CTX`, else `CMF_MAX_SEQ`, 32768 by default.
 fn context() -> usize {
@@ -487,37 +531,33 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     let h2 = |n: usize| Buf::new(n * 2 + 64);
     let (dim, nh, v, d, ql, k) = (cfg.dim, cfg.nh, cfg.v, cfg.lora + cfg.rope, cfg.q_lora, cfg.top_k);
     let (ctx, rows) = (context(), span_rows());
+    let (talks, pool) = (crate::glm_loop_talks::talks(), crate::glm_loop_talks::pool(ctx));
     // rows whose queries are there at once
     let att = rows.min(ATT).max(STEP);
-    let part = rows.min(PART).max(STEP);
     let nk = STEP * (k + 1);
     let mid = (STEP * cfg.inter).max(nk * cfg.moe_inter);
     let qq = [h2(mid)?, h2(mid)?];
-    let (yqa, ykv, yk, yq, yiq, ya) = (f4(rows * ql)?, f4(rows * d)?, f4(rows * cfg.ix_hd)?, f4(att * nh * cfg.hd())?, f4(att * cfg.ix_nh * cfg.ix_hd)?, f4(rows * dim)?);
-    let outs = Outs { yqa: yqa.ptr, ykv: ykv.ptr, yk: yk.ptr, yq: yq.ptr, yiq: yiq.ptr, ya: ya.ptr, qq: [qq[0].ptr, qq[1].ptr] };
+    let ixs = 1 + (cfg.prelude..cfg.prelude + cfg.region).filter(|&l| layers[l].attn.ix.is_some()).count();
+    let few = Desk::new(cfg, STEP, ctx, ixs, g.mtp.is_some() && spec_on())?;
+    let outs = Outs { yqa: few.yqa.ptr, ykv: few.ykv.ptr, yk: few.yk.ptr, yq: few.yq.ptr, yiq: few.yiq.ptr, ya: few.ya.ptr, qq: [qq[0].ptr, qq[1].ptr] };
 
     let mut nmoe = 0usize;
-    let mut dl = layers.iter().map(|l| layer_dev(c, st, l, cfg, ctx, &outs, &mut nmoe)).collect::<Res<Vec<_>>>()?;
+    let mut dl = layers.iter().map(|l| layer_dev(c, st, l, cfg, pool, &outs, &mut nmoe)).collect::<Res<Vec<_>>>()?;
     let mut mtp = match g.mtp.as_ref().filter(|_| spec_on()) {
         Some(m) => {
             let eh = tiles(c, st, &m.eh)?;
-            let h = f4(ATT.max(STEP) * dim)?;
+            let h = few.mh.as_ref().ok_or("no draft layer")?.ptr;
             if eh.rows != dim || eh.cols != 2 * dim {
                 return Err("the draft layer's input outside the geometry".into());
             }
             Some(MtpD {
-                set_eh: mmaset(&[(&eh, h.ptr, 0, dim, dim)])?,
+                set_eh: mmaset(&[(&eh, h, 0, dim, dim)])?,
                 eh,
                 enorm: f32b(&m.enorm)?,
                 hnorm: f32b(&m.hnorm)?,
                 norm: f32b(&m.norm)?,
-                layer: layer_dev(c, st, &m.layer, cfg, ctx, &outs, &mut nmoe)?,
-                h,
+                layer: layer_dev(c, st, &m.layer, cfg, pool, &outs, &mut nmoe)?,
                 pair: [h2(STEP * 2 * dim)?, h2(STEP * 2 * dim)?],
-                cr: Buf::new(64)?,
-                cs: f4(cfg.rope)?,
-                picks: f4(cfg.topk)?,
-                read: None,
             })
         }
         None => None,
@@ -526,10 +566,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     let vocab = head.rows;
     let logits = f4(STEP * vocab)?;
     let head_set = mmaset(&[(&head, logits.ptr, 0, vocab, vocab)])?;
-    let banks = (0..cfg.visits.len() + usize::from(mtp.is_some())).map(|_| h2(ctx * d)).collect::<Res<Vec<_>>>()?;
-    let ixs = 1 + (cfg.prelude..cfg.prelude + cfg.region).filter(|&l| layers[l].attn.ix.is_some()).count();
-    let picks = (0..ixs).map(|_| f4(rows * cfg.topk)).collect::<Res<Vec<_>>>()?;
-    let tiles_most = cfg.topk.div_ceil(KT) + cfg.window.div_ceil(KT);
+    let banks = (0..cfg.visits.len() + usize::from(mtp.is_some())).map(|_| h2(pool * d)).collect::<Res<Vec<_>>>()?;
 
     // the experts: their numbers in the file, how they lie on the card
     let list = moes(g, layers);
@@ -578,6 +615,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         let wd = widest.min(128 << 20);
         let inter = cfg.inter.max(cfg.moe_inter);
         Some(Big {
+            desk: Desk::new(cfg, rows, ctx, ixs, mtp.is_some())?,
             x16: h2(rows * dim)?,
             q16: h2(rows * ql)?,
             o16: h2(att * nh * v)?,
@@ -603,7 +641,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
             kvb: h2(nh * (cfg.nope + v) * cfg.lora)?,
             mix: h2(att * nh * cfg.lora.max(cfg.nope))?,
             iq: h2(att * cfg.ix_nh * cfg.ix_hd)?,
-            prod: f4(part * cfg.ix_nh * BAND.min(ctx.next_multiple_of(IT)))?,
+            prod: f4(rows.min(PART) * cfg.ix_nh * BAND.min(ctx.next_multiple_of(IT)))?,
         })
     } else {
         None
@@ -611,14 +649,12 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     let counter = Buf::new(64)?;
     unsafe { cu::memset_d8_async(counter.ptr, 0, 64, c.stream).map_err(derr)? };
     let two = |n: usize| -> Res<[Buf; 2]> { Ok([h2(n)?, h2(n)?]) };
-    let spec = mtp.is_some();
-    let (h, start, x) = (f4(rows * dim)?, f4(rows * dim)?, f4(rows * dim)?);
-    let (emb, hid) = if spec { (Some(f4(rows * dim)?), Some(f4((rows + 1) * dim)?)) } else { (None, None) };
+    let seats = Seats::new(talks + SPARE, pool, ctx);
+    let talks = (0..talks + SPARE).map(|_| Ok(Talk { hid: if mtp.is_some() { Some(f4(STEP * dim)?) } else { None }, hid_at: None, read: None })).collect::<Res<Vec<_>>>()?;
     let (p, q, po, xg) = (two(STEP * dim)?, two(STEP * ql)?, two(STEP * nh * v)?, two(nk * dim)?);
-    let (yw, qlb, score, partb) = (f4(att * cfg.ix_nh)?, f4(att * nh * d)?, f4(part * ctx)?, f4(part * nh * tiles_most * (cfg.lora + 2))?);
     let (ys, logits_e, pwt, pos, src) = (f4(nk * dim)?, f4(STEP * each)?, f4(nk)?, f4(nk)?, f4(nk)?);
     let (gu_a, dn_a) = (Buf::new((nk + 1) * hj)?, Buf::new((nk + 1) * hj)?);
-    let (cr, csb, picked) = (Buf::new(64)?, f4(rows * cfg.rope)?, Buf::new(STEP * 8)?);
+    let picked = Buf::new(STEP * 8)?;
     let norm = f32b(&g.norm)?;
     let gates = g.gates.iter().map(|(w, b)| Ok((f32b(w)?, *b))).collect::<Res<Vec<_>>>()?;
     c.sync()?;
@@ -664,7 +700,6 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         places.start(c, &hfx, &g.model)?;
     }
     let nvis = cfg.visits.len() + 1;
-    let up = HostArena::new(rows * (dim + cfg.rope) * 4 + 4096)?;
     let told = HostArena::new(nvis * TOLD)?;
     told.host_mut(0, nvis * TOLD).ok_or("no room for the picks")?.fill(0);
     let dev = Dev {
@@ -680,25 +715,12 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         ctx,
         rows,
         banks,
-        picks,
-        h,
-        start,
-        emb,
-        hid,
-        hid_at: None,
-        x,
+        seats,
+        talks,
+        reading: 0,
+        few,
         p,
-        ya,
-        yqa,
-        ykv,
-        yk,
         q,
-        yq,
-        yiq,
-        yw,
-        ql: qlb,
-        score,
-        part: partb,
         po,
         xg,
         qq,
@@ -712,12 +734,9 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         gu_t,
         dn_t,
         counter,
-        cr,
-        cs: csb,
         logits,
         picked,
         big,
-        up,
         hx: HostArena::new(STEP * dim * 4)?,
         extra: HostArena::new(STEP * dim * 4)?,
         told,
@@ -725,9 +744,10 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         seq: 0,
     };
     tracing::info!(
-        "glm_loop on CUDA: {} of {want} experts on the card ({:.1} MB each), {ctx} positions, prompts by {rows} rows, drafts {}, ready in {:.0} s",
+        "glm_loop on CUDA: {} of {want} experts on the card ({:.1} MB each), {} conversations at once, {ctx} positions each and {pool} together, prompts by {rows} rows, drafts {}, ready in {:.0} s",
         dev.places.slots().min(want),
         slot as f64 / 1e6,
+        crate::glm_loop_talks::talks(),
         if dev.mtp.is_some() { "on" } else { "off" },
         t0.elapsed().as_secs_f64()
     );
@@ -745,14 +765,30 @@ fn k16() -> usize {
     (super::super::cc_major() >= 7) as usize
 }
 
-/// Where a pass's rows are: the stream they add to, their first position (host's and card's), their angles.
+/// Where a pass's rows are: the stream they add to, their places and angles; the first one's position and where its caches
+/// begin; the position behind the last of all.
 #[derive(Clone, Copy)]
 struct Pass {
     h: u64,
     cr: u64,
     cs: u64,
     pos0: usize,
+    base: usize,
+    end: usize,
     n: usize,
+}
+
+/// The rows of one conversation in a pass.
+#[derive(Clone, Copy)]
+struct Part {
+    seat: usize,
+    base: usize,
+    pos0: usize,
+    n: usize,
+    /// Which of the conversation's kept hidden rows is of the position before; None: it is not there.
+    before: Option<usize>,
+    /// The draft layer has read the first row's token already, when it drafted from it.
+    read: bool,
 }
 
 /// The banks and picks a visit reads.
@@ -794,8 +830,8 @@ unsafe fn norm(c: &Ctx, d: &Dev, cfg: &Cfg, h: u64, y: u64, w: Next, x: u64, p: 
 
 /// The attention of a few rows, from their planes `p`; what it adds to the stream is left in `ya`.
 unsafe fn attend(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, r: &Reads) -> Res<()> {
-    let (f, fx, n) = (&d.fx, &d.hfx, at.n);
-    let (dim, nu, end) = (cfg.dim, n as u32, at.pos0 + n);
+    let (f, fx, n, o) = (&d.fx, &d.hfx, at.n, &d.few);
+    let (dim, nu, end) = (cfg.dim, n as u32, at.end);
     let px = d.px(dim);
     let ix = l.ix.as_ref().filter(|_| r.choose);
     let choose = ix.filter(|_| end > cfg.topk);
@@ -805,23 +841,23 @@ unsafe fn attend(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, r: &Reads) 
         let (mut yk, mut iw, mut ib, mut keys) = (0, 0, 0, 0);
         if let Some(i) = ix {
             i.set_k.run(c, fx, &px, dim, n)?;
-            (yk, iw, ib, keys) = (d.yk.ptr, i.kn_w.ptr, i.kn_b.ptr, i.keys.ptr);
+            (yk, iw, ib, keys) = (o.yk.ptr, i.kn_w.ptr, i.kn_b.ptr, i.keys.ptr);
         }
         let blocks = 2 + u32::from(ix.is_some());
-        c.launch(f.lat, (blocks, nu), RT, 0, kargs!(d.yqa.ptr, l.qn.ptr, d.q[0].ptr, d.q[1].ptr, nul, d.ykv.ptr, l.kvn.ptr, r.own, yk, iw, ib, keys, at.cs, at.cr, eps, zero))?;
+        c.launch(f.lat, (blocks, nu), RT, 0, kargs!(o.yqa.ptr, l.qn.ptr, d.q[0].ptr, d.q[1].ptr, nul, o.ykv.ptr, l.kvn.ptr, r.own, yk, iw, ib, keys, at.cs, at.cr, eps, zero))?;
         let pq = Planes { p0: d.q[0].ptr, p1: d.q[1].ptr, p2: d.q[1].ptr, stride: cfg.q_lora };
         if let Some(i) = choose {
             i.set_q.run(c, fx, &pq, cfg.q_lora, n)?;
             let (ni, di, cap) = (cfg.ix_nh as i32, dim as i32, d.ctx as i32);
-            c.launch(f.fmv, (cfg.ix_nh.div_ceil(8) as u32, nu), 256, 0, kargs!(i.wp.ptr, ni, di, d.x.ptr, d.yw.ptr))?;
-            c.launch(f.iscore, (end.div_ceil(IT) as u32, nu), 256, 0, kargs!(d.yiq.ptr, d.yw.ptr, i.keys.ptr, at.cs, d.score.ptr, cap, at.cr, zero, zero))?;
-            c.launch(f.isel, (nu, 1), 1024, 0, kargs!(d.score.ptr, cap, topk, r.picks, at.cr, zero))?;
+            c.launch(f.fmv, (cfg.ix_nh.div_ceil(8) as u32, nu), 256, 0, kargs!(i.wp.ptr, ni, di, o.x.ptr, o.yw.ptr))?;
+            c.launch(f.iscore, (end.div_ceil(IT) as u32, nu), 256, 0, kargs!(o.yiq.ptr, o.yw.ptr, i.keys.ptr, at.cs, o.score.ptr, cap, at.cr, zero, zero))?;
+            c.launch(f.isel, (nu, 1), 1024, 0, kargs!(o.score.ptr, cap, topk, r.picks, at.cr, zero))?;
         }
         l.set_b.run(c, fx, &pq, cfg.q_lora, n)?;
-        c.launch(f.qlat_few, (cfg.nh as u32, nu), 1024, 0, kargs!(d.yq.ptr, l.kvb.0.ptr, l.kvb.1.ptr, at.cs, d.ql.ptr, zero))?;
-        look(c, d, cfg, at, r, end, (0, n), 0)?;
+        c.launch(f.qlat_few, (cfg.nh as u32, nu), 1024, 0, kargs!(o.yq.ptr, l.kvb.0.ptr, l.kvb.1.ptr, at.cs, o.ql.ptr, zero))?;
+        look(c, d, o, cfg, at, r, end, (0, n), 0)?;
         let (_, nt) = tiles_of(cfg, end, r.first.is_some());
-        c.launch(f.merge, (cfg.nh as u32, nu), 1024, 0, kargs!(d.part.ptr, nt, l.kvb.0.ptr, l.kvb.1.ptr, d.po[0].ptr, d.po[1].ptr, nul, zero))?;
+        c.launch(f.merge, (cfg.nh as u32, nu), 1024, 0, kargs!(o.part.ptr, nt, l.kvb.0.ptr, l.kvb.1.ptr, d.po[0].ptr, d.po[1].ptr, nul, zero))?;
         let qs = cfg.nh * cfg.v;
         l.set_o.run(c, fx, &Planes { p0: d.po[0].ptr, p1: d.po[1].ptr, p2: d.po[1].ptr, stride: qs }, qs, n)
     }
@@ -829,28 +865,28 @@ unsafe fn attend(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, r: &Reads) 
 
 /// The keys of rows `r0 .. r0 + n` of a pass, whose queries begin with row `q0` in `ql`, up to position `end`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn look(c: &Ctx, d: &Dev, cfg: &Cfg, at: &Pass, r: &Reads, end: usize, (r0, n): (usize, usize), q0: usize) -> Res<()> {
+unsafe fn look(c: &Ctx, d: &Dev, o: &Desk, cfg: &Cfg, at: &Pass, r: &Reads, end: usize, (r0, n): (usize, usize), q0: usize) -> Res<()> {
     let scale = (cfg.hd() as f32).powf(-0.5);
     let (wt, nt) = tiles_of(cfg, end, r.first.is_some());
     let (topk, win, r0, q0) = (cfg.topk as i32, cfg.window as i32, r0 as i32, q0 as i32);
     let bank = r.first.unwrap_or(r.own);
     let (f, heads, threads) = if at.n <= STEP { (d.fx.attn_few, 2, 1024) } else { (d.fx.attn, HG, 256) };
     unsafe {
-        c.launch_3d(f, ((cfg.nh / heads) as u32, n as u32, nt as u32), threads, 0, kargs!(d.ql.ptr, bank, r.picks, topk, r.own, win, wt, scale, d.part.ptr, nt, at.cr, r0, q0))
+        c.launch_3d(f, ((cfg.nh / heads) as u32, n as u32, nt as u32), threads, 0, kargs!(o.ql.ptr, bank, r.picks, topk, r.own, win, wt, scale, o.part.ptr, nt, at.cr, r0, q0))
     }
 }
 
 /// The feed-forward part of a few rows; the stream after it goes on into `next`'s norm.
 #[allow(clippy::too_many_arguments)]
 unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, next: Next, host: Option<&Moe>) -> Res<()> {
-    let (f, fx, n, dim) = (&d.fx, &d.hfx, at.n, cfg.dim);
+    let (f, fx, n, dim, o) = (&d.fx, &d.hfx, at.n, cfg.dim, &d.few);
     let px = d.px(dim);
     let m = match &l.ffn {
         FfnD::Dense(w) => unsafe {
             let inter = w.down.cols;
             w.set_gu.run(c, fx, &px, dim, n)?;
             w.set_dn.run(c, fx, &Planes { p0: d.qq[0].ptr, p1: d.qq[1].ptr, p2: d.qq[1].ptr, stride: inter }, inter, n)?;
-            return norm(c, d, cfg, at.h, d.ya.ptr, next, d.x.ptr, [d.p[0].ptr, d.p[1].ptr], 0, 0, n);
+            return norm(c, d, cfg, at.h, o.ya.ptr, next, o.x.ptr, [d.p[0].ptr, d.p[1].ptr], 0, 0, n);
         },
         FfnD::Moe(m) => m,
     };
@@ -869,7 +905,7 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
             256,
             0,
             kargs!(
-                d.x.ptr, m.router.ptr, m.bias.ptr, d.logits_e.ptr, e_i, n_i, k_i, cfg.route_scale, gu_t, dn_t, d.gu_a.ptr, d.dn_a.ptr, d.pwt.ptr, d.pos.ptr, d.src.ptr, d.qq[0].ptr, d.qq[1].ptr,
+                o.x.ptr, m.router.ptr, m.bias.ptr, d.logits_e.ptr, e_i, n_i, k_i, cfg.route_scale, gu_t, dn_t, d.gu_a.ptr, d.dn_a.ptr, d.pwt.ptr, d.pos.ptr, d.src.ptr, d.qq[0].ptr, d.qq[1].ptr,
                 d.ys.ptr, in_i, bg_i, bd_i, flags, d.counter.ptr, told, d.seq
             ),
         )?;
@@ -905,7 +941,7 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
             }
         }
         let (nw, eps) = (next.map_or(0, |b| b.ptr), cfg.eps as f32);
-        c.launch(f.out, (n as u32, 1), RT, 0, kargs!(at.h, d.ys.ptr, d.pwt.ptr, d.pos.ptr, n_i, k_i, extra, nw, eps, d.x.ptr, d.p[0].ptr, d.p[1].ptr))
+        c.launch(f.out, (n as u32, 1), RT, 0, kargs!(at.h, d.ys.ptr, d.pwt.ptr, d.pos.ptr, n_i, k_i, extra, nw, eps, o.x.ptr, d.p[0].ptr, d.p[1].ptr))
     }
 }
 
@@ -963,46 +999,46 @@ fn after<'a>(d: &'a Dev, cfg: &Cfg, vi: usize) -> Step<'a> {
     Step { cycle_ends: last.then_some((cy, cy + 1 < cfg.cycles)), next }
 }
 
-fn reads(d: &Dev, cfg: &Cfg, vi: usize, picks: &mut usize) -> Reads {
+fn reads(d: &Dev, o: &Desk, cfg: &Cfg, vi: usize, picks: &mut usize) -> Reads {
     let (li, cy) = cfg.visits[vi];
     let has = |l: usize| d.layers[l].ix.is_some();
     let inside = (cfg.prelude..cfg.prelude + cfg.region).contains(&li);
     // the picks of the region's `li`: of the last layer of the region with an index, else what the prelude left
     let of = |li: usize| (cfg.prelude..=li).filter(|&l| has(l)).count();
     if cy > 0 {
-        return Reads { own: d.banks[vi].ptr, first: Some(d.banks[li].ptr), picks: d.picks[of(li)].ptr, choose: false };
+        return Reads { own: d.banks[vi].ptr, first: Some(d.banks[li].ptr), picks: o.picks[of(li)].ptr, choose: false };
     }
     if inside {
         *picks = of(li);
     } else if has(li) {
         *picks = 0;
     }
-    Reads { own: d.banks[vi].ptr, first: None, picks: d.picks[*picks].ptr, choose: true }
+    Reads { own: d.banks[vi].ptr, first: None, picks: o.picks[*picks].ptr, choose: true }
 }
 
 /// A few rows, already in `h`, through the whole stack: their normed hidden rows are left in `x` and `p`.
 unsafe fn small(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, at: &Pass) -> Res<()> {
-    let (n, dim) = (at.n, cfg.dim);
+    let (n, dim, o) = (at.n, cfg.dim, &d.few);
     let p = [d.p[0].ptr, d.p[1].ptr];
     let all = d.places.all();
     let mut kept = 0usize;
     unsafe {
-        norm(c, d, cfg, at.h, 0, Some(&d.layers[0].in_norm), d.x.ptr, p, 0, 0, n)?;
+        norm(c, d, cfg, at.h, 0, Some(&d.layers[0].in_norm), o.x.ptr, p, 0, 0, n)?;
         for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
             let l = &d.layers[li];
             if cfg.region > 0 && li == cfg.prelude && cy == 0 {
-                cu::memcpy_dtod_async(d.start.ptr, at.h, n * dim * 4, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(o.start.ptr, at.h, n * dim * 4, c.stream).map_err(derr)?;
             }
-            attend(c, d, cfg, l, at, &reads(d, cfg, vi, &mut kept))?;
+            attend(c, d, cfg, l, at, &reads(d, o, cfg, vi, &mut kept))?;
             let host = match &layers[li].ffn {
                 Ffn::Moe(m) if !all => Some(m),
                 _ => None,
             };
-            norm(c, d, cfg, at.h, d.ya.ptr, Some(&l.post_norm), d.x.ptr, p, 0, if host.is_some() { d.hx.dev } else { 0 }, n)?;
+            norm(c, d, cfg, at.h, o.ya.ptr, Some(&l.post_norm), o.x.ptr, p, 0, if host.is_some() { d.hx.dev } else { 0 }, n)?;
             let s = after(d, cfg, vi);
             ffn(c, d, cfg, l, at, vi, if s.cycle_ends.is_some() { None } else { Some(s.next) }, host)?;
             if let Some((cy, more)) = s.cycle_ends {
-                gate(c, d, cfg, at.h, cy, more, s.next, p, 0, n)?;
+                gate(c, d, o, cfg, at.h, cy, more, s.next, p, 0, n)?;
             }
         }
     }
@@ -1010,9 +1046,9 @@ unsafe fn small(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, at: &Pass) -> Res
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn gate(c: &Ctx, d: &Dev, cfg: &Cfg, h: u64, cycle: usize, more: bool, next: &Buf, p: [u64; 2], x16: u64, n: usize) -> Res<()> {
+unsafe fn gate(c: &Ctx, d: &Dev, o: &Desk, cfg: &Cfg, h: u64, cycle: usize, more: bool, next: &Buf, p: [u64; 2], x16: u64, n: usize) -> Res<()> {
     let ((w, b), more, eps) = (&d.gates[cycle], i32::from(more), cfg.eps as f32);
-    unsafe { c.launch(d.fx.gate, (n as u32, 1), RT, 0, kargs!(h, d.start.ptr, w.ptr, *b, more, next.ptr, eps, d.x.ptr, p[0], p[1], x16)) }
+    unsafe { c.launch(d.fx.gate, (n as u32, 1), RT, 0, kargs!(h, o.start.ptr, w.ptr, *b, more, next.ptr, eps, o.x.ptr, p[0], p[1], x16)) }
 }
 
 /// A matrix's tiles on the card, wherever they lie.
@@ -1070,30 +1106,30 @@ unsafe fn tmul(c: &Ctx, d: &Dev, b: &Big, m: &Tiles, x: u64, y: u64, n: usize, a
 
 /// [`attend`] for a prompt's rows, from their f16 rows.
 unsafe fn attend_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &LayerD, at: &Pass, r: &Reads) -> Res<()> {
-    let (f, n, dim) = (&d.fx, at.n, cfg.dim);
+    let (f, n, dim, o) = (&d.fx, at.n, cfg.dim, &b.desk);
     let ix = l.ix.as_ref().filter(|_| r.choose);
     let choose = ix.filter(|_| at.pos0 + n > cfg.topk);
     let (topk, cap) = (cfg.topk as i32, d.ctx as i32);
     let qs = cfg.nh * cfg.v;
     unsafe {
-        wmul(c, d, b, &l.qa, b.x16.ptr, d.yqa.ptr, n, 1.0, 0.0)?;
-        keys_big(c, d, b, cfg, l, at, r.own, ix.is_some(), (d.yqa.ptr, b.q16.ptr), n)?;
+        wmul(c, d, b, &l.qa, b.x16.ptr, o.yqa.ptr, n, 1.0, 0.0)?;
+        keys_big(c, d, b, cfg, l, at, r.own, ix.is_some(), (o.yqa.ptr, b.q16.ptr), n)?;
         let (nh, np, lr, v, hv) = (cfg.nh, cfg.nope, cfg.lora, cfg.v, cfg.nope + cfg.v);
         c.launch(f.kvb, ((nh * hv).div_ceil(8) as u32, 1), 256, 0, kargs!(l.kvb.0.ptr, l.kvb.1.ptr, b.kvb.ptr))?;
         for r0 in (0..n).step_by(ATT) {
             let cn = ATT.min(n - r0);
             let q16 = b.q16.ptr + (r0 * cfg.q_lora * 2) as u64;
             if let Some(i) = choose {
-                wmul(c, d, b, &i.wq, q16, d.yiq.ptr, cn, 1.0, 0.0)?;
-                c.gemm(true, false, cfg.ix_nh, cn, dim, 1.0, i.wp.ptr, dim, d.x.ptr + (r0 * dim * 4) as u64, dim, 0.0, d.yw.ptr, cfg.ix_nh, Gemm::F32)?;
+                wmul(c, d, b, &i.wq, q16, o.yiq.ptr, cn, 1.0, 0.0)?;
+                c.gemm(true, false, cfg.ix_nh, cn, dim, 1.0, i.wp.ptr, dim, o.x.ptr + (r0 * dim * 4) as u64, dim, 0.0, o.yw.ptr, cfg.ix_nh, Gemm::F32)?;
                 let q0 = r0 as i32;
-                c.launch(f.iq, (cn as u32, 1), 256, 0, kargs!(d.yiq.ptr, at.cs, b.iq.ptr, q0))?;
+                c.launch(f.iq, (cn as u32, 1), 256, 0, kargs!(o.yiq.ptr, at.cs, b.iq.ptr, q0))?;
             }
-            wmul(c, d, b, &l.qb, q16, d.yq.ptr, cn, 1.0, 0.0)?;
+            wmul(c, d, b, &l.qb, q16, o.yq.ptr, cn, 1.0, 0.0)?;
             let q0 = r0 as i32;
-            c.launch(f.qhalf, (nh as u32, cn as u32), 256, 0, kargs!(d.yq.ptr, at.cs, b.mix.ptr, d.ql.ptr, q0))?;
+            c.launch(f.qhalf, (nh as u32, cn as u32), 256, 0, kargs!(o.yq.ptr, at.cs, b.mix.ptr, o.ql.ptr, q0))?;
             // every head's own part of kv_b: the keys' rows, transposed, against the queries
-            gemm_batched_h(c, false, lr, cn, np, 1.0, b.kvb.ptr, lr, hv * lr, b.mix.ptr, nh * np, np, d.ql.ptr, nh * (lr + cfg.rope), lr + cfg.rope, nh)?;
+            gemm_batched_h(c, false, lr, cn, np, 1.0, b.kvb.ptr, lr, hv * lr, b.mix.ptr, nh * np, np, o.ql.ptr, nh * (lr + cfg.rope), lr + cfg.rope, nh)?;
             for p in (0..cn).step_by(PART) {
                 let pn = PART.min(cn - p);
                 let (row, end) = ((r0 + p) as i32, at.pos0 + r0 + p + pn);
@@ -1102,22 +1138,22 @@ unsafe fn attend_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &LayerD, at: &Pass
                     let band = b.prod.bytes / (4 * PART * ni);
                     for t0 in (0..end).step_by(band) {
                         let nt = band.min(end - t0);
-                        c.gemm(true, false, pn * ni, nt, di, 1.0, b.iq.ptr + (p * ni * di * 2) as u64, di, i.keys.ptr + (t0 * di * 2) as u64, di, 0.0, b.prod.ptr, pn * ni, Gemm::Half)?;
+                        c.gemm(true, false, pn * ni, nt, di, 1.0, b.iq.ptr + (p * ni * di * 2) as u64, di, i.keys.ptr + ((at.base + t0) * di * 2) as u64, di, 0.0, b.prod.ptr, pn * ni, Gemm::Half)?;
                         let (t0, nt_i, pn_i) = (t0 as i32, nt as i32, pn as i32);
-                        c.launch(f.iband, (nt.div_ceil(256) as u32, pn as u32), 256, 0, kargs!(b.prod.ptr, d.yw.ptr, d.score.ptr, cap, at.cr, row, q0, t0, nt_i, pn_i))?;
+                        c.launch(f.iband, (nt.div_ceil(256) as u32, pn as u32), 256, 0, kargs!(b.prod.ptr, o.yw.ptr, o.score.ptr, cap, at.cr, row, q0, t0, nt_i, pn_i))?;
                     }
-                    c.launch(f.isel, (pn as u32, 1), 1024, 0, kargs!(d.score.ptr, cap, topk, r.picks, at.cr, row))?;
+                    c.launch(f.isel, (pn as u32, 1), 1024, 0, kargs!(o.score.ptr, cap, topk, r.picks, at.cr, row))?;
                 }
-                look(c, d, cfg, at, r, end, (r0 + p, pn), r0)?;
+                look(c, d, o, cfg, at, r, end, (r0 + p, pn), r0)?;
                 let ((_, nt), p_i) = (tiles_of(cfg, end, r.first.is_some()), p as i32);
-                c.launch(f.join, (nh as u32, pn as u32), 256, 0, kargs!(d.part.ptr, nt, b.mix.ptr, p_i))?;
+                c.launch(f.join, (nh as u32, pn as u32), 256, 0, kargs!(o.part.ptr, nt, b.mix.ptr, p_i))?;
             }
             // the values' rows against what the heads mixed, where the queries were
-            gemm_batched_h(c, true, v, cn, lr, 1.0, b.kvb.ptr + (np * lr * 2) as u64, lr, hv * lr, b.mix.ptr, nh * lr, lr, d.yq.ptr, nh * v, v, nh)?;
+            gemm_batched_h(c, true, v, cn, lr, 1.0, b.kvb.ptr + (np * lr * 2) as u64, lr, hv * lr, b.mix.ptr, nh * lr, lr, o.yq.ptr, nh * v, v, nh)?;
             let all = (cn * qs) as i32;
-            c.launch(f.half, ((cn * qs).div_ceil(2048) as u32, 1), 256, 0, kargs!(d.yq.ptr, b.o16.ptr, all))?;
+            c.launch(f.half, ((cn * qs).div_ceil(2048) as u32, 1), 256, 0, kargs!(o.yq.ptr, b.o16.ptr, all))?;
             debug_assert_eq!(l.o.cols, qs);
-            wmul(c, d, b, &l.o, b.o16.ptr, d.ya.ptr + (r0 * dim * 4) as u64, cn, 1.0, 0.0)?;
+            wmul(c, d, b, &l.o, b.o16.ptr, o.ya.ptr + (r0 * dim * 4) as u64, cn, 1.0, 0.0)?;
         }
     }
     Ok(())
@@ -1128,15 +1164,15 @@ unsafe fn attend_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &LayerD, at: &Pass
 #[allow(clippy::too_many_arguments)]
 unsafe fn keys_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &LayerD, at: &Pass, own: u64, index: bool, q: (u64, u64), n: usize) -> Res<()> {
     let (mut yk, mut iw, mut ib, mut keys) = (0u64, 0u64, 0u64, 0u64);
-    let (eps, zero, nul) = (cfg.eps as f32, 0i32, 0u64);
+    let (eps, zero, nul, o) = (cfg.eps as f32, 0i32, 0u64, &b.desk);
     unsafe {
-        wmul(c, d, b, &l.kva, b.x16.ptr, d.ykv.ptr, n, 1.0, 0.0)?;
+        wmul(c, d, b, &l.kva, b.x16.ptr, o.ykv.ptr, n, 1.0, 0.0)?;
         if let Some(i) = l.ix.as_ref().filter(|_| index) {
-            wmul(c, d, b, &i.wk, b.x16.ptr, d.yk.ptr, n, 1.0, 0.0)?;
-            (yk, iw, ib, keys) = (d.yk.ptr, i.kn_w.ptr, i.kn_b.ptr, i.keys.ptr);
+            wmul(c, d, b, &i.wk, b.x16.ptr, o.yk.ptr, n, 1.0, 0.0)?;
+            (yk, iw, ib, keys) = (o.yk.ptr, i.kn_w.ptr, i.kn_b.ptr, i.keys.ptr);
         }
         let blocks = 2 + u32::from(yk != 0);
-        c.launch(d.fx.lat, (blocks, n as u32), 256, 0, kargs!(q.0, l.qn.ptr, nul, nul, q.1, d.ykv.ptr, l.kvn.ptr, own, yk, iw, ib, keys, at.cs, at.cr, eps, zero))
+        c.launch(d.fx.lat, (blocks, n as u32), 256, 0, kargs!(q.0, l.qn.ptr, nul, nul, q.1, o.ykv.ptr, l.kvn.ptr, own, yk, iw, ib, keys, at.cs, at.cr, eps, zero))
     }
 }
 
@@ -1226,7 +1262,7 @@ impl Lot {
         let (bg, bd) = ((2 * inter).div_ceil(16), dim.div_ceil(16));
         unsafe {
             put_async(b.list.ptr, &all, c.stream)?;
-            c.launch(d.fx.rows, (rows as u32, 1), 256, 0, kargs!(d.x.ptr, at[2], b.xg[0].ptr, b.xg[1].ptr))?;
+            c.launch(d.fx.rows, (rows as u32, 1), 256, 0, kargs!(b.desk.x.ptr, at[2], b.xg[0].ptr, b.xg[1].ptr))?;
             c.launch(fx.mmp_g[1], ((nj * bg) as u32, 1), 256, 0, kargs!(at[0], nj_i, b.xg[0].ptr, b.xg[1].ptr, b.xg[1].ptr, dim_i, job_i, dim_i))?;
             c.launch(fx.mmp_g[1], ((nj * bd) as u32, 1), 256, 0, kargs!(at[1], nj_i, b.qq[0].ptr, b.qq[1].ptr, b.qq[1].ptr, in_i, job_i, in_i))?;
             c.launch(d.fx.sum, (to.len() as u32, 1), 256, 0, kargs!(h, b.ys.ptr, at[3], at[4], at[5], at[6], one))?;
@@ -1247,7 +1283,7 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, cfg: &Cfg, li: usize, h: u6
     let mut raw = vec![0u8; n * k * 8];
     unsafe {
         let FfnD::Moe(m) = &d.layers[li].ffn else { return Ok(()) };
-        c.gemm(true, false, e, n, dim, 1.0, m.router.ptr, dim, d.x.ptr, dim, 0.0, b.logits.ptr, e, Gemm::F32)?;
+        c.gemm(true, false, e, n, dim, 1.0, m.router.ptr, dim, b.desk.x.ptr, dim, 0.0, b.logits.ptr, e, Gemm::F32)?;
         let (n_i, e_i, k_i) = (n as i32, e as i32, k as i32);
         c.launch(d.fx.topk, (n.div_ceil(8) as u32, 1), 256, 0, kargs!(b.logits.ptr, m.bias.ptr, n_i, e_i, k_i, cfg.route_scale, b.pidx.ptr, b.pwt.ptr))?;
         let (idx, wt) = raw.split_at_mut(n * k * 4);
@@ -1331,7 +1367,7 @@ unsafe fn expert_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, jobs: &[HyJob; 2], at
         let cn = most.min(n - r0);
         let (cn_i, to, w, count) = (cn as i32, list(0, at + r0), list(1, at + r0), list(2, 0));
         unsafe {
-            c.launch(d.fx.rows, (cn as u32, 1), 256, 0, kargs!(d.x.ptr, to, b.xg[0].ptr, nul))?;
+            c.launch(d.fx.rows, (cn as u32, 1), 256, 0, kargs!(b.desk.x.ptr, to, b.xg[0].ptr, nul))?;
             tmul(c, d, b, &pair, b.xg[0].ptr, b.yp.ptr, cn, 1.0, 0.0)?;
             c.launch(d.hfx.silu_pair, ((cn * inter).div_ceil(256) as u32, 1), 256, 0, kargs!(b.yp.ptr, b.xh.ptr, in_i, cn_i, act, lim))?;
             tmul(c, d, b, &down, b.xh.ptr, b.ys.ptr, cn, 16.0, 0.0)?;
@@ -1360,113 +1396,154 @@ unsafe fn feed(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, lot: &mut Lot, jobs: [HyJob
 }
 
 /// A prompt's rows, already in `h`, through the whole stack: their normed hidden rows are left in `x`.
-unsafe fn large(c: &Ctx, d: &mut Dev, b: &mut Big, cfg: &Cfg, at: &Pass, model: &CmfModel) -> Res<()> {
-    let (n, none) = (at.n, [0u64; 2]);
+unsafe fn large(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, at: &Pass) -> Res<()> {
+    let (cfg, n, none) = (m.cfg, at.n, [0u64; 2]);
+    let (x, ya) = (b.desk.x.ptr, b.desk.ya.ptr);
     let mut kept = 0usize;
     unsafe {
-        norm(c, d, cfg, at.h, 0, Some(&d.layers[0].in_norm), d.x.ptr, none, b.x16.ptr, 0, n)?;
+        norm(c, d, cfg, at.h, 0, Some(&d.layers[0].in_norm), x, none, b.x16.ptr, 0, n)?;
         for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
-            if cfg.region > 0 && li == cfg.prelude && cy == 0 {
-                cu::memcpy_dtod_async(d.start.ptr, at.h, n * cfg.dim * 4, c.stream).map_err(derr)?;
+            // whoever is being answered does not wait for the end of a prompt
+            if STEPS.due() {
+                pass(d, m);
             }
-            let r = reads(d, cfg, vi, &mut kept);
+            if cfg.region > 0 && li == cfg.prelude && cy == 0 {
+                cu::memcpy_dtod_async(b.desk.start.ptr, at.h, n * cfg.dim * 4, c.stream).map_err(derr)?;
+            }
+            let r = reads(d, &b.desk, cfg, vi, &mut kept);
             attend_big(c, d, b, cfg, &d.layers[li], at, &r)?;
-            norm(c, d, cfg, at.h, d.ya.ptr, Some(&d.layers[li].post_norm), d.x.ptr, none, b.x16.ptr, 0, n)?;
-            moe_big(c, d, b, cfg, li, at.h, n, model)?;
+            norm(c, d, cfg, at.h, ya, Some(&d.layers[li].post_norm), x, none, b.x16.ptr, 0, n)?;
+            moe_big(c, d, b, cfg, li, at.h, n, &m.g.model)?;
             let s = after(d, cfg, vi);
             match s.cycle_ends {
-                Some((cy, more)) => gate(c, d, cfg, at.h, cy, more, s.next, none, b.x16.ptr, n)?,
-                None => norm(c, d, cfg, at.h, 0, Some(s.next), d.x.ptr, none, b.x16.ptr, 0, n)?,
+                Some((cy, more)) => gate(c, d, &b.desk, cfg, at.h, cy, more, s.next, none, b.x16.ptr, n)?,
+                None => norm(c, d, cfg, at.h, 0, Some(s.next), x, none, b.x16.ptr, 0, n)?,
             }
         }
     }
     Ok(())
 }
 
-/// The embeddings, angles and first position of `ids` on their way to the card.
-fn enter(c: &Ctx, d: &Dev, g: &Globals, cfg: &Cfg, ids: &[u32], pos0: usize, pics: Option<&Media>) -> Res<Pass> {
-    let (n, dim) = (ids.len(), cfg.dim);
-    let (hb, cb) = (n * dim * 4, n * cfg.rope * 4);
-    let buf = d.up.host_mut(0, hb + cb + 64).ok_or("a pass larger than its room")?;
+/// The rows of `parts` on their way to the card: `fill` writes their embeddings and angles.
+fn lay(c: &Ctx, o: &Desk, cfg: &Cfg, parts: &[Part], fill: impl FnOnce(&mut [f32], &mut [f32])) -> Res<Pass> {
+    let (n, dim) = (parts.iter().map(|p| p.n).sum::<usize>(), cfg.dim);
+    let (hb, cb, rb) = (n * dim * 4, n * cfg.rope * 4, n * 8);
+    let buf = o.up.host_mut(0, hb + cb + 2 * rb).ok_or("a pass larger than its room")?;
+    let (v, at) = buf.split_at_mut(hb + cb);
     // SAFETY: plain numbers in a block of the driver's, which begins on a page; the steps before are through.
-    let v = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<f32>(), (hb + cb) / 4) };
+    let v = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<f32>(), (hb + cb) / 4) };
     let (rows, cs) = v.split_at_mut(n * dim);
-    for (r, (&t, row)) in ids.iter().zip(rows.chunks_exact_mut(dim)).enumerate() {
-        match pics.and_then(|p| p.row(pos0 + r, dim)) {
-            Some(e) => row.copy_from_slice(e),
-            None => g.embed.row_f32(t as usize, row),
+    fill(rows, cs);
+    let (own, drafts) = at.split_at_mut(rb);
+    let all = parts.iter().flat_map(|p| (0..p.n).map(move |i| (p, i)));
+    for ((p, i), (a, b)) in all.zip(own.chunks_exact_mut(8).zip(drafts.chunks_exact_mut(8))) {
+        let pos = (p.pos0 + i) as i32;
+        // the draft layer keeps a token at the position before its own; without the hidden row before it, it does not
+        let low = if i == 0 && p.before.is_none() { -1 } else { pos - 1 };
+        for (to, pos) in [(a, pos), (b, low)] {
+            to[..4].copy_from_slice(&(p.base as i32).to_le_bytes());
+            to[4..].copy_from_slice(&pos.to_le_bytes());
         }
-        crate::glm_loop::turns(cfg, crate::glm_loop::place_of(pics, pos0 + r), &mut cs[r * cfg.rope..(r + 1) * cfg.rope]);
     }
-    buf[hb + cb..hb + cb + 4].copy_from_slice(&(pos0 as i32).to_le_bytes());
-    let to = d.emb.as_ref().map_or(d.h.ptr, |b| b.ptr);
+    let to = o.emb.as_ref().map_or(o.h.ptr, |b| b.ptr);
     unsafe {
         put_async(to, &buf[..hb], c.stream)?;
-        put_async(d.cs.ptr, &buf[hb..hb + cb], c.stream)?;
-        put_async(d.cr.ptr, &buf[hb + cb..hb + cb + 4], c.stream)?;
-        if to != d.h.ptr {
-            cu::memcpy_dtod_async(d.h.ptr, to, hb, c.stream).map_err(derr)?;
+        put_async(o.cs.ptr, &buf[hb..hb + cb], c.stream)?;
+        put_async(o.cr.ptr, &buf[hb + cb..hb + cb + rb], c.stream)?;
+        put_async(o.mcr.ptr, &buf[hb + cb + rb..], c.stream)?;
+        if to != o.h.ptr {
+            cu::memcpy_dtod_async(o.h.ptr, to, hb, c.stream).map_err(derr)?;
         }
     }
-    Ok(Pass { h: d.h.ptr, cr: d.cr.ptr, cs: d.cs.ptr, pos0, n })
+    let end = parts.iter().map(|p| p.pos0 + p.n).max().ok_or("a pass of nobody")?;
+    Ok(Pass { h: o.h.ptr, cr: o.cr.ptr, cs: o.cs.ptr, pos0: parts[0].pos0, base: parts[0].base, end, n })
 }
 
-/// Before a pass at `pos0`: the hidden row of the position before it to the front of `hid`, if it is still there.
-fn hidden_before(c: &Ctx, d: &mut Dev, dim: usize, pos0: usize) -> Res<bool> {
-    let (Some(hid), Some((first, count))) = (&d.hid, d.hid_at) else { return Ok(false) };
-    // row 0 is of position first - 1, or of none
-    let Some(row) = pos0.checked_sub(first).filter(|&r| r > 0 && r <= count) else { return Ok(false) };
-    unsafe { cu::memcpy_dtod_async(hid.ptr, hid.ptr + (row * dim * 4) as u64, dim * 4, c.stream).map_err(derr)? };
-    Ok(true)
+/// Conversation `seq` with room for `end` positions; `keep`: who must not go for it. None: its caches are not here.
+fn sit(c: &Ctx, d: &mut Dev, cfg: &Cfg, seq: u64, fresh: bool, end: usize, keep: &[u64]) -> Res<Option<usize>> {
+    let took = d.seats.take(seq, fresh, end, keep);
+    *HELD.lock().unwrap() = d.seats.held();
+    let Some((seat, moved)) = took else { return Ok(None) };
+    if fresh {
+        (d.talks[seat].hid_at, d.talks[seat].read) = (None, None);
+    }
+    if let Some(Move { from, to, len }) = moved {
+        let keys = d.layers.iter().chain(d.mtp.iter().map(|m| &m.layer)).filter_map(|l| l.ix.as_ref()).map(|i| (i.keys.ptr, cfg.ix_hd * 2));
+        // a copy must not read what it has written
+        let step = if to < from { len.min(from - to) } else { len };
+        for (p, row) in d.banks.iter().map(|b| (b.ptr, (cfg.lora + cfg.rope) * 2)).chain(keys) {
+            for i in (0..len).step_by(step.max(1)) {
+                let n = step.min(len - i);
+                unsafe { cu::memcpy_dtod_async(p + ((to + i) * row) as u64, p + ((from + i) * row) as u64, n * row, c.stream).map_err(derr)? };
+            }
+        }
+    }
+    Ok(Some(seat))
 }
 
-/// After a pass: its normed hidden rows are kept, and the draft layer reads the pass's tokens with the hidden rows before
-/// them. `before`: the row before the first is there and not read yet with this token.
-unsafe fn read_along(c: &Ctx, d: &mut Dev, cfg: &Cfg, at: &Pass, before: bool) -> Res<()> {
-    let (Some(m), Some(hid), Some(emb)) = (&d.mtp, &d.hid, &d.emb) else { return Ok(()) };
+fn part(d: &Dev, seat: usize, pos0: usize, n: usize, first: u32) -> Part {
+    let t = &d.talks[seat];
+    let before = t.hid_at.and_then(|(first, count)| pos0.checked_sub(first + 1).filter(|&r| r < count));
+    Part { seat, base: d.seats.base(seat), pos0, n, before, read: t.read == Some((pos0, first)) }
+}
+
+/// After a pass: its last normed hidden rows are kept, and the draft layer reads the pass's tokens with the hidden rows
+/// before them.
+unsafe fn read_along(c: &Ctx, d: &mut Dev, big: Option<&Big>, cfg: &Cfg, at: &Pass, parts: &[Part]) -> Res<()> {
+    let o = big.map_or(&d.few, |b| &b.desk);
+    let (Some(m), Some(hid), Some(emb), Some(mh)) = (&d.mtp, &o.hid, &o.emb, &o.mh) else { return Ok(()) };
     let (dim, n) = (cfg.dim, at.n);
     let own = d.banks.last().ok_or("no bank")?.ptr;
     let eps = cfg.eps as f32;
+    let row = |b: &Buf, r: usize| b.ptr + (r * dim * 4) as u64;
     unsafe {
-        cu::memcpy_dtod_async(hid.ptr + (dim * 4) as u64, d.x.ptr, n * dim * 4, c.stream).map_err(derr)?;
-        let from = usize::from(!before);
-        let pos = at.pos0 as i32 - 1;
-        // (a few bytes: the driver has copied them when the call returns)
-        put_async(m.cr.ptr, &pos.to_le_bytes(), c.stream)?;
-        let mut r0 = from;
+        cu::memcpy_dtod_async(row(hid, 1), o.x.ptr, n * dim * 4, c.stream).map_err(derr)?;
+        let mut r = 0;
+        for p in parts {
+            let kept = d.talks[p.seat].hid.as_ref().ok_or("no room for a conversation's rows")?;
+            if let Some(b) = p.before {
+                cu::memcpy_dtod_async(row(hid, r), row(kept, b), dim * 4, c.stream).map_err(derr)?;
+            }
+            r += p.n;
+            let k = p.n.min(STEP);
+            cu::memcpy_dtod_async(kept.ptr, row(&o.x, r - k), k * dim * 4, c.stream).map_err(derr)?;
+        }
+        let mut r0 = usize::from(parts.len() == 1 && (parts[0].read || parts[0].before.is_none()));
         while r0 < n {
             let cn = (n - r0).min(if n > STEP { ATT } else { STEP });
-            let (e, h) = (emb.ptr + (r0 * dim * 4) as u64, hid.ptr + (r0 * dim * 4) as u64);
-            // the angles of the rows' tokens; the bank a position before them
-            let row = Pass { h: m.h.ptr, cr: m.cr.ptr, cs: at.cs, pos0: at.pos0 + r0, n: cn };
+            let (e, h) = (row(emb, r0), row(hid, r0));
             let (nul, r_i) = (0u64, r0 as i32);
             if n > STEP {
-                let b = d.big.as_ref().ok_or("a prompt without its room")?;
+                let b = big.ok_or("a prompt without its room")?;
                 let pair = b.pair16.as_ref().ok_or("a prompt without its room")?;
                 c.launch(d.fx.pair, (2, cn as u32), RT, 0, kargs!(e, h, m.enorm.ptr, m.hnorm.ptr, eps, nul, nul, pair.ptr))?;
-                wmul(c, d, b, &m.eh, pair.ptr, m.h.ptr, cn, 1.0, 0.0)?;
-                norm(c, d, cfg, m.h.ptr, 0, Some(&m.layer.in_norm), 0, [0; 2], b.x16.ptr, 0, cn)?;
-                wmul(c, d, b, &m.layer.kva, b.x16.ptr, d.ykv.ptr, cn, 1.0, 0.0)?;
+                wmul(c, d, b, &m.eh, pair.ptr, mh.ptr, cn, 1.0, 0.0)?;
+                norm(c, d, cfg, mh.ptr, 0, Some(&m.layer.in_norm), 0, [0; 2], b.x16.ptr, 0, cn)?;
+                wmul(c, d, b, &m.layer.kva, b.x16.ptr, o.ykv.ptr, cn, 1.0, 0.0)?;
                 if let Some(i) = &m.layer.ix {
-                    wmul(c, d, b, &i.wk, b.x16.ptr, d.yk.ptr, cn, 1.0, 0.0)?;
+                    wmul(c, d, b, &i.wk, b.x16.ptr, o.yk.ptr, cn, 1.0, 0.0)?;
                 }
             } else {
                 c.launch(d.fx.pair, (2, cn as u32), RT, 0, kargs!(e, h, m.enorm.ptr, m.hnorm.ptr, eps, m.pair[0].ptr, m.pair[1].ptr, nul))?;
                 m.set_eh.run(c, &d.hfx, &Planes { p0: m.pair[0].ptr, p1: m.pair[1].ptr, p2: m.pair[1].ptr, stride: 2 * dim }, 2 * dim, cn)?;
-                norm(c, d, cfg, m.h.ptr, 0, Some(&m.layer.in_norm), 0, [d.p[0].ptr, d.p[1].ptr], 0, 0, cn)?;
+                norm(c, d, cfg, mh.ptr, 0, Some(&m.layer.in_norm), 0, [d.p[0].ptr, d.p[1].ptr], 0, 0, cn)?;
                 let px = d.px(dim);
                 m.layer.set_a.run(c, &d.hfx, &px, dim, cn)?;
                 if let Some(i) = &m.layer.ix {
                     i.set_k.run(c, &d.hfx, &px, dim, cn)?;
                 }
             }
-            let (yk, iw, ib, keys) = m.layer.ix.as_ref().map_or((0, 0, 0, 0), |i| (d.yk.ptr, i.kn_w.ptr, i.kn_b.ptr, i.keys.ptr));
+            let (yk, iw, ib, keys) = m.layer.ix.as_ref().map_or((0, 0, 0, 0), |i| (o.yk.ptr, i.kn_w.ptr, i.kn_b.ptr, i.keys.ptr));
             let blocks = 2 + u32::from(yk != 0);
-            c.launch(d.fx.lat, (blocks, cn as u32), 256, 0, kargs!(nul, m.layer.qn.ptr, nul, nul, nul, d.ykv.ptr, m.layer.kvn.ptr, own, yk, iw, ib, keys, row.cs, row.cr, eps, r_i))?;
+            // the angles of the rows' tokens; the bank a position before them
+            c.launch(d.fx.lat, (blocks, cn as u32), 256, 0, kargs!(nul, m.layer.qn.ptr, nul, nul, nul, o.ykv.ptr, m.layer.kvn.ptr, own, yk, iw, ib, keys, at.cs, o.mcr.ptr, eps, r_i))?;
             r0 += cn;
         }
     }
-    d.hid_at = Some((at.pos0, n));
+    for p in parts {
+        let k = p.n.min(STEP);
+        (d.talks[p.seat].hid_at, d.talks[p.seat].read) = (Some((p.pos0 + p.n - k, k)), None);
+    }
     Ok(())
 }
 
@@ -1494,131 +1571,142 @@ fn settle(c: &Ctx, d: &mut Dev, cfg: &Cfg, visits: std::ops::Range<usize>, n: us
     d.places.turn(c, model, tokens, &mut missed)
 }
 
-fn forward_(c: &Ctx, d: &mut Dev, g: &Globals, layers: &[Layer], cfg: &Cfg, ids: &[u32], pos0: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&Media>) -> Res<()> {
-    let dim = cfg.dim;
-    let mut at = pos0;
-    let mut left = ids;
-    while !left.is_empty() {
-        let n = left.len().min(d.rows);
-        let (now, rest) = left.split_at(n);
-        left = rest;
-        // the draft layer has read this pass's first token already when it drafted from it
-        let read = d.mtp.as_ref().and_then(|m| m.read) == Some((at, now[0]));
-        let before = hidden_before(c, d, dim, at)? && !read;
-        let pass = enter(c, d, g, cfg, now, at, pics)?;
-        d.seq = d.seq.wrapping_add(1).max(1);
-        let last = left.is_empty();
-        let w = if last { want.min(n) } else { 0 };
-        if n > STEP {
-            let mut b = d.big.take().ok_or("a prompt without its room")?;
-            let ran = unsafe { large(c, d, &mut b, cfg, &pass, &g.model) };
-            d.big = Some(b);
-            ran?;
-            if w > 0 {
-                let off = ((n - w) * dim * 4) as u64;
-                unsafe { norm(c, d, cfg, pass.h + off, 0, Some(&d.norm), 0, [d.p[0].ptr, d.p[1].ptr], 0, 0, w)? };
-            }
-        } else {
-            unsafe { small(c, d, layers, cfg, &pass)? };
+/// The head over `n` rows of the planes from row `skip` on, their logits on their way to the host.
+unsafe fn say(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize) -> Res<()> {
+    unsafe {
+        d.head_set.run(c, &d.hfx, &d.px(cfg.dim), cfg.dim, n)?;
+        get_async(d.out.host_mut(0, n * d.vocab * 4).ok_or("no room for the logits")?, d.logits.ptr, c.stream)
+    }
+}
+
+fn said(d: &Dev, r0: usize, n: usize) -> Res<Vec<f32>> {
+    let b = d.out.host_read(r0 * d.vocab * 4, n * d.vocab * 4).ok_or("no room for the logits")?;
+    // SAFETY: plain numbers in a block of the driver's, which begins on a page.
+    Ok(unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<f32>(), n * d.vocab) }.to_vec())
+}
+
+fn steps(c: &Ctx, d: &mut Dev, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
+    let (layers, cfg) = (m.layers, m.cfg);
+    let keep: Vec<u64> = batch.iter().map(|b| b.1.seq).chain([d.reading]).collect();
+    let (mut parts, mut whose) = (Vec::new(), Vec::new());
+    for (i, (_, s)) in batch.iter().enumerate() {
+        // one that has lost its seat meanwhile is told so, and reads its text again
+        if let Some(seat) = sit(c, d, cfg, s.seq, s.pos0 == 0, s.pos0 + s.n, &keep)? {
+            parts.push(part(d, seat, s.pos0, s.n, s.first));
+            whose.push(i);
         }
-        if w > 0 {
-            let skip = if n > STEP { 0 } else { ((n - w) * dim * 2) as u64 };
-            let p = Planes { p0: d.p[0].ptr + skip, p1: d.p[1].ptr + skip, p2: d.p[1].ptr + skip, stride: dim };
-            unsafe {
-                d.head_set.run(c, &d.hfx, &p, dim, w)?;
-                get_async(d.out.host_mut(0, w * d.vocab * 4).ok_or("no room for the logits")?, d.logits.ptr, c.stream)?;
-            }
+    }
+    let mut out: Vec<Said> = batch.iter().map(|_| None).collect();
+    if parts.is_empty() {
+        return Ok(out);
+    }
+    let at = lay(c, &d.few, cfg, &parts, |rows, cs| {
+        let (mut rows, mut cs) = (rows, cs);
+        for &i in &whose {
+            let s = &batch[i].1;
+            let (a, r) = std::mem::take(&mut rows).split_at_mut(s.rows.len());
+            a.copy_from_slice(&s.rows);
+            let (b, q) = std::mem::take(&mut cs).split_at_mut(s.cs.len());
+            b.copy_from_slice(&s.cs);
+            (rows, cs) = (r, q);
         }
-        unsafe { read_along(c, d, cfg, &pass, before)? };
-        if let Some(m) = &mut d.mtp {
-            m.read = None;
+    })?;
+    d.seq = d.seq.wrapping_add(1).max(1);
+    unsafe {
+        small(c, d, layers, cfg, &at)?;
+        say(c, d, cfg, at.n)?;
+        read_along(c, d, None, cfg, &at, &parts)?;
+    }
+    c.sync()?;
+    let mut r = 0;
+    for (&i, p) in whose.iter().zip(&parts) {
+        out[i] = Some(said(d, r, p.n)?);
+        r += p.n;
+    }
+    settle(c, d, cfg, 0..cfg.visits.len(), at.n, parts.len(), &m.g.model)?;
+    Ok(out)
+}
+
+/// Some rows of a prompt. False: the conversation has lost its seat.
+fn chunk(c: &Ctx, d: &mut Dev, m: &Model, k: &Chunk, logits: &mut Vec<f32>) -> Res<bool> {
+    let (cfg, n, want, pos0) = (m.cfg, k.ids.len(), k.want, k.pos0);
+    let Some(seat) = sit(c, d, cfg, k.seq, pos0 == 0, k.end, &[k.seq])? else { return Ok(false) };
+    let parts = [part(d, seat, pos0, n, k.ids[0])];
+    let mut b = d.big.take().ok_or("a prompt without its room")?;
+    d.reading = k.seq;
+    let ran = (|| {
+        let at = lay(c, &b.desk, cfg, &parts, |rows, cs| crate::glm_loop::enter(m.g, cfg, k.ids, pos0, m.pics, rows, cs))?;
+        unsafe {
+            large(c, d, &mut b, m, &at)?;
+            if want > 0 {
+                let off = ((n - want) * cfg.dim * 4) as u64;
+                norm(c, d, cfg, at.h + off, 0, Some(&d.norm), 0, [d.p[0].ptr, d.p[1].ptr], 0, 0, want)?;
+                say(c, d, cfg, want)?;
+            }
+            read_along(c, d, Some(&b), cfg, &at, &parts)?;
         }
         c.sync()?;
-        if w > 0 {
-            let b = d.out.host_read(0, w * d.vocab * 4).ok_or("no room for the logits")?;
-            logits.clear();
-            // SAFETY: plain numbers in a block of the driver's, which begins on a page.
-            logits.extend_from_slice(unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<f32>(), w * d.vocab) });
+        if want > 0 {
+            *logits = said(d, 0, want)?;
         }
-        if n > STEP {
-            d.places.turn(c, &g.model, 0, &mut Vec::new())?;
-        } else {
-            settle(c, d, cfg, 0..cfg.visits.len(), n, 1, &g.model)?;
-        }
-        at += n;
-    }
-    Ok(())
+        d.places.turn(c, &m.g.model, 0, &mut Vec::new())
+    })();
+    d.reading = 0;
+    d.big = Some(b);
+    ran.map(|()| true)
 }
 
-/// Runs `f` on the stack of `g`'s model, which holds sequence `seq` (`fresh`: from its first token on). None: it is not there.
-fn with<T>(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: u64, fresh: bool, f: impl FnOnce(&'static Ctx, &mut Dev) -> Res<T>) -> Option<T> {
-    if !super::super::enabled() {
-        return None;
+/// `f` with the kernels' times of a call of `n` rows, where `CMF_GLM_PROF` says so.
+fn under<T>(n: usize, pos0: usize, f: impl FnOnce() -> T) -> T {
+    let timed = timed(n);
+    if timed {
+        super::super::kt_start();
     }
-    let c = super::super::ctx()?;
-    c.current().ok()?;
-    let uid = g.model.uid();
-    if DECLINED.lock().unwrap().contains(&uid) {
-        return None;
+    let v = f();
+    if timed {
+        super::super::kt_stop_as(&format!("glm_loop cuda, {n} rows at {pos0}"));
     }
-    let mut guard = DEVICES.lock().unwrap();
-    if !fresh && !guard.as_ref().is_some_and(|(m, s, _)| *m == uid && *s == seq) {
-        return None;
+    v
+}
+
+impl Stack for Dev {
+    const NAME: &'static str = "glm_loop on CUDA";
+
+    fn build(m: &Model) -> Res<Self> {
+        let c = super::super::ctx().ok_or("no card")?;
+        c.current()?;
+        build(c, &mut c.st.lock().unwrap(), m.g, m.layers, m.cfg)
     }
-    if guard.as_ref().is_none_or(|(m, ..)| *m != uid) {
-        *guard = None;
-        let built = build(c, &mut c.st.lock().unwrap(), g, layers, cfg);
-        match built {
-            Ok(d) => *guard = Some((uid, NOBODY, d)),
-            Err(e) => {
-                tracing::warn!("glm_loop on CUDA declined: {e}; the processor goes on");
-                DECLINED.lock().unwrap().push(uid);
-                return None;
-            }
-        }
+
+    fn seats(&mut self) -> &mut Seats {
+        &mut self.seats
     }
-    let (_, holder, d) = guard.as_mut()?;
-    // a call that fails leaves the caches to nobody
-    *holder = NOBODY;
-    if fresh {
-        d.hid_at = None;
+
+    fn rows(&self) -> usize {
+        self.rows
     }
-    match f(c, d) {
-        Ok(v) => {
-            *holder = seq;
-            Some(v)
-        }
-        Err(e) => {
-            tracing::error!("glm_loop on CUDA: {e}");
-            let _ = c.sync();
-            None
-        }
+
+    fn steps(&mut self, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
+        let c = super::super::ctx().ok_or("no card")?;
+        c.current()?;
+        under(batch.iter().map(|b| b.1.n).sum(), batch[0].1.pos0, || steps(c, self, m, batch))
+    }
+
+    fn chunk(&mut self, m: &Model, k: &Chunk, logits: &mut Vec<f32>) -> Res<bool> {
+        let c = super::super::ctx().ok_or("no card")?;
+        c.current()?;
+        under(k.ids.len(), k.pos0, || chunk(c, self, m, k, logits))
+    }
+
+    fn rest(&mut self) {
+        let _ = super::super::ctx().map(|c| c.sync());
     }
 }
 
-/// `ids` at `pos0` of sequence `seq`; the logits of the last `want` rows (at most [`STEP`]). False: the host runs them.
+/// `ids` at `pos0` of sequence `seq`; the logits of the last `want` rows (at most [`STEP`]). False: the card has not run them.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu_cuda) fn forward(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: u64, ids: &[u32], pos0: usize, want: usize, logits: &mut Vec<f32>, pics: Option<&Media>) -> bool {
-    if ids.is_empty() || want > STEP {
-        return false;
-    }
-    let end = pos0 + ids.len();
-    if end > context() {
-        tracing::warn!("glm_loop on CUDA: position {end} of {} (CMF_GLM_CTX)", context());
-        return false;
-    }
-    with(g, layers, cfg, seq, pos0 == 0, |c, d| {
-        let timed = timed(ids.len());
-        if timed {
-            super::super::kt_start();
-        }
-        let ran = forward_(c, d, g, layers, cfg, ids, pos0, want, logits, pics);
-        if timed {
-            super::super::kt_stop_as(&format!("glm_loop cuda, {} rows at {pos0}", ids.len()));
-        }
-        ran
-    })
-    .is_some()
+    super::super::enabled() && CARD.forward(&Model { g, layers, cfg, pics }, seq, ids, pos0, want, logits)
 }
 
 /// `CMF_GLM_PROF=N`: the time of every kernel of each prompt and of each Nth call of a few rows. It slows the call down.
@@ -1634,29 +1722,33 @@ fn timed(n: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu_cuda) fn draft(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: u64, token: u32, pos: usize, k: usize, pics: Option<&Media>, mut go_on: impl FnMut(&[(u32, f32)]) -> bool) -> Vec<(u32, f32)> {
     let mut out = Vec::new();
-    if pos == 0 || pos + k >= context() {
+    if pos == 0 || pos + k >= context() || !super::super::enabled() {
         return out;
     }
     let moe = g.mtp.as_ref().and_then(|m| if let Ffn::Moe(m) = &m.layer.ffn { Some(m) } else { None });
-    let ran = with(g, layers, cfg, seq, false, |c, d| {
-        if d.mtp.is_none() || !hidden_before(c, d, cfg.dim, pos)? {
+    let ran = CARD.draft(&Model { g, layers, cfg, pics }, seq, |d| {
+        let c = super::super::ctx().ok_or("no card")?;
+        c.current()?;
+        if d.mtp.is_none() {
             return Ok(());
         }
+        let Some(seat) = sit(c, d, cfg, seq, false, pos + k, &[seq])? else { return Ok(()) };
+        let p = part(d, seat, pos, 1, token);
+        let Some(row) = p.before else { return Ok(()) };
+        let hid = d.talks[seat].hid.as_ref().ok_or("no draft layer")?.ptr + (row * cfg.dim * 4) as u64;
         let mut now = token;
         for j in 0..k.min(STEP - 1) {
-            let last = unsafe { draft_step(c, d, g, cfg, now, pos, j, pics, moe)? };
+            let last = unsafe { draft_step(c, d, g, cfg, now, pos, j, (hid, p.base), pics, moe)? };
             out.push(last);
             now = last.0;
             if !go_on(&out) {
                 break;
             }
         }
-        if let Some(m) = &mut d.mtp {
-            m.read = out.first().map(|_| (pos, token));
-        }
+        d.talks[seat].read = out.first().map(|_| (pos, token));
         Ok(())
     });
-    if ran.is_none() {
+    if !ran {
         out.clear();
     }
     out
@@ -1664,38 +1756,40 @@ pub(in crate::gpu_cuda) fn draft(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: 
 
 /// One token of the draft layer: from `token` at `pos + j` and the hidden row before it (the stack's, then its own).
 #[allow(clippy::too_many_arguments)]
-unsafe fn draft_step(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, pos: usize, j: usize, pics: Option<&Media>, moe: Option<&Moe>) -> Res<(u32, f32)> {
+unsafe fn draft_step(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, pos: usize, j: usize, (hid, base): (u64, usize), pics: Option<&Media>, moe: Option<&Moe>) -> Res<(u32, f32)> {
     let dim = cfg.dim;
     d.seq = d.seq.wrapping_add(1).max(1);
     let vi = cfg.visits.len();
     let all = d.places.all();
     {
-        let (m, hid, emb) = (d.mtp.as_ref().ok_or("no draft layer")?, d.hid.as_ref().ok_or("no draft layer")?, d.emb.as_ref().ok_or("no draft layer")?);
+        let (m, o) = (d.mtp.as_ref().ok_or("no draft layer")?, &d.few);
+        let (mh, emb) = (o.mh.as_ref().ok_or("no draft layer")?.ptr, o.emb.as_ref().ok_or("no draft layer")?);
         let (hb, cb) = (dim * 4, cfg.rope * 4);
-        let buf = d.up.host_mut(0, hb + cb + 4).ok_or("no room for a token")?;
+        let buf = o.up.host_mut(0, hb + cb + 8).ok_or("no room for a token")?;
         // SAFETY: plain numbers in a block of the driver's, which begins on a page; the step before is through.
         let v = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<f32>(), dim + cfg.rope) };
         g.embed.row_f32(token as usize, &mut v[..dim]);
         crate::glm_loop::turns(cfg, crate::glm_loop::place_of(pics, pos + j), &mut v[dim..]);
         // its keys lie at the position of the hidden row
         let row = pos + j - 1;
-        buf[hb + cb..hb + cb + 4].copy_from_slice(&(row as i32).to_le_bytes());
+        buf[hb + cb..hb + cb + 4].copy_from_slice(&(base as i32).to_le_bytes());
+        buf[hb + cb + 4..hb + cb + 8].copy_from_slice(&(row as i32).to_le_bytes());
         let own = d.banks.last().ok_or("no bank")?.ptr;
-        let at = Pass { h: m.h.ptr, cr: m.cr.ptr, cs: m.cs.ptr, pos0: row, n: 1 };
+        let at = Pass { h: mh, cr: o.mcr.ptr, cs: o.cs.ptr, pos0: row, base, end: row + 1, n: 1 };
         let (eps, nul) = (cfg.eps as f32, 0u64);
         let p = [d.p[0].ptr, d.p[1].ptr];
         let host = moe.filter(|_| !all);
         unsafe {
             put_async(emb.ptr, &buf[..hb], c.stream)?;
-            put_async(m.cs.ptr, &buf[hb..hb + cb], c.stream)?;
-            put_async(m.cr.ptr, &buf[hb + cb..hb + cb + 4], c.stream)?;
+            put_async(o.cs.ptr, &buf[hb..hb + cb], c.stream)?;
+            put_async(o.mcr.ptr, &buf[hb + cb..hb + cb + 8], c.stream)?;
             // the first draft's hidden row is the stack's, the others' the layer's own, left in x
-            let h = if j == 0 { hid.ptr } else { d.x.ptr };
+            let h = if j == 0 { hid } else { o.x.ptr };
             c.launch(d.fx.pair, (2, 1), RT, 0, kargs!(emb.ptr, h, m.enorm.ptr, m.hnorm.ptr, eps, m.pair[0].ptr, m.pair[1].ptr, nul))?;
             m.set_eh.run(c, &d.hfx, &Planes { p0: m.pair[0].ptr, p1: m.pair[1].ptr, p2: m.pair[1].ptr, stride: 2 * dim }, 2 * dim, 1)?;
-            norm(c, d, cfg, m.h.ptr, 0, Some(&m.layer.in_norm), d.x.ptr, p, 0, 0, 1)?;
-            attend(c, d, cfg, &m.layer, &at, &Reads { own, first: None, picks: m.picks.ptr, choose: true })?;
-            norm(c, d, cfg, m.h.ptr, d.ya.ptr, Some(&m.layer.post_norm), d.x.ptr, p, 0, if host.is_some() { d.hx.dev } else { 0 }, 1)?;
+            norm(c, d, cfg, mh, 0, Some(&m.layer.in_norm), o.x.ptr, p, 0, 0, 1)?;
+            attend(c, d, cfg, &m.layer, &at, &Reads { own, first: None, picks: o.picks[0].ptr, choose: true })?;
+            norm(c, d, cfg, mh, o.ya.ptr, Some(&m.layer.post_norm), o.x.ptr, p, 0, if host.is_some() { d.hx.dev } else { 0 }, 1)?;
             ffn(c, d, cfg, &m.layer, &at, vi, Some(&m.norm), host)?;
             d.head_set.run(c, &d.hfx, &d.px(dim), dim, 1)?;
             let vocab = d.vocab as i32;
@@ -1710,12 +1804,11 @@ unsafe fn draft_step(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, p
     Ok(got)
 }
 
-/// Whether the card has sequence `seq`'s caches.
 pub(in crate::gpu_cuda) fn holds(seq: u64) -> bool {
-    DEVICES.lock().unwrap().as_ref().is_some_and(|(_, s, _)| *s == seq)
+    held(seq)
 }
 
 /// Uses of experts, uses the host computed, experts brought since the start; places and experts.
 pub(in crate::gpu_cuda) fn stats() -> Option<([u64; 3], usize, usize)> {
-    DEVICES.lock().unwrap().as_ref().map(|(_, _, d)| (d.places.seen, d.places.slots(), d.places.ids.len() - d.places.none))
+    CARD.look(|d| (d.places.seen, d.places.slots(), d.places.ids.len() - d.places.none))
 }
