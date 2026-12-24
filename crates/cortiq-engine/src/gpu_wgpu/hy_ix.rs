@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const SRC: &str = r#"
 struct P { lora: u32, rope: u32, id: u32, ih: u32, ratio: u32, pos: u32, keep: u32, scs: u32,
-           nh: u32, nope: u32, vd: u32, hidden: u32, g0: u32, pad: u32, scale: f32, eps: f32 };
+           nh: u32, nope: u32, vd: u32, hidden: u32, g0: u32, rows: u32, scale: f32, eps: f32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> lin: array<f32>;
 @group(0) @binding(2) var<storage, read> kva: array<f32>;
@@ -25,13 +25,12 @@ struct P { lora: u32, rope: u32, id: u32, ih: u32, ratio: u32, pos: u32, keep: u
 @group(0) @binding(6) var<storage, read> tkn: array<f32>;
 @group(0) @binding(7) var<storage, read_write> lat: array<f32>;
 @group(0) @binding(8) var<storage, read_write> tks: array<f32>;
-@group(0) @binding(9) var<storage, read> kvp: array<f32>;
-@group(0) @binding(10) var<storage, read> kgp: array<f32>;
+@group(0) @binding(9) var<storage, read> kvp: array<vec4<f32>>;
+@group(0) @binding(10) var<storage, read> kgp: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read> kn: array<f32>;
 @group(0) @binding(12) var<storage, read> ape: array<f32>;
 @group(0) @binding(13) var<storage, read_write> gk: array<f32>;
 @group(0) @binding(14) var<storage, read> iq: array<f32>;
-@group(0) @binding(15) var<storage, read> hw: array<vec4<f32>>;
 @group(0) @binding(16) var<storage, read_write> iqr: array<f32>;
 @group(0) @binding(17) var<storage, read_write> hwv: array<f32>;
 @group(0) @binding(18) var<storage, read> iqv: array<vec4<f32>>;
@@ -39,7 +38,6 @@ struct P { lora: u32, rope: u32, id: u32, ih: u32, ratio: u32, pos: u32, keep: u
 @group(0) @binding(20) var<storage, read_write> sc: array<f32>;
 @group(0) @binding(21) var<storage, read_write> sel: array<u32>;
 @group(0) @binding(22) var<storage, read> q: array<f32>;
-@group(0) @binding(23) var<storage, read> wkv: array<f32>;
 @group(0) @binding(24) var<storage, read_write> ql: array<f32>;
 @group(0) @binding(25) var<storage, read> qlv: array<vec4<f32>>;
 @group(0) @binding(26) var<storage, read> latv: array<vec4<f32>>;
@@ -48,6 +46,17 @@ struct P { lora: u32, rope: u32, id: u32, ih: u32, ratio: u32, pos: u32, keep: u
 @group(0) @binding(29) var<storage, read> wkvv: array<vec4<f32>>;
 @group(0) @binding(30) var<storage, read_write> outv: array<f32>;
 
+@group(0) @binding(32) var<storage, read> tksv: array<vec4<f32>>;
+@group(0) @binding(33) var<storage, read_write> kpo: array<f32>;
+@group(0) @binding(34) var<storage, read> kpi: array<vec4<f32>>;
+@group(0) @binding(35) var<storage, read_write> pml: array<vec2<f32>>;
+@group(0) @binding(36) var<storage, read_write> pac: array<vec4<f32>>;
+
+var<workgroup> hist: array<atomic<u32>, 256>;
+var<workgroup> rs_th: u32;
+var<workgroup> rs_need: u32;
+var<workgroup> qw: array<vec4<f32>, 512>;
+var<workgroup> hww: array<f32, 16>;
 var<workgroup> red: array<f32, 256>;
 var<workgroup> redu: array<u32, 256>;
 var<workgroup> row: array<f32, 512>;
@@ -62,18 +71,6 @@ fn sum256(t: u32, v: f32) -> f32 {
         workgroupBarrier();
     }
     let r = red[0];
-    workgroupBarrier();
-    return r;
-}
-
-fn sumu256(t: u32, v: u32) -> u32 {
-    redu[t] = v;
-    workgroupBarrier();
-    for (var st = 128u; st > 0u; st = st >> 1u) {
-        if (t < st) { redu[t] = redu[t] + redu[t + st]; }
-        workgroupBarrier();
-    }
-    let r = redu[0];
     workgroupBarrier();
     return r;
 }
@@ -94,6 +91,30 @@ fn scan256(t: u32, v: u32) -> u32 {
     return r;
 }
 
+// a thread a sixteenth of (a matrix row, a chunk row): `tk` over the input.
+// One thread a matrix row walked its 768 words in turn, 0.2 ms a layer.
+@compute @workgroup_size(256)
+fn hx_key(@builtin(global_invocation_id) g: vec3<u32>) {
+    let h4 = p.hidden / 4u;
+    let n = h4 / 16u;
+    let d = g.x / 16u;
+    let part = g.x % 16u;
+    let a0 = d * h4 + part * n;
+    let b0 = g.y * h4 + part * n;
+    if (a0 >= arrayLength(&tk)) { return; }
+    var a = 0.0;
+    for (var e = 0u; e < n; e = e + 4u) {
+        a = a + dot(tk[a0 + e], x[b0 + e]) + dot(tk[a0 + e + 1u], x[b0 + e + 1u])
+            + dot(tk[a0 + e + 2u], x[b0 + e + 2u]) + dot(tk[a0 + e + 3u], x[b0 + e + 3u]);
+    }
+    kpo[g.y * (arrayLength(&tk) / h4) * 16u + g.x] = a;
+}
+
+fn kp_row(i: u32) -> f32 {
+    let s = kpi[i * 4u] + kpi[i * 4u + 1u] + kpi[i * 4u + 2u] + kpi[i * 4u + 3u];
+    return s.x + s.y + s.z + s.w;
+}
+
 // a workgroup a row: its normed latent, its rotated key and its token key
 @compute @workgroup_size(256)
 fn hx_put(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: vec3<u32>) {
@@ -110,11 +131,9 @@ fn hx_put(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: vec
         lat[at + p.lora + i] = a * s.y - b * s.x;
         lat[at + p.lora + hf + i] = b * s.y + a * s.x;
     }
-    let h4 = p.hidden / 4u;
     var s2 = 0.0;
     for (var d = t; d < p.id; d = d + 256u) {
-        var a = 0.0;
-        for (var e = 0u; e < h4; e = e + 1u) { a = a + dot(tk[d * h4 + e], x[r * h4 + e]); }
+        let a = kp_row(r * p.id + d);
         row[d] = a;
         s2 = s2 + a * a;
     }
@@ -132,12 +151,14 @@ fn hx_pool(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: ve
         var c: array<f32, 8>;
         var mx = -3.0e38;
         for (var s = 0u; s < p.ratio; s = s + 1u) {
-            let kb = (g * p.ratio + s) * p.id;
+            let d4 = p.id / 4u;
+            let kb = (g * p.ratio + s) * d4;
             var a = 0.0;
             var b = ape[s * p.id + d];
-            for (var e = 0u; e < p.id; e = e + 1u) {
-                a = a + kvp[d * p.id + e] * tks[kb + e];
-                b = b + kgp[d * p.id + e] * tks[kb + e];
+            for (var e = 0u; e < d4; e = e + 1u) {
+                let k = tksv[kb + e];
+                a = a + dot(kvp[d * d4 + e], k);
+                b = b + dot(kgp[d * d4 + e], k);
             }
             v[s] = a;
             c[s] = b;
@@ -187,30 +208,44 @@ fn hx_iq(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: vec3
             iqr[at] = iq[at] * s.y + iq[at - hf] * s.x;
         }
     }
-    let h4 = p.hidden / 4u;
     let scl = 1.0 / sqrt(f32(p.ih) * f32(p.id));
-    for (var h = t; h < p.ih; h = h + 256u) {
-        var a = 0.0;
-        for (var e = 0u; e < h4; e = e + 1u) { a = a + dot(hw[h * h4 + e], x[r * h4 + e]); }
-        hwv[r * p.ih + h] = a * scl;
-    }
+    for (var h = t; h < p.ih; h = h + 256u) { hwv[r * p.ih + h] = kp_row(r * p.ih + h) * scl; }
 }
 
-// a thread a (group, row): the score of a complete group before the row's own
+// a thread a (group, row): the score of a complete group before the row's
+// own; the query waits in the workgroup, a group's key is read once
 @compute @workgroup_size(256)
-fn hx_score(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) w: vec3<u32>) {
+fn hx_score(@builtin(local_invocation_index) t: u32, @builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) w: vec3<u32>) {
     let r = w.y;
-    if (g.x >= (p.pos + r) / p.ratio) { return; }
     let d4 = p.id / 4u;
-    let kb = g.x * d4;
-    var s = 0.0;
-    for (var h = 0u; h < p.ih; h = h + 1u) {
-        let qb = (r * p.ih + h) * d4;
-        var a = 0.0;
-        for (var e = 0u; e < d4; e = e + 1u) { a = a + dot(iqv[qb + e], gkv[kb + e]); }
-        s = s + hwv[r * p.ih + h] * max(a, 0.0);
+    let nq = p.ih * d4;
+    for (var i = t; i < nq; i = i + 256u) { qw[i] = iqv[r * nq + i]; }
+    if (t < 16u) {
+        var v = 0.0;
+        if (t < p.ih) { v = hwv[r * p.ih + t]; }
+        hww[t] = v;
     }
-    sc[r * p.scs + g.x] = s;
+    workgroupBarrier();
+    if (g.x >= (p.pos + r) / p.ratio) { return; }
+    let kb = g.x * d4;
+    var a0 = vec4<f32>(0.0);
+    var a1 = vec4<f32>(0.0);
+    var a2 = vec4<f32>(0.0);
+    var a3 = vec4<f32>(0.0);
+    let two = p.ih > 4u;
+    let four = p.ih > 8u;
+    for (var e = 0u; e < d4; e = e + 1u) {
+        let v = gkv[kb + e];
+        a0 = a0 + vec4<f32>(dot(qw[e], v), dot(qw[d4 + e], v), dot(qw[2u * d4 + e], v), dot(qw[3u * d4 + e], v));
+        if (two) { a1 = a1 + vec4<f32>(dot(qw[4u * d4 + e], v), dot(qw[5u * d4 + e], v), dot(qw[6u * d4 + e], v), dot(qw[7u * d4 + e], v)); }
+        if (four) {
+            a2 = a2 + vec4<f32>(dot(qw[8u * d4 + e], v), dot(qw[9u * d4 + e], v), dot(qw[10u * d4 + e], v), dot(qw[11u * d4 + e], v));
+            a3 = a3 + vec4<f32>(dot(qw[12u * d4 + e], v), dot(qw[13u * d4 + e], v), dot(qw[14u * d4 + e], v), dot(qw[15u * d4 + e], v));
+        }
+    }
+    let z = vec4<f32>(0.0);
+    sc[r * p.scs + g.x] = dot(vec4<f32>(hww[0], hww[1], hww[2], hww[3]), max(a0, z)) + dot(vec4<f32>(hww[4], hww[5], hww[6], hww[7]), max(a1, z))
+        + dot(vec4<f32>(hww[8], hww[9], hww[10], hww[11]), max(a2, z)) + dot(vec4<f32>(hww[12], hww[13], hww[14], hww[15]), max(a3, z));
 }
 
 fn okey(f: f32) -> u32 {
@@ -233,19 +268,36 @@ fn hx_select(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: 
     var th = 0u;
     var need = keep;
     if (!all) {
-        var lo = 0u;
-        var hi = 0xFFFFFFFFu;
-        loop {
-            if (lo >= hi) { break; }
-            let mid = lo + ((hi - lo) >> 1u) + 1u;
-            var c = 0u;
-            for (var g = t; g < np; g = g + 256u) { c = c + select(0u, 1u, okey(sc[sb + g]) >= mid); }
-            if (sumu256(t, c) >= keep) { lo = mid; } else { hi = mid - 1u; }
+        // the keep-th largest key a byte at a time, and how many of its
+        // equals are among the keep
+        if (t == 0u) { rs_th = 0u; rs_need = keep; }
+        for (var i = 0u; i < 4u; i = i + 1u) {
+            let sh = 24u - 8u * i;
+            atomicStore(&hist[t], 0u);
+            workgroupBarrier();
+            let top = rs_th;
+            for (var g = t; g < np; g = g + 256u) {
+                let k = okey(sc[sb + g]);
+                if (i == 0u || (k >> (sh + 8u)) == (top >> (sh + 8u))) { atomicAdd(&hist[(k >> sh) & 255u], 1u); }
+            }
+            workgroupBarrier();
+            if (t == 0u) {
+                var left = rs_need;
+                var b = 255u;
+                loop {
+                    let n = atomicLoad(&hist[b]);
+                    if (n >= left || b == 0u) { break; }
+                    left = left - n;
+                    b = b - 1u;
+                }
+                rs_need = left;
+                rs_th = top | (b << sh);
+            }
+            workgroupBarrier();
         }
-        th = lo;
-        var c = 0u;
-        for (var g = t; g < np; g = g + 256u) { c = c + select(0u, 1u, okey(sc[sb + g]) > th); }
-        need = keep - sumu256(t, c);
+        th = rs_th;
+        need = rs_need;
+        workgroupBarrier();
     }
     let per = (np + 255u) / 256u;
     let a = t * per;
@@ -282,45 +334,135 @@ fn hx_select(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: 
     if (t == 0u) { sel[ob + cand] = chosen + npos - tail0; }
 }
 
-// a thread a channel of a (row, head): the query in the caches' coordinates,
-// the scale in it
+// a workgroup a (row, head): the query in the caches' coordinates, the scale
+// in it; a thread four channels over a half of kv_b's key rows
 @compute @workgroup_size(256)
-fn hx_qlat(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) w: vec3<u32>) {
+fn hx_qlat(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: vec3<u32>) {
     let wd = p.lora + p.rope;
-    let l = g.x;
-    if (l >= wd) { return; }
-    let r = w.y / p.nh;
-    let h = w.y % p.nh;
-    let qb = w.y * (p.rope + p.nope);
-    var a = 0.0;
-    if (l < p.lora) {
-        let wb = h * (p.nope + p.vd) * p.lora + l;
-        for (var d = 0u; d < p.nope; d = d + 1u) { a = a + q[qb + p.rope + d] * wkv[wb + d * p.lora]; }
-    } else {
-        let hf = p.rope / 2u;
-        let i = l - p.lora;
-        if (i < hf) {
-            let s = tab[r * hf + i];
-            a = q[qb + i] * s.y - q[qb + hf + i] * s.x;
-        } else {
-            let s = tab[r * hf + i - hf];
-            a = q[qb + i] * s.y + q[qb + i - hf] * s.x;
+    let c4 = p.lora / 4u;
+    let i = w.x + w.y * 32768u;
+    let r = i / p.nh;
+    let h = i % p.nh;
+    if (i >= p.rows * p.nh) { return; }
+    let qb = i * (p.rope + p.nope);
+    let parts = 256u / c4;
+    let c = t % c4;
+    let part = t / c4;
+    let n = (p.nope + parts - 1u) / parts;
+    var a = vec4<f32>(0.0);
+    if (part < parts) {
+        let wb = h * (p.nope + p.vd) * c4 + c;
+        let end = min(p.nope, (part + 1u) * n);
+        var d = part * n;
+        for (; d + 4u <= end; d = d + 4u) {
+            a = a + q[qb + p.rope + d] * wkvv[wb + d * c4] + q[qb + p.rope + d + 1u] * wkvv[wb + (d + 1u) * c4]
+                + q[qb + p.rope + d + 2u] * wkvv[wb + (d + 2u) * c4] + q[qb + p.rope + d + 3u] * wkvv[wb + (d + 3u) * c4];
         }
+        for (; d < end; d = d + 1u) { a = a + q[qb + p.rope + d] * wkvv[wb + d * c4]; }
     }
-    ql[w.y * wd + l] = a * p.scale;
+    mix4[t] = a;
+    workgroupBarrier();
+    if (part == 0u) {
+        for (var o = 1u; o < parts; o = o + 1u) { a = a + mix4[t + o * c4]; }
+        a = a * p.scale;
+        let at = i * wd + c * 4u;
+        ql[at] = a.x;
+        ql[at + 1u] = a.y;
+        ql[at + 2u] = a.z;
+        ql[at + 3u] = a.w;
+    }
+    let hf = p.rope / 2u;
+    for (var k = t; k < hf; k = k + 256u) {
+        let s = tab[r * hf + k];
+        ql[i * wd + p.lora + k] = (q[qb + k] * s.y - q[qb + hf + k] * s.x) * p.scale;
+        ql[i * wd + p.lora + hf + k] = (q[qb + hf + k] * s.y + q[qb + k] * s.x) * p.scale;
+    }
+}
+
+// a workgroup 256 positions of a (row, head): their scores, the stretch's
+// maximum and sum, its mixture not yet divided
+@compute @workgroup_size(256)
+fn hx_part(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: vec3<u32>) {
+    let r = w.x / p.nh;
+    let cand = (p.keep + 1u) * p.ratio;
+    let sb = r * (cand + 1u);
+    let ns = sel[sb + cand];
+    let j0 = w.y * 256u;
+    let nc = (cand + 255u) / 256u;
+    let at = w.x * nc + w.y;
+    let w4 = (p.lora + p.rope) / 4u;
+    let c4 = p.lora / 4u;
+    let qb = w.x * w4;
+    var a = -3.0e38;
+    if (j0 + t < ns) {
+        let kb = sel[sb + j0 + t] * w4;
+        a = 0.0;
+        for (var e = 0u; e < w4; e = e + 4u) {
+            a = a + dot(qlv[qb + e], latv[kb + e]) + dot(qlv[qb + e + 1u], latv[kb + e + 1u])
+                + dot(qlv[qb + e + 2u], latv[kb + e + 2u]) + dot(qlv[qb + e + 3u], latv[kb + e + 3u]);
+        }
+        redu[t] = kb;
+    }
+    red[t] = a;
+    workgroupBarrier();
+    for (var st = 128u; st > 0u; st = st >> 1u) {
+        if (t < st) { red[t] = max(red[t], red[t + st]); }
+        workgroupBarrier();
+    }
+    let m = red[0];
+    workgroupBarrier();
+    var e = 0.0;
+    if (j0 + t < ns) { e = exp(a - m); }
+    prob[t] = e;
+    let z = sum256(t, e);
+    if (t == 0u) { pml[at] = vec2<f32>(m, z); }
+    let parts = 256u / c4;
+    let c = t % c4;
+    let part = t / c4;
+    var acc = vec4<f32>(0.0);
+    if (part < parts && j0 < ns) {
+        let n = min(256u, ns - j0);
+        for (var j = part; j < n; j = j + parts) { acc = acc + prob[j] * latv[redu[j] + c]; }
+    }
+    mix4[t] = acc;
+    workgroupBarrier();
+    if (part == 0u) {
+        for (var o = 1u; o < parts; o = o + 1u) { acc = acc + mix4[t + o * c4]; }
+        pac[at * c4 + c] = acc;
+    }
+}
+
+// a workgroup a (row, head): its stretches together, with the sink
+@compute @workgroup_size(256)
+fn hx_merge(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: vec3<u32>) {
+    let nc = ((p.keep + 1u) * p.ratio + 255u) / 256u;
+    let at = w.x * nc;
+    let sk = sink[w.x % p.nh];
+    var m = sk;
+    for (var i = 0u; i < nc; i = i + 1u) { m = max(m, pml[at + i].x); }
+    var z = exp(sk - m);
+    for (var i = 0u; i < nc; i = i + 1u) { z = z + pml[at + i].y * exp(pml[at + i].x - m); }
+    let c4 = p.lora / 4u;
+    for (var c = t; c < c4; c = c + 256u) {
+        var a = vec4<f32>(0.0);
+        for (var i = 0u; i < nc; i = i + 1u) { a = a + pac[(at + i) * c4 + c] * exp(pml[at + i].x - m); }
+        ol[w.x * c4 + c] = a / z;
+    }
 }
 
 // a workgroup a (row, head): the scores over the row's positions, the
 // softmax with the sink, the latents' mixture
 @compute @workgroup_size(256)
-fn hx_attn(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: vec3<u32>) {
-    let r = w.x / p.nh;
-    let h = w.x % p.nh;
+fn hx_attn(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+    let i = wg.x + wg.y * 32768u;
+    if (i >= p.rows * p.nh) { return; }
+    let r = i / p.nh;
+    let h = i % p.nh;
     let cand = (p.keep + 1u) * p.ratio;
     let sb = r * (cand + 1u);
     let ns = sel[sb + cand];
     let w4 = (p.lora + p.rope) / 4u;
-    let qb = w.x * w4;
+    let qb = i * w4;
     let sk = sink[h];
     var mx = sk;
     for (var j = t; j < ns; j = j + 256u) {
@@ -357,7 +499,7 @@ fn hx_attn(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) w: ve
     workgroupBarrier();
     if (part == 0u) {
         for (var o = 1u; o < parts; o = o + 1u) { acc = acc + mix4[t + o * c4]; }
-        ol[w.x * c4 + c] = acc * iz;
+        ol[i * c4 + c] = acc * iz;
     }
 }
 
@@ -371,13 +513,19 @@ fn hx_out(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) w:
     let wb = (h * (p.nope + p.vd) + p.nope + o % p.vd) * c4;
     let lb = (w.y * p.nh + h) * c4;
     var a = 0.0;
-    for (var l = 0u; l < c4; l = l + 1u) { a = a + dot(wkvv[wb + l], ol_r[lb + l]); }
+    for (var l = 0u; l < c4; l = l + 4u) {
+        a = a + dot(wkvv[wb + l], ol_r[lb + l]) + dot(wkvv[wb + l + 1u], ol_r[lb + l + 1u])
+            + dot(wkvv[wb + l + 2u], ol_r[lb + l + 2u]) + dot(wkvv[wb + l + 3u], ol_r[lb + l + 3u]);
+    }
     outv[w.y * p.nh * p.vd + o] = a;
 }
 @group(0) @binding(31) var<storage, read> ol_r: array<vec4<f32>>;
 "#;
 
 struct Pipes {
+    key: wgpu::ComputePipeline,
+    part: wgpu::ComputePipeline,
+    merge: wgpu::ComputePipeline,
     put: wgpu::ComputePipeline,
     pool: wgpu::ComputePipeline,
     iq: wgpu::ComputePipeline,
@@ -411,6 +559,9 @@ fn pipes(c: &Ctx) -> Option<&'static Pipes> {
                 })
             };
             let p = Pipes {
+                key: mk("hx_key"),
+                part: mk("hx_part"),
+                merge: mk("hx_merge"),
                 put: mk("hx_put"),
                 pool: mk("hx_pool"),
                 iq: mk("hx_iq"),
@@ -435,9 +586,12 @@ pub(crate) fn takes(c: &Ctx, d: &crate::gpu::GraphHyIndexer<'_>, lora: usize, ro
         && d.id % 4 == 0
         && rope % 4 == 0
         && rope <= d.id
-        && hidden % 4 == 0
-        && lora % 4 == 0
-        && (4..=1024).contains(&lora)
+        && hidden % 256 == 0
+        && lora % 16 == 0
+        && (lora + rope) % 16 == 0
+        && (16..=1024).contains(&lora)
+        && [4, 8, 16].contains(&d.ih)
+        && d.ih * d.id <= 2048
         && (1..=8).contains(&d.ratio)
         && d.group_topk > 1
         && d.group_topk * d.ratio <= 2048
@@ -576,9 +730,8 @@ pub(crate) struct Rows<'a> {
     pub k: usize,
     /// The layer's rotary frequencies.
     pub invf: &'a [f32],
-    /// The layer's normed input, kv_a's rows, their normed latents, q_b's
-    /// raw rows, the index queries (written by the caller).
-    pub x: &'a wgpu::Buffer,
+    /// kv_a's rows, their normed latents, q_b's raw rows, the index queries
+    /// (written by the caller, with `keys`).
     pub kva: &'a wgpu::Buffer,
     pub lat: &'a wgpu::Buffer,
     pub q: &'a wgpu::Buffer,
@@ -626,7 +779,7 @@ pub(crate) fn encode(c: &Ctx, enc: &mut wgpu::CommandEncoder, e: &Rows<'_>, out:
         e.vd as u32,
         e.hidden as u32,
         g0 as u32,
-        0,
+        k as u32,
         e.scale.to_bits(),
         e.eps.to_bits(),
     ];
@@ -644,25 +797,69 @@ pub(crate) fn encode(c: &Ctx, enc: &mut wgpu::CommandEncoder, e: &Rows<'_>, out:
         pass.set_bind_group(0, &bind(pipe, pairs), &[]);
         pass.dispatch_workgroups(x as u32, y as u32, 1);
     };
-    run(&pp.put, &[(1, e.lat), (2, e.kva), (3, &tab), (4, e.x), (5, &w.tk), (6, &w.tk_norm), (7, &lat), (8, &tks)], k, 1);
-    if g1 > g0 {
-        let gtab = init(bytemuck::cast_slice(&turns(e.invf, (g0..g1).map(|g| g * w.ratio))), wgpu::BufferUsages::STORAGE);
-        run(&pp.pool, &[(3, &gtab), (8, &tks), (9, &w.kv), (10, &w.kg), (11, &w.k_norm), (12, &w.ape), (13, &gk)], g1 - g0, 1);
-    }
-    let Some(out) = out else { return true };
     let s = |name: &'static str, n: usize| kimi::scratch(c, name, n);
+    let (kp, hp) = (s("hx-kp", k * w.id * 16), s("hx-hp", k * w.ih * 16));
+    run(&pp.put, &[(1, e.lat), (2, e.kva), (3, &tab), (6, &w.tk_norm), (7, &lat), (8, &tks), (34, &kp)], k, 1);
+    let pool = |run: &mut dyn FnMut(&wgpu::ComputePipeline, &[(u32, &wgpu::Buffer)], usize, usize)| {
+        if g1 > g0 {
+            let gtab = init(bytemuck::cast_slice(&turns(e.invf, (g0..g1).map(|g| g * w.ratio))), wgpu::BufferUsages::STORAGE);
+            run(&pp.pool, &[(3, &gtab), (9, &w.kv), (10, &w.kg), (11, &w.k_norm), (12, &w.ape), (13, &gk), (32, &tks)], g1 - g0, 1);
+        }
+    };
+    let Some(out) = out else {
+        pool(&mut run);
+        return true;
+    };
     let iqr = s("hx-iqr", k * w.ih * w.id);
     let hwv = s("hx-hwv", k * w.ih);
     let sc = s("hx-sc", k * scs);
     let sel = s("hx-sel", k * (w.dense() + 1));
     let ql = s("hx-ql", k * e.nh * wd);
     let ol = s("hx-ol", k * e.nh * e.lora);
-    run(&pp.iq, &[(3, &tab), (4, e.x), (14, e.iq), (15, &w.hw), (16, &iqr), (17, &hwv)], k, 1);
+    let heads = k * e.nh;
+    run(&pp.iq, &[(3, &tab), (14, e.iq), (16, &iqr), (17, &hwv), (34, &hp)], k, 1);
+    run(&pp.qlat, &[(3, &tab), (22, e.q), (24, &ql), (29, &w.wkv)], heads.min(32_768), heads.div_ceil(32_768));
+    pool(&mut run);
     run(&pp.score, &[(17, &hwv), (18, &iqr), (19, &gk), (20, &sc)], scs.div_ceil(256), k);
     run(&pp.select, &[(20, &sc), (21, &sel)], k, 1);
-    run(&pp.qlat, &[(3, &tab), (22, e.q), (23, &w.wkv), (24, &ql)], wd.div_ceil(256), k * e.nh);
-    run(&pp.attn, &[(21, &sel), (25, &ql), (26, &lat), (27, &w.sink), (28, &ol)], k * e.nh, 1);
+    if k <= FEW {
+        // a stretch of 256 positions a workgroup: one a head left most of
+        // the card without work
+        let nc = w.dense().div_ceil(256);
+        let (pml, pac) = (s("hx-pml", heads * nc * 2), s("hx-pac", heads * nc * e.lora));
+        run(&pp.part, &[(21, &sel), (25, &ql), (26, &lat), (35, &pml), (36, &pac)], heads, nc);
+        run(&pp.merge, &[(27, &w.sink), (28, &ol), (35, &pml), (36, &pac)], heads, 1);
+    } else {
+        run(&pp.attn, &[(21, &sel), (25, &ql), (26, &lat), (27, &w.sink), (28, &ol)], heads.min(32_768), heads.div_ceil(32_768));
+    }
     run(&pp.out, &[(29, &w.wkv), (31, &ol), (30, out)], (e.nh * e.vd).div_ceil(256), k);
+    true
+}
+
+/// The rows whose attention is split over stretches of positions.
+const FEW: usize = 8;
+
+/// The rows' token keys and (`past`) head weights over the layer's normed
+/// input `x`, in sixteenths: encoded beside the layer's first projections,
+/// `encode` adds them up.
+pub(crate) fn keys(c: &Ctx, enc: &mut wgpu::CommandEncoder, w: &Weights, hidden: usize, k: usize, x: &wgpu::Buffer, past: bool) -> bool {
+    let Some(pp) = pipes(c) else { return false };
+    let mut words = [0u32; 16];
+    words[11] = hidden as u32;
+    let u = kimi::uniform16(c, words);
+    let mut pass = begin_pass(enc);
+    pass.set_pipeline(&pp.key);
+    let layout = pp.key.get_bind_group_layout(0);
+    for (m, rows, name) in [(&w.tk, w.id, "hx-kp"), (&w.hw, w.ih, "hx-hp")].into_iter().take(1 + usize::from(past)) {
+        let to = kimi::scratch(c, name, k * rows * 16);
+        let g = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hx-key"),
+            layout: &layout,
+            entries: &[(0, &u), (4, x), (5, m), (33, &to)].map(|(i, b)| wgpu::BindGroupEntry { binding: i, resource: b.as_entire_binding() }),
+        });
+        pass.set_bind_group(0, &g, &[]);
+        pass.dispatch_workgroups((rows * 16).div_ceil(256) as u32, k as u32, 1);
+    }
     true
 }
 

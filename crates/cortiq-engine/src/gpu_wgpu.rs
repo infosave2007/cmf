@@ -19867,7 +19867,7 @@ fn rb_rope(head: u32, t: u32, lane: u32) {
 @compute @workgroup_size(32)
 fn rope_xb(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let head = wid.x;
-    let t = wid.y;
+    let t = wid.y + rb_p.tok; // tok: the first row of this dispatch
     let lane = lid.x;
     let nh = rb_p.nh;
     let hd = rb_p.hd;
@@ -33079,6 +33079,14 @@ pub fn forward_token_graph(
                         let qrows = nh * hd;
                         let bkey = |site: u32| Some((kv_id, layer_base + li, site));
                         let mut qlat_rows: Option<(wgpu::Buffer, usize)> = None;
+                        // Hy4-flash's sparse layers past their dense range
+                        let hy_past = hy_ix_m.get(&li).is_some_and(|(_, w)| position + 1 > w.dense());
+                        if let Some((_, w)) = hy_ix_m.get(&li) {
+                            if !hy_ix::keys(c, &mut enc, w, hidden, 1, &n1, hy_past) {
+                                graph_decline("Hy4-flash indexer kernels unavailable");
+                                return token_graph_outcome(o1_started || state_started, false);
+                            }
+                        }
                         match (qa, la) {
                             (Some((qam, rank)), crate::gpu::GraphAttn::Mla { q_a_norm: Some(qn), .. }) => {
                                 // the low-rank query: q_a, its rows normed, q_b over them
@@ -33086,24 +33094,28 @@ pub fn forward_token_graph(
                                 let qa_b = kimi::scratch(c, "mla-qa", *rank);
                                 let qlat = kimi::scratch(c, "mla-qlat", *rank);
                                 let qn_b = stor(bytemuck::cast_slice::<f32, u8>(qn));
+                                // the two chains side by side: neither waits for the other
                                 mv_c(&mut enc, li, 6, qam, &n1, &qa_b, *rank, hidden);
+                                mv_c(&mut enc, li, 2, wk, &n1, &kva, md.kva_rows(), hidden);
                                 if !kimi::encode_mla_lat(c, &mut enc, bkey(7), &qd, eps, 1, &qa_b, &qn_b, &qlat) {
                                     graph_decline("MLA kernels unavailable");
                                     return token_graph_outcome(o1_started || state_started, false);
                                 }
-                                mv_c(&mut enc, li, 1, wq, &qlat, &qraw, qrows, *rank);
                                 qlat_rows = Some((qlat, *rank));
                             }
-                            _ => mv_c(&mut enc, li, 1, wq, &n1, &qraw, qrows, hidden),
+                            _ => {
+                                mv_c(&mut enc, li, 1, wq, &n1, &qraw, qrows, hidden);
+                                mv_c(&mut enc, li, 2, wk, &n1, &kva, md.kva_rows(), hidden);
+                            }
                         }
-                        mv_c(&mut enc, li, 2, wk, &n1, &kva, md.kva_rows(), hidden);
                         let kvn_b = stor(bytemuck::cast_slice(kvn));
                         if !kimi::encode_mla_lat(c, &mut enc, bkey(3), &md, eps, 1, &kva, &kvn_b, &lat) {
                             graph_decline("MLA kernels unavailable");
                             return token_graph_outcome(o1_started || state_started, false);
                         }
-                        // Hy4-flash's sparse layers past their dense range
-                        let hy_past = hy_ix_m.get(&li).is_some_and(|(_, w)| position + 1 > w.dense());
+                        if let Some((qlat, rank)) = qlat_rows.as_ref() {
+                            mv_c(&mut enc, li, 1, wq, qlat, &qraw, qrows, *rank);
+                        }
                         if !hy_past {
                             mv_c(&mut enc, li, 4, wv, &lat, &kvbo, md.kvb_rows(), md.lora);
                             if !kimi::encode_mla_kv(c, &mut enc, bkey(5), &md, 1, &kva, &kvbo, &kb, &vb) {
@@ -33132,7 +33144,6 @@ pub fn forward_token_graph(
                                 pos: position,
                                 k: 1,
                                 invf: g.invf,
-                                x: &n1,
                                 kva: &kva,
                                 lat: &lat,
                                 q: &qraw,
@@ -33639,6 +33650,13 @@ pub fn forward_token_graph(
                         // GQA-shared 64-position split (`gqa_attend_part_xg`)
                         // for every ungated layer it can serve; its chunk
                         // length rides to the merge in word 10.
+                        // Hy4-flash's 256-wide values past 64 positions too: one
+                        // workgroup a head walked its window chunk after chunk
+                        // (2.9 ms of a token at 100 positions, 11.1 at 1,100).
+                        let hy_wide = n > 64
+                            && g.dv <= 256
+                            && matches!(la, crate::gpu::GraphAttn::Mla { hy: Some(_), .. })
+                            && std::env::var("CMF_HY4_WGPU_SPLIT").as_deref() != Ok("0");
                         let xg = gx
                             .part_g
                             .as_ref()
@@ -33648,8 +33666,7 @@ pub fn forward_token_graph(
                                     && nh / g.nkv <= 8
                                     && hd % 4 == 0
                                     && hd <= 256
-                                    && g.dv <= 128
-                                && g.dv % 4 == 0
+                                    && (g.dv <= 128 || hy_wide)
                                     && g.dv % 4 == 0
                             });
                         // Gemma-4: the GQA-shared 64-position split with
@@ -33703,7 +33720,9 @@ pub fn forward_token_graph(
                                 0,
                             ]),
                         );
-                        let invf_l = stor(bytemuck::cast_slice(g.invf));
+                        // a prompt with pictures: this place's own angles (Hy4-flash)
+                        let turned = crate::hy4::picture_invf(g.invf, position).filter(|_| matches!(la, crate::gpu::GraphAttn::Mla { hy: Some(_), .. }));
+                        let invf_l = stor(bytemuck::cast_slice(turned.as_deref().unwrap_or(g.invf)));
                         let sink_b = g
                             .sink
                             .map(|sk| stor(bytemuck::cast_slice(sk)))
@@ -39931,7 +39950,14 @@ pub fn forward_batch_graph_at(
                 // "qkv" = the input norm and the q, k and v projections.
                 bts!(enc, 4);
                 let mut qlat_rows: Option<(wgpu::Buffer, usize)> = None;
-                let mut hy_past = false;
+                // Hy4-flash's sparse layers once a row is past their dense range
+                let hy_past = hy_ix_bm.get(&li).is_some_and(|(_, w)| positions[k - 1] + 1 > w.dense());
+                if let Some((_, w)) = hy_ix_bm.get(&li) {
+                    if !hy_ix::keys(c, &mut enc, w, hidden, k, &n1, hy_past) {
+                        bgraph_refused("Hy4-flash indexer kernels unavailable");
+                        return batch_outcome(o1_started || state_started, false);
+                    }
+                }
                 match (qa, la) {
                     (Some((qam, rank)), crate::gpu::GraphAttn::Mla { q_a_norm: Some(qn), .. }) => {
                         // the low-rank query: q_a of every row, the rows'
@@ -39964,8 +39990,6 @@ pub fn forward_batch_graph_at(
                         bgraph_refused("MLA kernels unavailable");
                         return batch_outcome(o1_started || state_started, false);
                     }
-                    // Hy4-flash's sparse layers once a row is past their dense range
-                    hy_past = hy_ix_bm.get(&li).is_some_and(|(_, w)| positions[k - 1] + 1 > w.dense());
                     if !hy_past {
                         ematb(&mut enc, wv, &lat, &kvbo, md.kvb_rows(), md.lora);
                         if !kimi::encode_mla_kv(c, &mut enc, None, &md, k, &kva, &kvbo, &kb_b, &vb_b) {
@@ -39992,7 +40016,6 @@ pub fn forward_batch_graph_at(
                             pos: positions[0],
                             k,
                             invf: g.invf,
-                            x: &n1,
                             kva: &kva,
                             lat: &lat,
                             q: &qraw_b,
@@ -40811,7 +40834,7 @@ pub fn forward_batch_graph_at(
                         .ok()
                         .and_then(|v| v.parse::<f32>().ok())
                         .map_or(8.0f32, |v| v.clamp(0.0, 10.0));
-                    let rope_u = unif(&rope_uniform_words(
+                    let rope_words = rope_uniform_words(
                         nh,
                         g.nkv,
                         hd,
@@ -40821,7 +40844,12 @@ pub fn forward_batch_graph_at(
                         eps,
                         0,
                         g.rope_scale,
-                    ));
+                    );
+                    let rope_u = unif(&rope_words);
+                    let hy_turned: Vec<Vec<f32>> = match la {
+                        crate::gpu::GraphAttn::Mla { hy: Some(_), .. } => positions.iter().map_while(|&p| crate::hy4::picture_invf(g.invf, p)).collect(),
+                        _ => Vec::new(),
+                    };
                     let kvx_u = unif(&[
                         g.nkv as u32,
                         hd as u32,
@@ -40852,8 +40880,21 @@ pub fn forward_batch_graph_at(
                     );
                     let mut pass = begin_pass(&mut enc);
                     pass.set_pipeline(&xb.rope);
+                    if !hy_turned.is_empty() {
+                        // a prompt with pictures: a row a dispatch, by its place's angles
+                        for (i, table) in hy_turned.iter().enumerate() {
+                            let mut words = rope_words;
+                            words[7] = i as u32;
+                            let (table, u) = (stor(bytemuck::cast_slice(table)), unif(&words));
+                            let row = [(10, &qraw_b), (11, &kb_b), (12, &qall), (13, &qnw), (14, &knw), (15, &table), (16, &u)];
+                            pass.set_bind_group(0, &bind_pairs(c, &xb.rope_l, &row), &[]);
+                            pass.dispatch_workgroups((nh + g.nkv) as u32, 1, 1);
+                        }
+                    }
                     pass.set_bind_group(0, &bg_rope, &[]);
-                    pass.dispatch_workgroups((nh + g.nkv) as u32, k as u32, 1);
+                    if hy_turned.is_empty() {
+                        pass.dispatch_workgroups((nh + g.nkv) as u32, k as u32, 1);
+                    }
                     state_started = true;
                     // The O(1) seal's query trace: every row's rotated query at once.
                     if let Some(cb) = o1_qcap_buffer(c, layer_base + li, &positions[..k], nh * hd) {

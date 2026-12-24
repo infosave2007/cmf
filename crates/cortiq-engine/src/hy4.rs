@@ -214,6 +214,17 @@ pub(crate) fn picture_turns(invf: &[f32], positions: impl Iterator<Item = usize>
     })
 }
 
+/// The frequencies that turn position `pos` by its place's angles in a
+/// kernel that multiplies them by the position, when the call's prompt has
+/// pictures.
+pub(crate) fn picture_invf(invf: &[f32], pos: usize) -> Option<Vec<f32>> {
+    PICS.with(|p| {
+        let p = p.borrow();
+        let at = p.as_deref()?.place(pos);
+        Some(invf.iter().enumerate().map(|(i, &f)| (at[axis(i, invf.len())] as f64 * f as f64 / pos.max(1) as f64) as f32).collect())
+    })
+}
+
 /// One identity hyper-connection: `[2·hc, hc·dim]` mixes, their bases and
 /// the two group scales.
 pub struct Hc {
@@ -2065,7 +2076,8 @@ fn read_ahead(model: &std::sync::Weak<CmfModel>, names: &[String]) -> Option<usi
                     let Some(m) = model.upgrade() else { return };
                     let Ok(b) = m.tensor_bytes(&names[i]) else { return };
                     let b = &b[at..(at + PIECE).min(b.len())];
-                    crate::expert_store::rows_will_need(&m, std::iter::once(b));
+                    // the kernel takes one read-ahead's worth of each request
+                    crate::expert_store::rows_will_need(&m, b.chunks(128 << 10));
                     std::hint::black_box(b.iter().step_by(4096).fold(0u8, |a, &v| a ^ v));
                 }
             });

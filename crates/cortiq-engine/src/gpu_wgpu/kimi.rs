@@ -123,7 +123,7 @@ pub(crate) fn scratch(c: &Ctx, name: &'static str, words: usize) -> wgpu::Buffer
 /// rewritten, so two uses in one submit cannot see each other's values.
 static UNIFORMS: Mutex<Option<HashMap<[u32; 16], wgpu::Buffer>>> = Mutex::new(None);
 
-fn uniform16(c: &Ctx, v: [u32; 16]) -> wgpu::Buffer {
+pub(crate) fn uniform16(c: &Ctx, v: [u32; 16]) -> wgpu::Buffer {
     let mut g = UNIFORMS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
     if let Some(b) = m.get(&v) {
