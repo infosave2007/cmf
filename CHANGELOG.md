@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.68] — 2026-12-24
+
+### Added
+- NVIDIA Nemotron Labs Dory 2.0 4B (`dory2`): the looped hybrid of Gated DeltaProduct and attention layers, one to four loops, on
+  the processor, CUDA, Vulkan and Metal, in `q8_2f` and `q4tp`. `cortiq convert` packs the release and `quantize-gptq` makes the
+  4-bit file; the loop conditioning is stored as tables, 92 M parameters less. [docs/DORY2.md](docs/DORY2.md)
+- `cortiq serve` answers several Dory 2.0 conversations in common passes: on an RTX 3060 through CUDA the 4-bit file gives
+  82 tok/s to one request and 310 to eight together. The end of every turn is marked, so the next one reads only what is new.
+- `cortiq dory-turbo` takes a Dory 2.0 file: a far field with 2,048 chosen exact rows and a prompt read in one loop
+  (`--full-tail`). On CUDA the card holds 3.7 GB from 16,000 to 64,000 tokens.
+
+### Fixed
+- The sealed decode of a Dory 1.0 turbo file on CUDA launched three kernels with fewer arguments than they take.
+
 ## [0.9.67] — 2026-12-24
 
 ### Added
@@ -5141,7 +5155,7 @@ perplexity is unchanged (25.833 / 25.724 / 5.586).
   an expert another had just overwritten.
 
 ### Models
-- [DeepSeek-V4.1-Flash-1017](https://huggingface.co/infosave/DeepSeek-V4.1-Flash-1017-cmf):
+- DeepSeek-V4.1-Flash-1017 (no longer published):
   single-file `fp4` (497.0 GB, bit-exact routed experts), `q4tp` (498.8 GB)
   and `q2tp` CMF files.
 

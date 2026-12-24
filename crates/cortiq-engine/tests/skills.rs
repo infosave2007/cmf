@@ -45,6 +45,7 @@ fn arch() -> ModelArch {
         glm5_next: None,
         block_diffusion: None,
         dory: None,
+        dory2: None,
         deepseek_v41: None,
         anchor_core: None,
         linear_core: None,

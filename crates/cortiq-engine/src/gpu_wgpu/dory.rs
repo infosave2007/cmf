@@ -743,6 +743,11 @@ struct FarPipes {
     ogate: Pipe,
 }
 
+/// The sums and maxima over a workgroup's lanes that the kernels of both Dorys call.
+pub(super) fn reductions(sg: bool) -> String {
+    format!("{}{REDUCE_TREE}", if sg { REDUCE_SG } else { REDUCE_TREE32 })
+}
+
 static PIPES: crate::gpu_wgpu::PerDev<Option<Pipes>> = crate::gpu_wgpu::PerDev::new();
 
 fn pipes(c: &Ctx) -> Option<&'static Pipes> {
@@ -810,16 +815,23 @@ fn pipes(c: &Ctx) -> Option<&'static Pipes> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Codec {
+pub(crate) enum Codec {
     Q4,
     Q8,
 }
 
-struct Mat {
-    buf: wgpu::Buffer,
+pub(crate) struct Mat {
+    pub buf: wgpu::Buffer,
     codec: Codec,
-    rows: usize,
-    cols: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl Mat {
+    /// A buffer of numbers for kernels of the caller's.
+    pub(super) fn plain(buf: wgpu::Buffer, rows: usize, cols: usize) -> Self {
+        Self { buf, codec: Codec::Q8, rows, cols }
+    }
 }
 
 struct AttnDev {
@@ -856,11 +868,11 @@ struct Slot {
 }
 
 #[derive(Clone)]
-struct Step {
-    pipe: wgpu::ComputePipeline,
-    bg: wgpu::BindGroup,
-    x: u32,
-    y: u32,
+pub(crate) struct Step {
+    pub pipe: wgpu::ComputePipeline,
+    pub bg: wgpu::BindGroup,
+    pub x: u32,
+    pub y: u32,
     /// Its stage in `CMF_DORY_KEEP`.
     kind: Kind,
 }
@@ -1016,7 +1028,7 @@ static DEVICES: Mutex<Option<HashMap<u64, Device>>> = Mutex::new(None);
 #[allow(clippy::type_complexity)]
 static WEIGHTS: Mutex<Option<HashMap<usize, (std::sync::Arc<Vec<LayerDev>>, std::sync::Arc<Mat>)>>> = Mutex::new(None);
 
-fn buf(c: &Ctx, label: &str, bytes: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+pub(super) fn buf(c: &Ctx, label: &str, bytes: usize, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     c.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: bytes.max(16) as u64,
@@ -1025,17 +1037,17 @@ fn buf(c: &Ctx, label: &str, bytes: usize, usage: wgpu::BufferUsages) -> wgpu::B
     })
 }
 
-const STORE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+pub(super) const STORE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
 
-fn store_f32(c: &Ctx, label: &str, v: &[f32]) -> wgpu::Buffer {
+pub(super) fn store_f32(c: &Ctx, label: &str, v: &[f32]) -> wgpu::Buffer {
     let b = buf(c, label, v.len() * 4, STORE);
     c.queue.write_buffer(&b, 0, bytemuck::cast_slice(v));
     b
 }
 
-fn upload(c: &Ctx, t: &crate::qtensor::QTensor, pending: &mut u64) -> Option<Mat> {
+pub(super) fn upload(c: &Ctx, t: &crate::qtensor::QTensor, pending: &mut u64) -> Option<Mat> {
     let codec = if t.q4tp_mapped().is_some() {
         Codec::Q4
     } else if t.q8_2f_codes().is_some() {
@@ -1223,7 +1235,7 @@ impl Device {
     }
 }
 
-fn mv_steps(c: &'static Ctx, xs: &wgpu::Buffer, cols: usize, mats: &[(&Mat, &wgpu::Buffer)]) -> Option<Vec<Step>> {
+pub(super) fn mv_steps(c: &'static Ctx, xs: &wgpu::Buffer, cols: usize, mats: &[(&Mat, &wgpu::Buffer)]) -> Option<Vec<Step>> {
     let mut out = Vec::new();
     let codec = mats[0].0.codec;
     if mats.iter().all(|m| m.0.codec == codec) && mats.len() <= 3 {
@@ -1243,7 +1255,7 @@ fn mv_steps(c: &'static Ctx, xs: &wgpu::Buffer, cols: usize, mats: &[(&Mat, &wgp
     Some(out)
 }
 
-fn mv_one(c: &'static Ctx, m: &Mat, xs: &wgpu::Buffer, y: &wgpu::Buffer) -> Option<Step> {
+pub(super) fn mv_one(c: &'static Ctx, m: &Mat, xs: &wgpu::Buffer, y: &wgpu::Buffer) -> Option<Step> {
     match m.codec {
         Codec::Q4 => {
             if let Some((p, bg, x)) = dense_mv::sg_prep(c, xs, m.cols, &[(&m.buf, y, m.rows)]) {
@@ -1266,7 +1278,7 @@ fn mv_one(c: &'static Ctx, m: &Mat, xs: &wgpu::Buffer, y: &wgpu::Buffer) -> Opti
     }
 }
 
-fn mm_one(c: &'static Ctx, m: &Mat, xs: &wgpu::Buffer, y: &wgpu::Buffer, k: usize) -> Option<Step> {
+pub(super) fn mm_one(c: &'static Ctx, m: &Mat, xs: &wgpu::Buffer, y: &wgpu::Buffer, k: usize) -> Option<Step> {
     let (pipe, bg, a, b) = match m.codec {
         Codec::Q4 => dense_batch::q4tp_mm_r_prep(c, &m.buf, xs, y, m.rows, m.cols, k)?,
         Codec::Q8 => gemma_batch::q82_mm_prep(c, &m.buf, xs, y, m.rows, m.cols, k)?,

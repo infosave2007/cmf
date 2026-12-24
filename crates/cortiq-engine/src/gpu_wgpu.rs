@@ -102,6 +102,7 @@ pub(crate) mod vit;
 pub(crate) mod muse_vit;
 pub(crate) mod gigaam;
 pub(crate) mod dory;
+pub(crate) mod dory2;
 /// Inkling-2-Mini's resident stack.
 pub(crate) mod inkling;
 /// Mistral 5 / NemoChonk (`mistral_large5`) stack.

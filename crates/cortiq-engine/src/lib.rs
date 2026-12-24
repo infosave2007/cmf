@@ -13,6 +13,9 @@ pub mod dflash;
 pub mod dit;
 pub mod dsv4;
 pub mod dory;
+pub mod dory2;
+#[cfg_attr(not(any(feature = "gpu", target_os = "macos")), allow(dead_code))]
+mod dory2_dev;
 pub mod dsv41;
 pub mod dsv41_encoding;
 pub mod dsv41_vision;
@@ -110,6 +113,8 @@ pub mod nystrom;
 #[cfg(target_os = "android")]
 pub mod npu;
 pub mod pin;
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+mod passes;
 pub mod pipeline;
 /// Gradium Phonon text-to-speech execution for self-contained CMF packages.
 #[cfg(feature = "phonon")]

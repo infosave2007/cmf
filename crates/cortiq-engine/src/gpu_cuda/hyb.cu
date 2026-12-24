@@ -1033,6 +1033,31 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
 #endif
 }
 
+// An output (element `at`, matrix row r) of a job that does not end in plain f32 rows; true when it is written:
+//   0x4000   a bf16 row, the next launch's first input plane
+// and as the next launch's two planes (y = p0, res = p1):
+//   0x8000   squared ReLU, under the soft clamp `lim` when it is not 0
+//   0x20000  times the matrix row's factor ocf[r]
+//   0x40000  plus the f32 rows ocf[at]
+__device__ __forceinline__ bool put_as(const HyJob& jb, size_t at, int r, float v)
+{
+    if (!(jb.kind & 0x6C000)) return false;
+    if (jb.kind & 0x4000) {
+        ((u16*)jb.y)[at] = f2bf(v);
+        return true;
+    }
+    if (jb.kind & 0x8000) {
+        const float c = jb.lim > 0.0f ? jb.lim * tanhf(v / jb.lim) : v;
+        v = c > 0.0f ? c * c : 0.0f;
+    } else if (jb.kind & 0x20000) {
+        v = __fmul_rn(v, ((const float*)jb.ocf)[r]);
+    } else {
+        v = __fadd_rn(v, ((const float*)jb.ocf)[at]);
+    }
+    put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, v);
+    return true;
+}
+
 // A tile launch's block after its warps' partials: they are summed in order and written as the job asks.
 template <int NT, int TB, int KS>
 __device__ __forceinline__ void mmp_out(const float (*part)[TB][NT][32][2], const HyJob& jb, int tile0, int rows, int nrows)
@@ -1092,18 +1117,7 @@ __device__ __forceinline__ void mmp_out(const float (*part)[TB][NT][32][2], cons
 #pragma unroll
         for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][b][t][ln][i]);
         const size_t at = (size_t)j * jb.ystride + r;
-        // kind bit 0x4000: bf16 rows out, the next launch's first input plane
-        if (jb.kind & 0x4000) {
-            ((u16*)jb.y)[at] = f2bf(v);
-            continue;
-        }
-        // kind bit 0x8000: clamped squared ReLU -> dual bf16 planes (y = p0, res = p1, lim = clamp_scale)
-        if (jb.kind & 0x8000) {
-            const float c = jb.lim * tanhf(v / jb.lim);
-            const float yv = c > 0.0f ? c * c : 0.0f;
-            put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, yv);
-            continue;
-        }
+        if (put_as(jb, at, r, v)) continue;
         y[at] = res ? __fadd_rn(res[at], v) : v;
     }
 }
@@ -1857,16 +1871,7 @@ __device__ __forceinline__ void hy_i8_wmma_body(const HyJob* __restrict__ jobs, 
         for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][t][rl][jj]);
         v = __fmul_rn(v, rs[r]);
         const size_t at = (size_t)jrow * jb.ystride + r;
-        if (jb.kind & 0x4000) {
-            ((u16*)jb.y)[at] = f2bf(v);
-            continue;
-        }
-        if (jb.kind & 0x8000) {
-            const float c = jb.lim * tanhf(v / jb.lim);
-            const float yv = c > 0.0f ? c * c : 0.0f;
-            put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, yv);
-            continue;
-        }
+        if (put_as(jb, at, r, v)) continue;
         float* y = (float*)jb.y;
         const float* res = (const float*)jb.res;
         y[at] = res ? __fadd_rn(res[at], v) : v;
@@ -2098,16 +2103,7 @@ __device__ __forceinline__ void hy_i8_wmma1_body(const HyJob* __restrict__ jobs,
         for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][t][rl][jj]);
         v = __fmul_rn(v, rs[r]);
         const size_t at = (size_t)jrow * jb.ystride + r;
-        if (jb.kind & 0x4000) {
-            ((u16*)jb.y)[at] = f2bf(v);
-            continue;
-        }
-        if (jb.kind & 0x8000) {
-            const float c = jb.lim * tanhf(v / jb.lim);
-            const float yv = c > 0.0f ? c * c : 0.0f;
-            put3((u16*)jb.y, (u16*)jb.res, (u16*)jb.res, at, yv);
-            continue;
-        }
+        if (put_as(jb, at, r, v)) continue;
         float* y = (float*)jb.y;
         const float* res = (const float*)jb.res;
         y[at] = res ? __fadd_rn(res[at], v) : v;

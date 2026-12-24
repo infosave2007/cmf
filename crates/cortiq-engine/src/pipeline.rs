@@ -262,6 +262,8 @@ pub struct Pipeline {
     /// layout, so it has a dedicated executor and state tuple.
     /// Dory: a looped normalized GPT, its weights and KV state (`dory`).
     pub dory: Option<Box<(crate::dory::Dory, crate::dory::DoryState)>>,
+    /// Dory 2.0's looped hybrid stack (`dory2`).
+    pub dory2: Option<Box<(crate::dory2::Dory2, crate::dory2::Dory2State)>>,
     pub dsv41: Option<
         Box<(
             crate::dsv41::Dsv41Globals,
@@ -764,6 +766,9 @@ impl Drop for Pipeline {
         let _ = crate::gpu_metal::wait_replay();
         crate::gpu::kv_mirror_drop(self.graph_kv_id);
         // before its card plan: the resident graph's sequence goes too
+        if self.dory2.is_some() {
+            crate::gpu::dory2_drop(self.graph_kv_id);
+        }
         crate::gpu::graph_kv_reset(self.graph_kv_id);
         self.drop_turn_marks();
         if self.gpu_plan.is_some() {
@@ -779,10 +784,19 @@ impl Drop for Pipeline {
         // this pipeline's sequence id.  Release that sequence image when a
         // pooled pipeline is dropped; the weights go with their last pipeline
         // (`EmbryoGraphModel`).
+        if self.dory2.is_some() {
+            crate::gpu::dory2_drop(self.graph_kv_id);
+        }
         crate::gpu::graph_kv_reset(self.graph_kv_id);
         self.drop_turn_marks();
         crate::gpu::card_plan_set(self.graph_kv_id, None);
     }
+}
+
+/// Guessed rows an answer's step of Dory 2.0 takes along at most; `CMF_DORY_DRAFTS=0` turns them off.
+fn dory2_draft_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CMF_DORY_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(7).min(7))
 }
 
 /// Model weights. Matrices are `QTensor` (owned f32 for small models
@@ -2638,6 +2652,7 @@ impl Pipeline {
             && self.dsv4.is_none()
             && self.dsv41.is_none()
             && self.dory.is_none()
+            && self.dory2.is_none()
             && self.qwen4_exp.is_none()
             && self.glm5_next.is_none()
             && self.hy4.is_none()
@@ -2912,6 +2927,10 @@ impl Pipeline {
             b.1.clear();
             crate::gpu::dory_reset(self.graph_kv_id);
         }
+        if let Some(b) = &mut self.dory2 {
+            b.1.clear();
+            crate::gpu::dory2_reset(self.graph_kv_id);
+        }
         crate::gpu::graph_kv_reset(self.graph_kv_id);
         // the card's GDN snapshot went with the sequence's states
         self.gdn_snap = None;
@@ -2947,7 +2966,7 @@ impl Pipeline {
         if let Some(b) = &self.glm_loop {
             return b.3.pos >= reuse_from;
         }
-        if self.dory.is_some() || self.graph_prefill_preferred() {
+        if self.dory.is_some() || self.dory2.is_some() || self.graph_prefill_preferred() {
             return true;
         }
         let kv_id = self.graph_kv_id;
@@ -5161,6 +5180,7 @@ impl Pipeline {
             g4e: None,
             dsv4: None,
             dory: None,
+            dory2: None,
             dsv41: None,
             dsv41_vision: None,
             dsv41_prefill: None,
@@ -5353,6 +5373,9 @@ impl Pipeline {
         if self.dory.is_some() {
             return crate::gpu::dory_kv_bytes(self.graph_kv_id).map(|b| (0, b));
         }
+        if self.dory2.is_some() {
+            return crate::gpu::dory2_kv_bytes(self.graph_kv_id);
+        }
         crate::gpu::embryo_device_state_bytes(self.graph_kv_id)
     }
 
@@ -5378,6 +5401,10 @@ impl Pipeline {
     pub fn try_set_o1(&mut self, cfg: Option<crate::nystrom::O1Cfg>) -> Result<(), String> {
         // Dory runs its own stack: the far field goes on its full layers.
         if let Some(b) = &mut self.dory {
+            b.0.o1 = cfg.map(|c| crate::dory::DoryO1 { m: c.m, w: c.w, sink: c.sink, seal: (c.w + c.sink + 16).max(8192) });
+            return Ok(());
+        }
+        if let Some(b) = &mut self.dory2 {
             b.0.o1 = cfg.map(|c| crate::dory::DoryO1 { m: c.m, w: c.w, sink: c.sink, seal: (c.w + c.sink + 16).max(8192) });
             return Ok(());
         }
@@ -5706,6 +5733,7 @@ impl Pipeline {
             && self.gdn_cfg.is_some()
             && self.o1_cfg.is_none()
             && self.dory.is_none()
+            && self.dory2.is_none()
             && self.dsv41.is_none()
             && self.qwen4_exp.is_none()
             && self.glm5_next.is_none()
@@ -6563,7 +6591,7 @@ impl Pipeline {
         if let Some(why) = self.o1_refusal() {
             return Err(why);
         }
-        if self.qwen4_exp.is_some() || self.dory.is_some() || self.attn_softcap > 0.0 {
+        if self.qwen4_exp.is_some() || self.dory.is_some() || self.dory2.is_some() || self.attn_softcap > 0.0 {
             return Err("--o1 turbo: this model has a far field of its own, or none that fits it".into());
         }
         let cfg = crate::nystrom::O1Cfg::from_json(&serde_json::json!({ "layers": "all", "m": 32, "w": 1800, "sink": 4 })).ok_or("--o1 turbo: no far field")?;
@@ -7358,6 +7386,8 @@ impl Pipeline {
         let mut marks = false;
         let mut reuse_from = if self.dory.is_some() {
             self.dory_cached_prefix(input_ids)
+        } else if self.dory2.is_some() {
+            self.dory2_cached_prefix(input_ids)
         } else if self.inkling.is_some() {
             self.inkling_cached_prefix(input_ids, prompt_rows.is_none() && task_mask.is_none())
         } else if let Some(b) = &mut self.glm_loop {
@@ -7446,11 +7476,11 @@ impl Pipeline {
             self.kv_history.truncate(reuse_from);
             self.graph_logits = None;
         }
-        if reuse_from > 0 && (self.inkling.is_some() || self.nemotron_lm.is_some() || self.glm_loop.is_some()) {
+        if reuse_from > 0 && (self.inkling.is_some() || self.nemotron_lm.is_some() || self.glm_loop.is_some() || self.dory2.is_some()) {
             self.kv_history.truncate(reuse_from);
             self.graph_logits = None;
         }
-        if reuse_from > 0 && self.dory.is_none() && !self.bounded_native() && reuse_from < self.kv_history.len() {
+        if reuse_from > 0 && self.dory.is_none() && self.dory2.is_none() && !self.bounded_native() && reuse_from < self.kv_history.len() {
             for l in &mut self.kv_cache.layers {
                 // (none where the card's mirrors own the rows)
                 let d = l.pos_len().saturating_sub(reuse_from);
@@ -8302,6 +8332,13 @@ impl Pipeline {
         }
         if self.dory.is_some() && mtp.is_none() && pos < input_ids.len() {
             let lg = self.dory_forward(&input_ids[pos..], pos, crate::dory::Want::Last);
+            self.graph_logits = Some(lg);
+            pos = input_ids.len();
+            hidden = vec![0.0; self.hidden_size];
+        }
+        if self.dory2.is_some() && mtp.is_none() && pos < input_ids.len() {
+            let mark = self.dory2_mark_at(input_ids, pos);
+            let lg = self.dory2_forward(&input_ids[pos..], pos, crate::dory::Want::Last, mark);
             self.graph_logits = Some(lg);
             pos = input_ids.len();
             hidden = vec![0.0; self.hidden_size];
@@ -9595,7 +9632,7 @@ impl Pipeline {
             // Catch-all for decode paths that bypass the walks' own trim
             // (a graph step, a speculative round).
             self.swa_trim_tails();
-            if self.dsv41.is_none() && self.dory.is_none() && self.kv_cache.needs_eviction() {
+            if self.dsv41.is_none() && self.dory.is_none() && self.dory2.is_none() && self.kv_cache.needs_eviction() {
                 // Say it ONCE, loudly: past this point the model keeps
                 // talking but has lost half its context, and on a GDN
                 // hybrid the graph's device state goes stale on top. The
@@ -13976,6 +14013,9 @@ impl Pipeline {
         if self.dory.is_some() {
             return Ok(self.dory_forward(ids, 0, crate::dory::Want::Last));
         }
+        if self.dory2.is_some() {
+            return Ok(self.dory2_forward(ids, 0, crate::dory::Want::Last, None));
+        }
         if let Some(b) = &mut self.dsv41 {
             let pool = self.pool.clone();
             let mut logits = Vec::new();
@@ -15618,13 +15658,13 @@ impl Pipeline {
         let (mut nll, mut cnt, mut pos) = (0f64, 0usize, 0usize);
         while pos < n {
             if pos < skip {
-                let end = (pos + 64).min(skip).min(n);
-                self.dory_forward(&ids[pos..end], pos, crate::dory::Want::None);
+                let end = skip.min(n);
+                self.any_dory_forward(&ids[pos..end], pos, crate::dory::Want::None);
                 pos = end;
                 continue;
             }
             let end = (pos + chunk).min(n);
-            let lg = self.dory_forward(&ids[pos..end], pos, crate::dory::Want::All);
+            let lg = self.any_dory_forward(&ids[pos..end], pos, crate::dory::Want::All);
             for (r, row) in lg.chunks_exact(vocab).enumerate() {
                 if pos + r < start {
                     continue;
@@ -15638,6 +15678,96 @@ impl Pipeline {
             pos = end;
         }
         Ok((nll, cnt))
+    }
+
+    fn any_dory_forward(&mut self, ids: &[u32], pos: usize, want: crate::dory::Want) -> Vec<f32> {
+        if self.dory2.is_some() { self.dory2_forward(ids, pos, want, None) } else { self.dory_forward(ids, pos, want) }
+    }
+
+    /// The positions of `input_ids` a Dory 2.0 sequence goes on from: all it holds when the
+    /// prompt extends it, else the mark before the last answer. A recurrent state goes back
+    /// nowhere else.
+    fn dory2_cached_prefix(&mut self, input_ids: &[u32]) -> usize {
+        if std::env::var("CMF_KV_REUSE").is_ok_and(|v| v == "0") {
+            return 0;
+        }
+        let h = &self.kv_history;
+        let lcp = h.iter().zip(input_ids).take_while(|(a, b)| a == b).count();
+        if lcp > 0 && lcp == h.len() && lcp < input_ids.len() {
+            return lcp;
+        }
+        let id = self.graph_kv_id;
+        let Some(b) = &mut self.dory2 else { return 0 };
+        let kv_row = b.0.cfg.nk * b.0.cfg.hd;
+        let fits = |n: &usize| *n > 0 && *n <= lcp && *n < input_ids.len();
+        if let Some(n) = crate::gpu::dory2_mark(id).filter(fits) {
+            return if crate::gpu::dory2_rewind(id, &b.0, n) { n } else { 0 };
+        }
+        match b.1.mark.as_ref().map(|m| m.0).filter(fits) {
+            Some(n) if b.1.rewind(n, kv_row) => n,
+            _ => 0,
+        }
+    }
+
+    /// Where a chat's next turn may come back to: the start of the answer this prompt asks
+    /// for, whose reasoning the template will leave out.
+    fn dory2_mark_at(&self, input_ids: &[u32], pos: usize) -> Option<usize> {
+        let start = self.tokenizer.token_to_id("<|im_start|>")?;
+        input_ids.iter().rposition(|&t| t == start).filter(|&p| p > pos)
+    }
+
+    /// Dory 2.0's forward over a chunk.
+    fn dory2_forward(&mut self, ids: &[u32], pos: usize, want: crate::dory::Want, mark: Option<usize>) -> Vec<f32> {
+        let pool = self.pool.clone();
+        let id = self.graph_kv_id;
+        let b = self.dory2.as_mut().expect("a Dory 2.0 file");
+        let (m, st) = (&b.0, &mut b.1);
+        let mut logits = Vec::new();
+        st.fed.truncate(pos);
+        // GPTQ's Hessian hook sees a matrix's input only on the host stack.
+        let host = crate::gptq_capture::capturing();
+        // an answer's step takes along up to three guessed rows
+        let one = ids.len() == 1 && want == crate::dory::Want::Last && mark.is_none() && !host;
+        let mut guess = Vec::new();
+        if one {
+            if let Some(lg) = st.drafts.take(ids[0], pos) {
+                st.fed.push(ids[0]);
+                return lg;
+            }
+            // four rows of a pass cost what one does, whoever they belong to; a text that repeats itself pays for eight
+            let (most, others) = (dory2_draft_rows(), crate::gpu::dory2_others(id));
+            let n = most.min((4 / (others + 1)).saturating_sub(1));
+            let more = if others == 0 { most } else { n };
+            if n > 0 && crate::gpu::dory2_drafts(id) {
+                st.fed.push(ids[0]);
+                guess = st.drafts.guess(&st.fed, n, more);
+                st.fed.pop();
+            }
+        } else {
+            st.drafts.forget();
+        }
+        let rows: Vec<u32> = ids.iter().chain(&guess).copied().collect();
+        if host || !crate::gpu::dory2_forward(id, m, &rows, pos, m.cfg.loops, want, mark, !guess.is_empty(), &mut logits) {
+            logits.clear();
+            if st.pos != pos {
+                // the device gave up in the middle: the host reads what it had
+                let (fed, mut none) = (std::mem::take(&mut st.fed), Vec::new());
+                st.clear();
+                tracing::warn!("dory2: the host reads {} rows again", fed.len());
+                crate::dory2::forward_host(m, st, &fed, 0, m.cfg.loops, crate::dory::Want::None, mark, pool.as_deref(), &mut none);
+                st.fed = fed;
+            }
+            crate::dory2::forward_host(m, st, ids, pos, m.cfg.loops, want, mark, pool.as_deref(), &mut logits);
+        } else if !guess.is_empty() {
+            let after = logits.split_off(m.cfg.vocab);
+            st.drafts.put(pos + 1, &guess, after);
+        }
+        st.fed.extend_from_slice(ids);
+        if let Ok(dir) = std::env::var("CMF_DORY_DUMP") {
+            let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(format!("{dir}/{pos}.bin"), bytes);
+        }
+        logits
     }
 
     /// Dory's forward over a chunk: the device path when it takes the file.
@@ -15672,7 +15802,7 @@ impl Pipeline {
         start: usize,
         task_mask: Option<&TaskMask>,
     ) -> Result<(f64, usize), String> {
-        if self.dory.is_some() && task_mask.is_none() {
+        if (self.dory.is_some() || self.dory2.is_some()) && task_mask.is_none() {
             return self.dory_nll(ids, start);
         }
         // Hy4-flash: the window on the card's prompt graph, the head on the host
@@ -16061,6 +16191,7 @@ impl Pipeline {
             return Some("a Qwen4 stack, scored by its own forward (--scorer full)");
         }
         if self.dory.is_some()
+            || self.dory2.is_some()
             || self.hy4.is_some()
             || self.maxwell.is_some()
             || self.nemochonk.is_some()
@@ -17060,6 +17191,7 @@ impl Pipeline {
             && self.o1_cfg.is_none()
             && self.dsv41.is_none()
             && self.dory.is_none()
+            && self.dory2.is_none()
             && self.inkling.is_none()
             && self.nemotron_lm.is_none()
             && self.qwen4_exp.is_none()
@@ -18082,7 +18214,7 @@ impl Pipeline {
         // DeepSeek-V4's hash layers route by TOKEN ID, so the id has to
         // reach the forward. It rides in slot 0 (the forward re-reads the
         // real embedding itself from the table).
-        if self.dsv4.is_some() || self.dsv41.is_some() || self.dory.is_some() || self.qwen4_exp.is_some() || self.glm5_next.is_some() || self.hy4.is_some() || self.maxwell.is_some() || self.nemochonk.is_some() || self.glm_loop.is_some() || self.inkling.is_some()
+        if self.dsv4.is_some() || self.dsv41.is_some() || self.dory.is_some() || self.dory2.is_some() || self.qwen4_exp.is_some() || self.glm5_next.is_some() || self.hy4.is_some() || self.maxwell.is_some() || self.nemochonk.is_some() || self.glm_loop.is_some() || self.inkling.is_some()
             || self.nemotron_lm.is_some() {
             let mut v = vec![0.0f32; self.hidden_size.max(1)];
             v[0] = id as f32;
@@ -19499,7 +19631,7 @@ impl Pipeline {
                 "network split: DeepSeek-V4 runs its own fused stack (not splittable yet)".into(),
             );
         }
-        if self.dory.is_some() {
+        if self.dory.is_some() || self.dory2.is_some() {
             return Err("network split: Dory's looped stack is not splittable".into());
         }
         if self.dsv41.is_some() {
@@ -22360,6 +22492,7 @@ impl Pipeline {
             || self.dsv4.is_some()
             || self.dsv41.is_some()
             || self.dory.is_some()
+            || self.dory2.is_some()
             || self.qwen4_exp.is_some()
             || self.glm5_next.is_some()
             || self.hy4.is_some()
@@ -23943,6 +24076,7 @@ impl Pipeline {
             || self.dsv4.is_some()
             || self.dsv41.is_some()
             || self.dory.is_some()
+            || self.dory2.is_some()
             || self.qwen4_exp.is_some()
             || self.glm5_next.is_some()
             || self.hy4.is_some()
@@ -24976,6 +25110,13 @@ impl Pipeline {
             let _ = (task_mask, upto);
             let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
             let lg = self.dory_forward(&[token_id], position, crate::dory::Want::Last);
+            self.graph_logits = Some(lg);
+            return vec![0.0; self.hidden_size];
+        }
+        if self.dory2.is_some() {
+            let _ = (task_mask, upto);
+            let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
+            let lg = self.dory2_forward(&[token_id], position, crate::dory::Want::Last, None);
             self.graph_logits = Some(lg);
             return vec![0.0; self.hidden_size];
         }

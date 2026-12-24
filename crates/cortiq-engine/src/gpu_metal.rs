@@ -45,6 +45,7 @@ pub mod gigaam;
 pub mod uocr;
 // Dory's looped stack.
 pub mod dory;
+pub(crate) mod dory2;
 pub(crate) mod inkling;
 pub mod ane;
 pub mod o1c;
@@ -28413,6 +28414,7 @@ mod tests {
             glm5_next: None,
             block_diffusion: None,
             dory: None,
+            dory2: None,
             deepseek_v41: None,
             anchor_core: None,
             linear_core: None,
@@ -28558,6 +28560,7 @@ mod tests {
             glm5_next: None,
             block_diffusion: None,
             dory: None,
+            dory2: None,
             deepseek_v41: None,
             anchor_core: None,
             linear_core: None,
@@ -28740,6 +28743,7 @@ mod tests {
             glm5_next: None,
             block_diffusion: None,
             dory: None,
+            dory2: None,
             deepseek_v41: None,
             anchor_core: None,
             linear_core: None,

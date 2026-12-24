@@ -2,6 +2,8 @@
 
 *语言:[English](DORY.md) · [Русский](DORY.ru.md) · 中文*
 
+本页介绍 Dory 1.0。Dory 2.0 是另一种网络：[DORY2.zh.md](DORY2.zh.md)。
+
 [Dory 1.0 4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) 是 NVIDIA 的循环 Transformer:
 16 个输入子层、40 个循环子层、16 个输出子层,共 40 亿参数。循环块在同一份权重上运行多次,因此同一个权重文件
 无需重新训练即可跑 1、2 或 4 次循环。模型在 `<think>` 中推理,并能调用工具。

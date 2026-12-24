@@ -1463,6 +1463,7 @@ fn arch_from_md(
         glm5_next: None,
         block_diffusion: None,
         dory: None,
+        dory2: None,
         deepseek_v41: None,
         anchor_core: None,
         linear_core: if is_q35 {
@@ -1928,6 +1929,7 @@ fn qwen_image_arch(geometry: &QwenImageGeometry) -> ModelArch {
         glm5_next: None,
         block_diffusion: None,
         dory: None,
+        dory2: None,
         deepseek_v41: None,
         anchor_core: None,
         linear_core: None,

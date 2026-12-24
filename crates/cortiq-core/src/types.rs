@@ -594,13 +594,47 @@ pub struct DoryConfig {
 /// The defaults of a turbo Dory file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoryTurbo {
-    /// A token whose state after one pass scores at least this leaves the loop.
+    /// A token whose state after one pass scores at least this leaves the loop (Dory 1.0; Dory 2.0 has no such exit).
     pub exit_bias: f32,
     /// Far field on the full layers: landmarks, exact window, sinks, seal position.
     pub o1: [usize; 4],
     /// Rows of a sealed prompt kept exact, chosen by `dory.exact.weights`.
     #[serde(default)]
     pub exact_rows: usize,
+    /// Dory 2.0: a prompt's rows go through the recurrent block once, its last ones, so many, through every loop.
+    /// 0: every row through every loop.
+    #[serde(default)]
+    pub full_tail: usize,
+}
+
+/// Geometry of a looped hybrid of gated DeltaProduct and attention (NVIDIA Nemotron
+/// Labs Dory 2.0, `ModelArch::dory2`). Each physical layer is one sub-layer: linear
+/// attention, full attention without positions, or a squared-ReLU MLP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dory2Config {
+    pub n_input_layers: usize,
+    pub n_recurrent_layers: usize,
+    pub n_output_layers: usize,
+    /// Default loop count; a request may override it up to `max_loops`.
+    pub n_recurrent_loops: usize,
+    /// The most loops the file has conditioning tables for.
+    pub max_loops: usize,
+    /// `per_loop` keeps an attention KV cache per loop, `last_loop` one per recurrent
+    /// attention layer. The recurrent states are always kept per loop.
+    pub recurrent_kv_cache_mode: String,
+    /// One byte per physical layer: `M` gated DeltaProduct, `*` full attention, `-` MLP.
+    pub layer_pattern: String,
+    pub value_heads: usize,
+    pub value_head_dim: usize,
+    pub key_heads: usize,
+    pub key_head_dim: usize,
+    pub householder: usize,
+    pub conv_kernel: usize,
+    /// Rank of the conditioned layers' low-rank adapter.
+    pub adapter_rank: usize,
+    /// A file made to run fast by default (`cortiq dory-turbo`). Explicit flags win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turbo: Option<DoryTurbo>,
 }
 
 /// GLM-5.3-Flash (`glm5_next`) text-stack geometry. The model combines
@@ -766,6 +800,10 @@ pub struct ModelArch {
     /// engine runs its own stack from this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dory: Option<DoryConfig>,
+    /// A looped hybrid of gated DeltaProduct and attention (Dory 2.0). The engine runs
+    /// its own stack from this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dory2: Option<Dory2Config>,
     /// DeepSeek-V4.1 source configuration, preserved verbatim for the
     /// multimodal/Engram runtime. The engine must read the nested
     /// `text_config`, `vision_config`, and `quantization_config` values from

@@ -8080,6 +8080,7 @@ fn build_minimax_m3_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch
         glm5_next: None,
         block_diffusion: None,
         dory: None,
+        dory2: None,
         deepseek_v41: None,
         linear_core: None,
         anchor_core: None,
@@ -8999,6 +9000,7 @@ pub(crate) fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch
         glm5_next: None,
         block_diffusion: None,
         dory: None,
+        dory2: None,
         // Keep the complete original HF object, including the text/vision
         // sub-configs and quantization policy. V4.1 runtime initialization
         // consumes this verbatim for multimodal and Engram geometry.
@@ -10374,6 +10376,27 @@ pub fn run_convert_multi_excluding(
         );
         for (q, path) in outputs {
             crate::nemotron_hpack::convert(dir, q, path)?;
+        }
+        progress(1.0);
+        return Ok(());
+    }
+    // Dory 2.0: a looped hybrid of gated DeltaProduct and attention, its own packer and stack.
+    if let Some(dir) = Some(Path::new(model)).filter(|d| {
+        fs::read(d.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|c| crate::dory2pack::detect(&c))
+    }) {
+        anyhow::ensure!(
+            defrag.is_none()
+                && o1_hint.is_none()
+                && !resume
+                && towers == MimoTowers::TextOnly
+                && exclusion.is_empty(),
+            "dory2: --defrag, --o1, --resume, --mimo-towers and --exclude-tensors do not apply"
+        );
+        for (q, path) in outputs {
+            crate::dory2pack::convert(dir, q, path)?;
         }
         progress(1.0);
         return Ok(());

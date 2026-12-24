@@ -1875,6 +1875,7 @@ impl Pipeline {
             || arch.arch_name == "deepseek_v4"
             || arch.arch_name == "deepseek_v41"
             || arch.dory.is_some()
+            || arch.dory2.is_some()
             || arch.qwen4_exp.is_some()
             || arch.glm5_next.is_some()
             || arch.arch_name == crate::hy4::ARCH_NAME
@@ -2638,6 +2639,10 @@ impl Pipeline {
         if arch.dory.is_some() {
             let m = crate::dory::Dory::from_model(model).map_err(CmfError::Parse)?;
             pipeline.dory = Some(Box::new((m, crate::dory::DoryState::default())));
+        }
+        if arch.dory2.is_some() {
+            let m = crate::dory2::Dory2::from_model(model).map_err(CmfError::Parse)?;
+            pipeline.dory2 = Some(Box::new((m, crate::dory2::Dory2State::default())));
         }
         // DeepSeek-V4.1: its own stack, selected by the preserved source
         // configuration. The generic layer loop cannot represent shared
