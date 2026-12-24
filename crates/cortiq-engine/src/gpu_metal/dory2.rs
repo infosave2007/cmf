@@ -4,7 +4,7 @@
 use super::dory::{Mat, enc_mm, enc_mv, mat, shared};
 use super::{Ctx, WeightArena, ctx, file_buffer, set_bytes_t};
 use crate::dory2::Dory2;
-use crate::dory2_dev::{Board, Dev, Res, Seq, expand};
+use crate::dory2_dev::{Board, Dev, Res, Seq, expand, split};
 use crate::passes::Talks;
 use metal::{Buffer, ComputePipelineState, MTLSize};
 use std::collections::HashMap;
@@ -104,6 +104,10 @@ impl Board for Metal {
         mat(self.0, t.mapped()?.0, t).map(Arc::new)
     }
 
+    fn few_rows(self) -> bool {
+        true
+    }
+
     fn disp(self, ks: &Kernels, name: &'static str, pairs: &[(u32, &Buffer)]) -> Disp {
         Disp::Stage(ks.pso[name].clone(), pairs.iter().map(|p| p.1.clone()).collect(), if WIDE.contains(&name) { 64 } else { 32 })
     }
@@ -115,10 +119,8 @@ impl Board for Metal {
                 out.push((Disp::Mul { file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), ones: ks.ones.clone(), k }, 0, 0));
                 continue;
             }
-            // 5 = 3 + 2: no row is left alone
-            let first = if k <= 4 { k } else { k.div_ceil(2) };
-            for (from, n) in [(0, first), (first, k - first)] {
-                if n > 0 {
+            for (from, n) in split(k) {
+                {
                     let name = if matches!(**m, Mat::Q4 { .. }) { FEW_Q4[n - 2] } else { FEW_Q8[n - 2] };
                     out.push((Disp::Few { pso: ks.pso[name].clone(), file: ks.file.clone(), mat: m.clone(), x: x.clone(), y: y.clone(), from }, 0, 0));
                 }

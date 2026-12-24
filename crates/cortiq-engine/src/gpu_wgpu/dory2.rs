@@ -4,11 +4,14 @@
 use super::dory::{Mat, STORE, buf, mm_one, mv_steps, upload};
 use super::*;
 use crate::dory2::Dory2;
-use crate::dory2_dev::{Board, Dev, Res, Seq, expand};
+use crate::dory2_dev::{Board, Dev, PASS, Res, Seq, expand, split};
 use crate::passes::Talks;
 use std::collections::HashMap;
 
 const SRC: &str = include_str!("dory2.wgsl");
+const FEW: &str = include_str!("dory2_few.wgsl");
+/// Rows of x a dispatch of [`FEW`] takes.
+const FEW_ROWS: std::ops::RangeInclusive<usize> = 2..=4;
 const KERNELS: [&str; 18] = [
     "d2_norm", "d2_norm0", "d2_mulg", "d2_add", "d2_enter0", "d2_enter", "d2_leave", "d2_relu2", "d2_ab", "d2_taps", "d2_scan", "d2_gout", "d2_push", "d2_score", "d2_soft", "d2_sum", "d2_fin", "d2_last",
 ];
@@ -19,6 +22,43 @@ pub(crate) struct Wgpu(&'static Ctx);
 pub(crate) struct Pipe {
     p: wgpu::ComputePipeline,
     l: wgpu::BindGroupLayout,
+}
+
+/// A matrix; a q8_2f one with its row scales and its column field as f32 for [`FEW`].
+pub(crate) struct Weight {
+    m: Mat,
+    scales: Option<[wgpu::Buffer; 2]>,
+}
+
+pub(crate) struct Kernels {
+    stages: HashMap<&'static str, Pipe>,
+    /// `d2_few8` and `d2_few4` for 2, 3 and 4 rows; none on a card without 32-lane subgroups.
+    few: Vec<[Pipe; 2]>,
+}
+
+/// The text of [`FEW`] for `k` rows.
+fn few_source(k: usize) -> String {
+    let mut out = String::new();
+    for l in FEW.lines() {
+        let t = l.trim_start();
+        let (ks, us, t) = match t.strip_prefix("//@") {
+            Some(t) if t.starts_with("uk ") => (k, 4, &t[3..]),
+            Some(t) if t.starts_with("k ") => (k, 1, &t[2..]),
+            Some(t) if t.starts_with("u ") => (1, 4, &t[2..]),
+            _ => (1, 1, l),
+        };
+        for u in 0..us {
+            for k in 0..ks {
+                out += &t.replace("{K}", &k.to_string()).replace("{U}", &u.to_string());
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn sg32(c: &Ctx) -> bool {
+    c.device.features().contains(wgpu::Features::SUBGROUP) && c.adapter_info.subgroup_min_size == 32 && c.adapter_info.subgroup_max_size == 32
 }
 
 static TALKS: Talks<Dev<Wgpu>, Seq<Wgpu>> = Talks::new();
@@ -35,9 +75,9 @@ pub(crate) fn board() -> Option<Wgpu> {
 
 impl Board for Wgpu {
     type Buf = wgpu::Buffer;
-    type Mat = Mat;
+    type Mat = Weight;
     type Disp = (wgpu::ComputePipeline, wgpu::BindGroup);
-    type Kernels = HashMap<&'static str, Pipe>;
+    type Kernels = Kernels;
     const NAME: &'static str = "wgpu";
 
     fn talks() -> &'static Talks<Dev<Self>, Seq<Self>> {
@@ -51,24 +91,24 @@ impl Board for Wgpu {
     fn kernels(self, m: &Dory2) -> Res<Self::Kernels> {
         let c = self.0;
         let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let sg = c.device.features().contains(wgpu::Features::SUBGROUP) && c.adapter_info.subgroup_min_size == 32 && c.adapter_info.subgroup_max_size == 32;
+        let sg = sg32(c);
         let source = super::dory::reductions(sg) + &expand(SRC, m, |k, v| format!("const {k}: u32 = {v}u;\n"), |k, v| format!("const {k}: f32 = {v:e};\n"));
-        let module = c.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("dory2"), source: wgpu::ShaderSource::Wgsl(source.into()) });
-        let out = KERNELS
-            .iter()
-            .map(|&k| {
-                let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(k),
-                    layout: None,
-                    module: &module,
-                    entry_point: Some(k),
-                    compilation_options: pco(),
-                    cache: None,
-                });
-                let l = p.get_bind_group_layout(0);
-                (k, Pipe { p, l })
-            })
-            .collect();
+        let pipe = |module: &wgpu::ShaderModule, k: &str| {
+            let p = c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(k),
+                layout: None,
+                module,
+                entry_point: Some(k),
+                compilation_options: pco(),
+                cache: c.pipeline_cache.as_ref(),
+            });
+            let l = p.get_bind_group_layout(0);
+            Pipe { p, l }
+        };
+        let module = |source: String| c.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("dory2"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let main = module(source);
+        let few = FEW_ROWS.filter(|_| sg).map(|k| module(few_source(k))).map(|m| [pipe(&m, "d2_few8"), pipe(&m, "d2_few4")]).collect();
+        let out = Kernels { stages: KERNELS.iter().map(|&k| (k, pipe(&main, k))).collect(), few };
         match pollster::block_on(scope.pop()) {
             Some(e) => Err(format!("kernels rejected: {e}")),
             None => Ok(out),
@@ -93,27 +133,55 @@ impl Board for Wgpu {
         self.0.queue.write_buffer(b, 0, v);
     }
 
-    fn mat(self, t: &crate::qtensor::QTensor) -> Option<Mat> {
-        upload(self.0, t, &mut PENDING.lock().unwrap())
+    fn mat(self, t: &crate::qtensor::QTensor) -> Option<Weight> {
+        let m = upload(self.0, t, &mut PENDING.lock().unwrap())?;
+        let scales = t.q8_2f_codes().filter(|_| sg32(self.0)).map(|(_, rs, cs)| {
+            [rs, cs].map(|v| {
+                let b = self.buf(v.len() * 4);
+                self.write(&b, bytemuck::cast_slice(v));
+                b
+            })
+        });
+        Some(Weight { m, scales })
+    }
+
+    fn few_rows(self) -> bool {
+        sg32(self.0)
     }
 
     fn disp(self, ks: &Self::Kernels, name: &'static str, pairs: &[(u32, &wgpu::Buffer)]) -> Self::Disp {
-        let p = &ks[name];
+        let p = &ks.stages[name];
         (p.p.clone(), bind_pairs(self.0, &p.l, pairs))
     }
 
-    fn mul(self, _: &Self::Kernels, k: usize, x: &wgpu::Buffer, mats: &[(&Mat, &wgpu::Buffer)]) -> Option<Vec<(Self::Disp, u32, u32)>> {
+    fn mul(self, ks: &Kernels, k: usize, x: &wgpu::Buffer, mats: &[(&Weight, &wgpu::Buffer)]) -> Option<Vec<(Self::Disp, u32, u32)>> {
+        let c = self.0;
         let mut out = Vec::new();
         if k == 1 {
             for group in mats.chunks(3) {
-                out.extend(mv_steps(self.0, x, group[0].0.cols, group)?);
+                let group: Vec<_> = group.iter().map(|(w, y)| (&w.m, *y)).collect();
+                out.extend(mv_steps(c, x, group[0].0.cols, &group)?.into_iter().map(|s| ((s.pipe, s.bg), s.x, s.y)));
             }
-        } else {
-            for (w, y) in mats {
-                out.push(mm_one(self.0, w, x, y, k)?);
+            return Some(out);
+        }
+        for (w, y) in mats {
+            let (rows, groups) = (w.m.rows, (w.m.rows / 16) as u32);
+            if ks.few.is_empty() || k > PASS || rows % 16 != 0 || groups > MAX_WG {
+                let s = mm_one(c, &w.m, x, y, k)?;
+                out.push(((s.pipe, s.bg), s.x, s.y));
+                continue;
+            }
+            for (from, n) in split(k) {
+                let u = uniform_u32x4(c, [rows as u32, w.m.cols as u32, from as u32, 0]);
+                let p = &ks.few[n - FEW_ROWS.start()];
+                let d = match &w.scales {
+                    Some([rs, cs]) => (p[0].p.clone(), bind_pairs(c, &p[0].l, &[(0, &w.m.buf), (1, x), (2, *y), (3, &u), (4, cs), (5, rs)])),
+                    None => (p[1].p.clone(), bind_pairs(c, &p[1].l, &[(0, &w.m.buf), (1, x), (2, *y), (3, &u), (6, &w.m.buf)])),
+                };
+                out.push((d, groups, 1));
             }
         }
-        Some(out.into_iter().map(|s| ((s.pipe, s.bg), s.x, s.y)).collect())
+        Some(out)
     }
 
     fn copy(self, list: &[(&wgpu::Buffer, u64, &wgpu::Buffer, u64, u64)]) {
@@ -161,5 +229,22 @@ impl Board for Wgpu {
     fn wait(self) {
         self.0.queue.submit(None);
         let _ = self.0.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`FEW`] parses and validates without a device, for every row count.
+    #[test]
+    fn dory2_few_rows_text_validates() {
+        for k in FEW_ROWS {
+            let src = few_source(k);
+            let module = wgpu::naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{k}: {}", e.emit_to_string(&src)));
+            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{k}: {}", e.emit_to_string(&src)));
+        }
     }
 }

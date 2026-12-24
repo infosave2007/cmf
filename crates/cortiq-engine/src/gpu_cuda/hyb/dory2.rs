@@ -273,10 +273,13 @@ fn build(c: &Ctx, st: &mut State, m: &Dory2) -> Res<Dev> {
     let t0 = Instant::now();
     let (hidden, ffn, nh, nk, hd, vocab) = (cf.hidden, cf.ffn, cf.nh, cf.nk, cf.hd, cf.vocab);
     let hpk = nh / nk;
+    // RTX 3060, a pass of one row and of four: 22.4 and 23.9 ms with the arm's own reads, 19.0 and 21.1 so (q4tp 13.6
+    // and 14.6, 11.8 and 13.8)
+    let reads = (super::super::cc_major() == 8).then_some(Reads { groups: 1, ahead: false });
     let hfx = match st.hyb.funcs.get(&(hpk, hd)) {
         Some(f) => f.clone(),
         None => {
-            let f = Arc::new(load_funcs(c, hpk, hd)?);
+            let f = Arc::new(load_funcs_as(c, hpk, hd, reads)?);
             st.hyb.funcs.insert((hpk, hd), f.clone());
             f
         }

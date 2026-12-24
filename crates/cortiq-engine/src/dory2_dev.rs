@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub(crate) type Res<T> = Result<T, String>;
 
 /// Rows of a pass of answers.
-const PASS: usize = 16;
+pub(crate) const PASS: usize = 16;
 /// Rows whose scores stand side by side.
 const SCORED: usize = 16;
 /// `RNG` of the shaders: rows a state keeps before the taps.
@@ -48,6 +48,8 @@ pub(crate) trait Board: Copy + Send + Sync + 'static {
     fn write(self, b: &Self::Buf, v: &[u8]);
     fn mat(self, t: &QTensor) -> Option<Self::Mat>;
     fn disp(self, ks: &Self::Kernels, name: &'static str, pairs: &[(u32, &Self::Buf)]) -> Self::Disp;
+    /// Whether a pass of a few rows costs about what one of a single row does.
+    fn few_rows(self) -> bool;
     /// `W x` for `k` rows, for every matrix of the list.
     #[allow(clippy::type_complexity)]
     fn mul(self, ks: &Self::Kernels, k: usize, x: &Self::Buf, mats: &[(&Self::Mat, &Self::Buf)]) -> Option<Vec<(Self::Disp, u32, u32)>>;
@@ -69,6 +71,12 @@ fn store<B: Board>(b: B, v: &[f32]) -> B::Buf {
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+/// `k` rows in dispatches of two to four: (from, how many). 5 = 3 + 2, no row is left alone.
+pub(crate) fn split(k: usize) -> impl Iterator<Item = (usize, usize)> {
+    let parts = k.div_ceil(4).max(1);
+    (0..parts).map(move |i| (i * k / parts, (i + 1) * k / parts - i * k / parts))
 }
 
 /// A shader's text for a model: its sizes as constants (`line` writes one), `//@each I SK4: text` as a copy a vec4 of a
@@ -765,7 +773,7 @@ pub(crate) fn forward<B: Board>(b: B, id: u64, m: &Dory2, ids: &[u32], pos0: usi
     }
     let r = (|| -> Res<()> {
         let uid = m.head.mapped().ok_or("a head that is not in the file")?.0.uid();
-        let t = talks.open(id, uid, || Passes::new(PASS.min(b.chunk(m)), m.cfg.vocab), || build(b, m), |d| Ok(Seq::new(b, m, id, d.chunk)))?;
+        let t = talks.open(id, uid, || Passes::new(if b.few_rows() { PASS.min(b.chunk(m)) } else { 1 }, m.cfg.vocab), || build(b, m), |d| Ok(Seq::new(b, m, id, d.chunk)))?;
         if drafts || (ids.len() == 1 && want == Want::Last && mark.is_none()) {
             let step = Step { id, seq: t.seq.clone(), ids: ids.to_vec(), pos: pos0, loops, snap: drafts };
             *logits = t.card.passes.step(step, &t.card.dev, |d, s| pass(b, d, m, s))?;
@@ -857,4 +865,9 @@ pub(crate) fn kv_bytes<B: Board>(id: u64) -> Option<(u64, u64)> {
     let s = t.seq.lock().unwrap();
     let marks = s.mark.iter().flat_map(|m| m.1.iter().flatten());
     Some((s.rec.iter().flatten().chain(marks).map(B::size).sum(), s.kv.iter().flatten().map(|s| B::size(&s.k) + B::size(&s.v)).sum()))
+}
+
+/// Whether an answer's step may take guessed rows along.
+pub(crate) fn drafts<B: Board>(b: B, id: u64) -> bool {
+    b.few_rows() && on_card::<B>(id)
 }

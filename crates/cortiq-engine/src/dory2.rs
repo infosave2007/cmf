@@ -213,6 +213,8 @@ pub struct Drafts {
     logits: Vec<f32>,
     pub asked: usize,
     pub held: usize,
+    /// The last guess held to its end: the text repeats itself, the next guess may be longer.
+    whole: bool,
 }
 
 impl Drafts {
@@ -225,12 +227,14 @@ impl Drafts {
         }
         let v = self.logits.len() / self.ids.len();
         self.held += 1;
+        self.whole = i + 1 == self.ids.len();
         Some(self.logits[i * v..(i + 1) * v].to_vec())
     }
 
     /// What a pass from position `at` on said after the guesses.
     pub fn put(&mut self, at: usize, ids: &[u32], logits: Vec<f32>) {
         self.asked += ids.len();
+        self.whole = false;
         (self.at, self.ids, self.logits) = (at, ids.to_vec(), logits);
     }
 
@@ -239,11 +243,12 @@ impl Drafts {
             tracing::info!("dory2: {} of {} guessed rows held", self.held, self.asked);
         }
         self.ids.clear();
-        (self.asked, self.held) = (0, 0);
+        (self.asked, self.held, self.whole) = (0, 0, false);
     }
 
-    /// Up to `n` tokens that may follow `text`.
-    pub fn guess(&mut self, text: &[u32], n: usize) -> Vec<u32> {
+    /// Up to `n` tokens that may follow `text`; `more` when the last guess held to its end.
+    pub fn guess(&mut self, text: &[u32], n: usize, more: usize) -> Vec<u32> {
+        let n = if self.whole { more } else { n };
         if self.seen > text.len() {
             self.pairs.clear();
             self.triples.clear();

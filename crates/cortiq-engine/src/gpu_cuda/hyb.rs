@@ -217,6 +217,8 @@ struct HyJob {
 }
 
 pub(super) struct HFuncs {
+    /// A decode row's weights are prefetched ahead of the dependent-launch wait ([`pf_on`], [`Reads`]).
+    pf: bool,
     /// `hy_mmp_{NT}_{TB}_{KS}` by [NT 1, 2, 4 (windows of 4, 8, 16 rows)][TB - 1][KS == 16].
     mmp: [[[cs::CUfunction; 2]; 2]; 3],
     /// One codec's windows, `hy_mmpk_{NT}_{TB}_{KS}_{KD}` by [NT as in
@@ -370,14 +372,27 @@ pub(super) struct HFuncs {
 unsafe impl Send for HFuncs {}
 unsafe impl Sync for HFuncs {}
 
+/// How a model's tile launches read their weights, where that was measured for it; the arithmetic does not depend on it.
+#[derive(Clone, Copy)]
+struct Reads {
+    /// `CMF_HYB_UG`: groups a warp reads ahead.
+    groups: usize,
+    /// `CMF_HYB_PF`.
+    ahead: bool,
+}
+
 fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
+    load_funcs_as(c, hpk, hd, None)
+}
+
+fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HFuncs> {
     if hd % 32 != 0 || hd > 512 || hpk == 0 || hpk > 16 {
         return Err(format!("attention geometry {hpk} heads per KV head x {hd} outside the kernels"));
     }
     // `CMF_HYB_UG=N`: a one-codec decode matvec's groups read ahead per warp
     // (2; 1 on sm_120 — RTX PRO 6000, Inkling decode 199.8 → 202.4 tok/s; the
     // arithmetic does not depend on it)
-    let ug_def = if super::cc_major() == 12 { 1 } else { 2 };
+    let ug_def = reads.map_or(if super::cc_major() == 12 { 1 } else { 2 }, |r| r.groups);
     let ug = std::env::var("CMF_HYB_UG").ok().and_then(|v| v.parse::<usize>().ok()).filter(|u| (1..=8).contains(u)).unwrap_or(ug_def);
     // `CMF_HYB_PF2=1` (a measurement): a one-codec decode matvec prefetches its
     // warps' weights into L2 at the start (G4: 174.2 against 182.4 tok/s off)
@@ -437,6 +452,7 @@ fn load_funcs(c: &Ctx, hpk: usize, hd: usize) -> Res<HFuncs> {
     let mmpkg_res = [super::resident_blocks(mmpkg[0], 512), super::resident_blocks(mmpkg[1], 512)];
     let mmpk32 = [func(module, "hy_mmpkp_1_1_32_6")?, func(module, "hy_mmpk_1_1_32_6")?, func(module, "hy_mmpk_2_1_32_6")?, func(module, "hy_mmpk_4_1_32_6")?];
     Ok(HFuncs {
+        pf: reads.filter(|_| std::env::var_os("CMF_HYB_PF").is_none()).map_or_else(pf_on, |r| r.ahead),
         mmp,
         mmpk,
         mmpkp,
@@ -1120,7 +1136,7 @@ impl MmaSet {
 
     /// The set's decode-row kernel with a norm behind it, when it has one.
     fn tail_fn(&self, fx: &HFuncs) -> Option<(cs::CUfunction, usize)> {
-        if self.n == 0 || self.blr.is_some() || !self.fold || !pf_on() || decode_ks().is_some() {
+        if self.n == 0 || self.blr.is_some() || !self.fold || !fx.pf || decode_ks().is_some() {
             return None;
         }
         if self.kd == Some(0) && ks32_on() && super::sm_count() > 0 && self.blocks[0] < super::sm_count() {
@@ -1258,9 +1274,9 @@ impl MmaSet {
             }
         }
         let f = match self.kd {
-            Some(_) if narrow => fx.mmpk32[if n == 1 && pf_on() { 0 } else { 1 + nt_of(n) }],
+            Some(_) if narrow => fx.mmpk32[if n == 1 && fx.pf { 0 } else { 1 + nt_of(n) }],
             // q4tp / int8 (KDS 0 / 1): the weights ahead of the wait
-            Some(d) if n == 1 && tb == 1 && d < 2 && pf_on() => fx.mmpkp[k16 as usize][d],
+            Some(d) if n == 1 && tb == 1 && d < 2 && fx.pf => fx.mmpkp[k16 as usize][d],
             Some(d) => fx.mmpk[nt_of(n)][tb - 1][k16 as usize][d],
             None => fx.mmp[nt_of(n)][tb - 1][k16 as usize],
         };

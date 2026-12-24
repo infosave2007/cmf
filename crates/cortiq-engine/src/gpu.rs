@@ -3598,11 +3598,11 @@ pub fn dory2_drafts(id: u64) -> bool {
     }
     #[cfg(target_os = "macos")]
     if backend() == Backend::Metal {
-        return crate::dory2_dev::on_card::<crate::gpu_metal::dory2::Metal>(id);
+        return crate::gpu_metal::dory2::board().is_some_and(|b| crate::dory2_dev::drafts(b, id));
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::dory2_dev::on_card::<crate::gpu_wgpu::dory2::Wgpu>(id);
+        return crate::gpu_wgpu::dory2::board().is_some_and(|b| crate::dory2_dev::drafts(b, id));
     }
     let _ = id;
     false
