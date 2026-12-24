@@ -13091,6 +13091,21 @@ async fn cmd_info(model_path: &str, tensors: Option<&str>) -> anyhow::Result<()>
             d.layer_pattern.len() - attn
         );
     }
+    if let Some(d) = &arch.dory2 {
+        let n = |c: char| d.layer_pattern.chars().filter(|x| *x == c).count();
+        println!(
+            "  Looped:      {}+{}+{} layers ({} recurrent, {} attention, {} MLP), {} loops by default, {} at most{}",
+            d.n_input_layers,
+            d.n_recurrent_layers,
+            d.n_output_layers,
+            n('M'),
+            n('*'),
+            n('-'),
+            d.n_recurrent_loops,
+            d.max_loops,
+            if d.turbo.is_some() { ", turbo" } else { "" }
+        );
+    }
     if let Some(line) = qwen4_loop::info_line(std::path::Path::new(model_path)) {
         println!("{line}");
     }
@@ -13231,6 +13246,18 @@ async fn cmd_info(model_path: &str, tensors: Option<&str>) -> anyhow::Result<()>
         );
     }
     match cortiq_engine::loader::per_sequence_state_bytes(&model) {
+        // Dory 2.0 keeps rows for its attention layers alone, in half precision on a card
+        Ok(_) if arch.dory2.is_some() => {
+            let d = arch.dory2.as_ref().expect("checked by the guard");
+            let attn = |from: usize, n: usize| d.layer_pattern.chars().skip(from).take(n).filter(|c| *c == '*').count();
+            let rec = attn(d.n_input_layers, d.n_recurrent_layers) * if d.recurrent_kv_cache_mode == "per_loop" { d.n_recurrent_loops } else { 1 };
+            let slots = attn(0, d.n_input_layers) + rec + attn(d.n_input_layers + d.n_recurrent_layers, d.n_output_layers);
+            println!(
+                "  State/seq:   {} B of keys and values a token ({slots} caches, {}), recurrent states of a fixed size",
+                slots * 4 * arch.num_kv_heads * arch.head_dim,
+                d.recurrent_kv_cache_mode
+            );
+        }
         Ok(st) => {
             let fixed = st.bounded_bytes + st.recurrent_bytes;
             if st.growing_layers == 0 {

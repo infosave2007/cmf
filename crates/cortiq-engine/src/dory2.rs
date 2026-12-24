@@ -397,6 +397,9 @@ impl Dory2 {
             attn_scale: 1.0 / (arch.head_dim as f32).sqrt(),
             full_window: None,
         };
+        if std::env::var_os("CMF_DORY_FULL_WINDOW").is_some() {
+            return Err("--full-window cuts Dory 1.0's full attention; a Dory 2.0 file takes `cortiq dory-turbo` or CMF_DORY_O1 instead".into());
+        }
         let asked = std::env::var("CMF_DORY_LOOPS").ok().and_then(|v| v.parse::<usize>().ok());
         if let Some(n) = asked {
             if n == 0 || n > rec.max_loops {
