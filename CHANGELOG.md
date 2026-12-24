@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it names a function the request offers.
 - A short GLM-5.4 question that came while a long prompt was read could wait for the end of that prompt's part.
 - A NemoChonk request the cards could not take was moved to the processor in the middle of an answer. It ends with an error now.
+- A client that left while a long prompt was read made the request panic (`index out of bounds` in the shared batch graph) for
+  the models with a layer stack of their own: seen on GLM-5.4, the same path was open for NemoChonk, Maxwell, Hy4, Inkling, Qwen4
+  and DeepSeek-V4. The request now ends as cancelled. The other requests were not affected.
+- GLM-5.4 with two to four conversations: a step that had waited for a pass to end went off alone, without the conversation that
+  had just been in that pass, so that the conversations took turns instead of sharing passes. The wait now counts from the end of
+  the last pass.
+- GLM-5.4: a short question that came after a long one in the same slot kept the caches' room of the long one, so that a second
+  conversation waited until the first was answered. It gives back what it does not need.
 
 ## [0.9.68] — 2026-12-24
 

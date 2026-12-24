@@ -11,7 +11,7 @@
 #![cfg(any(feature = "cuda", feature = "gpu"))]
 
 use cortiq_core::CmfModel;
-use cortiq_engine::glm_loop::{self, State};
+use cortiq_engine::glm_loop::{self, Globals, Layer, State};
 use cortiq_engine::gpu;
 use cortiq_engine::pool::Pool;
 use cortiq_engine::tokenizer::Tokenizer;
@@ -31,24 +31,49 @@ fn nll(rows: &[f32], vocab: usize, next: &[u32]) -> f64 {
     rows.chunks_exact(vocab).zip(next).map(of).sum::<f64>() / next.len().max(1) as f64
 }
 
-/// The median and the worst relative error of the rows, and how many best tokens are the same. False: too far off.
-fn check(label: &str, got: &[f32], want: &[f32], vocab: usize, next: &[u32], secs: f64) -> bool {
+/// How far two ways through a text on the card may be from each other, in the median of the rows. All 78 layers, 106 visits, make
+/// much of little: with its norms a rounding to f16 away the host is 0.16 off its own answer after 24 tokens, as far as the card is
+/// (0.16), and both have 7 of 9 best tokens (measured on a file with 16 experts a layer). Six of the layers stay below 6e-4.
+const WAYS: f64 = 0.2;
+
+/// The median and the worst relative error of the rows, and how many best tokens are the same. False: too far off. `own`: what the
+/// host gives with its norms a rounding away, and the card may not be much further from `want` than that.
+fn check(label: &str, got: &[f32], want: &[f32], own: Option<&[f32]>, vocab: usize, next: &[u32], secs: f64) -> bool {
     assert_eq!(got.len(), want.len());
-    let (mut errs, mut same) = (Vec::new(), 0);
-    for (g, w) in got.chunks_exact(vocab).zip(want.chunks_exact(vocab)) {
-        let far: f64 = g.iter().zip(w).map(|(a, b)| f64::from(a - b).powi(2)).sum();
-        errs.push((far / w.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()).sqrt());
-        same += usize::from(best(g) == best(w));
-    }
-    let n = errs.len();
-    let mut s = errs.clone();
-    s.sort_by(f64::total_cmp);
+    let far = |got: &[f32]| -> (Vec<f64>, usize) {
+        let (mut errs, mut same) = (Vec::new(), 0);
+        for (g, w) in got.chunks_exact(vocab).zip(want.chunks_exact(vocab)) {
+            let far: f64 = g.iter().zip(w).map(|(a, b)| f64::from(a - b).powi(2)).sum();
+            errs.push((far / w.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()).sqrt());
+            same += usize::from(best(g) == best(w));
+        }
+        (errs, same)
+    };
+    let sorted = |errs: &[f64]| {
+        let mut s = errs.to_vec();
+        s.sort_by(f64::total_cmp);
+        s
+    };
+    let (errs, same) = far(got);
+    let (n, s) = (errs.len(), sorted(&errs));
     let (a, b) = (nll(got, vocab, next), nll(want, vocab, next));
-    println!("glm_loop_real [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}, nll {a:.4} (host {b:.4}), {secs:.2} s", s[n / 2], s[n - 1]);
+    print!("glm_loop_real [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}, nll {a:.4} (against {b:.4}), {secs:.2} s", s[n / 2], s[n - 1]);
+    let good = match own {
+        Some(own) => {
+            let (o, own_same) = far(own);
+            let o = sorted(&o);
+            println!("; the host a rounding away: median {:.2e}, worst {:.2e}, best tokens {own_same}/{n}, nll {:.4}", o[n / 2], o[n - 1], nll(own, vocab, next));
+            s[n / 2] <= 4.0 * o[n / 2] && same + n / 8 + 2 >= own_same
+        }
+        None => {
+            println!();
+            s[n / 2] < WAYS && same * 10 >= n * 7
+        }
+    };
     if !(s[n - 1] < 0.1) {
         println!("  by row: {}", errs.iter().map(|e| format!("{e:.0e}")).collect::<Vec<_>>().join(" "));
     }
-    s[n / 2] < 0.05 && same * 10 >= n * 8
+    good
 }
 
 #[test]
@@ -97,6 +122,7 @@ fn a_file_on_the_card_answers_as_on_the_host() {
         let (len, v) = (raw[1] as usize, cfg.vocab);
         assert!(len % 8 == 0 && raw.len() == 2 + raw[0] as usize * len);
         let mut id = 1u64 << 43;
+        let mut good = true;
         for (w, ids) in raw[2..].chunks_exact(len).enumerate() {
             let mut run = |a: usize, b: usize, rows: usize| -> Vec<f32> {
                 id += u64::from(a == 0);
@@ -129,28 +155,40 @@ fn a_file_on_the_card_answers_as_on_the_host() {
                 want.extend_from_slice(&eight[(p - 8) * v..p * v]);
                 next.extend((p - 8..p).map(|q| ids[(q + 1).min(len - 1)]));
             }
-            check("  read whole against eight at a time", &whole, &want, v, &next, 0.0);
-            check("  a token at a time after a prompt against eight", &parts, &want, v, &next, 0.0);
+            good &= check("  read whole against eight at a time", &whole, &want, None, v, &next, 0.0);
+            good &= check("  a token at a time after a prompt against eight", &parts, &want, None, v, &next, 0.0);
         }
+        assert!(good, "the card's three ways through a text are too far from each other");
         return;
     }
     let pool = Pool::new(std::thread::available_parallelism().map_or(8, |n| n.get()));
     let t = Instant::now();
-    let (want, draft) = {
+    let host = |g: &Globals, layers: &[Layer], drafts: bool| {
         let _off = gpu::pause_gpu();
         let mut st = State::new(&cfg, layers.len());
         if lo == 0 {
-            let want = glm_loop::all_logits(&g, &layers, &cfg, &mut st, &ids, Some(&pool), None);
-            (want, glm_loop::draft_logits(&g, &layers, &cfg, &ids, Some(&pool), true))
+            let want = glm_loop::all_logits(g, layers, &cfg, &mut st, &ids, Some(&pool), None);
+            (want, if drafts { glm_loop::draft_logits(g, layers, &cfg, &ids, Some(&pool), true) } else { None })
         } else {
             let (mut want, mut lg) = (Vec::new(), Vec::new());
-            glm_loop::forward_prompt(&g, &layers, &cfg, &mut st, &ids[..lo], 0, Some(&pool), &mut lg, None);
+            glm_loop::forward_prompt(g, layers, &cfg, &mut st, &ids[..lo], 0, Some(&pool), &mut lg, None);
             for q in lo..n {
-                glm_loop::forward_token(&g, &layers, &cfg, &mut st, ids[q], q, Some(&pool), &mut lg, true, None);
+                glm_loop::forward_token(g, layers, &cfg, &mut st, ids[q], q, Some(&pool), &mut lg, true, None);
                 want.extend_from_slice(&lg);
             }
             (want, None)
         }
+    };
+    let (want, draft) = host(&g, &layers, true);
+    // the same with every layer's norms a rounding to f16 away: how far the model itself carries such a difference
+    let own = {
+        let (g, mut layers, _, _) = glm_loop::load(&model, &arch).unwrap();
+        let mut x = 0x5EED_CAFE_BEEF_1234u64;
+        for w in layers.iter_mut().flat_map(|l| l.in_norm.iter_mut().chain(&mut l.post_norm)) {
+            (x ^= x << 13, x ^= x >> 7, x ^= x << 17);
+            *w *= 1.0 + if x >> 63 == 0 { 1.0 } else { -1.0 } / 4096.0;
+        }
+        host(&g, &layers, false).0
     };
     println!("the host: {n} tokens in {:.1} s", t.elapsed().as_secs_f64());
     let v = want.len() / (n - lo);
@@ -173,15 +211,15 @@ fn a_file_on_the_card_answers_as_on_the_host() {
         let m = (n / 2).min(64) / step * step;
         let t = Instant::now();
         let got: Vec<f32> = (0..m).step_by(step).flat_map(|p| run(id, p, p + step, step)).collect();
-        good &= check(label, &got, &want[..m * v], v, &next[..m], t.elapsed().as_secs_f64());
+        good &= check(label, &got, &want[..m * v], Some(&own[..m * v]), v, &next[..m], t.elapsed().as_secs_f64());
     }
     id += 1;
     let t = Instant::now();
     let got = run(id, 0, p, 8);
-    good &= check("a prompt", &got, &want[(p - 8 - lo) * v..(p - lo) * v], v, &next[p - 8..p], t.elapsed().as_secs_f64());
+    good &= check("a prompt", &got, &want[(p - 8 - lo) * v..(p - lo) * v], Some(&own[(p - 8 - lo) * v..(p - lo) * v]), v, &next[p - 8..p], t.elapsed().as_secs_f64());
     let t = Instant::now();
     let got: Vec<f32> = (p..n).flat_map(|p| run(id, p, p + 1, 1)).collect();
-    good &= check("tokens after it", &got, &want[(p - lo) * v..], v, &next[p..], t.elapsed().as_secs_f64());
+    good &= check("tokens after it", &got, &want[(p - lo) * v..], Some(&own[(p - lo) * v..]), v, &next[p..], t.elapsed().as_secs_f64());
     if let Some(draft) = draft {
         // the draft layer after the stack has read up to `p`
         id += 1;

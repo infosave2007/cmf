@@ -148,10 +148,15 @@ impl Seats {
         };
         self.list[i].used = Some(Instant::now());
         let (base, cap) = (self.list[i].base, self.list[i].cap);
+        let wish = self.wish(end);
         if cap >= end {
+            // a short talk that goes on in the seat of a long one, from the few positions they have in common, gives the rest
+            // back: while it kept all of them nobody could come beside it
+            if cap > wish + UNIT {
+                self.list[i].cap = wish;
+            }
             return Some((i, None));
         }
-        let wish = self.wish(end);
         loop {
             // the stretches of the others, and the gaps between them
             let mut own: Vec<(usize, usize)> = self.list.iter().enumerate().filter(|(j, s)| *j != i && s.cap > 0).map(|(_, s)| (s.base, s.base + s.cap)).collect();
@@ -282,8 +287,10 @@ impl<A: Asks, R> Inner<A, R> {
         if self.waiting.iter().map(|w| w.2.rows()).sum::<usize>() >= self.most || self.recent.iter().all(|r| here(r.0)) {
             return Duration::ZERO;
         }
+        // counted from the end of the last pass: whoever waited while it ran has not waited for those who were in it, and they
+        // come back a moment after it. Counted from the first one's coming the conversations went one by one, past each other
         let patience = (self.pass / 4).clamp(Duration::from_micros(300), Duration::from_millis(25));
-        patience.saturating_sub(first.elapsed())
+        patience.saturating_sub(self.ended.map_or(first, |e| e.max(first)).elapsed())
     }
 }
 
@@ -598,7 +605,7 @@ fn go<S: Stack>(d: &mut S, m: &Model, q: &Queue, batch: Vec<(u64, Step)>) {
     });
     let (rows, now) = (batch.iter().map(|b| b.1.n).sum::<usize>(), d.uses());
     let what = if q.prompts { "prompts" } else { "steps" };
-    tracing::debug!("{}: {what} of {}, {rows} rows in {:.1} ms, {} of {} experts by the host", S::NAME, batch.len(), t0.elapsed().as_secs_f32() * 1e3, now[1] - before[1], now[0] - before[0]);
+    tracing::debug!("{}: {what} of {}, {rows} rows in {:.1} ms, {} of {} experts without a place", S::NAME, batch.len(), t0.elapsed().as_secs_f32() * 1e3, now[1] - before[1], now[0] - before[0]);
     q.give(batch.iter().zip(said).map(|((t, s), said)| (*t, s.seq, said)).collect(), t0.elapsed());
 }
 
@@ -873,6 +880,22 @@ mod tests {
     }
 
     #[test]
+    fn a_short_talk_gives_back_the_room_of_a_long_one() {
+        let mut s = Seats::new(4, 8 * UNIT, 8 * UNIT);
+        assert!(s.take(931, true, 7 * UNIT, &[931]).is_some());
+        assert!(s.crowded(932, 100, (0, 0)), "the long one has all positions");
+        // the next question in its slot begins with the same few tokens
+        assert_eq!(s.take(931, false, 60, &[931]), Some((s.of(931).unwrap(), None)));
+        assert!(!s.crowded(932, 100, (0, 0)), "there is room beside a short one");
+        assert!(s.take(932, true, 100, &[931, 932]).is_some_and(|(i, mv)| mv.is_none() && s.base(i) >= UNIT));
+        // a step back by a few tokens changes nothing
+        let cap = |s: &Seats| s.list[s.of(931).unwrap()].cap;
+        assert!(s.take(931, false, UNIT / 2 + 1, &[931, 932]).is_some());
+        let had = cap(&s);
+        assert!(s.take(931, false, UNIT / 2 - 3, &[931, 932]).is_some() && cap(&s) == had);
+    }
+
+    #[test]
     fn a_prompt_that_is_read_keeps_its_seat() {
         let old = || Instant::now().checked_sub(IDLE * 8);
         let mut s = Seats::new(4, 8 * UNIT, 8 * UNIT);
@@ -955,6 +978,62 @@ mod tests {
         assert!(q.withdraw(gone));
         assert_eq!(who(&q.take(2048, |_| true)), [long]);
         assert!(!q.withdraw(long));
+    }
+
+    /// One conversation waits while the card runs the other's step: at the end of that pass it waits a little for the other one.
+    #[test]
+    fn a_step_waits_for_those_of_the_last_pass() {
+        let step = |seq| Step { seq, pos0: 0, n: 1, first: 0, end: 1, want: 1, rows: Vec::new(), cs: Vec::new() };
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
+        let q = |ended: u64| Inner {
+            waiting: vec![(1, ago(90), step(1))],
+            done: HashMap::new(),
+            recent: vec![(1, ago(95)), (2, ago(ended))],
+            pass: Duration::from_millis(100),
+            busy: false,
+            ended: Some(ago(ended)),
+            tickets: 1,
+            most: 8,
+        };
+        assert!((0..5).any(|_| q(0).left(false) > Duration::ZERO), "it does not wait for the one that was in the last pass");
+        assert_eq!(q(40).left(false), Duration::ZERO, "nor does it wait for ever");
+        let mut both = q(0);
+        both.waiting.push((2, Instant::now(), step(2)));
+        assert_eq!(both.left(false), Duration::ZERO, "nobody is missing");
+    }
+
+    #[test]
+    fn two_conversations_share_their_passes() {
+        static Q: Queue = Queue::new(false);
+        static CARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let one = |seq: u64| {
+            for p in 0..20usize {
+                let t = Q.put(Step { seq, pos0: p, n: 1, first: 0, end: p + 1, want: 1, rows: Vec::new(), cs: Vec::new() }, 8);
+                loop {
+                    if let Turn::Done(s) = Q.turn(t) {
+                        assert_eq!(s, Ok(Vec::new()));
+                        break;
+                    }
+                    let Ok(mut card) = CARD.try_lock() else {
+                        Q.nap(NAP);
+                        continue;
+                    };
+                    let batch = Q.take(8, |_| true);
+                    if !batch.is_empty() {
+                        let at = Instant::now();
+                        std::thread::sleep(Duration::from_millis(24));
+                        card.push(batch.len());
+                        Q.give(batch.into_iter().map(|(t, s)| (t, s.seq, Ok(Vec::new()))).collect(), at.elapsed());
+                    }
+                }
+                // the token is chosen and written out
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::thread::scope(|s| (1..=2).for_each(|i| drop(s.spawn(move || one(i)))));
+        let passes = CARD.lock().unwrap();
+        assert_eq!(passes.iter().sum::<usize>(), 40);
+        assert!(passes.len() < 30, "{} passes for 2 x 20 steps", passes.len());
     }
 
     #[test]
