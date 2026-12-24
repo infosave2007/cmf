@@ -94,12 +94,26 @@ impl Seats {
         }
     }
 
-    /// Somebody who is being answered now would have to go for a new conversation of `end` positions; `more`: the seats and
-    /// positions of others that come with it.
+    /// Somebody who is being answered now would have to go for `end` positions of `seq`; `more`: the seats and positions of
+    /// others that come with it.
     pub fn crowded(&self, seq: u64, end: usize, more: (usize, usize)) -> bool {
         let busy = |s: &&Seat| s.seq != NOBODY && s.seq != seq && (reading(s.seq) || s.used.is_some_and(|t| t.elapsed() < IDLE) && !parked(s.seq));
-        let (n, took) = self.list.iter().filter(busy).fold(more, |(n, c), s| (n + 1, c + s.cap));
-        n >= self.list.len() || (n > 0 && took + self.wish(end) > self.pool)
+        let mut stay: Vec<(usize, usize)> = self.list.iter().filter(busy).map(|s| (s.base, s.base + s.cap)).collect();
+        let n = stay.len() + more.0;
+        stay.retain(|s| s.0 < s.1);
+        stay.push((self.pool, self.pool));
+        stay.sort_unstable();
+        let (mut from, mut most) = (0, 0);
+        for (a, z) in stay {
+            most = most.max(a - from);
+            from = z;
+        }
+        n >= self.list.len() || (n > 0 && more.1 + end > most)
+    }
+
+    /// `seq` has a seat, and it is too small for `end` positions.
+    fn short(&self, seq: u64, end: usize) -> bool {
+        self.of(seq).is_some_and(|i| self.list[i].cap < end)
     }
 
     fn wish(&self, end: usize) -> usize {
@@ -290,29 +304,21 @@ fn parked(seq: u64) -> bool {
     PARKED.lock().unwrap().iter().any(|p| p.0 == seq)
 }
 
-/// Conversations whose prompt is being read, from the first part to the last. A part of 8,192 rows takes longer than [`IDLE`],
-/// and two long prompts without room for both took each other's seat over and over.
+/// Conversations whose prompt is being read, from its first part on the card to the last. A part of 8,192 rows takes longer
+/// than [`IDLE`], and two long prompts without room for both took each other's seat over and over. One that still waits for
+/// room is not here: two of them would wait for each other.
 static READING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn reading(seq: u64) -> bool {
     READING.lock().unwrap().contains(&seq)
 }
 
+/// Until it is dropped the prompt of this conversation goes on.
 struct Reads(u64);
-
-impl Reads {
-    fn of(seq: u64) -> Self {
-        READING.lock().unwrap().push(seq);
-        Self(seq)
-    }
-}
 
 impl Drop for Reads {
     fn drop(&mut self) {
-        let mut r = READING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = r.iter().position(|&s| s == self.0) {
-            r.swap_remove(i);
-        }
+        READING.lock().unwrap_or_else(|e| e.into_inner()).retain(|&s| s != self.0);
     }
 }
 
@@ -488,10 +494,10 @@ fn read<S: Stack>(d: &mut S, m: &Model) -> bool {
     let (rows, mut more) = (d.rows(), (0, 0));
     let seats = d.seats();
     let batch = READS.take(rows, |s| {
-        if s.pos0 > 0 {
+        if s.pos0 > 0 && !seats.short(s.seq, s.end) {
             return true;
         }
-        // nobody who is being answered makes room for a new prompt: it waits
+        // nobody who is being answered makes room for a prompt, a new one or one that goes on with a talk: it waits
         let room = !seats.crowded(s.seq, s.end, more);
         if room {
             more = (more.0 + 1, more.1 + seats.wish(s.end));
@@ -499,6 +505,7 @@ fn read<S: Stack>(d: &mut S, m: &Model) -> bool {
         room
     });
     let some = !batch.is_empty();
+    READING.lock().unwrap().extend(batch.iter().map(|b| b.1.seq));
     go(d, m, &READS, batch);
     some
 }
@@ -621,7 +628,7 @@ impl<S: Stack> Card<S> {
             s
         };
         let (mut at, end, mut lost) = (0, pos0 + ids.len(), 0);
-        let _reads = (ids.len() > STEP).then(|| Reads::of(seq));
+        let _reads = Reads(seq);
         while at < ids.len() {
             let left = ids.len() - at;
             if left <= STEP {
@@ -770,22 +777,41 @@ mod tests {
 
     #[test]
     fn a_prompt_that_is_read_keeps_its_seat() {
-        let mut s = Seats::new(3, 4 * UNIT, 4 * UNIT);
-        let reads = Reads::of(911);
-        assert!(s.take(911, true, 2 * UNIT, &[911]).is_some());
-        // its last part took longer than anybody is waited for
-        s.list[0].used = Instant::now().checked_sub(IDLE * 8);
-        assert!(s.crowded(912, 2 * UNIT, (0, 0)), "both do not fit: the second waits");
-        assert!(!s.crowded(912, UNIT / 4, (0, 0)), "a short one fits beside it");
-        assert!(s.take(913, true, UNIT / 4, &[913]).is_some());
-        s.list[1].used = Some(Instant::now());
-        // somebody who needs more room gets that of the other one, though it was used later
-        assert!(s.take(914, true, UNIT / 4, &[914]).is_none_or(|_| s.held().contains(&911)));
+        let old = || Instant::now().checked_sub(IDLE * 8);
+        let mut s = Seats::new(4, 8 * UNIT, 8 * UNIT);
+        // two talks that stand still, and both go on with a long prompt
+        for seq in [911, 912] {
+            assert!(s.take(seq, true, 2 * UNIT, &[seq]).is_some());
+        }
+        s.list.iter_mut().filter(|q| q.seq != NOBODY).for_each(|q| q.used = old());
+        assert!(s.short(911, 6 * UNIT) && !s.short(911, UNIT) && !s.short(913, UNIT));
+        assert!(!s.crowded(911, 6 * UNIT, (0, 0)), "they do not wait for each other");
+        assert!(s.take(911, false, 6 * UNIT, &[911]).is_some());
+        READING.lock().unwrap().push(911);
+        let reads = Reads(911);
+        // a part of it took longer than anybody is waited for
+        s.list.iter_mut().filter(|q| q.seq == 911).for_each(|q| q.used = old());
+        assert!(s.crowded(912, 6 * UNIT, (0, 0)) && s.crowded(913, 6 * UNIT, (0, 0)), "the second one waits, new or not");
+        assert!(!s.crowded(913, UNIT / 4, (0, 0)), "a short one fits beside it");
+        assert!(s.crowded(913, UNIT / 4, (1, 2 * UNIT)), "but not with others that come at once");
+        assert!(s.take(913, true, UNIT / 4, &[913]).is_some() && s.held().contains(&911));
         drop(reads);
-        s.list[0].used = Instant::now().checked_sub(IDLE * 8);
         s.leave(913);
-        s.leave(914);
-        assert!(!s.crowded(912, 2 * UNIT, (0, 0)), "read and left alone");
+        assert!(!s.crowded(912, 6 * UNIT, (0, 0)), "read and left alone");
+    }
+
+    #[test]
+    fn room_in_pieces_is_not_room() {
+        let mut s = Seats::new(4, 8 * UNIT, 8 * UNIT);
+        for (seq, n) in [(921, 2), (922, 3), (923, 1)] {
+            assert!(s.take(seq, true, n * UNIT, &[seq]).is_some(), "{seq}");
+        }
+        s.leave(921);
+        s.list.iter_mut().filter(|q| q.seq != NOBODY).for_each(|q| q.used = Some(Instant::now()));
+        let most = (1..=8 * UNIT).rev().find(|&n| !s.crowded(924, n, (0, 0))).unwrap();
+        let held = s.held();
+        assert!(s.take(924, true, most, &[924]).is_some());
+        assert!(held.iter().all(|q| s.held().contains(q)), "nobody had to go for {most}");
     }
 
     #[test]
