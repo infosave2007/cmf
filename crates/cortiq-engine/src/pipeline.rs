@@ -8935,7 +8935,11 @@ impl Pipeline {
         // A hint a failed earlier prompt left behind must not size this one.
         #[cfg(not(target_os = "macos"))]
         crate::gpu::set_batch_kv_hint(0);
+        // A model with a stack of its own (GLM-5.4, NemoChonk, Maxwell, ...) has read its prompt above. What it left was
+        // left on purpose, the request was cancelled or the card failed: none of it is for the shared layers, which are empty.
+        let own_stack = self.weights.layers.is_empty();
         if batch_k > 0
+            && !own_stack
             && (graph_prefill || o1_batch_ready)
             && task_mask.is_none()
             && (!self.o1_active() || o1_batch_ready)
@@ -9250,7 +9254,10 @@ impl Pipeline {
                 pos = input_ids.len();
             }
         }
-        while pos < input_ids.len() && !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        while pos < input_ids.len()
+            && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && !(own_stack && self.graph_failed.load(std::sync::atomic::Ordering::Relaxed))
+        {
             self.graph_want_logits = fuse_lm && pos + 1 == input_ids.len();
             hidden = self.forward_layers(&self.embed_single(input_ids[pos]), pos, task_mask);
             if mimo_spec {
@@ -22767,6 +22774,10 @@ impl Pipeline {
         spec: Option<crate::gpu::SpecTail<'_>>,
         layers_run: Option<&mut usize>,
     ) -> crate::gpu::BatchGraphOutcome {
+        // a model whose layers live in a stack of its own has none here to build a graph of
+        if self.weights.layers.is_empty() {
+            return crate::gpu::BatchGraphOutcome::Declined;
+        }
         crate::gpu::graph_kv16_note(self.graph_kv_id, self.kv16_allowed());
         // Muse Glimmer: its two-bit prompt GEMMs on the matrix units, a
         // verify's attention by the plain token's kernels.
@@ -30807,6 +30818,20 @@ mod tests {
         // Flag auto-cleared: the next call generates normally.
         let r2 = p.generate_from_ids(&[1, 2, 3], 4, None, None).unwrap();
         assert_ne!(r2.finish_reason, "cancelled");
+    }
+
+    /// GLM-5.4, NemoChonk, Maxwell and others keep their layers in a stack of their own and leave the shared ones empty. A
+    /// client who left while such a model read a long prompt sent the rest of it into the shared batch graph, which panicked
+    /// at its first layer.
+    #[test]
+    fn a_prompt_left_halfway_never_reaches_the_shared_layers() {
+        let mut p = create_test_pipeline(16, 32, 2, 2, 8, 2, 32);
+        p.weights.layers.clear();
+        let mut rows = vec![0f32; 2 * 16];
+        assert_eq!(p.try_batch_graph_wgpu(&mut rows, &[0, 1], 2, None), crate::gpu::BatchGraphOutcome::Declined);
+        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let r = p.generate_from_ids(&[1, 2, 3, 4, 5], 8, None, None).unwrap();
+        assert_eq!((r.finish_reason.as_str(), r.token_ids.len()), ("cancelled", 0));
     }
     use super::*;
 
