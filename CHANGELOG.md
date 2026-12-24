@@ -13,6 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   routing profile (`<model>.profile`) and takes in those an answer turns to; the processor computes the others meanwhile.
 - `cortiq glmloop-part` and `cortiq glmloop-join`: GLM-5.4's 780 GB release packed a layer at a time, from the shards that hold
   the layer, and one file laid out from the parts, with all experts or cut to the ones a list keeps (`--keep`).
+- `cortiq serve` answers up to four GLM-5.4 conversations at a time (CUDA and Vulkan): each has its own caches on the card, their
+  next tokens and the prompts that wait together share passes. `CMF_GLM_TALKS` and `CMF_GLM_POOL` set how many and how much.
+- `/health` says how many requests wait for a slot.
+
+### Changed
+- A prompt that does not fit into the context of GLM-5.4 or NemoChonk on a card is refused at once: HTTP 400 with the code
+  `context_length_exceeded`. The processor used to start on it, which could take all of the machine's memory.
+- A stream sends a sign of life every 10 s while its request waits or its prompt is read.
+- A client that leaves a streamed request ends it at once, not at its first token.
+- GLM-5.4 with reasoning keeps a quarter of `max_tokens` (4,096 at most) for the answer.
+
+### Fixed
+- The context window saved on the settings page had no effect where the service sets `CMF_NC_CTX` or `CMF_DSV41_CTX`: the page now
+  shows the window these give, and a restart from the page puts its own in their place.
 
 ## [0.9.64] — 2026-12-23
 

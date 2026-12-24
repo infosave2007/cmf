@@ -398,6 +398,7 @@ impl Drop for Thread {
 pub(super) struct Places {
     // before the memory it writes to
     thread: Option<Thread>,
+    mover: Option<Mover>,
     pub(super) each: usize,
     pub(super) ids: Vec<Ids>,
     pub(super) shapes: Vec<Shape>,
@@ -427,6 +428,7 @@ impl Places {
         let none = ids.iter().filter(|i| i[0] == usize::MAX).count();
         Self {
             thread: None,
+            mover: None,
             each,
             slot_of: vec![NONE; ids.len()],
             ids,
@@ -512,13 +514,18 @@ impl Places {
         Ok(())
     }
 
-    /// The thread that brings experts from now on; none when they all have a place.
-    pub(super) fn start(&mut self, c: &'static Ctx, fx: &Arc<HFuncs>, model: &Arc<CmfModel>) -> Res<()> {
-        if self.all() || self.line == 0 || self.base.is_empty() {
-            return Ok(());
+    /// What brings experts later; none when they all have a place. It tries the bus, so before anything else is on it.
+    pub(super) fn try_bus(&mut self, c: &'static Ctx, fx: &Arc<HFuncs>) -> Res<()> {
+        if !self.all() && self.line > 0 && !self.base.is_empty() {
+            let largest = self.shapes.iter().max_by_key(|s| s.stage()).ok_or("no experts")?;
+            self.mover = Some(Mover::new(c, fx.clone(), largest)?);
         }
-        let largest = self.shapes.iter().max_by_key(|s| s.stage()).ok_or("no experts")?;
-        let mover = Mover::new(c, fx.clone(), largest)?;
+        Ok(())
+    }
+
+    /// The thread that brings experts from now on.
+    pub(super) fn start(&mut self, model: &Arc<CmfModel>) -> Res<()> {
+        let Some(mover) = self.mover.take() else { return Ok(()) };
         tracing::info!("glm_loop: experts go to the card in pieces of {} KB", mover.piece >> 10);
         let ((to, rx), (tx, from)) = (channel::<Task>(), channel::<Done>());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

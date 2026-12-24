@@ -2,6 +2,7 @@
 //! the steps of those that answer at the same time, and the prompts that wait together, in common passes (`Queue`).
 
 use crate::glm_loop::{Cfg, Globals, Layer, Media, No};
+use crate::pool::Pool;
 use std::collections::HashMap;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,6 +27,12 @@ const OLD: Duration = Duration::from_secs(4);
 /// Conversations at once: `CMF_GLM_TALKS`, which `cortiq serve` sets to its slots; 1 by default.
 pub(crate) fn talks() -> usize {
     std::env::var("CMF_GLM_TALKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 8)
+}
+
+/// The threads that draw a token: those that work the experts, awake between two steps. They take one job at a time, and with
+/// several conversations another one's experts may be on them now; then `own`, the conversation's.
+pub(crate) fn sampler(talks: usize, own: Option<&Pool>) -> Option<&Pool> {
+    if talks == 1 { Some(crate::nemochonk_host::host_pool()) } else { own }
 }
 
 /// Positions of all conversations together, `ctx` those of one at most: `CMF_GLM_POOL`, by default two full ones.
@@ -664,6 +671,34 @@ pub(crate) fn holds(seq: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two conversations at once: one's experts on the threads they share while the other draws its tokens. Both on the same
+    /// threads waited for each other for ever.
+    #[test]
+    fn a_token_is_drawn_beside_the_experts_of_another_conversation() {
+        use crate::nemochonk_host::host_pool;
+        let (done, all) = std::sync::mpsc::channel();
+        let jobs = |pool: Option<&Pool>| {
+            let sum = std::sync::atomic::AtomicUsize::new(0);
+            for _ in 0..3000 {
+                match pool {
+                    Some(p) => p.run_rows(256, &|a, b| drop(sum.fetch_add(b - a, std::sync::atomic::Ordering::Relaxed))),
+                    None => drop(sum.fetch_add(256, std::sync::atomic::Ordering::Relaxed)),
+                }
+            }
+            sum.into_inner()
+        };
+        for draws in [false, true] {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let own = Pool::new(2);
+                done.send(jobs(if draws { sampler(2, Some(&own)) } else { Some(host_pool()) })).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            assert_eq!(all.recv_timeout(std::time::Duration::from_secs(60)), Ok(3000 * 256));
+        }
+    }
 
     #[test]
     fn seats_never_overlap_and_keep_what_they_move() {

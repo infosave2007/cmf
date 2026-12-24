@@ -9933,6 +9933,9 @@ impl Pipeline {
                 let tok = &self.tokenizer;
                 // the threads that work the experts are awake between two steps; the pipeline's own would have to be woken beside them
                 let pool = match self.nemochonk.is_some() || self.glm_loop.is_some() {
+                    true if crate::gpu::cuda_active() && self.glm_loop.is_some() => {
+                        crate::glm_loop_talks::sampler(crate::glm_loop_talks::talks(), self.pool.as_deref())
+                    }
                     true if crate::gpu::cuda_active() => Some(crate::nemochonk_host::host_pool()),
                     _ => self.pool.as_deref(),
                 };

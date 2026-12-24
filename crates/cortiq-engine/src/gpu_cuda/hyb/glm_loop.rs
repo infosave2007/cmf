@@ -689,6 +689,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         // what has no place here goes into the host's memory, the warmest first, then what may leave the card first
         let ranked = places.ranked();
         let (here, away) = ranked.split_at(places.slots().min(ranked.len()));
+        places.try_bus(c, &hfx)?;
         let flat = |v: &mut dyn Iterator<Item = &usize>| v.flat_map(|&k| places.ids[k]).collect::<Vec<_>>();
         let (away, spare) = (flat(&mut away.iter()), flat(&mut here.iter().rev()));
         crate::nemochonk_host::hold_tensors(&g.model, &away, &spare, true);
@@ -697,7 +698,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
             let shape = places.shapes.iter().max_by_key(|s| s.bytes()).ok_or("no experts")?;
             b.guests = Some(Guests { bus: Bus::new(shape, GUESTS / 2)?, mem: Buf::direct(GUESTS * slot)?, slot, here: [event()?, event()?], done: [event()?, event()?], turn: 0 });
         }
-        places.start(c, &hfx, &g.model)?;
+        places.start(&g.model)?;
     }
     let nvis = cfg.visits.len() + 1;
     let told = HostArena::new(nvis * TOLD)?;

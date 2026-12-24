@@ -660,6 +660,9 @@ pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[
         }
     }
     let Some(first) = sets.first() else { return Ok(Vec::new()) };
+    // the threads below take one job at a time, whichever card or stack asks
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let model = moe.experts[first.0][0].model_arc().ok_or(OUT)?;
     let held = crate::nemochonk_host::ExpertBytes::of(&model);
     let pool = crate::nemochonk_host::host_pool();
