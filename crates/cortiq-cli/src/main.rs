@@ -10084,6 +10084,7 @@ fn cmd_dory_turbo(input: &str, output: &str, topologies: &str, bias: f32, o1: &s
         exit_bias: bias,
         o1: [o[0], o[1], o[2], o[3]],
         exact_rows: if exact.is_some() { exact_rows } else { 0 },
+        full_tail: 0,
     });
     let raw = std::fs::read(topologies)?;
     let w: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();

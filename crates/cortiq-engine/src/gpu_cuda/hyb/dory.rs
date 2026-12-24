@@ -288,7 +288,7 @@ fn build(c: &Ctx, st: &mut State, m: &Dory) -> Res<Dev> {
         .collect();
     let full = m.far().full;
     Ok(Dev {
-        kv: Kv::new(afx, hfx, m.attn_layers, full, row_bytes, c)?,
+        kv: Kv::new(afx, hfx, m.attn_layers, full, row_bytes, BIG, c)?,
         work: AttWork::new(cf, BIG, true)?,
         fx,
         window: att.iter().map(|a| a.window).max().unwrap_or(0),

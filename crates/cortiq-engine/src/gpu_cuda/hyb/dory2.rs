@@ -15,7 +15,7 @@
 //! A pass takes parts: consecutive rows of one conversation each. Rows that may be taken back (drafts) leave the
 //! recurrent state after every one of them in a slot of its own, and the next call says how many stay.
 
-use super::dory_kv::{AttFx, AttLayer, AttWork, BIG, CHUNK, Kv, RowCall};
+use super::dory_kv::{AttFx, AttLayer, AttWork, CHUNK, Kv, RowCall};
 use super::*;
 use crate::dory::{KvMode, QT_STRIDE, Want};
 use crate::dory2::{Dory2, Mixer};
@@ -34,6 +34,9 @@ const TIMES: i32 = 6 | 0x20000;
 const PLUS: i32 = 6 | 0x40000;
 /// `RNG` of `dory2.cu`: rows a state keeps before the taps.
 const RING: usize = 12;
+/// Rows of a prompt chunk: its GEMMs share one expansion of the weights to f16. RTX 3060, 512 rows of a prompt: 326 ms in
+/// a chunk of their own, 275 in one of 1024 (150 MB more on the card).
+const BIG: usize = 1024;
 /// Loop counts a file has tables for.
 const LOOPS: usize = 16;
 
@@ -251,7 +254,7 @@ fn admits(m: &Dory2) -> bool {
     if c.nh % c.nk != 0 || c.hd % 32 != 0 || c.hidden % 256 != 0 || c.hidden > 6 * 1024 || c.ffn % 32 != 0 || m.rank % 32 != 0 {
         return false;
     }
-    if g.sv != 32 || g.sk != 64 || g.hv / g.hk > 16 || (g.hv / g.hk) % 3 != 0 || g.kc > 8 || g.m > 3 || g.m * g.hv * g.sv % 64 != 0 {
+    if g.sv != 32 || g.sk != 64 || g.hv / g.hk > 16 || (g.hv / g.hk) % 4 != 0 || g.kc > 8 || g.m > 3 || g.m * g.hv * g.sv % 64 != 0 {
         return false;
     }
     let q = |t: &QTensor| t.mapped().is_some_and(|(f, i)| matches!(f.tensors[i].dtype, T::Q4TiledP | T::Q8_2f | T::Q8Row));
@@ -452,7 +455,7 @@ impl Seq {
         let slots: usize = com.att.iter().map(|a| if a.rec && cf.kv == KvMode::PerLoop { cf.loops.max(1) } else { 1 }).sum();
         // a prompt row's bytes on the card before the seal: every slot's K and V in f16 and its query trace
         let row_bytes = (slots * (cf.nk * cf.hd * 4 + cf.nh * cf.hd * 4 / QT_STRIDE)) as u64;
-        let mut kv = Kv::new(com.afx, com.hfx.clone(), m.attn_layers, (0..m.attn_layers).collect(), row_bytes, c)?;
+        let mut kv = Kv::new(com.afx, com.hfx.clone(), m.attn_layers, (0..m.attn_layers).collect(), row_bytes, BIG, c)?;
         kv.id = id;
         Ok(Self { kv, rec: (0..m.gdp_layers).map(|_| Vec::new()).collect(), slots: 1, cur: 0, pos: 0, ahead: 0, mark: None })
     }
@@ -511,6 +514,21 @@ impl Seq {
             self.cur = (self.cur + n) % self.slots;
             (self.pos, self.ahead) = (pos, 0);
             self.kv.after(c, work, &m.far(), &st, pos);
+        }
+        Ok(())
+    }
+
+    /// The states one pass left are what the later passes of the same layers go on from.
+    fn spread_states(&self, c: &Ctx, m: &Dory2) -> Res<()> {
+        for (li, l) in m.layers.iter().enumerate() {
+            let Mixer::Gdp(w) = &l.mixer else { continue };
+            if !m.recurrent(li) {
+                continue;
+            }
+            let [one, rest @ ..] = &self.rec[w.ordinal][..] else { continue };
+            for b in rest {
+                unsafe { cu::memcpy_dtod_async(b.ptr, one.ptr, one.bytes, c.stream).map_err(derr)? };
+            }
         }
         Ok(())
     }
@@ -626,6 +644,7 @@ fn prompt(c: &Ctx, t: &Talk<Dev, Seq>, m: &Dory2, id: u64, ids: &[u32], pos0: us
         seq.states(c, m, loops, 1)?;
     }
     let st = seq.kv.plan(m.o1, gemms, pos0, n);
+    let quick = m.quick_rows(n, loops, want);
     logits.clear();
     let mut at = 0usize;
     while at < n {
@@ -643,19 +662,26 @@ fn prompt(c: &Ctx, t: &Talk<Dev, Seq>, m: &Dory2, id: u64, ids: &[u32], pos0: us
         if let Some(p) = mark.filter(|&p| p > pos && p < pos + k) {
             k = p - pos;
         }
+        let lp = if at < quick { 1 } else { loops };
+        if at < quick {
+            k = k.min(quick - at);
+        }
         // a cut leaves few rows: 32 cost the GEMMs, whose weights expand once a chunk, what they cost two calls
         if gemm && k > 32 {
             if dev.big.is_none() {
                 dev.big = Some(make_big(m, &dev.com)?);
             }
-            run_big(c, &dev.com, dev.big.as_mut().unwrap(), m, seq, &ids[at..at + k], pos, loops, &|| t.card.passes.between(id, || c.sync(), |s| pass(c, &dev.com, m, s)))?;
+            run_big(c, &dev.com, dev.big.as_mut().unwrap(), m, seq, &ids[at..at + k], pos, lp, &|| t.card.passes.between(id, || c.sync(), |s| pass(c, &dev.com, m, s)))?;
             seq.pos = pos + k;
             seq.kv.after(c, &mut dev.big.as_mut().unwrap().work, &far, &st, pos + k);
         } else {
             k = k.min(CHUNK);
             let w = if at + k == n || want == Want::All { want } else { Want::None };
-            run(c, &dev.com, m, &mut [Part { seq, ids: &ids[at..at + k], pos, snap: false }], loops, w, false, logits)?;
+            run(c, &dev.com, m, &mut [Part { seq, ids: &ids[at..at + k], pos, snap: false }], lp, w, false, logits)?;
             seq.kv.after(c, &mut dev.com.work.borrow_mut(), &far, &st, pos + k);
+        }
+        if lp < loops {
+            seq.spread_states(c, m)?;
         }
         at += k;
     }
@@ -1045,7 +1071,7 @@ fn run_big(c: &Ctx, com: &Com, bg: &mut Big, m: &Dory2, seq: &mut Seq, ids: &[u3
                     c.gemm(true, false, na, b, hidden, 1.0, w.abh.ptr, hidden, bg.xh.ptr, hidden, 0.0, bg.ab.ptr, na, Gemm::Half)?;
                     c.launch(fx.ab_act, ((b * na).div_ceil(256) as u32, 1), 256, 0, kargs!(bg.ab.ptr, w.fac.ptr, w.dt.ptr, b_i))?;
                     c.launch(fx.taps, ((b * g.conv() / 64).div_ceil(8) as u32, 1), 256, 0, kargs!(bg.yq.ptr, bg.yk.ptr, bg.yv.ptr, w.conv.ptr, taps, bg.mix.ptr, b_i, pos_i))?;
-                    c.launch(fx.scan, ((g.hv / 3) as u32, 1), 1024, 0, kargs!(bg.mix.ptr, bg.ab.ptr, s, bg.y.ptr, b_i))?;
+                    c.launch(fx.scan, ((g.hv / 4) as u32, 1), 1024, 0, kargs!(bg.mix.ptr, bg.ab.ptr, s, bg.y.ptr, b_i))?;
                     c.launch(fx.taps_keep, (g.conv().div_ceil(256) as u32, 1), 256, 0, kargs!(bg.yq.ptr, bg.yk.ptr, bg.yv.ptr, taps, b_i, pos_i))?;
                     c.launch(fx.gdp_out, (g.hk as u32, b as u32), 128, 0, kargs!(bg.y.ptr, bg.yz.ptr, w.norm.ptr, bg.zh.ptr, eps))?;
                 }

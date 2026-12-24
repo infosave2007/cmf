@@ -365,58 +365,83 @@ extern "C" __global__ void d2_taps_keep(const float* __restrict__ yq, const floa
 
 // The state through a prompt chunk: a block SPB value heads of one key head, 32 warps, warp w row w of each.
 // y [B][GVD] the read-outs. Grid (GHV / SPB).
-#define SPB 3
+#define SPB 4
 #if GSV == 32
+// What a row of the chunk gives a lane: its columns of the keys and the query, and of value head lane % SPB the step's
+// value, its b and the decay. One load each: a warp's lanes ask for neighbours.
+struct ScanRow { float k[GM + 1][GSK / 32], v[GM], b[GM], d; };
+__device__ __forceinline__ ScanRow scan_row(const float* mix, const float* ab, int t, int h0, int warp, int lane)
+{
+    const float *m = mix + (size_t)t * GCH, *a = ab + (size_t)t * GHV * (1 + GM);
+    const int h = h0 + (lane & (SPB - 1));
+    ScanRow r;
+#pragma unroll
+    for (int j = 0; j <= GM; j++)
+#pragma unroll
+        for (int c = 0; c < GSK / 32; c++) r.k[j][c] = m[GM * GVD + j * GKD + h0 / GPV * GSK + lane + 32 * c];
+#pragma unroll
+    for (int j = 0; j < GM; j++) {
+        r.v[j] = m[j * GVD + h * GSV + warp];
+        r.b[j] = a[(1 + j) * GHV + h];
+    }
+    r.d = a[h];
+    return r;
+}
+// One row: the decay, the steps, the read-out of value head `lane` (of the first SPB lanes).
+__device__ __forceinline__ float scan_step(float (*sr)[GSK / 32], const ScanRow& r, int lane)
+{
+    constexpr int NC = GSK / 32;
+#pragma unroll
+    for (int i = 0; i < SPB; i++) {
+        const float d = __shfl_sync(FULL, r.d, i);
+#pragma unroll
+        for (int c = 0; c < NC; c++) sr[i][c] *= d;
+    }
+#pragma unroll
+    for (int j = 0; j <= GM; j++) {
+        float x[SPB];
+#pragma unroll
+        for (int i = 0; i < SPB; i++) {
+            x[i] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < NC; c++) x[i] = fmaf(sr[i][c], r.k[j][c], x[i]);
+        }
+        // a lane ends up with the sum of its own value head, as `warp_sums` before it tells the others
+        halve_<2>(x, lane);
+        halve_<1>(x, lane);
+        float s = x[0];
+        for (int o = 16; o >= SPB; o >>= 1) s += __shfl_xor_sync(FULL, s, o);
+        if (j == GM) return s;
+        const float w = r.b[j] * (r.v[j] - s);
+#pragma unroll
+        for (int i = 0; i < SPB; i++) {
+            const float wi = __shfl_sync(FULL, w, i);
+#pragma unroll
+            for (int c = 0; c < NC; c++) sr[i][c] = fmaf(wi, r.k[j][c], sr[i][c]);
+        }
+    }
+    return 0.0f;
+}
 extern "C" __global__ void __launch_bounds__(1024) d2_scan(const float* __restrict__ mix, const float* __restrict__ ab,
                                                            float* __restrict__ S, float* __restrict__ y, int B)
 {
-    const int h0 = blockIdx.x * SPB, kh = h0 / GPV, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h0 = blockIdx.x * SPB, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     constexpr int NC = GSK / 32;
     float sr[SPB][NC];
 #pragma unroll
     for (int i = 0; i < SPB; i++)
 #pragma unroll
         for (int c = 0; c < NC; c++) sr[i][c] = S[((size_t)(h0 + i) * GSV + warp) * GSK + lane + 32 * c];
-    for (int t = 0; t < B; t++) {
-        const float* m = mix + (size_t)t * GCH;
-        const float* a = ab + (size_t)t * GHV * (1 + GM);
-        float e[SPB];
-#pragma unroll
-        for (int i = 0; i < SPB; i++) {
-            const float d = a[h0 + i];
-#pragma unroll
-            for (int c = 0; c < NC; c++) sr[i][c] *= d;
-        }
-#pragma unroll
-        for (int j = 0; j <= GM; j++) {
-            const float* kr = m + GM * GVD + j * GKD + kh * GSK + lane;
-            float k[NC], v[SPB], b[SPB];
-#pragma unroll
-            for (int c = 0; c < NC; c++) k[c] = kr[32 * c];
-            if (j < GM) {
-#pragma unroll
-                for (int i = 0; i < SPB; i++) {
-                    v[i] = m[j * GVD + (h0 + i) * GSV + warp];
-                    b[i] = a[(1 + j) * GHV + h0 + i];
-                }
-            }
-#pragma unroll
-            for (int i = 0; i < SPB; i++) {
-                float s = 0.0f;
-#pragma unroll
-                for (int c = 0; c < NC; c++) s = fmaf(sr[i][c], k[c], s);
-                e[i] = s;
-            }
-            warp_sums<SPB>(e, lane);
-            if (j == GM) break;
-#pragma unroll
-            for (int i = 0; i < SPB; i++) {
-                const float w = b[i] * (v[i] - e[i]);
-#pragma unroll
-                for (int c = 0; c < NC; c++) sr[i][c] = fmaf(w, k[c], sr[i][c]);
-            }
-        }
-        if (lane < SPB) y[(size_t)t * GVD + (h0 + lane) * GSV + warp] = e[lane];
+    const auto out = [&](int t, float e) {
+        if (lane < SPB) y[(size_t)t * GVD + (h0 + lane) * GSV + warp] = e;
+    };
+    // a row is on its way from memory while the one before it is worked on
+    ScanRow one = scan_row(mix, ab, 0, h0, warp, lane);
+    for (int t = 0; t < B; t += 2) {
+        const ScanRow two = scan_row(mix, ab, min(t + 1, B - 1), h0, warp, lane);
+        out(t, scan_step(sr, one, lane));
+        one = scan_row(mix, ab, min(t + 2, B - 1), h0, warp, lane);
+        if (t + 1 < B) out(t + 1, scan_step(sr, two, lane));
     }
 #pragma unroll
     for (int i = 0; i < SPB; i++)

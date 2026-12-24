@@ -15658,7 +15658,7 @@ impl Pipeline {
         let (mut nll, mut cnt, mut pos) = (0f64, 0usize, 0usize);
         while pos < n {
             if pos < skip {
-                let end = (pos + 64).min(skip).min(n);
+                let end = skip.min(n);
                 self.any_dory_forward(&ids[pos..end], pos, crate::dory::Want::None);
                 pos = end;
                 continue;

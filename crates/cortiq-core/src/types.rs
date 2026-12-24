@@ -601,6 +601,10 @@ pub struct DoryTurbo {
     /// Rows of a sealed prompt kept exact, chosen by `dory.exact.weights`.
     #[serde(default)]
     pub exact_rows: usize,
+    /// Dory 2.0: a prompt's rows go through the recurrent block once, its last ones, so many, through every loop.
+    /// 0: every row through every loop.
+    #[serde(default)]
+    pub full_tail: usize,
 }
 
 /// Geometry of a looped hybrid of gated DeltaProduct and attention (NVIDIA Nemotron

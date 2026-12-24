@@ -141,6 +141,8 @@ pub struct Dory2 {
     pub o1: Option<DoryO1>,
     /// Rows of a sealed prompt the far field would lose (`CMF_DORY_EXACT=FILE:rows`).
     pub exact: Option<ExactRows>,
+    /// A prompt's last rows that take every loop; those before them take one (`CMF_DORY_TAIL`). 0: all of them do.
+    pub full_tail: usize,
     /// A long prompt's rows go to files here, and to RAM without it (`CMF_O1_SPILL`).
     pub spill: Option<std::path::PathBuf>,
 }
@@ -446,6 +448,10 @@ impl Dory2 {
             gdp_layers,
             o1,
             exact,
+            full_tail: match std::env::var("CMF_DORY_TAIL") {
+                Ok(v) => v.parse().map_err(|_| format!("CMF_DORY_TAIL={v}: rows, or 0"))?,
+                Err(_) => rec.turbo.as_ref().map_or(0, |t| t.full_tail),
+            },
             spill: std::env::var_os("CMF_O1_SPILL").map(Into::into),
         })
     }
@@ -454,6 +460,16 @@ impl Dory2 {
     #[inline]
     pub fn recurrent(&self, li: usize) -> bool {
         li >= self.cfg.n_in && li < self.cfg.n_in + self.cfg.n_rec
+    }
+
+    /// How many of a prompt call's `n` rows, from its first on, go through the loop once: all but the last `full_tail`.
+    /// The model is trained for every loop count, and what the rows leave behind (keys, values, states) serves the
+    /// others: over 1024 tokens of wikitext the perplexity of the next 512 is 11.58 after such a prompt, 11.53 after a
+    /// whole one, 12.24 with one loop to the end. A cache per loop has nothing to put in the later loops' rows.
+    pub fn quick_rows(&self, n: usize, loops: usize, want: Want) -> usize {
+        let on = self.full_tail > 0 && loops > 1 && want != Want::All && self.cfg.kv == KvMode::LastLoop;
+        // fewer rows than this are not worth a chunk of their own
+        if on && n > self.full_tail + 32 { n - self.full_tail } else { 0 }
     }
 
     /// A conditioned layer's row for pass `k` of `n`: `1+γ`, `β`, `1+gate`, the adapter's gate.
@@ -747,6 +763,21 @@ fn stack(m: &Dory2, st: &mut Dory2State, h: &mut Vec<f32>, t: usize, pos0: usize
     }
 }
 
+/// The states one pass left are what the later passes of the same layers go on from.
+fn spread_states(m: &Dory2, st: &mut Dory2State, loops: usize) {
+    for (li, l) in m.layers.iter().enumerate() {
+        if let Mixer::Gdp(w) = &l.mixer
+            && m.recurrent(li)
+        {
+            let row = &mut st.rec[w.ordinal];
+            row.truncate(1);
+            row.resize_with(loops, RecState::default);
+            let (one, rest) = row.split_at_mut(1);
+            rest.iter_mut().for_each(|r| r.clone_from(&one[0]));
+        }
+    }
+}
+
 /// Host forward of a chunk. `mark`: a position in it to keep the recurrent states of.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_host(m: &Dory2, st: &mut Dory2State, ids: &[u32], pos0: usize, loops: usize, want: Want, mark: Option<usize>, pool: Option<&Pool>, logits: &mut Vec<f32>) {
@@ -758,13 +789,14 @@ pub fn forward_host(m: &Dory2, st: &mut Dory2State, ids: &[u32], pos0: usize, lo
     logits.clear();
     let end = pos0 + ids.len();
     let tail_from = end.saturating_sub(crate::dory::EXACT_TAIL);
+    let quick = m.quick_rows(ids.len(), loops, want);
     let mut done = 0usize;
     while done < ids.len() {
         let at = pos0 + done;
         if mark == Some(at) {
             st.mark = Some((at, st.rec.clone()));
         }
-        let mut to = (done + crate::dory::HOST_CHUNK).min(ids.len());
+        let mut to = (done + crate::dory::HOST_CHUNK).min(if done < quick { quick } else { ids.len() });
         if let Some(p) = mark.filter(|&p| p > at && p < pos0 + to) {
             to = p - pos0;
         }
@@ -779,7 +811,12 @@ pub fn forward_host(m: &Dory2, st: &mut Dory2State, ids: &[u32], pos0: usize, lo
                 m.embed.row_f32(*id as usize, row);
             }
         }
-        stack(m, st, &mut h, t, at, loops, pool);
+        if done < quick {
+            stack(m, st, &mut h, t, at, 1, pool);
+            spread_states(m, st, loops);
+        } else {
+            stack(m, st, &mut h, t, at, loops, pool);
+        }
         done = to;
         st.pos = pos0 + done;
         match want {
@@ -889,6 +926,7 @@ pub(crate) mod tests {
             gdp_layers,
             o1: None,
             exact: None,
+            full_tail: 0,
             spill: None,
         }
     }

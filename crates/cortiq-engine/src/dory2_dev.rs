@@ -495,6 +495,13 @@ impl<B: Board> Seq<B> {
         Ok(())
     }
 
+    /// The states one pass left are what the later passes of the same layers go on from.
+    fn spread_states(&self, b: B, m: &Dory2) {
+        let looped = m.layers.iter().enumerate().filter(|(li, _)| m.recurrent(*li)).filter_map(|(_, l)| if let Mixer::Gdp(w) = &l.mixer { Some(&self.rec[w.ordinal]) } else { None });
+        let list: Vec<_> = looped.flat_map(|r| r[1..].iter().map(|to| (&r[0], 0, to, 0, B::size(to)))).collect();
+        b.copy(&list);
+    }
+
     /// The states as they stand become the mark at `pos`.
     fn set_mark(&mut self, b: B, m: &Dory2) {
         let (sb, rb) = state_bytes(m);
@@ -827,6 +834,8 @@ fn prompt<B: Board>(b: B, t: &Talk<Dev<B>, Seq<B>>, m: &Dory2, id: u64, ids: &[u
     }
     seq.settle(pos0)?;
     logits.clear();
+    let quick = m.quick_rows(ids.len(), loops, want);
+    seq.room(b, m, loops, 1, pos0);
     let mut at = 0;
     while at < ids.len() {
         let pos = pos0 + at;
@@ -841,8 +850,15 @@ fn prompt<B: Board>(b: B, t: &Talk<Dev<B>, Seq<B>>, m: &Dory2, id: u64, ids: &[u
         if let Some(p) = mark.filter(|&p| p > pos && p < pos + k) {
             k = p - pos;
         }
+        let lp = if at < quick { 1 } else { loops };
+        if at < quick {
+            k = k.min(quick - at);
+        }
         let w = if at + k == ids.len() || want == Want::All { want } else { Want::None };
-        run(b, &mut d, m, &mut [Part { seq, ids: &ids[at..at + k], pos, snap: false }], loops, w, logits)?;
+        run(b, &mut d, m, &mut [Part { seq, ids: &ids[at..at + k], pos, snap: false }], lp, w, logits)?;
+        if lp < loops {
+            seq.spread_states(b, m);
+        }
         // the others' answers get their pass between two chunks
         let wait = || {
             b.wait();

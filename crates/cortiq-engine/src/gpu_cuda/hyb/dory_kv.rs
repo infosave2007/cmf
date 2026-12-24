@@ -66,6 +66,8 @@ struct ArchSlot {
 /// `CMF_O1_SPILL`), and the card's staging for one chunk of every slot: K
 /// and V (f16, BIG rows each) then the kept queries (f32).
 pub(super) struct Archive {
+    /// Rows of a chunk at most: where V and the queries of a staged slot begin.
+    big: usize,
     slots: Vec<ArchSlot>,
     rows: usize,
     staging: Buf,
@@ -243,6 +245,8 @@ impl AttWork {
 /// One sequence's attention on the card.
 pub(super) struct Kv {
     pub id: u64,
+    /// Rows of a prompt chunk at most.
+    pub big: usize,
     pub fx: AttFx,
     pub hfx: Arc<HFuncs>,
     pub slots: Vec<Vec<Slot>>,
@@ -291,9 +295,10 @@ pub(super) struct RowCall {
 
 impl Kv {
     /// `held` rows' bytes of every full slot (K, V and the query trace) set how long a prompt reads exact.
-    pub fn new(fx: AttFx, hfx: Arc<HFuncs>, attn_layers: usize, full: Vec<usize>, row_bytes: u64, c: &Ctx) -> Res<Self> {
+    pub fn new(fx: AttFx, hfx: Arc<HFuncs>, attn_layers: usize, full: Vec<usize>, row_bytes: u64, big: usize, c: &Ctx) -> Res<Self> {
         Ok(Self {
             id: 0,
+            big,
             fx,
             hfx,
             slots: (0..attn_layers).map(|_| Vec::new()).collect(),
@@ -381,21 +386,22 @@ impl Kv {
     pub fn big_begin(&self, c: &Ctx, w: &mut AttWork, cf: &DoryCfg, window: usize, pos: usize, b: usize) -> Res<BigCall> {
         let (nh, qs) = (cf.nh, cf.nh * cf.hd);
         if w.big.is_none() {
-            let win = window + BIG;
+            let big = self.big;
+            let win = window + big;
             w.big = Some(AttBig {
-                qgh: Buf::new(BIG * qs * 2)?,
-                aog: Buf::new(BIG * qs * 4)?,
-                isum: Buf::new(BIG * nh * 4)?,
+                qgh: Buf::new(big * qs * 2)?,
+                aog: Buf::new(big * qs * 4)?,
+                isum: Buf::new(big * nh * 4)?,
                 bs: Buf::new(64)?,
                 bp: Buf::new(64)?,
                 bcap: 0,
                 kc: Buf::new(if window > 0 { win * cf.nk * cf.hd * 2 } else { 64 })?,
                 vc: Buf::new(if window > 0 { win * cf.nk * cf.hd * 2 } else { 64 })?,
-                fa: Buf::new(BIG * nh * 4)?,
-                fc: Buf::new(BIG * nh * 4)?,
-                fm: Buf::new(BIG * nh * 4)?,
-                fz: Buf::new(BIG * nh * 4)?,
-                fnum: Buf::new(BIG * qs * 4)?,
+                fa: Buf::new(big * nh * 4)?,
+                fc: Buf::new(big * nh * 4)?,
+                fm: Buf::new(big * nh * 4)?,
+                fz: Buf::new(big * nh * 4)?,
+                fnum: Buf::new(big * qs * 4)?,
             });
         }
         // the sealed slots' far fields, their cursors moved as the chunk commits
@@ -865,11 +871,11 @@ unsafe fn stage_rows(c: &Ctx, ar: &Archive, i: usize, kp: u64, vp: u64, n0: usiz
     let kept = kept_queries(pos, b);
     unsafe {
         cu::memcpy_dtod_async(base, kp + at, bytes, c.stream).map_err(derr)?;
-        cu::memcpy_dtod_async(base + (BIG * kv_row * 2) as u64, vp + at, bytes, c.stream).map_err(derr)?;
+        cu::memcpy_dtod_async(base + (ar.big * kv_row * 2) as u64, vp + at, bytes, c.stream).map_err(derr)?;
         if kept > 0 {
             let first = (QT_STRIDE - pos % QT_STRIDE) % QT_STRIDE;
             let (nh_i, nk_i, hd_i, b_i, first_i, stride_i) = (nh as i32, nk as i32, hd as i32, b as i32, first as i32, QT_STRIDE as i32);
-            let qd = base + (2 * BIG * kv_row * 2) as u64;
+            let qd = base + (2 * ar.big * kv_row * 2) as u64;
             c.launch(c.f.q_rows_strided, (kept as u32, 1), 256, 0, kargs!(qg, qd, nh_i, nk_i, hd_i, b_i, first_i, stride_i))?;
         }
     }
@@ -893,9 +899,9 @@ fn archive_take(c: &Ctx, d: &mut Kv, cf: &DoryCfg, caps: &[(usize, usize, usize)
         let (mut k, mut v, mut q) = (vec![0u16; n * kv_row], vec![0u16; n * kv_row], vec![0f32; kept * qs]);
         unsafe {
             cu::memcpy_dtoh_async(k.as_mut_slice(), base, c.stream).map_err(derr)?;
-            cu::memcpy_dtoh_async(v.as_mut_slice(), base + (BIG * kv_row * 2) as u64, c.stream).map_err(derr)?;
+            cu::memcpy_dtoh_async(v.as_mut_slice(), base + (ar.big * kv_row * 2) as u64, c.stream).map_err(derr)?;
             if kept > 0 {
-                cu::memcpy_dtoh_async(q.as_mut_slice(), base + (2 * BIG * kv_row * 2) as u64, c.stream).map_err(derr)?;
+                cu::memcpy_dtoh_async(q.as_mut_slice(), base + (2 * ar.big * kv_row * 2) as u64, c.stream).map_err(derr)?;
             }
         }
         got.push((k, v, q));
@@ -1033,7 +1039,7 @@ fn seal(c: &Ctx, d: &mut Kv, w: &mut AttWork, m: &FarCtx, o1: crate::dory::DoryO
         // the prefix's rows open the archive the prompt's rows go on to
         let dir = m.spill;
         let qs_w = nh * hd;
-        let per = (2 * BIG * kv_row * 2 + (BIG / QT_STRIDE + 1) * qs_w * 4).next_multiple_of(256);
+        let per = (2 * d.big * kv_row * 2 + (d.big / QT_STRIDE + 1) * qs_w * 4).next_multiple_of(256);
         let opened = (|| -> Result<Archive, String> {
             let mut out = Vec::with_capacity(slots.len());
             for (ord, sl, ks, vs, qs) in slots {
@@ -1049,7 +1055,7 @@ fn seal(c: &Ctx, d: &mut Kv, w: &mut AttWork, m: &FarCtx, o1: crate::dory::DoryO
                 out.push(ArchSlot { ord, sl, k: put("k", ks)?, v: put("v", vs)?, q: put("q", qs)? });
             }
             let staging = Buf::new(out.len().max(1) * per).map_err(|e| e.to_string())?;
-            Ok(Archive { slots: out, rows, staging, per })
+            Ok(Archive { big: d.big, slots: out, rows, staging, per })
         })();
         match opened {
             Ok(a) => d.arch = Some(a),
