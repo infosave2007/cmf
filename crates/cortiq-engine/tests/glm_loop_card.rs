@@ -325,10 +325,10 @@ fn the_card_answers_as_the_host() {
             glm_loop::all_logits(&s.g, &s.layers, &s.cfg, &mut State::new(&s.cfg, LAYERS), ids, Some(&pool), None)
         };
         let want = [&host, &rough].map(|s| all(s, &ids));
-        let draft = {
+        let draft = [&host, &rough].map(|s| {
             let _off = gpu::pause_gpu();
-            glm_loop::draft_logits(&host.g, &host.layers, &host.cfg, &ids, Some(&pool), true).unwrap()
-        };
+            glm_loop::draft_logits(&s.g, &s.layers, &s.cfg, &ids, Some(&pool), true).unwrap()
+        });
         let rows = |a: usize, b: usize| (&want[0][a * VOCAB..b * VOCAB], &want[1][a * VOCAB..b * VOCAB]);
         // another text, for conversations beside each other
         let other: Vec<u32> = ids.iter().map(|&i| (i * 7 + 3) % VOCAB as u32).collect();
@@ -384,16 +384,20 @@ fn the_card_answers_as_the_host() {
             // the draft layer after the stack has read up to `p`
             let c = fresh();
             c.run(&ids[..250], 0, 1);
-            let (mut near, mut n) = (0, 0);
+            let (mut near, mut own, mut n) = (0, 0, 0);
+            // the best token of a row, and one over its chance
+            let best = |row: &[f32]| {
+                let (t, top) = row.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                (t, row.iter().map(|x| (x - top).exp()).sum::<f32>())
+            };
             for p in 250..270 {
                 let d = gpu::glm_loop_draft(&card.g, &card.layers, &card.cfg, c.id, ids[p], p, 2, None, |_| true);
                 assert_eq!(d.len(), 2, "the draft layer said nothing at {p}");
-                let row = &draft[(p - 1) * VOCAB..p * VOCAB];
-                let top = row.iter().cloned().fold(f32::MIN, f32::max);
-                let sum: f32 = row.iter().map(|x| (x - top).exp()).sum();
-                let (t, chance) = d[0];
+                let [(t, sum), (rt, rsum)] = [0, 1].map(|i| best(&draft[i][(p - 1) * VOCAB..p * VOCAB]));
+                let as_host = |token: usize, chance: f32| usize::from(token == t && (chance - 1.0 / sum).abs() < 0.1 / sum);
                 n += 1;
-                near += usize::from(row[t as usize] == top && (chance - 1.0 / sum).abs() < 0.1 / sum);
+                near += as_host(d[0].0 as usize, d[0].1);
+                own += as_host(rt, 1.0 / rsum);
                 // every other time the token comes with others
                 let k = if p % 2 == 0 { 1 } else { 0 };
                 if k == 0 {
@@ -402,8 +406,9 @@ fn the_card_answers_as_the_host() {
                     c.run(&[ids[p], (ids[p + 1] + 1) % VOCAB as u32], p, 2);
                 }
             }
-            println!("glm_loop [{}]: {near}/{n} drafts as the host's", tag("drafts"));
-            if near + 5 < n {
+            println!("glm_loop [{}]: {near}/{n} drafts as the host's; the host a rounding away: {own}/{n}", tag("drafts"));
+            if near + 5 < if small { n } else { own } {
+                println!("  !! drafts");
                 BAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             // drafts change nothing in the text
