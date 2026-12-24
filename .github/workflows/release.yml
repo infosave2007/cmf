@@ -40,7 +40,9 @@ jobs:
     # cross-compiling on the arm64 runner instead — the macOS toolchain
     # is natively multi-arch. The timeout is a tripwire so any future
     # runner-pool death fails fast instead of hanging a day.
-    timeout-minutes: 30
+    # A build takes 20 to 30 minutes, more on a slow runner: v0.9.67 lost its
+    # Intel macOS archives to a limit of 30.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -174,7 +176,7 @@ jobs:
     if: ${{ !inputs.verify_qwen_image }}
     name: ffi ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
