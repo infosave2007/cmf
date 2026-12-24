@@ -24,6 +24,7 @@
 //! half-split, MLA heads rope first, and the Engram rows already through the
 //! model's fp8 round trip.
 
+use crate::glm_loop::{Media, place_of};
 use crate::loader::{Overlay, load_f32, load_matrix};
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
@@ -157,16 +158,60 @@ fn e4m3(b: u8) -> f32 {
     sign * mag
 }
 
-/// Half-split rotation of `v[..rd]` at `pos` (`rd / 2` frequencies).
-pub(crate) fn rope_half(v: &mut [f32], invf: &[f32], pos: usize) {
+/// The axis (time, height, width) the `i`-th of `half` frequencies turns by: the three take turns, the last two of
+/// 32 stay with time (`mrope_section` 12, 10, 10).
+fn axis(i: usize, half: usize) -> usize {
+    if i < half * 15 / 16 { i % 3 } else { 0 }
+}
+
+/// Half-split rotation of `v[..rd]` at the place `at` (`rd / 2` frequencies; a text token's three axes are the same).
+pub(crate) fn rope_half(v: &mut [f32], invf: &[f32], at: [i32; 3]) {
     let half = invf.len();
     for i in 0..half {
-        let a = pos as f64 * invf[i] as f64;
+        let a = at[axis(i, half)] as f64 * invf[i] as f64;
         let (s, c) = (a.sin() as f32, a.cos() as f32);
         let (x0, x1) = (v[i], v[i + half]);
         v[i] = x0 * c - x1 * s;
         v[i + half] = x1 * c + x0 * s;
     }
+}
+
+thread_local! {
+    /// The pictures of the prompt whose graph call this thread makes.
+    static PICS: std::cell::RefCell<Option<Arc<Media>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, this thread's graph calls turn their rows by the places of `pics`.
+struct Turned;
+
+impl Turned {
+    fn by(pics: &Option<Arc<Media>>) -> Self {
+        PICS.with(|p| p.borrow_mut().clone_from(pics));
+        Self
+    }
+}
+
+impl Drop for Turned {
+    fn drop(&mut self) {
+        PICS.with(|p| *p.borrow_mut() = None);
+    }
+}
+
+/// (sin, cos) of every frequency at each of `positions` when the call's prompt has pictures.
+pub(crate) fn picture_turns(invf: &[f32], positions: impl Iterator<Item = usize>) -> Option<Vec<f32>> {
+    PICS.with(|p| {
+        let p = p.borrow();
+        let pics = p.as_deref()?;
+        let mut out = Vec::new();
+        for pos in positions {
+            let at = pics.place(pos);
+            for (i, &f) in invf.iter().enumerate() {
+                let (s, c) = (at[axis(i, invf.len())] as f32 * f).sin_cos();
+                out.extend([s, c]);
+            }
+        }
+        Some(out)
+    })
 }
 
 /// One identity hyper-connection: `[2·hc, hc·dim]` mixes, their bases and
@@ -317,6 +362,8 @@ pub struct Globals {
     pub head_fn: Vec<f32>,
     pub head_base: Vec<f32>,
     pub head_scale: f32,
+    /// Hy4.1-flash's own block drafter.
+    pub dfly: Option<Dfly>,
 }
 
 pub struct Cfg {
@@ -372,6 +419,11 @@ pub struct State {
     /// The sequence runs on the card's graphs: None not tried yet, Some(false)
     /// the host runs it, Some(true) the card holds its states.
     graph: Option<bool>,
+    /// The prompt's pictures, their rows and places (`Pipeline::generate_glm_media`).
+    pub pics: Option<Arc<Media>>,
+    /// Where the drafter goes on from (`spec_round`).
+    tail: Option<Tail>,
+    spec: SpecState,
 }
 
 static NEXT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -382,6 +434,7 @@ impl State {
             crate::gpu::graph_kv_reset(self.kv_id());
         }
         self.graph = None;
+        (self.tail, self.spec) = (None, SpecState::default());
         self.sequence_id = NEXT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pos = 0;
         self.tokens.clear();
@@ -391,6 +444,18 @@ impl State {
     fn kv_id(&self) -> u64 {
         (1u64 << 61) | self.sequence_id
     }
+
+    /// The embeddings of `ids` from position `start` on into `rows`: a picture's own where one stands.
+    fn embed(&self, g: &Globals, ids: &[u32], start: usize, rows: &mut [f32]) {
+        let dim = rows.len() / ids.len().max(1);
+        for (j, (&t, row)) in ids.iter().zip(rows.chunks_exact_mut(dim)).enumerate() {
+            match self.pics.as_ref().and_then(|p| p.row(start + j, dim)) {
+                Some(e) => row.copy_from_slice(e),
+                None if (t as usize) < g.embed.rows() => g.embed.row_f32(t as usize, row),
+                None => {}
+            }
+        }
+    }
 }
 
 impl Drop for State {
@@ -399,6 +464,475 @@ impl Drop for State {
             crate::gpu::graph_kv_reset(self.kv_id());
         }
     }
+}
+
+fn layer_count(tc: &serde_json::Value) -> usize {
+    tc["layer_types"].as_array().map_or(0, |a| a.len())
+}
+
+/// DFly2.1 (`hy4pack::drafts`, `model.dfly.*`): five plain layers over a block
+/// of `[the last token, masks]` that read the target's own caches
+/// (`gpu_cuda::DflyDev`), the target's last state fused into the block's first
+/// rows, and a low-rank correction of each row's logits by the draft before.
+pub struct Dfly {
+    layers: Vec<DflyLayer>,
+    norm: Vec<f32>,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    eh: QTensor,
+    gates: Vec<f32>,
+    hidden_norm: Vec<f32>,
+    embed_norm: Vec<f32>,
+    fix: [QTensor; 4],
+    slot_scale: Vec<f32>,
+    conf: Vec<f32>,
+    conf_b: f32,
+    eps: f32,
+    mask: u32,
+    #[cfg(feature = "cuda")]
+    dev: std::sync::Mutex<DflyCard>,
+}
+
+struct DflyLayer {
+    target: usize,
+    in_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+    q_a: QTensor,
+    q_a_norm: Vec<f32>,
+    q_b: QTensor,
+    kv_a: QTensor,
+    kv_a_norm: Vec<f32>,
+    kv_b: QTensor,
+    gate: QTensor,
+    o: QTensor,
+    o_norm: Vec<f32>,
+    sinks: Vec<f32>,
+    mlp: [QTensor; 3],
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+enum DflyCard {
+    #[default]
+    New,
+    On(Box<crate::gpu_cuda::DflyDev>),
+    /// It did not go on the card: said once, ordinary steps from then on.
+    Off,
+}
+
+impl Dfly {
+    /// None: a file without one, or `CMF_HY4_DFLY=0`.
+    fn load(model: &Arc<CmfModel>, prov: &serde_json::Value, target_layers: usize) -> Result<Option<Self>, CmfError> {
+        if model.tensor("model.dfly.final_norm.weight").is_none() || !crate::gpu::cuda_active() || std::env::var("CMF_HY4_DFLY").as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let c = prov.get("dfly").ok_or_else(|| err("no dfly record"))?;
+        let list = |k: &str| -> Vec<usize> { c[k].as_array().map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect()).unwrap_or_default() };
+        let targets = list("dfly_target_kv_layers");
+        // what the block on the card runs: DFly2.1 as Hy4.1-flash has it
+        let as_known = c["dfly_num_hidden_layers"].as_u64() == Some(targets.len() as u64)
+            && targets == list("dfly_target_index_layer")
+            && targets.iter().all(|&t| t < target_layers)
+            && c["dfly_sample_from_anchor"] == true
+            && c["dfly_attn_causal"] == true
+            && c["dfly_mtp_fusion"] == "fuse012"
+            && c["dfly_enable_logit_correction"] == true
+            && c["dfly_confidence_head_with_lc"] == true
+            && c["dfly_has_own_lm_head"] != true
+            && c["dfly_enable_ihc"] != true
+            && c["dfly_context_local_window"].as_u64().unwrap_or(0) == 0;
+        if targets.is_empty() || !as_known {
+            return Err(err("a drafter of another kind than DFly2.1"));
+        }
+        let d = "model.dfly.";
+        let v = |n: &str| f(model, &format!("{d}{n}"));
+        let m = |n: &str| t(model, &format!("{d}{n}"));
+        let layers = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &target)| {
+                let a = format!("{i}.self_attn.");
+                Ok(DflyLayer {
+                    target,
+                    in_norm: v(&format!("{i}.input_layernorm.weight"))?,
+                    post_norm: v(&format!("{i}.post_attention_layernorm.weight"))?,
+                    q_a: m(&format!("{a}q_a_proj.weight"))?,
+                    q_a_norm: v(&format!("{a}q_a_layernorm.weight"))?,
+                    q_b: m(&format!("{a}q_b_proj.weight"))?,
+                    kv_a: m(&format!("{a}kv_a_proj_with_mqa.weight"))?,
+                    kv_a_norm: v(&format!("{a}kv_a_layernorm.weight"))?,
+                    kv_b: m(&format!("{a}kv_b_proj.weight"))?,
+                    gate: m(&format!("{a}gate_proj.weight"))?,
+                    o: m(&format!("{a}o_proj.weight"))?,
+                    o_norm: v(&format!("{a}post_proj_norm.weight"))?,
+                    sinks: v(&format!("{a}sinks"))?,
+                    mlp: [m(&format!("{i}.mlp.gate_proj.weight"))?, m(&format!("{i}.mlp.up_proj.weight"))?, m(&format!("{i}.mlp.down_proj.weight"))?],
+                })
+            })
+            .collect::<Result<Vec<_>, CmfError>>()?;
+        let me = Self {
+            layers,
+            norm: v("final_norm.weight")?,
+            enorm: v("fusion.enorm.weight")?,
+            hnorm: v("fusion.hnorm.weight")?,
+            eh: m("fusion.eh_proj.weight")?,
+            gates: [v("fusion.gate")?, v("fusion.gate1")?, v("fusion.gate2")?].concat(),
+            hidden_norm: v("correction.hidden_norm.weight")?,
+            embed_norm: v("correction.embed_norm.weight")?,
+            fix: [m("correction.gate_proj.weight")?, m("correction.up_proj.weight")?, m("correction.down_proj.weight")?, m("correction.out_proj.weight")?],
+            slot_scale: v("correction.slot_scale")?,
+            conf: v("confidence.weight")?,
+            conf_b: v("confidence.bias")?.first().copied().unwrap_or(0.0),
+            eps: c["dfly_rms_norm_eps"].as_f64().unwrap_or(1e-5) as f32,
+            mask: c["dfly_mask_token_id"].as_u64().ok_or_else(|| err("dfly_mask_token_id"))? as u32,
+            #[cfg(feature = "cuda")]
+            dev: Default::default(),
+        };
+        // the target's plan leaves room for it: its matrices, and what a block works in
+        let bytes: usize = model.tensors.iter().filter(|e| e.name.starts_with(d)).map(|e| model.entry_bytes(e).len()).sum();
+        crate::gpu::draft_room_set(model.uid(), (bytes * 9 / 8 + (256 << 20)) as u64);
+        Ok(Some(me))
+    }
+
+    /// The drafts behind `last` at position `pos` (`Dev::draft`), the block
+    /// put on the card at the first call.
+    #[cfg(feature = "cuda")]
+    fn draft(&self, g: &Globals, cfg: &Cfg, st: &State, last: u32, n: usize, more: impl FnMut(&[(u32, f32)]) -> bool) -> Vec<(u32, f32)> {
+        use crate::gpu_cuda::{DflyDev, DflyLayerIn, DflySpecIn};
+        let Some(tail) = st.tail.as_ref().filter(|t| t.pos == st.pos) else { return Vec::new() };
+        let mut dev = self.dev.lock().unwrap();
+        if matches!(*dev, DflyCard::New) {
+            let made = (|| -> Result<DflyDev, String> {
+                let w = |t| gw(t).ok_or_else(|| "a matrix of a codec the card does not take".to_string());
+                let kv_b: Vec<Vec<f32>> = self
+                    .layers
+                    .iter()
+                    .map(|l| {
+                        let cols = l.kv_b.cols();
+                        let mut v = vec![0f32; l.kv_b.rows() * cols];
+                        v.chunks_exact_mut(cols).enumerate().for_each(|(r, row)| l.kv_b.row_f32(r, row));
+                        v
+                    })
+                    .collect();
+                let first = self.layers.first().ok_or("no layers")?;
+                let layers = self
+                    .layers
+                    .iter()
+                    .zip(&kv_b)
+                    .map(|(l, kv_b)| {
+                        Ok(DflyLayerIn {
+                            target: l.target,
+                            in_norm: &l.in_norm,
+                            post_norm: &l.post_norm,
+                            q_a: w(&l.q_a)?,
+                            q_a_norm: &l.q_a_norm,
+                            q_b: w(&l.q_b)?,
+                            kv_a: w(&l.kv_a)?,
+                            kv_a_norm: &l.kv_a_norm,
+                            kv_b,
+                            gate: w(&l.gate)?,
+                            o: w(&l.o)?,
+                            o_norm: &l.o_norm,
+                            sinks: &l.sinks,
+                            mlp: [w(&l.mlp[0])?, w(&l.mlp[1])?, w(&l.mlp[2])?],
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let spec = DflySpecIn {
+                    hs: cfg.dim,
+                    nh: first.sinks.len(),
+                    rope: cfg.rope,
+                    nope: cfg.nope,
+                    vd: cfg.v,
+                    lora: cfg.lora,
+                    scale: cfg.scale,
+                    eps: self.eps,
+                    inv_freq: &cfg.invf_dsa,
+                    ffn: first.mlp[0].rows(),
+                    layers,
+                    norm: &self.norm,
+                    enorm: &self.enorm,
+                    hnorm: &self.hnorm,
+                    eh: w(&self.eh)?,
+                    gates: &self.gates,
+                    hidden_norm: &self.hidden_norm,
+                    embed_norm: &self.embed_norm,
+                    fix: [w(&self.fix[0])?, w(&self.fix[1])?, w(&self.fix[2])?, w(&self.fix[3])?],
+                    fix_ffn: self.fix[0].rows(),
+                    rank: self.fix[3].cols(),
+                    slot_scale: &self.slot_scale,
+                    conf: &self.conf,
+                    conf_b: self.conf_b,
+                    head: w(&g.lm_head)?,
+                    vocab: g.lm_head.rows(),
+                };
+                DflyDev::new(&g.model, &spec, cfg.candidate + cfg.ratio)
+            })();
+            *dev = match made {
+                Ok(d) => {
+                    tracing::info!("hy_v4_flash: the file's drafter is on the card");
+                    DflyCard::On(Box::new(d))
+                }
+                Err(e) => {
+                    tracing::warn!("hy_v4_flash: the file's drafter stays off the card: {e}");
+                    DflyCard::Off
+                }
+            };
+            crate::gpu::draft_room_set(g.model.uid(), 0);
+        }
+        let DflyCard::On(d) = &mut *dev else { return Vec::new() };
+        let embed = |t: u32, row: &mut [f32]| if (t as usize) < g.embed.rows() { g.embed.row_f32(t as usize, row) } else { row.fill(0.0) };
+        let mut mask = vec![0f32; cfg.dim];
+        embed(self.mask, &mut mask);
+        let _turned = Turned::by(&st.pics);
+        match d.draft(st.kv_id(), st.pos, tail.row, last, &tail.hidden, &mask, &embed, n, more) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("hy_v4_flash: no drafts at {}: {e}", st.pos);
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// The target's state after its final norm at the last position it has taken
+/// (`pos` of them), and that position's row in its last call.
+struct Tail {
+    pos: usize,
+    row: usize,
+    hidden: Vec<f32>,
+}
+
+/// What the drafts of this conversation have been worth.
+#[derive(Default)]
+struct SpecState {
+    rest: u32,
+    gain: f32,
+    wide: bool,
+    pace: Pace,
+}
+
+/// Whether the drafter's rounds give tokens faster than rounds of one row, by the clock: where a text cannot be guessed the
+/// drafter sits out a stretch, a longer one each time it does no better.
+#[derive(Default)]
+struct Pace {
+    rounds: u32,
+    ms: f32,
+    tokens: f32,
+    /// Rounds still to go without the drafter, and the last stretch.
+    out: u32,
+    stretch: u32,
+}
+
+impl Pace {
+    const LOOK: u32 = 12;
+
+    /// A round of the drafter: `ms` with its drafts for `tokens`; `plain` is what a round of one row takes.
+    fn add(&mut self, ms: f32, tokens: usize, plain: f32) {
+        self.rounds += 1;
+        self.ms = 0.95 * self.ms + ms;
+        self.tokens = 0.95 * self.tokens + tokens as f32;
+        if self.rounds < Self::LOOK || plain <= 0.0 {
+            return;
+        }
+        if self.ms > 0.97 * plain * self.tokens {
+            self.stretch = (2 * self.stretch).clamp(32, 256);
+            *self = Self { out: self.stretch, stretch: self.stretch, ..Self::default() };
+        } else if self.rounds >= 4 * Self::LOOK {
+            self.stretch = 0;
+        }
+    }
+
+    /// Whether this round goes without the drafter.
+    fn sits_out(&mut self) -> bool {
+        let out = self.out > 0;
+        self.out = self.out.saturating_sub(1);
+        out
+    }
+}
+
+/// The time of a round of one row, a running mean (0: none yet).
+static ONE_ROW_MS: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
+
+/// What a check of drafts costs here, from the rounds so far.
+static DRAFT_COST: std::sync::Mutex<crate::nemochonk::DraftCost> = std::sync::Mutex::new(crate::nemochonk::DraftCost::NONE);
+
+/// `ids` from the sequence's position on in one pass of the card, every row's
+/// logits into `rows` and its state after the stack returned. None: declined
+/// (nothing moved), or lost and the host has taken the sequence over.
+fn step_rows(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], rows: &mut Vec<f32>, pool: Option<&Pool>) -> Option<Vec<f32>> {
+    use crate::gpu::{BatchGraphOutcome, SpecTail};
+    let (n, start, dim) = (ids.len(), st.pos, cfg.dim);
+    let mut all = st.tokens.clone();
+    all.extend_from_slice(ids);
+    let eng = engram_rows(g, layers, cfg, &all, start..start + n)?;
+    let gl = graph_layers(g, layers, cfg, &eng, start + n)?;
+    let (nh, hd, scale, inter) = graph_geom(layers, cfg);
+    let mut h = vec![0f32; n * dim];
+    st.embed(g, ids, start, &mut h);
+    let _turned = Turned::by(&st.pics);
+    let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
+    let positions: Vec<usize> = (start..start + n).collect();
+    let spec = SpecTail { lm: gw(&g.lm_head)?, lm_rows: g.lm_head.rows(), final_norm: &g.norm, logits_out: rows, pick: None };
+    let out = crate::gpu::forward_batch_graph_at(
+        &g.model, st.kv_id(), 0, &gl, &cfg.invf_swa, &mut h, nh, nh, hd, cfg.rope, dim, inter, &positions, GRAPH_CAP, false, cfg.eps as f32, scale, n, &o1, 0, Some(spec), None,
+    );
+    match out {
+        BatchGraphOutcome::Completed => {
+            st.tokens.extend_from_slice(ids);
+            st.pos = start + n;
+            Some(h)
+        }
+        BatchGraphOutcome::Declined => None,
+        BatchGraphOutcome::Failed => {
+            host_replay(g, layers, cfg, st, pool);
+            None
+        }
+    }
+}
+
+/// The token at `next_pos` (the last of `all_ids`) with a few drafts behind it, checked in one pass on the card: drafts of
+/// the text's own repeats, else of the file's drafter, as many as their chances are worth here. None: an ordinary step.
+/// `CMF_HY4_SPEC=0`: never; `CMF_HY4_DRAFTS=<n>`: always so many.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
+pub fn spec_round(
+    g: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    st: &mut State,
+    next_pos: usize,
+    all_ids: &[u32],
+    budget: usize,
+    is_stop: &dyn Fn(u32) -> bool,
+    pick: Option<crate::nemochonk::SpecPick<'_>>,
+    pool: Option<&Pool>,
+) -> Option<crate::nemochonk::SpecRound> {
+    #[cfg(feature = "cuda")]
+    use crate::nemochonk::DraftCost;
+    use crate::nemochonk::nc_lookup_continuation;
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const MOST: usize = 7;
+    if budget == 0
+        || next_pos == 0
+        || all_ids.len() != next_pos + 1
+        || st.graph != Some(true)
+        || st.pos != next_pos
+        || !crate::gpu::cuda_active()
+        || !*ON.get_or_init(|| std::env::var("CMF_HY4_SPEC").as_deref() != Ok("0"))
+    {
+        return None;
+    }
+    let fixed = *FIXED.get_or_init(|| std::env::var("CMF_HY4_DRAFTS").ok()?.trim().parse().ok().map(|k: usize| k.min(MOST)));
+    let (token, start) = (all_ids[next_pos], std::time::Instant::now());
+    // the pass that leaves the sparse layers' dense range starts at its end: before it their K/V rows are read, past it no more written
+    let room = if next_pos < cfg.candidate { cfg.candidate - next_pos } else { usize::MAX };
+    let most = MOST.min(budget).min(room - 1);
+    let mut drafts = Vec::new();
+    // what followed the last tokens where the text had them before
+    let before = if g.dfly.is_some() { nc_lookup_continuation(all_ids, 3, most) } else { Vec::new() };
+    if g.dfly.is_some() {
+        // alone only while the answer copies a stretch: else the drafter knows more
+        if st.spec.wide {
+            drafts.clone_from(&before);
+        }
+    } else if st.spec.rest == 0 {
+        drafts = nc_lookup_continuation(all_ids, 2, if st.spec.wide { MOST } else { 3 }.min(most));
+    }
+    let (looked_up, mut made, mut same, mut drew) = (!drafts.is_empty(), 0, 0, false);
+    #[cfg(feature = "cuda")]
+    if let (false, Some(d), true) = (looked_up, &g.dfly, most > 0 && fixed != Some(0) && !(fixed.is_none() && st.spec.pace.sits_out())) {
+        drew = true;
+        let (row, draft, step) = DRAFT_COST.lock().unwrap().shares();
+        let mut chance = 1.0f32;
+        let mut told: Vec<f32> = Vec::new();
+        let got = d.draft(g, cfg, st, token, fixed.unwrap_or(MOST).min(most), |d| {
+            let (at, mut p) = (d.len() - 1, d[d.len() - 1].1);
+            if fixed.is_none() && same == at && before.get(at) == Some(&d[at].0) {
+                // the text and the drafter say the same: half the doubt
+                same += 1;
+                p = 1.0 - (1.0 - p) * 0.5;
+            }
+            chance *= p;
+            told.push(chance);
+            fixed.is_some() || chance >= (row + draft) / 0.75
+        });
+        made = got.len();
+        if made > told.len() {
+            told.push(chance * got[made - 1].1);
+        }
+        let n = match made > 0 && fixed.is_none() {
+            true if told[0] <= row => 0,
+            true => DraftCost::worth(&told, row, step),
+            false => made,
+        };
+        drafts.extend(got[..n].iter().map(|d| d.0));
+        // the drafter followed the text all the way: the text goes on alone
+        if n >= 3 && same >= n && n == made && told[n - 1] >= 0.6 {
+            drafts.extend_from_slice(&before[n..]);
+        }
+    }
+    // without a drafter and without repeats: an ordinary step
+    if drafts.is_empty() && g.dfly.is_none() {
+        st.spec.rest = st.spec.rest.saturating_sub(1);
+        return None;
+    }
+    let draft_ms = start.elapsed().as_secs_f32() * 1e3;
+    let k = drafts.len();
+    let ids: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
+    let (check, mut rows) = (std::time::Instant::now(), Vec::new());
+    let h = step_rows(g, layers, cfg, st, &ids, &mut rows, pool)?;
+    let vocab = g.lm_head.rows();
+    let mut pick = pick;
+    let (mut accepted, mut bonus) = (Vec::with_capacity(k), 0);
+    for (i, row) in rows.chunks_exact(vocab).enumerate() {
+        let t = match pick.as_mut() {
+            Some(draw) => draw(row, &accepted),
+            None => crate::sampler::argmax(row),
+        };
+        if i < k && t == drafts[i] && !is_stop(t) {
+            accepted.push(t);
+        } else {
+            bonus = t;
+            break;
+        }
+    }
+    let a = accepted.len();
+    if a < k {
+        // what did not hold is written over by the next pass
+        st.pos = next_pos + a + 1;
+        st.tokens.truncate(st.pos);
+        #[cfg(feature = "cuda")]
+        for li in 0..layers.len() {
+            crate::gpu_cuda::kv_set_stored(st.kv_id(), li, st.pos);
+        }
+    }
+    st.tail = g.dfly.is_some().then(|| Tail { pos: st.pos, row: a, hidden: rms_w(&h[a * cfg.dim..(a + 1) * cfg.dim], &g.norm, cfg.eps) });
+    st.spec.wide = k > 0 && a == k && if g.dfly.is_some() { k >= 5 && (looked_up || same >= 3) } else { k >= 3 };
+    if looked_up {
+        st.spec.gain = 0.8 * st.spec.gain + 0.2 * a as f32;
+        st.spec.rest = if a == 0 && st.spec.gain < 0.35 { 8 } else { 0 };
+    } else {
+        let ms = check.elapsed().as_secs_f32() * 1e3;
+        let plain = {
+            let mut one = ONE_ROW_MS.lock().unwrap();
+            if k == 0 && (*one == 0.0 || ms < 4.0 * *one) {
+                *one = if *one == 0.0 || ms * 4.0 < *one { ms } else { 0.95 * *one + 0.05 * ms };
+            }
+            *one
+        };
+        if drew {
+            DRAFT_COST.lock().unwrap().add(k + 1, ms, made, draft_ms, a + 1);
+            st.spec.pace.add(ms + draft_ms, a + 1, plain);
+        }
+    }
+    tracing::debug!(
+        "{ARCH_NAME}: {k} drafts of {made} ({}) in {draft_ms:.1} ms, {a} held, check {:.1} ms",
+        if looked_up { "text" } else if same > 0 { "drafter and text" } else { "drafter" },
+        check.elapsed().as_secs_f32() * 1e3
+    );
+    Some(crate::nemochonk::SpecRound { drafted: k, accepted, logits: Vec::new(), bonus: Some(bonus) })
 }
 
 fn inv_freq(theta: f64, rope: usize) -> Vec<f32> {
@@ -459,6 +993,10 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
         head_fn: f(model, "model.hc_head.fn")?,
         head_base: f(model, "model.hc_head.base")?,
         head_scale: *hs.first().ok_or_else(|| err("hc_head.scale"))?,
+        dfly: Dfly::load(model, prov, layer_count(tc)).unwrap_or_else(|e| {
+            tracing::warn!("hy_v4_flash: the file's drafter stays out: {e}");
+            None
+        }),
     };
     let n_exp = arch.moe.as_ref().map_or(0, |m| m.num_experts);
     let hc = cfg.hc;
@@ -619,7 +1157,7 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
             engram,
         });
     }
-    let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None };
+    let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None, pics: None, tail: None, spec: SpecState::default() };
     state.reset(layers.len());
     Ok((globals, layers, cfg, state))
 }
@@ -699,13 +1237,13 @@ impl Engram {
 
 /// The groups a sparse query recalls past `cfg.candidate` positions:
 /// the `group_topk − 1` best complete groups before its own, then its own.
-fn select_groups(ix: &Indexer, ls: &LayerState, x: &[f32], q_resid: &[f32], pos: usize, cfg: &Cfg, pool: Option<&Pool>) -> Vec<usize> {
+fn select_groups(ix: &Indexer, ls: &LayerState, x: &[f32], q_resid: &[f32], (pos, at): (usize, [i32; 3]), cfg: &Cfg, pool: Option<&Pool>) -> Vec<usize> {
     let (ih, id) = (cfg.ix_nh, cfg.ix_hd);
     let own = pos / cfg.ratio;
     let mut iq = vec![0f32; ih * id];
     ix.q.matvec(q_resid, &mut iq, pool);
     for h in 0..ih {
-        rope_half(&mut iq[h * id + id - cfg.rope..(h + 1) * id], &cfg.invf_dsa, pos);
+        rope_half(&mut iq[h * id + id - cfg.rope..(h + 1) * id], &cfg.invf_dsa, at);
     }
     let hscale = (ih as f32).sqrt().recip() * (id as f32).sqrt().recip();
     let hw: Vec<f32> = (0..ih).map(|h| ix.hw[h * cfg.dim..(h + 1) * cfg.dim].iter().zip(x).map(|(a, b)| a * b).sum::<f32>() * hscale).collect();
@@ -733,7 +1271,7 @@ fn select_groups(ix: &Indexer, ls: &LayerState, x: &[f32], q_resid: &[f32], pos:
 /// Pool the just-completed group `g` of a sparse layer's token keys into its
 /// key: `Σ_slot softmax_slot(kg·k + ape) ⊙ (kv·k)`, normed, rotated at the
 /// group's first position.
-fn pool_group(ix: &Indexer, ls: &mut LayerState, g: usize, cfg: &Cfg) {
+fn pool_group(ix: &Indexer, ls: &mut LayerState, g: usize, at: [i32; 3], cfg: &Cfg) {
     let id = cfg.ix_hd;
     let r = cfg.ratio;
     let mut vals = vec![0f32; r * id];
@@ -752,7 +1290,7 @@ fn pool_group(ix: &Indexer, ls: &mut LayerState, g: usize, cfg: &Cfg) {
         pooled[d] = (0..r).map(|s| (gates[s * id + d] - mx).exp() / z * vals[s * id + d]).sum();
     }
     let mut key = rms_w(&pooled, &ix.k_norm, cfg.eps);
-    rope_half(&mut key[id - cfg.rope..], &cfg.invf_dsa, g * r);
+    rope_half(&mut key[id - cfg.rope..], &cfg.invf_dsa, at);
     ls.gkeys.extend_from_slice(&key);
 }
 
@@ -768,7 +1306,8 @@ impl Attn {
         })
     }
 
-    fn forward(&self, x: &[f32], ls: &mut LayerState, pos: usize, cfg: &Cfg, pool: Option<&Pool>) -> Vec<f32> {
+    fn forward(&self, x: &[f32], ls: &mut LayerState, pos: usize, pics: Option<&Media>, cfg: &Cfg, pool: Option<&Pool>) -> Vec<f32> {
+        let at = place_of(pics, pos);
         let (nh, rope, nope, vd, lora) = (self.nh, cfg.rope, cfg.nope, cfg.v, cfg.lora);
         let hd = rope + nope;
         let invf = if self.sliding { &cfg.invf_swa } else { &cfg.invf_dsa };
@@ -781,9 +1320,9 @@ impl Attn {
         self.kv_a.matvec(x, &mut kv, pool);
         let lat = rms_w(&kv[..lora], &self.kv_a_norm, cfg.eps);
         let mut kr = kv[lora..].to_vec();
-        rope_half(&mut kr, invf, pos);
+        rope_half(&mut kr, invf, at);
         for h in 0..nh {
-            rope_half(&mut q[h * hd..h * hd + rope], invf, pos);
+            rope_half(&mut q[h * hd..h * hd + rope], invf, at);
         }
         ls.lat.extend_from_slice(&lat);
         ls.kr.extend_from_slice(&kr);
@@ -804,13 +1343,14 @@ impl Attn {
             let tk = rms_w(&tk, &ix.tk_norm, cfg.eps);
             ls.tkeys.extend_from_slice(&tk);
             if (pos + 1) % cfg.ratio == 0 {
-                pool_group(ix, ls, pos / cfg.ratio, cfg);
+                let g = pos / cfg.ratio;
+                pool_group(ix, ls, g, place_of(pics, g * cfg.ratio), cfg);
             }
             if pos < cfg.candidate {
                 (0..=pos).collect()
             } else {
                 let mut p = Vec::with_capacity(cfg.candidate);
-                for g in select_groups(ix, ls, x, &q_resid, pos, cfg, pool) {
+                for g in select_groups(ix, ls, x, &q_resid, (pos, at), cfg, pool) {
                     for s in g * cfg.ratio..((g + 1) * cfg.ratio).min(pos + 1) {
                         p.push(s);
                     }
@@ -1455,11 +1995,8 @@ fn prompt_rows(
         let t2 = std::time::Instant::now();
         let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
         let mut h = vec![0.0f32; k * dim];
-        for (j, &t) in ids[done..end].iter().enumerate() {
-            if (t as usize) < globals.embed.rows() {
-                globals.embed.row_f32(t as usize, &mut h[j * dim..(j + 1) * dim]);
-            }
-        }
+        state.embed(globals, &ids[done..end], start + done, &mut h);
+        let _turned = Turned::by(&state.pics);
         let positions: Vec<usize> = (start + done..start + end).collect();
         let outcome = crate::gpu::forward_batch_graph_at(
             &model, state.kv_id(), 0, &gl, &cfg.invf_swa, &mut h, nh, nh, hd, cfg.rope, dim, inter, &positions, GRAPH_CAP, false, cfg.eps as f32, scale, k, &o1, 0, None, None,
@@ -1561,9 +2098,8 @@ fn graph_token(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &State, to
     let Some(gl) = graph_layers(globals, layers, cfg, &eng, position + 1) else { return TokenGraphOutcome::Declined };
     let (nh, hd, scale, inter) = graph_geom(layers, cfg);
     let mut h = vec![0.0f32; cfg.dim];
-    if (token_id as usize) < globals.embed.rows() {
-        globals.embed.row_f32(token_id as usize, &mut h);
-    }
+    state.embed(globals, &[token_id], position, &mut h);
+    let _turned = Turned::by(&state.pics);
     let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
     let vocab = globals.lm_head.rows();
     crate::gpu::forward_token_graph(
@@ -1641,9 +2177,7 @@ fn host_token(
     let dim = cfg.dim;
     let hc = cfg.hc;
     let mut h = vec![0f32; dim];
-    if (token_id as usize) < globals.embed.rows() {
-        globals.embed.row_f32(token_id as usize, &mut h);
-    }
+    state.embed(globals, &[token_id], position, &mut h);
     let mut streams: Vec<f32> = (0..hc).flat_map(|_| h.iter().copied()).collect();
     let engram_on = token_id != cfg.image_id && token_id != cfg.video_id && token_id != cfg.pad_id;
     for (li, l) in layers.iter().enumerate() {
@@ -1662,7 +2196,7 @@ fn host_token(
         }
         let (pre, post) = l.attn_hc.split(&streams, hc, cfg.eps, cfg.hc_eps, cfg.mag, pool);
         let x = rms_w(&fold(&streams, &pre, dim), &l.input_norm, cfg.eps);
-        let y = l.attn.forward(&x, &mut state.layers[li], position, cfg, pool);
+        let y = l.attn.forward(&x, &mut state.layers[li], position, state.pics.as_deref(), cfg, pool);
         dump(li, position, "attn", &y);
         expand(&mut streams, &post, &y, dim);
         let (pre, post) = l.ffn_hc.split(&streams, hc, cfg.eps, cfg.hc_eps, cfg.mag, pool);
@@ -1698,6 +2232,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_drafter_that_costs_more_than_it_brings_sits_out() {
+        let mut p = Pace::default();
+        for _ in 0..Pace::LOOK {
+            assert!(!p.sits_out());
+            p.add(20.0, 1, 14.0);
+        }
+        assert_eq!((0..100).take_while(|_| p.sits_out()).count(), 32);
+        for _ in 0..Pace::LOOK {
+            p.add(20.0, 1, 14.0);
+        }
+        assert_eq!((0..100).take_while(|_| p.sits_out()).count(), 64);
+        // where it pays it goes on, and the stretches start anew
+        for _ in 0..200 {
+            p.add(24.0, 3, 14.0);
+            assert!(!p.sits_out());
+        }
+        assert_eq!(p.stretch, 0);
+    }
+
+    #[test]
     fn half_split_rotation_matches_the_interleaved_reference() {
         // interleaved pairs (x0, y0, x1, y1) rotate pair i by pos·f_i;
         // de-interleaved (x0, x1, y0, y1) must give the same numbers
@@ -1712,7 +2266,7 @@ mod tests {
             want[2 * i + 1] = y * a.cos() + x * a.sin();
         }
         let mut half = [inter[0], inter[2], inter[1], inter[3]];
-        rope_half(&mut half, &invf, pos);
+        rope_half(&mut half, &invf, [pos as i32; 3]);
         let got = [half[0], half[2], half[1], half[3]];
         for (a, b) in want.iter().zip(&got) {
             assert!((a - b).abs() < 1e-5, "{want:?} vs {got:?}");

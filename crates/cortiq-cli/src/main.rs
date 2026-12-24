@@ -11596,7 +11596,7 @@ async fn cmd_run(
     let q4_media = cortiq_engine::qwen4_vision::has_vision(&model) && !images.is_empty();
     // Mistral 5 / NemoChonk: images through its Pixtral `.vision.cmf` sidecar.
     let nc_media = cortiq_engine::nemochonk_vision::has_vision(&model) && !images.is_empty();
-    // GLM-5.4: images through the file's own tower.
+    // GLM-5.4 and Hy4-flash: images through the file's own tower.
     let glm_media = cortiq_engine::glm_loop_vision::has_vision(&model) && !images.is_empty();
     // Muse Glimmer 1.5: images through the tower of its `.vision.cmf` sidecar.
     let mg_media = cortiq_engine::muse_vision::has_vision(&model) && !images.is_empty();

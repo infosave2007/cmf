@@ -7296,7 +7296,7 @@ impl Pipeline {
         out
     }
 
-    /// Generate from a GLM-5.4 prompt with pictures (`glm_loop_vision::prepare`).
+    /// Generate from a GLM-5.4 or Hy4-flash prompt with pictures (`glm_loop_vision::prepare`).
     pub fn generate_glm_media(
         &mut self,
         input_ids: &[u32],
@@ -7305,12 +7305,17 @@ impl Pipeline {
         task_mask: Option<&TaskMask>,
         on_token: Option<TokenCallback>,
     ) -> Result<GenerateResult, String> {
-        if self.glm_loop.is_none() {
-            return Err("pictures of a GLM-5.4 prompt on a pipeline without the glm_loop stack".into());
+        if let Some(b) = &mut self.hy4 {
+            b.3.pics = Some(media.clone());
+        } else if self.glm_loop.is_none() {
+            return Err("pictures of a GLM-5.4 or Hy4-flash prompt on a pipeline without its stack".into());
         }
         self.glm_media = Some(media);
         let out = self.generate_with_prompt_rows(input_ids, None, max_tokens, task_mask, on_token);
         self.glm_media = None;
+        if let Some(b) = &mut self.hy4 {
+            b.3.pics = None;
+        }
         out
     }
 
@@ -9954,7 +9959,7 @@ impl Pipeline {
             // ── NemoChonk self-speculative prompt-lookup verify ──
             #[cfg(feature = "gpu")]
             if self.speculative
-                && (self.nemochonk.is_some() || self.glm_loop.is_some())
+                && (self.nemochonk.is_some() || self.glm_loop.is_some() || self.hy4.is_some())
                 && task_mask.is_none()
                 && self.clover.is_none()
                 && self.dash.as_ref().is_none_or(|d| d.guard.is_none())
@@ -10024,7 +10029,12 @@ impl Pipeline {
                     None => {
                         let media = self.glm_media.as_deref();
                         let pick: Option<crate::nemochonk::SpecPick<'_>> = if nc_pick { Some(&mut draw) } else { None };
-                        self.glm_loop.as_mut().and_then(|b| crate::glm_loop::spec_round(&b.0, &b.1, &b.2, &mut b.3, next_pos, &all_ids, max_tokens - generated - 1, media, &is_stop, pick))
+                        let room = max_tokens - generated - 1;
+                        match (&mut self.glm_loop, &mut self.hy4) {
+                            (Some(b), _) => crate::glm_loop::spec_round(&b.0, &b.1, &b.2, &mut b.3, next_pos, &all_ids, room, media, &is_stop, pick),
+                            (None, Some(b)) => crate::hy4::spec_round(&b.0, &b.1, &b.2, &mut b.3, next_pos, &all_ids, room, &is_stop, pick, pool),
+                            _ => None,
+                        }
                     }
                 };
                 if let Some(r) = r {

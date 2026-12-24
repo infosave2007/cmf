@@ -33,6 +33,7 @@ const HYB_SRC: &str = include_str!("hyb.cu");
 
 /// The DFlash 2 block on the card, on this arm's kernels.
 pub(super) mod dflash;
+pub(super) mod dfly;
 pub(super) mod dory;
 pub(super) mod dory2;
 mod dory_kv;
@@ -41,6 +42,7 @@ pub(super) mod dsv41;
 pub(super) mod glm_loop;
 /// Inkling-2-Mini on this arm's kernels.
 mod hostpart;
+mod hy4_rows;
 pub(super) mod inkling;
 /// Mistral 5 / NemoChonk (`mistral_large5`) on this arm's kernels.
 pub(super) mod nemochonk;
@@ -3614,6 +3616,8 @@ struct MlaL {
     /// GLM-5.3's DSA indexer: past `topk` positions the layer attends to
     /// the positions it selects, in the absorbed form.
     dsa: Option<DsaL>,
+    /// Hy4-flash's output gate over the layer input (`ms_in`'s third job).
+    gate: Option<Arc<DevMat>>,
 }
 
 /// A DSA layer's indexer (`GraphDsa`): the index query over q_a's normed
@@ -3644,9 +3648,14 @@ struct HyIx {
     kg: Arc<Buf>,
     knw: Arc<Buf>,
     invf: Arc<Buf>,
+    /// The same frequencies on the host, and room for a call's groups turned by the places of pictures.
+    inv: Vec<f32>,
+    turns: Buf,
     sink: Arc<Buf>,
     rope: usize,
     keep: usize,
+    /// The index query over q_a's normed rows, the token key and the heads' weights over the layer input.
+    mats: [Arc<DevMat>; 3],
 }
 
 /// The plan's DSA rows: the index queries, the `[key | gate | weights]`
@@ -3660,6 +3669,8 @@ struct DsaBufs {
     olat: Buf,
     sel: Buf,
     nsel: Buf,
+    /// Hy4-flash: room for the call's rows at once (`hy4_rows::attend`).
+    held: Option<hy4_rows::Held>,
 }
 
 /// A DSA layer's caches on the card (by sequence and layer): a position's
@@ -3674,6 +3685,36 @@ struct DsaState {
     cap: usize,
     next_pos: usize,
     bytes: u64,
+    /// Hy4-flash: what the rows of its last call chose, for the drafter.
+    kept: Option<Kept>,
+}
+
+/// The positions a sparse layer's last call read, a row each (`sel`, `width`
+/// apart; the first `keep` groups' and the row's own of `kp`): `n` rows from
+/// `pos0` on, all of the positions before `chose`.
+struct Kept {
+    sel: Buf,
+    nsel: Buf,
+    width: usize,
+    keep: usize,
+    kp: usize,
+    pos0: usize,
+    n: usize,
+    chose: bool,
+}
+
+impl Kept {
+    /// Row `row` of the last call, the one before position `pos`: its list (0: every position) and how many.
+    fn row(&self, row: usize, pos: usize) -> Res<(u64, usize)> {
+        if row >= self.n || self.pos0 + row + 1 != pos {
+            return Err(format!("row {row} of the call at {} is not the one before {pos}", self.pos0));
+        }
+        let np = (pos - 1) / self.kp;
+        Ok(match self.chose {
+            false => (0, pos),
+            true => (self.sel.ptr + (row * self.width * 4) as u64, np.min(self.keep) * self.kp + pos - np * self.kp),
+        })
+    }
 }
 
 /// One call's DSA inputs of a layer (`Book::dsa`): whether the call is past
@@ -3688,6 +3729,9 @@ struct DsaCall {
     gtc: u64,
     pooled: u64,
     sc: u64,
+    /// Where the rows' choices go (`Kept`; 0: the plan's own place).
+    sel: u64,
+    nsel: u64,
 }
 
 /// MLA's low-rank query: q_a `[rank × hidden]`, its norm, and q_b
@@ -5359,6 +5403,8 @@ struct MoeBufs {
 
 /// A hybrid stack resolved for the card.
 pub(super) struct HPlan {
+    /// Hy4-flash's kernels for many rows (`hy4_rows`; None: the small path alone).
+    hy4: Option<Arc<hy4_rows::Fx>>,
     /// The sandwich norms of a few rows by `hy_norm_add2` (`few_rows`).
     norm_spread: bool,
     /// Unique among the plans of the process (graph keys hold it).
@@ -5489,6 +5535,8 @@ struct GdnState {
 
 #[derive(Default)]
 pub(super) struct HState {
+    /// Hy4-flash's kernels for many rows (`hy4_rows`).
+    hy4_fx: Option<Arc<hy4_rows::Fx>>,
     funcs: HashMap<(usize, usize), Arc<HFuncs>>,
     /// q4tp weights in the tensor-core layout.
     mats: HashMap<(u64, usize), Arc<DevMat>>,
@@ -6102,6 +6150,14 @@ fn build(
         }),
         None => None,
     };
+    let hy4_fx = match layers.iter().any(|l| matches!(&l.attn, GraphAttn::Mla { hy: Some(_), .. })) && hy4_rows::on() {
+        true if st.hyb.hy4_fx.is_some() => st.hyb.hy4_fx.clone(),
+        true => {
+            st.hyb.hy4_fx = Some(Arc::new(hy4_rows::Fx::new(c)?));
+            st.hyb.hy4_fx.clone()
+        }
+        false => None,
+    };
     // DSA layers' rows (the widest geometry of the stack)
     let dsa_bufs = match layers.iter().filter_map(|l| match &l.attn {
         GraphAttn::Mla { nh, lora, dsa: Some(d), .. } => Some((*nh, *lora, d.ih, d.id, d.topk, d.kpool)),
@@ -6110,14 +6166,23 @@ fn build(
     }).reduce(|a, b| (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2), a.3.max(b.3), a.4.max(b.4), a.5.max(b.5))) {
         Some((mnh, lora, ih, id, topk, kp)) => {
             let xstride = 2 * id + ih;
+            let hy4_fx = &hy4_fx;
             Some(DsaBufs {
                 iq: f4(NMAX * ih * id)?,
                 xk: f4(NMAX * xstride)?,
                 xstride,
                 qlat: f4(mnh * lora)?,
                 olat: f4(mnh * lora)?,
-                sel: Buf::new((topk + kp) * 4)?,
-                nsel: Buf::new(16)?,
+                // a row a call for the drafterless kinds, the call's rows for Hy4-flash's
+                sel: Buf::new(NMAX * (topk + kp) * 4)?,
+                nsel: Buf::new(NMAX * 4)?,
+                held: match (&hy4_fx, layers.iter().find_map(|l| match &l.attn {
+                    GraphAttn::Mla { rope, v_dim, hy: Some(y), .. } if y.indexer.is_some() => Some((*rope, *v_dim)),
+                    _ => None,
+                })) {
+                    (Some(fx), Some((rope, vd))) => Some(hy4_rows::Held::new(fx.clone(), &hy4_rows::Geo { nh: mnh, lora, rope, vd, ih, topk })?),
+                    _ => None,
+                },
             })
         }
         None => None,
@@ -6347,6 +6412,10 @@ fn build(
                 // the plain eighth of the card)
                 reserve = reserve.max(card_reserve().max(11 << 28) + dsa_mirror_bytes(layers));
             }
+        }
+        // and its block drafter's (`dfly`), once a plan of the target is there
+        if layers.iter().any(|l| l.engram.is_some()) {
+            reserve += crate::gpu::draft_room(uid) as usize;
         }
         // a plan without the head (the prompt's) leaves room for it: the
         // token plan, built after, puts it on the card
@@ -7184,9 +7253,12 @@ fn build(
                                     kg: st.f32_buf(ix.kg)?,
                                     knw: st.f32_buf(ix.k_norm)?,
                                     invf: st.f32_buf(&y.invf[..rope / 2])?,
+                                    inv: y.invf[..rope / 2].to_vec(),
+                                    turns: Buf::new((NMAX / ix.ratio + 2) * rope * 4)?,
                                     sink: st.f32_buf(y.sinks)?,
                                     rope,
                                     keep: ix.group_topk - 1,
+                                    mats: [iqm, tkm, hwm],
                                 }),
                             })
                         }
@@ -7210,7 +7282,6 @@ fn build(
                     }
                     None => (None, None, 0, 0),
                 };
-                let _ = &gatem;
                 Mix::Attn(AttnL {
                     q: qm,
                     k: kvam,
@@ -7238,7 +7309,7 @@ fn build(
                     vres: None,
                     dash: None,
                     route: None,
-                    mla: Some(MlaL { kv_b: kvbm, kv_a_norm: st.f32_buf(kv_a_norm)?, ms_kvb, rope, nope, vd, lora, scale: *mscale, qa, dsa }),
+                    mla: Some(MlaL { kv_b: kvbm, kv_a_norm: st.f32_buf(kv_a_norm)?, ms_kvb, rope, nope, vd, lora, scale: *mscale, qa, dsa, gate: gatem }),
                     vd: lhd,
                 })
             }
@@ -7578,6 +7649,7 @@ fn build(
         kda: kda_bufs,
         mla: mla_bufs,
         dsa: dsa_bufs,
+        hy4: hy4_fx,
         narrow: narrow_bufs,
         vres: if has_vres {
             Some((f4(NMAX * hidden)?, [Buf::new(NMAX * pstride * 2)?, Buf::new(NMAX * pstride * 2)?, Buf::new(NMAX * pstride * 2)?]))
@@ -7738,7 +7810,10 @@ fn plan_tab(plan: &HPlan, positions: impl Iterator<Item = usize> + Clone) -> Vec
     t
 }
 
-fn rope_rows(invf: &[f32], positions: impl Iterator<Item = usize>) -> Vec<f32> {
+fn rope_rows(invf: &[f32], positions: impl Iterator<Item = usize> + Clone) -> Vec<f32> {
+    if let Some(tab) = crate::hy4::picture_turns(invf, positions.clone()) {
+        return tab;
+    }
     let mut tab = Vec::new();
     for p in positions {
         for &f in invf {
@@ -7886,7 +7961,15 @@ fn dsa_ensure(c: &Ctx, st: &mut State, key: (u64, usize), d: &DsaL, lora: usize,
     let mut it = bufs.into_iter();
     let mut next = || it.next().ok_or_else(|| soft("DSA buffers".into()));
     let (lat, ikc, gtc, pooled, sc) = (next()?, next()?, next()?, next()?, next()?);
-    st.hyb.dsa.insert(key, DsaState { lat, ikc, gtc, pooled, sc, cap, next_pos: if pos0 == 0 { 0 } else { at }, bytes });
+    let kept = match (old.and_then(|o| o.kept), &d.hy) {
+        (Some(k), _) => Some(k),
+        (None, Some(h)) => {
+            let width = d.topk + d.kp;
+            Some(Kept { sel: Buf::new(NMAX * width * 4).map_err(soft)?, nsel: Buf::new(NMAX * 4).map_err(soft)?, width, keep: h.keep, kp: d.kp, pos0: 0, n: 0, chose: false })
+        }
+        _ => None,
+    };
+    st.hyb.dsa.insert(key, DsaState { lat, ikc, gtc, pooled, sc, cap, next_pos: if pos0 == 0 { 0 } else { at }, bytes, kept });
     Ok(())
 }
 
@@ -8371,7 +8454,15 @@ fn book(
                 Some(d) => {
                     let s = st.hyb.dsa.get_mut(&key).ok_or("DSA caches missing")?;
                     s.next_pos = pos0 + n;
-                    Some(DsaCall { mode: pos0 + n > d.topk, pos0, lat: s.lat.ptr, ikc: s.ikc.ptr, gtc: s.gtc.ptr, pooled: s.pooled.ptr, sc: s.sc.ptr })
+                    let mode = pos0 + n > d.topk;
+                    let (sel, nsel) = match &mut s.kept {
+                        Some(k) if n <= NMAX => {
+                            (k.pos0, k.n, k.chose) = (pos0, n, mode);
+                            (k.sel.ptr, k.nsel.ptr)
+                        }
+                        _ => (0, 0),
+                    };
+                    Some(DsaCall { mode, pos0, lat: s.lat.ptr, ikc: s.ikc.ptr, gtc: s.gtc.ptr, pooled: s.pooled.ptr, sc: s.sc.ptr, sel, nsel })
                 }
                 None => None,
             },
@@ -8440,8 +8531,10 @@ fn book(
                 keys_max = keys_max.max(keys);
                 continue;
             }
-            Mix::Attn(_) if dcall.is_some_and(|d| d.mode) => {
-                if tape {
+            Mix::Attn(a) if dcall.is_some_and(|d| d.mode) => {
+                // Hy4-flash's selection goes back with the K/V rows (`route_set_stored`)
+                let back = a.mla.as_ref().and_then(|m| m.dsa.as_ref()).is_some_and(|d| d.hy.is_some());
+                if tape && !back {
                     return Err("a verify window over a DSA layer past its selection".into());
                 }
                 layers.push([0; 7]);
@@ -8836,12 +8929,20 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                                 let (p0, p1) = (dc.pos0 / ds.kp, (dc.pos0 + n) / ds.kp);
                                 if p1 > p0 {
                                     let (p0_i, kp_i) = (p0 as i32, ds.kp as i32);
+                                    // beside pictures a group turns by its first position's place
+                                    let turns = match crate::hy4::picture_turns(&hx.inv, (p0..p1).map(|g| g * ds.kp)) {
+                                        Some(t) => {
+                                            cu::memcpy_htod_async(hx.turns.ptr, &t, c.stream).map_err(derr)?;
+                                            hx.turns.ptr
+                                        }
+                                        None => 0u64,
+                                    };
                                     c.launch(
                                         fx.hy4_pool,
                                         ((p1 - p0) as u32, 1),
                                         ds.id as u32,
                                         ds.id * 4,
-                                        kargs!(dc.ikc, hx.kv.ptr, hx.kg.ptr, ds.ape.ptr, hx.knw.ptr, eps, hx.invf.ptr, rope_i, dc.pooled, p0_i, kp_i, id_i),
+                                        kargs!(dc.ikc, hx.kv.ptr, hx.kg.ptr, ds.ape.ptr, hx.knw.ptr, eps, hx.invf.ptr, turns, rope_i, dc.pooled, p0_i, kp_i, id_i),
                                     )?;
                                 }
                             } else {
@@ -8883,7 +8984,32 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                             let (half_i, keep_i, rope_i) = (half as i32, hx.keep as i32, hx.rope as i32);
                             let (iqs_i, ids_i, ioff_i) = ((ih * id) as i32, id as i32, (id - hx.rope) as i32);
                             let (qs_i2, zero_i) = (plan.qrow as i32, 0i32);
-                            for r in 0..n {
+                            let many = db.held.as_ref();
+                            if let Some(hd) = many {
+                                let (sel, nsel) = match dc.sel {
+                                    0 => (db.sel.ptr, db.nsel.ptr),
+                                    at => (at, dc.nsel),
+                                };
+                                let rows = hy4_rows::Rows {
+                                    n,
+                                    pos0: dc.pos0,
+                                    q: plan.q.ptr,
+                                    qs: plan.qrow,
+                                    hd: a.hd,
+                                    iq: db.iq.ptr,
+                                    xk: db.xk.ptr,
+                                    xs: db.xstride,
+                                    tab: tabl,
+                                    gate: plan.gate.ptr,
+                                    lat: dc.lat,
+                                    pooled: dc.pooled,
+                                    sel,
+                                    nsel,
+                                };
+                                let out = hy4_rows::Out::Planes(mb.op[0].ptr, mb.op[1].ptr, nh * ml.vd);
+                                hy4_rows::attend(c, fx, &hd.fx, &hd.room, nh, ml, ds, hx, &rows, &out)?;
+                            }
+                            for r in 0..if many.is_some() { 0 } else { n } {
                                 let npos = dc.pos0 + r + 1;
                                 let np = (npos - 1) / kp;
                                 let (np_i, npos_i, r_i) = (np as i32, npos as i32, r as i32);
@@ -8891,12 +9017,16 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                                 let iq_r = db.iq.ptr + (r * ih * id * 4) as u64;
                                 let xk_r = db.xk.ptr + (r * db.xstride * 4) as u64;
                                 let q_r = plan.q.ptr + (r * plan.qrow * 4) as u64;
+                                let (sel_r, nsel_r) = match dc.sel {
+                                    0 => (db.sel.ptr, db.nsel.ptr),
+                                    at => (at + (r * (ds.topk + kp) * 4) as u64, dc.nsel + (r * 4) as u64),
+                                };
                                 c.launch(fx.rope_rows, (1, ih as u32), half.max(32) as u32, 0, kargs!(iq_r, iqs_i, ids_i, ioff_i, half_i, tab_r))?;
                                 c.launch(fx.rope_rows, (1, nh as u32), half.max(32) as u32, 0, kargs!(q_r, qs_i2, hd_i2, zero_i, half_i, tab_r))?;
                                 if np > 0 {
                                     c.launch(fx.dsa_score, (np.div_ceil(8) as u32, 1), 256, 0, kargs!(iq_r, xk_r, xs_i, id_i, ih_i, dc.pooled, np_i, dc.sc))?;
                                 }
-                                c.launch(fx.dsa_select, (1, 1), 1024, 0, kargs!(dc.sc, np_i, keep_i, kp_i, npos_i, db.sel.ptr, db.nsel.ptr))?;
+                                c.launch(fx.dsa_select, (1, 1), 1024, 0, kargs!(dc.sc, np_i, keep_i, kp_i, npos_i, sel_r, nsel_r))?;
                                 c.launch(
                                     fx.dsa_qlat,
                                     (ml.lora.div_ceil(256) as u32, nh as u32),
@@ -8909,7 +9039,7 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                                     (nh as u32, 1),
                                     256,
                                     shm,
-                                    kargs!(db.qlat.ptr, q_r, hd_i2, rope_i, dc.lat, lora_i, db.sel.ptr, db.nsel.ptr, ml.scale, hx.sink.ptr, db.olat.ptr),
+                                    kargs!(db.qlat.ptr, q_r, hd_i2, rope_i, dc.lat, lora_i, sel_r, nsel_r, ml.scale, hx.sink.ptr, db.olat.ptr),
                                 )?;
                                 c.launch(
                                     fx.hy4_out,
@@ -9500,6 +9630,7 @@ unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs,
 /// beside a sandwich, a head-wise gate in a codec other than f32): such a
 /// stack's long prompt runs the small path a chunk at a time.
 fn small_only(l: &HLayer) -> bool {
+    let hy4 = hy4_rows::layer(l);
     // `blr` (NVG) matrices have no prompt-path GEMM: their stages run the
     // small path NMAX rows at a time
     let blr = match &l.mix {
@@ -9516,20 +9647,18 @@ fn small_only(l: &HLayer) -> bool {
     blr || l.moe.as_ref().is_some_and(|m| m.stream.is_some() && !stream_stageable(m))
         || l.ms_gu.has_blr()
         || l.ms_dn.has_blr()
-        || (l.moe.is_some() && l.ffn_out.is_some())
-        || (l.mhc.is_some() && (l.attn_out.is_some() || l.ffn_out.is_some()))
+        || (!hy4 && l.moe.is_some() && l.ffn_out.is_some())
+        || (!hy4 && l.mhc.is_some() && (l.attn_out.is_some() || l.ffn_out.is_some()))
         || matches!(&l.mix, Mix::Attn(a) if a.hg.as_ref().is_some_and(|g| g.3.is_none()))
-        // Hy4-flash's arms run the small path
-        || l.engram.is_some()
-        || matches!(&l.mix, Mix::Attn(a) if a.ogate)
-        || l.moe.as_ref().is_some_and(|m| m.latent.is_some())
+        // Hy4-flash's arms (`CMF_HY4_ROWS=0`: the small path alone runs them)
+        || (!hy4 && (l.engram.is_some() || matches!(&l.mix, Mix::Attn(a) if a.ogate) || l.moe.as_ref().is_some_and(|m| m.latent.is_some())))
 }
 
 /// A DSA layer of the plan selects within rows `..end` (past its `topk`):
 /// the prompt path writes the indexer's caches but has no selection, so such
 /// a chunk goes the small path.
 fn dsa_past(plan: &HPlan, end: usize) -> bool {
-    plan.layers.iter().any(|l| matches!(&l.mix, Mix::Attn(a) if a.mla.as_ref().and_then(|m| m.dsa.as_ref()).is_some_and(|d| end > d.topk)))
+    plan.layers.iter().any(|l| matches!(&l.mix, Mix::Attn(a) if a.mla.as_ref().and_then(|m| m.dsa.as_ref()).is_some_and(|d| end > d.topk && !(d.hy.is_some() && hy4_rows::on()))))
 }
 
 /// Threads of a row-per-block kernel (the mHC logits and routing, the norms,
@@ -9812,6 +9941,10 @@ pub(super) fn route_set_stored(st: &mut State, kv_id: u64, layer: usize, stored:
         if stored < r.next_pos {
             r.next_pos = stored;
         }
+    }
+    // Hy4-flash's sparse caches: rows past `stored` are written over, a group they closed is pooled again
+    if let Some(d) = st.hyb.dsa.get_mut(&(kv_id, layer)).filter(|d| d.kept.is_some()) {
+        d.next_pos = d.next_pos.min(stored);
     }
 }
 
@@ -10584,7 +10717,7 @@ pub(super) fn batch(
                 c.sync()?;
                 dash_upload(&plan, layers, pos0, at, b - at)?;
                 let e0 = vres_rows(layers).map(|r| &r[at * hidden..b * hidden]);
-                return unsafe { big(c, &mut st, &plan, kv_id, layer_base, &positions[at..], &mut h[at * hidden..], defer, &sealed, e0) };
+                return unsafe { big(c, &mut st, &plan, kv_id, layer_base, &positions[at..], &mut h[at * hidden..], defer, &sealed, e0, (layers, at)) };
             }
             return c.sync();
         }
@@ -10704,7 +10837,7 @@ pub(super) fn batch(
                     let n = SEAL_ROWS.min(b - at);
                     let last = at + n == b;
                     let e0 = vres_rows(layers).map(|r| &r[at * hidden..(at + n) * hidden]);
-                    unsafe { big(c, &mut st, &plan, kv_id, layer_base, &positions[at..at + n], &mut h[at * hidden..(at + n) * hidden], defer && last, &sealed, e0)? };
+                    unsafe { big(c, &mut st, &plan, kv_id, layer_base, &positions[at..at + n], &mut h[at * hidden..(at + n) * hidden], defer && last, &sealed, e0, (layers, at))? };
                     at += n;
                 }
                 return Ok(());
@@ -10715,7 +10848,7 @@ pub(super) fn batch(
                     let n = piece.min(b - at);
                     dash_upload(&plan, layers, pos0, at, n)?;
                     let e0 = vres_rows(layers).map(|r| &r[at * hidden..(at + n) * hidden]);
-                    unsafe { big(c, &mut st, &plan, kv_id, layer_base, &positions[at..at + n], &mut h[at * hidden..(at + n) * hidden], defer, &sealed, e0)? };
+                    unsafe { big(c, &mut st, &plan, kv_id, layer_base, &positions[at..at + n], &mut h[at * hidden..(at + n) * hidden], defer, &sealed, e0, (layers, at))? };
                     if let Some(t) = super::taps_got() {
                         // [layer][row][hidden], the chunks' rows side by side
                         kept.resize(t.len() / n * b, 0.0);
@@ -10731,7 +10864,7 @@ pub(super) fn batch(
             }
             dash_upload(&plan, layers, pos0, 0, b)?;
             let e0 = vres_rows(layers).map(|r| &r[..b * hidden]);
-            unsafe { big(c, &mut st, &plan, kv_id, layer_base, positions, h, defer, &sealed, e0) }
+            unsafe { big(c, &mut st, &plan, kv_id, layer_base, positions, h, defer, &sealed, e0, (layers, 0)) }
         }
     };
     let res = run();
@@ -10898,7 +11031,7 @@ pub(super) fn mem_report(c: &Ctx, st: &State, what: &str) {
 /// over its down, the mixture (and `dsh`, the shared expert's rows) added to
 /// `into` (h, or under mHC the zeroed product the merge takes).
 #[allow(clippy::too_many_arguments)]
-unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, into: u64, dsh: u64, b: usize, hidden: usize, eps: f32, gemma_i: i32, norm: u64, layer: usize) -> Res<()> {
+unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, into: u64, dsh: u64, b: usize, hidden: usize, eps: f32, gemma_i: i32, norm: u64, layer: usize, lat: Option<(u64, usize)>) -> Res<()> {
     let (e, k, inter) = (m.e, m.k, m.inter);
     if e > 1024 || k > 64 || inter % 32 != 0 {
         return Err(format!("a grouped routed FFN of {e} experts, top {k}, width {inter}"));
@@ -10907,6 +11040,9 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
     let rmax = moe_rmax();
     let jmax = e + nk.div_ceil(rmax);
     let (nul, zero_i, hid_i) = (0u64, 0i32, hidden as i32);
+    // latent experts (Hy4-flash) read and write rows of their own width
+    let ehid = lat.map_or(hidden, |l| l.1);
+    let eh_i = ehid as i32;
     let x32 = st.scr(c, "hb_mx32", b * hidden * 4)?;
     let logits = st.scr(c, "hb_mlog", b * e * 4)?;
     let sg = if m.sgw.is_some() { st.scr(c, "hb_msg", b * 4)? } else { 0 };
@@ -10914,11 +11050,11 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
     let pwt = st.scr(c, "hb_mpwt", nk * 4)?;
     let pos = st.scr(c, "hb_mpos", nk * 4)?;
     let src = st.scr(c, "hb_msrc", nk * 4)?;
-    let xg0 = st.scr(c, "hb_mxg0", nk * hidden * 2)?;
-    let xg1 = st.scr(c, "hb_mxg1", nk * hidden * 2)?;
+    let xg0 = st.scr(c, "hb_mxg0", nk * ehid * 2)?;
+    let xg1 = st.scr(c, "hb_mxg1", nk * ehid * 2)?;
     let qq0 = st.scr(c, "hb_mqq0", nk * inter * 2)?;
     let qq1 = st.scr(c, "hb_mqq1", nk * inter * 2)?;
-    let ys = st.scr(c, "hb_mys", nk * hidden * 4)?;
+    let ys = st.scr(c, "hb_mys", nk * ehid * 4)?;
     let gu_a = st.scr(c, "hb_mgua", jmax * std::mem::size_of::<HyJob>())?;
     let dn_a = st.scr(c, "hb_mdna", jmax * std::mem::size_of::<HyJob>())?;
     let (gi, tb) = if rmax == 64 { (1usize, 1u32) } else { (0, 2) };
@@ -10971,15 +11107,16 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
             (1, 1),
             1024,
             0,
-            kargs!(pidx, nk_i, k_i, e_i, rmax_i, jmax_i, m.gu_t.ptr, m.dn_t.ptr, gu_a, dn_a, pos, src, qq0, qq1, hid_i, inter_i, ys, bg_i, bd_i),
+            kargs!(pidx, nk_i, k_i, e_i, rmax_i, jmax_i, m.gu_t.ptr, m.dn_t.ptr, gu_a, dn_a, pos, src, qq0, qq1, eh_i, inter_i, ys, bg_i, bd_i),
         )?;
-        let tot = (nk * hidden) as u64;
-        c.launch(fx.moe_gather, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(x32, src, nk_i, hid_i, xg0, xg1, xg1))?;
+        let tot = (nk * ehid) as u64;
+        let xe = lat.map_or(x32, |l| l.0);
+        c.launch(fx.moe_gather, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(xe, src, nk_i, eh_i, xg0, xg1, xg1))?;
         let f = fx.mmp_g[gi];
-        c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(gu_a, jmax_i, xg0, xg1, xg1, hid_i, rmax_i, hid_i))?;
+        c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
         c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
         let gated_i = (m.gated && sg != 0) as i32;
-        c.launch(fx.moe_gcombine, (hidden.div_ceil(256) as u32, b as u32), 256, 0, kargs!(into, ys, pos, pwt, dsh, sg, gated_i, n_i, k_i, hid_i))?;
+        c.launch(fx.moe_gcombine, (ehid.div_ceil(256) as u32, b as u32), 256, 0, kargs!(into, ys, pos, pwt, dsh, sg, gated_i, n_i, k_i, eh_i))?;
     }
     Ok(())
 }
@@ -11068,6 +11205,7 @@ unsafe fn big(
     defer: bool,
     sealed: &[bool],
     e0: Option<&[f32]>,
+    call: (&[GraphLayer], usize),
 ) -> Res<()> {
     let fx = &plan.fx;
     let b = positions.len();
@@ -11096,13 +11234,17 @@ unsafe fn big(
         .iter()
         .flat_map(|l| {
             let mut v = vec![(l.gu.rows, l.gu.cols), (l.down.rows, l.down.cols)];
+            if let Some(lt) = l.moe.as_ref().and_then(|m| m.latent.as_ref()) {
+                v.extend([(lt._mats.0.rows, lt._mats.0.cols), (lt._mats.1.rows, lt._mats.1.cols)]);
+            }
             match &l.mix {
                 Mix::Gdn(g) => v.extend([(g.qkv.rows, g.qkv.cols), (g.z.rows, g.z.cols), (g.out.rows, g.out.cols)]),
                 Mix::Kda(g) => v.extend([(g.q.rows, g.q.cols), (g.k.rows, g.k.cols), (g.v.rows, g.v.cols), (g.out.rows, g.out.cols)]),
                 Mix::Attn(a) => {
                     v.extend([(a.q.rows, a.q.cols), (a.k.rows, a.k.cols), (a.v.rows, a.v.cols), (a.o.rows, a.o.cols)]);
-                    if let Some(qa) = a.mla.as_ref().and_then(|m| m.qa.as_ref()) {
-                        v.push((qa.m.rows, qa.m.cols));
+                    if let Some(m) = &a.mla {
+                        let hy = m.dsa.as_ref().and_then(|d| d.hy.as_ref()).map_or(&[][..], |h| &h.mats[..]);
+                        v.extend(m.qa.iter().map(|q| &q.m).chain(&m.gate).chain(hy).map(|m| (m.rows, m.cols)));
                     }
                 }
                 Mix::Conv(cv) => v.extend([(cv.inp.rows, cv.inp.cols), (cv.out.rows, cv.out.cols)]),
@@ -11203,6 +11345,13 @@ unsafe fn big(
         };
         unsafe {
             if let Some((m, mp, r)) = mh {
+                if let Some(e) = &pl.engram {
+                    let rows = call.0[li].engram.as_ref().ok_or("Engram rows missing")?;
+                    if m.enter {
+                        return Err("an Engram layer that opens the streams".into());
+                    }
+                    hy4_rows::engram(c, plan, e, rows, r.r, mp.ns, call.1, b)?;
+                }
                 mhc_in(c, fx, hidden, m, mp, r, false, b)?;
             }
             c.launch(fx.rmsnorm, (b as u32, 1), 256, 0, kargs!(bh, pl.in_norm.ptr, bxn, hid_i, eps, gemma_i, one, nul, nul, nul, zero_i))?;
@@ -11236,7 +11385,7 @@ unsafe fn big(
                 match (pl.attn_out.as_deref(), mh) {
                     (_, Some((m, mp, r))) => {
                         mul(&cv.out, yof, r.yo, hidden, 1.0, 0.0)?;
-                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, None)? };
+                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, pl.attn_out.as_deref().map(|w| (w, eps)))? };
                     }
                     (Some(w), None) => {
                         let by = st.scr(c, "hb_yo", b * hidden * 4)?;
@@ -11328,7 +11477,7 @@ unsafe fn big(
                 match (pl.attn_out.as_deref(), mh) {
                     (_, Some((m, mp, r))) => {
                         mul(&g.out, yof, r.yo, hidden, 1.0, 0.0)?;
-                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, None)? };
+                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, pl.attn_out.as_deref().map(|w| (w, eps)))? };
                     }
                     (Some(w), None) => {
                         let by = st.scr(c, "hb_yo", b * hidden * 4)?;
@@ -11378,7 +11527,7 @@ unsafe fn big(
                 match (pl.attn_out.as_deref(), mh) {
                     (_, Some((m, mp, r))) => {
                         mul(&g.out, yof, r.yo, hidden, 1.0, 0.0)?;
-                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, None)? };
+                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, pl.attn_out.as_deref().map(|w| (w, eps)))? };
                     }
                     (Some(w), None) => {
                         let by = st.scr(c, "hb_yo", b * hidden * 4)?;
@@ -11535,7 +11684,7 @@ unsafe fn big(
                 match (pl.attn_out.as_deref(), mh) {
                     (_, Some((m, mp, r))) => {
                         mul(&a.o, bao, r.yo, hidden, 1.0, 0.0)?;
-                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, None)? };
+                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, pl.attn_out.as_deref().map(|w| (w, eps)))? };
                     }
                     (Some(w), None) => {
                         let by = st.scr(c, "hb_yo", b * hidden * 4)?;
@@ -11545,9 +11694,10 @@ unsafe fn big(
                     (None, None) => mul(&a.o, bao, bh, hidden, 1.0, 1.0)?,
                 }
             }
-            Mix::Attn(a) => {
+            Mix::Attn(a) => 'attn: {
                 // the layer's head geometry and its kernels
                 let (nkv, hd, fx) = (a.nkv, a.hd, &*a.fx);
+                let nh = if a.ogate { a.nh } else { nh };
                 let hpk = nh / nkv;
                 let qr = a.q.rows;
                 let yq = st.scr(c, "hb_q", b * qr * 4)?;
@@ -11559,11 +11709,12 @@ unsafe fn big(
                 let aog = st.scr(c, "hb_aog", b * nh * hd * 4)?;
                 let bao = st.scr(c, "hb_ao", b * nh * hd * 2)?;
                 let bis = st.scr(c, "hb_is", b * nh * 4)?;
+                let mut qlat = 0u64;
                 match a.mla.as_ref().and_then(|m| m.qa.as_ref()) {
                     Some(qa) => {
                         // the low-rank query: q_a, its norm as f16 rows, q_b
                         let yqa = st.scr(c, "hb_qa", b * qa.rank * 4)?;
-                        let qlat = st.scr(c, "hb_qlat", b * qa.rank * 2)?;
+                        qlat = st.scr(c, "hb_qlat", b * qa.rank * 2)?;
                         mul(&qa.m, bxf, yqa, qa.rank, 1.0, 0.0)?;
                         let r_i = qa.rank as i32;
                         unsafe { c.launch(fx.mla_lat_h, (b as u32, 1), 256, 0, kargs!(yqa, r_i, qa.norm.ptr, r_i, eps, qlat))? };
@@ -11599,8 +11750,42 @@ unsafe fn big(
                         let st_w = ml.lora + ml.rope;
                         let kva = st.scr(c, "hb_kva", b * st_w * 4)?;
                         let lat = st.scr(c, "hb_lat", b * ml.lora * 2)?;
-                        let kvb = st.scr(c, "hb_kvb", b * nkv * (ml.nope + ml.vd) * 4)?;
                         mul(&a.k, bxf, kva, st_w, 1.0, 0.0)?;
+                        if let (Some(gm), true) = (&ml.gate, a.ogate) {
+                            let og = st.scr(c, "hb_og", b * nh * ml.vd * 4)?;
+                            mul(gm, bxf, og, nh * ml.vd, 1.0, 0.0)?;
+                        }
+                        // Hy4-flash's sparse layer: its caches, and past the
+                        // positions it reads whole the rows' own choice of them
+                        if let Some((ds, hx)) = ml.dsa.as_ref().and_then(|d| d.hy.as_ref().map(|h| (d, h))) {
+                            let xs = 2 * ds.id + ds.ih;
+                            let xk = st.scr(c, "hb_xk", b * xs * 4)?;
+                            let tabl = btab + (plan.tab_off(a.local, b) * 4) as u64;
+                            mul(&hx.mats[1], bxf, xk, xs, 1.0, 0.0)?;
+                            unsafe { hy4_rows::caches(c, st, fx, ml, ds, hx, key, kva, st_w, xk, xs, tabl, eps, pos0, b)? };
+                            if pos0 + b > ds.topk {
+                                let rfx = plan.hy4.clone().ok_or("Hy4-flash's kernels for many rows")?;
+                                let geo = hy4_rows::Geo { nh, lora: ml.lora, rope: ml.rope, vd: ml.vd, ih: ds.ih, topk: ds.topk };
+                                let iq = st.scr(c, "hb_iq", b * ds.ih * ds.id * 4)?;
+                                mul(&hx.mats[2], bxf, xk + (2 * ds.id * 4) as u64, xs, 1.0, 0.0)?;
+                                mul(&hx.mats[0], qlat, iq, ds.ih * ds.id, 1.0, 0.0)?;
+                                let room = hy4_rows::Room::prompt(c, st, &geo, b, pos0 + b, ds.kp)?;
+                                let sel = st.scr(c, "hb_sel", b * (ds.topk + ds.kp) * 4)?;
+                                let nsel = st.scr(c, "hb_nsel", b * 4)?;
+                                let og = st.scr(c, "hb_og", b * nh * ml.vd * 4)?;
+                                let ao = st.scr(c, "hb_aocut", b * nh * ml.vd * 2)?;
+                                let s = st.hyb.dsa.get(&key).ok_or("DSA caches missing")?;
+                                let rows = hy4_rows::Rows { n: b, pos0, q: yq, qs: qr, hd, iq, xk, xs, tab: tabl, gate: og, lat: s.lat.ptr, pooled: s.pooled.ptr, sel, nsel };
+                                bst(c, 3, tm)?;
+                                unsafe { hy4_rows::attend(c, fx, &rfx, &room, nh, ml, ds, hx, &rows, &hy4_rows::Out::Half(ao))? };
+                                bst(c, 5, tm)?;
+                                let Some((m, mp, r)) = mh else { return Err("Hy4-flash's layer outside the streams".into()) };
+                                mul(&a.o, ao, r.yo, hidden, 1.0, 0.0)?;
+                                unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, pl.attn_out.as_deref().map(|w| (w, eps)))? };
+                                break 'attn;
+                            }
+                        }
+                        let kvb = st.scr(c, "hb_kvb", b * nkv * (ml.nope + ml.vd) * 4)?;
                         let (st_i, lora_i) = (st_w as i32, ml.lora as i32);
                         unsafe { c.launch(fx.mla_lat_h, (b as u32, 1), 256, 0, kargs!(kva, st_i, ml.kv_a_norm.ptr, lora_i, eps, lat))? };
                         mul(&ml.kv_b, lat, kvb, nkv * (ml.nope + ml.vd), 1.0, 0.0)?;
@@ -11614,7 +11799,7 @@ unsafe fn big(
                                 kargs!(kva, st_i, kvb, yk, yv, b_i, nkv_i, rope_i, nope_i, vd_i, lora_i),
                             )?;
                         }
-                        if let Some(ds) = &ml.dsa {
+                        if let Some(ds) = ml.dsa.as_ref().filter(|d| d.hy.is_none()) {
                             unsafe { dsa_rows(c, plan, pl, ds, ml, st, key, kva, st_w, bh, pos0, b)? };
                         }
                     }
@@ -11809,6 +11994,11 @@ unsafe fn big(
                         let tot = b * nh * ml.vd;
                         let (nh_i2, hd_i2, vd_i2) = (nh as i32, hd as i32, ml.vd as i32);
                         unsafe { c.launch(fx.mla_cut_h, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(bao, cut, b_i, nh_i2, hd_i2, vd_i2))? };
+                        if a.ogate {
+                            let og = st.scr(c, "hb_og", tot * 4)?;
+                            let rfx = plan.hy4.as_ref().ok_or("Hy4-flash's kernels for many rows")?;
+                            unsafe { rfx.gated(c, cut, og, tot)? };
+                        }
                         cut
                     }
                     // a narrow V: the same cut to its width
@@ -11824,7 +12014,7 @@ unsafe fn big(
                 match (pl.attn_out.as_deref(), mh) {
                     (_, Some((m, mp, r))) => {
                         mul(&a.o, bao, r.yo, hidden, 1.0, 0.0)?;
-                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, None)? };
+                        unsafe { mhc_out(c, fx, hidden, m, mp, r, false, b, pl.attn_out.as_deref().map(|w| (w, eps)))? };
                     }
                     (Some(w), None) => {
                         let by = st.scr(c, "hb_yo", b * hidden * 4)?;
@@ -11849,6 +12039,8 @@ unsafe fn big(
         // its rows in the pair's order
         let dense_pair = pl.moe.as_ref().is_none_or(|m| m.shared);
         let dsh = match &pl.moe {
+            // latent experts: the shared one's rows are the product the mixture's go onto
+            Some(m) if dense_pair && m.latent.is_some() => mh.ok_or("latent experts outside the mHC streams")?.2.yo,
             Some(_) if dense_pair => st.scr(c, "hb_dsh", b * hidden * 4)?,
             _ => 0,
         };
@@ -11879,7 +12071,7 @@ unsafe fn big(
                 mul(&pl.down, bmh, dsh, hidden, 16.0, 0.0)?;
             } else if let Some((m, mp, r)) = mh {
                 mul(&pl.down, bmh, r.yo, hidden, 16.0, 0.0)?;
-                unsafe { mhc_out(c, fx, hidden, m, mp, r, true, b, None)? };
+                unsafe { mhc_out(c, fx, hidden, m, mp, r, true, b, pl.ffn_out.as_deref().map(|w| (w, eps)))? };
             } else if let Some(w) = pl.ffn_out.as_deref() {
                 let by = st.scr(c, "hb_yo", b * hidden * 4)?;
                 mul(&pl.down, bmh, by, hidden, 16.0, 0.0)?;
@@ -11888,7 +12080,24 @@ unsafe fn big(
                 mul(&pl.down, bmh, bh, hidden, 16.0, 1.0)?;
             }
         }
-        if let Some(m) = &pl.moe {
+        if let Some((m, lt)) = pl.moe.as_ref().and_then(|m| m.latent.as_ref().map(|l| (m, l))) {
+            // Hy4-flash: the experts read the rows in their latent and mix
+            // there, the mixture's up projection joins the shared expert's rows
+            let (mm, mp, r) = mh.ok_or("latent experts outside the mHC streams")?;
+            let n = b * lt.dim;
+            let (lx, acc) = (st.scr(c, "hb_lx", n * 4)?, st.scr(c, "hb_lacc", n * 4)?);
+            let ach = st.scr(c, "hb_lach", n * 2)?;
+            mul(&lt._mats.0, bxn, lx, lt.dim, 1.0, 0.0)?;
+            unsafe {
+                cu::memset_d8_async(acc, 0, n * 4, c.stream).map_err(derr)?;
+                moe_grouped(c, st, fx, m, bh, acc, 0, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, Some((lx, lt.dim)))?;
+                let n64 = n as u64;
+                c.launch(fx.to_half, (n.div_ceil(256) as u32, 1), 256, 0, kargs!(acc, ach, n64))?;
+            }
+            mul(&lt._mats.1, ach, r.yo, hidden, 1.0, if m.shared { 1.0 } else { 0.0 })?;
+            unsafe { mhc_out(c, fx, hidden, mm, mp, r, true, b, pl.ffn_out.as_deref().map(|w| (w, eps)))? };
+            bst(c, 6, tm)?;
+        } else if let Some(m) = &pl.moe {
             // under mHC the mixture and the shared expert are the product the
             // merge takes (GLM-5.3), into a zeroed `yo`
             let into = match mh {
@@ -11898,9 +12107,9 @@ unsafe fn big(
                 }
                 None => bh,
             };
-            unsafe { moe_grouped(c, st, fx, m, bh, into, dsh, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li)? };
+            unsafe { moe_grouped(c, st, fx, m, bh, into, dsh, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, None)? };
             if let Some((mm, mp, r)) = mh {
-                unsafe { mhc_out(c, fx, hidden, mm, mp, r, true, b, None)? };
+                unsafe { mhc_out(c, fx, hidden, mm, mp, r, true, b, pl.ffn_out.as_deref().map(|w| (w, eps)))? };
             }
             bst(c, 6, tm)?;
         }

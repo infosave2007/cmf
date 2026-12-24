@@ -4398,6 +4398,7 @@ pub fn verify_argmax_take() -> Option<Vec<u32>> {
 }
 
 pub use hyb::int_windows;
+pub use hyb::dfly::{Dev as DflyDev, LayerIn as DflyLayerIn, SpecIn as DflySpecIn};
 pub use hyb::dflash::{Dev as DflashDev, LayerIn as DflashLayerIn, SETTLE_MAX as DFLASH_SETTLE_MAX, SpecIn as DflashSpecIn, context_bytes as dflash_context_bytes};
 
 /// A verify window over the far fields of `kv_id` kept `rows` rows: they

@@ -710,7 +710,7 @@ pub(crate) async fn run_generation(
     // Qwen4-35B-A3B image prompt: the tower's rows of its pads and the prompt's MRoPE positions.
     q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
     nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>,
-    // GLM-5.4: a prompt's picture rows and positions.
+    // GLM-5.4 and Hy4-flash: a prompt's picture rows and positions.
     glm_media: Option<std::sync::Arc<cortiq_engine::glm_loop::Media>>,
     max_tokens: usize,
     mask: Option<TaskMask>,
@@ -1788,7 +1788,7 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
-    // A GLM-5.4 file with image parts in the request.
+    // A GLM-5.4 or Hy4-flash file with image parts in the request.
     let glm_messages = if cortiq_engine::glm_loop_vision::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::glm_loop_vision::has_media(&messages) {
@@ -2008,7 +2008,7 @@ pub(crate) async fn prepare_chat(
         (prepared.token_ids, None)
     } else if let Some(messages) = glm_messages {
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            bail_prep!(error_response(StatusCode::BAD_REQUEST, "GLM-5.4 images cannot use a network split or cortiq.class_tokens"));
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "images cannot use a network split or cortiq.class_tokens with this model"));
         }
         let slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
@@ -2021,8 +2021,8 @@ pub(crate) async fn prepare_chat(
             Ok(Ok(p)) => p,
             Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
-                tracing::error!("GLM-5.4 image preparation failed: {e}");
-                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "GLM-5.4 image preparation failed"));
+                tracing::error!("image preparation failed: {e}");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "image preparation failed"));
             }
         };
         glm_media = prepared.media;
