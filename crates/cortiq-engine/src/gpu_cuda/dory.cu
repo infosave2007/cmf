@@ -494,7 +494,7 @@ extern "C" __global__ void dk_attn(const float* __restrict__ qg, const u16* __re
     }
 }
 
-// `dk_attn`'s blocks put together under their common maximum, times the gate:
+// `dk_attn`'s blocks put together under their common maximum, times the gate (when given):
 // the output projection's planes. A block a (head, row).
 extern "C" __global__ void dk_finish_m(const float* __restrict__ P, const float* __restrict__ E, const float* __restrict__ Mx,
                                        const float* __restrict__ gate, u16* __restrict__ p0, u16* __restrict__ p1, int pstride,
@@ -517,7 +517,7 @@ extern "C" __global__ void dk_finish_m(const float* __restrict__ P, const float*
     for (int d = threadIdx.x; d < HD; d += blockDim.x) {
         float s = 0.0f;
         for (int q = 0; q < nblk; q++) s += Pb[((size_t)q * nh + h) * HD + d] * wq[q];
-        const size_t gi = ((size_t)b * nh + h) * HD + d;
-        put3(p0, p1, (size_t)b * pstride + (size_t)h * HD + d, s * inv * sigm(gate[gi]));
+        const float g = gate ? sigm(gate[((size_t)b * nh + h) * HD + d]) : 1.0f;
+        put3(p0, p1, (size_t)b * pstride + (size_t)h * HD + d, s * inv * g);
     }
 }

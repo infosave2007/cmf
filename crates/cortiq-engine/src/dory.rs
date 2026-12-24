@@ -699,7 +699,7 @@ impl Dory {
         }
     }
 
-    fn far(&self) -> FarCtx<'_> {
+    pub(crate) fn far(&self) -> FarCtx<'_> {
         let full = self
             .layers
             .iter()

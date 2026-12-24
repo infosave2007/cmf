@@ -110,6 +110,7 @@ fn sparse_ffn_quant_agrees_with_dequant() {
         glm5_next: None,
         block_diffusion: None,
         dory: None,
+        dory2: None,
         deepseek_v41: None,
         anchor_core: None,
         linear_core: None,

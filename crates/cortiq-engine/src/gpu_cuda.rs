@@ -4644,6 +4644,32 @@ pub fn dory_sealed(id: u64) -> bool {
     hyb::dory::sealed(id)
 }
 
+/// Dory 2.0's forward on the card (`hyb::dory2`); `false` leaves the host to run it.
+#[allow(clippy::too_many_arguments)]
+pub fn dory2_forward(id: u64, m: &crate::dory2::Dory2, ids: &[u32], pos: usize, loops: usize, want: crate::dory::Want, mark: Option<usize>, logits: &mut Vec<f32>) -> bool {
+    selected() && hyb::dory2::forward(id, m, ids, pos, loops, want, mark, logits)
+}
+
+/// A new Dory 2.0 sequence on the card.
+pub fn dory2_reset(id: u64) {
+    hyb::dory2::reset(id);
+}
+
+/// The position a Dory 2.0 sequence on the card can go back to.
+pub fn dory2_mark(id: u64) -> Option<usize> {
+    hyb::dory2::mark(id)
+}
+
+/// Take a Dory 2.0 sequence back to its mark at `n`.
+pub fn dory2_rewind(id: u64, n: usize) -> bool {
+    hyb::dory2::rewind(id, n) == Some(true)
+}
+
+/// The bytes a Dory 2.0 sequence holds on the card: recurrent states, K and V.
+pub fn dory2_kv_bytes(id: u64) -> Option<(u64, u64)> {
+    hyb::dory2::kv_bytes(id)
+}
+
 /// The K/V bytes a Dory sequence holds on the card.
 pub fn dory_kv_bytes(id: u64) -> Option<u64> {
     hyb::dory::kv_bytes(id)

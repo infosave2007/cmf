@@ -2917,6 +2917,7 @@ impl Pipeline {
         }
         if let Some(b) = &mut self.dory2 {
             b.1.clear();
+            crate::gpu::dory2_reset(self.graph_kv_id);
         }
         crate::gpu::graph_kv_reset(self.graph_kv_id);
         // the card's GDN snapshot went with the sequence's states
@@ -5359,6 +5360,9 @@ impl Pipeline {
     pub fn device_state_bytes(&self) -> Option<(u64, u64)> {
         if self.dory.is_some() {
             return crate::gpu::dory_kv_bytes(self.graph_kv_id).map(|b| (0, b));
+        }
+        if self.dory2.is_some() {
+            return crate::gpu::dory2_kv_bytes(self.graph_kv_id);
         }
         crate::gpu::embryo_device_state_bytes(self.graph_kv_id)
     }
@@ -15680,10 +15684,15 @@ impl Pipeline {
         if lcp > 0 && lcp == h.len() && lcp < input_ids.len() {
             return lcp;
         }
+        let id = self.graph_kv_id;
         let Some(b) = &mut self.dory2 else { return 0 };
         let kv_row = b.0.cfg.nk * b.0.cfg.hd;
-        match b.1.mark.as_ref().map(|m| m.0) {
-            Some(n) if n > 0 && n <= lcp && n < input_ids.len() && b.1.rewind(n, kv_row) => n,
+        let fits = |n: &usize| *n > 0 && *n <= lcp && *n < input_ids.len();
+        if let Some(n) = crate::gpu::dory2_mark(id).filter(fits) {
+            return if crate::gpu::dory2_rewind(id, n) { n } else { 0 };
+        }
+        match b.1.mark.as_ref().map(|m| m.0).filter(fits) {
+            Some(n) if b.1.rewind(n, kv_row) => n,
             _ => 0,
         }
     }
@@ -15698,10 +15707,26 @@ impl Pipeline {
     /// Dory 2.0's forward over a chunk.
     fn dory2_forward(&mut self, ids: &[u32], pos: usize, want: crate::dory::Want, mark: Option<usize>) -> Vec<f32> {
         let pool = self.pool.clone();
+        let id = self.graph_kv_id;
         let b = self.dory2.as_mut().expect("a Dory 2.0 file");
         let (m, st) = (&b.0, &mut b.1);
         let mut logits = Vec::new();
-        crate::dory2::forward_host(m, st, ids, pos, m.cfg.loops, want, mark, pool.as_deref(), &mut logits);
+        st.fed.truncate(pos);
+        // GPTQ's Hessian hook sees a matrix's input only on the host stack.
+        let host = crate::gptq_capture::capturing();
+        if host || !crate::gpu::dory2_forward(id, m, ids, pos, m.cfg.loops, want, mark, &mut logits) {
+            logits.clear();
+            if st.pos != pos {
+                // the device gave up in the middle: the host reads what it had
+                let (fed, mut none) = (std::mem::take(&mut st.fed), Vec::new());
+                st.clear();
+                tracing::warn!("dory2: the host reads {} rows again", fed.len());
+                crate::dory2::forward_host(m, st, &fed, 0, m.cfg.loops, crate::dory::Want::None, mark, pool.as_deref(), &mut none);
+                st.fed = fed;
+            }
+            crate::dory2::forward_host(m, st, ids, pos, m.cfg.loops, want, mark, pool.as_deref(), &mut logits);
+        }
+        st.fed.extend_from_slice(ids);
         if let Ok(dir) = std::env::var("CMF_DORY_DUMP") {
             let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
             let _ = std::fs::write(format!("{dir}/{pos}.bin"), bytes);

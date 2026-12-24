@@ -51,6 +51,7 @@ fn arch(kv_heads_per_layer: Option<Vec<usize>>, v_head_dim: Option<usize>) -> Mo
         glm5_next: None,
         block_diffusion: None,
         dory: None,
+        dory2: None,
         deepseek_v41: None,
         linear_core: None,
         head_clusters: None,

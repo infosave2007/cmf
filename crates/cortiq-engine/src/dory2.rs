@@ -163,6 +163,8 @@ pub struct Dory2State {
     pub pos: usize,
     /// The recurrent states at a position a later turn may go back to.
     pub mark: Option<(usize, Vec<Vec<RecState>>)>,
+    /// The sequence's tokens: what the host reads again when a device gives up halfway.
+    pub fed: Vec<u32>,
     scratch: Scratch,
 }
 
@@ -172,6 +174,7 @@ impl Dory2State {
         self.rec.clear();
         self.mark = None;
         self.pos = 0;
+        self.fed.clear();
     }
 
     /// Go back to the mark at `n`; the rows after it are forgotten. False: no mark is there.
@@ -387,7 +390,7 @@ impl Dory2 {
         [&r[..h], &r[h..2 * h], &r[2 * h..3 * h], &r[3 * h..]]
     }
 
-    fn far(&self) -> FarCtx<'_> {
+    pub(crate) fn far(&self) -> FarCtx<'_> {
         FarCtx { cfg: &self.cfg, full: (0..self.attn_layers).collect(), o1: self.o1, exact: self.exact.as_ref(), spill: self.spill.as_deref() }
     }
 }

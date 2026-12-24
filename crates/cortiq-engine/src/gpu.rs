@@ -3480,6 +3480,58 @@ pub fn dory_forward(
     false
 }
 
+/// Dory 2.0's forward on the selected device. `false` leaves the host to run it.
+/// `mark`: a position in it to keep the recurrent states of.
+#[allow(clippy::too_many_arguments)]
+pub fn dory2_forward(id: u64, m: &crate::dory2::Dory2, ids: &[u32], pos: usize, loops: usize, want: crate::dory::Want, mark: Option<usize>, logits: &mut Vec<f32>) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::dory2_forward(id, m, ids, pos, loops, want, mark, logits);
+    }
+    let _ = (id, m, ids, pos, loops, want, mark, logits);
+    false
+}
+
+/// A new Dory 2.0 sequence on the device.
+pub fn dory2_reset(id: u64) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        crate::gpu_cuda::dory2_reset(id);
+        return;
+    }
+    let _ = id;
+}
+
+/// The position a Dory 2.0 sequence on the device can go back to.
+pub fn dory2_mark(id: u64) -> Option<usize> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::dory2_mark(id);
+    }
+    let _ = id;
+    None
+}
+
+/// Take a Dory 2.0 sequence on the device back to its mark at `n`.
+pub fn dory2_rewind(id: u64, n: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::dory2_rewind(id, n);
+    }
+    let _ = (id, n);
+    false
+}
+
+/// The bytes a Dory 2.0 sequence holds on the device: recurrent states, K and V.
+pub fn dory2_kv_bytes(id: u64) -> Option<(u64, u64)> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::dory2_kv_bytes(id);
+    }
+    let _ = id;
+    None
+}
+
 /// Inkling-2-Mini's call on the selected device (`ids` from `pos`; the last
 /// row's logits when `want`, every row's when `all`). `false` leaves the host
 /// to run it.
@@ -3913,7 +3965,6 @@ pub fn dory_reset(id: u64) {
     let _ = id;
 }
 
-/// The KV bytes a Dory sequence holds on the device.
 /// Has this Dory sequence gone over to the far field on the device?
 pub fn dory_sealed(id: u64) -> bool {
     #[cfg(target_os = "macos")]
@@ -3932,6 +3983,7 @@ pub fn dory_sealed(id: u64) -> bool {
     false
 }
 
+/// The KV bytes a Dory sequence holds on the device.
 pub fn dory_kv_bytes(id: u64) -> Option<u64> {
     #[cfg(target_os = "macos")]
     if backend() == Backend::Metal {
