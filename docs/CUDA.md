@@ -1200,6 +1200,11 @@ tokens of all of them go through the stack in one pass, and prompts that wait at
 ones first. While a long prompt is read, the others go on between its layers. What holds the sum back is the processor: each
 conversation asks for experts of its own, and those that are not on the card are computed from RAM.
 
+On CUDA the bus does not wait for a layer to ask. While the processor computes the experts of one layer, the card runs the next
+layer's router on the rows it has, and the likely experts are on their way before the layer begins. Of 987 steps of the coding
+file this router names 62 % of the experts the next layer will miss, and 86 % of what it names is asked for; no training is
+involved. An expert in passing is computed from the bytes of the file, without being laid out for the card first.
+
 A prompt that does not fit into the context is refused at once (HTTP 400, `context_length_exceeded`), and a request the card
 fails on ends with an error: the processor does not start such a conversation again.
 
@@ -1282,11 +1287,14 @@ of an answer about a 448×448 picture comes in 2.7 s on CUDA and 5.8 s on Vulkan
 | `CMF_GLM_CTX=N` | GLM-5.4's window, on the card (CUDA and Vulkan) and in the server: else `CMF_MAX_SEQ`, 32 768 by default. A longer one takes room from the experts |
 | `CMF_GLM_PROFILE=<path>` | how often GLM-5.4's router picks each expert: lines of layer, expert and count, the layers with experts numbered from 0, the draft layer last. By default `<model>.profile` beside the file; the most used experts go to the card first |
 | `CMF_GLM_SLOTS=N` | places for GLM-5.4's experts on the card: at most N, by default as many as fit |
-| `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 16 by default, 0 keeps the first placement |
+| `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 32 by default on CUDA, 0 keeps the first placement |
 | `CMF_GLM_TALKS=N` | how many conversations GLM-5.4 answers at once (8 at most), each with its own caches on the card; the next token of every one of them comes out of one common pass. 1 by default, `cortiq serve` sets it to its slots |
 | `CMF_GLM_POOL=N` | positions of all those conversations together: one window by default, so a prompt that does not fit beside those being answered waits for them. On Vulkan the caches are one buffer of 4 GB, 16,640 positions with the draft layer, which is also the longest window there. A larger pool takes room from the experts |
 | `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 8192 on CUDA (the most there), 256 on Vulkan (the most there). The experts without a place are brought in anew for every pass, so fewer rows read a prompt slower; 2048 give the experts some 100 places more |
 | `CMF_GLM_GUESTS=N` | CUDA: places for GLM-5.4's experts in passing, 64 by default. Of the experts without a place a pass asks for, some come over the bus into these and are computed on the card, the others are computed by the processor meanwhile; the split follows the measured pace of both |
+| `CMF_GLM_SURE=N` | CUDA: while the processor computes a visit's experts, the bus brings those the next visit will most likely ask for: its router runs on this visit's rows, and a guess counts when such guesses were right in N percent of the cases, 60 by default. Above 100 nothing is brought ahead |
+| `CMF_GLM_RAW=0` | CUDA, compute capability 8 and up: experts in passing are laid out for the card's matrix units first instead of being computed from the bytes of the file |
+| `CMF_GLM_PDL=0` | CUDA, compute capability 9 and up: GLM-5.4's kernels do not start while the one before them ends |
 | `CMF_GLM_DENSE=N` | CUDA: up to N positions a prompt's rows are scored against all keys, and what the index did not pick is masked; beyond that against the union of the picks of 128 rows. 12288 by default; 0: every row reads its own picks, as an answer's token does |
 | `CMF_GLM_SCORES_MB=N` | CUDA: the size of a piece of those scores, 64 by default (what the card's cache holds) |
 | `CMF_GLM_MANY=N` | rows of a prompt from which an expert is unpacked for whole matrix products: 32 on CUDA, 16 on Vulkan |

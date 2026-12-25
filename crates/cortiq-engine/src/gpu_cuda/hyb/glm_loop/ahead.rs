@@ -1,6 +1,7 @@
-//! Experts asked of the disk before their layer wants them, for a few rows: the next visit's router says on this visit's rows whom
-//! it will want; how often that comes true is counted visit by visit as the steps go, and only guesses that mostly do are worth
-//! the disk. A wrong one costs time, never a different answer: the router itself asks as before.
+//! Experts wanted before they are asked for, for a few rows: while the card is on its way from one layer's experts to the
+//! next one's, the bus, the disk and the host's memory have nothing to do. The next visit's router says on this visit's rows
+//! whom it will want; how often that comes true is counted visit by visit as the steps go, and only guesses that mostly do are
+//! worth the bus or the disk. A wrong one costs time, never a different answer: the router itself asks as before.
 
 /// Guesses a row (`NEAR` in `glm_loop.cu`).
 pub(super) const NEAR: usize = 16;

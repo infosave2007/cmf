@@ -4,17 +4,17 @@
 
 use super::super::super::{CardGuard, Ctx};
 use super::super::*;
-use crate::expert_shelf::{Loan, Shelf};
+use crate::expert_shelf::{Loan, Room, Shelf};
 use crate::nemochonk_host::ExpertBytes;
 use cortiq_core::quant::{q2tp_sections, q4tp_sections};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 pub(super) const NONE: u32 = u32::MAX;
-/// Tokens after which a use counts half.
-const HALF_LIFE: f32 = 200.0;
+/// Tokens after which a use counts half: what a conversation asks for changes sooner than what the model does.
+const HALF_LIFE: f32 = 60.0;
 /// How much warmer the expert that comes must be than the one that goes.
-const MARGIN: f32 = 1.25;
+const MARGIN: f32 = 1.1;
 /// The coldest places looked at after a step.
 const COLD: usize = 64;
 
@@ -58,6 +58,9 @@ pub(super) struct Shape {
     down: Plane,
 }
 
+/// An expert's place in the ring by its number, its bytes there as the file has them (`hy_gl_raw_*`).
+pub(super) const RAW: usize = 1 << 40;
+
 impl Shape {
     pub(super) fn of(model: &CmfModel, ids: Ids, inter: usize, dim: usize) -> Res<Self> {
         use cortiq_core::TensorDtype as D;
@@ -78,6 +81,11 @@ impl Shape {
         self.down.end
     }
 
+    /// Whether the card can lay it back out as the file has it.
+    fn returns(&self) -> bool {
+        !self.pair.two_bits && !self.down.two_bits
+    }
+
     /// Bytes of the file's planes on the card while they become tiles.
     fn stage(&self) -> usize {
         let one = |two: bool, rows: usize, cols: usize| {
@@ -90,6 +98,28 @@ impl Shape {
     /// The expert's jobs from its place at `base`.
     pub(super) fn jobs(&self, base: u64) -> [HyJob; 2] {
         [self.pair.job(base, 0x100), self.down.job(base, 0)]
+    }
+
+    /// Where gate, up and down begin in a place that has them as the file does, and the bytes of each. None: its kernels do not
+    /// read these.
+    fn raw(&self) -> Option<[(usize, usize); 3]> {
+        let one = |p: &Plane, rows: usize| {
+            let (_, codes, stride) = if p.two_bits { q2tp_sections(rows, p.cols) } else { q4tp_sections(rows, p.cols) };
+            (codes + rows * stride, stride % 4 == 0)
+        };
+        let ((g, a), (d, b)) = (one(&self.pair, self.pair.rows / 2), one(&self.down, self.down.rows));
+        // a word behind the last rung may be read with it
+        let step = |n: usize| (n + 4).next_multiple_of(256);
+        (a && b && 2 * step(g) + step(d) <= self.bytes()).then(|| [(0, g), (step(g), g), (2 * step(g), d)])
+    }
+
+    /// [`Self::jobs`] of an expert brought by [`Ring::bring_raw`], and the bits of its two launches.
+    pub(super) fn raw_jobs(&self, base: u64) -> Option<([HyJob; 2], [usize; 2])> {
+        let at = self.raw()?.map(|r| base + r.0 as u64);
+        let stride = |p: &Plane| if p.two_bits { q2tp_sections(1, p.cols).2 } else { q4tp_sections(1, p.cols).2 } as i32;
+        let pair = HyJob { w: at[0], aux0: at[1], rows: self.pair.rows as i32, kind: 0x100, pad: stride(&self.pair), ..job_zero() };
+        let down = HyJob { w: at[2], rows: self.down.rows as i32, pad: stride(&self.down), ..job_zero() };
+        Some(([pair, down], [&self.pair, &self.down].map(|p| if p.two_bits { 2 } else { 4 })))
     }
 
     /// The `KDS` index of the two launches.
@@ -151,6 +181,9 @@ fn plan(held: &ExpertBytes<'_>, ids: Ids, s: &Shape, base: u64, stage: u64) -> R
 pub(super) struct Packers {
     pub(super) hfx: Arc<HFuncs>,
     pub(super) ladder: cs::CUfunction,
+    /// The ways back: the codes; the ladders and the scales' codes.
+    pub(super) unpack: cs::CUfunction,
+    pub(super) unrung: cs::CUfunction,
 }
 
 unsafe fn tile(c: &Ctx, fx: &Packers, stream: cs::CUstream, op: &Op) -> Res<()> {
@@ -214,23 +247,40 @@ impl Bus {
             }
         }
         unsafe { cu::event::record(self.landed[at], self.copy) }.map_err(derr)?;
-        // SAFETY: the bus's own events.
-        while self.lent.front().is_some_and(|l| unsafe { cs::cuEventQuery(l.1) } != cs::cudaError_enum::CUDA_ERROR_NOT_READY) {
-            self.idle.extend(self.lent.pop_front().map(|l| l.1));
-        }
-        if let Some(loan) = held.lend(ids[0]) {
-            let e = match self.idle.pop() {
-                Some(e) => e,
-                None => cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?,
-            };
-            self.lent.push_back((loan, e));
-            unsafe { cu::event::record(e, self.copy) }.map_err(derr)?;
-        }
+        self.keep(held, ids[0])?;
         wait(self.pack, self.landed[at])?;
         for op in &ops {
             unsafe { tile(c, fx, self.pack, op)? };
         }
         unsafe { cu::event::record(self.packed[at], self.pack) }.map_err(derr)
+    }
+
+    /// An expert's three matrices as they are into the places `to`, (address, bytes); `after`: once that has happened.
+    fn send_raw(&mut self, held: &ExpertBytes<'_>, ids: Ids, to: [(u64, usize); 3], after: cs::CUevent, here: cs::CUevent) -> Res<()> {
+        // SAFETY: the bus's own stream; an event nobody has recorded yet is no wait. Pinned bytes stay as long as the store,
+        // those of the shelf as long as the loan below.
+        unsafe { cs::cuStreamWaitEvent(self.copy, after, 0) }.result().map_err(derr)?;
+        for (idx, (dst, n)) in ids.into_iter().zip(to) {
+            let b = held.pinned(idx).and_then(|b| b.get(..n)).ok_or("an expert the bus cannot read")?;
+            unsafe { put_async(dst, b, self.copy)? };
+        }
+        self.keep(held, ids[0])?;
+        unsafe { cu::event::record(here, self.copy) }.map_err(derr)
+    }
+
+    /// The expert of tensor `idx`, if it is on the host's shelf, stays there until what is queued has read it.
+    fn keep(&mut self, held: &ExpertBytes<'_>, idx: usize) -> Res<()> {
+        // SAFETY: the bus's own events.
+        while self.lent.front().is_some_and(|l| unsafe { cs::cuEventQuery(l.1) } != cs::cudaError_enum::CUDA_ERROR_NOT_READY) {
+            self.idle.extend(self.lent.pop_front().map(|l| l.1));
+        }
+        let Some(loan) = held.lend(idx) else { return Ok(()) };
+        let e = match self.idle.pop() {
+            Some(e) => e,
+            None => cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?,
+        };
+        self.lent.push_back((loan, e));
+        unsafe { cu::event::record(e, self.copy) }.map_err(derr)
     }
 
     pub(super) fn sync(&mut self) -> Res<()> {
@@ -280,6 +330,10 @@ pub(super) struct Ring {
     pub(super) pace: Pace,
     /// How many times the bus has been timed.
     pub(super) tried: usize,
+    /// When the bus will be through with what is queued, by its pace.
+    clear: std::time::Instant,
+    /// The place of the last one queued, while nobody has seen it land.
+    last: Option<usize>,
 }
 
 // SAFETY: plain driver handles, used by the thread that holds the device's lock.
@@ -301,6 +355,8 @@ impl Ring {
             asked: (0, 0),
             pace: Pace::of(shape.bytes()),
             tried: 0,
+            clear: std::time::Instant::now(),
+            last: None,
         })
     }
 
@@ -344,9 +400,52 @@ impl Ring {
         unsafe { cs::cuStreamWaitEvent(self.bus.pack, self.through[at], 0) }.result().map_err(derr)?;
         self.bus.send(c, fx, held, ids, s, self.base(at))?;
         unsafe { cu::event::record(self.here[at], self.bus.pack) }.map_err(derr)?;
+        self.sent(at, key);
+        Ok(Some(at))
+    }
+
+    /// [`Self::bring`] of the bytes as they are, for [`Shape::raw_jobs`]; the expert is `key + RAW` here.
+    pub(super) fn bring_raw(&mut self, held: &ExpertBytes<'_>, key: usize, ids: Ids, s: &Shape) -> Res<Option<usize>> {
+        let parts = s.raw().ok_or("an expert the raw kernels do not read")?;
+        let Some(at) = (0..self.count()).filter(|&i| !self.busy[i]).min_by_key(|&i| self.used[i]) else { return Ok(None) };
+        self.who[at] = usize::MAX;
+        let base = self.base(at);
+        self.bus.send_raw(held, ids, parts.map(|(o, n)| (base + o as u64, n)), self.through[at], self.here[at])?;
+        self.sent(at, key + RAW);
+        Ok(Some(at))
+    }
+
+    fn sent(&mut self, at: usize, key: usize) {
         (self.who[at], self.busy[at]) = (key, true);
         self.touch(at);
-        Ok(Some(at))
+        let now = std::time::Instant::now();
+        self.clear = self.clear.max(now) + std::time::Duration::from_secs_f32(self.pace.bus * 1e-3);
+        self.last = Some(at);
+    }
+
+    /// Looks whether the last one queued has landed, and sets the bus's pace by it: the host's own experts and its share one
+    /// memory, so that it is slower than when it was timed alone.
+    pub(super) fn look(&mut self) {
+        let Some(at) = self.last else { return };
+        // SAFETY: the ring's own event, recorded when the expert was queued.
+        let landed = unsafe { cs::cuEventQuery(self.here[at]) } == cs::cudaError_enum::CUDA_SUCCESS;
+        let now = std::time::Instant::now();
+        match (landed, now >= self.clear) {
+            (true, false) => self.pace.bus *= 0.99,
+            (false, true) => {
+                self.pace.bus *= 1.01;
+                self.clear = now + std::time::Duration::from_secs_f32(self.pace.bus * 0.5e-3);
+            }
+            _ => {}
+        }
+        if landed {
+            (self.last, self.clear) = (None, now);
+        }
+    }
+
+    /// For how many ms the bus is still busy with what is queued.
+    pub(super) fn behind(&self) -> f32 {
+        self.clear.saturating_duration_since(std::time::Instant::now()).as_secs_f32() * 1e3
     }
 
     /// What is queued on the card's own stream from now on finds the expert at `at`.
@@ -402,26 +501,31 @@ pub(super) struct Pace {
     pub(super) bus: f32,
     pub(super) host: f32,
     pub(super) row: f32,
+    /// The host's times are given, not measured.
+    given: bool,
 }
 
 impl Pace {
-    /// First guesses for an expert of so many bytes: a bus of 50 GB/s, a memory of 110.
+    /// First guesses for an expert of so many bytes: a bus of 50 GB/s, a memory of 110. `CMF_GLM_HOST_US`: what the host takes
+    /// for a row, for tests of one way or the other.
     fn of(bytes: usize) -> Self {
         let ms = |gbs: f32| bytes as f32 / gbs / 1e6;
-        Self { start: 0.05, bus: ms(50.0), host: ms(110.0), row: ms(110.0) * 0.25 }
+        let given = std::env::var("CMF_GLM_HOST_US").ok().and_then(|v| v.trim().parse::<f32>().ok()).map(|us| us * 1e-3);
+        let host = given.unwrap_or(ms(110.0));
+        Self { start: 0.05, bus: ms(50.0), host, row: host * 0.25, given: given.is_some() }
     }
 
-    fn on_host(&self, rows: usize) -> f32 {
+    pub(super) fn on_host(&self, rows: usize) -> f32 {
         self.host + self.row * (rows - 1) as f32
     }
 
     /// Of experts with `rows` rows each, the fewest first, how many the host takes, so that it and the bus end early; the
-    /// bus takes `most` at most.
-    pub(super) fn share(&self, rows: &[usize], most: usize) -> usize {
+    /// bus takes `most` at most, and only after the `behind` ms it is busy already.
+    pub(super) fn share(&self, rows: &[usize], most: usize, behind: f32) -> usize {
         let (mut best, mut host) = ((f32::INFINITY, rows.len()), 0.0f32);
         for n in 0..=rows.len() {
             let over = rows.len() - n;
-            let bus = if over == 0 { 0.0 } else { self.start + self.bus * over as f32 };
+            let bus = if over == 0 { 0.0 } else { behind + self.start + self.bus * over as f32 };
             let ends = host.max(bus);
             if over <= most && ends < best.0 {
                 best = (ends, n);
@@ -436,7 +540,7 @@ impl Pace {
     /// The host took `ms` for experts with `rows` rows each.
     pub(super) fn took(&mut self, rows: impl Iterator<Item = usize>, ms: f32) {
         let want: f32 = rows.map(|r| self.on_host(r)).sum();
-        if want > 0.0 {
+        if want > 0.0 && !self.given {
             let by = (ms / want).clamp(0.5, 2.0).powf(0.05);
             (self.host, self.row) = (self.host * by, self.row * by);
         }
@@ -453,6 +557,8 @@ struct Task {
     after: cs::CUevent,
     /// Its place on the host's shelf until it has come.
     _loan: Option<Loan>,
+    /// The expert whose place it takes goes there first, when the host does not have it.
+    back: Option<(Room, Ids, Shape)>,
 }
 
 // SAFETY: the event is a driver handle any thread may use; it goes over with the task.
@@ -462,6 +568,12 @@ struct Done {
     key: u32,
     slot: u32,
     ok: bool,
+}
+
+/// `CMF_GLM_PROVE=1`: what a card gives back is compared with the file.
+fn prove() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env("CMF_GLM_PROVE", 0) == 1)
 }
 
 /// How long a piece may hold the bus: what a launch behind it waits.
@@ -521,7 +633,65 @@ impl Mover {
         Ok(())
     }
 
-    fn bring(&mut self, model: &CmfModel, t: &Task, stop: &std::sync::atomic::AtomicBool) -> Res<()> {
+    /// The expert at `base` as the file has it into its room in the host's memory.
+    fn give_back(&mut self, room: &Room, s: &Shape, base: u64, stop: &std::sync::atomic::AtomicBool) -> Res<()> {
+        let mut out: Vec<(u64, *mut u8, usize)> = Vec::new();
+        let (mut at, mut j) = (self.stage.ptr, 0);
+        for (p, n) in [(&s.pair, 2usize), (&s.down, 1)] {
+            let rows = p.rows / n;
+            if p.two_bits {
+                return Err("no way back for an expert of two bits".into());
+            }
+            let (params, codes, stride) = q4tp_sections(rows, p.cols);
+            let mut raw = [(0u64, 0u64); 2];
+            for r in &mut raw[..n] {
+                let (to, len) = room.matrix(j);
+                j += 1;
+                let end = codes + rows * stride;
+                if len < end || at + (end as u64).next_multiple_of(256) > self.stage.ptr + self.stage.bytes as u64 {
+                    return Err("an expert's matrix does not fit".into());
+                }
+                *r = (at, at + codes as u64);
+                out.push((at, to, end));
+                at += (end as u64).next_multiple_of(256);
+            }
+            if n == 1 {
+                raw[1] = raw[0];
+            }
+            let ([a, b], pair, job) = (raw, i32::from(n == 2), p.job(base, 0));
+            let (la, lb) = (a.0 + params as u64, b.0 + params as u64);
+            let (rows_i, cols_i, stride_i, ccb) = (p.rows as i32, p.cols as i32, stride as i32, cc_bytes() as i32);
+            let lanes = (p.rows as u64).div_ceil(16) * p.cols as u64;
+            unsafe {
+                self.c.launch_on(self.stream, self.fx.unpack, (lanes.div_ceil(256) as u32, 1), 256, 0, kargs!(job.w, a.0, b.0, pair, rows_i, cols_i))?;
+                self.c.launch_on(self.stream, self.fx.unrung, (p.rows as u32, 1), 256, 0, kargs!(job.aux0, job.aux1, la, lb, a.1, b.1, stride_i, pair, rows_i, cols_i, ccb))?;
+            }
+        }
+        let pinned = room.pinned();
+        for (from, to, len) in out {
+            for i in (0..len).step_by(self.piece) {
+                let n = self.piece.min(len - i);
+                // SAFETY: within the matrix, which is this room's alone until it has landed; the bytes that go through the mover's
+                // own piece of memory are there after the event.
+                unsafe {
+                    let to = std::slice::from_raw_parts_mut(to.add(i), n);
+                    if pinned {
+                        get_async(to, from + i as u64, self.stream)?;
+                    } else {
+                        get_async(self.host.host_mut(0, n).ok_or("a piece without room")?, from + i as u64, self.stream)?;
+                    }
+                    cu::event::record(self.ev, self.stream).map_err(derr)?;
+                    self.wait(stop)?;
+                    if !pinned {
+                        to.copy_from_slice(self.host.host_read(0, n).ok_or("a piece without room")?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn bring(&mut self, model: &CmfModel, t: &mut Task, stop: &std::sync::atomic::AtomicBool) -> Res<()> {
         let _on = CardGuard::enter(self.c);
         // SAFETY: the task's event, used up here.
         let after = unsafe { cs::cuStreamWaitEvent(self.stream, t.after, 0) }.result().map_err(derr);
@@ -530,6 +700,18 @@ impl Mover {
         }
         after?;
         let held = ExpertBytes::of(model);
+        if let Some((room, ids, shape)) = t.back.take() {
+            self.give_back(&room, &shape, t.base, stop)?;
+            if prove() {
+                for (j, &idx) in ids.iter().enumerate() {
+                    let (at, n) = room.matrix(j);
+                    // SAFETY: this room's alone until it has landed; until then `held` has the file's own bytes.
+                    let same = unsafe { std::slice::from_raw_parts(at, n) } == held.get(idx);
+                    assert!(same, "matrix {j} of an expert came back from the card changed");
+                }
+            }
+            room.landed();
+        }
         for mut op in plan(&held, t.ids, &t.shape, t.base, self.stage.ptr)? {
             if let Op::Put { dst, idx, from, to, seen, at } = &mut op {
                 loop {
@@ -564,11 +746,11 @@ impl Mover {
     }
 
     fn run(mut self, model: &CmfModel, rx: &Receiver<Task>, tx: &Sender<Done>, stop: &std::sync::atomic::AtomicBool) {
-        while let Ok(t) = rx.recv() {
+        while let Ok(mut t) = rx.recv() {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let ok = match self.bring(model, &t, stop) {
+            let ok = match self.bring(model, &mut t, stop) {
                 Ok(()) => true,
                 Err(e) => {
                     let _on = CardGuard::enter(self.c);
@@ -631,6 +813,8 @@ pub(super) struct Places {
     tick: u32,
     coming: usize,
     line: usize,
+    /// By expert, whether it may give its place up; empty until the first one is to.
+    goes: Vec<bool>,
     /// Experts that are not in the file (a cut one's layers may differ in number).
     none: usize,
     gu_t: u64,
@@ -662,7 +846,8 @@ impl Places {
             base,
             tick: 1,
             coming: 0,
-            line: env("CMF_GLM_MOVES", 16),
+            line: env("CMF_GLM_MOVES", 32),
+            goes: Vec::new(),
             none,
             gu_t: tables.0,
             dn_t: tables.1,
@@ -749,6 +934,23 @@ impl Places {
     /// The experts without a place are on `shelf` or come over it, this card's from number `first` on.
     pub(super) fn beside(&mut self, shelf: Arc<Shelf>, first: usize) {
         self.shelf = Some((shelf, first));
+    }
+
+    pub(super) fn shelved(&self) -> bool {
+        self.shelf.is_some()
+    }
+
+    /// All heats times `by`: the first ones weigh less against what is asked for from now on.
+    pub(super) fn cool(&mut self, by: f32) {
+        self.heat.iter_mut().for_each(|h| *h *= by);
+    }
+
+    /// A prompt will still come by the experts of the layer whose numbers begin at `from`, or not any more; None: by all of them.
+    pub(super) fn due(&self, from: Option<usize>, on: bool) {
+        if let Some((shelf, first)) = &self.shelf {
+            let all = from.map_or(0..self.ids.len(), |f| f..f + self.each);
+            shelf.due(first + all.start..first + all.end, on);
+        }
     }
 
     /// Whether each expert has a place.
@@ -852,9 +1054,13 @@ impl Places {
         missed.sort_unstable_by(|&a, &b| self.heat[b].total_cmp(&self.heat[a]).then(a.cmp(&b)));
         missed.dedup();
         let held = ExpertBytes::of(model);
+        // one that goes must be in the host's memory: it may be asked for again at once; the shelf changes and is asked below
+        if self.goes.is_empty() && self.shelf.is_none() {
+            self.goes = self.ids.iter().map(|ids| ids[0] != usize::MAX && ids.iter().all(|&i| held.spares(i))).collect();
+        }
         // a place nobody owns is the coldest; COMING marks one on whose way somebody is
         let mut cold: Vec<(f32, usize)> = (0..self.base.len())
-            .filter(|&s| self.owner[s] != COMING && self.used[s] + 2 <= self.tick)
+            .filter(|&s| self.owner[s] != COMING && self.used[s] + 2 <= self.tick && (self.owner[s] == NONE || self.shelf.is_some() || self.goes[self.owner[s] as usize]))
             .map(|s| (if self.owner[s] == NONE { -1.0 } else { self.heat[self.owner[s] as usize] }, s))
             .collect();
         if cold.len() > COLD {
@@ -875,11 +1081,24 @@ impl Places {
             if matches!(loan, Some(None)) {
                 continue;
             }
-            // the one that goes must be in the host's memory: it may be asked for again at once
-            let Some((cold, slot)) = places.by_ref().find(|&(_, s)| self.owner[s] == NONE || self.ids[self.owner[s] as usize].iter().all(|&i| held.spares(i))) else { break };
-            if self.heat[key] <= cold * MARGIN {
-                break;
+            let mut found = None;
+            for (cold, slot) in places.by_ref() {
+                if self.heat[key] <= cold * MARGIN {
+                    break;
+                }
+                let old = self.owner[slot];
+                let Some((shelf, first)) = self.shelf.as_ref().filter(|(s, first)| old != NONE && !s.spares(first + old as usize)) else {
+                    found = Some((slot, None));
+                    break;
+                };
+                // it goes to the shelf, where the one that comes leaves its place to somebody
+                let shape = self.shapes[old as usize];
+                if let Some(room) = Some(()).filter(|()| shape.returns()).and_then(|()| shelf.take_back(first + old as usize)) {
+                    found = Some((slot, Some((room, self.ids[old as usize], shape))));
+                    break;
+                }
             }
+            let Some((slot, back)) = found else { break };
             let old = self.owner[slot];
             if old != NONE {
                 self.slot_of[old as usize] = NONE;
@@ -889,7 +1108,7 @@ impl Places {
             let after = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
             c.record_event(after)?;
             (self.owner[slot], self.slot_of[key]) = (COMING, slot as u32);
-            let task = Task { key: key as u32, slot: slot as u32, base: self.base[slot], ids: self.ids[key], shape: self.shapes[key], after, _loan: loan.flatten() };
+            let task = Task { key: key as u32, slot: slot as u32, base: self.base[slot], ids: self.ids[key], shape: self.shapes[key], after, _loan: loan.flatten(), back };
             if thread.to.as_ref().is_none_or(|t| t.send(task).is_err()) {
                 return Err("the thread that brings experts is gone".into());
             }
@@ -908,23 +1127,26 @@ mod tests {
 
     #[test]
     fn the_bus_and_the_host_end_together() {
-        let p = Pace { start: 0.05, bus: 0.25, host: 0.12, row: 0.03 };
+        let p = Pace { start: 0.05, bus: 0.25, host: 0.12, row: 0.03, given: false };
         // one is the host's, whose memory is faster than the bus
-        assert_eq!(p.share(&[1], 8), 1);
-        assert_eq!(p.share(&[1, 1], 8), 2);
+        assert_eq!(p.share(&[1], 8, 0.0), 1);
+        assert_eq!(p.share(&[1, 1], 8, 0.0), 2);
         // of nine a third takes the bus
-        assert_eq!(p.share(&[1; 9], 8), 6);
+        assert_eq!(p.share(&[1; 9], 8, 0.0), 6);
         // the bus takes those with many rows
-        let n = p.share(&[1, 1, 1, 60, 60], 8);
+        let n = p.share(&[1, 1, 1, 60, 60], 8, 0.0);
         assert_eq!(n, 3);
-        assert_eq!(p.share(&[1; 9], 1), 8);
-        assert_eq!(p.share(&[1; 9], 0), 9);
-        assert_eq!(p.share(&[], 8), 0);
+        assert_eq!(p.share(&[1; 9], 1, 0.0), 8);
+        assert_eq!(p.share(&[1; 9], 0, 0.0), 9);
+        assert_eq!(p.share(&[], 8, 0.0), 0);
+        // a busy bus takes fewer
+        assert_eq!(p.share(&[1; 9], 8, 0.3), 7);
+        assert_eq!(p.share(&[1; 9], 8, 2.0), 9);
     }
 
     #[test]
     fn the_hosts_pace_follows_what_it_takes() {
-        let mut p = Pace { start: 0.05, bus: 0.25, host: 0.12, row: 0.03 };
+        let mut p = Pace { start: 0.05, bus: 0.25, host: 0.12, row: 0.03, given: false };
         for _ in 0..400 {
             p.took([1usize, 1, 3].into_iter(), 2.0 * (3.0 * 0.12 + 2.0 * 0.03));
         }

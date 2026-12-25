@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 const PAGE: usize = 4096;
 const NONE: u32 = u32::MAX;
 /// Tokens after which a use counts half.
-const HALF_LIFE: f32 = 200.0;
+const HALF_LIFE: f32 = 60.0;
 /// What the driver pins in one call, about: whole places, as one copy of the bus reads from one such piece only.
 const PIECE: usize = 1 << 30;
 /// The coldest places looked at for one that nobody uses.
@@ -59,6 +59,8 @@ struct Book {
     heat: Vec<f32>,
     step: f32,
     on_card: Vec<bool>,
+    /// By expert: a prompt that is being read still comes by its layer.
+    due: Vec<bool>,
     /// The heat of the coldest one that has its place here alone.
     floor: f32,
     count: Count,
@@ -70,6 +72,7 @@ struct Count {
     asked: u64,
     carded: u64,
     read: u64,
+    back: u64,
     waited: std::time::Duration,
 }
 
@@ -107,6 +110,48 @@ pub(crate) struct Shelf {
 // SAFETY: a place's bytes are written by the threads that read its blocks before `here` names it, and only read while it is lent.
 unsafe impl Send for Shelf {}
 unsafe impl Sync for Shelf {}
+
+/// A place for an expert a card gives up, for whoever writes its bytes there. Whoever asks for the expert meanwhile waits for them;
+/// let go before [`Self::landed`], it is nobody's again.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct Room {
+    loan: Loan,
+    landed: bool,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl Room {
+    /// Where matrix `j` goes, and its bytes.
+    pub(crate) fn matrix(&self, j: usize) -> (*mut u8, usize) {
+        let (s, m) = (&self.loan.shelf, self.loan.shelf.experts[self.loan.expert as usize][j]);
+        // SAFETY: inside the expert's place.
+        (unsafe { s.base.add(self.loan.place as usize * s.size + m.at) }, m.len)
+    }
+
+    /// Whether the cards write there by themselves.
+    pub(crate) fn pinned(&self) -> bool {
+        self.loan.shelf.pinned(self.loan.place as usize)
+    }
+
+    /// All its bytes are there.
+    pub(crate) fn landed(mut self) {
+        self.loan.shelf.here[self.loan.expert as usize].store(self.loan.place, Ordering::SeqCst);
+        self.landed = true;
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let (s, p) = (&self.loan.shelf, self.loan.place as usize);
+        if !self.landed {
+            let mut b = s.book();
+            (b.owner[p], b.at[self.loan.expert as usize]) = (NONE, NONE);
+        }
+        s.left[p].store(0, Ordering::SeqCst);
+        let _g = s.came.lock().unwrap();
+        s.news.notify_all();
+    }
+}
 
 /// An expert somebody uses: its place stays its own meanwhile. It may still be on its way.
 pub(crate) struct Loan {
@@ -156,7 +201,7 @@ impl Shelf {
             here: mats.iter().map(|_| AtomicU32::new(NONE)).collect(),
             lent: zeros(n),
             left: zeros(n),
-            book: Mutex::new(Book { owner: vec![NONE; n], at: vec![NONE; mats.len()], heat, step: 1.0, on_card, floor: 0.0, count: Count::default() }),
+            book: Mutex::new(Book { owner: vec![NONE; n], at: vec![NONE; mats.len()], heat, step: 1.0, on_card, due: vec![false; mats.len()], floor: 0.0, count: Count::default() }),
             experts: laid.into_iter().map(|l| l.0).collect(),
             queue: Mutex::default(),
             work: Condvar::new(),
@@ -273,9 +318,29 @@ impl Shelf {
         Some(Loan { shelf: self.clone(), expert: e as u32, place: p })
     }
 
-    /// A place for somebody else: a free one, that of an expert a card has too, or that of the coldest.
+    /// Room for expert `e`, which a card gives up and which is not here: the place of one a card has too, or of the coldest. None:
+    /// it is on its way from the disk, every place is in use, or the first ones are still being read.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn take_back(self: &Arc<Self>, e: usize) -> Option<Room> {
+        if self.filling() {
+            return None;
+        }
+        let mut b = self.book();
+        if b.at[e] != NONE {
+            return None;
+        }
+        let p = self.clear(&mut b)?;
+        (b.owner[p], b.at[e]) = (e as u32, p as u32);
+        b.count.back += 1;
+        self.left[p].store(1, Ordering::SeqCst);
+        self.lent[p].fetch_add(1, Ordering::SeqCst);
+        Some(Room { loan: Loan { shelf: self.clone(), expert: e as u32, place: p as u32 }, landed: false })
+    }
+
+    /// A place for somebody else: a free one, that of an expert a card has too, or that of the coldest, of those a prompt still
+    /// comes by the last.
     fn clear(&self, b: &mut Book) -> Option<usize> {
-        let mut found: Vec<((bool, f32), usize)> = Vec::new();
+        let mut found: Vec<((bool, bool, f32), usize)> = Vec::new();
         for (p, &o) in b.owner.iter().enumerate() {
             if self.lent[p].load(Ordering::SeqCst) > 0 || self.left[p].load(Ordering::SeqCst) > 0 {
                 continue;
@@ -283,7 +348,7 @@ impl Shelf {
             if o == NONE {
                 return Some(p);
             }
-            let worth = (!b.on_card[o as usize], b.heat[o as usize]);
+            let worth = (!b.on_card[o as usize], b.due[o as usize], b.heat[o as usize]);
             // a few of the coldest, in case one is lent just now
             let at = found.partition_point(|f| f.0 <= worth);
             if at < SPARE {
@@ -355,6 +420,13 @@ impl Shelf {
         b.count.carded += u64::from(b.on_card[e]);
     }
 
+    /// A prompt that is being read will still come by `experts`, or not any more: most of a layer's are asked for by it, so the
+    /// layers behind it give their places up first.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn due(&self, experts: std::ops::Range<usize>, on: bool) {
+        self.book().due[experts].fill(on);
+    }
+
     /// Expert `e` has a place on a card from now on, or has lost it.
     pub(crate) fn on_card(&self, e: usize, on: bool) {
         self.book().on_card[e] = on;
@@ -385,13 +457,14 @@ impl Shelf {
             let c = std::mem::take(&mut b.count);
             let (n, share) = (c.tokens as f64, |x: u64| x as f64 / c.asked.max(1) as f64 * 100.0);
             tracing::info!(
-                "experts, over {} tokens: {:.1} % of {:.0} a token on the cards, {:.1} a token read from the disk ({:.2} GB), waited for {:.0} ms a token",
+                "experts, over {} tokens: {:.1} % of {:.0} a token on the cards, {:.1} a token read from the disk ({:.2} GB), waited for {:.0} ms a token; {:.1} a token back from the cards",
                 c.tokens,
                 share(c.carded),
                 c.asked as f64 / n,
                 c.read as f64 / n,
                 c.read as f64 / n * self.size as f64 / 1e9,
-                c.waited.as_secs_f64() * 1e3 / n
+                c.waited.as_secs_f64() * 1e3 / n,
+                c.back as f64 / n
             );
         }
     }
@@ -647,6 +720,54 @@ mod tests {
         assert!(s.fetch(6).is_none());
         drop(all);
         s.stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn what_a_card_gives_back_has_a_place() {
+        let (path, mats) = file("back", 6);
+        let size = mats.iter().map(|&m| lay_out(m).1).max().unwrap();
+        // 0 and 1 are on a card, 2, 3 and 4 here
+        let s = Shelf::new(&path, &mats, vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0], (0..6).map(|e| e < 2).collect(), 3 * size as u64).unwrap();
+        while s.filling() || (2..5).any(|e| s.lend(e).is_none()) {
+            std::thread::yield_now();
+        }
+        s.turn(1);
+        assert!(!s.spares(0) && s.spares(2));
+        // 2 goes to the card in the place of 0, for which the coldest goes
+        s.on_card(2, true);
+        s.on_card(0, false);
+        let room = s.take_back(0).unwrap();
+        assert!(s.lend(2).is_none() && s.lend(3).is_some() && s.lend(4).is_some(), "the one the card has goes first");
+        assert!(s.lend(0).is_none() && s.take_back(0).is_none());
+        // whoever asks for it meanwhile waits, and reads nothing from the disk
+        let asked = s.fetch(0).unwrap();
+        assert!(!asked.there().unwrap());
+        let whole = std::fs::read(&path).unwrap();
+        for j in 0..3 {
+            let ((to, n), (abs, len)) = (room.matrix(j), mats[0][j]);
+            assert_eq!(n, len);
+            // SAFETY: the room is this test's.
+            unsafe { std::slice::from_raw_parts_mut(to, n) }.copy_from_slice(&whole[abs..abs + len]);
+        }
+        room.landed();
+        assert_eq!(s.arrived(&[&asked]).unwrap(), [0]);
+        right(&asked);
+        // one that never lands is nobody's again, and whoever waits is told
+        s.on_card(1, false);
+        let room = s.take_back(1).unwrap();
+        let asked = s.fetch(1).unwrap();
+        drop(room);
+        assert!(s.arrived(&[&asked]).is_err());
+        drop(asked);
+        right(&get(&s, 1));
+        // while a prompt is read, the layers behind it go first, whoever is colder
+        let left: Vec<usize> = (0..6).filter(|&e| s.lend(e).is_some()).collect();
+        let coldest = *left.iter().max().unwrap();
+        s.due(coldest..coldest + 1, true);
+        let new = (0..6).find(|e| !left.contains(e)).unwrap();
+        right(&get(&s, new));
+        assert!(s.lend(coldest).is_some());
         let _ = std::fs::remove_file(path);
     }
 

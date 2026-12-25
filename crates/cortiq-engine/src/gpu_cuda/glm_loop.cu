@@ -1360,6 +1360,77 @@ extern "C" __global__ void hy_gl_ladder(const u16* __restrict__ a, const u16* __
     out[to * 2 + 1] = h2f(from[r * 2 + 1]);
 }
 
+// An expert that leaves the card, from its tiles back to the file's planes, bit for bit: the inverses of `hy_repack` and
+// `hy_gl_ladder`. `pair`: tile rows 8 .. 15 are the rows of B.
+__device__ __forceinline__ int un_row(int r, int pair, int* second)
+{
+    *second = pair && (r & 8);
+    return pair ? (r >> 4) * 8 + (r & 7) : r;
+}
+
+// Row r's code in tile group tg, as `rung` of hyb.cu: `ccb` bytes a group, 16 = a byte a row, 10 = fields of ten bits for r and r + 8.
+__device__ __forceinline__ u32 un_rung(const u8* Cc, size_t tg, int r, int ccb)
+{
+    if (ccb == 16) return Cc[tg * 16 + r];
+    const u8* p = Cc + tg * ccb;
+    const int bit = 10 * (r & 7), at = bit >> 3, sh = (bit & 7) + ((r & 8) ? 5 : 0);
+    return ((((u32)p[at] | ((u32)p[at + 1] << 8)) >> sh) & 31u);
+}
+
+// The nibbles [row][group][16 bytes]. A thread a (tile, group, lane), 256 a block.
+extern "C" __global__ void hy_gl_unpack(const uint2* __restrict__ T, u8* __restrict__ A, u8* __restrict__ B, int pair, int rows, int cols)
+{
+    PDL_PRO();
+    const int gpr = cols >> 5, ntile = (rows + 15) >> 4;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)ntile * gpr * 32) return;
+    const int lane = (int)(idx & 31), gid = lane >> 2, tig = lane & 3;
+    const size_t tg = idx >> 5;
+    const int tile = (int)(tg / gpr), g = (int)(tg - (size_t)tile * gpr);
+    const uint2 X = T[idx];
+    for (int h = 0; h < 2; h++) {
+        const int r = tile * 16 + gid + 8 * h;
+        if (r >= rows) continue;
+        int second;
+        const int sr = un_row(r, pair, &second);
+        u8* to = (second ? B : A) + ((size_t)sr * gpr + g) * 16 + tig;
+        for (int q = 0; q < 4; q++) {
+            // word q of the row's four: half q >> 1, field 2 (q & 1) + h
+            const u32 x = (q >> 1) ? X.y : X.x;
+            const int m = 2 * (q & 1) + h;
+            to[4 * q] = (u8)(((x >> (4 * m)) & 0xFu) | (((x >> (4 * m + 16)) & 0xFu) << 4));
+        }
+    }
+}
+
+// The rows' ladders, two f16 each, and their codes of five bits, `stride` bytes a row: eight groups are five bytes. Grid (rows), 256 threads.
+extern "C" __global__ void hy_gl_unrung(const u8* __restrict__ Cc, const float* __restrict__ lad, u16* __restrict__ lA, u16* __restrict__ lB,
+                                        u8* __restrict__ cA, u8* __restrict__ cB, int stride, int pair, int rows, int cols, int ccb)
+{
+    PDL_PRO();
+    const int gpr = cols >> 5, r = blockIdx.x, tid = threadIdx.x;
+    if (r >= rows) return;
+    int second;
+    const int sr = un_row(r, pair, &second);
+    if (tid == 0) {
+        u16* l = (second ? lB : lA) + (size_t)sr * 2;
+        l[0] = f2h(lad[r * 2]);
+        l[1] = f2h(lad[r * 2 + 1]);
+    }
+    u8* to = (second ? cB : cA) + (size_t)sr * stride;
+    const size_t tg0 = (size_t)(r >> 4) * gpr;
+    for (int b = tid; b < stride; b += 256) {
+        // byte b: bits 8 b .. + 7, from two codes or three
+        u32 v = 0;
+        for (int g = 8 * b / 5; g <= (8 * b + 7) / 5 && g < gpr; g++) {
+            const int d = 8 * b - 5 * g;
+            const u32 e = un_rung(Cc, tg0 + g, r & 15, ccb);
+            v |= d >= 0 ? e >> d : e << -d;
+        }
+        to[b] = (u8)v;
+    }
+}
+
 // y[to[b]] += sum over q in [off[b], off[b + 1]) of w[q] scale rows[from[q]]: what a batch of experts adds to a prompt's
 // rows, one block a row it touches. Grid (rows touched), 256 threads.
 extern "C" __global__ void hy_gl_sum(float* __restrict__ y, const float* __restrict__ rows, const int* __restrict__ to, const int* __restrict__ off,
@@ -1416,3 +1487,159 @@ extern "C" __global__ void hy_gl_pick(const float* __restrict__ logits, int voca
     s = block_sum(s, sh);
     if (tid == 0) out[r] = make_int2(at, __float_as_int(1.0f / s));
 }
+
+#if __CUDA_ARCH__ >= 800
+// ---------------------------------------------------------- experts in passing
+//
+// An expert that comes over the bus for a row or two is computed from the bytes of the file: laying out its tiles took the card
+// longer than the product. The arithmetic is `mmp_body`'s of hyb.cu with a tile a block and 16 warps, bit for bit.
+__device__ __forceinline__ u32 bf16x2_less(u32 h, u32 off)
+{
+    u32 d;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(h), "r"(0x3F803F80u), "r"(off));
+    return d;
+}
+
+__device__ __forceinline__ void mma_bf(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1)
+{
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Jobs of matrices as the file has them ([codes][row params][5-bit rungs, `pad0` bytes a row]): `w` the matrix, or a pair's gate,
+// `aux0` its up. BITS 2 or 4. NT x 4 input rows; a tile of 16 rows a block (of a pair 8 of gate, then the same 8 of up).
+template <int NT, int BITS>
+__device__ __forceinline__ void raw_body(const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0, const u16* __restrict__ x1,
+                                         int xstride, int nrows_in, int cols)
+{
+    constexpr int KS = 16, UG = 2;
+    __shared__ float part[KS][NT][32][2];
+    const int bid = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3;
+    int jx = 0, jhi = njobs - 1;
+    while (jx < jhi) {
+        const int mid = (jx + jhi + 1) >> 1;
+        if (bid >= jobs[mid].blk0) jx = mid;
+        else jhi = mid - 1;
+    }
+    const HyJob jb = jobs[jx];
+    if (jb.rows <= 0) return;
+    const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in, rows = jb.rows, tile = bid - jb.blk0, gpr = cols >> 5;
+    const bool pair = jb.kind & 0x100;
+    const int own = pair ? rows >> 1 : rows;
+    // the lane's two rows, gid and gid + 8 of the tile
+    const u32 *W[2], *C[2];
+    float2 lad[2];
+    bool in[2];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        const int r = tile * 16 + gid + 8 * h, sr = pair ? tile * 8 + gid : r;
+        const char* m = (const char*)(pair && h ? jb.aux0 : jb.w);
+        const size_t per = (size_t)gpr * 4 * BITS;
+        in[h] = r < rows;
+        W[h] = (const u32*)(m + sr * per);
+        C[h] = (const u32*)(m + own * (per + 4) + (size_t)sr * jb.pad0);
+        const u16* p = (const u16*)(m + own * per) + 2 * sr;
+        lad[h] = in[h] ? make_float2(h2f(p[0]), h2f(p[1])) : make_float2(0.0f, 0.0f);
+    }
+    const int per = (gpr + KS - 1) / KS, g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
+    float acc[NT][2];
+#pragma unroll
+    for (int t = 0; t < NT; t++) acc[t][0] = acc[t][1] = 0.0f;
+    for (int gb = g0; gb < g1; gb += UG) {
+        // [group][row][quarter of the group's columns]: the lane's two weights there
+        u32 a[UG][2][4];
+        float sc[UG][2];
+#pragma unroll
+        for (int u = 0; u < UG; u++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int g = gb + u;
+                sc[u][h] = 0.0f;
+#pragma unroll
+                for (int q = 0; q < 4; q++) a[u][h][q] = BITS == 4 ? 0x00080008u : 0u;
+                if (g >= g1 || !in[h]) continue;
+                const int bit = g * 5, sh = bit & 31;
+                u32 v = C[h][bit >> 5] >> sh;
+                if (sh > 27) v |= C[h][(bit >> 5) + 1] << (32 - sh);
+                const int code = v & 31u;
+                if (BITS == 4) {
+                    const uint4 n = ((const uint4*)W[h])[g];
+                    const u32 w[4] = {n.x, n.y, n.z, n.w};
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const u32 b = w[q] >> (8 * tig);
+                        a[u][h][q] = (b & 0xFu) | ((b & 0xF0u) << 12);
+                    }
+                    sc[u][h] = exp2f(fmaf((float)code, lad[h].y, lad[h].x));
+                } else {
+                    const uint2 n = ((const uint2*)W[h])[g];
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const u32 b = (q & 2 ? n.y : n.x) >> (16 * (q & 1) + 4 * tig);
+                        a[u][h][q] = (b & 3u) | ((b & 12u) << 14);
+                    }
+                    sc[u][h] = code ? 0.5f * exp2f(fmaf((float)(code - 1), lad[h].y, lad[h].x)) : 0.0f;
+                }
+            }
+#pragma unroll
+        for (int u = 0; u < UG; u++) {
+            const int g = gb + u;
+            if (g >= g1) break;
+#pragma unroll
+            for (int h = 0; h < 2; h++)
+#pragma unroll
+                for (int q = 0; q < 4; q++)
+                    a[u][h][q] = BITS == 4 ? bf16x2_less(a[u][h][q] | 0x43004300u, 0xC308C308u) : bf16x2_less((a[u][h][q] << 1) | 0x43004300u, 0xC303C303u);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t * 4 >= nrows) break;
+                const int j = t * 4 + (gid >> 1);
+                u32 b[4] = {0u, 0u, 0u, 0u};
+                if (j < nrows) {
+                    const u16* x = (gid & 1 ? x1 : x0) + (size_t)jb.xoff + (size_t)j * xstride + g * 32 + 2 * tig;
+#pragma unroll
+                    for (int q = 0; q < 4; q++) b[q] = *(const u32*)(x + 8 * q);
+                }
+                float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                mma_bf(c, a[u][0][0], a[u][1][0], a[u][0][1], a[u][1][1], b[0], b[1]);
+                mma_bf(c, a[u][0][2], a[u][1][2], a[u][0][3], a[u][1][3], b[2], b[3]);
+                acc[t][0] = fmaf(sc[u][0], __fadd_rn(c[0], c[1]), acc[t][0]);
+                acc[t][1] = fmaf(sc[u][1], __fadd_rn(c[2], c[3]), acc[t][1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        part[warp][t][lane][0] = acc[t][0];
+        part[warp][t][lane][1] = acc[t][1];
+    }
+    __syncthreads();
+    const int t = warp % NT, j = t * 4 + tig;
+    if (warp >= NT || j >= nrows) return;
+    float v[2];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        v[h] = part[0][t][lane][h];
+#pragma unroll
+        for (int k = 1; k < KS; k++) v[h] = __fadd_rn(v[h], part[k][t][lane][h]);
+    }
+    const size_t row = (size_t)j * jb.ystride;
+    if (pair) {
+        if (in[0]) put2((u16*)jb.y, (u16*)jb.res, row + tile * 8 + gid, __fmul_rn(__fdiv_rn(v[0], __fadd_rn(1.0f, expf(-v[0]))), v[1]));
+        return;
+    }
+    float* y = (float*)jb.y + row + tile * 16 + gid;
+    if (in[0]) y[0] = v[0];
+    if (in[1]) y[8] = v[1];
+}
+
+#define RAW(NT, BITS)                                                                                                                 \
+    extern "C" __global__ void hy_gl_raw_##NT##_##BITS(const HyJob* __restrict__ jobs, int nj, const u16* __restrict__ x0,              \
+                                                       const u16* __restrict__ x1, int xstride, int n, int cols)                        \
+    {                                                                                                                                   \
+        PDL_PRO();                                                                                                                      \
+        raw_body<NT, BITS>(jobs, nj, x0, x1, xstride, n, cols);                                                                         \
+    }
+RAW(1, 2) RAW(1, 4) RAW(2, 2) RAW(2, 4)
+#endif

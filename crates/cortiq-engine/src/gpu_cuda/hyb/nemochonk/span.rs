@@ -106,9 +106,11 @@ fn largest(layers: &[Layer]) -> (usize, usize) {
 /// The experts in the host's memory pinned for every card, so that the bus takes them from where they are.
 pub(super) fn pin(model: &std::sync::Arc<cortiq_core::CmfModel>) {
     let Some(c) = super::super::super::ctx() else { return };
-    // 1: for every card's context; 2: for their threads as well; 8: the cards only read them
+    // 1: for every card's context; 2: for their threads as well; 8: the cards only read them, but for the shelf, where a card
+    // lays back the experts that leave it
+    let flags = 1 | 2 | if crate::expert_shelf::of(model.uid()).is_some() { 0 } else { 8 };
     let pin = move |at: *mut u8, len: usize| {
-        c.current().is_ok() && unsafe { cs::cuMemHostRegister_v2(at.cast(), len, 1 | 2 | 8) } == cs::cudaError_enum::CUDA_SUCCESS
+        c.current().is_ok() && unsafe { cs::cuMemHostRegister_v2(at.cast(), len, flags) } == cs::cudaError_enum::CUDA_SUCCESS
     };
     crate::nemochonk_host::pin_experts(model.uid(), pin, |at| {
         if let Some(c) = super::super::super::ctx() {
