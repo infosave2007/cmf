@@ -70,6 +70,7 @@ print(r.output_text)
   common passes, up to 16 rows each. Without this setting the server takes as many of the four as the card has room for beside
   the weights and says so at the start: at the default context a conversation keeps 2.7 GB on CUDA, about 7 GB on Vulkan.
 - When the card fails in the middle of an answer, the request ends with an error.
+- On CUDA `q2tp` needs a card of 12 GB, `q4tp` one of 16: on less a layer's experts have no room and the processor takes over.
 - Vulkan needs a card of 16 GB or more: the attention, the caches of one conversation and a layer's experts on their way take 14 GB.
 
 ## Options
@@ -79,7 +80,7 @@ print(r.output_text)
 | `CMF_GPU_VRAM_MB=N` | how much of the card the process may take (Vulkan: how much its weights may) |
 | `CMF_HY4_SPEC=0` | no drafts |
 | `CMF_HY4_DRAFTS=N` | the most guessed tokens a check takes along |
-| `CMF_HY4_DFLY=0\|1` | the file's drafter off or on; by itself it is on from 20 GB of the card on, CUDA only |
+| `CMF_HY4_DFLY=0\|1` | the file's drafter off or on; by itself it is on where a fifth of the experts has room on the card (`q2tp` from 24 GB, `q4tp` from 32), CUDA only |
 | `CMF_HY4_SHARED=0` | CUDA: conversations take turns instead of common passes |
 | `CMF_HY4_WGPU_STAGE=0` | Vulkan, DX12: a prompt reads the experts of system memory in place instead of a layer's copied to the card whole |
 | `CMF_HY4_ENGRAM_WARM=0` | the Engram tables are not read into memory ahead |

@@ -550,16 +550,18 @@ enum DflyCard {
 }
 
 impl Dfly {
-    /// None: a file without one, or `CMF_HY4_DFLY=0`. Under 20 GB of card
-    /// memory only with `CMF_HY4_DFLY=1`: every row of a check brings experts
-    /// of its own over the bus there, and the drafts cost more than they save
-    /// (28.7 tok/s without them, 26.4 with, at 16 GB).
+    /// None: a file without one, or `CMF_HY4_DFLY=0`. Where less than about a
+    /// fifth of the experts has room on the card only with `CMF_HY4_DFLY=1`:
+    /// every row of a check brings experts of its own over the bus there, and
+    /// the drafts cost more than they save (tok/s without and with them: q2tp
+    /// at 16 GB 28.7 and 26.4, q4tp at 24 GB 25.9 and 24.8).
     fn load(model: &Arc<CmfModel>, prov: &serde_json::Value, target_layers: usize) -> Result<Option<Self>, CmfError> {
         let asked = std::env::var("CMF_HY4_DFLY");
         if model.tensor("model.dfly.final_norm.weight").is_none() || !crate::gpu::cuda_active() || asked.as_deref() == Ok("0") {
             return Ok(None);
         }
-        if crate::gpu::vram_budget() < 20 << 30 && asked.as_deref() != Ok("1") {
+        let experts: u64 = model.tensors.iter().filter(|e| e.name.contains(".mlp.experts.")).map(|e| e.nbytes as u64).sum();
+        if crate::gpu::vram_budget().saturating_sub(10 << 30) < experts / 5 && asked.as_deref() != Ok("1") {
             return Ok(None);
         }
         let c = prov.get("dfly").ok_or_else(|| err("no dfly record"))?;
@@ -2096,10 +2098,18 @@ fn past_dense(state: &State, cfg: &Cfg, before: usize) {
     let _ = (state, cfg, before);
 }
 
+/// From here on a card takes a prompt in long calls.
+const BIG_CARD: u64 = 32 << 30;
+
 /// Rows of the next call of a prompt with `left` rows to go on CUDA (`room::Room::rows`), `most` at most; None: the request has
 /// been stopped while it waited for room.
 #[cfg(feature = "cuda")]
 fn cuda_chunk(g: &Globals, cfg: &Cfg, state: &State, most: usize, left: usize) -> Option<usize> {
+    // a smaller card's plan has kept the room of such a call (the reserve of `HybPlan`), and its slots take the rest: what is
+    // free says nothing there, and calls of half the rows brought the experts over the bus twice as often
+    if crate::gpu::vram_budget() < BIG_CARD {
+        return Some(most);
+    }
     let (id, new) = (state.kv_id(), state.graph != Some(true));
     let Some(caches) = Caches::of(&g.model).filter(|_| crate::gpu_cuda::talks_room(id).is_some()) else { return Some(most) };
     // (an answer behind it, what one of 4,096 tokens needs)
@@ -2470,7 +2480,7 @@ fn prompt_rows(
     // CUDA hybrid runs a long prompt a layer at a time), and the Engram rows
     // of a call fault in together — 2048 rows on a card of 32 GB and more
     // (wgpu: its own chunk, `gpu_wgpu::hy4_wgpu_rows`)
-    let big = crate::gpu::vram_budget() >= 32 << 30;
+    let big = crate::gpu::vram_budget() >= BIG_CARD;
     #[cfg(feature = "gpu")]
     let small = if crate::gpu::wgpu_active() { Some(crate::gpu_wgpu::hy4_wgpu_rows()) } else { None };
     #[cfg(not(feature = "gpu"))]
@@ -2612,9 +2622,9 @@ fn read_ahead(model: &std::sync::Weak<CmfModel>, names: &[String]) -> Option<usi
 /// A row of the Engram tables the page cache lacks is a read of its own and
 /// its scale another, 128 a token: a disk of ten thousand reads a second
 /// gives a prompt of 4,000 tokens in a minute. So the scales (1.3 GB) are
-/// read when the model loads, and the tables after the first prompt (the
-/// experts have their places by then) where the memory nothing else needs
-/// holds them (`CMF_HY4_ENGRAM_WARM=0`: neither).
+/// read when the model loads, and again after the first prompt (the experts
+/// have their places by then), with the tables where the memory nothing else
+/// needs holds them (`CMF_HY4_ENGRAM_WARM=0`: neither).
 fn warm_engram(model: &Arc<CmfModel>, layers: &[Layer], tables: bool) {
     if !cfg!(target_os = "linux") || !graph_on() || std::env::var("CMF_HY4_ENGRAM_WARM").as_deref() == Ok("0") {
         return;
@@ -2622,6 +2632,14 @@ fn warm_engram(model: &Arc<CmfModel>, layers: &[Layer], tables: bool) {
     let names: Vec<String> = layers.iter().filter_map(|l| l.engram.as_ref()).map(|e| if tables { e.table.clone() } else { e.table_scale.clone() }).collect();
     // the drafter goes on the card at the first answer: before the tables, or it waits behind them
     let drafter: Vec<String> = model.tensors.iter().filter(|e| tables && e.name.starts_with("model.dfly.")).map(|e| e.name.clone()).collect();
+    // the scales read at the load, and the words' rows, are gone from the cache once the experts went through it: 124 MB of a
+    // page each beside a first prompt of 1,084 tokens, 14 to 22 s where it takes 2 to 6
+    let small: Vec<String> = layers
+        .iter()
+        .filter_map(|l| l.engram.as_ref())
+        .map(|e| e.table_scale.clone())
+        .chain(["model.embed_tokens.weight".to_string()].into_iter().filter(|n| model.tensor(n).is_some()))
+        .collect();
     let model = Arc::downgrade(model);
     let _ = std::thread::Builder::new().name("hy4-engram-warm".into()).spawn(move || {
         if !tables {
@@ -2629,12 +2647,13 @@ fn warm_engram(model: &Arc<CmfModel>, layers: &[Layer], tables: bool) {
             return;
         }
         let _ = read_ahead(&model, &drafter);
+        let _ = read_ahead(&model, &small);
         let t0 = std::time::Instant::now();
         let size: usize = names.iter().filter_map(|n| Some(model.upgrade()?.tensor_bytes(n).ok()?.len())).sum();
         let room = crate::fcd::available_ram_bytes().unwrap_or(0) as usize;
         if room < size + size / 8 + (8 << 30) {
             tracing::info!("hy_v4_flash: the Engram tables ({:.0} GB) stay on the disk, {:.0} GB of memory free", size as f64 / 1e9, room as f64 / 1e9);
-        } else if read_ahead(&model, &names).is_some() {
+        } else if read_ahead(&model, &names).is_some() && read_ahead(&model, &small).is_some() {
             tracing::info!("hy_v4_flash: the Engram tables ({:.0} GB) are in memory after {:.0} s", size as f64 / 1e9, t0.elapsed().as_secs_f64());
         }
     });
