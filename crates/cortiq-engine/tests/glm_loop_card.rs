@@ -4,6 +4,9 @@
 //!
 //!     CMF_GPU=cuda cargo test --release -p cortiq-engine --features cuda --test glm_loop_card -- --nocapture
 //!     CMF_GPU=wgpu cargo test --release -p cortiq-engine --features gpu --test glm_loop_card -- --nocapture
+//!
+//! Over four cards with `CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all` (`CMF_CUDA_SPLIT=3,6,9`: where the layers are cut), and with
+//! experts that come from the disk with `CMF_GLM_SHELF=1 CMF_NC_HOST_GB=0.002`.
 
 #![cfg(any(feature = "cuda", feature = "gpu"))]
 
@@ -147,6 +150,16 @@ struct Side {
     g: Globals,
     layers: Vec<Layer>,
     cfg: Cfg,
+    _file: File,
+}
+
+/// Goes with the model: a shelf of experts reads the file as long as it is used.
+struct File(std::path::PathBuf);
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// The small model three times; its experts' first matrices in `up`.
@@ -167,7 +180,9 @@ fn build(up: TensorDtype, spread: f32) -> [Side; 3] {
             "shared_expert_intermediate_size": 128, "router_sigmoid": true, "routed_scaling_factor": 2.5 },
     }))
     .unwrap();
-    let at = |k: &str| std::env::temp_dir().join(format!("glm_loop_card_{}_{up:?}_{k}.cmf", std::process::id()));
+    static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = |k: &str| std::env::temp_dir().join(format!("glm_loop_card_{}_{up:?}_{n}_{k}.cmf", std::process::id()));
     let paths = [at("tiled"), at("plain"), at("rough")];
     let mut w = Two { tiled: CmfStreamWriter::new(&paths[0], 1 << 18).unwrap(), plain: CmfStreamWriter::new(&paths[1], 1 << 18).unwrap(), rough: CmfStreamWriter::new(&paths[2], 1 << 18).unwrap(), rng: Rng(0x5EED_CAFE_BEEF_1234), dust: Rng(0xD057_D057_1234_5678), spread };
     w.mat("model.embed_tokens.weight", VOCAB, DIM, TensorDtype::Q8_2f);
@@ -196,9 +211,8 @@ fn build(up: TensorDtype, spread: f32) -> [Side; 3] {
     w.rough.finish(&header, None, None).unwrap();
     paths.map(|p| {
         let model = Arc::new(CmfModel::open(&p).unwrap());
-        let _ = std::fs::remove_file(&p);
         let (g, layers, cfg, _) = glm_loop::load(&model, &arch).unwrap();
-        Side { g, layers, cfg }
+        Side { g, layers, cfg, _file: File(p) }
     })
 }
 

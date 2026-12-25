@@ -45,6 +45,7 @@ pub mod host_gemm;
 pub mod hy4;
 pub mod maxwell;
 pub mod nemochonk;
+pub(crate) mod expert_shelf;
 pub(crate) mod nemochonk_host;
 pub(crate) mod nemochonk_talks;
 pub mod muse_vision;

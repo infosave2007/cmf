@@ -11,14 +11,20 @@
 //!
 //! The file's draft layer keeps its keys and values beside the stack's: a pass leaves its hidden rows, the draft layer reads
 //! them with the next tokens, and `draft` goes on from the last one.
+//!
+//! Over several cards (`CMF_CUDA_DEVICES`) each has a run of the layers, their caches and their experts; the stream goes from
+//! one to the next, and back for the region's second cycle. The draft layer and the head are on the last one.
 
+use super::super::{CardGuard, Ctx};
 use super::*;
 use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Moe, No};
 use crate::glm_loop_talks::{Card, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, holds as held, pass};
 use crate::nemochonk_host::ExpertBytes;
 use crate::qtensor::QTensor;
 
+mod ahead;
 mod places;
+use ahead::{NEAR, Odds};
 use places::{Packers, Places, Ring, STAGES, Shape};
 
 const SRC: &str = include_str!("../glm_loop.cu");
@@ -55,10 +61,17 @@ const GROUP: usize = 8;
 const TRIALS: usize = 4;
 /// Rows of a prompt that the host takes a part in, for one layer.
 const HOSTED: usize = 1024;
+/// Experts on their way from the disk at once for a prompt's layer.
+const READ_AHEAD: usize = 24;
 /// Rows of a prompt from which the experts of its next layer come before its router has named them: most are asked for.
 const AHEAD: usize = 512;
 /// `Told` in `glm_loop.cu`: a sequence number, then (expert, weight) pairs.
 const TOLD: usize = 64 + 64 * 8;
+/// `Ahead` there, by visit.
+const GUESSED: usize = 64 + STEP * NEAR * 8;
+/// How sure a guess about the next visit must be for its expert to be read ahead from the disk, in percent (`CMF_GLM_SURE`; above
+/// 100: none is).
+const SURE: usize = 60;
 
 fn env(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
@@ -89,6 +102,7 @@ struct Fx {
     attn_few: cs::CUfunction,
     merge: cs::CUfunction,
     route: cs::CUfunction,
+    ahead: cs::CUfunction,
     gather: cs::CUfunction,
     topk: cs::CUfunction,
     rows: cs::CUfunction,
@@ -315,26 +329,66 @@ struct Passing {
     few: Kit,
 }
 
+/// The guesses about the next visit's experts, where these come from the disk.
+struct Hint {
+    /// By visit: the next one's layer, and its norm's weights over the visit's own. None: the next one is on another card, or has
+    /// no experts.
+    to: Vec<Option<(usize, Buf)>>,
+    logits: Buf,
+    counter: Buf,
+    told: HostArena,
+    odds: Odds,
+    sure: f32,
+    /// Those on their way because of the last guess.
+    early: Vec<crate::expert_shelf::Loan>,
+}
+
+impl Hint {
+    fn new(d: &Dev, layers: &[Layer], cfg: &Cfg) -> Res<Option<Self>> {
+        let sure = env("CMF_GLM_SURE").unwrap_or(SURE);
+        // the cut lies between the last pick and the one after it
+        if sure > 100 || cfg.top_k >= NEAR.min(d.places.each) {
+            return Ok(None);
+        }
+        let moe = |vi: usize| cfg.visits.get(vi).map(|v| v.0).filter(|&l| d.layers[l].is_some() && matches!(layers[l].ffn, Ffn::Moe(_)));
+        let to = (0..cfg.visits.len()).map(|vi| {
+            let (Some(l), Some(next)) = (moe(vi), moe(vi + 1)) else { return Ok(None) };
+            let by: Vec<f32> = layers[next].post_norm.iter().zip(&layers[l].post_norm).map(|(&b, &a)| if a.abs() > 1e-12 { b / a } else { 0.0 }).collect();
+            Ok(Some((next, f32b(&by)?)))
+        });
+        let to = to.collect::<Res<Vec<_>>>()?;
+        let told = HostArena::new(to.len() * GUESSED)?;
+        told.host_mut(0, to.len() * GUESSED).ok_or("no room for the guesses")?.fill(0);
+        let counter = Buf::new(64)?;
+        unsafe { cu::memset_d8_async(counter.ptr, 0, 64, d.c.stream).map_err(derr)? };
+        let odds = Odds::new(to.len());
+        Ok(Some(Self { to, logits: Buf::new(STEP * d.places.each * 4)?, counter, told, odds, sure: sure as f32 / 100.0, early: Vec::new() }))
+    }
+}
+
+/// One card's part of the stack.
 struct Dev {
+    c: &'static Ctx,
+    /// When the stream has left for another card.
+    gone: cs::CUevent,
     // before the memory its thread writes to
     places: Places,
     fx: Fx,
     hfx: Arc<HFuncs>,
-    layers: Vec<LayerD>,
+    /// By number; none: the layer is on another card.
+    layers: Vec<Option<LayerD>>,
+    /// The layers with an index, wherever they are.
+    indexed: Vec<bool>,
     mtp: Option<MtpD>,
     norm: Buf,
     gates: Vec<(Buf, f32)>,
-    head_set: MmaSet,
+    head_set: Option<MmaSet>,
     vocab: usize,
     ctx: usize,
     rows: usize,
-    /// The keys and values of a visit by position, those of all conversations; the draft layer's last.
+    /// The keys and values of a visit by position, those of all conversations; the draft layer's last. Empty for the visits of
+    /// another card.
     banks: Vec<Buf>,
-    /// Whose positions are where, and what else belongs to each of them.
-    seats: Seats,
-    talks: Vec<Talk>,
-    /// Whose prompts are being read.
-    reading: Vec<u64>,
     few: Desk,
     p: [Buf; 2],
     q: [Buf; 2],
@@ -356,6 +410,8 @@ struct Dev {
     big: Option<Big>,
     /// None when every expert has a place.
     passing: std::cell::RefCell<Option<Passing>>,
+    /// None when no expert comes from the disk.
+    hint: std::cell::RefCell<Option<Hint>>,
     // memory both sides see
     hx: HostArena,
     extra: HostArena,
@@ -364,10 +420,42 @@ struct Dev {
     seq: u32,
 }
 
-// SAFETY: driver handles and memory of one context, used under the lock of `DEVICES`.
+// SAFETY: driver handles and memory of one context, used under the lock of `CARD`.
 unsafe impl Send for Dev {}
 
-static CARD: Card<Dev> = Card::new();
+impl Drop for Dev {
+    fn drop(&mut self) {
+        // what is let go after this belongs to this card
+        let _ = self.c.current();
+        // SAFETY: the card's own event; whoever waits for it has it already.
+        let _ = unsafe { cu::event::destroy(self.gone) };
+    }
+}
+
+/// The stack over its cards, in the order of the layers.
+struct Cards {
+    devs: Vec<Dev>,
+    /// By visit: whose it is.
+    of: Vec<usize>,
+    /// Whose positions are where, on every card alike, and what else belongs to each of them, on the last one.
+    seats: Seats,
+    talks: Vec<Talk>,
+    /// Whose prompts are being read.
+    reading: Vec<u64>,
+}
+
+/// The card this thread's calls go to while the visits stay there.
+struct On(Option<CardGuard>);
+
+impl On {
+    fn go(&mut self, c: &'static Ctx) {
+        // the one before puts back what was before it: first of all
+        self.0 = None;
+        self.0 = Some(CardGuard::enter(c));
+    }
+}
+
+static CARD: Card<Cards> = Card::new();
 
 /// The positions the caches hold: `CMF_GLM_CTX`, else `CMF_MAX_SEQ`, 32768 by default.
 fn context() -> usize {
@@ -481,6 +569,7 @@ fn funcs(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         attn_few: f("attn_few")?,
         merge: f("merge")?,
         route: f("route")?,
+        ahead: f("ahead")?,
         gather: f("gather")?,
         topk: f("topk")?,
         rows: f("rows")?,
@@ -567,10 +656,16 @@ fn event() -> Res<cs::CUevent> {
     cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)
 }
 
-/// The routed layers in the order of their numbers: the stack's, then the draft layer.
-fn moes<'a>(g: &'a Globals, layers: &'a [Layer]) -> Vec<&'a Moe> {
-    let all = layers.iter().chain(g.mtp.iter().map(|m| &m.layer));
-    all.filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m) } else { None }).collect()
+/// The routed layers of a run, then the draft layer, each with its number among all of them.
+fn moes<'a>(layers: &'a [Layer], run: &std::ops::Range<usize>, draft: Option<&'a Layer>) -> Vec<(usize, &'a Moe)> {
+    let all = layers.iter().enumerate().map(|(i, l)| (run.contains(&i), l)).chain(draft.map(|l| (true, l)));
+    let routed = all.filter_map(|(own, l)| if let Ffn::Moe(m) = &l.ffn { Some((own, m)) } else { None });
+    routed.enumerate().filter(|(_, m)| m.0).map(|(i, m)| (i, m.1)).collect()
+}
+
+/// The most experts a layer has.
+fn most_experts(g: &Globals, layers: &[Layer]) -> usize {
+    moes(layers, &(0..layers.len()), g.mtp.as_ref().map(|m| &m.layer)).iter().map(|m| m.1.experts.len()).max().unwrap_or(1)
 }
 
 /// How often each expert was chosen (`CMF_GLM_PROFILE`, else `<model>.profile`), as the first warmth of the places.
@@ -583,9 +678,9 @@ fn profile(model: &CmfModel, n: usize, each: usize) -> Vec<f32> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
+fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg, own: std::ops::Range<usize>, heat: &[f32]) -> Res<Dev> {
     let t0 = std::time::Instant::now();
-    admits(g, layers, cfg)?;
+    let last = own.end == layers.len();
     // every byte less an expert is places more
     crate::gpu::note_packed_codes();
     let slabs = super::super::SlabScope::enter();
@@ -602,19 +697,20 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     let h2 = |n: usize| Buf::new(n * 2 + 64);
     let (dim, nh, v, d, ql, k) = (cfg.dim, cfg.nh, cfg.v, cfg.lora + cfg.rope, cfg.q_lora, cfg.top_k);
     let (ctx, rows) = (context(), span_rows());
-    let (talks, pool) = (crate::glm_loop_talks::talks(), crate::glm_loop_talks::pool(ctx));
+    let pool = crate::glm_loop_talks::pool(ctx);
+    let spec = last && g.mtp.is_some() && spec_on();
     // rows whose queries are there at once
     let att = rows.min(ATT).max(STEP);
     let nk = STEP * (k + 1);
     let mid = (STEP * cfg.inter).max(nk * cfg.moe_inter);
     let qq = [h2(mid)?, h2(mid)?];
     let ixs = 1 + (cfg.prelude..cfg.prelude + cfg.region).filter(|&l| layers[l].attn.ix.is_some()).count();
-    let few = Desk::new(cfg, STEP, ctx, ixs, g.mtp.is_some() && spec_on())?;
+    let few = Desk::new(cfg, STEP, ctx, ixs, spec)?;
     let outs = Outs { yqa: few.yqa.ptr, ykv: few.ykv.ptr, yk: few.yk.ptr, yq: few.yq.ptr, yiq: few.yiq.ptr, ya: few.ya.ptr, qq: [qq[0].ptr, qq[1].ptr] };
 
     let mut nmoe = 0usize;
-    let mut dl = layers.iter().map(|l| layer_dev(c, st, l, cfg, pool, &outs, &mut nmoe)).collect::<Res<Vec<_>>>()?;
-    let mut mtp = match g.mtp.as_ref().filter(|_| spec_on()) {
+    let mut dl = layers.iter().enumerate().map(|(i, l)| own.contains(&i).then(|| layer_dev(c, st, l, cfg, pool, &outs, &mut nmoe)).transpose()).collect::<Res<Vec<_>>>()?;
+    let mut mtp = match g.mtp.as_ref().filter(|_| spec) {
         Some(m) => {
             let eh = tiles(c, st, &m.eh)?;
             let h = few.mh.as_ref().ok_or("no draft layer")?.ptr;
@@ -633,18 +729,21 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         }
         None => None,
     };
-    let head = tiles(c, st, &g.lm_head)?;
-    let vocab = head.rows;
-    let logits = f4(STEP * vocab)?;
-    let head_set = mmaset(&[(&head, logits.ptr, 0, vocab, vocab)])?;
-    let banks = (0..cfg.visits.len() + usize::from(mtp.is_some())).map(|_| h2(pool * d)).collect::<Res<Vec<_>>>()?;
+    let vocab = g.lm_head.rows();
+    let logits = f4(if last { STEP * vocab } else { 1 })?;
+    let head_set = match last.then(|| tiles(c, st, &g.lm_head)).transpose()? {
+        Some(head) => Some(mmaset(&[(&head, logits.ptr, 0, vocab, vocab)])?),
+        None => None,
+    };
+    let mine = cfg.visits.iter().map(|v| own.contains(&v.0)).chain(mtp.iter().map(|_| true));
+    let banks = mine.map(|here| if here { h2(pool * d) } else { Ok(Buf { ptr: 0, bytes: 0, owned: false, slab: None }) }).collect::<Res<Vec<_>>>()?;
 
     // the experts: their numbers in the file, how they lie on the card
-    let list = moes(g, layers);
-    let list = &list[..nmoe];
-    let each = list.iter().map(|m| m.experts.len()).max().unwrap_or(1);
+    let each = most_experts(g, layers);
+    let list = moes(layers, &own, g.mtp.as_ref().filter(|_| spec).map(|m| &m.layer));
+    let heat: Vec<f32> = list.iter().flat_map(|m| heat[m.0 * each..(m.0 + 1) * each].iter().copied()).collect();
     let (mut ids, mut shapes) = (Vec::with_capacity(nmoe * each), Vec::with_capacity(nmoe * each));
-    for m in list {
+    for (_, m) in list {
         for e in 0..each {
             match m.experts.get(e) {
                 Some(w) => {
@@ -662,9 +761,10 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
             }
         }
     }
-    let slot = shapes.iter().map(Shape::bytes).max().unwrap_or(0);
+    // a card may have none: its layers are dense
+    let slot = shapes.iter().map(Shape::bytes).max().unwrap_or(256);
     // one codec a launch when all of a layer's experts have it
-    for f in dl.iter_mut().chain(mtp.iter_mut().map(|m| &mut m.layer)) {
+    for f in dl.iter_mut().flatten().chain(mtp.iter_mut().map(|m| &mut m.layer)) {
         if let FfnD::Moe(m) = &mut f.ffn {
             let s = &shapes[m.at * each..m.at * each + m.e];
             m.kd = [0, 1].map(|i| s[0].kds()[i].filter(|_| s.iter().all(|x| x.kds()[i] == s[0].kds()[i])));
@@ -673,7 +773,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     let hj = std::mem::size_of::<HyJob>();
     let table = nmoe * (each + 1);
     let (mut gu_t, mut dn_t) = (vec![job_zero(); table], vec![job_zero(); table]);
-    for f in dl.iter().chain(mtp.iter().map(|m| &m.layer)) {
+    for f in dl.iter().flatten().chain(mtp.iter().map(|m| &m.layer)) {
         if let FfnD::Moe(m) = &f.ffn {
             (gu_t[m.at * (each + 1) + m.e], dn_t[m.at * (each + 1) + m.e]) = (job(&m.pair, 0x100), job(&m.down, 0));
         }
@@ -682,7 +782,8 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     let want = ids.iter().filter(|i| i[0] != usize::MAX).count();
 
     let big = if rows > STEP {
-        let widest = [&dl[0].qa, &dl[0].kva, &dl[0].qb, &dl[0].o].iter().map(|m| m.rows * m.cols * 2).max().unwrap_or(0);
+        let one = dl.iter().flatten().next().ok_or("a card without layers")?;
+        let widest = [&one.qa, &one.kva, &one.qb, &one.o].iter().map(|m| m.rows * m.cols * 2).max().unwrap_or(0);
         let wd = widest.min(128 << 20);
         let inter = cfg.inter.max(cfg.moe_inter);
         Some(Big {
@@ -744,8 +845,6 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     let counter = Buf::new(64)?;
     unsafe { cu::memset_d8_async(counter.ptr, 0, 64, c.stream).map_err(derr)? };
     let two = |n: usize| -> Res<[Buf; 2]> { Ok([h2(n)?, h2(n)?]) };
-    let seats = Seats::new(talks + SPARE, pool, ctx);
-    let talks = (0..talks + SPARE).map(|_| Ok(Talk { hid: if mtp.is_some() { Some(f4(STEP * dim)?) } else { None }, hid_at: None, read: None })).collect::<Res<Vec<_>>>()?;
     let (p, q, po, xg) = (two(STEP * dim)?, two(STEP * ql)?, two(STEP * nh * v)?, two(nk * dim)?);
     let (ys, logits_e, pwt, pos, src) = (f4(nk * dim)?, f4(STEP * each)?, f4(nk)?, f4(nk)?, f4(nk)?);
     let (gu_a, dn_a) = (Buf::new((nk + 1) * hj)?, Buf::new((nk + 1) * hj)?);
@@ -781,32 +880,27 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         left -= m;
     }
     let packers = Packers { hfx: hfx.clone(), ladder: fx.ladder };
-    let mut places = Places::new(each, ids, shapes, profile(&g.model, nmoe, each), mem, slot, (gu_t.ptr, dn_t.ptr));
+    let mut places = Places::new(each, ids, shapes, heat, mem, slot, (gu_t.ptr, dn_t.ptr));
     places.fill(c, &packers, &g.model)?;
-    let mut through = None;
-    if !places.all() {
-        // what has no place here goes into the host's memory, the warmest first, then what may leave the card first
-        let ranked = places.ranked();
-        let (here, away) = ranked.split_at(places.slots().min(ranked.len()));
-        places.try_bus(c, &packers)?;
-        let flat = |v: &mut dyn Iterator<Item = &usize>| v.flat_map(|&k| places.ids[k]).collect::<Vec<_>>();
-        let (away, spare) = (flat(&mut away.iter()), flat(&mut here.iter().rev()));
-        crate::nemochonk_host::hold_tensors(&g.model, &away, &spare, true);
-        super::nemochonk::pin_held(&g.model);
+    // before anything else is on it
+    places.try_bus(c, &packers)?;
+    let through = if places.all() {
+        None
+    } else {
         let shape = places.shapes.iter().max_by_key(|s| s.bytes()).ok_or("no experts")?;
-        let ring = Ring::new(shape, slot, passing)?;
-        tracing::info!("glm_loop on CUDA: room for {passing} experts in passing");
-        through = Some(Passing { ring, fx: packers, few: few_kit(cfg)? });
-        places.start(&g.model)?;
-    }
+        Some(Passing { ring: Ring::new(shape, slot, passing)?, fx: packers, few: few_kit(cfg)? })
+    };
     let nvis = cfg.visits.len() + 1;
     let told = HostArena::new(nvis * TOLD)?;
     told.host_mut(0, nvis * TOLD).ok_or("no room for the picks")?.fill(0);
     let dev = Dev {
+        c,
+        gone: event()?,
         places,
         fx,
         hfx,
         layers: dl,
+        indexed: layers.iter().map(|l| l.attn.ix.is_some()).collect(),
         mtp,
         norm,
         gates,
@@ -815,9 +909,6 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         ctx,
         rows,
         banks,
-        seats,
-        talks,
-        reading: Vec::new(),
         few,
         p,
         q,
@@ -838,6 +929,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         picked,
         big,
         passing: std::cell::RefCell::new(through),
+        hint: std::cell::RefCell::new(None),
         hx: HostArena::new(STEP * dim * 4)?,
         extra: HostArena::new(STEP * dim * 4)?,
         told,
@@ -845,14 +937,209 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         seq: 0,
     };
     tracing::info!(
-        "glm_loop on CUDA: {} of {want} experts on the card ({:.1} MB each), {} conversations at once, {ctx} positions each and {pool} together, prompts by {rows} rows, drafts {}, ready in {:.0} s",
+        "glm_loop on CUDA: card {}: layers {} to {}, {} of their {want} experts there ({:.1} MB each) and room for {passing} in passing, in {:.0} s",
+        c.ordinal,
+        own.start,
+        own.end - 1,
         dev.places.slots().min(want),
         slot as f64 / 1e6,
-        crate::glm_loop_talks::talks(),
-        if dev.mtp.is_some() { "on" } else { "off" },
         t0.elapsed().as_secs_f64()
     );
     Ok(dev)
+}
+
+/// The cards the stack lies on: as many of `CMF_CUDA_DEVICES` as its weights need (`CMF_CUDA_SPREAD=all`: all of them). A server's
+/// thread keeps to the first card; the stack is one for all of them.
+fn cards(model: &CmfModel, layers: usize) -> Res<Vec<&'static Ctx>> {
+    let first = super::super::ctx().ok_or("no card")?;
+    let (list, forced) = super::super::spread_ords();
+    let n = match forced {
+        true => list.len(),
+        false => super::super::spread_cards(model, first, list.len()),
+    };
+    if n.min(layers) < 2 {
+        return Ok(vec![first]);
+    }
+    list[..n.min(layers)].iter().map(|&o| super::super::ctx_at(o)).collect()
+}
+
+/// Bytes a layer takes beside its experts: its weights and its caches.
+fn dense_bytes(l: &Layer, visits: usize, cfg: &Cfg, pool: usize) -> usize {
+    let a = &l.attn;
+    let mut w = vec![&a.qa, &a.kva, &a.qb, &a.o, &a.kvb];
+    match &l.ffn {
+        Ffn::Dense(m) => w.extend(m),
+        Ffn::Moe(m) => w.extend(&m.shared),
+    }
+    let mut keys = visits * (cfg.lora + cfg.rope);
+    if let Some(i) = &a.ix {
+        w.extend([&i.wq, &i.wk]);
+        keys += cfg.ix_hd;
+    }
+    // the tiles are a little larger than the file's planes
+    w.iter().filter_map(|t| Some(t.model_arc()?.tensors.get(t.model_idx()?)?.nbytes as usize)).sum::<usize>() * 11 / 10 + pool * keys * 2
+}
+
+/// What a card with `free` bytes keeps for everything that is not a layer's.
+const FIXED: usize = 3 << 30;
+
+/// Where the layers are cut for cards with `free` bytes each: so that the experts asked for most often find a place on their
+/// card (`heat`, by layer with experts; the looped layers are asked twice). `CMF_CUDA_SPLIT` names the cuts itself.
+fn cuts(g: &Globals, layers: &[Layer], cfg: &Cfg, heat: &[f32], each: usize, free: &[usize]) -> Res<Vec<usize>> {
+    let (nl, n) = (layers.len(), free.len());
+    if n == 1 {
+        return Ok(vec![0, nl]);
+    }
+    if std::env::var_os("CMF_CUDA_SPLIT").is_some() || heat.iter().all(|&h| h == 0.0) {
+        return Ok(super::super::layer_cut(nl, n));
+    }
+    let pool = crate::glm_loop_talks::pool(context());
+    let slot = {
+        let m = moes(layers, &(0..nl), None);
+        let w = m.first().and_then(|m| m.1.experts.first()).ok_or("no experts")?;
+        Shape::of(&g.model, [0, 1, 2].map(|j| w[j].model_idx().unwrap_or(usize::MAX)), cfg.moe_inter, cfg.dim)?.bytes()
+    };
+    let visits = |l: usize| cfg.visits.iter().filter(|v| v.0 == l).count();
+    let draft = g.mtp.as_ref().filter(|_| spec_on()).map(|m| &m.layer);
+    let mut bytes: Vec<usize> = layers.iter().enumerate().map(|(i, l)| dense_bytes(l, visits(i), cfg, pool)).collect();
+    // with the last layer go the head and the draft layer
+    bytes[nl - 1] += g.lm_head.rows() * g.lm_head.cols() + draft.map_or(0, |l| dense_bytes(l, 1, cfg, pool));
+    let mut numbers = moes(layers, &(0..nl), None).into_iter().map(|m| m.0);
+    let mut of: Vec<Vec<usize>> = layers.iter().map(|l| if matches!(l.ffn, Ffn::Moe(_)) { numbers.next().into_iter().collect() } else { Vec::new() }).collect();
+    if draft.is_some_and(|l| matches!(l.ffn, Ffn::Moe(_))) {
+        let k = of.iter().flatten().count();
+        of[nl - 1].push(k);
+    }
+    Ok(best_cuts(&bytes, &of.iter().map(|m| m.iter().flat_map(|&k| heat[k * each..(k + 1) * each].iter().copied()).collect()).collect::<Vec<Vec<f32>>>(), slot, free))
+}
+
+/// The bounds of the runs of layers, one for each of `free`, whose warmest experts that fit are warmest in sum.
+fn best_cuts(bytes: &[usize], heat: &[Vec<f32>], slot: usize, free: &[usize]) -> Vec<usize> {
+    let (nl, n) = (bytes.len(), free.len());
+    let warm = |from: usize, to: usize, free: usize| -> f64 {
+        let room = free.saturating_sub(FIXED + bytes[from..to].iter().sum::<usize>()) / slot;
+        let mut v: Vec<f32> = heat[from..to].iter().flatten().copied().collect();
+        if room < v.len() {
+            if room == 0 {
+                return 0.0;
+            }
+            v.select_nth_unstable_by(room - 1, |a, b| b.total_cmp(a));
+            v.truncate(room);
+        }
+        v.iter().map(|&h| f64::from(h)).sum()
+    };
+    // the best sum of the first cards over the first layers, and where the last of these cards begins
+    let mut best = vec![vec![(f64::NEG_INFINITY, 0usize); nl + 1]; n + 1];
+    best[0][0].0 = 0.0;
+    for k in 1..=n {
+        for to in k..=nl - (n - k) {
+            for from in k - 1..to {
+                let before = best[k - 1][from].0;
+                if before > f64::NEG_INFINITY {
+                    let sum = before + warm(from, to, free[k - 1]);
+                    if sum > best[k][to].0 {
+                        best[k][to] = (sum, from);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = vec![nl];
+    for k in (1..=n).rev() {
+        out.push(best[k][out[out.len() - 1]].1);
+    }
+    out.reverse();
+    out
+}
+
+/// The memory cannot hold all the experts the cards do not: a shelf of `budget` bytes for the warmest of these `need` bytes, and
+/// the disk behind it.
+fn on_shelf(model: &Arc<CmfModel>, devs: &mut [Dev], layers: &[Layer], cfg: &Cfg, budget: u64, need: u64) -> Res<()> {
+    let ids: Vec<[usize; 3]> = devs.iter().flat_map(|d| d.places.ids.iter().copied()).collect();
+    let heat = devs.iter().flat_map(|d| (0..d.places.ids.len()).map(|k| d.places.heat_of(k))).collect();
+    let on_card = devs.iter().flat_map(|d| d.places.placed()).collect();
+    let Some(kept) = crate::expert_shelf::set_up(model, &ids, heat, on_card, budget) else {
+        tracing::warn!("glm_loop on CUDA: no room for a shelf of experts, the page cache serves");
+        return Ok(());
+    };
+    let mut first = 0;
+    for d in devs {
+        d.places.beside(kept.shelf.clone(), first);
+        first += d.places.ids.len();
+        let _on = CardGuard::enter(d.c);
+        d.hint.replace(Hint::new(d, layers, cfg)?);
+    }
+    tracing::info!(
+        "glm_loop on CUDA: the cards leave {:.0} GB of experts to the memory, which keeps {} of them ({:.0} GB); the others come from the disk",
+        need as f64 / 1e9,
+        kept.shelf.places(),
+        kept.shelf.bytes() as f64 / 1e9
+    );
+    Ok(())
+}
+
+fn build_all(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Cards> {
+    let t0 = std::time::Instant::now();
+    admits(g, layers, cfg)?;
+    let on = cards(&g.model, layers.len())?;
+    let each = most_experts(g, layers);
+    let heat = profile(&g.model, moes(layers, &(0..layers.len()), g.mtp.as_ref().map(|m| &m.layer)).len(), each);
+    let free = on.iter().map(|&c| super::super::on_card(c, super::super::card_free)).collect::<Vec<_>>();
+    let cut = cuts(g, layers, cfg, &heat, each, &free)?;
+    let mut devs = Vec::new();
+    for (&c, run) in on.iter().zip(cut.windows(2)) {
+        let _on = CardGuard::enter(c);
+        devs.push(build(c, &mut c.st.lock().unwrap(), g, layers, cfg, run[0]..run[1], &heat)?);
+    }
+    for (i, a) in on.iter().enumerate() {
+        for b in &on[..i] {
+            if !a.peer_with(b) {
+                tracing::info!("glm_loop on CUDA: cards {} and {} reach each other through the host's memory only", b.ordinal, a.ordinal);
+            }
+        }
+    }
+    // what has no place on its card goes into the host's memory, the warmest first, then what may leave its card first
+    let (mut away, mut spare) = (Vec::new(), Vec::new());
+    for p in devs.iter().map(|d| &d.places) {
+        let ranked = p.ranked();
+        let (here, gone) = ranked.split_at(p.slots().min(ranked.len()));
+        away.extend(gone.iter().map(|&k| (p.heat_of(k), p.ids[k])));
+        spare.extend(here.iter().map(|&k| (p.heat_of(k), p.ids[k])));
+    }
+    if !away.is_empty() {
+        away.sort_by(|a, b| b.0.total_cmp(&a.0));
+        spare.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let flat = |v: &[(f32, [usize; 3])]| v.iter().flat_map(|x| x.1).collect::<Vec<_>>();
+        let need = flat(&away).iter().filter_map(|&i| g.model.tensors.get(i)).map(|t| t.nbytes).sum::<u64>();
+        match crate::nemochonk_host::shelf_budget(need) {
+            Some(budget) => on_shelf(&g.model, &mut devs, layers, cfg, budget, need)?,
+            None => crate::nemochonk_host::hold_tensors(&g.model, &flat(&away), &flat(&spare), true),
+        }
+        super::nemochonk::pin_held(&g.model);
+        for d in &mut devs {
+            let _on = CardGuard::enter(d.c);
+            d.places.start(&g.model)?;
+        }
+    }
+    let (ctx, talks) = (context(), crate::glm_loop_talks::talks());
+    let pool = crate::glm_loop_talks::pool(ctx);
+    let last = devs.last().ok_or("no card")?;
+    let hid = || -> Res<Option<Buf>> {
+        let _on = CardGuard::enter(last.c);
+        last.mtp.as_ref().map(|_| Buf::new(STEP * cfg.dim * 4 + 64)).transpose()
+    };
+    let kept = (0..talks + SPARE).map(|_| Ok(Talk { hid: hid()?, hid_at: None, read: None })).collect::<Res<Vec<_>>>()?;
+    let (here, want) = devs.iter().fold((0, 0), |n, d| (n.0 + d.places.slots().min(d.places.count()), n.1 + d.places.count()));
+    tracing::info!(
+        "glm_loop on CUDA: {here} of {want} experts on {} card{}, {talks} conversations at once, {ctx} positions each and {pool} together, prompts by {} rows, drafts {}, ready in {:.0} s",
+        devs.len(),
+        if devs.len() == 1 { "" } else { "s" },
+        last.rows,
+        if last.mtp.is_some() { "on" } else { "off" },
+        t0.elapsed().as_secs_f64()
+    );
+    let of = cfg.visits.iter().map(|v| cut[1..].iter().filter(|&&end| end <= v.0).count()).collect();
+    Ok(Cards { devs, of, seats: Seats::new(talks + SPARE, pool, ctx), talks: kept, reading: Vec::new() })
 }
 
 /// `CMF_GLM_SPEC=0` or `CMF_MTP=0`: the draft layer stays off the card.
@@ -888,6 +1175,9 @@ struct Part {
     /// The draft layer has read the first row's token already, when it drafted from it.
     read: bool,
 }
+
+/// A layer asked for on a card that does not have it.
+const ELSEWHERE: &str = "a layer of another card";
 
 /// The banks and picks a visit reads.
 #[derive(Clone, Copy)]
@@ -1023,6 +1313,9 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
                 d.ys.ptr, in_i, bg_i, bd_i, flags, d.counter.ptr, told, d.seq
             ),
         )?;
+        if host.is_some() {
+            guesses(c, d, cfg, visit, n)?;
+        }
         let (x0, x1) = if n > 1 {
             c.launch(f.gather, ((nk + n) as u32, 1), 256, 0, kargs!(d.p[0].ptr, d.p[1].ptr, d.src.ptr, nk_i, d.xg[0].ptr, d.xg[1].ptr))?;
             (d.xg[0].ptr, d.xg[1].ptr)
@@ -1047,20 +1340,38 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
         // what the card does not hold, the host adds meanwhile
         let mut extra = 0u64;
         if let Some(moe) = host {
-            let picks = told_of(c, d, visit, nk)?;
+            let picks = told_of(c, d, &d.told, visit * TOLD, nk)?;
+            // those it was right about are asked for below, and the others may go again
+            let _early = d.hint.borrow_mut().as_mut().map(|h| {
+                h.odds.came(visit, |r, e| picks[r * cfg.top_k..(r + 1) * cfg.top_k].iter().any(|p| p.0 == !(e as i32)));
+                std::mem::take(&mut h.early)
+            });
             let away: Vec<(usize, usize, f32)> = picks.iter().enumerate().filter(|(_, p)| p.0 < 0).map(|(i, p)| (!p.0 as usize, i / cfg.top_k, p.1)).collect();
-            if !away.is_empty() {
-                let own = by_bus(c, d, cfg, m, moe, away, at.h).inspect_err(|_| {
+            let model = moe.experts.first().and_then(|w| w[0].model_arc()).ok_or("an expert outside the file")?;
+            let held = ExpertBytes::of(&model);
+            let (away, mut late) = from_disk(&held, d, m, away);
+            read_ahead(c, d, &held, visit, n)?;
+            if !away.is_empty() || !late.is_empty() {
+                let own = by_bus(c, d, cfg, m, &held, away, at.h).inspect_err(|_| {
                     if let Some(p) = d.passing.borrow_mut().as_mut() {
                         p.ring.reset();
                     }
                 })?;
                 if !own.is_empty() {
                     let t = std::time::Instant::now();
-                    host_experts(d, cfg, moe, &own, n)?;
+                    host_experts(d, cfg, moe, &own, n, true)?;
                     if let Some(p) = d.passing.borrow_mut().as_mut() {
                         p.ring.pace.took(own.chunk_by(|a, b| a.0 == b.0).map(<[_]>::len), t.elapsed().as_secs_f32() * 1e3);
                     }
+                    extra = d.extra.dev;
+                }
+                // the others as the disk gives them
+                while !late.is_empty() {
+                    let there = held.arrived(&late.iter().map(|l| &l.0).collect::<Vec<_>>())?;
+                    let mut now: Vec<_> = there.into_iter().rev().map(|i| late.swap_remove(i)).collect();
+                    now.sort_unstable_by_key(|l| l.1[0].0);
+                    let own: Vec<_> = now.iter().flat_map(|l| l.1.iter().copied()).collect();
+                    host_experts(d, cfg, moe, &own, n, extra == 0)?;
                     extra = d.extra.dev;
                 }
             }
@@ -1070,9 +1381,41 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
     }
 }
 
-/// The picks of a visit in this step, (expert, weight), `!expert` for one the card does not hold: once the card has told them.
-fn told_of(c: &Ctx, d: &Dev, visit: usize, nk: usize) -> Res<Vec<(i32, f32)>> {
-    let b = d.told.host_read(visit * TOLD, TOLD).ok_or("no such visit")?;
+/// The next visit's router on this one's rows, for [`read_ahead`].
+unsafe fn guesses(c: &Ctx, d: &Dev, cfg: &Cfg, visit: usize, n: usize) -> Res<()> {
+    let h = d.hint.borrow();
+    let Some((h, (li, by))) = h.as_ref().and_then(|h| Some((h, h.to.get(visit)?.as_ref()?))) else { return Ok(()) };
+    let FfnD::Moe(m) = &d.layers[*li].as_ref().ok_or(ELSEWHERE)?.ffn else { return Ok(()) };
+    let (e_i, n_i, k_i, tab) = (m.e as i32, n as i32, cfg.top_k as i32, d.table(m));
+    let (gu_t, dn_t, told) = (d.gu_t.ptr + tab, d.dn_t.ptr + tab, h.told.dev + (visit * GUESSED) as u64);
+    unsafe { c.launch(d.fx.ahead, (m.e as u32, n as u32), 256, 0, kargs!(d.few.x.ptr, by.ptr, m.router.ptr, m.bias.ptr, h.logits.ptr, e_i, n_i, k_i, gu_t, dn_t, h.counter.ptr, told, d.seq)) }
+}
+
+/// The experts the next visit will most likely ask for in vain start on their way from the disk, behind those this one waits for.
+fn read_ahead(c: &Ctx, d: &Dev, held: &ExpertBytes<'_>, visit: usize, n: usize) -> Res<()> {
+    let mut hint = d.hint.borrow_mut();
+    let Some(h) = hint.as_mut() else { return Ok(()) };
+    let Some(&(li, _)) = h.to.get(visit).and_then(|t| t.as_ref()) else { return Ok(()) };
+    let FfnD::Moe(m) = &d.layers[li].as_ref().ok_or(ELSEWHERE)?.ffn else { return Ok(()) };
+    let near = told_of(c, d, &h.told, visit * GUESSED, n * NEAR)?;
+    let of = h.odds.guess(visit + 1, near.iter().enumerate().filter(|(_, g)| g.0 < 0).map(|(i, g)| (i / NEAR, !g.0 as usize, g.1)));
+    for (e, _) in of.into_iter().take_while(|g| g.1 >= h.sure) {
+        if let Some(loan) = held.coming(d.places.ids[m.at * d.places.each + e][0]) {
+            h.early.push(loan);
+            h.odds.act(e);
+        }
+    }
+    if h.odds.sent.0 >= 5_000 {
+        tracing::info!("glm_loop on CUDA: card {}: of {} experts read ahead {} were asked for", c.ordinal, h.odds.sent.0, h.odds.sent.1);
+        h.odds.sent = (0, 0);
+    }
+    Ok(())
+}
+
+/// What a visit's kernel has told the host in this step at `at` of `b`, (expert, number), `!expert` for one the card does not
+/// hold: the picks and their weights, or the guesses about the next visit.
+fn told_of(c: &Ctx, d: &Dev, b: &HostArena, at: usize, nk: usize) -> Res<Vec<(i32, f32)>> {
+    let b = b.host_read(at, 64 + nk * 8).ok_or("no such visit")?;
     let at = b.as_ptr();
     let mut spins = 0u32;
     // SAFETY: the card writes the number last, after a fence.
@@ -1092,10 +1435,26 @@ fn told_of(c: &Ctx, d: &Dev, visit: usize, nk: usize) -> Res<Vec<(i32, f32)>> {
     Ok((0..nk).map(|i| unsafe { at.add(64 + i * 8).cast::<(i32, f32)>().read_volatile() }).collect())
 }
 
-/// Of `away` (expert, row, weight), what a few rows want of experts without a place, those the bus brings while the host
-/// computes the others: queued here, their sums into `h`. The others are returned, by expert.
-unsafe fn by_bus(c: &Ctx, d: &Dev, cfg: &Cfg, m: &MoeD, moe: &Moe, mut away: Vec<(usize, usize, f32)>, h: u64) -> Res<Vec<(usize, usize, f32)>> {
+/// What a row wants of an expert: (expert, row, weight).
+type Use = (usize, usize, f32);
+
+/// `away`, what a few rows want of experts without a place: by expert, those the memory has, and those that come from the disk
+/// from now on.
+fn from_disk(held: &ExpertBytes<'_>, d: &Dev, m: &MoeD, mut away: Vec<Use>) -> (Vec<Use>, Vec<(crate::expert_shelf::Loan, Vec<Use>)>) {
     away.sort_unstable_by_key(|a| (a.0, a.1));
+    let (mut here, mut late) = (Vec::with_capacity(away.len()), Vec::new());
+    for s in away.chunk_by(|a, b| a.0 == b.0) {
+        match held.coming(d.places.ids[m.at * d.places.each + s[0].0][0]) {
+            Some(loan) => late.push((loan, s.to_vec())),
+            None => here.extend_from_slice(s),
+        }
+    }
+    (here, late)
+}
+
+/// Of `away`, by expert, what a few rows want of experts without a place, those the bus brings while the host
+/// computes the others: queued here, their sums into `h`. The others are returned, by expert.
+unsafe fn by_bus(c: &Ctx, d: &Dev, cfg: &Cfg, m: &MoeD, held: &ExpertBytes<'_>, away: Vec<Use>, h: u64) -> Res<Vec<Use>> {
     let mut passing = d.passing.borrow_mut();
     let Some(Passing { ring, fx, few }) = passing.as_mut() else { return Ok(away) };
     let sets: Vec<&[(usize, usize, f32)]> = away.chunk_by(|a, b| a.0 == b.0).collect();
@@ -1109,8 +1468,6 @@ unsafe fn by_bus(c: &Ctx, d: &Dev, cfg: &Cfg, m: &MoeD, moe: &Moe, mut away: Vec
             None => other.push(s),
         }
     }
-    let model = moe.experts.first().and_then(|w| w[0].model_arc()).ok_or("an expert outside the file")?;
-    let held = ExpertBytes::of(&model);
     // the bus reads what is held for it
     let (mut other, mut own_only): (Vec<_>, Vec<_>) = other.into_iter().partition(|s| d.places.ids[key(s[0].0)].iter().all(|&i| held.pinned(i).is_some()));
     other.sort_by_key(|s| s.len());
@@ -1125,7 +1482,7 @@ unsafe fn by_bus(c: &Ctx, d: &Dev, cfg: &Cfg, m: &MoeD, moe: &Moe, mut away: Vec
     // the ones with the most rows first
     while let Some(s) = left.pop() {
         let k = key(s[0].0);
-        match ring.bring(c, fx, &held, k, d.places.ids[k], &d.places.shapes[k])? {
+        match ring.bring(c, fx, held, k, d.places.ids[k], &d.places.shapes[k])? {
             Some(at) => there.push((at, s)),
             None => other.push(s),
         }
@@ -1150,8 +1507,8 @@ unsafe fn by_bus(c: &Ctx, d: &Dev, cfg: &Cfg, m: &MoeD, moe: &Moe, mut away: Vec
     Ok(own)
 }
 
-/// `away` (expert, row, weight), by expert, of the rows the card has just put into `hx`, summed by row into `extra`.
-fn host_experts(d: &Dev, cfg: &Cfg, moe: &Moe, away: &[(usize, usize, f32)], n: usize) -> Res<()> {
+/// `away`, by expert, of the rows the card has just put into `hx`, summed by row into `extra`; `first`: nothing is there yet.
+fn host_experts(d: &Dev, cfg: &Cfg, moe: &Moe, away: &[Use], n: usize, first: bool) -> Res<()> {
     let dim = cfg.dim;
     let hx = d.hx.host_read(0, n * dim * 4).ok_or("no rows for the host")?;
     // SAFETY: plain numbers in a block of the driver's, which begins on a page.
@@ -1161,29 +1518,33 @@ fn host_experts(d: &Dev, cfg: &Cfg, moe: &Moe, away: &[(usize, usize, f32)], n: 
     let out = d.extra.host_mut(0, n * dim * 4).ok_or("no room for the host's rows")?;
     // SAFETY: as above; the card reads it only in a launch queued after this.
     let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f32>(), n * dim) };
-    out.fill(0.0);
+    if first {
+        out.fill(0.0);
+    }
     for (&(_, r, w), y) in away.iter().zip(y.chunks_exact(dim)) {
         out[r * dim..(r + 1) * dim].iter_mut().zip(y).for_each(|(o, &v)| *o += w * v);
     }
     Ok(())
 }
 
-/// After visit `vi`: the end of a cycle, whether another one follows, and the norm the stream goes on with.
+/// After visit `vi`: the end of a cycle, whether another one follows, and the norm the stream goes on with; none: on another
+/// card, whose first norm it is.
 struct Step<'a> {
     cycle_ends: Option<(usize, bool)>,
-    next: &'a Buf,
+    next: Next<'a>,
 }
 
 fn after<'a>(d: &'a Dev, cfg: &Cfg, vi: usize) -> Step<'a> {
     let (li, cy) = cfg.visits[vi];
-    let next = cfg.visits.get(vi + 1).map_or(&d.norm, |&(l, _)| &d.layers[l].in_norm);
+    let next = cfg.visits.get(vi + 1).map_or(Some(&d.norm), |&(l, _)| d.layers[l].as_ref().map(|l| &l.in_norm));
     let last = cfg.region > 0 && li + 1 == cfg.prelude + cfg.region;
     Step { cycle_ends: last.then_some((cy, cy + 1 < cfg.cycles)), next }
 }
 
+/// What visit `vi` reads; `picks`: which of the picks the stream goes on with.
 fn reads(d: &Dev, o: &Desk, cfg: &Cfg, vi: usize, picks: &mut usize) -> Reads {
     let (li, cy) = cfg.visits[vi];
-    let has = |l: usize| d.layers[l].ix.is_some();
+    let has = |l: usize| d.indexed[l];
     let inside = (cfg.prelude..cfg.prelude + cfg.region).contains(&li);
     // the picks of the region's `li`: of the last layer of the region with an index, else what the prelude left
     let of = |li: usize| (cfg.prelude..=li).filter(|&l| has(l)).count();
@@ -1198,29 +1559,81 @@ fn reads(d: &Dev, o: &Desk, cfg: &Cfg, vi: usize, picks: &mut usize) -> Reads {
     Reads { own: d.banks[vi].ptr, first: None, picks: o.picks[*picks].ptr, choose: true }
 }
 
-/// A few rows, already in `h`, through the whole stack: their normed hidden rows are left in `x` and `p`.
-unsafe fn small(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, at: &Pass) -> Res<()> {
-    let (n, dim, o) = (at.n, cfg.dim, &d.few);
-    let p = [d.p[0].ptr, d.p[1].ptr];
-    let all = d.places.all();
+/// The stream from the card of the visit before to the one of visit `vi`, `picks` of the index with it when somebody there goes
+/// on with them. `from`, `to`: the cards and what the rows lie on there.
+unsafe fn hop(from: (&Dev, &Desk), to: (&Dev, &Desk), cfg: &Cfg, vi: usize, at: &Pass, picks: usize) -> Res<()> {
+    let ((a, ao), (b, bo), (li, cy)) = (from, to, cfg.visits[vi]);
+    let rows = |x: usize| at.n * x * 4;
+    // a later cycle finds the picks of the first one, a layer with an index makes its own, and few keys are all read
+    let picked = cy == 0 && !a.indexed[li] && at.end > cfg.topk;
+    unsafe {
+        send(a, b, (ao.h.ptr, bo.h.ptr), rows(cfg.dim))?;
+        if picked {
+            b.c.copy_from(bo.picks[picks].ptr, a.c, ao.picks[picks].ptr, rows(cfg.topk))?;
+        }
+    }
+    Ok(())
+}
+
+/// `bytes` from card `a`, once all that is queued there is through, to card `b`, before anything that is queued there later.
+unsafe fn send(a: &Dev, b: &Dev, (from, to): (u64, u64), bytes: usize) -> Res<()> {
+    a.c.record_event(a.gone)?;
+    b.c.current()?;
+    b.c.wait_event(a.gone)?;
+    b.c.copy_from(to, a.c, from, bytes)
+}
+
+/// The stream as the region begins, for the gates at the end of its cycles: on card `a` and on the one of its last layer, `b`.
+unsafe fn keep_start(a: (&Dev, &Desk), b: (&Dev, &Desk), cfg: &Cfg, at: &Pass) -> Res<()> {
+    let bytes = at.n * cfg.dim * 4;
+    unsafe {
+        cu::memcpy_dtod_async(a.1.start.ptr, a.1.h.ptr, bytes, a.0.c.stream).map_err(derr)?;
+        if a.0.c.ordinal != b.0.c.ordinal {
+            send(a.0, b.0, (a.1.start.ptr, b.1.start.ptr), bytes)?;
+            a.0.c.current()?;
+        }
+    }
+    Ok(())
+}
+
+/// The visit at whose end a cycle's gate is, any cycle's: they are all on one card.
+fn gate_visit(cfg: &Cfg) -> usize {
+    (cfg.prelude + cfg.region).saturating_sub(1)
+}
+
+/// A few rows, already in the first card's `h`, through the whole stack: their normed hidden rows are left in the last one's
+/// `x` and `p`. `at`: by card.
+unsafe fn small(k: &Cards, layers: &[Layer], cfg: &Cfg, at: &[Pass], on: &mut On) -> Res<()> {
     let mut kept = 0usize;
     unsafe {
-        norm(c, d, cfg, at.h, 0, Some(&d.layers[0].in_norm), o.x.ptr, p, 0, 0, n)?;
         for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
-            let l = &d.layers[li];
+            let (i, was) = (k.of[vi], vi.checked_sub(1).map(|v| k.of[v]));
+            let (d, at) = (&k.devs[i], &at[i]);
+            let (c, n, o) = (d.c, at.n, &d.few);
+            let p = [d.p[0].ptr, d.p[1].ptr];
+            let l = d.layers[li].as_ref().ok_or(ELSEWHERE)?;
+            if was != Some(i) {
+                on.go(c);
+                if let Some(a) = was.map(|w| &k.devs[w]) {
+                    hop((a, &a.few), (d, o), cfg, vi, at, kept)?;
+                }
+                norm(c, d, cfg, at.h, 0, Some(&l.in_norm), o.x.ptr, p, 0, 0, n)?;
+            }
             if cfg.region > 0 && li == cfg.prelude && cy == 0 {
-                cu::memcpy_dtod_async(o.start.ptr, at.h, n * dim * 4, c.stream).map_err(derr)?;
+                let g = &k.devs[k.of[gate_visit(cfg)]];
+                keep_start((d, o), (g, &g.few), cfg, at)?;
             }
             attend(c, d, cfg, l, at, &reads(d, o, cfg, vi, &mut kept))?;
             let host = match &layers[li].ffn {
-                Ffn::Moe(m) if !all => Some(m),
+                Ffn::Moe(m) if !d.places.all() => Some(m),
                 _ => None,
             };
             norm(c, d, cfg, at.h, o.ya.ptr, Some(&l.post_norm), o.x.ptr, p, 0, if host.is_some() { d.hx.dev } else { 0 }, n)?;
             let s = after(d, cfg, vi);
-            ffn(c, d, cfg, l, at, vi, if s.cycle_ends.is_some() { None } else { Some(s.next) }, host)?;
+            ffn(c, d, cfg, l, at, vi, if s.cycle_ends.is_some() { None } else { s.next }, host)?;
             if let Some((cy, more)) = s.cycle_ends {
-                gate(c, d, o, cfg, at.h, cy, more, s.next, p, 0, n)?;
+                // a stream that leaves is normed where it goes on
+                gate(c, d, o, cfg, at.h, cy, more, s.next.unwrap_or(&d.norm), p, 0, n)?;
             }
         }
     }
@@ -1529,19 +1942,58 @@ impl Lot {
     }
 }
 
+/// A prompt's experts of a layer that come from the disk, a few at a time: while they do, the others are computed.
+struct Late<'a> {
+    held: &'a ExpertBytes<'a>,
+    /// Whom nobody has asked for yet, and one of its tensors; who is on the way.
+    line: std::collections::VecDeque<(usize, usize)>,
+    coming: Vec<(crate::expert_shelf::Loan, usize, usize)>,
+}
+
+impl Late<'_> {
+    fn done(&self) -> bool {
+        self.line.is_empty() && self.coming.is_empty()
+    }
+
+    /// Those that have come since the last time, one at least with `wait`; `held` keeps them from now on.
+    fn next(&mut self, wait: bool) -> Res<Vec<usize>> {
+        let mut out = Vec::new();
+        while self.coming.len() < READ_AHEAD
+            && let Some((x, idx)) = self.line.pop_front()
+        {
+            match self.held.coming(idx) {
+                Some(l) => self.coming.push((l, x, idx)),
+                // there already, or without room in the memory: the page cache serves
+                None => out.push(x),
+            }
+        }
+        let there = if wait && out.is_empty() {
+            self.held.arrived(&self.coming.iter().map(|l| &l.0).collect::<Vec<_>>())?
+        } else {
+            (0..self.coming.len()).filter(|&i| self.held.here(self.coming[i].2)).collect()
+        };
+        for i in there.into_iter().rev() {
+            let (_loan, x, idx) = self.coming.swap_remove(i);
+            let _ = self.held.get(idx);
+            out.push(x);
+        }
+        Ok(out)
+    }
+}
+
 /// The routed experts of a prompt's rows after visit `vi`'s attention. Those on the card are queued first; of the others the
 /// bus brings the ones with the most rows, unless they are here already, while the host computes those with the fewest.
 #[allow(clippy::too_many_arguments)]
 unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u64, n: usize, spent: &mut Spent) -> Res<()> {
     let (cfg, li) = (m.cfg, m.cfg.visits[vi].0);
     let (dim, k) = (cfg.dim, cfg.top_k);
-    let (at, e) = match &d.layers[li].ffn {
+    let (at, e) = match &d.layers[li].as_ref().ok_or(ELSEWHERE)?.ffn {
         FfnD::Moe(m) => (m.at, m.e),
         FfnD::Dense(m) => return unsafe { glu_big(c, d, b, &m.pair, &m.down, h, n) },
     };
     let mut raw = vec![0u8; n * k * 8];
     unsafe {
-        let FfnD::Moe(m) = &d.layers[li].ffn else { return Ok(()) };
+        let FfnD::Moe(m) = &d.layers[li].as_ref().ok_or(ELSEWHERE)?.ffn else { return Ok(()) };
         c.gemm(true, false, e, n, dim, 1.0, m.router.ptr, dim, b.desk.x.ptr, dim, 0.0, b.logits.ptr, e, Gemm::F32)?;
         let (n_i, e_i, k_i) = (n as i32, e as i32, k as i32);
         c.launch(d.fx.topk, (n.div_ceil(8) as u32, 1), 256, 0, kargs!(b.logits.ptr, m.bias.ptr, n_i, e_i, k_i, cfg.route_scale, b.pidx.ptr, b.pwt.ptr))?;
@@ -1607,6 +2059,17 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u6
             }
             None => true,
         });
+        let held = ExpertBytes::of(&m.g.model);
+        let ids = |x: usize| d.places.ids[key + x];
+        // those the memory does not have start on their way from the disk
+        let mut late = Late { held: &held, line: Default::default(), coming: Vec::new() };
+        if held.shelved_any() {
+            away.retain(|&x| held.here(ids(x)[0]) || {
+                late.line.push_back((x, ids(x)[0]));
+                false
+            });
+        }
+        let mut ready: std::collections::VecDeque<usize> = late.next(false)?.into();
         away.sort_by_key(|&x| (uses[x].len(), x));
         let counts: Vec<usize> = away.iter().map(|&x| uses[x].len()).collect();
         let mut own = ring.pace.share(&counts, usize::MAX);
@@ -1636,17 +2099,21 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u6
             unsafe { feed(c, d, b, cfg, &mut lot, jobs, &uses[x], many[x], h)? };
         }
         unsafe { lot.run(c, d, &b.kit, cfg, b.desk.x.ptr, h)? };
-        let held = ExpertBytes::of(&m.g.model);
         // the ones with the most rows first
-        let mut coming = away[own..].iter().rev();
+        away[own..].iter().for_each(|&x| ready.push_front(x));
         loop {
+            // with nothing else to do, until one comes
+            ready.extend(late.next(ready.is_empty() && line.is_empty())?);
             while ring.room() > 0 {
-                let Some(&x) = coming.next() else { break };
+                let Some(x) = ready.pop_front() else { break };
                 let at = ring.bring(c, fx, &held, key + x, d.places.ids[key + x], &d.places.shapes[key + x])?.ok_or("no room for an expert in passing")?;
                 line.push_back((x, at));
             }
             if line.is_empty() {
-                break;
+                if late.done() && ready.is_empty() {
+                    break;
+                }
+                continue;
             }
             let now: Vec<(usize, usize)> = line.drain(..line.len().min(GROUP)).collect();
             for &(x, at) in &now {
@@ -1659,9 +2126,9 @@ unsafe fn moe_big(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, vi: usize, h: u6
             }
         }
         // the bus goes on with what the next layer will most likely ask for
-        if let Some(FfnD::Moe(next)) = cfg.visits.get(vi + 1).filter(|_| n >= AHEAD).map(|&(l, _)| &d.layers[l].ffn) {
+        if let Some(FfnD::Moe(next)) = cfg.visits.get(vi + 1).filter(|_| n >= AHEAD).and_then(|&(l, _)| d.layers[l].as_ref()).map(|l| &l.ffn) {
             for k in d.places.absent(next.at * d.places.each, ring.room().saturating_sub(GROUP)) {
-                if ring.holds(k) {
+                if ring.holds(k) || !held.here(d.places.ids[k][0]) {
                     continue;
                 }
                 let Some(at) = ring.bring(c, fx, &held, k, d.places.ids[k], &d.places.shapes[k])? else { break };
@@ -1751,48 +2218,82 @@ fn lap(t: &mut std::time::Instant, into: &mut f32) {
     *t = now;
 }
 
-/// The rows of prompts, already in `h`, through the whole stack: their normed hidden rows are left in `x`.
-unsafe fn large(c: &Ctx, d: &mut Dev, b: &mut Big, m: &Model, at: &Pass, parts: &[Part]) -> Res<()> {
-    let (cfg, n, none) = (m.cfg, at.n, [0u64; 2]);
-    let (x, ya) = (b.desk.x.ptr, b.desk.ya.ptr);
+/// The rows of prompts, already in the first card's `h`, through the whole stack: their normed hidden rows are left in the last
+/// one's `x`. `b`, `at`: by card.
+unsafe fn large(k: &mut Cards, b: &mut [Big], m: &Model, at: &[Pass], parts: &[Part], on: &mut On) -> Res<()> {
+    let (cfg, none) = (m.cfg, [0u64; 2]);
     let (mut kept, mut spent) = (0usize, Spent::default());
     unsafe {
-        norm(c, d, cfg, at.h, 0, Some(&d.layers[0].in_norm), x, none, b.x16.ptr, 0, n)?;
         for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
+            let (i, was) = (k.of[vi], vi.checked_sub(1).map(|v| k.of[v]));
+            let at = &at[i];
+            let (c, n) = (k.devs[i].c, at.n);
+            if was != Some(i) {
+                on.go(c);
+                let (d, o) = (&k.devs[i], &b[i].desk);
+                if let Some(w) = was {
+                    hop((&k.devs[w], &b[w].desk), (d, o), cfg, vi, at, kept)?;
+                }
+                let l = d.layers[li].as_ref().ok_or(ELSEWHERE)?;
+                norm(c, d, cfg, at.h, 0, Some(&l.in_norm), o.x.ptr, none, b[i].x16.ptr, 0, n)?;
+            }
             // whoever is being answered does not wait for the end of a prompt
             if STEPS.due(n) {
-                pass(d, m);
+                pass(k, m);
+                // the steps went over all the cards
+                on.go(c);
             }
+            let g = k.of[gate_visit(cfg)];
+            let d = &k.devs[i];
             if cfg.region > 0 && li == cfg.prelude && cy == 0 {
-                cu::memcpy_dtod_async(b.desk.start.ptr, at.h, n * cfg.dim * 4, c.stream).map_err(derr)?;
+                keep_start((d, &b[i].desk), (&k.devs[g], &b[g].desk), cfg, at)?;
             }
+            let b = &mut b[i];
+            let (x, ya) = (b.desk.x.ptr, b.desk.ya.ptr);
             let r = reads(d, &b.desk, cfg, vi, &mut kept);
+            let l = d.layers[li].as_ref().ok_or(ELSEWHERE)?;
             let mut t = std::time::Instant::now();
-            attend_big(c, d, b, cfg, &d.layers[li], at, parts, &r)?;
+            attend_big(c, d, b, cfg, l, at, parts, &r)?;
             lap(&mut t, &mut spent[0]);
-            norm(c, d, cfg, at.h, ya, Some(&d.layers[li].post_norm), x, none, b.x16.ptr, 0, n)?;
-            moe_big(c, d, b, m, vi, at.h, n, &mut spent)?;
+            norm(c, d, cfg, at.h, ya, Some(&l.post_norm), x, none, b.x16.ptr, 0, n)?;
+            moe_big(c, &mut k.devs[i], b, m, vi, at.h, n, &mut spent)?;
+            let d = &k.devs[i];
             let s = after(d, cfg, vi);
             match s.cycle_ends {
-                Some((cy, more)) => gate(c, d, &b.desk, cfg, at.h, cy, more, s.next, none, b.x16.ptr, n)?,
-                None => norm(c, d, cfg, at.h, 0, Some(s.next), x, none, b.x16.ptr, 0, n)?,
+                // a stream that leaves is normed where it goes on
+                Some((cy, more)) => gate(c, d, &b.desk, cfg, at.h, cy, more, s.next.unwrap_or(&d.norm), none, b.x16.ptr, n)?,
+                None if s.next.is_some() => norm(c, d, cfg, at.h, 0, s.next, x, none, b.x16.ptr, 0, n)?,
+                None => {}
             }
         }
     }
+    let n = at.first().map_or(0, |a| a.n);
     tracing::debug!("glm_loop on CUDA: a prompt's {n} rows, ms: attention queued {:.0}, router awaited {:.0}, picks sorted {:.0}, experts queued {:.0}, the host's {:.0}", spent[0], spent[1], spent[2], spent[3], spent[4]);
     Ok(())
 }
 
-/// The rows of `parts` on their way to the card: `fill` writes their embeddings and angles.
-fn lay(c: &Ctx, o: &Desk, cfg: &Cfg, parts: &[Part], fill: impl FnOnce(&mut [f32], &mut [f32])) -> Res<Pass> {
+/// The rows of `parts`, those of `whose` in `batch`, on their way to the cards: their places and angles to all of them, their
+/// embeddings to the first one's stream and to the draft layer. What a pass is on each card; `big`: a prompt's.
+fn lay(k: &Cards, big: Option<&[Big]>, cfg: &Cfg, parts: &[Part], batch: &[(u64, Asked)], whose: &[usize], on: &mut On) -> Res<Vec<Pass>> {
+    let all = k.devs.iter().enumerate().rev().map(|(i, d)| {
+        on.go(d.c);
+        lay_on(d.c, big.map_or(&d.few, |b| &b[i].desk), cfg, parts, batch, whose, i == 0)
+    });
+    let mut all = all.collect::<Res<Vec<_>>>()?;
+    all.reverse();
+    Ok(all)
+}
+
+fn lay_on(c: &Ctx, o: &Desk, cfg: &Cfg, parts: &[Part], batch: &[(u64, Asked)], whose: &[usize], first: bool) -> Res<Pass> {
     let (n, dim) = (parts.iter().map(|p| p.n).sum::<usize>(), cfg.dim);
-    let (hb, cb, rb) = (n * dim * 4, n * cfg.rope * 4, n * 8);
+    let rows = first || o.emb.is_some();
+    let (hb, cb, rb) = (if rows { n * dim * 4 } else { 0 }, n * cfg.rope * 4, n * 8);
     let buf = o.up.host_mut(0, hb + cb + 2 * rb).ok_or("a pass larger than its room")?;
     let (v, at) = buf.split_at_mut(hb + cb);
     // SAFETY: plain numbers in a block of the driver's, which begins on a page; the steps before are through.
     let v = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<f32>(), (hb + cb) / 4) };
-    let (rows, cs) = v.split_at_mut(n * dim);
-    fill(rows, cs);
+    let (rows, cs) = v.split_at_mut(hb / 4);
+    fill(batch, whose, rows, cs);
     let (own, drafts) = at.split_at_mut(rb);
     let all = parts.iter().flat_map(|p| (0..p.n).map(move |i| (p, i)));
     for ((p, i), (a, b)) in all.zip(own.chunks_exact_mut(8).zip(drafts.chunks_exact_mut(8))) {
@@ -1804,52 +2305,57 @@ fn lay(c: &Ctx, o: &Desk, cfg: &Cfg, parts: &[Part], fill: impl FnOnce(&mut [f32
             to[4..].copy_from_slice(&pos.to_le_bytes());
         }
     }
-    let to = o.emb.as_ref().map_or(o.h.ptr, |b| b.ptr);
     unsafe {
-        put_async(to, &buf[..hb], c.stream)?;
+        if hb > 0 {
+            let to = o.emb.as_ref().map_or(o.h.ptr, |b| b.ptr);
+            put_async(to, &buf[..hb], c.stream)?;
+            if first && to != o.h.ptr {
+                cu::memcpy_dtod_async(o.h.ptr, to, hb, c.stream).map_err(derr)?;
+            }
+        }
         put_async(o.cs.ptr, &buf[hb..hb + cb], c.stream)?;
         put_async(o.cr.ptr, &buf[hb + cb..hb + cb + rb], c.stream)?;
         put_async(o.mcr.ptr, &buf[hb + cb + rb..], c.stream)?;
-        if to != o.h.ptr {
-            cu::memcpy_dtod_async(o.h.ptr, to, hb, c.stream).map_err(derr)?;
-        }
     }
     let end = parts.iter().map(|p| p.pos0 + p.n).max().ok_or("a pass of nobody")?;
     Ok(Pass { h: o.h.ptr, cr: o.cr.ptr, cs: o.cs.ptr, end, n })
 }
 
 /// Conversation `seq` with room for `end` positions; `keep`: who must not go for it. None: its caches are not here.
-fn sit(c: &Ctx, d: &mut Dev, cfg: &Cfg, seq: u64, fresh: bool, end: usize, keep: &[u64]) -> Res<Option<usize>> {
-    let took = d.seats.take(seq, fresh, end, keep);
-    *HELD.lock().unwrap() = d.seats.held();
+fn sit(k: &mut Cards, cfg: &Cfg, seq: u64, fresh: bool, end: usize, keep: &[u64]) -> Res<Option<usize>> {
+    let took = k.seats.take(seq, fresh, end, keep);
+    *HELD.lock().unwrap() = k.seats.held();
     let Some((seat, moved)) = took else { return Ok(None) };
     if fresh {
-        (d.talks[seat].hid_at, d.talks[seat].read) = (None, None);
+        (k.talks[seat].hid_at, k.talks[seat].read) = (None, None);
     }
     if let Some(Move { from, to, len }) = moved {
-        let keys = d.layers.iter().chain(d.mtp.iter().map(|m| &m.layer)).filter_map(|l| l.ix.as_ref()).map(|i| (i.keys.ptr, cfg.ix_hd * 2));
         // a copy must not read what it has written
         let step = if to < from { len.min(from - to) } else { len };
-        for (p, row) in d.banks.iter().map(|b| (b.ptr, (cfg.lora + cfg.rope) * 2)).chain(keys) {
-            for i in (0..len).step_by(step.max(1)) {
-                let n = step.min(len - i);
-                unsafe { cu::memcpy_dtod_async(p + ((to + i) * row) as u64, p + ((from + i) * row) as u64, n * row, c.stream).map_err(derr)? };
+        for d in &k.devs {
+            let _on = CardGuard::enter(d.c);
+            let keys = d.layers.iter().flatten().chain(d.mtp.iter().map(|m| &m.layer)).filter_map(|l| l.ix.as_ref()).map(|i| (i.keys.ptr, cfg.ix_hd * 2));
+            for (p, row) in d.banks.iter().filter(|b| b.ptr != 0).map(|b| (b.ptr, (cfg.lora + cfg.rope) * 2)).chain(keys) {
+                for i in (0..len).step_by(step.max(1)) {
+                    let n = step.min(len - i);
+                    unsafe { cu::memcpy_dtod_async(p + ((to + i) * row) as u64, p + ((from + i) * row) as u64, n * row, d.c.stream).map_err(derr)? };
+                }
             }
         }
     }
     Ok(Some(seat))
 }
 
-fn part(d: &Dev, seat: usize, pos0: usize, n: usize, first: u32) -> Part {
-    let t = &d.talks[seat];
+fn part(k: &Cards, seat: usize, pos0: usize, n: usize, first: u32) -> Part {
+    let t = &k.talks[seat];
     let before = t.hid_at.and_then(|(first, count)| pos0.checked_sub(first + 1).filter(|&r| r < count));
-    Part { seat, base: d.seats.base(seat), pos0, n, before, read: t.read == Some((pos0, first)) }
+    Part { seat, base: k.seats.base(seat), pos0, n, before, read: t.read == Some((pos0, first)) }
 }
 
-/// After a pass: its last normed hidden rows are kept, and the draft layer reads the pass's tokens with the hidden rows
-/// before them.
-unsafe fn read_along(c: &Ctx, d: &mut Dev, big: Option<&Big>, cfg: &Cfg, at: &Pass, parts: &[Part]) -> Res<()> {
-    let o = big.map_or(&d.few, |b| &b.desk);
+/// After a pass, on the last card `d`: its last normed hidden rows are kept, and the draft layer reads the pass's tokens with the
+/// hidden rows before them.
+unsafe fn read_along(d: &Dev, talks: &mut [Talk], big: Option<&Big>, cfg: &Cfg, at: &Pass, parts: &[Part]) -> Res<()> {
+    let (c, o) = (d.c, big.map_or(&d.few, |b| &b.desk));
     let (Some(m), Some(hid), Some(emb), Some(mh)) = (&d.mtp, &o.hid, &o.emb, &o.mh) else { return Ok(()) };
     let (dim, n) = (cfg.dim, at.n);
     let own = d.banks.last().ok_or("no bank")?.ptr;
@@ -1859,7 +2365,7 @@ unsafe fn read_along(c: &Ctx, d: &mut Dev, big: Option<&Big>, cfg: &Cfg, at: &Pa
         cu::memcpy_dtod_async(row(hid, 1), o.x.ptr, n * dim * 4, c.stream).map_err(derr)?;
         let mut r = 0;
         for p in parts {
-            let kept = d.talks[p.seat].hid.as_ref().ok_or("no room for a conversation's rows")?;
+            let kept = talks[p.seat].hid.as_ref().ok_or("no room for a conversation's rows")?;
             if let Some(b) = p.before {
                 cu::memcpy_dtod_async(row(hid, r), row(kept, b), dim * 4, c.stream).map_err(derr)?;
             }
@@ -1901,25 +2407,26 @@ unsafe fn read_along(c: &Ctx, d: &mut Dev, big: Option<&Big>, cfg: &Cfg, at: &Pa
     }
     for p in parts {
         let k = p.n.min(STEP);
-        (d.talks[p.seat].hid_at, d.talks[p.seat].read) = (Some((p.pos0 + p.n - k, k)), None);
+        (talks[p.seat].hid_at, talks[p.seat].read) = (Some((p.pos0 + p.n - k, k)), None);
     }
     Ok(())
 }
 
-/// The heat of what a pass asked for, and the experts it asked for in vain on their way.
-fn settle(c: &Ctx, d: &mut Dev, cfg: &Cfg, visits: std::ops::Range<usize>, n: usize, tokens: usize, model: &CmfModel) -> Res<()> {
+/// The heat of what a pass asked for in the visits of card `d`, and the experts it asked for in vain on their way.
+fn settle(d: &mut Dev, cfg: &Cfg, visits: impl Iterator<Item = usize>, n: usize, tokens: usize, model: &CmfModel) -> Res<()> {
+    let c = d.c;
     if d.places.all() {
         return Ok(());
     }
     let mut missed = Vec::new();
     for vi in visits {
         let l = match cfg.visits.get(vi) {
-            Some(&(li, _)) => &d.layers[li],
+            Some(&(li, _)) => d.layers[li].as_ref().ok_or(ELSEWHERE)?,
             None => &d.mtp.as_ref().ok_or("no draft layer")?.layer,
         };
         let FfnD::Moe(m) = &l.ffn else { continue };
         let key = m.at * d.places.each;
-        for (e, _) in told_of(c, d, vi, n * cfg.top_k)? {
+        for (e, _) in told_of(c, d, &d.told, vi * TOLD, n * cfg.top_k)? {
             let x = key + if e < 0 { !e } else { e } as usize;
             d.places.ask(x, 1.0);
             if e < 0 {
@@ -1930,10 +2437,11 @@ fn settle(c: &Ctx, d: &mut Dev, cfg: &Cfg, visits: std::ops::Range<usize>, n: us
     d.places.turn(c, model, tokens, &mut missed)
 }
 
-/// The head over `n` rows of the planes from row `skip` on, their logits on their way to the host.
-unsafe fn say(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize) -> Res<()> {
+/// The head over the first `n` rows of the planes, their logits on their way to the host.
+unsafe fn say(d: &Dev, cfg: &Cfg, n: usize) -> Res<()> {
+    let c = d.c;
     unsafe {
-        d.head_set.run(c, &d.hfx, &d.px(cfg.dim), cfg.dim, n)?;
+        d.head_set.as_ref().ok_or("no head on this card")?.run(c, &d.hfx, &d.px(cfg.dim), cfg.dim, n)?;
         get_async(d.out.host_mut(0, n * d.vocab * 4).ok_or("no room for the logits")?, d.logits.ptr, c.stream)
     }
 }
@@ -1946,97 +2454,119 @@ fn said(d: &Dev, r0: usize, n: usize) -> Res<Vec<f32>> {
 
 /// Those of `batch` whose caches are here, or have a seat from now on, and which these are. One that has lost its seat is told
 /// so, and reads its text again.
-fn seated(c: &Ctx, d: &mut Dev, cfg: &Cfg, batch: &[(u64, Asked)]) -> Res<(Vec<Part>, Vec<usize>)> {
-    let keep: Vec<u64> = batch.iter().map(|b| b.1.seq).chain(d.reading.iter().copied()).collect();
+fn seated(k: &mut Cards, cfg: &Cfg, batch: &[(u64, Asked)]) -> Res<(Vec<Part>, Vec<usize>)> {
+    let keep: Vec<u64> = batch.iter().map(|b| b.1.seq).chain(k.reading.iter().copied()).collect();
     let (mut parts, mut whose) = (Vec::new(), Vec::new());
     for (i, (_, s)) in batch.iter().enumerate() {
-        if let Some(seat) = sit(c, d, cfg, s.seq, s.pos0 == 0, s.end, &keep)? {
+        if let Some(seat) = sit(k, cfg, s.seq, s.pos0 == 0, s.end, &keep)? {
             parts.push((seat, s.pos0, s.n, s.first));
             whose.push(i);
         }
     }
     // where their caches begin, when all of them sit
-    Ok((parts.into_iter().map(|(seat, pos0, n, first)| part(d, seat, pos0, n, first)).collect(), whose))
+    Ok((parts.into_iter().map(|(seat, pos0, n, first)| part(k, seat, pos0, n, first)).collect(), whose))
 }
 
-/// The rows of `whose` in `batch`, one conversation's after another's.
+/// The rows of `whose` in `batch`, one conversation's after another's; no `rows`: their angles alone.
 fn fill(batch: &[(u64, Asked)], whose: &[usize], mut rows: &mut [f32], mut cs: &mut [f32]) {
     for &i in whose {
         let s = &batch[i].1;
-        let (a, r) = std::mem::take(&mut rows).split_at_mut(s.rows.len());
-        a.copy_from_slice(&s.rows);
+        let wanted = if rows.is_empty() { 0 } else { s.rows.len() };
+        let (a, r) = std::mem::take(&mut rows).split_at_mut(wanted);
+        a.copy_from_slice(&s.rows[..a.len()]);
         let (b, q) = std::mem::take(&mut cs).split_at_mut(s.cs.len());
         b.copy_from_slice(&s.cs);
         (rows, cs) = (r, q);
     }
 }
 
-fn steps(c: &Ctx, d: &mut Dev, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
-    let (layers, cfg) = (m.layers, m.cfg);
+fn steps(k: &mut Cards, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
+    let cfg = m.cfg;
     let mut out: Vec<Said> = batch.iter().map(|_| Err(No::Seat)).collect();
-    let (parts, whose) = seated(c, d, cfg, batch)?;
+    let (parts, whose) = seated(k, cfg, batch)?;
     if parts.is_empty() {
         return Ok(out);
     }
-    let at = lay(c, &d.few, cfg, &parts, |rows, cs| fill(batch, &whose, rows, cs))?;
-    d.seq = d.seq.wrapping_add(1).max(1);
-    unsafe {
-        small(c, d, layers, cfg, &at)?;
-        say(c, d, cfg, at.n)?;
-        read_along(c, d, None, cfg, &at, &parts)?;
+    let mut on = On(None);
+    let at = lay(k, None, cfg, &parts, batch, &whose, &mut on)?;
+    for d in &mut k.devs {
+        d.seq = d.seq.wrapping_add(1).max(1);
     }
-    c.sync()?;
+    let (d, last) = (k.devs.last().ok_or("no card")?, at.last().ok_or("no card")?);
+    unsafe {
+        small(k, m.layers, cfg, &at, &mut on)?;
+        say(d, cfg, last.n)?;
+        read_along(d, &mut k.talks, None, cfg, last, &parts)?;
+    }
+    // the last card waited for the others
+    d.c.sync()?;
     let mut r = 0;
     for (&i, p) in whose.iter().zip(&parts) {
         r += p.n;
         let want = batch[i].1.want;
         out[i] = Ok(said(d, r - want, want)?);
     }
-    settle(c, d, cfg, 0..cfg.visits.len(), at.n, parts.len(), &m.g.model)?;
+    for (i, d) in k.devs.iter_mut().enumerate() {
+        on.go(d.c);
+        settle(d, cfg, (0..cfg.visits.len()).filter(|&vi| k.of[vi] == i), last.n, parts.len(), &m.g.model)?;
+    }
+    if let Some(kept) = crate::expert_shelf::of(m.g.model.uid()) {
+        kept.shelf.turn(parts.len());
+    }
     Ok(out)
 }
 
 /// Parts of the prompts of some conversations.
-fn read(c: &Ctx, d: &mut Dev, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
+fn read(k: &mut Cards, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
     let cfg = m.cfg;
     let mut out: Vec<Said> = batch.iter().map(|_| Err(No::Seat)).collect();
-    let (parts, whose) = seated(c, d, cfg, batch)?;
+    let (parts, whose) = seated(k, cfg, batch)?;
     if parts.is_empty() {
         return Ok(out);
     }
-    let mut b = d.big.take().ok_or("a prompt without its room")?;
-    d.reading = whose.iter().map(|&i| batch[i].1.seq).collect();
+    let mut big = k.devs.iter_mut().filter_map(|d| d.big.take()).collect::<Vec<_>>();
+    if big.len() < k.devs.len() {
+        return Err("a prompt without its room".into());
+    }
+    k.reading = whose.iter().map(|&i| batch[i].1.seq).collect();
     let ran = (|| {
-        let at = lay(c, &b.desk, cfg, &parts, |rows, cs| fill(batch, &whose, rows, cs))?;
+        let mut on = On(None);
+        let at = lay(k, Some(&big), cfg, &parts, batch, &whose, &mut on)?;
         let (mut r, mut told) = (0, 0);
+        unsafe { large(k, &mut big, m, &at, &parts, &mut on)? };
+        let (d, at) = (k.devs.last().ok_or("no card")?, at.last().ok_or("no card")?);
         unsafe {
-            large(c, d, &mut b, m, &at, &parts)?;
             // the last rows of each, side by side
             for (&i, p) in whose.iter().zip(&parts) {
                 r += p.n;
                 let want = batch[i].1.want;
                 if want > 0 {
                     let (from, to) = (((r - want) * cfg.dim * 4) as u64, (told * cfg.dim * 2) as u64);
-                    norm(c, d, cfg, at.h + from, 0, Some(&d.norm), 0, [d.p[0].ptr + to, d.p[1].ptr + to], 0, 0, want)?;
+                    norm(d.c, d, cfg, at.h + from, 0, Some(&d.norm), 0, [d.p[0].ptr + to, d.p[1].ptr + to], 0, 0, want)?;
                     told += want;
                 }
             }
             if told > 0 {
-                say(c, d, cfg, told)?;
+                say(d, cfg, told)?;
             }
-            read_along(c, d, Some(&b), cfg, &at, &parts)?;
+            read_along(d, &mut k.talks, big.last(), cfg, at, &parts)?;
         }
-        c.sync()?;
+        // the last card waited for the others
+        d.c.sync()?;
         let mut told = 0;
         for &i in &whose {
             let want = batch[i].1.want;
             out[i] = Ok(if want > 0 { said(d, told, want)? } else { Vec::new() });
             told += want;
         }
-        d.places.turn(c, &m.g.model, 0, &mut Vec::new())
+        for d in &mut k.devs {
+            on.go(d.c);
+            d.places.turn(d.c, &m.g.model, 0, &mut Vec::new())?;
+        }
+        Ok(())
     })();
-    d.reading.clear();
-    d.big = Some(b);
+    k.reading.clear();
+    k.devs.iter_mut().zip(big).for_each(|(d, b)| d.big = Some(b));
     ran.map(|()| out)
 }
 
@@ -2053,13 +2583,11 @@ fn under<T>(n: usize, pos0: usize, f: impl FnOnce() -> T) -> T {
     v
 }
 
-impl Stack for Dev {
+impl Stack for Cards {
     const NAME: &'static str = "glm_loop on CUDA";
 
     fn build(m: &Model) -> Res<Self> {
-        let c = super::super::ctx().ok_or("no card")?;
-        c.current()?;
-        build(c, &mut c.st.lock().unwrap(), m.g, m.layers, m.cfg)
+        build_all(m.g, m.layers, m.cfg)
     }
 
     fn seats(&mut self) -> &mut Seats {
@@ -2067,27 +2595,26 @@ impl Stack for Dev {
     }
 
     fn rows(&self) -> usize {
-        self.rows
+        self.devs.iter().map(|d| d.rows).min().unwrap_or(STEP)
     }
 
     fn steps(&mut self, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
-        let c = super::super::ctx().ok_or("no card")?;
-        c.current()?;
-        under(batch.iter().map(|b| b.1.n).sum(), batch[0].1.pos0, || steps(c, self, m, batch))
+        under(batch.iter().map(|b| b.1.n).sum(), batch[0].1.pos0, || steps(self, m, batch))
     }
 
     fn read(&mut self, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
-        let c = super::super::ctx().ok_or("no card")?;
-        c.current()?;
-        under(batch.iter().map(|b| b.1.n).sum(), batch[0].1.pos0, || read(c, self, m, batch))
+        under(batch.iter().map(|b| b.1.n).sum(), batch[0].1.pos0, || read(self, m, batch))
     }
 
     fn uses(&self) -> [u64; 2] {
-        [self.places.seen[0], self.places.seen[1]]
+        self.devs.iter().fold([0; 2], |n, d| [n[0] + d.places.seen[0], n[1] + d.places.seen[1]])
     }
 
     fn rest(&mut self) {
-        let _ = super::super::ctx().map(|c| c.sync());
+        for d in &self.devs {
+            let _on = CardGuard::enter(d.c);
+            let _ = d.c.sync();
+        }
     }
 }
 
@@ -2117,26 +2644,26 @@ pub(in crate::gpu_cuda) fn draft(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: 
         return out;
     }
     let moe = g.mtp.as_ref().and_then(|m| if let Ffn::Moe(m) = &m.layer.ffn { Some(m) } else { None });
-    let ran = CARD.draft(&Model { g, layers, cfg, pics }, seq, |d| {
-        let c = super::super::ctx().ok_or("no card")?;
-        c.current()?;
-        if d.mtp.is_none() {
+    let ran = CARD.draft(&Model { g, layers, cfg, pics }, seq, |cards| {
+        if cards.devs.last().is_none_or(|d| d.mtp.is_none()) {
             return Ok(());
         }
-        let Some(seat) = sit(c, d, cfg, seq, false, pos + k, &[seq])? else { return Ok(()) };
-        let p = part(d, seat, pos, 1, token);
+        let Some(seat) = sit(cards, cfg, seq, false, pos + k, &[seq])? else { return Ok(()) };
+        let p = part(cards, seat, pos, 1, token);
         let Some(row) = p.before else { return Ok(()) };
-        let hid = d.talks[seat].hid.as_ref().ok_or("no draft layer")?.ptr + (row * cfg.dim * 4) as u64;
+        let d = cards.devs.last_mut().ok_or("no card")?;
+        let _on = CardGuard::enter(d.c);
+        let hid = cards.talks[seat].hid.as_ref().ok_or("no draft layer")?.ptr + (row * cfg.dim * 4) as u64;
         let mut now = token;
         for j in 0..k.min(STEP - 1) {
-            let last = unsafe { draft_step(c, d, g, cfg, now, pos, j, (hid, p.base), pics, moe)? };
+            let last = unsafe { draft_step(d, g, cfg, now, pos, j, (hid, p.base), pics, moe)? };
             out.push(last);
             now = last.0;
             if !go_on(&out) {
                 break;
             }
         }
-        d.talks[seat].read = out.first().map(|_| (pos, token));
+        cards.talks[seat].read = out.first().map(|_| (pos, token));
         Ok(())
     });
     if !ran {
@@ -2147,8 +2674,8 @@ pub(in crate::gpu_cuda) fn draft(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: 
 
 /// One token of the draft layer: from `token` at `pos + j` and the hidden row before it (the stack's, then its own).
 #[allow(clippy::too_many_arguments)]
-unsafe fn draft_step(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, pos: usize, j: usize, (hid, base): (u64, usize), pics: Option<&Media>, moe: Option<&Moe>) -> Res<(u32, f32)> {
-    let dim = cfg.dim;
+unsafe fn draft_step(d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, pos: usize, j: usize, (hid, base): (u64, usize), pics: Option<&Media>, moe: Option<&Moe>) -> Res<(u32, f32)> {
+    let (c, dim) = (d.c, cfg.dim);
     d.seq = d.seq.wrapping_add(1).max(1);
     let vi = cfg.visits.len();
     let all = d.places.all();
@@ -2182,7 +2709,7 @@ unsafe fn draft_step(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, p
             attend(c, d, cfg, &m.layer, &at, &Reads { own, first: None, picks: o.picks[0].ptr, choose: true })?;
             norm(c, d, cfg, mh, o.ya.ptr, Some(&m.layer.post_norm), o.x.ptr, p, 0, if host.is_some() { d.hx.dev } else { 0 }, 1)?;
             ffn(c, d, cfg, &m.layer, &at, vi, Some(&m.norm), host)?;
-            d.head_set.run(c, &d.hfx, &d.px(dim), dim, 1)?;
+            d.head_set.as_ref().ok_or("no head on this card")?.run(c, &d.hfx, &d.px(dim), dim, 1)?;
             let vocab = d.vocab as i32;
             c.launch(d.fx.pick, (1, 1), 1024, 0, kargs!(d.logits.ptr, vocab, d.picked.ptr))?;
             get_async(d.out.host_mut(0, 8).ok_or("no room for a draft")?, d.picked.ptr, c.stream)?;
@@ -2191,7 +2718,7 @@ unsafe fn draft_step(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, p
     c.sync()?;
     let b = d.out.host_read(0, 8).ok_or("no room for a draft")?;
     let got = (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_le_bytes([b[4], b[5], b[6], b[7]]));
-    settle(c, d, cfg, vi..vi + 1, 1, 0, &g.model)?;
+    settle(d, cfg, std::iter::once(vi), 1, 0, &g.model)?;
     Ok(got)
 }
 
@@ -2201,5 +2728,10 @@ pub(in crate::gpu_cuda) fn holds(seq: u64) -> bool {
 
 /// Uses of experts, uses the host computed, experts brought since the start; places and experts.
 pub(in crate::gpu_cuda) fn stats() -> Option<([u64; 3], usize, usize)> {
-    CARD.look(|d| (d.places.seen, d.places.slots(), d.places.ids.len() - d.places.none))
+    CARD.look(|k| {
+        k.devs.iter().fold(([0; 3], 0, 0), |(seen, slots, all), d| {
+            let p = &d.places;
+            ([0, 1, 2].map(|i| seen[i] + p.seen[i]), slots + p.slots(), all + p.count())
+        })
+    })
 }

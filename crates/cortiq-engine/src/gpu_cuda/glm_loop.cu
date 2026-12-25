@@ -1105,6 +1105,84 @@ struct Told {
     } pick[64];
 };
 
+// What the host reads of the rows' guesses about the next visit: `seq` last. `over`: how far over the row's cut.
+#define NEAR 16
+struct Ahead {
+    u32 seq, pad[15];
+    struct {
+        int e;    // as in `Told`
+        float over;
+    } near[8 * NEAR];
+};
+
+// Up to 8 rows against the next visit's router, as if they were its rows already: `by` is that visit's norm's weights over this
+// one's. Of every row the `NEAR` best by score and bias, and how far they lie over the middle of the k-th and the next one, in
+// the spread of the row's scores. Grid (E, n), 256 threads.
+extern "C" __global__ void hy_gl_ahead(const float* __restrict__ x, const float* __restrict__ by, const float* __restrict__ Wr, const float* __restrict__ bias,
+                                       float* __restrict__ logits, int E, int n, int k, const HyJob* __restrict__ gu_t, const HyJob* __restrict__ dn_t,
+                                       u32* __restrict__ counter, Ahead* __restrict__ told, u32 seq)
+{
+    PDL_PRO();
+    __shared__ float sh[32];
+    __shared__ int last;
+    __shared__ int pick[8 * NEAR];
+    const int e = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    {
+        const float4* w4 = (const float4*)(Wr + (size_t)e * H);
+        const float4* x4 = (const float4*)(x + (size_t)r * H);
+        const float4* b4 = (const float4*)by;
+        float a = 0.0f;
+        for (int i = tid; i < H / 4; i += 256) {
+            const float4 u = w4[i], v = x4[i], b = b4[i];
+            a = fmaf(u.x, v.x * b.x, a);
+            a = fmaf(u.y, v.y * b.y, a);
+            a = fmaf(u.z, v.z * b.z, a);
+            a = fmaf(u.w, v.w * b.w, a);
+        }
+        a = block_sum(a, sh);
+        if (tid == 0) logits[(size_t)r * E + e] = a;
+    }
+    if (tid == 0) {
+        __threadfence();
+        last = atomicAdd(counter, 1u) == gridDim.x * gridDim.y - 1;
+        if (last) {
+            __threadfence();
+            *counter = 0u;
+        }
+    }
+    __syncthreads();
+    if (!last) return;
+    if (warp < n) {
+        const float* L = logits + (size_t)warp * E;
+        float s1 = 0.0f, s2 = 0.0f;
+        for (int i = lane; i < E; i += 32) {
+            const float v = sigm(__ldcg(L + i)) + bias[i];
+            s1 += v;
+            s2 += v * v;
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            s1 += __shfl_xor_sync(FULL, s1, o);
+            s2 += __shfl_xor_sync(FULL, s2, o);
+        }
+        const float mean = s1 / E, per = rsqrtf(fmaxf(s2 / E - mean * mean, 1e-12f));
+        int* mine = pick + warp * NEAR;
+        const int m = E < NEAR ? E : NEAR;
+        best_of(L, bias, E, m, [&](int j, int b, float) { mine[j] = b; });
+        __syncwarp();
+        if (lane < NEAR) {
+            auto key = [&](int b) { return sigm(__ldcg(L + b)) + bias[b]; };
+            // a layer with fewer experts: the places behind them say the least likely one again
+            const int b = mine[lane < m ? lane : m - 1];
+            const float cut = 0.5f * (key(mine[k - 1]) + key(mine[k]));
+            told->near[warp * NEAR + lane].e = gu_t[b].w != 0 && dn_t[b].w != 0 ? b : ~b;
+            told->near[warp * NEAR + lane].over = (key(b) - cut) * per;
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 0) told->seq = seq;
+}
+
 // Up to 8 rows' routing and their experts' jobs in one launch: a block a router row and row; the last to finish picks, puts
 // equal experts side by side (`pos`: a pick's place, `src`: a place's row), writes a job a distinct expert (then empty ones up
 // to n k) and the shared expert's down job behind them, and tells the host. An expert whose table entry has no weights is not

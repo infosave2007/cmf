@@ -4,6 +4,7 @@
 
 use super::super::super::{CardGuard, Ctx};
 use super::super::*;
+use crate::expert_shelf::{Loan, Shelf};
 use crate::nemochonk_host::ExpertBytes;
 use cortiq_core::quant::{q2tp_sections, q4tp_sections};
 use std::collections::VecDeque;
@@ -177,6 +178,9 @@ pub(super) struct Bus {
     room: usize,
     turn: usize,
     many: usize,
+    /// Experts of the host's shelf whose bytes are being copied, each until its event; events to use again.
+    lent: VecDeque<(Loan, cs::CUevent)>,
+    idle: Vec<cs::CUevent>,
 }
 
 // SAFETY: a plain driver handle, used by the thread that holds the device's lock.
@@ -188,7 +192,7 @@ impl Bus {
         let stage = Buf::direct(room * many)?;
         let stream = || cu::stream::create(cu::stream::StreamKind::NonBlocking).map_err(derr);
         let events = || (0..many).map(|_| cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)).collect::<Res<Vec<_>>>();
-        Ok(Self { copy: stream()?, pack: stream()?, stage, landed: events()?, packed: events()?, room, turn: 0, many })
+        Ok(Self { copy: stream()?, pack: stream()?, stage, landed: events()?, packed: events()?, room, turn: 0, many, lent: VecDeque::new(), idle: Vec::new() })
     }
 
     pub(super) fn send(&mut self, c: &Ctx, fx: &Packers, held: &ExpertBytes<'_>, ids: Ids, s: &Shape, base: u64) -> Res<()> {
@@ -210,6 +214,18 @@ impl Bus {
             }
         }
         unsafe { cu::event::record(self.landed[at], self.copy) }.map_err(derr)?;
+        // SAFETY: the bus's own events.
+        while self.lent.front().is_some_and(|l| unsafe { cs::cuEventQuery(l.1) } != cs::cudaError_enum::CUDA_ERROR_NOT_READY) {
+            self.idle.extend(self.lent.pop_front().map(|l| l.1));
+        }
+        if let Some(loan) = held.lend(ids[0]) {
+            let e = match self.idle.pop() {
+                Some(e) => e,
+                None => cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?,
+            };
+            self.lent.push_back((loan, e));
+            unsafe { cu::event::record(e, self.copy) }.map_err(derr)?;
+        }
         wait(self.pack, self.landed[at])?;
         for op in &ops {
             unsafe { tile(c, fx, self.pack, op)? };
@@ -217,10 +233,11 @@ impl Bus {
         unsafe { cu::event::record(self.packed[at], self.pack) }.map_err(derr)
     }
 
-    pub(super) fn sync(&self) -> Res<()> {
+    pub(super) fn sync(&mut self) -> Res<()> {
         for s in [self.copy, self.pack] {
             unsafe { cu::stream::synchronize(s) }.map_err(derr)?;
         }
+        self.idle.extend(self.lent.drain(..).map(|l| l.1));
         Ok(())
     }
 }
@@ -233,7 +250,7 @@ impl Drop for Bus {
             for s in [self.copy, self.pack] {
                 let _ = cu::stream::destroy(s);
             }
-            for e in self.landed.drain(..).chain(self.packed.drain(..)) {
+            for e in self.landed.drain(..).chain(self.packed.drain(..)).chain(self.idle.drain(..)).chain(self.lent.drain(..).map(|l| l.1)) {
                 let _ = cu::event::destroy(e);
             }
         }
@@ -434,6 +451,8 @@ struct Task {
     shape: Shape,
     /// The last launch that may read what is there now.
     after: cs::CUevent,
+    /// Its place on the host's shelf until it has come.
+    _loan: Option<Loan>,
 }
 
 // SAFETY: the event is a driver handle any thread may use; it goes over with the task.
@@ -613,9 +632,11 @@ pub(super) struct Places {
     coming: usize,
     line: usize,
     /// Experts that are not in the file (a cut one's layers may differ in number).
-    pub(super) none: usize,
+    none: usize,
     gu_t: u64,
     dn_t: u64,
+    /// The host's shelf, and the number of this card's first expert there.
+    shelf: Option<(Arc<Shelf>, usize)>,
     /// Uses, uses in vain, experts brought.
     pub(super) seen: [u64; 3],
     _mem: Vec<Buf>,
@@ -645,6 +666,7 @@ impl Places {
             none,
             gu_t: tables.0,
             dn_t: tables.1,
+            shelf: None,
             seen: [0; 3],
             _mem: mem,
         }
@@ -654,9 +676,18 @@ impl Places {
         self.base.len()
     }
 
+    /// Experts there are.
+    pub(super) fn count(&self) -> usize {
+        self.ids.len() - self.none
+    }
+
+    pub(super) fn heat_of(&self, key: usize) -> f32 {
+        self.heat[key]
+    }
+
     /// Whether every expert has a place, for good.
     pub(super) fn all(&self) -> bool {
-        self.base.len() >= self.ids.len() - self.none
+        self.base.len() >= self.count()
     }
 
     fn entry(&self, key: usize) -> u64 {
@@ -715,6 +746,16 @@ impl Places {
         Ok(())
     }
 
+    /// The experts without a place are on `shelf` or come over it, this card's from number `first` on.
+    pub(super) fn beside(&mut self, shelf: Arc<Shelf>, first: usize) {
+        self.shelf = Some((shelf, first));
+    }
+
+    /// Whether each expert has a place.
+    pub(super) fn placed(&self) -> impl Iterator<Item = bool> {
+        self.slot_of.iter().map(|&s| s != NONE)
+    }
+
     /// What brings experts later; none when they all have a place. It tries the bus, so before anything else is on it.
     pub(super) fn try_bus(&mut self, c: &'static Ctx, fx: &Packers) -> Res<()> {
         if !self.all() && self.line > 0 && !self.base.is_empty() {
@@ -758,6 +799,9 @@ impl Places {
     /// `uses` of expert `key` in this step.
     pub(super) fn ask(&mut self, key: usize, uses: f32) {
         self.heat[key] += self.step * uses;
+        if let Some((shelf, first)) = &self.shelf {
+            shelf.ask(first + key, uses);
+        }
         let s = self.slot_of[key];
         self.seen[0] += 1;
         if s == NONE {
@@ -778,6 +822,11 @@ impl Places {
             self.step = 1.0;
         }
         let Some(thread) = &self.thread else { return Ok(()) };
+        let tell_shelf = |key: usize, on: bool| {
+            if let Some((shelf, first)) = &self.shelf {
+                shelf.on_card(first + key, on);
+            }
+        };
         loop {
             match thread.from.try_recv() {
                 Ok(d) => {
@@ -788,6 +837,7 @@ impl Places {
                         self.used[slot] = self.tick;
                         self.seen[2] += 1;
                         self.tell(c, key, self.shapes[key].jobs(self.base[slot]))?;
+                        tell_shelf(key, true);
                     } else {
                         (self.owner[slot], self.slot_of[key]) = (NONE, NONE);
                     }
@@ -820,6 +870,11 @@ impl Places {
             if self.slot_of[key] != NONE {
                 continue;
             }
+            // from the memory only: the disk has enough to do
+            let loan = self.shelf.as_ref().map(|(s, first)| s.lend(first + key));
+            if matches!(loan, Some(None)) {
+                continue;
+            }
             // the one that goes must be in the host's memory: it may be asked for again at once
             let Some((cold, slot)) = places.by_ref().find(|&(_, s)| self.owner[s] == NONE || self.ids[self.owner[s] as usize].iter().all(|&i| held.spares(i))) else { break };
             if self.heat[key] <= cold * MARGIN {
@@ -828,12 +883,13 @@ impl Places {
             let old = self.owner[slot];
             if old != NONE {
                 self.slot_of[old as usize] = NONE;
+                tell_shelf(old as usize, false);
                 self.tell(c, old as usize, [job_zero(), job_zero()])?;
             }
             let after = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
             c.record_event(after)?;
             (self.owner[slot], self.slot_of[key]) = (COMING, slot as u32);
-            let task = Task { key: key as u32, slot: slot as u32, base: self.base[slot], ids: self.ids[key], shape: self.shapes[key], after };
+            let task = Task { key: key as u32, slot: slot as u32, base: self.base[slot], ids: self.ids[key], shape: self.shapes[key], after, _loan: loan.flatten() };
             if thread.to.as_ref().is_none_or(|t| t.send(task).is_err()) {
                 return Err("the thread that brings experts is gone".into());
             }
