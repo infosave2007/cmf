@@ -241,6 +241,12 @@ pub(super) struct HFuncs {
     mmpkg_res: [u32; 2],
     /// The grouped experts' launches: `hy_mmp_8_2_8` (32 rows a job), `hy_mmp_16_1_8` (64).
     mmp_g: [cs::CUfunction; 2],
+    /// Volta FP16 Tensor Core grouped MoE + multi-GPU job filter kernels.
+    moe_gather_h1: cs::CUfunction,
+    moe_gather_h1_jobs: cs::CUfunction,
+    f32_to_h1_jobs: cs::CUfunction,
+    moe_filter_jobs: cs::CUfunction,
+    q24_wmma_g: cs::CUfunction,
 
     split: cs::CUfunction,
     join: cs::CUfunction,
@@ -462,6 +468,11 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         mmpkg,
         mmpkg_res,
         mmp_g: [func(module, "hy_mmp_8_2_8")?, func(module, "hy_mmp_16_1_8")?],
+        moe_gather_h1: func(module, "hy_moe_gather_h1")?,
+        moe_gather_h1_jobs: func(module, "hy_moe_gather_h1_jobs")?,
+        f32_to_h1_jobs: func(module, "hy_f32_to_h1_jobs")?,
+        moe_filter_jobs: func(module, "hy_moe_filter_jobs")?,
+        q24_wmma_g: func(module, "hy_q24_wmma_g_4_8")?,
 
         moe_topk: func(module, "hy_moe_topk")?,
         moe_group: func(module, "hy_moe_group")?,
@@ -1575,7 +1586,18 @@ fn repack_from_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, fr
     }
     // the stored planes are freed on return: the repack must be done
     c.sync()?;
+    stage_reset();
     Ok((t, cc, ld))
+}
+
+/// Reset the active `STAGE` buffer's bump offset to 0 after a repack sync so the next matrix reuses it.
+fn stage_reset() {
+    STAGE.with(|x| {
+        let (p, cap, _) = x.get();
+        if p != 0 {
+            x.set((p, cap, 0));
+        }
+    });
 }
 
 thread_local! {
@@ -1591,6 +1613,12 @@ thread_local! {
     static ARENA_EXP_DEV: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// A routed expert's matrices are being built.
     static EXPERT_MAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Peer-card expert arenas for the active plan build: (base ptr, cap, used).
+    static ARENA_PEERS: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Logical index of the expert currently being built (for round-robin striping across cards).
+    static EXPERT_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Optional pinned card index (0 = Card 0, 1.. = peer) so an expert's gate/up and down stay on one card.
+    static EXPERT_PIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The expert stream's staging block (base, capacity, used): a build's
     /// raw planes land there instead of an allocation each, freed after.
     static STAGE: std::cell::Cell<(u64, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
@@ -2279,10 +2307,64 @@ fn host_kind() -> HostKind {
     })
 }
 
+/// True when `ptr` lies inside one of the active build's peer-card expert arenas.
+fn in_peer_arena(ptr: u64) -> bool {
+    ARENA_PEERS.with(|v| v.borrow().iter().any(|&(p, cap, _)| p != 0 && ptr >= p && ptr < p + cap as u64))
+}
+
+/// Upload an f32 slice synchronously to either the current card (`htod`) or a P2P peer arena (`cuMemcpy`).
+///
+/// # Safety
+/// `dst` must hold `size_of_val(data)` bytes.
+unsafe fn put_f32_sync(dst: u64, data: &[f32]) -> Res<()> {
+    if !in_peer_arena(dst) {
+        return unsafe { super::htod(dst, data) };
+    }
+    let rc = unsafe { cs::cuMemcpy(dst, data.as_ptr() as u64, std::mem::size_of_val(data)) };
+    if rc != cs::cudaError_enum::CUDA_SUCCESS {
+        return Err(format!("copy into peer expert arena: {rc:?}"));
+    }
+    unsafe { cu::stream::synchronize(std::ptr::null_mut()).map_err(derr) }
+}
+
+/// A resident expert arena living on a P2P peer card (accessed over NVLink/PCIe P2P).
+struct PeerArena {
+    c: &'static Ctx,
+    ptr: u64,
+    bytes: usize,
+}
+
+impl PeerArena {
+    fn new(c: &'static Ctx, bytes: usize) -> Res<Self> {
+        let _on = super::CardGuard::enter(c);
+        let b = Buf::new(bytes)?;
+        let ptr = b.ptr;
+        std::mem::forget(b);
+        Ok(Self { c, ptr, bytes })
+    }
+
+    fn holds(&self, w: u64) -> bool {
+        w >= self.ptr && w < self.ptr + self.bytes as u64
+    }
+}
+
+impl Drop for PeerArena {
+    fn drop(&mut self) {
+        let _on = super::CardGuard::enter(self.c);
+        unsafe {
+            let _ = cu::free_sync(self.ptr);
+        }
+    }
+}
+
 /// The card memory a matrix takes: none when it lives in a plan's mapped
-/// host arena (the budget gates count the card).
+/// host arena or on a P2P peer card (the budget gates count the primary card).
 fn card_held(st: &State, w: u64, held: u64) -> u64 {
-    if st.hyb.host_arenas.iter().any(|h| h.holds(w)) { 0 } else { held }
+    if st.hyb.host_arenas.iter().any(|h| h.holds(w)) || st.hyb.peer_arenas.iter().any(|p| p.holds(w)) {
+        0
+    } else {
+        held
+    }
 }
 
 impl Drop for HostArena {
@@ -2353,6 +2435,261 @@ fn laid_bytes(model: &CmfModel, idx: usize, rows: usize, cols: usize, fields: us
     }
 }
 
+/// Active parallel MoE execution state on a P2P peer card.
+struct PeerGrouped {
+    gu_a: u64,
+    dn_a: u64,
+    jmax: usize,
+    xe: u64,
+    xe_bytes: usize,
+    src: u64,
+    src_bytes: usize,
+    xg0: u64,
+    xg_sc: u64,
+    xg_elems: usize,
+    qq0: u64,
+    qq1: u64,
+    qq_bytes: usize,
+    qq_h1: u64,
+    qq_sc: u64,
+    h1_elems: usize,
+}
+
+impl PeerGrouped {
+    fn free_all(&mut self) {
+        for p in [
+            &mut self.gu_a, &mut self.dn_a,
+            &mut self.xe, &mut self.src,
+            &mut self.xg0, &mut self.xg_sc,
+            &mut self.qq0, &mut self.qq1,
+            &mut self.qq_h1, &mut self.qq_sc,
+        ] {
+            if *p != 0 {
+                unsafe { let _ = cu::free_sync(*p); }
+                *p = 0;
+            }
+        }
+        self.jmax = 0;
+        self.xe_bytes = 0;
+        self.src_bytes = 0;
+        self.xg_elems = 0;
+        self.qq_bytes = 0;
+        self.h1_elems = 0;
+    }
+
+    fn ensure(&mut self, jmax: usize, b: usize, nk: usize, ehid: usize, inter: usize, want_wmma: bool) -> Res<()> {
+        let jbytes = jmax * std::mem::size_of::<HyJob>();
+        if jmax > self.jmax {
+            if self.gu_a != 0 { unsafe { let _ = cu::free_sync(self.gu_a); } }
+            if self.dn_a != 0 { unsafe { let _ = cu::free_sync(self.dn_a); } }
+            let ga = Buf::new(jbytes)?;
+            let da = Buf::new(jbytes)?;
+            self.gu_a = ga.ptr;
+            self.dn_a = da.ptr;
+            std::mem::forget(ga);
+            std::mem::forget(da);
+            self.jmax = jmax;
+        }
+        if want_wmma {
+            let xeb = b * ehid * 4;
+            if xeb > self.xe_bytes {
+                if self.xe != 0 { unsafe { let _ = cu::free_sync(self.xe); } }
+                let buf = Buf::new(xeb)?;
+                self.xe = buf.ptr;
+                std::mem::forget(buf);
+                self.xe_bytes = xeb;
+            }
+            let srcb = nk * 4;
+            if srcb > self.src_bytes {
+                if self.src != 0 { unsafe { let _ = cu::free_sync(self.src); } }
+                let buf = Buf::new(srcb)?;
+                self.src = buf.ptr;
+                std::mem::forget(buf);
+                self.src_bytes = srcb;
+            }
+            let xge = nk * ehid;
+            if xge > self.xg_elems {
+                if self.xg0 != 0 { unsafe { let _ = cu::free_sync(self.xg0); } }
+                if self.xg_sc != 0 { unsafe { let _ = cu::free_sync(self.xg_sc); } }
+                let g0 = Buf::new(xge * 2)?;
+                let gs = Buf::new((xge / 32).max(1) * 4)?;
+                self.xg0 = g0.ptr;
+                self.xg_sc = gs.ptr;
+                std::mem::forget(g0);
+                std::mem::forget(gs);
+                self.xg_elems = xge;
+            }
+        }
+        let qbytes = nk * inter * if want_wmma { 4 } else { 2 };
+        if qbytes > self.qq_bytes {
+            if self.qq0 != 0 { unsafe { let _ = cu::free_sync(self.qq0); } }
+            if self.qq1 != 0 { unsafe { let _ = cu::free_sync(self.qq1); } }
+            let q0 = Buf::new(qbytes)?;
+            self.qq0 = q0.ptr;
+            std::mem::forget(q0);
+            if !want_wmma {
+                let q1 = Buf::new(qbytes)?;
+                self.qq1 = q1.ptr;
+                std::mem::forget(q1);
+            } else {
+                self.qq1 = 0;
+            }
+            self.qq_bytes = qbytes;
+        } else if !want_wmma && self.qq1 == 0 {
+            let q1 = Buf::new(self.qq_bytes)?;
+            self.qq1 = q1.ptr;
+            std::mem::forget(q1);
+        }
+        if want_wmma {
+            let elems = nk * inter;
+            if elems > self.h1_elems {
+                if self.qq_h1 != 0 { unsafe { let _ = cu::free_sync(self.qq_h1); } }
+                if self.qq_sc != 0 { unsafe { let _ = cu::free_sync(self.qq_sc); } }
+                let h1 = Buf::new(elems * 2)?;
+                let sc = Buf::new((elems / 32).max(1) * 4)?;
+                self.qq_h1 = h1.ptr;
+                self.qq_sc = sc.ptr;
+                std::mem::forget(h1);
+                std::mem::forget(sc);
+                self.h1_elems = elems;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct PeerExec {
+    pc: &'static Ctx,
+    c0_ctx: cs::CUcontext,
+    arena_lo: u64,
+    arena_hi: u64,
+    fx: Arc<HFuncs>,
+    ev_go: cs::CUevent,
+    ev_done: cs::CUevent,
+    gu_a: u64,
+    dn_a: u64,
+    qq0: u64,
+    qq1: u64,
+    grouped: std::sync::Mutex<PeerGrouped>,
+}
+
+unsafe impl Send for PeerExec {}
+unsafe impl Sync for PeerExec {}
+
+impl PeerExec {
+    fn new(c0: &Ctx, pc: &'static Ctx, arena_lo: u64, arena_hi: u64, hpk: usize, hd: usize, smax: usize, qq_bytes: usize) -> Res<Self> {
+        let mut ev_go: cs::CUevent = std::ptr::null_mut();
+        let rc = unsafe { cs::cuEventCreate(&mut ev_go, cs::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
+        if rc != cs::cudaError_enum::CUDA_SUCCESS {
+            return Err(format!("peer ev_go create: {rc:?}"));
+        }
+        let res = (|| -> Res<(Arc<HFuncs>, cs::CUevent, u64, u64, u64, u64)> {
+            let _on = super::CardGuard::enter(pc);
+            let fx = {
+                let mut pst = pc.st.lock().unwrap();
+                match pst.hyb.funcs.get(&(hpk, hd)) {
+                    Some(f) => f.clone(),
+                    None => {
+                        let f = Arc::new(load_funcs(pc, hpk, hd)?);
+                        pst.hyb.funcs.insert((hpk, hd), f.clone());
+                        f
+                    }
+                }
+            };
+            let mut ev_done: cs::CUevent = std::ptr::null_mut();
+            let rc = unsafe { cs::cuEventCreate(&mut ev_done, cs::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
+            if rc != cs::cudaError_enum::CUDA_SUCCESS {
+                return Err(format!("peer ev_done create: {rc:?}"));
+            }
+            let jbytes = smax * std::mem::size_of::<HyJob>();
+            let gu = Buf::new(jbytes)?;
+            let dn = Buf::new(jbytes)?;
+            let q0 = Buf::new(qq_bytes)?;
+            let q1 = Buf::new(qq_bytes)?;
+            let (gu_p, dn_p, q0_p, q1_p) = (gu.ptr, dn.ptr, q0.ptr, q1.ptr);
+            std::mem::forget(gu);
+            std::mem::forget(dn);
+            std::mem::forget(q0);
+            std::mem::forget(q1);
+            Ok((fx, ev_done, gu_p, dn_p, q0_p, q1_p))
+        })();
+        let (fx, ev_done, gu_a, dn_a, qq0, qq1) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { let _ = cs::cuEventDestroy_v2(ev_go); }
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            pc,
+            c0_ctx: c0.cuctx,
+            arena_lo,
+            arena_hi,
+            fx,
+            ev_go,
+            ev_done,
+            gu_a,
+            dn_a,
+            qq0,
+            qq1,
+            grouped: std::sync::Mutex::new(PeerGrouped {
+                gu_a: 0,
+                dn_a: 0,
+                jmax: 0,
+                xe: 0,
+                xe_bytes: 0,
+                src: 0,
+                src_bytes: 0,
+                xg0: 0,
+                xg_sc: 0,
+                xg_elems: 0,
+                qq0: 0,
+                qq1: 0,
+                qq_bytes: 0,
+                qq_h1: 0,
+                qq_sc: 0,
+                h1_elems: 0,
+            }),
+        })
+    }
+}
+
+impl Drop for PeerExec {
+    fn drop(&mut self) {
+        unsafe {
+            if cu::ctx::set_current(self.c0_ctx).is_ok() {
+                let _ = cs::cuEventDestroy_v2(self.ev_go);
+            }
+        }
+        let _on = super::CardGuard::enter(self.pc);
+        unsafe {
+            let _ = cs::cuEventDestroy_v2(self.ev_done);
+            for p in [self.gu_a, self.dn_a, self.qq0, self.qq1] {
+                if p != 0 {
+                    let _ = cu::free_sync(p);
+                }
+            }
+        }
+        if let Ok(mut g) = self.grouped.lock() {
+            g.free_all();
+        }
+    }
+}
+
+fn peer_exec_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_PEER_EXEC").as_deref() != Ok("0"))
+}
+
+fn moe_wmma_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("CMF_HYB_MOE_WMMA").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => super::cc_major() == 7,
+    })
+}
+
 /// Closes the build's arenas (their memory stays with `st.hyb`).
 struct ArenaEnd;
 
@@ -2362,6 +2699,10 @@ impl Drop for ArenaEnd {
         ARENA_HOST.with(|x| x.set((0, 0, 0)));
         ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
         EXPERT_MAT.with(|x| x.set(false));
+        ARENA_PEERS.with(|p| p.borrow_mut().clear());
+        EXPERT_SLOT.with(|x| x.set(0));
+        EXPERT_PIN.with(|x| x.set(None));
+        STAGE.with(|x| x.set((0, 0, 0)));
     }
 }
 
@@ -2441,12 +2782,55 @@ fn arena_open(st: &mut State, bytes: usize) -> Res<ArenaEnd> {
 /// A plan build's arena is open: it was sized against the card's free memory
 /// (the overflow in mapped host memory), so the per-matrix budget gates stand aside.
 fn arena_active() -> bool {
-    ARENA.with(|a| a.get().1 > 0) || ARENA_HOST.with(|a| a.get().1 > 0)
+    ARENA.with(|a| a.get().1 > 0) || ARENA_HOST.with(|a| a.get().1 > 0) || !ARENA_PEERS.with(|p| p.borrow().is_empty())
 }
 
 fn arena_view(bytes: usize) -> Option<Buf> {
     let b = bytes.next_multiple_of(256);
     let expert = EXPERT_MAT.with(|e| e.get());
+    if expert {
+        let n_peers = ARENA_PEERS.with(|p| p.borrow().len());
+        if n_peers > 0 {
+            let k = 1 + n_peers;
+            let pin = EXPERT_PIN.with(|x| x.get());
+            let try_card = |idx: usize| -> Option<Buf> {
+                if idx == 0 {
+                    if ARENA_EXP_DEV.with(|x| x.get()) >= b {
+                        if let Some(v) = arena_take(&ARENA, bytes) {
+                            ARENA_EXP_DEV.with(|x| x.set(x.get().saturating_sub(b)));
+                            return Some(v);
+                        }
+                    }
+                    None
+                } else {
+                    ARENA_PEERS.with(|p| {
+                        let mut peers = p.borrow_mut();
+                        let (ptr, cap, used) = &mut peers[idx - 1];
+                        if *ptr != 0 && *used + bytes <= *cap {
+                            let prev = *used;
+                            *used += b;
+                            Some(Buf { ptr: *ptr + prev as u64, bytes, owned: false, slab: None })
+                        } else {
+                            None
+                        }
+                    })
+                }
+            };
+            if let Some(idx) = pin {
+                if let Some(v) = try_card(idx) {
+                    return Some(v);
+                }
+            } else {
+                let start = EXPERT_SLOT.with(|x| x.get()) % k;
+                for off in 0..k {
+                    if let Some(v) = try_card((start + off) % k) {
+                        return Some(v);
+                    }
+                }
+            }
+            return arena_take(&ARENA_HOST, bytes);
+        }
+    }
     if !expert || ARENA_EXP_DEV.with(|x| x.get()) >= b {
         if let Some(v) = arena_take(&ARENA, bytes) {
             if expert {
@@ -2469,7 +2853,7 @@ fn mat_planes(t_bytes: usize, cc_bytes: usize, lad: &[f32]) -> Res<(Buf, Buf, Bu
         None => Buf::new(lad_at + lad_bytes)?,
     };
     let (cc, ld) = (all.view(cc_at, cc_bytes), all.view(lad_at, lad_bytes));
-    unsafe { super::htod(ld.ptr, lad) }?;
+    unsafe { put_f32_sync(ld.ptr, lad) }?;
     Ok((all, cc, ld))
 }
 
@@ -2548,11 +2932,11 @@ fn repack8_on_card(c: &Ctx, fx: &HFuncs, srcs: &[(&[u8], &[u8], Option<&[u8]>)],
         None => Buf::new(bytes)?,
     };
     let rsb = all.view(rs_at, rows * 4);
-    unsafe { super::htod(rsb.ptr, &rs) }?;
+    unsafe { put_f32_sync(rsb.ptr, &rs) }?;
     let cfb = match &cf {
         Some(v) => {
             let b = all.view(cf_at, v.len() * 4);
-            unsafe { super::htod(b.ptr, v) }?;
+            unsafe { put_f32_sync(b.ptr, v) }?;
             Some(b)
         }
         None => None,
@@ -2565,7 +2949,7 @@ fn repack8_on_card(c: &Ctx, fx: &HFuncs, srcs: &[(&[u8], &[u8], Option<&[u8]>)],
         let n = rows.min((t0 + tiles) * 16) - t0 * 16;
         let part = |b: &[u8]| {
             let (from, all) = (t0 * per * cols, b.len());
-            upload(&b[from.min(all)..((t0 + tiles) * per * cols).min(all)])
+            staged(&b[from.min(all)..((t0 + tiles) * per * cols).min(all)])
         };
         let ba = part(srcs[0].0)?;
         let bb = if pair { Some(part(srcs[1].0)?) } else { None };
@@ -2578,6 +2962,7 @@ fn repack8_on_card(c: &Ctx, fx: &HFuncs, srcs: &[(&[u8], &[u8], Option<&[u8]>)],
         }
         // the piece is freed here
         c.sync()?;
+        stage_reset();
     }
     Ok((all, rsb, cfb))
 }
@@ -2859,6 +3244,7 @@ fn repack2_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, rows: 
         c.launch(fx.repack2, (threads.div_ceil(256) as u32, 1), 256, 0, kargs!(ca.ptr, ka.ptr, cb_p, kb_p, stride_i, pair_i, t.ptr, cc.ptr, rows_i, cols_i))?;
     }
     c.sync()?;
+    stage_reset();
     Ok((t, cc, ld))
 }
 
@@ -5514,6 +5900,11 @@ pub(super) struct HPlan {
     /// Routed experts streamed through card slots (graphs off: the host
     /// patches the jobs after each layer's router).
     stream: Option<StreamCell>,
+    /// Active parallel MoE execution across P2P peer cards (shared across prompt and token plans).
+    peer_exec: Arc<Vec<PeerExec>>,
+    c0_arena: (u64, u64),
+    c0_gu_a: Option<Buf>,
+    c0_dn_a: Option<Buf>,
     /// Hy4-flash's Engram rows: per Engram layer the call's memory rows
     /// (f32, uploaded before a call), their planes, the projections
     /// `[row][(1 + ns)·hidden]` and the rows' on flags; the memory width.
@@ -5598,6 +5989,10 @@ pub(super) struct HState {
     arenas: Vec<Buf>,
     /// Their overflow in mapped host memory.
     host_arenas: Vec<HostArena>,
+    /// Resident expert arenas on P2P peer cards.
+    peer_arenas: Vec<PeerArena>,
+    /// Shared active parallel MoE execution handles keyed by model uid: (c0_arena, peer_exec).
+    peer_execs: HashMap<u64, ((u64, u64), Arc<Vec<PeerExec>>)>,
     /// The dense pairs past the card that take turns in a slot, by model.
     pair_slots: HashMap<u64, Arc<PairSlot>>,
     /// The positions the next plan leaves room for on a card short of it, and those each such model's plan did
@@ -6399,6 +6794,8 @@ fn build(
     // (slot bytes, the card's reserve, the stream, whether another plan of
     // the model made it) when the experts stream
     let mut stream_plan: Option<(usize, usize, StreamCell, bool)> = None;
+    let mut c0_arena: (u64, u64) = (0, 0);
+    let mut peer_exec_ranges: Vec<(&'static Ctx, u64, u64)> = Vec::new();
     let mut stream_layers: Vec<StreamLayer> = Vec::new();
     let mut stream_keys: Vec<usize> = Vec::new();
     // a streamed layer's share of the host tier (bytes)
@@ -6604,7 +7001,96 @@ fn build(
         let routed_stack = route_mirror_bytes(layers, 1) > 0;
         let spill_n = std::env::var("CMF_HYB_STREAM_SPILL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if routed_stack { 32 } else { 8 });
         let big_spill = spill_n > 0 && need_exp > 0 && (need - dev_cap) > need_exp / spill_n;
-        if spill && (host_cap > room / 4 * 3 || (big_spill && std::env::var("CMF_HYB_STREAM").as_deref() != Ok("0"))) {
+        let mut peer_fit = false;
+        if spill && live_stream.is_none() && need_exp > 0 && std::env::var("CMF_HYB_PEER_EXPERTS").as_deref() != Ok("0") {
+            let mut peers: Vec<(&'static Ctx, usize)> = Vec::new();
+            for o in super::device_list() {
+                if o == c.ordinal {
+                    continue;
+                }
+                if let Ok(pc) = super::ctx_at(o) {
+                    if c.peer_with(pc) {
+                        let free_p = super::on_card(pc, super::card_free).saturating_sub(1 << 30);
+                        if free_p > (256 << 20) {
+                            peers.push((pc, free_p));
+                        }
+                    }
+                }
+            }
+            let _ = c.current();
+            let nonexp = need - need_exp;
+            let card0_exp_max = free.saturating_sub(reserve).saturating_sub(nonexp);
+            let slack = 64usize << 20;
+            let n_cards = 1 + peers.len();
+            let total_exp_cap = card0_exp_max + peers.iter().map(|p| p.1).sum::<usize>();
+            if !peers.is_empty() && total_exp_cap >= need_exp + slack * n_cards {
+                // Water-fill `need_exp` evenly across [card0, peer1, ...] so Card 0 keeps max headroom.
+                let mut caps = Vec::with_capacity(n_cards);
+                caps.push(card0_exp_max.saturating_sub(slack));
+                for &(_, fp) in &peers {
+                    caps.push(fp.saturating_sub(slack));
+                }
+                let mut allocs = vec![0usize; n_cards];
+                let mut rem = need_exp;
+                loop {
+                    let open: Vec<usize> = (0..n_cards).filter(|&i| allocs[i] < caps[i]).collect();
+                    if rem == 0 || open.is_empty() {
+                        break;
+                    }
+                    let share = rem.div_ceil(open.len());
+                    let mut moved = 0usize;
+                    for i in open {
+                        let take = share.min(caps[i] - allocs[i]).min(rem);
+                        allocs[i] += take;
+                        rem -= take;
+                        moved += take;
+                    }
+                    if moved == 0 {
+                        break;
+                    }
+                }
+                if rem == 0 {
+                    let c0_exp = (allocs[0] + slack).min(card0_exp_max);
+                    if nonexp + c0_exp > 0 {
+                        let a = Buf::new(nonexp + c0_exp)?;
+                        c0_arena = (a.ptr, a.ptr + (nonexp + c0_exp) as u64);
+                        ARENA.with(|x| x.set((a.ptr, nonexp + c0_exp, 0)));
+                        st.hyb.arenas.push(a);
+                    }
+                    ARENA_EXP_DEV.with(|x| x.set(c0_exp));
+                    let mut peer_total = 0usize;
+                    let mut peer_ords = Vec::with_capacity(peers.len());
+                    let mut peer_state = Vec::with_capacity(peers.len());
+                    for (pi, &(pc, fp)) in peers.iter().enumerate() {
+                        let pa_bytes = (allocs[pi + 1] + slack).min(fp);
+                        if pa_bytes == 0 {
+                            continue;
+                        }
+                        let pa = PeerArena::new(pc, pa_bytes)?;
+                        peer_total += pa_bytes;
+                        peer_ords.push(pc.ordinal);
+                        peer_state.push((pa.ptr, pa.bytes, 0));
+                        peer_exec_ranges.push((pc, pa.ptr, pa.ptr + pa.bytes as u64));
+                        st.hyb.peer_arenas.push(pa);
+                    }
+                    let _ = c.current();
+                    ARENA_PEERS.with(|p| *p.borrow_mut() = peer_state);
+                    tracing::info!(
+                        "cuda hybrid: {:.1} GB dense + {:.1} GB experts on card {}, {:.1} GB experts across {} P2P peer card(s) {:?} (round-robin NVLink, 0 streamed)",
+                        nonexp as f64 / 1e9,
+                        c0_exp as f64 / 1e9,
+                        c.ordinal,
+                        peer_total as f64 / 1e9,
+                        peer_ords.len(),
+                        peer_ords
+                    );
+                    peer_fit = true;
+                }
+            }
+        }
+        if peer_fit {
+            // Experts are striped across Card 0 and P2P peer arenas; no streaming or host tier needed.
+        } else if spill && (host_cap > room / 4 * 3 || (big_spill && std::env::var("CMF_HYB_STREAM").as_deref() != Ok("0"))) {
             // past the card and the host's room both: the dense part on the
             // card, the routed experts through card slots (`ExpertStream`)
             let nonexp = need - need_exp;
@@ -6692,6 +7178,14 @@ fn build(
         }
     }
     let _arena_end = ArenaEnd;
+    // Reuse a single 16 MiB staging buffer across every matrix repack in this plan build.
+    let _stage_buf = if STAGE.with(|x| x.get().1 == 0) {
+        let sb = Buf::new(16 << 20)?;
+        STAGE.with(|x| x.set((sb.ptr, sb.bytes, 0)));
+        Some(sb)
+    } else {
+        None
+    };
     let mut out_turns = false;
     if let Some((slot, list)) = turned {
         pairs_to_host(c, st, model, layers, hidden, slot, &list)?;
@@ -6753,15 +7247,35 @@ fn build(
                 }
                 EXPERT_MAT.with(|x| x.set(true));
                 let built = (|| -> Res<()> {
-                    for &(g, u, d) in experts[..e].iter().filter(|_| !streamed) {
+                    for (ei, &(g, u, d)) in experts[..e].iter().enumerate().filter(|(_, _)| !streamed) {
                         // an absent expert: an empty job, never picked
                         if g == usize::MAX {
                             gu_t.push(job_zero());
                             dn_t.push(job_zero());
                             continue;
                         }
+                        EXPERT_SLOT.with(|x| x.set(ei));
+                        let n_peers = ARENA_PEERS.with(|p| p.borrow().len());
+                        if n_peers > 0 {
+                            let k = 1 + n_peers;
+                            let start = ei % k;
+                            let need_pair = card_bytes(model, g, 2 * inter, ehid) + card_bytes(model, d, ehid, inter) + 4096;
+                            let chosen = (0..k).map(|off| (start + off) % k).find(|&idx| {
+                                if idx == 0 {
+                                    ARENA_EXP_DEV.with(|x| x.get()) >= need_pair
+                                } else {
+                                    ARENA_PEERS.with(|p| {
+                                        let peers = p.borrow();
+                                        let (ptr, cap, used) = peers[idx - 1];
+                                        ptr != 0 && used + need_pair <= cap
+                                    })
+                                }
+                            });
+                            EXPERT_PIN.with(|x| x.set(chosen));
+                        }
                         let pm = hmat_pair(c, st, model, &gw6(g), &gw6(u), inter, ehid)?;
                         let dmx = hmat(c, st, model, &gw6(d), ehid, inter)?;
+                        EXPERT_PIN.with(|x| x.set(None));
                         gu_t.push(HyJob { lim: oai_lim, ..job(&pm, 2 * inter, pm.kind as i32 | 0x100 | oai_bit) });
                         dn_t.push(job(&dmx, ehid, dmx.kind as i32));
                         mats.push(pm);
@@ -7658,6 +8172,45 @@ fn build(
         })
         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
     let has_vres = out.iter().any(|l| matches!(&l.mix, Mix::Attn(a) if a.vres.is_some()));
+    let (peer_exec, c0_arena, c0_gu_a, c0_dn_a) = if peer_exec_on() && moe_bufs.is_some() {
+        let mb = moe_bufs.as_ref().unwrap();
+        let jbytes = mb.smax * std::mem::size_of::<HyJob>();
+        if !peer_exec_ranges.is_empty() {
+            let mut pex = Vec::with_capacity(peer_exec_ranges.len());
+            let mut ords = Vec::with_capacity(peer_exec_ranges.len());
+            let mut ok_all = true;
+            for &(pc, lo, hi) in &peer_exec_ranges {
+                match PeerExec::new(c, pc, lo, hi, hpk, hd, mb.smax, mb.qq[0].bytes) {
+                    Ok(p) => {
+                        ords.push(pc.ordinal);
+                        pex.push(p);
+                    }
+                    Err(e) => {
+                        tracing::warn!("cuda hybrid: peer exec on card {} disabled ({e}); falling back to Card 0 NVLink reads", pc.ordinal);
+                        ok_all = false;
+                        break;
+                    }
+                }
+            }
+            let _ = c.current();
+            if ok_all && !pex.is_empty() {
+                let pex = Arc::new(pex);
+                st.hyb.peer_execs.insert(uid, (c0_arena, pex.clone()));
+                tracing::info!("cuda hybrid: active parallel MoE enabled across card {} and peer(s) {:?}", c.ordinal, ords);
+                (pex, c0_arena, Some(Buf::new(jbytes)?), Some(Buf::new(jbytes)?))
+            } else {
+                (Arc::new(Vec::new()), c0_arena, None, None)
+            }
+        } else if let Some(&(saved_c0, ref saved_pex)) = st.hyb.peer_execs.get(&uid) {
+            tracing::info!("cuda hybrid: active parallel MoE attached (reused) across card {} and {} peer(s)", c.ordinal, saved_pex.len());
+            (saved_pex.clone(), saved_c0, Some(Buf::new(jbytes)?), Some(Buf::new(jbytes)?))
+        } else {
+            (Arc::new(Vec::new()), c0_arena, None, None)
+        }
+    } else {
+        (Arc::new(Vec::new()), c0_arena, None, None)
+    };
+    drop(_stage_buf);
     Ok(HPlan {
         turns: st.hyb.pair_slots.get(&uid).cloned().filter(|_| out_turns),
         norm_spread: few_rows(model, "CMF_HYB_NORM_SPREAD"),
@@ -7751,6 +8304,10 @@ fn build(
         yo,
         hgv,
         stream,
+        peer_exec,
+        c0_arena,
+        c0_gu_a,
+        c0_dn_a,
         engram: eng_bufs,
     })
 }
@@ -9637,9 +10194,10 @@ unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs,
         // experts of one codec: that codec's launch
         // (an L4 under Maxwell's 4-bit experts: 8 warps a tile for either launch, or two
         // tiles a block for a decode row, moved nothing: 53.9–54.6 tok/s against 54.1)
-        let pick = |kd: Option<usize>| match kd {
-            Some(d) => fx.mmpk[nt_of(n)][t][1][d],
-            None => fx.mmp[nt_of(n)][t][1],
+        // every slot's gate/up and down: across Card 0 + P2P peers in parallel when `peer_exec` is active.
+        let pick = |fx_: &HFuncs, kd: Option<usize>| match kd {
+            Some(d) => fx_.mmpk[nt_of(n)][t][1][d],
+            None => fx_.mmp[nt_of(n)][t][1],
         };
         let (xp0, xp1) = match compact {
             Some((srow, _, _, cp)) => {
@@ -9649,12 +10207,40 @@ unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs,
             }
             None => (xp0, xp1),
         };
+        let (q0, q1) = (mb.qq[0].ptr, mb.qq[1].ptr);
+        if !plan.peer_exec.is_empty() && m.stream.is_none() && peer_exec_on() {
+            if let (Some(c0_gu), Some(c0_dn)) = (&plan.c0_gu_a, &plan.c0_dn_a) {
+                let (c0_lo, c0_hi) = plan.c0_arena;
+                let (z64, zi) = (0u64, 0i32);
+                let ev_go = plan.peer_exec[0].ev_go;
+                c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, c0_gu.ptr, c0_dn.ptr, si, c0_lo, c0_hi, q0, q1, z64, z64, zi))?;
+                for pe in plan.peer_exec.iter() {
+                    c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pe.gu_a, pe.dn_a, si, pe.arena_lo, pe.arena_hi, q0, q1, pe.qq0, pe.qq1, zi))?;
+                }
+                c.record_event(ev_go)?;
+                for pe in plan.peer_exec.iter() {
+                    pe.pc.current()?;
+                    pe.pc.wait_event(ev_go)?;
+                    pe.pc.launch(pick(&pe.fx, m.kd.0), (s_n as u32 * bpg, 1), 32 * 16, 0, kargs!(pe.gu_a, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+                    pe.pc.launch(pick(&pe.fx, m.kd.1), (s_n as u32 * bpd, 1), 32 * 16, 0, kargs!(pe.dn_a, si, pe.qq0, pe.qq1, pe.qq1, ps_i, ni, inter_i))?;
+                    pe.pc.record_event(pe.ev_done)?;
+                }
+                c.current()?;
+                c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), 32 * 16, 0, kargs!(c0_gu.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+                moe_t(c, 2, &mut tm)?;
+                c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), 32 * 16, 0, kargs!(c0_dn.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
+                for pe in plan.peer_exec.iter() {
+                    c.wait_event(pe.ev_done)?;
+                }
+                moe_t(c, 3, &mut tm)?;
+                return Ok(());
+            }
+        }
         // every slot's gate/up from the normed rows (or their latent)
-        c.launch(pick(m.kd.0), (s_n as u32 * bpg, 1), 32 * 16, 0, kargs!(mb.gu_a.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+        c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), 32 * 16, 0, kargs!(mb.gu_a.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
         moe_t(c, 2, &mut tm)?;
         // every slot's down from its own planes (the job's `xoff`)
-        let (q0, q1) = (mb.qq[0].ptr, mb.qq[1].ptr);
-        c.launch(pick(m.kd.1), (s_n as u32 * bpd, 1), 32 * 16, 0, kargs!(mb.dn_a.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
+        c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), 32 * 16, 0, kargs!(mb.dn_a.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
         moe_t(c, 3, &mut tm)?;
     }
     Ok(())
@@ -10049,7 +10635,7 @@ unsafe fn run_small_inner(
         // a prompt read through this path a chunk at a time launches directly:
         // capturing a graph per chunk shape cost more than the chunk
         // (a streamed plan's host patches the jobs between the launches)
-        if !graphs_on() || DIRECT.with(|d| d.get()) || plan.stream.is_some() || plan.turns.is_some() || plan.dsa.is_some() || hy4_cap_armed() {
+        if !graphs_on() || DIRECT.with(|d| d.get()) || plan.stream.is_some() || plan.turns.is_some() || plan.dsa.is_some() || !plan.peer_exec.is_empty() || hy4_cap_armed() {
             launch(c, plan, &bk, n, tape, plan.ci.ptr, plan.tab.ptr, taps)?;
             if head {
                 head_launch(c, plan, n)?;
@@ -11114,7 +11700,7 @@ pub(super) fn mem_report(c: &Ctx, st: &State, what: &str) {
 /// over its down, the mixture (and `dsh`, the shared expert's rows) added to
 /// `into` (h, or under mHC the zeroed product the merge takes).
 #[allow(clippy::too_many_arguments)]
-unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, into: u64, dsh: u64, b: usize, hidden: usize, eps: f32, gemma_i: i32, norm: u64, layer: usize, lat: Option<(u64, usize)>) -> Res<()> {
+unsafe fn moe_grouped(c: &Ctx, st: &mut State, plan: &HPlan, fx: &HFuncs, m: &MoeL, bh: u64, into: u64, dsh: u64, b: usize, hidden: usize, eps: f32, gemma_i: i32, norm: u64, layer: usize, lat: Option<(u64, usize)>) -> Res<()> {
     let (e, k, inter) = (m.e, m.k, m.inter);
     if e > 1024 || k > 64 || inter % 32 != 0 {
         return Err(format!("a grouped routed FFN of {e} experts, top {k}, width {inter}"));
@@ -11126,6 +11712,8 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
     // latent experts (Hy4-flash) read and write rows of their own width
     let ehid = lat.map_or(hidden, |l| l.1);
     let eh_i = ehid as i32;
+    let use_wmma = moe_wmma_on() && c.is_volta() && rmax == 32 && matches!(m.kd.0, Some(0 | 4)) && matches!(m.kd.1, Some(0 | 4));
+    let use_peers = !plan.peer_exec.is_empty() && m.stream.is_none() && peer_exec_on();
     let x32 = st.scr(c, "hb_mx32", b * hidden * 4)?;
     let logits = st.scr(c, "hb_mlog", b * e * 4)?;
     let sg = if m.sgw.is_some() { st.scr(c, "hb_msg", b * 4)? } else { 0 };
@@ -11134,13 +11722,22 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
     let pos = st.scr(c, "hb_mpos", nk * 4)?;
     let src = st.scr(c, "hb_msrc", nk * 4)?;
     let xg0 = st.scr(c, "hb_mxg0", nk * ehid * 2)?;
-    let xg1 = st.scr(c, "hb_mxg1", nk * ehid * 2)?;
+    let xg1 = if use_wmma { 0 } else { st.scr(c, "hb_mxg1", nk * ehid * 2)? };
+    let xg_sc = if use_wmma { st.scr(c, "hb_mxgsc", (nk * ehid / 32).max(1) * 4)? } else { 0 };
     let qq0 = st.scr(c, "hb_mqq0", nk * inter * 2)?;
     let qq1 = st.scr(c, "hb_mqq1", nk * inter * 2)?;
+    let qq_f32 = if use_wmma { st.scr(c, "hb_mqqf", nk * inter * 4)? } else { 0 };
+    let qq_h1 = if use_wmma { st.scr(c, "hb_mqqh", nk * inter * 2)? } else { 0 };
+    let qq_sc = if use_wmma { st.scr(c, "hb_mqqsc", (nk * inter / 32).max(1) * 4)? } else { 0 };
     let ys = st.scr(c, "hb_mys", nk * ehid * 4)?;
     let gu_a = st.scr(c, "hb_mgua", jmax * std::mem::size_of::<HyJob>())?;
     let dn_a = st.scr(c, "hb_mdna", jmax * std::mem::size_of::<HyJob>())?;
-    let (gi, tb) = if rmax == 64 { (1usize, 1u32) } else { (0, 2) };
+    let (c0_gu_a, c0_dn_a) = if use_wmma || use_peers {
+        (st.scr(c, "hb_mc0gu", jmax * std::mem::size_of::<HyJob>())?, st.scr(c, "hb_mc0dn", jmax * std::mem::size_of::<HyJob>())?)
+    } else {
+        (0, 0)
+    };
+    let (gi, tb) = if use_wmma { (0usize, 1u32) } else if rmax == 64 { (1usize, 1u32) } else { (0, 2) };
     let (bpg, bpd) = (m.bpj_gu.div_ceil(tb), m.bpj_dn.div_ceil(tb));
     let (n_i, e_i, k_i, nk_i, rmax_i, jmax_i, inter_i) = (b as i32, e as i32, k as i32, nk as i32, rmax as i32, jmax as i32, inter as i32);
     let (bg_i, bd_i) = (bpg as i32, bpd as i32);
@@ -11192,12 +11789,75 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
             0,
             kargs!(pidx, nk_i, k_i, e_i, rmax_i, jmax_i, m.gu_t.ptr, m.dn_t.ptr, gu_a, dn_a, pos, src, qq0, qq1, eh_i, inter_i, ys, bg_i, bd_i),
         )?;
-        let tot = (nk * ehid) as u64;
         let xe = lat.map_or(x32, |l| l.0);
-        c.launch(fx.moe_gather, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(xe, src, nk_i, eh_i, xg0, xg1, xg1))?;
-        let f = fx.mmp_g[gi];
-        c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
-        c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
+        if use_wmma && !use_peers {
+            let warps = nk * (ehid / 32);
+            c.launch(fx.moe_gather_h1, (warps.div_ceil(8) as u32, 1), 256, 0, kargs!(xe, src, nk_i, eh_i, xg0, xg_sc))?;
+        } else if !use_wmma {
+            let tot = (nk * ehid) as u64;
+            c.launch(fx.moe_gather, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(xe, src, nk_i, eh_i, xg0, xg1, xg1))?;
+        }
+        if use_peers {
+            let (c0_lo, c0_hi) = plan.c0_arena;
+            let f32_gu = use_wmma as i32;
+            let (c0_q0, c0_q1) = if use_wmma { (qq_f32, 0u64) } else { (0u64, 0u64) };
+            let ev_go = plan.peer_exec[0].ev_go;
+            c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, c0_gu_a, c0_dn_a, jmax_i, c0_lo, c0_hi, qq0, qq1, c0_q0, c0_q1, f32_gu))?;
+            // Ensure each peer's grouped scratch is big enough and filter its jobs.
+            let mut p_ptrs = Vec::with_capacity(plan.peer_exec.len());
+            for pe in plan.peer_exec.iter() {
+                let mut pg = pe.grouped.lock().unwrap();
+                {
+                    let _on = super::CardGuard::enter(pe.pc);
+                    pg.ensure(jmax, b, nk, ehid, inter, use_wmma)?;
+                }
+                p_ptrs.push((pg.gu_a, pg.dn_a, pg.xe, pg.src, pg.xg0, pg.xg_sc, pg.qq0, pg.qq1, pg.qq_h1, pg.qq_sc));
+                drop(pg);
+                c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, p_ptrs.last().unwrap().0, p_ptrs.last().unwrap().1, jmax_i, pe.arena_lo, pe.arena_hi, qq0, qq1, p_ptrs.last().unwrap().6, p_ptrs.last().unwrap().7, f32_gu))?;
+            }
+            c.record_event(ev_go)?;
+            for (pe, &(p_gu, p_dn, p_xe, p_src, p_xg0, p_xgsc, p_q0, p_q1, p_h1, p_sc)) in plan.peer_exec.iter().zip(&p_ptrs) {
+                pe.pc.current()?;
+                pe.pc.wait_event(ev_go)?;
+                if use_wmma {
+                    pe.pc.copy_from(p_xe, c, xe, b * ehid * 4)?;
+                    pe.pc.copy_from(p_src, c, src, nk * 4)?;
+                    pe.pc.launch(pe.fx.moe_gather_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(p_gu, jmax_i, p_xe, p_src, p_xg0, p_xgsc, eh_i))?;
+                    pe.pc.launch(pe.fx.q24_wmma_g, (jmax as u32 * bpg, 1), 256, 0, kargs!(p_gu, jmax_i, p_xg0, p_xgsc, eh_i, rmax_i, eh_i, bg_i))?;
+                    pe.pc.launch(pe.fx.f32_to_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(p_dn, jmax_i, p_q0, p_h1, p_sc, inter_i))?;
+                    pe.pc.launch(pe.fx.q24_wmma_g, (jmax as u32 * bpd, 1), 256, 0, kargs!(p_dn, jmax_i, p_h1, p_sc, inter_i, rmax_i, inter_i, bd_i))?;
+                } else {
+                    let f = pe.fx.mmp_g[gi];
+                    pe.pc.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(p_gu, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
+                    pe.pc.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(p_dn, jmax_i, p_q0, p_q1, p_q1, inter_i, rmax_i, inter_i))?;
+                }
+                pe.pc.record_event(pe.ev_done)?;
+            }
+            c.current()?;
+            if use_wmma {
+                c.launch(fx.moe_gather_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xe, src, xg0, xg_sc, eh_i))?;
+                c.launch(fx.q24_wmma_g, (jmax as u32 * bpg, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xg0, xg_sc, eh_i, rmax_i, eh_i, bg_i))?;
+                c.launch(fx.f32_to_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_f32, qq_h1, qq_sc, inter_i))?;
+                c.launch(fx.q24_wmma_g, (jmax as u32 * bpd, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_h1, qq_sc, inter_i, rmax_i, inter_i, bd_i))?;
+            } else {
+                let f = fx.mmp_g[gi];
+                c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(c0_gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
+                c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(c0_dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
+            }
+            for pe in plan.peer_exec.iter() {
+                c.wait_event(pe.ev_done)?;
+            }
+        } else if use_wmma {
+            let (lo0, hi0, one_i) = (0u64, u64::MAX, 1i32);
+            c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, c0_gu_a, c0_dn_a, jmax_i, lo0, hi0, qq0, qq1, qq_f32, nul, one_i))?;
+            c.launch(fx.q24_wmma_g, (jmax as u32 * bpg, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xg0, xg_sc, eh_i, rmax_i, eh_i, bg_i))?;
+            c.launch(fx.f32_to_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_f32, qq_h1, qq_sc, inter_i))?;
+            c.launch(fx.q24_wmma_g, (jmax as u32 * bpd, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_h1, qq_sc, inter_i, rmax_i, inter_i, bd_i))?;
+        } else {
+            let f = fx.mmp_g[gi];
+            c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
+            c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
+        }
         let gated_i = (m.gated && sg != 0) as i32;
         c.launch(fx.moe_gcombine, (ehid.div_ceil(256) as u32, b as u32), 256, 0, kargs!(into, ys, pos, pwt, dsh, sg, gated_i, n_i, k_i, eh_i))?;
     }
@@ -12178,7 +12838,7 @@ unsafe fn big(
             mul(&lt._mats.0, bxn, lx, lt.dim, 1.0, 0.0)?;
             unsafe {
                 cu::memset_d8_async(acc, 0, n * 4, c.stream).map_err(derr)?;
-                moe_grouped(c, st, fx, m, bh, acc, 0, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, Some((lx, lt.dim)))?;
+                moe_grouped(c, st, plan, fx, m, bh, acc, 0, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, Some((lx, lt.dim)))?;
                 let n64 = n as u64;
                 c.launch(fx.to_half, (n.div_ceil(256) as u32, 1), 256, 0, kargs!(acc, ach, n64))?;
             }
@@ -12195,7 +12855,7 @@ unsafe fn big(
                 }
                 None => bh,
             };
-            unsafe { moe_grouped(c, st, fx, m, bh, into, dsh, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, None)? };
+            unsafe { moe_grouped(c, st, plan, fx, m, bh, into, dsh, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, None)? };
             if let Some((mm, mp, r)) = mh {
                 unsafe { mhc_out(c, fx, hidden, mm, mp, r, true, b, pl.ffn_out.as_deref().map(|w| (w, eps)))? };
             }

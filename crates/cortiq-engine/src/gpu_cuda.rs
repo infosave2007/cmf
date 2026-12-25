@@ -1786,6 +1786,29 @@ fn spread_cards(model: &CmfModel, first: &Ctx, listed: usize) -> usize {
     want.clamp(1, listed)
 }
 
+/// Number of CUDA cards with peer-to-peer memory access to the primary card (1 when single-GPU or no P2P).
+pub fn peer_vram_cards() -> usize {
+    if std::env::var("CMF_HYB_PEER_EXPERTS").as_deref() == Ok("0") {
+        return 1;
+    }
+    let Some(c) = primary() else { return 1 };
+    let mut n = 1usize;
+    for o in device_list() {
+        if o == c.ordinal {
+            continue;
+        }
+        let (Ok(da), Ok(db)) = (cu::device::get(c.ordinal), cu::device::get(o)) else { continue };
+        let mut can = 0i32;
+        if unsafe { cs::cuDeviceCanAccessPeer(&mut can, da, db).result().is_ok() && can != 0 } {
+            let mut can_rev = 0i32;
+            if unsafe { cs::cuDeviceCanAccessPeer(&mut can_rev, db, da).result().is_ok() && can_rev != 0 } {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// The spread of `model` (decided at its first graph call), noted for the sequence `kv_id`; `None`: the model
 /// is on one card, or this thread is already inside a card's span.
 fn spread_of(model: &Arc<CmfModel>, kv_id: u64) -> Option<Arc<Spread>> {
@@ -3273,8 +3296,8 @@ pub fn forward_token_graph(
     hidden_too: bool,
 ) -> TokenGraphOutcome {
     // a stack over several cards: its layers card after card, the hidden row through the host between them
-    // (a looped stack, a multi-step burst and a sealed far field stay on one card)
-    let plain = steps == 1 && loop_norm_at.is_empty() && !o1.iter().any(Option::is_some);
+    // (a looped stack, a multi-step burst, an mHC stack and a sealed far field stay on one card)
+    let plain = steps == 1 && loop_norm_at.is_empty() && !o1.iter().any(Option::is_some) && !layers.iter().any(|l| l.mhc.is_some());
     if plain && let Some(sp) = spread_of(model, kv_id) {
         let n = layers.len();
         let mut ran_all = 0usize;
@@ -3703,9 +3726,9 @@ pub fn forward_batch_graph_at(
     spec: Option<crate::gpu::SpecTail<'_>>,
     layers_run: Option<&mut usize>,
 ) -> BatchGraphOutcome {
-    // a stack over several cards: the chunk's rows card after card (a looped stack and a sealed far field
+    // a stack over several cards: the chunk's rows card after card (a looped stack, an mHC stack and a sealed far field
     // stay on one card)
-    let plain = crate::gpu::batch_loop_norm().is_none() && !o1.iter().any(Option::is_some);
+    let plain = crate::gpu::batch_loop_norm().is_none() && !o1.iter().any(Option::is_some) && !layers.iter().any(|l| l.mhc.is_some());
     if plain && let Some(sp) = spread_of(model, kv_id) {
         let n = layers.len();
         let mut spec = spec;

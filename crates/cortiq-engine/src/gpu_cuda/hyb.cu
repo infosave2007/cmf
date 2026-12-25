@@ -1422,8 +1422,15 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                     a00 = a_q4g(W[0], 0), a01 = a_q4g(W[0], 1), a02 = a_q4g(W[0], 2), a03 = a_q4g(W[0], 3);
                     a10 = a_q4g(W[1], 0), a11 = a_q4g(W[1], 1), a12 = a_q4g(W[1], 2), a13 = a_q4g(W[1], 3);
                 } else if (q2) {
-                    a00 = a_q2(W[0], 0, q2a), a01 = a_q2(W[0], 1, q2a), a02 = a_q2(W[0], 2, q2a), a03 = a_q2(W[0], 3, q2a);
-                    a10 = a_q2(W[0], 4, q2a), a11 = a_q2(W[0], 5, q2a), a12 = a_q2(W[0], 6, q2a), a13 = a_q2(W[0], 7, q2a);
+#if MMP_VDOT && MMP_VRAW && __CUDA_ARCH__ < 800
+                    if (vdot) {
+                        a00 = a01 = a02 = a03 = a10 = a11 = a12 = a13 = 0u;
+                    } else
+#endif
+                    {
+                        a00 = a_q2(W[0], 0, q2a), a01 = a_q2(W[0], 1, q2a), a02 = a_q2(W[0], 2, q2a), a03 = a_q2(W[0], 3, q2a);
+                        a10 = a_q2(W[0], 4, q2a), a11 = a_q2(W[0], 5, q2a), a12 = a_q2(W[0], 6, q2a), a13 = a_q2(W[0], 7, q2a);
+                    }
                 } else if (q1t) {
                     a00 = a_q1t(W[0], 0), a01 = a_q1t(W[0], 1), a02 = a_q1t(W[0], 2), a03 = a_q1t(W[0], 3);
                     a10 = a_q1t(W[0], 4), a11 = a_q1t(W[0], 5), a12 = a_q1t(W[0], 6), a13 = a_q1t(W[0], 7);
@@ -1479,8 +1486,9 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                     }
                     // k = 2*tig + 8*q (+1): q = 0,1 first half (a0x), 2,3 second (a1x)
                     const u32 ra[4] = {a00, a02, a10, a12}, rb[4] = {a01, a03, a11, a13};
-                    // q4tp: unpack nibbles once per group across all 1..8 rows in flight.
+                    // q4tp / q2tp: unpack directly to f32 once per group across all 1..8 rows in flight.
                     const bool raw4 = MMP_VRAW && !(q4g || q2 || q1t || q1 || i8);
+                    const bool raw2 = MMP_VRAW && q2;
                     float wal[4], wah[4], wbl[4], wbh[4];
                     if (raw4) {
 #pragma unroll
@@ -1493,6 +1501,26 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                             wah[q] = __fsub_rn(__uint_as_float(ha & 0xFFFF0000u), 136.0f);
                             wbl[q] = __fsub_rn(__uint_as_float(hb << 16), 136.0f);
                             wbh[q] = __fsub_rn(__uint_as_float(hb & 0xFFFF0000u), 136.0f);
+                        }
+                    } else if (raw2) {
+#pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            const int sh = 4 * q;
+                            if (q2a) {
+                                const u32 ha = ((W[0] >> sh) & 0x00030003u) | 0x43004300u;
+                                const u32 hb = ((W[0] >> (sh + 2)) & 0x00030003u) | 0x43004300u;
+                                wal[q] = __fsub_rn(__uint_as_float(ha << 16), 129.0f);
+                                wah[q] = __fsub_rn(__uint_as_float(ha & 0xFFFF0000u), 129.0f);
+                                wbl[q] = __fsub_rn(__uint_as_float(hb << 16), 129.0f);
+                                wbh[q] = __fsub_rn(__uint_as_float(hb & 0xFFFF0000u), 129.0f);
+                            } else {
+                                const u32 ha = (((W[0] >> sh) & 0x00030003u) << 1) | 0x43004300u;
+                                const u32 hb = (((W[0] >> (sh + 2)) & 0x00030003u) << 1) | 0x43004300u;
+                                wal[q] = __fsub_rn(__uint_as_float(ha << 16), 131.0f);
+                                wah[q] = __fsub_rn(__uint_as_float(ha & 0xFFFF0000u), 131.0f);
+                                wbl[q] = __fsub_rn(__uint_as_float(hb << 16), 131.0f);
+                                wbh[q] = __fsub_rn(__uint_as_float(hb & 0xFFFF0000u), 131.0f);
+                            }
                         }
                     }
 #pragma unroll
@@ -1509,7 +1537,7 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                                 const u32 p0 = *(const u32*)(x0 + xo + 8 * q), p1 = *(const u32*)(x1 + xo + 8 * q);
                                 const float xl = __fadd_rn(__uint_as_float(p0 << 16), __uint_as_float(p1 << 16));
                                 const float xh = __fadd_rn(__uint_as_float(p0 & 0xFFFF0000u), __uint_as_float(p1 & 0xFFFF0000u));
-                                if (raw4) {
+                                if (raw4 || raw2) {
                                     da = fmaf(wal[q], xl, da);
                                     da = fmaf(wah[q], xh, da);
                                     db = fmaf(wbl[q], xl, db);
@@ -6674,3 +6702,327 @@ extern "C" __global__ void hy_blr_z(const u16* __restrict__ x0, const u16* __res
     if (NPL > 2) x = __fadd_rn(x, bf2f(x2[xi]));
     put3(z0, z1, z1, (size_t)j * slots * din + i, __fmul_rn(g[i], x));
 }
+
+// ---- Volta (sm_70) FP16 Tensor Core grouped MoE + multi-GPU job filter ----
+
+// Gather picked f32 rows [nk] from `xn` [b][hidden] into single-plane power-of-two scaled FP16 layout (`hy_h1_group`).
+// One warp handles one (q, 32-column group).
+extern "C" __global__ void hy_moe_gather_h1(const float* __restrict__ xn, const int* __restrict__ src,
+                                            int total, int hidden, u16* __restrict__ o0, float* __restrict__ sc)
+{
+    const size_t w = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, gpr = hidden >> 5;
+    const size_t q = w / gpr;
+    if (q >= (size_t)total) return;
+    const int g = (int)(w - q * gpr);
+    const float v = xn[(size_t)src[q] * hidden + g * 32 + lane];
+    u16 hi;
+    float down;
+    const int perm = hy_h1_group(v, lane, hi, down);
+    o0[q * hidden + g * 32 + perm] = hi;
+    if (lane == 0) sc[q * gpr + g] = down;
+}
+
+// Gather ONLY active jobs' f32 rows [r0 .. r0+nr] from `xn` [b][hidden] into `hy_h1_group` FP16 + scale layout.
+// Block j handles job j (using gu_a's xoff = r0 * hidden and nr).
+extern "C" __global__ void hy_moe_gather_h1_jobs(const HyJob* __restrict__ jobs, int njobs,
+                                                 const float* __restrict__ xn, const int* __restrict__ src,
+                                                 u16* __restrict__ o0, float* __restrict__ sc, int hidden)
+{
+    const int j = (int)blockIdx.x;
+    if (j >= njobs) return;
+    const HyJob jb = jobs[j];
+    if (jb.rows <= 0 || jb.nr <= 0) return;
+    const int gpr = hidden >> 5;
+    const int r0 = jb.xoff / hidden;
+    const int nr = jb.nr;
+    const int total_w = nr * gpr;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, NW = blockDim.x >> 5;
+    for (int wi = warp; wi < total_w; wi += NW) {
+        const int r = r0 + wi / gpr;
+        const int g = wi % gpr;
+        const float v = xn[(size_t)src[r] * hidden + g * 32 + lane];
+        u16 hi;
+        float down;
+        const int perm = hy_h1_group(v, lane, hi, down);
+        o0[(size_t)r * hidden + g * 32 + perm] = hi;
+        if (lane == 0) sc[(size_t)r * gpr + g] = down;
+    }
+}
+
+// Convert only active jobs' f32 intermediate rows [r0 .. r0+nr][cols] into `hy_h1_group` FP16 + scale layout.
+// Block j handles job j (using dn_a's xoff = r0 * cols and nr).
+extern "C" __global__ void hy_f32_to_h1_jobs(const HyJob* __restrict__ jobs, int njobs,
+                                             const float* __restrict__ src, u16* __restrict__ o0,
+                                             float* __restrict__ sc, int cols)
+{
+    const int j = (int)blockIdx.x;
+    if (j >= njobs) return;
+    const HyJob jb = jobs[j];
+    if (jb.rows <= 0 || jb.nr <= 0) return;
+    const int gpr = cols >> 5;
+    const int r0 = jb.xoff / cols;
+    const int nr = jb.nr;
+    const int total_w = nr * gpr;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, NW = blockDim.x >> 5;
+    for (int wi = warp; wi < total_w; wi += NW) {
+        const int r = r0 + wi / gpr;
+        const int g = wi % gpr;
+        const size_t base = (size_t)r * cols + g * 32;
+        u16 hi;
+        float down;
+        const int perm = hy_h1_group(src[base + lane], lane, hi, down);
+        o0[base + perm] = hi;
+        if (lane == 0) sc[(size_t)r * gpr + g] = down;
+    }
+}
+
+// Filter a layer's (gu, dn) job tables to the experts resident inside [arena_lo, arena_hi).
+// Optionally remaps gu's output pointer(s) to a card-local intermediate buffer (and scales offset x2 for f32).
+extern "C" __global__ void hy_moe_filter_jobs(const HyJob* __restrict__ src_gu, const HyJob* __restrict__ src_dn,
+                                              HyJob* __restrict__ dst_gu, HyJob* __restrict__ dst_dn,
+                                              int nj, u64 arena_lo, u64 arena_hi,
+                                              u64 qq0_old, u64 qq1_old, u64 qq0_new, u64 qq1_new, int f32_gu)
+{
+    for (int j = threadIdx.x; j < nj; j += blockDim.x) {
+        HyJob g = src_gu[j];
+        HyJob d = src_dn[j];
+        const bool keep = (g.rows > 0) && (d.rows > 0) && (g.w >= arena_lo) && (g.w < arena_hi) && (d.w >= arena_lo) && (d.w < arena_hi);
+        if (!keep) {
+            g.rows = 0;
+            g.nr = 0;
+            d.rows = 0;
+            d.nr = 0;
+        } else if (qq0_new != 0) {
+            const u64 off = g.y - qq0_old;
+            if (f32_gu) {
+                g.y = qq0_new + 2u * off;
+                g.res = 0;
+            } else {
+                g.y = qq0_new + off;
+                if (qq1_new != 0) g.res = qq1_new + (g.res - qq1_old);
+            }
+        }
+        dst_gu[j] = g;
+        dst_dn[j] = d;
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+__device__ __forceinline__ u32 hy_q2_h2(u32 W, int reg, bool aff) {
+    u32 r;
+    if (aff) {
+        const u32 h = ((W >> (2 * reg)) & 0x00030003u) | 0x64006400u;
+        asm("add.f16x2 %0, %1, %2;" : "=r"(r) : "r"(h), "r"(0xE401E401u));
+    } else {
+        const u32 h = (((W >> (2 * reg)) & 0x00030003u) << 1) | 0x64006400u;
+        asm("add.f16x2 %0, %1, %2;" : "=r"(r) : "r"(h), "r"(0xE403E403u));
+    }
+    return r;
+}
+
+__device__ __forceinline__ u32 hy_q4_h2(u32 X, int m) {
+    u32 h, r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(h) : "r"(X >> (4 * m)), "r"(0x000F000Fu), "r"(0x64006400u));
+    asm("add.f16x2 %0, %1, %2;" : "=r"(r) : "r"(h), "r"(0xE408E408u));
+    return r;
+}
+
+// Grouped q2tp/q4tp MoE kernel using Volta m8n8k4 FP16 Tensor Cores (`hy_mma84`).
+// Two-pass NT=2 (16 rows per pass, up to 32 rows per job) cuts registers & smem in half on sm_70.
+// Direct `jx = bid / bpj` avoids binary search and exits empty blocks after 1 load.
+template <int KS>
+__device__ __forceinline__ void hy_q24_wmma_g_body(const HyJob* __restrict__ jobs, int njobs,
+                                                   const u16* __restrict__ x0, const float* __restrict__ sc,
+                                                   int xstride, int nrows_in, int cols, int bpj)
+{
+    const int bid = (int)blockIdx.x;
+    const int jx = bid / bpj;
+    if (jx >= njobs) return;
+    const HyJob jb = jobs[jx];
+    if (jb.rows <= 0) return;
+    const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in;
+    if (nrows <= 0) return;
+    const int rows = jb.rows, ntile = (rows + 15) >> 4, tile = bid - jx * bpj;
+    if (tile >= ntile) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int kd = jb.kind & 0xFF;
+    const bool is_q4 = (kd == 6);
+    const bool is_q2a = (kd == 9);
+    const float q2_half = is_q2a ? 1.0f : 0.5f;
+    const int gpr = JOB_COLS(jb, cols) >> 5;
+    const int per = (gpr + KS - 1) / KS;
+    const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
+    const int qp = (lane >> 2) & 3, qm = (lane & 3) | ((lane >> 4) << 2);
+    const int cb = lane & 2;
+    const int src_lane = (qm << 2) | qp;
+    const int r_e = HY84_ROW(lane, 0);
+    const int r_o = HY84_ROW(lane, 2);
+    const int S1 = xstride >> 5;
+    const size_t xoff = (size_t)jb.xoff;
+    const int soff = jb.xoff >> 5;
+    const u8* Cc = (const u8*)jb.aux0;
+    const float2* lad = (const float2*)jb.aux1;
+    const int tr0 = tile * 16;
+    const float2 pe0 = (tr0 + r_e < rows) ? lad[tr0 + r_e] : make_float2(0.f, 0.f);
+    const float2 po0 = (tr0 + r_o < rows) ? lad[tr0 + r_o] : make_float2(0.f, 0.f);
+    const float2 pe1 = (tr0 + r_e + 8 < rows) ? lad[tr0 + r_e + 8] : make_float2(0.f, 0.f);
+    const float2 po1 = (tr0 + r_o + 8 < rows) ? lad[tr0 + r_o + 8] : make_float2(0.f, 0.f);
+
+    __shared__ float part[KS][2][16][8];
+    const int npass = (nrows > 16) ? 2 : 1;
+    for (int pass = 0; pass < npass; pass++) {
+        const int rbase = pass * 16;
+        const int p_rows = min(16, nrows - rbase);
+        float acc[2][2][8];
+#pragma unroll
+        for (int t = 0; t < 2; t++)
+#pragma unroll
+            for (int h = 0; h < 2; h++)
+#pragma unroll
+                for (int i = 0; i < 8; i++) acc[t][h][i] = 0.0f;
+
+        for (int g = g0; g < g1; g++) {
+            const size_t tg = (size_t)tile * gpr + g;
+            u32 h0x, h0y, h0z, h0w, h1x, h1y, h1z, h1w;
+            float we0, wo0, we1, wo1;
+            if (is_q4) {
+                const uint2 X = ((const uint2*)jb.w)[tg * 32 + src_lane];
+                h0x = hy_q4_h2(X.x, 0);
+                h0y = hy_q4_h2(X.x, 2);
+                h0z = hy_q4_h2(X.y, 0);
+                h0w = hy_q4_h2(X.y, 2);
+                h1x = hy_q4_h2(X.x, 1);
+                h1y = hy_q4_h2(X.x, 3);
+                h1z = hy_q4_h2(X.y, 1);
+                h1w = hy_q4_h2(X.y, 3);
+                we0 = exp2f(fmaf((float)rung(Cc, tg, r_e), pe0.y, pe0.x));
+                wo0 = exp2f(fmaf((float)rung(Cc, tg, r_o), po0.y, po0.x));
+                we1 = exp2f(fmaf((float)rung(Cc, tg, r_e + 8), pe1.y, pe1.x));
+                wo1 = exp2f(fmaf((float)rung(Cc, tg, r_o + 8), po1.y, po1.x));
+            } else {
+                const u32 W = ((const u32*)jb.w)[tg * 32 + src_lane];
+                h0x = hy_q2_h2(W, 0, is_q2a);
+                h0y = hy_q2_h2(W, 2, is_q2a);
+                h0z = hy_q2_h2(W, 4, is_q2a);
+                h0w = hy_q2_h2(W, 6, is_q2a);
+                h1x = hy_q2_h2(W, 1, is_q2a);
+                h1y = hy_q2_h2(W, 3, is_q2a);
+                h1z = hy_q2_h2(W, 5, is_q2a);
+                h1w = hy_q2_h2(W, 7, is_q2a);
+                const int ce0 = rung(Cc, tg, r_e), co0 = rung(Cc, tg, r_o);
+                const int ce1 = rung(Cc, tg, r_e + 8), co1 = rung(Cc, tg, r_o + 8);
+                we0 = ce0 ? q2_half * exp2f(fmaf((float)(ce0 - 1), pe0.y, pe0.x)) : 0.0f;
+                wo0 = co0 ? q2_half * exp2f(fmaf((float)(co0 - 1), po0.y, po0.x)) : 0.0f;
+                we1 = ce1 ? q2_half * exp2f(fmaf((float)(ce1 - 1), pe1.y, pe1.x)) : 0.0f;
+                wo1 = co1 ? q2_half * exp2f(fmaf((float)(co1 - 1), po1.y, po1.x)) : 0.0f;
+            }
+#pragma unroll
+            for (int t = 0; t < 2; t++) {
+                if (t * 8 >= p_rows) break;
+                const int jt = rbase + t * 8 + qm;
+                const int ct = rbase + t * 8 + cb;
+                const uint4 Ba = (jt < nrows) ? *((const uint4*)(x0 + xoff + (size_t)jt * xstride) + qp + g * 4) : make_uint4(0u, 0u, 0u, 0u);
+                const float sb0 = (ct < nrows) ? sc[soff + (size_t)ct * S1 + g] : 0.0f;
+                const float sb1 = (ct + 1 < nrows) ? sc[soff + (size_t)(ct + 1) * S1 + g] : 0.0f;
+                const float sb4 = (ct + 4 < nrows) ? sc[soff + (size_t)(ct + 4) * S1 + g] : 0.0f;
+                const float sb5 = (ct + 5 < nrows) ? sc[soff + (size_t)(ct + 5) * S1 + g] : 0.0f;
+                {
+                    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    hy_mma84(c, h0x, h0y, Ba.x, Ba.y);
+                    hy_mma84(c, h0z, h0w, Ba.z, Ba.w);
+                    acc[t][0][0] = fmaf(we0 * sb0, c[0], acc[t][0][0]);
+                    acc[t][0][1] = fmaf(we0 * sb1, c[1], acc[t][0][1]);
+                    acc[t][0][2] = fmaf(wo0 * sb0, c[2], acc[t][0][2]);
+                    acc[t][0][3] = fmaf(wo0 * sb1, c[3], acc[t][0][3]);
+                    acc[t][0][4] = fmaf(we0 * sb4, c[4], acc[t][0][4]);
+                    acc[t][0][5] = fmaf(we0 * sb5, c[5], acc[t][0][5]);
+                    acc[t][0][6] = fmaf(wo0 * sb4, c[6], acc[t][0][6]);
+                    acc[t][0][7] = fmaf(wo0 * sb5, c[7], acc[t][0][7]);
+                }
+                {
+                    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    hy_mma84(c, h1x, h1y, Ba.x, Ba.y);
+                    hy_mma84(c, h1z, h1w, Ba.z, Ba.w);
+                    acc[t][1][0] = fmaf(we1 * sb0, c[0], acc[t][1][0]);
+                    acc[t][1][1] = fmaf(we1 * sb1, c[1], acc[t][1][1]);
+                    acc[t][1][2] = fmaf(wo1 * sb0, c[2], acc[t][1][2]);
+                    acc[t][1][3] = fmaf(wo1 * sb1, c[3], acc[t][1][3]);
+                    acc[t][1][4] = fmaf(we1 * sb4, c[4], acc[t][1][4]);
+                    acc[t][1][5] = fmaf(we1 * sb5, c[5], acc[t][1][5]);
+                    acc[t][1][6] = fmaf(wo1 * sb4, c[6], acc[t][1][6]);
+                    acc[t][1][7] = fmaf(wo1 * sb5, c[7], acc[t][1][7]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 2; t++)
+#pragma unroll
+            for (int h = 0; h < 2; h++)
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    float v = acc[t][h][i];
+                    v = __fadd_rn(v, __shfl_xor_sync(FULL, v, 4));
+                    v = __fadd_rn(v, __shfl_xor_sync(FULL, v, 8));
+                    if (qp == 0) part[warp][t][h * 8 + HY84_ROW(lane, i)][cb + (i & 1) + ((i & 4) ? 4 : 0)] = v;
+                }
+        __syncthreads();
+        if (jb.kind & 0x100) {
+            float* yf = (float*)jb.y;
+            for (int o = tid; o < 2 * 64; o += blockDim.x) {
+                const int jj = o & 7, gd = (o >> 3) & 7, t = o >> 6;
+                const int jrow = rbase + t * 8 + jj;
+                const int r = tile * 8 + gd;
+                if (jrow >= nrows || 2 * r >= rows) continue;
+                float g = part[0][t][gd][jj], u = part[0][t][gd + 8][jj];
+#pragma unroll
+                for (int k = 1; k < KS; k++) {
+                    g = __fadd_rn(g, part[k][t][gd][jj]);
+                    u = __fadd_rn(u, part[k][t][gd + 8][jj]);
+                }
+                float v;
+                if (jb.kind & 0x2000) {
+                    const float cu = __int_as_float(jb.pad0);
+                    v = __fmul_rn(__fmul_rn(jb.lim * tanhf(g / jb.lim), __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-g)))), cu * tanhf(u / cu));
+                } else {
+                    if (jb.lim > 0.0f) {
+                        g = fminf(g, jb.lim);
+                        u = fminf(fmaxf(u, -jb.lim), jb.lim);
+                    }
+                    const bool oai = (jb.kind & 0x1000) != 0;
+                    const float act = (jb.kind & 0x200) ? gelu_t(g) : (jb.kind & 0x400) ? gelu_e(g)
+                        : __fdiv_rn(g, __fadd_rn(1.0f, expf(oai ? -1.702f * g : -g)));
+                    v = __fmul_rn(act, oai ? __fadd_rn(u, 1.0f) : u);
+                }
+                if (jb.ocf) v = __fmul_rn(v, ((const float*)jb.ocf)[r]);
+                yf[(size_t)jrow * jb.ystride + r] = v;
+            }
+        } else {
+            float* y = (float*)jb.y;
+            const float* res = (const float*)jb.res;
+            for (int o = tid; o < 2 * 128; o += blockDim.x) {
+                const int jj = o & 7, rl = (o >> 3) & 15, t = o >> 7;
+                const int jrow = rbase + t * 8 + jj;
+                const int r = tile * 16 + rl;
+                if (jrow >= nrows || r >= rows) continue;
+                float v = part[0][t][rl][jj];
+#pragma unroll
+                for (int k = 1; k < KS; k++) v = __fadd_rn(v, part[k][t][rl][jj]);
+                const size_t at = (size_t)jrow * jb.ystride + r;
+                y[at] = res ? __fadd_rn(res[at], v) : v;
+            }
+        }
+        if (pass + 1 < npass) __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32 * 8) hy_q24_wmma_g_4_8(
+    const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0,
+    const float* __restrict__ sc, int xstride, int n, int cols, int bpj)
+{
+    hy_q24_wmma_g_body<8>(jobs, njobs, x0, sc, xstride, n, cols, bpj);
+}
+#else
+extern "C" __global__ void hy_q24_wmma_g_4_8(
+    const HyJob*, int, const u16*, const float*, int, int, int, int) {}
+#endif
