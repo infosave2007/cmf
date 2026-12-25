@@ -651,7 +651,7 @@ fn moe(m: &Moe, cfg: &Cfg, li: usize, x: &[f32], n: usize, pool: Option<&Pool>) 
 
 /// The rows of `xs` through the experts a card does not hold: `away`, (expert, row) in the experts' order; a row of output each.
 pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[&[f32]]) -> Result<Vec<f32>, String> {
-    use crate::qtensor::{HostBatch, float_activations_scope, q2tp_host_rows, q4tp_host_rows, tiledp_matmat_host_own_then};
+    use crate::qtensor::{HostBatch, float_activations_scope, q2tp_host_rows, tiledp_matmat_host_own_then};
     const OUT: &str = "an expert outside the file";
     let (dim, inter, total) = (cfg.dim, cfg.moe_inter, away.len());
     let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -684,7 +684,7 @@ pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[
             }
         }
         let done = match exact {
-            true => q4tp_host_rows(&mut batch, xs, Some(pool)) || float_activations_scope(|| tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), true, None)),
+            true => float_activations_scope(|| tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), true, None)),
             false => q2tp_host_rows(&mut batch, xs, Some(pool)) || tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), false, None),
         };
         if !done {

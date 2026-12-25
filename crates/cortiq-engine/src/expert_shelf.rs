@@ -73,12 +73,17 @@ struct Count {
     carded: u64,
     read: u64,
     back: u64,
+    /// Read because somebody waited for it already; on its way when somebody came to wait for it.
+    sudden: u64,
+    chased: u64,
     waited: std::time::Duration,
 }
 
 #[derive(Default)]
 struct Queue {
+    /// Somebody waits for these; somebody will most likely ask for these soon; the first fill.
     urgent: VecDeque<Block>,
+    ahead: VecDeque<Block>,
     lazy: VecDeque<Block>,
 }
 
@@ -292,27 +297,39 @@ impl Shelf {
         (self.here[e].load(Ordering::SeqCst) == p).then_some(loan)
     }
 
-    /// Expert `e`, from the disk when it is not there: on its way from now on, ahead of all that nobody waits for. None: every
-    /// place is in use.
-    pub(crate) fn fetch(self: &Arc<Self>, e: usize) -> Option<Loan> {
+    /// Expert `e`, from the disk when it is not there: on its way from now on, when somebody waits for it (`now`) ahead of all
+    /// others. None: every place is in use; or nobody waits for it, and a card has it.
+    pub(crate) fn fetch(self: &Arc<Self>, e: usize, now: bool) -> Option<Loan> {
         let mut b = self.book();
+        if !now && b.on_card[e] {
+            return None;
+        }
         let mut p = b.at[e];
         if p == NONE {
             p = self.clear(&mut b)? as u32;
             (b.owner[p as usize], b.at[e]) = (e as u32, p);
             b.count.read += 1;
+            b.count.sudden += u64::from(now);
             let blocks = self.blocks(e, p as usize);
             self.left[p as usize].store(blocks.len() as u32 + 1, Ordering::SeqCst);
             self.lent[p as usize].fetch_add(1, Ordering::SeqCst);
-            self.queue.lock().unwrap().urgent.extend(blocks);
+            let mut q = self.queue.lock().unwrap();
+            if now { &mut q.urgent } else { &mut q.ahead }.extend(blocks);
+            drop(q);
             self.work.notify_all();
         } else {
             self.lent[p as usize].fetch_add(1, Ordering::SeqCst);
             if self.here[e].load(Ordering::SeqCst) == NONE {
+                b.count.chased += u64::from(now);
                 let mut q = self.queue.lock().unwrap();
-                let (now, later): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut q.lazy).into_iter().partition(|x| x.place == p);
-                q.lazy = later;
-                q.urgent.extend(now);
+                let mut mine = VecDeque::new();
+                let Queue { ahead, lazy, .. } = &mut *q;
+                for from in [ahead, lazy] {
+                    let (its, others) = std::mem::take(from).into_iter().partition::<VecDeque<_>, _>(|x| x.place == p);
+                    *from = others;
+                    mine.extend(its);
+                }
+                if now { &mut q.urgent } else { &mut q.ahead }.extend(mine);
             }
         }
         Some(Loan { shelf: self.clone(), expert: e as u32, place: p })
@@ -457,12 +474,14 @@ impl Shelf {
             let c = std::mem::take(&mut b.count);
             let (n, share) = (c.tokens as f64, |x: u64| x as f64 / c.asked.max(1) as f64 * 100.0);
             tracing::info!(
-                "experts, over {} tokens: {:.1} % of {:.0} a token on the cards, {:.1} a token read from the disk ({:.2} GB), waited for {:.0} ms a token; {:.1} a token back from the cards",
+                "experts, over {} tokens: {:.1} % of {:.0} a token on the cards, {:.1} a token read from the disk ({:.2} GB), {:.1} of them nobody saw coming and {:.1} still on their way when asked for, waited for {:.0} ms a token; {:.1} a token back from the cards",
                 c.tokens,
                 share(c.carded),
                 c.asked as f64 / n,
                 c.read as f64 / n,
                 c.read as f64 / n * self.size as f64 / 1e9,
+                c.sudden as f64 / n,
+                c.chased as f64 / n,
                 c.waited.as_secs_f64() * 1e3 / n,
                 c.back as f64 / n
             );
@@ -478,7 +497,7 @@ impl Shelf {
                     if self.stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    if let Some(b) = q.urgent.pop_front().or_else(|| q.lazy.pop_front()) {
+                    if let Some(b) = q.urgent.pop_front().or_else(|| q.ahead.pop_front()).or_else(|| q.lazy.pop_front()) {
                         break b;
                     }
                     q = self.work.wait_timeout(q, std::time::Duration::from_millis(500)).unwrap().0;
@@ -511,6 +530,7 @@ impl Shelf {
     }
 
     /// Pins the shelf for the cards, piece after piece, in the background, as `nemochonk_host::pin_experts`.
+    #[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code))]
     pub(crate) fn pin(self: &Arc<Self>, pin: impl Fn(*mut u8, usize) -> bool + Send + 'static, unpin: fn(*mut u8)) {
         let _ = self.unpin.set(unpin);
         let s = self.clone();
@@ -684,7 +704,7 @@ mod tests {
     }
 
     fn get(s: &Arc<Shelf>, e: usize) -> Loan {
-        let l = s.fetch(e).unwrap();
+        let l = s.fetch(e, true).unwrap();
         while s.arrived(&[&l]).unwrap().is_empty() {}
         l
     }
@@ -717,7 +737,7 @@ mod tests {
         assert!(s.lend(4).is_none() && s.lend(5).is_some());
         // all three in use: no room
         let all: Vec<_> = [3, 5, 7].map(|e| s.lend(e).unwrap()).into();
-        assert!(s.fetch(6).is_none());
+        assert!(s.fetch(6, true).is_none());
         drop(all);
         s.stop.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_file(path);
@@ -741,7 +761,7 @@ mod tests {
         assert!(s.lend(2).is_none() && s.lend(3).is_some() && s.lend(4).is_some(), "the one the card has goes first");
         assert!(s.lend(0).is_none() && s.take_back(0).is_none());
         // whoever asks for it meanwhile waits, and reads nothing from the disk
-        let asked = s.fetch(0).unwrap();
+        let asked = s.fetch(0, true).unwrap();
         assert!(!asked.there().unwrap());
         let whole = std::fs::read(&path).unwrap();
         for j in 0..3 {
@@ -756,7 +776,7 @@ mod tests {
         // one that never lands is nobody's again, and whoever waits is told
         s.on_card(1, false);
         let room = s.take_back(1).unwrap();
-        let asked = s.fetch(1).unwrap();
+        let asked = s.fetch(1, true).unwrap();
         drop(room);
         assert!(s.arrived(&[&asked]).is_err());
         drop(asked);
@@ -791,7 +811,7 @@ mod tests {
                             }
                             continue;
                         }
-                        let loans: Vec<_> = (0..3).filter_map(|j| s.fetch((e + j * 11) % 40)).collect();
+                        let loans: Vec<_> = (0..3).filter_map(|j| s.fetch((e + j * 11) % 40, j != 1)).collect();
                         let mut left: Vec<&Loan> = loans.iter().collect();
                         while !left.is_empty() {
                             for i in s.arrived(&left).unwrap().into_iter().rev() {
@@ -817,7 +837,7 @@ mod tests {
         let size = mats.iter().map(|&m| lay_out(m).1).max().unwrap();
         let s = Shelf::new(&path, &mats, vec![1.0; 3], vec![false, false, true], 2 * size as u64).unwrap();
         right(&get(&s, 0));
-        let l = s.fetch(2).unwrap();
+        let l = s.fetch(2, true).unwrap();
         assert!(loop {
             match s.arrived(&[&l]) {
                 Err(_) => break true,

@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   next tokens and the prompts that wait together share passes. Where the processor computes a part of the experts, a round goes
   through the layers in two groups, and the cards work on one while the processor is at the other's experts (`CMF_NC_LANES=0`:
   in one pass). `CMF_NC_TALKS` sets how many. On Vulkan one conversation is answered at a time, as before.
+- GLM-5.4 on CUDA over several cards (`CMF_CUDA_SPREAD=all`), and files larger than cards and memory together on Linux: the
+  experts that fit nowhere come from the disk, and those on the cards and in memory follow the conversation. `glm54-q4tp.cmf`
+  (395 GB) on four Tesla V100 32 GB with 184 GB of memory: 1.7 tok/s over an answer of 256 tokens, 2.0 in its last quarter; one
+  NVMe disk sets the pace. `CMF_GLM_SHELF`, `CMF_NC_HOST_GB`.
 - `GET /props`, as llama-server has it: the context window, the number of slots, the chat template.
 - `timings.queue_ms`: how long a request waited for a slot.
 

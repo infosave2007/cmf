@@ -498,15 +498,15 @@ impl<'a> ExpertBytes<'a> {
         self.shelf.is_none() || self.shelved(idx).is_some()
     }
 
-    /// The expert of tensor `idx` when it is on its way from the disk to the shelf, from now on at the latest. None: it need
-    /// not come, or has no room there.
+    /// The expert of tensor `idx` when it is on its way from the disk to the shelf, from now on at the latest, ahead of the others
+    /// when somebody waits for it (`now`). None: it need not come, or has no room there.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    pub(crate) fn coming(&self, idx: usize) -> Option<Loan> {
+    pub(crate) fn coming(&self, idx: usize, now: bool) -> Option<Loan> {
         let kept = self.shelf.as_ref()?;
         if self.shelved(idx).is_some() {
             return None;
         }
-        kept.shelf.fetch(kept.expert(idx)?.0)
+        kept.shelf.fetch(kept.expert(idx)?.0, now)
     }
 
     /// Waits until some of `loans`, which came from [`Self::coming`], are there, and says which.

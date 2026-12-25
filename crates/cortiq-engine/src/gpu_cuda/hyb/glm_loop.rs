@@ -72,6 +72,9 @@ const GUESSED: usize = 64 + STEP * NEAR * 8;
 /// How sure a guess about the next visit must be for its expert to be read from the disk or brought over the bus ahead, in
 /// percent (`CMF_GLM_SURE`; above 100: none is).
 const SURE: usize = 60;
+/// As sure when experts come from the disk: that is what a token waits for, and a wrong guess reads 20 MB for nothing (GLM-5.4
+/// q4tp on four V100: 1.62 tok/s at 50, 1.74 at 70, 1.69 at 85).
+const SURE_ON_DISK: usize = 70;
 
 fn env(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
@@ -354,7 +357,7 @@ struct Hint {
 
 impl Hint {
     fn new(d: &Dev, layers: &[Layer], cfg: &Cfg) -> Res<Option<Self>> {
-        let sure = env("CMF_GLM_SURE").unwrap_or(SURE);
+        let sure = env("CMF_GLM_SURE").unwrap_or(if d.places.shelved() { SURE_ON_DISK } else { SURE });
         // the cut lies between the last pick and the one after it
         if sure > 100 || cfg.top_k >= NEAR.min(d.places.each) {
             return Ok(None);
@@ -1466,7 +1469,7 @@ fn read_ahead(c: &Ctx, d: &Dev, held: &ExpertBytes<'_>, visit: usize, n: usize) 
     let Some(h) = hint.as_mut().filter(|_| held.shelved_any()) else { return Ok(()) };
     let Some(m) = named(c, d, h, visit, n)? else { return Ok(()) };
     for &(e, _) in h.of.1.iter().take_while(|g| g.1 >= h.sure) {
-        if let Some(loan) = held.coming(d.places.ids[m.at * d.places.each + e][0]) {
+        if let Some(loan) = held.coming(d.places.ids[m.at * d.places.each + e][0], false) {
             h.early.push(loan);
             h.odds.act(e);
         }
@@ -1543,7 +1546,7 @@ fn from_disk(held: &ExpertBytes<'_>, d: &Dev, m: &MoeD, mut away: Vec<Use>) -> (
     away.sort_unstable_by_key(|a| (a.0, a.1));
     let (mut here, mut late) = (Vec::with_capacity(away.len()), Vec::new());
     for s in away.chunk_by(|a, b| a.0 == b.0) {
-        match held.coming(d.places.ids[m.at * d.places.each + s[0].0][0]) {
+        match held.coming(d.places.ids[m.at * d.places.each + s[0].0][0], true) {
             Some(loan) => late.push((loan, s.to_vec())),
             None => here.extend_from_slice(s),
         }
@@ -2074,7 +2077,7 @@ impl Late<'_> {
         while self.coming.len() < READ_AHEAD
             && let Some((x, idx)) = self.line.pop_front()
         {
-            match self.held.coming(idx) {
+            match self.held.coming(idx, true) {
                 Some(l) => self.coming.push((l, x, idx)),
                 // there already, or without room in the memory: the page cache serves
                 None => out.push(x),

@@ -1218,6 +1218,30 @@ fails on ends with an error: the processor does not start such a conversation ag
 The first picture after a start waits another 40–50 s (measured on this stand), while the vision part is loaded; after that the first word
 of an answer about a 448×448 picture comes in 2.7 s on CUDA and 5.8 s on Vulkan.
 
+### GLM-5.4 over several cards, and a file larger than cards and memory
+
+With `CMF_CUDA_SPREAD=all` each card gets a run of the layers, cut so that the experts the profile calls the busiest find a
+place on their own card. The stream goes from card to card directly (NVLink or the bus).
+
+When the experts without a place on a card do not fit into the memory either (Linux), they have three homes, and each is in one
+of them: the cards, a shelf in memory that the bus reads by itself, and the file on the disk.
+
+- The shelf keeps the experts asked for most of late; an expert from the disk takes the place of the coldest one there. The reads
+  go past the page cache, and those a step waits for go first.
+- An expert on a card that has gone cold trades places with a warmer one of the shelf: the card lays it back out byte for byte
+  as the file has it, so nothing is read again.
+- The next layer's router names the likely experts one layer ahead, and their reads begin then.
+- While a prompt is read, the experts of the layers it has passed leave the shelf first.
+
+`glm54-q4tp.cmf` (395 GB) on four Tesla V100 SXM2 32 GB (bus x8 a card), Xeon E5-2690 v4, 184 GB RAM, one NVMe disk of 2.9 GB/s, window 32,768,
+CUDA: 5,235 experts on the cards, 6,665 in memory, 7,500 on the disk alone. An answer of 256 tokens comes at 1.7 tok/s, its last
+quarter at 2.0; the first word of a question of 38 tokens after 20 s. A token reads about 1 GB, so the disk sets the pace: every 100 experts
+more in memory save some 4 % of it.
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=131 CMF_GLM_GUESTS=16 cortiq serve glm54-q4tp.cmf
+```
+
 ## Options
 
 | variable | meaning |
@@ -1292,7 +1316,8 @@ of an answer about a 448×448 picture comes in 2.7 s on CUDA and 5.8 s on Vulkan
 | `CMF_GLM_POOL=N` | positions of all those conversations together: one window by default, so a prompt that does not fit beside those being answered waits for them. On Vulkan the caches are one buffer of 4 GB, 16,640 positions with the draft layer, which is also the longest window there. A larger pool takes room from the experts |
 | `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 8192 on CUDA (the most there), 256 on Vulkan (the most there). The experts without a place are brought in anew for every pass, so fewer rows read a prompt slower; 2048 give the experts some 100 places more |
 | `CMF_GLM_GUESTS=N` | CUDA: places for GLM-5.4's experts in passing, 64 by default. Of the experts without a place a pass asks for, some come over the bus into these and are computed on the card, the others are computed by the processor meanwhile; the split follows the measured pace of both |
-| `CMF_GLM_SURE=N` | CUDA: while the processor computes a visit's experts, the bus brings those the next visit will most likely ask for: its router runs on this visit's rows, and a guess counts when such guesses were right in N percent of the cases, 60 by default. Above 100 nothing is brought ahead |
+| `CMF_GLM_SHELF=0\|1` | CUDA, Linux: GLM-5.4's experts that are on no card lie on a shelf in memory and the others come from the disk (1: also when the memory could hold them all; 0: the page cache serves). By default when the memory cannot hold them. `CMF_NC_HOST_GB` sets its size, `CMF_SHELF_THREADS` (16) and `CMF_SHELF_BLOCK_KB` (1024) how the disk is read |
+| `CMF_GLM_SURE=N` | CUDA: while the processor computes a visit's experts, the bus brings those the next visit will most likely ask for: its router runs on this visit's rows, and a guess counts when such guesses were right in N percent of the cases, 60 by default, 70 when experts come from the disk, whose reads begin the same way. Above 100 nothing is brought ahead |
 | `CMF_GLM_RAW=0` | CUDA, compute capability 8 and up: experts in passing are laid out for the card's matrix units first instead of being computed from the bytes of the file |
 | `CMF_GLM_PDL=0` | CUDA, compute capability 9 and up: GLM-5.4's kernels do not start while the one before them ends |
 | `CMF_GLM_DENSE=N` | CUDA: up to N positions a prompt's rows are scored against all keys, and what the index did not pick is masked; beyond that against the union of the picks of 128 rows. 12288 by default; 0: every row reads its own picks, as an answer's token does |
