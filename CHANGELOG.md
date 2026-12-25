@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cortiq seedvr2-pack`: the SeedVR2 checkpoints (the Comfy-Org fp16 single-file safetensors,
+  DiT + VAE) into one `.cmf`. The default codec `raw` keeps the source dtype bytes untouched —
+  F16 stays F16, the BF16 conditioning stays BF16, no quantization; `--quant`/`--vae-quant` pick
+  a codec for the 2-D weights. The geometry (heads, head_dim, layers, patch, latent channels) is
+  derived from the tensor shapes and checked against them; `dit.config_json`, `vae.config_json`
+  and `seedvr2.config_json` carry the NaDiT, VAE and one-step sampler recipes.
+
 ## [0.9.70] — 2026-12-25
 
 ### Added
