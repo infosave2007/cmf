@@ -1643,3 +1643,11 @@ __device__ __forceinline__ void raw_body(const HyJob* __restrict__ jobs, int njo
     }
 RAW(1, 2) RAW(1, 4) RAW(2, 2) RAW(2, 4)
 #endif
+
+// Adds y[0..n) into h[0..n) (used to merge NVLink helper cards' MoE contributions during prefill).
+extern "C" __global__ void hy_gl_add(float* __restrict__ h, const float* __restrict__ y, int n)
+{
+    PDL_PRO();
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) h[i] += y[i];
+}

@@ -110,7 +110,16 @@ pub(super) fn pin(model: &std::sync::Arc<cortiq_core::CmfModel>) {
     // lays back the experts that leave it
     let flags = 1 | 2 | if crate::expert_shelf::of(model.uid()).is_some() { 0 } else { 8 };
     let pin = move |at: *mut u8, len: usize| {
-        c.current().is_ok() && unsafe { cs::cuMemHostRegister_v2(at.cast(), len, flags) } == cs::cudaError_enum::CUDA_SUCCESS
+        if let Err(e) = c.current() {
+            tracing::warn!("pin_experts: cuCtxSetCurrent failed: {e}");
+            return false;
+        }
+        let rc = unsafe { cs::cuMemHostRegister_v2(at.cast(), len, flags) };
+        if rc != cs::cudaError_enum::CUDA_SUCCESS {
+            tracing::warn!("pin_experts: cuMemHostRegister_v2({len} bytes, flags={flags}) failed: {rc:?}");
+            return false;
+        }
+        true
     };
     crate::nemochonk_host::pin_experts(model.uid(), pin, |at| {
         if let Some(c) = super::super::super::ctx() {

@@ -59,6 +59,8 @@ struct Book {
     heat: Vec<f32>,
     step: f32,
     on_card: Vec<bool>,
+    /// By expert: kept by `CMF_GLM_KEEP=fit`, so rare disk guests evict other guests before these.
+    keep: Vec<bool>,
     /// By expert: a prompt that is being read still comes by its layer.
     due: Vec<bool>,
     /// The heat of the coldest one that has its place here alone.
@@ -206,7 +208,7 @@ impl Shelf {
             here: mats.iter().map(|_| AtomicU32::new(NONE)).collect(),
             lent: zeros(n),
             left: zeros(n),
-            book: Mutex::new(Book { owner: vec![NONE; n], at: vec![NONE; mats.len()], heat, step: 1.0, on_card, due: vec![false; mats.len()], floor: 0.0, count: Count::default() }),
+            book: Mutex::new(Book { owner: vec![NONE; n], at: vec![NONE; mats.len()], heat, step: 1.0, on_card, keep: vec![false; mats.len()], due: vec![false; mats.len()], floor: 0.0, count: Count::default() }),
             experts: laid.into_iter().map(|l| l.0).collect(),
             queue: Mutex::default(),
             work: Condvar::new(),
@@ -360,10 +362,10 @@ impl Shelf {
         Some(Room { loan: Loan { shelf: self.clone(), expert: e as u32, place: p as u32 }, landed: false })
     }
 
-    /// A place for somebody else: a free one, that of an expert a card has too, or that of the coldest, of those a prompt still
-    /// comes by the last.
+    /// A place for somebody else: a free one, that of an expert a card has too, or that of the coldest, of those not kept by
+    /// `Keep::Fit` and those a prompt still comes by the last.
     fn clear(&self, b: &mut Book) -> Option<usize> {
-        let mut found: Vec<((bool, bool, f32), usize)> = Vec::new();
+        let mut found: Vec<((bool, bool, bool, f32), usize)> = Vec::new();
         for (p, &o) in b.owner.iter().enumerate() {
             if self.lent[p].load(Ordering::SeqCst) > 0 || self.left[p].load(Ordering::SeqCst) > 0 {
                 continue;
@@ -371,7 +373,7 @@ impl Shelf {
             if o == NONE {
                 return Some(p);
             }
-            let worth = (!b.on_card[o as usize], b.due[o as usize], b.heat[o as usize]);
+            let worth = (!b.on_card[o as usize], b.keep[o as usize], b.due[o as usize], b.heat[o as usize]);
             // a few of the coldest, in case one is lent just now
             let at = found.partition_point(|f| f.0 <= worth);
             if at < SPARE {
@@ -450,15 +452,24 @@ impl Shelf {
         self.book().due[experts].fill(on);
     }
 
+    /// Marks the experts kept by `CMF_GLM_KEEP=fit` so rare disk guests do not evict them.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn protect(&self, stays: &[bool]) {
+        let mut b = self.book();
+        if b.keep.len() == stays.len() {
+            b.keep.copy_from_slice(stays);
+        }
+    }
+
     /// Expert `e` has a place on a card from now on, or has lost it.
     pub(crate) fn on_card(&self, e: usize, on: bool) {
         self.book().on_card[e] = on;
     }
 
-    /// A card may give expert `e` up: it is here as well, or colder than everybody who is here alone.
+    /// A card may give expert `e` up: it is here as well, or (if not kept) colder than everybody who is here alone.
     pub(crate) fn spares(&self, e: usize) -> bool {
         let b = self.book();
-        self.here[e].load(Ordering::SeqCst) != NONE || b.heat[e] < b.floor
+        self.here[e].load(Ordering::SeqCst) != NONE || (!b.keep[e] && b.heat[e] < b.floor)
     }
 
     /// After a step of `tokens` tokens.
@@ -544,9 +555,28 @@ impl Shelf {
             let t = std::time::Instant::now();
             let mut done = 0;
             for i in 0..s.pinned.len() {
-                let len = s.piece.min(s.bytes - i * s.piece);
-                // SAFETY: inside the mapping, whole pages.
-                if s.stop.load(Ordering::Relaxed) || !pin(unsafe { s.base.add(i * s.piece) }, len) {
+                let at = i * s.piece;
+                let len = s.piece.min(s.bytes - at);
+                // wait for active direct reads in this piece to finish before registering pages
+                let (p0, p1) = (at / s.size, (at + len).div_ceil(s.size).min(s.left.len()));
+                while !s.stop.load(Ordering::Relaxed) && s.left[p0..p1].iter().any(|l| l.load(Ordering::Acquire) > 0) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if s.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut ok = false;
+                for attempt in 0..3 {
+                    // SAFETY: inside the mapping, whole pages.
+                    if pin(unsafe { s.base.add(at) }, len) {
+                        ok = true;
+                        break;
+                    }
+                    if attempt < 2 && !s.stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                }
+                if !ok {
                     break;
                 }
                 s.pinned[i].store(true, Ordering::Release);
