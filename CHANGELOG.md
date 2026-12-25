@@ -13,7 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   F16 stays F16, the BF16 conditioning stays BF16, no quantization; `--quant`/`--vae-quant` pick
   a codec for the 2-D weights. The geometry (heads, head_dim, layers, patch, latent channels) is
   derived from the tensor shapes and checked against them; `dit.config_json`, `vae.config_json`
-  and `seedvr2.config_json` carry the NaDiT, VAE and one-step sampler recipes.
+  and `seedvr2.config_json` carry the NaDiT, VAE and one-step sampler recipes. The 3B checkpoint packs
+  too (blocks 0–9 `.vid`/`.txt`, 10–31 one shared `.all` copy; SwiGLU MLP; `mm_layers` and `rope_type` in
+  the recipe).
+- `cortiq upscale` runs SeedVR2 containers (`cortiq seedvr2-pack`): the 7B and 3B NaDiT (window attention,
+  3-D RoPE, per-head q/k norms), the 3-D VAE collapsed to a still frame and the picture path of the ComfyUI
+  node — antialias resize to `--resolution` (the short side; `--max-resolution` caps the long one), one step
+  at t = 1000, `--color none|lab|wavelet`, `--alpha original|model|none`, `--noise` (a raw f32 file of the
+  latent noise) and `--seed`; `--scale` defaults to 4 for SeedVR2, 2 for KSR. The production assets pipeline
+  of Lands of Lore (`resolution` = short side × 4, `max_resolution` = long side × 4, `lab`, `original`) is that
+  path. With a supplied noise the host f32 path matches the float32 CPU reference stage by stage
+  (`--check DIR`; `scripts/seedvr2/ref_run.py --dump --hooks --noise-file`): the velocity 5.7e-6 on the 7B and
+  1.2e-5 on the 3B, the decoded picture 4.0e-6 and 7.4e-6; the final LAB picture 5e-3 (histogram matching
+  assigns the reference's sorted values among tied LAB pixels in another order than torch's unstable sort).
+  82–97 s a 704×480 frame with the 7B on a 20-thread CPU (the host path; the node on an RTX 5090 takes 22 s).
 
 ## [0.9.70] — 2026-12-25
 

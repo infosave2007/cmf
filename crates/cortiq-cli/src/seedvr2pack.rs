@@ -5,10 +5,11 @@
 //! The default codec is `raw`: every tensor keeps its source dtype bytes
 //! (F16 stays F16, the two BF16 conditioning tensors stay BF16), so the
 //! container is bit-exact with the source and NO quantization is applied.
-//! `--quant` / `--vae-quant` pick a codec for the 2-D weights when a
-//! quantized variant is wanted; tensors a quantized codec cannot hold (the
-//! conv3d stacks, the norms, the biases, the conditioning) stay raw and the
-//! count is printed.
+//! `--quant` / `--vae-quant` pick a codec for the 2-D weights when another
+//! form is wanted. Only the 2-D weights take it: the canned conditioning
+//! embeddings (BF16 — an F16 pass would make them lossy) and every non-2-D
+//! tensor (the conv3d stacks, the norms, the biases) stay at their source
+//! dtype, and the count is printed.
 //!
 //! Layout of the container:
 //! - `dit.*`  the NaDiT transformer under its source names: the 36 (7B) or
@@ -67,6 +68,8 @@ struct DitGeom {
     patch_out: usize,
     /// SwiGLU (3B) vs the plain GELU-tanh MLP (7B).
     swiglu: bool,
+    /// The FFN width, read off `mlp.*.proj_in.weight` (7B 12288, 3B 6912).
+    mlp_hidden: usize,
     /// The 3B carries an output-side modulation (`vid_out_ada`) and norm.
     vid_out_ada: bool,
     cond_pos: (usize, usize),
@@ -81,44 +84,64 @@ fn geom_of(dit: &BTreeMap<String, &StTensor>) -> anyhow::Result<DitGeom> {
     let patch_in = shape("vid_in.proj.weight")?[1];
     let patch_out = shape("vid_out.proj.weight")?[0];
     let txt_in_dim = shape("txt_in.weight")?[1];
-    let inner = shape("blocks.0.attn.proj_qkv.vid.weight")?[0] / 3;
-    let head_dim = shape("blocks.0.attn.norm_q.vid.weight")?[0];
+    // The 3B checkpoint splits its stack at `mm_layers`: the early blocks
+    // carry separate `.vid`/`.txt` weights, the late ones one shared `.all`
+    // copy. The split is read off the tensors themselves.
+    let mut layers = 0usize;
+    while dit.contains_key(&format!("blocks.{layers}.attn.proj_qkv.all.weight"))
+        || dit.contains_key(&format!("blocks.{layers}.attn.proj_qkv.vid.weight"))
+    {
+        layers += 1;
+    }
+    ensure!(layers > 0, "no blocks.* tensors: not a SeedVR2 DiT");
+    // A hole in the stack would silently cut the model short.
+    let past = format!("blocks.{layers}.");
+    ensure!(
+        !dit.keys().any(|k| k.starts_with(&past)),
+        "blocks are not contiguous: blocks.{layers}.* follows {layers} blocks"
+    );
+    let swiglu = dit.contains_key("blocks.0.mlp.vid.proj_in_gate.weight");
+    let mlp_hidden = shape("blocks.0.mlp.vid.proj_in.weight")?[0];
+    if !swiglu {
+        ensure!(
+            mlp_hidden == 4 * vid_dim,
+            "blocks.0.mlp.vid.proj_in.weight is {mlp_hidden} wide, 4 * vid_dim = {}",
+            4 * vid_dim
+        );
+    }
+    let shared: Vec<bool> = (0..layers)
+        .map(|n| dit.contains_key(&format!("blocks.{n}.attn.proj_qkv.all.weight")))
+        .collect();
+    let first_branch = if shared[0] { "all" } else { "vid" };
+    let inner = shape(&format!("blocks.0.attn.proj_qkv.{first_branch}.weight"))?[0] / 3;
+    let head_dim = shape(&format!("blocks.0.attn.norm_q.{first_branch}.weight"))?[0];
     ensure!(head_dim > 0 && inner % head_dim == 0, "inner {inner} not divisible by head_dim {head_dim}");
     let heads = inner / head_dim;
     let emb_dim = shape("emb_in.proj_out.weight")?[0];
     ensure!(emb_dim == 6 * vid_dim, "emb_dim {emb_dim} != 6 * vid_dim {}", 6 * vid_dim);
-    // The layer count: every block carries the ada twelve.
-    let mut layers = 0usize;
-    while dit.contains_key(&format!("blocks.{layers}.ada.txt.attn_gate")) {
-        layers += 1;
-    }
-    ensure!(layers > 0, "no blocks.* tensors: not a SeedVR2 DiT");
     // The per-block tensors of every layer must all be there.
+    let mlp_branches: &[&str] = if swiglu { &["proj_in.weight", "proj_in_gate.weight", "proj_out.weight"] } else { &["proj_in.weight", "proj_out.weight"] };
+    let mlp_biases: &[&str] = if swiglu { &[] } else { &["proj_in.bias", "proj_out.bias"] };
     for n in 0..layers {
-        for suf in [
-            "ada.txt.attn_gate", "ada.txt.attn_scale", "ada.txt.attn_shift",
-            "ada.txt.mlp_gate", "ada.txt.mlp_scale", "ada.txt.mlp_shift",
-            "ada.vid.attn_gate", "ada.vid.attn_scale", "ada.vid.attn_shift",
-            "ada.vid.mlp_gate", "ada.vid.mlp_scale", "ada.vid.mlp_shift",
-            "attn.norm_k.txt.weight", "attn.norm_k.vid.weight",
-            "attn.norm_q.txt.weight", "attn.norm_q.vid.weight",
-            "attn.proj_out.txt.bias", "attn.proj_out.txt.weight",
-            "attn.proj_out.vid.bias", "attn.proj_out.vid.weight",
-            "attn.proj_qkv.txt.weight", "attn.proj_qkv.vid.weight",
-            "mlp.txt.proj_out.bias", "mlp.txt.proj_out.weight",
-            "mlp.vid.proj_out.bias", "mlp.vid.proj_out.weight",
-        ] {
-            ensure!(
-                dit.contains_key(&format!("blocks.{n}.{suf}")),
-                "block {n} is missing blocks.{n}.{suf}"
-            );
+        let branches: &[&str] = if shared[n] { &["all"] } else { &["vid", "txt"] };
+        for b in branches {
+            for suf in [
+                format!("ada.{b}.attn_gate"), format!("ada.{b}.attn_scale"), format!("ada.{b}.attn_shift"),
+                format!("ada.{b}.mlp_gate"), format!("ada.{b}.mlp_scale"), format!("ada.{b}.mlp_shift"),
+                format!("attn.norm_k.{b}.weight"), format!("attn.norm_q.{b}.weight"),
+                format!("attn.proj_out.{b}.bias"), format!("attn.proj_out.{b}.weight"),
+                format!("attn.proj_qkv.{b}.weight"),
+            ] {
+                ensure!(
+                    dit.contains_key(&format!("blocks.{n}.{suf}")),
+                    "block {n} is missing blocks.{n}.{suf}"
+                );
+            }
+            for part in mlp_branches.iter().chain(mlp_biases) {
+                let name = format!("blocks.{n}.mlp.{b}.{part}");
+                ensure!(dit.contains_key(&name), "block {n} is missing {name}");
+            }
         }
-        let mlp_in = if dit.contains_key(&format!("blocks.{n}.mlp.vid.proj_in_gate.weight")) {
-            format!("blocks.{n}.mlp.vid.proj_in_gate.weight")
-        } else {
-            format!("blocks.{n}.mlp.vid.proj_in.weight")
-        };
-        ensure!(dit.contains_key(&mlp_in), "block {n} is missing the MLP input projection");
     }
     for n in [
         "emb_in.proj_in.weight", "emb_in.proj_in.bias",
@@ -144,7 +167,8 @@ fn geom_of(dit: &BTreeMap<String, &StTensor>) -> anyhow::Result<DitGeom> {
         emb_dim,
         patch_in,
         patch_out,
-        swiglu: dit.contains_key("blocks.0.mlp.vid.proj_in_gate.weight"),
+        swiglu,
+        mlp_hidden,
         vid_out_ada: dit.contains_key("vid_out_ada.out_shift"),
         cond_pos,
         cond_neg,
@@ -236,7 +260,10 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
         vgeom.latent
     );
 
-    let dit_cfg = serde_json::json!({
+    let shared_from = (0..geom.layers)
+        .find(|&n| dit_map.contains_key(&format!("blocks.{n}.attn.proj_qkv.all.weight")))
+        .unwrap_or(geom.layers);
+    let mut dit_cfg = serde_json::json!({
         "_class_name": "NaDiT",
         "vid_in_channels": 33,
         "vid_out_channels": 16,
@@ -246,17 +273,17 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
         "emb_dim": geom.emb_dim,
         "heads": geom.heads,
         "head_dim": geom.head_dim,
+        // The configs say 4 for both releases; the weights are the fact (the
+        // 3B SwiGLU runs 6912 wide, not 4 * 2560).
         "expand_ratio": 4,
+        "mlp_hidden": geom.mlp_hidden,
         "norm": "fusedrms",
         "norm_eps": 1e-5f64,
         "ada": "single",
         "qk_bias": false,
-        "qk_rope": true,
         "qk_norm": "fusedrms",
         "patch_size": [PATCH.0, PATCH.1, PATCH.2],
         "num_layers": geom.layers,
-        "shared_mlp": false,
-        "shared_qkv": false,
         "mlp_type": if geom.swiglu { "swiglu" } else { "normal" },
         "block_type": vec!["mmdit_sr"; geom.layers],
         "window": vec![[4, 3, 3]; geom.layers],
@@ -267,6 +294,23 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
             "note": "canned embeddings packed from the checkpoint; no text encoder at inference"
         },
     });
+    // The release differences of the ByteDance configs (configs_7b/main.yaml,
+    // configs_3b/main.yaml): the 7B rotates q/k with the 3-D RoPE and keeps
+    // separate MLP/QKV weights; the 3B uses mmrope3d on its shared tail (from
+    // `mm_layers`), has an output-side norm and a text-input norm.
+    if geom.swiglu {
+        dit_cfg["rope_type"] = "mmrope3d".into();
+        dit_cfg["rope_dim"] = serde_json::json!(geom.head_dim);
+        dit_cfg["mm_layers"] = serde_json::json!(shared_from);
+        dit_cfg["vid_out_norm"] = "fusedrms".into();
+        dit_cfg["txt_in_norm"] = "fusedln".into();
+        dit_cfg["msa_type"] = serde_json::Value::Null;
+    } else {
+        dit_cfg["qk_rope"] = true.into();
+        dit_cfg["shared_mlp"] = false.into();
+        dit_cfg["shared_qkv"] = false.into();
+        dit_cfg["rope_type"] = "rope3d".into();
+    }
     let vae_cfg = serde_json::json!({
         "_class_name": "VideoAutoencoderKLWrapper",
         "scaling_factor": VAE_SCALING_FACTOR,
@@ -329,26 +373,28 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
         (vae_path.to_path_buf(), vae_ts, vae_size),
     ];
     let mut items: Vec<Item> = Vec::with_capacity(n_dit + n_vae);
-    let mut quantized = 0usize;
+    let mut converted = 0usize;
     let mut kept_raw = 0usize;
     for (fi, (_, ts, _)) in files.iter().enumerate() {
         let base = if fi == 0 { o.dit } else { o.vae };
         for (ti, t) in ts.iter().enumerate() {
-            // A quantized codec holds 2-D weights only; the canned
-            // conditioning embeddings are not weights and stay raw whatever
-            // the codec, and everything else a quantized codec cannot hold
-            // (the conv3d stacks, the norms, the biases) stays at its source
-            // dtype.
-            let codec = match base {
-                Codec::Q(_) if t.shape.len() == 2 && !t.name.ends_with("_conditioning") => {
-                    quantized += 1;
-                    base
-                }
-                Codec::Q(_) => {
+            // A codec holds 2-D weights only: the canned conditioning
+            // embeddings are not weights and stay at their source dtype
+            // whatever the codec (a quantized one has no form for them, and
+            // an F16 pass would make the BF16 ones lossy), and so does
+            // everything else a codec cannot hold (the conv3d stacks, the
+            // norms, the biases).
+            let codec = if matches!(base, Codec::Raw)
+                || t.shape.len() != 2
+                || t.name.ends_with("_conditioning")
+            {
+                if !matches!(base, Codec::Raw) {
                     kept_raw += 1;
-                    Codec::Raw
                 }
-                c => c,
+                Codec::Raw
+            } else {
+                converted += 1;
+                base
             };
             let prefix = if fi == 0 { "dit." } else { "vae." };
             items.push(Item {
@@ -367,8 +413,8 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
         n_vae,
         codec_name(o.dit),
         codec_name(o.vae),
-        if quantized > 0 {
-            format!(", {quantized} tensors 2-D quantized, {kept_raw} kept raw")
+        if converted > 0 {
+            format!(", {converted} tensors 2-D converted, {kept_raw} kept raw")
         } else {
             String::new()
         }
@@ -389,7 +435,7 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
         }
         let mut done = 0usize;
         let mut maps: Vec<Option<memmap2::Mmap>> = (0..files.len()).map(|_| None).collect();
-        for chunk in items.chunks(threads.max(2)) {
+        for chunk in items.chunks(threads.max(1)) {
             // Map only the sources this window reads; drop the rest.
             let need: std::collections::BTreeSet<usize> =
                 chunk.iter().map(|it| it.file).collect();
@@ -402,6 +448,8 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
                 if maps[it.file].is_none() {
                     let (p, _, size) = &files[it.file];
                     let fh = std::fs::File::open(p)?;
+                    // SAFETY: the sources are read-only checkpoints that this
+                    // process does not modify (the same map `s2vpack` takes).
                     let m = unsafe { memmap2::Mmap::map(&fh)? };
                     ensure!(m.len() == *size, "{}: size changed", p.display());
                     maps[it.file] = Some(m);
@@ -421,7 +469,13 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
             for (it, enc) in chunk.iter().zip(encoded) {
                 let (dt, bytes) = enc.with_context(|| it.out.clone())?;
                 let t = &files[it.file].1[it.t];
-                *dtype_bytes.entry(format!("{:?}", dt)).or_default() += bytes.len() as u64;
+                let label = match dt {
+                    TensorDtype::Bf16 => "BF16".to_string(),
+                    TensorDtype::F16 => "F16".to_string(),
+                    TensorDtype::F32 => "F32".to_string(),
+                    other => format!("{other:?}"),
+                };
+                *dtype_bytes.entry(label).or_default() += bytes.len() as u64;
                 w.push(&it.out, dt, &t.shape, &bytes)?;
                 done += 1;
             }
@@ -435,14 +489,17 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
         }
         drop(maps);
         let arch: ModelArch = serde_json::from_value(serde_json::json!({
-            "arch_name": "seedvr2",
+            "arch_name": cortiq_engine::seedvr2::ARCH_NAME,
             "hidden_size": geom.vid_dim,
-            "intermediate_size": geom.vid_dim * 4,
+            "intermediate_size": geom.mlp_hidden,
             "num_layers": geom.layers,
             "num_attention_heads": geom.heads,
             "num_kv_heads": geom.heads,
             "head_dim": geom.head_dim,
-            "vocab_size": geom.txt_in_dim,
+            // The restoration prompt is baked in: no vocabulary, no text
+            // encoder (the same convention as the KSR packer).
+            "vocab_size": 0,
+            "hidden_act": if geom.swiglu { "silu" } else { "gelu_tanh" },
             "layer_types": vec!["FullAttention"; geom.layers],
             "rms_norm_eps": 1e-5f64,
             // No positional ceiling: the 3-D RoPE is computed per resolution.
@@ -452,7 +509,14 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
         .context("ModelArch")?;
         let quant_type = match (o.dit, o.vae) {
             (Codec::Q(q), _) | (_, Codec::Q(q)) => gguf::quant_type_for(q),
-            _ => QuantType::F16,
+            // Without a quantized codec the header names the dtype that holds
+            // most of the bytes: F16 for the fp16 checkpoints, whatever the
+            // raw codec leaves as BF16 or F32.
+            _ => match dtype_bytes.iter().max_by_key(|(_, b)| **b).map(|(k, _)| k.as_str()) {
+                Some("F32") => QuantType::F32,
+                Some("BF16") => QuantType::BF16,
+                _ => QuantType::F16,
+            },
         };
         let header = CmfHeader {
             format: "cmf".into(),
@@ -465,9 +529,14 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
                 "variant": variant,
                 "components": {
                     "dit": "NaDiT mmdit_sr (SeedVR2 one-step restoration)",
-                    "vae": "video_vae_v3 causal 3D VAE, s8 c16 t4"
+                    "vae": format!("video_vae_v3 causal 3D VAE, s8 c{} t4", vgeom.latent)
                 },
-                "packed_from": [dit_path.display().to_string(), vae_path.display().to_string()],
+                // Basenames only: the same checkpoints from another directory
+                // pack to the same sha256.
+                "packed_from": [
+                    dit_path.file_name().unwrap_or(dit_path.as_os_str()).to_string_lossy(),
+                    vae_path.file_name().unwrap_or(vae_path.as_os_str()).to_string_lossy(),
+                ],
                 "dit_codec": codec_name(o.dit),
                 "vae_codec": codec_name(o.vae),
                 "geometry": {
@@ -516,6 +585,105 @@ pub(crate) fn pack(dit_path: &Path, vae_path: &Path, out: &str, o: &PackOpts) ->
     );
     for (k, v) in dtype_bytes {
         println!("  {k}: {:.3} GB", v as f64 / 1e9);
+    }
+    Ok(())
+}
+
+/// The command's arguments for a SeedVR2 container.
+pub(crate) struct EngineArgs<'a> {
+    pub model: &'a str,
+    pub input: &'a [String],
+    pub output: &'a str,
+    pub scale: usize,
+    pub resolution: Option<usize>,
+    pub max_resolution: Option<usize>,
+    pub color: &'a str,
+    pub alpha: &'a str,
+    pub noise: Option<&'a str>,
+    pub seed: u64,
+    pub timings: bool,
+    pub check: Option<&'a str>,
+}
+
+/// `cortiq upscale` on a SeedVR2 container: one step per picture.
+pub(crate) fn upscale_engine(a: EngineArgs) -> anyhow::Result<()> {
+    let model = std::sync::Arc::new(
+        cortiq_core::CmfModel::open(a.model).map_err(|e| anyhow::anyhow!("{}: {e}", a.model))?,
+    );
+    ensure!(
+        cortiq_engine::seedvr2::is_seedvr2(&model),
+        "{}: not a SeedVR2 container (pack one with `cortiq seedvr2-pack`)",
+        a.model
+    );
+    ensure!(!a.input.is_empty(), "pass --input PICTURE (or several)");
+    let t0 = std::time::Instant::now();
+    let up = cortiq_engine::seedvr2::Upscaler::from_cmf(&model, cortiq_engine::pool::Pool::from_env())
+        .map_err(anyhow::Error::msg)?;
+    let load = t0.elapsed().as_secs_f64();
+    let noise = match a.noise {
+        Some(path) => {
+            let b = std::fs::read(path).with_context(|| path.to_string())?;
+            ensure!(b.len() % 4 == 0, "{path}: not a raw f32 file");
+            Some(
+                b.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect::<Vec<f32>>(),
+            )
+        }
+        None => None,
+    };
+    let params = cortiq_engine::seedvr2::UpscaleParams {
+        scale: a.scale.max(1) as f32,
+        resolution: a.resolution,
+        max_resolution: a.max_resolution.unwrap_or(0),
+        color: cortiq_engine::seedvr2::ColorFix::parse(a.color).map_err(anyhow::Error::msg)?,
+        alpha: cortiq_engine::seedvr2::AlphaMode::parse(a.alpha).map_err(anyhow::Error::msg)?,
+        noise,
+        seed: a.seed,
+    };
+    let dump = std::env::var_os("CMF_SEEDVR2_DUMP").map(PathBuf::from);
+    if a.input.len() > 1 {
+        std::fs::create_dir_all(a.output).with_context(|| format!("{}: create output dir", a.output))?;
+    }
+    for (i, input) in a.input.iter().enumerate() {
+        let pic = cortiq_engine::seedvr2::Picture::read(Path::new(input)).map_err(anyhow::Error::msg)?;
+        if let Some(dir) = a.check {
+            up.check(Path::new(dir), &pic, &params).map_err(anyhow::Error::msg)?;
+            continue;
+        }
+        let out_path = match a.input.len() {
+            1 => PathBuf::from(a.output),
+            _ => {
+                let stem = Path::new(input).file_stem().and_then(|s| s.to_str()).unwrap_or("picture");
+                Path::new(a.output).join(format!("{stem}_seedvr2.png"))
+            }
+        };
+        let (out, tm) = up
+            .run(&pic, &params, dump.as_deref(), &mut |stage| eprint!("\rseedvr2: {stage:<8}"))
+            .map_err(anyhow::Error::msg)?;
+        eprintln!();
+        let t1 = std::time::Instant::now();
+        out.save(&out_path).map_err(anyhow::Error::msg)?;
+        println!(
+            "{}: {}x{} -> {}x{}, {:.2} s",
+            out_path.display(),
+            pic.w,
+            pic.h,
+            out.w,
+            out.h,
+            tm.total
+        );
+        if a.timings {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "pass": i, "input": [pic.w, pic.h], "output": [out.w, out.h],
+                    "load_s": load, "resize_s": tm.resize, "encode_s": tm.encode, "dit_s": tm.dit,
+                    "decode_s": tm.decode, "color_s": tm.color, "total_s": tm.total,
+                    "save_s": t1.elapsed().as_secs_f64()
+                })
+            );
+        }
     }
     Ok(())
 }
@@ -733,6 +901,33 @@ mod tests {
         // ...the BF16 conditioning and the conv3d stacks stayed raw.
         assert!(matches!(m.tensor("dit.positive_conditioning").unwrap().dtype, TensorDtype::Bf16));
         assert!(matches!(m.tensor("vae.decoder.conv_in.weight").unwrap().dtype, TensorDtype::F16));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_f16_codec_keeps_the_conditioning_and_the_non_2d_raw() {
+        let dir = tmpdir("f16");
+        let dit = dir.join("dit.safetensors");
+        let vae = dir.join("vae.safetensors");
+        tiny_dit(&dit);
+        tiny_vae(&vae);
+        let out = dir.join("seedvr2.cmf");
+        let out_s = out.to_str().unwrap().to_string();
+        pack(
+            &dit,
+            &vae,
+            &out_s,
+            &PackOpts { dit: Codec::F16, vae: Codec::F16, source_sha: false },
+        )
+        .unwrap();
+        let m = cortiq_core::CmfModel::open(&out).unwrap();
+        // The 2-D weight is F16, the conditioning stays the BF16 the
+        // checkpoint carries, the conv3d stays raw.
+        let q = m.tensor("dit.blocks.0.attn.proj_qkv.vid.weight").unwrap();
+        assert!(matches!(q.dtype, TensorDtype::F16));
+        assert!(matches!(m.tensor("dit.positive_conditioning").unwrap().dtype, TensorDtype::Bf16));
+        assert!(matches!(m.tensor("vae.decoder.conv_in.weight").unwrap().dtype, TensorDtype::F16));
+        assert_eq!(m.header.quant_type, cortiq_core::types::QuantType::F16);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
