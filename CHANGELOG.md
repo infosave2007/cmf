@@ -13,9 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hy4-flash and Hy4.1-flash read a prompt many rows at a time (2,048 on CUDA from 32 GB of the card on, 512 on Vulkan) where they
   took a token at a time past 2,048 positions; the index of the sparse layers runs on the card on Vulkan too.
 - `cortiq serve` on CUDA answers several Hy4-flash conversations in common passes (`CMF_HY4_SHARED=0`: by turns).
-- `cortiq serve` counts how many Hy4-flash conversations the card has room for beside the weights on Vulkan, and says so.
+- `cortiq serve` counts how many Hy4-flash conversations the card has room for beside the weights, and says so.
 
 ### Changed
+- Hy4-flash's 4-bit weights take 2 % less of a CUDA card (their rung codes are packed): 1.7 GB of Hy4.1-flash's `q4tp`, which leaves
+  room for a fourth conversation on 96 GB.
 - Vulkan and Metal keep a window of Hy4-flash's 30 sliding layers instead of the whole conversation, about 4 MB a token less.
 - The Engram tables are read into free memory in the background and stay there, and the experts are read in the file's order before
   they go on the card. On a host whose file cache was full the first prompt of 9,000 tokens took 100 to 260 s, now it takes 7.
@@ -33,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   placement of the layers now counts all of the model's matrices.
 - Hy4-flash asked for the room of its caches after the Vulkan card had been set up, so a card of 24 GB took weights in their place.
 - A second Hy4-flash model opened in the same process on Vulkan could be computed with the first one's index tables.
+- Several Hy4-flash conversations at once on CUDA could run the card out of memory: a prompt left a conversation's caches up to
+  6 GB large, and the one the card refused went on at the processor for minutes. The caches shrink after the prompt, every
+  conversation says beforehand what it may come to hold, and a long prompt goes on in shorter calls while another waits for room.
+- CUDA read a cold file's experts from the disk again for the second plan of a session, with all of them on the card already:
+  the first answer of Hy4.1-flash's `q4tp` waited 4 minutes for it.
+- A conversation the CUDA card refused left the caches it had begun there, and every later one was refused too.
 - Hy4-flash's conversations each had a copy of the layers' small tables, and CUDA built its plan anew at every turn between them.
 - Hy4-flash's reasoning and tool calls came out of `cortiq serve` as plain text: its tags carry a suffix the server did not know.
 - `"enable_thinking": false` kept a model whose `<think>` is not one token from writing `<`, `>` and the word `think`.

@@ -4502,6 +4502,11 @@ impl ExpertStream {
                 None => l.experts.iter().copied().enumerate().filter(free).take(share).collect(),
             };
             let tick = self.tick;
+            if crate::gpu::cold_banks(self.model.uid()) {
+                // the layer in the file's order: expert by expert a cold disk of 450 MB/s gave 130
+                let at = |i: usize| self.model.tensors.get(i).and_then(|t| Some((self.model.entry_abs_offset(t)?, t.nbytes as usize)));
+                crate::expert_store::read_cold(&self.model, want.iter().flat_map(|&(_, (g, u, d))| [g, u, d]).filter_map(at).collect());
+            }
             if let Some(r) = self.ram.as_mut() {
                 r.fill_many(&self.model, li, &want, tick);
             }
@@ -6431,7 +6436,8 @@ fn build(
         }
         // and its block drafter's (`dfly`), once a plan of the target is there
         if layers.iter().any(|l| l.engram.is_some()) {
-            reserve += crate::gpu::draft_room(uid) as usize;
+            // (and the conversations' a server takes at once beside the first, `hy4::serve_slots`)
+            reserve += (crate::gpu::draft_room(uid) + crate::gpu::plan_extra(uid)) as usize;
         }
         // a plan without the head (the prompt's) leaves room for it: the
         // token plan, built after, puts it on the card
@@ -6497,7 +6503,8 @@ fn build(
                 // prompt scratch, and the head such a plan would leave room for is on
                 // the card already
                 let extra = crate::gpu::plan_extra(uid) as usize;
-                if extra > 0 {
+                // (Hy4-flash's is its conversations' and in the reserve already)
+                if extra > 0 && !layers.iter().any(|l| l.engram.is_some()) {
                     reserve = free.saturating_sub(extra);
                 }
             }
@@ -6736,8 +6743,13 @@ fn build(
                 }
                 if !streamed && crate::gpu::cold_banks(uid) {
                     // the file's order, not a matrix at a time: 1.5 GB/s off a disk that gave this loop 0.2
+                    // (what an earlier plan has put on the card is not read again)
                     let at = |i: usize| model.tensors.get(i).and_then(|t| Some((model.entry_abs_offset(t)?, t.nbytes as usize)));
-                    crate::expert_store::read_cold(model, experts[..e].iter().flat_map(|&(g, u, d)| [g, u, d]).filter_map(at).collect());
+                    let absent = experts[..e].iter().flat_map(|&(g, u, d)| {
+                        let (pair, down) = (st.hyb.pairs.contains_key(&(uid, g, u)), st.hyb.mats.contains_key(&(uid, d)));
+                        [(g, pair), (u, pair), (d, down)]
+                    });
+                    crate::expert_store::read_cold(model, absent.filter(|x| !x.1).filter_map(|x| at(x.0)).collect());
                 }
                 EXPERT_MAT.with(|x| x.set(true));
                 let built = (|| -> Res<()> {
@@ -12403,6 +12415,24 @@ pub(super) fn gdn_state_read(c: &Ctx, st: &State, kv_id: u64, layer: usize) -> O
 }
 
 /// Drop a sequence's recurrent states.
+/// `super::kv_trim` on one card.
+pub(super) fn trim(c: &Ctx, st: &mut State, kv_id: u64, dense: usize) -> Res<()> {
+    c.sync()?;
+    let past = |st: &State, k: &(u64, usize)| st.hyb.dsa.get(k).is_some_and(|d| d.next_pos >= dense);
+    let keys: Vec<(u64, usize)> = st.kv.keys().filter(|k| k.0 == kv_id).copied().collect();
+    for key in keys {
+        if past(st, &key) {
+            if let Some(m) = st.kv.remove(&key) {
+                c.kv_bytes.fetch_sub((m.cap * m.row * 8) as u64, Ordering::Relaxed);
+            }
+            st.hyb.half.remove(&key);
+        } else if let Some(m) = st.kv.get_mut(&key) {
+            m.trim(c)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn reset(c: &Ctx, st: &mut State, kv_id: u64) {
     st.hyb.rtabs.remove(&kv_id);
     st.hyb.route.retain(|&(id, _), r| {

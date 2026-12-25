@@ -67,8 +67,8 @@ print(r.output_text)
 - `CMF_MAX_SEQ` is a request's context, 32,768 tokens by default, 1,048,576 at most. A longer prompt gets HTTP 400 with the code
   `context_length_exceeded`.
 - `CMF_SERVE_SLOTS=N` answers N requests at once, four by default. On CUDA their next tokens and drafts go through the model in
-  common passes, up to 16 rows each. On Vulkan the server takes as many as the card has room for
-  beside the weights and says so at the start: a conversation keeps about 7 GB there at the default context.
+  common passes, up to 16 rows each. Without this setting the server takes as many of the four as the card has room for beside
+  the weights and says so at the start: at the default context a conversation keeps 2.7 GB on CUDA, about 7 GB on Vulkan.
 - When the card fails in the middle of an answer, the request ends with an error.
 - Vulkan needs a card of 16 GB or more: the attention, the caches of one conversation and a layer's experts on their way take 14 GB.
 

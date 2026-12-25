@@ -812,6 +812,30 @@ impl KvMirror {
         Ok(())
     }
 
+    /// A sliding layer's buffer back to its window and the rows an answer adds, once a prompt's long calls are over.
+    fn trim(&mut self, c: &Ctx) -> Res<()> {
+        let cap = (self.window + 255).max(1);
+        if self.window == 0 || self.cap <= cap + 256 {
+            return Ok(());
+        }
+        let from = self.base.max((self.stored + 1).saturating_sub(self.window));
+        if self.mark > 0 {
+            self.keep_turn(c, from)?;
+        }
+        let (keep, off) = (self.stored - from, ((from - self.base) * self.row * 4) as u64);
+        let (nk, nv) = (Buf::new(cap * self.row * 4)?, Buf::new(cap * self.row * 4)?);
+        if keep > 0 {
+            unsafe {
+                cu::memcpy_dtod_async(nk.ptr, self.kptr() + off, keep * self.row * 4, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(nv.ptr, self.vptr() + off, keep * self.row * 4, c.stream).map_err(derr)?;
+            }
+        }
+        c.sync()?;
+        c.kv_bytes.fetch_sub(((self.cap - cap) * self.row * 8) as u64, Ordering::Relaxed);
+        (self.k, self.v, self.cap, self.base) = (Some(nk), Some(nv), cap, from);
+        Ok(())
+    }
+
     /// Bring the mirror to exactly `upto` rows: rewind past rows of another
     /// continuation, or take the rows the host holds and the card does not.
     /// Ok(false): the host does not hold them either.
@@ -2413,8 +2437,10 @@ impl State {
             if b.bytes >= bytes {
                 return Ok(b.ptr);
             }
-            // queued work may still read the old one
+            // queued work may still read the old one, which goes first: a card
+            // that is nearly full has no room for both
             c.sync()?;
+            self.scratch.remove(name);
         }
         if prof_on() && bytes >= 32 << 20 {
             eprintln!("cuda scratch {name}: {} MB", bytes >> 20);
@@ -4889,6 +4915,53 @@ pub(crate) fn streams_want() {
 pub(crate) fn streams_take() -> Vec<f32> {
     hyb::STREAMS_WANT.with(|w| w.set(false));
     hyb::STREAMS_OUT.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
+/// What a sequence's caches hold beyond what its next rows read is given back to the card: the sliding layers' room for a
+/// prompt's long calls, and the K/V rows of a sparse layer past its first `dense` positions, where it reads latents.
+pub(crate) fn kv_trim(kv_id: u64, dense: usize) {
+    for c in cards_of(kv_id) {
+        on_card(c, || {
+            let mut st = c.st.lock().unwrap();
+            // (a layer's rows are copied before its old ones go)
+            if card_free() < 1 << 28 {
+                work_drop(c, &mut st);
+            }
+            if let Err(e) = hyb::trim(c, &mut st, kv_id, dense) {
+                tracing::debug!("cuda: the caches of sequence {kv_id} keep their size: {e}");
+            }
+        });
+    }
+}
+
+/// The buffers prompts work in go: the next call takes its own.
+fn work_drop(c: &Ctx, st: &mut State) {
+    if c.sync().is_ok() {
+        st.scratch.retain(|k, _| !k.starts_with("hb_"));
+    }
+}
+
+/// The bytes of a sequence's card that conversations have for themselves: what is free, in their caches and in the buffers
+/// prompts work in. None: the sequence is spread over several cards.
+pub(crate) fn talks_room(kv_id: u64) -> Option<usize> {
+    let cards = cards_of(kv_id);
+    let [c] = cards.as_slice() else { return None };
+    Some(on_card(c, || {
+        let st = c.st.lock().unwrap();
+        card_free() + st.prompt_scratch() + c.kv_bytes.load(Ordering::Relaxed) as usize
+    }))
+}
+
+/// Those buffers may take `most` bytes of the card from now on: larger ones go.
+pub(crate) fn work_room(kv_id: u64, most: usize) {
+    for c in cards_of(kv_id) {
+        on_card(c, || {
+            let mut st = c.st.lock().unwrap();
+            if st.prompt_scratch() > most {
+                work_drop(c, &mut st);
+            }
+        });
+    }
 }
 
 pub fn kv_set_stored(kv_id: u64, layer: usize, stored: usize) -> bool {
