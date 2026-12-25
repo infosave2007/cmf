@@ -9241,6 +9241,10 @@ fn clamp_serve_slots(
         // one device frame per model holds one sequence's Mamba-2 states and KV rows
         return (1, Some("note: nemotron_h serves with 1 slot (the card holds one sequence)"));
     }
+    if arch == cortiq_engine::glm_loop::ARCH_NAME && cuda && !replica_mode {
+        // over several cards as well: the conversations of all slots share the passes and the caches
+        return (slots, None);
+    }
     if arch == "mistral_large5" {
         // On CUDA the conversations of all slots share the passes and the caches. The Vulkan path keeps one conversation's:
         // two would take them from each other and read everything again at every token.
@@ -9414,7 +9418,7 @@ async fn cmd_serve(
         &model.arch().arch_name,
         !devices.is_empty(),
         peer.is_some(),
-        model.arch().arch_name == "mistral_large5" && cortiq_engine::gpu::cuda_active(),
+        ["mistral_large5", cortiq_engine::glm_loop::ARCH_NAME].contains(&model.arch().arch_name.as_str()) && cortiq_engine::gpu::cuda_active(),
         cuda_devices_env.as_deref(),
     );
     if let Some(note) = slot_note {
@@ -15604,6 +15608,7 @@ mod tests {
             assert_eq!(clamp_serve_slots(4, "mistral_large5", false, false, true, cards), (4, None));
         }
         assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, false, None), (4, None));
+        assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, true, Some("0,1,2,3")), (4, None));
         assert_eq!(
             clamp_serve_slots(4, "qwen3", false, true, false, None),
             (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))

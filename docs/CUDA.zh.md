@@ -1015,6 +1015,7 @@ cortiq glmloop-join --config GLM-5.4 --parts parts --kinds common,gu2 --quant q2
 `glm54-q4tp.cmf`（395 GB），四张 Tesla V100 SXM2 32 GB（每卡总线 x8）、Xeon E5-2690 v4、184 GB 内存、一块 2.9 GB/s 的 NVMe 磁盘、窗口 32,768，CUDA：
 5,235 个专家在显卡上，6,665 个在内存中，7,500 个只在磁盘上。256 个 token 的回答为 1.7 tok/s，最后四分之一为 2.0；38 个 token 的问题在 20 秒后出现第一个词。
 每个 token 约读取 1 GB，因此速度由磁盘决定：内存中每多 100 个专家，读取量约减少 4 %。
+无论长短，一个提示几乎会用到每个专家一次：368 个 token 读取需 56 秒，1,246 个需 73 秒，2,437 个需 80 秒。
 
 ```bash
 CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=131 CMF_GLM_GUESTS=16 cortiq serve glm54-q4tp.cmf
@@ -1093,7 +1094,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=131 CMF
 | `CMF_GLM_TALKS=N` | GLM-5.4 同时回答的对话数（最多 8），每个对话在显卡上有自己的缓存；各对话的下一个 token 由同一次计算得出。默认 1，`cortiq serve` 设为自己的槽位数 |
 | `CMF_GLM_POOL=N` | 所有这些对话合计的位置数：默认一个窗口，因此放不进正在回答的对话旁边的提示词要等它们结束。在 Vulkan 上缓存是一个 4 GB 的缓冲区，连同草稿层为 16,640 个位置，这也是那里最长的窗口。更大的值会占用专家的位置 |
 | `CMF_GLM_ROWS=N` | GLM-5.4 的提示词一次通过一层的行数：CUDA 为 8192，Vulkan 为 256（均为上限）。没有位置的专家在每次通过时都要重新送入，因此行数越少，读提示词越慢；设为 2048 可为专家多留约 100 个位置 |
-| `CMF_GLM_SHELF=0\|1` | CUDA，Linux：不在显卡上的 GLM-5.4 专家放在内存中的专家架上，其余来自磁盘（1：内存放得下全部时也如此；0：由页缓存提供）。内存放不下时默认开启。大小由 `CMF_NC_HOST_GB` 决定，磁盘读取由 `CMF_SHELF_THREADS`（16）和 `CMF_SHELF_BLOCK_KB`（1024）决定 |
+| `CMF_GLM_SHELF=0\|1` | CUDA，Linux：不在显卡上的 GLM-5.4 专家放在内存中的专家架上，其余来自磁盘（1：内存放得下全部时也如此；0：由页缓存提供）。内存放不下时默认开启。大小由 `CMF_NC_HOST_GB` 决定（若剩给系统的内存不足七分之一，最多 26 GB，则自动减小），磁盘读取由 `CMF_SHELF_THREADS`（16）和 `CMF_SHELF_BLOCK_KB`（1024）决定 |
 | `CMF_GLM_SURE=N` | CUDA：对下一层的猜测要有百分之多少的把握，其专家才会提前经总线或从磁盘取来：默认 60，有专家来自磁盘时为 70。大于 100：不提前取 |
 | `CMF_GLM_GUESTS=N` | CUDA：供 GLM-5.4 过路专家使用的位置，默认 64。一次通过所需而没有位置的专家，一部分经总线送入这些位置在显卡上计算，其余同时由处理器计算；比例按两者实测的速度分配 |
 | `CMF_GLM_DENSE=N` | CUDA：在 N 个位置以内，提示词的各行与全部键计算得分，索引未选中的部分用掩码屏蔽；超过后则与每 128 行所选位置的并集计算。默认 12288；0 表示每行只读自己选中的位置，与生成 token 时相同 |

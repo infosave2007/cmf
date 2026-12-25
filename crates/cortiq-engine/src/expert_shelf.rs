@@ -678,6 +678,15 @@ pub(crate) fn whose(loan: &Loan) -> usize {
 mod tests {
     use super::*;
 
+    /// A size given by hand leaves the machine what it needs: the server that stood still with 136 GB runs with 131.
+    #[test]
+    fn a_shelf_leaves_the_machine_its_memory() {
+        let most = crate::nemochonk_host::most_pinned(188_774 << 20, 153_190 << 20);
+        assert!((131_000_000_000..133_000_000_000).contains(&most), "{most}");
+        assert_eq!(crate::nemochonk_host::most_pinned(1 << 40, 900 << 30), 874 << 30);
+        assert_eq!(crate::nemochonk_host::most_pinned(64 << 30, 4 << 30), 0);
+    }
+
     /// A file of `n` experts, matrix `j` of expert `e` full of its own number, and where they are.
     fn file(name: &str, n: usize) -> (std::path::PathBuf, Vec<[(usize, usize); 3]>) {
         let path = std::env::temp_dir().join(format!("shelf_{}_{name}", std::process::id()));

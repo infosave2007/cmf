@@ -570,13 +570,23 @@ pub(crate) fn release_experts(uid: u64) {
 }
 
 /// Bytes of memory for a shelf of experts (`expert_shelf`), when the memory cannot hold the `need` bytes no card has: what a
-/// model may take of it, or `CMF_NC_HOST_GB`. `CMF_GLM_SHELF=0`: the page cache serves instead; `=1`: a shelf in any case.
+/// model may take of it, or `CMF_NC_HOST_GB` as far as the machine bears it. `CMF_GLM_SHELF=0`: the page cache serves instead; `=1`: a shelf in any case.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn shelf_budget(need: u64) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let own = std::env::var("CMF_NC_HOST_GB").ok().and_then(|v| v.trim().parse::<f64>().ok()).map(|gb| (gb * 1e9) as u64);
-        let room = own.unwrap_or_else(memory_room);
+        let room = match own {
+            Some(own) => {
+                let (total, avail) = (crate::fcd::physical_total_bytes(), crate::fcd::available_ram_bytes());
+                let most = most_pinned(total.unwrap_or(0), avail.unwrap_or(u64::MAX));
+                if own > most {
+                    tracing::warn!("CMF_NC_HOST_GB={:.0} would leave too little memory for the machine; {:.0} GB taken", own as f64 / 1e9, most as f64 / 1e9);
+                }
+                own.min(most)
+            }
+            None => memory_room(),
+        };
         let wanted = match std::env::var("CMF_GLM_SHELF").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
@@ -602,6 +612,14 @@ fn store_budget(need: u64, beside: u64, file: u64) -> u64 {
     }
     let room = memory_room();
     if file <= room || need > room { 0 } else { room.min(need + beside) }
+}
+
+/// The most memory a shelf may pin when its size is given by hand: a seventh of the machine, 26 GB at most, stays. The kernel
+/// cannot take pinned pages back, and it counts pages as available that it cannot free either: with 23 of 184 GB left a
+/// server stood still for 85 minutes, with 28 GB it ran for hours.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn most_pinned(total: u64, avail: u64) -> u64 {
+    avail.saturating_sub((total / 7).min(26 << 30))
 }
 
 /// Memory a model may take: what is available, less a fifth of the machine, 16 GB at least.
