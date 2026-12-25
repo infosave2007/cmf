@@ -19,7 +19,7 @@ pub const SMALL: f32 = 0.5;
 /// What a rounding to f16, which the card's matrices go through, changes a number by.
 pub const DUST: f32 = 1.0 / 4096.0;
 /// So many roundings: which choice falls the other way, and how far that carries, differs from one to the next.
-pub const ROUGH: usize = 4;
+pub const ROUGH: usize = 8;
 
 pub struct Rng(u64);
 

@@ -184,10 +184,12 @@ pub(super) fn delta_dev(c: &Ctx, st: &mut State, w: &KdaWeights, cfg: &Cfg, desk
     let mut beta = vec![0f32; nh * dim];
     beta.chunks_exact_mut(dim).enumerate().for_each(|(r, row)| b.row_f32(r, row));
     let row = |b: &Buf, at: usize| b.ptr + (at * 4) as u64;
+    // 16 warps a tile: RTX PRO 6000, a decode row of the five matrices 82 -> 73 us, of the output one 36 -> 21
+    let wide = |s: MmaSet| MmaSet { ks16: true, ..s };
     let [s, ring] = state_bytes(cfg).map(|n| Buf::new(seats(cfg) * n + 64));
     Ok(DeltaD {
-        set_in: mmaset(&[(&q, row(&o.yc, 0), 0, cd, kd), (&k, row(&o.yc, kd), 0, cd, kd), (&v, row(&o.yc, 2 * kd), 0, cd, vd), (&f, o.yf.ptr, 0, kd, kd), (&g, o.yg.ptr, 0, vd, vd)])?,
-        set_o: mmaset(&[(&out, ya, 0, dim, dim)])?,
+        set_in: wide(mmaset(&[(&q, row(&o.yc, 0), 0, cd, kd), (&k, row(&o.yc, kd), 0, cd, kd), (&v, row(&o.yc, 2 * kd), 0, cd, vd), (&f, o.yf.ptr, 0, kd, kd), (&g, o.yg.ptr, 0, vd, vd)])?),
+        set_o: wide(mmaset(&[(&out, ya, 0, dim, dim)])?),
         q,
         k,
         v,
@@ -206,13 +208,15 @@ pub(super) fn delta_dev(c: &Ctx, st: &mut State, w: &KdaWeights, cfg: &Cfg, desk
 }
 
 /// The kernels of a delta layer over `n` rows from row `q0` of a pass on, whose products lie in `o`: what its output projection reads,
-/// as planes `p` or f16. `segs` conversations are listed from `sg` on.
+/// as planes `p` or f16. `segs` conversations are listed from `sg` on. `x`: the rows the heads' gates are still
+/// to be made from, 0: they are in `o`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn rule(c: &Ctx, d: &Dev, cfg: &Cfg, l: &DeltaD, o: &DeskD, at: &Pass, (q0, n): (usize, usize), (sg, segs): (u64, usize), p: [u64; 2], o16: u64) -> Res<()> {
+unsafe fn rule(c: &Ctx, d: &Dev, cfg: &Cfg, l: &DeltaD, o: &DeskD, at: &Pass, (q0, n): (usize, usize), (sg, segs): (u64, usize), x: u64, p: [u64; 2], o16: u64) -> Res<()> {
     let ([front, scan, out], Some(k)) = (d.fx.own.delta.ok_or("no kernels for a delta layer")?, cfg.kda) else { return Err("no delta layers".into()) };
     let (cd, q0_i, eps) = (channels(cfg), q0 as i32, k.rms_eps as f32);
     unsafe {
-        c.launch(front, ((cd / XK) as u32, n as u32), 128, 0, kargs!(o.yc.ptr, l.taps.ptr, l.ring.ptr, o.cq.ptr, at.sr, q0_i))?;
+        let gates = if x != 0 { k.num_heads } else { 0 };
+        c.launch(front, ((cd / XK + gates) as u32, n as u32), 128, 0, kargs!(o.yc.ptr, l.taps.ptr, l.ring.ptr, o.cq.ptr, at.sr, q0_i, l.beta.ptr, x, o.yb.ptr))?;
         let blocks = said(cfg) / 32 + cd / 128;
         c.launch(scan, (blocks as u32, segs as u32), 128, 0, kargs!(o.cq.ptr, o.yf.ptr, o.yb.ptr, l.a_log.ptr, l.dt.ptr, l.lower, l.s.ptr, o.o.ptr, l.ring.ptr, o.yc.ptr, sg, q0_i))?;
         c.launch(out, (k.num_heads as u32, n as u32), k.head_v_dim as u32, 0, kargs!(o.o.ptr, o.yg.ptr, l.norm.ptr, eps, p[0], p[1], o16))
@@ -225,9 +229,7 @@ pub(super) unsafe fn delta(c: &Ctx, d: &Dev, cfg: &Cfg, l: &DeltaD, at: &Pass) -
     let vd = said(cfg);
     unsafe {
         l.set_in.run(c, &d.hfx, &d.px(cfg.dim), cfg.dim, at.n)?;
-        let (nh, dim) = (cfg.nh as i32, cfg.dim as i32);
-        c.launch(d.fx.fmv, (cfg.nh.div_ceil(8) as u32, at.n as u32), 256, 0, kargs!(l.beta.ptr, nh, dim, d.few.x.ptr, o.yb.ptr))?;
-        rule(c, d, cfg, l, o, at, (0, at.n), (at.sg, at.segs), [d.po[0].ptr, d.po[1].ptr], 0)?;
+        rule(c, d, cfg, l, o, at, (0, at.n), (at.sg, at.segs), d.few.x.ptr, [d.po[0].ptr, d.po[1].ptr], 0)?;
         l.set_o.run(c, &d.hfx, &Planes { p0: d.po[0].ptr, p1: d.po[1].ptr, p2: d.po[1].ptr, stride: vd }, vd, at.n)
     }
 }
@@ -246,7 +248,7 @@ pub(super) unsafe fn delta_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &DeltaD,
                 wmul_in(c, d, b, m, x, (y, wide), n, 1.0, 0.0)?;
             }
             c.gemm(true, false, cfg.nh, n, dim, 1.0, l.beta.ptr, dim, b.desk.x.ptr + (r0 * dim * 4) as u64, dim, 0.0, o.yb.ptr, cfg.nh, Gemm::F32)?;
-            rule(c, d, cfg, l, o, at, (r0, n), (sg, segs), [0; 2], b.o16.ptr)?;
+            rule(c, d, cfg, l, o, at, (r0, n), (sg, segs), 0, [0; 2], b.o16.ptr)?;
             wmul(c, d, b, &l.o, b.o16.ptr, b.desk.ya.ptr + (r0 * dim * 4) as u64, n, 1.0, 0.0)?;
         }
         sg += (segs * 12) as u64;

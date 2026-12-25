@@ -173,16 +173,34 @@ extern "C" __global__ void hy_gl_out(float* __restrict__ h, const float* __restr
     float* hr = h + (size_t)r * H;
     const float* s = ys + (size_t)(n * k + r) * H;
     const float* er = ROW(extra, r);
-    float v[PER];
+    float v[PER], a[PER];
+#pragma unroll
+    for (int q = 0; q < PER; q++) {
+        const int i = q * RT + tid;
+        a[q] = i < H ? s[i] : 0.0f;
+        v[q] = i < H ? hr[i] : 0.0f;
+    }
+    // four picks' rows on their way at a time; what is read for a pick that is not here is not used
+    for (int j0 = 0; j0 < k; j0 += 4) {
+        float y[4][PER], wj[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            wj[j] = j0 + j < k ? w[j0 + j] : 0.0f;
+            const float* yr = ys + (size_t)(j0 + j < k ? at[j0 + j] : 0) * H;
+#pragma unroll
+            for (int q = 0; q < PER; q++) y[j][q] = q * RT + tid < H ? yr[q * RT + tid] : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int q = 0; q < PER; q++) a[q] = wj[j] != 0.0f ? fmaf(wj[j], y[j][q], a[q]) : a[q];
+    }
 #pragma unroll
     for (int q = 0; q < PER; q++) {
         const int i = q * RT + tid;
         if (i >= H) continue;
-        float a = s[i];
-        for (int j = 0; j < k; j++)
-            if (w[j] != 0.0f) a = fmaf(w[j], ys[(size_t)at[j] * H + i], a);
-        if (er) a += er[i];
-        hr[i] = v[q] = hr[i] + a;
+        if (er) a[q] += er[i];
+        hr[i] = v[q] = v[q] + a[q];
     }
     if (nw) norm_out(v, nw, eps, ROW(x, r), ROW(p0, r), ROW(p1, r), (u16*)0, (float*)0, sh);
 }
@@ -1154,6 +1172,87 @@ __device__ __forceinline__ float best_of(const float* __restrict__ L, const floa
     return tot;
 }
 
+// `best_of`'s picks, the same in the same order, by a block of 256 threads at once: every expert counts the better ones. Q: experts
+// a thread, 256 Q >= E. `key`: E shared floats (to a multiple of 4), `seen`: k + 1 shared counters. `put` comes from the threads
+// of the picks. Where equal scores leave a place empty or taken twice, `best_of` decides.
+template <int Q, class F>
+__device__ __forceinline__ void ranked(const float* __restrict__ L, const float* __restrict__ bias, int E, int k, float* key, int* seen, F put)
+{
+    const int tid = threadIdx.x, to = (E + 3) & ~3;
+    float own[Q], sc[Q];
+    int over[Q];
+#pragma unroll
+    for (int q = 0; q < Q; q++) {
+        const int i = tid + 256 * q;
+        own[q] = NEG;
+        sc[q] = 0.0f;
+        over[q] = 0;
+        if (i < E) {
+            sc[q] = sigm(__ldcg(L + i));
+            own[q] = sc[q] + bias[i];
+        }
+        if (i < to) key[i] = own[q];
+    }
+    if (tid <= k) seen[tid] = 0;
+    __syncthreads();
+#ifdef XG
+    {
+        __shared__ float worth[XG];
+        const int per = E / XG, lane = tid & 31;
+        for (int g = tid >> 5; g < XG; g += 8) {
+            float a = NEG, b = NEG;
+            for (int i = g * per + lane; i < (g + 1) * per; i += 32) {
+                b = fmaxf(b, fminf(a, key[i]));
+                a = fmaxf(a, key[i]);
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float a2 = __shfl_xor_sync(FULL, a, o), b2 = __shfl_xor_sync(FULL, b, o);
+                b = fmaxf(fminf(a, a2), fmaxf(b, b2));
+                a = fmaxf(a, a2);
+            }
+            if (lane == 0) worth[g] = a + b;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < Q; q++) {
+            const int i = tid + 256 * q;
+            if (i >= E) continue;
+            const int g = i / per;
+            int better = 0;
+            for (int j = 0; j < XG; j++) better += worth[j] > worth[g] || (worth[j] == worth[g] && j < g);
+            if (better >= XGK) key[i] = own[q] = NEG;
+        }
+        __syncthreads();
+    }
+#endif
+    for (int v = 0; v < to; v += 4) {
+        const float4 b = *(const float4*)(key + v);
+#pragma unroll
+        for (int q = 0; q < Q; q++) over[q] += (b.x > own[q]) + (b.y > own[q]) + (b.z > own[q]) + (b.w > own[q]);
+    }
+#pragma unroll
+    for (int q = 0; q < Q; q++)
+        if (over[q] < k && tid + 256 * q < E) {
+            atomicAdd(&seen[over[q]], 1);
+            atomicAdd(&seen[k], 1);
+            put(over[q], tid + 256 * q, sc[q]);
+        }
+    __syncthreads();
+    bool sure = seen[k] == k;
+    for (int j = 0; j < k; j++) sure &= seen[j] == 1;
+    __syncthreads();
+    if (!sure && tid < 32) best_of(L, bias, E, k, put);
+    __syncthreads();
+}
+
+template <class F>
+__device__ __forceinline__ void ranked_of(const float* __restrict__ L, const float* __restrict__ bias, int E, int k, float* key, int* seen, F put)
+{
+    if (E <= 256) ranked<1>(L, bias, E, k, key, seen, put);
+    else if (E <= 512) ranked<2>(L, bias, E, k, key, seen, put);
+    else ranked<4>(L, bias, E, k, key, seen, put);
+}
+
 // What the host reads of a layer's picks: `seq` last, once the rest is there.
 struct Told {
     u32 seq, pad[15];
@@ -1173,43 +1272,56 @@ struct Ahead {
     } near[8 * NEAR];
 };
 
-// Up to 8 rows against the next visit's router, as if they were its rows already: `by` is that visit's norm's weights over this
-// one's. Of every row the `NEAR` best by score and bias, and how far they lie over the middle of the k-th and the next one, in
-// the spread of the row's scores. Grid (E, n), 256 threads.
-extern "C" __global__ void hy_gl_ahead(const float* __restrict__ x, const float* __restrict__ by, const float* __restrict__ Wr, const float* __restrict__ bias,
-                                       float* __restrict__ logits, int E, int n, int k, const HyJob* __restrict__ gu_t, const HyJob* __restrict__ dn_t,
-                                       u32* __restrict__ counter, Ahead* __restrict__ told, u32 seq)
+// Row r of x (times `by`, if any) against router row e, into its place of the logits; whether this block is the last of `blocks`.
+// 256 threads, `sh` 32 floats, `last` one shared int. Every load is on its way before the first is used.
+__device__ __forceinline__ bool scored(const float* __restrict__ x, const float* __restrict__ by, const float* __restrict__ Wr, float* __restrict__ to,
+                                       int blocks, u32* __restrict__ counter, float* sh, int* last)
 {
-    PDL_PRO();
-    __shared__ float sh[32];
-    __shared__ int last;
-    __shared__ int pick[8 * NEAR];
-    const int e = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    {
-        const float4* w4 = (const float4*)(Wr + (size_t)e * H);
-        const float4* x4 = (const float4*)(x + (size_t)r * H);
-        const float4* b4 = (const float4*)by;
-        float a = 0.0f;
-        for (int i = tid; i < H / 4; i += 256) {
-            const float4 u = w4[i], v = x4[i], b = b4[i];
-            a = fmaf(u.x, v.x * b.x, a);
-            a = fmaf(u.y, v.y * b.y, a);
-            a = fmaf(u.z, v.z * b.z, a);
-            a = fmaf(u.w, v.w * b.w, a);
-        }
-        a = block_sum(a, sh);
-        if (tid == 0) logits[(size_t)r * E + e] = a;
+    constexpr int Q = (H / 4 + 255) / 256;
+    const int tid = threadIdx.x;
+    float4 u[Q], v[Q], b[Q];
+#pragma unroll
+    for (int q = 0; q < Q; q++) {
+        const int i = tid + 256 * q;
+        const bool in = i < H / 4;
+        u[q] = in ? ((const float4*)Wr)[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        v[q] = in ? ((const float4*)x)[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        b[q] = in && by ? ((const float4*)by)[i] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
     }
+    float a = 0.0f;
+#pragma unroll
+    for (int q = 0; q < Q; q++) {
+        a = fmaf(u[q].x, v[q].x * b[q].x, a);
+        a = fmaf(u[q].y, v[q].y * b[q].y, a);
+        a = fmaf(u[q].z, v[q].z * b[q].z, a);
+        a = fmaf(u[q].w, v[q].w * b[q].w, a);
+    }
+    a = block_sum(a, sh);
     if (tid == 0) {
+        *to = a;
         __threadfence();
-        last = atomicAdd(counter, 1u) == gridDim.x * gridDim.y - 1;
-        if (last) {
+        *last = atomicAdd(counter, 1u) == blocks - 1;
+        if (*last) {
             __threadfence();
             *counter = 0u;
         }
     }
     __syncthreads();
-    if (!last) return;
+    return *last;
+}
+
+// The same rows against the next visit's router, as if they were its rows already: `by` is that visit's norm's weights over this
+// one's. Of every row the `NEAR` best by score and bias, and how far they lie over the middle of the k-th and the next one, in
+// the spread of the row's scores. All blocks but the last one leave after their score.
+__device__ __forceinline__ void ahead(int e, int r, int E, int n, int k, const float* __restrict__ x, const float* __restrict__ by,
+                                      const float* __restrict__ Wr, const float* __restrict__ bias, float* __restrict__ logits, const HyJob* __restrict__ gu_t,
+                                      const HyJob* __restrict__ dn_t, u32* __restrict__ counter, Ahead* __restrict__ told, u32 seq, float* sh, int* last, float* all)
+{
+    __shared__ int pick[8 * NEAR], seen[NEAR + 1];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (!scored(x + (size_t)r * H, by, Wr + (size_t)e * H, logits + (size_t)r * E + e, E * n, counter, sh, last)) return;
+    const int m = E < NEAR ? E : NEAR;
+    for (int q = 0; q < n; q++) ranked_of(logits + (size_t)q * E, bias, E, m, all, seen, [&](int j, int b, float) { pick[q * NEAR + j] = b; });
     if (warp < n) {
         const float* L = logits + (size_t)warp * E;
         float s1 = 0.0f, s2 = 0.0f;
@@ -1223,10 +1335,7 @@ extern "C" __global__ void hy_gl_ahead(const float* __restrict__ x, const float*
             s2 += __shfl_xor_sync(FULL, s2, o);
         }
         const float mean = s1 / E, per = rsqrtf(fmaxf(s2 / E - mean * mean, 1e-12f));
-        int* mine = pick + warp * NEAR;
-        const int m = E < NEAR ? E : NEAR;
-        best_of(L, bias, E, m, [&](int j, int b, float) { mine[j] = b; });
-        __syncwarp();
+        const int* mine = pick + warp * NEAR;
         if (lane < NEAR) {
             auto key = [&](int b) { return sigm(__ldcg(L + b)) + bias[b]; };
             // a layer with fewer experts: the places behind them say the least likely one again
@@ -1245,48 +1354,32 @@ extern "C" __global__ void hy_gl_ahead(const float* __restrict__ x, const float*
 // equal experts side by side (`pos`: a pick's place, `src`: a place's row), writes a job a distinct expert (then empty ones up
 // to n k) and the shared expert's down job behind them, and tells the host. An expert whose table entry has no weights is not
 // here: its job stays empty and its weight on the card is 0. `apart`: the shared expert's gate/up (1) or down job
-// (2) goes in a launch of its own. Grid (E, n), 256 threads.
+// (2) goes in a launch of its own. Blocks E .. 2 E: `ahead`, all that ends in 2. Grid (E or 2 E, n), 256 threads.
 extern "C" __global__ void hy_gl_route(const float* __restrict__ x, const float* __restrict__ Wr, const float* __restrict__ bias, float* __restrict__ logits,
                                        int E, int n, int k, float route_scale, const HyJob* __restrict__ gu_t, const HyJob* __restrict__ dn_t,
                                        HyJob* __restrict__ gu_a, HyJob* __restrict__ dn_a, float* __restrict__ pwt, int* __restrict__ pos,
                                        int* __restrict__ src, u64 qq0, u64 qq1, u64 ys, int inter, int bpj_gu, int bpj_dn, int apart,
-                                       u32* __restrict__ counter, Told* __restrict__ told, u32 seq)
+                                       u32* __restrict__ counter, Told* __restrict__ told, u32 seq, const float* __restrict__ by2, const float* __restrict__ Wr2,
+                                       const float* __restrict__ bias2, float* __restrict__ logits2, const HyJob* __restrict__ gu_t2, const HyJob* __restrict__ dn_t2,
+                                       u32* __restrict__ counter2, Ahead* __restrict__ told2)
 {
     PDL_PRO();
     __shared__ float sh[32];
     __shared__ int last;
-    __shared__ int pick[64], first[64];
+    __shared__ int pick[64], first[64], seen[33];
     __shared__ float wt[64];
+    __shared__ __align__(16) float all[1024];
     const int e = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, nk = n * k;
-    {
-        const float4* w4 = (const float4*)(Wr + (size_t)e * H);
-        const float4* x4 = (const float4*)(x + (size_t)r * H);
-        float a = 0.0f;
-        for (int i = tid; i < H / 4; i += 256) {
-            const float4 u = w4[i], v = x4[i];
-            a = fmaf(u.x, v.x, a);
-            a = fmaf(u.y, v.y, a);
-            a = fmaf(u.z, v.z, a);
-            a = fmaf(u.w, v.w, a);
-        }
-        a = block_sum(a, sh);
-        if (tid == 0) logits[(size_t)r * E + e] = a;
-    }
-    if (tid == 0) {
-        __threadfence();
-        last = atomicAdd(counter, 1u) == gridDim.x * gridDim.y - 1;
-        if (last) {
-            __threadfence();
-            *counter = 0u;
-        }
-    }
-    __syncthreads();
-    if (!last) return;
-    if (warp < n) {
-        const float tot = best_of(logits + (size_t)warp * E, bias, E, k, [&](int j, int b, float s) {
-            pick[warp * k + j] = b;
-            wt[warp * k + j] = s;
+    if (e >= E) return ahead(e - E, r, E, n, k, x, by2, Wr2, bias2, logits2, gu_t2, dn_t2, counter2, told2, seq, sh, &last, all);
+    if (!scored(x + (size_t)r * H, nullptr, Wr + (size_t)e * H, logits + (size_t)r * E + e, E * n, counter, sh, &last)) return;
+    for (int q = 0; q < n; q++)
+        ranked_of(logits + (size_t)q * E, bias, E, k, all, seen, [&](int j, int b, float s) {
+            pick[q * k + j] = b;
+            wt[q * k + j] = s;
         });
+    if (warp < n) {
+        float tot = 0.0f;
+        for (int j = 0; j < k; j++) tot += wt[warp * k + j];
         __syncwarp();
         if ((tid & 31) < k) wt[warp * k + (tid & 31)] = wt[warp * k + (tid & 31)] / (tot + 1e-20f) * route_scale;
     }
@@ -1384,16 +1477,23 @@ extern "C" __global__ void hy_gl_topk(const float* __restrict__ logits, const fl
         for (int j = 0; j < k; j++) pw[j] = w[j] / (tot + 1e-20f) * route_scale;
 }
 
-// Row q of the output is row src[q] of x: as planes (`o1`) or f16. Grid (rows), 256 threads.
+// Row q of the output is row src[q] of x: as planes (`o1`) or f16. Grid (rows, H / 1024), 256 threads of four numbers each: a thread
+// with more of them would wait for its loads one after another.
 extern "C" __global__ void hy_gl_rows(const float* __restrict__ x, const int* __restrict__ src, u16* __restrict__ o0, u16* __restrict__ o1)
 {
     PDL_PRO();
-    const int q = blockIdx.x;
-    const float* xr = x + (size_t)src[q] * H;
-    for (int i = threadIdx.x; i < H; i += 256) {
-        if (o1) put2(o0 + (size_t)q * H, o1 + (size_t)q * H, i, xr[i]);
-        else o0[(size_t)q * H + i] = f2h(xr[i]);
+    const int i = (blockIdx.y * 256 + threadIdx.x) * 4;
+    if (i >= H) return;
+    const size_t to = (size_t)blockIdx.x * H + i;
+    const float4 v = *(const float4*)(x + (size_t)src[blockIdx.x] * H + i);
+    if (o1) {
+        put2(o0, o1, to, v.x);
+        put2(o0, o1, to + 1, v.y);
+        put2(o0, o1, to + 2, v.z);
+        put2(o0, o1, to + 3, v.w);
+        return;
     }
+    *(uint2*)(o0 + to) = make_uint2((u32)f2h(v.x) | ((u32)f2h(v.y) << 16), (u32)f2h(v.z) | ((u32)f2h(v.w) << 16));
 }
 
 // The rows `src` of x as they are, for the host (`o` in its memory). Grid (rows), 256 threads.
@@ -1490,18 +1590,23 @@ extern "C" __global__ void hy_gl_unrung(const u8* __restrict__ Cc, const float* 
 }
 
 // y[to[b]] += sum over q in [off[b], off[b + 1]) of w[q] scale rows[from[q]]: what a batch of experts adds to a prompt's
-// rows, one block a row it touches. Grid (rows touched), 256 threads.
+// rows. Grid (rows touched, H / 1024), 256 threads of four numbers each, as `hy_gl_rows`.
 extern "C" __global__ void hy_gl_sum(float* __restrict__ y, const float* __restrict__ rows, const int* __restrict__ to, const int* __restrict__ off,
                                      const int* __restrict__ from, const float* __restrict__ w, float scale)
 {
     PDL_PRO();
-    const int b = blockIdx.x, a = off[b], z = off[b + 1];
-    float* yr = y + (size_t)to[b] * H;
-    for (int i = threadIdx.x; i < H; i += 256) {
-        float s = 0.0f;
-        for (int q = a; q < z; q++) s = fmaf(w[q], rows[(size_t)from[q] * H + i], s);
-        yr[i] = fmaf(s, scale, yr[i]);
+    const int b = blockIdx.x, i = (blockIdx.y * 256 + threadIdx.x) * 4;
+    if (i >= H) return;
+    const int a = off[b], z = off[b + 1];
+    float4* yr = (float4*)(y + (size_t)to[b] * H + i);
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int q = a; q < z; q++) {
+        const float4 v = *(const float4*)(rows + (size_t)from[q] * H + i);
+        const float f = w[q];
+        s = make_float4(fmaf(f, v.x, s.x), fmaf(f, v.y, s.y), fmaf(f, v.z, s.z), fmaf(f, v.w, s.w));
     }
+    const float4 o = *yr;
+    *yr = make_float4(fmaf(s.x, scale, o.x), fmaf(s.y, scale, o.y), fmaf(s.z, scale, o.z), fmaf(s.w, scale, o.w));
 }
 
 // The largest logit of a row and its share of the softmax: out[r] = { token, probability }. A block a row, 1024 threads.
@@ -1587,6 +1692,7 @@ __device__ __forceinline__ void raw_body(const HyJob* __restrict__ jobs, int njo
     const int own = pair ? rows >> 1 : rows;
     // the lane's two rows, gid and gid + 8 of the tile
     const u32 *W[2], *C[2];
+    int c0[2]; // the first rung's bit in its word: `pad0` need not be a multiple of four
     float2 lad[2];
     bool in[2];
 #pragma unroll
@@ -1596,7 +1702,9 @@ __device__ __forceinline__ void raw_body(const HyJob* __restrict__ jobs, int njo
         const size_t per = (size_t)gpr * 4 * BITS;
         in[h] = r < rows;
         W[h] = (const u32*)(m + sr * per);
-        C[h] = (const u32*)(m + own * (per + 4) + (size_t)sr * jb.pad0);
+        const size_t ro = (size_t)sr * jb.pad0;
+        C[h] = (const u32*)(m + own * (per + 4) + (ro & ~(size_t)3));
+        c0[h] = (int)(ro & 3) * 8;
         const u16* p = (const u16*)(m + own * per) + 2 * sr;
         lad[h] = in[h] ? make_float2(h2f(p[0]), h2f(p[1])) : make_float2(0.0f, 0.0f);
     }
@@ -1617,7 +1725,7 @@ __device__ __forceinline__ void raw_body(const HyJob* __restrict__ jobs, int njo
 #pragma unroll
                 for (int q = 0; q < 4; q++) a[u][h][q] = BITS == 4 ? 0x00080008u : 0u;
                 if (g >= g1 || !in[h]) continue;
-                const int bit = g * 5, sh = bit & 31;
+                const int bit = c0[h] + g * 5, sh = bit & 31;
                 u32 v = C[h][bit >> 5] >> sh;
                 if (sh > 27) v |= C[h][(bit >> 5) + 1] << (32 - sh);
                 const int code = v & 31u;
@@ -1704,6 +1812,47 @@ __device__ __forceinline__ void raw_body(const HyJob* __restrict__ jobs, int njo
         raw_body<NT, BITS>(jobs, nj, x0, x1, xstride, n, cols);                                                                         \
     }
 RAW(1, 2) RAW(1, 4) RAW(2, 2) RAW(2, 4)
+
+// Rows r0 .. r0 + nr of a matrix as the file has it (`raw_body`; `up`: of a pair, 8 rows of gate `m` and the same 8 of up in turn) as
+// f16 rows for cuBLAS: the numbers `hy_expand_q2r` and `hy_expand_pr` of hyb.cu make of its tiles. A thread a word of codes.
+template <int BITS>
+__device__ __forceinline__ void raw_open(const char* __restrict__ m, const char* __restrict__ up, u16* __restrict__ out, int rows, int cols,
+                                         int r0, int nr, int stride)
+{
+    constexpr int AW = 32 / BITS;
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x, words = (u32)cols / AW;
+    if (i >= (u32)nr * words) return;
+    const u32 n = i / words, k = i - n * words, r = (u32)r0 + n, sr = up ? (r >> 4) * 8 + (r & 7) : r;
+    const char* w = up && (r & 8) ? up : m;
+    const size_t own = up ? rows >> 1 : rows, per = (size_t)words * 4, ro = (size_t)sr * stride;
+    const u32* c = (const u32*)(w + own * (per + 4) + (ro & ~(size_t)3));
+    const u32 bit = (u32)(ro & 3) * 8 + k * AW / 32 * 5, sh = bit & 31;
+    const u16* p = (const u16*)(w + own * per) + 2 * sr;
+    const u32 v = ((const u32*)(w + sr * per))[k];
+    u32 code = c[bit >> 5] >> sh;
+    if (sh > 27) code |= c[(bit >> 5) + 1] << (32 - sh);
+    code &= 31u;
+    const float sc = BITS == 4 ? exp2f(fmaf((float)code, h2f(p[1]), h2f(p[0]))) : code ? exp2f(fmaf((float)code - 1.0f, h2f(p[1]), h2f(p[0]))) : 0.0f;
+    const float off = BITS == 4 ? 8.0f : 1.5f;
+    u32 q[AW / 2];
+#pragma unroll
+    for (int j = 0; j < AW / 2; j++) {
+        const u32 two = v >> (2 * BITS * j), mask = (1u << BITS) - 1;
+        q[j] = (u32)f2h(((float)(two & mask) - off) * sc) | ((u32)f2h(((float)((two >> BITS) & mask) - off) * sc) << 16);
+    }
+    uint4* to = (uint4*)(out + (size_t)n * cols + k * AW);
+#pragma unroll
+    for (int j = 0; j < AW / 8; j++) to[j] = make_uint4(q[4 * j], q[4 * j + 1], q[4 * j + 2], q[4 * j + 3]);
+}
+
+#define OPEN(BITS)                                                                                                                    \
+    extern "C" __global__ void hy_gl_open_##BITS(const char* __restrict__ m, const char* __restrict__ up, u16* __restrict__ out,        \
+                                                 int rows, int cols, int r0, int nr, int stride)                                        \
+    {                                                                                                                                   \
+        PDL_PRO();                                                                                                                      \
+        raw_open<BITS>(m, up, out, rows, cols, r0, nr, stride);                                                                         \
+    }
+OPEN(2) OPEN(4)
 #endif
 
 // Adds y[0..n) into h[0..n) (used to merge NVLink helper cards' MoE contributions during prefill).
@@ -1786,13 +1935,31 @@ extern "C" __global__ void hy_gl_iring(const float* __restrict__ yk, const float
 #define XQ (XH * XK)
 
 // The convolution of a head's channels, SiLU, and the norms of q and k. `q0`: the row `yc` begins with; what is before a conversation's
-// first row here comes from its ring. Grid (XC / 128, rows), 128 threads.
+// first row here comes from its ring. With `W`, blocks past the channels: head h's gate W[h] . x into yb.
+// Grid (XC / 128, + XH with `W`, rows), 128 threads.
 extern "C" __global__ void hy_gl_kfront(const float* __restrict__ yc, const float* __restrict__ taps, const float* __restrict__ ring,
-                                        float* __restrict__ cq, const int* __restrict__ sr, int q0)
+                                        float* __restrict__ cq, const int* __restrict__ sr, int q0, const float* __restrict__ W,
+                                        const float* __restrict__ x, float* __restrict__ yb)
 {
     PDL_PRO();
     __shared__ float sh[32];
     const int u = blockIdx.x, i = blockIdx.y, r = q0 + i, tid = threadIdx.x, c = u * XK + tid;
+    if (c >= XC) {
+        const int h = u - XC / XK;
+        const float4* w4 = (const float4*)(W + (size_t)h * H);
+        const float4* x4 = (const float4*)(x + (size_t)i * H);
+        float a = 0.0f;
+        for (int at = tid; at < H / 4; at += 128) {
+            const float4 p = w4[at], q = x4[at];
+            a = fmaf(p.x, q.x, a);
+            a = fmaf(p.y, q.y, a);
+            a = fmaf(p.z, q.z, a);
+            a = fmaf(p.w, q.w, a);
+        }
+        a = block_sum(a, sh);
+        if (tid == 0) yb[(size_t)i * XH + h] = a;
+        return;
+    }
     const int first = FROM(r);
     const float* past = ring + (size_t)SEAT(r) * (XT - 1) * XC + c;
     const float* tp = taps + (size_t)c * XT;

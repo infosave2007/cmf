@@ -110,17 +110,16 @@ impl Shape {
         [HyJob { lim: self.limit, ..self.pair.job(base, 0x100) }, self.down.job(base, 0)]
     }
 
-    /// Where gate, up and down begin in a place that has them as the file does, and the bytes of each. None: its kernels do not
-    /// read these.
+    /// Where gate, up and down begin in a place that has them as the file does, and the bytes of each. None: they do not fit.
     fn raw(&self) -> Option<[(usize, usize); 3]> {
         let one = |p: &Plane, rows: usize| {
             let (_, codes, stride) = if p.two_bits { q2tp_sections(rows, p.cols) } else { q4tp_sections(rows, p.cols) };
-            (codes + rows * stride, stride % 4 == 0)
+            codes + rows * stride
         };
-        let ((g, a), (d, b)) = (one(&self.pair, self.pair.rows / 2), one(&self.down, self.down.rows));
+        let (g, d) = (one(&self.pair, self.pair.rows / 2), one(&self.down, self.down.rows));
         // a word behind the last rung may be read with it
         let step = |n: usize| (n + 4).next_multiple_of(256);
-        (a && b && 2 * step(g) + step(d) <= self.bytes()).then(|| [(0, g), (step(g), g), (2 * step(g), d)])
+        (2 * step(g) + step(d) <= self.bytes()).then(|| [(0, g), (step(g), g), (2 * step(g), d)])
     }
 
     /// [`Self::jobs`] of an expert brought by [`Ring::bring_raw`], and the bits of its two launches.
@@ -267,11 +266,11 @@ impl Bus {
 
     /// An expert's three matrices as they are into the places `to`, (address, bytes); `after`: once that has happened.
     fn send_raw(&mut self, held: &ExpertBytes<'_>, ids: Ids, to: [(u64, usize); 3], after: cs::CUevent, here: cs::CUevent) -> Res<()> {
-        // SAFETY: the bus's own stream; an event nobody has recorded yet is no wait. Pinned bytes stay as long as the store,
-        // those of the shelf as long as the loan below.
+        // SAFETY: the bus's own stream; an event nobody has recorded yet is no wait. The bytes stay as they are until they are read:
+        // the store's and the file's as long as the model, those of the shelf as long as the loan below.
         unsafe { cs::cuStreamWaitEvent(self.copy, after, 0) }.result().map_err(derr)?;
         for (idx, (dst, n)) in ids.into_iter().zip(to) {
-            let b = held.pinned(idx).and_then(|b| b.get(..n)).ok_or("an expert the bus cannot read")?;
+            let b = held.get(idx).get(..n).ok_or("an expert's matrix is short")?;
             unsafe { put_async(dst, b, self.copy)? };
         }
         self.keep(held, ids[0])?;
