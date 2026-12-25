@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Vulkan and Metal keep a window of Hy4-flash's 30 sliding layers instead of the whole conversation, about 4 MB a token less.
 - The Engram tables are read into free memory in the background and stay there, and the experts are read in the file's order before
   they go on the card. On a host whose file cache was full the first prompt of 9,000 tokens took 100 to 260 s, now it takes 7.
-- Where the drafter has no room on the card, drafts from the text's own repeats are taken only while they pay by the clock.
+- Where the drafter has no room on the card, the text's own repeats are drafted by how often they have held and what a row costs there:
+  at 12 GB a new text keeps its speed (21.2 tok/s against 21.6 without drafts, 17.3 before), one to copy gains (18.7 to 23.8).
 
 ### Fixed
 - Hy4-flash on CUDA lost the learned sinks of its sliding layers from position 576 of a conversation on, and its answers got

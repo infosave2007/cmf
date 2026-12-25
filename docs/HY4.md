@@ -70,6 +70,7 @@ print(r.output_text)
   common passes, up to 16 rows each. On Vulkan the server takes as many as the card has room for
   beside the weights and says so at the start: a conversation keeps about 7 GB there at the default context.
 - When the card fails in the middle of an answer, the request ends with an error.
+- Vulkan needs a card of 16 GB or more: the attention, the caches of one conversation and a layer's experts on their way take 14 GB.
 
 ## Options
 
