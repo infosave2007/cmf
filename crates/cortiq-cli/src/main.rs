@@ -4168,10 +4168,12 @@ enum Commands {
         #[arg(long)]
         out: String,
     },
-    /// Enlarge (x2, x4) or enhance (x1) a picture with an image
-    /// super-resolution .cmf (Kandinsky ImageSR 2.0). Deterministic: no seed
+    /// Enlarge a picture with an image super-resolution .cmf: Kandinsky
+    /// ImageSR 2.0 (`upscale-pack`, deterministic, --scale/--creativity/--overlap)
+    /// or SeedVR2 (`seedvr2-pack`, one distilled step: --scale or --resolution
+    /// set the short side, --color/--alpha/--seed/--noise the rest)
     Upscale {
-        /// The .cmf packed by `upscale-pack`
+        /// The .cmf packed by `upscale-pack` or `seedvr2-pack`
         #[arg(long)]
         model: String,
         /// The picture (PNG, JPEG, WebP); several run with one load
@@ -4180,19 +4182,41 @@ enum Commands {
         /// The result, .png or .jpg; a directory when there are several pictures
         #[arg(long, default_value = "upscaled.png")]
         output: String,
-        /// 1 (enhance at the same size), 2 or 4
-        #[arg(long, default_value_t = 2)]
-        scale: usize,
-        /// 0..8: how much the model redraws
+        /// KSR: 1 (enhance at the same size), 2 or 4 (default 2). SeedVR2:
+        /// the factor of the short side when --resolution is absent (default
+        /// 4, the distilled factor; 2 comes out blurry)
+        #[arg(long)]
+        scale: Option<usize>,
+        /// 0..8: how much the model redraws (KSR only)
         #[arg(long, default_value_t = 4)]
         creativity: usize,
-        /// What neighbouring tiles share
+        /// What neighbouring tiles share (KSR only)
         #[arg(long, default_value_t = 0.25)]
         overlap: f32,
+        /// SeedVR2: the short side of the transformed input, in pixels
+        #[arg(long)]
+        resolution: Option<usize>,
+        /// SeedVR2: the cap on the long side after the first resize
+        #[arg(long)]
+        max_resolution: Option<usize>,
+        /// SeedVR2: colour correction none|lab|wavelet
+        #[arg(long, default_value = "lab")]
+        color: String,
+        /// SeedVR2: the source alpha channel original|model|none
+        #[arg(long, default_value = "original")]
+        alpha: String,
+        /// SeedVR2: a raw f32 file of the latent noise (t·h·w·16) for a
+        /// reproducible run (the default generator is not torch's)
+        #[arg(long)]
+        noise: Option<String>,
+        /// SeedVR2: seed of the generated latent noise
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
         /// Print the stages' seconds as JSON
         #[arg(long, default_value_t = false)]
         timings: bool,
-        /// Dev: compare one tile's stages with reference dumps (scripts/ksr/ref_run.py)
+        /// Dev: compare the stages with reference dumps (scripts/ksr/ref_run.py,
+        /// scripts/seedvr2/ref_run.py)
         #[arg(long)]
         check: Option<String>,
     },
@@ -7481,10 +7505,58 @@ async fn cortiq_main() -> anyhow::Result<()> {
         Commands::UpscalePack { root, vae, quant, out } => {
             ksrpack::pack(std::path::Path::new(&root), vae.as_deref().map(std::path::Path::new), &quant, &out)
         }
-        Commands::Upscale { model, input, output, scale, creativity, overlap, timings, check } => match check {
-            Some(dir) => ksrpack::check(&model, &dir),
-            None => ksrpack::upscale(ksrpack::UpscaleArgs { model, input, output, scale, creativity, overlap, timings }),
-        },
+        Commands::Upscale {
+            model,
+            input,
+            output,
+            scale,
+            creativity,
+            overlap,
+            resolution,
+            max_resolution,
+            color,
+            alpha,
+            noise,
+            seed,
+            timings,
+            check,
+        } => {
+            let arch = cortiq_core::CmfModel::open(&model)
+                .map_err(|e| anyhow::anyhow!("{model}: {e}"))?
+                .header
+                .arch
+                .arch_name
+                .clone();
+            if arch == cortiq_engine::seedvr2::ARCH_NAME {
+                seedvr2pack::upscale_engine(seedvr2pack::EngineArgs {
+                    model: &model,
+                    input: &input,
+                    output: &output,
+                    scale: scale.unwrap_or(4),
+                    resolution,
+                    max_resolution,
+                    color: &color,
+                    alpha: &alpha,
+                    noise: noise.as_deref(),
+                    seed,
+                    timings,
+                    check: check.as_deref(),
+                })
+            } else {
+                match check {
+                    Some(dir) => ksrpack::check(&model, &dir),
+                    None => ksrpack::upscale(ksrpack::UpscaleArgs {
+                        model,
+                        input,
+                        output,
+                        scale: scale.unwrap_or(2),
+                        creativity,
+                        overlap,
+                        timings,
+                    }),
+                }
+            }
+        }
         Commands::SculptPack(args) => flitopack::run_pack(args),
         Commands::Sculpt(args) => flitopack::run_sculpt(args),
         Commands::Seedvr2Pack {

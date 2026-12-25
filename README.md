@@ -817,6 +817,34 @@ CUDA and 12.8 s through Vulkan (the authors' PyTorch code in bfloat16 on the sam
 through Metal, 43 s on its CPU and 144 s on a 12-vCPU Xeon with AVX-512 VNNI. The 8-bit file's pictures are 46.1 dB PSNR from
 the float32 reference, the release's own bfloat16 mode 35.7 dB (16 scenes, ×4).
 
+### SeedVR2
+
+`cortiq upscale` also runs [SeedVR2](https://huggingface.co/ByteDance-Seed/SeedVR2) (7B and 3B), the one-step
+super-resolution of the ComfyUI `SeedVR2VideoUpscaler` node, end to end in Rust: the video VAE at one frame (8×
+spatial, 16 latent channels, scale 0.9152), the NaDiT transformer (720p window attention with the text repeated into
+every window, 3-D RoPE, per-head q/k norms; tanh-GELU MLP on the 7B, SwiGLU and the shared `all` blocks on the 3B),
+and the node's picture path — bicubic antialias resize to the short side, pad to 16, encode, one step at
+t = 1000, decode, LAB colour transfer to the resized picture, the source alpha back with Lanczos:
+
+```sh
+cortiq seedvr2-pack --dit seedvr2_7b_fp16.safetensors --vae ema_vae_fp16.safetensors --out seedvr2-7b.cmf
+cortiq upscale --model seedvr2-7b.cmf --input photo.png --output photo_x4.png
+cortiq upscale --model seedvr2-7b.cmf --input a.png b.jpg --output out/ --resolution 480 --max-resolution 704 --color lab --alpha original
+```
+
+`--scale` is the factor of the short side when `--resolution` is absent (default 4; 2 comes out blurry).
+`--resolution` and `--max-resolution` are the node's fields — the production assets pipeline of Lands of Lore
+passes the short side × 4 and the long side × 4, `--color lab`, `--alpha original`, seed 42. `--color` also takes
+`none` and `wavelet`, `--alpha` `model` and `none`, `--noise` a raw f32 file of the latent noise (`t·h·w·16`) for
+a reproducible run; the generator without it is SplitMix64, not torch's Philox. With a supplied noise the run matches
+the float32 CPU reference stage by stage (`--check DIR` against dumps of `scripts/seedvr2/ref_run.py --dump --hooks
+--noise-file`): the velocity 5.7e-6 (7B) and 1.2e-5 (3B), the decoded picture 4.0e-6 and 7.4e-6 relative; the final
+LAB picture 5e-3, its histogram matching giving pixels that share one LAB value the same reference values in another
+order than torch's unstable sort. On the 12 frames of `game/graphics/png/WSA/ACCEPT.WSA` (176×120 → 704×480, ×4, 7B)
+the host path takes 82–97 s a frame on a 20-thread i7-12700K, 1019 s in all against the node's 268 s on an RTX 5090;
+with its own noise and fp16 arithmetic the node's pictures differ in detail (26.4–27.6 dB PSNR from ours) at the same
+size and alpha byte for byte. The host path is what exists today; a device program would live beside it.
+
 ### GigaAM-v4 (0.9.21)
 
 `cortiq` runs [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4), a speech recognition model for Russian and
