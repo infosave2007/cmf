@@ -43,6 +43,7 @@ use crate::dit::cmf_f32;
 use crate::pool::Pool;
 use crate::qtensor::f16_row_to_f32;
 use crate::s2v::pool_rows;
+use crate::gpu::{SvBlock, SvDitJob, SvMat, SvMod, SvPlan, SvStream, SvVaeOp};
 use crate::zimage::host_gemm;
 use cortiq_core::CmfModel;
 use std::path::Path;
@@ -1228,6 +1229,7 @@ impl Upsample {
 /// downsampler except on the last), the mid block, `conv_norm_out` → SiLU →
 /// `conv_out` (32 channels; the first 16 are the posterior's mean).
 struct VaeEncoder {
+    key: usize,
     conv_in: Conv2d,
     blocks: Vec<(Vec<ResBlock>, Option<Conv2d>)>,
     mid_res: Vec<ResBlock>,
@@ -1239,6 +1241,7 @@ struct VaeEncoder {
 /// The decoder: `conv_in`, the mid block, four up blocks (three resnets
 /// each, an upsampler except on the last), `conv_norm_out` → SiLU → `conv_out`.
 struct VaeDecoder {
+    key: usize,
     conv_in: Conv2d,
     mid_res: Vec<ResBlock>,
     mid_attn: Option<VaeAttn>,
@@ -1288,6 +1291,7 @@ impl VaeEncoder {
             None
         };
         Ok(VaeEncoder {
+            key: Arc::as_ptr(model) as usize,
             conv_in,
             blocks,
             mid_res,
@@ -1299,6 +1303,9 @@ impl VaeEncoder {
 
     /// `x [3][h][w]` in −1..1 → the posterior's mean `[16][h/8][w/8]`.
     fn encode(&self, x: &[f32], h: usize, w: usize, pool: Option<&Pool>, threads: usize) -> Vec<f32> {
+        if let Some(out) = self.encode_dev(x, h, w) {
+            return out;
+        }
         let mut cur = self.conv_in.apply(x, h, w, pool, threads);
         let (mut hh, mut ww) = (h, w);
         for (res, down) in &self.blocks {
@@ -1353,6 +1360,7 @@ impl VaeDecoder {
             blocks.push((res, up));
         }
         Ok(VaeDecoder {
+            key: Arc::as_ptr(model) as usize,
             conv_in,
             mid_res,
             mid_attn,
@@ -1364,6 +1372,9 @@ impl VaeDecoder {
 
     /// `z [16][h][w]` (the scaled latent) → the frame `[3][8h][8w]`.
     fn decode(&self, z: &[f32], h: usize, w: usize, pool: Option<&Pool>, threads: usize) -> Vec<f32> {
+        if let Some(out) = self.decode_dev(z, h, w) {
+            return out;
+        }
         let mut cur = self.conv_in.apply(z, h, w, pool, threads);
         let (mut hh, mut ww) = (h, w);
         cur = self.mid_res[0].apply(&cur, hh, ww, pool, threads);
@@ -1387,6 +1398,238 @@ impl VaeDecoder {
         gn_apply(&mut cur, c, hh, ww, &self.norm_out, true, threads);
         self.conv_out.apply(&cur, hh, ww, pool, threads)
     }
+}
+
+// ── the device programs' op list and geometry ───────────────────────────
+
+impl Conv2d {
+    fn sv_op<'a>(&'a self) -> SvVaeOp<'a> {
+        SvVaeOp::Conv { w: &self.w, b: &self.b, ic: self.ic, oc: self.oc }
+    }
+}
+impl Gn {
+    fn sv_op<'a>(&'a self, c: usize, silu: bool) -> SvVaeOp<'a> {
+        SvVaeOp::Gn { w: &self.w, b: &self.b, c, silu }
+    }
+}
+impl ResBlock {
+    fn sv_ops<'a>(&'a self, ops: &mut Vec<SvVaeOp<'a>>) {
+        let (ic, oc) = (self.conv1.ic, self.conv1.oc);
+        ops.push(SvVaeOp::Save);
+        ops.push(self.norm1.sv_op(ic, true));
+        ops.push(self.conv1.sv_op());
+        ops.push(self.norm2.sv_op(oc, true));
+        ops.push(self.conv2.sv_op());
+        ops.push(SvVaeOp::Add {
+            via: self.shortcut.as_ref().map(|s| (s.w.as_slice(), s.b.as_slice())),
+        });
+    }
+}
+impl VaeAttn {
+    fn sv_ops<'a>(&'a self, ops: &mut Vec<SvVaeOp<'a>>) {
+        let c = self.gn.w.len();
+        ops.push(SvVaeOp::Save);
+        ops.push(SvVaeOp::Attn {
+            gn_w: &self.gn.w,
+            gn_b: &self.gn.b,
+            q: (self.q.0.as_slice(), self.q.1.as_slice()),
+            k: (self.k.0.as_slice(), self.k.1.as_slice()),
+            v: (self.v.0.as_slice(), self.v.1.as_slice()),
+            o: (self.o.0.as_slice(), self.o.1.as_slice()),
+            c,
+        });
+        ops.push(SvVaeOp::Add { via: None });
+    }
+}
+impl Upsample {
+    fn sv_ops<'a>(&'a self, ops: &mut Vec<SvVaeOp<'a>>) {
+        ops.push(SvVaeOp::Upsample { w: &self.w, b: &self.b, c: self.c });
+        ops.push(self.conv.sv_op());
+    }
+}
+
+impl VaeEncoder {
+    /// The chain as the card reads it: the host structures walked in the
+    /// order the reference applies them.
+    fn ops(&self) -> Vec<SvVaeOp<'_>> {
+        let mut ops = Vec::new();
+        ops.push(self.conv_in.sv_op());
+        for (res, down) in &self.blocks {
+            for r in res {
+                r.sv_ops(&mut ops);
+            }
+            if let Some(d) = down {
+                ops.push(SvVaeOp::Down { w: &d.w, b: &d.b, ic: d.ic, oc: d.oc });
+            }
+        }
+        for (k, r) in self.mid_res.iter().enumerate() {
+            r.sv_ops(&mut ops);
+            if k == 0 {
+                if let Some(a) = &self.mid_attn {
+                    a.sv_ops(&mut ops);
+                }
+            }
+        }
+        ops.push(self.norm_out.sv_op(self.norm_out.w.len(), true));
+        ops.push(self.conv_out.sv_op());
+        ops
+    }
+
+    /// The encoder on the card; None: the host path runs.
+    fn encode_dev(&self, x: &[f32], h: usize, w: usize) -> Option<Vec<f32>> {
+        if !crate::gpu::sv_available() || self.conv_out.oc != 32 {
+            return None;
+        }
+        let downs = self.blocks.iter().filter(|(_, d)| d.is_some()).count();
+        let (eh, ew) = (h >> downs, w >> downs);
+        let ops = self.ops();
+        let (mut out, oc, oh, ow) = crate::gpu::sv_vae(&ops, self.key, x, 3, h, w)?;
+        if oc != self.conv_out.oc || (oh, ow) != (eh, ew) || out.len() != oc * oh * ow {
+            return None;
+        }
+        // the posterior's mean: the first half of the channel planes
+        out.truncate(16 * oh * ow);
+        Some(out)
+    }
+}
+
+impl VaeDecoder {
+    /// The chain as the card reads it.
+    fn ops(&self) -> Vec<SvVaeOp<'_>> {
+        let mut ops = Vec::new();
+        ops.push(self.conv_in.sv_op());
+        for (k, r) in self.mid_res.iter().enumerate() {
+            r.sv_ops(&mut ops);
+            if k == 0 {
+                if let Some(a) = &self.mid_attn {
+                    a.sv_ops(&mut ops);
+                }
+            }
+        }
+        for (res, up) in &self.blocks {
+            for r in res {
+                r.sv_ops(&mut ops);
+            }
+            if let Some(u) = up {
+                u.sv_ops(&mut ops);
+            }
+        }
+        ops.push(self.norm_out.sv_op(self.norm_out.w.len(), true));
+        ops.push(self.conv_out.sv_op());
+        ops
+    }
+
+    /// The decoder on the card; None: the host path runs.
+    fn decode_dev(&self, z: &[f32], h: usize, w: usize) -> Option<Vec<f32>> {
+        if !crate::gpu::sv_available() || self.conv_out.oc != 3 {
+            return None;
+        }
+        let ups = self.blocks.iter().filter(|(_, u)| u.is_some()).count();
+        let (eh, ew) = (h << ups, w << ups);
+        let ops = self.ops();
+        let (out, oc, oh, ow) = crate::gpu::sv_vae(&ops, self.key, z, 16, h, w)?;
+        if oc != 3 || (oh, ow) != (eh, ew) || out.len() != oc * oh * ow {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// A transformer weight matrix as the card's f16 plane: only the container's
+/// own f16 entries; a host-converted matrix keeps the stack on the host.
+fn sv_mat(m: &WMat) -> Option<SvMat<'_>> {
+    match m {
+        WMat::F16 { model, idx, rows, cols } => {
+            let bytes = model.entry_bytes(&model.tensors[*idx]);
+            Some(SvMat { bytes, rows: *rows, cols: *cols, key: (*idx as u64) | (1u64 << 63) })
+        }
+        WMat::F32 { .. } => None,
+    }
+}
+
+fn sv_mod(m: &Mod) -> SvMod<'_> {
+    SvMod { scale: &m.scale, shift: &m.shift, gate: &m.gate }
+}
+
+fn sv_stream<'a>(s: &'a StreamW, mods: [SvMod<'a>; 2]) -> Option<SvStream<'a>> {
+    let mlp_gate = match &s.mlp_gate {
+        Some(g) => Some(sv_mat(g)?),
+        None => None,
+    };
+    Some(SvStream {
+        qkv: sv_mat(&s.qkv)?,
+        qkv_b: s.qkv_b.as_deref(),
+        out: sv_mat(&s.out)?,
+        out_b: &s.out_b,
+        nq: &s.nq,
+        nk: &s.nk,
+        mlp_in: sv_mat(&s.mlp_in)?,
+        mlp_in_b: s.mlp_in_b.as_deref(),
+        mlp_gate,
+        mlp_out: sv_mat(&s.mlp_out)?,
+        mlp_out_b: s.mlp_out_b.as_deref(),
+        mods,
+    })
+}
+
+/// The window plan of one layer kind as the card reads it: the window-major
+/// attention rows, the rotation tables in the original token order, and the
+/// per-token row of the attention output.
+struct SvPlanOwned {
+    gv_dst: Vec<u32>,
+    gv_src: Vec<u32>,
+    gt_dst: Vec<u32>,
+    gt_src: Vec<u32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    tcos: Option<Vec<f32>>,
+    tsin: Option<Vec<f32>>,
+    av_src: Vec<u32>,
+    cu: Vec<u32>,
+    vid_len: Vec<u32>,
+    cat_rows: usize,
+}
+
+fn sv_plan_owned(p: &Plan, n_t: usize) -> SvPlanOwned {
+    let pairs = p.vid_rope.pairs;
+    let n_v = p.tgt.len();
+    let n_win = p.vid_len.len();
+    let mut gv_dst = Vec::with_capacity(n_v);
+    let mut gv_src = Vec::with_capacity(n_v);
+    let mut av_src = vec![0u32; n_v];
+    let mut cos = vec![0f32; n_v * pairs];
+    let mut sin = vec![0f32; n_v * pairs];
+    let mut vo = 0usize;
+    for (wi, &vl) in p.vid_len.iter().enumerate() {
+        let r0 = p.cu[wi];
+        for r in 0..vl {
+            let pos = vo + r;
+            let token = p.tgt[pos];
+            let dst = r0 + r;
+            gv_dst.push(dst as u32);
+            gv_src.push(token as u32);
+            av_src[token] = dst as u32;
+            cos[token * pairs..(token + 1) * pairs].copy_from_slice(&p.vid_rope.cos[pos * pairs..(pos + 1) * pairs]);
+            sin[token * pairs..(token + 1) * pairs].copy_from_slice(&p.vid_rope.sin[pos * pairs..(pos + 1) * pairs]);
+        }
+        vo += vl;
+    }
+    let mut gt_dst = Vec::with_capacity(n_win * n_t);
+    let mut gt_src = Vec::with_capacity(n_win * n_t);
+    for (wi, &vl) in p.vid_len.iter().enumerate() {
+        for r in 0..n_t {
+            gt_dst.push((p.cu[wi] + vl + r) as u32);
+            gt_src.push(r as u32);
+        }
+    }
+    let cu: Vec<u32> = p.cu.iter().map(|&v| v as u32).collect();
+    let vid_len: Vec<u32> = p.vid_len.iter().map(|&v| v as u32).collect();
+    let cat_rows = *p.cu.last().unwrap_or(&0);
+    let (tcos, tsin) = match &p.txt_rope {
+        Some(t) => (Some(t.cos.clone()), Some(t.sin.clone())),
+        None => (None, None),
+    };
+    SvPlanOwned { gv_dst, gv_src, gt_dst, gt_src, cos, sin, tcos, tsin, av_src, cu, vid_len, cat_rows }
 }
 
 // ── the transformer (NaDiT) ─────────────────────────────────────────────
@@ -1776,6 +2019,7 @@ fn build_plan(dims: [usize; 3], key: WinKey, freqs: &[f32], rope_mm: bool, n_t: 
 /// The transformer: the time embedding, the patch layers, the canned text
 /// conditioning and the blocks.
 struct Dit {
+    key: usize,
     cfg: DitCfg,
     pool: Option<Arc<Pool>>,
     emb_in: WMat,
@@ -1868,6 +2112,7 @@ impl Dit {
             blocks.push(Block { vid, txt, txt_skip_mlp });
         }
         Ok(Dit {
+            key: Arc::as_ptr(model) as usize,
             cfg,
             pool,
             emb_in,
@@ -1903,6 +2148,79 @@ impl Dit {
             *v = silu(*v);
         }
         lin_bias(&x, 1, &self.emb_out, Some(&self.emb_out_b), None)
+    }
+
+    /// The block stack on the card, in place on x and t. None: the host
+    /// path runs. The weight matrices must be the container's own f16
+    /// entries; a host-converted matrix keeps the stack on the host.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_dev(
+        &self,
+        x: &mut [f32],
+        t: &mut [f32],
+        emb: &[f32],
+        plans: &[Plan],
+        block_plan: &[usize],
+        n_v: usize,
+        n_t: usize,
+    ) -> Option<()> {
+        let dim = self.cfg.dim;
+        let mut mods_all: Vec<([Mod; 2], [Mod; 2])> = Vec::with_capacity(self.blocks.len());
+        for b in self.blocks.iter() {
+            let vm = mods_of(emb, dim, &b.vid);
+            let ts: &StreamW = b.txt.as_deref().unwrap_or(&b.vid);
+            let tm = mods_of(emb, dim, ts);
+            mods_all.push((vm, tm));
+        }
+        let mut blocks: Vec<SvBlock> = Vec::with_capacity(self.blocks.len());
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let (vm, tm) = &mods_all[bi];
+            let vmods = [sv_mod(&vm[0]), sv_mod(&vm[1])];
+            let tmods = [sv_mod(&tm[0]), sv_mod(&tm[1])];
+            let vid = sv_stream(&b.vid, vmods)?;
+            let txt = match b.txt.as_deref() {
+                Some(tw) => Some(sv_stream(tw, tmods)?),
+                None => None,
+            };
+            blocks.push(SvBlock { vid, txt, txt_skip_mlp: b.txt_skip_mlp });
+        }
+        let owned: Vec<SvPlanOwned> = plans.iter().map(|p| sv_plan_owned(p, n_t)).collect();
+        let svplans: Vec<SvPlan> = owned
+            .iter()
+            .map(|o| SvPlan {
+                gv_dst: &o.gv_dst,
+                gv_src: &o.gv_src,
+                gt_dst: &o.gt_dst,
+                gt_src: &o.gt_src,
+                cos: &o.cos,
+                sin: &o.sin,
+                tcos: o.tcos.as_deref(),
+                tsin: o.tsin.as_deref(),
+                av_src: &o.av_src,
+                cu: &o.cu,
+                vid_len: &o.vid_len,
+                cat_rows: o.cat_rows,
+            })
+            .collect();
+        let mut job = SvDitJob {
+            model: self.key,
+            dim,
+            heads: self.cfg.heads,
+            pairs: plans[0].vid_rope.pairs,
+            n_v,
+            n_t,
+            swiglu: self.cfg.swiglu,
+            x,
+            t,
+            blocks: &blocks,
+            block_plan,
+            plans: &svplans,
+        };
+        if crate::gpu::sv_dit(&mut job) {
+            Some(())
+        } else {
+            None
+        }
     }
 
     /// The velocity of `vid` `[t·h·w][33]` (noise ∥ latent ∥ ones) —
@@ -1963,11 +2281,20 @@ impl Dit {
         .into_iter()
         .map(|(_, p)| p)
         .collect();
-        for (bi, blk) in self.blocks.iter().enumerate() {
-            let key = self.block_win[bi];
-            let pi = keys.iter().position(|k| *k == key).unwrap();
-            let plan = &plans[pi];
-            block_forward(self, bi, blk, plan, &mut x, &mut t, &emb, dump);
+        let block_plan: Vec<usize> = self
+            .block_win
+            .iter()
+            .map(|key| keys.iter().position(|k| k == key).unwrap())
+            .collect();
+        let mut on_card = false;
+        if crate::gpu::sv_available() {
+            on_card = self.forward_dev(&mut x, &mut t, &emb, &plans, &block_plan, n_v, n_t).is_some();
+        }
+        if !on_card {
+            for (bi, blk) in self.blocks.iter().enumerate() {
+                let plan = &plans[block_plan[bi]];
+                block_forward(self, bi, blk, plan, &mut x, &mut t, &emb, dump);
+            }
         }
         if let (Some(w), Some((sh, sc))) = (&self.vid_out_norm, &self.out_ada) {
             rms_rows(&mut x, dim, Some(w), NORM_EPS, pool);
@@ -2546,6 +2873,9 @@ impl Upscaler {
             Some(p) => p.n_workers().max(1),
             None => Pool::effective_threads().max(1),
         };
+        // a new model: the card's weight cache of the old one is keyed by
+        // addresses and container indices that may be reused
+        crate::gpu::sv_release();
         let dit = Dit::from_cmf(model, pool.clone())?;
         let enc = VaeEncoder::from_cmf(model, threads)?;
         let dec = VaeDecoder::from_cmf(model, threads)?;

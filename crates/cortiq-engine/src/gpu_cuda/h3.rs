@@ -208,6 +208,8 @@ pub(super) struct H3State {
     sm_funcs: Option<sam3::SmFuncs>,
     sm: Option<sam3::SmDev>,
     sm_text: Option<sam3::TxDev>,
+    /// The kernels and weights of the SeedVR2 chain (`seedvr2.rs`).
+    pub(super) sv: super::seedvr2::SvState,
 }
 
 impl H3State {
